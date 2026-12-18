@@ -1,22 +1,23 @@
-//===-- RH850Schedule.td - RH850 G4MH Dual-Issue Model -----*- tablegen -*-===//
+//===-- RH850Schedule.td - RH850 G4MH2 Dual-Issue Model ---*- tablegen -*-===//
 //
 // Part of the RustAuto Project.
 //
 //===----------------------------------------------------------------------===//
 //
-// Renesas RH850/G4MH (U2A/U2B) in-order dual-issue superscalar pipelines:
-//   - Int0 / Int1: Dual integer ALU, move, shift, compare, branch-flag pipes
-//   - LS: Load/store, prepare/dispose frame, sld.w/sst.w memory pipe
-//   - FPU: Single-precision hardware FPU pipeline
+// Renesas RH850/G4MH2 (RH850/U2A & RH850/U2B) out-of-order dual-issue
+// superscalar pipelines calibrated to RH850G4MH: SW UM.pdf Appendix A:
+//   - Int0 / Int1: Dual integer ALU, move, shift, bit, compare, select pipes
+//   - LS: Load/store, prepare/dispose frame, atomic LL/SC, double-word pipe
+//   - FPU: Single/double-precision IEEE-754 hardware FPU pipeline
 //
 //===----------------------------------------------------------------------===//
 
 def RH850G4MHModel : SchedMachineModel {
   let IssueWidth = 2;
-  let MicroOpBufferSize = 0;
-  let LoopMicroOpBufferSize = 0;
-  let LoadLatency = 2;
-  let MispredictPenalty = 4;
+  let MicroOpBufferSize = 16;
+  let LoopMicroOpBufferSize = 16;
+  let LoadLatency = 3;
+  let MispredictPenalty = 6;
   let CompleteModel = 0;
 }
 
@@ -29,22 +30,70 @@ def G4MHFPU  : ProcResource<1>;
 
 def G4MHInt : ProcResGroup<[G4MHInt0, G4MHInt1]>;
 
-def WriteG4MHALU   : SchedWriteRes<[G4MHInt]> { let Latency = 1; }
-def WriteG4MHMul   : SchedWriteRes<[G4MHInt0]> { let Latency = 2; }
-def WriteG4MHDiv   : SchedWriteRes<[G4MHInt0]> { let Latency = 12; }
-def WriteG4MHLoad  : SchedWriteRes<[G4MHLS]>  { let Latency = 2; }
-def WriteG4MHStore : SchedWriteRes<[G4MHLS]>  { let Latency = 1; }
-def WriteG4MHBr    : SchedWriteRes<[G4MHInt1]> { let Latency = 1; }
-def WriteG4MHFPU   : SchedWriteRes<[G4MHFPU]> { let Latency = 3; }
-def WriteG4MHFDiv  : SchedWriteRes<[G4MHFPU]> { let Latency = 12; }
+// Integer execution units (SW UM Appendix A Table A.1)
+def WriteG4MHALU   : SchedWriteRes<[G4MHInt]>  { let Latency = 1; }
+def WriteG4MHMul   : SchedWriteRes<[G4MHInt0]> { let Latency = 3; }
+def WriteG4MHDivQ  : SchedWriteRes<[G4MHInt0]> {
+  let Latency = 12;
+  let ReleaseAtCycles = [12];
+}
+def WriteG4MHDiv   : SchedWriteRes<[G4MHInt0]> {
+  let Latency = 19;
+  let ReleaseAtCycles = [19];
+}
+
+// Memory & atomic units
+def WriteG4MHLoad   : SchedWriteRes<[G4MHLS]> { let Latency = 3; }
+def WriteG4MHStore  : SchedWriteRes<[G4MHLS]> { let Latency = 1; }
+def WriteG4MHAtomic : SchedWriteRes<[G4MHLS]> {
+  let Latency = 10;
+  let ReleaseAtCycles = [10];
+}
+def WriteG4MHBr     : SchedWriteRes<[G4MHInt1]> { let Latency = 1; }
+
+// FPU units (SW UM Appendix A Table A.2)
+def WriteG4MHFPU    : SchedWriteRes<[G4MHFPU]> { let Latency = 4; }
+def WriteG4MHFPUCmp : SchedWriteRes<[G4MHFPU]> { let Latency = 1; }
+def WriteG4MHTRFSR  : SchedWriteRes<[G4MHFPU]> { let Latency = 5; }
+def WriteG4MHFDivS  : SchedWriteRes<[G4MHFPU]> {
+  let Latency = 11;
+  let ReleaseAtCycles = [8];
+}
+def WriteG4MHFSqrtS : SchedWriteRes<[G4MHFPU]> {
+  let Latency = 17;
+  let ReleaseAtCycles = [14];
+}
+def WriteG4MHFPMulD : SchedWriteRes<[G4MHFPU]> {
+  let Latency = 7;
+  let ReleaseAtCycles = [4];
+}
+def WriteG4MHFDivD  : SchedWriteRes<[G4MHFPU]> {
+  let Latency = 19;
+  let ReleaseAtCycles = [16];
+}
+def WriteG4MHFSqrtD : SchedWriteRes<[G4MHFPU]> {
+  let Latency = 33;
+  let ReleaseAtCycles = [30];
+}
 
 def : InstRW<[WriteG4MHALU], (instregex
-  "^NOP16$", "^MOV16_rr$", "^MOV16_ri$",
-  "^ADD16_rr$", "^ADD16_ri$", "^SUB16_rr$",
-  "^AND16_rr$", "^OR16_rr$", "^XOR16_rr$",
-  "^CMP16_rr$", "^SETF32$",
-  "^ADDI32_ri$", "^SHL32_rr$", "^SHR32_rr$", "^SAR32_rr$",
-  "^MOV48_ri$", "^MOV48_sym$",
+  "^NOP16$", "^MOV16_rr$", "^MOV16_ri$", "^MOV48_ri$", "^MOV48_sym$",
+  "^MOVHI32_ri$", "^MOVEA32_ri$",
+  "^ADD16_rr$", "^ADD16_ri$", "^ADDI32_ri$", "^SUB16_rr$", "^SUBR16_rr$",
+  "^SATADD16_rr$", "^SATADD16_ri$", "^SATADD32_rrr$",
+  "^SATSUB16_rr$", "^SATSUB32_rrr$",
+  "^AND16_rr$", "^OR16_rr$", "^XOR16_rr$", "^NOT16_rr$",
+  "^ANDI32_ri$", "^ORI32_ri$", "^XORI32_ri$",
+  "^CMP16_rr$", "^CMP16_ri$", "^TST16_rr$", "^SETF32$",
+  "^CMOV32_rrr$", "^CMOV32_rir$", "^CMOV64_PSEUDO$",
+  "^ADF32_rrr$", "^SBF32_rrr$",
+  "^SHL16_ri$", "^SHR16_ri$", "^SAR16_ri$",
+  "^SHL32_rr$", "^SHR32_rr$", "^SAR32_rr$",
+  "^SHL32_rrr$", "^SHR32_rrr$", "^SAR32_rrr$",
+  "^ROTL32_ri$", "^ROTL32_rr$", "^BINS32$",
+  "^ZXB16$", "^SXB16$", "^ZXH16$", "^SXH16$",
+  "^BSW32_r$", "^BSH32_r$", "^HSW32_r$", "^HSH32_r$",
+  "^SCH0R32_r$", "^SCH1R32_r$", "^SCH0L32_r$", "^SCH1L32_r$",
   "^CLL$", "^SYNCM$", "^SYNCP$", "^SYNCI$", "^SYNCE$",
   "^DI$", "^EI$", "^TRAP32$", "^FETRAP16$", "^SYSCALL32$",
   "^RIE16$", "^HALT$", "^SNOOZE$", "^LDSR$", "^STSR$",
@@ -52,16 +101,21 @@ def : InstRW<[WriteG4MHALU], (instregex
 )>;
 
 def : InstRW<[WriteG4MHMul], (instrs MUL32_rr, MUL32_rrr, MULU32_rrr)>;
-def : InstRW<[WriteG4MHDiv], (instrs DIVQ32_rr, DIVQU32_rr)>;
+def : InstRW<[WriteG4MHDiv], (instrs DIV32_rr, DIVU32_rr)>;
+def : InstRW<[WriteG4MHDivQ], (instrs DIVQ32_rr, DIVQU32_rr)>;
 
 def : InstRW<[WriteG4MHLoad], (instregex
-  "^SLD16_w$", "^LD32_", "^LDL_W$", "^DISPOSE32",
+  "^SLD16_w$", "^LD32_", "^LD48_dw$", "^DISPOSE32",
   "^POPSP$", "^LDM_MP$", "^LDM_GSR$"
 )>;
 
 def : InstRW<[WriteG4MHStore], (instregex
-  "^SST16_w$", "^ST32_", "^STC_W$", "^PREPARE32$",
+  "^SST16_w$", "^ST32_", "^ST48_dw$", "^PREPARE32$",
   "^PUSHSP$", "^STM_MP$", "^STM_GSR$"
+)>;
+
+def : InstRW<[WriteG4MHAtomic], (instrs
+  LDL_W, LDL_BU, LDL_HU, STC_W, STC_B, STC_H
 )>;
 
 def : InstRW<[WriteG4MHBr], (instrs
@@ -71,11 +125,23 @@ def : InstRW<[WriteG4MHBr], (instrs
 )>;
 
 def : InstRW<[WriteG4MHFPU], (instrs
-  ADDF32_rr, SUBF32_rr, MULF32_rr, FMAF_S32_rrr, ABSF_S32_r, NEGF_S32_r,
+  ADDF32_rr, SUBF32_rr, MULF32_rr, MINF_S32_rr, MAXF_S32_rr,
+  FMAF_S32_rrr, FMSF_S32_rrr, FNMAF_S32_rrr, FNMSF_S32_rrr,
+  ABSF_S32_r, NEGF_S32_r, CMOVF_S32,
   TRNCF_SW32_r, CVTF_WS32_r, TRNCF_SUW32_r, CVTF_UWS32_r,
-  CMPF_S32, TRFSR32
+  ADDF_D32_rr, SUBF_D32_rr, MINF_D32_rr, MAXF_D32_rr,
+  ABSF_D32_r, NEGF_D32_r, CMOVF_D32,
+  CVTF_SD32_r, CVTF_DS32_r, CVTF_WD32_r, CVTF_UWD32_r,
+  TRNCF_DW32_r, TRNCF_DUW32_r, CVTF_LD32_r, CVTF_ULD32_r,
+  TRNCF_DL32_r, TRNCF_DUL32_r
 )>;
 
-def : InstRW<[WriteG4MHFDiv], (instrs DIVF32_rr, SQRTF_S32_r)>;
+def : InstRW<[WriteG4MHFPUCmp], (instrs CMPF_S32, CMPF_D32)>;
+def : InstRW<[WriteG4MHTRFSR], (instrs TRFSR32)>;
+def : InstRW<[WriteG4MHFDivS], (instrs DIVF32_rr)>;
+def : InstRW<[WriteG4MHFSqrtS], (instrs SQRTF_S32_r)>;
+def : InstRW<[WriteG4MHFPMulD], (instrs MULF_D32_rr)>;
+def : InstRW<[WriteG4MHFDivD], (instrs DIVF_D32_rr)>;
+def : InstRW<[WriteG4MHFSqrtD], (instrs SQRTF_D32_r)>;
 
 } // SchedModel = RH850G4MHModel

@@ -6,9 +6,19 @@
 
 let Namespace = "RH850" in {
 
+def sub_even : SubRegIndex<32, 0>;
+def sub_odd  : SubRegIndex<32, 32>;
+
 class RH850Reg<bits<16> Enc, string n, list<string> alt = []>
     : Register<n, alt> {
   let HWEncoding = Enc;
+}
+
+class RH850RegPair<bits<16> Enc, string n, list<Register> subregs>
+    : RegisterWithSubRegs<n, subregs> {
+  let HWEncoding = Enc;
+  let SubRegIndices = [sub_even, sub_odd];
+  let CoveredBySubRegs = 1;
 }
 
 // 32 General Purpose Registers (R0-R31), DWARF IDs 0..31
@@ -45,6 +55,21 @@ def R29 : RH850Reg<29, "r29">,          DwarfRegNum<[29]>;
 def R30 : RH850Reg<30, "r30", ["ep"]>,  DwarfRegNum<[30]>;
 def R31 : RH850Reg<31, "r31", ["lp"]>,  DwarfRegNum<[31]>;
 def PSW : RH850Reg<0,  "psw">;
+def FPSR : RH850Reg<6, "fpsr">;
+
+// 64-bit even-aligned GPR pairs for double-precision FPU (f64) & ld.dw/st.dw
+def R6_R7   : RH850RegPair<6,  "r6",  [R6,  R7]>;
+def R8_R9   : RH850RegPair<8,  "r8",  [R8,  R9]>;
+def R10_R11 : RH850RegPair<10, "r10", [R10, R11]>;
+def R12_R13 : RH850RegPair<12, "r12", [R12, R13]>;
+def R14_R15 : RH850RegPair<14, "r14", [R14, R15]>;
+def R16_R17 : RH850RegPair<16, "r16", [R16, R17]>;
+def R18_R19 : RH850RegPair<18, "r18", [R18, R19]>;
+def R20_R21 : RH850RegPair<20, "r20", [R20, R21]>;
+def R22_R23 : RH850RegPair<22, "r22", [R22, R23]>;
+def R24_R25 : RH850RegPair<24, "r24", [R24, R25]>;
+def R26_R27 : RH850RegPair<26, "r26", [R26, R27]>;
+def R28_R29 : RH850RegPair<28, "r28", [R28, R29]>;
 
 // Allocation order prioritizes caller-saved R6..R19, then R1..R2, then
 // callee-saved R20..R29, then reserved/special R30, R31, R3, R4, R5, R0.
@@ -54,5 +79,12 @@ def GPR : RegisterClass<"RH850", [i32, f32], 32, (add
   R20, R21, R22, R23, R24, R25, R26, R27, R28, R29,
   R30, R31, R3, R4, R5, R0
 )>;
+
+def GPR64 : RegisterClass<"RH850", [f64], 32, (add
+  R6_R7, R8_R9, R10_R11, R12_R13, R14_R15, R16_R17, R18_R19,
+  R20_R21, R22_R23, R24_R25, R26_R27, R28_R29
+)> {
+  let Size = 64;
+}
 
 } // Namespace = "RH850"

@@ -57,6 +57,8 @@ public:
 
   bool reverseBranchCondition(
       SmallVectorImpl<MachineOperand> &Cond) const override;
+
+  bool expandPostRAPseudo(MachineInstr &MI) const override;
 };
 
 } // end namespace llvm

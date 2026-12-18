@@ -47,6 +47,7 @@ BitVector RH850RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   Reserved.set(RH850::R30);
   Reserved.set(RH850::R31);
   Reserved.set(RH850::PSW);
+  Reserved.set(RH850::FPSR);
   return Reserved;
 }
 
@@ -62,7 +63,12 @@ bool RH850RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
                    static_cast<int64_t>(MFI.getStackSize()) + SPAdj +
                    MI.getOperand(FIOperandNum + 1).getImm();
 
-  if (isInt<16>(Offset)) {
+  bool FitsDisp =
+      (MI.getOpcode() == RH850::LD48_dw || MI.getOpcode() == RH850::ST48_dw)
+          ? (isInt<23>(Offset) && ((Offset & 1) == 0))
+          : isInt<16>(Offset);
+
+  if (FitsDisp) {
     MI.getOperand(FIOperandNum).ChangeToRegister(getFrameRegister(MF), false);
     MI.getOperand(FIOperandNum + 1).ChangeToImmediate(Offset);
     return false;

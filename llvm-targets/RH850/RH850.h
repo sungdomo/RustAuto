@@ -25,8 +25,10 @@ enum NodeType : unsigned {
   CMP,
   BR_CC,
   SETCC,
+  SELECT_CC,
   FBR_CC,
   FSETCC,
+  FSELECT_CC,
   WRAPPER,
 };
 } // namespace RH850ISD

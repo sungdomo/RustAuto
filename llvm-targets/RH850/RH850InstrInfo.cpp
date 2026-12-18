@@ -71,6 +71,19 @@ void RH850InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
         .addReg(SrcReg, getKillRegState(KillSrc));
     return;
   }
+  if (RH850::GPR64RegClass.contains(DestReg, SrcReg)) {
+    if (DestReg == SrcReg)
+      return;
+    Register DestLo = RI.getSubReg(DestReg, RH850::sub_even);
+    Register DestHi = RI.getSubReg(DestReg, RH850::sub_odd);
+    Register SrcLo = RI.getSubReg(SrcReg, RH850::sub_even);
+    Register SrcHi = RI.getSubReg(SrcReg, RH850::sub_odd);
+    BuildMI(MBB, I, DL, get(RH850::MOV16_rr), DestLo)
+        .addReg(SrcLo, getKillRegState(KillSrc));
+    BuildMI(MBB, I, DL, get(RH850::MOV16_rr), DestHi)
+        .addReg(SrcHi, getKillRegState(KillSrc));
+    return;
+  }
   llvm_unreachable("Unsupported register copy in RH850InstrInfo");
 }
 
@@ -87,7 +100,9 @@ void RH850InstrInfo::storeRegToStackSlot(
       MachineMemOperand::MOStore, MFI.getObjectSize(FrameIndex),
       MFI.getObjectAlign(FrameIndex));
 
-  BuildMI(MBB, I, DL, get(RH850::ST32_w))
+  unsigned Opc = RH850::GPR64RegClass.hasSubClassEq(RC) ? RH850::ST48_dw
+                                                          : RH850::ST32_w;
+  BuildMI(MBB, I, DL, get(Opc))
       .addReg(SrcReg, getKillRegState(IsKill))
       .addFrameIndex(FrameIndex)
       .addImm(0)
@@ -107,7 +122,9 @@ void RH850InstrInfo::loadRegFromStackSlot(
       MachineMemOperand::MOLoad, MFI.getObjectSize(FrameIndex),
       MFI.getObjectAlign(FrameIndex));
 
-  BuildMI(MBB, I, DL, get(RH850::LD32_w), DestReg)
+  unsigned Opc = RH850::GPR64RegClass.hasSubClassEq(RC) ? RH850::LD48_dw
+                                                          : RH850::LD32_w;
+  BuildMI(MBB, I, DL, get(Opc), DestReg)
       .addFrameIndex(FrameIndex)
       .addImm(0)
       .addMemOperand(MMO);
@@ -224,4 +241,35 @@ bool RH850InstrInfo::reverseBranchCondition(
   }
   Cond[0].setImm(RevOpc);
   return false;
+}
+
+bool RH850InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+  if (MI.getOpcode() != RH850::CMOV64_PSEUDO)
+    return false;
+
+  MachineBasicBlock &MBB = *MI.getParent();
+  DebugLoc DL = MI.getDebugLoc();
+  Register Dst = MI.getOperand(0).getReg();
+  int64_t CC = MI.getOperand(1).getImm();
+  Register TVal = MI.getOperand(2).getReg();
+  Register FVal = MI.getOperand(3).getReg();
+
+  Register DstLo = RI.getSubReg(Dst, RH850::sub_even);
+  Register DstHi = RI.getSubReg(Dst, RH850::sub_odd);
+  Register TLo = RI.getSubReg(TVal, RH850::sub_even);
+  Register THi = RI.getSubReg(TVal, RH850::sub_odd);
+  Register FLo = RI.getSubReg(FVal, RH850::sub_even);
+  Register FHi = RI.getSubReg(FVal, RH850::sub_odd);
+
+  BuildMI(MBB, MI, DL, get(RH850::CMOV32_rrr), DstLo)
+      .addImm(CC)
+      .addReg(TLo)
+      .addReg(FLo);
+  BuildMI(MBB, MI, DL, get(RH850::CMOV32_rrr), DstHi)
+      .addImm(CC)
+      .addReg(THi)
+      .addReg(FHi);
+
+  MI.eraseFromParent();
+  return true;
 }

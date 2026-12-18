@@ -22,6 +22,8 @@ def FeatureSIMD : SubtargetFeature<"simd", "HasSIMD", "true",
                                    "Enable RH850 G4MH SIMD extensions">;
 def FeatureHV   : SubtargetFeature<"hv", "HasHV", "true",
                                    "Enable RH850 G4MH hypervisor extensions">;
+def FeatureFixedDiv : SubtargetFeature<"fixed-div", "HasFixedDiv", "true",
+                                         "Use fixed-latency DIV/DIVU for deterministic WCET">;
 
 //===----------------------------------------------------------------------===//
 // Register File, Calling Conventions & Instruction Descriptions

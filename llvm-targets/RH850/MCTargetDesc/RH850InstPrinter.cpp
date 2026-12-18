@@ -96,3 +96,16 @@ void RH850InstPrinter::printFloatCond(const MCInst *MI, unsigned OpNo,
     break;
   }
 }
+
+void RH850InstPrinter::printCondCode(const MCInst *MI, unsigned OpNo,
+                                     raw_ostream &O) {
+  static constexpr const char *Names[16] = {
+      "v",  "c",  "z",  "nh", "s",  "t",  "lt", "le",
+      "nv", "nc", "nz", "h",  "ns", "sa", "ge", "gt",
+  };
+  int64_t CC = MI->getOperand(OpNo).getImm();
+  if (CC >= 0 && CC < 16)
+    O << Names[CC];
+  else
+    O << CC;
+}

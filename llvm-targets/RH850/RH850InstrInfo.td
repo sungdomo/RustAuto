@@ -19,10 +19,13 @@ def RH850CallInd : SDNode<"RH850ISD::CALL_IND", SDT_RH850Call,
                           [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue,
                            SDNPVariadic]>;
 
-def HasFPU : Predicate<"Subtarget->hasFPU()">,
-             AssemblerPredicate<(all_of FeatureFPU)>;
-def HasHV  : Predicate<"Subtarget->hasHV()">,
-             AssemblerPredicate<(all_of FeatureHV)>;
+def HasG4MH : Predicate<"Subtarget->hasG4MH()">,
+              AssemblerPredicate<(all_of FeatureG4MH)>;
+def HasFPU  : Predicate<"Subtarget->hasFPU()">,
+              AssemblerPredicate<(all_of FeatureFPU)>;
+def HasHV   : Predicate<"Subtarget->hasHV()">,
+              AssemblerPredicate<(all_of FeatureHV)>;
+def HasFixedDiv : Predicate<"Subtarget->hasFixedDiv()">;
 
 def SDT_RH850Wrapper : SDTypeProfile<1, 1, [SDTCisVT<0, i32>, SDTCisVT<1, i32>]>;
 def RH850Wrapper : SDNode<"RH850ISD::WRAPPER", SDT_RH850Wrapper>;
@@ -36,6 +39,7 @@ def callseq_start : SDNode<"ISD::CALLSEQ_START", SDT_RH850CallSeqStart,
 def callseq_end   : SDNode<"ISD::CALLSEQ_END", SDT_RH850CallSeqEnd,
                            [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
 
+def uimm3  : Operand<i32>;
 def simm4  : Operand<i32>;
 def simm5  : Operand<i32>;
 def uimm4  : Operand<i32>;
@@ -44,7 +48,13 @@ def uimm7  : Operand<i32>;
 def uimm8  : Operand<i32>;
 def uimm7_w : Operand<i32>;
 def simm16 : Operand<i32>;
+def uimm16 : Operand<i32>;
+def simm23 : Operand<i32>;
 def simm32 : Operand<i32>;
+
+def cond4 : Operand<i32> {
+  let PrintMethod = "printCondCode";
+}
 
 def reglist12 : Operand<i32> {
   let PrintMethod = "printRegList";
@@ -71,8 +81,17 @@ def sym32 : Operand<i32> {
 }
 
 def simm5_imm       : ImmLeaf<i32, [{ return isInt<5>(Imm); }]>;
+def uimm5_imm       : ImmLeaf<i32, [{ return isUInt<5>(Imm); }]>;
 def simm16_imm      : ImmLeaf<i32, [{ return isInt<16>(Imm); }]>;
+def uimm16_imm      : ImmLeaf<i32, [{ return isUInt<16>(Imm); }]>;
 def simm16_even_imm : ImmLeaf<i32, [{ return isInt<16>(Imm) && ((Imm & 1) == 0); }]>;
+def simm23_word_imm : ImmLeaf<i32, [{ return isInt<23>(Imm) && ((Imm & 3) == 0); }]>;
+def hi16_imm        : ImmLeaf<i32, [{ return (Imm & 0xFFFF) == 0 && Imm != 0; }]>;
+
+def HI16_XFORM : SDNodeXForm<imm, [{
+  return CurDAG->getTargetConstant((N->getZExtValue() >> 16) & 0xFFFF,
+                                   SDLoc(N), MVT::i32);
+}]>;
 
 def OptForSize : Predicate<"CurDAG->shouldOptForSize()">;
 
@@ -224,10 +243,140 @@ def CMP16_rr : InstRH16<(outs), (ins GPR:$lhs, GPR:$rhs),
   let Inst{4-0}   = rhs;
   let isCompare = 1;
 }
+
+def CMP16_ri : InstRH16<(outs), (ins GPR:$lhs, simm5:$imm5),
+                        "cmp $imm5, $lhs", []> {
+  bits<5> lhs;
+  bits<5> imm5;
+  let Inst{15-11} = lhs;
+  let Inst{10-5}  = 0b010011;
+  let Inst{4-0}   = imm5;
+  let isCompare = 1;
+}
+
+def TST16_rr : InstRH16<(outs), (ins GPR:$lhs, GPR:$rhs),
+                        "tst $rhs, $lhs", []> {
+  bits<5> lhs;
+  bits<5> rhs;
+  let Inst{15-11} = lhs;
+  let Inst{10-5}  = 0b001011;
+  let Inst{4-0}   = rhs;
+  let isCompare = 1;
+}
+
+def NOT16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg1),
+                        "not $reg1, $reg2", []> {
+  bits<5> reg1;
+  bits<5> reg2;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b000001;
+  let Inst{4-0}   = reg1;
+}
+
+def SUBR16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
+                         "subr $reg1, $reg2", []> {
+  bits<5> reg1;
+  bits<5> reg2;
+  let Constraints = "$reg2 = $reg2_in";
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b001100;
+  let Inst{4-0}   = reg1;
+}
+
+let AddedComplexity = 2 in {
+def SHL16_ri : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, uimm5:$imm5),
+                        "shl $imm5, $reg2",
+                        [(set GPR:$reg2, (shl GPR:$reg2_in, uimm5_imm:$imm5))]> {
+  bits<5> reg2;
+  bits<5> imm5;
+  let Constraints = "$reg2 = $reg2_in";
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b010110;
+  let Inst{4-0}   = imm5;
+}
+
+def SHR16_ri : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, uimm5:$imm5),
+                        "shr $imm5, $reg2",
+                        [(set GPR:$reg2, (srl GPR:$reg2_in, uimm5_imm:$imm5))]> {
+  bits<5> reg2;
+  bits<5> imm5;
+  let Constraints = "$reg2 = $reg2_in";
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b010100;
+  let Inst{4-0}   = imm5;
+}
+
+def SAR16_ri : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, uimm5:$imm5),
+                        "sar $imm5, $reg2",
+                        [(set GPR:$reg2, (sra GPR:$reg2_in, uimm5_imm:$imm5))]> {
+  bits<5> reg2;
+  bits<5> imm5;
+  let Constraints = "$reg2 = $reg2_in";
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b010101;
+  let Inst{4-0}   = imm5;
+}
+} // AddedComplexity = 2
+
+def SATADD16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
+                           "satadd $reg1, $reg2", []> {
+  bits<5> reg1;
+  bits<5> reg2;
+  let Constraints = "$reg2 = $reg2_in";
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b000110;
+  let Inst{4-0}   = reg1;
+}
+
+def SATADD16_ri : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, simm5:$imm5),
+                           "satadd $imm5, $reg2", []> {
+  bits<5> reg2;
+  bits<5> imm5;
+  let Constraints = "$reg2 = $reg2_in";
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b010001;
+  let Inst{4-0}   = imm5;
+}
+
+def SATSUB16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
+                           "satsub $reg1, $reg2", []> {
+  bits<5> reg1;
+  bits<5> reg2;
+  let Constraints = "$reg2 = $reg2_in";
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b000101;
+  let Inst{4-0}   = reg1;
+}
 } // Defs = [PSW]
 
-let Uses = [PSW] in
-def SETF32 : InstRH32<(outs GPR:$reg2), (ins simm4:$cc),
+let AddedComplexity = 3 in
+def : Pat<(xor GPR:$reg1, -1), (NOT16_rr GPR:$reg1)>;
+def : Pat<(sub 0, GPR:$reg2), (SUBR16_rr GPR:$reg2, (i32 R0))>;
+
+class InstRH16_Ext<bits<11> op, string mnemonic>
+    : InstRH16<(outs GPR:$reg1_out), (ins GPR:$reg1),
+               !strconcat(mnemonic, " $reg1_out"), []> {
+  bits<5> reg1;
+  let Constraints = "$reg1_out = $reg1";
+  let Inst{15-5} = op;
+  let Inst{4-0}  = reg1;
+}
+
+def ZXB16 : InstRH16_Ext<0b00000000100, "zxb">;
+def SXB16 : InstRH16_Ext<0b00000000101, "sxb">;
+def ZXH16 : InstRH16_Ext<0b00000000110, "zxh">;
+def SXH16 : InstRH16_Ext<0b00000000111, "sxh">;
+
+def : Pat<(sext_inreg GPR:$reg1, i8),  (SXB16 GPR:$reg1)>;
+def : Pat<(sext_inreg GPR:$reg1, i16), (SXH16 GPR:$reg1)>;
+
+let Predicates = [OptForSize], AddedComplexity = 3 in {
+def : Pat<(and GPR:$reg1, 255),   (ZXB16 GPR:$reg1)>;
+def : Pat<(and GPR:$reg1, 65535), (ZXH16 GPR:$reg1)>;
+}
+
+let Uses = [PSW] in {
+def SETF32 : InstRH32<(outs GPR:$reg2), (ins cond4:$cc),
                       "setf $cc, $reg2", []> {
   bits<5> reg2;
   bits<4> cc;
@@ -237,16 +386,79 @@ def SETF32 : InstRH32<(outs GPR:$reg2), (ins simm4:$cc),
   let Inst{3-0}   = cc;
 }
 
-let isPseudo = 1, usesCustomInserter = 1, Defs = [PSW] in
-def SELECT_PSEUDO : InstRH16<(outs GPR:$dst),
-                             (ins GPR:$cond, GPR:$tval, GPR:$fval),
-                             "-- SELECT_PSEUDO $dst, $cond, $tval, $fval",
-                             [(set (i32 GPR:$dst),
-                                   (select (i32 GPR:$cond),
-                                           (i32 GPR:$tval),
-                                           (i32 GPR:$fval)))]> {
-  let Inst{15-0} = 0;
+def CMOV32_rrr : InstRH32<(outs GPR:$reg3),
+                          (ins cond4:$cc, GPR:$reg1, GPR:$reg2),
+                          "cmov $cc, $reg1, $reg2, $reg3", []> {
+  bits<4> cc;
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-21} = 0b011001;
+  let Inst{20-17} = cc;
+  let Inst{16}    = 0;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
 }
+
+def CMOV32_rir : InstRH32<(outs GPR:$reg3),
+                          (ins cond4:$cc, simm5:$imm5, GPR:$reg2),
+                          "cmov $cc, $imm5, $reg2, $reg3", []> {
+  bits<4> cc;
+  bits<5> imm5;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-21} = 0b011000;
+  let Inst{20-17} = cc;
+  let Inst{16}    = 0;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = imm5;
+}
+
+let isPseudo = 1 in
+def CMOV64_PSEUDO : InstRH32<(outs GPR64:$dst),
+                             (ins cond4:$cc, GPR64:$tval, GPR64:$fval),
+                             "-- CMOV64_PSEUDO $cc, $tval, $fval, $dst", []> {
+  let Inst{31-0} = 0;
+}
+} // Uses = [PSW]
+
+let Uses = [PSW], Defs = [PSW] in {
+def ADF32_rrr : InstRH32<(outs GPR:$reg3),
+                         (ins cond4:$cc, GPR:$reg1, GPR:$reg2),
+                         "adf $cc, $reg1, $reg2, $reg3", []> {
+  bits<4> cc;
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-21} = 0b011101;
+  let Inst{20-17} = cc;
+  let Inst{16}    = 0;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+
+def SBF32_rrr : InstRH32<(outs GPR:$reg3),
+                         (ins cond4:$cc, GPR:$reg1, GPR:$reg2),
+                         "sbf $cc, $reg1, $reg2, $reg3", []> {
+  bits<4> cc;
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-21} = 0b011100;
+  let Inst{20-17} = cc;
+  let Inst{16}    = 0;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+} // Uses = [PSW], Defs = [PSW]
 
 def JMP_r : InstRH16<(outs), (ins GPR:$reg1), "jmp [$reg1]", []> {
   bits<5> reg1;
@@ -326,6 +538,44 @@ def ADDI32_ri : InstRH32<(outs GPR:$reg2), (ins GPR:$reg1, simm16:$imm16),
   let Inst{4-0}   = reg1;
 }
 
+let AddedComplexity = 2 in {
+def ANDI32_ri : InstRH32<(outs GPR:$reg2), (ins GPR:$reg1, uimm16:$imm16),
+                         "andi $imm16, $reg1, $reg2",
+                         [(set GPR:$reg2, (and GPR:$reg1, uimm16_imm:$imm16))]> {
+  bits<5>  reg1;
+  bits<5>  reg2;
+  bits<16> imm16;
+  let Inst{31-16} = imm16;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b110110;
+  let Inst{4-0}   = reg1;
+}
+
+def ORI32_ri : InstRH32<(outs GPR:$reg2), (ins GPR:$reg1, uimm16:$imm16),
+                        "ori $imm16, $reg1, $reg2",
+                        [(set GPR:$reg2, (or GPR:$reg1, uimm16_imm:$imm16))]> {
+  bits<5>  reg1;
+  bits<5>  reg2;
+  bits<16> imm16;
+  let Inst{31-16} = imm16;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b110100;
+  let Inst{4-0}   = reg1;
+}
+
+def XORI32_ri : InstRH32<(outs GPR:$reg2), (ins GPR:$reg1, uimm16:$imm16),
+                         "xori $imm16, $reg1, $reg2",
+                         [(set GPR:$reg2, (xor GPR:$reg1, uimm16_imm:$imm16))]> {
+  bits<5>  reg1;
+  bits<5>  reg2;
+  bits<16> imm16;
+  let Inst{31-16} = imm16;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b110101;
+  let Inst{4-0}   = reg1;
+}
+} // AddedComplexity = 2
+
 def MUL32_rr : InstRH32<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
                         "mul $reg1, $reg2, r0",
                         [(set GPR:$reg2, (mul GPR:$reg2_in, GPR:$reg1))]> {
@@ -345,7 +595,7 @@ def MUL32_rrr : InstRH32<(outs GPR:$reg2, GPR:$reg3),
   bits<5> reg1;
   bits<5> reg2;
   bits<5> reg3;
-  let Constraints = "$reg2 = $reg2_in";
+  let Constraints = "$reg2 = $reg2_in,@earlyclobber $reg3";
   let Inst{31-27} = reg3;
   let Inst{26-16} = 0b01000100000;
   let Inst{15-11} = reg2;
@@ -359,9 +609,37 @@ def MULU32_rrr : InstRH32<(outs GPR:$reg2, GPR:$reg3),
   bits<5> reg1;
   bits<5> reg2;
   bits<5> reg3;
-  let Constraints = "$reg2 = $reg2_in";
+  let Constraints = "$reg2 = $reg2_in,@earlyclobber $reg3";
   let Inst{31-27} = reg3;
   let Inst{26-16} = 0b01000100010;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+
+def DIV32_rr : InstRH32<(outs GPR:$reg2_out, GPR:$reg3),
+                        (ins GPR:$reg1, GPR:$reg2),
+                        "div $reg1, $reg2, $reg3", []> {
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Constraints = "$reg2_out = $reg2,@earlyclobber $reg3";
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x2C0;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+
+def DIVU32_rr : InstRH32<(outs GPR:$reg2_out, GPR:$reg3),
+                         (ins GPR:$reg1, GPR:$reg2),
+                         "divu $reg1, $reg2, $reg3", []> {
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Constraints = "$reg2_out = $reg2,@earlyclobber $reg3";
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x2C2;
   let Inst{15-11} = reg2;
   let Inst{10-5}  = 0b111111;
   let Inst{4-0}   = reg1;
@@ -395,9 +673,47 @@ def DIVQU32_rr : InstRH32<(outs GPR:$reg2_out, GPR:$reg3),
   let Inst{4-0}   = reg1;
 }
 
+def SHL32_rrr : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2, GPR:$reg1),
+                         "shl $reg1, $reg2, $reg3",
+                         [(set GPR:$reg3, (shl GPR:$reg2, GPR:$reg1))]> {
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x0C2;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+
+def SHR32_rrr : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2, GPR:$reg1),
+                         "shr $reg1, $reg2, $reg3",
+                         [(set GPR:$reg3, (srl GPR:$reg2, GPR:$reg1))]> {
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x082;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+
+def SAR32_rrr : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2, GPR:$reg1),
+                         "sar $reg1, $reg2, $reg3",
+                         [(set GPR:$reg3, (sra GPR:$reg2, GPR:$reg1))]> {
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x0A2;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+
 def SHL32_rr : InstRH32<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
-                        "shl $reg1, $reg2",
-                        [(set GPR:$reg2, (shl GPR:$reg2_in, GPR:$reg1))]> {
+                        "shl $reg1, $reg2", []> {
   bits<5> reg1;
   bits<5> reg2;
   let Constraints = "$reg2 = $reg2_in";
@@ -408,8 +724,7 @@ def SHL32_rr : InstRH32<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
 }
 
 def SHR32_rr : InstRH32<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
-                        "shr $reg1, $reg2",
-                        [(set GPR:$reg2, (srl GPR:$reg2_in, GPR:$reg1))]> {
+                        "shr $reg1, $reg2", []> {
   bits<5> reg1;
   bits<5> reg2;
   let Constraints = "$reg2 = $reg2_in";
@@ -420,8 +735,7 @@ def SHR32_rr : InstRH32<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
 }
 
 def SAR32_rr : InstRH32<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
-                        "sar $reg1, $reg2",
-                        [(set GPR:$reg2, (sra GPR:$reg2_in, GPR:$reg1))]> {
+                        "sar $reg1, $reg2", []> {
   bits<5> reg1;
   bits<5> reg2;
   let Constraints = "$reg2 = $reg2_in";
@@ -430,7 +744,114 @@ def SAR32_rr : InstRH32<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
   let Inst{10-5}  = 0b111111;
   let Inst{4-0}   = reg1;
 }
+
+def ROTL32_ri : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2, uimm5:$imm5),
+                         "rotl $imm5, $reg2, $reg3",
+                         [(set GPR:$reg3, (rotl GPR:$reg2, uimm5_imm:$imm5))]> {
+  bits<5> reg2;
+  bits<5> reg3;
+  bits<5> imm5;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x0C4;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = imm5;
+}
+
+def ROTL32_rr : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2, GPR:$reg1),
+                         "rotl $reg1, $reg2, $reg3",
+                         [(set GPR:$reg3, (rotl GPR:$reg2, GPR:$reg1))]> {
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x0C6;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+
+class InstRH_ByteSearch<bits<11> subop, string mnemonic>
+    : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2),
+               !strconcat(mnemonic, " $reg2, $reg3"), []> {
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = subop;
+  let Inst{15-11} = reg2;
+  let Inst{10-0}  = 0b11111100000;
+}
+
+def BSW32_r   : InstRH_ByteSearch<0x340, "bsw">;
+def BSH32_r   : InstRH_ByteSearch<0x342, "bsh">;
+def HSW32_r   : InstRH_ByteSearch<0x344, "hsw">;
+def HSH32_r   : InstRH_ByteSearch<0x346, "hsh">;
+def SCH0R32_r : InstRH_ByteSearch<0x360, "sch0r">;
+def SCH1R32_r : InstRH_ByteSearch<0x362, "sch1r">;
+def SCH0L32_r : InstRH_ByteSearch<0x364, "sch0l">;
+def SCH1L32_r : InstRH_ByteSearch<0x366, "sch1l">;
+
+def BINS32 : InstRH32<(outs GPR:$reg2_out),
+                      (ins GPR:$reg2, GPR:$reg1, uimm5:$pos, uimm5:$width),
+                      "bins $reg1, $pos, $width, $reg2_out", []> {
+  let Constraints = "$reg2_out = $reg2";
+  let Inst{31-0} = 0; // encoded in RH850MCCodeEmitter
+}
+
+def SATADD32_rrr : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2, GPR:$reg1),
+                            "satadd $reg1, $reg2, $reg3",
+                            [(set GPR:$reg3, (saddsat GPR:$reg2, GPR:$reg1))]> {
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x3BA;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+
+def SATSUB32_rrr : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2, GPR:$reg1),
+                            "satsub $reg1, $reg2, $reg3",
+                            [(set GPR:$reg3, (ssubsat GPR:$reg2, GPR:$reg1))]> {
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x39A;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
 } // Defs = [PSW]
+
+def : Pat<(bswap GPR:$reg2), (BSW32_r GPR:$reg2)>;
+
+def MOVHI32_ri : InstRH32<(outs GPR:$reg2), (ins GPR:$reg1, uimm16:$imm16),
+                          "movhi $imm16, $reg1, $reg2", []> {
+  bits<5>  reg1;
+  bits<5>  reg2;
+  bits<16> imm16;
+  let Inst{31-16} = imm16;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b110010;
+  let Inst{4-0}   = reg1;
+}
+
+def MOVEA32_ri : InstRH32<(outs GPR:$reg2), (ins GPR:$reg1, simm16:$imm16),
+                          "movea $imm16, $reg1, $reg2", []> {
+  bits<5>  reg1;
+  bits<5>  reg2;
+  bits<16> imm16;
+  let Inst{31-16} = imm16;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b110001;
+  let Inst{4-0}   = reg1;
+}
+
+let AddedComplexity = 2 in
+def : Pat<(add GPR:$reg1, hi16_imm:$imm),
+          (MOVHI32_ri GPR:$reg1, (HI16_XFORM imm:$imm))>;
 
 def JR32 : InstRH32<(outs), (ins brtarget22:$disp), "jr $disp", [(br bb:$disp)]> {
   bits<22> disp;
@@ -636,6 +1057,93 @@ def STC_W : InstRH32<(outs GPR:$reg3_out), (ins GPR:$reg3, GPR:$reg1),
   let Inst{4-0}   = reg1;
   let mayStore = 1;
 }
+
+let Predicates = [HasG4MH] in {
+def LDL_BU : InstRH32<(outs GPR:$reg3), (ins GPR:$reg1),
+                      "ldl.bu [$reg1], $reg3", []> {
+  bits<5> reg1;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0b01101110000;
+  let Inst{15-11} = 0b00001;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+  let mayLoad = 1;
+}
+
+def LDL_HU : InstRH32<(outs GPR:$reg3), (ins GPR:$reg1),
+                      "ldl.hu [$reg1], $reg3", []> {
+  bits<5> reg1;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0b01101110100;
+  let Inst{15-11} = 0b00001;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+  let mayLoad = 1;
+}
+
+def STC_B : InstRH32<(outs GPR:$reg3_out), (ins GPR:$reg3, GPR:$reg1),
+                     "stc.b $reg3, [$reg1]", []> {
+  bits<5> reg1;
+  bits<5> reg3;
+  let Constraints = "$reg3_out = $reg3";
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0b01101110010;
+  let Inst{15-11} = 0b00000;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+  let mayStore = 1;
+}
+
+def STC_H : InstRH32<(outs GPR:$reg3_out), (ins GPR:$reg3, GPR:$reg1),
+                     "stc.h $reg3, [$reg1]", []> {
+  bits<5> reg1;
+  bits<5> reg3;
+  let Constraints = "$reg3_out = $reg3";
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0b01101110110;
+  let Inst{15-11} = 0b00000;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+  let mayStore = 1;
+}
+
+let isPseudo = 1, usesCustomInserter = 1, mayLoad = 1, mayStore = 1,
+    Defs = [PSW] in {
+def ATOMIC_CMP_SWAP_B8_PSEUDO
+    : InstRH16<(outs GPR:$old), (ins GPR:$ptr, GPR:$cmp, GPR:$newval),
+               "-- ATOMIC_CMP_SWAP_B8 $old, $ptr, $cmp, $newval",
+               [(set (i32 GPR:$old),
+                     (atomic_cmp_swap_i8 GPR:$ptr, GPR:$cmp, GPR:$newval))]> {
+  let Inst{15-0} = 0;
+}
+
+def ATOMIC_CMP_SWAP_H16_PSEUDO
+    : InstRH16<(outs GPR:$old), (ins GPR:$ptr, GPR:$cmp, GPR:$newval),
+               "-- ATOMIC_CMP_SWAP_H16 $old, $ptr, $cmp, $newval",
+               [(set (i32 GPR:$old),
+                     (atomic_cmp_swap_i16 GPR:$ptr, GPR:$cmp, GPR:$newval))]> {
+  let Inst{15-0} = 0;
+}
+
+def ATOMIC_SWAP_B8_PSEUDO
+    : InstRH16<(outs GPR:$old), (ins GPR:$ptr, GPR:$newval),
+               "-- ATOMIC_SWAP_B8 $old, $ptr, $newval",
+               [(set (i32 GPR:$old),
+                     (atomic_swap_i8 GPR:$ptr, GPR:$newval))]> {
+  let Inst{15-0} = 0;
+}
+
+def ATOMIC_SWAP_H16_PSEUDO
+    : InstRH16<(outs GPR:$old), (ins GPR:$ptr, GPR:$newval),
+               "-- ATOMIC_SWAP_H16 $old, $ptr, $newval",
+               [(set (i32 GPR:$old),
+                     (atomic_swap_i16 GPR:$ptr, GPR:$newval))]> {
+  let Inst{15-0} = 0;
+}
+} // isPseudo
+} // Predicates = [HasG4MH]
 
 def CLL : InstRH32<(outs), (ins), "cll", []> {
   let Inst{31-16} = 0xF160;
@@ -935,6 +1443,8 @@ def ADDF32_rr : InstRH_FPU3<0x460, "addf.s", fadd>;
 def SUBF32_rr : InstRH_FPU3<0x462, "subf.s", fsub>;
 def MULF32_rr : InstRH_FPU3<0x464, "mulf.s", fmul>;
 def DIVF32_rr : InstRH_FPU3<0x46E, "divf.s", fdiv>;
+def MINF_S32_rr : InstRH_FPU3<0x46A, "minf.s", fminnum>;
+def MAXF_S32_rr : InstRH_FPU3<0x468, "maxf.s", fmaxnum>;
 
 def ABSF_S32_r : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2),
                           "absf.s $reg2, $reg3",
@@ -985,6 +1495,60 @@ def FMAF_S32_rrr : InstRH32<(outs GPR:$reg3_out),
   let Constraints = "$reg3_out = $reg3";
   let Inst{31-27} = reg3;
   let Inst{26-16} = 0x4E0;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+
+def FMSF_S32_rrr : InstRH32<(outs GPR:$reg3_out),
+                            (ins GPR:$reg1, GPR:$reg2, GPR:$reg3),
+                            "fmsf.s $reg1, $reg2, $reg3",
+                            [(set (f32 GPR:$reg3_out),
+                                  (fma (f32 GPR:$reg1),
+                                       (f32 GPR:$reg2),
+                                       (fneg (f32 GPR:$reg3))))]> {
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Constraints = "$reg3_out = $reg3";
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x4E2;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+
+def FNMAF_S32_rrr : InstRH32<(outs GPR:$reg3_out),
+                             (ins GPR:$reg1, GPR:$reg2, GPR:$reg3),
+                             "fnmaf.s $reg1, $reg2, $reg3",
+                             [(set (f32 GPR:$reg3_out),
+                                   (fneg (fma (f32 GPR:$reg1),
+                                              (f32 GPR:$reg2),
+                                              (f32 GPR:$reg3))))]> {
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Constraints = "$reg3_out = $reg3";
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x4E4;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+
+def FNMSF_S32_rrr : InstRH32<(outs GPR:$reg3_out),
+                             (ins GPR:$reg1, GPR:$reg2, GPR:$reg3),
+                             "fnmsf.s $reg1, $reg2, $reg3",
+                             [(set (f32 GPR:$reg3_out),
+                                   (fneg (fma (f32 GPR:$reg1),
+                                              (f32 GPR:$reg2),
+                                              (fneg (f32 GPR:$reg3)))))]> {
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Constraints = "$reg3_out = $reg3";
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x4E6;
   let Inst{15-11} = reg2;
   let Inst{10-5}  = 0b111111;
   let Inst{4-0}   = reg1;
@@ -1042,7 +1606,7 @@ def CVTF_UWS32_r : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2),
   let Inst{4-0}   = 0b10000;
 }
 
-let isCompare = 1, Defs = [PSW], hasSideEffects = 1 in
+let isCompare = 1, Defs = [FPSR], hasSideEffects = 1 in
 def CMPF_S32 : InstRH32<(outs), (ins fcond4:$fcond, GPR:$lhs, GPR:$rhs),
                         "cmpf.s $fcond, $lhs, $rhs, 0", []> {
   bits<4> fcond;
@@ -1056,10 +1620,233 @@ def CMPF_S32 : InstRH32<(outs), (ins fcond4:$fcond, GPR:$lhs, GPR:$rhs),
   let Inst{4-0}   = rhs;
 }
 
-let Uses = [PSW], Defs = [PSW], hasSideEffects = 1 in
+let Uses = [FPSR], Defs = [PSW], hasSideEffects = 1 in
 def TRFSR32 : InstRH32<(outs), (ins), "trfsr", []> {
   let Inst{31-16} = 0x0400;
   let Inst{15-0}  = 0x07E0;
+}
+
+let Uses = [FPSR] in {
+def CMOVF_S32 : InstRH32<(outs GPR:$reg3),
+                         (ins uimm3:$fcbit, GPR:$reg1, GPR:$reg2),
+                         "cmovf.s $fcbit, $reg1, $reg2, $reg3", []> {
+  bits<3> fcbit;
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-20} = 0b1000000;
+  let Inst{19-17} = fcbit;
+  let Inst{16}    = 0;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+
+def CMOVF_D32 : InstRH32<(outs GPR64:$reg3),
+                         (ins uimm3:$fcbit, GPR64:$reg1, GPR64:$reg2),
+                         "cmovf.d $fcbit, $reg1, $reg2, $reg3", []> {
+  bits<3> fcbit;
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-20} = 0b1000001;
+  let Inst{19-17} = fcbit;
+  let Inst{16}    = 0;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+} // Uses = [FPSR]
+
+// Double-precision hardware FPU (f64 on even GPR64 pairs)
+class InstRH_FPUD3<bits<11> subop, string mnemonic, SDNode OpNode>
+    : InstRH32<(outs GPR64:$reg3), (ins GPR64:$reg2, GPR64:$reg1),
+               !strconcat(mnemonic, " $reg1, $reg2, $reg3"),
+               [(set (f64 GPR64:$reg3),
+                     (OpNode (f64 GPR64:$reg2), (f64 GPR64:$reg1)))]> {
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = subop;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+
+def ADDF_D32_rr : InstRH_FPUD3<0x470, "addf.d", fadd>;
+def SUBF_D32_rr : InstRH_FPUD3<0x472, "subf.d", fsub>;
+def MULF_D32_rr : InstRH_FPUD3<0x474, "mulf.d", fmul>;
+def DIVF_D32_rr : InstRH_FPUD3<0x47E, "divf.d", fdiv>;
+def MINF_D32_rr : InstRH_FPUD3<0x47A, "minf.d", fminnum>;
+def MAXF_D32_rr : InstRH_FPUD3<0x478, "maxf.d", fmaxnum>;
+
+def SQRTF_D32_r : InstRH32<(outs GPR64:$reg3), (ins GPR64:$reg2),
+                           "sqrtf.d $reg2, $reg3",
+                           [(set (f64 GPR64:$reg3), (fsqrt (f64 GPR64:$reg2)))]> {
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x45E;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = 0b00000;
+}
+
+def ABSF_D32_r : InstRH32<(outs GPR64:$reg3), (ins GPR64:$reg2),
+                          "absf.d $reg2, $reg3",
+                          [(set (f64 GPR64:$reg3), (fabs (f64 GPR64:$reg2)))]> {
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x458;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = 0b00000;
+}
+
+def NEGF_D32_r : InstRH32<(outs GPR64:$reg3), (ins GPR64:$reg2),
+                          "negf.d $reg2, $reg3",
+                          [(set (f64 GPR64:$reg3), (fneg (f64 GPR64:$reg2)))]> {
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x458;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = 0b00001;
+}
+
+let isCompare = 1, Defs = [FPSR], hasSideEffects = 1 in
+def CMPF_D32 : InstRH32<(outs), (ins fcond4:$fcond, GPR64:$lhs, GPR64:$rhs),
+                        "cmpf.d $fcond, $lhs, $rhs, 0", []> {
+  bits<4> fcond;
+  bits<5> lhs;
+  bits<5> rhs;
+  let Inst{31}    = 0;
+  let Inst{30-27} = fcond;
+  let Inst{26-16} = 0x430;
+  let Inst{15-11} = lhs;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = rhs;
+}
+
+def CVTF_SD32_r : InstRH32<(outs GPR64:$reg3), (ins GPR:$reg2),
+                           "cvtf.sd $reg2, $reg3",
+                           [(set (f64 GPR64:$reg3), (fpextend (f32 GPR:$reg2)))]> {
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x452;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = 0b00010;
+}
+
+def CVTF_DS32_r : InstRH32<(outs GPR:$reg3), (ins GPR64:$reg2),
+                           "cvtf.ds $reg2, $reg3",
+                           [(set (f32 GPR:$reg3), (fpround (f64 GPR64:$reg2)))]> {
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x452;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = 0b00011;
+}
+
+def CVTF_WD32_r : InstRH32<(outs GPR64:$reg3), (ins GPR:$reg2),
+                           "cvtf.wd $reg2, $reg3",
+                           [(set (f64 GPR64:$reg3), (sint_to_fp (i32 GPR:$reg2)))]> {
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x452;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = 0b00000;
+}
+
+def CVTF_UWD32_r : InstRH32<(outs GPR64:$reg3), (ins GPR:$reg2),
+                            "cvtf.uwd $reg2, $reg3",
+                            [(set (f64 GPR64:$reg3), (uint_to_fp (i32 GPR:$reg2)))]> {
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x452;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = 0b10000;
+}
+
+def TRNCF_DW32_r : InstRH32<(outs GPR:$reg3), (ins GPR64:$reg2),
+                            "trncf.dw $reg2, $reg3",
+                            [(set (i32 GPR:$reg3), (fp_to_sint (f64 GPR64:$reg2)))]> {
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x450;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = 0b00001;
+}
+
+def TRNCF_DUW32_r : InstRH32<(outs GPR:$reg3), (ins GPR64:$reg2),
+                             "trncf.duw $reg2, $reg3",
+                             [(set (i32 GPR:$reg3), (fp_to_uint (f64 GPR64:$reg2)))]> {
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x450;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = 0b10001;
+}
+
+def CVTF_LD32_r : InstRH32<(outs GPR64:$reg3), (ins GPR64:$reg2),
+                           "cvtf.ld $reg2, $reg3", []> {
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x452;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = 0b00001;
+}
+
+def CVTF_ULD32_r : InstRH32<(outs GPR64:$reg3), (ins GPR64:$reg2),
+                            "cvtf.uld $reg2, $reg3", []> {
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x452;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = 0b10001;
+}
+
+def TRNCF_DL32_r : InstRH32<(outs GPR64:$reg3), (ins GPR64:$reg2),
+                            "trncf.dl $reg2, $reg3", []> {
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x454;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = 0b00001;
+}
+
+def TRNCF_DUL32_r : InstRH32<(outs GPR64:$reg3), (ins GPR64:$reg2),
+                             "trncf.dul $reg2, $reg3", []> {
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x454;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = 0b10001;
 }
 
 def : Pat<(f32 (bitconvert (i32 GPR:$src))),
@@ -1075,14 +1862,49 @@ def : Pat<(store (f32 GPR:$val), GPR:$ptr),
 def : Pat<(store (f32 GPR:$val), (add GPR:$ptr, simm16_even_imm:$disp)),
           (ST32_w GPR:$val, GPR:$ptr, simm16_even_imm:$disp)>;
 
-def : Pat<(f32 (select (i32 GPR:$cond), (f32 GPR:$tval), (f32 GPR:$fval))),
-          (SELECT_PSEUDO GPR:$cond, GPR:$tval, GPR:$fval)>;
-
 } // Predicates = [HasFPU]
 
 //===----------------------------------------------------------------------===//
 // 48-bit Core Instructions
 //===----------------------------------------------------------------------===//
+
+let mayLoad = 1 in
+def LD48_dw : InstRH48<(outs GPR64:$reg3), (ins GPR:$reg1, simm23:$disp),
+                       "ld.dw $disp[$reg1], $reg3", []> {
+  bits<5>  reg1;
+  bits<5>  reg3;
+  bits<23> disp;
+  let Inst{47-32} = disp{22-7};
+  let Inst{31-27} = reg3;
+  let Inst{26-21} = disp{6-1};
+  let Inst{20-16} = 0b01001;
+  let Inst{15-5}  = 0b00000111101;
+  let Inst{4-0}   = reg1;
+}
+
+let mayStore = 1 in
+def ST48_dw : InstRH48<(outs), (ins GPR64:$reg3, GPR:$reg1, simm23:$disp),
+                       "st.dw $reg3, $disp[$reg1]", []> {
+  bits<5>  reg1;
+  bits<5>  reg3;
+  bits<23> disp;
+  let Inst{47-32} = disp{22-7};
+  let Inst{31-27} = reg3;
+  let Inst{26-21} = disp{6-1};
+  let Inst{20-16} = 0b01111;
+  let Inst{15-5}  = 0b00000111101;
+  let Inst{4-0}   = reg1;
+}
+
+let Predicates = [HasFPU] in {
+def : Pat<(f64 (load GPR:$ptr)), (LD48_dw GPR:$ptr, 0)>;
+def : Pat<(f64 (load (add GPR:$ptr, simm23_word_imm:$disp))),
+          (LD48_dw GPR:$ptr, simm23_word_imm:$disp)>;
+def : Pat<(store (f64 GPR64:$val), GPR:$ptr),
+          (ST48_dw GPR64:$val, GPR:$ptr, 0)>;
+def : Pat<(store (f64 GPR64:$val), (add GPR:$ptr, simm23_word_imm:$disp)),
+          (ST48_dw GPR64:$val, GPR:$ptr, simm23_word_imm:$disp)>;
+}
 
 def MOV48_ri : InstRH48<(outs GPR:$reg1), (ins simm32:$imm32),
                         "mov $imm32, $reg1",

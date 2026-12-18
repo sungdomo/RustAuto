@@ -18,6 +18,27 @@ using namespace llvm;
 
 namespace {
 
+static unsigned mapRH850IntCC(ISD::CondCode CC) {
+  // RH850 condition codes (RH850G4MH SW UM Table 2.4):
+  // Z=0x2, NZ=0xA, LT=0x6, GE=0xE, C/L=0x1, NC/NL=0x9.
+  switch (CC) {
+  case ISD::SETEQ:
+    return 0x2;
+  case ISD::SETNE:
+    return 0xA;
+  case ISD::SETLT:
+    return 0x6;
+  case ISD::SETGE:
+    return 0xE;
+  case ISD::SETULT:
+    return 0x1;
+  case ISD::SETUGE:
+    return 0x9;
+  default:
+    llvm_unreachable("Unsupported RH850 integer condition code");
+  }
+}
+
 static void mapRH850FloatCC(ISD::CondCode CC, unsigned &FCond,
                             bool &BranchOnZ) {
   switch (CC) {
@@ -101,6 +122,34 @@ public:
     return SelectionDAGISel::runOnMachineFunction(MF);
   }
 
+  SDNode *emitIntCmp(const SDLoc &dl, SDValue LHS, SDValue RHS) {
+    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+      int64_t Imm = CN->getSExtValue();
+      if (isInt<5>(Imm))
+        return CurDAG->getMachineNode(
+            RH850::CMP16_ri, dl, MVT::Glue, LHS,
+            CurDAG->getTargetConstant(Imm, dl, MVT::i32));
+    }
+    return CurDAG->getMachineNode(RH850::CMP16_rr, dl, MVT::Glue, LHS, RHS);
+  }
+
+  SDNode *emitCMOV(const SDLoc &dl, EVT VT, unsigned CCImm, SDValue TVal,
+                   SDValue FVal, SDValue Glue) {
+    SDValue CC = CurDAG->getTargetConstant(CCImm, dl, MVT::i32);
+    if (VT == MVT::f64)
+      return CurDAG->getMachineNode(RH850::CMOV64_PSEUDO, dl, MVT::f64,
+                                    {CC, TVal, FVal, Glue});
+    if (auto *CN = dyn_cast<ConstantSDNode>(TVal)) {
+      int64_t Imm = CN->getSExtValue();
+      if (isInt<5>(Imm))
+        return CurDAG->getMachineNode(
+            RH850::CMOV32_rir, dl, VT,
+            {CC, CurDAG->getTargetConstant(Imm, dl, MVT::i32), FVal, Glue});
+    }
+    return CurDAG->getMachineNode(RH850::CMOV32_rrr, dl, VT,
+                                  {CC, TVal, FVal, Glue});
+  }
+
   void Select(SDNode *N) override {
     if (N->isMachineOpcode()) {
       N->setNodeId(-1);
@@ -125,15 +174,141 @@ public:
           (N->getOpcode() == ISD::SDIV || N->getOpcode() == ISD::SREM);
       bool IsRem =
           (N->getOpcode() == ISD::SREM || N->getOpcode() == ISD::UREM);
+      unsigned Opc =
+          Subtarget->hasFixedDiv()
+              ? (IsSigned ? RH850::DIV32_rr : RH850::DIVU32_rr)
+              : (IsSigned ? RH850::DIVQ32_rr : RH850::DIVQU32_rr);
       SDNode *Div = CurDAG->getMachineNode(
-          IsSigned ? RH850::DIVQ32_rr : RH850::DIVQU32_rr, dl, MVT::i32,
-          MVT::i32, N->getOperand(1), N->getOperand(0));
+          Opc, dl, MVT::i32, MVT::i32, N->getOperand(1), N->getOperand(0));
       ReplaceUses(SDValue(N, 0), SDValue(Div, IsRem ? 1 : 0));
       CurDAG->RemoveDeadNode(N);
       return;
     }
+    case ISD::SMUL_LOHI:
+    case ISD::UMUL_LOHI: {
+      unsigned Opc = (N->getOpcode() == ISD::SMUL_LOHI) ? RH850::MUL32_rrr
+                                                        : RH850::MULU32_rrr;
+      ReplaceNode(N, CurDAG->getMachineNode(Opc, dl, MVT::i32, MVT::i32,
+                                            N->getOperand(0),
+                                            N->getOperand(1)));
+      return;
+    }
+    case ISD::MULHS:
+    case ISD::MULHU: {
+      unsigned Opc = (N->getOpcode() == ISD::MULHS) ? RH850::MUL32_rrr
+                                                     : RH850::MULU32_rrr;
+      SDNode *Mul = CurDAG->getMachineNode(Opc, dl, MVT::i32, MVT::i32,
+                                           N->getOperand(0), N->getOperand(1));
+      ReplaceUses(SDValue(N, 0), SDValue(Mul, 1));
+      CurDAG->RemoveDeadNode(N);
+      return;
+    }
+    case ISD::ADDC: {
+      if (auto *CN = dyn_cast<ConstantSDNode>(N->getOperand(1))) {
+        int64_t Imm = CN->getSExtValue();
+        if (isInt<16>(Imm)) {
+          ReplaceNode(N, CurDAG->getMachineNode(
+                             RH850::ADDI32_ri, dl, MVT::i32, MVT::Glue,
+                             N->getOperand(0),
+                             CurDAG->getTargetConstant(Imm, dl, MVT::i32)));
+          return;
+        }
+      }
+      ReplaceNode(N, CurDAG->getMachineNode(RH850::ADD16_rr, dl, MVT::i32,
+                                            MVT::Glue, N->getOperand(0),
+                                            N->getOperand(1)));
+      return;
+    }
+    case ISD::SUBC: {
+      ReplaceNode(N, CurDAG->getMachineNode(RH850::SUB16_rr, dl, MVT::i32,
+                                            MVT::Glue, N->getOperand(0),
+                                            N->getOperand(1)));
+      return;
+    }
+    case ISD::ADDE:
+    case ISD::SUBE: {
+      unsigned Opc =
+          (N->getOpcode() == ISD::ADDE) ? RH850::ADF32_rrr : RH850::SBF32_rrr;
+      SDValue CC = CurDAG->getTargetConstant(0x1, dl, MVT::i32);
+      ReplaceNode(N, CurDAG->getMachineNode(
+                         Opc, dl, MVT::i32, MVT::Glue,
+                         {CC, N->getOperand(1), N->getOperand(0),
+                          N->getOperand(2)}));
+      return;
+    }
+    case ISD::CTLZ_ZERO_UNDEF:
+    case ISD::CTTZ_ZERO_UNDEF: {
+      unsigned SchOpc = (N->getOpcode() == ISD::CTLZ_ZERO_UNDEF)
+                            ? RH850::SCH1L32_r
+                            : RH850::SCH1R32_r;
+      SDNode *Sch =
+          CurDAG->getMachineNode(SchOpc, dl, MVT::i32, N->getOperand(0));
+      ReplaceNode(N, CurDAG->getMachineNode(
+                         RH850::ADDI32_ri, dl, MVT::i32, SDValue(Sch, 0),
+                         CurDAG->getTargetConstant(-1, dl, MVT::i32)));
+      return;
+    }
+    case ISD::CTLZ:
+    case ISD::CTTZ: {
+      unsigned SchOpc =
+          (N->getOpcode() == ISD::CTLZ) ? RH850::SCH1L32_r : RH850::SCH1R32_r;
+      SDNode *Sch =
+          CurDAG->getMachineNode(SchOpc, dl, MVT::i32, N->getOperand(0));
+      SDNode *Sub1 = CurDAG->getMachineNode(
+          RH850::ADDI32_ri, dl, MVT::i32, MVT::Glue, SDValue(Sch, 0),
+          CurDAG->getTargetConstant(-1, dl, MVT::i32));
+      SDNode *C32 = CurDAG->getMachineNode(
+          RH850::MOV48_ri, dl, MVT::i32,
+          CurDAG->getTargetConstant(32, dl, MVT::i32));
+      SDValue CC_S = CurDAG->getTargetConstant(0x4, dl, MVT::i32);
+      ReplaceNode(N, CurDAG->getMachineNode(
+                         RH850::CMOV32_rrr, dl, MVT::i32,
+                         {CC_S, SDValue(C32, 0), SDValue(Sub1, 0),
+                          SDValue(Sub1, 1)}));
+      return;
+    }
+    case ISD::SELECT: {
+      EVT VT = N->getValueType(0);
+      SDNode *Cmp = CurDAG->getMachineNode(
+          RH850::CMP16_ri, dl, MVT::Glue, N->getOperand(0),
+          CurDAG->getTargetConstant(0, dl, MVT::i32));
+      ReplaceNode(N, emitCMOV(dl, VT, 0xA, N->getOperand(1), N->getOperand(2),
+                              SDValue(Cmp, 0)));
+      return;
+    }
     case ISD::ConstantFP: {
       auto *CFP = cast<ConstantFPSDNode>(N);
+      if (N->getValueType(0) == MVT::f64) {
+        uint64_t Bits =
+            CFP->getValueAPF().bitcastToAPInt().getZExtValue();
+        uint32_t LoBits = static_cast<uint32_t>(Bits);
+        uint32_t HiBits = static_cast<uint32_t>(Bits >> 32);
+        auto makeConst32 = [&](uint32_t W) -> SDValue {
+          int32_t SW = static_cast<int32_t>(W);
+          if (isInt<5>(SW))
+            return SDValue(
+                CurDAG->getMachineNode(
+                    RH850::MOV16_ri, dl, MVT::i32,
+                    CurDAG->getTargetConstant(SW, dl, MVT::i32)),
+                0);
+          return SDValue(
+              CurDAG->getMachineNode(
+                  RH850::MOV48_ri, dl, MVT::i32,
+                  CurDAG->getTargetConstant(W, dl, MVT::i32)),
+              0);
+        };
+        SDValue Lo = makeConst32(LoBits);
+        SDValue Hi = makeConst32(HiBits);
+        SDValue Ops[] = {
+            CurDAG->getTargetConstant(RH850::GPR64RegClassID, dl, MVT::i32),
+            Lo,
+            CurDAG->getTargetConstant(RH850::sub_even, dl, MVT::i32),
+            Hi,
+            CurDAG->getTargetConstant(RH850::sub_odd, dl, MVT::i32)};
+        ReplaceNode(N, CurDAG->getMachineNode(TargetOpcode::REG_SEQUENCE, dl,
+                                              MVT::f64, Ops));
+        return;
+      }
       uint32_t Bits = static_cast<uint32_t>(
           CFP->getValueAPF().bitcastToAPInt().getZExtValue());
       int32_t SBits = static_cast<int32_t>(Bits);
@@ -156,8 +331,7 @@ public:
       SDValue RHS = N->getOperand(3);
       SDValue Dest = N->getOperand(4);
 
-      SDNode *Cmp =
-          CurDAG->getMachineNode(RH850::CMP16_rr, dl, MVT::Glue, LHS, RHS);
+      SDNode *Cmp = emitIntCmp(dl, LHS, RHS);
 
       unsigned Opc = 0;
       switch (CC) {
@@ -193,38 +367,25 @@ public:
       SDValue LHS = N->getOperand(1);
       SDValue RHS = N->getOperand(2);
 
-      SDNode *Cmp =
-          CurDAG->getMachineNode(RH850::CMP16_rr, dl, MVT::Glue, LHS, RHS);
-
-      // RH850 condition codes (RH850G4MH SW UM Table 2.4):
-      // Z=0x2, NZ=0xA, LT=0x6, GE=0xE, C/L=0x1, NC/NL=0x9.
-      unsigned CondCodeImm = 0;
-      switch (CC) {
-      case ISD::SETEQ:
-        CondCodeImm = 0x2;
-        break;
-      case ISD::SETNE:
-        CondCodeImm = 0xA;
-        break;
-      case ISD::SETLT:
-        CondCodeImm = 0x6;
-        break;
-      case ISD::SETGE:
-        CondCodeImm = 0xE;
-        break;
-      case ISD::SETULT:
-        CondCodeImm = 0x1;
-        break;
-      case ISD::SETUGE:
-        CondCodeImm = 0x9;
-        break;
-      default:
-        llvm_unreachable("Unsupported RH850 SETCC condition code");
-      }
-
-      SDValue CCImm = CurDAG->getTargetConstant(CondCodeImm, dl, MVT::i32);
+      SDNode *Cmp = emitIntCmp(dl, LHS, RHS);
+      SDValue CCImm =
+          CurDAG->getTargetConstant(mapRH850IntCC(CC), dl, MVT::i32);
       ReplaceNode(N, CurDAG->getMachineNode(RH850::SETF32, dl, MVT::i32,
                                             CCImm, SDValue(Cmp, 0)));
+      return;
+    }
+    case RH850ISD::SELECT_CC: {
+      EVT VT = N->getValueType(0);
+      SDValue LHS = N->getOperand(0);
+      SDValue RHS = N->getOperand(1);
+      SDValue TVal = N->getOperand(2);
+      SDValue FVal = N->getOperand(3);
+      auto CC = static_cast<ISD::CondCode>(
+          cast<ConstantSDNode>(N->getOperand(4))->getZExtValue());
+
+      SDNode *Cmp = emitIntCmp(dl, LHS, RHS);
+      ReplaceNode(N, emitCMOV(dl, VT, mapRH850IntCC(CC), TVal, FVal,
+                              SDValue(Cmp, 0)));
       return;
     }
     case RH850ISD::FBR_CC: {
@@ -240,7 +401,9 @@ public:
       mapRH850FloatCC(CC, FCond, BranchOnZ);
 
       SDValue FCondImm = CurDAG->getTargetConstant(FCond, dl, MVT::i32);
-      SDNode *Cmp = CurDAG->getMachineNode(RH850::CMPF_S32, dl, MVT::Glue,
+      unsigned CmpOpc = (LHS.getValueType() == MVT::f64) ? RH850::CMPF_D32
+                                                         : RH850::CMPF_S32;
+      SDNode *Cmp = CurDAG->getMachineNode(CmpOpc, dl, MVT::Glue,
                                            FCondImm, LHS, RHS);
       SDNode *Trfsr = CurDAG->getMachineNode(RH850::TRFSR32, dl, MVT::Glue,
                                              SDValue(Cmp, 0));
@@ -260,7 +423,9 @@ public:
       mapRH850FloatCC(CC, FCond, BranchOnZ);
 
       SDValue FCondImm = CurDAG->getTargetConstant(FCond, dl, MVT::i32);
-      SDNode *Cmp = CurDAG->getMachineNode(RH850::CMPF_S32, dl, MVT::Glue,
+      unsigned CmpOpc = (LHS.getValueType() == MVT::f64) ? RH850::CMPF_D32
+                                                         : RH850::CMPF_S32;
+      SDNode *Cmp = CurDAG->getMachineNode(CmpOpc, dl, MVT::Glue,
                                            FCondImm, LHS, RHS);
       SDNode *Trfsr = CurDAG->getMachineNode(RH850::TRFSR32, dl, MVT::Glue,
                                              SDValue(Cmp, 0));
@@ -268,6 +433,34 @@ public:
       SDValue CCImm = CurDAG->getTargetConstant(SetfCC, dl, MVT::i32);
       ReplaceNode(N, CurDAG->getMachineNode(RH850::SETF32, dl, MVT::i32,
                                             CCImm, SDValue(Trfsr, 0)));
+      return;
+    }
+    case RH850ISD::FSELECT_CC: {
+      EVT VT = N->getValueType(0);
+      SDValue LHS = N->getOperand(0);
+      SDValue RHS = N->getOperand(1);
+      SDValue TVal = N->getOperand(2);
+      SDValue FVal = N->getOperand(3);
+      auto CC = static_cast<ISD::CondCode>(
+          cast<ConstantSDNode>(N->getOperand(4))->getZExtValue());
+
+      unsigned FCond = 0;
+      bool BranchOnZ = true;
+      mapRH850FloatCC(CC, FCond, BranchOnZ);
+      if (!BranchOnZ)
+        std::swap(TVal, FVal);
+
+      SDValue FCondImm = CurDAG->getTargetConstant(FCond, dl, MVT::i32);
+      unsigned CmpOpc = (LHS.getValueType() == MVT::f64) ? RH850::CMPF_D32
+                                                         : RH850::CMPF_S32;
+      SDNode *Cmp =
+          CurDAG->getMachineNode(CmpOpc, dl, MVT::Glue, FCondImm, LHS, RHS);
+      SDValue FCBit0 = CurDAG->getTargetConstant(0, dl, MVT::i32);
+      unsigned CmovOpc =
+          (VT == MVT::f64) ? RH850::CMOVF_D32 : RH850::CMOVF_S32;
+      ReplaceNode(N, CurDAG->getMachineNode(
+                         CmovOpc, dl, VT,
+                         {FCBit0, TVal, FVal, SDValue(Cmp, 0)}));
       return;
     }
     default:

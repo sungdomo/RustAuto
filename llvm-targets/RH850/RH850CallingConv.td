@@ -8,12 +8,14 @@
 def CC_RH850_CCRH : CallingConv<[
   CCIfType<[i8, i16], CCPromoteToType<i32>>,
   CCCustom<"CC_RH850_Split64">,
+  CCCustom<"CC_RH850_F64">,
   CCIfType<[i32, f32], CCAssignToReg<[R6, R7, R8, R9]>>,
   CCAssignToStack<4, 4>
 ]>;
 
 def RetCC_RH850_CCRH : CallingConv<[
   CCIfType<[i8, i16], CCPromoteToType<i32>>,
+  CCIfType<[f64], CCAssignToReg<[R10_R11]>>,
   CCIfType<[i32, f32], CCAssignToReg<[R10, R11]>>
 ]>;
 

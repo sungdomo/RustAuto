@@ -64,7 +64,28 @@ void RH850MCCodeEmitter::encodeInstruction(const MCInst &MI,
                                            const MCSubtargetInfo &STI) const {
   const MCInstrDesc &Desc = MCII.get(MI.getOpcode());
   unsigned Size = Desc.getSize();
-  uint64_t Bits = getBinaryCodeForInstr(MI, Fixups, STI);
+  uint64_t Bits = 0;
+  if (MI.getOpcode() == RH850::BINS32) {
+    const MCRegisterInfo *MRI = Ctx.getRegisterInfo();
+    unsigned Reg2 = MRI->getEncodingValue(MI.getOperand(0).getReg());
+    unsigned Reg1 = MRI->getEncodingValue(MI.getOperand(2).getReg());
+    unsigned Pos = static_cast<unsigned>(MI.getOperand(3).getImm());
+    unsigned Width = static_cast<unsigned>(MI.getOperand(4).getImm());
+    unsigned Msb = Pos + Width - 1;
+    unsigned Lsb = Pos;
+    unsigned SubOp = (Msb >= 16 && Lsb >= 16) ? 0b0001001u
+                     : (Msb >= 16)            ? 0b0001011u
+                                              : 0b0001101u;
+    Bits = ((static_cast<uint64_t>(Msb) & 0xFu) << 28) |
+           ((static_cast<uint64_t>((Lsb >> 3) & 1u)) << 27) |
+           (static_cast<uint64_t>(SubOp) << 20) |
+           ((static_cast<uint64_t>(Lsb) & 7u) << 17) |
+           ((static_cast<uint64_t>(Reg2) & 0x1Fu) << 11) |
+           (0b111111ull << 5) |
+           (static_cast<uint64_t>(Reg1) & 0x1Fu);
+  } else {
+    Bits = getBinaryCodeForInstr(MI, Fixups, STI);
+  }
 
   if (Size == 2) {
     support::endian::write(CB, static_cast<uint16_t>(Bits),

@@ -30,6 +30,7 @@ private:
   void printOperand(const MCInst *MI, unsigned OpNo, raw_ostream &O);
   void printRegList(const MCInst *MI, unsigned OpNo, raw_ostream &O);
   void printFloatCond(const MCInst *MI, unsigned OpNo, raw_ostream &O);
+  void printCondCode(const MCInst *MI, unsigned OpNo, raw_ostream &O);
 };
 
 } // end namespace llvm
