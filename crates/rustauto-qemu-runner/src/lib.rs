@@ -538,4 +538,43 @@ mod tests {
             preview_log(&res.raw_log)
         );
     }
+
+    #[test]
+    fn test_lld_linked_tricore_fpu_exec_on_qemu() {
+        let elf_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("build")
+            .join("rustc")
+            .join("tricore_fpu_exec.elf");
+        if !elf_path.exists() {
+            eprintln!(
+                "Skipping test_lld_linked_tricore_fpu_exec_on_qemu: {} not built yet",
+                elf_path.display()
+            );
+            return;
+        }
+
+        let elf_bytes = fs::read(&elf_path).expect("failed to read tricore_fpu_exec.elf");
+        let report = validate_for_arch(&elf_bytes, Architecture::TriCore)
+            .expect("LLD-linked TriCore FPU ELF failed validation");
+        assert_eq!(report.entry, TRICORE_TESTBOARD_ENTRY);
+        let halt_pc = find_symbol_value_elf32(&elf_bytes, "_halt")
+            .expect("failed to inspect ELF symtab")
+            .expect("missing _halt symbol in tricore_fpu_exec.elf");
+
+        let res = run_tricore_elf_smoke_at(&elf_bytes, "tc37x", Some(halt_pc), 600)
+            .expect("QEMU execution of LLD-linked TriCore FPU ELF failed");
+        assert!(
+            res.pc_visited_entry,
+            "expected QEMU trace to visit _start 0x80000000; log:\n{}",
+            preview_log(&res.raw_log)
+        );
+        assert_eq!(
+            res.d2_value,
+            Some(42),
+            "expected d2 == 42 from LLD-linked #![no_std] TriCore FPU ELF; log:\n{}",
+            preview_log(&res.raw_log)
+        );
+    }
 }

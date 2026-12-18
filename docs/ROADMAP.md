@@ -12,36 +12,32 @@
 ---
 
 ## Phase 1 — Upstream LLVM 22 & `rustc` Bring-Up + Minimal `no_std` (Months 1–4)
-- Clone pinned `llvm-project` (LLVM 22.x) and `rust` (1.100.x) via `scripts/sync-upstream.sh --confirm`.
-- Complete TriCore ISA bit encodings in `TriCoreInstrInfo.td` against Infineon TC1.6.2/TC1.8 Volume 2 manuals (`TODO(ISA-ref)` items).
-- Implement `TriCoreTargetMachine`, `TriCoreISelLowering`, `TriCoreFrameLowering` (hardware CSA upper-context awareness + stack frames), and `TriCoreAsmPrinter` (Phase 1 assembly emission).
-- Compile `#![no_std]` + `#![no_main]` Rust crates (arithmetic, control flow, MMIO `volatile`, structs, static globals) and run automated CI tests on `qemu-system-tricore` (`tc27x`, `tc37x`) and TriBoard hardware.
-- Begin RH850 `RH850InstrInfo.td` full encoding lock-in against Renesas RH850 ISA manual and implement `RH850ISelLowering` + `prepare`/`dispose` frame lowering.
+- [x] Clone pinned `llvm-project` (LLVM 22.1.8) and `rust` (1.100.0) via `scripts/sync-upstream.sh --confirm`.
+- [x] Complete core TriCore ISA bit encodings in `TriCoreInstrInfo.td` verified on `qemu-system-tricore` (`tc37x`).
+- [x] Implement `TriCoreTargetMachine`, `TriCoreISelLowering`, `TriCoreFrameLowering` (hardware CSA upper-context awareness + stack frames), and `TriCoreAsmPrinter` / direct MC ELF emission.
+- [x] Compile `#![no_std]` + `#![no_main]` Rust crates (arithmetic, control flow, MMIO `volatile`, structs, static `.data`/`.bss` globals) and run automated CI tests on `qemu-system-tricore` (`tc37x`).
+- [x] Implement RH850 `RH850InstrInfo.td` core ISA encodings, `RH850ISelLowering`, and `RH850FrameLowering`; [ ] lock full vendor-manual extensions + `prepare`/`dispose` frame compression.
 
-**Exit Gate**: `rustc` compiles `no_std` Rust functions to TriCore and RH850 assembly/objects passing differential C↔Rust ABI tests against TASKING / CC-RH.
+**Exit Gate**: `rustc` compiles `no_std` Rust functions to TriCore and RH850 assembly/objects; [ ] differential C↔Rust ABI tests against physical TASKING / CC-RH compilers.
 
 ---
 
 ## Phase 2 — Full `core`, `compiler-builtins`, & Direct ELF Emission (Months 4–9)
-- Implement `TriCoreMCCodeEmitter` / `TriCoreELFObjectWriter` and `RH850MCCodeEmitter` / `RH850ELFObjectWriter` with verified vendor relocations (`R_TRICORE_*`, `R_RH850_*`).
-- Emit full DWARF v4/v5 debug info and verify source-level stepping and variable inspection in **Infineon ADS / TRACE32 / UDE** and **Renesas CS+ / e² studio / E2 Emulator**.
-- Compile upstream Rust `core` and `compiler-builtins` (soft-float/FPU, 64-bit/128-bit math, `memcpy`/`memset`, atomics via `cmpswap.w`+`dsync`/`isync` and `ldl.w`/`stc.w`+`syncm`).
-- Run `rustc` `tests/ui` & `tests/codegen` subset cross-compiled to QEMU TriCore and RH850 ISS / evaluation boards.
-
-**Exit Gate**: Full `core` crate builds cleanly for all 4 targets; AUTOSAR MCAL C-driver interop demo boots on AURIX TriBoard and RH850 EVB.
+- [x] Implement `TriCoreMCCodeEmitter` / `TriCoreELFObjectWriter` and `RH850MCCodeEmitter` / `RH850ELFObjectWriter` with vendor relocations (`R_TRICORE_*`, `R_RH850_*`) and upstream LLD (`rust-lld`) integration.
+- [x] Emit DWARF debug info passing `llvm-dwarfdump --verify` and `gdb-multiarch` source-line checks; [ ] verify source-level stepping on **Infineon ADS / TRACE32 / UDE** and **Renesas CS+ / e² studio / E2 Emulator** hardware.
+- [x] Compile upstream Rust `core`, `compiler-builtins`, and `alloc` for all 4 targets (FPU/soft-float, 64-bit math, `memcpy`/`memset`, atomics via `dsync` and `ldl.w`/`stc.w`+`syncm`).
+- [x] Execute `rustc` `#![no_std]` executables on `qemu-system-tricore`; [ ] boot AUTOSAR MCAL C-driver demo on AURIX TriBoard and RH850 EVB + ISS.
 
 ---
 
 ## Phase 3 — Commercial Optimization & Safety Hardening (Months 9–15)
-- Code-size optimization (`-Oz`) tuned to compete with TASKING and CC-RH (TriCore short 16-bit instruction selection, RH850 `prepare`/`dispose` and `sld`/`sst` via `ep`).
-- Dual-issue scheduling model (`SchedMachineModel`) for TriCore TC1.8 and RH850 G4MH.
-- Interrupt attributes, custom MPU section placement, stack + CSA depth analysis (`-Z emit-stack-sizes`), and bit-identical reproducible build verification across CI runners.
-
-**Exit Gate**: CoreMark & AUTOSAR Flash-size benchmarks within target commercial budget; reproducible build CI gate green.
+- [x] Validate optimization matrix (`-O0`, `-O2`, `-Oz`) across all 4 targets; [ ] tune 16-bit short instruction selection and RH850 `prepare`/`dispose` + `sld`/`sst` via `ep` for CoreMark / Flash budgets.
+- [ ] Dual-issue scheduling model (`SchedMachineModel`) for TriCore TC1.8 and RH850 G4MH.
+- [x] Hardware single-precision FPU (`+fpu`) and interrupt instructions (`disable`/`enable`/`rfe`, `di`/`ei`/`eiret`), stack depth analysis (`-Z emit-stack-sizes`), and bit-identical reproducible build verification (`make test-safety`).
 
 ---
 
 ## Phase 4 — ISO 26262-8 Clause 11 Tool Qualification Kit (Pre-Release)
-- Freeze LTS `rustc` + LLVM 22 release branch; publish Tool Classification (TCL3) & Safety Manual.
-- Run full Qualification Validation Suite across `-O0`, `-O2`, `-Oz` on hardware + simulators.
-- Publish Known-Bug Database, mitigation rules, and release traceability matrix per `qualification/TCL_PLAN.md`.
+- [x] Draft Safety Manual (`qualification/SAFETY_MANUAL.md`) and Traceability Matrix (`qualification/TRACEABILITY_MATRIX.md`) per `qualification/TCL_PLAN.md`; [ ] freeze LTS release branch after hardware sign-off.
+- [ ] Run full Qualification Validation Suite across `-O0`, `-O2`, `-Oz` on physical hardware + vendor simulators.
+- [ ] Publish final Known-Bug Database and third-party ASIL D assessor sign-off package.

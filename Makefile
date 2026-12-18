@@ -22,7 +22,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env verify-tblgen build-llc build-sysroot test-codegen test-rustc test-core test-link test-alloc test-abi test-safety test qemu-smoke clean
+.PHONY: all check-env verify-tblgen build-llc build-sysroot test-codegen test-rustc test-core test-link test-alloc test-abi test-fpu test-opt-levels test-safety test qemu-smoke clean
 
 all: check-env verify-tblgen test
 
@@ -221,6 +221,41 @@ test-abi: build-sysroot
 	grep -q "r10" build/rustc/rh850_probe.txt
 	grep -q "r11" build/rustc/rh850_probe.txt
 	@echo "Vendor ABI register-pair alignment tests passed for TriCore EABI and RH850 CC-RH."
+
+test-fpu: test-link
+	@mkdir -p build/rustc
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 --emit=asm -O --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/fpu_smoke.rs -o build/rustc/fpu_smoke.tricore.s
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 --emit=obj -O --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/fpu_smoke.rs -o build/rustc/fpu_smoke.tricore.o
+	for insn in "add\.f" "sub\.f" "mul\.f" "div\.f" "cmp\.f" "itof" "ftoiz" "utof" "ftouz" "disable" "enable"; do \
+		grep -q "$$insn" build/rustc/fpu_smoke.tricore.s; \
+	done
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=asm -O --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/fpu_smoke.rs -o build/rustc/fpu_smoke.rh850.s
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=obj -O --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/fpu_smoke.rs -o build/rustc/fpu_smoke.rh850.o
+	for insn in "addf\.s" "subf\.s" "mulf\.s" "divf\.s" "cvtf\.ws" "trncf\.sw" "di" "ei"; do \
+		grep -q "$$insn" build/rustc/fpu_smoke.rh850.s; \
+	done
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -O --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/rustc/tricore_fpu_exec.rs -o build/rustc/tricore_fpu_exec.elf
+	readelf -h build/rustc/tricore_fpu_exec.elf | grep -q "EXEC (Executable file)"
+	readelf -h build/rustc/tricore_fpu_exec.elf | grep -q "Siemens Tricore"
+	$(LLVM_DWARFDUMP) --verify build/rustc/tricore_fpu_exec.elf
+	@echo "Hardware FPU (+fpu) and interrupt tests passed for TriCore and RH850."
+
+test-opt-levels: build-sysroot
+	@mkdir -p build/rustc/opt_matrix
+	@set -e; for tgt in $(SYSROOT_TARGETS); do \
+		case "$$tgt" in \
+			tricore-*) expected="Siemens Tricore" ;; \
+			rh850-*) expected="Renesas V850 (using RH850 ABI)" ;; \
+		esac; \
+		for opt in 0 2 z; do \
+			echo "[opt-matrix] $$tgt -C opt-level=$$opt"; \
+			$(RUSTC_STAGE1) --target $$tgt --edition 2024 --emit=obj -C opt-level=$$opt --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib tests/rustc/fpu_smoke.rs -o build/rustc/opt_matrix/fpu_$$tgt-O$$opt.o; \
+			readelf -h build/rustc/opt_matrix/fpu_$$tgt-O$$opt.o | grep -q "$$expected"; \
+			$(RUSTC_STAGE1) --target $$tgt --edition 2024 --emit=obj -C opt-level=$$opt --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/opt_matrix/core_$$tgt-O$$opt.o; \
+			readelf -h build/rustc/opt_matrix/core_$$tgt-O$$opt.o | grep -q "$$expected"; \
+		done; \
+	done
+	@echo "Optimization matrix (-O0, -O2, -Oz) passed across all 4 targets."
 
 test-safety: test-link
 	@mkdir -p build/rustc

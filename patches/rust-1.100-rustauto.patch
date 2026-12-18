@@ -1,3 +1,61 @@
+diff --git a/compiler/rustc_ast_lowering/src/asm.rs b/compiler/rustc_ast_lowering/src/asm.rs
+index 92b3f77ce..33bd56478 100644
+--- a/compiler/rustc_ast_lowering/src/asm.rs
++++ b/compiler/rustc_ast_lowering/src/asm.rs
+@@ -51,6 +51,8 @@ pub(crate) fn lower_inline_asm(
+                     | asm::InlineAsmArch::S390x
+                     | asm::InlineAsmArch::PowerPC
+                     | asm::InlineAsmArch::PowerPC64
++                    | asm::InlineAsmArch::Rh850
++                    | asm::InlineAsmArch::TriCore
+             );
+             if !is_stable
+                 && !self.tcx.features().asm_experimental_arch()
+diff --git a/compiler/rustc_codegen_llvm/src/asm.rs b/compiler/rustc_codegen_llvm/src/asm.rs
+index 218887205..3ca679d4c 100644
+--- a/compiler/rustc_codegen_llvm/src/asm.rs
++++ b/compiler/rustc_codegen_llvm/src/asm.rs
+@@ -322,6 +322,7 @@ fn codegen_inline_asm(
+                 InlineAsmArch::CSKY => {
+                     constraints.push("~{psr}".to_string());
+                 }
++                InlineAsmArch::Rh850 | InlineAsmArch::TriCore => {}
+             }
+         }
+         if !options.contains(InlineAsmOptions::NOMEM) {
+@@ -904,6 +905,10 @@ fn reg_to_llvm(reg: InlineAsmRegOrRegClass, layout: Option<&TyAndLayout<'_>>) ->
+             M68k(M68kInlineAsmRegClass::reg_data) => "d",
+             CSKY(CSKYInlineAsmRegClass::reg) => "r",
+             CSKY(CSKYInlineAsmRegClass::freg) => "f",
++            Rh850(Rh850InlineAsmRegClass::reg) => "r",
++            TriCore(TriCoreInlineAsmRegClass::reg) => "r",
++            TriCore(TriCoreInlineAsmRegClass::reg_data) => "d",
++            TriCore(TriCoreInlineAsmRegClass::reg_addr) => "a",
+             SpirV(SpirVInlineAsmRegClass::reg) => bug!("LLVM backend does not support SPIR-V"),
+             Err => unreachable!(),
+         }
+@@ -1021,6 +1026,8 @@ fn modifier_to_llvm(
+         SpirV(SpirVInlineAsmRegClass::reg) => bug!("LLVM backend does not support SPIR-V"),
+         M68k(_) => None,
+         CSKY(_) => None,
++        Rh850(_) => None,
++        TriCore(_) => None,
+         Err => unreachable!(),
+     }
+ }
+@@ -1134,6 +1141,12 @@ fn dummy_output_type<'ll>(cx: &CodegenCx<'ll, '_>, reg: InlineAsmRegClass) -> &'
+         M68k(M68kInlineAsmRegClass::reg_data) => cx.type_i32(),
+         CSKY(CSKYInlineAsmRegClass::reg) => cx.type_i32(),
+         CSKY(CSKYInlineAsmRegClass::freg) => cx.type_f32(),
++        Rh850(Rh850InlineAsmRegClass::reg) => cx.type_i32(),
++        TriCore(
++            TriCoreInlineAsmRegClass::reg
++            | TriCoreInlineAsmRegClass::reg_data
++            | TriCoreInlineAsmRegClass::reg_addr,
++        ) => cx.type_i32(),
+         SpirV(SpirVInlineAsmRegClass::reg) => bug!("LLVM backend does not support SPIR-V"),
+         Err => unreachable!(),
+     }
 diff --git a/compiler/rustc_codegen_llvm/src/va_arg.rs b/compiler/rustc_codegen_llvm/src/va_arg.rs
 index 8408e2eef..d7fd85de8 100644
 --- a/compiler/rustc_codegen_llvm/src/va_arg.rs
@@ -70,18 +128,406 @@ index e62ad4287..211eb3102 100644
          trivial_clone,
          truncf16,
 diff --git a/compiler/rustc_target/src/asm/mod.rs b/compiler/rustc_target/src/asm/mod.rs
-index 500010dc4..82cd5be14 100644
+index 500010dc4..4587434f9 100644
 --- a/compiler/rustc_target/src/asm/mod.rs
 +++ b/compiler/rustc_target/src/asm/mod.rs
-@@ -281,7 +281,7 @@ pub fn from_arch(arch: &Arch) -> Option<Self> {
+@@ -189,10 +189,12 @@ macro_rules! types {
+ mod msp430;
+ mod nvptx;
+ mod powerpc;
++mod rh850;
+ mod riscv;
+ mod s390x;
+ mod sparc;
+ mod spirv;
++mod tricore;
+ mod wasm;
+ mod x86;
+ mod xtensa;
+@@ -210,10 +212,12 @@ macro_rules! types {
+ pub use msp430::{Msp430InlineAsmReg, Msp430InlineAsmRegClass};
+ pub use nvptx::{NvptxInlineAsmReg, NvptxInlineAsmRegClass};
+ pub use powerpc::{PowerPCInlineAsmReg, PowerPCInlineAsmRegClass};
++pub use rh850::{Rh850InlineAsmReg, Rh850InlineAsmRegClass};
+ pub use riscv::{RiscVInlineAsmReg, RiscVInlineAsmRegClass};
+ pub use s390x::{S390xInlineAsmReg, S390xInlineAsmRegClass};
+ pub use sparc::{SparcInlineAsmReg, SparcInlineAsmRegClass};
+ pub use spirv::{SpirVInlineAsmReg, SpirVInlineAsmRegClass};
++pub use tricore::{TriCoreInlineAsmReg, TriCoreInlineAsmRegClass};
+ pub use wasm::{WasmInlineAsmReg, WasmInlineAsmRegClass};
+ pub use x86::{X86InlineAsmReg, X86InlineAsmRegClass};
+ pub use xtensa::{XtensaInlineAsmReg, XtensaInlineAsmRegClass};
+@@ -248,6 +252,8 @@ pub enum InlineAsmArch {
+     Msp430,
+     M68k,
+     CSKY,
++    Rh850,
++    TriCore,
+ }
+ 
+ impl InlineAsmArch {
+@@ -281,6 +287,8 @@ pub fn from_arch(arch: &Arch) -> Option<Self> {
              Arch::M68k => Some(Self::M68k),
              Arch::CSky => Some(Self::CSKY),
              Arch::Xtensa => Some(Self::Xtensa),
--            Arch::Other(_) => None,
-+            Arch::Rh850 | Arch::TriCore | Arch::Other(_) => None,
++            Arch::Rh850 => Some(Self::Rh850),
++            Arch::TriCore => Some(Self::TriCore),
+             Arch::Other(_) => None,
          }
      }
+@@ -309,6 +317,8 @@ pub enum InlineAsmReg {
+     Msp430(Msp430InlineAsmReg),
+     M68k(M68kInlineAsmReg),
+     CSKY(CSKYInlineAsmReg),
++    Rh850(Rh850InlineAsmReg),
++    TriCore(TriCoreInlineAsmReg),
+     // Placeholder for invalid register constraints for the current target
+     Err,
  }
+@@ -333,6 +343,8 @@ pub fn name(self) -> Cow<'static, str> {
+             Self::Msp430(r) => r.name().into(),
+             Self::M68k(r) => r.name().into(),
+             Self::CSKY(r) => r.name().into(),
++            Self::Rh850(r) => r.name().into(),
++            Self::TriCore(r) => r.name().into(),
+             Self::Err => "<reg>".into(),
+         }
+     }
+@@ -356,6 +368,8 @@ pub fn reg_class(self) -> InlineAsmRegClass {
+             Self::Msp430(r) => InlineAsmRegClass::Msp430(r.reg_class()),
+             Self::M68k(r) => InlineAsmRegClass::M68k(r.reg_class()),
+             Self::CSKY(r) => InlineAsmRegClass::CSKY(r.reg_class()),
++            Self::Rh850(r) => InlineAsmRegClass::Rh850(r.reg_class()),
++            Self::TriCore(r) => InlineAsmRegClass::TriCore(r.reg_class()),
+             Self::Err => InlineAsmRegClass::Err,
+         }
+     }
+@@ -399,6 +413,8 @@ pub fn parse(arch: InlineAsmArch, name: Symbol) -> Result<Self, &'static str> {
+             InlineAsmArch::Msp430 => Self::Msp430(Msp430InlineAsmReg::parse(name)?),
+             InlineAsmArch::M68k => Self::M68k(M68kInlineAsmReg::parse(name)?),
+             InlineAsmArch::CSKY => Self::CSKY(CSKYInlineAsmReg::parse(name)?),
++            InlineAsmArch::Rh850 => Self::Rh850(Rh850InlineAsmReg::parse(name)?),
++            InlineAsmArch::TriCore => Self::TriCore(TriCoreInlineAsmReg::parse(name)?),
+         })
+     }
+ 
+@@ -430,6 +446,8 @@ pub fn validate(
+             Self::Msp430(r) => r.validate(arch, reloc_model, target_features, target, is_clobber),
+             Self::M68k(r) => r.validate(arch, reloc_model, target_features, target, is_clobber),
+             Self::CSKY(r) => r.validate(arch, reloc_model, target_features, target, is_clobber),
++            Self::Rh850(r) => r.validate(arch, reloc_model, target_features, target, is_clobber),
++            Self::TriCore(r) => r.validate(arch, reloc_model, target_features, target, is_clobber),
+             Self::Err => unreachable!(),
+         }
+     }
+@@ -460,6 +478,8 @@ pub fn emit(
+             Self::Msp430(r) => r.emit(out, arch, modifier),
+             Self::M68k(r) => r.emit(out, arch, modifier),
+             Self::CSKY(r) => r.emit(out, arch, modifier),
++            Self::Rh850(r) => r.emit(out, arch, modifier),
++            Self::TriCore(r) => r.emit(out, arch, modifier),
+             Self::Err => unreachable!("Use of InlineAsmReg::Err"),
+         }
+     }
+@@ -483,6 +503,8 @@ pub fn overlapping_regs(self, mut cb: impl FnMut(InlineAsmReg)) {
+             Self::Msp430(_) => cb(self),
+             Self::M68k(_) => cb(self),
+             Self::CSKY(_) => cb(self),
++            Self::Rh850(_) => cb(self),
++            Self::TriCore(_) => cb(self),
+             Self::Err => unreachable!("Use of InlineAsmReg::Err"),
+         }
+     }
+@@ -511,6 +533,8 @@ pub enum InlineAsmRegClass {
+     Msp430(Msp430InlineAsmRegClass),
+     M68k(M68kInlineAsmRegClass),
+     CSKY(CSKYInlineAsmRegClass),
++    Rh850(Rh850InlineAsmRegClass),
++    TriCore(TriCoreInlineAsmRegClass),
+     // Placeholder for invalid register constraints for the current target
+     Err,
+ }
+@@ -538,6 +562,8 @@ pub fn name(self) -> Symbol {
+             Self::Msp430(r) => r.name(),
+             Self::M68k(r) => r.name(),
+             Self::CSKY(r) => r.name(),
++            Self::Rh850(r) => r.name(),
++            Self::TriCore(r) => r.name(),
+             Self::Err => rustc_span::sym::reg,
+         }
+     }
+@@ -567,6 +593,8 @@ pub fn suggest_class(self, arch: InlineAsmArch, ty: InlineAsmType) -> Option<Sel
+             Self::Msp430(r) => r.suggest_class(arch, ty).map(InlineAsmRegClass::Msp430),
+             Self::M68k(r) => r.suggest_class(arch, ty).map(InlineAsmRegClass::M68k),
+             Self::CSKY(r) => r.suggest_class(arch, ty).map(InlineAsmRegClass::CSKY),
++            Self::Rh850(r) => r.suggest_class(arch, ty).map(InlineAsmRegClass::Rh850),
++            Self::TriCore(r) => r.suggest_class(arch, ty).map(InlineAsmRegClass::TriCore),
+             Self::Err => unreachable!("Use of InlineAsmRegClass::Err"),
+         }
+     }
+@@ -599,6 +627,8 @@ pub fn suggest_modifier(self, arch: InlineAsmArch, ty: InlineAsmType) -> Option<
+             Self::Msp430(r) => r.suggest_modifier(arch, ty),
+             Self::M68k(r) => r.suggest_modifier(arch, ty),
+             Self::CSKY(r) => r.suggest_modifier(arch, ty),
++            Self::Rh850(r) => r.suggest_modifier(arch, ty),
++            Self::TriCore(r) => r.suggest_modifier(arch, ty),
+             Self::Err => unreachable!("Use of InlineAsmRegClass::Err"),
+         }
+     }
+@@ -631,6 +661,8 @@ pub fn default_modifier(self, arch: InlineAsmArch) -> Option<ModifierInfo> {
+             Self::Msp430(r) => r.default_modifier(arch),
+             Self::M68k(r) => r.default_modifier(arch),
+             Self::CSKY(r) => r.default_modifier(arch),
++            Self::Rh850(r) => r.default_modifier(arch),
++            Self::TriCore(r) => r.default_modifier(arch),
+             Self::Err => unreachable!("Use of InlineAsmRegClass::Err"),
+         }
+     }
+@@ -666,6 +698,8 @@ pub fn supported_types(
+             Self::Msp430(r) => r.supported_types(arch).into(),
+             Self::M68k(r) => r.supported_types(arch).into(),
+             Self::CSKY(r) => r.supported_types(arch).into(),
++            Self::Rh850(r) => r.supported_types(arch).into(),
++            Self::TriCore(r) => r.supported_types(arch).into(),
+             Self::Err => unreachable!("Use of InlineAsmRegClass::Err"),
+         }
+     }
+@@ -708,6 +742,8 @@ pub fn parse(arch: InlineAsmArch, name: Symbol) -> Result<Self, &'static [rustc_
+             InlineAsmArch::Msp430 => Self::Msp430(Msp430InlineAsmRegClass::parse(name)?),
+             InlineAsmArch::M68k => Self::M68k(M68kInlineAsmRegClass::parse(name)?),
+             InlineAsmArch::CSKY => Self::CSKY(CSKYInlineAsmRegClass::parse(name)?),
++            InlineAsmArch::Rh850 => Self::Rh850(Rh850InlineAsmRegClass::parse(name)?),
++            InlineAsmArch::TriCore => Self::TriCore(TriCoreInlineAsmRegClass::parse(name)?),
+         })
+     }
+ 
+@@ -741,6 +777,8 @@ pub fn valid_modifiers(
+             Self::Msp430(r) => r.valid_modifiers(arch),
+             Self::M68k(r) => r.valid_modifiers(arch),
+             Self::CSKY(r) => r.valid_modifiers(arch),
++            Self::Rh850(r) => r.valid_modifiers(arch),
++            Self::TriCore(r) => r.valid_modifiers(arch),
+             Self::Err => unreachable!("Use of InlineAsmRegClass::Err"),
+         }
+     }
+@@ -1009,6 +1047,16 @@ pub fn allocatable_registers(
+             csky::fill_reg_map(arch, reloc_model, target_features, target, &mut map);
+             map
+         }
++        InlineAsmArch::Rh850 => {
++            let mut map = rh850::regclass_map();
++            rh850::fill_reg_map(arch, reloc_model, target_features, target, &mut map);
++            map
++        }
++        InlineAsmArch::TriCore => {
++            let mut map = tricore::regclass_map();
++            tricore::fill_reg_map(arch, reloc_model, target_features, target, &mut map);
++            map
++        }
+     }
+ }
+ 
+diff --git a/compiler/rustc_target/src/asm/rh850.rs b/compiler/rustc_target/src/asm/rh850.rs
+new file mode 100644
+index 000000000..e8a9a7cf1
+--- /dev/null
++++ b/compiler/rustc_target/src/asm/rh850.rs
+@@ -0,0 +1,96 @@
++use std::fmt;
++
++use rustc_span::Symbol;
++
++use super::{InlineAsmArch, InlineAsmType, ModifierInfo};
++
++def_reg_class! {
++    Rh850 Rh850InlineAsmRegClass {
++        reg,
++    }
++}
++
++impl Rh850InlineAsmRegClass {
++    pub fn valid_modifiers(self, _arch: super::InlineAsmArch) -> &'static [char] {
++        &[]
++    }
++
++    pub fn suggest_class(self, _arch: InlineAsmArch, _ty: InlineAsmType) -> Option<Self> {
++        None
++    }
++
++    pub fn suggest_modifier(
++        self,
++        _arch: InlineAsmArch,
++        _ty: InlineAsmType,
++    ) -> Option<ModifierInfo> {
++        None
++    }
++
++    pub fn default_modifier(self, _arch: InlineAsmArch) -> Option<ModifierInfo> {
++        None
++    }
++
++    pub fn supported_types(
++        self,
++        _arch: InlineAsmArch,
++    ) -> &'static [(InlineAsmType, Option<Symbol>)] {
++        match self {
++            Self::reg => types! { _: I8, I16, I32, F32; },
++        }
++    }
++}
++
++def_regs! {
++    Rh850 Rh850InlineAsmReg Rh850InlineAsmRegClass {
++        r1: reg = ["r1"],
++        r2: reg = ["r2"],
++        r6: reg = ["r6"],
++        r7: reg = ["r7"],
++        r8: reg = ["r8"],
++        r9: reg = ["r9"],
++        r10: reg = ["r10"],
++        r11: reg = ["r11"],
++        r12: reg = ["r12"],
++        r13: reg = ["r13"],
++        r14: reg = ["r14"],
++        r15: reg = ["r15"],
++        r16: reg = ["r16"],
++        r17: reg = ["r17"],
++        r18: reg = ["r18"],
++        r19: reg = ["r19"],
++        r20: reg = ["r20"],
++        r21: reg = ["r21"],
++        r22: reg = ["r22"],
++        r23: reg = ["r23"],
++        r24: reg = ["r24"],
++        r25: reg = ["r25"],
++        r26: reg = ["r26"],
++        r27: reg = ["r27"],
++        r28: reg = ["r28"],
++        r29: reg = ["r29"],
++        #error = ["r0", "zero"] =>
++            "the zero register cannot be used as an operand for inline asm",
++        #error = ["r3", "sp"] =>
++            "the stack pointer cannot be used as an operand for inline asm",
++        #error = ["r4", "gp"] =>
++            "the global pointer cannot be used as an operand for inline asm",
++        #error = ["r5", "tp"] =>
++            "the text pointer cannot be used as an operand for inline asm",
++        #error = ["r30", "ep"] =>
++            "the element pointer cannot be used as an operand for inline asm",
++        #error = ["r31", "lp"] =>
++            "the link pointer cannot be used as an operand for inline asm",
++    }
++}
++
++impl Rh850InlineAsmReg {
++    pub fn emit(
++        self,
++        out: &mut dyn fmt::Write,
++        _arch: InlineAsmArch,
++        _modifier: Option<char>,
++    ) -> fmt::Result {
++        out.write_str(self.name())
++    }
++}
+diff --git a/compiler/rustc_target/src/asm/tricore.rs b/compiler/rustc_target/src/asm/tricore.rs
+new file mode 100644
+index 000000000..bdbf8e9b4
+--- /dev/null
++++ b/compiler/rustc_target/src/asm/tricore.rs
+@@ -0,0 +1,93 @@
++use std::fmt;
++
++use rustc_span::Symbol;
++
++use super::{InlineAsmArch, InlineAsmType, ModifierInfo};
++
++def_reg_class! {
++    TriCore TriCoreInlineAsmRegClass {
++        reg,
++        reg_data,
++        reg_addr,
++    }
++}
++
++impl TriCoreInlineAsmRegClass {
++    pub fn valid_modifiers(self, _arch: super::InlineAsmArch) -> &'static [char] {
++        &[]
++    }
++
++    pub fn suggest_class(self, _arch: InlineAsmArch, _ty: InlineAsmType) -> Option<Self> {
++        None
++    }
++
++    pub fn suggest_modifier(
++        self,
++        _arch: InlineAsmArch,
++        _ty: InlineAsmType,
++    ) -> Option<ModifierInfo> {
++        None
++    }
++
++    pub fn default_modifier(self, _arch: InlineAsmArch) -> Option<ModifierInfo> {
++        None
++    }
++
++    pub fn supported_types(
++        self,
++        _arch: InlineAsmArch,
++    ) -> &'static [(InlineAsmType, Option<Symbol>)] {
++        match self {
++            Self::reg | Self::reg_data => types! { _: I8, I16, I32, F32; },
++            Self::reg_addr => types! { _: I32; },
++        }
++    }
++}
++
++def_regs! {
++    TriCore TriCoreInlineAsmReg TriCoreInlineAsmRegClass {
++        d0: reg, reg_data = ["d0"],
++        d1: reg, reg_data = ["d1"],
++        d2: reg, reg_data = ["d2"],
++        d3: reg, reg_data = ["d3"],
++        d4: reg, reg_data = ["d4"],
++        d5: reg, reg_data = ["d5"],
++        d6: reg, reg_data = ["d6"],
++        d7: reg, reg_data = ["d7"],
++        d8: reg, reg_data = ["d8"],
++        d9: reg, reg_data = ["d9"],
++        d10: reg, reg_data = ["d10"],
++        d11: reg, reg_data = ["d11"],
++        d12: reg, reg_data = ["d12"],
++        d13: reg, reg_data = ["d13"],
++        d14: reg, reg_data = ["d14"],
++        d15: reg, reg_data = ["d15"],
++        a2: reg_addr = ["a2"],
++        a3: reg_addr = ["a3"],
++        a4: reg_addr = ["a4"],
++        a5: reg_addr = ["a5"],
++        a6: reg_addr = ["a6"],
++        a7: reg_addr = ["a7"],
++        a12: reg_addr = ["a12"],
++        a13: reg_addr = ["a13"],
++        a14: reg_addr = ["a14"],
++        a15: reg_addr = ["a15"],
++        #error = ["a0", "a1", "a8", "a9"] =>
++            "global base address registers cannot be used as an operand for inline asm",
++        #error = ["a10", "sp"] =>
++            "the stack pointer cannot be used as an operand for inline asm",
++        #error = ["a11", "ra"] =>
++            "the return address register cannot be used as an operand for inline asm",
++    }
++}
++
++impl TriCoreInlineAsmReg {
++    pub fn emit(
++        self,
++        out: &mut dyn fmt::Write,
++        _arch: InlineAsmArch,
++        _modifier: Option<char>,
++    ) -> fmt::Result {
++        out.write_str(self.name())
++    }
++}
 diff --git a/compiler/rustc_target/src/callconv/mod.rs b/compiler/rustc_target/src/callconv/mod.rs
 index 6be16e8d8..687d237b5 100644
 --- a/compiler/rustc_target/src/callconv/mod.rs

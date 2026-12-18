@@ -279,8 +279,11 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
     unsigned Opc = StringSwitch<unsigned>(Mnemonic)
                        .Case("nop", TriCore::NOP16)
                        .Case("ret", TriCore::RET16)
+                       .Case("rfe", TriCore::RFE16)
                        .Case("dsync", TriCore::DSYNC)
                        .Case("isync", TriCore::ISYNC)
+                       .Case("enable", TriCore::ENABLE)
+                       .Case("disable", TriCore::DISABLE)
                        .Case("debug", TriCore::DEBUG16)
                        .Default(0);
     if (!Opc)

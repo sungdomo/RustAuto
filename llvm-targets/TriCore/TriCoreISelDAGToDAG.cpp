@@ -19,10 +19,17 @@ using namespace llvm;
 namespace {
 
 class TriCoreDAGToDAGISel : public SelectionDAGISel {
+  const TriCoreSubtarget *Subtarget = nullptr;
+
 public:
   TriCoreDAGToDAGISel() = delete;
   TriCoreDAGToDAGISel(TriCoreTargetMachine &TM, CodeGenOptLevel OptLevel)
       : SelectionDAGISel(TM, OptLevel) {}
+
+  bool runOnMachineFunction(MachineFunction &MF) override {
+    Subtarget = &MF.getSubtarget<TriCoreSubtarget>();
+    return SelectionDAGISel::runOnMachineFunction(MF);
+  }
 
   void Select(SDNode *N) override {
     if (N->isMachineOpcode()) {

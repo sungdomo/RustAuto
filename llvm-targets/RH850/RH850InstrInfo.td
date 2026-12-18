@@ -19,6 +19,9 @@ def RH850CallInd : SDNode<"RH850ISD::CALL_IND", SDT_RH850Call,
                           [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue,
                            SDNPVariadic]>;
 
+def HasFPU : Predicate<"Subtarget->hasFPU()">,
+             AssemblerPredicate<(all_of FeatureFPU)>;
+
 def SDT_RH850Wrapper : SDTypeProfile<1, 1, [SDTCisVT<0, i32>, SDTCisVT<1, i32>]>;
 def RH850Wrapper : SDNode<"RH850ISD::WRAPPER", SDT_RH850Wrapper>;
 
@@ -444,6 +447,97 @@ def SYNCP : InstRH32<(outs), (ins), "syncp", []> {
   let Inst{15-0}  = 0x07E1;
   let hasSideEffects = 1;
 }
+
+def DI : InstRH32<(outs), (ins), "di", []> {
+  let Inst{31-16} = 0x0160;
+  let Inst{15-0}  = 0x07E0;
+  let hasSideEffects = 1;
+}
+
+def EI : InstRH32<(outs), (ins), "ei", []> {
+  let Inst{31-16} = 0x0160;
+  let Inst{15-0}  = 0x87E0;
+  let hasSideEffects = 1;
+}
+
+def EIRET : InstRH32<(outs), (ins), "eiret", []> {
+  let Inst{31-16} = 0x0148;
+  let Inst{15-0}  = 0x07E0;
+  let isReturn = 1;
+  let isTerminator = 1;
+  let isBarrier = 1;
+  let hasSideEffects = 1;
+}
+
+//===----------------------------------------------------------------------===//
+// Hardware Single-Precision FPU Instructions (+fpu)
+//===----------------------------------------------------------------------===//
+
+let Predicates = [HasFPU] in {
+
+class InstRH_FPU3<bits<11> subop, string mnemonic, SDNode OpNode>
+    : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2, GPR:$reg1),
+               !strconcat(mnemonic, " $reg1, $reg2, $reg3"),
+               [(set (f32 GPR:$reg3),
+                     (OpNode (f32 GPR:$reg2), (f32 GPR:$reg1)))]> {
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = subop;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+
+def ADDF32_rr : InstRH_FPU3<0x460, "addf.s", fadd>;
+def SUBF32_rr : InstRH_FPU3<0x462, "subf.s", fsub>;
+def MULF32_rr : InstRH_FPU3<0x464, "mulf.s", fmul>;
+def DIVF32_rr : InstRH_FPU3<0x46E, "divf.s", fdiv>;
+
+def TRNCF_SW32_r : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2),
+                            "trncf.sw $reg2, $reg3",
+                            [(set (i32 GPR:$reg3),
+                                  (fp_to_sint (f32 GPR:$reg2)))]> {
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x440;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = 0b00001;
+}
+
+def CVTF_WS32_r : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2),
+                           "cvtf.ws $reg2, $reg3",
+                           [(set (f32 GPR:$reg3),
+                                 (sint_to_fp (i32 GPR:$reg2)))]> {
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x442;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = 0b00000;
+}
+
+def : Pat<(f32 (bitconvert (i32 GPR:$src))),
+          (COPY_TO_REGCLASS GPR:$src, GPR)>;
+def : Pat<(i32 (bitconvert (f32 GPR:$src))),
+          (COPY_TO_REGCLASS GPR:$src, GPR)>;
+
+def : Pat<(f32 (load GPR:$ptr)), (LD32_w GPR:$ptr, 0)>;
+def : Pat<(f32 (load (add GPR:$ptr, simm16_imm:$disp))),
+          (LD32_w GPR:$ptr, simm16_imm:$disp)>;
+def : Pat<(store (f32 GPR:$val), GPR:$ptr),
+          (ST32_w GPR:$val, GPR:$ptr, 0)>;
+def : Pat<(store (f32 GPR:$val), (add GPR:$ptr, simm16_imm:$disp)),
+          (ST32_w GPR:$val, GPR:$ptr, simm16_imm:$disp)>;
+
+def : Pat<(f32 (select (i32 GPR:$cond), (f32 GPR:$tval), (f32 GPR:$fval))),
+          (SELECT_PSEUDO GPR:$cond, GPR:$tval, GPR:$fval)>;
+
+} // Predicates = [HasFPU]
 
 //===----------------------------------------------------------------------===//
 // 48-bit Core Instructions

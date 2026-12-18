@@ -19,10 +19,17 @@ using namespace llvm;
 namespace {
 
 class RH850DAGToDAGISel : public SelectionDAGISel {
+  const RH850Subtarget *Subtarget = nullptr;
+
 public:
   RH850DAGToDAGISel() = delete;
   RH850DAGToDAGISel(RH850TargetMachine &TM, CodeGenOptLevel OptLevel)
       : SelectionDAGISel(TM, OptLevel) {}
+
+  bool runOnMachineFunction(MachineFunction &MF) override {
+    Subtarget = &MF.getSubtarget<RH850Subtarget>();
+    return SelectionDAGISel::runOnMachineFunction(MF);
+  }
 
   void Select(SDNode *N) override {
     if (N->isMachineOpcode()) {

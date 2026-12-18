@@ -85,6 +85,8 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
                                          const RH850Subtarget &STI)
     : TargetLowering(TM, STI), Subtarget(STI) {
   addRegisterClass(MVT::i32, &RH850::GPRRegClass);
+  if (STI.hasFPU())
+    addRegisterClass(MVT::f32, &RH850::GPRRegClass);
   computeRegisterProperties(STI.getRegisterInfo());
 
   setStackPointerRegisterToSaveRestore(RH850::R3);
@@ -166,6 +168,45 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::STACKSAVE, MVT::Other, Expand);
   setOperationAction(ISD::STACKRESTORE, MVT::Other, Expand);
   setOperationAction(ISD::PREFETCH, MVT::Other, Expand);
+
+  if (STI.hasFPU()) {
+    setOperationAction(ISD::ConstantFP, MVT::f32, Custom);
+    setOperationAction(ISD::FADD, MVT::f32, Legal);
+    setOperationAction(ISD::FSUB, MVT::f32, Legal);
+    setOperationAction(ISD::FMUL, MVT::f32, Legal);
+    setOperationAction(ISD::FDIV, MVT::f32, Legal);
+    setOperationAction(ISD::LOAD, MVT::f32, Legal);
+    setOperationAction(ISD::STORE, MVT::f32, Legal);
+    setOperationAction(ISD::BITCAST, MVT::f32, Legal);
+    setOperationAction(ISD::BITCAST, MVT::i32, Legal);
+    setOperationAction(ISD::SELECT, MVT::f32, Legal);
+    setOperationAction(ISD::SINT_TO_FP, MVT::i32, Legal);
+    setOperationAction(ISD::UINT_TO_FP, MVT::i32, Expand);
+    setOperationAction(ISD::FP_TO_SINT, MVT::f32, Legal);
+    setOperationAction(ISD::FP_TO_UINT, MVT::f32, Expand);
+    setOperationAction(ISD::SETCC, MVT::f32, Custom);
+    setOperationAction(ISD::BR_CC, MVT::f32, Custom);
+    setOperationAction(ISD::SELECT_CC, MVT::f32, Expand);
+
+    setLoadExtAction(ISD::EXTLOAD, MVT::f64, MVT::f32, Expand);
+    setTruncStoreAction(MVT::f64, MVT::f32, Expand);
+
+    for (unsigned Opc :
+         {ISD::FNEG,          ISD::FABS,         ISD::FCOPYSIGN,
+          ISD::FREM,          ISD::FSQRT,        ISD::FSIN,
+          ISD::FCOS,          ISD::FSINCOS,      ISD::FPOW,
+          ISD::FPOWI,         ISD::FLOG,         ISD::FLOG2,
+          ISD::FLOG10,        ISD::FEXP,         ISD::FEXP2,
+          ISD::FFLOOR,        ISD::FCEIL,        ISD::FTRUNC,
+          ISD::FRINT,         ISD::FNEARBYINT,   ISD::FROUND,
+          ISD::FROUNDEVEN,    ISD::FMA,          ISD::FMINNUM,
+          ISD::FMAXNUM,       ISD::FMINIMUM,     ISD::FMAXIMUM,
+          ISD::FP_TO_SINT_SAT, ISD::FP_TO_UINT_SAT, ISD::IS_FPCLASS,
+          ISD::LRINT,         ISD::LLRINT,       ISD::LROUND,
+          ISD::LLROUND,       ISD::FCANONICALIZE, ISD::FLDEXP,
+          ISD::FFREXP})
+      setOperationAction(Opc, MVT::f32, Expand);
+  }
 }
 
 std::pair<unsigned, const TargetRegisterClass *>
@@ -201,6 +242,8 @@ const char *RH850TargetLowering::getTargetNodeName(unsigned Opcode) const {
 SDValue RH850TargetLowering::LowerOperation(SDValue Op,
                                             SelectionDAG &DAG) const {
   switch (Op.getOpcode()) {
+  case ISD::ConstantFP:
+    return LowerConstantFP(Op, DAG);
   case ISD::BR_CC:
     return LowerBR_CC(Op, DAG);
   case ISD::SETCC:
@@ -287,6 +330,15 @@ static ISD::CondCode normalizeRH850CC(ISD::CondCode CC, SDValue &LHS,
   }
 }
 
+SDValue RH850TargetLowering::LowerConstantFP(SDValue Op,
+                                             SelectionDAG &DAG) const {
+  auto *CFP = cast<ConstantFPSDNode>(Op);
+  SDLoc dl(Op);
+  uint32_t Bits =
+      static_cast<uint32_t>(CFP->getValueAPF().bitcastToAPInt().getZExtValue());
+  return DAG.getBitcast(MVT::f32, DAG.getConstant(Bits, dl, MVT::i32));
+}
+
 SDValue RH850TargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   SDValue Chain = Op.getOperand(0);
   ISD::CondCode CC = cast<CondCodeSDNode>(Op.getOperand(1))->get();
@@ -294,6 +346,19 @@ SDValue RH850TargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   SDValue RHS = Op.getOperand(3);
   SDValue Dest = Op.getOperand(4);
   SDLoc dl(Op);
+
+  if (LHS.getValueType() == MVT::f32) {
+    SDValue NewLHS, NewRHS;
+    softenSetCCOperands(DAG, MVT::f32, NewLHS, NewRHS, CC, dl, LHS, RHS);
+    if (!NewRHS.getNode()) {
+      LHS = NewLHS;
+      RHS = DAG.getConstant(0, dl, MVT::i32);
+      CC = ISD::SETNE;
+    } else {
+      LHS = NewLHS;
+      RHS = NewRHS;
+    }
+  }
 
   CC = normalizeRH850CC(CC, LHS, RHS);
   return DAG.getNode(RH850ISD::BR_CC, dl, MVT::Other, Chain,
@@ -306,6 +371,15 @@ SDValue RH850TargetLowering::LowerSETCC(SDValue Op, SelectionDAG &DAG) const {
   ISD::CondCode CC = cast<CondCodeSDNode>(Op.getOperand(2))->get();
   SDLoc dl(Op);
   MVT VT = Op.getSimpleValueType();
+
+  if (LHS.getValueType() == MVT::f32) {
+    SDValue NewLHS, NewRHS;
+    softenSetCCOperands(DAG, MVT::f32, NewLHS, NewRHS, CC, dl, LHS, RHS);
+    if (!NewRHS.getNode())
+      return NewLHS;
+    LHS = NewLHS;
+    RHS = NewRHS;
+  }
 
   CC = normalizeRH850CC(CC, LHS, RHS);
   return DAG.getNode(RH850ISD::SETCC, dl, VT,

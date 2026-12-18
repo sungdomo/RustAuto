@@ -251,6 +251,9 @@ bool RH850AsmParser::matchAndEmitInstruction(
                        .Case("nop", RH850::NOP16)
                        .Case("syncm", RH850::SYNCM)
                        .Case("syncp", RH850::SYNCP)
+                       .Case("di", RH850::DI)
+                       .Case("ei", RH850::EI)
+                       .Case("eiret", RH850::EIRET)
                        .Case("trap", RH850::TRAP32)
                        .Default(0);
     if (!Opc)

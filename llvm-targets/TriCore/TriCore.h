@@ -24,6 +24,7 @@ enum NodeType : unsigned {
   CALL_IND,
   BR_CC,
   SETCC,
+  FCMP,
   HI,
   LO,
 };

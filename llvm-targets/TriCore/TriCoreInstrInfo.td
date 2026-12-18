@@ -19,6 +19,14 @@ def TriCoreCallInd : SDNode<"TriCoreISD::CALL_IND", SDT_TriCoreCall,
                             [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue,
                              SDNPVariadic]>;
 
+def HasFPU : Predicate<"Subtarget->hasFPU()">,
+             AssemblerPredicate<(all_of FeatureFPU)>;
+
+def SDT_TriCoreFCmp : SDTypeProfile<1, 2, [SDTCisVT<0, i32>,
+                                           SDTCisVT<1, f32>,
+                                           SDTCisVT<2, f32>]>;
+def TriCoreFCmp : SDNode<"TriCoreISD::FCMP", SDT_TriCoreFCmp>;
+
 def SDT_TriCoreHiLo : SDTypeProfile<1, 1, [SDTCisVT<0, i32>, SDTCisVT<1, i32>]>;
 def TriCoreHi : SDNode<"TriCoreISD::HI", SDT_TriCoreHiLo>;
 def TriCoreLo : SDNode<"TriCoreISD::LO", SDT_TriCoreHiLo>;
@@ -623,6 +631,199 @@ def JI16_a : InstTC16<(outs), (ins AddrRegs:$rs1), "ji $rs1", []> {
   let isTerminator = 1;
   let isBarrier = 1;
 }
+
+def RFE16 : InstTC16<(outs), (ins), "rfe", []> {
+  let Inst{15-0} = 0x8000;
+  let isReturn = 1;
+  let isTerminator = 1;
+  let isBarrier = 1;
+  let hasSideEffects = 1;
+}
+
+def ENABLE : InstTC32<(outs), (ins), "enable", []> {
+  let Inst{7-0}   = 0x0D;
+  let Inst{21-8}  = 0;
+  let Inst{27-22} = 0x0D;
+  let Inst{31-28} = 0;
+  let hasSideEffects = 1;
+}
+
+def DISABLE : InstTC32<(outs), (ins), "disable", []> {
+  let Inst{7-0}   = 0x0D;
+  let Inst{21-8}  = 0;
+  let Inst{27-22} = 0x0E;
+  let Inst{31-28} = 0;
+  let hasSideEffects = 1;
+}
+
+//===----------------------------------------------------------------------===//
+// Hardware Single-Precision FPU Instructions (+fpu)
+//===----------------------------------------------------------------------===//
+
+let Predicates = [HasFPU] in {
+
+def ADDF32_rr : InstTC32<(outs DataRegs:$rd),
+                         (ins DataRegs:$rs1, DataRegs:$rs2),
+                         "add.f $rd, $rs1, $rs2",
+                         [(set (f32 DataRegs:$rd),
+                               (fadd (f32 DataRegs:$rs1),
+                                     (f32 DataRegs:$rs2)))]> {
+  bits<4> rd;
+  bits<4> rs1;
+  bits<4> rs2;
+  let Inst{7-0}   = 0x6B;
+  let Inst{11-8}  = rs2;
+  let Inst{15-12} = 0x0;
+  let Inst{19-16} = 0x0;
+  let Inst{23-20} = 0x2;
+  let Inst{27-24} = rs1;
+  let Inst{31-28} = rd;
+}
+
+def SUBF32_rr : InstTC32<(outs DataRegs:$rd),
+                         (ins DataRegs:$rs1, DataRegs:$rs2),
+                         "sub.f $rd, $rs1, $rs2",
+                         [(set (f32 DataRegs:$rd),
+                               (fsub (f32 DataRegs:$rs1),
+                                     (f32 DataRegs:$rs2)))]> {
+  bits<4> rd;
+  bits<4> rs1;
+  bits<4> rs2;
+  let Inst{7-0}   = 0x6B;
+  let Inst{11-8}  = rs2;
+  let Inst{15-12} = 0x0;
+  let Inst{19-16} = 0x0;
+  let Inst{23-20} = 0x3;
+  let Inst{27-24} = rs1;
+  let Inst{31-28} = rd;
+}
+
+def MULF32_rr : InstTC32<(outs DataRegs:$rd),
+                         (ins DataRegs:$rs1, DataRegs:$rs2),
+                         "mul.f $rd, $rs1, $rs2",
+                         [(set (f32 DataRegs:$rd),
+                               (fmul (f32 DataRegs:$rs1),
+                                     (f32 DataRegs:$rs2)))]> {
+  bits<4> rd;
+  bits<4> rs1;
+  bits<4> rs2;
+  let Inst{7-0}   = 0x4B;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = rs2;
+  let Inst{19-16} = 0x0;
+  let Inst{27-20} = 0x04;
+  let Inst{31-28} = rd;
+}
+
+def DIVF32_rr : InstTC32<(outs DataRegs:$rd),
+                         (ins DataRegs:$rs1, DataRegs:$rs2),
+                         "div.f $rd, $rs1, $rs2",
+                         [(set (f32 DataRegs:$rd),
+                               (fdiv (f32 DataRegs:$rs1),
+                                     (f32 DataRegs:$rs2)))]> {
+  bits<4> rd;
+  bits<4> rs1;
+  bits<4> rs2;
+  let Inst{7-0}   = 0x4B;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = rs2;
+  let Inst{19-16} = 0x0;
+  let Inst{27-20} = 0x05;
+  let Inst{31-28} = rd;
+}
+
+def CMPF32_rr : InstTC32<(outs DataRegs:$rd),
+                         (ins DataRegs:$rs1, DataRegs:$rs2),
+                         "cmp.f $rd, $rs1, $rs2",
+                         [(set (i32 DataRegs:$rd),
+                               (TriCoreFCmp (f32 DataRegs:$rs1),
+                                            (f32 DataRegs:$rs2)))]> {
+  bits<4> rd;
+  bits<4> rs1;
+  bits<4> rs2;
+  let Inst{7-0}   = 0x4B;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = rs2;
+  let Inst{19-16} = 0x0;
+  let Inst{27-20} = 0x00;
+  let Inst{31-28} = rd;
+}
+
+def FTOIZ32_r : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1),
+                         "ftoiz $rd, $rs1",
+                         [(set (i32 DataRegs:$rd),
+                               (fp_to_sint (f32 DataRegs:$rs1)))]> {
+  bits<4> rd;
+  bits<4> rs1;
+  let Inst{7-0}   = 0x4B;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = 0x0;
+  let Inst{19-16} = 0x0;
+  let Inst{27-20} = 0x13;
+  let Inst{31-28} = rd;
+}
+
+def ITOF32_r : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1),
+                        "itof $rd, $rs1",
+                        [(set (f32 DataRegs:$rd),
+                              (sint_to_fp (i32 DataRegs:$rs1)))]> {
+  bits<4> rd;
+  bits<4> rs1;
+  let Inst{7-0}   = 0x4B;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = 0x0;
+  let Inst{19-16} = 0x0;
+  let Inst{27-20} = 0x14;
+  let Inst{31-28} = rd;
+}
+
+def UTOF32_r : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1),
+                        "utof $rd, $rs1",
+                        [(set (f32 DataRegs:$rd),
+                              (uint_to_fp (i32 DataRegs:$rs1)))]> {
+  bits<4> rd;
+  bits<4> rs1;
+  let Inst{7-0}   = 0x4B;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = 0x0;
+  let Inst{19-16} = 0x0;
+  let Inst{27-20} = 0x16;
+  let Inst{31-28} = rd;
+}
+
+def FTOUZ32_r : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1),
+                         "ftouz $rd, $rs1",
+                         [(set (i32 DataRegs:$rd),
+                               (fp_to_uint (f32 DataRegs:$rs1)))]> {
+  bits<4> rd;
+  bits<4> rs1;
+  let Inst{7-0}   = 0x4B;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = 0x0;
+  let Inst{19-16} = 0x0;
+  let Inst{27-20} = 0x17;
+  let Inst{31-28} = rd;
+}
+
+def : Pat<(f32 (bitconvert (i32 DataRegs:$src))),
+          (COPY_TO_REGCLASS DataRegs:$src, DataRegs)>;
+def : Pat<(i32 (bitconvert (f32 DataRegs:$src))),
+          (COPY_TO_REGCLASS DataRegs:$src, DataRegs)>;
+
+def : Pat<(f32 (load DataRegs:$ptr)),
+          (LD32_w (MOV_A32_rd DataRegs:$ptr), 0)>;
+def : Pat<(f32 (load (add DataRegs:$ptr, simm10_imm:$off))),
+          (LD32_w (MOV_A32_rd DataRegs:$ptr), simm10_imm:$off)>;
+def : Pat<(store (f32 DataRegs:$val), DataRegs:$ptr),
+          (ST32_w (MOV_A32_rd DataRegs:$ptr), 0, DataRegs:$val)>;
+def : Pat<(store (f32 DataRegs:$val), (add DataRegs:$ptr, simm10_imm:$off)),
+          (ST32_w (MOV_A32_rd DataRegs:$ptr), simm10_imm:$off, DataRegs:$val)>;
+
+def : Pat<(f32 (select (i32 DataRegs:$cond), (f32 DataRegs:$tval),
+                       (f32 DataRegs:$fval))),
+          (SEL32_rrr DataRegs:$cond, DataRegs:$tval, DataRegs:$fval)>;
+
+} // Predicates = [HasFPU]
 
 def : Pat<(TriCoreCall tglobaladdr:$disp), (CALL32 tglobaladdr:$disp)>;
 def : Pat<(TriCoreCall texternalsym:$disp), (CALL32 texternalsym:$disp)>;

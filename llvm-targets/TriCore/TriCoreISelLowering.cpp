@@ -98,6 +98,8 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
                                              const TriCoreSubtarget &STI)
     : TargetLowering(TM, STI), Subtarget(STI) {
   addRegisterClass(MVT::i32, &TriCore::DataRegsRegClass);
+  if (STI.hasFPU())
+    addRegisterClass(MVT::f32, &TriCore::DataRegsRegClass);
   computeRegisterProperties(STI.getRegisterInfo());
 
   setStackPointerRegisterToSaveRestore(TriCore::A10);
@@ -179,6 +181,45 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::STACKSAVE, MVT::Other, Expand);
   setOperationAction(ISD::STACKRESTORE, MVT::Other, Expand);
   setOperationAction(ISD::PREFETCH, MVT::Other, Expand);
+
+  if (STI.hasFPU()) {
+    setOperationAction(ISD::ConstantFP, MVT::f32, Custom);
+    setOperationAction(ISD::FADD, MVT::f32, Legal);
+    setOperationAction(ISD::FSUB, MVT::f32, Legal);
+    setOperationAction(ISD::FMUL, MVT::f32, Legal);
+    setOperationAction(ISD::FDIV, MVT::f32, Legal);
+    setOperationAction(ISD::LOAD, MVT::f32, Legal);
+    setOperationAction(ISD::STORE, MVT::f32, Legal);
+    setOperationAction(ISD::BITCAST, MVT::f32, Legal);
+    setOperationAction(ISD::BITCAST, MVT::i32, Legal);
+    setOperationAction(ISD::SELECT, MVT::f32, Legal);
+    setOperationAction(ISD::SINT_TO_FP, MVT::i32, Legal);
+    setOperationAction(ISD::UINT_TO_FP, MVT::i32, Legal);
+    setOperationAction(ISD::FP_TO_SINT, MVT::f32, Legal);
+    setOperationAction(ISD::FP_TO_UINT, MVT::f32, Legal);
+    setOperationAction(ISD::SETCC, MVT::f32, Custom);
+    setOperationAction(ISD::BR_CC, MVT::f32, Custom);
+    setOperationAction(ISD::SELECT_CC, MVT::f32, Expand);
+
+    setLoadExtAction(ISD::EXTLOAD, MVT::f64, MVT::f32, Expand);
+    setTruncStoreAction(MVT::f64, MVT::f32, Expand);
+
+    for (unsigned Opc :
+         {ISD::FNEG,          ISD::FABS,         ISD::FCOPYSIGN,
+          ISD::FREM,          ISD::FSQRT,        ISD::FSIN,
+          ISD::FCOS,          ISD::FSINCOS,      ISD::FPOW,
+          ISD::FPOWI,         ISD::FLOG,         ISD::FLOG2,
+          ISD::FLOG10,        ISD::FEXP,         ISD::FEXP2,
+          ISD::FFLOOR,        ISD::FCEIL,        ISD::FTRUNC,
+          ISD::FRINT,         ISD::FNEARBYINT,   ISD::FROUND,
+          ISD::FROUNDEVEN,    ISD::FMA,          ISD::FMINNUM,
+          ISD::FMAXNUM,       ISD::FMINIMUM,     ISD::FMAXIMUM,
+          ISD::FP_TO_SINT_SAT, ISD::FP_TO_UINT_SAT, ISD::IS_FPCLASS,
+          ISD::LRINT,         ISD::LLRINT,       ISD::LROUND,
+          ISD::LLROUND,       ISD::FCANONICALIZE, ISD::FLDEXP,
+          ISD::FFREXP})
+      setOperationAction(Opc, MVT::f32, Expand);
+  }
 }
 
 std::pair<unsigned, const TargetRegisterClass *>
@@ -212,6 +253,8 @@ const char *TriCoreTargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "TriCoreISD::BR_CC";
   case TriCoreISD::SETCC:
     return "TriCoreISD::SETCC";
+  case TriCoreISD::FCMP:
+    return "TriCoreISD::FCMP";
   case TriCoreISD::HI:
     return "TriCoreISD::HI";
   case TriCoreISD::LO:
@@ -223,6 +266,8 @@ const char *TriCoreTargetLowering::getTargetNodeName(unsigned Opcode) const {
 SDValue TriCoreTargetLowering::LowerOperation(SDValue Op,
                                               SelectionDAG &DAG) const {
   switch (Op.getOpcode()) {
+  case ISD::ConstantFP:
+    return LowerConstantFP(Op, DAG);
   case ISD::BR_CC:
     return LowerBR_CC(Op, DAG);
   case ISD::SETCC:
@@ -296,6 +341,89 @@ SDValue TriCoreTargetLowering::LowerJumpTable(SDValue Op,
   return makeTriCoreHiLoAddress(TargetSym, dl, DAG);
 }
 
+SDValue TriCoreTargetLowering::LowerConstantFP(SDValue Op,
+                                               SelectionDAG &DAG) const {
+  auto *CFP = cast<ConstantFPSDNode>(Op);
+  SDLoc dl(Op);
+  uint32_t Bits =
+      static_cast<uint32_t>(CFP->getValueAPF().bitcastToAPInt().getZExtValue());
+  return DAG.getBitcast(MVT::f32, DAG.getConstant(Bits, dl, MVT::i32));
+}
+
+SDValue TriCoreTargetLowering::LowerF32SETCC(SDValue LHS, SDValue RHS,
+                                            ISD::CondCode CC, MVT ResVT,
+                                            const SDLoc &dl,
+                                            SelectionDAG &DAG) const {
+  // TriCore cmp.f bitmask: bit 0 (1) = LT, bit 1 (2) = EQ,
+  //                        bit 2 (4) = GT, bit 3 (8) = UNORD.
+  uint32_t MaskBits = 0;
+  switch (CC) {
+  case ISD::SETFALSE:
+  case ISD::SETFALSE2:
+    return DAG.getConstant(0, dl, ResVT);
+  case ISD::SETTRUE:
+  case ISD::SETTRUE2:
+    return DAG.getConstant(1, dl, ResVT);
+  case ISD::SETOEQ:
+  case ISD::SETEQ:
+    MaskBits = 0x2;
+    break;
+  case ISD::SETOGT:
+  case ISD::SETGT:
+    MaskBits = 0x4;
+    break;
+  case ISD::SETOGE:
+  case ISD::SETGE:
+    MaskBits = 0x6;
+    break;
+  case ISD::SETOLT:
+  case ISD::SETLT:
+    MaskBits = 0x1;
+    break;
+  case ISD::SETOLE:
+  case ISD::SETLE:
+    MaskBits = 0x3;
+    break;
+  case ISD::SETONE:
+    MaskBits = 0x5;
+    break;
+  case ISD::SETO:
+    MaskBits = 0x7;
+    break;
+  case ISD::SETUO:
+    MaskBits = 0x8;
+    break;
+  case ISD::SETUEQ:
+    MaskBits = 0xA;
+    break;
+  case ISD::SETUGT:
+    MaskBits = 0xC;
+    break;
+  case ISD::SETUGE:
+    MaskBits = 0xE;
+    break;
+  case ISD::SETULT:
+    MaskBits = 0x9;
+    break;
+  case ISD::SETULE:
+    MaskBits = 0xB;
+    break;
+  case ISD::SETUNE:
+  case ISD::SETNE:
+    MaskBits = 0xD;
+    break;
+  default:
+    llvm_unreachable("Unsupported float CondCode in TriCore");
+  }
+
+  SDValue CmpBits = DAG.getNode(TriCoreISD::FCMP, dl, MVT::i32, LHS, RHS);
+  SDValue Masked = DAG.getNode(ISD::AND, dl, MVT::i32, CmpBits,
+                               DAG.getConstant(MaskBits, dl, MVT::i32));
+  return DAG.getNode(TriCoreISD::SETCC, dl, ResVT,
+                     DAG.getConstant(ISD::SETNE, dl, MVT::i32), Masked,
+                     DAG.getConstant(0, dl, MVT::i32));
+}
+
 SDValue TriCoreTargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   SDValue Chain = Op.getOperand(0);
   ISD::CondCode CC = cast<CondCodeSDNode>(Op.getOperand(1))->get();
@@ -303,6 +431,13 @@ SDValue TriCoreTargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   SDValue RHS = Op.getOperand(3);
   SDValue Dest = Op.getOperand(4);
   SDLoc dl(Op);
+
+  if (LHS.getValueType() == MVT::f32) {
+    SDValue Cond = LowerF32SETCC(LHS, RHS, CC, MVT::i32, dl, DAG);
+    return DAG.getNode(TriCoreISD::BR_CC, dl, MVT::Other, Chain,
+                       DAG.getConstant(ISD::SETNE, dl, MVT::i32), Cond,
+                       DAG.getConstant(0, dl, MVT::i32), Dest);
+  }
 
   switch (CC) {
   case ISD::SETGT:
@@ -335,6 +470,9 @@ SDValue TriCoreTargetLowering::LowerSETCC(SDValue Op, SelectionDAG &DAG) const {
   ISD::CondCode CC = cast<CondCodeSDNode>(Op.getOperand(2))->get();
   SDLoc dl(Op);
   MVT VT = Op.getSimpleValueType();
+
+  if (LHS.getValueType() == MVT::f32)
+    return LowerF32SETCC(LHS, RHS, CC, VT, dl, DAG);
 
   bool Invert = false;
   switch (CC) {
