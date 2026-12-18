@@ -307,6 +307,34 @@ def MUL32_rr : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2, GPR:$reg1),
   let Inst{4-0}   = reg1;
 }
 
+def DIVQ32_rr : InstRH32<(outs GPR:$reg2_out, GPR:$reg3),
+                         (ins GPR:$reg1, GPR:$reg2),
+                         "divq $reg1, $reg2, $reg3", []> {
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Constraints = "$reg2_out = $reg2,@earlyclobber $reg3";
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x2FC;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+
+def DIVQU32_rr : InstRH32<(outs GPR:$reg2_out, GPR:$reg3),
+                          (ins GPR:$reg1, GPR:$reg2),
+                          "divqu $reg1, $reg2, $reg3", []> {
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Constraints = "$reg2_out = $reg2,@earlyclobber $reg3";
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x2FE;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+
 def SHL32_rr : InstRH32<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
                         "shl $reg1, $reg2",
                         [(set GPR:$reg2, (shl GPR:$reg2_in, GPR:$reg1))]> {
@@ -626,6 +654,60 @@ def ADDF32_rr : InstRH_FPU3<0x460, "addf.s", fadd>;
 def SUBF32_rr : InstRH_FPU3<0x462, "subf.s", fsub>;
 def MULF32_rr : InstRH_FPU3<0x464, "mulf.s", fmul>;
 def DIVF32_rr : InstRH_FPU3<0x46E, "divf.s", fdiv>;
+
+def ABSF_S32_r : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2),
+                          "absf.s $reg2, $reg3",
+                          [(set (f32 GPR:$reg3), (fabs (f32 GPR:$reg2)))]> {
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x448;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = 0b00000;
+}
+
+def NEGF_S32_r : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2),
+                          "negf.s $reg2, $reg3",
+                          [(set (f32 GPR:$reg3), (fneg (f32 GPR:$reg2)))]> {
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x448;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = 0b00001;
+}
+
+def SQRTF_S32_r : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2),
+                           "sqrtf.s $reg2, $reg3",
+                           [(set (f32 GPR:$reg3), (fsqrt (f32 GPR:$reg2)))]> {
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x44E;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = 0b00000;
+}
+
+def FMAF_S32_rrr : InstRH32<(outs GPR:$reg3_out),
+                            (ins GPR:$reg1, GPR:$reg2, GPR:$reg3),
+                            "fmaf.s $reg1, $reg2, $reg3",
+                            [(set (f32 GPR:$reg3_out),
+                                  (fma (f32 GPR:$reg1),
+                                       (f32 GPR:$reg2),
+                                       (f32 GPR:$reg3)))]> {
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Constraints = "$reg3_out = $reg3";
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x4E0;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
 
 def TRNCF_SW32_r : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2),
                             "trncf.sw $reg2, $reg3",

@@ -49,10 +49,13 @@ make all
 Individual targets:
 
 ```bash
-make check-env       # Check rustc, clang/lld, llvm-tblgen 22, qemu-system-tricore
-make verify-tblgen   # Run 6 llvm-tblgen codegen checks for TriCore & RH850
-make test            # Run all workspace tests (offline, zero external crate deps)
-make qemu-smoke      # Run TriCore ELF execution smoke test on QEMU tc37x
+make check-env            # Check rustc, clang/lld, llvm-tblgen 22, qemu-system-tricore
+make verify-tblgen        # Run 7 llvm-tblgen codegen checks for TriCore & RH850
+make test                 # Run all workspace tests (offline, zero external crate deps)
+make qemu-smoke           # Run TriCore ELF execution smoke tests on QEMU tc37x
+make install-toolchain    # Stage turnkey toolchain + 4-target sysroots in build/toolchain
+make test-cargo-example   # Build examples/cargo-nostd-demo via real cargo build
+make package-release      # Build reproducible release archive + SHA-256 manifest
 ```
 
 ## Wiring Upstream LLVM 22 & `rustc`

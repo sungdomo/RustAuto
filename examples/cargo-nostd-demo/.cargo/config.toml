@@ -1,0 +1,23 @@
+[target.tricore-tc162-unknown-none-eabi]
+rustflags = [
+  "-C", "link-arg=-T../../bsp/tricore-tc3xx/qemu-testboard.x",
+  "-C", "link-arg=../../build/bsp/tricore_start_qemu.o",
+]
+
+[target.tricore-tc18-unknown-none-eabi]
+rustflags = [
+  "-C", "link-arg=-T../../bsp/tricore-tc3xx/qemu-testboard.x",
+  "-C", "link-arg=../../build/bsp/tricore_start_qemu.o",
+]
+
+[target.rh850-g3m-unknown-none-eabi]
+rustflags = [
+  "-C", "link-arg=-T../../bsp/rh850-u2x/memory.x",
+  "-C", "link-arg=../../build/bsp/rh850_start.o",
+]
+
+[target.rh850-g4mh-unknown-none-eabi]
+rustflags = [
+  "-C", "link-arg=-T../../bsp/rh850-u2x/memory.x",
+  "-C", "link-arg=../../build/bsp/rh850_start.o",
+]

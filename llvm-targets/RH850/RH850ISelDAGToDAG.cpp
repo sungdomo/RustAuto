@@ -117,6 +117,21 @@ public:
                                             TFI, Zero));
       return;
     }
+    case ISD::SDIV:
+    case ISD::UDIV:
+    case ISD::SREM:
+    case ISD::UREM: {
+      bool IsSigned =
+          (N->getOpcode() == ISD::SDIV || N->getOpcode() == ISD::SREM);
+      bool IsRem =
+          (N->getOpcode() == ISD::SREM || N->getOpcode() == ISD::UREM);
+      SDNode *Div = CurDAG->getMachineNode(
+          IsSigned ? RH850::DIVQ32_rr : RH850::DIVQU32_rr, dl, MVT::i32,
+          MVT::i32, N->getOperand(1), N->getOperand(0));
+      ReplaceUses(SDValue(N, 0), SDValue(Div, IsRem ? 1 : 0));
+      CurDAG->RemoveDeadNode(N);
+      return;
+    }
     case ISD::ConstantFP: {
       auto *CFP = cast<ConstantFPSDNode>(N);
       uint32_t Bits = static_cast<uint32_t>(

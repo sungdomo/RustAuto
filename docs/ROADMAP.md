@@ -41,5 +41,6 @@
 - [x] Draft Safety Manual (`qualification/SAFETY_MANUAL.md`) and Traceability Matrix (`qualification/TRACEABILITY_MATRIX.md`) per `qualification/TCL_PLAN.md`; [ ] freeze LTS release branch after hardware sign-off.
 - [x] Native multi-core 32-bit hardware atomics (`cmpswap.w`/`swap.w` + `dsync`, `ldl.w`/`stc.w` + `syncm`), host + `qemu-system-tricore` Compiler Validation Suite (`make test-validation`), and CoreMark-style benchmark kernel (`tests/validation/val_coremark_bench.rs`).
 - [x] Draft Known-Bug Database (`qualification/KNOWN_BUGS.md`), audit `patches/*.patch`, and build bit-identical reproducible release packaging (`make package-release`).
+- [x] Optional host-only polish: hardware 32-bit `div`/`div.u`/`divq`/`divqu`, `madd.f`/`fmaf.s`/`sqrtf.s`/`absf.s`/`negf.s`, `crates/rustauto-atomic64` 64-bit atomic shim, turnkey `scripts/install-toolchain.sh` + `examples/cargo-nostd-demo`, and `.github/workflows/rustauto-ci.yml`.
 - [ ] Run full Qualification Validation Suite across `-O0`, `-O2`, `-Oz` on physical hardware + vendor simulators.
 - [ ] Publish final ASIL D assessor sign-off package after physical hardware verification.

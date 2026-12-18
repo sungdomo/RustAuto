@@ -22,7 +22,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env verify-tblgen build-llc build-sysroot test-codegen test-rustc test-core test-link test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation package-release test qemu-smoke clean
+.PHONY: all check-env verify-tblgen build-llc build-sysroot build-atomic64 install-toolchain test-codegen test-rustc test-core test-link test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
 
 all: check-env verify-tblgen test
 
@@ -344,6 +344,52 @@ package-release: build-sysroot
 	(cd build/release && sha256sum rustauto-0.4.0-linux-x86_64.tar.gz > rustauto-0.4.0-linux-x86_64.tar.gz.sha256)
 	rm -f build/release/rustauto-0.4.0-linux-x86_64.verify.tar.gz
 	@echo "Reproducible release archive verified via cmp -s and SHA-256."
+
+build-atomic64: build-sysroot
+	@set -e; for tgt in $(SYSROOT_TARGETS); do \
+		$(RUSTC_STAGE1) --target $$tgt --crate-name rustauto_atomic64 --edition 2024 --crate-type rlib -O --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib crates/rustauto-atomic64/src/lib.rs -o build/sysroot/$$tgt/librustauto_atomic64.rlib; \
+		test -s build/sysroot/$$tgt/librustauto_atomic64.rlib; \
+	done
+	@echo "64-bit atomic runtime shim built for all 4 targets."
+
+install-toolchain: build-sysroot build-atomic64
+	bash scripts/install-toolchain.sh
+
+test-isa-ext: test-link build-atomic64
+	@mkdir -p build/validation
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 --emit=asm -O -L build/sysroot/tricore-tc162-unknown-none-eabi --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_atomic64=build/sysroot/tricore-tc162-unknown-none-eabi/librustauto_atomic64.rlib tests/validation/val_isa_ext.rs -o build/validation/val_isa_ext.tricore.s
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -O -L build/sysroot/tricore-tc162-unknown-none-eabi --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_atomic64=build/sysroot/tricore-tc162-unknown-none-eabi/librustauto_atomic64.rlib -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/validation/val_isa_ext.rs -o build/validation/val_isa_ext.elf
+	grep -q "div " build/validation/val_isa_ext.tricore.s
+	grep -q "div\.u " build/validation/val_isa_ext.tricore.s
+	grep -q "madd\.f" build/validation/val_isa_ext.tricore.s
+	! grep -qE "__(div|mod|udiv|umod)si3" build/validation/val_isa_ext.tricore.s
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=asm -O -L build/sysroot/rh850-g4mh-unknown-none-eabi --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_atomic64=build/sysroot/rh850-g4mh-unknown-none-eabi/librustauto_atomic64.rlib tests/validation/val_isa_ext.rs -o build/validation/val_isa_ext.rh850.s
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -O -L build/sysroot/rh850-g4mh-unknown-none-eabi --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_atomic64=build/sysroot/rh850-g4mh-unknown-none-eabi/librustauto_atomic64.rlib -C link-arg=-Tbsp/rh850-u2x/memory.x -C link-arg=build/bsp/rh850_start.o tests/validation/val_isa_ext.rs -o build/validation/val_isa_ext.rh850.elf
+	@set -e; for insn in "divq[[:space:]]" "divqu[[:space:]]" "absf\.s" "negf\.s" "sqrtf\.s" "fmaf\.s"; do \
+		grep -qE "$$insn" build/validation/val_isa_ext.rh850.s; \
+		gdb-multiarch -nx -batch build/validation/val_isa_ext.rh850.elf -ex "set architecture v850e3v5" -ex "disassemble rust_main" | grep -qE "$$insn"; \
+	done
+	! grep -qE "__(div|mod|udiv|umod)si3" build/validation/val_isa_ext.rh850.s
+	$(LLVM_DWARFDUMP) --verify build/validation/val_isa_ext.elf
+	$(LLVM_DWARFDUMP) --verify build/validation/val_isa_ext.rh850.elf
+	@echo "Extended ISA (div/divu/divq/fma/sqrt/abs/neg + atomic64 shim) passed for TriCore and RH850."
+
+test-cargo-example: test-link install-toolchain
+	@mkdir -p build/validation
+	(cd examples/cargo-nostd-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target tricore-tc162-unknown-none-eabi)
+	(cd examples/cargo-nostd-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target rh850-g4mh-unknown-none-eabi)
+	cp -f build/cargo-example/tricore-tc162-unknown-none-eabi/release/cargo-nostd-demo build/validation/cargo_nostd_demo.tricore.elf
+	cp -f build/cargo-example/rh850-g4mh-unknown-none-eabi/release/cargo-nostd-demo build/validation/cargo_nostd_demo.rh850.elf
+	readelf -h build/validation/cargo_nostd_demo.tricore.elf | grep -q "Siemens Tricore"
+	readelf -h build/validation/cargo_nostd_demo.rh850.elf | grep -q "Renesas V850 (using RH850 ABI)"
+	$(LLVM_DWARFDUMP) --verify build/validation/cargo_nostd_demo.tricore.elf
+	$(LLVM_DWARFDUMP) --verify build/validation/cargo_nostd_demo.rh850.elf
+	@echo "Turnkey Cargo #![no_std] builds passed for TriCore and RH850."
+
+package-toolchain: build-sysroot build-atomic64
+	bash scripts/package-release.sh --with-toolchain build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz
+	(cd build/release && sha256sum rustauto-0.4.0-linux-x86_64-full.tar.gz > rustauto-0.4.0-linux-x86_64-full.tar.gz.sha256)
+	@echo "Self-contained toolchain tarball built."
 
 clean:
 	rm -rf build target

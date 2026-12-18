@@ -5,11 +5,19 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION="${RUSTAUTO_VERSION:-0.4.0}"
 PKG_NAME="rustauto-${VERSION}-linux-x86_64"
 DEFAULT_OUT="${ROOT_DIR}/build/release/${PKG_NAME}.tar.gz"
+WITH_TOOLCHAIN=0
+OUT_FILES=()
 
-if (( $# == 0 )); then
+for arg in "$@"; do
+  if [[ "$arg" == "--with-toolchain" ]]; then
+    WITH_TOOLCHAIN=1
+  else
+    OUT_FILES+=("$arg")
+  fi
+done
+
+if (( ${#OUT_FILES[@]} == 0 )); then
   OUT_FILES=("${DEFAULT_OUT}")
-else
-  OUT_FILES=("$@")
 fi
 
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "${ROOT_DIR}" log -1 --format=%ct 2>/dev/null || echo 1700000000)}"
@@ -54,7 +62,19 @@ build_tarball() {
       fi
       cp "${src_dir}/${lib}" "${dst_dir}/${lib}"
     done
+    if [[ -f "${src_dir}/librustauto_atomic64.rlib" ]]; then
+      cp "${src_dir}/librustauto_atomic64.rlib" "${dst_dir}/librustauto_atomic64.rlib"
+    fi
   done
+
+  if (( WITH_TOOLCHAIN == 1 )); then
+    bash "${ROOT_DIR}/scripts/install-toolchain.sh" --prefix "${pkg_dir}/toolchain" >/dev/null
+    mkdir -p "${pkg_dir}/scripts" "${pkg_dir}/examples/cargo-nostd-demo/.cargo" "${pkg_dir}/examples/cargo-nostd-demo/src"
+    cp "${ROOT_DIR}/scripts/install-toolchain.sh" "${pkg_dir}/scripts/"
+    cp "${ROOT_DIR}/examples/cargo-nostd-demo/Cargo.toml" "${pkg_dir}/examples/cargo-nostd-demo/"
+    cp "${ROOT_DIR}/examples/cargo-nostd-demo/.cargo/config.toml" "${pkg_dir}/examples/cargo-nostd-demo/.cargo/"
+    cp "${ROOT_DIR}/examples/cargo-nostd-demo/src/main.rs" "${pkg_dir}/examples/cargo-nostd-demo/src/"
+  fi
 
   cat > "${pkg_dir}/BUILD_METADATA.txt" <<EOF
 Product: RustAuto Compiler Distribution

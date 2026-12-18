@@ -1,0 +1,88 @@
+name: RustAuto CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  host-fast:
+    name: Host TableGen, Target Specs, ELF, ABI & QEMU Smoke
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout RustAuto
+        uses: actions/checkout@v4
+
+      - name: Install Host Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            llvm-22-dev llvm-22-tools lld clang \
+            binutils gdb-multiarch qemu-system-misc \
+            cmake python3
+          rustup toolchain install 1.100.1 --profile minimal
+
+      - name: Run Offline Host Verification
+        run: make all
+
+  qualification-suite:
+    name: Full Compiler Build, Validation Suite & Reproducible Release
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout RustAuto
+        uses: actions/checkout@v4
+
+      - name: Install Build & Verification Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            llvm-22-dev llvm-22-tools lld clang \
+            binutils gdb-multiarch qemu-system-misc \
+            cmake ninja-build python3 git
+          rustup toolchain install 1.100.1 --profile minimal
+
+      - name: Sync Pinned Upstream LLVM 22.1.8 & Rust 1.100.0
+        run: bash scripts/sync-upstream.sh --confirm
+
+      - name: Build Out-of-Tree LLVM 22 Backends & LLD
+        run: |
+          cmake -S upstream/llvm-project/llvm -B build/llvm-rustc \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DLLVM_USE_LINKER=lld \
+            -DLLVM_TARGETS_TO_BUILD="X86" \
+            -DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD="TriCore;RH850" \
+            -DLLVM_ENABLE_PROJECTS="lld" \
+            -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF
+          cmake --build build/llvm-rustc -j"$(nproc)"
+          make build-llc
+
+      - name: Build Stage-1 Rustc Compiler
+        run: |
+          cd upstream/rust
+          python3 x.py build --stage 1 compiler/rustc
+
+      - name: Run Full Validation & Packaging Suite
+        run: |
+          make build-sysroot \
+               test-link test-alloc test-abi test-fpu \
+               test-opt-levels test-opt-size test-safety \
+               test-validation test-isa-ext \
+               install-toolchain test-cargo-example \
+               package-release all test-codegen test-rustc test-core
+
+      - name: Upload Release & Reproducibility Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustauto-release-artifacts
+          path: |
+            build/release/rustauto-0.4.0-linux-x86_64.tar.gz
+            build/release/rustauto-0.4.0-linux-x86_64.tar.gz.sha256
+            build/validation/reproducibility.sha256

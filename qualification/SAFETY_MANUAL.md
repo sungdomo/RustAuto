@@ -30,12 +30,12 @@ Safety-related projects **MUST**:
 
 - **`f32` (Hardware Single-Precision FPU)**:
   - Enabled on all four targets (`+fpu`).
-  - **TriCore**: Generates `add.f`, `sub.f`, `mul.f`, `div.f`, `cmp.f`, `ftoiz`, `itof`, `utof`, `ftouz`. All `f32 as i32` / `f32 as u32` casts use round-toward-zero (`ftoiz`/`ftouz`); NaN and ordered/unordered IEEE-754 comparisons map all 16 SelectionDAG condition codes via the 4-bit `cmp.f` status mask (`LT=1, EQ=2, GT=4, UNORD=8`).
-  - **RH850**: Generates `addf.s`, `subf.s`, `mulf.s`, `divf.s`, `trncf.sw`, `cvtf.ws`, `trncf.suw`, `cvtf.uws`, and `cmpf.s` + `trfsr` (routing FPSR CC0 through `PSW.Z` for branches and `setf`).
+  - **TriCore**: Generates `add.f`, `sub.f`, `mul.f`, `div.f`, `madd.f`, `cmp.f`, `ftoiz`, `itof`, `utof`, `ftouz`. All `f32 as i32` / `f32 as u32` casts use round-toward-zero (`ftoiz`/`ftouz`); NaN and ordered/unordered IEEE-754 comparisons map all 16 SelectionDAG condition codes via the 4-bit `cmp.f` status mask (`LT=1, EQ=2, GT=4, UNORD=8`). Hardware integer `div`/`div.u` are also enabled for 32-bit `sdiv`/`srem`/`udiv`/`urem`.
+  - **RH850**: Generates `addf.s`, `subf.s`, `mulf.s`, `divf.s`, `fmaf.s`, `absf.s`, `negf.s`, `sqrtf.s`, `trncf.sw`, `cvtf.ws`, `trncf.suw`, `cvtf.uws`, and `cmpf.s` + `trfsr` (routing FPSR CC0 through `PSW.Z` for branches and `setf`). Hardware integer `divq`/`divqu` are enabled for 32-bit `sdiv`/`srem`/`udiv`/`urem`.
 - **`f64` (Software IEEE-754)**:
   - Both targets soften `f64` operations to integer register pairs and `compiler_builtins` soft-float routines. Safety code requiring deterministic hard-real-time latency should restrict hot loops to `f32` or fixed-point arithmetic.
-- **Transcendental & Non-Hardware Ops**:
-  - `sqrt`, `fma`, `floor`/`ceil`, trig, and `frem` are expanded to software libcalls.
+- **Other Transcendental & Non-Hardware Ops**:
+  - `floor`/`ceil`, trig, and `frem` (plus `sqrt.f` on TriCore) are expanded to software libcalls.
 
 ## 4. Vendor ABI & Startup Contract
 
@@ -64,5 +64,5 @@ Safety-related projects **MUST**:
 | ID | Component | Limitation / Scope | Required Mitigation |
 | :--- | :--- | :--- | :--- |
 | KL-01 | Hardware Execution | Automated CI executes TriCore on `qemu-system-tricore` (`tc37x`); RH850 ELF/DWARF/ASM is verified statically (`llvm-dwarfdump`, `gdb-multiarch`, `readelf`), not yet executed on RH850 ISS or EVB. | Do not claim ASIL D target qualification until Renesas RH850 ISS and physical AURIX TC3xx / RH850 EVB test runs pass. |
-| KL-02 | 64-bit Atomic Width | Native hardware atomics cover 8-, 16-, and 32-bit types (`max_atomic_width = 32`). 64-bit atomic operations exceed 32 bits and expand to `__atomic_*_8` runtime libcalls. | Restrict hardware-atomic interop to `<= 32`-bit atomics or supply a board-certified interrupt/spinlock-guarded `__atomic_*_8` implementation. |
+| KL-02 | 64-bit Atomic Width | Native hardware atomics cover 8-, 16-, and 32-bit types (`max_atomic_width = 32`). 64-bit atomic intrinsics exceed 32 bits and lower to `__atomic_*_8` runtime libcalls. | Restrict hardware-atomic interop to `<= 32`-bit atomics, or link `crates/rustauto-atomic64` (interrupt-disabled `disable`/`dsync`/`enable` and `di`/`syncm`/`ei` critical-section `__atomic_*_8` runtime shim for single-core MCUs). |
 | KL-03 | Code-Size / Dual-Issue | Phase 3c enables TriCore 16-bit compressed ISA (`-Oz`), RH850 `prepare`/`dispose` frames + `sld.w`/`sst.w`, and TC1.8 / G4MH dual-issue `SchedMachineModel`. Phase 4a runs a CoreMark-style benchmark kernel on `qemu-system-tricore` and tracks `.text*` size across all 4 targets; commercial hardware baselines remain to be measured. | Validate Flash/RAM budgets against target MCU linker map before release freeze. |

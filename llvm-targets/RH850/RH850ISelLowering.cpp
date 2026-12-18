@@ -151,10 +151,10 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i8, Expand);
   setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i16, Expand);
 
-  setOperationAction(ISD::SDIV, MVT::i32, LibCall);
-  setOperationAction(ISD::UDIV, MVT::i32, LibCall);
-  setOperationAction(ISD::SREM, MVT::i32, LibCall);
-  setOperationAction(ISD::UREM, MVT::i32, LibCall);
+  setOperationAction(ISD::SDIV, MVT::i32, Legal);
+  setOperationAction(ISD::UDIV, MVT::i32, Legal);
+  setOperationAction(ISD::SREM, MVT::i32, Legal);
+  setOperationAction(ISD::UREM, MVT::i32, Legal);
   setOperationAction(ISD::SDIVREM, MVT::i32, Expand);
   setOperationAction(ISD::UDIVREM, MVT::i32, Expand);
 
@@ -215,15 +215,20 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
     setOperationAction(ISD::STRICT_FP_TO_BF16, MVT::f32, LibCall);
     setOperationAction(ISD::STRICT_BF16_TO_FP, MVT::f32, LibCall);
 
+    setOperationAction(ISD::FNEG, MVT::f32, Legal);
+    setOperationAction(ISD::FABS, MVT::f32, Legal);
+    setOperationAction(ISD::FSQRT, MVT::f32, Legal);
+    setOperationAction(ISD::FMA, MVT::f32, Legal);
+
     for (unsigned Opc :
-         {ISD::FNEG,          ISD::FABS,         ISD::FCOPYSIGN,
-          ISD::FREM,          ISD::FSQRT,        ISD::FSIN,
+         {ISD::FCOPYSIGN,
+          ISD::FREM,          ISD::FSIN,
           ISD::FCOS,          ISD::FSINCOS,      ISD::FPOW,
           ISD::FPOWI,         ISD::FLOG,         ISD::FLOG2,
           ISD::FLOG10,        ISD::FEXP,         ISD::FEXP2,
           ISD::FFLOOR,        ISD::FCEIL,        ISD::FTRUNC,
           ISD::FRINT,         ISD::FNEARBYINT,   ISD::FROUND,
-          ISD::FROUNDEVEN,    ISD::FMA,          ISD::FMINNUM,
+          ISD::FROUNDEVEN,    ISD::FMINNUM,
           ISD::FMAXNUM,       ISD::FMINIMUM,     ISD::FMAXIMUM,
           ISD::FP_TO_SINT_SAT, ISD::FP_TO_UINT_SAT, ISD::IS_FPCLASS,
           ISD::LRINT,         ISD::LLRINT,       ISD::LROUND,

@@ -166,10 +166,10 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i8, Expand);
   setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i16, Expand);
 
-  setOperationAction(ISD::SDIV, MVT::i32, LibCall);
-  setOperationAction(ISD::UDIV, MVT::i32, LibCall);
-  setOperationAction(ISD::SREM, MVT::i32, LibCall);
-  setOperationAction(ISD::UREM, MVT::i32, LibCall);
+  setOperationAction(ISD::SDIV, MVT::i32, Legal);
+  setOperationAction(ISD::UDIV, MVT::i32, Legal);
+  setOperationAction(ISD::SREM, MVT::i32, Legal);
+  setOperationAction(ISD::UREM, MVT::i32, Legal);
   setOperationAction(ISD::SDIVREM, MVT::i32, Expand);
   setOperationAction(ISD::UDIVREM, MVT::i32, Expand);
 
@@ -230,6 +230,8 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
     setOperationAction(ISD::STRICT_FP_TO_BF16, MVT::f32, LibCall);
     setOperationAction(ISD::STRICT_BF16_TO_FP, MVT::f32, LibCall);
 
+    setOperationAction(ISD::FMA, MVT::f32, Legal);
+
     for (unsigned Opc :
          {ISD::FNEG,          ISD::FABS,         ISD::FCOPYSIGN,
           ISD::FREM,          ISD::FSQRT,        ISD::FSIN,
@@ -238,7 +240,7 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
           ISD::FLOG10,        ISD::FEXP,         ISD::FEXP2,
           ISD::FFLOOR,        ISD::FCEIL,        ISD::FTRUNC,
           ISD::FRINT,         ISD::FNEARBYINT,   ISD::FROUND,
-          ISD::FROUNDEVEN,    ISD::FMA,          ISD::FMINNUM,
+          ISD::FROUNDEVEN,    ISD::FMINNUM,
           ISD::FMAXNUM,       ISD::FMINIMUM,     ISD::FMAXIMUM,
           ISD::FP_TO_SINT_SAT, ISD::FP_TO_UINT_SAT, ISD::IS_FPCLASS,
           ISD::LRINT,         ISD::LLRINT,       ISD::LROUND,
@@ -275,13 +277,35 @@ TriCoreTargetLowering::shouldExpandAtomicRMWInIR(AtomicRMWInst *RMW) const {
 
 MachineBasicBlock *TriCoreTargetLowering::EmitInstrWithCustomInserter(
     MachineInstr &MI, MachineBasicBlock *BB) const {
-  assert(MI.getOpcode() == TriCore::ATOMIC_CMP_SWAP_W32_PSEUDO &&
-         "Unexpected instruction in TriCore EmitInstrWithCustomInserter");
-
   const TargetInstrInfo &TII = *Subtarget.getInstrInfo();
   DebugLoc DL = MI.getDebugLoc();
   MachineFunction *MF = BB->getParent();
   MachineRegisterInfo &MRI = MF->getRegInfo();
+
+  unsigned Opc = MI.getOpcode();
+  if (Opc == TriCore::SDIV32_PSEUDO || Opc == TriCore::UDIV32_PSEUDO ||
+      Opc == TriCore::SREM32_PSEUDO || Opc == TriCore::UREM32_PSEUDO) {
+    Register DstReg = MI.getOperand(0).getReg();
+    Register LHS = MI.getOperand(1).getReg();
+    Register RHS = MI.getOperand(2).getReg();
+    bool IsSigned =
+        (Opc == TriCore::SDIV32_PSEUDO || Opc == TriCore::SREM32_PSEUDO);
+    bool IsRem =
+        (Opc == TriCore::SREM32_PSEUDO || Opc == TriCore::UREM32_PSEUDO);
+
+    Register PairReg = MRI.createVirtualRegister(&TriCore::ExtRegsRegClass);
+    BuildMI(*BB, MI, DL,
+            TII.get(IsSigned ? TriCore::DIV32_rr : TriCore::DIVU32_rr), PairReg)
+        .addReg(LHS)
+        .addReg(RHS);
+    BuildMI(*BB, MI, DL, TII.get(TargetOpcode::COPY), DstReg)
+        .addReg(PairReg, 0, IsRem ? TriCore::subreg_odd : TriCore::subreg_even);
+    MI.eraseFromParent();
+    return BB;
+  }
+
+  assert(Opc == TriCore::ATOMIC_CMP_SWAP_W32_PSEUDO &&
+         "Unexpected instruction in TriCore EmitInstrWithCustomInserter");
 
   Register OldReg = MI.getOperand(0).getReg();
   Register PtrReg = MI.getOperand(1).getReg();

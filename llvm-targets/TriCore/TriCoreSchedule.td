@@ -30,6 +30,7 @@ def TC18FPUUnit : ProcResource<1>;
 
 def WriteTC18ALU   : SchedWriteRes<[TC18IPUnit]>  { let Latency = 1; }
 def WriteTC18Mul   : SchedWriteRes<[TC18IPUnit]>  { let Latency = 2; }
+def WriteTC18Div   : SchedWriteRes<[TC18IPUnit]>  { let Latency = 12; }
 def WriteTC18Load  : SchedWriteRes<[TC18LSUnit]>  { let Latency = 2; }
 def WriteTC18Store : SchedWriteRes<[TC18LSUnit]>  { let Latency = 1; }
 def WriteTC18Addr  : SchedWriteRes<[TC18LSUnit]>  { let Latency = 1; }
@@ -51,6 +52,7 @@ def : InstRW<[WriteTC18ALU], (instregex
 )>;
 
 def : InstRW<[WriteTC18Mul], (instrs MUL32_rr)>;
+def : InstRW<[WriteTC18Div], (instrs DIV32_rr, DIVU32_rr)>;
 
 def : InstRW<[WriteTC18Addr], (instrs
   MOV_AA16, MOV_A32_rd, MOV_D32_ra, LEA32
@@ -66,7 +68,7 @@ def : InstRW<[WriteTC18Br], (instrs
 )>;
 
 def : InstRW<[WriteTC18FPU], (instrs
-  ADDF32_rr, SUBF32_rr, MULF32_rr, CMPF32_rr,
+  ADDF32_rr, SUBF32_rr, MULF32_rr, MADDF32_rrr, CMPF32_rr,
   FTOIZ32_r, ITOF32_r, UTOF32_r, FTOUZ32_r
 )>;
 def : InstRW<[WriteTC18FDiv], (instrs DIVF32_rr)>;

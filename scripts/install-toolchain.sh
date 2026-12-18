@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+PREFIX="${ROOT_DIR}/build/toolchain"
+LINK_NAME=""
+
+while (( $# > 0 )); do
+  case "$1" in
+    --prefix)
+      PREFIX="$2"
+      shift 2
+      ;;
+    --link)
+      if (( $# >= 2 )) && [[ "$2" != --* ]]; then
+        LINK_NAME="$2"
+        shift 2
+      else
+        LINK_NAME="rustauto"
+        shift 1
+      fi
+      ;;
+    *)
+      echo "Usage: $0 [--prefix <dir>] [--link [toolchain-name]]" >&2
+      exit 1
+      ;;
+  esac
+done
+
+STAGE1="${ROOT_DIR}/upstream/rust/build/x86_64-unknown-linux-gnu/stage1"
+HOST_BIN_SRC="${STAGE1}/lib/rustlib/x86_64-unknown-linux-gnu/bin"
+
+if [[ ! -x "${STAGE1}/bin/rustc" ]]; then
+  echo "ERROR: ${STAGE1}/bin/rustc not found; build stage1 rustc first." >&2
+  exit 1
+fi
+
+TARGETS=(
+  tricore-tc162-unknown-none-eabi
+  tricore-tc18-unknown-none-eabi
+  rh850-g3m-unknown-none-eabi
+  rh850-g4mh-unknown-none-eabi
+)
+
+mkdir -p "${PREFIX}/bin" "${PREFIX}/lib/rustlib/x86_64-unknown-linux-gnu/bin"
+cp -f "${STAGE1}/bin/rustc" "${PREFIX}/bin/rustc"
+cp -f "${STAGE1}"/lib/librustc_driver*.so "${PREFIX}/lib/"
+
+for tool in llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-size; do
+  if [[ -x "${HOST_BIN_SRC}/${tool}" ]]; then
+    cp -f "${HOST_BIN_SRC}/${tool}" "${PREFIX}/lib/rustlib/x86_64-unknown-linux-gnu/bin/${tool}"
+  fi
+done
+if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/lld" ]]; then
+  cp -f "${ROOT_DIR}/build/llvm-rustc/bin/lld" "${PREFIX}/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+elif [[ -x "${HOST_BIN_SRC}/rust-lld" ]]; then
+  cp -f "${HOST_BIN_SRC}/rust-lld" "${PREFIX}/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+fi
+
+for tgt in "${TARGETS[@]}"; do
+  src_dir="${ROOT_DIR}/build/sysroot/${tgt}"
+  dst_dir="${PREFIX}/lib/rustlib/${tgt}/lib"
+  mkdir -p "${dst_dir}"
+  for lib in libcore.rlib libcompiler_builtins.rlib liballoc.rlib; do
+    if [[ ! -f "${src_dir}/${lib}" ]]; then
+      echo "ERROR: missing ${src_dir}/${lib}; run 'make build-sysroot' first." >&2
+      exit 1
+    fi
+    cp -f "${src_dir}/${lib}" "${dst_dir}/${lib}"
+  done
+  if [[ -f "${src_dir}/librustauto_atomic64.rlib" ]]; then
+    cp -f "${src_dir}/librustauto_atomic64.rlib" "${dst_dir}/librustauto_atomic64.rlib"
+  fi
+done
+
+echo "[install-toolchain] Staged self-contained toolchain at ${PREFIX}"
+
+if [[ -n "${LINK_NAME}" ]]; then
+  if ! command -v rustup >/dev/null 2>&1; then
+    echo "ERROR: rustup not found on PATH; cannot link '${LINK_NAME}'." >&2
+    exit 1
+  fi
+  rustup toolchain link "${LINK_NAME}" "${PREFIX}"
+  echo "[install-toolchain] Linked rustup toolchain '${LINK_NAME}' -> ${PREFIX}"
+fi

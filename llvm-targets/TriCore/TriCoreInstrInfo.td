@@ -373,6 +373,70 @@ def MUL32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
   let Inst{31-28} = rd;
 }
 
+def DIV32_rr : InstTC32<(outs ExtRegs:$ed), (ins DataRegs:$rs1, DataRegs:$rs2),
+                        "div $ed, $rs1, $rs2", []> {
+  bits<4> ed;
+  bits<4> rs1;
+  bits<4> rs2;
+  let Inst{7-0}   = 0x4B;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = rs2;
+  let Inst{19-16} = 0x0;
+  let Inst{27-20} = 0x20;
+  let Inst{31-28} = ed;
+}
+
+def DIVU32_rr : InstTC32<(outs ExtRegs:$ed), (ins DataRegs:$rs1, DataRegs:$rs2),
+                         "div.u $ed, $rs1, $rs2", []> {
+  bits<4> ed;
+  bits<4> rs1;
+  bits<4> rs2;
+  let Inst{7-0}   = 0x4B;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = rs2;
+  let Inst{19-16} = 0x0;
+  let Inst{27-20} = 0x21;
+  let Inst{31-28} = ed;
+}
+
+let isPseudo = 1, usesCustomInserter = 1 in {
+def SDIV32_PSEUDO : InstTC32<(outs DataRegs:$rd),
+                             (ins DataRegs:$rs1, DataRegs:$rs2),
+                             "# SDIV32 $rd, $rs1, $rs2",
+                             [(set (i32 DataRegs:$rd),
+                                   (sdiv (i32 DataRegs:$rs1),
+                                         (i32 DataRegs:$rs2)))]> {
+  let Inst{31-0} = 0;
+}
+
+def UDIV32_PSEUDO : InstTC32<(outs DataRegs:$rd),
+                             (ins DataRegs:$rs1, DataRegs:$rs2),
+                             "# UDIV32 $rd, $rs1, $rs2",
+                             [(set (i32 DataRegs:$rd),
+                                   (udiv (i32 DataRegs:$rs1),
+                                         (i32 DataRegs:$rs2)))]> {
+  let Inst{31-0} = 0;
+}
+
+def SREM32_PSEUDO : InstTC32<(outs DataRegs:$rd),
+                             (ins DataRegs:$rs1, DataRegs:$rs2),
+                             "# SREM32 $rd, $rs1, $rs2",
+                             [(set (i32 DataRegs:$rd),
+                                   (srem (i32 DataRegs:$rs1),
+                                         (i32 DataRegs:$rs2)))]> {
+  let Inst{31-0} = 0;
+}
+
+def UREM32_PSEUDO : InstTC32<(outs DataRegs:$rd),
+                             (ins DataRegs:$rs1, DataRegs:$rs2),
+                             "# UREM32 $rd, $rs1, $rs2",
+                             [(set (i32 DataRegs:$rd),
+                                   (urem (i32 DataRegs:$rs1),
+                                         (i32 DataRegs:$rs2)))]> {
+  let Inst{31-0} = 0;
+}
+}
+
 def AND32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
                         "and $rd, $rs1, $rs2",
                         [(set DataRegs:$rd, (and DataRegs:$rs1, DataRegs:$rs2))]> {
@@ -861,6 +925,26 @@ def DIVF32_rr : InstTC32<(outs DataRegs:$rd),
   let Inst{15-12} = rs2;
   let Inst{19-16} = 0x0;
   let Inst{27-20} = 0x05;
+  let Inst{31-28} = rd;
+}
+
+def MADDF32_rrr : InstTC32<(outs DataRegs:$rd),
+                           (ins DataRegs:$rs3, DataRegs:$rs1, DataRegs:$rs2),
+                           "madd.f $rd, $rs3, $rs1, $rs2",
+                           [(set (f32 DataRegs:$rd),
+                                 (fma (f32 DataRegs:$rs1),
+                                      (f32 DataRegs:$rs2),
+                                      (f32 DataRegs:$rs3)))]> {
+  bits<4> rd;
+  bits<4> rs3;
+  bits<4> rs1;
+  bits<4> rs2;
+  let Inst{7-0}   = 0x6B;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = rs2;
+  let Inst{19-16} = 0x0;
+  let Inst{23-20} = 0x6;
+  let Inst{27-24} = rs3;
   let Inst{31-28} = rd;
 }
 

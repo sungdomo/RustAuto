@@ -1,0 +1,194 @@
+#![no_std]
+
+use core::cell::UnsafeCell;
+use core::hint::spin_loop;
+
+#[inline(always)]
+unsafe fn irq_disable() {
+    #[cfg(target_arch = "tricore")]
+    unsafe {
+        core::arch::asm!("disable", "dsync", options(nomem, preserves_flags));
+    }
+    #[cfg(target_arch = "rh850")]
+    unsafe {
+        core::arch::asm!("di", "syncm", options(nomem, preserves_flags));
+    }
+}
+
+#[inline(always)]
+unsafe fn irq_enable() {
+    #[cfg(target_arch = "tricore")]
+    unsafe {
+        core::arch::asm!("dsync", "enable", options(nomem, preserves_flags));
+    }
+    #[cfg(target_arch = "rh850")]
+    unsafe {
+        core::arch::asm!("syncm", "ei", options(nomem, preserves_flags));
+    }
+}
+
+#[inline(always)]
+unsafe fn with_critical_section<R>(f: impl FnOnce() -> R) -> R {
+    unsafe { irq_disable() };
+    let ret = f();
+    unsafe { irq_enable() };
+    ret
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __atomic_load_8(ptr: *const u64, _order: i32) -> u64 {
+    unsafe { with_critical_section(|| ptr.read_volatile()) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __atomic_store_8(ptr: *mut u64, val: u64, _order: i32) {
+    unsafe { with_critical_section(|| ptr.write_volatile(val)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __atomic_exchange_8(ptr: *mut u64, val: u64, _order: i32) -> u64 {
+    unsafe {
+        with_critical_section(|| {
+            let prev = ptr.read_volatile();
+            ptr.write_volatile(val);
+            prev
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __atomic_compare_exchange_8(
+    ptr: *mut u64,
+    expected: *mut u64,
+    desired: u64,
+    _success_order: i32,
+    _failure_order: i32,
+) -> bool {
+    unsafe {
+        with_critical_section(|| {
+            let cur = ptr.read_volatile();
+            let exp = expected.read();
+            if cur == exp {
+                ptr.write_volatile(desired);
+                true
+            } else {
+                expected.write(cur);
+                false
+            }
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __atomic_fetch_add_8(ptr: *mut u64, val: u64, _order: i32) -> u64 {
+    unsafe {
+        with_critical_section(|| {
+            let prev = ptr.read_volatile();
+            ptr.write_volatile(prev.wrapping_add(val));
+            prev
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __atomic_fetch_sub_8(ptr: *mut u64, val: u64, _order: i32) -> u64 {
+    unsafe {
+        with_critical_section(|| {
+            let prev = ptr.read_volatile();
+            ptr.write_volatile(prev.wrapping_sub(val));
+            prev
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __atomic_fetch_and_8(ptr: *mut u64, val: u64, _order: i32) -> u64 {
+    unsafe {
+        with_critical_section(|| {
+            let prev = ptr.read_volatile();
+            ptr.write_volatile(prev & val);
+            prev
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __atomic_fetch_or_8(ptr: *mut u64, val: u64, _order: i32) -> u64 {
+    unsafe {
+        with_critical_section(|| {
+            let prev = ptr.read_volatile();
+            ptr.write_volatile(prev | val);
+            prev
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __atomic_fetch_xor_8(ptr: *mut u64, val: u64, _order: i32) -> u64 {
+    unsafe {
+        with_critical_section(|| {
+            let prev = ptr.read_volatile();
+            ptr.write_volatile(prev ^ val);
+            prev
+        })
+    }
+}
+
+/// Safe bare-metal 64-bit atomic wrapper backed by the IRQ-disabled `__atomic_*_8` shim.
+#[repr(C, align(8))]
+pub struct AtomicU64 {
+    val: UnsafeCell<u64>,
+}
+
+unsafe impl Send for AtomicU64 {}
+unsafe impl Sync for AtomicU64 {}
+
+impl AtomicU64 {
+    pub const fn new(v: u64) -> Self {
+        Self {
+            val: UnsafeCell::new(v),
+        }
+    }
+
+    pub fn load(&self) -> u64 {
+        unsafe { __atomic_load_8(self.val.get(), 5) }
+    }
+
+    pub fn store(&self, v: u64) {
+        unsafe { __atomic_store_8(self.val.get(), v, 5) }
+    }
+
+    pub fn swap(&self, v: u64) -> u64 {
+        unsafe { __atomic_exchange_8(self.val.get(), v, 5) }
+    }
+
+    pub fn compare_exchange(&self, mut current: u64, new: u64) -> Result<u64, u64> {
+        let ok = unsafe { __atomic_compare_exchange_8(self.val.get(), &raw mut current, new, 5, 5) };
+        if ok {
+            Ok(current)
+        } else {
+            spin_loop();
+            Err(current)
+        }
+    }
+
+    pub fn fetch_add(&self, v: u64) -> u64 {
+        unsafe { __atomic_fetch_add_8(self.val.get(), v, 5) }
+    }
+
+    pub fn fetch_sub(&self, v: u64) -> u64 {
+        unsafe { __atomic_fetch_sub_8(self.val.get(), v, 5) }
+    }
+
+    pub fn fetch_and(&self, v: u64) -> u64 {
+        unsafe { __atomic_fetch_and_8(self.val.get(), v, 5) }
+    }
+
+    pub fn fetch_or(&self, v: u64) -> u64 {
+        unsafe { __atomic_fetch_or_8(self.val.get(), v, 5) }
+    }
+
+    pub fn fetch_xor(&self, v: u64) -> u64 {
+        unsafe { __atomic_fetch_xor_8(self.val.get(), v, 5) }
+    }
+}

@@ -31,6 +31,7 @@ def G4MHInt : ProcResGroup<[G4MHInt0, G4MHInt1]>;
 
 def WriteG4MHALU   : SchedWriteRes<[G4MHInt]> { let Latency = 1; }
 def WriteG4MHMul   : SchedWriteRes<[G4MHInt0]> { let Latency = 2; }
+def WriteG4MHDiv   : SchedWriteRes<[G4MHInt0]> { let Latency = 12; }
 def WriteG4MHLoad  : SchedWriteRes<[G4MHLS]>  { let Latency = 2; }
 def WriteG4MHStore : SchedWriteRes<[G4MHLS]>  { let Latency = 1; }
 def WriteG4MHBr    : SchedWriteRes<[G4MHInt1]> { let Latency = 1; }
@@ -48,6 +49,7 @@ def : InstRW<[WriteG4MHALU], (instregex
 )>;
 
 def : InstRW<[WriteG4MHMul], (instrs MUL32_rr)>;
+def : InstRW<[WriteG4MHDiv], (instrs DIVQ32_rr, DIVQU32_rr)>;
 
 def : InstRW<[WriteG4MHLoad], (instregex
   "^SLD16_w$", "^LD32_", "^LDL_W$", "^DISPOSE32"
@@ -63,11 +65,11 @@ def : InstRW<[WriteG4MHBr], (instrs
 )>;
 
 def : InstRW<[WriteG4MHFPU], (instrs
-  ADDF32_rr, SUBF32_rr, MULF32_rr,
+  ADDF32_rr, SUBF32_rr, MULF32_rr, FMAF_S32_rrr, ABSF_S32_r, NEGF_S32_r,
   TRNCF_SW32_r, CVTF_WS32_r, TRNCF_SUW32_r, CVTF_UWS32_r,
   CMPF_S32, TRFSR32
 )>;
 
-def : InstRW<[WriteG4MHFDiv], (instrs DIVF32_rr)>;
+def : InstRW<[WriteG4MHFDiv], (instrs DIVF32_rr, SQRTF_S32_r)>;
 
 } // SchedModel = RH850G4MHModel
