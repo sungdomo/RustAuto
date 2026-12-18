@@ -1,0 +1,21 @@
+{
+  "llvm-target": "tricore-unknown-none-eabi",
+  "data-layout": "e-m:e-p:32:32-i64:32-n32-S64",
+  "arch": "tricore",
+  "cpu": "tc49x",
+  "features": "+tc18,+fpu",
+  "target-endian": "little",
+  "target-pointer-width": "32",
+  "target-c-int-width": "32",
+  "os": "none",
+  "env": "",
+  "abi": "eabi",
+  "executables": true,
+  "linker": "rust-lld",
+  "linker-flavor": "gnu-lld",
+  "panic-strategy": "abort",
+  "relocation-model": "static",
+  "max-atomic-width": 32,
+  "emit-debug-gdb-scripts": false,
+  "eh-frame-header": false
+}

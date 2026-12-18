@@ -1,0 +1,8 @@
+/target/
+/upstream/
+/build/
+*.o
+*.elf
+*.s
+*.inc
+.DS_Store
