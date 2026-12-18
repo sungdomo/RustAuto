@@ -14,6 +14,7 @@
 #include "llvm/CodeGen/MachineInstr.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/TargetFrameLowering.h"
+#include "llvm/IR/Function.h"
 #include "llvm/Support/ErrorHandling.h"
 
 using namespace llvm;
@@ -26,6 +27,13 @@ RH850RegisterInfo::RH850RegisterInfo(const RH850Subtarget &ST)
 
 const MCPhysReg *
 RH850RegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
+  if (MF && MF->getFunction().hasFnAttribute("interrupt")) {
+    StringRef Kind =
+        MF->getFunction().getFnAttribute("interrupt").getValueAsString();
+    if (Kind == "ei-bank")
+      return CSR_RH850_ISR_BANK_SaveList;
+    return CSR_RH850_ISR_SaveList;
+  }
   return CSR_RH850_CCRH_SaveList;
 }
 
@@ -63,10 +71,30 @@ bool RH850RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
                    static_cast<int64_t>(MFI.getStackSize()) + SPAdj +
                    MI.getOperand(FIOperandNum + 1).getImm();
 
-  bool FitsDisp =
-      (MI.getOpcode() == RH850::LD48_dw || MI.getOpcode() == RH850::ST48_dw)
-          ? (isInt<23>(Offset) && ((Offset & 1) == 0))
-          : isInt<16>(Offset);
+  unsigned Opc = MI.getOpcode();
+  bool FitsDisp = false;
+  switch (Opc) {
+  case RH850::LD48_dw:
+  case RH850::ST48_dw:
+    FitsDisp = isInt<23>(Offset) && ((Offset & 1) == 0);
+    break;
+  case RH850::LDV_QW:
+  case RH850::STV_QW:
+    FitsDisp = isInt<16>(Offset) && ((Offset & 15) == 0);
+    break;
+  case RH850::LDV_DW:
+  case RH850::STV_DW:
+    FitsDisp = isInt<16>(Offset) && ((Offset & 7) == 0);
+    break;
+  case RH850::LDV_W:
+  case RH850::LDV_W_LANE:
+  case RH850::STV_W:
+    FitsDisp = isInt<16>(Offset) && ((Offset & 3) == 0);
+    break;
+  default:
+    FitsDisp = isInt<16>(Offset);
+    break;
+  }
 
   if (FitsDisp) {
     MI.getOperand(FIOperandNum).ChangeToRegister(getFrameRegister(MF), false);

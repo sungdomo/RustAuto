@@ -84,6 +84,13 @@ void RH850InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
         .addReg(SrcHi, getKillRegState(KillSrc));
     return;
   }
+  if (RH850::WRRegClass.contains(DestReg, SrcReg)) {
+    if (DestReg == SrcReg)
+      return;
+    BuildMI(MBB, I, DL, get(RH850::MOVV_W4), DestReg)
+        .addReg(SrcReg, getKillRegState(KillSrc));
+    return;
+  }
   llvm_unreachable("Unsupported register copy in RH850InstrInfo");
 }
 
@@ -99,6 +106,18 @@ void RH850InstrInfo::storeRegToStackSlot(
       MachinePointerInfo::getFixedStack(MF, FrameIndex),
       MachineMemOperand::MOStore, MFI.getObjectSize(FrameIndex),
       MFI.getObjectAlign(FrameIndex));
+
+  if (RH850::WRRegClass.hasSubClassEq(RC)) {
+    for (unsigned Lane = 0; Lane < 4; ++Lane) {
+      BuildMI(MBB, I, DL, get(RH850::STV_W))
+          .addImm(Lane)
+          .addReg(SrcReg, getKillRegState(IsKill && Lane == 3))
+          .addFrameIndex(FrameIndex)
+          .addImm(Lane * 4)
+          .addMemOperand(MMO);
+    }
+    return;
+  }
 
   unsigned Opc = RH850::GPR64RegClass.hasSubClassEq(RC) ? RH850::ST48_dw
                                                           : RH850::ST32_w;
@@ -121,6 +140,23 @@ void RH850InstrInfo::loadRegFromStackSlot(
       MachinePointerInfo::getFixedStack(MF, FrameIndex),
       MachineMemOperand::MOLoad, MFI.getObjectSize(FrameIndex),
       MFI.getObjectAlign(FrameIndex));
+
+  if (RH850::WRRegClass.hasSubClassEq(RC)) {
+    BuildMI(MBB, I, DL, get(RH850::LDV_W), DestReg)
+        .addImm(1)
+        .addFrameIndex(FrameIndex)
+        .addImm(0)
+        .addMemOperand(MMO);
+    for (unsigned Lane = 1; Lane < 4; ++Lane) {
+      BuildMI(MBB, I, DL, get(RH850::LDV_W_LANE), DestReg)
+          .addReg(DestReg)
+          .addImm(1u << Lane)
+          .addFrameIndex(FrameIndex)
+          .addImm(Lane * 4)
+          .addMemOperand(MMO);
+    }
+    return;
+  }
 
   unsigned Opc = RH850::GPR64RegClass.hasSubClassEq(RC) ? RH850::LD48_dw
                                                           : RH850::LD32_w;

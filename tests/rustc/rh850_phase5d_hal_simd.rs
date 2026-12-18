@@ -1,0 +1,97 @@
+#![no_std]
+#![no_main]
+#![feature(portable_simd)]
+
+use core::hint::black_box;
+use core::panic::PanicInfo;
+use core::simd::num::{SimdFloat, SimdInt};
+use core::simd::{f32x4, i32x4};
+use rustauto_rh850::{
+    cache, hvtrap, ldm_gsr, ldsr, pref, rh850_banked_isr, rh850_ei_isr, rh850_fe_isr, sr,
+    stm_gsr, stsr, syncm,
+};
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    loop {}
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ei_handler_body() {
+    syncm();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fe_handler_body() {
+    unsafe {
+        let psw = stsr::<{ sr::PSW.0 }, { sr::PSW.1 }>();
+        ldsr::<{ sr::EIPSW.0 }, { sr::EIPSW.1 }>(psw);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn banked_handler_body() {
+    syncm();
+}
+
+rh850_ei_isr!(pub rh850_ei_trampoline => ei_handler_body);
+rh850_fe_isr!(pub rh850_fe_trampoline => fe_handler_body);
+rh850_banked_isr!(pub rh850_banked_trampoline => banked_handler_body);
+
+#[used]
+static ISR_TABLE: [unsafe extern "C" fn(); 3] = [
+    rh850_ei_trampoline,
+    rh850_fe_trampoline,
+    rh850_banked_trampoline,
+];
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn rh850_5d_hal_ops(buf: &mut [u32; 8]) -> u32 {
+    unsafe {
+        let peid = stsr::<{ sr::PEID.0 }, { sr::PEID.1 }>();
+        ldsr::<{ sr::EIWR.0 }, { sr::EIWR.1 }>(peid);
+        cache::<0>(buf.as_ptr().cast());
+        pref::<0>(buf.as_ptr().cast());
+        hvtrap::<1>();
+        stm_gsr(buf.as_mut_ptr());
+        ldm_gsr(buf.as_ptr());
+        peid
+    }
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn rh850_5d_bins(dst: u32, src: u32) -> u32 {
+    (black_box(dst) & !0x0000_0FF0) | ((black_box(src) & 0xFF) << 4)
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn rh850_5d_div(a: i32, b: i32, ua: u32, ub: u32) -> u32 {
+    let q = black_box(a) / black_box(b);
+    let uq = black_box(ua) / black_box(ub);
+    (q as u32).wrapping_add(uq)
+}
+
+#[inline(never)]
+pub fn rh850_5d_simd(a: f32x4, b: f32x4, iv: i32x4) -> i32x4 {
+    let fv: f32x4 = black_box(iv).cast();
+    let sum = (black_box(a) + black_box(b)) * fv;
+    unsafe { sum.to_int_unchecked() }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_main() -> u32 {
+    let mut gsr_buf = [0u32; 8];
+    let peid = rh850_5d_hal_ops(&mut gsr_buf);
+    let b = rh850_5d_bins(0x1234_5678, 0xAB);
+    let d = rh850_5d_div(-99, 7, 100, 3);
+    let v = rh850_5d_simd(
+        f32x4::from_array([1.0, 2.0, 3.0, 4.0]),
+        f32x4::from_array([0.5, 1.5, 2.5, 3.5]),
+        i32x4::from_array([2, 2, 2, 2]),
+    );
+    let va = v.to_array();
+    peid.wrapping_add(b).wrapping_add(d).wrapping_add(va[0] as u32)
+}

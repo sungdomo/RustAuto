@@ -23,6 +23,8 @@ def HasG4MH : Predicate<"Subtarget->hasG4MH()">,
               AssemblerPredicate<(all_of FeatureG4MH)>;
 def HasFPU  : Predicate<"Subtarget->hasFPU()">,
               AssemblerPredicate<(all_of FeatureFPU)>;
+def HasSIMD : Predicate<"Subtarget->hasSIMD()">,
+              AssemblerPredicate<(all_of FeatureSIMD)>;
 def HasHV   : Predicate<"Subtarget->hasHV()">,
               AssemblerPredicate<(all_of FeatureHV)>;
 def HasFixedDiv : Predicate<"Subtarget->hasFixedDiv()">;
@@ -39,6 +41,8 @@ def callseq_start : SDNode<"ISD::CALLSEQ_START", SDT_RH850CallSeqStart,
 def callseq_end   : SDNode<"ISD::CALLSEQ_END", SDT_RH850CallSeqEnd,
                            [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
 
+def uimm1  : Operand<i32>;
+def uimm2  : Operand<i32>;
 def uimm3  : Operand<i32>;
 def simm4  : Operand<i32>;
 def simm5  : Operand<i32>;
@@ -46,6 +50,11 @@ def uimm4  : Operand<i32>;
 def uimm5  : Operand<i32>;
 def uimm7  : Operand<i32>;
 def uimm8  : Operand<i32>;
+def uimm12 : Operand<i32>;
+def uimm4_ep : Operand<i32>;
+def uimm5_h_ep : Operand<i32>;
+def uimm7_ep : Operand<i32>;
+def uimm8_h_ep : Operand<i32>;
 def uimm7_w : Operand<i32>;
 def simm16 : Operand<i32>;
 def uimm16 : Operand<i32>;
@@ -177,6 +186,64 @@ def SST16_w : InstRH16<(outs), (ins GPR:$reg2, uimm7_w:$disp),
   let Inst{6-1}   = disp{7-2};
   let Inst{0}     = 1;
 }
+
+let Uses = [R30], mayLoad = 1 in {
+def SLD16_b : InstRH16<(outs GPR:$reg2), (ins uimm7_ep:$disp),
+                       "sld.b $disp[ep], $reg2", []> {
+  bits<5> reg2;
+  bits<7> disp;
+  let Inst{15-11} = reg2;
+  let Inst{10-7}  = 0b0110;
+  let Inst{6-0}   = disp;
+}
+
+def SLD16_bu : InstRH16<(outs GPR:$reg2), (ins uimm4_ep:$disp),
+                        "sld.bu $disp[ep], $reg2", []> {
+  bits<5> reg2;
+  bits<4> disp;
+  let Inst{15-11} = reg2;
+  let Inst{10-4}  = 0b0000110;
+  let Inst{3-0}   = disp;
+}
+
+def SLD16_h : InstRH16<(outs GPR:$reg2), (ins uimm8_h_ep:$disp),
+                       "sld.h $disp[ep], $reg2", []> {
+  bits<5> reg2;
+  bits<8> disp;
+  let Inst{15-11} = reg2;
+  let Inst{10-7}  = 0b1000;
+  let Inst{6-0}   = disp{7-1};
+}
+
+def SLD16_hu : InstRH16<(outs GPR:$reg2), (ins uimm5_h_ep:$disp),
+                        "sld.hu $disp[ep], $reg2", []> {
+  bits<5> reg2;
+  bits<5> disp;
+  let Inst{15-11} = reg2;
+  let Inst{10-4}  = 0b0000111;
+  let Inst{3-0}   = disp{4-1};
+}
+} // Uses = [R30], mayLoad = 1
+
+let Uses = [R30], mayStore = 1 in {
+def SST16_b : InstRH16<(outs), (ins GPR:$reg2, uimm7_ep:$disp),
+                       "sst.b $reg2, $disp[ep]", []> {
+  bits<5> reg2;
+  bits<7> disp;
+  let Inst{15-11} = reg2;
+  let Inst{10-7}  = 0b0111;
+  let Inst{6-0}   = disp;
+}
+
+def SST16_h : InstRH16<(outs), (ins GPR:$reg2, uimm8_h_ep:$disp),
+                       "sst.h $reg2, $disp[ep]", []> {
+  bits<5> reg2;
+  bits<8> disp;
+  let Inst{15-11} = reg2;
+  let Inst{10-7}  = 0b1001;
+  let Inst{6-0}   = disp{7-1};
+}
+} // Uses = [R30], mayStore = 1
 
 let Defs = [PSW] in {
 def ADD16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
@@ -1938,3 +2005,330 @@ def : RH850WrapperPat<tconstpool>;
 def : RH850WrapperPat<texternalsym>;
 def : RH850WrapperPat<tblockaddress>;
 def : RH850WrapperPat<tjumptable>;
+
+//===----------------------------------------------------------------------===//
+// RH850G4MH FXU 128-bit FP-SIMD Instructions (+simd)
+//===----------------------------------------------------------------------===//
+
+let Predicates = [HasSIMD] in {
+
+class InstRH_FXU3<bits<11> subop, string mnemonic, list<dag> pat = []>
+    : InstRH32<(outs WR:$wreg3), (ins WR:$wreg2, WR:$wreg1),
+               !strconcat(mnemonic, " $wreg1, $wreg2, $wreg3"), pat> {
+  bits<5> wreg1;
+  bits<5> wreg2;
+  bits<5> wreg3;
+  let Inst{31-27} = wreg3;
+  let Inst{26-16} = subop;
+  let Inst{15-11} = wreg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = wreg1;
+}
+
+class InstRH_FXU3_V4F32<bits<11> subop, string mnemonic, SDNode OpNode>
+    : InstRH_FXU3<subop, mnemonic,
+                  [(set (v4f32 WR:$wreg3),
+                        (OpNode (v4f32 WR:$wreg2), (v4f32 WR:$wreg1)))]>;
+
+def ADDF_S4 : InstRH_FXU3_V4F32<0x5A4, "addf.s4", fadd>;
+def SUBF_S4 : InstRH_FXU3_V4F32<0x5A6, "subf.s4", fsub>;
+def MULF_S4 : InstRH_FXU3_V4F32<0x5A8, "mulf.s4", fmul>;
+def MAXF_S4 : InstRH_FXU3_V4F32<0x5AA, "maxf.s4", fmaxnum>;
+def MINF_S4 : InstRH_FXU3_V4F32<0x5AC, "minf.s4", fminnum>;
+def DIVF_S4 : InstRH_FXU3_V4F32<0x5AE, "divf.s4", fdiv>;
+
+def ADDRF_S4     : InstRH_FXU3<0x5B4, "addrf.s4">;
+def SUBRF_S4     : InstRH_FXU3<0x5B6, "subrf.s4">;
+def MULRF_S4     : InstRH_FXU3<0x5B8, "mulrf.s4">;
+def MAXRF_S4     : InstRH_FXU3<0x5BA, "maxrf.s4">;
+def MINRF_S4     : InstRH_FXU3<0x5BC, "minrf.s4">;
+def ADDSUBF_S4   : InstRH_FXU3<0x5D0, "addsubf.s4">;
+def SUBADDF_S4   : InstRH_FXU3<0x5D2, "subaddf.s4">;
+def ADDSUBXF_S4  : InstRH_FXU3<0x5D4, "addsubxf.s4">;
+def SUBADDXF_S4  : InstRH_FXU3<0x5D6, "subaddxf.s4">;
+def ADDSUBNF_S4  : InstRH_FXU3<0x5D8, "addsubnf.s4">;
+def SUBADDNF_S4  : InstRH_FXU3<0x5DA, "subaddnf.s4">;
+def ADDSUBNXF_S4 : InstRH_FXU3<0x5DC, "addsubnxf.s4">;
+def SUBADDNXF_S4 : InstRH_FXU3<0x5DE, "subaddnxf.s4">;
+def ADDXF_S4     : InstRH_FXU3<0x5C4, "addxf.s4">;
+def SUBXF_S4     : InstRH_FXU3<0x5C6, "subxf.s4">;
+def MULXF_S4     : InstRH_FXU3<0x5C8, "mulxf.s4">;
+
+class InstRH_FXU_FMA<bits<11> subop, string mnemonic, list<dag> pat>
+    : InstRH32<(outs WR:$wreg3_out), (ins WR:$wreg1, WR:$wreg2, WR:$wreg3),
+               !strconcat(mnemonic, " $wreg1, $wreg2, $wreg3"), pat> {
+  bits<5> wreg1;
+  bits<5> wreg2;
+  bits<5> wreg3;
+  let Constraints = "$wreg3_out = $wreg3";
+  let Inst{31-27} = wreg3;
+  let Inst{26-16} = subop;
+  let Inst{15-11} = wreg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = wreg1;
+}
+
+def FMAF_S4 : InstRH_FXU_FMA<0x4C0, "fmaf.s4",
+    [(set (v4f32 WR:$wreg3_out),
+          (fma (v4f32 WR:$wreg1), (v4f32 WR:$wreg2), (v4f32 WR:$wreg3)))]>;
+def FMSF_S4 : InstRH_FXU_FMA<0x4C2, "fmsf.s4",
+    [(set (v4f32 WR:$wreg3_out),
+          (fma (v4f32 WR:$wreg1), (v4f32 WR:$wreg2), (fneg (v4f32 WR:$wreg3))))]>;
+def FNMAF_S4 : InstRH_FXU_FMA<0x4C4, "fnmaf.s4",
+    [(set (v4f32 WR:$wreg3_out),
+          (fneg (fma (v4f32 WR:$wreg1), (v4f32 WR:$wreg2), (v4f32 WR:$wreg3))))]>;
+def FNMSF_S4 : InstRH_FXU_FMA<0x4C6, "fnmsf.s4",
+    [(set (v4f32 WR:$wreg3_out),
+          (fneg (fma (v4f32 WR:$wreg1), (v4f32 WR:$wreg2), (fneg (v4f32 WR:$wreg3)))))]>;
+
+class InstRH_FXU2<bits<5> op5, string mnemonic, list<dag> pat = []>
+    : InstRH32<(outs WR:$wreg3), (ins WR:$wreg2),
+               !strconcat(mnemonic, " $wreg2, $wreg3"), pat> {
+  bits<5> wreg2;
+  bits<5> wreg3;
+  let Inst{31-27} = wreg3;
+  let Inst{26-16} = 0x5A0;
+  let Inst{15-11} = wreg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = op5;
+}
+
+def MOVV_W4   : InstRH_FXU2<0b11110, "movv.w4">;
+def ABSF_S4   : InstRH_FXU2<0b10000, "absf.s4", [(set (v4f32 WR:$wreg3), (fabs (v4f32 WR:$wreg2)))]>;
+def NEGF_S4   : InstRH_FXU2<0b10001, "negf.s4", [(set (v4f32 WR:$wreg3), (fneg (v4f32 WR:$wreg2)))]>;
+def SQRTF_S4  : InstRH_FXU2<0b10010, "sqrtf.s4", [(set (v4f32 WR:$wreg3), (fsqrt (v4f32 WR:$wreg2)))]>;
+def RECIPF_S4 : InstRH_FXU2<0b10011, "recipf.s4">;
+def RSQRTF_S4 : InstRH_FXU2<0b10100, "rsqrtf.s4">;
+def ROUNDF_SW4  : InstRH_FXU2<0b00000, "roundf.sw4">;
+def ROUNDF_SUW4 : InstRH_FXU2<0b00001, "roundf.suw4">;
+def TRNCF_SW4   : InstRH_FXU2<0b00010, "trncf.sw4", [(set (v4i32 WR:$wreg3), (fp_to_sint (v4f32 WR:$wreg2)))]>;
+def TRNCF_SUW4  : InstRH_FXU2<0b00011, "trncf.suw4", [(set (v4i32 WR:$wreg3), (fp_to_uint (v4f32 WR:$wreg2)))]>;
+def CEILF_SW4   : InstRH_FXU2<0b00100, "ceilf.sw4">;
+def CEILF_SUW4  : InstRH_FXU2<0b00101, "ceilf.suw4">;
+def FLOORF_SW4  : InstRH_FXU2<0b00110, "floorf.sw4">;
+def FLOORF_SUW4 : InstRH_FXU2<0b00111, "floorf.suw4">;
+def CVTF_SW4    : InstRH_FXU2<0b01000, "cvtf.sw4">;
+def CVTF_SUW4   : InstRH_FXU2<0b01001, "cvtf.suw4">;
+def CVTF_WS4    : InstRH_FXU2<0b01010, "cvtf.ws4", [(set (v4f32 WR:$wreg3), (sint_to_fp (v4i32 WR:$wreg2)))]>;
+def CVTF_UWS4   : InstRH_FXU2<0b01011, "cvtf.uws4", [(set (v4f32 WR:$wreg3), (uint_to_fp (v4i32 WR:$wreg2)))]>;
+def CVTF_HS4    : InstRH_FXU2<0b01100, "cvtf.hs4">;
+def CVTF_SH4    : InstRH_FXU2<0b01101, "cvtf.sh4">;
+
+def CMPF_S4 : InstRH32<(outs WR:$wreg3), (ins fcond4:$fcond, WR:$wreg1, WR:$wreg2),
+                       "cmpf.s4 $fcond, $wreg1, $wreg2, $wreg3", []> {
+  bits<4> fcond;
+  bits<5> wreg1;
+  bits<5> wreg2;
+  bits<5> wreg3;
+  let Inst{31-27} = wreg3;
+  let Inst{26-21} = 0b101100;
+  let Inst{20-17} = fcond;
+  let Inst{16}    = 0;
+  let Inst{15-11} = wreg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = wreg1;
+}
+
+def FLPV_S4 : InstRH32<(outs WR:$wreg3), (ins uimm2:$imm2, WR:$wreg2),
+                       "flpv.s4 $imm2, $wreg2, $wreg3", []> {
+  bits<2> imm2;
+  bits<5> wreg2;
+  bits<5> wreg3;
+  let Inst{31-27} = wreg3;
+  let Inst{26-16} = 0x5A0;
+  let Inst{15-11} = wreg2;
+  let Inst{10-2}  = 0b111111110;
+  let Inst{1-0}   = imm2;
+}
+
+let Defs = [PSW] in
+def TRFSRV_W4 : InstRH32<(outs), (ins uimm3:$imm3, WR:$wreg2),
+                         "trfsrv.w4 $imm3, $wreg2", []> {
+  bits<3> imm3;
+  bits<5> wreg2;
+  let Inst{31-30} = 0b00;
+  let Inst{29-27} = imm3;
+  let Inst{26-16} = 0x5A0;
+  let Inst{15-11} = wreg2;
+  let Inst{10-0}  = 0b11111111111;
+}
+
+def CMOVF_W4 : InstRH48<(outs WR:$wreg3),
+                        (ins WR:$wreg4, WR:$wreg1, WR:$wreg2),
+                        "cmovf.w4 $wreg4, $wreg1, $wreg2, $wreg3", []> {
+  bits<5> wreg4;
+  bits<5> wreg1;
+  bits<5> wreg2;
+  bits<5> wreg3;
+  let Inst{47-43} = wreg2;
+  let Inst{42-37} = 0b000000;
+  let Inst{36-32} = wreg4;
+  let Inst{31-27} = wreg3;
+  let Inst{26-16} = 0b11000011101;
+  let Inst{15-5}  = 0b00000111101;
+  let Inst{4-0}   = wreg1;
+}
+
+def SHFLV_W4 : InstRH48<(outs WR:$wreg3),
+                        (ins uimm12:$imm12, WR:$wreg1, WR:$wreg2),
+                        "shflv.w4 $imm12, $wreg1, $wreg2, $wreg3", []> {
+  bits<12> imm12;
+  bits<5>  wreg1;
+  bits<5>  wreg2;
+  bits<5>  wreg3;
+  let Inst{47-43} = wreg2;
+  let Inst{42-32} = imm12{10-0};
+  let Inst{31-27} = wreg3;
+  let Inst{26-22} = 0b11010;
+  let Inst{21}    = imm12{11};
+  let Inst{20-16} = 0b11101;
+  let Inst{15-5}  = 0b00000111101;
+  let Inst{4-0}   = wreg1;
+}
+
+let mayLoad = 1 in {
+def LDV_QW : InstRH48<(outs WR:$wreg3), (ins GPR:$reg1, simm16:$disp),
+                      "ldv.qw $disp[$reg1], $wreg3", []> {
+  bits<5>  reg1;
+  bits<5>  wreg3;
+  bits<16> disp;
+  let Inst{47-36} = disp{15-4};
+  let Inst{35-32} = 0b0000;
+  let Inst{31-27} = wreg3;
+  let Inst{26-16} = 0b01010011101;
+  let Inst{15-5}  = 0b00000111101;
+  let Inst{4-0}   = reg1;
+}
+
+def LDV_DW : InstRH48<(outs WR:$wreg3),
+                      (ins uimm2:$imm2, GPR:$reg1, simm16:$disp),
+                      "ldv.dw $imm2, $disp[$reg1], $wreg3", []> {
+  bits<2>  imm2;
+  bits<5>  reg1;
+  bits<5>  wreg3;
+  bits<16> disp;
+  let Inst{47-35} = disp{15-3};
+  let Inst{34-32} = 0b000;
+  let Inst{31-27} = wreg3;
+  let Inst{26-23} = 0b0110;
+  let Inst{22-21} = imm2;
+  let Inst{20-16} = 0b11101;
+  let Inst{15-5}  = 0b00000111101;
+  let Inst{4-0}   = reg1;
+}
+
+def LDV_W : InstRH48<(outs WR:$wreg3),
+                     (ins uimm4:$imm4, GPR:$reg1, simm16:$disp),
+                     "ldv.w $imm4, $disp[$reg1], $wreg3", []> {
+  bits<4>  imm4;
+  bits<5>  reg1;
+  bits<5>  wreg3;
+  bits<16> disp;
+  let Inst{47-34} = disp{15-2};
+  let Inst{33-32} = 0b00;
+  let Inst{31-27} = wreg3;
+  let Inst{26-25} = 0b00;
+  let Inst{24-21} = imm4;
+  let Inst{20-16} = 0b11101;
+  let Inst{15-5}  = 0b00000111101;
+  let Inst{4-0}   = reg1;
+}
+
+def LDV_W_LANE : InstRH48<(outs WR:$wreg3),
+                          (ins WR:$wreg3_in, uimm4:$imm4, GPR:$reg1, simm16:$disp),
+                          "ldv.w $imm4, $disp[$reg1], $wreg3", []> {
+  bits<4>  imm4;
+  bits<5>  reg1;
+  bits<5>  wreg3;
+  bits<16> disp;
+  let Constraints = "$wreg3 = $wreg3_in";
+  let Inst{47-34} = disp{15-2};
+  let Inst{33-32} = 0b00;
+  let Inst{31-27} = wreg3;
+  let Inst{26-25} = 0b00;
+  let Inst{24-21} = imm4;
+  let Inst{20-16} = 0b11101;
+  let Inst{15-5}  = 0b00000111101;
+  let Inst{4-0}   = reg1;
+}
+
+def LDVZ_H4 : InstRH48<(outs WR:$wreg3), (ins GPR:$reg1, simm16:$disp),
+                       "ldvz.h4 $disp[$reg1], $wreg3", []> {
+  bits<5>  reg1;
+  bits<5>  wreg3;
+  bits<16> disp;
+  let Inst{47-35} = disp{15-3};
+  let Inst{34-32} = 0b000;
+  let Inst{31-27} = wreg3;
+  let Inst{26-16} = 0b01111011101;
+  let Inst{15-5}  = 0b00000111101;
+  let Inst{4-0}   = reg1;
+}
+} // mayLoad = 1
+
+let mayStore = 1 in {
+def STV_QW : InstRH48<(outs), (ins WR:$wreg3, GPR:$reg1, simm16:$disp),
+                      "stv.qw $wreg3, $disp[$reg1]", []> {
+  bits<5>  reg1;
+  bits<5>  wreg3;
+  bits<16> disp;
+  let Inst{47-36} = disp{15-4};
+  let Inst{35-32} = 0b0000;
+  let Inst{31-27} = wreg3;
+  let Inst{26-16} = 0b01010111101;
+  let Inst{15-5}  = 0b00000111101;
+  let Inst{4-0}   = reg1;
+}
+
+def STV_DW : InstRH48<(outs), (ins uimm1:$imm1, WR:$wreg3, GPR:$reg1, simm16:$disp),
+                      "stv.dw $imm1, $wreg3, $disp[$reg1]", []> {
+  bits<1>  imm1;
+  bits<5>  reg1;
+  bits<5>  wreg3;
+  bits<16> disp;
+  let Inst{47-35} = disp{15-3};
+  let Inst{34-32} = 0b000;
+  let Inst{31-27} = wreg3;
+  let Inst{26-22} = 0b01110;
+  let Inst{21}    = imm1;
+  let Inst{20-16} = 0b11101;
+  let Inst{15-5}  = 0b00000111101;
+  let Inst{4-0}   = reg1;
+}
+
+def STV_W : InstRH48<(outs), (ins uimm2:$imm2, WR:$wreg3, GPR:$reg1, simm16:$disp),
+                     "stv.w $imm2, $wreg3, $disp[$reg1]", []> {
+  bits<2>  imm2;
+  bits<5>  reg1;
+  bits<5>  wreg3;
+  bits<16> disp;
+  let Inst{47-34} = disp{15-2};
+  let Inst{33-32} = 0b00;
+  let Inst{31-27} = wreg3;
+  let Inst{26-23} = 0b0100;
+  let Inst{22-21} = imm2;
+  let Inst{20-16} = 0b11101;
+  let Inst{15-5}  = 0b00000111101;
+  let Inst{4-0}   = reg1;
+}
+
+def STVZ_H4 : InstRH48<(outs), (ins WR:$wreg3, GPR:$reg1, simm16:$disp),
+                       "stvz.h4 $wreg3, $disp[$reg1]", []> {
+  bits<5>  reg1;
+  bits<5>  wreg3;
+  bits<16> disp;
+  let Inst{47-35} = disp{15-3};
+  let Inst{34-32} = 0b000;
+  let Inst{31-27} = wreg3;
+  let Inst{26-16} = 0b01111111101;
+  let Inst{15-5}  = 0b00000111101;
+  let Inst{4-0}   = reg1;
+}
+} // mayStore = 1
+
+def : Pat<(v4f32 (bitconvert (v4i32 WR:$src))),
+          (COPY_TO_REGCLASS WR:$src, WR)>;
+def : Pat<(v4i32 (bitconvert (v4f32 WR:$src))),
+          (COPY_TO_REGCLASS WR:$src, WR)>;
+
+} // Predicates = [HasSIMD]

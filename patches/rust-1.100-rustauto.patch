@@ -876,24 +876,79 @@ index 000000000..969a37852
 +    }
 +}
 diff --git a/compiler/rustc_target/src/target_features.rs b/compiler/rustc_target/src/target_features.rs
-index e8970ea57..e426445e0 100644
+index e8970ea57..42a410e98 100644
 --- a/compiler/rustc_target/src/target_features.rs
 +++ b/compiler/rustc_target/src/target_features.rs
-@@ -1195,7 +1195,7 @@ pub fn rust_target_features(&self) -> &'static [(&'static str, Stability, Implie
+@@ -1057,6 +1057,26 @@ pub fn toggle_allowed(&self) -> Result<(), &'static str> {
+     ("miscsr", Unstable(sym::xtensa_target_feature), &[]),
+ ];
+ 
++const RH850_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
++    // tidy-alphabetical-start
++    ("fixed-div", Stability::Stable, &[]),
++    ("fpu", Stability::Stable, &[]),
++    ("g3kh", Stability::Stable, &[]),
++    ("g3m", Stability::Stable, &[]),
++    ("g4mh", Stability::Stable, &[]),
++    ("hv", Stability::Stable, &[]),
++    ("simd", Stability::Stable, &[]),
++    // tidy-alphabetical-end
++];
++
++const TRICORE_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
++    // tidy-alphabetical-start
++    ("fpu", Stability::Stable, &[]),
++    ("tc162", Stability::Stable, &[]),
++    ("tc18", Stability::Stable, &[]),
++    // tidy-alphabetical-end
++];
++
+ /// When rustdoc is running, provide a list of all known features so that all their respective
+ /// primitives may be documented.
+ ///
+@@ -1080,6 +1100,8 @@ pub fn all_rust_features() -> impl Iterator<Item = (&'static str, Stability)> {
+         .chain(SPARC_FEATURES)
+         .chain(M68K_FEATURES)
+         .chain(AVR_FEATURES)
++        .chain(RH850_FEATURES)
++        .chain(TRICORE_FEATURES)
+         .cloned()
+         .map(|(f, s, _)| (f, s))
+ }
+@@ -1112,6 +1134,8 @@ macro_rules! check_arch_feats {
+     check_arch_feats!("sparc", SPARC_FEATURES);
+     check_arch_feats!("m68k", M68K_FEATURES);
+     check_arch_feats!("avr", AVR_FEATURES);
++    check_arch_feats!("rh850", RH850_FEATURES);
++    check_arch_feats!("tricore", TRICORE_FEATURES);
+     arches.sort();
+     arches.dedup();
+     arches
+@@ -1166,6 +1190,8 @@ macro_rules! check_arch_feats {
+     &[(128, "vdspv1")];
+ const LOONGARCH_FEATURES_FOR_CORRECT_FIXED_LENGTH_VECTOR_ABI: &'static [(u64, &'static str)] =
+     &[(128, "lsx"), (256, "lasx")];
++const RH850_FEATURES_FOR_CORRECT_FIXED_LENGTH_VECTOR_ABI: &'static [(u64, &'static str)] =
++    &[(128, "simd")];
+ 
+ #[derive(Copy, Clone, Debug)]
+ pub struct FeatureConstraints {
+@@ -1195,6 +1221,8 @@ pub fn rust_target_features(&self) -> &'static [(&'static str, Stability, Implie
              Arch::M68k => M68K_FEATURES,
              Arch::Avr => AVR_FEATURES,
              Arch::Xtensa => XTENSA_FEATURES,
--            Arch::AmdGpu | Arch::Msp430 | Arch::SpirV | Arch::Other(_) => &[],
-+            Arch::AmdGpu | Arch::Msp430 | Arch::Rh850 | Arch::SpirV | Arch::TriCore | Arch::Other(_) => &[],
++            Arch::Rh850 => RH850_FEATURES,
++            Arch::TriCore => TRICORE_FEATURES,
+             Arch::AmdGpu | Arch::Msp430 | Arch::SpirV | Arch::Other(_) => &[],
          }
      }
- 
-@@ -1231,7 +1231,7 @@ pub fn features_for_correct_fixed_length_vector_abi(&self) -> &'static [(u64, &'
+@@ -1231,7 +1259,8 @@ pub fn features_for_correct_fixed_length_vector_abi(&self) -> &'static [(u64, &'
              Arch::CSky => CSKY_FEATURES_FOR_CORRECT_FIXED_LENGTH_VECTOR_ABI,
              // FIXME: for some tier3 targets, we are overly cautious and always give warnings
              // when passing args in vector registers.
 -            Arch::Msp430 | Arch::SpirV | Arch::Xtensa | Arch::Other(_) => &[],
-+            Arch::Msp430 | Arch::Rh850 | Arch::SpirV | Arch::TriCore | Arch::Xtensa | Arch::Other(_) => &[],
++            Arch::Rh850 => RH850_FEATURES_FOR_CORRECT_FIXED_LENGTH_VECTOR_ABI,
++            Arch::Msp430 | Arch::SpirV | Arch::TriCore | Arch::Xtensa | Arch::Other(_) => &[],
          }
      }
  

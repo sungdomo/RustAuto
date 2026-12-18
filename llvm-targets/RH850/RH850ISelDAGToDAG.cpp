@@ -8,8 +8,10 @@
 #include "RH850.h"
 #include "RH850Subtarget.h"
 #include "RH850TargetMachine.h"
+#include "llvm/CodeGen/PseudoSourceValue.h"
 #include "llvm/CodeGen/SelectionDAGISel.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MathExtras.h"
 
 using namespace llvm;
 
@@ -17,6 +19,14 @@ using namespace llvm;
 #define PASS_NAME "RH850 DAG->DAG Pattern Instruction Selection"
 
 namespace {
+
+bool isStackVecAccess(SDValue Base, const MachineMemOperand *MMO) {
+  if (isa<FrameIndexSDNode>(Base))
+    return true;
+  if (const auto *PSV = MMO->getPseudoValue())
+    return PSV->isStack() || PSV->kind() == PseudoSourceValue::FixedStack;
+  return false;
+}
 
 static unsigned mapRH850IntCC(ISD::CondCode CC) {
   // RH850 condition codes (RH850G4MH SW UM Table 2.4):
@@ -148,6 +158,77 @@ public:
     }
     return CurDAG->getMachineNode(RH850::CMOV32_rrr, dl, VT,
                                   {CC, TVal, FVal, Glue});
+  }
+
+  SDNode *trySelectBINS(SDNode *N, const SDLoc &dl) {
+    if (N->getValueType(0) != MVT::i32)
+      return nullptr;
+    for (unsigned Side = 0; Side < 2; ++Side) {
+      SDValue MaybeAnd = N->getOperand(Side);
+      SDValue InsertPart = N->getOperand(1 - Side);
+      if (MaybeAnd.getOpcode() != ISD::AND)
+        continue;
+      auto *KeepCN = dyn_cast<ConstantSDNode>(MaybeAnd.getOperand(1));
+      if (!KeepCN)
+        continue;
+      uint32_t KeepMask = static_cast<uint32_t>(KeepCN->getZExtValue());
+      uint32_t FieldMask = ~KeepMask;
+      if (FieldMask == 0 || FieldMask == 0xFFFFFFFFu ||
+          !isShiftedMask_32(FieldMask))
+        continue;
+
+      unsigned Pos = llvm::countr_zero(FieldMask);
+      unsigned Width = llvm::popcount(FieldMask);
+      if (Pos > 31 || Width == 0 || Pos + Width > 32)
+        continue;
+
+      SDValue SrcVal;
+      if (Pos == 0) {
+        if (InsertPart.getOpcode() == ISD::AND) {
+          if (auto *MaskCN =
+                  dyn_cast<ConstantSDNode>(InsertPart.getOperand(1))) {
+            if (static_cast<uint32_t>(MaskCN->getZExtValue()) == FieldMask)
+              SrcVal = InsertPart.getOperand(0);
+          }
+        }
+      } else {
+        if (InsertPart.getOpcode() == ISD::AND) {
+          SDValue ShlNode = InsertPart.getOperand(0);
+          if (auto *MaskCN =
+                  dyn_cast<ConstantSDNode>(InsertPart.getOperand(1))) {
+            if (static_cast<uint32_t>(MaskCN->getZExtValue()) == FieldMask &&
+                ShlNode.getOpcode() == ISD::SHL) {
+              if (auto *ShCN = dyn_cast<ConstantSDNode>(ShlNode.getOperand(1)))
+                if (ShCN->getZExtValue() == Pos)
+                  SrcVal = ShlNode.getOperand(0);
+            }
+          }
+        } else if (InsertPart.getOpcode() == ISD::SHL) {
+          if (auto *ShCN = dyn_cast<ConstantSDNode>(InsertPart.getOperand(1))) {
+            if (ShCN->getZExtValue() == Pos) {
+              SDValue ShOp = InsertPart.getOperand(0);
+              if (ShOp.getOpcode() == ISD::AND) {
+                if (auto *LowCN = dyn_cast<ConstantSDNode>(ShOp.getOperand(1)))
+                  if (static_cast<uint32_t>(LowCN->getZExtValue()) ==
+                      (FieldMask >> Pos))
+                    SrcVal = ShOp.getOperand(0);
+              } else if (Pos + Width == 32) {
+                SrcVal = ShOp;
+              }
+            }
+          }
+        }
+      }
+      if (!SrcVal)
+        continue;
+
+      return CurDAG->getMachineNode(
+          RH850::BINS32, dl, MVT::i32,
+          {MaybeAnd.getOperand(0), SrcVal,
+           CurDAG->getTargetConstant(Pos, dl, MVT::i32),
+           CurDAG->getTargetConstant(Width, dl, MVT::i32)});
+    }
+    return nullptr;
   }
 
   void Select(SDNode *N) override {
@@ -322,6 +403,133 @@ public:
                          RH850::MOV48_ri, dl, MVT::f32,
                          CurDAG->getTargetConstant(Bits, dl, MVT::i32)));
       return;
+    }
+    case ISD::OR: {
+      if (SDNode *Bins = trySelectBINS(N, dl)) {
+        ReplaceNode(N, Bins);
+        return;
+      }
+      break;
+    }
+    case ISD::LOAD: {
+      EVT VT = N->getValueType(0);
+      if (Subtarget->hasSIMD() && (VT == MVT::v4f32 || VT == MVT::v4i32)) {
+        auto *LD = cast<LoadSDNode>(N);
+        SDValue Chain = LD->getChain();
+        SDValue Ptr = LD->getBasePtr();
+        SDValue Base = Ptr;
+        int64_t Off = 0;
+        if (Ptr.getOpcode() == ISD::ADD) {
+          if (auto *CN = dyn_cast<ConstantSDNode>(Ptr.getOperand(1))) {
+            int64_t CandOff = CN->getSExtValue();
+            if (isInt<16>(CandOff) && isInt<16>(CandOff + 12) &&
+                (CandOff & 3) == 0) {
+              Base = Ptr.getOperand(0);
+              Off = CandOff;
+            }
+          }
+        }
+        MachineMemOperand *MMO = LD->getMemOperand();
+        if (!isStackVecAccess(Base, MMO) && LD->getAlign() >= Align(16) &&
+            isInt<16>(Off) && (Off & 15) == 0) {
+          SDNode *Res = CurDAG->getMachineNode(
+              RH850::LDV_QW, dl, VT, MVT::Other, Base,
+              CurDAG->getTargetConstant(Off, dl, MVT::i32), Chain);
+          CurDAG->setNodeMemRefs(cast<MachineSDNode>(Res), {MMO});
+          ReplaceNode(N, Res);
+          return;
+        }
+        SDNode *L0 = CurDAG->getMachineNode(
+            RH850::LDV_W, dl, VT, MVT::Other,
+            {CurDAG->getTargetConstant(1, dl, MVT::i32), Base,
+             CurDAG->getTargetConstant(Off, dl, MVT::i32), Chain});
+        CurDAG->setNodeMemRefs(cast<MachineSDNode>(L0), {MMO});
+        SDValue Val(L0, 0), CurChain(L0, 1);
+        for (unsigned Lane = 1; Lane < 4; ++Lane) {
+          SDNode *Ln = CurDAG->getMachineNode(
+              RH850::LDV_W_LANE, dl, VT, MVT::Other,
+              {Val, CurDAG->getTargetConstant(1u << Lane, dl, MVT::i32), Base,
+               CurDAG->getTargetConstant(Off + static_cast<int64_t>(Lane * 4),
+                                         dl, MVT::i32),
+               CurChain});
+          CurDAG->setNodeMemRefs(cast<MachineSDNode>(Ln), {MMO});
+          Val = SDValue(Ln, 0);
+          CurChain = SDValue(Ln, 1);
+        }
+        ReplaceUses(SDValue(N, 0), Val);
+        ReplaceUses(SDValue(N, 1), CurChain);
+        CurDAG->RemoveDeadNode(N);
+        return;
+      }
+      break;
+    }
+    case ISD::STORE: {
+      auto *ST = cast<StoreSDNode>(N);
+      EVT VT = ST->getValue().getValueType();
+      if (Subtarget->hasSIMD() && (VT == MVT::v4f32 || VT == MVT::v4i32)) {
+        SDValue Chain = ST->getChain();
+        SDValue Val = ST->getValue();
+        SDValue Ptr = ST->getBasePtr();
+        SDValue Base = Ptr;
+        int64_t Off = 0;
+        if (Ptr.getOpcode() == ISD::ADD) {
+          if (auto *CN = dyn_cast<ConstantSDNode>(Ptr.getOperand(1))) {
+            int64_t CandOff = CN->getSExtValue();
+            if (isInt<16>(CandOff) && isInt<16>(CandOff + 12) &&
+                (CandOff & 3) == 0) {
+              Base = Ptr.getOperand(0);
+              Off = CandOff;
+            }
+          }
+        }
+        MachineMemOperand *MMO = ST->getMemOperand();
+        if (!isStackVecAccess(Base, MMO) && ST->getAlign() >= Align(16) &&
+            isInt<16>(Off) && (Off & 15) == 0) {
+          SDNode *Res = CurDAG->getMachineNode(
+              RH850::STV_QW, dl, MVT::Other,
+              {Val, Base, CurDAG->getTargetConstant(Off, dl, MVT::i32), Chain});
+          CurDAG->setNodeMemRefs(cast<MachineSDNode>(Res), {MMO});
+          ReplaceNode(N, Res);
+          return;
+        }
+        SDValue CurChain = Chain;
+        for (unsigned Lane = 0; Lane < 4; ++Lane) {
+          SDNode *Sn = CurDAG->getMachineNode(
+              RH850::STV_W, dl, MVT::Other,
+              {CurDAG->getTargetConstant(Lane, dl, MVT::i32), Val, Base,
+               CurDAG->getTargetConstant(Off + static_cast<int64_t>(Lane * 4),
+                                         dl, MVT::i32),
+               CurChain});
+          CurDAG->setNodeMemRefs(cast<MachineSDNode>(Sn), {MMO});
+          CurChain = SDValue(Sn, 0);
+        }
+        ReplaceUses(SDValue(N, 0), CurChain);
+        CurDAG->RemoveDeadNode(N);
+        return;
+      }
+      break;
+    }
+    case ISD::VECTOR_SHUFFLE: {
+      EVT VT = N->getValueType(0);
+      if (Subtarget->hasSIMD() && (VT == MVT::v4f32 || VT == MVT::v4i32)) {
+        auto *SVN = cast<ShuffleVectorSDNode>(N);
+        SDValue Op0 = N->getOperand(0);
+        SDValue Op1 = N->getOperand(1);
+        if (Op1.isUndef())
+          Op1 = Op0;
+        unsigned Imm12 = 0;
+        for (unsigned i = 0; i < 4; ++i) {
+          int Idx = SVN->getMaskElt(i);
+          unsigned Sel = (Idx < 0) ? 0u : static_cast<unsigned>(Idx & 7);
+          Imm12 |= (Sel << (i * 3));
+        }
+        ReplaceNode(N, CurDAG->getMachineNode(
+                           RH850::SHFLV_W4, dl, VT,
+                           CurDAG->getTargetConstant(Imm12, dl, MVT::i32), Op0,
+                           Op1));
+        return;
+      }
+      break;
     }
     case RH850ISD::BR_CC: {
       SDValue Chain = N->getOperand(0);

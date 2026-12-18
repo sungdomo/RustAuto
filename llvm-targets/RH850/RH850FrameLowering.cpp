@@ -12,8 +12,24 @@
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/RegisterScavenging.h"
+#include "llvm/IR/Function.h"
 
 using namespace llvm;
+
+namespace {
+enum class RH850IntKind { None, EI, FE, EIBank };
+} // namespace
+
+static RH850IntKind getRH850InterruptKind(const MachineFunction &MF) {
+  if (!MF.getFunction().hasFnAttribute("interrupt"))
+    return RH850IntKind::None;
+  StringRef Val = MF.getFunction().getFnAttribute("interrupt").getValueAsString();
+  if (Val == "fe")
+    return RH850IntKind::FE;
+  if (Val == "ei-bank")
+    return RH850IntKind::EIBank;
+  return RH850IntKind::EI;
+}
 
 static int computeRH850List12Mask(ArrayRef<CalleeSavedInfo> CSI) {
   int Mask = 0;
@@ -190,6 +206,7 @@ void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
   MachineFrameInfo &MFI = MF.getFrameInfo();
   uint64_t StackSize = MFI.getStackSize();
   const RH850InstrInfo *TII = ST.getInstrInfo();
+  RH850IntKind IntKind = getRH850InterruptKind(MF);
 
   MachineBasicBlock::iterator TermIt = MBB.getFirstTerminator();
   MachineBasicBlock::iterator DisposeIt = MBB.end();
@@ -202,6 +219,18 @@ void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
     if (!It->isDebugInstr())
       break;
   }
+
+  auto emitInterruptReturn = [&]() {
+    if (IntKind == RH850IntKind::None || TermIt == MBB.end() ||
+        TermIt->getOpcode() != RH850::RET_LP)
+      return;
+    DebugLoc DL = TermIt->getDebugLoc();
+    if (IntKind == RH850IntKind::EIBank)
+      BuildMI(MBB, TermIt, DL, TII->get(RH850::RESBANK));
+    BuildMI(MBB, TermIt, DL,
+            TII->get(IntKind == RH850IntKind::FE ? RH850::FERET : RH850::EIRET));
+    MBB.erase(TermIt);
+  };
 
   if (DisposeIt != MBB.end()) {
     DebugLoc DL = DisposeIt->getDebugLoc();
@@ -218,7 +247,8 @@ void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
       }
     }
     DisposeIt->getOperand(0).setImm(Imm5);
-    if (TermIt != MBB.end() && TermIt->getOpcode() == RH850::RET_LP) {
+    if (IntKind == RH850IntKind::None && TermIt != MBB.end() &&
+        TermIt->getOpcode() == RH850::RET_LP) {
       MachineInstrBuilder RetMIB =
           BuildMI(MBB, DisposeIt, DL, TII->get(RH850::DISPOSE32_RET))
               .addImm(Imm5)
@@ -227,16 +257,18 @@ void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
         RetMIB.add(DisposeIt->getOperand(i));
       MBB.erase(DisposeIt);
       MBB.erase(TermIt);
+    } else {
+      emitInterruptReturn();
     }
     return;
   }
 
-  if (StackSize == 0)
-    return;
-
-  DebugLoc DL = (TermIt != MBB.end()) ? TermIt->getDebugLoc() : DebugLoc();
-  emitRH850StackAdjustment(MBB, TermIt, DL, TII,
-                           static_cast<int64_t>(StackSize));
+  if (StackSize != 0) {
+    DebugLoc DL = (TermIt != MBB.end()) ? TermIt->getDebugLoc() : DebugLoc();
+    emitRH850StackAdjustment(MBB, TermIt, DL, TII,
+                             static_cast<int64_t>(StackSize));
+  }
+  emitInterruptReturn();
 }
 
 MachineBasicBlock::iterator RH850FrameLowering::eliminateCallFramePseudoInstr(

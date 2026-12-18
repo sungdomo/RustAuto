@@ -71,6 +71,9 @@ for tgt in "${TARGETS[@]}"; do
   if [[ -f "${src_dir}/librustauto_atomic64.rlib" ]]; then
     cp -f "${src_dir}/librustauto_atomic64.rlib" "${dst_dir}/librustauto_atomic64.rlib"
   fi
+  if [[ -f "${src_dir}/librustauto_rh850.rlib" ]]; then
+    cp -f "${src_dir}/librustauto_rh850.rlib" "${dst_dir}/librustauto_rh850.rlib"
+  fi
 done
 
 echo "[install-toolchain] Staged self-contained toolchain at ${PREFIX}"

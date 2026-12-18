@@ -175,6 +175,22 @@ static int parseSetfCondCode(const RH850Operand &Op) {
   return -1;
 }
 
+static constexpr MCPhysReg RH850VecRegs[32] = {
+    RH850::WR0,  RH850::WR1,  RH850::WR2,  RH850::WR3,  RH850::WR4,  RH850::WR5,
+    RH850::WR6,  RH850::WR7,  RH850::WR8,  RH850::WR9,  RH850::WR10, RH850::WR11,
+    RH850::WR12, RH850::WR13, RH850::WR14, RH850::WR15, RH850::WR16, RH850::WR17,
+    RH850::WR18, RH850::WR19, RH850::WR20, RH850::WR21, RH850::WR22, RH850::WR23,
+    RH850::WR24, RH850::WR25, RH850::WR26, RH850::WR27, RH850::WR28, RH850::WR29,
+    RH850::WR30, RH850::WR31,
+};
+
+static bool isRH850VecReg(MCRegister Reg) {
+  for (MCPhysReg V : RH850VecRegs)
+    if (V == Reg)
+      return true;
+  return false;
+}
+
 static MCRegister parseRH850RegisterName(StringRef Name) {
   std::string Lower = Name.lower();
   if (Lower == "zero")
@@ -189,6 +205,11 @@ static MCRegister parseRH850RegisterName(StringRef Name) {
     return RH850::R30;
   if (Lower == "lp")
     return RH850::R31;
+  if (Lower.size() >= 3 && Lower[0] == 'w' && Lower[1] == 'r') {
+    unsigned Num = 0;
+    if (!StringRef(Lower).drop_front(2).getAsInteger(10, Num) && Num < 32)
+      return RH850VecRegs[Num];
+  }
   if (Lower.size() >= 2 && Lower[0] == 'r') {
     unsigned Num = 0;
     if (!StringRef(Lower).drop_front(1).getAsInteger(10, Num) && Num < 32)
@@ -1101,6 +1122,288 @@ bool RH850AsmParser::matchAndEmitInstruction(
       Inst.addOperand(MCOperand::createReg(P1));
       Inst.addOperand(MCOperand::createReg(P2));
     }
+  } else if ((Mnemonic == "sld.b" || Mnemonic == "sld.bu" ||
+              Mnemonic == "sld.h" || Mnemonic == "sld.hu") &&
+             Operands.size() == 3 && op(1).isMem() && op(2).isReg()) {
+    if (op(1).getMemBase().id() != RH850::R30)
+      return Parser.Error(op(1).getStartLoc(), Mnemonic + " requires [ep] (r30) base");
+    int64_t Off = 0;
+    if (!op(1).getMemOffset()->evaluateAsAbsolute(Off) || Off < 0)
+      return Parser.Error(op(1).getStartLoc(), Mnemonic + " expects non-negative offset");
+    unsigned Opc = 0;
+    if (Mnemonic == "sld.b" && Off <= 127)
+      Opc = RH850::SLD16_b;
+    else if (Mnemonic == "sld.bu" && Off <= 15)
+      Opc = RH850::SLD16_bu;
+    else if (Mnemonic == "sld.h" && Off <= 254 && (Off & 1) == 0)
+      Opc = RH850::SLD16_h;
+    else if (Mnemonic == "sld.hu" && Off <= 30 && (Off & 1) == 0)
+      Opc = RH850::SLD16_hu;
+    else
+      return Parser.Error(op(1).getStartLoc(), Mnemonic + " offset out of range or misaligned");
+    Inst.setOpcode(Opc);
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createImm(Off));
+  } else if ((Mnemonic == "sst.b" || Mnemonic == "sst.h") &&
+             Operands.size() == 3 && op(1).isReg() && op(2).isMem()) {
+    if (op(2).getMemBase().id() != RH850::R30)
+      return Parser.Error(op(2).getStartLoc(), Mnemonic + " requires [ep] (r30) base");
+    int64_t Off = 0;
+    if (!op(2).getMemOffset()->evaluateAsAbsolute(Off) || Off < 0)
+      return Parser.Error(op(2).getStartLoc(), Mnemonic + " expects non-negative offset");
+    unsigned Opc = 0;
+    if (Mnemonic == "sst.b" && Off <= 127)
+      Opc = RH850::SST16_b;
+    else if (Mnemonic == "sst.h" && Off <= 254 && (Off & 1) == 0)
+      Opc = RH850::SST16_h;
+    else
+      return Parser.Error(op(2).getStartLoc(), Mnemonic + " offset out of range or misaligned");
+    Inst.setOpcode(Opc);
+    Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+    Inst.addOperand(MCOperand::createImm(Off));
+  } else if ((Mnemonic == "addf.s4" || Mnemonic == "subf.s4" ||
+              Mnemonic == "mulf.s4" || Mnemonic == "maxf.s4" ||
+              Mnemonic == "minf.s4" || Mnemonic == "divf.s4" ||
+              Mnemonic == "addrf.s4" || Mnemonic == "subrf.s4" ||
+              Mnemonic == "mulrf.s4" || Mnemonic == "maxrf.s4" ||
+              Mnemonic == "minrf.s4" || Mnemonic == "addsubf.s4" ||
+              Mnemonic == "subaddf.s4" || Mnemonic == "addsubxf.s4" ||
+              Mnemonic == "subaddxf.s4" || Mnemonic == "addsubnf.s4" ||
+              Mnemonic == "subaddnf.s4" || Mnemonic == "addsubnxf.s4" ||
+              Mnemonic == "subaddnxf.s4" || Mnemonic == "addxf.s4" ||
+              Mnemonic == "subxf.s4" || Mnemonic == "mulxf.s4") &&
+             Operands.size() == 4 && op(1).isReg() && op(2).isReg() &&
+             op(3).isReg()) {
+    if (!getSTI().hasFeature(RH850::FeatureSIMD))
+      return Parser.Error(IDLoc, Mnemonic + " requires +simd target feature");
+    if (!isRH850VecReg(op(1).getReg()) || !isRH850VecReg(op(2).getReg()) ||
+        !isRH850VecReg(op(3).getReg()))
+      return Parser.Error(IDLoc, Mnemonic + " requires wr0..wr31 vector registers");
+    unsigned Opc = StringSwitch<unsigned>(Mnemonic)
+                       .Case("addf.s4", RH850::ADDF_S4)
+                       .Case("subf.s4", RH850::SUBF_S4)
+                       .Case("mulf.s4", RH850::MULF_S4)
+                       .Case("maxf.s4", RH850::MAXF_S4)
+                       .Case("minf.s4", RH850::MINF_S4)
+                       .Case("divf.s4", RH850::DIVF_S4)
+                       .Case("addrf.s4", RH850::ADDRF_S4)
+                       .Case("subrf.s4", RH850::SUBRF_S4)
+                       .Case("mulrf.s4", RH850::MULRF_S4)
+                       .Case("maxrf.s4", RH850::MAXRF_S4)
+                       .Case("minrf.s4", RH850::MINRF_S4)
+                       .Case("addsubf.s4", RH850::ADDSUBF_S4)
+                       .Case("subaddf.s4", RH850::SUBADDF_S4)
+                       .Case("addsubxf.s4", RH850::ADDSUBXF_S4)
+                       .Case("subaddxf.s4", RH850::SUBADDXF_S4)
+                       .Case("addsubnf.s4", RH850::ADDSUBNF_S4)
+                       .Case("subaddnf.s4", RH850::SUBADDNF_S4)
+                       .Case("addsubnxf.s4", RH850::ADDSUBNXF_S4)
+                       .Case("subaddnxf.s4", RH850::SUBADDNXF_S4)
+                       .Case("addxf.s4", RH850::ADDXF_S4)
+                       .Case("subxf.s4", RH850::SUBXF_S4)
+                       .Case("mulxf.s4", RH850::MULXF_S4)
+                       .Default(0);
+    Inst.setOpcode(Opc);
+    Inst.addOperand(MCOperand::createReg(op(3).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+  } else if ((Mnemonic == "fmaf.s4" || Mnemonic == "fmsf.s4" ||
+              Mnemonic == "fnmaf.s4" || Mnemonic == "fnmsf.s4") &&
+             Operands.size() == 4 && op(1).isReg() && op(2).isReg() &&
+             op(3).isReg()) {
+    if (!getSTI().hasFeature(RH850::FeatureSIMD))
+      return Parser.Error(IDLoc, Mnemonic + " requires +simd target feature");
+    if (!isRH850VecReg(op(1).getReg()) || !isRH850VecReg(op(2).getReg()) ||
+        !isRH850VecReg(op(3).getReg()))
+      return Parser.Error(IDLoc, Mnemonic + " requires wr0..wr31 vector registers");
+    unsigned Opc = StringSwitch<unsigned>(Mnemonic)
+                       .Case("fmaf.s4", RH850::FMAF_S4)
+                       .Case("fmsf.s4", RH850::FMSF_S4)
+                       .Case("fnmaf.s4", RH850::FNMAF_S4)
+                       .Case("fnmsf.s4", RH850::FNMSF_S4)
+                       .Default(0);
+    Inst.setOpcode(Opc);
+    Inst.addOperand(MCOperand::createReg(op(3).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(3).getReg()));
+  } else if ((Mnemonic == "movv.w4" || Mnemonic == "absf.s4" ||
+              Mnemonic == "negf.s4" || Mnemonic == "sqrtf.s4" ||
+              Mnemonic == "recipf.s4" || Mnemonic == "rsqrtf.s4" ||
+              Mnemonic == "roundf.sw4" || Mnemonic == "roundf.suw4" ||
+              Mnemonic == "trncf.sw4" || Mnemonic == "trncf.suw4" ||
+              Mnemonic == "ceilf.sw4" || Mnemonic == "ceilf.suw4" ||
+              Mnemonic == "floorf.sw4" || Mnemonic == "floorf.suw4" ||
+              Mnemonic == "cvtf.sw4" || Mnemonic == "cvtf.suw4" ||
+              Mnemonic == "cvtf.ws4" || Mnemonic == "cvtf.uws4" ||
+              Mnemonic == "cvtf.hs4" || Mnemonic == "cvtf.sh4") &&
+             Operands.size() == 3 && op(1).isReg() && op(2).isReg()) {
+    if (!getSTI().hasFeature(RH850::FeatureSIMD))
+      return Parser.Error(IDLoc, Mnemonic + " requires +simd target feature");
+    if (!isRH850VecReg(op(1).getReg()) || !isRH850VecReg(op(2).getReg()))
+      return Parser.Error(IDLoc, Mnemonic + " requires wr0..wr31 vector registers");
+    unsigned Opc = StringSwitch<unsigned>(Mnemonic)
+                       .Case("movv.w4", RH850::MOVV_W4)
+                       .Case("absf.s4", RH850::ABSF_S4)
+                       .Case("negf.s4", RH850::NEGF_S4)
+                       .Case("sqrtf.s4", RH850::SQRTF_S4)
+                       .Case("recipf.s4", RH850::RECIPF_S4)
+                       .Case("rsqrtf.s4", RH850::RSQRTF_S4)
+                       .Case("roundf.sw4", RH850::ROUNDF_SW4)
+                       .Case("roundf.suw4", RH850::ROUNDF_SUW4)
+                       .Case("trncf.sw4", RH850::TRNCF_SW4)
+                       .Case("trncf.suw4", RH850::TRNCF_SUW4)
+                       .Case("ceilf.sw4", RH850::CEILF_SW4)
+                       .Case("ceilf.suw4", RH850::CEILF_SUW4)
+                       .Case("floorf.sw4", RH850::FLOORF_SW4)
+                       .Case("floorf.suw4", RH850::FLOORF_SUW4)
+                       .Case("cvtf.sw4", RH850::CVTF_SW4)
+                       .Case("cvtf.suw4", RH850::CVTF_SUW4)
+                       .Case("cvtf.ws4", RH850::CVTF_WS4)
+                       .Case("cvtf.uws4", RH850::CVTF_UWS4)
+                       .Case("cvtf.hs4", RH850::CVTF_HS4)
+                       .Case("cvtf.sh4", RH850::CVTF_SH4)
+                       .Default(0);
+    Inst.setOpcode(Opc);
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+  } else if (Mnemonic == "cmpf.s4" && Operands.size() == 5 && op(1).isImm() &&
+             op(2).isReg() && op(3).isReg() && op(4).isReg()) {
+    if (!getSTI().hasFeature(RH850::FeatureSIMD))
+      return Parser.Error(IDLoc, "cmpf.s4 requires +simd target feature");
+    int FC = parseFloatCondCode(op(1));
+    if (FC < 0)
+      return Parser.Error(op(1).getStartLoc(), "invalid RH850 float condition code");
+    if (!isRH850VecReg(op(2).getReg()) || !isRH850VecReg(op(3).getReg()) ||
+        !isRH850VecReg(op(4).getReg()))
+      return Parser.Error(IDLoc, "cmpf.s4 requires wr0..wr31 vector registers");
+    Inst.setOpcode(RH850::CMPF_S4);
+    Inst.addOperand(MCOperand::createReg(op(4).getReg()));
+    Inst.addOperand(MCOperand::createImm(FC));
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(3).getReg()));
+  } else if (Mnemonic == "flpv.s4" && Operands.size() == 4 && op(1).isImm() &&
+             op(2).isReg() && op(3).isReg()) {
+    if (!getSTI().hasFeature(RH850::FeatureSIMD))
+      return Parser.Error(IDLoc, "flpv.s4 requires +simd target feature");
+    int64_t Imm2 = 0;
+    if (!op(1).evalConstImm(Imm2) || Imm2 < 0 || Imm2 > 3)
+      return Parser.Error(op(1).getStartLoc(), "flpv.s4 imm2 must be in [0, 3]");
+    if (!isRH850VecReg(op(2).getReg()) || !isRH850VecReg(op(3).getReg()))
+      return Parser.Error(IDLoc, "flpv.s4 requires wr0..wr31 vector registers");
+    Inst.setOpcode(RH850::FLPV_S4);
+    Inst.addOperand(MCOperand::createReg(op(3).getReg()));
+    Inst.addOperand(MCOperand::createImm(Imm2));
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+  } else if (Mnemonic == "trfsrv.w4" && Operands.size() == 3 &&
+             op(1).isImm() && op(2).isReg()) {
+    if (!getSTI().hasFeature(RH850::FeatureSIMD))
+      return Parser.Error(IDLoc, "trfsrv.w4 requires +simd target feature");
+    int64_t Imm3 = 0;
+    if (!op(1).evalConstImm(Imm3) || Imm3 < 0 || Imm3 > 7)
+      return Parser.Error(op(1).getStartLoc(), "trfsrv.w4 imm3 must be in [0, 7]");
+    if (!isRH850VecReg(op(2).getReg()))
+      return Parser.Error(op(2).getStartLoc(), "trfsrv.w4 requires wr0..wr31 vector register");
+    Inst.setOpcode(RH850::TRFSRV_W4);
+    Inst.addOperand(MCOperand::createImm(Imm3));
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+  } else if (Mnemonic == "cmovf.w4" && Operands.size() == 5 &&
+             op(1).isReg() && op(2).isReg() && op(3).isReg() && op(4).isReg()) {
+    if (!getSTI().hasFeature(RH850::FeatureSIMD))
+      return Parser.Error(IDLoc, "cmovf.w4 requires +simd target feature");
+    if (!isRH850VecReg(op(1).getReg()) || !isRH850VecReg(op(2).getReg()) ||
+        !isRH850VecReg(op(3).getReg()) || !isRH850VecReg(op(4).getReg()))
+      return Parser.Error(IDLoc, "cmovf.w4 requires wr0..wr31 vector registers");
+    Inst.setOpcode(RH850::CMOVF_W4);
+    Inst.addOperand(MCOperand::createReg(op(4).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(3).getReg()));
+  } else if (Mnemonic == "shflv.w4" && Operands.size() == 5 &&
+             op(1).isImm() && op(2).isReg() && op(3).isReg() && op(4).isReg()) {
+    if (!getSTI().hasFeature(RH850::FeatureSIMD))
+      return Parser.Error(IDLoc, "shflv.w4 requires +simd target feature");
+    int64_t Imm12 = 0;
+    if (!op(1).evalConstImm(Imm12) || Imm12 < 0 || Imm12 > 4095)
+      return Parser.Error(op(1).getStartLoc(), "shflv.w4 imm12 must be in [0, 4095]");
+    if (!isRH850VecReg(op(2).getReg()) || !isRH850VecReg(op(3).getReg()) ||
+        !isRH850VecReg(op(4).getReg()))
+      return Parser.Error(IDLoc, "shflv.w4 requires wr0..wr31 vector registers");
+    Inst.setOpcode(RH850::SHFLV_W4);
+    Inst.addOperand(MCOperand::createReg(op(4).getReg()));
+    Inst.addOperand(MCOperand::createImm(Imm12));
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(3).getReg()));
+  } else if ((Mnemonic == "ldv.qw" || Mnemonic == "ldvz.h4") &&
+             Operands.size() == 3 && op(1).isMem() && op(2).isReg()) {
+    if (!getSTI().hasFeature(RH850::FeatureSIMD))
+      return Parser.Error(IDLoc, Mnemonic + " requires +simd target feature");
+    int64_t Off = 0;
+    unsigned AlignMask = (Mnemonic == "ldv.qw") ? 15u : 7u;
+    if (!op(1).getMemOffset()->evaluateAsAbsolute(Off) || !isInt<16>(Off) ||
+        (Off & AlignMask) != 0)
+      return Parser.Error(op(1).getStartLoc(), Mnemonic + " expects aligned simm16 offset");
+    if (!isRH850VecReg(op(2).getReg()))
+      return Parser.Error(op(2).getStartLoc(), Mnemonic + " requires wr0..wr31 register");
+    Inst.setOpcode(Mnemonic == "ldv.qw" ? RH850::LDV_QW : RH850::LDVZ_H4);
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(1).getMemBase()));
+    Inst.addOperand(MCOperand::createImm(Off));
+  } else if ((Mnemonic == "stv.qw" || Mnemonic == "stvz.h4") &&
+             Operands.size() == 3 && op(1).isReg() && op(2).isMem()) {
+    if (!getSTI().hasFeature(RH850::FeatureSIMD))
+      return Parser.Error(IDLoc, Mnemonic + " requires +simd target feature");
+    int64_t Off = 0;
+    unsigned AlignMask = (Mnemonic == "stv.qw") ? 15u : 7u;
+    if (!op(2).getMemOffset()->evaluateAsAbsolute(Off) || !isInt<16>(Off) ||
+        (Off & AlignMask) != 0)
+      return Parser.Error(op(2).getStartLoc(), Mnemonic + " expects aligned simm16 offset");
+    if (!isRH850VecReg(op(1).getReg()))
+      return Parser.Error(op(1).getStartLoc(), Mnemonic + " requires wr0..wr31 register");
+    Inst.setOpcode(Mnemonic == "stv.qw" ? RH850::STV_QW : RH850::STVZ_H4);
+    Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(2).getMemBase()));
+    Inst.addOperand(MCOperand::createImm(Off));
+  } else if ((Mnemonic == "ldv.dw" || Mnemonic == "ldv.w") &&
+             Operands.size() == 4 && op(1).isImm() && op(2).isMem() &&
+             op(3).isReg()) {
+    if (!getSTI().hasFeature(RH850::FeatureSIMD))
+      return Parser.Error(IDLoc, Mnemonic + " requires +simd target feature");
+    int64_t LaneImm = 0, Off = 0;
+    int64_t MaxImm = (Mnemonic == "ldv.dw") ? 3 : 15;
+    unsigned AlignMask = (Mnemonic == "ldv.dw") ? 7u : 3u;
+    if (!op(1).evalConstImm(LaneImm) || LaneImm < 0 || LaneImm > MaxImm)
+      return Parser.Error(op(1).getStartLoc(), Mnemonic + " immediate out of range");
+    if (!op(2).getMemOffset()->evaluateAsAbsolute(Off) || !isInt<16>(Off) ||
+        (Off & AlignMask) != 0)
+      return Parser.Error(op(2).getStartLoc(), Mnemonic + " expects aligned simm16 offset");
+    if (!isRH850VecReg(op(3).getReg()))
+      return Parser.Error(op(3).getStartLoc(), Mnemonic + " requires wr0..wr31 register");
+    Inst.setOpcode(Mnemonic == "ldv.dw" ? RH850::LDV_DW : RH850::LDV_W);
+    Inst.addOperand(MCOperand::createReg(op(3).getReg()));
+    Inst.addOperand(MCOperand::createImm(LaneImm));
+    Inst.addOperand(MCOperand::createReg(op(2).getMemBase()));
+    Inst.addOperand(MCOperand::createImm(Off));
+  } else if ((Mnemonic == "stv.dw" || Mnemonic == "stv.w") &&
+             Operands.size() == 4 && op(1).isImm() && op(2).isReg() &&
+             op(3).isMem()) {
+    if (!getSTI().hasFeature(RH850::FeatureSIMD))
+      return Parser.Error(IDLoc, Mnemonic + " requires +simd target feature");
+    int64_t LaneImm = 0, Off = 0;
+    int64_t MaxImm = (Mnemonic == "stv.dw") ? 1 : 3;
+    unsigned AlignMask = (Mnemonic == "stv.dw") ? 7u : 3u;
+    if (!op(1).evalConstImm(LaneImm) || LaneImm < 0 || LaneImm > MaxImm)
+      return Parser.Error(op(1).getStartLoc(), Mnemonic + " immediate out of range");
+    if (!op(3).getMemOffset()->evaluateAsAbsolute(Off) || !isInt<16>(Off) ||
+        (Off & AlignMask) != 0)
+      return Parser.Error(op(3).getStartLoc(), Mnemonic + " expects aligned simm16 offset");
+    if (!isRH850VecReg(op(2).getReg()))
+      return Parser.Error(op(2).getStartLoc(), Mnemonic + " requires wr0..wr31 register");
+    Inst.setOpcode(Mnemonic == "stv.dw" ? RH850::STV_DW : RH850::STV_W);
+    Inst.addOperand(MCOperand::createImm(LaneImm));
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(3).getMemBase()));
+    Inst.addOperand(MCOperand::createImm(Off));
   } else if ((Mnemonic == "be" || Mnemonic == "bne" || Mnemonic == "blt" ||
               Mnemonic == "bge" || Mnemonic == "bl" || Mnemonic == "bnl" ||
               Mnemonic == "jr") &&

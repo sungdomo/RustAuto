@@ -87,4 +87,18 @@ def GPR64 : RegisterClass<"RH850", [f64], 32, (add
   let Size = 64;
 }
 
+// 32 FXU 128-bit Vector Registers (WR0-WR31), DWARF IDs 64..95
+foreach i = 0-31 in {
+  def WR#i : RH850Reg<i, "wr"#i>, DwarfRegNum<[!add(i, 64)]>;
+}
+
+def WR : RegisterClass<"RH850", [v4f32, v4i32], 32, (add
+  WR0, WR1, WR2, WR3, WR4, WR5, WR6, WR7,
+  WR8, WR9, WR10, WR11, WR12, WR13, WR14, WR15,
+  WR16, WR17, WR18, WR19, WR20, WR21, WR22, WR23,
+  WR24, WR25, WR26, WR27, WR28, WR29, WR30, WR31
+)> {
+  let Size = 128;
+}
+
 } // Namespace = "RH850"

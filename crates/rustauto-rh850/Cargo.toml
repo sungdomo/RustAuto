@@ -1,0 +1,9 @@
+[package]
+name = "rustauto-rh850"
+version = "0.4.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+description = "Low-level RH850G3M/RH850G4MH system register, cache, barrier, hypervisor, and ISR HAL for RustAuto"
+
+[lib]
+crate-type = ["rlib"]

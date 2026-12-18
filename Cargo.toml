@@ -6,7 +6,7 @@ members = [
     "crates/rustauto-abi-harness",
     "crates/rustauto-qemu-runner",
 ]
-exclude = ["upstream", "crates/rustauto-atomic64", "examples"]
+exclude = ["upstream", "crates/rustauto-atomic64", "crates/rustauto-rh850", "examples"]
 
 [workspace.package]
 version = "0.1.0"

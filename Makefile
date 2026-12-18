@@ -357,7 +357,14 @@ build-atomic64: build-sysroot
 	done
 	@echo "64-bit atomic runtime shim built for all 4 targets."
 
-install-toolchain: build-sysroot build-atomic64
+build-rh850-hal: build-sysroot
+	@set -e; for tgt in rh850-g3m-unknown-none-eabi rh850-g4mh-unknown-none-eabi; do \
+		$(RUSTC_STAGE1) --target $$tgt --crate-name rustauto_rh850 --edition 2024 --crate-type rlib -O --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib crates/rustauto-rh850/src/lib.rs -o build/sysroot/$$tgt/librustauto_rh850.rlib; \
+		test -s build/sysroot/$$tgt/librustauto_rh850.rlib; \
+	done
+	@echo "RH850 HAL crate (rustauto_rh850) built for all RH850 targets."
+
+install-toolchain: build-sysroot build-atomic64 build-rh850-hal
 	bash scripts/install-toolchain.sh
 
 test-isa-ext: test-link build-atomic64
@@ -379,7 +386,7 @@ test-isa-ext: test-link build-atomic64
 	$(LLVM_DWARFDUMP) --verify build/validation/val_isa_ext.rh850.elf
 	@echo "Extended ISA (div/divu/divq/fma/sqrt/abs/neg + atomic64 shim) passed for TriCore and RH850."
 
-test-rh850-isa: test-link
+test-rh850-isa: test-link build-rh850-hal
 	@mkdir -p build/codegen build/rustc
 	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj tests/codegen/rh850_phase5_isa.s -o build/codegen/rh850_phase5_isa.o
 	build/llvm-rustc/bin/lld -flavor gnu -e rh850_phase5_test build/codegen/rh850_phase5_isa.o -o build/codegen/rh850_phase5_isa.elf
@@ -418,7 +425,26 @@ test-rh850-isa: test-link
 	done
 	grep -qE "div[[:space:]]+r" build/rustc/rh850_phase5c_fixeddiv.s
 	grep -qE "divu[[:space:]]+r" build/rustc/rh850_phase5c_fixeddiv.s
-	@echo "RH850 Phase 5a/5b/5c silicon encodings, f64 FPU, sub-word LL/SC, bitops, and U2B BSP verified."
+	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh-fxu -filetype=obj tests/codegen/rh850_phase5d_fxu_isa.s -o build/codegen/rh850_phase5d_fxu_isa.o
+	build/llvm-rustc/bin/lld -flavor gnu -e rh850_phase5d_ep_test build/codegen/rh850_phase5d_fxu_isa.o -o build/codegen/rh850_phase5d_fxu_isa.elf
+	! printf "\taddf.s4 wr1, wr2, wr3\n" | $(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj - -o /dev/null 2>/dev/null
+	@set -e; for insn in "sld\.b[[:space:]]+12\[ep\], r6" "sld\.bu[[:space:]]+15\[ep\], r7" "sld\.h[[:space:]]+24\[ep\], r8" "sld\.hu[[:space:]]+30\[ep\], r9" "sst\.b[[:space:]]+r6, 13\[ep\]" "sst\.h[[:space:]]+r8, 26\[ep\]"; do \
+		gdb-multiarch -nx -batch build/codegen/rh850_phase5d_fxu_isa.elf -ex "set architecture v850e3v5" -ex "disassemble rh850_phase5d_ep_test" | grep -qE "$$insn"; \
+	done
+	python3 -c 'import struct; b=open("build/codegen/rh850_phase5d_fxu_isa.o","rb").read(); shoff,=struct.unpack_from("<I",b,32); shsz,shnum,shstr=struct.unpack_from("<HHH",b,46); so,ss=struct.unpack_from("<II",b,shoff+shstr*shsz+16); st=b[so:so+ss]; txt=[b[o:o+z] for i in range(shnum) for n,_,_,_,o,z in [struct.unpack_from("<IIIIII",b,shoff+i*shsz)] if st[n:st.find(b"\0",n)]==b".text"][0]; h=list(struct.unpack_from("<"+"H"*(len(txt)//2),txt)); assert h[:7]==[0x330c,0x386f,0x440c,0x487f,0x338d,0x448d,0x007f], h[:7]; pairs=set(zip(h,h[1:])); triples=set(zip(h,h[1:],h[2:])); assert all(t in triples for t in [(0x07a6,0x0a9d,0x0010),(0x07a6,0x0abd,0x0020),(0x07a1,0x2e1d,0x1003),(0x07a1,0x369d,0x10e4)]), "missing FXU 48-bit encoding"; assert all(p in pairs for p in [(0x17e1,0x1da4),(0x17e1,0x1cc0),(0x17e1,0x1d84),(0x0fea,0x65a0),(0x0fe2,0x25a0),(0x17f9,0x3da0),(0x1fff,0x1da0)]), "missing FXU 32-bit encoding"'
+	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh-fxu -O2 tests/codegen/rh850_phase5d_isr_fxu.ll -o build/codegen/rh850_phase5d_isr_fxu.s
+	@set -e; for insn in "eiret" "feret" "resbank" "addf\.s4 " "mulf\.s4 " "fmaf\.s4 " "sqrtf\.s4 " "absf\.s4 " "negf\.s4 " "minf\.s4 " "maxf\.s4 " "shflv\.w4 " "cvtf\.ws4 " "trncf\.sw4 " "ldv\.qw " "stv\.qw " "ldv\.w " "stv\.w " "bins "; do \
+		grep -qE "$$insn" build/codegen/rh850_phase5d_isr_fxu.s; \
+	done
+	! grep -qE "dispose .*, \[lp\]" build/codegen/rh850_phase5d_isr_fxu.s
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=asm -O -C target-feature=+simd,+fixed-div -L build/sysroot/rh850-g4mh-unknown-none-eabi --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_rh850=build/sysroot/rh850-g4mh-unknown-none-eabi/librustauto_rh850.rlib tests/rustc/rh850_phase5d_hal_simd.rs -o build/rustc/rh850_phase5d_hal_simd.s 2>build/rustc/rh850_phase5d_hal_simd.stderr
+	test ! -s build/rustc/rh850_phase5d_hal_simd.stderr
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -O -C target-feature=+simd,+fixed-div -L build/sysroot/rh850-g4mh-unknown-none-eabi --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_rh850=build/sysroot/rh850-g4mh-unknown-none-eabi/librustauto_rh850.rlib -C link-arg=-Tbsp/rh850-u2x/memory.x -C link-arg=build/bsp/rh850_start.o tests/rustc/rh850_phase5d_hal_simd.rs -o build/rustc/rh850_phase5d_hal_simd.elf
+	$(LLVM_DWARFDUMP) --verify build/rustc/rh850_phase5d_hal_simd.elf
+	@set -e; for insn in "eiret" "feret" "resbank" "bins " "div " "divu " "addf\.s4 " "mulf\.s4 " "cvtf\.ws4 " "trncf\.sw4 " "stsr " "ldsr " "cache " "pref " "hvtrap " "stm\.gsr " "ldm\.gsr "; do \
+		grep -qE "$$insn" build/rustc/rh850_phase5d_hal_simd.s; \
+	done
+	@echo "RH850 Phase 5a/5b/5c/5d silicon encodings, f64 FPU, FXU FP-SIMD, ISR ABI, HAL, and U2B BSP verified."
 
 test-cargo-example: test-link install-toolchain
 	@mkdir -p build/validation
@@ -432,7 +458,7 @@ test-cargo-example: test-link install-toolchain
 	$(LLVM_DWARFDUMP) --verify build/validation/cargo_nostd_demo.rh850.elf
 	@echo "Turnkey Cargo #![no_std] builds passed for TriCore and RH850."
 
-package-toolchain: build-sysroot build-atomic64
+package-toolchain: build-sysroot build-atomic64 build-rh850-hal
 	bash scripts/package-release.sh --with-toolchain build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz
 	(cd build/release && sha256sum rustauto-0.4.0-linux-x86_64-full.tar.gz > rustauto-0.4.0-linux-x86_64-full.tar.gz.sha256)
 	@echo "Self-contained toolchain tarball built."

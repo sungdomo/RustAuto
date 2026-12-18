@@ -118,6 +118,10 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
     addRegisterClass(MVT::f32, &RH850::GPRRegClass);
     addRegisterClass(MVT::f64, &RH850::GPR64RegClass);
   }
+  if (STI.hasSIMD()) {
+    addRegisterClass(MVT::v4f32, &RH850::WRRegClass);
+    addRegisterClass(MVT::v4i32, &RH850::WRRegClass);
+  }
   computeRegisterProperties(STI.getRegisterInfo());
 
   setStackPointerRegisterToSaveRestore(RH850::R3);
@@ -299,14 +303,76 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
           ISD::FFREXP})
       setOperationAction(Opc, MVT::f64, Expand);
   }
+
+  if (STI.hasSIMD()) {
+    for (MVT VVT : {MVT::v4f32, MVT::v4i32}) {
+      setOperationAction(ISD::LOAD, VVT, Legal);
+      setOperationAction(ISD::STORE, VVT, Legal);
+      setOperationAction(ISD::BITCAST, VVT, Legal);
+      setOperationAction(ISD::VECTOR_SHUFFLE, VVT, Legal);
+      setOperationAction(ISD::BUILD_VECTOR, VVT, Expand);
+      setOperationAction(ISD::EXTRACT_VECTOR_ELT, VVT, Expand);
+      setOperationAction(ISD::INSERT_VECTOR_ELT, VVT, Expand);
+      setOperationAction(ISD::SCALAR_TO_VECTOR, VVT, Expand);
+      setOperationAction(ISD::CONCAT_VECTORS, VVT, Expand);
+      setOperationAction(ISD::INSERT_SUBVECTOR, VVT, Expand);
+      setOperationAction(ISD::EXTRACT_SUBVECTOR, VVT, Expand);
+      setOperationAction(ISD::SELECT, VVT, Expand);
+      setOperationAction(ISD::SELECT_CC, VVT, Expand);
+      setOperationAction(ISD::VSELECT, VVT, Expand);
+      setOperationAction(ISD::SETCC, VVT, Expand);
+    }
+
+    for (unsigned Opc :
+         {ISD::FADD, ISD::FSUB, ISD::FMUL, ISD::FDIV, ISD::FMA, ISD::FNEG,
+          ISD::FABS, ISD::FSQRT, ISD::FMINNUM, ISD::FMAXNUM, ISD::SINT_TO_FP,
+          ISD::UINT_TO_FP, ISD::FP_TO_SINT, ISD::FP_TO_UINT})
+      setOperationAction(Opc, MVT::v4f32, Legal);
+
+    for (unsigned Opc :
+         {ISD::SINT_TO_FP, ISD::UINT_TO_FP})
+      setOperationAction(Opc, MVT::v4i32, Legal);
+
+    for (unsigned Opc :
+         {ISD::FREM, ISD::FSIN, ISD::FCOS, ISD::FSINCOS, ISD::FPOW,
+          ISD::FPOWI, ISD::FLOG, ISD::FLOG2, ISD::FLOG10, ISD::FEXP,
+          ISD::FEXP2, ISD::FFLOOR, ISD::FCEIL, ISD::FTRUNC, ISD::FRINT,
+          ISD::FNEARBYINT, ISD::FROUND, ISD::FROUNDEVEN, ISD::FCOPYSIGN,
+          ISD::FMINIMUM, ISD::FMAXIMUM})
+      setOperationAction(Opc, MVT::v4f32, Expand);
+
+    for (unsigned Opc :
+         {ISD::ADD, ISD::SUB, ISD::MUL, ISD::AND, ISD::OR, ISD::XOR, ISD::SHL,
+          ISD::SRL, ISD::SRA, ISD::SDIV, ISD::UDIV, ISD::SREM, ISD::UREM,
+          ISD::ABS, ISD::SMIN, ISD::SMAX, ISD::UMIN, ISD::UMAX, ISD::BSWAP,
+          ISD::CTLZ, ISD::CTLZ_ZERO_UNDEF, ISD::CTTZ, ISD::CTTZ_ZERO_UNDEF,
+          ISD::CTPOP, ISD::ROTL, ISD::ROTR})
+      setOperationAction(Opc, MVT::v4i32, Expand);
+  }
 }
 
 std::pair<unsigned, const TargetRegisterClass *>
 RH850TargetLowering::getRegForInlineAsmConstraint(
     const TargetRegisterInfo *TRI, StringRef Constraint, MVT VT) const {
-  if (Constraint.size() == 1 && Constraint[0] == 'r')
-    return std::make_pair(0U, &RH850::GPRRegClass);
+  if (Constraint.size() == 1) {
+    if (Constraint[0] == 'r')
+      return std::make_pair(0U, &RH850::GPRRegClass);
+    if (Constraint[0] == 'w' && Subtarget.hasSIMD())
+      return std::make_pair(0U, &RH850::WRRegClass);
+  }
   return TargetLowering::getRegForInlineAsmConstraint(TRI, Constraint, VT);
+}
+
+bool RH850TargetLowering::allowsMisalignedMemoryAccesses(
+    EVT VT, unsigned AddrSpace, Align Alignment,
+    MachineMemOperand::Flags Flags, unsigned *Fast) const {
+  if (Subtarget.hasSIMD() && (VT == MVT::v4f32 || VT == MVT::v4i32) &&
+      Alignment >= Align(4)) {
+    if (Fast)
+      *Fast = (Alignment >= Align(16)) ? 1 : 0;
+    return true;
+  }
+  return false;
 }
 
 TargetLowering::AtomicExpansionKind
@@ -523,7 +589,11 @@ SDValue RH850TargetLowering::LowerFormalArguments(
     if (VA.isRegLoc()) {
       EVT RegVT = VA.getLocVT();
       const TargetRegisterClass *RC =
-          (RegVT == MVT::f64) ? &RH850::GPR64RegClass : &RH850::GPRRegClass;
+          (RegVT == MVT::f64)
+              ? &RH850::GPR64RegClass
+              : ((RegVT == MVT::v4f32 || RegVT == MVT::v4i32)
+                     ? &RH850::WRRegClass
+                     : &RH850::GPRRegClass);
       Register VReg = MRI.createVirtualRegister(RC);
       MRI.addLiveIn(VA.getLocReg(), VReg);
       SDValue ArgIn = DAG.getCopyFromReg(Chain, dl, VReg, RegVT);

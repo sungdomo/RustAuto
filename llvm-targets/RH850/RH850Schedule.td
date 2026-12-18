@@ -76,6 +76,27 @@ def WriteG4MHFSqrtD : SchedWriteRes<[G4MHFPU]> {
   let ReleaseAtCycles = [30];
 }
 
+// FXU 128-bit FP-SIMD units (SW UM Appendix A pp. 507-508)
+def WriteG4MHFXU1 : SchedWriteRes<[G4MHFPU]> { let Latency = 1; }
+def WriteG4MHFXU5 : SchedWriteRes<[G4MHFPU]> {
+  let Latency = 5;
+  let ReleaseAtCycles = [2];
+}
+def WriteG4MHFXULd : SchedWriteRes<[G4MHLS]>  { let Latency = 4; }
+def WriteG4MHFXUSt : SchedWriteRes<[G4MHLS]>  { let Latency = 1; }
+def WriteG4MHFXUDiv : SchedWriteRes<[G4MHFPU]> {
+  let Latency = 19;
+  let ReleaseAtCycles = [16];
+}
+def WriteG4MHFXUSqrt : SchedWriteRes<[G4MHFPU]> {
+  let Latency = 31;
+  let ReleaseAtCycles = [28];
+}
+def WriteG4MHFXURsqrt : SchedWriteRes<[G4MHFPU]> {
+  let Latency = 45;
+  let ReleaseAtCycles = [42];
+}
+
 def : InstRW<[WriteG4MHALU], (instregex
   "^NOP16$", "^MOV16_rr$", "^MOV16_ri$", "^MOV48_ri$", "^MOV48_sym$",
   "^MOVHI32_ri$", "^MOVEA32_ri$",
@@ -105,12 +126,12 @@ def : InstRW<[WriteG4MHDiv], (instrs DIV32_rr, DIVU32_rr)>;
 def : InstRW<[WriteG4MHDivQ], (instrs DIVQ32_rr, DIVQU32_rr)>;
 
 def : InstRW<[WriteG4MHLoad], (instregex
-  "^SLD16_w$", "^LD32_", "^LD48_dw$", "^DISPOSE32",
+  "^SLD16_", "^LD32_", "^LD48_dw$", "^DISPOSE32",
   "^POPSP$", "^LDM_MP$", "^LDM_GSR$"
 )>;
 
 def : InstRW<[WriteG4MHStore], (instregex
-  "^SST16_w$", "^ST32_", "^ST48_dw$", "^PREPARE32$",
+  "^SST16_", "^ST32_", "^ST48_dw$", "^PREPARE32$",
   "^PUSHSP$", "^STM_MP$", "^STM_GSR$"
 )>;
 
@@ -143,5 +164,26 @@ def : InstRW<[WriteG4MHFSqrtS], (instrs SQRTF_S32_r)>;
 def : InstRW<[WriteG4MHFPMulD], (instrs MULF_D32_rr)>;
 def : InstRW<[WriteG4MHFDivD], (instrs DIVF_D32_rr)>;
 def : InstRW<[WriteG4MHFSqrtD], (instrs SQRTF_D32_r)>;
+
+def : InstRW<[WriteG4MHFXU1], (instrs
+  ABSF_S4, NEGF_S4, MOVV_W4, CMOVF_W4, SHFLV_W4, FLPV_S4, TRFSRV_W4
+)>;
+def : InstRW<[WriteG4MHFXU5], (instrs
+  ADDF_S4, SUBF_S4, MULF_S4, MAXF_S4, MINF_S4,
+  ADDRF_S4, SUBRF_S4, MULRF_S4, MAXRF_S4, MINRF_S4,
+  ADDSUBF_S4, SUBADDF_S4, ADDSUBXF_S4, SUBADDXF_S4,
+  ADDSUBNF_S4, SUBADDNF_S4, ADDSUBNXF_S4, SUBADDNXF_S4,
+  ADDXF_S4, SUBXF_S4, MULXF_S4,
+  FMAF_S4, FMSF_S4, FNMAF_S4, FNMSF_S4,
+  CMPF_S4,
+  ROUNDF_SW4, ROUNDF_SUW4, TRNCF_SW4, TRNCF_SUW4,
+  CEILF_SW4, CEILF_SUW4, FLOORF_SW4, FLOORF_SUW4,
+  CVTF_SW4, CVTF_SUW4, CVTF_WS4, CVTF_UWS4, CVTF_HS4, CVTF_SH4
+)>;
+def : InstRW<[WriteG4MHFXULd], (instrs LDV_QW, LDV_DW, LDV_W, LDV_W_LANE, LDVZ_H4)>;
+def : InstRW<[WriteG4MHFXUSt], (instrs STV_QW, STV_DW, STV_W, STVZ_H4)>;
+def : InstRW<[WriteG4MHFXUDiv], (instrs DIVF_S4, RECIPF_S4)>;
+def : InstRW<[WriteG4MHFXUSqrt], (instrs SQRTF_S4)>;
+def : InstRW<[WriteG4MHFXURsqrt], (instrs RSQRTF_S4)>;
 
 } // SchedModel = RH850G4MHModel
