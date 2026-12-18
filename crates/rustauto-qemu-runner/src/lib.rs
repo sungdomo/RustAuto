@@ -330,4 +330,91 @@ mod tests {
             res.raw_log
         );
     }
+
+    #[test]
+    fn test_rustc_compiled_tricore_on_qemu() {
+        let rustc_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("upstream")
+            .join("rust")
+            .join("build")
+            .join("x86_64-unknown-linux-gnu")
+            .join("stage1")
+            .join("bin")
+            .join("rustc");
+        if !rustc_path.exists() {
+            eprintln!(
+                "Skipping test_rustc_compiled_tricore_on_qemu: {} not built yet",
+                rustc_path.display()
+            );
+            return;
+        }
+
+        let pid = std::process::id();
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let rs_path = std::env::temp_dir().join(format!("rustauto-rustc-{pid}-{seq}.rs"));
+        let obj_path = std::env::temp_dir().join(format!("rustauto-rustc-{pid}-{seq}.o"));
+        let src = "#![allow(internal_features)]\n\
+                   #![feature(no_core, lang_items)]\n\
+                   #![no_core]\n\
+                   #![crate_type = \"lib\"]\n\
+                   #[lang = \"pointee_sized\"] pub trait PointeeSized {}\n\
+                   #[lang = \"meta_sized\"] pub trait MetaSized: PointeeSized {}\n\
+                   #[lang = \"sized\"] pub trait Sized: MetaSized {}\n\
+                   #[no_mangle]\n\
+                   pub extern \"C\" fn ret_five() -> i32 { 5 }\n";
+        fs::write(&rs_path, src).expect("failed to write temp Rust source");
+
+        let status = Command::new(&rustc_path)
+            .arg("--target")
+            .arg("tricore-tc162-unknown-none-eabi")
+            .arg("--emit=obj")
+            .arg("-O")
+            .arg(&rs_path)
+            .arg("-o")
+            .arg(&obj_path)
+            .status()
+            .expect("failed to invoke stage1 rustc");
+        let _ = fs::remove_file(&rs_path);
+        assert!(status.success(), "stage1 rustc exited with {status}");
+
+        let obj_bytes = fs::read(&obj_path).expect("failed to read stage1 rustc .o");
+        let _ = fs::remove_file(&obj_path);
+
+        let report = validate_for_arch(&obj_bytes, Architecture::TriCore)
+            .expect("stage1 rustc output failed TriCore ELF validation");
+        assert_eq!(report.arch, Architecture::TriCore);
+
+        let mut text = extract_text_section_from_rel_elf32(&obj_bytes)
+            .expect("failed to extract .text from stage1 rustc ELF32 object");
+        assert!(
+            text.starts_with(&[0x82, 0x52]) && text.ends_with(&[0x00, 0x90]),
+            "unexpected TriCore machine bytes from stage1 rustc: {text:02x?}"
+        );
+        let len = text.len();
+        text[len - 2] = 0x3c;
+        text[len - 1] = 0x00;
+
+        let exec_elf = build_minimal_exec_elf32(
+            EM_TRICORE,
+            0,
+            TRICORE_TESTBOARD_ENTRY,
+            TRICORE_TESTBOARD_ENTRY,
+            &text,
+        );
+        let res = run_tricore_elf_smoke(&exec_elf, "tc37x", 1500)
+            .expect("QEMU execution of stage1 rustc TriCore code failed");
+        assert!(
+            res.pc_visited_entry,
+            "expected QEMU trace to visit entry 0x80000000; log:\n{}",
+            res.raw_log
+        );
+        assert_eq!(
+            res.d2_value,
+            Some(5),
+            "expected d2 == 5 from stage1 rustc TriCore object; log:\n{}",
+            res.raw_log
+        );
+    }
 }

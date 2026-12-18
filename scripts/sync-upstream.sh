@@ -59,6 +59,15 @@ if [[ -f "${ROOT_DIR}/patches/llvm-22-rustauto.patch" ]]; then
   fi
 fi
 
+if [[ -f "${ROOT_DIR}/patches/rust-1.100-rustauto.patch" ]]; then
+  if git -C "${UPSTREAM_DIR}/rust" apply --check "${ROOT_DIR}/patches/rust-1.100-rustauto.patch" 2>/dev/null; then
+    git -C "${UPSTREAM_DIR}/rust" apply "${ROOT_DIR}/patches/rust-1.100-rustauto.patch"
+    echo "Applied patches/rust-1.100-rustauto.patch"
+  else
+    echo "patches/rust-1.100-rustauto.patch already applied or skipped."
+  fi
+fi
+
 ln -sfn "${ROOT_DIR}/llvm-targets/TriCore" "${UPSTREAM_DIR}/llvm-project/llvm/lib/Target/TriCore"
 ln -sfn "${ROOT_DIR}/llvm-targets/RH850"   "${UPSTREAM_DIR}/llvm-project/llvm/lib/Target/RH850"
 

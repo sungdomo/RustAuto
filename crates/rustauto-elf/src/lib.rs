@@ -211,6 +211,7 @@ pub fn extract_text_section_from_rel_elf32(bytes: &[u8]) -> Result<Vec<u8>, Stri
         .get(strtab_off..strtab_off + strtab_sz)
         .ok_or_else(|| "shstrtab data out of bounds".to_string())?;
 
+    let mut fallback_text_subsection: Option<Vec<u8>> = None;
     for idx in 0..shnum {
         let base = shoff + idx * shentsz;
         if base + 40 > bytes.len() {
@@ -227,16 +228,25 @@ pub fn extract_text_section_from_rel_elf32(bytes: &[u8]) -> Result<Vec<u8>, Stri
                 .iter()
                 .position(|&b| b == 0)
                 .unwrap_or(name_bytes.len());
-            if &name_bytes[..end] == b".text" {
+            let sec_name = &name_bytes[..end];
+            if sec_name == b".text" && sh_size > 0 {
                 let text = bytes
                     .get(sh_offset..sh_offset + sh_size)
                     .ok_or_else(|| ".text section out of bounds".to_string())?;
                 return Ok(text.to_vec());
             }
+            if sec_name.starts_with(b".text.") && sh_size > 0 && fallback_text_subsection.is_none()
+            {
+                let text = bytes
+                    .get(sh_offset..sh_offset + sh_size)
+                    .ok_or_else(|| ".text.* section out of bounds".to_string())?;
+                fallback_text_subsection = Some(text.to_vec());
+            }
         }
     }
 
-    Err("no .text section found in ELF32 object".to_string())
+    fallback_text_subsection
+        .ok_or_else(|| "no non-empty .text section found in ELF32 object".to_string())
 }
 
 pub fn build_minimal_exec_elf32(

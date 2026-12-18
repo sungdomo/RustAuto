@@ -1,5 +1,6 @@
 CARGO ?= $(HOME)/.cargo/bin/cargo
 RUSTC ?= $(HOME)/.cargo/bin/rustc
+RUSTC_STAGE1 ?= upstream/rust/build/x86_64-unknown-linux-gnu/stage1/bin/rustc
 LLVM_TBLGEN ?= /usr/bin/llvm-tblgen
 LLVM_INC ?= /usr/include/llvm-22
 LLC ?= build/llvm/bin/llc
@@ -13,7 +14,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env verify-tblgen build-llc test-codegen test qemu-smoke clean
+.PHONY: all check-env verify-tblgen build-llc test-codegen test-rustc test qemu-smoke clean
 
 all: check-env verify-tblgen test
 
@@ -88,6 +89,21 @@ test-codegen:
 	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=asm build/codegen/phase1b_control_mem.notarget.ll -o build/codegen/phase1b_control_mem.rh850.s
 	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj build/codegen/phase1b_control_mem.notarget.ll -o build/codegen/phase1b_control_mem.rh850.o
 	@echo "Codegen tests passed for TriCore and RH850 (IR + Rust -> .s & .o)."
+
+test-rustc:
+	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; build stage1 compiler/rustc first." >&2; exit 1)
+	@$(RUSTC_STAGE1) --print target-list | grep -q "^tricore-tc162-unknown-none-eabi$$"
+	@$(RUSTC_STAGE1) --print target-list | grep -q "^tricore-tc18-unknown-none-eabi$$"
+	@$(RUSTC_STAGE1) --print target-list | grep -q "^rh850-g3m-unknown-none-eabi$$"
+	@$(RUSTC_STAGE1) --print target-list | grep -q "^rh850-g4mh-unknown-none-eabi$$"
+	@mkdir -p build/rustc
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --emit=asm -O tests/rustc/bare_tricore_rh850.rs -o build/rustc/bare.tricore.s
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --emit=obj -O tests/rustc/bare_tricore_rh850.rs -o build/rustc/bare.tricore.o
+	readelf -h build/rustc/bare.tricore.o | grep -q "Siemens Tricore"
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --emit=asm -O tests/rustc/bare_tricore_rh850.rs -o build/rustc/bare.rh850.s
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --emit=obj -O tests/rustc/bare_tricore_rh850.rs -o build/rustc/bare.rh850.o
+	readelf -h build/rustc/bare.rh850.o | grep -q "Renesas V850 (using RH850 ABI)"
+	@echo "Direct stage1 rustc tests passed for TriCore and RH850."
 
 clean:
 	rm -rf build target
