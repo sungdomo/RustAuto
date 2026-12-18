@@ -4,6 +4,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "MCTargetDesc/TriCoreFixupKinds.h"
 #include "MCTargetDesc/TriCoreMCTargetDesc.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/MC/MCAsmBackend.h"
@@ -26,10 +27,38 @@ public:
       : MCAsmBackend(llvm::endianness::little), OSABI(OSABI) {}
   ~TriCoreAsmBackend() override = default;
 
+  MCFixupKindInfo getFixupKindInfo(MCFixupKind Kind) const override {
+    const static MCFixupKindInfo Infos[TriCore::NumTargetFixupKinds] = {
+        {"fixup_tricore_pcrel15", 16, 15, 0},
+        {"fixup_tricore_pcrel24", 8, 24, 0},
+    };
+    if (Kind < FirstTargetFixupKind)
+      return MCAsmBackend::getFixupKindInfo(Kind);
+    return Infos[Kind - FirstTargetFixupKind];
+  }
+
   void applyFixup(const MCFragment &F, const MCFixup &Fixup,
                   const MCValue &Target, uint8_t *Data, uint64_t Value,
                   bool IsResolved) override {
     maybeAddReloc(F, Fixup, Target, Value, IsResolved);
+    if (!IsResolved)
+      return;
+
+    unsigned Kind = Fixup.getKind();
+    if (Kind == TriCore::fixup_tricore_pcrel15) {
+      int32_t Disp15 = static_cast<int32_t>(Value) >> 1;
+      Data[2] = static_cast<uint8_t>(Disp15 & 0xFF);
+      Data[3] = (Data[3] & 0x80) | static_cast<uint8_t>((Disp15 >> 8) & 0x7F);
+      return;
+    }
+    if (Kind == TriCore::fixup_tricore_pcrel24) {
+      int32_t Disp24 = static_cast<int32_t>(Value) >> 1;
+      Data[1] = static_cast<uint8_t>((Disp24 >> 16) & 0xFF);
+      Data[2] = static_cast<uint8_t>(Disp24 & 0xFF);
+      Data[3] = static_cast<uint8_t>((Disp24 >> 8) & 0xFF);
+      return;
+    }
+
     if (!Value)
       return;
     MCFixupKindInfo Info = getFixupKindInfo(Fixup.getKind());

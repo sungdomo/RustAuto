@@ -75,6 +75,18 @@ test-codegen:
 	$(LLC) -mtriple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj build/codegen/basic_math.notarget.ll -o build/codegen/basic_math.tricore.o
 	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=asm build/codegen/basic_math.notarget.ll -o build/codegen/basic_math.rh850.s
 	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj build/codegen/basic_math.notarget.ll -o build/codegen/basic_math.rh850.o
+	$(LLC) -mtriple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=asm tests/codegen/tricore_phase1b.ll -o build/codegen/tricore_phase1b.s
+	$(LLC) -mtriple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj tests/codegen/tricore_phase1b.ll -o build/codegen/tricore_phase1b.o
+	readelf -h build/codegen/tricore_phase1b.o | grep -q "Siemens Tricore"
+	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=asm tests/codegen/rh850_phase1b.ll -o build/codegen/rh850_phase1b.s
+	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj tests/codegen/rh850_phase1b.ll -o build/codegen/rh850_phase1b.o
+	readelf -h build/codegen/rh850_phase1b.o | grep -q "Renesas V850 (using RH850 ABI)"
+	PATH="$(HOME)/.cargo/bin:$(PATH)" $(RUSTC) --emit=llvm-ir -O --crate-type=lib tests/codegen/phase1b_control_mem.rs -o build/codegen/phase1b_control_mem.ll
+	grep -v '^target \(datalayout\|triple\)' build/codegen/phase1b_control_mem.ll > build/codegen/phase1b_control_mem.notarget.ll
+	$(LLC) -mtriple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=asm build/codegen/phase1b_control_mem.notarget.ll -o build/codegen/phase1b_control_mem.tricore.s
+	$(LLC) -mtriple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj build/codegen/phase1b_control_mem.notarget.ll -o build/codegen/phase1b_control_mem.tricore.o
+	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=asm build/codegen/phase1b_control_mem.notarget.ll -o build/codegen/phase1b_control_mem.rh850.s
+	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj build/codegen/phase1b_control_mem.notarget.ll -o build/codegen/phase1b_control_mem.rh850.o
 	@echo "Codegen tests passed for TriCore and RH850 (IR + Rust -> .s & .o)."
 
 clean:

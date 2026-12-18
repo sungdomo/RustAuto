@@ -55,7 +55,18 @@ TriCoreRegisterInfo::getReservedRegs(const MachineFunction &MF) const {
 bool TriCoreRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
                                               int SPAdj, unsigned FIOperandNum,
                                               RegScavenger *RS) const {
-  llvm_unreachable("Frame index elimination not yet needed in Phase 1a");
+  MachineInstr &MI = *II;
+  MachineFunction &MF = *MI.getParent()->getParent();
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+
+  int FrameIndex = MI.getOperand(FIOperandNum).getIndex();
+  int64_t Offset = MFI.getObjectOffset(FrameIndex) +
+                   static_cast<int64_t>(MFI.getStackSize()) + SPAdj +
+                   MI.getOperand(FIOperandNum + 1).getImm();
+
+  MI.getOperand(FIOperandNum).ChangeToRegister(getFrameRegister(MF), false);
+  MI.getOperand(FIOperandNum + 1).ChangeToImmediate(Offset);
+  return false;
 }
 
 Register TriCoreRegisterInfo::getFrameRegister(const MachineFunction &MF) const {

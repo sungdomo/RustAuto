@@ -7,7 +7,9 @@
 #include "TriCoreInstrInfo.h"
 #include "MCTargetDesc/TriCoreMCTargetDesc.h"
 #include "TriCoreSubtarget.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/Support/ErrorHandling.h"
 
 using namespace llvm;
@@ -18,7 +20,25 @@ using namespace llvm;
 void TriCoreInstrInfo::anchor() {}
 
 TriCoreInstrInfo::TriCoreInstrInfo(const TriCoreSubtarget &ST)
-    : TriCoreGenInstrInfo(ST, RI), RI(ST) {}
+    : TriCoreGenInstrInfo(ST, RI, TriCore::ADJCALLSTACKDOWN,
+                          TriCore::ADJCALLSTACKUP),
+      RI(ST) {}
+
+static bool isUncondBranchOpcode(unsigned Opc) { return Opc == TriCore::J32; }
+
+static bool isCondBranchOpcode(unsigned Opc) {
+  switch (Opc) {
+  case TriCore::JEQ32_rr:
+  case TriCore::JNE32_rr:
+  case TriCore::JLT32_rr:
+  case TriCore::JGE32_rr:
+  case TriCore::JLTU32_rr:
+  case TriCore::JGEU32_rr:
+    return true;
+  default:
+    return false;
+  }
+}
 
 void TriCoreInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
                                    MachineBasicBlock::iterator I,
@@ -36,5 +56,152 @@ void TriCoreInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
         .addReg(SrcReg, getKillRegState(KillSrc));
     return;
   }
+  if (TriCore::AddrRegsRegClass.contains(DestReg) &&
+      TriCore::DataRegsRegClass.contains(SrcReg)) {
+    BuildMI(MBB, I, DL, get(TriCore::MOV_A32_rd), DestReg)
+        .addReg(SrcReg, getKillRegState(KillSrc));
+    return;
+  }
+  if (TriCore::DataRegsRegClass.contains(DestReg) &&
+      TriCore::AddrRegsRegClass.contains(SrcReg)) {
+    BuildMI(MBB, I, DL, get(TriCore::MOV_D32_ra), DestReg)
+        .addReg(SrcReg, getKillRegState(KillSrc));
+    return;
+  }
   llvm_unreachable("Unsupported register copy in TriCoreInstrInfo");
+}
+
+void TriCoreInstrInfo::storeRegToStackSlot(
+    MachineBasicBlock &MBB, MachineBasicBlock::iterator I, Register SrcReg,
+    bool IsKill, int FrameIndex, const TargetRegisterClass *RC, Register VReg,
+    MachineInstr::MIFlag Flags) const {
+  DebugLoc DL = MBB.findDebugLoc(I);
+  MachineFunction &MF = *MBB.getParent();
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+
+  MachineMemOperand *MMO = MF.getMachineMemOperand(
+      MachinePointerInfo::getFixedStack(MF, FrameIndex),
+      MachineMemOperand::MOStore, MFI.getObjectSize(FrameIndex),
+      MFI.getObjectAlign(FrameIndex));
+
+  assert(TriCore::DataRegsRegClass.hasSubClassEq(RC) &&
+         "Only DataRegs stack spills supported in Phase 1b");
+  BuildMI(MBB, I, DL, get(TriCore::ST32_w))
+      .addFrameIndex(FrameIndex)
+      .addImm(0)
+      .addReg(SrcReg, getKillRegState(IsKill))
+      .addMemOperand(MMO);
+}
+
+void TriCoreInstrInfo::loadRegFromStackSlot(
+    MachineBasicBlock &MBB, MachineBasicBlock::iterator I, Register DestReg,
+    int FrameIndex, const TargetRegisterClass *RC, Register VReg,
+    unsigned SubReg, MachineInstr::MIFlag Flags) const {
+  DebugLoc DL = MBB.findDebugLoc(I);
+  MachineFunction &MF = *MBB.getParent();
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+
+  MachineMemOperand *MMO = MF.getMachineMemOperand(
+      MachinePointerInfo::getFixedStack(MF, FrameIndex),
+      MachineMemOperand::MOLoad, MFI.getObjectSize(FrameIndex),
+      MFI.getObjectAlign(FrameIndex));
+
+  assert(TriCore::DataRegsRegClass.hasSubClassEq(RC) &&
+         "Only DataRegs stack reloads supported in Phase 1b");
+  BuildMI(MBB, I, DL, get(TriCore::LD32_w), DestReg)
+      .addFrameIndex(FrameIndex)
+      .addImm(0)
+      .addMemOperand(MMO);
+}
+
+bool TriCoreInstrInfo::analyzeBranch(MachineBasicBlock &MBB,
+                                     MachineBasicBlock *&TBB,
+                                     MachineBasicBlock *&FBB,
+                                     SmallVectorImpl<MachineOperand> &Cond,
+                                     bool AllowModify) const {
+  TBB = FBB = nullptr;
+  MachineBasicBlock::iterator I = MBB.end();
+  while (I != MBB.begin()) {
+    --I;
+    if (I->isDebugInstr())
+      continue;
+    if (!I->isTerminator())
+      break;
+
+    unsigned Opc = I->getOpcode();
+    if (isUncondBranchOpcode(Opc)) {
+      if (!AllowModify && TBB)
+        return true;
+      TBB = I->getOperand(0).getMBB();
+      Cond.clear();
+      FBB = nullptr;
+      continue;
+    }
+    if (isCondBranchOpcode(Opc)) {
+      if (!Cond.empty())
+        return true;
+      FBB = TBB;
+      TBB = I->getOperand(2).getMBB();
+      Cond.push_back(MachineOperand::CreateImm(Opc));
+      Cond.push_back(I->getOperand(0));
+      Cond.push_back(I->getOperand(1));
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+unsigned TriCoreInstrInfo::insertBranch(MachineBasicBlock &MBB,
+                                        MachineBasicBlock *TBB,
+                                        MachineBasicBlock *FBB,
+                                        ArrayRef<MachineOperand> Cond,
+                                        const DebugLoc &DL,
+                                        int *BytesAdded) const {
+  assert(TBB && "insertBranch requires a target basic block");
+  unsigned Count = 0;
+  int Bytes = 0;
+
+  if (Cond.empty()) {
+    BuildMI(&MBB, DL, get(TriCore::J32)).addMBB(TBB);
+    Count = 1;
+    Bytes = 4;
+  } else {
+    unsigned Opc = static_cast<unsigned>(Cond[0].getImm());
+    BuildMI(&MBB, DL, get(Opc))
+        .addReg(Cond[1].getReg())
+        .addReg(Cond[2].getReg())
+        .addMBB(TBB);
+    Count = 1;
+    Bytes = 4;
+    if (FBB) {
+      BuildMI(&MBB, DL, get(TriCore::J32)).addMBB(FBB);
+      Count = 2;
+      Bytes = 8;
+    }
+  }
+  if (BytesAdded)
+    *BytesAdded = Bytes;
+  return Count;
+}
+
+unsigned TriCoreInstrInfo::removeBranch(MachineBasicBlock &MBB,
+                                        int *BytesRemoved) const {
+  unsigned Removed = 0;
+  int Bytes = 0;
+  MachineBasicBlock::iterator I = MBB.end();
+  while (I != MBB.begin()) {
+    --I;
+    if (I->isDebugInstr())
+      continue;
+    unsigned Opc = I->getOpcode();
+    if (!isUncondBranchOpcode(Opc) && !isCondBranchOpcode(Opc))
+      break;
+    Bytes += 4;
+    I = MBB.erase(I);
+    ++Removed;
+  }
+  if (BytesRemoved)
+    *BytesRemoved = Bytes;
+  return Removed;
 }

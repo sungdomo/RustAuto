@@ -4,6 +4,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "MCTargetDesc/RH850FixupKinds.h"
 #include "MCTargetDesc/RH850MCTargetDesc.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/MC/MCAsmBackend.h"
@@ -26,10 +27,38 @@ public:
       : MCAsmBackend(llvm::endianness::little), OSABI(OSABI) {}
   ~RH850AsmBackend() override = default;
 
+  MCFixupKindInfo getFixupKindInfo(MCFixupKind Kind) const override {
+    const static MCFixupKindInfo Infos[RH850::NumTargetFixupKinds] = {
+        {"fixup_rh850_pcrel9", 7, 9, 0},
+        {"fixup_rh850_pcrel22", 0, 22, 0},
+    };
+    if (Kind < FirstTargetFixupKind)
+      return MCAsmBackend::getFixupKindInfo(Kind);
+    return Infos[Kind - FirstTargetFixupKind];
+  }
+
   void applyFixup(const MCFragment &F, const MCFixup &Fixup,
                   const MCValue &Target, uint8_t *Data, uint64_t Value,
                   bool IsResolved) override {
     maybeAddReloc(F, Fixup, Target, Value, IsResolved);
+    if (!IsResolved)
+      return;
+
+    unsigned Kind = Fixup.getKind();
+    if (Kind == RH850::fixup_rh850_pcrel9) {
+      int32_t Disp9 = static_cast<int32_t>(Value) >> 1;
+      Data[0] = (Data[0] & 0x7F) | static_cast<uint8_t>((Disp9 & 0x1) << 7);
+      Data[1] = static_cast<uint8_t>((Disp9 >> 1) & 0xFF);
+      return;
+    }
+    if (Kind == RH850::fixup_rh850_pcrel22) {
+      int32_t Disp22 = static_cast<int32_t>(Value) >> 1;
+      Data[0] = (Data[0] & 0xC0) | static_cast<uint8_t>((Disp22 >> 16) & 0x3F);
+      Data[2] = static_cast<uint8_t>(Disp22 & 0xFF);
+      Data[3] = static_cast<uint8_t>((Disp22 >> 8) & 0xFF);
+      return;
+    }
+
     if (!Value)
       return;
     MCFixupKindInfo Info = getFixupKindInfo(Fixup.getKind());

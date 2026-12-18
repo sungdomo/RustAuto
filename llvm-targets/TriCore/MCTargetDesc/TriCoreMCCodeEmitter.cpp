@@ -4,6 +4,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "MCTargetDesc/TriCoreFixupKinds.h"
 #include "MCTargetDesc/TriCoreMCTargetDesc.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/MC/MCCodeEmitter.h"
@@ -31,6 +32,14 @@ class TriCoreMCCodeEmitter : public MCCodeEmitter {
   unsigned getMachineOpValue(const MCInst &MI, const MCOperand &MO,
                              SmallVectorImpl<MCFixup> &Fixups,
                              const MCSubtargetInfo &STI) const;
+
+  unsigned getBranch15TargetOpValue(const MCInst &MI, unsigned OpNo,
+                                    SmallVectorImpl<MCFixup> &Fixups,
+                                    const MCSubtargetInfo &STI) const;
+
+  unsigned getBranch24TargetOpValue(const MCInst &MI, unsigned OpNo,
+                                    SmallVectorImpl<MCFixup> &Fixups,
+                                    const MCSubtargetInfo &STI) const;
 
 public:
   TriCoreMCCodeEmitter(MCContext &Ctx, const MCInstrInfo &MCII)
@@ -72,6 +81,32 @@ unsigned TriCoreMCCodeEmitter::getMachineOpValue(
     return 0;
   }
   llvm_unreachable("Unhandled MCOperand in TriCoreMCCodeEmitter");
+}
+
+unsigned TriCoreMCCodeEmitter::getBranch15TargetOpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  const MCOperand &MO = MI.getOperand(OpNo);
+  if (MO.isImm())
+    return static_cast<unsigned>(MO.getImm());
+  assert(MO.isExpr() && "Expected expr for TriCore branch15 target");
+  Fixups.push_back(MCFixup::create(
+      0, MO.getExpr(), static_cast<MCFixupKind>(TriCore::fixup_tricore_pcrel15),
+      /*PCRel=*/true));
+  return 0;
+}
+
+unsigned TriCoreMCCodeEmitter::getBranch24TargetOpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  const MCOperand &MO = MI.getOperand(OpNo);
+  if (MO.isImm())
+    return static_cast<unsigned>(MO.getImm());
+  assert(MO.isExpr() && "Expected expr for TriCore branch24 target");
+  Fixups.push_back(MCFixup::create(
+      0, MO.getExpr(), static_cast<MCFixupKind>(TriCore::fixup_tricore_pcrel24),
+      /*PCRel=*/true));
+  return 0;
 }
 
 MCCodeEmitter *createTriCoreMCCodeEmitter(const MCInstrInfo &MCII,

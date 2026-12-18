@@ -7,7 +7,9 @@
 #include "RH850InstrInfo.h"
 #include "MCTargetDesc/RH850MCTargetDesc.h"
 #include "RH850Subtarget.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/Support/ErrorHandling.h"
 
 using namespace llvm;
@@ -18,7 +20,25 @@ using namespace llvm;
 void RH850InstrInfo::anchor() {}
 
 RH850InstrInfo::RH850InstrInfo(const RH850Subtarget &ST)
-    : RH850GenInstrInfo(ST, RI), RI(ST) {}
+    : RH850GenInstrInfo(ST, RI, RH850::ADJCALLSTACKDOWN,
+                        RH850::ADJCALLSTACKUP),
+      RI(ST) {}
+
+static bool isUncondBranchOpcode(unsigned Opc) { return Opc == RH850::JR32; }
+
+static bool isCondBranchOpcode(unsigned Opc) {
+  switch (Opc) {
+  case RH850::BEQ16:
+  case RH850::BNE16:
+  case RH850::BLT16:
+  case RH850::BGE16:
+  case RH850::BLTU16:
+  case RH850::BGEU16:
+    return true;
+  default:
+    return false;
+  }
+}
 
 void RH850InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
                                  MachineBasicBlock::iterator I,
@@ -32,4 +52,130 @@ void RH850InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
     return;
   }
   llvm_unreachable("Unsupported register copy in RH850InstrInfo");
+}
+
+void RH850InstrInfo::storeRegToStackSlot(
+    MachineBasicBlock &MBB, MachineBasicBlock::iterator I, Register SrcReg,
+    bool IsKill, int FrameIndex, const TargetRegisterClass *RC, Register VReg,
+    MachineInstr::MIFlag Flags) const {
+  DebugLoc DL = MBB.findDebugLoc(I);
+  MachineFunction &MF = *MBB.getParent();
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+
+  MachineMemOperand *MMO = MF.getMachineMemOperand(
+      MachinePointerInfo::getFixedStack(MF, FrameIndex),
+      MachineMemOperand::MOStore, MFI.getObjectSize(FrameIndex),
+      MFI.getObjectAlign(FrameIndex));
+
+  BuildMI(MBB, I, DL, get(RH850::ST32_w))
+      .addReg(SrcReg, getKillRegState(IsKill))
+      .addFrameIndex(FrameIndex)
+      .addImm(0)
+      .addMemOperand(MMO);
+}
+
+void RH850InstrInfo::loadRegFromStackSlot(
+    MachineBasicBlock &MBB, MachineBasicBlock::iterator I, Register DestReg,
+    int FrameIndex, const TargetRegisterClass *RC, Register VReg,
+    unsigned SubReg, MachineInstr::MIFlag Flags) const {
+  DebugLoc DL = MBB.findDebugLoc(I);
+  MachineFunction &MF = *MBB.getParent();
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+
+  MachineMemOperand *MMO = MF.getMachineMemOperand(
+      MachinePointerInfo::getFixedStack(MF, FrameIndex),
+      MachineMemOperand::MOLoad, MFI.getObjectSize(FrameIndex),
+      MFI.getObjectAlign(FrameIndex));
+
+  BuildMI(MBB, I, DL, get(RH850::LD32_w), DestReg)
+      .addFrameIndex(FrameIndex)
+      .addImm(0)
+      .addMemOperand(MMO);
+}
+
+bool RH850InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
+                                   MachineBasicBlock *&TBB,
+                                   MachineBasicBlock *&FBB,
+                                   SmallVectorImpl<MachineOperand> &Cond,
+                                   bool AllowModify) const {
+  TBB = FBB = nullptr;
+  MachineBasicBlock::iterator I = MBB.end();
+  while (I != MBB.begin()) {
+    --I;
+    if (I->isDebugInstr())
+      continue;
+    if (!I->isTerminator())
+      break;
+
+    unsigned Opc = I->getOpcode();
+    if (isUncondBranchOpcode(Opc)) {
+      if (!AllowModify && TBB)
+        return true;
+      TBB = I->getOperand(0).getMBB();
+      Cond.clear();
+      FBB = nullptr;
+      continue;
+    }
+    if (isCondBranchOpcode(Opc)) {
+      if (!Cond.empty())
+        return true;
+      FBB = TBB;
+      TBB = I->getOperand(0).getMBB();
+      Cond.push_back(MachineOperand::CreateImm(Opc));
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+unsigned RH850InstrInfo::insertBranch(MachineBasicBlock &MBB,
+                                      MachineBasicBlock *TBB,
+                                      MachineBasicBlock *FBB,
+                                      ArrayRef<MachineOperand> Cond,
+                                      const DebugLoc &DL,
+                                      int *BytesAdded) const {
+  assert(TBB && "insertBranch requires a target basic block");
+  unsigned Count = 0;
+  int Bytes = 0;
+
+  if (Cond.empty()) {
+    BuildMI(&MBB, DL, get(RH850::JR32)).addMBB(TBB);
+    Count = 1;
+    Bytes = 4;
+  } else {
+    unsigned Opc = static_cast<unsigned>(Cond[0].getImm());
+    BuildMI(&MBB, DL, get(Opc)).addMBB(TBB);
+    Count = 1;
+    Bytes = 2;
+    if (FBB) {
+      BuildMI(&MBB, DL, get(RH850::JR32)).addMBB(FBB);
+      Count = 2;
+      Bytes = 6;
+    }
+  }
+  if (BytesAdded)
+    *BytesAdded = Bytes;
+  return Count;
+}
+
+unsigned RH850InstrInfo::removeBranch(MachineBasicBlock &MBB,
+                                      int *BytesRemoved) const {
+  unsigned Removed = 0;
+  int Bytes = 0;
+  MachineBasicBlock::iterator I = MBB.end();
+  while (I != MBB.begin()) {
+    --I;
+    if (I->isDebugInstr())
+      continue;
+    unsigned Opc = I->getOpcode();
+    if (!isUncondBranchOpcode(Opc) && !isCondBranchOpcode(Opc))
+      break;
+    Bytes += isUncondBranchOpcode(Opc) ? 4 : 2;
+    I = MBB.erase(I);
+    ++Removed;
+  }
+  if (BytesRemoved)
+    *BytesRemoved = Bytes;
+  return Removed;
 }

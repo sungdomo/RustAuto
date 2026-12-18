@@ -4,6 +4,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "MCTargetDesc/TriCoreFixupKinds.h"
 #include "MCTargetDesc/TriCoreMCTargetDesc.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/MC/MCELFObjectWriter.h"
@@ -26,7 +27,7 @@ public:
 protected:
   unsigned getRelocType(const MCFixup &Fixup, const MCValue &,
                         bool IsPCRel) const override {
-    switch (Fixup.getKind()) {
+    switch (static_cast<unsigned>(Fixup.getKind())) {
     case FK_NONE:
       return 0; // R_TRICORE_NONE
     case FK_Data_1:
@@ -35,6 +36,10 @@ protected:
       return 2; // R_TRICORE_16
     case FK_Data_4:
       return IsPCRel ? 4 : 3; // R_TRICORE_32 / PC32
+    case TriCore::fixup_tricore_pcrel15:
+      return 5; // R_TRICORE_15REL
+    case TriCore::fixup_tricore_pcrel24:
+      return 6; // R_TRICORE_24REL
     default:
       llvm_unreachable("Unsupported TriCore ELF fixup kind");
     }

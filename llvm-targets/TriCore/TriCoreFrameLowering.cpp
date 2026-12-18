@@ -5,9 +5,11 @@
 //===----------------------------------------------------------------------===//
 
 #include "TriCoreFrameLowering.h"
+#include "MCTargetDesc/TriCoreMCTargetDesc.h"
 #include "TriCoreSubtarget.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineInstrBuilder.h"
 
 using namespace llvm;
 
@@ -17,12 +19,39 @@ bool TriCoreFrameLowering::hasFPImpl(const MachineFunction &MF) const {
 
 void TriCoreFrameLowering::emitPrologue(MachineFunction &MF,
                                         MachineBasicBlock &MBB) const {
-  // Upper-context registers (a10..a15, d8..d15) are saved automatically into
-  // hardware CSA by `call`. Stack allocation for non-leaf frames is Phase 1b.
-  (void)ST;
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  uint64_t StackSize = MFI.getStackSize();
+  if (StackSize == 0)
+    return;
+
+  const TriCoreInstrInfo *TII = ST.getInstrInfo();
+  MachineBasicBlock::iterator MBBI = MBB.begin();
+  DebugLoc DL = (MBBI != MBB.end()) ? MBBI->getDebugLoc() : DebugLoc();
+
+  BuildMI(MBB, MBBI, DL, TII->get(TriCore::LEA32), TriCore::A10)
+      .addReg(TriCore::A10)
+      .addImm(-static_cast<int64_t>(StackSize));
 }
 
 void TriCoreFrameLowering::emitEpilogue(MachineFunction &MF,
                                         MachineBasicBlock &MBB) const {
-  // Hardware `ret` restores upper context from CSA automatically.
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  uint64_t StackSize = MFI.getStackSize();
+  if (StackSize == 0)
+    return;
+
+  const TriCoreInstrInfo *TII = ST.getInstrInfo();
+  MachineBasicBlock::iterator MBBI = MBB.getFirstTerminator();
+  DebugLoc DL = (MBBI != MBB.end()) ? MBBI->getDebugLoc() : DebugLoc();
+
+  BuildMI(MBB, MBBI, DL, TII->get(TriCore::LEA32), TriCore::A10)
+      .addReg(TriCore::A10)
+      .addImm(static_cast<int64_t>(StackSize));
+}
+
+MachineBasicBlock::iterator
+TriCoreFrameLowering::eliminateCallFramePseudoInstr(
+    MachineFunction &MF, MachineBasicBlock &MBB,
+    MachineBasicBlock::iterator I) const {
+  return MBB.erase(I);
 }

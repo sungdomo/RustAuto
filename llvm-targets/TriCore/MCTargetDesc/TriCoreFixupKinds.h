@@ -1,0 +1,24 @@
+//===-- TriCoreFixupKinds.h - TriCore Specific Fixup Entries ----*- C++ -*-===//
+//
+// Part of the RustAuto Project.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef LLVM_LIB_TARGET_TRICORE_MCTARGETDESC_TRICOREFIXUPKINDS_H
+#define LLVM_LIB_TARGET_TRICORE_MCTARGETDESC_TRICOREFIXUPKINDS_H
+
+#include "llvm/MC/MCFixup.h"
+
+namespace llvm::TriCore {
+
+enum Fixups {
+  fixup_tricore_pcrel15 = FirstTargetFixupKind,
+  fixup_tricore_pcrel24,
+
+  LastTargetFixupKind,
+  NumTargetFixupKinds = LastTargetFixupKind - FirstTargetFixupKind
+};
+
+} // end namespace llvm::TriCore
+
+#endif

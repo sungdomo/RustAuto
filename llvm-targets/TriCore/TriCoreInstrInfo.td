@@ -11,25 +11,75 @@ defm : RemapAllTargetPseudoPointerOperands<AddrRegs>;
 def TriCoreRetGlue : SDNode<"TriCoreISD::RET_GLUE", SDTNone,
                             [SDNPHasChain, SDNPOptInGlue, SDNPVariadic]>;
 
+def SDT_TriCoreCall : SDTypeProfile<0, -1, [SDTCisVT<0, i32>]>;
+def TriCoreCall : SDNode<"TriCoreISD::CALL", SDT_TriCoreCall,
+                         [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue,
+                          SDNPVariadic]>;
+
+def SDT_TriCoreCallSeqStart : SDCallSeqStart<[SDTCisVT<0, i32>,
+                                              SDTCisVT<1, i32>]>;
+def SDT_TriCoreCallSeqEnd   : SDCallSeqEnd<[SDTCisVT<0, i32>,
+                                            SDTCisVT<1, i32>]>;
+def callseq_start : SDNode<"ISD::CALLSEQ_START", SDT_TriCoreCallSeqStart,
+                           [SDNPHasChain, SDNPOutGlue]>;
+def callseq_end   : SDNode<"ISD::CALLSEQ_END", SDT_TriCoreCallSeqEnd,
+                           [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
+
 def simm4  : Operand<i32>;
 def simm16 : Operand<i32>;
 def simm10 : Operand<i32>;
-def brtarget24 : Operand<OtherVT>;
+
+def brtarget15 : Operand<OtherVT> {
+  let EncoderMethod = "getBranch15TargetOpValue";
+}
+def brtarget24 : Operand<OtherVT> {
+  let EncoderMethod = "getBranch24TargetOpValue";
+}
+def calltarget24 : Operand<i32> {
+  let EncoderMethod = "getBranch24TargetOpValue";
+}
 
 def simm4_imm  : ImmLeaf<i32, [{ return isInt<4>(Imm); }]>;
+def simm10_imm : ImmLeaf<i32, [{ return isInt<10>(Imm); }]>;
 def simm16_imm : ImmLeaf<i32, [{ return isInt<16>(Imm); }]>;
+
+def HI16 : SDNodeXForm<imm, [{
+  uint32_t Val = static_cast<uint32_t>(N->getZExtValue());
+  return CurDAG->getTargetConstant(((Val + 0x8000) >> 16) & 0xFFFF,
+                                   SDLoc(N), MVT::i32);
+}]>;
+
+def LO16 : SDNodeXForm<imm, [{
+  int32_t Low = static_cast<int16_t>(N->getZExtValue() & 0xFFFF);
+  return CurDAG->getTargetConstant(Low, SDLoc(N), MVT::i32);
+}]>;
+
+//===----------------------------------------------------------------------===//
+// Pseudo Instructions
+//===----------------------------------------------------------------------===//
+
+let Defs = [A10], Uses = [A10], isPseudo = 1 in {
+def ADJCALLSTACKDOWN : InstTC16<(outs), (ins simm16:$amt1, simm16:$amt2),
+                                "# ADJCALLSTACKDOWN $amt1, $amt2",
+                                [(callseq_start timm:$amt1, timm:$amt2)]> {
+  let Inst{15-0} = 0;
+}
+def ADJCALLSTACKUP : InstTC16<(outs), (ins simm16:$amt1, simm16:$amt2),
+                              "# ADJCALLSTACKUP $amt1, $amt2",
+                              [(callseq_end timm:$amt1, timm:$amt2)]> {
+  let Inst{15-0} = 0;
+}
+}
 
 //===----------------------------------------------------------------------===//
 // 16-bit Core Instructions
 //===----------------------------------------------------------------------===//
 
-// 16-bit NOP (SYS format: op1 = 0x00, op2 = 0x00)
 def NOP16 : InstTC16<(outs), (ins), "nop", []> {
   let Inst{15-0} = 0x0000;
   let hasSideEffects = 0;
 }
 
-// 16-bit RET (SYS format: op1 = 0x00, op2 = 0x90 -> LE 0x9000)
 def RET16 : InstTC16<(outs), (ins), "ret", [(TriCoreRetGlue)]> {
   let Inst{15-0} = 0x9000;
   let isReturn = 1;
@@ -37,7 +87,6 @@ def RET16 : InstTC16<(outs), (ins), "ret", [(TriCoreRetGlue)]> {
   let isBarrier = 1;
 }
 
-// 16-bit MOV d[a], const4 (SRC format: op1 = 0x82)
 // Verified live on qemu-system-tricore tc37x: mov d2, #5 -> LE bytes 82 52.
 def MOV16_ri : InstTC16<(outs DataRegs:$rd), (ins simm4:$imm4),
                         "mov $rd, $imm4",
@@ -51,7 +100,6 @@ def MOV16_ri : InstTC16<(outs DataRegs:$rd), (ins simm4:$imm4),
   let isReMaterializable = 1;
 }
 
-// 16-bit MOV d[a], d[b] (SRR format: op1 = 0x02)
 def MOV16_rr : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs),
                         "mov $rd, $rs", []> {
   bits<4> rd;
@@ -62,7 +110,6 @@ def MOV16_rr : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs),
   let isAsCheapAsAMove = 1;
 }
 
-// 16-bit MOV.AA a[a], a[b] (SRR format: op1 = 0x40)
 def MOV_AA16 : InstTC16<(outs AddrRegs:$rd), (ins AddrRegs:$rs),
                         "mov.aa $rd, $rs", []> {
   bits<4> rd;
@@ -74,10 +121,9 @@ def MOV_AA16 : InstTC16<(outs AddrRegs:$rd), (ins AddrRegs:$rs),
 }
 
 //===----------------------------------------------------------------------===//
-// 32-bit Core Arithmetic, Memory, Barriers & Calls
+// 32-bit Constants, Cross-Class Moves & Stack Address Generation
 //===----------------------------------------------------------------------===//
 
-// 32-bit MOV d[c], const16 (RLC format: op1 = 0x3B)
 let AddedComplexity = -1 in
 def MOV32_ri : InstTC32<(outs DataRegs:$rd), (ins simm16:$imm16),
                         "mov $rd, $imm16",
@@ -92,18 +138,81 @@ def MOV32_ri : InstTC32<(outs DataRegs:$rd), (ins simm16:$imm16),
   let isReMaterializable = 1;
 }
 
-// TODO(ISA-ref): Lock exact TC1.6.2/TC1.8 Volume 2 op2 bitfields in Phase 1.
+def MOVH32_ri : InstTC32<(outs DataRegs:$rd), (ins simm16:$imm16),
+                         "movh $rd, $imm16", []> {
+  bits<4>  rd;
+  bits<16> imm16;
+  let Inst{7-0}   = 0x7B;
+  let Inst{11-8}  = 0x0;
+  let Inst{27-12} = imm16;
+  let Inst{31-28} = rd;
+}
+
+def ADDI32_ri : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, simm16:$imm16),
+                         "addi $rd, $rs1, $imm16",
+                         [(set DataRegs:$rd, (add DataRegs:$rs1, simm16_imm:$imm16))]> {
+  bits<4>  rd;
+  bits<4>  rs1;
+  bits<16> imm16;
+  let Inst{7-0}   = 0x1B;
+  let Inst{11-8}  = rs1;
+  let Inst{27-12} = imm16;
+  let Inst{31-28} = rd;
+}
+
+let AddedComplexity = -2 in
+def : Pat<(i32 imm:$val),
+          (ADDI32_ri (MOVH32_ri (HI16 imm:$val)), (LO16 imm:$val))>;
+
+def MOV_A32_rd : InstTC32<(outs AddrRegs:$rd), (ins DataRegs:$rs),
+                          "mov.a $rd, $rs", []> {
+  bits<4> rd;
+  bits<4> rs;
+  let Inst{7-0}   = 0x4B;
+  let Inst{11-8}  = rs;
+  let Inst{19-12} = 0x00;
+  let Inst{27-20} = 0x63;
+  let Inst{31-28} = rd;
+}
+
+def MOV_D32_ra : InstTC32<(outs DataRegs:$rd), (ins AddrRegs:$rs),
+                          "mov.d $rd, $rs", []> {
+  bits<4> rd;
+  bits<4> rs;
+  let Inst{7-0}   = 0x4B;
+  let Inst{11-8}  = rs;
+  let Inst{19-12} = 0x00;
+  let Inst{27-20} = 0x4C;
+  let Inst{31-28} = rd;
+}
+
+def LEA32 : InstTC32<(outs AddrRegs:$rd), (ins AddrRegs:$rs1, simm10:$off),
+                     "lea $rd, [$rs1]$off", []> {
+  bits<4>  rd;
+  bits<4>  rs1;
+  bits<10> off;
+  let Inst{7-0}   = 0x49;
+  let Inst{11-8}  = rs1;
+  let Inst{21-12} = off;
+  let Inst{27-22} = 0x28;
+  let Inst{31-28} = rd;
+}
+
+//===----------------------------------------------------------------------===//
+// 32-bit ALU, Multiply, Shifts & Comparisons
+//===----------------------------------------------------------------------===//
+
 def ADD32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
                         "add $rd, $rs1, $rs2",
                         [(set DataRegs:$rd, (add DataRegs:$rs1, DataRegs:$rs2))]> {
   bits<4> rd;
   bits<4> rs1;
   bits<4> rs2;
-  let Inst{7-0}   = 0x0B; // RR primary opcode
+  let Inst{7-0}   = 0x0B;
   let Inst{11-8}  = rs1;
   let Inst{15-12} = rs2;
   let Inst{19-16} = 0x0;
-  let Inst{27-20} = 0x00; // ADD op2
+  let Inst{27-20} = 0x00;
   let Inst{31-28} = rd;
 }
 
@@ -117,7 +226,33 @@ def SUB32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
   let Inst{11-8}  = rs1;
   let Inst{15-12} = rs2;
   let Inst{19-16} = 0x0;
-  let Inst{27-20} = 0x08; // SUB op2
+  let Inst{27-20} = 0x08;
+  let Inst{31-28} = rd;
+}
+
+def NEG32_r : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1),
+                       "rsub $rd, $rs1, 0",
+                       [(set DataRegs:$rd, (sub 0, DataRegs:$rs1))]> {
+  bits<4> rd;
+  bits<4> rs1;
+  let Inst{7-0}   = 0x8B;
+  let Inst{11-8}  = rs1;
+  let Inst{20-12} = 0;
+  let Inst{27-21} = 0x08;
+  let Inst{31-28} = rd;
+}
+
+def MUL32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
+                        "mul $rd, $rs1, $rs2",
+                        [(set DataRegs:$rd, (mul DataRegs:$rs1, DataRegs:$rs2))]> {
+  bits<4> rd;
+  bits<4> rs1;
+  bits<4> rs2;
+  let Inst{7-0}   = 0x73;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = rs2;
+  let Inst{19-16} = 0x0;
+  let Inst{27-20} = 0x0A;
   let Inst{31-28} = rd;
 }
 
@@ -127,7 +262,7 @@ def AND32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
   bits<4> rd;
   bits<4> rs1;
   bits<4> rs2;
-  let Inst{7-0}   = 0x0F; // RR logical primary opcode
+  let Inst{7-0}   = 0x0F;
   let Inst{11-8}  = rs1;
   let Inst{15-12} = rs2;
   let Inst{19-16} = 0x0;
@@ -163,12 +298,108 @@ def XOR32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
   let Inst{31-28} = rd;
 }
 
+def SH32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
+                       "sh $rd, $rs1, $rs2",
+                       [(set DataRegs:$rd, (shl DataRegs:$rs1, DataRegs:$rs2))]> {
+  bits<4> rd;
+  bits<4> rs1;
+  bits<4> rs2;
+  let Inst{7-0}   = 0x0F;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = rs2;
+  let Inst{19-16} = 0x0;
+  let Inst{27-20} = 0x00;
+  let Inst{31-28} = rd;
+}
+
+def SHA32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
+                        "sha $rd, $rs1, $rs2", []> {
+  bits<4> rd;
+  bits<4> rs1;
+  bits<4> rs2;
+  let Inst{7-0}   = 0x0F;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = rs2;
+  let Inst{19-16} = 0x0;
+  let Inst{27-20} = 0x01;
+  let Inst{31-28} = rd;
+}
+
+def : Pat<(srl DataRegs:$rs1, DataRegs:$rs2),
+          (SH32_rr DataRegs:$rs1, (NEG32_r DataRegs:$rs2))>;
+def : Pat<(sra DataRegs:$rs1, DataRegs:$rs2),
+          (SHA32_rr DataRegs:$rs1, (NEG32_r DataRegs:$rs2))>;
+
+def EQ32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
+                       "eq $rd, $rs1, $rs2",
+                       [(set (i32 DataRegs:$rd),
+                             (seteq (i32 DataRegs:$rs1), (i32 DataRegs:$rs2)))]> {
+  bits<4> rd;
+  bits<4> rs1;
+  bits<4> rs2;
+  let Inst{7-0}   = 0x0B;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = rs2;
+  let Inst{19-16} = 0x0;
+  let Inst{27-20} = 0x10;
+  let Inst{31-28} = rd;
+}
+
+def NE32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
+                       "ne $rd, $rs1, $rs2",
+                       [(set (i32 DataRegs:$rd),
+                             (setne (i32 DataRegs:$rs1), (i32 DataRegs:$rs2)))]> {
+  bits<4> rd;
+  bits<4> rs1;
+  bits<4> rs2;
+  let Inst{7-0}   = 0x0B;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = rs2;
+  let Inst{19-16} = 0x0;
+  let Inst{27-20} = 0x11;
+  let Inst{31-28} = rd;
+}
+
+def LT32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
+                       "lt $rd, $rs1, $rs2",
+                       [(set (i32 DataRegs:$rd),
+                             (setlt (i32 DataRegs:$rs1), (i32 DataRegs:$rs2)))]> {
+  bits<4> rd;
+  bits<4> rs1;
+  bits<4> rs2;
+  let Inst{7-0}   = 0x0B;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = rs2;
+  let Inst{19-16} = 0x0;
+  let Inst{27-20} = 0x12;
+  let Inst{31-28} = rd;
+}
+
+def LTU32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
+                        "lt.u $rd, $rs1, $rs2",
+                        [(set (i32 DataRegs:$rd),
+                              (setult (i32 DataRegs:$rs1), (i32 DataRegs:$rs2)))]> {
+  bits<4> rd;
+  bits<4> rs1;
+  bits<4> rs2;
+  let Inst{7-0}   = 0x0B;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = rs2;
+  let Inst{19-16} = 0x0;
+  let Inst{27-20} = 0x13;
+  let Inst{31-28} = rd;
+}
+
+//===----------------------------------------------------------------------===//
+// Loads, Stores, Barriers, Branches & Calls
+//===----------------------------------------------------------------------===//
+
 def LD32_w : InstTC32<(outs DataRegs:$rd), (ins AddrRegs:$rs1, simm10:$off),
                       "ld.w $rd, [$rs1]$off", []> {
   bits<4>  rd;
   bits<4>  rs1;
   bits<10> off;
-  let Inst{7-0}   = 0x19; // TODO(ISA-ref): BO ld.w opcode
+  let Inst{7-0}   = 0x19;
   let Inst{11-8}  = rs1;
   let Inst{21-12} = off;
   let Inst{27-22} = 0x00;
@@ -181,7 +412,7 @@ def ST32_w : InstTC32<(outs), (ins AddrRegs:$rs1, simm10:$off, DataRegs:$rs2),
   bits<4>  rs1;
   bits<10> off;
   bits<4>  rs2;
-  let Inst{7-0}   = 0x59; // TODO(ISA-ref): BO st.w opcode
+  let Inst{7-0}   = 0x59;
   let Inst{11-8}  = rs1;
   let Inst{21-12} = off;
   let Inst{27-22} = 0x00;
@@ -189,21 +420,67 @@ def ST32_w : InstTC32<(outs), (ins AddrRegs:$rs1, simm10:$off, DataRegs:$rs2),
   let mayStore = 1;
 }
 
+def : Pat<(i32 (load DataRegs:$ptr)),
+          (LD32_w (MOV_A32_rd DataRegs:$ptr), 0)>;
+def : Pat<(i32 (load (add DataRegs:$ptr, simm10_imm:$off))),
+          (LD32_w (MOV_A32_rd DataRegs:$ptr), simm10_imm:$off)>;
+
+def : Pat<(store (i32 DataRegs:$val), DataRegs:$ptr),
+          (ST32_w (MOV_A32_rd DataRegs:$ptr), 0, DataRegs:$val)>;
+def : Pat<(store (i32 DataRegs:$val), (add DataRegs:$ptr, simm10_imm:$off)),
+          (ST32_w (MOV_A32_rd DataRegs:$ptr), simm10_imm:$off, DataRegs:$val)>;
+
 def DSYNC : InstTC32<(outs), (ins), "dsync", []> {
-  let Inst{7-0}  = 0x0D; // TODO(ISA-ref): SYS dsync encoding
+  let Inst{7-0}  = 0x0D;
   let Inst{31-8} = 0x000012;
   let hasSideEffects = 1;
 }
 
 def ISYNC : InstTC32<(outs), (ins), "isync", []> {
-  let Inst{7-0}  = 0x0D; // TODO(ISA-ref): SYS isync encoding
+  let Inst{7-0}  = 0x0D;
   let Inst{31-8} = 0x000013;
   let hasSideEffects = 1;
 }
 
-def CALL32 : InstTC32<(outs), (ins brtarget24:$disp), "call $disp", []> {
+def J32 : InstTC32<(outs), (ins brtarget24:$disp), "j $disp", [(br bb:$disp)]> {
   bits<24> disp;
-  let Inst{7-0}  = 0x6D; // B-format call
-  let Inst{31-8} = disp;
+  let Inst{7-0}   = 0x1D;
+  let Inst{15-8}  = disp{23-16};
+  let Inst{31-16} = disp{15-0};
+  let isBranch = 1;
+  let isTerminator = 1;
+  let isBarrier = 1;
+}
+
+class InstTC_BRR<bits<8> op1, bit op2, string mnemonic>
+    : InstTC32<(outs), (ins DataRegs:$rs1, DataRegs:$rs2, brtarget15:$disp),
+               !strconcat(mnemonic, " $rs1, $rs2, $disp"), []> {
+  bits<4>  rs1;
+  bits<4>  rs2;
+  bits<15> disp;
+  let Inst{7-0}   = op1;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = rs2;
+  let Inst{30-16} = disp;
+  let Inst{31}    = op2;
+  let isBranch = 1;
+  let isTerminator = 1;
+}
+
+def JEQ32_rr  : InstTC_BRR<0x5F, 0, "jeq">;
+def JNE32_rr  : InstTC_BRR<0x5F, 1, "jne">;
+def JLT32_rr  : InstTC_BRR<0x3F, 0, "jlt">;
+def JGE32_rr  : InstTC_BRR<0x3F, 1, "jge">;
+def JLTU32_rr : InstTC_BRR<0x7F, 0, "jlt.u">;
+def JGEU32_rr : InstTC_BRR<0x7F, 1, "jge.u">;
+
+def CALL32 : InstTC32<(outs), (ins calltarget24:$disp), "call $disp", []> {
+  bits<24> disp;
+  let Inst{7-0}   = 0x6D;
+  let Inst{15-8}  = disp{23-16};
+  let Inst{31-16} = disp{15-0};
   let isCall = 1;
 }
+
+def : Pat<(TriCoreCall tglobaladdr:$disp), (CALL32 tglobaladdr:$disp)>;
+def : Pat<(TriCoreCall texternalsym:$disp), (CALL32 texternalsym:$disp)>;

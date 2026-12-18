@@ -4,6 +4,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "MCTargetDesc/RH850FixupKinds.h"
 #include "MCTargetDesc/RH850MCTargetDesc.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/MC/MCELFObjectWriter.h"
@@ -26,7 +27,7 @@ public:
 protected:
   unsigned getRelocType(const MCFixup &Fixup, const MCValue &,
                         bool IsPCRel) const override {
-    switch (Fixup.getKind()) {
+    switch (static_cast<unsigned>(Fixup.getKind())) {
     case FK_NONE:
       return 0; // R_V800_NONE
     case FK_Data_1:
@@ -35,6 +36,10 @@ protected:
       return 2;
     case FK_Data_4:
       return IsPCRel ? 4 : 3;
+    case RH850::fixup_rh850_pcrel9:
+      return 5; // R_RH850_9REL
+    case RH850::fixup_rh850_pcrel22:
+      return 6; // R_RH850_22REL
     default:
       llvm_unreachable("Unsupported RH850 ELF fixup kind");
     }

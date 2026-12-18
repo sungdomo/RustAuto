@@ -9,6 +9,7 @@
 #include "TriCoreSubtarget.h"
 #include "TriCoreTargetMachine.h"
 #include "llvm/CodeGen/SelectionDAGISel.h"
+#include "llvm/Support/ErrorHandling.h"
 
 using namespace llvm;
 
@@ -28,6 +29,57 @@ public:
       N->setNodeId(-1);
       return;
     }
+
+    SDLoc dl(N);
+    switch (N->getOpcode()) {
+    case ISD::FrameIndex: {
+      int FI = cast<FrameIndexSDNode>(N)->getIndex();
+      SDValue TFI = CurDAG->getTargetFrameIndex(FI, MVT::i32);
+      SDValue Zero = CurDAG->getTargetConstant(0, dl, MVT::i32);
+      SDNode *Lea =
+          CurDAG->getMachineNode(TriCore::LEA32, dl, MVT::i32, TFI, Zero);
+      ReplaceNode(N, CurDAG->getMachineNode(TriCore::MOV_D32_ra, dl, MVT::i32,
+                                            SDValue(Lea, 0)));
+      return;
+    }
+    case TriCoreISD::BR_CC: {
+      SDValue Chain = N->getOperand(0);
+      auto CC = static_cast<ISD::CondCode>(
+          cast<ConstantSDNode>(N->getOperand(1))->getZExtValue());
+      SDValue LHS = N->getOperand(2);
+      SDValue RHS = N->getOperand(3);
+      SDValue Dest = N->getOperand(4);
+      unsigned Opc = 0;
+      switch (CC) {
+      case ISD::SETEQ:
+        Opc = TriCore::JEQ32_rr;
+        break;
+      case ISD::SETNE:
+        Opc = TriCore::JNE32_rr;
+        break;
+      case ISD::SETLT:
+        Opc = TriCore::JLT32_rr;
+        break;
+      case ISD::SETGE:
+        Opc = TriCore::JGE32_rr;
+        break;
+      case ISD::SETULT:
+        Opc = TriCore::JLTU32_rr;
+        break;
+      case ISD::SETUGE:
+        Opc = TriCore::JGEU32_rr;
+        break;
+      default:
+        llvm_unreachable("Unsupported TriCore BR_CC condition code");
+      }
+      ReplaceNode(N, CurDAG->getMachineNode(Opc, dl, MVT::Other,
+                                            {LHS, RHS, Dest, Chain}));
+      return;
+    }
+    default:
+      break;
+    }
+
     SelectCode(N);
   }
 

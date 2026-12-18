@@ -4,6 +4,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "MCTargetDesc/RH850FixupKinds.h"
 #include "MCTargetDesc/RH850MCTargetDesc.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/MC/MCCodeEmitter.h"
@@ -31,6 +32,14 @@ class RH850MCCodeEmitter : public MCCodeEmitter {
   unsigned getMachineOpValue(const MCInst &MI, const MCOperand &MO,
                              SmallVectorImpl<MCFixup> &Fixups,
                              const MCSubtargetInfo &STI) const;
+
+  unsigned getBranch9TargetOpValue(const MCInst &MI, unsigned OpNo,
+                                   SmallVectorImpl<MCFixup> &Fixups,
+                                   const MCSubtargetInfo &STI) const;
+
+  unsigned getBranch22TargetOpValue(const MCInst &MI, unsigned OpNo,
+                                    SmallVectorImpl<MCFixup> &Fixups,
+                                    const MCSubtargetInfo &STI) const;
 
 public:
   RH850MCCodeEmitter(MCContext &Ctx, const MCInstrInfo &MCII)
@@ -77,6 +86,32 @@ unsigned RH850MCCodeEmitter::getMachineOpValue(
     return 0;
   }
   llvm_unreachable("Unhandled MCOperand in RH850MCCodeEmitter");
+}
+
+unsigned RH850MCCodeEmitter::getBranch9TargetOpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  const MCOperand &MO = MI.getOperand(OpNo);
+  if (MO.isImm())
+    return static_cast<unsigned>(MO.getImm());
+  assert(MO.isExpr() && "Expected expr for RH850 branch9 target");
+  Fixups.push_back(MCFixup::create(
+      0, MO.getExpr(), static_cast<MCFixupKind>(RH850::fixup_rh850_pcrel9),
+      /*PCRel=*/true));
+  return 0;
+}
+
+unsigned RH850MCCodeEmitter::getBranch22TargetOpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  const MCOperand &MO = MI.getOperand(OpNo);
+  if (MO.isImm())
+    return static_cast<unsigned>(MO.getImm());
+  assert(MO.isExpr() && "Expected expr for RH850 branch22 target");
+  Fixups.push_back(MCFixup::create(
+      0, MO.getExpr(), static_cast<MCFixupKind>(RH850::fixup_rh850_pcrel22),
+      /*PCRel=*/true));
+  return 0;
 }
 
 MCCodeEmitter *createRH850MCCodeEmitter(const MCInstrInfo &MCII,

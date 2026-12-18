@@ -2,8 +2,11 @@ use rustauto_elf::{build_minimal_exec_elf32, validate_for_arch, EM_TRICORE};
 use rustauto_targets::Architecture;
 use std::fs;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const TRICORE_TESTBOARD_ENTRY: u32 = 0x8000_0000;
 
@@ -41,8 +44,9 @@ pub fn run_tricore_elf_smoke(
     validate_for_arch(elf_bytes, Architecture::TriCore)?;
 
     let pid = std::process::id();
-    let elf_path = std::env::temp_dir().join(format!("rustauto-qemu-{pid}.elf"));
-    let log_path = std::env::temp_dir().join(format!("rustauto-qemu-{pid}.log"));
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let elf_path = std::env::temp_dir().join(format!("rustauto-qemu-{pid}-{seq}.elf"));
+    let log_path = std::env::temp_dir().join(format!("rustauto-qemu-{pid}-{seq}.log"));
 
     let _ = fs::remove_file(&log_path);
     fs::write(&elf_path, elf_bytes)
@@ -174,8 +178,9 @@ mod tests {
         }
 
         let pid = std::process::id();
-        let ll_path = std::env::temp_dir().join(format!("rustauto-ret5-{pid}.ll"));
-        let obj_path = std::env::temp_dir().join(format!("rustauto-ret5-{pid}.o"));
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ll_path = std::env::temp_dir().join(format!("rustauto-ret5-{pid}-{seq}.ll"));
+        let obj_path = std::env::temp_dir().join(format!("rustauto-ret5-{pid}-{seq}.o"));
         let ir = "target datalayout = \"e-m:e-p:32:32-i64:32-n32-S64\"\n\
                   target triple = \"tricore-unknown-none-eabi\"\n\n\
                   define i32 @ret_five() {\n\
@@ -233,6 +238,95 @@ mod tests {
             res.d2_value,
             Some(5),
             "expected d2 == 5 from llc-compiled TriCore code; log:\n{}",
+            res.raw_log
+        );
+    }
+
+    #[test]
+    fn test_llc_compiled_tricore_sum_loop_on_qemu() {
+        let llc_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("build")
+            .join("llvm")
+            .join("bin")
+            .join("llc");
+        if !llc_path.exists() {
+            eprintln!(
+                "Skipping test_llc_compiled_tricore_sum_loop_on_qemu: {} not built yet",
+                llc_path.display()
+            );
+            return;
+        }
+
+        let pid = std::process::id();
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ll_path = std::env::temp_dir().join(format!("rustauto-sum5-{pid}-{seq}.ll"));
+        let obj_path = std::env::temp_dir().join(format!("rustauto-sum5-{pid}-{seq}.o"));
+        let ir = "target datalayout = \"e-m:e-p:32:32-i64:32-n32-S64\"\n\
+                  target triple = \"tricore-unknown-none-eabi\"\n\n\
+                  define i32 @sum_to_5() {\n\
+                  entry:\n\
+                    br label %loop\n\
+                  loop:\n\
+                    %i = phi i32 [ 1, %entry ], [ %i.next, %loop ]\n\
+                    %acc = phi i32 [ 0, %entry ], [ %acc.next, %loop ]\n\
+                    %acc.next = add i32 %acc, %i\n\
+                    %i.next = add i32 %i, 1\n\
+                    %cond = icmp sle i32 %i.next, 5\n\
+                    br i1 %cond, label %loop, label %exit\n\
+                  exit:\n\
+                    ret i32 %acc.next\n\
+                  }\n";
+        fs::write(&ll_path, ir).expect("failed to write temp loop IR");
+
+        let status = Command::new(&llc_path)
+            .arg("-mtriple=tricore-unknown-none-eabi")
+            .arg("-mcpu=tc37x")
+            .arg("-filetype=obj")
+            .arg(&ll_path)
+            .arg("-o")
+            .arg(&obj_path)
+            .status()
+            .expect("failed to invoke llc");
+        let _ = fs::remove_file(&ll_path);
+        assert!(status.success(), "llc exited with {status}");
+
+        let obj_bytes = fs::read(&obj_path).expect("failed to read llc loop .o");
+        let _ = fs::remove_file(&obj_path);
+
+        let report = validate_for_arch(&obj_bytes, Architecture::TriCore)
+            .expect("llc loop output failed TriCore ELF validation");
+        assert_eq!(report.arch, Architecture::TriCore);
+
+        let mut text = extract_text_section_from_rel_elf32(&obj_bytes)
+            .expect("failed to extract .text from llc loop ELF32 object");
+        assert!(
+            text.len() >= 6 && text.ends_with(&[0x00, 0x90]),
+            "expected TriCore loop machine code ending in `ret` (00 90), got: {text:02x?}"
+        );
+        let len = text.len();
+        text[len - 2] = 0x3c;
+        text[len - 1] = 0x00;
+
+        let exec_elf = build_minimal_exec_elf32(
+            EM_TRICORE,
+            0,
+            TRICORE_TESTBOARD_ENTRY,
+            TRICORE_TESTBOARD_ENTRY,
+            &text,
+        );
+        let res = run_tricore_elf_smoke(&exec_elf, "tc37x", 1500)
+            .expect("QEMU execution of llc-compiled TriCore loop failed");
+        assert!(
+            res.pc_visited_entry,
+            "expected QEMU trace to visit entry 0x80000000; log:\n{}",
+            res.raw_log
+        );
+        assert_eq!(
+            res.d2_value,
+            Some(15),
+            "expected d2 == 15 (sum 1..=5) from llc-compiled TriCore loop; log:\n{}",
             res.raw_log
         );
     }
