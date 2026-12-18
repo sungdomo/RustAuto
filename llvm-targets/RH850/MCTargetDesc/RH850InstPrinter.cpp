@@ -42,3 +42,57 @@ void RH850InstPrinter::printOperand(const MCInst *MI, unsigned OpNo,
   assert(Op.isExpr() && "unknown operand kind in printOperand");
   MAI.printExpr(O, *Op.getExpr());
 }
+
+void RH850InstPrinter::printRegList(const MCInst *MI, unsigned OpNo,
+                                    raw_ostream &O) {
+  static constexpr struct {
+    unsigned Bit;
+    const char *Name;
+  } ListEntries[] = {
+      {7, "r20"},  {6, "r21"},  {5, "r22"},  {4, "r23"},
+      {11, "r24"}, {10, "r25"}, {9, "r26"},  {8, "r27"},
+      {3, "r28"},  {2, "r29"},  {0, "ep"},   {1, "lp"},
+  };
+  uint32_t Mask = static_cast<uint32_t>(MI->getOperand(OpNo).getImm());
+  O << '{';
+  bool First = true;
+  for (const auto &Entry : ListEntries) {
+    if (Mask & (1u << Entry.Bit)) {
+      if (!First)
+        O << ", ";
+      O << Entry.Name;
+      First = false;
+    }
+  }
+  O << '}';
+}
+
+void RH850InstPrinter::printFloatCond(const MCInst *MI, unsigned OpNo,
+                                      raw_ostream &O) {
+  switch (MI->getOperand(OpNo).getImm()) {
+  case 1:
+    O << "un";
+    break;
+  case 2:
+    O << "eq";
+    break;
+  case 3:
+    O << "ueq";
+    break;
+  case 4:
+    O << "olt";
+    break;
+  case 5:
+    O << "ult";
+    break;
+  case 6:
+    O << "ole";
+    break;
+  case 7:
+    O << "ule";
+    break;
+  default:
+    O << MI->getOperand(OpNo).getImm();
+    break;
+  }
+}

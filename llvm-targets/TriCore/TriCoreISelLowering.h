@@ -52,7 +52,6 @@ public:
 private:
   SDValue LowerBR_CC(SDValue Op, SelectionDAG &DAG) const;
   SDValue LowerSETCC(SDValue Op, SelectionDAG &DAG) const;
-  SDValue LowerConstantFP(SDValue Op, SelectionDAG &DAG) const;
   SDValue LowerF32SETCC(SDValue LHS, SDValue RHS, ISD::CondCode CC, MVT ResVT,
                         const SDLoc &dl, SelectionDAG &DAG) const;
   SDValue LowerGlobalAddress(SDValue Op, SelectionDAG &DAG) const;

@@ -11,8 +11,56 @@
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/RegisterScavenging.h"
 
 using namespace llvm;
+
+static int computeRH850List12Mask(ArrayRef<CalleeSavedInfo> CSI) {
+  int Mask = 0;
+  for (const CalleeSavedInfo &Info : CSI) {
+    switch (Info.getReg().id()) {
+    case RH850::R30:
+      Mask |= (1 << 0);
+      break;
+    case RH850::R31:
+      Mask |= (1 << 1);
+      break;
+    case RH850::R29:
+      Mask |= (1 << 2);
+      break;
+    case RH850::R28:
+      Mask |= (1 << 3);
+      break;
+    case RH850::R23:
+      Mask |= (1 << 4);
+      break;
+    case RH850::R22:
+      Mask |= (1 << 5);
+      break;
+    case RH850::R21:
+      Mask |= (1 << 6);
+      break;
+    case RH850::R20:
+      Mask |= (1 << 7);
+      break;
+    case RH850::R27:
+      Mask |= (1 << 8);
+      break;
+    case RH850::R26:
+      Mask |= (1 << 9);
+      break;
+    case RH850::R25:
+      Mask |= (1 << 10);
+      break;
+    case RH850::R24:
+      Mask |= (1 << 11);
+      break;
+    default:
+      return -1;
+    }
+  }
+  return Mask;
+}
 
 bool RH850FrameLowering::hasFPImpl(const MachineFunction &MF) const {
   return MF.getFrameInfo().hasVarSizedObjects();
@@ -45,14 +93,75 @@ static void emitRH850StackAdjustment(MachineBasicBlock &MBB,
       .addReg(RH850::R1);
 }
 
+bool RH850FrameLowering::spillCalleeSavedRegisters(
+    MachineBasicBlock &MBB, MachineBasicBlock::iterator MI,
+    ArrayRef<CalleeSavedInfo> CSI, const TargetRegisterInfo *TRI) const {
+  if (CSI.empty())
+    return false;
+  int Mask = computeRH850List12Mask(CSI);
+  if (Mask <= 0)
+    return false;
+
+  const RH850InstrInfo *TII = ST.getInstrInfo();
+  DebugLoc DL = MBB.findDebugLoc(MI);
+  MachineInstrBuilder MIB = BuildMI(MBB, MI, DL, TII->get(RH850::PREPARE32))
+                                .addImm(Mask)
+                                .addImm(0);
+  for (const CalleeSavedInfo &Info : CSI)
+    MIB.addReg(Info.getReg(), RegState::Implicit);
+  return true;
+}
+
+bool RH850FrameLowering::restoreCalleeSavedRegisters(
+    MachineBasicBlock &MBB, MachineBasicBlock::iterator MI,
+    MutableArrayRef<CalleeSavedInfo> CSI,
+    const TargetRegisterInfo *TRI) const {
+  if (CSI.empty())
+    return false;
+  int Mask = computeRH850List12Mask(CSI);
+  if (Mask <= 0)
+    return false;
+
+  const RH850InstrInfo *TII = ST.getInstrInfo();
+  DebugLoc DL = MBB.findDebugLoc(MI);
+  MachineInstrBuilder MIB = BuildMI(MBB, MI, DL, TII->get(RH850::DISPOSE32))
+                                .addImm(0)
+                                .addImm(Mask);
+  for (const CalleeSavedInfo &Info : CSI)
+    MIB.addReg(Info.getReg(), RegState::ImplicitDefine);
+  return true;
+}
+
 void RH850FrameLowering::emitPrologue(MachineFunction &MF,
                                       MachineBasicBlock &MBB) const {
   MachineFrameInfo &MFI = MF.getFrameInfo();
   uint64_t StackSize = MFI.getStackSize();
+  const RH850InstrInfo *TII = ST.getInstrInfo();
+
+  MachineBasicBlock::iterator PrepareIt = MBB.end();
+  for (auto It = MBB.begin(), End = MBB.end(); It != End; ++It) {
+    if (It->getOpcode() == RH850::PREPARE32) {
+      PrepareIt = It;
+      break;
+    }
+    if (!It->isDebugInstr())
+      break;
+  }
+
   if (StackSize == 0)
     return;
 
-  const RH850InstrInfo *TII = ST.getInstrInfo();
+  if (PrepareIt != MBB.end()) {
+    DebugLoc DL = PrepareIt->getDebugLoc();
+    if (StackSize <= 124 && (StackSize % 4) == 0) {
+      PrepareIt->getOperand(1).setImm(static_cast<int64_t>(StackSize / 4));
+      return;
+    }
+    emitRH850StackAdjustment(MBB, std::next(PrepareIt), DL, TII,
+                             -static_cast<int64_t>(StackSize));
+    return;
+  }
+
   MachineBasicBlock::iterator MBBI = MBB.begin();
   DebugLoc DL = (MBBI != MBB.end()) ? MBBI->getDebugLoc() : DebugLoc();
   emitRH850StackAdjustment(MBB, MBBI, DL, TII,
@@ -63,13 +172,51 @@ void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
                                       MachineBasicBlock &MBB) const {
   MachineFrameInfo &MFI = MF.getFrameInfo();
   uint64_t StackSize = MFI.getStackSize();
+  const RH850InstrInfo *TII = ST.getInstrInfo();
+
+  MachineBasicBlock::iterator TermIt = MBB.getFirstTerminator();
+  MachineBasicBlock::iterator DisposeIt = MBB.end();
+  for (auto It = TermIt; It != MBB.begin();) {
+    --It;
+    if (It->getOpcode() == RH850::DISPOSE32) {
+      DisposeIt = It;
+      break;
+    }
+    if (!It->isDebugInstr())
+      break;
+  }
+
+  if (DisposeIt != MBB.end()) {
+    DebugLoc DL = DisposeIt->getDebugLoc();
+    int64_t Imm5 = 0;
+    if (StackSize > 0) {
+      if (StackSize <= 124 && (StackSize % 4) == 0) {
+        Imm5 = static_cast<int64_t>(StackSize / 4);
+      } else {
+        emitRH850StackAdjustment(MBB, DisposeIt, DL, TII,
+                                 static_cast<int64_t>(StackSize));
+      }
+    }
+    DisposeIt->getOperand(0).setImm(Imm5);
+    if (TermIt != MBB.end() && TermIt->getOpcode() == RH850::RET_LP) {
+      int64_t Mask = DisposeIt->getOperand(1).getImm();
+      MachineInstrBuilder RetMIB =
+          BuildMI(MBB, DisposeIt, DL, TII->get(RH850::DISPOSE32_RET))
+              .addImm(Imm5)
+              .addImm(Mask);
+      for (unsigned i = 2, e = DisposeIt->getNumOperands(); i != e; ++i)
+        RetMIB.add(DisposeIt->getOperand(i));
+      MBB.erase(DisposeIt);
+      MBB.erase(TermIt);
+    }
+    return;
+  }
+
   if (StackSize == 0)
     return;
 
-  const RH850InstrInfo *TII = ST.getInstrInfo();
-  MachineBasicBlock::iterator MBBI = MBB.getFirstTerminator();
-  DebugLoc DL = (MBBI != MBB.end()) ? MBBI->getDebugLoc() : DebugLoc();
-  emitRH850StackAdjustment(MBB, MBBI, DL, TII,
+  DebugLoc DL = (TermIt != MBB.end()) ? TermIt->getDebugLoc() : DebugLoc();
+  emitRH850StackAdjustment(MBB, TermIt, DL, TII,
                            static_cast<int64_t>(StackSize));
 }
 

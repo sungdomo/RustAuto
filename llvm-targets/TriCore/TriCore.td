@@ -24,6 +24,7 @@ def FeatureFPU   : SubtargetFeature<"fpu", "HasFPU", "true",
 include "TriCoreRegisterInfo.td"
 include "TriCoreCallingConv.td"
 include "TriCoreInstrInfo.td"
+include "TriCoreSchedule.td"
 
 def TriCoreInstrInfo : InstrInfo;
 
@@ -37,7 +38,7 @@ def TriCoreAsmWriter : AsmWriter {
 
 def : ProcessorModel<"tc27x", NoSchedModel, [FeatureTC162, FeatureFPU]>;
 def : ProcessorModel<"tc37x", NoSchedModel, [FeatureTC162, FeatureFPU]>;
-def : ProcessorModel<"tc49x", NoSchedModel, [FeatureTC18,  FeatureFPU]>;
+def : ProcessorModel<"tc49x", TC18Model,    [FeatureTC18,  FeatureFPU]>;
 
 def TriCore : Target {
   let InstructionSet = TriCoreInstrInfo;

@@ -30,6 +30,7 @@ def FeatureHV   : SubtargetFeature<"hv", "HasHV", "true",
 include "RH850RegisterInfo.td"
 include "RH850CallingConv.td"
 include "RH850InstrInfo.td"
+include "RH850Schedule.td"
 
 def RH850InstrInfo : InstrInfo;
 
@@ -43,7 +44,7 @@ def RH850AsmWriter : AsmWriter {
 
 def : ProcessorModel<"rh850g3m",  NoSchedModel, [FeatureG3M,  FeatureFPU]>;
 def : ProcessorModel<"rh850g3kh", NoSchedModel, [FeatureG3KH, FeatureFPU]>;
-def : ProcessorModel<"rh850g4mh", NoSchedModel,
+def : ProcessorModel<"rh850g4mh", RH850G4MHModel,
                      [FeatureG4MH, FeatureFPU, FeatureSIMD, FeatureHV]>;
 
 def RH850 : Target {

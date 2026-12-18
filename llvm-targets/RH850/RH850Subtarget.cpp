@@ -18,12 +18,18 @@ using namespace llvm;
 
 void RH850Subtarget::anchor() {}
 
+RH850Subtarget &
+RH850Subtarget::initializeSubtargetDependencies(StringRef CPU, StringRef FS) {
+  std::string CPUName = CPU.empty() ? "rh850g3m" : CPU.str();
+  ParseSubtargetFeatures(CPUName, /*TuneCPU=*/CPUName, FS);
+  return *this;
+}
+
 RH850Subtarget::RH850Subtarget(const Triple &TT, const std::string &CPU,
                                const std::string &FS, const TargetMachine &TM)
-    : RH850GenSubtargetInfo(TT, CPU, /*TuneCPU=*/CPU, FS), InstrInfo(*this),
+    : RH850GenSubtargetInfo(TT, CPU, /*TuneCPU=*/CPU, FS),
+      InstrInfo(initializeSubtargetDependencies(CPU, FS)),
       FrameLowering(*this), TLInfo(TM, *this) {
-  std::string CPUName = CPU.empty() ? "rh850g3m" : CPU;
-  ParseSubtargetFeatures(CPUName, /*TuneCPU=*/CPUName, FS);
   TSInfo = std::make_unique<SelectionDAGTargetInfo>();
 }
 

@@ -174,7 +174,8 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
         ISD::SRA_PARTS, ISD::BSWAP,       ISD::BITREVERSE, ISD::CTLZ,
         ISD::CTLZ_ZERO_UNDEF, ISD::CTTZ,  ISD::CTTZ_ZERO_UNDEF, ISD::CTPOP,
         ISD::ROTL,      ISD::ROTR,        ISD::FSHL,       ISD::FSHR,
-        ISD::ABS,       ISD::SMULO,       ISD::UMULO})
+        ISD::ABS,       ISD::SMULO,       ISD::UMULO,
+        ISD::FP_TO_SINT_SAT, ISD::FP_TO_UINT_SAT})
     setOperationAction(Opc, MVT::i32, Expand);
 
   setOperationAction(ISD::DYNAMIC_STACKALLOC, MVT::i32, Expand);
@@ -183,7 +184,7 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::PREFETCH, MVT::Other, Expand);
 
   if (STI.hasFPU()) {
-    setOperationAction(ISD::ConstantFP, MVT::f32, Custom);
+    setOperationAction(ISD::ConstantFP, MVT::f32, Legal);
     setOperationAction(ISD::FADD, MVT::f32, Legal);
     setOperationAction(ISD::FSUB, MVT::f32, Legal);
     setOperationAction(ISD::FMUL, MVT::f32, Legal);
@@ -203,6 +204,23 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
 
     setLoadExtAction(ISD::EXTLOAD, MVT::f64, MVT::f32, Expand);
     setTruncStoreAction(MVT::f64, MVT::f32, Expand);
+    setLoadExtAction(ISD::EXTLOAD, MVT::f32, MVT::f16, Expand);
+    setTruncStoreAction(MVT::f32, MVT::f16, Expand);
+    setLoadExtAction(ISD::EXTLOAD, MVT::f32, MVT::bf16, Expand);
+    setTruncStoreAction(MVT::f32, MVT::bf16, Expand);
+    setLoadExtAction(ISD::EXTLOAD, MVT::f64, MVT::f16, Expand);
+    setTruncStoreAction(MVT::f64, MVT::f16, Expand);
+    setLoadExtAction(ISD::EXTLOAD, MVT::f64, MVT::bf16, Expand);
+    setTruncStoreAction(MVT::f64, MVT::bf16, Expand);
+
+    setOperationAction(ISD::FP_TO_FP16, MVT::f32, LibCall);
+    setOperationAction(ISD::FP16_TO_FP, MVT::f32, LibCall);
+    setOperationAction(ISD::FP_TO_BF16, MVT::f32, LibCall);
+    setOperationAction(ISD::BF16_TO_FP, MVT::f32, Expand);
+    setOperationAction(ISD::STRICT_FP_TO_FP16, MVT::f32, LibCall);
+    setOperationAction(ISD::STRICT_FP16_TO_FP, MVT::f32, LibCall);
+    setOperationAction(ISD::STRICT_FP_TO_BF16, MVT::f32, LibCall);
+    setOperationAction(ISD::STRICT_BF16_TO_FP, MVT::f32, LibCall);
 
     for (unsigned Opc :
          {ISD::FNEG,          ISD::FABS,         ISD::FCOPYSIGN,
@@ -266,8 +284,6 @@ const char *TriCoreTargetLowering::getTargetNodeName(unsigned Opcode) const {
 SDValue TriCoreTargetLowering::LowerOperation(SDValue Op,
                                               SelectionDAG &DAG) const {
   switch (Op.getOpcode()) {
-  case ISD::ConstantFP:
-    return LowerConstantFP(Op, DAG);
   case ISD::BR_CC:
     return LowerBR_CC(Op, DAG);
   case ISD::SETCC:
@@ -339,15 +355,6 @@ SDValue TriCoreTargetLowering::LowerJumpTable(SDValue Op,
   SDLoc dl(Op);
   SDValue TargetSym = DAG.getTargetJumpTable(N->getIndex(), MVT::i32);
   return makeTriCoreHiLoAddress(TargetSym, dl, DAG);
-}
-
-SDValue TriCoreTargetLowering::LowerConstantFP(SDValue Op,
-                                               SelectionDAG &DAG) const {
-  auto *CFP = cast<ConstantFPSDNode>(Op);
-  SDLoc dl(Op);
-  uint32_t Bits =
-      static_cast<uint32_t>(CFP->getValueAPF().bitcastToAPInt().getZExtValue());
-  return DAG.getBitcast(MVT::f32, DAG.getConstant(Bits, dl, MVT::i32));
 }
 
 SDValue TriCoreTargetLowering::LowerF32SETCC(SDValue LHS, SDValue RHS,

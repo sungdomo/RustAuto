@@ -161,7 +161,8 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
         ISD::SRA_PARTS, ISD::BSWAP,       ISD::BITREVERSE, ISD::CTLZ,
         ISD::CTLZ_ZERO_UNDEF, ISD::CTTZ,  ISD::CTTZ_ZERO_UNDEF, ISD::CTPOP,
         ISD::ROTL,      ISD::ROTR,        ISD::FSHL,       ISD::FSHR,
-        ISD::ABS,       ISD::SMULO,       ISD::UMULO})
+        ISD::ABS,       ISD::SMULO,       ISD::UMULO,
+        ISD::FP_TO_SINT_SAT, ISD::FP_TO_UINT_SAT})
     setOperationAction(Opc, MVT::i32, Expand);
 
   setOperationAction(ISD::DYNAMIC_STACKALLOC, MVT::i32, Expand);
@@ -170,7 +171,7 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::PREFETCH, MVT::Other, Expand);
 
   if (STI.hasFPU()) {
-    setOperationAction(ISD::ConstantFP, MVT::f32, Custom);
+    setOperationAction(ISD::ConstantFP, MVT::f32, Legal);
     setOperationAction(ISD::FADD, MVT::f32, Legal);
     setOperationAction(ISD::FSUB, MVT::f32, Legal);
     setOperationAction(ISD::FMUL, MVT::f32, Legal);
@@ -181,15 +182,32 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
     setOperationAction(ISD::BITCAST, MVT::i32, Legal);
     setOperationAction(ISD::SELECT, MVT::f32, Legal);
     setOperationAction(ISD::SINT_TO_FP, MVT::i32, Legal);
-    setOperationAction(ISD::UINT_TO_FP, MVT::i32, Expand);
+    setOperationAction(ISD::UINT_TO_FP, MVT::i32, Legal);
     setOperationAction(ISD::FP_TO_SINT, MVT::f32, Legal);
-    setOperationAction(ISD::FP_TO_UINT, MVT::f32, Expand);
+    setOperationAction(ISD::FP_TO_UINT, MVT::f32, Legal);
     setOperationAction(ISD::SETCC, MVT::f32, Custom);
     setOperationAction(ISD::BR_CC, MVT::f32, Custom);
     setOperationAction(ISD::SELECT_CC, MVT::f32, Expand);
 
     setLoadExtAction(ISD::EXTLOAD, MVT::f64, MVT::f32, Expand);
     setTruncStoreAction(MVT::f64, MVT::f32, Expand);
+    setLoadExtAction(ISD::EXTLOAD, MVT::f32, MVT::f16, Expand);
+    setTruncStoreAction(MVT::f32, MVT::f16, Expand);
+    setLoadExtAction(ISD::EXTLOAD, MVT::f32, MVT::bf16, Expand);
+    setTruncStoreAction(MVT::f32, MVT::bf16, Expand);
+    setLoadExtAction(ISD::EXTLOAD, MVT::f64, MVT::f16, Expand);
+    setTruncStoreAction(MVT::f64, MVT::f16, Expand);
+    setLoadExtAction(ISD::EXTLOAD, MVT::f64, MVT::bf16, Expand);
+    setTruncStoreAction(MVT::f64, MVT::bf16, Expand);
+
+    setOperationAction(ISD::FP_TO_FP16, MVT::f32, LibCall);
+    setOperationAction(ISD::FP16_TO_FP, MVT::f32, LibCall);
+    setOperationAction(ISD::FP_TO_BF16, MVT::f32, LibCall);
+    setOperationAction(ISD::BF16_TO_FP, MVT::f32, Expand);
+    setOperationAction(ISD::STRICT_FP_TO_FP16, MVT::f32, LibCall);
+    setOperationAction(ISD::STRICT_FP16_TO_FP, MVT::f32, LibCall);
+    setOperationAction(ISD::STRICT_FP_TO_BF16, MVT::f32, LibCall);
+    setOperationAction(ISD::STRICT_BF16_TO_FP, MVT::f32, LibCall);
 
     for (unsigned Opc :
          {ISD::FNEG,          ISD::FABS,         ISD::FCOPYSIGN,
@@ -233,6 +251,10 @@ const char *RH850TargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "RH850ISD::BR_CC";
   case RH850ISD::SETCC:
     return "RH850ISD::SETCC";
+  case RH850ISD::FBR_CC:
+    return "RH850ISD::FBR_CC";
+  case RH850ISD::FSETCC:
+    return "RH850ISD::FSETCC";
   case RH850ISD::WRAPPER:
     return "RH850ISD::WRAPPER";
   }
@@ -242,8 +264,6 @@ const char *RH850TargetLowering::getTargetNodeName(unsigned Opcode) const {
 SDValue RH850TargetLowering::LowerOperation(SDValue Op,
                                             SelectionDAG &DAG) const {
   switch (Op.getOpcode()) {
-  case ISD::ConstantFP:
-    return LowerConstantFP(Op, DAG);
   case ISD::BR_CC:
     return LowerBR_CC(Op, DAG);
   case ISD::SETCC:
@@ -330,15 +350,6 @@ static ISD::CondCode normalizeRH850CC(ISD::CondCode CC, SDValue &LHS,
   }
 }
 
-SDValue RH850TargetLowering::LowerConstantFP(SDValue Op,
-                                             SelectionDAG &DAG) const {
-  auto *CFP = cast<ConstantFPSDNode>(Op);
-  SDLoc dl(Op);
-  uint32_t Bits =
-      static_cast<uint32_t>(CFP->getValueAPF().bitcastToAPInt().getZExtValue());
-  return DAG.getBitcast(MVT::f32, DAG.getConstant(Bits, dl, MVT::i32));
-}
-
 SDValue RH850TargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   SDValue Chain = Op.getOperand(0);
   ISD::CondCode CC = cast<CondCodeSDNode>(Op.getOperand(1))->get();
@@ -348,16 +359,12 @@ SDValue RH850TargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   SDLoc dl(Op);
 
   if (LHS.getValueType() == MVT::f32) {
-    SDValue NewLHS, NewRHS;
-    softenSetCCOperands(DAG, MVT::f32, NewLHS, NewRHS, CC, dl, LHS, RHS);
-    if (!NewRHS.getNode()) {
-      LHS = NewLHS;
-      RHS = DAG.getConstant(0, dl, MVT::i32);
-      CC = ISD::SETNE;
-    } else {
-      LHS = NewLHS;
-      RHS = NewRHS;
-    }
+    if (CC == ISD::SETFALSE || CC == ISD::SETFALSE2)
+      return Chain;
+    if (CC == ISD::SETTRUE || CC == ISD::SETTRUE2)
+      return DAG.getNode(ISD::BR, dl, MVT::Other, Chain, Dest);
+    return DAG.getNode(RH850ISD::FBR_CC, dl, MVT::Other, Chain,
+                       DAG.getConstant(CC, dl, MVT::i32), LHS, RHS, Dest);
   }
 
   CC = normalizeRH850CC(CC, LHS, RHS);
@@ -373,12 +380,12 @@ SDValue RH850TargetLowering::LowerSETCC(SDValue Op, SelectionDAG &DAG) const {
   MVT VT = Op.getSimpleValueType();
 
   if (LHS.getValueType() == MVT::f32) {
-    SDValue NewLHS, NewRHS;
-    softenSetCCOperands(DAG, MVT::f32, NewLHS, NewRHS, CC, dl, LHS, RHS);
-    if (!NewRHS.getNode())
-      return NewLHS;
-    LHS = NewLHS;
-    RHS = NewRHS;
+    if (CC == ISD::SETFALSE || CC == ISD::SETFALSE2)
+      return DAG.getConstant(0, dl, VT);
+    if (CC == ISD::SETTRUE || CC == ISD::SETTRUE2)
+      return DAG.getConstant(1, dl, VT);
+    return DAG.getNode(RH850ISD::FSETCC, dl, VT,
+                       DAG.getConstant(CC, dl, MVT::i32), LHS, RHS);
   }
 
   CC = normalizeRH850CC(CC, LHS, RHS);

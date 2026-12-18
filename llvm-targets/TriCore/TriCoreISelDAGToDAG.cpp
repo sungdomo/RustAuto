@@ -49,6 +49,39 @@ public:
                                             SDValue(Lea, 0)));
       return;
     }
+    case ISD::ConstantFP: {
+      auto *CFP = cast<ConstantFPSDNode>(N);
+      uint32_t Bits = static_cast<uint32_t>(
+          CFP->getValueAPF().bitcastToAPInt().getZExtValue());
+      int32_t SBits = static_cast<int32_t>(Bits);
+      if (isInt<4>(SBits)) {
+        ReplaceNode(N, CurDAG->getMachineNode(
+                           TriCore::MOV16_ri, dl, MVT::f32,
+                           CurDAG->getTargetConstant(SBits, dl, MVT::i32)));
+        return;
+      }
+      if (isInt<16>(SBits)) {
+        ReplaceNode(N, CurDAG->getMachineNode(
+                           TriCore::MOV32_ri, dl, MVT::f32,
+                           CurDAG->getTargetConstant(SBits, dl, MVT::i32)));
+        return;
+      }
+      uint32_t Hi = ((Bits + 0x8000u) >> 16) & 0xFFFFu;
+      int32_t Lo = static_cast<int16_t>(Bits & 0xFFFFu);
+      if (Lo == 0) {
+        ReplaceNode(N, CurDAG->getMachineNode(
+                           TriCore::MOVH32_ri, dl, MVT::f32,
+                           CurDAG->getTargetConstant(Hi, dl, MVT::i32)));
+        return;
+      }
+      SDNode *MovH = CurDAG->getMachineNode(
+          TriCore::MOVH32_ri, dl, MVT::i32,
+          CurDAG->getTargetConstant(Hi, dl, MVT::i32));
+      ReplaceNode(N, CurDAG->getMachineNode(
+                         TriCore::ADDI32_ri, dl, MVT::f32, SDValue(MovH, 0),
+                         CurDAG->getTargetConstant(Lo, dl, MVT::i32)));
+      return;
+    }
     case TriCoreISD::BR_CC: {
       SDValue Chain = N->getOperand(0);
       auto CC = static_cast<ISD::CondCode>(

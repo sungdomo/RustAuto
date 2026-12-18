@@ -35,8 +35,19 @@ def callseq_end   : SDNode<"ISD::CALLSEQ_END", SDT_RH850CallSeqEnd,
                            [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
 
 def simm4  : Operand<i32>;
+def simm5  : Operand<i32>;
+def uimm5  : Operand<i32>;
+def uimm7_w : Operand<i32>;
 def simm16 : Operand<i32>;
 def simm32 : Operand<i32>;
+
+def reglist12 : Operand<i32> {
+  let PrintMethod = "printRegList";
+}
+
+def fcond4 : Operand<i32> {
+  let PrintMethod = "printFloatCond";
+}
 
 def brtarget9 : Operand<OtherVT> {
   let EncoderMethod = "getBranch9TargetOpValue";
@@ -51,7 +62,10 @@ def sym32 : Operand<i32> {
   let EncoderMethod = "getImm32OpValue";
 }
 
+def simm5_imm  : ImmLeaf<i32, [{ return isInt<5>(Imm); }]>;
 def simm16_imm : ImmLeaf<i32, [{ return isInt<16>(Imm); }]>;
+
+def OptForSize : Predicate<"CurDAG->shouldOptForSize()">;
 
 //===----------------------------------------------------------------------===//
 // Pseudo Instructions
@@ -87,6 +101,53 @@ def MOV16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg1),
   let Inst{10-5}  = 0b000000;
   let Inst{4-0}   = reg1;
   let isAsCheapAsAMove = 1;
+}
+
+let AddedComplexity = 2 in
+def MOV16_ri : InstRH16<(outs GPR:$reg2), (ins simm5:$imm5),
+                        "mov $imm5, $reg2",
+                        [(set GPR:$reg2, simm5_imm:$imm5)]> {
+  bits<5> reg2;
+  bits<5> imm5;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b010000;
+  let Inst{4-0}   = imm5;
+  let isAsCheapAsAMove = 1;
+  let isReMaterializable = 1;
+}
+
+let Predicates = [OptForSize], AddedComplexity = 2, Defs = [PSW] in
+def ADD16_ri : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, simm5:$imm5),
+                        "add $imm5, $reg2",
+                        [(set GPR:$reg2, (add GPR:$reg2_in, simm5_imm:$imm5))]> {
+  bits<5> reg2;
+  bits<5> imm5;
+  let Constraints = "$reg2 = $reg2_in";
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b010010;
+  let Inst{4-0}   = imm5;
+}
+
+let Uses = [R30], mayLoad = 1 in
+def SLD16_w : InstRH16<(outs GPR:$reg2), (ins uimm7_w:$disp),
+                       "sld.w $disp[ep], $reg2", []> {
+  bits<5> reg2;
+  bits<8> disp;
+  let Inst{15-11} = reg2;
+  let Inst{10-7}  = 0b1010;
+  let Inst{6-1}   = disp{7-2};
+  let Inst{0}     = 0;
+}
+
+let Uses = [R30], mayStore = 1 in
+def SST16_w : InstRH16<(outs), (ins GPR:$reg2, uimm7_w:$disp),
+                       "sst.w $reg2, $disp[ep]", []> {
+  bits<5> reg2;
+  bits<8> disp;
+  let Inst{15-11} = reg2;
+  let Inst{10-7}  = 0b1010;
+  let Inst{6-1}   = disp{7-2};
+  let Inst{0}     = 1;
 }
 
 let Defs = [PSW] in {
@@ -469,6 +530,45 @@ def EIRET : InstRH32<(outs), (ins), "eiret", []> {
   let hasSideEffects = 1;
 }
 
+let Defs = [R3], Uses = [R3] in {
+let mayStore = 1 in
+def PREPARE32 : InstRH32<(outs), (ins reglist12:$list12, uimm5:$imm5),
+                         "prepare $list12, $imm5", []> {
+  bits<12> list12;
+  bits<5>  imm5;
+  let Inst{31-21} = list12{11-1};
+  let Inst{20-16} = 0b00001;
+  let Inst{15-6}  = 0b0000011110;
+  let Inst{5-1}   = imm5;
+  let Inst{0}     = list12{0};
+}
+
+let mayLoad = 1 in
+def DISPOSE32 : InstRH32<(outs), (ins uimm5:$imm5, reglist12:$list12),
+                         "dispose $imm5, $list12", []> {
+  bits<5>  imm5;
+  bits<12> list12;
+  let Inst{31-21} = list12{11-1};
+  let Inst{20-16} = 0b00000;
+  let Inst{15-6}  = 0b0000011001;
+  let Inst{5-1}   = imm5;
+  let Inst{0}     = list12{0};
+}
+} // Defs = [R3], Uses = [R3]
+
+let Defs = [R3], Uses = [R3, R31], mayLoad = 1,
+    isReturn = 1, isTerminator = 1, isBarrier = 1 in
+def DISPOSE32_RET : InstRH32<(outs), (ins uimm5:$imm5, reglist12:$list12),
+                             "dispose $imm5, $list12, [lp]", []> {
+  bits<5>  imm5;
+  bits<12> list12;
+  let Inst{31-21} = list12{11-1};
+  let Inst{20-16} = 31;
+  let Inst{15-6}  = 0b0000011001;
+  let Inst{5-1}   = imm5;
+  let Inst{0}     = list12{0};
+}
+
 //===----------------------------------------------------------------------===//
 // Hardware Single-Precision FPU Instructions (+fpu)
 //===----------------------------------------------------------------------===//
@@ -519,6 +619,52 @@ def CVTF_WS32_r : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2),
   let Inst{15-11} = reg2;
   let Inst{10-5}  = 0b111111;
   let Inst{4-0}   = 0b00000;
+}
+
+def TRNCF_SUW32_r : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2),
+                             "trncf.suw $reg2, $reg3",
+                             [(set (i32 GPR:$reg3),
+                                   (fp_to_uint (f32 GPR:$reg2)))]> {
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x440;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = 0b10001;
+}
+
+def CVTF_UWS32_r : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2),
+                            "cvtf.uws $reg2, $reg3",
+                            [(set (f32 GPR:$reg3),
+                                  (uint_to_fp (i32 GPR:$reg2)))]> {
+  bits<5> reg2;
+  bits<5> reg3;
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0x442;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = 0b10000;
+}
+
+let isCompare = 1, Defs = [PSW], hasSideEffects = 1 in
+def CMPF_S32 : InstRH32<(outs), (ins fcond4:$fcond, GPR:$lhs, GPR:$rhs),
+                        "cmpf.s $fcond, $lhs, $rhs, 0", []> {
+  bits<4> fcond;
+  bits<5> lhs;
+  bits<5> rhs;
+  let Inst{31}    = 0;
+  let Inst{30-27} = fcond;
+  let Inst{26-16} = 0x420;
+  let Inst{15-11} = lhs;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = rhs;
+}
+
+let Uses = [PSW], Defs = [PSW], hasSideEffects = 1 in
+def TRFSR32 : InstRH32<(outs), (ins), "trfsr", []> {
+  let Inst{31-16} = 0x0400;
+  let Inst{15-0}  = 0x07E0;
 }
 
 def : Pat<(f32 (bitconvert (i32 GPR:$src))),

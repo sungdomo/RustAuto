@@ -29,6 +29,8 @@ class TriCoreSubtarget : public TriCoreGenSubtargetInfo {
   bool HasTC18 = false;
   bool HasFPU = false;
 
+  TriCoreSubtarget &initializeSubtargetDependencies(StringRef CPU, StringRef FS);
+
   TriCoreInstrInfo InstrInfo;
   TriCoreFrameLowering FrameLowering;
   TriCoreTargetLowering TLInfo;
@@ -58,6 +60,8 @@ public:
   bool hasTC162() const { return HasTC162; }
   bool hasTC18() const { return HasTC18; }
   bool hasFPU() const { return HasFPU; }
+
+  bool enableMachineScheduler() const override { return HasTC18; }
 };
 
 } // end namespace llvm

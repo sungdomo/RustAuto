@@ -21,6 +21,7 @@ def TriCoreCallInd : SDNode<"TriCoreISD::CALL_IND", SDT_TriCoreCall,
 
 def HasFPU : Predicate<"Subtarget->hasFPU()">,
              AssemblerPredicate<(all_of FeatureFPU)>;
+def OptForSize : Predicate<"CurDAG->shouldOptForSize()">;
 
 def SDT_TriCoreFCmp : SDTypeProfile<1, 2, [SDTCisVT<0, i32>,
                                            SDTCisVT<1, f32>,
@@ -145,6 +146,59 @@ def MOV_AA16 : InstTC16<(outs AddrRegs:$rd), (ins AddrRegs:$rs),
   let Inst{15-12} = rs;
   let isAsCheapAsAMove = 1;
 }
+
+let Predicates = [OptForSize], AddedComplexity = 2 in {
+class InstTC16_ALU2<bits<8> op1, string mnemonic, SDNode OpNode>
+    : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
+               !strconcat(mnemonic, " $rd, $rs2"),
+               [(set (i32 DataRegs:$rd),
+                     (OpNode (i32 DataRegs:$rs1), (i32 DataRegs:$rs2)))]> {
+  bits<4> rd;
+  bits<4> rs2;
+  let Constraints = "$rd = $rs1";
+  let Inst{7-0}   = op1;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = rs2;
+}
+
+def ADD16_rr : InstTC16_ALU2<0x42, "add", add>;
+def SUB16_rr : InstTC16_ALU2<0xA2, "sub", sub>;
+def AND16_rr : InstTC16_ALU2<0x26, "and", and>;
+def OR16_rr  : InstTC16_ALU2<0xA6, "or",  or>;
+def XOR16_rr : InstTC16_ALU2<0xC6, "xor", xor>;
+
+def ADD16_ri : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs1, simm4:$imm4),
+                        "add $rd, $imm4",
+                        [(set (i32 DataRegs:$rd),
+                              (add (i32 DataRegs:$rs1), simm4_imm:$imm4))]> {
+  bits<4> rd;
+  bits<4> imm4;
+  let Constraints = "$rd = $rs1";
+  let Inst{7-0}   = 0xC2;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = imm4;
+}
+
+def LD16_w : InstTC16<(outs DataRegs:$rd), (ins AddrRegs:$rs1),
+                      "ld.w $rd, [$rs1]", []> {
+  bits<4> rd;
+  bits<4> rs1;
+  let Inst{7-0}   = 0x54;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = rs1;
+  let mayLoad = 1;
+}
+
+def ST16_w : InstTC16<(outs), (ins AddrRegs:$rs1, DataRegs:$rs2),
+                      "st.w [$rs1], $rs2", []> {
+  bits<4> rs1;
+  bits<4> rs2;
+  let Inst{7-0}   = 0x74;
+  let Inst{11-8}  = rs2;
+  let Inst{15-12} = rs1;
+  let mayStore = 1;
+}
+} // Predicates = [OptForSize]
 
 //===----------------------------------------------------------------------===//
 // 32-bit Constants, Cross-Class Moves & Stack Address Generation
@@ -539,6 +593,13 @@ defm : TriCoreStorePats<store, ST32_w>;
 defm : TriCoreStorePats<truncstorei8, ST32_b>;
 defm : TriCoreStorePats<truncstorei16, ST32_h>;
 
+let Predicates = [OptForSize], AddedComplexity = 2 in {
+def : Pat<(i32 (load DataRegs:$ptr)),
+          (LD16_w (MOV_A32_rd DataRegs:$ptr))>;
+def : Pat<(store (i32 DataRegs:$val), DataRegs:$ptr),
+          (ST16_w (MOV_A32_rd DataRegs:$ptr), DataRegs:$val)>;
+}
+
 def DSYNC : InstTC32<(outs), (ins), "dsync", [(atomic_fence timm, timm)]> {
   let Inst{7-0}   = 0x0D;
   let Inst{21-8}  = 0;
@@ -818,6 +879,13 @@ def : Pat<(store (f32 DataRegs:$val), DataRegs:$ptr),
           (ST32_w (MOV_A32_rd DataRegs:$ptr), 0, DataRegs:$val)>;
 def : Pat<(store (f32 DataRegs:$val), (add DataRegs:$ptr, simm10_imm:$off)),
           (ST32_w (MOV_A32_rd DataRegs:$ptr), simm10_imm:$off, DataRegs:$val)>;
+
+let Predicates = [HasFPU, OptForSize], AddedComplexity = 2 in {
+def : Pat<(f32 (load DataRegs:$ptr)),
+          (LD16_w (MOV_A32_rd DataRegs:$ptr))>;
+def : Pat<(store (f32 DataRegs:$val), DataRegs:$ptr),
+          (ST16_w (MOV_A32_rd DataRegs:$ptr), DataRegs:$val)>;
+}
 
 def : Pat<(f32 (select (i32 DataRegs:$cond), (f32 DataRegs:$tval),
                        (f32 DataRegs:$fval))),

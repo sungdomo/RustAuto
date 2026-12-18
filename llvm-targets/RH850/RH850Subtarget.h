@@ -32,6 +32,8 @@ class RH850Subtarget : public RH850GenSubtargetInfo {
   bool HasSIMD = false;
   bool HasHV = false;
 
+  RH850Subtarget &initializeSubtargetDependencies(StringRef CPU, StringRef FS);
+
   RH850InstrInfo InstrInfo;
   RH850FrameLowering FrameLowering;
   RH850TargetLowering TLInfo;
@@ -64,6 +66,8 @@ public:
   bool hasFPU() const { return HasFPU; }
   bool hasSIMD() const { return HasSIMD; }
   bool hasHV() const { return HasHV; }
+
+  bool enableMachineScheduler() const override { return HasG4MH; }
 };
 
 } // end namespace llvm

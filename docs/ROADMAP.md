@@ -16,7 +16,7 @@
 - [x] Complete core TriCore ISA bit encodings in `TriCoreInstrInfo.td` verified on `qemu-system-tricore` (`tc37x`).
 - [x] Implement `TriCoreTargetMachine`, `TriCoreISelLowering`, `TriCoreFrameLowering` (hardware CSA upper-context awareness + stack frames), and `TriCoreAsmPrinter` / direct MC ELF emission.
 - [x] Compile `#![no_std]` + `#![no_main]` Rust crates (arithmetic, control flow, MMIO `volatile`, structs, static `.data`/`.bss` globals) and run automated CI tests on `qemu-system-tricore` (`tc37x`).
-- [x] Implement RH850 `RH850InstrInfo.td` core ISA encodings, `RH850ISelLowering`, and `RH850FrameLowering`; [ ] lock full vendor-manual extensions + `prepare`/`dispose` frame compression.
+- [x] Implement RH850 `RH850InstrInfo.td` core ISA encodings, `RH850ISelLowering`, `RH850FrameLowering` (`prepare`/`dispose` frame compression), and `sld.w`/`sst.w`; [ ] lock remaining vendor-manual extensions against EVB hardware.
 
 **Exit Gate**: `rustc` compiles `no_std` Rust functions to TriCore and RH850 assembly/objects; [ ] differential C↔Rust ABI tests against physical TASKING / CC-RH compilers.
 
@@ -31,8 +31,8 @@
 ---
 
 ## Phase 3 — Commercial Optimization & Safety Hardening (Months 9–15)
-- [x] Validate optimization matrix (`-O0`, `-O2`, `-Oz`) across all 4 targets; [ ] tune 16-bit short instruction selection and RH850 `prepare`/`dispose` + `sld`/`sst` via `ep` for CoreMark / Flash budgets.
-- [ ] Dual-issue scheduling model (`SchedMachineModel`) for TriCore TC1.8 and RH850 G4MH.
+- [x] Validate optimization matrix (`-O0`, `-O2`, `-Oz`), TriCore 16-bit compressed ISA (`add`/`sub`/`and`/`or`/`xor`/`ld.w`/`st.w`), and RH850 `prepare`/`dispose` + `sld.w`/`sst.w` + short `mov`/`add` encoding; [ ] benchmark CoreMark & AUTOSAR Flash sizes against commercial targets.
+- [x] Dual-issue scheduling model (`SchedMachineModel`: `TC18Model` for TriCore TC1.8 and `RH850G4MHModel` for RH850 G4MH).
 - [x] Hardware single-precision FPU (`+fpu`) and interrupt instructions (`disable`/`enable`/`rfe`, `di`/`ei`/`eiret`), stack depth analysis (`-Z emit-stack-sizes`), and bit-identical reproducible build verification (`make test-safety`).
 
 ---

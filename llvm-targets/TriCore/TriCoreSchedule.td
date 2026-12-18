@@ -1,0 +1,73 @@
+//===-- TriCoreSchedule.td - TriCore TC1.8 Dual-Issue Model -*- tablegen -*-===//
+//
+// Part of the RustAuto Project.
+//
+//===----------------------------------------------------------------------===//
+//
+// TriCore TC1.8 (AURIX TC4xx) in-order dual-issue execution pipelines:
+//   - IP (Integer Pipeline): data ALU, multiply, bit ops, selects
+//   - LS (Load/Store Pipeline): memory ops, LEA, address arithmetic/moves
+//   - LP (Loop/Branch Pipeline): branches, calls, returns
+//   - FPU (Floating-Point Pipeline): single-precision IEEE-754 arithmetic
+//
+//===----------------------------------------------------------------------===//
+
+def TC18Model : SchedMachineModel {
+  let IssueWidth = 2;
+  let MicroOpBufferSize = 0;
+  let LoopMicroOpBufferSize = 0;
+  let LoadLatency = 2;
+  let MispredictPenalty = 4;
+  let CompleteModel = 0;
+}
+
+let SchedModel = TC18Model in {
+
+def TC18IPUnit  : ProcResource<1>;
+def TC18LSUnit  : ProcResource<1>;
+def TC18LPUnit  : ProcResource<1>;
+def TC18FPUUnit : ProcResource<1>;
+
+def WriteTC18ALU   : SchedWriteRes<[TC18IPUnit]>  { let Latency = 1; }
+def WriteTC18Mul   : SchedWriteRes<[TC18IPUnit]>  { let Latency = 2; }
+def WriteTC18Load  : SchedWriteRes<[TC18LSUnit]>  { let Latency = 2; }
+def WriteTC18Store : SchedWriteRes<[TC18LSUnit]>  { let Latency = 1; }
+def WriteTC18Addr  : SchedWriteRes<[TC18LSUnit]>  { let Latency = 1; }
+def WriteTC18Br    : SchedWriteRes<[TC18LPUnit]>  { let Latency = 1; }
+def WriteTC18FPU   : SchedWriteRes<[TC18FPUUnit]> { let Latency = 3; }
+def WriteTC18FDiv  : SchedWriteRes<[TC18FPUUnit]> { let Latency = 12; }
+
+def : InstRW<[WriteTC18ALU], (instregex
+  "^NOP16$", "^DEBUG16$", "^MOV16_ri$", "^MOV16_rr$",
+  "^MOV32_ri$", "^MOVH32_ri$", "^MOVH32_sym$",
+  "^ADDI32_ri$", "^ADDI32_sym$",
+  "^ADD32_rr$", "^SUB32_rr$", "^NEG32_r$",
+  "^AND32_rr$", "^OR32_rr$", "^XOR32_rr$",
+  "^SH32_rr$", "^SHA32_rr$",
+  "^EQ32_rr$", "^NE32_rr$", "^LT32_rr$", "^LTU32_rr$", "^SEL32_rrr$",
+  "^ADD16_rr$", "^ADD16_ri$", "^SUB16_rr$",
+  "^AND16_rr$", "^OR16_rr$", "^XOR16_rr$",
+  "^MTCR32$", "^ENABLE$", "^DISABLE$", "^DSYNC$", "^ISYNC$"
+)>;
+
+def : InstRW<[WriteTC18Mul], (instrs MUL32_rr)>;
+
+def : InstRW<[WriteTC18Addr], (instrs
+  MOV_AA16, MOV_A32_rd, MOV_D32_ra, LEA32
+)>;
+
+def : InstRW<[WriteTC18Load], (instregex "^LD16_w$", "^LD32_")>;
+def : InstRW<[WriteTC18Store], (instregex "^ST16_w$", "^ST32_")>;
+
+def : InstRW<[WriteTC18Br], (instrs
+  RET16, RFE16, J32, JEQ32_rr, JNE32_rr, JLT32_rr, JLTU32_rr, JGE32_rr, JGEU32_rr,
+  CALL32, CALLI32_a, JI16_a
+)>;
+
+def : InstRW<[WriteTC18FPU], (instrs
+  ADDF32_rr, SUBF32_rr, MULF32_rr, CMPF32_rr,
+  FTOIZ32_r, ITOF32_r, UTOF32_r, FTOUZ32_r
+)>;
+def : InstRW<[WriteTC18FDiv], (instrs DIVF32_rr)>;
+
+} // SchedModel = TC18Model

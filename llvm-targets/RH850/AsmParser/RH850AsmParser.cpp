@@ -280,6 +280,18 @@ bool RH850AsmParser::matchAndEmitInstruction(
     Inst.addOperand(MCOperand::createReg(op(2).getReg()));
     Inst.addOperand(MCOperand::createReg(op(1).getMemBase()));
     Inst.addOperand(MCOperand::createImm(Off));
+  } else if (Mnemonic == "sld.w" && Operands.size() == 3 && op(1).isMem() &&
+             op(2).isReg()) {
+    if (op(1).getMemBase().id() != RH850::R30)
+      return Parser.Error(op(1).getStartLoc(), "sld.w requires [ep] (r30) base");
+    int64_t Off = 0;
+    if (!op(1).getMemOffset()->evaluateAsAbsolute(Off) || Off < 0 ||
+        Off > 252 || (Off & 3) != 0)
+      return Parser.Error(op(1).getStartLoc(),
+                          "sld.w offset must be 4-byte aligned in [0, 252]");
+    Inst.setOpcode(RH850::SLD16_w);
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createImm(Off));
   } else if (Mnemonic == "st.w" && Operands.size() == 3 && op(1).isReg() &&
              op(2).isMem()) {
     int64_t Off = 0;
@@ -288,6 +300,18 @@ bool RH850AsmParser::matchAndEmitInstruction(
     Inst.setOpcode(RH850::ST32_w);
     Inst.addOperand(MCOperand::createReg(op(1).getReg()));
     Inst.addOperand(MCOperand::createReg(op(2).getMemBase()));
+    Inst.addOperand(MCOperand::createImm(Off));
+  } else if (Mnemonic == "sst.w" && Operands.size() == 3 && op(1).isReg() &&
+             op(2).isMem()) {
+    if (op(2).getMemBase().id() != RH850::R30)
+      return Parser.Error(op(2).getStartLoc(), "sst.w requires [ep] (r30) base");
+    int64_t Off = 0;
+    if (!op(2).getMemOffset()->evaluateAsAbsolute(Off) || Off < 0 ||
+        Off > 252 || (Off & 3) != 0)
+      return Parser.Error(op(2).getStartLoc(),
+                          "sst.w offset must be 4-byte aligned in [0, 252]");
+    Inst.setOpcode(RH850::SST16_w);
+    Inst.addOperand(MCOperand::createReg(op(1).getReg()));
     Inst.addOperand(MCOperand::createImm(Off));
   } else if (Mnemonic == "addi" && Operands.size() == 4 && op(1).isImm() &&
              op(2).isReg() && op(3).isReg()) {

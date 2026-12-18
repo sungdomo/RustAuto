@@ -22,7 +22,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env verify-tblgen build-llc build-sysroot test-codegen test-rustc test-core test-link test-alloc test-abi test-fpu test-opt-levels test-safety test qemu-smoke clean
+.PHONY: all check-env verify-tblgen build-llc build-sysroot test-codegen test-rustc test-core test-link test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test qemu-smoke clean
 
 all: check-env verify-tblgen test
 
@@ -226,12 +226,12 @@ test-fpu: test-link
 	@mkdir -p build/rustc
 	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 --emit=asm -O --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/fpu_smoke.rs -o build/rustc/fpu_smoke.tricore.s
 	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 --emit=obj -O --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/fpu_smoke.rs -o build/rustc/fpu_smoke.tricore.o
-	for insn in "add\.f" "sub\.f" "mul\.f" "div\.f" "cmp\.f" "itof" "ftoiz" "utof" "ftouz" "disable" "enable"; do \
+	@set -e; for insn in "add\.f" "sub\.f" "mul\.f" "div\.f" "cmp\.f" "itof" "ftoiz" "utof" "ftouz" "disable" "enable"; do \
 		grep -q "$$insn" build/rustc/fpu_smoke.tricore.s; \
 	done
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=asm -O --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/fpu_smoke.rs -o build/rustc/fpu_smoke.rh850.s
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=obj -O --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/fpu_smoke.rs -o build/rustc/fpu_smoke.rh850.o
-	for insn in "addf\.s" "subf\.s" "mulf\.s" "divf\.s" "cvtf\.ws" "trncf\.sw" "di" "ei"; do \
+	@set -e; for insn in "addf\.s" "subf\.s" "mulf\.s" "divf\.s" "cvtf\.ws" "trncf\.sw" "cvtf\.uws" "trncf\.suw" "cmpf\.s" "trfsr" "di" "ei"; do \
 		grep -q "$$insn" build/rustc/fpu_smoke.rh850.s; \
 	done
 	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -O --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/rustc/tricore_fpu_exec.rs -o build/rustc/tricore_fpu_exec.elf
@@ -256,6 +256,27 @@ test-opt-levels: build-sysroot
 		done; \
 	done
 	@echo "Optimization matrix (-O0, -O2, -Oz) passed across all 4 targets."
+
+test-opt-size: test-link test-fpu
+	@mkdir -p build/rustc
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -C opt-level=2 --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/rustc/tricore_exec_smoke.rs -o build/rustc/tricore_exec_o2.elf
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -C opt-level=z --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/rustc/tricore_exec_smoke.rs -o build/rustc/tricore_exec_oz.elf
+	readelf -h build/rustc/tricore_exec_oz.elf | grep -q "Siemens Tricore"
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 --emit=obj -C opt-level=2 --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/nostd_o2.tricore.o
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 --emit=obj -C opt-level=z --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/nostd_oz.tricore.o
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=obj -C opt-level=2 --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/nostd_o2.rh850.o
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=obj -C opt-level=z --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/nostd_oz.rh850.o
+	python3 -c 'import re, subprocess, sys; sz = lambda p: sum(int(m.group(1), 16) for m in re.finditer(r"\.text(?:\.\S+)?\s+PROGBITS\s+[0-9a-f]+\s+[0-9a-f]+\s+([0-9a-f]+)", subprocess.check_output(["readelf", "-S", "-W", p], text=True))); t2, tz, r2, rz = sz("build/rustc/nostd_o2.tricore.o"), sz("build/rustc/nostd_oz.tricore.o"), sz("build/rustc/nostd_o2.rh850.o"), sz("build/rustc/nostd_oz.rh850.o"); print(f"[opt-size] TriCore .text* O2={t2}B Oz={tz}B; RH850 .text* O2={r2}B Oz={rz}B"); sys.exit(0 if tz < t2 and rz < r2 else 1)'
+	gdb-multiarch -batch build/rustc/fpu_smoke.rh850.o -ex "set architecture v850e3v5" -ex "disassemble fpu_conv_cmp" | grep -q "cmpf\.s"
+	gdb-multiarch -batch build/rustc/fpu_smoke.rh850.o -ex "set architecture v850e3v5" -ex "disassemble fpu_conv_cmp" | grep -q "trfsr"
+	gdb-multiarch -batch build/rustc/fpu_smoke.rh850.o -ex "set architecture v850e3v5" -ex "disassemble fpu_conv_cmp" | grep -q "trncf\.suw"
+	gdb-multiarch -batch build/rustc/fpu_smoke.rh850.o -ex "set architecture v850e3v5" -ex "disassemble fpu_conv_cmp" | grep -q "cvtf\.uws"
+	gdb-multiarch -batch build/rustc/rh850_exec_smoke.elf -ex "set architecture v850e3v5" -ex "disassemble rust_main" | grep -q "prepare"
+	gdb-multiarch -batch build/rustc/rh850_exec_smoke.elf -ex "set architecture v850e3v5" -ex "disassemble rust_main" | grep -q "dispose"
+	printf "\tsld.w 8[ep], r6\n\tsst.w r6, 8[ep]\n" | $(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj - -o build/rustc/rh850_short_ep.o
+	$(RUSTC_STAGE1) --target tricore-tc18-unknown-none-eabi --edition 2024 --emit=obj -O --extern core=build/sysroot/tricore-tc18-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc18-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/fpu_smoke.rs -o build/rustc/fpu_tc18_sched.o
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=obj -O --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/fpu_smoke.rs -o build/rustc/fpu_g4mh_sched.o
+	@echo "Code-size compression (-Oz), RH850 prepare/dispose + FPU, and dual-issue scheduler tests passed."
 
 test-safety: test-link
 	@mkdir -p build/rustc

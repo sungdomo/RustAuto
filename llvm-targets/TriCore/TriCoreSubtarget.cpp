@@ -18,13 +18,19 @@ using namespace llvm;
 
 void TriCoreSubtarget::anchor() {}
 
+TriCoreSubtarget &
+TriCoreSubtarget::initializeSubtargetDependencies(StringRef CPU, StringRef FS) {
+  std::string CPUName = CPU.empty() ? "tc37x" : CPU.str();
+  ParseSubtargetFeatures(CPUName, /*TuneCPU=*/CPUName, FS);
+  return *this;
+}
+
 TriCoreSubtarget::TriCoreSubtarget(const Triple &TT, const std::string &CPU,
                                    const std::string &FS,
                                    const TargetMachine &TM)
-    : TriCoreGenSubtargetInfo(TT, CPU, /*TuneCPU=*/CPU, FS), InstrInfo(*this),
+    : TriCoreGenSubtargetInfo(TT, CPU, /*TuneCPU=*/CPU, FS),
+      InstrInfo(initializeSubtargetDependencies(CPU, FS)),
       FrameLowering(*this), TLInfo(TM, *this) {
-  std::string CPUName = CPU.empty() ? "tc37x" : CPU;
-  ParseSubtargetFeatures(CPUName, /*TuneCPU=*/CPUName, FS);
   TSInfo = std::make_unique<SelectionDAGTargetInfo>();
 }
 
