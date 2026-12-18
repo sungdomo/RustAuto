@@ -567,7 +567,19 @@ def ST32_b : InstTC_ST<0x89, 0x20, "st.b">;
 def ST32_h : InstTC_ST<0x89, 0x22, "st.h">;
 def ST32_a : InstTC_ST<0x89, 0x26, "st.a", AddrRegs>;
 
-multiclass TriCoreLoadPats<PatFrag LoadOp, Instruction Inst> {
+let isPseudo = 1, mayStore = 1 in
+def ST_EXT_PSEUDO : InstTC32<(outs), (ins AddrRegs:$rs1, simm10:$off, ExtRegs:$ed),
+                             "# ST_EXT_PSEUDO [$rs1]$off, $ed", []> {
+  let Inst{31-0} = 0;
+}
+
+let isPseudo = 1, mayLoad = 1 in
+def LD_EXT_PSEUDO : InstTC32<(outs ExtRegs:$ed), (ins AddrRegs:$rs1, simm10:$off),
+                             "# LD_EXT_PSEUDO $ed, [$rs1]$off", []> {
+  let Inst{31-0} = 0;
+}
+
+multiclass TriCoreLoadPats<PatFrags LoadOp, Instruction Inst> {
   def : Pat<(i32 (LoadOp DataRegs:$ptr)),
             (Inst (MOV_A32_rd DataRegs:$ptr), 0)>;
   def : Pat<(i32 (LoadOp (add DataRegs:$ptr, simm10_imm:$off))),
@@ -592,6 +604,65 @@ defm : TriCoreLoadPats<extloadi16, LD32_hu>;
 defm : TriCoreStorePats<store, ST32_w>;
 defm : TriCoreStorePats<truncstorei8, ST32_b>;
 defm : TriCoreStorePats<truncstorei16, ST32_h>;
+
+// Hardware Atomic Load/Store Patterns (up to 32-bit; fences inserted by AtomicExpandPass)
+defm : TriCoreLoadPats<atomic_load_32, LD32_w>;
+defm : TriCoreLoadPats<atomic_load_sext_8, LD32_b>;
+defm : TriCoreLoadPats<atomic_load_azext_8, LD32_bu>;
+defm : TriCoreLoadPats<atomic_load_nonext_8, LD32_bu>;
+defm : TriCoreLoadPats<atomic_load_sext_16, LD32_h>;
+defm : TriCoreLoadPats<atomic_load_azext_16, LD32_hu>;
+defm : TriCoreLoadPats<atomic_load_nonext_16, LD32_hu>;
+
+defm : TriCoreStorePats<atomic_store_32, ST32_w>;
+defm : TriCoreStorePats<atomic_store_8, ST32_b>;
+defm : TriCoreStorePats<atomic_store_16, ST32_h>;
+
+let mayLoad = 1, mayStore = 1 in {
+def SWAP32_w : InstTC32<(outs DataRegs:$rd_out),
+                        (ins AddrRegs:$rs1, simm10:$off, DataRegs:$rd),
+                        "swap.w [$rs1]$off, $rd", []> {
+  bits<4>  rd;
+  bits<4>  rs1;
+  bits<10> off;
+  let Constraints = "$rd_out = $rd";
+  let Inst{7-0}   = 0x49;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = rs1;
+  let Inst{21-16} = off{5-0};
+  let Inst{27-22} = 0x20;
+  let Inst{31-28} = off{9-6};
+}
+
+def CMPSWAP32_w : InstTC32<(outs ExtRegs:$ed_out),
+                           (ins AddrRegs:$rs1, simm10:$off, ExtRegs:$ed),
+                           "cmpswap.w [$rs1]$off, $ed", []> {
+  bits<4>  ed;
+  bits<4>  rs1;
+  bits<10> off;
+  let Constraints = "$ed_out = $ed";
+  let Inst{7-0}   = 0x49;
+  let Inst{11-8}  = ed;
+  let Inst{15-12} = rs1;
+  let Inst{21-16} = off{5-0};
+  let Inst{27-22} = 0x23;
+  let Inst{31-28} = off{9-6};
+}
+} // mayLoad = 1, mayStore = 1
+
+def : Pat<(i32 (atomic_swap_i32 DataRegs:$ptr, DataRegs:$val)),
+          (SWAP32_w (MOV_A32_rd DataRegs:$ptr), 0, DataRegs:$val)>;
+
+let isPseudo = 1, usesCustomInserter = 1, mayLoad = 1, mayStore = 1 in
+def ATOMIC_CMP_SWAP_W32_PSEUDO
+    : InstTC16<(outs DataRegs:$old),
+               (ins DataRegs:$ptr, DataRegs:$cmp, DataRegs:$swap),
+               "# ATOMIC_CMP_SWAP_W32 $old, $ptr, $cmp, $swap",
+               [(set (i32 DataRegs:$old),
+                     (atomic_cmp_swap_i32 DataRegs:$ptr, DataRegs:$cmp,
+                                          DataRegs:$swap))]> {
+  let Inst{15-0} = 0;
+}
 
 let Predicates = [OptForSize], AddedComplexity = 2 in {
 def : Pat<(i32 (load DataRegs:$ptr)),

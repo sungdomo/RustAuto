@@ -54,12 +54,15 @@ Safety-related projects **MUST**:
   - TriCore: `disable`, `enable`, `rfe`, `dsync`, `isync`, `mtcr`.
   - RH850: `di`, `ei`, `eiret`, `syncm`, `syncp`, `ldl.w`, `stc.w`.
 - Any `core::arch::asm!` critical-section wrapper must preserve clobber contracts and avoid panicking while interrupts are disabled.
-- `core::sync::atomic::fence` lowers to `dsync` (TriCore) and `syncm` (RH850); sub-32-bit / 32-bit CAS lowers via `createAtomicExpandLegacyPass()`.
+- `core::sync::atomic::fence` lowers to `dsync` (TriCore) and `syncm` (RH850).
+- Hardware single-copy / multi-core atomics up to 32 bits (`max_atomic_width = 32`):
+  - **TriCore**: 8/16/32-bit atomic loads/stores map directly to `ld.*`/`st.*` bracketed by `dsync`; 32-bit `swap` lowers to native `swap.w`; 32-bit CAS lowers natively to `cmpswap.w`; `fetch_*` and 8/16-bit RMWs expand to masked CAS loops over `cmpswap.w` + `dsync`.
+  - **RH850**: 8/16/32-bit atomic loads/stores map directly to `ld.*`/`st.*` bracketed by `syncm`; 32-bit `swap` and CAS lower natively to `ldl.w`/`stc.w` LL/SC retry loops; `fetch_*` and 8/16-bit RMWs expand via CAS loops over `ldl.w`/`stc.w` + `syncm`.
 
-## 6. Known Limitations & Mitigations (Current Phase 3c)
+## 6. Known Limitations & Mitigations (Phase 4a Draft — see `qualification/KNOWN_BUGS.md`)
 
 | ID | Component | Limitation / Scope | Required Mitigation |
 | :--- | :--- | :--- | :--- |
 | KL-01 | Hardware Execution | Automated CI executes TriCore on `qemu-system-tricore` (`tc37x`); RH850 ELF/DWARF/ASM is verified statically (`llvm-dwarfdump`, `gdb-multiarch`, `readelf`), not yet executed on RH850 ISS or EVB. | Do not claim ASIL D target qualification until Renesas RH850 ISS and physical AURIX TC3xx / RH850 EVB test runs pass. |
-| KL-02 | Atomic Widths | Subtarget `setMaxAtomicSizeInBitsSupported(0)` expands complex CAS loops to `compiler_builtins` atomic intrinsics / fence sequences. | Audit interrupt-disabled critical sections for `__atomic_*` usage on single-core vs multi-core AURIX/RH850. |
-| KL-03 | Code-Size / Dual-Issue | Phase 3c enables TriCore 16-bit compressed ISA (`-Oz`), RH850 `prepare`/`dispose` frames + `sld.w`/`sst.w`, and TC1.8 / G4MH dual-issue `SchedMachineModel`. CoreMark / AUTOSAR Flash benchmarks vs proprietary vendor baselines remain to be measured on target hardware. | Validate Flash/RAM budgets against target MCU linker map before release freeze. |
+| KL-02 | 64-bit Atomic Width | Native hardware atomics cover 8-, 16-, and 32-bit types (`max_atomic_width = 32`). 64-bit atomic operations exceed 32 bits and expand to `__atomic_*_8` runtime libcalls. | Restrict hardware-atomic interop to `<= 32`-bit atomics or supply a board-certified interrupt/spinlock-guarded `__atomic_*_8` implementation. |
+| KL-03 | Code-Size / Dual-Issue | Phase 3c enables TriCore 16-bit compressed ISA (`-Oz`), RH850 `prepare`/`dispose` frames + `sld.w`/`sst.w`, and TC1.8 / G4MH dual-issue `SchedMachineModel`. Phase 4a runs a CoreMark-style benchmark kernel on `qemu-system-tricore` and tracks `.text*` size across all 4 targets; commercial hardware baselines remain to be measured. | Validate Flash/RAM budgets against target MCU linker map before release freeze. |

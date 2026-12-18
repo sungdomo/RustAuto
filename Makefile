@@ -22,7 +22,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env verify-tblgen build-llc build-sysroot test-codegen test-rustc test-core test-link test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test qemu-smoke clean
+.PHONY: all check-env verify-tblgen build-llc build-sysroot test-codegen test-rustc test-core test-link test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation package-release test qemu-smoke clean
 
 all: check-env verify-tblgen test
 
@@ -293,6 +293,57 @@ test-safety: test-link
 	gdb-multiarch -batch build/rustc/tricore_exec_smoke.elf -ex "info address _start" -ex "info address rust_main" -ex "info line rust_main" | grep -q "Line "
 	gdb-multiarch -batch build/rustc/rh850_exec_smoke.elf -ex "info address _start" -ex "info address rust_main" -ex "info line rust_main" | grep -q "Line "
 	@echo "Safety gates (.stack_sizes, bit-identical reproducibility, gdb-multiarch DWARF) passed."
+
+test-validation: test-link
+	@mkdir -p build/validation
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 --emit=asm -O --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib tests/validation/val_atomics.rs -o build/validation/val_atomics.tricore.s
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 --emit=obj -O --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib tests/validation/val_atomics.rs -o build/validation/val_atomics.tricore.o
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -O --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/validation/val_atomics.rs -o build/validation/val_atomics.elf
+	grep -q "cmpswap\.w" build/validation/val_atomics.tricore.s
+	grep -q "swap\.w" build/validation/val_atomics.tricore.s
+	grep -q "dsync" build/validation/val_atomics.tricore.s
+	! grep -qE "__(atomic|sync)_" build/validation/val_atomics.tricore.s
+	printf "\tswap.w [a4]0, d2\n\tcmpswap.w [a4]0, e2\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj - -o build/validation/tricore_atomic_mc.o
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=asm -O --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/validation/val_atomics.rs -o build/validation/val_atomics.rh850.s
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=obj -O --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/validation/val_atomics.rs -o build/validation/val_atomics.rh850.o
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -O --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/rh850-u2x/memory.x -C link-arg=build/bsp/rh850_start.o tests/validation/val_atomics.rs -o build/validation/val_atomics.rh850.elf
+	grep -q "ldl\.w" build/validation/val_atomics.rh850.s
+	grep -q "stc\.w" build/validation/val_atomics.rh850.s
+	grep -q "syncm" build/validation/val_atomics.rh850.s
+	! grep -qE "__(atomic|sync)_" build/validation/val_atomics.rh850.s
+	gdb-multiarch -nx -batch build/validation/val_atomics.rh850.elf -ex "set architecture v850e3v5" -ex "disassemble rust_main" | grep -q "ldl\.w"
+	gdb-multiarch -nx -batch build/validation/val_atomics.rh850.elf -ex "set architecture v850e3v5" -ex "disassemble rust_main" | grep -q "stc\.w"
+	$(LLVM_DWARFDUMP) --verify build/validation/val_atomics.elf
+	$(LLVM_DWARFDUMP) --verify build/validation/val_atomics.rh850.elf
+	@rm -f build/validation/reproducibility.sha256
+	@set -e; for tgt in $(SYSROOT_TARGETS); do \
+		for opt in 0 2 z; do \
+			echo "[validation-semantics] $$tgt -C opt-level=$$opt"; \
+			$(RUSTC_STAGE1) --target $$tgt --edition 2024 --emit=obj -C opt-level=$$opt --remap-path-prefix=$$(pwd)=/src --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib tests/validation/val_core_semantics.rs -o build/validation/val_sem_$${tgt}_O$${opt}_a.o; \
+			$(RUSTC_STAGE1) --target $$tgt --edition 2024 --emit=obj -C opt-level=$$opt --remap-path-prefix=$$(pwd)=/src --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib tests/validation/val_core_semantics.rs -o build/validation/val_sem_$${tgt}_O$${opt}_b.o; \
+			cmp -s build/validation/val_sem_$${tgt}_O$${opt}_a.o build/validation/val_sem_$${tgt}_O$${opt}_b.o; \
+			(cd build/validation && sha256sum "val_sem_$${tgt}_O$${opt}_a.o" >> reproducibility.sha256); \
+		done; \
+	done
+	@set -e; for opt in 0 2 z; do \
+		$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -C opt-level=$$opt --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/validation/val_core_semantics.rs -o build/validation/val_core_semantics_O$${opt}.elf; \
+		$(LLVM_DWARFDUMP) --verify build/validation/val_core_semantics_O$${opt}.elf; \
+	done
+	@set -e; for tgt in $(SYSROOT_TARGETS); do \
+		$(RUSTC_STAGE1) --target $$tgt --edition 2024 --emit=obj -C opt-level=2 --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib tests/validation/val_coremark_bench.rs -o build/validation/val_coremark_$${tgt}_O2.o; \
+		$(RUSTC_STAGE1) --target $$tgt --edition 2024 --emit=obj -C opt-level=z --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib tests/validation/val_coremark_bench.rs -o build/validation/val_coremark_$${tgt}_Oz.o; \
+	done
+	python3 -c 'import re, subprocess; sz = lambda p: sum(int(m.group(1), 16) for m in re.finditer(r"\.text(?:\.\S+)?\s+PROGBITS\s+[0-9a-f]+\s+[0-9a-f]+\s+([0-9a-f]+)", subprocess.check_output(["readelf", "-S", "-W", p], text=True))); print("\n".join("[coremark-flash] {}: O2={}B Oz={}B".format(t, sz("build/validation/val_coremark_" + t + "_O2.o"), sz("build/validation/val_coremark_" + t + "_Oz.o")) for t in ["tricore-tc162-unknown-none-eabi","tricore-tc18-unknown-none-eabi","rh850-g3m-unknown-none-eabi","rh850-g4mh-unknown-none-eabi"]))'
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -C opt-level=2 --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/validation/val_coremark_bench.rs -o build/validation/val_coremark_O2.elf
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -C opt-level=z --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/validation/val_coremark_bench.rs -o build/validation/val_coremark_Oz.elf
+	@echo "Validation suite (native atomics, core semantics matrix, CoreMark kernel, SHA-256 repro) passed."
+
+package-release: build-sysroot
+	bash scripts/package-release.sh build/release/rustauto-0.4.0-linux-x86_64.tar.gz build/release/rustauto-0.4.0-linux-x86_64.verify.tar.gz
+	cmp -s build/release/rustauto-0.4.0-linux-x86_64.tar.gz build/release/rustauto-0.4.0-linux-x86_64.verify.tar.gz
+	(cd build/release && sha256sum rustauto-0.4.0-linux-x86_64.tar.gz > rustauto-0.4.0-linux-x86_64.tar.gz.sha256)
+	rm -f build/release/rustauto-0.4.0-linux-x86_64.verify.tar.gz
+	@echo "Reproducible release archive verified via cmp -s and SHA-256."
 
 clean:
 	rm -rf build target

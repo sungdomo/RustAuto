@@ -442,7 +442,7 @@ def ST32_w : InstRH_ST_DispBit16<0b111011, 1, "st.w">;
 def ST32_b : InstRH_ST<0b111010, "st.b">;
 def ST32_h : InstRH_ST_DispBit16<0b111011, 0, "st.h">;
 
-multiclass RH850LoadPats<PatFrag LoadOp, Instruction Inst> {
+multiclass RH850LoadPats<PatFrags LoadOp, Instruction Inst> {
   def : Pat<(i32 (LoadOp GPR:$ptr)), (Inst GPR:$ptr, 0)>;
   def : Pat<(i32 (LoadOp (add GPR:$ptr, simm16_imm:$disp))),
             (Inst GPR:$ptr, simm16_imm:$disp)>;
@@ -465,6 +465,38 @@ defm : RH850LoadPats<extloadi16, LD32_hu>;
 defm : RH850StorePats<store, ST32_w>;
 defm : RH850StorePats<truncstorei8, ST32_b>;
 defm : RH850StorePats<truncstorei16, ST32_h>;
+
+// Hardware Atomic Load/Store Patterns (up to 32-bit; fences inserted by AtomicExpandPass)
+defm : RH850LoadPats<atomic_load_32, LD32_w>;
+defm : RH850LoadPats<atomic_load_sext_8, LD32_b>;
+defm : RH850LoadPats<atomic_load_azext_8, LD32_bu>;
+defm : RH850LoadPats<atomic_load_nonext_8, LD32_bu>;
+defm : RH850LoadPats<atomic_load_sext_16, LD32_h>;
+defm : RH850LoadPats<atomic_load_azext_16, LD32_hu>;
+defm : RH850LoadPats<atomic_load_nonext_16, LD32_hu>;
+
+defm : RH850StorePats<atomic_store_32, ST32_w>;
+defm : RH850StorePats<atomic_store_8, ST32_b>;
+defm : RH850StorePats<atomic_store_16, ST32_h>;
+
+let isPseudo = 1, usesCustomInserter = 1, mayLoad = 1, mayStore = 1,
+    Defs = [PSW] in {
+def ATOMIC_CMP_SWAP_W32_PSEUDO
+    : InstRH16<(outs GPR:$old), (ins GPR:$ptr, GPR:$cmp, GPR:$newval),
+               "-- ATOMIC_CMP_SWAP_W32 $old, $ptr, $cmp, $newval",
+               [(set (i32 GPR:$old),
+                     (atomic_cmp_swap_i32 GPR:$ptr, GPR:$cmp, GPR:$newval))]> {
+  let Inst{15-0} = 0;
+}
+
+def ATOMIC_SWAP_W32_PSEUDO
+    : InstRH16<(outs GPR:$old), (ins GPR:$ptr, GPR:$newval),
+               "-- ATOMIC_SWAP_W32 $old, $ptr, $newval",
+               [(set (i32 GPR:$old),
+                     (atomic_swap_i32 GPR:$ptr, GPR:$newval))]> {
+  let Inst{15-0} = 0;
+}
+}
 
 def LDL_W : InstRH32<(outs GPR:$reg3), (ins GPR:$reg1),
                      "ldl.w [$reg1], $reg3", []> {

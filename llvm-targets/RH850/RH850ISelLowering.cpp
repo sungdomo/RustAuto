@@ -91,7 +91,8 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
 
   setStackPointerRegisterToSaveRestore(RH850::R3);
   setBooleanContents(ZeroOrOneBooleanContent);
-  setMaxAtomicSizeInBitsSupported(0);
+  setMaxAtomicSizeInBitsSupported(32);
+  setMinCmpXchgSizeInBits(32);
 
   for (MVT VT : MVT::integer_valuetypes()) {
     setLoadExtAction(ISD::EXTLOAD, VT, MVT::i1, Promote);
@@ -128,6 +129,11 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::DEBUGTRAP, MVT::Other, Expand);
   setOperationAction(ISD::UBSANTRAP, MVT::Other, Expand);
   setOperationAction(ISD::ATOMIC_FENCE, MVT::Other, Legal);
+  setOperationAction(ISD::ATOMIC_LOAD, MVT::i32, Legal);
+  setOperationAction(ISD::ATOMIC_STORE, MVT::i32, Legal);
+  setOperationAction(ISD::ATOMIC_SWAP, MVT::i32, Legal);
+  setOperationAction(ISD::ATOMIC_CMP_SWAP, MVT::i32, Legal);
+  setOperationAction(ISD::ATOMIC_CMP_SWAP_WITH_SUCCESS, MVT::i32, Expand);
 
   setOperationAction(ISD::GlobalAddress, MVT::i32, Custom);
   setOperationAction(ISD::ConstantPool, MVT::i32, Custom);
@@ -233,6 +239,14 @@ RH850TargetLowering::getRegForInlineAsmConstraint(
   if (Constraint.size() == 1 && Constraint[0] == 'r')
     return std::make_pair(0U, &RH850::GPRRegClass);
   return TargetLowering::getRegForInlineAsmConstraint(TRI, Constraint, VT);
+}
+
+TargetLowering::AtomicExpansionKind
+RH850TargetLowering::shouldExpandAtomicRMWInIR(AtomicRMWInst *RMW) const {
+  if (RMW->getOperation() == AtomicRMWInst::Xchg &&
+      RMW->getType()->getPrimitiveSizeInBits() == 32)
+    return AtomicExpansionKind::None;
+  return AtomicExpansionKind::CmpXChg;
 }
 
 const char *RH850TargetLowering::getTargetNodeName(unsigned Opcode) const {
@@ -575,15 +589,97 @@ SDValue RH850TargetLowering::LowerReturn(
 
 MachineBasicBlock *RH850TargetLowering::EmitInstrWithCustomInserter(
     MachineInstr &MI, MachineBasicBlock *BB) const {
-  assert(MI.getOpcode() == RH850::SELECT_PSEUDO &&
-         "Unexpected instruction in EmitInstrWithCustomInserter");
-
   const TargetInstrInfo &TII = *Subtarget.getInstrInfo();
   DebugLoc DL = MI.getDebugLoc();
   const BasicBlock *LLVM_BB = BB->getBasicBlock();
   MachineFunction::iterator It = ++BB->getIterator();
-
   MachineFunction *MF = BB->getParent();
+
+  if (MI.getOpcode() == RH850::ATOMIC_CMP_SWAP_W32_PSEUDO) {
+    Register OldReg = MI.getOperand(0).getReg();
+    Register PtrReg = MI.getOperand(1).getReg();
+    Register CmpReg = MI.getOperand(2).getReg();
+    Register NewReg = MI.getOperand(3).getReg();
+
+    MachineRegisterInfo &MRI = MF->getRegInfo();
+    Register TmpIn = MRI.createVirtualRegister(&RH850::GPRRegClass);
+    Register StatusReg = MRI.createVirtualRegister(&RH850::GPRRegClass);
+
+    MachineBasicBlock *LoopMBB = MF->CreateMachineBasicBlock(LLVM_BB);
+    MachineBasicBlock *StoreMBB = MF->CreateMachineBasicBlock(LLVM_BB);
+    MachineBasicBlock *ExitMBB = MF->CreateMachineBasicBlock(LLVM_BB);
+    MF->insert(It, LoopMBB);
+    MF->insert(It, StoreMBB);
+    MF->insert(It, ExitMBB);
+
+    ExitMBB->splice(ExitMBB->begin(), BB,
+                    std::next(MachineBasicBlock::iterator(MI)), BB->end());
+    ExitMBB->transferSuccessorsAndUpdatePHIs(BB);
+
+    BB->addSuccessor(LoopMBB);
+    LoopMBB->addSuccessor(StoreMBB);
+    LoopMBB->addSuccessor(ExitMBB);
+    StoreMBB->addSuccessor(LoopMBB);
+    StoreMBB->addSuccessor(ExitMBB);
+
+    BuildMI(LoopMBB, DL, TII.get(RH850::LDL_W), OldReg).addReg(PtrReg);
+    BuildMI(LoopMBB, DL, TII.get(RH850::CMP16_rr))
+        .addReg(OldReg)
+        .addReg(CmpReg);
+    BuildMI(LoopMBB, DL, TII.get(RH850::BNE16)).addMBB(ExitMBB);
+
+    BuildMI(StoreMBB, DL, TII.get(TargetOpcode::COPY), TmpIn).addReg(NewReg);
+    BuildMI(StoreMBB, DL, TII.get(RH850::STC_W), StatusReg)
+        .addReg(TmpIn)
+        .addReg(PtrReg);
+    BuildMI(StoreMBB, DL, TII.get(RH850::CMP16_rr))
+        .addReg(StatusReg)
+        .addReg(RH850::R0);
+    BuildMI(StoreMBB, DL, TII.get(RH850::BEQ16)).addMBB(LoopMBB);
+
+    MI.eraseFromParent();
+    return ExitMBB;
+  }
+
+  if (MI.getOpcode() == RH850::ATOMIC_SWAP_W32_PSEUDO) {
+    Register OldReg = MI.getOperand(0).getReg();
+    Register PtrReg = MI.getOperand(1).getReg();
+    Register NewReg = MI.getOperand(2).getReg();
+
+    MachineRegisterInfo &MRI = MF->getRegInfo();
+    Register TmpIn = MRI.createVirtualRegister(&RH850::GPRRegClass);
+    Register StatusReg = MRI.createVirtualRegister(&RH850::GPRRegClass);
+
+    MachineBasicBlock *LoopMBB = MF->CreateMachineBasicBlock(LLVM_BB);
+    MachineBasicBlock *ExitMBB = MF->CreateMachineBasicBlock(LLVM_BB);
+    MF->insert(It, LoopMBB);
+    MF->insert(It, ExitMBB);
+
+    ExitMBB->splice(ExitMBB->begin(), BB,
+                    std::next(MachineBasicBlock::iterator(MI)), BB->end());
+    ExitMBB->transferSuccessorsAndUpdatePHIs(BB);
+
+    BB->addSuccessor(LoopMBB);
+    LoopMBB->addSuccessor(LoopMBB);
+    LoopMBB->addSuccessor(ExitMBB);
+
+    BuildMI(LoopMBB, DL, TII.get(RH850::LDL_W), OldReg).addReg(PtrReg);
+    BuildMI(LoopMBB, DL, TII.get(TargetOpcode::COPY), TmpIn).addReg(NewReg);
+    BuildMI(LoopMBB, DL, TII.get(RH850::STC_W), StatusReg)
+        .addReg(TmpIn)
+        .addReg(PtrReg);
+    BuildMI(LoopMBB, DL, TII.get(RH850::CMP16_rr))
+        .addReg(StatusReg)
+        .addReg(RH850::R0);
+    BuildMI(LoopMBB, DL, TII.get(RH850::BEQ16)).addMBB(LoopMBB);
+
+    MI.eraseFromParent();
+    return ExitMBB;
+  }
+
+  assert(MI.getOpcode() == RH850::SELECT_PSEUDO &&
+         "Unexpected instruction in EmitInstrWithCustomInserter");
+
   MachineBasicBlock *FalseMBB = MF->CreateMachineBasicBlock(LLVM_BB);
   MachineBasicBlock *SinkMBB = MF->CreateMachineBasicBlock(LLVM_BB);
   MF->insert(It, FalseMBB);

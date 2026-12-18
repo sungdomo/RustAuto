@@ -56,7 +56,8 @@ def : InstRW<[WriteTC18Addr], (instrs
   MOV_AA16, MOV_A32_rd, MOV_D32_ra, LEA32
 )>;
 
-def : InstRW<[WriteTC18Load], (instregex "^LD16_w$", "^LD32_")>;
+def : InstRW<[WriteTC18Load], (instregex "^LD16_w$", "^LD32_", "^SWAP32_w$",
+                                          "^CMPSWAP32_w$")>;
 def : InstRW<[WriteTC18Store], (instregex "^ST16_w$", "^ST32_")>;
 
 def : InstRW<[WriteTC18Br], (instrs

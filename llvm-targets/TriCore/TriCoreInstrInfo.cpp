@@ -51,6 +51,17 @@ void TriCoreInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
         .addReg(SrcReg, getKillRegState(KillSrc));
     return;
   }
+  if (TriCore::ExtRegsRegClass.contains(DestReg, SrcReg)) {
+    Register DestLo = RI.getSubReg(DestReg, TriCore::subreg_even);
+    Register DestHi = RI.getSubReg(DestReg, TriCore::subreg_odd);
+    Register SrcLo = RI.getSubReg(SrcReg, TriCore::subreg_even);
+    Register SrcHi = RI.getSubReg(SrcReg, TriCore::subreg_odd);
+    BuildMI(MBB, I, DL, get(TriCore::MOV16_rr), DestLo)
+        .addReg(SrcLo, getKillRegState(KillSrc));
+    BuildMI(MBB, I, DL, get(TriCore::MOV16_rr), DestHi)
+        .addReg(SrcHi, getKillRegState(KillSrc));
+    return;
+  }
   if (TriCore::AddrRegsRegClass.contains(DestReg, SrcReg)) {
     BuildMI(MBB, I, DL, get(TriCore::MOV_AA16), DestReg)
         .addReg(SrcReg, getKillRegState(KillSrc));
@@ -100,6 +111,14 @@ void TriCoreInstrInfo::storeRegToStackSlot(
         .addMemOperand(MMO);
     return;
   }
+  if (TriCore::ExtRegsRegClass.hasSubClassEq(RC)) {
+    BuildMI(MBB, I, DL, get(TriCore::ST_EXT_PSEUDO))
+        .addFrameIndex(FrameIndex)
+        .addImm(0)
+        .addReg(SrcReg, getKillRegState(IsKill))
+        .addMemOperand(MMO);
+    return;
+  }
   llvm_unreachable("Unsupported register class in storeRegToStackSlot");
 }
 
@@ -125,6 +144,13 @@ void TriCoreInstrInfo::loadRegFromStackSlot(
   }
   if (TriCore::AddrRegsRegClass.hasSubClassEq(RC)) {
     BuildMI(MBB, I, DL, get(TriCore::LD32_a), DestReg)
+        .addFrameIndex(FrameIndex)
+        .addImm(0)
+        .addMemOperand(MMO);
+    return;
+  }
+  if (TriCore::ExtRegsRegClass.hasSubClassEq(RC)) {
+    BuildMI(MBB, I, DL, get(TriCore::LD_EXT_PSEUDO), DestReg)
         .addFrameIndex(FrameIndex)
         .addImm(0)
         .addMemOperand(MMO);
@@ -226,11 +252,56 @@ unsigned TriCoreInstrInfo::removeBranch(MachineBasicBlock &MBB,
 }
 
 bool TriCoreInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+  MachineBasicBlock &MBB = *MI.getParent();
+  DebugLoc DL = MI.getDebugLoc();
+
+  if (MI.getOpcode() == TriCore::ST_EXT_PSEUDO) {
+    Register Base = MI.getOperand(0).getReg();
+    int64_t Off = MI.getOperand(1).getImm();
+    Register Src = MI.getOperand(2).getReg();
+    Register Lo = RI.getSubReg(Src, TriCore::subreg_even);
+    Register Hi = RI.getSubReg(Src, TriCore::subreg_odd);
+    if (!isInt<10>(Off + 4)) {
+      BuildMI(MBB, MI, DL, get(TriCore::LEA32), TriCore::A3)
+          .addReg(Base)
+          .addImm(Off);
+      Base = TriCore::A3;
+      Off = 0;
+    }
+    BuildMI(MBB, MI, DL, get(TriCore::ST32_w))
+        .addReg(Base)
+        .addImm(Off)
+        .addReg(Lo);
+    BuildMI(MBB, MI, DL, get(TriCore::ST32_w))
+        .addReg(Base)
+        .addImm(Off + 4)
+        .addReg(Hi);
+    MI.eraseFromParent();
+    return true;
+  }
+
+  if (MI.getOpcode() == TriCore::LD_EXT_PSEUDO) {
+    Register Dest = MI.getOperand(0).getReg();
+    Register Base = MI.getOperand(1).getReg();
+    int64_t Off = MI.getOperand(2).getImm();
+    Register Lo = RI.getSubReg(Dest, TriCore::subreg_even);
+    Register Hi = RI.getSubReg(Dest, TriCore::subreg_odd);
+    if (!isInt<10>(Off + 4)) {
+      BuildMI(MBB, MI, DL, get(TriCore::LEA32), TriCore::A3)
+          .addReg(Base)
+          .addImm(Off);
+      Base = TriCore::A3;
+      Off = 0;
+    }
+    BuildMI(MBB, MI, DL, get(TriCore::LD32_w), Lo).addReg(Base).addImm(Off);
+    BuildMI(MBB, MI, DL, get(TriCore::LD32_w), Hi).addReg(Base).addImm(Off + 4);
+    MI.eraseFromParent();
+    return true;
+  }
+
   if (MI.getOpcode() != TriCore::CALLI32_d)
     return false;
 
-  MachineBasicBlock &MBB = *MI.getParent();
-  DebugLoc DL = MI.getDebugLoc();
   Register TargetReg = MI.getOperand(0).getReg();
   bool KillTarget = MI.getOperand(0).isKill();
 

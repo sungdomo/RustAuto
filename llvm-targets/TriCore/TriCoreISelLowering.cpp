@@ -6,10 +6,12 @@
 
 #include "TriCoreISelLowering.h"
 #include "MCTargetDesc/TriCoreMCTargetDesc.h"
+#include "TriCoreInstrInfo.h"
 #include "TriCoreSubtarget.h"
 #include "llvm/CodeGen/CallingConvLower.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/SelectionDAG.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -104,7 +106,8 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
 
   setStackPointerRegisterToSaveRestore(TriCore::A10);
   setBooleanContents(ZeroOrOneBooleanContent);
-  setMaxAtomicSizeInBitsSupported(0);
+  setMaxAtomicSizeInBitsSupported(32);
+  setMinCmpXchgSizeInBits(32);
 
   for (MVT VT : MVT::integer_valuetypes()) {
     setLoadExtAction(ISD::EXTLOAD, VT, MVT::i1, Promote);
@@ -141,6 +144,11 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::DEBUGTRAP, MVT::Other, Expand);
   setOperationAction(ISD::UBSANTRAP, MVT::Other, Expand);
   setOperationAction(ISD::ATOMIC_FENCE, MVT::Other, Legal);
+  setOperationAction(ISD::ATOMIC_LOAD, MVT::i32, Legal);
+  setOperationAction(ISD::ATOMIC_STORE, MVT::i32, Legal);
+  setOperationAction(ISD::ATOMIC_SWAP, MVT::i32, Legal);
+  setOperationAction(ISD::ATOMIC_CMP_SWAP, MVT::i32, Legal);
+  setOperationAction(ISD::ATOMIC_CMP_SWAP_WITH_SUCCESS, MVT::i32, Expand);
 
   setOperationAction(ISD::GlobalAddress, MVT::i32, Custom);
   setOperationAction(ISD::ConstantPool, MVT::i32, Custom);
@@ -255,6 +263,50 @@ TriCoreTargetLowering::getRegForInlineAsmConstraint(
     }
   }
   return TargetLowering::getRegForInlineAsmConstraint(TRI, Constraint, VT);
+}
+
+TargetLowering::AtomicExpansionKind
+TriCoreTargetLowering::shouldExpandAtomicRMWInIR(AtomicRMWInst *RMW) const {
+  if (RMW->getOperation() == AtomicRMWInst::Xchg &&
+      RMW->getType()->getPrimitiveSizeInBits() == 32)
+    return AtomicExpansionKind::None;
+  return AtomicExpansionKind::CmpXChg;
+}
+
+MachineBasicBlock *TriCoreTargetLowering::EmitInstrWithCustomInserter(
+    MachineInstr &MI, MachineBasicBlock *BB) const {
+  assert(MI.getOpcode() == TriCore::ATOMIC_CMP_SWAP_W32_PSEUDO &&
+         "Unexpected instruction in TriCore EmitInstrWithCustomInserter");
+
+  const TargetInstrInfo &TII = *Subtarget.getInstrInfo();
+  DebugLoc DL = MI.getDebugLoc();
+  MachineFunction *MF = BB->getParent();
+  MachineRegisterInfo &MRI = MF->getRegInfo();
+
+  Register OldReg = MI.getOperand(0).getReg();
+  Register PtrReg = MI.getOperand(1).getReg();
+  Register CmpReg = MI.getOperand(2).getReg();
+  Register SwapReg = MI.getOperand(3).getReg();
+
+  Register AddrReg = MRI.createVirtualRegister(&TriCore::AddrRegsRegClass);
+  Register PairIn = MRI.createVirtualRegister(&TriCore::ExtRegsRegClass);
+  Register PairOut = MRI.createVirtualRegister(&TriCore::ExtRegsRegClass);
+
+  BuildMI(*BB, MI, DL, TII.get(TriCore::MOV_A32_rd), AddrReg).addReg(PtrReg);
+  BuildMI(*BB, MI, DL, TII.get(TargetOpcode::REG_SEQUENCE), PairIn)
+      .addReg(SwapReg)
+      .addImm(TriCore::subreg_even)
+      .addReg(CmpReg)
+      .addImm(TriCore::subreg_odd);
+  BuildMI(*BB, MI, DL, TII.get(TriCore::CMPSWAP32_w), PairOut)
+      .addReg(AddrReg)
+      .addImm(0)
+      .addReg(PairIn);
+  BuildMI(*BB, MI, DL, TII.get(TargetOpcode::COPY), OldReg)
+      .addReg(PairOut, 0, TriCore::subreg_even);
+
+  MI.eraseFromParent();
+  return BB;
 }
 
 const char *TriCoreTargetLowering::getTargetNodeName(unsigned Opcode) const {

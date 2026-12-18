@@ -616,4 +616,70 @@ mod tests {
             preview_log(&res.raw_log)
         );
     }
+
+    fn run_validation_tricore_elf(elf_rel_path: &str, expected_d2: u32, timeout_ms: u64) {
+        let elf_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join(elf_rel_path);
+        if !elf_path.exists() {
+            eprintln!(
+                "Skipping validation QEMU test: {} not built yet",
+                elf_path.display()
+            );
+            return;
+        }
+
+        let elf_bytes = fs::read(&elf_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", elf_path.display()));
+        let report = validate_for_arch(&elf_bytes, Architecture::TriCore)
+            .unwrap_or_else(|e| panic!("{} failed TriCore ELF validation: {e}", elf_rel_path));
+        assert_eq!(report.entry, TRICORE_TESTBOARD_ENTRY);
+        let halt_pc = find_symbol_value_elf32(&elf_bytes, "_halt")
+            .expect("failed to inspect ELF symtab")
+            .unwrap_or_else(|| panic!("missing _halt symbol in {}", elf_rel_path));
+
+        let res = run_tricore_elf_smoke_at(&elf_bytes, "tc37x", Some(halt_pc), timeout_ms)
+            .unwrap_or_else(|e| panic!("QEMU execution of {} failed: {e}", elf_rel_path));
+        assert!(
+            res.pc_visited_entry,
+            "expected QEMU trace to visit _start 0x80000000 for {}; log:\n{}",
+            elf_rel_path,
+            preview_log(&res.raw_log)
+        );
+        assert_eq!(
+            res.d2_value,
+            Some(expected_d2),
+            "expected d2 == {} from {}; log:\n{}",
+            expected_d2,
+            elf_rel_path,
+            preview_log(&res.raw_log)
+        );
+    }
+
+    #[test]
+    fn test_validation_tricore_atomics_on_qemu() {
+        run_validation_tricore_elf("build/validation/val_atomics.elf", 37992, 1200);
+    }
+
+    #[test]
+    fn test_validation_tricore_semantics_opt_matrix_on_qemu() {
+        for elf in [
+            "build/validation/val_core_semantics_O0.elf",
+            "build/validation/val_core_semantics_O2.elf",
+            "build/validation/val_core_semantics_Oz.elf",
+        ] {
+            run_validation_tricore_elf(elf, 3546, 1200);
+        }
+    }
+
+    #[test]
+    fn test_validation_tricore_coremark_bench_on_qemu() {
+        for elf in [
+            "build/validation/val_coremark_O2.elf",
+            "build/validation/val_coremark_Oz.elf",
+        ] {
+            run_validation_tricore_elf(elf, 51161, 1200);
+        }
+    }
 }

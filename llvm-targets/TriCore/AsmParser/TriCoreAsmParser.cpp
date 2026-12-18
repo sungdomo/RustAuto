@@ -40,6 +40,11 @@ static constexpr MCPhysReg TriCoreAddrRegs[16] = {
     TriCore::A12, TriCore::A13, TriCore::A14, TriCore::A15,
 };
 
+static constexpr MCPhysReg TriCoreExtRegs[8] = {
+    TriCore::E0, TriCore::E2,  TriCore::E4,  TriCore::E6,
+    TriCore::E8, TriCore::E10, TriCore::E12, TriCore::E14,
+};
+
 static bool isTriCoreDataRegId(MCRegister Reg) {
   for (MCPhysReg R : TriCoreDataRegs)
     if (Reg.id() == R)
@@ -49,6 +54,13 @@ static bool isTriCoreDataRegId(MCRegister Reg) {
 
 static bool isTriCoreAddrRegId(MCRegister Reg) {
   for (MCPhysReg R : TriCoreAddrRegs)
+    if (Reg.id() == R)
+      return true;
+  return false;
+}
+
+static bool isTriCoreExtRegId(MCRegister Reg) {
+  for (MCPhysReg R : TriCoreExtRegs)
     if (Reg.id() == R)
       return true;
   return false;
@@ -89,6 +101,7 @@ public:
 
   bool isDataReg() const { return isReg() && isTriCoreDataRegId(Reg); }
   bool isAddrReg() const { return isReg() && isTriCoreAddrRegId(Reg); }
+  bool isExtReg() const { return isReg() && isTriCoreExtRegId(Reg); }
   bool evalConstImm(int64_t &Val) const {
     return Kind == k_Expr && Part == RelocPart::None &&
            Expr->evaluateAsAbsolute(Val);
@@ -116,6 +129,13 @@ static MCRegister parseTriCoreRegisterName(StringRef Name) {
     unsigned Num = 0;
     if (!StringRef(Lower).drop_front(1).getAsInteger(10, Num) && Num < 16) {
       return (Lower[0] == 'd') ? TriCoreDataRegs[Num] : TriCoreAddrRegs[Num];
+    }
+  }
+  if (Lower.size() >= 2 && Lower[0] == 'e') {
+    unsigned Num = 0;
+    if (!StringRef(Lower).drop_front(1).getAsInteger(10, Num) && Num < 16 &&
+        (Num % 2) == 0) {
+      return TriCoreExtRegs[Num / 2];
     }
   }
   return MCRegister();
@@ -353,6 +373,26 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
     if (!op(1).getMemOffset()->evaluateAsAbsolute(Off))
       return Parser.Error(op(1).getStartLoc(), "expected constant offset");
     Inst.setOpcode(TriCore::ST32_w);
+    Inst.addOperand(MCOperand::createReg(op(1).getMemBase()));
+    Inst.addOperand(MCOperand::createImm(Off));
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+  } else if (Mnemonic == "swap.w" && Operands.size() == 3 && op(1).isMem() &&
+             op(2).isDataReg()) {
+    int64_t Off = 0;
+    if (!op(1).getMemOffset()->evaluateAsAbsolute(Off))
+      return Parser.Error(op(1).getStartLoc(), "expected constant offset");
+    Inst.setOpcode(TriCore::SWAP32_w);
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(1).getMemBase()));
+    Inst.addOperand(MCOperand::createImm(Off));
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+  } else if (Mnemonic == "cmpswap.w" && Operands.size() == 3 &&
+             op(1).isMem() && op(2).isExtReg()) {
+    int64_t Off = 0;
+    if (!op(1).getMemOffset()->evaluateAsAbsolute(Off))
+      return Parser.Error(op(1).getStartLoc(), "expected constant offset");
+    Inst.setOpcode(TriCore::CMPSWAP32_w);
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
     Inst.addOperand(MCOperand::createReg(op(1).getMemBase()));
     Inst.addOperand(MCOperand::createImm(Off));
     Inst.addOperand(MCOperand::createReg(op(2).getReg()));
