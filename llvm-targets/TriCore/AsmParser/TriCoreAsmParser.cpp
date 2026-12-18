@@ -26,6 +26,34 @@ namespace {
 
 enum class RelocPart { None, Hi, Lo };
 
+static constexpr MCPhysReg TriCoreDataRegs[16] = {
+    TriCore::D0,  TriCore::D1,  TriCore::D2,  TriCore::D3,
+    TriCore::D4,  TriCore::D5,  TriCore::D6,  TriCore::D7,
+    TriCore::D8,  TriCore::D9,  TriCore::D10, TriCore::D11,
+    TriCore::D12, TriCore::D13, TriCore::D14, TriCore::D15,
+};
+
+static constexpr MCPhysReg TriCoreAddrRegs[16] = {
+    TriCore::A0,  TriCore::A1,  TriCore::A2,  TriCore::A3,
+    TriCore::A4,  TriCore::A5,  TriCore::A6,  TriCore::A7,
+    TriCore::A8,  TriCore::A9,  TriCore::A10, TriCore::A11,
+    TriCore::A12, TriCore::A13, TriCore::A14, TriCore::A15,
+};
+
+static bool isTriCoreDataRegId(MCRegister Reg) {
+  for (MCPhysReg R : TriCoreDataRegs)
+    if (Reg.id() == R)
+      return true;
+  return false;
+}
+
+static bool isTriCoreAddrRegId(MCRegister Reg) {
+  for (MCPhysReg R : TriCoreAddrRegs)
+    if (Reg.id() == R)
+      return true;
+  return false;
+}
+
 class TriCoreOperand : public MCParsedAsmOperand {
   enum KindTy { k_Token, k_Register, k_Expr, k_Mem } Kind;
   std::string Tok;
@@ -59,12 +87,8 @@ public:
   SMLoc getStartLoc() const override { return Start; }
   SMLoc getEndLoc() const override { return End; }
 
-  bool isDataReg() const {
-    return isReg() && Reg.id() >= TriCore::D0 && Reg.id() <= TriCore::D15;
-  }
-  bool isAddrReg() const {
-    return isReg() && Reg.id() >= TriCore::A0 && Reg.id() <= TriCore::A15;
-  }
+  bool isDataReg() const { return isReg() && isTriCoreDataRegId(Reg); }
+  bool isAddrReg() const { return isReg() && isTriCoreAddrRegId(Reg); }
   bool evalConstImm(int64_t &Val) const {
     return Kind == k_Expr && Part == RelocPart::None &&
            Expr->evaluateAsAbsolute(Val);
@@ -91,7 +115,7 @@ static MCRegister parseTriCoreRegisterName(StringRef Name) {
   if (Lower.size() >= 2 && (Lower[0] == 'd' || Lower[0] == 'a')) {
     unsigned Num = 0;
     if (!StringRef(Lower).drop_front(1).getAsInteger(10, Num) && Num < 16) {
-      return (Lower[0] == 'd') ? (TriCore::D0 + Num) : (TriCore::A0 + Num);
+      return (Lower[0] == 'd') ? TriCoreDataRegs[Num] : TriCoreAddrRegs[Num];
     }
   }
   return MCRegister();
@@ -165,7 +189,7 @@ bool TriCoreAsmParser::parseOperand(OperandVector &Operands) {
     SMLoc RegS, RegE;
     if (parseRegister(BaseReg, RegS, RegE))
       return true;
-    if (BaseReg.id() < TriCore::A0 || BaseReg.id() > TriCore::A15)
+    if (!isTriCoreAddrRegId(BaseReg))
       return Parser.Error(RegS, "expected address register in memory operand");
     if (Parser.getTok().isNot(AsmToken::RBrac))
       return Parser.Error(Parser.getTok().getLoc(), "expected ']'");
@@ -311,6 +335,15 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
     Inst.setOpcode(TriCore::MOV_A32_rd);
     Inst.addOperand(MCOperand::createReg(op(1).getReg()));
     Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+  } else if (Mnemonic == "ld.w" && Operands.size() == 3 && op(1).isDataReg() &&
+             op(2).isMem()) {
+    int64_t Off = 0;
+    if (!op(2).getMemOffset()->evaluateAsAbsolute(Off))
+      return Parser.Error(op(2).getStartLoc(), "expected constant offset");
+    Inst.setOpcode(TriCore::LD32_w);
+    Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(2).getMemBase()));
+    Inst.addOperand(MCOperand::createImm(Off));
   } else if (Mnemonic == "st.w" && Operands.size() == 3 && op(1).isMem() &&
              op(2).isDataReg()) {
     int64_t Off = 0;
@@ -323,6 +356,12 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
   } else if (Mnemonic == "jne" && Operands.size() == 4 &&
              op(1).isDataReg() && op(2).isDataReg() && op(3).isImm()) {
     Inst.setOpcode(TriCore::JNE32_rr);
+    Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createExpr(op(3).getExpr()));
+  } else if (Mnemonic == "jge.u" && Operands.size() == 4 &&
+             op(1).isDataReg() && op(2).isDataReg() && op(3).isImm()) {
+    Inst.setOpcode(TriCore::JGEU32_rr);
     Inst.addOperand(MCOperand::createReg(op(1).getReg()));
     Inst.addOperand(MCOperand::createReg(op(2).getReg()));
     Inst.addOperand(MCOperand::createExpr(op(3).getExpr()));

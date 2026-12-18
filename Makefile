@@ -22,7 +22,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env verify-tblgen build-llc build-sysroot test-codegen test-rustc test-core test-link test qemu-smoke clean
+.PHONY: all check-env verify-tblgen build-llc build-sysroot test-codegen test-rustc test-core test-link test-alloc test-abi test-safety test qemu-smoke clean
 
 all: check-env verify-tblgen test
 
@@ -149,18 +149,20 @@ test-core:
 build-sysroot:
 	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; build stage1 compiler/rustc first." >&2; exit 1)
 	@set -e; for tgt in $(SYSROOT_TARGETS); do \
-		echo "[sysroot] Building core & compiler_builtins for $$tgt"; \
+		echo "[sysroot] Building core, compiler_builtins & alloc for $$tgt"; \
 		mkdir -p build/sysroot/$$tgt; \
 		$(RUSTC_STAGE1) --target $$tgt --crate-name core --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked upstream/rust/library/core/src/lib.rs -o build/sysroot/$$tgt/libcore.rlib; \
 		$(RUSTC_STAGE1) --target $$tgt --crate-name compiler_builtins --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked --cfg 'feature="compiler-builtins"' --cfg 'feature="unmangled-names"' --cfg 'feature="mem"' --cfg intrinsics_enabled --cfg optimizations_enabled --extern core=build/sysroot/$$tgt/libcore.rlib upstream/rust/library/compiler-builtins/compiler-builtins/src/lib.rs -o build/sysroot/$$tgt/libcompiler_builtins.rlib; \
+		$(RUSTC_STAGE1) --target $$tgt --crate-name alloc --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib upstream/rust/library/alloc/src/lib.rs -o build/sysroot/$$tgt/liballoc.rlib; \
 		case "$$tgt" in \
 			tricore-*) expected="Siemens Tricore" ;; \
 			rh850-*) expected="Renesas V850 (using RH850 ABI)" ;; \
 		esac; \
 		readelf -h build/sysroot/$$tgt/libcore.rlib 2>/dev/null | grep -q "$$expected"; \
 		readelf -h build/sysroot/$$tgt/libcompiler_builtins.rlib 2>/dev/null | grep -q "$$expected"; \
+		readelf -h build/sysroot/$$tgt/liballoc.rlib 2>/dev/null | grep -q "$$expected"; \
 	done
-	@echo "Sysroot build passed for all 4 targets."
+	@echo "Sysroot build (core, compiler_builtins, alloc) passed for all 4 targets."
 
 test-link: build-sysroot
 	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; build stage1 compiler/rustc first." >&2; exit 1)
@@ -168,9 +170,10 @@ test-link: build-sysroot
 	@mkdir -p build/bsp build/rustc
 	cp -f build/llvm-rustc/bin/lld upstream/rust/build/x86_64-unknown-linux-gnu/stage1/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld
 	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj bsp/tricore-tc3xx/start_qemu.s -o build/bsp/tricore_start_qemu.o
+	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj bsp/rh850-u2x/start.s -o build/bsp/rh850_start.o
 	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -O --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/rustc/tricore_exec_smoke.rs -o build/rustc/tricore_exec_smoke.elf
 	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -O --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/tricore-tc3xx/memory.x -C link-arg=build/bsp/tricore_start_qemu.o tests/rustc/tricore_exec_smoke.rs -o build/rustc/tricore_exec_tc3xx.elf
-	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -O --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/rh850-u2x/memory.x tests/rustc/rh850_exec_smoke.rs -o build/rustc/rh850_exec_smoke.elf
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -O --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/rh850-u2x/memory.x -C link-arg=build/bsp/rh850_start.o tests/rustc/rh850_exec_smoke.rs -o build/rustc/rh850_exec_smoke.elf
 	readelf -h build/rustc/tricore_exec_smoke.elf | grep -q "EXEC (Executable file)"
 	readelf -h build/rustc/tricore_exec_smoke.elf | grep -q "Siemens Tricore"
 	readelf -h build/rustc/tricore_exec_tc3xx.elf | grep -q "EXEC (Executable file)"
@@ -186,6 +189,54 @@ test-link: build-sysroot
 	$(LLVM_DWARFDUMP) --verify build/rustc/tricore_exec_smoke.elf
 	$(LLVM_DWARFDUMP) --verify build/rustc/rh850_exec_smoke.elf
 	@echo "LLD linking and DWARF verification passed for TriCore and RH850."
+
+test-alloc: build-sysroot
+	@mkdir -p build/rustc
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 --emit=obj -O -L build/sysroot/tricore-tc162-unknown-none-eabi --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib --extern alloc=build/sysroot/tricore-tc162-unknown-none-eabi/liballoc.rlib tests/rustc/alloc_smoke.rs -o build/rustc/alloc_smoke.tricore.o
+	readelf -h build/rustc/alloc_smoke.tricore.o | grep -q "Siemens Tricore"
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=obj -O -L build/sysroot/rh850-g4mh-unknown-none-eabi --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib --extern alloc=build/sysroot/rh850-g4mh-unknown-none-eabi/liballoc.rlib tests/rustc/alloc_smoke.rs -o build/rustc/alloc_smoke.rh850.o
+	readelf -h build/rustc/alloc_smoke.rh850.o | grep -q "Renesas V850 (using RH850 ABI)"
+	@echo "Upstream alloc smoke tests passed for TriCore and RH850."
+
+test-abi: build-sysroot
+	@mkdir -p build/rustc
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 --emit=asm -O --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/abi_vendor_interop.rs -o build/rustc/abi_vendor_interop.tricore.s
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 --emit=obj -O --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/abi_vendor_interop.rs -o build/rustc/abi_vendor_interop.tricore.o
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=asm -O --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/abi_vendor_interop.rs -o build/rustc/abi_vendor_interop.rh850.s
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=obj -O --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/abi_vendor_interop.rs -o build/rustc/abi_vendor_interop.rh850.o
+	@awk '/^tricore_abi_probe:/,/^\\.Lfunc_end/' build/rustc/abi_vendor_interop.tricore.s > build/rustc/tricore_probe.txt
+	grep -q "a4" build/rustc/tricore_probe.txt
+	grep -q "a5" build/rustc/tricore_probe.txt
+	grep -q "d4" build/rustc/tricore_probe.txt
+	grep -q "d5" build/rustc/tricore_probe.txt
+	grep -q "d6" build/rustc/tricore_probe.txt
+	grep -q "d7" build/rustc/tricore_probe.txt
+	grep -q "a2" build/rustc/tricore_probe.txt
+	@awk '/^rh850_abi_probe:/,/^\\.Lfunc_end/' build/rustc/abi_vendor_interop.rh850.s > build/rustc/rh850_probe.txt
+	grep -q "r6" build/rustc/rh850_probe.txt
+	grep -q "r8" build/rustc/rh850_probe.txt
+	grep -q "r9" build/rustc/rh850_probe.txt
+	grep -q "addi 0, r3" build/rustc/rh850_probe.txt
+	grep -q "addi 4, r3" build/rustc/rh850_probe.txt
+	grep -q "r10" build/rustc/rh850_probe.txt
+	grep -q "r11" build/rustc/rh850_probe.txt
+	@echo "Vendor ABI register-pair alignment tests passed for TriCore EABI and RH850 CC-RH."
+
+test-safety: test-link
+	@mkdir -p build/rustc
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 --emit=obj -O -Z emit-stack-sizes --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/tricore_exec_smoke.rs -o build/rustc/tricore_stack.o
+	readelf -S build/rustc/tricore_stack.o | grep -q "\.stack_sizes"
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=obj -O -Z emit-stack-sizes --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/rh850_exec_smoke.rs -o build/rustc/rh850_stack.o
+	readelf -S build/rustc/rh850_stack.o | grep -q "\.stack_sizes"
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 --emit=obj -O --remap-path-prefix=$$(pwd)=/src --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/repro1.tricore.o
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 --emit=obj -O --remap-path-prefix=$$(pwd)=/src --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/repro2.tricore.o
+	cmp -s build/rustc/repro1.tricore.o build/rustc/repro2.tricore.o
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=obj -O --remap-path-prefix=$$(pwd)=/src --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/repro1.rh850.o
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=obj -O --remap-path-prefix=$$(pwd)=/src --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/repro2.rh850.o
+	cmp -s build/rustc/repro1.rh850.o build/rustc/repro2.rh850.o
+	gdb-multiarch -batch build/rustc/tricore_exec_smoke.elf -ex "info address _start" -ex "info address rust_main" -ex "info line rust_main" | grep -q "Line "
+	gdb-multiarch -batch build/rustc/rh850_exec_smoke.elf -ex "info address _start" -ex "info address rust_main" -ex "info line rust_main" | grep -q "Line "
+	@echo "Safety gates (.stack_sizes, bit-identical reproducibility, gdb-multiarch DWARF) passed."
 
 clean:
 	rm -rf build target

@@ -10,6 +10,7 @@
 def CC_TriCore : CallingConv<[
   CCIfType<[i8, i16], CCPromoteToType<i32>>,
   CCCustom<"CC_TriCore_Pointer">,
+  CCCustom<"CC_TriCore_Split64">,
   CCIfType<[i32, f32], CCAssignToReg<[D4, D5, D6, D7]>>,
   CCIfType<[i64, f64], CCAssignToReg<[E4, E6]>>,
   CCAssignToStack<4, 4>

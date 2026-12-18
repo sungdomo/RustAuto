@@ -340,15 +340,43 @@ class InstRH_ST<bits<6> op, string mnemonic>
   let mayStore = 1;
 }
 
-def LD32_w  : InstRH_LD<0b111001, "ld.w">;
+class InstRH_LD_DispBit16<bits<6> op, bit disp0, string mnemonic>
+    : InstRH32<(outs GPR:$reg2), (ins GPR:$reg1, simm16:$disp),
+               !strconcat(mnemonic, " $disp[$reg1], $reg2"), []> {
+  bits<5>  reg1;
+  bits<5>  reg2;
+  bits<16> disp;
+  let Inst{31-17} = disp{15-1};
+  let Inst{16}    = disp0;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = op;
+  let Inst{4-0}   = reg1;
+  let mayLoad = 1;
+}
+
+class InstRH_ST_DispBit16<bits<6> op, bit disp0, string mnemonic>
+    : InstRH32<(outs), (ins GPR:$reg2, GPR:$reg1, simm16:$disp),
+               !strconcat(mnemonic, " $reg2, $disp[$reg1]"), []> {
+  bits<5>  reg1;
+  bits<5>  reg2;
+  bits<16> disp;
+  let Inst{31-17} = disp{15-1};
+  let Inst{16}    = disp0;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = op;
+  let Inst{4-0}   = reg1;
+  let mayStore = 1;
+}
+
+def LD32_w  : InstRH_LD_DispBit16<0b111001, 1, "ld.w">;
 def LD32_b  : InstRH_LD<0b111000, "ld.b">;
 def LD32_bu : InstRH_LD<0b111100, "ld.bu">;
-def LD32_h  : InstRH_LD<0b111001, "ld.h">;
+def LD32_h  : InstRH_LD_DispBit16<0b111001, 0, "ld.h">;
 def LD32_hu : InstRH_LD<0b111101, "ld.hu">;
 
-def ST32_w : InstRH_ST<0b111011, "st.w">;
+def ST32_w : InstRH_ST_DispBit16<0b111011, 1, "st.w">;
 def ST32_b : InstRH_ST<0b111010, "st.b">;
-def ST32_h : InstRH_ST<0b111011, "st.h">;
+def ST32_h : InstRH_ST_DispBit16<0b111011, 0, "st.h">;
 
 multiclass RH850LoadPats<PatFrag LoadOp, Instruction Inst> {
   def : Pat<(i32 (LoadOp GPR:$ptr)), (Inst GPR:$ptr, 0)>;

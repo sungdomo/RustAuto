@@ -20,6 +20,65 @@ using namespace llvm;
 
 #define DEBUG_TYPE "rh850-lower"
 
+static bool CC_RH850_Split64(unsigned ValNo, MVT ValVT, MVT LocVT,
+                             CCValAssign::LocInfo LocInfo,
+                             ISD::ArgFlagsTy ArgFlags, CCState &State) {
+  SmallVectorImpl<CCValAssign> &Pending = State.getPendingLocs();
+  if (!ArgFlags.isSplit() && Pending.empty())
+    return false;
+
+  Pending.push_back(CCValAssign::getPending(ValNo, ValVT, LocVT, LocInfo));
+  if (!ArgFlags.isSplitEnd())
+    return true;
+
+  static const MCPhysReg GprList[] = {RH850::R6, RH850::R7, RH850::R8,
+                                      RH850::R9};
+  auto MarkRemainingAllocated = [&]() {
+    for (MCPhysReg R : GprList)
+      if (!State.isAllocated(R))
+        State.AllocateReg(R);
+  };
+
+  if (Pending.size() == 2) {
+    MCRegister Reg0, Reg1;
+    if (!State.isAllocated(RH850::R6) && !State.isAllocated(RH850::R7)) {
+      Reg0 = State.AllocateReg(RH850::R6);
+      Reg1 = State.AllocateReg(RH850::R7);
+    } else if (!State.isAllocated(RH850::R8) && !State.isAllocated(RH850::R9)) {
+      if (!State.isAllocated(RH850::R7))
+        State.AllocateReg(RH850::R7);
+      Reg0 = State.AllocateReg(RH850::R8);
+      Reg1 = State.AllocateReg(RH850::R9);
+    }
+    if (Reg0 && Reg1) {
+      Pending[0].convertToReg(Reg0);
+      Pending[1].convertToReg(Reg1);
+    } else {
+      MarkRemainingAllocated();
+      for (CCValAssign &VA : Pending)
+        VA.convertToMem(State.AllocateStack(4, Align(4)));
+    }
+  } else {
+    bool Spilled = false;
+    for (CCValAssign &VA : Pending) {
+      if (!Spilled) {
+        if (MCRegister Reg = State.AllocateReg(GprList)) {
+          VA.convertToReg(Reg);
+          continue;
+        }
+        Spilled = true;
+        MarkRemainingAllocated();
+      }
+      VA.convertToMem(State.AllocateStack(4, Align(4)));
+    }
+  }
+
+  for (const CCValAssign &VA : Pending)
+    State.addLoc(VA);
+  Pending.clear();
+  return true;
+}
+
 #include "RH850GenCallingConv.inc"
 
 RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,

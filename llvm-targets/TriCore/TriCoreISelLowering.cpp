@@ -46,6 +46,52 @@ static bool RetCC_TriCore_Pointer(unsigned ValNo, MVT ValVT, MVT LocVT,
   return false;
 }
 
+static bool CC_TriCore_Split64(unsigned ValNo, MVT ValVT, MVT LocVT,
+                               CCValAssign::LocInfo LocInfo,
+                               ISD::ArgFlagsTy ArgFlags, CCState &State) {
+  SmallVectorImpl<CCValAssign> &Pending = State.getPendingLocs();
+  if (!ArgFlags.isSplit() && Pending.empty())
+    return false;
+
+  Pending.push_back(CCValAssign::getPending(ValNo, ValVT, LocVT, LocInfo));
+  if (!ArgFlags.isSplitEnd())
+    return true;
+
+  if (Pending.size() == 2) {
+    MCRegister Reg0, Reg1;
+    if (!State.isAllocated(TriCore::D4) && !State.isAllocated(TriCore::D5)) {
+      Reg0 = State.AllocateReg(TriCore::D4);
+      Reg1 = State.AllocateReg(TriCore::D5);
+    } else if (!State.isAllocated(TriCore::D6) &&
+               !State.isAllocated(TriCore::D7)) {
+      // Leave D5 unallocated so later 32-bit scalar args can backfill it.
+      Reg0 = State.AllocateReg(TriCore::D6);
+      Reg1 = State.AllocateReg(TriCore::D7);
+    }
+    if (Reg0 && Reg1) {
+      Pending[0].convertToReg(Reg0);
+      Pending[1].convertToReg(Reg1);
+    } else {
+      for (CCValAssign &VA : Pending)
+        VA.convertToMem(State.AllocateStack(4, Align(4)));
+    }
+  } else {
+    static const MCPhysReg DRegs[] = {TriCore::D4, TriCore::D5, TriCore::D6,
+                                      TriCore::D7};
+    for (CCValAssign &VA : Pending) {
+      if (MCRegister Reg = State.AllocateReg(DRegs))
+        VA.convertToReg(Reg);
+      else
+        VA.convertToMem(State.AllocateStack(4, Align(4)));
+    }
+  }
+
+  for (const CCValAssign &VA : Pending)
+    State.addLoc(VA);
+  Pending.clear();
+  return true;
+}
+
 #include "TriCoreGenCallingConv.inc"
 
 TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,

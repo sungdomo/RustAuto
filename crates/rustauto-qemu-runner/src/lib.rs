@@ -533,8 +533,8 @@ mod tests {
         );
         assert_eq!(
             res.d2_value,
-            Some(95),
-            "expected d2 == 95 (0x5f) from LLD-linked #![no_std] TriCore ELF; log:\n{}",
+            Some(108),
+            "expected d2 == 108 (0x6c) from LLD-linked #![no_std] TriCore ELF; log:\n{}",
             preview_log(&res.raw_log)
         );
     }

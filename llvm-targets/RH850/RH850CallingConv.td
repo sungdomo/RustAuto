@@ -7,6 +7,7 @@
 // Primary ABI: Renesas CC-RH (arguments in r6-r9, return in r10/r11).
 def CC_RH850_CCRH : CallingConv<[
   CCIfType<[i8, i16], CCPromoteToType<i32>>,
+  CCCustom<"CC_RH850_Split64">,
   CCIfType<[i32, f32], CCAssignToReg<[R6, R7, R8, R9]>>,
   CCAssignToStack<4, 4>
 ]>;
