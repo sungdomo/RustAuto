@@ -41,5 +41,6 @@ add_llvm_target(RH850CodeGen
   RH850
 )
 
+add_subdirectory(AsmParser)
 add_subdirectory(MCTargetDesc)
 add_subdirectory(TargetInfo)

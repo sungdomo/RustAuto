@@ -4,6 +4,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "MCTargetDesc/TriCoreInstPrinter.h"
 #include "MCTargetDesc/TriCoreMCTargetDesc.h"
 #include "TargetInfo/TriCoreTargetInfo.h"
 #include "TriCore.h"
@@ -35,10 +36,50 @@ public:
 
   StringRef getPassName() const override { return "TriCore Assembly Printer"; }
   void emitInstruction(const MachineInstr *MI) override;
+  bool PrintAsmOperand(const MachineInstr *MI, unsigned OpNo,
+                       const char *ExtraCode, raw_ostream &O) override;
+  bool PrintAsmMemoryOperand(const MachineInstr *MI, unsigned OpNo,
+                             const char *ExtraCode, raw_ostream &O) override;
   bool runOnMachineFunction(MachineFunction &MF) override;
 };
 
 } // end anonymous namespace
+
+bool TriCoreAsmPrinter::PrintAsmOperand(const MachineInstr *MI, unsigned OpNo,
+                                        const char *ExtraCode, raw_ostream &O) {
+  if (ExtraCode && ExtraCode[0])
+    return AsmPrinter::PrintAsmOperand(MI, OpNo, ExtraCode, O);
+
+  const MachineOperand &MO = MI->getOperand(OpNo);
+  if (MO.isReg()) {
+    O << TriCoreInstPrinter::getRegisterName(MO.getReg());
+    return false;
+  }
+  if (MO.isImm()) {
+    O << MO.getImm();
+    return false;
+  }
+  if (MO.isGlobal()) {
+    getSymbol(MO.getGlobal())->print(O, MAI);
+    if (MO.getOffset())
+      O << '+' << MO.getOffset();
+    return false;
+  }
+  return AsmPrinter::PrintAsmOperand(MI, OpNo, ExtraCode, O);
+}
+
+bool TriCoreAsmPrinter::PrintAsmMemoryOperand(const MachineInstr *MI,
+                                              unsigned OpNo,
+                                              const char *ExtraCode,
+                                              raw_ostream &O) {
+  if (ExtraCode && ExtraCode[0])
+    return true;
+  const MachineOperand &MO = MI->getOperand(OpNo);
+  if (!MO.isReg())
+    return true;
+  O << '[' << TriCoreInstPrinter::getRegisterName(MO.getReg()) << "]0";
+  return false;
+}
 
 void TriCoreAsmPrinter::emitInstruction(const MachineInstr *MI) {
   MCInst TmpInst;

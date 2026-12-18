@@ -14,7 +14,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env verify-tblgen build-llc test-codegen test-rustc test qemu-smoke clean
+.PHONY: all check-env verify-tblgen build-llc test-codegen test-rustc test-core test qemu-smoke clean
 
 all: check-env verify-tblgen test
 
@@ -118,6 +118,25 @@ test-rustc:
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --emit=obj -O -C overflow-checks=no tests/rustc/phase2a_rustc.rs -o build/rustc/phase2a.rh850.o
 	readelf -h build/rustc/phase2a.rh850.o | grep -q "Renesas V850 (using RH850 ABI)"
 	@echo "Direct stage1 rustc tests passed for TriCore and RH850."
+
+test-core:
+	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; build stage1 compiler/rustc first." >&2; exit 1)
+	@mkdir -p build/sysroot build/rustc
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --crate-name core --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked upstream/rust/library/core/src/lib.rs -o build/sysroot/libcore.tricore.rlib
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --crate-name core --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked upstream/rust/library/core/src/lib.rs -o build/sysroot/libcore.rh850.rlib
+	readelf -h build/sysroot/libcore.tricore.rlib | grep -q "Siemens Tricore"
+	readelf -h build/sysroot/libcore.rh850.rlib | grep -q "Renesas V850 (using RH850 ABI)"
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --crate-name compiler_builtins --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked --cfg 'feature="compiler-builtins"' --cfg 'feature="unmangled-names"' --cfg 'feature="mem"' --cfg intrinsics_enabled --cfg optimizations_enabled --extern core=build/sysroot/libcore.tricore.rlib upstream/rust/library/compiler-builtins/compiler-builtins/src/lib.rs -o build/sysroot/libcompiler_builtins.tricore.rlib
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --crate-name compiler_builtins --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked --cfg 'feature="compiler-builtins"' --cfg 'feature="unmangled-names"' --cfg 'feature="mem"' --cfg intrinsics_enabled --cfg optimizations_enabled --extern core=build/sysroot/libcore.rh850.rlib upstream/rust/library/compiler-builtins/compiler-builtins/src/lib.rs -o build/sysroot/libcompiler_builtins.rh850.rlib
+	readelf -h build/sysroot/libcompiler_builtins.tricore.rlib | grep -q "Siemens Tricore"
+	readelf -h build/sysroot/libcompiler_builtins.rh850.rlib | grep -q "Renesas V850 (using RH850 ABI)"
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 --emit=asm -O --extern core=build/sysroot/libcore.tricore.rlib --extern compiler_builtins=build/sysroot/libcompiler_builtins.tricore.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/nostd_core_smoke.tricore.s
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 --emit=obj -O --extern core=build/sysroot/libcore.tricore.rlib --extern compiler_builtins=build/sysroot/libcompiler_builtins.tricore.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/nostd_core_smoke.tricore.o
+	readelf -h build/rustc/nostd_core_smoke.tricore.o | grep -q "Siemens Tricore"
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=asm -O --extern core=build/sysroot/libcore.rh850.rlib --extern compiler_builtins=build/sysroot/libcompiler_builtins.rh850.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/nostd_core_smoke.rh850.s
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=obj -O --extern core=build/sysroot/libcore.rh850.rlib --extern compiler_builtins=build/sysroot/libcompiler_builtins.rh850.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/nostd_core_smoke.rh850.o
+	readelf -h build/rustc/nostd_core_smoke.rh850.o | grep -q "Renesas V850 (using RH850 ABI)"
+	@echo "Upstream core, compiler_builtins, and #![no_std] tests passed for TriCore and RH850."
 
 clean:
 	rm -rf build target

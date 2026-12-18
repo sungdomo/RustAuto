@@ -25,10 +25,10 @@ index 450b98f20..119f6f6bf 100644
  
  const REQUIRED_COMPONENTS: &[&str] =
 diff --git a/compiler/rustc_llvm/src/lib.rs b/compiler/rustc_llvm/src/lib.rs
-index a565e1fee..88a05855f 100644
+index a565e1fee..1abb9dee9 100644
 --- a/compiler/rustc_llvm/src/lib.rs
 +++ b/compiler/rustc_llvm/src/lib.rs
-@@ -238,4 +238,18 @@ fn init() { }
+@@ -238,4 +238,20 @@ fn init() { }
          LLVMInitializeBPFAsmPrinter,
          LLVMInitializeBPFAsmParser
      );
@@ -37,14 +37,16 @@ index a565e1fee..88a05855f 100644
 +        LLVMInitializeTriCoreTargetInfo,
 +        LLVMInitializeTriCoreTarget,
 +        LLVMInitializeTriCoreTargetMC,
-+        LLVMInitializeTriCoreAsmPrinter
++        LLVMInitializeTriCoreAsmPrinter,
++        LLVMInitializeTriCoreAsmParser
 +    );
 +    init_target!(
 +        llvm_component = "rh850",
 +        LLVMInitializeRH850TargetInfo,
 +        LLVMInitializeRH850Target,
 +        LLVMInitializeRH850TargetMC,
-+        LLVMInitializeRH850AsmPrinter
++        LLVMInitializeRH850AsmPrinter,
++        LLVMInitializeRH850AsmParser
 +    );
  }
 diff --git a/compiler/rustc_span/src/symbol.rs b/compiler/rustc_span/src/symbol.rs
