@@ -34,9 +34,29 @@ static bool isCondBranchOpcode(unsigned Opc) {
   case RH850::BGE16:
   case RH850::BLTU16:
   case RH850::BGEU16:
+  case RH850::BEQ32:
+  case RH850::BNE32:
+  case RH850::BLT32:
+  case RH850::BGE32:
+  case RH850::BLTU32:
+  case RH850::BGEU32:
     return true;
   default:
     return false;
+  }
+}
+
+static unsigned getBranchByteSize(unsigned Opc) {
+  switch (Opc) {
+  case RH850::BEQ16:
+  case RH850::BNE16:
+  case RH850::BLT16:
+  case RH850::BGE16:
+  case RH850::BLTU16:
+  case RH850::BGEU16:
+    return 2;
+  default:
+    return 4;
   }
 }
 
@@ -147,11 +167,11 @@ unsigned RH850InstrInfo::insertBranch(MachineBasicBlock &MBB,
     unsigned Opc = static_cast<unsigned>(Cond[0].getImm());
     BuildMI(&MBB, DL, get(Opc)).addMBB(TBB);
     Count = 1;
-    Bytes = 2;
+    Bytes = static_cast<int>(getBranchByteSize(Opc));
     if (FBB) {
       BuildMI(&MBB, DL, get(RH850::JR32)).addMBB(FBB);
       Count = 2;
-      Bytes = 6;
+      Bytes += 4;
     }
   }
   if (BytesAdded)
@@ -171,11 +191,37 @@ unsigned RH850InstrInfo::removeBranch(MachineBasicBlock &MBB,
     unsigned Opc = I->getOpcode();
     if (!isUncondBranchOpcode(Opc) && !isCondBranchOpcode(Opc))
       break;
-    Bytes += isUncondBranchOpcode(Opc) ? 4 : 2;
+    Bytes += static_cast<int>(getBranchByteSize(Opc));
     I = MBB.erase(I);
     ++Removed;
   }
   if (BytesRemoved)
     *BytesRemoved = Bytes;
   return Removed;
+}
+
+bool RH850InstrInfo::reverseBranchCondition(
+    SmallVectorImpl<MachineOperand> &Cond) const {
+  if (Cond.size() != 1)
+    return true;
+  unsigned Opc = static_cast<unsigned>(Cond[0].getImm());
+  unsigned RevOpc = 0;
+  switch (Opc) {
+  case RH850::BEQ16:  RevOpc = RH850::BNE16;  break;
+  case RH850::BNE16:  RevOpc = RH850::BEQ16;  break;
+  case RH850::BLT16:  RevOpc = RH850::BGE16;  break;
+  case RH850::BGE16:  RevOpc = RH850::BLT16;  break;
+  case RH850::BLTU16: RevOpc = RH850::BGEU16; break;
+  case RH850::BGEU16: RevOpc = RH850::BLTU16; break;
+  case RH850::BEQ32:  RevOpc = RH850::BNE32;  break;
+  case RH850::BNE32:  RevOpc = RH850::BEQ32;  break;
+  case RH850::BLT32:  RevOpc = RH850::BGE32;  break;
+  case RH850::BGE32:  RevOpc = RH850::BLT32;  break;
+  case RH850::BLTU32: RevOpc = RH850::BGEU32; break;
+  case RH850::BGEU32: RevOpc = RH850::BLTU32; break;
+  default:
+    return true;
+  }
+  Cond[0].setImm(RevOpc);
+  return false;
 }

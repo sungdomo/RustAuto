@@ -132,6 +132,15 @@ bool RH850FrameLowering::restoreCalleeSavedRegisters(
   return true;
 }
 
+static uint64_t computeRH850List12Bytes(uint32_t Mask) {
+  uint64_t Count = 0;
+  for (unsigned Bit = 0; Bit < 12; ++Bit) {
+    if (Mask & (1u << Bit))
+      ++Count;
+  }
+  return Count * 4;
+}
+
 void RH850FrameLowering::emitPrologue(MachineFunction &MF,
                                       MachineBasicBlock &MBB) const {
   MachineFrameInfo &MFI = MF.getFrameInfo();
@@ -152,13 +161,21 @@ void RH850FrameLowering::emitPrologue(MachineFunction &MF,
     return;
 
   if (PrepareIt != MBB.end()) {
+    // PEI includes CSR spill slots in StackSize; PREPARE already pushes them.
+    uint64_t CSRBytes = computeRH850List12Bytes(
+        static_cast<uint32_t>(PrepareIt->getOperand(0).getImm()));
+    uint64_t LocalBytes = (StackSize > CSRBytes) ? (StackSize - CSRBytes) : 0;
+    if (LocalBytes == 0) {
+      PrepareIt->getOperand(1).setImm(0);
+      return;
+    }
     DebugLoc DL = PrepareIt->getDebugLoc();
-    if (StackSize <= 124 && (StackSize % 4) == 0) {
-      PrepareIt->getOperand(1).setImm(static_cast<int64_t>(StackSize / 4));
+    if (LocalBytes <= 124 && (LocalBytes % 4) == 0) {
+      PrepareIt->getOperand(1).setImm(static_cast<int64_t>(LocalBytes / 4));
       return;
     }
     emitRH850StackAdjustment(MBB, std::next(PrepareIt), DL, TII,
-                             -static_cast<int64_t>(StackSize));
+                             -static_cast<int64_t>(LocalBytes));
     return;
   }
 
@@ -188,18 +205,20 @@ void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
 
   if (DisposeIt != MBB.end()) {
     DebugLoc DL = DisposeIt->getDebugLoc();
+    int64_t Mask = DisposeIt->getOperand(1).getImm();
+    uint64_t CSRBytes = computeRH850List12Bytes(static_cast<uint32_t>(Mask));
+    uint64_t LocalBytes = (StackSize > CSRBytes) ? (StackSize - CSRBytes) : 0;
     int64_t Imm5 = 0;
-    if (StackSize > 0) {
-      if (StackSize <= 124 && (StackSize % 4) == 0) {
-        Imm5 = static_cast<int64_t>(StackSize / 4);
+    if (LocalBytes > 0) {
+      if (LocalBytes <= 124 && (LocalBytes % 4) == 0) {
+        Imm5 = static_cast<int64_t>(LocalBytes / 4);
       } else {
         emitRH850StackAdjustment(MBB, DisposeIt, DL, TII,
-                                 static_cast<int64_t>(StackSize));
+                                 static_cast<int64_t>(LocalBytes));
       }
     }
     DisposeIt->getOperand(0).setImm(Imm5);
     if (TermIt != MBB.end() && TermIt->getOpcode() == RH850::RET_LP) {
-      int64_t Mask = DisposeIt->getOperand(1).getImm();
       MachineInstrBuilder RetMIB =
           BuildMI(MBB, DisposeIt, DL, TII->get(RH850::DISPOSE32_RET))
               .addImm(Imm5)

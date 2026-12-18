@@ -196,6 +196,8 @@ public:
       SDNode *Cmp =
           CurDAG->getMachineNode(RH850::CMP16_rr, dl, MVT::Glue, LHS, RHS);
 
+      // RH850 condition codes (RH850G4MH SW UM Table 2.4):
+      // Z=0x2, NZ=0xA, LT=0x6, GE=0xE, C/L=0x1, NC/NL=0x9.
       unsigned CondCodeImm = 0;
       switch (CC) {
       case ISD::SETEQ:
@@ -205,23 +207,23 @@ public:
         CondCodeImm = 0xA;
         break;
       case ISD::SETLT:
-        CondCodeImm = 0x1;
+        CondCodeImm = 0x6;
         break;
       case ISD::SETGE:
-        CondCodeImm = 0x9;
+        CondCodeImm = 0xE;
         break;
       case ISD::SETULT:
-        CondCodeImm = 0xC;
+        CondCodeImm = 0x1;
         break;
       case ISD::SETUGE:
-        CondCodeImm = 0x4;
+        CondCodeImm = 0x9;
         break;
       default:
         llvm_unreachable("Unsupported RH850 SETCC condition code");
       }
 
       SDValue CCImm = CurDAG->getTargetConstant(CondCodeImm, dl, MVT::i32);
-      ReplaceNode(N, CurDAG->getMachineNode(RH850::SETF16, dl, MVT::i32,
+      ReplaceNode(N, CurDAG->getMachineNode(RH850::SETF32, dl, MVT::i32,
                                             CCImm, SDValue(Cmp, 0)));
       return;
     }
@@ -264,7 +266,7 @@ public:
                                              SDValue(Cmp, 0));
       unsigned SetfCC = BranchOnZ ? 0x2 : 0xA;
       SDValue CCImm = CurDAG->getTargetConstant(SetfCC, dl, MVT::i32);
-      ReplaceNode(N, CurDAG->getMachineNode(RH850::SETF16, dl, MVT::i32,
+      ReplaceNode(N, CurDAG->getMachineNode(RH850::SETF32, dl, MVT::i32,
                                             CCImm, SDValue(Trfsr, 0)));
       return;
     }

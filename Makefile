@@ -22,7 +22,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env verify-tblgen build-llc build-sysroot build-atomic64 install-toolchain test-codegen test-rustc test-core test-link test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
+.PHONY: all check-env verify-tblgen build-llc build-sysroot build-atomic64 install-toolchain test-codegen test-rustc test-core test-link test-rh850-isa test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
 
 all: check-env verify-tblgen test
 
@@ -373,6 +373,33 @@ test-isa-ext: test-link build-atomic64
 	$(LLVM_DWARFDUMP) --verify build/validation/val_isa_ext.elf
 	$(LLVM_DWARFDUMP) --verify build/validation/val_isa_ext.rh850.elf
 	@echo "Extended ISA (div/divu/divq/fma/sqrt/abs/neg + atomic64 shim) passed for TriCore and RH850."
+
+test-rh850-isa: test-link
+	@mkdir -p build/codegen build/rustc
+	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj tests/codegen/rh850_phase5_isa.s -o build/codegen/rh850_phase5_isa.o
+	build/llvm-rustc/bin/lld -flavor gnu -e rh850_phase5_test build/codegen/rh850_phase5_isa.o -o build/codegen/rh850_phase5_isa.elf
+	gdb-multiarch -nx -batch build/codegen/rh850_phase5_isa.elf -ex "set architecture v850e3v5" -ex "disassemble rh850_phase5_test, rh850_phase5_test+120" | grep -qE "mul[[:space:]]+r6, r7, r0"
+	gdb-multiarch -nx -batch build/codegen/rh850_phase5_isa.elf -ex "set architecture v850e3v5" -ex "disassemble rh850_phase5_test, rh850_phase5_test+120" | grep -qE "setf[[:space:]]+lt, r10"
+	gdb-multiarch -nx -batch build/codegen/rh850_phase5_isa.elf -ex "set architecture v850e3v5" -ex "disassemble rh850_phase5_test, rh850_phase5_test+120" | grep -q "syncm"
+	gdb-multiarch -nx -batch build/codegen/rh850_phase5_isa.elf -ex "set architecture v850e3v5" -ex "disassemble rh850_phase5_test, rh850_phase5_test+120" | grep -qE "jarl[[:space:]]+\[r6\], lp"
+	gdb-multiarch -nx -batch build/codegen/rh850_phase5_isa.elf -ex "set architecture v850e3v5" -ex "disassemble rh850_phase5_test, rh850_phase5_test+120" | grep -qE "ld\.bu[[:space:]]+1\[r6\], r8"
+	gdb-multiarch -nx -batch build/codegen/rh850_phase5_isa.elf -ex "set architecture v850e3v5" -ex "disassemble rh850_phase5_test, rh850_phase5_test+120" | grep -qE "ld\.hu[[:space:]]+2\[r6\], r9"
+	gdb-multiarch -nx -batch build/codegen/rh850_phase5_isa.elf -ex "set architecture v850e3v5" -ex "disassemble rh850_phase5_test+410, rh850_phase5_far_call+6" | grep -qE "hvtrap[[:space:]]+1"
+	gdb-multiarch -nx -batch build/codegen/rh850_phase5_isa.elf -ex "set architecture v850e3v5" -ex "disassemble rh850_phase5_test+410, rh850_phase5_far_call+6" | grep -q "feret"
+	gdb-multiarch -nx -batch build/codegen/rh850_phase5_isa.elf -ex "set architecture v850e3v5" -ex "disassemble rh850_phase5_test+410, rh850_phase5_far_call+6" | grep -qE "pushsp[[:space:]]+r20-r29"
+	! printf "\thvtrap 1\n" | $(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -mattr=-hv -filetype=obj - -o /dev/null 2>/dev/null
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=asm -O --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/rh850_phase5_semantics.rs -o build/rustc/rh850_phase5_semantics.s
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -O --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/rh850-u2x/memory.x -C link-arg=build/bsp/rh850_start.o tests/rustc/rh850_phase5_semantics.rs -o build/rustc/rh850_phase5_semantics.elf
+	$(LLVM_DWARFDUMP) --verify build/rustc/rh850_phase5_semantics.elf
+	grep -q "mul .*, r0" build/rustc/rh850_phase5_semantics.s
+	grep -q "jarl \[r[0-9]\+\], r31" build/rustc/rh850_phase5_semantics.s
+	grep -q "cll" build/rustc/rh850_phase5_semantics.s
+	grep -q "setf " build/rustc/rh850_phase5_semantics.s
+	grep -q "prepare " build/rustc/rh850_phase5_semantics.s
+	readelf -S -W build/rustc/rh850_phase5_semantics.elf | grep -E "\.bss|\.stack" | grep -q "fde0"
+	gdb-multiarch -nx -batch build/rustc/rh850_phase5_semantics.elf -ex "set architecture v850e3v5" -ex "disassemble 0x1fc, 0x2a0" | grep -q "ldsr"
+	gdb-multiarch -nx -batch build/rustc/rh850_phase5_semantics.elf -ex "set architecture v850e3v5" -ex "disassemble indirect_call_and_cmp" | grep -qE "jarl[[:space:]]+\[r"
+	@echo "RH850 Phase 5a/5b silicon encodings, virtualization (+hv), Bcond disp17, CLL, and U2B BSP verified."
 
 test-cargo-example: test-link install-toolchain
 	@mkdir -p build/validation

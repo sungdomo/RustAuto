@@ -21,6 +21,8 @@ def RH850CallInd : SDNode<"RH850ISD::CALL_IND", SDT_RH850Call,
 
 def HasFPU : Predicate<"Subtarget->hasFPU()">,
              AssemblerPredicate<(all_of FeatureFPU)>;
+def HasHV  : Predicate<"Subtarget->hasHV()">,
+             AssemblerPredicate<(all_of FeatureHV)>;
 
 def SDT_RH850Wrapper : SDTypeProfile<1, 1, [SDTCisVT<0, i32>, SDTCisVT<1, i32>]>;
 def RH850Wrapper : SDNode<"RH850ISD::WRAPPER", SDT_RH850Wrapper>;
@@ -36,7 +38,10 @@ def callseq_end   : SDNode<"ISD::CALLSEQ_END", SDT_RH850CallSeqEnd,
 
 def simm4  : Operand<i32>;
 def simm5  : Operand<i32>;
+def uimm4  : Operand<i32>;
 def uimm5  : Operand<i32>;
+def uimm7  : Operand<i32>;
+def uimm8  : Operand<i32>;
 def uimm7_w : Operand<i32>;
 def simm16 : Operand<i32>;
 def simm32 : Operand<i32>;
@@ -52,6 +57,9 @@ def fcond4 : Operand<i32> {
 def brtarget9 : Operand<OtherVT> {
   let EncoderMethod = "getBranch9TargetOpValue";
 }
+def brtarget17 : Operand<OtherVT> {
+  let EncoderMethod = "getBranch17TargetOpValue";
+}
 def brtarget22 : Operand<OtherVT> {
   let EncoderMethod = "getBranch22TargetOpValue";
 }
@@ -62,8 +70,9 @@ def sym32 : Operand<i32> {
   let EncoderMethod = "getImm32OpValue";
 }
 
-def simm5_imm  : ImmLeaf<i32, [{ return isInt<5>(Imm); }]>;
-def simm16_imm : ImmLeaf<i32, [{ return isInt<16>(Imm); }]>;
+def simm5_imm       : ImmLeaf<i32, [{ return isInt<5>(Imm); }]>;
+def simm16_imm      : ImmLeaf<i32, [{ return isInt<16>(Imm); }]>;
+def simm16_even_imm : ImmLeaf<i32, [{ return isInt<16>(Imm) && ((Imm & 1) == 0); }]>;
 
 def OptForSize : Predicate<"CurDAG->shouldOptForSize()">;
 
@@ -218,12 +227,13 @@ def CMP16_rr : InstRH16<(outs), (ins GPR:$lhs, GPR:$rhs),
 } // Defs = [PSW]
 
 let Uses = [PSW] in
-def SETF16 : InstRH16<(outs GPR:$reg2), (ins simm4:$cc),
+def SETF32 : InstRH32<(outs GPR:$reg2), (ins simm4:$cc),
                       "setf $cc, $reg2", []> {
   bits<5> reg2;
   bits<4> cc;
+  let Inst{31-16} = 0x0000;
   let Inst{15-11} = reg2;
-  let Inst{10-4}  = 0b0000010;
+  let Inst{10-4}  = 0b1111110;
   let Inst{3-0}   = cc;
 }
 
@@ -263,19 +273,41 @@ class InstRH_Bcond<bits<4> cc, string mnemonic>
     : InstRH16<(outs), (ins brtarget9:$disp),
                !strconcat(mnemonic, " $disp"), []> {
   bits<9> disp;
-  let Inst{15-7} = disp;
-  let Inst{6-4}  = 0b101;
-  let Inst{3-0}  = cc;
+  let Inst{15-11} = disp{8-4};
+  let Inst{10-7}  = 0b1011;
+  let Inst{6-4}   = disp{3-1};
+  let Inst{3-0}   = cc;
   let isBranch = 1;
   let isTerminator = 1;
 }
 
 def BEQ16  : InstRH_Bcond<0x2, "be">;
 def BNE16  : InstRH_Bcond<0xA, "bne">;
-def BLT16  : InstRH_Bcond<0x1, "blt">;
-def BGE16  : InstRH_Bcond<0x9, "bge">;
-def BLTU16 : InstRH_Bcond<0xC, "bl">;
-def BGEU16 : InstRH_Bcond<0x4, "bnl">;
+def BLT16  : InstRH_Bcond<0x6, "blt">;
+def BGE16  : InstRH_Bcond<0xE, "bge">;
+def BLTU16 : InstRH_Bcond<0x1, "bl">;
+def BGEU16 : InstRH_Bcond<0x9, "bnl">;
+
+let Uses = [PSW] in
+class InstRH_Bcond32<bits<4> cc, string mnemonic>
+    : InstRH32<(outs), (ins brtarget17:$disp),
+               !strconcat(mnemonic, " $disp"), []> {
+  bits<17> disp;
+  let Inst{31-17} = disp{15-1};
+  let Inst{16}    = 1;
+  let Inst{15-5}  = 0b00000111111;
+  let Inst{4}     = disp{16};
+  let Inst{3-0}   = cc;
+  let isBranch = 1;
+  let isTerminator = 1;
+}
+
+def BEQ32  : InstRH_Bcond32<0x2, "be">;
+def BNE32  : InstRH_Bcond32<0xA, "bne">;
+def BLT32  : InstRH_Bcond32<0x6, "blt">;
+def BGE32  : InstRH_Bcond32<0xE, "bge">;
+def BLTU32 : InstRH_Bcond32<0x1, "bl">;
+def BGEU32 : InstRH_Bcond32<0x9, "bnl">;
 
 //===----------------------------------------------------------------------===//
 // 32-bit Core Instructions, Atomics & Barriers
@@ -294,14 +326,42 @@ def ADDI32_ri : InstRH32<(outs GPR:$reg2), (ins GPR:$reg1, simm16:$imm16),
   let Inst{4-0}   = reg1;
 }
 
-def MUL32_rr : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2, GPR:$reg1),
-                        "mul $reg1, $reg2, $reg3",
-                        [(set GPR:$reg3, (mul GPR:$reg2, GPR:$reg1))]> {
+def MUL32_rr : InstRH32<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
+                        "mul $reg1, $reg2, r0",
+                        [(set GPR:$reg2, (mul GPR:$reg2_in, GPR:$reg1))]> {
+  bits<5> reg1;
+  bits<5> reg2;
+  let Constraints = "$reg2 = $reg2_in";
+  let Inst{31-27} = 0b00000; // discard high 32 bits into r0
+  let Inst{26-16} = 0b01000100000;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+
+def MUL32_rrr : InstRH32<(outs GPR:$reg2, GPR:$reg3),
+                         (ins GPR:$reg2_in, GPR:$reg1),
+                         "mul $reg1, $reg2, $reg3", []> {
   bits<5> reg1;
   bits<5> reg2;
   bits<5> reg3;
+  let Constraints = "$reg2 = $reg2_in";
   let Inst{31-27} = reg3;
   let Inst{26-16} = 0b01000100000;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+
+def MULU32_rrr : InstRH32<(outs GPR:$reg2, GPR:$reg3),
+                          (ins GPR:$reg2_in, GPR:$reg1),
+                          "mulu $reg1, $reg2, $reg3", []> {
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Constraints = "$reg2 = $reg2_in";
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0b01000100010;
   let Inst{15-11} = reg2;
   let Inst{10-5}  = 0b111111;
   let Inst{4-0}   = reg1;
@@ -374,7 +434,8 @@ def SAR32_rr : InstRH32<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
 
 def JR32 : InstRH32<(outs), (ins brtarget22:$disp), "jr $disp", [(br bb:$disp)]> {
   bits<22> disp;
-  let Inst{31-16} = disp{15-0};
+  let Inst{31-17} = disp{15-1};
+  let Inst{16}    = 0;
   let Inst{15-11} = 0b00000;
   let Inst{10-6}  = 0b11110;
   let Inst{5-0}   = disp{21-16};
@@ -387,7 +448,8 @@ let Defs = [R31], isCall = 1 in {
 def JARL32_call : InstRH32<(outs), (ins calltarget22:$disp),
                            "jarl $disp, r31", []> {
   bits<22> disp;
-  let Inst{31-16} = disp{15-0};
+  let Inst{31-17} = disp{15-1};
+  let Inst{16}    = 0;
   let Inst{15-11} = 31; // r31 (lp)
   let Inst{10-6}  = 0b11110;
   let Inst{5-0}   = disp{21-16};
@@ -396,9 +458,9 @@ def JARL32_call : InstRH32<(outs), (ins calltarget22:$disp),
 def JARL32_r : InstRH32<(outs), (ins GPR:$reg1), "jarl [$reg1], r31",
                         [(RH850CallInd (i32 GPR:$reg1))]> {
   bits<5> reg1;
-  let Inst{31-16} = 0x0000;
-  let Inst{15-11} = 31;
-  let Inst{10-5}  = 0b000111;
+  let Inst{31-27} = 31;
+  let Inst{26-16} = 0b00101100000;
+  let Inst{15-5}  = 0b11000111111;
   let Inst{4-0}   = reg1;
 }
 } // Defs = [R31], isCall = 1
@@ -462,9 +524,21 @@ class InstRH_ST_DispBit16<bits<6> op, bit disp0, string mnemonic>
 
 def LD32_w  : InstRH_LD_DispBit16<0b111001, 1, "ld.w">;
 def LD32_b  : InstRH_LD<0b111000, "ld.b">;
-def LD32_bu : InstRH_LD<0b111100, "ld.bu">;
+def LD32_bu : InstRH32<(outs GPR:$reg2), (ins GPR:$reg1, simm16:$disp),
+                       "ld.bu $disp[$reg1], $reg2", []> {
+  bits<5>  reg1;
+  bits<5>  reg2;
+  bits<16> disp;
+  let Inst{31-17} = disp{15-1};
+  let Inst{16}    = 1;
+  let Inst{15-11} = reg2;
+  let Inst{10-6}  = 0b11110;
+  let Inst{5}     = disp{0};
+  let Inst{4-0}   = reg1;
+  let mayLoad = 1;
+}
 def LD32_h  : InstRH_LD_DispBit16<0b111001, 0, "ld.h">;
-def LD32_hu : InstRH_LD<0b111101, "ld.hu">;
+def LD32_hu : InstRH_LD_DispBit16<0b111111, 1, "ld.hu">;
 
 def ST32_w : InstRH_ST_DispBit16<0b111011, 1, "st.w">;
 def ST32_b : InstRH_ST<0b111010, "st.b">;
@@ -476,36 +550,48 @@ multiclass RH850LoadPats<PatFrags LoadOp, Instruction Inst> {
             (Inst GPR:$ptr, simm16_imm:$disp)>;
 }
 
+multiclass RH850LoadEvenPats<PatFrags LoadOp, Instruction Inst> {
+  def : Pat<(i32 (LoadOp GPR:$ptr)), (Inst GPR:$ptr, 0)>;
+  def : Pat<(i32 (LoadOp (add GPR:$ptr, simm16_even_imm:$disp))),
+            (Inst GPR:$ptr, simm16_even_imm:$disp)>;
+}
+
 multiclass RH850StorePats<PatFrag StoreOp, Instruction Inst> {
   def : Pat<(StoreOp (i32 GPR:$val), GPR:$ptr), (Inst GPR:$val, GPR:$ptr, 0)>;
   def : Pat<(StoreOp (i32 GPR:$val), (add GPR:$ptr, simm16_imm:$disp)),
             (Inst GPR:$val, GPR:$ptr, simm16_imm:$disp)>;
 }
 
-defm : RH850LoadPats<load, LD32_w>;
+multiclass RH850StoreEvenPats<PatFrag StoreOp, Instruction Inst> {
+  def : Pat<(StoreOp (i32 GPR:$val), GPR:$ptr), (Inst GPR:$val, GPR:$ptr, 0)>;
+  def : Pat<(StoreOp (i32 GPR:$val), (add GPR:$ptr, simm16_even_imm:$disp)),
+            (Inst GPR:$val, GPR:$ptr, simm16_even_imm:$disp)>;
+}
+
+defm : RH850LoadEvenPats<load, LD32_w>;
 defm : RH850LoadPats<sextloadi8, LD32_b>;
 defm : RH850LoadPats<zextloadi8, LD32_bu>;
 defm : RH850LoadPats<extloadi8, LD32_bu>;
-defm : RH850LoadPats<sextloadi16, LD32_h>;
-defm : RH850LoadPats<zextloadi16, LD32_hu>;
-defm : RH850LoadPats<extloadi16, LD32_hu>;
+defm : RH850LoadEvenPats<sextloadi16, LD32_h>;
+defm : RH850LoadEvenPats<zextloadi16, LD32_hu>;
+defm : RH850LoadEvenPats<extloadi16, LD32_hu>;
 
-defm : RH850StorePats<store, ST32_w>;
+defm : RH850StoreEvenPats<store, ST32_w>;
 defm : RH850StorePats<truncstorei8, ST32_b>;
-defm : RH850StorePats<truncstorei16, ST32_h>;
+defm : RH850StoreEvenPats<truncstorei16, ST32_h>;
 
 // Hardware Atomic Load/Store Patterns (up to 32-bit; fences inserted by AtomicExpandPass)
-defm : RH850LoadPats<atomic_load_32, LD32_w>;
+defm : RH850LoadEvenPats<atomic_load_32, LD32_w>;
 defm : RH850LoadPats<atomic_load_sext_8, LD32_b>;
 defm : RH850LoadPats<atomic_load_azext_8, LD32_bu>;
 defm : RH850LoadPats<atomic_load_nonext_8, LD32_bu>;
-defm : RH850LoadPats<atomic_load_sext_16, LD32_h>;
-defm : RH850LoadPats<atomic_load_azext_16, LD32_hu>;
-defm : RH850LoadPats<atomic_load_nonext_16, LD32_hu>;
+defm : RH850LoadEvenPats<atomic_load_sext_16, LD32_h>;
+defm : RH850LoadEvenPats<atomic_load_azext_16, LD32_hu>;
+defm : RH850LoadEvenPats<atomic_load_nonext_16, LD32_hu>;
 
-defm : RH850StorePats<atomic_store_32, ST32_w>;
+defm : RH850StoreEvenPats<atomic_store_32, ST32_w>;
 defm : RH850StorePats<atomic_store_8, ST32_b>;
-defm : RH850StorePats<atomic_store_16, ST32_h>;
+defm : RH850StoreEvenPats<atomic_store_16, ST32_h>;
 
 let isPseudo = 1, usesCustomInserter = 1, mayLoad = 1, mayStore = 1,
     Defs = [PSW] in {
@@ -551,21 +637,35 @@ def STC_W : InstRH32<(outs GPR:$reg3_out), (ins GPR:$reg3, GPR:$reg1),
   let mayStore = 1;
 }
 
-def SYNCM : InstRH32<(outs), (ins), "syncm", [(atomic_fence timm, timm)]> {
-  let Inst{31-16} = 0x0000;
-  let Inst{15-0}  = 0x07E0;
+def CLL : InstRH32<(outs), (ins), "cll", []> {
+  let Inst{31-16} = 0xF160;
+  let Inst{15-0}  = 0xFFFF;
+  let hasSideEffects = 1;
+}
+
+def SYNCM : InstRH16<(outs), (ins), "syncm", [(atomic_fence timm, timm)]> {
+  let Inst{15-0} = 0x001E;
+  let hasSideEffects = 1;
+}
+
+def SYNCP : InstRH16<(outs), (ins), "syncp", []> {
+  let Inst{15-0} = 0x001F;
+  let hasSideEffects = 1;
+}
+
+def SYNCI : InstRH16<(outs), (ins), "synci", []> {
+  let Inst{15-0} = 0x001C;
+  let hasSideEffects = 1;
+}
+
+def SYNCE : InstRH16<(outs), (ins), "synce", []> {
+  let Inst{15-0} = 0x001D;
   let hasSideEffects = 1;
 }
 
 def TRAP32 : InstRH32<(outs), (ins), "trap 0", [(trap)]> {
   let Inst{31-16} = 0x0100;
   let Inst{15-0}  = 0x07E0;
-  let hasSideEffects = 1;
-}
-
-def SYNCP : InstRH32<(outs), (ins), "syncp", []> {
-  let Inst{31-16} = 0x0000;
-  let Inst{15-0}  = 0x07E1;
   let hasSideEffects = 1;
 }
 
@@ -589,6 +689,187 @@ def EIRET : InstRH32<(outs), (ins), "eiret", []> {
   let isBarrier = 1;
   let hasSideEffects = 1;
 }
+
+def FERET : InstRH32<(outs), (ins), "feret", []> {
+  let Inst{31-16} = 0x014A;
+  let Inst{15-0}  = 0x07E0;
+  let isReturn = 1;
+  let isTerminator = 1;
+  let isBarrier = 1;
+  let hasSideEffects = 1;
+}
+
+def FETRAP16 : InstRH16<(outs), (ins uimm4:$vec4), "fetrap $vec4", []> {
+  bits<4> vec4;
+  let Inst{15}   = 0;
+  let Inst{14-11} = vec4;
+  let Inst{10-0} = 0b00001000000;
+  let hasSideEffects = 1;
+}
+
+def SYSCALL32 : InstRH32<(outs), (ins uimm8:$vec8), "syscall $vec8", []> {
+  bits<8> vec8;
+  let Inst{31-30} = 0b00;
+  let Inst{29-27} = vec8{7-5};
+  let Inst{26-16} = 0b00101100000;
+  let Inst{15-5}  = 0b11010111111;
+  let Inst{4-0}   = vec8{4-0};
+  let hasSideEffects = 1;
+}
+
+def RIE16 : InstRH16<(outs), (ins), "rie", []> {
+  let Inst{15-0} = 0x0040;
+  let hasSideEffects = 1;
+}
+
+def HALT : InstRH32<(outs), (ins), "halt", []> {
+  let Inst{31-16} = 0x0120;
+  let Inst{15-0}  = 0x07E0;
+  let hasSideEffects = 1;
+}
+
+def SNOOZE : InstRH32<(outs), (ins), "snooze", []> {
+  let Inst{31-16} = 0x0120;
+  let Inst{15-0}  = 0x0FE0;
+  let hasSideEffects = 1;
+}
+
+def LDSR : InstRH32<(outs), (ins GPR:$reg2, uimm5:$regID, uimm5:$selID),
+                    "ldsr $reg2, $regID, $selID", []> {
+  bits<5> reg2;
+  bits<5> regID;
+  bits<5> selID;
+  let Inst{31-27} = selID;
+  let Inst{26-16} = 0b00000100000;
+  let Inst{15-11} = regID;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg2;
+  let hasSideEffects = 1;
+}
+
+def STSR : InstRH32<(outs GPR:$reg2), (ins uimm5:$regID, uimm5:$selID),
+                    "stsr $regID, $reg2, $selID", []> {
+  bits<5> reg2;
+  bits<5> regID;
+  bits<5> selID;
+  let Inst{31-27} = selID;
+  let Inst{26-16} = 0b00001000000;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = regID;
+  let hasSideEffects = 1;
+}
+
+def CACHE : InstRH32<(outs), (ins uimm7:$cacheop, GPR:$reg1),
+                     "cache $cacheop, [$reg1]", []> {
+  bits<7> cacheop;
+  bits<5> reg1;
+  let Inst{31-27} = cacheop{4-0};
+  let Inst{26-16} = 0b00101100000;
+  let Inst{15-13} = 0b111;
+  let Inst{12-11} = cacheop{6-5};
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+  let hasSideEffects = 1;
+}
+
+def PREF : InstRH32<(outs), (ins uimm5:$prefop, GPR:$reg1),
+                    "pref $prefop, [$reg1]", []> {
+  bits<5> prefop;
+  bits<5> reg1;
+  let Inst{31-27} = prefop;
+  let Inst{26-16} = 0b00101100000;
+  let Inst{15-5}  = 0b11011111111;
+  let Inst{4-0}   = reg1;
+  let hasSideEffects = 1;
+}
+
+let Defs = [R3], Uses = [R3] in {
+let mayStore = 1 in
+def PUSHSP : InstRH32<(outs), (ins uimm5:$rh, uimm5:$rt),
+                      "pushsp r$rh-r$rt", []> {
+  bits<5> rh;
+  bits<5> rt;
+  let Inst{31-27} = rt;
+  let Inst{26-16} = 0b00101100000;
+  let Inst{15-5}  = 0b01000111111;
+  let Inst{4-0}   = rh;
+  let hasSideEffects = 1;
+}
+
+let mayLoad = 1 in
+def POPSP : InstRH32<(outs), (ins uimm5:$rh, uimm5:$rt),
+                     "popsp r$rh-r$rt", []> {
+  bits<5> rh;
+  bits<5> rt;
+  let Inst{31-27} = rt;
+  let Inst{26-16} = 0b00101100000;
+  let Inst{15-5}  = 0b01100111111;
+  let Inst{4-0}   = rh;
+  let hasSideEffects = 1;
+}
+} // Defs = [R3], Uses = [R3]
+
+def RESBANK : InstRH32<(outs), (ins), "resbank", []> {
+  let Inst{31-16} = 0x8160;
+  let Inst{15-0}  = 0x07E0;
+  let hasSideEffects = 1;
+}
+
+let mayLoad = 1, hasSideEffects = 1 in
+def LDM_MP : InstRH32<(outs), (ins GPR:$reg1, uimm5:$eh, uimm5:$et),
+                      "ldm.mp [$reg1], $eh-$et", []> {
+  bits<5> reg1;
+  bits<5> eh;
+  bits<5> et;
+  let Inst{31-27} = et;
+  let Inst{26-16} = 0b00101100110;
+  let Inst{15-11} = eh;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+
+let mayStore = 1, hasSideEffects = 1 in
+def STM_MP : InstRH32<(outs), (ins uimm5:$eh, uimm5:$et, GPR:$reg1),
+                      "stm.mp $eh-$et, [$reg1]", []> {
+  bits<5> eh;
+  bits<5> et;
+  bits<5> reg1;
+  let Inst{31-27} = et;
+  let Inst{26-16} = 0b00101100100;
+  let Inst{15-11} = eh;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+
+//===----------------------------------------------------------------------===//
+// RH850G4MH Virtualization Extensions (+hv)
+//===----------------------------------------------------------------------===//
+
+let Predicates = [HasHV], hasSideEffects = 1 in {
+def HVTRAP : InstRH32<(outs), (ins uimm5:$vec5), "hvtrap $vec5", []> {
+  bits<5> vec5;
+  let Inst{31-16} = 0x0110;
+  let Inst{15-5}  = 0b00000111111;
+  let Inst{4-0}   = vec5;
+}
+
+let mayLoad = 1 in
+def LDM_GSR : InstRH32<(outs), (ins GPR:$reg1), "ldm.gsr [$reg1]", []> {
+  bits<5> reg1;
+  let Inst{31-16} = 0x9960;
+  let Inst{15-5}  = 0b00000111111;
+  let Inst{4-0}   = reg1;
+}
+
+let mayStore = 1 in
+def STM_GSR : InstRH32<(outs), (ins GPR:$reg1), "stm.gsr [$reg1]", []> {
+  bits<5> reg1;
+  let Inst{31-16} = 0x9160;
+  let Inst{15-5}  = 0b00000111111;
+  let Inst{4-0}   = reg1;
+}
+} // Predicates = [HasHV]
 
 let Defs = [R3], Uses = [R3] in {
 let mayStore = 1 in
@@ -787,12 +1068,12 @@ def : Pat<(i32 (bitconvert (f32 GPR:$src))),
           (COPY_TO_REGCLASS GPR:$src, GPR)>;
 
 def : Pat<(f32 (load GPR:$ptr)), (LD32_w GPR:$ptr, 0)>;
-def : Pat<(f32 (load (add GPR:$ptr, simm16_imm:$disp))),
-          (LD32_w GPR:$ptr, simm16_imm:$disp)>;
+def : Pat<(f32 (load (add GPR:$ptr, simm16_even_imm:$disp))),
+          (LD32_w GPR:$ptr, simm16_even_imm:$disp)>;
 def : Pat<(store (f32 GPR:$val), GPR:$ptr),
           (ST32_w GPR:$val, GPR:$ptr, 0)>;
-def : Pat<(store (f32 GPR:$val), (add GPR:$ptr, simm16_imm:$disp)),
-          (ST32_w GPR:$val, GPR:$ptr, simm16_imm:$disp)>;
+def : Pat<(store (f32 GPR:$val), (add GPR:$ptr, simm16_even_imm:$disp)),
+          (ST32_w GPR:$val, GPR:$ptr, simm16_even_imm:$disp)>;
 
 def : Pat<(f32 (select (i32 GPR:$cond), (f32 GPR:$tval), (f32 GPR:$fval))),
           (SELECT_PSEUDO GPR:$cond, GPR:$tval, GPR:$fval)>;

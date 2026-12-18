@@ -763,7 +763,7 @@ index 000000000..f7d2b8e7e
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_none_eabi.rs b/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_none_eabi.rs
 new file mode 100644
-index 000000000..6f57ac167
+index 000000000..4f4cee32a
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_none_eabi.rs
 @@ -0,0 +1,32 @@
@@ -789,7 +789,7 @@ index 000000000..6f57ac167
 +            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
 +            linker: Some("rust-lld".into()),
 +            cpu: "rh850g4mh".into(),
-+            features: "+g4mh,+fpu,+simd,+hv".into(),
++            features: "+g4mh,+fpu,+hv".into(),
 +            max_atomic_width: Some(32),
 +            panic_strategy: PanicStrategy::Abort,
 +            relocation_model: RelocModel::Static,

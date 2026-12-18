@@ -5,5 +5,6 @@
 *.elf
 *.s
 !bsp/**/*.s
+!tests/**/*.s
 *.inc
 .DS_Store

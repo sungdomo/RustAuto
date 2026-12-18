@@ -13,6 +13,7 @@ namespace llvm::RH850 {
 
 enum Fixups {
   fixup_rh850_pcrel9 = FirstTargetFixupKind,
+  fixup_rh850_pcrel17,
   fixup_rh850_pcrel22,
 
   LastTargetFixupKind,

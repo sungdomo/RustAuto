@@ -15,7 +15,9 @@
 #include "llvm/MC/MCParser/MCTargetAsmParser.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSubtargetInfo.h"
+#include "llvm/MC/MCSymbol.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Support/Casting.h"
 #include "llvm/Support/Compiler.h"
 #include <cstdint>
 #include <memory>
@@ -34,12 +36,14 @@ static constexpr MCPhysReg RH850Gprs[32] = {
 };
 
 class RH850Operand : public MCParsedAsmOperand {
-  enum KindTy { k_Token, k_Register, k_Expr, k_Mem } Kind;
+  enum KindTy { k_Token, k_Register, k_Expr, k_Mem, k_Range } Kind;
   std::string Tok;
   MCRegister Reg;
   const MCExpr *Expr = nullptr;
   MCRegister BaseReg;
   const MCExpr *OffsetExpr = nullptr;
+  int64_t RangeStart = 0;
+  int64_t RangeEnd = 0;
   SMLoc Start, End;
 
 public:
@@ -51,16 +55,21 @@ public:
       : Kind(k_Expr), Expr(E), Start(S), End(EndLoc) {}
   RH850Operand(MCRegister Base, const MCExpr *Off, SMLoc S, SMLoc EndLoc)
       : Kind(k_Mem), BaseReg(Base), OffsetExpr(Off), Start(S), End(EndLoc) {}
+  RH850Operand(int64_t RS, int64_t RE, SMLoc S, SMLoc EndLoc)
+      : Kind(k_Range), RangeStart(RS), RangeEnd(RE), Start(S), End(EndLoc) {}
 
   bool isToken() const override { return Kind == k_Token; }
   bool isImm() const override { return Kind == k_Expr; }
   bool isReg() const override { return Kind == k_Register; }
   MCRegister getReg() const override { return Reg; }
   bool isMem() const override { return Kind == k_Mem; }
+  bool isRange() const { return Kind == k_Range; }
   StringRef getToken() const { return Tok; }
   const MCExpr *getExpr() const { return Expr; }
   MCRegister getMemBase() const { return BaseReg; }
   const MCExpr *getMemOffset() const { return OffsetExpr; }
+  int64_t getRangeStart() const { return RangeStart; }
+  int64_t getRangeEnd() const { return RangeEnd; }
   SMLoc getStartLoc() const override { return Start; }
   SMLoc getEndLoc() const override { return End; }
 
@@ -75,10 +84,53 @@ public:
       OS << "Reg(" << Reg.id() << ")";
     else if (Kind == k_Expr)
       OS << "Expr";
+    else if (Kind == k_Range)
+      OS << "Range(" << RangeStart << "-" << RangeEnd << ")";
     else
       OS << "Mem(Reg=" << BaseReg.id() << ")";
   }
 };
+
+static int getRH850RegNum(MCRegister Reg) {
+  for (int i = 0; i < 32; ++i)
+    if (RH850Gprs[i] == Reg)
+      return i;
+  return -1;
+}
+
+static int parseSetfCondCode(const RH850Operand &Op) {
+  int64_t Imm = 0;
+  if (Op.evalConstImm(Imm) && Imm >= 0 && Imm <= 15)
+    return static_cast<int>(Imm);
+  if (Op.isImm()) {
+    if (const auto *Sym = dyn_cast<MCSymbolRefExpr>(Op.getExpr())) {
+      std::string Lower = Sym->getSymbol().getName().lower();
+      return StringSwitch<int>(Lower)
+          .Case("v", 0)
+          .Case("c", 1)
+          .Case("l", 1)
+          .Case("z", 2)
+          .Case("nh", 3)
+          .Case("s", 4)
+          .Case("n", 4)
+          .Case("t", 5)
+          .Case("lt", 6)
+          .Case("le", 7)
+          .Case("nv", 8)
+          .Case("nc", 9)
+          .Case("nl", 9)
+          .Case("nz", 10)
+          .Case("h", 11)
+          .Case("ns", 12)
+          .Case("p", 12)
+          .Case("sa", 13)
+          .Case("ge", 14)
+          .Case("gt", 15)
+          .Default(-1);
+    }
+  }
+  return -1;
+}
 
 static MCRegister parseRH850RegisterName(StringRef Name) {
   std::string Lower = Name.lower();
@@ -117,7 +169,7 @@ class RH850AsmParser : public MCTargetAsmParser {
   bool parseInstruction(ParseInstructionInfo &Info, StringRef Name,
                         SMLoc NameLoc, OperandVector &Operands) override;
 
-  bool parseOperand(OperandVector &Operands);
+  bool parseOperand(OperandVector &Operands, bool AllowRange = false);
 
   ParseStatus parseDirective(AsmToken DirectiveID) override {
     return ParseStatus::NoMatch;
@@ -160,7 +212,7 @@ bool RH850AsmParser::parseRegister(MCRegister &Reg, SMLoc &StartLoc,
   return Parser.Error(StartLoc, "expected RH850 register");
 }
 
-bool RH850AsmParser::parseOperand(OperandVector &Operands) {
+bool RH850AsmParser::parseOperand(OperandVector &Operands, bool AllowRange) {
   SMLoc S = Parser.getTok().getLoc();
 
   // Memory operand with implicit zero displacement: [reg]
@@ -179,11 +231,42 @@ bool RH850AsmParser::parseOperand(OperandVector &Operands) {
     return false;
   }
 
-  // Register operand (e.g., r0..r31, zero, sp, gp, tp, ep, lp)
+  // Register operand (or register range rh-rt for pushsp/popsp)
   MCRegister Reg;
   SMLoc RegS, RegE;
   if (tryParseRegister(Reg, RegS, RegE).isSuccess()) {
+    if (AllowRange && Parser.getTok().is(AsmToken::Minus)) {
+      Parser.Lex(); // consume '-'
+      MCRegister EndReg;
+      SMLoc EndRegS, EndRegE;
+      if (parseRegister(EndReg, EndRegS, EndRegE))
+        return true;
+      int StartNum = getRH850RegNum(Reg);
+      int EndNum = getRH850RegNum(EndReg);
+      if (StartNum < 0 || EndNum < 0 || StartNum > EndNum)
+        return Parser.Error(S, "invalid RH850 register range");
+      Operands.push_back(std::make_unique<RH850Operand>(StartNum, EndNum, S, EndRegE));
+      return false;
+    }
     Operands.push_back(std::make_unique<RH850Operand>(Reg, RegS, RegE));
+    return false;
+  }
+
+  // Numeric range eh-et for ldm.mp/stm.mp
+  if (AllowRange && Parser.getTok().is(AsmToken::Integer)) {
+    int64_t StartVal = Parser.getTok().getIntVal();
+    Parser.Lex();
+    if (Parser.getTok().isNot(AsmToken::Minus))
+      return Parser.Error(Parser.getTok().getLoc(), "expected '-' in entry range");
+    Parser.Lex();
+    if (Parser.getTok().isNot(AsmToken::Integer))
+      return Parser.Error(Parser.getTok().getLoc(), "expected integer end of range");
+    int64_t EndVal = Parser.getTok().getIntVal();
+    SMLoc E = Parser.getTok().getEndLoc();
+    Parser.Lex();
+    if (StartVal < 0 || EndVal > 31 || StartVal > EndVal)
+      return Parser.Error(S, "invalid RH850 MPU entry range");
+    Operands.push_back(std::make_unique<RH850Operand>(StartVal, EndVal, S, E));
     return false;
   }
 
@@ -217,12 +300,14 @@ bool RH850AsmParser::parseInstruction(ParseInstructionInfo &Info,
   std::string Lower = Name.lower();
   Operands.push_back(std::make_unique<RH850Operand>(Lower, NameLoc, NameLoc));
 
+  bool AllowRange = (Lower == "pushsp" || Lower == "popsp" ||
+                     Lower == "ldm.mp" || Lower == "stm.mp");
   if (Parser.getLexer().isNot(AsmToken::EndOfStatement)) {
-    if (parseOperand(Operands))
+    if (parseOperand(Operands, AllowRange))
       return true;
     while (Parser.getLexer().is(AsmToken::Comma)) {
       Parser.Lex(); // consume ','
-      if (parseOperand(Operands))
+      if (parseOperand(Operands, AllowRange))
         return true;
     }
   }
@@ -251,32 +336,142 @@ bool RH850AsmParser::matchAndEmitInstruction(
                        .Case("nop", RH850::NOP16)
                        .Case("syncm", RH850::SYNCM)
                        .Case("syncp", RH850::SYNCP)
+                       .Case("synci", RH850::SYNCI)
+                       .Case("synce", RH850::SYNCE)
                        .Case("di", RH850::DI)
                        .Case("ei", RH850::EI)
                        .Case("eiret", RH850::EIRET)
+                       .Case("feret", RH850::FERET)
+                       .Case("rie", RH850::RIE16)
+                       .Case("halt", RH850::HALT)
+                       .Case("snooze", RH850::SNOOZE)
+                       .Case("resbank", RH850::RESBANK)
+                       .Case("cll", RH850::CLL)
                        .Case("trap", RH850::TRAP32)
                        .Default(0);
     if (!Opc)
       return Parser.Error(IDLoc, "unsupported RH850 mnemonic: " + Mnemonic);
     Inst.setOpcode(Opc);
+  } else if (Mnemonic == "trap" && Operands.size() == 2 && op(1).isImm()) {
+    int64_t Vec = 0;
+    if (!op(1).evalConstImm(Vec) || Vec != 0)
+      return Parser.Error(op(1).getStartLoc(), "only trap 0 is currently supported");
+    Inst.setOpcode(RH850::TRAP32);
+  } else if (Mnemonic == "fetrap" && Operands.size() == 2 && op(1).isImm()) {
+    int64_t Vec = 0;
+    if (!op(1).evalConstImm(Vec) || Vec < 1 || Vec > 15)
+      return Parser.Error(op(1).getStartLoc(), "fetrap vector must be in [1, 15]");
+    Inst.setOpcode(RH850::FETRAP16);
+    Inst.addOperand(MCOperand::createImm(Vec));
+  } else if (Mnemonic == "syscall" && Operands.size() == 2 && op(1).isImm()) {
+    int64_t Vec = 0;
+    if (!op(1).evalConstImm(Vec) || Vec < 0 || Vec > 255)
+      return Parser.Error(op(1).getStartLoc(), "syscall vector must be in [0, 255]");
+    Inst.setOpcode(RH850::SYSCALL32);
+    Inst.addOperand(MCOperand::createImm(Vec));
+  } else if (Mnemonic == "hvtrap" && Operands.size() == 2 && op(1).isImm()) {
+    if (!getSTI().hasFeature(RH850::FeatureHV))
+      return Parser.Error(IDLoc, "hvtrap requires +hv target feature");
+    int64_t Vec = 0;
+    if (!op(1).evalConstImm(Vec) || Vec < 0 || Vec > 31)
+      return Parser.Error(op(1).getStartLoc(), "hvtrap vector must be in [0, 31]");
+    Inst.setOpcode(RH850::HVTRAP);
+    Inst.addOperand(MCOperand::createImm(Vec));
+  } else if ((Mnemonic == "ldm.gsr" || Mnemonic == "stm.gsr") &&
+             Operands.size() == 2 && op(1).isMem()) {
+    if (!getSTI().hasFeature(RH850::FeatureHV))
+      return Parser.Error(IDLoc, Mnemonic + " requires +hv target feature");
+    int64_t Off = 0;
+    if (!op(1).getMemOffset()->evaluateAsAbsolute(Off) || Off != 0)
+      return Parser.Error(op(1).getStartLoc(), Mnemonic + " requires [reg] operand");
+    Inst.setOpcode(Mnemonic == "ldm.gsr" ? RH850::LDM_GSR : RH850::STM_GSR);
+    Inst.addOperand(MCOperand::createReg(op(1).getMemBase()));
+  } else if ((Mnemonic == "pushsp" || Mnemonic == "popsp") &&
+             Operands.size() == 2 && op(1).isRange()) {
+    Inst.setOpcode(Mnemonic == "pushsp" ? RH850::PUSHSP : RH850::POPSP);
+    Inst.addOperand(MCOperand::createImm(op(1).getRangeStart()));
+    Inst.addOperand(MCOperand::createImm(op(1).getRangeEnd()));
+  } else if (Mnemonic == "jmp" && Operands.size() == 2 && op(1).isMem()) {
+    int64_t Off = 0;
+    if (!op(1).getMemOffset()->evaluateAsAbsolute(Off) || Off != 0)
+      return Parser.Error(op(1).getStartLoc(), "jmp [reg] expects zero displacement");
+    Inst.setOpcode(RH850::JMP_r);
+    Inst.addOperand(MCOperand::createReg(op(1).getMemBase()));
+  } else if (Mnemonic == "mov" && Operands.size() == 3 && op(1).isReg() &&
+             op(2).isReg()) {
+    Inst.setOpcode(RH850::MOV16_rr);
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(1).getReg()));
   } else if (Mnemonic == "mov" && Operands.size() == 3 && op(1).isImm() &&
              op(2).isReg()) {
     int64_t Imm = 0;
     if (op(1).evalConstImm(Imm)) {
-      Inst.setOpcode(RH850::MOV48_ri);
-      Inst.addOperand(MCOperand::createReg(op(2).getReg()));
-      Inst.addOperand(MCOperand::createImm(Imm));
+      if (isInt<5>(Imm) && op(2).getReg().id() != RH850::R0) {
+        Inst.setOpcode(RH850::MOV16_ri);
+        Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+        Inst.addOperand(MCOperand::createImm(Imm));
+      } else {
+        Inst.setOpcode(RH850::MOV48_ri);
+        Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+        Inst.addOperand(MCOperand::createImm(Imm));
+      }
     } else {
       Inst.setOpcode(RH850::MOV48_sym);
       Inst.addOperand(MCOperand::createReg(op(2).getReg()));
       Inst.addOperand(MCOperand::createExpr(op(1).getExpr()));
     }
-  } else if (Mnemonic == "ld.w" && Operands.size() == 3 && op(1).isMem() &&
+  } else if ((Mnemonic == "add" || Mnemonic == "sub" || Mnemonic == "and" ||
+              Mnemonic == "or" || Mnemonic == "xor" || Mnemonic == "shl" ||
+              Mnemonic == "shr" || Mnemonic == "sar") &&
+             Operands.size() == 3 && op(1).isReg() && op(2).isReg()) {
+    unsigned Opc = StringSwitch<unsigned>(Mnemonic)
+                       .Case("add", RH850::ADD16_rr)
+                       .Case("sub", RH850::SUB16_rr)
+                       .Case("and", RH850::AND16_rr)
+                       .Case("or", RH850::OR16_rr)
+                       .Case("xor", RH850::XOR16_rr)
+                       .Case("shl", RH850::SHL32_rr)
+                       .Case("shr", RH850::SHR32_rr)
+                       .Case("sar", RH850::SAR32_rr)
+                       .Default(0);
+    Inst.setOpcode(Opc);
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+  } else if (Mnemonic == "add" && Operands.size() == 3 && op(1).isImm() &&
              op(2).isReg()) {
+    int64_t Imm = 0;
+    if (!op(1).evalConstImm(Imm) || !isInt<5>(Imm))
+      return Parser.Error(op(1).getStartLoc(), "add imm5 expects constant in [-16, 15]");
+    Inst.setOpcode(RH850::ADD16_ri);
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createImm(Imm));
+  } else if (Mnemonic == "setf" && Operands.size() == 3 && op(1).isImm() &&
+             op(2).isReg()) {
+    int CC = parseSetfCondCode(op(1));
+    if (CC < 0)
+      return Parser.Error(op(1).getStartLoc(), "invalid RH850 condition code");
+    Inst.setOpcode(RH850::SETF32);
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createImm(CC));
+  } else if ((Mnemonic == "ld.w" || Mnemonic == "ld.h" || Mnemonic == "ld.hu" ||
+              Mnemonic == "ld.b" || Mnemonic == "ld.bu") &&
+             Operands.size() == 3 && op(1).isMem() && op(2).isReg()) {
     int64_t Off = 0;
-    if (!op(1).getMemOffset()->evaluateAsAbsolute(Off))
-      return Parser.Error(op(1).getStartLoc(), "expected constant offset");
-    Inst.setOpcode(RH850::LD32_w);
+    if (!op(1).getMemOffset()->evaluateAsAbsolute(Off) || !isInt<16>(Off))
+      return Parser.Error(op(1).getStartLoc(), "expected simm16 offset");
+    if ((Mnemonic == "ld.w" || Mnemonic == "ld.h" || Mnemonic == "ld.hu") &&
+        (Off & 1) != 0)
+      return Parser.Error(op(1).getStartLoc(), Mnemonic + " offset must be 2-byte aligned");
+    unsigned Opc = StringSwitch<unsigned>(Mnemonic)
+                       .Case("ld.w", RH850::LD32_w)
+                       .Case("ld.h", RH850::LD32_h)
+                       .Case("ld.hu", RH850::LD32_hu)
+                       .Case("ld.b", RH850::LD32_b)
+                       .Case("ld.bu", RH850::LD32_bu)
+                       .Default(0);
+    Inst.setOpcode(Opc);
     Inst.addOperand(MCOperand::createReg(op(2).getReg()));
     Inst.addOperand(MCOperand::createReg(op(1).getMemBase()));
     Inst.addOperand(MCOperand::createImm(Off));
@@ -292,12 +487,19 @@ bool RH850AsmParser::matchAndEmitInstruction(
     Inst.setOpcode(RH850::SLD16_w);
     Inst.addOperand(MCOperand::createReg(op(2).getReg()));
     Inst.addOperand(MCOperand::createImm(Off));
-  } else if (Mnemonic == "st.w" && Operands.size() == 3 && op(1).isReg() &&
-             op(2).isMem()) {
+  } else if ((Mnemonic == "st.w" || Mnemonic == "st.h" || Mnemonic == "st.b") &&
+             Operands.size() == 3 && op(1).isReg() && op(2).isMem()) {
     int64_t Off = 0;
-    if (!op(2).getMemOffset()->evaluateAsAbsolute(Off))
-      return Parser.Error(op(2).getStartLoc(), "expected constant offset");
-    Inst.setOpcode(RH850::ST32_w);
+    if (!op(2).getMemOffset()->evaluateAsAbsolute(Off) || !isInt<16>(Off))
+      return Parser.Error(op(2).getStartLoc(), "expected simm16 offset");
+    if ((Mnemonic == "st.w" || Mnemonic == "st.h") && (Off & 1) != 0)
+      return Parser.Error(op(2).getStartLoc(), Mnemonic + " offset must be 2-byte aligned");
+    unsigned Opc = StringSwitch<unsigned>(Mnemonic)
+                       .Case("st.w", RH850::ST32_w)
+                       .Case("st.h", RH850::ST32_h)
+                       .Case("st.b", RH850::ST32_b)
+                       .Default(0);
+    Inst.setOpcode(Opc);
     Inst.addOperand(MCOperand::createReg(op(1).getReg()));
     Inst.addOperand(MCOperand::createReg(op(2).getMemBase()));
     Inst.addOperand(MCOperand::createImm(Off));
@@ -313,6 +515,87 @@ bool RH850AsmParser::matchAndEmitInstruction(
     Inst.setOpcode(RH850::SST16_w);
     Inst.addOperand(MCOperand::createReg(op(1).getReg()));
     Inst.addOperand(MCOperand::createImm(Off));
+  } else if (Mnemonic == "ldl.w" && Operands.size() == 3 && op(1).isMem() &&
+             op(2).isReg()) {
+    int64_t Off = 0;
+    if (!op(1).getMemOffset()->evaluateAsAbsolute(Off) || Off != 0)
+      return Parser.Error(op(1).getStartLoc(), "ldl.w requires [reg] operand");
+    Inst.setOpcode(RH850::LDL_W);
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(1).getMemBase()));
+  } else if (Mnemonic == "stc.w" && Operands.size() == 3 && op(1).isReg() &&
+             op(2).isMem()) {
+    int64_t Off = 0;
+    if (!op(2).getMemOffset()->evaluateAsAbsolute(Off) || Off != 0)
+      return Parser.Error(op(2).getStartLoc(), "stc.w requires [reg] operand");
+    Inst.setOpcode(RH850::STC_W);
+    Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(2).getMemBase()));
+  } else if (Mnemonic == "ldsr" && (Operands.size() == 3 || Operands.size() == 4) &&
+             op(1).isReg() && op(2).isImm()) {
+    int64_t RegID = 0, SelID = 0;
+    if (!op(2).evalConstImm(RegID) || RegID < 0 || RegID > 31)
+      return Parser.Error(op(2).getStartLoc(), "expected regID in [0, 31]");
+    if (Operands.size() == 4) {
+      if (!op(3).isImm() || !op(3).evalConstImm(SelID) || SelID < 0 || SelID > 31)
+        return Parser.Error(op(3).getStartLoc(), "expected selID in [0, 31]");
+    }
+    Inst.setOpcode(RH850::LDSR);
+    Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+    Inst.addOperand(MCOperand::createImm(RegID));
+    Inst.addOperand(MCOperand::createImm(SelID));
+  } else if (Mnemonic == "stsr" && (Operands.size() == 3 || Operands.size() == 4) &&
+             op(1).isImm() && op(2).isReg()) {
+    int64_t RegID = 0, SelID = 0;
+    if (!op(1).evalConstImm(RegID) || RegID < 0 || RegID > 31)
+      return Parser.Error(op(1).getStartLoc(), "expected regID in [0, 31]");
+    if (Operands.size() == 4) {
+      if (!op(3).isImm() || !op(3).evalConstImm(SelID) || SelID < 0 || SelID > 31)
+        return Parser.Error(op(3).getStartLoc(), "expected selID in [0, 31]");
+    }
+    Inst.setOpcode(RH850::STSR);
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createImm(RegID));
+    Inst.addOperand(MCOperand::createImm(SelID));
+  } else if (Mnemonic == "cache" && Operands.size() == 3 && op(1).isImm() &&
+             op(2).isMem()) {
+    int64_t CacheOp = 0, Off = 0;
+    if (!op(1).evalConstImm(CacheOp) || CacheOp < 0 || CacheOp > 127)
+      return Parser.Error(op(1).getStartLoc(), "expected cacheop in [0, 127]");
+    if (!op(2).getMemOffset()->evaluateAsAbsolute(Off) || Off != 0)
+      return Parser.Error(op(2).getStartLoc(), "cache expects [reg] operand");
+    Inst.setOpcode(RH850::CACHE);
+    Inst.addOperand(MCOperand::createImm(CacheOp));
+    Inst.addOperand(MCOperand::createReg(op(2).getMemBase()));
+  } else if (Mnemonic == "pref" && Operands.size() == 3 && op(1).isImm() &&
+             op(2).isMem()) {
+    int64_t PrefOp = 0, Off = 0;
+    if (!op(1).evalConstImm(PrefOp) || PrefOp < 0 || PrefOp > 31)
+      return Parser.Error(op(1).getStartLoc(), "expected prefop in [0, 31]");
+    if (!op(2).getMemOffset()->evaluateAsAbsolute(Off) || Off != 0)
+      return Parser.Error(op(2).getStartLoc(), "pref expects [reg] operand");
+    Inst.setOpcode(RH850::PREF);
+    Inst.addOperand(MCOperand::createImm(PrefOp));
+    Inst.addOperand(MCOperand::createReg(op(2).getMemBase()));
+  } else if (Mnemonic == "ldm.mp" && Operands.size() == 3 && op(1).isMem() &&
+             op(2).isRange()) {
+    int64_t Off = 0;
+    if (!op(1).getMemOffset()->evaluateAsAbsolute(Off) || Off != 0)
+      return Parser.Error(op(1).getStartLoc(), "ldm.mp requires [reg] operand");
+    Inst.setOpcode(RH850::LDM_MP);
+    Inst.addOperand(MCOperand::createReg(op(1).getMemBase()));
+    Inst.addOperand(MCOperand::createImm(op(2).getRangeStart()));
+    Inst.addOperand(MCOperand::createImm(op(2).getRangeEnd()));
+  } else if (Mnemonic == "stm.mp" && Operands.size() == 3 && op(1).isRange() &&
+             op(2).isMem()) {
+    int64_t Off = 0;
+    if (!op(2).getMemOffset()->evaluateAsAbsolute(Off) || Off != 0)
+      return Parser.Error(op(2).getStartLoc(), "stm.mp requires [reg] operand");
+    Inst.setOpcode(RH850::STM_MP);
+    Inst.addOperand(MCOperand::createImm(op(1).getRangeStart()));
+    Inst.addOperand(MCOperand::createImm(op(1).getRangeEnd()));
+    Inst.addOperand(MCOperand::createReg(op(2).getMemBase()));
   } else if (Mnemonic == "addi" && Operands.size() == 4 && op(1).isImm() &&
              op(2).isReg() && op(3).isReg()) {
     int64_t Imm = 0;
@@ -322,18 +605,45 @@ bool RH850AsmParser::matchAndEmitInstruction(
     Inst.addOperand(MCOperand::createReg(op(3).getReg()));
     Inst.addOperand(MCOperand::createReg(op(2).getReg()));
     Inst.addOperand(MCOperand::createImm(Imm));
+  } else if ((Mnemonic == "mul" || Mnemonic == "mulu") &&
+             Operands.size() == 4 && op(1).isReg() && op(2).isReg() &&
+             op(3).isReg()) {
+    if (Mnemonic == "mul" && op(3).getReg().id() == RH850::R0) {
+      Inst.setOpcode(RH850::MUL32_rr);
+      Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+      Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+    } else {
+      Inst.setOpcode(Mnemonic == "mul" ? RH850::MUL32_rrr : RH850::MULU32_rrr);
+      Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+      Inst.addOperand(MCOperand::createReg(op(3).getReg()));
+      Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+    }
+  } else if ((Mnemonic == "divq" || Mnemonic == "divqu") &&
+             Operands.size() == 4 && op(1).isReg() && op(2).isReg() &&
+             op(3).isReg()) {
+    Inst.setOpcode(Mnemonic == "divq" ? RH850::DIVQ32_rr : RH850::DIVQU32_rr);
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(3).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
   } else if (Mnemonic == "cmp" && Operands.size() == 3 && op(1).isReg() &&
              op(2).isReg()) {
     // CMP16_rr asm string is "cmp $rhs, $lhs" and operands are (lhs, rhs).
     Inst.setOpcode(RH850::CMP16_rr);
     Inst.addOperand(MCOperand::createReg(op(2).getReg()));
     Inst.addOperand(MCOperand::createReg(op(1).getReg()));
-  } else if ((Mnemonic == "bne" || Mnemonic == "bge" || Mnemonic == "bnl" ||
+  } else if ((Mnemonic == "be" || Mnemonic == "bne" || Mnemonic == "blt" ||
+              Mnemonic == "bge" || Mnemonic == "bl" || Mnemonic == "bnl" ||
               Mnemonic == "jr") &&
              Operands.size() == 2 && op(1).isImm()) {
     unsigned Opc = StringSwitch<unsigned>(Mnemonic)
+                       .Case("be", RH850::BEQ16)
                        .Case("bne", RH850::BNE16)
+                       .Case("blt", RH850::BLT16)
                        .Case("bge", RH850::BGE16)
+                       .Case("bl", RH850::BLTU16)
                        .Case("bnl", RH850::BGEU16)
                        .Case("jr", RH850::JR32)
                        .Default(0);
@@ -343,6 +653,13 @@ bool RH850AsmParser::matchAndEmitInstruction(
              op(2).isReg() && op(2).getReg().id() == RH850::R31) {
     Inst.setOpcode(RH850::JARL32_call);
     Inst.addOperand(MCOperand::createExpr(op(1).getExpr()));
+  } else if (Mnemonic == "jarl" && Operands.size() == 3 && op(1).isMem() &&
+             op(2).isReg() && op(2).getReg().id() == RH850::R31) {
+    int64_t Off = 0;
+    if (!op(1).getMemOffset()->evaluateAsAbsolute(Off) || Off != 0)
+      return Parser.Error(op(1).getStartLoc(), "jarl [reg] expects zero displacement");
+    Inst.setOpcode(RH850::JARL32_r);
+    Inst.addOperand(MCOperand::createReg(op(1).getMemBase()));
   } else {
     return Parser.Error(IDLoc,
                         "unsupported RH850 instruction or operands: " +

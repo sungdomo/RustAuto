@@ -38,6 +38,8 @@ protected:
       return IsPCRel ? ELF::R_V850_32_PCREL : ELF::R_V850_32;
     case RH850::fixup_rh850_pcrel9:
       return ELF::R_V850_9_PCREL;
+    case RH850::fixup_rh850_pcrel17:
+      return ELF::R_V850_17_PCREL;
     case RH850::fixup_rh850_pcrel22:
       return ELF::R_V850_22_PCREL;
     default:

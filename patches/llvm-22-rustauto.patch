@@ -1,9 +1,9 @@
 diff --git a/lld/ELF/Arch/RH850.cpp b/lld/ELF/Arch/RH850.cpp
 new file mode 100644
-index 000000000..483f7ea9d
+index 000000000..730319bb8
 --- /dev/null
 +++ b/lld/ELF/Arch/RH850.cpp
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,105 @@
 +//===- RH850.cpp ----------------------------------------------------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -45,6 +45,7 @@ index 000000000..483f7ea9d
 +  case R_V850_NONE:
 +    return R_NONE;
 +  case R_V850_9_PCREL:
++  case R_V850_17_PCREL:
 +  case R_V850_22_PCREL:
 +  case R_V850_32_PCREL:
 +    return R_PC;
@@ -78,19 +79,28 @@ index 000000000..483f7ea9d
 +    break;
 +  case R_V850_9_PCREL: {
 +    checkAlignment(ctx, loc, val, 2, rel);
-+    int32_t d = static_cast<int32_t>(val) >> 1;
-+    checkInt(ctx, loc, d, 9, rel);
-+    loc[0] = (loc[0] & 0x7F) | static_cast<uint8_t>((d & 0x1) << 7);
-+    loc[1] = static_cast<uint8_t>((d >> 1) & 0xFF);
++    checkInt(ctx, loc, val, 9, rel);
++    uint32_t u = static_cast<uint32_t>(val);
++    loc[0] = (loc[0] & 0x8F) | static_cast<uint8_t>((u << 3) & 0x70);
++    loc[1] = (loc[1] & 0x07) | static_cast<uint8_t>((u >> 1) & 0xF8);
++    break;
++  }
++  case R_V850_17_PCREL: {
++    checkAlignment(ctx, loc, val, 2, rel);
++    checkInt(ctx, loc, val, 17, rel);
++    uint32_t u = static_cast<uint32_t>(val);
++    loc[0] = (loc[0] & 0xEF) | static_cast<uint8_t>((u >> 12) & 0x10);
++    loc[2] = static_cast<uint8_t>((u & 0xFE) | 0x01);
++    loc[3] = static_cast<uint8_t>((u >> 8) & 0xFF);
 +    break;
 +  }
 +  case R_V850_22_PCREL: {
 +    checkAlignment(ctx, loc, val, 2, rel);
-+    int32_t d = static_cast<int32_t>(val) >> 1;
-+    checkInt(ctx, loc, d, 22, rel);
-+    loc[0] = (loc[0] & 0xC0) | static_cast<uint8_t>((d >> 16) & 0x3F);
-+    loc[2] = static_cast<uint8_t>(d & 0xFF);
-+    loc[3] = static_cast<uint8_t>((d >> 8) & 0xFF);
++    checkInt(ctx, loc, val, 22, rel);
++    uint32_t u = static_cast<uint32_t>(val);
++    loc[0] = (loc[0] & 0xC0) | static_cast<uint8_t>((u >> 16) & 0x3F);
++    loc[2] = static_cast<uint8_t>(u & 0xFE);
++    loc[3] = static_cast<uint8_t>((u >> 8) & 0xFF);
 +    break;
 +  }
 +  default:
@@ -343,10 +353,10 @@ index bfcf5dab4..39c30f821 100644
  #include "ELFRelocs/VE.def"
 diff --git a/llvm/include/llvm/BinaryFormat/ELFRelocs/RH850.def b/llvm/include/llvm/BinaryFormat/ELFRelocs/RH850.def
 new file mode 100644
-index 000000000..e2ed787d7
+index 000000000..3c61d522e
 --- /dev/null
 +++ b/llvm/include/llvm/BinaryFormat/ELFRelocs/RH850.def
-@@ -0,0 +1,11 @@
+@@ -0,0 +1,15 @@
 +#ifndef ELF_RELOC
 +#error "ELF_RELOC must be defined"
 +#endif
@@ -354,9 +364,13 @@ index 000000000..e2ed787d7
 +ELF_RELOC(R_V850_NONE,       0)
 +ELF_RELOC(R_V850_9_PCREL,    1)
 +ELF_RELOC(R_V850_22_PCREL,   2)
++ELF_RELOC(R_V850_HI16_S,     3)
++ELF_RELOC(R_V850_HI16,       4)
++ELF_RELOC(R_V850_LO16,       5)
 +ELF_RELOC(R_V850_32,         6)
 +ELF_RELOC(R_V850_16,         7)
 +ELF_RELOC(R_V850_8,          8)
++ELF_RELOC(R_V850_17_PCREL,   31)
 +ELF_RELOC(R_V850_32_PCREL,   33)
 diff --git a/llvm/include/llvm/BinaryFormat/ELFRelocs/TriCore.def b/llvm/include/llvm/BinaryFormat/ELFRelocs/TriCore.def
 new file mode 100644

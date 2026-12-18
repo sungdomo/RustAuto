@@ -37,6 +37,10 @@ class RH850MCCodeEmitter : public MCCodeEmitter {
                                    SmallVectorImpl<MCFixup> &Fixups,
                                    const MCSubtargetInfo &STI) const;
 
+  unsigned getBranch17TargetOpValue(const MCInst &MI, unsigned OpNo,
+                                    SmallVectorImpl<MCFixup> &Fixups,
+                                    const MCSubtargetInfo &STI) const;
+
   unsigned getBranch22TargetOpValue(const MCInst &MI, unsigned OpNo,
                                     SmallVectorImpl<MCFixup> &Fixups,
                                     const MCSubtargetInfo &STI) const;
@@ -101,6 +105,19 @@ unsigned RH850MCCodeEmitter::getBranch9TargetOpValue(
   assert(MO.isExpr() && "Expected expr for RH850 branch9 target");
   Fixups.push_back(MCFixup::create(
       0, MO.getExpr(), static_cast<MCFixupKind>(RH850::fixup_rh850_pcrel9),
+      /*PCRel=*/true));
+  return 0;
+}
+
+unsigned RH850MCCodeEmitter::getBranch17TargetOpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  const MCOperand &MO = MI.getOperand(OpNo);
+  if (MO.isImm())
+    return static_cast<unsigned>(MO.getImm());
+  assert(MO.isExpr() && "Expected expr for RH850 branch17 target");
+  Fixups.push_back(MCFixup::create(
+      0, MO.getExpr(), static_cast<MCFixupKind>(RH850::fixup_rh850_pcrel17),
       /*PCRel=*/true));
   return 0;
 }

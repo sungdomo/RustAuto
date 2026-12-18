@@ -11,9 +11,15 @@ When linking Rust static libraries (`lib*.a`) inside **Renesas CS+** or **e² st
 | `.rodata`, `.rodata.*` | Constants & read-only tables | `.const` |
 | `.data`, `.sdata` | Initialized globals (ROM-to-RAM copy via `_INITSCT`) | `.data`, `.sdata` (`-rom=.data=.data.R`) |
 | `.bss`, `.sbss` | Zero-initialized globals | `.bss`, `.sbss` |
-| `.stack` | Core PE stack (`r3`/`sp`) | `.stack` (Local RAM `0xFEDE0000`) |
+| `.stack` | Core PE stack (`r3`/`sp`) | `.stack` (Self-mapped Local RAM `0xFDE00000`, 64 KB) |
+
+## RH850/U2B Startup & Hardware Notes
+- **Memory map (`RH850/U2B HW UM` Table 4.1)**: `CFLASH` at `0x00000000` (6 MB default; 10 MB U2B10 / 24 MB U2B24), self-mapped `LOCAL_RAM` at `0xFDE00000` (64 KB), `CLUSTER_RAM` at `0xFE000000` (Cluster 0; 384 KB U2B6 / 512 KB+ U2B10/U2B24).
+- **Lockstep & ECC (`U2B HW UM` §3.10.11 Table 3.259)**: `start.s` initializes `r1`–`r31`, enables FPU (`PSW.CU0`), clears basic + FPU system registers, and zeroes `LOCAL_RAM` before setting `sp`.
+- **Asymmetric FXU (`U2B HW UM` Table 3.1)**: Only PE0 and PE2 (when enabled) implement FXU; `rh850-g4mh-unknown-none-eabi` keeps `+simd` opt-in so shared code runs safely on PE1/PE3–PE5.
+- **LL/SC atomics (`U2B HW UM` §3.10.13)**: `ldl.*`/`stc.*`/`caxi` are valid only in Local RAM and Cluster RAM.
 
 ## Debugger Verification Checklist (CS+ / e² studio / E2 Emulator / TRACE32)
-1. Confirm `r4` (`gp`), `r5` (`tp`), and `r30` (`ep`) initialization matches the CC-RH startup (`cstart.asm`).
+1. Confirm `r4` (`gp`), `r5` (`tp`), and `r30` (`ep`) initialization matches the CC-RH startup (`cstart.asm`), and `PSW.CU0` is set before FPU execution.
 2. Confirm DWARF registers `0..31` map cleanly to `r0..r31` in CS+ / e² studio watch and stack windows.
-3. Verify `prepare`/`dispose` frame unwinding and `EIINT` interrupt return (`eiret`).
+3. Verify `prepare`/`dispose` frame unwinding and `EIINT`/`FEINT` interrupt return (`eiret`/`feret`).

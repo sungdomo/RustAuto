@@ -612,9 +612,11 @@ MachineBasicBlock *RH850TargetLowering::EmitInstrWithCustomInserter(
 
     MachineBasicBlock *LoopMBB = MF->CreateMachineBasicBlock(LLVM_BB);
     MachineBasicBlock *StoreMBB = MF->CreateMachineBasicBlock(LLVM_BB);
+    MachineBasicBlock *FailMBB = MF->CreateMachineBasicBlock(LLVM_BB);
     MachineBasicBlock *ExitMBB = MF->CreateMachineBasicBlock(LLVM_BB);
     MF->insert(It, LoopMBB);
     MF->insert(It, StoreMBB);
+    MF->insert(It, FailMBB);
     MF->insert(It, ExitMBB);
 
     ExitMBB->splice(ExitMBB->begin(), BB,
@@ -623,15 +625,16 @@ MachineBasicBlock *RH850TargetLowering::EmitInstrWithCustomInserter(
 
     BB->addSuccessor(LoopMBB);
     LoopMBB->addSuccessor(StoreMBB);
-    LoopMBB->addSuccessor(ExitMBB);
+    LoopMBB->addSuccessor(FailMBB);
     StoreMBB->addSuccessor(LoopMBB);
     StoreMBB->addSuccessor(ExitMBB);
+    FailMBB->addSuccessor(ExitMBB);
 
     BuildMI(LoopMBB, DL, TII.get(RH850::LDL_W), OldReg).addReg(PtrReg);
     BuildMI(LoopMBB, DL, TII.get(RH850::CMP16_rr))
         .addReg(OldReg)
         .addReg(CmpReg);
-    BuildMI(LoopMBB, DL, TII.get(RH850::BNE16)).addMBB(ExitMBB);
+    BuildMI(LoopMBB, DL, TII.get(RH850::BNE16)).addMBB(FailMBB);
 
     BuildMI(StoreMBB, DL, TII.get(TargetOpcode::COPY), TmpIn).addReg(NewReg);
     BuildMI(StoreMBB, DL, TII.get(RH850::STC_W), StatusReg)
@@ -641,6 +644,9 @@ MachineBasicBlock *RH850TargetLowering::EmitInstrWithCustomInserter(
         .addReg(StatusReg)
         .addReg(RH850::R0);
     BuildMI(StoreMBB, DL, TII.get(RH850::BEQ16)).addMBB(LoopMBB);
+    BuildMI(StoreMBB, DL, TII.get(RH850::JR32)).addMBB(ExitMBB);
+
+    BuildMI(FailMBB, DL, TII.get(RH850::CLL));
 
     MI.eraseFromParent();
     return ExitMBB;

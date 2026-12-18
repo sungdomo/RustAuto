@@ -42,26 +42,32 @@ def : InstRW<[WriteG4MHALU], (instregex
   "^NOP16$", "^MOV16_rr$", "^MOV16_ri$",
   "^ADD16_rr$", "^ADD16_ri$", "^SUB16_rr$",
   "^AND16_rr$", "^OR16_rr$", "^XOR16_rr$",
-  "^CMP16_rr$", "^SETF16$",
+  "^CMP16_rr$", "^SETF32$",
   "^ADDI32_ri$", "^SHL32_rr$", "^SHR32_rr$", "^SAR32_rr$",
   "^MOV48_ri$", "^MOV48_sym$",
-  "^SYNCM$", "^SYNCP$", "^DI$", "^EI$", "^TRAP32$"
+  "^CLL$", "^SYNCM$", "^SYNCP$", "^SYNCI$", "^SYNCE$",
+  "^DI$", "^EI$", "^TRAP32$", "^FETRAP16$", "^SYSCALL32$",
+  "^RIE16$", "^HALT$", "^SNOOZE$", "^LDSR$", "^STSR$",
+  "^CACHE$", "^PREF$", "^RESBANK$", "^HVTRAP$"
 )>;
 
-def : InstRW<[WriteG4MHMul], (instrs MUL32_rr)>;
+def : InstRW<[WriteG4MHMul], (instrs MUL32_rr, MUL32_rrr, MULU32_rrr)>;
 def : InstRW<[WriteG4MHDiv], (instrs DIVQ32_rr, DIVQU32_rr)>;
 
 def : InstRW<[WriteG4MHLoad], (instregex
-  "^SLD16_w$", "^LD32_", "^LDL_W$", "^DISPOSE32"
+  "^SLD16_w$", "^LD32_", "^LDL_W$", "^DISPOSE32",
+  "^POPSP$", "^LDM_MP$", "^LDM_GSR$"
 )>;
 
 def : InstRW<[WriteG4MHStore], (instregex
-  "^SST16_w$", "^ST32_", "^STC_W$", "^PREPARE32$"
+  "^SST16_w$", "^ST32_", "^STC_W$", "^PREPARE32$",
+  "^PUSHSP$", "^STM_MP$", "^STM_GSR$"
 )>;
 
 def : InstRW<[WriteG4MHBr], (instrs
   JMP_r, RET_LP, BEQ16, BNE16, BLT16, BGE16, BLTU16, BGEU16,
-  JR32, JARL32_call, JARL32_r, EIRET
+  BEQ32, BNE32, BLT32, BGE32, BLTU32, BGEU32,
+  JR32, JARL32_call, JARL32_r, EIRET, FERET
 )>;
 
 def : InstRW<[WriteG4MHFPU], (instrs

@@ -9,11 +9,14 @@
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/MC/MCAsmBackend.h"
 #include "llvm/MC/MCAssembler.h"
+#include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCELFObjectWriter.h"
 #include "llvm/MC/MCFixup.h"
+#include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCObjectWriter.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/MCValue.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
 using namespace llvm;
@@ -29,7 +32,8 @@ public:
 
   MCFixupKindInfo getFixupKindInfo(MCFixupKind Kind) const override {
     const static MCFixupKindInfo Infos[RH850::NumTargetFixupKinds] = {
-        {"fixup_rh850_pcrel9", 7, 9, 0},
+        {"fixup_rh850_pcrel9", 4, 9, 0},
+        {"fixup_rh850_pcrel17", 4, 17, 0},
         {"fixup_rh850_pcrel22", 0, 22, 0},
     };
     if (Kind < FirstTargetFixupKind)
@@ -46,16 +50,38 @@ public:
 
     unsigned Kind = Fixup.getKind();
     if (Kind == RH850::fixup_rh850_pcrel9) {
-      int32_t Disp9 = static_cast<int32_t>(Value) >> 1;
-      Data[0] = (Data[0] & 0x7F) | static_cast<uint8_t>((Disp9 & 0x1) << 7);
-      Data[1] = static_cast<uint8_t>((Disp9 >> 1) & 0xFF);
+      int64_t Disp = static_cast<int64_t>(Value);
+      if (!isInt<9>(Disp) || (Disp & 1))
+        getContext().reportError(Fixup.getLoc(),
+                                 "RH850 9-bit PC-relative branch out of range");
+      // Format III: ddddd 1011 ddd cccc (disp[8:4] in 15..11, disp[3:1] in 6..4)
+      uint32_t U = static_cast<uint32_t>(Disp);
+      Data[0] = (Data[0] & 0x8F) | static_cast<uint8_t>((U << 3) & 0x70);
+      Data[1] = (Data[1] & 0x07) | static_cast<uint8_t>((U >> 1) & 0xF8);
+      return;
+    }
+    if (Kind == RH850::fixup_rh850_pcrel17) {
+      int64_t Disp = static_cast<int64_t>(Value);
+      if (!isInt<17>(Disp) || (Disp & 1))
+        getContext().reportError(Fixup.getLoc(),
+                                 "RH850 17-bit PC-relative branch out of range");
+      // Format VII Bcond disp17: 00000111111 D cccc | ddddddddddddddd 1
+      uint32_t U = static_cast<uint32_t>(Disp);
+      Data[0] = (Data[0] & 0xEF) | static_cast<uint8_t>((U >> 12) & 0x10);
+      Data[2] = static_cast<uint8_t>((U & 0xFE) | 0x01);
+      Data[3] = static_cast<uint8_t>((U >> 8) & 0xFF);
       return;
     }
     if (Kind == RH850::fixup_rh850_pcrel22) {
-      int32_t Disp22 = static_cast<int32_t>(Value) >> 1;
-      Data[0] = (Data[0] & 0xC0) | static_cast<uint8_t>((Disp22 >> 16) & 0x3F);
-      Data[2] = static_cast<uint8_t>(Disp22 & 0xFF);
-      Data[3] = static_cast<uint8_t>((Disp22 >> 8) & 0xFF);
+      int64_t Disp = static_cast<int64_t>(Value);
+      if (!isInt<22>(Disp) || (Disp & 1))
+        getContext().reportError(Fixup.getLoc(),
+                                 "RH850 22-bit PC-relative jump out of range");
+      // Format V: rrrrr 11110 DDDDDD | ddddddddddddddd 0 (byte displacement)
+      uint32_t U = static_cast<uint32_t>(Disp);
+      Data[0] = (Data[0] & 0xC0) | static_cast<uint8_t>((U >> 16) & 0x3F);
+      Data[2] = static_cast<uint8_t>(U & 0xFE);
+      Data[3] = static_cast<uint8_t>((U >> 8) & 0xFF);
       return;
     }
 
@@ -65,6 +91,52 @@ public:
     unsigned NumBytes = alignTo(Info.TargetSize + Info.TargetOffset, 8) / 8;
     for (unsigned i = 0; i != NumBytes; ++i)
       Data[i] |= static_cast<uint8_t>((Value >> (i * 8)) & 0xff);
+  }
+
+  bool mayNeedRelaxation(unsigned Opcode, ArrayRef<MCOperand> Operands,
+                         const MCSubtargetInfo &STI) const override {
+    switch (Opcode) {
+    case RH850::BEQ16:
+    case RH850::BNE16:
+    case RH850::BLT16:
+    case RH850::BGE16:
+    case RH850::BLTU16:
+    case RH850::BGEU16:
+      return true;
+    default:
+      return false;
+    }
+  }
+
+  bool fixupNeedsRelaxationAdvanced(const MCFragment &, const MCFixup &Fixup,
+                                    const MCValue &, uint64_t Value,
+                                    bool Resolved) const override {
+    if (static_cast<unsigned>(Fixup.getKind()) != RH850::fixup_rh850_pcrel9)
+      return false;
+    if (!Resolved)
+      return true;
+    int64_t Disp = static_cast<int64_t>(Value);
+    return !isInt<9>(Disp) || (Disp & 1) != 0;
+  }
+
+  bool fixupNeedsRelaxation(const MCFixup &Fixup,
+                            uint64_t Value) const override {
+    return static_cast<unsigned>(Fixup.getKind()) == RH850::fixup_rh850_pcrel9 &&
+           (!isInt<9>(static_cast<int64_t>(Value)) || (Value & 1) != 0);
+  }
+
+  void relaxInstruction(MCInst &Inst,
+                        const MCSubtargetInfo &STI) const override {
+    switch (Inst.getOpcode()) {
+    case RH850::BEQ16:  Inst.setOpcode(RH850::BEQ32);  break;
+    case RH850::BNE16:  Inst.setOpcode(RH850::BNE32);  break;
+    case RH850::BLT16:  Inst.setOpcode(RH850::BLT32);  break;
+    case RH850::BGE16:  Inst.setOpcode(RH850::BGE32);  break;
+    case RH850::BLTU16: Inst.setOpcode(RH850::BLTU32); break;
+    case RH850::BGEU16: Inst.setOpcode(RH850::BGEU32); break;
+    default:
+      llvm_unreachable("Unexpected instruction in RH850 relaxInstruction");
+    }
   }
 
   std::unique_ptr<MCObjectTargetWriter>
