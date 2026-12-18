@@ -5,21 +5,57 @@
 //===----------------------------------------------------------------------===//
 
 #include "RH850TargetMachine.h"
+#include "RH850.h"
+#include "TargetInfo/RH850TargetInfo.h"
+#include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
+#include "llvm/CodeGen/TargetPassConfig.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Support/Compiler.h"
+#include <optional>
 
 using namespace llvm;
 
-extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeRH850Target() {
-  // Phase 1: Register RH850TargetMachine with TargetRegistry.
-}
+namespace {
+class RH850PassConfig : public TargetPassConfig {
+public:
+  RH850PassConfig(RH850TargetMachine &TM, PassManagerBase &PM)
+      : TargetPassConfig(TM, PM) {}
+
+  RH850TargetMachine &getRH850TargetMachine() const {
+    return getTM<RH850TargetMachine>();
+  }
+
+  bool addInstSelector() override {
+    addPass(createRH850ISelDag(getRH850TargetMachine(), getOptLevel()));
+    return false;
+  }
+};
+} // end anonymous namespace
 
 RH850TargetMachine::RH850TargetMachine(
     const Target &T, const Triple &TT, StringRef CPU, StringRef FS,
     const TargetOptions &Options, std::optional<Reloc::Model> RM,
     std::optional<CodeModel::Model> CM, CodeGenOptLevel OL, bool JIT)
     : CodeGenTargetMachineImpl(
-          T, "e-m:e-p:32:32-i64:32-n32-S32", TT, CPU, FS, Options,
+          T, TT.computeDataLayout(), TT, CPU, FS, Options,
           RM.value_or(Reloc::Static),
           getEffectiveCodeModel(CM, CodeModel::Small), OL),
-      TLOF(std::make_unique<TargetLoweringObjectFileELF>()) {}
+      TLOF(std::make_unique<TargetLoweringObjectFileELF>()),
+      Subtarget(TT, std::string(CPU), std::string(FS), *this) {
+  initAsmInfo();
+}
+
+RH850TargetMachine::~RH850TargetMachine() = default;
+
+TargetPassConfig *RH850TargetMachine::createPassConfig(PassManagerBase &PM) {
+  return new RH850PassConfig(*this, PM);
+}
+
+extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void
+LLVMInitializeRH850Target() {
+  RegisterTargetMachine<RH850TargetMachine> X(getTheRH850Target());
+  PassRegistry &PR = *PassRegistry::getPassRegistry();
+  initializeRH850AsmPrinterPass(PR);
+  initializeRH850DAGToDAGISelLegacyPass(PR);
+}

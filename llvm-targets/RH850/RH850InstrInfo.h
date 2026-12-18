@@ -1,0 +1,37 @@
+//===-- RH850InstrInfo.h - RH850 Instruction Information --------*- C++ -*-===//
+//
+// Part of the RustAuto Project.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef LLVM_LIB_TARGET_RH850_RH850INSTRINFO_H
+#define LLVM_LIB_TARGET_RH850_RH850INSTRINFO_H
+
+#include "RH850RegisterInfo.h"
+#include "llvm/CodeGen/TargetInstrInfo.h"
+
+#define GET_INSTRINFO_HEADER
+#include "RH850GenInstrInfo.inc"
+
+namespace llvm {
+
+class RH850Subtarget;
+
+class RH850InstrInfo : public RH850GenInstrInfo {
+  const RH850RegisterInfo RI;
+  virtual void anchor();
+
+public:
+  explicit RH850InstrInfo(const RH850Subtarget &ST);
+
+  const RH850RegisterInfo &getRegisterInfo() const { return RI; }
+
+  void copyPhysReg(MachineBasicBlock &MBB, MachineBasicBlock::iterator I,
+                   const DebugLoc &DL, Register DestReg, Register SrcReg,
+                   bool KillSrc, bool RenamableDest = false,
+                   bool RenamableSrc = false) const override;
+};
+
+} // end namespace llvm
+
+#endif

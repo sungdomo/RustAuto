@@ -1,0 +1,39 @@
+//===-- TriCoreMCInstLower.cpp - TriCore MachineInstr to MCInst -----------===//
+//
+// Part of the RustAuto Project.
+//
+//===----------------------------------------------------------------------===//
+
+#include "TriCoreMCInstLower.h"
+#include "llvm/CodeGen/AsmPrinter.h"
+#include "llvm/CodeGen/MachineInstr.h"
+#include "llvm/CodeGen/MachineOperand.h"
+#include "llvm/MC/MCContext.h"
+#include "llvm/MC/MCInst.h"
+#include "llvm/Support/ErrorHandling.h"
+
+using namespace llvm;
+
+MCOperand TriCoreMCInstLower::LowerOperand(const MachineOperand &MO) const {
+  switch (MO.getType()) {
+  case MachineOperand::MO_Register:
+    if (MO.isImplicit())
+      return {};
+    return MCOperand::createReg(MO.getReg());
+  case MachineOperand::MO_Immediate:
+    return MCOperand::createImm(MO.getImm());
+  case MachineOperand::MO_RegisterMask:
+    return {};
+  default:
+    llvm_unreachable("Unhandled MachineOperand in TriCoreMCInstLower");
+  }
+}
+
+void TriCoreMCInstLower::Lower(const MachineInstr *MI, MCInst &OutMI) const {
+  OutMI.setOpcode(MI->getOpcode());
+  for (const MachineOperand &MO : MI->operands()) {
+    MCOperand MCOp = LowerOperand(MO);
+    if (MCOp.isValid())
+      OutMI.addOperand(MCOp);
+  }
+}

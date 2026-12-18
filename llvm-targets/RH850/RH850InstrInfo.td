@@ -8,6 +8,9 @@ include "RH850InstrFormats.td"
 
 defm : RemapAllTargetPseudoPointerOperands<GPR>;
 
+def RH850RetGlue : SDNode<"RH850ISD::RET_GLUE", SDTNone,
+                          [SDNPHasChain, SDNPOptInGlue, SDNPVariadic]>;
+
 def simm16 : Operand<i32>;
 def simm22 : Operand<i32>;
 def simm32 : Operand<i32>;
@@ -28,6 +31,7 @@ def MOV16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg1),
   let Inst{15-11} = reg2;
   let Inst{10-5}  = 0b000000; // Format I MOV opcode
   let Inst{4-0}   = reg1;
+  let isAsCheapAsAMove = 1;
 }
 
 def ADD16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
@@ -41,14 +45,66 @@ def ADD16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
   let Inst{4-0}   = reg1;
 }
 
+def SUB16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
+                        "sub $reg1, $reg2",
+                        [(set GPR:$reg2, (sub GPR:$reg2_in, GPR:$reg1))]> {
+  bits<5> reg1;
+  bits<5> reg2;
+  let Constraints = "$reg2 = $reg2_in";
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b001101; // Format I SUB opcode
+  let Inst{4-0}   = reg1;
+}
+
+def AND16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
+                        "and $reg1, $reg2",
+                        [(set GPR:$reg2, (and GPR:$reg2_in, GPR:$reg1))]> {
+  bits<5> reg1;
+  bits<5> reg2;
+  let Constraints = "$reg2 = $reg2_in";
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b001010; // Format I AND opcode
+  let Inst{4-0}   = reg1;
+}
+
+def OR16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
+                       "or $reg1, $reg2",
+                       [(set GPR:$reg2, (or GPR:$reg2_in, GPR:$reg1))]> {
+  bits<5> reg1;
+  bits<5> reg2;
+  let Constraints = "$reg2 = $reg2_in";
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b001000; // Format I OR opcode
+  let Inst{4-0}   = reg1;
+}
+
+def XOR16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
+                        "xor $reg1, $reg2",
+                        [(set GPR:$reg2, (xor GPR:$reg2_in, GPR:$reg1))]> {
+  bits<5> reg1;
+  bits<5> reg2;
+  let Constraints = "$reg2 = $reg2_in";
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b001001; // Format I XOR opcode
+  let Inst{4-0}   = reg1;
+}
+
 def JMP_r : InstRH16<(outs), (ins GPR:$reg1), "jmp [$reg1]", []> {
   bits<5> reg1;
   let Inst{15-11} = 0b00000;
   let Inst{10-5}  = 0b000011; // Format I JMP [reg1]
   let Inst{4-0}   = reg1;
-  let isReturn = 1;
+  let isBranch = 1;
+  let isIndirectBranch = 1;
   let isTerminator = 1;
   let isBarrier = 1;
+}
+
+let Uses = [R31], isReturn = 1, isTerminator = 1, isBarrier = 1 in
+def RET_LP : InstRH16<(outs), (ins), "jmp [r31]", [(RH850RetGlue)]> {
+  let Inst{15-11} = 0b00000;
+  let Inst{10-5}  = 0b000011;
+  let Inst{4-0}   = 31; // r31 (lp)
 }
 
 //===----------------------------------------------------------------------===//
@@ -133,11 +189,14 @@ def SYNCP : InstRH32<(outs), (ins), "syncp", []> {
 //===----------------------------------------------------------------------===//
 
 def MOV48_ri : InstRH48<(outs GPR:$reg1), (ins simm32:$imm32),
-                        "mov $imm32, $reg1", []> {
+                        "mov $imm32, $reg1",
+                        [(set GPR:$reg1, (i32 imm:$imm32))]> {
   bits<5>  reg1;
   bits<32> imm32;
   let Inst{47-16} = imm32;
   let Inst{15-11} = 0b00000;
   let Inst{10-5}  = 0b110001; // Format VI 48-bit MOV imm32
   let Inst{4-0}   = reg1;
+  let isAsCheapAsAMove = 1;
+  let isReMaterializable = 1;
 }

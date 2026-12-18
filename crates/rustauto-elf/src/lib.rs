@@ -185,6 +185,60 @@ pub fn validate_for_arch(bytes: &[u8], arch: Architecture) -> Result<Elf32Valida
     })
 }
 
+pub fn extract_text_section_from_rel_elf32(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let (hdr, _) = parse_elf32(bytes)?;
+    if hdr.e_type != ET_REL {
+        return Err(format!("expected ET_REL (1), got {}", hdr.e_type));
+    }
+    if hdr.e_shoff == 0 || hdr.e_shnum == 0 || hdr.e_shentsize < 40 {
+        return Err("ELF32 object has no valid section header table".to_string());
+    }
+    let shoff = hdr.e_shoff as usize;
+    let shentsz = hdr.e_shentsize as usize;
+    let shnum = hdr.e_shnum as usize;
+    let shstrndx = hdr.e_shstrndx as usize;
+    if shstrndx >= shnum {
+        return Err("invalid e_shstrndx in ELF32 header".to_string());
+    }
+
+    let shstr_base = shoff + shstrndx * shentsz;
+    if shstr_base + 40 > bytes.len() {
+        return Err("shstrtab section header out of bounds".to_string());
+    }
+    let strtab_off = read_u32_le(bytes, shstr_base + 16)? as usize;
+    let strtab_sz = read_u32_le(bytes, shstr_base + 20)? as usize;
+    let strtab = bytes
+        .get(strtab_off..strtab_off + strtab_sz)
+        .ok_or_else(|| "shstrtab data out of bounds".to_string())?;
+
+    for idx in 0..shnum {
+        let base = shoff + idx * shentsz;
+        if base + 40 > bytes.len() {
+            return Err(format!("section header {idx} out of bounds"));
+        }
+        let sh_name = read_u32_le(bytes, base)? as usize;
+        let sh_type = read_u32_le(bytes, base + 4)?;
+        let sh_offset = read_u32_le(bytes, base + 16)? as usize;
+        let sh_size = read_u32_le(bytes, base + 20)? as usize;
+
+        if sh_type == 1 && sh_name < strtab.len() {
+            let name_bytes = &strtab[sh_name..];
+            let end = name_bytes
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(name_bytes.len());
+            if &name_bytes[..end] == b".text" {
+                let text = bytes
+                    .get(sh_offset..sh_offset + sh_size)
+                    .ok_or_else(|| ".text section out of bounds".to_string())?;
+                return Ok(text.to_vec());
+            }
+        }
+    }
+
+    Err("no .text section found in ELF32 object".to_string())
+}
+
 pub fn build_minimal_exec_elf32(
     machine: u16,
     flags: u32,

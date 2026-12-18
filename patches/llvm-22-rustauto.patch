@@ -1,0 +1,135 @@
+diff --git a/llvm/CMakeLists.txt b/llvm/CMakeLists.txt
+index fcbfed495..7330769f0 100644
+--- a/llvm/CMakeLists.txt
++++ b/llvm/CMakeLists.txt
+@@ -543,6 +543,8 @@ set(LLVM_ALL_EXPERIMENTAL_TARGETS
+   CSKY
+   DirectX
+   M68k
++  RH850
++  TriCore
+   Xtensa
+ )
+ 
+diff --git a/llvm/include/llvm/TargetParser/Triple.h b/llvm/include/llvm/TargetParser/Triple.h
+index 9c83abeeb..1f3b45830 100644
+--- a/llvm/include/llvm/TargetParser/Triple.h
++++ b/llvm/include/llvm/TargetParser/Triple.h
+@@ -109,6 +109,8 @@ public:
+     wasm64,      // WebAssembly with 64-bit pointers
+     renderscript32, // 32-bit RenderScript
+     renderscript64, // 64-bit RenderScript
++    rh850,          // Renesas RH850 (32-bit, little endian)
++    tricore,        // Infineon TriCore (32-bit, little endian)
+     ve,             // NEC SX-Aurora Vector Engine
+     LastArchType = ve
+   };
+diff --git a/llvm/lib/TargetParser/TargetDataLayout.cpp b/llvm/lib/TargetParser/TargetDataLayout.cpp
+index b8c3b4325..9e1684b4a 100644
+--- a/llvm/lib/TargetParser/TargetDataLayout.cpp
++++ b/llvm/lib/TargetParser/TargetDataLayout.cpp
+@@ -581,6 +581,10 @@ std::string Triple::computeDataLayout(StringRef ABIName) const {
+     return computeMipsDataLayout(*this, ABIName);
+   case Triple::msp430:
+     return "e-m:e-p:16:16-i32:16-i64:16-f32:16-f64:16-a:8-n8:16-S16";
++  case Triple::rh850:
++    return "e-m:e-p:32:32-i64:32-n32-S32";
++  case Triple::tricore:
++    return "e-m:e-p:32:32-i64:32-n32-S64";
+   case Triple::ppc:
+   case Triple::ppcle:
+   case Triple::ppc64:
+diff --git a/llvm/lib/TargetParser/Triple.cpp b/llvm/lib/TargetParser/Triple.cpp
+index a4f9dd42c..60d873454 100644
+--- a/llvm/lib/TargetParser/Triple.cpp
++++ b/llvm/lib/TargetParser/Triple.cpp
+@@ -61,6 +61,8 @@ StringRef Triple::getArchTypeName(ArchType Kind) {
+   case r600:           return "r600";
+   case renderscript32: return "renderscript32";
+   case renderscript64: return "renderscript64";
++  case rh850:          return "rh850";
++  case tricore:        return "tricore";
+   case riscv32:        return "riscv32";
+   case riscv64:        return "riscv64";
+   case riscv32be:
+@@ -517,6 +519,8 @@ Triple::ArchType Triple::getArchTypeForLLVMName(StringRef Name) {
+       .Case("loongarch32", loongarch32)
+       .Case("loongarch64", loongarch64)
+       .Case("dxil", dxil)
++      .Case("rh850", rh850)
++      .Case("tricore", tricore)
+       .Case("xtensa", xtensa)
+       .Default(UnknownArch);
+ }
+@@ -615,6 +619,8 @@ static Triple::ArchType parseArch(StringRef ArchName) {
+           .Case("avr", Triple::avr)
+           .Case("m68k", Triple::m68k)
+           .Case("msp430", Triple::msp430)
++          .Case("rh850", Triple::rh850)
++          .Case("tricore", Triple::tricore)
+           .Cases({"mips", "mipseb", "mipsallegrex", "mipsisa32r6", "mipsr6"},
+                  Triple::mips)
+           .Cases({"mipsel", "mipsallegrexel", "mipsisa32r6el", "mipsr6el"},
+@@ -1005,6 +1011,8 @@ static Triple::ObjectFormatType getDefaultFormat(const Triple &T) {
+   case Triple::mips64el:
+   case Triple::mips:
+   case Triple::msp430:
++  case Triple::rh850:
++  case Triple::tricore:
+   case Triple::nvptx64:
+   case Triple::nvptx:
+   case Triple::ppc64le:
+@@ -1739,6 +1747,8 @@ unsigned Triple::getArchPointerBitWidth(llvm::Triple::ArchType Arch) {
+   case llvm::Triple::ppcle:
+   case llvm::Triple::r600:
+   case llvm::Triple::renderscript32:
++  case llvm::Triple::rh850:
++  case llvm::Triple::tricore:
+   case llvm::Triple::riscv32:
+   case llvm::Triple::riscv32be:
+   case llvm::Triple::shave:
+@@ -1849,6 +1859,8 @@ Triple Triple::get32BitArchVariant() const {
+   case Triple::ppcle:
+   case Triple::r600:
+   case Triple::renderscript32:
++  case Triple::rh850:
++  case Triple::tricore:
+   case Triple::riscv32:
+   case Triple::riscv32be:
+   case Triple::shave:
+@@ -1912,6 +1924,8 @@ Triple Triple::get64BitArchVariant() const {
+   case Triple::m68k:
+   case Triple::msp430:
+   case Triple::r600:
++  case Triple::rh850:
++  case Triple::tricore:
+   case Triple::shave:
+   case Triple::sparcel:
+   case Triple::tce:
+@@ -2005,6 +2019,8 @@ Triple Triple::getBigEndianArchVariant() const {
+   case Triple::r600:
+   case Triple::renderscript32:
+   case Triple::renderscript64:
++  case Triple::rh850:
++  case Triple::tricore:
+   case Triple::shave:
+   case Triple::spir64:
+   case Triple::spir:
+@@ -2122,6 +2138,8 @@ bool Triple::isLittleEndian() const {
+   case Triple::r600:
+   case Triple::renderscript32:
+   case Triple::renderscript64:
++  case Triple::rh850:
++  case Triple::tricore:
+   case Triple::riscv32:
+   case Triple::riscv64:
+   case Triple::shave:
+@@ -2360,6 +2378,8 @@ ExceptionHandling Triple::getDefaultExceptionHandling() const {
+   case Triple::lanai:
+   case Triple::m68k:
+   case Triple::msp430:
++  case Triple::rh850:
++  case Triple::tricore:
+   case Triple::systemz:
+   case Triple::xcore:
+   case Triple::xtensa:

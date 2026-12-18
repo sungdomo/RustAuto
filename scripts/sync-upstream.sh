@@ -50,6 +50,15 @@ if [[ ! -d "${UPSTREAM_DIR}/rust" ]]; then
   git clone --depth 1 --branch "${RUST_TAG}" https://github.com/rust-lang/rust.git "${UPSTREAM_DIR}/rust"
 fi
 
+if [[ -f "${ROOT_DIR}/patches/llvm-22-rustauto.patch" ]]; then
+  if git -C "${UPSTREAM_DIR}/llvm-project" apply --check "${ROOT_DIR}/patches/llvm-22-rustauto.patch" 2>/dev/null; then
+    git -C "${UPSTREAM_DIR}/llvm-project" apply "${ROOT_DIR}/patches/llvm-22-rustauto.patch"
+    echo "Applied patches/llvm-22-rustauto.patch"
+  else
+    echo "patches/llvm-22-rustauto.patch already applied or skipped."
+  fi
+fi
+
 ln -sfn "${ROOT_DIR}/llvm-targets/TriCore" "${UPSTREAM_DIR}/llvm-project/llvm/lib/Target/TriCore"
 ln -sfn "${ROOT_DIR}/llvm-targets/RH850"   "${UPSTREAM_DIR}/llvm-project/llvm/lib/Target/RH850"
 

@@ -1,0 +1,34 @@
+//===-- TriCore.h - Top-level interface for TriCore -------------*- C++ -*-===//
+//
+// Part of the RustAuto Project.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef LLVM_LIB_TARGET_TRICORE_TRICORE_H
+#define LLVM_LIB_TARGET_TRICORE_TRICORE_H
+
+#include "llvm/CodeGen/ISDOpcodes.h"
+#include "llvm/Support/CodeGen.h"
+
+namespace llvm {
+
+class FunctionPass;
+class PassRegistry;
+class TriCoreTargetMachine;
+
+namespace TriCoreISD {
+enum NodeType : unsigned {
+  FIRST_NUMBER = ISD::BUILTIN_OP_END,
+  RET_GLUE,
+};
+} // namespace TriCoreISD
+
+FunctionPass *createTriCoreISelDag(TriCoreTargetMachine &TM,
+                                   CodeGenOptLevel OptLevel);
+
+void initializeTriCoreAsmPrinterPass(PassRegistry &);
+void initializeTriCoreDAGToDAGISelLegacyPass(PassRegistry &);
+
+} // end namespace llvm
+
+#endif

@@ -1,0 +1,33 @@
+//===-- RH850FrameLowering.h - RH850 Frame Lowering -------------*- C++ -*-===//
+//
+// Part of the RustAuto Project.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef LLVM_LIB_TARGET_RH850_RH850FRAMELOWERING_H
+#define LLVM_LIB_TARGET_RH850_RH850FRAMELOWERING_H
+
+#include "llvm/CodeGen/TargetFrameLowering.h"
+
+namespace llvm {
+
+class RH850Subtarget;
+
+class RH850FrameLowering : public TargetFrameLowering {
+  const RH850Subtarget &ST;
+
+public:
+  explicit RH850FrameLowering(const RH850Subtarget &ST)
+      : TargetFrameLowering(TargetFrameLowering::StackGrowsDown, Align(4), 0),
+        ST(ST) {}
+
+  void emitPrologue(MachineFunction &MF, MachineBasicBlock &MBB) const override;
+  void emitEpilogue(MachineFunction &MF, MachineBasicBlock &MBB) const override;
+
+protected:
+  bool hasFPImpl(const MachineFunction &MF) const override;
+};
+
+} // end namespace llvm
+
+#endif

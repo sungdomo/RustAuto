@@ -1,0 +1,89 @@
+//===-- RH850MCCodeEmitter.cpp - Convert RH850 MCInst to bytes ------------===//
+//
+// Part of the RustAuto Project.
+//
+//===----------------------------------------------------------------------===//
+
+#include "MCTargetDesc/RH850MCTargetDesc.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/MC/MCCodeEmitter.h"
+#include "llvm/MC/MCContext.h"
+#include "llvm/MC/MCExpr.h"
+#include "llvm/MC/MCFixup.h"
+#include "llvm/MC/MCInst.h"
+#include "llvm/MC/MCInstrInfo.h"
+#include "llvm/MC/MCRegisterInfo.h"
+#include "llvm/MC/MCSubtargetInfo.h"
+#include "llvm/Support/EndianStream.h"
+
+#define DEBUG_TYPE "mccodeemitter"
+
+namespace llvm {
+
+class RH850MCCodeEmitter : public MCCodeEmitter {
+  MCContext &Ctx;
+  const MCInstrInfo &MCII;
+
+  uint64_t getBinaryCodeForInstr(const MCInst &MI,
+                                 SmallVectorImpl<MCFixup> &Fixups,
+                                 const MCSubtargetInfo &STI) const;
+
+  unsigned getMachineOpValue(const MCInst &MI, const MCOperand &MO,
+                             SmallVectorImpl<MCFixup> &Fixups,
+                             const MCSubtargetInfo &STI) const;
+
+public:
+  RH850MCCodeEmitter(MCContext &Ctx, const MCInstrInfo &MCII)
+      : Ctx(Ctx), MCII(MCII) {}
+
+  void encodeInstruction(const MCInst &MI, SmallVectorImpl<char> &CB,
+                         SmallVectorImpl<MCFixup> &Fixups,
+                         const MCSubtargetInfo &STI) const override;
+};
+
+void RH850MCCodeEmitter::encodeInstruction(const MCInst &MI,
+                                           SmallVectorImpl<char> &CB,
+                                           SmallVectorImpl<MCFixup> &Fixups,
+                                           const MCSubtargetInfo &STI) const {
+  const MCInstrDesc &Desc = MCII.get(MI.getOpcode());
+  unsigned Size = Desc.getSize();
+  uint64_t Bits = getBinaryCodeForInstr(MI, Fixups, STI);
+
+  if (Size == 2) {
+    support::endian::write(CB, static_cast<uint16_t>(Bits),
+                           llvm::endianness::little);
+  } else if (Size == 4) {
+    support::endian::write(CB, static_cast<uint32_t>(Bits),
+                           llvm::endianness::little);
+  } else if (Size == 6) {
+    support::endian::write(CB, static_cast<uint16_t>(Bits & 0xFFFF),
+                           llvm::endianness::little);
+    support::endian::write(CB, static_cast<uint32_t>((Bits >> 16) & 0xFFFFFFFF),
+                           llvm::endianness::little);
+  } else {
+    llvm_unreachable("Unexpected RH850 instruction byte size");
+  }
+}
+
+unsigned RH850MCCodeEmitter::getMachineOpValue(
+    const MCInst &MI, const MCOperand &MO, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  if (MO.isReg())
+    return Ctx.getRegisterInfo()->getEncodingValue(MO.getReg());
+  if (MO.isImm())
+    return static_cast<unsigned>(MO.getImm());
+  if (MO.isExpr()) {
+    Fixups.push_back(MCFixup::create(0, MO.getExpr(), FK_Data_4));
+    return 0;
+  }
+  llvm_unreachable("Unhandled MCOperand in RH850MCCodeEmitter");
+}
+
+MCCodeEmitter *createRH850MCCodeEmitter(const MCInstrInfo &MCII,
+                                        MCContext &Ctx) {
+  return new RH850MCCodeEmitter(Ctx, MCII);
+}
+
+#include "RH850GenMCCodeEmitter.inc"
+
+} // end namespace llvm

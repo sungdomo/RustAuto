@@ -1,0 +1,34 @@
+//===-- RH850.h - Top-level interface for RH850 -----------------*- C++ -*-===//
+//
+// Part of the RustAuto Project.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef LLVM_LIB_TARGET_RH850_RH850_H
+#define LLVM_LIB_TARGET_RH850_RH850_H
+
+#include "llvm/CodeGen/ISDOpcodes.h"
+#include "llvm/Support/CodeGen.h"
+
+namespace llvm {
+
+class FunctionPass;
+class PassRegistry;
+class RH850TargetMachine;
+
+namespace RH850ISD {
+enum NodeType : unsigned {
+  FIRST_NUMBER = ISD::BUILTIN_OP_END,
+  RET_GLUE,
+};
+} // namespace RH850ISD
+
+FunctionPass *createRH850ISelDag(RH850TargetMachine &TM,
+                                 CodeGenOptLevel OptLevel);
+
+void initializeRH850AsmPrinterPass(PassRegistry &);
+void initializeRH850DAGToDAGISelLegacyPass(PassRegistry &);
+
+} // end namespace llvm
+
+#endif

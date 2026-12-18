@@ -135,6 +135,8 @@ fn parse_d2_from_log(log: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustauto_elf::extract_text_section_from_rel_elf32;
+    use std::path::PathBuf;
 
     #[test]
     fn test_qemu_tricore_tc37x_smoke() {
@@ -150,6 +152,87 @@ mod tests {
             res.d2_value,
             Some(5),
             "expected d2 == 5 in QEMU CPU dump; log:\n{}",
+            res.raw_log
+        );
+    }
+
+    #[test]
+    fn test_llc_compiled_tricore_ret_five_on_qemu() {
+        let llc_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("build")
+            .join("llvm")
+            .join("bin")
+            .join("llc");
+        if !llc_path.exists() {
+            eprintln!(
+                "Skipping test_llc_compiled_tricore_ret_five_on_qemu: {} not built yet",
+                llc_path.display()
+            );
+            return;
+        }
+
+        let pid = std::process::id();
+        let ll_path = std::env::temp_dir().join(format!("rustauto-ret5-{pid}.ll"));
+        let obj_path = std::env::temp_dir().join(format!("rustauto-ret5-{pid}.o"));
+        let ir = "target datalayout = \"e-m:e-p:32:32-i64:32-n32-S64\"\n\
+                  target triple = \"tricore-unknown-none-eabi\"\n\n\
+                  define i32 @ret_five() {\n\
+                  entry:\n\
+                    ret i32 5\n\
+                  }\n";
+        fs::write(&ll_path, ir).expect("failed to write temp IR");
+
+        let status = Command::new(&llc_path)
+            .arg("-mtriple=tricore-unknown-none-eabi")
+            .arg("-mcpu=tc37x")
+            .arg("-filetype=obj")
+            .arg(&ll_path)
+            .arg("-o")
+            .arg(&obj_path)
+            .status()
+            .expect("failed to invoke llc");
+        let _ = fs::remove_file(&ll_path);
+        assert!(status.success(), "llc exited with {status}");
+
+        let obj_bytes = fs::read(&obj_path).expect("failed to read llc output .o");
+        let _ = fs::remove_file(&obj_path);
+
+        let report = validate_for_arch(&obj_bytes, Architecture::TriCore)
+            .expect("llc output failed TriCore ELF validation");
+        assert_eq!(report.arch, Architecture::TriCore);
+
+        let mut text = extract_text_section_from_rel_elf32(&obj_bytes)
+            .expect("failed to extract .text from llc ELF32 object");
+        assert!(
+            text.starts_with(&[0x82, 0x52]) && text.ends_with(&[0x00, 0x90]),
+            "unexpected TriCore machine bytes from llc: {text:02x?}"
+        );
+        // Replace trailing `ret` (00 90) with `j 0` (3c 00) since tricore_testboard
+        // boots without an initialized CSA pool.
+        let len = text.len();
+        text[len - 2] = 0x3c;
+        text[len - 1] = 0x00;
+
+        let exec_elf = build_minimal_exec_elf32(
+            EM_TRICORE,
+            0,
+            TRICORE_TESTBOARD_ENTRY,
+            TRICORE_TESTBOARD_ENTRY,
+            &text,
+        );
+        let res = run_tricore_elf_smoke(&exec_elf, "tc37x", 1500)
+            .expect("QEMU execution of llc-compiled TriCore machine code failed");
+        assert!(
+            res.pc_visited_entry,
+            "expected QEMU trace to visit entry 0x80000000; log:\n{}",
+            res.raw_log
+        );
+        assert_eq!(
+            res.d2_value,
+            Some(5),
+            "expected d2 == 5 from llc-compiled TriCore code; log:\n{}",
             res.raw_log
         );
     }
