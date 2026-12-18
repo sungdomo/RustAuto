@@ -3,7 +3,15 @@ RUSTC ?= $(HOME)/.cargo/bin/rustc
 RUSTC_STAGE1 ?= upstream/rust/build/x86_64-unknown-linux-gnu/stage1/bin/rustc
 LLVM_TBLGEN ?= /usr/bin/llvm-tblgen
 LLVM_INC ?= /usr/include/llvm-22
+LLVM_MC ?= build/llvm-rustc/bin/llvm-mc
+LLVM_DWARFDUMP ?= /usr/bin/llvm-dwarfdump
 LLC ?= build/llvm/bin/llc
+
+SYSROOT_TARGETS := \
+	tricore-tc162-unknown-none-eabi \
+	tricore-tc18-unknown-none-eabi \
+	rh850-g3m-unknown-none-eabi \
+	rh850-g4mh-unknown-none-eabi
 
 TBLGEN_MODES := \
 	-gen-register-info \
@@ -14,7 +22,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env verify-tblgen build-llc test-codegen test-rustc test-core test qemu-smoke clean
+.PHONY: all check-env verify-tblgen build-llc build-sysroot test-codegen test-rustc test-core test-link test qemu-smoke clean
 
 all: check-env verify-tblgen test
 
@@ -124,12 +132,12 @@ test-core:
 	@mkdir -p build/sysroot build/rustc
 	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --crate-name core --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked upstream/rust/library/core/src/lib.rs -o build/sysroot/libcore.tricore.rlib
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --crate-name core --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked upstream/rust/library/core/src/lib.rs -o build/sysroot/libcore.rh850.rlib
-	readelf -h build/sysroot/libcore.tricore.rlib | grep -q "Siemens Tricore"
-	readelf -h build/sysroot/libcore.rh850.rlib | grep -q "Renesas V850 (using RH850 ABI)"
+	readelf -h build/sysroot/libcore.tricore.rlib 2>/dev/null | grep -q "Siemens Tricore"
+	readelf -h build/sysroot/libcore.rh850.rlib 2>/dev/null | grep -q "Renesas V850 (using RH850 ABI)"
 	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --crate-name compiler_builtins --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked --cfg 'feature="compiler-builtins"' --cfg 'feature="unmangled-names"' --cfg 'feature="mem"' --cfg intrinsics_enabled --cfg optimizations_enabled --extern core=build/sysroot/libcore.tricore.rlib upstream/rust/library/compiler-builtins/compiler-builtins/src/lib.rs -o build/sysroot/libcompiler_builtins.tricore.rlib
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --crate-name compiler_builtins --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked --cfg 'feature="compiler-builtins"' --cfg 'feature="unmangled-names"' --cfg 'feature="mem"' --cfg intrinsics_enabled --cfg optimizations_enabled --extern core=build/sysroot/libcore.rh850.rlib upstream/rust/library/compiler-builtins/compiler-builtins/src/lib.rs -o build/sysroot/libcompiler_builtins.rh850.rlib
-	readelf -h build/sysroot/libcompiler_builtins.tricore.rlib | grep -q "Siemens Tricore"
-	readelf -h build/sysroot/libcompiler_builtins.rh850.rlib | grep -q "Renesas V850 (using RH850 ABI)"
+	readelf -h build/sysroot/libcompiler_builtins.tricore.rlib 2>/dev/null | grep -q "Siemens Tricore"
+	readelf -h build/sysroot/libcompiler_builtins.rh850.rlib 2>/dev/null | grep -q "Renesas V850 (using RH850 ABI)"
 	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 --emit=asm -O --extern core=build/sysroot/libcore.tricore.rlib --extern compiler_builtins=build/sysroot/libcompiler_builtins.tricore.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/nostd_core_smoke.tricore.s
 	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 --emit=obj -O --extern core=build/sysroot/libcore.tricore.rlib --extern compiler_builtins=build/sysroot/libcompiler_builtins.tricore.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/nostd_core_smoke.tricore.o
 	readelf -h build/rustc/nostd_core_smoke.tricore.o | grep -q "Siemens Tricore"
@@ -137,6 +145,47 @@ test-core:
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=obj -O --extern core=build/sysroot/libcore.rh850.rlib --extern compiler_builtins=build/sysroot/libcompiler_builtins.rh850.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/nostd_core_smoke.rh850.o
 	readelf -h build/rustc/nostd_core_smoke.rh850.o | grep -q "Renesas V850 (using RH850 ABI)"
 	@echo "Upstream core, compiler_builtins, and #![no_std] tests passed for TriCore and RH850."
+
+build-sysroot:
+	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; build stage1 compiler/rustc first." >&2; exit 1)
+	@set -e; for tgt in $(SYSROOT_TARGETS); do \
+		echo "[sysroot] Building core & compiler_builtins for $$tgt"; \
+		mkdir -p build/sysroot/$$tgt; \
+		$(RUSTC_STAGE1) --target $$tgt --crate-name core --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked upstream/rust/library/core/src/lib.rs -o build/sysroot/$$tgt/libcore.rlib; \
+		$(RUSTC_STAGE1) --target $$tgt --crate-name compiler_builtins --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked --cfg 'feature="compiler-builtins"' --cfg 'feature="unmangled-names"' --cfg 'feature="mem"' --cfg intrinsics_enabled --cfg optimizations_enabled --extern core=build/sysroot/$$tgt/libcore.rlib upstream/rust/library/compiler-builtins/compiler-builtins/src/lib.rs -o build/sysroot/$$tgt/libcompiler_builtins.rlib; \
+		case "$$tgt" in \
+			tricore-*) expected="Siemens Tricore" ;; \
+			rh850-*) expected="Renesas V850 (using RH850 ABI)" ;; \
+		esac; \
+		readelf -h build/sysroot/$$tgt/libcore.rlib 2>/dev/null | grep -q "$$expected"; \
+		readelf -h build/sysroot/$$tgt/libcompiler_builtins.rlib 2>/dev/null | grep -q "$$expected"; \
+	done
+	@echo "Sysroot build passed for all 4 targets."
+
+test-link: build-sysroot
+	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; build stage1 compiler/rustc first." >&2; exit 1)
+	@test -x $(LLVM_MC) || (echo "ERROR: $(LLVM_MC) not built." >&2; exit 1)
+	@mkdir -p build/bsp build/rustc
+	cp -f build/llvm-rustc/bin/lld upstream/rust/build/x86_64-unknown-linux-gnu/stage1/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld
+	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj bsp/tricore-tc3xx/start_qemu.s -o build/bsp/tricore_start_qemu.o
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -O --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/rustc/tricore_exec_smoke.rs -o build/rustc/tricore_exec_smoke.elf
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -O --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/tricore-tc3xx/memory.x -C link-arg=build/bsp/tricore_start_qemu.o tests/rustc/tricore_exec_smoke.rs -o build/rustc/tricore_exec_tc3xx.elf
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -O --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/rh850-u2x/memory.x tests/rustc/rh850_exec_smoke.rs -o build/rustc/rh850_exec_smoke.elf
+	readelf -h build/rustc/tricore_exec_smoke.elf | grep -q "EXEC (Executable file)"
+	readelf -h build/rustc/tricore_exec_smoke.elf | grep -q "Siemens Tricore"
+	readelf -h build/rustc/tricore_exec_tc3xx.elf | grep -q "EXEC (Executable file)"
+	readelf -h build/rustc/tricore_exec_tc3xx.elf | grep -q "Siemens Tricore"
+	readelf -h build/rustc/rh850_exec_smoke.elf | grep -q "EXEC (Executable file)"
+	readelf -h build/rustc/rh850_exec_smoke.elf | grep -q "Renesas V850 (using RH850 ABI)"
+	readelf -s build/rustc/tricore_exec_smoke.elf | grep -q " _start$$"
+	readelf -s build/rustc/tricore_exec_smoke.elf | grep -q " rust_main$$"
+	readelf -s build/rustc/tricore_exec_smoke.elf | grep -q " __muldi3$$"
+	readelf -s build/rustc/rh850_exec_smoke.elf | grep -q " _start$$"
+	readelf -s build/rustc/rh850_exec_smoke.elf | grep -q " rust_main$$"
+	readelf -s build/rustc/rh850_exec_smoke.elf | grep -q " __muldi3$$"
+	$(LLVM_DWARFDUMP) --verify build/rustc/tricore_exec_smoke.elf
+	$(LLVM_DWARFDUMP) --verify build/rustc/rh850_exec_smoke.elf
+	@echo "LLD linking and DWARF verification passed for TriCore and RH850."
 
 clean:
 	rm -rf build target

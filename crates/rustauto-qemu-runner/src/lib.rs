@@ -41,7 +41,17 @@ pub fn run_tricore_elf_smoke(
     cpu: &str,
     timeout_ms: u64,
 ) -> Result<QemuTraceResult, String> {
+    run_tricore_elf_smoke_at(elf_bytes, cpu, Some(0x8000_0004), timeout_ms)
+}
+
+pub fn run_tricore_elf_smoke_at(
+    elf_bytes: &[u8],
+    cpu: &str,
+    stop_pc: Option<u32>,
+    timeout_ms: u64,
+) -> Result<QemuTraceResult, String> {
     validate_for_arch(elf_bytes, Architecture::TriCore)?;
+    let stop_hex = stop_pc.map(|addr| format!("{addr:08x}"));
 
     let pid = std::process::id();
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -87,10 +97,16 @@ pub fn run_tricore_elf_smoke(
             let _ = fs::remove_file(&log_path);
             return Err(format!("qemu-system-tricore exited unexpectedly with {status}"));
         }
+        let log_len = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+        if log_len >= 2 * 1024 * 1024 {
+            break;
+        }
         if let Ok(contents) = fs::read_to_string(&log_path) {
-            if contents.contains("80000004") && parse_d2_from_log(&contents).is_some() {
-                raw_log = contents;
-                break;
+            if let Some(ref hex) = stop_hex {
+                if contents.contains(hex.as_str()) && parse_d2_from_log(&contents).is_some() {
+                    raw_log = contents;
+                    break;
+                }
             }
             raw_log = contents;
         }
@@ -117,6 +133,16 @@ pub fn run_tricore_elf_smoke(
     })
 }
 
+#[cfg(test)]
+fn preview_log(log: &str) -> String {
+    if log.len() <= 4000 {
+        return log.to_string();
+    }
+    let head_end = log.floor_char_boundary(1500);
+    let tail_start = log.ceil_char_boundary(log.len().saturating_sub(1500));
+    format!("{}\n...<truncated>...\n{}", &log[..head_end], &log[tail_start..])
+}
+
 fn parse_d2_from_log(log: &str) -> Option<u32> {
     // QEMU prints TriCore GPR rows as:
     //   "GPR D00: <d0> <d1> <d2> <d3>"
@@ -139,7 +165,7 @@ fn parse_d2_from_log(log: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustauto_elf::extract_text_section_from_rel_elf32;
+    use rustauto_elf::{extract_text_section_from_rel_elf32, find_symbol_value_elf32};
     use std::path::PathBuf;
 
     #[test]
@@ -471,6 +497,45 @@ mod tests {
             Some(36),
             "expected d2 == 36 from stage1 rustc TriCore select+i64 loop; log:\n{}",
             res.raw_log
+        );
+    }
+
+    #[test]
+    fn test_lld_linked_tricore_nostd_exec_on_qemu() {
+        let elf_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("build")
+            .join("rustc")
+            .join("tricore_exec_smoke.elf");
+        if !elf_path.exists() {
+            eprintln!(
+                "Skipping test_lld_linked_tricore_nostd_exec_on_qemu: {} not built yet",
+                elf_path.display()
+            );
+            return;
+        }
+
+        let elf_bytes = fs::read(&elf_path).expect("failed to read tricore_exec_smoke.elf");
+        let report = validate_for_arch(&elf_bytes, Architecture::TriCore)
+            .expect("LLD-linked TriCore ELF failed validation");
+        assert_eq!(report.entry, TRICORE_TESTBOARD_ENTRY);
+        let halt_pc = find_symbol_value_elf32(&elf_bytes, "_halt")
+            .expect("failed to inspect ELF symtab")
+            .expect("missing _halt symbol in tricore_exec_smoke.elf");
+
+        let res = run_tricore_elf_smoke_at(&elf_bytes, "tc37x", Some(halt_pc), 600)
+            .expect("QEMU execution of LLD-linked TriCore ELF failed");
+        assert!(
+            res.pc_visited_entry,
+            "expected QEMU trace to visit _start 0x80000000; log:\n{}",
+            preview_log(&res.raw_log)
+        );
+        assert_eq!(
+            res.d2_value,
+            Some(95),
+            "expected d2 == 95 (0x5f) from LLD-linked #![no_std] TriCore ELF; log:\n{}",
+            preview_log(&res.raw_log)
         );
     }
 }

@@ -29,21 +29,21 @@ protected:
                         bool IsPCRel) const override {
     switch (static_cast<unsigned>(Fixup.getKind())) {
     case FK_NONE:
-      return 0; // R_TRICORE_NONE
+      return ELF::R_TRICORE_NONE;
     case FK_Data_1:
-      return 1; // R_TRICORE_8
+      return ELF::R_TRICORE_8ABS;
     case FK_Data_2:
-      return 2; // R_TRICORE_16
+      return ELF::R_TRICORE_16ABS;
     case FK_Data_4:
-      return IsPCRel ? 4 : 3; // R_TRICORE_32 / PC32
+      return IsPCRel ? ELF::R_TRICORE_32REL : ELF::R_TRICORE_32ABS;
     case TriCore::fixup_tricore_pcrel15:
-      return 5; // R_TRICORE_15REL
+      return ELF::R_TRICORE_15REL;
     case TriCore::fixup_tricore_pcrel24:
-      return 6; // R_TRICORE_24REL
+      return ELF::R_TRICORE_24REL;
     case TriCore::fixup_tricore_hi16:
-      return 7; // R_TRICORE_HI
+      return ELF::R_TRICORE_HI;
     case TriCore::fixup_tricore_lo16:
-      return 8; // R_TRICORE_LO
+      return ELF::R_TRICORE_LO;
     default:
       llvm_unreachable("Unsupported TriCore ELF fixup kind");
     }

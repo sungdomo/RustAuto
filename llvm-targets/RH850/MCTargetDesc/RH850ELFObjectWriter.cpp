@@ -29,17 +29,17 @@ protected:
                         bool IsPCRel) const override {
     switch (static_cast<unsigned>(Fixup.getKind())) {
     case FK_NONE:
-      return 0; // R_V800_NONE
+      return ELF::R_V850_NONE;
     case FK_Data_1:
-      return 1;
+      return ELF::R_V850_8;
     case FK_Data_2:
-      return 2;
+      return ELF::R_V850_16;
     case FK_Data_4:
-      return IsPCRel ? 4 : 3;
+      return IsPCRel ? ELF::R_V850_32_PCREL : ELF::R_V850_32;
     case RH850::fixup_rh850_pcrel9:
-      return 5; // R_RH850_9REL
+      return ELF::R_V850_9_PCREL;
     case RH850::fixup_rh850_pcrel22:
-      return 6; // R_RH850_22REL
+      return ELF::R_V850_22_PCREL;
     default:
       llvm_unreachable("Unsupported RH850 ELF fixup kind");
     }

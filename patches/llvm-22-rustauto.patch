@@ -1,3 +1,312 @@
+diff --git a/lld/ELF/Arch/RH850.cpp b/lld/ELF/Arch/RH850.cpp
+new file mode 100644
+index 000000000..483f7ea9d
+--- /dev/null
++++ b/lld/ELF/Arch/RH850.cpp
+@@ -0,0 +1,95 @@
++//===- RH850.cpp ----------------------------------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "Symbols.h"
++#include "Target.h"
++#include "llvm/BinaryFormat/ELF.h"
++#include "llvm/Support/Endian.h"
++
++using namespace llvm;
++using namespace llvm::object;
++using namespace llvm::support::endian;
++using namespace llvm::ELF;
++using namespace lld;
++using namespace lld::elf;
++
++namespace {
++class RH850 final : public TargetInfo {
++public:
++  RH850(Ctx &);
++  RelExpr getRelExpr(RelType type, const Symbol &s,
++                     const uint8_t *loc) const override;
++  void relocate(uint8_t *loc, const Relocation &rel,
++                uint64_t val) const override;
++};
++} // namespace
++
++RH850::RH850(Ctx &ctx) : TargetInfo(ctx) {
++  trapInstr = {0x00, 0x00, 0x00, 0x00};
++}
++
++RelExpr RH850::getRelExpr(RelType type, const Symbol &s,
++                          const uint8_t *loc) const {
++  switch (type) {
++  case R_V850_NONE:
++    return R_NONE;
++  case R_V850_9_PCREL:
++  case R_V850_22_PCREL:
++  case R_V850_32_PCREL:
++    return R_PC;
++  case R_V850_32:
++  case R_V850_16:
++  case R_V850_8:
++    return R_ABS;
++  default:
++    Err(ctx) << getErrorLoc(ctx, loc) << "unknown relocation (" << type
++             << ") against symbol " << &s;
++    return R_NONE;
++  }
++}
++
++void RH850::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
++  switch (rel.type) {
++  case R_V850_NONE:
++    break;
++  case R_V850_8:
++    checkIntUInt(ctx, loc, val, 8, rel);
++    *loc = static_cast<uint8_t>(val);
++    break;
++  case R_V850_16:
++    checkIntUInt(ctx, loc, val, 16, rel);
++    write16le(loc, val);
++    break;
++  case R_V850_32:
++  case R_V850_32_PCREL:
++    checkIntUInt(ctx, loc, val, 32, rel);
++    write32le(loc, val);
++    break;
++  case R_V850_9_PCREL: {
++    checkAlignment(ctx, loc, val, 2, rel);
++    int32_t d = static_cast<int32_t>(val) >> 1;
++    checkInt(ctx, loc, d, 9, rel);
++    loc[0] = (loc[0] & 0x7F) | static_cast<uint8_t>((d & 0x1) << 7);
++    loc[1] = static_cast<uint8_t>((d >> 1) & 0xFF);
++    break;
++  }
++  case R_V850_22_PCREL: {
++    checkAlignment(ctx, loc, val, 2, rel);
++    int32_t d = static_cast<int32_t>(val) >> 1;
++    checkInt(ctx, loc, d, 22, rel);
++    loc[0] = (loc[0] & 0xC0) | static_cast<uint8_t>((d >> 16) & 0x3F);
++    loc[2] = static_cast<uint8_t>(d & 0xFF);
++    loc[3] = static_cast<uint8_t>((d >> 8) & 0xFF);
++    break;
++  }
++  default:
++    llvm_unreachable("unknown relocation");
++  }
++}
++
++void elf::setRH850TargetInfo(Ctx &ctx) { ctx.target.reset(new RH850(ctx)); }
+diff --git a/lld/ELF/Arch/TriCore.cpp b/lld/ELF/Arch/TriCore.cpp
+new file mode 100644
+index 000000000..e564ef9ab
+--- /dev/null
++++ b/lld/ELF/Arch/TriCore.cpp
+@@ -0,0 +1,114 @@
++//===- TriCore.cpp --------------------------------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "Symbols.h"
++#include "Target.h"
++#include "llvm/BinaryFormat/ELF.h"
++#include "llvm/Support/Endian.h"
++
++using namespace llvm;
++using namespace llvm::object;
++using namespace llvm::support::endian;
++using namespace llvm::ELF;
++using namespace lld;
++using namespace lld::elf;
++
++namespace {
++class TriCore final : public TargetInfo {
++public:
++  TriCore(Ctx &);
++  RelExpr getRelExpr(RelType type, const Symbol &s,
++                     const uint8_t *loc) const override;
++  void relocate(uint8_t *loc, const Relocation &rel,
++                uint64_t val) const override;
++};
++} // namespace
++
++TriCore::TriCore(Ctx &ctx) : TargetInfo(ctx) {
++  trapInstr = {0x00, 0x00, 0x00, 0x00};
++}
++
++RelExpr TriCore::getRelExpr(RelType type, const Symbol &s,
++                            const uint8_t *loc) const {
++  switch (type) {
++  case R_TRICORE_NONE:
++    return R_NONE;
++  case R_TRICORE_32REL:
++  case R_TRICORE_15REL:
++  case R_TRICORE_24REL:
++    return R_PC;
++  case R_TRICORE_32ABS:
++  case R_TRICORE_HI:
++  case R_TRICORE_LO:
++  case R_TRICORE_16ABS:
++  case R_TRICORE_8ABS:
++    return R_ABS;
++  default:
++    Err(ctx) << getErrorLoc(ctx, loc) << "unknown relocation (" << type
++             << ") against symbol " << &s;
++    return R_NONE;
++  }
++}
++
++void TriCore::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
++  switch (rel.type) {
++  case R_TRICORE_NONE:
++    break;
++  case R_TRICORE_8ABS:
++    checkIntUInt(ctx, loc, val, 8, rel);
++    *loc = static_cast<uint8_t>(val);
++    break;
++  case R_TRICORE_16ABS:
++    checkIntUInt(ctx, loc, val, 16, rel);
++    write16le(loc, val);
++    break;
++  case R_TRICORE_32ABS:
++  case R_TRICORE_32REL:
++    checkIntUInt(ctx, loc, val, 32, rel);
++    write32le(loc, val);
++    break;
++  case R_TRICORE_15REL: {
++    checkAlignment(ctx, loc, val, 2, rel);
++    int32_t d = static_cast<int32_t>(val) >> 1;
++    checkInt(ctx, loc, d, 15, rel);
++    loc[2] = static_cast<uint8_t>(d & 0xFF);
++    loc[3] = (loc[3] & 0x80) | static_cast<uint8_t>((d >> 8) & 0x7F);
++    break;
++  }
++  case R_TRICORE_24REL: {
++    checkAlignment(ctx, loc, val, 2, rel);
++    int32_t d = static_cast<int32_t>(val) >> 1;
++    checkInt(ctx, loc, d, 24, rel);
++    loc[1] = static_cast<uint8_t>((d >> 16) & 0xFF);
++    loc[2] = static_cast<uint8_t>(d & 0xFF);
++    loc[3] = static_cast<uint8_t>((d >> 8) & 0xFF);
++    break;
++  }
++  case R_TRICORE_HI: {
++    uint16_t imm = static_cast<uint16_t>(
++        ((static_cast<uint32_t>(val) + 0x8000) >> 16) & 0xFFFF);
++    loc[1] = (loc[1] & 0x0F) | static_cast<uint8_t>((imm & 0x0F) << 4);
++    loc[2] = static_cast<uint8_t>((imm >> 4) & 0xFF);
++    loc[3] = (loc[3] & 0xF0) | static_cast<uint8_t>((imm >> 12) & 0x0F);
++    break;
++  }
++  case R_TRICORE_LO: {
++    uint16_t imm = static_cast<uint16_t>(val & 0xFFFF);
++    loc[1] = (loc[1] & 0x0F) | static_cast<uint8_t>((imm & 0x0F) << 4);
++    loc[2] = static_cast<uint8_t>((imm >> 4) & 0xFF);
++    loc[3] = (loc[3] & 0xF0) | static_cast<uint8_t>((imm >> 12) & 0x0F);
++    break;
++  }
++  default:
++    llvm_unreachable("unknown relocation");
++  }
++}
++
++void elf::setTriCoreTargetInfo(Ctx &ctx) {
++  ctx.target.reset(new TriCore(ctx));
++}
+diff --git a/lld/ELF/CMakeLists.txt b/lld/ELF/CMakeLists.txt
+index e22897c27..d44fcf983 100644
+--- a/lld/ELF/CMakeLists.txt
++++ b/lld/ELF/CMakeLists.txt
+@@ -31,9 +31,11 @@ add_lld_library(lldELF
+   Arch/MSP430.cpp
+   Arch/PPC.cpp
+   Arch/PPC64.cpp
++  Arch/RH850.cpp
+   Arch/RISCV.cpp
+   Arch/SPARCV9.cpp
+   Arch/SystemZ.cpp
++  Arch/TriCore.cpp
+   Arch/X86.cpp
+   Arch/X86_64.cpp
+   ARMErrataFix.cpp
+diff --git a/lld/ELF/Driver.cpp b/lld/ELF/Driver.cpp
+index ee5a10171..183b07b1e 100644
+--- a/lld/ELF/Driver.cpp
++++ b/lld/ELF/Driver.cpp
+@@ -177,6 +177,8 @@ static std::tuple<ELFKind, uint16_t, uint8_t> parseEmulation(Ctx &ctx,
+           .Case("elf_iamcu", {ELF32LEKind, EM_IAMCU})
+           .Case("elf64_sparc", {ELF64BEKind, EM_SPARCV9})
+           .Case("msp430elf", {ELF32LEKind, EM_MSP430})
++          .Case("elf32tricore", {ELF32LEKind, EM_TRICORE})
++          .Cases({"elf32rh850", "elf32v800"}, {ELF32LEKind, EM_V800})
+           .Case("elf64_amdgpu", {ELF64LEKind, EM_AMDGPU})
+           .Case("elf64loongarch", {ELF64LEKind, EM_LOONGARCH})
+           .Case("elf64_s390", {ELF64BEKind, EM_S390})
+diff --git a/lld/ELF/InputFiles.cpp b/lld/ELF/InputFiles.cpp
+index 7ba2be5d1..37bcae003 100644
+--- a/lld/ELF/InputFiles.cpp
++++ b/lld/ELF/InputFiles.cpp
+@@ -1772,6 +1772,10 @@ static uint16_t getBitcodeMachineKind(Ctx &ctx, StringRef path,
+     return EM_MIPS;
+   case Triple::msp430:
+     return EM_MSP430;
++  case Triple::rh850:
++    return EM_V800;
++  case Triple::tricore:
++    return EM_TRICORE;
+   case Triple::ppc:
+   case Triple::ppcle:
+     return EM_PPC;
+diff --git a/lld/ELF/ScriptParser.cpp b/lld/ELF/ScriptParser.cpp
+index 07f3f786d..1a520f92f 100644
+--- a/lld/ELF/ScriptParser.cpp
++++ b/lld/ELF/ScriptParser.cpp
+@@ -462,6 +462,8 @@ static std::pair<ELFKind, uint16_t> parseBfdName(StringRef s) {
+       .Case("elf64-littleriscv", {ELF64LEKind, EM_RISCV})
+       .Case("elf64-sparc", {ELF64BEKind, EM_SPARCV9})
+       .Case("elf32-msp430", {ELF32LEKind, EM_MSP430})
++      .Case("elf32-tricore", {ELF32LEKind, EM_TRICORE})
++      .Cases({"elf32-rh850", "elf32-v800"}, {ELF32LEKind, EM_V800})
+       .Case("elf32-loongarch", {ELF32LEKind, EM_LOONGARCH})
+       .Case("elf64-loongarch", {ELF64LEKind, EM_LOONGARCH})
+       .Case("elf64-s390", {ELF64BEKind, EM_S390})
+diff --git a/lld/ELF/Target.cpp b/lld/ELF/Target.cpp
+index 3fc3e3f16..dd635a5da 100644
+--- a/lld/ELF/Target.cpp
++++ b/lld/ELF/Target.cpp
+@@ -86,6 +86,10 @@ void elf::setTarget(Ctx &ctx) {
+     return setPPC64TargetInfo(ctx);
+   case EM_RISCV:
+     return setRISCVTargetInfo(ctx);
++  case EM_TRICORE:
++    return setTriCoreTargetInfo(ctx);
++  case EM_V800:
++    return setRH850TargetInfo(ctx);
+   case EM_SPARCV9:
+     return setSPARCV9TargetInfo(ctx);
+   case EM_S390:
+diff --git a/lld/ELF/Target.h b/lld/ELF/Target.h
+index 30fcb02b4..3588dd52d 100644
+--- a/lld/ELF/Target.h
++++ b/lld/ELF/Target.h
+@@ -205,9 +205,11 @@ void setMSP430TargetInfo(Ctx &);
+ void setMipsTargetInfo(Ctx &);
+ void setPPC64TargetInfo(Ctx &);
+ void setPPCTargetInfo(Ctx &);
++void setRH850TargetInfo(Ctx &);
+ void setRISCVTargetInfo(Ctx &);
+ void setSPARCV9TargetInfo(Ctx &);
+ void setSystemZTargetInfo(Ctx &);
++void setTriCoreTargetInfo(Ctx &);
+ void setX86TargetInfo(Ctx &);
+ void setX86_64TargetInfo(Ctx &);
+ 
 diff --git a/llvm/CMakeLists.txt b/llvm/CMakeLists.txt
 index fcbfed495..7330769f0 100644
 --- a/llvm/CMakeLists.txt
@@ -11,6 +320,63 @@ index fcbfed495..7330769f0 100644
    Xtensa
  )
  
+diff --git a/llvm/include/llvm/BinaryFormat/ELF.h b/llvm/include/llvm/BinaryFormat/ELF.h
+index bfcf5dab4..39c30f821 100644
+--- a/llvm/include/llvm/BinaryFormat/ELF.h
++++ b/llvm/include/llvm/BinaryFormat/ELF.h
+@@ -1029,6 +1029,16 @@ enum {
+ #include "ELFRelocs/MSP430.def"
+ };
+ 
++// ELF Relocation types for TriCore
++enum {
++#include "ELFRelocs/TriCore.def"
++};
++
++// ELF Relocation types for RH850 (V800 / V850)
++enum {
++#include "ELFRelocs/RH850.def"
++};
++
+ // ELF Relocation type for VE.
+ enum {
+ #include "ELFRelocs/VE.def"
+diff --git a/llvm/include/llvm/BinaryFormat/ELFRelocs/RH850.def b/llvm/include/llvm/BinaryFormat/ELFRelocs/RH850.def
+new file mode 100644
+index 000000000..e2ed787d7
+--- /dev/null
++++ b/llvm/include/llvm/BinaryFormat/ELFRelocs/RH850.def
+@@ -0,0 +1,11 @@
++#ifndef ELF_RELOC
++#error "ELF_RELOC must be defined"
++#endif
++
++ELF_RELOC(R_V850_NONE,       0)
++ELF_RELOC(R_V850_9_PCREL,    1)
++ELF_RELOC(R_V850_22_PCREL,   2)
++ELF_RELOC(R_V850_32,         6)
++ELF_RELOC(R_V850_16,         7)
++ELF_RELOC(R_V850_8,          8)
++ELF_RELOC(R_V850_32_PCREL,   33)
+diff --git a/llvm/include/llvm/BinaryFormat/ELFRelocs/TriCore.def b/llvm/include/llvm/BinaryFormat/ELFRelocs/TriCore.def
+new file mode 100644
+index 000000000..5bfa6e80f
+--- /dev/null
++++ b/llvm/include/llvm/BinaryFormat/ELFRelocs/TriCore.def
+@@ -0,0 +1,13 @@
++#ifndef ELF_RELOC
++#error "ELF_RELOC must be defined"
++#endif
++
++ELF_RELOC(R_TRICORE_NONE,    0)
++ELF_RELOC(R_TRICORE_32REL,   1)
++ELF_RELOC(R_TRICORE_32ABS,   2)
++ELF_RELOC(R_TRICORE_24REL,   3)
++ELF_RELOC(R_TRICORE_HI,      6)
++ELF_RELOC(R_TRICORE_LO,      7)
++ELF_RELOC(R_TRICORE_15REL,   11)
++ELF_RELOC(R_TRICORE_8ABS,    28)
++ELF_RELOC(R_TRICORE_16ABS,   29)
 diff --git a/llvm/include/llvm/IR/RuntimeLibcalls.td b/llvm/include/llvm/IR/RuntimeLibcalls.td
 index e7d636841..768145cb8 100644
 --- a/llvm/include/llvm/IR/RuntimeLibcalls.td
@@ -36,6 +402,31 @@ index 9c83abeeb..1f3b45830 100644
      ve,             // NEC SX-Aurora Vector Engine
      LastArchType = ve
    };
+diff --git a/llvm/lib/Object/ELF.cpp b/llvm/lib/Object/ELF.cpp
+index 35b5e0faf..c3ad93bad 100644
+--- a/llvm/lib/Object/ELF.cpp
++++ b/llvm/lib/Object/ELF.cpp
+@@ -155,6 +155,20 @@ StringRef llvm::object::getELFRelocationTypeName(uint32_t Machine,
+       break;
+     }
+     break;
++  case ELF::EM_TRICORE:
++    switch (Type) {
++#include "llvm/BinaryFormat/ELFRelocs/TriCore.def"
++    default:
++      break;
++    }
++    break;
++  case ELF::EM_V800:
++    switch (Type) {
++#include "llvm/BinaryFormat/ELFRelocs/RH850.def"
++    default:
++      break;
++    }
++    break;
+   case ELF::EM_VE:
+     switch (Type) {
+ #include "llvm/BinaryFormat/ELFRelocs/VE.def"
 diff --git a/llvm/lib/TargetParser/TargetDataLayout.cpp b/llvm/lib/TargetParser/TargetDataLayout.cpp
 index b8c3b4325..9e1684b4a 100644
 --- a/llvm/lib/TargetParser/TargetDataLayout.cpp

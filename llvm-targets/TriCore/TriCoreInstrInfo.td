@@ -221,9 +221,10 @@ def MOV_A32_rd : InstTC32<(outs AddrRegs:$rd), (ins DataRegs:$rs),
                           "mov.a $rd, $rs", []> {
   bits<4> rd;
   bits<4> rs;
-  let Inst{7-0}   = 0x4B;
-  let Inst{11-8}  = rs;
-  let Inst{19-12} = 0x00;
+  let Inst{7-0}   = 0x01;
+  let Inst{11-8}  = 0x0;
+  let Inst{15-12} = rs;
+  let Inst{19-16} = 0x0;
   let Inst{27-20} = 0x63;
   let Inst{31-28} = rd;
 }
@@ -232,9 +233,10 @@ def MOV_D32_ra : InstTC32<(outs DataRegs:$rd), (ins AddrRegs:$rs),
                           "mov.d $rd, $rs", []> {
   bits<4> rd;
   bits<4> rs;
-  let Inst{7-0}   = 0x4B;
-  let Inst{11-8}  = rs;
-  let Inst{19-12} = 0x00;
+  let Inst{7-0}   = 0x01;
+  let Inst{11-8}  = 0x0;
+  let Inst{15-12} = rs;
+  let Inst{19-16} = 0x0;
   let Inst{27-20} = 0x4C;
   let Inst{31-28} = rd;
 }
@@ -245,10 +247,11 @@ def LEA32 : InstTC32<(outs AddrRegs:$rd), (ins AddrRegs:$rs1, simm10:$off),
   bits<4>  rs1;
   bits<10> off;
   let Inst{7-0}   = 0x49;
-  let Inst{11-8}  = rs1;
-  let Inst{21-12} = off;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = rs1;
+  let Inst{21-16} = off{5-0};
   let Inst{27-22} = 0x28;
-  let Inst{31-28} = rd;
+  let Inst{31-28} = off{9-6};
 }
 
 //===----------------------------------------------------------------------===//
@@ -304,8 +307,7 @@ def MUL32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
   let Inst{7-0}   = 0x73;
   let Inst{11-8}  = rs1;
   let Inst{15-12} = rs2;
-  let Inst{19-16} = 0x0;
-  let Inst{27-20} = 0x0A;
+  let Inst{27-16} = 0x00A;
   let Inst{31-28} = rd;
 }
 
@@ -467,10 +469,11 @@ class InstTC_LD<bits<8> op1, bits<6> op2, string mnemonic,
   bits<4>  rs1;
   bits<10> off;
   let Inst{7-0}   = op1;
-  let Inst{11-8}  = rs1;
-  let Inst{21-12} = off;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = rs1;
+  let Inst{21-16} = off{5-0};
   let Inst{27-22} = op2;
-  let Inst{31-28} = rd;
+  let Inst{31-28} = off{9-6};
   let mayLoad = 1;
 }
 
@@ -482,21 +485,22 @@ class InstTC_ST<bits<8> op1, bits<6> op2, string mnemonic,
   bits<10> off;
   bits<4>  rs2;
   let Inst{7-0}   = op1;
-  let Inst{11-8}  = rs1;
-  let Inst{21-12} = off;
+  let Inst{11-8}  = rs2;
+  let Inst{15-12} = rs1;
+  let Inst{21-16} = off{5-0};
   let Inst{27-22} = op2;
-  let Inst{31-28} = rs2;
+  let Inst{31-28} = off{9-6};
   let mayStore = 1;
 }
 
-def LD32_w  : InstTC_LD<0x19, 0x00, "ld.w">;
+def LD32_w  : InstTC_LD<0x09, 0x24, "ld.w">;
 def LD32_b  : InstTC_LD<0x09, 0x20, "ld.b">;
 def LD32_bu : InstTC_LD<0x09, 0x21, "ld.bu">;
 def LD32_h  : InstTC_LD<0x09, 0x22, "ld.h">;
 def LD32_hu : InstTC_LD<0x09, 0x23, "ld.hu">;
 def LD32_a  : InstTC_LD<0x09, 0x26, "ld.a", AddrRegs>;
 
-def ST32_w : InstTC_ST<0x59, 0x00, "st.w">;
+def ST32_w : InstTC_ST<0x89, 0x24, "st.w">;
 def ST32_b : InstTC_ST<0x89, 0x20, "st.b">;
 def ST32_h : InstTC_ST<0x89, 0x22, "st.h">;
 def ST32_a : InstTC_ST<0x89, 0x26, "st.a", AddrRegs>;
@@ -528,14 +532,29 @@ defm : TriCoreStorePats<truncstorei8, ST32_b>;
 defm : TriCoreStorePats<truncstorei16, ST32_h>;
 
 def DSYNC : InstTC32<(outs), (ins), "dsync", [(atomic_fence timm, timm)]> {
-  let Inst{7-0}  = 0x0D;
-  let Inst{31-8} = 0x000012;
+  let Inst{7-0}   = 0x0D;
+  let Inst{21-8}  = 0;
+  let Inst{27-22} = 0x12;
+  let Inst{31-28} = 0;
   let hasSideEffects = 1;
 }
 
 def ISYNC : InstTC32<(outs), (ins), "isync", []> {
-  let Inst{7-0}  = 0x0D;
-  let Inst{31-8} = 0x000013;
+  let Inst{7-0}   = 0x0D;
+  let Inst{21-8}  = 0;
+  let Inst{27-22} = 0x13;
+  let Inst{31-28} = 0;
+  let hasSideEffects = 1;
+}
+
+def MTCR32 : InstTC32<(outs), (ins simm16:$csfr, DataRegs:$rs),
+                      "mtcr $csfr, $rs", []> {
+  bits<16> csfr;
+  bits<4>  rs;
+  let Inst{7-0}   = 0xCD;
+  let Inst{11-8}  = rs;
+  let Inst{27-12} = csfr;
+  let Inst{31-28} = 0x0;
   let hasSideEffects = 1;
 }
 

@@ -249,6 +249,61 @@ pub fn extract_text_section_from_rel_elf32(bytes: &[u8]) -> Result<Vec<u8>, Stri
         .ok_or_else(|| "no non-empty .text section found in ELF32 object".to_string())
 }
 
+pub fn find_symbol_value_elf32(bytes: &[u8], sym_name: &str) -> Result<Option<u32>, String> {
+    let (hdr, _) = parse_elf32(bytes)?;
+    if hdr.e_shoff == 0 || hdr.e_shnum == 0 || hdr.e_shentsize < 40 {
+        return Err("ELF32 image has no valid section header table".to_string());
+    }
+    let shoff = hdr.e_shoff as usize;
+    let shentsz = hdr.e_shentsize as usize;
+    let shnum = hdr.e_shnum as usize;
+
+    for idx in 0..shnum {
+        let base = shoff + idx * shentsz;
+        if base + 40 > bytes.len() {
+            return Err(format!("section header {idx} out of bounds"));
+        }
+        let sh_type = read_u32_le(bytes, base + 4)?;
+        if sh_type != 2 {
+            // SHT_SYMTAB = 2
+            continue;
+        }
+        let sym_off = read_u32_le(bytes, base + 16)? as usize;
+        let sym_size = read_u32_le(bytes, base + 20)? as usize;
+        let str_shndx = read_u32_le(bytes, base + 24)? as usize;
+        let sym_entsz = read_u32_le(bytes, base + 36)? as usize;
+        if sym_entsz < 16 || str_shndx >= shnum {
+            continue;
+        }
+        let str_hdr = shoff + str_shndx * shentsz;
+        if str_hdr + 40 > bytes.len() {
+            continue;
+        }
+        let str_off = read_u32_le(bytes, str_hdr + 16)? as usize;
+        let str_size = read_u32_le(bytes, str_hdr + 20)? as usize;
+        let strtab = bytes
+            .get(str_off..str_off + str_size)
+            .ok_or_else(|| "symtab strtab out of bounds".to_string())?;
+
+        let count = sym_size / sym_entsz;
+        for s_idx in 0..count {
+            let entry = sym_off + s_idx * sym_entsz;
+            if entry + 16 > bytes.len() {
+                break;
+            }
+            let st_name = read_u32_le(bytes, entry)? as usize;
+            if st_name < strtab.len() {
+                let tail = &strtab[st_name..];
+                let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+                if &tail[..end] == sym_name.as_bytes() {
+                    return Ok(Some(read_u32_le(bytes, entry + 4)?));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 pub fn build_minimal_exec_elf32(
     machine: u16,
     flags: u32,

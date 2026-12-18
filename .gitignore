@@ -4,5 +4,6 @@
 *.o
 *.elf
 *.s
+!bsp/**/*.s
 *.inc
 .DS_Store
