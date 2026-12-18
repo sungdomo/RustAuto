@@ -31,6 +31,8 @@ public:
     const static MCFixupKindInfo Infos[TriCore::NumTargetFixupKinds] = {
         {"fixup_tricore_pcrel15", 16, 15, 0},
         {"fixup_tricore_pcrel24", 8, 24, 0},
+        {"fixup_tricore_hi16", 12, 16, 0},
+        {"fixup_tricore_lo16", 12, 16, 0},
     };
     if (Kind < FirstTargetFixupKind)
       return MCAsmBackend::getFixupKindInfo(Kind);
@@ -56,6 +58,18 @@ public:
       Data[1] = static_cast<uint8_t>((Disp24 >> 16) & 0xFF);
       Data[2] = static_cast<uint8_t>(Disp24 & 0xFF);
       Data[3] = static_cast<uint8_t>((Disp24 >> 8) & 0xFF);
+      return;
+    }
+    if (Kind == TriCore::fixup_tricore_hi16 ||
+        Kind == TriCore::fixup_tricore_lo16) {
+      uint16_t Imm16 =
+          (Kind == TriCore::fixup_tricore_hi16)
+              ? static_cast<uint16_t>(
+                    ((static_cast<uint32_t>(Value) + 0x8000) >> 16) & 0xFFFF)
+              : static_cast<uint16_t>(Value & 0xFFFF);
+      Data[1] = (Data[1] & 0x0F) | static_cast<uint8_t>((Imm16 & 0x0F) << 4);
+      Data[2] = static_cast<uint8_t>((Imm16 >> 4) & 0xFF);
+      Data[3] = (Data[3] & 0xF0) | static_cast<uint8_t>((Imm16 >> 12) & 0x0F);
       return;
     }
 

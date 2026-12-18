@@ -26,6 +26,11 @@ public:
     return getTM<RH850TargetMachine>();
   }
 
+  void addIRPasses() override {
+    addPass(createAtomicExpandLegacyPass());
+    TargetPassConfig::addIRPasses();
+  }
+
   bool addInstSelector() override {
     addPass(createRH850ISelDag(getRH850TargetMachine(), getOptLevel()));
     return false;

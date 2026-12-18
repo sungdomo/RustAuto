@@ -11,6 +11,18 @@ index fcbfed495..7330769f0 100644
    Xtensa
  )
  
+diff --git a/llvm/include/llvm/IR/RuntimeLibcalls.td b/llvm/include/llvm/IR/RuntimeLibcalls.td
+index e7d636841..768145cb8 100644
+--- a/llvm/include/llvm/IR/RuntimeLibcalls.td
++++ b/llvm/include/llvm/IR/RuntimeLibcalls.td
+@@ -3518,6 +3518,7 @@ def isDefaultLibcallArch : RuntimeLibcallPredicate<[{
+   TT.isMIPS() || TT.isLoongArch() || TT.isVE() || TT.isBPF() ||
+   TT.getArch() == Triple::csky || TT.getArch() == Triple::arc ||
+   TT.getArch() == Triple::m68k ||  TT.getArch() == Triple::xtensa ||
++  TT.getArch() == Triple::tricore || TT.getArch() == Triple::rh850 ||
+   (TT.isSystemZ() && !TT.isOSzOS())
+ }]>;
+ 
 diff --git a/llvm/include/llvm/TargetParser/Triple.h b/llvm/include/llvm/TargetParser/Triple.h
 index 9c83abeeb..1f3b45830 100644
 --- a/llvm/include/llvm/TargetParser/Triple.h

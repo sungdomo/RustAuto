@@ -41,6 +41,10 @@ class RH850MCCodeEmitter : public MCCodeEmitter {
                                     SmallVectorImpl<MCFixup> &Fixups,
                                     const MCSubtargetInfo &STI) const;
 
+  unsigned getImm32OpValue(const MCInst &MI, unsigned OpNo,
+                           SmallVectorImpl<MCFixup> &Fixups,
+                           const MCSubtargetInfo &STI) const;
+
 public:
   RH850MCCodeEmitter(MCContext &Ctx, const MCInstrInfo &MCII)
       : Ctx(Ctx), MCII(MCII) {}
@@ -111,6 +115,17 @@ unsigned RH850MCCodeEmitter::getBranch22TargetOpValue(
   Fixups.push_back(MCFixup::create(
       0, MO.getExpr(), static_cast<MCFixupKind>(RH850::fixup_rh850_pcrel22),
       /*PCRel=*/true));
+  return 0;
+}
+
+unsigned RH850MCCodeEmitter::getImm32OpValue(const MCInst &MI, unsigned OpNo,
+                                             SmallVectorImpl<MCFixup> &Fixups,
+                                             const MCSubtargetInfo &STI) const {
+  const MCOperand &MO = MI.getOperand(OpNo);
+  if (MO.isImm())
+    return static_cast<unsigned>(MO.getImm());
+  assert(MO.isExpr() && "Expected expr for RH850 sym32 operand");
+  Fixups.push_back(MCFixup::create(2, MO.getExpr(), FK_Data_4));
   return 0;
 }
 

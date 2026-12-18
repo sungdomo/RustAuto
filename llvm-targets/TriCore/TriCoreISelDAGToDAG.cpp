@@ -76,6 +76,31 @@ public:
                                             {LHS, RHS, Dest, Chain}));
       return;
     }
+    case TriCoreISD::SETCC: {
+      auto CC = static_cast<ISD::CondCode>(
+          cast<ConstantSDNode>(N->getOperand(0))->getZExtValue());
+      SDValue LHS = N->getOperand(1);
+      SDValue RHS = N->getOperand(2);
+      unsigned Opc = 0;
+      switch (CC) {
+      case ISD::SETEQ:
+        Opc = TriCore::EQ32_rr;
+        break;
+      case ISD::SETNE:
+        Opc = TriCore::NE32_rr;
+        break;
+      case ISD::SETLT:
+        Opc = TriCore::LT32_rr;
+        break;
+      case ISD::SETULT:
+        Opc = TriCore::LTU32_rr;
+        break;
+      default:
+        llvm_unreachable("Unsupported TriCore SETCC condition code");
+      }
+      ReplaceNode(N, CurDAG->getMachineNode(Opc, dl, MVT::i32, LHS, RHS));
+      return;
+    }
     default:
       break;
     }

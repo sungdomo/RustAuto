@@ -18,7 +18,7 @@ def CC_TriCore : CallingConv<[
 def RetCC_TriCore : CallingConv<[
   CCIfType<[i8, i16], CCPromoteToType<i32>>,
   CCCustom<"RetCC_TriCore_Pointer">,
-  CCIfType<[i32, f32], CCAssignToReg<[D2]>>,
+  CCIfType<[i32, f32], CCAssignToReg<[D2, D3]>>,
   CCIfType<[i64, f64], CCAssignToReg<[E2]>>
 ]>;
 

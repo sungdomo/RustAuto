@@ -35,6 +35,23 @@ void TriCoreFrameLowering::determineCalleeSaves(MachineFunction &MF,
     SavedRegs.reset(Reg);
 }
 
+static void emitStackAdjustment(MachineBasicBlock &MBB,
+                                MachineBasicBlock::iterator MBBI,
+                                const DebugLoc &DL, const TriCoreInstrInfo *TII,
+                                int64_t Offset) {
+  while (Offset != 0) {
+    int64_t Step = Offset;
+    if (Step > 508)
+      Step = 508;
+    else if (Step < -512)
+      Step = -512;
+    BuildMI(MBB, MBBI, DL, TII->get(TriCore::LEA32), TriCore::A10)
+        .addReg(TriCore::A10)
+        .addImm(Step);
+    Offset -= Step;
+  }
+}
+
 void TriCoreFrameLowering::emitPrologue(MachineFunction &MF,
                                         MachineBasicBlock &MBB) const {
   MachineFrameInfo &MFI = MF.getFrameInfo();
@@ -45,10 +62,7 @@ void TriCoreFrameLowering::emitPrologue(MachineFunction &MF,
   const TriCoreInstrInfo *TII = ST.getInstrInfo();
   MachineBasicBlock::iterator MBBI = MBB.begin();
   DebugLoc DL = (MBBI != MBB.end()) ? MBBI->getDebugLoc() : DebugLoc();
-
-  BuildMI(MBB, MBBI, DL, TII->get(TriCore::LEA32), TriCore::A10)
-      .addReg(TriCore::A10)
-      .addImm(-static_cast<int64_t>(StackSize));
+  emitStackAdjustment(MBB, MBBI, DL, TII, -static_cast<int64_t>(StackSize));
 }
 
 void TriCoreFrameLowering::emitEpilogue(MachineFunction &MF,
@@ -61,15 +75,21 @@ void TriCoreFrameLowering::emitEpilogue(MachineFunction &MF,
   const TriCoreInstrInfo *TII = ST.getInstrInfo();
   MachineBasicBlock::iterator MBBI = MBB.getFirstTerminator();
   DebugLoc DL = (MBBI != MBB.end()) ? MBBI->getDebugLoc() : DebugLoc();
-
-  BuildMI(MBB, MBBI, DL, TII->get(TriCore::LEA32), TriCore::A10)
-      .addReg(TriCore::A10)
-      .addImm(static_cast<int64_t>(StackSize));
+  emitStackAdjustment(MBB, MBBI, DL, TII, static_cast<int64_t>(StackSize));
 }
 
 MachineBasicBlock::iterator
 TriCoreFrameLowering::eliminateCallFramePseudoInstr(
     MachineFunction &MF, MachineBasicBlock &MBB,
     MachineBasicBlock::iterator I) const {
+  if (!hasReservedCallFrame(MF)) {
+    int64_t Amount = I->getOperand(0).getImm();
+    if (Amount != 0) {
+      const TriCoreInstrInfo *TII = ST.getInstrInfo();
+      if (I->getOpcode() == TriCore::ADJCALLSTACKDOWN)
+        Amount = -Amount;
+      emitStackAdjustment(MBB, I, I->getDebugLoc(), TII, Amount);
+    }
+  }
   return MBB.erase(I);
 }

@@ -26,6 +26,11 @@ public:
     return getTM<TriCoreTargetMachine>();
   }
 
+  void addIRPasses() override {
+    addPass(createAtomicExpandLegacyPass());
+    TargetPassConfig::addIRPasses();
+  }
+
   bool addInstSelector() override {
     addPass(createTriCoreISelDag(getTriCoreTargetMachine(), getOptLevel()));
     return false;

@@ -88,6 +88,14 @@ test-codegen:
 	$(LLC) -mtriple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj build/codegen/phase1b_control_mem.notarget.ll -o build/codegen/phase1b_control_mem.tricore.o
 	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=asm build/codegen/phase1b_control_mem.notarget.ll -o build/codegen/phase1b_control_mem.rh850.s
 	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj build/codegen/phase1b_control_mem.notarget.ll -o build/codegen/phase1b_control_mem.rh850.o
+	PATH="$(HOME)/.cargo/bin:$(PATH)" $(RUSTC) --emit=llvm-ir -O --crate-type=lib tests/codegen/phase2a_core_ops.rs -o build/codegen/phase2a_core_ops.ll
+	grep -v '^target \(datalayout\|triple\)' build/codegen/phase2a_core_ops.ll > build/codegen/phase2a_core_ops.notarget.ll
+	$(LLC) -mtriple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=asm build/codegen/phase2a_core_ops.notarget.ll -o build/codegen/phase2a_core_ops.tricore.s
+	$(LLC) -mtriple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj build/codegen/phase2a_core_ops.notarget.ll -o build/codegen/phase2a_core_ops.tricore.o
+	readelf -h build/codegen/phase2a_core_ops.tricore.o | grep -q "Siemens Tricore"
+	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=asm build/codegen/phase2a_core_ops.notarget.ll -o build/codegen/phase2a_core_ops.rh850.s
+	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj build/codegen/phase2a_core_ops.notarget.ll -o build/codegen/phase2a_core_ops.rh850.o
+	readelf -h build/codegen/phase2a_core_ops.rh850.o | grep -q "Renesas V850 (using RH850 ABI)"
 	@echo "Codegen tests passed for TriCore and RH850 (IR + Rust -> .s & .o)."
 
 test-rustc:
@@ -103,6 +111,12 @@ test-rustc:
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --emit=asm -O tests/rustc/bare_tricore_rh850.rs -o build/rustc/bare.rh850.s
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --emit=obj -O tests/rustc/bare_tricore_rh850.rs -o build/rustc/bare.rh850.o
 	readelf -h build/rustc/bare.rh850.o | grep -q "Renesas V850 (using RH850 ABI)"
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --emit=asm -O -C overflow-checks=no tests/rustc/phase2a_rustc.rs -o build/rustc/phase2a.tricore.s
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --emit=obj -O -C overflow-checks=no tests/rustc/phase2a_rustc.rs -o build/rustc/phase2a.tricore.o
+	readelf -h build/rustc/phase2a.tricore.o | grep -q "Siemens Tricore"
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --emit=asm -O -C overflow-checks=no tests/rustc/phase2a_rustc.rs -o build/rustc/phase2a.rh850.s
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --emit=obj -O -C overflow-checks=no tests/rustc/phase2a_rustc.rs -o build/rustc/phase2a.rh850.o
+	readelf -h build/rustc/phase2a.rh850.o | grep -q "Renesas V850 (using RH850 ABI)"
 	@echo "Direct stage1 rustc tests passed for TriCore and RH850."
 
 clean:

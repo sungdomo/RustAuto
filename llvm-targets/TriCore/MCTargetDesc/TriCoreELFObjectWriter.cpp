@@ -40,6 +40,10 @@ protected:
       return 5; // R_TRICORE_15REL
     case TriCore::fixup_tricore_pcrel24:
       return 6; // R_TRICORE_24REL
+    case TriCore::fixup_tricore_hi16:
+      return 7; // R_TRICORE_HI
+    case TriCore::fixup_tricore_lo16:
+      return 8; // R_TRICORE_LO
     default:
       llvm_unreachable("Unsupported TriCore ELF fixup kind");
     }

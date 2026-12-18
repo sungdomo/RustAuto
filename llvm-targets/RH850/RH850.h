@@ -21,9 +21,11 @@ enum NodeType : unsigned {
   FIRST_NUMBER = ISD::BUILTIN_OP_END,
   RET_GLUE,
   CALL,
+  CALL_IND,
   CMP,
   BR_CC,
   SETCC,
+  WRAPPER,
 };
 } // namespace RH850ISD
 

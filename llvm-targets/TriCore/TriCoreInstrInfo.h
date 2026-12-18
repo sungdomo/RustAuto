@@ -54,6 +54,8 @@ public:
 
   unsigned removeBranch(MachineBasicBlock &MBB,
                         int *BytesRemoved = nullptr) const override;
+
+  bool expandPostRAPseudo(MachineInstr &MI) const override;
 };
 
 } // end namespace llvm

@@ -6,10 +6,12 @@
 
 #include "RH850ISelLowering.h"
 #include "MCTargetDesc/RH850MCTargetDesc.h"
+#include "RH850InstrInfo.h"
 #include "RH850Subtarget.h"
 #include "llvm/CodeGen/CallingConvLower.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/SelectionDAG.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -28,6 +30,23 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
 
   setStackPointerRegisterToSaveRestore(RH850::R3);
   setBooleanContents(ZeroOrOneBooleanContent);
+  setMaxAtomicSizeInBitsSupported(0);
+
+  for (MVT VT : MVT::integer_valuetypes()) {
+    setLoadExtAction(ISD::EXTLOAD, VT, MVT::i1, Promote);
+    setLoadExtAction(ISD::SEXTLOAD, VT, MVT::i1, Promote);
+    setLoadExtAction(ISD::ZEXTLOAD, VT, MVT::i1, Promote);
+  }
+  setLoadExtAction(ISD::EXTLOAD, MVT::i32, MVT::i8, Legal);
+  setLoadExtAction(ISD::SEXTLOAD, MVT::i32, MVT::i8, Legal);
+  setLoadExtAction(ISD::ZEXTLOAD, MVT::i32, MVT::i8, Legal);
+  setLoadExtAction(ISD::EXTLOAD, MVT::i32, MVT::i16, Legal);
+  setLoadExtAction(ISD::SEXTLOAD, MVT::i32, MVT::i16, Legal);
+  setLoadExtAction(ISD::ZEXTLOAD, MVT::i32, MVT::i16, Legal);
+
+  setTruncStoreAction(MVT::i32, MVT::i8, Legal);
+  setTruncStoreAction(MVT::i32, MVT::i16, Legal);
+  setTruncStoreAction(MVT::i32, MVT::i1, Expand);
 
   setOperationAction(ISD::Constant, MVT::i32, Legal);
   setOperationAction(ISD::ADD, MVT::i32, Legal);
@@ -42,16 +61,51 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::LOAD, MVT::i32, Legal);
   setOperationAction(ISD::STORE, MVT::i32, Legal);
   setOperationAction(ISD::BR, MVT::Other, Legal);
+  setOperationAction(ISD::BRIND, MVT::Other, Legal);
+  setOperationAction(ISD::BR_JT, MVT::Other, Expand);
+  setOperationAction(ISD::TRAP, MVT::Other, Legal);
+  setOperationAction(ISD::DEBUGTRAP, MVT::Other, Expand);
+  setOperationAction(ISD::UBSANTRAP, MVT::Other, Expand);
+  setOperationAction(ISD::ATOMIC_FENCE, MVT::Other, Legal);
+
+  setOperationAction(ISD::GlobalAddress, MVT::i32, Custom);
+  setOperationAction(ISD::ConstantPool, MVT::i32, Custom);
+  setOperationAction(ISD::ExternalSymbol, MVT::i32, Custom);
+  setOperationAction(ISD::BlockAddress, MVT::i32, Custom);
+  setOperationAction(ISD::JumpTable, MVT::i32, Custom);
 
   setOperationAction(ISD::BR_CC, MVT::i32, Custom);
   setOperationAction(ISD::SETCC, MVT::i32, Custom);
   setOperationAction(ISD::BRCOND, MVT::Other, Expand);
-  setOperationAction(ISD::SELECT, MVT::i32, Expand);
+  setOperationAction(ISD::SELECT, MVT::i32, Legal);
   setOperationAction(ISD::SELECT_CC, MVT::i32, Expand);
-  setOperationAction(ISD::SMAX, MVT::i32, Expand);
-  setOperationAction(ISD::SMIN, MVT::i32, Expand);
-  setOperationAction(ISD::UMAX, MVT::i32, Expand);
-  setOperationAction(ISD::UMIN, MVT::i32, Expand);
+
+  setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i1, Expand);
+  setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i8, Expand);
+  setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i16, Expand);
+
+  setOperationAction(ISD::SDIV, MVT::i32, LibCall);
+  setOperationAction(ISD::UDIV, MVT::i32, LibCall);
+  setOperationAction(ISD::SREM, MVT::i32, LibCall);
+  setOperationAction(ISD::UREM, MVT::i32, LibCall);
+  setOperationAction(ISD::SDIVREM, MVT::i32, Expand);
+  setOperationAction(ISD::UDIVREM, MVT::i32, Expand);
+
+  for (unsigned Opc :
+       {ISD::SMAX,      ISD::SMIN,        ISD::UMAX,       ISD::UMIN,
+        ISD::MULHS,     ISD::MULHU,       ISD::SMUL_LOHI,  ISD::UMUL_LOHI,
+        ISD::ADDC,      ISD::ADDE,        ISD::SUBC,       ISD::SUBE,
+        ISD::UADDO,     ISD::SADDO,       ISD::USUBO,      ISD::SSUBO,
+        ISD::UADDO_CARRY, ISD::USUBO_CARRY, ISD::SHL_PARTS, ISD::SRL_PARTS,
+        ISD::SRA_PARTS, ISD::BSWAP,       ISD::BITREVERSE, ISD::CTLZ,
+        ISD::CTLZ_ZERO_UNDEF, ISD::CTTZ,  ISD::CTTZ_ZERO_UNDEF, ISD::CTPOP,
+        ISD::ROTL,      ISD::ROTR,        ISD::FSHL,       ISD::FSHR,
+        ISD::ABS,       ISD::SMULO,       ISD::UMULO})
+    setOperationAction(Opc, MVT::i32, Expand);
+
+  setOperationAction(ISD::DYNAMIC_STACKALLOC, MVT::i32, Expand);
+  setOperationAction(ISD::STACKSAVE, MVT::Other, Expand);
+  setOperationAction(ISD::STACKRESTORE, MVT::Other, Expand);
 }
 
 const char *RH850TargetLowering::getTargetNodeName(unsigned Opcode) const {
@@ -62,12 +116,16 @@ const char *RH850TargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "RH850ISD::RET_GLUE";
   case RH850ISD::CALL:
     return "RH850ISD::CALL";
+  case RH850ISD::CALL_IND:
+    return "RH850ISD::CALL_IND";
   case RH850ISD::CMP:
     return "RH850ISD::CMP";
   case RH850ISD::BR_CC:
     return "RH850ISD::BR_CC";
   case RH850ISD::SETCC:
     return "RH850ISD::SETCC";
+  case RH850ISD::WRAPPER:
+    return "RH850ISD::WRAPPER";
   }
   return nullptr;
 }
@@ -79,9 +137,66 @@ SDValue RH850TargetLowering::LowerOperation(SDValue Op,
     return LowerBR_CC(Op, DAG);
   case ISD::SETCC:
     return LowerSETCC(Op, DAG);
+  case ISD::GlobalAddress:
+    return LowerGlobalAddress(Op, DAG);
+  case ISD::ConstantPool:
+    return LowerConstantPool(Op, DAG);
+  case ISD::ExternalSymbol:
+    return LowerExternalSymbol(Op, DAG);
+  case ISD::BlockAddress:
+    return LowerBlockAddress(Op, DAG);
+  case ISD::JumpTable:
+    return LowerJumpTable(Op, DAG);
   default:
     llvm_unreachable("Unhandled custom lowering operation in RH850");
   }
+}
+
+SDValue RH850TargetLowering::LowerGlobalAddress(SDValue Op,
+                                                SelectionDAG &DAG) const {
+  auto *N = cast<GlobalAddressSDNode>(Op);
+  SDLoc dl(Op);
+  SDValue TargetSym =
+      DAG.getTargetGlobalAddress(N->getGlobal(), dl, MVT::i32, N->getOffset());
+  return DAG.getNode(RH850ISD::WRAPPER, dl, MVT::i32, TargetSym);
+}
+
+SDValue RH850TargetLowering::LowerConstantPool(SDValue Op,
+                                               SelectionDAG &DAG) const {
+  auto *CP = cast<ConstantPoolSDNode>(Op);
+  SDLoc dl(Op);
+  SDValue TargetSym =
+      CP->isMachineConstantPoolEntry()
+          ? DAG.getTargetConstantPool(CP->getMachineCPVal(), MVT::i32,
+                                      CP->getAlign(), CP->getOffset())
+          : DAG.getTargetConstantPool(CP->getConstVal(), MVT::i32,
+                                      CP->getAlign(), CP->getOffset());
+  return DAG.getNode(RH850ISD::WRAPPER, dl, MVT::i32, TargetSym);
+}
+
+SDValue RH850TargetLowering::LowerExternalSymbol(SDValue Op,
+                                                 SelectionDAG &DAG) const {
+  auto *N = cast<ExternalSymbolSDNode>(Op);
+  SDLoc dl(Op);
+  SDValue TargetSym = DAG.getTargetExternalSymbol(N->getSymbol(), MVT::i32);
+  return DAG.getNode(RH850ISD::WRAPPER, dl, MVT::i32, TargetSym);
+}
+
+SDValue RH850TargetLowering::LowerBlockAddress(SDValue Op,
+                                               SelectionDAG &DAG) const {
+  auto *N = cast<BlockAddressSDNode>(Op);
+  SDLoc dl(Op);
+  SDValue TargetSym = DAG.getTargetBlockAddress(N->getBlockAddress(), MVT::i32,
+                                                N->getOffset());
+  return DAG.getNode(RH850ISD::WRAPPER, dl, MVT::i32, TargetSym);
+}
+
+SDValue RH850TargetLowering::LowerJumpTable(SDValue Op,
+                                            SelectionDAG &DAG) const {
+  auto *N = cast<JumpTableSDNode>(Op);
+  SDLoc dl(Op);
+  SDValue TargetSym = DAG.getTargetJumpTable(N->getIndex(), MVT::i32);
+  return DAG.getNode(RH850ISD::WRAPPER, dl, MVT::i32, TargetSym);
 }
 
 static ISD::CondCode normalizeRH850CC(ISD::CondCode CC, SDValue &LHS,
@@ -149,7 +264,8 @@ SDValue RH850TargetLowering::LowerFormalArguments(
       SDValue ArgIn = DAG.getCopyFromReg(Chain, dl, VReg, RegVT);
       InVals.push_back(ArgIn);
     } else {
-      int FI = MFI.CreateFixedObject(4, VA.getLocMemOffset(), true);
+      int FI = MFI.CreateFixedObject(VA.getLocVT().getStoreSize(),
+                                     VA.getLocMemOffset(), true);
       SDValue FIN = DAG.getFrameIndex(FI, MVT::i32);
       InVals.push_back(
           DAG.getLoad(VA.getValVT(), dl, Chain, FIN,
@@ -189,6 +305,21 @@ SDValue RH850TargetLowering::LowerCall(
   for (unsigned i = 0, e = ArgLocs.size(); i != e; ++i) {
     const CCValAssign &VA = ArgLocs[i];
     SDValue Arg = OutVals[i];
+    switch (VA.getLocInfo()) {
+    case CCValAssign::Full:
+      break;
+    case CCValAssign::SExt:
+      Arg = DAG.getNode(ISD::SIGN_EXTEND, dl, VA.getLocVT(), Arg);
+      break;
+    case CCValAssign::ZExt:
+      Arg = DAG.getNode(ISD::ZERO_EXTEND, dl, VA.getLocVT(), Arg);
+      break;
+    case CCValAssign::AExt:
+      Arg = DAG.getNode(ISD::ANY_EXTEND, dl, VA.getLocVT(), Arg);
+      break;
+    default:
+      llvm_unreachable("Unknown CCValAssign LocInfo");
+    }
     if (VA.isRegLoc()) {
       RegsToPass.emplace_back(VA.getLocReg(), Arg);
     } else {
@@ -211,10 +342,14 @@ SDValue RH850TargetLowering::LowerCall(
     Glue = Chain.getValue(1);
   }
 
-  if (auto *G = dyn_cast<GlobalAddressSDNode>(Callee))
+  bool IsDirectCall = false;
+  if (auto *G = dyn_cast<GlobalAddressSDNode>(Callee)) {
     Callee = DAG.getTargetGlobalAddress(G->getGlobal(), dl, MVT::i32);
-  else if (auto *E = dyn_cast<ExternalSymbolSDNode>(Callee))
+    IsDirectCall = true;
+  } else if (auto *E = dyn_cast<ExternalSymbolSDNode>(Callee)) {
     Callee = DAG.getTargetExternalSymbol(E->getSymbol(), MVT::i32);
+    IsDirectCall = true;
+  }
 
   SmallVector<SDValue, 8> Ops;
   Ops.push_back(Chain);
@@ -229,7 +364,8 @@ SDValue RH850TargetLowering::LowerCall(
     Ops.push_back(Glue);
 
   SDVTList NodeTys = DAG.getVTList(MVT::Other, MVT::Glue);
-  Chain = DAG.getNode(RH850ISD::CALL, dl, NodeTys, Ops);
+  Chain = DAG.getNode(IsDirectCall ? RH850ISD::CALL : RH850ISD::CALL_IND,
+                      dl, NodeTys, Ops);
   Glue = Chain.getValue(1);
 
   Chain = DAG.getCALLSEQ_END(Chain, NumBytes, 0, Glue, dl);
@@ -286,4 +422,44 @@ SDValue RH850TargetLowering::LowerReturn(
     RetOps.push_back(Glue);
 
   return DAG.getNode(RH850ISD::RET_GLUE, dl, MVT::Other, RetOps);
+}
+
+MachineBasicBlock *RH850TargetLowering::EmitInstrWithCustomInserter(
+    MachineInstr &MI, MachineBasicBlock *BB) const {
+  assert(MI.getOpcode() == RH850::SELECT_PSEUDO &&
+         "Unexpected instruction in EmitInstrWithCustomInserter");
+
+  const TargetInstrInfo &TII = *Subtarget.getInstrInfo();
+  DebugLoc DL = MI.getDebugLoc();
+  const BasicBlock *LLVM_BB = BB->getBasicBlock();
+  MachineFunction::iterator It = ++BB->getIterator();
+
+  MachineFunction *MF = BB->getParent();
+  MachineBasicBlock *FalseMBB = MF->CreateMachineBasicBlock(LLVM_BB);
+  MachineBasicBlock *SinkMBB = MF->CreateMachineBasicBlock(LLVM_BB);
+  MF->insert(It, FalseMBB);
+  MF->insert(It, SinkMBB);
+
+  SinkMBB->splice(SinkMBB->begin(), BB, std::next(MachineBasicBlock::iterator(MI)),
+                  BB->end());
+  SinkMBB->transferSuccessorsAndUpdatePHIs(BB);
+
+  BB->addSuccessor(FalseMBB);
+  BB->addSuccessor(SinkMBB);
+  FalseMBB->addSuccessor(SinkMBB);
+
+  BuildMI(*BB, MI, DL, TII.get(RH850::CMP16_rr))
+      .addReg(MI.getOperand(1).getReg())
+      .addReg(RH850::R0);
+  BuildMI(*BB, MI, DL, TII.get(RH850::BNE16)).addMBB(SinkMBB);
+
+  BuildMI(*SinkMBB, SinkMBB->begin(), DL, TII.get(TargetOpcode::PHI),
+          MI.getOperand(0).getReg())
+      .addReg(MI.getOperand(3).getReg())
+      .addMBB(FalseMBB)
+      .addReg(MI.getOperand(2).getReg())
+      .addMBB(BB);
+
+  MI.eraseFromParent();
+  return SinkMBB;
 }

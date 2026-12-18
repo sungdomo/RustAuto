@@ -43,6 +43,26 @@ MCOperand RH850MCInstLower::LowerOperand(const MachineOperand &MO) const {
           Expr, MCConstantExpr::create(MO.getOffset(), *Ctx), *Ctx);
     return MCOperand::createExpr(Expr);
   }
+  case MachineOperand::MO_ConstantPoolIndex: {
+    const MCSymbol *Sym = Printer.GetCPISymbol(MO.getIndex());
+    const MCExpr *Expr = MCSymbolRefExpr::create(Sym, *Ctx);
+    if (MO.getOffset() != 0)
+      Expr = MCBinaryExpr::createAdd(
+          Expr, MCConstantExpr::create(MO.getOffset(), *Ctx), *Ctx);
+    return MCOperand::createExpr(Expr);
+  }
+  case MachineOperand::MO_JumpTableIndex: {
+    const MCSymbol *Sym = Printer.GetJTISymbol(MO.getIndex());
+    return MCOperand::createExpr(MCSymbolRefExpr::create(Sym, *Ctx));
+  }
+  case MachineOperand::MO_BlockAddress: {
+    const MCSymbol *Sym = Printer.GetBlockAddressSymbol(MO.getBlockAddress());
+    const MCExpr *Expr = MCSymbolRefExpr::create(Sym, *Ctx);
+    if (MO.getOffset() != 0)
+      Expr = MCBinaryExpr::createAdd(
+          Expr, MCConstantExpr::create(MO.getOffset(), *Ctx), *Ctx);
+    return MCOperand::createExpr(Expr);
+  }
   case MachineOperand::MO_RegisterMask:
     return {};
   default:

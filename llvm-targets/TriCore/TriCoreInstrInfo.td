@@ -15,6 +15,13 @@ def SDT_TriCoreCall : SDTypeProfile<0, -1, [SDTCisVT<0, i32>]>;
 def TriCoreCall : SDNode<"TriCoreISD::CALL", SDT_TriCoreCall,
                          [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue,
                           SDNPVariadic]>;
+def TriCoreCallInd : SDNode<"TriCoreISD::CALL_IND", SDT_TriCoreCall,
+                            [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue,
+                             SDNPVariadic]>;
+
+def SDT_TriCoreHiLo : SDTypeProfile<1, 1, [SDTCisVT<0, i32>, SDTCisVT<1, i32>]>;
+def TriCoreHi : SDNode<"TriCoreISD::HI", SDT_TriCoreHiLo>;
+def TriCoreLo : SDNode<"TriCoreISD::LO", SDT_TriCoreHiLo>;
 
 def SDT_TriCoreCallSeqStart : SDCallSeqStart<[SDTCisVT<0, i32>,
                                               SDTCisVT<1, i32>]>;
@@ -37,6 +44,12 @@ def brtarget24 : Operand<OtherVT> {
 }
 def calltarget24 : Operand<i32> {
   let EncoderMethod = "getBranch24TargetOpValue";
+}
+def hi16sym : Operand<i32> {
+  let EncoderMethod = "getHi16OpValue";
+}
+def lo16sym : Operand<i32> {
+  let EncoderMethod = "getLo16OpValue";
 }
 
 def simm4_imm  : ImmLeaf<i32, [{ return isInt<4>(Imm); }]>;
@@ -78,6 +91,11 @@ def ADJCALLSTACKUP : InstTC16<(outs), (ins simm16:$amt1, simm16:$amt2),
 def NOP16 : InstTC16<(outs), (ins), "nop", []> {
   let Inst{15-0} = 0x0000;
   let hasSideEffects = 0;
+}
+
+def DEBUG16 : InstTC16<(outs), (ins), "debug", [(trap)]> {
+  let Inst{15-0} = 0x00A0;
+  let hasSideEffects = 1;
 }
 
 def RET16 : InstTC16<(outs), (ins), "ret", [(TriCoreRetGlue)]> {
@@ -148,6 +166,16 @@ def MOVH32_ri : InstTC32<(outs DataRegs:$rd), (ins simm16:$imm16),
   let Inst{31-28} = rd;
 }
 
+def MOVH32_sym : InstTC32<(outs DataRegs:$rd), (ins hi16sym:$sym),
+                          "movh $rd, hi:$sym", []> {
+  bits<4>  rd;
+  bits<16> sym;
+  let Inst{7-0}   = 0x7B;
+  let Inst{11-8}  = 0x0;
+  let Inst{27-12} = sym;
+  let Inst{31-28} = rd;
+}
+
 def ADDI32_ri : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, simm16:$imm16),
                          "addi $rd, $rs1, $imm16",
                          [(set DataRegs:$rd, (add DataRegs:$rs1, simm16_imm:$imm16))]> {
@@ -159,6 +187,31 @@ def ADDI32_ri : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, simm16:$imm16)
   let Inst{27-12} = imm16;
   let Inst{31-28} = rd;
 }
+
+def ADDI32_sym : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, lo16sym:$sym),
+                          "addi $rd, $rs1, lo:$sym", []> {
+  bits<4>  rd;
+  bits<4>  rs1;
+  bits<16> sym;
+  let Inst{7-0}   = 0x1B;
+  let Inst{11-8}  = rs1;
+  let Inst{27-12} = sym;
+  let Inst{31-28} = rd;
+}
+
+multiclass TriCoreSymPats<SDNode Node> {
+  def : Pat<(TriCoreHi Node:$sym), (MOVH32_sym Node:$sym)>;
+  def : Pat<(add DataRegs:$rs1, (TriCoreLo Node:$sym)),
+            (ADDI32_sym DataRegs:$rs1, Node:$sym)>;
+  def : Pat<(TriCoreLo Node:$sym),
+            (ADDI32_sym (MOV16_ri 0), Node:$sym)>;
+}
+
+defm : TriCoreSymPats<tglobaladdr>;
+defm : TriCoreSymPats<tconstpool>;
+defm : TriCoreSymPats<texternalsym>;
+defm : TriCoreSymPats<tblockaddress>;
+defm : TriCoreSymPats<tjumptable>;
 
 let AddedComplexity = -2 in
 def : Pat<(i32 imm:$val),
@@ -331,9 +384,7 @@ def : Pat<(sra DataRegs:$rs1, DataRegs:$rs2),
           (SHA32_rr DataRegs:$rs1, (NEG32_r DataRegs:$rs2))>;
 
 def EQ32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
-                       "eq $rd, $rs1, $rs2",
-                       [(set (i32 DataRegs:$rd),
-                             (seteq (i32 DataRegs:$rs1), (i32 DataRegs:$rs2)))]> {
+                       "eq $rd, $rs1, $rs2", []> {
   bits<4> rd;
   bits<4> rs1;
   bits<4> rs2;
@@ -346,9 +397,7 @@ def EQ32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
 }
 
 def NE32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
-                       "ne $rd, $rs1, $rs2",
-                       [(set (i32 DataRegs:$rd),
-                             (setne (i32 DataRegs:$rs1), (i32 DataRegs:$rs2)))]> {
+                       "ne $rd, $rs1, $rs2", []> {
   bits<4> rd;
   bits<4> rs1;
   bits<4> rs2;
@@ -361,9 +410,7 @@ def NE32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
 }
 
 def LT32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
-                       "lt $rd, $rs1, $rs2",
-                       [(set (i32 DataRegs:$rd),
-                             (setlt (i32 DataRegs:$rs1), (i32 DataRegs:$rs2)))]> {
+                       "lt $rd, $rs1, $rs2", []> {
   bits<4> rd;
   bits<4> rs1;
   bits<4> rs2;
@@ -376,9 +423,7 @@ def LT32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
 }
 
 def LTU32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
-                        "lt.u $rd, $rs1, $rs2",
-                        [(set (i32 DataRegs:$rd),
-                              (setult (i32 DataRegs:$rs1), (i32 DataRegs:$rs2)))]> {
+                        "lt.u $rd, $rs1, $rs2", []> {
   bits<4> rd;
   bits<4> rs1;
   bits<4> rs2;
@@ -390,47 +435,99 @@ def LTU32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
   let Inst{31-28} = rd;
 }
 
+def SEL32_rrr : InstTC32<(outs DataRegs:$rd),
+                         (ins DataRegs:$cond, DataRegs:$tval, DataRegs:$fval),
+                         "sel $rd, $cond, $tval, $fval",
+                         [(set (i32 DataRegs:$rd),
+                               (select (i32 DataRegs:$cond),
+                                       (i32 DataRegs:$tval),
+                                       (i32 DataRegs:$fval)))]> {
+  bits<4> rd;
+  bits<4> cond;
+  bits<4> tval;
+  bits<4> fval;
+  let Inst{7-0}   = 0x2B;
+  let Inst{11-8}  = tval;
+  let Inst{15-12} = fval;
+  let Inst{19-16} = 0x0;
+  let Inst{23-20} = 0x4;
+  let Inst{27-24} = cond;
+  let Inst{31-28} = rd;
+}
+
 //===----------------------------------------------------------------------===//
 // Loads, Stores, Barriers, Branches & Calls
 //===----------------------------------------------------------------------===//
 
-def LD32_w : InstTC32<(outs DataRegs:$rd), (ins AddrRegs:$rs1, simm10:$off),
-                      "ld.w $rd, [$rs1]$off", []> {
+class InstTC_LD<bits<8> op1, bits<6> op2, string mnemonic,
+                RegisterClass RC = DataRegs>
+    : InstTC32<(outs RC:$rd), (ins AddrRegs:$rs1, simm10:$off),
+               !strconcat(mnemonic, " $rd, [$rs1]$off"), []> {
   bits<4>  rd;
   bits<4>  rs1;
   bits<10> off;
-  let Inst{7-0}   = 0x19;
+  let Inst{7-0}   = op1;
   let Inst{11-8}  = rs1;
   let Inst{21-12} = off;
-  let Inst{27-22} = 0x00;
+  let Inst{27-22} = op2;
   let Inst{31-28} = rd;
   let mayLoad = 1;
 }
 
-def ST32_w : InstTC32<(outs), (ins AddrRegs:$rs1, simm10:$off, DataRegs:$rs2),
-                      "st.w [$rs1]$off, $rs2", []> {
+class InstTC_ST<bits<8> op1, bits<6> op2, string mnemonic,
+                RegisterClass RC = DataRegs>
+    : InstTC32<(outs), (ins AddrRegs:$rs1, simm10:$off, RC:$rs2),
+               !strconcat(mnemonic, " [$rs1]$off, $rs2"), []> {
   bits<4>  rs1;
   bits<10> off;
   bits<4>  rs2;
-  let Inst{7-0}   = 0x59;
+  let Inst{7-0}   = op1;
   let Inst{11-8}  = rs1;
   let Inst{21-12} = off;
-  let Inst{27-22} = 0x00;
+  let Inst{27-22} = op2;
   let Inst{31-28} = rs2;
   let mayStore = 1;
 }
 
-def : Pat<(i32 (load DataRegs:$ptr)),
-          (LD32_w (MOV_A32_rd DataRegs:$ptr), 0)>;
-def : Pat<(i32 (load (add DataRegs:$ptr, simm10_imm:$off))),
-          (LD32_w (MOV_A32_rd DataRegs:$ptr), simm10_imm:$off)>;
+def LD32_w  : InstTC_LD<0x19, 0x00, "ld.w">;
+def LD32_b  : InstTC_LD<0x09, 0x20, "ld.b">;
+def LD32_bu : InstTC_LD<0x09, 0x21, "ld.bu">;
+def LD32_h  : InstTC_LD<0x09, 0x22, "ld.h">;
+def LD32_hu : InstTC_LD<0x09, 0x23, "ld.hu">;
+def LD32_a  : InstTC_LD<0x09, 0x26, "ld.a", AddrRegs>;
 
-def : Pat<(store (i32 DataRegs:$val), DataRegs:$ptr),
-          (ST32_w (MOV_A32_rd DataRegs:$ptr), 0, DataRegs:$val)>;
-def : Pat<(store (i32 DataRegs:$val), (add DataRegs:$ptr, simm10_imm:$off)),
-          (ST32_w (MOV_A32_rd DataRegs:$ptr), simm10_imm:$off, DataRegs:$val)>;
+def ST32_w : InstTC_ST<0x59, 0x00, "st.w">;
+def ST32_b : InstTC_ST<0x89, 0x20, "st.b">;
+def ST32_h : InstTC_ST<0x89, 0x22, "st.h">;
+def ST32_a : InstTC_ST<0x89, 0x26, "st.a", AddrRegs>;
 
-def DSYNC : InstTC32<(outs), (ins), "dsync", []> {
+multiclass TriCoreLoadPats<PatFrag LoadOp, Instruction Inst> {
+  def : Pat<(i32 (LoadOp DataRegs:$ptr)),
+            (Inst (MOV_A32_rd DataRegs:$ptr), 0)>;
+  def : Pat<(i32 (LoadOp (add DataRegs:$ptr, simm10_imm:$off))),
+            (Inst (MOV_A32_rd DataRegs:$ptr), simm10_imm:$off)>;
+}
+
+multiclass TriCoreStorePats<PatFrag StoreOp, Instruction Inst> {
+  def : Pat<(StoreOp (i32 DataRegs:$val), DataRegs:$ptr),
+            (Inst (MOV_A32_rd DataRegs:$ptr), 0, DataRegs:$val)>;
+  def : Pat<(StoreOp (i32 DataRegs:$val), (add DataRegs:$ptr, simm10_imm:$off)),
+            (Inst (MOV_A32_rd DataRegs:$ptr), simm10_imm:$off, DataRegs:$val)>;
+}
+
+defm : TriCoreLoadPats<load, LD32_w>;
+defm : TriCoreLoadPats<sextloadi8, LD32_b>;
+defm : TriCoreLoadPats<zextloadi8, LD32_bu>;
+defm : TriCoreLoadPats<extloadi8, LD32_bu>;
+defm : TriCoreLoadPats<sextloadi16, LD32_h>;
+defm : TriCoreLoadPats<zextloadi16, LD32_hu>;
+defm : TriCoreLoadPats<extloadi16, LD32_hu>;
+
+defm : TriCoreStorePats<store, ST32_w>;
+defm : TriCoreStorePats<truncstorei8, ST32_b>;
+defm : TriCoreStorePats<truncstorei16, ST32_h>;
+
+def DSYNC : InstTC32<(outs), (ins), "dsync", [(atomic_fence timm, timm)]> {
   let Inst{7-0}  = 0x0D;
   let Inst{31-8} = 0x000012;
   let hasSideEffects = 1;
@@ -470,8 +567,8 @@ class InstTC_BRR<bits<8> op1, bit op2, string mnemonic>
 def JEQ32_rr  : InstTC_BRR<0x5F, 0, "jeq">;
 def JNE32_rr  : InstTC_BRR<0x5F, 1, "jne">;
 def JLT32_rr  : InstTC_BRR<0x3F, 0, "jlt">;
-def JGE32_rr  : InstTC_BRR<0x3F, 1, "jge">;
-def JLTU32_rr : InstTC_BRR<0x7F, 0, "jlt.u">;
+def JLTU32_rr : InstTC_BRR<0x3F, 1, "jlt.u">;
+def JGE32_rr  : InstTC_BRR<0x7F, 0, "jge">;
 def JGEU32_rr : InstTC_BRR<0x7F, 1, "jge.u">;
 
 def CALL32 : InstTC32<(outs), (ins calltarget24:$disp), "call $disp", []> {
@@ -482,5 +579,33 @@ def CALL32 : InstTC32<(outs), (ins calltarget24:$disp), "call $disp", []> {
   let isCall = 1;
 }
 
+def CALLI32_a : InstTC32<(outs), (ins AddrRegs:$rs1), "calli $rs1", []> {
+  bits<4> rs1;
+  let Inst{7-0}   = 0x2D;
+  let Inst{11-8}  = rs1;
+  let Inst{31-12} = 0x00000;
+  let isCall = 1;
+}
+
+let isPseudo = 1, isCall = 1 in
+def CALLI32_d : InstTC32<(outs), (ins DataRegs:$rs1),
+                         "# CALLI32_d $rs1",
+                         [(TriCoreCallInd (i32 DataRegs:$rs1))]> {
+  let Inst{31-0} = 0;
+}
+
+def JI16_a : InstTC16<(outs), (ins AddrRegs:$rs1), "ji $rs1", []> {
+  bits<4> rs1;
+  let Inst{7-0}   = 0xDC;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = 0x0;
+  let isBranch = 1;
+  let isIndirectBranch = 1;
+  let isTerminator = 1;
+  let isBarrier = 1;
+}
+
 def : Pat<(TriCoreCall tglobaladdr:$disp), (CALL32 tglobaladdr:$disp)>;
 def : Pat<(TriCoreCall texternalsym:$disp), (CALL32 texternalsym:$disp)>;
+def : Pat<(brind (i32 DataRegs:$ptr)),
+          (JI16_a (MOV_A32_rd DataRegs:$ptr))>;

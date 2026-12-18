@@ -84,13 +84,23 @@ void TriCoreInstrInfo::storeRegToStackSlot(
       MachineMemOperand::MOStore, MFI.getObjectSize(FrameIndex),
       MFI.getObjectAlign(FrameIndex));
 
-  assert(TriCore::DataRegsRegClass.hasSubClassEq(RC) &&
-         "Only DataRegs stack spills supported in Phase 1b");
-  BuildMI(MBB, I, DL, get(TriCore::ST32_w))
-      .addFrameIndex(FrameIndex)
-      .addImm(0)
-      .addReg(SrcReg, getKillRegState(IsKill))
-      .addMemOperand(MMO);
+  if (TriCore::DataRegsRegClass.hasSubClassEq(RC)) {
+    BuildMI(MBB, I, DL, get(TriCore::ST32_w))
+        .addFrameIndex(FrameIndex)
+        .addImm(0)
+        .addReg(SrcReg, getKillRegState(IsKill))
+        .addMemOperand(MMO);
+    return;
+  }
+  if (TriCore::AddrRegsRegClass.hasSubClassEq(RC)) {
+    BuildMI(MBB, I, DL, get(TriCore::ST32_a))
+        .addFrameIndex(FrameIndex)
+        .addImm(0)
+        .addReg(SrcReg, getKillRegState(IsKill))
+        .addMemOperand(MMO);
+    return;
+  }
+  llvm_unreachable("Unsupported register class in storeRegToStackSlot");
 }
 
 void TriCoreInstrInfo::loadRegFromStackSlot(
@@ -106,12 +116,21 @@ void TriCoreInstrInfo::loadRegFromStackSlot(
       MachineMemOperand::MOLoad, MFI.getObjectSize(FrameIndex),
       MFI.getObjectAlign(FrameIndex));
 
-  assert(TriCore::DataRegsRegClass.hasSubClassEq(RC) &&
-         "Only DataRegs stack reloads supported in Phase 1b");
-  BuildMI(MBB, I, DL, get(TriCore::LD32_w), DestReg)
-      .addFrameIndex(FrameIndex)
-      .addImm(0)
-      .addMemOperand(MMO);
+  if (TriCore::DataRegsRegClass.hasSubClassEq(RC)) {
+    BuildMI(MBB, I, DL, get(TriCore::LD32_w), DestReg)
+        .addFrameIndex(FrameIndex)
+        .addImm(0)
+        .addMemOperand(MMO);
+    return;
+  }
+  if (TriCore::AddrRegsRegClass.hasSubClassEq(RC)) {
+    BuildMI(MBB, I, DL, get(TriCore::LD32_a), DestReg)
+        .addFrameIndex(FrameIndex)
+        .addImm(0)
+        .addMemOperand(MMO);
+    return;
+  }
+  llvm_unreachable("Unsupported register class in loadRegFromStackSlot");
 }
 
 bool TriCoreInstrInfo::analyzeBranch(MachineBasicBlock &MBB,
@@ -204,4 +223,25 @@ unsigned TriCoreInstrInfo::removeBranch(MachineBasicBlock &MBB,
   if (BytesRemoved)
     *BytesRemoved = Bytes;
   return Removed;
+}
+
+bool TriCoreInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+  if (MI.getOpcode() != TriCore::CALLI32_d)
+    return false;
+
+  MachineBasicBlock &MBB = *MI.getParent();
+  DebugLoc DL = MI.getDebugLoc();
+  Register TargetReg = MI.getOperand(0).getReg();
+  bool KillTarget = MI.getOperand(0).isKill();
+
+  BuildMI(MBB, MI, DL, get(TriCore::MOV_A32_rd), TriCore::A3)
+      .addReg(TargetReg, getKillRegState(KillTarget));
+
+  MachineInstrBuilder CallMIB =
+      BuildMI(MBB, MI, DL, get(TriCore::CALLI32_a)).addReg(TriCore::A3);
+  for (unsigned i = 1, e = MI.getNumOperands(); i != e; ++i)
+    CallMIB.add(MI.getOperand(i));
+
+  MI.eraseFromParent();
+  return true;
 }

@@ -44,6 +44,7 @@ def R28 : RH850Reg<28, "r28">,          DwarfRegNum<[28]>;
 def R29 : RH850Reg<29, "r29">,          DwarfRegNum<[29]>;
 def R30 : RH850Reg<30, "r30", ["ep"]>,  DwarfRegNum<[30]>;
 def R31 : RH850Reg<31, "r31", ["lp"]>,  DwarfRegNum<[31]>;
+def PSW : RH850Reg<0,  "psw">;
 
 // Allocation order prioritizes caller-saved R6..R19, then R1..R2, then
 // callee-saved R20..R29, then reserved/special R30, R31, R3, R4, R5, R0.

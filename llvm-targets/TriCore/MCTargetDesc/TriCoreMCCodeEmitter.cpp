@@ -41,6 +41,14 @@ class TriCoreMCCodeEmitter : public MCCodeEmitter {
                                     SmallVectorImpl<MCFixup> &Fixups,
                                     const MCSubtargetInfo &STI) const;
 
+  unsigned getHi16OpValue(const MCInst &MI, unsigned OpNo,
+                          SmallVectorImpl<MCFixup> &Fixups,
+                          const MCSubtargetInfo &STI) const;
+
+  unsigned getLo16OpValue(const MCInst &MI, unsigned OpNo,
+                          SmallVectorImpl<MCFixup> &Fixups,
+                          const MCSubtargetInfo &STI) const;
+
 public:
   TriCoreMCCodeEmitter(MCContext &Ctx, const MCInstrInfo &MCII)
       : Ctx(Ctx), MCII(MCII) {}
@@ -106,6 +114,30 @@ unsigned TriCoreMCCodeEmitter::getBranch24TargetOpValue(
   Fixups.push_back(MCFixup::create(
       0, MO.getExpr(), static_cast<MCFixupKind>(TriCore::fixup_tricore_pcrel24),
       /*PCRel=*/true));
+  return 0;
+}
+
+unsigned TriCoreMCCodeEmitter::getHi16OpValue(const MCInst &MI, unsigned OpNo,
+                                              SmallVectorImpl<MCFixup> &Fixups,
+                                              const MCSubtargetInfo &STI) const {
+  const MCOperand &MO = MI.getOperand(OpNo);
+  if (MO.isImm())
+    return static_cast<unsigned>(MO.getImm());
+  assert(MO.isExpr() && "Expected expr for TriCore hi16 operand");
+  Fixups.push_back(MCFixup::create(
+      0, MO.getExpr(), static_cast<MCFixupKind>(TriCore::fixup_tricore_hi16)));
+  return 0;
+}
+
+unsigned TriCoreMCCodeEmitter::getLo16OpValue(const MCInst &MI, unsigned OpNo,
+                                              SmallVectorImpl<MCFixup> &Fixups,
+                                              const MCSubtargetInfo &STI) const {
+  const MCOperand &MO = MI.getOperand(OpNo);
+  if (MO.isImm())
+    return static_cast<unsigned>(MO.getImm());
+  assert(MO.isExpr() && "Expected expr for TriCore lo16 operand");
+  Fixups.push_back(MCFixup::create(
+      0, MO.getExpr(), static_cast<MCFixupKind>(TriCore::fixup_tricore_lo16)));
   return 0;
 }
 

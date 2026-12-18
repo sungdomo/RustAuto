@@ -21,7 +21,11 @@ enum NodeType : unsigned {
   FIRST_NUMBER = ISD::BUILTIN_OP_END,
   RET_GLUE,
   CALL,
+  CALL_IND,
   BR_CC,
+  SETCC,
+  HI,
+  LO,
 };
 } // namespace TriCoreISD
 

@@ -6,11 +6,13 @@
 
 #include "RH850RegisterInfo.h"
 #include "MCTargetDesc/RH850MCTargetDesc.h"
+#include "RH850InstrInfo.h"
 #include "RH850Subtarget.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstr.h"
+#include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/TargetFrameLowering.h"
 #include "llvm/Support/ErrorHandling.h"
 
@@ -35,13 +37,16 @@ RH850RegisterInfo::getCallPreservedMask(const MachineFunction &MF,
 
 BitVector RH850RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   BitVector Reserved(getNumRegs());
-  // Zero (r0), SP (r3), GP (r4), TP (r5), EP (r30), LP (r31)
+  // Zero (r0), SP (r3), GP (r4), TP (r5), EP (r30), LP (r31), PSW,
+  // plus R1 reserved as assembler temporary for large frame offsets.
   Reserved.set(RH850::R0);
+  Reserved.set(RH850::R1);
   Reserved.set(RH850::R3);
   Reserved.set(RH850::R4);
   Reserved.set(RH850::R5);
   Reserved.set(RH850::R30);
   Reserved.set(RH850::R31);
+  Reserved.set(RH850::PSW);
   return Reserved;
 }
 
@@ -57,8 +62,21 @@ bool RH850RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
                    static_cast<int64_t>(MFI.getStackSize()) + SPAdj +
                    MI.getOperand(FIOperandNum + 1).getImm();
 
-  MI.getOperand(FIOperandNum).ChangeToRegister(getFrameRegister(MF), false);
-  MI.getOperand(FIOperandNum + 1).ChangeToImmediate(Offset);
+  if (isInt<16>(Offset)) {
+    MI.getOperand(FIOperandNum).ChangeToRegister(getFrameRegister(MF), false);
+    MI.getOperand(FIOperandNum + 1).ChangeToImmediate(Offset);
+    return false;
+  }
+
+  const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
+  MachineBasicBlock &MBB = *MI.getParent();
+  DebugLoc DL = MI.getDebugLoc();
+  BuildMI(MBB, II, DL, TII.get(RH850::MOV48_ri), RH850::R1).addImm(Offset);
+  BuildMI(MBB, II, DL, TII.get(RH850::ADD16_rr), RH850::R1)
+      .addReg(RH850::R1)
+      .addReg(getFrameRegister(MF));
+  MI.getOperand(FIOperandNum).ChangeToRegister(RH850::R1, false);
+  MI.getOperand(FIOperandNum + 1).ChangeToImmediate(0);
   return false;
 }
 

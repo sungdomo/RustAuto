@@ -331,8 +331,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_rustc_compiled_tricore_on_qemu() {
+    fn run_stage1_rustc_tricore_on_qemu(src: &str, tag: &str) -> Option<(Vec<u8>, QemuTraceResult)> {
         let rustc_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -344,26 +343,14 @@ mod tests {
             .join("bin")
             .join("rustc");
         if !rustc_path.exists() {
-            eprintln!(
-                "Skipping test_rustc_compiled_tricore_on_qemu: {} not built yet",
-                rustc_path.display()
-            );
-            return;
+            eprintln!("Skipping QEMU test {tag}: {} not built yet", rustc_path.display());
+            return None;
         }
 
         let pid = std::process::id();
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let rs_path = std::env::temp_dir().join(format!("rustauto-rustc-{pid}-{seq}.rs"));
-        let obj_path = std::env::temp_dir().join(format!("rustauto-rustc-{pid}-{seq}.o"));
-        let src = "#![allow(internal_features)]\n\
-                   #![feature(no_core, lang_items)]\n\
-                   #![no_core]\n\
-                   #![crate_type = \"lib\"]\n\
-                   #[lang = \"pointee_sized\"] pub trait PointeeSized {}\n\
-                   #[lang = \"meta_sized\"] pub trait MetaSized: PointeeSized {}\n\
-                   #[lang = \"sized\"] pub trait Sized: MetaSized {}\n\
-                   #[no_mangle]\n\
-                   pub extern \"C\" fn ret_five() -> i32 { 5 }\n";
+        let rs_path = std::env::temp_dir().join(format!("rustauto-{tag}-{pid}-{seq}.rs"));
+        let obj_path = std::env::temp_dir().join(format!("rustauto-{tag}-{pid}-{seq}.o"));
         fs::write(&rs_path, src).expect("failed to write temp Rust source");
 
         let status = Command::new(&rustc_path)
@@ -371,6 +358,8 @@ mod tests {
             .arg("tricore-tc162-unknown-none-eabi")
             .arg("--emit=obj")
             .arg("-O")
+            .arg("-C")
+            .arg("overflow-checks=no")
             .arg(&rs_path)
             .arg("-o")
             .arg(&obj_path)
@@ -389,8 +378,8 @@ mod tests {
         let mut text = extract_text_section_from_rel_elf32(&obj_bytes)
             .expect("failed to extract .text from stage1 rustc ELF32 object");
         assert!(
-            text.starts_with(&[0x82, 0x52]) && text.ends_with(&[0x00, 0x90]),
-            "unexpected TriCore machine bytes from stage1 rustc: {text:02x?}"
+            text.len() >= 4 && text.ends_with(&[0x00, 0x90]),
+            "expected TriCore machine code ending in `ret` (00 90), got: {text:02x?}"
         );
         let len = text.len();
         text[len - 2] = 0x3c;
@@ -410,10 +399,77 @@ mod tests {
             "expected QEMU trace to visit entry 0x80000000; log:\n{}",
             res.raw_log
         );
+        Some((text, res))
+    }
+
+    #[test]
+    fn test_rustc_compiled_tricore_on_qemu() {
+        let src = "#![allow(internal_features)]\n\
+                   #![feature(no_core, lang_items)]\n\
+                   #![no_core]\n\
+                   #![crate_type = \"lib\"]\n\
+                   #[lang = \"pointee_sized\"] pub trait PointeeSized {}\n\
+                   #[lang = \"meta_sized\"] pub trait MetaSized: PointeeSized {}\n\
+                   #[lang = \"sized\"] pub trait Sized: MetaSized {}\n\
+                   #[no_mangle]\n\
+                   pub extern \"C\" fn ret_five() -> i32 { 5 }\n";
+        let Some((text, res)) = run_stage1_rustc_tricore_on_qemu(src, "rustc-ret5") else {
+            return;
+        };
+        assert!(
+            text.starts_with(&[0x82, 0x52]),
+            "unexpected TriCore machine bytes from stage1 rustc: {text:02x?}"
+        );
         assert_eq!(
             res.d2_value,
             Some(5),
             "expected d2 == 5 from stage1 rustc TriCore object; log:\n{}",
+            res.raw_log
+        );
+    }
+
+    #[test]
+    fn test_rustc_compiled_tricore_select_and_i64_on_qemu() {
+        let src = "#![allow(internal_features)]\n\
+                   #![feature(no_core, lang_items, intrinsics, auto_traits)]\n\
+                   #![no_core]\n\
+                   #![crate_type = \"lib\"]\n\
+                   #[lang = \"pointee_sized\"] pub trait PointeeSized {}\n\
+                   #[lang = \"meta_sized\"] pub trait MetaSized: PointeeSized {}\n\
+                   #[lang = \"sized\"] pub trait Sized: MetaSized {}\n\
+                   #[lang = \"copy\"] pub trait Copy {}\n\
+                   #[lang = \"freeze\"] unsafe auto trait Freeze {}\n\
+                   impl Copy for i32 {}\n\
+                   impl Copy for u32 {}\n\
+                   impl Copy for i64 {}\n\
+                   #[rustc_intrinsic] const fn wrapping_add<T: Copy>(a: T, b: T) -> T;\n\
+                   #[rustc_intrinsic] const unsafe fn unchecked_shr<T: Copy, U: Copy>(a: T, b: U) -> T;\n\
+                   #[no_mangle]\n\
+                   pub extern \"C\" fn select_i64_loop(x: i32) -> i32 {\n\
+                       let mut i: i32 = wrapping_add(x, 1);\n\
+                       let mut acc: i64 = 0;\n\
+                       loop {\n\
+                           match i {\n\
+                               7 => break,\n\
+                               _ => {}\n\
+                           }\n\
+                           let step: i64 = match i {\n\
+                               1 | 3 | 5 => 0x0000_0001_8000_0005_i64,\n\
+                               _ => 0x0000_0002_8000_0003_i64,\n\
+                           };\n\
+                           acc = wrapping_add(acc, step);\n\
+                           i = wrapping_add(i, 1);\n\
+                       }\n\
+                       let hi = unsafe { unchecked_shr(acc, 32) } as i32;\n\
+                       wrapping_add(acc as i32, hi)\n\
+                   }\n";
+        let Some((_text, res)) = run_stage1_rustc_tricore_on_qemu(src, "rustc-sel-i64") else {
+            return;
+        };
+        assert_eq!(
+            res.d2_value,
+            Some(36),
+            "expected d2 == 36 from stage1 rustc TriCore select+i64 loop; log:\n{}",
             res.raw_log
         );
     }

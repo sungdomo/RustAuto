@@ -56,6 +56,23 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
 
   setStackPointerRegisterToSaveRestore(TriCore::A10);
   setBooleanContents(ZeroOrOneBooleanContent);
+  setMaxAtomicSizeInBitsSupported(0);
+
+  for (MVT VT : MVT::integer_valuetypes()) {
+    setLoadExtAction(ISD::EXTLOAD, VT, MVT::i1, Promote);
+    setLoadExtAction(ISD::SEXTLOAD, VT, MVT::i1, Promote);
+    setLoadExtAction(ISD::ZEXTLOAD, VT, MVT::i1, Promote);
+  }
+  setLoadExtAction(ISD::EXTLOAD, MVT::i32, MVT::i8, Legal);
+  setLoadExtAction(ISD::SEXTLOAD, MVT::i32, MVT::i8, Legal);
+  setLoadExtAction(ISD::ZEXTLOAD, MVT::i32, MVT::i8, Legal);
+  setLoadExtAction(ISD::EXTLOAD, MVT::i32, MVT::i16, Legal);
+  setLoadExtAction(ISD::SEXTLOAD, MVT::i32, MVT::i16, Legal);
+  setLoadExtAction(ISD::ZEXTLOAD, MVT::i32, MVT::i16, Legal);
+
+  setTruncStoreAction(MVT::i32, MVT::i8, Legal);
+  setTruncStoreAction(MVT::i32, MVT::i16, Legal);
+  setTruncStoreAction(MVT::i32, MVT::i1, Expand);
 
   setOperationAction(ISD::Constant, MVT::i32, Legal);
   setOperationAction(ISD::ADD, MVT::i32, Legal);
@@ -70,16 +87,51 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::LOAD, MVT::i32, Legal);
   setOperationAction(ISD::STORE, MVT::i32, Legal);
   setOperationAction(ISD::BR, MVT::Other, Legal);
+  setOperationAction(ISD::BRIND, MVT::Other, Legal);
+  setOperationAction(ISD::BR_JT, MVT::Other, Expand);
+  setOperationAction(ISD::TRAP, MVT::Other, Legal);
+  setOperationAction(ISD::DEBUGTRAP, MVT::Other, Expand);
+  setOperationAction(ISD::UBSANTRAP, MVT::Other, Expand);
+  setOperationAction(ISD::ATOMIC_FENCE, MVT::Other, Legal);
+
+  setOperationAction(ISD::GlobalAddress, MVT::i32, Custom);
+  setOperationAction(ISD::ConstantPool, MVT::i32, Custom);
+  setOperationAction(ISD::ExternalSymbol, MVT::i32, Custom);
+  setOperationAction(ISD::BlockAddress, MVT::i32, Custom);
+  setOperationAction(ISD::JumpTable, MVT::i32, Custom);
 
   setOperationAction(ISD::BR_CC, MVT::i32, Custom);
   setOperationAction(ISD::SETCC, MVT::i32, Custom);
   setOperationAction(ISD::BRCOND, MVT::Other, Expand);
-  setOperationAction(ISD::SELECT, MVT::i32, Expand);
+  setOperationAction(ISD::SELECT, MVT::i32, Legal);
   setOperationAction(ISD::SELECT_CC, MVT::i32, Expand);
-  setOperationAction(ISD::SMAX, MVT::i32, Expand);
-  setOperationAction(ISD::SMIN, MVT::i32, Expand);
-  setOperationAction(ISD::UMAX, MVT::i32, Expand);
-  setOperationAction(ISD::UMIN, MVT::i32, Expand);
+
+  setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i1, Expand);
+  setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i8, Expand);
+  setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i16, Expand);
+
+  setOperationAction(ISD::SDIV, MVT::i32, LibCall);
+  setOperationAction(ISD::UDIV, MVT::i32, LibCall);
+  setOperationAction(ISD::SREM, MVT::i32, LibCall);
+  setOperationAction(ISD::UREM, MVT::i32, LibCall);
+  setOperationAction(ISD::SDIVREM, MVT::i32, Expand);
+  setOperationAction(ISD::UDIVREM, MVT::i32, Expand);
+
+  for (unsigned Opc :
+       {ISD::SMAX,      ISD::SMIN,        ISD::UMAX,       ISD::UMIN,
+        ISD::MULHS,     ISD::MULHU,       ISD::SMUL_LOHI,  ISD::UMUL_LOHI,
+        ISD::ADDC,      ISD::ADDE,        ISD::SUBC,       ISD::SUBE,
+        ISD::UADDO,     ISD::SADDO,       ISD::USUBO,      ISD::SSUBO,
+        ISD::UADDO_CARRY, ISD::USUBO_CARRY, ISD::SHL_PARTS, ISD::SRL_PARTS,
+        ISD::SRA_PARTS, ISD::BSWAP,       ISD::BITREVERSE, ISD::CTLZ,
+        ISD::CTLZ_ZERO_UNDEF, ISD::CTTZ,  ISD::CTTZ_ZERO_UNDEF, ISD::CTPOP,
+        ISD::ROTL,      ISD::ROTR,        ISD::FSHL,       ISD::FSHR,
+        ISD::ABS,       ISD::SMULO,       ISD::UMULO})
+    setOperationAction(Opc, MVT::i32, Expand);
+
+  setOperationAction(ISD::DYNAMIC_STACKALLOC, MVT::i32, Expand);
+  setOperationAction(ISD::STACKSAVE, MVT::Other, Expand);
+  setOperationAction(ISD::STACKRESTORE, MVT::Other, Expand);
 }
 
 const char *TriCoreTargetLowering::getTargetNodeName(unsigned Opcode) const {
@@ -90,8 +142,16 @@ const char *TriCoreTargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "TriCoreISD::RET_GLUE";
   case TriCoreISD::CALL:
     return "TriCoreISD::CALL";
+  case TriCoreISD::CALL_IND:
+    return "TriCoreISD::CALL_IND";
   case TriCoreISD::BR_CC:
     return "TriCoreISD::BR_CC";
+  case TriCoreISD::SETCC:
+    return "TriCoreISD::SETCC";
+  case TriCoreISD::HI:
+    return "TriCoreISD::HI";
+  case TriCoreISD::LO:
+    return "TriCoreISD::LO";
   }
   return nullptr;
 }
@@ -103,9 +163,73 @@ SDValue TriCoreTargetLowering::LowerOperation(SDValue Op,
     return LowerBR_CC(Op, DAG);
   case ISD::SETCC:
     return LowerSETCC(Op, DAG);
+  case ISD::GlobalAddress:
+    return LowerGlobalAddress(Op, DAG);
+  case ISD::ConstantPool:
+    return LowerConstantPool(Op, DAG);
+  case ISD::ExternalSymbol:
+    return LowerExternalSymbol(Op, DAG);
+  case ISD::BlockAddress:
+    return LowerBlockAddress(Op, DAG);
+  case ISD::JumpTable:
+    return LowerJumpTable(Op, DAG);
   default:
     llvm_unreachable("Unhandled custom lowering operation in TriCore");
   }
+}
+
+static SDValue makeTriCoreHiLoAddress(SDValue TargetSym, const SDLoc &dl,
+                                      SelectionDAG &DAG) {
+  SDValue Hi = DAG.getNode(TriCoreISD::HI, dl, MVT::i32, TargetSym);
+  SDValue Lo = DAG.getNode(TriCoreISD::LO, dl, MVT::i32, TargetSym);
+  return DAG.getNode(ISD::ADD, dl, MVT::i32, Hi, Lo);
+}
+
+SDValue TriCoreTargetLowering::LowerGlobalAddress(SDValue Op,
+                                                  SelectionDAG &DAG) const {
+  auto *N = cast<GlobalAddressSDNode>(Op);
+  SDLoc dl(Op);
+  SDValue TargetSym =
+      DAG.getTargetGlobalAddress(N->getGlobal(), dl, MVT::i32, N->getOffset());
+  return makeTriCoreHiLoAddress(TargetSym, dl, DAG);
+}
+
+SDValue TriCoreTargetLowering::LowerConstantPool(SDValue Op,
+                                                 SelectionDAG &DAG) const {
+  auto *CP = cast<ConstantPoolSDNode>(Op);
+  SDLoc dl(Op);
+  SDValue TargetSym =
+      CP->isMachineConstantPoolEntry()
+          ? DAG.getTargetConstantPool(CP->getMachineCPVal(), MVT::i32,
+                                      CP->getAlign(), CP->getOffset())
+          : DAG.getTargetConstantPool(CP->getConstVal(), MVT::i32,
+                                      CP->getAlign(), CP->getOffset());
+  return makeTriCoreHiLoAddress(TargetSym, dl, DAG);
+}
+
+SDValue TriCoreTargetLowering::LowerExternalSymbol(SDValue Op,
+                                                   SelectionDAG &DAG) const {
+  auto *N = cast<ExternalSymbolSDNode>(Op);
+  SDLoc dl(Op);
+  SDValue TargetSym = DAG.getTargetExternalSymbol(N->getSymbol(), MVT::i32);
+  return makeTriCoreHiLoAddress(TargetSym, dl, DAG);
+}
+
+SDValue TriCoreTargetLowering::LowerBlockAddress(SDValue Op,
+                                                 SelectionDAG &DAG) const {
+  auto *N = cast<BlockAddressSDNode>(Op);
+  SDLoc dl(Op);
+  SDValue TargetSym = DAG.getTargetBlockAddress(N->getBlockAddress(), MVT::i32,
+                                                N->getOffset());
+  return makeTriCoreHiLoAddress(TargetSym, dl, DAG);
+}
+
+SDValue TriCoreTargetLowering::LowerJumpTable(SDValue Op,
+                                              SelectionDAG &DAG) const {
+  auto *N = cast<JumpTableSDNode>(Op);
+  SDLoc dl(Op);
+  SDValue TargetSym = DAG.getTargetJumpTable(N->getIndex(), MVT::i32);
+  return makeTriCoreHiLoAddress(TargetSym, dl, DAG);
 }
 
 SDValue TriCoreTargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
@@ -148,35 +272,48 @@ SDValue TriCoreTargetLowering::LowerSETCC(SDValue Op, SelectionDAG &DAG) const {
   SDLoc dl(Op);
   MVT VT = Op.getSimpleValueType();
 
+  bool Invert = false;
   switch (CC) {
   case ISD::SETEQ:
   case ISD::SETNE:
   case ISD::SETLT:
   case ISD::SETULT:
-    return Op;
+    break;
   case ISD::SETGT:
-    return DAG.getSetCC(dl, VT, RHS, LHS, ISD::SETLT);
+    std::swap(LHS, RHS);
+    CC = ISD::SETLT;
+    break;
   case ISD::SETUGT:
-    return DAG.getSetCC(dl, VT, RHS, LHS, ISD::SETULT);
-  case ISD::SETGE: {
-    SDValue Lt = DAG.getSetCC(dl, VT, LHS, RHS, ISD::SETLT);
-    return DAG.getNode(ISD::XOR, dl, VT, Lt, DAG.getConstant(1, dl, VT));
-  }
-  case ISD::SETUGE: {
-    SDValue Ult = DAG.getSetCC(dl, VT, LHS, RHS, ISD::SETULT);
-    return DAG.getNode(ISD::XOR, dl, VT, Ult, DAG.getConstant(1, dl, VT));
-  }
-  case ISD::SETLE: {
-    SDValue Gt = DAG.getSetCC(dl, VT, RHS, LHS, ISD::SETLT);
-    return DAG.getNode(ISD::XOR, dl, VT, Gt, DAG.getConstant(1, dl, VT));
-  }
-  case ISD::SETULE: {
-    SDValue Ugt = DAG.getSetCC(dl, VT, RHS, LHS, ISD::SETULT);
-    return DAG.getNode(ISD::XOR, dl, VT, Ugt, DAG.getConstant(1, dl, VT));
-  }
+    std::swap(LHS, RHS);
+    CC = ISD::SETULT;
+    break;
+  case ISD::SETGE:
+    CC = ISD::SETLT;
+    Invert = true;
+    break;
+  case ISD::SETUGE:
+    CC = ISD::SETULT;
+    Invert = true;
+    break;
+  case ISD::SETLE:
+    std::swap(LHS, RHS);
+    CC = ISD::SETLT;
+    Invert = true;
+    break;
+  case ISD::SETULE:
+    std::swap(LHS, RHS);
+    CC = ISD::SETULT;
+    Invert = true;
+    break;
   default:
     llvm_unreachable("Unsupported SETCC condition code in TriCore");
   }
+
+  SDValue Res = DAG.getNode(TriCoreISD::SETCC, dl, VT,
+                            DAG.getConstant(CC, dl, MVT::i32), LHS, RHS);
+  if (Invert)
+    Res = DAG.getNode(ISD::XOR, dl, VT, Res, DAG.getConstant(1, dl, VT));
+  return Res;
 }
 
 SDValue TriCoreTargetLowering::LowerFormalArguments(
@@ -203,7 +340,8 @@ SDValue TriCoreTargetLowering::LowerFormalArguments(
       SDValue ArgIn = DAG.getCopyFromReg(Chain, dl, VReg, RegVT);
       InVals.push_back(ArgIn);
     } else {
-      int FI = MFI.CreateFixedObject(4, VA.getLocMemOffset(), true);
+      int FI = MFI.CreateFixedObject(VA.getLocVT().getStoreSize(),
+                                     VA.getLocMemOffset(), true);
       SDValue FIN = DAG.getFrameIndex(FI, MVT::i32);
       InVals.push_back(
           DAG.getLoad(VA.getValVT(), dl, Chain, FIN,
@@ -243,6 +381,21 @@ SDValue TriCoreTargetLowering::LowerCall(
   for (unsigned i = 0, e = ArgLocs.size(); i != e; ++i) {
     const CCValAssign &VA = ArgLocs[i];
     SDValue Arg = OutVals[i];
+    switch (VA.getLocInfo()) {
+    case CCValAssign::Full:
+      break;
+    case CCValAssign::SExt:
+      Arg = DAG.getNode(ISD::SIGN_EXTEND, dl, VA.getLocVT(), Arg);
+      break;
+    case CCValAssign::ZExt:
+      Arg = DAG.getNode(ISD::ZERO_EXTEND, dl, VA.getLocVT(), Arg);
+      break;
+    case CCValAssign::AExt:
+      Arg = DAG.getNode(ISD::ANY_EXTEND, dl, VA.getLocVT(), Arg);
+      break;
+    default:
+      llvm_unreachable("Unknown CCValAssign LocInfo");
+    }
     if (VA.isRegLoc()) {
       RegsToPass.emplace_back(VA.getLocReg(), Arg);
     } else {
@@ -265,10 +418,14 @@ SDValue TriCoreTargetLowering::LowerCall(
     Glue = Chain.getValue(1);
   }
 
-  if (auto *G = dyn_cast<GlobalAddressSDNode>(Callee))
+  bool IsDirectCall = false;
+  if (auto *G = dyn_cast<GlobalAddressSDNode>(Callee)) {
     Callee = DAG.getTargetGlobalAddress(G->getGlobal(), dl, MVT::i32);
-  else if (auto *E = dyn_cast<ExternalSymbolSDNode>(Callee))
+    IsDirectCall = true;
+  } else if (auto *E = dyn_cast<ExternalSymbolSDNode>(Callee)) {
     Callee = DAG.getTargetExternalSymbol(E->getSymbol(), MVT::i32);
+    IsDirectCall = true;
+  }
 
   SmallVector<SDValue, 8> Ops;
   Ops.push_back(Chain);
@@ -283,7 +440,8 @@ SDValue TriCoreTargetLowering::LowerCall(
     Ops.push_back(Glue);
 
   SDVTList NodeTys = DAG.getVTList(MVT::Other, MVT::Glue);
-  Chain = DAG.getNode(TriCoreISD::CALL, dl, NodeTys, Ops);
+  Chain = DAG.getNode(IsDirectCall ? TriCoreISD::CALL : TriCoreISD::CALL_IND,
+                      dl, NodeTys, Ops);
   Glue = Chain.getValue(1);
 
   Chain = DAG.getCALLSEQ_END(Chain, NumBytes, 0, Glue, dl);
