@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 UPSTREAM_DIR="${ROOT_DIR}/upstream"
 
 LLVM_TAG="${LLVM_TAG:-llvmorg-22.1.8}"
-RUST_TAG="${RUST_TAG:-1.100.0}"
+RUST_TAG="${RUST_TAG:-1.100.1}"
 
 CONFIRM=0
 if [[ "${1:-}" == "--confirm" ]]; then

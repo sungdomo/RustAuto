@@ -12,7 +12,7 @@
 ---
 
 ## Phase 1 — Upstream LLVM 22 & `rustc` Bring-Up + Minimal `no_std` (Months 1–4)
-- [x] Clone pinned `llvm-project` (LLVM 22.1.8) and `rust` (1.100.0) via `scripts/sync-upstream.sh --confirm`.
+- [x] Clone pinned `llvm-project` (LLVM 22.1.8) and `rust` (1.100.1) via `scripts/sync-upstream.sh --confirm`.
 - [x] Complete core TriCore ISA bit encodings in `TriCoreInstrInfo.td` verified on `qemu-system-tricore` (`tc37x`).
 - [x] Implement `TriCoreTargetMachine`, `TriCoreISelLowering`, `TriCoreFrameLowering` (hardware CSA upper-context awareness + stack frames), and `TriCoreAsmPrinter` / direct MC ELF emission.
 - [x] Compile `#![no_std]` + `#![no_main]` Rust crates (arithmetic, control flow, MMIO `volatile`, structs, static `.data`/`.bss` globals) and run automated CI tests on `qemu-system-tricore` (`tc37x`).

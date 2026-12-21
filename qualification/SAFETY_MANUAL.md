@@ -4,7 +4,7 @@ This Safety Manual defines the verified toolchain configuration, mandatory compi
 
 ## 1. Qualified Toolchain Baseline
 
-- **Frontend / Compiler Driver**: `rustc` pinned to upstream tag `1.100.0` (staged with `patches/rust-1.100-rustauto.patch`).
+- **Frontend / Compiler Driver**: `rustc` pinned to upstream tag `1.100.1` (staged with `patches/rust-1.100-rustauto.patch`).
 - **Backend / Code Generator**: LLVM `llvmorg-22.1.8` with out-of-tree `TriCore` and `RH850` backends (`llvm-targets/TriCore`, `llvm-targets/RH850`).
 - **Linker**: Upstream LLD (`LLD 22.1.8`, installed as `rust-lld`) with TriCore (`EM_TRICORE = 44`) and RH850 (`EM_V800 = 36`, `EF_RH850_ABI`) support (`patches/llvm-22-rustauto.patch`).
 - **Supported Targets**:
@@ -12,7 +12,7 @@ This Safety Manual defines the verified toolchain configuration, mandatory compi
   - `tricore-tc18-unknown-none-eabi` (Infineon AURIX TC4xx, `-mcpu=tc49x`, `+tc18,+fpu`)
   - `rh850-g3m-unknown-none-eabi` (Renesas RH850/F1x, `-mcpu=rh850g3m`, `+g3m,+fpu`)
   - `rh850-g4mh-unknown-none-eabi` (Renesas RH850/U2x / E2x, `-mcpu=rh850g4mh`, `+g4mh,+fpu,+simd,+hv`)
-- **Sysroot Crates**: `core`, `compiler_builtins`, and `alloc` built from pinned upstream Rust `1.100.0` sources.
+- **Sysroot Crates**: `core`, `compiler_builtins`, and `alloc` built from pinned upstream Rust `1.100.1` sources.
 
 ## 2. Mandatory Safety Build Configuration
 

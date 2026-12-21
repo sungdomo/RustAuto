@@ -5,7 +5,7 @@
 - **Infineon AURIX TriCore**: TC1.6.2 (TC2xx / TC3xx) and TC1.8 (TC4xx)
 - **Renesas RH850**: G3M / G3KH (F1x / U2A) and G4MH (U2x)
 
-It pairs `rustc` (`1.100.0`) with out-of-tree LLVM 22 (`llvmorg-22.1.8`) target backends—including MC direct ELF/DWARF emission, assemblers, and disassemblers—for `no_std` safety-critical firmware, ISO 26262-8 Clause 11 tool qualification preparation, and interoperability with vendor toolchains and debuggers (**Infineon AURIX Development Studio / TASKING** and **Renesas CS+ / e² studio / CC-RH**).
+It pairs `rustc` (`1.100.1`) with out-of-tree LLVM 22 (`llvmorg-22.1.8`) target backends—including MC direct ELF/DWARF emission, assemblers, and disassemblers—for `no_std` safety-critical firmware, ISO 26262-8 Clause 11 tool qualification preparation, and interoperability with vendor toolchains and debuggers (**Infineon AURIX Development Studio / TASKING** and **Renesas CS+ / e² studio / CC-RH**).
 
 ## Supported Targets
 
@@ -25,7 +25,7 @@ RustAuto/
 ├── Cargo.toml                  # Offline host workspace for tooling & verification
 ├── Makefile                    # Environment, TableGen, compiler, and test targets
 ├── targets/                    # Custom rustc target specification JSONs
-├── patches/                    # Upstream patches for LLVM 22.1.8 and rustc 1.100.0
+├── patches/                    # Upstream patches for LLVM 22.1.8 and rustc 1.100.1
 ├── llvm-targets/
 │   ├── TriCore/                # LLVM 22 TriCore backend (ISel, MC, AsmParser, Disassembler)
 │   └── RH850/                  # LLVM 22 RH850 backend (ISel, MC, AsmParser, Disassembler)
@@ -84,7 +84,7 @@ make package-release      # Build reproducible release archive + SHA-256 manifes
 
 ## Building the Full Cross-Compiler
 
-Upstream `llvm-project` (`llvmorg-22.1.8`) and `rust-lang/rust` (`1.100.0`) are not vendored in this repository. To fetch them, apply `patches/`, and wire `llvm-targets/{TriCore,RH850}` (requires ~40+ GiB of free disk space):
+Upstream `llvm-project` (`llvmorg-22.1.8`) and `rust-lang/rust` (`1.100.1`) are not vendored in this repository. To fetch them, apply `patches/`, and wire `llvm-targets/{TriCore,RH850}` (requires ~40+ GiB of free disk space):
 
 ```bash
 ./scripts/sync-upstream.sh           # Dry-run: prints clone, patch, and symlink plan

@@ -1,6 +1,6 @@
 # RustAuto Compiler Architecture
 
-RustAuto pairs an upstream-aligned `rustc` frontend (`1.100.0`) with out-of-tree **LLVM 22** (`llvmorg-22.1.8`) target backends for **Infineon TriCore** (`TC1.6.2` / `TC1.8`) and **Renesas RH850** (`G3M` / `G3KH` / `G4MH`).
+RustAuto pairs an upstream-aligned `rustc` frontend (`1.100.1`) with out-of-tree **LLVM 22** (`llvmorg-22.1.8`) target backends for **Infineon TriCore** (`TC1.6.2` / `TC1.8`) and **Renesas RH850** (`G3M` / `G3KH` / `G4MH`).
 
 ## 1. End-to-End Compilation Pipeline
 
@@ -8,7 +8,7 @@ RustAuto pairs an upstream-aligned `rustc` frontend (`1.100.0`) with out-of-tree
   Rust Source (.rs) + core + compiler-builtins
           │
           ▼
-    rustc Frontend (pinned 1.100.0)
+    rustc Frontend (pinned 1.100.1)
     • Custom target specs:
         targets/tricore-tc162-unknown-none-eabi.json
         targets/tricore-tc18-unknown-none-eabi.json

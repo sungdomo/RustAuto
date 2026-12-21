@@ -82,7 +82,7 @@ build_tarball() {
 Product: RustAuto Compiler Distribution
 Version: ${VERSION}
 LLVM_Baseline: llvmorg-22.1.8
-Rust_Baseline: 1.100.0
+Rust_Baseline: 1.100.1
 Source_Date_Epoch: ${SOURCE_DATE_EPOCH}
 Targets: ${TARGETS[*]}
 EOF
