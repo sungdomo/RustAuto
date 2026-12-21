@@ -25,6 +25,7 @@ enum NodeType : unsigned {
   BR_CC,
   SETCC,
   FCMP,
+  DFCMP,
   HI,
   LO,
 };

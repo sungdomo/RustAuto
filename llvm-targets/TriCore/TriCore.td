@@ -16,6 +16,10 @@ def FeatureTC18  : SubtargetFeature<"tc18", "HasTC18", "true",
                                     "Enable TriCore TC1.8 (AURIX TC4xx) ISA">;
 def FeatureFPU   : SubtargetFeature<"fpu", "HasFPU", "true",
                                     "Enable hardware single-precision FPU">;
+def FeatureDFPU  : SubtargetFeature<"dfpu", "HasDFPU", "true",
+                                    "Enable hardware double-precision FPU (TC1.8)">;
+def FeatureHV    : SubtargetFeature<"hv", "HasHV", "true",
+                                    "Enable real-time virtualization extension (TC1.8)">;
 
 //===----------------------------------------------------------------------===//
 // Register File, Calling Conventions & Instruction Descriptions
@@ -38,7 +42,8 @@ def TriCoreAsmWriter : AsmWriter {
 
 def : ProcessorModel<"tc27x", NoSchedModel, [FeatureTC162, FeatureFPU]>;
 def : ProcessorModel<"tc37x", NoSchedModel, [FeatureTC162, FeatureFPU]>;
-def : ProcessorModel<"tc49x", TC18Model,    [FeatureTC18,  FeatureFPU]>;
+def : ProcessorModel<"tc49x", TC18Model,    [FeatureTC18,  FeatureFPU, FeatureDFPU, FeatureHV]>;
+def : ProcessorModel<"tc4dx", TC18Model,    [FeatureTC18,  FeatureFPU, FeatureDFPU, FeatureHV]>;
 
 def TriCore : Target {
   let InstructionSet = TriCoreInstrInfo;

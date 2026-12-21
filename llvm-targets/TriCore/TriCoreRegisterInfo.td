@@ -68,6 +68,9 @@ def P10 : TriCoreExtReg<10, "p10", [A10, A11]>;
 def P12 : TriCoreExtReg<12, "p12", [A12, A13]>;
 def P14 : TriCoreExtReg<14, "p14", [A14, A15]>;
 
+// Program Status Word (carry/sticky/overflow implicit register)
+def PSW : TriCoreReg<0, "psw">;
+
 // Register Classes
 def DataRegs : RegisterClass<"TriCore", [i32, f32], 32, (add
   D0, D1, D2, D3, D4, D5, D6, D7,
@@ -80,7 +83,7 @@ def AddrRegs : RegisterClass<"TriCore", [i32], 32, (add
   A0, A1, A8, A9, A10, A11
 )>;
 
-def ExtRegs : RegisterClass<"TriCore", [i64, f64], 64, (add
+def ExtRegs : RegisterClass<"TriCore", [f64, untyped], 64, (add
   E0, E2, E4, E6, E8, E10, E12, E14
 )>;
 

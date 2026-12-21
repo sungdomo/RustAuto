@@ -12,7 +12,7 @@ index 92b3f77ce..33bd56478 100644
              if !is_stable
                  && !self.tcx.features().asm_experimental_arch()
 diff --git a/compiler/rustc_codegen_llvm/src/asm.rs b/compiler/rustc_codegen_llvm/src/asm.rs
-index 218887205..189b7b82e 100644
+index 218887205..5a33bb287 100644
 --- a/compiler/rustc_codegen_llvm/src/asm.rs
 +++ b/compiler/rustc_codegen_llvm/src/asm.rs
 @@ -322,6 +322,7 @@ fn codegen_inline_asm(
@@ -23,7 +23,7 @@ index 218887205..189b7b82e 100644
              }
          }
          if !options.contains(InlineAsmOptions::NOMEM) {
-@@ -904,6 +905,11 @@ fn reg_to_llvm(reg: InlineAsmRegOrRegClass, layout: Option<&TyAndLayout<'_>>) ->
+@@ -904,6 +905,12 @@ fn reg_to_llvm(reg: InlineAsmRegOrRegClass, layout: Option<&TyAndLayout<'_>>) ->
              M68k(M68kInlineAsmRegClass::reg_data) => "d",
              CSKY(CSKYInlineAsmRegClass::reg) => "r",
              CSKY(CSKYInlineAsmRegClass::freg) => "f",
@@ -32,10 +32,11 @@ index 218887205..189b7b82e 100644
 +            TriCore(TriCoreInlineAsmRegClass::reg) => "r",
 +            TriCore(TriCoreInlineAsmRegClass::reg_data) => "d",
 +            TriCore(TriCoreInlineAsmRegClass::reg_addr) => "a",
++            TriCore(TriCoreInlineAsmRegClass::reg_pair) => "e",
              SpirV(SpirVInlineAsmRegClass::reg) => bug!("LLVM backend does not support SPIR-V"),
              Err => unreachable!(),
          }
-@@ -1021,6 +1027,8 @@ fn modifier_to_llvm(
+@@ -1021,6 +1028,8 @@ fn modifier_to_llvm(
          SpirV(SpirVInlineAsmRegClass::reg) => bug!("LLVM backend does not support SPIR-V"),
          M68k(_) => None,
          CSKY(_) => None,
@@ -44,7 +45,7 @@ index 218887205..189b7b82e 100644
          Err => unreachable!(),
      }
  }
-@@ -1134,6 +1142,13 @@ fn dummy_output_type<'ll>(cx: &CodegenCx<'ll, '_>, reg: InlineAsmRegClass) -> &'
+@@ -1134,6 +1143,14 @@ fn dummy_output_type<'ll>(cx: &CodegenCx<'ll, '_>, reg: InlineAsmRegClass) -> &'
          M68k(M68kInlineAsmRegClass::reg_data) => cx.type_i32(),
          CSKY(CSKYInlineAsmRegClass::reg) => cx.type_i32(),
          CSKY(CSKYInlineAsmRegClass::freg) => cx.type_f32(),
@@ -55,6 +56,7 @@ index 218887205..189b7b82e 100644
 +            | TriCoreInlineAsmRegClass::reg_data
 +            | TriCoreInlineAsmRegClass::reg_addr,
 +        ) => cx.type_i32(),
++        TriCore(TriCoreInlineAsmRegClass::reg_pair) => cx.type_f64(),
          SpirV(SpirVInlineAsmRegClass::reg) => bug!("LLVM backend does not support SPIR-V"),
          Err => unreachable!(),
      }
@@ -467,10 +469,10 @@ index 000000000..5fe55213c
 +}
 diff --git a/compiler/rustc_target/src/asm/tricore.rs b/compiler/rustc_target/src/asm/tricore.rs
 new file mode 100644
-index 000000000..bdbf8e9b4
+index 000000000..ccaed0e80
 --- /dev/null
 +++ b/compiler/rustc_target/src/asm/tricore.rs
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,103 @@
 +use std::fmt;
 +
 +use rustc_span::Symbol;
@@ -482,6 +484,7 @@ index 000000000..bdbf8e9b4
 +        reg,
 +        reg_data,
 +        reg_addr,
++        reg_pair,
 +    }
 +}
 +
@@ -513,6 +516,7 @@ index 000000000..bdbf8e9b4
 +        match self {
 +            Self::reg | Self::reg_data => types! { _: I8, I16, I32, F32; },
 +            Self::reg_addr => types! { _: I32; },
++            Self::reg_pair => types! { _: F64; },
 +        }
 +    }
 +}
@@ -545,6 +549,14 @@ index 000000000..bdbf8e9b4
 +        a13: reg_addr = ["a13"],
 +        a14: reg_addr = ["a14"],
 +        a15: reg_addr = ["a15"],
++        e0: reg_pair = ["e0"],
++        e2: reg_pair = ["e2"],
++        e4: reg_pair = ["e4"],
++        e6: reg_pair = ["e6"],
++        e8: reg_pair = ["e8"],
++        e10: reg_pair = ["e10"],
++        e12: reg_pair = ["e12"],
++        e14: reg_pair = ["e14"],
 +        #error = ["a0", "a1", "a8", "a9"] =>
 +            "global base address registers cannot be used as an operand for inline asm",
 +        #error = ["a10", "sp"] =>
@@ -875,7 +887,7 @@ index 000000000..833a4bdf0
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_none_eabi.rs b/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_none_eabi.rs
 new file mode 100644
-index 000000000..969a37852
+index 000000000..19b62ba2e
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_none_eabi.rs
 @@ -0,0 +1,32 @@
@@ -901,7 +913,7 @@ index 000000000..969a37852
 +            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
 +            linker: Some("rust-lld".into()),
 +            cpu: "tc49x".into(),
-+            features: "+tc18,+fpu".into(),
++            features: "+tc18,+fpu,+dfpu,+hv".into(),
 +            max_atomic_width: Some(32),
 +            panic_strategy: PanicStrategy::Abort,
 +            relocation_model: RelocModel::Static,
@@ -912,10 +924,10 @@ index 000000000..969a37852
 +    }
 +}
 diff --git a/compiler/rustc_target/src/target_features.rs b/compiler/rustc_target/src/target_features.rs
-index e8970ea57..42a410e98 100644
+index e8970ea57..9848410b8 100644
 --- a/compiler/rustc_target/src/target_features.rs
 +++ b/compiler/rustc_target/src/target_features.rs
-@@ -1057,6 +1057,26 @@ pub fn toggle_allowed(&self) -> Result<(), &'static str> {
+@@ -1057,6 +1057,28 @@ pub fn toggle_allowed(&self) -> Result<(), &'static str> {
      ("miscsr", Unstable(sym::xtensa_target_feature), &[]),
  ];
  
@@ -933,7 +945,9 @@ index e8970ea57..42a410e98 100644
 +
 +const TRICORE_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
 +    // tidy-alphabetical-start
++    ("dfpu", Stability::Stable, &[]),
 +    ("fpu", Stability::Stable, &[]),
++    ("hv", Stability::Stable, &[]),
 +    ("tc162", Stability::Stable, &[]),
 +    ("tc18", Stability::Stable, &[]),
 +    // tidy-alphabetical-end
@@ -942,7 +956,7 @@ index e8970ea57..42a410e98 100644
  /// When rustdoc is running, provide a list of all known features so that all their respective
  /// primitives may be documented.
  ///
-@@ -1080,6 +1100,8 @@ pub fn all_rust_features() -> impl Iterator<Item = (&'static str, Stability)> {
+@@ -1080,6 +1102,8 @@ pub fn all_rust_features() -> impl Iterator<Item = (&'static str, Stability)> {
          .chain(SPARC_FEATURES)
          .chain(M68K_FEATURES)
          .chain(AVR_FEATURES)
@@ -951,7 +965,7 @@ index e8970ea57..42a410e98 100644
          .cloned()
          .map(|(f, s, _)| (f, s))
  }
-@@ -1112,6 +1134,8 @@ macro_rules! check_arch_feats {
+@@ -1112,6 +1136,8 @@ macro_rules! check_arch_feats {
      check_arch_feats!("sparc", SPARC_FEATURES);
      check_arch_feats!("m68k", M68K_FEATURES);
      check_arch_feats!("avr", AVR_FEATURES);
@@ -960,7 +974,7 @@ index e8970ea57..42a410e98 100644
      arches.sort();
      arches.dedup();
      arches
-@@ -1166,6 +1190,8 @@ macro_rules! check_arch_feats {
+@@ -1166,6 +1192,8 @@ macro_rules! check_arch_feats {
      &[(128, "vdspv1")];
  const LOONGARCH_FEATURES_FOR_CORRECT_FIXED_LENGTH_VECTOR_ABI: &'static [(u64, &'static str)] =
      &[(128, "lsx"), (256, "lasx")];
@@ -969,7 +983,7 @@ index e8970ea57..42a410e98 100644
  
  #[derive(Copy, Clone, Debug)]
  pub struct FeatureConstraints {
-@@ -1195,6 +1221,8 @@ pub fn rust_target_features(&self) -> &'static [(&'static str, Stability, Implie
+@@ -1195,6 +1223,8 @@ pub fn rust_target_features(&self) -> &'static [(&'static str, Stability, Implie
              Arch::M68k => M68K_FEATURES,
              Arch::Avr => AVR_FEATURES,
              Arch::Xtensa => XTENSA_FEATURES,
@@ -978,7 +992,7 @@ index e8970ea57..42a410e98 100644
              Arch::AmdGpu | Arch::Msp430 | Arch::SpirV | Arch::Other(_) => &[],
          }
      }
-@@ -1231,7 +1259,8 @@ pub fn features_for_correct_fixed_length_vector_abi(&self) -> &'static [(u64, &'
+@@ -1231,7 +1261,8 @@ pub fn features_for_correct_fixed_length_vector_abi(&self) -> &'static [(u64, &'
              Arch::CSky => CSKY_FEATURES_FOR_CORRECT_FIXED_LENGTH_VECTOR_ABI,
              // FIXME: for some tier3 targets, we are overly cautious and always give warnings
              // when passing args in vector registers.

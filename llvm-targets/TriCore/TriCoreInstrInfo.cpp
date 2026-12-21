@@ -112,7 +112,7 @@ void TriCoreInstrInfo::storeRegToStackSlot(
     return;
   }
   if (TriCore::ExtRegsRegClass.hasSubClassEq(RC)) {
-    BuildMI(MBB, I, DL, get(TriCore::ST_EXT_PSEUDO))
+    BuildMI(MBB, I, DL, get(TriCore::ST32_d))
         .addFrameIndex(FrameIndex)
         .addImm(0)
         .addReg(SrcReg, getKillRegState(IsKill))
@@ -150,7 +150,7 @@ void TriCoreInstrInfo::loadRegFromStackSlot(
     return;
   }
   if (TriCore::ExtRegsRegClass.hasSubClassEq(RC)) {
-    BuildMI(MBB, I, DL, get(TriCore::LD_EXT_PSEUDO), DestReg)
+    BuildMI(MBB, I, DL, get(TriCore::LD32_d), DestReg)
         .addFrameIndex(FrameIndex)
         .addImm(0)
         .addMemOperand(MMO);
@@ -254,50 +254,6 @@ unsigned TriCoreInstrInfo::removeBranch(MachineBasicBlock &MBB,
 bool TriCoreInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
   MachineBasicBlock &MBB = *MI.getParent();
   DebugLoc DL = MI.getDebugLoc();
-
-  if (MI.getOpcode() == TriCore::ST_EXT_PSEUDO) {
-    Register Base = MI.getOperand(0).getReg();
-    int64_t Off = MI.getOperand(1).getImm();
-    Register Src = MI.getOperand(2).getReg();
-    Register Lo = RI.getSubReg(Src, TriCore::subreg_even);
-    Register Hi = RI.getSubReg(Src, TriCore::subreg_odd);
-    if (!isInt<10>(Off + 4)) {
-      BuildMI(MBB, MI, DL, get(TriCore::LEA32), TriCore::A3)
-          .addReg(Base)
-          .addImm(Off);
-      Base = TriCore::A3;
-      Off = 0;
-    }
-    BuildMI(MBB, MI, DL, get(TriCore::ST32_w))
-        .addReg(Base)
-        .addImm(Off)
-        .addReg(Lo);
-    BuildMI(MBB, MI, DL, get(TriCore::ST32_w))
-        .addReg(Base)
-        .addImm(Off + 4)
-        .addReg(Hi);
-    MI.eraseFromParent();
-    return true;
-  }
-
-  if (MI.getOpcode() == TriCore::LD_EXT_PSEUDO) {
-    Register Dest = MI.getOperand(0).getReg();
-    Register Base = MI.getOperand(1).getReg();
-    int64_t Off = MI.getOperand(2).getImm();
-    Register Lo = RI.getSubReg(Dest, TriCore::subreg_even);
-    Register Hi = RI.getSubReg(Dest, TriCore::subreg_odd);
-    if (!isInt<10>(Off + 4)) {
-      BuildMI(MBB, MI, DL, get(TriCore::LEA32), TriCore::A3)
-          .addReg(Base)
-          .addImm(Off);
-      Base = TriCore::A3;
-      Off = 0;
-    }
-    BuildMI(MBB, MI, DL, get(TriCore::LD32_w), Lo).addReg(Base).addImm(Off);
-    BuildMI(MBB, MI, DL, get(TriCore::LD32_w), Hi).addReg(Base).addImm(Off + 4);
-    MI.eraseFromParent();
-    return true;
-  }
 
   if (MI.getOpcode() != TriCore::CALLI32_d)
     return false;

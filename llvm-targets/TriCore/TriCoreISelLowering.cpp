@@ -100,8 +100,11 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
                                              const TriCoreSubtarget &STI)
     : TargetLowering(TM, STI), Subtarget(STI) {
   addRegisterClass(MVT::i32, &TriCore::DataRegsRegClass);
+  addRegisterClass(MVT::Untyped, &TriCore::ExtRegsRegClass);
   if (STI.hasFPU())
     addRegisterClass(MVT::f32, &TriCore::DataRegsRegClass);
+  if (STI.hasDFPU())
+    addRegisterClass(MVT::f64, &TriCore::ExtRegsRegClass);
   computeRegisterProperties(STI.getRegisterInfo());
 
   setStackPointerRegisterToSaveRestore(TriCore::A10);
@@ -163,8 +166,8 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::SELECT_CC, MVT::i32, Expand);
 
   setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i1, Expand);
-  setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i8, Expand);
-  setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i16, Expand);
+  setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i8, Legal);
+  setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i16, Legal);
 
   setOperationAction(ISD::SDIV, MVT::i32, Legal);
   setOperationAction(ISD::UDIV, MVT::i32, Legal);
@@ -175,14 +178,18 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
 
   for (unsigned Opc :
        {ISD::SMAX,      ISD::SMIN,        ISD::UMAX,       ISD::UMIN,
-        ISD::MULHS,     ISD::MULHU,       ISD::SMUL_LOHI,  ISD::UMUL_LOHI,
-        ISD::ADDC,      ISD::ADDE,        ISD::SUBC,       ISD::SUBE,
-        ISD::UADDO,     ISD::SADDO,       ISD::USUBO,      ISD::SSUBO,
+        ISD::ABS,       ISD::SADDSAT,     ISD::UADDSAT,    ISD::SSUBSAT,
+        ISD::USUBSAT,   ISD::MULHS,       ISD::MULHU,      ISD::SMUL_LOHI,
+        ISD::UMUL_LOHI, ISD::ADDC,        ISD::ADDE,       ISD::SUBC,
+        ISD::SUBE,      ISD::BSWAP,       ISD::BITREVERSE, ISD::CTLZ,
+        ISD::CTPOP,     ISD::ROTL,        ISD::ROTR,       ISD::FSHL})
+    setOperationAction(Opc, MVT::i32, Legal);
+
+  for (unsigned Opc :
+       {ISD::UADDO,     ISD::SADDO,       ISD::USUBO,      ISD::SSUBO,
         ISD::UADDO_CARRY, ISD::USUBO_CARRY, ISD::SHL_PARTS, ISD::SRL_PARTS,
-        ISD::SRA_PARTS, ISD::BSWAP,       ISD::BITREVERSE, ISD::CTLZ,
-        ISD::CTLZ_ZERO_UNDEF, ISD::CTTZ,  ISD::CTTZ_ZERO_UNDEF, ISD::CTPOP,
-        ISD::ROTL,      ISD::ROTR,        ISD::FSHL,       ISD::FSHR,
-        ISD::ABS,       ISD::SMULO,       ISD::UMULO,
+        ISD::SRA_PARTS, ISD::CTLZ_ZERO_UNDEF, ISD::CTTZ,   ISD::CTTZ_ZERO_UNDEF,
+        ISD::FSHR,      ISD::SMULO,       ISD::UMULO,
         ISD::FP_TO_SINT_SAT, ISD::FP_TO_UINT_SAT})
     setOperationAction(Opc, MVT::i32, Expand);
 
@@ -231,23 +238,90 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
     setOperationAction(ISD::STRICT_BF16_TO_FP, MVT::f32, LibCall);
 
     setOperationAction(ISD::FMA, MVT::f32, Legal);
+    if (STI.hasTC18()) {
+      setOperationAction(ISD::FNEG, MVT::f32, Legal);
+      setOperationAction(ISD::FABS, MVT::f32, Legal);
+      setOperationAction(ISD::FMINNUM, MVT::f32, Legal);
+      setOperationAction(ISD::FMAXNUM, MVT::f32, Legal);
+    }
 
     for (unsigned Opc :
-         {ISD::FNEG,          ISD::FABS,         ISD::FCOPYSIGN,
+         {ISD::FCOPYSIGN,
           ISD::FREM,          ISD::FSQRT,        ISD::FSIN,
           ISD::FCOS,          ISD::FSINCOS,      ISD::FPOW,
           ISD::FPOWI,         ISD::FLOG,         ISD::FLOG2,
           ISD::FLOG10,        ISD::FEXP,         ISD::FEXP2,
           ISD::FFLOOR,        ISD::FCEIL,        ISD::FTRUNC,
           ISD::FRINT,         ISD::FNEARBYINT,   ISD::FROUND,
-          ISD::FROUNDEVEN,    ISD::FMINNUM,
-          ISD::FMAXNUM,       ISD::FMINIMUM,     ISD::FMAXIMUM,
+          ISD::FROUNDEVEN,    ISD::FMINIMUM,     ISD::FMAXIMUM,
           ISD::FP_TO_SINT_SAT, ISD::FP_TO_UINT_SAT, ISD::IS_FPCLASS,
           ISD::LRINT,         ISD::LLRINT,       ISD::LROUND,
           ISD::LLROUND,       ISD::FCANONICALIZE, ISD::FLDEXP,
           ISD::FFREXP})
       setOperationAction(Opc, MVT::f32, Expand);
+
+    if (!STI.hasTC18()) {
+      setOperationAction(ISD::FNEG, MVT::f32, Expand);
+      setOperationAction(ISD::FABS, MVT::f32, Expand);
+      setOperationAction(ISD::FMINNUM, MVT::f32, Expand);
+      setOperationAction(ISD::FMAXNUM, MVT::f32, Expand);
+    }
   }
+
+  if (STI.hasDFPU()) {
+    setOperationAction(ISD::ConstantFP, MVT::f64, Legal);
+    setOperationAction(ISD::FADD, MVT::f64, Legal);
+    setOperationAction(ISD::FSUB, MVT::f64, Legal);
+    setOperationAction(ISD::FMUL, MVT::f64, Legal);
+    setOperationAction(ISD::FDIV, MVT::f64, Legal);
+    setOperationAction(ISD::FMA, MVT::f64, Legal);
+    setOperationAction(ISD::FABS, MVT::f64, Legal);
+    setOperationAction(ISD::FNEG, MVT::f64, Legal);
+    setOperationAction(ISD::FMINNUM, MVT::f64, Legal);
+    setOperationAction(ISD::FMAXNUM, MVT::f64, Legal);
+    setOperationAction(ISD::LOAD, MVT::f64, Legal);
+    setOperationAction(ISD::STORE, MVT::f64, Legal);
+    setOperationAction(ISD::SELECT, MVT::f64, Legal);
+    setOperationAction(ISD::FP_TO_SINT, MVT::f64, Legal);
+    setOperationAction(ISD::FP_TO_UINT, MVT::f64, Legal);
+    setOperationAction(ISD::FP_ROUND, MVT::f32, Legal);
+    setOperationAction(ISD::FP_EXTEND, MVT::f64, Legal);
+    setOperationAction(ISD::SETCC, MVT::f64, Custom);
+    setOperationAction(ISD::BR_CC, MVT::f64, Custom);
+    setOperationAction(ISD::SELECT_CC, MVT::f64, Expand);
+    setOperationAction(ISD::BITCAST, MVT::f64, Expand);
+
+    for (unsigned Opc :
+         {ISD::FCOPYSIGN,
+          ISD::FREM,          ISD::FSQRT,        ISD::FSIN,
+          ISD::FCOS,          ISD::FSINCOS,      ISD::FPOW,
+          ISD::FPOWI,         ISD::FLOG,         ISD::FLOG2,
+          ISD::FLOG10,        ISD::FEXP,         ISD::FEXP2,
+          ISD::FFLOOR,        ISD::FCEIL,        ISD::FTRUNC,
+          ISD::FRINT,         ISD::FNEARBYINT,   ISD::FROUND,
+          ISD::FROUNDEVEN,    ISD::FMINIMUM,     ISD::FMAXIMUM,
+          ISD::FP_TO_SINT_SAT, ISD::FP_TO_UINT_SAT, ISD::IS_FPCLASS,
+          ISD::LRINT,         ISD::LLRINT,       ISD::LROUND,
+          ISD::LLROUND,       ISD::FCANONICALIZE, ISD::FLDEXP,
+          ISD::FFREXP})
+      setOperationAction(Opc, MVT::f64, Expand);
+  }
+}
+
+TargetLowering::ConstraintType
+TriCoreTargetLowering::getConstraintType(StringRef Constraint) const {
+  if (Constraint.size() == 1) {
+    switch (Constraint[0]) {
+    case 'd':
+    case 'a':
+      return C_RegisterClass;
+    case 'e':
+      return Subtarget.hasDFPU() ? C_RegisterClass : C_Other;
+    default:
+      break;
+    }
+  }
+  return TargetLowering::getConstraintType(Constraint);
 }
 
 std::pair<unsigned, const TargetRegisterClass *>
@@ -260,6 +334,10 @@ TriCoreTargetLowering::getRegForInlineAsmConstraint(
       return std::make_pair(0U, &TriCore::DataRegsRegClass);
     case 'a':
       return std::make_pair(0U, &TriCore::AddrRegsRegClass);
+    case 'e':
+      if (Subtarget.hasDFPU())
+        return std::make_pair(0U, &TriCore::ExtRegsRegClass);
+      break;
     default:
       break;
     }
@@ -300,6 +378,44 @@ MachineBasicBlock *TriCoreTargetLowering::EmitInstrWithCustomInserter(
         .addReg(RHS);
     BuildMI(*BB, MI, DL, TII.get(TargetOpcode::COPY), DstReg)
         .addReg(PairReg, 0, IsRem ? TriCore::subreg_odd : TriCore::subreg_even);
+    MI.eraseFromParent();
+    return BB;
+  }
+
+  if (Opc == TriCore::SEL64_PSEUDO) {
+    Register DstReg = MI.getOperand(0).getReg();
+    Register CondReg = MI.getOperand(1).getReg();
+    Register TValReg = MI.getOperand(2).getReg();
+    Register FValReg = MI.getOperand(3).getReg();
+
+    Register TLo = MRI.createVirtualRegister(&TriCore::DataRegsRegClass);
+    Register THi = MRI.createVirtualRegister(&TriCore::DataRegsRegClass);
+    Register FLo = MRI.createVirtualRegister(&TriCore::DataRegsRegClass);
+    Register FHi = MRI.createVirtualRegister(&TriCore::DataRegsRegClass);
+    Register RLo = MRI.createVirtualRegister(&TriCore::DataRegsRegClass);
+    Register RHi = MRI.createVirtualRegister(&TriCore::DataRegsRegClass);
+
+    BuildMI(*BB, MI, DL, TII.get(TargetOpcode::COPY), TLo)
+        .addReg(TValReg, 0, TriCore::subreg_even);
+    BuildMI(*BB, MI, DL, TII.get(TargetOpcode::COPY), THi)
+        .addReg(TValReg, 0, TriCore::subreg_odd);
+    BuildMI(*BB, MI, DL, TII.get(TargetOpcode::COPY), FLo)
+        .addReg(FValReg, 0, TriCore::subreg_even);
+    BuildMI(*BB, MI, DL, TII.get(TargetOpcode::COPY), FHi)
+        .addReg(FValReg, 0, TriCore::subreg_odd);
+    BuildMI(*BB, MI, DL, TII.get(TriCore::SEL32_rrr), RLo)
+        .addReg(CondReg)
+        .addReg(TLo)
+        .addReg(FLo);
+    BuildMI(*BB, MI, DL, TII.get(TriCore::SEL32_rrr), RHi)
+        .addReg(CondReg)
+        .addReg(THi)
+        .addReg(FHi);
+    BuildMI(*BB, MI, DL, TII.get(TargetOpcode::REG_SEQUENCE), DstReg)
+        .addReg(RLo)
+        .addImm(TriCore::subreg_even)
+        .addReg(RHi)
+        .addImm(TriCore::subreg_odd);
     MI.eraseFromParent();
     return BB;
   }
@@ -349,6 +465,8 @@ const char *TriCoreTargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "TriCoreISD::SETCC";
   case TriCoreISD::FCMP:
     return "TriCoreISD::FCMP";
+  case TriCoreISD::DFCMP:
+    return "TriCoreISD::DFCMP";
   case TriCoreISD::HI:
     return "TriCoreISD::HI";
   case TriCoreISD::LO:
@@ -507,6 +625,78 @@ SDValue TriCoreTargetLowering::LowerF32SETCC(SDValue LHS, SDValue RHS,
                      DAG.getConstant(0, dl, MVT::i32));
 }
 
+SDValue TriCoreTargetLowering::LowerF64SETCC(SDValue LHS, SDValue RHS,
+                                            ISD::CondCode CC, MVT ResVT,
+                                            const SDLoc &dl,
+                                            SelectionDAG &DAG) const {
+  uint32_t MaskBits = 0;
+  switch (CC) {
+  case ISD::SETFALSE:
+  case ISD::SETFALSE2:
+    return DAG.getConstant(0, dl, ResVT);
+  case ISD::SETTRUE:
+  case ISD::SETTRUE2:
+    return DAG.getConstant(1, dl, ResVT);
+  case ISD::SETOEQ:
+  case ISD::SETEQ:
+    MaskBits = 0x2;
+    break;
+  case ISD::SETOGT:
+  case ISD::SETGT:
+    MaskBits = 0x4;
+    break;
+  case ISD::SETOGE:
+  case ISD::SETGE:
+    MaskBits = 0x6;
+    break;
+  case ISD::SETOLT:
+  case ISD::SETLT:
+    MaskBits = 0x1;
+    break;
+  case ISD::SETOLE:
+  case ISD::SETLE:
+    MaskBits = 0x3;
+    break;
+  case ISD::SETONE:
+    MaskBits = 0x5;
+    break;
+  case ISD::SETO:
+    MaskBits = 0x7;
+    break;
+  case ISD::SETUO:
+    MaskBits = 0x8;
+    break;
+  case ISD::SETUEQ:
+    MaskBits = 0xA;
+    break;
+  case ISD::SETUGT:
+    MaskBits = 0xC;
+    break;
+  case ISD::SETUGE:
+    MaskBits = 0xE;
+    break;
+  case ISD::SETULT:
+    MaskBits = 0x9;
+    break;
+  case ISD::SETULE:
+    MaskBits = 0xB;
+    break;
+  case ISD::SETUNE:
+  case ISD::SETNE:
+    MaskBits = 0xD;
+    break;
+  default:
+    llvm_unreachable("Unsupported double CondCode in TriCore");
+  }
+
+  SDValue CmpBits = DAG.getNode(TriCoreISD::DFCMP, dl, MVT::i32, LHS, RHS);
+  SDValue Masked = DAG.getNode(ISD::AND, dl, MVT::i32, CmpBits,
+                               DAG.getConstant(MaskBits, dl, MVT::i32));
+  return DAG.getNode(TriCoreISD::SETCC, dl, ResVT,
+                     DAG.getConstant(ISD::SETNE, dl, MVT::i32), Masked,
+                     DAG.getConstant(0, dl, MVT::i32));
+}
+
 SDValue TriCoreTargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   SDValue Chain = Op.getOperand(0);
   ISD::CondCode CC = cast<CondCodeSDNode>(Op.getOperand(1))->get();
@@ -515,8 +705,10 @@ SDValue TriCoreTargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   SDValue Dest = Op.getOperand(4);
   SDLoc dl(Op);
 
-  if (LHS.getValueType() == MVT::f32) {
-    SDValue Cond = LowerF32SETCC(LHS, RHS, CC, MVT::i32, dl, DAG);
+  if (LHS.getValueType() == MVT::f32 || LHS.getValueType() == MVT::f64) {
+    SDValue Cond = (LHS.getValueType() == MVT::f64)
+                       ? LowerF64SETCC(LHS, RHS, CC, MVT::i32, dl, DAG)
+                       : LowerF32SETCC(LHS, RHS, CC, MVT::i32, dl, DAG);
     return DAG.getNode(TriCoreISD::BR_CC, dl, MVT::Other, Chain,
                        DAG.getConstant(ISD::SETNE, dl, MVT::i32), Cond,
                        DAG.getConstant(0, dl, MVT::i32), Dest);
@@ -556,6 +748,8 @@ SDValue TriCoreTargetLowering::LowerSETCC(SDValue Op, SelectionDAG &DAG) const {
 
   if (LHS.getValueType() == MVT::f32)
     return LowerF32SETCC(LHS, RHS, CC, VT, dl, DAG);
+  if (LHS.getValueType() == MVT::f64)
+    return LowerF64SETCC(LHS, RHS, CC, VT, dl, DAG);
 
   bool Invert = false;
   switch (CC) {
@@ -619,6 +813,8 @@ SDValue TriCoreTargetLowering::LowerFormalArguments(
       const TargetRegisterClass *RC =
           TriCore::AddrRegsRegClass.contains(VA.getLocReg())
               ? &TriCore::AddrRegsRegClass
+          : TriCore::ExtRegsRegClass.contains(VA.getLocReg())
+              ? &TriCore::ExtRegsRegClass
               : &TriCore::DataRegsRegClass;
       Register VReg = MRI.createVirtualRegister(RC);
       MRI.addLiveIn(VA.getLocReg(), VReg);

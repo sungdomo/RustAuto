@@ -22,7 +22,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env verify-tblgen build-llc build-sysroot build-atomic64 install-toolchain test-codegen test-rustc test-core test-link test-rh850-isa test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
+.PHONY: all check-env verify-tblgen build-llc build-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-rh850-isa test-tricore-isa test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
 
 all: check-env verify-tblgen test
 
@@ -44,6 +44,11 @@ verify-tblgen:
 			-o build/tblgen/RH850/RH850Gen$${out_name}.inc; \
 		test -s build/tblgen/RH850/RH850Gen$${out_name}.inc; \
 	done
+	@echo "[llvm-tblgen TriCore] -gen-disassembler"
+	$(LLVM_TBLGEN) -gen-disassembler -I llvm-targets/TriCore -I $(LLVM_INC) \
+		llvm-targets/TriCore/TriCore.td \
+		-o build/tblgen/TriCore/TriCoreGendisasm.inc
+	test -s build/tblgen/TriCore/TriCoreGendisasm.inc
 	@echo "[llvm-tblgen RH850] -gen-disassembler"
 	$(LLVM_TBLGEN) -gen-disassembler -I llvm-targets/RH850 -I $(LLVM_INC) \
 		llvm-targets/RH850/RH850.td \
@@ -187,7 +192,8 @@ test-link: build-sysroot
 	readelf -h build/rustc/rh850_exec_smoke.elf | grep -q "Renesas V850 (using RH850 ABI)"
 	readelf -s build/rustc/tricore_exec_smoke.elf | grep -q " _start$$"
 	readelf -s build/rustc/tricore_exec_smoke.elf | grep -q " rust_main$$"
-	readelf -s build/rustc/tricore_exec_smoke.elf | grep -q " __muldi3$$"
+	! readelf -s build/rustc/tricore_exec_smoke.elf | grep -q " __muldi3$$"
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/rustc/tricore_exec_smoke.elf | grep -q "mul\.u "
 	readelf -s build/rustc/rh850_exec_smoke.elf | grep -q " _start$$"
 	readelf -s build/rustc/rh850_exec_smoke.elf | grep -q " rust_main$$"
 	gdb-multiarch -nx -batch build/rustc/rh850_exec_smoke.elf -ex "set architecture v850e3v5" -ex "disassemble 'rh850_exec_smoke::mix_i64'" | grep -q "mulu"
@@ -369,7 +375,14 @@ build-rh850-hal: build-sysroot
 	done
 	@echo "RH850 HAL crate (rustauto_rh850) built for all RH850 targets."
 
-install-toolchain: build-sysroot build-atomic64 build-rh850-hal
+build-tricore-hal: build-sysroot
+	@set -e; for tgt in tricore-tc162-unknown-none-eabi tricore-tc18-unknown-none-eabi; do \
+		$(RUSTC_STAGE1) --target $$tgt --crate-name rustauto_tricore --edition 2024 --crate-type rlib -O --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib crates/rustauto-tricore/src/lib.rs -o build/sysroot/$$tgt/librustauto_tricore.rlib; \
+		test -s build/sysroot/$$tgt/librustauto_tricore.rlib; \
+	done
+	@echo "TriCore HAL crate (rustauto_tricore) built for all TriCore targets."
+
+install-toolchain: build-sysroot build-atomic64 build-rh850-hal build-tricore-hal
 	bash scripts/install-toolchain.sh
 
 test-isa-ext: test-link build-atomic64
@@ -458,6 +471,41 @@ test-rh850-isa: test-link build-rh850-hal
 	done
 	@echo "RH850 Phase 5a/5b/5c/5d silicon encodings, f64 FPU, FXU FP-SIMD, disassembler, MAC/CALLT, ISR ABI, HAL, and U2B BSP verified."
 
+test-tricore-isa: test-link build-tricore-hal
+	@mkdir -p build/codegen build/rustc build/bsp
+	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj tests/codegen/tricore_phase6_tc18_isa.s -o build/codegen/tricore_phase6_tc18_isa.o
+	build/llvm-rustc/bin/lld -flavor gnu -e tricore_phase6_tc18_test build/codegen/tricore_phase6_tc18_isa.o -o build/codegen/tricore_phase6_tc18_isa.elf
+	python3 -c 'import struct; b=open("build/codegen/tricore_phase6_tc18_isa.o","rb").read(); shoff,=struct.unpack_from("<I",b,32); shsz,shnum,shstr=struct.unpack_from("<HHH",b,46); so,ss=struct.unpack_from("<II",b,shoff+shstr*shsz+16); st=b[so:so+ss]; txt=[b[o:o+z] for i in range(shnum) for n,_,_,_,o,z in [struct.unpack_from("<IIIIII",b,shoff+i*shsz)] if st[n:st.find(b"\0",n)]==b".text"][0]; words=set(); [words.add(struct.unpack_from("<I",txt,i)[0]) for i in range(0,len(txt)-3,2)]; exp={"enable":0x0300000D,"disable":0x0340000D,"disable_d4":0x03C0040D,"restore_d4":0x0380040D,"lsync":0x0880000D,"div64":0x2202644B,"add.f_1H":0x2421056B,"add.df_2H":0x2422066B,"hvcall_5":0x004050AD,"rfh":0x05C0000D}; missing={k:hex(v) for k,v in exp.items() if v not in words}; assert not missing, f"missing TC1.8 encodings: {missing}"; first4=struct.unpack_from("<IIII",txt,0); assert first4==(0x0300000D,0x0340000D,0x03C0040D,0x0380040D), [hex(x) for x in first4]'
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/codegen/tricore_phase6_tc18_isa.o > build/codegen/tricore_phase6_tc18_isa.dis
+	@set -e; for insn in "enable" "disable" "disable d4" "restore d4" "mfcr d4" "mtcr" "svlcx" "rslcx" "lsync" "addx d2, d4, d5" "addc d3, d6, d7" "subx d2, d4, d5" "subc d3, d6, d7" "adds d2" "adds\.u d2" "subs d2" "subs\.u d2" "min d2" "max d2" "abs d2, d4" "cadd d2" "seln d2" "mul e2, d4, d5" "mul\.u e2, d4, d5" "madd e2, e4, d6, d7" "div64 e2, e4, e6" "div64\.u e2, e4, e6" "rem64 e2, e4, e6" "rem64\.u e2, e4, e6" "clz d2, d4" "clo d2, d4" "cls d2, d4" "popcnt\.w d2, d4" "shuffle d2, d4, 27" "dextr d2, d4, d5, 8" "extr d2, d4, 0, 8" "extr\.u d2, d4, 4, 12" "insert d2, d4, d5, 8, 8" "ld\.d e2, \[a4\]0" "st\.d \[a4\]8, e2" "ldmst \[a4\]0, e2" "swapmsk\.w \[a4\]0, e2" "movh\.a a2" "add\.a a2, a4, a5" "sub\.a a2, a4, a5" "addsc\.a a2, a4, d4, 2" "eq\.a d2, a4, a5" "ne\.a d2, a4, a5" "lt\.a d2, a4, a5" "ge\.a d2, a4, a5" "cachea\.i \[a4\]0" "cachei\.wi \[a4\]0" "add\.f d2, d4, d5" "msub\.f d2, d4, d5, d6" "abs\.f d2, d4" "neg\.f d2, d4" "ftohp d2, d4" "hptof d2, d4" "add\.df e2, e4, e6" "sub\.df e2, e4, e6" "mul\.df e2, e4, e6" "div\.df e2, e4, e6" "madd\.df e2, e4, e6, e8" "msub\.df e2, e4, e6, e8" "cmp\.df d2, e4, e6" "dftoiz d2, e4" "itodf e2, d4" "dftof d2, e4" "ftodf e2, d4" "hvcall 5" "mfdcr e2" "mtdcr" "cachea\.wi\.vm \[a4\]0" "rfh" "rfm"; do \
+		grep -qE "$$insn" build/codegen/tricore_phase6_tc18_isa.dis || (echo "MISSING disasm: $$insn" && exit 1); \
+	done
+	printf "\tadd.f d2, d4, d5\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj - -o build/codegen/tricore_tc162_addf.o
+	python3 -c 'import struct; b=open("build/codegen/tricore_tc162_addf.o","rb").read(); shoff,=struct.unpack_from("<I",b,32); shsz,shnum,shstr=struct.unpack_from("<HHH",b,46); so,ss=struct.unpack_from("<II",b,shoff+shstr*shsz+16); st=b[so:so+ss]; txt=[b[o:o+z] for i in range(shnum) for n,_,_,_,o,z in [struct.unpack_from("<IIIIII",b,shoff+i*shsz)] if st[n:st.find(b"\0",n)]==b".text"][0]; w,=struct.unpack_from("<I",txt,0); assert w==0x2420056B, hex(w)'
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/codegen/tricore_tc162_addf.o | grep -q "add\.f d2, d4, d5"
+	! printf "\thvcall 1\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -mattr=-hv -filetype=obj - -o /dev/null 2>/dev/null
+	! printf "\trfh\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -mattr=-hv -filetype=obj - -o /dev/null 2>/dev/null
+	! printf "\tmfdcr e2, 0xB000\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -mattr=-hv -filetype=obj - -o /dev/null 2>/dev/null
+	! printf "\tadd.df e2, e4, e6\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj - -o /dev/null 2>/dev/null
+	! printf "\tlsync\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj - -o /dev/null 2>/dev/null
+	! printf "\tdiv64 e2, e4, e6\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj - -o /dev/null 2>/dev/null
+	$(LLC) -mtriple=tricore-unknown-none-eabi -mcpu=tc49x -O2 tests/codegen/tricore_phase6_isr_dfpu.ll -o build/codegen/tricore_phase6_isr_dfpu.s
+	@set -e; for insn in "svlcx" "rslcx" "rfe" "rfh" "add\.df " "sub\.df " "mul\.df " "div\.df " "madd\.df " "abs\.df " "neg\.df " "min\.df " "max\.df " "cmp\.df " "dftoiz " "itodf " "dftof " "ftodf " "ld\.d " "st\.d " "abs\.f " "neg\.f " "min\.f " "max\.f " "msub\.f " "min " "max " "abs " "adds " "adds\.u " "clz " "popcnt\.w " "shuffle " "dextr " "madd "; do \
+		grep -qE "$$insn" build/codegen/tricore_phase6_isr_dfpu.s || (echo "MISSING llc insn: $$insn" && exit 1); \
+	done
+	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc4dx -filetype=obj bsp/tricore-tc4xx/start.s -o build/bsp/tricore_tc4xx_start.o
+	$(RUSTC_STAGE1) --target tricore-tc18-unknown-none-eabi --edition 2024 --emit=asm -O -L build/sysroot/tricore-tc18-unknown-none-eabi --extern core=build/sysroot/tricore-tc18-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc18-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_tricore=build/sysroot/tricore-tc18-unknown-none-eabi/librustauto_tricore.rlib tests/rustc/tricore_phase6_tc18_hal_dfpu.rs -o build/rustc/tricore_phase6_tc18_hal_dfpu.s 2>build/rustc/tricore_phase6_tc18_hal_dfpu.stderr
+	test ! -s build/rustc/tricore_phase6_tc18_hal_dfpu.stderr
+	$(RUSTC_STAGE1) --target tricore-tc18-unknown-none-eabi --edition 2024 -g -O -C lto=off -L build/sysroot/tricore-tc18-unknown-none-eabi --extern core=build/sysroot/tricore-tc18-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc18-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_tricore=build/sysroot/tricore-tc18-unknown-none-eabi/librustauto_tricore.rlib -C link-arg=-Tbsp/tricore-tc4xx/memory.x -C link-arg=build/bsp/tricore_tc4xx_start.o tests/rustc/tricore_phase6_tc18_hal_dfpu.rs -o build/rustc/tricore_phase6_tc18_hal_dfpu.elf
+	$(LLVM_DWARFDUMP) --verify build/rustc/tricore_phase6_tc18_hal_dfpu.elf
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/rustc/tricore_phase6_tc18_hal_dfpu.elf > build/rustc/tricore_phase6_tc18_hal_dfpu.dis
+	@set -e; for insn in "enable" "disable" "lsync" "hvcall 7" "mfdcr" "mtdcr" "cachea\.wi\.vm" "svlcx" "rslcx" "rfe" "rfh" "add\.df " "sub\.df " "mul\.df " "div\.df " "madd\.df " "dftoiz " "abs\.f "; do \
+		grep -qE "$$insn" build/rustc/tricore_phase6_tc18_hal_dfpu.dis || (echo "MISSING tc18 elf insn: $$insn" && exit 1); \
+	done
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -O -L build/sysroot/tricore-tc162-unknown-none-eabi --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_tricore=build/sysroot/tricore-tc162-unknown-none-eabi/librustauto_tricore.rlib -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/rustc/tricore_phase6_tc162_qemu.rs -o build/rustc/tricore_phase6_tc162_qemu.elf
+	$(LLVM_DWARFDUMP) --verify build/rustc/tricore_phase6_tc162_qemu.elf
+	@echo "TriCore Phase 6 (TC1.8 1H/2H FPU, +hv, disassembler, core/DSP/bit ISA, ISR ABI, HAL, TC4Dx BSP) verified."
+
 test-cargo-example: test-link install-toolchain
 	@mkdir -p build/validation
 	(cd examples/cargo-nostd-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target tricore-tc162-unknown-none-eabi)
@@ -470,7 +518,7 @@ test-cargo-example: test-link install-toolchain
 	$(LLVM_DWARFDUMP) --verify build/validation/cargo_nostd_demo.rh850.elf
 	@echo "Turnkey Cargo #![no_std] builds passed for TriCore and RH850."
 
-package-toolchain: build-sysroot build-atomic64 build-rh850-hal
+package-toolchain: build-sysroot build-atomic64 build-rh850-hal build-tricore-hal
 	bash scripts/package-release.sh --with-toolchain build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz
 	(cd build/release && sha256sum rustauto-0.4.0-linux-x86_64-full.tar.gz > rustauto-0.4.0-linux-x86_64-full.tar.gz.sha256)
 	@echo "Self-contained toolchain tarball built."

@@ -28,6 +28,8 @@ class TriCoreSubtarget : public TriCoreGenSubtargetInfo {
   bool HasTC162 = false;
   bool HasTC18 = false;
   bool HasFPU = false;
+  bool HasDFPU = false;
+  bool HasHV = false;
 
   TriCoreSubtarget &initializeSubtargetDependencies(StringRef CPU, StringRef FS);
 
@@ -60,6 +62,8 @@ public:
   bool hasTC162() const { return HasTC162; }
   bool hasTC18() const { return HasTC18; }
   bool hasFPU() const { return HasFPU; }
+  bool hasDFPU() const { return HasDFPU; }
+  bool hasHV() const { return HasHV; }
 
   bool enableMachineScheduler() const override { return HasTC18; }
 };

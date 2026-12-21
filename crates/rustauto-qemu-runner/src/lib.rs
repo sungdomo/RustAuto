@@ -692,4 +692,13 @@ mod tests {
     fn test_cargo_example_tricore_on_qemu() {
         run_validation_tricore_elf("build/validation/cargo_nostd_demo.tricore.elf", 76, 1200);
     }
+
+    #[test]
+    fn test_tricore_phase6_tc162_on_qemu() {
+        run_validation_tricore_elf(
+            "build/rustc/tricore_phase6_tc162_qemu.elf",
+            0xaa82_547e,
+            1200,
+        );
+    }
 }

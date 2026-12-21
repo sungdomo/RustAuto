@@ -41,6 +41,7 @@ build_tarball() {
     "${pkg_dir}/targets" \
     "${pkg_dir}/patches" \
     "${pkg_dir}/bsp/tricore-tc3xx" \
+    "${pkg_dir}/bsp/tricore-tc4xx" \
     "${pkg_dir}/bsp/rh850-u2x" \
     "${pkg_dir}/qualification" \
     "${pkg_dir}/sysroot"
@@ -48,6 +49,7 @@ build_tarball() {
   cp "${ROOT_DIR}"/targets/*.json "${pkg_dir}/targets/"
   cp "${ROOT_DIR}"/patches/*.patch "${pkg_dir}/patches/"
   cp "${ROOT_DIR}"/bsp/tricore-tc3xx/* "${pkg_dir}/bsp/tricore-tc3xx/"
+  cp "${ROOT_DIR}"/bsp/tricore-tc4xx/* "${pkg_dir}/bsp/tricore-tc4xx/"
   cp "${ROOT_DIR}"/bsp/rh850-u2x/* "${pkg_dir}/bsp/rh850-u2x/"
   cp "${ROOT_DIR}"/qualification/*.md "${pkg_dir}/qualification/"
 

@@ -11,8 +11,24 @@
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/IR/Function.h"
 
 using namespace llvm;
+
+namespace {
+enum class TriCoreIntKind { None, ISR, Trap, HV };
+} // namespace
+
+static TriCoreIntKind getTriCoreInterruptKind(const MachineFunction &MF) {
+  if (!MF.getFunction().hasFnAttribute("interrupt"))
+    return TriCoreIntKind::None;
+  StringRef Val = MF.getFunction().getFnAttribute("interrupt").getValueAsString();
+  if (Val == "trap")
+    return TriCoreIntKind::Trap;
+  if (Val == "hv")
+    return TriCoreIntKind::HV;
+  return TriCoreIntKind::ISR;
+}
 
 bool TriCoreFrameLowering::hasFPImpl(const MachineFunction &MF) const {
   return MF.getFrameInfo().hasVarSizedObjects();
@@ -54,28 +70,46 @@ static void emitStackAdjustment(MachineBasicBlock &MBB,
 
 void TriCoreFrameLowering::emitPrologue(MachineFunction &MF,
                                         MachineBasicBlock &MBB) const {
+  const TriCoreInstrInfo *TII = ST.getInstrInfo();
+  MachineBasicBlock::iterator MBBI = MBB.begin();
+  DebugLoc DL = (MBBI != MBB.end()) ? MBBI->getDebugLoc() : DebugLoc();
+  TriCoreIntKind IntKind = getTriCoreInterruptKind(MF);
+
+  // Interrupt/trap/hypervisor handlers save the lower context via `svlcx`
+  // before touching D0..D7/A2..A7; upper context is saved by hardware on entry.
+  if (IntKind != TriCoreIntKind::None)
+    BuildMI(MBB, MBBI, DL, TII->get(TriCore::SVLCX32));
+
   MachineFrameInfo &MFI = MF.getFrameInfo();
   uint64_t StackSize = MFI.getStackSize();
   if (StackSize == 0)
     return;
 
-  const TriCoreInstrInfo *TII = ST.getInstrInfo();
-  MachineBasicBlock::iterator MBBI = MBB.begin();
-  DebugLoc DL = (MBBI != MBB.end()) ? MBBI->getDebugLoc() : DebugLoc();
   emitStackAdjustment(MBB, MBBI, DL, TII, -static_cast<int64_t>(StackSize));
 }
 
 void TriCoreFrameLowering::emitEpilogue(MachineFunction &MF,
                                         MachineBasicBlock &MBB) const {
-  MachineFrameInfo &MFI = MF.getFrameInfo();
-  uint64_t StackSize = MFI.getStackSize();
-  if (StackSize == 0)
-    return;
-
   const TriCoreInstrInfo *TII = ST.getInstrInfo();
   MachineBasicBlock::iterator MBBI = MBB.getFirstTerminator();
   DebugLoc DL = (MBBI != MBB.end()) ? MBBI->getDebugLoc() : DebugLoc();
-  emitStackAdjustment(MBB, MBBI, DL, TII, static_cast<int64_t>(StackSize));
+  TriCoreIntKind IntKind = getTriCoreInterruptKind(MF);
+
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  uint64_t StackSize = MFI.getStackSize();
+  if (StackSize != 0)
+    emitStackAdjustment(MBB, MBBI, DL, TII, static_cast<int64_t>(StackSize));
+
+  if (IntKind != TriCoreIntKind::None) {
+    BuildMI(MBB, MBBI, DL, TII->get(TriCore::RSLCX32));
+    if (MBBI != MBB.end() && MBBI->getOpcode() == TriCore::RET16) {
+      unsigned RetOpc =
+          (IntKind == TriCoreIntKind::HV && ST.hasHV()) ? TriCore::RFH32
+                                                        : TriCore::RFE16;
+      BuildMI(MBB, MBBI, DL, TII->get(RetOpc));
+      MBBI->eraseFromParent();
+    }
+  }
 }
 
 MachineBasicBlock::iterator

@@ -51,6 +51,45 @@ public:
     }
     case ISD::ConstantFP: {
       auto *CFP = cast<ConstantFPSDNode>(N);
+      auto emitImm32 = [&](uint32_t Bits) -> SDNode * {
+        int32_t SBits = static_cast<int32_t>(Bits);
+        if (isInt<4>(SBits))
+          return CurDAG->getMachineNode(
+              TriCore::MOV16_ri, dl, MVT::i32,
+              CurDAG->getTargetConstant(SBits, dl, MVT::i32));
+        if (isInt<16>(SBits))
+          return CurDAG->getMachineNode(
+              TriCore::MOV32_ri, dl, MVT::i32,
+              CurDAG->getTargetConstant(SBits, dl, MVT::i32));
+        uint32_t Hi = ((Bits + 0x8000u) >> 16) & 0xFFFFu;
+        int32_t Lo = static_cast<int16_t>(Bits & 0xFFFFu);
+        if (Lo == 0)
+          return CurDAG->getMachineNode(
+              TriCore::MOVH32_ri, dl, MVT::i32,
+              CurDAG->getTargetConstant(Hi, dl, MVT::i32));
+        SDNode *MovH = CurDAG->getMachineNode(
+            TriCore::MOVH32_ri, dl, MVT::i32,
+            CurDAG->getTargetConstant(Hi, dl, MVT::i32));
+        return CurDAG->getMachineNode(
+            TriCore::ADDI32_ri, dl, MVT::i32, SDValue(MovH, 0),
+            CurDAG->getTargetConstant(Lo, dl, MVT::i32));
+      };
+      if (N->getValueType(0) == MVT::f64) {
+        uint64_t Bits64 = CFP->getValueAPF().bitcastToAPInt().getZExtValue();
+        SDNode *LoNode = emitImm32(static_cast<uint32_t>(Bits64 & 0xFFFFFFFFu));
+        SDNode *HiNode = emitImm32(static_cast<uint32_t>(Bits64 >> 32));
+        ReplaceNode(N, CurDAG->getMachineNode(
+                           TargetOpcode::REG_SEQUENCE, dl, MVT::f64,
+                           {CurDAG->getTargetConstant(TriCore::ExtRegsRegClassID,
+                                                      dl, MVT::i32),
+                            SDValue(LoNode, 0),
+                            CurDAG->getTargetConstant(TriCore::subreg_even, dl,
+                                                      MVT::i32),
+                            SDValue(HiNode, 0),
+                            CurDAG->getTargetConstant(TriCore::subreg_odd, dl,
+                                                      MVT::i32)}));
+        return;
+      }
       uint32_t Bits = static_cast<uint32_t>(
           CFP->getValueAPF().bitcastToAPInt().getZExtValue());
       int32_t SBits = static_cast<int32_t>(Bits);
@@ -80,6 +119,121 @@ public:
       ReplaceNode(N, CurDAG->getMachineNode(
                          TriCore::ADDI32_ri, dl, MVT::f32, SDValue(MovH, 0),
                          CurDAG->getTargetConstant(Lo, dl, MVT::i32)));
+      return;
+    }
+    case ISD::SMUL_LOHI:
+    case ISD::UMUL_LOHI: {
+      unsigned Opc = (N->getOpcode() == ISD::SMUL_LOHI) ? TriCore::MUL64_rr
+                                                        : TriCore::MULU64_rr;
+      SDNode *Mul = CurDAG->getMachineNode(Opc, dl, MVT::Untyped,
+                                           N->getOperand(0), N->getOperand(1));
+      SDNode *Lo = CurDAG->getMachineNode(
+          TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
+          {SDValue(Mul, 0),
+           CurDAG->getTargetConstant(TriCore::subreg_even, dl, MVT::i32)});
+      SDNode *Hi = CurDAG->getMachineNode(
+          TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
+          {SDValue(Mul, 0),
+           CurDAG->getTargetConstant(TriCore::subreg_odd, dl, MVT::i32)});
+      ReplaceUses(SDValue(N, 0), SDValue(Lo, 0));
+      ReplaceUses(SDValue(N, 1), SDValue(Hi, 0));
+      CurDAG->RemoveDeadNode(N);
+      return;
+    }
+    case ISD::MULHS:
+    case ISD::MULHU: {
+      unsigned Opc = (N->getOpcode() == ISD::MULHS) ? TriCore::MUL64_rr
+                                                    : TriCore::MULU64_rr;
+      SDNode *Mul = CurDAG->getMachineNode(Opc, dl, MVT::Untyped,
+                                           N->getOperand(0), N->getOperand(1));
+      SDNode *Hi = CurDAG->getMachineNode(
+          TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
+          {SDValue(Mul, 0),
+           CurDAG->getTargetConstant(TriCore::subreg_odd, dl, MVT::i32)});
+      ReplaceUses(SDValue(N, 0), SDValue(Hi, 0));
+      CurDAG->RemoveDeadNode(N);
+      return;
+    }
+    case ISD::ADDC: {
+      ReplaceNode(N, CurDAG->getMachineNode(TriCore::ADDX32_rr, dl, MVT::i32,
+                                            MVT::Glue, N->getOperand(0),
+                                            N->getOperand(1)));
+      return;
+    }
+    case ISD::SUBC: {
+      ReplaceNode(N, CurDAG->getMachineNode(TriCore::SUBX32_rr, dl, MVT::i32,
+                                            MVT::Glue, N->getOperand(0),
+                                            N->getOperand(1)));
+      return;
+    }
+    case ISD::ADDE: {
+      if (!N->hasAnyUseOfValue(1)) {
+        SDValue Glue = N->getOperand(2);
+        SDNode *Addc = Glue.getNode();
+        if (Addc && Addc->getOpcode() == ISD::ADDC && Glue.getResNo() == 1 &&
+            Glue.hasOneUse()) {
+          SDValue LoOps[2] = {Addc->getOperand(0), Addc->getOperand(1)};
+          SDValue HiOps[2] = {N->getOperand(0), N->getOperand(1)};
+          for (unsigned i = 0; i < 2; ++i) {
+            for (unsigned j = 0; j < 2; ++j) {
+              SDValue MulLo = LoOps[i];
+              SDValue MulHi = HiOps[j];
+              if (MulLo.getNode() != MulHi.getNode() ||
+                  MulLo.getResNo() != 0 || MulHi.getResNo() != 1)
+                continue;
+              SDNode *Mul = MulLo.getNode();
+              if (Mul->getOpcode() != ISD::SMUL_LOHI &&
+                  Mul->getOpcode() != ISD::UMUL_LOHI)
+                continue;
+              if (!MulLo.hasOneUse() || !MulHi.hasOneUse())
+                continue;
+              bool IsSigned = (Mul->getOpcode() == ISD::SMUL_LOHI);
+              SDValue AccLo = LoOps[1 - i];
+              SDValue AccHi = HiOps[1 - j];
+              SDNode *AccPair = CurDAG->getMachineNode(
+                  TargetOpcode::REG_SEQUENCE, dl, MVT::Untyped,
+                  {CurDAG->getTargetConstant(TriCore::ExtRegsRegClassID, dl,
+                                             MVT::i32),
+                   AccLo,
+                   CurDAG->getTargetConstant(TriCore::subreg_even, dl,
+                                             MVT::i32),
+                   AccHi,
+                   CurDAG->getTargetConstant(TriCore::subreg_odd, dl,
+                                             MVT::i32)});
+              SDNode *Mac = CurDAG->getMachineNode(
+                  IsSigned ? TriCore::MADD64_rrr : TriCore::MADDU64_rrr, dl,
+                  MVT::Untyped,
+                  {SDValue(AccPair, 0), Mul->getOperand(0),
+                   Mul->getOperand(1)});
+              SDNode *ResLo = CurDAG->getMachineNode(
+                  TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
+                  {SDValue(Mac, 0),
+                   CurDAG->getTargetConstant(TriCore::subreg_even, dl,
+                                             MVT::i32)});
+              SDNode *ResHi = CurDAG->getMachineNode(
+                  TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
+                  {SDValue(Mac, 0),
+                   CurDAG->getTargetConstant(TriCore::subreg_odd, dl,
+                                             MVT::i32)});
+              ReplaceUses(SDValue(Addc, 0), SDValue(ResLo, 0));
+              ReplaceUses(SDValue(N, 0), SDValue(ResHi, 0));
+              CurDAG->RemoveDeadNode(N);
+              return;
+            }
+          }
+        }
+      }
+      ReplaceNode(N, CurDAG->getMachineNode(
+                         TriCore::ADDC32_rr, dl, MVT::i32, MVT::Glue,
+                         {N->getOperand(0), N->getOperand(1),
+                          N->getOperand(2)}));
+      return;
+    }
+    case ISD::SUBE: {
+      ReplaceNode(N, CurDAG->getMachineNode(
+                         TriCore::SUBC32_rr, dl, MVT::i32, MVT::Glue,
+                         {N->getOperand(0), N->getOperand(1),
+                          N->getOperand(2)}));
       return;
     }
     case TriCoreISD::BR_CC: {

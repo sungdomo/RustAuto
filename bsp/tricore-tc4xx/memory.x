@@ -1,0 +1,82 @@
+/* RustAuto LLD Linker Script Template for Infineon AURIX TC4Dx (Core 0, TC1.8) */
+/* Memory map calibrated against TC4Dx User Manual v1.1:                          */
+/*   NVM.PFLASH00 : 0x8000_0000 (2 MiB cached; 0xA000_0000 uncached)              */
+/*   CPU0.DSPR    : 0x7000_0000 (240 KiB, + 16 KiB ext/DCACHE at 0x7003_C000)     */
+/*   CPU0.PSPR    : 0x7010_0000 (64 KiB, + 32 KiB ext/PCACHE at 0x7011_0000)      */
+
+MEMORY
+{
+  PFLASH00 (rx)  : ORIGIN = 0x80000000, LENGTH = 2M
+  DSPR0    (rwx) : ORIGIN = 0x70000000, LENGTH = 240K
+  PSPR0    (rwx) : ORIGIN = 0x70100000, LENGTH = 64K
+}
+
+ENTRY(_start)
+
+__CSA_SIZE   = 16K;  /* Must be a multiple of 64 bytes */
+__STACK_SIZE = 16K;
+
+SECTIONS
+{
+  .text : ALIGN(4)
+  {
+    KEEP(*(.boot.bmhd))
+    KEEP(*(.text._start))
+    KEEP(*(.inttab*))
+    KEEP(*(.traptab*))
+    KEEP(*(.hvtab*))
+    *(.text .text.*)
+  } > PFLASH00
+
+  .rodata : ALIGN(4)
+  {
+    *(.rodata .rodata.*)
+  } > PFLASH00
+
+  .pspr_code : ALIGN(4)
+  {
+    __PSPR_BEGIN = .;
+    *(.pspr .pspr.*)
+    __PSPR_END = .;
+  } > PSPR0 AT > PFLASH00
+  __PSPR_LMA = LOADADDR(.pspr_code);
+
+  .data : ALIGN(4)
+  {
+    __DATA_BEGIN = .;
+    *(.data .data.*)
+    __DATA_END = .;
+  } > DSPR0 AT > PFLASH00
+  __DATA_LMA = LOADADDR(.data);
+
+  .bss (NOLOAD) : ALIGN(4)
+  {
+    __BSS_BEGIN = .;
+    *(.bss .bss.*)
+    *(COMMON)
+    __BSS_END = .;
+  } > DSPR0
+
+  /* Hardware Context Save Area (CSA): strictly 64-byte aligned */
+  .csa (NOLOAD) : ALIGN(64)
+  {
+    __CSA_BEGIN = .;
+    . += __CSA_SIZE;
+    . = ALIGN(64);
+    __CSA_END = .;
+  } > DSPR0
+
+  .stack (NOLOAD) : ALIGN(8)
+  {
+    __STACK_END = .;
+    . += __STACK_SIZE;
+    . = ALIGN(8);
+    __STACK_BEGIN = .;
+  } > DSPR0
+
+  /DISCARD/ :
+  {
+    *(.eh_frame*)
+    *(.ARM.exidx*)
+  }
+}

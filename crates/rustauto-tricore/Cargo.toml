@@ -1,0 +1,9 @@
+[package]
+name = "rustauto-tricore"
+version = "0.4.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+description = "Low-level Infineon TriCore TC1.6.2/TC1.8 (AURIX TC3xx/TC4xx) CSFR, cache, barrier, virtualization, and ISR HAL for RustAuto"
+
+[lib]
+crate-type = ["rlib"]
