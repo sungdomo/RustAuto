@@ -93,3 +93,24 @@ define i64 @mul_add_i64(i64 %a, i64 %b, i64 %c) {
   %res2 = add i64 %res, %c
   ret i64 %res2
 }
+
+define i64 @div_rem_msub_i64(i64 %a, i64 %b, i32 %x, i32 %y) {
+  %sd = sdiv i64 %a, %b
+  %ud = udiv i64 %a, %b
+  %sr = srem i64 %a, %b
+  %ur = urem i64 %a, %b
+  %s1 = add i64 %sd, %ud
+  %s2 = add i64 %sr, %ur
+  %acc = add i64 %s1, %s2
+  %zx = zext i32 %x to i64
+  %zy = zext i32 %y to i64
+  %p = mul i64 %zx, %zy
+  %ms = sub i64 %acc, %p
+  ret i64 %ms
+}
+
+define float @f16_roundtrip(float %x) {
+  %h = fptrunc float %x to half
+  %f = fpext half %h to float
+  ret float %f
+}

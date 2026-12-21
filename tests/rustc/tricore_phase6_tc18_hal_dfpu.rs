@@ -68,8 +68,31 @@ pub extern "C" fn rust_main() -> u32 {
         );
     }
 
+    // Native TC1.8 64-bit div/rem (div64, div64.u, rem64, rem64.u)
+    let sd = black_box(-1_000_000_000_007i64) / black_box(123_456_789i64);
+    let sr = black_box(-1_000_000_000_013i64) % black_box(123_456_791i64);
+    let ud = black_box(10_000_000_000_019u64) / black_box(987_654_321u64);
+    let ur = black_box(10_000_000_000_023u64) % black_box(987_654_323u64);
+    let div_fold = (sd as u32)
+        .wrapping_add(sr as u32)
+        .wrapping_add(ud as u32)
+        .wrapping_add(ur as u32);
+
+    // Packed 16-bit & Q-format DSP HAL wrappers
+    let dsp_fold = tc::dsp::add_h(black_box(0x0003_0005), black_box(0x0004_0007))
+        ^ tc::dsp::sub_h(black_box(0x0009_0008), black_box(0x0002_0003))
+        ^ tc::dsp::adds_h(black_box(0x7FF0_0010), black_box(0x0020_0005))
+        ^ tc::dsp::subs_h(black_box(0x8005_0010), black_box(0x0010_0005))
+        ^ (tc::dsp::mul_q::<1>(black_box(0x4000_0000), black_box(0x4000_0000)) as u32)
+        ^ (tc::dsp::madd_q::<1>(black_box(0x1000_0000), black_box(0x4000_0000), black_box(0x4000_0000)) as u32)
+        ^ (tc::dsp::msub_q::<1>(black_box(0x5000_0000), black_box(0x4000_0000), black_box(0x4000_0000)) as u32)
+        ^ (tc::dsp::ftoq31z(black_box(0.5f32), black_box(0)) as u32)
+        ^ tc::dsp::q31tof(black_box(0x4000_0000), black_box(0)).to_bits();
+
     let _tbl = black_box(&ISR_TABLE as *const _);
     (di as u32)
         .wrapping_add(fs as u32)
         .wrapping_add(pair_out as u32)
+        .wrapping_add(div_fold)
+        .wrapping_add(dsp_fold)
 }

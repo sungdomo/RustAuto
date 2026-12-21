@@ -69,7 +69,10 @@ void TriCoreInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   }
   if (TriCore::AddrRegsRegClass.contains(DestReg) &&
       TriCore::DataRegsRegClass.contains(SrcReg)) {
-    BuildMI(MBB, I, DL, get(TriCore::MOV_A32_rd), DestReg)
+    unsigned Opc = MBB.getParent()->getFunction().hasOptSize()
+                       ? TriCore::MOV_A16_rd
+                       : TriCore::MOV_A32_rd;
+    BuildMI(MBB, I, DL, get(Opc), DestReg)
         .addReg(SrcReg, getKillRegState(KillSrc));
     return;
   }

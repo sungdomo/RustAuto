@@ -353,6 +353,17 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
     } else if (Mnemonic == "disable" && op(1).isDataReg()) {
       Inst.setOpcode(TriCore::DISABLE_d);
       Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+    } else if (Mnemonic == "loopu" && op(1).isImm()) {
+      Inst.setOpcode(TriCore::LOOPU32);
+      Inst.addOperand(MCOperand::createExpr(op(1).getExpr()));
+    } else if (Mnemonic == "rsub" && op(1).isDataReg()) {
+      Inst.setOpcode(TriCore::RSUB16_r);
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+    } else if (Mnemonic == "not" && op(1).isDataReg()) {
+      Inst.setOpcode(TriCore::NOT16_r);
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
     } else if (Mnemonic == "updfl" && op(1).isDataReg()) {
       if (!HasFPU)
         return Parser.Error(IDLoc, "updfl requires +fpu");
@@ -439,6 +450,23 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
       Inst.setOpcode(TriCore::MOV_A32_rd);
       Inst.addOperand(MCOperand::createReg(op(1).getReg()));
       Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    } else if (Mnemonic == "mov.a" && op(1).isAddrReg() && evalImm(2, Imm)) {
+      Inst.setOpcode(TriCore::MOV_A16_ri);
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+      Inst.addOperand(MCOperand::createImm(Imm));
+    } else if (Mnemonic == "sub.a" && op(1).isAddrReg() &&
+               op(1).getReg() == TriCore::A10 && evalImm(2, Imm)) {
+      Inst.setOpcode(TriCore::SUB_A16_sp);
+      Inst.addOperand(MCOperand::createImm(Imm));
+    } else if (Mnemonic == "sh" && op(1).isDataReg() && evalImm(2, Imm)) {
+      Inst.setOpcode(TriCore::SH16_ri);
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+      Inst.addOperand(MCOperand::createImm(Imm));
+    } else if (Mnemonic == "loop" && op(1).isAddrReg() && op(2).isImm()) {
+      Inst.setOpcode(TriCore::LOOP32);
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+      Inst.addOperand(MCOperand::createExpr(op(2).getExpr()));
     } else if (Mnemonic == "mov.d" && op(1).isDataReg() && op(2).isAddrReg()) {
       Inst.setOpcode(TriCore::MOV_D32_ra);
       Inst.addOperand(MCOperand::createReg(op(1).getReg()));
@@ -643,10 +671,22 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
       Inst.addOperand(MCOperand::createReg(op(1).getReg()));
       Inst.addOperand(MCOperand::createReg(op(2).getReg()));
       Inst.addOperand(MCOperand::createExpr(op(3).getExpr()));
+    } else if ((Mnemonic == "cmov" || Mnemonic == "cmovn") &&
+               op(1).isDataReg() && op(2).isDataReg() &&
+               op(2).getReg() == TriCore::D15 && op(3).isDataReg()) {
+      Inst.setOpcode(Mnemonic == "cmov" ? TriCore::CMOV16_rr
+                                        : TriCore::CMOVN16_rr);
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+      Inst.addOperand(MCOperand::createReg(op(3).getReg()));
     } else if (op(1).isDataReg() && op(2).isDataReg() && op(3).isDataReg()) {
       unsigned Opc = StringSwitch<unsigned>(Mnemonic)
                          .Case("add", TriCore::ADD32_rr)
                          .Case("sub", TriCore::SUB32_rr)
+                         .Case("add.h", TriCore::ADD_H32_rr)
+                         .Case("sub.h", TriCore::SUB_H32_rr)
+                         .Case("adds.h", TriCore::ADDS_H32_rr)
+                         .Case("subs.h", TriCore::SUBS_H32_rr)
                          .Case("addx", TriCore::ADDX32_rr)
                          .Case("subx", TriCore::SUBX32_rr)
                          .Case("addc", TriCore::ADDC32_rr)
@@ -680,6 +720,9 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
                     .Case("cmp.f", TriCore::CMPF32_TC18_rr)
                     .Case("max.f", TriCore::MAXF32_TC18_rr)
                     .Case("min.f", TriCore::MINF32_TC18_rr)
+                    .Case("ftoq31", TriCore::FTOQ31_TC18_r)
+                    .Case("ftoq31z", TriCore::FTOQ31Z_TC18_r)
+                    .Case("q31tof", TriCore::Q31TOF_TC18_r)
                     .Default(0);
         } else {
           Opc = StringSwitch<unsigned>(Mnemonic)
@@ -688,6 +731,9 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
                     .Case("mul.f", TriCore::MULF32_rr)
                     .Case("div.f", TriCore::DIVF32_rr)
                     .Case("cmp.f", TriCore::CMPF32_rr)
+                    .Case("ftoq31", TriCore::FTOQ31_r)
+                    .Case("ftoq31z", TriCore::FTOQ31Z_r)
+                    .Case("q31tof", TriCore::Q31TOF_r)
                     .Default(0);
         }
       }
@@ -814,6 +860,13 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
       Inst.addOperand(MCOperand::createReg(op(2).getReg()));
       Inst.addOperand(MCOperand::createReg(op(3).getReg()));
       Inst.addOperand(MCOperand::createReg(op(4).getReg()));
+    } else if (Mnemonic == "mul.q" && op(1).isDataReg() && op(2).isDataReg() &&
+               op(3).isDataReg() && evalImm(4, Imm1)) {
+      Inst.setOpcode(TriCore::MUL_Q32_rr);
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+      Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+      Inst.addOperand(MCOperand::createReg(op(3).getReg()));
+      Inst.addOperand(MCOperand::createImm(Imm1));
     } else if (Mnemonic == "dextr" && op(1).isDataReg() && op(2).isDataReg() &&
                op(3).isDataReg() && evalImm(4, Imm1)) {
       Inst.setOpcode(TriCore::DEXTR32_rri);
@@ -874,6 +927,20 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
                           "unsupported TriCore instruction or operands: " +
                               Mnemonic);
     }
+  } else if (Operands.size() == 6 &&
+             (Mnemonic == "madd.q" || Mnemonic == "msub.q") &&
+             op(1).isDataReg() && op(2).isDataReg() && op(3).isDataReg() &&
+             op(4).isDataReg()) {
+    int64_t Shift = 0;
+    if (!evalImm(5, Shift))
+      return Parser.Error(op(5).getStartLoc(), "expected Q-format shift");
+    Inst.setOpcode(Mnemonic == "madd.q" ? TriCore::MADD_Q32_rrr
+                                        : TriCore::MSUB_Q32_rrr);
+    Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(3).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(4).getReg()));
+    Inst.addOperand(MCOperand::createImm(Shift));
   } else if (Operands.size() == 6 && Mnemonic == "insert" &&
              op(1).isDataReg() && op(2).isDataReg() && op(3).isDataReg()) {
     int64_t Pos = 0, Width = 0;

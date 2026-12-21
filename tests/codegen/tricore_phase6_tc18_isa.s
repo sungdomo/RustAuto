@@ -154,6 +154,29 @@ tricore_phase6_tc18_test:
 	cachei.i.vm [a4]0
 	cachei.w.vm [a4]0
 	cachei.wi.vm [a4]0
+
+	/* Hardware loops & 16-bit compressed ops */
+.Lhw_loop:
+	add.h d2, d4, d5
+	sub.h d2, d4, d5
+	adds.h d2, d4, d5
+	subs.h d2, d4, d5
+	mul.q d2, d4, d5, 1
+	madd.q d2, d4, d5, d6, 1
+	msub.q d2, d4, d5, d6, 1
+	ftoq31 d2, d4, d5
+	ftoq31z d2, d4, d5
+	q31tof d2, d4, d5
+	not d2
+	rsub d2
+	sh d2, 2
+	cmov d2, d15, d4
+	cmovn d2, d15, d5
+	mov.a a5, 3
+	sub.a a10, 16
+	loop a5, .Lhw_loop
+	loopu .Lhw_loop
+
 	rfh
 	rfm
 	ret

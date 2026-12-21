@@ -45,17 +45,34 @@ pub extern "C" fn rust_main() -> u32 {
     let diff64 = sum64.wrapping_sub(q);
     let prod64 = (black_box(0x0001_0002u32) as u64) * (black_box(0x0003_0004u32) as u64);
     let mac64 = diff64.wrapping_add(prod64);
+    let base = black_box(0x0000_0005_0000_0020u64);
+    let msub64 = base.wrapping_sub(
+        (black_box(0x0001_0002u32) as u64) * (black_box(0x0003_0004u32) as u64),
+    );
 
     // 5. Sign extension in register (extr)
     let raw = black_box(0x0000_00FEu32);
     let sx8 = (raw as i8) as i32 as u32;
     let sx16 = (black_box(0x0000_FF80u32) as i16) as i32 as u32;
 
+    // 6. Packed 16-bit halfword & Q-format fractional DSP wrappers
+    // (Note: qemu-system-tricore tc37x does not emulate ftoq31/ftoq31z/q31tof;
+    // those are verified in tricore_phase6_tc18_isa.s and tricore_phase6_tc18_hal_dfpu.rs.)
+    let dsp = tc::dsp::add_h(black_box(0x0003_0005), black_box(0x0004_0007))
+        ^ tc::dsp::sub_h(black_box(0x0009_0008), black_box(0x0002_0003))
+        ^ tc::dsp::adds_h(black_box(0x7FF0_0010), black_box(0x0020_0005))
+        ^ tc::dsp::subs_h(black_box(0x8005_0010), black_box(0x0010_0005))
+        ^ (tc::dsp::mul_q::<1>(black_box(0x4000_0000), black_box(0x4000_0000)) as u32)
+        ^ (tc::dsp::madd_q::<1>(black_box(0x1000_0000), black_box(0x4000_0000), black_box(0x4000_0000)) as u32)
+        ^ (tc::dsp::msub_q::<1>(black_box(0x5000_0000), black_box(0x4000_0000), black_box(0x4000_0000)) as u32);
+
     let mut acc = 0u32;
     acc = acc.wrapping_add(s_abs ^ s_min ^ s_max ^ s_sub);
     acc = acc.wrapping_add(u_sat ^ (i_sat as u32));
     acc = acc.wrapping_add(lz ^ pop ^ bs ^ br ^ rl ^ rr);
     acc = acc.wrapping_add((mac64 as u32) ^ ((mac64 >> 32) as u32));
+    acc = acc.wrapping_add((msub64 as u32) ^ ((msub64 >> 32) as u32));
     acc = acc.wrapping_add(sx8 ^ sx16);
+    acc = acc.wrapping_add(dsp);
     acc
 }

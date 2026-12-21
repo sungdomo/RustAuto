@@ -175,6 +175,12 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::UREM, MVT::i32, Legal);
   setOperationAction(ISD::SDIVREM, MVT::i32, Expand);
   setOperationAction(ISD::UDIVREM, MVT::i32, Expand);
+  if (STI.hasTC18()) {
+    setOperationAction(ISD::SDIV, MVT::i64, Custom);
+    setOperationAction(ISD::UDIV, MVT::i64, Custom);
+    setOperationAction(ISD::SREM, MVT::i64, Custom);
+    setOperationAction(ISD::UREM, MVT::i64, Custom);
+  }
 
   for (unsigned Opc :
        {ISD::SMAX,      ISD::SMIN,        ISD::UMAX,       ISD::UMIN,
@@ -228,8 +234,13 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
     setLoadExtAction(ISD::EXTLOAD, MVT::f64, MVT::bf16, Expand);
     setTruncStoreAction(MVT::f64, MVT::bf16, Expand);
 
-    setOperationAction(ISD::FP_TO_FP16, MVT::f32, LibCall);
-    setOperationAction(ISD::FP16_TO_FP, MVT::f32, LibCall);
+    if (STI.hasTC18()) {
+      setOperationAction(ISD::FP_TO_FP16, MVT::f32, Legal);
+      setOperationAction(ISD::FP16_TO_FP, MVT::f32, Legal);
+    } else {
+      setOperationAction(ISD::FP_TO_FP16, MVT::f32, LibCall);
+      setOperationAction(ISD::FP16_TO_FP, MVT::f32, LibCall);
+    }
     setOperationAction(ISD::FP_TO_BF16, MVT::f32, LibCall);
     setOperationAction(ISD::BF16_TO_FP, MVT::f32, Expand);
     setOperationAction(ISD::STRICT_FP_TO_FP16, MVT::f32, LibCall);
@@ -467,6 +478,14 @@ const char *TriCoreTargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "TriCoreISD::FCMP";
   case TriCoreISD::DFCMP:
     return "TriCoreISD::DFCMP";
+  case TriCoreISD::DIV64:
+    return "TriCoreISD::DIV64";
+  case TriCoreISD::DIV64U:
+    return "TriCoreISD::DIV64U";
+  case TriCoreISD::REM64:
+    return "TriCoreISD::REM64";
+  case TriCoreISD::REM64U:
+    return "TriCoreISD::REM64U";
   case TriCoreISD::HI:
     return "TriCoreISD::HI";
   case TriCoreISD::LO:
@@ -495,6 +514,45 @@ SDValue TriCoreTargetLowering::LowerOperation(SDValue Op,
   default:
     llvm_unreachable("Unhandled custom lowering operation in TriCore");
   }
+}
+
+void TriCoreTargetLowering::ReplaceNodeResults(
+    SDNode *N, SmallVectorImpl<SDValue> &Results, SelectionDAG &DAG) const {
+  SDLoc dl(N);
+  unsigned TCOpc = 0;
+  switch (N->getOpcode()) {
+  case ISD::SDIV:
+    TCOpc = TriCoreISD::DIV64;
+    break;
+  case ISD::UDIV:
+    TCOpc = TriCoreISD::DIV64U;
+    break;
+  case ISD::SREM:
+    TCOpc = TriCoreISD::REM64;
+    break;
+  case ISD::UREM:
+    TCOpc = TriCoreISD::REM64U;
+    break;
+  default:
+    llvm_unreachable("Unhandled ReplaceNodeResults in TriCore");
+  }
+  if (N->getValueType(0) != MVT::i64 || !Subtarget.hasTC18())
+    return;
+
+  SDValue Zero = DAG.getIntPtrConstant(0, dl);
+  SDValue One = DAG.getIntPtrConstant(1, dl);
+  SDValue LHSLo =
+      DAG.getNode(ISD::EXTRACT_ELEMENT, dl, MVT::i32, N->getOperand(0), Zero);
+  SDValue LHSHi =
+      DAG.getNode(ISD::EXTRACT_ELEMENT, dl, MVT::i32, N->getOperand(0), One);
+  SDValue RHSLo =
+      DAG.getNode(ISD::EXTRACT_ELEMENT, dl, MVT::i32, N->getOperand(1), Zero);
+  SDValue RHSHi =
+      DAG.getNode(ISD::EXTRACT_ELEMENT, dl, MVT::i32, N->getOperand(1), One);
+  SDValue Res = DAG.getNode(TCOpc, dl, DAG.getVTList(MVT::i32, MVT::i32),
+                            {LHSLo, LHSHi, RHSLo, RHSHi});
+  Results.push_back(DAG.getNode(ISD::BUILD_PAIR, dl, MVT::i64, Res.getValue(0),
+                                  Res.getValue(1)));
 }
 
 static SDValue makeTriCoreHiLoAddress(SDValue TargetSym, const SDLoc &dl,

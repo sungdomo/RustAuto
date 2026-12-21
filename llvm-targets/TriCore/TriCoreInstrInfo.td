@@ -69,6 +69,7 @@ def simm10 : Operand<i32> {
 def uimm2  : Operand<i32>;
 def uimm4  : Operand<i32>;
 def uimm5  : Operand<i32>;
+def uimm8  : Operand<i32>;
 def uimm9  : Operand<i32>;
 def uimm16 : Operand<i32>;
 
@@ -180,6 +181,67 @@ def MOV_AA16 : InstTC16<(outs AddrRegs:$rd), (ins AddrRegs:$rs),
   let isAsCheapAsAMove = 1;
 }
 
+def MOV_A16_rd : InstTC16<(outs AddrRegs:$rd), (ins DataRegs:$rs),
+                          "mov.a $rd, $rs", []> {
+  bits<4> rd;
+  bits<4> rs;
+  let Inst{7-0}   = 0x60;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = rs;
+  let isAsCheapAsAMove = 1;
+}
+
+def MOV_A16_ri : InstTC16<(outs AddrRegs:$rd), (ins uimm4:$imm4),
+                          "mov.a $rd, $imm4", []> {
+  bits<4> rd;
+  bits<4> imm4;
+  let Inst{7-0}   = 0xA0;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = imm4;
+  let isAsCheapAsAMove = 1;
+  let isReMaterializable = 1;
+}
+
+let Defs = [A10], Uses = [A10] in
+def SUB_A16_sp : InstTC16<(outs), (ins uimm8:$imm8),
+                          "sub.a a10, $imm8", []> {
+  bits<8> imm8;
+  let Inst{7-0}  = 0x20;
+  let Inst{15-8} = imm8;
+}
+
+def SH16_ri : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs1, simm4:$imm4),
+                       "sh $rd, $imm4", []> {
+  bits<4> rd;
+  bits<4> imm4;
+  let Constraints = "$rd = $rs1";
+  let Inst{7-0}   = 0x06;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = imm4;
+}
+
+let Uses = [D15] in {
+def CMOV16_rr : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
+                         "cmov $rd, d15, $rs2", []> {
+  bits<4> rd;
+  bits<4> rs2;
+  let Constraints = "$rd = $rs1";
+  let Inst{7-0}   = 0x2A;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = rs2;
+}
+
+def CMOVN16_rr : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
+                          "cmovn $rd, d15, $rs2", []> {
+  bits<4> rd;
+  bits<4> rs2;
+  let Constraints = "$rd = $rs1";
+  let Inst{7-0}   = 0x6A;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = rs2;
+}
+} // Uses = [D15]
+
 let Predicates = [OptForSize], AddedComplexity = 2 in {
 class InstTC16_ALU2<bits<8> op1, string mnemonic, SDNode OpNode>
     : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
@@ -196,9 +258,30 @@ class InstTC16_ALU2<bits<8> op1, string mnemonic, SDNode OpNode>
 
 def ADD16_rr : InstTC16_ALU2<0x42, "add", add>;
 def SUB16_rr : InstTC16_ALU2<0xA2, "sub", sub>;
+def MUL16_rr : InstTC16_ALU2<0xE2, "mul", mul>;
 def AND16_rr : InstTC16_ALU2<0x26, "and", and>;
 def OR16_rr  : InstTC16_ALU2<0xA6, "or",  or>;
 def XOR16_rr : InstTC16_ALU2<0xC6, "xor", xor>;
+
+def RSUB16_r : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs1),
+                        "rsub $rd",
+                        [(set (i32 DataRegs:$rd), (sub 0, (i32 DataRegs:$rs1)))]> {
+  bits<4> rd;
+  let Constraints = "$rd = $rs1";
+  let Inst{7-0}   = 0x32;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = 0x5;
+}
+
+def NOT16_r : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs1),
+                       "not $rd",
+                       [(set (i32 DataRegs:$rd), (xor (i32 DataRegs:$rs1), -1))]> {
+  bits<4> rd;
+  let Constraints = "$rd = $rs1";
+  let Inst{7-0}   = 0x46;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = 0x0;
+}
 
 def ADD16_ri : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs1, simm4:$imm4),
                         "add $rd, $imm4",
@@ -222,11 +305,51 @@ def LD16_w : InstTC16<(outs DataRegs:$rd), (ins AddrRegs:$rs1),
   let mayLoad = 1;
 }
 
+def LD16_bu : InstTC16<(outs DataRegs:$rd), (ins AddrRegs:$rs1),
+                       "ld.bu $rd, [$rs1]", []> {
+  bits<4> rd;
+  bits<4> rs1;
+  let Inst{7-0}   = 0x14;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = rs1;
+  let mayLoad = 1;
+}
+
+def LD16_h : InstTC16<(outs DataRegs:$rd), (ins AddrRegs:$rs1),
+                      "ld.h $rd, [$rs1]", []> {
+  bits<4> rd;
+  bits<4> rs1;
+  let Inst{7-0}   = 0x94;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = rs1;
+  let mayLoad = 1;
+}
+
 def ST16_w : InstTC16<(outs), (ins AddrRegs:$rs1, DataRegs:$rs2),
                       "st.w [$rs1], $rs2", []> {
   bits<4> rs1;
   bits<4> rs2;
   let Inst{7-0}   = 0x74;
+  let Inst{11-8}  = rs2;
+  let Inst{15-12} = rs1;
+  let mayStore = 1;
+}
+
+def ST16_b : InstTC16<(outs), (ins AddrRegs:$rs1, DataRegs:$rs2),
+                      "st.b [$rs1], $rs2", []> {
+  bits<4> rs1;
+  bits<4> rs2;
+  let Inst{7-0}   = 0x34;
+  let Inst{11-8}  = rs2;
+  let Inst{15-12} = rs1;
+  let mayStore = 1;
+}
+
+def ST16_h : InstTC16<(outs), (ins AddrRegs:$rs1, DataRegs:$rs2),
+                      "st.h [$rs1], $rs2", []> {
+  bits<4> rs1;
+  bits<4> rs2;
+  let Inst{7-0}   = 0xB4;
   let Inst{11-8}  = rs2;
   let Inst{15-12} = rs1;
   let mayStore = 1;
@@ -785,9 +908,19 @@ def ATOMIC_CMP_SWAP_W32_PSEUDO
 
 let Predicates = [OptForSize], AddedComplexity = 2 in {
 def : Pat<(i32 (load DataRegs:$ptr)),
-          (LD16_w (MOV_A32_rd DataRegs:$ptr))>;
+          (LD16_w (MOV_A16_rd DataRegs:$ptr))>;
+def : Pat<(i32 (zextloadi8 DataRegs:$ptr)),
+          (LD16_bu (MOV_A16_rd DataRegs:$ptr))>;
+def : Pat<(i32 (extloadi8 DataRegs:$ptr)),
+          (LD16_bu (MOV_A16_rd DataRegs:$ptr))>;
+def : Pat<(i32 (sextloadi16 DataRegs:$ptr)),
+          (LD16_h (MOV_A16_rd DataRegs:$ptr))>;
 def : Pat<(store (i32 DataRegs:$val), DataRegs:$ptr),
-          (ST16_w (MOV_A32_rd DataRegs:$ptr), DataRegs:$val)>;
+          (ST16_w (MOV_A16_rd DataRegs:$ptr), DataRegs:$val)>;
+def : Pat<(truncstorei8 (i32 DataRegs:$val), DataRegs:$ptr),
+          (ST16_b (MOV_A16_rd DataRegs:$ptr), DataRegs:$val)>;
+def : Pat<(truncstorei16 (i32 DataRegs:$val), DataRegs:$ptr),
+          (ST16_h (MOV_A16_rd DataRegs:$ptr), DataRegs:$val)>;
 }
 
 def DSYNC : InstTC32<(outs), (ins), "dsync", [(atomic_fence timm, timm)]> {
@@ -848,6 +981,30 @@ def JLT32_rr  : InstTC_BRR<0x3F, 0, "jlt">;
 def JLTU32_rr : InstTC_BRR<0x3F, 1, "jlt.u">;
 def JGE32_rr  : InstTC_BRR<0x7F, 0, "jge">;
 def JGEU32_rr : InstTC_BRR<0x7F, 1, "jge.u">;
+
+def LOOP32 : InstTC32<(outs), (ins AddrRegs:$ra, brtarget15:$disp),
+                      "loop $ra, $disp", []> {
+  bits<4>  ra;
+  bits<15> disp;
+  let Inst{7-0}   = 0xFD;
+  let Inst{11-8}  = 0x0;
+  let Inst{15-12} = ra;
+  let Inst{30-16} = disp;
+  let Inst{31}    = 0;
+  let isBranch = 1;
+  let isTerminator = 1;
+}
+
+def LOOPU32 : InstTC32<(outs), (ins brtarget15:$disp), "loopu $disp", []> {
+  bits<15> disp;
+  let Inst{7-0}   = 0xFD;
+  let Inst{15-8}  = 0x00;
+  let Inst{30-16} = disp;
+  let Inst{31}    = 1;
+  let isBranch = 1;
+  let isTerminator = 1;
+  let isBarrier = 1;
+}
 
 def CALL32 : InstTC32<(outs), (ins calltarget24:$disp), "call $disp", []> {
   bits<24> disp;
@@ -1389,6 +1546,51 @@ def LT_A32_rr : InstTC32_RR<0x01, 0x42, "lt.a", [], DataRegs, AddrRegs>;
 def GE_A32_rr : InstTC32_RR<0x01, 0x43, "ge.a", [], DataRegs, AddrRegs>;
 
 //===----------------------------------------------------------------------===//
+// Packed 16-bit Halfword & Fractional Q-Format DSP Instructions
+//===----------------------------------------------------------------------===//
+
+def ADD_H32_rr  : InstTC32_RR<0x0B, 0x60, "add.h">;
+def SUB_H32_rr  : InstTC32_RR<0x0B, 0x68, "sub.h">;
+def ADDS_H32_rr : InstTC32_RR<0x0B, 0x62, "adds.h">;
+def SUBS_H32_rr : InstTC32_RR<0x0B, 0x6A, "subs.h">;
+
+def MUL_Q32_rr : InstTC32<(outs DataRegs:$rd),
+                          (ins DataRegs:$rs1, DataRegs:$rs2, uimm2:$n),
+                          "mul.q $rd, $rs1, $rs2, $n", []> {
+  bits<4> rd;
+  bits<4> rs1;
+  bits<4> rs2;
+  bits<2> n;
+  let Inst{7-0}   = 0x93;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = rs2;
+  let Inst{17-16} = n;
+  let Inst{27-18} = 0x002;
+  let Inst{31-28} = rd;
+}
+
+class InstTC32_MACQ<bits<8> op1, string mnemonic>
+    : InstTC32<(outs DataRegs:$rd),
+               (ins DataRegs:$acc, DataRegs:$rs1, DataRegs:$rs2, uimm2:$n),
+               !strconcat(mnemonic, " $rd, $acc, $rs1, $rs2, $n"), []> {
+  bits<4> rd;
+  bits<4> acc;
+  bits<4> rs1;
+  bits<4> rs2;
+  bits<2> n;
+  let Inst{7-0}   = op1;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = rs2;
+  let Inst{17-16} = n;
+  let Inst{23-18} = 0x02;
+  let Inst{27-24} = acc;
+  let Inst{31-28} = rd;
+}
+
+def MADD_Q32_rrr : InstTC32_MACQ<0x43, "madd.q">;
+def MSUB_Q32_rrr : InstTC32_MACQ<0x63, "msub.q">;
+
+//===----------------------------------------------------------------------===//
 // Hardware Single-Precision FPU Instructions (TC1.6.2: Inst{18-16} = 0H)
 //===----------------------------------------------------------------------===//
 
@@ -1588,6 +1790,24 @@ def QSEEDF32_r : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1),
   let Inst{31-28} = rd;
 }
 
+class InstTC162_F32_RR<bits<8> op2, string mnemonic>
+    : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
+               !strconcat(mnemonic, " $rd, $rs1, $rs2"), []> {
+  bits<4> rd;
+  bits<4> rs1;
+  bits<4> rs2;
+  let Inst{7-0}   = 0x4B;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = rs2;
+  let Inst{19-16} = 0x0;
+  let Inst{27-20} = op2;
+  let Inst{31-28} = rd;
+}
+
+def FTOQ31_r  : InstTC162_F32_RR<0x11, "ftoq31">;
+def FTOQ31Z_r : InstTC162_F32_RR<0x18, "ftoq31z">;
+def Q31TOF_r  : InstTC162_F32_RR<0x15, "q31tof">;
+
 def UPDFL32_r : InstTC32<(outs), (ins DataRegs:$rs1), "updfl $rs1", []> {
   bits<4> rs1;
   let Inst{7-0}   = 0x4B;
@@ -1724,8 +1944,13 @@ def ITOF32_TC18_r  : InstTC18_F32_Unary<0x14, "itof",
 def UTOF32_TC18_r  : InstTC18_F32_Unary<0x16, "utof",
     [(set (f32 DataRegs:$rd), (uint_to_fp (i32 DataRegs:$rs1)))]>;
 def QSEEDF32_TC18_r : InstTC18_F32_Unary<0x19, "qseed.f">;
-def HPTOF32_TC18_r  : InstTC18_F32_Unary<0x24, "hptof">;
-def FTOHP32_TC18_r  : InstTC18_F32_Unary<0x25, "ftohp">;
+def HPTOF32_TC18_r  : InstTC18_F32_Unary<0x24, "hptof",
+    [(set (f32 DataRegs:$rd), (f16_to_fp (i32 DataRegs:$rs1)))]>;
+def FTOHP32_TC18_r  : InstTC18_F32_Unary<0x25, "ftohp",
+    [(set (i32 DataRegs:$rd), (fp_to_f16 (f32 DataRegs:$rs1)))]>;
+def FTOQ31_TC18_r   : InstTC18_F32_RR<0x11, "ftoq31">;
+def FTOQ31Z_TC18_r  : InstTC18_F32_RR<0x18, "ftoq31z">;
+def Q31TOF_TC18_r   : InstTC18_F32_RR<0x15, "q31tof">;
 
 def UPDFL32_TC18_r : InstTC32<(outs), (ins DataRegs:$rs1), "updfl $rs1", []> {
   bits<4> rs1;
@@ -1760,9 +1985,9 @@ def : Pat<(store (f32 DataRegs:$val), (add DataRegs:$ptr, simm10_imm:$off)),
 
 let Predicates = [HasFPU, OptForSize], AddedComplexity = 2 in {
 def : Pat<(f32 (load DataRegs:$ptr)),
-          (LD16_w (MOV_A32_rd DataRegs:$ptr))>;
+          (LD16_w (MOV_A16_rd DataRegs:$ptr))>;
 def : Pat<(store (f32 DataRegs:$val), DataRegs:$ptr),
-          (ST16_w (MOV_A32_rd DataRegs:$ptr), DataRegs:$val)>;
+          (ST16_w (MOV_A16_rd DataRegs:$ptr), DataRegs:$val)>;
 }
 
 def : Pat<(f32 (select (i32 DataRegs:$cond), (f32 DataRegs:$tval),

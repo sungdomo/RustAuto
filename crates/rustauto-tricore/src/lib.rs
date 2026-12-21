@@ -339,3 +339,166 @@ macro_rules! tricore_hv_isr {
         }
     };
 }
+
+/// Packed 16-bit halfword and Q-format fractional DSP wrappers.
+pub mod dsp {
+    /// Packed two-lane 16-bit wrapping addition (`add.h`).
+    #[inline(always)]
+    pub fn add_h(a: u32, b: u32) -> u32 {
+        let out: u32;
+        unsafe {
+            core::arch::asm!(
+                "add.h {dst}, {a}, {b}",
+                dst = out(reg_data) out,
+                a = in(reg_data) a,
+                b = in(reg_data) b,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        out
+    }
+
+    /// Packed two-lane 16-bit wrapping subtraction (`sub.h`).
+    #[inline(always)]
+    pub fn sub_h(a: u32, b: u32) -> u32 {
+        let out: u32;
+        unsafe {
+            core::arch::asm!(
+                "sub.h {dst}, {a}, {b}",
+                dst = out(reg_data) out,
+                a = in(reg_data) a,
+                b = in(reg_data) b,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        out
+    }
+
+    /// Packed two-lane 16-bit signed saturating addition (`adds.h`).
+    #[inline(always)]
+    pub fn adds_h(a: u32, b: u32) -> u32 {
+        let out: u32;
+        unsafe {
+            core::arch::asm!(
+                "adds.h {dst}, {a}, {b}",
+                dst = out(reg_data) out,
+                a = in(reg_data) a,
+                b = in(reg_data) b,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        out
+    }
+
+    /// Packed two-lane 16-bit signed saturating subtraction (`subs.h`).
+    #[inline(always)]
+    pub fn subs_h(a: u32, b: u32) -> u32 {
+        let out: u32;
+        unsafe {
+            core::arch::asm!(
+                "subs.h {dst}, {a}, {b}",
+                dst = out(reg_data) out,
+                a = in(reg_data) a,
+                b = in(reg_data) b,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        out
+    }
+
+    /// 32x32 fractional multiply (`mul.q d[c], d[a], d[b], n`) with left-shift `n` (0 or 1).
+    #[inline(always)]
+    pub fn mul_q<const SHIFT: u8>(a: i32, b: i32) -> i32 {
+        const {
+            assert!(SHIFT <= 1, "mul.q shift must be 0 or 1");
+        }
+        let out: i32;
+        unsafe {
+            core::arch::asm!(
+                "mul.q {dst}, {a}, {b}, {n}",
+                dst = out(reg_data) out,
+                a = in(reg_data) a,
+                b = in(reg_data) b,
+                n = const SHIFT,
+                options(pure, nomem, nostack),
+            );
+        }
+        out
+    }
+
+    /// Fractional multiply-add (`madd.q d[c], d[d], d[a], d[b], n`).
+    #[inline(always)]
+    pub fn madd_q<const SHIFT: u8>(acc: i32, a: i32, b: i32) -> i32 {
+        const {
+            assert!(SHIFT <= 1, "madd.q shift must be 0 or 1");
+        }
+        let out: i32;
+        unsafe {
+            core::arch::asm!(
+                "madd.q {dst}, {acc}, {a}, {b}, {n}",
+                dst = out(reg_data) out,
+                acc = in(reg_data) acc,
+                a = in(reg_data) a,
+                b = in(reg_data) b,
+                n = const SHIFT,
+                options(pure, nomem, nostack),
+            );
+        }
+        out
+    }
+
+    /// Fractional multiply-subtract (`msub.q d[c], d[d], d[a], d[b], n`).
+    #[inline(always)]
+    pub fn msub_q<const SHIFT: u8>(acc: i32, a: i32, b: i32) -> i32 {
+        const {
+            assert!(SHIFT <= 1, "msub.q shift must be 0 or 1");
+        }
+        let out: i32;
+        unsafe {
+            core::arch::asm!(
+                "msub.q {dst}, {acc}, {a}, {b}, {n}",
+                dst = out(reg_data) out,
+                acc = in(reg_data) acc,
+                a = in(reg_data) a,
+                b = in(reg_data) b,
+                n = const SHIFT,
+                options(pure, nomem, nostack),
+            );
+        }
+        out
+    }
+
+    /// Convert `f32` to Q31 fixed-point truncated toward zero (`ftoq31z`).
+    #[cfg(target_feature = "fpu")]
+    #[inline(always)]
+    pub fn ftoq31z(val: f32, scale: i32) -> i32 {
+        let out: i32;
+        unsafe {
+            core::arch::asm!(
+                "ftoq31z {dst}, {val}, {scale}",
+                dst = out(reg_data) out,
+                val = in(reg_data) val,
+                scale = in(reg_data) scale,
+                options(pure, nomem, nostack),
+            );
+        }
+        out
+    }
+
+    /// Convert Q31 fixed-point to `f32` (`q31tof`).
+    #[cfg(target_feature = "fpu")]
+    #[inline(always)]
+    pub fn q31tof(val: i32, scale: i32) -> f32 {
+        let out: f32;
+        unsafe {
+            core::arch::asm!(
+                "q31tof {dst}, {val}, {scale}",
+                dst = out(reg_data) out,
+                val = in(reg_data) val,
+                scale = in(reg_data) scale,
+                options(pure, nomem, nostack),
+            );
+        }
+        out
+    }
+}

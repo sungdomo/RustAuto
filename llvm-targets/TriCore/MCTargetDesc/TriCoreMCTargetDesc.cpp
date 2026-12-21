@@ -42,6 +42,14 @@ static MCRegisterInfo *createTriCoreMCRegisterInfo(const Triple &TT) {
 static MCSubtargetInfo *createTriCoreMCSubtargetInfo(const Triple &TT,
                                                      StringRef CPU,
                                                      StringRef FS) {
+  if (CPU.empty() && FS.empty()) {
+    // ModuleSymbolTable::CollectAsmSymbols (ThinLTO) and llvm-objdump without
+    // --mcpu query MCSubtargetInfo with empty CPU/FS. Default to tc49x + tc162
+    // so module-level asm (e.g. rfh/hvcall) parses and both TC1.6.2 (0H) and
+    // TC1.8 (1H/2H) disjoint FPU encodings disassemble cleanly.
+    return createTriCoreMCSubtargetInfoImpl(TT, "tc49x", /*TuneCPU=*/"tc49x",
+                                            "+tc162");
+  }
   return createTriCoreMCSubtargetInfoImpl(TT, CPU, /*TuneCPU=*/CPU, FS);
 }
 

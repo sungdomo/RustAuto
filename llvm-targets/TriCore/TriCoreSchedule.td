@@ -57,8 +57,10 @@ def : InstRW<[WriteTC18ALU], (instregex
   "^CLZ32_r$", "^CLO32_r$", "^CLS32_r$", "^POPCNT32_r$",
   "^DEXTR32_rri$", "^DEXTR32_rrr$", "^SHUFFLE32_ri$",
   "^EXTR32_ri$", "^EXTRU32_ri$", "^INSERT32_rri$",
-  "^ADD16_rr$", "^ADD16_ri$", "^SUB16_rr$",
+  "^ADD16_rr$", "^ADD16_ri$", "^SUB16_rr$", "^RSUB16_r$", "^NOT16_r$",
+  "^SH16_ri$", "^CMOV16_rr$", "^CMOVN16_rr$",
   "^AND16_rr$", "^OR16_rr$", "^XOR16_rr$",
+  "^ADD_H32_rr$", "^SUB_H32_rr$", "^ADDS_H32_rr$", "^SUBS_H32_rr$",
   "^MFCR32$", "^MTCR32$", "^MFDCR32$", "^MTDCR32$",
   "^ENABLE$", "^DISABLE$", "^DISABLE_d$", "^RESTORE_d$",
   "^SVLCX32$", "^RSLCX32$", "^WAIT32$", "^LSYNC32$",
@@ -66,34 +68,38 @@ def : InstRW<[WriteTC18ALU], (instregex
 )>;
 
 def : InstRW<[WriteTC18Mul], (instrs
-  MUL32_rr, MUL64_rr, MULU64_rr,
+  MUL16_rr, MUL32_rr, MUL64_rr, MULU64_rr,
   MADD32_rrr, MSUB32_rrr,
-  MADD64_rrr, MADDU64_rrr, MSUB64_rrr, MSUBU64_rrr
+  MADD64_rrr, MADDU64_rrr, MSUB64_rrr, MSUBU64_rrr,
+  MUL_Q32_rr, MADD_Q32_rrr, MSUB_Q32_rrr
 )>;
 def : InstRW<[WriteTC18Div], (instrs DIV32_rr, DIVU32_rr)>;
 def : InstRW<[WriteTC18Div64], (instrs DIV64_rr, DIV64U_rr, REM64_rr, REM64U_rr)>;
 
 def : InstRW<[WriteTC18Addr], (instrs
-  MOV_AA16, MOV_A32_rd, MOV_D32_ra, MOVH_A32_ri, LEA32,
+  MOV_AA16, MOV_A16_rd, MOV_A16_ri, SUB_A16_sp,
+  MOV_A32_rd, MOV_D32_ra, MOVH_A32_ri, LEA32,
   ADD_A32_rr, SUB_A32_rr, ADDSC_A32,
   EQ_A32_rr, NE_A32_rr, LT_A32_rr, GE_A32_rr
 )>;
 
-def : InstRW<[WriteTC18Load], (instregex "^LD16_w$", "^LD32_", "^SWAP32_w$",
+def : InstRW<[WriteTC18Load], (instregex "^LD16_", "^LD32_", "^SWAP32_w$",
                                           "^CMPSWAP32_w$", "^LDMST32$",
                                           "^SWAPMSK32_w$")>;
-def : InstRW<[WriteTC18Store], (instregex "^ST16_w$", "^ST32_",
+def : InstRW<[WriteTC18Store], (instregex "^ST16_", "^ST32_",
                                            "^CACHEA_", "^CACHEI_")>;
 
 def : InstRW<[WriteTC18Br], (instrs
   RET16, RFE16, RFM32, RFH32, SYSCALL32, HVCALL32,
   J32, JEQ32_rr, JNE32_rr, JLT32_rr, JLTU32_rr, JGE32_rr, JGEU32_rr,
+  LOOP32, LOOPU32,
   CALL32, CALLI32_a, JI16_a
 )>;
 
 def : InstRW<[WriteTC18FPU], (instrs
   ADDF32_rr, SUBF32_rr, MULF32_rr, MADDF32_rrr, MSUBF32_rrr, CMPF32_rr,
   FTOIZ32_r, ITOF32_r, UTOF32_r, FTOUZ32_r, QSEEDF32_r, UPDFL32_r,
+  FTOQ31_r, FTOQ31Z_r, Q31TOF_r,
   ADDF32_TC18_rr, SUBF32_TC18_rr, MULF32_TC18_rr,
   MADDF32_TC18_rrr, MSUBF32_TC18_rrr, CMPF32_TC18_rr,
   ABSF32_TC18_r, NEGF32_TC18_r, MAXF32_TC18_rr, MINF32_TC18_rr,
@@ -101,6 +107,7 @@ def : InstRW<[WriteTC18FPU], (instrs
   FTOUZ32_TC18_r, FTOU32_TC18_r,
   ITOF32_TC18_r, UTOF32_TC18_r,
   FTOHP32_TC18_r, HPTOF32_TC18_r,
+  FTOQ31_TC18_r, FTOQ31Z_TC18_r, Q31TOF_TC18_r,
   QSEEDF32_TC18_r, UPDFL32_TC18_r
 )>;
 def : InstRW<[WriteTC18FDiv], (instrs DIVF32_rr, DIVF32_TC18_rr)>;

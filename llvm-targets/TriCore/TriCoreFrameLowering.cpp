@@ -85,6 +85,12 @@ void TriCoreFrameLowering::emitPrologue(MachineFunction &MF,
   if (StackSize == 0)
     return;
 
+  if (MF.getFunction().hasOptSize() && StackSize <= 255) {
+    BuildMI(MBB, MBBI, DL, TII->get(TriCore::SUB_A16_sp))
+        .addImm(static_cast<int64_t>(StackSize));
+    return;
+  }
+
   emitStackAdjustment(MBB, MBBI, DL, TII, -static_cast<int64_t>(StackSize));
 }
 

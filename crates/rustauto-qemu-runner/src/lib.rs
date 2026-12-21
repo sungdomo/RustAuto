@@ -697,7 +697,7 @@ mod tests {
     fn test_tricore_phase6_tc162_on_qemu() {
         run_validation_tricore_elf(
             "build/rustc/tricore_phase6_tc162_qemu.elf",
-            0xaa82_547e,
+            0x8a77_54ae,
             1200,
         );
     }

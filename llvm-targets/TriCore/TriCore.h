@@ -26,6 +26,10 @@ enum NodeType : unsigned {
   SETCC,
   FCMP,
   DFCMP,
+  DIV64,
+  DIV64U,
+  REM64,
+  REM64U,
   HI,
   LO,
 };
