@@ -1,6 +1,6 @@
-# RustAuto Compiler Architecture (Path A)
+# RustAuto Compiler Architecture
 
-RustAuto implements **Path A**: an upstream-aligned `rustc` LTS frontend (Rust 1.100.x baseline) paired with out-of-tree **LLVM 22.x** target backends for **Infineon TriCore** (`TC1.6.2` / `TC1.8`) and **Renesas RH850** (`G3M` / `G3KH` / `G4MH`).
+RustAuto pairs an upstream-aligned `rustc` frontend (`1.100.0`) with out-of-tree **LLVM 22** (`llvmorg-22.1.8`) target backends for **Infineon TriCore** (`TC1.6.2` / `TC1.8`) and **Renesas RH850** (`G3M` / `G3KH` / `G4MH`).
 
 ## 1. End-to-End Compilation Pipeline
 
@@ -8,7 +8,7 @@ RustAuto implements **Path A**: an upstream-aligned `rustc` LTS frontend (Rust 1
   Rust Source (.rs) + core + compiler-builtins
           │
           ▼
-    rustc Frontend (pinned 1.100.x LTS)
+    rustc Frontend (pinned 1.100.0)
     • Custom target specs:
         targets/tricore-tc162-unknown-none-eabi.json
         targets/tricore-tc18-unknown-none-eabi.json
@@ -21,8 +21,8 @@ RustAuto implements **Path A**: an upstream-aligned `rustc` LTS frontend (Rust 1
     ├── llvm-targets/TriCore/  (Split D/A regalloc, CSA FrameLowering, dsync/isync atomics)
     └── llvm-targets/RH850/    (GPR32, prepare/dispose, ldl.w/stc.w atomics, G4MH SIMD/FPU)
           │
-          ├── Phase 1 (Bootstrap): AsmPrinter (.s) ─► Vendor/GNU Assembler (verification)
-          └── Phase 2 (Commercial): LLVM MC Direct ELF (.o) + DWARF
+          ├── AsmPrinter (.s) ─► Assembly inspection & verification
+          └── LLVM MC Direct ELF (.o) + DWARF (primary build path)
                                            │
                                            ▼
                       LLD (rust-lld) or Vendor Linker (TASKING / CC-RH)
@@ -30,9 +30,9 @@ RustAuto implements **Path A**: an upstream-aligned `rustc` LTS frontend (Rust 1
                       • Outputs .elf / .hex / .srec for ADS, CS+, e² studio, TRACE32
 ```
 
-## 2. Why Direct ELF Emission via LLVM MC Is Mandatory for Commercial Builds
+## 2. Why Direct ELF Emission via LLVM MC Is Mandatory
 
-While Phase 1 uses assembly emission (`.s`) for rapid instruction-selection verification, **direct ELF object emission (`.o`) via `MCCodeEmitter` + `MCObjectWriter` is mandatory** for commercial product builds:
+While assembly emission (`.s`) is supported for instruction-selection inspection and testing, **direct ELF object emission (`.o`) via `MCCodeEmitter` + `MCObjectWriter` is the primary build path**:
 
 1. **Vendor Assembler Dialect Divergence**:
    - TriCore GNU `as`, TASKING `astc`, and Green Hills use incompatible pseudo-ops, register prefixes, and relocation modifiers.
