@@ -56,6 +56,9 @@ if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/lld" ]]; then
 elif [[ -x "${HOST_BIN_SRC}/rust-lld" ]]; then
   cp -f "${HOST_BIN_SRC}/rust-lld" "${PREFIX}/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
 fi
+if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/llvm-objdump" ]]; then
+  cp -f "${ROOT_DIR}/build/llvm-rustc/bin/llvm-objdump" "${PREFIX}/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objdump"
+fi
 
 for tgt in "${TARGETS[@]}"; do
   src_dir="${ROOT_DIR}/build/sysroot/${tgt}"

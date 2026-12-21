@@ -114,6 +114,7 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
                                          const RH850Subtarget &STI)
     : TargetLowering(TM, STI), Subtarget(STI) {
   addRegisterClass(MVT::i32, &RH850::GPRRegClass);
+  addRegisterClass(MVT::Untyped, &RH850::GPR64RegClass);
   if (STI.hasFPU()) {
     addRegisterClass(MVT::f32, &RH850::GPRRegClass);
     addRegisterClass(MVT::f64, &RH850::GPR64RegClass);
@@ -349,6 +350,13 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
           ISD::CTPOP, ISD::ROTL, ISD::ROTR})
       setOperationAction(Opc, MVT::v4i32, Expand);
   }
+}
+
+TargetLowering::ConstraintType
+RH850TargetLowering::getConstraintType(StringRef Constraint) const {
+  if (Constraint.size() == 1 && Constraint[0] == 'w' && Subtarget.hasSIMD())
+    return C_RegisterClass;
+  return TargetLowering::getConstraintType(Constraint);
 }
 
 std::pair<unsigned, const TargetRegisterClass *>

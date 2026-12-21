@@ -7,7 +7,7 @@ use core::panic::PanicInfo;
 use core::simd::num::{SimdFloat, SimdInt};
 use core::simd::{f32x4, i32x4};
 use rustauto_rh850::{
-    cache, hvtrap, ldm_gsr, ldsr, pref, rh850_banked_isr, rh850_ei_isr, rh850_fe_isr, sr,
+    cache, callt, hvtrap, ldm_gsr, ldsr, pref, rh850_banked_isr, rh850_ei_isr, rh850_fe_isr, sr,
     stm_gsr, stsr, syncm,
 };
 
@@ -53,6 +53,7 @@ pub extern "C" fn rh850_5d_hal_ops(buf: &mut [u32; 8]) -> u32 {
         ldsr::<{ sr::EIWR.0 }, { sr::EIWR.1 }>(peid);
         cache::<0>(buf.as_ptr().cast());
         pref::<0>(buf.as_ptr().cast());
+        callt::<3>();
         hvtrap::<1>();
         stm_gsr(buf.as_mut_ptr());
         ldm_gsr(buf.as_ptr());
@@ -81,17 +82,56 @@ pub fn rh850_5d_simd(a: f32x4, b: f32x4, iv: i32x4) -> i32x4 {
     unsafe { sum.to_int_unchecked() }
 }
 
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn rh850_5d_mac(acc: i64, a: i32, b: i32) -> i64 {
+    black_box(acc).wrapping_add((black_box(a) as i64).wrapping_mul(black_box(b) as i64))
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn rh850_5d_macu(acc: u64, a: u32, b: u32) -> u64 {
+    black_box(acc).wrapping_add((black_box(a) as u64).wrapping_mul(black_box(b) as u64))
+}
+
+#[inline(never)]
+pub fn rh850_5d_wreg_asm(a: f32x4, b: f32x4) -> f32x4 {
+    let out: f32x4;
+    unsafe {
+        core::arch::asm!(
+            "addf.s4 {b}, {a}, {out}",
+            a = in(wreg) a,
+            b = in(wreg) b,
+            out = out(wreg) out,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    out
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_main() -> u32 {
     let mut gsr_buf = [0u32; 8];
     let peid = rh850_5d_hal_ops(&mut gsr_buf);
     let b = rh850_5d_bins(0x1234_5678, 0xAB);
     let d = rh850_5d_div(-99, 7, 100, 3);
+    let m = rh850_5d_mac(10, -3, 7) as u32;
+    let mu = rh850_5d_macu(10, 3, 7) as u32;
     let v = rh850_5d_simd(
         f32x4::from_array([1.0, 2.0, 3.0, 4.0]),
         f32x4::from_array([0.5, 1.5, 2.5, 3.5]),
         i32x4::from_array([2, 2, 2, 2]),
     );
     let va = v.to_array();
-    peid.wrapping_add(b).wrapping_add(d).wrapping_add(va[0] as u32)
+    let wa = rh850_5d_wreg_asm(
+        f32x4::from_array([1.0, 2.0, 3.0, 4.0]),
+        f32x4::from_array([5.0, 6.0, 7.0, 8.0]),
+    )
+    .to_array();
+    peid.wrapping_add(b)
+        .wrapping_add(d)
+        .wrapping_add(m)
+        .wrapping_add(mu)
+        .wrapping_add(va[0] as u32)
+        .wrapping_add(wa[0] as u32)
 }

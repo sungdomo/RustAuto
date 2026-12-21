@@ -69,32 +69,15 @@ void RH850InstPrinter::printRegList(const MCInst *MI, unsigned OpNo,
 
 void RH850InstPrinter::printFloatCond(const MCInst *MI, unsigned OpNo,
                                       raw_ostream &O) {
-  switch (MI->getOperand(OpNo).getImm()) {
-  case 1:
-    O << "un";
-    break;
-  case 2:
-    O << "eq";
-    break;
-  case 3:
-    O << "ueq";
-    break;
-  case 4:
-    O << "olt";
-    break;
-  case 5:
-    O << "ult";
-    break;
-  case 6:
-    O << "ole";
-    break;
-  case 7:
-    O << "ule";
-    break;
-  default:
-    O << MI->getOperand(OpNo).getImm();
-    break;
-  }
+  static constexpr const char *Names[16] = {
+      "f",  "un",   "eq",  "ueq", "olt", "ult", "ole", "ule",
+      "sf", "ngle", "seq", "ngl", "lt",  "nge", "le",  "ngt",
+  };
+  int64_t FC = MI->getOperand(OpNo).getImm();
+  if (FC >= 0 && FC < 16)
+    O << Names[FC];
+  else
+    O << FC;
 }
 
 void RH850InstPrinter::printCondCode(const MCInst *MI, unsigned OpNo,

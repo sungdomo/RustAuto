@@ -403,6 +403,32 @@ index e7d636841..768145cb8 100644
    (TT.isSystemZ() && !TT.isOSzOS())
  }]>;
  
+diff --git a/llvm/include/llvm/Object/ELFObjectFile.h b/llvm/include/llvm/Object/ELFObjectFile.h
+index ca4135742..1e4e68b38 100644
+--- a/llvm/include/llvm/Object/ELFObjectFile.h
++++ b/llvm/include/llvm/Object/ELFObjectFile.h
+@@ -1309,6 +1309,10 @@ StringRef ELFObjectFile<ELFT>::getFileFormatName() const {
+       return "elf32-mips";
+     case ELF::EM_MSP430:
+       return "elf32-msp430";
++    case ELF::EM_TRICORE:
++      return "elf32-tricore";
++    case ELF::EM_V800:
++      return "elf32-rh850";
+     case ELF::EM_PPC:
+       return (IsLittleEndian ? "elf32-powerpcle" : "elf32-powerpc");
+     case ELF::EM_RISCV:
+@@ -1393,6 +1397,10 @@ template <class ELFT> Triple::ArchType ELFObjectFile<ELFT>::getArch() const {
+     }
+   case ELF::EM_MSP430:
+     return Triple::msp430;
++  case ELF::EM_TRICORE:
++    return Triple::tricore;
++  case ELF::EM_V800:
++    return Triple::rh850;
+   case ELF::EM_PPC:
+     return IsLittleEndian ? Triple::ppcle : Triple::ppc;
+   case ELF::EM_PPC64:
 diff --git a/llvm/include/llvm/TargetParser/Triple.h b/llvm/include/llvm/TargetParser/Triple.h
 index 9c83abeeb..1f3b45830 100644
 --- a/llvm/include/llvm/TargetParser/Triple.h

@@ -44,10 +44,15 @@ def callseq_end   : SDNode<"ISD::CALLSEQ_END", SDT_RH850CallSeqEnd,
 def uimm1  : Operand<i32>;
 def uimm2  : Operand<i32>;
 def uimm3  : Operand<i32>;
-def simm4  : Operand<i32>;
-def simm5  : Operand<i32>;
+def simm4  : Operand<i32> {
+  let DecoderMethod = "decodeSimm4";
+}
+def simm5  : Operand<i32> {
+  let DecoderMethod = "decodeSimm5";
+}
 def uimm4  : Operand<i32>;
 def uimm5  : Operand<i32>;
+def uimm6  : Operand<i32>;
 def uimm7  : Operand<i32>;
 def uimm8  : Operand<i32>;
 def uimm12 : Operand<i32>;
@@ -56,10 +61,16 @@ def uimm5_h_ep : Operand<i32>;
 def uimm7_ep : Operand<i32>;
 def uimm8_h_ep : Operand<i32>;
 def uimm7_w : Operand<i32>;
-def simm16 : Operand<i32>;
+def simm16 : Operand<i32> {
+  let DecoderMethod = "decodeSimm16";
+}
 def uimm16 : Operand<i32>;
-def simm23 : Operand<i32>;
-def simm32 : Operand<i32>;
+def simm23 : Operand<i32> {
+  let DecoderMethod = "decodeSimm23";
+}
+def simm32 : Operand<i32> {
+  let DecoderMethod = "decodeSimm32";
+}
 
 def cond4 : Operand<i32> {
   let PrintMethod = "printCondCode";
@@ -75,15 +86,19 @@ def fcond4 : Operand<i32> {
 
 def brtarget9 : Operand<OtherVT> {
   let EncoderMethod = "getBranch9TargetOpValue";
+  let DecoderMethod = "decodeBrTarget9";
 }
 def brtarget17 : Operand<OtherVT> {
   let EncoderMethod = "getBranch17TargetOpValue";
+  let DecoderMethod = "decodeBrTarget17";
 }
 def brtarget22 : Operand<OtherVT> {
   let EncoderMethod = "getBranch22TargetOpValue";
+  let DecoderMethod = "decodeBrTarget22";
 }
 def calltarget22 : Operand<i32> {
   let EncoderMethod = "getBranch22TargetOpValue";
+  let DecoderMethod = "decodeBrTarget22";
 }
 def sym32 : Operand<i32> {
   let EncoderMethod = "getImm32OpValue";
@@ -862,7 +877,53 @@ def BINS32 : InstRH32<(outs GPR:$reg2_out),
                       (ins GPR:$reg2, GPR:$reg1, uimm5:$pos, uimm5:$width),
                       "bins $reg1, $pos, $width, $reg2_out", []> {
   let Constraints = "$reg2_out = $reg2";
-  let Inst{31-0} = 0; // encoded in RH850MCCodeEmitter
+  let isCodeGenOnly = 1;
+  let Inst{31-0} = 0; // encoded in RH850MCCodeEmitter, decoded in RH850Disassembler
+}
+
+def MAC32 : InstRH32<(outs GPR64:$reg4),
+                     (ins GPR:$reg1, GPR:$reg2, GPR64:$reg3),
+                     "mac $reg1, $reg2, $reg3, $reg4", []> {
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  bits<5> reg4;
+  let Inst{31-28} = reg3{4-1};
+  let Inst{27-21} = 0b0011110;
+  let Inst{20-17} = reg4{4-1};
+  let Inst{16}    = 0;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+
+def MACU32 : InstRH32<(outs GPR64:$reg4),
+                      (ins GPR:$reg1, GPR:$reg2, GPR64:$reg3),
+                      "macu $reg1, $reg2, $reg3, $reg4", []> {
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  bits<5> reg4;
+  let Inst{31-28} = reg3{4-1};
+  let Inst{27-21} = 0b0011111;
+  let Inst{20-17} = reg4{4-1};
+  let Inst{16}    = 0;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+}
+
+let isCall = 1, hasSideEffects = 1 in
+def CALLT16 : InstRH16<(outs), (ins uimm6:$imm6), "callt $imm6", []> {
+  bits<6> imm6;
+  let Inst{15-6} = 0b0000001000;
+  let Inst{5-0}  = imm6;
+}
+
+let isReturn = 1, isTerminator = 1, isBarrier = 1, hasSideEffects = 1 in
+def CTRET32 : InstRH32<(outs), (ins), "ctret", []> {
+  let Inst{31-16} = 0x0144;
+  let Inst{15-0}  = 0x07E0;
 }
 
 def SATADD32_rrr : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2, GPR:$reg1),
@@ -1990,6 +2051,7 @@ def MOV48_sym : InstRH48<(outs GPR:$reg1), (ins sym32:$sym),
                          "mov $sym, $reg1", []> {
   bits<5>  reg1;
   bits<32> sym;
+  let isCodeGenOnly = 1;
   let Inst{47-16} = sym;
   let Inst{15-11} = 0b00000;
   let Inst{10-5}  = 0b110001;
@@ -2241,6 +2303,7 @@ def LDV_W_LANE : InstRH48<(outs WR:$wreg3),
   bits<5>  reg1;
   bits<5>  wreg3;
   bits<16> disp;
+  let isCodeGenOnly = 1;
   let Constraints = "$wreg3 = $wreg3_in";
   let Inst{47-34} = disp{15-2};
   let Inst{33-32} = 0b00;

@@ -143,6 +143,20 @@ pub unsafe fn fetrap<const VEC: u8>() {
 }
 
 #[inline(always)]
+pub unsafe fn callt<const IDX: u8>() {
+    const {
+        assert!(IDX < 64, "callt table index must be in 0..63");
+    }
+    unsafe {
+        core::arch::asm!(
+            "callt {idx}",
+            idx = const IDX,
+            options(nostack),
+        );
+    }
+}
+
+#[inline(always)]
 pub unsafe fn syscall<const VEC: u8>() {
     unsafe {
         core::arch::asm!(

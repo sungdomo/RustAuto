@@ -406,6 +406,7 @@ bool RH850AsmParser::matchAndEmitInstruction(
                        .Case("ei", RH850::EI)
                        .Case("eiret", RH850::EIRET)
                        .Case("feret", RH850::FERET)
+                       .Case("ctret", RH850::CTRET32)
                        .Case("rie", RH850::RIE16)
                        .Case("halt", RH850::HALT)
                        .Case("snooze", RH850::SNOOZE)
@@ -439,6 +440,28 @@ bool RH850AsmParser::matchAndEmitInstruction(
       return Parser.Error(op(1).getStartLoc(), "syscall vector must be in [0, 255]");
     Inst.setOpcode(RH850::SYSCALL32);
     Inst.addOperand(MCOperand::createImm(Vec));
+  } else if (Mnemonic == "callt" && Operands.size() == 2 && op(1).isImm()) {
+    int64_t Idx = 0;
+    if (!op(1).evalConstImm(Idx) || Idx < 0 || Idx > 63)
+      return Parser.Error(op(1).getStartLoc(), "callt index must be in [0, 63]");
+    Inst.setOpcode(RH850::CALLT16);
+    Inst.addOperand(MCOperand::createImm(Idx));
+  } else if ((Mnemonic == "mac" || Mnemonic == "macu") &&
+             Operands.size() == 5 && op(1).isReg() && op(2).isReg() &&
+             op(3).isReg() && op(4).isReg()) {
+    MCRegister Pair3 = gprToGPR64(op(3).getReg());
+    MCRegister Pair4 = gprToGPR64(op(4).getReg());
+    if (!Pair3)
+      return Parser.Error(op(3).getStartLoc(),
+                          Mnemonic + " requires even register pair (r6..r28) for reg3");
+    if (!Pair4)
+      return Parser.Error(op(4).getStartLoc(),
+                          Mnemonic + " requires even register pair (r6..r28) for reg4");
+    Inst.setOpcode(Mnemonic == "mac" ? RH850::MAC32 : RH850::MACU32);
+    Inst.addOperand(MCOperand::createReg(Pair4));
+    Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createReg(Pair3));
   } else if (Mnemonic == "hvtrap" && Operands.size() == 2 && op(1).isImm()) {
     if (!getSTI().hasFeature(RH850::FeatureHV))
       return Parser.Error(IDLoc, "hvtrap requires +hv target feature");

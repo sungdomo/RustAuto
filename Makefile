@@ -44,6 +44,11 @@ verify-tblgen:
 			-o build/tblgen/RH850/RH850Gen$${out_name}.inc; \
 		test -s build/tblgen/RH850/RH850Gen$${out_name}.inc; \
 	done
+	@echo "[llvm-tblgen RH850] -gen-disassembler"
+	$(LLVM_TBLGEN) -gen-disassembler -I llvm-targets/RH850 -I $(LLVM_INC) \
+		llvm-targets/RH850/RH850.td \
+		-o build/tblgen/RH850/RH850Gendisasm.inc
+	test -s build/tblgen/RH850/RH850Gendisasm.inc
 	@echo "TableGen verification passed for TriCore and RH850."
 
 test:
@@ -428,12 +433,16 @@ test-rh850-isa: test-link build-rh850-hal
 	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh-fxu -filetype=obj tests/codegen/rh850_phase5d_fxu_isa.s -o build/codegen/rh850_phase5d_fxu_isa.o
 	build/llvm-rustc/bin/lld -flavor gnu -e rh850_phase5d_ep_test build/codegen/rh850_phase5d_fxu_isa.o -o build/codegen/rh850_phase5d_fxu_isa.elf
 	! printf "\taddf.s4 wr1, wr2, wr3\n" | $(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj - -o /dev/null 2>/dev/null
-	@set -e; for insn in "sld\.b[[:space:]]+12\[ep\], r6" "sld\.bu[[:space:]]+15\[ep\], r7" "sld\.h[[:space:]]+24\[ep\], r8" "sld\.hu[[:space:]]+30\[ep\], r9" "sst\.b[[:space:]]+r6, 13\[ep\]" "sst\.h[[:space:]]+r8, 26\[ep\]"; do \
+	@set -e; for insn in "sld\.b[[:space:]]+12\[ep\], r6" "sld\.bu[[:space:]]+15\[ep\], r7" "sld\.h[[:space:]]+24\[ep\], r8" "sld\.hu[[:space:]]+30\[ep\], r9" "sst\.b[[:space:]]+r6, 13\[ep\]" "sst\.h[[:space:]]+r8, 26\[ep\]" "mac[[:space:]]+r6, r7, r8, r10" "macu[[:space:]]+r6, r7, r12, r14" "callt[[:space:]]+3" "ctret"; do \
 		gdb-multiarch -nx -batch build/codegen/rh850_phase5d_fxu_isa.elf -ex "set architecture v850e3v5" -ex "disassemble rh850_phase5d_ep_test" | grep -qE "$$insn"; \
 	done
-	python3 -c 'import struct; b=open("build/codegen/rh850_phase5d_fxu_isa.o","rb").read(); shoff,=struct.unpack_from("<I",b,32); shsz,shnum,shstr=struct.unpack_from("<HHH",b,46); so,ss=struct.unpack_from("<II",b,shoff+shstr*shsz+16); st=b[so:so+ss]; txt=[b[o:o+z] for i in range(shnum) for n,_,_,_,o,z in [struct.unpack_from("<IIIIII",b,shoff+i*shsz)] if st[n:st.find(b"\0",n)]==b".text"][0]; h=list(struct.unpack_from("<"+"H"*(len(txt)//2),txt)); assert h[:7]==[0x330c,0x386f,0x440c,0x487f,0x338d,0x448d,0x007f], h[:7]; pairs=set(zip(h,h[1:])); triples=set(zip(h,h[1:],h[2:])); assert all(t in triples for t in [(0x07a6,0x0a9d,0x0010),(0x07a6,0x0abd,0x0020),(0x07a1,0x2e1d,0x1003),(0x07a1,0x369d,0x10e4)]), "missing FXU 48-bit encoding"; assert all(p in pairs for p in [(0x17e1,0x1da4),(0x17e1,0x1cc0),(0x17e1,0x1d84),(0x0fea,0x65a0),(0x0fe2,0x25a0),(0x17f9,0x3da0),(0x1fff,0x1da0)]), "missing FXU 32-bit encoding"'
+	python3 -c 'import struct; b=open("build/codegen/rh850_phase5d_fxu_isa.o","rb").read(); shoff,=struct.unpack_from("<I",b,32); shsz,shnum,shstr=struct.unpack_from("<HHH",b,46); so,ss=struct.unpack_from("<II",b,shoff+shstr*shsz+16); st=b[so:so+ss]; txt=[b[o:o+z] for i in range(shnum) for n,_,_,_,o,z in [struct.unpack_from("<IIIIII",b,shoff+i*shsz)] if st[n:st.find(b"\0",n)]==b".text"][0]; h=list(struct.unpack_from("<"+"H"*(len(txt)//2),txt)); assert h[:6]==[0x330c,0x386f,0x440c,0x487f,0x338d,0x448d], h[:6]; pairs=set(zip(h,h[1:])); triples=set(zip(h,h[1:],h[2:])); assert all(t in triples for t in [(0x07a6,0x0a9d,0x0010),(0x07a6,0x0abd,0x0020),(0x07a1,0x2e1d,0x1003),(0x07a1,0x369d,0x10e4)]), "missing FXU 48-bit encoding"; assert all(p in pairs for p in [(0x17e1,0x1da4),(0x17e1,0x1cc0),(0x17e1,0x1d84),(0x0fea,0x65a0),(0x0fe2,0x25a0),(0x17f9,0x3da0),(0x1fff,0x1da0)]), "missing FXU 32-bit encoding"'
+	@set -e; for insn in "sld\.b 12\[ep\], r6" "sld\.bu 15\[ep\], r7" "sld\.h 24\[ep\], r8" "sld\.hu 30\[ep\], r9" "sst\.b r6, 13\[ep\]" "sst\.h r8, 26\[ep\]" "mac r6, r7, r8, r10" "macu r6, r7, r12, r14" "callt 3" "ctret" "ldv\.qw 16\[r6\], wr1" "stv\.qw wr1, 32\[r6\]" "addf\.s4 wr1, wr2, wr3" "fmaf\.s4 wr1, wr2, wr3" "cmpf\.s4 eq, wr1, wr2, wr3" "cmovf\.w4 wr3, wr1, wr2, wr5" "shflv\.w4 228, wr1, wr2, wr6" "flpv\.s4 1, wr2, wr7" "trfsrv\.w4 3, wr3" "cvtf\.ws4 wr1, wr12" "trncf\.sw4 wr1, wr4"; do \
+		build/llvm-rustc/bin/llvm-objdump -d --mattr=+simd build/codegen/rh850_phase5d_fxu_isa.o | grep -qE "$$insn"; \
+	done
+	build/llvm-rustc/bin/llvm-objdump -d build/codegen/rh850_phase5c_isa.o | grep -qE "bins r6, 4, 8, r10"
 	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh-fxu -O2 tests/codegen/rh850_phase5d_isr_fxu.ll -o build/codegen/rh850_phase5d_isr_fxu.s
-	@set -e; for insn in "eiret" "feret" "resbank" "addf\.s4 " "mulf\.s4 " "fmaf\.s4 " "sqrtf\.s4 " "absf\.s4 " "negf\.s4 " "minf\.s4 " "maxf\.s4 " "shflv\.w4 " "cvtf\.ws4 " "trncf\.sw4 " "ldv\.qw " "stv\.qw " "ldv\.w " "stv\.w " "bins "; do \
+	@set -e; for insn in "eiret" "feret" "resbank" "addf\.s4 " "mulf\.s4 " "fmaf\.s4 " "sqrtf\.s4 " "absf\.s4 " "negf\.s4 " "minf\.s4 " "maxf\.s4 " "shflv\.w4 " "cvtf\.ws4 " "trncf\.sw4 " "ldv\.qw " "stv\.qw " "ldv\.w " "stv\.w " "bins " "mac " "macu "; do \
 		grep -qE "$$insn" build/codegen/rh850_phase5d_isr_fxu.s; \
 	done
 	! grep -qE "dispose .*, \[lp\]" build/codegen/rh850_phase5d_isr_fxu.s
@@ -441,10 +450,13 @@ test-rh850-isa: test-link build-rh850-hal
 	test ! -s build/rustc/rh850_phase5d_hal_simd.stderr
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -O -C target-feature=+simd,+fixed-div -L build/sysroot/rh850-g4mh-unknown-none-eabi --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_rh850=build/sysroot/rh850-g4mh-unknown-none-eabi/librustauto_rh850.rlib -C link-arg=-Tbsp/rh850-u2x/memory.x -C link-arg=build/bsp/rh850_start.o tests/rustc/rh850_phase5d_hal_simd.rs -o build/rustc/rh850_phase5d_hal_simd.elf
 	$(LLVM_DWARFDUMP) --verify build/rustc/rh850_phase5d_hal_simd.elf
-	@set -e; for insn in "eiret" "feret" "resbank" "bins " "div " "divu " "addf\.s4 " "mulf\.s4 " "cvtf\.ws4 " "trncf\.sw4 " "stsr " "ldsr " "cache " "pref " "hvtrap " "stm\.gsr " "ldm\.gsr "; do \
+	build/llvm-rustc/bin/llvm-objdump -d --mattr=+simd build/rustc/rh850_phase5d_hal_simd.elf | grep -qE "addf\.s4 "
+	build/llvm-rustc/bin/llvm-objdump -d --mattr=+simd build/rustc/rh850_phase5d_hal_simd.elf | grep -qE "macu "
+	build/llvm-rustc/bin/llvm-objdump -d --mattr=+simd build/rustc/rh850_phase5d_hal_simd.elf | grep -qE "callt 3"
+	@set -e; for insn in "eiret" "feret" "resbank" "bins " "div " "divu " "mac " "macu " "callt " "addf\.s4 " "mulf\.s4 " "cvtf\.ws4 " "trncf\.sw4 " "stsr " "ldsr " "cache " "pref " "hvtrap " "stm\.gsr " "ldm\.gsr "; do \
 		grep -qE "$$insn" build/rustc/rh850_phase5d_hal_simd.s; \
 	done
-	@echo "RH850 Phase 5a/5b/5c/5d silicon encodings, f64 FPU, FXU FP-SIMD, ISR ABI, HAL, and U2B BSP verified."
+	@echo "RH850 Phase 5a/5b/5c/5d silicon encodings, f64 FPU, FXU FP-SIMD, disassembler, MAC/CALLT, ISR ABI, HAL, and U2B BSP verified."
 
 test-cargo-example: test-link install-toolchain
 	@mkdir -p build/validation

@@ -71,6 +71,24 @@ entry:
   ret i32 %r
 }
 
+define i64 @mac_signed(i64 %acc, i32 %a, i32 %b) {
+entry:
+  %sa = sext i32 %a to i64
+  %sb = sext i32 %b to i64
+  %prod = mul i64 %sa, %sb
+  %res = add i64 %acc, %prod
+  ret i64 %res
+}
+
+define i64 @mac_unsigned(i64 %acc, i32 %a, i32 %b) {
+entry:
+  %za = zext i32 %a to i64
+  %zb = zext i32 %b to i64
+  %prod = mul i64 %za, %zb
+  %res = add i64 %acc, %prod
+  ret i64 %res
+}
+
 declare <4 x float> @llvm.fma.v4f32(<4 x float>, <4 x float>, <4 x float>)
 declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)
 declare <4 x float> @llvm.fabs.v4f32(<4 x float>)

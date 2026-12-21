@@ -8,6 +8,10 @@ rh850_phase5d_ep_test:
     sld.hu  30[ep], r9
     sst.b   r6, 13[ep]
     sst.h   r8, 26[ep]
+    mac     r6, r7, r8, r10
+    macu    r6, r7, r12, r14
+    callt   3
+    ctret
     jmp     [lp]
 
     .globl rh850_phase5d_fxu_test

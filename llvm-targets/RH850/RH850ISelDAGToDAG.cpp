@@ -306,13 +306,67 @@ public:
                                             N->getOperand(1)));
       return;
     }
-    case ISD::ADDE:
-    case ISD::SUBE: {
-      unsigned Opc =
-          (N->getOpcode() == ISD::ADDE) ? RH850::ADF32_rrr : RH850::SBF32_rrr;
+    case ISD::ADDE: {
+      if (!N->hasAnyUseOfValue(1)) {
+        SDValue Glue = N->getOperand(2);
+        SDNode *Addc = Glue.getNode();
+        if (Addc && Addc->getOpcode() == ISD::ADDC && Glue.getResNo() == 1 &&
+            Glue.hasOneUse()) {
+          SDValue LoOps[2] = {Addc->getOperand(0), Addc->getOperand(1)};
+          SDValue HiOps[2] = {N->getOperand(0), N->getOperand(1)};
+          for (unsigned i = 0; i < 2; ++i) {
+            for (unsigned j = 0; j < 2; ++j) {
+              SDValue MulLo = LoOps[i];
+              SDValue MulHi = HiOps[j];
+              if (MulLo.getNode() != MulHi.getNode() ||
+                  MulLo.getResNo() != 0 || MulHi.getResNo() != 1)
+                continue;
+              SDNode *Mul = MulLo.getNode();
+              if (Mul->getOpcode() != ISD::SMUL_LOHI &&
+                  Mul->getOpcode() != ISD::UMUL_LOHI)
+                continue;
+              if (!MulLo.hasOneUse() || !MulHi.hasOneUse())
+                continue;
+              bool IsSigned = (Mul->getOpcode() == ISD::SMUL_LOHI);
+              SDValue AccLo = LoOps[1 - i];
+              SDValue AccHi = HiOps[1 - j];
+              SDNode *AccPair = CurDAG->getMachineNode(
+                  TargetOpcode::REG_SEQUENCE, dl, MVT::Untyped,
+                  {CurDAG->getTargetConstant(RH850::GPR64RegClassID, dl,
+                                             MVT::i32),
+                   AccLo, CurDAG->getTargetConstant(RH850::sub_even, dl, MVT::i32),
+                   AccHi, CurDAG->getTargetConstant(RH850::sub_odd, dl, MVT::i32)});
+              SDNode *Mac = CurDAG->getMachineNode(
+                  IsSigned ? RH850::MAC32 : RH850::MACU32, dl, MVT::Untyped,
+                  {Mul->getOperand(0), Mul->getOperand(1),
+                   SDValue(AccPair, 0)});
+              SDNode *ResLo = CurDAG->getMachineNode(
+                  TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
+                  {SDValue(Mac, 0),
+                   CurDAG->getTargetConstant(RH850::sub_even, dl, MVT::i32)});
+              SDNode *ResHi = CurDAG->getMachineNode(
+                  TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
+                  {SDValue(Mac, 0),
+                   CurDAG->getTargetConstant(RH850::sub_odd, dl, MVT::i32)});
+              ReplaceUses(SDValue(Addc, 0), SDValue(ResLo, 0));
+              ReplaceUses(SDValue(N, 0), SDValue(ResHi, 0));
+              CurDAG->RemoveDeadNode(N);
+              return;
+            }
+          }
+        }
+      }
       SDValue CC = CurDAG->getTargetConstant(0x1, dl, MVT::i32);
       ReplaceNode(N, CurDAG->getMachineNode(
-                         Opc, dl, MVT::i32, MVT::Glue,
+                         RH850::ADF32_rrr, dl, MVT::i32, MVT::Glue,
+                         {CC, N->getOperand(1), N->getOperand(0),
+                          N->getOperand(2)}));
+      return;
+    }
+    case ISD::SUBE: {
+      SDValue CC = CurDAG->getTargetConstant(0x1, dl, MVT::i32);
+      ReplaceNode(N, CurDAG->getMachineNode(
+                         RH850::SBF32_rrr, dl, MVT::i32, MVT::Glue,
                          {CC, N->getOperand(1), N->getOperand(0),
                           N->getOperand(2)}));
       return;

@@ -121,7 +121,7 @@ def : InstRW<[WriteG4MHALU], (instregex
   "^CACHE$", "^PREF$", "^RESBANK$", "^HVTRAP$"
 )>;
 
-def : InstRW<[WriteG4MHMul], (instrs MUL32_rr, MUL32_rrr, MULU32_rrr)>;
+def : InstRW<[WriteG4MHMul], (instrs MUL32_rr, MUL32_rrr, MULU32_rrr, MAC32, MACU32)>;
 def : InstRW<[WriteG4MHDiv], (instrs DIV32_rr, DIVU32_rr)>;
 def : InstRW<[WriteG4MHDivQ], (instrs DIVQ32_rr, DIVQU32_rr)>;
 
@@ -142,7 +142,7 @@ def : InstRW<[WriteG4MHAtomic], (instrs
 def : InstRW<[WriteG4MHBr], (instrs
   JMP_r, RET_LP, BEQ16, BNE16, BLT16, BGE16, BLTU16, BGEU16,
   BEQ32, BNE32, BLT32, BGE32, BLTU32, BGEU32,
-  JR32, JARL32_call, JARL32_r, EIRET, FERET
+  JR32, JARL32_call, JARL32_r, EIRET, FERET, CALLT16, CTRET32
 )>;
 
 def : InstRW<[WriteG4MHFPU], (instrs

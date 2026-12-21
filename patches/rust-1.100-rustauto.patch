@@ -12,7 +12,7 @@ index 92b3f77ce..33bd56478 100644
              if !is_stable
                  && !self.tcx.features().asm_experimental_arch()
 diff --git a/compiler/rustc_codegen_llvm/src/asm.rs b/compiler/rustc_codegen_llvm/src/asm.rs
-index 218887205..3ca679d4c 100644
+index 218887205..189b7b82e 100644
 --- a/compiler/rustc_codegen_llvm/src/asm.rs
 +++ b/compiler/rustc_codegen_llvm/src/asm.rs
 @@ -322,6 +322,7 @@ fn codegen_inline_asm(
@@ -23,18 +23,19 @@ index 218887205..3ca679d4c 100644
              }
          }
          if !options.contains(InlineAsmOptions::NOMEM) {
-@@ -904,6 +905,10 @@ fn reg_to_llvm(reg: InlineAsmRegOrRegClass, layout: Option<&TyAndLayout<'_>>) ->
+@@ -904,6 +905,11 @@ fn reg_to_llvm(reg: InlineAsmRegOrRegClass, layout: Option<&TyAndLayout<'_>>) ->
              M68k(M68kInlineAsmRegClass::reg_data) => "d",
              CSKY(CSKYInlineAsmRegClass::reg) => "r",
              CSKY(CSKYInlineAsmRegClass::freg) => "f",
 +            Rh850(Rh850InlineAsmRegClass::reg) => "r",
++            Rh850(Rh850InlineAsmRegClass::wreg) => "w",
 +            TriCore(TriCoreInlineAsmRegClass::reg) => "r",
 +            TriCore(TriCoreInlineAsmRegClass::reg_data) => "d",
 +            TriCore(TriCoreInlineAsmRegClass::reg_addr) => "a",
              SpirV(SpirVInlineAsmRegClass::reg) => bug!("LLVM backend does not support SPIR-V"),
              Err => unreachable!(),
          }
-@@ -1021,6 +1026,8 @@ fn modifier_to_llvm(
+@@ -1021,6 +1027,8 @@ fn modifier_to_llvm(
          SpirV(SpirVInlineAsmRegClass::reg) => bug!("LLVM backend does not support SPIR-V"),
          M68k(_) => None,
          CSKY(_) => None,
@@ -43,11 +44,12 @@ index 218887205..3ca679d4c 100644
          Err => unreachable!(),
      }
  }
-@@ -1134,6 +1141,12 @@ fn dummy_output_type<'ll>(cx: &CodegenCx<'ll, '_>, reg: InlineAsmRegClass) -> &'
+@@ -1134,6 +1142,13 @@ fn dummy_output_type<'ll>(cx: &CodegenCx<'ll, '_>, reg: InlineAsmRegClass) -> &'
          M68k(M68kInlineAsmRegClass::reg_data) => cx.type_i32(),
          CSKY(CSKYInlineAsmRegClass::reg) => cx.type_i32(),
          CSKY(CSKYInlineAsmRegClass::freg) => cx.type_f32(),
 +        Rh850(Rh850InlineAsmRegClass::reg) => cx.type_i32(),
++        Rh850(Rh850InlineAsmRegClass::wreg) => cx.type_vector(cx.type_f32(), 4),
 +        TriCore(
 +            TriCoreInlineAsmRegClass::reg
 +            | TriCoreInlineAsmRegClass::reg_data
@@ -329,10 +331,10 @@ index 500010dc4..4587434f9 100644
  
 diff --git a/compiler/rustc_target/src/asm/rh850.rs b/compiler/rustc_target/src/asm/rh850.rs
 new file mode 100644
-index 000000000..e8a9a7cf1
+index 000000000..5fe55213c
 --- /dev/null
 +++ b/compiler/rustc_target/src/asm/rh850.rs
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,130 @@
 +use std::fmt;
 +
 +use rustc_span::Symbol;
@@ -342,6 +344,7 @@ index 000000000..e8a9a7cf1
 +def_reg_class! {
 +    Rh850 Rh850InlineAsmRegClass {
 +        reg,
++        wreg,
 +    }
 +}
 +
@@ -372,6 +375,7 @@ index 000000000..e8a9a7cf1
 +    ) -> &'static [(InlineAsmType, Option<Symbol>)] {
 +        match self {
 +            Self::reg => types! { _: I8, I16, I32, F32; },
++            Self::wreg => types! { simd: VecF32(4), VecI32(4), VecI16(8), VecI8(16); },
 +        }
 +    }
 +}
@@ -404,6 +408,38 @@ index 000000000..e8a9a7cf1
 +        r27: reg = ["r27"],
 +        r28: reg = ["r28"],
 +        r29: reg = ["r29"],
++        wr0: wreg = ["wr0"],
++        wr1: wreg = ["wr1"],
++        wr2: wreg = ["wr2"],
++        wr3: wreg = ["wr3"],
++        wr4: wreg = ["wr4"],
++        wr5: wreg = ["wr5"],
++        wr6: wreg = ["wr6"],
++        wr7: wreg = ["wr7"],
++        wr8: wreg = ["wr8"],
++        wr9: wreg = ["wr9"],
++        wr10: wreg = ["wr10"],
++        wr11: wreg = ["wr11"],
++        wr12: wreg = ["wr12"],
++        wr13: wreg = ["wr13"],
++        wr14: wreg = ["wr14"],
++        wr15: wreg = ["wr15"],
++        wr16: wreg = ["wr16"],
++        wr17: wreg = ["wr17"],
++        wr18: wreg = ["wr18"],
++        wr19: wreg = ["wr19"],
++        wr20: wreg = ["wr20"],
++        wr21: wreg = ["wr21"],
++        wr22: wreg = ["wr22"],
++        wr23: wreg = ["wr23"],
++        wr24: wreg = ["wr24"],
++        wr25: wreg = ["wr25"],
++        wr26: wreg = ["wr26"],
++        wr27: wreg = ["wr27"],
++        wr28: wreg = ["wr28"],
++        wr29: wreg = ["wr29"],
++        wr30: wreg = ["wr30"],
++        wr31: wreg = ["wr31"],
 +        #error = ["r0", "zero"] =>
 +            "the zero register cannot be used as an operand for inline asm",
 +        #error = ["r3", "sp"] =>
