@@ -4,6 +4,7 @@
 use core::hint::black_box;
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 
+#[allow(improper_ctypes_definitions)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nostd_mmio_and_slice(
     addr: *mut u16,
@@ -19,6 +20,7 @@ pub unsafe extern "C" fn nostd_mmio_and_slice(
     acc
 }
 
+#[allow(improper_ctypes_definitions)]
 #[unsafe(no_mangle)]
 pub extern "C" fn nostd_option_and_i64(opt: Option<i64>, fallback: i64) -> i64 {
     match opt {

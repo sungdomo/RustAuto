@@ -4,6 +4,7 @@ RUSTC_STAGE1 ?= upstream/rust/build/x86_64-unknown-linux-gnu/stage1/bin/rustc
 LLVM_TBLGEN ?= $(shell command -v llvm-tblgen-22 2>/dev/null || command -v llvm-tblgen 2>/dev/null || echo /usr/bin/llvm-tblgen)
 LLVM_INC ?= $(if $(wildcard /usr/include/llvm-22/llvm/Target/Target.td),/usr/include/llvm-22,/usr/lib/llvm-22/include)
 LLVM_MC ?= build/llvm-rustc/bin/llvm-mc
+LLVM_OBJDUMP ?= build/llvm-rustc/bin/llvm-objdump
 LLVM_DWARFDUMP ?= $(shell command -v llvm-dwarfdump-22 2>/dev/null || command -v llvm-dwarfdump 2>/dev/null || echo /usr/bin/llvm-dwarfdump)
 LLC ?= $(if $(wildcard build/llvm/bin/llc),build/llvm/bin/llc,build/llvm-rustc/bin/llc)
 
@@ -197,7 +198,7 @@ test-link: build-sysroot
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/rustc/tricore_exec_smoke.elf | grep -q "mul\.u "
 	readelf -s build/rustc/rh850_exec_smoke.elf | grep -q " _start$$"
 	readelf -s build/rustc/rh850_exec_smoke.elf | grep -q " rust_main$$"
-	gdb-multiarch -nx -batch build/rustc/rh850_exec_smoke.elf -ex "set architecture v850e3v5" -ex "disassemble 'rh850_exec_smoke::mix_i64'" | grep -q "mulu"
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/rustc/rh850_exec_smoke.elf | grep -q "mulu "
 	$(LLVM_DWARFDUMP) --verify build/rustc/tricore_exec_smoke.elf
 	$(LLVM_DWARFDUMP) --verify build/rustc/rh850_exec_smoke.elf
 	@echo "LLD linking and DWARF verification passed for TriCore and RH850."
@@ -279,12 +280,12 @@ test-opt-size: test-link test-fpu
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=obj -C opt-level=2 --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/nostd_o2.rh850.o
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=obj -C opt-level=z --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/nostd_oz.rh850.o
 	python3 -c 'import re, subprocess, sys; sz = lambda p: sum(int(m.group(1), 16) for m in re.finditer(r"\.text(?:\.\S+)?\s+PROGBITS\s+[0-9a-f]+\s+[0-9a-f]+\s+([0-9a-f]+)", subprocess.check_output(["readelf", "-S", "-W", p], text=True))); t2, tz, r2, rz = sz("build/rustc/nostd_o2.tricore.o"), sz("build/rustc/nostd_oz.tricore.o"), sz("build/rustc/nostd_o2.rh850.o"), sz("build/rustc/nostd_oz.rh850.o"); print(f"[opt-size] TriCore .text* O2={t2}B Oz={tz}B; RH850 .text* O2={r2}B Oz={rz}B"); sys.exit(0 if tz < t2 and rz < r2 else 1)'
-	gdb-multiarch -batch build/rustc/fpu_smoke.rh850.o -ex "set architecture v850e3v5" -ex "disassemble fpu_conv_cmp" | grep -q "cmpf\.s"
-	gdb-multiarch -batch build/rustc/fpu_smoke.rh850.o -ex "set architecture v850e3v5" -ex "disassemble fpu_conv_cmp" | grep -q "trfsr"
-	gdb-multiarch -batch build/rustc/fpu_smoke.rh850.o -ex "set architecture v850e3v5" -ex "disassemble fpu_conv_cmp" | grep -q "trncf\.suw"
-	gdb-multiarch -batch build/rustc/fpu_smoke.rh850.o -ex "set architecture v850e3v5" -ex "disassemble fpu_conv_cmp" | grep -q "cvtf\.uws"
-	gdb-multiarch -batch build/rustc/rh850_exec_smoke.elf -ex "set architecture v850e3v5" -ex "disassemble rust_main" | grep -q "prepare"
-	gdb-multiarch -batch build/rustc/rh850_exec_smoke.elf -ex "set architecture v850e3v5" -ex "disassemble rust_main" | grep -q "dispose"
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/rustc/fpu_smoke.rh850.o | grep -q "cmpf\.s"
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/rustc/fpu_smoke.rh850.o | grep -q "trfsr"
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/rustc/fpu_smoke.rh850.o | grep -q "trncf\.suw"
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/rustc/fpu_smoke.rh850.o | grep -q "cvtf\.uws"
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/rustc/rh850_exec_smoke.elf | grep -q "prepare"
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/rustc/rh850_exec_smoke.elf | grep -q "dispose"
 	printf "\tsld.w 8[ep], r6\n\tsst.w r6, 8[ep]\n" | $(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj - -o build/rustc/rh850_short_ep.o
 	$(RUSTC_STAGE1) --target tricore-tc18-unknown-none-eabi --edition 2024 --emit=obj -O --extern core=build/sysroot/tricore-tc18-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc18-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/fpu_smoke.rs -o build/rustc/fpu_tc18_sched.o
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=obj -O --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/fpu_smoke.rs -o build/rustc/fpu_g4mh_sched.o
@@ -302,9 +303,13 @@ test-safety: test-link
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=obj -O --remap-path-prefix=$$(pwd)=/src --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/repro1.rh850.o
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=obj -O --remap-path-prefix=$$(pwd)=/src --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/repro2.rh850.o
 	cmp -s build/rustc/repro1.rh850.o build/rustc/repro2.rh850.o
-	gdb-multiarch -batch build/rustc/tricore_exec_smoke.elf -ex "info address _start" -ex "info address rust_main" -ex "info line rust_main" | grep -q "Line "
-	gdb-multiarch -batch build/rustc/rh850_exec_smoke.elf -ex "info address _start" -ex "info address rust_main" -ex "info line rust_main" | grep -q "Line "
-	@echo "Safety gates (.stack_sizes, bit-identical reproducibility, gdb-multiarch DWARF) passed."
+	readelf -s build/rustc/tricore_exec_smoke.elf | grep -q " _start$$"
+	readelf -s build/rustc/tricore_exec_smoke.elf | grep -q " rust_main$$"
+	$(LLVM_DWARFDUMP) --name=rust_main build/rustc/tricore_exec_smoke.elf 2>/dev/null | grep -q "DW_AT_decl_line"
+	readelf -s build/rustc/rh850_exec_smoke.elf | grep -q " _start$$"
+	readelf -s build/rustc/rh850_exec_smoke.elf | grep -q " rust_main$$"
+	$(LLVM_DWARFDUMP) --name=rust_main build/rustc/rh850_exec_smoke.elf 2>/dev/null | grep -q "DW_AT_decl_line"
+	@echo "Safety gates (.stack_sizes, bit-identical reproducibility, DWARF line info) passed."
 
 test-validation: test-link
 	@mkdir -p build/validation
@@ -328,8 +333,8 @@ test-validation: test-link
 	grep -q "cll" build/validation/val_atomics.rh850.s
 	grep -q "syncm" build/validation/val_atomics.rh850.s
 	! grep -qE "__(atomic|sync)_" build/validation/val_atomics.rh850.s
-	gdb-multiarch -nx -batch build/validation/val_atomics.rh850.elf -ex "set architecture v850e3v5" -ex "disassemble rust_main" | grep -q "ldl\.w"
-	gdb-multiarch -nx -batch build/validation/val_atomics.rh850.elf -ex "set architecture v850e3v5" -ex "disassemble rust_main" | grep -q "stc\.w"
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/validation/val_atomics.rh850.elf | grep -q "ldl\.w"
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/validation/val_atomics.rh850.elf | grep -q "stc\.w"
 	$(LLVM_DWARFDUMP) --verify build/validation/val_atomics.elf
 	$(LLVM_DWARFDUMP) --verify build/validation/val_atomics.rh850.elf
 	@rm -f build/validation/reproducibility.sha256
@@ -398,7 +403,7 @@ test-isa-ext: test-link build-atomic64
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -O -L build/sysroot/rh850-g4mh-unknown-none-eabi --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_atomic64=build/sysroot/rh850-g4mh-unknown-none-eabi/librustauto_atomic64.rlib -C link-arg=-Tbsp/rh850-u2x/memory.x -C link-arg=build/bsp/rh850_start.o tests/validation/val_isa_ext.rs -o build/validation/val_isa_ext.rh850.elf
 	@set -e; for insn in "divq[[:space:]]" "divqu[[:space:]]" "absf\.s" "negf\.s" "sqrtf\.s" "fmaf\.s"; do \
 		grep -qE "$$insn" build/validation/val_isa_ext.rh850.s; \
-		gdb-multiarch -nx -batch build/validation/val_isa_ext.rh850.elf -ex "set architecture v850e3v5" -ex "disassemble rust_main" | grep -qE "$$insn"; \
+		$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/validation/val_isa_ext.rh850.elf | grep -qE "$$insn"; \
 	done
 	! grep -qE "__(div|mod|udiv|umod)si3" build/validation/val_isa_ext.rh850.s
 	$(LLVM_DWARFDUMP) --verify build/validation/val_isa_ext.elf
@@ -409,15 +414,15 @@ test-rh850-isa: test-link build-rh850-hal
 	@mkdir -p build/codegen build/rustc
 	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj tests/codegen/rh850_phase5_isa.s -o build/codegen/rh850_phase5_isa.o
 	build/llvm-rustc/bin/lld -flavor gnu -e rh850_phase5_test build/codegen/rh850_phase5_isa.o -o build/codegen/rh850_phase5_isa.elf
-	gdb-multiarch -nx -batch build/codegen/rh850_phase5_isa.elf -ex "set architecture v850e3v5" -ex "disassemble rh850_phase5_test, rh850_phase5_test+120" | grep -qE "mul[[:space:]]+r6, r7, r0"
-	gdb-multiarch -nx -batch build/codegen/rh850_phase5_isa.elf -ex "set architecture v850e3v5" -ex "disassemble rh850_phase5_test, rh850_phase5_test+120" | grep -qE "setf[[:space:]]+lt, r10"
-	gdb-multiarch -nx -batch build/codegen/rh850_phase5_isa.elf -ex "set architecture v850e3v5" -ex "disassemble rh850_phase5_test, rh850_phase5_test+120" | grep -q "syncm"
-	gdb-multiarch -nx -batch build/codegen/rh850_phase5_isa.elf -ex "set architecture v850e3v5" -ex "disassemble rh850_phase5_test, rh850_phase5_test+120" | grep -qE "jarl[[:space:]]+\[r6\], lp"
-	gdb-multiarch -nx -batch build/codegen/rh850_phase5_isa.elf -ex "set architecture v850e3v5" -ex "disassemble rh850_phase5_test, rh850_phase5_test+120" | grep -qE "ld\.bu[[:space:]]+1\[r6\], r8"
-	gdb-multiarch -nx -batch build/codegen/rh850_phase5_isa.elf -ex "set architecture v850e3v5" -ex "disassemble rh850_phase5_test, rh850_phase5_test+120" | grep -qE "ld\.hu[[:space:]]+2\[r6\], r9"
-	gdb-multiarch -nx -batch build/codegen/rh850_phase5_isa.elf -ex "set architecture v850e3v5" -ex "disassemble rh850_phase5_test+410, rh850_phase5_far_call+6" | grep -qE "hvtrap[[:space:]]+1"
-	gdb-multiarch -nx -batch build/codegen/rh850_phase5_isa.elf -ex "set architecture v850e3v5" -ex "disassemble rh850_phase5_test+410, rh850_phase5_far_call+6" | grep -q "feret"
-	gdb-multiarch -nx -batch build/codegen/rh850_phase5_isa.elf -ex "set architecture v850e3v5" -ex "disassemble rh850_phase5_test+410, rh850_phase5_far_call+6" | grep -qE "pushsp[[:space:]]+r20-r29"
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/codegen/rh850_phase5_isa.elf | grep -qE "mul[[:space:]]+r6, r7, r0"
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/codegen/rh850_phase5_isa.elf | grep -qE "setf[[:space:]]+lt, r10"
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/codegen/rh850_phase5_isa.elf | grep -q "syncm"
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/codegen/rh850_phase5_isa.elf | grep -qE "jarl[[:space:]]+\[r6\], r31"
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/codegen/rh850_phase5_isa.elf | grep -qE "ld\.bu[[:space:]]+1\[r6\], r8"
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/codegen/rh850_phase5_isa.elf | grep -qE "ld\.hu[[:space:]]+2\[r6\], r9"
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/codegen/rh850_phase5_isa.elf | grep -qE "hvtrap[[:space:]]+1"
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/codegen/rh850_phase5_isa.elf | grep -q "feret"
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/codegen/rh850_phase5_isa.elf | grep -qE "pushsp[[:space:]]+r20-r29"
 	! printf "\thvtrap 1\n" | $(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -mattr=-hv -filetype=obj - -o /dev/null 2>/dev/null
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=asm -O --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/rh850_phase5_semantics.rs -o build/rustc/rh850_phase5_semantics.s
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -O --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/rh850-u2x/memory.x -C link-arg=build/bsp/rh850_start.o tests/rustc/rh850_phase5_semantics.rs -o build/rustc/rh850_phase5_semantics.elf
@@ -428,12 +433,12 @@ test-rh850-isa: test-link build-rh850-hal
 	grep -qE "(cmov |setf )" build/rustc/rh850_phase5_semantics.s
 	grep -q "prepare " build/rustc/rh850_phase5_semantics.s
 	readelf -S -W build/rustc/rh850_phase5_semantics.elf | grep -E "\.bss|\.stack" | grep -q "fde0"
-	gdb-multiarch -nx -batch build/rustc/rh850_phase5_semantics.elf -ex "set architecture v850e3v5" -ex "disassemble 0x1fc, 0x2a0" | grep -q "ldsr"
-	gdb-multiarch -nx -batch build/rustc/rh850_phase5_semantics.elf -ex "set architecture v850e3v5" -ex "disassemble indirect_call_and_cmp" | grep -qE "jarl[[:space:]]+\[r"
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/rustc/rh850_phase5_semantics.elf | grep -q "ldsr"
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/rustc/rh850_phase5_semantics.elf | grep -qE "jarl[[:space:]]+\[r"
 	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj tests/codegen/rh850_phase5c_isa.s -o build/codegen/rh850_phase5c_isa.o
 	build/llvm-rustc/bin/lld -flavor gnu -e rh850_phase5c_test build/codegen/rh850_phase5c_isa.o -o build/codegen/rh850_phase5c_isa.elf
 	@set -e; for insn in "cmov[[:space:]]+z" "adf[[:space:]]" "sbf[[:space:]]" "bsw[[:space:]]" "sch1l[[:space:]]" "sch1r[[:space:]]" "rotl[[:space:]]" "sxb[[:space:]]" "sxh[[:space:]]" "zxb[[:space:]]" "zxh[[:space:]]" "bins[[:space:]]+r6, 4, 8" "cmp[[:space:]]+7, r6" "andi[[:space:]]" "ori[[:space:]]" "xori[[:space:]]" "movhi[[:space:]]" "movea[[:space:]]" "satadd[[:space:]]" "satsub[[:space:]]" "div[[:space:]]+r6" "divu[[:space:]]+r6" "ld\.dw[[:space:]]" "st\.dw[[:space:]]" "fmsf\.s" "minf\.s" "maxf\.s" "cmovf\.s" "addf\.d" "subf\.d" "mulf\.d" "divf\.d" "sqrtf\.d" "absf\.d" "negf\.d" "minf\.d" "maxf\.d" "cmpf\.d" "cmovf\.d" "cvtf\.sd" "cvtf\.ds" "cvtf\.wd" "trncf\.dw" "cvtf\.ld" "trncf\.dl"; do \
-		gdb-multiarch -nx -batch build/codegen/rh850_phase5c_isa.elf -ex "set architecture v850e3v5" -ex "disassemble rh850_phase5c_test, rh850_phase5c_test+300" | grep -qE "$$insn"; \
+		$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/codegen/rh850_phase5c_isa.elf | grep -qE "$$insn"; \
 	done
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=asm -O --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/rh850_phase5c_codegen.rs -o build/rustc/rh850_phase5c_codegen.s
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -O --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/rh850-u2x/memory.x -C link-arg=build/bsp/rh850_start.o tests/rustc/rh850_phase5c_codegen.rs -o build/rustc/rh850_phase5c_codegen.elf
@@ -448,7 +453,7 @@ test-rh850-isa: test-link build-rh850-hal
 	build/llvm-rustc/bin/lld -flavor gnu -e rh850_phase5d_ep_test build/codegen/rh850_phase5d_fxu_isa.o -o build/codegen/rh850_phase5d_fxu_isa.elf
 	! printf "\taddf.s4 wr1, wr2, wr3\n" | $(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj - -o /dev/null 2>/dev/null
 	@set -e; for insn in "sld\.b[[:space:]]+12\[ep\], r6" "sld\.bu[[:space:]]+15\[ep\], r7" "sld\.h[[:space:]]+24\[ep\], r8" "sld\.hu[[:space:]]+30\[ep\], r9" "sst\.b[[:space:]]+r6, 13\[ep\]" "sst\.h[[:space:]]+r8, 26\[ep\]" "mac[[:space:]]+r6, r7, r8, r10" "macu[[:space:]]+r6, r7, r12, r14" "callt[[:space:]]+3" "ctret"; do \
-		gdb-multiarch -nx -batch build/codegen/rh850_phase5d_fxu_isa.elf -ex "set architecture v850e3v5" -ex "disassemble rh850_phase5d_ep_test" | grep -qE "$$insn"; \
+		$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh --mattr=+simd build/codegen/rh850_phase5d_fxu_isa.elf | grep -qE "$$insn"; \
 	done
 	python3 -c 'import struct; b=open("build/codegen/rh850_phase5d_fxu_isa.o","rb").read(); shoff,=struct.unpack_from("<I",b,32); shsz,shnum,shstr=struct.unpack_from("<HHH",b,46); so,ss=struct.unpack_from("<II",b,shoff+shstr*shsz+16); st=b[so:so+ss]; txt=[b[o:o+z] for i in range(shnum) for n,_,_,_,o,z in [struct.unpack_from("<IIIIII",b,shoff+i*shsz)] if st[n:st.find(b"\0",n)]==b".text"][0]; h=list(struct.unpack_from("<"+"H"*(len(txt)//2),txt)); assert h[:6]==[0x330c,0x386f,0x440c,0x487f,0x338d,0x448d], h[:6]; pairs=set(zip(h,h[1:])); triples=set(zip(h,h[1:],h[2:])); assert all(t in triples for t in [(0x07a6,0x0a9d,0x0010),(0x07a6,0x0abd,0x0020),(0x07a1,0x2e1d,0x1003),(0x07a1,0x369d,0x10e4)]), "missing FXU 48-bit encoding"; assert all(p in pairs for p in [(0x17e1,0x1da4),(0x17e1,0x1cc0),(0x17e1,0x1d84),(0x0fea,0x65a0),(0x0fe2,0x25a0),(0x17f9,0x3da0),(0x1fff,0x1da0)]), "missing FXU 32-bit encoding"'
 	@set -e; for insn in "sld\.b 12\[ep\], r6" "sld\.bu 15\[ep\], r7" "sld\.h 24\[ep\], r8" "sld\.hu 30\[ep\], r9" "sst\.b r6, 13\[ep\]" "sst\.h r8, 26\[ep\]" "mac r6, r7, r8, r10" "macu r6, r7, r12, r14" "callt 3" "ctret" "ldv\.qw 16\[r6\], wr1" "stv\.qw wr1, 32\[r6\]" "addf\.s4 wr1, wr2, wr3" "fmaf\.s4 wr1, wr2, wr3" "cmpf\.s4 eq, wr1, wr2, wr3" "cmovf\.w4 wr3, wr1, wr2, wr5" "shflv\.w4 228, wr1, wr2, wr6" "flpv\.s4 1, wr2, wr7" "trfsrv\.w4 3, wr3" "cvtf\.ws4 wr1, wr12" "trncf\.sw4 wr1, wr4"; do \

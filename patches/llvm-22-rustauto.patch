@@ -363,7 +363,7 @@ index e22897c27..d44fcf983 100644
    Arch/X86_64.cpp
    ARMErrataFix.cpp
 diff --git a/lld/ELF/Driver.cpp b/lld/ELF/Driver.cpp
-index ee5a10171..183b07b1e 100644
+index ee5a10171..28b80b66a 100644
 --- a/lld/ELF/Driver.cpp
 +++ b/lld/ELF/Driver.cpp
 @@ -177,6 +177,8 @@ static std::tuple<ELFKind, uint16_t, uint8_t> parseEmulation(Ctx &ctx,
@@ -375,6 +375,16 @@ index ee5a10171..183b07b1e 100644
            .Case("elf64_amdgpu", {ELF64LEKind, EM_AMDGPU})
            .Case("elf64loongarch", {ELF64LEKind, EM_LOONGARCH})
            .Case("elf64_s390", {ELF64BEKind, EM_S390})
+@@ -297,7 +299,8 @@ void LinkerDriver::addFile(StringRef path, bool withLOption) {
+       } else if (magic == file_magic::bitcode)
+         files.push_back(
+             std::make_unique<BitcodeFile>(ctx, p.first, path, p.second, true));
+-      else
++      else if (p.first.getBufferIdentifier() != "lib.rmeta" &&
++               p.first.getBufferIdentifier() != "lib.rmeta-link")
+         Warn(ctx) << path << ": archive member '"
+                   << p.first.getBufferIdentifier()
+                   << "' is neither ET_REL nor LLVM bitcode";
 diff --git a/lld/ELF/InputFiles.cpp b/lld/ELF/InputFiles.cpp
 index 7ba2be5d1..37bcae003 100644
 --- a/lld/ELF/InputFiles.cpp
