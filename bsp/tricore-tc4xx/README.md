@@ -25,3 +25,25 @@ rustc --target tricore-tc18-unknown-none-eabi --edition 2024 -O \
 > Header (BMHD) in `.boot.bmhd`, disable/service the CPU & safety watchdogs,
 > and configure `BIV`, `BTV`, and `BHV` (hypervisor vector table) before
 > enabling interrupts or virtualization (`VCON0.VEN`).
+
+## RAM-Only HIL Bring-Up (TC4D9XP + winIDEA)
+
+`ram-hil.x` and `start_ram.s` run entirely from `PSPR0` (`0x7010_0000`) and
+upper `DSPR0` (`0x7003_0000..0x7003_8000`) without touching PFLASH, leaving any
+existing flash firmware intact.
+
+```sh
+# Offline build & RAM-only PT_LOAD / DWARF / ISA verification
+make build-tc4d9-hil
+
+# Live execution on connected AURIX TriBoard TC4X9 via iC7mini + winIDEA
+make hil-tc4d9
+
+# Optional flags (e.g. deterministic reset-and-halt before loading RAM)
+make hil-tc4d9 HIL_ARGS="--reset-halt --reboot-flash"
+```
+
+Prerequisites for live HIL:
+- Python venv at `build/venv-hil` with `isystem.connect` installed.
+- `winIDEA` (Snap `latest/edge`, `9.21.389+`) configured with `Emulator=iC7mini`
+  and `SubCPU/SFRName=TC4D9XP` (default workspace `~/Documents/RustAuto.xjrf`).

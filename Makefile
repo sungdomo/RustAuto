@@ -22,7 +22,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env verify-tblgen build-llc build-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-rh850-isa test-tricore-isa test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
+.PHONY: all check-env verify-tblgen build-llc build-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
 
 all: check-env verify-tblgen test
 
@@ -506,7 +506,30 @@ test-tricore-isa: test-link build-tricore-hal
 	! readelf -s build/rustc/tricore_phase6_tc18_hal_dfpu.elf | grep -qE " __(div|udiv|mod|umod)di3$$"
 	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -O -L build/sysroot/tricore-tc162-unknown-none-eabi --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_tricore=build/sysroot/tricore-tc162-unknown-none-eabi/librustauto_tricore.rlib -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/rustc/tricore_phase6_tc162_qemu.rs -o build/rustc/tricore_phase6_tc162_qemu.elf
 	$(LLVM_DWARFDUMP) --verify build/rustc/tricore_phase6_tc162_qemu.elf
-	@echo "TriCore Phase 6 (TC1.8 1H/2H FPU, +hv, disassembler, core/DSP/bit ISA, ISR ABI, HAL, TC4Dx BSP) verified."
+	@$(MAKE) build-tc4d9-hil
+	@echo "TriCore Phase 6 (TC1.8 1H/2H FPU, +hv, disassembler, core/DSP/bit ISA, ISR ABI, HAL, TC4Dx BSP, TC4D9 RAM HIL ELF) verified."
+
+HIL_PYTHON ?= build/venv-hil/bin/python
+WINIDEA_WORKSPACE ?= $(HOME)/Documents/RustAuto.xjrf
+HIL_ARGS ?=
+
+build-tc4d9-hil: build-sysroot build-tricore-hal
+	@mkdir -p build/bsp build/rustc
+	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc4dx -filetype=obj bsp/tricore-tc4xx/start_ram.s -o build/bsp/tricore_tc4xx_start_ram.o
+	$(RUSTC_STAGE1) --target tricore-tc18-unknown-none-eabi --edition 2024 -g -O -L build/sysroot/tricore-tc18-unknown-none-eabi --extern core=build/sysroot/tricore-tc18-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc18-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_tricore=build/sysroot/tricore-tc18-unknown-none-eabi/librustauto_tricore.rlib -C link-arg=-Tbsp/tricore-tc4xx/ram-hil.x -C link-arg=build/bsp/tricore_tc4xx_start_ram.o tests/rustc/tricore_tc4d9_hil.rs -o build/rustc/tricore_tc4d9_hil.elf
+	readelf -h build/rustc/tricore_tc4d9_hil.elf | grep -q "EXEC (Executable file)"
+	readelf -h build/rustc/tricore_tc4d9_hil.elf | grep -q "Siemens Tricore"
+	python3 -c 'import struct; b=open("build/rustc/tricore_tc4d9_hil.elf","rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0x70100000 and a+s<=0x70110000) or (a>=0x70030000 and a+s<=0x70038000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"'
+	$(LLVM_DWARFDUMP) --verify build/rustc/tricore_tc4d9_hil.elf
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/rustc/tricore_tc4d9_hil.elf > build/rustc/tricore_tc4d9_hil.dis
+	@set -e; for insn in "mul\.f " "add\.df " "div64 " "add\.h " "mfcr " "lsync"; do \
+		grep -qE "$$insn" build/rustc/tricore_tc4d9_hil.dis || (echo "MISSING tc4d9 hil insn: $$insn" && exit 1); \
+	done
+	! readelf -s build/rustc/tricore_tc4d9_hil.elf | grep -qE " __(div|udiv|mod|umod)di3$$"
+	@echo "RAM-only TC4D9XP HIL ELF verified (zero PFLASH segments)."
+
+hil-tc4d9: build-tc4d9-hil
+	$(HIL_PYTHON) scripts/hil-tc4d9.py --elf build/rustc/tricore_tc4d9_hil.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
 test-cargo-example: test-link install-toolchain
 	@mkdir -p build/validation
