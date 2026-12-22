@@ -20,6 +20,8 @@ SECTIONS
     KEEP(*(.text._start))
     . = ALIGN(256);
     KEEP(*(.text.trap_table))
+    . = ALIGN(256);
+    KEEP(*(.text.hv_trap_table))
     *(.text .text.*)
   } > PSPR0
 
