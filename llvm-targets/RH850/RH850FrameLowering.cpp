@@ -78,6 +78,10 @@ static int computeRH850List12Mask(ArrayRef<CalleeSavedInfo> CSI) {
   return Mask;
 }
 
+bool RH850FrameLowering::hasReservedCallFrame(const MachineFunction &MF) const {
+  return !MF.getFrameInfo().hasVarSizedObjects();
+}
+
 bool RH850FrameLowering::hasFPImpl(const MachineFunction &MF) const {
   return MF.getFrameInfo().hasVarSizedObjects();
 }
@@ -88,6 +92,8 @@ void RH850FrameLowering::determineCalleeSaves(MachineFunction &MF,
   TargetFrameLowering::determineCalleeSaves(MF, SavedRegs, RS);
   if (MF.getFrameInfo().hasCalls())
     SavedRegs.set(RH850::R31);
+  if (hasFP(MF))
+    SavedRegs.set(RH850::R29);
 }
 
 static void emitRH850StackAdjustment(MachineBasicBlock &MBB,
@@ -173,7 +179,8 @@ void RH850FrameLowering::emitPrologue(MachineFunction &MF,
       break;
   }
 
-  if (StackSize == 0)
+  const bool UseFP = hasFP(MF);
+  if (StackSize == 0 && !UseFP)
     return;
 
   if (PrepareIt != MBB.end()) {
@@ -181,24 +188,30 @@ void RH850FrameLowering::emitPrologue(MachineFunction &MF,
     uint64_t CSRBytes = computeRH850List12Bytes(
         static_cast<uint32_t>(PrepareIt->getOperand(0).getImm()));
     uint64_t LocalBytes = (StackSize > CSRBytes) ? (StackSize - CSRBytes) : 0;
+    DebugLoc DL = PrepareIt->getDebugLoc();
+    MachineBasicBlock::iterator InsertPos = std::next(PrepareIt);
     if (LocalBytes == 0) {
       PrepareIt->getOperand(1).setImm(0);
-      return;
-    }
-    DebugLoc DL = PrepareIt->getDebugLoc();
-    if (LocalBytes <= 124 && (LocalBytes % 4) == 0) {
+    } else if (LocalBytes <= 124 && (LocalBytes % 4) == 0) {
       PrepareIt->getOperand(1).setImm(static_cast<int64_t>(LocalBytes / 4));
-      return;
+    } else {
+      emitRH850StackAdjustment(MBB, InsertPos, DL, TII,
+                               -static_cast<int64_t>(LocalBytes));
     }
-    emitRH850StackAdjustment(MBB, std::next(PrepareIt), DL, TII,
-                             -static_cast<int64_t>(LocalBytes));
+    if (UseFP)
+      BuildMI(MBB, InsertPos, DL, TII->get(RH850::MOV16_rr), RH850::R29)
+          .addReg(RH850::R3);
     return;
   }
 
   MachineBasicBlock::iterator MBBI = MBB.begin();
   DebugLoc DL = (MBBI != MBB.end()) ? MBBI->getDebugLoc() : DebugLoc();
-  emitRH850StackAdjustment(MBB, MBBI, DL, TII,
-                           -static_cast<int64_t>(StackSize));
+  if (StackSize != 0)
+    emitRH850StackAdjustment(MBB, MBBI, DL, TII,
+                             -static_cast<int64_t>(StackSize));
+  if (UseFP)
+    BuildMI(MBB, MBBI, DL, TII->get(RH850::MOV16_rr), RH850::R29)
+        .addReg(RH850::R3);
 }
 
 void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
@@ -232,8 +245,12 @@ void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
     MBB.erase(TermIt);
   };
 
+  const bool UseFP = hasFP(MF);
   if (DisposeIt != MBB.end()) {
     DebugLoc DL = DisposeIt->getDebugLoc();
+    if (UseFP)
+      BuildMI(MBB, DisposeIt, DL, TII->get(RH850::MOV16_rr), RH850::R3)
+          .addReg(RH850::R29);
     int64_t Mask = DisposeIt->getOperand(1).getImm();
     uint64_t CSRBytes = computeRH850List12Bytes(static_cast<uint32_t>(Mask));
     uint64_t LocalBytes = (StackSize > CSRBytes) ? (StackSize - CSRBytes) : 0;
@@ -263,11 +280,13 @@ void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
     return;
   }
 
-  if (StackSize != 0) {
-    DebugLoc DL = (TermIt != MBB.end()) ? TermIt->getDebugLoc() : DebugLoc();
-    emitRH850StackAdjustment(MBB, TermIt, DL, TII,
+  DebugLoc EpDL = (TermIt != MBB.end()) ? TermIt->getDebugLoc() : DebugLoc();
+  if (UseFP)
+    BuildMI(MBB, TermIt, EpDL, TII->get(RH850::MOV16_rr), RH850::R3)
+        .addReg(RH850::R29);
+  if (StackSize != 0)
+    emitRH850StackAdjustment(MBB, TermIt, EpDL, TII,
                              static_cast<int64_t>(StackSize));
-  }
   emitInterruptReturn();
 }
 

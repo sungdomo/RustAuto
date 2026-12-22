@@ -6,12 +6,22 @@
 
 // Primary ABI: Renesas CC-RH (arguments in r6-r9, return in r10/r11).
 def CC_RH850_CCRH : CallingConv<[
+  CCCustom<"CC_RH850_ByVal">,
   CCIfType<[i8, i16], CCPromoteToType<i32>>,
   CCCustom<"CC_RH850_Split64">,
   CCCustom<"CC_RH850_F64">,
   CCIfType<[v4f32, v4i32], CCAssignToReg<[WR0, WR1, WR2, WR3]>>,
   CCIfType<[v4f32, v4i32], CCAssignToStack<16, 4>>,
   CCIfType<[i32, f32], CCAssignToReg<[R6, R7, R8, R9]>>,
+  CCAssignToStack<4, 4>
+]>;
+
+// Stack-only variadic arguments after fixed parameters.
+def CC_RH850_VarArg : CallingConv<[
+  CCCustom<"CC_RH850_ByVal">,
+  CCIfType<[i8, i16], CCPromoteToType<i32>>,
+  CCIfType<[v4f32, v4i32], CCAssignToStack<16, 4>>,
+  CCIfType<[f64], CCAssignToStack<8, 4>>,
   CCAssignToStack<4, 4>
 ]>;
 

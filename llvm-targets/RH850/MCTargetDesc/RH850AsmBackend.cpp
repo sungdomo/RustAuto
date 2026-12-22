@@ -35,20 +35,31 @@ public:
         {"fixup_rh850_pcrel9", 4, 9, 0},
         {"fixup_rh850_pcrel17", 4, 17, 0},
         {"fixup_rh850_pcrel22", 0, 22, 0},
+        {"fixup_rh850_sda16", 0, 16, 0},
     };
     if (Kind < FirstTargetFixupKind)
       return MCAsmBackend::getFixupKindInfo(Kind);
     return Infos[Kind - FirstTargetFixupKind];
   }
 
+  std::optional<bool> evaluateFixup(const MCFragment &, MCFixup &Fixup,
+                                    MCValue &, uint64_t &) override {
+    if (static_cast<unsigned>(Fixup.getKind()) == RH850::fixup_rh850_sda16)
+      return false;
+    return {};
+  }
+
   void applyFixup(const MCFragment &F, const MCFixup &Fixup,
                   const MCValue &Target, uint8_t *Data, uint64_t Value,
                   bool IsResolved) override {
+    unsigned Kind = Fixup.getKind();
+    if (Kind == RH850::fixup_rh850_sda16) {
+      maybeAddReloc(F, Fixup, Target, Value, false);
+      return;
+    }
     maybeAddReloc(F, Fixup, Target, Value, IsResolved);
     if (!IsResolved)
       return;
-
-    unsigned Kind = Fixup.getKind();
     if (Kind == RH850::fixup_rh850_pcrel9) {
       int64_t Disp = static_cast<int64_t>(Value);
       if (!isInt<9>(Disp) || (Disp & 1))

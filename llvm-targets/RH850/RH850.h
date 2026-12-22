@@ -30,6 +30,7 @@ enum NodeType : unsigned {
   FSETCC,
   FSELECT_CC,
   WRAPPER,
+  SDA,
 };
 } // namespace RH850ISD
 

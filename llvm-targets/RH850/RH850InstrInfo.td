@@ -31,6 +31,7 @@ def HasFixedDiv : Predicate<"Subtarget->hasFixedDiv()">;
 
 def SDT_RH850Wrapper : SDTypeProfile<1, 1, [SDTCisVT<0, i32>, SDTCisVT<1, i32>]>;
 def RH850Wrapper : SDNode<"RH850ISD::WRAPPER", SDT_RH850Wrapper>;
+def RH850Sda     : SDNode<"RH850ISD::SDA", SDT_RH850Wrapper>;
 
 def SDT_RH850CallSeqStart : SDCallSeqStart<[SDTCisVT<0, i32>,
                                             SDTCisVT<1, i32>]>;
@@ -102,6 +103,9 @@ def calltarget22 : Operand<i32> {
 }
 def sym32 : Operand<i32> {
   let EncoderMethod = "getImm32OpValue";
+}
+def sda16 : Operand<i32> {
+  let EncoderMethod = "getSda16OpValue";
 }
 
 def simm5_imm       : ImmLeaf<i32, [{ return isInt<5>(Imm); }]>;
@@ -2067,6 +2071,21 @@ def : RH850WrapperPat<tconstpool>;
 def : RH850WrapperPat<texternalsym>;
 def : RH850WrapperPat<tblockaddress>;
 def : RH850WrapperPat<tjumptable>;
+
+let Defs = [PSW], Uses = [R4] in
+def ADDI32_sda : InstRH32<(outs GPR:$reg2), (ins sda16:$sym),
+                          "addi $sym, gp, $reg2",
+                          [(set GPR:$reg2, (RH850Sda tglobaladdr:$sym))]> {
+  bits<5>  reg2;
+  bits<16> sym;
+  let isCodeGenOnly = 1;
+  let Inst{31-16} = sym;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b110000;
+  let Inst{4-0}   = 4;
+  let isAsCheapAsAMove = 1;
+  let isReMaterializable = 1;
+}
 
 //===----------------------------------------------------------------------===//
 // RH850G4MH FXU 128-bit FP-SIMD Instructions (+simd)

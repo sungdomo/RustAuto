@@ -42,6 +42,8 @@ protected:
       return ELF::R_V850_17_PCREL;
     case RH850::fixup_rh850_pcrel22:
       return ELF::R_V850_22_PCREL;
+    case RH850::fixup_rh850_sda16:
+      return ELF::R_V850_SDA_16_16_OFFSET;
     default:
       llvm_unreachable("Unsupported RH850 ELF fixup kind");
     }

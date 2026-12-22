@@ -37,6 +37,57 @@ pub mod sr {
     pub const MEA: (u8, u8) = (6, 2);
     pub const MEI: (u8, u8) = (8, 2);
     pub const RBIP: (u8, u8) = (18, 2);
+
+    // G4MH Virtualization (RH850G4MH Virtualization HW UM)
+    pub const PSWH: (u8, u8) = (15, 0);
+    pub const EIPSWH: (u8, u8) = (18, 0);
+    pub const FEPSWH: (u8, u8) = (19, 0);
+    pub const HVCFG: (u8, u8) = (16, 1);
+    pub const GMCFG: (u8, u8) = (17, 1);
+    pub const HVSB: (u8, u8) = (20, 1);
+    pub const GMPSW: (u8, u8) = (5, 9);
+    pub const GMEBASE: (u8, u8) = (19, 9);
+    pub const GMPEID: (u8, u8) = (30, 9);
+
+    // FXU extended floating-point control/status (RH850/U2B HW UM)
+    pub const FXSR: (u8, u8) = (6, 10);
+
+    // PMU 64-bit timestamp counter (RH850/U2B HW UM)
+    pub const TSCOUNTL: (u8, u8) = (0, 11);
+    pub const TSCOUNTH: (u8, u8) = (1, 11);
+    pub const TSCTRL: (u8, u8) = (2, 11);
+}
+
+
+/// Enable and optionally reset the 64-bit PMU timestamp counter (`TSCTRL.CEN = 1`).
+///
+/// # Safety
+/// Writes supervisor-only timestamp control registers (`TSCOUNTL`/`TSCOUNTH`/`TSCTRL`).
+#[inline(always)]
+pub unsafe fn enable_tscount(reset: bool) {
+    unsafe {
+        if reset {
+            ldsr::<{ sr::TSCTRL.0 }, { sr::TSCTRL.1 }>(0);
+            ldsr::<{ sr::TSCOUNTL.0 }, { sr::TSCOUNTL.1 }>(0);
+            ldsr::<{ sr::TSCOUNTH.0 }, { sr::TSCOUNTH.1 }>(0);
+        }
+        ldsr::<{ sr::TSCTRL.0 }, { sr::TSCTRL.1 }>(1);
+        syncp();
+    }
+}
+
+/// Read the 64-bit PMU timestamp counter (`TSCOUNTH:TSCOUNTL`) coherently.
+#[inline(always)]
+pub fn read_tscount64() -> u64 {
+    loop {
+        // SAFETY: TSCOUNTL/TSCOUNTH are readable in UM and SV modes per U2B HW UM.
+        let hi1 = unsafe { stsr::<{ sr::TSCOUNTH.0 }, { sr::TSCOUNTH.1 }>() };
+        let lo = unsafe { stsr::<{ sr::TSCOUNTL.0 }, { sr::TSCOUNTL.1 }>() };
+        let hi2 = unsafe { stsr::<{ sr::TSCOUNTH.0 }, { sr::TSCOUNTH.1 }>() };
+        if hi1 == hi2 {
+            return ((hi1 as u64) << 32) | (lo as u64);
+        }
+    }
 }
 
 /// Read an RH850 system register via `stsr regID, dst, selID`.

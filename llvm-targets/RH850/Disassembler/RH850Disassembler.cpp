@@ -226,6 +226,20 @@ DecodeStatus RH850Disassembler::getInstruction(MCInst &MI, uint64_t &Size,
     return MCDisassembler::Fail;
   }
 
+  if ((HW0 & 0xFFE0u) == 0x0060u) {
+    // Per RH850G4MH SW UM, SLD.BU/SLD.HU forbid reg2 = r0 (bits 15..11 = 0);
+    // 00000_000011_RRRRR is unambiguously JMP [reg1] (RET_LP when reg1 = r31).
+    unsigned Reg1 = HW0 & 0x1Fu;
+    if (Reg1 == 31) {
+      MI.setOpcode(RH850::RET_LP);
+    } else {
+      MI.setOpcode(RH850::JMP_r);
+      MI.addOperand(MCOperand::createReg(GPRDecoderTable[Reg1]));
+    }
+    Size = 2;
+    return MCDisassembler::Success;
+  }
+
   if ((HW0 & 0xFFC0u) == 0x0200u) {
     MI.setOpcode(RH850::CALLT16);
     MI.addOperand(MCOperand::createImm(HW0 & 0x3Fu));

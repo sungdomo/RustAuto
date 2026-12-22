@@ -56,6 +56,8 @@ BitVector RH850RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   Reserved.set(RH850::R31);
   Reserved.set(RH850::PSW);
   Reserved.set(RH850::FPSR);
+  if (MF.getSubtarget().getFrameLowering()->hasFP(MF))
+    Reserved.set(RH850::R29);
   return Reserved;
 }
 
@@ -67,8 +69,10 @@ bool RH850RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   const MachineFrameInfo &MFI = MF.getFrameInfo();
 
   int FrameIndex = MI.getOperand(FIOperandNum).getIndex();
+  int64_t EffectiveSPAdj =
+      MF.getSubtarget().getFrameLowering()->hasFP(MF) ? 0 : SPAdj;
   int64_t Offset = MFI.getObjectOffset(FrameIndex) +
-                   static_cast<int64_t>(MFI.getStackSize()) + SPAdj +
+                   static_cast<int64_t>(MFI.getStackSize()) + EffectiveSPAdj +
                    MI.getOperand(FIOperandNum + 1).getImm();
 
   unsigned Opc = MI.getOpcode();
@@ -115,5 +119,5 @@ bool RH850RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
 }
 
 Register RH850RegisterInfo::getFrameRegister(const MachineFunction &MF) const {
-  return RH850::R3;
+  return getFrameLowering(MF)->hasFP(MF) ? RH850::R29 : RH850::R3;
 }

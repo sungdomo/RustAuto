@@ -146,8 +146,9 @@ _start:
 	jr .Lecc_loop
 .Lecc_done:
 
-	/* Set stack pointer after Local RAM ECC init. */
+	/* Set stack pointer and Small Data Area global pointer after Local RAM ECC init. */
 	mov __STACK_BEGIN, r3
+	mov __gp, r4
 
 	/* Copy initialized .data words from __DATA_LMA to __DATA_BEGIN..__DATA_END. */
 	mov __DATA_LMA, r6

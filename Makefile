@@ -475,7 +475,29 @@ test-rh850-isa: test-link build-rh850-hal
 	@set -e; for insn in "eiret" "feret" "resbank" "bins " "div " "divu " "mac " "macu " "callt " "addf\.s4 " "mulf\.s4 " "cvtf\.ws4 " "trncf\.sw4 " "stsr " "ldsr " "cache " "pref " "hvtrap " "stm\.gsr " "ldm\.gsr "; do \
 		grep -qE "$$insn" build/rustc/rh850_phase5d_hal_simd.s; \
 	done
-	@echo "RH850 Phase 5a/5b/5c/5d silicon encodings, f64 FPU, FXU FP-SIMD, disassembler, MAC/CALLT, ISR ABI, HAL, and U2B BSP verified."
+	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=asm tests/codegen/rh850_p0_abi.ll -o build/codegen/rh850_p0_abi_g4mh.s
+	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj tests/codegen/rh850_p0_abi.ll -o build/codegen/rh850_p0_abi_g4mh.o
+	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g3m -filetype=obj tests/codegen/rh850_p0_abi.ll -o build/codegen/rh850_p0_abi_g3m.o
+	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh-fxu -filetype=obj tests/codegen/rh850_p0_abi.ll -o build/codegen/rh850_p0_abi_fxu.o
+	readelf -h build/codegen/rh850_p0_abi_g3m.o | grep -q "0x101501"
+	readelf -h build/codegen/rh850_p0_abi_g4mh.o | grep -q "0x301501"
+	readelf -h build/codegen/rh850_p0_abi_fxu.o | grep -q "0x301505"
+	grep -qE "addi sda_counter, gp, r[0-9]+" build/codegen/rh850_p0_abi_g4mh.s
+	readelf -r build/codegen/rh850_p0_abi_g4mh.o | grep -qE "00000[0-9a-f]0e"
+	grep -q "mov r6, r10" build/codegen/rh850_p0_abi_g4mh.s
+	grep -q "mov r3, r29" build/codegen/rh850_p0_abi_g4mh.s
+	grep -q "mov r29, r3" build/codegen/rh850_p0_abi_g4mh.s
+	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=asm tests/codegen/rh850_branch_relax.ll -o build/codegen/rh850_branch_relax.s
+	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj tests/codegen/rh850_branch_relax.ll -o build/codegen/rh850_branch_relax.o
+	grep -qE "be \.LBB0_1" build/codegen/rh850_branch_relax.s
+	grep -qE "jr \.LBB0_2" build/codegen/rh850_branch_relax.s
+	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj tests/codegen/rh850_long_thunk.s -o build/codegen/rh850_long_thunk.o
+	build/llvm-rustc/bin/lld -flavor gnu -Ttests/codegen/rh850_long_thunk.x build/codegen/rh850_long_thunk.o -o build/codegen/rh850_long_thunk.elf
+	readelf -s -W build/codegen/rh850_long_thunk.elf | grep -q "__RH850Thunk_far_target"
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=rh850g4mh build/codegen/rh850_long_thunk.elf > build/codegen/rh850_long_thunk.dis
+	grep -qE "mov[[:space:]]+4194304, r1" build/codegen/rh850_long_thunk.dis
+	grep -qE "jmp[[:space:]]+\[r1\]" build/codegen/rh850_long_thunk.dis
+	@echo "RH850 Phase 5a/5b/5c/5d + P0 EABI/SDA/BranchRelax/e_flags/LongThunk verified."
 
 test-tricore-isa: test-link build-tricore-hal
 	@mkdir -p build/codegen build/rustc build/bsp
@@ -606,6 +628,46 @@ package-toolchain: build-sysroot build-atomic64 build-rh850-hal build-tricore-ha
 	bash scripts/package-release.sh --with-toolchain build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz
 	(cd build/release && sha256sum rustauto-0.4.0-linux-x86_64-full.tar.gz > rustauto-0.4.0-linux-x86_64-full.tar.gz.sha256)
 	@echo "Self-contained toolchain tarball built."
+
+build-u2b24e-hil: build-sysroot build-rh850-hal
+	@mkdir -p build/bsp build/rustc
+	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj bsp/rh850-u2x/start_ram.s -o build/bsp/rh850_start_ram.o
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -O -L build/sysroot/rh850-g4mh-unknown-none-eabi --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_rh850=build/sysroot/rh850-g4mh-unknown-none-eabi/librustauto_rh850.rlib -C link-arg=-Tbsp/rh850-u2x/ram-hil-u2b.x -C link-arg=build/bsp/rh850_start_ram.o tests/rustc/rh850_u2b24e_hil.rs -o build/rustc/rh850_u2b24e_hil.elf
+	readelf -h build/rustc/rh850_u2b24e_hil.elf | grep -q "0x301501"
+	$(LLVM_DWARFDUMP) --verify build/rustc/rh850_u2b24e_hil.elf
+	python3 scripts/hil-u2b24e.py --elf build/rustc/rh850_u2b24e_hil.elf --mode base --backend dry-run
+
+build-u2b24e-hil-ext: build-sysroot build-rh850-hal
+	@mkdir -p build/bsp build/rustc
+	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj bsp/rh850-u2x/start_ram.s -o build/bsp/rh850_start_ram.o
+	@set -e; for opt in 2 z; do \
+		$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -C opt-level=$$opt -L build/sysroot/rh850-g4mh-unknown-none-eabi --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_rh850=build/sysroot/rh850-g4mh-unknown-none-eabi/librustauto_rh850.rlib -C link-arg=-Tbsp/rh850-u2x/ram-hil-u2b.x -C link-arg=build/bsp/rh850_start_ram.o tests/rustc/rh850_u2b24e_hil_ext.rs -o build/rustc/rh850_u2b24e_hil_ext_O$$opt.elf; \
+		readelf -h build/rustc/rh850_u2b24e_hil_ext_O$$opt.elf | grep -q "0x301501"; \
+		$(LLVM_DWARFDUMP) --verify build/rustc/rh850_u2b24e_hil_ext_O$$opt.elf; \
+		python3 scripts/hil-u2b24e.py --elf build/rustc/rh850_u2b24e_hil_ext_O$$opt.elf --mode ext --backend dry-run; \
+	done
+
+build-u2b24e-hil-hv: build-sysroot build-rh850-hal
+	@mkdir -p build/bsp build/rustc
+	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj bsp/rh850-u2x/start_ram.s -o build/bsp/rh850_start_ram.o
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -O -L build/sysroot/rh850-g4mh-unknown-none-eabi --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_rh850=build/sysroot/rh850-g4mh-unknown-none-eabi/librustauto_rh850.rlib -C link-arg=-Tbsp/rh850-u2x/ram-hil-u2b.x -C link-arg=build/bsp/rh850_start_ram.o tests/rustc/rh850_u2b24e_hil_hv.rs -o build/rustc/rh850_u2b24e_hil_hv.elf
+	readelf -h build/rustc/rh850_u2b24e_hil_hv.elf | grep -q "0x301501"
+	$(LLVM_DWARFDUMP) --verify build/rustc/rh850_u2b24e_hil_hv.elf
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=rh850g4mh build/rustc/rh850_u2b24e_hil_hv.elf > build/rustc/rh850_u2b24e_hil_hv.dis
+	@set -e; for insn in "hvtrap[[:space:]]+7" "hvtrap[[:space:]]+21" "eiret"; do \
+		grep -qE "$$insn" build/rustc/rh850_u2b24e_hil_hv.dis || (echo "MISSING rh850 hv insn: $$insn" && exit 1); \
+	done
+	python3 scripts/hil-u2b24e.py --elf build/rustc/rh850_u2b24e_hil_hv.elf --mode hv --backend dry-run
+
+hil-u2b24e: build-u2b24e-hil
+	python3 scripts/hil-u2b24e.py --elf build/rustc/rh850_u2b24e_hil.elf --mode base --backend $(or $(RH850_HIL_BACKEND),dry-run) $(if $(RH850_WINIDEA_WS),--workspace "$(RH850_WINIDEA_WS)")
+
+hil-u2b24e-ext: build-u2b24e-hil-ext
+	python3 scripts/hil-u2b24e.py --elf build/rustc/rh850_u2b24e_hil_ext_O2.elf --mode ext --backend $(or $(RH850_HIL_BACKEND),dry-run) $(if $(RH850_WINIDEA_WS),--workspace "$(RH850_WINIDEA_WS)")
+	python3 scripts/hil-u2b24e.py --elf build/rustc/rh850_u2b24e_hil_ext_Oz.elf --mode ext --backend $(or $(RH850_HIL_BACKEND),dry-run) $(if $(RH850_WINIDEA_WS),--workspace "$(RH850_WINIDEA_WS)")
+
+hil-u2b24e-hv: build-u2b24e-hil-hv
+	python3 scripts/hil-u2b24e.py --elf build/rustc/rh850_u2b24e_hil_hv.elf --mode hv --backend $(or $(RH850_HIL_BACKEND),dry-run) $(if $(RH850_WINIDEA_WS),--workspace "$(RH850_WINIDEA_WS)")
 
 clean:
 	rm -rf build target

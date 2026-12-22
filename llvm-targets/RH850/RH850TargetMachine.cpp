@@ -6,6 +6,7 @@
 
 #include "RH850TargetMachine.h"
 #include "RH850.h"
+#include "RH850MachineFunctionInfo.h"
 #include "TargetInfo/RH850TargetInfo.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
@@ -35,6 +36,8 @@ public:
     addPass(createRH850ISelDag(getRH850TargetMachine(), getOptLevel()));
     return false;
   }
+
+  void addPreEmitPass() override { addPass(&BranchRelaxationPassID); }
 };
 } // end anonymous namespace
 
@@ -55,6 +58,13 @@ RH850TargetMachine::~RH850TargetMachine() = default;
 
 TargetPassConfig *RH850TargetMachine::createPassConfig(PassManagerBase &PM) {
   return new RH850PassConfig(*this, PM);
+}
+
+MachineFunctionInfo *RH850TargetMachine::createMachineFunctionInfo(
+    BumpPtrAllocator &Allocator, const Function &F,
+    const TargetSubtargetInfo *STI) const {
+  return RH850MachineFunctionInfo::create<RH850MachineFunctionInfo>(
+      Allocator, F, STI);
 }
 
 extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void

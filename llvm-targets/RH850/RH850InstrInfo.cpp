@@ -10,7 +10,9 @@
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
+#include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Target/TargetMachine.h"
 
 using namespace llvm;
 
@@ -308,4 +310,77 @@ bool RH850InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
 
   MI.eraseFromParent();
   return true;
+}
+
+unsigned RH850InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
+  if (MI.isMetaInstruction())
+    return 0;
+  unsigned Opc = MI.getOpcode();
+  if (Opc == TargetOpcode::INLINEASM || Opc == TargetOpcode::INLINEASM_BR) {
+    const MachineFunction *MF = MI.getParent()->getParent();
+    const TargetMachine &TM = MF->getTarget();
+    return getInlineAsmLength(MI.getOperand(0).getSymbolName(),
+                              *TM.getMCAsmInfo(), &MF->getSubtarget());
+  }
+  if (Opc == RH850::CMOV64_PSEUDO)
+    return 8;
+  return MI.getDesc().getSize();
+}
+
+MachineBasicBlock *
+RH850InstrInfo::getBranchDestBlock(const MachineInstr &MI) const {
+  switch (MI.getOpcode()) {
+  case RH850::BEQ16:
+  case RH850::BNE16:
+  case RH850::BLT16:
+  case RH850::BGE16:
+  case RH850::BLTU16:
+  case RH850::BGEU16:
+  case RH850::BEQ32:
+  case RH850::BNE32:
+  case RH850::BLT32:
+  case RH850::BGE32:
+  case RH850::BLTU32:
+  case RH850::BGEU32:
+  case RH850::JR32:
+    return MI.getOperand(0).getMBB();
+  default:
+    llvm_unreachable("Unexpected branch instruction in getBranchDestBlock");
+  }
+}
+
+bool RH850InstrInfo::isBranchOffsetInRange(unsigned BranchOpc,
+                                           int64_t BrOffset) const {
+  switch (BranchOpc) {
+  case RH850::BEQ16:
+  case RH850::BNE16:
+  case RH850::BLT16:
+  case RH850::BGE16:
+  case RH850::BLTU16:
+  case RH850::BGEU16:
+  case RH850::BEQ32:
+  case RH850::BNE32:
+  case RH850::BLT32:
+  case RH850::BGE32:
+  case RH850::BLTU32:
+  case RH850::BGEU32:
+    // RH850AsmBackend relaxes 9-bit Bcond16 to 17-bit Bcond32 (+/-64 KiB).
+    return BrOffset >= -65520 && BrOffset <= 65520;
+  case RH850::JR32:
+    // 22-bit signed byte displacement (+/-2 MiB) with safety margin.
+    return BrOffset >= -2097136 && BrOffset <= 2097136;
+  default:
+    llvm_unreachable("Unexpected branch opcode in isBranchOffsetInRange");
+  }
+}
+
+void RH850InstrInfo::insertIndirectBranch(MachineBasicBlock &MBB,
+                                          MachineBasicBlock &NewDestBB,
+                                          MachineBasicBlock &RestoreBB,
+                                          const DebugLoc &DL,
+                                          int64_t BrOffset,
+                                          RegScavenger *RS) const {
+  // R1 is permanently reserved as scratch register.
+  BuildMI(&MBB, DL, get(RH850::MOV48_sym), RH850::R1).addMBB(&NewDestBB);
+  BuildMI(&MBB, DL, get(RH850::JMP_r)).addReg(RH850::R1, RegState::Kill);
 }

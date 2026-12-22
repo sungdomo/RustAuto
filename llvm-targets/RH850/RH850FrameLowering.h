@@ -41,6 +41,8 @@ public:
   eliminateCallFramePseudoInstr(MachineFunction &MF, MachineBasicBlock &MBB,
                                 MachineBasicBlock::iterator I) const override;
 
+  bool hasReservedCallFrame(const MachineFunction &MF) const override;
+
 protected:
   bool hasFPImpl(const MachineFunction &MF) const override;
 };

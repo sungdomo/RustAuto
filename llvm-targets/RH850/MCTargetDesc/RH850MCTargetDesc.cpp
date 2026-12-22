@@ -7,6 +7,7 @@
 #include "RH850MCTargetDesc.h"
 #include "RH850InstPrinter.h"
 #include "RH850MCAsmInfo.h"
+#include "RH850TargetStreamer.h"
 #include "TargetInfo/RH850TargetInfo.h"
 #include "llvm/MC/MCDwarf.h"
 #include "llvm/MC/MCInstrInfo.h"
@@ -63,6 +64,13 @@ static MCInstPrinter *createRH850MCInstPrinter(const Triple &T,
   return new RH850InstPrinter(MAI, MII, MRI);
 }
 
+static MCTargetStreamer *
+createRH850ObjectTargetStreamer(MCStreamer &S, const MCSubtargetInfo &STI) {
+  if (STI.getTargetTriple().isOSBinFormatELF())
+    return new RH850TargetELFStreamer(S, STI);
+  return new RH850TargetStreamer(S);
+}
+
 extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void
 LLVMInitializeRH850TargetMC() {
   Target &T = getTheRH850Target();
@@ -73,4 +81,6 @@ LLVMInitializeRH850TargetMC() {
   TargetRegistry::RegisterMCInstPrinter(T, createRH850MCInstPrinter);
   TargetRegistry::RegisterMCCodeEmitter(T, createRH850MCCodeEmitter);
   TargetRegistry::RegisterMCAsmBackend(T, createRH850AsmBackend);
+  TargetRegistry::RegisterObjectTargetStreamer(
+      T, createRH850ObjectTargetStreamer);
 }
