@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ -d /usr/lib/llvm-22/bin ]]; then
+  export PATH="/usr/lib/llvm-22/bin:${PATH}"
+fi
 export PATH="${HOME}/.cargo/bin:${PATH}"
 
 REQUIRED_TOOLS=(
@@ -50,8 +53,10 @@ echo ""
 echo "=== LLVM Headers & Disk Check ==="
 if [[ -f /usr/include/llvm-22/llvm/Target/Target.td ]]; then
   echo "  [OK] /usr/include/llvm-22/llvm/Target/Target.td"
+elif [[ -f /usr/lib/llvm-22/include/llvm/Target/Target.td ]]; then
+  echo "  [OK] /usr/lib/llvm-22/include/llvm/Target/Target.td"
 else
-  echo "  [MISSING] /usr/include/llvm-22/llvm/Target/Target.td"
+  echo "  [MISSING] /usr/include/llvm-22/llvm/Target/Target.td (or /usr/lib/llvm-22/include/...)"
   missing=1
 fi
 

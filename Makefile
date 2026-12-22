@@ -1,11 +1,11 @@
 CARGO ?= $(HOME)/.cargo/bin/cargo
 RUSTC ?= $(HOME)/.cargo/bin/rustc
 RUSTC_STAGE1 ?= upstream/rust/build/x86_64-unknown-linux-gnu/stage1/bin/rustc
-LLVM_TBLGEN ?= /usr/bin/llvm-tblgen
-LLVM_INC ?= /usr/include/llvm-22
+LLVM_TBLGEN ?= $(shell command -v llvm-tblgen-22 2>/dev/null || command -v llvm-tblgen 2>/dev/null || echo /usr/bin/llvm-tblgen)
+LLVM_INC ?= $(if $(wildcard /usr/include/llvm-22/llvm/Target/Target.td),/usr/include/llvm-22,/usr/lib/llvm-22/include)
 LLVM_MC ?= build/llvm-rustc/bin/llvm-mc
-LLVM_DWARFDUMP ?= /usr/bin/llvm-dwarfdump
-LLC ?= build/llvm/bin/llc
+LLVM_DWARFDUMP ?= $(shell command -v llvm-dwarfdump-22 2>/dev/null || command -v llvm-dwarfdump 2>/dev/null || echo /usr/bin/llvm-dwarfdump)
+LLC ?= $(if $(wildcard build/llvm/bin/llc),build/llvm/bin/llc,build/llvm-rustc/bin/llc)
 
 SYSROOT_TARGETS := \
 	tricore-tc162-unknown-none-eabi \
@@ -178,6 +178,7 @@ test-link: build-sysroot
 	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; build stage1 compiler/rustc first." >&2; exit 1)
 	@test -x $(LLVM_MC) || (echo "ERROR: $(LLVM_MC) not built." >&2; exit 1)
 	@mkdir -p build/bsp build/rustc
+	mkdir -p upstream/rust/build/x86_64-unknown-linux-gnu/stage1/lib/rustlib/x86_64-unknown-linux-gnu/bin
 	cp -f build/llvm-rustc/bin/lld upstream/rust/build/x86_64-unknown-linux-gnu/stage1/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld
 	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj bsp/tricore-tc3xx/start_qemu.s -o build/bsp/tricore_start_qemu.o
 	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj bsp/rh850-u2x/start.s -o build/bsp/rh850_start.o

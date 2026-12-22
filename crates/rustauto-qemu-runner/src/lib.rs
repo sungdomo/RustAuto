@@ -186,15 +186,19 @@ mod tests {
         );
     }
 
+    fn find_llc_binary() -> PathBuf {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        let primary = root.join("build").join("llvm").join("bin").join("llc");
+        if primary.exists() {
+            primary
+        } else {
+            root.join("build").join("llvm-rustc").join("bin").join("llc")
+        }
+    }
+
     #[test]
     fn test_llc_compiled_tricore_ret_five_on_qemu() {
-        let llc_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("build")
-            .join("llvm")
-            .join("bin")
-            .join("llc");
+        let llc_path = find_llc_binary();
         if !llc_path.exists() {
             eprintln!(
                 "Skipping test_llc_compiled_tricore_ret_five_on_qemu: {} not built yet",
@@ -270,13 +274,7 @@ mod tests {
 
     #[test]
     fn test_llc_compiled_tricore_sum_loop_on_qemu() {
-        let llc_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("build")
-            .join("llvm")
-            .join("bin")
-            .join("llc");
+        let llc_path = find_llc_binary();
         if !llc_path.exists() {
             eprintln!(
                 "Skipping test_llc_compiled_tricore_sum_loop_on_qemu: {} not built yet",

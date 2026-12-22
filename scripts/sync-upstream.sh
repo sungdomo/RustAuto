@@ -50,6 +50,10 @@ if [[ ! -d "${UPSTREAM_DIR}/rust" ]]; then
   git clone --depth 1 --branch "${RUST_TAG}" https://github.com/rust-lang/rust.git "${UPSTREAM_DIR}/rust"
 fi
 
+if [[ ! -f "${UPSTREAM_DIR}/rust/library/backtrace/Cargo.toml" ]]; then
+  git -C "${UPSTREAM_DIR}/rust" submodule update --init --depth 1 library/backtrace
+fi
+
 if [[ -f "${ROOT_DIR}/patches/llvm-22-rustauto.patch" ]]; then
   if git -C "${UPSTREAM_DIR}/llvm-project" apply --check "${ROOT_DIR}/patches/llvm-22-rustauto.patch" 2>/dev/null; then
     git -C "${UPSTREAM_DIR}/llvm-project" apply "${ROOT_DIR}/patches/llvm-22-rustauto.patch"
