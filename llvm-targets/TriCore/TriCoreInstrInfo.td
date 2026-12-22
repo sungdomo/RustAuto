@@ -44,6 +44,7 @@ def TriCoreDFCmp : SDNode<"TriCoreISD::DFCMP", SDT_TriCoreDFCmp>;
 def SDT_TriCoreHiLo : SDTypeProfile<1, 1, [SDTCisVT<0, i32>, SDTCisVT<1, i32>]>;
 def TriCoreHi : SDNode<"TriCoreISD::HI", SDT_TriCoreHiLo>;
 def TriCoreLo : SDNode<"TriCoreISD::LO", SDT_TriCoreHiLo>;
+def TriCoreSDA : SDNode<"TriCoreISD::SDA", SDT_TriCoreHiLo>;
 
 def SDT_TriCoreCallSeqStart : SDCallSeqStart<[SDTCisVT<0, i32>,
                                               SDTCisVT<1, i32>]>;
@@ -90,6 +91,12 @@ def hi16sym : Operand<i32> {
 }
 def lo16sym : Operand<i32> {
   let EncoderMethod = "getLo16OpValue";
+}
+def bollo16sym : Operand<i32> {
+  let EncoderMethod = "getBolLo16OpValue";
+}
+def sda16sym : Operand<i32> {
+  let EncoderMethod = "getSda16OpValue";
 }
 
 def simm4_imm  : ImmLeaf<i32, [{ return isInt<4>(Imm); }]>;
@@ -473,6 +480,64 @@ def LEA32 : InstTC32<(outs AddrRegs:$rd), (ins AddrRegs:$rs1, simm10:$off),
   let Inst{27-22} = 0x28;
   let Inst{31-28} = off{9-6};
 }
+
+// TC1.8 Vol 2 p. 358: MOVH.A A[c], const16 (RLC format)
+let isCodeGenOnly = 1 in
+def MOVH_A32_sym : InstTC32<(outs AddrRegs:$rd), (ins hi16sym:$sym),
+                            "movh.a $rd, hi:$sym", []> {
+  bits<4>  rd;
+  bits<16> sym;
+  let Inst{7-0}   = 0x91;
+  let Inst{11-8}  = 0x0;
+  let Inst{27-12} = sym;
+  let Inst{31-28} = rd;
+}
+
+// TC1.8 Vol 2 p. 274: LEA A[a], [A[b]]off16 (BOL format)
+def LEA32_bol : InstTC32<(outs AddrRegs:$rd), (ins AddrRegs:$rs1, simm16:$off),
+                         "lea $rd, [$rs1]$off", []> {
+  bits<4>  rd;
+  bits<4>  rs1;
+  bits<16> off;
+  let Inst{7-0}   = 0xD9;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = rs1;
+  let Inst{21-16} = off{5-0};
+  let Inst{27-22} = off{15-10};
+  let Inst{31-28} = off{9-6};
+}
+
+let isCodeGenOnly = 1 in
+def LEA32_bol_lo : InstTC32<(outs AddrRegs:$rd),
+                            (ins AddrRegs:$rs1, bollo16sym:$sym),
+                            "lea $rd, [$rs1]lo:$sym", []> {
+  bits<4>  rd;
+  bits<4>  rs1;
+  bits<16> sym;
+  let Inst{7-0}   = 0xD9;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = rs1;
+  let Inst{21-16} = sym{5-0};
+  let Inst{27-22} = sym{15-10};
+  let Inst{31-28} = sym{9-6};
+}
+
+// A0-relative Small Data Area addressing (R_TRICORE_16SM).
+let isCodeGenOnly = 1, Uses = [A0] in
+def LEA32_sda : InstTC32<(outs AddrRegs:$rd), (ins sda16sym:$sym),
+                         "lea $rd, [a0]$sym", []> {
+  bits<4>  rd;
+  bits<16> sym;
+  let Inst{7-0}   = 0xD9;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = 0x0; // A0
+  let Inst{21-16} = sym{5-0};
+  let Inst{27-22} = sym{15-10};
+  let Inst{31-28} = sym{9-6};
+}
+
+def : Pat<(TriCoreSDA tglobaladdr:$sym),
+          (MOV_D32_ra (LEA32_sda tglobaladdr:$sym))>;
 
 //===----------------------------------------------------------------------===//
 // 32-bit ALU, Multiply, Shifts & Comparisons

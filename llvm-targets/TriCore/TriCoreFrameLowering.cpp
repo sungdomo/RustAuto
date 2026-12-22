@@ -31,7 +31,13 @@ static TriCoreIntKind getTriCoreInterruptKind(const MachineFunction &MF) {
 }
 
 bool TriCoreFrameLowering::hasFPImpl(const MachineFunction &MF) const {
-  return MF.getFrameInfo().hasVarSizedObjects();
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  return MFI.hasVarSizedObjects() || MFI.isFrameAddressTaken();
+}
+
+bool TriCoreFrameLowering::hasReservedCallFrame(
+    const MachineFunction &MF) const {
+  return !MF.getFrameInfo().hasVarSizedObjects();
 }
 
 void TriCoreFrameLowering::determineCalleeSaves(MachineFunction &MF,
@@ -82,6 +88,14 @@ void TriCoreFrameLowering::emitPrologue(MachineFunction &MF,
 
   MachineFrameInfo &MFI = MF.getFrameInfo();
   uint64_t StackSize = MFI.getStackSize();
+  bool UseFP = hasFP(MF);
+
+  // Set up A14 frame pointer pointing to entry SP before adjusting A10.
+  // Hardware CSA automatically saves/restores A14 across call/ret.
+  if (UseFP)
+    BuildMI(MBB, MBBI, DL, TII->get(TriCore::MOV_AA16), TriCore::A14)
+        .addReg(TriCore::A10);
+
   if (StackSize == 0)
     return;
 
@@ -103,8 +117,12 @@ void TriCoreFrameLowering::emitEpilogue(MachineFunction &MF,
 
   MachineFrameInfo &MFI = MF.getFrameInfo();
   uint64_t StackSize = MFI.getStackSize();
-  if (StackSize != 0)
+  if (hasFP(MF)) {
+    BuildMI(MBB, MBBI, DL, TII->get(TriCore::MOV_AA16), TriCore::A10)
+        .addReg(TriCore::A14);
+  } else if (StackSize != 0) {
     emitStackAdjustment(MBB, MBBI, DL, TII, static_cast<int64_t>(StackSize));
+  }
 
   if (IntKind != TriCoreIntKind::None) {
     BuildMI(MBB, MBBI, DL, TII->get(TriCore::RSLCX32));

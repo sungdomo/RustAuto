@@ -7,6 +7,7 @@
 #include "TriCoreMCTargetDesc.h"
 #include "TriCoreInstPrinter.h"
 #include "TriCoreMCAsmInfo.h"
+#include "TriCoreTargetStreamer.h"
 #include "TargetInfo/TriCoreTargetInfo.h"
 #include "llvm/MC/MCDwarf.h"
 #include "llvm/MC/MCInstrInfo.h"
@@ -71,6 +72,13 @@ static MCInstPrinter *createTriCoreMCInstPrinter(const Triple &T,
   return new TriCoreInstPrinter(MAI, MII, MRI);
 }
 
+static MCTargetStreamer *
+createTriCoreObjectTargetStreamer(MCStreamer &S, const MCSubtargetInfo &STI) {
+  if (STI.getTargetTriple().isOSBinFormatELF())
+    return new TriCoreTargetELFStreamer(S, STI);
+  return new TriCoreTargetStreamer(S);
+}
+
 extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void
 LLVMInitializeTriCoreTargetMC() {
   Target &T = getTheTriCoreTarget();
@@ -81,4 +89,6 @@ LLVMInitializeTriCoreTargetMC() {
   TargetRegistry::RegisterMCInstPrinter(T, createTriCoreMCInstPrinter);
   TargetRegistry::RegisterMCCodeEmitter(T, createTriCoreMCCodeEmitter);
   TargetRegistry::RegisterMCAsmBackend(T, createTriCoreAsmBackend);
+  TargetRegistry::RegisterObjectTargetStreamer(
+      T, createTriCoreObjectTargetStreamer);
 }

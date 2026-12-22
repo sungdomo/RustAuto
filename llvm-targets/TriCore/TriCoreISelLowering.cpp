@@ -7,6 +7,7 @@
 #include "TriCoreISelLowering.h"
 #include "MCTargetDesc/TriCoreMCTargetDesc.h"
 #include "TriCoreInstrInfo.h"
+#include "TriCoreMachineFunctionInfo.h"
 #include "TriCoreSubtarget.h"
 #include "llvm/CodeGen/CallingConvLower.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
@@ -14,16 +15,32 @@
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/SelectionDAG.h"
+#include "llvm/IR/GlobalValue.h"
 #include "llvm/Support/ErrorHandling.h"
+#include <algorithm>
 
 using namespace llvm;
 
 #define DEBUG_TYPE "tricore-lower"
 
+static bool CC_TriCore_ByVal(unsigned ValNo, MVT ValVT, MVT LocVT,
+                             CCValAssign::LocInfo LocInfo,
+                             ISD::ArgFlagsTy ArgFlags, CCState &State) {
+  if (!ArgFlags.isByVal())
+    return false;
+  uint64_t Size = std::max<uint64_t>(4, ArgFlags.getByValSize());
+  Size = alignTo(Size, 4);
+  Align Alignment =
+      Align(std::max<uint64_t>(4, ArgFlags.getNonZeroByValAlign().value()));
+  int64_t Offset = State.AllocateStack(Size, Alignment);
+  State.addLoc(CCValAssign::getMem(ValNo, ValVT, Offset, LocVT, LocInfo));
+  return true;
+}
+
 static bool CC_TriCore_Pointer(unsigned ValNo, MVT ValVT, MVT LocVT,
                                CCValAssign::LocInfo LocInfo,
                                ISD::ArgFlagsTy ArgFlags, CCState &State) {
-  if (!ArgFlags.isPointer())
+  if (!ArgFlags.isPointer() && !ArgFlags.isSRet())
     return false;
   static const MCPhysReg AddrList[] = {TriCore::A4, TriCore::A5, TriCore::A6,
                                        TriCore::A7};
@@ -199,7 +216,11 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
         ISD::FP_TO_SINT_SAT, ISD::FP_TO_UINT_SAT})
     setOperationAction(Opc, MVT::i32, Expand);
 
-  setOperationAction(ISD::DYNAMIC_STACKALLOC, MVT::i32, Expand);
+  setOperationAction(ISD::DYNAMIC_STACKALLOC, MVT::i32, Custom);
+  setOperationAction(ISD::VASTART, MVT::Other, Custom);
+  setOperationAction(ISD::VAARG, MVT::Other, Expand);
+  setOperationAction(ISD::VACOPY, MVT::Other, Expand);
+  setOperationAction(ISD::VAEND, MVT::Other, Expand);
   setOperationAction(ISD::STACKSAVE, MVT::Other, Expand);
   setOperationAction(ISD::STACKRESTORE, MVT::Other, Expand);
   setOperationAction(ISD::PREFETCH, MVT::Other, Expand);
@@ -490,6 +511,8 @@ const char *TriCoreTargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "TriCoreISD::HI";
   case TriCoreISD::LO:
     return "TriCoreISD::LO";
+  case TriCoreISD::SDA:
+    return "TriCoreISD::SDA";
   }
   return nullptr;
 }
@@ -511,6 +534,10 @@ SDValue TriCoreTargetLowering::LowerOperation(SDValue Op,
     return LowerBlockAddress(Op, DAG);
   case ISD::JumpTable:
     return LowerJumpTable(Op, DAG);
+  case ISD::VASTART:
+    return LowerVASTART(Op, DAG);
+  case ISD::DYNAMIC_STACKALLOC:
+    return LowerDYNAMIC_STACKALLOC(Op, DAG);
   default:
     llvm_unreachable("Unhandled custom lowering operation in TriCore");
   }
@@ -566,8 +593,15 @@ SDValue TriCoreTargetLowering::LowerGlobalAddress(SDValue Op,
                                                   SelectionDAG &DAG) const {
   auto *N = cast<GlobalAddressSDNode>(Op);
   SDLoc dl(Op);
+  const GlobalValue *GV = N->getGlobal();
   SDValue TargetSym =
-      DAG.getTargetGlobalAddress(N->getGlobal(), dl, MVT::i32, N->getOffset());
+      DAG.getTargetGlobalAddress(GV, dl, MVT::i32, N->getOffset());
+  if (GV->hasSection()) {
+    StringRef Sec = GV->getSection();
+    if (Sec == ".sdata" || Sec == ".sbss" || Sec.starts_with(".sdata.") ||
+        Sec.starts_with(".sbss."))
+      return DAG.getNode(TriCoreISD::SDA, dl, MVT::i32, TargetSym);
+  }
   return makeTriCoreHiLoAddress(TargetSym, dl, DAG);
 }
 
@@ -607,6 +641,46 @@ SDValue TriCoreTargetLowering::LowerJumpTable(SDValue Op,
   SDLoc dl(Op);
   SDValue TargetSym = DAG.getTargetJumpTable(N->getIndex(), MVT::i32);
   return makeTriCoreHiLoAddress(TargetSym, dl, DAG);
+}
+
+SDValue TriCoreTargetLowering::LowerVASTART(SDValue Op,
+                                            SelectionDAG &DAG) const {
+  MachineFunction &MF = DAG.getMachineFunction();
+  auto *FuncInfo = MF.getInfo<TriCoreMachineFunctionInfo>();
+  SDLoc dl(Op);
+  SDValue FI = DAG.getFrameIndex(FuncInfo->getVarArgsFrameIndex(), MVT::i32);
+  const Value *SV = cast<SrcValueSDNode>(Op.getOperand(2))->getValue();
+  return DAG.getStore(Op.getOperand(0), dl, FI, Op.getOperand(1),
+                      MachinePointerInfo(SV));
+}
+
+SDValue TriCoreTargetLowering::LowerDYNAMIC_STACKALLOC(
+    SDValue Op, SelectionDAG &DAG) const {
+  SDLoc dl(Op);
+  SDValue Chain = Op.getOperand(0);
+  SDValue Size = Op.getOperand(1);
+  SDValue AlignVal = Op.getOperand(2);
+
+  // Maintain 8-byte TriCore ABI stack alignment.
+  SDValue AlignedSize =
+      DAG.getNode(ISD::ADD, dl, MVT::i32, Size, DAG.getConstant(7, dl, MVT::i32));
+  AlignedSize = DAG.getNode(ISD::AND, dl, MVT::i32, AlignedSize,
+                            DAG.getConstant(~7u, dl, MVT::i32));
+
+  SDValue SP = DAG.getCopyFromReg(Chain, dl, TriCore::A10, MVT::i32);
+  Chain = SP.getValue(1);
+  SDValue NewSP = DAG.getNode(ISD::SUB, dl, MVT::i32, SP, AlignedSize);
+
+  if (auto *AlignC = dyn_cast<ConstantSDNode>(AlignVal)) {
+    uint64_t A = AlignC->getZExtValue();
+    if (A > 8)
+      NewSP = DAG.getNode(ISD::AND, dl, MVT::i32, NewSP,
+                          DAG.getConstant(~static_cast<uint32_t>(A - 1), dl,
+                                          MVT::i32));
+  }
+
+  Chain = DAG.getCopyToReg(Chain, dl, TriCore::A10, NewSP);
+  return DAG.getMergeValues({NewSP, Chain}, dl);
 }
 
 SDValue TriCoreTargetLowering::LowerF32SETCC(SDValue LHS, SDValue RHS,
@@ -865,7 +939,9 @@ SDValue TriCoreTargetLowering::LowerFormalArguments(
   CCState CCInfo(CallConv, IsVarArg, MF, ArgLocs, *DAG.getContext());
   CCInfo.AnalyzeFormalArguments(Ins, CC_TriCore);
 
-  for (const CCValAssign &VA : ArgLocs) {
+  for (unsigned i = 0, e = ArgLocs.size(); i != e; ++i) {
+    const CCValAssign &VA = ArgLocs[i];
+    const ISD::InputArg &In = Ins[i];
     if (VA.isRegLoc()) {
       EVT RegVT = VA.getLocVT();
       const TargetRegisterClass *RC =
@@ -876,8 +952,15 @@ SDValue TriCoreTargetLowering::LowerFormalArguments(
               : &TriCore::DataRegsRegClass;
       Register VReg = MRI.createVirtualRegister(RC);
       MRI.addLiveIn(VA.getLocReg(), VReg);
+      if (In.Flags.isSRet())
+        MF.getInfo<TriCoreMachineFunctionInfo>()->setSRetReturnReg(VReg);
       SDValue ArgIn = DAG.getCopyFromReg(Chain, dl, VReg, RegVT);
       InVals.push_back(ArgIn);
+    } else if (In.Flags.isByVal()) {
+      uint64_t Size = std::max<uint64_t>(4, In.Flags.getByValSize());
+      int FI = MFI.CreateFixedObject(Size, VA.getLocMemOffset(),
+                                     /*isImmutable=*/false);
+      InVals.push_back(DAG.getFrameIndex(FI, MVT::i32));
     } else {
       int FI = MFI.CreateFixedObject(VA.getLocVT().getStoreSize(),
                                      VA.getLocMemOffset(), true);
@@ -886,6 +969,11 @@ SDValue TriCoreTargetLowering::LowerFormalArguments(
           DAG.getLoad(VA.getValVT(), dl, Chain, FIN,
                       MachinePointerInfo::getFixedStack(MF, FI)));
     }
+  }
+
+  if (IsVarArg) {
+    int VarArgFI = MFI.CreateFixedObject(4, CCInfo.getStackSize(), true);
+    MF.getInfo<TriCoreMachineFunctionInfo>()->setVarArgsFrameIndex(VarArgFI);
   }
 
   return Chain;
@@ -908,9 +996,18 @@ SDValue TriCoreTargetLowering::LowerCall(
   MachineFunction &MF = DAG.getMachineFunction();
   SmallVector<CCValAssign, 16> ArgLocs;
   CCState CCInfo(CallConv, IsVarArg, MF, ArgLocs, *DAG.getContext());
-  CCInfo.AnalyzeCallOperands(Outs, CC_TriCore);
+  for (unsigned i = 0, e = Outs.size(); i != e; ++i) {
+    const ISD::OutputArg &Out = Outs[i];
+    bool Res = (IsVarArg && Out.OrigArgIndex >= CLI.NumFixedArgs)
+                   ? CC_TriCore_VarArg(i, Out.VT, Out.VT, CCValAssign::Full,
+                                       Out.Flags, Out.OrigTy, CCInfo)
+                   : CC_TriCore(i, Out.VT, Out.VT, CCValAssign::Full,
+                                Out.Flags, Out.OrigTy, CCInfo);
+    if (Res)
+      llvm_unreachable("Unhandled TriCore call argument");
+  }
 
-  unsigned NumBytes = CCInfo.getStackSize();
+  unsigned NumBytes = alignTo(CCInfo.getStackSize(), 8);
   Chain = DAG.getCALLSEQ_START(Chain, NumBytes, 0, dl);
 
   SmallVector<std::pair<Register, SDValue>, 8> RegsToPass;
@@ -919,6 +1016,7 @@ SDValue TriCoreTargetLowering::LowerCall(
 
   for (unsigned i = 0, e = ArgLocs.size(); i != e; ++i) {
     const CCValAssign &VA = ArgLocs[i];
+    const ISD::OutputArg &Out = Outs[i];
     SDValue Arg = OutVals[i];
     switch (VA.getLocInfo()) {
     case CCValAssign::Full:
@@ -937,6 +1035,20 @@ SDValue TriCoreTargetLowering::LowerCall(
     }
     if (VA.isRegLoc()) {
       RegsToPass.emplace_back(VA.getLocReg(), Arg);
+    } else if (Out.Flags.isByVal()) {
+      if (!StackPtr.getNode())
+        StackPtr = DAG.getCopyFromReg(Chain, dl, TriCore::A10, MVT::i32);
+      SDValue PtrOff = DAG.getNode(
+          ISD::ADD, dl, MVT::i32, StackPtr,
+          DAG.getConstant(VA.getLocMemOffset(), dl, MVT::i32));
+      uint64_t Size = Out.Flags.getByValSize();
+      Align Alignment =
+          Align(std::max<uint64_t>(4, Out.Flags.getNonZeroByValAlign().value()));
+      MemOpChains.push_back(DAG.getMemcpy(
+          Chain, dl, PtrOff, Arg, DAG.getConstant(Size, dl, MVT::i32),
+          Alignment, /*isVol=*/false, /*AlwaysInline=*/false, /*CI=*/nullptr,
+          /*OverrideTailCall=*/std::nullopt, MachinePointerInfo(),
+          MachinePointerInfo()));
     } else {
       if (!StackPtr.getNode())
         StackPtr = DAG.getCopyFromReg(Chain, dl, TriCore::A10, MVT::i32);
@@ -1030,6 +1142,19 @@ SDValue TriCoreTargetLowering::LowerReturn(
     Chain = DAG.getCopyToReg(Chain, dl, VA.getLocReg(), OutVals[i], Glue);
     Glue = Chain.getValue(1);
     RetOps.push_back(DAG.getRegister(VA.getLocReg(), VA.getLocVT()));
+  }
+
+  // TriCore EABI: functions with an sret parameter return the pointer in A2.
+  MachineFunction &MF = DAG.getMachineFunction();
+  if (RVLocs.empty() && MF.getFunction().hasStructRetAttr()) {
+    Register SRetReg =
+        MF.getInfo<TriCoreMachineFunctionInfo>()->getSRetReturnReg();
+    if (SRetReg.isValid()) {
+      SDValue Val = DAG.getCopyFromReg(Chain, dl, SRetReg, MVT::i32);
+      Chain = DAG.getCopyToReg(Val.getValue(1), dl, TriCore::A2, Val, Glue);
+      Glue = Chain.getValue(1);
+      RetOps.push_back(DAG.getRegister(TriCore::A2, MVT::i32));
+    }
   }
 
   RetOps[0] = Chain;

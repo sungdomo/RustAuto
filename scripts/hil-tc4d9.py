@@ -166,6 +166,7 @@ def main() -> int:
         print(f"  PT_LOAD paddr=0x{paddr:08x} filesz={len(blob)} memsz={memsz} (RAM OK)")
 
     proc = None
+    cmgr = None
     try:
         if not port_open(args.host, args.port):
             if not args.launch:
@@ -308,6 +309,11 @@ def main() -> int:
         print(f"HIL PASSED: {len(exp)}/{len(exp)} assertions verified on live TC4D9XP silicon!")
         return 0
     finally:
+        if cmgr is not None:
+            try:
+                cmgr.disconnect(0)
+            except Exception:
+                pass
         if proc is not None:
             proc.terminate()
             try:

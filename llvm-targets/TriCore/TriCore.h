@@ -32,6 +32,7 @@ enum NodeType : unsigned {
   REM64U,
   HI,
   LO,
+  SDA,
 };
 } // namespace TriCoreISD
 

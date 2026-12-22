@@ -5,6 +5,7 @@ add_llvm_component_library(LLVMTriCoreDesc
   TriCoreMCAsmInfo.cpp
   TriCoreMCCodeEmitter.cpp
   TriCoreMCTargetDesc.cpp
+  TriCoreTargetStreamer.cpp
 
   LINK_COMPONENTS
   MC

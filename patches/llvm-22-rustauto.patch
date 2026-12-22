@@ -111,10 +111,10 @@ index 000000000..730319bb8
 +void elf::setRH850TargetInfo(Ctx &ctx) { ctx.target.reset(new RH850(ctx)); }
 diff --git a/lld/ELF/Arch/TriCore.cpp b/lld/ELF/Arch/TriCore.cpp
 new file mode 100644
-index 000000000..e564ef9ab
+index 000000000..108178861
 --- /dev/null
 +++ b/lld/ELF/Arch/TriCore.cpp
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,231 @@
 +//===- TriCore.cpp --------------------------------------------------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -123,6 +123,8 @@ index 000000000..e564ef9ab
 +//
 +//===----------------------------------------------------------------------===//
 +
++#include "InputFiles.h"
++#include "SymbolTable.h"
 +#include "Symbols.h"
 +#include "Target.h"
 +#include "llvm/BinaryFormat/ELF.h"
@@ -139,8 +141,14 @@ index 000000000..e564ef9ab
 +class TriCore final : public TargetInfo {
 +public:
 +  TriCore(Ctx &);
++  uint32_t calcEFlags() const override;
 +  RelExpr getRelExpr(RelType type, const Symbol &s,
 +                     const uint8_t *loc) const override;
++  uint32_t getThunkSectionSpacing() const override { return 0xFE0000; }
++  bool inBranchRange(RelType type, uint64_t src, uint64_t dst) const override;
++  bool needsThunk(RelExpr expr, RelType type, const InputFile *file,
++                  uint64_t branchAddr, const Symbol &s,
++                  int64_t a) const override;
 +  void relocate(uint8_t *loc, const Relocation &rel,
 +                uint64_t val) const override;
 +};
@@ -148,6 +156,59 @@ index 000000000..e564ef9ab
 +
 +TriCore::TriCore(Ctx &ctx) : TargetInfo(ctx) {
 +  trapInstr = {0x00, 0x00, 0x00, 0x00};
++  needsThunks = true;
++}
++
++uint32_t TriCore::calcEFlags() const {
++  if (ctx.objectFiles.empty())
++    return 0;
++  uint32_t out = 0;
++  uint32_t bestArch = 0;
++  auto archRank = [](uint32_t f) -> unsigned {
++    if (f & EF_TRICORE_V1_8)
++      return 8;
++    if (f & EF_TRICORE_V1_6_2)
++      return 7;
++    if (f & EF_TRICORE_V1_6_1)
++      return 6;
++    if (f & EF_TRICORE_V1_6)
++      return 5;
++    if (f & EF_TRICORE_V1_3_1)
++      return 4;
++    if (f & EF_TRICORE_V1_3)
++      return 3;
++    if (f & EF_TRICORE_V1_2)
++      return 2;
++    if (f & EF_TRICORE_V1_1)
++      return 1;
++    return 0;
++  };
++  const uint32_t archMask = EF_TRICORE_V1_1 | EF_TRICORE_V1_2 |
++                            EF_TRICORE_V1_3 | EF_TRICORE_V1_3_1 |
++                            EF_TRICORE_V1_6 | EF_TRICORE_V1_6_1 |
++                            EF_TRICORE_V1_6_2 | EF_TRICORE_V1_8;
++  for (InputFile *f : ctx.objectFiles) {
++    uint32_t ef = cast<ObjFile<ELF32LE>>(f)->getObj().getHeader().e_flags;
++    out |= (ef & ~archMask);
++    if (archRank(ef) > archRank(bestArch))
++      bestArch = ef & archMask;
++  }
++  return out | bestArch;
++}
++
++bool TriCore::inBranchRange(RelType type, uint64_t src, uint64_t dst) const {
++  if (type != R_TRICORE_24REL)
++    return true;
++  int64_t off = static_cast<int64_t>(dst) - static_cast<int64_t>(src);
++  return off >= -0x1000000 && off <= 0xFFFFFE;
++}
++
++bool TriCore::needsThunk(RelExpr expr, RelType type, const InputFile *file,
++                         uint64_t branchAddr, const Symbol &s,
++                         int64_t a) const {
++  if (type != R_TRICORE_24REL)
++    return false;
++  return !inBranchRange(type, branchAddr, s.getVA(ctx, a));
 +}
 +
 +RelExpr TriCore::getRelExpr(RelType type, const Symbol &s,
@@ -160,8 +221,14 @@ index 000000000..e564ef9ab
 +  case R_TRICORE_24REL:
 +    return R_PC;
 +  case R_TRICORE_32ABS:
++  case R_TRICORE_18ABS:
++  case R_TRICORE_PCXI:
 +  case R_TRICORE_HI:
 +  case R_TRICORE_LO:
++  case R_TRICORE_16SM:
++  case R_TRICORE_16SB:
++  case R_TRICORE_16S2:
++  case R_TRICORE_16S3:
 +  case R_TRICORE_16ABS:
 +  case R_TRICORE_8ABS:
 +    return R_ABS;
@@ -170,6 +237,13 @@ index 000000000..e564ef9ab
 +             << ") against symbol " << &s;
 +    return R_NONE;
 +  }
++}
++
++static void writeTriCoreBOL16(uint8_t *loc, int64_t off) {
++  uint16_t imm = static_cast<uint16_t>(off & 0xFFFF);
++  loc[2] = static_cast<uint8_t>((imm & 0x3F) | (((imm >> 10) & 0x03) << 6));
++  loc[3] =
++      static_cast<uint8_t>(((imm >> 12) & 0x0F) | (((imm >> 6) & 0x0F) << 4));
 +}
 +
 +void TriCore::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
@@ -215,10 +289,53 @@ index 000000000..e564ef9ab
 +    break;
 +  }
 +  case R_TRICORE_LO: {
++    if (loc[0] == 0xD9) {
++      writeTriCoreBOL16(loc, static_cast<int16_t>(val & 0xFFFF));
++      break;
++    }
 +    uint16_t imm = static_cast<uint16_t>(val & 0xFFFF);
 +    loc[1] = (loc[1] & 0x0F) | static_cast<uint8_t>((imm & 0x0F) << 4);
 +    loc[2] = static_cast<uint8_t>((imm >> 4) & 0xFF);
 +    loc[3] = (loc[3] & 0xF0) | static_cast<uint8_t>((imm >> 12) & 0x0F);
++    break;
++  }
++  case R_TRICORE_18ABS: {
++    uint32_t addr = static_cast<uint32_t>(val);
++    if ((addr & 0x0FFFC000u) != 0)
++      Err(ctx) << getErrorLoc(ctx, loc)
++               << "relocation R_TRICORE_18ABS out of range: 0x"
++               << Twine::utohexstr(addr);
++    uint32_t v = ((addr >> 28) << 14) | (addr & 0x3FFFu);
++    loc[1] = (loc[1] & 0x0F) | static_cast<uint8_t>(((v >> 14) & 0x0F) << 4);
++    loc[2] = static_cast<uint8_t>((v & 0x3F) | (((v >> 10) & 0x03) << 6));
++    loc[3] =
++        static_cast<uint8_t>(((v >> 12) & 0x03) | (((v >> 6) & 0x0F) << 4));
++    break;
++  }
++  case R_TRICORE_PCXI: {
++    uint32_t addr = static_cast<uint32_t>(val);
++    uint32_t pcxi = ((addr >> 28) << 16) | ((addr >> 6) & 0xFFFFu);
++    write32le(loc, pcxi);
++    break;
++  }
++  case R_TRICORE_16SM:
++  case R_TRICORE_16SB:
++  case R_TRICORE_16S2:
++  case R_TRICORE_16S3: {
++    StringRef baseName = (rel.type == R_TRICORE_16SM)   ? "_SMALL_DATA_"
++                         : (rel.type == R_TRICORE_16SB) ? "_SMALL_DATA2_"
++                         : (rel.type == R_TRICORE_16S2) ? "_SMALL_DATA3_"
++                                                        : "_SMALL_DATA4_";
++    Symbol *baseSym = ctx.symtab->find(baseName);
++    if (!baseSym || !baseSym->isDefined()) {
++      Err(ctx) << getErrorLoc(ctx, loc)
++               << "undefined small-data base symbol: " << baseName;
++      break;
++    }
++    int64_t off =
++        static_cast<int64_t>(val) - static_cast<int64_t>(baseSym->getVA(ctx));
++    checkInt(ctx, loc, off, 16, rel);
++    writeTriCoreBOL16(loc, off);
 +    break;
 +  }
 +  default:
@@ -317,6 +434,60 @@ index 30fcb02b4..3588dd52d 100644
  void setX86TargetInfo(Ctx &);
  void setX86_64TargetInfo(Ctx &);
  
+diff --git a/lld/ELF/Thunks.cpp b/lld/ELF/Thunks.cpp
+index 65d0f094c..ff915b3fa 100644
+--- a/lld/ELF/Thunks.cpp
++++ b/lld/ELF/Thunks.cpp
+@@ -415,6 +415,17 @@ public:
+   void addSymbols(ThunkSection &isec) override;
+ };
+ 
++class TriCoreLongThunk : public Thunk {
++public:
++  TriCoreLongThunk(Ctx &ctx, Symbol &dest, int64_t addend)
++      : Thunk(ctx, dest, addend) {
++    alignment = 4;
++  }
++  uint32_t size() override { return 12; }
++  void writeTo(uint8_t *buf) override;
++  void addSymbols(ThunkSection &isec) override;
++};
++
+ // Hexagon CPUs need thunks for R_HEX_B{9,1{3,5},22}_PCREL,
+ // R_HEX_{,GD_}PLT_B22_PCREL when their destination is out of
+ // range.
+@@ -1245,6 +1256,22 @@ void AVRThunk::addSymbols(ThunkSection &isec) {
+             isec);
+ }
+ 
++void TriCoreLongThunk::writeTo(uint8_t *buf) {
++  uint32_t s = static_cast<uint32_t>(destination.getVA(ctx, addend));
++  // movh.a a3, hi:s; lea a3, [a3]lo:s; ji a3; nop
++  write32(ctx, buf + 0, 0x30000091u);
++  ctx.target->relocateNoSym(buf + 0, R_TRICORE_HI, s);
++  write32(ctx, buf + 4, 0x000033D9u);
++  ctx.target->relocateNoSym(buf + 4, R_TRICORE_LO, s);
++  write16(ctx, buf + 8, 0x03DC);
++  write16(ctx, buf + 10, 0x0000);
++}
++
++void TriCoreLongThunk::addSymbols(ThunkSection &isec) {
++  addSymbol(ctx.saver.save("__TriCoreThunk_" + destination.getName()), STT_FUNC,
++            0, isec);
++}
++
+ // Write MIPS LA25 thunk code to call PIC function from the non-PIC one.
+ void MipsThunk::writeTo(uint8_t *buf) {
+   uint64_t s = destination.getVA(ctx);
+@@ -1822,6 +1849,8 @@ std::unique_ptr<Thunk> elf::addThunk(Ctx &ctx, const InputSection &isec,
+     return addThunkArm(ctx, isec, rel.type, s, a);
+   case EM_AVR:
+     return addThunkAVR(ctx, rel.type, s, a);
++  case EM_TRICORE:
++    return std::make_unique<TriCoreLongThunk>(ctx, s, a);
+   case EM_MIPS:
+     return addThunkMips(ctx, rel.type, s);
+   case EM_PPC:
 diff --git a/llvm/CMakeLists.txt b/llvm/CMakeLists.txt
 index fcbfed495..7330769f0 100644
 --- a/llvm/CMakeLists.txt
@@ -331,16 +502,28 @@ index fcbfed495..7330769f0 100644
  )
  
 diff --git a/llvm/include/llvm/BinaryFormat/ELF.h b/llvm/include/llvm/BinaryFormat/ELF.h
-index bfcf5dab4..39c30f821 100644
+index bfcf5dab4..345bd121f 100644
 --- a/llvm/include/llvm/BinaryFormat/ELF.h
 +++ b/llvm/include/llvm/BinaryFormat/ELF.h
-@@ -1029,6 +1029,16 @@ enum {
+@@ -1029,6 +1029,28 @@ enum {
  #include "ELFRelocs/MSP430.def"
  };
  
 +// ELF Relocation types for TriCore
 +enum {
 +#include "ELFRelocs/TriCore.def"
++};
++
++// TriCore Specific e_flags (TriCore EABI v2.4)
++enum : unsigned {
++  EF_TRICORE_V1_1 = 0x80000000,
++  EF_TRICORE_V1_2 = 0x40000000,
++  EF_TRICORE_V1_3 = 0x20000000,
++  EF_TRICORE_V1_3_1 = 0x00800000,
++  EF_TRICORE_V1_6 = 0x00400000,
++  EF_TRICORE_V1_6_1 = 0x00200000,
++  EF_TRICORE_V1_6_2 = 0x00100000,
++  EF_TRICORE_V1_8 = 0x00080000,
 +};
 +
 +// ELF Relocation types for RH850 (V800 / V850)
@@ -374,10 +557,10 @@ index 000000000..3c61d522e
 +ELF_RELOC(R_V850_32_PCREL,   33)
 diff --git a/llvm/include/llvm/BinaryFormat/ELFRelocs/TriCore.def b/llvm/include/llvm/BinaryFormat/ELFRelocs/TriCore.def
 new file mode 100644
-index 000000000..5bfa6e80f
+index 000000000..95c239543
 --- /dev/null
 +++ b/llvm/include/llvm/BinaryFormat/ELFRelocs/TriCore.def
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,19 @@
 +#ifndef ELF_RELOC
 +#error "ELF_RELOC must be defined"
 +#endif
@@ -386,9 +569,15 @@ index 000000000..5bfa6e80f
 +ELF_RELOC(R_TRICORE_32REL,   1)
 +ELF_RELOC(R_TRICORE_32ABS,   2)
 +ELF_RELOC(R_TRICORE_24REL,   3)
++ELF_RELOC(R_TRICORE_18ABS,   4)
 +ELF_RELOC(R_TRICORE_HI,      6)
 +ELF_RELOC(R_TRICORE_LO,      7)
++ELF_RELOC(R_TRICORE_PCXI,    9)
 +ELF_RELOC(R_TRICORE_15REL,   11)
++ELF_RELOC(R_TRICORE_16SM,    12)
++ELF_RELOC(R_TRICORE_16SB,    14)
++ELF_RELOC(R_TRICORE_16S2,    15)
++ELF_RELOC(R_TRICORE_16S3,    16)
 +ELF_RELOC(R_TRICORE_8ABS,    28)
 +ELF_RELOC(R_TRICORE_16ABS,   29)
 diff --git a/llvm/include/llvm/IR/RuntimeLibcalls.td b/llvm/include/llvm/IR/RuntimeLibcalls.td

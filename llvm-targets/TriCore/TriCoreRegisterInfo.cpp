@@ -54,6 +54,10 @@ TriCoreRegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   markSuperRegs(Reserved, TriCore::A9);
   markSuperRegs(Reserved, TriCore::A10);
   markSuperRegs(Reserved, TriCore::A11);
+  if (ST.getFrameLowering()->hasFP(MF)) {
+    Reserved.set(TriCore::A14);
+    markSuperRegs(Reserved, TriCore::A14);
+  }
   return Reserved;
 }
 
@@ -65,9 +69,11 @@ bool TriCoreRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   const MachineFrameInfo &MFI = MF.getFrameInfo();
 
   int FrameIndex = MI.getOperand(FIOperandNum).getIndex();
+  bool UseFP = ST.getFrameLowering()->hasFP(MF);
   int64_t Offset = MFI.getObjectOffset(FrameIndex) +
-                   static_cast<int64_t>(MFI.getStackSize()) + SPAdj +
                    MI.getOperand(FIOperandNum + 1).getImm();
+  if (!UseFP)
+    Offset += static_cast<int64_t>(MFI.getStackSize()) + SPAdj;
 
   if (isInt<10>(Offset)) {
     MI.getOperand(FIOperandNum).ChangeToRegister(getFrameRegister(MF), false);
@@ -95,5 +101,5 @@ bool TriCoreRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
 }
 
 Register TriCoreRegisterInfo::getFrameRegister(const MachineFunction &MF) const {
-  return TriCore::A10;
+  return ST.getFrameLowering()->hasFP(MF) ? TriCore::A14 : TriCore::A10;
 }

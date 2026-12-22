@@ -22,7 +22,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env verify-tblgen build-llc build-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
+.PHONY: all check-env verify-tblgen build-llc build-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext hil-tc4d9-dwarf test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
 
 all: check-env verify-tblgen test
 
@@ -506,12 +506,32 @@ test-tricore-isa: test-link build-tricore-hal
 	! readelf -s build/rustc/tricore_phase6_tc18_hal_dfpu.elf | grep -qE " __(div|udiv|mod|umod)di3$$"
 	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -O -L build/sysroot/tricore-tc162-unknown-none-eabi --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_tricore=build/sysroot/tricore-tc162-unknown-none-eabi/librustauto_tricore.rlib -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/rustc/tricore_phase6_tc162_qemu.rs -o build/rustc/tricore_phase6_tc162_qemu.elf
 	$(LLVM_DWARFDUMP) --verify build/rustc/tricore_phase6_tc162_qemu.elf
-	@$(MAKE) build-tc4d9-hil
-	@echo "TriCore Phase 6 (TC1.8 1H/2H FPU, +hv, disassembler, core/DSP/bit ISA, ISR ABI, HAL, TC4Dx BSP, TC4D9 RAM HIL ELF) verified."
+	$(LLC) -mtriple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=asm tests/codegen/tricore_p0_abi.ll -o build/codegen/tricore_p0_abi_tc37.s
+	$(LLC) -mtriple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj tests/codegen/tricore_p0_abi.ll -o build/codegen/tricore_p0_abi_tc37.o
+	$(LLC) -mtriple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj tests/codegen/tricore_p0_abi.ll -o build/codegen/tricore_p0_abi_tc49.o
+	readelf -h build/codegen/tricore_p0_abi_tc37.o | grep -q "0x100000"
+	readelf -h build/codegen/tricore_p0_abi_tc49.o | grep -q "0x80000"
+	grep -q "lea a2, \[a0\]sda_counter" build/codegen/tricore_p0_abi_tc37.s
+	readelf -r build/codegen/tricore_p0_abi_tc37.o | grep -q "0000040c"
+	grep -q "mov\.aa a2, a4" build/codegen/tricore_p0_abi_tc37.s
+	grep -q "mov\.aa a14, a10" build/codegen/tricore_p0_abi_tc37.s
+	grep -q "mov\.aa a10, a14" build/codegen/tricore_p0_abi_tc37.s
+	grep -q "lea a2, \[a10\]4" build/codegen/tricore_p0_abi_tc37.s
+	$(LLC) -mtriple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=asm tests/codegen/tricore_branch_relax.ll -o build/codegen/tricore_branch_relax.s
+	$(LLC) -mtriple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj tests/codegen/tricore_branch_relax.ll -o build/codegen/tricore_branch_relax.o
+	grep -q "jeq d4, d5, \.LBB0_1" build/codegen/tricore_branch_relax.s
+	grep -q "j \.LBB0_2" build/codegen/tricore_branch_relax.s
+	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj tests/codegen/tricore_long_thunk.s -o build/codegen/tricore_long_thunk.o
+	build/llvm-rustc/bin/lld -flavor gnu -Ttests/codegen/tricore_long_thunk.x build/codegen/tricore_long_thunk.o -o build/codegen/tricore_long_thunk.elf
+	readelf -s -W build/codegen/tricore_long_thunk.elf | grep -q "__TriCoreThunk_far_target"
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/codegen/tricore_long_thunk.elf | grep -q "movh\.a a3"
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/codegen/tricore_long_thunk.elf | grep -q "ji a3"
+	@$(MAKE) build-tc4d9-hil build-tc4d9-hil-ext
+	@echo "TriCore Phase 6 (TC1.8 1H/2H FPU, +hv, disassembler, core/DSP/bit ISA, ISR ABI, P0 EABI/SDA/relax/thunks, HAL, TC4Dx BSP, TC4D9 RAM HIL ELFs) verified."
 
 HIL_PYTHON ?= build/venv-hil/bin/python
 WINIDEA_WORKSPACE ?= $(HOME)/Documents/RustAuto.xjrf
-HIL_ARGS ?=
+HIL_ARGS ?= --reset-halt
 
 build-tc4d9-hil: build-sysroot build-tricore-hal
 	@mkdir -p build/bsp build/rustc
@@ -530,6 +550,24 @@ build-tc4d9-hil: build-sysroot build-tricore-hal
 
 hil-tc4d9: build-tc4d9-hil
 	$(HIL_PYTHON) scripts/hil-tc4d9.py --elf build/rustc/tricore_tc4d9_hil.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
+
+build-tc4d9-hil-ext: build-sysroot build-tricore-hal
+	@mkdir -p build/bsp build/rustc
+	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc4dx -filetype=obj bsp/tricore-tc4xx/start_ram.s -o build/bsp/tricore_tc4xx_start_ram.o
+	@set -e; for opt in 2 z; do \
+		$(RUSTC_STAGE1) --target tricore-tc18-unknown-none-eabi --edition 2024 -g -C opt-level=$$opt -L build/sysroot/tricore-tc18-unknown-none-eabi --extern core=build/sysroot/tricore-tc18-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc18-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_tricore=build/sysroot/tricore-tc18-unknown-none-eabi/librustauto_tricore.rlib -C link-arg=-Tbsp/tricore-tc4xx/ram-hil.x -C link-arg=build/bsp/tricore_tc4xx_start_ram.o tests/rustc/tricore_tc4d9_hil_ext.rs -o build/rustc/tricore_tc4d9_hil_ext_O$$opt.elf; \
+		readelf -h build/rustc/tricore_tc4d9_hil_ext_O$$opt.elf | grep -q "0x80000"; \
+		python3 -c 'import struct,sys; b=open(sys.argv[1],"rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0x70100000 and a+s<=0x70110000) or (a>=0x70030000 and a+s<=0x70038000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"' build/rustc/tricore_tc4d9_hil_ext_O$$opt.elf; \
+		$(LLVM_DWARFDUMP) --verify build/rustc/tricore_tc4d9_hil_ext_O$$opt.elf; \
+	done
+	@echo "RAM-only TC4D9XP extended HIL ELFs (-O2, -Oz) verified."
+
+hil-tc4d9-ext: build-tc4d9-hil-ext
+	$(HIL_PYTHON) scripts/hil-tc4d9-ext.py --elf build/rustc/tricore_tc4d9_hil_ext_O2.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
+	$(HIL_PYTHON) scripts/hil-tc4d9-ext.py --elf build/rustc/tricore_tc4d9_hil_ext_Oz.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
+
+hil-tc4d9-dwarf: build-tc4d9-hil
+	$(HIL_PYTHON) scripts/hil-tc4d9-dwarf.py --elf build/rustc/tricore_tc4d9_hil.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
 test-cargo-example: test-link install-toolchain
 	@mkdir -p build/validation

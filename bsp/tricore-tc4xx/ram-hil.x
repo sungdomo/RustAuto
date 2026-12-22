@@ -18,6 +18,8 @@ SECTIONS
   .text : ALIGN(4)
   {
     KEEP(*(.text._start))
+    . = ALIGN(256);
+    KEEP(*(.text.trap_table))
     *(.text .text.*)
   } > PSPR0
 
@@ -29,8 +31,23 @@ SECTIONS
   .mailbox (NOLOAD) : ALIGN(64)
   {
     __MAILBOX_BEGIN = .;
-    . += 64;
+    . += 128;
     __MAILBOX_END = .;
+  } > DSPR0
+
+  .sdata : ALIGN(4)
+  {
+    __SDATA_BEGIN = .;
+    _SMALL_DATA_ = .;
+    *(.sdata .sdata.*)
+    __SDATA_END = .;
+  } > DSPR0
+
+  .sbss (NOLOAD) : ALIGN(4)
+  {
+    __SBSS_BEGIN = .;
+    *(.sbss .sbss.*)
+    __SBSS_END = .;
   } > DSPR0
 
   .data : ALIGN(4)
@@ -47,6 +64,7 @@ SECTIONS
     *(COMMON)
     __BSS_END = .;
   } > DSPR0
+  __ALL_BSS_BEGIN = __SBSS_BEGIN;
 
   /* Hardware Context Save Area (CSA): strictly 64-byte aligned */
   .csa (NOLOAD) : ALIGN(64)

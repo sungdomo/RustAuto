@@ -8,9 +8,11 @@
 #include "MCTargetDesc/TriCoreMCTargetDesc.h"
 #include "TriCoreSubtarget.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
+#include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Target/TargetMachine.h"
 
 using namespace llvm;
 
@@ -252,6 +254,109 @@ unsigned TriCoreInstrInfo::removeBranch(MachineBasicBlock &MBB,
   if (BytesRemoved)
     *BytesRemoved = Bytes;
   return Removed;
+}
+
+bool TriCoreInstrInfo::reverseBranchCondition(
+    SmallVectorImpl<MachineOperand> &Cond) const {
+  if (Cond.size() != 3)
+    return true;
+  unsigned Opc = static_cast<unsigned>(Cond[0].getImm());
+  unsigned InvOpc = 0;
+  switch (Opc) {
+  case TriCore::JEQ32_rr:
+    InvOpc = TriCore::JNE32_rr;
+    break;
+  case TriCore::JNE32_rr:
+    InvOpc = TriCore::JEQ32_rr;
+    break;
+  case TriCore::JLT32_rr:
+    InvOpc = TriCore::JGE32_rr;
+    break;
+  case TriCore::JGE32_rr:
+    InvOpc = TriCore::JLT32_rr;
+    break;
+  case TriCore::JLTU32_rr:
+    InvOpc = TriCore::JGEU32_rr;
+    break;
+  case TriCore::JGEU32_rr:
+    InvOpc = TriCore::JLTU32_rr;
+    break;
+  default:
+    return true;
+  }
+  Cond[0].setImm(InvOpc);
+  return false;
+}
+
+unsigned TriCoreInstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
+  if (MI.isMetaInstruction())
+    return 0;
+  unsigned Opc = MI.getOpcode();
+  if (Opc == TargetOpcode::INLINEASM || Opc == TargetOpcode::INLINEASM_BR) {
+    const MachineFunction *MF = MI.getParent()->getParent();
+    const TargetMachine &TM = MF->getTarget();
+    return getInlineAsmLength(MI.getOperand(0).getSymbolName(),
+                              *TM.getMCAsmInfo(), &MF->getSubtarget());
+  }
+  if (Opc == TriCore::CALLI32_d)
+    return 8;
+  return MI.getDesc().getSize();
+}
+
+MachineBasicBlock *
+TriCoreInstrInfo::getBranchDestBlock(const MachineInstr &MI) const {
+  switch (MI.getOpcode()) {
+  case TriCore::J32:
+  case TriCore::LOOPU32:
+    return MI.getOperand(0).getMBB();
+  case TriCore::LOOP32:
+    return MI.getOperand(1).getMBB();
+  case TriCore::JEQ32_rr:
+  case TriCore::JNE32_rr:
+  case TriCore::JLT32_rr:
+  case TriCore::JGE32_rr:
+  case TriCore::JLTU32_rr:
+  case TriCore::JGEU32_rr:
+    return MI.getOperand(2).getMBB();
+  default:
+    llvm_unreachable("Unexpected branch instruction in getBranchDestBlock");
+  }
+}
+
+bool TriCoreInstrInfo::isBranchOffsetInRange(unsigned BranchOpc,
+                                             int64_t BrOffset) const {
+  switch (BranchOpc) {
+  case TriCore::JEQ32_rr:
+  case TriCore::JNE32_rr:
+  case TriCore::JLT32_rr:
+  case TriCore::JGE32_rr:
+  case TriCore::JLTU32_rr:
+  case TriCore::JGEU32_rr:
+  case TriCore::LOOP32:
+  case TriCore::LOOPU32:
+    // 15-bit signed halfword displacement: [-32768, +32766], keep margin.
+    return BrOffset >= -32760 && BrOffset <= 32760;
+  case TriCore::J32:
+    // 24-bit signed halfword displacement: [-16777216, +16777214], keep margin.
+    return BrOffset >= -16777200 && BrOffset <= 16777200;
+  default:
+    llvm_unreachable("Unexpected branch opcode in isBranchOffsetInRange");
+  }
+}
+
+void TriCoreInstrInfo::insertIndirectBranch(MachineBasicBlock &MBB,
+                                            MachineBasicBlock &NewDestBB,
+                                            MachineBasicBlock &RestoreBB,
+                                            const DebugLoc &DL,
+                                            int64_t BrOffset,
+                                            RegScavenger *RS) const {
+  assert(RestoreBB.empty() && "RestoreBB not supported on TriCore");
+  // Use reserved scratch register A3: movh.a a3, hi:bb; lea a3, [a3]lo:bb; ji a3
+  BuildMI(&MBB, DL, get(TriCore::MOVH_A32_sym), TriCore::A3).addMBB(&NewDestBB);
+  BuildMI(&MBB, DL, get(TriCore::LEA32_bol_lo), TriCore::A3)
+      .addReg(TriCore::A3)
+      .addMBB(&NewDestBB);
+  BuildMI(&MBB, DL, get(TriCore::JI16_a)).addReg(TriCore::A3);
 }
 
 bool TriCoreInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {

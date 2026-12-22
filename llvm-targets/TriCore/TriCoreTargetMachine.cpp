@@ -7,6 +7,7 @@
 #include "TriCoreTargetMachine.h"
 #include "TargetInfo/TriCoreTargetInfo.h"
 #include "TriCore.h"
+#include "TriCoreMachineFunctionInfo.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
@@ -35,6 +36,10 @@ public:
     addPass(createTriCoreISelDag(getTriCoreTargetMachine(), getOptLevel()));
     return false;
   }
+
+  void addPreEmitPass() override {
+    addPass(&BranchRelaxationPassID);
+  }
 };
 } // end anonymous namespace
 
@@ -55,6 +60,13 @@ TriCoreTargetMachine::~TriCoreTargetMachine() = default;
 
 TargetPassConfig *TriCoreTargetMachine::createPassConfig(PassManagerBase &PM) {
   return new TriCorePassConfig(*this, PM);
+}
+
+MachineFunctionInfo *TriCoreTargetMachine::createMachineFunctionInfo(
+    BumpPtrAllocator &Allocator, const Function &F,
+    const TargetSubtargetInfo *STI) const {
+  return TriCoreMachineFunctionInfo::create<TriCoreMachineFunctionInfo>(
+      Allocator, F, STI);
 }
 
 extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void

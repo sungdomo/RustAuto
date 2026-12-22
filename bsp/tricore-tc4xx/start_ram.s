@@ -6,10 +6,13 @@
 _start:
 	disable
 
-	/* Initialize stack pointer (A10). */
+	/* Initialize stack pointer (A10) and Small Data Area base (A0). */
 	movh d1, hi:__STACK_BEGIN
 	addi d1, d1, lo:__STACK_BEGIN
 	mov.a a10, d1
+	movh d1, hi:_SMALL_DATA_
+	addi d1, d1, lo:_SMALL_DATA_
+	mov.a a0, d1
 
 	/* Initialize CSA free list from __CSA_BEGIN..__CSA_END (64-byte frames). */
 	movh d1, hi:__CSA_BEGIN
@@ -47,12 +50,23 @@ _start:
 	mtcr 0xFE3C, d6        /* LCX = penultimate CSA frame */
 	isync
 
-	/* Zero-initialize .bss words from __BSS_BEGIN..__BSS_END. */
+	/* Zero-initialize .sbss and .bss words. */
+	movh d5, hi:__SBSS_BEGIN
+	addi d5, d5, lo:__SBSS_BEGIN
+	movh d6, hi:__SBSS_END
+	addi d6, d6, lo:__SBSS_END
+	mov d0, 0
+.Lsbss_loop:
+	jge.u d5, d6, .Lsbss_done
+	mov.a a2, d5
+	st.w [a2]0, d0
+	addi d5, d5, 4
+	j .Lsbss_loop
+.Lsbss_done:
 	movh d5, hi:__BSS_BEGIN
 	addi d5, d5, lo:__BSS_BEGIN
 	movh d6, hi:__BSS_END
 	addi d6, d6, lo:__BSS_END
-	mov d0, 0
 .Lbss_loop:
 	jge.u d5, d6, .Lbss_done
 	mov.a a2, d5

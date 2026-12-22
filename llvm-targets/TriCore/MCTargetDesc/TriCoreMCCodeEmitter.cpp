@@ -49,6 +49,14 @@ class TriCoreMCCodeEmitter : public MCCodeEmitter {
                           SmallVectorImpl<MCFixup> &Fixups,
                           const MCSubtargetInfo &STI) const;
 
+  unsigned getBolLo16OpValue(const MCInst &MI, unsigned OpNo,
+                             SmallVectorImpl<MCFixup> &Fixups,
+                             const MCSubtargetInfo &STI) const;
+
+  unsigned getSda16OpValue(const MCInst &MI, unsigned OpNo,
+                           SmallVectorImpl<MCFixup> &Fixups,
+                           const MCSubtargetInfo &STI) const;
+
 public:
   TriCoreMCCodeEmitter(MCContext &Ctx, const MCInstrInfo &MCII)
       : Ctx(Ctx), MCII(MCII) {}
@@ -138,6 +146,31 @@ unsigned TriCoreMCCodeEmitter::getLo16OpValue(const MCInst &MI, unsigned OpNo,
   assert(MO.isExpr() && "Expected expr for TriCore lo16 operand");
   Fixups.push_back(MCFixup::create(
       0, MO.getExpr(), static_cast<MCFixupKind>(TriCore::fixup_tricore_lo16)));
+  return 0;
+}
+
+unsigned TriCoreMCCodeEmitter::getBolLo16OpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  const MCOperand &MO = MI.getOperand(OpNo);
+  if (MO.isImm())
+    return static_cast<unsigned>(MO.getImm());
+  assert(MO.isExpr() && "Expected expr for TriCore BOL lo16 operand");
+  Fixups.push_back(MCFixup::create(
+      0, MO.getExpr(),
+      static_cast<MCFixupKind>(TriCore::fixup_tricore_bol_lo16)));
+  return 0;
+}
+
+unsigned TriCoreMCCodeEmitter::getSda16OpValue(const MCInst &MI, unsigned OpNo,
+                                               SmallVectorImpl<MCFixup> &Fixups,
+                                               const MCSubtargetInfo &STI) const {
+  const MCOperand &MO = MI.getOperand(OpNo);
+  if (MO.isImm())
+    return static_cast<unsigned>(MO.getImm());
+  assert(MO.isExpr() && "Expected expr for TriCore SDA16 operand");
+  Fixups.push_back(MCFixup::create(
+      0, MO.getExpr(), static_cast<MCFixupKind>(TriCore::fixup_tricore_sda16)));
   return 0;
 }
 
