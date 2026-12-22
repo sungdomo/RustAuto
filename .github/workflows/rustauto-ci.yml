@@ -176,6 +176,7 @@ jobs:
           debug-assertions = false
           debuginfo-level = 0
           lld = false
+          llvm-tools = false
 
           [target.x86_64-unknown-linux-gnu]
           llvm-config = "${GITHUB_WORKSPACE}/build/llvm-rustc/bin/llvm-config"
