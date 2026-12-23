@@ -3,7 +3,7 @@ import lit.formats
 
 config.name = "RustAuto"
 config.test_format = lit.formats.ShTest(True)
-config.suffixes = [".ll", ".s"]
+config.suffixes = [".ll", ".s", ".c"]
 config.test_source_root = os.path.dirname(__file__)
 
 repo_root = os.path.abspath(os.path.join(config.test_source_root, "..", ".."))
@@ -14,6 +14,7 @@ def tool(name):
     return p if os.path.exists(p) else name
 
 config.substitutions.append(("%repo", repo_root))
+config.substitutions.append(("%clang", tool("clang")))
 config.substitutions.append(("%llc", tool("llc")))
 config.substitutions.append(("%llvm-mc", tool("llvm-mc")))
 config.substitutions.append(("%llvm-objdump", tool("llvm-objdump")))

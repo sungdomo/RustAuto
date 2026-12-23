@@ -60,6 +60,26 @@ if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/llvm-objdump" ]]; then
   cp -f "${ROOT_DIR}/build/llvm-rustc/bin/llvm-objdump" "${PREFIX}/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objdump"
 fi
 
+for tool in llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-size; do
+  if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/${tool}" ]]; then
+    cp -Lf "${ROOT_DIR}/build/llvm-rustc/bin/${tool}" "${PREFIX}/bin/${tool}"
+  fi
+done
+if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/lld" ]]; then
+  cp -Lf "${ROOT_DIR}/build/llvm-rustc/bin/lld" "${PREFIX}/bin/lld"
+  ln -sf lld "${PREFIX}/bin/ld.lld"
+fi
+if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/clang" ]]; then
+  cp -Lf "${ROOT_DIR}/build/llvm-rustc/bin/clang" "${PREFIX}/bin/clang-22"
+  ln -sf clang-22 "${PREFIX}/bin/clang"
+  ln -sf clang-22 "${PREFIX}/bin/clang++"
+  if [[ -d "${ROOT_DIR}/build/llvm-rustc/lib/clang/22/include" ]]; then
+    rm -rf "${PREFIX}/lib/clang/22/include"
+    mkdir -p "${PREFIX}/lib/clang/22"
+    cp -a "${ROOT_DIR}/build/llvm-rustc/lib/clang/22/include" "${PREFIX}/lib/clang/22/include"
+  fi
+fi
+
 for tgt in "${TARGETS[@]}"; do
   src_dir="${ROOT_DIR}/build/sysroot/${tgt}"
   dst_dir="${PREFIX}/lib/rustlib/${tgt}/lib"

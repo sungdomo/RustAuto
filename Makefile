@@ -23,7 +23,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff build-llc build-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv hil-tc4d9-dwarf test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
+.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-llc build-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv hil-tc4d9-dwarf test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
 
 all: check-env check-patches verify-tblgen test
 
@@ -735,6 +735,32 @@ test-c-ffi: build-sysroot
 
 test-c-diff: build-sysroot
 	python3 scripts/c-differential-qemu.py
+
+test-installed-c-ffi: install-toolchain
+	@mkdir -p build/clang-installed build/bsp
+	@res_dir="$$(build/toolchain/bin/clang -print-resource-dir)"; \
+	case "$$res_dir" in \
+		"$(CURDIR)/build/toolchain/lib/clang/22") echo "Installed clang resource dir OK: $$res_dir" ;; \
+		*) echo "ERROR: unexpected clang resource dir: $$res_dir" >&2; exit 1 ;; \
+	esac
+	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj bsp/tricore-tc3xx/start_qemu.s -o build/bsp/tricore_start_qemu.o
+	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj bsp/rh850-u2x/start.s -o build/bsp/rh850_start.o
+	build/toolchain/bin/clang --target=tricore-unknown-none-eabi -mcpu=tc37x -ffreestanding -O2 -g -Wall -Werror -c tests/clang/ffi_c_side.c -o build/clang-installed/ffi_c_tc37.o
+	build/toolchain/bin/clang --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -ffreestanding -O2 -g -Wall -Werror -c tests/clang/ffi_c_side.c -o build/clang-installed/ffi_c_rh850.o
+	build/toolchain/bin/clang --target=tricore-unknown-none-eabi -mcpu=tc37x -ffreestanding -Wall -Werror -c tests/lit/Clang/freestanding-headers.c -o build/clang-installed/headers_tc37.o
+	build/toolchain/bin/clang --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -ffreestanding -Wall -Werror -c tests/lit/Clang/freestanding-headers.c -o build/clang-installed/headers_rh850.o
+	build/toolchain/bin/clang++ --target=tricore-unknown-none-eabi -mcpu=tc49x -std=c++17 -ffreestanding -fno-exceptions -fno-rtti -O2 -Wall -Werror -c tests/clang/cpp_freestanding.cpp -o build/clang-installed/cpp_tc49.o
+	build/toolchain/bin/clang++ --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -std=c++17 -ffreestanding -fno-exceptions -fno-rtti -O2 -Wall -Werror -c tests/clang/cpp_freestanding.cpp -o build/clang-installed/cpp_rh850.o
+	readelf -s build/clang-installed/cpp_tc49.o | grep -q " cpp_entry$$"
+	readelf -s build/clang-installed/cpp_rh850.o | grep -q " cpp_entry$$"
+	build/toolchain/bin/rustc --target tricore-tc162-unknown-none-eabi --edition 2024 -g -O -L build/toolchain/lib/rustlib/tricore-tc162-unknown-none-eabi/lib --extern core=build/toolchain/lib/rustlib/tricore-tc162-unknown-none-eabi/lib/libcore.rlib --extern compiler_builtins=build/toolchain/lib/rustlib/tricore-tc162-unknown-none-eabi/lib/libcompiler_builtins.rlib -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o -C link-arg=build/clang-installed/ffi_c_tc37.o tests/clang/ffi_rust_side.rs -o build/clang-installed/ffi_tc37.elf
+	build/toolchain/bin/rustc --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -O -L build/toolchain/lib/rustlib/rh850-g4mh-unknown-none-eabi/lib --extern core=build/toolchain/lib/rustlib/rh850-g4mh-unknown-none-eabi/lib/libcore.rlib --extern compiler_builtins=build/toolchain/lib/rustlib/rh850-g4mh-unknown-none-eabi/lib/libcompiler_builtins.rlib -C link-arg=-Tbsp/rh850-u2x/memory.x -C link-arg=build/bsp/rh850_start.o -C link-arg=build/clang-installed/ffi_c_rh850.o tests/clang/ffi_rust_side.rs -o build/clang-installed/ffi_rh850.elf
+	readelf -h build/clang-installed/ffi_tc37.elf | grep -q "0x100000"
+	readelf -h build/clang-installed/ffi_rh850.elf | grep -q "0x301501"
+	$(LLVM_DWARFDUMP) --verify build/clang-installed/ffi_tc37.elf
+	$(LLVM_DWARFDUMP) --verify build/clang-installed/ffi_rh850.elf
+	python3 -c 'import sys; sys.path.insert(0,"scripts"); import importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); pc=m.find_symbol("build/clang-installed/ffi_tc37.elf","_halt"); got=m.run_qemu_tricore("build/clang-installed/ffi_tc37.elf",pc); assert got==272, f"Installed FFI mismatch: got {got}, expected 272"; print(f"Installed toolchain C<->Rust FFI QEMU tc37x PASS: d2={got}")'
+	@echo "Installed toolchain C/C++17 & FFI tests passed."
 
 clean:
 	rm -rf build target
