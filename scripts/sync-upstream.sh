@@ -54,23 +54,28 @@ if [[ ! -f "${UPSTREAM_DIR}/rust/library/backtrace/Cargo.toml" ]]; then
   git -C "${UPSTREAM_DIR}/rust" submodule update --init --depth 1 library/backtrace
 fi
 
-if [[ -f "${ROOT_DIR}/patches/llvm-22-rustauto.patch" ]]; then
-  if git -C "${UPSTREAM_DIR}/llvm-project" apply --check "${ROOT_DIR}/patches/llvm-22-rustauto.patch" 2>/dev/null; then
-    git -C "${UPSTREAM_DIR}/llvm-project" apply "${ROOT_DIR}/patches/llvm-22-rustauto.patch"
-    echo "Applied patches/llvm-22-rustauto.patch"
-  else
-    echo "patches/llvm-22-rustauto.patch already applied or skipped."
+apply_patch_strict() {
+  local repo_dir="$1"
+  local patch_file="$2"
+  local patch_label="$3"
+  if [[ ! -f "${patch_file}" ]]; then
+    echo "ERROR: missing required patch ${patch_label}" >&2
+    exit 1
   fi
-fi
+  if git -C "${repo_dir}" apply --check "${patch_file}" 2>/dev/null; then
+    git -C "${repo_dir}" apply "${patch_file}"
+    echo "Applied ${patch_label}"
+  elif git -C "${repo_dir}" apply --reverse --check "${patch_file}" 2>/dev/null; then
+    echo "${patch_label} already applied."
+  else
+    echo "ERROR: ${patch_label} failed to apply cleanly (and is not already applied)!" >&2
+    git -C "${repo_dir}" apply --check "${patch_file}"
+    exit 1
+  fi
+}
 
-if [[ -f "${ROOT_DIR}/patches/rust-1.100-rustauto.patch" ]]; then
-  if git -C "${UPSTREAM_DIR}/rust" apply --check "${ROOT_DIR}/patches/rust-1.100-rustauto.patch" 2>/dev/null; then
-    git -C "${UPSTREAM_DIR}/rust" apply "${ROOT_DIR}/patches/rust-1.100-rustauto.patch"
-    echo "Applied patches/rust-1.100-rustauto.patch"
-  else
-    echo "patches/rust-1.100-rustauto.patch already applied or skipped."
-  fi
-fi
+apply_patch_strict "${UPSTREAM_DIR}/llvm-project" "${ROOT_DIR}/patches/llvm-22-rustauto.patch" "patches/llvm-22-rustauto.patch"
+apply_patch_strict "${UPSTREAM_DIR}/rust" "${ROOT_DIR}/patches/rust-1.100-rustauto.patch" "patches/rust-1.100-rustauto.patch"
 
 ln -sfn "${ROOT_DIR}/llvm-targets/TriCore" "${UPSTREAM_DIR}/llvm-project/llvm/lib/Target/TriCore"
 ln -sfn "${ROOT_DIR}/llvm-targets/RH850"   "${UPSTREAM_DIR}/llvm-project/llvm/lib/Target/RH850"

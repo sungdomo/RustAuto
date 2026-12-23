@@ -1,35 +1,50 @@
 diff --git a/lld/ELF/Arch/RH850.cpp b/lld/ELF/Arch/RH850.cpp
-index 730319bb8..c6e028298 100644
---- a/lld/ELF/Arch/RH850.cpp
+new file mode 100644
+index 000000000..c6e028298
+--- /dev/null
 +++ b/lld/ELF/Arch/RH850.cpp
-@@ -6,6 +6,8 @@
- //
- //===----------------------------------------------------------------------===//
- 
+@@ -0,0 +1,169 @@
++//===- RH850.cpp ----------------------------------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
 +#include "InputFiles.h"
 +#include "SymbolTable.h"
- #include "Symbols.h"
- #include "Target.h"
- #include "llvm/BinaryFormat/ELF.h"
-@@ -22,8 +24,14 @@ namespace {
- class RH850 final : public TargetInfo {
- public:
-   RH850(Ctx &);
++#include "Symbols.h"
++#include "Target.h"
++#include "llvm/BinaryFormat/ELF.h"
++#include "llvm/Support/Endian.h"
++
++using namespace llvm;
++using namespace llvm::object;
++using namespace llvm::support::endian;
++using namespace llvm::ELF;
++using namespace lld;
++using namespace lld::elf;
++
++namespace {
++class RH850 final : public TargetInfo {
++public:
++  RH850(Ctx &);
 +  uint32_t calcEFlags() const override;
-   RelExpr getRelExpr(RelType type, const Symbol &s,
-                      const uint8_t *loc) const override;
++  RelExpr getRelExpr(RelType type, const Symbol &s,
++                     const uint8_t *loc) const override;
 +  uint32_t getThunkSectionSpacing() const override { return 0x1E0000; }
 +  bool inBranchRange(RelType type, uint64_t src, uint64_t dst) const override;
 +  bool needsThunk(RelExpr expr, RelType type, const InputFile *file,
 +                  uint64_t branchAddr, const Symbol &s,
 +                  int64_t a) const override;
-   void relocate(uint8_t *loc, const Relocation &rel,
-                 uint64_t val) const override;
- };
-@@ -31,6 +39,31 @@ public:
- 
- RH850::RH850(Ctx &ctx) : TargetInfo(ctx) {
-   trapInstr = {0x00, 0x00, 0x00, 0x00};
++  void relocate(uint8_t *loc, const Relocation &rel,
++                uint64_t val) const override;
++};
++} // namespace
++
++RH850::RH850(Ctx &ctx) : TargetInfo(ctx) {
++  trapInstr = {0x00, 0x00, 0x00, 0x00};
 +  needsThunks = true;
 +}
 +
@@ -55,24 +70,33 @@ index 730319bb8..c6e028298 100644
 +  if (type != R_V850_22_PCREL)
 +    return false;
 +  return !inBranchRange(type, branchAddr, s.getVA(ctx, a));
- }
- 
- RelExpr RH850::getRelExpr(RelType type, const Symbol &s,
-@@ -46,6 +79,10 @@ RelExpr RH850::getRelExpr(RelType type, const Symbol &s,
-   case R_V850_32:
-   case R_V850_16:
-   case R_V850_8:
++}
++
++RelExpr RH850::getRelExpr(RelType type, const Symbol &s,
++                          const uint8_t *loc) const {
++  switch (type) {
++  case R_V850_NONE:
++    return R_NONE;
++  case R_V850_9_PCREL:
++  case R_V850_17_PCREL:
++  case R_V850_22_PCREL:
++  case R_V850_32_PCREL:
++    return R_PC;
++  case R_V850_32:
++  case R_V850_16:
++  case R_V850_8:
 +  case R_V850_HI16:
 +  case R_V850_HI16_S:
 +  case R_V850_LO16:
 +  case R_V850_SDA_16_16_OFFSET:
-     return R_ABS;
-   default:
-     Err(ctx) << getErrorLoc(ctx, loc) << "unknown relocation (" << type
-@@ -54,6 +91,16 @@ RelExpr RH850::getRelExpr(RelType type, const Symbol &s,
-   }
- }
- 
++    return R_ABS;
++  default:
++    Err(ctx) << getErrorLoc(ctx, loc) << "unknown relocation (" << type
++             << ") against symbol " << &s;
++    return R_NONE;
++  }
++}
++
 +static uint64_t getRH850GpBase(Ctx &ctx) {
 +  for (const char *name : {"__gp", "_gp", "__GLOBAL_POINTER$"}) {
 +    if (Symbol *sym = ctx.symtab->find(name)) {
@@ -83,13 +107,23 @@ index 730319bb8..c6e028298 100644
 +  return 0;
 +}
 +
- void RH850::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
-   switch (rel.type) {
-   case R_V850_NONE:
-@@ -71,6 +118,23 @@ void RH850::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
-     checkIntUInt(ctx, loc, val, 32, rel);
-     write32le(loc, val);
-     break;
++void RH850::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
++  switch (rel.type) {
++  case R_V850_NONE:
++    break;
++  case R_V850_8:
++    checkIntUInt(ctx, loc, val, 8, rel);
++    *loc = static_cast<uint8_t>(val);
++    break;
++  case R_V850_16:
++    checkIntUInt(ctx, loc, val, 16, rel);
++    write16le(loc, val);
++    break;
++  case R_V850_32:
++  case R_V850_32_PCREL:
++    checkIntUInt(ctx, loc, val, 32, rel);
++    write32le(loc, val);
++    break;
 +  case R_V850_HI16:
 +    write16le(loc, static_cast<uint16_t>((val >> 16) & 0xFFFF));
 +    break;
@@ -107,9 +141,275 @@ index 730319bb8..c6e028298 100644
 +    write16le(loc, static_cast<uint16_t>(off));
 +    break;
 +  }
-   case R_V850_9_PCREL: {
-     checkAlignment(ctx, loc, val, 2, rel);
-     checkInt(ctx, loc, val, 9, rel);
++  case R_V850_9_PCREL: {
++    checkAlignment(ctx, loc, val, 2, rel);
++    checkInt(ctx, loc, val, 9, rel);
++    uint32_t u = static_cast<uint32_t>(val);
++    loc[0] = (loc[0] & 0x8F) | static_cast<uint8_t>((u << 3) & 0x70);
++    loc[1] = (loc[1] & 0x07) | static_cast<uint8_t>((u >> 1) & 0xF8);
++    break;
++  }
++  case R_V850_17_PCREL: {
++    checkAlignment(ctx, loc, val, 2, rel);
++    checkInt(ctx, loc, val, 17, rel);
++    uint32_t u = static_cast<uint32_t>(val);
++    loc[0] = (loc[0] & 0xEF) | static_cast<uint8_t>((u >> 12) & 0x10);
++    loc[2] = static_cast<uint8_t>((u & 0xFE) | 0x01);
++    loc[3] = static_cast<uint8_t>((u >> 8) & 0xFF);
++    break;
++  }
++  case R_V850_22_PCREL: {
++    checkAlignment(ctx, loc, val, 2, rel);
++    checkInt(ctx, loc, val, 22, rel);
++    uint32_t u = static_cast<uint32_t>(val);
++    loc[0] = (loc[0] & 0xC0) | static_cast<uint8_t>((u >> 16) & 0x3F);
++    loc[2] = static_cast<uint8_t>(u & 0xFE);
++    loc[3] = static_cast<uint8_t>((u >> 8) & 0xFF);
++    break;
++  }
++  default:
++    llvm_unreachable("unknown relocation");
++  }
++}
++
++void elf::setRH850TargetInfo(Ctx &ctx) { ctx.target.reset(new RH850(ctx)); }
+diff --git a/lld/ELF/Arch/TriCore.cpp b/lld/ELF/Arch/TriCore.cpp
+new file mode 100644
+index 000000000..108178861
+--- /dev/null
++++ b/lld/ELF/Arch/TriCore.cpp
+@@ -0,0 +1,231 @@
++//===- TriCore.cpp --------------------------------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "InputFiles.h"
++#include "SymbolTable.h"
++#include "Symbols.h"
++#include "Target.h"
++#include "llvm/BinaryFormat/ELF.h"
++#include "llvm/Support/Endian.h"
++
++using namespace llvm;
++using namespace llvm::object;
++using namespace llvm::support::endian;
++using namespace llvm::ELF;
++using namespace lld;
++using namespace lld::elf;
++
++namespace {
++class TriCore final : public TargetInfo {
++public:
++  TriCore(Ctx &);
++  uint32_t calcEFlags() const override;
++  RelExpr getRelExpr(RelType type, const Symbol &s,
++                     const uint8_t *loc) const override;
++  uint32_t getThunkSectionSpacing() const override { return 0xFE0000; }
++  bool inBranchRange(RelType type, uint64_t src, uint64_t dst) const override;
++  bool needsThunk(RelExpr expr, RelType type, const InputFile *file,
++                  uint64_t branchAddr, const Symbol &s,
++                  int64_t a) const override;
++  void relocate(uint8_t *loc, const Relocation &rel,
++                uint64_t val) const override;
++};
++} // namespace
++
++TriCore::TriCore(Ctx &ctx) : TargetInfo(ctx) {
++  trapInstr = {0x00, 0x00, 0x00, 0x00};
++  needsThunks = true;
++}
++
++uint32_t TriCore::calcEFlags() const {
++  if (ctx.objectFiles.empty())
++    return 0;
++  uint32_t out = 0;
++  uint32_t bestArch = 0;
++  auto archRank = [](uint32_t f) -> unsigned {
++    if (f & EF_TRICORE_V1_8)
++      return 8;
++    if (f & EF_TRICORE_V1_6_2)
++      return 7;
++    if (f & EF_TRICORE_V1_6_1)
++      return 6;
++    if (f & EF_TRICORE_V1_6)
++      return 5;
++    if (f & EF_TRICORE_V1_3_1)
++      return 4;
++    if (f & EF_TRICORE_V1_3)
++      return 3;
++    if (f & EF_TRICORE_V1_2)
++      return 2;
++    if (f & EF_TRICORE_V1_1)
++      return 1;
++    return 0;
++  };
++  const uint32_t archMask = EF_TRICORE_V1_1 | EF_TRICORE_V1_2 |
++                            EF_TRICORE_V1_3 | EF_TRICORE_V1_3_1 |
++                            EF_TRICORE_V1_6 | EF_TRICORE_V1_6_1 |
++                            EF_TRICORE_V1_6_2 | EF_TRICORE_V1_8;
++  for (InputFile *f : ctx.objectFiles) {
++    uint32_t ef = cast<ObjFile<ELF32LE>>(f)->getObj().getHeader().e_flags;
++    out |= (ef & ~archMask);
++    if (archRank(ef) > archRank(bestArch))
++      bestArch = ef & archMask;
++  }
++  return out | bestArch;
++}
++
++bool TriCore::inBranchRange(RelType type, uint64_t src, uint64_t dst) const {
++  if (type != R_TRICORE_24REL)
++    return true;
++  int64_t off = static_cast<int64_t>(dst) - static_cast<int64_t>(src);
++  return off >= -0x1000000 && off <= 0xFFFFFE;
++}
++
++bool TriCore::needsThunk(RelExpr expr, RelType type, const InputFile *file,
++                         uint64_t branchAddr, const Symbol &s,
++                         int64_t a) const {
++  if (type != R_TRICORE_24REL)
++    return false;
++  return !inBranchRange(type, branchAddr, s.getVA(ctx, a));
++}
++
++RelExpr TriCore::getRelExpr(RelType type, const Symbol &s,
++                            const uint8_t *loc) const {
++  switch (type) {
++  case R_TRICORE_NONE:
++    return R_NONE;
++  case R_TRICORE_32REL:
++  case R_TRICORE_15REL:
++  case R_TRICORE_24REL:
++    return R_PC;
++  case R_TRICORE_32ABS:
++  case R_TRICORE_18ABS:
++  case R_TRICORE_PCXI:
++  case R_TRICORE_HI:
++  case R_TRICORE_LO:
++  case R_TRICORE_16SM:
++  case R_TRICORE_16SB:
++  case R_TRICORE_16S2:
++  case R_TRICORE_16S3:
++  case R_TRICORE_16ABS:
++  case R_TRICORE_8ABS:
++    return R_ABS;
++  default:
++    Err(ctx) << getErrorLoc(ctx, loc) << "unknown relocation (" << type
++             << ") against symbol " << &s;
++    return R_NONE;
++  }
++}
++
++static void writeTriCoreBOL16(uint8_t *loc, int64_t off) {
++  uint16_t imm = static_cast<uint16_t>(off & 0xFFFF);
++  loc[2] = static_cast<uint8_t>((imm & 0x3F) | (((imm >> 10) & 0x03) << 6));
++  loc[3] =
++      static_cast<uint8_t>(((imm >> 12) & 0x0F) | (((imm >> 6) & 0x0F) << 4));
++}
++
++void TriCore::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
++  switch (rel.type) {
++  case R_TRICORE_NONE:
++    break;
++  case R_TRICORE_8ABS:
++    checkIntUInt(ctx, loc, val, 8, rel);
++    *loc = static_cast<uint8_t>(val);
++    break;
++  case R_TRICORE_16ABS:
++    checkIntUInt(ctx, loc, val, 16, rel);
++    write16le(loc, val);
++    break;
++  case R_TRICORE_32ABS:
++  case R_TRICORE_32REL:
++    checkIntUInt(ctx, loc, val, 32, rel);
++    write32le(loc, val);
++    break;
++  case R_TRICORE_15REL: {
++    checkAlignment(ctx, loc, val, 2, rel);
++    int32_t d = static_cast<int32_t>(val) >> 1;
++    checkInt(ctx, loc, d, 15, rel);
++    loc[2] = static_cast<uint8_t>(d & 0xFF);
++    loc[3] = (loc[3] & 0x80) | static_cast<uint8_t>((d >> 8) & 0x7F);
++    break;
++  }
++  case R_TRICORE_24REL: {
++    checkAlignment(ctx, loc, val, 2, rel);
++    int32_t d = static_cast<int32_t>(val) >> 1;
++    checkInt(ctx, loc, d, 24, rel);
++    loc[1] = static_cast<uint8_t>((d >> 16) & 0xFF);
++    loc[2] = static_cast<uint8_t>(d & 0xFF);
++    loc[3] = static_cast<uint8_t>((d >> 8) & 0xFF);
++    break;
++  }
++  case R_TRICORE_HI: {
++    uint16_t imm = static_cast<uint16_t>(
++        ((static_cast<uint32_t>(val) + 0x8000) >> 16) & 0xFFFF);
++    loc[1] = (loc[1] & 0x0F) | static_cast<uint8_t>((imm & 0x0F) << 4);
++    loc[2] = static_cast<uint8_t>((imm >> 4) & 0xFF);
++    loc[3] = (loc[3] & 0xF0) | static_cast<uint8_t>((imm >> 12) & 0x0F);
++    break;
++  }
++  case R_TRICORE_LO: {
++    if (loc[0] == 0xD9) {
++      writeTriCoreBOL16(loc, static_cast<int16_t>(val & 0xFFFF));
++      break;
++    }
++    uint16_t imm = static_cast<uint16_t>(val & 0xFFFF);
++    loc[1] = (loc[1] & 0x0F) | static_cast<uint8_t>((imm & 0x0F) << 4);
++    loc[2] = static_cast<uint8_t>((imm >> 4) & 0xFF);
++    loc[3] = (loc[3] & 0xF0) | static_cast<uint8_t>((imm >> 12) & 0x0F);
++    break;
++  }
++  case R_TRICORE_18ABS: {
++    uint32_t addr = static_cast<uint32_t>(val);
++    if ((addr & 0x0FFFC000u) != 0)
++      Err(ctx) << getErrorLoc(ctx, loc)
++               << "relocation R_TRICORE_18ABS out of range: 0x"
++               << Twine::utohexstr(addr);
++    uint32_t v = ((addr >> 28) << 14) | (addr & 0x3FFFu);
++    loc[1] = (loc[1] & 0x0F) | static_cast<uint8_t>(((v >> 14) & 0x0F) << 4);
++    loc[2] = static_cast<uint8_t>((v & 0x3F) | (((v >> 10) & 0x03) << 6));
++    loc[3] =
++        static_cast<uint8_t>(((v >> 12) & 0x03) | (((v >> 6) & 0x0F) << 4));
++    break;
++  }
++  case R_TRICORE_PCXI: {
++    uint32_t addr = static_cast<uint32_t>(val);
++    uint32_t pcxi = ((addr >> 28) << 16) | ((addr >> 6) & 0xFFFFu);
++    write32le(loc, pcxi);
++    break;
++  }
++  case R_TRICORE_16SM:
++  case R_TRICORE_16SB:
++  case R_TRICORE_16S2:
++  case R_TRICORE_16S3: {
++    StringRef baseName = (rel.type == R_TRICORE_16SM)   ? "_SMALL_DATA_"
++                         : (rel.type == R_TRICORE_16SB) ? "_SMALL_DATA2_"
++                         : (rel.type == R_TRICORE_16S2) ? "_SMALL_DATA3_"
++                                                        : "_SMALL_DATA4_";
++    Symbol *baseSym = ctx.symtab->find(baseName);
++    if (!baseSym || !baseSym->isDefined()) {
++      Err(ctx) << getErrorLoc(ctx, loc)
++               << "undefined small-data base symbol: " << baseName;
++      break;
++    }
++    int64_t off =
++        static_cast<int64_t>(val) - static_cast<int64_t>(baseSym->getVA(ctx));
++    checkInt(ctx, loc, off, 16, rel);
++    writeTriCoreBOL16(loc, off);
++    break;
++  }
++  default:
++    llvm_unreachable("unknown relocation");
++  }
++}
++
++void elf::setTriCoreTargetInfo(Ctx &ctx) {
++  ctx.target.reset(new TriCore(ctx));
++}
 diff --git a/lld/ELF/CMakeLists.txt b/lld/ELF/CMakeLists.txt
 index e22897c27..d44fcf983 100644
 --- a/lld/ELF/CMakeLists.txt
@@ -209,13 +509,24 @@ index 30fcb02b4..3588dd52d 100644
  void setX86_64TargetInfo(Ctx &);
  
 diff --git a/lld/ELF/Thunks.cpp b/lld/ELF/Thunks.cpp
-index ff915b3fa..5beb45ae6 100644
+index 65d0f094c..5beb45ae6 100644
 --- a/lld/ELF/Thunks.cpp
 +++ b/lld/ELF/Thunks.cpp
-@@ -426,6 +426,17 @@ public:
+@@ -415,6 +415,28 @@ public:
    void addSymbols(ThunkSection &isec) override;
  };
  
++class TriCoreLongThunk : public Thunk {
++public:
++  TriCoreLongThunk(Ctx &ctx, Symbol &dest, int64_t addend)
++      : Thunk(ctx, dest, addend) {
++    alignment = 4;
++  }
++  uint32_t size() override { return 12; }
++  void writeTo(uint8_t *buf) override;
++  void addSymbols(ThunkSection &isec) override;
++};
++
 +class RH850LongThunk : public Thunk {
 +public:
 +  RH850LongThunk(Ctx &ctx, Symbol &dest, int64_t addend)
@@ -230,10 +541,26 @@ index ff915b3fa..5beb45ae6 100644
  // Hexagon CPUs need thunks for R_HEX_B{9,1{3,5},22}_PCREL,
  // R_HEX_{,GD_}PLT_B22_PCREL when their destination is out of
  // range.
-@@ -1272,6 +1283,19 @@ void TriCoreLongThunk::addSymbols(ThunkSection &isec) {
-             0, isec);
+@@ -1245,6 +1267,35 @@ void AVRThunk::addSymbols(ThunkSection &isec) {
+             isec);
  }
  
++void TriCoreLongThunk::writeTo(uint8_t *buf) {
++  uint32_t s = static_cast<uint32_t>(destination.getVA(ctx, addend));
++  // movh.a a3, hi:s; lea a3, [a3]lo:s; ji a3; nop
++  write32(ctx, buf + 0, 0x30000091u);
++  ctx.target->relocateNoSym(buf + 0, R_TRICORE_HI, s);
++  write32(ctx, buf + 4, 0x000033D9u);
++  ctx.target->relocateNoSym(buf + 4, R_TRICORE_LO, s);
++  write16(ctx, buf + 8, 0x03DC);
++  write16(ctx, buf + 10, 0x0000);
++}
++
++void TriCoreLongThunk::addSymbols(ThunkSection &isec) {
++  addSymbol(ctx.saver.save("__TriCoreThunk_" + destination.getName()), STT_FUNC,
++            0, isec);
++}
++
 +void RH850LongThunk::writeTo(uint8_t *buf) {
 +  uint32_t s = static_cast<uint32_t>(destination.getVA(ctx, addend));
 +  // mov imm32, r1 (0x0621 + imm32); jmp [r1] (0x0061)
@@ -250,10 +577,12 @@ index ff915b3fa..5beb45ae6 100644
  // Write MIPS LA25 thunk code to call PIC function from the non-PIC one.
  void MipsThunk::writeTo(uint8_t *buf) {
    uint64_t s = destination.getVA(ctx);
-@@ -1851,6 +1875,8 @@ std::unique_ptr<Thunk> elf::addThunk(Ctx &ctx, const InputSection &isec,
+@@ -1822,6 +1873,10 @@ std::unique_ptr<Thunk> elf::addThunk(Ctx &ctx, const InputSection &isec,
+     return addThunkArm(ctx, isec, rel.type, s, a);
+   case EM_AVR:
      return addThunkAVR(ctx, rel.type, s, a);
-   case EM_TRICORE:
-     return std::make_unique<TriCoreLongThunk>(ctx, s, a);
++  case EM_TRICORE:
++    return std::make_unique<TriCoreLongThunk>(ctx, s, a);
 +  case EM_V800:
 +    return std::make_unique<RH850LongThunk>(ctx, s, a);
    case EM_MIPS:
@@ -318,14 +647,52 @@ index bfcf5dab4..40dc61e8f 100644
  enum {
  #include "ELFRelocs/VE.def"
 diff --git a/llvm/include/llvm/BinaryFormat/ELFRelocs/RH850.def b/llvm/include/llvm/BinaryFormat/ELFRelocs/RH850.def
-index 3c61d522e..1df9c3879 100644
---- a/llvm/include/llvm/BinaryFormat/ELFRelocs/RH850.def
+new file mode 100644
+index 000000000..1df9c3879
+--- /dev/null
 +++ b/llvm/include/llvm/BinaryFormat/ELFRelocs/RH850.def
-@@ -13,3 +13,4 @@ ELF_RELOC(R_V850_16,         7)
- ELF_RELOC(R_V850_8,          8)
- ELF_RELOC(R_V850_17_PCREL,   31)
- ELF_RELOC(R_V850_32_PCREL,   33)
+@@ -0,0 +1,16 @@
++#ifndef ELF_RELOC
++#error "ELF_RELOC must be defined"
++#endif
++
++ELF_RELOC(R_V850_NONE,       0)
++ELF_RELOC(R_V850_9_PCREL,    1)
++ELF_RELOC(R_V850_22_PCREL,   2)
++ELF_RELOC(R_V850_HI16_S,     3)
++ELF_RELOC(R_V850_HI16,       4)
++ELF_RELOC(R_V850_LO16,       5)
++ELF_RELOC(R_V850_32,         6)
++ELF_RELOC(R_V850_16,         7)
++ELF_RELOC(R_V850_8,          8)
++ELF_RELOC(R_V850_17_PCREL,   31)
++ELF_RELOC(R_V850_32_PCREL,   33)
 +ELF_RELOC(R_V850_SDA_16_16_OFFSET, 14)
+diff --git a/llvm/include/llvm/BinaryFormat/ELFRelocs/TriCore.def b/llvm/include/llvm/BinaryFormat/ELFRelocs/TriCore.def
+new file mode 100644
+index 000000000..95c239543
+--- /dev/null
++++ b/llvm/include/llvm/BinaryFormat/ELFRelocs/TriCore.def
+@@ -0,0 +1,19 @@
++#ifndef ELF_RELOC
++#error "ELF_RELOC must be defined"
++#endif
++
++ELF_RELOC(R_TRICORE_NONE,    0)
++ELF_RELOC(R_TRICORE_32REL,   1)
++ELF_RELOC(R_TRICORE_32ABS,   2)
++ELF_RELOC(R_TRICORE_24REL,   3)
++ELF_RELOC(R_TRICORE_18ABS,   4)
++ELF_RELOC(R_TRICORE_HI,      6)
++ELF_RELOC(R_TRICORE_LO,      7)
++ELF_RELOC(R_TRICORE_PCXI,    9)
++ELF_RELOC(R_TRICORE_15REL,   11)
++ELF_RELOC(R_TRICORE_16SM,    12)
++ELF_RELOC(R_TRICORE_16SB,    14)
++ELF_RELOC(R_TRICORE_16S2,    15)
++ELF_RELOC(R_TRICORE_16S3,    16)
++ELF_RELOC(R_TRICORE_8ABS,    28)
++ELF_RELOC(R_TRICORE_16ABS,   29)
 diff --git a/llvm/include/llvm/IR/RuntimeLibcalls.td b/llvm/include/llvm/IR/RuntimeLibcalls.td
 index e7d636841..768145cb8 100644
 --- a/llvm/include/llvm/IR/RuntimeLibcalls.td

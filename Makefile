@@ -23,12 +23,39 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env verify-tblgen build-llc build-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv hil-tc4d9-dwarf test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
+.PHONY: all check-env check-patches update-patches verify-tblgen build-llc build-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv hil-tc4d9-dwarf test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
 
-all: check-env verify-tblgen test
+all: check-env check-patches verify-tblgen test
 
 check-env:
 	bash scripts/check-env.sh
+
+update-patches:
+	git -C upstream/llvm-project diff HEAD > patches/llvm-22-rustauto.patch
+	git -C upstream/rust diff HEAD > patches/rust-1.100-rustauto.patch
+	@echo "Updated patches/llvm-22-rustauto.patch and patches/rust-1.100-rustauto.patch from HEAD."
+
+check-patches:
+	@set -e; \
+	for p in patches/llvm-22-rustauto.patch patches/rust-1.100-rustauto.patch; do \
+		test -s "$$p" || (echo "ERROR: empty or missing $$p" >&2; exit 1); \
+		git apply --stat "$$p" >/dev/null; \
+	done; \
+	if [ -d upstream/llvm-project/.git ]; then \
+		tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT; \
+		git -C upstream/llvm-project diff HEAD > "$$tmp"; \
+		diff -u "$$tmp" patches/llvm-22-rustauto.patch || (echo "ERROR: patches/llvm-22-rustauto.patch is out of sync with upstream/llvm-project (run make update-patches)" >&2; exit 1); \
+		git -C upstream/llvm-project apply --reverse --check "$(CURDIR)/patches/llvm-22-rustauto.patch"; \
+		rm -f "$$tmp"; trap - EXIT; \
+	fi; \
+	if [ -d upstream/rust/.git ]; then \
+		tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT; \
+		git -C upstream/rust diff HEAD > "$$tmp"; \
+		diff -u "$$tmp" patches/rust-1.100-rustauto.patch || (echo "ERROR: patches/rust-1.100-rustauto.patch is out of sync with upstream/rust (run make update-patches)" >&2; exit 1); \
+		git -C upstream/rust apply --reverse --check "$(CURDIR)/patches/rust-1.100-rustauto.patch"; \
+		rm -f "$$tmp"; trap - EXIT; \
+	fi
+	@echo "Patch integrity and upstream sync checks passed."
 
 verify-tblgen:
 	@mkdir -p build/tblgen/TriCore build/tblgen/RH850
