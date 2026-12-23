@@ -26,12 +26,14 @@ TARGETS = [
         "triple": "tricore-unknown-none-eabi",
         "cpu": "tc37x",
         "crt0": os.path.join(RUNTIME_DIR, "crt", "tricore_crt0.s"),
+        "setjmp": os.path.join(RUNTIME_DIR, "crt", "tricore_setjmp.s"),
         "ld": os.path.join(RUNTIME_DIR, "ld", "tricore_default.ld"),
     },
     {
         "triple": "rh850-unknown-none-eabi",
         "cpu": "rh850g4mh",
         "crt0": os.path.join(RUNTIME_DIR, "crt", "rh850_crt0.s"),
+        "setjmp": os.path.join(RUNTIME_DIR, "crt", "rh850_setjmp.s"),
         "ld": os.path.join(RUNTIME_DIR, "ld", "rh850_default.ld"),
     },
 ]
@@ -107,10 +109,14 @@ def build_target(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
     for d in (work, obj_rt, obj_c, obj_m, obj_cxx):
         os.makedirs(d, exist_ok=True)
 
-    # 1. Assemble crt0.o
+    # 1. Assemble crt0.o and setjmp.o
     crt0_obj = os.path.join(work, "crt0.o")
+    setjmp_obj = os.path.join(obj_c, "setjmp.o")
     subprocess.check_call(
         [LLVM_MC, f"-triple={triple}", f"-mcpu={cpu}", "-filetype=obj", cfg["crt0"], "-o", crt0_obj]
+    )
+    subprocess.check_call(
+        [LLVM_MC, f"-triple={triple}", f"-mcpu={cpu}", "-filetype=obj", cfg["setjmp"], "-o", setjmp_obj]
     )
 
     common_c_flags = [
@@ -170,7 +176,7 @@ def build_target(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
         "-ffreestanding",
         "-fno-builtin",
         "-fno-exceptions",
-        "-fno-rtti",
+        "-frtti",
         "-ffunction-sections",
         "-fdata-sections",
         "-nostdlibinc",
@@ -203,7 +209,7 @@ def build_target(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
     libcxx_lib = os.path.join(work, "libc++.a")
 
     archive(rt_lib, rt_objs)
-    archive(libc_lib, c_objs)
+    archive(libc_lib, c_objs + [setjmp_obj])
     archive(libm_lib, m_objs)
     archive(libcxx_lib, cxx_objs)
 

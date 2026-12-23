@@ -1,0 +1,20 @@
+#ifndef _RUSTAUTO_CXX_EXCEPTION
+#define _RUSTAUTO_CXX_EXCEPTION
+
+namespace std {
+
+class exception {
+public:
+  exception() noexcept = default;
+  virtual ~exception() noexcept;
+  virtual const char *what() const noexcept;
+};
+
+using terminate_handler = void (*)();
+terminate_handler set_terminate(terminate_handler handler) noexcept;
+terminate_handler get_terminate() noexcept;
+[[noreturn]] void terminate() noexcept;
+
+} // namespace std
+
+#endif

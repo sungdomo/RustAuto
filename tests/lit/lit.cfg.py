@@ -3,7 +3,7 @@ import lit.formats
 
 config.name = "RustAuto"
 config.test_format = lit.formats.ShTest(True)
-config.suffixes = [".ll", ".s", ".c"]
+config.suffixes = [".ll", ".s", ".c", ".cpp"]
 config.test_source_root = os.path.dirname(__file__)
 
 repo_root = os.path.abspath(os.path.join(config.test_source_root, "..", ".."))

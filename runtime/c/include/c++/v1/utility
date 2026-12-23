@@ -28,6 +28,13 @@ constexpr void swap(T &a, T &b) noexcept {
   b = move(tmp);
 }
 
+template <typename T, typename U = T>
+constexpr T exchange(T &obj, U &&new_val) {
+  T old = move(obj);
+  obj = forward<U>(new_val);
+  return old;
+}
+
 template <typename T1, typename T2>
 struct pair {
   T1 first;
@@ -40,6 +47,29 @@ template <typename T1, typename T2>
 constexpr pair<T1, T2> make_pair(T1 a, T2 b) {
   return pair<T1, T2>(move(a), move(b));
 }
+
+template <typename T, T... Ints>
+struct integer_sequence {
+  using value_type = T;
+  static constexpr size_t size() noexcept { return sizeof...(Ints); }
+};
+
+template <size_t... Ints>
+using index_sequence = integer_sequence<size_t, Ints...>;
+
+template <size_t N, size_t... Ints>
+struct make_index_sequence_impl : make_index_sequence_impl<N - 1, N - 1, Ints...> {};
+
+template <size_t... Ints>
+struct make_index_sequence_impl<0, Ints...> {
+  using type = index_sequence<Ints...>;
+};
+
+template <size_t N>
+using make_index_sequence = typename make_index_sequence_impl<N>::type;
+
+template <typename T>
+add_rvalue_reference_t<T> declval() noexcept;
 
 struct in_place_t {
   explicit in_place_t() = default;

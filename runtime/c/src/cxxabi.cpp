@@ -1,15 +1,44 @@
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <exception>
 #include <new>
+#include <typeinfo>
 
 namespace std {
+
 const nothrow_t nothrow{};
+
+type_info::~type_info() = default;
+
+bad_cast::~bad_cast() noexcept = default;
+const char *bad_cast::what() const noexcept { return "std::bad_cast"; }
+
+exception::~exception() noexcept = default;
+const char *exception::what() const noexcept { return "std::exception"; }
+
+static terminate_handler g_terminate = nullptr;
+
+terminate_handler set_terminate(terminate_handler handler) noexcept {
+  terminate_handler prev = g_terminate;
+  g_terminate = handler;
+  return prev;
 }
+
+terminate_handler get_terminate() noexcept { return g_terminate; }
+
+[[noreturn]] void terminate() noexcept {
+  if (g_terminate)
+    g_terminate();
+  std::abort();
+}
+
+} // namespace std
 
 void *operator new(size_t size) {
   void *p = std::malloc(size ? size : 1u);
   if (!p)
-    std::abort();
+    std::terminate();
   return p;
 }
 
@@ -28,15 +57,161 @@ void operator delete(void *ptr, size_t) noexcept { std::free(ptr); }
 void operator delete[](void *ptr) noexcept { std::free(ptr); }
 void operator delete[](void *ptr, size_t) noexcept { std::free(ptr); }
 
+namespace __cxxabiv1 {
+
+class __fundamental_type_info : public std::type_info {
+public:
+  explicit __fundamental_type_info(const char *n) noexcept : std::type_info(n) {}
+  ~__fundamental_type_info() override;
+};
+__fundamental_type_info::~__fundamental_type_info() = default;
+
+class __pointer_type_info : public std::type_info {
+public:
+  unsigned int __flags;
+  const std::type_info *__pointee;
+  explicit __pointer_type_info(const char *n) noexcept : std::type_info(n) {}
+  ~__pointer_type_info() override;
+};
+__pointer_type_info::~__pointer_type_info() = default;
+
+class __class_type_info : public std::type_info {
+public:
+  explicit __class_type_info(const char *n) noexcept : std::type_info(n) {}
+  ~__class_type_info() override;
+};
+__class_type_info::~__class_type_info() = default;
+
+class __si_class_type_info : public __class_type_info {
+public:
+  const __class_type_info *__base_type;
+  explicit __si_class_type_info(const char *n, const __class_type_info *b) noexcept
+      : __class_type_info(n), __base_type(b) {}
+  ~__si_class_type_info() override;
+};
+__si_class_type_info::~__si_class_type_info() = default;
+
+struct __base_class_type_info {
+  const __class_type_info *__base_type;
+  long __offset_flags;
+  static constexpr long __virtual_mask = 0x1;
+  static constexpr long __public_mask = 0x2;
+  static constexpr int __offset_shift = 8;
+  bool is_virtual() const noexcept { return (__offset_flags & __virtual_mask) != 0; }
+  bool is_public() const noexcept { return (__offset_flags & __public_mask) != 0; }
+  ptrdiff_t offset() const noexcept {
+    return static_cast<ptrdiff_t>(__offset_flags >> __offset_shift);
+  }
+};
+
+class __vmi_class_type_info : public __class_type_info {
+public:
+  unsigned int __flags;
+  unsigned int __base_count;
+  __base_class_type_info __base_info[1];
+  explicit __vmi_class_type_info(const char *n) noexcept : __class_type_info(n) {}
+  ~__vmi_class_type_info() override;
+};
+__vmi_class_type_info::~__vmi_class_type_info() = default;
+
+static bool type_eq(const std::type_info *a, const std::type_info *b) noexcept {
+  if (a == b)
+    return true;
+  if (!a || !b)
+    return false;
+  return *a == *b;
+}
+
+static bool is_si_type(const std::type_info *ti) noexcept {
+  const void *v1 = *reinterpret_cast<const void *const *>(ti);
+  const __si_class_type_info dummy("", nullptr);
+  const void *v2 = *reinterpret_cast<const void *const *>(&dummy);
+  return v1 == v2;
+}
+
+static bool is_vmi_type(const std::type_info *ti) noexcept {
+  const void *v1 = *reinterpret_cast<const void *const *>(ti);
+  const __vmi_class_type_info dummy("");
+  const void *v2 = *reinterpret_cast<const void *const *>(&dummy);
+  return v1 == v2;
+}
+
+static const void *find_public_base(const void *obj,
+                                    const __class_type_info *cur_ti,
+                                    const __class_type_info *dst_ti) noexcept {
+  if (!obj || !cur_ti || !dst_ti)
+    return nullptr;
+  if (type_eq(cur_ti, dst_ti))
+    return obj;
+
+  if (is_si_type(cur_ti)) {
+    const auto *si = static_cast<const __si_class_type_info *>(cur_ti);
+    return find_public_base(obj, si->__base_type, dst_ti);
+  }
+
+  if (is_vmi_type(cur_ti)) {
+    const auto *vmi = static_cast<const __vmi_class_type_info *>(cur_ti);
+    const auto *bytes = static_cast<const uint8_t *>(obj);
+    for (unsigned int i = 0; i < vmi->__base_count; ++i) {
+      const __base_class_type_info &bi = vmi->__base_info[i];
+      if (!bi.is_public())
+        continue;
+      const uint8_t *base_ptr = nullptr;
+      if (bi.is_virtual()) {
+        const uintptr_t *vptr = *reinterpret_cast<const uintptr_t *const *>(obj);
+        const ptrdiff_t vbase_off =
+            *reinterpret_cast<const ptrdiff_t *>(reinterpret_cast<const uint8_t *>(vptr) + bi.offset());
+        base_ptr = bytes + vbase_off;
+      } else {
+        base_ptr = bytes + bi.offset();
+      }
+      if (const void *hit = find_public_base(base_ptr, bi.__base_type, dst_ti))
+        return hit;
+    }
+  }
+  return nullptr;
+}
+
+} // namespace __cxxabiv1
+
 extern "C" {
 
-void __cxa_pure_virtual(void) { std::abort(); }
+void *__dynamic_cast(const void *sub,
+                     const __cxxabiv1::__class_type_info *src,
+                     const __cxxabiv1::__class_type_info *dst,
+                     ptrdiff_t) {
+  (void)src;
+  if (!sub || !dst)
+    return nullptr;
+  const ptrdiff_t *vptr = *reinterpret_cast<const ptrdiff_t *const *>(sub);
+  ptrdiff_t offset_to_top = vptr[-2];
+  const auto *whole_ti = reinterpret_cast<const __cxxabiv1::__class_type_info *>(vptr[-1]);
+  const void *whole_obj = static_cast<const uint8_t *>(sub) + offset_to_top;
+  return const_cast<void *>(__cxxabiv1::find_public_base(whole_obj, whole_ti, dst));
+}
+
+void __cxa_pure_virtual(void) { std::terminate(); }
+
+void *__cxa_allocate_exception(size_t thrown_size) {
+  return std::calloc(1u, thrown_size + 64u);
+}
+
+void __cxa_free_exception(void *thrown_exception) {
+  std::free(thrown_exception);
+}
+
+void __cxa_throw(void *, std::type_info *, void (*)(void *)) {
+  std::terminate();
+}
+
+void *__cxa_begin_catch(void *exc) { return exc; }
+void __cxa_end_catch(void) {}
+void __cxa_rethrow(void) { std::terminate(); }
+int __gxx_personality_v0(int, int, uint64_t, void *, void *) { return 0; }
 
 int __cxa_guard_acquire(uint64_t *guard) {
   uint8_t *flag = reinterpret_cast<uint8_t *>(guard);
-  if (*flag != 0u)
-    return 0;
-  return 1;
+  return (*flag == 0u) ? 1 : 0;
 }
 
 void __cxa_guard_release(uint64_t *guard) {

@@ -1,0 +1,216 @@
+#ifndef _RUSTAUTO_CXX_VARIANT
+#define _RUSTAUTO_CXX_VARIANT
+
+#include <cstddef>
+#include <cstdlib>
+#include <new>
+#include <type_traits>
+#include <utility>
+
+namespace std {
+
+struct monostate {};
+inline constexpr bool operator==(monostate, monostate) noexcept { return true; }
+inline constexpr bool operator!=(monostate, monostate) noexcept { return false; }
+
+inline constexpr size_t variant_npos = static_cast<size_t>(-1);
+
+namespace vdetail {
+
+template <typename... Ts>
+struct max_size_align;
+
+template <typename T>
+struct max_size_align<T> {
+  static constexpr size_t size = sizeof(T);
+  static constexpr size_t align = alignof(T);
+};
+
+template <typename T, typename... Rest>
+struct max_size_align<T, Rest...> {
+  static constexpr size_t size =
+      sizeof(T) > max_size_align<Rest...>::size ? sizeof(T) : max_size_align<Rest...>::size;
+  static constexpr size_t align =
+      alignof(T) > max_size_align<Rest...>::align ? alignof(T) : max_size_align<Rest...>::align;
+};
+
+template <size_t I, typename Target, typename... Ts>
+struct index_of;
+
+template <size_t I, typename Target, typename Head, typename... Tail>
+struct index_of<I, Target, Head, Tail...>
+    : conditional_t<is_same_v<Target, Head>,
+                    integral_constant<size_t, I>,
+                    index_of<I + 1, Target, Tail...>> {};
+
+template <size_t I, typename Target>
+struct index_of<I, Target> : integral_constant<size_t, variant_npos> {};
+
+template <size_t I, typename... Ts>
+struct type_at;
+
+template <typename Head, typename... Tail>
+struct type_at<0, Head, Tail...> {
+  using type = Head;
+};
+
+template <size_t I, typename Head, typename... Tail>
+struct type_at<I, Head, Tail...> : type_at<I - 1, Tail...> {};
+
+template <typename... Ts>
+struct destroy_at;
+
+template <>
+struct destroy_at<> {
+  static void run(size_t, void *) noexcept {}
+};
+
+template <typename Head, typename... Tail>
+struct destroy_at<Head, Tail...> {
+  static void run(size_t idx, void *p) noexcept {
+    if (idx == 0u)
+      reinterpret_cast<Head *>(p)->~Head();
+    else
+      destroy_at<Tail...>::run(idx - 1u, p);
+  }
+};
+
+template <typename... Ts>
+struct copy_at;
+
+template <>
+struct copy_at<> {
+  static void run(size_t, const void *, void *) {}
+};
+
+template <typename Head, typename... Tail>
+struct copy_at<Head, Tail...> {
+  static void run(size_t idx, const void *src, void *dst) {
+    if (idx == 0u)
+      new (dst) Head(*reinterpret_cast<const Head *>(src));
+    else
+      copy_at<Tail...>::run(idx - 1u, src, dst);
+  }
+};
+
+template <typename Visitor, typename Var, size_t I, typename... Ts>
+struct visit_dispatch;
+
+template <typename Visitor, typename Var, size_t I, typename Head, typename... Tail>
+struct visit_dispatch<Visitor, Var, I, Head, Tail...> {
+  static auto run(Visitor &&vis, Var &&v)
+      -> decltype(forward<Visitor>(vis)(*static_cast<Head *>(nullptr))) {
+    if (v.index() == I)
+      return forward<Visitor>(vis)(*reinterpret_cast<Head *>(v.raw()));
+    if constexpr (sizeof...(Tail) > 0u)
+      return visit_dispatch<Visitor, Var, I + 1u, Tail...>::run(forward<Visitor>(vis),
+                                                                forward<Var>(v));
+    else
+      abort();
+  }
+};
+
+} // namespace vdetail
+
+template <typename... Ts>
+class variant {
+  static constexpr size_t kSize = vdetail::max_size_align<Ts...>::size;
+  static constexpr size_t kAlign = vdetail::max_size_align<Ts...>::align;
+  alignas(kAlign) unsigned char storage_[kSize];
+  size_t index_;
+
+  void reset() noexcept {
+    if (index_ != variant_npos) {
+      vdetail::destroy_at<Ts...>::run(index_, storage_);
+      index_ = variant_npos;
+    }
+  }
+
+public:
+  variant() : storage_{}, index_(0u) {
+    using First = typename vdetail::type_at<0u, Ts...>::type;
+    new (storage_) First();
+  }
+
+  template <typename T,
+            typename = enable_if_t<vdetail::index_of<0u, remove_cvref_t<T>, Ts...>::value != variant_npos>>
+  variant(T &&val)
+      : storage_{}, index_(vdetail::index_of<0u, remove_cvref_t<T>, Ts...>::value) {
+    new (storage_) remove_cvref_t<T>(forward<T>(val));
+  }
+
+  variant(const variant &other) : storage_{}, index_(other.index_) {
+    if (index_ != variant_npos)
+      vdetail::copy_at<Ts...>::run(index_, other.storage_, storage_);
+  }
+
+  ~variant() { reset(); }
+
+  variant &operator=(const variant &other) {
+    if (this != &other) {
+      reset();
+      if (other.index_ != variant_npos) {
+        vdetail::copy_at<Ts...>::run(other.index_, other.storage_, storage_);
+        index_ = other.index_;
+      }
+    }
+    return *this;
+  }
+
+  template <typename T,
+            typename = enable_if_t<vdetail::index_of<0u, remove_cvref_t<T>, Ts...>::value != variant_npos>>
+  variant &operator=(T &&val) {
+    reset();
+    new (storage_) remove_cvref_t<T>(forward<T>(val));
+    index_ = vdetail::index_of<0u, remove_cvref_t<T>, Ts...>::value;
+    return *this;
+  }
+
+  constexpr size_t index() const noexcept { return index_; }
+  void *raw() noexcept { return storage_; }
+  const void *raw() const noexcept { return storage_; }
+};
+
+template <typename T, typename... Ts>
+constexpr bool holds_alternative(const variant<Ts...> &v) noexcept {
+  return v.index() == vdetail::index_of<0u, T, Ts...>::value;
+}
+
+template <size_t I, typename... Ts>
+typename vdetail::type_at<I, Ts...>::type &get(variant<Ts...> &v) {
+  if (v.index() != I)
+    abort();
+  using T = typename vdetail::type_at<I, Ts...>::type;
+  return *reinterpret_cast<T *>(v.raw());
+}
+
+template <size_t I, typename... Ts>
+const typename vdetail::type_at<I, Ts...>::type &get(const variant<Ts...> &v) {
+  if (v.index() != I)
+    abort();
+  using T = typename vdetail::type_at<I, Ts...>::type;
+  return *reinterpret_cast<const T *>(v.raw());
+}
+
+template <typename T, typename... Ts>
+T &get(variant<Ts...> &v) {
+  constexpr size_t I = vdetail::index_of<0u, T, Ts...>::value;
+  return get<I>(v);
+}
+
+template <typename T, typename... Ts>
+const T &get(const variant<Ts...> &v) {
+  constexpr size_t I = vdetail::index_of<0u, T, Ts...>::value;
+  return get<I>(v);
+}
+
+template <typename Visitor, typename... Ts>
+auto visit(Visitor &&vis, variant<Ts...> &v)
+    -> decltype(forward<Visitor>(vis)(*static_cast<typename vdetail::type_at<0u, Ts...>::type *>(nullptr))) {
+  return vdetail::visit_dispatch<Visitor, variant<Ts...> &, 0u, Ts...>::run(
+      forward<Visitor>(vis), v);
+}
+
+} // namespace std
+
+#endif

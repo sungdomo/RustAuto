@@ -1,0 +1,95 @@
+#ifndef _RUSTAUTO_CXX_BITSET
+#define _RUSTAUTO_CXX_BITSET
+
+#include <cstddef>
+#include <cstdint>
+
+namespace std {
+
+template <size_t N>
+class bitset {
+  static constexpr size_t kWords = (N + 31u) / 32u;
+  uint32_t words_[kWords > 0u ? kWords : 1u];
+
+  void trim() noexcept {
+    constexpr size_t rem = N % 32u;
+    if constexpr (rem != 0u)
+      words_[kWords - 1u] &= (1u << rem) - 1u;
+  }
+
+public:
+  constexpr bitset() noexcept : words_{} {}
+  constexpr bitset(unsigned long long val) noexcept : words_{} {
+    if constexpr (kWords > 0u)
+      words_[0] = static_cast<uint32_t>(val);
+    if constexpr (kWords > 1u)
+      words_[1] = static_cast<uint32_t>(val >> 32);
+    trim();
+  }
+
+  constexpr size_t size() const noexcept { return N; }
+
+  constexpr bitset &set(size_t pos, bool val = true) noexcept {
+    if (val)
+      words_[pos / 32u] |= (1u << (pos % 32u));
+    else
+      words_[pos / 32u] &= ~(1u << (pos % 32u));
+    return *this;
+  }
+
+  constexpr bitset &reset(size_t pos) noexcept { return set(pos, false); }
+  constexpr bitset &flip(size_t pos) noexcept {
+    words_[pos / 32u] ^= (1u << (pos % 32u));
+    return *this;
+  }
+
+  constexpr bool test(size_t pos) const noexcept {
+    return (words_[pos / 32u] & (1u << (pos % 32u))) != 0u;
+  }
+
+  constexpr size_t count() const noexcept {
+    size_t c = 0u;
+    for (size_t i = 0u; i < kWords; ++i)
+      c += static_cast<size_t>(__builtin_popcount(words_[i]));
+    return c;
+  }
+
+  constexpr bool any() const noexcept {
+    for (size_t i = 0u; i < kWords; ++i)
+      if (words_[i] != 0u)
+        return true;
+    return false;
+  }
+
+  constexpr bool none() const noexcept { return !any(); }
+  constexpr bool all() const noexcept { return count() == N; }
+
+  constexpr unsigned long to_ulong() const noexcept {
+    return kWords > 0u ? static_cast<unsigned long>(words_[0]) : 0UL;
+  }
+
+  constexpr bitset operator&(const bitset &rhs) const noexcept {
+    bitset r;
+    for (size_t i = 0u; i < kWords; ++i)
+      r.words_[i] = words_[i] & rhs.words_[i];
+    return r;
+  }
+
+  constexpr bitset operator|(const bitset &rhs) const noexcept {
+    bitset r;
+    for (size_t i = 0u; i < kWords; ++i)
+      r.words_[i] = words_[i] | rhs.words_[i];
+    return r;
+  }
+
+  constexpr bitset operator^(const bitset &rhs) const noexcept {
+    bitset r;
+    for (size_t i = 0u; i < kWords; ++i)
+      r.words_[i] = words_[i] ^ rhs.words_[i];
+    return r;
+  }
+};
+
+} // namespace std
+
+#endif

@@ -1,0 +1,109 @@
+#ifndef _RUSTAUTO_CXX_STRING_VIEW
+#define _RUSTAUTO_CXX_STRING_VIEW
+
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
+
+namespace std {
+
+template <typename CharT>
+class basic_string_view {
+  const CharT *ptr_;
+  size_t len_;
+
+public:
+  using value_type = CharT;
+  using size_type = size_t;
+  using const_iterator = const CharT *;
+  using iterator = const CharT *;
+  static constexpr size_t npos = static_cast<size_t>(-1);
+
+  constexpr basic_string_view() noexcept : ptr_(nullptr), len_(0u) {}
+  constexpr basic_string_view(const CharT *s, size_t n) noexcept : ptr_(s), len_(n) {}
+  constexpr basic_string_view(const CharT *s) noexcept
+      : ptr_(s), len_(s ? __builtin_strlen(s) : 0u) {}
+
+  constexpr const CharT *data() const noexcept { return ptr_; }
+  constexpr size_t size() const noexcept { return len_; }
+  constexpr size_t length() const noexcept { return len_; }
+  constexpr bool empty() const noexcept { return len_ == 0u; }
+  constexpr const CharT &operator[](size_t i) const noexcept { return ptr_[i]; }
+  constexpr const CharT &front() const noexcept { return ptr_[0]; }
+  constexpr const CharT &back() const noexcept { return ptr_[len_ - 1u]; }
+  constexpr const CharT *begin() const noexcept { return ptr_; }
+  constexpr const CharT *end() const noexcept { return ptr_ + len_; }
+
+  constexpr void remove_prefix(size_t n) noexcept {
+    ptr_ += n;
+    len_ -= n;
+  }
+  constexpr void remove_suffix(size_t n) noexcept { len_ -= n; }
+
+  constexpr basic_string_view substr(size_t pos = 0u, size_t count = npos) const {
+    if (pos > len_)
+      abort();
+    size_t rlen = (count < (len_ - pos)) ? count : (len_ - pos);
+    return basic_string_view(ptr_ + pos, rlen);
+  }
+
+  constexpr int compare(basic_string_view rhs) const noexcept {
+    size_t n = len_ < rhs.len_ ? len_ : rhs.len_;
+    for (size_t i = 0u; i < n; ++i) {
+      if (ptr_[i] != rhs.ptr_[i])
+        return static_cast<unsigned char>(ptr_[i]) < static_cast<unsigned char>(rhs.ptr_[i]) ? -1 : 1;
+    }
+    if (len_ < rhs.len_)
+      return -1;
+    if (len_ > rhs.len_)
+      return 1;
+    return 0;
+  }
+
+  constexpr bool starts_with(basic_string_view prefix) const noexcept {
+    return len_ >= prefix.len_ && substr(0u, prefix.len_).compare(prefix) == 0;
+  }
+
+  constexpr size_t find(basic_string_view needle, size_t pos = 0u) const noexcept {
+    if (needle.len_ == 0u)
+      return pos <= len_ ? pos : npos;
+    if (pos >= len_ || needle.len_ > len_ - pos)
+      return npos;
+    for (size_t i = pos; i <= len_ - needle.len_; ++i) {
+      bool match = true;
+      for (size_t j = 0u; j < needle.len_; ++j) {
+        if (ptr_[i + j] != needle.ptr_[j]) {
+          match = false;
+          break;
+        }
+      }
+      if (match)
+        return i;
+    }
+    return npos;
+  }
+
+  constexpr size_t find(CharT ch, size_t pos = 0u) const noexcept {
+    for (size_t i = pos; i < len_; ++i) {
+      if (ptr_[i] == ch)
+        return i;
+    }
+    return npos;
+  }
+
+  friend constexpr bool operator==(basic_string_view a, basic_string_view b) noexcept {
+    return a.len_ == b.len_ && a.compare(b) == 0;
+  }
+  friend constexpr bool operator!=(basic_string_view a, basic_string_view b) noexcept {
+    return !(a == b);
+  }
+  friend constexpr bool operator<(basic_string_view a, basic_string_view b) noexcept {
+    return a.compare(b) < 0;
+  }
+};
+
+using string_view = basic_string_view<char>;
+
+} // namespace std
+
+#endif

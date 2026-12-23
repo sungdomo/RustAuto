@@ -1,14 +1,39 @@
 #ifndef _RUSTAUTO_CXX_CMATH
 #define _RUSTAUTO_CXX_CMATH
 #include <math.h>
+#ifdef isnan
+#undef isnan
+#endif
+#ifdef isinf
+#undef isinf
+#endif
+#ifdef isfinite
+#undef isfinite
+#endif
+#ifdef signbit
+#undef signbit
+#endif
 namespace std {
 using ::fabs; using ::fabsf; using ::copysign; using ::copysignf;
 using ::floor; using ::floorf; using ::ceil; using ::ceilf;
 using ::trunc; using ::truncf; using ::round; using ::roundf;
 using ::fmin; using ::fminf; using ::fmax; using ::fmaxf;
-using ::fma; using ::fmaf; using ::sqrt; using ::sqrtf;
+using ::fma; using ::fmaf; using ::fmod; using ::fmodf;
+using ::ldexp; using ::ldexpf; using ::frexp; using ::frexpf;
+using ::sqrt; using ::sqrtf; using ::exp; using ::expf;
+using ::log; using ::logf; using ::pow; using ::powf;
 using ::sin; using ::sinf; using ::cos; using ::cosf;
+using ::tan; using ::tanf; using ::atan; using ::atanf;
+using ::atan2; using ::atan2f;
 inline float abs(float x) { return ::fabsf(x); }
 inline double abs(double x) { return ::fabs(x); }
+inline bool isnan(float x) { return __builtin_isnan(x); }
+inline bool isnan(double x) { return __builtin_isnan(x); }
+inline bool isinf(float x) { return __builtin_isinf(x); }
+inline bool isinf(double x) { return __builtin_isinf(x); }
+inline bool isfinite(float x) { return __builtin_isfinite(x); }
+inline bool isfinite(double x) { return __builtin_isfinite(x); }
+inline bool signbit(float x) { return __builtin_signbit(x) != 0; }
+inline bool signbit(double x) { return __builtin_signbit(x) != 0; }
 }
 #endif

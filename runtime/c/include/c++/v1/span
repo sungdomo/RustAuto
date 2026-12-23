@@ -1,0 +1,54 @@
+#ifndef _RUSTAUTO_CXX_SPAN
+#define _RUSTAUTO_CXX_SPAN
+
+#include <array>
+#include <cstddef>
+
+namespace std {
+
+inline constexpr size_t dynamic_extent = static_cast<size_t>(-1);
+
+template <typename T, size_t Extent = dynamic_extent>
+class span {
+  T *ptr_;
+  size_t len_;
+
+public:
+  using element_type = T;
+  using value_type = T;
+  using size_type = size_t;
+  using iterator = T *;
+
+  constexpr span() noexcept : ptr_(nullptr), len_(0u) {}
+  constexpr span(T *p, size_t n) noexcept : ptr_(p), len_(n) {}
+  template <size_t N>
+  constexpr span(T (&arr)[N]) noexcept : ptr_(arr), len_(N) {}
+  template <size_t N>
+  constexpr span(array<T, N> &arr) noexcept : ptr_(arr.data()), len_(N) {}
+  template <typename U = T, size_t N>
+  constexpr span(const array<remove_const_t<T>, N> &arr) noexcept
+      : ptr_(arr.data()), len_(N) {}
+
+  constexpr T *data() const noexcept { return ptr_; }
+  constexpr size_t size() const noexcept { return len_; }
+  constexpr size_t size_bytes() const noexcept { return len_ * sizeof(T); }
+  constexpr bool empty() const noexcept { return len_ == 0u; }
+  constexpr T &operator[](size_t i) const noexcept { return ptr_[i]; }
+  constexpr T &front() const noexcept { return ptr_[0]; }
+  constexpr T &back() const noexcept { return ptr_[len_ - 1u]; }
+  constexpr T *begin() const noexcept { return ptr_; }
+  constexpr T *end() const noexcept { return ptr_ + len_; }
+
+  constexpr span<T> first(size_t count) const noexcept { return span<T>(ptr_, count); }
+  constexpr span<T> last(size_t count) const noexcept {
+    return span<T>(ptr_ + (len_ - count), count);
+  }
+  constexpr span<T> subspan(size_t offset, size_t count = dynamic_extent) const noexcept {
+    size_t rlen = (count == dynamic_extent) ? (len_ - offset) : count;
+    return span<T>(ptr_ + offset, rlen);
+  }
+};
+
+} // namespace std
+
+#endif

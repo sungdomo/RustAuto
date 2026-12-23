@@ -1,0 +1,89 @@
+#ifndef _RUSTAUTO_CXX_TUPLE
+#define _RUSTAUTO_CXX_TUPLE
+
+#include <cstddef>
+#include <type_traits>
+#include <utility>
+
+namespace std {
+
+namespace detail {
+
+template <size_t I, typename T>
+struct tuple_leaf {
+  T val;
+  constexpr tuple_leaf() = default;
+  template <typename U>
+  constexpr explicit tuple_leaf(U &&v) : val(forward<U>(v)) {}
+};
+
+template <typename Indices, typename... Ts>
+struct tuple_impl;
+
+template <size_t... Is, typename... Ts>
+struct tuple_impl<index_sequence<Is...>, Ts...> : tuple_leaf<Is, Ts>... {
+  constexpr tuple_impl() = default;
+  template <typename... Us>
+  constexpr explicit tuple_impl(Us &&...vs)
+      : tuple_leaf<Is, Ts>(forward<Us>(vs))... {}
+};
+
+} // namespace detail
+
+template <typename... Ts>
+struct tuple : detail::tuple_impl<make_index_sequence<sizeof...(Ts)>, Ts...> {
+  using base = detail::tuple_impl<make_index_sequence<sizeof...(Ts)>, Ts...>;
+  constexpr tuple() = default;
+  constexpr explicit tuple(const Ts &...vs) : base(vs...) {}
+  template <typename... Us, typename = enable_if_t<sizeof...(Us) == sizeof...(Ts)>>
+  constexpr tuple(Us &&...vs) : base(forward<Us>(vs)...) {}
+};
+
+template <typename T>
+struct tuple_size;
+
+template <typename... Ts>
+struct tuple_size<tuple<Ts...>> : integral_constant<size_t, sizeof...(Ts)> {};
+
+template <typename T>
+inline constexpr size_t tuple_size_v = tuple_size<T>::value;
+
+template <size_t I, typename T>
+struct tuple_element;
+
+template <size_t I, typename Head, typename... Tail>
+struct tuple_element<I, tuple<Head, Tail...>> : tuple_element<I - 1, tuple<Tail...>> {};
+
+template <typename Head, typename... Tail>
+struct tuple_element<0, tuple<Head, Tail...>> {
+  using type = Head;
+};
+
+template <size_t I, typename T>
+using tuple_element_t = typename tuple_element<I, T>::type;
+
+template <size_t I, typename... Ts>
+constexpr tuple_element_t<I, tuple<Ts...>> &get(tuple<Ts...> &t) noexcept {
+  using leaf = detail::tuple_leaf<I, tuple_element_t<I, tuple<Ts...>>>;
+  return static_cast<leaf &>(t).val;
+}
+
+template <size_t I, typename... Ts>
+constexpr const tuple_element_t<I, tuple<Ts...>> &get(const tuple<Ts...> &t) noexcept {
+  using leaf = detail::tuple_leaf<I, tuple_element_t<I, tuple<Ts...>>>;
+  return static_cast<const leaf &>(t).val;
+}
+
+template <typename... Ts>
+constexpr tuple<remove_cvref_t<Ts>...> make_tuple(Ts &&...vs) {
+  return tuple<remove_cvref_t<Ts>...>(forward<Ts>(vs)...);
+}
+
+template <typename... Ts>
+constexpr tuple<Ts &...> tie(Ts &...vs) noexcept {
+  return tuple<Ts &...>(vs...);
+}
+
+} // namespace std
+
+#endif

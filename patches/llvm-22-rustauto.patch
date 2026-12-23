@@ -1,3 +1,47 @@
+diff --git a/clang/include/clang/Basic/Attr.td b/clang/include/clang/Basic/Attr.td
+index e98592f62..327871497 100644
+--- a/clang/include/clang/Basic/Attr.td
++++ b/clang/include/clang/Basic/Attr.td
+@@ -477,6 +477,8 @@ def TargetAnyMips : TargetArch<["mips", "mipsel", "mips64", "mips64el"]>;
+ def TargetMSP430 : TargetArch<["msp430"]>;
+ def TargetM68k : TargetArch<["m68k"]>;
+ def TargetRISCV : TargetArch<["riscv32", "riscv64"]>;
++def TargetTriCore : TargetArch<["tricore"]>;
++def TargetRH850 : TargetArch<["rh850"]>;
+ def TargetX86 : TargetArch<["x86"]>;
+ def TargetX86_64 : TargetArch<["x86_64"]>;
+ def TargetAnyX86 : TargetArch<["x86", "x86_64"]>;
+@@ -1066,6 +1068,30 @@ def AVRInterrupt : InheritableAttr, TargetSpecificAttr<TargetAVR> {
+   let Documentation = [AVRInterruptDocs];
+ }
+ 
++def TriCoreInterrupt : InheritableAttr, TargetSpecificAttr<TargetTriCore> {
++  let Spellings = [GCC<"interrupt">];
++  let Subjects = SubjectList<[Function]>;
++  let Args = [EnumArgument<"Interrupt", "InterruptType", /*is_string=*/true,
++                           ["isr", "trap", "hv", ""],
++                           ["ISR", "Trap", "HV", "Generic"],
++                           1>];
++  let ParseKind = "Interrupt";
++  let HasCustomParsing = 1;
++  let Documentation = [Undocumented];
++}
++
++def RH850Interrupt : InheritableAttr, TargetSpecificAttr<TargetRH850> {
++  let Spellings = [GCC<"interrupt">];
++  let Subjects = SubjectList<[Function]>;
++  let Args = [EnumArgument<"Interrupt", "InterruptType", /*is_string=*/true,
++                           ["ei", "fe", "ei-bank", ""],
++                           ["EI", "FE", "EIBank", "Generic"],
++                           1>];
++  let ParseKind = "Interrupt";
++  let HasCustomParsing = 1;
++  let Documentation = [Undocumented];
++}
++
+ def AVRSignal : InheritableAttr, TargetSpecificAttr<TargetAVR> {
+   let Spellings = [GCC<"signal">];
+   let Subjects = SubjectList<[Function]>;
 diff --git a/clang/lib/Basic/CMakeLists.txt b/clang/lib/Basic/CMakeLists.txt
 index adfc6ee32..21f4c42b2 100644
 --- a/clang/lib/Basic/CMakeLists.txt
@@ -551,10 +595,10 @@ index db06584d7..781db428e 100644
  
 diff --git a/clang/lib/CodeGen/Targets/RH850.cpp b/clang/lib/CodeGen/Targets/RH850.cpp
 new file mode 100644
-index 000000000..66ec11943
+index 000000000..4e2a49410
 --- /dev/null
 +++ b/clang/lib/CodeGen/Targets/RH850.cpp
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,103 @@
 +//===- RH850.cpp ---------------------------------------------------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -632,6 +676,24 @@ index 000000000..66ec11943
 +public:
 +  RH850TargetCodeGenInfo(CodeGenTypes &CGT)
 +      : TargetCodeGenInfo(std::make_unique<RH850ABIInfo>(CGT)) {}
++
++  void setTargetAttributes(const Decl *D, llvm::GlobalValue *GV,
++                           CodeGen::CodeGenModule &CGM) const override {
++    if (GV->isDeclaration())
++      return;
++    const auto *FD = dyn_cast_or_null<FunctionDecl>(D);
++    if (!FD)
++      return;
++    auto *Fn = cast<llvm::Function>(GV);
++    if (const auto *Attr = FD->getAttr<RH850InterruptAttr>()) {
++      StringRef Kind = "ei";
++      if (Attr->getInterrupt() == RH850InterruptAttr::FE)
++        Kind = "fe";
++      else if (Attr->getInterrupt() == RH850InterruptAttr::EIBank)
++        Kind = "ei-bank";
++      Fn->addFnAttr("interrupt", Kind);
++    }
++  }
 +};
 +
 +} // namespace
@@ -642,10 +704,10 @@ index 000000000..66ec11943
 +}
 diff --git a/clang/lib/CodeGen/Targets/TriCore.cpp b/clang/lib/CodeGen/Targets/TriCore.cpp
 new file mode 100644
-index 000000000..f9ff16f63
+index 000000000..8f491f70e
 --- /dev/null
 +++ b/clang/lib/CodeGen/Targets/TriCore.cpp
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,108 @@
 +//===- TriCore.cpp ---------------------------------------------------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -664,6 +726,11 @@ index 000000000..f9ff16f63
 +
 +class TriCoreABIInfo : public DefaultABIInfo {
 +  ABIArgInfo coerceSmallAggregate(QualType Ty) const {
++    if (const Type *Single = isSingleElementStruct(Ty, getContext())) {
++      if (Single->isPointerType())
++        return ABIArgInfo::getDirect(
++            llvm::PointerType::getUnqual(getVMContext()));
++    }
 +    uint64_t SizeBits = getContext().getTypeSize(Ty);
 +    llvm::Type *I32Ty = llvm::Type::getInt32Ty(getVMContext());
 +    if (SizeBits == 0)
@@ -723,6 +790,24 @@ index 000000000..f9ff16f63
 +public:
 +  TriCoreTargetCodeGenInfo(CodeGenTypes &CGT)
 +      : TargetCodeGenInfo(std::make_unique<TriCoreABIInfo>(CGT)) {}
++
++  void setTargetAttributes(const Decl *D, llvm::GlobalValue *GV,
++                           CodeGen::CodeGenModule &CGM) const override {
++    if (GV->isDeclaration())
++      return;
++    const auto *FD = dyn_cast_or_null<FunctionDecl>(D);
++    if (!FD)
++      return;
++    auto *Fn = cast<llvm::Function>(GV);
++    if (const auto *Attr = FD->getAttr<TriCoreInterruptAttr>()) {
++      StringRef Kind = "isr";
++      if (Attr->getInterrupt() == TriCoreInterruptAttr::Trap)
++        Kind = "trap";
++      else if (Attr->getInterrupt() == TriCoreInterruptAttr::HV)
++        Kind = "hv";
++      Fn->addFnAttr("interrupt", Kind);
++    }
++  }
 +};
 +
 +} // namespace
@@ -848,6 +933,72 @@ index 10a1a412e..8434ea902 100644
    case llvm::Triple::m68k:
      return m68k::getM68kTargetCPU(Args);
  
+diff --git a/clang/lib/Sema/SemaDeclAttr.cpp b/clang/lib/Sema/SemaDeclAttr.cpp
+index 3f0ea5c8f..8988d1694 100644
+--- a/clang/lib/Sema/SemaDeclAttr.cpp
++++ b/clang/lib/Sema/SemaDeclAttr.cpp
+@@ -6263,6 +6263,48 @@ BTFDeclTagAttr *Sema::mergeBTFDeclTagAttr(Decl *D, const BTFDeclTagAttr &AL) {
+   return ::new (Context) BTFDeclTagAttr(Context, AL, AL.getBTFDeclTag());
+ }
+ 
++static void handleTriCoreInterruptAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
++  if (AL.getNumArgs() > 1) {
++    S.Diag(AL.getLoc(), diag::err_attribute_too_many_arguments) << AL << 1;
++    return;
++  }
++  StringRef Str;
++  SourceLocation ArgLoc;
++  if (AL.getNumArgs() == 0)
++    Str = "";
++  else if (!S.checkStringLiteralArgumentAttr(AL, 0, Str, &ArgLoc))
++    return;
++  TriCoreInterruptAttr::InterruptType Kind;
++  if (!TriCoreInterruptAttr::ConvertStrToInterruptType(Str, Kind)) {
++    S.Diag(AL.getLoc(), diag::warn_attribute_type_not_supported)
++        << AL << Str << ArgLoc;
++    return;
++  }
++  D->addAttr(::new (S.Context)
++                 TriCoreInterruptAttr(S.Context, AL, Kind));
++}
++
++static void handleRH850InterruptAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
++  if (AL.getNumArgs() > 1) {
++    S.Diag(AL.getLoc(), diag::err_attribute_too_many_arguments) << AL << 1;
++    return;
++  }
++  StringRef Str;
++  SourceLocation ArgLoc;
++  if (AL.getNumArgs() == 0)
++    Str = "";
++  else if (!S.checkStringLiteralArgumentAttr(AL, 0, Str, &ArgLoc))
++    return;
++  RH850InterruptAttr::InterruptType Kind;
++  if (!RH850InterruptAttr::ConvertStrToInterruptType(Str, Kind)) {
++    S.Diag(AL.getLoc(), diag::warn_attribute_type_not_supported)
++        << AL << Str << ArgLoc;
++    return;
++  }
++  D->addAttr(::new (S.Context)
++                 RH850InterruptAttr(S.Context, AL, Kind));
++}
++
+ static void handleInterruptAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
+   // Dispatch the interrupt attribute based on the current target.
+   switch (S.Context.getTargetInfo().getTriple().getArch()) {
+@@ -6287,6 +6329,12 @@ static void handleInterruptAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
+   case llvm::Triple::riscv64:
+     S.RISCV().handleInterruptAttr(D, AL);
+     break;
++  case llvm::Triple::tricore:
++    handleTriCoreInterruptAttr(S, D, AL);
++    break;
++  case llvm::Triple::rh850:
++    handleRH850InterruptAttr(S, D, AL);
++    break;
+   default:
+     S.ARM().handleInterruptAttr(D, AL);
+     break;
 diff --git a/lld/ELF/Arch/RH850.cpp b/lld/ELF/Arch/RH850.cpp
 new file mode 100644
 index 000000000..c6e028298

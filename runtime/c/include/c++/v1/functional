@@ -1,0 +1,149 @@
+#ifndef _RUSTAUTO_CXX_FUNCTIONAL
+#define _RUSTAUTO_CXX_FUNCTIONAL
+
+#include <cstddef>
+#include <cstdlib>
+#include <new>
+#include <type_traits>
+#include <utility>
+
+namespace std {
+
+template <typename T = void>
+struct less {
+  constexpr bool operator()(const T &a, const T &b) const { return a < b; }
+};
+
+template <typename T = void>
+struct greater {
+  constexpr bool operator()(const T &a, const T &b) const { return a > b; }
+};
+
+template <typename T = void>
+struct plus {
+  constexpr T operator()(const T &a, const T &b) const { return a + b; }
+};
+
+template <typename T>
+class reference_wrapper {
+  T *ptr_;
+
+public:
+  using type = T;
+  reference_wrapper(T &ref) noexcept : ptr_(&ref) {}
+  operator T &() const noexcept { return *ptr_; }
+  T &get() const noexcept { return *ptr_; }
+};
+
+template <typename T>
+reference_wrapper<T> ref(T &t) noexcept { return reference_wrapper<T>(t); }
+
+template <typename T>
+reference_wrapper<const T> cref(const T &t) noexcept { return reference_wrapper<const T>(t); }
+
+template <typename Sig>
+class function;
+
+template <typename R, typename... Args>
+class function<R(Args...)> {
+  static constexpr size_t kInlineSize = 24u;
+
+  struct VTable {
+    R (*call)(void *, Args...);
+    void (*destroy)(void *);
+    void (*clone)(const void *, void *);
+  };
+
+  alignas(8) unsigned char buf_[kInlineSize];
+  void *obj_ = nullptr;
+  const VTable *vt_ = nullptr;
+  bool on_heap_ = false;
+
+  void reset() noexcept {
+    if (vt_) {
+      vt_->destroy(obj_);
+      if (on_heap_)
+        operator delete(obj_);
+    }
+    obj_ = nullptr;
+    vt_ = nullptr;
+    on_heap_ = false;
+  }
+
+public:
+  function() noexcept = default;
+  function(nullptr_t) noexcept {}
+
+  template <typename F, typename = enable_if_t<!is_same_v<remove_cvref_t<F>, function>>>
+  function(F &&fn) {
+    using Fn = remove_cvref_t<F>;
+    static const VTable vt = {
+        [](void *p, Args... args) -> R {
+          return (*static_cast<Fn *>(p))(forward<Args>(args)...);
+        },
+        [](void *p) { static_cast<Fn *>(p)->~Fn(); },
+        [](const void *src, void *dst) { new (dst) Fn(*static_cast<const Fn *>(src)); },
+    };
+    if constexpr (sizeof(Fn) <= kInlineSize && alignof(Fn) <= 8u) {
+      obj_ = buf_;
+      on_heap_ = false;
+    } else {
+      obj_ = operator new(sizeof(Fn));
+      on_heap_ = true;
+    }
+    new (obj_) Fn(forward<F>(fn));
+    vt_ = &vt;
+  }
+
+  function(const function &other) {
+    if (!other.vt_)
+      return;
+    obj_ = other.on_heap_ ? operator new(kInlineSize) : buf_;
+    on_heap_ = other.on_heap_;
+    other.vt_->clone(other.obj_, obj_);
+    vt_ = other.vt_;
+  }
+
+  function(function &&other) noexcept { *this = move(other); }
+
+  ~function() { reset(); }
+
+  function &operator=(nullptr_t) noexcept {
+    reset();
+    return *this;
+  }
+
+  function &operator=(function &&other) noexcept {
+    if (this != &other) {
+      reset();
+      if (other.vt_) {
+        if (other.on_heap_) {
+          obj_ = other.obj_;
+          on_heap_ = true;
+        } else {
+          other.vt_->clone(other.obj_, buf_);
+          obj_ = buf_;
+          on_heap_ = false;
+          other.vt_->destroy(other.obj_);
+        }
+        vt_ = other.vt_;
+        other.obj_ = nullptr;
+        other.vt_ = nullptr;
+        other.on_heap_ = false;
+      }
+    }
+    return *this;
+  }
+
+  explicit operator bool() const noexcept { return vt_ != nullptr; }
+
+  R operator()(Args... args) const {
+    if (!vt_)
+      abort();
+    return vt_->call(obj_, forward<Args>(args)...);
+  }
+};
+
+} // namespace std
+
+#endif

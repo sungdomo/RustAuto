@@ -65,6 +65,12 @@ public:
                       const SmallVectorImpl<ISD::OutputArg> &Outs,
                       LLVMContext &Context, const Type *RetTy) const override;
 
+  Register getExceptionPointerRegister(
+      const Constant *PersonalityFn) const override;
+
+  Register getExceptionSelectorRegister(
+      const Constant *PersonalityFn) const override;
+
 private:
   SDValue LowerBR_CC(SDValue Op, SelectionDAG &DAG) const;
   SDValue LowerSETCC(SDValue Op, SelectionDAG &DAG) const;

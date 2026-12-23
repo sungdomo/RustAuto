@@ -13,6 +13,11 @@ extern "C" {
 #define M_PI 3.14159265358979323846
 #define M_E  2.71828182845904523536
 
+#define isnan(x)    __builtin_isnan(x)
+#define isinf(x)    __builtin_isinf(x)
+#define isfinite(x) __builtin_isfinite(x)
+#define signbit(x)  __builtin_signbit(x)
+
 double fabs(double x);
 float fabsf(float x);
 double copysign(double x, double y);
@@ -31,12 +36,30 @@ double fmax(double x, double y);
 float fmaxf(float x, float y);
 double fma(double x, double y, double z);
 float fmaf(float x, float y, float z);
+double fmod(double x, double y);
+float fmodf(float x, float y);
+double ldexp(double x, int exp);
+float ldexpf(float x, int exp);
+double frexp(double x, int *exp);
+float frexpf(float x, int *exp);
 double sqrt(double x);
 float sqrtf(float x);
+double exp(double x);
+float expf(float x);
+double log(double x);
+float logf(float x);
+double pow(double x, double y);
+float powf(float x, float y);
 double sin(double x);
 float sinf(float x);
 double cos(double x);
 float cosf(float x);
+double tan(double x);
+float tanf(float x);
+double atan(double x);
+float atanf(float x);
+double atan2(double y, double x);
+float atan2f(float y, float x);
 
 #ifdef __cplusplus
 }

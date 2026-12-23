@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -35,6 +36,79 @@ static int fmt_uint(char *tmp, unsigned long long val, unsigned base, int upper)
   return n;
 }
 
+static void fmt_float(OutBuf *o, double val, int width, int prec, int left,
+                      int zero, int plus, int space, int upper) {
+  if (prec < 0)
+    prec = 6;
+  if (prec > 12)
+    prec = 12;
+
+  int neg = signbit(val) != 0;
+  char sign = 0;
+  if (neg)
+    sign = '-';
+  else if (plus)
+    sign = '+';
+  else if (space)
+    sign = ' ';
+
+  double aval = fabs(val);
+  if (isnan(aval) || isinf(aval)) {
+    const char *s = isnan(aval) ? (upper ? "NAN" : "nan") : (upper ? "INF" : "inf");
+    int slen = 3 + (sign ? 1 : 0);
+    int pad = width - slen;
+    if (!left)
+      out_pad(o, ' ', pad);
+    if (sign)
+      out_ch(o, sign);
+    for (int i = 0; i < 3; ++i)
+      out_ch(o, s[i]);
+    if (left)
+      out_pad(o, ' ', pad);
+    return;
+  }
+
+  unsigned long long ipart = (unsigned long long)aval;
+  double frac = aval - (double)ipart;
+  double scale = 1.0;
+  for (int i = 0; i < prec; ++i)
+    scale *= 10.0;
+  unsigned long long fpart = (unsigned long long)(frac * scale + 0.5);
+  unsigned long long fmax = (unsigned long long)scale;
+  if (fpart >= fmax && prec > 0) {
+    fpart -= fmax;
+    ++ipart;
+  } else if (prec == 0 && frac >= 0.5) {
+    ++ipart;
+  }
+
+  char ibuf[32];
+  int ilen = fmt_uint(ibuf, ipart, 10u, 0);
+  char fbuf[16];
+  for (int i = prec - 1; i >= 0; --i) {
+    fbuf[i] = (char)('0' + (int)(fpart % 10ULL));
+    fpart /= 10ULL;
+  }
+
+  int total = (sign ? 1 : 0) + ilen + (prec > 0 ? 1 + prec : 0);
+  int pad = width - total;
+  if (!left && !zero)
+    out_pad(o, ' ', pad);
+  if (sign)
+    out_ch(o, sign);
+  if (!left && zero)
+    out_pad(o, '0', pad);
+  for (int i = ilen - 1; i >= 0; --i)
+    out_ch(o, ibuf[i]);
+  if (prec > 0) {
+    out_ch(o, '.');
+    for (int i = 0; i < prec; ++i)
+      out_ch(o, fbuf[i]);
+  }
+  if (left)
+    out_pad(o, ' ', pad);
+}
+
 int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
   OutBuf o = {buf, size, 0u};
   for (const char *p = fmt; *p != '\0'; ++p) {
@@ -52,20 +126,38 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
 
     int left = 0;
     int zero = 0;
-    while (*p == '-' || *p == '0') {
+    int plus = 0;
+    int space = 0;
+    while (*p == '-' || *p == '0' || *p == '+' || *p == ' ') {
       if (*p == '-')
         left = 1;
       if (*p == '0')
         zero = 1;
+      if (*p == '+')
+        plus = 1;
+      if (*p == ' ')
+        space = 1;
       ++p;
     }
     if (left)
       zero = 0;
+    if (plus)
+      space = 0;
 
     int width = 0;
     while (*p >= '0' && *p <= '9') {
       width = width * 10 + (*p - '0');
       ++p;
+    }
+
+    int prec = -1;
+    if (*p == '.') {
+      ++p;
+      prec = 0;
+      while (*p >= '0' && *p <= '9') {
+        prec = prec * 10 + (*p - '0');
+        ++p;
+      }
     }
 
     int len_mod = 0; /* 0=int, 1=long, 2=long long, 3=size_t */
@@ -107,6 +199,8 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
       if (!s)
         s = "(null)";
       int slen = (int)strlen(s);
+      if (prec >= 0 && prec < slen)
+        slen = prec;
       int pad = width - slen;
       if (!left)
         out_pad(&o, ' ', pad);
@@ -114,6 +208,11 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
         out_ch(&o, s[i]);
       if (left)
         out_pad(&o, ' ', pad);
+      continue;
+    }
+    if (spec == 'f' || spec == 'F') {
+      double dv = va_arg(ap, double);
+      fmt_float(&o, dv, width, prec, left, zero, plus, space, spec == 'F');
       continue;
     }
 
@@ -134,6 +233,10 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
         sign = '-';
         uval = (unsigned long long)(-(sval + 1)) + 1ULL;
       } else {
+        if (plus)
+          sign = '+';
+        else if (space)
+          sign = ' ';
         uval = (unsigned long long)sval;
       }
       base = 10u;
@@ -162,7 +265,14 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
     }
 
     n = fmt_uint(tmp, uval, base, upper);
-    int total = (sign ? 1 : 0) + prefix_len + n;
+    int zprec = (prec > n) ? (prec - n) : 0;
+    if (prec == 0 && uval == 0) {
+      n = 0;
+      zprec = 0;
+    }
+    if (prec >= 0)
+      zero = 0;
+    int total = (sign ? 1 : 0) + prefix_len + zprec + n;
     int pad = width - total;
     if (!left && !zero)
       out_pad(&o, ' ', pad);
@@ -172,6 +282,7 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
       out_ch(&o, prefix[i]);
     if (!left && zero)
       out_pad(&o, '0', pad);
+    out_pad(&o, '0', zprec);
     for (int i = n - 1; i >= 0; --i)
       out_ch(&o, tmp[i]);
     if (left)

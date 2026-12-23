@@ -1,0 +1,53 @@
+#ifndef _RUSTAUTO_CXX_TYPEINFO
+#define _RUSTAUTO_CXX_TYPEINFO
+
+#include <cstddef>
+
+namespace std {
+
+class type_info {
+public:
+  virtual ~type_info();
+
+  const char *name() const noexcept { return __name; }
+
+  bool before(const type_info &rhs) const noexcept {
+    return __name < rhs.__name;
+  }
+
+  bool operator==(const type_info &rhs) const noexcept {
+    if (this == &rhs || __name == rhs.__name)
+      return true;
+    if (!__name || !rhs.__name)
+      return false;
+    const char *a = __name;
+    const char *b = rhs.__name;
+    while (*a && *a == *b) {
+      ++a;
+      ++b;
+    }
+    return *a == *b;
+  }
+
+  bool operator!=(const type_info &rhs) const noexcept {
+    return !(*this == rhs);
+  }
+
+  type_info(const type_info &) = delete;
+  type_info &operator=(const type_info &) = delete;
+
+protected:
+  explicit type_info(const char *n) noexcept : __name(n) {}
+  const char *__name;
+};
+
+class bad_cast {
+public:
+  bad_cast() noexcept = default;
+  virtual ~bad_cast() noexcept;
+  virtual const char *what() const noexcept;
+};
+
+} // namespace std
+
+#endif

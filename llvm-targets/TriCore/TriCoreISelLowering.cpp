@@ -1163,3 +1163,13 @@ SDValue TriCoreTargetLowering::LowerReturn(
 
   return DAG.getNode(TriCoreISD::RET_GLUE, dl, MVT::Other, RetOps);
 }
+
+Register TriCoreTargetLowering::getExceptionPointerRegister(
+    const Constant *PersonalityFn) const {
+  return TriCore::D4;
+}
+
+Register TriCoreTargetLowering::getExceptionSelectorRegister(
+    const Constant *PersonalityFn) const {
+  return TriCore::D5;
+}

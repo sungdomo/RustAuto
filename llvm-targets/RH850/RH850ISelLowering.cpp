@@ -1018,3 +1018,13 @@ MachineBasicBlock *RH850TargetLowering::EmitInstrWithCustomInserter(
 
   llvm_unreachable("Unexpected instruction in EmitInstrWithCustomInserter");
 }
+
+Register RH850TargetLowering::getExceptionPointerRegister(
+    const Constant *PersonalityFn) const {
+  return RH850::R6;
+}
+
+Register RH850TargetLowering::getExceptionSelectorRegister(
+    const Constant *PersonalityFn) const {
+  return RH850::R7;
+}

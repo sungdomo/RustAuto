@@ -743,28 +743,38 @@ test-standalone-c: install-toolchain
 	@mkdir -p build/clang-standalone
 	cc -O2 -Wall -Werror tests/clang/standalone/standalone_c_app.c -lm -o build/clang-standalone/host_c
 	c++ -std=c++17 -O2 -Wall -Werror tests/clang/standalone/standalone_cpp_app.cpp -lm -o build/clang-standalone/host_cpp
+	c++ -std=c++17 -O2 -Wall -Werror tests/clang/standalone/standalone_cpp_full_app.cpp -lm -o build/clang-standalone/host_cpp_full
 	build/toolchain/bin/clang --target=tricore-unknown-none-eabi -O2 -g -Wall -Werror tests/clang/standalone/standalone_c_app.c -lm -o build/clang-standalone/c_tc37.elf
 	build/toolchain/bin/clang --target=rh850-unknown-none-eabi -O2 -g -Wall -Werror tests/clang/standalone/standalone_c_app.c -lm -o build/clang-standalone/c_rh850.elf
 	build/toolchain/bin/clang++ --target=tricore-unknown-none-eabi -std=c++17 -fno-exceptions -fno-rtti -O2 -g -Wall -Werror tests/clang/standalone/standalone_cpp_app.cpp -o build/clang-standalone/cpp_tc37.elf
 	build/toolchain/bin/clang++ --target=rh850-unknown-none-eabi -std=c++17 -fno-exceptions -fno-rtti -O2 -g -Wall -Werror tests/clang/standalone/standalone_cpp_app.cpp -o build/clang-standalone/cpp_rh850.elf
+	build/toolchain/bin/clang++ --target=tricore-unknown-none-eabi -std=c++17 -O2 -g -Wall -Werror tests/clang/standalone/standalone_cpp_full_app.cpp -o build/clang-standalone/cpp_full_tc37.elf
+	build/toolchain/bin/clang++ --target=rh850-unknown-none-eabi -std=c++17 -O2 -g -Wall -Werror tests/clang/standalone/standalone_cpp_full_app.cpp -o build/clang-standalone/cpp_full_rh850.elf
 	readelf -h build/clang-standalone/c_tc37.elf | grep -q "0x100000"
 	readelf -h build/clang-standalone/c_rh850.elf | grep -q "0x301501"
 	readelf -h build/clang-standalone/cpp_tc37.elf | grep -q "0x100000"
 	readelf -h build/clang-standalone/cpp_rh850.elf | grep -q "0x301501"
+	readelf -h build/clang-standalone/cpp_full_tc37.elf | grep -q "0x100000"
+	readelf -h build/clang-standalone/cpp_full_rh850.elf | grep -q "0x301501"
 	$(LLVM_DWARFDUMP) --verify build/clang-standalone/c_tc37.elf
 	$(LLVM_DWARFDUMP) --verify build/clang-standalone/c_rh850.elf
 	$(LLVM_DWARFDUMP) --verify build/clang-standalone/cpp_tc37.elf
 	$(LLVM_DWARFDUMP) --verify build/clang-standalone/cpp_rh850.elf
+	$(LLVM_DWARFDUMP) --verify build/clang-standalone/cpp_full_tc37.elf
+	$(LLVM_DWARFDUMP) --verify build/clang-standalone/cpp_full_rh850.elf
 	@set -e; \
-	set +e; build/clang-standalone/host_c; exp_c=$$?; build/clang-standalone/host_cpp; exp_cpp=$$?; set -e; \
+	set +e; build/clang-standalone/host_c; exp_c=$$?; build/clang-standalone/host_cpp; exp_cpp=$$?; build/clang-standalone/host_cpp_full; exp_full=$$?; set -e; \
 	python3 -c 'import sys, importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); \
-	ec, ecpp = int(sys.argv[1]), int(sys.argv[2]); \
+	ec, ecpp, efull = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]); \
 	pc1=m.find_symbol("build/clang-standalone/c_tc37.elf","_halt"); gc=m.run_qemu_tricore("build/clang-standalone/c_tc37.elf",pc1); \
 	assert gc==ec, f"Standalone C mismatch: tc37x d2={gc} != host={ec}"; \
 	pc2=m.find_symbol("build/clang-standalone/cpp_tc37.elf","_halt"); gcpp=m.run_qemu_tricore("build/clang-standalone/cpp_tc37.elf",pc2); \
 	assert gcpp==ecpp, f"Standalone C++17 mismatch: tc37x d2={gcpp} != host={ecpp}"; \
+	pc3=m.find_symbol("build/clang-standalone/cpp_full_tc37.elf","_halt"); gfull=m.run_qemu_tricore("build/clang-standalone/cpp_full_tc37.elf",pc3); \
+	assert gfull==efull, f"Standalone full C++17 mismatch: tc37x d2={gfull} != host={efull}"; \
 	print(f"Standalone turnkey C11 QEMU tc37x PASS: d2={gc} == host={ec}"); \
-	print(f"Standalone turnkey C++17 QEMU tc37x PASS: d2={gcpp} == host={ecpp}")' "$$exp_c" "$$exp_cpp"
+	print(f"Standalone turnkey C++17 QEMU tc37x PASS: d2={gcpp} == host={ecpp}"); \
+	print(f"Standalone turnkey full C++17 (RTTI+EH+setjmp+STL+math) QEMU tc37x PASS: d2={gfull} == host={efull}")' "$$exp_c" "$$exp_cpp" "$$exp_full"
 	@echo "Standalone turnkey C11 & C++17 compiler tests passed for TriCore and RH850."
 
 test-installed-c-ffi: install-toolchain

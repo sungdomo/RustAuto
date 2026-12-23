@@ -1,0 +1,49 @@
+#ifndef _RUSTAUTO_CXX_NUMERIC
+#define _RUSTAUTO_CXX_NUMERIC
+
+#include <utility>
+
+namespace std {
+
+template <typename InputIt, typename T>
+constexpr T accumulate(InputIt first, InputIt last, T init) {
+  for (; first != last; ++first)
+    init = move(init) + *first;
+  return init;
+}
+
+template <typename InputIt, typename T, typename BinaryOp>
+constexpr T accumulate(InputIt first, InputIt last, T init, BinaryOp op) {
+  for (; first != last; ++first)
+    init = op(move(init), *first);
+  return init;
+}
+
+template <typename ForwardIt, typename T>
+constexpr void iota(ForwardIt first, ForwardIt last, T value) {
+  for (; first != last; ++first, ++value)
+    *first = value;
+}
+
+template <typename M, typename N>
+constexpr auto gcd(M a, N b) {
+  if (a < 0)
+    a = -a;
+  if (b < 0)
+    b = -b;
+  while (b != 0) {
+    auto t = a % b;
+    a = b;
+    b = t;
+  }
+  return a;
+}
+
+template <typename M, typename N>
+constexpr auto lcm(M a, N b) {
+  return (a == 0 || b == 0) ? 0 : ((a / gcd(a, b)) * b);
+}
+
+} // namespace std
+
+#endif
