@@ -51,7 +51,6 @@ pub fn run_tricore_elf_smoke_at(
     timeout_ms: u64,
 ) -> Result<QemuTraceResult, String> {
     validate_for_arch(elf_bytes, Architecture::TriCore)?;
-    let stop_hex = stop_pc.map(|addr| format!("{addr:08x}"));
 
     let pid = std::process::id();
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -73,7 +72,7 @@ pub fn run_tricore_elf_smoke_at(
         .arg("-serial")
         .arg("none")
         .arg("-d")
-        .arg("in_asm,cpu")
+        .arg("cpu")
         .arg("-D")
         .arg(&log_path)
         .arg("-kernel")
@@ -98,12 +97,12 @@ pub fn run_tricore_elf_smoke_at(
             return Err(format!("qemu-system-tricore exited unexpectedly with {status}"));
         }
         let log_len = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
-        if log_len >= 2 * 1024 * 1024 {
+        if log_len >= 32 * 1024 * 1024 {
             break;
         }
         if let Ok(contents) = fs::read_to_string(&log_path) {
-            if let Some(ref hex) = stop_hex {
-                if contents.contains(hex.as_str()) && parse_d2_from_log(&contents).is_some() {
+            if let Some(pc) = stop_pc {
+                if parse_d2_at_pc(&contents, pc).is_some() {
                     raw_log = contents;
                     break;
                 }
@@ -116,15 +115,24 @@ pub fn run_tricore_elf_smoke_at(
     let _ = child.kill();
     let _ = child.wait();
 
-    if raw_log.is_empty() {
-        raw_log = fs::read_to_string(&log_path).unwrap_or_default();
+    let needs_reread = raw_log.is_empty()
+        || stop_pc.is_some_and(|pc| parse_d2_at_pc(&raw_log, pc).is_none());
+    if needs_reread {
+        if let Ok(contents) = fs::read_to_string(&log_path) {
+            if !contents.is_empty() {
+                raw_log = contents;
+            }
+        }
     }
 
     let _ = fs::remove_file(&elf_path);
     let _ = fs::remove_file(&log_path);
 
-    let pc_visited_entry = raw_log.contains("80000000");
-    let d2_value = parse_d2_from_log(&raw_log);
+    let pc_visited_entry = raw_log.contains("PC: 80000000");
+    let d2_value = match stop_pc {
+        Some(pc) => parse_d2_at_pc(&raw_log, pc),
+        None => parse_d2_from_log(&raw_log),
+    };
 
     Ok(QemuTraceResult {
         raw_log,
@@ -162,11 +170,64 @@ fn parse_d2_from_log(log: &str) -> Option<u32> {
     found
 }
 
+fn parse_d2_at_pc(log: &str, target_pc: u32) -> Option<u32> {
+    let pc_prefix = format!("PC: {target_pc:08x}");
+    let mut in_target = false;
+    let mut found = None;
+    for line in log.split_inclusive('\n') {
+        if !line.ends_with('\n') {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with("PC:") {
+            in_target = trimmed.starts_with(&pc_prefix)
+                && trimmed
+                    .as_bytes()
+                    .get(pc_prefix.len())
+                    .is_none_or(|b| b.is_ascii_whitespace());
+            continue;
+        }
+        if in_target {
+            if let Some(rest) = trimmed.strip_prefix("GPR D00:") {
+                let cols: Vec<&str> = rest.split_whitespace().collect();
+                if cols.len() >= 4 && cols.iter().all(|c| c.len() == 8) {
+                    if let Ok(val) = u32::from_str_radix(cols[2], 16) {
+                        found = Some(val);
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rustauto_elf::{extract_text_section_from_rel_elf32, find_symbol_value_elf32};
     use std::path::PathBuf;
+
+    #[test]
+    fn parse_d2_at_pc_ignores_a11_return_address_mid_execution() {
+        let mid_exec = "PC: 8000036e PSW: 08000b82 ICR: 00000000
+GPR A08: 00000000 00000000 d0006f40 80000c6e
+GPR D00: d0006ff4 000000b6 00a0903e fffffff0
+";
+        assert_eq!(parse_d2_at_pc(mid_exec, 0x8000_0c6e), None);
+
+        let halted = "PC: 8000036e PSW: 08000b82 ICR: 00000000
+GPR A08: 00000000 00000000 d0006f40 80000c6e
+GPR D00: d0006ff4 000000b6 00a0903e fffffff0
+PC: 80000c6e PSW: 08000b82 ICR: 00000000
+GPR D00: d0006ff4 00000000 0000c7d9 00000000
+";
+        assert_eq!(parse_d2_at_pc(halted, 0x8000_0c6e), Some(51161));
+
+        // Partial (unterminated) GPR D00 line must be ignored while QEMU is flushing.
+        let partial = "PC: 80000c6e PSW: 08000b82 ICR: 00000000
+GPR D00: d0006ff4 00000000 0000c7d9";
+        assert_eq!(parse_d2_at_pc(partial, 0x8000_0c6e), None);
+    }
 
     #[test]
     fn test_qemu_tricore_tc37x_smoke() {
@@ -257,7 +318,7 @@ mod tests {
             TRICORE_TESTBOARD_ENTRY,
             &text,
         );
-        let res = run_tricore_elf_smoke(&exec_elf, "tc37x", 1500)
+        let res = run_tricore_elf_smoke_at(&exec_elf, "tc37x", Some(TRICORE_TESTBOARD_ENTRY + text.len() as u32 - 2), 1500)
             .expect("QEMU execution of llc-compiled TriCore machine code failed");
         assert!(
             res.pc_visited_entry,
@@ -340,7 +401,7 @@ mod tests {
             TRICORE_TESTBOARD_ENTRY,
             &text,
         );
-        let res = run_tricore_elf_smoke(&exec_elf, "tc37x", 1500)
+        let res = run_tricore_elf_smoke_at(&exec_elf, "tc37x", Some(TRICORE_TESTBOARD_ENTRY + text.len() as u32 - 2), 1500)
             .expect("QEMU execution of llc-compiled TriCore loop failed");
         assert!(
             res.pc_visited_entry,
@@ -416,7 +477,7 @@ mod tests {
             TRICORE_TESTBOARD_ENTRY,
             &text,
         );
-        let res = run_tricore_elf_smoke(&exec_elf, "tc37x", 1500)
+        let res = run_tricore_elf_smoke_at(&exec_elf, "tc37x", Some(TRICORE_TESTBOARD_ENTRY + text.len() as u32 - 2), 1500)
             .expect("QEMU execution of stage1 rustc TriCore code failed");
         assert!(
             res.pc_visited_entry,
@@ -522,7 +583,7 @@ mod tests {
             .expect("failed to inspect ELF symtab")
             .expect("missing _halt symbol in tricore_exec_smoke.elf");
 
-        let res = run_tricore_elf_smoke_at(&elf_bytes, "tc37x", Some(halt_pc), 600)
+        let res = run_tricore_elf_smoke_at(&elf_bytes, "tc37x", Some(halt_pc), 2000)
             .expect("QEMU execution of LLD-linked TriCore ELF failed");
         assert!(
             res.pc_visited_entry,
@@ -561,7 +622,7 @@ mod tests {
             .expect("failed to inspect ELF symtab")
             .expect("missing _halt symbol in tricore_fpu_exec.elf");
 
-        let res = run_tricore_elf_smoke_at(&elf_bytes, "tc37x", Some(halt_pc), 600)
+        let res = run_tricore_elf_smoke_at(&elf_bytes, "tc37x", Some(halt_pc), 2000)
             .expect("QEMU execution of LLD-linked TriCore FPU ELF failed");
         assert!(
             res.pc_visited_entry,
@@ -600,7 +661,7 @@ mod tests {
             .expect("failed to inspect ELF symtab")
             .expect("missing _halt symbol in tricore_exec_oz.elf");
 
-        let res = run_tricore_elf_smoke_at(&elf_bytes, "tc37x", Some(halt_pc), 600)
+        let res = run_tricore_elf_smoke_at(&elf_bytes, "tc37x", Some(halt_pc), 2000)
             .expect("QEMU execution of LLD-linked TriCore -Oz ELF failed");
         assert!(
             res.pc_visited_entry,
@@ -657,7 +718,7 @@ mod tests {
 
     #[test]
     fn test_validation_tricore_atomics_on_qemu() {
-        run_validation_tricore_elf("build/validation/val_atomics.elf", 37992, 1200);
+        run_validation_tricore_elf("build/validation/val_atomics.elf", 37992, 5000);
     }
 
     #[test]
@@ -667,7 +728,7 @@ mod tests {
             "build/validation/val_core_semantics_O2.elf",
             "build/validation/val_core_semantics_Oz.elf",
         ] {
-            run_validation_tricore_elf(elf, 3546, 1200);
+            run_validation_tricore_elf(elf, 3546, 5000);
         }
     }
 
@@ -677,18 +738,18 @@ mod tests {
             "build/validation/val_coremark_O2.elf",
             "build/validation/val_coremark_Oz.elf",
         ] {
-            run_validation_tricore_elf(elf, 51161, 1200);
+            run_validation_tricore_elf(elf, 51161, 5000);
         }
     }
 
     #[test]
     fn test_validation_tricore_isa_ext_on_qemu() {
-        run_validation_tricore_elf("build/validation/val_isa_ext.elf", 492, 1200);
+        run_validation_tricore_elf("build/validation/val_isa_ext.elf", 492, 5000);
     }
 
     #[test]
     fn test_cargo_example_tricore_on_qemu() {
-        run_validation_tricore_elf("build/validation/cargo_nostd_demo.tricore.elf", 76, 1200);
+        run_validation_tricore_elf("build/validation/cargo_nostd_demo.tricore.elf", 76, 5000);
     }
 
     #[test]
