@@ -1,0 +1,27 @@
+import os
+import lit.formats
+
+config.name = "RustAuto"
+config.test_format = lit.formats.ShTest(True)
+config.suffixes = [".ll", ".s"]
+config.test_source_root = os.path.dirname(__file__)
+
+repo_root = os.path.abspath(os.path.join(config.test_source_root, "..", ".."))
+bin_dir = os.path.join(repo_root, "build", "llvm-rustc", "bin")
+
+def tool(name):
+    p = os.path.join(bin_dir, name)
+    return p if os.path.exists(p) else name
+
+config.substitutions.append(("%repo", repo_root))
+config.substitutions.append(("%llc", tool("llc")))
+config.substitutions.append(("%llvm-mc", tool("llvm-mc")))
+config.substitutions.append(("%llvm-objdump", tool("llvm-objdump")))
+config.substitutions.append(("%lld", tool("lld")))
+import shutil
+fc = tool("FileCheck")
+if not os.path.exists(fc):
+    fc = shutil.which("FileCheck") or shutil.which("FileCheck-22") or "/usr/lib/llvm-22/bin/FileCheck"
+config.substitutions.append(("%FileCheck", fc))
+config.substitutions.append(("%not", tool("not")))
+config.substitutions.append(("%readelf", "readelf"))

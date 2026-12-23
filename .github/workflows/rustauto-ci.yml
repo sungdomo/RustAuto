@@ -145,12 +145,12 @@ jobs:
             -DLLVM_BUILD_UTILS=OFF \
             -DLLVM_TARGETS_TO_BUILD="X86" \
             -DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD="TriCore;RH850" \
-            -DLLVM_ENABLE_PROJECTS="lld" \
+            -DLLVM_ENABLE_PROJECTS="clang;lld" \
             -DLLVM_INCLUDE_TESTS=OFF \
             -DLLVM_INCLUDE_BENCHMARKS=OFF \
             -DLLVM_INCLUDE_EXAMPLES=OFF
           cmake --build build/llvm-rustc \
-            --target llvm-libraries llvm-headers llvm-config llc llvm-mc llvm-objdump lld llvm-ar llvm-nm llvm-objcopy llvm-size \
+            --target llvm-libraries llvm-headers llvm-config llc llvm-mc llvm-objdump lld clang llvm-ar llvm-nm llvm-objcopy llvm-size \
             -j"$(nproc)"
           sccache --show-stats
 
@@ -194,6 +194,7 @@ jobs:
                test-opt-levels test-opt-size test-safety \
                test-validation test-isa-ext test-rh850-isa test-tricore-isa \
                build-u2b24e-hil build-u2b24e-hil-ext build-u2b24e-hil-hv \
+               test-lit test-clang test-c-ffi test-c-diff \
                install-toolchain test-cargo-example \
                package-release all
 

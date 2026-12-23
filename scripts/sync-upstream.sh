@@ -63,7 +63,7 @@ apply_patch_strict() {
     exit 1
   fi
   if git -C "${repo_dir}" apply --check "${patch_file}" 2>/dev/null; then
-    git -C "${repo_dir}" apply "${patch_file}"
+    git -C "${repo_dir}" apply --index "${patch_file}"
     echo "Applied ${patch_label}"
   elif git -C "${repo_dir}" apply --reverse --check "${patch_file}" 2>/dev/null; then
     echo "${patch_label} already applied."

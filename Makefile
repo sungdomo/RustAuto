@@ -23,7 +23,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env check-patches update-patches verify-tblgen build-llc build-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv hil-tc4d9-dwarf test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
+.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff build-llc build-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv hil-tc4d9-dwarf test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
 
 all: check-env check-patches verify-tblgen test
 
@@ -695,6 +695,46 @@ hil-u2b24e-ext: build-u2b24e-hil-ext
 
 hil-u2b24e-hv: build-u2b24e-hil-hv
 	python3 scripts/hil-u2b24e.py --elf build/rustc/rh850_u2b24e_hil_hv.elf --mode hv --backend $(or $(RH850_HIL_BACKEND),dry-run) $(if $(RH850_WINIDEA_WS),--workspace "$(RH850_WINIDEA_WS)")
+
+CLANG_CC ?= build/llvm-rustc/bin/clang
+LLVM_LIT ?= upstream/llvm-project/llvm/utils/lit/lit.py
+
+test-lit:
+	python3 $(LLVM_LIT) -v tests/lit
+
+test-clang:
+	@mkdir -p build/clang
+	$(CLANG_CC) --target=tricore-unknown-none-eabi -mcpu=tc37x -ffreestanding -O2 -Wall -Werror -c tests/clang/c_abi_core.c -o build/clang/c_abi_tc37.o
+	$(CLANG_CC) --target=tricore-unknown-none-eabi -mcpu=tc49x -ffreestanding -O2 -Wall -Werror -c tests/clang/c_abi_core.c -o build/clang/c_abi_tc49.o
+	$(CLANG_CC) --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -ffreestanding -O2 -Wall -Werror -c tests/clang/c_abi_core.c -o build/clang/c_abi_rh850.o
+	$(CLANG_CC) --target=rh850-unknown-none-eabi -mcpu=rh850g4mh-fxu -ffreestanding -O2 -Wall -Werror -c tests/clang/c_abi_core.c -o build/clang/c_abi_fxu.o
+	readelf -h build/clang/c_abi_tc37.o | grep -q "0x100000"
+	readelf -h build/clang/c_abi_tc49.o | grep -q "0x80000"
+	readelf -h build/clang/c_abi_rh850.o | grep -q "0x301501"
+	readelf -h build/clang/c_abi_fxu.o | grep -q "0x301505"
+	$(CLANG_CC) --target=tricore-unknown-none-eabi -mcpu=tc49x -std=c++17 -ffreestanding -fno-exceptions -fno-rtti -O2 -Wall -Werror -c tests/clang/cpp_freestanding.cpp -o build/clang/cpp_tc49.o
+	$(CLANG_CC) --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -std=c++17 -ffreestanding -fno-exceptions -fno-rtti -O2 -Wall -Werror -c tests/clang/cpp_freestanding.cpp -o build/clang/cpp_rh850.o
+	readelf -s build/clang/cpp_tc49.o | grep -q " cpp_entry$$"
+	readelf -s build/clang/cpp_rh850.o | grep -q " cpp_entry$$"
+	@echo "Clang C11 & freestanding C++17 tests passed for TriCore (tc37x/tc49x) and RH850 (g4mh/fxu)."
+
+test-c-ffi: build-sysroot
+	@mkdir -p build/clang build/bsp
+	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj bsp/tricore-tc3xx/start_qemu.s -o build/bsp/tricore_start_qemu.o
+	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj bsp/rh850-u2x/start.s -o build/bsp/rh850_start.o
+	$(CLANG_CC) --target=tricore-unknown-none-eabi -mcpu=tc37x -ffreestanding -O2 -g -c tests/clang/ffi_c_side.c -o build/clang/ffi_c_tc37.o
+	$(CLANG_CC) --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -ffreestanding -O2 -g -c tests/clang/ffi_c_side.c -o build/clang/ffi_c_rh850.o
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -O -L build/sysroot/tricore-tc162-unknown-none-eabi --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o -C link-arg=build/clang/ffi_c_tc37.o tests/clang/ffi_rust_side.rs -o build/clang/ffi_tc37.elf
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -O -L build/sysroot/rh850-g4mh-unknown-none-eabi --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/rh850-u2x/memory.x -C link-arg=build/bsp/rh850_start.o -C link-arg=build/clang/ffi_c_rh850.o tests/clang/ffi_rust_side.rs -o build/clang/ffi_rh850.elf
+	readelf -h build/clang/ffi_tc37.elf | grep -q "0x100000"
+	readelf -h build/clang/ffi_rh850.elf | grep -q "0x301501"
+	$(LLVM_DWARFDUMP) --verify build/clang/ffi_tc37.elf
+	$(LLVM_DWARFDUMP) --verify build/clang/ffi_rh850.elf
+	python3 -c 'import sys; sys.path.insert(0,"scripts"); import importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); pc=m.find_symbol("build/clang/ffi_tc37.elf","_halt"); got=m.run_qemu_tricore("build/clang/ffi_tc37.elf",pc); assert got==272, f"FFI mismatch: got {got}, expected 272"; print(f"C<->Rust FFI QEMU tc37x PASS: d2={got}")'
+	@echo "C <-> Rust FFI tests passed (TriCore QEMU + RH850 ELF/DWARF)."
+
+test-c-diff: build-sysroot
+	python3 scripts/c-differential-qemu.py
 
 clean:
 	rm -rf build target

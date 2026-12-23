@@ -1,3 +1,797 @@
+diff --git a/clang/lib/Basic/CMakeLists.txt b/clang/lib/Basic/CMakeLists.txt
+index adfc6ee32..21f4c42b2 100644
+--- a/clang/lib/Basic/CMakeLists.txt
++++ b/clang/lib/Basic/CMakeLists.txt
+@@ -112,11 +112,13 @@ add_clang_library(clangBasic
+   Targets/NVPTX.cpp
+   Targets/OSTargets.cpp
+   Targets/PPC.cpp
++  Targets/RH850.cpp
+   Targets/RISCV.cpp
+   Targets/SPIR.cpp
+   Targets/Sparc.cpp
+   Targets/SystemZ.cpp
+   Targets/TCE.cpp
++  Targets/TriCore.cpp
+   Targets/VE.cpp
+   Targets/WebAssembly.cpp
+   Targets/X86.cpp
+diff --git a/clang/lib/Basic/Targets.cpp b/clang/lib/Basic/Targets.cpp
+index 263253918..bc580d59b 100644
+--- a/clang/lib/Basic/Targets.cpp
++++ b/clang/lib/Basic/Targets.cpp
+@@ -30,11 +30,13 @@
+ #include "Targets/NVPTX.h"
+ #include "Targets/OSTargets.h"
+ #include "Targets/PPC.h"
++#include "Targets/RH850.h"
+ #include "Targets/RISCV.h"
+ #include "Targets/SPIR.h"
+ #include "Targets/Sparc.h"
+ #include "Targets/SystemZ.h"
+ #include "Targets/TCE.h"
++#include "Targets/TriCore.h"
+ #include "Targets/VE.h"
+ #include "Targets/WebAssembly.h"
+ #include "Targets/X86.h"
+@@ -277,6 +279,12 @@ std::unique_ptr<TargetInfo> AllocateTarget(const llvm::Triple &Triple,
+   case llvm::Triple::msp430:
+     return std::make_unique<MSP430TargetInfo>(Triple, Opts);
+ 
++  case llvm::Triple::rh850:
++    return std::make_unique<RH850TargetInfo>(Triple, Opts);
++
++  case llvm::Triple::tricore:
++    return std::make_unique<TriCoreTargetInfo>(Triple, Opts);
++
+   case llvm::Triple::mips:
+     switch (os) {
+     case llvm::Triple::Linux:
+diff --git a/clang/lib/Basic/Targets/RH850.cpp b/clang/lib/Basic/Targets/RH850.cpp
+new file mode 100644
+index 000000000..c4ce1f0ec
+--- /dev/null
++++ b/clang/lib/Basic/Targets/RH850.cpp
+@@ -0,0 +1,133 @@
++//===--- RH850.cpp - Implement RH850 target feature support ---------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "RH850.h"
++#include "clang/Basic/MacroBuilder.h"
++#include "llvm/ADT/StringSwitch.h"
++
++using namespace clang;
++using namespace clang::targets;
++
++const char *const RH850TargetInfo::GCCRegNames[] = {
++    "r0",   "r1",   "r2",   "r3",   "r4",   "r5",   "r6",   "r7",
++    "r8",   "r9",   "r10",  "r11",  "r12",  "r13",  "r14",  "r15",
++    "r16",  "r17",  "r18",  "r19",  "r20",  "r21",  "r22",  "r23",
++    "r24",  "r25",  "r26",  "r27",  "r28",  "r29",  "r30",  "r31",
++    "wr0",  "wr1",  "wr2",  "wr3",  "wr4",  "wr5",  "wr6",  "wr7",
++    "wr8",  "wr9",  "wr10", "wr11", "wr12", "wr13", "wr14", "wr15",
++    "wr16", "wr17", "wr18", "wr19", "wr20", "wr21", "wr22", "wr23",
++    "wr24", "wr25", "wr26", "wr27", "wr28", "wr29", "wr30", "wr31",
++};
++
++ArrayRef<const char *> RH850TargetInfo::getGCCRegNames() const {
++  return llvm::ArrayRef(GCCRegNames);
++}
++
++ArrayRef<TargetInfo::GCCRegAlias> RH850TargetInfo::getGCCRegAliases() const {
++  static const TargetInfo::GCCRegAlias Aliases[] = {
++      {{"zero"}, "r0"},
++      {{"sp"}, "r3"},
++      {{"gp"}, "r4"},
++      {{"tp"}, "r5"},
++      {{"ep"}, "r30"},
++      {{"lp"}, "r31"},
++  };
++  return llvm::ArrayRef(Aliases);
++}
++
++bool RH850TargetInfo::isValidCPUName(StringRef Name) const {
++  return llvm::StringSwitch<bool>(Name)
++      .Cases({"rh850g3m", "rh850g3kh", "rh850g4mh", "rh850g4mh-fxu"}, true)
++      .Default(false);
++}
++
++bool RH850TargetInfo::setCPU(const std::string &Name) {
++  if (!isValidCPUName(Name))
++    return false;
++  CPU = Name;
++  return true;
++}
++
++bool RH850TargetInfo::initFeatureMap(
++    llvm::StringMap<bool> &Features, DiagnosticsEngine &Diags, StringRef CPU,
++    const std::vector<std::string> &FeaturesVec) const {
++  StringRef EffCPU = CPU.empty() ? StringRef(this->CPU) : CPU;
++  if (EffCPU == "rh850g3m") {
++    Features["g3m"] = true;
++    Features["fpu"] = true;
++  } else if (EffCPU == "rh850g3kh") {
++    Features["g3kh"] = true;
++    Features["fpu"] = true;
++  } else if (EffCPU == "rh850g4mh-fxu") {
++    Features["g4mh"] = true;
++    Features["fpu"] = true;
++    Features["simd"] = true;
++    Features["hv"] = true;
++  } else {
++    Features["g4mh"] = true;
++    Features["fpu"] = true;
++    Features["hv"] = true;
++  }
++  return TargetInfo::initFeatureMap(Features, Diags, EffCPU, FeaturesVec);
++}
++
++bool RH850TargetInfo::handleTargetFeatures(std::vector<std::string> &Features,
++                                           DiagnosticsEngine &) {
++  HasG3M = false;
++  HasG3KH = false;
++  HasG4MH = false;
++  HasFPU = false;
++  HasSIMD = false;
++  HasHV = false;
++  for (const auto &F : Features) {
++    if (F == "+g3m")
++      HasG3M = true;
++    else if (F == "+g3kh")
++      HasG3KH = true;
++    else if (F == "+g4mh")
++      HasG4MH = true;
++    else if (F == "+fpu")
++      HasFPU = true;
++    else if (F == "+simd")
++      HasSIMD = true;
++    else if (F == "+hv")
++      HasHV = true;
++  }
++  return true;
++}
++
++bool RH850TargetInfo::hasFeature(StringRef Feature) const {
++  return llvm::StringSwitch<bool>(Feature)
++      .Case("rh850", true)
++      .Case("g3m", HasG3M)
++      .Case("g3kh", HasG3KH)
++      .Case("g4mh", HasG4MH)
++      .Case("fpu", HasFPU)
++      .Case("simd", HasSIMD)
++      .Case("hv", HasHV)
++      .Default(false);
++}
++
++void RH850TargetInfo::getTargetDefines(const LangOptions &,
++                                       MacroBuilder &Builder) const {
++  Builder.defineMacro("__RH850__");
++  Builder.defineMacro("__rh850__");
++  Builder.defineMacro("__v850__");
++  if (HasG4MH)
++    Builder.defineMacro("__RH850G4MH__");
++  else if (HasG3KH)
++    Builder.defineMacro("__RH850G3KH__");
++  else if (HasG3M)
++    Builder.defineMacro("__RH850G3M__");
++  if (HasFPU)
++    Builder.defineMacro("__RH850_FPU__");
++  if (HasSIMD)
++    Builder.defineMacro("__RH850_SIMD__");
++  if (HasHV)
++    Builder.defineMacro("__RH850_HV__");
++}
+diff --git a/clang/lib/Basic/Targets/RH850.h b/clang/lib/Basic/Targets/RH850.h
+new file mode 100644
+index 000000000..3a0cb776a
+--- /dev/null
++++ b/clang/lib/Basic/Targets/RH850.h
+@@ -0,0 +1,93 @@
++//===--- RH850.h - Declare RH850 target feature support ---------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_CLANG_LIB_BASIC_TARGETS_RH850_H
++#define LLVM_CLANG_LIB_BASIC_TARGETS_RH850_H
++
++#include "clang/Basic/TargetInfo.h"
++#include "clang/Basic/TargetOptions.h"
++#include "llvm/Support/Compiler.h"
++#include "llvm/TargetParser/Triple.h"
++
++namespace clang {
++namespace targets {
++
++class LLVM_LIBRARY_VISIBILITY RH850TargetInfo : public TargetInfo {
++  static const char *const GCCRegNames[];
++  std::string CPU = "rh850g4mh";
++  bool HasG3M = false;
++  bool HasG3KH = false;
++  bool HasG4MH = true;
++  bool HasFPU = true;
++  bool HasSIMD = false;
++  bool HasHV = true;
++
++public:
++  RH850TargetInfo(const llvm::Triple &Triple, const TargetOptions &)
++      : TargetInfo(Triple) {
++    TLSSupported = false;
++    IntWidth = IntAlign = 32;
++    LongWidth = LongAlign = 32;
++    LongLongWidth = 64;
++    LongLongAlign = 32;
++    FloatWidth = FloatAlign = 32;
++    DoubleWidth = LongDoubleWidth = 64;
++    DoubleAlign = LongDoubleAlign = 32;
++    PointerWidth = PointerAlign = 32;
++    SuitableAlign = 32;
++    SizeType = UnsignedInt;
++    IntMaxType = SignedLongLong;
++    IntPtrType = SignedInt;
++    PtrDiffType = SignedInt;
++    SigAtomicType = SignedInt;
++    MaxAtomicPromoteWidth = MaxAtomicInlineWidth = 32;
++    resetDataLayout();
++  }
++
++  void getTargetDefines(const LangOptions &Opts,
++                        MacroBuilder &Builder) const override;
++
++  llvm::SmallVector<Builtin::InfosShard> getTargetBuiltins() const override {
++    return {};
++  }
++
++  bool isValidCPUName(StringRef Name) const override;
++  bool setCPU(const std::string &Name) override;
++  bool initFeatureMap(llvm::StringMap<bool> &Features,
++                      DiagnosticsEngine &Diags, StringRef CPU,
++                      const std::vector<std::string> &FeaturesVec) const override;
++  bool handleTargetFeatures(std::vector<std::string> &Features,
++                            DiagnosticsEngine &Diags) override;
++  bool hasFeature(StringRef Feature) const override;
++
++  ArrayRef<const char *> getGCCRegNames() const override;
++  ArrayRef<TargetInfo::GCCRegAlias> getGCCRegAliases() const override;
++
++  bool validateAsmConstraint(const char *&Name,
++                             TargetInfo::ConstraintInfo &Info) const override {
++    switch (*Name) {
++    case 'r':
++    case 'w':
++      Info.setAllowsRegister();
++      return true;
++    default:
++      return false;
++    }
++  }
++
++  std::string_view getClobbers() const override { return ""; }
++
++  BuiltinVaListKind getBuiltinVaListKind() const override {
++    return TargetInfo::CharPtrBuiltinVaList;
++  }
++};
++
++} // namespace targets
++} // namespace clang
++
++#endif
+diff --git a/clang/lib/Basic/Targets/TriCore.cpp b/clang/lib/Basic/Targets/TriCore.cpp
+new file mode 100644
+index 000000000..8f862ba4b
+--- /dev/null
++++ b/clang/lib/Basic/Targets/TriCore.cpp
+@@ -0,0 +1,104 @@
++//===--- TriCore.cpp - Implement TriCore target feature support -----------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "TriCore.h"
++#include "clang/Basic/MacroBuilder.h"
++#include "llvm/ADT/StringSwitch.h"
++
++using namespace clang;
++using namespace clang::targets;
++
++const char *const TriCoreTargetInfo::GCCRegNames[] = {
++    "d0",  "d1",  "d2",  "d3",  "d4",  "d5",  "d6",  "d7",
++    "d8",  "d9",  "d10", "d11", "d12", "d13", "d14", "d15",
++    "a0",  "a1",  "a2",  "a3",  "a4",  "a5",  "a6",  "a7",
++    "a8",  "a9",  "a10", "a11", "a12", "a13", "a14", "a15",
++    "e0",  "e2",  "e4",  "e6",  "e8",  "e10", "e12", "e14",
++};
++
++ArrayRef<const char *> TriCoreTargetInfo::getGCCRegNames() const {
++  return llvm::ArrayRef(GCCRegNames);
++}
++
++bool TriCoreTargetInfo::isValidCPUName(StringRef Name) const {
++  return llvm::StringSwitch<bool>(Name)
++      .Cases({"tc27x", "tc37x", "tc39x", "tc49x", "tc4dx"}, true)
++      .Default(false);
++}
++
++bool TriCoreTargetInfo::setCPU(const std::string &Name) {
++  if (!isValidCPUName(Name))
++    return false;
++  CPU = Name;
++  return true;
++}
++
++bool TriCoreTargetInfo::initFeatureMap(
++    llvm::StringMap<bool> &Features, DiagnosticsEngine &Diags, StringRef CPU,
++    const std::vector<std::string> &FeaturesVec) const {
++  StringRef EffCPU = CPU.empty() ? StringRef(this->CPU) : CPU;
++  if (EffCPU == "tc49x" || EffCPU == "tc4dx") {
++    Features["tc18"] = true;
++    Features["fpu"] = true;
++    Features["dfpu"] = true;
++    Features["hv"] = true;
++  } else {
++    Features["tc162"] = true;
++    Features["fpu"] = true;
++  }
++  return TargetInfo::initFeatureMap(Features, Diags, EffCPU, FeaturesVec);
++}
++
++bool TriCoreTargetInfo::handleTargetFeatures(std::vector<std::string> &Features,
++                                             DiagnosticsEngine &) {
++  HasTC162 = false;
++  HasTC18 = false;
++  HasFPU = false;
++  HasDFPU = false;
++  HasHV = false;
++  for (const auto &F : Features) {
++    if (F == "+tc162")
++      HasTC162 = true;
++    else if (F == "+tc18")
++      HasTC18 = true;
++    else if (F == "+fpu")
++      HasFPU = true;
++    else if (F == "+dfpu")
++      HasDFPU = true;
++    else if (F == "+hv")
++      HasHV = true;
++  }
++  return true;
++}
++
++bool TriCoreTargetInfo::hasFeature(StringRef Feature) const {
++  return llvm::StringSwitch<bool>(Feature)
++      .Case("tricore", true)
++      .Case("tc162", HasTC162)
++      .Case("tc18", HasTC18)
++      .Case("fpu", HasFPU)
++      .Case("dfpu", HasDFPU)
++      .Case("hv", HasHV)
++      .Default(false);
++}
++
++void TriCoreTargetInfo::getTargetDefines(const LangOptions &,
++                                         MacroBuilder &Builder) const {
++  Builder.defineMacro("__TRICORE__");
++  Builder.defineMacro("__tricore__");
++  if (HasTC18)
++    Builder.defineMacro("__TC18__");
++  else if (HasTC162)
++    Builder.defineMacro("__TC162__");
++  if (HasFPU)
++    Builder.defineMacro("__TRICORE_FPU__");
++  if (HasDFPU)
++    Builder.defineMacro("__TRICORE_DFPU__");
++  if (HasHV)
++    Builder.defineMacro("__TRICORE_HV__");
++}
+diff --git a/clang/lib/Basic/Targets/TriCore.h b/clang/lib/Basic/Targets/TriCore.h
+new file mode 100644
+index 000000000..9566046de
+--- /dev/null
++++ b/clang/lib/Basic/Targets/TriCore.h
+@@ -0,0 +1,96 @@
++//===--- TriCore.h - Declare TriCore target feature support -----*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_CLANG_LIB_BASIC_TARGETS_TRICORE_H
++#define LLVM_CLANG_LIB_BASIC_TARGETS_TRICORE_H
++
++#include "clang/Basic/TargetInfo.h"
++#include "clang/Basic/TargetOptions.h"
++#include "llvm/Support/Compiler.h"
++#include "llvm/TargetParser/Triple.h"
++
++namespace clang {
++namespace targets {
++
++class LLVM_LIBRARY_VISIBILITY TriCoreTargetInfo : public TargetInfo {
++  static const char *const GCCRegNames[];
++  std::string CPU = "tc37x";
++  bool HasTC162 = true;
++  bool HasTC18 = false;
++  bool HasFPU = true;
++  bool HasDFPU = false;
++  bool HasHV = false;
++
++public:
++  TriCoreTargetInfo(const llvm::Triple &Triple, const TargetOptions &)
++      : TargetInfo(Triple) {
++    TLSSupported = false;
++    IntWidth = IntAlign = 32;
++    LongWidth = LongAlign = 32;
++    LongLongWidth = 64;
++    LongLongAlign = 32;
++    FloatWidth = FloatAlign = 32;
++    DoubleWidth = LongDoubleWidth = 64;
++    DoubleAlign = LongDoubleAlign = 32;
++    PointerWidth = PointerAlign = 32;
++    SuitableAlign = 64;
++    SizeType = UnsignedInt;
++    IntMaxType = SignedLongLong;
++    IntPtrType = SignedInt;
++    PtrDiffType = SignedInt;
++    SigAtomicType = SignedInt;
++    MaxAtomicPromoteWidth = MaxAtomicInlineWidth = 32;
++    resetDataLayout();
++  }
++
++  void getTargetDefines(const LangOptions &Opts,
++                        MacroBuilder &Builder) const override;
++
++  llvm::SmallVector<Builtin::InfosShard> getTargetBuiltins() const override {
++    return {};
++  }
++
++  bool isValidCPUName(StringRef Name) const override;
++  bool setCPU(const std::string &Name) override;
++  bool initFeatureMap(llvm::StringMap<bool> &Features,
++                      DiagnosticsEngine &Diags, StringRef CPU,
++                      const std::vector<std::string> &FeaturesVec) const override;
++  bool handleTargetFeatures(std::vector<std::string> &Features,
++                            DiagnosticsEngine &Diags) override;
++  bool hasFeature(StringRef Feature) const override;
++
++  ArrayRef<const char *> getGCCRegNames() const override;
++  ArrayRef<TargetInfo::GCCRegAlias> getGCCRegAliases() const override {
++    return {};
++  }
++
++  bool validateAsmConstraint(const char *&Name,
++                             TargetInfo::ConstraintInfo &Info) const override {
++    switch (*Name) {
++    case 'd':
++    case 'a':
++    case 'e':
++    case 'r':
++      Info.setAllowsRegister();
++      return true;
++    default:
++      return false;
++    }
++  }
++
++  std::string_view getClobbers() const override { return ""; }
++
++  BuiltinVaListKind getBuiltinVaListKind() const override {
++    return TargetInfo::CharPtrBuiltinVaList;
++  }
++};
++
++} // namespace targets
++} // namespace clang
++
++#endif
+diff --git a/clang/lib/CodeGen/CMakeLists.txt b/clang/lib/CodeGen/CMakeLists.txt
+index dbbc35b37..8710beae6 100644
+--- a/clang/lib/CodeGen/CMakeLists.txt
++++ b/clang/lib/CodeGen/CMakeLists.txt
+@@ -146,11 +146,13 @@ add_clang_library(clangCodeGen
+   Targets/Mips.cpp
+   Targets/NVPTX.cpp
+   Targets/PPC.cpp
++  Targets/RH850.cpp
+   Targets/RISCV.cpp
+   Targets/SPIR.cpp
+   Targets/Sparc.cpp
+   Targets/SystemZ.cpp
+   Targets/TCE.cpp
++  Targets/TriCore.cpp
+   Targets/VE.cpp
+   Targets/WebAssembly.cpp
+   Targets/X86.cpp
+diff --git a/clang/lib/CodeGen/CodeGenModule.cpp b/clang/lib/CodeGen/CodeGenModule.cpp
+index 85ed38f14..7b05fcbdb 100644
+--- a/clang/lib/CodeGen/CodeGenModule.cpp
++++ b/clang/lib/CodeGen/CodeGenModule.cpp
+@@ -223,6 +223,12 @@ createTargetCodeGenInfo(CodeGenModule &CGM) {
+   case llvm::Triple::msp430:
+     return createMSP430TargetCodeGenInfo(CGM);
+ 
++  case llvm::Triple::rh850:
++    return createRH850TargetCodeGenInfo(CGM);
++
++  case llvm::Triple::tricore:
++    return createTriCoreTargetCodeGenInfo(CGM);
++
+   case llvm::Triple::riscv32:
+   case llvm::Triple::riscv64: {
+     StringRef ABIStr = Target.getABI();
+diff --git a/clang/lib/CodeGen/TargetInfo.h b/clang/lib/CodeGen/TargetInfo.h
+index db06584d7..781db428e 100644
+--- a/clang/lib/CodeGen/TargetInfo.h
++++ b/clang/lib/CodeGen/TargetInfo.h
+@@ -551,6 +551,12 @@ createWindowsMIPSTargetCodeGenInfo(CodeGenModule &CGM, bool IsOS32);
+ std::unique_ptr<TargetCodeGenInfo>
+ createMSP430TargetCodeGenInfo(CodeGenModule &CGM);
+ 
++std::unique_ptr<TargetCodeGenInfo>
++createRH850TargetCodeGenInfo(CodeGenModule &CGM);
++
++std::unique_ptr<TargetCodeGenInfo>
++createTriCoreTargetCodeGenInfo(CodeGenModule &CGM);
++
+ std::unique_ptr<TargetCodeGenInfo>
+ createNVPTXTargetCodeGenInfo(CodeGenModule &CGM);
+ 
+diff --git a/clang/lib/CodeGen/Targets/RH850.cpp b/clang/lib/CodeGen/Targets/RH850.cpp
+new file mode 100644
+index 000000000..66ec11943
+--- /dev/null
++++ b/clang/lib/CodeGen/Targets/RH850.cpp
+@@ -0,0 +1,85 @@
++//===- RH850.cpp ---------------------------------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "ABIInfoImpl.h"
++#include "TargetInfo.h"
++
++using namespace clang;
++using namespace clang::CodeGen;
++
++namespace {
++
++class RH850ABIInfo : public DefaultABIInfo {
++  ABIArgInfo coerceSmallAggregate(QualType Ty) const {
++    uint64_t SizeBits = getContext().getTypeSize(Ty);
++    llvm::Type *I32Ty = llvm::Type::getInt32Ty(getVMContext());
++    if (SizeBits == 0)
++      return ABIArgInfo::getIgnore();
++    if (SizeBits <= 32)
++      return ABIArgInfo::getDirect(I32Ty);
++    return ABIArgInfo::getDirect(llvm::ArrayType::get(I32Ty, 2));
++  }
++
++public:
++  RH850ABIInfo(CodeGenTypes &CGT) : DefaultABIInfo(CGT) {}
++
++  ABIArgInfo classifyReturnType(QualType RetTy) const {
++    if (RetTy->isVoidType())
++      return ABIArgInfo::getIgnore();
++    if (isAggregateTypeForABI(RetTy)) {
++      if (getContext().getTypeSize(RetTy) > 64)
++        return getNaturalAlignIndirect(RetTy, getDataLayout().getAllocaAddrSpace(),
++                                       /*ByVal=*/false);
++      return coerceSmallAggregate(RetTy);
++    }
++    if (RetTy->isIntegralOrEnumerationType() &&
++        getContext().getTypeSize(RetTy) < 32)
++      return ABIArgInfo::getExtend(RetTy);
++    return DefaultABIInfo::classifyReturnType(RetTy);
++  }
++
++  ABIArgInfo classifyArgumentType(QualType Ty) const {
++    if (isAggregateTypeForABI(Ty)) {
++      if (getContext().getTypeSize(Ty) > 64)
++        return getNaturalAlignIndirect(Ty, getDataLayout().getAllocaAddrSpace(),
++                                       /*ByVal=*/false);
++      return coerceSmallAggregate(Ty);
++    }
++    if (Ty->isIntegralOrEnumerationType() && getContext().getTypeSize(Ty) < 32)
++      return ABIArgInfo::getExtend(Ty);
++    return DefaultABIInfo::classifyArgumentType(Ty);
++  }
++
++  void computeInfo(CGFunctionInfo &FI) const override {
++    if (!getCXXABI().classifyReturnType(FI))
++      FI.getReturnInfo() = classifyReturnType(FI.getReturnType());
++    for (auto &I : FI.arguments())
++      I.info = classifyArgumentType(I.type);
++  }
++
++  RValue EmitVAArg(CodeGenFunction &CGF, Address VAListAddr, QualType Ty,
++                   AggValueSlot Slot) const override {
++    return CGF.EmitLoadOfAnyValue(
++        CGF.MakeAddrLValue(
++            EmitVAArgInstr(CGF, VAListAddr, Ty, classifyArgumentType(Ty)), Ty),
++        Slot);
++  }
++};
++
++class RH850TargetCodeGenInfo : public TargetCodeGenInfo {
++public:
++  RH850TargetCodeGenInfo(CodeGenTypes &CGT)
++      : TargetCodeGenInfo(std::make_unique<RH850ABIInfo>(CGT)) {}
++};
++
++} // namespace
++
++std::unique_ptr<TargetCodeGenInfo>
++CodeGen::createRH850TargetCodeGenInfo(CodeGenModule &CGM) {
++  return std::make_unique<RH850TargetCodeGenInfo>(CGM.getTypes());
++}
+diff --git a/clang/lib/CodeGen/Targets/TriCore.cpp b/clang/lib/CodeGen/Targets/TriCore.cpp
+new file mode 100644
+index 000000000..f9ff16f63
+--- /dev/null
++++ b/clang/lib/CodeGen/Targets/TriCore.cpp
+@@ -0,0 +1,85 @@
++//===- TriCore.cpp ---------------------------------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "ABIInfoImpl.h"
++#include "TargetInfo.h"
++
++using namespace clang;
++using namespace clang::CodeGen;
++
++namespace {
++
++class TriCoreABIInfo : public DefaultABIInfo {
++  ABIArgInfo coerceSmallAggregate(QualType Ty) const {
++    uint64_t SizeBits = getContext().getTypeSize(Ty);
++    llvm::Type *I32Ty = llvm::Type::getInt32Ty(getVMContext());
++    if (SizeBits == 0)
++      return ABIArgInfo::getIgnore();
++    if (SizeBits <= 32)
++      return ABIArgInfo::getDirect(I32Ty);
++    return ABIArgInfo::getDirect(llvm::ArrayType::get(I32Ty, 2));
++  }
++
++public:
++  TriCoreABIInfo(CodeGenTypes &CGT) : DefaultABIInfo(CGT) {}
++
++  ABIArgInfo classifyReturnType(QualType RetTy) const {
++    if (RetTy->isVoidType())
++      return ABIArgInfo::getIgnore();
++    if (isAggregateTypeForABI(RetTy)) {
++      if (getContext().getTypeSize(RetTy) > 64)
++        return getNaturalAlignIndirect(RetTy, getDataLayout().getAllocaAddrSpace(),
++                                       /*ByVal=*/false);
++      return coerceSmallAggregate(RetTy);
++    }
++    if (RetTy->isIntegralOrEnumerationType() &&
++        getContext().getTypeSize(RetTy) < 32)
++      return ABIArgInfo::getExtend(RetTy);
++    return DefaultABIInfo::classifyReturnType(RetTy);
++  }
++
++  ABIArgInfo classifyArgumentType(QualType Ty) const {
++    if (isAggregateTypeForABI(Ty)) {
++      if (getContext().getTypeSize(Ty) > 64)
++        return getNaturalAlignIndirect(Ty, getDataLayout().getAllocaAddrSpace(),
++                                       /*ByVal=*/false);
++      return coerceSmallAggregate(Ty);
++    }
++    if (Ty->isIntegralOrEnumerationType() && getContext().getTypeSize(Ty) < 32)
++      return ABIArgInfo::getExtend(Ty);
++    return DefaultABIInfo::classifyArgumentType(Ty);
++  }
++
++  void computeInfo(CGFunctionInfo &FI) const override {
++    if (!getCXXABI().classifyReturnType(FI))
++      FI.getReturnInfo() = classifyReturnType(FI.getReturnType());
++    for (auto &I : FI.arguments())
++      I.info = classifyArgumentType(I.type);
++  }
++
++  RValue EmitVAArg(CodeGenFunction &CGF, Address VAListAddr, QualType Ty,
++                   AggValueSlot Slot) const override {
++    return CGF.EmitLoadOfAnyValue(
++        CGF.MakeAddrLValue(
++            EmitVAArgInstr(CGF, VAListAddr, Ty, classifyArgumentType(Ty)), Ty),
++        Slot);
++  }
++};
++
++class TriCoreTargetCodeGenInfo : public TargetCodeGenInfo {
++public:
++  TriCoreTargetCodeGenInfo(CodeGenTypes &CGT)
++      : TargetCodeGenInfo(std::make_unique<TriCoreABIInfo>(CGT)) {}
++};
++
++} // namespace
++
++std::unique_ptr<TargetCodeGenInfo>
++CodeGen::createTriCoreTargetCodeGenInfo(CodeGenModule &CGM) {
++  return std::make_unique<TriCoreTargetCodeGenInfo>(CGM.getTypes());
++}
+diff --git a/clang/lib/Driver/ToolChains/BareMetal.cpp b/clang/lib/Driver/ToolChains/BareMetal.cpp
+index 6574651b7..1ce6d339b 100644
+--- a/clang/lib/Driver/ToolChains/BareMetal.cpp
++++ b/clang/lib/Driver/ToolChains/BareMetal.cpp
+@@ -348,10 +348,21 @@ void BareMetal::findMultilibs(const Driver &D, const llvm::Triple &Triple,
+   }
+ }
+ 
++static bool isTriCoreBareMetal(const llvm::Triple &Triple) {
++  return Triple.getArch() == llvm::Triple::tricore &&
++         Triple.getOS() == llvm::Triple::UnknownOS;
++}
++
++static bool isRH850BareMetal(const llvm::Triple &Triple) {
++  return Triple.getArch() == llvm::Triple::rh850 &&
++         Triple.getOS() == llvm::Triple::UnknownOS;
++}
++
+ bool BareMetal::handlesTarget(const llvm::Triple &Triple) {
+   return arm::isARMEABIBareMetal(Triple) ||
+          aarch64::isAArch64BareMetal(Triple) || isRISCVBareMetal(Triple) ||
+-         isPPCBareMetal(Triple);
++         isPPCBareMetal(Triple) || isTriCoreBareMetal(Triple) ||
++         isRH850BareMetal(Triple);
+ }
+ 
+ Tool *BareMetal::buildLinker() const {
+diff --git a/clang/lib/Driver/ToolChains/Clang.cpp b/clang/lib/Driver/ToolChains/Clang.cpp
+index 3fd5eef60..22b16796b 100644
+--- a/clang/lib/Driver/ToolChains/Clang.cpp
++++ b/clang/lib/Driver/ToolChains/Clang.cpp
+@@ -1214,6 +1214,8 @@ static bool isSignedCharDefault(const llvm::Triple &Triple) {
+   case llvm::Triple::csky:
+   case llvm::Triple::hexagon:
+   case llvm::Triple::msp430:
++  case llvm::Triple::rh850:
++  case llvm::Triple::tricore:
+   case llvm::Triple::ppcle:
+   case llvm::Triple::ppc64le:
+   case llvm::Triple::riscv32:
+diff --git a/clang/lib/Driver/ToolChains/CommonArgs.cpp b/clang/lib/Driver/ToolChains/CommonArgs.cpp
+index 10a1a412e..5d2d62de0 100644
+--- a/clang/lib/Driver/ToolChains/CommonArgs.cpp
++++ b/clang/lib/Driver/ToolChains/CommonArgs.cpp
+@@ -748,6 +748,16 @@ std::string tools::getCPUName(const Driver &D, const ArgList &Args,
+       return A->getValue();
+     return "";
+ 
++  case llvm::Triple::tricore:
++    if (const Arg *A = Args.getLastArg(options::OPT_mcpu_EQ))
++      return A->getValue();
++    return "tc37x";
++
++  case llvm::Triple::rh850:
++    if (const Arg *A = Args.getLastArg(options::OPT_mcpu_EQ))
++      return A->getValue();
++    return "rh850g4mh";
++
+   case llvm::Triple::m68k:
+     return m68k::getM68kTargetCPU(Args);
+ 
 diff --git a/lld/ELF/Arch/RH850.cpp b/lld/ELF/Arch/RH850.cpp
 new file mode 100644
 index 000000000..c6e028298
