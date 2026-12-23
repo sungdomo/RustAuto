@@ -74,9 +74,9 @@ int main() {
   h ^= dyn[0] + dyn[1] + dyn[2] + dyn[3];
   delete[] dyn;
 
-  /* std::snprintf + std::sqrtf */
+  /* std::snprintf + std::sqrt(float) */
   char out[32];
-  int len = std::snprintf(out, sizeof(out), "CPP:%u", static_cast<unsigned>(std::sqrtf(81.0f)));
+  int len = std::snprintf(out, sizeof(out), "CPP:%u", static_cast<unsigned>(std::sqrt(81.0f)));
   for (int i = 0; i < len; ++i)
     h = (h ^ static_cast<uint8_t>(out[i])) * 16777619u;
 

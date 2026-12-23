@@ -127,12 +127,12 @@ int main() {
   char fbuf[64];
   int flen = std::snprintf(fbuf, sizeof(fbuf), "%.2f:%+.1f:%s", 3.25, 1.5, "OK");
   h = hash_bytes(h, fbuf, static_cast<size_t>(flen));
-  int msum = static_cast<int>(std::expf(1.0f) * 100.0f)
-           + static_cast<int>(std::logf(10.0f) * 100.0f)
-           + static_cast<int>(std::powf(2.0f, 5.0f))
-           + static_cast<int>(std::tanf(0.5f) * 100.0f)
-           + static_cast<int>(std::atan2f(1.0f, 1.0f) * 100.0f)
-           + static_cast<int>(std::fmodf(17.5f, 4.0f) * 10.0f);
+  int msum = static_cast<int>(std::exp(1.0f) * 100.0f)
+           + static_cast<int>(std::log(10.0f) * 100.0f)
+           + static_cast<int>(std::pow(2.0f, 5.0f))
+           + static_cast<int>(std::tan(0.5f) * 100.0f)
+           + static_cast<int>(std::atan2(1.0f, 1.0f) * 100.0f)
+           + static_cast<int>(std::fmod(17.5f, 4.0f) * 10.0f);
   h = (h * 31u) + static_cast<uint32_t>(msum);
 
   return static_cast<int>((h % 120u) + 7u);

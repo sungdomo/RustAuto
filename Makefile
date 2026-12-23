@@ -817,7 +817,8 @@ test-standalone-c: install-toolchain
 
 test-cmake-example: install-toolchain
 	@mkdir -p build/cmake-demo
-	c++ -std=c++17 -O2 -Wall -Werror examples/cmake-cpp-demo/src/dsp_c.c examples/cmake-cpp-demo/src/main.cpp -lm -o build/cmake-demo/host_demo
+	cc -O2 -Wall -Werror -c examples/cmake-cpp-demo/src/dsp_c.c -o build/cmake-demo/host_dsp_c.o
+	c++ -std=c++17 -O2 -Wall -Werror build/cmake-demo/host_dsp_c.o examples/cmake-cpp-demo/src/main.cpp -lm -o build/cmake-demo/host_demo
 	@set -e; \
 	for spec in "tricore-rustauto.cmake:tc37x:0x100000" "tricore-rustauto.cmake:tc49x:0x80000" "rh850-rustauto.cmake:rh850g3m:0x101501" "rh850-rustauto.cmake:rh850g4mh:0x301501"; do \
 		tc="$${spec%%:*}"; rest="$${spec#*:}"; cpu="$${rest%%:*}"; ef="$${rest#*:}"; \
