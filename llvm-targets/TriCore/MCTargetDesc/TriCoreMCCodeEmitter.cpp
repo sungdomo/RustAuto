@@ -57,6 +57,18 @@ class TriCoreMCCodeEmitter : public MCCodeEmitter {
                            SmallVectorImpl<MCFixup> &Fixups,
                            const MCSubtargetInfo &STI) const;
 
+  unsigned getSda16A1OpValue(const MCInst &MI, unsigned OpNo,
+                             SmallVectorImpl<MCFixup> &Fixups,
+                             const MCSubtargetInfo &STI) const;
+
+  unsigned getSda16A8OpValue(const MCInst &MI, unsigned OpNo,
+                             SmallVectorImpl<MCFixup> &Fixups,
+                             const MCSubtargetInfo &STI) const;
+
+  unsigned getSda16A9OpValue(const MCInst &MI, unsigned OpNo,
+                             SmallVectorImpl<MCFixup> &Fixups,
+                             const MCSubtargetInfo &STI) const;
+
 public:
   TriCoreMCCodeEmitter(MCContext &Ctx, const MCInstrInfo &MCII)
       : Ctx(Ctx), MCII(MCII) {}
@@ -171,6 +183,45 @@ unsigned TriCoreMCCodeEmitter::getSda16OpValue(const MCInst &MI, unsigned OpNo,
   assert(MO.isExpr() && "Expected expr for TriCore SDA16 operand");
   Fixups.push_back(MCFixup::create(
       0, MO.getExpr(), static_cast<MCFixupKind>(TriCore::fixup_tricore_sda16)));
+  return 0;
+}
+
+unsigned TriCoreMCCodeEmitter::getSda16A1OpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  const MCOperand &MO = MI.getOperand(OpNo);
+  if (MO.isImm())
+    return static_cast<unsigned>(MO.getImm());
+  assert(MO.isExpr() && "Expected expr for TriCore SDA16 A1 operand");
+  Fixups.push_back(MCFixup::create(
+      0, MO.getExpr(),
+      static_cast<MCFixupKind>(TriCore::fixup_tricore_sda16_a1)));
+  return 0;
+}
+
+unsigned TriCoreMCCodeEmitter::getSda16A8OpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  const MCOperand &MO = MI.getOperand(OpNo);
+  if (MO.isImm())
+    return static_cast<unsigned>(MO.getImm());
+  assert(MO.isExpr() && "Expected expr for TriCore SDA16 A8 operand");
+  Fixups.push_back(MCFixup::create(
+      0, MO.getExpr(),
+      static_cast<MCFixupKind>(TriCore::fixup_tricore_sda16_a8)));
+  return 0;
+}
+
+unsigned TriCoreMCCodeEmitter::getSda16A9OpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  const MCOperand &MO = MI.getOperand(OpNo);
+  if (MO.isImm())
+    return static_cast<unsigned>(MO.getImm());
+  assert(MO.isExpr() && "Expected expr for TriCore SDA16 A9 operand");
+  Fixups.push_back(MCFixup::create(
+      0, MO.getExpr(),
+      static_cast<MCFixupKind>(TriCore::fixup_tricore_sda16_a9)));
   return 0;
 }
 

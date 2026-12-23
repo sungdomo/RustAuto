@@ -652,17 +652,36 @@ index 000000000..e08e6daa7
 +}
 diff --git a/compiler/rustc_target/src/callconv/tricore.rs b/compiler/rustc_target/src/callconv/tricore.rs
 new file mode 100644
-index 000000000..e08e6daa7
+index 000000000..3e9f65b1a
 --- /dev/null
 +++ b/compiler/rustc_target/src/callconv/tricore.rs
-@@ -0,0 +1,42 @@
-+use rustc_abi::TyAbiInterface;
+@@ -0,0 +1,61 @@
++use rustc_abi::{BackendRepr, Primitive, Reg, TyAbiInterface};
 +
-+use crate::callconv::{ArgAbi, FnAbi};
++use crate::callconv::{ArgAbi, FnAbi, PassMode};
++
++fn coerce_small_aggregate<Ty>(arg: &mut ArgAbi<'_, Ty>) {
++    let bits = arg.layout.size.bits();
++    if bits == 0 {
++        arg.mode = PassMode::Ignore;
++    } else if bits > 64 {
++        arg.make_indirect();
++    } else if bits <= 32 {
++        if matches!(
++            arg.layout.backend_repr,
++            BackendRepr::Scalar(s) if matches!(s.primitive(), Primitive::Pointer(_))
++        ) {
++            return;
++        }
++        arg.cast_to(Reg::i32());
++    } else {
++        arg.cast_to(Reg::i64());
++    }
++}
 +
 +fn classify_ret<Ty>(ret: &mut ArgAbi<'_, Ty>) {
-+    if ret.layout.is_aggregate() && ret.layout.size.bits() > 64 {
-+        ret.make_indirect();
++    if ret.layout.is_aggregate() {
++        coerce_small_aggregate(ret);
 +    } else {
 +        ret.extend_integer_width_to(32);
 +    }
@@ -676,8 +695,8 @@ index 000000000..e08e6daa7
 +        arg.make_indirect();
 +        return;
 +    }
-+    if arg.layout.is_aggregate() && arg.layout.size.bits() > 64 {
-+        arg.make_indirect();
++    if arg.layout.is_aggregate() {
++        coerce_small_aggregate(arg);
 +    } else {
 +        arg.extend_integer_width_to(32);
 +    }

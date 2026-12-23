@@ -11,6 +11,7 @@ MEMORY
 ENTRY(_start)
 
 __CSA_SIZE   = 8K;  /* Must be a multiple of 64 bytes */
+__HEAP_SIZE  = 4K;
 __STACK_SIZE = 4K;
 
 SECTIONS
@@ -28,6 +29,28 @@ SECTIONS
   .rodata : ALIGN(4)
   {
     *(.rodata .rodata.*)
+  } > PSPR0
+
+  .sdata2 : ALIGN(4)
+  {
+    _SMALL_DATA2_ = .;
+    *(.sdata2 .sdata2.* .srodata .srodata.* .zrodata .zrodata.*)
+  } > PSPR0
+
+  .init_array : ALIGN(4)
+  {
+    __init_array_start = .;
+    KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
+    KEEP(*(.init_array))
+    __init_array_end = .;
+  } > PSPR0
+
+  .fini_array : ALIGN(4)
+  {
+    __fini_array_start = .;
+    KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*)))
+    KEEP(*(.fini_array))
+    __fini_array_end = .;
   } > PSPR0
 
   .mailbox (NOLOAD) : ALIGN(64)
@@ -50,6 +73,36 @@ SECTIONS
     __SBSS_BEGIN = .;
     *(.sbss .sbss.*)
     __SBSS_END = .;
+  } > DSPR0
+
+  .sdata3 : ALIGN(4)
+  {
+    _SMALL_DATA3_ = .;
+    *(.sdata3 .sdata3.* .a8data .a8data.*)
+  } > DSPR0
+
+  .sbss3 (NOLOAD) : ALIGN(4)
+  {
+    *(.sbss3 .sbss3.*)
+  } > DSPR0
+
+  .sdata4 : ALIGN(4)
+  {
+    _SMALL_DATA4_ = .;
+    *(.sdata4 .sdata4.* .a9data .a9data.*)
+  } > DSPR0
+
+  .sbss4 (NOLOAD) : ALIGN(4)
+  {
+    *(.sbss4 .sbss4.*)
+  } > DSPR0
+
+  .heap (NOLOAD) : ALIGN(8)
+  {
+    __HEAP_BEGIN = .;
+    . += __HEAP_SIZE;
+    . = ALIGN(8);
+    __HEAP_END = .;
   } > DSPR0
 
   .data : ALIGN(4)

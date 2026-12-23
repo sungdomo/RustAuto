@@ -6,13 +6,22 @@
 _start:
 	disable
 
-	/* Initialize stack pointer (A10) and Small Data Area base (A0). */
+	/* Initialize stack pointer (A10) and Small Data Area bases (A0/A1/A8/A9). */
 	movh d1, hi:__STACK_BEGIN
 	addi d1, d1, lo:__STACK_BEGIN
 	mov.a a10, d1
 	movh d1, hi:_SMALL_DATA_
 	addi d1, d1, lo:_SMALL_DATA_
 	mov.a a0, d1
+	movh d1, hi:_SMALL_DATA2_
+	addi d1, d1, lo:_SMALL_DATA2_
+	mov.a a1, d1
+	movh d1, hi:_SMALL_DATA3_
+	addi d1, d1, lo:_SMALL_DATA3_
+	mov.a a8, d1
+	movh d1, hi:_SMALL_DATA4_
+	addi d1, d1, lo:_SMALL_DATA4_
+	mov.a a9, d1
 
 	/* Initialize CSA free list from __CSA_BEGIN..__CSA_END (64-byte frames). */
 	movh d1, hi:__CSA_BEGIN

@@ -78,6 +78,7 @@ def : InstRW<[WriteTC18Div64], (instrs DIV64_rr, DIV64U_rr, REM64_rr, REM64U_rr)
 
 def : InstRW<[WriteTC18Addr], (instrs
   MOV_AA16, MOV_A16_rd, MOV_A16_ri, SUB_A16_sp,
+  ADD_A16_rr, ADD_A16_ri,
   MOV_A32_rd, MOV_D32_ra, MOVH_A32_ri, LEA32,
   ADD_A32_rr, SUB_A32_rr, ADDSC_A32,
   EQ_A32_rr, NE_A32_rr, LT_A32_rr, GE_A32_rr

@@ -513,6 +513,12 @@ const char *TriCoreTargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "TriCoreISD::LO";
   case TriCoreISD::SDA:
     return "TriCoreISD::SDA";
+  case TriCoreISD::SDA2:
+    return "TriCoreISD::SDA2";
+  case TriCoreISD::SDA3:
+    return "TriCoreISD::SDA3";
+  case TriCoreISD::SDA4:
+    return "TriCoreISD::SDA4";
   }
   return nullptr;
 }
@@ -601,6 +607,19 @@ SDValue TriCoreTargetLowering::LowerGlobalAddress(SDValue Op,
     if (Sec == ".sdata" || Sec == ".sbss" || Sec.starts_with(".sdata.") ||
         Sec.starts_with(".sbss."))
       return DAG.getNode(TriCoreISD::SDA, dl, MVT::i32, TargetSym);
+    if (Sec == ".sdata2" || Sec == ".sbss2" || Sec == ".srodata" ||
+        Sec == ".zrodata" || Sec.starts_with(".sdata2.") ||
+        Sec.starts_with(".sbss2.") || Sec.starts_with(".srodata.") ||
+        Sec.starts_with(".zrodata."))
+      return DAG.getNode(TriCoreISD::SDA2, dl, MVT::i32, TargetSym);
+    if (Sec == ".sdata3" || Sec == ".sbss3" || Sec == ".a8data" ||
+        Sec.starts_with(".sdata3.") || Sec.starts_with(".sbss3.") ||
+        Sec.starts_with(".a8data."))
+      return DAG.getNode(TriCoreISD::SDA3, dl, MVT::i32, TargetSym);
+    if (Sec == ".sdata4" || Sec == ".sbss4" || Sec == ".a9data" ||
+        Sec.starts_with(".sdata4.") || Sec.starts_with(".sbss4.") ||
+        Sec.starts_with(".a9data."))
+      return DAG.getNode(TriCoreISD::SDA4, dl, MVT::i32, TargetSym);
   }
   return makeTriCoreHiLoAddress(TargetSym, dl, DAG);
 }

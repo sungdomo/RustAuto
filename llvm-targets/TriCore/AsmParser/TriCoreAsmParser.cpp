@@ -15,7 +15,9 @@
 #include "llvm/MC/MCParser/MCTargetAsmParser.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSubtargetInfo.h"
+#include "llvm/MC/MCSymbol.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Support/Casting.h"
 #include "llvm/Support/Compiler.h"
 #include <cstdint>
 #include <memory>
@@ -118,6 +120,35 @@ public:
       OS << "Mem(Reg=" << BaseReg.id() << ")";
   }
 };
+
+static bool lookupTriCoreCSR(StringRef Raw, int64_t &Val) {
+  if (Raw.starts_with("$"))
+    Raw = Raw.drop_front(1);
+  std::string Lower = Raw.lower();
+  int64_t Csr = StringSwitch<int64_t>(Lower)
+                    .Case("pcxi", 0xFE00)
+                    .Case("psw", 0xFE04)
+                    .Case("pc", 0xFE08)
+                    .Case("syscon", 0xFE14)
+                    .Case("cpu_id", 0xFE18)
+                    .Case("core_id", 0xFE1C)
+                    .Case("biv", 0xFE20)
+                    .Case("btv", 0xFE24)
+                    .Case("isp", 0xFE28)
+                    .Case("icr", 0xFE2C)
+                    .Case("fcx", 0xFE38)
+                    .Case("lcx", 0xFE3C)
+                    .Case("bhv", 0xFE48)
+                    .Case("ccnt", 0xFC04)
+                    .Case("vcon0", 0xB000)
+                    .Case("vcon1", 0xB004)
+                    .Case("vcon2", 0xB008)
+                    .Default(-1);
+  if (Csr < 0)
+    return false;
+  Val = Csr;
+  return true;
+}
 
 static MCRegister parseTriCoreRegisterName(StringRef Name) {
   std::string Lower = Name.lower();
@@ -303,6 +334,15 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
   auto evalImm = [&](size_t Idx, int64_t &Val) -> bool {
     return op(Idx).evalConstImm(Val);
   };
+  auto evalCSR = [&](size_t Idx, int64_t &Val) -> bool {
+    if (op(Idx).evalConstImm(Val))
+      return true;
+    if (op(Idx).isImm() && op(Idx).getRelocPart() == RelocPart::None) {
+      if (const auto *SRE = dyn_cast<MCSymbolRefExpr>(op(Idx).getExpr()))
+        return lookupTriCoreCSR(SRE->getSymbol().getName(), Val);
+    }
+    return false;
+  };
   auto evalMemOff = [&](size_t Idx, int64_t &Off) -> bool {
     return op(Idx).isMem() && op(Idx).getMemOffset()->evaluateAsAbsolute(Off);
   };
@@ -336,6 +376,12 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
     if (Mnemonic == "call" && op(1).isImm()) {
       Inst.setOpcode(TriCore::CALL32);
       Inst.addOperand(MCOperand::createExpr(op(1).getExpr()));
+    } else if (Mnemonic == "calli" && op(1).isAddrReg()) {
+      Inst.setOpcode(TriCore::CALLI32_a);
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+    } else if (Mnemonic == "ji" && op(1).isAddrReg()) {
+      Inst.setOpcode(TriCore::JI16_a);
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
     } else if (Mnemonic == "j" && op(1).isImm()) {
       Inst.setOpcode(TriCore::J32);
       Inst.addOperand(MCOperand::createExpr(op(1).getExpr()));
@@ -402,21 +448,21 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
   } else if (Operands.size() == 3) {
     int64_t Imm = 0;
     int64_t Off = 0;
-    if (Mnemonic == "mtcr" && evalImm(1, Imm) && op(2).isDataReg()) {
+    if (Mnemonic == "mtcr" && evalCSR(1, Imm) && op(2).isDataReg()) {
       Inst.setOpcode(TriCore::MTCR32);
       Inst.addOperand(MCOperand::createImm(Imm));
       Inst.addOperand(MCOperand::createReg(op(2).getReg()));
-    } else if (Mnemonic == "mfcr" && op(1).isDataReg() && evalImm(2, Imm)) {
+    } else if (Mnemonic == "mfcr" && op(1).isDataReg() && evalCSR(2, Imm)) {
       Inst.setOpcode(TriCore::MFCR32);
       Inst.addOperand(MCOperand::createReg(op(1).getReg()));
       Inst.addOperand(MCOperand::createImm(Imm));
-    } else if (Mnemonic == "mtdcr" && evalImm(1, Imm) && op(2).isExtReg()) {
+    } else if (Mnemonic == "mtdcr" && evalCSR(1, Imm) && op(2).isExtReg()) {
       if (!HasHV)
         return Parser.Error(IDLoc, "mtdcr requires +hv");
       Inst.setOpcode(TriCore::MTDCR32);
       Inst.addOperand(MCOperand::createImm(Imm));
       Inst.addOperand(MCOperand::createReg(op(2).getReg()));
-    } else if (Mnemonic == "mfdcr" && op(1).isExtReg() && evalImm(2, Imm)) {
+    } else if (Mnemonic == "mfdcr" && op(1).isExtReg() && evalCSR(2, Imm)) {
       if (!HasHV)
         return Parser.Error(IDLoc, "mfdcr requires +hv");
       Inst.setOpcode(TriCore::MFDCR32);
@@ -475,6 +521,24 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
       Inst.setOpcode(TriCore::MOV_AA16);
       Inst.addOperand(MCOperand::createReg(op(1).getReg()));
       Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    } else if (Mnemonic == "add.a" && op(1).isAddrReg() && op(2).isAddrReg()) {
+      Inst.setOpcode(TriCore::ADD_A16_rr);
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+      Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    } else if (Mnemonic == "add.a" && op(1).isAddrReg() && evalImm(2, Imm) &&
+               isInt<4>(Imm)) {
+      Inst.setOpcode(TriCore::ADD_A16_ri);
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+      Inst.addOperand(MCOperand::createImm(Imm));
+    } else if (Mnemonic == "lea" && op(1).isAddrReg() && op(2).isMem()) {
+      if (!evalMemOff(2, Off))
+        return Parser.Error(op(2).getStartLoc(), "expected constant offset");
+      Inst.setOpcode(TriCore::LEA32);
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+      Inst.addOperand(MCOperand::createReg(op(2).getMemBase()));
+      Inst.addOperand(MCOperand::createImm(Off));
     } else if (op(2).isMem() &&
                (op(1).isDataReg() || op(1).isAddrReg() || op(1).isExtReg())) {
       if (!evalMemOff(2, Off))

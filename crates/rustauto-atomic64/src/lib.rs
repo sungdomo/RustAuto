@@ -2,53 +2,100 @@
 
 use core::cell::UnsafeCell;
 use core::hint::spin_loop;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+const LOCK_BUCKETS: usize = 16;
+static LOCKS: [AtomicU32; LOCK_BUCKETS] = [const { AtomicU32::new(0) }; LOCK_BUCKETS];
 
 #[inline(always)]
-unsafe fn irq_disable() {
+fn lock_bucket(addr: usize) -> &'static AtomicU32 {
+    &LOCKS[(addr >> 3) & (LOCK_BUCKETS - 1)]
+}
+
+#[inline(always)]
+unsafe fn irq_save_disable() -> u32 {
     #[cfg(target_arch = "tricore")]
     unsafe {
-        core::arch::asm!("disable", "dsync", options(nomem, preserves_flags));
+        let saved: u32;
+        core::arch::asm!(
+            "disable {saved}",
+            "dsync",
+            saved = out(reg) saved,
+            options(nomem, preserves_flags)
+        );
+        saved
     }
     #[cfg(target_arch = "rh850")]
     unsafe {
-        core::arch::asm!("di", "syncm", options(nomem, preserves_flags));
+        let saved: u32;
+        core::arch::asm!(
+            "stsr 5, {saved}, 0",
+            "di",
+            "syncm",
+            saved = out(reg) saved,
+            options(nomem, preserves_flags)
+        );
+        saved
+    }
+    #[cfg(not(any(target_arch = "tricore", target_arch = "rh850")))]
+    {
+        0
     }
 }
 
 #[inline(always)]
-unsafe fn irq_enable() {
+unsafe fn irq_restore(saved: u32) {
     #[cfg(target_arch = "tricore")]
     unsafe {
-        core::arch::asm!("dsync", "enable", options(nomem, preserves_flags));
+        core::arch::asm!(
+            "dsync",
+            "restore {saved}",
+            saved = in(reg) saved,
+            options(nomem, preserves_flags)
+        );
     }
     #[cfg(target_arch = "rh850")]
     unsafe {
-        core::arch::asm!("syncm", "ei", options(nomem, preserves_flags));
+        core::arch::asm!("syncm", options(nomem, preserves_flags));
+        if (saved & 0x20) == 0 {
+            core::arch::asm!("ei", options(nomem, preserves_flags));
+        }
+    }
+    #[cfg(not(any(target_arch = "tricore", target_arch = "rh850")))]
+    {
+        let _ = saved;
     }
 }
 
+/// Multi-core safe critical section: preserves local IRQ mask and acquires a
+/// hashed hardware-atomic spinlock (`swap.w`+`dsync` / `ldl.w`+`stc.w`+`syncm`).
 #[inline(always)]
-unsafe fn with_critical_section<R>(f: impl FnOnce() -> R) -> R {
-    unsafe { irq_disable() };
+unsafe fn with_critical_section<R>(addr: usize, f: impl FnOnce() -> R) -> R {
+    let saved = unsafe { irq_save_disable() };
+    let lock = lock_bucket(addr);
+    while lock.swap(1, Ordering::Acquire) != 0 {
+        spin_loop();
+    }
     let ret = f();
-    unsafe { irq_enable() };
+    lock.store(0, Ordering::Release);
+    unsafe { irq_restore(saved) };
     ret
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __atomic_load_8(ptr: *const u64, _order: i32) -> u64 {
-    unsafe { with_critical_section(|| ptr.read_volatile()) }
+    unsafe { with_critical_section(ptr as usize, || ptr.read_volatile()) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __atomic_store_8(ptr: *mut u64, val: u64, _order: i32) {
-    unsafe { with_critical_section(|| ptr.write_volatile(val)) }
+    unsafe { with_critical_section(ptr as usize, || ptr.write_volatile(val)) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __atomic_exchange_8(ptr: *mut u64, val: u64, _order: i32) -> u64 {
     unsafe {
-        with_critical_section(|| {
+        with_critical_section(ptr as usize, || {
             let prev = ptr.read_volatile();
             ptr.write_volatile(val);
             prev
@@ -65,7 +112,7 @@ pub unsafe extern "C" fn __atomic_compare_exchange_8(
     _failure_order: i32,
 ) -> bool {
     unsafe {
-        with_critical_section(|| {
+        with_critical_section(ptr as usize, || {
             let cur = ptr.read_volatile();
             let exp = expected.read();
             if cur == exp {
@@ -82,7 +129,7 @@ pub unsafe extern "C" fn __atomic_compare_exchange_8(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __atomic_fetch_add_8(ptr: *mut u64, val: u64, _order: i32) -> u64 {
     unsafe {
-        with_critical_section(|| {
+        with_critical_section(ptr as usize, || {
             let prev = ptr.read_volatile();
             ptr.write_volatile(prev.wrapping_add(val));
             prev
@@ -93,7 +140,7 @@ pub unsafe extern "C" fn __atomic_fetch_add_8(ptr: *mut u64, val: u64, _order: i
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __atomic_fetch_sub_8(ptr: *mut u64, val: u64, _order: i32) -> u64 {
     unsafe {
-        with_critical_section(|| {
+        with_critical_section(ptr as usize, || {
             let prev = ptr.read_volatile();
             ptr.write_volatile(prev.wrapping_sub(val));
             prev
@@ -104,7 +151,7 @@ pub unsafe extern "C" fn __atomic_fetch_sub_8(ptr: *mut u64, val: u64, _order: i
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __atomic_fetch_and_8(ptr: *mut u64, val: u64, _order: i32) -> u64 {
     unsafe {
-        with_critical_section(|| {
+        with_critical_section(ptr as usize, || {
             let prev = ptr.read_volatile();
             ptr.write_volatile(prev & val);
             prev
@@ -115,7 +162,7 @@ pub unsafe extern "C" fn __atomic_fetch_and_8(ptr: *mut u64, val: u64, _order: i
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __atomic_fetch_or_8(ptr: *mut u64, val: u64, _order: i32) -> u64 {
     unsafe {
-        with_critical_section(|| {
+        with_critical_section(ptr as usize, || {
             let prev = ptr.read_volatile();
             ptr.write_volatile(prev | val);
             prev
@@ -126,7 +173,7 @@ pub unsafe extern "C" fn __atomic_fetch_or_8(ptr: *mut u64, val: u64, _order: i3
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __atomic_fetch_xor_8(ptr: *mut u64, val: u64, _order: i32) -> u64 {
     unsafe {
-        with_critical_section(|| {
+        with_critical_section(ptr as usize, || {
             let prev = ptr.read_volatile();
             ptr.write_volatile(prev ^ val);
             prev
@@ -134,7 +181,8 @@ pub unsafe extern "C" fn __atomic_fetch_xor_8(ptr: *mut u64, val: u64, _order: i
     }
 }
 
-/// Safe bare-metal 64-bit atomic wrapper backed by the IRQ-disabled `__atomic_*_8` shim.
+/// Multi-core safe bare-metal 64-bit atomic wrapper backed by IRQ-state-preserving
+/// hashed spinlocks (`swap.w`+`dsync` on TriCore; `ldl.w`+`stc.w`+`syncm` on RH850).
 #[repr(C, align(8))]
 pub struct AtomicU64 {
     val: UnsafeCell<u64>,

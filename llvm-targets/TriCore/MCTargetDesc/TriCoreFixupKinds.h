@@ -18,6 +18,9 @@ enum Fixups {
   fixup_tricore_lo16,
   fixup_tricore_bol_lo16,
   fixup_tricore_sda16,
+  fixup_tricore_sda16_a1,
+  fixup_tricore_sda16_a8,
+  fixup_tricore_sda16_a9,
 
   LastTargetFixupKind,
   NumTargetFixupKinds = LastTargetFixupKind - FirstTargetFixupKind

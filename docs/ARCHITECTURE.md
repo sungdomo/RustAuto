@@ -1,33 +1,29 @@
 # RustAuto Compiler Architecture
 
-RustAuto pairs an upstream-aligned `rustc` frontend (`1.100.1`) with out-of-tree **LLVM 22** (`llvmorg-22.1.8`) target backends for **Infineon TriCore** (`TC1.6.2` / `TC1.8`) and **Renesas RH850** (`G3M` / `G3KH` / `G4MH`).
+RustAuto pairs an upstream-aligned `rustc` frontend (`1.100.1`) and **Clang / Clang++ 22** (standalone C11/C++17 with `lib/clang-runtimes/multilib.yaml`) with out-of-tree **LLVM 22** (`llvmorg-22.1.8`) target backends for **Infineon TriCore** (`TC1.6.2` / `TC1.8`) and **Renesas RH850** (`G3M` / `G3KH` / `G4MH`).
 
 ## 1. End-to-End Compilation Pipeline
 
 ```text
-  Rust Source (.rs) + core + compiler-builtins
+  Rust Source (.rs) + core + compiler_builtins + alloc + rustauto-atomic64
+  C11 / C++17 Source (.c / .cpp) + multilib (libc / libm / libc++ / compiler-rt)
           │
           ▼
-    rustc Frontend (pinned 1.100.1)
-    • Custom target specs:
-        targets/tricore-tc162-unknown-none-eabi.json
-        targets/tricore-tc18-unknown-none-eabi.json
-        targets/rh850-g3m-unknown-none-eabi.json
-        targets/rh850-g4mh-unknown-none-eabi.json
+    rustc 1.100.1 (4 target JSONs)   |   clang / clang++ 22 (5-ISA multilib.yaml)
     • Policy: panic=abort, relocation-model=static, no_std
           │
-          ▼  LLVM IR
+          ▼  LLVM IR / Bitcode (-flto, -flto=thin, -C linker-plugin-lto)
     LLVM 22 Optimizer & Codegen (out-of-tree targets symlinked into llvm/lib/Target/)
-    ├── llvm-targets/TriCore/  (Split D/A regalloc, CSA FrameLowering, dsync/isync atomics)
+    ├── llvm-targets/TriCore/  (Split D/A regalloc, CSA FrameLowering, A0/A1/A8/A9 SDA, dsync/isync atomics)
     └── llvm-targets/RH850/    (GPR32, prepare/dispose, ldl.w/stc.w atomics, G4MH SIMD/FPU)
           │
           ├── AsmPrinter (.s) ─► Assembly inspection & verification
           └── LLVM MC Direct ELF (.o) + DWARF (primary build path)
                                            │
                                            ▼
-                      LLD (rust-lld) or Vendor Linker (TASKING / CC-RH)
-                      • Linked with C/AUTOSAR static libs (.a/.lib)
-                      • Outputs .elf / .hex / .srec for ADS, CS+, e² studio, TRACE32
+                      LLD (lld / rust-lld) or Vendor Linker (TASKING / CC-RH)
+                      • Full/Thin/Cross-Lang LTO, long-branch thunks, e_flags merging
+                      • Outputs .elf / .hex / .srec for ADS, winIDEA, CS+, e² studio, TRACE32
 ```
 
 ## 2. Why Direct ELF Emission via LLVM MC Is Mandatory
@@ -54,3 +50,4 @@ Before expanding Instruction Selection (`ISel`) and Register Allocation (`RegAll
 - `rustauto-elf`: Builds, parses, and validates ELF32 headers and `PT_LOAD` program headers for `EM_TRICORE` (`44`) and `EM_V800` (`36`).
 - `rustauto-abi-harness`: Executable oracle for **TriCore EABI** and **Renesas CC-RH ABI** argument/return assignment and C/Rust FFI test generation.
 - `rustauto-qemu-runner`: Executes generated TriCore ELF32 images in `qemu-system-tricore` (`tricore_testboard`, `-cpu tc37x`) and inspects live CPU/instruction traces.
+- `scripts/c-differential-qemu.py` & `scripts/c-fuzz-qemu.py`: Parallel differential C11/C++17 torture harness (28 tests × `-O0`/`-O2`/`-Oz` + `tc49x`/`fxu`) and deterministic UB-free C11 fuzzer (100+ programs × `-O2`/`-Oz`) verified bit-exact against host `cc`.

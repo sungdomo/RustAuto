@@ -33,6 +33,12 @@ SECTIONS
     *(.rodata .rodata.*)
   } > PFLASH00
 
+  .sdata2 : ALIGN(4)
+  {
+    _SMALL_DATA2_ = .;
+    *(.sdata2 .sdata2.* .srodata .srodata.* .zrodata .zrodata.*)
+  } > PFLASH00
+
   .pspr_code : ALIGN(4)
   {
     __PSPR_BEGIN = .;
@@ -48,6 +54,24 @@ SECTIONS
     __DATA_END = .;
   } > DSPR0 AT > PFLASH00
   __DATA_LMA = LOADADDR(.data);
+
+  .sdata : ALIGN(4)
+  {
+    _SMALL_DATA_ = .;
+    *(.sdata .sdata.*)
+  } > DSPR0 AT > PFLASH00
+
+  .sdata3 : ALIGN(4)
+  {
+    _SMALL_DATA3_ = .;
+    *(.sdata3 .sdata3.* .a8data .a8data.*)
+  } > DSPR0 AT > PFLASH00
+
+  .sdata4 : ALIGN(4)
+  {
+    _SMALL_DATA4_ = .;
+    *(.sdata4 .sdata4.* .a9data .a9data.*)
+  } > DSPR0 AT > PFLASH00
 
   .bss (NOLOAD) : ALIGN(4)
   {

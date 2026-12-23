@@ -23,7 +23,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-lto test-c-fuzz build-llc build-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv hil-tc4d9-dwarf test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
+.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-lto test-c-fuzz build-llc build-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c hil-tc4d9-dwarf test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
 
 all: check-env check-patches verify-tblgen test
 
@@ -580,7 +580,7 @@ test-tricore-isa: test-link build-tricore-hal
 	readelf -s -W build/codegen/tricore_long_thunk.elf | grep -q "__TriCoreThunk_far_target"
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/codegen/tricore_long_thunk.elf | grep -q "movh\.a a3"
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/codegen/tricore_long_thunk.elf | grep -q "ji a3"
-	@$(MAKE) build-tc4d9-hil build-tc4d9-hil-ext build-tc4d9-hil-hv
+	@$(MAKE) build-tc4d9-hil build-tc4d9-hil-ext build-tc4d9-hil-hv build-tc4d9-hil-c
 	@echo "TriCore Phase 6 (TC1.8 1H/2H FPU, +hv, disassembler, core/DSP/bit ISA, ISR ABI, P0 EABI/SDA/relax/thunks, HAL, TC4Dx BSP, TC4D9 RAM HIL ELFs) verified."
 
 HIL_PYTHON ?= build/venv-hil/bin/python
@@ -635,6 +635,19 @@ build-tc4d9-hil-hv: build-sysroot build-tricore-hal
 
 hil-tc4d9-hv: build-tc4d9-hil-hv
 	$(HIL_PYTHON) scripts/hil-tc4d9-hv.py --elf build/rustc/tricore_tc4d9_hil_hv.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
+
+build-tc4d9-hil-c: install-toolchain
+	@mkdir -p build/bsp build/clang-hil
+	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc4dx -filetype=obj bsp/tricore-tc4xx/start_ram.s -o build/bsp/tricore_tc4xx_start_ram.o
+	build/toolchain/bin/clang++ --target=tricore-unknown-none-eabi -mcpu=tc49x -std=c++17 -fno-exceptions -O2 -g -Wall -Werror -nostartfiles build/bsp/tricore_tc4xx_start_ram.o -T bsp/tricore-tc4xx/ram-hil.x tests/clang/tc4d9_hil_c.cpp -lm -o build/clang-hil/tc4d9_hil_c.elf
+	readelf -h build/clang-hil/tc4d9_hil_c.elf | grep -q "0x80000"
+	python3 -c 'import struct; b=open("build/clang-hil/tc4d9_hil_c.elf","rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0x70100000 and a+s<=0x70110000) or (a>=0x70030000 and a+s<=0x70038000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"'
+	$(LLVM_DWARFDUMP) --verify build/clang-hil/tc4d9_hil_c.elf
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/clang-hil/tc4d9_hil_c.elf > build/clang-hil/tc4d9_hil_c.dis
+	@set -e; for pat in "add\.df " "swap\.w " "\[a0\]" "\[a1\]"; do \
+		grep -qE "$$pat" build/clang-hil/tc4d9_hil_c.dis || (echo "MISSING tc4d9_hil_c insn: $$pat" && exit 1); \
+	done
+	@echo "RAM-only TC4D9XP C++17 HIL ELF (tc18 DFPU, RTTI, setjmp, spinlocks, A0/A1 SDA) verified."
 
 hil-tc4d9-dwarf: build-tc4d9-hil
 	$(HIL_PYTHON) scripts/hil-tc4d9-dwarf.py --elf build/rustc/tricore_tc4d9_hil.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
@@ -730,7 +743,7 @@ test-c-ffi: build-sysroot
 	readelf -h build/clang/ffi_rh850.elf | grep -q "0x301501"
 	$(LLVM_DWARFDUMP) --verify build/clang/ffi_tc37.elf
 	$(LLVM_DWARFDUMP) --verify build/clang/ffi_rh850.elf
-	python3 -c 'import sys; sys.path.insert(0,"scripts"); import importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); pc=m.find_symbol("build/clang/ffi_tc37.elf","_halt"); got=m.run_qemu_tricore("build/clang/ffi_tc37.elf",pc); assert got==272, f"FFI mismatch: got {got}, expected 272"; print(f"C<->Rust FFI QEMU tc37x PASS: d2={got}")'
+	python3 -c 'import sys; sys.path.insert(0,"scripts"); import importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); pc=m.find_symbol("build/clang/ffi_tc37.elf","_halt"); got=m.run_qemu_tricore("build/clang/ffi_tc37.elf",pc); assert got==335, f"FFI mismatch: got {got}, expected 335"; print(f"C<->Rust FFI QEMU tc37x PASS: d2={got}")'
 	@echo "C <-> Rust FFI tests passed (TriCore QEMU + RH850 ELF/DWARF)."
 
 build-c-runtime:
@@ -896,7 +909,7 @@ test-installed-c-ffi: install-toolchain
 	readelf -h build/clang-installed/ffi_rh850.elf | grep -q "0x301501"
 	$(LLVM_DWARFDUMP) --verify build/clang-installed/ffi_tc37.elf
 	$(LLVM_DWARFDUMP) --verify build/clang-installed/ffi_rh850.elf
-	python3 -c 'import sys; sys.path.insert(0,"scripts"); import importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); pc=m.find_symbol("build/clang-installed/ffi_tc37.elf","_halt"); got=m.run_qemu_tricore("build/clang-installed/ffi_tc37.elf",pc); assert got==272, f"Installed FFI mismatch: got {got}, expected 272"; print(f"Installed toolchain C<->Rust FFI QEMU tc37x PASS: d2={got}")'
+	python3 -c 'import sys; sys.path.insert(0,"scripts"); import importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); pc=m.find_symbol("build/clang-installed/ffi_tc37.elf","_halt"); got=m.run_qemu_tricore("build/clang-installed/ffi_tc37.elf",pc); assert got==335, f"Installed FFI mismatch: got {got}, expected 335"; print(f"Installed toolchain C<->Rust FFI QEMU tc37x PASS: d2={got}")'
 	@echo "Installed toolchain C/C++17 & FFI tests passed."
 
 clean:

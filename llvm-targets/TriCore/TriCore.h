@@ -33,6 +33,9 @@ enum NodeType : unsigned {
   HI,
   LO,
   SDA,
+  SDA2,
+  SDA3,
+  SDA4,
 };
 } // namespace TriCoreISD
 

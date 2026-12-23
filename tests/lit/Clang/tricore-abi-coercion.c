@@ -22,10 +22,21 @@ struct S1 pass_ret_s1(struct S1 x) {
   return x;
 }
 
-// CHECK-LABEL: define dso_local [2 x i32] @pass_ret_s2([2 x i32]{{.*}})
+// CHECK-LABEL: define dso_local i64 @pass_ret_s2(i64{{.*}})
 struct S2 pass_ret_s2(struct S2 x) {
   x.a += x.b;
   return x;
+}
+
+struct MixedPI {
+  const int *p;
+  int n;
+};
+
+// CHECK-LABEL: define dso_local i64 @pass_ret_mixed(i64{{.*}})
+struct MixedPI pass_ret_mixed(struct MixedPI m) {
+  m.n += *m.p;
+  return m;
 }
 
 // CHECK-LABEL: define dso_local void @pass_ret_s3(ptr{{.*}} sret(%struct.S3){{.*}}, ptr{{.*}})

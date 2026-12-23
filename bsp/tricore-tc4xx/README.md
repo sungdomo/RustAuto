@@ -1,49 +1,67 @@
-# AURIX TC4xx (TriCore TC1.8) BSP Template
+# AURIX TC4xx (TriCore TC1.8) BSP & Board Design
 
-Linker script (`memory.x`) and minimal startup stub (`start.s`) calibrated
-against the **Infineon AURIX TC4Dx User Manual v1.1** and **TriCore TC1.8
-Architecture Manual V1.0.0**:
+Linker scripts (`memory.x`, `ram-hil.x`) and startup stubs (`start.s`, `start_ram.s`) calibrated against the **Infineon AURIX TC4Dx User Manual v1.1** and **TriCore TC1.8 Architecture Manual V1.0.0**.
+
+## 1. Full Device Memory Map (`memory.x`)
 
 | Region | Origin | Size | Notes |
 | --- | --- | --- | --- |
-| `PFLASH00` | `0x8000_0000` | 2 MiB | Cached NVM program flash (`0xA000_0000` uncached) |
-| `DSPR0` | `0x7000_0000` | 240 KiB | Core 0 Data Scratch-Pad RAM (+16 KiB ext/DCACHE at `0x7003_C000`) |
+| `PFLASH00` | `0x8000_0000` | 2 MiB | Cached NVM program flash (`0xA000_0000` uncached); `.text`, `.rodata`, `.sdata2` (`A1`) |
+| `DSPR0` | `0x7000_0000` | 240 KiB | Core 0 Data Scratch-Pad RAM (+16 KiB ext/DCACHE at `0x7003_C000`); `.data`, `.sdata` (`A0`), `.sdata3` (`A8`), `.sdata4` (`A9`), `.bss`, `.csa`, `.stack` |
 | `PSPR0` | `0x7010_0000` | 64 KiB | Core 0 Program Scratch-Pad RAM (+32 KiB ext/PCACHE at `0x7011_0000`) |
 
-## Build & Link
+## 2. Small Data Area (SDA) Base Register Map
+
+`start_ram.s` initializes all four TriCore EABI Small Data Area base registers before entering `rust_main` / `__rustauto_crt_start`:
+
+| Register | Linker Symbol | ELF Relocation | Matched Sections | Placement (`ram-hil.x`) |
+| :---: | :--- | :--- | :--- | :--- |
+| `A0` | `_SMALL_DATA_` | `R_TRICORE_16SM` | `.sdata`, `.sbss` (and `.*`) | `DSPR0` |
+| `A1` | `_SMALL_DATA2_` | `R_TRICORE_16SB` | `.sdata2`, `.sbss2`, `.srodata`, `.zrodata` | `PSPR0` (`PFLASH00` in Flash builds) |
+| `A8` | `_SMALL_DATA3_` | `R_TRICORE_16S2` | `.sdata3`, `.sbss3`, `.a8data` | `DSPR0` |
+| `A9` | `_SMALL_DATA4_` | `R_TRICORE_16S3` | `.sdata4`, `.sbss4`, `.a9data` | `DSPR0` |
+
+## 3. RAM-Only HIL Memory Layout (`ram-hil.x` — Zero PFLASH Writes)
+
+`ram-hil.x` and `start_ram.s` execute strictly from `PSPR0` (`0x7010_0000..0x7011_0000`, `64 KiB`) and upper `DSPR0` (`0x7003_0000..0x7003_8000`, `32 KiB`), leaving all existing PFLASH firmware intact:
+
+- **`PSPR0` (`0x7010_0000`, 64K)**: `.text._start`, 256B-aligned `.text.trap_table` (`BTV`), 256B-aligned `.text.hv_trap_table` (`BHV`), `.text`, `.rodata`, `.sdata2` (`A1`), `.init_array`, `.fini_array`.
+- **`DSPR0` (`0x7003_0000`, 32K)**: 64B-aligned `.mailbox` (`128 B`), `.sdata` (`A0`), `.sbss`, `.sdata3` (`A8`), `.sbss3`, `.sdata4` (`A9`), `.sbss4`, `.data`, `.bss`, `.heap` (`4 KiB`), `.csa` (`8 KiB`, strictly 64B-aligned), `.stack` (`4 KiB`).
+
+## 4. Build & HIL Targets
 
 ```sh
+# Offline Flash template build
 llvm-mc -triple=tricore-unknown-none-eabi -mcpu=tc4dx -filetype=obj \
   bsp/tricore-tc4xx/start.s -o build/bsp/tricore_tc4xx_start.o
 rustc --target tricore-tc18-unknown-none-eabi --edition 2024 -O \
   -C link-arg=-Tbsp/tricore-tc4xx/memory.x \
   -C link-arg=build/bsp/tricore_tc4xx_start.o \
   app.rs -o app.elf
-```
 
-> **Note:** On real TC4Dx silicon, pair this template with a valid Boot Mode
-> Header (BMHD) in `.boot.bmhd`, disable/service the CPU & safety watchdogs,
-> and configure `BIV`, `BTV`, and `BHV` (hypervisor vector table) before
-> enabling interrupts or virtualization (`VCON0.VEN`).
-
-## RAM-Only HIL Bring-Up (TC4D9XP + winIDEA)
-
-`ram-hil.x` and `start_ram.s` run entirely from `PSPR0` (`0x7010_0000`) and
-upper `DSPR0` (`0x7003_0000..0x7003_8000`) without touching PFLASH, leaving any
-existing flash firmware intact.
-
-```sh
-# Offline build & RAM-only PT_LOAD / DWARF / ISA verification
-make build-tc4d9-hil
+# Host-verified RAM-only HIL ELFs (zero PFLASH PT_LOAD segments)
+make build-tc4d9-hil       # Rust base (f32/f64 DFPU, div64, DSP, fib, CPU_ID/CORE_ID)
+make build-tc4d9-hil-ext   # Rust extended (-O2/-Oz atomics, traps, IEEE-754, SDA, CoreMark)
+make build-tc4d9-hil-hv    # Rust TC1.8 virtualization (+hv, mtdcr/mfdcr, rfh, hvcall)
+make build-tc4d9-hil-c     # Standalone C++17 (tc18 multilib DFPU, RTTI, setjmp, spinlocks, A0/A1 SDA)
 
 # Live execution on connected AURIX TriBoard TC4X9 via iC7mini + winIDEA
-make hil-tc4d9
-
-# Optional flags (e.g. deterministic reset-and-halt before loading RAM)
-make hil-tc4d9 HIL_ARGS="--reset-halt --reboot-flash"
+make hil-tc4d9 hil-tc4d9-ext hil-tc4d9-hv hil-tc4d9-dwarf
 ```
+
+## 5. Verified Live TC4D9XP Silicon Results (`CPU_ID = 0x00c0c031`, `iC7mini` + `winIDEA`)
+
+| Suite | Status | Key Measured Details |
+| :--- | :---: | :--- |
+| Base HIL (`hil-tc4d9.py`) | **12/12 PASS** | `fnv1a`, `mul.u`, TC1.8 `div64`/`rem64`, `f32` (`1H`) & `f64` (`2H`) DFPU, DSP, `fib(10)=55`, live `CPU_ID`/`CORE_ID` |
+| Extended HIL (`hil-tc4d9-ext.py`) | **PASS** | `u32`/`u16`/`u8` atomics (`67`/`40`/`57`), RAM `BTV` `syscall 3`, IEEE-754 edges & `ftohp`/`hptof`, `.sdata` `[a0]`, 24B `sret` |
+| CoreMark-Style (`CCNT` `0xFC04`) | **PASS** | `-O2`: **`33,423 cycles`** / `8,870 B` · `-Oz`: **`143,549 cycles`** / `6,136 B` (**-30.8%** size), `CRC = 0xfa97c4c4` |
+| Virtualization (`+hv`, `hil-tc4d9-hv.py`) | **15/15 PASS** | `VCON0`/`VCON1`/`VCON2`/`BHV`, 64-bit `mtdcr`/`mfdcr` L2 MPU, `VM0` → `rfh` → `VM1` → `hvcall 7`/`42` |
+| DWARF & CSA Unwinding (`hil-tc4d9-dwarf.py`) | **PASS** | Symbols-only `winIDEA`, `fib` BP (`D4=[10,9,8,7]`), 5-deep `PCXI` CSA chain & 6-frame call stack |
+| Standalone C++17 HIL (`build-tc4d9-hil-c`) | **HOST PASS** | `e_flags=0x80000`, RAM-only `PT_LOAD`, DWARF clean, `add.df`/`swap.w`/`[a0]`/`[a1]` (pending next live board session) |
 
 Prerequisites for live HIL:
 - Python venv at `build/venv-hil` with `isystem.connect` installed.
-- `winIDEA` (Snap `latest/edge`, `9.21.389+`) configured with `Emulator=iC7mini`
-  and `SubCPU/SFRName=TC4D9XP` (default workspace `~/Documents/RustAuto.xjrf`).
+- `winIDEA` (Snap `latest/edge`, `9.21.389+`) configured with `Emulator=iC7mini` and `SubCPU/SFRName=TC4D9XP` (default workspace `~/Documents/RustAuto.xjrf`).
+
+> **Note:** On Flash-booted TC4Dx silicon, pair `memory.x` with a valid Boot Mode Header (BMHD) in `.boot.bmhd`, disable/service CPU & safety watchdogs, and configure `BIV`, `BTV`, and `BHV` before enabling interrupts or virtualization (`VCON0.VEN`).

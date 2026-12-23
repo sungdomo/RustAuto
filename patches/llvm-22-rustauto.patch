@@ -704,7 +704,7 @@ index 000000000..4e2a49410
 +}
 diff --git a/clang/lib/CodeGen/Targets/TriCore.cpp b/clang/lib/CodeGen/Targets/TriCore.cpp
 new file mode 100644
-index 000000000..8f491f70e
+index 000000000..5f939cc95
 --- /dev/null
 +++ b/clang/lib/CodeGen/Targets/TriCore.cpp
 @@ -0,0 +1,108 @@
@@ -737,7 +737,7 @@ index 000000000..8f491f70e
 +      return ABIArgInfo::getIgnore();
 +    if (SizeBits <= 32)
 +      return ABIArgInfo::getDirect(I32Ty);
-+    return ABIArgInfo::getDirect(llvm::ArrayType::get(I32Ty, 2));
++    return ABIArgInfo::getDirect(llvm::Type::getInt64Ty(getVMContext()));
 +  }
 +
 +public:

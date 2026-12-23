@@ -38,19 +38,27 @@ Unlike ARM or RISC-V, TriCore `call` and `ret` instructions **automatically** sa
 - **Scalar integers / floats (`<= 32` bits)**: Passed in `d4`, `d5`, `d6`, `d7` in order; additional scalars spill to the stack (4-byte aligned slots).
 - **64-bit scalars (`i64`, `u64`, `f64`)**: Passed in even/odd pairs `e4` (`d4:d5`) or `e6` (`d6:d7`). Note that allocating `d4` blocks `e4` (forcing a subsequent `i64` into `e6`). If neither pair is available, the 64-bit value spills to the stack.
 - **Pointers & references**: Passed **independently** in `a4`, `a5`, `a6`, `a7`; additional pointers spill to the stack.
-- **Aggregates (`struct` / `enum`)**:
-  - Aggregates `<= 4` bytes (or `<= 8` bytes depending on exact scalar/pointer composition) are passed in registers per EABI rules.
-  - Larger aggregates (`> 8` bytes) are passed indirectly via a pointer in `a4`–`a7` (or stack), and large returns use an `sret` pointer passed in `a4` (returned in `a2`).
+- **Aggregates (`struct` / `enum`) — Verified Clang ↔ `rustc` Parity**:
+  - Zero-sized aggregates are ignored.
+  - Single-pointer aggregates (`<= 32` bits, e.g. `struct PtrWrap { int *p; }`) pass/return directly in `a4`–`a7` / `a2`.
+  - Other aggregates `<= 32` bits are coerced to `i32` (`d4`–`d7` / `d2`).
+  - Aggregates `33..=64` bits (including mixed `{ ptr, i32 }`, `{ i32, ptr }`, `{ ptr, ptr }`, `{ u32, u32 }`) are coerced to `i64` in even extended data pairs (`e4`, `e6`, or `e2` return) identically in both Clang (`clang/lib/CodeGen/Targets/TriCore.cpp`) and `rustc` (`rustc_target/src/callconv/tricore.rs`).
+  - Larger aggregates (`> 64` bits) are passed indirectly via a pointer in `a4`–`a7` (or stack), and large returns use an `sret` pointer passed in `a4` (returned in `a2`).
+- **Interrupt Attributes & Non-Local Jumps**:
+  - `__attribute__((tricore_interrupt("isr"|"trap"|"hv")))` emits `svlcx` / `rslcx` + `rfe` (or `rfh` on `+hv`).
+  - Bare-metal `setjmp`/`longjmp` unwinds intermediate CSA frames back onto `FCX`, restores exact caller `PSW` (including `CDC`), `PCXI`, and outer `A11`, and resumes via `ji a3`.
 - **Return Values**:
   - Pointers in `a2`.
   - 32-bit scalars in `d2`.
   - 64-bit scalars in `e2` (`d2:d3`).
 
-## 4. Atomics & Memory Barriers
+## 4. Atomics, Small Data Area & Memory Barriers
 
 - `max-atomic-width = 32` (`core::sync::atomic::Atomic*` up to 32-bit).
-- Lowered using TriCore `cmpswap.w`, `swapmsk.w`, and `ldmst` instructions.
+- Lowered using TriCore `cmpswap.w`, `swap.w`, `swapmsk.w`, and `ldmst` instructions.
 - `Acquire` / `Release` / `SeqCst` orderings emit `dsync` (data synchronization) and `isync` (instruction synchronization) barriers as required by the TriCore memory model.
+- Multi-core 64-bit atomics (`crates/rustauto-atomic64`) use a 16-bucket hashed `swap.w` + `dsync` spinlock table with IRQ-state-preserving `disable`/`restore`.
+- All four Small Data Area bases are emitted by LLVM and linked by LLD: `A0` (`_SMALL_DATA_`, `R_TRICORE_16SM`, `.sdata`/`.sbss`), `A1` (`_SMALL_DATA2_`, `R_TRICORE_16SB`, `.sdata2`/`.sbss2`/`.srodata`/`.zrodata`), `A8` (`_SMALL_DATA3_`, `R_TRICORE_16S2`, `.sdata3`/`.sbss3`/`.a8data`), and `A9` (`_SMALL_DATA4_`, `R_TRICORE_16S3`, `.sdata4`/`.sbss4`/`.a9data`).
 
 ## 5. ELF Metadata & Vendor Toolchain Interop
 

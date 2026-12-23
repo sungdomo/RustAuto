@@ -42,3 +42,21 @@ uint32_t c_vararg_sum(uint32_t n, ...) {
 float c_add_f32(float a, float b) {
   return a + b;
 }
+
+typedef struct {
+  const int32_t *p;
+  int32_t n;
+} MixedPI;
+
+typedef struct {
+  const int32_t *a;
+  const int32_t *b;
+} TwoPtr;
+
+int32_t c_mixed_pi_eval(MixedPI m) {
+  return m.p ? (*m.p + m.n) : m.n;
+}
+
+int32_t c_two_ptr_sum(TwoPtr t) {
+  return (t.a ? *t.a : 0) + (t.b ? *t.b : 0);
+}

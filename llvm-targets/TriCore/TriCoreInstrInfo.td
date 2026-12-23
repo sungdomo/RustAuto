@@ -45,6 +45,9 @@ def SDT_TriCoreHiLo : SDTypeProfile<1, 1, [SDTCisVT<0, i32>, SDTCisVT<1, i32>]>;
 def TriCoreHi : SDNode<"TriCoreISD::HI", SDT_TriCoreHiLo>;
 def TriCoreLo : SDNode<"TriCoreISD::LO", SDT_TriCoreHiLo>;
 def TriCoreSDA : SDNode<"TriCoreISD::SDA", SDT_TriCoreHiLo>;
+def TriCoreSDA2 : SDNode<"TriCoreISD::SDA2", SDT_TriCoreHiLo>;
+def TriCoreSDA3 : SDNode<"TriCoreISD::SDA3", SDT_TriCoreHiLo>;
+def TriCoreSDA4 : SDNode<"TriCoreISD::SDA4", SDT_TriCoreHiLo>;
 
 def SDT_TriCoreCallSeqStart : SDCallSeqStart<[SDTCisVT<0, i32>,
                                               SDTCisVT<1, i32>]>;
@@ -97,6 +100,15 @@ def bollo16sym : Operand<i32> {
 }
 def sda16sym : Operand<i32> {
   let EncoderMethod = "getSda16OpValue";
+}
+def sda16a1sym : Operand<i32> {
+  let EncoderMethod = "getSda16A1OpValue";
+}
+def sda16a8sym : Operand<i32> {
+  let EncoderMethod = "getSda16A8OpValue";
+}
+def sda16a9sym : Operand<i32> {
+  let EncoderMethod = "getSda16A9OpValue";
 }
 
 def simm4_imm  : ImmLeaf<i32, [{ return isInt<4>(Imm); }]>;
@@ -361,6 +373,46 @@ def ST16_h : InstTC16<(outs), (ins AddrRegs:$rs1, DataRegs:$rs2),
   let Inst{15-12} = rs1;
   let mayStore = 1;
 }
+
+def ADD_A16_rr : InstTC16<(outs AddrRegs:$rd), (ins AddrRegs:$rs1, AddrRegs:$rs2),
+                          "add.a $rd, $rs2", []> {
+  bits<4> rd;
+  bits<4> rs2;
+  let Constraints = "$rd = $rs1";
+  let Inst{7-0}   = 0x30;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = rs2;
+}
+
+def ADD_A16_ri : InstTC16<(outs AddrRegs:$rd), (ins AddrRegs:$rs1, simm4:$imm4),
+                          "add.a $rd, $imm4", []> {
+  bits<4> rd;
+  bits<4> imm4;
+  let Constraints = "$rd = $rs1";
+  let Inst{7-0}   = 0xB0;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = imm4;
+}
+
+def LD16_a : InstTC16<(outs AddrRegs:$rd), (ins AddrRegs:$rs1),
+                      "ld.a $rd, [$rs1]", []> {
+  bits<4> rd;
+  bits<4> rs1;
+  let Inst{7-0}   = 0xD4;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = rs1;
+  let mayLoad = 1;
+}
+
+def ST16_a : InstTC16<(outs), (ins AddrRegs:$rs1, AddrRegs:$rs2),
+                      "st.a [$rs1], $rs2", []> {
+  bits<4> rs1;
+  bits<4> rs2;
+  let Inst{7-0}   = 0xF4;
+  let Inst{11-8}  = rs2;
+  let Inst{15-12} = rs1;
+  let mayStore = 1;
+}
 } // Predicates = [OptForSize]
 
 //===----------------------------------------------------------------------===//
@@ -538,6 +590,57 @@ def LEA32_sda : InstTC32<(outs AddrRegs:$rd), (ins sda16sym:$sym),
 
 def : Pat<(TriCoreSDA tglobaladdr:$sym),
           (MOV_D32_ra (LEA32_sda tglobaladdr:$sym))>;
+
+// A1-relative Small Data Area addressing (R_TRICORE_16SB).
+let isCodeGenOnly = 1, Uses = [A1] in
+def LEA32_sda_a1 : InstTC32<(outs AddrRegs:$rd), (ins sda16a1sym:$sym),
+                            "lea $rd, [a1]$sym", []> {
+  bits<4>  rd;
+  bits<16> sym;
+  let Inst{7-0}   = 0xD9;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = 0x1; // A1
+  let Inst{21-16} = sym{5-0};
+  let Inst{27-22} = sym{15-10};
+  let Inst{31-28} = sym{9-6};
+}
+
+def : Pat<(TriCoreSDA2 tglobaladdr:$sym),
+          (MOV_D32_ra (LEA32_sda_a1 tglobaladdr:$sym))>;
+
+// A8-relative Small Data Area addressing (R_TRICORE_16S2).
+let isCodeGenOnly = 1, Uses = [A8] in
+def LEA32_sda_a8 : InstTC32<(outs AddrRegs:$rd), (ins sda16a8sym:$sym),
+                            "lea $rd, [a8]$sym", []> {
+  bits<4>  rd;
+  bits<16> sym;
+  let Inst{7-0}   = 0xD9;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = 0x8; // A8
+  let Inst{21-16} = sym{5-0};
+  let Inst{27-22} = sym{15-10};
+  let Inst{31-28} = sym{9-6};
+}
+
+def : Pat<(TriCoreSDA3 tglobaladdr:$sym),
+          (MOV_D32_ra (LEA32_sda_a8 tglobaladdr:$sym))>;
+
+// A9-relative Small Data Area addressing (R_TRICORE_16S3).
+let isCodeGenOnly = 1, Uses = [A9] in
+def LEA32_sda_a9 : InstTC32<(outs AddrRegs:$rd), (ins sda16a9sym:$sym),
+                            "lea $rd, [a9]$sym", []> {
+  bits<4>  rd;
+  bits<16> sym;
+  let Inst{7-0}   = 0xD9;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = 0x9; // A9
+  let Inst{21-16} = sym{5-0};
+  let Inst{27-22} = sym{15-10};
+  let Inst{31-28} = sym{9-6};
+}
+
+def : Pat<(TriCoreSDA4 tglobaladdr:$sym),
+          (MOV_D32_ra (LEA32_sda_a9 tglobaladdr:$sym))>;
 
 //===----------------------------------------------------------------------===//
 // 32-bit ALU, Multiply, Shifts & Comparisons

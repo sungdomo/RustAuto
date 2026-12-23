@@ -108,4 +108,4 @@ longjmp:
 	ld.w d15, [a4]56
 
 	mov d2, d4
-	.byte 0xDC, 0x03    /* ji a3 */
+	ji a3
