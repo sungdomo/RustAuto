@@ -8,3 +8,7 @@
 !tests/**/*.s
 *.inc
 .DS_Store
+tests/lit/**/Output/
+tests/lit/.lit_test_times.txt
+__pycache__/
+*.pyc
