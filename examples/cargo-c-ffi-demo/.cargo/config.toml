@@ -1,0 +1,31 @@
+[target.tricore-tc162-unknown-none-eabi]
+rustflags = [
+  "-C", "link-arg=-T../../bsp/tricore-tc3xx/qemu-testboard.x",
+  "-C", "link-arg=../../build/bsp/tricore_start_qemu.o",
+  "-L", "native=../../build/cargo-c-ffi/native/tricore-tc162-unknown-none-eabi",
+  "-l", "static=mixed_native",
+]
+
+[target.tricore-tc18-unknown-none-eabi]
+rustflags = [
+  "-C", "link-arg=-T../../bsp/tricore-tc3xx/qemu-testboard.x",
+  "-C", "link-arg=../../build/bsp/tricore_start_qemu.o",
+  "-L", "native=../../build/cargo-c-ffi/native/tricore-tc18-unknown-none-eabi",
+  "-l", "static=mixed_native",
+]
+
+[target.rh850-g3m-unknown-none-eabi]
+rustflags = [
+  "-C", "link-arg=-T../../bsp/rh850-u2x/memory.x",
+  "-C", "link-arg=../../build/bsp/rh850_start.o",
+  "-L", "native=../../build/cargo-c-ffi/native/rh850-g3m-unknown-none-eabi",
+  "-l", "static=mixed_native",
+]
+
+[target.rh850-g4mh-unknown-none-eabi]
+rustflags = [
+  "-C", "link-arg=-T../../bsp/rh850-u2x/memory.x",
+  "-C", "link-arg=../../build/bsp/rh850_start.o",
+  "-L", "native=../../build/cargo-c-ffi/native/rh850-g4mh-unknown-none-eabi",
+  "-l", "static=mixed_native",
+]

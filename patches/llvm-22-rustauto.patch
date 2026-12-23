@@ -816,6 +816,43 @@ index 000000000..8f491f70e
 +CodeGen::createTriCoreTargetCodeGenInfo(CodeGenModule &CGM) {
 +  return std::make_unique<TriCoreTargetCodeGenInfo>(CGM.getTypes());
 +}
+diff --git a/clang/lib/Driver/ToolChain.cpp b/clang/lib/Driver/ToolChain.cpp
+index 77a2c73f0..6e1d46885 100644
+--- a/clang/lib/Driver/ToolChain.cpp
++++ b/clang/lib/Driver/ToolChain.cpp
+@@ -336,6 +336,19 @@ static void getRISCVMultilibFlags(const Driver &D, const llvm::Triple &Triple,
+   Result.push_back(("-mabi=" + riscv::getRISCVABI(Args, Triple)).str());
+ }
+ 
++static void getTriCoreMultilibFlags(const llvm::opt::ArgList &Args,
++                                    Multilib::flags_list &Result) {
++  StringRef CPU = Args.getLastArgValue(clang::options::OPT_mcpu_EQ, "tc37x");
++  Result.push_back("-mcpu=" + CPU.lower());
++}
++
++static void getRH850MultilibFlags(const llvm::opt::ArgList &Args,
++                                  Multilib::flags_list &Result) {
++  StringRef CPU =
++      Args.getLastArgValue(clang::options::OPT_mcpu_EQ, "rh850g4mh");
++  Result.push_back("-mcpu=" + CPU.lower());
++}
++
+ Multilib::flags_list
+ ToolChain::getMultilibFlags(const llvm::opt::ArgList &Args) const {
+   using namespace clang::options;
+@@ -372,6 +385,12 @@ ToolChain::getMultilibFlags(const llvm::opt::ArgList &Args) const {
+   case llvm::Triple::riscv64:
+     getRISCVMultilibFlags(D, Triple, Args, Result);
+     break;
++  case llvm::Triple::tricore:
++    getTriCoreMultilibFlags(Args, Result);
++    break;
++  case llvm::Triple::rh850:
++    getRH850MultilibFlags(Args, Result);
++    break;
+   default:
+     break;
+   }
 diff --git a/clang/lib/Driver/ToolChains/BareMetal.cpp b/clang/lib/Driver/ToolChains/BareMetal.cpp
 index 6574651b7..c42145ffe 100644
 --- a/clang/lib/Driver/ToolChains/BareMetal.cpp

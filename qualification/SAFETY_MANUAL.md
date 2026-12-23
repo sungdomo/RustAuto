@@ -80,7 +80,22 @@ Verified on physical **Infineon AURIX TriBoard TC4X9 (`TC4D9XP`, `CPU_ID = 0x00c
 | TC1.8 virtualization (`+hv`, `hil-tc4d9-hv.py`) | **15/15 PASS** (`VCON0=1`, `VCON1=0` in HV, `BHV=0x70100100`, 64-bit `mtdcr`/`mfdcr` L2 MPU `DPR0`/`CPR0`, `VM0` -> `rfh` -> `VM1` -> `hvcall 7` -> `rfh` resume -> `hvcall 42`, `hv_reply=0x2337`, `guest_post=0x796d`) |
 | winIDEA DWARF + CSA unwinding | **PASS** (symbols-only `downloadWithoutCode`, `fib` BP at `tricore_tc4d9_hil.rs:42`, `D4=[10,9,8,7]`, 5-deep `PCXI` CSA chain + 6-frame `winIDEA` call stack, final `fib(10)=55`) |
 
-## 7. Known Limitations & Mitigations (see `qualification/KNOWN_BUGS.md`)
+## 7. Standalone C11 / C++17 Toolchain & Runtime
+
+- **Multilib Selection (`lib/clang-runtimes/multilib.yaml`)**: Clang `BareMetal` resolves runtime libraries and headers automatically from `--target=` and `-mcpu=`:
+  - TriCore: `tricore/tc162` (`tc27x`, `tc37x`, `tc39x`, soft `f64`) and `tricore/tc18` (`tc49x`, `tc4dx`, hardware IEEE 754-2019 `f64` DFPU + `+hv`).
+  - RH850: `rh850/g3m` (`rh850g3m`, `rh850g3kh`, zero G4MH-only instructions), `rh850/g4mh` (`rh850g4mh`), and `rh850/g4mh-fxu` (`rh850g4mh-fxu`).
+- **Multi-Core Synchronization in `runtime/c`**:
+  - `malloc`/`calloc`/`realloc`/`free`, `std::set_terminate`/`std::get_terminate`, `__cxa_guard_acquire`/`release`/`abort`, and `__cxa_atexit`/`__cxa_finalize` are serialized with acquire/release spinlocks (`runtime/c/src/rustauto_lock.h`) lowering to native `swap.w` + `dsync` (TriCore) and `ldl.w`/`stc.w` + `syncm` (RH850).
+  - `errno` is indexed per core (8 slots) via the weak overridable hook `uint32_t _rustauto_core_id(void)` (default returns `0`). Multi-core applications MUST override `_rustauto_core_id()` to return the hardware core index (`0..7`).
+- **Interrupt Attributes & Non-Local Jumps**:
+  - Hardware ISR ABI attributes: `__attribute__((tricore_interrupt("isr"|"trap"|"hv")))` and `__attribute__((rh850_interrupt("ei"|"fe"|"ei-bank")))`.
+  - Bare-metal `setjmp`/`longjmp` (`<setjmp.h>` with `returns_twice`) unwinds TriCore CSAs and restores caller `PSW.CDC` and outer `A11`; avoid `longjmp` across hardware ISR boundaries and qualify `setjmp` usage with `volatile` locals per ISO C11.
+- **RTTI, Exceptions & LTO**:
+  - Embedded `libc++.a` is compiled with `-frtti -fno-exceptions` and provides Itanium RTTI (`dynamic_cast` across single, multiple, and virtual inheritance). For safety-critical C++17 firmware, compile with `-fno-exceptions` (see `KB-007` in `qualification/KNOWN_BUGS.md`).
+  - Full LTO (`-flto`), ThinLTO (`-flto=thin`), and cross-language Rust+C ThinLTO (`-C linker-plugin-lto -C lto=thin`) are supported via LLD.
+
+## 8. Known Limitations & Mitigations (see `qualification/KNOWN_BUGS.md`)
 
 | ID | Component | Limitation / Scope | Required Mitigation |
 | :--- | :--- | :--- | :--- |

@@ -40,6 +40,7 @@ build_tarball() {
   mkdir -p \
     "${pkg_dir}/targets" \
     "${pkg_dir}/patches" \
+    "${pkg_dir}/cmake" \
     "${pkg_dir}/bsp/tricore-tc3xx" \
     "${pkg_dir}/bsp/tricore-tc4xx" \
     "${pkg_dir}/bsp/rh850-u2x" \
@@ -48,6 +49,7 @@ build_tarball() {
 
   cp "${ROOT_DIR}"/targets/*.json "${pkg_dir}/targets/"
   cp "${ROOT_DIR}"/patches/*.patch "${pkg_dir}/patches/"
+  cp "${ROOT_DIR}"/cmake/*.cmake "${pkg_dir}/cmake/"
   cp "${ROOT_DIR}"/bsp/tricore-tc3xx/* "${pkg_dir}/bsp/tricore-tc3xx/"
   cp "${ROOT_DIR}"/bsp/tricore-tc4xx/* "${pkg_dir}/bsp/tricore-tc4xx/"
   cp "${ROOT_DIR}"/bsp/rh850-u2x/* "${pkg_dir}/bsp/rh850-u2x/"
@@ -76,6 +78,8 @@ build_tarball() {
     cp "${ROOT_DIR}/examples/cargo-nostd-demo/Cargo.toml" "${pkg_dir}/examples/cargo-nostd-demo/"
     cp "${ROOT_DIR}/examples/cargo-nostd-demo/.cargo/config.toml" "${pkg_dir}/examples/cargo-nostd-demo/.cargo/"
     cp "${ROOT_DIR}/examples/cargo-nostd-demo/src/main.rs" "${pkg_dir}/examples/cargo-nostd-demo/src/"
+    cp -a "${ROOT_DIR}/examples/cmake-cpp-demo" "${pkg_dir}/examples/cmake-cpp-demo"
+    cp -a "${ROOT_DIR}/examples/cargo-c-ffi-demo" "${pkg_dir}/examples/cargo-c-ffi-demo"
   fi
 
   cat > "${pkg_dir}/BUILD_METADATA.txt" <<EOF
@@ -83,7 +87,7 @@ Product: RustAuto Compiler Distribution
 Version: ${VERSION}
 LLVM_Baseline: llvmorg-22.1.8
 Rust_Baseline: 1.100.1
-Clang_C_CXX: Standalone C11 / C++17 (compiler-rt + embedded libc/libm/libc++ + crt0)
+Clang_C_CXX: Standalone C11 / C++17 (multilib.yaml: tc162, tc18, g3m, g4mh, g4mh-fxu)
 Source_Date_Epoch: ${SOURCE_DATE_EPOCH}
 Targets: ${TARGETS[*]}
 EOF

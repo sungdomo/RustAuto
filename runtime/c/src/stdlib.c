@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "rustauto_lock.h"
+
 extern char __HEAP_BEGIN[];
 extern char __HEAP_END[];
 
@@ -16,6 +18,7 @@ typedef struct HeapBlock {
 } HeapBlock;
 
 static HeapBlock *g_heap_head;
+static rustauto_spinlock_t g_heap_lock = RUSTAUTO_SPINLOCK_INIT;
 
 static size_t align8(size_t n) { return (n + 7u) & ~(size_t)7u; }
 
@@ -50,7 +53,7 @@ static void split_block(HeapBlock *b, size_t need) {
   }
 }
 
-void *malloc(size_t size) {
+static void *malloc_unlocked(size_t size) {
   if (size == 0)
     return NULL;
   heap_init();
@@ -63,8 +66,18 @@ void *malloc(size_t size) {
       return (uint8_t *)b + hdr;
     }
   }
-  errno = ENOMEM;
   return NULL;
+}
+
+void *malloc(size_t size) {
+  if (size == 0)
+    return NULL;
+  rustauto_spin_lock(&g_heap_lock);
+  void *p = malloc_unlocked(size);
+  rustauto_spin_unlock(&g_heap_lock);
+  if (!p)
+    errno = ENOMEM;
+  return p;
 }
 
 void *calloc(size_t nmemb, size_t size) {
@@ -81,7 +94,7 @@ void *calloc(size_t nmemb, size_t size) {
   return p;
 }
 
-void free(void *ptr) {
+static void free_unlocked(void *ptr) {
   if (!ptr)
     return;
   size_t hdr = align8(sizeof(HeapBlock));
@@ -103,6 +116,14 @@ void free(void *ptr) {
   }
 }
 
+void free(void *ptr) {
+  if (!ptr)
+    return;
+  rustauto_spin_lock(&g_heap_lock);
+  free_unlocked(ptr);
+  rustauto_spin_unlock(&g_heap_lock);
+}
+
 void *realloc(void *ptr, size_t size) {
   if (!ptr)
     return malloc(size);
@@ -110,11 +131,13 @@ void *realloc(void *ptr, size_t size) {
     free(ptr);
     return NULL;
   }
+  rustauto_spin_lock(&g_heap_lock);
   size_t hdr = align8(sizeof(HeapBlock));
   HeapBlock *b = (HeapBlock *)((uint8_t *)ptr - hdr);
   size_t need = align8(size);
   if (b->size >= need) {
     split_block(b, need);
+    rustauto_spin_unlock(&g_heap_lock);
     return ptr;
   }
   if (b->next && b->next->free && b->size + hdr + b->next->size >= need) {
@@ -124,13 +147,18 @@ void *realloc(void *ptr, size_t size) {
     if (b->next)
       b->next->prev = b;
     split_block(b, need);
+    rustauto_spin_unlock(&g_heap_lock);
     return ptr;
   }
-  void *np = malloc(size);
-  if (!np)
+  void *np = malloc_unlocked(size);
+  if (!np) {
+    rustauto_spin_unlock(&g_heap_lock);
+    errno = ENOMEM;
     return NULL;
+  }
   memcpy(np, ptr, b->size);
-  free(ptr);
+  free_unlocked(ptr);
+  rustauto_spin_unlock(&g_heap_lock);
   return np;
 }
 

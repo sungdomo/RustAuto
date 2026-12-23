@@ -1028,3 +1028,11 @@ Register RH850TargetLowering::getExceptionSelectorRegister(
     const Constant *PersonalityFn) const {
   return RH850::R7;
 }
+
+EVT RH850TargetLowering::getSetCCResultType(const DataLayout &DL,
+                                            LLVMContext &Context,
+                                            EVT VT) const {
+  if (!VT.isVector())
+    return getPointerTy(DL);
+  return VT.changeVectorElementTypeToInteger();
+}

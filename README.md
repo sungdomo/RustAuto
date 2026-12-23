@@ -2,7 +2,7 @@
 
 # RustAuto
 
-**Bare-metal Rust (`rustc` + LLVM 22) compiler toolchain for Infineon AURIX TriCore & Renesas RH850**
+**Bare-metal Rust (`rustc`), C11 (`clang`), & C++17 (`clang++`) compiler toolchain for Infineon AURIX TriCore & Renesas RH850**
 
 [![CI](https://github.com/sungdomo/RustAuto/actions/workflows/rustauto-ci.yml/badge.svg)](https://github.com/sungdomo/RustAuto/actions/workflows/rustauto-ci.yml)
 ![rustc 1.100.1](https://img.shields.io/badge/rustc-1.100.1-orange?logo=rust)
@@ -29,8 +29,10 @@
 ```mermaid
 flowchart LR
   RS["Rust no_std Source"] --> RUSTC["rustc 1.100.1 (stage1)"]
+  CC["C11 / C++17 Source"] --> CLANG["clang / clang++ 22 (multilib.yaml)"]
   RUSTC --> LLVM["LLVM 22 (TriCore / RH850)"]
-  LLVM --> LLD["rust-lld (ELF32 + Thunks + e_flags)"]
+  CLANG --> LLVM
+  LLVM --> LLD["lld / rust-lld (ELF32 + LTO + Thunks)"]
   LLD --> ELF["ELF32 + DWARF"]
   ELF --> OBJDUMP["llvm-objdump / dwarfdump"]
   ELF --> QEMU["QEMU tc37x (TC1.6.2)"]
@@ -46,7 +48,19 @@ flowchart LR
 | `rh850-g3m-unknown-none-eabi` | RH850 G3M / G3KH (F1x / U2A) | `rh850g3m` | `0x101501` | FPU (`+fpu`), CC-RH ABI, compressed 16-bit codegen, `gp` SDA, `r29` FP, hardware ISR ABI |
 | `rh850-g4mh-unknown-none-eabi` | RH850 G4MH (U2x) | `rh850g4mh` | `0x301501` (`0x301505` FXU) | `f32`/`f64` FPU, 128-bit FXU FP-SIMD (`+simd`), virtualization (`+hv`), `CALLT`/`CTRET`, `gp` SDA, ISR ABI |
 
-All four targets ship `core`, `alloc`, `compiler_builtins`, software 64-bit atomics (`rustauto-atomic64`), direct ELF32/DWARF linking via `rust-lld`, and native `llvm-objdump` disassembly.
+All four Rust targets ship `core`, `alloc`, `compiler_builtins`, software 64-bit atomics (`rustauto-atomic64`), direct ELF32/DWARF linking via `rust-lld`, and native `llvm-objdump` disassembly.
+
+### Standalone C11 / C++17 & Multilibs (`lib/clang-runtimes/multilib.yaml`)
+
+Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream `compiler-rt` builtins), `crt0.o`, multi-core-safe `libc.a` (`swap.w`+`dsync` / `ldl.w`+`stc.w`+`syncm` spinlocks + weak `_rustauto_core_id()` per-core `errno`), `libm.a`, `libc++.a` (with Itanium RTTI, `__cxa_guard_*` spinlocks, and 21+ C++17 headers), `default.ld`, and target intrinsic headers (`rustauto_tricore.h`, `rustauto_rh850.h`).
+
+| Multilib Dir | Triple | Matched `-mcpu=` | ELF `e_flags` | Runtime Notes |
+| :--- | :--- | :--- | :---: | :--- |
+| `tricore/tc162` | `tricore-unknown-none-eabi` | `tc27x`, `tc37x` (default), `tc39x` | `0x100000` | Single-precision FPU, soft `f64`, 64-CSA `crt0`/`setjmp` |
+| `tricore/tc18` | `tricore-unknown-none-eabi` | `tc49x`, `tc4dx` | `0x80000` | Hardware IEEE 754-2019 `f64` DFPU (`add.df`/`mul.df`) + `+hv` |
+| `rh850/g3m` | `rh850-unknown-none-eabi` | `rh850g3m`, `rh850g3kh` | `0x101501` | G3M/G3KH-safe runtime (zero G4MH-only instructions) |
+| `rh850/g4mh` | `rh850-unknown-none-eabi` | `rh850g4mh` (default) | `0x301501` | G4MH `f32`/`f64` FPU + `+hv` |
+| `rh850/g4mh-fxu` | `rh850-unknown-none-eabi` | `rh850g4mh-fxu` | `0x301505` | G4MH + 128-bit FXU FP-SIMD (`+simd`) |
 
 ## Verification & Silicon Status
 
@@ -73,9 +87,13 @@ All four targets ship `core`, `alloc`, `compiler_builtins`, software 64-bit atom
 
 | Check | Status | Coverage |
 | :--- | :---: | :--- |
-| TableGen & Host Workspace | **PASS** | `TriCore.td` / `RH850.td` verification + 23/23 workspace unit tests (zero external crate deps) |
-| QEMU `tc37x` Execution | **14/14 PASS** | `no_std`, `-Oz`, FPU, atomics, DSP/ISA extensions, CoreMark-style benchmark, Cargo example |
-| Packaging & Reproducibility | **PASS** | Turnkey toolchain staging (`build/toolchain`), Cargo `#![no_std]` builds, SHA-256 release archive |
+| TableGen & Host Workspace | **PASS** | `TriCore.td` / `RH850.td` verification + 24/24 workspace unit tests (zero external crate deps) |
+| `llvm-lit` Regression Suite | **PASS** | Target ABI, interrupt attributes, freestanding headers, and `multilib.yaml` selection |
+| C/C++17 Differential Torture | **84/84 PASS** | 28 C11/C++17 tests × (`-O0`, `-O2`, `-Oz`) live on QEMU `tc37x` + `tc49x`/`fxu` ELF+DWARF |
+| Randomized C11 Fuzzer | **100/100 PASS** | Deterministic UB-free C11 (`-O2` & `-Oz`) bit-exact on QEMU `tc37x` + RH850 ELF |
+| Full / Thin / Cross-Lang LTO | **PASS** | C11, C++17 (`-flto`/`-flto=thin`), and Rust+C (`-C linker-plugin-lto`) on QEMU `tc37x` + RH850 |
+| Turnkey CMake & Cargo FFI | **PASS** | CMake toolchain files (`tc37x`/`tc49x`/`g3m`/`g4mh`) + mixed Rust+C+C++17 Cargo demo |
+| Packaging & Reproducibility | **PASS** | Turnkey toolchain (`rustc`, `clang`/`clang++`, `lld`, 5 multilibs), SHA-256 release archive |
 
 ## Quickstart
 
@@ -83,8 +101,13 @@ All four targets ship `core`, `alloc`, `compiler_builtins`, software 64-bit atom
 
 ```bash
 make all                  # Check host tools, verify TableGen, run workspace & QEMU tc37x tests
-make install-toolchain    # Stage turnkey toolchain + 4-target sysroots in build/toolchain
+make install-toolchain    # Stage rustc + clang/clang++ + lld + 4 Rust sysroots + 5 C/C++ multilibs
+make test-standalone-c    # Standalone C11/C++17 (RTTI, setjmp, multi-core errno/locks, all 5 multilibs)
+make test-cmake-example   # Build examples/cmake-cpp-demo via cmake/*.cmake & run tc37x on QEMU
 make test-cargo-example   # Build examples/cargo-nostd-demo for TriCore & RH850
+make test-cargo-c-ffi     # Build mixed Rust+C+C++17 Cargo crate & run tc37x on QEMU
+make test-lto             # Verify Full LTO, ThinLTO & cross-language Rust+C ThinLTO
+make test-c-fuzz          # Run 100 deterministic UB-free C11 differential fuzz programs
 make package-release      # Build reproducible release archive + SHA-256 manifest
 ```
 
@@ -140,8 +163,12 @@ RustAuto/
 │   ├── tricore-tc3xx/          # AURIX TC3xx linker scripts + TASKING .lsl mapping
 │   ├── tricore-tc4xx/          # AURIX TC4Dx Flash & RAM-only HIL linker scripts/startup
 │   └── rh850-u2x/              # RH850 U2x Flash & RAM-only U2B24E HIL linker scripts/startup
+├── cmake/                      # Ready-to-use CMake toolchain files (TriCore / RH850)
+├── runtime/c/                  # Standalone C11/C++17 crt0, linker scripts, libc/libm/libc++, headers
 ├── examples/
-│   └── cargo-nostd-demo/       # Multi-target no_std Cargo example
+│   ├── cargo-nostd-demo/       # Multi-target no_std Cargo example
+│   ├── cargo-c-ffi-demo/       # Mixed Rust + C11 + C++17 Cargo FFI example (build-native.sh + Cargo)
+│   └── cmake-cpp-demo/         # CMake C11 static library + C++17 executable example
 ├── tests/                      # LLVM IR codegen, rustc, ISA, ABI, FPU, HIL & validation suites
 ├── docs/                       # Architecture, roadmap & ABI specifications
 ├── qualification/              # ISO 26262-8 TCL plan, safety manual, matrix & known bugs

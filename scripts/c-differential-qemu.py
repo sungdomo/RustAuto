@@ -146,16 +146,28 @@ def run_single_test(
     expected = int(subprocess.check_output([host_bin], text=True).strip())
 
     tc_rt = os.path.join(
-        ROOT, "build/llvm-rustc/lib/clang/22/lib/tricore-unknown-none-eabi/libclang_rt.builtins.a"
+        ROOT, "build/llvm-rustc/lib/clang-runtimes/tricore/tc162/lib/libclang_rt.builtins.a"
     )
     tc_libc = os.path.join(
-        ROOT, "build/llvm-rustc/lib/clang-runtimes/tricore-unknown-none-eabi/lib/libc.a"
+        ROOT, "build/llvm-rustc/lib/clang-runtimes/tricore/tc162/lib/libc.a"
+    )
+    tc49_rt = os.path.join(
+        ROOT, "build/llvm-rustc/lib/clang-runtimes/tricore/tc18/lib/libclang_rt.builtins.a"
+    )
+    tc49_libc = os.path.join(
+        ROOT, "build/llvm-rustc/lib/clang-runtimes/tricore/tc18/lib/libc.a"
     )
     rh_rt = os.path.join(
-        ROOT, "build/llvm-rustc/lib/clang/22/lib/rh850-unknown-none-eabi/libclang_rt.builtins.a"
+        ROOT, "build/llvm-rustc/lib/clang-runtimes/rh850/g4mh/lib/libclang_rt.builtins.a"
     )
     rh_libc = os.path.join(
-        ROOT, "build/llvm-rustc/lib/clang-runtimes/rh850-unknown-none-eabi/lib/libc.a"
+        ROOT, "build/llvm-rustc/lib/clang-runtimes/rh850/g4mh/lib/libc.a"
+    )
+    fxu_rt = os.path.join(
+        ROOT, "build/llvm-rustc/lib/clang-runtimes/rh850/g4mh-fxu/lib/libclang_rt.builtins.a"
+    )
+    fxu_libc = os.path.join(
+        ROOT, "build/llvm-rustc/lib/clang-runtimes/rh850/g4mh-fxu/lib/libc.a"
     )
     tc_lds = os.path.join(ROOT, "bsp/tricore-tc3xx/qemu-testboard.x")
     rh_lds = os.path.join(ROOT, "bsp/rh850-u2x/memory.x")
@@ -211,7 +223,7 @@ def run_single_test(
     subprocess.check_call(
         [
             LLD, "-flavor", "gnu", "--gc-sections", "-T", tc49_lds,
-            tc49_start, tc49_obj, tc_libc, tc_rt, "-o", tc49_elf,
+            tc49_start, tc49_obj, tc49_libc, tc49_rt, "-o", tc49_elf,
         ]
     )
     subprocess.check_call([DWARFDUMP, "--verify", tc49_elf], stdout=subprocess.DEVNULL)
@@ -229,7 +241,7 @@ def run_single_test(
     subprocess.check_call(
         [
             LLD, "-flavor", "gnu", "--gc-sections", "-T", rh_lds,
-            rh_start, fxu_obj, rh_libc, rh_rt, "-o", fxu_elf,
+            rh_start, fxu_obj, fxu_libc, fxu_rt, "-o", fxu_elf,
         ]
     )
     subprocess.check_call([DWARFDUMP, "--verify", fxu_elf], stdout=subprocess.DEVNULL)

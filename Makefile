@@ -23,7 +23,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c build-llc build-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv hil-tc4d9-dwarf test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
+.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-lto test-c-fuzz build-llc build-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv hil-tc4d9-dwarf test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
 
 all: check-env check-patches verify-tblgen test
 
@@ -745,19 +745,41 @@ test-standalone-c: install-toolchain
 	c++ -std=c++17 -O2 -Wall -Werror tests/clang/standalone/standalone_cpp_app.cpp -lm -o build/clang-standalone/host_cpp
 	c++ -std=c++17 -O2 -Wall -Werror tests/clang/standalone/standalone_cpp_full_app.cpp -lm -o build/clang-standalone/host_cpp_full
 	build/toolchain/bin/clang --target=tricore-unknown-none-eabi -O2 -g -Wall -Werror tests/clang/standalone/standalone_c_app.c -lm -o build/clang-standalone/c_tc37.elf
+	build/toolchain/bin/clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -g -Wall -Werror tests/clang/standalone/standalone_c_app.c -lm -o build/clang-standalone/c_tc49.elf
+	build/toolchain/bin/clang --target=rh850-unknown-none-eabi -mcpu=rh850g3m -O2 -g -Wall -Werror tests/clang/standalone/standalone_c_app.c -lm -o build/clang-standalone/c_rh850g3m.elf
 	build/toolchain/bin/clang --target=rh850-unknown-none-eabi -O2 -g -Wall -Werror tests/clang/standalone/standalone_c_app.c -lm -o build/clang-standalone/c_rh850.elf
+	build/toolchain/bin/clang --target=rh850-unknown-none-eabi -mcpu=rh850g4mh-fxu -O2 -g -Wall -Werror tests/clang/standalone/standalone_c_app.c -lm -o build/clang-standalone/c_rh850fxu.elf
+	build/toolchain/bin/clang --target=tricore-unknown-none-eabi -O2 -g -Wall -Werror tests/clang/standalone/multicore_runtime_test.c -o build/clang-standalone/mc_tc37.elf
+	build/toolchain/bin/clang --target=rh850-unknown-none-eabi -O2 -g -Wall -Werror tests/clang/standalone/multicore_runtime_test.c -o build/clang-standalone/mc_rh850.elf
 	build/toolchain/bin/clang++ --target=tricore-unknown-none-eabi -std=c++17 -fno-exceptions -fno-rtti -O2 -g -Wall -Werror tests/clang/standalone/standalone_cpp_app.cpp -o build/clang-standalone/cpp_tc37.elf
 	build/toolchain/bin/clang++ --target=rh850-unknown-none-eabi -std=c++17 -fno-exceptions -fno-rtti -O2 -g -Wall -Werror tests/clang/standalone/standalone_cpp_app.cpp -o build/clang-standalone/cpp_rh850.elf
 	build/toolchain/bin/clang++ --target=tricore-unknown-none-eabi -std=c++17 -O2 -g -Wall -Werror tests/clang/standalone/standalone_cpp_full_app.cpp -o build/clang-standalone/cpp_full_tc37.elf
 	build/toolchain/bin/clang++ --target=rh850-unknown-none-eabi -std=c++17 -O2 -g -Wall -Werror tests/clang/standalone/standalone_cpp_full_app.cpp -o build/clang-standalone/cpp_full_rh850.elf
 	readelf -h build/clang-standalone/c_tc37.elf | grep -q "0x100000"
+	readelf -h build/clang-standalone/c_tc49.elf | grep -q "0x80000"
+	readelf -h build/clang-standalone/c_rh850g3m.elf | grep -q "0x101501"
 	readelf -h build/clang-standalone/c_rh850.elf | grep -q "0x301501"
+	readelf -h build/clang-standalone/c_rh850fxu.elf | grep -q "0x301505"
+	readelf -h build/clang-standalone/mc_tc37.elf | grep -q "0x100000"
+	readelf -h build/clang-standalone/mc_rh850.elf | grep -q "0x301501"
 	readelf -h build/clang-standalone/cpp_tc37.elf | grep -q "0x100000"
 	readelf -h build/clang-standalone/cpp_rh850.elf | grep -q "0x301501"
 	readelf -h build/clang-standalone/cpp_full_tc37.elf | grep -q "0x100000"
 	readelf -h build/clang-standalone/cpp_full_rh850.elf | grep -q "0x301501"
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/toolchain/lib/clang-runtimes/tricore/tc18/lib/libm.a | grep -qE "add\.df|mul\.df|sub\.df"
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/toolchain/lib/clang-runtimes/tricore/tc162/lib/libc.a | grep -q "swap\.w"
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/toolchain/lib/clang-runtimes/tricore/tc162/lib/libc++.a | grep -q "swap\.w"
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=rh850g3m build/toolchain/lib/clang-runtimes/rh850/g3m/lib/libc.a | grep -q "ldl\.w"
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=rh850g4mh build/toolchain/lib/clang-runtimes/rh850/g4mh/lib/libc++.a | grep -q "ldl\.w"
+	! build/llvm-rustc/bin/llvm-nm -u build/toolchain/lib/clang-runtimes/tricore/tc162/lib/libc.a | grep -q "__atomic_"
+	! build/llvm-rustc/bin/llvm-nm -u build/toolchain/lib/clang-runtimes/rh850/g3m/lib/libc.a | grep -q "__atomic_"
 	$(LLVM_DWARFDUMP) --verify build/clang-standalone/c_tc37.elf
+	$(LLVM_DWARFDUMP) --verify build/clang-standalone/c_tc49.elf
+	$(LLVM_DWARFDUMP) --verify build/clang-standalone/c_rh850g3m.elf
 	$(LLVM_DWARFDUMP) --verify build/clang-standalone/c_rh850.elf
+	$(LLVM_DWARFDUMP) --verify build/clang-standalone/c_rh850fxu.elf
+	$(LLVM_DWARFDUMP) --verify build/clang-standalone/mc_tc37.elf
+	$(LLVM_DWARFDUMP) --verify build/clang-standalone/mc_rh850.elf
 	$(LLVM_DWARFDUMP) --verify build/clang-standalone/cpp_tc37.elf
 	$(LLVM_DWARFDUMP) --verify build/clang-standalone/cpp_rh850.elf
 	$(LLVM_DWARFDUMP) --verify build/clang-standalone/cpp_full_tc37.elf
@@ -772,10 +794,84 @@ test-standalone-c: install-toolchain
 	assert gcpp==ecpp, f"Standalone C++17 mismatch: tc37x d2={gcpp} != host={ecpp}"; \
 	pc3=m.find_symbol("build/clang-standalone/cpp_full_tc37.elf","_halt"); gfull=m.run_qemu_tricore("build/clang-standalone/cpp_full_tc37.elf",pc3); \
 	assert gfull==efull, f"Standalone full C++17 mismatch: tc37x d2={gfull} != host={efull}"; \
+	pc4=m.find_symbol("build/clang-standalone/mc_tc37.elf","_halt"); gmc=m.run_qemu_tricore("build/clang-standalone/mc_tc37.elf",pc4); \
+	assert gmc==72, f"Multi-core runtime mismatch: tc37x d2={gmc} != 72"; \
 	print(f"Standalone turnkey C11 QEMU tc37x PASS: d2={gc} == host={ec}"); \
 	print(f"Standalone turnkey C++17 QEMU tc37x PASS: d2={gcpp} == host={ecpp}"); \
-	print(f"Standalone turnkey full C++17 (RTTI+EH+setjmp+STL+math) QEMU tc37x PASS: d2={gfull} == host={efull}")' "$$exp_c" "$$exp_cpp" "$$exp_full"
-	@echo "Standalone turnkey C11 & C++17 compiler tests passed for TriCore and RH850."
+	print(f"Standalone turnkey full C++17 (RTTI+EH+setjmp+STL+math) QEMU tc37x PASS: d2={gfull} == host={efull}"); \
+	print(f"Standalone multi-core lock + per-core errno QEMU tc37x PASS: d2={gmc} == 72")' "$$exp_c" "$$exp_cpp" "$$exp_full"
+	@echo "Standalone turnkey C11 & C++17 multilib compiler tests passed for TriCore and RH850."
+
+test-cmake-example: install-toolchain
+	@mkdir -p build/cmake-demo
+	c++ -std=c++17 -O2 -Wall -Werror examples/cmake-cpp-demo/src/dsp_c.c examples/cmake-cpp-demo/src/main.cpp -lm -o build/cmake-demo/host_demo
+	@set -e; \
+	for spec in "tricore-rustauto.cmake:tc37x:0x100000" "tricore-rustauto.cmake:tc49x:0x80000" "rh850-rustauto.cmake:rh850g3m:0x101501" "rh850-rustauto.cmake:rh850g4mh:0x301501"; do \
+		tc="$${spec%%:*}"; rest="$${spec#*:}"; cpu="$${rest%%:*}"; ef="$${rest#*:}"; \
+		bdir="build/cmake-demo/$$cpu"; \
+		rm -rf "$$bdir"; \
+		cmake -S examples/cmake-cpp-demo -B "$$bdir" -DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" -DRUSTAUTO_CPU="$$cpu" -DCMAKE_BUILD_TYPE=Release >/dev/null; \
+		cmake --build "$$bdir" -j$$(nproc) >/dev/null; \
+		readelf -h "$$bdir/cmake_cpp_demo.elf" | grep -q "$$ef"; \
+		$(LLVM_DWARFDUMP) --verify "$$bdir/cmake_cpp_demo.elf"; \
+		echo "[cmake-demo] $$cpu ($${ef}) built + DWARF OK"; \
+	done; \
+	set +e; build/cmake-demo/host_demo; exp=$$?; set -e; \
+	python3 -c 'import sys, importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); exp=int(sys.argv[1]); elf="build/cmake-demo/tc37x/cmake_cpp_demo.elf"; pc=m.find_symbol(elf,"_halt"); got=m.run_qemu_tricore(elf,pc); assert got==exp, f"CMake demo mismatch: {got} != {exp}"; print(f"CMake demo QEMU tc37x PASS: d2={got} == host={exp}")' "$$exp"
+
+test-cargo-c-ffi: test-link install-toolchain
+	@mkdir -p build/validation
+	RUSTAUTO_TOOLCHAIN_DIR="$(CURDIR)/build/toolchain" bash examples/cargo-c-ffi-demo/build-native.sh tricore-tc162-unknown-none-eabi build/cargo-c-ffi/native/tricore-tc162-unknown-none-eabi
+	RUSTAUTO_TOOLCHAIN_DIR="$(CURDIR)/build/toolchain" bash examples/cargo-c-ffi-demo/build-native.sh rh850-g4mh-unknown-none-eabi build/cargo-c-ffi/native/rh850-g4mh-unknown-none-eabi
+	(cd examples/cargo-c-ffi-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-c-ffi" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" RUSTAUTO_TOOLCHAIN_DIR="$(CURDIR)/build/toolchain" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target tricore-tc162-unknown-none-eabi)
+	(cd examples/cargo-c-ffi-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-c-ffi" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" RUSTAUTO_TOOLCHAIN_DIR="$(CURDIR)/build/toolchain" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target rh850-g4mh-unknown-none-eabi)
+	cp -f build/cargo-c-ffi/tricore-tc162-unknown-none-eabi/release/cargo-c-ffi-demo build/validation/cargo_c_ffi.tricore.elf
+	cp -f build/cargo-c-ffi/rh850-g4mh-unknown-none-eabi/release/cargo-c-ffi-demo build/validation/cargo_c_ffi.rh850.elf
+	readelf -h build/validation/cargo_c_ffi.tricore.elf | grep -q "0x100000"
+	readelf -h build/validation/cargo_c_ffi.rh850.elf | grep -q "0x301501"
+	$(LLVM_DWARFDUMP) --verify build/validation/cargo_c_ffi.tricore.elf
+	$(LLVM_DWARFDUMP) --verify build/validation/cargo_c_ffi.rh850.elf
+	python3 -c 'import sys, importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); elf="build/validation/cargo_c_ffi.tricore.elf"; pc=m.find_symbol(elf,"_halt"); got=m.run_qemu_tricore(elf,pc); assert got==182, f"Cargo C/C++ FFI mismatch: {got} != 182"; print(f"Cargo mixed Rust+C+C++17 FFI QEMU tc37x PASS: d2={got} == 182")'
+
+test-lto: test-link install-toolchain
+	@mkdir -p build/clang-lto
+	cc -O2 -Wall -Werror tests/clang/lto/lto_c_lib.c tests/clang/lto/lto_c_main.c -o build/clang-lto/host_c
+	c++ -std=c++17 -O2 -Wall -Werror tests/clang/lto/lto_cpp_lib.cpp tests/clang/lto/lto_cpp_main.cpp -o build/clang-lto/host_cpp
+	@set -e; \
+	for mode in "-flto" "-flto=thin"; do \
+		tag=$$(echo "$$mode" | tr -d -- '-='); \
+		build/toolchain/bin/clang --target=tricore-unknown-none-eabi -mcpu=tc37x -O2 -g $$mode tests/clang/lto/lto_c_lib.c tests/clang/lto/lto_c_main.c -o build/clang-lto/c_tc37_$$tag.elf; \
+		build/toolchain/bin/clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -g $$mode tests/clang/lto/lto_c_lib.c tests/clang/lto/lto_c_main.c -o build/clang-lto/c_tc49_$$tag.elf; \
+		build/toolchain/bin/clang --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -O2 -g $$mode tests/clang/lto/lto_c_lib.c tests/clang/lto/lto_c_main.c -o build/clang-lto/c_rh850_$$tag.elf; \
+		build/toolchain/bin/clang++ --target=tricore-unknown-none-eabi -mcpu=tc37x -std=c++17 -fno-exceptions -fno-rtti -O2 -g $$mode tests/clang/lto/lto_cpp_lib.cpp tests/clang/lto/lto_cpp_main.cpp -o build/clang-lto/cpp_tc37_$$tag.elf; \
+		build/toolchain/bin/clang++ --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -std=c++17 -fno-exceptions -fno-rtti -O2 -g $$mode tests/clang/lto/lto_cpp_lib.cpp tests/clang/lto/lto_cpp_main.cpp -o build/clang-lto/cpp_rh850_$$tag.elf; \
+		readelf -h build/clang-lto/c_tc49_$$tag.elf | grep -q "0x80000"; \
+		readelf -h build/clang-lto/c_rh850_$$tag.elf | grep -q "0x301501"; \
+		readelf -h build/clang-lto/cpp_rh850_$$tag.elf | grep -q "0x301501"; \
+		$(LLVM_DWARFDUMP) --verify build/clang-lto/c_tc37_$$tag.elf; \
+		$(LLVM_DWARFDUMP) --verify build/clang-lto/c_tc49_$$tag.elf; \
+		$(LLVM_DWARFDUMP) --verify build/clang-lto/c_rh850_$$tag.elf; \
+		$(LLVM_DWARFDUMP) --verify build/clang-lto/cpp_tc37_$$tag.elf; \
+		$(LLVM_DWARFDUMP) --verify build/clang-lto/cpp_rh850_$$tag.elf; \
+	done
+	build/toolchain/bin/clang --target=tricore-unknown-none-eabi -mcpu=tc37x -ffreestanding -O2 -g -flto=thin -c tests/clang/lto/lto_ffi_c.c -o build/clang-lto/ffi_c_tc37.bc.o
+	build/toolchain/bin/clang --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -ffreestanding -O2 -g -flto=thin -c tests/clang/lto/lto_ffi_c.c -o build/clang-lto/ffi_c_rh850.bc.o
+	build/toolchain/bin/rustc --target tricore-tc162-unknown-none-eabi --edition 2024 -O -g -C linker-plugin-lto -C lto=thin -L build/toolchain/lib/rustlib/tricore-tc162-unknown-none-eabi/lib --extern core=build/toolchain/lib/rustlib/tricore-tc162-unknown-none-eabi/lib/libcore.rlib --extern compiler_builtins=build/toolchain/lib/rustlib/tricore-tc162-unknown-none-eabi/lib/libcompiler_builtins.rlib -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o -C link-arg=build/clang-lto/ffi_c_tc37.bc.o tests/clang/lto/lto_ffi_rust.rs -o build/clang-lto/ffi_tc37_thinlto.elf
+	build/toolchain/bin/rustc --target rh850-g4mh-unknown-none-eabi --edition 2024 -O -g -C linker-plugin-lto -C lto=thin -L build/toolchain/lib/rustlib/rh850-g4mh-unknown-none-eabi/lib --extern core=build/toolchain/lib/rustlib/rh850-g4mh-unknown-none-eabi/lib/libcore.rlib --extern compiler_builtins=build/toolchain/lib/rustlib/rh850-g4mh-unknown-none-eabi/lib/libcompiler_builtins.rlib -C link-arg=-Tbsp/rh850-u2x/memory.x -C link-arg=build/bsp/rh850_start.o -C link-arg=build/clang-lto/ffi_c_rh850.bc.o tests/clang/lto/lto_ffi_rust.rs -o build/clang-lto/ffi_rh850_thinlto.elf
+	readelf -h build/clang-lto/ffi_tc37_thinlto.elf | grep -q "0x100000"
+	readelf -h build/clang-lto/ffi_rh850_thinlto.elf | grep -q "0x301501"
+	$(LLVM_DWARFDUMP) --verify build/clang-lto/ffi_tc37_thinlto.elf
+	$(LLVM_DWARFDUMP) --verify build/clang-lto/ffi_rh850_thinlto.elf
+	@set -e; \
+	printf '#include <stdio.h>\n#include <stdint.h>\nint main(void){ uint32_t h=((uint32_t)(9*19+14*7))^0x55AAu; for(uint32_t i=0;i<4u;++i) h=(h<<3)^(h>>2)^(i+11u); printf("%%u\\n",(h%%120u)+9u); return 0; }\n' > build/clang-lto/ffi_host.c; \
+	cc -O2 build/clang-lto/ffi_host.c -o build/clang-lto/ffi_host; \
+	effi=$$(build/clang-lto/ffi_host); \
+	set +e; build/clang-lto/host_c; ec=$$?; build/clang-lto/host_cpp; ecpp=$$?; set -e; \
+	python3 -c 'import sys, importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); ec, ecpp, effi = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]); cases=[("build/clang-lto/c_tc37_flto.elf",ec,"C11 Full LTO"),("build/clang-lto/c_tc37_fltothin.elf",ec,"C11 ThinLTO"),("build/clang-lto/cpp_tc37_flto.elf",ecpp,"C++17 Full LTO"),("build/clang-lto/cpp_tc37_fltothin.elf",ecpp,"C++17 ThinLTO"),("build/clang-lto/ffi_tc37_thinlto.elf",effi,"Cross-lang Rust+C ThinLTO")]; [((got:=m.run_qemu_tricore(p,m.find_symbol(p,"_halt"))), (_ for _ in ()).throw(AssertionError(f"{lbl} mismatch: {got} != {exp}")) if got!=exp else print(f"{lbl} QEMU tc37x PASS: d2={got} == expected={exp}")) for p,exp,lbl in cases]' "$$ec" "$$ecpp" "$$effi"
+	@echo "LTO verification (Full LTO, ThinLTO, cross-language Rust+C ThinLTO) passed."
+
+test-c-fuzz: install-toolchain
+	python3 scripts/c-fuzz-qemu.py --count $(or $(FUZZ_COUNT),100) --seed $(or $(FUZZ_SEED),20261223)
 
 test-installed-c-ffi: install-toolchain
 	@mkdir -p build/clang-installed build/bsp

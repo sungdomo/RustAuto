@@ -11,9 +11,14 @@ extern void (*__fini_array_end[])(void);
 extern void __cxa_finalize(void *dso) __attribute__((weak));
 extern int __cxa_atexit(void (*func)(void *), void *arg, void *dso) __attribute__((weak));
 
-static int g_errno;
+#define RUSTAUTO_MAX_CORES 8u
+static int g_errno[RUSTAUTO_MAX_CORES];
 
-int *__errno_location(void) { return &g_errno; }
+__attribute__((weak)) uint32_t _rustauto_core_id(void) { return 0u; }
+
+int *__errno_location(void) {
+  return &g_errno[_rustauto_core_id() & (RUSTAUTO_MAX_CORES - 1u)];
+}
 
 static void call_atexit_thunk(void *fn) {
   ((void (*)(void))fn)();
