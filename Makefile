@@ -23,7 +23,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-llc build-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv hil-tc4d9-dwarf test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
+.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c build-llc build-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv hil-tc4d9-dwarf test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
 
 all: check-env check-patches verify-tblgen test
 
@@ -415,7 +415,7 @@ build-tricore-hal: build-sysroot
 	done
 	@echo "TriCore HAL crate (rustauto_tricore) built for all TriCore targets."
 
-install-toolchain: build-sysroot build-atomic64 build-rh850-hal build-tricore-hal
+install-toolchain: build-sysroot build-atomic64 build-rh850-hal build-tricore-hal build-c-runtime
 	bash scripts/install-toolchain.sh
 
 test-isa-ext: test-link build-atomic64
@@ -651,7 +651,7 @@ test-cargo-example: test-link install-toolchain
 	$(LLVM_DWARFDUMP) --verify build/validation/cargo_nostd_demo.rh850.elf
 	@echo "Turnkey Cargo #![no_std] builds passed for TriCore and RH850."
 
-package-toolchain: build-sysroot build-atomic64 build-rh850-hal build-tricore-hal
+package-toolchain: build-sysroot build-atomic64 build-rh850-hal build-tricore-hal build-c-runtime
 	bash scripts/package-release.sh --with-toolchain build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz
 	(cd build/release && sha256sum rustauto-0.4.0-linux-x86_64-full.tar.gz > rustauto-0.4.0-linux-x86_64-full.tar.gz.sha256)
 	@echo "Self-contained toolchain tarball built."
@@ -733,8 +733,39 @@ test-c-ffi: build-sysroot
 	python3 -c 'import sys; sys.path.insert(0,"scripts"); import importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); pc=m.find_symbol("build/clang/ffi_tc37.elf","_halt"); got=m.run_qemu_tricore("build/clang/ffi_tc37.elf",pc); assert got==272, f"FFI mismatch: got {got}, expected 272"; print(f"C<->Rust FFI QEMU tc37x PASS: d2={got}")'
 	@echo "C <-> Rust FFI tests passed (TriCore QEMU + RH850 ELF/DWARF)."
 
-test-c-diff: build-sysroot
+build-c-runtime:
+	python3 scripts/build-c-runtime.py
+
+test-c-diff: build-c-runtime
 	python3 scripts/c-differential-qemu.py
+
+test-standalone-c: install-toolchain
+	@mkdir -p build/clang-standalone
+	cc -O2 -Wall -Werror tests/clang/standalone/standalone_c_app.c -lm -o build/clang-standalone/host_c
+	c++ -std=c++17 -O2 -Wall -Werror tests/clang/standalone/standalone_cpp_app.cpp -lm -o build/clang-standalone/host_cpp
+	build/toolchain/bin/clang --target=tricore-unknown-none-eabi -O2 -g -Wall -Werror tests/clang/standalone/standalone_c_app.c -lm -o build/clang-standalone/c_tc37.elf
+	build/toolchain/bin/clang --target=rh850-unknown-none-eabi -O2 -g -Wall -Werror tests/clang/standalone/standalone_c_app.c -lm -o build/clang-standalone/c_rh850.elf
+	build/toolchain/bin/clang++ --target=tricore-unknown-none-eabi -std=c++17 -fno-exceptions -fno-rtti -O2 -g -Wall -Werror tests/clang/standalone/standalone_cpp_app.cpp -o build/clang-standalone/cpp_tc37.elf
+	build/toolchain/bin/clang++ --target=rh850-unknown-none-eabi -std=c++17 -fno-exceptions -fno-rtti -O2 -g -Wall -Werror tests/clang/standalone/standalone_cpp_app.cpp -o build/clang-standalone/cpp_rh850.elf
+	readelf -h build/clang-standalone/c_tc37.elf | grep -q "0x100000"
+	readelf -h build/clang-standalone/c_rh850.elf | grep -q "0x301501"
+	readelf -h build/clang-standalone/cpp_tc37.elf | grep -q "0x100000"
+	readelf -h build/clang-standalone/cpp_rh850.elf | grep -q "0x301501"
+	$(LLVM_DWARFDUMP) --verify build/clang-standalone/c_tc37.elf
+	$(LLVM_DWARFDUMP) --verify build/clang-standalone/c_rh850.elf
+	$(LLVM_DWARFDUMP) --verify build/clang-standalone/cpp_tc37.elf
+	$(LLVM_DWARFDUMP) --verify build/clang-standalone/cpp_rh850.elf
+	@set -e; \
+	set +e; build/clang-standalone/host_c; exp_c=$$?; build/clang-standalone/host_cpp; exp_cpp=$$?; set -e; \
+	python3 -c 'import sys, importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); \
+	ec, ecpp = int(sys.argv[1]), int(sys.argv[2]); \
+	pc1=m.find_symbol("build/clang-standalone/c_tc37.elf","_halt"); gc=m.run_qemu_tricore("build/clang-standalone/c_tc37.elf",pc1); \
+	assert gc==ec, f"Standalone C mismatch: tc37x d2={gc} != host={ec}"; \
+	pc2=m.find_symbol("build/clang-standalone/cpp_tc37.elf","_halt"); gcpp=m.run_qemu_tricore("build/clang-standalone/cpp_tc37.elf",pc2); \
+	assert gcpp==ecpp, f"Standalone C++17 mismatch: tc37x d2={gcpp} != host={ecpp}"; \
+	print(f"Standalone turnkey C11 QEMU tc37x PASS: d2={gc} == host={ec}"); \
+	print(f"Standalone turnkey C++17 QEMU tc37x PASS: d2={gcpp} == host={ecpp}")' "$$exp_c" "$$exp_cpp"
+	@echo "Standalone turnkey C11 & C++17 compiler tests passed for TriCore and RH850."
 
 test-installed-c-ffi: install-toolchain
 	@mkdir -p build/clang-installed build/bsp

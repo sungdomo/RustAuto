@@ -83,7 +83,7 @@ Product: RustAuto Compiler Distribution
 Version: ${VERSION}
 LLVM_Baseline: llvmorg-22.1.8
 Rust_Baseline: 1.100.1
-Clang_C_CXX: C11 / freestanding C++17 (-fno-exceptions -fno-rtti)
+Clang_C_CXX: Standalone C11 / C++17 (compiler-rt + embedded libc/libm/libc++ + crt0)
 Source_Date_Epoch: ${SOURCE_DATE_EPOCH}
 Targets: ${TARGETS[*]}
 EOF

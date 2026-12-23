@@ -1,0 +1,42 @@
+#ifndef _RUSTAUTO_CXX_LIMITS
+#define _RUSTAUTO_CXX_LIMITS
+#include <cstdint>
+#include <limits.h>
+
+namespace std {
+
+template <typename T> struct numeric_limits {
+  static constexpr bool is_specialized = false;
+};
+
+template <> struct numeric_limits<int32_t> {
+  static constexpr bool is_specialized = true;
+  static constexpr bool is_signed = true;
+  static constexpr int32_t min() noexcept { return INT32_MIN; }
+  static constexpr int32_t max() noexcept { return INT32_MAX; }
+};
+
+template <> struct numeric_limits<uint32_t> {
+  static constexpr bool is_specialized = true;
+  static constexpr bool is_signed = false;
+  static constexpr uint32_t min() noexcept { return 0u; }
+  static constexpr uint32_t max() noexcept { return UINT32_MAX; }
+};
+
+template <> struct numeric_limits<int64_t> {
+  static constexpr bool is_specialized = true;
+  static constexpr bool is_signed = true;
+  static constexpr int64_t min() noexcept { return INT64_MIN; }
+  static constexpr int64_t max() noexcept { return INT64_MAX; }
+};
+
+template <> struct numeric_limits<uint64_t> {
+  static constexpr bool is_specialized = true;
+  static constexpr bool is_signed = false;
+  static constexpr uint64_t min() noexcept { return 0ULL; }
+  static constexpr uint64_t max() noexcept { return UINT64_MAX; }
+};
+
+} // namespace std
+
+#endif

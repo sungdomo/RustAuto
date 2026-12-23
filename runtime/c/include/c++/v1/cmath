@@ -1,0 +1,14 @@
+#ifndef _RUSTAUTO_CXX_CMATH
+#define _RUSTAUTO_CXX_CMATH
+#include <math.h>
+namespace std {
+using ::fabs; using ::fabsf; using ::copysign; using ::copysignf;
+using ::floor; using ::floorf; using ::ceil; using ::ceilf;
+using ::trunc; using ::truncf; using ::round; using ::roundf;
+using ::fmin; using ::fminf; using ::fmax; using ::fmaxf;
+using ::fma; using ::fmaf; using ::sqrt; using ::sqrtf;
+using ::sin; using ::sinf; using ::cos; using ::cosf;
+inline float abs(float x) { return ::fabsf(x); }
+inline double abs(double x) { return ::fabs(x); }
+}
+#endif

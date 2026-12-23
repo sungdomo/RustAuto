@@ -1,0 +1,4 @@
+#ifndef _RUSTAUTO_CXX_CLIMITS
+#define _RUSTAUTO_CXX_CLIMITS
+#include <limits.h>
+#endif

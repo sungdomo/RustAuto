@@ -1,0 +1,51 @@
+#ifndef _RUSTAUTO_CXX_UTILITY
+#define _RUSTAUTO_CXX_UTILITY
+#include <cstddef>
+#include <type_traits>
+
+namespace std {
+
+template <typename T>
+constexpr remove_reference_t<T> &&move(T &&x) noexcept {
+  return static_cast<remove_reference_t<T> &&>(x);
+}
+
+template <typename T>
+constexpr T &&forward(remove_reference_t<T> &x) noexcept {
+  return static_cast<T &&>(x);
+}
+
+template <typename T>
+constexpr T &&forward(remove_reference_t<T> &&x) noexcept {
+  static_assert(!is_lvalue_reference<T>::value, "invalid rvalue forward");
+  return static_cast<T &&>(x);
+}
+
+template <typename T>
+constexpr void swap(T &a, T &b) noexcept {
+  T tmp = move(a);
+  a = move(b);
+  b = move(tmp);
+}
+
+template <typename T1, typename T2>
+struct pair {
+  T1 first;
+  T2 second;
+  constexpr pair() = default;
+  constexpr pair(const T1 &a, const T2 &b) : first(a), second(b) {}
+};
+
+template <typename T1, typename T2>
+constexpr pair<T1, T2> make_pair(T1 a, T2 b) {
+  return pair<T1, T2>(move(a), move(b));
+}
+
+struct in_place_t {
+  explicit in_place_t() = default;
+};
+inline constexpr in_place_t in_place{};
+
+} // namespace std
+
+#endif

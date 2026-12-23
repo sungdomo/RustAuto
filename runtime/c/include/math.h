@@ -1,0 +1,45 @@
+#ifndef _RUSTAUTO_MATH_H
+#define _RUSTAUTO_MATH_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define HUGE_VAL  (__builtin_huge_val())
+#define HUGE_VALF (__builtin_huge_valf())
+#define INFINITY  (__builtin_inff())
+#define NAN       (__builtin_nanf(""))
+
+#define M_PI 3.14159265358979323846
+#define M_E  2.71828182845904523536
+
+double fabs(double x);
+float fabsf(float x);
+double copysign(double x, double y);
+float copysignf(float x, float y);
+double floor(double x);
+float floorf(float x);
+double ceil(double x);
+float ceilf(float x);
+double trunc(double x);
+float truncf(float x);
+double round(double x);
+float roundf(float x);
+double fmin(double x, double y);
+float fminf(float x, float y);
+double fmax(double x, double y);
+float fmaxf(float x, float y);
+double fma(double x, double y, double z);
+float fmaf(float x, float y, float z);
+double sqrt(double x);
+float sqrtf(float x);
+double sin(double x);
+float sinf(float x);
+double cos(double x);
+float cosf(float x);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

@@ -1,0 +1,4 @@
+#ifndef _RUSTAUTO_CXX_CASSERT
+#define _RUSTAUTO_CXX_CASSERT
+#include <assert.h>
+#endif

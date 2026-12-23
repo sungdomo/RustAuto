@@ -78,6 +78,16 @@ if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/clang" ]]; then
     mkdir -p "${PREFIX}/lib/clang/22"
     cp -a "${ROOT_DIR}/build/llvm-rustc/lib/clang/22/include" "${PREFIX}/lib/clang/22/include"
   fi
+  if [[ -d "${ROOT_DIR}/build/llvm-rustc/lib/clang/22/lib" ]]; then
+    rm -rf "${PREFIX}/lib/clang/22/lib"
+    mkdir -p "${PREFIX}/lib/clang/22"
+    cp -a "${ROOT_DIR}/build/llvm-rustc/lib/clang/22/lib" "${PREFIX}/lib/clang/22/lib"
+  fi
+  if [[ -d "${ROOT_DIR}/build/llvm-rustc/lib/clang-runtimes" ]]; then
+    rm -rf "${PREFIX}/lib/clang-runtimes"
+    mkdir -p "${PREFIX}/lib"
+    cp -a "${ROOT_DIR}/build/llvm-rustc/lib/clang-runtimes" "${PREFIX}/lib/clang-runtimes"
+  fi
 fi
 
 for tgt in "${TARGETS[@]}"; do

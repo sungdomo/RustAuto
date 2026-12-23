@@ -1,0 +1,9 @@
+#ifndef _RUSTAUTO_CXX_CSTDIO
+#define _RUSTAUTO_CXX_CSTDIO
+#include <stdio.h>
+namespace std {
+using ::size_t; using ::va_list;
+using ::vsnprintf; using ::snprintf; using ::vsprintf; using ::sprintf;
+using ::putchar; using ::puts;
+}
+#endif

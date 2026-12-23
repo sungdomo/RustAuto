@@ -1,0 +1,4 @@
+#ifndef _RUSTAUTO_CXX_CINTTYPES
+#define _RUSTAUTO_CXX_CINTTYPES
+#include <inttypes.h>
+#endif

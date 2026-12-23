@@ -1,0 +1,7 @@
+#ifndef _RUSTAUTO_CXX_CSTDARG
+#define _RUSTAUTO_CXX_CSTDARG
+#include <stdarg.h>
+namespace std {
+using ::va_list;
+}
+#endif

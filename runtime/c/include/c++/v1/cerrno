@@ -1,0 +1,4 @@
+#ifndef _RUSTAUTO_CXX_CERRNO
+#define _RUSTAUTO_CXX_CERRNO
+#include <errno.h>
+#endif

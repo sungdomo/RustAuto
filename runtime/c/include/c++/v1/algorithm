@@ -1,0 +1,95 @@
+#ifndef _RUSTAUTO_CXX_ALGORITHM
+#define _RUSTAUTO_CXX_ALGORITHM
+#include <cstddef>
+#include <utility>
+
+namespace std {
+
+template <typename T>
+constexpr const T &min(const T &a, const T &b) {
+  return (b < a) ? b : a;
+}
+
+template <typename T>
+constexpr const T &max(const T &a, const T &b) {
+  return (a < b) ? b : a;
+}
+
+template <typename T>
+constexpr const T &clamp(const T &v, const T &lo, const T &hi) {
+  return (v < lo) ? lo : ((hi < v) ? hi : v);
+}
+
+template <typename Iter, typename T>
+constexpr Iter find(Iter first, Iter last, const T &val) {
+  for (; first != last; ++first) {
+    if (*first == val)
+      return first;
+  }
+  return last;
+}
+
+template <typename Iter, typename T>
+constexpr void fill(Iter first, Iter last, const T &val) {
+  for (; first != last; ++first)
+    *first = val;
+}
+
+template <typename InIter, typename OutIter>
+constexpr OutIter copy(InIter first, InIter last, OutIter out) {
+  for (; first != last; ++first, ++out)
+    *out = *first;
+  return out;
+}
+
+template <typename Iter, typename T, typename Op>
+constexpr T accumulate_simple(Iter first, Iter last, T init, Op op) {
+  for (; first != last; ++first)
+    init = op(init, *first);
+  return init;
+}
+
+template <typename RandIter, typename Compare>
+constexpr void sort(RandIter first, RandIter last, Compare comp) {
+  ptrdiff_t n = last - first;
+  if (n < 2)
+    return;
+  for (ptrdiff_t i = n / 2; i > 0; --i) {
+    ptrdiff_t root = i - 1;
+    for (;;) {
+      ptrdiff_t child = root * 2 + 1;
+      if (child >= n)
+        break;
+      if (child + 1 < n && comp(first[child], first[child + 1]))
+        ++child;
+      if (!comp(first[root], first[child]))
+        break;
+      swap(first[root], first[child]);
+      root = child;
+    }
+  }
+  for (ptrdiff_t end = n - 1; end > 0; --end) {
+    swap(first[0], first[end]);
+    ptrdiff_t root = 0;
+    for (;;) {
+      ptrdiff_t child = root * 2 + 1;
+      if (child >= end)
+        break;
+      if (child + 1 < end && comp(first[child], first[child + 1]))
+        ++child;
+      if (!comp(first[root], first[child]))
+        break;
+      swap(first[root], first[child]);
+      root = child;
+    }
+  }
+}
+
+template <typename RandIter>
+constexpr void sort(RandIter first, RandIter last) {
+  sort(first, last, [](const auto &a, const auto &b) { return a < b; });
+}
+
+} // namespace std
+
+#endif

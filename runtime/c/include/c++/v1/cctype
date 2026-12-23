@@ -1,0 +1,9 @@
+#ifndef _RUSTAUTO_CXX_CCTYPE
+#define _RUSTAUTO_CXX_CCTYPE
+#include <ctype.h>
+namespace std {
+using ::isdigit; using ::isxdigit; using ::isalpha; using ::isalnum;
+using ::isspace; using ::islower; using ::isupper; using ::isprint;
+using ::tolower; using ::toupper;
+}
+#endif

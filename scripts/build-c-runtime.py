@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Build standalone embedded C11/C++17 runtimes (compiler-rt, crt0, libc, libm, libc++)."""
+
+from concurrent.futures import ThreadPoolExecutor
+import os
+import re
+import shutil
+import subprocess
+import time
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+LLVM_BIN = os.path.join(ROOT, "build", "llvm-rustc", "bin")
+CLANG = os.path.join(LLVM_BIN, "clang")
+CLANGXX = os.path.join(LLVM_BIN, "clang++")
+LLVM_MC = os.path.join(LLVM_BIN, "llvm-mc")
+LLVM_AR = os.path.join(LLVM_BIN, "llvm-ar")
+
+BUILTINS_DIR = os.path.join(ROOT, "upstream", "llvm-project", "compiler-rt", "lib", "builtins")
+RUNTIME_DIR = os.path.join(ROOT, "runtime", "c")
+OUT_ROOT = os.path.join(ROOT, "build", "c-runtime")
+CLANG_RT_ROOT = os.path.join(ROOT, "build", "llvm-rustc", "lib", "clang", "22", "lib")
+RUNTIMES_ROOT = os.path.join(ROOT, "build", "llvm-rustc", "lib", "clang-runtimes")
+
+TARGETS = [
+    {
+        "triple": "tricore-unknown-none-eabi",
+        "cpu": "tc37x",
+        "crt0": os.path.join(RUNTIME_DIR, "crt", "tricore_crt0.s"),
+        "ld": os.path.join(RUNTIME_DIR, "ld", "tricore_default.ld"),
+    },
+    {
+        "triple": "rh850-unknown-none-eabi",
+        "cpu": "rh850g4mh",
+        "crt0": os.path.join(RUNTIME_DIR, "crt", "rh850_crt0.s"),
+        "ld": os.path.join(RUNTIME_DIR, "ld", "rh850_default.ld"),
+    },
+]
+
+EXCLUDED_BUILTINS = {
+    "apple_versioning.c",
+    "os_version_check.c",
+    "trampoline_setup.c",
+    "divsc3.c",
+    "divdc3.c",
+    "mulsc3.c",
+    "muldc3.c",
+    "extendhfsf2.c",
+    "extendhfdf2.c",
+    "truncdfhf2.c",
+    "truncsfhf2.c",
+}
+
+
+def discover_builtin_sources() -> list[str]:
+    cmake_txt = open(os.path.join(BUILTINS_DIR, "CMakeLists.txt"), encoding="utf-8").read()
+    m = re.search(r"set\(GENERIC_SOURCES\s+(.*?)\)", cmake_txt, re.S)
+    if not m:
+        raise RuntimeError("Could not parse GENERIC_SOURCES from compiler-rt/lib/builtins/CMakeLists.txt")
+    srcs = []
+    for tok in m.group(1).split():
+        if not tok.endswith(".c"):
+            continue
+        if tok in EXCLUDED_BUILTINS:
+            continue
+        if "ti" in tok[:-2] or "tf" in tok[:-2] or "tc" in tok[:-2]:
+            continue
+        full = os.path.join(BUILTINS_DIR, tok)
+        if os.path.exists(full):
+            srcs.append(full)
+    if not srcs:
+        raise RuntimeError("No compiler-rt builtin sources discovered")
+    return sorted(srcs)
+
+
+def compile_one(cmd: list[str], obj_path: str) -> str:
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"FAILED ({res.returncode}): {' '.join(cmd)}\n"
+            f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+        )
+    return obj_path
+
+
+def archive(lib_path: str, objs: list[str]) -> None:
+    if os.path.exists(lib_path):
+        os.unlink(lib_path)
+    subprocess.check_call([LLVM_AR, "rcsD", lib_path] + objs)
+
+
+def copy_headers(dst_include: str) -> None:
+    if os.path.exists(dst_include):
+        shutil.rmtree(dst_include)
+    shutil.copytree(os.path.join(RUNTIME_DIR, "include"), dst_include)
+
+
+def build_target(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
+    triple = cfg["triple"]
+    cpu = cfg["cpu"]
+    t0 = time.monotonic()
+
+    work = os.path.join(OUT_ROOT, triple)
+    obj_rt = os.path.join(work, "obj-rt")
+    obj_c = os.path.join(work, "obj-c")
+    obj_m = os.path.join(work, "obj-m")
+    obj_cxx = os.path.join(work, "obj-cxx")
+    for d in (work, obj_rt, obj_c, obj_m, obj_cxx):
+        os.makedirs(d, exist_ok=True)
+
+    # 1. Assemble crt0.o
+    crt0_obj = os.path.join(work, "crt0.o")
+    subprocess.check_call(
+        [LLVM_MC, f"-triple={triple}", f"-mcpu={cpu}", "-filetype=obj", cfg["crt0"], "-o", crt0_obj]
+    )
+
+    common_c_flags = [
+        f"--target={triple}",
+        f"-mcpu={cpu}",
+        "-O2",
+        "-ffreestanding",
+        "-fno-builtin",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-nostdlibinc",
+        "-I",
+        os.path.join(RUNTIME_DIR, "include"),
+    ]
+
+    # 2. Build compiler-rt builtins (libclang_rt.builtins.a)
+    rt_jobs = []
+    for src in builtin_srcs:
+        obj = os.path.join(obj_rt, os.path.basename(src)[:-2] + ".o")
+        cmd = (
+            [CLANG]
+            + common_c_flags
+            + [
+                "-DVISIBILITY_HIDDEN",
+                "-DCOMPILER_RT_HAS_FLOAT16=0",
+                "-I",
+                BUILTINS_DIR,
+                "-c",
+                src,
+                "-o",
+                obj,
+            ]
+        )
+        rt_jobs.append((cmd, obj))
+
+    # 3. Build embedded libc.a, libm.a, libc++.a
+    libc_srcs = ["crt_start.c", "string.c", "stdlib.c", "stdio.c", "ctype.c"]
+    c_jobs = []
+    for name in libc_srcs:
+        src = os.path.join(RUNTIME_DIR, "src", name)
+        obj = os.path.join(obj_c, name[:-2] + ".o")
+        cmd = [CLANG] + common_c_flags + ["-Wall", "-Werror", "-c", src, "-o", obj]
+        c_jobs.append((cmd, obj))
+
+    m_src = os.path.join(RUNTIME_DIR, "src", "math.c")
+    m_obj = os.path.join(obj_m, "math.o")
+    m_cmd = [CLANG] + common_c_flags + ["-Wall", "-Werror", "-c", m_src, "-o", m_obj]
+
+    cxx_src = os.path.join(RUNTIME_DIR, "src", "cxxabi.cpp")
+    cxx_obj = os.path.join(obj_cxx, "cxxabi.o")
+    cxx_cmd = [
+        CLANGXX,
+        f"--target={triple}",
+        f"-mcpu={cpu}",
+        "-std=c++17",
+        "-O2",
+        "-ffreestanding",
+        "-fno-builtin",
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-nostdlibinc",
+        "-I",
+        os.path.join(RUNTIME_DIR, "include", "c++", "v1"),
+        "-I",
+        os.path.join(RUNTIME_DIR, "include"),
+        "-Wall",
+        "-Werror",
+        "-c",
+        cxx_src,
+        "-o",
+        cxx_obj,
+    ]
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        rt_futs = [pool.submit(compile_one, cmd, obj) for cmd, obj in rt_jobs]
+        c_futs = [pool.submit(compile_one, cmd, obj) for cmd, obj in c_jobs]
+        m_fut = pool.submit(compile_one, m_cmd, m_obj)
+        cxx_fut = pool.submit(compile_one, cxx_cmd, cxx_obj)
+
+        rt_objs = [f.result() for f in rt_futs]
+        c_objs = [f.result() for f in c_futs]
+        m_objs = [m_fut.result()]
+        cxx_objs = [cxx_fut.result()]
+
+    rt_lib = os.path.join(work, "libclang_rt.builtins.a")
+    libc_lib = os.path.join(work, "libc.a")
+    libm_lib = os.path.join(work, "libm.a")
+    libcxx_lib = os.path.join(work, "libc++.a")
+
+    archive(rt_lib, rt_objs)
+    archive(libc_lib, c_objs)
+    archive(libm_lib, m_objs)
+    archive(libcxx_lib, cxx_objs)
+
+    # 4. Install into build/llvm-rustc resource & clang-runtimes directories
+    rt_dst_dir = os.path.join(CLANG_RT_ROOT, triple)
+    os.makedirs(rt_dst_dir, exist_ok=True)
+    shutil.copy2(rt_lib, os.path.join(rt_dst_dir, "libclang_rt.builtins.a"))
+
+    sysroot_dir = os.path.join(RUNTIMES_ROOT, triple)
+    sysroot_lib = os.path.join(sysroot_dir, "lib")
+    sysroot_inc = os.path.join(sysroot_dir, "include")
+    os.makedirs(sysroot_lib, exist_ok=True)
+    for src_f, dst_name in [
+        (crt0_obj, "crt0.o"),
+        (libc_lib, "libc.a"),
+        (libm_lib, "libm.a"),
+        (libcxx_lib, "libc++.a"),
+        (cfg["ld"], "default.ld"),
+    ]:
+        shutil.copy2(src_f, os.path.join(sysroot_lib, dst_name))
+    copy_headers(sysroot_inc)
+
+    # Ensure build/llvm-rustc/bin/ld.lld exists for in-tree driver invocations
+    ld_lld = os.path.join(LLVM_BIN, "ld.lld")
+    if not os.path.lexists(ld_lld) and os.path.exists(os.path.join(LLVM_BIN, "lld")):
+        os.symlink("lld", ld_lld)
+
+    dt = time.monotonic() - t0
+    print(
+        f"[c-runtime] {triple} ({cpu}): {len(rt_objs)} compiler-rt builtins + "
+        f"crt0 + libc ({len(c_objs)}) + libm + libc++ built in {dt:.1f}s"
+    )
+
+
+def main() -> None:
+    builtin_srcs = discover_builtin_sources()
+    workers = min(16, os.cpu_count() or 4)
+    for cfg in TARGETS:
+        build_target(cfg, builtin_srcs, workers)
+    print(f"[c-runtime] Installed runtimes into {CLANG_RT_ROOT} and {RUNTIMES_ROOT}")
+
+
+if __name__ == "__main__":
+    main()

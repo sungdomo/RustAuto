@@ -145,11 +145,17 @@ def run_single_test(
     )
     expected = int(subprocess.check_output([host_bin], text=True).strip())
 
-    tc_builtins = os.path.join(
-        ROOT, "build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib"
+    tc_rt = os.path.join(
+        ROOT, "build/llvm-rustc/lib/clang/22/lib/tricore-unknown-none-eabi/libclang_rt.builtins.a"
     )
-    rh_builtins = os.path.join(
-        ROOT, "build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib"
+    tc_libc = os.path.join(
+        ROOT, "build/llvm-rustc/lib/clang-runtimes/tricore-unknown-none-eabi/lib/libc.a"
+    )
+    rh_rt = os.path.join(
+        ROOT, "build/llvm-rustc/lib/clang/22/lib/rh850-unknown-none-eabi/libclang_rt.builtins.a"
+    )
+    rh_libc = os.path.join(
+        ROOT, "build/llvm-rustc/lib/clang-runtimes/rh850-unknown-none-eabi/lib/libc.a"
     )
     tc_lds = os.path.join(ROOT, "bsp/tricore-tc3xx/qemu-testboard.x")
     rh_lds = os.path.join(ROOT, "bsp/rh850-u2x/memory.x")
@@ -165,7 +171,7 @@ def run_single_test(
             + [opt, "-g", "-c", src, "-o", tc_obj]
         )
         subprocess.check_call(
-            [LLD, "-flavor", "gnu", "--gc-sections", "-T", tc_lds, tc_start, tc_obj, tc_builtins, "-o", tc_elf]
+            [LLD, "-flavor", "gnu", "--gc-sections", "-T", tc_lds, tc_start, tc_obj, tc_libc, tc_rt, "-o", tc_elf]
         )
         halt_pc = find_symbol(tc_elf, "_halt")
         got = run_qemu_tricore(tc_elf, halt_pc)
@@ -182,7 +188,7 @@ def run_single_test(
             + [opt, "-g", "-c", src, "-o", rh_obj]
         )
         subprocess.check_call(
-            [LLD, "-flavor", "gnu", "--gc-sections", "-T", rh_lds, rh_start, rh_obj, rh_builtins, "-o", rh_elf]
+            [LLD, "-flavor", "gnu", "--gc-sections", "-T", rh_lds, rh_start, rh_obj, rh_libc, rh_rt, "-o", rh_elf]
         )
         subprocess.check_call([DWARFDUMP, "--verify", rh_elf], stdout=subprocess.DEVNULL)
         passed += 1
@@ -191,9 +197,6 @@ def run_single_test(
         )
 
     # Secondary ISA checks: TriCore TC1.8/DFPU (tc49x) & RH850 G4MH FXU SIMD at -O2
-    tc18_builtins = os.path.join(
-        ROOT, "build/sysroot/tricore-tc18-unknown-none-eabi/libcompiler_builtins.rlib"
-    )
     tc49_lds = os.path.join(ROOT, "bsp/tricore-tc4xx/memory.x")
     tc49_obj = os.path.join(td, f"{name}.tc49.O2.o")
     tc49_elf = os.path.join(td, f"{name}.tc49.O2.elf")
@@ -208,7 +211,7 @@ def run_single_test(
     subprocess.check_call(
         [
             LLD, "-flavor", "gnu", "--gc-sections", "-T", tc49_lds,
-            tc49_start, tc49_obj, tc18_builtins, "-o", tc49_elf,
+            tc49_start, tc49_obj, tc_libc, tc_rt, "-o", tc49_elf,
         ]
     )
     subprocess.check_call([DWARFDUMP, "--verify", tc49_elf], stdout=subprocess.DEVNULL)
@@ -226,7 +229,7 @@ def run_single_test(
     subprocess.check_call(
         [
             LLD, "-flavor", "gnu", "--gc-sections", "-T", rh_lds,
-            rh_start, fxu_obj, rh_builtins, "-o", fxu_elf,
+            rh_start, fxu_obj, rh_libc, rh_rt, "-o", fxu_elf,
         ]
     )
     subprocess.check_call([DWARFDUMP, "--verify", fxu_elf], stdout=subprocess.DEVNULL)

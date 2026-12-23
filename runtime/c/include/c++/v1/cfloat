@@ -1,0 +1,4 @@
+#ifndef _RUSTAUTO_CXX_CFLOAT
+#define _RUSTAUTO_CXX_CFLOAT
+#include <float.h>
+#endif

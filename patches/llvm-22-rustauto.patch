@@ -732,7 +732,7 @@ index 000000000..f9ff16f63
 +  return std::make_unique<TriCoreTargetCodeGenInfo>(CGM.getTypes());
 +}
 diff --git a/clang/lib/Driver/ToolChains/BareMetal.cpp b/clang/lib/Driver/ToolChains/BareMetal.cpp
-index 6574651b7..1ce6d339b 100644
+index 6574651b7..c42145ffe 100644
 --- a/clang/lib/Driver/ToolChains/BareMetal.cpp
 +++ b/clang/lib/Driver/ToolChains/BareMetal.cpp
 @@ -348,10 +348,21 @@ void BareMetal::findMultilibs(const Driver &D, const llvm::Triple &Triple,
@@ -758,6 +758,51 @@ index 6574651b7..1ce6d339b 100644
  }
  
  Tool *BareMetal::buildLinker() const {
+@@ -388,7 +399,9 @@ ToolChain::RuntimeLibType BareMetal::GetDefaultRuntimeLibType() const {
+ //       If valid, use `UNW_Libgcc`; otherwise, use `UNW_None`.
+ ToolChain::UnwindLibType
+ BareMetal::GetUnwindLibType(const llvm::opt::ArgList &Args) const {
+-  if (getTriple().isRISCV())
++  if (getTriple().isRISCV() ||
++      getTriple().getArch() == llvm::Triple::tricore ||
++      getTriple().getArch() == llvm::Triple::rh850)
+     return ToolChain::UNW_None;
+ 
+   return ToolChain::GetUnwindLibType(Args);
+@@ -676,6 +689,15 @@ void baremetal::Linker::ConstructJob(Compilation &C, const JobAction &JA,
+                   {options::OPT_L, options::OPT_u, options::OPT_T_Group,
+                    options::OPT_s, options::OPT_t, options::OPT_r});
+ 
++  if ((Arch == llvm::Triple::tricore || Arch == llvm::Triple::rh850) &&
++      !Args.hasArg(options::OPT_T_Group, options::OPT_r, options::OPT_nostdlib)) {
++    std::string DefaultLD = TC.GetFilePath("default.ld");
++    if (D.getVFS().exists(DefaultLD)) {
++      CmdArgs.push_back("-T");
++      CmdArgs.push_back(Args.MakeArgString(DefaultLD));
++    }
++  }
++
+   TC.AddFilePathLibArgs(Args, CmdArgs);
+ 
+   for (const auto &LibPath : TC.getLibraryPaths())
+diff --git a/clang/lib/Driver/ToolChains/BareMetal.h b/clang/lib/Driver/ToolChains/BareMetal.h
+index d3d415b33..a3e1130a6 100644
+--- a/clang/lib/Driver/ToolChains/BareMetal.h
++++ b/clang/lib/Driver/ToolChains/BareMetal.h
+@@ -51,6 +51,13 @@ public:
+ 
+   StringRef getOSLibName() const override { return "baremetal"; }
+ 
++  const char *getDefaultLinker() const override {
++    if (getTriple().getArch() == llvm::Triple::tricore ||
++        getTriple().getArch() == llvm::Triple::rh850)
++      return "ld.lld";
++    return Generic_ELF::getDefaultLinker();
++  }
++
+   UnwindTableLevel
+   getDefaultUnwindTableLevel(const llvm::opt::ArgList &Args) const override {
+     return UnwindTableLevel::None;
 diff --git a/clang/lib/Driver/ToolChains/Clang.cpp b/clang/lib/Driver/ToolChains/Clang.cpp
 index 3fd5eef60..22b16796b 100644
 --- a/clang/lib/Driver/ToolChains/Clang.cpp
@@ -772,10 +817,21 @@ index 3fd5eef60..22b16796b 100644
    case llvm::Triple::ppc64le:
    case llvm::Triple::riscv32:
 diff --git a/clang/lib/Driver/ToolChains/CommonArgs.cpp b/clang/lib/Driver/ToolChains/CommonArgs.cpp
-index 10a1a412e..5d2d62de0 100644
+index 10a1a412e..8434ea902 100644
 --- a/clang/lib/Driver/ToolChains/CommonArgs.cpp
 +++ b/clang/lib/Driver/ToolChains/CommonArgs.cpp
-@@ -748,6 +748,16 @@ std::string tools::getCPUName(const Driver &D, const ArgList &Args,
+@@ -608,6 +608,10 @@ const char *tools::getLDMOption(const llvm::Triple &T, const ArgList &Args) {
+     return "elf32lriscv";
+   case llvm::Triple::riscv64:
+     return "elf64lriscv";
++  case llvm::Triple::tricore:
++    return "elf32tricore";
++  case llvm::Triple::rh850:
++    return "elf32rh850";
+   case llvm::Triple::sparc:
+   case llvm::Triple::sparcel:
+     return "elf32_sparc";
+@@ -748,6 +752,16 @@ std::string tools::getCPUName(const Driver &D, const ArgList &Args,
        return A->getValue();
      return "";
  
