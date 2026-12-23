@@ -699,7 +699,7 @@ hil-u2b24e-hv: build-u2b24e-hil-hv
 CLANG_CC ?= build/llvm-rustc/bin/clang
 LLVM_LIT ?= upstream/llvm-project/llvm/utils/lit/lit.py
 
-test-lit:
+test-lit: build-c-runtime
 	python3 $(LLVM_LIT) -v tests/lit
 
 test-clang:
