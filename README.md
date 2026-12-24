@@ -203,6 +203,7 @@ RustAuto/
 | TriCore ABI | [docs/abi/TRICORE_EABI.md](docs/abi/TRICORE_EABI.md) | Split register file, CSA, EABI, DWARF & atomics |
 | RH850 ABI | [docs/abi/RH850_ABI.md](docs/abi/RH850_ABI.md) | CC-RH primary ABI, GHS/HighTec deltas, G3M/G4MH |
 | Qualification | [qualification/TCL_PLAN.md](qualification/TCL_PLAN.md) | ISO 26262-8 Clause 11 qualification plan |
+| Qualification Report | [qualification/QUALIFICATION_REPORT.md](qualification/QUALIFICATION_REPORT.md) | Consolidated `v0.4.0` ISO 26262-8 evidence summary & RH850 blocker status |
 | Safety Manual | [qualification/SAFETY_MANUAL.md](qualification/SAFETY_MANUAL.md) | Mandatory flags, constraints & TC4D9XP silicon summary |
 | Traceability | [qualification/TRACEABILITY_MATRIX.md](qualification/TRACEABILITY_MATRIX.md) | Requirements-to-verification traceability matrix |
 | Known Bugs | [qualification/KNOWN_BUGS.md](qualification/KNOWN_BUGS.md) | Errata, mitigations & open hardware-pending items |

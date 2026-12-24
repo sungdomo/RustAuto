@@ -19,6 +19,7 @@
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/Compiler.h"
+#include "llvm/Support/MathExtras.h"
 #include <cstdint>
 #include <memory>
 
@@ -719,6 +720,25 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
       Inst.addOperand(MCOperand::createReg(op(1).getReg()));
       Inst.addOperand(MCOperand::createReg(op(2).getReg()));
       Inst.addOperand(MCOperand::createImm(Imm));
+    } else if (op(1).isDataReg() && op(2).isDataReg() && evalImm(3, Imm) &&
+               (Mnemonic == "sh" || Mnemonic == "sha" || Mnemonic == "and" ||
+                Mnemonic == "or" || Mnemonic == "xor")) {
+      bool IsSigned = (Mnemonic == "sh" || Mnemonic == "sha");
+      if (IsSigned ? !isInt<9>(Imm) : !isUInt<9>(Imm))
+        return Parser.Error(op(3).getStartLoc(),
+                            IsSigned ? "expected 9-bit signed immediate"
+                                     : "expected 9-bit unsigned immediate");
+      unsigned Opc = StringSwitch<unsigned>(Mnemonic)
+                         .Case("sh", TriCore::SH32_ri)
+                         .Case("sha", TriCore::SHA32_ri)
+                         .Case("and", TriCore::AND32_ri)
+                         .Case("or", TriCore::OR32_ri)
+                         .Case("xor", TriCore::XOR32_ri)
+                         .Default(0);
+      Inst.setOpcode(Opc);
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+      Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+      Inst.addOperand(MCOperand::createImm(Imm));
     } else if (op(1).isDataReg() && op(2).isDataReg() && op(3).isImm() &&
                (Mnemonic == "jeq" || Mnemonic == "jne" || Mnemonic == "jlt" ||
                 Mnemonic == "jlt.u" || Mnemonic == "jge" ||
@@ -734,6 +754,27 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
       Inst.setOpcode(Opc);
       Inst.addOperand(MCOperand::createReg(op(1).getReg()));
       Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+      Inst.addOperand(MCOperand::createExpr(op(3).getExpr()));
+    } else if (op(1).isDataReg() && evalImm(2, Imm) && op(3).isImm() &&
+               (Mnemonic == "jeq" || Mnemonic == "jne" || Mnemonic == "jlt" ||
+                Mnemonic == "jlt.u" || Mnemonic == "jge" ||
+                Mnemonic == "jge.u")) {
+      bool IsUnsigned = (Mnemonic == "jlt.u" || Mnemonic == "jge.u");
+      if (IsUnsigned ? !isUInt<4>(Imm) : !isInt<4>(Imm))
+        return Parser.Error(op(2).getStartLoc(),
+                            IsUnsigned ? "expected 4-bit unsigned immediate"
+                                       : "expected 4-bit signed immediate");
+      unsigned Opc = StringSwitch<unsigned>(Mnemonic)
+                         .Case("jeq", TriCore::JEQ32_ri)
+                         .Case("jne", TriCore::JNE32_ri)
+                         .Case("jlt", TriCore::JLT32_ri)
+                         .Case("jlt.u", TriCore::JLTU32_ri)
+                         .Case("jge", TriCore::JGE32_ri)
+                         .Case("jge.u", TriCore::JGEU32_ri)
+                         .Default(0);
+      Inst.setOpcode(Opc);
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+      Inst.addOperand(MCOperand::createImm(Imm));
       Inst.addOperand(MCOperand::createExpr(op(3).getExpr()));
     } else if ((Mnemonic == "cmov" || Mnemonic == "cmovn") &&
                op(1).isDataReg() && op(2).isDataReg() &&
