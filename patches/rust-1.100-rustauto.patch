@@ -112,7 +112,7 @@ index a565e1fee..1abb9dee9 100644
 +    );
  }
 diff --git a/compiler/rustc_span/src/symbol.rs b/compiler/rustc_span/src/symbol.rs
-index e62ad4287..211eb3102 100644
+index e62ad4287..d7f182353 100644
 --- a/compiler/rustc_span/src/symbol.rs
 +++ b/compiler/rustc_span/src/symbol.rs
 @@ -1754,6 +1754,7 @@
@@ -123,7 +123,15 @@ index e62ad4287..211eb3102 100644
          right_arrow: "->",
          riscv32,
          riscv64,
-@@ -2180,6 +2181,7 @@
+@@ -1789,6 +1790,7 @@
+         rust_out,
+         rust_preserve_none_cc,
+         rust_tail_cc,
++        rustauto,
+         rustc,
+         rustc_abi,
+         // FIXME(#82232, #143834): temporary name to mitigate `#[align]` nameres ambiguity
+@@ -2180,6 +2182,7 @@
          transparent,
          transparent_enums,
          transparent_unions,
@@ -718,21 +726,25 @@ index 000000000..3e9f65b1a
 +    }
 +}
 diff --git a/compiler/rustc_target/src/spec/mod.rs b/compiler/rustc_target/src/spec/mod.rs
-index 2d7cd049e..40fa9cc76 100644
+index 2d7cd049e..4aa7ab030 100644
 --- a/compiler/rustc_target/src/spec/mod.rs
 +++ b/compiler/rustc_target/src/spec/mod.rs
-@@ -1538,6 +1538,10 @@ fn $module() {
+@@ -1538,6 +1538,14 @@ fn $module() {
      ("thumbv7a-vex-v5", thumbv7a_vex_v5),
  
      ("msp430-none-elf", msp430_none_elf),
 +    ("tricore-tc162-unknown-none-eabi", tricore_tc162_unknown_none_eabi),
++    ("tricore-tc162-unknown-rustauto-eabi", tricore_tc162_unknown_rustauto_eabi),
 +    ("tricore-tc18-unknown-none-eabi", tricore_tc18_unknown_none_eabi),
++    ("tricore-tc18-unknown-rustauto-eabi", tricore_tc18_unknown_rustauto_eabi),
 +    ("rh850-g3m-unknown-none-eabi", rh850_g3m_unknown_none_eabi),
++    ("rh850-g3m-unknown-rustauto-eabi", rh850_g3m_unknown_rustauto_eabi),
 +    ("rh850-g4mh-unknown-none-eabi", rh850_g4mh_unknown_none_eabi),
++    ("rh850-g4mh-unknown-rustauto-eabi", rh850_g4mh_unknown_rustauto_eabi),
  
      ("aarch64_be-unknown-hermit", aarch64_be_unknown_hermit),
      ("aarch64-unknown-hermit", aarch64_unknown_hermit),
-@@ -1774,12 +1778,14 @@ pub enum Arch {
+@@ -1774,12 +1782,14 @@ pub enum Arch {
          Nvptx64 = "nvptx64",
          PowerPC = "powerpc",
          PowerPC64 = "powerpc64",
@@ -747,7 +759,7 @@ index 2d7cd049e..40fa9cc76 100644
          Wasm32 = "wasm32",
          Wasm64 = "wasm64",
          X86 = "x86",
-@@ -1811,12 +1817,14 @@ pub fn desc_symbol(&self) -> Symbol {
+@@ -1811,12 +1821,14 @@ pub fn desc_symbol(&self) -> Symbol {
              Self::Nvptx64 => sym::nvptx64,
              Self::PowerPC => sym::powerpc,
              Self::PowerPC64 => sym::powerpc64,
@@ -762,7 +774,7 @@ index 2d7cd049e..40fa9cc76 100644
              Self::Wasm32 => sym::wasm32,
              Self::Wasm64 => sym::wasm64,
              Self::X86 => sym::x86,
-@@ -1834,7 +1842,7 @@ pub fn supports_scalable_vectors(&self) -> bool {
+@@ -1834,7 +1846,7 @@ pub fn supports_scalable_vectors(&self) -> bool {
              AArch64 | RiscV32 | RiscV64 => true,
              AmdGpu | Arm | Arm64EC | Avr | Bpf | CSky | Hexagon | LoongArch32 | LoongArch64
              | M68k | Mips | Mips32r6 | Mips64 | Mips64r6 | Msp430 | Nvptx64 | PowerPC
@@ -771,7 +783,15 @@ index 2d7cd049e..40fa9cc76 100644
              | Xtensa | Other(_) => false,
          }
      }
-@@ -2116,7 +2124,7 @@ pub fn supports_c_variadic_definitions(&self) -> CVariadicStatus {
+@@ -1877,6 +1889,7 @@ pub enum Os {
+         Qurt = "qurt",
+         Redox = "redox",
+         Rtems = "rtems",
++        RustAuto = "rustauto",
+         Solaris = "solaris",
+         SolidAsp3 = "solid_asp3",
+         TeeOs = "teeos",
+@@ -2116,7 +2129,7 @@ pub fn supports_c_variadic_definitions(&self) -> CVariadicStatus {
              // - Check that calling c-variadic functions defined in Rust can be called from C.
              // For most targets `tests/run-make/c-link-to-rust-va-list-fn` can be used here.
              // For no_std targets a manual setup may be needed.
@@ -780,7 +800,7 @@ index 2d7cd049e..40fa9cc76 100644
                  CVariadicStatus::Unstable { feature: sym::c_variadic_experimental_arch }
              }
  
-@@ -3083,7 +3091,9 @@ pub fn object_architecture(
+@@ -3083,7 +3096,9 @@ pub fn object_architecture(
              Arch::Arm64EC => (Architecture::Aarch64, Some(object::SubArchitecture::Arm64EC)),
              Arch::AmdGpu
              | Arch::Nvptx64
@@ -828,6 +848,49 @@ index 000000000..f7d2b8e7e
 +        },
 +    }
 +}
+diff --git a/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_rustauto_eabi.rs b/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_rustauto_eabi.rs
+new file mode 100644
+index 000000000..dcdcdbf6b
+--- /dev/null
++++ b/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_rustauto_eabi.rs
+@@ -0,0 +1,37 @@
++use crate::spec::{
++    Arch, Cc, LinkSelfContainedDefault, LinkerFlavor, Lld, Os, PanicStrategy, RelocModel, Target,
++    TargetMetadata, TargetOptions,
++};
++
++pub(crate) fn target() -> Target {
++    Target {
++        data_layout: "e-m:e-p:32:32-i64:32-n32-S32".into(),
++        llvm_target: "rh850-unknown-none-eabi".into(),
++        metadata: TargetMetadata {
++            description: Some("Renesas RH850 G3M / G3KH (std + unwind)".into()),
++            tier: Some(3),
++            host_tools: Some(false),
++            std: Some(true),
++        },
++        pointer_width: 32,
++        arch: Arch::Rh850,
++
++        options: TargetOptions {
++            os: Os::RustAuto,
++            c_int_width: 32,
++            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
++            linker: Some("rust-lld".into()),
++            link_self_contained: LinkSelfContainedDefault::True,
++            cpu: "rh850g3m".into(),
++            features: "+g3m,+fpu".into(),
++            max_atomic_width: Some(32),
++            executables: true,
++            panic_strategy: PanicStrategy::Unwind,
++            default_uwtable: true,
++            relocation_model: RelocModel::Static,
++            emit_debug_gdb_scripts: false,
++            eh_frame_header: false,
++            ..Default::default()
++        },
++    }
++}
 diff --git a/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_none_eabi.rs b/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_none_eabi.rs
 new file mode 100644
 index 000000000..4f4cee32a
@@ -859,6 +922,49 @@ index 000000000..4f4cee32a
 +            features: "+g4mh,+fpu,+hv".into(),
 +            max_atomic_width: Some(32),
 +            panic_strategy: PanicStrategy::Abort,
++            relocation_model: RelocModel::Static,
++            emit_debug_gdb_scripts: false,
++            eh_frame_header: false,
++            ..Default::default()
++        },
++    }
++}
+diff --git a/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_rustauto_eabi.rs b/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_rustauto_eabi.rs
+new file mode 100644
+index 000000000..b1db6f229
+--- /dev/null
++++ b/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_rustauto_eabi.rs
+@@ -0,0 +1,37 @@
++use crate::spec::{
++    Arch, Cc, LinkSelfContainedDefault, LinkerFlavor, Lld, Os, PanicStrategy, RelocModel, Target,
++    TargetMetadata, TargetOptions,
++};
++
++pub(crate) fn target() -> Target {
++    Target {
++        data_layout: "e-m:e-p:32:32-i64:32-n32-S32".into(),
++        llvm_target: "rh850-unknown-none-eabi".into(),
++        metadata: TargetMetadata {
++            description: Some("Renesas RH850 G4MH (std + unwind)".into()),
++            tier: Some(3),
++            host_tools: Some(false),
++            std: Some(true),
++        },
++        pointer_width: 32,
++        arch: Arch::Rh850,
++
++        options: TargetOptions {
++            os: Os::RustAuto,
++            c_int_width: 32,
++            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
++            linker: Some("rust-lld".into()),
++            link_self_contained: LinkSelfContainedDefault::True,
++            cpu: "rh850g4mh".into(),
++            features: "+g4mh,+fpu,+hv".into(),
++            max_atomic_width: Some(32),
++            executables: true,
++            panic_strategy: PanicStrategy::Unwind,
++            default_uwtable: true,
 +            relocation_model: RelocModel::Static,
 +            emit_debug_gdb_scripts: false,
 +            eh_frame_header: false,
@@ -904,6 +1010,49 @@ index 000000000..833a4bdf0
 +        },
 +    }
 +}
+diff --git a/compiler/rustc_target/src/spec/targets/tricore_tc162_unknown_rustauto_eabi.rs b/compiler/rustc_target/src/spec/targets/tricore_tc162_unknown_rustauto_eabi.rs
+new file mode 100644
+index 000000000..9d655b365
+--- /dev/null
++++ b/compiler/rustc_target/src/spec/targets/tricore_tc162_unknown_rustauto_eabi.rs
+@@ -0,0 +1,37 @@
++use crate::spec::{
++    Arch, Cc, LinkSelfContainedDefault, LinkerFlavor, Lld, Os, PanicStrategy, RelocModel, Target,
++    TargetMetadata, TargetOptions,
++};
++
++pub(crate) fn target() -> Target {
++    Target {
++        data_layout: "e-m:e-p:32:32-i64:32-n32-S64".into(),
++        llvm_target: "tricore-unknown-none-eabi".into(),
++        metadata: TargetMetadata {
++            description: Some("Infineon TriCore TC1.6.2 (AURIX TC2xx/TC3xx, std + unwind)".into()),
++            tier: Some(3),
++            host_tools: Some(false),
++            std: Some(true),
++        },
++        pointer_width: 32,
++        arch: Arch::TriCore,
++
++        options: TargetOptions {
++            os: Os::RustAuto,
++            c_int_width: 32,
++            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
++            linker: Some("rust-lld".into()),
++            link_self_contained: LinkSelfContainedDefault::True,
++            cpu: "tc37x".into(),
++            features: "+tc162,+fpu".into(),
++            max_atomic_width: Some(32),
++            executables: true,
++            panic_strategy: PanicStrategy::Unwind,
++            default_uwtable: true,
++            relocation_model: RelocModel::Static,
++            emit_debug_gdb_scripts: false,
++            eh_frame_header: false,
++            ..Default::default()
++        },
++    }
++}
 diff --git a/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_none_eabi.rs b/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_none_eabi.rs
 new file mode 100644
 index 000000000..19b62ba2e
@@ -935,6 +1084,49 @@ index 000000000..19b62ba2e
 +            features: "+tc18,+fpu,+dfpu,+hv".into(),
 +            max_atomic_width: Some(32),
 +            panic_strategy: PanicStrategy::Abort,
++            relocation_model: RelocModel::Static,
++            emit_debug_gdb_scripts: false,
++            eh_frame_header: false,
++            ..Default::default()
++        },
++    }
++}
+diff --git a/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_rustauto_eabi.rs b/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_rustauto_eabi.rs
+new file mode 100644
+index 000000000..9f74b9def
+--- /dev/null
++++ b/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_rustauto_eabi.rs
+@@ -0,0 +1,37 @@
++use crate::spec::{
++    Arch, Cc, LinkSelfContainedDefault, LinkerFlavor, Lld, Os, PanicStrategy, RelocModel, Target,
++    TargetMetadata, TargetOptions,
++};
++
++pub(crate) fn target() -> Target {
++    Target {
++        data_layout: "e-m:e-p:32:32-i64:32-n32-S64".into(),
++        llvm_target: "tricore-unknown-none-eabi".into(),
++        metadata: TargetMetadata {
++            description: Some("Infineon TriCore TC1.8 (AURIX TC4xx, std + unwind)".into()),
++            tier: Some(3),
++            host_tools: Some(false),
++            std: Some(true),
++        },
++        pointer_width: 32,
++        arch: Arch::TriCore,
++
++        options: TargetOptions {
++            os: Os::RustAuto,
++            c_int_width: 32,
++            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
++            linker: Some("rust-lld".into()),
++            link_self_contained: LinkSelfContainedDefault::True,
++            cpu: "tc49x".into(),
++            features: "+tc18,+fpu,+dfpu,+hv".into(),
++            max_atomic_width: Some(32),
++            executables: true,
++            panic_strategy: PanicStrategy::Unwind,
++            default_uwtable: true,
 +            relocation_model: RelocModel::Static,
 +            emit_debug_gdb_scripts: false,
 +            eh_frame_header: false,
@@ -1021,3 +1213,849 @@ index e8970ea57..9848410b8 100644
          }
      }
  
+diff --git a/library/panic_unwind/src/lib.rs b/library/panic_unwind/src/lib.rs
+index d25d94258..bcdf325e1 100644
+--- a/library/panic_unwind/src/lib.rs
++++ b/library/panic_unwind/src/lib.rs
+@@ -40,6 +40,7 @@
+         all(target_family = "unix", not(any(target_os = "espidf", target_os = "nuttx"))),
+         all(target_vendor = "fortanix", target_env = "sgx"),
+         target_family = "wasm",
++        target_os = "rustauto",
+     ) => {
+         #[path = "gcc.rs"]
+         mod imp;
+diff --git a/library/std/build.rs b/library/std/build.rs
+index 98856b58d..a0a30d20a 100644
+--- a/library/std/build.rs
++++ b/library/std/build.rs
+@@ -55,6 +55,7 @@ fn main() {
+         || target_os == "teeos"
+         || target_os == "zkvm"
+         || target_os == "rtems"
++        || target_os == "rustauto"
+         || target_os == "nuttx"
+         || target_os == "cygwin"
+         || target_os == "vexos"
+diff --git a/library/std/src/sys/alloc/mod.rs b/library/std/src/sys/alloc/mod.rs
+index 66a2c3be3..d5818ec3d 100644
+--- a/library/std/src/sys/alloc/mod.rs
++++ b/library/std/src/sys/alloc/mod.rs
+@@ -27,6 +27,8 @@
+     target_arch = "hexagon",
+     target_arch = "riscv32",
+     target_arch = "xtensa",
++    target_arch = "tricore",
++    target_arch = "rh850",
+ )) {
+     8
+ } else if cfg!(any(
+@@ -108,6 +110,10 @@ unsafe fn realloc_fallback(ptr: *mut u8, old_layout: Layout, new_size: usize) ->
+         mod zkvm;
+         use zkvm as imp;
+     }
++    target_os = "rustauto" => {
++        mod rustauto;
++        use rustauto as imp;
++    }
+ }
+ 
+ pub use imp::{alloc, dealloc, realloc};
+diff --git a/library/std/src/sys/alloc/rustauto.rs b/library/std/src/sys/alloc/rustauto.rs
+new file mode 100644
+index 000000000..7f8b3b8b8
+--- /dev/null
++++ b/library/std/src/sys/alloc/rustauto.rs
+@@ -0,0 +1,78 @@
++use super::{MIN_ALIGN, realloc_fallback};
++use crate::alloc::Layout;
++use crate::ffi::c_void;
++use crate::ptr;
++
++unsafe extern "C" {
++    #[link_name = "malloc"]
++    fn c_malloc(size: usize) -> *mut c_void;
++    #[link_name = "calloc"]
++    fn c_calloc(nmemb: usize, size: usize) -> *mut c_void;
++    #[link_name = "realloc"]
++    fn c_realloc(ptr: *mut c_void, size: usize) -> *mut c_void;
++    #[link_name = "free"]
++    fn c_free(ptr: *mut c_void);
++}
++
++#[repr(C)]
++struct Header(*mut u8);
++
++#[inline]
++unsafe fn allocate(layout: Layout, zeroed: bool) -> *mut u8 {
++    if layout.size() == 0 {
++        return ptr::null_mut();
++    }
++    if layout.align() <= MIN_ALIGN {
++        let p = if zeroed {
++            unsafe { c_calloc(layout.size(), 1) }
++        } else {
++            unsafe { c_malloc(layout.size()) }
++        };
++        return p.cast::<u8>();
++    }
++    let total = match layout.size().checked_add(layout.align()) {
++        Some(n) => n,
++        None => return ptr::null_mut(),
++    };
++    let raw = if zeroed {
++        unsafe { c_calloc(total, 1) }
++    } else {
++        unsafe { c_malloc(total) }
++    };
++    let base = raw.cast::<u8>();
++    if base.is_null() {
++        return ptr::null_mut();
++    }
++    let offset = layout.align() - (base.addr() & (layout.align() - 1));
++    let aligned = unsafe { base.add(offset) };
++    unsafe { ptr::write(aligned.cast::<Header>().sub(1), Header(base)) };
++    aligned
++}
++
++pub unsafe fn alloc(layout: Layout) -> *mut u8 {
++    unsafe { allocate(layout, false) }
++}
++
++#[inline]
++pub unsafe fn alloc_zeroed(layout: Layout) -> *mut u8 {
++    unsafe { allocate(layout, true) }
++}
++
++#[inline]
++pub unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
++    let base = if layout.align() <= MIN_ALIGN {
++        ptr
++    } else {
++        unsafe { ptr::read(ptr.cast::<Header>().sub(1)).0 }
++    };
++    unsafe { c_free(base.cast::<c_void>()) };
++}
++
++#[inline]
++pub unsafe fn realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
++    if layout.align() <= MIN_ALIGN {
++        unsafe { c_realloc(ptr.cast::<c_void>(), new_size).cast::<u8>() }
++    } else {
++        unsafe { realloc_fallback(ptr, layout, new_size) }
++    }
++}
+diff --git a/library/std/src/sys/env_consts.rs b/library/std/src/sys/env_consts.rs
+index b14160cf4..b2bc744f0 100644
+--- a/library/std/src/sys/env_consts.rs
++++ b/library/std/src/sys/env_consts.rs
+@@ -279,6 +279,17 @@ pub mod os {
+     pub const EXE_EXTENSION: &str = "";
+ }
+ 
++#[cfg(target_os = "rustauto")]
++pub mod os {
++    pub const FAMILY: &str = "";
++    pub const OS: &str = "rustauto";
++    pub const DLL_PREFIX: &str = "";
++    pub const DLL_SUFFIX: &str = "";
++    pub const DLL_EXTENSION: &str = "";
++    pub const EXE_SUFFIX: &str = ".elf";
++    pub const EXE_EXTENSION: &str = "elf";
++}
++
+ #[cfg(all(target_vendor = "fortanix", target_env = "sgx"))]
+ pub mod os {
+     pub const FAMILY: &str = "";
+diff --git a/library/std/src/sys/exit.rs b/library/std/src/sys/exit.rs
+index b9ebe2d97..d56a4e9b6 100644
+--- a/library/std/src/sys/exit.rs
++++ b/library/std/src/sys/exit.rs
+@@ -145,6 +145,7 @@ pub fn exit(code: i32) -> ! {
+         }
+         target_os = "windows" => unsafe { crate::sys::pal::c::ExitProcess(code as u32) },
+         target_os = "xous" => crate::os::xous::ffi::exit(code as u32),
++        target_os = "rustauto" => unsafe { crate::sys::pal::_Exit(code as crate::ffi::c_int) },
+         _ => {
+             let _ = code;
+             crate::intrinsics::abort()
+diff --git a/library/std/src/sys/io/error/mod.rs b/library/std/src/sys/io/error/mod.rs
+index a56030f17..c0d951b77 100644
+--- a/library/std/src/sys/io/error/mod.rs
++++ b/library/std/src/sys/io/error/mod.rs
+@@ -31,7 +31,7 @@
+         mod xous;
+         pub use xous::*;
+     }
+-    any(target_os = "vexos", target_family = "wasm", target_os = "zkvm", target_os = "trusty") => {
++    any(target_os = "vexos", target_family = "wasm", target_os = "zkvm", target_os = "trusty", target_os = "rustauto") => {
+         mod generic;
+         pub use generic::*;
+     }
+diff --git a/library/std/src/sys/pal/mod.rs b/library/std/src/sys/pal/mod.rs
+index 88d9d4205..77c515f4e 100644
+--- a/library/std/src/sys/pal/mod.rs
++++ b/library/std/src/sys/pal/mod.rs
+@@ -60,6 +60,10 @@
+         mod zkvm;
+         pub use self::zkvm::*;
+     }
++    target_os = "rustauto" => {
++        mod rustauto;
++        pub use self::rustauto::*;
++    }
+     _ => {
+         mod unsupported;
+         pub use self::unsupported::*;
+diff --git a/library/std/src/sys/pal/rustauto/mod.rs b/library/std/src/sys/pal/rustauto/mod.rs
+new file mode 100644
+index 000000000..cb7477006
+--- /dev/null
++++ b/library/std/src/sys/pal/rustauto/mod.rs
+@@ -0,0 +1,31 @@
++use crate::ffi::c_int;
++use crate::io as std_io;
++
++#[link(name = "c")]
++#[link(name = "m")]
++unsafe extern "C" {
++    pub fn abort() -> !;
++    pub fn _Exit(status: c_int) -> !;
++    pub fn _rustauto_core_id() -> u32;
++    pub fn _rustauto_putc(c: c_int) -> c_int;
++}
++
++// SAFETY: must be called only once during runtime initialization.
++// NOTE: this is not guaranteed to run, for example when Rust code is called externally.
++pub unsafe fn init(_argc: isize, _argv: *const *const u8, _sigpipe: u8) {}
++
++// SAFETY: must be called only once during runtime cleanup.
++// NOTE: this is not guaranteed to run, for example when the program aborts.
++pub unsafe fn cleanup() {}
++
++pub fn unsupported<T>() -> std_io::Result<T> {
++    Err(unsupported_err())
++}
++
++pub fn unsupported_err() -> std_io::Error {
++    std_io::Error::UNSUPPORTED_PLATFORM
++}
++
++pub fn abort_internal() -> ! {
++    unsafe { abort() }
++}
+diff --git a/library/std/src/sys/personality/gcc.rs b/library/std/src/sys/personality/gcc.rs
+index b2fa38293..752c5c36a 100644
+--- a/library/std/src/sys/personality/gcc.rs
++++ b/library/std/src/sys/personality/gcc.rs
+@@ -89,6 +89,12 @@
+ #[cfg(any(target_arch = "loongarch32", target_arch = "loongarch64"))]
+ const UNWIND_DATA_REG: (i32, i32) = (4, 5); // a0, a1
+ 
++#[cfg(target_arch = "tricore")]
++const UNWIND_DATA_REG: (i32, i32) = (4, 5); // d4, d5
++
++#[cfg(target_arch = "rh850")]
++const UNWIND_DATA_REG: (i32, i32) = (6, 7); // r6, r7
++
+ // The following code is based on GCC's C and C++ personality routines.  For reference, see:
+ // https://github.com/gcc-mirror/gcc/blob/master/libstdc++-v3/libsupc++/eh_personality.cc
+ // https://github.com/gcc-mirror/gcc/blob/trunk/libgcc/unwind-c.c
+diff --git a/library/std/src/sys/personality/mod.rs b/library/std/src/sys/personality/mod.rs
+index 31bd457ad..ea9a6b77c 100644
+--- a/library/std/src/sys/personality/mod.rs
++++ b/library/std/src/sys/personality/mod.rs
+@@ -32,6 +32,7 @@ fn rust_eh_personality() {
+         target_os = "solid_asp3",
+         all(target_family = "unix", not(target_os = "espidf"), not(target_os = "nuttx")),
+         all(target_vendor = "fortanix", target_env = "sgx"),
++        target_os = "rustauto",
+     ) => {
+         mod gcc;
+     }
+diff --git a/library/std/src/sys/random/mod.rs b/library/std/src/sys/random/mod.rs
+index bc3dd5017..92ade84a9 100644
+--- a/library/std/src/sys/random/mod.rs
++++ b/library/std/src/sys/random/mod.rs
+@@ -102,6 +102,7 @@
+         target_os = "xous",
+         target_os = "vexos",
+         target_os = "l4re",
++        target_os = "rustauto",
+     ) => {
+         // FIXME: finally remove std support for wasm32-unknown-unknown
+         // FIXME: add random data generation to xous
+@@ -119,6 +120,7 @@
+     target_os = "xous",
+     target_os = "vexos",
+     target_os = "l4re",
++    target_os = "rustauto",
+ )))]
+ pub fn hashmap_random_keys() -> (u64, u64) {
+     let mut buf = [0; 16];
+diff --git a/library/std/src/sys/stdio/mod.rs b/library/std/src/sys/stdio/mod.rs
+index 86d0f3fe4..9808500d6 100644
+--- a/library/std/src/sys/stdio/mod.rs
++++ b/library/std/src/sys/stdio/mod.rs
+@@ -45,6 +45,10 @@
+         mod zkvm;
+         pub use zkvm::*;
+     }
++    target_os = "rustauto" => {
++        mod rustauto;
++        pub use rustauto::*;
++    }
+     _ => {
+         mod unsupported;
+         pub use unsupported::*;
+diff --git a/library/std/src/sys/stdio/rustauto.rs b/library/std/src/sys/stdio/rustauto.rs
+new file mode 100644
+index 000000000..479b9d91d
+--- /dev/null
++++ b/library/std/src/sys/stdio/rustauto.rs
+@@ -0,0 +1,77 @@
++use crate::ffi::c_int;
++use crate::io::{self, BorrowedCursor};
++use crate::sys::pal;
++
++pub struct Stdin;
++pub struct Stdout;
++pub struct Stderr;
++
++impl Stdin {
++    pub const fn new() -> Stdin {
++        Stdin
++    }
++}
++
++impl io::Read for Stdin {
++    #[inline]
++    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
++        Ok(0)
++    }
++
++    #[inline]
++    fn read_buf(&mut self, _cursor: BorrowedCursor<'_, u8>) -> io::Result<()> {
++        Ok(())
++    }
++}
++
++impl Stdout {
++    pub const fn new() -> Stdout {
++        Stdout
++    }
++}
++
++impl io::Write for Stdout {
++    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        for &b in buf {
++            unsafe {
++                pal::_rustauto_putc(b as c_int);
++            }
++        }
++        Ok(buf.len())
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
++
++impl Stderr {
++    pub const fn new() -> Stderr {
++        Stderr
++    }
++}
++
++impl io::Write for Stderr {
++    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        for &b in buf {
++            unsafe {
++                pal::_rustauto_putc(b as c_int);
++            }
++        }
++        Ok(buf.len())
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
++
++pub const STDIN_BUF_SIZE: usize = 0;
++
++pub fn is_ebadf(_err: &io::Error) -> bool {
++    true
++}
++
++pub fn panic_output() -> Option<impl io::Write> {
++    Some(Stderr::new())
++}
+diff --git a/library/std/src/sys/sync/condvar/mod.rs b/library/std/src/sys/sync/condvar/mod.rs
+index 615781ea9..4967c78b2 100644
+--- a/library/std/src/sys/sync/condvar/mod.rs
++++ b/library/std/src/sys/sync/condvar/mod.rs
+@@ -35,6 +35,10 @@
+         mod xous;
+         pub use xous::Condvar;
+     }
++    target_os = "rustauto" => {
++        mod rustauto;
++        pub use rustauto::Condvar;
++    }
+     _ => {
+         mod no_threads;
+         pub use no_threads::Condvar;
+diff --git a/library/std/src/sys/sync/condvar/rustauto.rs b/library/std/src/sys/sync/condvar/rustauto.rs
+new file mode 100644
+index 000000000..0fcb68103
+--- /dev/null
++++ b/library/std/src/sys/sync/condvar/rustauto.rs
+@@ -0,0 +1,25 @@
++use crate::sys::sync::Mutex;
++use crate::time::Duration;
++
++pub struct Condvar {}
++
++impl Condvar {
++    #[inline]
++    pub const fn new() -> Condvar {
++        Condvar {}
++    }
++
++    #[inline]
++    pub fn notify_one(&self) {}
++
++    #[inline]
++    pub fn notify_all(&self) {}
++
++    pub unsafe fn wait(&self, _mutex: &Mutex) {
++        panic!("condvar wait not supported on bare-metal target")
++    }
++
++    pub unsafe fn wait_timeout(&self, _mutex: &Mutex, _dur: Duration) -> bool {
++        false
++    }
++}
+diff --git a/library/std/src/sys/sync/mutex/mod.rs b/library/std/src/sys/sync/mutex/mod.rs
+index 895ab9c89..ed93106e7 100644
+--- a/library/std/src/sys/sync/mutex/mod.rs
++++ b/library/std/src/sys/sync/mutex/mod.rs
+@@ -38,6 +38,10 @@
+         mod xous;
+         pub use xous::Mutex;
+     }
++    target_os = "rustauto" => {
++        mod rustauto;
++        pub use rustauto::Mutex;
++    }
+     _ => {
+         mod no_threads;
+         pub use no_threads::Mutex;
+diff --git a/library/std/src/sys/sync/mutex/rustauto.rs b/library/std/src/sys/sync/mutex/rustauto.rs
+new file mode 100644
+index 000000000..b2fbe6b36
+--- /dev/null
++++ b/library/std/src/sys/sync/mutex/rustauto.rs
+@@ -0,0 +1,31 @@
++use crate::hint;
++use crate::sync::atomic::Ordering::{Acquire, Release};
++use crate::sync::atomic::{Atomic, AtomicBool};
++
++pub struct Mutex {
++    locked: Atomic<bool>,
++}
++
++impl Mutex {
++    #[inline]
++    pub const fn new() -> Mutex {
++        Mutex { locked: AtomicBool::new(false) }
++    }
++
++    #[inline]
++    pub fn lock(&self) {
++        while !self.try_lock() {
++            hint::spin_loop();
++        }
++    }
++
++    #[inline]
++    pub unsafe fn unlock(&self) {
++        self.locked.store(false, Release);
++    }
++
++    #[inline]
++    pub fn try_lock(&self) -> bool {
++        self.locked.swap(true, Acquire) == false
++    }
++}
+diff --git a/library/std/src/sys/sync/once/mod.rs b/library/std/src/sys/sync/once/mod.rs
+index eee7edf85..0d316c0f9 100644
+--- a/library/std/src/sys/sync/once/mod.rs
++++ b/library/std/src/sys/sync/once/mod.rs
+@@ -34,6 +34,10 @@
+         mod queue;
+         pub use queue::{Once, OnceState};
+     }
++    target_os = "rustauto" => {
++        mod rustauto;
++        pub use rustauto::{Once, OnceState};
++    }
+     _ => {
+         mod no_threads;
+         pub use no_threads::{Once, OnceState};
+diff --git a/library/std/src/sys/sync/once/rustauto.rs b/library/std/src/sys/sync/once/rustauto.rs
+new file mode 100644
+index 000000000..be6a2303e
+--- /dev/null
++++ b/library/std/src/sys/sync/once/rustauto.rs
+@@ -0,0 +1,127 @@
++use crate::cell::Cell;
++use crate::hint;
++use crate::sync as public;
++use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
++use crate::sync::atomic::{Atomic, AtomicU32};
++use crate::sync::once::OnceExclusiveState;
++
++const INCOMPLETE: u32 = 0;
++const POISONED: u32 = 1;
++const RUNNING: u32 = 2;
++const COMPLETE: u32 = 3;
++
++pub struct Once {
++    state: Atomic<u32>,
++}
++
++pub struct OnceState {
++    poisoned: bool,
++    set_state_to: Cell<u32>,
++}
++
++struct CompletionGuard<'a> {
++    state: &'a Atomic<u32>,
++    set_state_on_drop_to: u32,
++}
++
++impl<'a> Drop for CompletionGuard<'a> {
++    fn drop(&mut self) {
++        self.state.store(self.set_state_on_drop_to, Release);
++    }
++}
++
++impl Once {
++    #[inline]
++    pub const fn new() -> Once {
++        Once { state: AtomicU32::new(INCOMPLETE) }
++    }
++
++    #[inline]
++    pub const fn new_complete() -> Once {
++        Once { state: AtomicU32::new(COMPLETE) }
++    }
++
++    #[inline]
++    pub fn is_completed(&self) -> bool {
++        self.state.load(Acquire) == COMPLETE
++    }
++
++    #[inline]
++    pub(crate) fn state(&mut self) -> OnceExclusiveState {
++        match *self.state.get_mut() {
++            INCOMPLETE => OnceExclusiveState::Incomplete,
++            POISONED => OnceExclusiveState::Poisoned,
++            COMPLETE => OnceExclusiveState::Complete,
++            _ => unreachable!("invalid Once state"),
++        }
++    }
++
++    #[inline]
++    pub(crate) fn set_state(&mut self, new_state: OnceExclusiveState) {
++        *self.state.get_mut() = match new_state {
++            OnceExclusiveState::Incomplete => INCOMPLETE,
++            OnceExclusiveState::Poisoned => POISONED,
++            OnceExclusiveState::Complete => COMPLETE,
++        };
++    }
++
++    #[cold]
++    #[track_caller]
++    pub fn wait(&self, ignore_poisoning: bool) {
++        loop {
++            match self.state.load(Acquire) {
++                COMPLETE => return,
++                POISONED if !ignore_poisoning => {
++                    panic!("Once instance has previously been poisoned");
++                }
++                RUNNING => hint::spin_loop(),
++                _ => return,
++            }
++        }
++    }
++
++    #[cold]
++    #[track_caller]
++    pub fn call(&self, ignore_poisoning: bool, f: &mut impl FnMut(&public::OnceState)) {
++        loop {
++            let cur = self.state.load(Acquire);
++            match cur {
++                COMPLETE => return,
++                POISONED if !ignore_poisoning => {
++                    panic!("Once instance has previously been poisoned");
++                }
++                RUNNING => {
++                    hint::spin_loop();
++                }
++                INCOMPLETE | POISONED => {
++                    if self.state.compare_exchange(cur, RUNNING, Acquire, Relaxed).is_ok() {
++                        let mut guard =
++                            CompletionGuard { state: &self.state, set_state_on_drop_to: POISONED };
++                        let f_state = public::OnceState {
++                            inner: OnceState {
++                                poisoned: cur == POISONED,
++                                set_state_to: Cell::new(COMPLETE),
++                            },
++                        };
++                        f(&f_state);
++                        guard.set_state_on_drop_to = f_state.inner.set_state_to.get();
++                        return;
++                    }
++                }
++                _ => unreachable!("invalid Once state"),
++            }
++        }
++    }
++}
++
++impl OnceState {
++    #[inline]
++    pub fn is_poisoned(&self) -> bool {
++        self.poisoned
++    }
++
++    #[inline]
++    pub fn poison(&self) {
++        self.set_state_to.set(POISONED);
++    }
++}
+diff --git a/library/std/src/sys/sync/rwlock/mod.rs b/library/std/src/sys/sync/rwlock/mod.rs
+index 9991f290e..15b70a54a 100644
+--- a/library/std/src/sys/sync/rwlock/mod.rs
++++ b/library/std/src/sys/sync/rwlock/mod.rs
+@@ -29,6 +29,10 @@
+         mod solid;
+         pub use solid::RwLock;
+     }
++    target_os = "rustauto" => {
++        mod rustauto;
++        pub use rustauto::RwLock;
++    }
+     _ => {
+         mod no_threads;
+         pub use no_threads::RwLock;
+diff --git a/library/std/src/sys/sync/rwlock/rustauto.rs b/library/std/src/sys/sync/rwlock/rustauto.rs
+new file mode 100644
+index 000000000..274e335dc
+--- /dev/null
++++ b/library/std/src/sys/sync/rwlock/rustauto.rs
+@@ -0,0 +1,64 @@
++use crate::hint;
++use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
++use crate::sync::atomic::{Atomic, AtomicU32};
++
++const WRITER: u32 = u32::MAX;
++
++pub struct RwLock {
++    state: Atomic<u32>,
++}
++
++impl RwLock {
++    #[inline]
++    pub const fn new() -> RwLock {
++        RwLock { state: AtomicU32::new(0) }
++    }
++
++    #[inline]
++    pub fn read(&self) {
++        while !self.try_read() {
++            hint::spin_loop();
++        }
++    }
++
++    #[inline]
++    pub fn try_read(&self) -> bool {
++        let mut s = self.state.load(Relaxed);
++        loop {
++            if s >= WRITER - 1 {
++                return false;
++            }
++            match self.state.compare_exchange_weak(s, s + 1, Acquire, Relaxed) {
++                Ok(_) => return true,
++                Err(cur) => s = cur,
++            }
++        }
++    }
++
++    #[inline]
++    pub fn write(&self) {
++        while !self.try_write() {
++            hint::spin_loop();
++        }
++    }
++
++    #[inline]
++    pub fn try_write(&self) -> bool {
++        self.state.compare_exchange(0, WRITER, Acquire, Relaxed).is_ok()
++    }
++
++    #[inline]
++    pub unsafe fn read_unlock(&self) {
++        self.state.fetch_sub(1, Release);
++    }
++
++    #[inline]
++    pub unsafe fn write_unlock(&self) {
++        self.state.store(0, Release);
++    }
++
++    #[inline]
++    pub unsafe fn downgrade(&self) {
++        self.state.store(1, Release);
++    }
++}
+diff --git a/library/std/src/sys/thread_local/key/rustauto.rs b/library/std/src/sys/thread_local/key/rustauto.rs
+new file mode 100644
+index 000000000..f6feafd61
+--- /dev/null
++++ b/library/std/src/sys/thread_local/key/rustauto.rs
+@@ -0,0 +1,49 @@
++use crate::ptr;
++use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
++use crate::sync::atomic::{Atomic, AtomicPtr, AtomicUsize};
++use crate::sys::pal;
++
++pub type Key = usize;
++pub type Dtor = unsafe extern "C" fn(*mut u8);
++
++const MAX_CORES: usize = 8;
++const MAX_KEYS: usize = 32;
++
++static NEXT_KEY: Atomic<usize> = AtomicUsize::new(1);
++static SLOTS: [[Atomic<*mut u8>; MAX_KEYS]; MAX_CORES] =
++    [const { [const { AtomicPtr::new(ptr::null_mut()) }; MAX_KEYS] }; MAX_CORES];
++
++#[inline]
++pub fn create(_dtor: Option<Dtor>) -> Key {
++    let key = NEXT_KEY.fetch_add(1, Relaxed);
++    if key >= MAX_KEYS {
++        rtabort!("rustauto TLS key limit exceeded");
++    }
++    key
++}
++
++#[inline]
++pub unsafe fn set(key: Key, value: *mut u8) {
++    let core = (unsafe { pal::_rustauto_core_id() } as usize) & (MAX_CORES - 1);
++    if let Some(table) = SLOTS.get(core) {
++        if let Some(slot) = table.get(key) {
++            slot.store(value, Release);
++            return;
++        }
++    }
++    rtabort!("rustauto TLS key out of bounds");
++}
++
++#[inline]
++pub unsafe fn get(key: Key) -> *mut u8 {
++    let core = (unsafe { pal::_rustauto_core_id() } as usize) & (MAX_CORES - 1);
++    if let Some(table) = SLOTS.get(core) {
++        if let Some(slot) = table.get(key) {
++            return slot.load(Acquire);
++        }
++    }
++    ptr::null_mut()
++}
++
++#[inline]
++pub unsafe fn destroy(_key: Key) {}
+diff --git a/library/std/src/sys/thread_local/mod.rs b/library/std/src/sys/thread_local/mod.rs
+index f86d25e38..892e4f95a 100644
+--- a/library/std/src/sys/thread_local/mod.rs
++++ b/library/std/src/sys/thread_local/mod.rs
+@@ -131,6 +131,12 @@ pub(crate) fn enable() {
+             // itself when the time comes.
+             pub(crate) fn enable() {}
+         }
++        target_os = "rustauto" => {
++            pub(crate) fn enable() {
++                #[allow(unused)]
++                use crate::rt::thread_cleanup;
++            }
++        }
+         target_os = "solid_asp3" => {
+             mod solid;
+             pub(crate) use solid::enable;
+@@ -199,6 +205,13 @@ pub(crate) mod key {
+             use moto_rt::tls::{create, destroy};
+             pub(super) use racy::LazyKey;
+         }
++        target_os = "rustauto" => {
++            mod racy;
++            mod rustauto;
++            pub(super) use racy::LazyKey;
++            pub(super) use rustauto::{Key, get, set};
++            use rustauto::{create, destroy};
++        }
+         _ => {}
+     }
+ }
+diff --git a/library/unwind/src/lib.rs b/library/unwind/src/lib.rs
+index fb0acdab8..33c90998d 100644
+--- a/library/unwind/src/lib.rs
++++ b/library/unwind/src/lib.rs
+@@ -30,6 +30,7 @@
+         all(target_vendor = "fortanix", target_env = "sgx"),
+         all(target_os = "wasi", panic = "unwind"),
+         target_os = "xous",
++        target_os = "rustauto",
+     ) => {
+         mod libunwind;
+         pub use libunwind::*;
+@@ -243,3 +244,7 @@
+ #[cfg(all(target_os = "wasi", panic = "unwind"))]
+ #[link(name = "unwind")]
+ unsafe extern "C" {}
++
++#[cfg(target_os = "rustauto")]
++#[link(name = "unwind")]
++unsafe extern "C" {}
+diff --git a/library/unwind/src/types.rs b/library/unwind/src/types.rs
+index d299d8e7e..e524a48e3 100644
+--- a/library/unwind/src/types.rs
++++ b/library/unwind/src/types.rs
+@@ -40,6 +40,7 @@ pub enum _Unwind_Reason_Code {
+         target_family = "wasm" => 2,
+         target_arch = "hexagon" => 5,
+         any(target_arch = "loongarch32", target_arch = "loongarch64") => 2,
++        any(target_arch = "tricore", target_arch = "rh850") => 2,
+     };
+ 
+ #[repr(C)]
+diff --git a/src/bootstrap/src/utils/cc_detect.rs b/src/bootstrap/src/utils/cc_detect.rs
+index b73a18a91..83b16f092 100644
+--- a/src/bootstrap/src/utils/cc_detect.rs
++++ b/src/bootstrap/src/utils/cc_detect.rs
+@@ -107,6 +107,14 @@ pub(crate) fn fill_compilers(sess: &mut Session) {
+ /// logic to determine the correct C/C++ compilers for the target. It also determines the appropriate
+ /// archiver (`ar`) and sets up additional compilation flags (both handled and unhandled).
+ fn fill_target_compiler(sess: &mut Session, target: TargetSelection) {
++    if target.triple.starts_with("tricore-") || target.triple.starts_with("rh850-") {
++        let mut host_cfg = new_cc_build(sess, sess.host_target);
++        if let Some(cc) = sess.config.target_config.get(&target).and_then(|c| c.cc.clone()) {
++            host_cfg.compiler(cc);
++        }
++        sess.cc.insert(target, host_cfg.get_compiler());
++        return;
++    }
+     let mut cfg = new_cc_build(sess, target);
+     let config = sess.config.target_config.get(&target);
+     if let Some(cc) = config

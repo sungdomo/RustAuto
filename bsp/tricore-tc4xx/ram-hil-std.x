@@ -1,0 +1,160 @@
+/* RustAuto RAM-only HIL Linker Script for Rust std + panic=unwind on TC4D9XP */
+/* Places .text in PSPR0 (64 KiB) and rodata/EH/data/bss/CSA/heap/stack in    */
+/* DSPR0_DATA (128 KiB), with a fixed 128B mailbox at 0x7003_0000.             */
+/* Zero sections are placed in PFLASH (0x8000_0000 / 0xA000_0000).             */
+
+MEMORY
+{
+  PSPR0      (rwx) : ORIGIN = 0x70100000, LENGTH = 64K
+  DSPR0_DATA (rwx) : ORIGIN = 0x70010000, LENGTH = 128K
+  DSPR0_MBOX (rwx) : ORIGIN = 0x70030000, LENGTH = 4K
+}
+
+ENTRY(_start)
+
+__CSA_SIZE   = 8K;  /* Must be a multiple of 64 bytes */
+__HEAP_SIZE  = 16K;
+__STACK_SIZE = 16K;
+
+SECTIONS
+{
+  .text : ALIGN(4)
+  {
+    KEEP(*(.text._start))
+    . = ALIGN(256);
+    KEEP(*(.text.trap_table))
+    . = ALIGN(256);
+    KEEP(*(.text.hv_trap_table))
+    *(.text .text.*)
+  } > PSPR0
+
+  .rodata : ALIGN(4)
+  {
+    *(.rodata .rodata.*)
+  } > DSPR0_DATA
+
+  .sdata2 : ALIGN(4)
+  {
+    _SMALL_DATA2_ = .;
+    *(.sdata2 .sdata2.* .srodata .srodata.* .zrodata .zrodata.*)
+  } > DSPR0_DATA
+
+  .init_array : ALIGN(4)
+  {
+    __init_array_start = .;
+    KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
+    KEEP(*(.init_array))
+    __init_array_end = .;
+  } > DSPR0_DATA
+
+  .fini_array : ALIGN(4)
+  {
+    __fini_array_start = .;
+    KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*)))
+    KEEP(*(.fini_array))
+    __fini_array_end = .;
+  } > DSPR0_DATA
+
+  .gcc_except_table : ALIGN(4)
+  {
+    KEEP(*(.gcc_except_table .gcc_except_table.*))
+  } > DSPR0_DATA
+
+  .eh_frame : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__eh_frame_start = .);
+    KEEP(*(.eh_frame .eh_frame.*))
+    LONG(0);
+    PROVIDE_HIDDEN(__eh_frame_end = .);
+  } > DSPR0_DATA
+
+  .sdata : ALIGN(4)
+  {
+    __SDATA_BEGIN = .;
+    _SMALL_DATA_ = .;
+    *(.sdata .sdata.*)
+    __SDATA_END = .;
+  } > DSPR0_DATA
+
+  .sbss (NOLOAD) : ALIGN(4)
+  {
+    __SBSS_BEGIN = .;
+    *(.sbss .sbss.*)
+    __SBSS_END = .;
+  } > DSPR0_DATA
+
+  .sdata3 : ALIGN(4)
+  {
+    _SMALL_DATA3_ = .;
+    *(.sdata3 .sdata3.* .a8data .a8data.*)
+  } > DSPR0_DATA
+
+  .sbss3 (NOLOAD) : ALIGN(4)
+  {
+    *(.sbss3 .sbss3.*)
+  } > DSPR0_DATA
+
+  .sdata4 : ALIGN(4)
+  {
+    _SMALL_DATA4_ = .;
+    *(.sdata4 .sdata4.* .a9data .a9data.*)
+  } > DSPR0_DATA
+
+  .sbss4 (NOLOAD) : ALIGN(4)
+  {
+    *(.sbss4 .sbss4.*)
+  } > DSPR0_DATA
+
+  .data : ALIGN(4)
+  {
+    __DATA_BEGIN = .;
+    *(.data .data.*)
+    __DATA_END = .;
+  } > DSPR0_DATA
+
+  .bss (NOLOAD) : ALIGN(4)
+  {
+    __BSS_BEGIN = .;
+    *(.bss .bss.*)
+    *(COMMON)
+    __BSS_END = .;
+  } > DSPR0_DATA
+  __ALL_BSS_BEGIN = __SBSS_BEGIN;
+
+  /* Hardware Context Save Area (CSA): strictly 64-byte aligned */
+  .csa (NOLOAD) : ALIGN(64)
+  {
+    __CSA_BEGIN = .;
+    . += __CSA_SIZE;
+    . = ALIGN(64);
+    __CSA_END = .;
+  } > DSPR0_DATA
+
+  .heap (NOLOAD) : ALIGN(8)
+  {
+    __HEAP_BEGIN = .;
+    . += __HEAP_SIZE;
+    . = ALIGN(8);
+    __HEAP_END = .;
+  } > DSPR0_DATA
+
+  .stack (NOLOAD) : ALIGN(8)
+  {
+    __STACK_END = .;
+    . += __STACK_SIZE;
+    . = ALIGN(8);
+    __STACK_BEGIN = .;
+  } > DSPR0_DATA
+
+  .mailbox (NOLOAD) : ALIGN(64)
+  {
+    __MAILBOX_BEGIN = .;
+    . += 128;
+    __MAILBOX_END = .;
+  } > DSPR0_MBOX
+
+  /DISCARD/ :
+  {
+    *(.ARM.exidx*)
+  }
+}

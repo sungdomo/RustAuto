@@ -1,6 +1,6 @@
 # AURIX TC4xx (TriCore TC1.8) BSP & Board Design
 
-Linker scripts (`memory.x`, `ram-hil.x`) and startup stubs (`start.s`, `start_ram.s`) calibrated against the **Infineon AURIX TC4Dx User Manual v1.1** and **TriCore TC1.8 Architecture Manual V1.0.0**.
+Linker scripts (`memory.x`, `ram-hil.x`, `ram-hil-std.x`) and startup stubs (`start.s`, `start_ram.s`) calibrated against the **Infineon AURIX TC4Dx User Manual v1.1** and **TriCore TC1.8 Architecture Manual V1.0.0**.
 
 ## 1. Full Device Memory Map (`memory.x`)
 
@@ -45,9 +45,10 @@ make build-tc4d9-hil-ext   # Rust extended (-O2/-Oz atomics, traps, IEEE-754, SD
 make build-tc4d9-hil-hv    # Rust TC1.8 virtualization (+hv, mtdcr/mfdcr, rfh, hvcall)
 make build-tc4d9-hil-c     # Standalone C++17 (tc18 multilib DFPU, RTTI, EH, setjmp, spinlocks, A0/A1 SDA)
 make build-tc4d9-hil-smp   # Dual-core CPU0+CPU1 SMP (spinlocks, errno, heap, EH, rustauto-atomic64)
+make build-tc4d9-hil-std   # Rust std + panic=unwind (ram-hil-std.x, PSPR0 .text + DSPR0 data/EH)
 
 # Live execution on connected AURIX TriBoard TC4X9 via iC7mini + winIDEA
-make hil-tc4d9 hil-tc4d9-ext hil-tc4d9-hv hil-tc4d9-dwarf hil-tc4d9-c hil-tc4d9-smp
+make hil-tc4d9 hil-tc4d9-ext hil-tc4d9-hv hil-tc4d9-dwarf hil-tc4d9-c hil-tc4d9-smp hil-tc4d9-std
 ```
 
 ## 5. Verified Live TC4D9XP Silicon Results (`CPU_ID = 0x00c0c031`, `iC7mini` + `winIDEA`)
@@ -61,6 +62,7 @@ make hil-tc4d9 hil-tc4d9-ext hil-tc4d9-hv hil-tc4d9-dwarf hil-tc4d9-c hil-tc4d9-
 | DWARF & CSA Unwinding (`hil-tc4d9-dwarf.py`) | **PASS** | Symbols-only `winIDEA`, `fib` BP (`D4=[10,9,8,7]`), 5-deep `PCXI` CSA chain & 6-frame call stack |
 | Standalone C++17 HIL (`hil-tc4d9-c.py`) | **8/8 PASS** | `core_id=0`, `A0`/`A1` SDA `0x12345678`, RTTI `0xcafe`, `.eh_frame` + CSA EH `0xe43b` (40× >32-CSA), `setjmp` `42`, DFPU `483`, `errno` `17` |
 | Dual-Core `CPU0+CPU1` SMP HIL (`hil-tc4d9-smp.py`) | **12/12 PASS** | `swap.w`+`dsync` lock `4000`, per-core `errno` `101`/`202`, concurrent heap `64`/`64`, concurrent EH `210`/`2100`, `rustauto-atomic64` `0x2_0000_07b0` |
+| Rust `std` & `panic=unwind` HIL (`hil-tc4d9-std.py`) | **10/10 PASS** | `core_id=0`, collections `1489`, 64B `alloc`, `Mutex`/`RwLock`/`OnceLock`/`TLS` `176`, `println!`, LIFO `Drop` `catch_unwind` `0x321`, `resume_unwind` `99`, 40× >32-CSA `20`, `f64` DFPU `63` (TC1.8 `PCXI.UL` bit-20 fix) |
 
 Prerequisites for live HIL:
 - Python venv at `build/venv-hil` with `isystem.connect` installed.

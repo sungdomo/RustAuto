@@ -24,7 +24,7 @@
 - **Commercial Compiler & Linker Parity**: Full EABI lowering (`byval` aggregates, large `sret`, stack-only varargs, dynamic `alloca` with FP), Small Data Area (`.sdata`/`.sbss`), `BranchRelaxation`, architecture ELF `e_flags`, and LLD long-branch thunks (`TriCoreLongThunk` / `RH850LongThunk`).
 - **Hardware-Native Execution**: Hardware FPU (`f32`/`f64`), DSP / 128-bit FXU FP-SIMD, hardware atomics (`cmpswap.w`/`swap.w` & `ldl`/`stc` LL/SC), virtualization (`+hv`), and hardware ISR ABIs (`svlcx`/`rslcx`/`rfe`, `eiret`/`feret`/`resbank`).
 - **Vendor Toolchain Interoperability**: Compatible with **AURIX Development Studio / TASKING / winIDEA** and **Renesas CS+ / e² studio / CC-RH**.
-- **Safety & Offline Rigor**: `#![no_std]` with `panic=abort`, zero external crate dependencies in the host workspace, reproducible release archives, and ISO 26262-8 Clause 11 qualification artifacts.
+- **Safety & Offline Rigor**: `#![no_std]` with `panic=abort` (`*-unknown-none-eabi`) for ASIL D firmware, plus optional full target `std` + Rust `panic=unwind` (`*-unknown-rustauto-eabi`, `KB-005`), zero external crate dependencies in the host workspace, reproducible release archives, and ISO 26262-8 Clause 11 qualification artifacts.
 
 ```mermaid
 flowchart LR
@@ -48,7 +48,7 @@ flowchart LR
 | `rh850-g3m-unknown-none-eabi` | RH850 G3M / G3KH (F1x / U2A) | `rh850g3m` | `0x101501` | FPU (`+fpu`), CC-RH ABI, compressed 16-bit codegen, `gp` SDA, `r29` FP, hardware ISR ABI |
 | `rh850-g4mh-unknown-none-eabi` | RH850 G4MH (U2x) | `rh850g4mh` | `0x301501` (`0x301505` FXU) | `f32`/`f64` FPU, 128-bit FXU FP-SIMD (`+simd`), virtualization (`+hv`), `CALLT`/`CTRET`, `gp` SDA, ISR ABI |
 
-All four Rust targets ship `core`, `alloc`, `compiler_builtins`, software 64-bit atomics (`rustauto-atomic64`), direct ELF32/DWARF linking via `rust-lld`, and native `llvm-objdump` disassembly. The staged `rustc` toolchain also includes host `std` and `proc_macro` so Cargo `build.rs` scripts and procedural macros run natively.
+All four `*-unknown-none-eabi` `#![no_std]` Rust targets ship `core`, `alloc`, `compiler_builtins`, software 64-bit atomics (`rustauto-atomic64`), direct ELF32/DWARF linking via `rust-lld`, and native `llvm-objdump` disassembly. Four companion `*-unknown-rustauto-eabi` targets (`target_os = "rustauto"`, `LinkSelfContainedDefault::True`) additionally ship full target `std`, `unwind`, `panic_unwind`, `panic_abort`, and self-contained `crt0.o`/`libc.a`/`libm.a`/`libunwind.a`/`default.ld` backed by the generic Itanium DWARF unwinder (`runtime/c/src/unwind_core.cpp`, with TC1.8 `PCXI.UL` bit 20 vs TC1.6.2 bit 22) — verified live on **AURIX TC4D9XP** silicon (`hil-tc4d9-std.py`, **10/10 PASS**), on QEMU `tc37x` (`std_unwind_test.rs`, `panic=unwind` & `-C panic=abort`, `d2=85 == host=85`, zero `-L` flags), and ELF/DWARF-verified on all 4 targets. The staged `rustc` toolchain also includes host `std` and `proc_macro` so Cargo `build.rs` scripts and procedural macros run natively.
 
 ### Standalone C11 / C++17 & Multilibs (`lib/clang-runtimes/multilib.yaml`)
 
@@ -75,6 +75,7 @@ Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream
 | **DWARF & CSA Unwinding** (`hil-tc4d9-dwarf.py`) | **PASS** | Symbols-only `winIDEA`, `fib` BP (`D4=[10,9,8,7]`), 5-deep `PCXI` CSA chain & 6-frame call stack |
 | **C++17 Runtime HIL** (`hil-tc4d9-c.py`) | **8/8 PASS** | `A0`/`A1` SDA, RTTI `0xcafe`, `.eh_frame` + CSA EH `0xe43b` (40× >32-CSA), `setjmp`, DFPU `483`, `errno` `17` |
 | **Dual-Core SMP HIL** (`hil-tc4d9-smp.py`) | **12/12 PASS** | Live `CPU0+CPU1`: `swap.w` lock `4000`, `errno` `101`/`202`, heap `64`/`64`, EH `210`/`2100`, `atomic64` `0x2_0000_07b0` |
+| **Rust `std` & `panic=unwind`** (`hil-tc4d9-std.py`) | **10/10 PASS** | Collections `1489`, 64B `alloc`, `Mutex`/`RwLock`/`OnceLock`/`TLS` `176`, `println!`, LIFO `Drop` `0x321`, `resume_unwind` `99`, 40× CSA `20`, `f64` DFPU `63` |
 
 ### RH850 / U2B24E (`G4MH`, Host-Verified Pending Debug Probe)
 
@@ -95,7 +96,8 @@ Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream
 | Randomized C11 Fuzzer | **100/100 PASS** | Deterministic UB-free C11 (`-O2` & `-Oz`) bit-exact on QEMU `tc37x` + RH850 ELF |
 | Full / Thin / Cross-Lang LTO | **PASS** | C11, C++17 (`-flto`/`-flto=thin`), and Rust+C (`-C linker-plugin-lto`) on QEMU `tc37x` + RH850 |
 | Turnkey CMake & Cargo FFI | **PASS** | CMake toolchain files (`tc37x`/`tc49x`/`g3m`/`g4mh`) + mixed Rust+C+C++17 Cargo demo |
-| Packaging & Reproducibility | **PASS** | Turnkey toolchain (`rustc`, `clang`/`clang++`, `lld`, 5 multilibs), SHA-256 release archive |
+| Target `std` & `panic=unwind` (`KB-005`) | **PASS (TC4D9XP + QEMU `tc37x`)** | Live **AURIX TC4D9XP** silicon (`10/10 PASS`, TC1.8 `PCXI.UL` bit-20 fix) + all 4 `*-unknown-rustauto-eabi` ELF/DWARF clean + QEMU `tc37x` `d2=85 == host=85` |
+| Packaging & Reproducibility | **PASS** | Turnkey toolchain (`rustc`, `clang`/`clang++`, `lld`, 5 multilibs, 8 Rust targets), SHA-256 release archive |
 
 ## Quickstart
 
@@ -105,6 +107,7 @@ Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream
 make all                  # Check host tools, verify TableGen, run workspace & QEMU tc37x tests
 make install-toolchain    # Stage rustc + clang/clang++ + lld + 4 Rust sysroots + 5 C/C++ multilibs
 make test-standalone-c    # Standalone C11/C++17 (RTTI, setjmp, multi-core errno/locks, all 5 multilibs)
+make test-std             # Target std & panic=unwind across all 4 *-unknown-rustauto-eabi targets + QEMU tc37x
 make test-cmake-example   # Build examples/cmake-cpp-demo via cmake/*.cmake & run tc37x on QEMU
 make test-cargo-example   # Build examples/cargo-nostd-demo for TriCore & RH850
 make test-cargo-c-ffi     # Build mixed Rust+C+C++17 Cargo crate & run tc37x on QEMU
@@ -120,11 +123,11 @@ make package-release      # Build reproducible release archive + SHA-256 manifes
 
 ```bash
 # Build & verify RAM-only HIL ELFs on host
-make build-tc4d9-hil build-tc4d9-hil-ext build-tc4d9-hil-hv build-tc4d9-hil-c build-tc4d9-hil-smp
+make build-tc4d9-hil build-tc4d9-hil-ext build-tc4d9-hil-hv build-tc4d9-hil-c build-tc4d9-hil-smp build-tc4d9-hil-std
 make build-u2b24e-hil build-u2b24e-hil-ext build-u2b24e-hil-hv build-u2b24e-hil-c
 
 # Run against live TC4D9XP hardware (iC7mini + winIDEA)
-make hil-tc4d9 hil-tc4d9-ext hil-tc4d9-hv hil-tc4d9-dwarf hil-tc4d9-c hil-tc4d9-smp
+make hil-tc4d9 hil-tc4d9-ext hil-tc4d9-hv hil-tc4d9-dwarf hil-tc4d9-c hil-tc4d9-smp hil-tc4d9-std
 
 # Validate RH850/U2B24E (dry-run by default; pass RH850_HIL_BACKEND=winidea|gdb with probe)
 make hil-u2b24e hil-u2b24e-ext hil-u2b24e-hv

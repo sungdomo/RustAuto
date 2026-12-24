@@ -14,6 +14,12 @@ SYSROOT_TARGETS := \
 	rh850-g3m-unknown-none-eabi \
 	rh850-g4mh-unknown-none-eabi
 
+STD_SYSROOT_TARGETS := \
+	tricore-tc162-unknown-rustauto-eabi \
+	tricore-tc18-unknown-rustauto-eabi \
+	rh850-g3m-unknown-rustauto-eabi \
+	rh850-g4mh-unknown-rustauto-eabi
+
 TBLGEN_MODES := \
 	-gen-register-info \
 	-gen-callingconv \
@@ -23,7 +29,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-lto test-c-fuzz build-llc build-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c hil-tc4d9-dwarf test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
+.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std hil-tc4d9-dwarf test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
 
 all: check-env check-patches verify-tblgen test
 
@@ -201,6 +207,51 @@ build-sysroot:
 		readelf -h build/sysroot/$$tgt/liballoc.rlib 2>/dev/null | grep -q "$$expected"; \
 	done
 	@echo "Sysroot build (core, compiler_builtins, alloc) passed for all 4 targets."
+
+build-std-sysroot:
+	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; build stage1 compiler/rustc first." >&2; exit 1)
+	cd upstream/rust && BOOTSTRAP_SKIP_TARGET_SANITY=1 python3 x.py build --stage 1 library/std library/proc_macro \
+		--target x86_64-unknown-linux-gnu,tricore-tc162-unknown-rustauto-eabi,tricore-tc18-unknown-rustauto-eabi,rh850-g3m-unknown-rustauto-eabi,rh850-g4mh-unknown-rustauto-eabi \
+		--warnings=warn \
+		--set rust.backtrace=false \
+		--set rust.debuginfo-level-std=0 \
+		--set build.optimized-compiler-builtins=false
+	@echo "Target std + panic_unwind sysroots built for all 4 *-unknown-rustauto-eabi targets."
+
+test-std: install-toolchain
+	@mkdir -p build/rustc-std
+	$(RUSTC) --edition 2024 -O tests/rustc/std_unwind_test.rs -o build/rustc-std/host_std
+	build/toolchain/bin/rustc --target tricore-tc162-unknown-rustauto-eabi --edition 2024 -O -g -C link-arg=-Tdefault.ld -C link-arg=-z -C link-arg=dead-reloc-in-nonalloc=.debug_info=0xffffffff tests/rustc/std_unwind_test.rs -o build/rustc-std/std_unwind_tc162.elf
+	build/toolchain/bin/rustc --target tricore-tc162-unknown-rustauto-eabi --edition 2024 -O -g -C panic=abort -C link-arg=-Tdefault.ld -C link-arg=-z -C link-arg=dead-reloc-in-nonalloc=.debug_info=0xffffffff tests/rustc/std_unwind_test.rs -o build/rustc-std/std_abort_tc162.elf
+	build/toolchain/bin/rustc --target tricore-tc18-unknown-rustauto-eabi --edition 2024 -O -g -C link-arg=-Tdefault.ld -C link-arg=-z -C link-arg=dead-reloc-in-nonalloc=.debug_info=0xffffffff tests/rustc/std_unwind_test.rs -o build/rustc-std/std_unwind_tc18.elf
+	build/toolchain/bin/rustc --target rh850-g3m-unknown-rustauto-eabi --edition 2024 -O -g -C link-arg=-Tdefault.ld -C link-arg=-z -C link-arg=dead-reloc-in-nonalloc=.debug_info=0xffffffff tests/rustc/std_unwind_test.rs -o build/rustc-std/std_unwind_rh850g3m.elf
+	build/toolchain/bin/rustc --target rh850-g4mh-unknown-rustauto-eabi --edition 2024 -O -g -C link-arg=-Tdefault.ld -C link-arg=-z -C link-arg=dead-reloc-in-nonalloc=.debug_info=0xffffffff tests/rustc/std_unwind_test.rs -o build/rustc-std/std_unwind_rh850g4mh.elf
+	@set -e; \
+	for spec in \
+		"std_unwind_tc162.elf:Siemens Tricore:0x100000" \
+		"std_unwind_tc18.elf:Siemens Tricore:0x80000" \
+		"std_unwind_rh850g3m.elf:Renesas V850 (using RH850 ABI):0x101501" \
+		"std_unwind_rh850g4mh.elf:Renesas V850 (using RH850 ABI):0x301501"; do \
+		f="$${spec%%:*}"; rest="$${spec#*:}"; mach="$${rest%%:*}"; ef="$${rest#*:}"; \
+		elf="build/rustc-std/$$f"; \
+		readelf -h "$$elf" | grep -q "$$mach"; \
+		readelf -h "$$elf" | grep -q "$$ef"; \
+		readelf -S "$$elf" | grep -q "\.eh_frame"; \
+		readelf -S "$$elf" | grep -q "\.gcc_except_table"; \
+		build/llvm-rustc/bin/llvm-nm "$$elf" | grep -q "rust_eh_personality"; \
+		build/llvm-rustc/bin/llvm-nm "$$elf" | grep -q "_Unwind_RaiseException"; \
+		build/llvm-rustc/bin/llvm-nm "$$elf" | grep -q "_Unwind_Resume"; \
+		$(LLVM_DWARFDUMP) --verify "$$elf"; \
+		echo "[std ELF+DWARF OK] $$f ($$ef)"; \
+	done
+	$(LLVM_DWARFDUMP) --verify build/rustc-std/std_abort_tc162.elf
+	@set -e; \
+	set +e; build/rustc-std/host_std >/dev/null 2>&1; exp=$$?; set -e; \
+	test "$$exp" -eq 85; \
+	python3 -c 'import sys, importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); exp=int(sys.argv[1]); \
+	cases=[("build/rustc-std/std_unwind_tc162.elf","std + panic=unwind"),("build/rustc-std/std_abort_tc162.elf","std + panic=abort")]; \
+	[((got:=m.run_qemu_tricore(p,m.find_symbol(p,"_halt"))), (_ for _ in ()).throw(AssertionError(f"{lbl} mismatch: d2={got} != host={exp}")) if got!=exp else print(f"Target std QEMU tc37x PASS ({lbl}): d2={got} == host={exp}")) for p,lbl in cases]' "$$exp"
+	@echo "Target std & Rust panic=unwind verification passed across all 4 targets."
 
 test-link: build-sysroot
 	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; build stage1 compiler/rustc first." >&2; exit 1)
@@ -581,7 +632,7 @@ test-tricore-isa: test-link build-tricore-hal
 	readelf -s -W build/codegen/tricore_long_thunk.elf | grep -q "__TriCoreThunk_far_target"
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/codegen/tricore_long_thunk.elf | grep -q "movh\.a a3"
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/codegen/tricore_long_thunk.elf | grep -q "ji a3"
-	@$(MAKE) build-tc4d9-hil build-tc4d9-hil-ext build-tc4d9-hil-hv build-tc4d9-hil-c build-tc4d9-hil-smp
+	@$(MAKE) build-tc4d9-hil build-tc4d9-hil-ext build-tc4d9-hil-hv build-tc4d9-hil-c build-tc4d9-hil-smp build-tc4d9-hil-std
 	@echo "TriCore Phase 6 (TC1.8 1H/2H FPU, +hv, disassembler, core/DSP/bit ISA, ISR ABI, P0 EABI/SDA/relax/thunks, HAL, TC4Dx BSP, TC4D9 RAM HIL ELFs) verified."
 
 HIL_PYTHON ?= build/venv-hil/bin/python
@@ -675,6 +726,26 @@ build-tc4d9-hil-smp: install-toolchain
 
 hil-tc4d9-smp: build-tc4d9-hil-smp
 	$(HIL_PYTHON) scripts/hil-tc4d9-smp.py --elf build/clang-hil/tc4d9_hil_smp.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
+
+build-tc4d9-hil-std: install-toolchain
+	@mkdir -p build/rustc-std
+	build/toolchain/bin/rustc --target tricore-tc18-unknown-rustauto-eabi --edition 2024 -C opt-level=z -C lto=fat -g -C panic=unwind -C link-arg=-Tbsp/tricore-tc4xx/ram-hil-std.x -C link-arg=-z -C link-arg=dead-reloc-in-nonalloc=.debug_info=0xffffffff tests/rustc/tc4d9_hil_std.rs -o build/rustc-std/tc4d9_hil_std.elf
+	readelf -h build/rustc-std/tc4d9_hil_std.elf | grep -q "0x80000"
+	readelf -S build/rustc-std/tc4d9_hil_std.elf | grep -q "\.eh_frame"
+	readelf -S build/rustc-std/tc4d9_hil_std.elf | grep -q "\.gcc_except_table"
+	build/llvm-rustc/bin/llvm-nm build/rustc-std/tc4d9_hil_std.elf | grep -q "rust_eh_personality"
+	build/llvm-rustc/bin/llvm-nm build/rustc-std/tc4d9_hil_std.elf | grep -q "_Unwind_RaiseException"
+	build/llvm-rustc/bin/llvm-nm build/rustc-std/tc4d9_hil_std.elf | grep -q "_Unwind_Resume"
+	python3 -c 'import struct; b=open("build/rustc-std/tc4d9_hil_std.elf","rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0x70100000 and a+s<=0x70110000) or (a>=0x70010000 and a+s<=0x70038000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"'
+	$(LLVM_DWARFDUMP) --verify build/rustc-std/tc4d9_hil_std.elf
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/rustc-std/tc4d9_hil_std.elf > build/rustc-std/tc4d9_hil_std.dis
+	@set -e; for pat in "debug" "mfcr " "(add|mul)\.df "; do \
+		grep -qE "$$pat" build/rustc-std/tc4d9_hil_std.dis || (echo "MISSING tc4d9_hil_std insn: $$pat" && exit 1); \
+	done
+	@echo "RAM-only TC4D9XP Rust std + panic=unwind HIL ELF verified."
+
+hil-tc4d9-std: build-tc4d9-hil-std
+	$(HIL_PYTHON) scripts/hil-tc4d9-std.py --elf build/rustc-std/tc4d9_hil_std.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
 hil-tc4d9-dwarf: build-tc4d9-hil
 	$(HIL_PYTHON) scripts/hil-tc4d9-dwarf.py --elf build/rustc/tricore_tc4d9_hil.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)

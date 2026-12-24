@@ -8,11 +8,17 @@ This Safety Manual defines the verified toolchain configuration, mandatory compi
 - **Backend / Code Generator**: LLVM `llvmorg-22.1.8` with out-of-tree `TriCore` and `RH850` backends (`llvm-targets/TriCore`, `llvm-targets/RH850`).
 - **Linker**: Upstream LLD (`LLD 22.1.8`, installed as `rust-lld`) with TriCore (`EM_TRICORE = 44`, `EF_TRICORE_*`, `R_TRICORE_24REL` long-branch thunks, `R_TRICORE_16SM`/`16SB`/`16S2`/`16S3`, `R_TRICORE_18ABS`, `R_TRICORE_PCXI`) and RH850 (`EM_V800 = 36`, `EF_RH850_ABI`) support (`patches/llvm-22-rustauto.patch`).
 - **Supported Targets**:
-  - `tricore-tc162-unknown-none-eabi` (Infineon AURIX TC2xx / TC3xx, `-mcpu=tc37x`, `+tc162,+fpu`, `EF_TRICORE_V1_6_2 = 0x100000`)
-  - `tricore-tc18-unknown-none-eabi` (Infineon AURIX TC4xx, `-mcpu=tc49x`, `+tc18,+fpu,+dfpu,+hv`, `EF_TRICORE_V1_8 = 0x80000`)
-  - `rh850-g3m-unknown-none-eabi` (Renesas RH850/F1x, `-mcpu=rh850g3m`, `+g3m,+fpu`)
-  - `rh850-g4mh-unknown-none-eabi` (Renesas RH850/U2x / E2x, `-mcpu=rh850g4mh`, `+g4mh,+fpu,+simd,+hv`)
-- **Sysroot Crates**: `core`, `compiler_builtins`, and `alloc` built from pinned upstream Rust `1.100.1` sources.
+  - `#![no_std]` + `panic=abort` (zero-overhead safety baseline):
+    - `tricore-tc162-unknown-none-eabi` (Infineon AURIX TC2xx / TC3xx, `-mcpu=tc37x`, `+tc162,+fpu`, `EF_TRICORE_V1_6_2 = 0x100000`)
+    - `tricore-tc18-unknown-none-eabi` (Infineon AURIX TC4xx, `-mcpu=tc49x`, `+tc18,+fpu,+dfpu,+hv`, `EF_TRICORE_V1_8 = 0x80000`)
+    - `rh850-g3m-unknown-none-eabi` (Renesas RH850/F1x, `-mcpu=rh850g3m`, `+g3m,+fpu`)
+    - `rh850-g4mh-unknown-none-eabi` (Renesas RH850/U2x / E2x, `-mcpu=rh850g4mh`, `+g4mh,+fpu,+simd,+hv`)
+  - Target `std` + `panic=unwind` (`target_os = "rustauto"`, self-contained `crt0.o`/`libc.a`/`libm.a`/`libunwind.a`/`default.ld`, also supports `-C panic=abort`):
+    - `tricore-tc162-unknown-rustauto-eabi` (`tc37x`, `0x100000`)
+    - `tricore-tc18-unknown-rustauto-eabi` (`tc49x`, `0x80000`)
+    - `rh850-g3m-unknown-rustauto-eabi` (`rh850g3m`, `0x101501`)
+    - `rh850-g4mh-unknown-rustauto-eabi` (`rh850g4mh`, `0x301501`)
+- **Sysroot Crates**: `core`, `compiler_builtins`, and `alloc` on `*-unknown-none-eabi`; full `std`, `unwind`, `panic_unwind`, and `panic_abort` on `*-unknown-rustauto-eabi` built from pinned upstream Rust `1.100.1` sources.
 
 ## 2. Mandatory Safety Build Configuration
 
@@ -24,7 +30,7 @@ Safety-related projects **MUST**:
 4. Enable reproducible and stack-budget metadata flags in safety releases:
    - `--remap-path-prefix=$(pwd)=/src` (bit-identical output verified via `cmp -s`)
    - `-Z emit-stack-sizes` (`.stack_sizes` emission for static worst-case stack budgeting)
-5. Emit DWARF debug info (`-g`) during integration builds and run `llvm-dwarfdump --verify` cleanly against linked ELFs before debugger import (**Infineon ADS / winIDEA / TRACE32 / UDE** and **Renesas CS+ / e² studio**).
+5. Emit DWARF debug info (`-g`) during integration builds and run `llvm-dwarfdump --verify` cleanly against linked ELFs before debugger import (**Infineon ADS / winIDEA / TRACE32 / UDE** and **Renesas CS+ / e² studio**). For `*-unknown-rustauto-eabi` `std` builds using `--gc-sections`, pass `-C link-arg=-z -C link-arg=dead-reloc-in-nonalloc=.debug_info=0xffffffff` so discarded monomorphizations emit valid DWARF tombstones.
 
 ## 3. Floating-Point (`+fpu` / `+dfpu`) & Math Policy
 
@@ -81,6 +87,7 @@ Verified on physical **Infineon AURIX TriBoard TC4X9 (`TC4D9XP`, `CPU_ID = 0x00c
 | winIDEA DWARF + CSA unwinding | **PASS** (symbols-only `downloadWithoutCode`, `fib` BP at `tricore_tc4d9_hil.rs:42`, `D4=[10,9,8,7]`, 5-deep `PCXI` CSA chain + 6-frame `winIDEA` call stack, final `fib(10)=55`) |
 | Standalone C++17 HIL (`hil-tc4d9-c.py`) | **8/8 PASS** (`core_id=0`, `A0`/`A1` SDA `0x12345678`, RTTI `0xcafe`, `.eh_frame` + CSA EH `0xe43b` incl. 40× >32-CSA stress loop, `setjmp` `42`, DFPU `483`, `errno` `17`) |
 | Dual-Core `CPU0+CPU1` SMP HIL (`hil-tc4d9-smp.py`) | **12/12 PASS** (`swap.w`+`dsync` lock `4000`, per-core `errno` `101`/`202`, concurrent heap `64`/`64`, concurrent C++17 EH `210`/`2100`, `rustauto-atomic64` `0x2_0000_07b0` carry) |
+| Rust `std` & `panic=unwind` HIL (`hil-tc4d9-std.py`) | **10/10 PASS** (`core_id=0`, `Vec`/`Box`/`HashMap`/`BTreeMap` `1489`, 64B `alloc`, `Mutex`/`RwLock`/`OnceLock`/`TLS` `176`, `println!`, LIFO `Drop` `catch_unwind` `0x321`, `resume_unwind` `99`, 40× >32-CSA loop `20`, `f64` DFPU `63`; TC1.8 `PCXI.UL` bit-20 fix verified) |
 
 ## 7. Standalone C11 / C++17 Toolchain & Runtime
 

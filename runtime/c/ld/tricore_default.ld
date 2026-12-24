@@ -7,6 +7,7 @@ MEMORY
 }
 
 ENTRY(_start)
+EXTERN(_start)
 
 __CSA_SIZE   = 8K;   /* Must be a multiple of 64 bytes */
 __STACK_SIZE = 16K;
@@ -57,6 +58,15 @@ SECTIONS
     PROVIDE_HIDDEN(__eh_frame_end = .);
   } > PFLASH0
 
+  /* Hardware Context Save Area (CSA): strictly 64-byte aligned at segment 0xD + 0x1000 */
+  .csa 0xD0001000 (NOLOAD) : ALIGN(64)
+  {
+    __CSA_BEGIN = .;
+    . += __CSA_SIZE;
+    . = ALIGN(64);
+    __CSA_END = .;
+  } > DSPR0
+
   .data : ALIGN(4)
   {
     __DATA_BEGIN = .;
@@ -75,15 +85,6 @@ SECTIONS
     *(COMMON)
     . = ALIGN(4);
     __BSS_END = .;
-  } > DSPR0
-
-  /* Hardware Context Save Area (CSA): strictly 64-byte aligned at segment 0xD + 0x1000 */
-  .csa 0xD0001000 (NOLOAD) : ALIGN(64)
-  {
-    __CSA_BEGIN = .;
-    . += __CSA_SIZE;
-    . = ALIGN(64);
-    __CSA_END = .;
   } > DSPR0
 
   .heap (NOLOAD) : ALIGN(8)

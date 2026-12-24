@@ -8,9 +8,10 @@ MEMORY
 }
 
 ENTRY(_start)
+EXTERN(_start)
 
 __STACK_SIZE = 16K;
-__HEAP_SIZE  = 16K;
+__HEAP_SIZE  = 64K;
 __LRAM_BEGIN = ORIGIN(LOCAL_RAM);
 __LRAM_END   = ORIGIN(LOCAL_RAM) + LENGTH(LOCAL_RAM);
 PROVIDE(__gp = ORIGIN(LOCAL_RAM) + 0x8000);
@@ -89,7 +90,7 @@ SECTIONS
     . += __HEAP_SIZE;
     . = ALIGN(8);
     __HEAP_END = .;
-  } > LOCAL_RAM
+  } > CLUSTER_RAM
 
   .stack (NOLOAD) : ALIGN(8)
   {

@@ -119,6 +119,40 @@ for tgt in "${TARGETS[@]}"; do
   fi
 done
 
+STD_TARGETS=(
+  "tricore-tc162-unknown-rustauto-eabi:tricore/tc162"
+  "tricore-tc18-unknown-rustauto-eabi:tricore/tc18"
+  "rh850-g3m-unknown-rustauto-eabi:rh850/g3m"
+  "rh850-g4mh-unknown-rustauto-eabi:rh850/g4mh"
+)
+
+for entry in "${STD_TARGETS[@]}"; do
+  tgt="${entry%%:*}"
+  rt_sub="${entry#*:}"
+  src_dir="${STAGE1}/lib/rustlib/${tgt}/lib"
+  rt_dir="${ROOT_DIR}/build/llvm-rustc/lib/clang-runtimes/${rt_sub}/lib"
+  if [[ ! -d "${src_dir}" ]]; then
+    continue
+  fi
+  dst_dir="${PREFIX}/lib/rustlib/${tgt}/lib"
+  mkdir -p "${dst_dir}"
+  rm -f "${dst_dir}"/*.rlib "${dst_dir}"/*.rmeta
+  for f in "${src_dir}"/*.rlib "${src_dir}"/*.rmeta; do
+    if [[ -f "${f}" ]]; then
+      cp -f "${f}" "${dst_dir}/"
+    fi
+  done
+  if [[ -d "${rt_dir}" ]]; then
+    mkdir -p "${dst_dir}/self-contained"
+    for rt_f in crt0.o libc.a libm.a libunwind.a default.ld; do
+      if [[ -f "${rt_dir}/${rt_f}" ]]; then
+        cp -f "${rt_dir}/${rt_f}" "${dst_dir}/${rt_f}"
+        cp -f "${rt_dir}/${rt_f}" "${dst_dir}/self-contained/${rt_f}"
+      fi
+    done
+  fi
+done
+
 echo "[install-toolchain] Staged self-contained toolchain at ${PREFIX}"
 
 if [[ -n "${LINK_NAME}" ]]; then

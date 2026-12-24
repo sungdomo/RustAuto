@@ -20,7 +20,12 @@ _Unwind_Resume:
 	lea a10, [a10]-16   /* TcLandingPlan { target_csa_link, landing_pad, exc_ptr, selector } */
 	mov.aa a5, a10
 	call _rustauto_tc_unwind
+	mov d3, 0
+	jeq d2, d3, .Ltc_install
+	lea a10, [a10]16
+	ret
 
+.Ltc_install:
 	/* Load landing plan into scratch registers before touching PCXI/A10. */
 	ld.w d8, [a10]0     /* target_csa_link */
 	ld.w d9, [a10]4     /* landing_pad */

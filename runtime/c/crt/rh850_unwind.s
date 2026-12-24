@@ -34,7 +34,13 @@ _Unwind_Resume:
 
 	mov r3, r7          /* &regs */
 	jarl _rustauto_rh850_unwind, r31
+	cmp r0, r10
+	be .Lrh_install
+	ld.w 124[r3], r31
+	addi 144, r3, r3
+	jmp [r31]
 
+.Lrh_install:
 	/* Restore landing frame registers and jump to landing pad. */
 	ld.w 132[r3], r6    /* exc_ptr */
 	ld.w 136[r3], r7    /* selector */

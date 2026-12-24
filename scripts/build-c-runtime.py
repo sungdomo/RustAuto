@@ -257,6 +257,8 @@ def build_variant(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
     cxx_obj = os.path.join(obj_cxx, "cxxabi.o")
     unwind_src = os.path.join(RUNTIME_DIR, "src", "unwind.cpp")
     unwind_obj = os.path.join(obj_cxx, "unwind.o")
+    unwind_core_src = os.path.join(RUNTIME_DIR, "src", "unwind_core.cpp")
+    unwind_core_obj = os.path.join(obj_cxx, "unwind_core.o")
     cxx_common_flags = [
         f"--target={triple}",
         f"-mcpu={cpu}",
@@ -280,6 +282,7 @@ def build_variant(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
     ]
     cxx_cmd = [CLANGXX] + cxx_common_flags + ["-c", cxx_src, "-o", cxx_obj]
     unwind_cmd = [CLANGXX] + cxx_common_flags + ["-c", unwind_src, "-o", unwind_obj]
+    unwind_core_cmd = [CLANGXX] + cxx_common_flags + ["-c", unwind_core_src, "-o", unwind_core_obj]
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         rt_futs = [pool.submit(compile_one, cmd, obj) for cmd, obj in rt_jobs]
@@ -287,20 +290,27 @@ def build_variant(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
         m_fut = pool.submit(compile_one, m_cmd, m_obj)
         cxx_fut = pool.submit(compile_one, cxx_cmd, cxx_obj)
         unwind_fut = pool.submit(compile_one, unwind_cmd, unwind_obj)
+        unwind_core_fut = pool.submit(compile_one, unwind_core_cmd, unwind_core_obj)
 
         rt_objs = [f.result() for f in rt_futs]
         c_objs = [f.result() for f in c_futs]
         m_objs = [m_fut.result()]
-        cxx_objs = [cxx_fut.result(), unwind_fut.result(), unwind_asm_obj]
+        cxx_res = cxx_fut.result()
+        unwind_res = unwind_fut.result()
+        unwind_core_res = unwind_core_fut.result()
+        unwind_objs = [unwind_core_res, unwind_asm_obj]
+        cxx_objs = [cxx_res, unwind_res, unwind_core_res, unwind_asm_obj]
 
     rt_lib = os.path.join(work, "libclang_rt.builtins.a")
     libc_lib = os.path.join(work, "libc.a")
     libm_lib = os.path.join(work, "libm.a")
+    libunwind_lib = os.path.join(work, "libunwind.a")
     libcxx_lib = os.path.join(work, "libc++.a")
 
     archive(rt_lib, rt_objs)
-    archive(libc_lib, c_objs + [setjmp_obj])
+    archive(libc_lib, c_objs + [setjmp_obj, crt0_obj])
     archive(libm_lib, m_objs)
+    archive(libunwind_lib, unwind_objs)
     archive(libcxx_lib, cxx_objs)
 
     # 4. Install into multilib sysroot directory
@@ -313,6 +323,7 @@ def build_variant(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
         (crt0_obj, "crt0.o"),
         (libc_lib, "libc.a"),
         (libm_lib, "libm.a"),
+        (libunwind_lib, "libunwind.a"),
         (libcxx_lib, "libc++.a"),
         (cfg["ld"], "default.ld"),
     ]:
