@@ -791,6 +791,11 @@ build-u2b24e-hil-hv: build-sysroot build-rh850-hal
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -O -L build/sysroot/rh850-g4mh-unknown-none-eabi --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_rh850=build/sysroot/rh850-g4mh-unknown-none-eabi/librustauto_rh850.rlib -C link-arg=-Tbsp/rh850-u2x/ram-hil-u2b.x -C link-arg=build/bsp/rh850_start_ram.o tests/rustc/rh850_u2b24e_hil_hv.rs -o build/rustc/rh850_u2b24e_hil_hv.elf
 	readelf -h build/rustc/rh850_u2b24e_hil_hv.elf | grep -q "0x301501"
 	$(LLVM_DWARFDUMP) --verify build/rustc/rh850_u2b24e_hil_hv.elf
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=rh850g4mh build/rustc/rh850_u2b24e_hil_hv.elf > build/rustc/rh850_u2b24e_hil_hv.dis
+	@set -e; for insn in "hvtrap[[:space:]]+7" "hvtrap[[:space:]]+21" "eiret"; do \
+		grep -qE "$$insn" build/rustc/rh850_u2b24e_hil_hv.dis || (echo "MISSING rh850 hv insn: $$insn" && exit 1); \
+	done
+	python3 scripts/hil-u2b24e.py --elf build/rustc/rh850_u2b24e_hil_hv.elf --mode hv --backend dry-run
 
 build-u2b24e-hil-c: install-toolchain
 	@mkdir -p build/bsp build/clang-hil
@@ -806,11 +811,6 @@ build-u2b24e-hil-c: install-toolchain
 		grep -qE "$$pat" build/clang-hil/u2b24e_hil_c.dis || (echo "MISSING u2b24e_hil_c insn: $$pat" && exit 1); \
 	done
 	@echo "RAM-only RH850/U2B24E C++17 HIL ELF (G4MH DFPU, RTTI, EH, setjmp, spinlocks, GP SDA) verified."
-	build/llvm-rustc/bin/llvm-objdump -d --mcpu=rh850g4mh build/rustc/rh850_u2b24e_hil_hv.elf > build/rustc/rh850_u2b24e_hil_hv.dis
-	@set -e; for insn in "hvtrap[[:space:]]+7" "hvtrap[[:space:]]+21" "eiret"; do \
-		grep -qE "$$insn" build/rustc/rh850_u2b24e_hil_hv.dis || (echo "MISSING rh850 hv insn: $$insn" && exit 1); \
-	done
-	python3 scripts/hil-u2b24e.py --elf build/rustc/rh850_u2b24e_hil_hv.elf --mode hv --backend dry-run
 
 hil-u2b24e: build-u2b24e-hil
 	python3 scripts/hil-u2b24e.py --elf build/rustc/rh850_u2b24e_hil.elf --mode base --backend $(or $(RH850_HIL_BACKEND),dry-run) $(if $(RH850_WINIDEA_WS),--workspace "$(RH850_WINIDEA_WS)")
