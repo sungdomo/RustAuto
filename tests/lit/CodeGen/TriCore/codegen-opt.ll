@@ -19,7 +19,7 @@ define i32 @test_alu_imm(i32 %x) {
 
 define i32 @test_br_imm(i32 %n) {
 ; CHECK-LABEL: test_br_imm:
-; CHECK: jeq d4, 0,
+; CHECK: jz d4,
   %c = icmp eq i32 %n, 0
   br i1 %c, label %zero, label %nz
 zero:

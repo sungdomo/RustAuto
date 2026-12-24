@@ -12,7 +12,8 @@
 namespace llvm::TriCore {
 
 enum Fixups {
-  fixup_tricore_pcrel8 = FirstTargetFixupKind,
+  fixup_tricore_pcrel4u = FirstTargetFixupKind,
+  fixup_tricore_pcrel8,
   fixup_tricore_loop4,
   fixup_tricore_pcrel15,
   fixup_tricore_pcrel24,

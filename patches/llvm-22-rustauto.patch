@@ -331,10 +331,10 @@ index 000000000..3a0cb776a
 +#endif
 diff --git a/clang/lib/Basic/Targets/TriCore.cpp b/clang/lib/Basic/Targets/TriCore.cpp
 new file mode 100644
-index 000000000..8f862ba4b
+index 000000000..0a91a200c
 --- /dev/null
 +++ b/clang/lib/Basic/Targets/TriCore.cpp
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,107 @@
 +//===--- TriCore.cpp - Implement TriCore target feature support -----------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -428,10 +428,13 @@ index 000000000..8f862ba4b
 +                                         MacroBuilder &Builder) const {
 +  Builder.defineMacro("__TRICORE__");
 +  Builder.defineMacro("__tricore__");
-+  if (HasTC18)
++  if (HasTC18) {
 +    Builder.defineMacro("__TC18__");
-+  else if (HasTC162)
++    Builder.defineMacro("__TRICORE_CORE__", "0x180");
++  } else if (HasTC162) {
 +    Builder.defineMacro("__TC162__");
++    Builder.defineMacro("__TRICORE_CORE__", "0x162");
++  }
 +  if (HasFPU)
 +    Builder.defineMacro("__TRICORE_FPU__");
 +  if (HasDFPU)
@@ -1213,10 +1216,10 @@ index 000000000..c6e028298
 +void elf::setRH850TargetInfo(Ctx &ctx) { ctx.target.reset(new RH850(ctx)); }
 diff --git a/lld/ELF/Arch/TriCore.cpp b/lld/ELF/Arch/TriCore.cpp
 new file mode 100644
-index 000000000..108178861
+index 000000000..c5f6b91ae
 --- /dev/null
 +++ b/lld/ELF/Arch/TriCore.cpp
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,263 @@
 +//===- TriCore.cpp --------------------------------------------------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -1391,14 +1394,28 @@ index 000000000..108178861
 +    break;
 +  }
 +  case R_TRICORE_LO: {
-+    if (loc[0] == 0xD9) {
++    switch (loc[0]) {
++    case 0xD9: // LEA
++    case 0x19: // LD.W
++    case 0x39: // LD.BU
++    case 0x59: // ST.W
++    case 0x79: // LD.B
++    case 0x99: // LD.A
++    case 0xB5: // ST.A
++    case 0xB9: // LD.HU
++    case 0xC9: // LD.H
++    case 0xE9: // ST.B
++    case 0xF9: // ST.H
 +      writeTriCoreBOL16(loc, static_cast<int16_t>(val & 0xFFFF));
 +      break;
++    default: {
++      uint16_t imm = static_cast<uint16_t>(val & 0xFFFF);
++      loc[1] = (loc[1] & 0x0F) | static_cast<uint8_t>((imm & 0x0F) << 4);
++      loc[2] = static_cast<uint8_t>((imm >> 4) & 0xFF);
++      loc[3] = (loc[3] & 0xF0) | static_cast<uint8_t>((imm >> 12) & 0x0F);
++      break;
 +    }
-+    uint16_t imm = static_cast<uint16_t>(val & 0xFFFF);
-+    loc[1] = (loc[1] & 0x0F) | static_cast<uint8_t>((imm & 0x0F) << 4);
-+    loc[2] = static_cast<uint8_t>((imm >> 4) & 0xFF);
-+    loc[3] = (loc[3] & 0xF0) | static_cast<uint8_t>((imm >> 12) & 0x0F);
++    }
 +    break;
 +  }
 +  case R_TRICORE_18ABS: {
@@ -1424,18 +1441,36 @@ index 000000000..108178861
 +  case R_TRICORE_16SB:
 +  case R_TRICORE_16S2:
 +  case R_TRICORE_16S3: {
-+    StringRef baseName = (rel.type == R_TRICORE_16SM)   ? "_SMALL_DATA_"
-+                         : (rel.type == R_TRICORE_16SB) ? "_SMALL_DATA2_"
-+                         : (rel.type == R_TRICORE_16S2) ? "_SMALL_DATA3_"
-+                                                        : "_SMALL_DATA4_";
-+    Symbol *baseSym = ctx.symtab->find(baseName);
-+    if (!baseSym || !baseSym->isDefined()) {
++    const char *const *candidates = nullptr;
++    static const char *const sda0[] = {"_SMALL_DATA_", "_A0_DATA_", "__A0_MEM",
++                                       nullptr};
++    static const char *const sda1[] = {"_SMALL_DATA2_", "_A1_DATA_", "__A1_MEM",
++                                       nullptr};
++    static const char *const sda2[] = {"_SMALL_DATA3_", "_A8_DATA_", "__A8_MEM",
++                                       nullptr};
++    static const char *const sda3[] = {"_SMALL_DATA4_", "_A9_DATA_", "__A9_MEM",
++                                       nullptr};
++    candidates = (rel.type == R_TRICORE_16SM)   ? sda0
++                 : (rel.type == R_TRICORE_16SB) ? sda1
++                 : (rel.type == R_TRICORE_16S2) ? sda2
++                                                : sda3;
++    Symbol *baseSym = nullptr;
++    for (unsigned i = 0; candidates[i]; ++i) {
++      if (Symbol *sym = ctx.symtab->find(candidates[i])) {
++        if (sym->isDefined()) {
++          baseSym = sym;
++          break;
++        }
++      }
++    }
++    if (!baseSym) {
 +      Err(ctx) << getErrorLoc(ctx, loc)
-+               << "undefined small-data base symbol: " << baseName;
++               << "undefined small-data base symbol: " << candidates[0];
 +      break;
 +    }
-+    int64_t off =
-+        static_cast<int64_t>(val) - static_cast<int64_t>(baseSym->getVA(ctx));
++    int64_t off = static_cast<int32_t>(
++        static_cast<uint32_t>(val) -
++        static_cast<uint32_t>(baseSym->getVA(ctx)));
 +    checkInt(ctx, loc, off, 16, rel);
 +    writeTriCoreBOL16(loc, off);
 +    break;

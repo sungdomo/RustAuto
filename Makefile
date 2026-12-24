@@ -29,7 +29,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
+.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil test-illd-interop test-illd-interop-hil test-mcdc test-mcdc-hil test-stack-analyzer test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
 
 all: check-env check-patches verify-tblgen test
 
@@ -198,6 +198,7 @@ build-sysroot:
 		$(RUSTC_STAGE1) --target $$tgt --crate-name core --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked upstream/rust/library/core/src/lib.rs -o build/sysroot/$$tgt/libcore.rlib; \
 		$(RUSTC_STAGE1) --target $$tgt --crate-name compiler_builtins --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked --cfg 'feature="compiler-builtins"' --cfg 'feature="unmangled-names"' --cfg 'feature="mem"' --cfg intrinsics_enabled --cfg optimizations_enabled --extern core=build/sysroot/$$tgt/libcore.rlib upstream/rust/library/compiler-builtins/compiler-builtins/src/lib.rs -o build/sysroot/$$tgt/libcompiler_builtins.rlib; \
 		$(RUSTC_STAGE1) --target $$tgt --crate-name alloc --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib upstream/rust/library/alloc/src/lib.rs -o build/sysroot/$$tgt/liballoc.rlib; \
+		$(RUSTC_STAGE1) --target $$tgt --crate-name profiler_builtins --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib crates/rustauto-profiler-builtins/src/lib.rs -o build/sysroot/$$tgt/libprofiler_builtins.rlib; \
 		case "$$tgt" in \
 			tricore-*) expected="Siemens Tricore" ;; \
 			rh850-*) expected="Renesas V850 (using RH850 ABI)" ;; \
@@ -833,6 +834,33 @@ test-vendor-abi: install-toolchain
 
 test-vendor-abi-hil: install-toolchain
 	$(HIL_PYTHON) scripts/test-vendor-abi.py --hil --workspace "$(WINIDEA_WORKSPACE)" --reboot-flash
+
+test-illd-interop: install-toolchain
+	python3 scripts/test-illd-interop.py
+
+test-illd-interop-hil: install-toolchain
+	$(HIL_PYTHON) scripts/test-illd-interop.py --hil --workspace "$(WINIDEA_WORKSPACE)" --reboot-flash
+
+test-mcdc: install-toolchain
+	python3 scripts/test-mcdc.py
+
+test-mcdc-hil: install-toolchain
+	$(HIL_PYTHON) scripts/test-mcdc.py --hil --workspace "$(WINIDEA_WORKSPACE)" --reboot-flash
+
+test-stack-analyzer: install-toolchain
+	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --release -p rustauto-stack-analyzer
+	@mkdir -p build/stack-analyzer
+	build/toolchain/bin/clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -g -ffreestanding -fno-builtin -fstack-size-section -c tests/stack-analyzer/stack_test.c -o build/stack-analyzer/tc_stack.o
+	build/llvm-rustc/bin/llvm-mc -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj bsp/tricore-tc4xx/start_ram.s -o build/stack-analyzer/tc_start.o
+	build/llvm-rustc/bin/lld -flavor gnu -T bsp/tricore-tc4xx/ram-hil.x build/stack-analyzer/tc_start.o build/stack-analyzer/tc_stack.o -o build/stack-analyzer/tc_stack.elf
+	target/release/rustauto-stack-analyzer build/stack-analyzer/tc_stack.elf --entry rust_main --strict --max-stack 2048 --max-csa 8 --json --dot build/stack-analyzer/tc_stack.dot
+	@! target/release/rustauto-stack-analyzer build/stack-analyzer/tc_stack.elf --entry rust_main --max-stack 16 >/dev/null 2>&1
+	build/toolchain/bin/clang --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -O2 -g -ffreestanding -fno-builtin -fstack-size-section -c tests/stack-analyzer/stack_test.c -o build/stack-analyzer/rh_stack.o
+	build/llvm-rustc/bin/llvm-mc -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj bsp/rh850-u2x/start.s -o build/stack-analyzer/rh_start.o
+	build/llvm-rustc/bin/lld -flavor gnu -T runtime/c/ld/rh850_default.ld build/stack-analyzer/rh_start.o build/stack-analyzer/rh_stack.o -o build/stack-analyzer/rh_stack.elf
+	target/release/rustauto-stack-analyzer build/stack-analyzer/rh_stack.elf --entry rust_main --strict --max-stack 2048 --json --dot build/stack-analyzer/rh_stack.dot
+	@! target/release/rustauto-stack-analyzer build/stack-analyzer/rh_stack.elf --entry rust_main --max-stack 16 >/dev/null 2>&1
+	@echo "Static stack-usage & call-graph analyzer tests passed (TriCore + RH850)."
 
 hil-tc4d9-dwarf: build-tc4d9-hil
 	$(HIL_PYTHON) scripts/hil-tc4d9-dwarf.py --elf build/rustc/tricore_tc4d9_hil.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)

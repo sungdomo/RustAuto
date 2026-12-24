@@ -8,6 +8,7 @@
 #include "TargetInfo/TriCoreTargetInfo.h"
 #include "TriCore.h"
 #include "TriCoreMachineFunctionInfo.h"
+#include "TriCoreTargetTransformInfo.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
@@ -39,8 +40,8 @@ public:
 
   void addPreEmitPass() override {
     addPass(createTriCoreLoopOptPass());
-    addPass(createTriCoreCompressInstPass());
     addPass(&BranchRelaxationPassID);
+    addPass(createTriCoreCompressInstPass());
   }
 };
 } // end anonymous namespace
@@ -62,6 +63,11 @@ TriCoreTargetMachine::~TriCoreTargetMachine() = default;
 
 TargetPassConfig *TriCoreTargetMachine::createPassConfig(PassManagerBase &PM) {
   return new TriCorePassConfig(*this, PM);
+}
+
+TargetTransformInfo
+TriCoreTargetMachine::getTargetTransformInfo(const Function &F) const {
+  return TargetTransformInfo(std::make_unique<TriCoreTTIImpl>(this, F));
 }
 
 MachineFunctionInfo *TriCoreTargetMachine::createMachineFunctionInfo(

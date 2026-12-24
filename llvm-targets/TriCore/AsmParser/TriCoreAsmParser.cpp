@@ -389,6 +389,11 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
     } else if (Mnemonic == "syscall" && evalImm(1, Imm)) {
       Inst.setOpcode(TriCore::SYSCALL32);
       Inst.addOperand(MCOperand::createImm(Imm));
+    } else if (Mnemonic == "bisr" && evalImm(1, Imm)) {
+      if (!isUInt<8>(Imm))
+        return Parser.Error(op(1).getStartLoc(), "expected 8-bit unsigned imm");
+      Inst.setOpcode(TriCore::BISR16);
+      Inst.addOperand(MCOperand::createImm(Imm));
     } else if (Mnemonic == "hvcall" && evalImm(1, Imm)) {
       if (!HasHV)
         return Parser.Error(IDLoc, "hvcall requires +hv");
@@ -510,6 +515,24 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
       Inst.addOperand(MCOperand::createReg(op(1).getReg()));
       Inst.addOperand(MCOperand::createReg(op(1).getReg()));
       Inst.addOperand(MCOperand::createImm(Imm));
+    } else if (Mnemonic == "sha" && op(1).isDataReg() && evalImm(2, Imm)) {
+      if (!isInt<4>(Imm))
+        return Parser.Error(op(2).getStartLoc(), "expected 4-bit signed imm");
+      Inst.setOpcode(TriCore::SHA16_ri);
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+      Inst.addOperand(MCOperand::createImm(Imm));
+    } else if ((Mnemonic == "jz" || Mnemonic == "jnz") && op(1).isDataReg() &&
+               op(2).isImm()) {
+      bool IsNZ = (Mnemonic == "jnz");
+      if (op(1).getReg() == TriCore::D15) {
+        Inst.setOpcode(IsNZ ? TriCore::JNZ16_d15 : TriCore::JZ16_d15);
+        Inst.addOperand(MCOperand::createExpr(op(2).getExpr()));
+      } else {
+        Inst.setOpcode(IsNZ ? TriCore::JNZ16_d : TriCore::JZ16_d);
+        Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+        Inst.addOperand(MCOperand::createExpr(op(2).getExpr()));
+      }
     } else if (Mnemonic == "loop" && op(1).isAddrReg() && op(2).isImm()) {
       Inst.setOpcode(TriCore::LOOP32);
       Inst.addOperand(MCOperand::createReg(op(1).getReg()));
@@ -554,6 +577,14 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
                   .Case("ld.hu", TriCore::LD32_hu)
                   .Default(0);
       } else if (op(1).isAddrReg() && Mnemonic == "ld.a") {
+        if (op(1).getReg() == TriCore::A15 &&
+            op(2).getMemBase() == TriCore::A10 && Off >= 0 && Off <= 1020 &&
+            (Off & 3) == 0) {
+          Inst.setOpcode(TriCore::LD16_a_sp);
+          Inst.addOperand(MCOperand::createImm(Off));
+          Out.emitInstruction(Inst, getSTI());
+          return false;
+        }
         Opc = TriCore::LD32_a;
       } else if (op(1).isExtReg() && Mnemonic == "ld.d") {
         Opc = TriCore::LD32_d;
@@ -600,6 +631,14 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
                     .Case("st.h", TriCore::ST32_h)
                     .Default(0);
         } else if (op(2).isAddrReg() && Mnemonic == "st.a") {
+          if (op(2).getReg() == TriCore::A15 &&
+              op(1).getMemBase() == TriCore::A10 && Off >= 0 && Off <= 1020 &&
+              (Off & 3) == 0) {
+            Inst.setOpcode(TriCore::ST16_a_sp);
+            Inst.addOperand(MCOperand::createImm(Off));
+            Out.emitInstruction(Inst, getSTI());
+            return false;
+          }
           Opc = TriCore::ST32_a;
         } else if (op(2).isExtReg() && Mnemonic == "st.d") {
           Opc = TriCore::ST32_d;
@@ -618,6 +657,10 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
                          .Case("clo", TriCore::CLO32_r)
                          .Case("cls", TriCore::CLS32_r)
                          .Case("popcnt.w", TriCore::POPCNT32_r)
+                         .Case("sat.b", TriCore::SATB32)
+                         .Case("sat.bu", TriCore::SATBU32)
+                         .Case("sat.h", TriCore::SATH32)
+                         .Case("sat.hu", TriCore::SATHU32)
                          .Default(0);
       if (!Opc && HasFPU) {
         if (HasTC18) {
@@ -714,6 +757,27 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
       } else {
         return Parser.Error(op(3).getStartLoc(), "invalid addi operand");
       }
+    } else if (Mnemonic == "st.t" && evalImm(1, Imm)) {
+      int64_t Bpos = 0, Val = 0;
+      if (!evalImm(2, Bpos) || !evalImm(3, Val))
+        return Parser.Error(IDLoc, "expected st.t bit position and value");
+      uint32_t Addr = static_cast<uint32_t>(Imm);
+      if ((Addr & 0x0FFFC000u) != 0)
+        return Parser.Error(op(1).getStartLoc(),
+                            "st.t absolute address out of 18-bit range");
+      if (!isUInt<3>(Bpos) || !isUInt<1>(Val))
+        return Parser.Error(op(2).getStartLoc(),
+                            "expected st.t bpos in 0..7 and value in 0..1");
+      Inst.setOpcode(TriCore::ST32_t);
+      Inst.addOperand(MCOperand::createImm(Addr));
+      Inst.addOperand(MCOperand::createImm(Bpos));
+      Inst.addOperand(MCOperand::createImm(Val));
+    } else if ((Mnemonic == "crc32" || Mnemonic == "crc32b.w") &&
+               op(1).isDataReg() && op(2).isDataReg() && op(3).isDataReg()) {
+      Inst.setOpcode(TriCore::CRC32B_W);
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+      Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+      Inst.addOperand(MCOperand::createReg(op(3).getReg()));
     } else if (Mnemonic == "shuffle" && op(1).isDataReg() &&
                op(2).isDataReg() && evalImm(3, Imm)) {
       Inst.setOpcode(TriCore::SHUFFLE32_ri);
@@ -972,6 +1036,26 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
       Inst.addOperand(MCOperand::createReg(op(2).getReg()));
       Inst.addOperand(MCOperand::createReg(op(3).getReg()));
       Inst.addOperand(MCOperand::createImm(Imm1));
+    } else if (Mnemonic == "imask" && op(1).isExtReg() &&
+               (op(2).isDataReg() || evalImm(2, Imm1)) && evalImm(3, Imm1) &&
+               evalImm(4, Imm2)) {
+      int64_t Const4 = 0, Pos = 0, Width = 0;
+      if (!evalImm(3, Pos) || !evalImm(4, Width) || !isUInt<5>(Pos) ||
+          !isUInt<5>(Width))
+        return Parser.Error(op(3).getStartLoc(), "expected 5-bit pos/width");
+      if (op(2).isDataReg()) {
+        Inst.setOpcode(TriCore::IMASK32_r);
+        Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+        Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+      } else {
+        if (!evalImm(2, Const4) || !isUInt<4>(Const4))
+          return Parser.Error(op(2).getStartLoc(), "expected 4-bit unsigned");
+        Inst.setOpcode(TriCore::IMASK32_i);
+        Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+        Inst.addOperand(MCOperand::createImm(Const4));
+      }
+      Inst.addOperand(MCOperand::createImm(Pos));
+      Inst.addOperand(MCOperand::createImm(Width));
     } else if (Mnemonic == "dextr" && op(1).isDataReg() && op(2).isDataReg() &&
                op(3).isDataReg() && evalImm(4, Imm1)) {
       Inst.setOpcode(TriCore::DEXTR32_rri);
@@ -1032,6 +1116,19 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
                           "unsupported TriCore instruction or operands: " +
                               Mnemonic);
     }
+  } else if (Operands.size() == 6 &&
+             (Mnemonic == "ins.t" || Mnemonic == "insn.t") &&
+             op(1).isDataReg() && op(2).isDataReg() && op(4).isDataReg()) {
+    int64_t Pos1 = 0, Pos2 = 0;
+    if (!evalImm(3, Pos1) || !evalImm(5, Pos2) || !isUInt<5>(Pos1) ||
+        !isUInt<5>(Pos2))
+      return Parser.Error(IDLoc, "expected 5-bit bit positions for ins.t");
+    Inst.setOpcode(Mnemonic == "ins.t" ? TriCore::INS_T32 : TriCore::INSN_T32);
+    Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+    Inst.addOperand(MCOperand::createImm(Pos1));
+    Inst.addOperand(MCOperand::createReg(op(4).getReg()));
+    Inst.addOperand(MCOperand::createImm(Pos2));
   } else if (Operands.size() == 6 &&
              (Mnemonic == "madd.q" || Mnemonic == "msub.q") &&
              op(1).isDataReg() && op(2).isDataReg() && op(3).isDataReg() &&

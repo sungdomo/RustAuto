@@ -1,0 +1,9 @@
+[package]
+name = "rustauto-stack-analyzer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustauto-stack-analyzer"
+path = "src/main.rs"

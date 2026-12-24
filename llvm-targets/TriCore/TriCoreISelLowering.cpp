@@ -346,9 +346,8 @@ TriCoreTargetLowering::getConstraintType(StringRef Constraint) const {
     switch (Constraint[0]) {
     case 'd':
     case 'a':
-      return C_RegisterClass;
     case 'e':
-      return Subtarget.hasDFPU() ? C_RegisterClass : C_Other;
+      return C_RegisterClass;
     default:
       break;
     }
@@ -367,9 +366,7 @@ TriCoreTargetLowering::getRegForInlineAsmConstraint(
     case 'a':
       return std::make_pair(0U, &TriCore::AddrRegsRegClass);
     case 'e':
-      if (Subtarget.hasDFPU())
-        return std::make_pair(0U, &TriCore::ExtRegsRegClass);
-      break;
+      return std::make_pair(0U, &TriCore::ExtRegsRegClass);
     default:
       break;
     }

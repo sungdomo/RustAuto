@@ -157,7 +157,7 @@ jobs:
             -DLLVM_INCLUDE_BENCHMARKS=OFF \
             -DLLVM_INCLUDE_EXAMPLES=OFF
           cmake --build build/llvm-rustc \
-            --target llvm-libraries llvm-headers llvm-config llc llvm-mc llvm-objdump lld clang llvm-ar llvm-nm llvm-objcopy llvm-size \
+            --target llvm-libraries llvm-headers llvm-config llc llvm-mc llvm-objdump lld clang llvm-ar llvm-nm llvm-objcopy llvm-size llvm-profdata llvm-cov \
             -j"$(nproc)"
           sccache --show-stats
 
@@ -210,6 +210,7 @@ jobs:
                build-c-runtime test-lit test-clang test-c-ffi test-c-diff \
                install-toolchain test-installed-c-ffi test-standalone-c test-std test-std-cpp-interop test-cmake-example \
                test-cargo-example test-cargo-std-example test-cargo-c-ffi test-lto test-c-fuzz \
+               test-illd-interop test-mcdc test-stack-analyzer \
                package-release all
 
       - name: Upload Release & Reproducibility Artifacts

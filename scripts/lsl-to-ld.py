@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""Translate a practical subset of TASKING Linker Script Language (.lsl) files
+into LLD-compatible GNU linker scripts (.ld) for Infineon AURIX TriCore.
+
+Supported LSL constructs:
+  - memory <name> { mau = 8; size = <N[K|M|G]>; type = rom|ram; map (...); }
+  - section_layout <space> { group <name> (ordered, run_addr = mem:<m>,
+      load_addr = mem:<m>, align = <N>, fill = <N>, reserved) {
+        select "<pattern>"; ...
+      } }
+  - stack <name> (size = <N[K|M]>, align = <N>);
+  - csa <name> (size = <N[K|M]>, align = <N>);
+  - heap <name> (size = <N[K|M]>, align = <N>);
+  - entry "<sym>";
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+@dataclass
+class MemoryRegion:
+    name: str
+    origin: int
+    size: int
+    kind: str = "ram"  # "rom" or "ram"
+
+    @property
+    def flags(self) -> str:
+        return "rx" if self.kind == "rom" else "rwx"
+
+
+@dataclass
+class SectionGroup:
+    name: str
+    run_mem: str | None = None
+    load_mem: str | None = None
+    run_addr: int | None = None
+    align: int = 4
+    ordered: bool = False
+    reserved: bool = False
+    size: int | None = None
+    selects: list[str] = field(default_factory=list)
+
+
+@dataclass
+class SpecialBlock:
+    kind: str  # "stack", "csa", "heap"
+    name: str
+    size: int
+    align: int = 8
+    mem: str | None = None
+
+
+@dataclass
+class LslModel:
+    entry: str = "_start"
+    memories: list[MemoryRegion] = field(default_factory=list)
+    groups: list[SectionGroup] = field(default_factory=list)
+    specials: list[SpecialBlock] = field(default_factory=list)
+
+
+def strip_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    return text
+
+
+def parse_size(raw: str) -> int:
+    s = raw.strip().rstrip(";").strip()
+    m = re.fullmatch(r"(0x[0-9a-fA-F]+|\d+)\s*([kKmMgG])?", s)
+    if not m:
+        raise ValueError(f"Unsupported LSL size/address literal: {raw!r}")
+    val = int(m.group(1), 0)
+    unit = (m.group(2) or "").lower()
+    if unit == "k":
+        val *= 1024
+    elif unit == "m":
+        val *= 1024 * 1024
+    elif unit == "g":
+        val *= 1024 * 1024 * 1024
+    return val
+
+
+def find_matching_brace(text: str, open_pos: int) -> int:
+    depth = 0
+    for i in range(open_pos, len(text)):
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    raise ValueError(f"Unmatched '{{' at offset {open_pos}")
+
+
+def _extract_attr(attrs: str, key: str) -> str | None:
+    m = re.search(rf"\b{key}\s*=\s*([^,;)]+)", attrs)
+    return m.group(1).strip() if m else None
+
+
+def _parse_mem_ref(raw: str | None) -> tuple[str | None, int | None]:
+    if not raw:
+        return None, None
+    s = raw.strip().strip('"')
+    m = re.match(r"mem:([A-Za-z_][A-Za-z0-9_]*)", s)
+    if m:
+        return m.group(1), None
+    if re.fullmatch(r"0x[0-9a-fA-F]+|\d+", s):
+        return None, int(s, 0)
+    return s, None
+
+
+def parse_lsl(text: str) -> LslModel:
+    src = strip_comments(text)
+    model = LslModel()
+
+    em = re.search(r'\bentry\s+"?([A-Za-z_][A-Za-z0-9_]*)"?\s*;', src)
+    if em:
+        model.entry = em.group(1)
+
+    for m in re.finditer(r"\bmemory\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", src):
+        name = m.group(1)
+        end = find_matching_brace(src, m.end() - 1)
+        body = src[m.end() : end]
+        size_m = re.search(r"\bsize\s*=\s*([^;]+);", body)
+        type_m = re.search(r"\btype\s*=\s*([a-zA-Z]+)\s*;", body)
+        dest_m = re.search(r"\bdest_offset\s*=\s*(0x[0-9a-fA-F]+|\d+)", body)
+        run_m = re.search(r"\bmap\s*\([^)]*\b(?:dest_offset|addr)\s*=\s*(0x[0-9a-fA-F]+|\d+)", body)
+        size = parse_size(size_m.group(1)) if size_m else 0
+        kind = "rom" if (type_m and type_m.group(1).lower() == "rom") else "ram"
+        if dest_m:
+            origin = parse_size(dest_m.group(1))
+        elif run_m:
+            origin = parse_size(run_m.group(1))
+        else:
+            origin = 0
+        if size > 0:
+            model.memories.append(MemoryRegion(name=name, origin=origin, size=size, kind=kind))
+
+    def parse_groups(scope: str) -> None:
+        pos = 0
+        while True:
+            gm = re.search(
+                r"\bgroup\s+([A-Za-z_.][A-Za-z0-9_.]*)\s*(?:\(([^)]*)\))?\s*\{",
+                scope[pos:],
+            )
+            if not gm:
+                break
+            abs_start = pos + gm.start()
+            brace_pos = pos + gm.end() - 1
+            brace_end = find_matching_brace(scope, brace_pos)
+            body = scope[brace_pos + 1 : brace_end]
+            attrs = gm.group(2) or ""
+            run_mem, run_addr = _parse_mem_ref(_extract_attr(attrs, "run_addr"))
+            load_mem, _ = _parse_mem_ref(_extract_attr(attrs, "load_addr"))
+            align_s = _extract_attr(attrs, "align")
+            size_s = _extract_attr(attrs, "size")
+            grp = SectionGroup(
+                name=gm.group(1),
+                run_mem=run_mem,
+                load_mem=load_mem,
+                run_addr=run_addr,
+                align=parse_size(align_s) if align_s else 4,
+                ordered="ordered" in attrs,
+                reserved="reserved" in attrs,
+                size=parse_size(size_s) if size_s else None,
+            )
+            for sm in re.finditer(r'\bselect\s+"([^"]+)"\s*;', body):
+                grp.selects.append(sm.group(1))
+            if grp.selects or grp.reserved:
+                model.groups.append(grp)
+            pos = brace_end + 1
+            if pos <= abs_start:
+                break
+
+    for sl in re.finditer(r"\bsection_layout\b[^{]*\{", src):
+        end = find_matching_brace(src, sl.end() - 1)
+        parse_groups(src[sl.end() : end])
+
+    for sp in re.finditer(
+        r"\b(stack|csa|heap)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*;", src
+    ):
+        kind, name, attrs = sp.group(1), sp.group(2), sp.group(3)
+        size_s = _extract_attr(attrs, "size")
+        align_s = _extract_attr(attrs, "align")
+        mem_s = _extract_attr(attrs, "mem")
+        if not size_s:
+            continue
+        default_align = 64 if kind == "csa" else 8
+        model.specials.append(
+            SpecialBlock(
+                kind=kind,
+                name=name,
+                size=parse_size(size_s),
+                align=parse_size(align_s) if align_s else default_align,
+                mem=_parse_mem_ref(mem_s)[0] if mem_s else None,
+            )
+        )
+
+    return model
+
+
+def _select_to_input_spec(pat: str) -> str:
+    p = pat.strip()
+    if p.startswith(".text") or p.startswith(".rodata") or p.startswith("."):
+        return f"*({p})"
+    if p.startswith("*"):
+        return f"*({p})"
+    return f"*({p})"
+
+
+def _find_default_mem(model: LslModel, kind: str) -> str:
+    for m in model.memories:
+        if m.kind == kind:
+            return m.name
+    return model.memories[0].name if model.memories else "RAM"
+
+
+def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
+    lines: list[str] = [
+        f"/* Auto-generated from TASKING LSL '{source_name}' by scripts/lsl-to-ld.py */",
+        'OUTPUT_FORMAT("elf32-tricore")',
+        "OUTPUT_ARCH(tricore)",
+        f"ENTRY({model.entry})",
+        "",
+        "MEMORY",
+        "{",
+    ]
+    for m in model.memories:
+        lines.append(f"  {m.name} ({m.flags}) : ORIGIN = 0x{m.origin:08X}, LENGTH = 0x{m.size:X}")
+    lines.extend(["}", "", "SECTIONS", "{"])
+
+    default_rom = _find_default_mem(model, "rom")
+    default_ram = _find_default_mem(model, "ram")
+    mem_by_name = {m.name: m for m in model.memories}
+
+    def _emit_group(grp: SectionGroup) -> None:
+        sec_name = grp.name if grp.name.startswith(".") else f".{grp.name}"
+        addr_part = f" 0x{grp.run_addr:08X}" if grp.run_addr is not None else ""
+        noload = " (NOLOAD)" if grp.reserved or "bss" in sec_name else ""
+        lines.append(f"  {sec_name}{addr_part}{noload} : ALIGN({grp.align})")
+        lines.append("  {")
+        if grp.reserved and grp.size is not None:
+            lines.append(f"    . += 0x{grp.size:X};")
+        for pat in grp.selects:
+            spec = _select_to_input_spec(pat)
+            if ".text._start" in pat or "traptab" in pat or "inttab" in pat or "bmhd" in pat:
+                lines.append(f"    KEEP({spec})")
+            else:
+                lines.append(f"    {spec}")
+        if (
+            "sdata" in sec_name
+            and "sdata2" not in sec_name
+            and "sdata3" not in sec_name
+            and "sdata4" not in sec_name
+        ):
+            lines.append("    PROVIDE(_SMALL_DATA_ = ADDR(" + sec_name + "));")
+            lines.append("    PROVIDE(__A0_MEM = _SMALL_DATA_);")
+        lines.append(f"    . = ALIGN({grp.align});")
+        lines.append("  }")
+        run_mem = grp.run_mem
+        if not run_mem:
+            run_mem = default_rom if ("text" in sec_name or "rodata" in sec_name) else default_ram
+        if grp.load_mem and grp.load_mem != run_mem:
+            lines[-1] += f" > {run_mem} AT > {grp.load_mem}"
+        else:
+            lines[-1] += f" > {run_mem}"
+        lines.append("")
+
+    emitted_specials = False
+    for grp in model.groups:
+        if grp.run_addr is None:
+            _emit_group(grp)
+
+    for sp in model.specials:
+        emitted_specials = True
+        mem = sp.mem or default_ram
+        if mem not in mem_by_name:
+            mem = default_ram
+        sec_name = f".{sp.name}"
+        lines.append(f"  {sec_name} (NOLOAD) : ALIGN({sp.align})")
+        lines.append("  {")
+        if sp.kind == "csa":
+            lines.append("    __CSA0 = .;")
+            lines.append("    __CSA_BEGIN = .;")
+            lines.append(f"    . += 0x{sp.size:X};")
+            lines.append(f"    . = ALIGN({sp.align});")
+            lines.append("    __CSA0_END = .;")
+            lines.append("    __CSA_END = .;")
+        elif sp.kind == "stack":
+            lines.append("    __STACK_END = .;")
+            lines.append(f"    . += 0x{sp.size:X};")
+            lines.append(f"    . = ALIGN({sp.align});")
+            lines.append("    __STACK_BEGIN = .;")
+            lines.append("    __USTACK0 = .;")
+        else:
+            lines.append("    __HEAP_BEGIN = .;")
+            lines.append(f"    . += 0x{sp.size:X};")
+            lines.append(f"    . = ALIGN({sp.align});")
+            lines.append("    __HEAP_END = .;")
+        lines.append(f"  }} > {mem}")
+        lines.append("")
+
+    for grp in model.groups:
+        if grp.run_addr is not None:
+            _emit_group(grp)
+
+    if not emitted_specials:
+        lines.extend(
+            [
+                "  .csa (NOLOAD) : ALIGN(64)",
+                "  {",
+                "    __CSA_BEGIN = .;",
+                "    . += 0x2000;",
+                "    . = ALIGN(64);",
+                "    __CSA_END = .;",
+                f"  }} > {default_ram}",
+                "",
+                "  .stack (NOLOAD) : ALIGN(8)",
+                "  {",
+                "    __STACK_END = .;",
+                "    . += 0x4000;",
+                "    . = ALIGN(8);",
+                "    __STACK_BEGIN = .;",
+                f"  }} > {default_ram}",
+                "",
+            ]
+        )
+
+    lines.extend(
+        [
+            "  PROVIDE(_SMALL_DATA_ = ORIGIN(" + default_ram + "));",
+            "  PROVIDE(__A0_MEM = _SMALL_DATA_);",
+            "  PROVIDE(_SMALL_DATA2_ = ORIGIN(" + default_rom + "));",
+            "  PROVIDE(__A1_MEM = _SMALL_DATA2_);",
+            "  PROVIDE(_SMALL_DATA3_ = ORIGIN(" + default_ram + "));",
+            "  PROVIDE(__A8_MEM = _SMALL_DATA3_);",
+            "  PROVIDE(_SMALL_DATA4_ = ORIGIN(" + default_ram + "));",
+            "  PROVIDE(__A9_MEM = _SMALL_DATA4_);",
+            "  /DISCARD/ : { *(.ARM.exidx*) }",
+            "}",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+SELF_TEST_LSL = """
+// Minimal TASKING LSL fixture for AURIX TC4Dx RAM-only / PFLASH test
+entry "_start";
+
+memory PFLASH0
+{
+    mau = 8;
+    size = 1M;
+    type = rom;
+    map ( dest=bus:tc0:fpi_bus, dest_offset=0x80000000, size=1M );
+}
+
+memory DSPR0
+{
+    mau = 8;
+    size = 128K;
+    type = ram;
+    map ( dest=bus:tc0:fpi_bus, dest_offset=0x70000000, size=128K );
+}
+
+section_layout :vtc:linear
+{
+    group .text (ordered, run_addr=mem:PFLASH0, align=4)
+    {
+        select ".text._start";
+        select ".text*";
+    }
+    group .rodata (ordered, run_addr=mem:PFLASH0, align=4)
+    {
+        select ".rodata*";
+    }
+    group .sdata (ordered, run_addr=mem:DSPR0, load_addr=mem:PFLASH0, align=4)
+    {
+        select ".sdata*";
+    }
+    group .data (ordered, run_addr=mem:DSPR0, load_addr=mem:PFLASH0, align=4)
+    {
+        select ".data*";
+    }
+    group .bss (ordered, run_addr=mem:DSPR0, align=4)
+    {
+        select ".bss*";
+    }
+    group .reserved_hdr (reserved, run_addr=0x7001F000, size=128, align=64)
+    {
+    }
+}
+
+csa csa0 (size = 8K, align = 64, mem = mem:DSPR0);
+stack ustack0 (size = 16K, align = 8, mem = mem:DSPR0);
+heap heap0 (size = 4K, align = 8, mem = mem:DSPR0);
+"""
+
+
+def run_self_test() -> int:
+    root = Path(__file__).resolve().parent.parent
+    llvm_mc = root / "build" / "llvm-rustc" / "bin" / "llvm-mc"
+    lld = root / "build" / "llvm-rustc" / "bin" / "lld"
+
+    model = parse_lsl(SELF_TEST_LSL)
+    assert len(model.memories) == 2, model.memories
+    assert model.memories[0].origin == 0x80000000
+    assert model.memories[1].origin == 0x70000000
+    assert any(g.name == ".text" and g.run_mem == "PFLASH0" for g in model.groups)
+    assert any(g.name == ".data" and g.load_mem == "PFLASH0" for g in model.groups)
+    assert any(s.kind == "csa" and s.size == 8192 for s in model.specials)
+
+    ld_text = emit_gnu_ld(model, "self_test.lsl")
+    assert "ENTRY(_start)" in ld_text
+    assert "PFLASH0 (rx) : ORIGIN = 0x80000000, LENGTH = 0x100000" in ld_text
+    assert "DSPR0 (rwx) : ORIGIN = 0x70000000, LENGTH = 0x20000" in ld_text
+    assert "> DSPR0 AT > PFLASH0" in ld_text
+    assert "__CSA0_END = .;" in ld_text
+    assert "__USTACK0 = .;" in ld_text
+
+    if llvm_mc.is_file() and lld.is_file():
+        with tempfile.TemporaryDirectory() as td:
+            asm_p = Path(td) / "t.s"
+            obj_p = Path(td) / "t.o"
+            ld_p = Path(td) / "t.ld"
+            elf_p = Path(td) / "t.elf"
+            asm_p.write_text(
+                ".section .text._start,\"ax\",@progbits\n"
+                ".globl _start\n_start:\n  mov d2, 42\n  ret\n"
+                ".section .data,\"aw\",@progbits\n.globl val\nval: .long 0x12345678\n"
+                ".section .bss,\"aw\",@nobits\n.globl z\nz: .space 16\n",
+                encoding="utf-8",
+            )
+            ld_p.write_text(ld_text, encoding="utf-8")
+            subprocess.check_call(
+                [str(llvm_mc), "-triple=tricore-unknown-none-eabi", "-mcpu=tc49x",
+                 "-filetype=obj", str(asm_p), "-o", str(obj_p)]
+            )
+            subprocess.check_call(
+                [str(lld), "-flavor", "gnu", "-T", str(ld_p), str(obj_p), "-o", str(elf_p)]
+            )
+            assert elf_p.is_file() and elf_p.stat().st_size > 0
+            print("[lsl-to-ld] Self-test PASSED (parse + emit + ld.lld TriCore link).")
+    else:
+        print("[lsl-to-ld] Self-test PASSED (parse + emit; ld.lld not yet built).")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Translate TASKING .lsl to LLD GNU .ld")
+    ap.add_argument("input", nargs="?", help="Input TASKING .lsl file")
+    ap.add_argument("-o", "--output", help="Output GNU .ld file (default: stdout)")
+    ap.add_argument("--self-test", action="store_true", help="Run built-in self-test")
+    args = ap.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+    if not args.input:
+        ap.error("input .lsl path is required unless --self-test is given")
+
+    src = Path(args.input).read_text(encoding="utf-8")
+    out = emit_gnu_ld(parse_lsl(src), os.path.basename(args.input))
+    if args.output:
+        Path(args.output).write_text(out, encoding="utf-8")
+    else:
+        sys.stdout.write(out)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

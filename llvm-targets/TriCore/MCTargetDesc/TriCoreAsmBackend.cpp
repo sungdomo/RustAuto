@@ -31,6 +31,7 @@ public:
 
   MCFixupKindInfo getFixupKindInfo(MCFixupKind Kind) const override {
     const static MCFixupKindInfo Infos[TriCore::NumTargetFixupKinds] = {
+        {"fixup_tricore_pcrel4u", 8, 4, 0},
         {"fixup_tricore_pcrel8", 8, 8, 0},
         {"fixup_tricore_loop4", 8, 4, 0},
         {"fixup_tricore_pcrel15", 16, 15, 0},
@@ -56,6 +57,11 @@ public:
       return;
 
     unsigned Kind = Fixup.getKind();
+    if (Kind == TriCore::fixup_tricore_pcrel4u) {
+      int32_t Disp4 = static_cast<int32_t>(Value) >> 1;
+      Data[1] = (Data[1] & 0xF0) | static_cast<uint8_t>(Disp4 & 0x0F);
+      return;
+    }
     if (Kind == TriCore::fixup_tricore_pcrel8) {
       int32_t Disp8 = static_cast<int32_t>(Value) >> 1;
       Data[1] = static_cast<uint8_t>(Disp8 & 0xFF);
@@ -114,13 +120,21 @@ public:
 
   bool mayNeedRelaxation(unsigned Opcode, ArrayRef<MCOperand> Operands,
                          const MCSubtargetInfo &STI) const override {
-    return Opcode == TriCore::J16 || Opcode == TriCore::LOOP16;
+    return Opcode == TriCore::J16 || Opcode == TriCore::LOOP16 ||
+           Opcode == TriCore::JZ16_d || Opcode == TriCore::JNZ16_d ||
+           Opcode == TriCore::JZ16_d15 || Opcode == TriCore::JNZ16_d15;
   }
 
   bool fixupNeedsRelaxationAdvanced(const MCFragment &, const MCFixup &Fixup,
                                     const MCValue &, uint64_t Value,
                                     bool Resolved) const override {
     unsigned Kind = Fixup.getKind();
+    if (Kind == TriCore::fixup_tricore_pcrel4u) {
+      if (!Resolved)
+        return true;
+      int64_t Disp = static_cast<int64_t>(Value);
+      return (Disp & 1) != 0 || Disp < 0 || Disp > 30;
+    }
     if (Kind == TriCore::fixup_tricore_pcrel8) {
       if (!Resolved)
         return true;
@@ -140,6 +154,8 @@ public:
                             uint64_t Value) const override {
     unsigned Kind = Fixup.getKind();
     int64_t Disp = static_cast<int64_t>(Value);
+    if (Kind == TriCore::fixup_tricore_pcrel4u)
+      return (Disp & 1) != 0 || Disp < 0 || Disp > 30;
     if (Kind == TriCore::fixup_tricore_pcrel8)
       return (Disp & 1) != 0 || !isInt<8>(Disp >> 1);
     if (Kind == TriCore::fixup_tricore_loop4)
@@ -156,6 +172,28 @@ public:
     case TriCore::LOOP16:
       Inst.setOpcode(TriCore::LOOP32);
       break;
+    case TriCore::JZ16_d:
+    case TriCore::JNZ16_d: {
+      bool IsNZ = (Inst.getOpcode() == TriCore::JNZ16_d);
+      MCInst Out;
+      Out.setOpcode(IsNZ ? TriCore::JNE32_ri : TriCore::JEQ32_ri);
+      Out.addOperand(Inst.getOperand(0));
+      Out.addOperand(MCOperand::createImm(0));
+      Out.addOperand(Inst.getOperand(1));
+      Inst = std::move(Out);
+      break;
+    }
+    case TriCore::JZ16_d15:
+    case TriCore::JNZ16_d15: {
+      bool IsNZ = (Inst.getOpcode() == TriCore::JNZ16_d15);
+      MCInst Out;
+      Out.setOpcode(IsNZ ? TriCore::JNE32_ri : TriCore::JEQ32_ri);
+      Out.addOperand(MCOperand::createReg(TriCore::D15));
+      Out.addOperand(MCOperand::createImm(0));
+      Out.addOperand(Inst.getOperand(0));
+      Inst = std::move(Out);
+      break;
+    }
     default:
       llvm_unreachable("Unexpected instruction in TriCore relaxInstruction");
     }

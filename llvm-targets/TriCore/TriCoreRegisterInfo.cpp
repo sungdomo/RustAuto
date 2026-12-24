@@ -15,6 +15,7 @@
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/TargetFrameLowering.h"
 #include "llvm/Support/ErrorHandling.h"
+#include <algorithm>
 
 using namespace llvm;
 
@@ -91,8 +92,26 @@ bool TriCoreRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     case TriCore::LD32_w:
       BolOpc = TriCore::LD32_w_bol;
       break;
+    case TriCore::LD32_b:
+      BolOpc = TriCore::LD32_b_bol;
+      break;
+    case TriCore::LD32_bu:
+      BolOpc = TriCore::LD32_bu_bol;
+      break;
+    case TriCore::LD32_h:
+      BolOpc = TriCore::LD32_h_bol;
+      break;
+    case TriCore::LD32_hu:
+      BolOpc = TriCore::LD32_hu_bol;
+      break;
     case TriCore::ST32_w:
       BolOpc = TriCore::ST32_w_bol;
+      break;
+    case TriCore::ST32_b:
+      BolOpc = TriCore::ST32_b_bol;
+      break;
+    case TriCore::ST32_h:
+      BolOpc = TriCore::ST32_h_bol;
       break;
     case TriCore::LD32_a:
       BolOpc = TriCore::LD32_a_bol;
@@ -116,7 +135,7 @@ bool TriCoreRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   Register Base = getFrameRegister(MF);
   int64_t Rem = Offset;
   while (!isInt<10>(Rem)) {
-    int64_t Step = (Rem > 0) ? 32764 : -32768;
+    int64_t Step = std::clamp<int64_t>(Rem, -32768, 32764);
     unsigned Opc = isInt<10>(Step) ? TriCore::LEA32 : TriCore::LEA32_bol;
     BuildMI(MBB, II, DL, TII.get(Opc), TriCore::A3)
         .addReg(Base)

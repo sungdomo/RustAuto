@@ -67,11 +67,16 @@ if [[ -d "${HOST_LIB_SRC}" ]]; then
   cp -a "${HOST_LIB_SRC}/." "${HOST_LIB_DST}/"
 fi
 
-for tool in llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-size; do
+for tool in llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-size llvm-profdata llvm-cov; do
   if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/${tool}" ]]; then
     cp -Lf "${ROOT_DIR}/build/llvm-rustc/bin/${tool}" "${PREFIX}/bin/${tool}"
   fi
 done
+if [[ -x "${ROOT_DIR}/target/release/rustauto-stack-analyzer" ]]; then
+  cp -f "${ROOT_DIR}/target/release/rustauto-stack-analyzer" "${PREFIX}/bin/rustauto-stack-analyzer"
+elif [[ -x "${ROOT_DIR}/target/debug/rustauto-stack-analyzer" ]]; then
+  cp -f "${ROOT_DIR}/target/debug/rustauto-stack-analyzer" "${PREFIX}/bin/rustauto-stack-analyzer"
+fi
 if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/lld" ]]; then
   cp -Lf "${ROOT_DIR}/build/llvm-rustc/bin/lld" "${PREFIX}/bin/lld"
   ln -sf lld "${PREFIX}/bin/ld.lld"
@@ -116,6 +121,9 @@ for tgt in "${TARGETS[@]}"; do
   fi
   if [[ -f "${src_dir}/librustauto_tricore.rlib" ]]; then
     cp -f "${src_dir}/librustauto_tricore.rlib" "${dst_dir}/librustauto_tricore.rlib"
+  fi
+  if [[ -f "${src_dir}/libprofiler_builtins.rlib" ]]; then
+    cp -f "${src_dir}/libprofiler_builtins.rlib" "${dst_dir}/libprofiler_builtins.rlib"
   fi
 done
 

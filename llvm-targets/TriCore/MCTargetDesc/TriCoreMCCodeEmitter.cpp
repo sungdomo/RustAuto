@@ -37,6 +37,14 @@ class TriCoreMCCodeEmitter : public MCCodeEmitter {
                              SmallVectorImpl<MCFixup> &Fixups,
                              const MCSubtargetInfo &STI) const;
 
+  unsigned getAbs18OpValue(const MCInst &MI, unsigned OpNo,
+                           SmallVectorImpl<MCFixup> &Fixups,
+                           const MCSubtargetInfo &STI) const;
+
+  unsigned getBranch4uTargetOpValue(const MCInst &MI, unsigned OpNo,
+                                     SmallVectorImpl<MCFixup> &Fixups,
+                                     const MCSubtargetInfo &STI) const;
+
   unsigned getBranch8TargetOpValue(const MCInst &MI, unsigned OpNo,
                                    SmallVectorImpl<MCFixup> &Fixups,
                                    const MCSubtargetInfo &STI) const;
@@ -131,6 +139,29 @@ unsigned TriCoreMCCodeEmitter::getScaled4OpValue(
   int64_t Imm = MO.getImm();
   assert((Imm & 3) == 0 && Imm >= 0 && Imm <= 1020);
   return static_cast<unsigned>(Imm >> 2);
+}
+
+unsigned TriCoreMCCodeEmitter::getAbs18OpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  const MCOperand &MO = MI.getOperand(OpNo);
+  assert(MO.isImm() && "Expected constant imm for TriCore abs18 operand");
+  uint32_t Addr = static_cast<uint32_t>(MO.getImm());
+  assert((Addr & 0x0FFFC000u) == 0 && "TriCore abs18 address out of range");
+  return ((Addr >> 28) << 14) | (Addr & 0x3FFFu);
+}
+
+unsigned TriCoreMCCodeEmitter::getBranch4uTargetOpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  const MCOperand &MO = MI.getOperand(OpNo);
+  if (MO.isImm())
+    return static_cast<unsigned>((MO.getImm() >> 1) & 0x0F);
+  assert(MO.isExpr() && "Expected expr for TriCore branch4u target");
+  Fixups.push_back(MCFixup::create(
+      0, MO.getExpr(), static_cast<MCFixupKind>(TriCore::fixup_tricore_pcrel4u),
+      /*PCRel=*/true));
+  return 0;
 }
 
 unsigned TriCoreMCCodeEmitter::getBranch8TargetOpValue(

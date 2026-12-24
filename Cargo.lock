@@ -22,5 +22,9 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustauto-stack-analyzer"
+version = "0.1.0"
+
+[[package]]
 name = "rustauto-targets"
 version = "0.1.0"

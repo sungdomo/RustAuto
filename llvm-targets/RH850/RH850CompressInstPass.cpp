@@ -286,16 +286,39 @@ private:
         if (BrMI->getOpcode() != RH850::BR16 ||
             BrMI->getOperand(0).getMBB() != &MBB)
           return false;
-        MachineInstr *IncMI = BInsts[BInsts.size() - 2];
-        if ((IncMI->getOpcode() != RH850::ADD16_ri &&
-             IncMI->getOpcode() != RH850::ADDI32_ri) ||
-            !IncMI->getOperand(0).isReg() || !IncMI->getOperand(1).isReg() ||
-            IncMI->getOperand(0).getReg() != IncMI->getOperand(1).getReg() ||
-            !IncMI->getOperand(2).isImm())
-          return false;
-        Register CntReg = IncMI->getOperand(0).getReg();
-        int64_t Step = IncMI->getOperand(2).getImm();
-        if (!CntReg || Step == 0)
+        // Allow independent body instructions between IncMI and br.
+        int IncIdx = -1;
+        MachineInstr *IncMI = nullptr;
+        Register CntReg;
+        int64_t Step = 0;
+        for (int I = static_cast<int>(BInsts.size()) - 2; I >= 0; --I) {
+          MachineInstr *Cand = BInsts[I];
+          if ((Cand->getOpcode() == RH850::ADD16_ri ||
+               Cand->getOpcode() == RH850::ADDI32_ri) &&
+              Cand->getOperand(0).isReg() && Cand->getOperand(1).isReg() &&
+              Cand->getOperand(0).getReg() == Cand->getOperand(1).getReg() &&
+              Cand->getOperand(2).isImm()) {
+            Register R = Cand->getOperand(0).getReg();
+            int64_t S = Cand->getOperand(2).getImm();
+            bool TouchedAfter = false;
+            for (size_t J = static_cast<size_t>(I) + 1;
+                 J + 1 < BInsts.size(); ++J) {
+              if (BInsts[J]->readsRegister(R, TRI) ||
+                  BInsts[J]->modifiesRegister(R, TRI)) {
+                TouchedAfter = true;
+                break;
+              }
+            }
+            if (!TouchedAfter && R && S != 0) {
+              IncIdx = I;
+              IncMI = Cand;
+              CntReg = R;
+              Step = S;
+              break;
+            }
+          }
+        }
+        if (!IncMI)
           return false;
 
         Register EndReg;
@@ -345,7 +368,9 @@ private:
         if (EndDef && LiveOut.contains(EndReg))
           return false;
 
-        for (size_t I = 0; I + 2 < BInsts.size(); ++I) {
+        for (size_t I = 0; I + 1 < BInsts.size(); ++I) {
+          if (static_cast<int>(I) == IncIdx)
+            continue;
           if (BInsts[I]->readsRegister(CntReg, TRI) ||
               BInsts[I]->modifiesRegister(CntReg, TRI))
             return false;

@@ -70,7 +70,9 @@ def simm16 : Operand<i32> {
 def simm10 : Operand<i32> {
   let DecoderMethod = "decodeSimm10";
 }
+def uimm1  : Operand<i32>;
 def uimm2  : Operand<i32>;
+def uimm3  : Operand<i32>;
 def uimm4  : Operand<i32>;
 def uimm5  : Operand<i32>;
 def uimm8  : Operand<i32>;
@@ -80,6 +82,15 @@ def uimm10_4 : Operand<i32> {
   let DecoderMethod = "decodeUimm10_4";
 }
 def uimm16 : Operand<i32>;
+def abs18 : Operand<i32> {
+  let EncoderMethod = "getAbs18OpValue";
+  let DecoderMethod = "decodeAbs18";
+}
+
+def brtarget4u : Operand<OtherVT> {
+  let EncoderMethod = "getBranch4uTargetOpValue";
+  let DecoderMethod = "decodeBrTarget4u";
+}
 
 def brtarget8 : Operand<OtherVT> {
   let EncoderMethod = "getBranch8TargetOpValue";
@@ -265,6 +276,24 @@ def SH16_ri : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs1, simm4:$imm4),
   let Inst{11-8}  = rd;
   let Inst{15-12} = imm4;
   let hasSideEffects = 0;
+}
+
+def SHA16_ri : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs1, simm4:$imm4),
+                        "sha $rd, $imm4", []> {
+  bits<4> rd;
+  bits<4> imm4;
+  let Constraints = "$rd = $rs1";
+  let Inst{7-0}   = 0x86;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = imm4;
+  let hasSideEffects = 0;
+}
+
+def BISR16 : InstTC16<(outs), (ins uimm8:$imm8), "bisr $imm8", []> {
+  bits<8> imm8;
+  let Inst{7-0}  = 0xE0;
+  let Inst{15-8} = imm8;
+  let hasSideEffects = 1;
 }
 
 let Uses = [D15] in {
@@ -457,6 +486,68 @@ def ST16_w_sp : InstTC16<(outs), (ins uimm10_4:$off),
   let Inst{7-0}  = 0x78;
   let Inst{15-8} = off;
 }
+
+let Uses = [A10], Defs = [A15], mayLoad = 1, hasSideEffects = 0 in
+def LD16_a_sp : InstTC16<(outs), (ins uimm10_4:$off),
+                         "ld.a a15, [a10]$off", []> {
+  bits<8> off;
+  let Inst{7-0}  = 0xD8;
+  let Inst{15-8} = off;
+}
+
+let Uses = [A10, A15], mayStore = 1, hasSideEffects = 0 in
+def ST16_a_sp : InstTC16<(outs), (ins uimm10_4:$off),
+                         "st.a [a10]$off, a15", []> {
+  bits<8> off;
+  let Inst{7-0}  = 0xF8;
+  let Inst{15-8} = off;
+}
+
+def JZ16_d : InstTC16<(outs), (ins DataRegs:$rs, brtarget4u:$disp),
+                      "jz $rs, $disp", []> {
+  bits<4> rs;
+  bits<4> disp;
+  let Inst{7-0}   = 0x76;
+  let Inst{11-8}  = disp;
+  let Inst{15-12} = rs;
+  let isBranch = 1;
+  let isTerminator = 1;
+  let hasSideEffects = 0;
+}
+
+def JNZ16_d : InstTC16<(outs), (ins DataRegs:$rs, brtarget4u:$disp),
+                       "jnz $rs, $disp", []> {
+  bits<4> rs;
+  bits<4> disp;
+  let Inst{7-0}   = 0xF6;
+  let Inst{11-8}  = disp;
+  let Inst{15-12} = rs;
+  let isBranch = 1;
+  let isTerminator = 1;
+  let hasSideEffects = 0;
+}
+
+let Uses = [D15] in {
+def JZ16_d15 : InstTC16<(outs), (ins brtarget8:$disp),
+                        "jz d15, $disp", []> {
+  bits<8> disp;
+  let Inst{7-0}  = 0x6E;
+  let Inst{15-8} = disp;
+  let isBranch = 1;
+  let isTerminator = 1;
+  let hasSideEffects = 0;
+}
+
+def JNZ16_d15 : InstTC16<(outs), (ins brtarget8:$disp),
+                         "jnz d15, $disp", []> {
+  bits<8> disp;
+  let Inst{7-0}  = 0xEE;
+  let Inst{15-8} = disp;
+  let isBranch = 1;
+  let isTerminator = 1;
+  let hasSideEffects = 0;
+}
+} // Uses = [D15]
 
 let Defs = [D15], isAsCheapAsAMove = 1, isReMaterializable = 1,
     hasSideEffects = 0 in
@@ -1168,10 +1259,33 @@ class InstTC_ST_BOL<bits<8> op, string mnemonic, RegisterClass RC = DataRegs>
   let hasSideEffects = 0;
 }
 
-def LD32_w_bol : InstTC_LD_BOL<0x19, "ld.w">;
-def LD32_a_bol : InstTC_LD_BOL<0x99, "ld.a", AddrRegs>;
-def ST32_w_bol : InstTC_ST_BOL<0x59, "st.w">;
-def ST32_a_bol : InstTC_ST_BOL<0xB5, "st.a", AddrRegs>;
+def LD32_w_bol  : InstTC_LD_BOL<0x19, "ld.w">;
+def LD32_b_bol  : InstTC_LD_BOL<0x79, "ld.b">;
+def LD32_bu_bol : InstTC_LD_BOL<0x39, "ld.bu">;
+def LD32_h_bol  : InstTC_LD_BOL<0xC9, "ld.h">;
+def LD32_hu_bol : InstTC_LD_BOL<0xB9, "ld.hu">;
+def LD32_a_bol  : InstTC_LD_BOL<0x99, "ld.a", AddrRegs>;
+def ST32_w_bol  : InstTC_ST_BOL<0x59, "st.w">;
+def ST32_b_bol  : InstTC_ST_BOL<0xE9, "st.b">;
+def ST32_h_bol  : InstTC_ST_BOL<0xF9, "st.h">;
+def ST32_a_bol  : InstTC_ST_BOL<0xB5, "st.a", AddrRegs>;
+
+def ST32_t : InstTC32<(outs), (ins abs18:$addr, uimm3:$bpos, uimm1:$val),
+                      "st.t $addr, $bpos, $val", []> {
+  bits<18> addr;
+  bits<3>  bpos;
+  bits<1>  val;
+  let Inst{7-0}   = 0xD5;
+  let Inst{10-8}  = bpos;
+  let Inst{11}    = val;
+  let Inst{15-12} = addr{17-14};
+  let Inst{21-16} = addr{5-0};
+  let Inst{25-22} = addr{13-10};
+  let Inst{27-26} = 0b00;
+  let Inst{31-28} = addr{9-6};
+  let mayStore = 1;
+  let hasSideEffects = 1;
+}
 
 let mayLoad = 1, mayStore = 1 in {
 def LDMST32 : InstTC32<(outs), (ins AddrRegs:$rs1, simm10:$off, ExtRegs:$ed),
@@ -1923,6 +2037,96 @@ def INSERT32_rri : InstTC32<(outs DataRegs:$rd),
   let Inst{20-16} = width;
   let Inst{22-21} = 0x0;
   let Inst{27-23} = pos;
+  let Inst{31-28} = rd;
+  let hasSideEffects = 0;
+}
+
+def IMASK32_r : InstTC32<(outs ExtRegs:$ed),
+                         (ins DataRegs:$rs1, uimm5:$pos, uimm5:$width),
+                         "imask $ed, $rs1, $pos, $width", []> {
+  bits<4> ed;
+  bits<4> rs1;
+  bits<5> pos;
+  bits<5> width;
+  let Inst{7-0}   = 0x37;
+  let Inst{11-8}  = 0x0;
+  let Inst{15-12} = rs1;
+  let Inst{20-16} = width;
+  let Inst{22-21} = 0x1;
+  let Inst{27-23} = pos;
+  let Inst{31-28} = ed;
+  let hasSideEffects = 0;
+}
+
+def IMASK32_i : InstTC32<(outs ExtRegs:$ed),
+                         (ins uimm4:$const4, uimm5:$pos, uimm5:$width),
+                         "imask $ed, $const4, $pos, $width", []> {
+  bits<4> ed;
+  bits<4> const4;
+  bits<5> pos;
+  bits<5> width;
+  let Inst{7-0}   = 0xB7;
+  let Inst{11-8}  = 0x0;
+  let Inst{15-12} = const4;
+  let Inst{20-16} = width;
+  let Inst{22-21} = 0x1;
+  let Inst{27-23} = pos;
+  let Inst{31-28} = ed;
+  let hasSideEffects = 0;
+}
+
+class InstTC32_INST<bits<2> op2, string mnemonic>
+    : InstTC32<(outs DataRegs:$rd),
+               (ins DataRegs:$rs1, uimm5:$pos1, DataRegs:$rs2, uimm5:$pos2),
+               !strconcat(mnemonic, " $rd, $rs1, $pos1, $rs2, $pos2"), []> {
+  bits<4> rd;
+  bits<4> rs1;
+  bits<4> rs2;
+  bits<5> pos1;
+  bits<5> pos2;
+  let Inst{7-0}   = 0x67;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = rs2;
+  let Inst{20-16} = pos1;
+  let Inst{22-21} = op2;
+  let Inst{27-23} = pos2;
+  let Inst{31-28} = rd;
+  let hasSideEffects = 0;
+}
+
+def INS_T32  : InstTC32_INST<0x0, "ins.t">;
+def INSN_T32 : InstTC32_INST<0x1, "insn.t">;
+
+class InstTC32_SAT<bits<8> op2, string mnemonic>
+    : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1),
+               !strconcat(mnemonic, " $rd, $rs1"), []> {
+  bits<4> rd;
+  bits<4> rs1;
+  let Inst{7-0}   = 0x0B;
+  let Inst{11-8}  = rs1;
+  let Inst{19-12} = 0x00;
+  let Inst{27-20} = op2;
+  let Inst{31-28} = rd;
+  let hasSideEffects = 0;
+}
+
+def SATB32  : InstTC32_SAT<0x5E, "sat.b">;
+def SATBU32 : InstTC32_SAT<0x5F, "sat.bu">;
+def SATH32  : InstTC32_SAT<0x7E, "sat.h">;
+def SATHU32 : InstTC32_SAT<0x7F, "sat.hu">;
+
+// CRC32 / CRC32B.W D[c], D[b], D[a] (Inst{15-12}=b=crc, Inst{11-8}=a=data).
+def CRC32B_W : InstTC32<(outs DataRegs:$rd),
+                        (ins DataRegs:$crc, DataRegs:$data),
+                        "crc32 $rd, $crc, $data", []> {
+  bits<4> rd;
+  bits<4> crc;
+  bits<4> data;
+  let Inst{7-0}   = 0x4B;
+  let Inst{11-8}  = data;
+  let Inst{15-12} = crc;
+  let Inst{19-16} = 0x0;
+  let Inst{27-20} = 0x03;
   let Inst{31-28} = rd;
   let hasSideEffects = 0;
 }

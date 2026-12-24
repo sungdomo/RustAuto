@@ -336,6 +336,12 @@ TriCoreInstrInfo::getBranchDestBlock(const MachineInstr &MI) const {
   case TriCore::J32:
   case TriCore::LOOPU32:
     return MI.getOperand(0).getMBB();
+  case TriCore::JZ16_d:
+  case TriCore::JNZ16_d:
+    return MI.getOperand(1).getMBB();
+  case TriCore::JZ16_d15:
+  case TriCore::JNZ16_d15:
+    return MI.getOperand(0).getMBB();
   case TriCore::LOOP16:
   case TriCore::LOOP32:
     return MI.getOperand(1).getMBB();
@@ -372,11 +378,15 @@ bool TriCoreInstrInfo::isBranchOffsetInRange(unsigned BranchOpc,
   case TriCore::JGE32_ri:
   case TriCore::JLTU32_ri:
   case TriCore::JGEU32_ri:
+  case TriCore::JZ16_d:
+  case TriCore::JNZ16_d:
+  case TriCore::JZ16_d15:
+  case TriCore::JNZ16_d15:
   case TriCore::LOOP16:
   case TriCore::LOOP32:
   case TriCore::LOOPU32:
     // 15-bit signed halfword displacement: [-32768, +32766], keep margin.
-    // LOOP16 relaxes to LOOP32 in TriCoreAsmBackend when out of [-32, -2].
+    // LOOP16/JZ16*/JNZ16* relax to 32-bit in TriCoreAsmBackend.
     return BrOffset >= -32760 && BrOffset <= 32760;
   case TriCore::J16:
   case TriCore::J32:

@@ -37,27 +37,19 @@ SECTIONS
   {
     __DATA_BEGIN = .;
     *(.data .data.*)
+    . = ALIGN(4);
+    _SMALL_DATA_ = .;
+    *(.sdata .sdata.*)
+    . = ALIGN(4);
+    _SMALL_DATA3_ = .;
+    *(.sdata3 .sdata3.* .a8data .a8data.*)
+    . = ALIGN(4);
+    _SMALL_DATA4_ = .;
+    *(.sdata4 .sdata4.* .a9data .a9data.*)
+    . = ALIGN(4);
     __DATA_END = .;
   } > DSPR0 AT > PFLASH0
   __DATA_LMA = LOADADDR(.data);
-
-  .sdata : ALIGN(4)
-  {
-    _SMALL_DATA_ = .;
-    *(.sdata .sdata.*)
-  } > DSPR0 AT > PFLASH0
-
-  .sdata3 : ALIGN(4)
-  {
-    _SMALL_DATA3_ = .;
-    *(.sdata3 .sdata3.* .a8data .a8data.*)
-  } > DSPR0 AT > PFLASH0
-
-  .sdata4 : ALIGN(4)
-  {
-    _SMALL_DATA4_ = .;
-    *(.sdata4 .sdata4.* .a9data .a9data.*)
-  } > DSPR0 AT > PFLASH0
 
   .bss (NOLOAD) : ALIGN(4)
   {

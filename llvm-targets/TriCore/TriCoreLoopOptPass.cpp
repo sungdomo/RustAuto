@@ -50,16 +50,22 @@ struct LoadStoreInfo {
 static std::optional<LoadStoreInfo> getPostIncInfo(unsigned Opc) {
   switch (Opc) {
   case TriCore::LD32_w:
+  case TriCore::LD32_w_bol:
     return LoadStoreInfo{true, TriCore::LD16_w_postinc, 4};
   case TriCore::LD32_h:
+  case TriCore::LD32_h_bol:
     return LoadStoreInfo{true, TriCore::LD16_h_postinc, 2};
   case TriCore::LD32_bu:
+  case TriCore::LD32_bu_bol:
     return LoadStoreInfo{true, TriCore::LD16_bu_postinc, 1};
   case TriCore::ST32_w:
+  case TriCore::ST32_w_bol:
     return LoadStoreInfo{false, TriCore::ST16_w_postinc, 4};
   case TriCore::ST32_h:
+  case TriCore::ST32_h_bol:
     return LoadStoreInfo{false, TriCore::ST16_h_postinc, 2};
   case TriCore::ST32_b:
+  case TriCore::ST32_b_bol:
     return LoadStoreInfo{false, TriCore::ST16_b_postinc, 1};
   default:
     return std::nullopt;
@@ -180,6 +186,22 @@ static MachineInstr *findDefInPreheader(MachineBasicBlock &Pred,
       return &*It;
   }
   return nullptr;
+}
+
+static bool isReadAfterInBB(const MachineInstr *DefMI,
+                            const MachineBasicBlock &MBB, Register Reg,
+                            const TargetRegisterInfo *TRI) {
+  for (MachineBasicBlock::const_iterator It = std::next(DefMI->getIterator()),
+                                         E = MBB.end();
+       It != E; ++It) {
+    if (It->isDebugInstr())
+      continue;
+    if (It->readsRegister(Reg, TRI))
+      return true;
+    if (It->modifiesRegister(Reg, TRI))
+      return false;
+  }
+  return false;
 }
 
 static bool isModifiedInMBB(const MachineBasicBlock &MBB, Register Reg,
@@ -731,7 +753,8 @@ private:
 
       if (Preheader.succ_size() == 1 &&
           !isUsedOrDefInMBB(MBB, DPtr, TRI) &&
-          !LiveOut.contains(DPtr)) {
+          !LiveOut.contains(DPtr) &&
+          !isReadAfterInBB(DefMI, Preheader, DPtr, TRI)) {
         DefMI->eraseFromParent();
       }
       Changed = true;
@@ -791,7 +814,8 @@ private:
           return;
         if (MachineInstr *Def = findDefInPreheader(Preheader, PreInsert, R, TRI)) {
           unsigned Opc = Def->getOpcode();
-          if (Opc == TriCore::MOV32_ri || Opc == TriCore::MOV16_ri)
+          if ((Opc == TriCore::MOV32_ri || Opc == TriCore::MOV16_ri) &&
+              !isReadAfterInBB(Def, Preheader, R, TRI))
             Def->eraseFromParent();
         }
       };

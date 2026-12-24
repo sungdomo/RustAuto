@@ -253,6 +253,10 @@ def build_variant(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
     m_obj = os.path.join(obj_m, "math.o")
     m_cmd = [CLANG] + common_c_flags + ["-Wall", "-Werror", "-c", m_src, "-o", m_obj]
 
+    prof_src = os.path.join(RUNTIME_DIR, "src", "profile_baremetal.c")
+    prof_obj = os.path.join(obj_rt, "profile_baremetal.o")
+    prof_cmd = [CLANG] + common_c_flags + ["-Wall", "-Werror", "-c", prof_src, "-o", prof_obj]
+
     cxx_src = os.path.join(RUNTIME_DIR, "src", "cxxabi.cpp")
     cxx_obj = os.path.join(obj_cxx, "cxxabi.o")
     unwind_src = os.path.join(RUNTIME_DIR, "src", "unwind.cpp")
@@ -288,6 +292,7 @@ def build_variant(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
         rt_futs = [pool.submit(compile_one, cmd, obj) for cmd, obj in rt_jobs]
         c_futs = [pool.submit(compile_one, cmd, obj) for cmd, obj in c_jobs]
         m_fut = pool.submit(compile_one, m_cmd, m_obj)
+        prof_fut = pool.submit(compile_one, prof_cmd, prof_obj)
         cxx_fut = pool.submit(compile_one, cxx_cmd, cxx_obj)
         unwind_fut = pool.submit(compile_one, unwind_cmd, unwind_obj)
         unwind_core_fut = pool.submit(compile_one, unwind_core_cmd, unwind_core_obj)
@@ -295,6 +300,7 @@ def build_variant(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
         rt_objs = [f.result() for f in rt_futs]
         c_objs = [f.result() for f in c_futs]
         m_objs = [m_fut.result()]
+        prof_objs = [prof_fut.result()]
         cxx_res = cxx_fut.result()
         unwind_res = unwind_fut.result()
         unwind_core_res = unwind_core_fut.result()
@@ -302,12 +308,14 @@ def build_variant(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
         cxx_objs = [cxx_res, unwind_res, unwind_core_res, unwind_asm_obj]
 
     rt_lib = os.path.join(work, "libclang_rt.builtins.a")
+    prof_lib = os.path.join(work, "libclang_rt.profile.a")
     libc_lib = os.path.join(work, "libc.a")
     libm_lib = os.path.join(work, "libm.a")
     libunwind_lib = os.path.join(work, "libunwind.a")
     libcxx_lib = os.path.join(work, "libc++.a")
 
     archive(rt_lib, rt_objs)
+    archive(prof_lib, prof_objs)
     archive(libc_lib, c_objs + [setjmp_obj, crt0_obj])
     archive(libm_lib, m_objs)
     archive(libunwind_lib, unwind_objs)
@@ -320,6 +328,7 @@ def build_variant(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
     os.makedirs(sysroot_lib, exist_ok=True)
     for src_f, dst_name in [
         (rt_lib, "libclang_rt.builtins.a"),
+        (prof_lib, "libclang_rt.profile.a"),
         (crt0_obj, "crt0.o"),
         (libc_lib, "libc.a"),
         (libm_lib, "libm.a"),
