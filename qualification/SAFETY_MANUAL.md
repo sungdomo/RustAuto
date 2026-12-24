@@ -88,6 +88,7 @@ Verified on physical **Infineon AURIX TriBoard TC4X9 (`TC4D9XP`, `CPU_ID = 0x00c
 | Standalone C++17 HIL (`hil-tc4d9-c.py`) | **8/8 PASS** (`core_id=0`, `A0`/`A1` SDA `0x12345678`, RTTI `0xcafe`, `.eh_frame` + CSA EH `0xe43b` incl. 40× >32-CSA stress loop, `setjmp` `42`, DFPU `483`, `errno` `17`) |
 | Dual-Core `CPU0+CPU1` SMP HIL (`hil-tc4d9-smp.py`) | **12/12 PASS** (`swap.w`+`dsync` lock `4000`, per-core `errno` `101`/`202`, concurrent heap `64`/`64`, concurrent C++17 EH `210`/`2100`, `rustauto-atomic64` `0x2_0000_07b0` carry) |
 | Rust `std` & `panic=unwind` HIL (`hil-tc4d9-std.py`) | **10/10 PASS** (`core_id=0`, `Vec`/`Box`/`HashMap`/`BTreeMap` `1489`, 64B `alloc`, `Mutex`/`RwLock`/`OnceLock`/`TLS` `176`, `println!`, LIFO `Drop` `catch_unwind` `0x321`, `resume_unwind` `99`, 40× >32-CSA loop `20`, `f64` DFPU `63`; TC1.8 `PCXI.UL` bit-20 fix verified) |
+| Dual-Core `CPU0+CPU1` Rust `std` SMP HIL (`hil-tc4d9-std-smp.py`) | **12/12 PASS** (`core_id` `0`/`1`, `Mutex` `4000`, `RwLock` `2000`, `OnceLock` `0x777`, per-core `thread_local!` `101`/`202`, concurrent `Box`/`Vec` heap `64`/`64`, concurrent `catch_unwind`+`Drop` `210`/`2100`; `DIV`/`DIV.U` `Inst{19-16}=0x1` fix verified) |
 
 ## 7. Standalone C11 / C++17 Toolchain & Runtime
 

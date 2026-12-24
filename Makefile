@@ -29,7 +29,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std hil-tc4d9-dwarf build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
+.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
 
 all: check-env check-patches verify-tblgen test
 
@@ -625,6 +625,8 @@ test-tricore-isa: test-link build-tricore-hal
 	done
 	printf "\tadd.f d2, d4, d5\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj - -o build/codegen/tricore_tc162_addf.o
 	python3 -c 'import struct; b=open("build/codegen/tricore_tc162_addf.o","rb").read(); shoff,=struct.unpack_from("<I",b,32); shsz,shnum,shstr=struct.unpack_from("<HHH",b,46); so,ss=struct.unpack_from("<II",b,shoff+shstr*shsz+16); st=b[so:so+ss]; txt=[b[o:o+z] for i in range(shnum) for n,_,_,_,o,z in [struct.unpack_from("<IIIIII",b,shoff+i*shsz)] if st[n:st.find(b"\0",n)]==b".text"][0]; w,=struct.unpack_from("<I",txt,0); assert w==0x2420056B, hex(w)'
+	printf "\tdiv e2, d4, d5\n\tdiv.u e2, d4, d5\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj - -o build/codegen/tricore_tc18_div32.o
+	python3 -c 'import struct; b=open("build/codegen/tricore_tc18_div32.o","rb").read(); shoff,=struct.unpack_from("<I",b,32); shsz,shnum,shstr=struct.unpack_from("<HHH",b,46); so,ss=struct.unpack_from("<II",b,shoff+shstr*shsz+16); st=b[so:so+ss]; txt=[b[o:o+z] for i in range(shnum) for n,_,_,_,o,z in [struct.unpack_from("<IIIIII",b,shoff+i*shsz)] if st[n:st.find(b"\0",n)]==b".text"][0]; w=struct.unpack_from("<II",txt,0); assert w==(0x2201544B,0x2211544B), [hex(x) for x in w]'
 	build/llvm-rustc/bin/llvm-objdump -d build/codegen/tricore_tc162_addf.o | grep -q "add\.f d2, d4, d5"
 	! printf "\thvcall 1\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -mattr=-hv -filetype=obj - -o /dev/null 2>/dev/null
 	! printf "\trfh\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -mattr=-hv -filetype=obj - -o /dev/null 2>/dev/null
@@ -668,7 +670,7 @@ test-tricore-isa: test-link build-tricore-hal
 	readelf -s -W build/codegen/tricore_long_thunk.elf | grep -q "__TriCoreThunk_far_target"
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/codegen/tricore_long_thunk.elf | grep -q "movh\.a a3"
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/codegen/tricore_long_thunk.elf | grep -q "ji a3"
-	@$(MAKE) build-tc4d9-hil build-tc4d9-hil-ext build-tc4d9-hil-hv build-tc4d9-hil-c build-tc4d9-hil-smp build-tc4d9-hil-std
+	@$(MAKE) build-tc4d9-hil build-tc4d9-hil-ext build-tc4d9-hil-hv build-tc4d9-hil-c build-tc4d9-hil-smp build-tc4d9-hil-std build-tc4d9-hil-std-smp
 	@echo "TriCore Phase 6 (TC1.8 1H/2H FPU, +hv, disassembler, core/DSP/bit ISA, ISR ABI, P0 EABI/SDA/relax/thunks, HAL, TC4Dx BSP, TC4D9 RAM HIL ELFs) verified."
 
 HIL_PYTHON ?= build/venv-hil/bin/python
@@ -782,6 +784,26 @@ build-tc4d9-hil-std: install-toolchain
 
 hil-tc4d9-std: build-tc4d9-hil-std
 	$(HIL_PYTHON) scripts/hil-tc4d9-std.py --elf build/rustc-std/tc4d9_hil_std.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
+
+build-tc4d9-hil-std-smp: install-toolchain
+	@mkdir -p build/rustc-std
+	build/toolchain/bin/rustc --target tricore-tc18-unknown-rustauto-eabi --edition 2024 -C opt-level=z -C lto=fat -g -C panic=unwind -C link-arg=-Tbsp/tricore-tc4xx/ram-hil-std.x -C link-arg=-z -C link-arg=dead-reloc-in-nonalloc=.debug_info=0xffffffff tests/rustc/tc4d9_hil_std_smp.rs -o build/rustc-std/tc4d9_hil_std_smp.elf
+	readelf -h build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "0x80000"
+	readelf -S build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "\.eh_frame"
+	readelf -S build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "\.gcc_except_table"
+	build/llvm-rustc/bin/llvm-nm build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "rust_eh_personality"
+	build/llvm-rustc/bin/llvm-nm build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "_Unwind_RaiseException"
+	build/llvm-rustc/bin/llvm-nm build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "__tc4d9_cpu1_entry"
+	python3 -c 'import struct; b=open("build/rustc-std/tc4d9_hil_std_smp.elf","rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0x70100000 and a+s<=0x70110000) or (a>=0x70010000 and a+s<=0x70038000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"'
+	$(LLVM_DWARFDUMP) --verify build/rustc-std/tc4d9_hil_std_smp.elf
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/rustc-std/tc4d9_hil_std_smp.elf > build/rustc-std/tc4d9_hil_std_smp.dis
+	@set -e; for pat in "debug" "mfcr " "(cmpswap|swap)\.w "; do \
+		grep -qE "$$pat" build/rustc-std/tc4d9_hil_std_smp.dis || (echo "MISSING tc4d9_hil_std_smp insn: $$pat" && exit 1); \
+	done
+	@echo "RAM-only TC4D9XP dual-core Rust std + panic=unwind SMP HIL ELF verified."
+
+hil-tc4d9-std-smp: build-tc4d9-hil-std-smp
+	$(HIL_PYTHON) scripts/hil-tc4d9-std-smp.py --elf build/rustc-std/tc4d9_hil_std_smp.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
 hil-tc4d9-dwarf: build-tc4d9-hil
 	$(HIL_PYTHON) scripts/hil-tc4d9-dwarf.py --elf build/rustc/tricore_tc4d9_hil.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)

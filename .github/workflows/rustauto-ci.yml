@@ -206,7 +206,7 @@ jobs:
                test-opt-levels test-opt-size test-safety \
                test-validation test-isa-ext test-rh850-isa test-tricore-isa \
                build-u2b24e-hil build-u2b24e-hil-ext build-u2b24e-hil-hv build-u2b24e-hil-c build-u2b24e-hil-std \
-               build-tc4d9-hil-c build-tc4d9-hil-smp build-tc4d9-hil-std \
+               build-tc4d9-hil-c build-tc4d9-hil-smp build-tc4d9-hil-std build-tc4d9-hil-std-smp \
                build-c-runtime test-lit test-clang test-c-ffi test-c-diff \
                install-toolchain test-installed-c-ffi test-standalone-c test-std test-std-cpp-interop test-cmake-example \
                test-cargo-example test-cargo-std-example test-cargo-c-ffi test-lto test-c-fuzz \

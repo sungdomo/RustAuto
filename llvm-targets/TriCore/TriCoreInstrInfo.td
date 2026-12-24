@@ -707,7 +707,7 @@ def DIV32_rr : InstTC32<(outs ExtRegs:$ed), (ins DataRegs:$rs1, DataRegs:$rs2),
   let Inst{7-0}   = 0x4B;
   let Inst{11-8}  = rs1;
   let Inst{15-12} = rs2;
-  let Inst{19-16} = 0x0;
+  let Inst{19-16} = 0x1;
   let Inst{27-20} = 0x20;
   let Inst{31-28} = ed;
 }
@@ -720,7 +720,7 @@ def DIVU32_rr : InstTC32<(outs ExtRegs:$ed), (ins DataRegs:$rs1, DataRegs:$rs2),
   let Inst{7-0}   = 0x4B;
   let Inst{11-8}  = rs1;
   let Inst{15-12} = rs2;
-  let Inst{19-16} = 0x0;
+  let Inst{19-16} = 0x1;
   let Inst{27-20} = 0x21;
   let Inst{31-28} = ed;
 }
