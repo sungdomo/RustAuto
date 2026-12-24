@@ -11,9 +11,11 @@
 #include "llvm/MC/MCAssembler.h"
 #include "llvm/MC/MCELFObjectWriter.h"
 #include "llvm/MC/MCFixup.h"
+#include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCObjectWriter.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/MCValue.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
 using namespace llvm;
@@ -29,6 +31,8 @@ public:
 
   MCFixupKindInfo getFixupKindInfo(MCFixupKind Kind) const override {
     const static MCFixupKindInfo Infos[TriCore::NumTargetFixupKinds] = {
+        {"fixup_tricore_pcrel8", 8, 8, 0},
+        {"fixup_tricore_loop4", 8, 4, 0},
         {"fixup_tricore_pcrel15", 16, 15, 0},
         {"fixup_tricore_pcrel24", 8, 24, 0},
         {"fixup_tricore_hi16", 12, 16, 0},
@@ -52,6 +56,16 @@ public:
       return;
 
     unsigned Kind = Fixup.getKind();
+    if (Kind == TriCore::fixup_tricore_pcrel8) {
+      int32_t Disp8 = static_cast<int32_t>(Value) >> 1;
+      Data[1] = static_cast<uint8_t>(Disp8 & 0xFF);
+      return;
+    }
+    if (Kind == TriCore::fixup_tricore_loop4) {
+      Data[1] = (Data[1] & 0xF0) |
+                static_cast<uint8_t>((static_cast<int32_t>(Value) >> 1) & 0x0F);
+      return;
+    }
     if (Kind == TriCore::fixup_tricore_pcrel15) {
       int32_t Disp15 = static_cast<int32_t>(Value) >> 1;
       Data[2] = static_cast<uint8_t>(Disp15 & 0xFF);
@@ -96,6 +110,55 @@ public:
     unsigned NumBytes = alignTo(Info.TargetSize + Info.TargetOffset, 8) / 8;
     for (unsigned i = 0; i != NumBytes; ++i)
       Data[i] |= static_cast<uint8_t>((Value >> (i * 8)) & 0xff);
+  }
+
+  bool mayNeedRelaxation(unsigned Opcode, ArrayRef<MCOperand> Operands,
+                         const MCSubtargetInfo &STI) const override {
+    return Opcode == TriCore::J16 || Opcode == TriCore::LOOP16;
+  }
+
+  bool fixupNeedsRelaxationAdvanced(const MCFragment &, const MCFixup &Fixup,
+                                    const MCValue &, uint64_t Value,
+                                    bool Resolved) const override {
+    unsigned Kind = Fixup.getKind();
+    if (Kind == TriCore::fixup_tricore_pcrel8) {
+      if (!Resolved)
+        return true;
+      int64_t Disp = static_cast<int64_t>(Value);
+      return (Disp & 1) != 0 || !isInt<8>(Disp >> 1);
+    }
+    if (Kind == TriCore::fixup_tricore_loop4) {
+      if (!Resolved)
+        return true;
+      int64_t Disp = static_cast<int64_t>(Value);
+      return (Disp & 1) != 0 || Disp < -32 || Disp > -2;
+    }
+    return false;
+  }
+
+  bool fixupNeedsRelaxation(const MCFixup &Fixup,
+                            uint64_t Value) const override {
+    unsigned Kind = Fixup.getKind();
+    int64_t Disp = static_cast<int64_t>(Value);
+    if (Kind == TriCore::fixup_tricore_pcrel8)
+      return (Disp & 1) != 0 || !isInt<8>(Disp >> 1);
+    if (Kind == TriCore::fixup_tricore_loop4)
+      return (Disp & 1) != 0 || Disp < -32 || Disp > -2;
+    return false;
+  }
+
+  void relaxInstruction(MCInst &Inst,
+                        const MCSubtargetInfo &STI) const override {
+    switch (Inst.getOpcode()) {
+    case TriCore::J16:
+      Inst.setOpcode(TriCore::J32);
+      break;
+    case TriCore::LOOP16:
+      Inst.setOpcode(TriCore::LOOP32);
+      break;
+    default:
+      llvm_unreachable("Unexpected instruction in TriCore relaxInstruction");
+    }
   }
 
   std::unique_ptr<MCObjectTargetWriter>

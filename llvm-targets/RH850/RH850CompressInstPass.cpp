@@ -1,30 +1,142 @@
-//===-- RH850CompressInstPass.cpp - RH850 16-bit Compression Pass ---------===//
+//===-- RH850CompressInstPass.cpp - RH850 16-bit & Loop Optimization ------===//
 //
 // Part of the RustAuto Project.
 //
 //===----------------------------------------------------------------------===//
 //
-// Post-RA pre-emit pass that replaces eligible 32-bit RH850 instructions
-// with semantically identical 16-bit encodings (saves code size at -O2/-Oz
-// without inserting extra copies or perturbing register allocation).
+// Post-RA pre-emit pass that:
+//   1. Replaces eligible 32-bit RH850 instructions with semantically identical
+//      16-bit encodings (saves code size at -O2/-Oz).
+//   2. Conservatively lowers single-block counted loops to `loop reg1, disp16`
+//      (RH850 decrements reg1 before testing != 0, so init is N, not N - 1).
 //
 //===----------------------------------------------------------------------===//
 
 #include "MCTargetDesc/RH850MCTargetDesc.h"
 #include "RH850.h"
 #include "RH850InstrInfo.h"
+#include "RH850Subtarget.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/Support/MathExtras.h"
+#include <optional>
 
 using namespace llvm;
 
 #define DEBUG_TYPE "rh850-compress-insts"
-#define PASS_NAME "RH850 16-bit Instruction Compression"
+#define PASS_NAME "RH850 16-bit Instruction Compression and Loop Optimization"
 
 namespace {
+
+static bool isPSWDeadAfter(const MachineInstr &MI,
+                           const MachineBasicBlock &MBB,
+                           const TargetRegisterInfo *TRI,
+                           const LivePhysRegs &LiveOut) {
+  for (MachineBasicBlock::const_iterator It = std::next(MI.getIterator()),
+                                         E = MBB.end();
+       It != E; ++It) {
+    if (It->isDebugInstr())
+      continue;
+    if (It->readsRegister(RH850::PSW, TRI))
+      return false;
+    if (It->modifiesRegister(RH850::PSW, TRI))
+      return true;
+  }
+  return !LiveOut.contains(RH850::PSW);
+}
+
+static std::optional<int64_t>
+findReachingConst(MachineBasicBlock &StartBB,
+                  MachineBasicBlock::iterator StartBefore, Register Reg,
+                  const TargetRegisterInfo *TRI) {
+  struct WorkItem {
+    MachineBasicBlock *BB;
+    MachineBasicBlock::iterator Before;
+  };
+  SmallVector<WorkItem, 8> Worklist;
+  SmallPtrSet<const MachineBasicBlock *, 16> Visited;
+  Worklist.push_back({&StartBB, StartBefore});
+  Visited.insert(&StartBB);
+
+  std::optional<int64_t> Found;
+  auto extractConst = [&](MachineBasicBlock &BB,
+                          MachineBasicBlock::iterator Before)
+      -> std::pair<bool, std::optional<int64_t>> {
+    Register Cur = Reg;
+    unsigned Steps = 0;
+    auto It = Before;
+    while (It != BB.begin() && Steps < 16) {
+      --It;
+      if (It->isDebugInstr())
+        continue;
+      if (!It->modifiesRegister(Cur, TRI))
+        continue;
+      unsigned Opc = It->getOpcode();
+      if (It->getNumOperands() >= 2 && It->getOperand(0).isReg() &&
+          It->getOperand(0).getReg() == Cur) {
+        if ((Opc == RH850::MOV16_ri || Opc == RH850::MOV48_ri) &&
+            It->getOperand(1).isImm())
+          return {true, It->getOperand(1).getImm()};
+        if (Opc == RH850::MOVEA32_ri && It->getOperand(1).isReg() &&
+            It->getOperand(1).getReg() == RH850::R0 &&
+            It->getOperand(2).isImm())
+          return {true, It->getOperand(2).getImm()};
+        if (Opc == RH850::MOV16_rr && It->getOperand(1).isReg()) {
+          Cur = It->getOperand(1).getReg();
+          ++Steps;
+          continue;
+        }
+      }
+      return {true, std::nullopt};
+    }
+    return {false, std::nullopt};
+  };
+
+  while (!Worklist.empty()) {
+    WorkItem W = Worklist.pop_back_val();
+    auto [HasDef, Val] = extractConst(*W.BB, W.Before);
+    if (HasDef) {
+      if (!Val)
+        return std::nullopt;
+      if (!Found)
+        Found = *Val;
+      else if (*Found != *Val)
+        return std::nullopt;
+      continue;
+    }
+    if (W.BB->pred_empty())
+      return std::nullopt;
+    for (MachineBasicBlock *Pred : W.BB->predecessors()) {
+      if (!Visited.insert(Pred).second)
+        continue;
+      if (Visited.size() > 16)
+        return std::nullopt;
+      Worklist.push_back({Pred, Pred->end()});
+    }
+  }
+  return Found;
+}
+
+static void emitInitLoopCount(MachineBasicBlock &Preheader,
+                              MachineBasicBlock::iterator InsertPos,
+                              const DebugLoc &DL, const RH850InstrInfo *TII,
+                              Register Reg, int64_t N) {
+  if (isInt<5>(N)) {
+    BuildMI(Preheader, InsertPos, DL, TII->get(RH850::MOV16_ri), Reg).addImm(N);
+  } else if (isInt<16>(N)) {
+    BuildMI(Preheader, InsertPos, DL, TII->get(RH850::MOVEA32_ri), Reg)
+        .addReg(RH850::R0)
+        .addImm(N);
+  } else {
+    BuildMI(Preheader, InsertPos, DL, TII->get(RH850::MOV48_ri), Reg).addImm(N);
+  }
+}
 
 class RH850CompressInstPass : public MachineFunctionPass {
 public:
@@ -34,27 +146,429 @@ public:
   StringRef getPassName() const override { return PASS_NAME; }
 
   bool runOnMachineFunction(MachineFunction &MF) override {
-    const RH850InstrInfo *TII =
-        static_cast<const RH850InstrInfo *>(MF.getSubtarget().getInstrInfo());
+    const RH850Subtarget &ST = MF.getSubtarget<RH850Subtarget>();
+    const RH850InstrInfo *TII = ST.getInstrInfo();
+    const TargetRegisterInfo *TRI = ST.getRegisterInfo();
     bool Changed = false;
 
     for (MachineBasicBlock &MBB : MF) {
-      for (auto MI = MBB.begin(), E = MBB.end(); MI != E;) {
-        MachineInstr &Inst = *MI++;
-        if (Inst.getOpcode() == RH850::ADDI32_ri &&
-            Inst.getOperand(0).getReg() == Inst.getOperand(1).getReg() &&
-            Inst.getOperand(2).isImm() && isInt<5>(Inst.getOperand(2).getImm())) {
-          Register Rd = Inst.getOperand(0).getReg();
-          int64_t Imm = Inst.getOperand(2).getImm();
-          BuildMI(MBB, Inst, Inst.getDebugLoc(), TII->get(RH850::ADD16_ri), Rd)
+      Changed |= compressBlock(MBB, TII, TRI);
+      Changed |= tryLowerToLoop32(MBB, TII, TRI);
+    }
+    return Changed;
+  }
+
+private:
+  bool compressBlock(MachineBasicBlock &MBB, const RH850InstrInfo *TII,
+                     const TargetRegisterInfo *TRI) const {
+    LivePhysRegs LiveOut(*TRI);
+    for (MachineBasicBlock *Succ : MBB.successors())
+      LiveOut.addLiveInsNoPristines(*Succ);
+
+    bool Changed = false;
+    for (auto MI = MBB.begin(), E = MBB.end(); MI != E;) {
+      MachineInstr &Inst = *MI++;
+      unsigned Opc = Inst.getOpcode();
+      DebugLoc DL = Inst.getDebugLoc();
+
+      if (Opc == RH850::ADDI32_ri && Inst.getOperand(2).isImm()) {
+        Register Rd = Inst.getOperand(0).getReg();
+        Register Rs = Inst.getOperand(1).getReg();
+        int64_t Imm = Inst.getOperand(2).getImm();
+        if (Rd == Rs && isInt<5>(Imm)) {
+          BuildMI(MBB, Inst, DL, TII->get(RH850::ADD16_ri), Rd)
               .addReg(Rd)
               .addImm(Imm);
           Inst.eraseFromParent();
           Changed = true;
+          continue;
+        }
+        if (Imm == 0 && isPSWDeadAfter(Inst, MBB, TRI, LiveOut)) {
+          if (Rd != Rs)
+            BuildMI(MBB, Inst, DL, TII->get(RH850::MOV16_rr), Rd).addReg(Rs);
+          Inst.eraseFromParent();
+          Changed = true;
+          continue;
+        }
+      }
+
+      if (Opc == RH850::MOVEA32_ri && Inst.getOperand(2).isImm()) {
+        Register Rd = Inst.getOperand(0).getReg();
+        Register Rs = Inst.getOperand(1).getReg();
+        int64_t Imm = Inst.getOperand(2).getImm();
+        if (Rs == RH850::R0 && isInt<5>(Imm)) {
+          BuildMI(MBB, Inst, DL, TII->get(RH850::MOV16_ri), Rd).addImm(Imm);
+          Inst.eraseFromParent();
+          Changed = true;
+          continue;
+        }
+        if (Imm == 0) {
+          if (Rd != Rs)
+            BuildMI(MBB, Inst, DL, TII->get(RH850::MOV16_rr), Rd).addReg(Rs);
+          Inst.eraseFromParent();
+          Changed = true;
+          continue;
         }
       }
     }
     return Changed;
+  }
+
+  bool tryLowerToLoop32(MachineBasicBlock &MBB, const RH850InstrInfo *TII,
+                        const TargetRegisterInfo *TRI) const {
+    if (MBB.pred_size() != 2 || MBB.succ_size() != 2)
+      return false;
+
+    MachineBasicBlock *Preheader = nullptr;
+    bool SelfLoop = false;
+    MachineBasicBlock *OtherPred = nullptr;
+    for (MachineBasicBlock *Pred : MBB.predecessors()) {
+      if (Pred == &MBB)
+        SelfLoop = true;
+      else if (!Preheader)
+        Preheader = Pred;
+      else
+        OtherPred = Pred;
+    }
+
+    // 2-block top-tested loop layout: Header -> Body -> Header, Header -> ExitBB
+    if (!SelfLoop && Preheader && OtherPred) {
+      auto tryTwoBlock = [&](MachineBasicBlock *PH,
+                             MachineBasicBlock *Body) -> bool {
+        if (Body->pred_size() != 1 || *Body->pred_begin() != &MBB ||
+            Body->succ_size() != 1 || *Body->succ_begin() != &MBB)
+          return false;
+        MachineBasicBlock *ExitBB = nullptr;
+        for (MachineBasicBlock *Succ : MBB.successors()) {
+          if (Succ != Body)
+            ExitBB = Succ;
+        }
+        if (!ExitBB || ExitBB == Body || ExitBB == &MBB)
+          return false;
+        // Header must fall through to Body.
+        if (std::next(MBB.getIterator()) != Body->getIterator())
+          return false;
+
+        SmallVector<MachineInstr *, 4> HInsts;
+        for (MachineInstr &MI : MBB) {
+          if (!MI.isDebugInstr())
+            HInsts.push_back(&MI);
+        }
+        MachineInstr *EndDef = nullptr;
+        MachineInstr *CmpMI = nullptr;
+        MachineInstr *BeqMI = nullptr;
+        if (HInsts.size() == 2) {
+          CmpMI = HInsts[0];
+          BeqMI = HInsts[1];
+        } else if (HInsts.size() == 3) {
+          EndDef = HInsts[0];
+          CmpMI = HInsts[1];
+          BeqMI = HInsts[2];
+        } else {
+          return false;
+        }
+        if (BeqMI->getOpcode() != RH850::BEQ16 ||
+            BeqMI->getOperand(0).getMBB() != ExitBB)
+          return false;
+
+        SmallVector<MachineInstr *, 24> BInsts;
+        for (MachineInstr &MI : *Body) {
+          if (MI.isDebugInstr())
+            continue;
+          if (MI.isCall() || MI.isInlineAsm() || MI.isEHLabel() ||
+              MI.isReturn())
+            return false;
+          BInsts.push_back(&MI);
+        }
+        if (BInsts.size() < 2)
+          return false;
+        MachineInstr *BrMI = BInsts.back();
+        if (BrMI->getOpcode() != RH850::BR16 ||
+            BrMI->getOperand(0).getMBB() != &MBB)
+          return false;
+        MachineInstr *IncMI = BInsts[BInsts.size() - 2];
+        if ((IncMI->getOpcode() != RH850::ADD16_ri &&
+             IncMI->getOpcode() != RH850::ADDI32_ri) ||
+            !IncMI->getOperand(0).isReg() || !IncMI->getOperand(1).isReg() ||
+            IncMI->getOperand(0).getReg() != IncMI->getOperand(1).getReg() ||
+            !IncMI->getOperand(2).isImm())
+          return false;
+        Register CntReg = IncMI->getOperand(0).getReg();
+        int64_t Step = IncMI->getOperand(2).getImm();
+        if (!CntReg || Step == 0)
+          return false;
+
+        Register EndReg;
+        std::optional<int64_t> EndOpt;
+        if (CmpMI->getOpcode() == RH850::CMP16_rr) {
+          Register L = CmpMI->getOperand(0).getReg();
+          Register R = CmpMI->getOperand(1).getReg();
+          if (L == CntReg)
+            EndReg = R;
+          else if (R == CntReg)
+            EndReg = L;
+          else
+            return false;
+        } else if (CmpMI->getOpcode() == RH850::CMP16_ri &&
+                   CmpMI->getOperand(0).getReg() == CntReg &&
+                   CmpMI->getOperand(1).isImm()) {
+          EndOpt = CmpMI->getOperand(1).getImm();
+        } else {
+          return false;
+        }
+
+        if (EndDef) {
+          if (!EndReg)
+            return false;
+          unsigned DOpc = EndDef->getOpcode();
+          if (EndDef->getNumOperands() >= 2 && EndDef->getOperand(0).isReg() &&
+              EndDef->getOperand(0).getReg() == EndReg) {
+            if (DOpc == RH850::MOVEA32_ri &&
+                EndDef->getOperand(1).isReg() &&
+                EndDef->getOperand(1).getReg() == RH850::R0 &&
+                EndDef->getOperand(2).isImm())
+              EndOpt = EndDef->getOperand(2).getImm();
+            else if ((DOpc == RH850::MOV16_ri || DOpc == RH850::MOV48_ri) &&
+                     EndDef->getOperand(1).isImm())
+              EndOpt = EndDef->getOperand(1).getImm();
+            else
+              return false;
+          } else {
+            return false;
+          }
+        }
+
+        LivePhysRegs LiveOut(*TRI);
+        LiveOut.addLiveInsNoPristines(*ExitBB);
+        if (LiveOut.contains(RH850::PSW) || LiveOut.contains(CntReg))
+          return false;
+        if (EndDef && LiveOut.contains(EndReg))
+          return false;
+
+        for (size_t I = 0; I + 2 < BInsts.size(); ++I) {
+          if (BInsts[I]->readsRegister(CntReg, TRI) ||
+              BInsts[I]->modifiesRegister(CntReg, TRI))
+            return false;
+          if (EndDef && BInsts[I]->readsRegister(EndReg, TRI))
+            return false;
+          if (!EndDef && EndReg && BInsts[I]->modifiesRegister(EndReg, TRI))
+            return false;
+          if (BInsts[I]->isTerminator())
+            return false;
+        }
+
+        MachineBasicBlock::iterator PreInsert = PH->getFirstTerminator();
+        auto InitOpt = findReachingConst(*PH, PreInsert, CntReg, TRI);
+        if (!EndOpt && EndReg)
+          EndOpt = findReachingConst(*PH, PreInsert, EndReg, TRI);
+        if (!InitOpt || !EndOpt)
+          return false;
+        int64_t Diff = *EndOpt - *InitOpt;
+        if (Diff == 0 || (Diff % Step) != 0)
+          return false;
+        int64_t Trips = Diff / Step;
+        if (Trips < 1 || Trips > 65535)
+          return false;
+
+        LivePhysRegs LivePreSuccs(*TRI);
+        for (MachineBasicBlock *Succ : PH->successors()) {
+          if (Succ != &MBB)
+            LivePreSuccs.addLiveInsNoPristines(*Succ);
+        }
+        if (LivePreSuccs.contains(CntReg))
+          return false;
+
+        DebugLoc PreDL =
+            (PreInsert != PH->end()) ? PreInsert->getDebugLoc() : DebugLoc();
+        emitInitLoopCount(*PH, PreInsert, PreDL, TII, CntReg, Trips);
+
+        DebugLoc LatchDL = BrMI->getDebugLoc();
+        BuildMI(*Body, *BrMI, LatchDL, TII->get(RH850::LOOP32), CntReg)
+            .addReg(CntReg)
+            .addMBB(Body);
+        if (std::next(Body->getIterator()) != ExitBB->getIterator())
+          BuildMI(*Body, *BrMI, LatchDL, TII->get(RH850::BR16)).addMBB(ExitBB);
+
+        CmpMI->eraseFromParent();
+        BeqMI->eraseFromParent();
+        if (EndDef)
+          EndDef->eraseFromParent();
+        IncMI->eraseFromParent();
+        BrMI->eraseFromParent();
+
+        MBB.removeSuccessor(ExitBB);
+        Body->removeSuccessor(&MBB);
+        Body->addSuccessor(Body);
+        Body->addSuccessor(ExitBB);
+        return true;
+      };
+      return tryTwoBlock(Preheader, OtherPred) ||
+             tryTwoBlock(OtherPred, Preheader);
+    }
+
+    if (!SelfLoop || !Preheader)
+      return false;
+
+    MachineBasicBlock *ExitBB = nullptr;
+    for (MachineBasicBlock *Succ : MBB.successors()) {
+      if (Succ != &MBB)
+        ExitBB = Succ;
+    }
+    if (!ExitBB || ExitBB == &MBB)
+      return false;
+
+    for (const MachineInstr &MI : MBB) {
+      if (MI.isDebugInstr())
+        continue;
+      if (MI.isCall() || MI.isInlineAsm() || MI.isEHLabel() || MI.isReturn())
+        return false;
+    }
+
+    LivePhysRegs LiveOut(*TRI);
+    LiveOut.addLiveInsNoPristines(*ExitBB);
+    if (LiveOut.contains(RH850::PSW))
+      return false;
+
+    // Collect non-debug instructions in MBB.
+    SmallVector<MachineInstr *, 16> Insts;
+    for (MachineInstr &MI : MBB) {
+      if (!MI.isDebugInstr())
+        Insts.push_back(&MI);
+    }
+    if (Insts.size() < 2)
+      return false;
+
+    // Pattern 1 (bottom-tested countdown):
+    //   add -1, rCnt; [cmp 0, rCnt;] bne MBB
+    MachineInstr *Last = Insts.back();
+    if (Last->getOpcode() == RH850::BNE16 &&
+        Last->getOperand(0).getMBB() == &MBB) {
+      MachineInstr *Prev = Insts[Insts.size() - 2];
+      MachineInstr *CmpMI = nullptr;
+      MachineInstr *DecMI = nullptr;
+      if (Prev->getOpcode() == RH850::ADD16_ri &&
+          Prev->getOperand(2).isImm() && Prev->getOperand(2).getImm() == -1 &&
+          Prev->getOperand(0).getReg() == Prev->getOperand(1).getReg()) {
+        DecMI = Prev;
+      } else if (Insts.size() >= 3 && Prev->getOpcode() == RH850::CMP16_ri &&
+                 Prev->getOperand(1).isImm() &&
+                 Prev->getOperand(1).getImm() == 0) {
+        MachineInstr *Prev2 = Insts[Insts.size() - 3];
+        if (Prev2->getOpcode() == RH850::ADD16_ri &&
+            Prev2->getOperand(2).isImm() &&
+            Prev2->getOperand(2).getImm() == -1 &&
+            Prev2->getOperand(0).getReg() == Prev2->getOperand(1).getReg() &&
+            Prev2->getOperand(0).getReg() == Prev->getOperand(0).getReg()) {
+          CmpMI = Prev;
+          DecMI = Prev2;
+        }
+      }
+      if (DecMI) {
+        Register CntReg = DecMI->getOperand(0).getReg();
+        DebugLoc DL = Last->getDebugLoc();
+        BuildMI(MBB, *Last, DL, TII->get(RH850::LOOP32), CntReg)
+            .addReg(CntReg)
+            .addMBB(&MBB);
+        if (CmpMI)
+          CmpMI->eraseFromParent();
+        DecMI->eraseFromParent();
+        Last->eraseFromParent();
+        return true;
+      }
+    }
+
+    // Pattern 2 (top-tested count-up with dead IV):
+    //   cmp rEnd/imm, rCnt; be ExitBB; ...body...; add Step, rCnt; br MBB
+    if (Insts.size() >= 4 && std::next(MBB.getIterator()) == ExitBB->getIterator() &&
+        Last->getOpcode() == RH850::BR16 &&
+        Last->getOperand(0).getMBB() == &MBB &&
+        (Insts[0]->getOpcode() == RH850::CMP16_rr ||
+         Insts[0]->getOpcode() == RH850::CMP16_ri) &&
+        Insts[1]->getOpcode() == RH850::BEQ16 &&
+        Insts[1]->getOperand(0).getMBB() == ExitBB) {
+      MachineInstr *IncMI = Insts[Insts.size() - 2];
+      Register CntReg;
+      int64_t Step = 0;
+      if ((IncMI->getOpcode() == RH850::ADD16_ri ||
+           IncMI->getOpcode() == RH850::ADDI32_ri) &&
+          IncMI->getOperand(0).isReg() && IncMI->getOperand(1).isReg() &&
+          IncMI->getOperand(0).getReg() == IncMI->getOperand(1).getReg() &&
+          IncMI->getOperand(2).isImm()) {
+        CntReg = IncMI->getOperand(0).getReg();
+        Step = IncMI->getOperand(2).getImm();
+      }
+      if (!CntReg || Step == 0 || LiveOut.contains(CntReg))
+        return false;
+
+      Register EndReg;
+      std::optional<int64_t> EndImmOpt;
+      if (Insts[0]->getOpcode() == RH850::CMP16_rr) {
+        Register CmpL = Insts[0]->getOperand(0).getReg();
+        Register CmpR = Insts[0]->getOperand(1).getReg();
+        if (CmpL == CntReg)
+          EndReg = CmpR;
+        else if (CmpR == CntReg)
+          EndReg = CmpL;
+        else
+          return false;
+      } else {
+        if (Insts[0]->getOperand(0).getReg() != CntReg ||
+            !Insts[0]->getOperand(1).isImm())
+          return false;
+        EndImmOpt = Insts[0]->getOperand(1).getImm();
+      }
+
+      // Ensure CntReg is unused in body and EndReg is invariant.
+      for (size_t I = 2; I + 2 < Insts.size(); ++I) {
+        if (Insts[I]->readsRegister(CntReg, TRI) ||
+            Insts[I]->modifiesRegister(CntReg, TRI))
+          return false;
+        if (EndReg && Insts[I]->modifiesRegister(EndReg, TRI))
+          return false;
+        if (Insts[I]->isTerminator())
+          return false;
+      }
+
+      MachineBasicBlock::iterator PreInsert = Preheader->getFirstTerminator();
+      auto InitOpt = findReachingConst(*Preheader, PreInsert, CntReg, TRI);
+      auto EndOpt = EndImmOpt
+                        ? EndImmOpt
+                        : findReachingConst(*Preheader, PreInsert, EndReg, TRI);
+      if (!InitOpt || !EndOpt)
+        return false;
+      int64_t Diff = *EndOpt - *InitOpt;
+      if (Diff == 0 || (Diff % Step) != 0)
+        return false;
+      int64_t Trips = Diff / Step;
+      if (Trips < 1 || Trips > 65535)
+        return false;
+
+      // Only safe if Preheader has a single edge to MBB or CntReg is dead on
+      // alternate Preheader successors.
+      LivePhysRegs LivePreSuccs(*TRI);
+      for (MachineBasicBlock *Succ : Preheader->successors()) {
+        if (Succ != &MBB)
+          LivePreSuccs.addLiveInsNoPristines(*Succ);
+      }
+      if (LivePreSuccs.contains(CntReg))
+        return false;
+
+      DebugLoc PreDL =
+          (PreInsert != Preheader->end()) ? PreInsert->getDebugLoc() : DebugLoc();
+      emitInitLoopCount(*Preheader, PreInsert, PreDL, TII, CntReg, Trips);
+
+      DebugLoc LatchDL = Last->getDebugLoc();
+      BuildMI(MBB, *Last, LatchDL, TII->get(RH850::LOOP32), CntReg)
+          .addReg(CntReg)
+          .addMBB(&MBB);
+      Insts[0]->eraseFromParent();
+      Insts[1]->eraseFromParent();
+      IncMI->eraseFromParent();
+      Last->eraseFromParent();
+      return true;
+    }
+
+    return false;
   }
 };
 

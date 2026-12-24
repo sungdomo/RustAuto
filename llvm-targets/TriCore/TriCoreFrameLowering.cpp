@@ -63,11 +63,12 @@ static void emitStackAdjustment(MachineBasicBlock &MBB,
                                 int64_t Offset) {
   while (Offset != 0) {
     int64_t Step = Offset;
-    if (Step > 508)
-      Step = 508;
-    else if (Step < -512)
-      Step = -512;
-    BuildMI(MBB, MBBI, DL, TII->get(TriCore::LEA32), TriCore::A10)
+    if (Step > 32764)
+      Step = 32764;
+    else if (Step < -32768)
+      Step = -32768;
+    unsigned Opc = isInt<10>(Step) ? TriCore::LEA32 : TriCore::LEA32_bol;
+    BuildMI(MBB, MBBI, DL, TII->get(Opc), TriCore::A10)
         .addReg(TriCore::A10)
         .addImm(Step);
     Offset -= Step;
@@ -99,7 +100,7 @@ void TriCoreFrameLowering::emitPrologue(MachineFunction &MF,
   if (StackSize == 0)
     return;
 
-  if (MF.getFunction().hasOptSize() && StackSize <= 255) {
+  if (StackSize <= 255) {
     BuildMI(MBB, MBBI, DL, TII->get(TriCore::SUB_A16_sp))
         .addImm(static_cast<int64_t>(StackSize));
     return;
@@ -117,11 +118,20 @@ void TriCoreFrameLowering::emitEpilogue(MachineFunction &MF,
 
   MachineFrameInfo &MFI = MF.getFrameInfo();
   uint64_t StackSize = MFI.getStackSize();
-  if (hasFP(MF)) {
-    BuildMI(MBB, MBBI, DL, TII->get(TriCore::MOV_AA16), TriCore::A10)
-        .addReg(TriCore::A14);
-  } else if (StackSize != 0) {
-    emitStackAdjustment(MBB, MBBI, DL, TII, static_cast<int64_t>(StackSize));
+  // Hardware `ret`/`rfe`/`rfh` unconditionally restores upper-context A10 (SP)
+  // and A14 (FP) from the CSA pool, so explicit epilogue SP restoration is
+  // only needed for non-CSA-restoring terminators.
+  bool HardwareRestoresSP =
+      MBBI != MBB.end() && (MBBI->getOpcode() == TriCore::RET16 ||
+                            MBBI->getOpcode() == TriCore::RFE16 ||
+                            MBBI->getOpcode() == TriCore::RFH32);
+  if (!HardwareRestoresSP) {
+    if (hasFP(MF)) {
+      BuildMI(MBB, MBBI, DL, TII->get(TriCore::MOV_AA16), TriCore::A10)
+          .addReg(TriCore::A14);
+    } else if (StackSize != 0) {
+      emitStackAdjustment(MBB, MBBI, DL, TII, static_cast<int64_t>(StackSize));
+    }
   }
 
   if (IntKind != TriCoreIntKind::None) {

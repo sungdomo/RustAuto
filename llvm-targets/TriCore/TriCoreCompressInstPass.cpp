@@ -86,14 +86,35 @@ private:
       return true;
 
     case TriCore::MOV32_ri:
-      if (MI.getOperand(1).isImm() && isInt<4>(MI.getOperand(1).getImm())) {
-        BuildMI(MBB, MI, DL, TII->get(TriCore::MOV16_ri),
-                MI.getOperand(0).getReg())
-            .addImm(MI.getOperand(1).getImm());
-        MI.eraseFromParent();
-        return true;
+      if (MI.getOperand(1).isImm()) {
+        int64_t Imm = MI.getOperand(1).getImm();
+        if (isInt<4>(Imm)) {
+          BuildMI(MBB, MI, DL, TII->get(TriCore::MOV16_ri),
+                  MI.getOperand(0).getReg())
+              .addImm(Imm);
+          MI.eraseFromParent();
+          return true;
+        }
+        if (MI.getOperand(0).getReg() == TriCore::D15 && Imm >= 0 &&
+            Imm <= 255) {
+          BuildMI(MBB, MI, DL, TII->get(TriCore::MOV16_d15_u8)).addImm(Imm);
+          MI.eraseFromParent();
+          return true;
+        }
       }
       return false;
+
+    case TriCore::J32:
+      BuildMI(MBB, MI, DL, TII->get(TriCore::J16)).add(MI.getOperand(0));
+      MI.eraseFromParent();
+      return true;
+
+    case TriCore::LOOP32:
+      BuildMI(MBB, MI, DL, TII->get(TriCore::LOOP16))
+          .add(MI.getOperand(0))
+          .add(MI.getOperand(1));
+      MI.eraseFromParent();
+      return true;
 
     case TriCore::ADD32_rr:
       return replaceCommutativeRR16(TriCore::ADD16_rr);
@@ -168,7 +189,20 @@ private:
     case TriCore::LD32_bu:
     case TriCore::LD32_h:
     case TriCore::LD32_a: {
-      if (!MI.getOperand(2).isImm() || MI.getOperand(2).getImm() != 0)
+      if (!MI.getOperand(2).isImm())
+        return false;
+      int64_t Off = MI.getOperand(2).getImm();
+      if (Opc == TriCore::LD32_w &&
+          MI.getOperand(0).getReg() == TriCore::D15 &&
+          MI.getOperand(1).getReg() == TriCore::A10 &&
+          Off >= 0 && Off <= 1020 && (Off & 3) == 0) {
+        auto MIB =
+            BuildMI(MBB, MI, DL, TII->get(TriCore::LD16_w_sp)).addImm(Off);
+        MIB.cloneMemRefs(MI);
+        MI.eraseFromParent();
+        return true;
+      }
+      if (Off != 0)
         return false;
       unsigned NewOpc = TriCore::LD16_w;
       if (Opc == TriCore::LD32_bu)
@@ -189,7 +223,20 @@ private:
     case TriCore::ST32_b:
     case TriCore::ST32_h:
     case TriCore::ST32_a: {
-      if (!MI.getOperand(1).isImm() || MI.getOperand(1).getImm() != 0)
+      if (!MI.getOperand(1).isImm())
+        return false;
+      int64_t Off = MI.getOperand(1).getImm();
+      if (Opc == TriCore::ST32_w &&
+          MI.getOperand(0).getReg() == TriCore::A10 &&
+          MI.getOperand(2).getReg() == TriCore::D15 &&
+          Off >= 0 && Off <= 1020 && (Off & 3) == 0) {
+        auto MIB =
+            BuildMI(MBB, MI, DL, TII->get(TriCore::ST16_w_sp)).addImm(Off);
+        MIB.cloneMemRefs(MI);
+        MI.eraseFromParent();
+        return true;
+      }
+      if (Off != 0)
         return false;
       unsigned NewOpc = TriCore::ST16_w;
       if (Opc == TriCore::ST32_b)

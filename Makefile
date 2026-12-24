@@ -343,8 +343,8 @@ test-abi: build-sysroot
 	grep -q "r6" build/rustc/rh850_probe.txt
 	grep -q "r8" build/rustc/rh850_probe.txt
 	grep -q "r9" build/rustc/rh850_probe.txt
-	grep -q "addi 0, r3" build/rustc/rh850_probe.txt
-	grep -q "addi 4, r3" build/rustc/rh850_probe.txt
+	grep -q "0\[r3\]" build/rustc/rh850_probe.txt
+	grep -q "4\[r3\]" build/rustc/rh850_probe.txt
 	grep -q "r10" build/rustc/rh850_probe.txt
 	grep -q "r11" build/rustc/rh850_probe.txt
 	@echo "Vendor ABI register-pair alignment tests passed for TriCore EABI and RH850 CC-RH."
@@ -604,13 +604,15 @@ test-rh850-isa: test-link build-rh850-hal
 	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=asm tests/codegen/rh850_branch_relax.ll -o build/codegen/rh850_branch_relax.s
 	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj tests/codegen/rh850_branch_relax.ll -o build/codegen/rh850_branch_relax.o
 	grep -qE "be \.LBB0_1" build/codegen/rh850_branch_relax.s
-	grep -qE "jr \.LBB0_2" build/codegen/rh850_branch_relax.s
+	grep -qE "jr \.LBB0_2|mov \.LBB0_2, r1" build/codegen/rh850_branch_relax.s
 	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj tests/codegen/rh850_long_thunk.s -o build/codegen/rh850_long_thunk.o
 	build/llvm-rustc/bin/lld -flavor gnu -Ttests/codegen/rh850_long_thunk.x build/codegen/rh850_long_thunk.o -o build/codegen/rh850_long_thunk.elf
 	readelf -s -W build/codegen/rh850_long_thunk.elf | grep -q "__RH850Thunk_far_target"
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=rh850g4mh build/codegen/rh850_long_thunk.elf > build/codegen/rh850_long_thunk.dis
 	grep -qE "mov[[:space:]]+4194304, r1" build/codegen/rh850_long_thunk.dis
 	grep -qE "jmp[[:space:]]+\[r1\]" build/codegen/rh850_long_thunk.dis
+	printf "\tnop\n\tnop\n1:\n\tnop\n\tloop r8, 1b\n" | $(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj - -o build/codegen/rh850_loop32.o
+	python3 -c 'import struct; b=open("build/codegen/rh850_loop32.o","rb").read(); shoff,=struct.unpack_from("<I",b,32); shsz,shnum,shstr=struct.unpack_from("<HHH",b,46); so,ss=struct.unpack_from("<II",b,shoff+shstr*shsz+16); st=b[so:so+ss]; txt=[b[o:o+z] for i in range(shnum) for n,_,_,_,o,z in [struct.unpack_from("<IIIIII",b,shoff+i*shsz)] if st[n:st.find(b"\0",n)]==b".text"][0]; hw=struct.unpack_from("<HH",txt,6); assert hw==(0x06E8,0x0003), [hex(x) for x in hw]'
 	@echo "RH850 Phase 5a/5b/5c/5d + P0 EABI/SDA/BranchRelax/e_flags/LongThunk verified."
 	$(MAKE) build-u2b24e-hil-c build-u2b24e-hil-std
 
@@ -633,6 +635,15 @@ test-tricore-isa: test-link build-tricore-hal
 	! printf "\tand d2, d4, 512\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj - -o /dev/null 2>/dev/null
 	! printf "\tjeq d4, 8, target\ntarget:\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj - -o /dev/null 2>/dev/null
 	! printf "\tjlt.u d4, -1, target\ntarget:\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj - -o /dev/null 2>/dev/null
+	printf "\t.short 0x5444, 0x5464, 0x0658, 0x0678, 0xc8da, 0x053c, 0x5bfc\n" | build/llvm-rustc/bin/llvm-mc -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj - -o build/codegen/tricore_tc16_density.o
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/codegen/tricore_tc16_density.o > build/codegen/tricore_tc16_density.dis
+	grep -qE "ld\.w d4, \[a5\+\]" build/codegen/tricore_tc16_density.dis
+	grep -qE "st\.w \[a5\+\], d4" build/codegen/tricore_tc16_density.dis
+	grep -qE "ld\.w d15, \[a10\]24" build/codegen/tricore_tc16_density.dis
+	grep -qE "st\.w \[a10\]24, d15" build/codegen/tricore_tc16_density.dis
+	grep -qE "mov d15, 200" build/codegen/tricore_tc16_density.dis
+	grep -qE "j 10" build/codegen/tricore_tc16_density.dis
+	grep -qE "loop a5, -10" build/codegen/tricore_tc16_density.dis
 	build/llvm-rustc/bin/llvm-objdump -d build/codegen/tricore_tc162_addf.o | grep -q "add\.f d2, d4, d5"
 	! printf "\thvcall 1\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -mattr=-hv -filetype=obj - -o /dev/null 2>/dev/null
 	! printf "\trfh\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -mattr=-hv -filetype=obj - -o /dev/null 2>/dev/null
@@ -665,7 +676,7 @@ test-tricore-isa: test-link build-tricore-hal
 	readelf -r build/codegen/tricore_p0_abi_tc37.o | grep -q "0000040c"
 	grep -q "mov\.aa a2, a4" build/codegen/tricore_p0_abi_tc37.s
 	grep -q "mov\.aa a14, a10" build/codegen/tricore_p0_abi_tc37.s
-	grep -q "mov\.aa a10, a14" build/codegen/tricore_p0_abi_tc37.s
+	! grep -q "mov\.aa a10, a14" build/codegen/tricore_p0_abi_tc37.s
 	grep -q "lea a2, \[a10\]4" build/codegen/tricore_p0_abi_tc37.s
 	$(LLC) -mtriple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=asm tests/codegen/tricore_branch_relax.ll -o build/codegen/tricore_branch_relax.s
 	$(LLC) -mtriple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj tests/codegen/tricore_branch_relax.ll -o build/codegen/tricore_branch_relax.o

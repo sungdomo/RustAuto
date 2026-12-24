@@ -58,7 +58,7 @@ Hardware: **Infineon AURIX TriBoard TC4X9 (`TC4D9XP`, `CPU_ID = 0x00c0c031`)** v
 | 7 | Dual-Core SMP HIL | `scripts/hil-tc4d9-smp.py` | **12/12 PASS** | `CPU0+CPU1`: `swap.w` lock `4000`, `errno` `101`/`202`, heap `64`/`64`, EH `210`/`2100`, `atomic64` `0x2_0000_07b0` |
 | 8 | Rust `std` & `panic=unwind` | `scripts/hil-tc4d9-std.py` | **10/10 PASS** | Collections `1489`, 64B `alloc`, `Mutex`/`RwLock`/`OnceLock`/`TLS` `176`, `println!`, LIFO `Drop` `0x321`, `resume_unwind` `99`, 40× CSA `20`, `f64` `63` (TC1.8 `PCXI.UL` bit-20 fix) |
 | 9 | Dual-Core `std` SMP HIL | `scripts/hil-tc4d9-std-smp.py` | **12/12 PASS** | `CPU0+CPU1`: `Mutex` `4000`, `RwLock` `2000`, `OnceLock` `0x777`, `TLS` `101`/`202`, heap `64`/`64`, `catch_unwind` `210`/`2100` (`DIV`/`DIV.U` `1H` fix) |
-| 10 | Vendor Baseline Benchmarks | `scripts/bench-vendor.py` | **PASS** | vs **AURIX GCC 11.3.1 `-O2`** (`650,473 cyc`): Clang `-O2` **`495,947 cyc` (-23.8%)**, `rustc -O2` **`504,703 cyc` (-22.4%)**; 4/4 bit-exact checksums ([BENCHMARKS.md](BENCHMARKS.md)) |
+| 10 | Vendor Baseline Benchmarks | `scripts/bench-vendor.py` | **PASS** | vs **AURIX GCC 11.3.1 `-O2`** (`656,067 cyc`): Clang `-O2` **`367,131 cyc` (-44.0%, 1.79×)**, Clang `-Oz` **`587,049 cyc` (-10.5%)**, `rustc -O2` **`505,663 cyc` (-22.9%)**; 4/4 bit-exact checksums ([BENCHMARKS.md](BENCHMARKS.md)) |
 | 11 | 3-Way Vendor ABI Interop | `scripts/test-vendor-abi.py` | **10/10 PASS** | **AURIX GCC 11.3.1** + RustAuto Clang + `rustc` linked via `tricore-elf-ld --mcpu=tc18` (`magic=0xab104d90`, `pass_mask=0x3ff`, [ABI_INTEROP.md](ABI_INTEROP.md)) |
 
 ---
@@ -69,8 +69,8 @@ Hardware: **Infineon AURIX TriBoard TC4X9 (`TC4D9XP`, `CPU_ID = 0x00c0c031`)** v
 | :--- | :--- | :--- |
 | TableGen & Host Workspace | `make verify-tblgen`, `cargo test` | **PASS** (`TriCore.td`/`RH850.td`, 24/24 workspace tests; `rustauto-qemu-runner` 15/15) |
 | Upstream Patch Hygiene | `make check-patches` | **PASS** (`llvm-22-rustauto.patch`, `rust-1.100-rustauto.patch`) |
-| `llvm-lit` Regression Suite | `make test-lit` | **20/20 PASS** (incl. `MC/TriCore/imm-alu-brc.s` RC/BRC immediate parsing) |
-| TriCore ISA & AsmParser Parity | `make test-tricore-isa` | **PASS** (TC1.6.2/TC1.8 encodings, `addsc.a`, RC `sh`/`sha`/`and`/`or`/`xor`, BRC `jeq`..`jge.u` bit-exact + out-of-range rejection) |
+| `llvm-lit` Regression Suite | `make test-lit` | **22/22 PASS** (incl. `MC/TriCore/imm-alu-brc.s`, `CodeGen/TriCore/loop-opt-density.ll`, `CodeGen/RH850/loop-density.ll`) |
+| TriCore ISA & AsmParser Parity | `make test-tricore-isa` | **PASS** (TC1.6.2/TC1.8 encodings, `addsc.a`, RC `sh`/`sha`/`and`/`or`/`xor`, BRC `jeq`..`jge.u`, `LOOP16`/`J16`/post-inc/SP-rel/`mov d15` + out-of-range rejection) |
 | C11/C++17 Differential Torture | `make test-c-diff` | **84/84 PASS** (28 tests × `-O0`/`-O2`/`-Oz` on QEMU `tc37x` + `tc49x`/`fxu` ELF+DWARF) |
 | Deterministic C11 Fuzzer | `make test-c-fuzz` | **100/100 PASS** (UB-free C11 × `-O2`/`-Oz` bit-exact on QEMU `tc37x` + RH850 ELF) |
 | Full / Thin / Cross-Lang LTO | `make test-lto` | **PASS** (C11, C++17, Rust+C `-C linker-plugin-lto`) |

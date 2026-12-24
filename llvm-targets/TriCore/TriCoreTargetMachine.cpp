@@ -38,6 +38,7 @@ public:
   }
 
   void addPreEmitPass() override {
+    addPass(createTriCoreLoopOptPass());
     addPass(createTriCoreCompressInstPass());
     addPass(&BranchRelaxationPassID);
   }
@@ -77,4 +78,5 @@ LLVMInitializeTriCoreTarget() {
   initializeTriCoreAsmPrinterPass(PR);
   initializeTriCoreDAGToDAGISelLegacyPass(PR);
   initializeTriCoreCompressInstPassPass(PR);
+  initializeTriCoreLoopOptPassPass(PR);
 }

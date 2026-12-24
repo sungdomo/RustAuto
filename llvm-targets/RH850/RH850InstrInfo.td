@@ -97,6 +97,10 @@ def brtarget22 : Operand<OtherVT> {
   let EncoderMethod = "getBranch22TargetOpValue";
   let DecoderMethod = "decodeBrTarget22";
 }
+def loop16 : Operand<OtherVT> {
+  let EncoderMethod = "getLoop16TargetOpValue";
+  let DecoderMethod = "decodeLoop16";
+}
 def calltarget22 : Operand<i32> {
   let EncoderMethod = "getBranch22TargetOpValue";
   let DecoderMethod = "decodeBrTarget22";
@@ -639,6 +643,20 @@ def BGT32  : InstRH_Bcond32<0xF, "bgt">;
 def BR32   : InstRH_Bcond32<0x5, "br"> {
   let isBarrier = 1;
   let Uses = [];
+}
+
+def LOOP32 : InstRH32<(outs GPR:$wb), (ins GPR:$reg1, loop16:$disp),
+                      "loop $reg1, $disp", []> {
+  bits<5>  reg1;
+  bits<16> disp;
+  let Constraints = "$reg1 = $wb";
+  let Defs = [PSW];
+  let Inst{31-17} = disp{15-1};
+  let Inst{16}    = 1;
+  let Inst{15-5}  = 0b00000110111;
+  let Inst{4-0}   = reg1;
+  let isBranch = 1;
+  let isTerminator = 1;
 }
 
 //===----------------------------------------------------------------------===//

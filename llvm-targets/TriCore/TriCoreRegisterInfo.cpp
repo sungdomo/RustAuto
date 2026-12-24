@@ -82,13 +82,43 @@ bool TriCoreRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   }
 
   const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
+  if (isInt<16>(Offset)) {
+    unsigned BolOpc = 0;
+    switch (MI.getOpcode()) {
+    case TriCore::LEA32:
+      BolOpc = TriCore::LEA32_bol;
+      break;
+    case TriCore::LD32_w:
+      BolOpc = TriCore::LD32_w_bol;
+      break;
+    case TriCore::ST32_w:
+      BolOpc = TriCore::ST32_w_bol;
+      break;
+    case TriCore::LD32_a:
+      BolOpc = TriCore::LD32_a_bol;
+      break;
+    case TriCore::ST32_a:
+      BolOpc = TriCore::ST32_a_bol;
+      break;
+    default:
+      break;
+    }
+    if (BolOpc) {
+      MI.setDesc(TII.get(BolOpc));
+      MI.getOperand(FIOperandNum).ChangeToRegister(getFrameRegister(MF), false);
+      MI.getOperand(FIOperandNum + 1).ChangeToImmediate(Offset);
+      return false;
+    }
+  }
+
   MachineBasicBlock &MBB = *MI.getParent();
   DebugLoc DL = MI.getDebugLoc();
   Register Base = getFrameRegister(MF);
   int64_t Rem = Offset;
   while (!isInt<10>(Rem)) {
-    int64_t Step = (Rem > 0) ? 508 : -512;
-    BuildMI(MBB, II, DL, TII.get(TriCore::LEA32), TriCore::A3)
+    int64_t Step = (Rem > 0) ? 32764 : -32768;
+    unsigned Opc = isInt<10>(Step) ? TriCore::LEA32 : TriCore::LEA32_bol;
+    BuildMI(MBB, II, DL, TII.get(Opc), TriCore::A3)
         .addReg(Base)
         .addImm(Step);
     Base = TriCore::A3;

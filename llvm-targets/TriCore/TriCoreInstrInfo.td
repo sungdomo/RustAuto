@@ -75,8 +75,20 @@ def uimm4  : Operand<i32>;
 def uimm5  : Operand<i32>;
 def uimm8  : Operand<i32>;
 def uimm9  : Operand<i32>;
+def uimm10_4 : Operand<i32> {
+  let EncoderMethod = "getScaled4OpValue";
+  let DecoderMethod = "decodeUimm10_4";
+}
 def uimm16 : Operand<i32>;
 
+def brtarget8 : Operand<OtherVT> {
+  let EncoderMethod = "getBranch8TargetOpValue";
+  let DecoderMethod = "decodeBrTarget8";
+}
+def loop4 : Operand<OtherVT> {
+  let EncoderMethod = "getLoop4TargetOpValue";
+  let DecoderMethod = "decodeLoop4";
+}
 def brtarget15 : Operand<OtherVT> {
   let EncoderMethod = "getBranch15TargetOpValue";
   let DecoderMethod = "decodeBrTarget15";
@@ -390,6 +402,90 @@ def ST16_h : InstTC16<(outs), (ins AddrRegs:$rs1, DataRegs:$rs2),
   let Inst{11-8}  = rs2;
   let Inst{15-12} = rs1;
   let mayStore = 1;
+}
+
+class InstTC16_LD_PostInc<bits<8> op, string mnemonic,
+                          RegisterClass RC = DataRegs>
+    : InstTC16<(outs RC:$rd, AddrRegs:$wb), (ins AddrRegs:$rs1),
+               !strconcat(mnemonic, " $rd, [$rs1+]"), []> {
+  bits<4> rd;
+  bits<4> rs1;
+  let Constraints = "$rs1 = $wb";
+  let Inst{7-0}   = op;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = rs1;
+  let mayLoad = 1;
+  let hasSideEffects = 0;
+}
+
+class InstTC16_ST_PostInc<bits<8> op, string mnemonic,
+                          RegisterClass RC = DataRegs>
+    : InstTC16<(outs AddrRegs:$wb), (ins AddrRegs:$rs1, RC:$rs2),
+               !strconcat(mnemonic, " [$rs1+], $rs2"), []> {
+  bits<4> rs1;
+  bits<4> rs2;
+  let Constraints = "$rs1 = $wb";
+  let Inst{7-0}   = op;
+  let Inst{11-8}  = rs2;
+  let Inst{15-12} = rs1;
+  let mayStore = 1;
+  let hasSideEffects = 0;
+}
+
+def LD16_w_postinc  : InstTC16_LD_PostInc<0x44, "ld.w">;
+def LD16_bu_postinc : InstTC16_LD_PostInc<0x04, "ld.bu">;
+def LD16_h_postinc  : InstTC16_LD_PostInc<0x84, "ld.h">;
+def LD16_a_postinc  : InstTC16_LD_PostInc<0xC4, "ld.a", AddrRegs>;
+
+def ST16_w_postinc  : InstTC16_ST_PostInc<0x64, "st.w">;
+def ST16_b_postinc  : InstTC16_ST_PostInc<0x24, "st.b">;
+def ST16_h_postinc  : InstTC16_ST_PostInc<0xA4, "st.h">;
+def ST16_a_postinc  : InstTC16_ST_PostInc<0xE4, "st.a", AddrRegs>;
+
+let Uses = [A10], Defs = [D15], mayLoad = 1, hasSideEffects = 0 in
+def LD16_w_sp : InstTC16<(outs), (ins uimm10_4:$off),
+                         "ld.w d15, [a10]$off", []> {
+  bits<8> off;
+  let Inst{7-0}  = 0x58;
+  let Inst{15-8} = off;
+}
+
+let Uses = [A10, D15], mayStore = 1, hasSideEffects = 0 in
+def ST16_w_sp : InstTC16<(outs), (ins uimm10_4:$off),
+                         "st.w [a10]$off, d15", []> {
+  bits<8> off;
+  let Inst{7-0}  = 0x78;
+  let Inst{15-8} = off;
+}
+
+let Defs = [D15], isAsCheapAsAMove = 1, isReMaterializable = 1,
+    hasSideEffects = 0 in
+def MOV16_d15_u8 : InstTC16<(outs), (ins uimm8:$imm8),
+                            "mov d15, $imm8", []> {
+  bits<8> imm8;
+  let Inst{7-0}  = 0xDA;
+  let Inst{15-8} = imm8;
+}
+
+def J16 : InstTC16<(outs), (ins brtarget8:$disp), "j $disp", []> {
+  bits<8> disp;
+  let Inst{7-0}  = 0x3C;
+  let Inst{15-8} = disp;
+  let isBranch = 1;
+  let isTerminator = 1;
+  let isBarrier = 1;
+  let hasSideEffects = 0;
+}
+
+def LOOP16 : InstTC16<(outs), (ins AddrRegs:$ra, loop4:$disp),
+                      "loop $ra, $disp", []> {
+  bits<4> ra;
+  bits<4> disp;
+  let Inst{7-0}   = 0xFC;
+  let Inst{11-8}  = disp;
+  let Inst{15-12} = ra;
+  let isBranch = 1;
+  let isTerminator = 1;
 }
 
 def ADD_A16_rr : InstTC16<(outs AddrRegs:$rd), (ins AddrRegs:$rs1, AddrRegs:$rs2),
@@ -1039,6 +1135,43 @@ def ST32_b : InstTC_ST<0x89, 0x20, "st.b">;
 def ST32_h : InstTC_ST<0x89, 0x22, "st.h">;
 def ST32_a : InstTC_ST<0x89, 0x26, "st.a", AddrRegs>;
 def ST32_d : InstTC_ST<0x89, 0x25, "st.d", ExtRegs>;
+
+class InstTC_LD_BOL<bits<8> op, string mnemonic, RegisterClass RC = DataRegs>
+    : InstTC32<(outs RC:$rd), (ins AddrRegs:$rs1, simm16:$off),
+               !strconcat(mnemonic, " $rd, [$rs1]$off"), []> {
+  bits<4>  rd;
+  bits<4>  rs1;
+  bits<16> off;
+  let Inst{7-0}   = op;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = rs1;
+  let Inst{21-16} = off{5-0};
+  let Inst{27-22} = off{15-10};
+  let Inst{31-28} = off{9-6};
+  let mayLoad = 1;
+  let hasSideEffects = 0;
+}
+
+class InstTC_ST_BOL<bits<8> op, string mnemonic, RegisterClass RC = DataRegs>
+    : InstTC32<(outs), (ins AddrRegs:$rs1, simm16:$off, RC:$rs2),
+               !strconcat(mnemonic, " [$rs1]$off, $rs2"), []> {
+  bits<4>  rs1;
+  bits<16> off;
+  bits<4>  rs2;
+  let Inst{7-0}   = op;
+  let Inst{11-8}  = rs2;
+  let Inst{15-12} = rs1;
+  let Inst{21-16} = off{5-0};
+  let Inst{27-22} = off{15-10};
+  let Inst{31-28} = off{9-6};
+  let mayStore = 1;
+  let hasSideEffects = 0;
+}
+
+def LD32_w_bol : InstTC_LD_BOL<0x19, "ld.w">;
+def LD32_a_bol : InstTC_LD_BOL<0x99, "ld.a", AddrRegs>;
+def ST32_w_bol : InstTC_ST_BOL<0x59, "st.w">;
+def ST32_a_bol : InstTC_ST_BOL<0xB5, "st.a", AddrRegs>;
 
 let mayLoad = 1, mayStore = 1 in {
 def LDMST32 : InstTC32<(outs), (ins AddrRegs:$rs1, simm10:$off, ExtRegs:$ed),

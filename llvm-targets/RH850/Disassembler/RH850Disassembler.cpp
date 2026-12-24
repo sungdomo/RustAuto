@@ -136,6 +136,12 @@ static DecodeStatus decodeBrTarget17(MCInst &MI, uint64_t Imm, uint64_t Address,
   return MCDisassembler::Success;
 }
 
+static DecodeStatus decodeLoop16(MCInst &MI, uint64_t Imm, uint64_t Address,
+                                 const MCDisassembler *Decoder) {
+  MI.addOperand(MCOperand::createImm(-static_cast<int64_t>(Imm << 1)));
+  return MCDisassembler::Success;
+}
+
 static DecodeStatus decodeBrTarget22(MCInst &MI, uint64_t Imm, uint64_t Address,
                                      const MCDisassembler *Decoder) {
   MI.addOperand(MCOperand::createImm(SignExtend64<22>(Imm)));

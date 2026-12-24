@@ -26,7 +26,9 @@ TriCoreInstrInfo::TriCoreInstrInfo(const TriCoreSubtarget &ST)
                           TriCore::ADJCALLSTACKUP),
       RI(ST) {}
 
-static bool isUncondBranchOpcode(unsigned Opc) { return Opc == TriCore::J32; }
+static bool isUncondBranchOpcode(unsigned Opc) {
+  return Opc == TriCore::J32 || Opc == TriCore::J16;
+}
 
 static bool isCondBranchOpcode(unsigned Opc) {
   switch (Opc) {
@@ -253,7 +255,7 @@ unsigned TriCoreInstrInfo::removeBranch(MachineBasicBlock &MBB,
     unsigned Opc = I->getOpcode();
     if (!isUncondBranchOpcode(Opc) && !isCondBranchOpcode(Opc))
       break;
-    Bytes += 4;
+    Bytes += getInstSizeInBytes(*I);
     I = MBB.erase(I);
     ++Removed;
   }
@@ -330,9 +332,11 @@ unsigned TriCoreInstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
 MachineBasicBlock *
 TriCoreInstrInfo::getBranchDestBlock(const MachineInstr &MI) const {
   switch (MI.getOpcode()) {
+  case TriCore::J16:
   case TriCore::J32:
   case TriCore::LOOPU32:
     return MI.getOperand(0).getMBB();
+  case TriCore::LOOP16:
   case TriCore::LOOP32:
     return MI.getOperand(1).getMBB();
   case TriCore::JEQ32_rr:
@@ -368,12 +372,16 @@ bool TriCoreInstrInfo::isBranchOffsetInRange(unsigned BranchOpc,
   case TriCore::JGE32_ri:
   case TriCore::JLTU32_ri:
   case TriCore::JGEU32_ri:
+  case TriCore::LOOP16:
   case TriCore::LOOP32:
   case TriCore::LOOPU32:
     // 15-bit signed halfword displacement: [-32768, +32766], keep margin.
+    // LOOP16 relaxes to LOOP32 in TriCoreAsmBackend when out of [-32, -2].
     return BrOffset >= -32760 && BrOffset <= 32760;
+  case TriCore::J16:
   case TriCore::J32:
     // 24-bit signed halfword displacement: [-16777216, +16777214], keep margin.
+    // J16 relaxes to J32 in TriCoreAsmBackend when out of [-256, +254].
     return BrOffset >= -16777200 && BrOffset <= 16777200;
   default:
     llvm_unreachable("Unexpected branch opcode in isBranchOffsetInRange");

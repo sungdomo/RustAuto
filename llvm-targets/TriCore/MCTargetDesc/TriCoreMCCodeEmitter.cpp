@@ -33,6 +33,18 @@ class TriCoreMCCodeEmitter : public MCCodeEmitter {
                              SmallVectorImpl<MCFixup> &Fixups,
                              const MCSubtargetInfo &STI) const;
 
+  unsigned getScaled4OpValue(const MCInst &MI, unsigned OpNo,
+                             SmallVectorImpl<MCFixup> &Fixups,
+                             const MCSubtargetInfo &STI) const;
+
+  unsigned getBranch8TargetOpValue(const MCInst &MI, unsigned OpNo,
+                                   SmallVectorImpl<MCFixup> &Fixups,
+                                   const MCSubtargetInfo &STI) const;
+
+  unsigned getLoop4TargetOpValue(const MCInst &MI, unsigned OpNo,
+                                 SmallVectorImpl<MCFixup> &Fixups,
+                                 const MCSubtargetInfo &STI) const;
+
   unsigned getBranch15TargetOpValue(const MCInst &MI, unsigned OpNo,
                                     SmallVectorImpl<MCFixup> &Fixups,
                                     const MCSubtargetInfo &STI) const;
@@ -109,6 +121,42 @@ unsigned TriCoreMCCodeEmitter::getMachineOpValue(
     return 0;
   }
   llvm_unreachable("Unhandled MCOperand in TriCoreMCCodeEmitter");
+}
+
+unsigned TriCoreMCCodeEmitter::getScaled4OpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  const MCOperand &MO = MI.getOperand(OpNo);
+  assert(MO.isImm() && "Expected imm for TriCore scaled-4 operand");
+  int64_t Imm = MO.getImm();
+  assert((Imm & 3) == 0 && Imm >= 0 && Imm <= 1020);
+  return static_cast<unsigned>(Imm >> 2);
+}
+
+unsigned TriCoreMCCodeEmitter::getBranch8TargetOpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  const MCOperand &MO = MI.getOperand(OpNo);
+  if (MO.isImm())
+    return static_cast<unsigned>(MO.getImm() >> 1);
+  assert(MO.isExpr() && "Expected expr for TriCore branch8 target");
+  Fixups.push_back(MCFixup::create(
+      0, MO.getExpr(), static_cast<MCFixupKind>(TriCore::fixup_tricore_pcrel8),
+      /*PCRel=*/true));
+  return 0;
+}
+
+unsigned TriCoreMCCodeEmitter::getLoop4TargetOpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  const MCOperand &MO = MI.getOperand(OpNo);
+  if (MO.isImm())
+    return static_cast<unsigned>(((MO.getImm() + 32) >> 1) & 0x0F);
+  assert(MO.isExpr() && "Expected expr for TriCore loop4 target");
+  Fixups.push_back(MCFixup::create(
+      0, MO.getExpr(), static_cast<MCFixupKind>(TriCore::fixup_tricore_loop4),
+      /*PCRel=*/true));
+  return 0;
 }
 
 unsigned TriCoreMCCodeEmitter::getBranch15TargetOpValue(

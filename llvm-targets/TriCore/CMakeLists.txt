@@ -20,6 +20,7 @@ add_llvm_target(TriCoreCodeGen
   TriCoreISelDAGToDAG.cpp
   TriCoreISelLowering.cpp
   TriCoreInstrInfo.cpp
+  TriCoreLoopOptPass.cpp
   TriCoreMCInstLower.cpp
   TriCoreRegisterInfo.cpp
   TriCoreSubtarget.cpp

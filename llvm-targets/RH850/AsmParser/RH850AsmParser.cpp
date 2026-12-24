@@ -1463,6 +1463,12 @@ bool RH850AsmParser::matchAndEmitInstruction(
                        .Default(0);
     Inst.setOpcode(Opc);
     Inst.addOperand(MCOperand::createExpr(op(1).getExpr()));
+  } else if (Mnemonic == "loop" && Operands.size() == 3 && op(1).isReg() &&
+             op(2).isImm()) {
+    Inst.setOpcode(RH850::LOOP32);
+    Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+    Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+    Inst.addOperand(MCOperand::createExpr(op(2).getExpr()));
   } else if (Mnemonic == "jarl" && Operands.size() == 3 && op(1).isImm() &&
              op(2).isReg() && op(2).getReg().id() == RH850::R31) {
     Inst.setOpcode(RH850::JARL32_call);

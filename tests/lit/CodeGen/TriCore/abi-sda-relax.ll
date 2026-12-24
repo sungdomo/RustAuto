@@ -14,7 +14,8 @@
 ; ASM: st.w [a10], d0
 ; ASM-LABEL: test_alloca:
 ; ASM: mov.aa a14, a10
-; ASM: mov.aa a10, a14
+; ASM-NOT: mov.aa a10, a14
+; ASM: ret
 
 ; HDR: Flags: 0x80000
 
