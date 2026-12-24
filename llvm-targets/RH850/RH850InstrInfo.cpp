@@ -26,7 +26,9 @@ RH850InstrInfo::RH850InstrInfo(const RH850Subtarget &ST)
                         RH850::ADJCALLSTACKUP),
       RI(ST) {}
 
-static bool isUncondBranchOpcode(unsigned Opc) { return Opc == RH850::JR32; }
+static bool isUncondBranchOpcode(unsigned Opc) {
+  return Opc == RH850::BR16 || Opc == RH850::BR32 || Opc == RH850::JR32;
+}
 
 static bool isCondBranchOpcode(unsigned Opc) {
   switch (Opc) {
@@ -56,6 +58,7 @@ static unsigned getBranchByteSize(unsigned Opc) {
   case RH850::BGE16:
   case RH850::BLTU16:
   case RH850::BGEU16:
+  case RH850::BR16:
     return 2;
   default:
     return 4;
@@ -215,18 +218,18 @@ unsigned RH850InstrInfo::insertBranch(MachineBasicBlock &MBB,
   int Bytes = 0;
 
   if (Cond.empty()) {
-    BuildMI(&MBB, DL, get(RH850::JR32)).addMBB(TBB);
+    BuildMI(&MBB, DL, get(RH850::BR16)).addMBB(TBB);
     Count = 1;
-    Bytes = 4;
+    Bytes = 2;
   } else {
     unsigned Opc = static_cast<unsigned>(Cond[0].getImm());
     BuildMI(&MBB, DL, get(Opc)).addMBB(TBB);
     Count = 1;
     Bytes = static_cast<int>(getBranchByteSize(Opc));
     if (FBB) {
-      BuildMI(&MBB, DL, get(RH850::JR32)).addMBB(FBB);
+      BuildMI(&MBB, DL, get(RH850::BR16)).addMBB(FBB);
       Count = 2;
-      Bytes += 4;
+      Bytes += 2;
     }
   }
   if (BytesAdded)
@@ -342,6 +345,8 @@ RH850InstrInfo::getBranchDestBlock(const MachineInstr &MI) const {
   case RH850::BGE32:
   case RH850::BLTU32:
   case RH850::BGEU32:
+  case RH850::BR16:
+  case RH850::BR32:
   case RH850::JR32:
     return MI.getOperand(0).getMBB();
   default:
@@ -364,7 +369,9 @@ bool RH850InstrInfo::isBranchOffsetInRange(unsigned BranchOpc,
   case RH850::BGE32:
   case RH850::BLTU32:
   case RH850::BGEU32:
-    // RH850AsmBackend relaxes 9-bit Bcond16 to 17-bit Bcond32 (+/-64 KiB).
+  case RH850::BR16:
+  case RH850::BR32:
+    // RH850AsmBackend relaxes 9-bit Bcond16/BR16 to 17-bit Bcond32/BR32 (+/-64 KiB).
     return BrOffset >= -65520 && BrOffset <= 65520;
   case RH850::JR32:
     // 22-bit signed byte displacement (+/-2 MiB) with safety margin.

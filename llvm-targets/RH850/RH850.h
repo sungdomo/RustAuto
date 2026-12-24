@@ -36,9 +36,11 @@ enum NodeType : unsigned {
 
 FunctionPass *createRH850ISelDag(RH850TargetMachine &TM,
                                  CodeGenOptLevel OptLevel);
+FunctionPass *createRH850CompressInstPass();
 
 void initializeRH850AsmPrinterPass(PassRegistry &);
 void initializeRH850DAGToDAGISelLegacyPass(PassRegistry &);
+void initializeRH850CompressInstPassPass(PassRegistry &);
 
 } // end namespace llvm
 

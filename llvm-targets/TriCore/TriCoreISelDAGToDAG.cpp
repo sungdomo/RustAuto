@@ -10,6 +10,7 @@
 #include "TriCoreTargetMachine.h"
 #include "llvm/CodeGen/SelectionDAGISel.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MathExtras.h"
 
 using namespace llvm;
 
@@ -29,6 +30,46 @@ public:
   bool runOnMachineFunction(MachineFunction &MF) override {
     Subtarget = &MF.getSubtarget<TriCoreSubtarget>();
     return SelectionDAGISel::runOnMachineFunction(MF);
+  }
+
+  bool SelectFIBase(SDValue Addr, SDValue &Base) {
+    if (auto *FIN = dyn_cast<FrameIndexSDNode>(Addr)) {
+      Base = CurDAG->getTargetFrameIndex(FIN->getIndex(), MVT::i32);
+      return true;
+    }
+    return false;
+  }
+
+  bool SelectFIAddr(SDValue Addr, SDValue &Base, SDValue &Offset) {
+    SDLoc dl(Addr);
+    if (auto *FIN = dyn_cast<FrameIndexSDNode>(Addr)) {
+      Base = CurDAG->getTargetFrameIndex(FIN->getIndex(), MVT::i32);
+      Offset = CurDAG->getTargetConstant(0, dl, MVT::i32);
+      return true;
+    }
+    if (Addr.getOpcode() == ISD::ADD) {
+      if (auto *FIN = dyn_cast<FrameIndexSDNode>(Addr.getOperand(0))) {
+        if (auto *CN = dyn_cast<ConstantSDNode>(Addr.getOperand(1))) {
+          int64_t Imm = CN->getSExtValue();
+          if (isInt<10>(Imm)) {
+            Base = CurDAG->getTargetFrameIndex(FIN->getIndex(), MVT::i32);
+            Offset = CurDAG->getTargetConstant(Imm, dl, MVT::i32);
+            return true;
+          }
+        }
+      }
+      if (auto *FIN = dyn_cast<FrameIndexSDNode>(Addr.getOperand(1))) {
+        if (auto *CN = dyn_cast<ConstantSDNode>(Addr.getOperand(0))) {
+          int64_t Imm = CN->getSExtValue();
+          if (isInt<10>(Imm)) {
+            Base = CurDAG->getTargetFrameIndex(FIN->getIndex(), MVT::i32);
+            Offset = CurDAG->getTargetConstant(Imm, dl, MVT::i32);
+            return true;
+          }
+        }
+      }
+    }
+    return false;
   }
 
   void Select(SDNode *N) override {
@@ -334,6 +375,84 @@ public:
       CurDAG->RemoveDeadNode(N);
       return;
     }
+    case ISD::LOAD: {
+      auto *LD = cast<LoadSDNode>(N);
+      EVT VT = N->getValueType(0);
+      if (LD->isUnindexed() && (VT == MVT::i32 || VT == MVT::f32 || VT == MVT::f64)) {
+        SDValue Base, Off;
+        if (SelectFIAddr(LD->getBasePtr(), Base, Off)) {
+          unsigned Opc = 0;
+          if (VT == MVT::f64) {
+            Opc = TriCore::LD32_d;
+          } else {
+            EVT MemVT = LD->getMemoryVT();
+            ISD::LoadExtType Ext = LD->getExtensionType();
+            if (MemVT == MVT::i32 || VT == MVT::f32)
+              Opc = TriCore::LD32_w;
+            else if (MemVT == MVT::i8)
+              Opc = (Ext == ISD::SEXTLOAD) ? TriCore::LD32_b : TriCore::LD32_bu;
+            else if (MemVT == MVT::i16)
+              Opc = (Ext == ISD::SEXTLOAD) ? TriCore::LD32_h : TriCore::LD32_hu;
+          }
+          if (Opc) {
+            MachineSDNode *Res = CurDAG->getMachineNode(
+                Opc, dl, VT, MVT::Other, {Base, Off, LD->getChain()});
+            CurDAG->setNodeMemRefs(Res, {LD->getMemOperand()});
+            ReplaceNode(N, Res);
+            return;
+          }
+        }
+      }
+      break;
+    }
+    case ISD::STORE: {
+      auto *ST = cast<StoreSDNode>(N);
+      EVT MemVT = ST->getMemoryVT();
+      if (ST->isUnindexed() &&
+          (MemVT == MVT::i8 || MemVT == MVT::i16 || MemVT == MVT::i32 ||
+           MemVT == MVT::f32 || MemVT == MVT::f64)) {
+        SDValue Base, Off;
+        if (SelectFIAddr(ST->getBasePtr(), Base, Off)) {
+          unsigned Opc = TriCore::ST32_w;
+          if (MemVT == MVT::f64)
+            Opc = TriCore::ST32_d;
+          else if (MemVT == MVT::i8)
+            Opc = TriCore::ST32_b;
+          else if (MemVT == MVT::i16)
+            Opc = TriCore::ST32_h;
+          MachineSDNode *Res = CurDAG->getMachineNode(
+              Opc, dl, MVT::Other, {Base, Off, ST->getValue(), ST->getChain()});
+          CurDAG->setNodeMemRefs(Res, {ST->getMemOperand()});
+          ReplaceNode(N, Res);
+          return;
+        }
+      }
+      break;
+    }
+    case ISD::AND: {
+      if (N->getValueType(0) == MVT::i32) {
+        auto *MaskCN = dyn_cast<ConstantSDNode>(N->getOperand(1));
+        SDValue SRL = N->getOperand(0);
+        if (MaskCN && SRL.getOpcode() == ISD::SRL) {
+          if (auto *PosCN = dyn_cast<ConstantSDNode>(SRL.getOperand(1))) {
+            uint64_t Mask = MaskCN->getZExtValue();
+            uint64_t Pos = PosCN->getZExtValue();
+            if (Mask != 0 && isMask_64(Mask) && Pos <= 31) {
+              uint64_t Width = llvm::popcount(Mask);
+              if (Width >= 1 && Width <= 31 && Pos + Width <= 32) {
+                ReplaceNode(
+                    N, CurDAG->getMachineNode(
+                           TriCore::EXTRU32_ri, dl, MVT::i32, SRL.getOperand(0),
+                           CurDAG->getTargetConstant(Pos, dl, MVT::i32),
+                           CurDAG->getTargetConstant(Width, dl, MVT::i32)));
+                return;
+              }
+            }
+          }
+        }
+      }
+      break;
+    }
     case TriCoreISD::BR_CC: {
       SDValue Chain = N->getOperand(0);
       auto CC = static_cast<ISD::CondCode>(
@@ -341,6 +460,60 @@ public:
       SDValue LHS = N->getOperand(2);
       SDValue RHS = N->getOperand(3);
       SDValue Dest = N->getOperand(4);
+      if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+        int64_t SImm = CN->getSExtValue();
+        uint64_t UImm = CN->getZExtValue();
+        unsigned ImmOpc = 0;
+        uint64_t ImmVal = 0;
+        switch (CC) {
+        case ISD::SETEQ:
+          if (isInt<4>(SImm)) {
+            ImmOpc = TriCore::JEQ32_ri;
+            ImmVal = static_cast<uint64_t>(SImm);
+          }
+          break;
+        case ISD::SETNE:
+          if (isInt<4>(SImm)) {
+            ImmOpc = TriCore::JNE32_ri;
+            ImmVal = static_cast<uint64_t>(SImm);
+          }
+          break;
+        case ISD::SETLT:
+          if (isInt<4>(SImm)) {
+            ImmOpc = TriCore::JLT32_ri;
+            ImmVal = static_cast<uint64_t>(SImm);
+          }
+          break;
+        case ISD::SETGE:
+          if (isInt<4>(SImm)) {
+            ImmOpc = TriCore::JGE32_ri;
+            ImmVal = static_cast<uint64_t>(SImm);
+          }
+          break;
+        case ISD::SETULT:
+          if (isUInt<4>(UImm)) {
+            ImmOpc = TriCore::JLTU32_ri;
+            ImmVal = UImm;
+          }
+          break;
+        case ISD::SETUGE:
+          if (isUInt<4>(UImm)) {
+            ImmOpc = TriCore::JGEU32_ri;
+            ImmVal = UImm;
+          }
+          break;
+        default:
+          break;
+        }
+        if (ImmOpc) {
+          ReplaceNode(
+              N, CurDAG->getMachineNode(
+                     ImmOpc, dl, MVT::Other,
+                     {LHS, CurDAG->getTargetConstant(ImmVal, dl, MVT::i32),
+                      Dest, Chain}));
+          return;
+        }
+      }
       unsigned Opc = 0;
       switch (CC) {
       case ISD::SETEQ:

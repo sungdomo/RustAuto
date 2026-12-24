@@ -77,7 +77,8 @@ Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream
 | **Dual-Core SMP HIL** (`hil-tc4d9-smp.py`) | **12/12 PASS** | Live `CPU0+CPU1`: `swap.w` lock `4000`, `errno` `101`/`202`, heap `64`/`64`, EH `210`/`2100`, `atomic64` `0x2_0000_07b0` |
 | **Rust `std` & `panic=unwind`** (`hil-tc4d9-std.py`) | **10/10 PASS** | Collections `1489`, 64B `alloc`, `Mutex`/`RwLock`/`OnceLock`/`TLS` `176`, `println!`, LIFO `Drop` `0x321`, `resume_unwind` `99`, 40× CSA `20`, `f64` DFPU `63` |
 | **Dual-Core `std` SMP HIL** (`hil-tc4d9-std-smp.py`) | **12/12 PASS** | Live `CPU0+CPU1`: `Mutex` `4000`, `RwLock` `2000`, `OnceLock` `0x777`, `TLS` `101`/`202`, heap `64`/`64`, `catch_unwind` `210`/`2100` (`DIV`/`DIV.U` `1H` fix) |
-| **Vendor Baseline** (`bench-vendor.py`) | **PASS** | Live TC4D9XP vs **AURIX GCC 11.3.1 `-O2`**: Clang `-O2` **`-3.7%`**, `rustc -O2` **`-2.4%`** (CoreMark **1.96×** faster); G4MH size vs **CC-RH V2.08.00** recorded in [BENCHMARKS.md](qualification/BENCHMARKS.md) |
+| **Vendor Baseline** (`bench-vendor.py`) | **PASS** | Live TC4D9XP vs **AURIX GCC 11.3.1 `-O2`**: Clang `-O2` **`-23.8%`** (`495,947` vs `650,473` cyc), `rustc -O2` **`-22.4%`** (CoreMark **2.09×** faster, CRC32 **1.43×** faster); G4MH Clang `-Oz` `962 B` (**-33.8%** vs **CC-RH `-Ospeed`**) in [BENCHMARKS.md](qualification/BENCHMARKS.md) |
+| **3-Way Vendor ABI Interop** (`test-vendor-abi.py`) | **10/10 PASS** | Live TC4D9XP **AURIX GCC 11.3.1** + RustAuto Clang + `rustc` (`tricore-elf-ld --mcpu=tc18`); RH850 **CC-RH V2.08.00** 6/6 compat + 4/4 deltas in [ABI_INTEROP.md](qualification/ABI_INTEROP.md) |
 
 ### RH850 / U2B24E (`G4MH`, Host-Verified Pending Debug Probe)
 

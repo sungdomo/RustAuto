@@ -10,7 +10,8 @@
 ; ASM-LABEL: test_sret:
 ; ASM: mov.aa a2, a4
 ; ASM-LABEL: test_varargs:
-; ASM: lea a2, [a10]0
+; ASM: lea a2, [a10]4
+; ASM: st.w [a10], d0
 ; ASM-LABEL: test_alloca:
 ; ASM: mov.aa a14, a10
 ; ASM: mov.aa a10, a14

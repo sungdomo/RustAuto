@@ -15,6 +15,7 @@ add_public_tablegen_target(RH850CommonTableGen)
 
 add_llvm_target(RH850CodeGen
   RH850AsmPrinter.cpp
+  RH850CompressInstPass.cpp
   RH850FrameLowering.cpp
   RH850ISelDAGToDAG.cpp
   RH850ISelLowering.cpp

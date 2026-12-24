@@ -36,6 +36,12 @@ static bool isCondBranchOpcode(unsigned Opc) {
   case TriCore::JGE32_rr:
   case TriCore::JLTU32_rr:
   case TriCore::JGEU32_rr:
+  case TriCore::JEQ32_ri:
+  case TriCore::JNE32_ri:
+  case TriCore::JLT32_ri:
+  case TriCore::JGE32_ri:
+  case TriCore::JLTU32_ri:
+  case TriCore::JGEU32_ri:
     return true;
   default:
     return false;
@@ -71,10 +77,7 @@ void TriCoreInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   }
   if (TriCore::AddrRegsRegClass.contains(DestReg) &&
       TriCore::DataRegsRegClass.contains(SrcReg)) {
-    unsigned Opc = MBB.getParent()->getFunction().hasOptSize()
-                       ? TriCore::MOV_A16_rd
-                       : TriCore::MOV_A32_rd;
-    BuildMI(MBB, I, DL, get(Opc), DestReg)
+    BuildMI(MBB, I, DL, get(TriCore::MOV_A16_rd), DestReg)
         .addReg(SrcReg, getKillRegState(KillSrc));
     return;
   }
@@ -218,10 +221,13 @@ unsigned TriCoreInstrInfo::insertBranch(MachineBasicBlock &MBB,
     Bytes = 4;
   } else {
     unsigned Opc = static_cast<unsigned>(Cond[0].getImm());
-    BuildMI(&MBB, DL, get(Opc))
-        .addReg(Cond[1].getReg())
-        .addReg(Cond[2].getReg())
-        .addMBB(TBB);
+    MachineInstrBuilder MIB =
+        BuildMI(&MBB, DL, get(Opc)).addReg(Cond[1].getReg());
+    if (Cond[2].isReg())
+      MIB.addReg(Cond[2].getReg());
+    else
+      MIB.addImm(Cond[2].getImm());
+    MIB.addMBB(TBB);
     Count = 1;
     Bytes = 4;
     if (FBB) {
@@ -281,6 +287,24 @@ bool TriCoreInstrInfo::reverseBranchCondition(
   case TriCore::JGEU32_rr:
     InvOpc = TriCore::JLTU32_rr;
     break;
+  case TriCore::JEQ32_ri:
+    InvOpc = TriCore::JNE32_ri;
+    break;
+  case TriCore::JNE32_ri:
+    InvOpc = TriCore::JEQ32_ri;
+    break;
+  case TriCore::JLT32_ri:
+    InvOpc = TriCore::JGE32_ri;
+    break;
+  case TriCore::JGE32_ri:
+    InvOpc = TriCore::JLT32_ri;
+    break;
+  case TriCore::JLTU32_ri:
+    InvOpc = TriCore::JGEU32_ri;
+    break;
+  case TriCore::JGEU32_ri:
+    InvOpc = TriCore::JLTU32_ri;
+    break;
   default:
     return true;
   }
@@ -317,6 +341,12 @@ TriCoreInstrInfo::getBranchDestBlock(const MachineInstr &MI) const {
   case TriCore::JGE32_rr:
   case TriCore::JLTU32_rr:
   case TriCore::JGEU32_rr:
+  case TriCore::JEQ32_ri:
+  case TriCore::JNE32_ri:
+  case TriCore::JLT32_ri:
+  case TriCore::JGE32_ri:
+  case TriCore::JLTU32_ri:
+  case TriCore::JGEU32_ri:
     return MI.getOperand(2).getMBB();
   default:
     llvm_unreachable("Unexpected branch instruction in getBranchDestBlock");
@@ -332,6 +362,12 @@ bool TriCoreInstrInfo::isBranchOffsetInRange(unsigned BranchOpc,
   case TriCore::JGE32_rr:
   case TriCore::JLTU32_rr:
   case TriCore::JGEU32_rr:
+  case TriCore::JEQ32_ri:
+  case TriCore::JNE32_ri:
+  case TriCore::JLT32_ri:
+  case TriCore::JGE32_ri:
+  case TriCore::JLTU32_ri:
+  case TriCore::JGEU32_ri:
   case TriCore::LOOP32:
   case TriCore::LOOPU32:
     // 15-bit signed halfword displacement: [-32768, +32766], keep margin.

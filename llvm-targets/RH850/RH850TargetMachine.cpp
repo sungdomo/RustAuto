@@ -37,7 +37,10 @@ public:
     return false;
   }
 
-  void addPreEmitPass() override { addPass(&BranchRelaxationPassID); }
+  void addPreEmitPass() override {
+    addPass(createRH850CompressInstPass());
+    addPass(&BranchRelaxationPassID);
+  }
 };
 } // end anonymous namespace
 
@@ -73,4 +76,5 @@ LLVMInitializeRH850Target() {
   PassRegistry &PR = *PassRegistry::getPassRegistry();
   initializeRH850AsmPrinterPass(PR);
   initializeRH850DAGToDAGISelLegacyPass(PR);
+  initializeRH850CompressInstPassPass(PR);
 }

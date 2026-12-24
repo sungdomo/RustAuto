@@ -14,7 +14,7 @@ Under ISO 26262-8 Clause 11.4.2:
 1. **Tool Validation (Primary Method)**:
    - Execute an automated **Compiler Validation Suite** covering:
      - Rust core language semantics (`core`, pattern matching, ownership/borrowing drops, panics-as-aborts, arithmetic overflow behavior, FPU/soft-float, atomics, `volatile` MMIO).
-     - ABI & FFI boundary conformance against board-vendor C compilers (**TASKING / ADS** for TriCore, **CC-RH / CS+** for RH850) via `rustauto-abi-harness`.
+     - ABI & FFI boundary conformance against board-vendor C compilers (**Infineon AURIX GCC 11.3.1** live 3-way TC4D9XP `10/10 PASS`, **Renesas CC-RH V2.08.00** 6/6 compat + 4/4 divergence assertions — see `qualification/ABI_INTEROP.md`) via `scripts/test-vendor-abi.py` and `rustauto-abi-harness`.
      - All supported optimization levels (`-O0`, `-O2`, `-Oz`), 8 Rust targets (4 `#![no_std]` `*-unknown-none-eabi` + 4 `std` `*-unknown-rustauto-eabi`), and 5 C11/C++17 multilib profiles (`tc162`, `tc18`, `g3m`, `g4mh`, `g4mh-fxu`).
      - Linker & ELF relocation integrity (`rustauto-elf` + `rust-lld` + vendor linkers).
 2. **Mitigation & Safety Manual**:

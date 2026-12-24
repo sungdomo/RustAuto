@@ -1,0 +1,223 @@
+//===-- TriCoreCompressInstPass.cpp - TriCore 16-bit Compression Pass -----===//
+//
+// Part of the RustAuto Project.
+//
+//===----------------------------------------------------------------------===//
+//
+// Post-RA pre-emit pass that replaces eligible 32-bit TriCore instructions
+// with semantically identical 16-bit encodings (saves code size at -O2/-Oz
+// without inserting extra copies or perturbing register allocation).
+//
+//===----------------------------------------------------------------------===//
+
+#include "MCTargetDesc/TriCoreMCTargetDesc.h"
+#include "TriCore.h"
+#include "TriCoreInstrInfo.h"
+#include "TriCoreSubtarget.h"
+#include "llvm/CodeGen/MachineBasicBlock.h"
+#include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineFunctionPass.h"
+#include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/Support/MathExtras.h"
+
+using namespace llvm;
+
+#define DEBUG_TYPE "tricore-compress-insts"
+#define PASS_NAME "TriCore 16-bit Instruction Compression"
+
+namespace {
+
+class TriCoreCompressInstPass : public MachineFunctionPass {
+public:
+  static char ID;
+  TriCoreCompressInstPass() : MachineFunctionPass(ID) {}
+
+  StringRef getPassName() const override { return PASS_NAME; }
+
+  bool runOnMachineFunction(MachineFunction &MF) override {
+    const TriCoreInstrInfo *TII =
+        static_cast<const TriCoreInstrInfo *>(MF.getSubtarget().getInstrInfo());
+    bool Changed = false;
+
+    for (MachineBasicBlock &MBB : MF) {
+      for (auto MI = MBB.begin(), E = MBB.end(); MI != E;) {
+        MachineInstr &Inst = *MI++;
+        if (compressInstruction(MBB, Inst, TII))
+          Changed = true;
+      }
+    }
+    return Changed;
+  }
+
+private:
+  bool compressInstruction(MachineBasicBlock &MBB, MachineInstr &MI,
+                           const TriCoreInstrInfo *TII) const {
+    DebugLoc DL = MI.getDebugLoc();
+    unsigned Opc = MI.getOpcode();
+
+    auto replaceCommutativeRR16 = [&](unsigned NewOpc) -> bool {
+      Register Rd = MI.getOperand(0).getReg();
+      Register Rs1 = MI.getOperand(1).getReg();
+      Register Rs2 = MI.getOperand(2).getReg();
+      Register Other;
+      bool KillOther = false;
+      if (Rd == Rs1) {
+        Other = Rs2;
+        KillOther = MI.getOperand(2).isKill();
+      } else if (Rd == Rs2) {
+        Other = Rs1;
+        KillOther = MI.getOperand(1).isKill();
+      } else {
+        return false;
+      }
+      BuildMI(MBB, MI, DL, TII->get(NewOpc), Rd)
+          .addReg(Rd)
+          .addReg(Other, getKillRegState(KillOther));
+      MI.eraseFromParent();
+      return true;
+    };
+
+    switch (Opc) {
+    case TriCore::MOV_A32_rd:
+      BuildMI(MBB, MI, DL, TII->get(TriCore::MOV_A16_rd),
+              MI.getOperand(0).getReg())
+          .add(MI.getOperand(1));
+      MI.eraseFromParent();
+      return true;
+
+    case TriCore::MOV32_ri:
+      if (MI.getOperand(1).isImm() && isInt<4>(MI.getOperand(1).getImm())) {
+        BuildMI(MBB, MI, DL, TII->get(TriCore::MOV16_ri),
+                MI.getOperand(0).getReg())
+            .addImm(MI.getOperand(1).getImm());
+        MI.eraseFromParent();
+        return true;
+      }
+      return false;
+
+    case TriCore::ADD32_rr:
+      return replaceCommutativeRR16(TriCore::ADD16_rr);
+    case TriCore::MUL32_rr:
+      return replaceCommutativeRR16(TriCore::MUL16_rr);
+    case TriCore::AND32_rr:
+      return replaceCommutativeRR16(TriCore::AND16_rr);
+    case TriCore::OR32_rr:
+      return replaceCommutativeRR16(TriCore::OR16_rr);
+    case TriCore::XOR32_rr:
+      return replaceCommutativeRR16(TriCore::XOR16_rr);
+    case TriCore::ADD_A32_rr:
+      return replaceCommutativeRR16(TriCore::ADD_A16_rr);
+
+    case TriCore::SUB32_rr:
+      if (MI.getOperand(0).getReg() == MI.getOperand(1).getReg()) {
+        Register Rd = MI.getOperand(0).getReg();
+        BuildMI(MBB, MI, DL, TII->get(TriCore::SUB16_rr), Rd)
+            .addReg(Rd)
+            .add(MI.getOperand(2));
+        MI.eraseFromParent();
+        return true;
+      }
+      return false;
+
+    case TriCore::ADDI32_ri:
+      if (MI.getOperand(0).getReg() == MI.getOperand(1).getReg() &&
+          MI.getOperand(2).isImm() && isInt<4>(MI.getOperand(2).getImm())) {
+        Register Rd = MI.getOperand(0).getReg();
+        BuildMI(MBB, MI, DL, TII->get(TriCore::ADD16_ri), Rd)
+            .addReg(Rd)
+            .addImm(MI.getOperand(2).getImm());
+        MI.eraseFromParent();
+        return true;
+      }
+      return false;
+
+    case TriCore::NEG32_r:
+      if (MI.getOperand(0).getReg() == MI.getOperand(1).getReg()) {
+        Register Rd = MI.getOperand(0).getReg();
+        BuildMI(MBB, MI, DL, TII->get(TriCore::RSUB16_r), Rd).addReg(Rd);
+        MI.eraseFromParent();
+        return true;
+      }
+      return false;
+
+    case TriCore::SH32_ri:
+      if (MI.getOperand(0).getReg() == MI.getOperand(1).getReg() &&
+          MI.getOperand(2).isImm() && isInt<4>(MI.getOperand(2).getImm())) {
+        Register Rd = MI.getOperand(0).getReg();
+        BuildMI(MBB, MI, DL, TII->get(TriCore::SH16_ri), Rd)
+            .addReg(Rd)
+            .addImm(MI.getOperand(2).getImm());
+        MI.eraseFromParent();
+        return true;
+      }
+      return false;
+
+    case TriCore::LEA32:
+      if (MI.getOperand(0).getReg() == MI.getOperand(1).getReg() &&
+          MI.getOperand(2).isImm() && isInt<4>(MI.getOperand(2).getImm())) {
+        Register Rd = MI.getOperand(0).getReg();
+        BuildMI(MBB, MI, DL, TII->get(TriCore::ADD_A16_ri), Rd)
+            .addReg(Rd)
+            .addImm(MI.getOperand(2).getImm());
+        MI.eraseFromParent();
+        return true;
+      }
+      return false;
+
+    case TriCore::LD32_w:
+    case TriCore::LD32_bu:
+    case TriCore::LD32_h:
+    case TriCore::LD32_a: {
+      if (!MI.getOperand(2).isImm() || MI.getOperand(2).getImm() != 0)
+        return false;
+      unsigned NewOpc = TriCore::LD16_w;
+      if (Opc == TriCore::LD32_bu)
+        NewOpc = TriCore::LD16_bu;
+      else if (Opc == TriCore::LD32_h)
+        NewOpc = TriCore::LD16_h;
+      else if (Opc == TriCore::LD32_a)
+        NewOpc = TriCore::LD16_a;
+      auto MIB =
+          BuildMI(MBB, MI, DL, TII->get(NewOpc), MI.getOperand(0).getReg())
+              .add(MI.getOperand(1));
+      MIB.cloneMemRefs(MI);
+      MI.eraseFromParent();
+      return true;
+    }
+
+    case TriCore::ST32_w:
+    case TriCore::ST32_b:
+    case TriCore::ST32_h:
+    case TriCore::ST32_a: {
+      if (!MI.getOperand(1).isImm() || MI.getOperand(1).getImm() != 0)
+        return false;
+      unsigned NewOpc = TriCore::ST16_w;
+      if (Opc == TriCore::ST32_b)
+        NewOpc = TriCore::ST16_b;
+      else if (Opc == TriCore::ST32_h)
+        NewOpc = TriCore::ST16_h;
+      else if (Opc == TriCore::ST32_a)
+        NewOpc = TriCore::ST16_a;
+      auto MIB = BuildMI(MBB, MI, DL, TII->get(NewOpc))
+                     .add(MI.getOperand(0))
+                     .add(MI.getOperand(2));
+      MIB.cloneMemRefs(MI);
+      MI.eraseFromParent();
+      return true;
+    }
+
+    default:
+      return false;
+    }
+  }
+};
+
+char TriCoreCompressInstPass::ID = 0;
+
+} // end anonymous namespace
+
+INITIALIZE_PASS(TriCoreCompressInstPass, DEBUG_TYPE, PASS_NAME, false, false)
+
+FunctionPass *llvm::createTriCoreCompressInstPass() {
+  return new TriCoreCompressInstPass();
+}

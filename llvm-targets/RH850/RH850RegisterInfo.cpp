@@ -101,6 +101,14 @@ bool RH850RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   }
 
   if (FitsDisp) {
+    if (Opc == RH850::MOVEA32_ri && Offset == 0) {
+      const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
+      BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(RH850::MOV16_rr),
+              MI.getOperand(0).getReg())
+          .addReg(getFrameRegister(MF));
+      MI.eraseFromParent();
+      return true;
+    }
     MI.getOperand(FIOperandNum).ChangeToRegister(getFrameRegister(MF), false);
     MI.getOperand(FIOperandNum + 1).ChangeToImmediate(Offset);
     return false;

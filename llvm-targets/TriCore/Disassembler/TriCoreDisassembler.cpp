@@ -100,6 +100,12 @@ static DecodeStatus decodeSimm4(MCInst &MI, uint64_t Imm, uint64_t Address,
   return MCDisassembler::Success;
 }
 
+static DecodeStatus decodeSimm9(MCInst &MI, uint64_t Imm, uint64_t Address,
+                                const MCDisassembler *Decoder) {
+  MI.addOperand(MCOperand::createImm(SignExtend64<9>(Imm)));
+  return MCDisassembler::Success;
+}
+
 static DecodeStatus decodeSimm10(MCInst &MI, uint64_t Imm, uint64_t Address,
                                  const MCDisassembler *Decoder) {
   MI.addOperand(MCOperand::createImm(SignExtend64<10>(Imm)));

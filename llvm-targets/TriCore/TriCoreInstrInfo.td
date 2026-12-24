@@ -115,8 +115,17 @@ def simm4_imm  : ImmLeaf<i32, [{ return isInt<4>(Imm); }]>;
 def simm9_imm  : ImmLeaf<i32, [{ return isInt<9>(Imm); }]>;
 def simm10_imm : ImmLeaf<i32, [{ return isInt<10>(Imm); }]>;
 def simm16_imm : ImmLeaf<i32, [{ return isInt<16>(Imm); }]>;
+def uimm2_imm  : ImmLeaf<i32, [{ return isUInt<2>(Imm); }]>;
+def uimm4_imm  : ImmLeaf<i32, [{ return isUInt<4>(Imm); }]>;
 def uimm5_imm  : ImmLeaf<i32, [{ return isUInt<5>(Imm); }]>;
 def uimm9_imm  : ImmLeaf<i32, [{ return isUInt<9>(Imm); }]>;
+
+def NEG_IMM : SDNodeXForm<imm, [{
+  int64_t Val = -static_cast<int64_t>(N->getSExtValue());
+  return CurDAG->getTargetConstant(Val, SDLoc(N), MVT::i32);
+}]>;
+
+def fi_base : ComplexPattern<i32, 1, "SelectFIBase", [frameindex], []>;
 
 def HI16 : SDNodeXForm<imm, [{
   uint32_t Val = static_cast<uint32_t>(N->getZExtValue());
@@ -178,6 +187,7 @@ def MOV16_ri : InstTC16<(outs DataRegs:$rd), (ins simm4:$imm4),
   let Inst{15-12} = imm4;
   let isAsCheapAsAMove = 1;
   let isReMaterializable = 1;
+  let hasSideEffects = 0;
 }
 
 def MOV16_rr : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs),
@@ -188,6 +198,7 @@ def MOV16_rr : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs),
   let Inst{11-8}  = rd;
   let Inst{15-12} = rs;
   let isAsCheapAsAMove = 1;
+  let hasSideEffects = 0;
 }
 
 def MOV_AA16 : InstTC16<(outs AddrRegs:$rd), (ins AddrRegs:$rs),
@@ -198,6 +209,7 @@ def MOV_AA16 : InstTC16<(outs AddrRegs:$rd), (ins AddrRegs:$rs),
   let Inst{11-8}  = rd;
   let Inst{15-12} = rs;
   let isAsCheapAsAMove = 1;
+  let hasSideEffects = 0;
 }
 
 def MOV_A16_rd : InstTC16<(outs AddrRegs:$rd), (ins DataRegs:$rs),
@@ -208,6 +220,7 @@ def MOV_A16_rd : InstTC16<(outs AddrRegs:$rd), (ins DataRegs:$rs),
   let Inst{11-8}  = rd;
   let Inst{15-12} = rs;
   let isAsCheapAsAMove = 1;
+  let hasSideEffects = 0;
 }
 
 def MOV_A16_ri : InstTC16<(outs AddrRegs:$rd), (ins uimm4:$imm4),
@@ -219,6 +232,7 @@ def MOV_A16_ri : InstTC16<(outs AddrRegs:$rd), (ins uimm4:$imm4),
   let Inst{15-12} = imm4;
   let isAsCheapAsAMove = 1;
   let isReMaterializable = 1;
+  let hasSideEffects = 0;
 }
 
 let Defs = [A10], Uses = [A10] in
@@ -227,6 +241,7 @@ def SUB_A16_sp : InstTC16<(outs), (ins uimm8:$imm8),
   bits<8> imm8;
   let Inst{7-0}  = 0x20;
   let Inst{15-8} = imm8;
+  let hasSideEffects = 0;
 }
 
 def SH16_ri : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs1, simm4:$imm4),
@@ -237,6 +252,7 @@ def SH16_ri : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs1, simm4:$imm4),
   let Inst{7-0}   = 0x06;
   let Inst{11-8}  = rd;
   let Inst{15-12} = imm4;
+  let hasSideEffects = 0;
 }
 
 let Uses = [D15] in {
@@ -248,6 +264,7 @@ def CMOV16_rr : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2)
   let Inst{7-0}   = 0x2A;
   let Inst{11-8}  = rd;
   let Inst{15-12} = rs2;
+  let hasSideEffects = 0;
 }
 
 def CMOVN16_rr : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
@@ -258,10 +275,11 @@ def CMOVN16_rr : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2
   let Inst{7-0}   = 0x6A;
   let Inst{11-8}  = rd;
   let Inst{15-12} = rs2;
+  let hasSideEffects = 0;
 }
 } // Uses = [D15]
 
-let Predicates = [OptForSize], AddedComplexity = 2 in {
+let Predicates = [OptForSize], AddedComplexity = 2, hasSideEffects = 0 in {
 class InstTC16_ALU2<bits<8> op1, string mnemonic, SDNode OpNode>
     : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
                !strconcat(mnemonic, " $rd, $rs2"),
@@ -431,6 +449,7 @@ def MOV32_ri : InstTC32<(outs DataRegs:$rd), (ins simm16:$imm16),
   let Inst{31-28} = rd;
   let isAsCheapAsAMove = 1;
   let isReMaterializable = 1;
+  let hasSideEffects = 0;
 }
 
 def MOVH32_ri : InstTC32<(outs DataRegs:$rd), (ins simm16:$imm16),
@@ -441,6 +460,9 @@ def MOVH32_ri : InstTC32<(outs DataRegs:$rd), (ins simm16:$imm16),
   let Inst{11-8}  = 0x0;
   let Inst{27-12} = imm16;
   let Inst{31-28} = rd;
+  let isAsCheapAsAMove = 1;
+  let isReMaterializable = 1;
+  let hasSideEffects = 0;
 }
 
 let isCodeGenOnly = 1 in
@@ -452,6 +474,7 @@ def MOVH32_sym : InstTC32<(outs DataRegs:$rd), (ins hi16sym:$sym),
   let Inst{11-8}  = 0x0;
   let Inst{27-12} = sym;
   let Inst{31-28} = rd;
+  let hasSideEffects = 0;
 }
 
 def ADDI32_ri : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, simm16:$imm16),
@@ -464,6 +487,7 @@ def ADDI32_ri : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, simm16:$imm16)
   let Inst{11-8}  = rs1;
   let Inst{27-12} = imm16;
   let Inst{31-28} = rd;
+  let hasSideEffects = 0;
 }
 
 let isCodeGenOnly = 1 in
@@ -476,6 +500,7 @@ def ADDI32_sym : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, lo16sym:$sym)
   let Inst{11-8}  = rs1;
   let Inst{27-12} = sym;
   let Inst{31-28} = rd;
+  let hasSideEffects = 0;
 }
 
 multiclass TriCoreSymPats<SDNode Node> {
@@ -506,6 +531,8 @@ def MOV_A32_rd : InstTC32<(outs AddrRegs:$rd), (ins DataRegs:$rs),
   let Inst{19-16} = 0x0;
   let Inst{27-20} = 0x63;
   let Inst{31-28} = rd;
+  let isAsCheapAsAMove = 1;
+  let hasSideEffects = 0;
 }
 
 def MOV_D32_ra : InstTC32<(outs DataRegs:$rd), (ins AddrRegs:$rs),
@@ -518,6 +545,8 @@ def MOV_D32_ra : InstTC32<(outs DataRegs:$rd), (ins AddrRegs:$rs),
   let Inst{19-16} = 0x0;
   let Inst{27-20} = 0x4C;
   let Inst{31-28} = rd;
+  let isAsCheapAsAMove = 1;
+  let hasSideEffects = 0;
 }
 
 def LEA32 : InstTC32<(outs AddrRegs:$rd), (ins AddrRegs:$rs1, simm10:$off),
@@ -531,10 +560,11 @@ def LEA32 : InstTC32<(outs AddrRegs:$rd), (ins AddrRegs:$rs1, simm10:$off),
   let Inst{21-16} = off{5-0};
   let Inst{27-22} = 0x28;
   let Inst{31-28} = off{9-6};
+  let hasSideEffects = 0;
 }
 
 // TC1.8 Vol 2 p. 358: MOVH.A A[c], const16 (RLC format)
-let isCodeGenOnly = 1 in
+let isCodeGenOnly = 1, hasSideEffects = 0 in
 def MOVH_A32_sym : InstTC32<(outs AddrRegs:$rd), (ins hi16sym:$sym),
                             "movh.a $rd, hi:$sym", []> {
   bits<4>  rd;
@@ -546,6 +576,7 @@ def MOVH_A32_sym : InstTC32<(outs AddrRegs:$rd), (ins hi16sym:$sym),
 }
 
 // TC1.8 Vol 2 p. 274: LEA A[a], [A[b]]off16 (BOL format)
+let hasSideEffects = 0 in
 def LEA32_bol : InstTC32<(outs AddrRegs:$rd), (ins AddrRegs:$rs1, simm16:$off),
                          "lea $rd, [$rs1]$off", []> {
   bits<4>  rd;
@@ -559,7 +590,7 @@ def LEA32_bol : InstTC32<(outs AddrRegs:$rd), (ins AddrRegs:$rs1, simm16:$off),
   let Inst{31-28} = off{9-6};
 }
 
-let isCodeGenOnly = 1 in
+let isCodeGenOnly = 1, hasSideEffects = 0 in
 def LEA32_bol_lo : InstTC32<(outs AddrRegs:$rd),
                             (ins AddrRegs:$rs1, bollo16sym:$sym),
                             "lea $rd, [$rs1]lo:$sym", []> {
@@ -575,7 +606,7 @@ def LEA32_bol_lo : InstTC32<(outs AddrRegs:$rd),
 }
 
 // A0-relative Small Data Area addressing (R_TRICORE_16SM).
-let isCodeGenOnly = 1, Uses = [A0] in
+let isCodeGenOnly = 1, Uses = [A0], hasSideEffects = 0 in
 def LEA32_sda : InstTC32<(outs AddrRegs:$rd), (ins sda16sym:$sym),
                          "lea $rd, [a0]$sym", []> {
   bits<4>  rd;
@@ -592,7 +623,7 @@ def : Pat<(TriCoreSDA tglobaladdr:$sym),
           (MOV_D32_ra (LEA32_sda tglobaladdr:$sym))>;
 
 // A1-relative Small Data Area addressing (R_TRICORE_16SB).
-let isCodeGenOnly = 1, Uses = [A1] in
+let isCodeGenOnly = 1, Uses = [A1], hasSideEffects = 0 in
 def LEA32_sda_a1 : InstTC32<(outs AddrRegs:$rd), (ins sda16a1sym:$sym),
                             "lea $rd, [a1]$sym", []> {
   bits<4>  rd;
@@ -609,7 +640,7 @@ def : Pat<(TriCoreSDA2 tglobaladdr:$sym),
           (MOV_D32_ra (LEA32_sda_a1 tglobaladdr:$sym))>;
 
 // A8-relative Small Data Area addressing (R_TRICORE_16S2).
-let isCodeGenOnly = 1, Uses = [A8] in
+let isCodeGenOnly = 1, Uses = [A8], hasSideEffects = 0 in
 def LEA32_sda_a8 : InstTC32<(outs AddrRegs:$rd), (ins sda16a8sym:$sym),
                             "lea $rd, [a8]$sym", []> {
   bits<4>  rd;
@@ -626,7 +657,7 @@ def : Pat<(TriCoreSDA3 tglobaladdr:$sym),
           (MOV_D32_ra (LEA32_sda_a8 tglobaladdr:$sym))>;
 
 // A9-relative Small Data Area addressing (R_TRICORE_16S3).
-let isCodeGenOnly = 1, Uses = [A9] in
+let isCodeGenOnly = 1, Uses = [A9], hasSideEffects = 0 in
 def LEA32_sda_a9 : InstTC32<(outs AddrRegs:$rd), (ins sda16a9sym:$sym),
                             "lea $rd, [a9]$sym", []> {
   bits<4>  rd;
@@ -837,6 +868,53 @@ def : Pat<(srl DataRegs:$rs1, DataRegs:$rs2),
 def : Pat<(sra DataRegs:$rs1, DataRegs:$rs2),
           (SHA32_rr DataRegs:$rs1, (NEG32_r DataRegs:$rs2))>;
 
+// 32-bit Immediate RC-format Shifts & Logical Ops (op1 = 0x8F)
+class InstTC32_RC_Simm<bits<7> op2, string mnemonic>
+    : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, simm9:$imm9),
+               !strconcat(mnemonic, " $rd, $rs1, $imm9"), []> {
+  bits<4> rd;
+  bits<4> rs1;
+  bits<9> imm9;
+  let Inst{7-0}   = 0x8F;
+  let Inst{11-8}  = rs1;
+  let Inst{20-12} = imm9;
+  let Inst{27-21} = op2;
+  let Inst{31-28} = rd;
+  let hasSideEffects = 0;
+}
+
+class InstTC32_RC_Uimm<bits<7> op2, string mnemonic, SDNode OpNode>
+    : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, uimm9:$imm9),
+               !strconcat(mnemonic, " $rd, $rs1, $imm9"),
+               [(set DataRegs:$rd, (OpNode DataRegs:$rs1, uimm9_imm:$imm9))]> {
+  bits<4> rd;
+  bits<4> rs1;
+  bits<9> imm9;
+  let Inst{7-0}   = 0x8F;
+  let Inst{11-8}  = rs1;
+  let Inst{20-12} = imm9;
+  let Inst{27-21} = op2;
+  let Inst{31-28} = rd;
+  let hasSideEffects = 0;
+}
+
+def SH32_ri  : InstTC32_RC_Simm<0x00, "sh">;
+def SHA32_ri : InstTC32_RC_Simm<0x01, "sha">;
+
+let AddedComplexity = 2 in {
+def : Pat<(shl DataRegs:$rs1, uimm5_imm:$amt),
+          (SH32_ri DataRegs:$rs1, uimm5_imm:$amt)>;
+def : Pat<(srl DataRegs:$rs1, uimm5_imm:$amt),
+          (SH32_ri DataRegs:$rs1, (NEG_IMM uimm5_imm:$amt))>;
+def : Pat<(sra DataRegs:$rs1, uimm5_imm:$amt),
+          (SHA32_ri DataRegs:$rs1, (NEG_IMM uimm5_imm:$amt))>;
+
+def AND32_ri : InstTC32_RC_Uimm<0x08, "and", and>;
+def OR32_ri  : InstTC32_RC_Uimm<0x0A, "or",  or>;
+def XOR32_ri : InstTC32_RC_Uimm<0x0C, "xor", xor>;
+}
+
+let hasSideEffects = 0 in {
 def EQ32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
                        "eq $rd, $rs1, $rs2", []> {
   bits<4> rd;
@@ -888,6 +966,7 @@ def LTU32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
   let Inst{27-20} = 0x13;
   let Inst{31-28} = rd;
 }
+} // hasSideEffects = 0
 
 def SEL32_rrr : InstTC32<(outs DataRegs:$rd),
                          (ins DataRegs:$cond, DataRegs:$tval, DataRegs:$fval),
@@ -927,6 +1006,7 @@ class InstTC_LD<bits<8> op1, bits<6> op2, string mnemonic,
   let Inst{27-22} = op2;
   let Inst{31-28} = off{9-6};
   let mayLoad = 1;
+  let hasSideEffects = 0;
 }
 
 class InstTC_ST<bits<8> op1, bits<6> op2, string mnemonic,
@@ -943,6 +1023,7 @@ class InstTC_ST<bits<8> op1, bits<6> op2, string mnemonic,
   let Inst{27-22} = op2;
   let Inst{31-28} = off{9-6};
   let mayStore = 1;
+  let hasSideEffects = 0;
 }
 
 def LD32_w  : InstTC_LD<0x09, 0x24, "ld.w">;
@@ -991,16 +1072,16 @@ def SWAPMSK32_w : InstTC32<(outs ExtRegs:$ed_out),
 
 multiclass TriCoreLoadPats<PatFrags LoadOp, Instruction Inst> {
   def : Pat<(i32 (LoadOp DataRegs:$ptr)),
-            (Inst (MOV_A32_rd DataRegs:$ptr), 0)>;
+            (Inst (MOV_A16_rd DataRegs:$ptr), 0)>;
   def : Pat<(i32 (LoadOp (add DataRegs:$ptr, simm10_imm:$off))),
-            (Inst (MOV_A32_rd DataRegs:$ptr), simm10_imm:$off)>;
+            (Inst (MOV_A16_rd DataRegs:$ptr), simm10_imm:$off)>;
 }
 
 multiclass TriCoreStorePats<PatFrag StoreOp, Instruction Inst> {
   def : Pat<(StoreOp (i32 DataRegs:$val), DataRegs:$ptr),
-            (Inst (MOV_A32_rd DataRegs:$ptr), 0, DataRegs:$val)>;
+            (Inst (MOV_A16_rd DataRegs:$ptr), 0, DataRegs:$val)>;
   def : Pat<(StoreOp (i32 DataRegs:$val), (add DataRegs:$ptr, simm10_imm:$off)),
-            (Inst (MOV_A32_rd DataRegs:$ptr), simm10_imm:$off, DataRegs:$val)>;
+            (Inst (MOV_A16_rd DataRegs:$ptr), simm10_imm:$off, DataRegs:$val)>;
 }
 
 defm : TriCoreLoadPats<load, LD32_w>;
@@ -1126,6 +1207,7 @@ def J32 : InstTC32<(outs), (ins brtarget24:$disp), "j $disp", [(br bb:$disp)]> {
   let isBranch = 1;
   let isTerminator = 1;
   let isBarrier = 1;
+  let hasSideEffects = 0;
 }
 
 class InstTC_BRR<bits<8> op1, bit op2, string mnemonic>
@@ -1141,6 +1223,23 @@ class InstTC_BRR<bits<8> op1, bit op2, string mnemonic>
   let Inst{31}    = op2;
   let isBranch = 1;
   let isTerminator = 1;
+  let hasSideEffects = 0;
+}
+
+class InstTC_BRC<bits<8> op1, bit op2, Operand ImmOp, string mnemonic>
+    : InstTC32<(outs), (ins DataRegs:$rs1, ImmOp:$imm4, brtarget15:$disp),
+               !strconcat(mnemonic, " $rs1, $imm4, $disp"), []> {
+  bits<4>  rs1;
+  bits<4>  imm4;
+  bits<15> disp;
+  let Inst{7-0}   = op1;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = imm4;
+  let Inst{30-16} = disp;
+  let Inst{31}    = op2;
+  let isBranch = 1;
+  let isTerminator = 1;
+  let hasSideEffects = 0;
 }
 
 def JEQ32_rr  : InstTC_BRR<0x5F, 0, "jeq">;
@@ -1149,6 +1248,13 @@ def JLT32_rr  : InstTC_BRR<0x3F, 0, "jlt">;
 def JLTU32_rr : InstTC_BRR<0x3F, 1, "jlt.u">;
 def JGE32_rr  : InstTC_BRR<0x7F, 0, "jge">;
 def JGEU32_rr : InstTC_BRR<0x7F, 1, "jge.u">;
+
+def JEQ32_ri  : InstTC_BRC<0xDF, 0, simm4, "jeq">;
+def JNE32_ri  : InstTC_BRC<0xDF, 1, simm4, "jne">;
+def JLT32_ri  : InstTC_BRC<0xBF, 0, simm4, "jlt">;
+def JLTU32_ri : InstTC_BRC<0xBF, 1, uimm4, "jlt.u">;
+def JGE32_ri  : InstTC_BRC<0xFF, 0, simm4, "jge">;
+def JGEU32_ri : InstTC_BRC<0xFF, 1, uimm4, "jge.u">;
 
 def LOOP32 : InstTC32<(outs), (ins AddrRegs:$ra, brtarget15:$disp),
                       "loop $ra, $disp", []> {
@@ -1206,6 +1312,7 @@ def JI16_a : InstTC16<(outs), (ins AddrRegs:$rs1), "ji $rs1", []> {
   let isIndirectBranch = 1;
   let isTerminator = 1;
   let isBarrier = 1;
+  let hasSideEffects = 0;
 }
 
 def RFE16 : InstTC16<(outs), (ins), "rfe", []> {
@@ -1370,6 +1477,7 @@ class InstTC32_RR<bits<8> op1, bits<8> op2, string mnemonic,
 }
 
 // Carry-chain arithmetic (implicit PSW.C)
+let hasSideEffects = 0 in {
 let Defs = [PSW] in {
 def ADDX32_rr : InstTC32_RR<0x0B, 0x04, "addx">;
 def SUBX32_rr : InstTC32_RR<0x0B, 0x0C, "subx">;
@@ -1378,6 +1486,7 @@ let Defs = [PSW], Uses = [PSW] in {
 def ADDC32_rr : InstTC32_RR<0x0B, 0x05, "addc">;
 def SUBC32_rr : InstTC32_RR<0x0B, 0x0D, "subc">;
 }
+} // hasSideEffects = 0
 
 // Saturating add/sub and min/max/abs
 def ADDS32_rr  : InstTC32_RR<0x0B, 0x02, "adds",
@@ -1444,6 +1553,7 @@ class InstTC32_RRR2B<bits<4> op2, string mnemonic, list<dag> pattern = []>
   let Inst{31-28} = rd;
 }
 
+let hasSideEffects = 0 in {
 def CADD32_rrr  : InstTC32_RRR2B<0x0, "cadd">;
 def CADDN32_rrr : InstTC32_RRR2B<0x1, "caddn">;
 def CSUB32_rrr  : InstTC32_RRR2B<0x2, "csub">;
@@ -1474,6 +1584,7 @@ def MULU64_rr : InstTC32<(outs ExtRegs:$ed), (ins DataRegs:$rs1, DataRegs:$rs2),
   let Inst{27-16} = 0x068;
   let Inst{31-28} = ed;
 }
+} // hasSideEffects = 0
 
 class InstTC32_MAC<bits<8> op1, bits<8> op2, string mnemonic,
                    RegisterClass AccRC = DataRegs, list<dag> pattern = []>
@@ -1502,10 +1613,12 @@ def MSUB32_rrr : InstTC32_MAC<0x23, 0x0A, "msub", DataRegs,
                                     (sub (i32 DataRegs:$acc),
                                          (mul (i32 DataRegs:$rs1),
                                               (i32 DataRegs:$rs2))))]>;
+let hasSideEffects = 0 in {
 def MADD64_rrr  : InstTC32_MAC<0x03, 0x6A, "madd",   ExtRegs>;
 def MADDU64_rrr : InstTC32_MAC<0x03, 0x68, "madd.u", ExtRegs>;
 def MSUB64_rrr  : InstTC32_MAC<0x23, 0x6A, "msub",   ExtRegs>;
 def MSUBU64_rrr : InstTC32_MAC<0x23, 0x68, "msub.u", ExtRegs>;
+}
 
 // TC1.8 Native 64-bit Divide & Remainder (op1=0x4B, Inst{19-16}=0x2)
 let Predicates = [HasTC18] in {
@@ -1544,8 +1657,10 @@ class InstTC32_Unary0F<bits<8> op2, string mnemonic, list<dag> pattern = []>
 
 def CLZ32_r : InstTC32_Unary0F<0x1B, "clz",
                                [(set (i32 DataRegs:$rd), (ctlz (i32 DataRegs:$rs1)))]>;
+let hasSideEffects = 0 in {
 def CLO32_r : InstTC32_Unary0F<0x1C, "clo">;
 def CLS32_r : InstTC32_Unary0F<0x1D, "cls">;
+}
 
 def POPCNT32_r : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1),
                           "popcnt.w $rd, $rs1",
@@ -1569,6 +1684,7 @@ def SHUFFLE32_ri : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, uimm9:$mask
   let Inst{20-12} = mask;
   let Inst{27-21} = 0x07;
   let Inst{31-28} = rd;
+  let hasSideEffects = 0;
 }
 
 def : Pat<(bswap (i32 DataRegs:$rs1)), (SHUFFLE32_ri DataRegs:$rs1, 0x01B)>;
@@ -1588,6 +1704,7 @@ def DEXTR32_rri : InstTC32<(outs DataRegs:$rd),
   let Inst{22-21} = 0x0;
   let Inst{27-23} = pos;
   let Inst{31-28} = rd;
+  let hasSideEffects = 0;
 }
 
 def DEXTR32_rrr : InstTC32<(outs DataRegs:$rd),
@@ -1604,6 +1721,7 @@ def DEXTR32_rrr : InstTC32<(outs DataRegs:$rd),
   let Inst{23-21} = 0x4;
   let Inst{27-24} = pos;
   let Inst{31-28} = rd;
+  let hasSideEffects = 0;
 }
 
 def INV32 : SDNodeXForm<imm, [{
@@ -1638,6 +1756,7 @@ def EXTR32_ri : InstTC32<(outs DataRegs:$rd),
   let Inst{22-21} = 0x2;
   let Inst{27-23} = pos;
   let Inst{31-28} = rd;
+  let hasSideEffects = 0;
 }
 
 def EXTRU32_ri : InstTC32<(outs DataRegs:$rd),
@@ -1654,6 +1773,7 @@ def EXTRU32_ri : InstTC32<(outs DataRegs:$rd),
   let Inst{22-21} = 0x3;
   let Inst{27-23} = pos;
   let Inst{31-28} = rd;
+  let hasSideEffects = 0;
 }
 
 def INSERT32_rri : InstTC32<(outs DataRegs:$rd),
@@ -1671,6 +1791,7 @@ def INSERT32_rri : InstTC32<(outs DataRegs:$rd),
   let Inst{22-21} = 0x0;
   let Inst{27-23} = pos;
   let Inst{31-28} = rd;
+  let hasSideEffects = 0;
 }
 
 def : Pat<(sext_inreg (i32 DataRegs:$rs1), i8),
@@ -1679,6 +1800,7 @@ def : Pat<(sext_inreg (i32 DataRegs:$rs1), i16),
           (EXTR32_ri DataRegs:$rs1, 0, 16)>;
 
 // Address Register Arithmetic & Comparisons
+let hasSideEffects = 0 in {
 def MOVH_A32_ri : InstTC32<(outs AddrRegs:$rd), (ins simm16:$imm16),
                            "movh.a $rd, $imm16", []> {
   bits<4>  rd;
@@ -1687,6 +1809,8 @@ def MOVH_A32_ri : InstTC32<(outs AddrRegs:$rd), (ins simm16:$imm16),
   let Inst{11-8}  = 0x0;
   let Inst{27-12} = imm16;
   let Inst{31-28} = rd;
+  let isAsCheapAsAMove = 1;
+  let isReMaterializable = 1;
 }
 
 def ADD_A32_rr : InstTC32_RR<0x01, 0x01, "add.a", [], AddrRegs, AddrRegs>;
@@ -1712,6 +1836,59 @@ def EQ_A32_rr : InstTC32_RR<0x01, 0x40, "eq.a", [], DataRegs, AddrRegs>;
 def NE_A32_rr : InstTC32_RR<0x01, 0x41, "ne.a", [], DataRegs, AddrRegs>;
 def LT_A32_rr : InstTC32_RR<0x01, 0x42, "lt.a", [], DataRegs, AddrRegs>;
 def GE_A32_rr : InstTC32_RR<0x01, 0x43, "ge.a", [], DataRegs, AddrRegs>;
+} // hasSideEffects = 0
+
+multiclass TriCoreIndexedLoadPats<PatFrags LoadOp, Instruction Inst> {
+  let AddedComplexity = 4 in {
+  def : Pat<(i32 (LoadOp (add DataRegs:$base, DataRegs:$idx))),
+            (Inst (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, 0), 0)>;
+  def : Pat<(i32 (LoadOp (add DataRegs:$base, (shl DataRegs:$idx, uimm2_imm:$n)))),
+            (Inst (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, uimm2_imm:$n), 0)>;
+  }
+  let AddedComplexity = 5 in {
+  def : Pat<(i32 (LoadOp (add fi_base:$fi, DataRegs:$idx))),
+            (Inst (ADDSC_A32 (LEA32 fi_base:$fi, 0), DataRegs:$idx, 0), 0)>;
+  def : Pat<(i32 (LoadOp (add fi_base:$fi, (shl DataRegs:$idx, uimm2_imm:$n)))),
+            (Inst (ADDSC_A32 (LEA32 fi_base:$fi, 0), DataRegs:$idx, uimm2_imm:$n), 0)>;
+  def : Pat<(i32 (LoadOp (add (add fi_base:$fi, simm10_imm:$off), DataRegs:$idx))),
+            (Inst (ADDSC_A32 (LEA32 fi_base:$fi, simm10_imm:$off), DataRegs:$idx, 0), 0)>;
+  def : Pat<(i32 (LoadOp (add (add fi_base:$fi, simm10_imm:$off),
+                              (shl DataRegs:$idx, uimm2_imm:$n)))),
+            (Inst (ADDSC_A32 (LEA32 fi_base:$fi, simm10_imm:$off), DataRegs:$idx, uimm2_imm:$n), 0)>;
+  }
+}
+
+multiclass TriCoreIndexedStorePats<PatFrag StoreOp, Instruction Inst> {
+  let AddedComplexity = 4 in {
+  def : Pat<(StoreOp (i32 DataRegs:$val), (add DataRegs:$base, DataRegs:$idx)),
+            (Inst (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, 0), 0, DataRegs:$val)>;
+  def : Pat<(StoreOp (i32 DataRegs:$val), (add DataRegs:$base, (shl DataRegs:$idx, uimm2_imm:$n))),
+            (Inst (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, uimm2_imm:$n), 0, DataRegs:$val)>;
+  }
+  let AddedComplexity = 5 in {
+  def : Pat<(StoreOp (i32 DataRegs:$val), (add fi_base:$fi, DataRegs:$idx)),
+            (Inst (ADDSC_A32 (LEA32 fi_base:$fi, 0), DataRegs:$idx, 0), 0, DataRegs:$val)>;
+  def : Pat<(StoreOp (i32 DataRegs:$val), (add fi_base:$fi, (shl DataRegs:$idx, uimm2_imm:$n))),
+            (Inst (ADDSC_A32 (LEA32 fi_base:$fi, 0), DataRegs:$idx, uimm2_imm:$n), 0, DataRegs:$val)>;
+  def : Pat<(StoreOp (i32 DataRegs:$val), (add (add fi_base:$fi, simm10_imm:$off), DataRegs:$idx)),
+            (Inst (ADDSC_A32 (LEA32 fi_base:$fi, simm10_imm:$off), DataRegs:$idx, 0), 0, DataRegs:$val)>;
+  def : Pat<(StoreOp (i32 DataRegs:$val), (add (add fi_base:$fi, simm10_imm:$off),
+                                               (shl DataRegs:$idx, uimm2_imm:$n))),
+            (Inst (ADDSC_A32 (LEA32 fi_base:$fi, simm10_imm:$off), DataRegs:$idx, uimm2_imm:$n), 0, DataRegs:$val)>;
+  }
+}
+
+defm : TriCoreIndexedLoadPats<load, LD32_w>;
+defm : TriCoreIndexedLoadPats<sextloadi8, LD32_b>;
+defm : TriCoreIndexedLoadPats<zextloadi8, LD32_bu>;
+defm : TriCoreIndexedLoadPats<extloadi8, LD32_bu>;
+defm : TriCoreIndexedLoadPats<sextloadi16, LD32_h>;
+defm : TriCoreIndexedLoadPats<zextloadi16, LD32_hu>;
+defm : TriCoreIndexedLoadPats<extloadi16, LD32_hu>;
+
+defm : TriCoreIndexedStorePats<store, ST32_w>;
+defm : TriCoreIndexedStorePats<truncstorei8, ST32_b>;
+defm : TriCoreIndexedStorePats<truncstorei16, ST32_h>;
 
 //===----------------------------------------------------------------------===//
 // Packed 16-bit Halfword & Fractional Q-Format DSP Instructions
@@ -2143,13 +2320,33 @@ def : Pat<(i32 (bitconvert (f32 DataRegs:$src))),
           (COPY_TO_REGCLASS DataRegs:$src, DataRegs)>;
 
 def : Pat<(f32 (load DataRegs:$ptr)),
-          (LD32_w (MOV_A32_rd DataRegs:$ptr), 0)>;
+          (LD32_w (MOV_A16_rd DataRegs:$ptr), 0)>;
 def : Pat<(f32 (load (add DataRegs:$ptr, simm10_imm:$off))),
-          (LD32_w (MOV_A32_rd DataRegs:$ptr), simm10_imm:$off)>;
+          (LD32_w (MOV_A16_rd DataRegs:$ptr), simm10_imm:$off)>;
 def : Pat<(store (f32 DataRegs:$val), DataRegs:$ptr),
-          (ST32_w (MOV_A32_rd DataRegs:$ptr), 0, DataRegs:$val)>;
+          (ST32_w (MOV_A16_rd DataRegs:$ptr), 0, DataRegs:$val)>;
 def : Pat<(store (f32 DataRegs:$val), (add DataRegs:$ptr, simm10_imm:$off)),
-          (ST32_w (MOV_A32_rd DataRegs:$ptr), simm10_imm:$off, DataRegs:$val)>;
+          (ST32_w (MOV_A16_rd DataRegs:$ptr), simm10_imm:$off, DataRegs:$val)>;
+let AddedComplexity = 4 in {
+def : Pat<(f32 (load (add DataRegs:$base, DataRegs:$idx))),
+          (LD32_w (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, 0), 0)>;
+def : Pat<(f32 (load (add DataRegs:$base, (shl DataRegs:$idx, uimm2_imm:$n)))),
+          (LD32_w (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, uimm2_imm:$n), 0)>;
+def : Pat<(store (f32 DataRegs:$val), (add DataRegs:$base, DataRegs:$idx)),
+          (ST32_w (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, 0), 0, DataRegs:$val)>;
+def : Pat<(store (f32 DataRegs:$val), (add DataRegs:$base, (shl DataRegs:$idx, uimm2_imm:$n))),
+          (ST32_w (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, uimm2_imm:$n), 0, DataRegs:$val)>;
+}
+let AddedComplexity = 5 in {
+def : Pat<(f32 (load (add fi_base:$fi, DataRegs:$idx))),
+          (LD32_w (ADDSC_A32 (LEA32 fi_base:$fi, 0), DataRegs:$idx, 0), 0)>;
+def : Pat<(f32 (load (add fi_base:$fi, (shl DataRegs:$idx, uimm2_imm:$n)))),
+          (LD32_w (ADDSC_A32 (LEA32 fi_base:$fi, 0), DataRegs:$idx, uimm2_imm:$n), 0)>;
+def : Pat<(store (f32 DataRegs:$val), (add fi_base:$fi, DataRegs:$idx)),
+          (ST32_w (ADDSC_A32 (LEA32 fi_base:$fi, 0), DataRegs:$idx, 0), 0, DataRegs:$val)>;
+def : Pat<(store (f32 DataRegs:$val), (add fi_base:$fi, (shl DataRegs:$idx, uimm2_imm:$n))),
+          (ST32_w (ADDSC_A32 (LEA32 fi_base:$fi, 0), DataRegs:$idx, uimm2_imm:$n), 0, DataRegs:$val)>;
+}
 
 let Predicates = [HasFPU, OptForSize], AddedComplexity = 2 in {
 def : Pat<(f32 (load DataRegs:$ptr)),
@@ -2303,13 +2500,33 @@ def FTODF : InstTC18_DF_Unary<0x29, "ftodf", ExtRegs, DataRegs,
     [(set (f64 ExtRegs:$rd), (fpextend (f32 DataRegs:$rs1)))]>;
 
 def : Pat<(f64 (load DataRegs:$ptr)),
-          (LD32_d (MOV_A32_rd DataRegs:$ptr), 0)>;
+          (LD32_d (MOV_A16_rd DataRegs:$ptr), 0)>;
 def : Pat<(f64 (load (add DataRegs:$ptr, simm10_imm:$off))),
-          (LD32_d (MOV_A32_rd DataRegs:$ptr), simm10_imm:$off)>;
+          (LD32_d (MOV_A16_rd DataRegs:$ptr), simm10_imm:$off)>;
 def : Pat<(store (f64 ExtRegs:$val), DataRegs:$ptr),
-          (ST32_d (MOV_A32_rd DataRegs:$ptr), 0, ExtRegs:$val)>;
+          (ST32_d (MOV_A16_rd DataRegs:$ptr), 0, ExtRegs:$val)>;
 def : Pat<(store (f64 ExtRegs:$val), (add DataRegs:$ptr, simm10_imm:$off)),
-          (ST32_d (MOV_A32_rd DataRegs:$ptr), simm10_imm:$off, ExtRegs:$val)>;
+          (ST32_d (MOV_A16_rd DataRegs:$ptr), simm10_imm:$off, ExtRegs:$val)>;
+let AddedComplexity = 4 in {
+def : Pat<(f64 (load (add DataRegs:$base, DataRegs:$idx))),
+          (LD32_d (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, 0), 0)>;
+def : Pat<(f64 (load (add DataRegs:$base, (shl DataRegs:$idx, uimm2_imm:$n)))),
+          (LD32_d (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, uimm2_imm:$n), 0)>;
+def : Pat<(store (f64 ExtRegs:$val), (add DataRegs:$base, DataRegs:$idx)),
+          (ST32_d (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, 0), 0, ExtRegs:$val)>;
+def : Pat<(store (f64 ExtRegs:$val), (add DataRegs:$base, (shl DataRegs:$idx, uimm2_imm:$n))),
+          (ST32_d (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, uimm2_imm:$n), 0, ExtRegs:$val)>;
+}
+let AddedComplexity = 5 in {
+def : Pat<(f64 (load (add fi_base:$fi, DataRegs:$idx))),
+          (LD32_d (ADDSC_A32 (LEA32 fi_base:$fi, 0), DataRegs:$idx, 0), 0)>;
+def : Pat<(f64 (load (add fi_base:$fi, (shl DataRegs:$idx, uimm2_imm:$n)))),
+          (LD32_d (ADDSC_A32 (LEA32 fi_base:$fi, 0), DataRegs:$idx, uimm2_imm:$n), 0)>;
+def : Pat<(store (f64 ExtRegs:$val), (add fi_base:$fi, DataRegs:$idx)),
+          (ST32_d (ADDSC_A32 (LEA32 fi_base:$fi, 0), DataRegs:$idx, 0), 0, ExtRegs:$val)>;
+def : Pat<(store (f64 ExtRegs:$val), (add fi_base:$fi, (shl DataRegs:$idx, uimm2_imm:$n))),
+          (ST32_d (ADDSC_A32 (LEA32 fi_base:$fi, 0), DataRegs:$idx, uimm2_imm:$n), 0, ExtRegs:$val)>;
+}
 
 let isPseudo = 1, usesCustomInserter = 1 in
 def SEL64_PSEUDO : InstTC32<(outs ExtRegs:$rd),

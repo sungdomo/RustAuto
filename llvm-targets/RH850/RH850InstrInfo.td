@@ -123,6 +123,8 @@ def HI16_XFORM : SDNodeXForm<imm, [{
 
 def OptForSize : Predicate<"CurDAG->shouldOptForSize()">;
 
+def fi_base : ComplexPattern<i32, 1, "SelectFIBase", [frameindex], []>;
+
 //===----------------------------------------------------------------------===//
 // Pseudo Instructions
 //===----------------------------------------------------------------------===//
@@ -157,6 +159,7 @@ def MOV16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg1),
   let Inst{10-5}  = 0b000000;
   let Inst{4-0}   = reg1;
   let isAsCheapAsAMove = 1;
+  let hasSideEffects = 0;
 }
 
 let AddedComplexity = 2 in
@@ -184,7 +187,7 @@ def ADD16_ri : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, simm5:$imm5),
   let Inst{4-0}   = imm5;
 }
 
-let Uses = [R30], mayLoad = 1 in
+let Uses = [R30], mayLoad = 1, hasSideEffects = 0 in
 def SLD16_w : InstRH16<(outs GPR:$reg2), (ins uimm7_w:$disp),
                        "sld.w $disp[ep], $reg2", []> {
   bits<5> reg2;
@@ -195,7 +198,7 @@ def SLD16_w : InstRH16<(outs GPR:$reg2), (ins uimm7_w:$disp),
   let Inst{0}     = 0;
 }
 
-let Uses = [R30], mayStore = 1 in
+let Uses = [R30], mayStore = 1, hasSideEffects = 0 in
 def SST16_w : InstRH16<(outs), (ins GPR:$reg2, uimm7_w:$disp),
                        "sst.w $reg2, $disp[ep]", []> {
   bits<5> reg2;
@@ -206,7 +209,7 @@ def SST16_w : InstRH16<(outs), (ins GPR:$reg2, uimm7_w:$disp),
   let Inst{0}     = 1;
 }
 
-let Uses = [R30], mayLoad = 1 in {
+let Uses = [R30], mayLoad = 1, hasSideEffects = 0 in {
 def SLD16_b : InstRH16<(outs GPR:$reg2), (ins uimm7_ep:$disp),
                        "sld.b $disp[ep], $reg2", []> {
   bits<5> reg2;
@@ -244,7 +247,7 @@ def SLD16_hu : InstRH16<(outs GPR:$reg2), (ins uimm5_h_ep:$disp),
 }
 } // Uses = [R30], mayLoad = 1
 
-let Uses = [R30], mayStore = 1 in {
+let Uses = [R30], mayStore = 1, hasSideEffects = 0 in {
 def SST16_b : InstRH16<(outs), (ins GPR:$reg2, uimm7_ep:$disp),
                        "sst.b $reg2, $disp[ep]", []> {
   bits<5> reg2;
@@ -320,6 +323,7 @@ def XOR16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
   let Inst{4-0}   = reg1;
 }
 
+let hasSideEffects = 0 in {
 def CMP16_rr : InstRH16<(outs), (ins GPR:$lhs, GPR:$rhs),
                         "cmp $rhs, $lhs", []> {
   bits<5> lhs;
@@ -368,6 +372,7 @@ def SUBR16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
   let Inst{10-5}  = 0b001100;
   let Inst{4-0}   = reg1;
 }
+} // hasSideEffects = 0
 
 let AddedComplexity = 2 in {
 def SHL16_ri : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, uimm5:$imm5),
@@ -439,6 +444,7 @@ let AddedComplexity = 3 in
 def : Pat<(xor GPR:$reg1, -1), (NOT16_rr GPR:$reg1)>;
 def : Pat<(sub 0, GPR:$reg2), (SUBR16_rr GPR:$reg2, (i32 R0))>;
 
+let hasSideEffects = 0 in
 class InstRH16_Ext<bits<11> op, string mnemonic>
     : InstRH16<(outs GPR:$reg1_out), (ins GPR:$reg1),
                !strconcat(mnemonic, " $reg1_out"), []> {
@@ -461,7 +467,7 @@ def : Pat<(and GPR:$reg1, 255),   (ZXB16 GPR:$reg1)>;
 def : Pat<(and GPR:$reg1, 65535), (ZXH16 GPR:$reg1)>;
 }
 
-let Uses = [PSW] in {
+let Uses = [PSW], hasSideEffects = 0 in {
 def SETF32 : InstRH32<(outs GPR:$reg2), (ins cond4:$cc),
                       "setf $cc, $reg2", []> {
   bits<5> reg2;
@@ -512,7 +518,7 @@ def CMOV64_PSEUDO : InstRH32<(outs GPR64:$dst),
 }
 } // Uses = [PSW]
 
-let Uses = [PSW], Defs = [PSW] in {
+let Uses = [PSW], Defs = [PSW], hasSideEffects = 0 in {
 def ADF32_rrr : InstRH32<(outs GPR:$reg3),
                          (ins cond4:$cc, GPR:$reg1, GPR:$reg2),
                          "adf $cc, $reg1, $reg2, $reg3", []> {
@@ -555,6 +561,7 @@ def JMP_r : InstRH16<(outs), (ins GPR:$reg1), "jmp [$reg1]", []> {
   let isIndirectBranch = 1;
   let isTerminator = 1;
   let isBarrier = 1;
+  let hasSideEffects = 0;
 }
 
 def : Pat<(brind (i32 GPR:$reg1)), (JMP_r GPR:$reg1)>;
@@ -566,7 +573,7 @@ def RET_LP : InstRH16<(outs), (ins), "jmp [r31]", [(RH850RetGlue)]> {
   let Inst{4-0}   = 31;
 }
 
-let Uses = [PSW] in
+let Uses = [PSW], hasSideEffects = 0 in
 class InstRH_Bcond<bits<4> cc, string mnemonic>
     : InstRH16<(outs), (ins brtarget9:$disp),
                !strconcat(mnemonic, " $disp"), []> {
@@ -597,9 +604,10 @@ def BGT16  : InstRH_Bcond<0xF, "bgt">;
 def BR16   : InstRH_Bcond<0x5, "br"> {
   let isBarrier = 1;
   let Uses = [];
+  let Pattern = [(br bb:$disp)];
 }
 
-let Uses = [PSW] in
+let Uses = [PSW], hasSideEffects = 0 in
 class InstRH_Bcond32<bits<4> cc, string mnemonic>
     : InstRH32<(outs), (ins brtarget17:$disp),
                !strconcat(mnemonic, " $disp"), []> {
@@ -701,6 +709,7 @@ def MUL32_rr : InstRH32<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
   let Inst{4-0}   = reg1;
 }
 
+let hasSideEffects = 0 in {
 def MUL32_rrr : InstRH32<(outs GPR:$reg2, GPR:$reg3),
                          (ins GPR:$reg2_in, GPR:$reg1),
                          "mul $reg1, $reg2, $reg3", []> {
@@ -728,6 +737,7 @@ def MULU32_rrr : InstRH32<(outs GPR:$reg2, GPR:$reg3),
   let Inst{10-5}  = 0b111111;
   let Inst{4-0}   = reg1;
 }
+} // hasSideEffects = 0
 
 def DIV32_rr : InstRH32<(outs GPR:$reg2_out, GPR:$reg3),
                         (ins GPR:$reg1, GPR:$reg2),
@@ -883,6 +893,7 @@ def ROTL32_rr : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2, GPR:$reg1),
   let Inst{4-0}   = reg1;
 }
 
+let hasSideEffects = 0 in
 class InstRH_ByteSearch<bits<11> subop, string mnemonic>
     : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2),
                !strconcat(mnemonic, " $reg2, $reg3"), []> {
@@ -903,6 +914,7 @@ def SCH1R32_r : InstRH_ByteSearch<0x362, "sch1r">;
 def SCH0L32_r : InstRH_ByteSearch<0x364, "sch0l">;
 def SCH1L32_r : InstRH_ByteSearch<0x366, "sch1l">;
 
+let hasSideEffects = 0 in {
 def BINS32 : InstRH32<(outs GPR:$reg2_out),
                       (ins GPR:$reg2, GPR:$reg1, uimm5:$pos, uimm5:$width),
                       "bins $reg1, $pos, $width, $reg2_out", []> {
@@ -942,6 +954,7 @@ def MACU32 : InstRH32<(outs GPR64:$reg4),
   let Inst{10-5}  = 0b111111;
   let Inst{4-0}   = reg1;
 }
+} // hasSideEffects = 0
 
 let isCall = 1, hasSideEffects = 1 in
 def CALLT16 : InstRH16<(outs), (ins uimm6:$imm6), "callt $imm6", []> {
@@ -985,6 +998,7 @@ def SATSUB32_rrr : InstRH32<(outs GPR:$reg3), (ins GPR:$reg2, GPR:$reg1),
 
 def : Pat<(bswap GPR:$reg2), (BSW32_r GPR:$reg2)>;
 
+let hasSideEffects = 0 in {
 def MOVHI32_ri : InstRH32<(outs GPR:$reg2), (ins GPR:$reg1, uimm16:$imm16),
                           "movhi $imm16, $reg1, $reg2", []> {
   bits<5>  reg1;
@@ -994,6 +1008,7 @@ def MOVHI32_ri : InstRH32<(outs GPR:$reg2), (ins GPR:$reg1, uimm16:$imm16),
   let Inst{15-11} = reg2;
   let Inst{10-5}  = 0b110010;
   let Inst{4-0}   = reg1;
+  let isAsCheapAsAMove = 1;
 }
 
 def MOVEA32_ri : InstRH32<(outs GPR:$reg2), (ins GPR:$reg1, simm16:$imm16),
@@ -1005,13 +1020,22 @@ def MOVEA32_ri : InstRH32<(outs GPR:$reg2), (ins GPR:$reg1, simm16:$imm16),
   let Inst{15-11} = reg2;
   let Inst{10-5}  = 0b110001;
   let Inst{4-0}   = reg1;
+  let isAsCheapAsAMove = 1;
 }
+} // hasSideEffects = 0
 
-let AddedComplexity = 2 in
+let AddedComplexity = 1 in
+def : Pat<(i32 simm16_imm:$imm16),
+          (MOVEA32_ri (i32 R0), simm16_imm:$imm16)>;
+
+let AddedComplexity = 2 in {
+def : Pat<(i32 hi16_imm:$imm),
+          (MOVHI32_ri (i32 R0), (HI16_XFORM imm:$imm))>;
 def : Pat<(add GPR:$reg1, hi16_imm:$imm),
           (MOVHI32_ri GPR:$reg1, (HI16_XFORM imm:$imm))>;
+}
 
-def JR32 : InstRH32<(outs), (ins brtarget22:$disp), "jr $disp", [(br bb:$disp)]> {
+def JR32 : InstRH32<(outs), (ins brtarget22:$disp), "jr $disp", []> {
   bits<22> disp;
   let Inst{31-17} = disp{15-1};
   let Inst{16}    = 0;
@@ -1021,6 +1045,7 @@ def JR32 : InstRH32<(outs), (ins brtarget22:$disp), "jr $disp", [(br bb:$disp)]>
   let isBranch = 1;
   let isTerminator = 1;
   let isBarrier = 1;
+  let hasSideEffects = 0;
 }
 
 let Defs = [R31], isCall = 1 in {
@@ -1058,6 +1083,7 @@ class InstRH_LD<bits<6> op, string mnemonic>
   let Inst{10-5}  = op;
   let Inst{4-0}   = reg1;
   let mayLoad = 1;
+  let hasSideEffects = 0;
 }
 
 class InstRH_ST<bits<6> op, string mnemonic>
@@ -1071,6 +1097,7 @@ class InstRH_ST<bits<6> op, string mnemonic>
   let Inst{10-5}  = op;
   let Inst{4-0}   = reg1;
   let mayStore = 1;
+  let hasSideEffects = 0;
 }
 
 class InstRH_LD_DispBit16<bits<6> op, bit disp0, string mnemonic>
@@ -1085,6 +1112,7 @@ class InstRH_LD_DispBit16<bits<6> op, bit disp0, string mnemonic>
   let Inst{10-5}  = op;
   let Inst{4-0}   = reg1;
   let mayLoad = 1;
+  let hasSideEffects = 0;
 }
 
 class InstRH_ST_DispBit16<bits<6> op, bit disp0, string mnemonic>
@@ -1099,6 +1127,7 @@ class InstRH_ST_DispBit16<bits<6> op, bit disp0, string mnemonic>
   let Inst{10-5}  = op;
   let Inst{4-0}   = reg1;
   let mayStore = 1;
+  let hasSideEffects = 0;
 }
 
 def LD32_w  : InstRH_LD_DispBit16<0b111001, 1, "ld.w">;
@@ -1115,6 +1144,7 @@ def LD32_bu : InstRH32<(outs GPR:$reg2), (ins GPR:$reg1, simm16:$disp),
   let Inst{5}     = disp{0};
   let Inst{4-0}   = reg1;
   let mayLoad = 1;
+  let hasSideEffects = 0;
 }
 def LD32_h  : InstRH_LD_DispBit16<0b111001, 0, "ld.h">;
 def LD32_hu : InstRH_LD_DispBit16<0b111111, 1, "ld.hu">;
@@ -1784,7 +1814,7 @@ def TRFSR32 : InstRH32<(outs), (ins), "trfsr", []> {
   let Inst{15-0}  = 0x07E0;
 }
 
-let Uses = [FPSR] in {
+let Uses = [FPSR], hasSideEffects = 0 in {
 def CMOVF_S32 : InstRH32<(outs GPR:$reg3),
                          (ins uimm3:$fcbit, GPR:$reg1, GPR:$reg2),
                          "cmovf.s $fcbit, $reg1, $reg2, $reg3", []> {
@@ -2026,7 +2056,7 @@ def : Pat<(store (f32 GPR:$val), (add GPR:$ptr, simm16_even_imm:$disp)),
 // 48-bit Core Instructions
 //===----------------------------------------------------------------------===//
 
-let mayLoad = 1 in
+let mayLoad = 1, hasSideEffects = 0 in
 def LD48_dw : InstRH48<(outs GPR64:$reg3), (ins GPR:$reg1, simm23:$disp),
                        "ld.dw $disp[$reg1], $reg3", []> {
   bits<5>  reg1;
@@ -2040,7 +2070,7 @@ def LD48_dw : InstRH48<(outs GPR64:$reg3), (ins GPR:$reg1, simm23:$disp),
   let Inst{4-0}   = reg1;
 }
 
-let mayStore = 1 in
+let mayStore = 1, hasSideEffects = 0 in
 def ST48_dw : InstRH48<(outs), (ins GPR64:$reg3, GPR:$reg1, simm23:$disp),
                        "st.dw $reg3, $disp[$reg1]", []> {
   bits<5>  reg1;

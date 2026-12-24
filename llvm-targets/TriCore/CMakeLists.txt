@@ -15,6 +15,7 @@ add_public_tablegen_target(TriCoreCommonTableGen)
 
 add_llvm_target(TriCoreCodeGen
   TriCoreAsmPrinter.cpp
+  TriCoreCompressInstPass.cpp
   TriCoreFrameLowering.cpp
   TriCoreISelDAGToDAG.cpp
   TriCoreISelLowering.cpp

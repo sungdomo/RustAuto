@@ -231,6 +231,70 @@ public:
     return nullptr;
   }
 
+  bool SelectFIAddrImpl(SDValue Addr, SDValue &Base, SDValue &Offset,
+                        unsigned AlignMask, bool Is23Bit) {
+    SDLoc dl(Addr);
+    auto fits = [&](int64_t Imm) {
+      return (Imm & AlignMask) == 0 && (Is23Bit ? isInt<23>(Imm) : isInt<16>(Imm));
+    };
+    if (auto *FIN = dyn_cast<FrameIndexSDNode>(Addr)) {
+      Base = CurDAG->getTargetFrameIndex(FIN->getIndex(), MVT::i32);
+      Offset = CurDAG->getTargetConstant(0, dl, MVT::i32);
+      return true;
+    }
+    if (Addr.getOpcode() == ISD::ADD) {
+      if (auto *FIN = dyn_cast<FrameIndexSDNode>(Addr.getOperand(0))) {
+        if (auto *CN = dyn_cast<ConstantSDNode>(Addr.getOperand(1))) {
+          int64_t Imm = CN->getSExtValue();
+          if (fits(Imm)) {
+            Base = CurDAG->getTargetFrameIndex(FIN->getIndex(), MVT::i32);
+            Offset = CurDAG->getTargetConstant(Imm, dl, MVT::i32);
+            return true;
+          }
+        }
+      }
+      if (auto *FIN = dyn_cast<FrameIndexSDNode>(Addr.getOperand(1))) {
+        if (auto *CN = dyn_cast<ConstantSDNode>(Addr.getOperand(0))) {
+          int64_t Imm = CN->getSExtValue();
+          if (fits(Imm)) {
+            Base = CurDAG->getTargetFrameIndex(FIN->getIndex(), MVT::i32);
+            Offset = CurDAG->getTargetConstant(Imm, dl, MVT::i32);
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  bool SelectFIAddr(SDValue Addr, SDValue &Base, SDValue &Offset) {
+    return SelectFIAddrImpl(Addr, Base, Offset, 0, false);
+  }
+  bool SelectFIAddrEven(SDValue Addr, SDValue &Base, SDValue &Offset) {
+    return SelectFIAddrImpl(Addr, Base, Offset, 1, false);
+  }
+  bool SelectFIAddrWord(SDValue Addr, SDValue &Base, SDValue &Offset) {
+    return SelectFIAddrImpl(Addr, Base, Offset, 3, true);
+  }
+
+  SDNode *emitImm32(const SDLoc &dl, EVT VT, uint32_t Bits) {
+    int32_t SBits = static_cast<int32_t>(Bits);
+    if (isInt<5>(SBits))
+      return CurDAG->getMachineNode(
+          RH850::MOV16_ri, dl, VT,
+          CurDAG->getTargetConstant(SBits, dl, MVT::i32));
+    if (isInt<16>(SBits))
+      return CurDAG->getMachineNode(
+          RH850::MOVEA32_ri, dl, VT, CurDAG->getRegister(RH850::R0, MVT::i32),
+          CurDAG->getTargetConstant(SBits, dl, MVT::i32));
+    if ((Bits & 0xFFFFu) == 0 && Bits != 0)
+      return CurDAG->getMachineNode(
+          RH850::MOVHI32_ri, dl, VT, CurDAG->getRegister(RH850::R0, MVT::i32),
+          CurDAG->getTargetConstant((Bits >> 16) & 0xFFFFu, dl, MVT::i32));
+    return CurDAG->getMachineNode(
+        RH850::MOV48_ri, dl, VT, CurDAG->getTargetConstant(Bits, dl, MVT::i32));
+  }
+
   void Select(SDNode *N) override {
     if (N->isMachineOpcode()) {
       N->setNodeId(-1);
@@ -243,7 +307,7 @@ public:
       int FI = cast<FrameIndexSDNode>(N)->getIndex();
       SDValue TFI = CurDAG->getTargetFrameIndex(FI, MVT::i32);
       SDValue Zero = CurDAG->getTargetConstant(0, dl, MVT::i32);
-      ReplaceNode(N, CurDAG->getMachineNode(RH850::ADDI32_ri, dl, MVT::i32,
+      ReplaceNode(N, CurDAG->getMachineNode(RH850::MOVEA32_ri, dl, MVT::i32,
                                             TFI, Zero));
       return;
     }
@@ -392,9 +456,7 @@ public:
       SDNode *Sub1 = CurDAG->getMachineNode(
           RH850::ADDI32_ri, dl, MVT::i32, MVT::Glue, SDValue(Sch, 0),
           CurDAG->getTargetConstant(-1, dl, MVT::i32));
-      SDNode *C32 = CurDAG->getMachineNode(
-          RH850::MOV48_ri, dl, MVT::i32,
-          CurDAG->getTargetConstant(32, dl, MVT::i32));
+      SDNode *C32 = emitImm32(dl, MVT::i32, 32);
       SDValue CC_S = CurDAG->getTargetConstant(0x4, dl, MVT::i32);
       ReplaceNode(N, CurDAG->getMachineNode(
                          RH850::CMOV32_rrr, dl, MVT::i32,
@@ -419,18 +481,7 @@ public:
         uint32_t LoBits = static_cast<uint32_t>(Bits);
         uint32_t HiBits = static_cast<uint32_t>(Bits >> 32);
         auto makeConst32 = [&](uint32_t W) -> SDValue {
-          int32_t SW = static_cast<int32_t>(W);
-          if (isInt<5>(SW))
-            return SDValue(
-                CurDAG->getMachineNode(
-                    RH850::MOV16_ri, dl, MVT::i32,
-                    CurDAG->getTargetConstant(SW, dl, MVT::i32)),
-                0);
-          return SDValue(
-              CurDAG->getMachineNode(
-                  RH850::MOV48_ri, dl, MVT::i32,
-                  CurDAG->getTargetConstant(W, dl, MVT::i32)),
-              0);
+          return SDValue(emitImm32(dl, MVT::i32, W), 0);
         };
         SDValue Lo = makeConst32(LoBits);
         SDValue Hi = makeConst32(HiBits);
@@ -446,16 +497,7 @@ public:
       }
       uint32_t Bits = static_cast<uint32_t>(
           CFP->getValueAPF().bitcastToAPInt().getZExtValue());
-      int32_t SBits = static_cast<int32_t>(Bits);
-      if (isInt<5>(SBits)) {
-        ReplaceNode(N, CurDAG->getMachineNode(
-                           RH850::MOV16_ri, dl, MVT::f32,
-                           CurDAG->getTargetConstant(SBits, dl, MVT::i32)));
-        return;
-      }
-      ReplaceNode(N, CurDAG->getMachineNode(
-                         RH850::MOV48_ri, dl, MVT::f32,
-                         CurDAG->getTargetConstant(Bits, dl, MVT::i32)));
+      ReplaceNode(N, emitImm32(dl, MVT::f32, Bits));
       return;
     }
     case ISD::OR: {
@@ -466,7 +508,41 @@ public:
       break;
     }
     case ISD::LOAD: {
+      auto *LD = cast<LoadSDNode>(N);
       EVT VT = N->getValueType(0);
+      if (LD->isUnindexed() && (VT == MVT::i32 || VT == MVT::f32 || VT == MVT::f64)) {
+        SDValue Base, Off;
+        if (VT == MVT::f64 && SelectFIAddrWord(LD->getBasePtr(), Base, Off)) {
+          MachineSDNode *Res = CurDAG->getMachineNode(
+              RH850::LD48_dw, dl, VT, MVT::Other, {Base, Off, LD->getChain()});
+          CurDAG->setNodeMemRefs(Res, {LD->getMemOperand()});
+          ReplaceNode(N, Res);
+          return;
+        }
+        if (VT != MVT::f64) {
+          EVT MemVT = LD->getMemoryVT();
+          ISD::LoadExtType Ext = LD->getExtensionType();
+          unsigned Opc = 0;
+          bool EvenOnly = false;
+          if (MemVT == MVT::i32 || VT == MVT::f32) {
+            Opc = RH850::LD32_w;
+            EvenOnly = true;
+          } else if (MemVT == MVT::i8) {
+            Opc = (Ext == ISD::SEXTLOAD) ? RH850::LD32_b : RH850::LD32_bu;
+          } else if (MemVT == MVT::i16) {
+            Opc = (Ext == ISD::SEXTLOAD) ? RH850::LD32_h : RH850::LD32_hu;
+            EvenOnly = true;
+          }
+          if (Opc && (EvenOnly ? SelectFIAddrEven(LD->getBasePtr(), Base, Off)
+                               : SelectFIAddr(LD->getBasePtr(), Base, Off))) {
+            MachineSDNode *Res = CurDAG->getMachineNode(
+                Opc, dl, VT, MVT::Other, {Base, Off, LD->getChain()});
+            CurDAG->setNodeMemRefs(Res, {LD->getMemOperand()});
+            ReplaceNode(N, Res);
+            return;
+          }
+        }
+      }
       if (Subtarget->hasSIMD() && (VT == MVT::v4f32 || VT == MVT::v4i32)) {
         auto *LD = cast<LoadSDNode>(N);
         SDValue Chain = LD->getChain();
@@ -519,6 +595,35 @@ public:
     }
     case ISD::STORE: {
       auto *ST = cast<StoreSDNode>(N);
+      EVT MemVT = ST->getMemoryVT();
+      if (ST->isUnindexed()) {
+        SDValue Base, Off;
+        if (MemVT == MVT::f64 && SelectFIAddrWord(ST->getBasePtr(), Base, Off)) {
+          MachineSDNode *Res = CurDAG->getMachineNode(
+              RH850::ST48_dw, dl, MVT::Other, {ST->getValue(), Base, Off, ST->getChain()});
+          CurDAG->setNodeMemRefs(Res, {ST->getMemOperand()});
+          ReplaceNode(N, Res);
+          return;
+        }
+        if (MemVT == MVT::i8 || MemVT == MVT::i16 || MemVT == MVT::i32 || MemVT == MVT::f32) {
+          unsigned Opc = RH850::ST32_w;
+          bool EvenOnly = true;
+          if (MemVT == MVT::i8) {
+            Opc = RH850::ST32_b;
+            EvenOnly = false;
+          } else if (MemVT == MVT::i16) {
+            Opc = RH850::ST32_h;
+          }
+          if (EvenOnly ? SelectFIAddrEven(ST->getBasePtr(), Base, Off)
+                       : SelectFIAddr(ST->getBasePtr(), Base, Off)) {
+            MachineSDNode *Res = CurDAG->getMachineNode(
+                Opc, dl, MVT::Other, {ST->getValue(), Base, Off, ST->getChain()});
+            CurDAG->setNodeMemRefs(Res, {ST->getMemOperand()});
+            ReplaceNode(N, Res);
+            return;
+          }
+        }
+      }
       EVT VT = ST->getValue().getValueType();
       if (Subtarget->hasSIMD() && (VT == MVT::v4f32 || VT == MVT::v4i32)) {
         SDValue Chain = ST->getChain();

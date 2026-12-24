@@ -41,9 +41,11 @@ enum NodeType : unsigned {
 
 FunctionPass *createTriCoreISelDag(TriCoreTargetMachine &TM,
                                    CodeGenOptLevel OptLevel);
+FunctionPass *createTriCoreCompressInstPass();
 
 void initializeTriCoreAsmPrinterPass(PassRegistry &);
 void initializeTriCoreDAGToDAGISelLegacyPass(PassRegistry &);
+void initializeTriCoreCompressInstPassPass(PassRegistry &);
 
 } // end namespace llvm
 

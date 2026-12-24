@@ -50,7 +50,8 @@ def : InstRW<[WriteTC18ALU], (instregex
   "^ABS32_r$", "^MIN32_rr$", "^MINU32_rr$", "^MAX32_rr$", "^MAXU32_rr$",
   "^ADDS32_rr$", "^ADDSU32_rr$", "^SUBS32_rr$", "^SUBSU32_rr$",
   "^AND32_rr$", "^OR32_rr$", "^XOR32_rr$",
-  "^SH32_rr$", "^SHA32_rr$",
+  "^SH32_rr$", "^SHA32_rr$", "^SH32_ri$", "^SHA32_ri$",
+  "^AND32_ri$", "^OR32_ri$", "^XOR32_ri$",
   "^EQ32_rr$", "^NE32_rr$", "^LT32_rr$", "^LTU32_rr$",
   "^SEL32_rrr$", "^SELN32_rrr$",
   "^CADD32_rrr$", "^CADDN32_rrr$", "^CSUB32_rrr$", "^CSUBN32_rrr$",
@@ -93,6 +94,7 @@ def : InstRW<[WriteTC18Store], (instregex "^ST16_", "^ST32_",
 def : InstRW<[WriteTC18Br], (instrs
   RET16, RFE16, RFM32, RFH32, SYSCALL32, HVCALL32,
   J32, JEQ32_rr, JNE32_rr, JLT32_rr, JLTU32_rr, JGE32_rr, JGEU32_rr,
+  JEQ32_ri, JNE32_ri, JLT32_ri, JLTU32_ri, JGE32_ri, JGEU32_ri,
   LOOP32, LOOPU32,
   CALL32, CALLI32_a, JI16_a
 )>;
