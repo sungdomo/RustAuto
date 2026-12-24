@@ -89,6 +89,7 @@ Verified on physical **Infineon AURIX TriBoard TC4X9 (`TC4D9XP`, `CPU_ID = 0x00c
 | Dual-Core `CPU0+CPU1` SMP HIL (`hil-tc4d9-smp.py`) | **12/12 PASS** (`swap.w`+`dsync` lock `4000`, per-core `errno` `101`/`202`, concurrent heap `64`/`64`, concurrent C++17 EH `210`/`2100`, `rustauto-atomic64` `0x2_0000_07b0` carry) |
 | Rust `std` & `panic=unwind` HIL (`hil-tc4d9-std.py`) | **10/10 PASS** (`core_id=0`, `Vec`/`Box`/`HashMap`/`BTreeMap` `1489`, 64B `alloc`, `Mutex`/`RwLock`/`OnceLock`/`TLS` `176`, `println!`, LIFO `Drop` `catch_unwind` `0x321`, `resume_unwind` `99`, 40× >32-CSA loop `20`, `f64` DFPU `63`; TC1.8 `PCXI.UL` bit-20 fix verified) |
 | Dual-Core `CPU0+CPU1` Rust `std` SMP HIL (`hil-tc4d9-std-smp.py`) | **12/12 PASS** (`core_id` `0`/`1`, `Mutex` `4000`, `RwLock` `2000`, `OnceLock` `0x777`, per-core `thread_local!` `101`/`202`, concurrent `Box`/`Vec` heap `64`/`64`, concurrent `catch_unwind`+`Drop` `210`/`2100`; `DIV`/`DIV.U` `Inst{19-16}=0x1` fix verified) |
+| Vendor Baseline (`bench-vendor.py`, see `BENCHMARKS.md`) | **PASS** (TC4D9XP vs **AURIX GCC 11.3.1 `-O2`**: Clang `-O2` **`-3.7%`**, `rustc -O2` **`-2.4%`**, 4/4 bit-exact checksums; G4MH size vs **CC-RH V2.08.00**: Clang `-Oz` `1,110 B` vs `-Ospeed` `1,454 B` / `-Osize` `828 B`) |
 
 ## 7. Standalone C11 / C++17 Toolchain & Runtime
 
