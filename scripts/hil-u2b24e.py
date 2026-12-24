@@ -103,6 +103,18 @@ def decode_mailbox(mode: str, raw: bytes) -> bool:
             f"guest_post=0x{guest_post:x} status=0x{status:08x}"
         )
         return magic == 0x52484856 and status == 1
+    if mode == "std":
+        fields = struct.unpack_from("<11I", raw, 0)
+        (
+            magic, ver, coll, aligned, sync_tls, println_ok,
+            unwind_trace, resume_ok, stress_caught, dfpu_int, status,
+        ) = fields
+        print(
+            f"  magic=0x{magic:08x} ver={ver} collections={coll} aligned={aligned} "
+            f"sync_tls={sync_tls} println={println_ok} unwind_trace=0x{unwind_trace:04x} "
+            f"resume={resume_ok} stress={stress_caught} dfpu={dfpu_int} status=0x{status:08x}"
+        )
+        return magic == 0x52485354 and status == 1
     raise ValueError(f"Unknown mode: {mode}")
 
 
@@ -145,7 +157,7 @@ def run_gdb(elf_path: str, target: str, mode: str, segs, syms):
 def main():
     ap = argparse.ArgumentParser(description="RAM-only RH850/U2B24E HIL runner")
     ap.add_argument("--elf", required=True, help="Path to RAM-only RH850/U2B24E ELF")
-    ap.add_argument("--mode", choices=["base", "ext", "hv"], default="base")
+    ap.add_argument("--mode", choices=["base", "ext", "hv", "std"], default="base")
     ap.add_argument("--backend", choices=["dry-run", "winidea", "gdb"], default="dry-run")
     ap.add_argument("--workspace", default="", help="winIDEA workspace (.xjrf)")
     ap.add_argument("--gdb-target", default="localhost:2331", help="GDB server host:port")

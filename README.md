@@ -83,7 +83,7 @@ Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream
 | :--- | :---: | :--- |
 | **Compiler & Linker Parity** | **PASS (Host)** | `BranchRelaxation`, `byval`/`sret`/varargs/dynamic `alloca` (`r29`), `.sdata`/`.sbss` (`gp`), `EF_RH850_*`, 8B `RH850LongThunk`, `JMP_r` disasm fix |
 | **RAM-Only `base` / `hv` HIL ELFs** | **DRY-RUN PASS** | `e_flags = 0x00301501`, `HIL_MAILBOX = 0xfde00000`, `1,428 B` (`base`) / `1,436 B` (`hv`, `hvtrap 7`/`21`, `eiret`), DWARF clean |
-| **RAM-Only `ext` HIL ELFs** | **DRY-RUN PASS** | `-O2`: `3,298 B` (`0xbd6` code) · `-Oz`: `2,688 B` (`0x974` code, **-20.1%** code reduction), DWARF clean |
+| **RAM-Only `ext` / `std` HIL ELFs** | **DRY-RUN PASS** | `ext` `-O2`/`-Oz` (`-20.1%` code reduction) + `std` (`rh850_u2b24e_hil_std.elf`, `panic=unwind`, DWARF clean) |
 | **Live Silicon & Unwinding** | **Pending Probe** | Requires Renesas E2 / E2 Lite, J-Link, or `iC7mini` 14-pin LPD4 adapter (`KB-001`, `KB-006`) |
 
 ### Host & QEMU `tc37x` CI
@@ -96,7 +96,7 @@ Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream
 | Randomized C11 Fuzzer | **100/100 PASS** | Deterministic UB-free C11 (`-O2` & `-Oz`) bit-exact on QEMU `tc37x` + RH850 ELF |
 | Full / Thin / Cross-Lang LTO | **PASS** | C11, C++17 (`-flto`/`-flto=thin`), and Rust+C (`-C linker-plugin-lto`) on QEMU `tc37x` + RH850 |
 | Turnkey CMake & Cargo FFI | **PASS** | CMake toolchain files (`tc37x`/`tc49x`/`g3m`/`g4mh`) + mixed Rust+C+C++17 Cargo demo |
-| Target `std` & `panic=unwind` (`KB-005`) | **PASS (TC4D9XP + QEMU `tc37x`)** | Live **AURIX TC4D9XP** silicon (`10/10 PASS`, TC1.8 `PCXI.UL` bit-20 fix) + all 4 `*-unknown-rustauto-eabi` ELF/DWARF clean + QEMU `tc37x` `d2=85 == host=85` |
+| Target `std` & `panic=unwind` (`KB-005`) | **PASS (TC4D9XP + QEMU `tc37x`)** | Live **AURIX TC4D9XP** silicon (`10/10 PASS`, TC1.8 `PCXI.UL` bit-20 fix) + all 4 `*-unknown-rustauto-eabi` ELF/DWARF clean + QEMU `tc37x` `d2=85 == host=85` + Cargo `std` demo (`d2=66`) + mixed Rust/C++17 unwind (`d2=91`) |
 | Packaging & Reproducibility | **PASS** | Turnkey toolchain (`rustc`, `clang`/`clang++`, `lld`, 5 multilibs, 8 Rust targets), SHA-256 release archive |
 
 ## Quickstart
@@ -108,8 +108,10 @@ make all                  # Check host tools, verify TableGen, run workspace & Q
 make install-toolchain    # Stage rustc + clang/clang++ + lld + 4 Rust sysroots + 5 C/C++ multilibs
 make test-standalone-c    # Standalone C11/C++17 (RTTI, setjmp, multi-core errno/locks, all 5 multilibs)
 make test-std             # Target std & panic=unwind across all 4 *-unknown-rustauto-eabi targets + QEMU tc37x
+make test-std-cpp-interop # Mixed Rust std panic=unwind + C++17 throw/catch & RAII cleanup on QEMU tc37x
 make test-cmake-example   # Build examples/cmake-cpp-demo via cmake/*.cmake & run tc37x on QEMU
 make test-cargo-example   # Build examples/cargo-nostd-demo for TriCore & RH850
+make test-cargo-std-example # Build examples/cargo-std-demo (4 std targets) & run tc162 on QEMU tc37x
 make test-cargo-c-ffi     # Build mixed Rust+C+C++17 Cargo crate & run tc37x on QEMU
 make test-lto             # Verify Full LTO, ThinLTO & cross-language Rust+C ThinLTO
 make test-c-fuzz          # Run 100 deterministic UB-free C11 differential fuzz programs
@@ -124,7 +126,7 @@ make package-release      # Build reproducible release archive + SHA-256 manifes
 ```bash
 # Build & verify RAM-only HIL ELFs on host
 make build-tc4d9-hil build-tc4d9-hil-ext build-tc4d9-hil-hv build-tc4d9-hil-c build-tc4d9-hil-smp build-tc4d9-hil-std
-make build-u2b24e-hil build-u2b24e-hil-ext build-u2b24e-hil-hv build-u2b24e-hil-c
+make build-u2b24e-hil build-u2b24e-hil-ext build-u2b24e-hil-hv build-u2b24e-hil-c build-u2b24e-hil-std
 
 # Run against live TC4D9XP hardware (iC7mini + winIDEA)
 make hil-tc4d9 hil-tc4d9-ext hil-tc4d9-hv hil-tc4d9-dwarf hil-tc4d9-c hil-tc4d9-smp hil-tc4d9-std
@@ -172,6 +174,7 @@ RustAuto/
 ├── runtime/c/                  # Standalone C11/C++17 crt0, linker scripts, libc/libm/libc++, headers
 ├── examples/
 │   ├── cargo-nostd-demo/       # Multi-target no_std Cargo example
+│   ├── cargo-std-demo/         # Multi-target std + panic=unwind Cargo example
 │   ├── cargo-c-ffi-demo/       # Mixed Rust + C11 + C++17 Cargo FFI example (native build.rs)
 │   └── cmake-cpp-demo/         # CMake C11 static library + C++17 executable example
 ├── tests/                      # LLVM IR codegen, rustc, ISA, ABI, FPU, HIL & validation suites

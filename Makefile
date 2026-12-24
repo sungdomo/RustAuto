@@ -29,7 +29,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std hil-tc4d9-dwarf test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
+.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std hil-tc4d9-dwarf build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
 
 all: check-env check-patches verify-tblgen test
 
@@ -252,6 +252,42 @@ test-std: install-toolchain
 	cases=[("build/rustc-std/std_unwind_tc162.elf","std + panic=unwind"),("build/rustc-std/std_abort_tc162.elf","std + panic=abort")]; \
 	[((got:=m.run_qemu_tricore(p,m.find_symbol(p,"_halt"))), (_ for _ in ()).throw(AssertionError(f"{lbl} mismatch: d2={got} != host={exp}")) if got!=exp else print(f"Target std QEMU tc37x PASS ({lbl}): d2={got} == host={exp}")) for p,lbl in cases]' "$$exp"
 	@echo "Target std & Rust panic=unwind verification passed across all 4 targets."
+
+test-std-cpp-interop: install-toolchain
+	@mkdir -p build/rustc-std
+	build/toolchain/bin/clang++ --target=tricore-unknown-none-eabi -mcpu=tc37x -std=c++17 -fexceptions -frtti -O2 -g -Wall -Werror -c tests/rustc/std_cpp_unwind_helper.cpp -o build/rustc-std/std_cpp_unwind_helper_tc162.o
+	build/toolchain/bin/rustc --target tricore-tc162-unknown-rustauto-eabi --edition 2024 -O -g -C panic=unwind -C link-arg=build/rustc-std/std_cpp_unwind_helper_tc162.o -C link-arg=-Lbuild/toolchain/lib/clang-runtimes/tricore/tc162/lib -C link-arg=-lc++ -C link-arg=-Tdefault.ld -C link-arg=-z -C link-arg=dead-reloc-in-nonalloc=.debug_info=0xffffffff tests/rustc/std_cpp_unwind_test.rs -o build/rustc-std/std_cpp_unwind_tc162.elf
+	build/toolchain/bin/clang++ --target=tricore-unknown-none-eabi -mcpu=tc49x -std=c++17 -fexceptions -frtti -O2 -g -Wall -Werror -c tests/rustc/std_cpp_unwind_helper.cpp -o build/rustc-std/std_cpp_unwind_helper_tc18.o
+	build/toolchain/bin/rustc --target tricore-tc18-unknown-rustauto-eabi --edition 2024 -O -g -C panic=unwind -C link-arg=build/rustc-std/std_cpp_unwind_helper_tc18.o -C link-arg=-Lbuild/toolchain/lib/clang-runtimes/tricore/tc18/lib -C link-arg=-lc++ -C link-arg=-Tdefault.ld -C link-arg=-z -C link-arg=dead-reloc-in-nonalloc=.debug_info=0xffffffff tests/rustc/std_cpp_unwind_test.rs -o build/rustc-std/std_cpp_unwind_tc18.elf
+	build/toolchain/bin/clang++ --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -std=c++17 -fexceptions -frtti -O2 -g -Wall -Werror -c tests/rustc/std_cpp_unwind_helper.cpp -o build/rustc-std/std_cpp_unwind_helper_g4mh.o
+	build/toolchain/bin/rustc --target rh850-g4mh-unknown-rustauto-eabi --edition 2024 -O -g -C panic=unwind -C link-arg=build/rustc-std/std_cpp_unwind_helper_g4mh.o -C link-arg=-Lbuild/toolchain/lib/clang-runtimes/rh850/g4mh/lib -C link-arg=-lc++ -C link-arg=-Tdefault.ld -C link-arg=-z -C link-arg=dead-reloc-in-nonalloc=.debug_info=0xffffffff tests/rustc/std_cpp_unwind_test.rs -o build/rustc-std/std_cpp_unwind_g4mh.elf
+	@set -e; for elf in std_cpp_unwind_tc162.elf std_cpp_unwind_tc18.elf std_cpp_unwind_g4mh.elf; do \
+		build/llvm-rustc/bin/llvm-nm "build/rustc-std/$$elf" | grep -q "rust_eh_personality"; \
+		build/llvm-rustc/bin/llvm-nm "build/rustc-std/$$elf" | grep -q "__gxx_personality_v0"; \
+		$(LLVM_DWARFDUMP) --verify "build/rustc-std/$$elf"; \
+	done
+	python3 -c 'import importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); p="build/rustc-std/std_cpp_unwind_tc162.elf"; got=m.run_qemu_tricore(p,m.find_symbol(p,"_halt")); assert got==91, f"std+cpp unwind mismatch: d2={got} != 91"; print(f"Rust std + C++17 cross-language unwind QEMU tc37x PASS: d2={got} == 91")'
+
+test-cargo-std-example: install-toolchain
+	@mkdir -p build/rustc-std
+	(cd examples/cargo-std-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-std-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target tricore-tc162-unknown-rustauto-eabi)
+	(cd examples/cargo-std-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-std-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target tricore-tc18-unknown-rustauto-eabi)
+	(cd examples/cargo-std-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-std-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target rh850-g3m-unknown-rustauto-eabi)
+	(cd examples/cargo-std-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-std-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target rh850-g4mh-unknown-rustauto-eabi)
+	@set -e; for spec in \
+		"tricore-tc162-unknown-rustauto-eabi:Siemens Tricore:0x100000" \
+		"tricore-tc18-unknown-rustauto-eabi:Siemens Tricore:0x80000" \
+		"rh850-g3m-unknown-rustauto-eabi:Renesas V850 (using RH850 ABI):0x101501" \
+		"rh850-g4mh-unknown-rustauto-eabi:Renesas V850 (using RH850 ABI):0x301501"; do \
+		t="$${spec%%:*}"; rest="$${spec#*:}"; mach="$${rest%%:*}"; ef="$${rest#*:}"; \
+		elf="build/cargo-std-example/$$t/release/cargo-std-demo"; \
+		readelf -h "$$elf" | grep -q "$$mach"; \
+		readelf -h "$$elf" | grep -q "$$ef"; \
+		readelf -S "$$elf" | grep -q "\.eh_frame"; \
+		readelf -S "$$elf" | grep -q "\.gcc_except_table"; \
+		$(LLVM_DWARFDUMP) --verify "$$elf"; \
+	done
+	python3 -c 'import importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); p="build/cargo-std-example/tricore-tc162-unknown-rustauto-eabi/release/cargo-std-demo"; got=m.run_qemu_tricore(p,m.find_symbol(p,"_halt")); assert got==66, f"cargo-std-demo mismatch: d2={got} != 66"; print(f"Turnkey Cargo std+unwind QEMU tc37x PASS: d2={got} == 66")'
 
 test-link: build-sysroot
 	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; build stage1 compiler/rustc first." >&2; exit 1)
@@ -576,7 +612,7 @@ test-rh850-isa: test-link build-rh850-hal
 	grep -qE "mov[[:space:]]+4194304, r1" build/codegen/rh850_long_thunk.dis
 	grep -qE "jmp[[:space:]]+\[r1\]" build/codegen/rh850_long_thunk.dis
 	@echo "RH850 Phase 5a/5b/5c/5d + P0 EABI/SDA/BranchRelax/e_flags/LongThunk verified."
-	$(MAKE) build-u2b24e-hil-c
+	$(MAKE) build-u2b24e-hil-c build-u2b24e-hil-std
 
 test-tricore-isa: test-link build-tricore-hal
 	@mkdir -p build/codegen build/rustc build/bsp
@@ -821,6 +857,22 @@ hil-u2b24e-ext: build-u2b24e-hil-ext
 
 hil-u2b24e-hv: build-u2b24e-hil-hv
 	python3 scripts/hil-u2b24e.py --elf build/rustc/rh850_u2b24e_hil_hv.elf --mode hv --backend $(or $(RH850_HIL_BACKEND),dry-run) $(if $(RH850_WINIDEA_WS),--workspace "$(RH850_WINIDEA_WS)")
+
+build-u2b24e-hil-std: install-toolchain
+	@mkdir -p build/rustc-std
+	build/toolchain/bin/rustc --target rh850-g4mh-unknown-rustauto-eabi --edition 2024 -C opt-level=z -C lto=fat -g -C panic=unwind -C link-arg=-Tbsp/rh850-u2x/ram-hil-u2b-std.x -C link-arg=-z -C link-arg=dead-reloc-in-nonalloc=.debug_info=0xffffffff tests/rustc/rh850_u2b24e_hil_std.rs -o build/rustc-std/rh850_u2b24e_hil_std.elf
+	readelf -h build/rustc-std/rh850_u2b24e_hil_std.elf | grep -q "0x301501"
+	readelf -S build/rustc-std/rh850_u2b24e_hil_std.elf | grep -q "\.eh_frame"
+	readelf -S build/rustc-std/rh850_u2b24e_hil_std.elf | grep -q "\.gcc_except_table"
+	build/llvm-rustc/bin/llvm-nm build/rustc-std/rh850_u2b24e_hil_std.elf | grep -q "rust_eh_personality"
+	build/llvm-rustc/bin/llvm-nm build/rustc-std/rh850_u2b24e_hil_std.elf | grep -q "_Unwind_RaiseException"
+	build/llvm-rustc/bin/llvm-nm build/rustc-std/rh850_u2b24e_hil_std.elf | grep -q "_Unwind_Resume"
+	$(LLVM_DWARFDUMP) --verify build/rustc-std/rh850_u2b24e_hil_std.elf
+	python3 scripts/hil-u2b24e.py --elf build/rustc-std/rh850_u2b24e_hil_std.elf --mode std --backend dry-run
+	@echo "RAM-only RH850/U2B24E Rust std + panic=unwind HIL ELF verified."
+
+hil-u2b24e-std: build-u2b24e-hil-std
+	python3 scripts/hil-u2b24e.py --elf build/rustc-std/rh850_u2b24e_hil_std.elf --mode std --backend $(or $(RH850_HIL_BACKEND),dry-run) $(if $(RH850_WINIDEA_WS),--workspace "$(RH850_WINIDEA_WS)")
 
 CLANG_CC ?= build/llvm-rustc/bin/clang
 LLVM_LIT ?= upstream/llvm-project/llvm/utils/lit/lit.py

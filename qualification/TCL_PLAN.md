@@ -15,7 +15,7 @@ Under ISO 26262-8 Clause 11.4.2:
    - Execute an automated **Compiler Validation Suite** covering:
      - Rust core language semantics (`core`, pattern matching, ownership/borrowing drops, panics-as-aborts, arithmetic overflow behavior, FPU/soft-float, atomics, `volatile` MMIO).
      - ABI & FFI boundary conformance against board-vendor C compilers (**TASKING / ADS** for TriCore, **CC-RH / CS+** for RH850) via `rustauto-abi-harness`.
-     - All supported optimization levels (`-O0`, `-O2`, `-Oz`) and target profiles (`tc162`, `tc18`, `g3m`, `g4mh`).
+     - All supported optimization levels (`-O0`, `-O2`, `-Oz`), 8 Rust targets (4 `#![no_std]` `*-unknown-none-eabi` + 4 `std` `*-unknown-rustauto-eabi`), and 5 C11/C++17 multilib profiles (`tc162`, `tc18`, `g3m`, `g4mh`, `g4mh-fxu`).
      - Linker & ELF relocation integrity (`rustauto-elf` + `rust-lld` + vendor linkers).
 2. **Mitigation & Safety Manual**:
    - Pin an LTS `rustc` + LLVM 22 release branch (no tracking moving upstream nightly in qualified builds).
@@ -30,5 +30,5 @@ Qualified commercial builds must satisfy:
 ## 4. Board-Vendor Debugger & Hardware Verification Matrix
 
 Every release candidate must pass on-target execution and debugger inspection on:
-- **TriCore**: `qemu-system-tricore` (`tc27x`, `tc37x`) in CI + physical AURIX TC3xx/TC4xx TriBoard verified with **Infineon ADS / UDE / TRACE32** (checking DWARF backtraces across CSA boundaries, watch variables, and breakpoints).
-- **RH850**: Renesas RH850 ISS + physical RH850/U2x / F1KM board verified with **Renesas CS+ / e² studio / E2 Emulator / TRACE32** (checking `r0`–`r31` DWARF mapping, `prepare`/`dispose` unwinding, and ISR behavior).
+- **TriCore**: `qemu-system-tricore` (`tc27x`, `tc37x`) in CI + live physical **AURIX TC4D9XP** TriBoard (`TC1.8`, `CPU_ID = 0x00c0c031`) verified with **TASKING/iSYSTEM `iC7mini-198684` + `winIDEA 9.21.389+`** (base `12/12`, ext/CoreMark, `+hv` `15/15`, DWARF/CSA 6-frame call stack, C++17 `8/8`, dual-core `CPU0+CPU1` SMP `12/12`, and Rust `std` + `panic=unwind` `10/10` — strictly RAM-only).
+- **RH850**: Host ELF/DWARF/CFI/dry-run verified (`build-u2b24e-hil{,-ext,-hv,-c,-std}`); Renesas RH850 ISS + physical RH850/U2B24E / F1KM board verification with **Renesas CS+ / e² studio / E2 Emulator / `winIDEA`** awaits debug probe availability (`KB-001`, `KB-006`).

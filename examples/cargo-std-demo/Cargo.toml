@@ -1,0 +1,12 @@
+[package]
+name = "cargo-std-demo"
+version = "0.1.0"
+edition = "2024"
+
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+opt-level = "z"
+panic = "unwind"
+lto = "fat"

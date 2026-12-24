@@ -30,6 +30,13 @@ TARGETS=(
   rh850-g4mh-unknown-none-eabi
 )
 
+STD_TARGETS=(
+  tricore-tc162-unknown-rustauto-eabi
+  tricore-tc18-unknown-rustauto-eabi
+  rh850-g3m-unknown-rustauto-eabi
+  rh850-g4mh-unknown-rustauto-eabi
+)
+
 build_tarball() {
   local out_path="$1"
   local stage_root
@@ -80,6 +87,7 @@ build_tarball() {
     cp "${ROOT_DIR}/examples/cargo-nostd-demo/src/main.rs" "${pkg_dir}/examples/cargo-nostd-demo/src/"
     cp -a "${ROOT_DIR}/examples/cmake-cpp-demo" "${pkg_dir}/examples/cmake-cpp-demo"
     cp -a "${ROOT_DIR}/examples/cargo-c-ffi-demo" "${pkg_dir}/examples/cargo-c-ffi-demo"
+    cp -a "${ROOT_DIR}/examples/cargo-std-demo" "${pkg_dir}/examples/cargo-std-demo"
   fi
 
   cat > "${pkg_dir}/BUILD_METADATA.txt" <<EOF
@@ -90,6 +98,7 @@ Rust_Baseline: 1.100.1
 Clang_C_CXX: Standalone C11 / C++17 (multilib.yaml: tc162, tc18, g3m, g4mh, g4mh-fxu)
 Source_Date_Epoch: ${SOURCE_DATE_EPOCH}
 Targets: ${TARGETS[*]}
+Std_Targets: ${STD_TARGETS[*]}
 EOF
 
   (
