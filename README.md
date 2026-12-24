@@ -73,6 +73,8 @@ Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream
 | **CoreMark-Style (`CCNT` `0xFC04`)** | **PASS** | `-O2`: **`33,423 cycles`** / `8,870 B` · `-Oz`: **`143,549 cycles`** / `6,136 B` (**-30.8%** size), `CRC = 0xfa97c4c4` |
 | **Virtualization (`+hv`, `hil-tc4d9-hv.py`)** | **15/15 PASS** | `VCON0`/`VCON1`/`VCON2`/`BHV`, 64-bit `mtdcr`/`mfdcr` L2 MPU, `VM0` → `rfh` → `VM1` → `hvcall 7`/`42` |
 | **DWARF & CSA Unwinding** (`hil-tc4d9-dwarf.py`) | **PASS** | Symbols-only `winIDEA`, `fib` BP (`D4=[10,9,8,7]`), 5-deep `PCXI` CSA chain & 6-frame call stack |
+| **C++17 Runtime HIL** (`hil-tc4d9-c.py`) | **8/8 PASS** | `A0`/`A1` SDA, RTTI `0xcafe`, `.eh_frame` + CSA EH `0xe43b` (40× >32-CSA), `setjmp`, DFPU `483`, `errno` `17` |
+| **Dual-Core SMP HIL** (`hil-tc4d9-smp.py`) | **12/12 PASS** | Live `CPU0+CPU1`: `swap.w` lock `4000`, `errno` `101`/`202`, heap `64`/`64`, EH `210`/`2100`, `atomic64` `0x2_0000_07b0` |
 
 ### RH850 / U2B24E (`G4MH`, Host-Verified Pending Debug Probe)
 
@@ -118,11 +120,11 @@ make package-release      # Build reproducible release archive + SHA-256 manifes
 
 ```bash
 # Build & verify RAM-only HIL ELFs on host
-make build-tc4d9-hil build-tc4d9-hil-ext build-tc4d9-hil-hv build-tc4d9-hil-c
+make build-tc4d9-hil build-tc4d9-hil-ext build-tc4d9-hil-hv build-tc4d9-hil-c build-tc4d9-hil-smp
 make build-u2b24e-hil build-u2b24e-hil-ext build-u2b24e-hil-hv build-u2b24e-hil-c
 
 # Run against live TC4D9XP hardware (iC7mini + winIDEA)
-make hil-tc4d9 hil-tc4d9-ext hil-tc4d9-hv hil-tc4d9-dwarf
+make hil-tc4d9 hil-tc4d9-ext hil-tc4d9-hv hil-tc4d9-dwarf hil-tc4d9-c hil-tc4d9-smp
 
 # Validate RH850/U2B24E (dry-run by default; pass RH850_HIL_BACKEND=winidea|gdb with probe)
 make hil-u2b24e hil-u2b24e-ext hil-u2b24e-hv

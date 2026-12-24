@@ -79,6 +79,8 @@ Verified on physical **Infineon AURIX TriBoard TC4X9 (`TC4D9XP`, `CPU_ID = 0x00c
 | `CCNT` (`0xFC04`) CoreMark-style `-Oz` | **`143,549 cycles`**, `pspr0_bytes = 6,136` (**-30.8%** code size), `CRC = 0xfa97c4c4` |
 | TC1.8 virtualization (`+hv`, `hil-tc4d9-hv.py`) | **15/15 PASS** (`VCON0=1`, `VCON1=0` in HV, `BHV=0x70100100`, 64-bit `mtdcr`/`mfdcr` L2 MPU `DPR0`/`CPR0`, `VM0` -> `rfh` -> `VM1` -> `hvcall 7` -> `rfh` resume -> `hvcall 42`, `hv_reply=0x2337`, `guest_post=0x796d`) |
 | winIDEA DWARF + CSA unwinding | **PASS** (symbols-only `downloadWithoutCode`, `fib` BP at `tricore_tc4d9_hil.rs:42`, `D4=[10,9,8,7]`, 5-deep `PCXI` CSA chain + 6-frame `winIDEA` call stack, final `fib(10)=55`) |
+| Standalone C++17 HIL (`hil-tc4d9-c.py`) | **8/8 PASS** (`core_id=0`, `A0`/`A1` SDA `0x12345678`, RTTI `0xcafe`, `.eh_frame` + CSA EH `0xe43b` incl. 40× >32-CSA stress loop, `setjmp` `42`, DFPU `483`, `errno` `17`) |
+| Dual-Core `CPU0+CPU1` SMP HIL (`hil-tc4d9-smp.py`) | **12/12 PASS** (`swap.w`+`dsync` lock `4000`, per-core `errno` `101`/`202`, concurrent heap `64`/`64`, concurrent C++17 EH `210`/`2100`, `rustauto-atomic64` `0x2_0000_07b0` carry) |
 
 ## 7. Standalone C11 / C++17 Toolchain & Runtime
 

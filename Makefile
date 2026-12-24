@@ -581,7 +581,7 @@ test-tricore-isa: test-link build-tricore-hal
 	readelf -s -W build/codegen/tricore_long_thunk.elf | grep -q "__TriCoreThunk_far_target"
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/codegen/tricore_long_thunk.elf | grep -q "movh\.a a3"
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/codegen/tricore_long_thunk.elf | grep -q "ji a3"
-	@$(MAKE) build-tc4d9-hil build-tc4d9-hil-ext build-tc4d9-hil-hv build-tc4d9-hil-c
+	@$(MAKE) build-tc4d9-hil build-tc4d9-hil-ext build-tc4d9-hil-hv build-tc4d9-hil-c build-tc4d9-hil-smp
 	@echo "TriCore Phase 6 (TC1.8 1H/2H FPU, +hv, disassembler, core/DSP/bit ISA, ISR ABI, P0 EABI/SDA/relax/thunks, HAL, TC4Dx BSP, TC4D9 RAM HIL ELFs) verified."
 
 HIL_PYTHON ?= build/venv-hil/bin/python
@@ -640,15 +640,41 @@ hil-tc4d9-hv: build-tc4d9-hil-hv
 build-tc4d9-hil-c: install-toolchain
 	@mkdir -p build/bsp build/clang-hil
 	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc4dx -filetype=obj bsp/tricore-tc4xx/start_ram.s -o build/bsp/tricore_tc4xx_start_ram.o
-	build/toolchain/bin/clang++ --target=tricore-unknown-none-eabi -mcpu=tc49x -std=c++17 -fno-exceptions -O2 -g -Wall -Werror -nostartfiles build/bsp/tricore_tc4xx_start_ram.o -T bsp/tricore-tc4xx/ram-hil.x tests/clang/tc4d9_hil_c.cpp -lm -o build/clang-hil/tc4d9_hil_c.elf
+	build/toolchain/bin/clang++ --target=tricore-unknown-none-eabi -mcpu=tc49x -std=c++17 -fexceptions -frtti -O2 -g -Wall -Werror -nostartfiles build/bsp/tricore_tc4xx_start_ram.o -T bsp/tricore-tc4xx/ram-hil.x tests/clang/tc4d9_hil_c.cpp -lm -o build/clang-hil/tc4d9_hil_c.elf
 	readelf -h build/clang-hil/tc4d9_hil_c.elf | grep -q "0x80000"
+	readelf -S build/clang-hil/tc4d9_hil_c.elf | grep -q "\.eh_frame"
+	readelf -S build/clang-hil/tc4d9_hil_c.elf | grep -q "\.gcc_except_table"
 	python3 -c 'import struct; b=open("build/clang-hil/tc4d9_hil_c.elf","rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0x70100000 and a+s<=0x70110000) or (a>=0x70030000 and a+s<=0x70038000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"'
 	$(LLVM_DWARFDUMP) --verify build/clang-hil/tc4d9_hil_c.elf
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/clang-hil/tc4d9_hil_c.elf > build/clang-hil/tc4d9_hil_c.dis
-	@set -e; for pat in "add\.df " "swap\.w " "\[a0\]" "\[a1\]"; do \
+	@set -e; for pat in "add\.df " "swap\.w " "\[a0\]" "\[a1\]" "__cxa_throw"; do \
 		grep -qE "$$pat" build/clang-hil/tc4d9_hil_c.dis || (echo "MISSING tc4d9_hil_c insn: $$pat" && exit 1); \
 	done
-	@echo "RAM-only TC4D9XP C++17 HIL ELF (tc18 DFPU, RTTI, setjmp, spinlocks, A0/A1 SDA) verified."
+	@echo "RAM-only TC4D9XP C++17 HIL ELF (tc18 DFPU, RTTI, EH, setjmp, spinlocks, A0/A1 SDA) verified."
+
+hil-tc4d9-c: build-tc4d9-hil-c
+	$(HIL_PYTHON) scripts/hil-tc4d9-c.py --elf build/clang-hil/tc4d9_hil_c.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
+
+build-tc4d9-hil-smp: install-toolchain
+	@mkdir -p build/bsp build/clang-hil
+	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc4dx -filetype=obj bsp/tricore-tc4xx/start_ram.s -o build/bsp/tricore_tc4xx_start_ram.o
+	cat crates/rustauto-atomic64/src/lib.rs > build/clang-hil/atomic64_static.rs
+	printf '\n#[panic_handler]\nfn _a64_panic(_: &core::panic::PanicInfo) -> ! { loop {} }\n' >> build/clang-hil/atomic64_static.rs
+	$(RUSTC_STAGE1) --target tricore-tc18-unknown-none-eabi --crate-name rustauto_atomic64 --edition 2024 --crate-type staticlib -C opt-level=z -C panic=abort --extern core=build/sysroot/tricore-tc18-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc18-unknown-none-eabi/libcompiler_builtins.rlib build/clang-hil/atomic64_static.rs -o build/clang-hil/librustauto_atomic64.a
+	build/toolchain/bin/clang++ --target=tricore-unknown-none-eabi -mcpu=tc49x -std=c++17 -fexceptions -frtti -Os -g -Wall -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -Iruntime/c/src -nostartfiles build/bsp/tricore_tc4xx_start_ram.o -T bsp/tricore-tc4xx/ram-hil.x tests/clang/tc4d9_hil_smp.cpp build/clang-hil/librustauto_atomic64.a -o build/clang-hil/tc4d9_hil_smp.elf
+	readelf -h build/clang-hil/tc4d9_hil_smp.elf | grep -q "0x80000"
+	readelf -S build/clang-hil/tc4d9_hil_smp.elf | grep -q "\.eh_frame"
+	readelf -S build/clang-hil/tc4d9_hil_smp.elf | grep -q "\.gcc_except_table"
+	python3 -c 'import struct; b=open("build/clang-hil/tc4d9_hil_smp.elf","rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0x70100000 and a+s<=0x70110000) or (a>=0x70030000 and a+s<=0x70038000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"'
+	$(LLVM_DWARFDUMP) --verify build/clang-hil/tc4d9_hil_smp.elf
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/clang-hil/tc4d9_hil_smp.elf > build/clang-hil/tc4d9_hil_smp.dis
+	@set -e; for pat in "swap\.w " "__atomic_fetch_add_8" "__cxa_throw" "__tc4d9_cpu1_entry"; do \
+		grep -qE "$$pat" build/clang-hil/tc4d9_hil_smp.dis || (echo "MISSING tc4d9_hil_smp insn: $$pat" && exit 1); \
+	done
+	@echo "RAM-only TC4D9XP dual-core CPU0+CPU1 SMP HIL ELF verified."
+
+hil-tc4d9-smp: build-tc4d9-hil-smp
+	$(HIL_PYTHON) scripts/hil-tc4d9-smp.py --elf build/clang-hil/tc4d9_hil_smp.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
 hil-tc4d9-dwarf: build-tc4d9-hil
 	$(HIL_PYTHON) scripts/hil-tc4d9-dwarf.py --elf build/rustc/tricore_tc4d9_hil.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)

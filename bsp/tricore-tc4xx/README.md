@@ -43,10 +43,11 @@ rustc --target tricore-tc18-unknown-none-eabi --edition 2024 -O \
 make build-tc4d9-hil       # Rust base (f32/f64 DFPU, div64, DSP, fib, CPU_ID/CORE_ID)
 make build-tc4d9-hil-ext   # Rust extended (-O2/-Oz atomics, traps, IEEE-754, SDA, CoreMark)
 make build-tc4d9-hil-hv    # Rust TC1.8 virtualization (+hv, mtdcr/mfdcr, rfh, hvcall)
-make build-tc4d9-hil-c     # Standalone C++17 (tc18 multilib DFPU, RTTI, setjmp, spinlocks, A0/A1 SDA)
+make build-tc4d9-hil-c     # Standalone C++17 (tc18 multilib DFPU, RTTI, EH, setjmp, spinlocks, A0/A1 SDA)
+make build-tc4d9-hil-smp   # Dual-core CPU0+CPU1 SMP (spinlocks, errno, heap, EH, rustauto-atomic64)
 
 # Live execution on connected AURIX TriBoard TC4X9 via iC7mini + winIDEA
-make hil-tc4d9 hil-tc4d9-ext hil-tc4d9-hv hil-tc4d9-dwarf
+make hil-tc4d9 hil-tc4d9-ext hil-tc4d9-hv hil-tc4d9-dwarf hil-tc4d9-c hil-tc4d9-smp
 ```
 
 ## 5. Verified Live TC4D9XP Silicon Results (`CPU_ID = 0x00c0c031`, `iC7mini` + `winIDEA`)
@@ -58,7 +59,8 @@ make hil-tc4d9 hil-tc4d9-ext hil-tc4d9-hv hil-tc4d9-dwarf
 | CoreMark-Style (`CCNT` `0xFC04`) | **PASS** | `-O2`: **`33,423 cycles`** / `8,870 B` · `-Oz`: **`143,549 cycles`** / `6,136 B` (**-30.8%** size), `CRC = 0xfa97c4c4` |
 | Virtualization (`+hv`, `hil-tc4d9-hv.py`) | **15/15 PASS** | `VCON0`/`VCON1`/`VCON2`/`BHV`, 64-bit `mtdcr`/`mfdcr` L2 MPU, `VM0` → `rfh` → `VM1` → `hvcall 7`/`42` |
 | DWARF & CSA Unwinding (`hil-tc4d9-dwarf.py`) | **PASS** | Symbols-only `winIDEA`, `fib` BP (`D4=[10,9,8,7]`), 5-deep `PCXI` CSA chain & 6-frame call stack |
-| Standalone C++17 HIL (`build-tc4d9-hil-c`) | **HOST PASS** | `e_flags=0x80000`, RAM-only `PT_LOAD`, DWARF clean, `add.df`/`swap.w`/`[a0]`/`[a1]` (pending next live board session) |
+| Standalone C++17 HIL (`hil-tc4d9-c.py`) | **8/8 PASS** | `core_id=0`, `A0`/`A1` SDA `0x12345678`, RTTI `0xcafe`, `.eh_frame` + CSA EH `0xe43b` (40× >32-CSA), `setjmp` `42`, DFPU `483`, `errno` `17` |
+| Dual-Core `CPU0+CPU1` SMP HIL (`hil-tc4d9-smp.py`) | **12/12 PASS** | `swap.w`+`dsync` lock `4000`, per-core `errno` `101`/`202`, concurrent heap `64`/`64`, concurrent EH `210`/`2100`, `rustauto-atomic64` `0x2_0000_07b0` |
 
 Prerequisites for live HIL:
 - Python venv at `build/venv-hil` with `isystem.connect` installed.
