@@ -37,6 +37,14 @@ class TriCoreMCCodeEmitter : public MCCodeEmitter {
                              SmallVectorImpl<MCFixup> &Fixups,
                              const MCSubtargetInfo &STI) const;
 
+  unsigned getScaled4_4OpValue(const MCInst &MI, unsigned OpNo,
+                               SmallVectorImpl<MCFixup> &Fixups,
+                               const MCSubtargetInfo &STI) const;
+
+  unsigned getScaled2_4OpValue(const MCInst &MI, unsigned OpNo,
+                               SmallVectorImpl<MCFixup> &Fixups,
+                               const MCSubtargetInfo &STI) const;
+
   unsigned getAbs18OpValue(const MCInst &MI, unsigned OpNo,
                            SmallVectorImpl<MCFixup> &Fixups,
                            const MCSubtargetInfo &STI) const;
@@ -139,6 +147,26 @@ unsigned TriCoreMCCodeEmitter::getScaled4OpValue(
   int64_t Imm = MO.getImm();
   assert((Imm & 3) == 0 && Imm >= 0 && Imm <= 1020);
   return static_cast<unsigned>(Imm >> 2);
+}
+
+unsigned TriCoreMCCodeEmitter::getScaled4_4OpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  const MCOperand &MO = MI.getOperand(OpNo);
+  assert(MO.isImm() && "Expected imm for TriCore 4-bit scaled-4 operand");
+  int64_t Imm = MO.getImm();
+  assert((Imm & 3) == 0 && Imm >= 0 && Imm <= 60);
+  return static_cast<unsigned>(Imm >> 2);
+}
+
+unsigned TriCoreMCCodeEmitter::getScaled2_4OpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  const MCOperand &MO = MI.getOperand(OpNo);
+  assert(MO.isImm() && "Expected imm for TriCore 4-bit scaled-2 operand");
+  int64_t Imm = MO.getImm();
+  assert((Imm & 1) == 0 && Imm >= 0 && Imm <= 30);
+  return static_cast<unsigned>(Imm >> 1);
 }
 
 unsigned TriCoreMCCodeEmitter::getAbs18OpValue(

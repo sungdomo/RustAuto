@@ -120,8 +120,38 @@ def _parse_mem_ref(raw: str | None) -> tuple[str | None, int | None]:
     return s, None
 
 
-def parse_lsl(text: str) -> LslModel:
-    src = strip_comments(text)
+def expand_includes(text: str, base_dir: Path | None, seen: set[Path] | None = None) -> str:
+    if seen is None:
+        seen = set()
+
+    def _repl(match: re.Match[str]) -> str:
+        rel = match.group(1)
+        if base_dir is None:
+            return match.group(0)
+        target = (base_dir / rel).resolve()
+        if target in seen or not target.is_file():
+            return ""
+        seen.add(target)
+        inc_text = target.read_text(encoding="utf-8")
+        return expand_includes(inc_text, target.parent, seen)
+
+    return re.sub(r'\binclude\s+"([^"]+)"\s*;', _repl, strip_comments(text))
+
+
+def _unwrap_derivatives(src: str) -> str:
+    out = src
+    while True:
+        dm = re.search(r"\bderivative\s+[A-Za-z0-9_]+\s*(?::[^{]*)?\{", out)
+        if not dm:
+            break
+        end = find_matching_brace(out, dm.end() - 1)
+        inner = out[dm.end() : end]
+        out = out[: dm.start()] + "\n" + inner + "\n" + out[end + 1 :]
+    return out
+
+
+def parse_lsl(text: str, base_dir: Path | None = None) -> LslModel:
+    src = _unwrap_derivatives(expand_includes(text, base_dir))
     model = LslModel()
 
     em = re.search(r'\bentry\s+"?([A-Za-z_][A-Za-z0-9_]*)"?\s*;', src)
@@ -269,12 +299,18 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
         lines.append(f"    . = ALIGN({grp.align});")
         lines.append("  }")
         run_mem = grp.run_mem
-        if not run_mem:
+        if not run_mem and grp.run_addr is not None:
+            for m in model.memories:
+                if m.origin <= grp.run_addr < m.origin + m.size:
+                    run_mem = m.name
+                    break
+        if not run_mem and grp.run_addr is None:
             run_mem = default_rom if ("text" in sec_name or "rodata" in sec_name) else default_ram
-        if grp.load_mem and grp.load_mem != run_mem:
-            lines[-1] += f" > {run_mem} AT > {grp.load_mem}"
-        else:
-            lines[-1] += f" > {run_mem}"
+        if run_mem:
+            if grp.load_mem and grp.load_mem != run_mem:
+                lines[-1] += f" > {run_mem} AT > {grp.load_mem}"
+            else:
+                lines[-1] += f" > {run_mem}"
         lines.append("")
 
     emitted_specials = False
@@ -291,18 +327,30 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
         lines.append(f"  {sec_name} (NOLOAD) : ALIGN({sp.align})")
         lines.append("  {")
         if sp.kind == "csa":
-            lines.append("    __CSA0 = .;")
-            lines.append("    __CSA_BEGIN = .;")
+            idx_m = re.search(r"(\d+)$", sp.name)
+            idx = idx_m.group(1) if idx_m else "0"
+            lines.append(f"    __CSA{idx} = .;")
+            if idx == "0":
+                lines.append("    __CSA_BEGIN = .;")
             lines.append(f"    . += 0x{sp.size:X};")
             lines.append(f"    . = ALIGN({sp.align});")
-            lines.append("    __CSA0_END = .;")
-            lines.append("    __CSA_END = .;")
+            lines.append(f"    __CSA{idx}_END = .;")
+            if idx == "0":
+                lines.append("    __CSA_END = .;")
         elif sp.kind == "stack":
-            lines.append("    __STACK_END = .;")
+            idx_m = re.search(r"(\d+)$", sp.name)
+            idx = idx_m.group(1) if idx_m else "0"
+            is_istack = sp.name.lower().startswith("istack")
+            if idx == "0" and not is_istack:
+                lines.append("    __STACK_END = .;")
             lines.append(f"    . += 0x{sp.size:X};")
             lines.append(f"    . = ALIGN({sp.align});")
-            lines.append("    __STACK_BEGIN = .;")
-            lines.append("    __USTACK0 = .;")
+            if is_istack:
+                lines.append(f"    __ISTACK{idx} = .;")
+            else:
+                if idx == "0":
+                    lines.append("    __STACK_BEGIN = .;")
+                lines.append(f"    __USTACK{idx} = .;")
         else:
             lines.append("    __HEAP_BEGIN = .;")
             lines.append(f"    . += 0x{sp.size:X};")
@@ -336,6 +384,58 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
                 "",
             ]
         )
+
+    # Emit TASKING/iLLD startup copy/clear tables when .data/.bss exist.
+    has_data = any(g.name.lstrip(".") == "data" and g.load_mem for g in model.groups)
+    has_bss = any(g.name.lstrip(".") == "bss" for g in model.groups)
+    lines.extend(
+        [
+            "  .clear_table : ALIGN(4)",
+            "  {",
+            "    __clear_table = .;",
+        ]
+    )
+    if has_bss:
+        lines.extend(
+            [
+                "    LONG(ADDR(.bss));",
+                "    LONG(SIZEOF(.bss));",
+            ]
+        )
+    lines.extend(
+        [
+            "    LONG(-1);",
+            "    LONG(-1);",
+            f"  }} > {default_rom}",
+            "",
+            "  .copy_table : ALIGN(4)",
+            "  {",
+            "    __copy_table = .;",
+        ]
+    )
+    if has_data:
+        lines.extend(
+            [
+                "    LONG(LOADADDR(.data));",
+                "    LONG(ADDR(.data));",
+                "    LONG(SIZEOF(.data));",
+            ]
+        )
+    lines.extend(
+        [
+            "    LONG(-1);",
+            "    LONG(-1);",
+            "    LONG(-1);",
+            f"  }} > {default_rom}",
+            "",
+        ]
+    )
+
+    for m in model.memories:
+        if m.kind == "rom" and 0x80000000 <= m.origin < 0xA0000000:
+            lines.append(
+                f"  PROVIDE(__{m.name}_UNCACHED = ORIGIN({m.name}) + 0x20000000);"
+            )
 
     lines.extend(
         [
@@ -414,21 +514,45 @@ def run_self_test() -> int:
     llvm_mc = root / "build" / "llvm-rustc" / "bin" / "llvm-mc"
     lld = root / "build" / "llvm-rustc" / "bin" / "lld"
 
-    model = parse_lsl(SELF_TEST_LSL)
-    assert len(model.memories) == 2, model.memories
-    assert model.memories[0].origin == 0x80000000
-    assert model.memories[1].origin == 0x70000000
+    with tempfile.TemporaryDirectory() as inc_td:
+        inc_dir = Path(inc_td)
+        (inc_dir / "tc1_extra.lsl").write_text(
+            "memory DSPR1 { mau = 8; size = 64K; type = ram; "
+            "map ( dest=bus:tc1:fpi_bus, dest_offset=0x60000000, size=64K ); }\n"
+            "csa csa1 (size = 4K, align = 64, mem = mem:DSPR1);\n"
+            "stack ustack1 (size = 8K, align = 8, mem = mem:DSPR1);\n"
+            "stack istack0 (size = 2K, align = 8, mem = mem:DSPR0);\n",
+            encoding="utf-8",
+        )
+        wrapped_lsl = (
+            'include "tc1_extra.lsl";\n'
+            "derivative tc4dx {\n"
+            + SELF_TEST_LSL
+            + "}\n"
+        )
+        model = parse_lsl(wrapped_lsl, base_dir=inc_dir)
+    assert len(model.memories) == 3, model.memories
+    assert model.memories[1].origin == 0x80000000
+    assert model.memories[2].origin == 0x70000000
     assert any(g.name == ".text" and g.run_mem == "PFLASH0" for g in model.groups)
     assert any(g.name == ".data" and g.load_mem == "PFLASH0" for g in model.groups)
-    assert any(s.kind == "csa" and s.size == 8192 for s in model.specials)
+    assert any(s.kind == "csa" and s.name == "csa0" and s.size == 8192 for s in model.specials)
+    assert any(s.kind == "csa" and s.name == "csa1" and s.size == 4096 for s in model.specials)
 
     ld_text = emit_gnu_ld(model, "self_test.lsl")
     assert "ENTRY(_start)" in ld_text
     assert "PFLASH0 (rx) : ORIGIN = 0x80000000, LENGTH = 0x100000" in ld_text
     assert "DSPR0 (rwx) : ORIGIN = 0x70000000, LENGTH = 0x20000" in ld_text
+    assert "DSPR1 (rwx) : ORIGIN = 0x60000000, LENGTH = 0x10000" in ld_text
     assert "> DSPR0 AT > PFLASH0" in ld_text
     assert "__CSA0_END = .;" in ld_text
+    assert "__CSA1_END = .;" in ld_text
     assert "__USTACK0 = .;" in ld_text
+    assert "__USTACK1 = .;" in ld_text
+    assert "__ISTACK0 = .;" in ld_text
+    assert "__clear_table = .;" in ld_text
+    assert "__copy_table = .;" in ld_text
+    assert "__PFLASH0_UNCACHED = ORIGIN(PFLASH0) + 0x20000000" in ld_text
 
     if llvm_mc.is_file() and lld.is_file():
         with tempfile.TemporaryDirectory() as td:
@@ -470,8 +594,9 @@ def main() -> int:
     if not args.input:
         ap.error("input .lsl path is required unless --self-test is given")
 
-    src = Path(args.input).read_text(encoding="utf-8")
-    out = emit_gnu_ld(parse_lsl(src), os.path.basename(args.input))
+    in_path = Path(args.input).resolve()
+    src = in_path.read_text(encoding="utf-8")
+    out = emit_gnu_ld(parse_lsl(src, base_dir=in_path.parent), os.path.basename(args.input))
     if args.output:
         Path(args.output).write_text(out, encoding="utf-8")
     else:

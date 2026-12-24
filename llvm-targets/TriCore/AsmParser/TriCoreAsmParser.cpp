@@ -569,6 +569,22 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
         return Parser.Error(op(2).getStartLoc(), "expected constant offset");
       unsigned Opc = 0;
       if (op(1).isDataReg()) {
+        if (op(2).getMemBase() == TriCore::A15) {
+          unsigned Opc16 = 0;
+          if (Mnemonic == "ld.w" && Off >= 0 && Off <= 60 && (Off & 3) == 0)
+            Opc16 = TriCore::LD16_w_a15;
+          else if (Mnemonic == "ld.bu" && Off >= 0 && Off <= 15)
+            Opc16 = TriCore::LD16_bu_a15;
+          else if (Mnemonic == "ld.h" && Off >= 0 && Off <= 30 && (Off & 1) == 0)
+            Opc16 = TriCore::LD16_h_a15;
+          if (Opc16) {
+            Inst.setOpcode(Opc16);
+            Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+            Inst.addOperand(MCOperand::createImm(Off));
+            Out.emitInstruction(Inst, getSTI());
+            return false;
+          }
+        }
         Opc = StringSwitch<unsigned>(Mnemonic)
                   .Case("ld.w", TriCore::LD32_w)
                   .Case("ld.b", TriCore::LD32_b)
@@ -581,6 +597,14 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
             op(2).getMemBase() == TriCore::A10 && Off >= 0 && Off <= 1020 &&
             (Off & 3) == 0) {
           Inst.setOpcode(TriCore::LD16_a_sp);
+          Inst.addOperand(MCOperand::createImm(Off));
+          Out.emitInstruction(Inst, getSTI());
+          return false;
+        }
+        if (op(2).getMemBase() == TriCore::A15 && Off >= 0 && Off <= 60 &&
+            (Off & 3) == 0) {
+          Inst.setOpcode(TriCore::LD16_a_a15);
+          Inst.addOperand(MCOperand::createReg(op(1).getReg()));
           Inst.addOperand(MCOperand::createImm(Off));
           Out.emitInstruction(Inst, getSTI());
           return false;
@@ -625,6 +649,23 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
       } else {
         unsigned Opc = 0;
         if (op(2).isDataReg()) {
+          if (op(1).getMemBase() == TriCore::A15) {
+            unsigned Opc16 = 0;
+            if (Mnemonic == "st.w" && Off >= 0 && Off <= 60 && (Off & 3) == 0)
+              Opc16 = TriCore::ST16_w_a15;
+            else if (Mnemonic == "st.b" && Off >= 0 && Off <= 15)
+              Opc16 = TriCore::ST16_b_a15;
+            else if (Mnemonic == "st.h" && Off >= 0 && Off <= 30 &&
+                     (Off & 1) == 0)
+              Opc16 = TriCore::ST16_h_a15;
+            if (Opc16) {
+              Inst.setOpcode(Opc16);
+              Inst.addOperand(MCOperand::createImm(Off));
+              Inst.addOperand(MCOperand::createReg(op(2).getReg()));
+              Out.emitInstruction(Inst, getSTI());
+              return false;
+            }
+          }
           Opc = StringSwitch<unsigned>(Mnemonic)
                     .Case("st.w", TriCore::ST32_w)
                     .Case("st.b", TriCore::ST32_b)
@@ -636,6 +677,14 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
               (Off & 3) == 0) {
             Inst.setOpcode(TriCore::ST16_a_sp);
             Inst.addOperand(MCOperand::createImm(Off));
+            Out.emitInstruction(Inst, getSTI());
+            return false;
+          }
+          if (op(1).getMemBase() == TriCore::A15 && Off >= 0 && Off <= 60 &&
+              (Off & 3) == 0) {
+            Inst.setOpcode(TriCore::ST16_a_a15);
+            Inst.addOperand(MCOperand::createImm(Off));
+            Inst.addOperand(MCOperand::createReg(op(2).getReg()));
             Out.emitInstruction(Inst, getSTI());
             return false;
           }
@@ -848,6 +897,18 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
       Inst.addOperand(MCOperand::createReg(op(1).getReg()));
       Inst.addOperand(MCOperand::createReg(op(1).getReg()));
       Inst.addOperand(MCOperand::createReg(op(3).getReg()));
+    } else if ((Mnemonic == "cmov" || Mnemonic == "cadd" ||
+                Mnemonic == "caddn") &&
+               op(1).isDataReg() && op(2).isDataReg() &&
+               op(2).getReg() == TriCore::D15 && evalImm(3, Imm) &&
+               isInt<4>(Imm)) {
+      unsigned Opc16 = Mnemonic == "cmov"    ? TriCore::CMOV16_ri
+                       : Mnemonic == "cadd"  ? TriCore::CADD16_ri
+                                             : TriCore::CADDN16_ri;
+      Inst.setOpcode(Opc16);
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+      Inst.addOperand(MCOperand::createReg(op(1).getReg()));
+      Inst.addOperand(MCOperand::createImm(Imm));
     } else if (op(1).isDataReg() && op(2).isDataReg() && op(3).isDataReg()) {
       unsigned Opc = StringSwitch<unsigned>(Mnemonic)
                          .Case("add", TriCore::ADD32_rr)

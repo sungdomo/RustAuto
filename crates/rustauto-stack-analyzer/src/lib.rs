@@ -13,6 +13,25 @@ const SHT_PROGBITS: u32 = 1;
 const SHF_EXECINSTR: u32 = 0x4;
 const STT_FUNC: u8 = 2;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackSizeSource {
+    Section,
+    Disasm,
+    Override,
+    Unknown,
+}
+
+impl StackSizeSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Section => "section",
+            Self::Disasm => "disasm",
+            Self::Override => "override",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuncInfo {
     pub name: String,
@@ -20,10 +39,47 @@ pub struct FuncInfo {
     pub size: u32,
     pub frame_bytes: u64,
     pub has_stack_size: bool,
+    pub stack_size_source: StackSizeSource,
     pub has_svlcx: bool,
     pub direct_calls: BTreeSet<String>,
     pub indirect_calls: usize,
     pub bound_indirect_callees: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsrSpec {
+    pub symbol: String,
+    pub priority: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsrReport {
+    pub symbol: String,
+    pub priority: u32,
+    pub worst_stack_bytes: u64,
+    pub worst_csa_frames: u64,
+    pub critical_chain: Vec<String>,
+    pub has_cycle: bool,
+    pub unresolved_indirect: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsrLevelReport {
+    pub priority: u32,
+    pub max_stack_bytes: u64,
+    pub max_csa_frames: u64,
+    pub worst_isr: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AnalyzerConfig {
+    pub entries: Vec<String>,
+    pub isrs: Vec<IsrSpec>,
+    pub indirect_calls: BTreeMap<String, BTreeSet<String>>,
+    pub stack_overrides: BTreeMap<String, u64>,
+    pub max_stack: Option<u64>,
+    pub max_csa: Option<u64>,
+    pub strict: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +100,10 @@ pub struct AnalysisReport {
     pub recursive_sccs: Vec<Vec<String>>,
     pub unresolved_indirect_callers: Vec<String>,
     pub entries: Vec<EntryReport>,
+    pub isrs: Vec<IsrReport>,
+    pub isr_preemption_levels: Vec<IsrLevelReport>,
+    pub system_worst_stack_bytes: u64,
+    pub system_worst_csa_frames: u64,
 }
 
 #[derive(Clone)]
@@ -254,6 +314,16 @@ pub fn decode_rh850_calls(
             }
             off += 2;
             continue;
+        }
+
+        // 32-bit PREPARE32 shares (hw0 & 0x07C0) == 0x0780 with jarl/jr disp22.
+        if (hw0 & 0xFFC0) == 0x0780 && off + 4 <= code.len() {
+            let hw1 = u16::from_le_bytes([code[off + 2], code[off + 3]]);
+            let insn = u32::from(hw0) | (u32::from(hw1) << 16);
+            if ((insn >> 16) & 0x1F) == 0b00001 {
+                off += 4;
+                continue;
+            }
         }
 
         // 32-bit jarl/jr disp22: hw0 = (reg2 << 11) | 0x0780 | disp22{21-16}
@@ -468,10 +538,453 @@ fn compute_worst(
     res
 }
 
-pub fn analyze_elf(
+/// Estimate a TriCore function's static frame allocation from its prologue
+/// bytes when `.stack_sizes` metadata is missing.
+/// Stops at the first branch, call, or return instruction.
+pub fn estimate_tricore_frame_bytes(code: &[u8]) -> Option<u64> {
+    let mut off = 0usize;
+    let mut frame = 0u64;
+    let mut found = false;
+    while off < code.len() {
+        let b0 = code[off];
+        if (b0 & 1) == 0 {
+            if off + 2 > code.len() {
+                break;
+            }
+            let hw = u16::from_le_bytes([code[off], code[off + 1]]);
+            if b0 == 0x20 {
+                // SUB_A16_sp: sub.a a10, imm8
+                let imm8 = u64::from(code[off + 1]);
+                if imm8 > 0 {
+                    frame = frame.saturating_add(imm8);
+                    found = true;
+                }
+            } else if hw == 0x9000
+                || matches!(
+                    b0,
+                    0x3C | 0xDC | 0x7C | 0xFC | 0x1E | 0x5E | 0x6E | 0x7E | 0x9E | 0xBE | 0xDE
+                        | 0xEE | 0xFE
+                )
+            {
+                break;
+            }
+            off += 2;
+        } else {
+            if off + 4 > code.len() {
+                break;
+            }
+            let insn = u32::from_le_bytes([code[off], code[off + 1], code[off + 2], code[off + 3]]);
+            let rd = (insn >> 8) & 0xF;
+            let rs1 = (insn >> 12) & 0xF;
+            match b0 {
+                0x49 => {
+                    // LEA32 (BO): lea a10, [a10]off10
+                    let op2 = (insn >> 22) & 0x3F;
+                    if rd == 10 && rs1 == 10 && op2 == 0x28 {
+                        let off10 = (((insn >> 28) & 0xF) << 6) | ((insn >> 16) & 0x3F);
+                        let delta = sext(off10, 10);
+                        if delta < 0 {
+                            frame = frame.saturating_add((-delta) as u64);
+                            found = true;
+                        }
+                    }
+                }
+                0xD9 => {
+                    // LEA32_bol (BOL): lea a10, [a10]off16
+                    if rd == 10 && rs1 == 10 {
+                        let off16 = (((insn >> 22) & 0x3F) << 10)
+                            | (((insn >> 28) & 0xF) << 6)
+                            | ((insn >> 16) & 0x3F);
+                        let delta = sext(off16, 16);
+                        if delta < 0 {
+                            frame = frame.saturating_add((-delta) as u64);
+                            found = true;
+                        }
+                    }
+                }
+                0x6D | 0x61 | 0xED | 0x2D | 0x1D | 0x9D | 0x5D | 0x1F | 0x3F | 0x5F | 0x6F
+                | 0x7F | 0x9F | 0xBF | 0xDF | 0xEF | 0xFF => break,
+                0x0D => {
+                    // Stop on SYS ret (0x00) / rfe (0x07), but keep scanning past svlcx (0x08).
+                    let op2 = (insn >> 22) & 0x3F;
+                    if op2 == 0x00 || op2 == 0x07 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            off += 4;
+        }
+    }
+    if found { Some(frame) } else { None }
+}
+
+/// Estimate an RH850 function's static frame allocation from its prologue bytes
+/// when `.stack_sizes` metadata is missing.
+/// Stops at the first branch, call, dispose, or return instruction.
+pub fn estimate_rh850_frame_bytes(code: &[u8]) -> Option<u64> {
+    let mut off = 0usize;
+    let mut frame = 0u64;
+    let mut found = false;
+    while off + 2 <= code.len() {
+        let hw0 = u16::from_le_bytes([code[off], code[off + 1]]);
+        // 16-bit jmp [reg1] or bcond disp9
+        if (hw0 & 0xFFE0) == 0x0060 || (hw0 & 0x0780) == 0x0580 {
+            break;
+        }
+        // 16-bit add imm5, reg2 (r3 = sp)
+        if ((hw0 >> 5) & 0x3F) == 0b010010 {
+            let reg2 = (hw0 >> 11) & 0x1F;
+            let imm5 = sext(u32::from(hw0 & 0x1F), 5);
+            if reg2 == 3 && imm5 < 0 {
+                frame = frame.saturating_add((-imm5) as u64);
+                found = true;
+            }
+            off += 2;
+            continue;
+        }
+        // 48-bit jarl/jr disp32
+        if (hw0 & 0x07FF) == 0x02E0 {
+            break;
+        }
+        if off + 4 <= code.len() {
+            let hw1 = u16::from_le_bytes([code[off + 2], code[off + 3]]);
+            let insn = u32::from(hw0) | (u32::from(hw1) << 16);
+            // PREPARE32: list12 (saved regs) + imm5 (extra words).
+            // Check BEFORE jarl/jr disp22 since both match (hw0 & 0x07C0) == 0x0780.
+            if ((insn >> 6) & 0x3FF) == 0b0000011110 && ((insn >> 16) & 0x1F) == 0b00001 {
+                let list12 = ((insn >> 21) << 1) | (insn & 1);
+                let imm5 = (insn >> 1) & 0x1F;
+                let total = u64::from(list12.count_ones() + imm5) * 4;
+                if total > 0 {
+                    frame = frame.saturating_add(total);
+                    found = true;
+                }
+                off += 4;
+                continue;
+            }
+            // DISPOSE32 / DISPOSE32_RET
+            if ((insn >> 6) & 0x3FF) == 0b0000011001 {
+                break;
+            }
+            // 32-bit jarl [reg1], reg2 or jarl/jr disp22
+            if ((hw0 & 0xFFE0) == 0x07E0 && (hw1 & 0x07FF) == 0x0160)
+                || (hw0 & 0x07C0) == 0x0780
+            {
+                break;
+            }
+            // ADDI32_ri (0b110000) / MOVEA32_ri (0b110001): reg1=r3, reg2=r3, imm16<0
+            let op6 = (hw0 >> 5) & 0x3F;
+            if op6 == 0b110000 || op6 == 0b110001 {
+                let reg1 = hw0 & 0x1F;
+                let reg2 = (hw0 >> 11) & 0x1F;
+                let imm16 = (hw1 as i16) as i64;
+                if reg1 == 3 && reg2 == 3 && imm16 < 0 {
+                    frame = frame.saturating_add((-imm16) as u64);
+                    found = true;
+                }
+                off += 4;
+                continue;
+            }
+        } else if (hw0 & 0x07C0) == 0x0780 {
+            break;
+        }
+        let hi_bits = (hw0 & 0x07E0) >> 5;
+        let is_48 = (hw0 & 0x07FF) == 0x0620
+            || (hw0 & 0x07FF) == 0x02E0
+            || (hw0 & 0x07C0) == 0x0600 && (hw0 & 0x1F) != 0;
+        if is_48 && off + 6 <= code.len() {
+            off += 6;
+        } else if (hi_bits >= 0x30 || (hw0 & 0x0780) == 0x0780) && off + 4 <= code.len() {
+            off += 4;
+        } else {
+            off += 2;
+        }
+    }
+    if found { Some(frame) } else { None }
+}
+
+#[derive(Debug, Clone)]
+enum JsonVal {
+    Null,
+    Bool(bool),
+    Num(u64),
+    Str(String),
+    Arr(Vec<JsonVal>),
+    Obj(BTreeMap<String, JsonVal>),
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn expect(&mut self, ch: u8) -> Result<(), String> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b) if b == ch => {
+                self.pos += 1;
+                Ok(())
+            }
+            _ => Err(format!(
+                "JSON parse error at byte {}: expected '{}'",
+                self.pos, ch as char
+            )),
+        }
+    }
+
+    fn parse_str(&mut self) -> Result<String, String> {
+        self.expect(b'"')?;
+        let mut out = String::new();
+        while let Some(&b) = self.bytes.get(self.pos) {
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let esc = *self
+                        .bytes
+                        .get(self.pos)
+                        .ok_or_else(|| "JSON parse error: truncated escape".to_string())?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        _ => {
+                            return Err(format!(
+                                "JSON parse error at byte {}: unsupported escape \\{}",
+                                self.pos, esc as char
+                            ));
+                        }
+                    }
+                }
+                c if c.is_ascii() => out.push(c as char),
+                _ => {
+                    let start = self.pos - 1;
+                    while self
+                        .bytes
+                        .get(self.pos)
+                        .is_some_and(|&x| (x & 0xC0) == 0x80)
+                    {
+                        self.pos += 1;
+                    }
+                    let s = std::str::from_utf8(&self.bytes[start..self.pos])
+                        .map_err(|_| format!("JSON parse error at byte {start}: invalid UTF-8"))?;
+                    out.push_str(s);
+                }
+            }
+        }
+        Err("JSON parse error: unterminated string".to_string())
+    }
+
+    fn parse_u64(&mut self) -> Result<u64, String> {
+        self.skip_ws();
+        let start = self.pos;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b.is_ascii_digit() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err(format!(
+                "JSON parse error at byte {}: expected unsigned integer",
+                self.pos
+            ));
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid number".to_string())?;
+        s.parse::<u64>()
+            .map_err(|_| format!("JSON parse error at byte {start}: invalid integer '{s}'"))
+    }
+
+    fn parse_val(&mut self) -> Result<JsonVal, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => Ok(JsonVal::Str(self.parse_str()?)),
+            Some(b'0'..=b'9') => Ok(JsonVal::Num(self.parse_u64()?)),
+            Some(b't') if self.bytes[self.pos..].starts_with(b"true") => {
+                self.pos += 4;
+                Ok(JsonVal::Bool(true))
+            }
+            Some(b'f') if self.bytes[self.pos..].starts_with(b"false") => {
+                self.pos += 5;
+                Ok(JsonVal::Bool(false))
+            }
+            Some(b'n') if self.bytes[self.pos..].starts_with(b"null") => {
+                self.pos += 4;
+                Ok(JsonVal::Null)
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                let mut arr = Vec::new();
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Ok(JsonVal::Arr(arr));
+                }
+                loop {
+                    arr.push(self.parse_val()?);
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(JsonVal::Arr(arr));
+                        }
+                        _ => {
+                            return Err(format!(
+                                "JSON parse error at byte {}: expected ',' or ']'",
+                                self.pos
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                let mut map = BTreeMap::new();
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(JsonVal::Obj(map));
+                }
+                loop {
+                    let k = self.parse_str()?;
+                    self.expect(b':')?;
+                    let v = self.parse_val()?;
+                    map.insert(k, v);
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(JsonVal::Obj(map));
+                        }
+                        _ => {
+                            return Err(format!(
+                                "JSON parse error at byte {}: expected ',' or '}}'",
+                                self.pos
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => Err(format!("JSON parse error at byte {}", self.pos)),
+        }
+    }
+}
+
+/// Parse a zero-dependency JSON analyzer configuration manifest.
+pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
+    let mut p = JsonParser {
+        bytes: input.as_bytes(),
+        pos: 0,
+    };
+    let root = p.parse_val()?;
+    p.skip_ws();
+    if p.pos != p.bytes.len() {
+        return Err(format!(
+            "JSON parse error: trailing bytes at offset {}",
+            p.pos
+        ));
+    }
+    let JsonVal::Obj(obj) = root else {
+        return Err("config root must be a JSON object".to_string());
+    };
+
+    let mut cfg = AnalyzerConfig::default();
+    for (k, v) in obj {
+        match (k.as_str(), v) {
+            ("entries", JsonVal::Arr(arr)) => {
+                for item in arr {
+                    let JsonVal::Str(s) = item else {
+                        return Err("config 'entries' elements must be strings".to_string());
+                    };
+                    cfg.entries.push(s);
+                }
+            }
+            ("isrs", JsonVal::Arr(arr)) => {
+                for item in arr {
+                    let JsonVal::Obj(o) = item else {
+                        return Err("config 'isrs' elements must be objects".to_string());
+                    };
+                    let Some(JsonVal::Str(symbol)) = o.get("symbol") else {
+                        return Err("ISR entry missing string 'symbol'".to_string());
+                    };
+                    let Some(JsonVal::Num(priority)) = o.get("priority") else {
+                        return Err(format!("ISR '{symbol}' missing integer 'priority'"));
+                    };
+                    let prio_u32 = u32::try_from(*priority)
+                        .map_err(|_| format!("ISR '{symbol}' priority overflows u32"))?;
+                    cfg.isrs.push(IsrSpec {
+                        symbol: symbol.clone(),
+                        priority: prio_u32,
+                    });
+                }
+            }
+            ("indirect_calls", JsonVal::Obj(map)) => {
+                for (caller, callees) in map {
+                    let JsonVal::Arr(arr) = callees else {
+                        return Err(format!(
+                            "indirect_calls['{caller}'] must be an array of strings"
+                        ));
+                    };
+                    let set = cfg.indirect_calls.entry(caller).or_default();
+                    for item in arr {
+                        let JsonVal::Str(s) = item else {
+                            return Err("indirect_calls callee must be a string".to_string());
+                        };
+                        set.insert(s);
+                    }
+                }
+            }
+            ("stack_overrides", JsonVal::Obj(map)) => {
+                for (sym, bytes) in map {
+                    let JsonVal::Num(b) = bytes else {
+                        return Err(format!("stack_overrides['{sym}'] must be an integer"));
+                    };
+                    cfg.stack_overrides.insert(sym, b);
+                }
+            }
+            ("max_stack", JsonVal::Num(b)) => cfg.max_stack = Some(b),
+            ("max_stack", JsonVal::Null) => cfg.max_stack = None,
+            ("max_csa", JsonVal::Num(c)) => cfg.max_csa = Some(c),
+            ("max_csa", JsonVal::Null) => cfg.max_csa = None,
+            ("strict", JsonVal::Bool(b)) => cfg.strict = b,
+            (other, _) => return Err(format!("unknown or invalid config key '{other}'")),
+        }
+    }
+    Ok(cfg)
+}
+
+fn json_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Analyze a little-endian ELF32 image with full configuration support.
+pub fn analyze_elf_with_config(
     bytes: &[u8],
-    requested_entries: &[String],
-    indirect_spec: Option<&str>,
+    cfg: &AnalyzerConfig,
 ) -> Result<AnalysisReport, String> {
     if bytes.len() < 52 || &bytes[0..4] != b"\x7fELF" || bytes[4] != 1 || bytes[5] != 1 {
         return Err("Expected little-endian ELF32 image".to_string());
@@ -563,6 +1076,7 @@ pub fn analyze_elf(
                 size: sym.size,
                 frame_bytes: 0,
                 has_stack_size: false,
+                stack_size_source: StackSizeSource::Unknown,
                 has_svlcx: false,
                 direct_calls: BTreeSet::new(),
                 indirect_calls: 0,
@@ -617,21 +1131,20 @@ pub fn analyze_elf(
                 if let Some(fi) = funcs.get_mut(&name) {
                     fi.frame_bytes = fi.frame_bytes.max(frame_sz);
                     fi.has_stack_size = true;
+                    fi.stack_size_source = StackSizeSource::Section;
                 }
             }
         }
     }
 
-    // Apply optional indirect-call bounding file.
-    if let Some(spec) = indirect_spec {
-        for (caller, callees) in parse_indirect_bounds(spec) {
-            if let Some(fi) = funcs.get_mut(&caller) {
-                fi.bound_indirect_callees.extend(callees);
-            }
+    // Apply indirect-call bindings from config.
+    for (caller, callees) in &cfg.indirect_calls {
+        if let Some(fi) = funcs.get_mut(caller) {
+            fi.bound_indirect_callees.extend(callees.iter().cloned());
         }
     }
 
-    // Decode call instructions inside every executable function.
+    // Decode call instructions and disassembly frame-size fallback.
     let is_tricore = e_machine == EM_TRICORE;
     let func_list: Vec<(String, u32, u32)> = funcs
         .values()
@@ -657,7 +1170,7 @@ pub fn analyze_elf(
         let mut directs = BTreeSet::new();
         let mut indirects = 0usize;
         let mut has_svlcx = false;
-        if is_tricore {
+        let est_frame = if is_tricore {
             decode_tricore_calls(
                 code,
                 addr,
@@ -667,6 +1180,7 @@ pub fn analyze_elf(
                 &mut indirects,
                 &mut has_svlcx,
             );
+            estimate_tricore_frame_bytes(code)
         } else {
             decode_rh850_calls(
                 code,
@@ -676,11 +1190,26 @@ pub fn analyze_elf(
                 &mut directs,
                 &mut indirects,
             );
-        }
+            estimate_rh850_frame_bytes(code)
+        };
         if let Some(fi) = funcs.get_mut(&name) {
             fi.direct_calls = directs;
             fi.indirect_calls = indirects;
             fi.has_svlcx = has_svlcx;
+            if !fi.has_stack_size {
+                if let Some(bytes_est) = est_frame {
+                    fi.frame_bytes = bytes_est;
+                    fi.stack_size_source = StackSizeSource::Disasm;
+                }
+            }
+        }
+    }
+
+    // Apply explicit stack_overrides last so user bounds take precedence.
+    for (sym, override_bytes) in &cfg.stack_overrides {
+        if let Some(fi) = funcs.get_mut(sym) {
+            fi.frame_bytes = *override_bytes;
+            fi.stack_size_source = StackSizeSource::Override;
         }
     }
 
@@ -691,7 +1220,7 @@ pub fn analyze_elf(
         .map(|f| f.name.clone())
         .collect();
 
-    let mut roots: Vec<String> = requested_entries.to_vec();
+    let mut roots: Vec<String> = cfg.entries.clone();
     if roots.is_empty() {
         for cand in ["_start", "main", "rust_main"] {
             if funcs.contains_key(cand) {
@@ -699,7 +1228,10 @@ pub fn analyze_elf(
             }
         }
         for fi in funcs.values() {
-            if fi.has_svlcx && !roots.contains(&fi.name) {
+            if fi.has_svlcx
+                && !roots.contains(&fi.name)
+                && !cfg.isrs.iter().any(|isr| isr.symbol == fi.name)
+            {
                 roots.push(fi.name.clone());
             }
         }
@@ -726,6 +1258,51 @@ pub fn analyze_elf(
         });
     }
 
+    // Compute per-ISR worst case and preemption-priority nesting budget.
+    let mut isrs = Vec::new();
+    let mut levels: BTreeMap<u32, IsrLevelReport> = BTreeMap::new();
+    for spec in &cfg.isrs {
+        let mut visiting = HashSet::new();
+        let (ws, wc_body, chain, cyc, unr) =
+            compute_worst(&spec.symbol, &funcs, is_tricore, &mut visiting, &mut memo);
+        // Hardware entry into a TriCore ISR saves 1 upper-context CSA frame.
+        let wc = if is_tricore { wc_body + 1 } else { wc_body };
+        let lvl = levels.entry(spec.priority).or_insert_with(|| IsrLevelReport {
+            priority: spec.priority,
+            max_stack_bytes: 0,
+            max_csa_frames: 0,
+            worst_isr: spec.symbol.clone(),
+        });
+        if ws > lvl.max_stack_bytes
+            || (ws == lvl.max_stack_bytes && wc > lvl.max_csa_frames)
+        {
+            lvl.max_stack_bytes = ws;
+            lvl.max_csa_frames = wc;
+            lvl.worst_isr = spec.symbol.clone();
+        }
+        isrs.push(IsrReport {
+            symbol: spec.symbol.clone(),
+            priority: spec.priority,
+            worst_stack_bytes: ws,
+            worst_csa_frames: wc,
+            critical_chain: chain,
+            has_cycle: cyc,
+            unresolved_indirect: unr,
+        });
+    }
+
+    let isr_preemption_levels: Vec<IsrLevelReport> = levels.into_values().collect();
+    let max_entry_stack = entries.iter().map(|e| e.worst_stack_bytes).max().unwrap_or(0);
+    let max_entry_csa = entries.iter().map(|e| e.worst_csa_frames).max().unwrap_or(0);
+    let isr_stack_sum: u64 = isr_preemption_levels
+        .iter()
+        .map(|l| l.max_stack_bytes)
+        .sum();
+    let isr_csa_sum: u64 = isr_preemption_levels
+        .iter()
+        .map(|l| l.max_csa_frames)
+        .sum();
+
     Ok(AnalysisReport {
         arch: if is_tricore {
             "tricore".to_string()
@@ -737,7 +1314,26 @@ pub fn analyze_elf(
         recursive_sccs,
         unresolved_indirect_callers,
         entries,
+        isrs,
+        isr_preemption_levels,
+        system_worst_stack_bytes: max_entry_stack + isr_stack_sum,
+        system_worst_csa_frames: max_entry_csa + isr_csa_sum,
     })
+}
+
+pub fn analyze_elf(
+    bytes: &[u8],
+    requested_entries: &[String],
+    indirect_spec: Option<&str>,
+) -> Result<AnalysisReport, String> {
+    let mut cfg = AnalyzerConfig {
+        entries: requested_entries.to_vec(),
+        ..AnalyzerConfig::default()
+    };
+    if let Some(spec) = indirect_spec {
+        cfg.indirect_calls = parse_indirect_bounds(spec);
+    }
+    analyze_elf_with_config(bytes, &cfg)
 }
 
 pub fn render_dot(report: &AnalysisReport) -> String {
@@ -772,6 +1368,14 @@ pub fn render_json(report: &AnalysisReport) -> String {
         "  \"function_count\": {},\n",
         report.functions.len()
     ));
+    s.push_str(&format!(
+        "  \"system_worst_stack_bytes\": {},\n",
+        report.system_worst_stack_bytes
+    ));
+    s.push_str(&format!(
+        "  \"system_worst_csa_frames\": {},\n",
+        report.system_worst_csa_frames
+    ));
     s.push_str("  \"recursive_sccs\": [");
     for (i, scc) in report.recursive_sccs.iter().enumerate() {
         if i > 0 {
@@ -782,7 +1386,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
             if j > 0 {
                 s.push_str(", ");
             }
-            s.push_str(&format!("\"{n}\""));
+            s.push_str(&format!("\"{}\"", json_escape(n)));
         }
         s.push(']');
     }
@@ -792,13 +1396,30 @@ pub fn render_json(report: &AnalysisReport) -> String {
         if i > 0 {
             s.push_str(", ");
         }
-        s.push_str(&format!("\"{n}\""));
+        s.push_str(&format!("\"{}\"", json_escape(n)));
     }
     s.push_str("],\n");
+    s.push_str("  \"functions\": {\n");
+    for (i, fi) in report.functions.values().enumerate() {
+        s.push_str(&format!(
+            "    \"{}\": {{\"frame_bytes\": {}, \"stack_size_source\": \"{}\", \
+             \"has_svlcx\": {}}}",
+            json_escape(&fi.name),
+            fi.frame_bytes,
+            fi.stack_size_source.as_str(),
+            fi.has_svlcx
+        ));
+        s.push_str(if i + 1 < report.functions.len() {
+            ",\n"
+        } else {
+            "\n"
+        });
+    }
+    s.push_str("  },\n");
     s.push_str("  \"entries\": [\n");
     for (i, e) in report.entries.iter().enumerate() {
         s.push_str("    {\n");
-        s.push_str(&format!("      \"entry\": \"{}\",\n", e.entry));
+        s.push_str(&format!("      \"entry\": \"{}\",\n", json_escape(&e.entry)));
         s.push_str(&format!(
             "      \"worst_stack_bytes\": {},\n",
             e.worst_stack_bytes
@@ -817,13 +1438,66 @@ pub fn render_json(report: &AnalysisReport) -> String {
             if j > 0 {
                 s.push_str(", ");
             }
-            s.push_str(&format!("\"{n}\""));
+            s.push_str(&format!("\"{}\"", json_escape(n)));
         }
         s.push_str("]\n");
         s.push_str(if i + 1 < report.entries.len() {
             "    },\n"
         } else {
             "    }\n"
+        });
+    }
+    s.push_str("  ],\n");
+    s.push_str("  \"isrs\": [\n");
+    for (i, isr) in report.isrs.iter().enumerate() {
+        s.push_str("    {\n");
+        s.push_str(&format!(
+            "      \"symbol\": \"{}\",\n",
+            json_escape(&isr.symbol)
+        ));
+        s.push_str(&format!("      \"priority\": {},\n", isr.priority));
+        s.push_str(&format!(
+            "      \"worst_stack_bytes\": {},\n",
+            isr.worst_stack_bytes
+        ));
+        s.push_str(&format!(
+            "      \"worst_csa_frames\": {},\n",
+            isr.worst_csa_frames
+        ));
+        s.push_str(&format!("      \"has_cycle\": {},\n", isr.has_cycle));
+        s.push_str(&format!(
+            "      \"unresolved_indirect\": {},\n",
+            isr.unresolved_indirect
+        ));
+        s.push_str("      \"critical_chain\": [");
+        for (j, n) in isr.critical_chain.iter().enumerate() {
+            if j > 0 {
+                s.push_str(", ");
+            }
+            s.push_str(&format!("\"{}\"", json_escape(n)));
+        }
+        s.push_str("]\n");
+        s.push_str(if i + 1 < report.isrs.len() {
+            "    },\n"
+        } else {
+            "    }\n"
+        });
+    }
+    s.push_str("  ],\n");
+    s.push_str("  \"isr_preemption_levels\": [\n");
+    for (i, lvl) in report.isr_preemption_levels.iter().enumerate() {
+        s.push_str(&format!(
+            "    {{\"priority\": {}, \"max_stack_bytes\": {}, \"max_csa_frames\": {}, \
+             \"worst_isr\": \"{}\"}}",
+            lvl.priority,
+            lvl.max_stack_bytes,
+            lvl.max_csa_frames,
+            json_escape(&lvl.worst_isr)
+        ));
+        s.push_str(if i + 1 < report.isr_preemption_levels.len() {
+            ",\n"
+        } else {
+            "\n"
         });
     }
     s.push_str("  ]\n}\n");
@@ -889,6 +1563,7 @@ mod tests {
                 size: 4,
                 frame_bytes: 32,
                 has_stack_size: true,
+                stack_size_source: StackSizeSource::Section,
                 has_svlcx: true,
                 direct_calls: BTreeSet::from(["mid".to_string()]),
                 indirect_calls: 0,
@@ -903,6 +1578,7 @@ mod tests {
                 size: 4,
                 frame_bytes: 64,
                 has_stack_size: true,
+                stack_size_source: StackSizeSource::Section,
                 has_svlcx: false,
                 direct_calls: BTreeSet::from(["leaf".to_string()]),
                 indirect_calls: 0,
@@ -917,6 +1593,7 @@ mod tests {
                 size: 4,
                 frame_bytes: 16,
                 has_stack_size: true,
+                stack_size_source: StackSizeSource::Section,
                 has_svlcx: false,
                 direct_calls: BTreeSet::new(),
                 indirect_calls: 0,
@@ -937,5 +1614,234 @@ mod tests {
         let sccs = find_sccs(&funcs);
         assert_eq!(sccs.len(), 1);
         assert_eq!(sccs[0], vec!["leaf", "mid"]);
+    }
+
+    #[test]
+    fn test_tricore_disasm_frame_estimation() {
+        // sub.a a10, 0x30 (48 B)
+        assert_eq!(estimate_tricore_frame_bytes(&[0x20, 0x30, 0x00, 0x90]), Some(48));
+
+        // lea a10, [a10]-64 (BO: off10 = 0x3C0 -> hi4=0xF, lo6=0x00, op2=0x28)
+        let lea_bo: u32 = 0x49 | (10 << 8) | (10 << 12) | (0x00 << 16) | (0x28 << 22) | (0xF << 28);
+        assert_eq!(estimate_tricore_frame_bytes(&lea_bo.to_le_bytes()), Some(64));
+
+        // lea a10, [a10]-512 (BOL: off16 = 0xFE00 -> lo6=0x00, mid4=0x8, hi6=0x3F)
+        let off16 = (-512i16) as u16 as u32;
+        let lea_bol: u32 = 0xD9
+            | (10 << 8)
+            | (10 << 12)
+            | ((off16 & 0x3F) << 16)
+            | (((off16 >> 10) & 0x3F) << 22)
+            | (((off16 >> 6) & 0xF) << 28);
+        assert_eq!(estimate_tricore_frame_bytes(&lea_bol.to_le_bytes()), Some(512));
+
+        // Stops at ret (0x9000) before a later sub.a a10, 80.
+        assert_eq!(estimate_tricore_frame_bytes(&[0x00, 0x90, 0x20, 0x50]), None);
+    }
+
+    #[test]
+    fn test_rh850_disasm_frame_estimation() {
+        // prepare {r30, r31}, 3 -> list12=0x003 (2 regs=8 B), imm5=3 (12 B) => 20 B
+        let list12 = 0x003u32;
+        let imm5 = 3u32;
+        let prep = (list12 & 1)
+            | (imm5 << 1)
+            | (0b0000011110 << 6)
+            | (0b00001 << 16)
+            | ((list12 >> 1) << 21);
+        let hw0 = (prep & 0xFFFF) as u16;
+        let hw1 = (prep >> 16) as u16;
+        let mut code = Vec::new();
+        code.extend_from_slice(&hw0.to_le_bytes());
+        code.extend_from_slice(&hw1.to_le_bytes());
+        // Followed by addi -64, r3, r3
+        let addi_hw0: u16 = (3 << 11) | (0b110000 << 5) | 3;
+        let addi_hw1: u16 = (-64i16) as u16;
+        code.extend_from_slice(&addi_hw0.to_le_bytes());
+        code.extend_from_slice(&addi_hw1.to_le_bytes());
+        assert_eq!(estimate_rh850_frame_bytes(&code), Some(84));
+
+        // 16-bit add -12, r3
+        let add16: u16 = (3 << 11) | (0b010010 << 5) | ((-12i32 & 0x1F) as u16);
+        assert_eq!(estimate_rh850_frame_bytes(&add16.to_le_bytes()), Some(12));
+
+        // Stops at jmp [lp] before addi -32, r3, r3.
+        let mut stopped = Vec::new();
+        stopped.extend_from_slice(&0x007Fu16.to_le_bytes());
+        stopped.extend_from_slice(&addi_hw0.to_le_bytes());
+        stopped.extend_from_slice(&((-32i16) as u16).to_le_bytes());
+        assert_eq!(estimate_rh850_frame_bytes(&stopped), None);
+    }
+
+    #[test]
+    fn test_config_json_and_isr_preemption_nesting() {
+        let cfg = parse_config_json(
+            r#"{
+                "entries": ["rust_main"],
+                "isrs": [
+                    {"symbol": "isr_lo_a", "priority": 2},
+                    {"symbol": "isr_lo_b", "priority": 2},
+                    {"symbol": "isr_hi", "priority": 10}
+                ],
+                "indirect_calls": {"dispatch": ["cb_a"]},
+                "stack_overrides": {"isr_hi": 96},
+                "max_stack": 512,
+                "max_csa": 8,
+                "strict": true
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.entries, vec!["rust_main"]);
+        assert_eq!(cfg.isrs.len(), 3);
+        assert_eq!(cfg.stack_overrides.get("isr_hi"), Some(&96));
+        assert_eq!(cfg.max_stack, Some(512));
+        assert_eq!(cfg.max_csa, Some(8));
+        assert!(cfg.strict);
+
+        // Verify distinct priorities sum and equal priorities take max via synthetic ELF32.
+        let elf = build_synthetic_tricore_elf();
+        let report = analyze_elf_with_config(&elf, &cfg).unwrap();
+        assert_eq!(report.functions["isr_hi"].stack_size_source, StackSizeSource::Override);
+        assert_eq!(report.functions["isr_hi"].frame_bytes, 96);
+        assert_eq!(report.functions["isr_lo_a"].stack_size_source, StackSizeSource::Disasm);
+        assert_eq!(report.functions["isr_lo_b"].stack_size_source, StackSizeSource::Disasm);
+        assert_eq!(report.isr_preemption_levels.len(), 2);
+        // prio 2: max(isr_lo_a=32, isr_lo_b=64) = 64 B, 1 CSA
+        // prio 10: isr_hi=96 B (override), 1 CSA
+        // entry rust_main=16 B, 0 CSA
+        assert_eq!(report.system_worst_stack_bytes, 16 + 64 + 96);
+        assert_eq!(report.system_worst_csa_frames, 0 + 1 + 1);
+    }
+
+    fn build_synthetic_tricore_elf() -> Vec<u8> {
+        let mut shstr = Vec::from(&b"\0.text\0.symtab\0.strtab\0.shstrtab\0"[..]);
+        let sh_text_name = 1u32;
+        let sh_sym_name = 7u32;
+        let sh_str_name = 15u32;
+        let sh_shstr_name = 23u32;
+
+        // 4 functions, each a single 2-byte `ret` (0x00, 0x90).
+        let text: Vec<u8> = [0x00u8, 0x90].repeat(5);
+        let mut strtab = vec![0u8];
+        let mut symtab = vec![0u8; 16]; // STN_UNDEF
+        for (idx, name) in ["rust_main", "isr_lo_a", "isr_lo_b", "isr_hi", "ext_asm"]
+            .iter()
+            .enumerate()
+        {
+            let name_off = strtab.len() as u32;
+            strtab.extend_from_slice(name.as_bytes());
+            strtab.push(0);
+            let mut s = [0u8; 16];
+            s[0..4].copy_from_slice(&name_off.to_le_bytes());
+            s[4..8].copy_from_slice(&(0x1000u32 + (idx as u32) * 2).to_le_bytes());
+            s[8..12].copy_from_slice(&2u32.to_le_bytes());
+            s[12] = (1 << 4) | STT_FUNC;
+            s[14..16].copy_from_slice(&1u16.to_le_bytes());
+            symtab.extend_from_slice(&s);
+        }
+        // Give rust_main=sub.a 16, isr_lo_a=sub.a 32, isr_lo_b=sub.a 64, isr_hi=ret (override 96)
+        let mut text_patched = text;
+        text_patched[0..2].copy_from_slice(&[0x20, 16]);
+        text_patched[2..4].copy_from_slice(&[0x20, 32]);
+        text_patched[4..6].copy_from_slice(&[0x20, 64]);
+
+        let mut buf = vec![0u8; 52];
+        let text_off = buf.len() as u32;
+        buf.extend_from_slice(&text_patched);
+        let sym_off = buf.len() as u32;
+        buf.extend_from_slice(&symtab);
+        let str_off = buf.len() as u32;
+        buf.extend_from_slice(&strtab);
+        let shstr_off = buf.len() as u32;
+        buf.extend_from_slice(&shstr);
+        let shoff = buf.len() as u32;
+
+        let push_sh = |b: &mut Vec<u8>,
+                       name: u32,
+                       ty: u32,
+                       flags: u32,
+                       addr: u32,
+                       off: u32,
+                       sz: u32,
+                       link: u32,
+                       info: u32,
+                       entsize: u32| {
+            let mut sh = [0u8; 40];
+            sh[0..4].copy_from_slice(&name.to_le_bytes());
+            sh[4..8].copy_from_slice(&ty.to_le_bytes());
+            sh[8..12].copy_from_slice(&flags.to_le_bytes());
+            sh[12..16].copy_from_slice(&addr.to_le_bytes());
+            sh[16..20].copy_from_slice(&off.to_le_bytes());
+            sh[20..24].copy_from_slice(&sz.to_le_bytes());
+            sh[24..28].copy_from_slice(&link.to_le_bytes());
+            sh[28..32].copy_from_slice(&info.to_le_bytes());
+            sh[36..40].copy_from_slice(&entsize.to_le_bytes());
+            b.extend_from_slice(&sh);
+        };
+        push_sh(&mut buf, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        push_sh(
+            &mut buf,
+            sh_text_name,
+            SHT_PROGBITS,
+            SHF_EXECINSTR | 2,
+            0x1000,
+            text_off,
+            text_patched.len() as u32,
+            0,
+            0,
+            0,
+        );
+        push_sh(
+            &mut buf,
+            sh_sym_name,
+            SHT_SYMTAB,
+            0,
+            0,
+            sym_off,
+            symtab.len() as u32,
+            3,
+            1,
+            16,
+        );
+        push_sh(
+            &mut buf,
+            sh_str_name,
+            SHT_STRTAB,
+            0,
+            0,
+            str_off,
+            strtab.len() as u32,
+            0,
+            0,
+            0,
+        );
+        push_sh(
+            &mut buf,
+            sh_shstr_name,
+            SHT_STRTAB,
+            0,
+            0,
+            shstr_off,
+            shstr.len() as u32,
+            0,
+            0,
+            0,
+        );
+
+        // ELF32 header
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 1; // ELFCLASS32
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        buf[18..20].copy_from_slice(&EM_TRICORE.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[32..36].copy_from_slice(&shoff.to_le_bytes());
+        buf[40..42].copy_from_slice(&52u16.to_le_bytes());
+        buf[46..48].copy_from_slice(&40u16.to_le_bytes());
+        buf[48..50].copy_from_slice(&5u16.to_le_bytes());
+        buf[50..52].copy_from_slice(&4u16.to_le_bytes());
+        let _ = &mut shstr;
+        buf
     }
 }

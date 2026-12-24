@@ -81,6 +81,14 @@ def uimm10_4 : Operand<i32> {
   let EncoderMethod = "getScaled4OpValue";
   let DecoderMethod = "decodeUimm10_4";
 }
+def uimm6_4 : Operand<i32> {
+  let EncoderMethod = "getScaled4_4OpValue";
+  let DecoderMethod = "decodeUimm6_4";
+}
+def uimm5_2 : Operand<i32> {
+  let EncoderMethod = "getScaled2_4OpValue";
+  let DecoderMethod = "decodeUimm5_2";
+}
 def uimm16 : Operand<i32>;
 def abs18 : Operand<i32> {
   let EncoderMethod = "getAbs18OpValue";
@@ -318,6 +326,39 @@ def CMOVN16_rr : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2
   let Inst{15-12} = rs2;
   let hasSideEffects = 0;
 }
+
+def CMOV16_ri : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs1, simm4:$imm4),
+                         "cmov $rd, d15, $imm4", []> {
+  bits<4> rd;
+  bits<4> imm4;
+  let Constraints = "$rd = $rs1";
+  let Inst{7-0}   = 0xAA;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = imm4;
+  let hasSideEffects = 0;
+}
+
+def CADD16_ri : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs1, simm4:$imm4),
+                         "cadd $rd, d15, $imm4", []> {
+  bits<4> rd;
+  bits<4> imm4;
+  let Constraints = "$rd = $rs1";
+  let Inst{7-0}   = 0x8A;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = imm4;
+  let hasSideEffects = 0;
+}
+
+def CADDN16_ri : InstTC16<(outs DataRegs:$rd), (ins DataRegs:$rs1, simm4:$imm4),
+                          "caddn $rd, d15, $imm4", []> {
+  bits<4> rd;
+  bits<4> imm4;
+  let Constraints = "$rd = $rs1";
+  let Inst{7-0}   = 0xCA;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = imm4;
+  let hasSideEffects = 0;
+}
 } // Uses = [D15]
 
 let Predicates = [OptForSize], AddedComplexity = 2, hasSideEffects = 0 in {
@@ -502,6 +543,76 @@ def ST16_a_sp : InstTC16<(outs), (ins uimm10_4:$off),
   let Inst{7-0}  = 0xF8;
   let Inst{15-8} = off;
 }
+
+let Uses = [A15], mayLoad = 1, hasSideEffects = 0 in {
+def LD16_w_a15 : InstTC16<(outs DataRegs:$rd), (ins uimm6_4:$off),
+                          "ld.w $rd, [a15]$off", []> {
+  bits<4> rd;
+  bits<4> off;
+  let Inst{7-0}   = 0x48;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = off;
+}
+def LD16_bu_a15 : InstTC16<(outs DataRegs:$rd), (ins uimm4:$off),
+                           "ld.bu $rd, [a15]$off", []> {
+  bits<4> rd;
+  bits<4> off;
+  let Inst{7-0}   = 0x08;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = off;
+}
+def LD16_h_a15 : InstTC16<(outs DataRegs:$rd), (ins uimm5_2:$off),
+                          "ld.h $rd, [a15]$off", []> {
+  bits<4> rd;
+  bits<4> off;
+  let Inst{7-0}   = 0x88;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = off;
+}
+def LD16_a_a15 : InstTC16<(outs AddrRegs:$rd), (ins uimm6_4:$off),
+                          "ld.a $rd, [a15]$off", []> {
+  bits<4> rd;
+  bits<4> off;
+  let Inst{7-0}   = 0xC8;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = off;
+}
+} // Uses = [A15], mayLoad = 1
+
+let Uses = [A15], mayStore = 1, hasSideEffects = 0 in {
+def ST16_w_a15 : InstTC16<(outs), (ins uimm6_4:$off, DataRegs:$rs),
+                          "st.w [a15]$off, $rs", []> {
+  bits<4> off;
+  bits<4> rs;
+  let Inst{7-0}   = 0x68;
+  let Inst{11-8}  = rs;
+  let Inst{15-12} = off;
+}
+def ST16_b_a15 : InstTC16<(outs), (ins uimm4:$off, DataRegs:$rs),
+                          "st.b [a15]$off, $rs", []> {
+  bits<4> off;
+  bits<4> rs;
+  let Inst{7-0}   = 0x28;
+  let Inst{11-8}  = rs;
+  let Inst{15-12} = off;
+}
+def ST16_h_a15 : InstTC16<(outs), (ins uimm5_2:$off, DataRegs:$rs),
+                          "st.h [a15]$off, $rs", []> {
+  bits<4> off;
+  bits<4> rs;
+  let Inst{7-0}   = 0xA8;
+  let Inst{11-8}  = rs;
+  let Inst{15-12} = off;
+}
+def ST16_a_a15 : InstTC16<(outs), (ins uimm6_4:$off, AddrRegs:$rs),
+                          "st.a [a15]$off, $rs", []> {
+  bits<4> off;
+  bits<4> rs;
+  let Inst{7-0}   = 0xE8;
+  let Inst{11-8}  = rs;
+  let Inst{15-12} = off;
+}
+} // Uses = [A15], mayStore = 1
 
 def JZ16_d : InstTC16<(outs), (ins DataRegs:$rs, brtarget4u:$disp),
                       "jz $rs, $disp", []> {

@@ -202,6 +202,7 @@ def main() -> int:
 
     # 2. Verify iLLD/TASKING linker script link on tc4dx (PFLASH layout)
     probe_tc4 = BUILD_DIR / "illd_probe_tc4.o"
+    drv_tc4 = BUILD_DIR / "illd_drv_tc4.o"
     main_tc4 = BUILD_DIR / "illd_main_tc4.o"
     start_tc4 = BUILD_DIR / "start_tc4.o"
     illd_tc4_elf = BUILD_DIR / "illd_tc4_pflash.elf"
@@ -210,6 +211,12 @@ def main() -> int:
         "-std=c11", "-O2", "-ffreestanding", "-fno-builtin", "-Wall", "-Werror",
         "-I", str(ROOT / "runtime" / "c" / "include"),
         "-c", str(TEST_DIR / "illd_probe.c"), "-o", str(probe_tc4),
+    ])
+    run([
+        str(CLANG), "--target=tricore-unknown-none-eabi", "-mcpu=tc4dx",
+        "-std=c11", "-O2", "-ffreestanding", "-fno-builtin", "-Wall", "-Werror",
+        "-I", str(ROOT / "runtime" / "c" / "include"),
+        "-c", str(TEST_DIR / "illd_driver_sim.c"), "-o", str(drv_tc4),
     ])
     run([
         str(CLANG), "--target=tricore-unknown-none-eabi", "-mcpu=tc4dx",
@@ -224,7 +231,8 @@ def main() -> int:
     run([
         str(LLD), "-flavor", "gnu", "-T",
         str(ROOT / "bsp" / "tricore-tc4xx" / "aurix-tc4dx-illd.ld"),
-        str(start_tc4), str(probe_tc4), str(main_tc4), "-o", str(illd_tc4_elf),
+        str(start_tc4), str(probe_tc4), str(drv_tc4), str(main_tc4),
+        "-o", str(illd_tc4_elf),
     ])
     syms = run([str(LLVM_NM), str(illd_tc4_elf)]).stdout
     for required in ("__A0_MEM", "__A1_MEM", "__A8_MEM", "__A9_MEM",
@@ -250,6 +258,7 @@ def main() -> int:
 
     # 4. Run on QEMU tc37x (always runs in CI)
     probe_tc3 = BUILD_DIR / "illd_probe_tc3.o"
+    drv_tc3 = BUILD_DIR / "illd_drv_tc3.o"
     main_tc3 = BUILD_DIR / "illd_main_tc3.o"
     start_tc3 = BUILD_DIR / "start_tc3.o"
     qemu_wrap = BUILD_DIR / "illd_qemu_wrap.s"
@@ -274,6 +283,12 @@ def main() -> int:
     run([
         str(CLANG), "--target=tricore-unknown-none-eabi", "-mcpu=tc37x",
         "-std=c11", "-O2", "-ffreestanding", "-fno-builtin", "-Wall", "-Werror",
+        "-I", str(ROOT / "runtime" / "c" / "include"),
+        "-c", str(TEST_DIR / "illd_driver_sim.c"), "-o", str(drv_tc3),
+    ])
+    run([
+        str(CLANG), "--target=tricore-unknown-none-eabi", "-mcpu=tc37x",
+        "-std=c11", "-O2", "-ffreestanding", "-fno-builtin", "-Wall", "-Werror",
         "-c", str(TEST_DIR / "illd_main.c"), "-o", str(main_tc3),
     ])
     run([
@@ -284,32 +299,56 @@ def main() -> int:
     run([
         str(LLD), "-flavor", "gnu", "-T",
         str(ROOT / "bsp" / "tricore-tc3xx" / "qemu-testboard.x"),
-        str(start_tc3), str(probe_tc3), str(main_tc3), "-o", str(qemu_elf),
+        str(start_tc3), str(probe_tc3), str(drv_tc3), str(main_tc3), "-o", str(qemu_elf),
     ])
     qm = load_qemu_helper()
     got = qm.run_qemu_tricore(str(qemu_elf), qm.find_symbol(str(qemu_elf), "_halt"))
     assert got == 0x3FF, f"iLLD QEMU tc37x mismatch: got=0x{got:x} expected=0x3ff"
     print(f"[illd-interop] QEMU tc37x PASS (10/10 bits, mask=0x{got:03x})")
 
-    # 5. Optional AURIX GCC linker sanity check (non-SDA objects; RustAuto's
-    #    R_TRICORE_16S* IDs 12/14/15/16 differ from binutils R_TRICORE_16OFF=19).
+    # 5. Optional bidirectional AURIX GCC <-> RustAuto LLD link checks (KB-008)
     aurix_ld = DEFAULT_AURIX_LD if os.path.isfile(DEFAULT_AURIX_LD) else shutil.which("tricore-elf-ld")
+    aurix_gcc = str(Path(aurix_ld).parent / "tricore-elf-gcc") if aurix_ld else None
     if aurix_ld:
-        probe_tc4_nosda = BUILD_DIR / "illd_probe_tc4_nosda.o"
+        # 5a. RustAuto .o (with __a0 and __a1 SDA enabled!) -> tricore-elf-ld
+        probe_tc4_a0a1 = BUILD_DIR / "illd_probe_tc4_a0a1.o"
         gcc_link_elf = BUILD_DIR / "illd_tc4_gcc_ld.elf"
         run([
             str(CLANG), "--target=tricore-unknown-none-eabi", "-mcpu=tc4dx",
             "-std=c11", "-O2", "-ffreestanding", "-fno-builtin", "-Wall", "-Werror",
-            "-D__a0=", "-D__a1=", "-D__a8=", "-D__a9=",
+            "-D__a8=", "-D__a9=",
             "-I", str(ROOT / "runtime" / "c" / "include"),
-            "-c", str(TEST_DIR / "illd_probe.c"), "-o", str(probe_tc4_nosda),
+            "-c", str(TEST_DIR / "illd_probe.c"), "-o", str(probe_tc4_a0a1),
         ])
         run([
             aurix_ld, "--mcpu=tc18", "-T",
             str(ROOT / "bsp" / "tricore-tc4xx" / "ram-hil.x"),
-            str(start_tc4), str(probe_tc4_nosda), str(main_tc4), "-o", str(gcc_link_elf),
+            str(start_tc4), str(probe_tc4_a0a1), str(drv_tc4), str(main_tc4),
+            "-o", str(gcc_link_elf),
         ])
-        print("[illd-interop] tricore-elf-ld --mcpu=tc18 link PASS (non-SDA)")
+        print("[illd-interop] Step 5a: RustAuto (A0/A1/LO2/18ABS) -> tricore-elf-ld --mcpu=tc18 PASS")
+
+        # 5b. AURIX GCC .o (-msmall-data=8: 16SM/HIADJ/LO2/RELAX) -> RustAuto ld.lld
+        if aurix_gcc and os.path.isfile(aurix_gcc):
+            gcc_src = BUILD_DIR / "gcc_vendor_helper.c"
+            gcc_obj = BUILD_DIR / "gcc_vendor_helper.o"
+            bidir_elf = BUILD_DIR / "illd_tc4_bidir_lld.elf"
+            gcc_src.write_text(
+                "__attribute__((section(\".sdata\"))) volatile int g_gcc_sda = 7;\n"
+                "int gcc_vendor_fn(int x) { return g_gcc_sda + x * 3; }\n",
+                encoding="utf-8",
+            )
+            run([
+                aurix_gcc, "-mcpu=tc4DAx", "-O2", "-msmall-data=8",
+                "-ffreestanding", "-fno-builtin", "-c", str(gcc_src), "-o", str(gcc_obj),
+            ])
+            run([
+                str(LLD), "-flavor", "gnu", "-T",
+                str(ROOT / "bsp" / "tricore-tc4xx" / "ram-hil.x"),
+                str(start_tc4), str(probe_tc4), str(drv_tc4), str(main_tc4),
+                str(gcc_obj), "-o", str(bidir_elf),
+            ])
+            print("[illd-interop] Step 5b: AURIX GCC (16SM/HIADJ/LO2/RELAX) -> RustAuto ld.lld PASS")
 
     # 6. Build RAM-only TC4D9XP HIL ELF (and optionally execute live on silicon)
     hil_main_tc4 = BUILD_DIR / "illd_hil_main_tc4.o"
@@ -327,7 +366,7 @@ def main() -> int:
     run([
         str(LLD), "-flavor", "gnu", "-T",
         str(ROOT / "bsp" / "tricore-tc4xx" / "ram-hil.x"),
-        str(hil_main_tc4), str(probe_tc4), str(main_tc4), "-o", str(hil_elf),
+        str(hil_main_tc4), str(probe_tc4), str(drv_tc4), str(main_tc4), "-o", str(hil_elf),
     ])
     parse_elf32(hil_elf, check_ram=True)
     if args.hil:

@@ -7,6 +7,7 @@
 #include "RH850TargetMachine.h"
 #include "RH850.h"
 #include "RH850MachineFunctionInfo.h"
+#include "RH850TargetTransformInfo.h"
 #include "TargetInfo/RH850TargetInfo.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
@@ -61,6 +62,11 @@ RH850TargetMachine::~RH850TargetMachine() = default;
 
 TargetPassConfig *RH850TargetMachine::createPassConfig(PassManagerBase &PM) {
   return new RH850PassConfig(*this, PM);
+}
+
+TargetTransformInfo
+RH850TargetMachine::getTargetTransformInfo(const Function &F) const {
+  return TargetTransformInfo(std::make_unique<RH850TTIImpl>(this, F));
 }
 
 MachineFunctionInfo *RH850TargetMachine::createMachineFunctionInfo(

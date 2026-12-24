@@ -124,6 +124,18 @@ static DecodeStatus decodeUimm10_4(MCInst &MI, uint64_t Imm, uint64_t Address,
   return MCDisassembler::Success;
 }
 
+static DecodeStatus decodeUimm6_4(MCInst &MI, uint64_t Imm, uint64_t Address,
+                                  const MCDisassembler *Decoder) {
+  MI.addOperand(MCOperand::createImm(Imm << 2));
+  return MCDisassembler::Success;
+}
+
+static DecodeStatus decodeUimm5_2(MCInst &MI, uint64_t Imm, uint64_t Address,
+                                  const MCDisassembler *Decoder) {
+  MI.addOperand(MCOperand::createImm(Imm << 1));
+  return MCDisassembler::Success;
+}
+
 static DecodeStatus decodeAbs18(MCInst &MI, uint64_t Imm, uint64_t Address,
                                 const MCDisassembler *Decoder) {
   uint32_t Addr = static_cast<uint32_t>(((Imm >> 14) << 28) | (Imm & 0x3FFFu));

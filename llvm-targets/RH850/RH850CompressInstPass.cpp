@@ -210,6 +210,63 @@ private:
           continue;
         }
       }
+
+      // Compress EP (R30)-based loads/stores into 16-bit sld.*/sst.* forms.
+      if ((Opc == RH850::LD32_w || Opc == RH850::LD32_b ||
+           Opc == RH850::LD32_bu || Opc == RH850::LD32_h ||
+           Opc == RH850::LD32_hu) &&
+          Inst.getOperand(1).isReg() &&
+          Inst.getOperand(1).getReg() == RH850::R30 &&
+          Inst.getOperand(2).isImm()) {
+        int64_t Disp = Inst.getOperand(2).getImm();
+        unsigned NewOpc = 0;
+        if (Opc == RH850::LD32_w && Disp >= 0 && Disp <= 252 && (Disp & 3) == 0)
+          NewOpc = RH850::SLD16_w;
+        else if (Opc == RH850::LD32_b && Disp >= 0 && Disp <= 127)
+          NewOpc = RH850::SLD16_b;
+        else if (Opc == RH850::LD32_bu && Disp >= 0 && Disp <= 15)
+          NewOpc = RH850::SLD16_bu;
+        else if (Opc == RH850::LD32_h && Disp >= 0 && Disp <= 254 &&
+                 (Disp & 1) == 0)
+          NewOpc = RH850::SLD16_h;
+        else if (Opc == RH850::LD32_hu && Disp >= 0 && Disp <= 30 &&
+                 (Disp & 1) == 0)
+          NewOpc = RH850::SLD16_hu;
+        if (NewOpc) {
+          auto MIB = BuildMI(MBB, Inst, DL, TII->get(NewOpc),
+                             Inst.getOperand(0).getReg())
+                         .addImm(Disp);
+          MIB.cloneMemRefs(Inst);
+          Inst.eraseFromParent();
+          Changed = true;
+          continue;
+        }
+      }
+
+      if ((Opc == RH850::ST32_w || Opc == RH850::ST32_b ||
+           Opc == RH850::ST32_h) &&
+          Inst.getOperand(1).isReg() &&
+          Inst.getOperand(1).getReg() == RH850::R30 &&
+          Inst.getOperand(2).isImm()) {
+        int64_t Disp = Inst.getOperand(2).getImm();
+        unsigned NewOpc = 0;
+        if (Opc == RH850::ST32_w && Disp >= 0 && Disp <= 252 && (Disp & 3) == 0)
+          NewOpc = RH850::SST16_w;
+        else if (Opc == RH850::ST32_b && Disp >= 0 && Disp <= 127)
+          NewOpc = RH850::SST16_b;
+        else if (Opc == RH850::ST32_h && Disp >= 0 && Disp <= 254 &&
+                 (Disp & 1) == 0)
+          NewOpc = RH850::SST16_h;
+        if (NewOpc) {
+          auto MIB = BuildMI(MBB, Inst, DL, TII->get(NewOpc))
+                         .add(Inst.getOperand(0))
+                         .addImm(Disp);
+          MIB.cloneMemRefs(Inst);
+          Inst.eraseFromParent();
+          Changed = true;
+          continue;
+        }
+      }
     }
     return Changed;
   }

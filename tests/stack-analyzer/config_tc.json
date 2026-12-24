@@ -1,0 +1,13 @@
+{
+  "entries": ["rust_main"],
+  "isrs": [
+    {"symbol": "isr_low", "priority": 2},
+    {"symbol": "isr_fast", "priority": 8}
+  ],
+  "indirect_calls": {
+    "isr_low": ["cb_target"]
+  },
+  "max_stack": 4096,
+  "max_csa": 16,
+  "strict": true
+}

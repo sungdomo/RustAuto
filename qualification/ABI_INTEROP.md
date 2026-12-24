@@ -53,7 +53,3 @@ Live **AURIX TC4D9XP** silicon verdict (`iC7mini-198684` + `winIDEA`): **10/10 P
 | Variadic functions | Callee pushes `r7..r9` save area | Stack-only varargs | **PASS** |
 
 See `qualification/SAFETY_MANUAL.md` for mandatory C/Rust interop rules when linking against CC-RH objects.
-
-## 3. TriCore SDA Relocation Numbering Note (`KB-008`)
-
-RustAuto's `llvm/include/llvm/BinaryFormat/ELFRelocs/TriCore.def` assigns separate IDs for the 4-base Small Data Areas (`R_TRICORE_16SM=12`, `16SB=14`, `16S2=15`, `16S3=16`), resolved directly by `ld.lld` / `rust-lld` (including `aurix-tc4dx-illd.ld`, `aurix-tc3xx-illd.ld`, and `scripts/lsl-to-ld.py` output). Infineon/GNU binutils `tricore-elf-ld` uses `R_TRICORE_16OFF=19` instead and maps IDs `12`/`15`/`16` to `HI`/`9SCONST`/`8REL`. Non-SDA objects link directly with `tricore-elf-ld --mcpu=tc18` (`test-vendor-abi.py` 10/10 live, `test-illd-interop.py` step 5); objects using `__a0`/`__a1`/`__a8`/`__a9` SDA qualifiers must be linked with RustAuto `ld.lld` / `rust-lld`.

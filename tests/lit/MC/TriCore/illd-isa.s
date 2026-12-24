@@ -46,4 +46,26 @@ illd_isa_probe:
 # CHECK: ee 01
   jnz d15, .L_end
 .L_end:
+# CHECK: 48 23
+  ld.w d3, [a15]8
+# CHECK: 68 23
+  st.w [a15]8, d3
+# CHECK: 08 23
+  ld.bu d3, [a15]2
+# CHECK: 28 23
+  st.b [a15]2, d3
+# CHECK: 88 23
+  ld.h d3, [a15]4
+# CHECK: a8 23
+  st.h [a15]4, d3
+# CHECK: c8 23
+  ld.a a3, [a15]8
+# CHECK: e8 23
+  st.a [a15]8, a3
+# CHECK: aa 34
+  cmov d4, d15, 3
+# CHECK: 8a 34
+  cadd d4, d15, 3
+# CHECK: ca 34
+  caddn d4, d15, 3
   ret

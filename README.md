@@ -77,9 +77,9 @@ Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream
 | **Dual-Core SMP HIL** (`hil-tc4d9-smp.py`) | **12/12 PASS** | Live `CPU0+CPU1`: `swap.w` lock `4000`, `errno` `101`/`202`, heap `64`/`64`, EH `210`/`2100`, `atomic64` `0x2_0000_07b0` |
 | **Rust `std` & `panic=unwind`** (`hil-tc4d9-std.py`) | **10/10 PASS** | Collections `1489`, 64B `alloc`, `Mutex`/`RwLock`/`OnceLock`/`TLS` `176`, `println!`, LIFO `Drop` `0x321`, `resume_unwind` `99`, 40× CSA `20`, `f64` DFPU `63` |
 | **Dual-Core `std` SMP HIL** (`hil-tc4d9-std-smp.py`) | **12/12 PASS** | Live `CPU0+CPU1`: `Mutex` `4000`, `RwLock` `2000`, `OnceLock` `0x777`, `TLS` `101`/`202`, heap `64`/`64`, `catch_unwind` `210`/`2100` (`DIV`/`DIV.U` `1H` fix) |
-| **Vendor Baseline** (`bench-vendor.py`) | **PASS** | Live TC4D9XP vs **AURIX GCC 11.3.1 `-O2`** (`645,741` cyc): Clang `-O2` **`-44.2%`** (`360,146` cyc, **1.79×** faster, `1,854 B`), `rustc -O2` **`-43.0%`** (`368,060` cyc, **1.75×** faster, `2,124 B`), Clang `-Oz` **`-10.3%`** (`579,355` cyc, `1,064 B`), `rustc -Oz` **`-9.4%`** (`585,053` cyc, `1,542 B`); G4MH Clang `-Oz` `960 B` (**-34.0%** vs **CC-RH `-Ospeed`**) in [BENCHMARKS.md](qualification/BENCHMARKS.md) |
+| **Vendor Baseline** (`bench-vendor.py`) | **PASS** | Live TC4D9XP vs **AURIX GCC 11.3.1 `-O2`** (`645,741` cyc, `970 B`): Clang `-O2` **`-35.5%`** (`416,718` cyc, **1.55×** faster, **`1,526 B`**), `rustc -O2` **`-33.7%`** (`427,819` cyc, **1.51×** faster, **`1,810 B`**), Clang `-Oz` **`-10.3%`** (`579,355` cyc, `1,064 B`), `rustc -Oz` **`-9.2%`** (`586,065` cyc, `1,538 B`); G4MH Clang `-O2` **`1,242 B` (-14.6%)** / `-Oz` **`956 B` (-34.3%)** vs **CC-RH `-Ospeed`** in [BENCHMARKS.md](qualification/BENCHMARKS.md) |
 | **3-Way Vendor ABI Interop** (`test-vendor-abi.py`) | **10/10 PASS** | Live TC4D9XP **AURIX GCC 11.3.1** + RustAuto Clang + `rustc` (`tricore-elf-ld --mcpu=tc18`); RH850 **CC-RH V2.08.00** 6/6 compat + 4/4 deltas in [ABI_INTEROP.md](qualification/ABI_INTEROP.md) |
-| **iLLD / TASKING Interop** (`test-illd-interop.py`) | **10/10 PASS** | Live TC4D9XP `IfxCpu_IntrinsicsRustAuto.h`, `A0`/`A1`/`A8`/`A9`, SFR bitfields, TASKING EABI (`magic=0x111d4d90`, `mask=0x3ff`), `aurix-tc4dx-illd.ld`, `lsl-to-ld.py` |
+| **iLLD / TASKING Interop** (`test-illd-interop.py`) | **10/10 PASS** | Live TC4D9XP `IfxCpu_IntrinsicsRustAuto.h`, `A0`/`A1`/`A8`/`A9`, bidirectional `aurixgcc` ↔ `ld.lld` (`KB-008`), `magic=0x111d4d90`, `mask=0x3ff`, `aurix-tc4dx-illd.ld`, `lsl-to-ld.py` v2 |
 | **ISO 26262-6 MC/DC** (`test-mcdc.py`) | **100.00% PASS** | Live TC4D9XP C11 Raw Profile v10 (`libclang_rt.profile.a`) **100.00%** MC/DC; QEMU `tc37x` C11 `100.00%`/`66.67%` & Rust `#![no_std]` `100.00%` |
 
 ### RH850 / U2B24E (`G4MH`, Host-Verified Pending Debug Probe)
@@ -95,9 +95,9 @@ Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream
 
 | Check | Status | Coverage |
 | :--- | :---: | :--- |
-| TableGen & Host Workspace | **PASS** | `TriCore.td` / `RH850.td` verification + **28/28** workspace unit tests incl. `rustauto-stack-analyzer` (zero external crate deps) |
-| `llvm-lit` Regression Suite | **24/24 PASS** | Target ABI, interrupt attributes, iLLD ISA encodings, large-frame BOL subwords, loop density, and `multilib.yaml` selection |
-| Static Stack & Call-Graph | **PASS** | `make test-stack-analyzer` (TriCore `80 B`/`2` CSA frames, RH850 `84 B`, SCC cycle & strict budget checks, JSON/DOT) |
+| TableGen & Host Workspace | **PASS** | `TriCore.td` / `RH850.td` verification + **31/31** workspace unit tests incl. 7/7 `rustauto-stack-analyzer` (zero external crate deps) |
+| `llvm-lit` Regression Suite | **26/26 PASS** | Target ABI, interrupt attributes, iLLD ISA encodings (+11 16-bit ops), large-frame BOL subwords, loop density (`density-v2.ll`), aligned `R_TRICORE_16SM=5`, and `multilib.yaml` selection |
+| Static Stack & Call-Graph | **PASS** | `make test-stack-analyzer` v2 (disasm fallback, ISR preemption-priority nesting + CSA, JSON `--config`/`--isr`/`stack_overrides`; TriCore `152 B`/`6` CSA, RH850 `160 B`, strict/negative checks) |
 | C/C++17 Differential Torture | **84/84 PASS** | 28 C11/C++17 tests × (`-O0`, `-O2`, `-Oz`) live on QEMU `tc37x` + `tc49x`/`fxu` ELF+DWARF |
 | Randomized C11 Fuzzer | **100/100 PASS** | Deterministic UB-free C11 (`-O2` & `-Oz`) bit-exact on QEMU `tc37x` + RH850 ELF |
 | Full / Thin / Cross-Lang LTO | **PASS** | C11, C++17 (`-flto`/`-flto=thin`), and Rust+C (`-C linker-plugin-lto`) on QEMU `tc37x` + RH850 |

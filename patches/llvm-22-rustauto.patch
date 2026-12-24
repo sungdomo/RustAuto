@@ -1216,10 +1216,10 @@ index 000000000..c6e028298
 +void elf::setRH850TargetInfo(Ctx &ctx) { ctx.target.reset(new RH850(ctx)); }
 diff --git a/lld/ELF/Arch/TriCore.cpp b/lld/ELF/Arch/TriCore.cpp
 new file mode 100644
-index 000000000..c5f6b91ae
+index 000000000..cbe777331
 --- /dev/null
 +++ b/lld/ELF/Arch/TriCore.cpp
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,274 @@
 +//===- TriCore.cpp --------------------------------------------------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -1320,6 +1320,7 @@ index 000000000..c5f6b91ae
 +                            const uint8_t *loc) const {
 +  switch (type) {
 +  case R_TRICORE_NONE:
++  case R_TRICORE_RELAX:
 +    return R_NONE;
 +  case R_TRICORE_32REL:
 +  case R_TRICORE_15REL:
@@ -1330,6 +1331,8 @@ index 000000000..c5f6b91ae
 +  case R_TRICORE_PCXI:
 +  case R_TRICORE_HI:
 +  case R_TRICORE_LO:
++  case R_TRICORE_LO2:
++  case R_TRICORE_16OFF:
 +  case R_TRICORE_16SM:
 +  case R_TRICORE_16SB:
 +  case R_TRICORE_16S2:
@@ -1354,6 +1357,7 @@ index 000000000..c5f6b91ae
 +void TriCore::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
 +  switch (rel.type) {
 +  case R_TRICORE_NONE:
++  case R_TRICORE_RELAX:
 +    break;
 +  case R_TRICORE_8ABS:
 +    checkIntUInt(ctx, loc, val, 8, rel);
@@ -1418,6 +1422,13 @@ index 000000000..c5f6b91ae
 +    }
 +    break;
 +  }
++  case R_TRICORE_LO2:
++    writeTriCoreBOL16(loc, static_cast<int16_t>(val & 0xFFFF));
++    break;
++  case R_TRICORE_16OFF:
++    checkInt(ctx, loc, static_cast<int32_t>(val), 16, rel);
++    writeTriCoreBOL16(loc, static_cast<int16_t>(val & 0xFFFF));
++    break;
 +  case R_TRICORE_18ABS: {
 +    uint32_t addr = static_cast<uint32_t>(val);
 +    if ((addr & 0x0FFFC000u) != 0)
@@ -1743,10 +1754,10 @@ index 000000000..1df9c3879
 +ELF_RELOC(R_V850_SDA_16_16_OFFSET, 14)
 diff --git a/llvm/include/llvm/BinaryFormat/ELFRelocs/TriCore.def b/llvm/include/llvm/BinaryFormat/ELFRelocs/TriCore.def
 new file mode 100644
-index 000000000..95c239543
+index 000000000..c18e158a4
 --- /dev/null
 +++ b/llvm/include/llvm/BinaryFormat/ELFRelocs/TriCore.def
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,22 @@
 +#ifndef ELF_RELOC
 +#error "ELF_RELOC must be defined"
 +#endif
@@ -1755,17 +1766,20 @@ index 000000000..95c239543
 +ELF_RELOC(R_TRICORE_32REL,   1)
 +ELF_RELOC(R_TRICORE_32ABS,   2)
 +ELF_RELOC(R_TRICORE_24REL,   3)
-+ELF_RELOC(R_TRICORE_18ABS,   4)
++ELF_RELOC(R_TRICORE_16SM,    5)
 +ELF_RELOC(R_TRICORE_HI,      6)
 +ELF_RELOC(R_TRICORE_LO,      7)
-+ELF_RELOC(R_TRICORE_PCXI,    9)
++ELF_RELOC(R_TRICORE_LO2,     8)
++ELF_RELOC(R_TRICORE_18ABS,   9)
 +ELF_RELOC(R_TRICORE_15REL,   11)
-+ELF_RELOC(R_TRICORE_16SM,    12)
-+ELF_RELOC(R_TRICORE_16SB,    14)
-+ELF_RELOC(R_TRICORE_16S2,    15)
-+ELF_RELOC(R_TRICORE_16S3,    16)
-+ELF_RELOC(R_TRICORE_8ABS,    28)
-+ELF_RELOC(R_TRICORE_16ABS,   29)
++ELF_RELOC(R_TRICORE_16OFF,   19)
++ELF_RELOC(R_TRICORE_8ABS,    20)
++ELF_RELOC(R_TRICORE_16ABS,   21)
++ELF_RELOC(R_TRICORE_16SB,    48)
++ELF_RELOC(R_TRICORE_RELAX,   82)
++ELF_RELOC(R_TRICORE_16S2,    83)
++ELF_RELOC(R_TRICORE_16S3,    84)
++ELF_RELOC(R_TRICORE_PCXI,    85)
 diff --git a/llvm/include/llvm/IR/RuntimeLibcalls.td b/llvm/include/llvm/IR/RuntimeLibcalls.td
 index e7d636841..768145cb8 100644
 --- a/llvm/include/llvm/IR/RuntimeLibcalls.td

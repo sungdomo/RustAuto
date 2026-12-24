@@ -49,8 +49,8 @@ public:
       return;
     }
     // At -O2, cap unrolling so inner loops stay inside LOOP16 (-32..-2 B)
-    // and avoid excessive .text bloat while preserving full throughput.
-    UP.Threshold = 80;
+    // and keep .text compact while preserving hardware loop throughput.
+    UP.Threshold = 48;
     UP.PartialThreshold = 0;
     UP.Partial = false;
     UP.Runtime = false;

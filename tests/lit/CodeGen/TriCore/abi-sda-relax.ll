@@ -19,4 +19,4 @@
 
 ; HDR: Flags: 0x80000
 
-; RELOC: 0000040c
+; RELOC: 00000405

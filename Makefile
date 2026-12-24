@@ -394,7 +394,7 @@ test-opt-size: test-link test-fpu
 	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 --emit=obj -C opt-level=z --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/nostd_oz.tricore.o
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=obj -C opt-level=2 --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/nostd_o2.rh850.o
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=obj -C opt-level=z --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/nostd_oz.rh850.o
-	python3 -c 'import re, subprocess, sys; sz = lambda p: sum(int(m.group(1), 16) for m in re.finditer(r"\.text(?:\.\S+)?\s+PROGBITS\s+[0-9a-f]+\s+[0-9a-f]+\s+([0-9a-f]+)", subprocess.check_output(["readelf", "-S", "-W", p], text=True))); t2, tz, r2, rz = sz("build/rustc/nostd_o2.tricore.o"), sz("build/rustc/nostd_oz.tricore.o"), sz("build/rustc/nostd_o2.rh850.o"), sz("build/rustc/nostd_oz.rh850.o"); print(f"[opt-size] TriCore .text* O2={t2}B Oz={tz}B; RH850 .text* O2={r2}B Oz={rz}B"); sys.exit(0 if tz < t2 and rz < r2 else 1)'
+	python3 -c 'import re, subprocess, sys; sz = lambda p: sum(int(m.group(1), 16) for m in re.finditer(r"\.text(?:\.\S+)?\s+PROGBITS\s+[0-9a-f]+\s+[0-9a-f]+\s+([0-9a-f]+)", subprocess.check_output(["readelf", "-S", "-W", p], text=True))); t2, tz, r2, rz = sz("build/rustc/nostd_o2.tricore.o"), sz("build/rustc/nostd_oz.tricore.o"), sz("build/rustc/nostd_o2.rh850.o"), sz("build/rustc/nostd_oz.rh850.o"); print(f"[opt-size] TriCore .text* O2={t2}B Oz={tz}B; RH850 .text* O2={r2}B Oz={rz}B"); sys.exit(0 if tz <= t2 and rz <= r2 and tz <= 176 and rz <= 152 else 1)'
 	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/rustc/fpu_smoke.rh850.o | grep -q "cmpf\.s"
 	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/rustc/fpu_smoke.rh850.o | grep -q "trfsr"
 	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/rustc/fpu_smoke.rh850.o | grep -q "trncf\.suw"
@@ -674,7 +674,7 @@ test-tricore-isa: test-link build-tricore-hal
 	readelf -h build/codegen/tricore_p0_abi_tc37.o | grep -q "0x100000"
 	readelf -h build/codegen/tricore_p0_abi_tc49.o | grep -q "0x80000"
 	grep -q "lea a2, \[a0\]sda_counter" build/codegen/tricore_p0_abi_tc37.s
-	readelf -r build/codegen/tricore_p0_abi_tc37.o | grep -q "0000040c"
+	readelf -r build/codegen/tricore_p0_abi_tc37.o | grep -q "00000405"
 	grep -q "mov\.aa a2, a4" build/codegen/tricore_p0_abi_tc37.s
 	grep -q "mov\.aa a14, a10" build/codegen/tricore_p0_abi_tc37.s
 	! grep -q "mov\.aa a10, a14" build/codegen/tricore_p0_abi_tc37.s
@@ -851,15 +851,20 @@ test-stack-analyzer: install-toolchain
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --release -p rustauto-stack-analyzer
 	@mkdir -p build/stack-analyzer
 	build/toolchain/bin/clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -g -ffreestanding -fno-builtin -fstack-size-section -c tests/stack-analyzer/stack_test.c -o build/stack-analyzer/tc_stack.o
+	build/toolchain/bin/clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -g -ffreestanding -fno-builtin -c tests/stack-analyzer/no_stack_size.c -o build/stack-analyzer/tc_nosize.o
 	build/llvm-rustc/bin/llvm-mc -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj bsp/tricore-tc4xx/start_ram.s -o build/stack-analyzer/tc_start.o
-	build/llvm-rustc/bin/lld -flavor gnu -T bsp/tricore-tc4xx/ram-hil.x build/stack-analyzer/tc_start.o build/stack-analyzer/tc_stack.o -o build/stack-analyzer/tc_stack.elf
-	target/release/rustauto-stack-analyzer build/stack-analyzer/tc_stack.elf --entry rust_main --strict --max-stack 2048 --max-csa 8 --json --dot build/stack-analyzer/tc_stack.dot
-	@! target/release/rustauto-stack-analyzer build/stack-analyzer/tc_stack.elf --entry rust_main --max-stack 16 >/dev/null 2>&1
+	build/llvm-rustc/bin/lld -flavor gnu -T bsp/tricore-tc4xx/ram-hil.x build/stack-analyzer/tc_start.o build/stack-analyzer/tc_stack.o build/stack-analyzer/tc_nosize.o -o build/stack-analyzer/tc_stack.elf
+	target/release/rustauto-stack-analyzer build/stack-analyzer/tc_stack.elf --config tests/stack-analyzer/config_tc.json --json --dot build/stack-analyzer/tc_stack.dot > build/stack-analyzer/tc_report.json
+	python3 -c 'import json; d=json.load(open("build/stack-analyzer/tc_report.json")); assert d["functions"]["disasm_leaf"]["stack_size_source"]=="disasm", d["functions"]["disasm_leaf"]; assert d["functions"]["disasm_leaf"]["frame_bytes"]>0; assert len(d["isr_preemption_levels"])==2; assert d["system_worst_stack_bytes"] > d["entries"][0]["worst_stack_bytes"]; assert d["system_worst_csa_frames"] > d["entries"][0]["worst_csa_frames"]; print("TC report OK:", d["system_worst_stack_bytes"], "B,", d["system_worst_csa_frames"], "CSA")'
+	@! target/release/rustauto-stack-analyzer build/stack-analyzer/tc_stack.elf --config tests/stack-analyzer/config_tc.json --max-stack 16 >/dev/null 2>&1
+	@! target/release/rustauto-stack-analyzer build/stack-analyzer/tc_stack.elf --entry rust_main --isr isr_low:2 --isr isr_fast:8 --strict >/dev/null 2>&1
 	build/toolchain/bin/clang --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -O2 -g -ffreestanding -fno-builtin -fstack-size-section -c tests/stack-analyzer/stack_test.c -o build/stack-analyzer/rh_stack.o
+	build/toolchain/bin/clang --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -O2 -g -ffreestanding -fno-builtin -c tests/stack-analyzer/no_stack_size.c -o build/stack-analyzer/rh_nosize.o
 	build/llvm-rustc/bin/llvm-mc -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj bsp/rh850-u2x/start.s -o build/stack-analyzer/rh_start.o
-	build/llvm-rustc/bin/lld -flavor gnu -T runtime/c/ld/rh850_default.ld build/stack-analyzer/rh_start.o build/stack-analyzer/rh_stack.o -o build/stack-analyzer/rh_stack.elf
-	target/release/rustauto-stack-analyzer build/stack-analyzer/rh_stack.elf --entry rust_main --strict --max-stack 2048 --json --dot build/stack-analyzer/rh_stack.dot
-	@! target/release/rustauto-stack-analyzer build/stack-analyzer/rh_stack.elf --entry rust_main --max-stack 16 >/dev/null 2>&1
+	build/llvm-rustc/bin/lld -flavor gnu -T runtime/c/ld/rh850_default.ld build/stack-analyzer/rh_start.o build/stack-analyzer/rh_stack.o build/stack-analyzer/rh_nosize.o -o build/stack-analyzer/rh_stack.elf
+	target/release/rustauto-stack-analyzer build/stack-analyzer/rh_stack.elf --config tests/stack-analyzer/config_rh.json --json --dot build/stack-analyzer/rh_stack.dot > build/stack-analyzer/rh_report.json
+	python3 -c 'import json; d=json.load(open("build/stack-analyzer/rh_report.json")); assert d["functions"]["disasm_leaf"]["stack_size_source"]=="disasm", d["functions"]["disasm_leaf"]; assert d["functions"]["disasm_leaf"]["frame_bytes"]>0; assert len(d["isr_preemption_levels"])==2; assert d["system_worst_stack_bytes"] > d["entries"][0]["worst_stack_bytes"]; print("RH report OK:", d["system_worst_stack_bytes"], "B")'
+	@! target/release/rustauto-stack-analyzer build/stack-analyzer/rh_stack.elf --config tests/stack-analyzer/config_rh.json --max-stack 16 >/dev/null 2>&1
 	@echo "Static stack-usage & call-graph analyzer tests passed (TriCore + RH850)."
 
 hil-tc4d9-dwarf: build-tc4d9-hil

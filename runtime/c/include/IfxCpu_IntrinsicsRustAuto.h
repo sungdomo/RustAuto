@@ -20,6 +20,27 @@ extern "C" {
 #define IFX_PACKED __attribute__((packed))
 #endif
 
+#ifndef IFX_CONST
+#define IFX_CONST const
+#endif
+
+#ifndef IFX_ALIGN
+#define IFX_ALIGN(n) __attribute__((aligned(n)))
+#endif
+
+#ifndef IFX_NOINLINE
+#define IFX_NOINLINE __attribute__((noinline))
+#endif
+
+#ifndef IFX_USED
+#define IFX_USED __attribute__((used))
+#endif
+
+typedef unsigned int Ifx_UReg_32Bit;
+typedef int Ifx_SReg_32Bit;
+typedef unsigned short Ifx_UReg_16Bit;
+typedef unsigned char Ifx_UReg_8Bit;
+
 #ifndef IFX_INTERRUPT
 #define IFX_INTERRUPT(isr, vectabNum, prio)                                    \
   __attribute__((interrupt("isr"))) void isr(void)
@@ -113,6 +134,33 @@ IFX_INLINE uint32_t __sathu(uint32_t a) { return __tricore_sathu(a); }
 IFX_INLINE uint32_t __crc32(uint32_t b, uint32_t a) {
   return __tricore_crc32(b, a);
 }
+IFX_INLINE int32_t __absdif(int32_t a, int32_t b) {
+  return (a >= b) ? (a - b) : (b - a);
+}
+IFX_INLINE int32_t __abss(int32_t a) {
+  return (a == (int32_t)0x80000000u) ? 0x7FFFFFFF : (a < 0 ? -a : a);
+}
+IFX_INLINE uint32_t __parity(uint32_t a) {
+  return (uint32_t)__builtin_parity(a);
+}
+IFX_INLINE uint32_t __rol(uint32_t a, uint32_t n) {
+  n &= 31u;
+  return n ? ((a << n) | (a >> (32u - n))) : a;
+}
+IFX_INLINE uint32_t __ror(uint32_t a, uint32_t n) {
+  n &= 31u;
+  return n ? ((a >> n) | (a << (32u - n))) : a;
+}
+IFX_INLINE uint32_t __clo(uint32_t a) {
+  return (~a == 0u) ? 32u : (uint32_t)__builtin_clz(~a);
+}
+IFX_INLINE uint32_t __cls(int32_t a) {
+  uint32_t x = (uint32_t)a;
+  uint32_t y = (x ^ (x << 1)) >> 1;
+  return (y == 0u) ? 31u : ((uint32_t)__builtin_clz(y) - 1u);
+}
+#define __setAddressReg(reg, val)                                              \
+  __asm__ volatile("mov.a " #reg ", %0" : : "d"((uint32_t)(val)) : "memory")
 IFX_INLINE void *__getA11(void) { return (void *)__tricore_get_a11(); }
 
 #endif /* __TRICORE__ */
