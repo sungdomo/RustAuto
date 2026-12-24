@@ -53,6 +53,19 @@ SECTIONS
     __fini_array_end = .;
   } > PSPR0
 
+  .gcc_except_table : ALIGN(4)
+  {
+    KEEP(*(.gcc_except_table .gcc_except_table.*))
+  } > PSPR0
+
+  .eh_frame : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__eh_frame_start = .);
+    KEEP(*(.eh_frame .eh_frame.*))
+    LONG(0);
+    PROVIDE_HIDDEN(__eh_frame_end = .);
+  } > PSPR0
+
   .mailbox (NOLOAD) : ALIGN(64)
   {
     __MAILBOX_BEGIN = .;
@@ -140,7 +153,6 @@ SECTIONS
 
   /DISCARD/ :
   {
-    *(.eh_frame*)
     *(.ARM.exidx*)
   }
 }

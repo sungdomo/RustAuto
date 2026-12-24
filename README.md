@@ -48,11 +48,11 @@ flowchart LR
 | `rh850-g3m-unknown-none-eabi` | RH850 G3M / G3KH (F1x / U2A) | `rh850g3m` | `0x101501` | FPU (`+fpu`), CC-RH ABI, compressed 16-bit codegen, `gp` SDA, `r29` FP, hardware ISR ABI |
 | `rh850-g4mh-unknown-none-eabi` | RH850 G4MH (U2x) | `rh850g4mh` | `0x301501` (`0x301505` FXU) | `f32`/`f64` FPU, 128-bit FXU FP-SIMD (`+simd`), virtualization (`+hv`), `CALLT`/`CTRET`, `gp` SDA, ISR ABI |
 
-All four Rust targets ship `core`, `alloc`, `compiler_builtins`, software 64-bit atomics (`rustauto-atomic64`), direct ELF32/DWARF linking via `rust-lld`, and native `llvm-objdump` disassembly.
+All four Rust targets ship `core`, `alloc`, `compiler_builtins`, software 64-bit atomics (`rustauto-atomic64`), direct ELF32/DWARF linking via `rust-lld`, and native `llvm-objdump` disassembly. The staged `rustc` toolchain also includes host `std` and `proc_macro` so Cargo `build.rs` scripts and procedural macros run natively.
 
 ### Standalone C11 / C++17 & Multilibs (`lib/clang-runtimes/multilib.yaml`)
 
-Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream `compiler-rt` builtins), `crt0.o`, multi-core-safe `libc.a` (`swap.w`+`dsync` / `ldl.w`+`stc.w`+`syncm` spinlocks + weak `_rustauto_core_id()` per-core `errno`), `libm.a`, `libc++.a` (with Itanium RTTI, `__cxa_guard_*` spinlocks, and 21+ C++17 headers), `default.ld`, and target intrinsic headers (`rustauto_tricore.h`, `rustauto_rh850.h`).
+Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream `compiler-rt` builtins), `crt0.o`, multi-core-safe `libc.a` (`swap.w`+`dsync` / `ldl.w`+`stc.w`+`syncm` spinlocks + weak `_rustauto_core_id()` per-core `errno`), `libm.a`, `libc++.a` (with Itanium RTTI, zero-cost `.eh_frame` C++17 exception unwinding, `__cxa_guard_*` spinlocks, and 21+ C++17 headers), `default.ld`, and target intrinsic headers (`rustauto_tricore.h`, `rustauto_rh850.h`).
 
 | Multilib Dir | Triple | Matched `-mcpu=` | ELF `e_flags` | Runtime Notes |
 | :--- | :--- | :--- | :---: | :--- |
@@ -118,8 +118,8 @@ make package-release      # Build reproducible release archive + SHA-256 manifes
 
 ```bash
 # Build & verify RAM-only HIL ELFs on host
-make build-tc4d9-hil build-tc4d9-hil-ext build-tc4d9-hil-hv
-make build-u2b24e-hil build-u2b24e-hil-ext build-u2b24e-hil-hv
+make build-tc4d9-hil build-tc4d9-hil-ext build-tc4d9-hil-hv build-tc4d9-hil-c
+make build-u2b24e-hil build-u2b24e-hil-ext build-u2b24e-hil-hv build-u2b24e-hil-c
 
 # Run against live TC4D9XP hardware (iC7mini + winIDEA)
 make hil-tc4d9 hil-tc4d9-ext hil-tc4d9-hv hil-tc4d9-dwarf
@@ -167,7 +167,7 @@ RustAuto/
 ├── runtime/c/                  # Standalone C11/C++17 crt0, linker scripts, libc/libm/libc++, headers
 ├── examples/
 │   ├── cargo-nostd-demo/       # Multi-target no_std Cargo example
-│   ├── cargo-c-ffi-demo/       # Mixed Rust + C11 + C++17 Cargo FFI example (build-native.sh + Cargo)
+│   ├── cargo-c-ffi-demo/       # Mixed Rust + C11 + C++17 Cargo FFI example (native build.rs)
 │   └── cmake-cpp-demo/         # CMake C11 static library + C++17 executable example
 ├── tests/                      # LLVM IR codegen, rustc, ISA, ABI, FPU, HIL & validation suites
 ├── docs/                       # Architecture, roadmap & ABI specifications

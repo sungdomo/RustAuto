@@ -28,6 +28,7 @@ MULTILIBS = [
         "cpu": "tc37x",
         "crt0": os.path.join(RUNTIME_DIR, "crt", "tricore_crt0.s"),
         "setjmp": os.path.join(RUNTIME_DIR, "crt", "tricore_setjmp.s"),
+        "unwind_asm": os.path.join(RUNTIME_DIR, "crt", "tricore_unwind.s"),
         "ld": os.path.join(RUNTIME_DIR, "ld", "tricore_default.ld"),
         "default_for_triple": True,
     },
@@ -37,6 +38,7 @@ MULTILIBS = [
         "cpu": "tc49x",
         "crt0": os.path.join(RUNTIME_DIR, "crt", "tricore_crt0.s"),
         "setjmp": os.path.join(RUNTIME_DIR, "crt", "tricore_setjmp.s"),
+        "unwind_asm": os.path.join(RUNTIME_DIR, "crt", "tricore_unwind.s"),
         "ld": os.path.join(RUNTIME_DIR, "ld", "tricore_default.ld"),
         "default_for_triple": False,
     },
@@ -46,6 +48,7 @@ MULTILIBS = [
         "cpu": "rh850g3m",
         "crt0": os.path.join(RUNTIME_DIR, "crt", "rh850_crt0.s"),
         "setjmp": os.path.join(RUNTIME_DIR, "crt", "rh850_setjmp.s"),
+        "unwind_asm": os.path.join(RUNTIME_DIR, "crt", "rh850_unwind.s"),
         "ld": os.path.join(RUNTIME_DIR, "ld", "rh850_default.ld"),
         "default_for_triple": False,
     },
@@ -55,6 +58,7 @@ MULTILIBS = [
         "cpu": "rh850g4mh",
         "crt0": os.path.join(RUNTIME_DIR, "crt", "rh850_crt0.s"),
         "setjmp": os.path.join(RUNTIME_DIR, "crt", "rh850_setjmp.s"),
+        "unwind_asm": os.path.join(RUNTIME_DIR, "crt", "rh850_unwind.s"),
         "ld": os.path.join(RUNTIME_DIR, "ld", "rh850_default.ld"),
         "default_for_triple": True,
     },
@@ -64,6 +68,7 @@ MULTILIBS = [
         "cpu": "rh850g4mh-fxu",
         "crt0": os.path.join(RUNTIME_DIR, "crt", "rh850_crt0.s"),
         "setjmp": os.path.join(RUNTIME_DIR, "crt", "rh850_setjmp.s"),
+        "unwind_asm": os.path.join(RUNTIME_DIR, "crt", "rh850_unwind.s"),
         "ld": os.path.join(RUNTIME_DIR, "ld", "rh850_default.ld"),
         "default_for_triple": False,
     },
@@ -170,9 +175,10 @@ def build_variant(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
     for d in (work, obj_rt, obj_c, obj_m, obj_cxx):
         os.makedirs(d, exist_ok=True)
 
-    # 1. Assemble crt0.o and setjmp.o
+    # 1. Assemble crt0.o, setjmp.o, and unwind_asm.o
     crt0_obj = os.path.join(work, "crt0.o")
     setjmp_obj = os.path.join(obj_c, "setjmp.o")
+    unwind_asm_obj = os.path.join(obj_cxx, "unwind_asm.o")
     subprocess.check_call(
         [LLVM_MC, f"-triple={triple}", f"-mcpu={cpu}", "-filetype=obj", cfg["crt0"], "-o", crt0_obj]
     )
@@ -185,6 +191,17 @@ def build_variant(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
             cfg["setjmp"],
             "-o",
             setjmp_obj,
+        ]
+    )
+    subprocess.check_call(
+        [
+            LLVM_MC,
+            f"-triple={triple}",
+            f"-mcpu={cpu}",
+            "-filetype=obj",
+            cfg["unwind_asm"],
+            "-o",
+            unwind_asm_obj,
         ]
     )
 
@@ -238,8 +255,9 @@ def build_variant(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
 
     cxx_src = os.path.join(RUNTIME_DIR, "src", "cxxabi.cpp")
     cxx_obj = os.path.join(obj_cxx, "cxxabi.o")
-    cxx_cmd = [
-        CLANGXX,
+    unwind_src = os.path.join(RUNTIME_DIR, "src", "unwind.cpp")
+    unwind_obj = os.path.join(obj_cxx, "unwind.o")
+    cxx_common_flags = [
         f"--target={triple}",
         f"-mcpu={cpu}",
         "-std=c++17",
@@ -259,22 +277,21 @@ def build_variant(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
         os.path.join(RUNTIME_DIR, "src"),
         "-Wall",
         "-Werror",
-        "-c",
-        cxx_src,
-        "-o",
-        cxx_obj,
     ]
+    cxx_cmd = [CLANGXX] + cxx_common_flags + ["-c", cxx_src, "-o", cxx_obj]
+    unwind_cmd = [CLANGXX] + cxx_common_flags + ["-c", unwind_src, "-o", unwind_obj]
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         rt_futs = [pool.submit(compile_one, cmd, obj) for cmd, obj in rt_jobs]
         c_futs = [pool.submit(compile_one, cmd, obj) for cmd, obj in c_jobs]
         m_fut = pool.submit(compile_one, m_cmd, m_obj)
         cxx_fut = pool.submit(compile_one, cxx_cmd, cxx_obj)
+        unwind_fut = pool.submit(compile_one, unwind_cmd, unwind_obj)
 
         rt_objs = [f.result() for f in rt_futs]
         c_objs = [f.result() for f in c_futs]
         m_objs = [m_fut.result()]
-        cxx_objs = [cxx_fut.result()]
+        cxx_objs = [cxx_fut.result(), unwind_fut.result(), unwind_asm_obj]
 
     rt_lib = os.path.join(work, "libclang_rt.builtins.a")
     libc_lib = os.path.join(work, "libc.a")

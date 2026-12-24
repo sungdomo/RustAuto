@@ -92,7 +92,8 @@ Verified on physical **Infineon AURIX TriBoard TC4X9 (`TC4D9XP`, `CPU_ID = 0x00c
   - Hardware ISR ABI attributes: `__attribute__((tricore_interrupt("isr"|"trap"|"hv")))` and `__attribute__((rh850_interrupt("ei"|"fe"|"ei-bank")))`.
   - Bare-metal `setjmp`/`longjmp` (`<setjmp.h>` with `returns_twice`) unwinds TriCore CSAs and restores caller `PSW.CDC` and outer `A11`; avoid `longjmp` across hardware ISR boundaries and qualify `setjmp` usage with `volatile` locals per ISO C11.
 - **RTTI, Exceptions & LTO**:
-  - Embedded `libc++.a` is compiled with `-frtti -fno-exceptions` and provides Itanium RTTI (`dynamic_cast` across single, multiple, and virtual inheritance). For safety-critical C++17 firmware, compile with `-fno-exceptions` (see `KB-007` in `qualification/KNOWN_BUGS.md`).
+  - Embedded `libc++.a` provides Itanium RTTI (`dynamic_cast` across single, multiple, and virtual inheritance) and zero-cost Itanium DWARF `.eh_frame` C++17 exception unwinding (`runtime/c/src/unwind.cpp`, separate archive members so `-fno-exceptions` pays zero size cost). Safety-critical C++17 firmware should still prefer `-fno-exceptions` for deterministic worst-case latency (see `KB-007` in `qualification/KNOWN_BUGS.md`).
+  - Staged `build/toolchain/bin/rustc` includes host `std` and `proc_macro`, allowing native Cargo `build.rs` scripts and procedural macros.
   - Full LTO (`-flto`), ThinLTO (`-flto=thin`), and cross-language Rust+C ThinLTO (`-C linker-plugin-lto -C lto=thin`) are supported via LLD.
 
 ## 8. Known Limitations & Mitigations (see `qualification/KNOWN_BUGS.md`)

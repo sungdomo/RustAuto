@@ -107,13 +107,22 @@ public:
   bool mayNeedRelaxation(unsigned Opcode, ArrayRef<MCOperand> Operands,
                          const MCSubtargetInfo &STI) const override {
     switch (Opcode) {
-    case RH850::BEQ16:
-    case RH850::BNE16:
-    case RH850::BLT16:
-    case RH850::BGE16:
+    case RH850::BV16:
     case RH850::BLTU16:
-    case RH850::BGEU16:
+    case RH850::BEQ16:
+    case RH850::BNH16:
+    case RH850::BN16:
     case RH850::BR16:
+    case RH850::BLT16:
+    case RH850::BLE16:
+    case RH850::BNV16:
+    case RH850::BGEU16:
+    case RH850::BNE16:
+    case RH850::BH16:
+    case RH850::BP16:
+    case RH850::BSA16:
+    case RH850::BGE16:
+    case RH850::BGT16:
       return true;
     default:
       return false;
@@ -140,13 +149,22 @@ public:
   void relaxInstruction(MCInst &Inst,
                         const MCSubtargetInfo &STI) const override {
     switch (Inst.getOpcode()) {
-    case RH850::BEQ16:  Inst.setOpcode(RH850::BEQ32);  break;
-    case RH850::BNE16:  Inst.setOpcode(RH850::BNE32);  break;
-    case RH850::BLT16:  Inst.setOpcode(RH850::BLT32);  break;
-    case RH850::BGE16:  Inst.setOpcode(RH850::BGE32);  break;
+    case RH850::BV16:   Inst.setOpcode(RH850::BV32);   break;
     case RH850::BLTU16: Inst.setOpcode(RH850::BLTU32); break;
-    case RH850::BGEU16: Inst.setOpcode(RH850::BGEU32); break;
+    case RH850::BEQ16:  Inst.setOpcode(RH850::BEQ32);  break;
+    case RH850::BNH16:  Inst.setOpcode(RH850::BNH32);  break;
+    case RH850::BN16:   Inst.setOpcode(RH850::BN32);   break;
     case RH850::BR16:   Inst.setOpcode(RH850::BR32);   break;
+    case RH850::BLT16:  Inst.setOpcode(RH850::BLT32);  break;
+    case RH850::BLE16:  Inst.setOpcode(RH850::BLE32);  break;
+    case RH850::BNV16:  Inst.setOpcode(RH850::BNV32);  break;
+    case RH850::BGEU16: Inst.setOpcode(RH850::BGEU32); break;
+    case RH850::BNE16:  Inst.setOpcode(RH850::BNE32);  break;
+    case RH850::BH16:   Inst.setOpcode(RH850::BH32);   break;
+    case RH850::BP16:   Inst.setOpcode(RH850::BP32);   break;
+    case RH850::BSA16:  Inst.setOpcode(RH850::BSA32);  break;
+    case RH850::BGE16:  Inst.setOpcode(RH850::BGE32);  break;
+    case RH850::BGT16:  Inst.setOpcode(RH850::BGT32);  break;
     default:
       llvm_unreachable("Unexpected instruction in RH850 relaxInstruction");
     }

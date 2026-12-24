@@ -50,6 +50,19 @@ SECTIONS
     PROVIDE_HIDDEN(__fini_array_end = .);
   } > CFLASH
 
+  .gcc_except_table : ALIGN(4)
+  {
+    KEEP(*(.gcc_except_table .gcc_except_table.*))
+  } > CFLASH
+
+  .eh_frame : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__eh_frame_start = .);
+    KEEP(*(.eh_frame .eh_frame.*))
+    LONG(0);
+    PROVIDE_HIDDEN(__eh_frame_end = .);
+  } > CFLASH
+
   .data : ALIGN(4)
   {
     __DATA_BEGIN = .;
@@ -88,6 +101,6 @@ SECTIONS
 
   /DISCARD/ :
   {
-    *(.eh_frame*)
+    *(.ARM.exidx*)
   }
 }

@@ -525,6 +525,7 @@ test-rh850-isa: test-link build-rh850-hal
 	grep -qE "mov[[:space:]]+4194304, r1" build/codegen/rh850_long_thunk.dis
 	grep -qE "jmp[[:space:]]+\[r1\]" build/codegen/rh850_long_thunk.dis
 	@echo "RH850 Phase 5a/5b/5c/5d + P0 EABI/SDA/BranchRelax/e_flags/LongThunk verified."
+	$(MAKE) build-u2b24e-hil-c
 
 test-tricore-isa: test-link build-tricore-hal
 	@mkdir -p build/codegen build/rustc build/bsp
@@ -693,6 +694,21 @@ build-u2b24e-hil-hv: build-sysroot build-rh850-hal
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -O -L build/sysroot/rh850-g4mh-unknown-none-eabi --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_rh850=build/sysroot/rh850-g4mh-unknown-none-eabi/librustauto_rh850.rlib -C link-arg=-Tbsp/rh850-u2x/ram-hil-u2b.x -C link-arg=build/bsp/rh850_start_ram.o tests/rustc/rh850_u2b24e_hil_hv.rs -o build/rustc/rh850_u2b24e_hil_hv.elf
 	readelf -h build/rustc/rh850_u2b24e_hil_hv.elf | grep -q "0x301501"
 	$(LLVM_DWARFDUMP) --verify build/rustc/rh850_u2b24e_hil_hv.elf
+
+build-u2b24e-hil-c: install-toolchain
+	@mkdir -p build/bsp build/clang-hil
+	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj bsp/rh850-u2x/start_ram.s -o build/bsp/rh850_start_ram.o
+	build/toolchain/bin/clang++ --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -std=c++17 -fexceptions -frtti -O2 -g -Wall -Werror -nostartfiles build/bsp/rh850_start_ram.o -T bsp/rh850-u2x/ram-hil-u2b.x tests/clang/u2b24e_hil_c.cpp -lm -o build/clang-hil/u2b24e_hil_c.elf
+	readelf -h build/clang-hil/u2b24e_hil_c.elf | grep -q "0x301501"
+	readelf -S build/clang-hil/u2b24e_hil_c.elf | grep -q "\.eh_frame"
+	readelf -S build/clang-hil/u2b24e_hil_c.elf | grep -q "\.gcc_except_table"
+	python3 -c 'import struct; b=open("build/clang-hil/u2b24e_hil_c.elf","rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0xFE000000 and a+s<=0xFE040000) or (a>=0xFDE00000 and a+s<=0xFDE10000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"'
+	$(LLVM_DWARFDUMP) --verify build/clang-hil/u2b24e_hil_c.elf
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=rh850g4mh build/clang-hil/u2b24e_hil_c.elf > build/clang-hil/u2b24e_hil_c.dis
+	@set -e; for pat in "addf\.d " "ldl\.w " ", (gp|r4), " "__cxa_throw"; do \
+		grep -qE "$$pat" build/clang-hil/u2b24e_hil_c.dis || (echo "MISSING u2b24e_hil_c insn: $$pat" && exit 1); \
+	done
+	@echo "RAM-only RH850/U2B24E C++17 HIL ELF (G4MH DFPU, RTTI, EH, setjmp, spinlocks, GP SDA) verified."
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=rh850g4mh build/rustc/rh850_u2b24e_hil_hv.elf > build/rustc/rh850_u2b24e_hil_hv.dis
 	@set -e; for insn in "hvtrap[[:space:]]+7" "hvtrap[[:space:]]+21" "eiret"; do \
 		grep -qE "$$insn" build/rustc/rh850_u2b24e_hil_hv.dis || (echo "MISSING rh850 hv insn: $$insn" && exit 1); \
@@ -757,6 +773,7 @@ test-standalone-c: install-toolchain
 	cc -O2 -Wall -Werror tests/clang/standalone/standalone_c_app.c -lm -o build/clang-standalone/host_c
 	c++ -std=c++17 -O2 -Wall -Werror tests/clang/standalone/standalone_cpp_app.cpp -lm -o build/clang-standalone/host_cpp
 	c++ -std=c++17 -O2 -Wall -Werror tests/clang/standalone/standalone_cpp_full_app.cpp -lm -o build/clang-standalone/host_cpp_full
+	c++ -std=c++17 -O2 -Wall -Werror tests/clang/standalone/cpp_exceptions_test.cpp -o build/clang-standalone/host_cpp_exc
 	build/toolchain/bin/clang --target=tricore-unknown-none-eabi -O2 -g -Wall -Werror tests/clang/standalone/standalone_c_app.c -lm -o build/clang-standalone/c_tc37.elf
 	build/toolchain/bin/clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -g -Wall -Werror tests/clang/standalone/standalone_c_app.c -lm -o build/clang-standalone/c_tc49.elf
 	build/toolchain/bin/clang --target=rh850-unknown-none-eabi -mcpu=rh850g3m -O2 -g -Wall -Werror tests/clang/standalone/standalone_c_app.c -lm -o build/clang-standalone/c_rh850g3m.elf
@@ -768,6 +785,10 @@ test-standalone-c: install-toolchain
 	build/toolchain/bin/clang++ --target=rh850-unknown-none-eabi -std=c++17 -fno-exceptions -fno-rtti -O2 -g -Wall -Werror tests/clang/standalone/standalone_cpp_app.cpp -o build/clang-standalone/cpp_rh850.elf
 	build/toolchain/bin/clang++ --target=tricore-unknown-none-eabi -std=c++17 -O2 -g -Wall -Werror tests/clang/standalone/standalone_cpp_full_app.cpp -o build/clang-standalone/cpp_full_tc37.elf
 	build/toolchain/bin/clang++ --target=rh850-unknown-none-eabi -std=c++17 -O2 -g -Wall -Werror tests/clang/standalone/standalone_cpp_full_app.cpp -o build/clang-standalone/cpp_full_rh850.elf
+	build/toolchain/bin/clang++ --target=tricore-unknown-none-eabi -std=c++17 -fexceptions -frtti -O2 -g -Wall -Werror tests/clang/standalone/cpp_exceptions_test.cpp -o build/clang-standalone/cpp_exc_tc37.elf
+	build/toolchain/bin/clang++ --target=tricore-unknown-none-eabi -mcpu=tc49x -std=c++17 -fexceptions -frtti -O2 -g -Wall -Werror tests/clang/standalone/cpp_exceptions_test.cpp -o build/clang-standalone/cpp_exc_tc49.elf
+	build/toolchain/bin/clang++ --target=rh850-unknown-none-eabi -mcpu=rh850g3m -std=c++17 -fexceptions -frtti -O2 -g -Wall -Werror tests/clang/standalone/cpp_exceptions_test.cpp -o build/clang-standalone/cpp_exc_rh850g3m.elf
+	build/toolchain/bin/clang++ --target=rh850-unknown-none-eabi -std=c++17 -fexceptions -frtti -O2 -g -Wall -Werror tests/clang/standalone/cpp_exceptions_test.cpp -o build/clang-standalone/cpp_exc_rh850.elf
 	readelf -h build/clang-standalone/c_tc37.elf | grep -q "0x100000"
 	readelf -h build/clang-standalone/c_tc49.elf | grep -q "0x80000"
 	readelf -h build/clang-standalone/c_rh850g3m.elf | grep -q "0x101501"
@@ -779,6 +800,14 @@ test-standalone-c: install-toolchain
 	readelf -h build/clang-standalone/cpp_rh850.elf | grep -q "0x301501"
 	readelf -h build/clang-standalone/cpp_full_tc37.elf | grep -q "0x100000"
 	readelf -h build/clang-standalone/cpp_full_rh850.elf | grep -q "0x301501"
+	readelf -h build/clang-standalone/cpp_exc_tc37.elf | grep -q "0x100000"
+	readelf -h build/clang-standalone/cpp_exc_tc49.elf | grep -q "0x80000"
+	readelf -h build/clang-standalone/cpp_exc_rh850g3m.elf | grep -q "0x101501"
+	readelf -h build/clang-standalone/cpp_exc_rh850.elf | grep -q "0x301501"
+	readelf -S build/clang-standalone/cpp_exc_tc37.elf | grep -q "\.eh_frame"
+	readelf -S build/clang-standalone/cpp_exc_tc37.elf | grep -q "\.gcc_except_table"
+	readelf -S build/clang-standalone/cpp_exc_rh850.elf | grep -q "\.eh_frame"
+	readelf -S build/clang-standalone/cpp_exc_rh850.elf | grep -q "\.gcc_except_table"
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/toolchain/lib/clang-runtimes/tricore/tc18/lib/libm.a | grep -qE "add\.df|mul\.df|sub\.df"
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/toolchain/lib/clang-runtimes/tricore/tc162/lib/libc.a | grep -q "swap\.w"
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/toolchain/lib/clang-runtimes/tricore/tc162/lib/libc++.a | grep -q "swap\.w"
@@ -797,10 +826,14 @@ test-standalone-c: install-toolchain
 	$(LLVM_DWARFDUMP) --verify build/clang-standalone/cpp_rh850.elf
 	$(LLVM_DWARFDUMP) --verify build/clang-standalone/cpp_full_tc37.elf
 	$(LLVM_DWARFDUMP) --verify build/clang-standalone/cpp_full_rh850.elf
+	$(LLVM_DWARFDUMP) --verify build/clang-standalone/cpp_exc_tc37.elf
+	$(LLVM_DWARFDUMP) --verify build/clang-standalone/cpp_exc_tc49.elf
+	$(LLVM_DWARFDUMP) --verify build/clang-standalone/cpp_exc_rh850g3m.elf
+	$(LLVM_DWARFDUMP) --verify build/clang-standalone/cpp_exc_rh850.elf
 	@set -e; \
-	set +e; build/clang-standalone/host_c; exp_c=$$?; build/clang-standalone/host_cpp; exp_cpp=$$?; build/clang-standalone/host_cpp_full; exp_full=$$?; set -e; \
+	set +e; build/clang-standalone/host_c; exp_c=$$?; build/clang-standalone/host_cpp; exp_cpp=$$?; build/clang-standalone/host_cpp_full; exp_full=$$?; build/clang-standalone/host_cpp_exc; exp_exc=$$?; set -e; \
 	python3 -c 'import sys, importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); \
-	ec, ecpp, efull = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]); \
+	ec, ecpp, efull, eexc = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]); \
 	pc1=m.find_symbol("build/clang-standalone/c_tc37.elf","_halt"); gc=m.run_qemu_tricore("build/clang-standalone/c_tc37.elf",pc1); \
 	assert gc==ec, f"Standalone C mismatch: tc37x d2={gc} != host={ec}"; \
 	pc2=m.find_symbol("build/clang-standalone/cpp_tc37.elf","_halt"); gcpp=m.run_qemu_tricore("build/clang-standalone/cpp_tc37.elf",pc2); \
@@ -809,10 +842,13 @@ test-standalone-c: install-toolchain
 	assert gfull==efull, f"Standalone full C++17 mismatch: tc37x d2={gfull} != host={efull}"; \
 	pc4=m.find_symbol("build/clang-standalone/mc_tc37.elf","_halt"); gmc=m.run_qemu_tricore("build/clang-standalone/mc_tc37.elf",pc4); \
 	assert gmc==72, f"Multi-core runtime mismatch: tc37x d2={gmc} != 72"; \
+	pc5=m.find_symbol("build/clang-standalone/cpp_exc_tc37.elf","_halt"); gexc=m.run_qemu_tricore("build/clang-standalone/cpp_exc_tc37.elf",pc5); \
+	assert gexc==eexc, f"C++17 exceptions mismatch: tc37x d2={gexc} != host={eexc}"; \
 	print(f"Standalone turnkey C11 QEMU tc37x PASS: d2={gc} == host={ec}"); \
 	print(f"Standalone turnkey C++17 QEMU tc37x PASS: d2={gcpp} == host={ecpp}"); \
 	print(f"Standalone turnkey full C++17 (RTTI+EH+setjmp+STL+math) QEMU tc37x PASS: d2={gfull} == host={efull}"); \
-	print(f"Standalone multi-core lock + per-core errno QEMU tc37x PASS: d2={gmc} == 72")' "$$exp_c" "$$exp_cpp" "$$exp_full"
+	print(f"Standalone multi-core lock + per-core errno QEMU tc37x PASS: d2={gmc} == 72"); \
+	print(f"Standalone C++17 exception unwinding (.eh_frame + CSA) QEMU tc37x PASS: d2={gexc} == host={eexc}")' "$$exp_c" "$$exp_cpp" "$$exp_full" "$$exp_exc"
 	@echo "Standalone turnkey C11 & C++17 multilib compiler tests passed for TriCore and RH850."
 
 test-cmake-example: install-toolchain
@@ -835,8 +871,6 @@ test-cmake-example: install-toolchain
 
 test-cargo-c-ffi: test-link install-toolchain
 	@mkdir -p build/validation
-	RUSTAUTO_TOOLCHAIN_DIR="$(CURDIR)/build/toolchain" bash examples/cargo-c-ffi-demo/build-native.sh tricore-tc162-unknown-none-eabi build/cargo-c-ffi/native/tricore-tc162-unknown-none-eabi
-	RUSTAUTO_TOOLCHAIN_DIR="$(CURDIR)/build/toolchain" bash examples/cargo-c-ffi-demo/build-native.sh rh850-g4mh-unknown-none-eabi build/cargo-c-ffi/native/rh850-g4mh-unknown-none-eabi
 	(cd examples/cargo-c-ffi-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-c-ffi" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" RUSTAUTO_TOOLCHAIN_DIR="$(CURDIR)/build/toolchain" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target tricore-tc162-unknown-none-eabi)
 	(cd examples/cargo-c-ffi-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-c-ffi" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" RUSTAUTO_TOOLCHAIN_DIR="$(CURDIR)/build/toolchain" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target rh850-g4mh-unknown-none-eabi)
 	cp -f build/cargo-c-ffi/tricore-tc162-unknown-none-eabi/release/cargo-c-ffi-demo build/validation/cargo_c_ffi.tricore.elf

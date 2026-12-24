@@ -44,6 +44,19 @@ SECTIONS
     PROVIDE_HIDDEN(__fini_array_end = .);
   } > PFLASH0
 
+  .gcc_except_table : ALIGN(4)
+  {
+    KEEP(*(.gcc_except_table .gcc_except_table.*))
+  } > PFLASH0
+
+  .eh_frame : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__eh_frame_start = .);
+    KEEP(*(.eh_frame .eh_frame.*))
+    LONG(0);
+    PROVIDE_HIDDEN(__eh_frame_end = .);
+  } > PFLASH0
+
   .data : ALIGN(4)
   {
     __DATA_BEGIN = .;
@@ -91,7 +104,6 @@ SECTIONS
 
   /DISCARD/ :
   {
-    *(.eh_frame*)
     *(.ARM.exidx*)
   }
 }

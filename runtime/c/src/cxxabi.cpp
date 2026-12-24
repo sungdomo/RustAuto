@@ -183,6 +183,52 @@ static const void *find_public_base(const void *obj,
   return nullptr;
 }
 
+static bool is_ptr_type(const std::type_info *ti) noexcept {
+  const void *v1 = *reinterpret_cast<const void *const *>(ti);
+  const __pointer_type_info dummy("");
+  const void *v2 = *reinterpret_cast<const void *const *>(&dummy);
+  return v1 == v2;
+}
+
+extern "C" const void *__rustauto_catch_match(const std::type_info *thrown_ti,
+                                              const std::type_info *catch_ti,
+                                              void *thrown_obj) noexcept {
+  if (!catch_ti)
+    return thrown_obj;
+  if (!thrown_ti)
+    return nullptr;
+  if (type_eq(thrown_ti, catch_ti))
+    return thrown_obj;
+  if (is_si_type(thrown_ti) || is_vmi_type(thrown_ti)) {
+    return find_public_base(thrown_obj,
+                            static_cast<const __class_type_info *>(thrown_ti),
+                            static_cast<const __class_type_info *>(catch_ti));
+  }
+  if (is_ptr_type(thrown_ti) && is_ptr_type(catch_ti)) {
+    const auto *tp = static_cast<const __pointer_type_info *>(thrown_ti);
+    const auto *cp = static_cast<const __pointer_type_info *>(catch_ti);
+    if (!tp->__pointee || !cp->__pointee)
+      return nullptr;
+    /* Require catch to be at least as cv-qualified as thrown (bit 0 = const, bit 1 = volatile). */
+    if ((tp->__flags & ~cp->__flags) != 0u)
+      return nullptr;
+    if (type_eq(tp->__pointee, cp->__pointee))
+      return thrown_obj;
+    if (is_si_type(tp->__pointee) || is_vmi_type(tp->__pointee)) {
+      void *inner = *reinterpret_cast<void *const *>(thrown_obj);
+      if (!inner)
+        return thrown_obj;
+      const void *adj = find_public_base(
+          inner,
+          static_cast<const __class_type_info *>(tp->__pointee),
+          static_cast<const __class_type_info *>(cp->__pointee));
+      if (adj)
+        return adj;
+    }
+  }
+  return nullptr;
+}
+
 } // namespace __cxxabiv1
 
 extern "C" {
@@ -202,23 +248,6 @@ void *__dynamic_cast(const void *sub,
 }
 
 void __cxa_pure_virtual(void) { std::terminate(); }
-
-void *__cxa_allocate_exception(size_t thrown_size) {
-  return std::calloc(1u, thrown_size + 64u);
-}
-
-void __cxa_free_exception(void *thrown_exception) {
-  std::free(thrown_exception);
-}
-
-void __cxa_throw(void *, std::type_info *, void (*)(void *)) {
-  std::terminate();
-}
-
-void *__cxa_begin_catch(void *exc) { return exc; }
-void __cxa_end_catch(void) {}
-void __cxa_rethrow(void) { std::terminate(); }
-int __gxx_personality_v0(int, int, uint64_t, void *, void *) { return 0; }
 
 static rustauto_spinlock_t g_guard_lock = RUSTAUTO_SPINLOCK_INIT;
 

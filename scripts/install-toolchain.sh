@@ -29,6 +29,7 @@ done
 
 STAGE1="${ROOT_DIR}/upstream/rust/build/x86_64-unknown-linux-gnu/stage1"
 HOST_BIN_SRC="${STAGE1}/lib/rustlib/x86_64-unknown-linux-gnu/bin"
+HOST_LIB_SRC="${STAGE1}/lib/rustlib/x86_64-unknown-linux-gnu/lib"
 
 if [[ ! -x "${STAGE1}/bin/rustc" ]]; then
   echo "ERROR: ${STAGE1}/bin/rustc not found; build stage1 rustc first." >&2
@@ -58,6 +59,12 @@ elif [[ -x "${HOST_BIN_SRC}/rust-lld" ]]; then
 fi
 if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/llvm-objdump" ]]; then
   cp -f "${ROOT_DIR}/build/llvm-rustc/bin/llvm-objdump" "${PREFIX}/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objdump"
+fi
+if [[ -d "${HOST_LIB_SRC}" ]]; then
+  HOST_LIB_DST="${PREFIX}/lib/rustlib/x86_64-unknown-linux-gnu/lib"
+  mkdir -p "${HOST_LIB_DST}"
+  rm -f "${HOST_LIB_DST}"/*.rlib "${HOST_LIB_DST}"/*.so "${HOST_LIB_DST}"/*.rmeta
+  cp -a "${HOST_LIB_SRC}/." "${HOST_LIB_DST}/"
 fi
 
 for tool in llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-size; do

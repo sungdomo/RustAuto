@@ -11,8 +11,10 @@
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/CodeGen/RegisterScavenging.h"
 #include "llvm/IR/Function.h"
+#include "llvm/MC/MCDwarf.h"
 
 using namespace llvm;
 
@@ -183,35 +185,93 @@ void RH850FrameLowering::emitPrologue(MachineFunction &MF,
   if (StackSize == 0 && !UseFP)
     return;
 
+  const bool NeedsCFI = MF.needsFrameMoves();
+  const TargetRegisterInfo *TRI = ST.getRegisterInfo();
+  auto emitCFI = [&](MachineBasicBlock::iterator Pos, const DebugLoc &DL,
+                     MCCFIInstruction &&Inst) {
+    unsigned CFIIndex = MF.addFrameInst(std::move(Inst));
+    BuildMI(MBB, Pos, DL, TII->get(TargetOpcode::CFI_INSTRUCTION))
+        .addCFIIndex(CFIIndex);
+  };
+
   if (PrepareIt != MBB.end()) {
     // PEI includes CSR spill slots in StackSize; PREPARE already pushes them.
-    uint64_t CSRBytes = computeRH850List12Bytes(
-        static_cast<uint32_t>(PrepareIt->getOperand(0).getImm()));
+    uint32_t Mask = static_cast<uint32_t>(PrepareIt->getOperand(0).getImm());
+    uint64_t CSRBytes = computeRH850List12Bytes(Mask);
     uint64_t LocalBytes = (StackSize > CSRBytes) ? (StackSize - CSRBytes) : 0;
+    uint64_t PrepareLocalBytes = 0;
     DebugLoc DL = PrepareIt->getDebugLoc();
     MachineBasicBlock::iterator InsertPos = std::next(PrepareIt);
     if (LocalBytes == 0) {
       PrepareIt->getOperand(1).setImm(0);
     } else if (LocalBytes <= 124 && (LocalBytes % 4) == 0) {
       PrepareIt->getOperand(1).setImm(static_cast<int64_t>(LocalBytes / 4));
-    } else {
+      PrepareLocalBytes = LocalBytes;
+    }
+
+    if (NeedsCFI) {
+      emitCFI(InsertPos, DL,
+              MCCFIInstruction::cfiDefCfaOffset(
+                  nullptr, static_cast<int>(CSRBytes + PrepareLocalBytes)));
+      // Per RH850G4MH SW UM, PREPARE saves list12 in ascending order
+      // (r20, r21, ..., r31) starting at old_sp - 4.
+      static const struct {
+        MCPhysReg Reg;
+        unsigned Bit;
+      } List12Asc[] = {
+          {RH850::R20, 7},  {RH850::R21, 6},  {RH850::R22, 5},
+          {RH850::R23, 4},  {RH850::R24, 11}, {RH850::R25, 10},
+          {RH850::R26, 9},  {RH850::R27, 8},  {RH850::R28, 3},
+          {RH850::R29, 2},  {RH850::R30, 0},  {RH850::R31, 1},
+      };
+      int RelOff = 0;
+      for (const auto &E : List12Asc) {
+        if (Mask & (1u << E.Bit)) {
+          RelOff -= 4;
+          emitCFI(InsertPos, DL,
+                  MCCFIInstruction::createOffset(
+                      nullptr, TRI->getDwarfRegNum(E.Reg, true), RelOff));
+        }
+      }
+    }
+
+    if (LocalBytes > 0 && PrepareLocalBytes == 0) {
       emitRH850StackAdjustment(MBB, InsertPos, DL, TII,
                                -static_cast<int64_t>(LocalBytes));
+      if (NeedsCFI)
+        emitCFI(InsertPos, DL,
+                MCCFIInstruction::cfiDefCfaOffset(
+                    nullptr, static_cast<int>(StackSize)));
     }
-    if (UseFP)
+    if (UseFP) {
       BuildMI(MBB, InsertPos, DL, TII->get(RH850::MOV16_rr), RH850::R29)
           .addReg(RH850::R3);
+      if (NeedsCFI)
+        emitCFI(InsertPos, DL,
+                MCCFIInstruction::createDefCfaRegister(
+                    nullptr, TRI->getDwarfRegNum(RH850::R29, true)));
+    }
     return;
   }
 
   MachineBasicBlock::iterator MBBI = MBB.begin();
   DebugLoc DL = (MBBI != MBB.end()) ? MBBI->getDebugLoc() : DebugLoc();
-  if (StackSize != 0)
+  if (StackSize != 0) {
     emitRH850StackAdjustment(MBB, MBBI, DL, TII,
                              -static_cast<int64_t>(StackSize));
-  if (UseFP)
+    if (NeedsCFI)
+      emitCFI(MBBI, DL,
+              MCCFIInstruction::cfiDefCfaOffset(
+                  nullptr, static_cast<int>(StackSize)));
+  }
+  if (UseFP) {
     BuildMI(MBB, MBBI, DL, TII->get(RH850::MOV16_rr), RH850::R29)
         .addReg(RH850::R3);
+    if (NeedsCFI)
+      emitCFI(MBBI, DL,
+              MCCFIInstruction::createDefCfaRegister(
+                  nullptr, TRI->getDwarfRegNum(RH850::R29, true)));
+  }
 }
 
 void RH850FrameLowering::emitEpilogue(MachineFunction &MF,

@@ -579,12 +579,21 @@ class InstRH_Bcond<bits<4> cc, string mnemonic>
   let isTerminator = 1;
 }
 
-def BEQ16  : InstRH_Bcond<0x2, "be">;
-def BNE16  : InstRH_Bcond<0xA, "bne">;
-def BLT16  : InstRH_Bcond<0x6, "blt">;
-def BGE16  : InstRH_Bcond<0xE, "bge">;
+def BV16   : InstRH_Bcond<0x0, "bv">;
 def BLTU16 : InstRH_Bcond<0x1, "bl">;
+def BEQ16  : InstRH_Bcond<0x2, "be">;
+def BNH16  : InstRH_Bcond<0x3, "bnh">;
+def BN16   : InstRH_Bcond<0x4, "bn">;
+def BLT16  : InstRH_Bcond<0x6, "blt">;
+def BLE16  : InstRH_Bcond<0x7, "ble">;
+def BNV16  : InstRH_Bcond<0x8, "bnv">;
 def BGEU16 : InstRH_Bcond<0x9, "bnl">;
+def BNE16  : InstRH_Bcond<0xA, "bne">;
+def BH16   : InstRH_Bcond<0xB, "bh">;
+def BP16   : InstRH_Bcond<0xC, "bp">;
+def BSA16  : InstRH_Bcond<0xD, "bsa">;
+def BGE16  : InstRH_Bcond<0xE, "bge">;
+def BGT16  : InstRH_Bcond<0xF, "bgt">;
 def BR16   : InstRH_Bcond<0x5, "br"> {
   let isBarrier = 1;
   let Uses = [];
@@ -604,12 +613,21 @@ class InstRH_Bcond32<bits<4> cc, string mnemonic>
   let isTerminator = 1;
 }
 
-def BEQ32  : InstRH_Bcond32<0x2, "be">;
-def BNE32  : InstRH_Bcond32<0xA, "bne">;
-def BLT32  : InstRH_Bcond32<0x6, "blt">;
-def BGE32  : InstRH_Bcond32<0xE, "bge">;
+def BV32   : InstRH_Bcond32<0x0, "bv">;
 def BLTU32 : InstRH_Bcond32<0x1, "bl">;
+def BEQ32  : InstRH_Bcond32<0x2, "be">;
+def BNH32  : InstRH_Bcond32<0x3, "bnh">;
+def BN32   : InstRH_Bcond32<0x4, "bn">;
+def BLT32  : InstRH_Bcond32<0x6, "blt">;
+def BLE32  : InstRH_Bcond32<0x7, "ble">;
+def BNV32  : InstRH_Bcond32<0x8, "bnv">;
 def BGEU32 : InstRH_Bcond32<0x9, "bnl">;
+def BNE32  : InstRH_Bcond32<0xA, "bne">;
+def BH32   : InstRH_Bcond32<0xB, "bh">;
+def BP32   : InstRH_Bcond32<0xC, "bp">;
+def BSA32  : InstRH_Bcond32<0xD, "bsa">;
+def BGE32  : InstRH_Bcond32<0xE, "bge">;
+def BGT32  : InstRH_Bcond32<0xF, "bgt">;
 def BR32   : InstRH_Bcond32<0x5, "br"> {
   let isBarrier = 1;
   let Uses = [];

@@ -12,6 +12,7 @@ MEMORY
 ENTRY(_start)
 
 __STACK_SIZE = 16K;
+__HEAP_SIZE  = 4K;
 __LRAM_BEGIN = ORIGIN(LOCAL_RAM);
 __LRAM_END   = ORIGIN(LOCAL_RAM) + LENGTH(LOCAL_RAM);
 PROVIDE(__gp = ORIGIN(LOCAL_RAM) + 0x8000);
@@ -35,6 +36,35 @@ SECTIONS
   .rodata : ALIGN(4)
   {
     *(.rodata .rodata.*)
+  } > CLUSTER_RAM
+
+  .init_array : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__init_array_start = .);
+    KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) SORT_BY_INIT_PRIORITY(.ctors.*)))
+    KEEP(*(.init_array .ctors))
+    PROVIDE_HIDDEN(__init_array_end = .);
+  } > CLUSTER_RAM
+
+  .fini_array : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__fini_array_start = .);
+    KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*) SORT_BY_INIT_PRIORITY(.dtors.*)))
+    KEEP(*(.fini_array .dtors))
+    PROVIDE_HIDDEN(__fini_array_end = .);
+  } > CLUSTER_RAM
+
+  .gcc_except_table : ALIGN(4)
+  {
+    KEEP(*(.gcc_except_table .gcc_except_table.*))
+  } > CLUSTER_RAM
+
+  .eh_frame : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__eh_frame_start = .);
+    KEEP(*(.eh_frame .eh_frame.*))
+    LONG(0);
+    PROVIDE_HIDDEN(__eh_frame_end = .);
   } > CLUSTER_RAM
 
   .hil_mailbox 0xFDE00000 (NOLOAD) : ALIGN(16)
@@ -63,6 +93,14 @@ SECTIONS
     __BSS_END = .;
   } > LOCAL_RAM
 
+  .heap (NOLOAD) : ALIGN(8)
+  {
+    __HEAP_BEGIN = .;
+    . += __HEAP_SIZE;
+    . = ALIGN(8);
+    __HEAP_END = .;
+  } > LOCAL_RAM
+
   .stack (NOLOAD) : ALIGN(8)
   {
     __STACK_END = .;
@@ -73,6 +111,6 @@ SECTIONS
 
   /DISCARD/ :
   {
-    *(.eh_frame*)
+    *(.ARM.exidx*)
   }
 }

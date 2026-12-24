@@ -15,7 +15,7 @@ RustAuto pairs an upstream-aligned `rustc` frontend (`1.100.1`) and **Clang / Cl
           ▼  LLVM IR / Bitcode (-flto, -flto=thin, -C linker-plugin-lto)
     LLVM 22 Optimizer & Codegen (out-of-tree targets symlinked into llvm/lib/Target/)
     ├── llvm-targets/TriCore/  (Split D/A regalloc, CSA FrameLowering, A0/A1/A8/A9 SDA, dsync/isync atomics)
-    └── llvm-targets/RH850/    (GPR32, prepare/dispose, ldl.w/stc.w atomics, G4MH SIMD/FPU)
+    └── llvm-targets/RH850/    (GPR32, prepare/dispose + DWARF CFI, full Bcond, ldl.w/stc.w atomics, G4MH SIMD/FPU)
           │
           ├── AsmPrinter (.s) ─► Assembly inspection & verification
           └── LLVM MC Direct ELF (.o) + DWARF (primary build path)

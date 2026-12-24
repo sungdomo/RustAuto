@@ -1427,24 +1427,38 @@ bool RH850AsmParser::matchAndEmitInstruction(
     Inst.addOperand(MCOperand::createReg(op(2).getReg()));
     Inst.addOperand(MCOperand::createReg(op(3).getMemBase()));
     Inst.addOperand(MCOperand::createImm(Off));
-  } else if ((Mnemonic == "be" || Mnemonic == "bne" || Mnemonic == "blt" ||
-              Mnemonic == "bge" || Mnemonic == "bl" || Mnemonic == "bnl" ||
-              Mnemonic == "br" || Mnemonic == "bz" || Mnemonic == "bnz" ||
-              Mnemonic == "bc" || Mnemonic == "bnc" ||
-              Mnemonic == "jr") &&
+  } else if ((Mnemonic == "bv" || Mnemonic == "bl" || Mnemonic == "bc" ||
+              Mnemonic == "be" || Mnemonic == "bz" || Mnemonic == "bnh" ||
+              Mnemonic == "bn" || Mnemonic == "bs" || Mnemonic == "br" ||
+              Mnemonic == "blt" || Mnemonic == "ble" || Mnemonic == "bnv" ||
+              Mnemonic == "bnl" || Mnemonic == "bnc" || Mnemonic == "bne" ||
+              Mnemonic == "bnz" || Mnemonic == "bh" || Mnemonic == "bp" ||
+              Mnemonic == "bns" || Mnemonic == "bsa" || Mnemonic == "bge" ||
+              Mnemonic == "bgt" || Mnemonic == "jr") &&
              Operands.size() == 2 && op(1).isImm()) {
     unsigned Opc = StringSwitch<unsigned>(Mnemonic)
-                       .Case("be", RH850::BEQ16)
-                       .Case("bz", RH850::BEQ16)
-                       .Case("bne", RH850::BNE16)
-                       .Case("bnz", RH850::BNE16)
-                       .Case("blt", RH850::BLT16)
-                       .Case("bge", RH850::BGE16)
+                       .Case("bv", RH850::BV16)
                        .Case("bl", RH850::BLTU16)
                        .Case("bc", RH850::BLTU16)
+                       .Case("be", RH850::BEQ16)
+                       .Case("bz", RH850::BEQ16)
+                       .Case("bnh", RH850::BNH16)
+                       .Case("bn", RH850::BN16)
+                       .Case("bs", RH850::BN16)
+                       .Case("br", RH850::BR16)
+                       .Case("blt", RH850::BLT16)
+                       .Case("ble", RH850::BLE16)
+                       .Case("bnv", RH850::BNV16)
                        .Case("bnl", RH850::BGEU16)
                        .Case("bnc", RH850::BGEU16)
-                       .Case("br", RH850::BR16)
+                       .Case("bne", RH850::BNE16)
+                       .Case("bnz", RH850::BNE16)
+                       .Case("bh", RH850::BH16)
+                       .Case("bp", RH850::BP16)
+                       .Case("bns", RH850::BP16)
+                       .Case("bsa", RH850::BSA16)
+                       .Case("bge", RH850::BGE16)
+                       .Case("bgt", RH850::BGT16)
                        .Case("jr", RH850::JR32)
                        .Default(0);
     Inst.setOpcode(Opc);
