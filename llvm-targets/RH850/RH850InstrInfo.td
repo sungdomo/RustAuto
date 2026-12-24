@@ -585,6 +585,10 @@ def BLT16  : InstRH_Bcond<0x6, "blt">;
 def BGE16  : InstRH_Bcond<0xE, "bge">;
 def BLTU16 : InstRH_Bcond<0x1, "bl">;
 def BGEU16 : InstRH_Bcond<0x9, "bnl">;
+def BR16   : InstRH_Bcond<0x5, "br"> {
+  let isBarrier = 1;
+  let Uses = [];
+}
 
 let Uses = [PSW] in
 class InstRH_Bcond32<bits<4> cc, string mnemonic>
@@ -606,6 +610,10 @@ def BLT32  : InstRH_Bcond32<0x6, "blt">;
 def BGE32  : InstRH_Bcond32<0xE, "bge">;
 def BLTU32 : InstRH_Bcond32<0x1, "bl">;
 def BGEU32 : InstRH_Bcond32<0x9, "bnl">;
+def BR32   : InstRH_Bcond32<0x5, "br"> {
+  let isBarrier = 1;
+  let Uses = [];
+}
 
 //===----------------------------------------------------------------------===//
 // 32-bit Core Instructions, Atomics & Barriers

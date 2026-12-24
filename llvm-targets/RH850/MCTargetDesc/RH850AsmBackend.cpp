@@ -113,6 +113,7 @@ public:
     case RH850::BGE16:
     case RH850::BLTU16:
     case RH850::BGEU16:
+    case RH850::BR16:
       return true;
     default:
       return false;
@@ -145,6 +146,7 @@ public:
     case RH850::BGE16:  Inst.setOpcode(RH850::BGE32);  break;
     case RH850::BLTU16: Inst.setOpcode(RH850::BLTU32); break;
     case RH850::BGEU16: Inst.setOpcode(RH850::BGEU32); break;
+    case RH850::BR16:   Inst.setOpcode(RH850::BR32);   break;
     default:
       llvm_unreachable("Unexpected instruction in RH850 relaxInstruction");
     }
