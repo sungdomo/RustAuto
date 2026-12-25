@@ -1,10 +1,12 @@
-CARGO ?= $(HOME)/.cargo/bin/cargo
-RUSTC ?= $(HOME)/.cargo/bin/rustc
+CARGO ?= $(shell command -v cargo 2>/dev/null || echo $(HOME)/.cargo/bin/cargo)
+RUSTC ?= $(shell command -v rustc 2>/dev/null || echo $(HOME)/.cargo/bin/rustc)
 RUSTC_STAGE1 ?= upstream/rust/build/x86_64-unknown-linux-gnu/stage1/bin/rustc
 LLVM_TBLGEN ?= $(shell command -v llvm-tblgen-22 2>/dev/null || command -v llvm-tblgen 2>/dev/null || echo /usr/bin/llvm-tblgen)
 LLVM_INC ?= $(if $(wildcard /usr/include/llvm-22/llvm/Target/Target.td),/usr/include/llvm-22,/usr/lib/llvm-22/include)
 LLVM_MC ?= build/llvm-rustc/bin/llvm-mc
 LLVM_OBJDUMP ?= build/llvm-rustc/bin/llvm-objdump
+LLVM_NM ?= build/llvm-rustc/bin/llvm-nm
+LLD ?= build/llvm-rustc/bin/lld
 LLVM_DWARFDUMP ?= $(shell command -v llvm-dwarfdump-22 2>/dev/null || command -v llvm-dwarfdump 2>/dev/null || echo /usr/bin/llvm-dwarfdump)
 LLC ?= $(if $(wildcard build/llvm/bin/llc),build/llvm/bin/llc,build/llvm-rustc/bin/llc)
 
@@ -29,9 +31,108 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil test-illd-interop test-illd-interop-hil test-mcdc test-mcdc-hil test-stack-analyzer test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
+.PHONY: all help check-env check-hil-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil test-illd-interop test-illd-interop-hil test-mcdc test-mcdc-hil test-stack-analyzer test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c hil-tc4d9-c build-tc4d9-hil-smp hil-tc4d9-smp build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil build-u2b24e-hil-ext build-u2b24e-hil-hv build-u2b24e-hil-c hil-u2b24e hil-u2b24e-ext hil-u2b24e-hv build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean-tests clean distclean
 
 all: check-env check-patches verify-tblgen test
+
+help:
+	@echo "RustAuto Makefile targets (default: make all)"
+	@echo ""
+	@echo "Core & Environment:"
+	@echo "  all                      Run check-env, check-patches, verify-tblgen, and test"
+	@echo "  help                     Show this target and variable summary"
+	@echo "  check-env                Verify host toolchain, LLVM headers, and disk space"
+	@echo "  check-patches            Verify upstream LLVM/Rust patch integrity and sync"
+	@echo "  update-patches           Regenerate patches/*.patch from upstream/ HEAD"
+	@echo "  verify-tblgen            Run llvm-tblgen checks for TriCore and RH850"
+	@echo "  test                     Run Cargo workspace unit/integration tests"
+	@echo "  qemu-smoke               Run rustauto-qemu-runner smoke tests"
+	@echo ""
+	@echo "Compiler, Sysroot & Toolchain Builds:"
+	@echo "  build-llc                Configure and build out-of-tree llc (TriCore + RH850)"
+	@echo "  build-sysroot            Build no_std core/compiler_builtins/alloc sysroots"
+	@echo "  build-std-sysroot        Build std sysroots for rustauto-eabi targets"
+	@echo "  build-atomic64           Build rustauto-atomic64 runtime libraries"
+	@echo "  build-rh850-hal          Build RH850 HAL crate into sysroots"
+	@echo "  build-tricore-hal        Build TriCore HAL crate into sysroots"
+	@echo "  build-c-runtime          Build freestanding C/C++ runtimes"
+	@echo "  install-toolchain        Assemble self-contained toolchain in build/toolchain"
+	@echo ""
+	@echo "Codegen, Rustc & ISA Verification:"
+	@echo "  test-codegen             Verify LLVM IR & Rust codegen via llc"
+	@echo "  test-rustc               Verify direct stage-1 rustc compilation"
+	@echo "  test-core                Verify core/compiler_builtins and #![no_std] builds"
+	@echo "  test-link                Verify LLD linking and QEMU execution smoke tests"
+	@echo "  test-alloc               Verify alloc collections on TriCore and RH850"
+	@echo "  test-abi                 Verify calling convention and ABI tests"
+	@echo "  test-fpu                 Verify FPU/DFPU codegen and execution"
+	@echo "  test-std                 Verify Rust std + panic=unwind targets"
+	@echo "  test-std-cpp-interop     Verify Rust std + C++17 exception interop"
+	@echo "  test-opt-levels          Verify -O0/-O1/-O2/-O3/-Os/-Oz builds"
+	@echo "  test-opt-size            Verify code-size optimization checks"
+	@echo "  test-safety              Verify safety/qualification checks"
+	@echo "  test-validation          Run full validation and reproducibility checks"
+	@echo "  test-isa-ext             Verify extended ISA instructions"
+	@echo "  test-rh850-isa           Verify RH850 G3M/G4MH/FXU/SIMD ISA & thunks"
+	@echo "  test-tricore-isa         Verify TriCore TC1.6.2/TC1.8/HV ISA, HAL & thunks"
+	@echo ""
+	@echo "Clang, C/C++, Examples & Static Analysis:"
+	@echo "  test-lit                 Run LLVM lit test suite"
+	@echo "  test-clang               Verify Clang C11 and freestanding C++17 builds"
+	@echo "  test-c-ffi               Verify C <-> Rust FFI (QEMU + ELF/DWARF)"
+	@echo "  test-c-diff              Run C differential tests on QEMU"
+	@echo "  test-installed-c-ffi     Verify C/C++17 & FFI with installed toolchain"
+	@echo "  test-standalone-c        Verify standalone C/C++17 apps and exceptions"
+	@echo "  test-cmake-example       Verify CMake cross-compilation example"
+	@echo "  test-cargo-example       Verify Cargo #![no_std] demo"
+	@echo "  test-cargo-std-example   Verify Cargo std demo"
+	@echo "  test-cargo-c-ffi         Verify Cargo C FFI demo"
+	@echo "  test-lto                 Verify Full LTO, ThinLTO, and cross-lang ThinLTO"
+	@echo "  test-c-fuzz              Run C differential fuzzing on QEMU"
+	@echo "  test-stack-analyzer      Verify static stack-usage & call-graph analyzer"
+	@echo ""
+	@echo "Vendor Benchmarks, Interop & Coverage (add -hil for on-target winIDEA):"
+	@echo "  bench-vendor / bench-vendor-hil"
+	@echo "  test-vendor-abi / test-vendor-abi-hil"
+	@echo "  test-illd-interop / test-illd-interop-hil"
+	@echo "  test-mcdc / test-mcdc-hil"
+	@echo ""
+	@echo "Hardware-in-the-Loop (HIL):"
+	@echo "  check-hil-env            Verify HIL_PYTHON and WINIDEA_WORKSPACE exist"
+	@echo "  build-tc4d9-hil{,-ext,-hv,-c,-smp,-std,-std-smp}"
+	@echo "  hil-tc4d9{,-ext,-hv,-c,-smp,-std,-std-smp,-dwarf}"
+	@echo "  build-u2b24e-hil{,-ext,-hv,-c,-std}"
+	@echo "  hil-u2b24e{,-ext,-hv,-std}"
+	@echo ""
+	@echo "Packaging & Cleanup:"
+	@echo "  package-release          Package release tarball + SHA-256"
+	@echo "  package-toolchain        Package self-contained toolchain tarball + SHA-256"
+	@echo "  clean-tests              Remove only test output folders under build/"
+	@echo "  clean                    Remove target/ and disposable build/ folders"
+	@echo "                           (preserves build/llvm-rustc, build/llvm, build/venv-hil)"
+	@echo "  distclean                Remove all of build/ and target/ (including LLVM/venv)"
+	@echo ""
+	@echo "Override Variables:"
+	@echo "  CARGO              Host cargo binary (default: PATH lookup, fallback ~/.cargo/bin/cargo)"
+	@echo "  RUSTC              Host rustc binary (default: PATH lookup, fallback ~/.cargo/bin/rustc)"
+	@echo "  RUSTC_STAGE1       Stage-1 rustc binary (default: $(RUSTC_STAGE1))"
+	@echo "  LLC                LLVM llc binary (default: $(LLC))"
+	@echo "  LLD                LLVM lld binary (default: $(LLD))"
+	@echo "  LLVM_MC            LLVM llvm-mc binary (default: $(LLVM_MC))"
+	@echo "  LLVM_OBJDUMP       LLVM llvm-objdump binary (default: $(LLVM_OBJDUMP))"
+	@echo "  LLVM_NM            LLVM llvm-nm binary (default: $(LLVM_NM))"
+	@echo "  LLVM_TBLGEN        Host llvm-tblgen binary (default: $(LLVM_TBLGEN))"
+	@echo "  LLVM_DWARFDUMP     Host llvm-dwarfdump binary (default: $(LLVM_DWARFDUMP))"
+	@echo "  LLVM_INC           LLVM TableGen include dir (default: $(LLVM_INC))"
+	@echo "  CLANG_CC           Target clang binary (default: $(CLANG_CC))"
+	@echo "  LLVM_LIT           LLVM lit runner script (default: $(LLVM_LIT))"
+	@echo "  HIL_PYTHON         Python with isystem.connect (default: $(HIL_PYTHON))"
+	@echo "  WINIDEA_WORKSPACE  TC4D9 winIDEA workspace file (default: $(WINIDEA_WORKSPACE))"
+	@echo "  HIL_ARGS           Extra args for TC4D9 HIL scripts (default: $(HIL_ARGS))"
+	@echo "  RH850_HIL_BACKEND  RH850 HIL backend: dry-run|winidea|gdb (default: dry-run)"
+	@echo "  RH850_WINIDEA_WS   Optional RH850 winIDEA workspace path"
+	@echo "  FUZZ_COUNT         Number of fuzz cases for test-c-fuzz (default: 100)"
+	@echo "  FUZZ_SEED          PRNG seed for test-c-fuzz (default: 20261223)"
 
 check-env:
 	bash scripts/check-env.sh
@@ -239,9 +340,9 @@ test-std: install-toolchain
 		readelf -h "$$elf" | grep -q "$$ef"; \
 		readelf -S "$$elf" | grep -q "\.eh_frame"; \
 		readelf -S "$$elf" | grep -q "\.gcc_except_table"; \
-		build/llvm-rustc/bin/llvm-nm "$$elf" | grep -q "rust_eh_personality"; \
-		build/llvm-rustc/bin/llvm-nm "$$elf" | grep -q "_Unwind_RaiseException"; \
-		build/llvm-rustc/bin/llvm-nm "$$elf" | grep -q "_Unwind_Resume"; \
+		$(LLVM_NM) "$$elf" | grep -q "rust_eh_personality"; \
+		$(LLVM_NM) "$$elf" | grep -q "_Unwind_RaiseException"; \
+		$(LLVM_NM) "$$elf" | grep -q "_Unwind_Resume"; \
 		$(LLVM_DWARFDUMP) --verify "$$elf"; \
 		echo "[std ELF+DWARF OK] $$f ($$ef)"; \
 	done
@@ -263,8 +364,8 @@ test-std-cpp-interop: install-toolchain
 	build/toolchain/bin/clang++ --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -std=c++17 -fexceptions -frtti -O2 -g -Wall -Werror -c tests/rustc/std_cpp_unwind_helper.cpp -o build/rustc-std/std_cpp_unwind_helper_g4mh.o
 	build/toolchain/bin/rustc --target rh850-g4mh-unknown-rustauto-eabi --edition 2024 -O -g -C panic=unwind -C link-arg=build/rustc-std/std_cpp_unwind_helper_g4mh.o -C link-arg=-Lbuild/toolchain/lib/clang-runtimes/rh850/g4mh/lib -C link-arg=-lc++ -C link-arg=-Tdefault.ld -C link-arg=-z -C link-arg=dead-reloc-in-nonalloc=.debug_info=0xffffffff tests/rustc/std_cpp_unwind_test.rs -o build/rustc-std/std_cpp_unwind_g4mh.elf
 	@set -e; for elf in std_cpp_unwind_tc162.elf std_cpp_unwind_tc18.elf std_cpp_unwind_g4mh.elf; do \
-		build/llvm-rustc/bin/llvm-nm "build/rustc-std/$$elf" | grep -q "rust_eh_personality"; \
-		build/llvm-rustc/bin/llvm-nm "build/rustc-std/$$elf" | grep -q "__gxx_personality_v0"; \
+		$(LLVM_NM) "build/rustc-std/$$elf" | grep -q "rust_eh_personality"; \
+		$(LLVM_NM) "build/rustc-std/$$elf" | grep -q "__gxx_personality_v0"; \
 		$(LLVM_DWARFDUMP) --verify "build/rustc-std/$$elf"; \
 	done
 	python3 -c 'import importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); p="build/rustc-std/std_cpp_unwind_tc162.elf"; got=m.run_qemu_tricore(p,m.find_symbol(p,"_halt")); assert got==91, f"std+cpp unwind mismatch: d2={got} != 91"; print(f"Rust std + C++17 cross-language unwind QEMU tc37x PASS: d2={got} == 91")'
@@ -295,7 +396,7 @@ test-link: build-sysroot
 	@test -x $(LLVM_MC) || (echo "ERROR: $(LLVM_MC) not built." >&2; exit 1)
 	@mkdir -p build/bsp build/rustc
 	mkdir -p upstream/rust/build/x86_64-unknown-linux-gnu/stage1/lib/rustlib/x86_64-unknown-linux-gnu/bin
-	cp -f build/llvm-rustc/bin/lld upstream/rust/build/x86_64-unknown-linux-gnu/stage1/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld
+	cp -f $(LLD) upstream/rust/build/x86_64-unknown-linux-gnu/stage1/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld
 	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj bsp/tricore-tc3xx/start_qemu.s -o build/bsp/tricore_start_qemu.o
 	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj bsp/rh850-u2x/start.s -o build/bsp/rh850_start.o
 	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -O --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/rustc/tricore_exec_smoke.rs -o build/rustc/tricore_exec_smoke.elf
@@ -310,7 +411,7 @@ test-link: build-sysroot
 	readelf -s build/rustc/tricore_exec_smoke.elf | grep -q " _start$$"
 	readelf -s build/rustc/tricore_exec_smoke.elf | grep -q " rust_main$$"
 	! readelf -s build/rustc/tricore_exec_smoke.elf | grep -q " __muldi3$$"
-	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/rustc/tricore_exec_smoke.elf | grep -q "mul\.u "
+	$(LLVM_OBJDUMP) -d --mcpu=tc37x build/rustc/tricore_exec_smoke.elf | grep -q "mul\.u "
 	readelf -s build/rustc/rh850_exec_smoke.elf | grep -q " _start$$"
 	readelf -s build/rustc/rh850_exec_smoke.elf | grep -q " rust_main$$"
 	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/rustc/rh850_exec_smoke.elf | grep -q "mulu "
@@ -528,7 +629,7 @@ test-isa-ext: test-link build-atomic64
 test-rh850-isa: test-link build-rh850-hal
 	@mkdir -p build/codegen build/rustc
 	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj tests/codegen/rh850_phase5_isa.s -o build/codegen/rh850_phase5_isa.o
-	build/llvm-rustc/bin/lld -flavor gnu -e rh850_phase5_test build/codegen/rh850_phase5_isa.o -o build/codegen/rh850_phase5_isa.elf
+	$(LLD) -flavor gnu -e rh850_phase5_test build/codegen/rh850_phase5_isa.o -o build/codegen/rh850_phase5_isa.elf
 	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/codegen/rh850_phase5_isa.elf | grep -qE "mul[[:space:]]+r6, r7, r0"
 	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/codegen/rh850_phase5_isa.elf | grep -qE "setf[[:space:]]+lt, r10"
 	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/codegen/rh850_phase5_isa.elf | grep -q "syncm"
@@ -551,7 +652,7 @@ test-rh850-isa: test-link build-rh850-hal
 	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/rustc/rh850_phase5_semantics.elf | grep -q "ldsr"
 	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/rustc/rh850_phase5_semantics.elf | grep -qE "jarl[[:space:]]+\[r"
 	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj tests/codegen/rh850_phase5c_isa.s -o build/codegen/rh850_phase5c_isa.o
-	build/llvm-rustc/bin/lld -flavor gnu -e rh850_phase5c_test build/codegen/rh850_phase5c_isa.o -o build/codegen/rh850_phase5c_isa.elf
+	$(LLD) -flavor gnu -e rh850_phase5c_test build/codegen/rh850_phase5c_isa.o -o build/codegen/rh850_phase5c_isa.elf
 	@set -e; for insn in "cmov[[:space:]]+z" "adf[[:space:]]" "sbf[[:space:]]" "bsw[[:space:]]" "sch1l[[:space:]]" "sch1r[[:space:]]" "rotl[[:space:]]" "sxb[[:space:]]" "sxh[[:space:]]" "zxb[[:space:]]" "zxh[[:space:]]" "bins[[:space:]]+r6, 4, 8" "cmp[[:space:]]+7, r6" "andi[[:space:]]" "ori[[:space:]]" "xori[[:space:]]" "movhi[[:space:]]" "movea[[:space:]]" "satadd[[:space:]]" "satsub[[:space:]]" "div[[:space:]]+r6" "divu[[:space:]]+r6" "ld\.dw[[:space:]]" "st\.dw[[:space:]]" "fmsf\.s" "minf\.s" "maxf\.s" "cmovf\.s" "addf\.d" "subf\.d" "mulf\.d" "divf\.d" "sqrtf\.d" "absf\.d" "negf\.d" "minf\.d" "maxf\.d" "cmpf\.d" "cmovf\.d" "cvtf\.sd" "cvtf\.ds" "cvtf\.wd" "trncf\.dw" "cvtf\.ld" "trncf\.dl"; do \
 		$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/codegen/rh850_phase5c_isa.elf | grep -qE "$$insn"; \
 	done
@@ -565,16 +666,16 @@ test-rh850-isa: test-link build-rh850-hal
 	grep -qE "div[[:space:]]+r" build/rustc/rh850_phase5c_fixeddiv.s
 	grep -qE "divu[[:space:]]+r" build/rustc/rh850_phase5c_fixeddiv.s
 	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh-fxu -filetype=obj tests/codegen/rh850_phase5d_fxu_isa.s -o build/codegen/rh850_phase5d_fxu_isa.o
-	build/llvm-rustc/bin/lld -flavor gnu -e rh850_phase5d_ep_test build/codegen/rh850_phase5d_fxu_isa.o -o build/codegen/rh850_phase5d_fxu_isa.elf
+	$(LLD) -flavor gnu -e rh850_phase5d_ep_test build/codegen/rh850_phase5d_fxu_isa.o -o build/codegen/rh850_phase5d_fxu_isa.elf
 	! printf "\taddf.s4 wr1, wr2, wr3\n" | $(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj - -o /dev/null 2>/dev/null
 	@set -e; for insn in "sld\.b[[:space:]]+12\[ep\], r6" "sld\.bu[[:space:]]+15\[ep\], r7" "sld\.h[[:space:]]+24\[ep\], r8" "sld\.hu[[:space:]]+30\[ep\], r9" "sst\.b[[:space:]]+r6, 13\[ep\]" "sst\.h[[:space:]]+r8, 26\[ep\]" "mac[[:space:]]+r6, r7, r8, r10" "macu[[:space:]]+r6, r7, r12, r14" "callt[[:space:]]+3" "ctret"; do \
 		$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh --mattr=+simd build/codegen/rh850_phase5d_fxu_isa.elf | grep -qE "$$insn"; \
 	done
 	python3 -c 'import struct; b=open("build/codegen/rh850_phase5d_fxu_isa.o","rb").read(); shoff,=struct.unpack_from("<I",b,32); shsz,shnum,shstr=struct.unpack_from("<HHH",b,46); so,ss=struct.unpack_from("<II",b,shoff+shstr*shsz+16); st=b[so:so+ss]; txt=[b[o:o+z] for i in range(shnum) for n,_,_,_,o,z in [struct.unpack_from("<IIIIII",b,shoff+i*shsz)] if st[n:st.find(b"\0",n)]==b".text"][0]; h=list(struct.unpack_from("<"+"H"*(len(txt)//2),txt)); assert h[:6]==[0x330c,0x386f,0x440c,0x487f,0x338d,0x448d], h[:6]; pairs=set(zip(h,h[1:])); triples=set(zip(h,h[1:],h[2:])); assert all(t in triples for t in [(0x07a6,0x0a9d,0x0010),(0x07a6,0x0abd,0x0020),(0x07a1,0x2e1d,0x1003),(0x07a1,0x369d,0x10e4)]), "missing FXU 48-bit encoding"; assert all(p in pairs for p in [(0x17e1,0x1da4),(0x17e1,0x1cc0),(0x17e1,0x1d84),(0x0fea,0x65a0),(0x0fe2,0x25a0),(0x17f9,0x3da0),(0x1fff,0x1da0)]), "missing FXU 32-bit encoding"'
 	@set -e; for insn in "sld\.b 12\[ep\], r6" "sld\.bu 15\[ep\], r7" "sld\.h 24\[ep\], r8" "sld\.hu 30\[ep\], r9" "sst\.b r6, 13\[ep\]" "sst\.h r8, 26\[ep\]" "mac r6, r7, r8, r10" "macu r6, r7, r12, r14" "callt 3" "ctret" "ldv\.qw 16\[r6\], wr1" "stv\.qw wr1, 32\[r6\]" "addf\.s4 wr1, wr2, wr3" "fmaf\.s4 wr1, wr2, wr3" "cmpf\.s4 eq, wr1, wr2, wr3" "cmovf\.w4 wr3, wr1, wr2, wr5" "shflv\.w4 228, wr1, wr2, wr6" "flpv\.s4 1, wr2, wr7" "trfsrv\.w4 3, wr3" "cvtf\.ws4 wr1, wr12" "trncf\.sw4 wr1, wr4"; do \
-		build/llvm-rustc/bin/llvm-objdump -d --mattr=+simd build/codegen/rh850_phase5d_fxu_isa.o | grep -qE "$$insn"; \
+		$(LLVM_OBJDUMP) -d --mattr=+simd build/codegen/rh850_phase5d_fxu_isa.o | grep -qE "$$insn"; \
 	done
-	build/llvm-rustc/bin/llvm-objdump -d build/codegen/rh850_phase5c_isa.o | grep -qE "bins r6, 4, 8, r10"
+	$(LLVM_OBJDUMP) -d build/codegen/rh850_phase5c_isa.o | grep -qE "bins r6, 4, 8, r10"
 	$(LLC) -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh-fxu -O2 tests/codegen/rh850_phase5d_isr_fxu.ll -o build/codegen/rh850_phase5d_isr_fxu.s
 	@set -e; for insn in "eiret" "feret" "resbank" "addf\.s4 " "mulf\.s4 " "fmaf\.s4 " "sqrtf\.s4 " "absf\.s4 " "negf\.s4 " "minf\.s4 " "maxf\.s4 " "shflv\.w4 " "cvtf\.ws4 " "trncf\.sw4 " "ldv\.qw " "stv\.qw " "ldv\.w " "stv\.w " "bins " "mac " "macu "; do \
 		grep -qE "$$insn" build/codegen/rh850_phase5d_isr_fxu.s; \
@@ -584,9 +685,9 @@ test-rh850-isa: test-link build-rh850-hal
 	test ! -s build/rustc/rh850_phase5d_hal_simd.stderr
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -O -C target-feature=+simd,+fixed-div -L build/sysroot/rh850-g4mh-unknown-none-eabi --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_rh850=build/sysroot/rh850-g4mh-unknown-none-eabi/librustauto_rh850.rlib -C link-arg=-Tbsp/rh850-u2x/memory.x -C link-arg=build/bsp/rh850_start.o tests/rustc/rh850_phase5d_hal_simd.rs -o build/rustc/rh850_phase5d_hal_simd.elf
 	$(LLVM_DWARFDUMP) --verify build/rustc/rh850_phase5d_hal_simd.elf
-	build/llvm-rustc/bin/llvm-objdump -d --mattr=+simd build/rustc/rh850_phase5d_hal_simd.elf | grep -qE "addf\.s4 "
-	build/llvm-rustc/bin/llvm-objdump -d --mattr=+simd build/rustc/rh850_phase5d_hal_simd.elf | grep -qE "macu "
-	build/llvm-rustc/bin/llvm-objdump -d --mattr=+simd build/rustc/rh850_phase5d_hal_simd.elf | grep -qE "callt 3"
+	$(LLVM_OBJDUMP) -d --mattr=+simd build/rustc/rh850_phase5d_hal_simd.elf | grep -qE "addf\.s4 "
+	$(LLVM_OBJDUMP) -d --mattr=+simd build/rustc/rh850_phase5d_hal_simd.elf | grep -qE "macu "
+	$(LLVM_OBJDUMP) -d --mattr=+simd build/rustc/rh850_phase5d_hal_simd.elf | grep -qE "callt 3"
 	@set -e; for insn in "eiret" "feret" "resbank" "bins " "div " "divu " "mac " "macu " "callt " "addf\.s4 " "mulf\.s4 " "cvtf\.ws4 " "trncf\.sw4 " "stsr " "ldsr " "cache " "pref " "hvtrap " "stm\.gsr " "ldm\.gsr "; do \
 		grep -qE "$$insn" build/rustc/rh850_phase5d_hal_simd.s; \
 	done
@@ -607,9 +708,9 @@ test-rh850-isa: test-link build-rh850-hal
 	grep -qE "be \.LBB0_1" build/codegen/rh850_branch_relax.s
 	grep -qE "jr \.LBB0_2|mov \.LBB0_2, r1" build/codegen/rh850_branch_relax.s
 	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj tests/codegen/rh850_long_thunk.s -o build/codegen/rh850_long_thunk.o
-	build/llvm-rustc/bin/lld -flavor gnu -Ttests/codegen/rh850_long_thunk.x build/codegen/rh850_long_thunk.o -o build/codegen/rh850_long_thunk.elf
+	$(LLD) -flavor gnu -Ttests/codegen/rh850_long_thunk.x build/codegen/rh850_long_thunk.o -o build/codegen/rh850_long_thunk.elf
 	readelf -s -W build/codegen/rh850_long_thunk.elf | grep -q "__RH850Thunk_far_target"
-	build/llvm-rustc/bin/llvm-objdump -d --mcpu=rh850g4mh build/codegen/rh850_long_thunk.elf > build/codegen/rh850_long_thunk.dis
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/codegen/rh850_long_thunk.elf > build/codegen/rh850_long_thunk.dis
 	grep -qE "mov[[:space:]]+4194304, r1" build/codegen/rh850_long_thunk.dis
 	grep -qE "jmp[[:space:]]+\[r1\]" build/codegen/rh850_long_thunk.dis
 	printf "\tnop\n\tnop\n1:\n\tnop\n\tloop r8, 1b\n" | $(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj - -o build/codegen/rh850_loop32.o
@@ -620,9 +721,9 @@ test-rh850-isa: test-link build-rh850-hal
 test-tricore-isa: test-link build-tricore-hal
 	@mkdir -p build/codegen build/rustc build/bsp
 	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj tests/codegen/tricore_phase6_tc18_isa.s -o build/codegen/tricore_phase6_tc18_isa.o
-	build/llvm-rustc/bin/lld -flavor gnu -e tricore_phase6_tc18_test build/codegen/tricore_phase6_tc18_isa.o -o build/codegen/tricore_phase6_tc18_isa.elf
+	$(LLD) -flavor gnu -e tricore_phase6_tc18_test build/codegen/tricore_phase6_tc18_isa.o -o build/codegen/tricore_phase6_tc18_isa.elf
 	python3 -c 'import struct; b=open("build/codegen/tricore_phase6_tc18_isa.o","rb").read(); shoff,=struct.unpack_from("<I",b,32); shsz,shnum,shstr=struct.unpack_from("<HHH",b,46); so,ss=struct.unpack_from("<II",b,shoff+shstr*shsz+16); st=b[so:so+ss]; txt=[b[o:o+z] for i in range(shnum) for n,_,_,_,o,z in [struct.unpack_from("<IIIIII",b,shoff+i*shsz)] if st[n:st.find(b"\0",n)]==b".text"][0]; words=set(); [words.add(struct.unpack_from("<I",txt,i)[0]) for i in range(0,len(txt)-3,2)]; exp={"enable":0x0300000D,"disable":0x0340000D,"disable_d4":0x03C0040D,"restore_d4":0x0380040D,"lsync":0x0880000D,"div64":0x2202644B,"add.f_1H":0x2421056B,"add.df_2H":0x2422066B,"hvcall_5":0x004050AD,"rfh":0x05C0000D}; missing={k:hex(v) for k,v in exp.items() if v not in words}; assert not missing, f"missing TC1.8 encodings: {missing}"; first4=struct.unpack_from("<IIII",txt,0); assert first4==(0x0300000D,0x0340000D,0x03C0040D,0x0380040D), [hex(x) for x in first4]'
-	build/llvm-rustc/bin/llvm-objdump -d build/codegen/tricore_phase6_tc18_isa.o > build/codegen/tricore_phase6_tc18_isa.dis
+	$(LLVM_OBJDUMP) -d build/codegen/tricore_phase6_tc18_isa.o > build/codegen/tricore_phase6_tc18_isa.dis
 	@set -e; for insn in "enable" "disable" "disable d4" "restore d4" "mfcr d4" "mtcr" "svlcx" "rslcx" "lsync" "addx d2, d4, d5" "addc d3, d6, d7" "subx d2, d4, d5" "subc d3, d6, d7" "adds d2" "adds\.u d2" "subs d2" "subs\.u d2" "min d2" "max d2" "abs d2, d4" "cadd d2" "seln d2" "mul e2, d4, d5" "mul\.u e2, d4, d5" "madd e2, e4, d6, d7" "div64 e2, e4, e6" "div64\.u e2, e4, e6" "rem64 e2, e4, e6" "rem64\.u e2, e4, e6" "clz d2, d4" "clo d2, d4" "cls d2, d4" "popcnt\.w d2, d4" "shuffle d2, d4, 27" "dextr d2, d4, d5, 8" "extr d2, d4, 0, 8" "extr\.u d2, d4, 4, 12" "insert d2, d4, d5, 8, 8" "ld\.d e2, \[a4\]0" "st\.d \[a4\]8, e2" "ldmst \[a4\]0, e2" "swapmsk\.w \[a4\]0, e2" "movh\.a a2" "add\.a a2, a4, a5" "sub\.a a2, a4, a5" "addsc\.a a2, a4, d4, 2" "eq\.a d2, a4, a5" "ne\.a d2, a4, a5" "lt\.a d2, a4, a5" "ge\.a d2, a4, a5" "cachea\.i \[a4\]0" "cachei\.wi \[a4\]0" "add\.f d2, d4, d5" "msub\.f d2, d4, d5, d6" "abs\.f d2, d4" "neg\.f d2, d4" "ftohp d2, d4" "hptof d2, d4" "add\.df e2, e4, e6" "sub\.df e2, e4, e6" "mul\.df e2, e4, e6" "div\.df e2, e4, e6" "madd\.df e2, e4, e6, e8" "msub\.df e2, e4, e6, e8" "cmp\.df d2, e4, e6" "dftoiz d2, e4" "itodf e2, d4" "dftof d2, e4" "ftodf e2, d4" "hvcall 5" "mfdcr e2" "mtdcr" "cachea\.wi\.vm \[a4\]0" "add\.h d2, d4, d5" "sub\.h d2, d4, d5" "adds\.h d2, d4, d5" "subs\.h d2, d4, d5" "mul\.q d2, d4, d5, 1" "madd\.q d2, d4, d5, d6, 1" "msub\.q d2, d4, d5, d6, 1" "ftoq31 d2, d4, d5" "ftoq31z d2, d4, d5" "q31tof d2, d4, d5" "not d2" "rsub d2" "sh d2, 2" "cmov d2, d15, d4" "cmovn d2, d15, d5" "mov\.a a5, 3" "sub\.a a10, 16" "loop a5," "loopu " "rfh" "rfm"; do \
 		grep -qE "$$insn" build/codegen/tricore_phase6_tc18_isa.dis || (echo "MISSING disasm: $$insn" && exit 1); \
 	done
@@ -636,8 +737,8 @@ test-tricore-isa: test-link build-tricore-hal
 	! printf "\tand d2, d4, 512\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj - -o /dev/null 2>/dev/null
 	! printf "\tjeq d4, 8, target\ntarget:\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj - -o /dev/null 2>/dev/null
 	! printf "\tjlt.u d4, -1, target\ntarget:\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj - -o /dev/null 2>/dev/null
-	printf "\t.short 0x5444, 0x5464, 0x0658, 0x0678, 0xc8da, 0x053c, 0x5bfc\n" | build/llvm-rustc/bin/llvm-mc -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj - -o build/codegen/tricore_tc16_density.o
-	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/codegen/tricore_tc16_density.o > build/codegen/tricore_tc16_density.dis
+	printf "\t.short 0x5444, 0x5464, 0x0658, 0x0678, 0xc8da, 0x053c, 0x5bfc\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj - -o build/codegen/tricore_tc16_density.o
+	$(LLVM_OBJDUMP) -d --mcpu=tc49x build/codegen/tricore_tc16_density.o > build/codegen/tricore_tc16_density.dis
 	grep -qE "ld\.w d4, \[a5\+\]" build/codegen/tricore_tc16_density.dis
 	grep -qE "st\.w \[a5\+\], d4" build/codegen/tricore_tc16_density.dis
 	grep -qE "ld\.w d15, \[a10\]24" build/codegen/tricore_tc16_density.dis
@@ -645,7 +746,7 @@ test-tricore-isa: test-link build-tricore-hal
 	grep -qE "mov d15, 200" build/codegen/tricore_tc16_density.dis
 	grep -qE "j 10" build/codegen/tricore_tc16_density.dis
 	grep -qE "loop a5, -10" build/codegen/tricore_tc16_density.dis
-	build/llvm-rustc/bin/llvm-objdump -d build/codegen/tricore_tc162_addf.o | grep -q "add\.f d2, d4, d5"
+	$(LLVM_OBJDUMP) -d build/codegen/tricore_tc162_addf.o | grep -q "add\.f d2, d4, d5"
 	! printf "\thvcall 1\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -mattr=-hv -filetype=obj - -o /dev/null 2>/dev/null
 	! printf "\trfh\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -mattr=-hv -filetype=obj - -o /dev/null 2>/dev/null
 	! printf "\tmfdcr e2, 0xB000\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -mattr=-hv -filetype=obj - -o /dev/null 2>/dev/null
@@ -661,7 +762,7 @@ test-tricore-isa: test-link build-tricore-hal
 	test ! -s build/rustc/tricore_phase6_tc18_hal_dfpu.stderr
 	$(RUSTC_STAGE1) --target tricore-tc18-unknown-none-eabi --edition 2024 -g -O -L build/sysroot/tricore-tc18-unknown-none-eabi --extern core=build/sysroot/tricore-tc18-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc18-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_tricore=build/sysroot/tricore-tc18-unknown-none-eabi/librustauto_tricore.rlib -C link-arg=-Tbsp/tricore-tc4xx/memory.x -C link-arg=build/bsp/tricore_tc4xx_start.o tests/rustc/tricore_phase6_tc18_hal_dfpu.rs -o build/rustc/tricore_phase6_tc18_hal_dfpu.elf
 	$(LLVM_DWARFDUMP) --verify build/rustc/tricore_phase6_tc18_hal_dfpu.elf
-	build/llvm-rustc/bin/llvm-objdump -d build/rustc/tricore_phase6_tc18_hal_dfpu.elf > build/rustc/tricore_phase6_tc18_hal_dfpu.dis
+	$(LLVM_OBJDUMP) -d build/rustc/tricore_phase6_tc18_hal_dfpu.elf > build/rustc/tricore_phase6_tc18_hal_dfpu.dis
 	@set -e; for insn in "enable" "disable" "lsync" "hvcall 7" "mfdcr" "mtdcr" "cachea\.wi\.vm" "svlcx" "rslcx" "rfe" "rfh" "add\.df " "sub\.df " "mul\.df " "div\.df " "madd\.df " "dftoiz " "abs\.f " "div64 " "div64\.u " "rem64 " "rem64\.u " "add\.h " "sub\.h " "adds\.h " "subs\.h " "mul\.q " "madd\.q " "msub\.q " "ftoq31z " "q31tof "; do \
 		grep -qE "$$insn" build/rustc/tricore_phase6_tc18_hal_dfpu.dis || (echo "MISSING tc18 elf insn: $$insn" && exit 1); \
 	done
@@ -684,16 +785,31 @@ test-tricore-isa: test-link build-tricore-hal
 	grep -q "jeq d4, d5, \.LBB0_1" build/codegen/tricore_branch_relax.s
 	grep -q "j \.LBB0_2" build/codegen/tricore_branch_relax.s
 	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj tests/codegen/tricore_long_thunk.s -o build/codegen/tricore_long_thunk.o
-	build/llvm-rustc/bin/lld -flavor gnu -Ttests/codegen/tricore_long_thunk.x build/codegen/tricore_long_thunk.o -o build/codegen/tricore_long_thunk.elf
+	$(LLD) -flavor gnu -Ttests/codegen/tricore_long_thunk.x build/codegen/tricore_long_thunk.o -o build/codegen/tricore_long_thunk.elf
 	readelf -s -W build/codegen/tricore_long_thunk.elf | grep -q "__TriCoreThunk_far_target"
-	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/codegen/tricore_long_thunk.elf | grep -q "movh\.a a3"
-	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/codegen/tricore_long_thunk.elf | grep -q "ji a3"
+	$(LLVM_OBJDUMP) -d --mcpu=tc37x build/codegen/tricore_long_thunk.elf | grep -q "movh\.a a3"
+	$(LLVM_OBJDUMP) -d --mcpu=tc37x build/codegen/tricore_long_thunk.elf | grep -q "ji a3"
 	@$(MAKE) build-tc4d9-hil build-tc4d9-hil-ext build-tc4d9-hil-hv build-tc4d9-hil-c build-tc4d9-hil-smp build-tc4d9-hil-std build-tc4d9-hil-std-smp
 	@echo "TriCore Phase 6 (TC1.8 1H/2H FPU, +hv, disassembler, core/DSP/bit ISA, ISR ABI, P0 EABI/SDA/relax/thunks, HAL, TC4Dx BSP, TC4D9 RAM HIL ELFs) verified."
 
 HIL_PYTHON ?= build/venv-hil/bin/python
 WINIDEA_WORKSPACE ?= $(HOME)/Documents/RustAuto.xjrf
 HIL_ARGS ?= --reset-halt
+
+check-hil-env:
+	@hil_py="$$(command -v "$(HIL_PYTHON)" 2>/dev/null || true)"; \
+	if [ -z "$$hil_py" ] || [ ! -f "$$hil_py" ] || [ ! -x "$$hil_py" ]; then \
+		echo "ERROR: HIL_PYTHON '$(HIL_PYTHON)' is not an executable file." >&2; \
+		echo "  Setup: python3 -m venv build/venv-hil && build/venv-hil/bin/pip install isystem.connect" >&2; \
+		echo "  Or override: make <target> HIL_PYTHON=/path/to/python" >&2; \
+		exit 1; \
+	fi
+	@if [ ! -f "$(WINIDEA_WORKSPACE)" ]; then \
+		echo "ERROR: WINIDEA_WORKSPACE '$(WINIDEA_WORKSPACE)' does not exist." >&2; \
+		echo "  Setup: create/configure your winIDEA workspace (default: $(HOME)/Documents/RustAuto.xjrf)" >&2; \
+		echo "  Or override: make <target> WINIDEA_WORKSPACE=/path/to/workspace.xjrf" >&2; \
+		exit 1; \
+	fi
 
 build-tc4d9-hil: build-sysroot build-tricore-hal
 	@mkdir -p build/bsp build/rustc
@@ -703,14 +819,14 @@ build-tc4d9-hil: build-sysroot build-tricore-hal
 	readelf -h build/rustc/tricore_tc4d9_hil.elf | grep -q "Siemens Tricore"
 	python3 -c 'import struct; b=open("build/rustc/tricore_tc4d9_hil.elf","rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0x70100000 and a+s<=0x70110000) or (a>=0x70030000 and a+s<=0x70038000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"'
 	$(LLVM_DWARFDUMP) --verify build/rustc/tricore_tc4d9_hil.elf
-	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/rustc/tricore_tc4d9_hil.elf > build/rustc/tricore_tc4d9_hil.dis
+	$(LLVM_OBJDUMP) -d --mcpu=tc49x build/rustc/tricore_tc4d9_hil.elf > build/rustc/tricore_tc4d9_hil.dis
 	@set -e; for insn in "mul\.f " "add\.df " "div64 " "add\.h " "mfcr " "lsync"; do \
 		grep -qE "$$insn" build/rustc/tricore_tc4d9_hil.dis || (echo "MISSING tc4d9 hil insn: $$insn" && exit 1); \
 	done
 	! readelf -s build/rustc/tricore_tc4d9_hil.elf | grep -qE " __(div|udiv|mod|umod)di3$$"
 	@echo "RAM-only TC4D9XP HIL ELF verified (zero PFLASH segments)."
 
-hil-tc4d9: build-tc4d9-hil
+hil-tc4d9: check-hil-env build-tc4d9-hil
 	$(HIL_PYTHON) scripts/hil-tc4d9.py --elf build/rustc/tricore_tc4d9_hil.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
 build-tc4d9-hil-ext: build-sysroot build-tricore-hal
@@ -724,7 +840,7 @@ build-tc4d9-hil-ext: build-sysroot build-tricore-hal
 	done
 	@echo "RAM-only TC4D9XP extended HIL ELFs (-O2, -Oz) verified."
 
-hil-tc4d9-ext: build-tc4d9-hil-ext
+hil-tc4d9-ext: check-hil-env build-tc4d9-hil-ext
 	$(HIL_PYTHON) scripts/hil-tc4d9-ext.py --elf build/rustc/tricore_tc4d9_hil_ext_O2.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 	$(HIL_PYTHON) scripts/hil-tc4d9-ext.py --elf build/rustc/tricore_tc4d9_hil_ext_Oz.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
@@ -735,13 +851,13 @@ build-tc4d9-hil-hv: build-sysroot build-tricore-hal
 	readelf -h build/rustc/tricore_tc4d9_hil_hv.elf | grep -q "0x80000"
 	python3 -c 'import struct; b=open("build/rustc/tricore_tc4d9_hil_hv.elf","rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0x70100000 and a+s<=0x70110000) or (a>=0x70030000 and a+s<=0x70038000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"'
 	$(LLVM_DWARFDUMP) --verify build/rustc/tricore_tc4d9_hil_hv.elf
-	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/rustc/tricore_tc4d9_hil_hv.elf > build/rustc/tricore_tc4d9_hil_hv.dis
+	$(LLVM_OBJDUMP) -d --mcpu=tc49x build/rustc/tricore_tc4d9_hil_hv.elf > build/rustc/tricore_tc4d9_hil_hv.dis
 	@set -e; for insn in "mtdcr" "mfdcr" "rfh" "hvcall 7" "hvcall 42"; do \
 		grep -qE "$$insn" build/rustc/tricore_tc4d9_hil_hv.dis || (echo "MISSING hv insn: $$insn" && exit 1); \
 	done
 	@echo "RAM-only TC4D9XP virtualization (+hv) HIL ELF verified."
 
-hil-tc4d9-hv: build-tc4d9-hil-hv
+hil-tc4d9-hv: check-hil-env build-tc4d9-hil-hv
 	$(HIL_PYTHON) scripts/hil-tc4d9-hv.py --elf build/rustc/tricore_tc4d9_hil_hv.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
 build-tc4d9-hil-c: install-toolchain
@@ -753,13 +869,13 @@ build-tc4d9-hil-c: install-toolchain
 	readelf -S build/clang-hil/tc4d9_hil_c.elf | grep -q "\.gcc_except_table"
 	python3 -c 'import struct; b=open("build/clang-hil/tc4d9_hil_c.elf","rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0x70100000 and a+s<=0x70110000) or (a>=0x70030000 and a+s<=0x70038000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"'
 	$(LLVM_DWARFDUMP) --verify build/clang-hil/tc4d9_hil_c.elf
-	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/clang-hil/tc4d9_hil_c.elf > build/clang-hil/tc4d9_hil_c.dis
+	$(LLVM_OBJDUMP) -d --mcpu=tc49x build/clang-hil/tc4d9_hil_c.elf > build/clang-hil/tc4d9_hil_c.dis
 	@set -e; for pat in "add\.df " "swap\.w " "\[a0\]" "\[a1\]" "__cxa_throw"; do \
 		grep -qE "$$pat" build/clang-hil/tc4d9_hil_c.dis || (echo "MISSING tc4d9_hil_c insn: $$pat" && exit 1); \
 	done
 	@echo "RAM-only TC4D9XP C++17 HIL ELF (tc18 DFPU, RTTI, EH, setjmp, spinlocks, A0/A1 SDA) verified."
 
-hil-tc4d9-c: build-tc4d9-hil-c
+hil-tc4d9-c: check-hil-env build-tc4d9-hil-c
 	$(HIL_PYTHON) scripts/hil-tc4d9-c.py --elf build/clang-hil/tc4d9_hil_c.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
 build-tc4d9-hil-smp: install-toolchain
@@ -774,13 +890,13 @@ build-tc4d9-hil-smp: install-toolchain
 	readelf -S build/clang-hil/tc4d9_hil_smp.elf | grep -q "\.gcc_except_table"
 	python3 -c 'import struct; b=open("build/clang-hil/tc4d9_hil_smp.elf","rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0x70100000 and a+s<=0x70110000) or (a>=0x70030000 and a+s<=0x70038000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"'
 	$(LLVM_DWARFDUMP) --verify build/clang-hil/tc4d9_hil_smp.elf
-	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/clang-hil/tc4d9_hil_smp.elf > build/clang-hil/tc4d9_hil_smp.dis
+	$(LLVM_OBJDUMP) -d --mcpu=tc49x build/clang-hil/tc4d9_hil_smp.elf > build/clang-hil/tc4d9_hil_smp.dis
 	@set -e; for pat in "swap\.w " "__atomic_fetch_add_8" "__cxa_throw" "__tc4d9_cpu1_entry"; do \
 		grep -qE "$$pat" build/clang-hil/tc4d9_hil_smp.dis || (echo "MISSING tc4d9_hil_smp insn: $$pat" && exit 1); \
 	done
 	@echo "RAM-only TC4D9XP dual-core CPU0+CPU1 SMP HIL ELF verified."
 
-hil-tc4d9-smp: build-tc4d9-hil-smp
+hil-tc4d9-smp: check-hil-env build-tc4d9-hil-smp
 	$(HIL_PYTHON) scripts/hil-tc4d9-smp.py --elf build/clang-hil/tc4d9_hil_smp.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
 build-tc4d9-hil-std: install-toolchain
@@ -789,18 +905,18 @@ build-tc4d9-hil-std: install-toolchain
 	readelf -h build/rustc-std/tc4d9_hil_std.elf | grep -q "0x80000"
 	readelf -S build/rustc-std/tc4d9_hil_std.elf | grep -q "\.eh_frame"
 	readelf -S build/rustc-std/tc4d9_hil_std.elf | grep -q "\.gcc_except_table"
-	build/llvm-rustc/bin/llvm-nm build/rustc-std/tc4d9_hil_std.elf | grep -q "rust_eh_personality"
-	build/llvm-rustc/bin/llvm-nm build/rustc-std/tc4d9_hil_std.elf | grep -q "_Unwind_RaiseException"
-	build/llvm-rustc/bin/llvm-nm build/rustc-std/tc4d9_hil_std.elf | grep -q "_Unwind_Resume"
+	$(LLVM_NM) build/rustc-std/tc4d9_hil_std.elf | grep -q "rust_eh_personality"
+	$(LLVM_NM) build/rustc-std/tc4d9_hil_std.elf | grep -q "_Unwind_RaiseException"
+	$(LLVM_NM) build/rustc-std/tc4d9_hil_std.elf | grep -q "_Unwind_Resume"
 	python3 -c 'import struct; b=open("build/rustc-std/tc4d9_hil_std.elf","rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0x70100000 and a+s<=0x70110000) or (a>=0x70010000 and a+s<=0x70038000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"'
 	$(LLVM_DWARFDUMP) --verify build/rustc-std/tc4d9_hil_std.elf
-	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/rustc-std/tc4d9_hil_std.elf > build/rustc-std/tc4d9_hil_std.dis
+	$(LLVM_OBJDUMP) -d --mcpu=tc49x build/rustc-std/tc4d9_hil_std.elf > build/rustc-std/tc4d9_hil_std.dis
 	@set -e; for pat in "debug" "mfcr " "(add|mul)\.df "; do \
 		grep -qE "$$pat" build/rustc-std/tc4d9_hil_std.dis || (echo "MISSING tc4d9_hil_std insn: $$pat" && exit 1); \
 	done
 	@echo "RAM-only TC4D9XP Rust std + panic=unwind HIL ELF verified."
 
-hil-tc4d9-std: build-tc4d9-hil-std
+hil-tc4d9-std: check-hil-env build-tc4d9-hil-std
 	$(HIL_PYTHON) scripts/hil-tc4d9-std.py --elf build/rustc-std/tc4d9_hil_std.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
 build-tc4d9-hil-std-smp: install-toolchain
@@ -809,42 +925,42 @@ build-tc4d9-hil-std-smp: install-toolchain
 	readelf -h build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "0x80000"
 	readelf -S build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "\.eh_frame"
 	readelf -S build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "\.gcc_except_table"
-	build/llvm-rustc/bin/llvm-nm build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "rust_eh_personality"
-	build/llvm-rustc/bin/llvm-nm build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "_Unwind_RaiseException"
-	build/llvm-rustc/bin/llvm-nm build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "__tc4d9_cpu1_entry"
+	$(LLVM_NM) build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "rust_eh_personality"
+	$(LLVM_NM) build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "_Unwind_RaiseException"
+	$(LLVM_NM) build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "__tc4d9_cpu1_entry"
 	python3 -c 'import struct; b=open("build/rustc-std/tc4d9_hil_std_smp.elf","rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0x70100000 and a+s<=0x70110000) or (a>=0x70010000 and a+s<=0x70038000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"'
 	$(LLVM_DWARFDUMP) --verify build/rustc-std/tc4d9_hil_std_smp.elf
-	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/rustc-std/tc4d9_hil_std_smp.elf > build/rustc-std/tc4d9_hil_std_smp.dis
+	$(LLVM_OBJDUMP) -d --mcpu=tc49x build/rustc-std/tc4d9_hil_std_smp.elf > build/rustc-std/tc4d9_hil_std_smp.dis
 	@set -e; for pat in "debug" "mfcr " "(cmpswap|swap)\.w "; do \
 		grep -qE "$$pat" build/rustc-std/tc4d9_hil_std_smp.dis || (echo "MISSING tc4d9_hil_std_smp insn: $$pat" && exit 1); \
 	done
 	@echo "RAM-only TC4D9XP dual-core Rust std + panic=unwind SMP HIL ELF verified."
 
-hil-tc4d9-std-smp: build-tc4d9-hil-std-smp
+hil-tc4d9-std-smp: check-hil-env build-tc4d9-hil-std-smp
 	$(HIL_PYTHON) scripts/hil-tc4d9-std-smp.py --elf build/rustc-std/tc4d9_hil_std_smp.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
 bench-vendor: install-toolchain
 	python3 scripts/bench-vendor.py --skip-hil
 
-bench-vendor-hil: install-toolchain
+bench-vendor-hil: check-hil-env install-toolchain
 	$(HIL_PYTHON) scripts/bench-vendor.py --workspace "$(WINIDEA_WORKSPACE)" --reboot-flash
 
 test-vendor-abi: install-toolchain
 	python3 scripts/test-vendor-abi.py
 
-test-vendor-abi-hil: install-toolchain
+test-vendor-abi-hil: check-hil-env install-toolchain
 	$(HIL_PYTHON) scripts/test-vendor-abi.py --hil --workspace "$(WINIDEA_WORKSPACE)" --reboot-flash
 
 test-illd-interop: install-toolchain
 	python3 scripts/test-illd-interop.py
 
-test-illd-interop-hil: install-toolchain
+test-illd-interop-hil: check-hil-env install-toolchain
 	$(HIL_PYTHON) scripts/test-illd-interop.py --hil --workspace "$(WINIDEA_WORKSPACE)" --reboot-flash
 
 test-mcdc: install-toolchain
 	python3 scripts/test-mcdc.py
 
-test-mcdc-hil: install-toolchain
+test-mcdc-hil: check-hil-env install-toolchain
 	$(HIL_PYTHON) scripts/test-mcdc.py --hil --workspace "$(WINIDEA_WORKSPACE)" --reboot-flash
 
 test-stack-analyzer: install-toolchain
@@ -852,22 +968,22 @@ test-stack-analyzer: install-toolchain
 	@mkdir -p build/stack-analyzer
 	build/toolchain/bin/clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -g -ffreestanding -fno-builtin -fstack-size-section -c tests/stack-analyzer/stack_test.c -o build/stack-analyzer/tc_stack.o
 	build/toolchain/bin/clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -g -ffreestanding -fno-builtin -c tests/stack-analyzer/no_stack_size.c -o build/stack-analyzer/tc_nosize.o
-	build/llvm-rustc/bin/llvm-mc -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj bsp/tricore-tc4xx/start_ram.s -o build/stack-analyzer/tc_start.o
-	build/llvm-rustc/bin/lld -flavor gnu -T bsp/tricore-tc4xx/ram-hil.x build/stack-analyzer/tc_start.o build/stack-analyzer/tc_stack.o build/stack-analyzer/tc_nosize.o -o build/stack-analyzer/tc_stack.elf
+	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj bsp/tricore-tc4xx/start_ram.s -o build/stack-analyzer/tc_start.o
+	$(LLD) -flavor gnu -T bsp/tricore-tc4xx/ram-hil.x build/stack-analyzer/tc_start.o build/stack-analyzer/tc_stack.o build/stack-analyzer/tc_nosize.o -o build/stack-analyzer/tc_stack.elf
 	target/release/rustauto-stack-analyzer build/stack-analyzer/tc_stack.elf --config tests/stack-analyzer/config_tc.json --json --dot build/stack-analyzer/tc_stack.dot > build/stack-analyzer/tc_report.json
 	python3 -c 'import json; d=json.load(open("build/stack-analyzer/tc_report.json")); assert d["functions"]["disasm_leaf"]["stack_size_source"]=="disasm", d["functions"]["disasm_leaf"]; assert d["functions"]["disasm_leaf"]["frame_bytes"]>0; assert len(d["isr_preemption_levels"])==2; assert d["system_worst_stack_bytes"] > d["entries"][0]["worst_stack_bytes"]; assert d["system_worst_csa_frames"] > d["entries"][0]["worst_csa_frames"]; print("TC report OK:", d["system_worst_stack_bytes"], "B,", d["system_worst_csa_frames"], "CSA")'
 	@! target/release/rustauto-stack-analyzer build/stack-analyzer/tc_stack.elf --config tests/stack-analyzer/config_tc.json --max-stack 16 >/dev/null 2>&1
 	@! target/release/rustauto-stack-analyzer build/stack-analyzer/tc_stack.elf --entry rust_main --isr isr_low:2 --isr isr_fast:8 --strict >/dev/null 2>&1
 	build/toolchain/bin/clang --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -O2 -g -ffreestanding -fno-builtin -fstack-size-section -c tests/stack-analyzer/stack_test.c -o build/stack-analyzer/rh_stack.o
 	build/toolchain/bin/clang --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -O2 -g -ffreestanding -fno-builtin -c tests/stack-analyzer/no_stack_size.c -o build/stack-analyzer/rh_nosize.o
-	build/llvm-rustc/bin/llvm-mc -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj bsp/rh850-u2x/start.s -o build/stack-analyzer/rh_start.o
-	build/llvm-rustc/bin/lld -flavor gnu -T runtime/c/ld/rh850_default.ld build/stack-analyzer/rh_start.o build/stack-analyzer/rh_stack.o build/stack-analyzer/rh_nosize.o -o build/stack-analyzer/rh_stack.elf
+	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj bsp/rh850-u2x/start.s -o build/stack-analyzer/rh_start.o
+	$(LLD) -flavor gnu -T runtime/c/ld/rh850_default.ld build/stack-analyzer/rh_start.o build/stack-analyzer/rh_stack.o build/stack-analyzer/rh_nosize.o -o build/stack-analyzer/rh_stack.elf
 	target/release/rustauto-stack-analyzer build/stack-analyzer/rh_stack.elf --config tests/stack-analyzer/config_rh.json --json --dot build/stack-analyzer/rh_stack.dot > build/stack-analyzer/rh_report.json
 	python3 -c 'import json; d=json.load(open("build/stack-analyzer/rh_report.json")); assert d["functions"]["disasm_leaf"]["stack_size_source"]=="disasm", d["functions"]["disasm_leaf"]; assert d["functions"]["disasm_leaf"]["frame_bytes"]>0; assert len(d["isr_preemption_levels"])==2; assert d["system_worst_stack_bytes"] > d["entries"][0]["worst_stack_bytes"]; print("RH report OK:", d["system_worst_stack_bytes"], "B")'
 	@! target/release/rustauto-stack-analyzer build/stack-analyzer/rh_stack.elf --config tests/stack-analyzer/config_rh.json --max-stack 16 >/dev/null 2>&1
 	@echo "Static stack-usage & call-graph analyzer tests passed (TriCore + RH850)."
 
-hil-tc4d9-dwarf: build-tc4d9-hil
+hil-tc4d9-dwarf: check-hil-env build-tc4d9-hil
 	$(HIL_PYTHON) scripts/hil-tc4d9-dwarf.py --elf build/rustc/tricore_tc4d9_hil.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
 test-cargo-example: test-link install-toolchain
@@ -911,7 +1027,7 @@ build-u2b24e-hil-hv: build-sysroot build-rh850-hal
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -O -L build/sysroot/rh850-g4mh-unknown-none-eabi --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_rh850=build/sysroot/rh850-g4mh-unknown-none-eabi/librustauto_rh850.rlib -C link-arg=-Tbsp/rh850-u2x/ram-hil-u2b.x -C link-arg=build/bsp/rh850_start_ram.o tests/rustc/rh850_u2b24e_hil_hv.rs -o build/rustc/rh850_u2b24e_hil_hv.elf
 	readelf -h build/rustc/rh850_u2b24e_hil_hv.elf | grep -q "0x301501"
 	$(LLVM_DWARFDUMP) --verify build/rustc/rh850_u2b24e_hil_hv.elf
-	build/llvm-rustc/bin/llvm-objdump -d --mcpu=rh850g4mh build/rustc/rh850_u2b24e_hil_hv.elf > build/rustc/rh850_u2b24e_hil_hv.dis
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/rustc/rh850_u2b24e_hil_hv.elf > build/rustc/rh850_u2b24e_hil_hv.dis
 	@set -e; for insn in "hvtrap[[:space:]]+7" "hvtrap[[:space:]]+21" "eiret"; do \
 		grep -qE "$$insn" build/rustc/rh850_u2b24e_hil_hv.dis || (echo "MISSING rh850 hv insn: $$insn" && exit 1); \
 	done
@@ -926,7 +1042,7 @@ build-u2b24e-hil-c: install-toolchain
 	readelf -S build/clang-hil/u2b24e_hil_c.elf | grep -q "\.gcc_except_table"
 	python3 -c 'import struct; b=open("build/clang-hil/u2b24e_hil_c.elf","rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0xFE000000 and a+s<=0xFE040000) or (a>=0xFDE00000 and a+s<=0xFDE10000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"'
 	$(LLVM_DWARFDUMP) --verify build/clang-hil/u2b24e_hil_c.elf
-	build/llvm-rustc/bin/llvm-objdump -d --mcpu=rh850g4mh build/clang-hil/u2b24e_hil_c.elf > build/clang-hil/u2b24e_hil_c.dis
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/clang-hil/u2b24e_hil_c.elf > build/clang-hil/u2b24e_hil_c.dis
 	@set -e; for pat in "addf\.d " "ldl\.w " ", (gp|r4), " "__cxa_throw"; do \
 		grep -qE "$$pat" build/clang-hil/u2b24e_hil_c.dis || (echo "MISSING u2b24e_hil_c insn: $$pat" && exit 1); \
 	done
@@ -948,9 +1064,9 @@ build-u2b24e-hil-std: install-toolchain
 	readelf -h build/rustc-std/rh850_u2b24e_hil_std.elf | grep -q "0x301501"
 	readelf -S build/rustc-std/rh850_u2b24e_hil_std.elf | grep -q "\.eh_frame"
 	readelf -S build/rustc-std/rh850_u2b24e_hil_std.elf | grep -q "\.gcc_except_table"
-	build/llvm-rustc/bin/llvm-nm build/rustc-std/rh850_u2b24e_hil_std.elf | grep -q "rust_eh_personality"
-	build/llvm-rustc/bin/llvm-nm build/rustc-std/rh850_u2b24e_hil_std.elf | grep -q "_Unwind_RaiseException"
-	build/llvm-rustc/bin/llvm-nm build/rustc-std/rh850_u2b24e_hil_std.elf | grep -q "_Unwind_Resume"
+	$(LLVM_NM) build/rustc-std/rh850_u2b24e_hil_std.elf | grep -q "rust_eh_personality"
+	$(LLVM_NM) build/rustc-std/rh850_u2b24e_hil_std.elf | grep -q "_Unwind_RaiseException"
+	$(LLVM_NM) build/rustc-std/rh850_u2b24e_hil_std.elf | grep -q "_Unwind_Resume"
 	$(LLVM_DWARFDUMP) --verify build/rustc-std/rh850_u2b24e_hil_std.elf
 	python3 scripts/hil-u2b24e.py --elf build/rustc-std/rh850_u2b24e_hil_std.elf --mode std --backend dry-run
 	@echo "RAM-only RH850/U2B24E Rust std + panic=unwind HIL ELF verified."
@@ -1041,13 +1157,13 @@ test-standalone-c: install-toolchain
 	readelf -S build/clang-standalone/cpp_exc_tc37.elf | grep -q "\.gcc_except_table"
 	readelf -S build/clang-standalone/cpp_exc_rh850.elf | grep -q "\.eh_frame"
 	readelf -S build/clang-standalone/cpp_exc_rh850.elf | grep -q "\.gcc_except_table"
-	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/toolchain/lib/clang-runtimes/tricore/tc18/lib/libm.a | grep -qE "add\.df|mul\.df|sub\.df"
-	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/toolchain/lib/clang-runtimes/tricore/tc162/lib/libc.a | grep -q "swap\.w"
-	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/toolchain/lib/clang-runtimes/tricore/tc162/lib/libc++.a | grep -q "swap\.w"
-	build/llvm-rustc/bin/llvm-objdump -d --mcpu=rh850g3m build/toolchain/lib/clang-runtimes/rh850/g3m/lib/libc.a | grep -q "ldl\.w"
-	build/llvm-rustc/bin/llvm-objdump -d --mcpu=rh850g4mh build/toolchain/lib/clang-runtimes/rh850/g4mh/lib/libc++.a | grep -q "ldl\.w"
-	! build/llvm-rustc/bin/llvm-nm -u build/toolchain/lib/clang-runtimes/tricore/tc162/lib/libc.a | grep -q "__atomic_"
-	! build/llvm-rustc/bin/llvm-nm -u build/toolchain/lib/clang-runtimes/rh850/g3m/lib/libc.a | grep -q "__atomic_"
+	$(LLVM_OBJDUMP) -d --mcpu=tc49x build/toolchain/lib/clang-runtimes/tricore/tc18/lib/libm.a | grep -qE "add\.df|mul\.df|sub\.df"
+	$(LLVM_OBJDUMP) -d --mcpu=tc37x build/toolchain/lib/clang-runtimes/tricore/tc162/lib/libc.a | grep -q "swap\.w"
+	$(LLVM_OBJDUMP) -d --mcpu=tc37x build/toolchain/lib/clang-runtimes/tricore/tc162/lib/libc++.a | grep -q "swap\.w"
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g3m build/toolchain/lib/clang-runtimes/rh850/g3m/lib/libc.a | grep -q "ldl\.w"
+	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/toolchain/lib/clang-runtimes/rh850/g4mh/lib/libc++.a | grep -q "ldl\.w"
+	! $(LLVM_NM) -u build/toolchain/lib/clang-runtimes/tricore/tc162/lib/libc.a | grep -q "__atomic_"
+	! $(LLVM_NM) -u build/toolchain/lib/clang-runtimes/rh850/g3m/lib/libc.a | grep -q "__atomic_"
 	$(LLVM_DWARFDUMP) --verify build/clang-standalone/c_tc37.elf
 	$(LLVM_DWARFDUMP) --verify build/clang-standalone/c_tc49.elf
 	$(LLVM_DWARFDUMP) --verify build/clang-standalone/c_rh850g3m.elf
@@ -1180,5 +1296,20 @@ test-installed-c-ffi: install-toolchain
 	python3 -c 'import sys; sys.path.insert(0,"scripts"); import importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); pc=m.find_symbol("build/clang-installed/ffi_tc37.elf","_halt"); got=m.run_qemu_tricore("build/clang-installed/ffi_tc37.elf",pc); assert got==335, f"Installed FFI mismatch: got {got}, expected 335"; print(f"Installed toolchain C<->Rust FFI QEMU tc37x PASS: d2={got}")'
 	@echo "Installed toolchain C/C++17 & FFI tests passed."
 
+clean-tests:
+	rm -rf build/tblgen build/codegen build/rustc build/rustc-std build/bsp \
+		build/clang build/clang-hil build/clang-installed build/clang-lto build/clang-standalone \
+		build/cargo-example build/cargo-std-example build/cargo-c-ffi build/cmake-demo \
+		build/stack-analyzer build/validation build/vendor-abi
+
 clean:
+	rm -rf target
+	if [ -d build ]; then \
+		find build -mindepth 1 -maxdepth 1 \
+			! -name 'llvm-rustc' ! -name 'llvm' ! -name 'venv-hil' \
+			-exec rm -rf {} +; \
+	fi
+	@echo "Cleaned target/ and disposable build/ outputs (preserved build/llvm-rustc, build/llvm, build/venv-hil; use 'make distclean' to wipe everything)."
+
+distclean:
 	rm -rf build target
