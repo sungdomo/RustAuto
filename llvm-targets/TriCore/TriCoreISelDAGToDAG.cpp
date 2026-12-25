@@ -162,6 +162,25 @@ public:
                          CurDAG->getTargetConstant(Lo, dl, MVT::i32)));
       return;
     }
+    case ISD::SDIVREM:
+    case ISD::UDIVREM: {
+      unsigned Opc = (N->getOpcode() == ISD::SDIVREM) ? TriCore::DIV32_rr
+                                                      : TriCore::DIVU32_rr;
+      SDNode *Div = CurDAG->getMachineNode(Opc, dl, MVT::Untyped,
+                                           N->getOperand(0), N->getOperand(1));
+      SDNode *Quot = CurDAG->getMachineNode(
+          TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
+          {SDValue(Div, 0),
+           CurDAG->getTargetConstant(TriCore::subreg_even, dl, MVT::i32)});
+      SDNode *Rem = CurDAG->getMachineNode(
+          TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
+          {SDValue(Div, 0),
+           CurDAG->getTargetConstant(TriCore::subreg_odd, dl, MVT::i32)});
+      ReplaceUses(SDValue(N, 0), SDValue(Quot, 0));
+      ReplaceUses(SDValue(N, 1), SDValue(Rem, 0));
+      CurDAG->RemoveDeadNode(N);
+      return;
+    }
     case ISD::SMUL_LOHI:
     case ISD::UMUL_LOHI: {
       unsigned Opc = (N->getOpcode() == ISD::SMUL_LOHI) ? TriCore::MUL64_rr

@@ -204,12 +204,12 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i8, Legal);
   setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i16, Legal);
 
-  setOperationAction(ISD::SDIV, MVT::i32, Legal);
-  setOperationAction(ISD::UDIV, MVT::i32, Legal);
-  setOperationAction(ISD::SREM, MVT::i32, Legal);
-  setOperationAction(ISD::UREM, MVT::i32, Legal);
-  setOperationAction(ISD::SDIVREM, MVT::i32, Expand);
-  setOperationAction(ISD::UDIVREM, MVT::i32, Expand);
+  setOperationAction(ISD::SDIV, MVT::i32, Expand);
+  setOperationAction(ISD::UDIV, MVT::i32, Expand);
+  setOperationAction(ISD::SREM, MVT::i32, Expand);
+  setOperationAction(ISD::UREM, MVT::i32, Expand);
+  setOperationAction(ISD::SDIVREM, MVT::i32, Legal);
+  setOperationAction(ISD::UDIVREM, MVT::i32, Legal);
 
   for (unsigned Opc :
        {ISD::MULHS, ISD::MULHU, ISD::SMUL_LOHI, ISD::UMUL_LOHI, ISD::ADDC,
