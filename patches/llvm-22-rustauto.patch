@@ -93,10 +93,10 @@ index 263253918..bc580d59b 100644
      case llvm::Triple::Linux:
 diff --git a/clang/lib/Basic/Targets/RH850.cpp b/clang/lib/Basic/Targets/RH850.cpp
 new file mode 100644
-index 000000000..c4ce1f0ec
+index 000000000..7c8a436a3
 --- /dev/null
 +++ b/clang/lib/Basic/Targets/RH850.cpp
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,149 @@
 +//===--- RH850.cpp - Implement RH850 target feature support ---------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -150,6 +150,20 @@ index 000000000..c4ce1f0ec
 +    return false;
 +  CPU = Name;
 +  return true;
++}
++
++bool RH850TargetInfo::setABI(const std::string &Name) {
++  if (Name.empty() || Name == "eabi") {
++    ABI = "eabi";
++    resetDataLayout();
++    return true;
++  }
++  if (Name == "ccrh") {
++    ABI = "ccrh";
++    resetDataLayout();
++    return true;
++  }
++  return false;
 +}
 +
 +bool RH850TargetInfo::initFeatureMap(
@@ -229,13 +243,15 @@ index 000000000..c4ce1f0ec
 +    Builder.defineMacro("__RH850_SIMD__");
 +  if (HasHV)
 +    Builder.defineMacro("__RH850_HV__");
++  if (ABI == "ccrh")
++    Builder.defineMacro("__RH850_ABI_CCRH__");
 +}
 diff --git a/clang/lib/Basic/Targets/RH850.h b/clang/lib/Basic/Targets/RH850.h
 new file mode 100644
-index 000000000..3a0cb776a
+index 000000000..dad01b436
 --- /dev/null
 +++ b/clang/lib/Basic/Targets/RH850.h
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,98 @@
 +//===--- RH850.h - Declare RH850 target feature support ---------*- C++ -*-===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -258,6 +274,7 @@ index 000000000..3a0cb776a
 +class LLVM_LIBRARY_VISIBILITY RH850TargetInfo : public TargetInfo {
 +  static const char *const GCCRegNames[];
 +  std::string CPU = "rh850g4mh";
++  std::string ABI = "eabi";
 +  bool HasG3M = false;
 +  bool HasG3KH = false;
 +  bool HasG4MH = true;
@@ -284,6 +301,8 @@ index 000000000..3a0cb776a
 +    PtrDiffType = SignedInt;
 +    SigAtomicType = SignedInt;
 +    MaxAtomicPromoteWidth = MaxAtomicInlineWidth = 32;
++    if (Triple.getEnvironmentName().equals_insensitive("ccrh"))
++      ABI = "ccrh";
 +    resetDataLayout();
 +  }
 +
@@ -296,6 +315,8 @@ index 000000000..3a0cb776a
 +
 +  bool isValidCPUName(StringRef Name) const override;
 +  bool setCPU(const std::string &Name) override;
++  StringRef getABI() const override { return ABI; }
++  bool setABI(const std::string &Name) override;
 +  bool initFeatureMap(llvm::StringMap<bool> &Features,
 +                      DiagnosticsEngine &Diags, StringRef CPU,
 +                      const std::vector<std::string> &FeaturesVec) const override;
@@ -598,10 +619,10 @@ index db06584d7..781db428e 100644
  
 diff --git a/clang/lib/CodeGen/Targets/RH850.cpp b/clang/lib/CodeGen/Targets/RH850.cpp
 new file mode 100644
-index 000000000..4e2a49410
+index 000000000..b71f5539a
 --- /dev/null
 +++ b/clang/lib/CodeGen/Targets/RH850.cpp
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,110 @@
 +//===- RH850.cpp ---------------------------------------------------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -619,6 +640,8 @@ index 000000000..4e2a49410
 +namespace {
 +
 +class RH850ABIInfo : public DefaultABIInfo {
++  bool IsCCRH;
++
 +  ABIArgInfo coerceSmallAggregate(QualType Ty) const {
 +    uint64_t SizeBits = getContext().getTypeSize(Ty);
 +    llvm::Type *I32Ty = llvm::Type::getInt32Ty(getVMContext());
@@ -630,13 +653,17 @@ index 000000000..4e2a49410
 +  }
 +
 +public:
-+  RH850ABIInfo(CodeGenTypes &CGT) : DefaultABIInfo(CGT) {}
++  RH850ABIInfo(CodeGenTypes &CGT, bool IsCCRH)
++      : DefaultABIInfo(CGT), IsCCRH(IsCCRH) {}
 +
 +  ABIArgInfo classifyReturnType(QualType RetTy) const {
 +    if (RetTy->isVoidType())
 +      return ABIArgInfo::getIgnore();
 +    if (isAggregateTypeForABI(RetTy)) {
-+      if (getContext().getTypeSize(RetTy) > 64)
++      uint64_t SizeBits = getContext().getTypeSize(RetTy);
++      if (SizeBits == 0)
++        return ABIArgInfo::getIgnore();
++      if (IsCCRH || SizeBits > 64)
 +        return getNaturalAlignIndirect(RetTy, getDataLayout().getAllocaAddrSpace(),
 +                                       /*ByVal=*/false);
 +      return coerceSmallAggregate(RetTy);
@@ -677,8 +704,8 @@ index 000000000..4e2a49410
 +
 +class RH850TargetCodeGenInfo : public TargetCodeGenInfo {
 +public:
-+  RH850TargetCodeGenInfo(CodeGenTypes &CGT)
-+      : TargetCodeGenInfo(std::make_unique<RH850ABIInfo>(CGT)) {}
++  RH850TargetCodeGenInfo(CodeGenTypes &CGT, bool IsCCRH)
++      : TargetCodeGenInfo(std::make_unique<RH850ABIInfo>(CGT, IsCCRH)) {}
 +
 +  void setTargetAttributes(const Decl *D, llvm::GlobalValue *GV,
 +                           CodeGen::CodeGenModule &CGM) const override {
@@ -703,7 +730,8 @@ index 000000000..4e2a49410
 +
 +std::unique_ptr<TargetCodeGenInfo>
 +CodeGen::createRH850TargetCodeGenInfo(CodeGenModule &CGM) {
-+  return std::make_unique<RH850TargetCodeGenInfo>(CGM.getTypes());
++  bool IsCCRH = (CGM.getTarget().getABI() == "ccrh");
++  return std::make_unique<RH850TargetCodeGenInfo>(CGM.getTypes(), IsCCRH);
 +}
 diff --git a/clang/lib/CodeGen/Targets/TriCore.cpp b/clang/lib/CodeGen/Targets/TriCore.cpp
 new file mode 100644
@@ -929,7 +957,7 @@ index d3d415b33..a3e1130a6 100644
    getDefaultUnwindTableLevel(const llvm::opt::ArgList &Args) const override {
      return UnwindTableLevel::None;
 diff --git a/clang/lib/Driver/ToolChains/Clang.cpp b/clang/lib/Driver/ToolChains/Clang.cpp
-index 3fd5eef60..22b16796b 100644
+index 3fd5eef60..302dfff58 100644
 --- a/clang/lib/Driver/ToolChains/Clang.cpp
 +++ b/clang/lib/Driver/ToolChains/Clang.cpp
 @@ -1214,6 +1214,8 @@ static bool isSignedCharDefault(const llvm::Triple &Triple) {
@@ -941,6 +969,27 @@ index 3fd5eef60..22b16796b 100644
    case llvm::Triple::ppcle:
    case llvm::Triple::ppc64le:
    case llvm::Triple::riscv32:
+@@ -1562,6 +1564,20 @@ void Clang::RenderTargetOptions(const llvm::Triple &EffectiveTriple,
+     AddPPCTargetArgs(Args, CmdArgs);
+     break;
+ 
++  case llvm::Triple::rh850: {
++    StringRef ABIName;
++    if (const Arg *A = Args.getLastArg(options::OPT_mabi_EQ)) {
++      ABIName = A->getValue();
++    } else if (EffectiveTriple.getEnvironmentName().equals_insensitive("ccrh")) {
++      ABIName = "ccrh";
++    } else {
++      ABIName = "eabi";
++    }
++    CmdArgs.push_back("-target-abi");
++    CmdArgs.push_back(Args.MakeArgString(ABIName));
++    break;
++  }
++
+   case llvm::Triple::riscv32:
+   case llvm::Triple::riscv64:
+     AddRISCVTargetArgs(Args, CmdArgs);
 diff --git a/clang/lib/Driver/ToolChains/CommonArgs.cpp b/clang/lib/Driver/ToolChains/CommonArgs.cpp
 index 10a1a412e..8434ea902 100644
 --- a/clang/lib/Driver/ToolChains/CommonArgs.cpp
@@ -1041,10 +1090,10 @@ index 3f0ea5c8f..8988d1694 100644
      break;
 diff --git a/lld/ELF/Arch/RH850.cpp b/lld/ELF/Arch/RH850.cpp
 new file mode 100644
-index 000000000..c6e028298
+index 000000000..83c0d2ed7
 --- /dev/null
 +++ b/lld/ELF/Arch/RH850.cpp
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,191 @@
 +//===- RH850.cpp ----------------------------------------------------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -1099,7 +1148,7 @@ index 000000000..c6e028298
 +}
 +
 +bool RH850::inBranchRange(RelType type, uint64_t src, uint64_t dst) const {
-+  if (type != R_V850_22_PCREL)
++  if (type != R_V850_22_PCREL && type != R_V850_PCR22)
 +    return true;
 +  int64_t off = static_cast<int64_t>(dst) - static_cast<int64_t>(src);
 +  return off >= -0x200000 && off <= 0x1FFFFE;
@@ -1108,7 +1157,7 @@ index 000000000..c6e028298
 +bool RH850::needsThunk(RelExpr expr, RelType type, const InputFile *file,
 +                       uint64_t branchAddr, const Symbol &s,
 +                       int64_t a) const {
-+  if (type != R_V850_22_PCREL)
++  if (type != R_V850_22_PCREL && type != R_V850_PCR22)
 +    return false;
 +  return !inBranchRange(type, branchAddr, s.getVA(ctx, a));
 +}
@@ -1117,18 +1166,29 @@ index 000000000..c6e028298
 +                          const uint8_t *loc) const {
 +  switch (type) {
 +  case R_V850_NONE:
++  case R_V810_NONE:
 +    return R_NONE;
 +  case R_V850_9_PCREL:
++  case R_V850_PC9:
 +  case R_V850_17_PCREL:
++  case R_V850_PC17:
 +  case R_V850_22_PCREL:
++  case R_V850_PCR22:
 +  case R_V850_32_PCREL:
++  case R_V850_PC32:
 +    return R_PC;
 +  case R_V850_32:
++  case R_V810_WORD:
 +  case R_V850_16:
++  case R_V810_HWORD:
 +  case R_V850_8:
++  case R_V810_BYTE:
 +  case R_V850_HI16:
++  case R_V810_WHI:
 +  case R_V850_HI16_S:
++  case R_V810_WHI1:
 +  case R_V850_LO16:
++  case R_V810_WLO:
 +  case R_V850_SDA_16_16_OFFSET:
 +    return R_ABS;
 +  default:
@@ -1151,27 +1211,35 @@ index 000000000..c6e028298
 +void RH850::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
 +  switch (rel.type) {
 +  case R_V850_NONE:
++  case R_V810_NONE:
 +    break;
 +  case R_V850_8:
++  case R_V810_BYTE:
 +    checkIntUInt(ctx, loc, val, 8, rel);
 +    *loc = static_cast<uint8_t>(val);
 +    break;
 +  case R_V850_16:
++  case R_V810_HWORD:
 +    checkIntUInt(ctx, loc, val, 16, rel);
 +    write16le(loc, val);
 +    break;
 +  case R_V850_32:
++  case R_V810_WORD:
 +  case R_V850_32_PCREL:
++  case R_V850_PC32:
 +    checkIntUInt(ctx, loc, val, 32, rel);
 +    write32le(loc, val);
 +    break;
 +  case R_V850_HI16:
++  case R_V810_WHI:
 +    write16le(loc, static_cast<uint16_t>((val >> 16) & 0xFFFF));
 +    break;
 +  case R_V850_HI16_S:
++  case R_V810_WHI1:
 +    write16le(loc, static_cast<uint16_t>(((val + 0x8000) >> 16) & 0xFFFF));
 +    break;
 +  case R_V850_LO16:
++  case R_V810_WLO:
 +    write16le(loc, static_cast<uint16_t>(val & 0xFFFF));
 +    break;
 +  case R_V850_SDA_16_16_OFFSET: {
@@ -1182,7 +1250,8 @@ index 000000000..c6e028298
 +    write16le(loc, static_cast<uint16_t>(off));
 +    break;
 +  }
-+  case R_V850_9_PCREL: {
++  case R_V850_9_PCREL:
++  case R_V850_PC9: {
 +    checkAlignment(ctx, loc, val, 2, rel);
 +    checkInt(ctx, loc, val, 9, rel);
 +    uint32_t u = static_cast<uint32_t>(val);
@@ -1190,7 +1259,8 @@ index 000000000..c6e028298
 +    loc[1] = (loc[1] & 0x07) | static_cast<uint8_t>((u >> 1) & 0xF8);
 +    break;
 +  }
-+  case R_V850_17_PCREL: {
++  case R_V850_17_PCREL:
++  case R_V850_PC17: {
 +    checkAlignment(ctx, loc, val, 2, rel);
 +    checkInt(ctx, loc, val, 17, rel);
 +    uint32_t u = static_cast<uint32_t>(val);
@@ -1199,7 +1269,8 @@ index 000000000..c6e028298
 +    loc[3] = static_cast<uint8_t>((u >> 8) & 0xFF);
 +    break;
 +  }
-+  case R_V850_22_PCREL: {
++  case R_V850_22_PCREL:
++  case R_V850_PCR22: {
 +    checkAlignment(ctx, loc, val, 2, rel);
 +    checkInt(ctx, loc, val, 22, rel);
 +    uint32_t u = static_cast<uint32_t>(val);
@@ -1732,10 +1803,10 @@ index bfcf5dab4..40dc61e8f 100644
  #include "ELFRelocs/VE.def"
 diff --git a/llvm/include/llvm/BinaryFormat/ELFRelocs/RH850.def b/llvm/include/llvm/BinaryFormat/ELFRelocs/RH850.def
 new file mode 100644
-index 000000000..1df9c3879
+index 000000000..98633cab8
 --- /dev/null
 +++ b/llvm/include/llvm/BinaryFormat/ELFRelocs/RH850.def
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,29 @@
 +#ifndef ELF_RELOC
 +#error "ELF_RELOC must be defined"
 +#endif
@@ -1752,6 +1823,19 @@ index 000000000..1df9c3879
 +ELF_RELOC(R_V850_17_PCREL,   31)
 +ELF_RELOC(R_V850_32_PCREL,   33)
 +ELF_RELOC(R_V850_SDA_16_16_OFFSET, 14)
++
++// Renesas CC-RH (EM_V800 / RH850 ABI) relocation numbers
++ELF_RELOC(R_V810_NONE,       48)
++ELF_RELOC(R_V810_BYTE,       49)
++ELF_RELOC(R_V810_HWORD,      50)
++ELF_RELOC(R_V810_WORD,       51)
++ELF_RELOC(R_V810_WLO,        52)
++ELF_RELOC(R_V810_WHI,        53)
++ELF_RELOC(R_V810_WHI1,       54)
++ELF_RELOC(R_V850_PCR22,      70)
++ELF_RELOC(R_V850_PC32,       88)
++ELF_RELOC(R_V850_PC17,       96)
++ELF_RELOC(R_V850_PC9,        100)
 diff --git a/llvm/include/llvm/BinaryFormat/ELFRelocs/TriCore.def b/llvm/include/llvm/BinaryFormat/ELFRelocs/TriCore.def
 new file mode 100644
 index 000000000..c18e158a4
@@ -1857,14 +1941,16 @@ index 35b5e0faf..c3ad93bad 100644
      switch (Type) {
  #include "llvm/BinaryFormat/ELFRelocs/VE.def"
 diff --git a/llvm/lib/TargetParser/TargetDataLayout.cpp b/llvm/lib/TargetParser/TargetDataLayout.cpp
-index b8c3b4325..9e1684b4a 100644
+index b8c3b4325..7984c8795 100644
 --- a/llvm/lib/TargetParser/TargetDataLayout.cpp
 +++ b/llvm/lib/TargetParser/TargetDataLayout.cpp
-@@ -581,6 +581,10 @@ std::string Triple::computeDataLayout(StringRef ABIName) const {
+@@ -581,6 +581,12 @@ std::string Triple::computeDataLayout(StringRef ABIName) const {
      return computeMipsDataLayout(*this, ABIName);
    case Triple::msp430:
      return "e-m:e-p:16:16-i32:16-i64:16-f32:16-f64:16-a:8-n8:16-S16";
 +  case Triple::rh850:
++    if (ABIName == "ccrh" || getEnvironmentName().equals_insensitive("ccrh"))
++      return "e-m:o-p:32:32-i64:32-n32-S32";
 +    return "e-m:e-p:32:32-i64:32-n32-S32";
 +  case Triple::tricore:
 +    return "e-m:e-p:32:32-i64:32-n32-S64";

@@ -7,6 +7,7 @@
 #include "RH850RegisterInfo.h"
 #include "MCTargetDesc/RH850MCTargetDesc.h"
 #include "RH850InstrInfo.h"
+#include "RH850MachineFunctionInfo.h"
 #include "RH850Subtarget.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
@@ -71,9 +72,14 @@ bool RH850RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   int FrameIndex = MI.getOperand(FIOperandNum).getIndex();
   int64_t EffectiveSPAdj =
       MF.getSubtarget().getFrameLowering()->hasFP(MF) ? 0 : SPAdj;
+  int64_t VarArgsSaveSize =
+      MFI.isFixedObjectIndex(FrameIndex)
+          ? static_cast<int64_t>(
+                MF.getInfo<RH850MachineFunctionInfo>()->getVarArgsSaveSize())
+          : 0;
   int64_t Offset = MFI.getObjectOffset(FrameIndex) +
-                   static_cast<int64_t>(MFI.getStackSize()) + EffectiveSPAdj +
-                   MI.getOperand(FIOperandNum + 1).getImm();
+                   static_cast<int64_t>(MFI.getStackSize()) + VarArgsSaveSize +
+                   EffectiveSPAdj + MI.getOperand(FIOperandNum + 1).getImm();
 
   unsigned Opc = MI.getOpcode();
   bool FitsDisp = false;

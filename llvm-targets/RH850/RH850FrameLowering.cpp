@@ -6,6 +6,7 @@
 
 #include "RH850FrameLowering.h"
 #include "MCTargetDesc/RH850MCTargetDesc.h"
+#include "RH850MachineFunctionInfo.h"
 #include "RH850Subtarget.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
@@ -169,6 +170,8 @@ void RH850FrameLowering::emitPrologue(MachineFunction &MF,
                                       MachineBasicBlock &MBB) const {
   MachineFrameInfo &MFI = MF.getFrameInfo();
   uint64_t StackSize = MFI.getStackSize();
+  uint64_t VarArgsSaveSize =
+      MF.getInfo<RH850MachineFunctionInfo>()->getVarArgsSaveSize();
   const RH850InstrInfo *TII = ST.getInstrInfo();
 
   MachineBasicBlock::iterator PrepareIt = MBB.end();
@@ -182,7 +185,7 @@ void RH850FrameLowering::emitPrologue(MachineFunction &MF,
   }
 
   const bool UseFP = hasFP(MF);
-  if (StackSize == 0 && !UseFP)
+  if (StackSize == 0 && VarArgsSaveSize == 0 && !UseFP)
     return;
 
   const bool NeedsCFI = MF.needsFrameMoves();
@@ -195,12 +198,20 @@ void RH850FrameLowering::emitPrologue(MachineFunction &MF,
   };
 
   if (PrepareIt != MBB.end()) {
+    DebugLoc DL = PrepareIt->getDebugLoc();
+    if (VarArgsSaveSize > 0) {
+      emitRH850StackAdjustment(MBB, PrepareIt, DL, TII,
+                               -static_cast<int64_t>(VarArgsSaveSize));
+      if (NeedsCFI)
+        emitCFI(PrepareIt, DL,
+                MCCFIInstruction::cfiDefCfaOffset(
+                    nullptr, static_cast<int>(VarArgsSaveSize)));
+    }
     // PEI includes CSR spill slots in StackSize; PREPARE already pushes them.
     uint32_t Mask = static_cast<uint32_t>(PrepareIt->getOperand(0).getImm());
     uint64_t CSRBytes = computeRH850List12Bytes(Mask);
     uint64_t LocalBytes = (StackSize > CSRBytes) ? (StackSize - CSRBytes) : 0;
     uint64_t PrepareLocalBytes = 0;
-    DebugLoc DL = PrepareIt->getDebugLoc();
     MachineBasicBlock::iterator InsertPos = std::next(PrepareIt);
     if (LocalBytes == 0) {
       PrepareIt->getOperand(1).setImm(0);
@@ -212,9 +223,11 @@ void RH850FrameLowering::emitPrologue(MachineFunction &MF,
     if (NeedsCFI) {
       emitCFI(InsertPos, DL,
               MCCFIInstruction::cfiDefCfaOffset(
-                  nullptr, static_cast<int>(CSRBytes + PrepareLocalBytes)));
+                  nullptr,
+                  static_cast<int>(VarArgsSaveSize + CSRBytes +
+                                   PrepareLocalBytes)));
       // Per RH850G4MH SW UM, PREPARE saves list12 in ascending order
-      // (r20, r21, ..., r31) starting at old_sp - 4.
+      // (r20, r21, ..., r31) starting at sp_after_varargs - 4.
       static const struct {
         MCPhysReg Reg;
         unsigned Bit;
@@ -224,7 +237,7 @@ void RH850FrameLowering::emitPrologue(MachineFunction &MF,
           {RH850::R26, 9},  {RH850::R27, 8},  {RH850::R28, 3},
           {RH850::R29, 2},  {RH850::R30, 0},  {RH850::R31, 1},
       };
-      int RelOff = 0;
+      int RelOff = -static_cast<int>(VarArgsSaveSize);
       for (const auto &E : List12Asc) {
         if (Mask & (1u << E.Bit)) {
           RelOff -= 4;
@@ -241,7 +254,7 @@ void RH850FrameLowering::emitPrologue(MachineFunction &MF,
       if (NeedsCFI)
         emitCFI(InsertPos, DL,
                 MCCFIInstruction::cfiDefCfaOffset(
-                    nullptr, static_cast<int>(StackSize)));
+                    nullptr, static_cast<int>(VarArgsSaveSize + StackSize)));
     }
     if (UseFP) {
       BuildMI(MBB, InsertPos, DL, TII->get(RH850::MOV16_rr), RH850::R29)
@@ -256,13 +269,14 @@ void RH850FrameLowering::emitPrologue(MachineFunction &MF,
 
   MachineBasicBlock::iterator MBBI = MBB.begin();
   DebugLoc DL = (MBBI != MBB.end()) ? MBBI->getDebugLoc() : DebugLoc();
-  if (StackSize != 0) {
+  uint64_t TotalStack = StackSize + VarArgsSaveSize;
+  if (TotalStack != 0) {
     emitRH850StackAdjustment(MBB, MBBI, DL, TII,
-                             -static_cast<int64_t>(StackSize));
+                             -static_cast<int64_t>(TotalStack));
     if (NeedsCFI)
       emitCFI(MBBI, DL,
               MCCFIInstruction::cfiDefCfaOffset(
-                  nullptr, static_cast<int>(StackSize)));
+                  nullptr, static_cast<int>(TotalStack)));
   }
   if (UseFP) {
     BuildMI(MBB, MBBI, DL, TII->get(RH850::MOV16_rr), RH850::R29)
@@ -278,6 +292,8 @@ void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
                                       MachineBasicBlock &MBB) const {
   MachineFrameInfo &MFI = MF.getFrameInfo();
   uint64_t StackSize = MFI.getStackSize();
+  uint64_t VarArgsSaveSize =
+      MF.getInfo<RH850MachineFunctionInfo>()->getVarArgsSaveSize();
   const RH850InstrInfo *TII = ST.getInstrInfo();
   RH850IntKind IntKind = getRH850InterruptKind(MF);
 
@@ -324,8 +340,12 @@ void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
       }
     }
     DisposeIt->getOperand(0).setImm(Imm5);
-    if (IntKind == RH850IntKind::None && TermIt != MBB.end() &&
-        TermIt->getOpcode() == RH850::RET_LP) {
+    if (VarArgsSaveSize > 0) {
+      emitRH850StackAdjustment(MBB, std::next(DisposeIt), DL, TII,
+                               static_cast<int64_t>(VarArgsSaveSize));
+      emitInterruptReturn();
+    } else if (IntKind == RH850IntKind::None && TermIt != MBB.end() &&
+               TermIt->getOpcode() == RH850::RET_LP) {
       MachineInstrBuilder RetMIB =
           BuildMI(MBB, DisposeIt, DL, TII->get(RH850::DISPOSE32_RET))
               .addImm(Imm5)
@@ -344,9 +364,10 @@ void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
   if (UseFP)
     BuildMI(MBB, TermIt, EpDL, TII->get(RH850::MOV16_rr), RH850::R3)
         .addReg(RH850::R29);
-  if (StackSize != 0)
+  uint64_t TotalStack = StackSize + VarArgsSaveSize;
+  if (TotalStack != 0)
     emitRH850StackAdjustment(MBB, TermIt, EpDL, TII,
-                             static_cast<int64_t>(StackSize));
+                             static_cast<int64_t>(TotalStack));
   emitInterruptReturn();
 }
 

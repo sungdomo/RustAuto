@@ -32,6 +32,8 @@ class RH850Subtarget : public RH850GenSubtargetInfo {
   bool HasSIMD = false;
   bool HasHV = false;
   bool HasFixedDiv = false;
+  bool HasCCRH = false;
+  bool IsCCRH = false;
 
   RH850Subtarget &initializeSubtargetDependencies(StringRef CPU, StringRef FS);
 
@@ -68,6 +70,7 @@ public:
   bool hasSIMD() const { return HasSIMD; }
   bool hasHV() const { return HasHV; }
   bool hasFixedDiv() const { return HasFixedDiv; }
+  bool isCCRHABI() const { return IsCCRH; }
 
   bool enableMachineScheduler() const override { return HasG4MH; }
 };
