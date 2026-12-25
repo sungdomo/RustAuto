@@ -1,6 +1,6 @@
 pub mod json;
 
-use json::{parse_json, JsonValue};
+use json::{JsonValue, parse_json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -115,7 +115,7 @@ pub fn validate_spec_str(raw: &str) -> Result<TargetSpec, String> {
         _ => {
             return Err(format!(
                 "unsupported arch/cpu combination: arch='{arch_str}', cpu='{cpu}'"
-            ))
+            ));
         }
     };
 
@@ -218,5 +218,15 @@ mod tests {
         }"#;
         let err = validate_spec_str(bad).unwrap_err();
         assert!(err.contains("little"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_deeply_nested_spec_without_stack_overflow() {
+        let deep = format!("{}{}", "[".repeat(50_000), "]".repeat(50_000));
+        let err = validate_spec_str(&deep).unwrap_err();
+        assert!(
+            err.contains(&json::MAX_JSON_DEPTH.to_string()),
+            "unexpected error: {err}"
+        );
     }
 }

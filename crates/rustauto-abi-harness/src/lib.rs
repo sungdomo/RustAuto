@@ -293,7 +293,7 @@ pub fn generate_ffi_test_pair(
     );
 
     let r_src = format!(
-        "#[no_mangle]\n\
+        "#[unsafe(no_mangle)]\n\
          pub extern \"C\" fn rust_{case_name}({params_r}) -> {ret_r} {{\n\
              todo!(\"Phase 1 differential ABI body\")\n\
          }}\n",
@@ -367,6 +367,7 @@ mod tests {
         let (c_src, r_src) =
             generate_ffi_test_pair("add_ptr", &[AbiType::Ptr, AbiType::I32], &AbiType::I32);
         assert!(c_src.contains("extern int32_t rust_add_ptr(const void * p0, int32_t p1);"));
+        assert!(r_src.contains("#[unsafe(no_mangle)]"));
         assert!(r_src.contains(
             "pub extern \"C\" fn rust_add_ptr(p0: *const core::ffi::c_void, p1: i32) -> i32"
         ));

@@ -1,3 +1,4 @@
+HOST_CC ?= $(shell command -v clang 2>/dev/null || command -v cc 2>/dev/null || echo cc)
 CARGO ?= $(HOME)/.cargo/bin/cargo
 RUSTC ?= $(HOME)/.cargo/bin/rustc
 RUFF ?= ruff
@@ -16,11 +17,52 @@ SYSROOT_TARGETS := \
 	rh850-g3m-unknown-none-eabi \
 	rh850-g4mh-unknown-none-eabi
 
+TRICORE_TARGETS := \
+	tricore-tc162-unknown-none-eabi \
+	tricore-tc18-unknown-none-eabi
+
+RH850_TARGETS := \
+	rh850-g3m-unknown-none-eabi \
+	rh850-g4mh-unknown-none-eabi
+
 STD_SYSROOT_TARGETS := \
 	tricore-tc162-unknown-rustauto-eabi \
 	tricore-tc18-unknown-rustauto-eabi \
 	rh850-g3m-unknown-rustauto-eabi \
 	rh850-g4mh-unknown-rustauto-eabi
+
+STAMP_DIR := build/stamps
+FORCE ?= 0
+FORCE_PREREQ := $(if $(filter 1 true yes,$(FORCE)),force-rebuild,)
+C_RUNTIME_BUILD_FLAGS := $(if $(filter 1 true yes,$(FORCE)),--force,)
+
+RUST_CORE_SRCS := $(if $(wildcard upstream/rust/library/core/src),$(shell find upstream/rust/library/core/src -type f 2>/dev/null))
+RUST_COMPILER_BUILTINS_SRCS := $(if $(wildcard upstream/rust/library/compiler-builtins/compiler-builtins/src),$(shell find upstream/rust/library/compiler-builtins/compiler-builtins/src -type f 2>/dev/null))
+RUST_ALLOC_SRCS := $(if $(wildcard upstream/rust/library/alloc/src),$(shell find upstream/rust/library/alloc/src -type f 2>/dev/null))
+PROFILER_BUILTINS_SRCS := $(shell find crates/rustauto-profiler-builtins/src -type f 2>/dev/null)
+ATOMIC64_SRCS := $(shell find crates/rustauto-atomic64/src -type f 2>/dev/null)
+RH850_HAL_SRCS := $(shell find crates/rustauto-rh850/src -type f 2>/dev/null)
+TRICORE_HAL_SRCS := $(shell find crates/rustauto-tricore/src -type f 2>/dev/null)
+
+C_RUNTIME_SRCS := $(shell find runtime/c -type f 2>/dev/null)
+COMPILER_RT_SRCS := $(if $(wildcard upstream/llvm-project/compiler-rt/lib/builtins),$(shell find upstream/llvm-project/compiler-rt/lib/builtins -maxdepth 1 -type f 2>/dev/null))
+C_RUNTIME_TOOLS := \
+	build/llvm-rustc/bin/clang \
+	build/llvm-rustc/bin/clang++ \
+	build/llvm-rustc/bin/llvm-mc \
+	build/llvm-rustc/bin/llvm-ar
+
+SYSROOT_CORE_RLIBS := $(foreach t,$(SYSROOT_TARGETS),build/sysroot/$(t)/libcore.rlib)
+SYSROOT_CB_RLIBS := $(foreach t,$(SYSROOT_TARGETS),build/sysroot/$(t)/libcompiler_builtins.rlib)
+SYSROOT_ALLOC_RLIBS := $(foreach t,$(SYSROOT_TARGETS),build/sysroot/$(t)/liballoc.rlib)
+SYSROOT_PROF_RLIBS := $(foreach t,$(SYSROOT_TARGETS),build/sysroot/$(t)/libprofiler_builtins.rlib)
+SYSROOT_RLIBS := $(SYSROOT_CORE_RLIBS) $(SYSROOT_CB_RLIBS) $(SYSROOT_ALLOC_RLIBS) $(SYSROOT_PROF_RLIBS)
+
+ATOMIC64_RLIBS := $(foreach t,$(SYSROOT_TARGETS),build/sysroot/$(t)/librustauto_atomic64.rlib)
+RH850_HAL_RLIBS := $(foreach t,$(RH850_TARGETS),build/sysroot/$(t)/librustauto_rh850.rlib)
+TRICORE_HAL_RLIBS := $(foreach t,$(TRICORE_TARGETS),build/sysroot/$(t)/librustauto_tricore.rlib)
+ALL_SYSROOT_RLIBS := $(SYSROOT_RLIBS) $(ATOMIC64_RLIBS) $(RH850_HAL_RLIBS) $(TRICORE_HAL_RLIBS)
+STD_SYSROOT_RLIBS := $(foreach t,$(STD_SYSROOT_TARGETS),$(wildcard upstream/rust/build/x86_64-unknown-linux-gnu/stage1/lib/rustlib/$(t)/lib/*.rlib))
 
 TBLGEN_MODES := \
 	-gen-register-info \
@@ -31,7 +73,11 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all lint fmt fmt-check check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil test-illd-interop test-illd-interop-hil test-mcdc test-mcdc-hil test-stack-analyzer test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
+.DELETE_ON_ERROR:
+
+.PHONY: all force-rebuild lint fmt fmt-check check-env check-patches update-patches verify-tblgen test-c-runtime-host test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil test-illd-interop test-illd-interop-hil test-mcdc test-mcdc-hil test-stack-analyzer test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
+
+force-rebuild:
 
 all: check-env check-patches verify-tblgen test
 
@@ -103,7 +149,18 @@ verify-tblgen:
 	test -s build/tblgen/RH850/RH850Gendisasm.inc
 	@echo "TableGen verification passed for TriCore and RH850."
 
-test:
+test-c-runtime-host:
+	@mkdir -p build/c-runtime-host
+	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
+		-Dmalloc=ra_malloc -Dcalloc=ra_calloc -Drealloc=ra_realloc -Dfree=ra_free \
+		-Dqsort=ra_qsort -Dbsearch=ra_bsearch -Dstrtol=ra_strtol -Dstrtoul=ra_strtoul \
+		-Datoi=ra_atoi -Datol=ra_atol -Dabs=ra_abs -Dlabs=ra_labs -Dllabs=ra_llabs \
+		-Ddiv=ra_div -Dldiv=ra_ldiv -Dlldiv=ra_lldiv \
+		-c runtime/c/src/stdlib.c -o build/c-runtime-host/stdlib.o
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_alloc_overflow_test.c build/c-runtime-host/stdlib.o -o build/c-runtime-host/stdlib_alloc_overflow_test
+	build/c-runtime-host/stdlib_alloc_overflow_test
+
+test: test-c-runtime-host
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) test --workspace
 
 qemu-smoke:
@@ -203,24 +260,48 @@ test-core:
 	readelf -h build/rustc/nostd_core_smoke.rh850.o | grep -q "Renesas V850 (using RH850 ABI)"
 	@echo "Upstream core, compiler_builtins, and #![no_std] tests passed for TriCore and RH850."
 
-build-sysroot:
+$(SYSROOT_CORE_RLIBS): build/sysroot/%/libcore.rlib: $(RUSTC_STAGE1) $(RUST_CORE_SRCS) $(FORCE_PREREQ)
 	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; build stage1 compiler/rustc first." >&2; exit 1)
-	@set -e; for tgt in $(SYSROOT_TARGETS); do \
-		echo "[sysroot] Building core, compiler_builtins & alloc for $$tgt"; \
-		mkdir -p build/sysroot/$$tgt; \
-		$(RUSTC_STAGE1) --target $$tgt --crate-name core --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked upstream/rust/library/core/src/lib.rs -o build/sysroot/$$tgt/libcore.rlib; \
-		$(RUSTC_STAGE1) --target $$tgt --crate-name compiler_builtins --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked --cfg 'feature="compiler-builtins"' --cfg 'feature="unmangled-names"' --cfg 'feature="mem"' --cfg intrinsics_enabled --cfg optimizations_enabled --extern core=build/sysroot/$$tgt/libcore.rlib upstream/rust/library/compiler-builtins/compiler-builtins/src/lib.rs -o build/sysroot/$$tgt/libcompiler_builtins.rlib; \
-		$(RUSTC_STAGE1) --target $$tgt --crate-name alloc --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib upstream/rust/library/alloc/src/lib.rs -o build/sysroot/$$tgt/liballoc.rlib; \
-		$(RUSTC_STAGE1) --target $$tgt --crate-name profiler_builtins --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib crates/rustauto-profiler-builtins/src/lib.rs -o build/sysroot/$$tgt/libprofiler_builtins.rlib; \
-		case "$$tgt" in \
-			tricore-*) expected="Siemens Tricore" ;; \
-			rh850-*) expected="Renesas V850 (using RH850 ABI)" ;; \
-		esac; \
-		readelf -h build/sysroot/$$tgt/libcore.rlib 2>/dev/null | grep -q "$$expected"; \
-		readelf -h build/sysroot/$$tgt/libcompiler_builtins.rlib 2>/dev/null | grep -q "$$expected"; \
-		readelf -h build/sysroot/$$tgt/liballoc.rlib 2>/dev/null | grep -q "$$expected"; \
-	done
+	@mkdir -p $(@D)
+	@echo "[sysroot] Building core for $*"
+	$(RUSTC_STAGE1) --target $* --crate-name core --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked upstream/rust/library/core/src/lib.rs -o $@
+	@case "$*" in \
+		tricore-*) expected="Siemens Tricore" ;; \
+		rh850-*) expected="Renesas V850 (using RH850 ABI)" ;; \
+	esac; \
+	readelf -h $@ 2>/dev/null | grep -q "$$expected" || (rm -f $@; echo "ERROR: unexpected ELF machine in $@" >&2; exit 1)
+
+$(SYSROOT_CB_RLIBS): build/sysroot/%/libcompiler_builtins.rlib: build/sysroot/%/libcore.rlib $(RUSTC_STAGE1) $(RUST_COMPILER_BUILTINS_SRCS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	@echo "[sysroot] Building compiler_builtins for $*"
+	$(RUSTC_STAGE1) --target $* --crate-name compiler_builtins --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked --cfg 'feature="compiler-builtins"' --cfg 'feature="unmangled-names"' --cfg 'feature="mem"' --cfg intrinsics_enabled --cfg optimizations_enabled --extern core=build/sysroot/$*/libcore.rlib upstream/rust/library/compiler-builtins/compiler-builtins/src/lib.rs -o $@
+	@case "$*" in \
+		tricore-*) expected="Siemens Tricore" ;; \
+		rh850-*) expected="Renesas V850 (using RH850 ABI)" ;; \
+	esac; \
+	readelf -h $@ 2>/dev/null | grep -q "$$expected" || (rm -f $@; echo "ERROR: unexpected ELF machine in $@" >&2; exit 1)
+
+$(SYSROOT_ALLOC_RLIBS): build/sysroot/%/liballoc.rlib: build/sysroot/%/libcore.rlib build/sysroot/%/libcompiler_builtins.rlib $(RUSTC_STAGE1) $(RUST_ALLOC_SRCS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	@echo "[sysroot] Building alloc for $*"
+	$(RUSTC_STAGE1) --target $* --crate-name alloc --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked --extern core=build/sysroot/$*/libcore.rlib --extern compiler_builtins=build/sysroot/$*/libcompiler_builtins.rlib upstream/rust/library/alloc/src/lib.rs -o $@
+	@case "$*" in \
+		tricore-*) expected="Siemens Tricore" ;; \
+		rh850-*) expected="Renesas V850 (using RH850 ABI)" ;; \
+	esac; \
+	readelf -h $@ 2>/dev/null | grep -q "$$expected" || (rm -f $@; echo "ERROR: unexpected ELF machine in $@" >&2; exit 1)
+
+$(SYSROOT_PROF_RLIBS): build/sysroot/%/libprofiler_builtins.rlib: build/sysroot/%/libcore.rlib build/sysroot/%/libcompiler_builtins.rlib $(RUSTC_STAGE1) $(PROFILER_BUILTINS_SRCS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	@echo "[sysroot] Building profiler_builtins for $*"
+	$(RUSTC_STAGE1) --target $* --crate-name profiler_builtins --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked --extern core=build/sysroot/$*/libcore.rlib --extern compiler_builtins=build/sysroot/$*/libcompiler_builtins.rlib crates/rustauto-profiler-builtins/src/lib.rs -o $@
+
+$(STAMP_DIR)/sysroot.stamp: $(SYSROOT_RLIBS)
+	@mkdir -p $(@D)
+	@touch $@
 	@echo "Sysroot build (core, compiler_builtins, alloc) passed for all 4 targets."
+
+build-sysroot: $(STAMP_DIR)/sysroot.stamp
 
 build-std-sysroot:
 	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; build stage1 compiler/rustc first." >&2; exit 1)
@@ -251,6 +332,7 @@ test-std: install-toolchain
 		readelf -h "$$elf" | grep -q "$$mach"; \
 		readelf -h "$$elf" | grep -q "$$ef"; \
 		readelf -S "$$elf" | grep -q "\.eh_frame"; \
+		readelf -S "$$elf" | grep -q "\.eh_frame_hdr"; \
 		readelf -S "$$elf" | grep -q "\.gcc_except_table"; \
 		build/llvm-rustc/bin/llvm-nm "$$elf" | grep -q "rust_eh_personality"; \
 		build/llvm-rustc/bin/llvm-nm "$$elf" | grep -q "_Unwind_RaiseException"; \
@@ -495,29 +577,48 @@ package-release: build-sysroot
 	rm -f build/release/rustauto-0.4.0-linux-x86_64.verify.tar.gz
 	@echo "Reproducible release archive verified via cmp -s and SHA-256."
 
-build-atomic64: build-sysroot
-	@set -e; for tgt in $(SYSROOT_TARGETS); do \
-		$(RUSTC_STAGE1) --target $$tgt --crate-name rustauto_atomic64 --edition 2024 --crate-type rlib -O --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib crates/rustauto-atomic64/src/lib.rs -o build/sysroot/$$tgt/librustauto_atomic64.rlib; \
-		test -s build/sysroot/$$tgt/librustauto_atomic64.rlib; \
-	done
+$(ATOMIC64_RLIBS): build/sysroot/%/librustauto_atomic64.rlib: build/sysroot/%/libcore.rlib build/sysroot/%/libcompiler_builtins.rlib $(RUSTC_STAGE1) $(ATOMIC64_SRCS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(RUSTC_STAGE1) --target $* --crate-name rustauto_atomic64 --edition 2024 --crate-type rlib -O --extern core=build/sysroot/$*/libcore.rlib --extern compiler_builtins=build/sysroot/$*/libcompiler_builtins.rlib crates/rustauto-atomic64/src/lib.rs -o $@
+	@test -s $@
+
+$(STAMP_DIR)/atomic64.stamp: $(ATOMIC64_RLIBS)
+	@mkdir -p $(@D)
+	@touch $@
 	@echo "64-bit atomic runtime shim built for all 4 targets."
 
-build-rh850-hal: build-sysroot
-	@set -e; for tgt in rh850-g3m-unknown-none-eabi rh850-g4mh-unknown-none-eabi; do \
-		$(RUSTC_STAGE1) --target $$tgt --crate-name rustauto_rh850 --edition 2024 --crate-type rlib -O --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib crates/rustauto-rh850/src/lib.rs -o build/sysroot/$$tgt/librustauto_rh850.rlib; \
-		test -s build/sysroot/$$tgt/librustauto_rh850.rlib; \
-	done
+build-atomic64: $(STAMP_DIR)/atomic64.stamp
+
+$(RH850_HAL_RLIBS): build/sysroot/%/librustauto_rh850.rlib: build/sysroot/%/libcore.rlib build/sysroot/%/libcompiler_builtins.rlib $(RUSTC_STAGE1) $(RH850_HAL_SRCS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(RUSTC_STAGE1) --target $* --crate-name rustauto_rh850 --edition 2024 --crate-type rlib -O --extern core=build/sysroot/$*/libcore.rlib --extern compiler_builtins=build/sysroot/$*/libcompiler_builtins.rlib crates/rustauto-rh850/src/lib.rs -o $@
+	@test -s $@
+
+$(STAMP_DIR)/rh850-hal.stamp: $(RH850_HAL_RLIBS)
+	@mkdir -p $(@D)
+	@touch $@
 	@echo "RH850 HAL crate (rustauto_rh850) built for all RH850 targets."
 
-build-tricore-hal: build-sysroot
-	@set -e; for tgt in tricore-tc162-unknown-none-eabi tricore-tc18-unknown-none-eabi; do \
-		$(RUSTC_STAGE1) --target $$tgt --crate-name rustauto_tricore --edition 2024 --crate-type rlib -O --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib crates/rustauto-tricore/src/lib.rs -o build/sysroot/$$tgt/librustauto_tricore.rlib; \
-		test -s build/sysroot/$$tgt/librustauto_tricore.rlib; \
-	done
+build-rh850-hal: $(STAMP_DIR)/rh850-hal.stamp
+
+$(TRICORE_HAL_RLIBS): build/sysroot/%/librustauto_tricore.rlib: build/sysroot/%/libcore.rlib build/sysroot/%/libcompiler_builtins.rlib $(RUSTC_STAGE1) $(TRICORE_HAL_SRCS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(RUSTC_STAGE1) --target $* --crate-name rustauto_tricore --edition 2024 --crate-type rlib -O --extern core=build/sysroot/$*/libcore.rlib --extern compiler_builtins=build/sysroot/$*/libcompiler_builtins.rlib crates/rustauto-tricore/src/lib.rs -o $@
+	@test -s $@
+
+$(STAMP_DIR)/tricore-hal.stamp: $(TRICORE_HAL_RLIBS)
+	@mkdir -p $(@D)
+	@touch $@
 	@echo "TriCore HAL crate (rustauto_tricore) built for all TriCore targets."
 
-install-toolchain: build-sysroot build-atomic64 build-rh850-hal build-tricore-hal build-c-runtime
+build-tricore-hal: $(STAMP_DIR)/tricore-hal.stamp
+
+$(STAMP_DIR)/install-toolchain.stamp: $(ALL_SYSROOT_RLIBS) $(STAMP_DIR)/c-runtime.stamp $(RUSTC_STAGE1) $(STD_SYSROOT_RLIBS) scripts/install-toolchain.sh $(FORCE_PREREQ)
+	@mkdir -p $(@D)
 	bash scripts/install-toolchain.sh
+	@touch $@
+
+install-toolchain: $(STAMP_DIR)/install-toolchain.stamp
 
 test-isa-ext: test-link build-atomic64
 	@mkdir -p build/validation
@@ -1008,8 +1109,12 @@ test-c-ffi: build-sysroot
 	python3 -c 'import sys; sys.path.insert(0,"scripts"); import importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); pc=m.find_symbol("build/clang/ffi_tc37.elf","_halt"); got=m.run_qemu_tricore("build/clang/ffi_tc37.elf",pc); assert got==335, f"FFI mismatch: got {got}, expected 335"; print(f"C<->Rust FFI QEMU tc37x PASS: d2={got}")'
 	@echo "C <-> Rust FFI tests passed (TriCore QEMU + RH850 ELF/DWARF)."
 
-build-c-runtime:
-	python3 scripts/build-c-runtime.py
+$(STAMP_DIR)/c-runtime.stamp: scripts/build-c-runtime.py $(C_RUNTIME_SRCS) $(COMPILER_RT_SRCS) $(C_RUNTIME_TOOLS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	python3 scripts/build-c-runtime.py $(C_RUNTIME_BUILD_FLAGS)
+	@touch $@
+
+build-c-runtime: $(STAMP_DIR)/c-runtime.stamp
 
 test-c-diff: build-c-runtime
 	python3 scripts/c-differential-qemu.py
@@ -1051,8 +1156,10 @@ test-standalone-c: install-toolchain
 	readelf -h build/clang-standalone/cpp_exc_rh850g3m.elf | grep -q "0x101501"
 	readelf -h build/clang-standalone/cpp_exc_rh850.elf | grep -q "0x301501"
 	readelf -S build/clang-standalone/cpp_exc_tc37.elf | grep -q "\.eh_frame"
+	readelf -S build/clang-standalone/cpp_exc_tc37.elf | grep -q "\.eh_frame_hdr"
 	readelf -S build/clang-standalone/cpp_exc_tc37.elf | grep -q "\.gcc_except_table"
 	readelf -S build/clang-standalone/cpp_exc_rh850.elf | grep -q "\.eh_frame"
+	readelf -S build/clang-standalone/cpp_exc_rh850.elf | grep -q "\.eh_frame_hdr"
 	readelf -S build/clang-standalone/cpp_exc_rh850.elf | grep -q "\.gcc_except_table"
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/toolchain/lib/clang-runtimes/tricore/tc18/lib/libm.a | grep -qE "add\.df|mul\.df|sub\.df"
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/toolchain/lib/clang-runtimes/tricore/tc162/lib/libc.a | grep -q "swap\.w"

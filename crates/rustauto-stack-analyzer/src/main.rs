@@ -1,5 +1,5 @@
 use rustauto_stack_analyzer::{
-    analyze_elf_with_config, parse_config_json, render_dot, render_json, AnalyzerConfig, IsrSpec,
+    AnalyzerConfig, IsrSpec, analyze_elf_with_config, parse_config_json, render_dot, render_json,
 };
 use std::env;
 use std::fs;

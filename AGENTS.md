@@ -1,27 +1,32 @@
-# RustAuto Developer & Coding Agent Guide
+# AGENTS.md — RustAuto Local Verification, Lint & CI Guide
 
-This repository enforces identical formatting and static analysis checks locally, in Git pre-commit hooks, and in GitHub Actions (`.github/workflows/rustauto-ci.yml`).
+This guide documents how to run every RustAuto CI check group locally—including formatting, static analysis, host verification, and full compiler qualification—so contributors and coding agents can reproduce CI behavior accurately.
 
-## Quick Setup
+## Prerequisites
 
-Install the pinned pre-commit hooks once after cloning:
+- **Lint & pre-commit setup**:
+  Install the pinned pre-commit hooks once after cloning:
+  ```bash
+  pre-commit install
+  ```
+  Required Rust components for local linting (matching CI toolchain `1.100.1`):
+  ```bash
+  rustup component add rustfmt clippy
+  ```
+  Optional host linters used by `make lint` (also checked in `scripts/check-env.sh`):
+  - `ruff` (`0.17.6`)
+  - `shellcheck` (`shellcheck-py==0.11.0.1` or system `shellcheck`)
+  - `pre-commit`
+- **Host verification (`make all`)**: LLVM 22 (`llvm-tblgen-22`, `llvm-dwarfdump-22`), `binutils`, `qemu-system-misc` (`qemu-system-tricore`), `gdb-multiarch`, `cmake`, `python3`, and Rust `1.100.1`.
+- **Full compiler & validation suites**: Require pinned upstream LLVM 22.1.8 and Rust 1.100.1 sources (~40+ GiB free disk space):
+  ```bash
+  bash scripts/sync-upstream.sh --confirm
+  ```
+  After syncing, build out-of-tree LLVM 22 (`build/llvm-rustc`) and stage-1 `rustc` (`upstream/rust/build/x86_64-unknown-linux-gnu/stage1`) as defined in the `build-compiler` job of `.github/workflows/rustauto-ci.yml`.
 
-```bash
-pre-commit install
-```
+## Local Commands Matching CI Jobs
 
-Required Rust components for local linting (matching CI toolchain `1.100.1`):
-
-```bash
-rustup component add rustfmt clippy
-```
-
-Optional host linters used by `make lint` (also checked in `scripts/check-env.sh`):
-- `ruff` (`0.17.6`)
-- `shellcheck` (`shellcheck-py==0.11.0.1` or system `shellcheck`)
-- `pre-commit`
-
-## Verification Commands
+### 1. Format & Static Lint (`lint`)
 
 Run these commands before opening or updating a pull request:
 
@@ -37,12 +42,7 @@ make lint
 
 # Run all pre-commit hooks across the repository
 pre-commit run --all-files
-
-# Run offline host verification (env check, patch sync, TableGen, workspace unit tests)
-make all
 ```
-
-### Exact CI `lint` Commands
 
 `make lint` runs the exact checks enforced by the `lint` job in `.github/workflows/rustauto-ci.yml`:
 
@@ -51,8 +51,74 @@ make all
 3. `ruff check --select E4,E7,E9,F scripts/`
 4. `shellcheck scripts/*.sh`
 
+### 2. Host Fast Verification (`host-fast`)
+
+Runs environment checks, patch integrity checks, TableGen verification for TriCore and RH850, and offline host workspace + QEMU smoke tests:
+
+```bash
+make all
+```
+
+### 3. Shared Sysroot, C/C++ Runtime & Staged Toolchain (`build-compiler`)
+
+Builds the 4 bare-metal Rust sysroots, 64-bit atomic shim, RH850/TriCore HALs, 5 C11/C++17 multilib runtimes, and stages the self-contained toolchain under `build/toolchain`:
+
+```bash
+make LLC=build/llvm-rustc/bin/llc \
+     build-sysroot build-atomic64 build-rh850-hal build-tricore-hal \
+     build-c-runtime install-toolchain
+```
+
+### 4. Rustc, ISA, Safety & HIL ELF Validation (`validate-rustc-isa`)
+
+Validates LLVM codegen, direct stage-1 `rustc`, `core`/`alloc`, LLD linking, ABI, FPU, optimization matrix & size compression, safety/reproducibility (`build/validation/reproducibility.sha256`), extended ISA, RH850/TriCore ISA, and RAM-only HIL ELFs:
+
+```bash
+make LLC=build/llvm-rustc/bin/llc \
+     test-codegen test-rustc test-core test-link test-alloc test-abi test-fpu \
+     test-opt-levels test-opt-size test-safety \
+     test-validation test-isa-ext test-rh850-isa test-tricore-isa \
+     build-u2b24e-hil build-u2b24e-hil-ext build-u2b24e-hil-hv
+```
+
+> Note: `test-rh850-isa` recursively runs `build-u2b24e-hil-c` and `build-u2b24e-hil-std`, and `test-tricore-isa` recursively runs `build-tc4d9-hil`, `build-tc4d9-hil-ext`, `build-tc4d9-hil-hv`, `build-tc4d9-hil-c`, `build-tc4d9-hil-smp`, `build-tc4d9-hil-std`, and `build-tc4d9-hil-std-smp`. Do not pass those duplicate targets separately.
+
+### 5. Clang, C/C++ Runtime, Std, Examples, LTO, Fuzz & Coverage (`validate-clang-runtime-and-fuzz`)
+
+Validates `llvm-lit`, Clang C11/C++17, C/Rust FFI, QEMU differential torture, installed toolchain, standalone C/C++17, target `std` + `panic=unwind`, C++/Rust unwind interop, CMake/Cargo examples, Full/Thin/cross-language LTO, randomized C11 fuzzing, AURIX iLLD interop, ISO 26262-6 MC/DC coverage, and static stack analysis:
+
+```bash
+make LLC=build/llvm-rustc/bin/llc \
+     test-lit test-clang test-c-ffi test-c-diff \
+     test-installed-c-ffi test-standalone-c test-std test-std-cpp-interop test-cmake-example \
+     test-cargo-example test-cargo-std-example test-cargo-c-ffi test-lto test-c-fuzz \
+     test-illd-interop test-mcdc test-stack-analyzer
+```
+
+### 6. Release & Self-Contained Toolchain Packaging (`package-artifacts`)
+
+Builds and verifies the reproducible base release archive (`build/release/rustauto-0.4.0-linux-x86_64.tar.gz`) and the self-contained full toolchain archive (`build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz`), along with their `.sha256` checksum files:
+
+```bash
+make LLC=build/llvm-rustc/bin/llc package-release
+make LLC=build/llvm-rustc/bin/llc package-toolchain
+```
+
+Or run both together (matching the `package-artifacts` CI job):
+
+```bash
+make LLC=build/llvm-rustc/bin/llc package-release package-toolchain
+```
+
 ## Guardrails & Workspace Boundaries
 
 - **No lint suppressions**: Fix reported issues in code rather than adding `#[allow(...)]`, `# noqa`, or `# shellcheck disable=...`, and do not weaken compiler or linter flags.
 - **Workspace scope**: `Cargo.toml` defines the 5 host workspace crates (`rustauto-targets`, `rustauto-elf`, `rustauto-abi-harness`, `rustauto-qemu-runner`, `rustauto-stack-analyzer`). Do not modify `upstream/` or the excluded bare-metal crates during workspace Clippy/formatting runs.
 - **Patch integrity**: Do not auto-format or strip trailing whitespace from `patches/*.patch`, as unified diff context lines must remain intact for `make check-patches`.
+
+## Targets Excluded from CI
+
+Do **not** wire the following targets into `.github/workflows/rustauto-ci.yml`:
+
+- `test-vendor-abi` and `bench-vendor`: require proprietary vendor compilers (`tricore-elf-gcc` from AURIX GCC and `ccrh` from Renesas CC-RH).
+- `hil-tc4d9*`, `hil-u2b24e*`, `*-hil`: require live AURIX TC4D9XP / RH850 U2B24E hardware debug probes (`iC7mini` + `winIDEA` or Renesas E2).

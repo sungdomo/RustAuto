@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Build standalone C11/C++17 multilib runtimes and Clang BareMetal multilib.yaml."""
 
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+SCRIPT_PATH = os.path.abspath(__file__)
+ROOT = os.path.abspath(os.path.join(os.path.dirname(SCRIPT_PATH), ".."))
 LLVM_BIN = os.path.join(ROOT, "build", "llvm-rustc", "bin")
 CLANG = os.path.join(LLVM_BIN, "clang")
 CLANGXX = os.path.join(LLVM_BIN, "clang++")
@@ -116,6 +119,42 @@ EXCLUDED_BUILTINS = {
 }
 
 
+def mtime_ns(path: str) -> int:
+    return os.stat(path).st_mtime_ns
+
+
+def max_tree_mtime_ns(root_dir: str, *, exclude_subdir: str | None = None, suffix: str | None = None) -> int:
+    latest = 0
+    if not os.path.isdir(root_dir):
+        return latest
+    for dirpath, dirnames, filenames in os.walk(root_dir):
+        if exclude_subdir is not None and dirpath == root_dir and exclude_subdir in dirnames:
+            dirnames.remove(exclude_subdir)
+        for name in filenames:
+            if suffix is not None and not name.endswith(suffix):
+                continue
+            mt = os.stat(os.path.join(dirpath, name)).st_mtime_ns
+            if mt > latest:
+                latest = mt
+    return latest
+
+
+def is_fresh(target: str, max_dep_mtime_ns: int, force: bool = False) -> bool:
+    if force:
+        return False
+    try:
+        st = os.stat(target)
+    except OSError:
+        return False
+    return st.st_size > 0 and st.st_mtime_ns >= max_dep_mtime_ns
+
+
+def atomic_temp_path(target: str) -> str:
+    parent = os.path.dirname(target)
+    base, ext = os.path.splitext(os.path.basename(target))
+    return os.path.join(parent, f".{base}.tmp.{os.getpid()}.{threading.get_ident()}{ext}")
+
+
 def discover_builtin_sources() -> list[str]:
     cmake_txt = open(os.path.join(BUILTINS_DIR, "CMakeLists.txt"), encoding="utf-8").read()
     m = re.search(r"set\(GENERIC_SOURCES\s+(.*?)\)", cmake_txt, re.S)
@@ -139,33 +178,148 @@ def discover_builtin_sources() -> list[str]:
     return sorted(srcs)
 
 
-def compile_one(cmd: list[str], obj_path: str) -> str:
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        raise RuntimeError(
-            f"FAILED ({res.returncode}): {' '.join(cmd)}\n"
-            f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
-        )
-    return obj_path
+def run_atomic_tool(cmd_prefix: list[str], out_path: str) -> str:
+    """Run a compiler/assembler command writing to a temp path, then atomically replace out_path."""
+    tmp_path = atomic_temp_path(out_path)
+    cmd = cmd_prefix + ["-o", tmp_path]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"FAILED ({res.returncode}): {' '.join(cmd)}\n"
+                f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+            )
+        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+            raise RuntimeError(f"Tool produced missing or empty output: {' '.join(cmd)}")
+        os.replace(tmp_path, out_path)
+        return out_path
+    except BaseException:
+        if os.path.lexists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
-def archive(lib_path: str, objs: list[str]) -> None:
-    if os.path.exists(lib_path):
-        os.unlink(lib_path)
-    subprocess.check_call([LLVM_AR, "rcsD", lib_path] + objs)
+def archive_atomic(lib_path: str, objs: list[str]) -> str:
+    """Create a static archive atomically via a temp file + os.replace."""
+    tmp_path = atomic_temp_path(lib_path)
+    cmd = [LLVM_AR, "rcsD", tmp_path] + objs
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"FAILED ({res.returncode}): {' '.join(cmd)}\n"
+                f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+            )
+        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+            raise RuntimeError(f"llvm-ar produced missing or empty archive: {' '.join(cmd)}")
+        os.replace(tmp_path, lib_path)
+        return lib_path
+    except BaseException:
+        if os.path.lexists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
-def copy_headers(dst_include: str) -> None:
-    if os.path.exists(dst_include):
-        shutil.rmtree(dst_include)
-    shutil.copytree(os.path.join(RUNTIME_DIR, "include"), dst_include)
+def copy_file_if_newer(src: str, dst: str, force: bool = False) -> bool:
+    src_st = os.stat(src)
+    if not force:
+        try:
+            dst_st = os.stat(dst)
+            if dst_st.st_mtime_ns >= src_st.st_mtime_ns and dst_st.st_size == src_st.st_size:
+                return False
+        except OSError:
+            pass
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp_path = atomic_temp_path(dst)
+    try:
+        shutil.copy2(src, tmp_path)
+        os.replace(tmp_path, dst)
+        return True
+    except BaseException:
+        if os.path.lexists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
-def build_variant(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
+def sync_headers(dst_include: str, force: bool = False) -> int:
+    src_include = os.path.join(RUNTIME_DIR, "include")
+    src_files: dict[str, str] = {}
+    src_dirs: set[str] = {""}
+    for dirpath, dirnames, filenames in os.walk(src_include):
+        rel_dir = os.path.relpath(dirpath, src_include)
+        if rel_dir == ".":
+            rel_dir = ""
+        src_dirs.add(rel_dir)
+        for name in filenames:
+            rel_file = os.path.join(rel_dir, name) if rel_dir else name
+            src_files[rel_file] = os.path.join(dirpath, name)
+
+    if os.path.isdir(dst_include):
+        for dirpath, dirnames, filenames in os.walk(dst_include, topdown=False):
+            rel_dir = os.path.relpath(dirpath, dst_include)
+            if rel_dir == ".":
+                rel_dir = ""
+            for name in filenames:
+                rel_file = os.path.join(rel_dir, name) if rel_dir else name
+                if rel_file not in src_files:
+                    os.unlink(os.path.join(dirpath, name))
+            if rel_dir and rel_dir not in src_dirs:
+                try:
+                    os.rmdir(dirpath)
+                except OSError:
+                    pass
+    else:
+        os.makedirs(dst_include, exist_ok=True)
+
+    copied = 0
+    for rel_file, src_path in src_files.items():
+        dst_path = os.path.join(dst_include, rel_file)
+        if copy_file_if_newer(src_path, dst_path, force=force):
+            copied += 1
+    return copied
+
+
+def write_text_if_changed(path: str, content: str, force: bool = False) -> bool:
+    if not force and os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                if f.read() == content:
+                    return False
+        except OSError:
+            pass
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp_path = atomic_temp_path(path)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp_path, path)
+        return True
+    except BaseException:
+        if os.path.lexists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def prepare_variant(
+    cfg: dict,
+    builtin_srcs: list[str],
+    dep_mtimes: dict[str, int],
+) -> dict:
     subdir = cfg["dir"]
     triple = cfg["triple"]
     cpu = cfg["cpu"]
-    t0 = time.monotonic()
 
     work = os.path.join(OUT_ROOT, subdir)
     obj_rt = os.path.join(work, "obj-rt")
@@ -175,35 +329,33 @@ def build_variant(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
     for d in (work, obj_rt, obj_c, obj_m, obj_cxx):
         os.makedirs(d, exist_ok=True)
 
-    # 1. Assemble crt0.o, setjmp.o, and unwind_asm.o
+    script_mt = dep_mtimes["script"]
+    mc_base_mt = max(script_mt, dep_mtimes["llvm_mc"])
+    clang_c_base_mt = max(script_mt, dep_mtimes["clang"], dep_mtimes["c_headers"], dep_mtimes["src_headers"])
+    clang_rt_base_mt = max(script_mt, dep_mtimes["clang"], dep_mtimes["c_headers"], dep_mtimes["builtin_headers"])
+    clangxx_base_mt = max(script_mt, dep_mtimes["clangxx"], dep_mtimes["all_headers"], dep_mtimes["src_headers"])
+
+    # 1. Assembly jobs (crt0.o, setjmp.o, unwind_asm.o)
     crt0_obj = os.path.join(work, "crt0.o")
     setjmp_obj = os.path.join(obj_c, "setjmp.o")
     unwind_asm_obj = os.path.join(obj_cxx, "unwind_asm.o")
-    subprocess.check_call(
-        [LLVM_MC, f"-triple={triple}", f"-mcpu={cpu}", "-filetype=obj", cfg["crt0"], "-o", crt0_obj]
-    )
-    subprocess.check_call(
-        [
-            LLVM_MC,
-            f"-triple={triple}",
-            f"-mcpu={cpu}",
-            "-filetype=obj",
-            cfg["setjmp"],
-            "-o",
+    compile_jobs = [
+        (
+            [LLVM_MC, f"-triple={triple}", f"-mcpu={cpu}", "-filetype=obj", cfg["crt0"]],
+            crt0_obj,
+            max(mc_base_mt, mtime_ns(cfg["crt0"])),
+        ),
+        (
+            [LLVM_MC, f"-triple={triple}", f"-mcpu={cpu}", "-filetype=obj", cfg["setjmp"]],
             setjmp_obj,
-        ]
-    )
-    subprocess.check_call(
-        [
-            LLVM_MC,
-            f"-triple={triple}",
-            f"-mcpu={cpu}",
-            "-filetype=obj",
-            cfg["unwind_asm"],
-            "-o",
+            max(mc_base_mt, mtime_ns(cfg["setjmp"])),
+        ),
+        (
+            [LLVM_MC, f"-triple={triple}", f"-mcpu={cpu}", "-filetype=obj", cfg["unwind_asm"]],
             unwind_asm_obj,
-        ]
-    )
+            max(mc_base_mt, mtime_ns(cfg["unwind_asm"])),
+        ),
+    ]
 
     common_c_flags = [
         f"--target={triple}",
@@ -220,8 +372,8 @@ def build_variant(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
         os.path.join(RUNTIME_DIR, "src"),
     ]
 
-    # 2. Build compiler-rt builtins (libclang_rt.builtins.a)
-    rt_jobs = []
+    # 2. compiler-rt builtins (libclang_rt.builtins.a)
+    rt_objs = []
     for src in builtin_srcs:
         obj = os.path.join(obj_rt, os.path.basename(src)[:-2] + ".o")
         cmd = (
@@ -234,28 +386,36 @@ def build_variant(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
                 BUILTINS_DIR,
                 "-c",
                 src,
-                "-o",
-                obj,
             ]
         )
-        rt_jobs.append((cmd, obj))
+        compile_jobs.append((cmd, obj, max(clang_rt_base_mt, mtime_ns(src))))
+        rt_objs.append(obj)
 
-    # 3. Build embedded libc.a, libm.a, libc++.a
+    # 3. Embedded libc.a, libm.a, libclang_rt.profile.a, libunwind.a, libc++.a
     libc_srcs = ["crt_start.c", "string.c", "stdlib.c", "stdio.c", "ctype.c"]
-    c_jobs = []
+    c_objs = []
     for name in libc_srcs:
         src = os.path.join(RUNTIME_DIR, "src", name)
         obj = os.path.join(obj_c, name[:-2] + ".o")
-        cmd = [CLANG] + common_c_flags + ["-Wall", "-Werror", "-c", src, "-o", obj]
-        c_jobs.append((cmd, obj))
+        cmd = [CLANG] + common_c_flags + ["-Wall", "-Werror", "-c", src]
+        compile_jobs.append((cmd, obj, max(clang_c_base_mt, mtime_ns(src))))
+        c_objs.append(obj)
 
     m_src = os.path.join(RUNTIME_DIR, "src", "math.c")
     m_obj = os.path.join(obj_m, "math.o")
-    m_cmd = [CLANG] + common_c_flags + ["-Wall", "-Werror", "-c", m_src, "-o", m_obj]
+    compile_jobs.append(
+        ([CLANG] + common_c_flags + ["-Wall", "-Werror", "-c", m_src], m_obj, max(clang_c_base_mt, mtime_ns(m_src)))
+    )
 
     prof_src = os.path.join(RUNTIME_DIR, "src", "profile_baremetal.c")
     prof_obj = os.path.join(obj_rt, "profile_baremetal.o")
-    prof_cmd = [CLANG] + common_c_flags + ["-Wall", "-Werror", "-c", prof_src, "-o", prof_obj]
+    compile_jobs.append(
+        (
+            [CLANG] + common_c_flags + ["-Wall", "-Werror", "-c", prof_src],
+            prof_obj,
+            max(clang_c_base_mt, mtime_ns(prof_src)),
+        )
+    )
 
     cxx_src = os.path.join(RUNTIME_DIR, "src", "cxxabi.cpp")
     cxx_obj = os.path.join(obj_cxx, "cxxabi.o")
@@ -284,28 +444,14 @@ def build_variant(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
         "-Wall",
         "-Werror",
     ]
-    cxx_cmd = [CLANGXX] + cxx_common_flags + ["-c", cxx_src, "-o", cxx_obj]
-    unwind_cmd = [CLANGXX] + cxx_common_flags + ["-c", unwind_src, "-o", unwind_obj]
-    unwind_core_cmd = [CLANGXX] + cxx_common_flags + ["-c", unwind_core_src, "-o", unwind_core_obj]
-
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        rt_futs = [pool.submit(compile_one, cmd, obj) for cmd, obj in rt_jobs]
-        c_futs = [pool.submit(compile_one, cmd, obj) for cmd, obj in c_jobs]
-        m_fut = pool.submit(compile_one, m_cmd, m_obj)
-        prof_fut = pool.submit(compile_one, prof_cmd, prof_obj)
-        cxx_fut = pool.submit(compile_one, cxx_cmd, cxx_obj)
-        unwind_fut = pool.submit(compile_one, unwind_cmd, unwind_obj)
-        unwind_core_fut = pool.submit(compile_one, unwind_core_cmd, unwind_core_obj)
-
-        rt_objs = [f.result() for f in rt_futs]
-        c_objs = [f.result() for f in c_futs]
-        m_objs = [m_fut.result()]
-        prof_objs = [prof_fut.result()]
-        cxx_res = cxx_fut.result()
-        unwind_res = unwind_fut.result()
-        unwind_core_res = unwind_core_fut.result()
-        unwind_objs = [unwind_core_res, unwind_asm_obj]
-        cxx_objs = [cxx_res, unwind_res, unwind_core_res, unwind_asm_obj]
+    for src, obj in (
+        (cxx_src, cxx_obj),
+        (unwind_src, unwind_obj),
+        (unwind_core_src, unwind_core_obj),
+    ):
+        compile_jobs.append(
+            ([CLANGXX] + cxx_common_flags + ["-c", src], obj, max(clangxx_base_mt, mtime_ns(src)))
+        )
 
     rt_lib = os.path.join(work, "libclang_rt.builtins.a")
     prof_lib = os.path.join(work, "libclang_rt.profile.a")
@@ -314,19 +460,17 @@ def build_variant(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
     libunwind_lib = os.path.join(work, "libunwind.a")
     libcxx_lib = os.path.join(work, "libc++.a")
 
-    archive(rt_lib, rt_objs)
-    archive(prof_lib, prof_objs)
-    archive(libc_lib, c_objs + [setjmp_obj, crt0_obj])
-    archive(libm_lib, m_objs)
-    archive(libunwind_lib, unwind_objs)
-    archive(libcxx_lib, cxx_objs)
+    ar_base_mt = max(script_mt, dep_mtimes["llvm_ar"])
+    archives = [
+        (rt_lib, rt_objs, max(ar_base_mt, dep_mtimes["builtins_cmake"])),
+        (prof_lib, [prof_obj], ar_base_mt),
+        (libc_lib, c_objs + [setjmp_obj, crt0_obj], ar_base_mt),
+        (libm_lib, [m_obj], ar_base_mt),
+        (libunwind_lib, [unwind_core_obj, unwind_asm_obj], ar_base_mt),
+        (libcxx_lib, [cxx_obj, unwind_obj, unwind_core_obj, unwind_asm_obj], ar_base_mt),
+    ]
 
-    # 4. Install into multilib sysroot directory
-    sysroot_dir = os.path.join(RUNTIMES_ROOT, subdir)
-    sysroot_lib = os.path.join(sysroot_dir, "lib")
-    sysroot_inc = os.path.join(sysroot_dir, "include")
-    os.makedirs(sysroot_lib, exist_ok=True)
-    for src_f, dst_name in [
+    install_files = [
         (rt_lib, "libclang_rt.builtins.a"),
         (prof_lib, "libclang_rt.profile.a"),
         (crt0_obj, "crt0.o"),
@@ -335,18 +479,42 @@ def build_variant(cfg: dict, builtin_srcs: list[str], workers: int) -> None:
         (libunwind_lib, "libunwind.a"),
         (libcxx_lib, "libc++.a"),
         (cfg["ld"], "default.ld"),
-    ]:
-        shutil.copy2(src_f, os.path.join(sysroot_lib, dst_name))
-    copy_headers(sysroot_inc)
+    ]
 
-    dt = time.monotonic() - t0
-    print(
-        f"[c-runtime] {subdir} ({triple}, -mcpu={cpu}): {len(rt_objs)} compiler-rt builtins + "
-        f"crt0 + libc ({len(c_objs)}) + libm + libc++ built in {dt:.1f}s"
+    return {
+        "cfg": cfg,
+        "compile_jobs": compile_jobs,
+        "archives": archives,
+        "install_files": install_files,
+        "rt_count": len(rt_objs),
+        "c_count": len(c_objs),
+    }
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Build standalone C11/C++17 multilib runtimes and Clang BareMetal multilib.yaml."
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Force full rebuild of all objects, archives, headers, and multilib.yaml.",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=min(16, os.cpu_count() or 4),
+        help="Maximum parallel worker threads (default: min(16, cpu_count)).",
+    )
+    return parser.parse_args()
 
 
 def main() -> None:
+    args = parse_args()
+    force = args.force
+    workers = max(1, args.workers)
+    t0 = time.monotonic()
+
     # Remove stale pre-multilib flat triple directories and fallback builtins that shadow multilibs
     for stale in ("tricore-unknown-none-eabi", "rh850-unknown-none-eabi"):
         for base in (RUNTIMES_ROOT, CLANG_RT_ROOT):
@@ -356,22 +524,86 @@ def main() -> None:
 
     os.makedirs(RUNTIMES_ROOT, exist_ok=True)
     builtin_srcs = discover_builtin_sources()
-    workers = min(16, os.cpu_count() or 4)
-    for cfg in MULTILIBS:
-        build_variant(cfg, builtin_srcs, workers)
+
+    include_dir = os.path.join(RUNTIME_DIR, "include")
+    dep_mtimes = {
+        "script": mtime_ns(SCRIPT_PATH),
+        "clang": mtime_ns(CLANG),
+        "clangxx": mtime_ns(CLANGXX),
+        "llvm_mc": mtime_ns(LLVM_MC),
+        "llvm_ar": mtime_ns(LLVM_AR),
+        "c_headers": max_tree_mtime_ns(include_dir, exclude_subdir="c++"),
+        "all_headers": max_tree_mtime_ns(include_dir),
+        "src_headers": max_tree_mtime_ns(os.path.join(RUNTIME_DIR, "src"), suffix=".h"),
+        "builtin_headers": max_tree_mtime_ns(BUILTINS_DIR, suffix=".h"),
+        "builtins_cmake": mtime_ns(os.path.join(BUILTINS_DIR, "CMakeLists.txt")),
+    }
+
+    variants = [prepare_variant(cfg, builtin_srcs, dep_mtimes) for cfg in MULTILIBS]
+
+    rebuilt_objs = {v["cfg"]["dir"]: 0 for v in variants}
+    rebuilt_ars = {v["cfg"]["dir"]: 0 for v in variants}
+
+    # Single flattened ThreadPoolExecutor across all 5 MULTILIBS variants
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        # Phase 1: Assemble & compile all stale objects across all variants concurrently
+        compile_futs = []
+        for v in variants:
+            subdir = v["cfg"]["dir"]
+            for cmd_prefix, obj_path, max_dep_mt in v["compile_jobs"]:
+                if not is_fresh(obj_path, max_dep_mt, force=force):
+                    compile_futs.append((subdir, pool.submit(run_atomic_tool, cmd_prefix, obj_path)))
+        for subdir, fut in compile_futs:
+            fut.result()
+            rebuilt_objs[subdir] += 1
+
+        # Phase 2: Archive all stale libraries across all variants concurrently
+        archive_futs = []
+        for v in variants:
+            subdir = v["cfg"]["dir"]
+            for lib_path, objs, base_mt in v["archives"]:
+                max_obj_mt = max([base_mt] + [mtime_ns(o) for o in objs])
+                if not is_fresh(lib_path, max_obj_mt, force=force):
+                    archive_futs.append((subdir, pool.submit(archive_atomic, lib_path, objs)))
+        for subdir, fut in archive_futs:
+            fut.result()
+            rebuilt_ars[subdir] += 1
+
+    # Phase 3: Incrementally install updated libraries & headers into multilib sysroot directories
+    total_copied = 0
+    for v in variants:
+        cfg = v["cfg"]
+        subdir = cfg["dir"]
+        sysroot_dir = os.path.join(RUNTIMES_ROOT, subdir)
+        sysroot_lib = os.path.join(sysroot_dir, "lib")
+        sysroot_inc = os.path.join(sysroot_dir, "include")
+        os.makedirs(sysroot_lib, exist_ok=True)
+        copied_libs = 0
+        for src_f, dst_name in v["install_files"]:
+            if copy_file_if_newer(src_f, os.path.join(sysroot_lib, dst_name), force=force):
+                copied_libs += 1
+        copied_hdrs = sync_headers(sysroot_inc, force=force)
+        total_copied += copied_libs + copied_hdrs
+        print(
+            f"[c-runtime] {subdir} ({cfg['triple']}, -mcpu={cfg['cpu']}): "
+            f"{rebuilt_objs[subdir]} compiled, {rebuilt_ars[subdir]} archived, "
+            f"{copied_libs} libs + {copied_hdrs} headers synced"
+        )
 
     yaml_path = os.path.join(RUNTIMES_ROOT, "multilib.yaml")
-    with open(yaml_path, "w", encoding="utf-8") as f:
-        f.write(MULTILIB_YAML)
+    yaml_updated = write_text_if_changed(yaml_path, MULTILIB_YAML, force=force)
 
     # Ensure build/llvm-rustc/bin/ld.lld exists for in-tree driver invocations
     ld_lld = os.path.join(LLVM_BIN, "ld.lld")
     if not os.path.lexists(ld_lld) and os.path.exists(os.path.join(LLVM_BIN, "lld")):
         os.symlink("lld", ld_lld)
 
+    dt = time.monotonic() - t0
     print(
-        f"[c-runtime] Installed {len(MULTILIBS)} multilib variants + multilib.yaml "
-        f"into {RUNTIMES_ROOT}"
+        f"[c-runtime] Synced {len(MULTILIBS)} multilib variants "
+        f"(multilib.yaml {'updated' if yaml_updated else 'up-to-date'}, "
+        f"{sum(rebuilt_objs.values())} objs, {sum(rebuilt_ars.values())} archives, "
+        f"{total_copied} files copied) into {RUNTIMES_ROOT} in {dt:.2f}s"
     )
 
 
