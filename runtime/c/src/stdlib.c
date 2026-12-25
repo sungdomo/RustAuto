@@ -10,67 +10,279 @@
 extern char __HEAP_BEGIN[];
 extern char __HEAP_END[];
 
+/*
+ * Segregated power-of-two free-list allocator with O(1) boundary-tag coalescing.
+ *
+ * Physical block layout (all headers and payloads are 8-byte aligned):
+ *   [HeapBlock header: prev_size, size_flags] [payload: >= 2 * sizeof(void *)]
+ *
+ * - size_flags stores the 8-byte-aligned payload size in the upper bits and
+ *   FREE (bit 0) / PREV_FREE (bit 1) in the low 3 bits.
+ * - Free blocks store intrusive doubly-linked FreeNode pointers in their payload
+ *   and mirror their payload size into next_block(b)->prev_size.
+ * - An allocated zero-size epilogue header terminates the heap so every real
+ *   block has a valid physical successor without bounds checks.
+ */
 typedef struct HeapBlock {
-  size_t size;
-  int free;
-  struct HeapBlock *next;
-  struct HeapBlock *prev;
+  size_t prev_size;
+  size_t size_flags;
 } HeapBlock;
 
-static HeapBlock *g_heap_head;
+typedef struct FreeNode {
+  struct FreeNode *next;
+  struct FreeNode *prev;
+} FreeNode;
+
+#define HEAP_FLAG_FREE      ((size_t)1u)
+#define HEAP_FLAG_PREV_FREE ((size_t)2u)
+#define HEAP_FLAG_MASK      ((size_t)7u)
+#define HEAP_HDR_SIZE       sizeof(HeapBlock)
+#define HEAP_MIN_PAYLOAD    (2u * sizeof(void *))
+#define HEAP_NUM_BINS       28u
+#define HEAP_SAME_BIN_PROBE 4u
+
+_Static_assert((sizeof(HeapBlock) & 7u) == 0u,
+               "HeapBlock header must be 8-byte aligned");
+_Static_assert(sizeof(FreeNode) <= HEAP_MIN_PAYLOAD,
+               "FreeNode must fit in minimum free-block payload");
+_Static_assert((HEAP_MIN_PAYLOAD & 7u) == 0u,
+               "Minimum payload size must be 8-byte aligned");
+
+static FreeNode *g_free_bins[HEAP_NUM_BINS];
+static uint32_t g_nonempty_mask;
+static int g_heap_initialized;
 static rustauto_spinlock_t g_heap_lock = RUSTAUTO_SPINLOCK_INIT;
 
-static size_t align8(size_t n) { return (n + 7u) & ~(size_t)7u; }
+static int align8_checked(size_t n, size_t *out) {
+  if (n > SIZE_MAX - 7u)
+    return 0;
+  *out = (n + 7u) & ~(size_t)7u;
+  return 1;
+}
+
+static int request_size_checked(size_t size, size_t *out) {
+  size_t need;
+  if (!align8_checked(size, &need))
+    return 0;
+  *out = need < HEAP_MIN_PAYLOAD ? HEAP_MIN_PAYLOAD : need;
+  return 1;
+}
+
+static size_t block_size(const HeapBlock *b) {
+  return b->size_flags & ~HEAP_FLAG_MASK;
+}
+
+static int block_is_free(const HeapBlock *b) {
+  return (b->size_flags & HEAP_FLAG_FREE) != 0u;
+}
+
+static int block_is_prev_free(const HeapBlock *b) {
+  return (b->size_flags & HEAP_FLAG_PREV_FREE) != 0u;
+}
+
+static void *block_payload(HeapBlock *b) {
+  return (uint8_t *)b + HEAP_HDR_SIZE;
+}
+
+static HeapBlock *payload_to_block(void *ptr) {
+  return (HeapBlock *)((uint8_t *)ptr - HEAP_HDR_SIZE);
+}
+
+static HeapBlock *next_block(HeapBlock *b) {
+  return (HeapBlock *)((uint8_t *)b + HEAP_HDR_SIZE + block_size(b));
+}
+
+static HeapBlock *prev_block(HeapBlock *b) {
+  return (HeapBlock *)((uint8_t *)b - HEAP_HDR_SIZE - b->prev_size);
+}
+
+/* Map payload size (>= 8) to power-of-two bin index in [0, HEAP_NUM_BINS - 1]. */
+static unsigned size_to_bin(size_t size) {
+  if (size <= 8u)
+    return 0u;
+  if (size >= ((size_t)8u << (HEAP_NUM_BINS - 1u)))
+    return HEAP_NUM_BINS - 1u;
+  uint32_t v = (uint32_t)(size >> 3u);
+  unsigned bin = 0u;
+  if (v >= 0x10000u) {
+    bin += 16u;
+    v >>= 16u;
+  }
+  if (v >= 0x00100u) {
+    bin += 8u;
+    v >>= 8u;
+  }
+  if (v >= 0x00010u) {
+    bin += 4u;
+    v >>= 4u;
+  }
+  if (v >= 0x00004u) {
+    bin += 2u;
+    v >>= 2u;
+  }
+  if (v >= 0x00002u)
+    bin += 1u;
+  return bin;
+}
+
+/* Count trailing zeros for non-zero 32-bit mask without libcall dependencies. */
+static unsigned ctz32(uint32_t x) {
+  unsigned n = 0u;
+  if ((x & 0x0000FFFFu) == 0u) {
+    n += 16u;
+    x >>= 16u;
+  }
+  if ((x & 0x000000FFu) == 0u) {
+    n += 8u;
+    x >>= 8u;
+  }
+  if ((x & 0x0000000Fu) == 0u) {
+    n += 4u;
+    x >>= 4u;
+  }
+  if ((x & 0x00000003u) == 0u) {
+    n += 2u;
+    x >>= 2u;
+  }
+  if ((x & 0x00000001u) == 0u)
+    n += 1u;
+  return n;
+}
+
+static void free_list_insert(HeapBlock *b) {
+  unsigned bin = size_to_bin(block_size(b));
+  FreeNode *node = (FreeNode *)block_payload(b);
+  FreeNode *head = g_free_bins[bin];
+  node->prev = NULL;
+  node->next = head;
+  if (head)
+    head->prev = node;
+  g_free_bins[bin] = node;
+  g_nonempty_mask |= ((uint32_t)1u << bin);
+}
+
+static void free_list_remove(HeapBlock *b) {
+  unsigned bin = size_to_bin(block_size(b));
+  FreeNode *node = (FreeNode *)block_payload(b);
+  if (node->prev)
+    node->prev->next = node->next;
+  else
+    g_free_bins[bin] = node->next;
+  if (node->next)
+    node->next->prev = node->prev;
+  if (!g_free_bins[bin])
+    g_nonempty_mask &= ~((uint32_t)1u << bin);
+}
+
+static void mark_block_free(HeapBlock *b, size_t sz) {
+  size_t prev_flag = b->size_flags & HEAP_FLAG_PREV_FREE;
+  b->size_flags = sz | prev_flag | HEAP_FLAG_FREE;
+  HeapBlock *next = next_block(b);
+  next->prev_size = sz;
+  next->size_flags |= HEAP_FLAG_PREV_FREE;
+}
+
+static void mark_block_allocated(HeapBlock *b, size_t sz) {
+  size_t prev_flag = b->size_flags & HEAP_FLAG_PREV_FREE;
+  b->size_flags = sz | prev_flag;
+  HeapBlock *next = next_block(b);
+  next->size_flags &= ~HEAP_FLAG_PREV_FREE;
+}
 
 static void heap_init(void) {
-  if (g_heap_head)
+  if (g_heap_initialized)
     return;
+  g_heap_initialized = 1;
   uintptr_t begin = ((uintptr_t)__HEAP_BEGIN + 7u) & ~(uintptr_t)7u;
   uintptr_t end = (uintptr_t)__HEAP_END & ~(uintptr_t)7u;
-  size_t hdr = align8(sizeof(HeapBlock));
-  if (end <= begin + hdr)
+  if (end <= begin || (size_t)(end - begin) < 2u * HEAP_HDR_SIZE + HEAP_MIN_PAYLOAD)
     return;
+  size_t init_size = (size_t)(end - begin) - 2u * HEAP_HDR_SIZE;
   HeapBlock *b = (HeapBlock *)begin;
-  b->size = (size_t)(end - begin - hdr);
-  b->free = 1;
-  b->next = NULL;
-  b->prev = NULL;
-  g_heap_head = b;
+  b->prev_size = 0u;
+  b->size_flags = init_size | HEAP_FLAG_FREE;
+
+  HeapBlock *epilogue = next_block(b);
+  epilogue->prev_size = init_size;
+  epilogue->size_flags = HEAP_FLAG_PREV_FREE;
+
+  free_list_insert(b);
 }
 
 static void split_block(HeapBlock *b, size_t need) {
-  size_t hdr = align8(sizeof(HeapBlock));
-  if (b->size >= need + hdr + 8u) {
-    HeapBlock *nb = (HeapBlock *)((uint8_t *)b + hdr + need);
-    nb->size = b->size - need - hdr;
-    nb->free = 1;
-    nb->next = b->next;
-    nb->prev = b;
-    if (nb->next)
-      nb->next->prev = nb;
-    b->size = need;
-    b->next = nb;
+  size_t sz = block_size(b);
+  if (sz >= need && sz - need >= HEAP_HDR_SIZE + HEAP_MIN_PAYLOAD) {
+    size_t prev_flag = b->size_flags & HEAP_FLAG_PREV_FREE;
+    b->size_flags = need | prev_flag;
+
+    HeapBlock *nb = (HeapBlock *)((uint8_t *)b + HEAP_HDR_SIZE + need);
+    size_t rem = sz - need - HEAP_HDR_SIZE;
+    nb->prev_size = 0u;
+    nb->size_flags = rem | HEAP_FLAG_FREE;
+
+    HeapBlock *succ = next_block(nb);
+    if (block_is_free(succ)) {
+      free_list_remove(succ);
+      rem += HEAP_HDR_SIZE + block_size(succ);
+    }
+    mark_block_free(nb, rem);
+    free_list_insert(nb);
+  } else {
+    mark_block_allocated(b, sz);
   }
 }
 
 static void *malloc_unlocked(size_t size) {
-  if (size == 0)
+  if (size == 0u)
+    return NULL;
+  size_t need;
+  if (!request_size_checked(size, &need))
     return NULL;
   heap_init();
-  size_t need = align8(size);
-  size_t hdr = align8(sizeof(HeapBlock));
-  for (HeapBlock *b = g_heap_head; b; b = b->next) {
-    if (b->free && b->size >= need) {
-      split_block(b, need);
-      b->free = 0;
-      return (uint8_t *)b + hdr;
+  unsigned bin = size_to_bin(need);
+  HeapBlock *best = NULL;
+
+  /* 1. Bounded O(1) probe in the target size-class bin. */
+  if (g_nonempty_mask & ((uint32_t)1u << bin)) {
+    FreeNode *node = g_free_bins[bin];
+    for (unsigned probes = 0u; node && probes < HEAP_SAME_BIN_PROBE;
+         node = node->next, ++probes) {
+      HeapBlock *cand = payload_to_block(node);
+      if (block_size(cand) >= need) {
+        best = cand;
+        break;
+      }
     }
   }
-  return NULL;
+
+  /* 2. O(1) bitmask lookup of the smallest strictly larger non-empty bin. */
+  if (!best) {
+    uint32_t higher = g_nonempty_mask & (~(uint32_t)0u << (bin + 1u));
+    if (higher != 0u) {
+      unsigned hbin = ctz32(higher);
+      best = payload_to_block(g_free_bins[hbin]);
+    } else if (g_nonempty_mask & ((uint32_t)1u << bin)) {
+      /* Last-resort scan of target bin only when no larger bin is available. */
+      for (FreeNode *node = g_free_bins[bin]; node; node = node->next) {
+        HeapBlock *cand = payload_to_block(node);
+        if (block_size(cand) >= need) {
+          best = cand;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!best)
+    return NULL;
+
+  free_list_remove(best);
+  split_block(best, need);
+  return block_payload(best);
 }
 
 void *malloc(size_t size) {
-  if (size == 0)
+  if (size == 0u)
     return NULL;
   rustauto_spin_lock(&g_heap_lock);
   void *p = malloc_unlocked(size);
@@ -81,7 +293,7 @@ void *malloc(size_t size) {
 }
 
 void *calloc(size_t nmemb, size_t size) {
-  if (nmemb == 0 || size == 0)
+  if (nmemb == 0u || size == 0u)
     return NULL;
   if (nmemb > (size_t)-1 / size) {
     errno = ENOMEM;
@@ -97,23 +309,24 @@ void *calloc(size_t nmemb, size_t size) {
 static void free_unlocked(void *ptr) {
   if (!ptr)
     return;
-  size_t hdr = align8(sizeof(HeapBlock));
-  HeapBlock *b = (HeapBlock *)((uint8_t *)ptr - hdr);
-  b->free = 1;
-  if (b->next && b->next->free) {
-    HeapBlock *n = b->next;
-    b->size += hdr + n->size;
-    b->next = n->next;
-    if (b->next)
-      b->next->prev = b;
+  HeapBlock *b = payload_to_block(ptr);
+  size_t sz = block_size(b);
+
+  HeapBlock *next = next_block(b);
+  if (block_is_free(next)) {
+    free_list_remove(next);
+    sz += HEAP_HDR_SIZE + block_size(next);
   }
-  if (b->prev && b->prev->free) {
-    HeapBlock *p = b->prev;
-    p->size += hdr + b->size;
-    p->next = b->next;
-    if (p->next)
-      p->next->prev = p;
+
+  if (block_is_prev_free(b)) {
+    HeapBlock *prev = prev_block(b);
+    free_list_remove(prev);
+    sz += HEAP_HDR_SIZE + block_size(prev);
+    b = prev;
   }
+
+  mark_block_free(b, sz);
+  free_list_insert(b);
 }
 
 void free(void *ptr) {
@@ -127,25 +340,28 @@ void free(void *ptr) {
 void *realloc(void *ptr, size_t size) {
   if (!ptr)
     return malloc(size);
-  if (size == 0) {
+  if (size == 0u) {
     free(ptr);
     return NULL;
   }
+  size_t need;
+  if (!request_size_checked(size, &need)) {
+    errno = ENOMEM;
+    return NULL;
+  }
   rustauto_spin_lock(&g_heap_lock);
-  size_t hdr = align8(sizeof(HeapBlock));
-  HeapBlock *b = (HeapBlock *)((uint8_t *)ptr - hdr);
-  size_t need = align8(size);
-  if (b->size >= need) {
+  HeapBlock *b = payload_to_block(ptr);
+  size_t sz = block_size(b);
+  if (sz >= need) {
     split_block(b, need);
     rustauto_spin_unlock(&g_heap_lock);
     return ptr;
   }
-  if (b->next && b->next->free && b->size + hdr + b->next->size >= need) {
-    HeapBlock *n = b->next;
-    b->size += hdr + n->size;
-    b->next = n->next;
-    if (b->next)
-      b->next->prev = b;
+  HeapBlock *n = next_block(b);
+  if (block_is_free(n) && sz + HEAP_HDR_SIZE + block_size(n) >= need) {
+    free_list_remove(n);
+    size_t combined = sz + HEAP_HDR_SIZE + block_size(n);
+    b->size_flags = combined | (b->size_flags & HEAP_FLAG_PREV_FREE);
     split_block(b, need);
     rustauto_spin_unlock(&g_heap_lock);
     return ptr;
@@ -156,7 +372,7 @@ void *realloc(void *ptr, size_t size) {
     errno = ENOMEM;
     return NULL;
   }
-  memcpy(np, ptr, b->size);
+  memcpy(np, ptr, sz);
   free_unlocked(ptr);
   rustauto_spin_unlock(&g_heap_lock);
   return np;

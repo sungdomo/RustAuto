@@ -156,7 +156,9 @@ mod tests {
             ("tricore-tc162-unknown-none-eabi.json", Architecture::TriCore, CpuProfile::Tc162),
             ("tricore-tc18-unknown-none-eabi.json", Architecture::TriCore, CpuProfile::Tc18),
             ("rh850-g3m-unknown-none-eabi.json", Architecture::Rh850, CpuProfile::G3m),
+            ("rh850-g3m-unknown-none-ccrh.json", Architecture::Rh850, CpuProfile::G3m),
             ("rh850-g4mh-unknown-none-eabi.json", Architecture::Rh850, CpuProfile::G4mh),
+            ("rh850-g4mh-unknown-none-ccrh.json", Architecture::Rh850, CpuProfile::G4mh),
         ];
 
         for (file, exp_arch, exp_profile) in expected {
@@ -202,5 +204,15 @@ mod tests {
         }"#;
         let err = validate_spec_str(bad).unwrap_err();
         assert!(err.contains("little"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_deeply_nested_spec_without_stack_overflow() {
+        let deep = format!("{}{}", "[".repeat(50_000), "]".repeat(50_000));
+        let err = validate_spec_str(&deep).unwrap_err();
+        assert!(
+            err.contains(&json::MAX_JSON_DEPTH.to_string()),
+            "unexpected error: {err}"
+        );
     }
 }
