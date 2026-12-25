@@ -15,19 +15,22 @@ import argparse
 import os
 import re
 import shutil
-import socket
 import struct
 import subprocess
 import sys
-import time
 from pathlib import Path
+
+from hil_common import (
+    DSPR0_RANGE_VENDOR,
+    MAILBOX_ADDR,
+    WinIdeaSession,
+    add_winidea_args,
+    parse_elf32,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_DIR = ROOT / "build" / "vendor-abi"
 TEST_DIR = ROOT / "tests" / "vendor-abi"
-MAILBOX_ADDR = 0x70030000
-PSPR0_RANGE = (0x70100000, 0x70110000)
-DSPR0_RANGE = (0x70020000, 0x70038000)
 
 DEFAULT_AURIX_GCC = "/mnt/data/BSPs/Infineon/aurixgcc_03-2026/bin/tricore-elf-gcc"
 DEFAULT_AURIX_LD = "/mnt/data/BSPs/Infineon/aurixgcc_03-2026/bin/tricore-elf-ld"
@@ -66,64 +69,6 @@ def run(cmd: list[str], allow_fail: bool = False) -> subprocess.CompletedProcess
     return proc
 
 
-def in_ram(addr: int, size: int) -> bool:
-    end = addr + size
-    return any(addr >= lo and end <= hi for lo, hi in (PSPR0_RANGE, DSPR0_RANGE))
-
-
-def parse_elf32(path: Path, check_ram: bool = False):
-    data = path.read_bytes()
-    if data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
-        raise ValueError(f"{path} is not ELF32 little-endian")
-    e_entry, e_phoff, e_shoff = struct.unpack_from("<III", data, 24)
-    e_phentsize, e_phnum, e_shentsize, e_shnum, _e_shstrndx = struct.unpack_from(
-        "<HHHHH", data, 42
-    )
-    segs = []
-    for i in range(e_phnum):
-        p_type, p_offset, _va, p_paddr, p_filesz, p_memsz, _fl, _al = struct.unpack_from(
-            "<IIIIIIII", data, e_phoff + i * e_phentsize
-        )
-        if p_type == 1:
-            if check_ram and not in_ram(p_paddr, p_memsz):
-                raise RuntimeError(
-                    f"Non-RAM PT_LOAD in {path}: paddr=0x{p_paddr:08x} memsz=0x{p_memsz:x}"
-                )
-            if p_filesz > 0:
-                segs.append((p_paddr, data[p_offset : p_offset + p_filesz], p_memsz))
-
-    syms: dict[str, tuple[int, int]] = {}
-    for i in range(e_shnum):
-        sh_name, sh_type, _f, _a, sh_off, sh_sz, sh_link, _i, _al, sh_es = struct.unpack_from(
-            "<IIIIIIIIII", data, e_shoff + i * e_shentsize
-        )
-        if sh_type == 2 and sh_es == 16 and sh_link < e_shnum:
-            str_off, str_sz = struct.unpack_from("<II", data, e_shoff + sh_link * e_shentsize + 16)
-            strtab = data[str_off : str_off + str_sz]
-            for pos in range(sh_off, sh_off + sh_sz, 16):
-                st_name, st_value, st_size, _inf, _oth, _shn = struct.unpack_from(
-                    "<IIIBBH", data, pos
-                )
-                s_end = strtab.find(b"\x00", st_name)
-                if s_end != -1:
-                    name = strtab[st_name:s_end].decode("utf-8", errors="ignore")
-                    if name:
-                        syms[name] = (st_value, st_size)
-    return e_entry, segs, syms
-
-
-def port_open(host: str, port: int) -> bool:
-    try:
-        with socket.create_connection((host, port), timeout=0.3):
-            return True
-    except OSError:
-        return False
-
-
-def to_wine_path(path: str) -> str:
-    return "Z:" + os.path.abspath(path).replace("/", "\\")
-
-
 def run_tricore_hil(
     elf_path: Path,
     workspace: str,
@@ -134,78 +79,41 @@ def run_tricore_hil(
     reboot_flash: bool,
     timeout_ms: int,
 ) -> tuple[int, int, int, list[int]]:
-    import isystem.connect as ic
+    elf = parse_elf32(
+        elf_path,
+        check_ram=True,
+        dspr0_range=DSPR0_RANGE_VENDOR,
+        symbols=("_halt",),
+    )
+    halt_addr = elf.symbols["_halt"]
 
-    proc = None
-    cmgr = None
-    try:
-        if not port_open(host, port):
-            if not launch:
-                raise RuntimeError(f"winIDEA not listening on {host}:{port}")
-            env = os.environ.copy()
-            env.setdefault("DISPLAY", ":0")
-            proc = subprocess.Popen(
-                [winidea, to_wine_path(workspace)],
-                cwd="/tmp",
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            for _ in range(60):
-                if port_open(host, port):
-                    break
-                time.sleep(0.5)
-            else:
-                raise RuntimeError(f"Timed out waiting for winIDEA TCP {port}")
+    with WinIdeaSession(
+        workspace=workspace,
+        winidea=winidea,
+        host=host,
+        port=port,
+        launch=launch,
+    ) as session:
+        session.halt_cpu0(reset=True)
+        session.write_segments(elf.segments)
+        session.zero_mailbox(64)
+        session.set_entry(elf.entry)
 
-        cmgr = ic.ConnectionMgr()
-        cmgr.connect(host, port)
-        sess = ic.CSessionCtrl(cmgr)
-        ec = ic.CExecutionController(cmgr)
-        dc = ic.CDataController(cmgr)
-        sess.begin_attach()
-
-        entry, segs, syms = parse_elf32(elf_path, check_ram=True)
-        halt_addr = syms["_halt"][0]
-        ec.reset()
-        ec.waitUntilStopped(5000)
-
-        for paddr, blob, _memsz in segs:
-            dc.writeMemory(ic.IConnectDebug.fMonitor, 0, paddr, len(blob), 1, ic.VectorBYTE(blob))
-        dc.writeMemory(
-            ic.IConnectDebug.fMonitor, 0, MAILBOX_ADDR, 64, 1, ic.VectorBYTE(bytes(64))
-        )
-        dc.writeRegister(ic.IConnectDebug.fMonitor, "PSW", ic.CValueType(32, 0x00000B80))
-        dc.writeRegister(ic.IConnectDebug.fMonitor, "PC", ic.CValueType(32, entry))
-
-        ec.runUntilAddress(0, halt_addr)
-        stopped = ec.waitUntilStopped(timeout_ms)
-        pc_post = dc.readRegister(ic.IConnectDebug.fMonitor, "PC").getLong() & 0xFFFFFFFF
+        stopped = session.run_to_halt(halt_addr, timeout_ms, allow_fallback=False)
+        pc_post = session.read_register("PC")
         if not stopped or pc_post != halt_addr:
             raise RuntimeError(
                 f"Failed to stop at _halt=0x{halt_addr:08x} (stopped={stopped}, PC=0x{pc_post:08x})"
             )
 
-        raw = bytes(dc.readMemory(ic.IConnectDebug.fMonitor, 0, MAILBOX_ADDR, 64, 1))[:64]
+        raw = session.read_memory(MAILBOX_ADDR, 64)
         words = struct.unpack("<16I", raw)
         magic, pass_mask, fail_mask = words[0], words[1], words[2]
         values = list(words[3:13])
 
         if reboot_flash:
-            ec.resetAndRun()
+            session.reboot_flash()
         return magic, pass_mask, fail_mask, values
-    finally:
-        if cmgr is not None:
-            try:
-                cmgr.disconnect(0)
-            except Exception:
-                pass
-        if proc is not None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
 
 
 def extract_asm_fn(asm: str, name: str) -> str:
@@ -216,13 +124,7 @@ def extract_asm_fn(asm: str, name: str) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Real Vendor ABI Interop Test Suite")
     ap.add_argument("--hil", action="store_true", help="Run TriCore ELF live on TC4D9XP")
-    ap.add_argument("--workspace", default=os.path.expanduser("~/Documents/RustAuto.xjrf"))
-    ap.add_argument("--winidea", default="/snap/bin/winidea")
-    ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=5315)
-    ap.add_argument("--launch", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--reboot-flash", action="store_true")
-    ap.add_argument("--timeout-ms", type=int, default=10000)
+    add_winidea_args(ap, default_timeout_ms=10000, include_reboot_flash=True)
     ap.add_argument("--out", default=str(ROOT / "qualification" / "ABI_INTEROP.md"))
     args = ap.parse_args()
 
@@ -266,7 +168,7 @@ def main() -> int:
          str(TEST_DIR / "tc_rustauto_side.rs"), "-o", str(tc_rustc_o)])
     run([aurix_ld, "--mcpu=tc18", "-T", str(ROOT / "bsp" / "tricore-tc4xx" / "ram-hil.x"),
          str(tc_start_o), str(tc_rustc_o), str(tc_clang_o), str(tc_gcc_o), "-o", str(tc_elf)])
-    parse_elf32(tc_elf, check_ram=True)
+    parse_elf32(tc_elf, check_ram=True, dspr0_range=DSPR0_RANGE_VENDOR)
     print(f"[TC1.8 ELF OK] Linked 3-way ELF {tc_elf} (strict RAM-only PT_LOAD)")
 
     tc_results = None

@@ -16,14 +16,21 @@ buffer, merges via `llvm-profdata`, and verifies:
 from __future__ import annotations
 
 import argparse
-import os
 import re
+import socket
 import struct
 import subprocess
 import tempfile
 import time
-import socket
 from pathlib import Path
+
+from hil_common import (
+    DSPR0_RANGE_VENDOR,
+    MAILBOX_ADDR as HIL_MBOX_ADDR,
+    WinIdeaSession,
+    add_winidea_args,
+    parse_elf32,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_DIR = ROOT / "build" / "mcdc"
@@ -36,7 +43,6 @@ LLVM_NM = ROOT / "build" / "llvm-rustc" / "bin" / "llvm-nm"
 LLVM_PROFDATA = ROOT / "build" / "toolchain" / "bin" / "llvm-profdata"
 LLVM_COV = ROOT / "build" / "toolchain" / "bin" / "llvm-cov"
 QEMU_TRICORE = "qemu-system-tricore"
-HIL_MBOX_ADDR = 0x70030000
 
 
 def run(cmd: list[str], cwd: Path = ROOT) -> subprocess.CompletedProcess:
@@ -268,99 +274,52 @@ def check_coverage(elf: Path, profraw: Path, label: str, expect_full: bool) -> f
 
 def run_hil_mcdc(elf: Path, profraw: Path, workspace: str, winidea: str, host: str, port: int,
                  launch: bool, reboot_flash: bool, timeout_ms: int) -> None:
-    import isystem.connect as ic
-
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("illd", ROOT / "scripts" / "test-illd-interop.py")
-    illd = importlib.util.module_from_spec(spec)
-    assert spec and spec.loader
-    spec.loader.exec_module(illd)
-
-    proc = None
-    cmgr = None
-    try:
-        if not illd.port_open(host, port):
-            if not launch:
-                raise RuntimeError(f"winIDEA not listening on {host}:{port}")
-            env = os.environ.copy()
-            env.setdefault("DISPLAY", ":0")
-            proc = subprocess.Popen(
-                [winidea, illd.to_wine_path(workspace)],
-                cwd="/tmp", env=env,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            for _ in range(60):
-                if illd.port_open(host, port):
-                    break
-                time.sleep(0.5)
-        cmgr = ic.ConnectionMgr()
-        cmgr.connect(host, port)
-        sess = ic.CSessionCtrl(cmgr)
-        exec_c = ic.CExecutionController(cmgr)
-        data_c = ic.CDataController(cmgr)
-        sess.begin_attach()
-        exec_c.reset()
-        exec_c.waitUntilStopped(5000)
-        e_entry, segs = illd.parse_elf32(elf, check_ram=True)
-        for paddr, payload, memsz in segs:
-            data_c.writeMemory(
-                ic.IConnectDebug.fMonitor, 0, paddr, len(payload), 1, ic.VectorBYTE(payload)
-            )
-            if memsz > len(payload):
-                data_c.writeMemory(
-                    ic.IConnectDebug.fMonitor, 0, paddr + len(payload),
-                    memsz - len(payload), 1, ic.VectorBYTE(bytes(memsz - len(payload))),
-                )
-        data_c.writeMemory(
-            ic.IConnectDebug.fMonitor, 0, HIL_MBOX_ADDR, 16, 1, ic.VectorBYTE(bytes(16))
-        )
-        data_c.writeRegister(ic.IConnectDebug.fMonitor, "PSW", ic.CValueType(32, 0x00000B80))
-        data_c.writeRegister(ic.IConnectDebug.fMonitor, "PC", ic.CValueType(32, e_entry))
+    elf_info = parse_elf32(
+        elf,
+        check_ram=True,
+        dspr0_range=DSPR0_RANGE_VENDOR,
+        symbols=("_halt", "g_prof_buf"),
+    )
+    halt_addr = elf_info.symbols.get("_halt")
+    if halt_addr is None:
         halt_addr = find_sym(elf, "_halt")
-        stopped = False
-        try:
-            exec_c.runUntilAddress(0, halt_addr)
-            stopped = exec_c.waitUntilStopped(timeout_ms)
-        except Exception:
-            pass
-        if not stopped:
-            exec_c.run()
-            stopped = exec_c.waitUntilStopped(min(timeout_ms, 500))
-            if not stopped:
-                time.sleep(0.5)
-                exec_c.stop()
-                exec_c.waitUntilStopped(2000)
-        mb_raw = bytes(data_c.readMemory(ic.IConnectDebug.fMonitor, 0, HIL_MBOX_ADDR, 16, 1))[:16]
+    buf_addr = elf_info.symbols.get("g_prof_buf")
+    if buf_addr is None:
+        buf_addr = find_sym(elf, "g_prof_buf")
+
+    with WinIdeaSession(
+        workspace=workspace,
+        winidea=winidea,
+        host=host,
+        port=port,
+        launch=launch,
+    ) as session:
+        session.halt_cpu0(reset=True)
+        session.write_segments(elf_info.segments, zero_bss=True)
+        session.zero_mailbox(16, addr=HIL_MBOX_ADDR)
+        session.set_entry(elf_info.entry)
+        session.run_to_halt(
+            halt_addr,
+            timeout_ms,
+            fallback_wait_ms=min(timeout_ms, 500),
+            fallback_sleep_s=0.5,
+            log_note=False,
+        )
+        mb_raw = session.read_memory(HIL_MBOX_ADDR, 16)
         magic, sz, _r, ok = struct.unpack("<IIII", mb_raw)
         assert magic == 0xC0DE0010 and ok == 1 and 128 <= sz <= 16384, (
             f"MC/DC HIL mailbox error: magic=0x{magic:08x} sz={sz} ok={ok}"
         )
-        buf_addr = find_sym(elf, "g_prof_buf")
-        pb_raw = bytes(data_c.readMemory(ic.IConnectDebug.fMonitor, 0, buf_addr, sz, 1))[:sz]
+        pb_raw = session.read_memory(buf_addr, sz)
         profraw.write_bytes(pb_raw)
         if reboot_flash:
-            exec_c.reset()
-            exec_c.run()
-    finally:
-        if cmgr is not None:
-            try:
-                cmgr.disconnect()
-            except Exception:
-                pass
-        if proc is not None:
-            proc.terminate()
+            session.reboot_flash()
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--hil", action="store_true")
-    ap.add_argument("--workspace", default=os.path.expanduser("~/Documents/RustAuto.xjrf"))
-    ap.add_argument("--winidea", default="/snap/bin/winidea")
-    ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=5315)
-    ap.add_argument("--launch", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--reboot-flash", action="store_true")
-    ap.add_argument("--timeout-ms", type=int, default=5000)
+    add_winidea_args(ap, default_timeout_ms=5000, include_reboot_flash=True)
     args = ap.parse_args()
 
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
