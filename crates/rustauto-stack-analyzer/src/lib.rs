@@ -4,15 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
-pub const EM_V800: u16 = 36;
-pub const EM_TRICORE: u16 = 44;
-const ET_REL: u16 = 1;
-const SHT_SYMTAB: u32 = 2;
-const SHT_STRTAB: u32 = 3;
-const SHT_RELA: u32 = 4;
-const SHT_PROGBITS: u32 = 1;
-const SHF_EXECINSTR: u32 = 0x4;
-const STT_FUNC: u8 = 2;
+pub use rustauto_elf::{EM_TRICORE, EM_V800};
+use rustauto_elf::{
+    ET_REL, Elf32Shdr, Elf32Sym, SHF_EXECINSTR, SHT_PROGBITS, SHT_RELA, STT_FUNC, parse_elf32,
+    parse_elf32_sections, parse_elf32_symbols, read_u32_le,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StackSizeSource {
@@ -209,66 +205,12 @@ impl AnalysisReport {
     }
 }
 
-#[derive(Clone)]
-struct SectionHeader {
-    name: String,
-    sh_type: u32,
-    sh_flags: u32,
-    sh_addr: u32,
-    sh_offset: u32,
-    sh_size: u32,
-    sh_link: u32,
-    sh_info: u32,
-    sh_entsize: u32,
-}
-
-#[derive(Clone)]
-struct ElfSym {
-    name: String,
-    value: u32,
-    size: u32,
-    st_type: u8,
-    shndx: u16,
-}
-
-fn rd_u16(b: &[u8], off: usize) -> Result<u16, String> {
-    let end = off
-        .checked_add(2)
-        .ok_or_else(|| format!("truncated u16 at {off}"))?;
-    let s = b
-        .get(off..end)
-        .ok_or_else(|| format!("truncated u16 at {off}"))?;
-    Ok(u16::from_le_bytes([s[0], s[1]]))
-}
-
-fn rd_u32(b: &[u8], off: usize) -> Result<u32, String> {
-    let end = off
-        .checked_add(4)
-        .ok_or_else(|| format!("truncated u32 at {off}"))?;
-    let s = b
-        .get(off..end)
-        .ok_or_else(|| format!("truncated u32 at {off}"))?;
-    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
 fn section_slice<'a>(bytes: &'a [u8], off: u32, size: u32, err: &str) -> Result<&'a [u8], String> {
     let start = off as usize;
     let end = start
         .checked_add(size as usize)
         .ok_or_else(|| err.to_string())?;
     bytes.get(start..end).ok_or_else(|| err.to_string())
-}
-
-fn cstr(tab: &[u8], off: usize) -> String {
-    if off >= tab.len() {
-        return String::new();
-    }
-    let end = tab[off..]
-        .iter()
-        .position(|&c| c == 0)
-        .map(|i| off + i)
-        .unwrap_or(tab.len());
-    String::from_utf8_lossy(&tab[off..end]).into_owned()
 }
 
 pub fn decode_uleb128(data: &[u8], pos: &mut usize) -> Result<u64, String> {
@@ -1573,14 +1515,14 @@ fn parse_indirect_key(key: &str) -> (&str, Option<u32>) {
 }
 
 fn extract_elf_budgets(
-    sections: &[SectionHeader],
-    syms: &[ElfSym],
+    sections: &[Elf32Shdr],
+    syms: &[Elf32Sym],
     is_tricore: bool,
 ) -> (Option<u64>, Option<u64>) {
     let sym_addr = |name: &str| -> Option<u32> {
         syms.iter()
             .find(|s| s.name == name)
-            .map(|s| s.value)
+            .map(|s| s.st_value)
     };
 
     let stack_budget = sections
@@ -1635,125 +1577,41 @@ pub fn analyze_elf_with_config(
     bytes: &[u8],
     cfg: &AnalyzerConfig,
 ) -> Result<AnalysisReport, String> {
-    if bytes.len() < 52 || &bytes[0..4] != b"\x7fELF" || bytes[4] != 1 || bytes[5] != 1 {
-        return Err("Expected little-endian ELF32 image".to_string());
-    }
-    let e_type = rd_u16(bytes, 16)?;
-    let e_machine = rd_u16(bytes, 18)?;
+    let (hdr, _) = parse_elf32(bytes)?;
+    let e_type = hdr.e_type;
+    let e_machine = hdr.e_machine;
     if e_machine != EM_TRICORE && e_machine != EM_V800 {
         return Err(format!(
             "Unsupported e_machine {e_machine} (expected EM_TRICORE=44 or EM_V800=36)"
         ));
     }
-    let e_shoff = rd_u32(bytes, 32)? as usize;
-    let e_shentsize = rd_u16(bytes, 46)? as usize;
-    let e_shnum = rd_u16(bytes, 48)? as usize;
-    let e_shstrndx = rd_u16(bytes, 50)? as usize;
-    if e_shoff == 0 || e_shnum == 0 || e_shstrndx >= e_shnum {
-        return Err("ELF is missing section headers".to_string());
-    }
-
-    let shstr_hdr_off = e_shstrndx
-        .checked_mul(e_shentsize)
-        .and_then(|o| e_shoff.checked_add(o))
-        .ok_or_else(|| "ELF section header table offset overflow".to_string())?;
-    let shstr_off = rd_u32(
-        bytes,
-        shstr_hdr_off
-            .checked_add(16)
-            .ok_or_else(|| "ELF section header offset overflow".to_string())?,
-    )?;
-    let shstr_sz = rd_u32(
-        bytes,
-        shstr_hdr_off
-            .checked_add(20)
-            .ok_or_else(|| "ELF section header offset overflow".to_string())?,
-    )?;
-    let shstrtab = section_slice(bytes, shstr_off, shstr_sz, "truncated .shstrtab")?;
-
-    let mut sections = Vec::with_capacity(e_shnum);
-    for i in 0..e_shnum {
-        let base = i
-            .checked_mul(e_shentsize)
-            .and_then(|o| e_shoff.checked_add(o))
-            .ok_or_else(|| "ELF section header offset overflow".to_string())?;
-        let field = |delta: usize| {
-            base.checked_add(delta)
-                .ok_or_else(|| "ELF section header offset overflow".to_string())
-        };
-        sections.push(SectionHeader {
-            name: cstr(shstrtab, rd_u32(bytes, base)? as usize),
-            sh_type: rd_u32(bytes, field(4)?)?,
-            sh_flags: rd_u32(bytes, field(8)?)?,
-            sh_addr: rd_u32(bytes, field(12)?)?,
-            sh_offset: rd_u32(bytes, field(16)?)?,
-            sh_size: rd_u32(bytes, field(20)?)?,
-            sh_link: rd_u32(bytes, field(24)?)?,
-            sh_info: rd_u32(bytes, field(28)?)?,
-            sh_entsize: rd_u32(bytes, field(36)?)?,
-        });
-    }
-
-    let mut syms = Vec::new();
-    for sh in &sections {
-        if sh.sh_type == SHT_SYMTAB && sh.sh_entsize >= 16 {
-            let link_idx = sh.sh_link as usize;
-            if link_idx >= sections.len() || sections[link_idx].sh_type != SHT_STRTAB {
-                continue;
-            }
-            let strtab = section_slice(
-                bytes,
-                sections[link_idx].sh_offset,
-                sections[link_idx].sh_size,
-                "truncated .strtab",
-            )?;
-            let count = (sh.sh_size / sh.sh_entsize) as usize;
-            for i in 0..count {
-                let pos = i
-                    .checked_mul(sh.sh_entsize as usize)
-                    .and_then(|o| (sh.sh_offset as usize).checked_add(o))
-                    .ok_or_else(|| "truncated .symtab".to_string())?;
-                let field = |delta: usize| {
-                    pos.checked_add(delta)
-                        .ok_or_else(|| "truncated .symtab".to_string())
-                };
-                let st_name = rd_u32(bytes, pos)? as usize;
-                let st_value = rd_u32(bytes, field(4)?)?;
-                let st_size = rd_u32(bytes, field(8)?)?;
-                let st_info = *bytes.get(field(12)?).unwrap_or(&0);
-                let shndx = rd_u16(bytes, field(14)?)?;
-                syms.push(ElfSym {
-                    name: cstr(strtab, st_name),
-                    value: st_value,
-                    size: st_size,
-                    st_type: st_info & 0xF,
-                    shndx,
-                });
-            }
-            break;
-        }
-    }
+    let sections = parse_elf32_sections(bytes, &hdr)?;
+    let syms = parse_elf32_symbols(bytes, &sections)?;
 
     let mut funcs: BTreeMap<String, FuncInfo> = BTreeMap::new();
     let mut addr_to_func: BTreeMap<u32, String> = BTreeMap::new();
     for sym in &syms {
-        if sym.st_type == STT_FUNC && !sym.name.is_empty() && sym.shndx != 0 && sym.shndx < 0xFF00 {
-            let sec = sections.get(sym.shndx as usize).ok_or_else(|| {
+        if sym.st_type() == STT_FUNC
+            && !sym.name.is_empty()
+            && sym.st_shndx != 0
+            && sym.st_shndx < 0xFF00
+        {
+            let sec = sections.get(sym.st_shndx as usize).ok_or_else(|| {
                 format!(
                     "symbol '{}' has out-of-bounds section index {}",
-                    sym.name, sym.shndx
+                    sym.name, sym.st_shndx
                 )
             })?;
             let abs_addr = if e_type == ET_REL {
-                sec.sh_addr.wrapping_add(sym.value)
+                sec.sh_addr.wrapping_add(sym.st_value)
             } else {
-                sym.value
+                sym.st_value
             };
             addr_to_func.entry(abs_addr).or_insert_with(|| sym.name.clone());
             funcs.entry(sym.name.clone()).or_insert_with(|| FuncInfo {
                 name: sym.name.clone(),
                 addr: abs_addr,
-                size: sym.size,
+                size: sym.st_size,
                 frame_bytes: 0,
                 has_stack_size: false,
                 stack_size_source: StackSizeSource::Unknown,
@@ -1780,8 +1638,8 @@ pub fn analyze_elf_with_config(
                     .checked_mul(sh.sh_entsize as usize)
                     .and_then(|o| (sh.sh_offset as usize).checked_add(o))
                     .ok_or_else(|| "truncated .rela section".to_string())?;
-                let r_offset = rd_u32(bytes, pos)?;
-                let r_info = rd_u32(
+                let r_offset = read_u32_le(bytes, pos)?;
+                let r_info = read_u32_le(
                     bytes,
                     pos.checked_add(4)
                         .ok_or_else(|| "truncated .rela section".to_string())?,
@@ -1801,7 +1659,7 @@ pub fn analyze_elf_with_config(
         let mut pos = 0usize;
         while pos < data.len() {
             let entry_off = pos as u32;
-            let addr = rd_u32(data, pos)?;
+            let addr = read_u32_le(data, pos)?;
             pos += 4;
             let frame_sz = decode_uleb128(data, &mut pos)?;
             let target_name = if let Some(sym_idx) = rela_map.and_then(|m| m.get(&entry_off)) {
@@ -2915,6 +2773,7 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustauto_elf::{SHT_STRTAB, SHT_SYMTAB};
 
     #[test]
     fn test_uleb128_decoding() {
@@ -3376,7 +3235,7 @@ mod tests {
         push_sh(
             &mut buf,
             sh_sym_name,
-            SHT_SYMTAB,
+            rustauto_elf::SHT_SYMTAB,
             0,
             0,
             sym_off,
@@ -3388,7 +3247,7 @@ mod tests {
         push_sh(
             &mut buf,
             sh_str_name,
-            SHT_STRTAB,
+            rustauto_elf::SHT_STRTAB,
             0,
             0,
             str_off,
@@ -3400,7 +3259,7 @@ mod tests {
         push_sh(
             &mut buf,
             sh_shstr_name,
-            SHT_STRTAB,
+            rustauto_elf::SHT_STRTAB,
             0,
             0,
             shstr_off,
