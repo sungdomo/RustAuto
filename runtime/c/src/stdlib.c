@@ -53,11 +53,19 @@ static uint32_t g_nonempty_mask;
 static int g_heap_initialized;
 static rustauto_spinlock_t g_heap_lock = RUSTAUTO_SPINLOCK_INIT;
 
-static size_t align8(size_t n) { return (n + 7u) & ~(size_t)7u; }
+static int align8_checked(size_t n, size_t *out) {
+  if (n > SIZE_MAX - 7u)
+    return 0;
+  *out = (n + 7u) & ~(size_t)7u;
+  return 1;
+}
 
-static size_t request_size(size_t size) {
-  size_t need = align8(size);
-  return need < HEAP_MIN_PAYLOAD ? HEAP_MIN_PAYLOAD : need;
+static int request_size_checked(size_t size, size_t *out) {
+  size_t need;
+  if (!align8_checked(size, &need))
+    return 0;
+  *out = need < HEAP_MIN_PAYLOAD ? HEAP_MIN_PAYLOAD : need;
+  return 1;
 }
 
 static size_t block_size(const HeapBlock *b) {
@@ -203,7 +211,7 @@ static void heap_init(void) {
 
 static void split_block(HeapBlock *b, size_t need) {
   size_t sz = block_size(b);
-  if (sz >= need + HEAP_HDR_SIZE + HEAP_MIN_PAYLOAD) {
+  if (sz >= need && sz - need >= HEAP_HDR_SIZE + HEAP_MIN_PAYLOAD) {
     size_t prev_flag = b->size_flags & HEAP_FLAG_PREV_FREE;
     b->size_flags = need | prev_flag;
 
@@ -225,10 +233,12 @@ static void split_block(HeapBlock *b, size_t need) {
 }
 
 static void *malloc_unlocked(size_t size) {
-  if (size == 0u || size > ((size_t)-1) - 7u)
+  if (size == 0u)
+    return NULL;
+  size_t need;
+  if (!request_size_checked(size, &need))
     return NULL;
   heap_init();
-  size_t need = request_size(size);
   unsigned bin = size_to_bin(need);
   HeapBlock *best = NULL;
 
@@ -334,14 +344,14 @@ void *realloc(void *ptr, size_t size) {
     free(ptr);
     return NULL;
   }
-  if (size > ((size_t)-1) - 7u) {
+  size_t need;
+  if (!request_size_checked(size, &need)) {
     errno = ENOMEM;
     return NULL;
   }
   rustauto_spin_lock(&g_heap_lock);
   HeapBlock *b = payload_to_block(ptr);
   size_t sz = block_size(b);
-  size_t need = request_size(size);
   if (sz >= need) {
     split_block(b, need);
     rustauto_spin_unlock(&g_heap_lock);

@@ -137,7 +137,6 @@ def main() -> int:
 
         cmgr = ic.ConnectionMgr()
         cmgr.connect(args.host, args.port)
-        ide = ic.CIDEController(cmgr)
         sess = ic.CSessionCtrl(cmgr)
         ec = ic.CExecutionController(cmgr)
         dc = ic.CDataController(cmgr)
@@ -146,7 +145,6 @@ def main() -> int:
         bp = ic.CBreakpointController(cmgr)
 
         # Configure ELF as symbols-only in winIDEA download list (NEVER download code to flash)
-        win_elf = to_wine_path(args.elf)
         sess.begin_attach()
         if args.reset_halt:
             ec.reset()
