@@ -1,5 +1,5 @@
-// RUN: %clang --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -mabi=ccrh -std=c11 -O2 -ffreestanding -fno-builtin -S %s -o - | %filecheck %s --check-prefix=CCRH
-// RUN: %clang --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -std=c11 -O2 -ffreestanding -fno-builtin -S %s -o - | %filecheck %s --check-prefix=EABI
+// RUN: %clang --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -mabi=ccrh -std=c11 -O2 -ffreestanding -fno-builtin -S %s -o - | %FileCheck %s --check-prefix=CCRH
+// RUN: %clang --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -std=c11 -O2 -ffreestanding -fno-builtin -S %s -o - | %FileCheck %s --check-prefix=EABI
 
 #include <stdarg.h>
 #include <stdint.h>
@@ -28,13 +28,14 @@ Pair ccrh_make_pair(uint32_t a, uint32_t b) {
 }
 
 // CCRH-LABEL: _ccrh_vararg_sum:
-// CCRH-DAG: st.w r7
-// CCRH-DAG: st.w r8
-// CCRH-DAG: st.w r9
+// CCRH-DAG: st.w r7, 16[r3]
+// CCRH-DAG: st.w r8, 20[r3]
+// CCRH-DAG: st.w r9, 24[r3]
 // EABI-LABEL: ccrh_vararg_sum:
-// EABI-NOT: st.w r7
-// EABI-NOT: st.w r8
-// EABI-NOT: st.w r9
+// EABI: add -4, r3
+// EABI-NOT: st.w r7, {{[1-9][0-9]*}}[r3]
+// EABI-NOT: st.w r8, {{[0-9]+}}[r3]
+// EABI-NOT: st.w r9, {{[1-9][0-9]*}}[r3]
 uint32_t ccrh_vararg_sum(uint32_t n, ...) {
   va_list ap;
   va_start(ap, n);
