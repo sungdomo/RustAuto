@@ -22,7 +22,10 @@ namespace {
 class RH850PassConfig : public TargetPassConfig {
 public:
   RH850PassConfig(RH850TargetMachine &TM, PassManagerBase &PM)
-      : TargetPassConfig(TM, PM) {}
+      : TargetPassConfig(TM, PM) {
+    if (TM.getOptLevel() != CodeGenOptLevel::None)
+      substitutePass(&PostRASchedulerID, &PostMachineSchedulerID);
+  }
 
   RH850TargetMachine &getRH850TargetMachine() const {
     return getTM<RH850TargetMachine>();

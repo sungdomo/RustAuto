@@ -434,3 +434,18 @@ bool TriCoreInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
   MI.eraseFromParent();
   return true;
 }
+
+bool TriCoreInstrInfo::isSchedulingBoundary(const MachineInstr &MI,
+                                            const MachineBasicBlock *MBB,
+                                            const MachineFunction &MF) const {
+  switch (MI.getOpcode()) {
+  case TriCore::SVLCX32:
+  case TriCore::RSLCX32:
+  case TriCore::DSYNC:
+  case TriCore::ISYNC:
+  case TriCore::LSYNC32:
+    return true;
+  default:
+    return TargetInstrInfo::isSchedulingBoundary(MI, MBB, MF);
+  }
+}
