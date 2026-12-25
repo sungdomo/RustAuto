@@ -894,10 +894,15 @@ index 6574651b7..c42145ffe 100644
      return ToolChain::UNW_None;
  
    return ToolChain::GetUnwindLibType(Args);
-@@ -676,6 +689,15 @@ void baremetal::Linker::ConstructJob(Compilation &C, const JobAction &JA,
+@@ -676,6 +689,20 @@ void baremetal::Linker::ConstructJob(Compilation &C, const JobAction &JA,
                    {options::OPT_L, options::OPT_u, options::OPT_T_Group,
                     options::OPT_s, options::OPT_t, options::OPT_r});
  
++  if ((Arch == llvm::Triple::tricore || Arch == llvm::Triple::rh850) &&
++      !Args.hasArg(options::OPT_r)) {
++    CmdArgs.push_back("--eh-frame-hdr");
++  }
++
 +  if ((Arch == llvm::Triple::tricore || Arch == llvm::Triple::rh850) &&
 +      !Args.hasArg(options::OPT_T_Group, options::OPT_r, options::OPT_nostdlib)) {
 +    std::string DefaultLD = TC.GetFilePath("default.ld");
