@@ -1,0 +1,26 @@
+[target.tricore-tc162-unknown-none-eabi]
+rustflags = [
+  "-C", "link-arg=-T../../bsp/tricore-tc3xx/qemu-testboard.x",
+  "-C", "link-arg=../../build/mcdc/start_tc37x.o",
+  "-C", "link-arg=../../build/toolchain/lib/clang-runtimes/tricore/tc162/lib/libclang_rt.profile.a",
+  "-C", "link-arg=../../build/toolchain/lib/clang-runtimes/tricore/tc162/lib/libc.a",
+  "-C", "link-arg=../../build/toolchain/lib/clang-runtimes/tricore/tc162/lib/libclang_rt.builtins.a",
+]
+
+[target.tricore-tc18-unknown-none-eabi]
+rustflags = [
+  "-C", "link-arg=-T../../bsp/tricore-tc4xx/memory.x",
+  "-C", "link-arg=../../build/mcdc/start_tc49x.o",
+  "-C", "link-arg=../../build/toolchain/lib/clang-runtimes/tricore/tc18/lib/libclang_rt.profile.a",
+  "-C", "link-arg=../../build/toolchain/lib/clang-runtimes/tricore/tc18/lib/libc.a",
+  "-C", "link-arg=../../build/toolchain/lib/clang-runtimes/tricore/tc18/lib/libclang_rt.builtins.a",
+]
+
+[target.rh850-g4mh-unknown-none-eabi]
+rustflags = [
+  "-C", "link-arg=-T../../bsp/rh850-u2x/memory.x",
+  "-C", "link-arg=../../build/mcdc/start_g4mh.o",
+  "-C", "link-arg=../../build/toolchain/lib/clang-runtimes/rh850/g4mh/lib/libclang_rt.profile.a",
+  "-C", "link-arg=../../build/toolchain/lib/clang-runtimes/rh850/g4mh/lib/libc.a",
+  "-C", "link-arg=../../build/toolchain/lib/clang-runtimes/rh850/g4mh/lib/libclang_rt.builtins.a",
+]

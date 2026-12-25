@@ -77,6 +77,11 @@ if [[ -x "${ROOT_DIR}/target/release/rustauto-stack-analyzer" ]]; then
 elif [[ -x "${ROOT_DIR}/target/debug/rustauto-stack-analyzer" ]]; then
   cp -f "${ROOT_DIR}/target/debug/rustauto-stack-analyzer" "${PREFIX}/bin/rustauto-stack-analyzer"
 fi
+if [[ -x "${ROOT_DIR}/target/release/cargo-rustauto-cov" ]]; then
+  cp -f "${ROOT_DIR}/target/release/cargo-rustauto-cov" "${PREFIX}/bin/cargo-rustauto-cov"
+elif [[ -x "${ROOT_DIR}/target/debug/cargo-rustauto-cov" ]]; then
+  cp -f "${ROOT_DIR}/target/debug/cargo-rustauto-cov" "${PREFIX}/bin/cargo-rustauto-cov"
+fi
 if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/lld" ]]; then
   cp -Lf "${ROOT_DIR}/build/llvm-rustc/bin/lld" "${PREFIX}/bin/lld"
   ln -sf lld "${PREFIX}/bin/ld.lld"

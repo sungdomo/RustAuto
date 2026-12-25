@@ -105,6 +105,34 @@ SECTIONS
     *(.sbss4 .sbss4.*)
   } > DSPR0_DATA
 
+  __llvm_prf_names : ALIGN(8)
+  {
+    PROVIDE(__start___llvm_prf_names = .);
+    KEEP(*(__llvm_prf_names))
+    PROVIDE(__stop___llvm_prf_names = .);
+  } > PSPR0
+
+  __llvm_prf_data : ALIGN(8)
+  {
+    PROVIDE(__start___llvm_prf_data = .);
+    KEEP(*(__llvm_prf_data))
+    PROVIDE(__stop___llvm_prf_data = .);
+  } > DSPR0_DATA
+
+  __llvm_prf_cnts : ALIGN(8)
+  {
+    PROVIDE(__start___llvm_prf_cnts = .);
+    KEEP(*(__llvm_prf_cnts))
+    PROVIDE(__stop___llvm_prf_cnts = .);
+  } > DSPR0_DATA
+
+  __llvm_prf_bits : ALIGN(8)
+  {
+    PROVIDE(__start___llvm_prf_bits = .);
+    KEEP(*(__llvm_prf_bits))
+    PROVIDE(__stop___llvm_prf_bits = .);
+  } > DSPR0_DATA
+
   .data : ALIGN(4)
   {
     __DATA_BEGIN = .;

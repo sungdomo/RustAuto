@@ -35,6 +35,34 @@ SECTIONS
     *(.sdata2 .sdata2.* .srodata .srodata.* .zrodata .zrodata.*)
   } > PFLASH0
 
+  __llvm_prf_names : ALIGN(8)
+  {
+    PROVIDE(__start___llvm_prf_names = .);
+    KEEP(*(__llvm_prf_names))
+    PROVIDE(__stop___llvm_prf_names = .);
+  } > PFLASH0
+
+  __llvm_prf_data : ALIGN(8)
+  {
+    PROVIDE(__start___llvm_prf_data = .);
+    KEEP(*(__llvm_prf_data))
+    PROVIDE(__stop___llvm_prf_data = .);
+  } > PFLASH0
+
+  __llvm_prf_cnts : ALIGN(8)
+  {
+    PROVIDE(__start___llvm_prf_cnts = .);
+    KEEP(*(__llvm_prf_cnts))
+    PROVIDE(__stop___llvm_prf_cnts = .);
+  } > DSPR0
+
+  __llvm_prf_bits : ALIGN(8)
+  {
+    PROVIDE(__start___llvm_prf_bits = .);
+    KEEP(*(__llvm_prf_bits))
+    PROVIDE(__stop___llvm_prf_bits = .);
+  } > DSPR0
+
   .data : ALIGN(4)
   {
     __DATA_BEGIN = .;

@@ -2,13 +2,13 @@
 """End-to-End ISO 26262-6 MC/DC Structural Coverage Verification (C11 & Rust).
 
 Compiles safety_brake_decision (C11 -fcoverage-mcdc) and rust_safety_decision
-(Rust -C instrument-coverage -Z coverage-options=condition) for TriCore tc37x,
-runs them on QEMU tc37x to dump the bare-metal LLVM Raw Profile v10 buffer from
-__llvm_profile_write_buffer, merges via `llvm-profdata`, and verifies:
+(Rust Cargo crate via cargo-rustauto-cov using stabilized -C instrument-coverage=mcdc)
+for TriCore tc37x, runs them on QEMU tc37x to dump the bare-metal LLVM Raw Profile v10
+buffer, merges via `llvm-profdata`, and verifies:
   1. Full 4-vector independence set -> 100.00% MC/DC reported by `llvm-cov`.
   2. Omitted-vector negative check (3 vectors) -> < 100% MC/DC detected!
-  3. Also verifies TC1.8 (tc49x) & RH850 (g4mh) instrumented ELFs link cleanly
-     with libclang_rt.profile.a.
+  3. Also verifies TC1.8 (tc49x) & RH850 (g4mh) instrumented ELFs build and link cleanly
+     with libclang_rt.profile.a and zero unstable -Z flags.
   4. With --hil, runs C11 MC/DC live on AURIX TC4D9XP silicon and verifies
      100.00% MC/DC from silicon DSPR0 profile dump.
 """
@@ -378,56 +378,78 @@ def main() -> int:
     dump_qemu_profile(elf_part, prof_part)
     check_coverage(elf_part, prof_part, "C11 tc37x missing independence vector (QEMU)", expect_full=False)
 
-    # 2. Rust #![no_std] MC/DC coverage build + QEMU tc37x execution check
-    rs_obj = BUILD_DIR / "rust_mcdc.o"
-    rs_base_cmd = [
-        str(RUSTC), "--target", "tricore-tc162-unknown-none-eabi", "--edition", "2024",
-        "--crate-type", "lib", "-C", "opt-level=0", "-g",
-        "-C", "instrument-coverage", "-Z", "coverage-options=condition",
-    ]
-    used_no_rt = False
-    try:
-        run(rs_base_cmd + ["--emit=obj", str(TEST_DIR / "mcdc_safety.rs"), "-o", str(rs_obj)])
-    except RuntimeError:
-        used_no_rt = True
-        run(rs_base_cmd + [
-            "-Z", "no-profiler-runtime",
-            "--emit=obj", str(TEST_DIR / "mcdc_safety.rs"), "-o", str(rs_obj),
-        ])
-    rs_drv_c = BUILD_DIR / "mcdc_rs_drv_tc3.c"
-    rs_drv_o = BUILD_DIR / "mcdc_rs_drv_tc3.o"
-    rs_start_o = BUILD_DIR / "start_tc37x.o"
-    rs_elf = BUILD_DIR / "mcdc_rs_tc3_full.elf"
-    rs_drv_c.write_text(build_driver_c("full", False, fn_name="rust_safety_decision"), encoding="utf-8")
-    run([
-        str(CLANG), "--target=tricore-unknown-none-eabi", "-mcpu=tc37x",
-        "-std=c11", "-O2", "-ffreestanding", "-fno-builtin",
-        "-I", str(ROOT / "runtime" / "c" / "include"),
-        "-c", str(rs_drv_c), "-o", str(rs_drv_o),
-    ])
-    tc3_rt = ROOT / "build" / "toolchain" / "lib" / "clang-runtimes" / "tricore" / "tc162" / "lib"
-    tc3_rust_lib = (
-        ROOT / "build" / "toolchain" / "lib" / "rustlib"
-        / "tricore-tc162-unknown-none-eabi" / "lib"
-    )
-    run([
-        str(LLD), "-flavor", "gnu", "-T", str(ROOT / "runtime" / "c" / "ld" / "tricore_default.ld"),
-        str(rs_start_o), str(rs_drv_o), str(rs_obj),
-        str(tc3_rust_lib / "librustauto_atomic64.rlib"),
-        str(tc3_rt / "libclang_rt.profile.a"),
-        str(tc3_rt / "libc.a"),
-        str(tc3_rt / "libclang_rt.builtins.a"),
-        "-o", str(rs_elf),
-    ])
-    rs_prof = BUILD_DIR / "rs_full.profraw"
-    dump_qemu_profile(rs_elf, rs_prof)
-    check_coverage(
-        rs_elf, rs_prof,
-        f"Rust tc37x full vectors (QEMU{', -Z no-profiler-runtime' if used_no_rt else ''})",
-        expect_full=True,
-    )
+    # 2. Rust #![no_std] MC/DC coverage via turnkey `cargo-rustauto-cov` (zero -Z flags, zero C driver)
+    cov_bin = ROOT / "build" / "toolchain" / "bin" / "cargo-rustauto-cov"
+    if not cov_bin.is_file():
+        cov_bin = ROOT / "target" / "release" / "cargo-rustauto-cov"
+    if not cov_bin.is_file():
+        run(["cargo", "build", "--release", "-p", "cargo-rustauto-cov"])
+        cov_bin = ROOT / "target" / "release" / "cargo-rustauto-cov"
 
-    # 3. RH850 G4MH instrumented link verification
+    # Assemble target startup objects referenced by tests/mcdc/.cargo/config.toml
+    run([
+        str(LLVM_MC), "-triple=tricore-unknown-none-eabi", "-mcpu=tc49x",
+        "-filetype=obj", str(ROOT / "bsp" / "tricore-tc4xx" / "start.s"),
+        "-o", str(BUILD_DIR / "start_tc49x.o"),
+    ])
+    run([
+        str(LLVM_MC), "-triple=rh850-unknown-none-eabi", "-mcpu=rh850g4mh",
+        "-filetype=obj", str(ROOT / "bsp" / "rh850-u2x" / "start.s"),
+        "-o", str(BUILD_DIR / "start_g4mh.o"),
+    ])
+
+    mcdc_manifest = TEST_DIR / "Cargo.toml"
+    tc_dir = ROOT / "build" / "toolchain"
+
+    # 2a. Positive 4-vector Cargo MC/DC check on QEMU tc37x -> 100.00% PASS
+    rs_full_json = BUILD_DIR / "rs_full_report.json"
+    run([
+        str(cov_bin),
+        "--manifest-path", str(mcdc_manifest),
+        "--target", "tricore-tc162-unknown-none-eabi",
+        "--toolchain-dir", str(tc_dir),
+        "--out-dir", str(BUILD_DIR / "cargo_rs_full"),
+        "--runner", "qemu",
+        "--min-mcdc", "100.0",
+        "--json-out", str(rs_full_json),
+    ])
+    print("[mcdc] Rust tc37x Cargo MC/DC full vectors (QEMU, -C instrument-coverage=mcdc) PASS (100.00%)")
+
+    # 2b. Negative missing-vector Cargo MC/DC check (3 vectors) -> must fail cleanly (<100%)
+    rs_part_json = BUILD_DIR / "rs_partial_report.json"
+    neg_proc = subprocess.run(
+        [
+            str(cov_bin),
+            "--manifest-path", str(mcdc_manifest),
+            "--target", "tricore-tc162-unknown-none-eabi",
+            "--no-default-features",
+            "--toolchain-dir", str(tc_dir),
+            "--out-dir", str(BUILD_DIR / "cargo_rs_partial"),
+            "--runner", "qemu",
+            "--min-mcdc", "100.0",
+            "--json-out", str(rs_part_json),
+        ],
+        cwd=ROOT, text=True, capture_output=True,
+    )
+    assert neg_proc.returncode == 1, (
+        f"Rust negative MC/DC check should fail with exit 1, got {neg_proc.returncode}\n"
+        f"STDOUT:\n{neg_proc.stdout}\nSTDERR:\n{neg_proc.stderr}"
+    )
+    print("[mcdc] Rust tc37x Cargo MC/DC missing independence vector (QEMU) PASS (detected <100%)")
+
+    # 2c. Multi-target Cargo MC/DC instrumented ELF builds (TC1.8 & RH850 G4MH, zero -Z flags)
+    for tgt in ("tricore-tc18-unknown-none-eabi", "rh850-g4mh-unknown-none-eabi"):
+        run([
+            str(cov_bin),
+            "--manifest-path", str(mcdc_manifest),
+            "--target", tgt,
+            "--toolchain-dir", str(tc_dir),
+            "--out-dir", str(BUILD_DIR / f"cargo_rs_{tgt}"),
+            "--runner", "none",
+        ])
+        print(f"[mcdc] Rust {tgt} Cargo MC/DC instrumented ELF build PASS")
+
+    # 3. RH850 G4MH C11 instrumented link verification
     rh_safety_o = BUILD_DIR / "mcdc_safety_g4mh.o"
     rh_drv_c = BUILD_DIR / "mcdc_drv_g4mh.c"
     rh_drv_o = BUILD_DIR / "mcdc_drv_g4mh.o"

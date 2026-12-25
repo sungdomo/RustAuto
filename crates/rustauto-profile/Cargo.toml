@@ -1,0 +1,9 @@
+[package]
+name = "rustauto-profile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Safe #![no_std] Rust bindings for the RustAuto bare-metal LLVM Raw Profile v10 runtime"
+
+[lib]
+crate-type = ["rlib"]
