@@ -1063,7 +1063,12 @@ pub fn analyze_elf_with_config(
     let mut addr_to_func: BTreeMap<u32, String> = BTreeMap::new();
     for sym in &syms {
         if sym.st_type == STT_FUNC && !sym.name.is_empty() && sym.shndx != 0 && sym.shndx < 0xFF00 {
-            let sec = &sections[sym.shndx as usize];
+            let sec = sections.get(sym.shndx as usize).ok_or_else(|| {
+                format!(
+                    "symbol '{}' has out-of-bounds section index {}",
+                    sym.name, sym.shndx
+                )
+            })?;
             let abs_addr = if e_type == ET_REL {
                 sec.sh_addr.wrapping_add(sym.value)
             } else {
@@ -1711,6 +1716,46 @@ mod tests {
         // entry rust_main=16 B, 0 CSA
         assert_eq!(report.system_worst_stack_bytes, 16 + 64 + 96);
         assert_eq!(report.system_worst_csa_frames, 0 + 1 + 1);
+    }
+
+    #[test]
+    fn test_out_of_bounds_symbol_shndx_returns_err() {
+        for e_type in [2u16 /* ET_EXEC */, ET_REL] {
+            let mut elf = build_synthetic_tricore_elf();
+            elf[16..18].copy_from_slice(&e_type.to_le_bytes());
+
+            // Locate .symtab via section header #2 (offset 52 + ...).
+            let shoff = u32::from_le_bytes(elf[32..36].try_into().unwrap()) as usize;
+            let sym_sh = shoff + 2 * 40;
+            let sym_off =
+                u32::from_le_bytes(elf[sym_sh + 16..sym_sh + 20].try_into().unwrap()) as usize;
+            // Entry 1 ("rust_main") is at sym_off + 16; st_shndx is at +14..+16.
+            elf[sym_off + 16 + 14..sym_off + 16 + 16].copy_from_slice(&0x1234u16.to_le_bytes());
+
+            let err = analyze_elf_with_config(&elf, &AnalyzerConfig::default())
+                .expect_err("out-of-bounds st_shndx must return Err instead of panicking");
+            assert!(
+                err.contains("rust_main") && err.contains("out-of-bounds section index 4660"),
+                "unexpected error message: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_special_symbol_shndx_preserved() {
+        let mut elf = build_synthetic_tricore_elf();
+        let shoff = u32::from_le_bytes(elf[32..36].try_into().unwrap()) as usize;
+        let sym_sh = shoff + 2 * 40;
+        let sym_off =
+            u32::from_le_bytes(elf[sym_sh + 16..sym_sh + 20].try_into().unwrap()) as usize;
+        // Entry 1 ("rust_main") -> SHN_UNDEF (0), Entry 2 ("isr_lo_a") -> SHN_ABS (0xFFF1).
+        elf[sym_off + 16 + 14..sym_off + 16 + 16].copy_from_slice(&0u16.to_le_bytes());
+        elf[sym_off + 32 + 14..sym_off + 32 + 16].copy_from_slice(&0xFFF1u16.to_le_bytes());
+
+        let report = analyze_elf_with_config(&elf, &AnalyzerConfig::default()).unwrap();
+        assert!(!report.functions.contains_key("rust_main"));
+        assert!(!report.functions.contains_key("isr_lo_a"));
+        assert!(report.functions.contains_key("isr_lo_b"));
     }
 
     fn build_synthetic_tricore_elf() -> Vec<u8> {
