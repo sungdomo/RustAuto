@@ -11,18 +11,21 @@ Compares:
 import argparse
 import os
 import shutil
-import socket
 import struct
 import subprocess
 import sys
-import time
 from pathlib import Path
+
+from hil_common import (
+    DSPR0_RANGE_VENDOR,
+    MAILBOX_ADDR,
+    WinIdeaSession,
+    add_winidea_args,
+    parse_elf32,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_DIR = ROOT / "build" / "bench-vendor"
-MAILBOX_ADDR = 0x70030000
-PSPR0_RANGE = (0x70100000, 0x70110000)
-DSPR0_RANGE = (0x70020000, 0x70038000)
 
 KERNELS = ("bench_coremark", "bench_crc32", "bench_fir", "bench_dfpu")
 DEFAULT_AURIX_GCC = "/mnt/data/BSPs/Infineon/aurixgcc_03-2026/bin/tricore-elf-gcc"
@@ -47,87 +50,27 @@ def run(cmd: list[str], allow_fail: bool = False) -> subprocess.CompletedProcess
     return proc
 
 
-def in_ram(addr: int, size: int) -> bool:
-    end = addr + size
-    return any(addr >= lo and end <= hi for lo, hi in (PSPR0_RANGE, DSPR0_RANGE))
-
-
-def parse_elf32(path: Path):
-    data = path.read_bytes()
-    if data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
-        raise ValueError(f"{path} is not ELF32 little-endian")
-    e_entry, e_phoff, e_shoff = struct.unpack_from("<III", data, 24)
-    e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
-        "<HHHHH", data, 42
-    )
-    segs = []
-    for i in range(e_phnum):
-        p_type, p_offset, _va, p_paddr, p_filesz, p_memsz, _fl, _al = struct.unpack_from(
-            "<IIIIIIII", data, e_phoff + i * e_phentsize
-        )
-        if p_type == 1:
-            if not in_ram(p_paddr, p_memsz):
-                raise RuntimeError(
-                    f"Non-RAM PT_LOAD in {path}: paddr=0x{p_paddr:08x} memsz=0x{p_memsz:x}"
-                )
-            if p_filesz > 0:
-                segs.append((p_paddr, data[p_offset : p_offset + p_filesz], p_memsz))
-
-    sh_str_off, sh_str_sz = struct.unpack_from(
-        "<II", data, e_shoff + e_shstrndx * e_shentsize + 16
-    )
-    shstrtab = data[sh_str_off : sh_str_off + sh_str_sz]
-    sec_sizes: dict[str, int] = {}
-    syms: dict[str, tuple[int, int]] = {}
-
-    for i in range(e_shnum):
-        sh_name, sh_type, _f, _a, sh_off, sh_sz, sh_link, _i, _al, sh_es = struct.unpack_from(
-            "<IIIIIIIIII", data, e_shoff + i * e_shentsize
-        )
-        end = shstrtab.find(b"\x00", sh_name)
-        sname = shstrtab[sh_name:end].decode("utf-8", errors="ignore") if end != -1 else ""
-        sec_sizes[sname] = sec_sizes.get(sname, 0) + sh_sz
-        if sh_type == 2 and sh_es == 16 and sh_link < e_shnum:
-            str_off, str_sz = struct.unpack_from("<II", data, e_shoff + sh_link * e_shentsize + 16)
-            strtab = data[str_off : str_off + str_sz]
-            for pos in range(sh_off, sh_off + sh_sz, 16):
-                st_name, st_value, st_size, _inf, _oth, _shn = struct.unpack_from(
-                    "<IIIBBH", data, pos
-                )
-                s_end = strtab.find(b"\x00", st_name)
-                if s_end != -1:
-                    name = strtab[st_name:s_end].decode("utf-8", errors="ignore")
-                    if name:
-                        syms[name] = (st_value, st_size)
-    return e_entry, segs, syms, sec_sizes
-
-
 def obj_text_and_funcs(path: Path) -> tuple[int, int, dict[str, int]]:
-    _entry, _segs, syms, secs = parse_elf32(path)
+    elf = parse_elf32(
+        path,
+        check_ram=False,
+        dspr0_range=DSPR0_RANGE_VENDOR,
+        include_sections=True,
+    )
+    secs = elf.section_sizes
+    sym_sizes = elf.symbol_sizes
     text_sz = sum(sz for name, sz in secs.items() if name == ".text" or name.startswith(".text."))
     ro_sz = sum(
         sz for name, sz in secs.items() if name == ".rodata" or name.startswith(".rodata.")
     )
-    funcs = {k: syms.get(k, (0, 0))[1] for k in KERNELS}
+    funcs = {k: sym_sizes.get(k, 0) for k in KERNELS}
     # CC-RH emits leading underscore on C symbols (_bench_coremark) in some ABIs.
     for k in KERNELS:
-        if funcs[k] == 0 and f"_{k}" in syms:
-            funcs[k] = syms[f"_{k}"][1]
+        if funcs[k] == 0 and f"_{k}" in sym_sizes:
+            funcs[k] = sym_sizes[f"_{k}"]
     if text_sz == 0:
         text_sz = sum(funcs.values())
     return text_sz, ro_sz, funcs
-
-
-def port_open(host: str, port: int) -> bool:
-    try:
-        with socket.create_connection((host, port), timeout=0.3):
-            return True
-    except OSError:
-        return False
-
-
-def to_wine_path(path: str) -> str:
-    return "Z:" + os.path.abspath(path).replace("/", "\\")
 
 
 def run_tricore_hil(
@@ -140,81 +83,55 @@ def run_tricore_hil(
     reboot_flash: bool,
     timeout_ms: int,
 ) -> dict[str, dict[str, int]]:
-    import isystem.connect as ic
-
-    proc = None
-    cmgr = None
     results: dict[str, dict[str, int]] = {}
-    try:
-        if not port_open(host, port):
-            if not launch:
-                raise RuntimeError(f"winIDEA not listening on {host}:{port}")
-            env = os.environ.copy()
-            env.setdefault("DISPLAY", ":0")
-            proc = subprocess.Popen(
-                [winidea, to_wine_path(workspace)],
-                cwd="/tmp",
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            for _ in range(60):
-                if port_open(host, port):
-                    break
-                time.sleep(0.5)
-            else:
-                raise RuntimeError(f"Timed out waiting for winIDEA TCP {port}")
+    fields = (
+        "magic",
+        "coremark_crc",
+        "coremark_ccnt",
+        "coremark_icnt",
+        "crc32_crc",
+        "crc32_ccnt",
+        "crc32_icnt",
+        "fir_crc",
+        "fir_ccnt",
+        "fir_icnt",
+        "dfpu_crc",
+        "dfpu_ccnt",
+        "dfpu_icnt",
+        "cctrl_active",
+        "reserved0",
+        "reserved1",
+    )
 
-        cmgr = ic.ConnectionMgr()
-        cmgr.connect(host, port)
-        sess = ic.CSessionCtrl(cmgr)
-        ec = ic.CExecutionController(cmgr)
-        dc = ic.CDataController(cmgr)
-        sess.begin_attach()
-
-        fields = (
-            "magic",
-            "coremark_crc",
-            "coremark_ccnt",
-            "coremark_icnt",
-            "crc32_crc",
-            "crc32_ccnt",
-            "crc32_icnt",
-            "fir_crc",
-            "fir_ccnt",
-            "fir_icnt",
-            "dfpu_crc",
-            "dfpu_ccnt",
-            "dfpu_icnt",
-            "cctrl_active",
-            "reserved0",
-            "reserved1",
-        )
-
+    with WinIdeaSession(
+        workspace=workspace,
+        winidea=winidea,
+        host=host,
+        port=port,
+        launch=launch,
+    ) as session:
         for label, elf_path in elfs:
-            entry, segs, syms, _secs = parse_elf32(elf_path)
-            halt_addr = syms["_halt"][0]
-            ec.reset()
-            ec.waitUntilStopped(5000)
-
-            for paddr, blob, _memsz in segs:
-                dc.writeMemory(ic.IConnectDebug.fMonitor, 0, paddr, len(blob), 1, ic.VectorBYTE(blob))
-            dc.writeMemory(
-                ic.IConnectDebug.fMonitor, 0, MAILBOX_ADDR, 64, 1, ic.VectorBYTE(bytes(64))
+            elf = parse_elf32(
+                elf_path,
+                check_ram=True,
+                dspr0_range=DSPR0_RANGE_VENDOR,
+                symbols=("_halt",),
             )
-            dc.writeRegister(ic.IConnectDebug.fMonitor, "PSW", ic.CValueType(32, 0x00000B80))
-            dc.writeRegister(ic.IConnectDebug.fMonitor, "PC", ic.CValueType(32, entry))
+            halt_addr = elf.symbols["_halt"]
+            session.halt_cpu0(reset=True)
+            session.write_segments(elf.segments)
+            session.zero_mailbox(64)
+            session.set_entry(elf.entry)
 
-            ec.runUntilAddress(0, halt_addr)
-            stopped = ec.waitUntilStopped(timeout_ms)
-            pc_post = dc.readRegister(ic.IConnectDebug.fMonitor, "PC").getLong() & 0xFFFFFFFF
+            stopped = session.run_to_halt(halt_addr, timeout_ms, allow_fallback=False)
+            pc_post = session.read_register("PC")
             if not stopped or pc_post != halt_addr:
                 raise RuntimeError(
                     f"{label}: failed to stop at _halt=0x{halt_addr:08x} "
                     f"(stopped={stopped}, PC=0x{pc_post:08x})"
                 )
 
-            raw = bytes(dc.readMemory(ic.IConnectDebug.fMonitor, 0, MAILBOX_ADDR, 64, 1))[:64]
+            raw = session.read_memory(MAILBOX_ADDR, 64)
             got = dict(zip(fields, struct.unpack("<16I", raw)))
             if got["magic"] != 0xBE4C04D9:
                 raise RuntimeError(f"{label}: bad mailbox magic 0x{got['magic']:08x}")
@@ -229,20 +146,8 @@ def run_tricore_hil(
             )
 
         if reboot_flash:
-            ec.resetAndRun()
+            session.reboot_flash()
         return results
-    finally:
-        if cmgr is not None:
-            try:
-                cmgr.disconnect(0)
-            except Exception:
-                pass
-        if proc is not None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
 
 
 def fmt_delta(val: int, ref: int | None) -> str:
@@ -257,13 +162,7 @@ def main() -> int:
     ap.add_argument("--aurix-gcc", default=None)
     ap.add_argument("--ccrh", default=None)
     ap.add_argument("--skip-hil", action="store_true")
-    ap.add_argument("--workspace", default=os.path.expanduser("~/Documents/RustAuto.xjrf"))
-    ap.add_argument("--winidea", default="/snap/bin/winidea")
-    ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=5315)
-    ap.add_argument("--launch", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--reboot-flash", action="store_true")
-    ap.add_argument("--timeout-ms", type=int, default=10000)
+    add_winidea_args(ap, default_timeout_ms=10000, include_reboot_flash=True)
     ap.add_argument("--out", default=str(ROOT / "qualification" / "BENCHMARKS.md"))
     args = ap.parse_args()
 
@@ -344,7 +243,7 @@ def main() -> int:
             run([tricore_ld, "--mcpu=tc18", "-T", tc_ld, str(tc_start_o), str(tc_harness_o), str(obj), "-o", str(elf)])
         else:
             run([lld, "-flavor", "gnu", "-T", tc_ld, str(tc_start_o), str(tc_harness_o), str(obj), "-o", str(elf)])
-        parse_elf32(elf)  # enforces strict RAM-only PT_LOAD
+        parse_elf32(elf, check_ram=True, dspr0_range=DSPR0_RANGE_VENDOR)  # enforces strict RAM-only PT_LOAD
         tc_elfs.append((label, elf))
         txt, ro, _funcs = tc_obj_sizes[label]
         print(f"  [TC1.8 ELF OK] {label:22s} .text={txt:5d} B  .rodata={ro:4d} B")

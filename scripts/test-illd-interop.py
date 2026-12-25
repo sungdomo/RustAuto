@@ -22,12 +22,18 @@ import argparse
 import importlib.util
 import os
 import shutil
-import socket
 import struct
 import subprocess
 import sys
-import time
 from pathlib import Path
+
+from hil_common import (
+    DSPR0_RANGE_VENDOR,
+    MAILBOX_ADDR,
+    WinIdeaSession,
+    add_winidea_args,
+    parse_elf32,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_DIR = ROOT / "build" / "illd-interop"
@@ -37,9 +43,6 @@ LLVM_MC = ROOT / "build" / "llvm-rustc" / "bin" / "llvm-mc"
 LLD = ROOT / "build" / "llvm-rustc" / "bin" / "lld"
 LLVM_NM = ROOT / "build" / "llvm-rustc" / "bin" / "llvm-nm"
 DEFAULT_AURIX_LD = "/mnt/data/BSPs/Infineon/aurixgcc_03-2026/bin/tricore-elf-ld"
-MAILBOX_ADDR = 0x70030000
-PSPR0_RANGE = (0x70100000, 0x70110000)
-DSPR0_RANGE = (0x70020000, 0x70038000)
 
 
 def run(cmd: list[str]) -> subprocess.CompletedProcess:
@@ -60,89 +63,16 @@ def load_qemu_helper():
     return mod
 
 
-def parse_elf32(path: Path, check_ram: bool = False):
-    data = path.read_bytes()
-    e_entry, e_phoff, e_shoff = struct.unpack_from("<III", data, 24)
-    e_phentsize, e_phnum, _shes, _shn, _shstr = struct.unpack_from("<HHHHH", data, 42)
-    segs = []
-    for i in range(e_phnum):
-        p_type, p_offset, _va, p_paddr, p_filesz, p_memsz, _fl, _al = struct.unpack_from(
-            "<IIIIIIII", data, e_phoff + i * e_phentsize
-        )
-        if p_type == 1:
-            if check_ram:
-                ok = any(
-                    p_paddr >= lo and p_paddr + p_memsz <= hi
-                    for lo, hi in (PSPR0_RANGE, DSPR0_RANGE)
-                )
-                if not ok:
-                    raise RuntimeError(
-                        f"Non-RAM PT_LOAD in {path}: 0x{p_paddr:08x} (+0x{p_memsz:x})"
-                    )
-            if p_filesz > 0:
-                segs.append((p_paddr, data[p_offset : p_offset + p_filesz], p_memsz))
-    return e_entry, segs
-
-
-def port_open(host: str, port: int) -> bool:
-    try:
-        with socket.create_connection((host, port), timeout=0.3):
-            return True
-    except OSError:
-        return False
-
-
-def to_wine_path(path: str) -> str:
-    return "Z:" + os.path.abspath(path).replace("/", "\\")
-
-
 def run_hil(elf_path: Path, workspace: str, winidea: str, host: str, port: int, launch: bool,
             reboot_flash: bool, timeout_ms: int) -> tuple[int, int, int, int]:
-    import isystem.connect as ic
-
-    proc = None
-    cmgr = None
-    try:
-        if not port_open(host, port):
-            if not launch:
-                raise RuntimeError(f"winIDEA not listening on {host}:{port}")
-            env = os.environ.copy()
-            env.setdefault("DISPLAY", ":0")
-            proc = subprocess.Popen(
-                [winidea, to_wine_path(workspace)],
-                cwd="/tmp",
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            for _ in range(60):
-                if port_open(host, port):
-                    break
-                time.sleep(0.5)
-        cmgr = ic.ConnectionMgr()
-        cmgr.connect(host, port)
-        sess = ic.CSessionCtrl(cmgr)
-        exec_c = ic.CExecutionController(cmgr)
-        data_c = ic.CDataController(cmgr)
-        sess.begin_attach()
-        exec_c.reset()
-        exec_c.waitUntilStopped(5000)
-        e_entry, segs = parse_elf32(elf_path, check_ram=True)
-        for paddr, payload, memsz in segs:
-            data_c.writeMemory(
-                ic.IConnectDebug.fMonitor, 0, paddr, len(payload), 1, ic.VectorBYTE(payload)
-            )
-            if memsz > len(payload):
-                data_c.writeMemory(
-                    ic.IConnectDebug.fMonitor, 0, paddr + len(payload),
-                    memsz - len(payload), 1, ic.VectorBYTE(bytes(memsz - len(payload))),
-                )
-        data_c.writeMemory(
-            ic.IConnectDebug.fMonitor, 0, MAILBOX_ADDR, 32, 1, ic.VectorBYTE(bytes(32))
-        )
-        data_c.writeRegister(ic.IConnectDebug.fMonitor, "PSW", ic.CValueType(32, 0x00000B80))
-        data_c.writeRegister(ic.IConnectDebug.fMonitor, "PC", ic.CValueType(32, e_entry))
-        halt_addr = None
+    elf = parse_elf32(
+        elf_path,
+        check_ram=True,
+        dspr0_range=DSPR0_RANGE_VENDOR,
+        symbols=("_halt",),
+    )
+    halt_addr = elf.symbols.get("_halt")
+    if halt_addr is None:
         try:
             out_nm = run([str(LLVM_NM), str(elf_path)]).stdout
             for line in out_nm.splitlines():
@@ -152,46 +82,36 @@ def run_hil(elf_path: Path, workspace: str, winidea: str, host: str, port: int, 
                     break
         except Exception:
             pass
-        stopped = False
-        if halt_addr is not None:
-            try:
-                exec_c.runUntilAddress(0, halt_addr)
-                stopped = exec_c.waitUntilStopped(timeout_ms)
-            except Exception:
-                pass
-        if not stopped:
-            exec_c.run()
-            stopped = exec_c.waitUntilStopped(min(timeout_ms, 500))
-            if not stopped:
-                time.sleep(0.5)
-                exec_c.stop()
-                exec_c.waitUntilStopped(2000)
-        raw = bytes(data_c.readMemory(ic.IConnectDebug.fMonitor, 0, MAILBOX_ADDR, 16, 1))[:16]
+
+    with WinIdeaSession(
+        workspace=workspace,
+        winidea=winidea,
+        host=host,
+        port=port,
+        launch=launch,
+    ) as session:
+        session.halt_cpu0(reset=True)
+        session.write_segments(elf.segments, zero_bss=True)
+        session.zero_mailbox(32)
+        session.set_entry(elf.entry)
+        session.run_to_halt(
+            halt_addr,
+            timeout_ms,
+            fallback_wait_ms=min(timeout_ms, 500),
+            fallback_sleep_s=0.5,
+            log_note=False,
+        )
+        raw = session.read_memory(MAILBOX_ADDR, 16)
         magic, got, exp, ok = struct.unpack("<IIII", raw)
         if reboot_flash:
-            exec_c.reset()
-            exec_c.run()
+            session.reboot_flash()
         return magic, got, exp, ok
-    finally:
-        if cmgr is not None:
-            try:
-                cmgr.disconnect()
-            except Exception:
-                pass
-        if proc is not None:
-            proc.terminate()
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--hil", action="store_true", help="Execute live on TC4D9XP")
-    ap.add_argument("--workspace", default=os.path.expanduser("~/Documents/RustAuto.xjrf"))
-    ap.add_argument("--winidea", default="/snap/bin/winidea")
-    ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=5315)
-    ap.add_argument("--launch", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--reboot-flash", action="store_true")
-    ap.add_argument("--timeout-ms", type=int, default=5000)
+    add_winidea_args(ap, default_timeout_ms=5000, include_reboot_flash=True)
     args = ap.parse_args()
 
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
@@ -368,7 +288,7 @@ def main() -> int:
         str(ROOT / "bsp" / "tricore-tc4xx" / "ram-hil.x"),
         str(hil_main_tc4), str(probe_tc4), str(drv_tc4), str(main_tc4), "-o", str(hil_elf),
     ])
-    parse_elf32(hil_elf, check_ram=True)
+    parse_elf32(hil_elf, check_ram=True, dspr0_range=DSPR0_RANGE_VENDOR)
     if args.hil:
         magic, got_h, exp_h, ok_h = run_hil(
             hil_elf, args.workspace, args.winidea, args.host, args.port,
