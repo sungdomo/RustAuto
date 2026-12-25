@@ -28,25 +28,50 @@ jobs:
 
       - name: Detect Qualification Trigger
         id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF: ${{ github.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" || "${{ github.event_name }}" == "schedule" || "${{ github.ref }}" == refs/tags/v* ]]; then
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" || "${EVENT_NAME}" == "schedule" || "${EVENT_REF}" == refs/tags/v* ]]; then
             echo "run_qualification=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [[ "${{ github.event_name }}" != "push" ]]; then
-            echo "run_qualification=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          BEFORE="${{ github.event.before }}"
-          if [[ -n "${BEFORE}" && "${BEFORE}" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
-            DIFF_BASE="${BEFORE}"
-          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-            DIFF_BASE="HEAD~1"
+
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            if [[ -z "${PR_BASE_SHA}" ]] || ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              echo "run_qualification=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if ! CHANGED_FILES="$(git -c core.quotepath=false diff --name-only "${PR_BASE_SHA}...HEAD")"; then
+              echo "run_qualification=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          elif [[ "${EVENT_NAME}" == "push" ]]; then
+            if [[ -n "${PUSH_BEFORE}" && "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              DIFF_BASE="${PUSH_BEFORE}"
+            elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              DIFF_BASE="HEAD~1"
+            else
+              echo "run_qualification=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if ! CHANGED_FILES="$(git -c core.quotepath=false diff --name-only "${DIFF_BASE}" HEAD)"; then
+              echo "run_qualification=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           else
             echo "run_qualification=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if git diff --name-only "${DIFF_BASE}" HEAD | grep -qE '^(llvm-targets/|patches/|targets/|crates/|bsp/|runtime/|cmake/|tests/|examples/|Makefile$|scripts/(sync-upstream|install-toolchain|package-release)\.sh$|scripts/(c-differential-qemu|c-fuzz-qemu|build-c-runtime)\.py$)'; then
+
+          if [[ -z "${CHANGED_FILES}" ]]; then
+            echo "run_qualification=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if grep -qvE '^(docs/|qualification/|[^/]+\.md$)' <<< "${CHANGED_FILES}"; then
             echo "run_qualification=true" >> "$GITHUB_OUTPUT"
           else
             echo "run_qualification=false" >> "$GITHUB_OUTPUT"
@@ -221,3 +246,30 @@ jobs:
             build/release/rustauto-0.4.0-linux-x86_64.tar.gz
             build/release/rustauto-0.4.0-linux-x86_64.tar.gz.sha256
             build/validation/reproducibility.sha256
+
+  ci-gate:
+    name: CI Gate
+    needs: [host-fast, qualification-suite]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify Required CI Jobs
+        env:
+          HOST_FAST_RESULT: ${{ needs.host-fast.result }}
+          QUALIFICATION_RESULT: ${{ needs.qualification-suite.result }}
+          RUN_QUALIFICATION: ${{ needs.host-fast.outputs.run_qualification }}
+        run: |
+          echo "host-fast: ${HOST_FAST_RESULT}"
+          echo "qualification-suite: ${QUALIFICATION_RESULT} (run_qualification=${RUN_QUALIFICATION})"
+          if [[ "${HOST_FAST_RESULT}" != "success" ]]; then
+            echo "::error::host-fast did not succeed (result=${HOST_FAST_RESULT})"
+            exit 1
+          fi
+          if [[ "${RUN_QUALIFICATION}" == "true" && "${QUALIFICATION_RESULT}" != "success" ]]; then
+            echo "::error::qualification-suite was required but did not succeed (result=${QUALIFICATION_RESULT})"
+            exit 1
+          fi
+          if [[ "${QUALIFICATION_RESULT}" != "success" && "${QUALIFICATION_RESULT}" != "skipped" ]]; then
+            echo "::error::qualification-suite did not succeed or skip (result=${QUALIFICATION_RESULT})"
+            exit 1
+          fi
