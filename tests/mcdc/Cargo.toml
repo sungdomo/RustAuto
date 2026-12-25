@@ -1,0 +1,31 @@
+[package]
+name = "mcdc-safety-runner"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+
+[features]
+default = ["full-vectors"]
+full-vectors = []
+streaming = []
+
+[lib]
+name = "mcdc_safety"
+path = "mcdc_safety.rs"
+
+[[bin]]
+name = "mcdc-safety-runner"
+path = "src/main.rs"
+
+[dependencies]
+rustauto-profile = { path = "../../crates/rustauto-profile" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 0
+debug = true
+
+[profile.release]
+panic = "abort"
+opt-level = 0
+debug = true

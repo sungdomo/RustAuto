@@ -61,7 +61,7 @@ Hardware: **Infineon AURIX TriBoard TC4X9 (`TC4D9XP`, `CPU_ID = 0x00c0c031`)** v
 | 10 | Vendor Baseline Benchmarks | `scripts/bench-vendor.py` | **PASS** | vs **AURIX GCC 11.3.1 `-O2`** (`645,741 cyc`, `970 B`): Clang `-O2` **`416,718 cyc` (-35.5%, 1.55×, `1,526 B`)**, `rustc -O2` **`427,819 cyc` (-33.7%, 1.51×, `1,810 B`)**, Clang `-Oz` **`579,355 cyc` (-10.3%, `1,064 B`)**, `rustc -Oz` **`586,065 cyc` (-9.2%, `1,538 B`)**; 4/4 bit-exact checksums ([BENCHMARKS.md](BENCHMARKS.md)) |
 | 11 | 3-Way Vendor ABI Interop | `scripts/test-vendor-abi.py` | **10/10 PASS** | **AURIX GCC 11.3.1** + RustAuto Clang + `rustc` linked via `tricore-elf-ld --mcpu=tc18` (`magic=0xab104d90`, `pass_mask=0x3ff`, [ABI_INTEROP.md](ABI_INTEROP.md)) |
 | 12 | iLLD / TASKING Interop | `scripts/test-illd-interop.py` | **10/10 PASS** | `IfxCpu_IntrinsicsRustAuto.h` (expanded types/intrinsics), `illd_driver_sim.c`, `A0`/`A1`/`A8`/`A9`, bidirectional `aurixgcc` ↔ `ld.lld` (Step 5a/5b, `KB-008`), `magic=0x111d4d90`, `mask=0x3ff`, `aurix-tc4dx-illd.ld`, `lsl-to-ld.py` v2 (`include`, `derivative`, multi-core `csaN`/`ustackN`/`istackN`, `__clear_table`/`__copy_table`, PFLASH uncached alias) |
-| 13 | ISO 26262-6 MC/DC Coverage | `scripts/test-mcdc.py` | **100.00% PASS** | Freestanding Raw Profile v10 (`libclang_rt.profile.a`) live on TC4D9XP (`100.00%` MC/DC) + QEMU `tc37x` C11 (`100.00%`/`66.67%`) & Rust `#![no_std]` (`100.00%`) |
+| 13 | ISO 26262-6 MC/DC Coverage | `cargo-rustauto-cov` / `scripts/test-mcdc.py` | **100.00% PASS** | Stabilized `-C instrument-coverage=mcdc` (zero `-Z` flags), safe `#![no_std]` `rustauto-profile` (bounds-checked, chunked streaming, IRQ+SMP-synchronized Raw Profile v10), live TC4D9XP C11 (`100.00%`), QEMU `tc37x` C11 (`100.00%`/`66.67%`) & Cargo Rust `#![no_std]` (`100.00%` pass + negative missing-vector fail), TC1.8 & RH850 G4MH Cargo ELF builds |
 
 ---
 
@@ -69,7 +69,8 @@ Hardware: **Infineon AURIX TriBoard TC4X9 (`TC4D9XP`, `CPU_ID = 0x00c0c031`)** v
 
 | Gate | Command | Result |
 | :--- | :--- | :--- |
-| TableGen & Host Workspace | `make verify-tblgen`, `cargo test --workspace` | **PASS** (`TriCore.td`/`RH850.td`, **31/31** workspace tests incl. 7/7 `rustauto-stack-analyzer`; `rustauto-qemu-runner` 15/15) |
+| TableGen & Host Workspace | `make verify-tblgen`, `cargo test --workspace` | **PASS** (`TriCore.td`/`RH850.td`, workspace tests incl. `rustauto-stack-analyzer`, `rustauto-profile`, `cargo-rustauto-cov`, `rustauto-qemu-runner`) |
+| Turnkey Cargo MC/DC Workflow | `cargo-rustauto-cov`, `make test-mcdc` | **PASS** (stabilized `-C instrument-coverage=mcdc`, safe `#![no_std]` `rustauto-profile` bounds/streaming/SMP tests, QEMU `tc37x` 4-vector `100.00%` PASS & 3-vector `<100%` negative gate, TC1.8/RH850 G4MH ELF builds, JSON report export) |
 | Upstream Patch Hygiene | `make check-patches` | **PASS** (`llvm-22-rustauto.patch`, `rust-1.100-rustauto.patch`) |
 | `llvm-lit` Regression Suite | `make test-lit` | **26/26 PASS** (incl. `MC/TriCore/illd-isa.s` +11 16-bit opcodes, `CodeGen/{TriCore,RH850}/density-v2.ll`, `abi-sda-relax.ll` aligned `0x05`, `large-frame-subword.ll`, `loop-opt-density.ll`) |
 | Static Stack & Call-Graph Analyzer | `make test-stack-analyzer` | **PASS** (`rustauto-stack-analyzer` v2: disassembly prologue fallback, ISR preemption-priority nesting + TriCore CSA accounting, JSON `--config`/`--isr`/`stack_overrides`; TriCore `152 B` / `6` CSA, RH850 `160 B`, negative budget & strict checks) |

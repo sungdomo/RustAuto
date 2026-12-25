@@ -357,6 +357,11 @@ install_from_source_tree() {
   elif [[ -x "${ROOT_DIR}/target/debug/rustauto-stack-analyzer" ]]; then
     copy_if_newer "${ROOT_DIR}/target/debug/rustauto-stack-analyzer" "${PREFIX}/bin/rustauto-stack-analyzer"
   fi
+  if [[ -x "${ROOT_DIR}/target/release/cargo-rustauto-cov" ]]; then
+    copy_if_newer "${ROOT_DIR}/target/release/cargo-rustauto-cov" "${PREFIX}/bin/cargo-rustauto-cov"
+  elif [[ -x "${ROOT_DIR}/target/debug/cargo-rustauto-cov" ]]; then
+    copy_if_newer "${ROOT_DIR}/target/debug/cargo-rustauto-cov" "${PREFIX}/bin/cargo-rustauto-cov"
+  fi
   if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/lld" ]]; then
     copy_deref_if_newer "${ROOT_DIR}/build/llvm-rustc/bin/lld" "${PREFIX}/bin/lld"
     ensure_symlink "lld" "${PREFIX}/bin/ld.lld"

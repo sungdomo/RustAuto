@@ -1,0 +1,17 @@
+[package]
+name = "cargo-rustauto-cov"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency ISO 26262-6 MC/DC Cargo coverage runner for RustAuto TriCore & RH850 targets"
+
+[lib]
+name = "cargo_rustauto_cov"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cargo-rustauto-cov"
+path = "src/main.rs"
+
+[dependencies]
+rustauto-elf = { path = "../rustauto-elf" }

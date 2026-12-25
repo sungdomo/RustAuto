@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "cargo-rustauto-cov"
+version = "0.1.0"
+dependencies = [
+ "rustauto-elf",
+]
+
+[[package]]
 name = "rustauto-abi-harness"
 version = "0.1.0"
 
@@ -12,6 +19,10 @@ version = "0.1.0"
 dependencies = [
  "rustauto-targets",
 ]
+
+[[package]]
+name = "rustauto-profile"
+version = "0.1.0"
 
 [[package]]
 name = "rustauto-qemu-runner"
