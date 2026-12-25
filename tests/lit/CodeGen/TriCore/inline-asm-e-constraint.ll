@@ -88,3 +88,23 @@ define i64 @test_normal_i64_add_unchanged(i64 %a, i64 %b) {
   %sum = add i64 %a, %b
   ret i64 %sum
 }
+
+declare void @ext_clobber()
+
+define i64 @test_extreg_spill_size(i64 %a) {
+; CHECK-LABEL: test_extreg_spill_size:
+; CHECK-NOT: # 1-byte Folded Spill
+; CHECK-NOT: # 1-byte Folded Reload
+; CHECK: st.d [a10]{{[0-9]+}}, e{{0|2|4|6|8|10|12|14}} # 8-byte Folded Spill
+; CHECK: call ext_clobber
+; CHECK: ld.d e{{0|2|4|6|8|10|12|14}}, [a10]{{[0-9]+}} # 8-byte Folded Reload
+; CHECK: ret
+  %v0 = call i64 asm sideeffect "# def0 $0", "=e,e"(i64 %a)
+  %v1 = call i64 asm sideeffect "# def1 $0", "=e,e"(i64 %v0)
+  %v2 = call i64 asm sideeffect "# def2 $0", "=e,e"(i64 %v1)
+  %v3 = call i64 asm sideeffect "# def3 $0", "=e,e"(i64 %v2)
+  %v4 = call i64 asm sideeffect "# def4 $0", "=e,e"(i64 %v3)
+  call void @ext_clobber()
+  %r = call i64 asm sideeffect "# use $0, $1, $2, $3, $4, $5", "=e,e,e,e,e,e"(i64 %v0, i64 %v1, i64 %v2, i64 %v3, i64 %v4)
+  ret i64 %r
+}
