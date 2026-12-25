@@ -67,10 +67,17 @@ if [[ -d "${HOST_LIB_SRC}" ]]; then
   cp -a "${HOST_LIB_SRC}/." "${HOST_LIB_DST}/"
 fi
 
-for tool in llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-size llvm-profdata llvm-cov; do
+for tool in llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-size; do
   if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/${tool}" ]]; then
     cp -Lf "${ROOT_DIR}/build/llvm-rustc/bin/${tool}" "${PREFIX}/bin/${tool}"
   fi
+done
+for tool in llvm-profdata llvm-cov; do
+  if [[ ! -x "${ROOT_DIR}/build/llvm-rustc/bin/${tool}" ]]; then
+    echo "ERROR: ${ROOT_DIR}/build/llvm-rustc/bin/${tool} not found or not executable; build LLVM coverage tools first." >&2
+    exit 1
+  fi
+  cp -Lf "${ROOT_DIR}/build/llvm-rustc/bin/${tool}" "${PREFIX}/bin/${tool}"
 done
 if [[ -x "${ROOT_DIR}/target/release/rustauto-stack-analyzer" ]]; then
   cp -f "${ROOT_DIR}/target/release/rustauto-stack-analyzer" "${PREFIX}/bin/rustauto-stack-analyzer"
