@@ -711,7 +711,7 @@ build-tc4d9-hil: build-sysroot build-tricore-hal
 	@echo "RAM-only TC4D9XP HIL ELF verified (zero PFLASH segments)."
 
 hil-tc4d9: build-tc4d9-hil
-	$(HIL_PYTHON) scripts/hil-tc4d9.py --elf build/rustc/tricore_tc4d9_hil.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
+	$(HIL_PYTHON) scripts/hil.py --target tc4d9 --suite base --elf build/rustc/tricore_tc4d9_hil.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
 build-tc4d9-hil-ext: build-sysroot build-tricore-hal
 	@mkdir -p build/bsp build/rustc
@@ -725,8 +725,8 @@ build-tc4d9-hil-ext: build-sysroot build-tricore-hal
 	@echo "RAM-only TC4D9XP extended HIL ELFs (-O2, -Oz) verified."
 
 hil-tc4d9-ext: build-tc4d9-hil-ext
-	$(HIL_PYTHON) scripts/hil-tc4d9-ext.py --elf build/rustc/tricore_tc4d9_hil_ext_O2.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
-	$(HIL_PYTHON) scripts/hil-tc4d9-ext.py --elf build/rustc/tricore_tc4d9_hil_ext_Oz.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
+	$(HIL_PYTHON) scripts/hil.py --target tc4d9 --suite ext --elf build/rustc/tricore_tc4d9_hil_ext_O2.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
+	$(HIL_PYTHON) scripts/hil.py --target tc4d9 --suite ext --elf build/rustc/tricore_tc4d9_hil_ext_Oz.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
 build-tc4d9-hil-hv: build-sysroot build-tricore-hal
 	@mkdir -p build/bsp build/rustc
@@ -742,7 +742,7 @@ build-tc4d9-hil-hv: build-sysroot build-tricore-hal
 	@echo "RAM-only TC4D9XP virtualization (+hv) HIL ELF verified."
 
 hil-tc4d9-hv: build-tc4d9-hil-hv
-	$(HIL_PYTHON) scripts/hil-tc4d9-hv.py --elf build/rustc/tricore_tc4d9_hil_hv.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
+	$(HIL_PYTHON) scripts/hil.py --target tc4d9 --suite hv --elf build/rustc/tricore_tc4d9_hil_hv.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
 build-tc4d9-hil-c: install-toolchain
 	@mkdir -p build/bsp build/clang-hil
@@ -760,7 +760,7 @@ build-tc4d9-hil-c: install-toolchain
 	@echo "RAM-only TC4D9XP C++17 HIL ELF (tc18 DFPU, RTTI, EH, setjmp, spinlocks, A0/A1 SDA) verified."
 
 hil-tc4d9-c: build-tc4d9-hil-c
-	$(HIL_PYTHON) scripts/hil-tc4d9-c.py --elf build/clang-hil/tc4d9_hil_c.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
+	$(HIL_PYTHON) scripts/hil.py --target tc4d9 --suite c --elf build/clang-hil/tc4d9_hil_c.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
 build-tc4d9-hil-smp: install-toolchain
 	@mkdir -p build/bsp build/clang-hil
@@ -781,7 +781,7 @@ build-tc4d9-hil-smp: install-toolchain
 	@echo "RAM-only TC4D9XP dual-core CPU0+CPU1 SMP HIL ELF verified."
 
 hil-tc4d9-smp: build-tc4d9-hil-smp
-	$(HIL_PYTHON) scripts/hil-tc4d9-smp.py --elf build/clang-hil/tc4d9_hil_smp.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
+	$(HIL_PYTHON) scripts/hil.py --target tc4d9 --suite smp --elf build/clang-hil/tc4d9_hil_smp.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
 build-tc4d9-hil-std: install-toolchain
 	@mkdir -p build/rustc-std
@@ -801,7 +801,7 @@ build-tc4d9-hil-std: install-toolchain
 	@echo "RAM-only TC4D9XP Rust std + panic=unwind HIL ELF verified."
 
 hil-tc4d9-std: build-tc4d9-hil-std
-	$(HIL_PYTHON) scripts/hil-tc4d9-std.py --elf build/rustc-std/tc4d9_hil_std.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
+	$(HIL_PYTHON) scripts/hil.py --target tc4d9 --suite std --elf build/rustc-std/tc4d9_hil_std.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
 build-tc4d9-hil-std-smp: install-toolchain
 	@mkdir -p build/rustc-std
@@ -821,7 +821,7 @@ build-tc4d9-hil-std-smp: install-toolchain
 	@echo "RAM-only TC4D9XP dual-core Rust std + panic=unwind SMP HIL ELF verified."
 
 hil-tc4d9-std-smp: build-tc4d9-hil-std-smp
-	$(HIL_PYTHON) scripts/hil-tc4d9-std-smp.py --elf build/rustc-std/tc4d9_hil_std_smp.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
+	$(HIL_PYTHON) scripts/hil.py --target tc4d9 --suite std-smp --elf build/rustc-std/tc4d9_hil_std_smp.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
 bench-vendor: install-toolchain
 	python3 scripts/bench-vendor.py --skip-hil
@@ -868,7 +868,7 @@ test-stack-analyzer: install-toolchain
 	@echo "Static stack-usage & call-graph analyzer tests passed (TriCore + RH850)."
 
 hil-tc4d9-dwarf: build-tc4d9-hil
-	$(HIL_PYTHON) scripts/hil-tc4d9-dwarf.py --elf build/rustc/tricore_tc4d9_hil.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
+	$(HIL_PYTHON) scripts/hil.py --target tc4d9 --suite dwarf --elf build/rustc/tricore_tc4d9_hil.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
 test-cargo-example: test-link install-toolchain
 	@mkdir -p build/validation
@@ -893,7 +893,7 @@ build-u2b24e-hil: build-sysroot build-rh850-hal
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -O -L build/sysroot/rh850-g4mh-unknown-none-eabi --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_rh850=build/sysroot/rh850-g4mh-unknown-none-eabi/librustauto_rh850.rlib -C link-arg=-Tbsp/rh850-u2x/ram-hil-u2b.x -C link-arg=build/bsp/rh850_start_ram.o tests/rustc/rh850_u2b24e_hil.rs -o build/rustc/rh850_u2b24e_hil.elf
 	readelf -h build/rustc/rh850_u2b24e_hil.elf | grep -q "0x301501"
 	$(LLVM_DWARFDUMP) --verify build/rustc/rh850_u2b24e_hil.elf
-	python3 scripts/hil-u2b24e.py --elf build/rustc/rh850_u2b24e_hil.elf --mode base --backend dry-run
+	python3 scripts/hil.py --target u2b24e --suite base --elf build/rustc/rh850_u2b24e_hil.elf --backend dry-run
 
 build-u2b24e-hil-ext: build-sysroot build-rh850-hal
 	@mkdir -p build/bsp build/rustc
@@ -902,7 +902,7 @@ build-u2b24e-hil-ext: build-sysroot build-rh850-hal
 		$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -C opt-level=$$opt -L build/sysroot/rh850-g4mh-unknown-none-eabi --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_rh850=build/sysroot/rh850-g4mh-unknown-none-eabi/librustauto_rh850.rlib -C link-arg=-Tbsp/rh850-u2x/ram-hil-u2b.x -C link-arg=build/bsp/rh850_start_ram.o tests/rustc/rh850_u2b24e_hil_ext.rs -o build/rustc/rh850_u2b24e_hil_ext_O$$opt.elf; \
 		readelf -h build/rustc/rh850_u2b24e_hil_ext_O$$opt.elf | grep -q "0x301501"; \
 		$(LLVM_DWARFDUMP) --verify build/rustc/rh850_u2b24e_hil_ext_O$$opt.elf; \
-		python3 scripts/hil-u2b24e.py --elf build/rustc/rh850_u2b24e_hil_ext_O$$opt.elf --mode ext --backend dry-run; \
+		python3 scripts/hil.py --target u2b24e --suite ext --elf build/rustc/rh850_u2b24e_hil_ext_O$$opt.elf --backend dry-run; \
 	done
 
 build-u2b24e-hil-hv: build-sysroot build-rh850-hal
@@ -915,7 +915,7 @@ build-u2b24e-hil-hv: build-sysroot build-rh850-hal
 	@set -e; for insn in "hvtrap[[:space:]]+7" "hvtrap[[:space:]]+21" "eiret"; do \
 		grep -qE "$$insn" build/rustc/rh850_u2b24e_hil_hv.dis || (echo "MISSING rh850 hv insn: $$insn" && exit 1); \
 	done
-	python3 scripts/hil-u2b24e.py --elf build/rustc/rh850_u2b24e_hil_hv.elf --mode hv --backend dry-run
+	python3 scripts/hil.py --target u2b24e --suite hv --elf build/rustc/rh850_u2b24e_hil_hv.elf --backend dry-run
 
 build-u2b24e-hil-c: install-toolchain
 	@mkdir -p build/bsp build/clang-hil
@@ -933,14 +933,14 @@ build-u2b24e-hil-c: install-toolchain
 	@echo "RAM-only RH850/U2B24E C++17 HIL ELF (G4MH DFPU, RTTI, EH, setjmp, spinlocks, GP SDA) verified."
 
 hil-u2b24e: build-u2b24e-hil
-	python3 scripts/hil-u2b24e.py --elf build/rustc/rh850_u2b24e_hil.elf --mode base --backend $(or $(RH850_HIL_BACKEND),dry-run) $(if $(RH850_WINIDEA_WS),--workspace "$(RH850_WINIDEA_WS)")
+	python3 scripts/hil.py --target u2b24e --suite base --elf build/rustc/rh850_u2b24e_hil.elf --backend $(or $(RH850_HIL_BACKEND),dry-run) $(if $(RH850_WINIDEA_WS),--workspace "$(RH850_WINIDEA_WS)")
 
 hil-u2b24e-ext: build-u2b24e-hil-ext
-	python3 scripts/hil-u2b24e.py --elf build/rustc/rh850_u2b24e_hil_ext_O2.elf --mode ext --backend $(or $(RH850_HIL_BACKEND),dry-run) $(if $(RH850_WINIDEA_WS),--workspace "$(RH850_WINIDEA_WS)")
-	python3 scripts/hil-u2b24e.py --elf build/rustc/rh850_u2b24e_hil_ext_Oz.elf --mode ext --backend $(or $(RH850_HIL_BACKEND),dry-run) $(if $(RH850_WINIDEA_WS),--workspace "$(RH850_WINIDEA_WS)")
+	python3 scripts/hil.py --target u2b24e --suite ext --elf build/rustc/rh850_u2b24e_hil_ext_O2.elf --backend $(or $(RH850_HIL_BACKEND),dry-run) $(if $(RH850_WINIDEA_WS),--workspace "$(RH850_WINIDEA_WS)")
+	python3 scripts/hil.py --target u2b24e --suite ext --elf build/rustc/rh850_u2b24e_hil_ext_Oz.elf --backend $(or $(RH850_HIL_BACKEND),dry-run) $(if $(RH850_WINIDEA_WS),--workspace "$(RH850_WINIDEA_WS)")
 
 hil-u2b24e-hv: build-u2b24e-hil-hv
-	python3 scripts/hil-u2b24e.py --elf build/rustc/rh850_u2b24e_hil_hv.elf --mode hv --backend $(or $(RH850_HIL_BACKEND),dry-run) $(if $(RH850_WINIDEA_WS),--workspace "$(RH850_WINIDEA_WS)")
+	python3 scripts/hil.py --target u2b24e --suite hv --elf build/rustc/rh850_u2b24e_hil_hv.elf --backend $(or $(RH850_HIL_BACKEND),dry-run) $(if $(RH850_WINIDEA_WS),--workspace "$(RH850_WINIDEA_WS)")
 
 build-u2b24e-hil-std: install-toolchain
 	@mkdir -p build/rustc-std
@@ -952,11 +952,11 @@ build-u2b24e-hil-std: install-toolchain
 	build/llvm-rustc/bin/llvm-nm build/rustc-std/rh850_u2b24e_hil_std.elf | grep -q "_Unwind_RaiseException"
 	build/llvm-rustc/bin/llvm-nm build/rustc-std/rh850_u2b24e_hil_std.elf | grep -q "_Unwind_Resume"
 	$(LLVM_DWARFDUMP) --verify build/rustc-std/rh850_u2b24e_hil_std.elf
-	python3 scripts/hil-u2b24e.py --elf build/rustc-std/rh850_u2b24e_hil_std.elf --mode std --backend dry-run
+	python3 scripts/hil.py --target u2b24e --suite std --elf build/rustc-std/rh850_u2b24e_hil_std.elf --backend dry-run
 	@echo "RAM-only RH850/U2B24E Rust std + panic=unwind HIL ELF verified."
 
 hil-u2b24e-std: build-u2b24e-hil-std
-	python3 scripts/hil-u2b24e.py --elf build/rustc-std/rh850_u2b24e_hil_std.elf --mode std --backend $(or $(RH850_HIL_BACKEND),dry-run) $(if $(RH850_WINIDEA_WS),--workspace "$(RH850_WINIDEA_WS)")
+	python3 scripts/hil.py --target u2b24e --suite std --elf build/rustc-std/rh850_u2b24e_hil_std.elf --backend $(or $(RH850_HIL_BACKEND),dry-run) $(if $(RH850_WINIDEA_WS),--workspace "$(RH850_WINIDEA_WS)")
 
 CLANG_CC ?= build/llvm-rustc/bin/clang
 LLVM_LIT ?= upstream/llvm-project/llvm/utils/lit/lit.py
