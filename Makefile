@@ -29,7 +29,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil test-illd-interop test-illd-interop-hil test-mcdc test-mcdc-hil test-stack-analyzer test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
+.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil test-illd-interop test-illd-interop-hil test-mcdc test-mcdc-hil test-stack-analyzer test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test-release-tarball test qemu-smoke clean
 
 all: check-env check-patches verify-tblgen test
 
@@ -271,10 +271,10 @@ test-std-cpp-interop: install-toolchain
 
 test-cargo-std-example: install-toolchain
 	@mkdir -p build/rustc-std
-	(cd examples/cargo-std-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-std-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target tricore-tc162-unknown-rustauto-eabi)
-	(cd examples/cargo-std-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-std-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target tricore-tc18-unknown-rustauto-eabi)
-	(cd examples/cargo-std-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-std-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target rh850-g3m-unknown-rustauto-eabi)
-	(cd examples/cargo-std-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-std-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target rh850-g4mh-unknown-rustauto-eabi)
+	(cd examples/cargo-std-demo && env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR PATH="$(CURDIR)/build/toolchain/bin:$(PATH)" CARGO_TARGET_DIR="$(CURDIR)/build/cargo-std-example" "$(CURDIR)/build/toolchain/bin/cargo" build --offline --release --target tricore-tc162-unknown-rustauto-eabi)
+	(cd examples/cargo-std-demo && env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR PATH="$(CURDIR)/build/toolchain/bin:$(PATH)" CARGO_TARGET_DIR="$(CURDIR)/build/cargo-std-example" "$(CURDIR)/build/toolchain/bin/cargo" build --offline --release --target tricore-tc18-unknown-rustauto-eabi)
+	(cd examples/cargo-std-demo && env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR PATH="$(CURDIR)/build/toolchain/bin:$(PATH)" CARGO_TARGET_DIR="$(CURDIR)/build/cargo-std-example" "$(CURDIR)/build/toolchain/bin/cargo" build --offline --release --target rh850-g3m-unknown-rustauto-eabi)
+	(cd examples/cargo-std-demo && env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR PATH="$(CURDIR)/build/toolchain/bin:$(PATH)" CARGO_TARGET_DIR="$(CURDIR)/build/cargo-std-example" "$(CURDIR)/build/toolchain/bin/cargo" build --offline --release --target rh850-g4mh-unknown-rustauto-eabi)
 	@set -e; for spec in \
 		"tricore-tc162-unknown-rustauto-eabi:Siemens Tricore:0x100000" \
 		"tricore-tc18-unknown-rustauto-eabi:Siemens Tricore:0x80000" \
@@ -872,8 +872,8 @@ hil-tc4d9-dwarf: build-tc4d9-hil
 
 test-cargo-example: test-link install-toolchain
 	@mkdir -p build/validation
-	(cd examples/cargo-nostd-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target tricore-tc162-unknown-none-eabi)
-	(cd examples/cargo-nostd-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target rh850-g4mh-unknown-none-eabi)
+	(cd examples/cargo-nostd-demo && env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR PATH="$(CURDIR)/build/toolchain/bin:$(PATH)" CARGO_TARGET_DIR="$(CURDIR)/build/cargo-example" "$(CURDIR)/build/toolchain/bin/cargo" build --offline --release --target tricore-tc162-unknown-none-eabi)
+	(cd examples/cargo-nostd-demo && env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR PATH="$(CURDIR)/build/toolchain/bin:$(PATH)" CARGO_TARGET_DIR="$(CURDIR)/build/cargo-example" "$(CURDIR)/build/toolchain/bin/cargo" build --offline --release --target rh850-g4mh-unknown-none-eabi)
 	cp -f build/cargo-example/tricore-tc162-unknown-none-eabi/release/cargo-nostd-demo build/validation/cargo_nostd_demo.tricore.elf
 	cp -f build/cargo-example/rh850-g4mh-unknown-none-eabi/release/cargo-nostd-demo build/validation/cargo_nostd_demo.rh850.elf
 	readelf -h build/validation/cargo_nostd_demo.tricore.elf | grep -q "Siemens Tricore"
@@ -883,9 +883,15 @@ test-cargo-example: test-link install-toolchain
 	@echo "Turnkey Cargo #![no_std] builds passed for TriCore and RH850."
 
 package-toolchain: build-sysroot build-atomic64 build-rh850-hal build-tricore-hal build-c-runtime
+	@mkdir -p build/bsp
+	@if [ ! -f build/bsp/tricore_start_qemu.o ]; then $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj bsp/tricore-tc3xx/start_qemu.s -o build/bsp/tricore_start_qemu.o; fi
+	@if [ ! -f build/bsp/rh850_start.o ]; then $(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj bsp/rh850-u2x/start.s -o build/bsp/rh850_start.o; fi
 	bash scripts/package-release.sh --with-toolchain build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz
 	(cd build/release && sha256sum rustauto-0.4.0-linux-x86_64-full.tar.gz > rustauto-0.4.0-linux-x86_64-full.tar.gz.sha256)
 	@echo "Self-contained toolchain tarball built."
+
+test-release-tarball: package-toolchain
+	bash scripts/test-release-tarball.sh build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz
 
 build-u2b24e-hil: build-sysroot build-rh850-hal
 	@mkdir -p build/bsp build/rustc
@@ -1104,8 +1110,8 @@ test-cmake-example: install-toolchain
 
 test-cargo-c-ffi: test-link install-toolchain
 	@mkdir -p build/validation
-	(cd examples/cargo-c-ffi-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-c-ffi" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" RUSTAUTO_TOOLCHAIN_DIR="$(CURDIR)/build/toolchain" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target tricore-tc162-unknown-none-eabi)
-	(cd examples/cargo-c-ffi-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-c-ffi" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" RUSTAUTO_TOOLCHAIN_DIR="$(CURDIR)/build/toolchain" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target rh850-g4mh-unknown-none-eabi)
+	(cd examples/cargo-c-ffi-demo && env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR PATH="$(CURDIR)/build/toolchain/bin:$(PATH)" CARGO_TARGET_DIR="$(CURDIR)/build/cargo-c-ffi" "$(CURDIR)/build/toolchain/bin/cargo" build --offline --release --target tricore-tc162-unknown-none-eabi)
+	(cd examples/cargo-c-ffi-demo && env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR PATH="$(CURDIR)/build/toolchain/bin:$(PATH)" CARGO_TARGET_DIR="$(CURDIR)/build/cargo-c-ffi" "$(CURDIR)/build/toolchain/bin/cargo" build --offline --release --target rh850-g4mh-unknown-none-eabi)
 	cp -f build/cargo-c-ffi/tricore-tc162-unknown-none-eabi/release/cargo-c-ffi-demo build/validation/cargo_c_ffi.tricore.elf
 	cp -f build/cargo-c-ffi/rh850-g4mh-unknown-none-eabi/release/cargo-c-ffi-demo build/validation/cargo_c_ffi.rh850.elf
 	readelf -h build/validation/cargo_c_ffi.tricore.elf | grep -q "0x100000"

@@ -46,7 +46,7 @@ jobs:
             echo "run_qualification=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if git diff --name-only "${DIFF_BASE}" HEAD | grep -qE '^(llvm-targets/|patches/|targets/|crates/|bsp/|runtime/|cmake/|tests/|examples/|Makefile$|scripts/(sync-upstream|install-toolchain|package-release)\.sh$|scripts/(c-differential-qemu|c-fuzz-qemu|build-c-runtime)\.py$)'; then
+          if git diff --name-only "${DIFF_BASE}" HEAD | grep -qE '^(llvm-targets/|patches/|targets/|crates/|bsp/|runtime/|cmake/|tests/|examples/|Makefile$|scripts/(sync-upstream|install-toolchain|package-release|test-release-tarball)\.sh$|scripts/(c-differential-qemu|c-fuzz-qemu|build-c-runtime)\.py$)'; then
             echo "run_qualification=true" >> "$GITHUB_OUTPUT"
           else
             echo "run_qualification=false" >> "$GITHUB_OUTPUT"
@@ -211,7 +211,11 @@ jobs:
                install-toolchain test-installed-c-ffi test-standalone-c test-std test-std-cpp-interop test-cmake-example \
                test-cargo-example test-cargo-std-example test-cargo-c-ffi test-lto test-c-fuzz \
                test-illd-interop test-mcdc test-stack-analyzer \
-               package-release all
+               package-release package-toolchain all
+
+      - name: Clean-Room Binary Tarball Install & Smoke Test
+        run: |
+          bash scripts/test-release-tarball.sh build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz
 
       - name: Upload Release & Reproducibility Artifacts
         uses: actions/upload-artifact@v7
@@ -220,4 +224,6 @@ jobs:
           path: |
             build/release/rustauto-0.4.0-linux-x86_64.tar.gz
             build/release/rustauto-0.4.0-linux-x86_64.tar.gz.sha256
+            build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz
+            build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz.sha256
             build/validation/reproducibility.sha256

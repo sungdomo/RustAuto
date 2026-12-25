@@ -13,10 +13,17 @@ fn main() {
         PathBuf::from(dir).join("bin")
     } else {
         let rustc = PathBuf::from(env::var("RUSTC").expect("RUSTC not set"));
-        rustc
-            .parent()
-            .expect("rustc parent dir")
-            .to_path_buf()
+        let rustc_parent = rustc.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(dir) = rustc_parent {
+            dir.to_path_buf()
+        } else {
+            let cargo = PathBuf::from(env::var("CARGO").expect("CARGO not set"));
+            cargo
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .expect("cargo parent dir")
+                .to_path_buf()
+        }
     };
 
     let (clang_triple, cpu) = match target.as_str() {

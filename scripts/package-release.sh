@@ -37,6 +37,15 @@ STD_TARGETS=(
   rh850-g4mh-unknown-rustauto-eabi
 )
 
+STD_TARGET_SPECS=(
+  "tricore-tc162-unknown-rustauto-eabi:tricore/tc162"
+  "tricore-tc18-unknown-rustauto-eabi:tricore/tc18"
+  "rh850-g3m-unknown-rustauto-eabi:rh850/g3m"
+  "rh850-g4mh-unknown-rustauto-eabi:rh850/g4mh"
+)
+
+STAGE1="${ROOT_DIR}/upstream/rust/build/x86_64-unknown-linux-gnu/stage1"
+
 build_tarball() {
   local out_path="$1"
   local stage_root
@@ -73,21 +82,112 @@ build_tarball() {
       fi
       cp "${src_dir}/${lib}" "${dst_dir}/${lib}"
     done
-    if [[ -f "${src_dir}/librustauto_atomic64.rlib" ]]; then
-      cp "${src_dir}/librustauto_atomic64.rlib" "${dst_dir}/librustauto_atomic64.rlib"
+    for opt_lib in \
+      librustauto_atomic64.rlib \
+      librustauto_rh850.rlib \
+      librustauto_tricore.rlib \
+      libprofiler_builtins.rlib; do
+      if [[ -f "${src_dir}/${opt_lib}" ]]; then
+        cp "${src_dir}/${opt_lib}" "${dst_dir}/${opt_lib}"
+      fi
+    done
+  done
+
+  for entry in "${STD_TARGET_SPECS[@]}"; do
+    local tgt="${entry%%:*}"
+    local rt_sub="${entry#*:}"
+    local src_dir="${STAGE1}/lib/rustlib/${tgt}/lib"
+    local rt_dir="${ROOT_DIR}/build/llvm-rustc/lib/clang-runtimes/${rt_sub}/lib"
+    if [[ ! -d "${src_dir}" ]]; then
+      continue
+    fi
+    local dst_dir="${pkg_dir}/sysroot/${tgt}"
+    mkdir -p "${dst_dir}"
+    for f in "${src_dir}"/*.rlib "${src_dir}"/*.rmeta; do
+      if [[ -f "${f}" ]]; then
+        cp "${f}" "${dst_dir}/"
+      fi
+    done
+    if [[ -d "${rt_dir}" ]]; then
+      mkdir -p "${dst_dir}/self-contained"
+      for rt_f in crt0.o libc.a libm.a libunwind.a default.ld; do
+        if [[ -f "${rt_dir}/${rt_f}" ]]; then
+          cp "${rt_dir}/${rt_f}" "${dst_dir}/${rt_f}"
+          cp "${rt_dir}/${rt_f}" "${dst_dir}/self-contained/${rt_f}"
+        fi
+      done
     fi
   done
 
   if (( WITH_TOOLCHAIN == 1 )); then
     bash "${ROOT_DIR}/scripts/install-toolchain.sh" --prefix "${pkg_dir}/toolchain" >/dev/null
-    mkdir -p "${pkg_dir}/scripts" "${pkg_dir}/examples/cargo-nostd-demo/.cargo" "${pkg_dir}/examples/cargo-nostd-demo/src"
-    cp "${ROOT_DIR}/scripts/install-toolchain.sh" "${pkg_dir}/scripts/"
+
+    for bin in rustc cargo clang clang++ lld; do
+      if [[ ! -x "${pkg_dir}/toolchain/bin/${bin}" ]]; then
+        echo "ERROR: missing required toolchain binary ${pkg_dir}/toolchain/bin/${bin}." >&2
+        exit 1
+      fi
+    done
+    for tgt in "${TARGETS[@]}"; do
+      local tc_lib_dir="${pkg_dir}/toolchain/lib/rustlib/${tgt}/lib"
+      for req_lib in libcore.rlib libcompiler_builtins.rlib liballoc.rlib libprofiler_builtins.rlib; do
+        if [[ ! -f "${tc_lib_dir}/${req_lib}" ]]; then
+          echo "ERROR: missing ${tc_lib_dir}/${req_lib} in staged toolchain." >&2
+          exit 1
+        fi
+      done
+      case "${tgt}" in
+        tricore-*)
+          if [[ ! -f "${tc_lib_dir}/librustauto_tricore.rlib" ]]; then
+            echo "ERROR: missing ${tc_lib_dir}/librustauto_tricore.rlib; run 'make build-tricore-hal' first." >&2
+            exit 1
+          fi
+          ;;
+        rh850-*)
+          if [[ ! -f "${tc_lib_dir}/librustauto_rh850.rlib" ]]; then
+            echo "ERROR: missing ${tc_lib_dir}/librustauto_rh850.rlib; run 'make build-rh850-hal' first." >&2
+            exit 1
+          fi
+          ;;
+      esac
+    done
+    for tgt in "${STD_TARGETS[@]}"; do
+      local std_lib_dir="${pkg_dir}/toolchain/lib/rustlib/${tgt}/lib"
+      if ! compgen -G "${std_lib_dir}/libstd*.rlib" >/dev/null; then
+        echo "ERROR: missing std sysroot (libstd*.rlib) for ${tgt} in ${std_lib_dir}; run 'make build-std-sysroot' first." >&2
+        exit 1
+      fi
+    done
+
+    mkdir -p "${pkg_dir}/scripts" "${pkg_dir}/examples/cargo-nostd-demo/.cargo" "${pkg_dir}/examples/cargo-nostd-demo/src" "${pkg_dir}/build/bsp"
+    cp -p "${ROOT_DIR}/scripts/install-toolchain.sh" "${pkg_dir}/scripts/"
     cp "${ROOT_DIR}/examples/cargo-nostd-demo/Cargo.toml" "${pkg_dir}/examples/cargo-nostd-demo/"
+    if [[ -f "${ROOT_DIR}/examples/cargo-nostd-demo/Cargo.lock" ]]; then
+      cp "${ROOT_DIR}/examples/cargo-nostd-demo/Cargo.lock" "${pkg_dir}/examples/cargo-nostd-demo/"
+    fi
     cp "${ROOT_DIR}/examples/cargo-nostd-demo/.cargo/config.toml" "${pkg_dir}/examples/cargo-nostd-demo/.cargo/"
     cp "${ROOT_DIR}/examples/cargo-nostd-demo/src/main.rs" "${pkg_dir}/examples/cargo-nostd-demo/src/"
     cp -a "${ROOT_DIR}/examples/cmake-cpp-demo" "${pkg_dir}/examples/cmake-cpp-demo"
     cp -a "${ROOT_DIR}/examples/cargo-c-ffi-demo" "${pkg_dir}/examples/cargo-c-ffi-demo"
     cp -a "${ROOT_DIR}/examples/cargo-std-demo" "${pkg_dir}/examples/cargo-std-demo"
+    rm -rf \
+      "${pkg_dir}/examples/cargo-nostd-demo/target" \
+      "${pkg_dir}/examples/cargo-c-ffi-demo/target" \
+      "${pkg_dir}/examples/cargo-std-demo/target" \
+      "${pkg_dir}/examples/cmake-cpp-demo/build"
+
+    if [[ -f "${ROOT_DIR}/build/bsp/tricore_start_qemu.o" ]]; then
+      cp "${ROOT_DIR}/build/bsp/tricore_start_qemu.o" "${pkg_dir}/build/bsp/tricore_start_qemu.o"
+    elif [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/llvm-mc" ]]; then
+      "${ROOT_DIR}/build/llvm-rustc/bin/llvm-mc" -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj \
+        "${ROOT_DIR}/bsp/tricore-tc3xx/start_qemu.s" -o "${pkg_dir}/build/bsp/tricore_start_qemu.o"
+    fi
+    if [[ -f "${ROOT_DIR}/build/bsp/rh850_start.o" ]]; then
+      cp "${ROOT_DIR}/build/bsp/rh850_start.o" "${pkg_dir}/build/bsp/rh850_start.o"
+    elif [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/llvm-mc" ]]; then
+      "${ROOT_DIR}/build/llvm-rustc/bin/llvm-mc" -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj \
+        "${ROOT_DIR}/bsp/rh850-u2x/start.s" -o "${pkg_dir}/build/bsp/rh850_start.o"
+    fi
   fi
 
   cat > "${pkg_dir}/BUILD_METADATA.txt" <<EOF
