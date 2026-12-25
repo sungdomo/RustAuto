@@ -14,6 +14,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   host-fast:
     name: Host TableGen, Target Specs, ELF, ABI & QEMU Smoke
@@ -22,22 +25,26 @@ jobs:
       run_qualification: ${{ steps.changes.outputs.run_qualification }}
     steps:
       - name: Checkout RustAuto
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
       - name: Detect Qualification Trigger
         id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          EVENT_BEFORE: ${{ github.event.before }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" || "${{ github.event_name }}" == "schedule" || "${{ github.ref }}" == refs/tags/v* ]]; then
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" || "${EVENT_NAME}" == "schedule" || "${GIT_REF}" == refs/tags/v* ]]; then
             echo "run_qualification=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [[ "${{ github.event_name }}" != "push" ]]; then
+          if [[ "${EVENT_NAME}" != "push" ]]; then
             echo "run_qualification=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          BEFORE="${{ github.event.before }}"
+          BEFORE="${EVENT_BEFORE}"
           if [[ -n "${BEFORE}" && "${BEFORE}" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
             DIFF_BASE="${BEFORE}"
           elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
@@ -81,10 +88,10 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
     steps:
       - name: Checkout RustAuto
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
 
       - name: Install Build & Verification Dependencies
         run: |
@@ -120,7 +127,7 @@ jobs:
 
       - name: Cache Prebuilt LLVM 22 & Stage-1 Rustc
         id: compiler-cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             build/llvm-rustc/bin/llc
@@ -214,7 +221,7 @@ jobs:
                package-release all
 
       - name: Upload Release & Reproducibility Artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: rustauto-release-artifacts
           path: |
