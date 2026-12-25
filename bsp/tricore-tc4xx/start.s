@@ -4,10 +4,24 @@
 	.p2align 1
 	.type _start,@function
 _start:
-	/* Initialize stack pointer (A10). */
+	disable
+
+	/* Initialize stack pointer (A10) and Small Data Area bases (A0/A1/A8/A9). */
 	movh d1, hi:__STACK_BEGIN
 	addi d1, d1, lo:__STACK_BEGIN
 	mov.a a10, d1
+	movh d1, hi:_SMALL_DATA_
+	addi d1, d1, lo:_SMALL_DATA_
+	mov.a a0, d1
+	movh d1, hi:_SMALL_DATA2_
+	addi d1, d1, lo:_SMALL_DATA2_
+	mov.a a1, d1
+	movh d1, hi:_SMALL_DATA3_
+	addi d1, d1, lo:_SMALL_DATA3_
+	mov.a a8, d1
+	movh d1, hi:_SMALL_DATA4_
+	addi d1, d1, lo:_SMALL_DATA4_
+	mov.a a9, d1
 
 	/* Initialize CSA list from __CSA_BEGIN..__CSA_END (64-byte frames). */
 	movh d1, hi:__CSA_BEGIN
@@ -45,37 +59,52 @@ _start:
 	mtcr 0xFE3C, d6        /* LCX = penultimate CSA frame */
 	isync
 
-	/* Copy initialized .data words from __DATA_LMA to __DATA_BEGIN..__DATA_END. */
-	movh d4, hi:__DATA_LMA
-	addi d4, d4, lo:__DATA_LMA
-	movh d5, hi:__DATA_BEGIN
-	addi d5, d5, lo:__DATA_BEGIN
-	movh d6, hi:__DATA_END
-	addi d6, d6, lo:__DATA_END
-.Ldata_loop:
-	jge.u d5, d6, .Ldata_done
+	/* Walk linker-generated __copy_table: {src, dst, len}, terminated by -1. */
+	movh d3, hi:__copy_table
+	addi d3, d3, lo:__copy_table
+	mov d8, -1
+.Lcopy_entry:
+	mov.a a3, d3
+	ld.w d4, [a3]0          /* src (LMA) */
+	jeq d4, d8, .Lcopy_done
+	ld.w d5, [a3]4          /* dst (VMA) */
+	ld.w d6, [a3]8          /* len (bytes, 4-byte aligned) */
+	add d6, d5, d6          /* dst_end = dst + len */
+.Lcopy_word:
+	jge.u d5, d6, .Lcopy_next
 	mov.a a2, d4
 	ld.w d0, [a2]0
 	mov.a a2, d5
 	st.w [a2]0, d0
 	addi d4, d4, 4
 	addi d5, d5, 4
-	j .Ldata_loop
-.Ldata_done:
+	j .Lcopy_word
+.Lcopy_next:
+	addi d3, d3, 12
+	j .Lcopy_entry
+.Lcopy_done:
 
-	/* Zero-initialize .bss words from __BSS_BEGIN..__BSS_END. */
-	movh d5, hi:__BSS_BEGIN
-	addi d5, d5, lo:__BSS_BEGIN
-	movh d6, hi:__BSS_END
-	addi d6, d6, lo:__BSS_END
+	/* Walk linker-generated __clear_table: {dst, len}, terminated by -1. */
+	movh d3, hi:__clear_table
+	addi d3, d3, lo:__clear_table
 	mov d0, 0
-.Lbss_loop:
-	jge.u d5, d6, .Lbss_done
+.Lclear_entry:
+	mov.a a3, d3
+	ld.w d5, [a3]0          /* dst (VMA) */
+	jeq d5, d8, .Lclear_done
+	ld.w d6, [a3]4          /* len (bytes, 4-byte aligned) */
+	add d6, d5, d6          /* dst_end = dst + len */
+.Lclear_word:
+	jge.u d5, d6, .Lclear_next
 	mov.a a2, d5
 	st.w [a2]0, d0
 	addi d5, d5, 4
-	j .Lbss_loop
-.Lbss_done:
+	j .Lclear_word
+.Lclear_next:
+	addi d3, d3, 8
+	j .Lclear_entry
+.Lclear_done:
+	isync
 
 	call rust_main
 	.globl _halt

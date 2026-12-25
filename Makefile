@@ -153,6 +153,7 @@ test-c-runtime-host:
 
 test: test-c-runtime-host
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) test --workspace
+	python3 scripts/verify-tricore-flash-elf.py --self-test
 
 qemu-smoke:
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) test -p rustauto-qemu-runner -- --nocapture
@@ -383,9 +384,10 @@ test-link: build-sysroot
 	mkdir -p upstream/rust/build/x86_64-unknown-linux-gnu/stage1/lib/rustlib/x86_64-unknown-linux-gnu/bin
 	cp -f build/llvm-rustc/bin/lld upstream/rust/build/x86_64-unknown-linux-gnu/stage1/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld
 	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj bsp/tricore-tc3xx/start_qemu.s -o build/bsp/tricore_start_qemu.o
+	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj bsp/tricore-tc3xx/start.s -o build/bsp/tricore_tc3xx_start.o
 	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj bsp/rh850-u2x/start.s -o build/bsp/rh850_start.o
 	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -O --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/rustc/tricore_exec_smoke.rs -o build/rustc/tricore_exec_smoke.elf
-	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -O --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/tricore-tc3xx/memory.x -C link-arg=build/bsp/tricore_start_qemu.o tests/rustc/tricore_exec_smoke.rs -o build/rustc/tricore_exec_tc3xx.elf
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -O --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/tricore-tc3xx/memory.x -C link-arg=build/bsp/tricore_tc3xx_start.o tests/rustc/tricore_exec_smoke.rs -o build/rustc/tricore_exec_tc3xx.elf
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 -g -O --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/rh850-u2x/memory.x -C link-arg=build/bsp/rh850_start.o tests/rustc/rh850_exec_smoke.rs -o build/rustc/rh850_exec_smoke.elf
 	readelf -h build/rustc/tricore_exec_smoke.elf | grep -q "EXEC (Executable file)"
 	readelf -h build/rustc/tricore_exec_smoke.elf | grep -q "Siemens Tricore"
@@ -401,6 +403,7 @@ test-link: build-sysroot
 	readelf -s build/rustc/rh850_exec_smoke.elf | grep -q " rust_main$$"
 	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/rustc/rh850_exec_smoke.elf | grep -q "mulu "
 	$(LLVM_DWARFDUMP) --verify build/rustc/tricore_exec_smoke.elf
+	$(LLVM_DWARFDUMP) --verify build/rustc/tricore_exec_tc3xx.elf
 	$(LLVM_DWARFDUMP) --verify build/rustc/rh850_exec_smoke.elf
 	@echo "LLD linking and DWARF verification passed for TriCore and RH850."
 
@@ -771,8 +774,18 @@ test-tricore-isa: test-link build-tricore-hal
 		grep -qE "$$insn" build/rustc/tricore_phase6_tc18_hal_dfpu.dis || (echo "MISSING tc18 elf insn: $$insn" && exit 1); \
 	done
 	! readelf -s build/rustc/tricore_phase6_tc18_hal_dfpu.elf | grep -qE " __(div|udiv|mod|umod)di3$$"
+	python3 scripts/verify-tricore-flash-elf.py --elf build/rustc/tricore_phase6_tc18_hal_dfpu.elf --dis build/rustc/tricore_phase6_tc18_hal_dfpu.dis --obj build/bsp/tricore_tc4xx_start.o
+	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj bsp/tricore-tc3xx/start.s -o build/bsp/tricore_tc3xx_start.o
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -O -L build/sysroot/tricore-tc162-unknown-none-eabi --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/tricore-tc3xx/memory.x -C link-arg=build/bsp/tricore_tc3xx_start.o tests/rustc/tricore_tc3xx_flash.rs -o build/rustc/tricore_tc3xx_flash.elf
+	$(LLVM_DWARFDUMP) --verify build/rustc/tricore_tc3xx_flash.elf
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/rustc/tricore_tc3xx_flash.elf > build/rustc/tricore_tc3xx_flash.dis
+	python3 scripts/verify-tricore-flash-elf.py --elf build/rustc/tricore_tc3xx_flash.elf --dis build/rustc/tricore_tc3xx_flash.dis --obj build/bsp/tricore_tc3xx_start.o
 	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -O -L build/sysroot/tricore-tc162-unknown-none-eabi --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_tricore=build/sysroot/tricore-tc162-unknown-none-eabi/librustauto_tricore.rlib -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/rustc/tricore_phase6_tc162_qemu.rs -o build/rustc/tricore_phase6_tc162_qemu.elf
 	$(LLVM_DWARFDUMP) --verify build/rustc/tricore_phase6_tc162_qemu.elf
+	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/rustc/tricore_phase6_tc162_qemu.elf > build/rustc/tricore_phase6_tc162_qemu.dis
+	@set -e; for pat in "disable" "mov\.a a0," "mov\.a a1," "mov\.a a8," "mov\.a a9," "mov\.a a10,"; do \
+		grep -qE "$$pat" build/rustc/tricore_phase6_tc162_qemu.dis || (echo "MISSING start_qemu insn: $$pat" && exit 1); \
+	done
 	$(LLC) -mtriple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=asm tests/codegen/tricore_p0_abi.ll -o build/codegen/tricore_p0_abi_tc37.s
 	$(LLC) -mtriple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj tests/codegen/tricore_p0_abi.ll -o build/codegen/tricore_p0_abi_tc37.o
 	$(LLC) -mtriple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj tests/codegen/tricore_p0_abi.ll -o build/codegen/tricore_p0_abi_tc49.o

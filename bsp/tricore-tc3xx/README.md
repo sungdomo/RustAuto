@@ -10,12 +10,29 @@ When linking Rust static libraries (`lib*.a`) or standalone C11/C++17 (`tc162` m
 | `.rodata`, `.rodata.*` | Constants & calibration read-only data | — | `pflash0` (`rodata`) |
 | `.sdata2`, `.sbss2`, `.srodata`, `.zrodata` | Read-only small data literal area | `A1` (`R_TRICORE_16SB`) | `pflash0` (`_SMALL_DATA2_`) |
 | `.data`, `.data.*` | Initialized globals (LMA in Flash, VMA in `DSPR0`) | — | `dspr0` (`data`, copy table) |
-| `.sdata`, `.sbss` | Global small data area | `A0` (`R_TRICORE_16SM`) | `dspr0` (`_SMALL_DATA_`) |
-| `.sdata3`, `.sbss3`, `.a8data` | System / RTOS small data area | `A8` (`R_TRICORE_16S2`) | `dspr0` (`_SMALL_DATA3_`) |
-| `.sdata4`, `.sbss4`, `.a9data` | User / peripheral small data area | `A9` (`R_TRICORE_16S3`) | `dspr0` (`_SMALL_DATA4_`) |
-| `.bss`, `.bss.*` | Zero-initialized globals | — | `dspr0` (`bss`) |
+| `.pspr`, `.pspr.*` | Hot code copied from Flash to `PSPR0` (`.pspr_code`) | — | `pspr0` (`code`, copy table) |
+| `.sdata`, `.sbss` | Global small data area (paired contiguously in `DSPR0`) | `A0` (`R_TRICORE_16SM`) | `dspr0` (`_SMALL_DATA_`) |
+| `.sdata3`, `.sbss3`, `.a8data` | System / RTOS small data area (paired contiguously in `DSPR0`) | `A8` (`R_TRICORE_16S2`) | `dspr0` (`_SMALL_DATA3_`) |
+| `.sdata4`, `.sbss4`, `.a9data` | User / peripheral small data area (paired contiguously in `DSPR0`) | `A9` (`R_TRICORE_16S3`) | `dspr0` (`_SMALL_DATA4_`) |
+| `.bss`, `.bss.*` | Zero-initialized globals | — | `dspr0` (`bss`, clear table) |
 | `.csa` | 64-byte aligned Hardware Context Save Area pool | — | `csa_tc0` (`align = 64`) |
 | `.inttab*`, `.traptab*` | Interrupt & trap vector tables | — | `inttab_tc0`, `traptab_tc0` |
+
+## Flash Startup Contract & Offline Build (`start.s` + `memory.x`)
+
+For physical AURIX TC3xx silicon (`DSPR0` at `0x7000_0000`, `PSPR0` at `0x7010_0000`, `PFLASH0` at `0x8000_0000`), link with `bsp/tricore-tc3xx/start.s` and `bsp/tricore-tc3xx/memory.x`. On reset, `_start` executes `disable`, initializes `A10` (`__STACK_BEGIN`) and `A0`/`A1`/`A8`/`A9` (`_SMALL_DATA*`), links 64-byte CSA frames dynamically from `__CSA_BEGIN`..`__CSA_END` (`PCXI`/`FCX`/`LCX`), walks linker-generated `__copy_table` (`.pspr_code`, `.data`, `.sdata`, `.sdata3`, `.sdata4`) and `__clear_table` (`.bss`, `.sbss`, `.sbss3`, `.sbss4`), and runs `isync` before calling `rust_main`.
+
+```sh
+# Offline AURIX TC3xx flash build
+llvm-mc -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj \
+  bsp/tricore-tc3xx/start.s -o build/bsp/tricore_tc3xx_start.o
+rustc --target tricore-tc162-unknown-none-eabi --edition 2024 -O \
+  -C link-arg=-Tbsp/tricore-tc3xx/memory.x \
+  -C link-arg=build/bsp/tricore_tc3xx_start.o \
+  app.rs -o app.elf
+```
+
+> **Note:** `bsp/tricore-tc3xx/start_qemu.s` and `bsp/tricore-tc3xx/qemu-testboard.x` are strictly for QEMU `-M tricore_testboard` (`DSPR0` at `0xD000_0000`) and must not be used for physical AURIX silicon memory maps.
 
 ## C11 / C++17 Multilib Usage
 

@@ -6,15 +6,15 @@ Linker scripts (`memory.x`, `ram-hil.x`, `ram-hil-std.x`) and startup stubs (`st
 
 | Region | Origin | Size | Notes |
 | --- | --- | --- | --- |
-| `PFLASH00` | `0x8000_0000` | 2 MiB | Cached NVM program flash (`0xA000_0000` uncached); `.text`, `.rodata`, `.sdata2` (`A1`) |
-| `DSPR0` | `0x7000_0000` | 240 KiB | Core 0 Data Scratch-Pad RAM (+16 KiB ext/DCACHE at `0x7003_C000`); `.data`, `.sdata` (`A0`), `.sdata3` (`A8`), `.sdata4` (`A9`), `.bss`, `.csa`, `.stack` |
-| `PSPR0` | `0x7010_0000` | 64 KiB | Core 0 Program Scratch-Pad RAM (+32 KiB ext/PCACHE at `0x7011_0000`) |
+| `PFLASH00` | `0x8000_0000` | 2 MiB | Cached NVM program flash (`0xA000_0000` uncached); `.text`, `.rodata`, `.sdata2` (`A1`), `.clear_sec` (`__clear_table`), `.copy_sec` (`__copy_table`) |
+| `DSPR0` | `0x7000_0000` | 240 KiB | Core 0 Data Scratch-Pad RAM (+16 KiB ext/DCACHE at `0x7003_C000`); paired `.sdata`/`.sbss` (`A0`), `.sdata3`/`.sbss3` (`A8`), `.sdata4`/`.sbss4` (`A9`), `.data`, `.bss`, `.csa`, `.stack` |
+| `PSPR0` | `0x7010_0000` | 64 KiB | Core 0 Program Scratch-Pad RAM (+32 KiB ext/PCACHE at `0x7011_0000`); `.pspr_code` copied from `PFLASH00` via `__copy_table` |
 
-## 2. Small Data Area (SDA) Base Register Map
+## 2. Small Data Area (SDA) Base Register Map & Flash Startup Contract
 
-`start_ram.s` initializes all four TriCore EABI Small Data Area base registers before entering `rust_main` / `__rustauto_crt_start`:
+Both `start.s` (flash) and `start_ram.s` (RAM HIL) mask interrupts (`disable`), initialize the stack pointer (`A10`), all four TriCore EABI Small Data Area base registers (`A0`/`A1`/`A8`/`A9`), and the 64-byte CSA free list (`PCXI`/`FCX`/`LCX` from `__CSA_BEGIN`..`__CSA_END`) before entering `rust_main` / `__rustauto_crt_start`. In flash builds (`memory.x` + `start.s`), `_start` walks linker-generated `__copy_table` (`.pspr_code`, `.data`, `.sdata`, `.sdata3`, `.sdata4`) and `__clear_table` (`.bss`, `.sbss`, `.sbss3`, `.sbss4`) and executes `isync` before calling `rust_main`:
 
-| Register | Linker Symbol | ELF Relocation | Matched Sections | Placement (`ram-hil.x`) |
+| Register | Linker Symbol | ELF Relocation | Matched Sections | Placement (`memory.x` / `ram-hil.x`) |
 | :---: | :--- | :--- | :--- | :--- |
 | `A0` | `_SMALL_DATA_` | `R_TRICORE_16SM` | `.sdata`, `.sbss` (and `.*`) | `DSPR0` |
 | `A1` | `_SMALL_DATA2_` | `R_TRICORE_16SB` | `.sdata2`, `.sbss2`, `.srodata`, `.zrodata` | `PSPR0` (`PFLASH00` in Flash builds) |
