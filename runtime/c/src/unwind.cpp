@@ -1,8 +1,9 @@
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <exception>
 #include <typeinfo>
+
+#include "unwind_internal.h"
 
 struct _Unwind_Context;
 
@@ -22,32 +23,7 @@ extern void _Unwind_SetGR(_Unwind_Context *ctx, int reg, void *val);
 static constexpr uint64_t kCxxExceptionClass = 0x434C4E47432B2B00ULL; /* "CLNGC++\0" */
 static constexpr uint32_t kMaxCores = 8u;
 
-static constexpr int kUrcFatalPhase1Error = 3;
-static constexpr int kUrcHandlerFound = 6;
-static constexpr int kUrcInstallContext = 7;
-static constexpr int kUrcContinueUnwind = 8;
-
-static constexpr int kUaSearchPhase = 1;
-
-#ifdef __TRICORE__
-static constexpr int kExcPtrReg = 4;
-static constexpr int kExcSelReg = 5;
-#elif defined(__RH850__)
-static constexpr int kExcPtrReg = 6;
-static constexpr int kExcSelReg = 7;
-#else
-static constexpr int kExcPtrReg = 0;
-static constexpr int kExcSelReg = 1;
-#endif
-
-/* Itanium _Unwind_Exception + __cxa_exception header placed directly before thrown object. */
-struct UnwindException {
-  uint64_t exception_class;
-  void (*exception_cleanup)(int reason, UnwindException *exc);
-  uint32_t private_1;
-  uint32_t private_2;
-};
-
+/* __cxa_exception header placed directly before thrown object. */
 struct CxaException {
   const std::type_info *exceptionType;
   void (*exceptionDestructor)(void *);
@@ -197,86 +173,6 @@ void __cxa_rethrow(void) {
 /* -------------------------------------------------------------------------- */
 /* DWARF LSDA Helpers for __gxx_personality_v0                                */
 /* -------------------------------------------------------------------------- */
-
-static uint32_t read_u32_unaligned(const uint8_t *p) {
-  uint32_t v = 0;
-  std::memcpy(&v, p, sizeof(v));
-  return v;
-}
-
-static uint16_t read_u16_unaligned(const uint8_t *p) {
-  uint16_t v = 0;
-  std::memcpy(&v, p, sizeof(v));
-  return v;
-}
-
-static uint64_t read_uleb128(const uint8_t *&p) {
-  uint64_t res = 0;
-  unsigned shift = 0;
-  for (;;) {
-    uint8_t b = *p++;
-    res |= static_cast<uint64_t>(b & 0x7Fu) << shift;
-    if ((b & 0x80u) == 0u)
-      break;
-    shift += 7u;
-  }
-  return res;
-}
-
-static int64_t read_sleb128(const uint8_t *&p) {
-  int64_t res = 0;
-  unsigned shift = 0;
-  uint8_t b = 0;
-  do {
-    b = *p++;
-    res |= static_cast<int64_t>(b & 0x7Fu) << shift;
-    shift += 7u;
-  } while ((b & 0x80u) != 0u);
-  if (shift < 64u && (b & 0x40u) != 0u)
-    res |= -(1LL << shift);
-  return res;
-}
-
-static uintptr_t read_encoded_ptr(const uint8_t *&p, uint8_t enc, bool apply_rel = true) {
-  if (enc == 0xFFu) /* DW_EH_PE_omit */
-    return 0;
-  const uint8_t *field = p;
-  uintptr_t val = 0;
-  switch (enc & 0x0Fu) {
-  case 0x00u:
-  case 0x03u:
-    val = read_u32_unaligned(p);
-    p += 4;
-    break;
-  case 0x0Bu:
-    val = static_cast<uintptr_t>(static_cast<int32_t>(read_u32_unaligned(p)));
-    p += 4;
-    break;
-  case 0x02u:
-    val = read_u16_unaligned(p);
-    p += 2;
-    break;
-  case 0x0Au:
-    val = static_cast<uintptr_t>(static_cast<int16_t>(read_u16_unaligned(p)));
-    p += 2;
-    break;
-  case 0x01u:
-    val = static_cast<uintptr_t>(read_uleb128(p));
-    break;
-  case 0x09u:
-    val = static_cast<uintptr_t>(read_sleb128(p));
-    break;
-  default:
-    return 0;
-  }
-  if (apply_rel) {
-    if ((enc & 0x70u) == 0x10u)
-      val += reinterpret_cast<uintptr_t>(field);
-    if ((enc & 0x80u) != 0u && val != 0u)
-      val = read_u32_unaligned(reinterpret_cast<const uint8_t *>(val));
-  }
-  return val;
-}
 
 static size_t encoded_ptr_size(uint8_t enc) {
   switch (enc & 0x0Fu) {
