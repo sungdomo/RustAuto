@@ -146,7 +146,7 @@ def gen_program(seed: int) -> str:
 
         # Bitfield manipulation
         lines.append(
-            f"  BitPack bp = {{u0 & 31u, u1 & 2047u, u2 & 65535u}};"
+            "  BitPack bp = {u0 & 31u, u1 & 2047u, u2 & 65535u};"
         )
         lines.append("  u0 = (u0 + bp.b) ^ ((uint32_t)bp.a << 3) ^ (uint32_t)bp.c;")
 

@@ -1,6 +1,8 @@
 HOST_CC ?= $(shell command -v clang 2>/dev/null || command -v cc 2>/dev/null || echo cc)
 CARGO ?= $(shell command -v cargo 2>/dev/null || echo $(HOME)/.cargo/bin/cargo)
 RUSTC ?= $(shell command -v rustc 2>/dev/null || echo $(HOME)/.cargo/bin/rustc)
+RUFF ?= ruff
+SHELLCHECK ?= shellcheck
 RUSTC_STAGE1 ?= upstream/rust/build/x86_64-unknown-linux-gnu/stage1/bin/rustc
 LLVM_TBLGEN ?= $(shell command -v llvm-tblgen-22 2>/dev/null || command -v llvm-tblgen 2>/dev/null || echo /usr/bin/llvm-tblgen)
 LLVM_INC ?= $(if $(wildcard /usr/include/llvm-22/llvm/Target/Target.td),/usr/include/llvm-22,/usr/lib/llvm-22/include)
@@ -76,7 +78,7 @@ TBLGEN_MODES := \
 
 .DELETE_ON_ERROR:
 
-.PHONY: all force-rebuild help check-env check-hil-env check-patches check-specs check-docs check-examples generate-targets check-targets update-patches verify-tblgen build-llvm build-rustc bootstrap-compiler test-c-runtime-host test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil test-illd-interop test-illd-interop-hil test-mcdc test-mcdc-hil test-stack-analyzer stack-check test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c hil-tc4d9-c build-tc4d9-hil-smp hil-tc4d9-smp build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil build-u2b24e-hil-ext build-u2b24e-hil-hv build-u2b24e-hil-c hil-u2b24e hil-u2b24e-ext hil-u2b24e-hv build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example test-package-standalone package-release package-toolchain test-release-tarball test qemu-smoke clean-tests clean distclean
+.PHONY: all force-rebuild lint fmt fmt-check help check-env check-hil-env check-patches check-specs check-docs check-examples generate-targets check-targets update-patches verify-tblgen build-llvm build-rustc bootstrap-compiler test-c-runtime-host test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil test-illd-interop test-illd-interop-hil test-mcdc test-mcdc-hil test-stack-analyzer stack-check test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c hil-tc4d9-c build-tc4d9-hil-smp hil-tc4d9-smp build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil build-u2b24e-hil-ext build-u2b24e-hil-hv build-u2b24e-hil-c hil-u2b24e hil-u2b24e-ext hil-u2b24e-hv build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example test-package-standalone package-release package-toolchain test-release-tarball test qemu-smoke clean-tests clean distclean
 
 all: check-env check-patches check-targets check-specs check-docs check-examples verify-tblgen test
 
@@ -206,6 +208,17 @@ help:
 	@echo "  RH850_WINIDEA_WS   Optional RH850 winIDEA workspace path"
 	@echo "  FUZZ_COUNT         Number of fuzz cases for test-c-fuzz (default: 100)"
 	@echo "  FUZZ_SEED          PRNG seed for test-c-fuzz (default: 20261223)"
+
+fmt:
+	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) fmt --all
+
+fmt-check:
+	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) fmt --all -- --check
+
+lint: fmt-check
+	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) clippy --workspace --all-targets -- -D warnings
+	$(RUFF) check --select E4,E7,E9,F scripts/
+	$(SHELLCHECK) scripts/*.sh
 
 check-env:
 	bash scripts/check-env.sh

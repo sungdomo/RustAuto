@@ -1,0 +1,1 @@
+/home/smoon/GitHub/RustAuto/tests/mcdc/target/rh850-g4mh-unknown-none-eabi/debug/mcdc-safety-runner: /home/smoon/GitHub/RustAuto/crates/rustauto-profile/build.rs /home/smoon/GitHub/RustAuto/crates/rustauto-profile/src/lib.rs /home/smoon/GitHub/RustAuto/tests/mcdc/mcdc_safety.rs /home/smoon/GitHub/RustAuto/tests/mcdc/src/main.rs

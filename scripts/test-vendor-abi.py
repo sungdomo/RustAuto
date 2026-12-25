@@ -351,7 +351,7 @@ def main() -> int:
     lines += [
         "## 2. RH850 G4MH — Renesas CC-RH V2.08.00 vs RustAuto (`-mabi=ccrh` & ELF-EABI)",
         "",
-        f"- **`lld` direct link (`rh850_rustauto_ccrh.o` + `rh850_ccrh_probe.obj`)**: "
+        "- **`lld` direct link (`rh850_rustauto_ccrh.o` + `rh850_ccrh_probe.obj`)**: "
         + ("**PASS** (`rh850_ccrh_interop.elf`)" if lld_ok else f"Rejected (`{lld_proc.stderr.strip().splitlines()[0]}`)"),
         "",
         "### Compatible Subset (Verified Identical Register/Stack Lowering)",

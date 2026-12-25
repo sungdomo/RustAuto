@@ -1,4 +1,4 @@
-use rustauto_elf::{build_minimal_exec_elf32, validate_for_arch, EM_TRICORE};
+use rustauto_elf::{EM_TRICORE, build_minimal_exec_elf32, validate_for_arch};
 use rustauto_targets::Architecture;
 use std::collections::hash_map::RandomState;
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -200,7 +200,9 @@ pub fn run_tricore_elf_smoke_at(
     while start.elapsed() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
             tailer.close();
-            return Err(format!("qemu-system-tricore exited unexpectedly with {status}"));
+            return Err(format!(
+                "qemu-system-tricore exited unexpectedly with {status}"
+            ));
         }
         tailer.drain(&log_path);
         if (stop_pc.is_some() && tailer.d2_value().is_some())
@@ -237,7 +239,11 @@ fn preview_log(log: &str) -> String {
     }
     let head_end = log.floor_char_boundary(1500);
     let tail_start = log.ceil_char_boundary(log.len().saturating_sub(1500));
-    format!("{}\n...<truncated>...\n{}", &log[..head_end], &log[tail_start..])
+    format!(
+        "{}\n...<truncated>...\n{}",
+        &log[..head_end],
+        &log[tail_start..]
+    )
 }
 
 fn parse_gpr_d00_line(trimmed: &str) -> Option<u32> {
@@ -325,10 +331,10 @@ impl TraceStreamParser {
                         .is_none_or(|b| b.is_ascii_whitespace());
                 return;
             }
-            if self.in_target {
-                if let Some(val) = parse_gpr_d00_line(trimmed) {
-                    self.d2_value = Some(val);
-                }
+            if self.in_target
+                && let Some(val) = parse_gpr_d00_line(trimmed)
+            {
+                self.d2_value = Some(val);
             }
         } else if let Some(val) = parse_gpr_d00_line(trimmed) {
             self.d2_value = Some(val);
@@ -609,24 +615,32 @@ GPR D00: d0006ff4 00000000 000000ff\n";
     }
 
     fn find_llc_binary() -> PathBuf {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
         let primary = root.join("build").join("llvm").join("bin").join("llc");
         if primary.exists() {
             primary
         } else {
-            root.join("build").join("llvm-rustc").join("bin").join("llc")
+            root.join("build")
+                .join("llvm-rustc")
+                .join("bin")
+                .join("llc")
         }
     }
 
     fn run_llc_tricore_on_qemu(ir: &str, tag: &str) -> Option<(Vec<u8>, QemuTraceResult)> {
         let llc_path = find_llc_binary();
         if !llc_path.exists() {
-            eprintln!("Skipping QEMU test {tag}: {} not built yet", llc_path.display());
+            eprintln!(
+                "Skipping QEMU test {tag}: {} not built yet",
+                llc_path.display()
+            );
             return None;
         }
 
-        let temp_dir =
-            PrivateTempDir::new(&format!("rustauto-{tag}")).expect("failed to create private temp dir");
+        let temp_dir = PrivateTempDir::new(&format!("rustauto-{tag}"))
+            .expect("failed to create private temp dir");
         let ll_path = temp_dir.path().join("input.ll");
         let obj_path = temp_dir.path().join("output.o");
         write_private_file(&ll_path, ir.as_bytes()).expect("failed to write temp IR");
@@ -708,7 +722,6 @@ GPR D00: d0006ff4 00000000 000000ff\n";
 
     #[test]
     fn test_llc_compiled_tricore_sum_loop_on_qemu() {
-
         let ir = "target datalayout = \"e-m:e-p:32:32-i64:32-n32-S64\"\n\
                   target triple = \"tricore-unknown-none-eabi\"\n\n\
                   define i32 @sum_to_5() {\n\
@@ -739,7 +752,10 @@ GPR D00: d0006ff4 00000000 000000ff\n";
         );
     }
 
-    fn run_stage1_rustc_tricore_on_qemu(src: &str, tag: &str) -> Option<(Vec<u8>, QemuTraceResult)> {
+    fn run_stage1_rustc_tricore_on_qemu(
+        src: &str,
+        tag: &str,
+    ) -> Option<(Vec<u8>, QemuTraceResult)> {
         let rustc_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -751,7 +767,10 @@ GPR D00: d0006ff4 00000000 000000ff\n";
             .join("bin")
             .join("rustc");
         if !rustc_path.exists() {
-            eprintln!("Skipping QEMU test {tag}: {} not built yet", rustc_path.display());
+            eprintln!(
+                "Skipping QEMU test {tag}: {} not built yet",
+                rustc_path.display()
+            );
             return None;
         }
 
@@ -799,8 +818,13 @@ GPR D00: d0006ff4 00000000 000000ff\n";
             TRICORE_TESTBOARD_ENTRY,
             &text,
         );
-        let res = run_tricore_elf_smoke_at(&exec_elf, "tc37x", Some(TRICORE_TESTBOARD_ENTRY + text.len() as u32 - 2), 1500)
-            .expect("QEMU execution of stage1 rustc TriCore code failed");
+        let res = run_tricore_elf_smoke_at(
+            &exec_elf,
+            "tc37x",
+            Some(TRICORE_TESTBOARD_ENTRY + text.len() as u32 - 2),
+            1500,
+        )
+        .expect("QEMU execution of stage1 rustc TriCore code failed");
         assert!(
             res.pc_visited_entry,
             "expected QEMU trace to visit entry 0x80000000; log:\n{}",
@@ -990,7 +1014,11 @@ GPR D00: d0006ff4 00000000 000000ff\n";
             let temp_dir = PrivateTempDir::new("rustauto-mode-test")
                 .expect("failed to create private temp dir");
             let path = temp_dir.path().to_path_buf();
-            assert!(path.is_dir(), "expected temp dir to exist: {}", path.display());
+            assert!(
+                path.is_dir(),
+                "expected temp dir to exist: {}",
+                path.display()
+            );
 
             let dir_mode = fs::metadata(&path)
                 .expect("failed to stat temp dir")
@@ -1033,9 +1061,8 @@ GPR D00: d0006ff4 00000000 000000ff\n";
 
         if std::env::var_os(CHILD_ENV).is_some() {
             let scratch_tmp = std::env::temp_dir();
-            let canary_path = PathBuf::from(
-                std::env::var_os(CANARY_ENV).expect("missing canary path env var"),
-            );
+            let canary_path =
+                PathBuf::from(std::env::var_os(CANARY_ENV).expect("missing canary path env var"));
             let pid = std::process::id();
             let predicted_elf = scratch_tmp.join(format!("rustauto-qemu-{pid}-1.elf"));
             symlink(&canary_path, &predicted_elf).expect("failed to create predicted symlink");
@@ -1067,8 +1094,8 @@ GPR D00: d0006ff4 00000000 000000ff\n";
 
         let scratch_tmp = PrivateTempDir::new("rustauto-symlink-scratch")
             .expect("failed to create scratch TMPDIR");
-        let canary_dir = PrivateTempDir::new("rustauto-symlink-canary")
-            .expect("failed to create canary dir");
+        let canary_dir =
+            PrivateTempDir::new("rustauto-symlink-canary").expect("failed to create canary dir");
         let canary_path = canary_dir.path().join("canary.txt");
         write_private_file(&canary_path, SENTINEL).expect("failed to write canary file");
 

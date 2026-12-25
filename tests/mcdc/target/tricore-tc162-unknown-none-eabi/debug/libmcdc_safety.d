@@ -1,0 +1,1 @@
+/home/smoon/GitHub/RustAuto/tests/mcdc/target/tricore-tc162-unknown-none-eabi/debug/libmcdc_safety.rlib: /home/smoon/GitHub/RustAuto/crates/rustauto-profile/build.rs /home/smoon/GitHub/RustAuto/crates/rustauto-profile/src/lib.rs /home/smoon/GitHub/RustAuto/tests/mcdc/mcdc_safety.rs

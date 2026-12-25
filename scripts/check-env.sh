@@ -28,6 +28,11 @@ OPTIONAL_TOOLS=(
   ninja
   sccache
   ccache
+  rustfmt
+  cargo-clippy
+  ruff
+  shellcheck
+  pre-commit
 )
 
 missing=0
