@@ -19,6 +19,7 @@ pub enum StackSizeSource {
     Section,
     Disasm,
     Override,
+    Dynamic,
     Unknown,
 }
 
@@ -28,9 +29,53 @@ impl StackSizeSource {
             Self::Section => "section",
             Self::Disasm => "disasm",
             Self::Override => "override",
+            Self::Dynamic => "dynamic",
             Self::Unknown => "unknown",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CallEdgeKind {
+    /// Standard call (`CALL32`, `CALLA32`, `CALLI` on TriCore; `jarl` on RH850).
+    /// Charges 1 upper-context CSA frame on TriCore.
+    Call,
+    /// TriCore fast call (`FCALL32`). Charges 1 lower-context CSA frame.
+    FastCall,
+    /// Cross-function tail jump (`J32`, `J16`, `JI` on TriCore; `jr`, `jmp` on RH850).
+    /// Charges 0 CSA frames.
+    TailJump,
+}
+
+impl CallEdgeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Call => "call",
+            Self::FastCall => "fcall",
+            Self::TailJump => "tail_jump",
+        }
+    }
+
+    pub fn tricore_csa_cost(self) -> (u64, u64) {
+        match self {
+            Self::Call => (1, 0),
+            Self::FastCall => (0, 1),
+            Self::TailJump => (0, 0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CallEdge {
+    pub target: String,
+    pub kind: CallEdgeKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndirectCallSite {
+    pub offset: u32,
+    pub kind: CallEdgeKind,
+    pub bound_callees: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,9 +87,22 @@ pub struct FuncInfo {
     pub has_stack_size: bool,
     pub stack_size_source: StackSizeSource,
     pub has_svlcx: bool,
-    pub direct_calls: BTreeSet<String>,
+    pub direct_calls: BTreeSet<CallEdge>,
     pub indirect_calls: usize,
+    pub indirect_call_sites: Vec<IndirectCallSite>,
     pub bound_indirect_callees: BTreeSet<String>,
+}
+
+impl FuncInfo {
+    pub fn has_unresolved_indirect(&self) -> bool {
+        if !self.indirect_call_sites.is_empty() {
+            self.indirect_call_sites
+                .iter()
+                .any(|s| s.bound_callees.is_empty())
+        } else {
+            self.indirect_calls > 0 && self.bound_indirect_callees.is_empty()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,9 +117,13 @@ pub struct IsrReport {
     pub priority: u32,
     pub worst_stack_bytes: u64,
     pub worst_csa_frames: u64,
+    pub worst_upper_csa_frames: u64,
+    pub worst_lower_csa_frames: u64,
     pub critical_chain: Vec<String>,
     pub has_cycle: bool,
     pub unresolved_indirect: bool,
+    pub has_unknown_frame: bool,
+    pub has_dynamic_stack: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,9 +150,13 @@ pub struct EntryReport {
     pub entry: String,
     pub worst_stack_bytes: u64,
     pub worst_csa_frames: u64,
+    pub worst_upper_csa_frames: u64,
+    pub worst_lower_csa_frames: u64,
     pub critical_chain: Vec<String>,
     pub has_cycle: bool,
     pub unresolved_indirect: bool,
+    pub has_unknown_frame: bool,
+    pub has_dynamic_stack: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,11 +166,47 @@ pub struct AnalysisReport {
     pub functions: BTreeMap<String, FuncInfo>,
     pub recursive_sccs: Vec<Vec<String>>,
     pub unresolved_indirect_callers: Vec<String>,
+    pub unknown_frame_functions: Vec<String>,
+    pub dynamic_stack_functions: Vec<String>,
     pub entries: Vec<EntryReport>,
     pub isrs: Vec<IsrReport>,
     pub isr_preemption_levels: Vec<IsrLevelReport>,
     pub system_worst_stack_bytes: u64,
     pub system_worst_csa_frames: u64,
+    pub elf_stack_budget_bytes: Option<u64>,
+    pub elf_csa_budget_frames: Option<u64>,
+    pub effective_max_stack_bytes: Option<u64>,
+    pub effective_max_csa_frames: Option<u64>,
+}
+
+impl AnalysisReport {
+    pub fn strict_passed(&self) -> bool {
+        self.recursive_sccs.is_empty()
+            && self.unresolved_indirect_callers.is_empty()
+            && self.unknown_frame_functions.is_empty()
+            && self.dynamic_stack_functions.is_empty()
+    }
+
+    pub fn entry_budget_passed(&self, entry: &EntryReport) -> bool {
+        let stack_ok = self
+            .effective_max_stack_bytes
+            .is_none_or(|limit| entry.worst_stack_bytes <= limit);
+        let csa_ok = self
+            .effective_max_csa_frames
+            .is_none_or(|limit| entry.worst_csa_frames <= limit);
+        stack_ok && csa_ok
+    }
+
+    pub fn budget_passed(&self) -> bool {
+        let entries_ok = self.entries.iter().all(|e| self.entry_budget_passed(e));
+        let sys_stack_ok = self
+            .effective_max_stack_bytes
+            .is_none_or(|limit| self.system_worst_stack_bytes <= limit);
+        let sys_csa_ok = self
+            .effective_max_csa_frames
+            .is_none_or(|limit| self.system_worst_csa_frames <= limit);
+        entries_ok && sys_stack_ok && sys_csa_ok
+    }
 }
 
 #[derive(Clone)]
@@ -306,15 +408,16 @@ fn validate_config_symbols(
             missing.push((isr.symbol.clone(), format!("isrs (priority {})", isr.priority)));
         }
     }
-    for (caller, callees) in &cfg.indirect_calls {
-        if !funcs.contains_key(caller) {
-            missing.push((caller.clone(), "indirect_calls caller".to_string()));
+    for (caller_key, callees) in &cfg.indirect_calls {
+        let (caller_name, _site_offset) = parse_indirect_key(caller_key);
+        if !funcs.contains_key(caller_name) {
+            missing.push((caller_name.to_string(), "indirect_calls caller".to_string()));
         }
         for callee in callees {
             if !funcs.contains_key(callee) {
                 missing.push((
                     callee.clone(),
-                    format!("indirect_calls callee for '{caller}'"),
+                    format!("indirect_calls callee for '{caller_key}'"),
                 ));
             }
         }
@@ -344,15 +447,15 @@ fn validate_config_symbols(
     Err(msg)
 }
 
-/// Decode direct calls, cross-function tail jumps, indirect calls, and `svlcx`
-/// inside a single TriCore function's machine bytes.
+/// Decode direct calls, fast calls, cross-function tail jumps, indirect call
+/// sites, and `svlcx` inside a single TriCore function's machine bytes.
 pub fn decode_tricore_calls(
     code: &[u8],
     base_addr: u32,
     func_end: u32,
     addr_to_func: &BTreeMap<u32, String>,
-    direct_out: &mut BTreeSet<String>,
-    indirect_out: &mut usize,
+    direct_out: &mut BTreeSet<CallEdge>,
+    indirect_sites_out: &mut Vec<IndirectCallSite>,
     has_svlcx: &mut bool,
 ) {
     let mut off = 0usize;
@@ -366,21 +469,28 @@ pub fn decode_tricore_calls(
             let hw = u16::from_le_bytes([code[off], code[off + 1]]);
             match b0 {
                 0xDC => {
-                    // ji aN (16-bit indirect jump, potentially tail call)
+                    // ji aN (16-bit indirect jump, potentially tail call; 0 CSA)
                     let reg = (hw >> 8) & 0xF;
                     if reg != 11 {
                         // A11 is return address (`ret` is 0x9000, not 0xDC)
-                        *indirect_out += 1;
+                        indirect_sites_out.push(IndirectCallSite {
+                            offset: off as u32,
+                            kind: CallEdgeKind::TailJump,
+                            bound_callees: BTreeSet::new(),
+                        });
                     }
                 }
                 0x3C => {
-                    // j disp8 (16-bit unconditional jump; cross-func = tail call)
+                    // j disp8 (16-bit unconditional jump; cross-func = tail call, 0 CSA)
                     let disp = sext(((hw >> 8) as u32) & 0xFF, 8) << 1;
                     let target = (pc as i64 + disp) as u32;
-                    if target < base_addr || target >= func_end {
-                        if let Some(name) = addr_to_func.get(&target) {
-                            direct_out.insert(name.clone());
-                        }
+                    if (target < base_addr || target >= func_end)
+                        && let Some(name) = addr_to_func.get(&target)
+                    {
+                        direct_out.insert(CallEdge {
+                            target: name.clone(),
+                            kind: CallEdgeKind::TailJump,
+                        });
                     }
                 }
                 _ => {}
@@ -396,29 +506,44 @@ pub fn decode_tricore_calls(
             let insn = u32::from_le_bytes([b0, b1, b2, b3]);
             match b0 {
                 0x6D | 0x61 | 0x1D => {
-                    // CALL32 (0x6D), FCALL32 (0x61), J32 (0x1D) — 24-bit PC-rel
+                    // CALL32 (0x6D -> Call), FCALL32 (0x61 -> FastCall), J32 (0x1D -> TailJump)
                     let d24 = (u32::from(b1) << 16) | (u32::from(b3) << 8) | u32::from(b2);
                     let disp = sext(d24, 24) << 1;
                     let target = (pc as i64 + disp) as u32;
-                    if b0 != 0x1D || target < base_addr || target >= func_end {
-                        if let Some(name) = addr_to_func.get(&target) {
-                            direct_out.insert(name.clone());
-                        }
+                    let kind = match b0 {
+                        0x6D => CallEdgeKind::Call,
+                        0x61 => CallEdgeKind::FastCall,
+                        _ => CallEdgeKind::TailJump,
+                    };
+                    if (b0 != 0x1D || target < base_addr || target >= func_end)
+                        && let Some(name) = addr_to_func.get(&target)
+                    {
+                        direct_out.insert(CallEdge {
+                            target: name.clone(),
+                            kind,
+                        });
                     }
                 }
                 0xED => {
-                    // CALLA32 — 24-bit absolute segmented target
+                    // CALLA32 — 24-bit absolute segmented target (upper CSA)
                     let d24 = (u32::from(b1) << 16) | (u32::from(b3) << 8) | u32::from(b2);
                     let target = ((d24 >> 20) << 28) | ((d24 & 0xF_FFFF) << 1);
                     if let Some(name) = addr_to_func.get(&target) {
-                        direct_out.insert(name.clone());
+                        direct_out.insert(CallEdge {
+                            target: name.clone(),
+                            kind: CallEdgeKind::Call,
+                        });
                     }
                 }
                 0x2D => {
-                    // CALLI (op2 = 0x00 or 0x01)
+                    // CALLI (op2 = 0x00 or 0x01) — indirect call (upper CSA)
                     let op2 = (insn >> 20) & 0xFF;
                     if op2 == 0x00 || op2 == 0x01 {
-                        *indirect_out += 1;
+                        indirect_sites_out.push(IndirectCallSite {
+                            offset: off as u32,
+                            kind: CallEdgeKind::Call,
+                            bound_callees: BTreeSet::new(),
+                        });
                     }
                 }
                 0x0D => {
@@ -434,15 +559,15 @@ pub fn decode_tricore_calls(
     }
 }
 
-/// Decode direct calls, cross-function tail jumps, and indirect calls inside a
-/// single RH850 function's machine bytes.
+/// Decode direct calls, cross-function tail jumps, and indirect call sites
+/// inside a single RH850 function's machine bytes.
 pub fn decode_rh850_calls(
     code: &[u8],
     base_addr: u32,
     func_end: u32,
     addr_to_func: &BTreeMap<u32, String>,
-    direct_out: &mut BTreeSet<String>,
-    indirect_out: &mut usize,
+    direct_out: &mut BTreeSet<CallEdge>,
+    indirect_sites_out: &mut Vec<IndirectCallSite>,
 ) {
     let mut off = 0usize;
     while off < code.len() {
@@ -456,7 +581,11 @@ pub fn decode_rh850_calls(
         if (hw0 & 0xFFE0) == 0x0060 {
             let reg1 = hw0 & 0x1F;
             if reg1 != 31 {
-                *indirect_out += 1;
+                indirect_sites_out.push(IndirectCallSite {
+                    offset: off as u32,
+                    kind: CallEdgeKind::TailJump,
+                    bound_callees: BTreeSet::new(),
+                });
             }
             off += 2;
             continue;
@@ -479,10 +608,17 @@ pub fn decode_rh850_calls(
             let disp22 = ((u32::from(hw0 & 0x3F) << 16) | u32::from(hw1)) & 0x3F_FFFE;
             let disp = sext(disp22, 22);
             let target = (pc as i64 + disp) as u32;
-            if reg2 != 0 || target < base_addr || target >= func_end {
-                if let Some(name) = addr_to_func.get(&target) {
-                    direct_out.insert(name.clone());
-                }
+            if (reg2 != 0 || target < base_addr || target >= func_end)
+                && let Some(name) = addr_to_func.get(&target)
+            {
+                direct_out.insert(CallEdge {
+                    target: name.clone(),
+                    kind: if reg2 != 0 {
+                        CallEdgeKind::Call
+                    } else {
+                        CallEdgeKind::TailJump
+                    },
+                });
             }
             off += 4;
             continue;
@@ -495,10 +631,17 @@ pub fn decode_rh850_calls(
                     as i32;
             let reg2 = (hw0 >> 11) & 0x1F;
             let target = (pc as i64 + disp32 as i64) as u32;
-            if reg2 != 0 || target < base_addr || target >= func_end {
-                if let Some(name) = addr_to_func.get(&target) {
-                    direct_out.insert(name.clone());
-                }
+            if (reg2 != 0 || target < base_addr || target >= func_end)
+                && let Some(name) = addr_to_func.get(&target)
+            {
+                direct_out.insert(CallEdge {
+                    target: name.clone(),
+                    kind: if reg2 != 0 {
+                        CallEdgeKind::Call
+                    } else {
+                        CallEdgeKind::TailJump
+                    },
+                });
             }
             off += 6;
             continue;
@@ -508,7 +651,11 @@ pub fn decode_rh850_calls(
         if (hw0 & 0xFFE0) == 0x07E0 && off + 4 <= code.len() {
             let hw1 = u16::from_le_bytes([code[off + 2], code[off + 3]]);
             if (hw1 & 0x07FF) == 0x0160 {
-                *indirect_out += 1;
+                indirect_sites_out.push(IndirectCallSite {
+                    offset: off as u32,
+                    kind: CallEdgeKind::Call,
+                    bound_callees: BTreeSet::new(),
+                });
                 off += 4;
                 continue;
             }
@@ -527,6 +674,118 @@ pub fn decode_rh850_calls(
             off += 2;
         }
     }
+}
+
+/// Scan a TriCore function body for register-based stack-pointer (`a10`) writes
+/// or dynamic frame-pointer (`a14 <- a10`) setups indicating dynamic stack
+/// allocation (`alloca` / VLAs).
+pub fn detect_tricore_dynamic_stack(code: &[u8]) -> bool {
+    let mut off = 0usize;
+    while off < code.len() {
+        let b0 = code[off];
+        if (b0 & 1) == 0 {
+            if off + 2 > code.len() {
+                break;
+            }
+            let hw = u16::from_le_bytes([code[off], code[off + 1]]);
+            let rd = (hw >> 8) & 0xF;
+            let rs = (hw >> 12) & 0xF;
+            match b0 {
+                // MOV_AA16: mov.aa rd, rs
+                0x40 if (rd == 10 && rs != 10) || (rd == 14 && rs == 10) => return true,
+                // MOV_A16_rd: mov.a rd, dN; ADD_A16_rr: add.a rd, rs2
+                0x60 | 0x30 if rd == 10 => return true,
+                _ => {}
+            }
+            off += 2;
+        } else {
+            if off + 4 > code.len() {
+                break;
+            }
+            let insn = u32::from_le_bytes([code[off], code[off + 1], code[off + 2], code[off + 3]]);
+            if b0 == 0x01 {
+                let rd = (insn >> 28) & 0xF;
+                let rs2 = (insn >> 12) & 0xF;
+                let op2 = (insn >> 20) & 0xFF;
+                match op2 {
+                    // MOV_AA32: mov.aa rd, rs2
+                    0x00 if (rd == 10 && rs2 != 10) || (rd == 14 && rs2 == 10) => return true,
+                    // ADD_A32_rr (0x01), SUB_A32_rr (0x02), ADDSC_A32 (0x60), MOV_A32_rd (0x63)
+                    0x01 | 0x02 | 0x60 | 0x63 if rd == 10 => return true,
+                    _ => {}
+                }
+            }
+            off += 4;
+        }
+    }
+    false
+}
+
+/// Scan an RH850 function body for register-based stack-pointer (`r3`) writes
+/// or dynamic frame-pointer (`r29 <- r3`) setups indicating dynamic stack
+/// allocation (`alloca` / VLAs).
+pub fn detect_rh850_dynamic_stack(code: &[u8]) -> bool {
+    let mut off = 0usize;
+    while off + 2 <= code.len() {
+        let hw0 = u16::from_le_bytes([code[off], code[off + 1]]);
+        // 48-bit jarl/jr disp32 or mov imm32
+        let is_48 = (hw0 & 0x07FF) == 0x0620
+            || (hw0 & 0x07FF) == 0x02E0
+            || (hw0 & 0x07C0) == 0x0600 && (hw0 & 0x1F) != 0;
+        if is_48 && off + 6 <= code.len() {
+            off += 6;
+            continue;
+        }
+        // 32-bit PREPARE32 / DISPOSE32 / jarl / jr disp22
+        if off + 4 <= code.len() {
+            let hw1 = u16::from_le_bytes([code[off + 2], code[off + 3]]);
+            let insn = u32::from(hw0) | (u32::from(hw1) << 16);
+            if ((insn >> 6) & 0x3FF) == 0b0000011110 && ((insn >> 16) & 0x1F) == 0b00001 {
+                off += 4;
+                continue;
+            }
+            if ((insn >> 6) & 0x3FF) == 0b0000011001 {
+                off += 4;
+                continue;
+            }
+            if ((hw0 & 0xFFE0) == 0x07E0 && (hw1 & 0x07FF) == 0x0160)
+                || (hw0 & 0x07C0) == 0x0780
+            {
+                off += 4;
+                continue;
+            }
+            let op6 = (hw0 >> 5) & 0x3F;
+            // ADDI32_ri (0b110000) / MOVEA32_ri (0b110001)
+            if op6 == 0b110000 || op6 == 0b110001 {
+                let reg1 = hw0 & 0x1F;
+                let reg2 = (hw0 >> 11) & 0x1F;
+                if (reg2 == 3 && reg1 != 3) || (reg2 == 29 && reg1 == 3) {
+                    return true;
+                }
+                off += 4;
+                continue;
+            }
+            let hi_bits = (hw0 & 0x07E0) >> 5;
+            if hi_bits >= 0x30 || (hw0 & 0x0780) == 0x0780 {
+                off += 4;
+                continue;
+            }
+        }
+
+        // 16-bit register-register instructions
+        let op6 = (hw0 >> 5) & 0x3F;
+        let reg1 = hw0 & 0x1F;
+        let reg2 = (hw0 >> 11) & 0x1F;
+        match op6 {
+            // MOV16_rr: mov reg1, reg2
+            0b000000 if (reg2 == 3 && reg1 != 3) || (reg2 == 29 && reg1 == 3) => return true,
+            // SUBR16_rr (0b001100), SUB16_rr (0b001101), ADD16_rr (0b001110)
+            0b001100..=0b001110 if reg2 == 3 => return true,
+            _ => {}
+        }
+        off += 2;
+    }
+    false
 }
 
 fn find_sccs(funcs: &BTreeMap<String, FuncInfo>) -> Vec<Vec<String>> {
@@ -551,6 +810,7 @@ fn find_sccs(funcs: &BTreeMap<String, FuncInfo>) -> Vec<Vec<String>> {
                 for w in info
                     .direct_calls
                     .iter()
+                    .map(|e| &e.target)
                     .chain(info.bound_indirect_callees.iter())
                 {
                     if !self.funcs.contains_key(w) {
@@ -585,7 +845,7 @@ fn find_sccs(funcs: &BTreeMap<String, FuncInfo>) -> Vec<Vec<String>> {
                 }
                 let is_self_loop = scc.len() == 1
                     && self.funcs.get(&scc[0]).is_some_and(|fi| {
-                        fi.direct_calls.contains(&scc[0])
+                        fi.direct_calls.iter().any(|e| e.target == scc[0])
                             || fi.bound_indirect_callees.contains(&scc[0])
                     });
                 if scc.len() > 1 || is_self_loop {
@@ -613,64 +873,172 @@ fn find_sccs(funcs: &BTreeMap<String, FuncInfo>) -> Vec<Vec<String>> {
     t.sccs
 }
 
+#[derive(Debug, Clone)]
+struct WorstResult {
+    stack_bytes: u64,
+    upper_csa: u64,
+    lower_csa: u64,
+    chain: Vec<String>,
+    has_cycle: bool,
+    unresolved_indirect: bool,
+    has_unknown_frame: bool,
+    has_dynamic_stack: bool,
+}
+
+impl WorstResult {
+    fn total_csa(&self) -> u64 {
+        self.upper_csa + self.lower_csa
+    }
+}
+
+fn collect_reachable(roots: &[String], funcs: &BTreeMap<String, FuncInfo>) -> BTreeSet<String> {
+    let mut visited = BTreeSet::new();
+    let mut stack: Vec<String> = roots.to_vec();
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur.clone()) {
+            continue;
+        }
+        if let Some(fi) = funcs.get(&cur) {
+            for edge in &fi.direct_calls {
+                if !visited.contains(&edge.target) {
+                    stack.push(edge.target.clone());
+                }
+            }
+            for callee in &fi.bound_indirect_callees {
+                if !visited.contains(callee) {
+                    stack.push(callee.clone());
+                }
+            }
+        }
+    }
+    visited
+}
+
 fn compute_worst(
     name: &str,
     funcs: &BTreeMap<String, FuncInfo>,
     is_tricore: bool,
     visiting: &mut HashSet<String>,
-    memo: &mut HashMap<String, (u64, u64, Vec<String>, bool, bool)>,
-) -> Result<(u64, u64, Vec<String>, bool, bool), String> {
+    memo: &mut HashMap<String, WorstResult>,
+) -> Result<WorstResult, String> {
     if let Some(cached) = memo.get(name) {
         return Ok(cached.clone());
     }
     let Some(info) = funcs.get(name) else {
-        return Ok((0, 0, vec![name.to_string()], false, false));
+        return Ok(WorstResult {
+            stack_bytes: 0,
+            upper_csa: 0,
+            lower_csa: 0,
+            chain: vec![name.to_string()],
+            has_cycle: false,
+            unresolved_indirect: false,
+            has_unknown_frame: false,
+            has_dynamic_stack: false,
+        });
     };
     if !visiting.insert(name.to_string()) {
-        return Ok((0, 0, vec![format!("{name} (cycle)")], true, false));
+        return Ok(WorstResult {
+            stack_bytes: 0,
+            upper_csa: 0,
+            lower_csa: 0,
+            chain: vec![format!("{name} (cycle)")],
+            has_cycle: true,
+            unresolved_indirect: false,
+            has_unknown_frame: false,
+            has_dynamic_stack: false,
+        });
     }
 
     let mut best_child_stack = 0u64;
-    let mut best_child_csa = 0u64;
+    let mut best_child_stack_csa = 0u64;
+    let mut best_child_upper_csa = 0u64;
+    let mut best_child_lower_csa = 0u64;
     let mut best_chain = Vec::new();
     let mut has_cycle = false;
-    let mut unresolved = info.indirect_calls > 0 && info.bound_indirect_callees.is_empty();
+    let mut unresolved = info.has_unresolved_indirect();
+    let mut has_unknown = info.stack_size_source == StackSizeSource::Unknown;
+    let mut has_dynamic = info.stack_size_source == StackSizeSource::Dynamic;
 
-    let mut has_any_callee = false;
-    for callee in info
-        .direct_calls
-        .iter()
-        .chain(info.bound_indirect_callees.iter())
-    {
+    // Collect all outgoing typed call edges (direct + indirect sites).
+    let mut outgoing: Vec<(&str, CallEdgeKind)> = Vec::new();
+    for edge in &info.direct_calls {
+        outgoing.push((edge.target.as_str(), edge.kind));
+    }
+    if !info.indirect_call_sites.is_empty() {
+        for site in &info.indirect_call_sites {
+            if site.bound_callees.is_empty() {
+                if is_tricore {
+                    let (eu, el) = site.kind.tricore_csa_cost();
+                    if eu + el > best_child_upper_csa + best_child_lower_csa {
+                        best_child_upper_csa = eu;
+                        best_child_lower_csa = el;
+                    }
+                }
+            } else {
+                for callee in &site.bound_callees {
+                    outgoing.push((callee.as_str(), site.kind));
+                }
+            }
+        }
+    } else if info.indirect_calls > 0 || !info.bound_indirect_callees.is_empty() {
+        if info.bound_indirect_callees.is_empty() {
+            if is_tricore && best_child_upper_csa + best_child_lower_csa < 1 {
+                best_child_upper_csa = 1;
+                best_child_lower_csa = 0;
+            }
+        } else {
+            for callee in &info.bound_indirect_callees {
+                outgoing.push((callee.as_str(), CallEdgeKind::Call));
+            }
+        }
+    }
+
+    for (callee, kind) in outgoing {
+        let (edge_upper, edge_lower) = if is_tricore {
+            kind.tricore_csa_cost()
+        } else {
+            (0, 0)
+        };
         if callee == name {
             has_cycle = true;
+            if edge_upper + edge_lower > best_child_upper_csa + best_child_lower_csa {
+                best_child_upper_csa = edge_upper;
+                best_child_lower_csa = edge_lower;
+            }
             continue;
         }
-        has_any_callee = true;
-        let (cs, cc, cchain, cyc, unr) =
-            compute_worst(callee, funcs, is_tricore, visiting, memo)?;
-        has_cycle |= cyc;
-        unresolved |= unr;
-        if cs > best_child_stack || (cs == best_child_stack && cc > best_child_csa) {
-            best_child_stack = cs;
-            best_child_csa = cc;
-            best_chain = cchain;
+        let child = compute_worst(callee, funcs, is_tricore, visiting, memo)?;
+        has_cycle |= child.has_cycle;
+        unresolved |= child.unresolved_indirect;
+        has_unknown |= child.has_unknown_frame;
+        has_dynamic |= child.has_dynamic_stack;
+
+        let path_upper = edge_upper
+            .checked_add(child.upper_csa)
+            .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+        let path_lower = edge_lower
+            .checked_add(child.lower_csa)
+            .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+        let path_csa = path_upper
+            .checked_add(path_lower)
+            .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+
+        if path_csa > best_child_upper_csa + best_child_lower_csa {
+            best_child_upper_csa = path_upper;
+            best_child_lower_csa = path_lower;
+        }
+        if child.stack_bytes > best_child_stack
+            || (child.stack_bytes == best_child_stack && path_csa > best_child_stack_csa)
+        {
+            best_child_stack = child.stack_bytes;
+            best_child_stack_csa = path_csa;
+            best_chain = child.chain;
         }
     }
 
     visiting.remove(name);
 
-    let self_csa = if is_tricore {
-        let upper = if has_any_callee || info.indirect_calls > 0 {
-            1u64
-        } else {
-            0u64
-        };
-        let lower = if info.has_svlcx { 1u64 } else { 0u64 };
-        upper + lower
-    } else {
-        0
-    };
+    let self_lower_csa = if is_tricore && info.has_svlcx { 1u64 } else { 0u64 };
 
     let mut chain = vec![name.to_string()];
     chain.extend(best_chain);
@@ -678,10 +1046,22 @@ fn compute_worst(
         .frame_bytes
         .checked_add(best_child_stack)
         .ok_or_else(|| format!("stack usage overflow while analyzing '{name}'"))?;
-    let total_csa = self_csa
-        .checked_add(best_child_csa)
+    let total_lower = self_lower_csa
+        .checked_add(best_child_lower_csa)
         .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
-    let res = (total_stack, total_csa, chain, has_cycle, unresolved);
+    best_child_upper_csa
+        .checked_add(total_lower)
+        .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+    let res = WorstResult {
+        stack_bytes: total_stack,
+        upper_csa: best_child_upper_csa,
+        lower_csa: total_lower,
+        chain,
+        has_cycle,
+        unresolved_indirect: unresolved,
+        has_unknown_frame: has_unknown,
+        has_dynamic_stack: has_dynamic,
+    };
     memo.insert(name.to_string(), res.clone());
     Ok(res)
 }
@@ -1166,6 +1546,72 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn parse_indirect_key(key: &str) -> (&str, Option<u32>) {
+    if let Some((caller, off_str)) = key.rsplit_once('@') {
+        let off_trimmed = off_str.trim();
+        let parsed = if let Some(hex) = off_trimmed
+            .strip_prefix("0x")
+            .or_else(|| off_trimmed.strip_prefix("0X"))
+        {
+            u32::from_str_radix(hex, 16).ok()
+        } else {
+            off_trimmed.parse::<u32>().ok()
+        };
+        if let Some(off) = parsed {
+            return (caller.trim(), Some(off));
+        }
+    }
+    (key.trim(), None)
+}
+
+fn extract_elf_budgets(
+    sections: &[SectionHeader],
+    syms: &[ElfSym],
+    is_tricore: bool,
+) -> (Option<u64>, Option<u64>) {
+    let sym_addr = |name: &str| -> Option<u32> {
+        syms.iter()
+            .find(|s| s.name == name)
+            .map(|s| s.value)
+    };
+
+    let stack_budget = sections
+        .iter()
+        .find(|s| s.name == ".stack" && s.sh_size > 0)
+        .map(|s| u64::from(s.sh_size))
+        .or_else(|| {
+            let begin = sym_addr("__STACK_BEGIN")?;
+            let end = sym_addr("__STACK_END")?;
+            let diff = u64::from(begin.abs_diff(end));
+            (diff > 0).then_some(diff)
+        });
+
+    let csa_budget = if is_tricore {
+        sections
+            .iter()
+            .find(|s| s.name == ".csa" && s.sh_size > 0)
+            .map(|s| u64::from(s.sh_size) / 64)
+            .or_else(|| {
+                let begin = sym_addr("__CSA_BEGIN")?;
+                let end = sym_addr("__CSA_END")?;
+                let frames = u64::from(begin.abs_diff(end)) / 64;
+                (frames > 0).then_some(frames)
+            })
+    } else {
+        None
+    };
+
+    (stack_budget, csa_budget)
+}
+
 fn dot_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -1314,6 +1760,7 @@ pub fn analyze_elf_with_config(
                 has_svlcx: false,
                 direct_calls: BTreeSet::new(),
                 indirect_calls: 0,
+                indirect_call_sites: Vec::new(),
                 bound_indirect_callees: BTreeSet::new(),
             });
         }
@@ -1368,25 +1815,24 @@ pub fn analyze_elf_with_config(
             } else {
                 addr_to_func.get(&addr).cloned()
             };
-            if let Some(name) = target_name {
-                if let Some(fi) = funcs.get_mut(&name) {
-                    fi.frame_bytes = fi.frame_bytes.max(frame_sz);
-                    fi.has_stack_size = true;
-                    fi.stack_size_source = StackSizeSource::Section;
-                }
+            if let Some(name) = target_name
+                && let Some(fi) = funcs.get_mut(&name)
+            {
+                fi.frame_bytes = fi.frame_bytes.max(frame_sz);
+                fi.has_stack_size = true;
+                fi.stack_size_source = StackSizeSource::Section;
             }
         }
     }
 
-    // Apply indirect-call bindings from config.
-    for (caller, callees) in &cfg.indirect_calls {
-        if let Some(fi) = funcs.get_mut(caller) {
-            fi.bound_indirect_callees.extend(callees.iter().cloned());
-        }
-    }
-
-    // Decode call instructions and disassembly frame-size fallback.
+    // Decode call instructions, dynamic stack allocations, and disassembly
+    // frame-size fallback.
     let is_tricore = e_machine == EM_TRICORE;
+    let (elf_stack_budget_bytes, elf_csa_budget_frames) =
+        extract_elf_budgets(&sections, &syms, is_tricore);
+    let effective_max_stack_bytes = cfg.max_stack.or(elf_stack_budget_bytes);
+    let effective_max_csa_frames = cfg.max_csa.or(elf_csa_budget_frames);
+
     let func_list: Vec<(String, u32, u32)> = funcs
         .values()
         .map(|f| (f.name.clone(), f.addr, f.size))
@@ -1414,19 +1860,22 @@ pub fn analyze_elf_with_config(
             continue;
         };
         let mut directs = BTreeSet::new();
-        let mut indirects = 0usize;
+        let mut indirect_sites = Vec::new();
         let mut has_svlcx = false;
-        let est_frame = if is_tricore {
+        let (est_frame, is_dynamic) = if is_tricore {
             decode_tricore_calls(
                 code,
                 addr,
                 addr.wrapping_add(size),
                 &addr_to_func,
                 &mut directs,
-                &mut indirects,
+                &mut indirect_sites,
                 &mut has_svlcx,
             );
-            estimate_tricore_frame_bytes(code)
+            (
+                estimate_tricore_frame_bytes(code),
+                detect_tricore_dynamic_stack(code),
+            )
         } else {
             decode_rh850_calls(
                 code,
@@ -1434,24 +1883,73 @@ pub fn analyze_elf_with_config(
                 addr.wrapping_add(size),
                 &addr_to_func,
                 &mut directs,
-                &mut indirects,
+                &mut indirect_sites,
             );
-            estimate_rh850_frame_bytes(code)
+            (
+                estimate_rh850_frame_bytes(code),
+                detect_rh850_dynamic_stack(code),
+            )
         };
         if let Some(fi) = funcs.get_mut(&name) {
             fi.direct_calls = directs;
-            fi.indirect_calls = indirects;
+            fi.indirect_calls = indirect_sites.len();
+            fi.indirect_call_sites = indirect_sites;
             fi.has_svlcx = has_svlcx;
-            if !fi.has_stack_size {
-                if let Some(bytes_est) = est_frame {
+            if is_dynamic {
+                if !fi.has_stack_size
+                    && let Some(bytes_est) = est_frame
+                {
                     fi.frame_bytes = bytes_est;
-                    fi.stack_size_source = StackSizeSource::Disasm;
                 }
+                fi.stack_size_source = StackSizeSource::Dynamic;
+            } else if !fi.has_stack_size
+                && let Some(bytes_est) = est_frame
+            {
+                fi.frame_bytes = bytes_est;
+                fi.stack_size_source = StackSizeSource::Disasm;
             }
         }
     }
 
-    // Apply explicit stack_overrides last so user bounds take precedence.
+    // Apply indirect-call bindings (both function-level `caller` and
+    // call-site-level `caller@offset`).
+    let mut fn_level_indirect: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut site_level_indirect: BTreeMap<(String, u32), BTreeSet<String>> = BTreeMap::new();
+    for (raw_key, callees) in &cfg.indirect_calls {
+        let (caller, site_off) = parse_indirect_key(raw_key);
+        if let Some(off) = site_off {
+            site_level_indirect
+                .entry((caller.to_string(), off))
+                .or_default()
+                .extend(callees.iter().cloned());
+        } else {
+            fn_level_indirect
+                .entry(caller.to_string())
+                .or_default()
+                .extend(callees.iter().cloned());
+        }
+    }
+    for (name, fi) in funcs.iter_mut() {
+        let fn_callees = fn_level_indirect.get(name);
+        if fi.indirect_call_sites.is_empty() {
+            if let Some(callees) = fn_callees {
+                fi.bound_indirect_callees.extend(callees.iter().cloned());
+            }
+        } else {
+            for site in &mut fi.indirect_call_sites {
+                if let Some(site_callees) = site_level_indirect.get(&(name.clone(), site.offset)) {
+                    site.bound_callees.extend(site_callees.iter().cloned());
+                } else if let Some(callees) = fn_callees {
+                    site.bound_callees.extend(callees.iter().cloned());
+                }
+                fi.bound_indirect_callees
+                    .extend(site.bound_callees.iter().cloned());
+            }
+        }
+    }
+
+    // Apply explicit stack_overrides last so user bounds take precedence
+    // over Unknown and Dynamic classifications.
     for (sym, override_bytes) in &cfg.stack_overrides {
         if let Some(fi) = funcs.get_mut(sym) {
             fi.frame_bytes = *override_bytes;
@@ -1462,7 +1960,7 @@ pub fn analyze_elf_with_config(
     let recursive_sccs = find_sccs(&funcs);
     let unresolved_indirect_callers: Vec<String> = funcs
         .values()
-        .filter(|f| f.indirect_calls > 0 && f.bound_indirect_callees.is_empty())
+        .filter(|f| f.has_unresolved_indirect())
         .map(|f| f.name.clone())
         .collect();
 
@@ -1481,26 +1979,53 @@ pub fn analyze_elf_with_config(
                 roots.push(fi.name.clone());
             }
         }
-        if roots.is_empty() {
-            if let Some(first) = funcs.keys().next() {
-                roots.push(first.clone());
-            }
+        if roots.is_empty()
+            && let Some(first) = funcs.keys().next()
+        {
+            roots.push(first.clone());
         }
     }
+
+    let mut all_roots = roots.clone();
+    for spec in &cfg.isrs {
+        all_roots.push(spec.symbol.clone());
+    }
+    let reachable = collect_reachable(&all_roots, &funcs);
+    let unknown_frame_functions: Vec<String> = reachable
+        .iter()
+        .filter(|name| {
+            funcs
+                .get(*name)
+                .is_some_and(|fi| fi.stack_size_source == StackSizeSource::Unknown)
+        })
+        .cloned()
+        .collect();
+    let dynamic_stack_functions: Vec<String> = reachable
+        .iter()
+        .filter(|name| {
+            funcs
+                .get(*name)
+                .is_some_and(|fi| fi.stack_size_source == StackSizeSource::Dynamic)
+        })
+        .cloned()
+        .collect();
 
     let mut entries = Vec::new();
     let mut memo = HashMap::new();
     for root in roots {
         let mut visiting = HashSet::new();
-        let (ws, wc, chain, cyc, unr) =
-            compute_worst(&root, &funcs, is_tricore, &mut visiting, &mut memo)?;
+        let res = compute_worst(&root, &funcs, is_tricore, &mut visiting, &mut memo)?;
         entries.push(EntryReport {
             entry: root,
-            worst_stack_bytes: ws,
-            worst_csa_frames: wc,
-            critical_chain: chain,
-            has_cycle: cyc,
-            unresolved_indirect: unr,
+            worst_stack_bytes: res.stack_bytes,
+            worst_csa_frames: res.total_csa(),
+            worst_upper_csa_frames: res.upper_csa,
+            worst_lower_csa_frames: res.lower_csa,
+            critical_chain: res.chain,
+            has_cycle: res.has_cycle,
+            unresolved_indirect: res.unresolved_indirect,
+            has_unknown_frame: res.has_unknown_frame,
+            has_dynamic_stack: res.has_dynamic_stack,
         });
     }
 
@@ -1509,16 +2034,20 @@ pub fn analyze_elf_with_config(
     let mut levels: BTreeMap<u32, IsrLevelReport> = BTreeMap::new();
     for spec in &cfg.isrs {
         let mut visiting = HashSet::new();
-        let (ws, wc_body, chain, cyc, unr) =
-            compute_worst(&spec.symbol, &funcs, is_tricore, &mut visiting, &mut memo)?;
+        let res = compute_worst(&spec.symbol, &funcs, is_tricore, &mut visiting, &mut memo)?;
         // Hardware entry into a TriCore ISR saves 1 upper-context CSA frame.
-        let wc = if is_tricore {
-            wc_body
+        let wc_upper = if is_tricore {
+            res.upper_csa
                 .checked_add(1)
                 .ok_or_else(|| format!("CSA frame count overflow for ISR '{}'", spec.symbol))?
         } else {
-            wc_body
+            res.upper_csa
         };
+        let wc_lower = res.lower_csa;
+        let wc = wc_upper
+            .checked_add(wc_lower)
+            .ok_or_else(|| format!("CSA frame count overflow for ISR '{}'", spec.symbol))?;
+        let ws = res.stack_bytes;
         let lvl = levels.entry(spec.priority).or_insert_with(|| IsrLevelReport {
             priority: spec.priority,
             max_stack_bytes: 0,
@@ -1537,9 +2066,13 @@ pub fn analyze_elf_with_config(
             priority: spec.priority,
             worst_stack_bytes: ws,
             worst_csa_frames: wc,
-            critical_chain: chain,
-            has_cycle: cyc,
-            unresolved_indirect: unr,
+            worst_upper_csa_frames: wc_upper,
+            worst_lower_csa_frames: wc_lower,
+            critical_chain: res.chain,
+            has_cycle: res.has_cycle,
+            unresolved_indirect: res.unresolved_indirect,
+            has_unknown_frame: res.has_unknown_frame,
+            has_dynamic_stack: res.has_dynamic_stack,
         });
     }
 
@@ -1571,11 +2104,17 @@ pub fn analyze_elf_with_config(
         functions: funcs,
         recursive_sccs,
         unresolved_indirect_callers,
+        unknown_frame_functions,
+        dynamic_stack_functions,
         entries,
         isrs,
         isr_preemption_levels,
         system_worst_stack_bytes,
         system_worst_csa_frames,
+        elf_stack_budget_bytes,
+        elf_csa_budget_frames,
+        effective_max_stack_bytes,
+        effective_max_csa_frames,
     })
 }
 
@@ -1604,9 +2143,23 @@ pub fn render_dot(report: &AnalysisReport) -> String {
             format!("{escaped_name}\\n{} B", fi.frame_bytes)
         };
         out.push_str(&format!("  \"{escaped_name}\" [label=\"{label}\"];\n"));
-        for c in &fi.direct_calls {
-            let escaped_callee = dot_escape(c);
-            out.push_str(&format!("  \"{escaped_name}\" -> \"{escaped_callee}\";\n"));
+        for edge in &fi.direct_calls {
+            let escaped_callee = dot_escape(&edge.target);
+            match edge.kind {
+                CallEdgeKind::Call => {
+                    out.push_str(&format!("  \"{escaped_name}\" -> \"{escaped_callee}\";\n"));
+                }
+                CallEdgeKind::FastCall => {
+                    out.push_str(&format!(
+                        "  \"{escaped_name}\" -> \"{escaped_callee}\" [label=\"fcall\"];\n"
+                    ));
+                }
+                CallEdgeKind::TailJump => {
+                    out.push_str(&format!(
+                        "  \"{escaped_name}\" -> \"{escaped_callee}\" [style=dotted, label=\"tail\"];\n"
+                    ));
+                }
+            }
         }
         for c in &fi.bound_indirect_callees {
             let escaped_callee = dot_escape(c);
@@ -1617,6 +2170,13 @@ pub fn render_dot(report: &AnalysisReport) -> String {
     }
     out.push_str("}\n");
     out
+}
+
+fn fmt_opt_u64(v: Option<u64>) -> String {
+    match v {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    }
 }
 
 pub fn render_json(report: &AnalysisReport) -> String {
@@ -1636,6 +2196,30 @@ pub fn render_json(report: &AnalysisReport) -> String {
         "  \"system_worst_csa_frames\": {},\n",
         report.system_worst_csa_frames
     ));
+    s.push_str(&format!(
+        "  \"elf_stack_budget_bytes\": {},\n",
+        fmt_opt_u64(report.elf_stack_budget_bytes)
+    ));
+    s.push_str(&format!(
+        "  \"elf_csa_budget_frames\": {},\n",
+        fmt_opt_u64(report.elf_csa_budget_frames)
+    ));
+    s.push_str(&format!(
+        "  \"effective_max_stack_bytes\": {},\n",
+        fmt_opt_u64(report.effective_max_stack_bytes)
+    ));
+    s.push_str(&format!(
+        "  \"effective_max_csa_frames\": {},\n",
+        fmt_opt_u64(report.effective_max_csa_frames)
+    ));
+    s.push_str(&format!(
+        "  \"budget_passed\": {},\n",
+        report.budget_passed()
+    ));
+    s.push_str(&format!(
+        "  \"strict_passed\": {},\n",
+        report.strict_passed()
+    ));
     s.push_str("  \"recursive_sccs\": [");
     for (i, scc) in report.recursive_sccs.iter().enumerate() {
         if i > 0 {
@@ -1653,6 +2237,22 @@ pub fn render_json(report: &AnalysisReport) -> String {
     s.push_str("],\n");
     s.push_str("  \"unresolved_indirect_callers\": [");
     for (i, n) in report.unresolved_indirect_callers.iter().enumerate() {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(&format!("\"{}\"", json_escape(n)));
+    }
+    s.push_str("],\n");
+    s.push_str("  \"unknown_frame_functions\": [");
+    for (i, n) in report.unknown_frame_functions.iter().enumerate() {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(&format!("\"{}\"", json_escape(n)));
+    }
+    s.push_str("],\n");
+    s.push_str("  \"dynamic_stack_functions\": [");
+    for (i, n) in report.dynamic_stack_functions.iter().enumerate() {
         if i > 0 {
             s.push_str(", ");
         }
@@ -1688,10 +2288,26 @@ pub fn render_json(report: &AnalysisReport) -> String {
             "      \"worst_csa_frames\": {},\n",
             e.worst_csa_frames
         ));
+        s.push_str(&format!(
+            "      \"worst_upper_csa_frames\": {},\n",
+            e.worst_upper_csa_frames
+        ));
+        s.push_str(&format!(
+            "      \"worst_lower_csa_frames\": {},\n",
+            e.worst_lower_csa_frames
+        ));
         s.push_str(&format!("      \"has_cycle\": {},\n", e.has_cycle));
         s.push_str(&format!(
             "      \"unresolved_indirect\": {},\n",
             e.unresolved_indirect
+        ));
+        s.push_str(&format!(
+            "      \"has_unknown_frame\": {},\n",
+            e.has_unknown_frame
+        ));
+        s.push_str(&format!(
+            "      \"has_dynamic_stack\": {},\n",
+            e.has_dynamic_stack
         ));
         s.push_str("      \"critical_chain\": [");
         for (j, n) in e.critical_chain.iter().enumerate() {
@@ -1724,10 +2340,26 @@ pub fn render_json(report: &AnalysisReport) -> String {
             "      \"worst_csa_frames\": {},\n",
             isr.worst_csa_frames
         ));
+        s.push_str(&format!(
+            "      \"worst_upper_csa_frames\": {},\n",
+            isr.worst_upper_csa_frames
+        ));
+        s.push_str(&format!(
+            "      \"worst_lower_csa_frames\": {},\n",
+            isr.worst_lower_csa_frames
+        ));
         s.push_str(&format!("      \"has_cycle\": {},\n", isr.has_cycle));
         s.push_str(&format!(
             "      \"unresolved_indirect\": {},\n",
             isr.unresolved_indirect
+        ));
+        s.push_str(&format!(
+            "      \"has_unknown_frame\": {},\n",
+            isr.has_unknown_frame
+        ));
+        s.push_str(&format!(
+            "      \"has_dynamic_stack\": {},\n",
+            isr.has_dynamic_stack
         ));
         s.push_str("      \"critical_chain\": [");
         for (j, n) in isr.critical_chain.iter().enumerate() {
@@ -1764,6 +2396,522 @@ pub fn render_json(report: &AnalysisReport) -> String {
     s
 }
 
+/// Render a deterministic CSV audit report containing functions, entry chains,
+/// ISR preemption levels, frame sources, unknown/dynamic flags, and budget
+/// pass/fail status.
+pub fn render_csv(report: &AnalysisReport) -> String {
+    let mut out = String::from(
+        "record_type,name,priority,frame_bytes,worst_stack_bytes,worst_csa_frames,\
+         upper_csa_frames,lower_csa_frames,stack_budget_bytes,csa_budget_frames,\
+         stack_size_source,has_unknown_frame,has_dynamic_stack,has_cycle,\
+         unresolved_indirect,budget_status,critical_chain\n",
+    );
+    let stack_budget = report
+        .effective_max_stack_bytes
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let csa_budget = report
+        .effective_max_csa_frames
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+
+    for fi in report.functions.values() {
+        let is_unknown = fi.stack_size_source == StackSizeSource::Unknown;
+        let is_dynamic = fi.stack_size_source == StackSizeSource::Dynamic;
+        out.push_str(&format!(
+            "function,{},,{},,,,,,{},{},{},{},{},false,{},,\n",
+            csv_escape(&fi.name),
+            fi.frame_bytes,
+            stack_budget,
+            csa_budget,
+            fi.stack_size_source.as_str(),
+            is_unknown,
+            is_dynamic,
+            fi.has_unresolved_indirect(),
+        ));
+    }
+
+    for e in &report.entries {
+        let status = if report.entry_budget_passed(e) {
+            "pass"
+        } else {
+            "fail"
+        };
+        let src = report
+            .functions
+            .get(&e.entry)
+            .map(|f| f.stack_size_source.as_str())
+            .unwrap_or("unknown");
+        let frame = report
+            .functions
+            .get(&e.entry)
+            .map(|f| f.frame_bytes)
+            .unwrap_or(0);
+        out.push_str(&format!(
+            "entry,{},,{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            csv_escape(&e.entry),
+            frame,
+            e.worst_stack_bytes,
+            e.worst_csa_frames,
+            e.worst_upper_csa_frames,
+            e.worst_lower_csa_frames,
+            stack_budget,
+            csa_budget,
+            src,
+            e.has_unknown_frame,
+            e.has_dynamic_stack,
+            e.has_cycle,
+            e.unresolved_indirect,
+            status,
+            csv_escape(&e.critical_chain.join(" -> ")),
+        ));
+    }
+
+    for isr in &report.isrs {
+        let src = report
+            .functions
+            .get(&isr.symbol)
+            .map(|f| f.stack_size_source.as_str())
+            .unwrap_or("unknown");
+        let frame = report
+            .functions
+            .get(&isr.symbol)
+            .map(|f| f.frame_bytes)
+            .unwrap_or(0);
+        let isr_ok = report
+            .effective_max_stack_bytes
+            .is_none_or(|l| isr.worst_stack_bytes <= l)
+            && report
+                .effective_max_csa_frames
+                .is_none_or(|l| isr.worst_csa_frames <= l);
+        out.push_str(&format!(
+            "isr,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            csv_escape(&isr.symbol),
+            isr.priority,
+            frame,
+            isr.worst_stack_bytes,
+            isr.worst_csa_frames,
+            isr.worst_upper_csa_frames,
+            isr.worst_lower_csa_frames,
+            stack_budget,
+            csa_budget,
+            src,
+            isr.has_unknown_frame,
+            isr.has_dynamic_stack,
+            isr.has_cycle,
+            isr.unresolved_indirect,
+            if isr_ok { "pass" } else { "fail" },
+            csv_escape(&isr.critical_chain.join(" -> ")),
+        ));
+    }
+
+    for lvl in &report.isr_preemption_levels {
+        out.push_str(&format!(
+            "isr_level,{},{},,{},{},,,{},{},,false,false,false,false,,\n",
+            csv_escape(&lvl.worst_isr),
+            lvl.priority,
+            lvl.max_stack_bytes,
+            lvl.max_csa_frames,
+            stack_budget,
+            csa_budget,
+        ));
+    }
+
+    let sys_status = if report.budget_passed() {
+        "pass"
+    } else {
+        "fail"
+    };
+    out.push_str(&format!(
+        "system,system_total,,,{},{},,,{},{},,{},{},{},{},{},\n",
+        report.system_worst_stack_bytes,
+        report.system_worst_csa_frames,
+        stack_budget,
+        csa_budget,
+        !report.unknown_frame_functions.is_empty(),
+        !report.dynamic_stack_functions.is_empty(),
+        !report.recursive_sccs.is_empty(),
+        !report.unresolved_indirect_callers.is_empty(),
+        sys_status,
+    ));
+
+    out
+}
+
+/// Render a deterministic SARIF 2.1.0 audit report including all entry points,
+/// ISR preemption levels, budget limits, budget violations, and strict-mode
+/// findings.
+pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
+    let artifact_uri = elf_path.unwrap_or("firmware.elf");
+
+    struct SarifResult {
+        rule_id: &'static str,
+        level: &'static str,
+        message: String,
+        symbol: Option<String>,
+        props: Vec<(String, String)>,
+    }
+
+    let mut results: Vec<SarifResult> = Vec::new();
+
+    // Strict-mode findings (sorted/deterministic).
+    for sym in &report.unknown_frame_functions {
+        results.push(SarifResult {
+            rule_id: "RUSTAUTO-STACK-001",
+            level: "error",
+            message: format!(
+                "Reachable function '{sym}' has an unknown stack frame size; add a stack_overrides entry or emit .stack_sizes"
+            ),
+            symbol: Some(sym.clone()),
+            props: vec![
+                ("symbol".into(), format!("\"{}\"", json_escape(sym))),
+                ("stack_size_source".into(), "\"unknown\"".into()),
+            ],
+        });
+    }
+    for sym in &report.dynamic_stack_functions {
+        results.push(SarifResult {
+            rule_id: "RUSTAUTO-STACK-002",
+            level: "error",
+            message: format!(
+                "Reachable function '{sym}' performs dynamic stack allocation; bound it explicitly via stack_overrides"
+            ),
+            symbol: Some(sym.clone()),
+            props: vec![
+                ("symbol".into(), format!("\"{}\"", json_escape(sym))),
+                ("stack_size_source".into(), "\"dynamic\"".into()),
+            ],
+        });
+    }
+    for scc in &report.recursive_sccs {
+        let joined = scc.join(", ");
+        results.push(SarifResult {
+            rule_id: "RUSTAUTO-STACK-003",
+            level: "error",
+            message: format!("Recursive call cycle detected: [{joined}]"),
+            symbol: scc.first().cloned(),
+            props: vec![("scc".into(), format!("\"{}\"", json_escape(&joined)))],
+        });
+    }
+    for caller in &report.unresolved_indirect_callers {
+        results.push(SarifResult {
+            rule_id: "RUSTAUTO-STACK-004",
+            level: "error",
+            message: format!(
+                "Function '{caller}' has unresolved indirect call site(s); bind callees via indirect_calls"
+            ),
+            symbol: Some(caller.clone()),
+            props: vec![("symbol".into(), format!("\"{}\"", json_escape(caller)))],
+        });
+    }
+
+    // Budget checks and audit notes for every entry point.
+    for e in &report.entries {
+        if let Some(limit) = report.effective_max_stack_bytes
+            && e.worst_stack_bytes > limit
+        {
+            results.push(SarifResult {
+                rule_id: "RUSTAUTO-STACK-005",
+                level: "error",
+                message: format!(
+                    "Stack budget exceeded for entry '{}': {} B > {} B (chain: {})",
+                    e.entry,
+                    e.worst_stack_bytes,
+                    limit,
+                    e.critical_chain.join(" -> ")
+                ),
+                symbol: Some(e.entry.clone()),
+                props: vec![
+                    ("entry".into(), format!("\"{}\"", json_escape(&e.entry))),
+                    ("worst_stack_bytes".into(), e.worst_stack_bytes.to_string()),
+                    ("stack_budget_bytes".into(), limit.to_string()),
+                ],
+            });
+        }
+        if let Some(limit) = report.effective_max_csa_frames
+            && e.worst_csa_frames > limit
+        {
+            results.push(SarifResult {
+                rule_id: "RUSTAUTO-STACK-006",
+                level: "error",
+                message: format!(
+                    "CSA budget exceeded for entry '{}': {} frames > {} frames (upper={}, lower={})",
+                    e.entry,
+                    e.worst_csa_frames,
+                    limit,
+                    e.worst_upper_csa_frames,
+                    e.worst_lower_csa_frames
+                ),
+                symbol: Some(e.entry.clone()),
+                props: vec![
+                    ("entry".into(), format!("\"{}\"", json_escape(&e.entry))),
+                    ("worst_csa_frames".into(), e.worst_csa_frames.to_string()),
+                    ("csa_budget_frames".into(), limit.to_string()),
+                ],
+            });
+        }
+        results.push(SarifResult {
+            rule_id: "RUSTAUTO-STACK-007",
+            level: "note",
+            message: format!(
+                "Entry '{}' worst_stack={} B worst_csa={} (upper={}, lower={}) status={} chain={}",
+                e.entry,
+                e.worst_stack_bytes,
+                e.worst_csa_frames,
+                e.worst_upper_csa_frames,
+                e.worst_lower_csa_frames,
+                if report.entry_budget_passed(e) {
+                    "pass"
+                } else {
+                    "fail"
+                },
+                e.critical_chain.join(" -> ")
+            ),
+            symbol: Some(e.entry.clone()),
+            props: vec![
+                ("record_type".into(), "\"entry\"".into()),
+                ("entry".into(), format!("\"{}\"", json_escape(&e.entry))),
+                ("worst_stack_bytes".into(), e.worst_stack_bytes.to_string()),
+                ("worst_csa_frames".into(), e.worst_csa_frames.to_string()),
+                (
+                    "worst_upper_csa_frames".into(),
+                    e.worst_upper_csa_frames.to_string(),
+                ),
+                (
+                    "worst_lower_csa_frames".into(),
+                    e.worst_lower_csa_frames.to_string(),
+                ),
+                (
+                    "stack_budget_bytes".into(),
+                    fmt_opt_u64(report.effective_max_stack_bytes),
+                ),
+                (
+                    "csa_budget_frames".into(),
+                    fmt_opt_u64(report.effective_max_csa_frames),
+                ),
+                (
+                    "budget_status".into(),
+                    format!(
+                        "\"{}\"",
+                        if report.entry_budget_passed(e) {
+                            "pass"
+                        } else {
+                            "fail"
+                        }
+                    ),
+                ),
+            ],
+        });
+    }
+
+    // ISR preemption levels audit notes.
+    for lvl in &report.isr_preemption_levels {
+        results.push(SarifResult {
+            rule_id: "RUSTAUTO-STACK-007",
+            level: "note",
+            message: format!(
+                "ISR priority level {} worst_isr='{}' max_stack={} B max_csa={}",
+                lvl.priority, lvl.worst_isr, lvl.max_stack_bytes, lvl.max_csa_frames
+            ),
+            symbol: Some(lvl.worst_isr.clone()),
+            props: vec![
+                ("record_type".into(), "\"isr_level\"".into()),
+                ("priority".into(), lvl.priority.to_string()),
+                (
+                    "worst_isr".into(),
+                    format!("\"{}\"", json_escape(&lvl.worst_isr)),
+                ),
+                ("max_stack_bytes".into(), lvl.max_stack_bytes.to_string()),
+                ("max_csa_frames".into(), lvl.max_csa_frames.to_string()),
+            ],
+        });
+    }
+
+    // System-level budget violations (entries + ISR preemption sum).
+    if let Some(limit) = report.effective_max_stack_bytes
+        && !report.isrs.is_empty()
+        && report.system_worst_stack_bytes > limit
+    {
+        results.push(SarifResult {
+            rule_id: "RUSTAUTO-STACK-005",
+            level: "error",
+            message: format!(
+                "System stack budget exceeded (entries + ISR preemption): {} B > {} B",
+                report.system_worst_stack_bytes, limit
+            ),
+            symbol: None,
+            props: vec![
+                (
+                    "system_worst_stack_bytes".into(),
+                    report.system_worst_stack_bytes.to_string(),
+                ),
+                ("stack_budget_bytes".into(), limit.to_string()),
+            ],
+        });
+    }
+    if let Some(limit) = report.effective_max_csa_frames
+        && !report.isrs.is_empty()
+        && report.system_worst_csa_frames > limit
+    {
+        results.push(SarifResult {
+            rule_id: "RUSTAUTO-STACK-006",
+            level: "error",
+            message: format!(
+                "System CSA budget exceeded (entries + ISR preemption): {} frames > {} frames",
+                report.system_worst_csa_frames, limit
+            ),
+            symbol: None,
+            props: vec![
+                (
+                    "system_worst_csa_frames".into(),
+                    report.system_worst_csa_frames.to_string(),
+                ),
+                ("csa_budget_frames".into(), limit.to_string()),
+            ],
+        });
+    }
+
+    let mut s = String::new();
+    s.push_str("{\n");
+    s.push_str("  \"$schema\": \"https://json.schemastore.org/sarif-2.1.0.json\",\n");
+    s.push_str("  \"version\": \"2.1.0\",\n");
+    s.push_str("  \"runs\": [\n");
+    s.push_str("    {\n");
+    s.push_str("      \"tool\": {\n");
+    s.push_str("        \"driver\": {\n");
+    s.push_str("          \"name\": \"rustauto-stack-analyzer\",\n");
+    s.push_str(&format!(
+        "          \"version\": \"{}\",\n",
+        env!("CARGO_PKG_VERSION")
+    ));
+    s.push_str("          \"rules\": [\n");
+    let rules = [
+        (
+            "RUSTAUTO-STACK-001",
+            "UnknownStackFrame",
+            "Reachable function has an unknown stack frame size",
+        ),
+        (
+            "RUSTAUTO-STACK-002",
+            "DynamicStackAllocation",
+            "Reachable function performs dynamic stack allocation",
+        ),
+        (
+            "RUSTAUTO-STACK-003",
+            "RecursiveCallCycle",
+            "Recursive call cycle detected in call graph",
+        ),
+        (
+            "RUSTAUTO-STACK-004",
+            "UnresolvedIndirectCall",
+            "Unresolved indirect call site detected",
+        ),
+        (
+            "RUSTAUTO-STACK-005",
+            "StackBudgetExceeded",
+            "Worst-case stack bytes exceed configured or ELF linker budget",
+        ),
+        (
+            "RUSTAUTO-STACK-006",
+            "CsaBudgetExceeded",
+            "Worst-case TriCore CSA frames exceed configured or ELF linker budget",
+        ),
+        (
+            "RUSTAUTO-STACK-007",
+            "StackAuditSummary",
+            "Entry point and ISR preemption stack usage audit summary",
+        ),
+    ];
+    for (idx, (id, name, desc)) in rules.iter().enumerate() {
+        s.push_str("            {\n");
+        s.push_str(&format!("              \"id\": \"{id}\",\n"));
+        s.push_str(&format!("              \"name\": \"{name}\",\n"));
+        s.push_str(&format!(
+            "              \"shortDescription\": {{\"text\": \"{desc}\"}}\n"
+        ));
+        s.push_str(if idx + 1 < rules.len() {
+            "            },\n"
+        } else {
+            "            }\n"
+        });
+    }
+    s.push_str("          ]\n");
+    s.push_str("        }\n");
+    s.push_str("      },\n");
+    s.push_str("      \"properties\": {\n");
+    s.push_str(&format!("        \"arch\": \"{}\",\n", report.arch));
+    s.push_str(&format!(
+        "        \"system_worst_stack_bytes\": {},\n",
+        report.system_worst_stack_bytes
+    ));
+    s.push_str(&format!(
+        "        \"system_worst_csa_frames\": {},\n",
+        report.system_worst_csa_frames
+    ));
+    s.push_str(&format!(
+        "        \"effective_max_stack_bytes\": {},\n",
+        fmt_opt_u64(report.effective_max_stack_bytes)
+    ));
+    s.push_str(&format!(
+        "        \"effective_max_csa_frames\": {},\n",
+        fmt_opt_u64(report.effective_max_csa_frames)
+    ));
+    s.push_str(&format!(
+        "        \"budget_passed\": {},\n",
+        report.budget_passed()
+    ));
+    s.push_str(&format!(
+        "        \"strict_passed\": {}\n",
+        report.strict_passed()
+    ));
+    s.push_str("      },\n");
+    s.push_str("      \"results\": [\n");
+    for (idx, r) in results.iter().enumerate() {
+        s.push_str("        {\n");
+        s.push_str(&format!("          \"ruleId\": \"{}\",\n", r.rule_id));
+        s.push_str(&format!("          \"level\": \"{}\",\n", r.level));
+        s.push_str(&format!(
+            "          \"message\": {{\"text\": \"{}\"}},\n",
+            json_escape(&r.message)
+        ));
+        s.push_str("          \"locations\": [\n");
+        s.push_str("            {\n");
+        s.push_str(&format!(
+            "              \"physicalLocation\": {{\"artifactLocation\": {{\"uri\": \"{}\"}}}}",
+            json_escape(artifact_uri)
+        ));
+        if let Some(sym) = &r.symbol {
+            s.push_str(",\n");
+            s.push_str(&format!(
+                "              \"logicalLocations\": [{{\"name\": \"{}\", \"kind\": \"function\"}}]\n",
+                json_escape(sym)
+            ));
+        } else {
+            s.push('\n');
+        }
+        s.push_str("            }\n");
+        s.push_str("          ],\n");
+        s.push_str("          \"properties\": {");
+        for (pi, (pk, pv)) in r.props.iter().enumerate() {
+            if pi > 0 {
+                s.push_str(", ");
+            }
+            s.push_str(&format!("\"{}\": {}", json_escape(pk), pv));
+        }
+        s.push_str("}\n");
+        s.push_str(if idx + 1 < results.len() {
+            "        },\n"
+        } else {
+            "        }\n"
+        });
+    }
+    s.push_str("      ]\n");
+    s.push_str("    }\n");
+    s.push_str("  ]\n");
+    s.push_str("}\n");
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1787,12 +2935,25 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert(0x1014u32, "callee".to_string());
         let mut directs = BTreeSet::new();
-        let mut ind = 0;
+        let mut ind_sites = Vec::new();
         let mut svlcx = false;
-        decode_tricore_calls(&code, 0x1000, 0x100C, &map, &mut directs, &mut ind, &mut svlcx);
+        decode_tricore_calls(
+            &code,
+            0x1000,
+            0x100C,
+            &map,
+            &mut directs,
+            &mut ind_sites,
+            &mut svlcx,
+        );
         assert!(svlcx);
-        assert!(directs.contains("callee"));
-        assert_eq!(ind, 1);
+        assert!(directs.contains(&CallEdge {
+            target: "callee".to_string(),
+            kind: CallEdgeKind::Call,
+        }));
+        assert_eq!(ind_sites.len(), 1);
+        assert_eq!(ind_sites[0].offset, 8);
+        assert_eq!(ind_sites[0].kind, CallEdgeKind::Call);
     }
 
     #[test]
@@ -1806,10 +2967,15 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert(0x2020u32, "rh_callee".to_string());
         let mut directs = BTreeSet::new();
-        let mut ind = 0;
-        decode_rh850_calls(&code, 0x2000, 0x2008, &map, &mut directs, &mut ind);
-        assert!(directs.contains("rh_callee"));
-        assert_eq!(ind, 1);
+        let mut ind_sites = Vec::new();
+        decode_rh850_calls(&code, 0x2000, 0x2008, &map, &mut directs, &mut ind_sites);
+        assert!(directs.contains(&CallEdge {
+            target: "rh_callee".to_string(),
+            kind: CallEdgeKind::Call,
+        }));
+        assert_eq!(ind_sites.len(), 1);
+        assert_eq!(ind_sites[0].offset, 4);
+        assert_eq!(ind_sites[0].kind, CallEdgeKind::TailJump);
     }
 
     #[test]
@@ -1825,8 +2991,12 @@ mod tests {
                 has_stack_size: true,
                 stack_size_source: StackSizeSource::Section,
                 has_svlcx: true,
-                direct_calls: BTreeSet::from(["mid".to_string()]),
+                direct_calls: BTreeSet::from([CallEdge {
+                    target: "mid".to_string(),
+                    kind: CallEdgeKind::Call,
+                }]),
                 indirect_calls: 0,
+                indirect_call_sites: Vec::new(),
                 bound_indirect_callees: BTreeSet::new(),
             },
         );
@@ -1840,8 +3010,12 @@ mod tests {
                 has_stack_size: true,
                 stack_size_source: StackSizeSource::Section,
                 has_svlcx: false,
-                direct_calls: BTreeSet::from(["leaf".to_string()]),
+                direct_calls: BTreeSet::from([CallEdge {
+                    target: "leaf".to_string(),
+                    kind: CallEdgeKind::Call,
+                }]),
                 indirect_calls: 0,
+                indirect_call_sites: Vec::new(),
                 bound_indirect_callees: BTreeSet::new(),
             },
         );
@@ -1857,20 +3031,25 @@ mod tests {
                 has_svlcx: false,
                 direct_calls: BTreeSet::new(),
                 indirect_calls: 0,
+                indirect_call_sites: Vec::new(),
                 bound_indirect_callees: BTreeSet::new(),
             },
         );
         assert!(find_sccs(&funcs).is_empty());
         let mut visiting = HashSet::new();
         let mut memo = HashMap::new();
-        let (ws, wc, chain, cyc, unr) =
-            compute_worst("root", &funcs, true, &mut visiting, &mut memo).unwrap();
-        assert_eq!(ws, 112);
-        assert_eq!(wc, 3); // root upper+lower (svlcx) + mid upper
-        assert_eq!(chain, vec!["root", "mid", "leaf"]);
-        assert!(!cyc && !unr);
+        let res = compute_worst("root", &funcs, true, &mut visiting, &mut memo).unwrap();
+        assert_eq!(res.stack_bytes, 112);
+        assert_eq!(res.total_csa(), 3); // root upper+lower (svlcx) + mid upper
+        assert_eq!(res.upper_csa, 2);
+        assert_eq!(res.lower_csa, 1);
+        assert_eq!(res.chain, vec!["root", "mid", "leaf"]);
+        assert!(!res.has_cycle && !res.unresolved_indirect);
 
-        funcs.get_mut("leaf").unwrap().direct_calls.insert("mid".into());
+        funcs.get_mut("leaf").unwrap().direct_calls.insert(CallEdge {
+            target: "mid".into(),
+            kind: CallEdgeKind::Call,
+        });
         let sccs = find_sccs(&funcs);
         assert_eq!(sccs.len(), 1);
         assert_eq!(sccs[0], vec!["leaf", "mid"]);
@@ -2248,6 +3427,559 @@ mod tests {
         buf
     }
 
+    struct ElfBuilder {
+        e_machine: u16,
+        text_base: u32,
+        text: Vec<u8>,
+        syms: Vec<(String, u32, u32, u8, u16)>,
+        stack_sizes: Vec<(u32, u64)>,
+        stack_sec_size: Option<u32>,
+        csa_sec_size: Option<u32>,
+    }
+
+    impl ElfBuilder {
+        fn new(e_machine: u16) -> Self {
+            Self {
+                e_machine,
+                text_base: 0x1000,
+                text: Vec::new(),
+                syms: Vec::new(),
+                stack_sizes: Vec::new(),
+                stack_sec_size: None,
+                csa_sec_size: None,
+            }
+        }
+
+        fn add_func(&mut self, name: &str, code: &[u8]) -> u32 {
+            let addr = self.text_base + self.text.len() as u32;
+            self.text.extend_from_slice(code);
+            self.syms
+                .push((name.to_string(), addr, code.len() as u32, STT_FUNC, 1));
+            addr
+        }
+
+        fn add_abs_sym(&mut self, name: &str, value: u32) {
+            self.syms.push((name.to_string(), value, 0, 0, 0xFFF1));
+        }
+
+        fn add_stack_size(&mut self, addr: u32, frame_bytes: u64) {
+            self.stack_sizes.push((addr, frame_bytes));
+        }
+
+        fn build(&self) -> Vec<u8> {
+            let mut shstr = Vec::from(&b"\0.text\0.symtab\0.strtab\0.shstrtab\0"[..]);
+            let sh_text_name = 1u32;
+            let sh_sym_name = 7u32;
+            let sh_str_name = 15u32;
+            let sh_shstr_name = 23u32;
+
+            let sh_ss_name = if !self.stack_sizes.is_empty() {
+                let off = shstr.len() as u32;
+                shstr.extend_from_slice(b".stack_sizes\0");
+                Some(off)
+            } else {
+                None
+            };
+            let sh_stack_name = self.stack_sec_size.map(|_| {
+                let off = shstr.len() as u32;
+                shstr.extend_from_slice(b".stack\0");
+                off
+            });
+            let sh_csa_name = self.csa_sec_size.map(|_| {
+                let off = shstr.len() as u32;
+                shstr.extend_from_slice(b".csa\0");
+                off
+            });
+
+            let mut strtab = vec![0u8];
+            let mut symtab = vec![0u8; 16];
+            for (name, val, sz, ty, shndx) in &self.syms {
+                let name_off = strtab.len() as u32;
+                strtab.extend_from_slice(name.as_bytes());
+                strtab.push(0);
+                let mut s = [0u8; 16];
+                s[0..4].copy_from_slice(&name_off.to_le_bytes());
+                s[4..8].copy_from_slice(&val.to_le_bytes());
+                s[8..12].copy_from_slice(&sz.to_le_bytes());
+                s[12] = (1 << 4) | (*ty & 0xF);
+                s[14..16].copy_from_slice(&shndx.to_le_bytes());
+                symtab.extend_from_slice(&s);
+            }
+
+            let mut ss_bytes = Vec::new();
+            for &(addr, mut val) in &self.stack_sizes {
+                ss_bytes.extend_from_slice(&addr.to_le_bytes());
+                loop {
+                    let mut byte = (val & 0x7F) as u8;
+                    val >>= 7;
+                    if val != 0 {
+                        byte |= 0x80;
+                    }
+                    ss_bytes.push(byte);
+                    if val == 0 {
+                        break;
+                    }
+                }
+            }
+
+            let mut buf = vec![0u8; 52];
+            let text_off = buf.len() as u32;
+            buf.extend_from_slice(&self.text);
+            let sym_off = buf.len() as u32;
+            buf.extend_from_slice(&symtab);
+            let str_off = buf.len() as u32;
+            buf.extend_from_slice(&strtab);
+            let shstr_off = buf.len() as u32;
+            buf.extend_from_slice(&shstr);
+            let ss_off = buf.len() as u32;
+            buf.extend_from_slice(&ss_bytes);
+            let shoff = buf.len() as u32;
+
+            let mut sh_count = 0u16;
+            let mut push_sh = |b: &mut Vec<u8>,
+                               name: u32,
+                               ty: u32,
+                               flags: u32,
+                               addr: u32,
+                               off: u32,
+                               sz: u32,
+                               link: u32,
+                               info: u32,
+                               entsize: u32| {
+                let mut sh = [0u8; 40];
+                sh[0..4].copy_from_slice(&name.to_le_bytes());
+                sh[4..8].copy_from_slice(&ty.to_le_bytes());
+                sh[8..12].copy_from_slice(&flags.to_le_bytes());
+                sh[12..16].copy_from_slice(&addr.to_le_bytes());
+                sh[16..20].copy_from_slice(&off.to_le_bytes());
+                sh[20..24].copy_from_slice(&sz.to_le_bytes());
+                sh[24..28].copy_from_slice(&link.to_le_bytes());
+                sh[28..32].copy_from_slice(&info.to_le_bytes());
+                sh[36..40].copy_from_slice(&entsize.to_le_bytes());
+                b.extend_from_slice(&sh);
+                sh_count += 1;
+            };
+            push_sh(&mut buf, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            push_sh(
+                &mut buf,
+                sh_text_name,
+                SHT_PROGBITS,
+                SHF_EXECINSTR | 2,
+                self.text_base,
+                text_off,
+                self.text.len() as u32,
+                0,
+                0,
+                0,
+            );
+            push_sh(
+                &mut buf,
+                sh_sym_name,
+                SHT_SYMTAB,
+                0,
+                0,
+                sym_off,
+                symtab.len() as u32,
+                3,
+                1,
+                16,
+            );
+            push_sh(
+                &mut buf,
+                sh_str_name,
+                SHT_STRTAB,
+                0,
+                0,
+                str_off,
+                strtab.len() as u32,
+                0,
+                0,
+                0,
+            );
+            push_sh(
+                &mut buf,
+                sh_shstr_name,
+                SHT_STRTAB,
+                0,
+                0,
+                shstr_off,
+                shstr.len() as u32,
+                0,
+                0,
+                0,
+            );
+            if let Some(name) = sh_ss_name {
+                push_sh(
+                    &mut buf,
+                    name,
+                    SHT_PROGBITS,
+                    0,
+                    0,
+                    ss_off,
+                    ss_bytes.len() as u32,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            if let (Some(name), Some(sz)) = (sh_stack_name, self.stack_sec_size) {
+                // SHT_NOBITS = 8
+                push_sh(&mut buf, name, 8, 3, 0x7000_2000, 0, sz, 0, 0, 0);
+            }
+            if let (Some(name), Some(sz)) = (sh_csa_name, self.csa_sec_size) {
+                push_sh(&mut buf, name, 8, 3, 0x7000_0000, 0, sz, 0, 0, 0);
+            }
+
+            buf[0..4].copy_from_slice(b"\x7fELF");
+            buf[4] = 1;
+            buf[5] = 1;
+            buf[6] = 1;
+            buf[16..18].copy_from_slice(&2u16.to_le_bytes());
+            buf[18..20].copy_from_slice(&self.e_machine.to_le_bytes());
+            buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+            buf[32..36].copy_from_slice(&shoff.to_le_bytes());
+            buf[40..42].copy_from_slice(&52u16.to_le_bytes());
+            buf[46..48].copy_from_slice(&40u16.to_le_bytes());
+            buf[48..50].copy_from_slice(&sh_count.to_le_bytes());
+            buf[50..52].copy_from_slice(&4u16.to_le_bytes());
+            buf
+        }
+    }
+
+    fn encode_tc_rel24(op: u8, pc: u32, target: u32) -> [u8; 4] {
+        let disp = ((target as i64 - pc as i64) >> 1) as u32 & 0xFF_FFFF;
+        let b1 = ((disp >> 16) & 0xFF) as u8;
+        let b2 = (disp & 0xFF) as u8;
+        let b3 = ((disp >> 8) & 0xFF) as u8;
+        [op, b1, b2, b3]
+    }
+
+    fn encode_tc_calla(target: u32) -> [u8; 4] {
+        let seg = (target >> 28) & 0xF;
+        let off = (target >> 1) & 0xF_FFFF;
+        let d24 = (seg << 20) | off;
+        let b1 = ((d24 >> 16) & 0xFF) as u8;
+        let b2 = (d24 & 0xFF) as u8;
+        let b3 = ((d24 >> 8) & 0xFF) as u8;
+        [0xED, b1, b2, b3]
+    }
+
+    #[test]
+    fn test_tricore_typed_csa_edges_call_calla_fcall_svlcx_tail_jumps() {
+        // Build functions:
+        //   leaf (0x1000): sub.a a10, 16; ret (4 bytes)
+        //   f_call32 (0x1004): sub.a a10, 16; call leaf; ret (8 bytes) -> 1 upper, 0 lower
+        //   f_calla32 (0x100C): sub.a a10, 16; calla leaf; ret (8 bytes) -> 1 upper, 0 lower
+        //   f_fcall32 (0x1014): sub.a a10, 16; fcall leaf; ret (8 bytes) -> 0 upper, 1 lower
+        //   f_svlcx (0x101C): svlcx; sub.a a10, 16; ret (8 bytes) -> 0 upper, 1 lower
+        //   f_j32_tail (0x1024): sub.a a10, 16; j32 leaf (6 bytes) -> 0 upper, 0 lower
+        //   f_j16_tail (0x102A): sub.a a10, 16; j16 leaf (4 bytes) -> 0 upper, 0 lower
+        let mut eb = ElfBuilder::new(EM_TRICORE);
+        let leaf_addr = eb.add_func("leaf", &[0x20, 16, 0x00, 0x90]);
+
+        let mut c_call32 = vec![0x20, 16];
+        c_call32.extend_from_slice(&encode_tc_rel24(0x6D, 0x1006, leaf_addr));
+        c_call32.extend_from_slice(&[0x00, 0x90]);
+        eb.add_func("f_call32", &c_call32);
+
+        let mut c_calla32 = vec![0x20, 16];
+        c_calla32.extend_from_slice(&encode_tc_calla(leaf_addr));
+        c_calla32.extend_from_slice(&[0x00, 0x90]);
+        eb.add_func("f_calla32", &c_calla32);
+
+        let mut c_fcall32 = vec![0x20, 16];
+        c_fcall32.extend_from_slice(&encode_tc_rel24(0x61, 0x1016, leaf_addr));
+        c_fcall32.extend_from_slice(&[0x00, 0x90]);
+        eb.add_func("f_fcall32", &c_fcall32);
+
+        let c_svlcx = [0x0D, 0x00, 0x00, 0x02, 0x20, 16, 0x00, 0x90];
+        eb.add_func("f_svlcx", &c_svlcx);
+
+        let mut c_j32 = vec![0x20, 16];
+        c_j32.extend_from_slice(&encode_tc_rel24(0x1D, 0x1026, leaf_addr));
+        eb.add_func("f_j32_tail", &c_j32);
+
+        // J16 at pc=0x102C to target=0x1000 -> disp = -44 -> disp8 = -22 = 0xEA
+        let disp8 = (((leaf_addr as i64 - 0x102Ci64) >> 1) as i8) as u8;
+        let c_j16 = [0x20, 16, 0x3C, disp8];
+        eb.add_func("f_j16_tail", &c_j16);
+
+        let cfg = AnalyzerConfig {
+            entries: vec![
+                "f_call32".into(),
+                "f_calla32".into(),
+                "f_fcall32".into(),
+                "f_svlcx".into(),
+                "f_j32_tail".into(),
+                "f_j16_tail".into(),
+            ],
+            ..AnalyzerConfig::default()
+        };
+        let report = analyze_elf_with_config(&eb.build(), &cfg).unwrap();
+
+        let by_entry: BTreeMap<_, _> = report
+            .entries
+            .iter()
+            .map(|e| (e.entry.as_str(), e))
+            .collect();
+
+        // CALL32: 1 upper, 0 lower
+        assert_eq!(by_entry["f_call32"].worst_upper_csa_frames, 1);
+        assert_eq!(by_entry["f_call32"].worst_lower_csa_frames, 0);
+        assert_eq!(by_entry["f_call32"].worst_csa_frames, 1);
+
+        // CALLA32: 1 upper, 0 lower
+        assert_eq!(by_entry["f_calla32"].worst_upper_csa_frames, 1);
+        assert_eq!(by_entry["f_calla32"].worst_lower_csa_frames, 0);
+        assert_eq!(by_entry["f_calla32"].worst_csa_frames, 1);
+
+        // FCALL32: 0 upper, 1 lower
+        assert_eq!(by_entry["f_fcall32"].worst_upper_csa_frames, 0);
+        assert_eq!(by_entry["f_fcall32"].worst_lower_csa_frames, 1);
+        assert_eq!(by_entry["f_fcall32"].worst_csa_frames, 1);
+
+        // SVLCX: 0 upper, 1 lower
+        assert_eq!(by_entry["f_svlcx"].worst_upper_csa_frames, 0);
+        assert_eq!(by_entry["f_svlcx"].worst_lower_csa_frames, 1);
+        assert_eq!(by_entry["f_svlcx"].worst_csa_frames, 1);
+
+        // J32 tail jump: 0 upper, 0 lower (still sums stack bytes!)
+        assert_eq!(by_entry["f_j32_tail"].worst_upper_csa_frames, 0);
+        assert_eq!(by_entry["f_j32_tail"].worst_lower_csa_frames, 0);
+        assert_eq!(by_entry["f_j32_tail"].worst_csa_frames, 0);
+        assert_eq!(by_entry["f_j32_tail"].worst_stack_bytes, 32);
+
+        // J16 tail jump: 0 upper, 0 lower
+        assert_eq!(by_entry["f_j16_tail"].worst_upper_csa_frames, 0);
+        assert_eq!(by_entry["f_j16_tail"].worst_lower_csa_frames, 0);
+        assert_eq!(by_entry["f_j16_tail"].worst_csa_frames, 0);
+        assert_eq!(by_entry["f_j16_tail"].worst_stack_bytes, 32);
+    }
+
+    #[test]
+    fn test_tricore_and_rh850_dynamic_stack_detection_and_override() {
+        // TriCore dynamic encodings
+        let tc_mov_a10_d4: u16 = 0x0060 | (10 << 8) | (4 << 12);
+        let tc_mov_aa_fp: u16 = 0x0040 | (14 << 8) | (10 << 12);
+        let tc_sub_a32_sp: u32 = 0x01 | (10 << 8) | (4 << 12) | (0x02 << 20) | (10 << 28);
+        assert!(detect_tricore_dynamic_stack(&tc_mov_a10_d4.to_le_bytes()));
+        assert!(detect_tricore_dynamic_stack(&tc_mov_aa_fp.to_le_bytes()));
+        assert!(detect_tricore_dynamic_stack(&tc_sub_a32_sp.to_le_bytes()));
+        assert!(!detect_tricore_dynamic_stack(&[0x20, 32, 0x00, 0x90]));
+
+        // RH850 dynamic encodings
+        let rh_sub_r6_r3: u16 = (3 << 11) | (0b001101 << 5) | 6;
+        let rh_mov_r3_r29: u16 = (29 << 11) | (0b000000 << 5) | 3;
+        let rh_mov_r6_r3: u16 = (3 << 11) | (0b000000 << 5) | 6;
+        assert!(detect_rh850_dynamic_stack(&rh_sub_r6_r3.to_le_bytes()));
+        assert!(detect_rh850_dynamic_stack(&rh_mov_r3_r29.to_le_bytes()));
+        assert!(detect_rh850_dynamic_stack(&rh_mov_r6_r3.to_le_bytes()));
+        let rh_static_addi: [u8; 4] = [
+            ((3u16 << 11) | (0b110000 << 5) | 3).to_le_bytes()[0],
+            ((3u16 << 11) | (0b110000 << 5) | 3).to_le_bytes()[1],
+            ((-32i16) as u16).to_le_bytes()[0],
+            ((-32i16) as u16).to_le_bytes()[1],
+        ];
+        assert!(!detect_rh850_dynamic_stack(&rh_static_addi));
+
+        // End-to-end TriCore ELF: dynamic function with .stack_sizes still classified Dynamic
+        let mut eb = ElfBuilder::new(EM_TRICORE);
+        let mut vla_code = Vec::new();
+        vla_code.extend_from_slice(&tc_mov_aa_fp.to_le_bytes());
+        vla_code.extend_from_slice(&[0x20, 16]);
+        vla_code.extend_from_slice(&tc_mov_a10_d4.to_le_bytes());
+        vla_code.extend_from_slice(&[0x00, 0x90]);
+        let vla_addr = eb.add_func("vla_fn", &vla_code);
+        eb.add_stack_size(vla_addr, 16);
+        let elf = eb.build();
+
+        let cfg = AnalyzerConfig {
+            entries: vec!["vla_fn".into()],
+            strict: true,
+            ..AnalyzerConfig::default()
+        };
+        let report = analyze_elf_with_config(&elf, &cfg).unwrap();
+        assert_eq!(report.functions["vla_fn"].stack_size_source, StackSizeSource::Dynamic);
+        assert_eq!(report.dynamic_stack_functions, vec!["vla_fn"]);
+        assert!(report.entries[0].has_dynamic_stack);
+        assert!(!report.strict_passed());
+
+        // Override clears dynamic finding
+        let mut cfg_override = cfg;
+        cfg_override.stack_overrides.insert("vla_fn".into(), 256);
+        let report_ok = analyze_elf_with_config(&elf, &cfg_override).unwrap();
+        assert_eq!(report_ok.functions["vla_fn"].stack_size_source, StackSizeSource::Override);
+        assert_eq!(report_ok.entries[0].worst_stack_bytes, 256);
+        assert!(report_ok.dynamic_stack_functions.is_empty());
+        assert!(report_ok.strict_passed());
+    }
+
+    #[test]
+    fn test_strict_unknown_reachable_vs_unreachable_and_override() {
+        let mut eb = ElfBuilder::new(EM_TRICORE);
+        let unk_addr = eb.add_func("vendor_asm", &[0x00, 0x90]); // Unknown
+        let mut main_code = vec![0x20, 16];
+        main_code.extend_from_slice(&encode_tc_rel24(0x6D, 0x1004, unk_addr));
+        main_code.extend_from_slice(&[0x00, 0x90]);
+        eb.add_func("rust_main", &main_code);
+        eb.add_func("dead_asm", &[0x00, 0x90]); // Unreachable Unknown
+        let elf = eb.build();
+
+        let cfg = AnalyzerConfig {
+            entries: vec!["rust_main".into()],
+            strict: true,
+            ..AnalyzerConfig::default()
+        };
+        let report = analyze_elf_with_config(&elf, &cfg).unwrap();
+        assert_eq!(report.unknown_frame_functions, vec!["vendor_asm"]);
+        assert!(report.entries[0].has_unknown_frame);
+        assert!(!report.strict_passed());
+
+        let mut cfg_ok = cfg;
+        cfg_ok.stack_overrides.insert("vendor_asm".into(), 48);
+        let report_ok = analyze_elf_with_config(&elf, &cfg_ok).unwrap();
+        assert!(report_ok.unknown_frame_functions.is_empty());
+        assert_eq!(report_ok.entries[0].worst_stack_bytes, 64);
+        assert!(report_ok.strict_passed());
+    }
+
+    #[test]
+    fn test_elf_budgets_from_sections_symbols_and_cli_overrides() {
+        // 1. TriCore ELF with .stack (16384 B) and .csa (8192 B = 128 frames)
+        let mut eb = ElfBuilder::new(EM_TRICORE);
+        eb.add_func("rust_main", &[0x20, 64, 0x00, 0x90]);
+        eb.stack_sec_size = Some(16384);
+        eb.csa_sec_size = Some(8192);
+        let elf = eb.build();
+
+        let report = analyze_elf_with_config(&elf, &AnalyzerConfig::default()).unwrap();
+        assert_eq!(report.elf_stack_budget_bytes, Some(16384));
+        assert_eq!(report.elf_csa_budget_frames, Some(128));
+        assert_eq!(report.effective_max_stack_bytes, Some(16384));
+        assert_eq!(report.effective_max_csa_frames, Some(128));
+        assert!(report.budget_passed());
+
+        // CLI override takes precedence
+        let cfg_override = AnalyzerConfig {
+            max_stack: Some(32),
+            max_csa: Some(4),
+            ..AnalyzerConfig::default()
+        };
+        let report_ov = analyze_elf_with_config(&elf, &cfg_override).unwrap();
+        assert_eq!(report_ov.effective_max_stack_bytes, Some(32));
+        assert_eq!(report_ov.effective_max_csa_frames, Some(4));
+        assert!(!report_ov.budget_passed());
+
+        // 2. Fallback to __STACK_BEGIN/__STACK_END and __CSA_BEGIN/__CSA_END symbols
+        let mut eb_sym = ElfBuilder::new(EM_TRICORE);
+        eb_sym.add_func("rust_main", &[0x20, 64, 0x00, 0x90]);
+        eb_sym.add_abs_sym("__STACK_END", 0x7000_2000);
+        eb_sym.add_abs_sym("__STACK_BEGIN", 0x7000_6000); // 16K descending stack
+        eb_sym.add_abs_sym("__CSA_BEGIN", 0x7000_0000);
+        eb_sym.add_abs_sym("__CSA_END", 0x7000_1000); // 4K = 64 CSA frames
+        let report_sym = analyze_elf_with_config(&eb_sym.build(), &AnalyzerConfig::default()).unwrap();
+        assert_eq!(report_sym.elf_stack_budget_bytes, Some(16384));
+        assert_eq!(report_sym.elf_csa_budget_frames, Some(64));
+
+        // 3. RH850 ELF with .stack only (no CSA)
+        let mut eb_rh = ElfBuilder::new(EM_V800);
+        let add16: u16 = (3 << 11) | (0b010010 << 5) | ((-12i32 & 0x1F) as u16);
+        let mut rh_code = Vec::new();
+        rh_code.extend_from_slice(&add16.to_le_bytes());
+        rh_code.extend_from_slice(&0x007Fu16.to_le_bytes());
+        eb_rh.add_func("rust_main", &rh_code);
+        eb_rh.stack_sec_size = Some(16384);
+        let report_rh = analyze_elf_with_config(&eb_rh.build(), &AnalyzerConfig::default()).unwrap();
+        assert_eq!(report_rh.elf_stack_budget_bytes, Some(16384));
+        assert_eq!(report_rh.elf_csa_budget_frames, None);
+    }
+
+    #[test]
+    fn test_call_site_indirect_bindings_precision() {
+        // dispatch:
+        //   0x00: sub.a a10, 16 (2 B)
+        //   0x02: calli a3      (4 B, Call -> 1 upper CSA)
+        //   0x06: ji a4         (2 B, TailJump -> 0 CSA)
+        let mut eb = ElfBuilder::new(EM_TRICORE);
+        eb.add_func(
+            "dispatch",
+            &[0x20, 16, 0x2D, 0x03, 0x00, 0x00, 0xDC, 0x04],
+        );
+        eb.add_func("cb_call", &[0x20, 32, 0x00, 0x90]);
+        eb.add_func("cb_tail", &[0x20, 80, 0x00, 0x90]);
+        let elf = eb.build();
+
+        // Partial site binding leaves offset 0x6 unresolved
+        let mut cfg_partial = AnalyzerConfig {
+            entries: vec!["dispatch".into()],
+            strict: true,
+            ..AnalyzerConfig::default()
+        };
+        cfg_partial
+            .indirect_calls
+            .insert("dispatch@0x2".into(), BTreeSet::from(["cb_call".into()]));
+        let rep_partial = analyze_elf_with_config(&elf, &cfg_partial).unwrap();
+        assert_eq!(rep_partial.unresolved_indirect_callers, vec!["dispatch"]);
+        assert!(!rep_partial.strict_passed());
+
+        // Full site binding resolves both sites with distinct CSA costs
+        let mut cfg_full = cfg_partial;
+        cfg_full
+            .indirect_calls
+            .insert("dispatch@6".into(), BTreeSet::from(["cb_tail".into()]));
+        let rep_full = analyze_elf_with_config(&elf, &cfg_full).unwrap();
+        assert!(rep_full.unresolved_indirect_callers.is_empty());
+        assert!(rep_full.strict_passed());
+        // Worst stack path goes through cb_tail (16 + 80 = 96 B), worst CSA is 1 upper via calli at 0x2
+        assert_eq!(rep_full.entries[0].worst_stack_bytes, 96);
+        assert_eq!(rep_full.entries[0].worst_upper_csa_frames, 1);
+        assert_eq!(rep_full.entries[0].worst_lower_csa_frames, 0);
+    }
+
+    #[test]
+    fn test_csv_and_sarif_deterministic_audit_outputs() {
+        let mut eb = ElfBuilder::new(EM_TRICORE);
+        eb.add_func("rust_main", &[0x20, 64, 0x00, 0x90]);
+        eb.add_func("isr_hi", &[0x20, 48, 0x00, 0x90]);
+        eb.stack_sec_size = Some(96); // system total = 64 + 48 = 112 > 96
+        eb.csa_sec_size = Some(128); // 2 frames
+        let elf = eb.build();
+
+        let cfg = AnalyzerConfig {
+            entries: vec!["rust_main".into()],
+            isrs: vec![IsrSpec {
+                symbol: "isr_hi".into(),
+                priority: 5,
+            }],
+            strict: true,
+            ..AnalyzerConfig::default()
+        };
+        let report = analyze_elf_with_config(&elf, &cfg).unwrap();
+
+        let csv1 = render_csv(&report);
+        let csv2 = render_csv(&report);
+        assert_eq!(csv1, csv2);
+        assert!(csv1.contains("entry,rust_main,"));
+        assert!(csv1.contains("isr_level,isr_hi,5,"));
+        assert!(csv1.contains("system,system_total,,,112,1,,,96,2,,false,false,false,false,fail,"));
+
+        let sarif1 = render_sarif(&report, Some("build/app.elf"));
+        let sarif2 = render_sarif(&report, Some("build/app.elf"));
+        assert_eq!(sarif1, sarif2);
+        // Validate SARIF is syntactically valid JSON using our zero-dep parser
+        let mut parser = JsonParser {
+            bytes: sarif1.as_bytes(),
+            pos: 0,
+            depth: 0,
+        };
+        let val = parser.parse_val().expect("SARIF must be valid JSON");
+        assert!(matches!(val, JsonVal::Obj(_)));
+        assert!(sarif1.contains("\"version\": \"2.1.0\""));
+        assert!(sarif1.contains("RUSTAUTO-STACK-005"));
+        assert!(sarif1.contains("RUSTAUTO-STACK-007"));
+        assert!(sarif1.contains("isr_hi"));
+    }
+
     #[test]
     fn test_dot_escape_and_render_dot_special_symbols() {
         assert_eq!(dot_escape("normal_sym"), "normal_sym");
@@ -2271,8 +4003,12 @@ mod tests {
                 has_stack_size: true,
                 stack_size_source: StackSizeSource::Section,
                 has_svlcx: true,
-                direct_calls: BTreeSet::from([ctrl.to_string()]),
+                direct_calls: BTreeSet::from([CallEdge {
+                    target: ctrl.to_string(),
+                    kind: CallEdgeKind::Call,
+                }]),
                 indirect_calls: 1,
+                indirect_call_sites: Vec::new(),
                 bound_indirect_callees: BTreeSet::from([indirect_callee.to_string()]),
             },
         );
@@ -2288,6 +4024,7 @@ mod tests {
                 has_svlcx: false,
                 direct_calls: BTreeSet::new(),
                 indirect_calls: 0,
+                indirect_call_sites: Vec::new(),
                 bound_indirect_callees: BTreeSet::new(),
             },
         );
@@ -2298,11 +4035,17 @@ mod tests {
             functions,
             recursive_sccs: Vec::new(),
             unresolved_indirect_callers: Vec::new(),
+            unknown_frame_functions: Vec::new(),
+            dynamic_stack_functions: Vec::new(),
             entries: Vec::new(),
             isrs: Vec::new(),
             isr_preemption_levels: Vec::new(),
             system_worst_stack_bytes: 0,
             system_worst_csa_frames: 0,
+            elf_stack_budget_bytes: None,
+            elf_csa_budget_frames: None,
+            effective_max_stack_bytes: None,
+            effective_max_csa_frames: None,
         };
 
         let dot = render_dot(&report);
@@ -2535,6 +4278,7 @@ mod tests {
                 has_svlcx: false,
                 direct_calls: BTreeSet::new(),
                 indirect_calls: 0,
+                indirect_call_sites: Vec::new(),
                 bound_indirect_callees: BTreeSet::new(),
             },
         );
@@ -2545,22 +4289,32 @@ mod tests {
             functions,
             recursive_sccs: vec![vec![sym.to_string()]],
             unresolved_indirect_callers: vec![sym.to_string()],
+            unknown_frame_functions: Vec::new(),
+            dynamic_stack_functions: Vec::new(),
             entries: vec![EntryReport {
                 entry: sym.to_string(),
                 worst_stack_bytes: 24,
                 worst_csa_frames: 0,
+                worst_upper_csa_frames: 0,
+                worst_lower_csa_frames: 0,
                 critical_chain: vec![sym.to_string()],
                 has_cycle: false,
                 unresolved_indirect: false,
+                has_unknown_frame: false,
+                has_dynamic_stack: false,
             }],
             isrs: vec![IsrReport {
                 symbol: sym.to_string(),
                 priority: 1,
                 worst_stack_bytes: 24,
                 worst_csa_frames: 1,
+                worst_upper_csa_frames: 1,
+                worst_lower_csa_frames: 0,
                 critical_chain: vec![sym.to_string()],
                 has_cycle: false,
                 unresolved_indirect: false,
+                has_unknown_frame: false,
+                has_dynamic_stack: false,
             }],
             isr_preemption_levels: vec![IsrLevelReport {
                 priority: 1,
@@ -2570,6 +4324,10 @@ mod tests {
             }],
             system_worst_stack_bytes: 48,
             system_worst_csa_frames: 1,
+            elf_stack_budget_bytes: None,
+            elf_csa_budget_frames: None,
+            effective_max_stack_bytes: None,
+            effective_max_csa_frames: None,
         };
 
         let json = render_json(&report);

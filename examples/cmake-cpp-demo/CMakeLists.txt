@@ -13,3 +13,11 @@ target_compile_options(dsp_c PRIVATE -Wall -Werror -g)
 add_executable(cmake_cpp_demo.elf src/main.cpp)
 target_link_libraries(cmake_cpp_demo.elf PRIVATE dsp_c m)
 target_compile_options(cmake_cpp_demo.elf PRIVATE -fno-exceptions -fno-rtti -Wall -Werror -g)
+
+option(RUSTAUTO_ENABLE_STACK_CHECK "Run rustauto-stack-analyzer --strict after linking" OFF)
+if(RUSTAUTO_ENABLE_STACK_CHECK AND COMMAND rustauto_add_stack_check)
+  rustauto_add_stack_check(cmake_cpp_demo.elf
+    CSV "${CMAKE_CURRENT_BINARY_DIR}/cmake_cpp_demo.stack.csv"
+    SARIF "${CMAKE_CURRENT_BINARY_DIR}/cmake_cpp_demo.stack.sarif"
+  )
+endif()
