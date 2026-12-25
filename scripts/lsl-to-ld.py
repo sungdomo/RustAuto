@@ -22,6 +22,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -120,20 +121,61 @@ def _parse_mem_ref(raw: str | None) -> tuple[str | None, int | None]:
     return s, None
 
 
-def expand_includes(text: str, base_dir: Path | None, seen: set[Path] | None = None) -> str:
+def expand_includes(
+    text: str,
+    base_dir: Path | None,
+    seen: set[Path] | None = None,
+    root_dir: Path | None = None,
+    include_dirs: Sequence[Path] | None = None,
+) -> str:
     if seen is None:
         seen = set()
+
+    effective_root: Path | None = None
+    resolved_include_dirs: tuple[Path, ...] = ()
+    allowed_roots: tuple[Path, ...] = ()
+    if base_dir is not None:
+        effective_root = root_dir.resolve() if root_dir is not None else base_dir.resolve()
+        resolved_include_dirs = tuple(Path(d).resolve() for d in (include_dirs or ()))
+        allowed_roots = (effective_root, *resolved_include_dirs)
+
+    def _is_within_allowed(path: Path) -> bool:
+        return any(path.is_relative_to(allowed) for allowed in allowed_roots)
 
     def _repl(match: re.Match[str]) -> str:
         rel = match.group(1)
         if base_dir is None:
             return match.group(0)
-        target = (base_dir / rel).resolve()
+        rel_path = Path(rel)
+        if rel_path.is_absolute():
+            raise ValueError(f"Absolute LSL include path is not allowed: {rel!r}")
+        target = (base_dir / rel_path).resolve()
+        if not _is_within_allowed(target):
+            raise ValueError(
+                f"LSL include path {rel!r} resolves outside allowed root directories: {target}"
+            )
+        if not target.is_file() and resolved_include_dirs:
+            for inc_root in resolved_include_dirs:
+                candidate = (inc_root / rel_path).resolve()
+                if _is_within_allowed(candidate):
+                    if candidate.is_file():
+                        target = candidate
+                        break
+                elif ".." not in rel_path.parts:
+                    raise ValueError(
+                        f"LSL include path {rel!r} resolves outside allowed root directories: {candidate}"
+                    )
         if target in seen or not target.is_file():
             return ""
         seen.add(target)
         inc_text = target.read_text(encoding="utf-8")
-        return expand_includes(inc_text, target.parent, seen)
+        return expand_includes(
+            inc_text,
+            target.parent,
+            seen,
+            root_dir=effective_root,
+            include_dirs=resolved_include_dirs,
+        )
 
     return re.sub(r'\binclude\s+"([^"]+)"\s*;', _repl, strip_comments(text))
 
@@ -150,8 +192,12 @@ def _unwrap_derivatives(src: str) -> str:
     return out
 
 
-def parse_lsl(text: str, base_dir: Path | None = None) -> LslModel:
-    src = _unwrap_derivatives(expand_includes(text, base_dir))
+def parse_lsl(
+    text: str,
+    base_dir: Path | None = None,
+    include_dirs: Sequence[Path] | None = None,
+) -> LslModel:
+    src = _unwrap_derivatives(expand_includes(text, base_dir, include_dirs=include_dirs))
     model = LslModel()
 
     em = re.search(r'\bentry\s+"?([A-Za-z_][A-Za-z0-9_]*)"?\s*;', src)
@@ -515,15 +561,32 @@ def run_self_test() -> int:
     lld = root / "build" / "llvm-rustc" / "bin" / "lld"
 
     with tempfile.TemporaryDirectory() as inc_td:
-        inc_dir = Path(inc_td)
+        outer_dir = Path(inc_td)
+        inc_dir = outer_dir / "project"
+        sub_dir = inc_dir / "nested"
+        shared_dir = outer_dir / "shared"
+        sub_dir.mkdir(parents=True)
+        shared_dir.mkdir(parents=True)
+
         (inc_dir / "tc1_extra.lsl").write_text(
             "memory DSPR1 { mau = 8; size = 64K; type = ram; "
             "map ( dest=bus:tc1:fpi_bus, dest_offset=0x60000000, size=64K ); }\n"
             "csa csa1 (size = 4K, align = 64, mem = mem:DSPR1);\n"
             "stack ustack1 (size = 8K, align = 8, mem = mem:DSPR1);\n"
+            'include "nested/istack.lsl";\n',
+            encoding="utf-8",
+        )
+        (sub_dir / "istack.lsl").write_text(
             "stack istack0 (size = 2K, align = 8, mem = mem:DSPR0);\n",
             encoding="utf-8",
         )
+        outside_file = outer_dir / "outside.lsl"
+        outside_file.write_text('entry "CANARY_OUTSIDE_READ";\n', encoding="utf-8")
+        shared_file = shared_dir / "common.lsl"
+        shared_file.write_text('entry "SHARED_ENTRY";\n', encoding="utf-8")
+        symlink_escape = inc_dir / "escape_link.lsl"
+        symlink_escape.symlink_to(outside_file)
+
         wrapped_lsl = (
             'include "tc1_extra.lsl";\n'
             "derivative tc4dx {\n"
@@ -531,6 +594,53 @@ def run_self_test() -> int:
             + "}\n"
         )
         model = parse_lsl(wrapped_lsl, base_dir=inc_dir)
+
+        # Verify path traversal, absolute paths, and escaping symlinks are rejected.
+        for bad_inc in (
+            'include "../outside.lsl";\n',
+            f'include "{outside_file}";\n',
+            'include "escape_link.lsl";\n',
+        ):
+            try:
+                parse_lsl(bad_inc, base_dir=inc_dir)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"Expected ValueError for disallowed include: {bad_inc!r}")
+
+        # Verify nested include cannot escape the original root_dir via ../../.
+        (sub_dir / "escape_nested.lsl").write_text('include "../../outside.lsl";\n', encoding="utf-8")
+        try:
+            parse_lsl('include "nested/escape_nested.lsl";\n', base_dir=inc_dir)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Expected ValueError for nested traversal outside root_dir")
+
+        # Verify explicit include_dirs opt-in allows shared directory includes while still
+        # rejecting paths outside all allowed roots.
+        shared_rel_model = parse_lsl(
+            'include "../shared/common.lsl";\n',
+            base_dir=inc_dir,
+            include_dirs=[shared_dir],
+        )
+        assert shared_rel_model.entry == "SHARED_ENTRY", shared_rel_model.entry
+        shared_direct_model = parse_lsl(
+            'include "common.lsl";\n',
+            base_dir=inc_dir,
+            include_dirs=[shared_dir],
+        )
+        assert shared_direct_model.entry == "SHARED_ENTRY", shared_direct_model.entry
+        try:
+            parse_lsl(
+                'include "../outside.lsl";\n',
+                base_dir=inc_dir,
+                include_dirs=[shared_dir],
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Expected ValueError for include outside root_dir and include_dirs")
     assert len(model.memories) == 3, model.memories
     assert model.memories[1].origin == 0x80000000
     assert model.memories[2].origin == 0x70000000
@@ -586,6 +696,13 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Translate TASKING .lsl to LLD GNU .ld")
     ap.add_argument("input", nargs="?", help="Input TASKING .lsl file")
     ap.add_argument("-o", "--output", help="Output GNU .ld file (default: stdout)")
+    ap.add_argument(
+        "-I",
+        "--include-dir",
+        action="append",
+        default=[],
+        help="Additional allowed root directory for LSL include resolution (repeatable)",
+    )
     ap.add_argument("--self-test", action="store_true", help="Run built-in self-test")
     args = ap.parse_args()
 
@@ -595,8 +712,14 @@ def main() -> int:
         ap.error("input .lsl path is required unless --self-test is given")
 
     in_path = Path(args.input).resolve()
+    include_dirs = [Path(d).resolve() for d in args.include_dir]
     src = in_path.read_text(encoding="utf-8")
-    out = emit_gnu_ld(parse_lsl(src, base_dir=in_path.parent), os.path.basename(args.input))
+    try:
+        model = parse_lsl(src, base_dir=in_path.parent, include_dirs=include_dirs)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    out = emit_gnu_ld(model, os.path.basename(args.input))
     if args.output:
         Path(args.output).write_text(out, encoding="utf-8")
     else:
