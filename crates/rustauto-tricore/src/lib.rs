@@ -1,4 +1,6 @@
 #![no_std]
+#![deny(missing_docs)]
+#![deny(clippy::missing_safety_doc)]
 
 //! Low-level `#![no_std]` HAL for Infineon TriCore TC1.6.2 / TC1.8 (AURIX TC3xx / TC4xx).
 //!
@@ -8,55 +10,99 @@
 /// Named Core Special Function Register (CSFR) offsets for `mfcr` / `mtcr` / `mfdcr` / `mtdcr`.
 pub mod csfr {
     // Core control & context
+    /// Previous Context Information register (`0xFE00`).
     pub const PCXI: u16 = 0xFE00;
+    /// Program Status Word (`0xFE04`).
     pub const PSW: u16 = 0xFE04;
+    /// Program Counter (`0xFE08`).
     pub const PC: u16 = 0xFE08;
+    /// Core Configuration Register (`0xFE14`).
     pub const CORECON: u16 = 0xFE14;
+    /// CPU Identification Register (`0xFE18`).
     pub const CPU_ID: u16 = 0xFE18;
+    /// Core Identification Register (`0xFE1C`).
     pub const CORE_ID: u16 = 0xFE1C;
+    /// Base Interrupt Vector Table Pointer (`0xFE20`).
     pub const BIV: u16 = 0xFE20;
+    /// Base Trap Vector Table Pointer (`0xFE24`).
     pub const BTV: u16 = 0xFE24;
+    /// Interrupt Stack Pointer (`0xFE28`).
     pub const ISP: u16 = 0xFE28;
+    /// Interrupt Control Register (`0xFE2C`).
     pub const ICR: u16 = 0xFE2C;
+    /// Previous Protection Register Set (`0xFE34`).
     pub const PPRS: u16 = 0xFE34;
+    /// Free CSA List Head Pointer (`0xFE38`).
     pub const FCX: u16 = 0xFE38;
+    /// Free CSA List Limit Pointer (`0xFE3C`).
     pub const LCX: u16 = 0xFE3C;
+    /// Boot Control Register (`0xFE60`).
     pub const BOOTCON: u16 = 0xFE60;
+    /// Cache Control Register (`0xFE68`).
     pub const CCON: u16 = 0xFE68;
+    /// Temporal Protection / Timer Control Register (`0xFE6C`).
     pub const TCCON: u16 = 0xFE6C;
 
     // Performance counters
+    /// Counter Control Register (`0xFC00`).
     pub const CCTRL: u16 = 0xFC00;
+    /// CPU Clock Cycle Counter (`0xFC04`).
     pub const CCNT: u16 = 0xFC04;
+    /// Instruction Counter (`0xFC08`).
     pub const ICNT: u16 = 0xFC08;
 
     // Floating-point trap registers
+    /// FPU Trap Control Register (`0xA000`).
     pub const FPU_TRAP_CON: u16 = 0xA000;
+    /// FPU Trap Program Counter (`0xA004`).
     pub const FPU_TRAP_PC: u16 = 0xA004;
+    /// FPU Trap Opcode Register (`0xA008`).
     pub const FPU_TRAP_OPC: u16 = 0xA008;
+    /// FPU Synchronous Trap Control Register (`0xA030`).
     pub const FPU_SYNC_TRAP_CON: u16 = 0xA030;
+    /// FPU Synchronous Trap Opcode Register (`0xA034`).
     pub const FPU_SYNC_TRAP_OPC: u16 = 0xA034;
 
     // Real-time virtualization registers (TC1.8 hypervisor only)
+    /// Virtualization Control Register 0 (`0xB000`, TC1.8 `+hv`).
     pub const VCON0: u16 = 0xB000;
+    /// Virtualization Control Register 1 (`0xB004`, TC1.8 `+hv`).
     pub const VCON1: u16 = 0xB004;
+    /// Virtualization Control Register 2 (`0xB008`, TC1.8 `+hv`).
     pub const VCON2: u16 = 0xB008;
+    /// Base Hypervisor Vector Table Pointer (`0xB010`, TC1.8 `+hv`).
     pub const BHV: u16 = 0xB010;
+    /// VM0 Interrupt Control Register (`0xB100`, TC1.8 `+hv`).
     pub const VM0_ICR: u16 = 0xB100;
+    /// VM1 Interrupt Control Register (`0xB104`, TC1.8 `+hv`).
     pub const VM1_ICR: u16 = 0xB104;
+    /// VM2 Interrupt Control Register (`0xB108`, TC1.8 `+hv`).
     pub const VM2_ICR: u16 = 0xB108;
+    /// VM3 Interrupt Control Register (`0xB10C`, TC1.8 `+hv`).
     pub const VM3_ICR: u16 = 0xB10C;
+    /// VM4 Interrupt Control Register (`0xB110`, TC1.8 `+hv`).
     pub const VM4_ICR: u16 = 0xB110;
+    /// VM5 Interrupt Control Register (`0xB114`, TC1.8 `+hv`).
     pub const VM5_ICR: u16 = 0xB114;
+    /// VM6 Interrupt Control Register (`0xB118`, TC1.8 `+hv`).
     pub const VM6_ICR: u16 = 0xB118;
+    /// VM7 Interrupt Control Register (`0xB11C`, TC1.8 `+hv`).
     pub const VM7_ICR: u16 = 0xB11C;
+    /// VM0 Priority Escalation Threshold (`0xB200`, TC1.8 `+hv`).
     pub const VM0_PETHRESH: u16 = 0xB200;
+    /// VM1 Priority Escalation Threshold (`0xB204`, TC1.8 `+hv`).
     pub const VM1_PETHRESH: u16 = 0xB204;
+    /// VM2 Priority Escalation Threshold (`0xB208`, TC1.8 `+hv`).
     pub const VM2_PETHRESH: u16 = 0xB208;
+    /// VM3 Priority Escalation Threshold (`0xB20C`, TC1.8 `+hv`).
     pub const VM3_PETHRESH: u16 = 0xB20C;
+    /// VM4 Priority Escalation Threshold (`0xB210`, TC1.8 `+hv`).
     pub const VM4_PETHRESH: u16 = 0xB210;
+    /// VM5 Priority Escalation Threshold (`0xB214`, TC1.8 `+hv`).
     pub const VM5_PETHRESH: u16 = 0xB214;
+    /// VM6 Priority Escalation Threshold (`0xB218`, TC1.8 `+hv`).
     pub const VM6_PETHRESH: u16 = 0xB218;
+    /// VM7 Priority Escalation Threshold (`0xB21C`, TC1.8 `+hv`).
     pub const VM7_PETHRESH: u16 = 0xB21C;
 }
 
@@ -135,33 +181,52 @@ pub unsafe fn mtdcr<const ADDR: u16>(val: u64) {
     }
 }
 
+/// Synchronize data memory accesses (`dsync`).
 #[inline(always)]
 pub fn dsync() {
     unsafe { core::arch::asm!("dsync", options(nomem, nostack, preserves_flags)) }
 }
 
+/// Synchronize the instruction pipeline (`isync`).
 #[inline(always)]
 pub fn isync() {
     unsafe { core::arch::asm!("isync", options(nomem, nostack, preserves_flags)) }
 }
 
+/// Synchronize local memory accesses (`lsync`, TC1.8).
 #[cfg(target_feature = "tc18")]
 #[inline(always)]
 pub fn lsync() {
     unsafe { core::arch::asm!("lsync", options(nomem, nostack, preserves_flags)) }
 }
 
+/// Enable interrupts (`enable`, sets `ICR.IE = 1`).
+///
+/// # Safety
+/// Requires supervisor or user-1 privilege (depending on `PSW.IO`). Enabling
+/// interrupts may immediately vector to pending ISRs, so `BIV` and interrupt
+/// handlers must be properly configured.
 #[inline(always)]
 pub unsafe fn enable() {
     unsafe { core::arch::asm!("enable", options(nomem, nostack, preserves_flags)) }
 }
 
+/// Disable interrupts (`disable`, clears `ICR.IE = 0`).
+///
+/// # Safety
+/// Requires supervisor or user-1 privilege (depending on `PSW.IO`). Masking
+/// interrupts for extended periods can delay fault or watchdog servicing.
 #[inline(always)]
 pub unsafe fn disable() {
     unsafe { core::arch::asm!("disable", options(nomem, nostack, preserves_flags)) }
 }
 
-/// Save previous interrupt enable state (`ICR.IE`) and disable interrupts.
+/// Save previous interrupt enable state (`ICR.IE`) and disable interrupts (`disable d[c]`).
+///
+/// # Safety
+/// Requires supervisor or user-1 privilege (depending on `PSW.IO`). The
+/// returned state must be passed back to [`restore`] to avoid permanently
+/// masking interrupts.
 #[inline(always)]
 pub unsafe fn disable_and_save() -> u32 {
     let prev: u32;
@@ -175,7 +240,12 @@ pub unsafe fn disable_and_save() -> u32 {
     prev
 }
 
-/// Restore previous interrupt enable state returned by [`disable_and_save`].
+/// Restore previous interrupt enable state returned by [`disable_and_save`] (`restore d[a]`).
+///
+/// # Safety
+/// Requires supervisor or user-1 privilege (depending on `PSW.IO`). `prev` must
+/// be a value previously returned by [`disable_and_save`]; re-enabling
+/// interrupts may immediately vector to pending ISRs.
 #[inline(always)]
 pub unsafe fn restore(prev: u32) {
     unsafe {
@@ -187,16 +257,27 @@ pub unsafe fn restore(prev: u32) {
     }
 }
 
+/// Halt execution until an enabled interrupt or trap occurs (`wait`).
+///
+/// # Safety
+/// Requires supervisor privilege; calling `wait` with interrupts masked will
+/// stall the core indefinitely.
 #[inline(always)]
 pub unsafe fn wait() {
     unsafe { core::arch::asm!("wait", options(nomem, nostack, preserves_flags)) }
 }
 
+/// Trigger a hardware debug breakpoint event (`debug`).
 #[inline(always)]
 pub fn debug() {
     unsafe { core::arch::asm!("debug", options(nomem, nostack, preserves_flags)) }
 }
 
+/// Raise a TriCore Class-6 System Call trap with Trap Identification Number `TIN` (`0..=511`).
+///
+/// # Safety
+/// `BTV` must point to a valid trap vector table with a Class-6 `syscall`
+/// handler that obeys the caller's register and CSA contract.
 #[inline(always)]
 pub unsafe fn syscall<const TIN: u16>() {
     const {
@@ -211,6 +292,11 @@ pub unsafe fn syscall<const TIN: u16>() {
     }
 }
 
+/// Raise a TC1.8 Hypervisor Call trap with Trap Identification Number `TIN` (`0..=511`).
+///
+/// # Safety
+/// Requires TC1.8 virtualization (`+hv`) and a configured hypervisor vector
+/// table (`BHV`) with a handler for `TIN`.
 #[cfg(target_feature = "hv")]
 #[inline(always)]
 pub unsafe fn hvcall<const TIN: u16>() {
@@ -226,6 +312,12 @@ pub unsafe fn hvcall<const TIN: u16>() {
     }
 }
 
+/// Invalidate data cache line by address (`cachea.i [addr]0`).
+///
+/// # Safety
+/// `addr` must be a valid address for cache maintenance. Dirty data in the
+/// targeted cache line is discarded without write-back, which can cause data
+/// loss if the line holds unsynchronized live data.
 #[inline(always)]
 pub unsafe fn cachea_i(addr: *const u8) {
     unsafe {
@@ -237,6 +329,10 @@ pub unsafe fn cachea_i(addr: *const u8) {
     }
 }
 
+/// Write back data cache line by address (`cachea.w [addr]0`).
+///
+/// # Safety
+/// `addr` must be a valid address for cache maintenance on the target core.
 #[inline(always)]
 pub unsafe fn cachea_w(addr: *const u8) {
     unsafe {
@@ -248,6 +344,10 @@ pub unsafe fn cachea_w(addr: *const u8) {
     }
 }
 
+/// Write back and invalidate data cache line by address (`cachea.wi [addr]0`).
+///
+/// # Safety
+/// `addr` must be a valid address for cache maintenance on the target core.
 #[inline(always)]
 pub unsafe fn cachea_wi(addr: *const u8) {
     unsafe {
@@ -259,6 +359,11 @@ pub unsafe fn cachea_wi(addr: *const u8) {
     }
 }
 
+/// Invalidate data cache line by index (`cachei.i [addr]0`).
+///
+/// # Safety
+/// `addr` must encode a valid data cache way/index. Dirty data in the targeted
+/// line is discarded without write-back.
 #[inline(always)]
 pub unsafe fn cachei_i(addr: *const u8) {
     unsafe {
@@ -270,6 +375,10 @@ pub unsafe fn cachei_i(addr: *const u8) {
     }
 }
 
+/// Write back data cache line by index (`cachei.w [addr]0`).
+///
+/// # Safety
+/// `addr` must encode a valid data cache way/index for the target core.
 #[inline(always)]
 pub unsafe fn cachei_w(addr: *const u8) {
     unsafe {
@@ -281,6 +390,10 @@ pub unsafe fn cachei_w(addr: *const u8) {
     }
 }
 
+/// Write back and invalidate data cache line by index (`cachei.wi [addr]0`).
+///
+/// # Safety
+/// `addr` must encode a valid data cache way/index for the target core.
 #[inline(always)]
 pub unsafe fn cachei_wi(addr: *const u8) {
     unsafe {
@@ -292,6 +405,11 @@ pub unsafe fn cachei_wi(addr: *const u8) {
     }
 }
 
+/// Write back and invalidate VM data cache line by address (`cachea.wi.vm [addr]0`, TC1.8 `+hv`).
+///
+/// # Safety
+/// Requires TC1.8 virtualization (`+hv`) and hypervisor privilege; `addr` must
+/// be a valid address for VM cache maintenance.
 #[cfg(target_feature = "hv")]
 #[inline(always)]
 pub unsafe fn cachea_wi_vm(addr: *const u8) {
