@@ -927,12 +927,13 @@ index 000000000..330f2e539
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_none_eabi.rs b/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_none_eabi.rs
 new file mode 100644
-index 000000000..f7d2b8e7e
+index 000000000..64d2b7441
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_none_eabi.rs
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,34 @@
 +use crate::spec::{
-+    Arch, Cc, LinkerFlavor, Lld, PanicStrategy, RelocModel, Target, TargetMetadata, TargetOptions,
++    Arch, Cc, LinkSelfContainedDefault, LinkerFlavor, Lld, PanicStrategy, RelocModel, Target,
++    TargetMetadata, TargetOptions,
 +};
 +
 +pub(crate) fn target() -> Target {
@@ -952,6 +953,7 @@ index 000000000..f7d2b8e7e
 +            c_int_width: 32,
 +            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
 +            linker: Some("rust-lld".into()),
++            link_self_contained: LinkSelfContainedDefault::True,
 +            cpu: "rh850g3m".into(),
 +            features: "+g3m,+fpu".into(),
 +            max_atomic_width: Some(32),
@@ -1056,12 +1058,13 @@ index 000000000..fa0d3e44f
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_none_eabi.rs b/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_none_eabi.rs
 new file mode 100644
-index 000000000..4f4cee32a
+index 000000000..d86eedb8c
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_none_eabi.rs
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,34 @@
 +use crate::spec::{
-+    Arch, Cc, LinkerFlavor, Lld, PanicStrategy, RelocModel, Target, TargetMetadata, TargetOptions,
++    Arch, Cc, LinkSelfContainedDefault, LinkerFlavor, Lld, PanicStrategy, RelocModel, Target,
++    TargetMetadata, TargetOptions,
 +};
 +
 +pub(crate) fn target() -> Target {
@@ -1081,6 +1084,7 @@ index 000000000..4f4cee32a
 +            c_int_width: 32,
 +            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
 +            linker: Some("rust-lld".into()),
++            link_self_contained: LinkSelfContainedDefault::True,
 +            cpu: "rh850g4mh".into(),
 +            features: "+g4mh,+fpu,+hv".into(),
 +            max_atomic_width: Some(32),
@@ -1145,12 +1149,13 @@ index 000000000..074ecc600
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/tricore_tc162_unknown_none_eabi.rs b/compiler/rustc_target/src/spec/targets/tricore_tc162_unknown_none_eabi.rs
 new file mode 100644
-index 000000000..833a4bdf0
+index 000000000..eba2049d9
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/tricore_tc162_unknown_none_eabi.rs
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,34 @@
 +use crate::spec::{
-+    Arch, Cc, LinkerFlavor, Lld, PanicStrategy, RelocModel, Target, TargetMetadata, TargetOptions,
++    Arch, Cc, LinkSelfContainedDefault, LinkerFlavor, Lld, PanicStrategy, RelocModel, Target,
++    TargetMetadata, TargetOptions,
 +};
 +
 +pub(crate) fn target() -> Target {
@@ -1170,6 +1175,7 @@ index 000000000..833a4bdf0
 +            c_int_width: 32,
 +            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
 +            linker: Some("rust-lld".into()),
++            link_self_contained: LinkSelfContainedDefault::True,
 +            cpu: "tc37x".into(),
 +            features: "+tc162,+fpu".into(),
 +            max_atomic_width: Some(32),
@@ -1234,12 +1240,13 @@ index 000000000..48e141fc4
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_none_eabi.rs b/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_none_eabi.rs
 new file mode 100644
-index 000000000..19b62ba2e
+index 000000000..57bc11287
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_none_eabi.rs
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,34 @@
 +use crate::spec::{
-+    Arch, Cc, LinkerFlavor, Lld, PanicStrategy, RelocModel, Target, TargetMetadata, TargetOptions,
++    Arch, Cc, LinkSelfContainedDefault, LinkerFlavor, Lld, PanicStrategy, RelocModel, Target,
++    TargetMetadata, TargetOptions,
 +};
 +
 +pub(crate) fn target() -> Target {
@@ -1259,6 +1266,7 @@ index 000000000..19b62ba2e
 +            c_int_width: 32,
 +            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
 +            linker: Some("rust-lld".into()),
++            link_self_contained: LinkSelfContainedDefault::True,
 +            cpu: "tc49x".into(),
 +            features: "+tc18,+fpu,+dfpu,+hv".into(),
 +            max_atomic_width: Some(32),

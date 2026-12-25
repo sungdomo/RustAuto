@@ -47,6 +47,15 @@ SECTIONS
     PROVIDE(__stop___llvm_prf_data = .);
   } > PFLASH0
 
+  /* Hardware Context Save Area (CSA): strictly 64-byte aligned at segment 0xD + 0x1000 */
+  .csa 0xD0001000 (NOLOAD) : ALIGN(64)
+  {
+    __CSA_BEGIN = .;
+    . += __CSA_SIZE;
+    . = ALIGN(64);
+    __CSA_END = .;
+  } > DSPR0
+
   .data : ALIGN(4)
   {
     __DATA_BEGIN = .;
@@ -71,15 +80,6 @@ SECTIONS
     *(.bss .bss.*)
     *(COMMON)
     __BSS_END = .;
-  } > DSPR0
-
-  /* Hardware Context Save Area (CSA): strictly 64-byte aligned at segment 0xD + 0x1000 */
-  .csa 0xD0001000 (NOLOAD) : ALIGN(64)
-  {
-    __CSA_BEGIN = .;
-    . += __CSA_SIZE;
-    . = ALIGN(64);
-    __CSA_END = .;
   } > DSPR0
 
   .stack (NOLOAD) : ALIGN(8)

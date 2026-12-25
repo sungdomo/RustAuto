@@ -107,6 +107,7 @@ pub struct CliConfig {
     pub thresholds: ThresholdConfig,
     pub json_stdout: bool,
     pub json_out: Option<PathBuf>,
+    pub ignore_filename_regex: Vec<String>,
     pub winidea: WinIdeaConfig,
 }
 
@@ -132,6 +133,7 @@ impl Default for CliConfig {
             thresholds: ThresholdConfig::default(),
             json_stdout: false,
             json_out: None,
+            ignore_filename_regex: Vec::new(),
             winidea: WinIdeaConfig::default(),
         }
     }
@@ -177,6 +179,7 @@ pub fn usage_text() -> &'static str {
        --min-line <pct>               Optional minimum line coverage %\n\
        --json                         Print machine-readable JSON report to stdout\n\
        --json-out <path>              Write machine-readable JSON report to file\n\
+       --ignore-filename-regex <re>   Skip files matching regex in llvm-cov report (repeatable)\n\
        -h, --help                     Print this help message"
 }
 
@@ -262,6 +265,9 @@ pub fn parse_args(raw_args: &[String]) -> Result<Option<CliConfig>, String> {
             }
             "--json" => cfg.json_stdout = true,
             "--json-out" => cfg.json_out = Some(PathBuf::from(next_val(&mut i, flag)?)),
+            "--ignore-filename-regex" => {
+                cfg.ignore_filename_regex.push(next_val(&mut i, flag)?);
+            }
             "--workspace" => cfg.winidea.workspace = next_val(&mut i, flag)?,
             "--winidea" => cfg.winidea.winidea_bin = next_val(&mut i, flag)?,
             "--host" => cfg.winidea.host = next_val(&mut i, flag)?,
@@ -1109,6 +1115,7 @@ pub fn run_llvm_coverage_pipeline(
     elf: &Path,
     profraw: &Path,
     profdata: &Path,
+    ignore_filename_regex: &[String],
     tc: &ToolchainPaths,
 ) -> Result<(CoverageSummary, String), String> {
     let merge = Command::new(&tc.llvm_profdata)
@@ -1125,11 +1132,16 @@ pub fn run_llvm_coverage_pipeline(
         ));
     }
 
-    let rep = Command::new(&tc.llvm_cov)
+    let mut rep_cmd = Command::new(&tc.llvm_cov);
+    rep_cmd
         .arg("report")
         .arg(elf)
         .arg(format!("-instr-profile={}", profdata.display()))
-        .arg("--show-mcdc-summary")
+        .arg("--show-mcdc-summary");
+    for re in ignore_filename_regex {
+        rep_cmd.arg(format!("--ignore-filename-regex={re}"));
+    }
+    let rep = rep_cmd
         .output()
         .map_err(|e| format!("failed to spawn {}: {e}", tc.llvm_cov.display()))?;
     if !rep.status.success() {

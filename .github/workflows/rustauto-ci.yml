@@ -513,7 +513,7 @@ jobs:
 
       - name: Clean-Room Binary Tarball Install & Smoke Test
         run: |
-          bash scripts/test-release-tarball.sh build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz
+          bash scripts/test-release-tarball.sh build/release/rustauto-${{ steps.version.outputs.version }}-linux-x86_64-full.tar.gz
 
       - name: Upload Release & Toolchain Artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -590,23 +590,29 @@ jobs:
           fi
           TARBALL="artifacts/release/rustauto-${VERSION}-linux-x86_64.tar.gz"
           CHECKSUM="artifacts/release/rustauto-${VERSION}-linux-x86_64.tar.gz.sha256"
+          FULL_TARBALL="artifacts/release/rustauto-${VERSION}-linux-x86_64-full.tar.gz"
+          FULL_CHECKSUM="artifacts/release/rustauto-${VERSION}-linux-x86_64-full.tar.gz.sha256"
           REPRO="artifacts/validation/reproducibility.sha256"
-          for f in "${TARBALL}" "${CHECKSUM}" "${REPRO}"; do
+          for f in "${TARBALL}" "${CHECKSUM}" "${FULL_TARBALL}" "${FULL_CHECKSUM}" "${REPRO}"; do
             if [[ ! -s "${f}" ]]; then
               echo "ERROR: expected release artifact missing or empty: ${f}" >&2
               exit 1
             fi
           done
-          (cd artifacts/release && sha256sum -c "rustauto-${VERSION}-linux-x86_64.tar.gz.sha256")
+          (cd artifacts/release && sha256sum -c "rustauto-${VERSION}-linux-x86_64.tar.gz.sha256" && sha256sum -c "rustauto-${VERSION}-linux-x86_64-full.tar.gz.sha256")
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tarball=${TARBALL}" >> "$GITHUB_OUTPUT"
           echo "checksum=${CHECKSUM}" >> "$GITHUB_OUTPUT"
+          echo "full_tarball=${FULL_TARBALL}" >> "$GITHUB_OUTPUT"
+          echo "full_checksum=${FULL_CHECKSUM}" >> "$GITHUB_OUTPUT"
           echo "repro=${REPRO}" >> "$GITHUB_OUTPUT"
 
       - name: Attest Build Provenance
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
-          subject-path: ${{ steps.release-meta.outputs.tarball }}
+          subject-path: |
+            ${{ steps.release-meta.outputs.tarball }}
+            ${{ steps.release-meta.outputs.full_tarball }}
 
       - name: Publish GitHub Release
         env:
@@ -614,6 +620,8 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
           TARBALL: ${{ steps.release-meta.outputs.tarball }}
           CHECKSUM: ${{ steps.release-meta.outputs.checksum }}
+          FULL_TARBALL: ${{ steps.release-meta.outputs.full_tarball }}
+          FULL_CHECKSUM: ${{ steps.release-meta.outputs.full_checksum }}
           REPRO: ${{ steps.release-meta.outputs.repro }}
         run: |
           set -euo pipefail
@@ -624,4 +632,6 @@ jobs:
             --title "RustAuto ${TAG_NAME}" \
             "${TARBALL}" \
             "${CHECKSUM}" \
+            "${FULL_TARBALL}" \
+            "${FULL_CHECKSUM}" \
             "${REPRO}"

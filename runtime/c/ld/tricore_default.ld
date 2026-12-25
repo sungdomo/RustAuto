@@ -26,6 +26,7 @@ SECTIONS
 
   .rodata : ALIGN(4)
   {
+    PROVIDE(_SMALL_DATA2_ = .);
     *(.rodata .rodata.*)
   } > PFLASH0
 
@@ -105,6 +106,9 @@ SECTIONS
   .data : ALIGN(4)
   {
     __DATA_BEGIN = .;
+    PROVIDE(_SMALL_DATA_ = .);
+    PROVIDE(_SMALL_DATA3_ = .);
+    PROVIDE(_SMALL_DATA4_ = .);
     *(.data .data.*)
     *(.sdata .sdata.*)
     . = ALIGN(4);

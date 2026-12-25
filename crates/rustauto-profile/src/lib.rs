@@ -22,7 +22,7 @@ const PROF_ERR_SINK: i32 = -4;
 
 type RawSinkFn = unsafe extern "C" fn(chunk: *const u8, len: usize, ctx: *mut c_void) -> i32;
 
-extern "C" {
+unsafe extern "C" {
     fn __llvm_profile_get_magic() -> u64;
     fn __llvm_profile_get_version() -> u64;
     fn __llvm_profile_get_size_for_buffer() -> u64;
@@ -218,7 +218,7 @@ mod tests {
     // Serialize tests that mutate the process-global synthetic profile sections.
     static TEST_MUTEX: Mutex<()> = Mutex::new(());
 
-    extern "C" {
+    unsafe extern "C" {
         fn rustauto_test_set_counter(idx: usize, val: u64);
         fn rustauto_test_get_counter(idx: usize) -> u64;
         fn rustauto_test_set_bitmap(idx: usize, val: u8);

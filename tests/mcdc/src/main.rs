@@ -30,7 +30,8 @@ pub extern "C" fn rust_main() -> u32 {
     }
 
     // SAFETY: Single-core bare-metal exit sequence after all test vectors complete.
-    let buf: &mut [u8] = unsafe { &mut g_prof_buf.0 };
+    let buf: &mut [u8] =
+        unsafe { core::slice::from_raw_parts_mut((&raw mut g_prof_buf.0) as *mut u8, 4096) };
 
     #[cfg(feature = "streaming")]
     {

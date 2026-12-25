@@ -408,6 +408,7 @@ def main() -> int:
         "--toolchain-dir", str(tc_dir),
         "--out-dir", str(BUILD_DIR / "cargo_rs_full"),
         "--runner", "qemu",
+        "--ignore-filename-regex", r"(rustauto-profile|tests/mcdc/src/main\.rs)",
         "--min-mcdc", "100.0",
         "--json-out", str(rs_full_json),
     ])
@@ -424,6 +425,7 @@ def main() -> int:
             "--toolchain-dir", str(tc_dir),
             "--out-dir", str(BUILD_DIR / "cargo_rs_partial"),
             "--runner", "qemu",
+            "--ignore-filename-regex", r"(rustauto-profile|tests/mcdc/src/main\.rs)",
             "--min-mcdc", "100.0",
             "--json-out", str(rs_part_json),
         ],

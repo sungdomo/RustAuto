@@ -99,7 +99,8 @@ fn run() -> Result<i32, String> {
 
     // 4. Merge via `llvm-profdata` and evaluate MC/DC via `llvm-cov report --show-mcdc-summary`.
     let profdata = cfg.out_dir.join("coverage.profdata");
-    let (summary, raw_report) = run_llvm_coverage_pipeline(&elf, &profraw, &profdata, &tc)?;
+    let (summary, raw_report) =
+        run_llvm_coverage_pipeline(&elf, &profraw, &profdata, &cfg.ignore_filename_regex, &tc)?;
     let verdict = evaluate_thresholds(&summary, &cfg.thresholds);
 
     let report = CoverageReport {

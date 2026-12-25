@@ -119,6 +119,24 @@ static inline void rustauto_prof_unlock(uint32_t irq_state) {
   rustauto_prof_irq_restore(irq_state);
 }
 
+#if defined(__TRICORE__) || defined(__RH850__)
+/* Weak 64-bit atomic fetch-add fallback for 32-bit targets where LLVM
+ * `-C instrument-coverage` lowers 64-bit profile counter increments to
+ * `__atomic_fetch_add_8`. Marked weak so `librustauto_atomic64` overrides it
+ * cleanly when linked. */
+__attribute__((weak)) uint64_t
+__atomic_fetch_add_8(volatile uint64_t *ptr, uint64_t val, int memorder) {
+  (void)memorder;
+  uint32_t irq = rustauto_prof_irq_save();
+  rustauto_spin_lock(&g_profile_lock);
+  uint64_t old = *ptr;
+  *ptr = old + val;
+  rustauto_spin_unlock(&g_profile_lock);
+  rustauto_prof_irq_restore(irq);
+  return old;
+}
+#endif
+
 static uint64_t pad8(uint64_t size) {
   uint64_t rem = size & 7u;
   return rem ? (8u - rem) : 0u;
