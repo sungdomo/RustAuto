@@ -32,6 +32,23 @@ Safety-related projects **MUST**:
    - `-Z emit-stack-sizes` (`.stack_sizes` emission for static worst-case stack budgeting)
 5. Emit DWARF debug info (`-g`) during integration builds and run `llvm-dwarfdump --verify` cleanly against linked ELFs before debugger import (**Infineon ADS / winIDEA / TRACE32 / UDE** and **Renesas CS+ / e² studio**). For `*-unknown-rustauto-eabi` `std` builds using `--gc-sections`, pass `-C link-arg=-z -C link-arg=dead-reloc-in-nonalloc=.debug_info=0xffffffff` so discarded monomorphizations emit valid DWARF tombstones.
 
+### Automated Build-Time Enforcement (`rustauto-safety-check`)
+
+Safety projects can enforce rules 1–5 automatically during Cargo/rustc builds by setting `RUSTC_WRAPPER`:
+
+```bash
+RUSTC_WRAPPER=rustauto-safety-check cargo build --release --target tricore-tc18-unknown-none-eabi
+```
+
+- **Target scoping**: `rustauto-safety-check` validates `*-unknown-none-eabi` target invocations and passes through host build scripts (`build.rs`), proc-macros, `--print`/`-vV` probes, and `*-unknown-rustauto-eabi` `std` targets untouched.
+- **Profile selection (`RUSTAUTO_SAFETY_PROFILE`)**:
+  - `auto` (default): treats `-C opt-level=0` as a debug build and `-C opt-level=2` / `-C opt-level=z` / `-O` as a release build (requiring `--remap-path-prefix`, `-Z emit-stack-sizes`, and enabled overflow checks).
+  - `debug`: skips release-only reproducibility and stack-size checks for local development.
+  - `integration`: requires DWARF debug info (`-g` / `-C debuginfo=...`) without blocking on release-only flags.
+  - `release`: enforces all release safety flags unconditionally.
+- **Overflow opt-out (`RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS=1`)**: Permits `-C overflow-checks=no` or release builds without `-C overflow-checks=yes` only when wrapping arithmetic is explicitly documented.
+- **Target spec parity**: Run `rustauto-safety-check --check-specs` (also gated in `make all` and `make test-safety`) to verify `targets/*.json` matches the built-in compiler target definitions in `patches/rust-1.100-rustauto.patch`.
+
 ## 3. Floating-Point (`+fpu` / `+dfpu`) & Math Policy
 
 - **`f32` (Hardware Single-Precision FPU)**:

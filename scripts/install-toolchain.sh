@@ -352,16 +352,13 @@ install_from_source_tree() {
     fi
     copy_deref_if_newer "${ROOT_DIR}/build/llvm-rustc/bin/${tool}" "${PREFIX}/bin/${tool}"
   done
-  if [[ -x "${ROOT_DIR}/target/release/rustauto-stack-analyzer" ]]; then
-    copy_if_newer "${ROOT_DIR}/target/release/rustauto-stack-analyzer" "${PREFIX}/bin/rustauto-stack-analyzer"
-  elif [[ -x "${ROOT_DIR}/target/debug/rustauto-stack-analyzer" ]]; then
-    copy_if_newer "${ROOT_DIR}/target/debug/rustauto-stack-analyzer" "${PREFIX}/bin/rustauto-stack-analyzer"
-  fi
-  if [[ -x "${ROOT_DIR}/target/release/cargo-rustauto-cov" ]]; then
-    copy_if_newer "${ROOT_DIR}/target/release/cargo-rustauto-cov" "${PREFIX}/bin/cargo-rustauto-cov"
-  elif [[ -x "${ROOT_DIR}/target/debug/cargo-rustauto-cov" ]]; then
-    copy_if_newer "${ROOT_DIR}/target/debug/cargo-rustauto-cov" "${PREFIX}/bin/cargo-rustauto-cov"
-  fi
+  for tool in rustauto-stack-analyzer rustauto-safety-check cargo-rustauto-cov; do
+    if [[ -x "${ROOT_DIR}/target/release/${tool}" ]]; then
+      copy_if_newer "${ROOT_DIR}/target/release/${tool}" "${PREFIX}/bin/${tool}"
+    elif [[ -x "${ROOT_DIR}/target/debug/${tool}" ]]; then
+      copy_if_newer "${ROOT_DIR}/target/debug/${tool}" "${PREFIX}/bin/${tool}"
+    fi
+  done
   if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/lld" ]]; then
     copy_deref_if_newer "${ROOT_DIR}/build/llvm-rustc/bin/lld" "${PREFIX}/bin/lld"
     ensure_symlink "lld" "${PREFIX}/bin/ld.lld"

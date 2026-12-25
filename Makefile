@@ -74,11 +74,11 @@ TBLGEN_MODES := \
 
 .DELETE_ON_ERROR:
 
-.PHONY: all force-rebuild check-env check-patches check-docs check-examples generate-targets check-targets update-patches verify-tblgen test-c-runtime-host test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil test-illd-interop test-illd-interop-hil test-mcdc test-mcdc-hil test-stack-analyzer test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example test-package-standalone package-release package-toolchain test-release-tarball test qemu-smoke clean
+.PHONY: all force-rebuild check-env check-patches check-specs check-docs check-examples generate-targets check-targets update-patches verify-tblgen test-c-runtime-host test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil test-illd-interop test-illd-interop-hil test-mcdc test-mcdc-hil test-stack-analyzer test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example test-package-standalone package-release package-toolchain test-release-tarball test qemu-smoke clean
 
 force-rebuild:
 
-all: check-env check-patches check-targets check-docs check-examples verify-tblgen test
+all: check-env check-patches check-targets check-specs check-docs check-examples verify-tblgen test
 
 check-docs:
 	python3 scripts/check-docs.py
@@ -136,6 +136,9 @@ check-patches:
 		rm -f "$$tmp"; trap - EXIT; \
 	fi
 	@echo "Patch integrity and upstream sync checks passed."
+
+check-specs:
+	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) run -p rustauto-targets --bin rustauto-safety-check -- --check-specs
 
 verify-tblgen:
 	@mkdir -p build/tblgen/TriCore build/tblgen/RH850
@@ -249,11 +252,11 @@ test-rustc:
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --emit=asm -O tests/rustc/bare_tricore_rh850.rs -o build/rustc/bare.rh850.s
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --emit=obj -O tests/rustc/bare_tricore_rh850.rs -o build/rustc/bare.rh850.o
 	readelf -h build/rustc/bare.rh850.o | grep -q "Renesas V850 (using RH850 ABI)"
-	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --emit=asm -O -C overflow-checks=no tests/rustc/phase2a_rustc.rs -o build/rustc/phase2a.tricore.s
-	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --emit=obj -O -C overflow-checks=no tests/rustc/phase2a_rustc.rs -o build/rustc/phase2a.tricore.o
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --emit=asm -O tests/rustc/phase2a_rustc.rs -o build/rustc/phase2a.tricore.s
+	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --emit=obj -O tests/rustc/phase2a_rustc.rs -o build/rustc/phase2a.tricore.o
 	readelf -h build/rustc/phase2a.tricore.o | grep -q "Siemens Tricore"
-	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --emit=asm -O -C overflow-checks=no tests/rustc/phase2a_rustc.rs -o build/rustc/phase2a.rh850.s
-	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --emit=obj -O -C overflow-checks=no tests/rustc/phase2a_rustc.rs -o build/rustc/phase2a.rh850.o
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --emit=asm -O tests/rustc/phase2a_rustc.rs -o build/rustc/phase2a.rh850.s
+	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --emit=obj -O tests/rustc/phase2a_rustc.rs -o build/rustc/phase2a.rh850.o
 	readelf -h build/rustc/phase2a.rh850.o | grep -q "Renesas V850 (using RH850 ABI)"
 	@echo "Direct stage1 rustc tests passed for TriCore and RH850."
 
@@ -518,7 +521,7 @@ test-opt-size: test-link test-fpu
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --edition 2024 --emit=obj -O --extern core=build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/fpu_smoke.rs -o build/rustc/fpu_g4mh_sched.o
 	@echo "Code-size compression (-Oz), RH850 prepare/dispose + FPU, and dual-issue scheduler tests passed."
 
-test-safety: test-link
+test-safety: check-specs test-link
 	@mkdir -p build/rustc
 	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 --emit=obj -O -Z emit-stack-sizes --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib tests/rustc/tricore_exec_smoke.rs -o build/rustc/tricore_stack.o
 	readelf -S build/rustc/tricore_stack.o | grep -q "\.stack_sizes"
