@@ -3,9 +3,24 @@
 	.p2align 1
 	.type _start,@function
 _start:
+	disable
+
+	/* Initialize stack pointer (A10) and Small Data Area bases (A0/A1/A8/A9). */
 	movh d1, hi:__STACK_BEGIN
 	addi d1, d1, lo:__STACK_BEGIN
 	mov.a a10, d1
+	movh d1, hi:_SMALL_DATA_
+	addi d1, d1, lo:_SMALL_DATA_
+	mov.a a0, d1
+	movh d1, hi:_SMALL_DATA2_
+	addi d1, d1, lo:_SMALL_DATA2_
+	mov.a a1, d1
+	movh d1, hi:_SMALL_DATA3_
+	addi d1, d1, lo:_SMALL_DATA3_
+	mov.a a8, d1
+	movh d1, hi:_SMALL_DATA4_
+	addi d1, d1, lo:_SMALL_DATA4_
+	mov.a a9, d1
 
 	/* Link 32 64-byte CSA frames at 0xD000_1000..0xD000_17C0 (segment 0xD, offset 0x40..0x5F). */
 	movh d1, 0xD000
