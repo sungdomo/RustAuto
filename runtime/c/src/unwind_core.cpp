@@ -406,9 +406,11 @@ static bool find_fde(uintptr_t lookup_pc, FdeInfo &out, CieCache *cie_cache = nu
   if (hdr_rc == HdrLookup::kNotFound)
     return false;
 
-  if (!__eh_frame_start || !__eh_frame_end || __eh_frame_start > __eh_frame_end)
+  const uint8_t *eh_start = __eh_frame_start;
+  const uint8_t *eh_end = __eh_frame_end;
+  if (!eh_start || !eh_end || eh_start >= eh_end)
     return false;
-  DwarfCursor eh{__eh_frame_start, __eh_frame_end};
+  DwarfCursor eh{eh_start, eh_end};
   while (eh.has_bytes(8u)) {
     const uint8_t *rec_start = eh.cur;
     uint32_t len = 0u;
@@ -418,7 +420,7 @@ static bool find_fde(uintptr_t lookup_pc, FdeInfo &out, CieCache *cie_cache = nu
       break;
     const uint8_t *rec_end = eh.cur + len;
     if (dwarf_read_u32_unaligned(eh.cur) != 0u) {
-      if (parse_fde_at(rec_start, __eh_frame_start, __eh_frame_end, lookup_pc, cache, out))
+      if (parse_fde_at(rec_start, eh_start, eh_end, lookup_pc, cache, out))
         return true;
     }
     eh.cur = rec_end;
