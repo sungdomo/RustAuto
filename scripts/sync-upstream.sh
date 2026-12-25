@@ -82,11 +82,7 @@ ln -sfn "${ROOT_DIR}/llvm-targets/RH850"   "${UPSTREAM_DIR}/llvm-project/llvm/li
 
 cat <<EOF
 
-Next steps to build out-of-tree LLVM 22 + rustc:
-  cmake -S ${UPSTREAM_DIR}/llvm-project/llvm -B ${ROOT_DIR}/build/llvm \\
-    -DCMAKE_BUILD_TYPE=Release \\
-    -DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD="TriCore;RH850" \\
-    -DLLVM_TARGETS_TO_BUILD="X86" \\
-    -DLLVM_ENABLE_PROJECTS="clang;lld"
-  cmake --build ${ROOT_DIR}/build/llvm -j\$(nproc)
+Next steps to build out-of-tree LLVM 22 (build/llvm-rustc) + stage-1 rustc:
+  make bootstrap-compiler
+  make install-toolchain
 EOF
