@@ -8,6 +8,7 @@ LLVM_MC ?= build/llvm-rustc/bin/llvm-mc
 LLVM_OBJDUMP ?= build/llvm-rustc/bin/llvm-objdump
 LLVM_DWARFDUMP ?= $(shell command -v llvm-dwarfdump-22 2>/dev/null || command -v llvm-dwarfdump 2>/dev/null || echo /usr/bin/llvm-dwarfdump)
 LLC ?= $(if $(wildcard build/llvm/bin/llc),build/llvm/bin/llc,build/llvm-rustc/bin/llc)
+RUSTAUTO_VERSION ?= 0.4.0
 
 SYSROOT_TARGETS := \
 	tricore-tc162-unknown-none-eabi \
@@ -558,10 +559,10 @@ test-validation: test-link
 	@echo "Validation suite (native atomics, core semantics matrix, CoreMark kernel, SHA-256 repro) passed."
 
 package-release: build-sysroot
-	bash scripts/package-release.sh build/release/rustauto-0.4.0-linux-x86_64.tar.gz build/release/rustauto-0.4.0-linux-x86_64.verify.tar.gz
-	cmp -s build/release/rustauto-0.4.0-linux-x86_64.tar.gz build/release/rustauto-0.4.0-linux-x86_64.verify.tar.gz
-	(cd build/release && sha256sum rustauto-0.4.0-linux-x86_64.tar.gz > rustauto-0.4.0-linux-x86_64.tar.gz.sha256)
-	rm -f build/release/rustauto-0.4.0-linux-x86_64.verify.tar.gz
+	RUSTAUTO_VERSION="$(RUSTAUTO_VERSION)" bash scripts/package-release.sh build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.tar.gz build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.verify.tar.gz
+	cmp -s build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.tar.gz build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.verify.tar.gz
+	(cd build/release && sha256sum rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.tar.gz > rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.tar.gz.sha256)
+	rm -f build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.verify.tar.gz
 	@echo "Reproducible release archive verified via cmp -s and SHA-256."
 
 $(ATOMIC64_RLIBS): build/sysroot/%/librustauto_atomic64.rlib: build/sysroot/%/libcore.rlib build/sysroot/%/libcompiler_builtins.rlib $(RUSTC_STAGE1) $(ATOMIC64_SRCS) $(FORCE_PREREQ)
@@ -984,8 +985,8 @@ test-cargo-example: test-link install-toolchain
 	@echo "Turnkey Cargo #![no_std] builds passed for TriCore and RH850."
 
 package-toolchain: build-sysroot build-atomic64 build-rh850-hal build-tricore-hal build-c-runtime
-	bash scripts/package-release.sh --with-toolchain build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz
-	(cd build/release && sha256sum rustauto-0.4.0-linux-x86_64-full.tar.gz > rustauto-0.4.0-linux-x86_64-full.tar.gz.sha256)
+	RUSTAUTO_VERSION="$(RUSTAUTO_VERSION)" bash scripts/package-release.sh --with-toolchain build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz
+	(cd build/release && sha256sum rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz > rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz.sha256)
 	@echo "Self-contained toolchain tarball built."
 
 build-u2b24e-hil: build-sysroot build-rh850-hal
