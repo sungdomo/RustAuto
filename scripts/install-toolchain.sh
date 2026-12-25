@@ -72,11 +72,13 @@ for tool in llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-size llvm-profdata ll
     cp -Lf "${ROOT_DIR}/build/llvm-rustc/bin/${tool}" "${PREFIX}/bin/${tool}"
   fi
 done
-if [[ -x "${ROOT_DIR}/target/release/rustauto-stack-analyzer" ]]; then
-  cp -f "${ROOT_DIR}/target/release/rustauto-stack-analyzer" "${PREFIX}/bin/rustauto-stack-analyzer"
-elif [[ -x "${ROOT_DIR}/target/debug/rustauto-stack-analyzer" ]]; then
-  cp -f "${ROOT_DIR}/target/debug/rustauto-stack-analyzer" "${PREFIX}/bin/rustauto-stack-analyzer"
-fi
+for tool in rustauto-stack-analyzer rustauto-safety-check; do
+  if [[ -x "${ROOT_DIR}/target/release/${tool}" ]]; then
+    cp -f "${ROOT_DIR}/target/release/${tool}" "${PREFIX}/bin/${tool}"
+  elif [[ -x "${ROOT_DIR}/target/debug/${tool}" ]]; then
+    cp -f "${ROOT_DIR}/target/debug/${tool}" "${PREFIX}/bin/${tool}"
+  fi
+done
 if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/lld" ]]; then
   cp -Lf "${ROOT_DIR}/build/llvm-rustc/bin/lld" "${PREFIX}/bin/lld"
   ln -sf lld "${PREFIX}/bin/ld.lld"

@@ -12,7 +12,7 @@ This Safety Manual defines the verified toolchain configuration, mandatory compi
     - `tricore-tc162-unknown-none-eabi` (Infineon AURIX TC2xx / TC3xx, `-mcpu=tc37x`, `+tc162,+fpu`, `EF_TRICORE_V1_6_2 = 0x100000`)
     - `tricore-tc18-unknown-none-eabi` (Infineon AURIX TC4xx, `-mcpu=tc49x`, `+tc18,+fpu,+dfpu,+hv`, `EF_TRICORE_V1_8 = 0x80000`)
     - `rh850-g3m-unknown-none-eabi` (Renesas RH850/F1x, `-mcpu=rh850g3m`, `+g3m,+fpu`)
-    - `rh850-g4mh-unknown-none-eabi` (Renesas RH850/U2x / E2x, `-mcpu=rh850g4mh`, `+g4mh,+fpu,+simd,+hv`)
+    - `rh850-g4mh-unknown-none-eabi` (Renesas RH850/U2x / E2x, `-mcpu=rh850g4mh`, `+g4mh,+fpu,+hv`; optional `+simd` FXU via `-C target-feature=+simd`)
   - Target `std` + `panic=unwind` (`target_os = "rustauto"`, self-contained `crt0.o`/`libc.a`/`libm.a`/`libunwind.a`/`default.ld`, also supports `-C panic=abort`):
     - `tricore-tc162-unknown-rustauto-eabi` (`tc37x`, `0x100000`)
     - `tricore-tc18-unknown-rustauto-eabi` (`tc49x`, `0x80000`)
@@ -31,6 +31,23 @@ Safety-related projects **MUST**:
    - `--remap-path-prefix=$(pwd)=/src` (bit-identical output verified via `cmp -s`)
    - `-Z emit-stack-sizes` (`.stack_sizes` emission for static worst-case stack budgeting)
 5. Emit DWARF debug info (`-g`) during integration builds and run `llvm-dwarfdump --verify` cleanly against linked ELFs before debugger import (**Infineon ADS / winIDEA / TRACE32 / UDE** and **Renesas CS+ / e² studio**). For `*-unknown-rustauto-eabi` `std` builds using `--gc-sections`, pass `-C link-arg=-z -C link-arg=dead-reloc-in-nonalloc=.debug_info=0xffffffff` so discarded monomorphizations emit valid DWARF tombstones.
+
+### Automated Build-Time Enforcement (`rustauto-safety-check`)
+
+Safety projects can enforce rules 1–5 automatically during Cargo/rustc builds by setting `RUSTC_WRAPPER`:
+
+```bash
+RUSTC_WRAPPER=rustauto-safety-check cargo build --release --target tricore-tc18-unknown-none-eabi
+```
+
+- **Target scoping**: `rustauto-safety-check` validates `*-unknown-none-eabi` target invocations and passes through host build scripts (`build.rs`), proc-macros, `--print`/`-vV` probes, and `*-unknown-rustauto-eabi` `std` targets untouched.
+- **Profile selection (`RUSTAUTO_SAFETY_PROFILE`)**:
+  - `auto` (default): treats `-C opt-level=0` as a debug build and `-C opt-level=2` / `-C opt-level=z` / `-O` as a release build (requiring `--remap-path-prefix`, `-Z emit-stack-sizes`, and enabled overflow checks).
+  - `debug`: skips release-only reproducibility and stack-size checks for local development.
+  - `integration`: requires DWARF debug info (`-g` / `-C debuginfo=...`) without blocking on release-only flags.
+  - `release`: enforces all release safety flags unconditionally.
+- **Overflow opt-out (`RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS=1`)**: Permits `-C overflow-checks=no` or release builds without `-C overflow-checks=yes` only when wrapping arithmetic is explicitly documented.
+- **Target spec parity**: Run `rustauto-safety-check --check-specs` (also gated in `make all` and `make test-safety`) to verify `targets/*.json` matches the built-in compiler target definitions in `patches/rust-1.100-rustauto.patch`.
 
 ## 3. Floating-Point (`+fpu` / `+dfpu`) & Math Policy
 

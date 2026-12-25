@@ -4,4 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "rustauto-safety-check"
+path = "src/bin/rustauto-safety-check.rs"
+
 [dependencies]
