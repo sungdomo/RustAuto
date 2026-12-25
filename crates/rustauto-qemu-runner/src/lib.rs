@@ -458,7 +458,7 @@ GPR D00: d0006ff4 00000000 0000c7d9";
                    #[lang = \"pointee_sized\"] pub trait PointeeSized {}\n\
                    #[lang = \"meta_sized\"] pub trait MetaSized: PointeeSized {}\n\
                    #[lang = \"sized\"] pub trait Sized: MetaSized {}\n\
-                   #[no_mangle]\n\
+                   #[unsafe(no_mangle)]\n\
                    pub extern \"C\" fn ret_five() -> i32 { 5 }\n";
         let Some((text, res)) = run_stage1_rustc_tricore_on_qemu(src, "rustc-ret5") else {
             return;
@@ -491,7 +491,7 @@ GPR D00: d0006ff4 00000000 0000c7d9";
                    impl Copy for i64 {}\n\
                    #[rustc_intrinsic] const fn wrapping_add<T: Copy>(a: T, b: T) -> T;\n\
                    #[rustc_intrinsic] const unsafe fn unchecked_shr<T: Copy, U: Copy>(a: T, b: U) -> T;\n\
-                   #[no_mangle]\n\
+                   #[unsafe(no_mangle)]\n\
                    pub extern \"C\" fn select_i64_loop(x: i32) -> i32 {\n\
                        let mut i: i32 = wrapping_add(x, 1);\n\
                        let mut acc: i64 = 0;\n\
