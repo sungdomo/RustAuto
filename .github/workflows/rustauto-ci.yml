@@ -132,9 +132,11 @@ jobs:
             build/llvm-rustc/bin/llvm-nm
             build/llvm-rustc/bin/llvm-objcopy
             build/llvm-rustc/bin/llvm-size
+            build/llvm-rustc/bin/llvm-profdata
+            build/llvm-rustc/bin/llvm-cov
             build/llvm-rustc/lib/clang
             upstream/rust/build/x86_64-unknown-linux-gnu/stage1
-          key: rustauto-compiler-v4-llvm22.1.8-rust1.100.1-${{ hashFiles('patches/*.patch', 'llvm-targets/**') }}
+          key: rustauto-compiler-v5-llvm22.1.8-rust1.100.1-${{ hashFiles('patches/*.patch', 'llvm-targets/**') }}
 
       - name: Build Out-of-Tree LLVM 22 Backends & LLD
         if: steps.compiler-cache.outputs.cache-hit != 'true'
