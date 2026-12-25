@@ -24,6 +24,8 @@ def FeatureHV   : SubtargetFeature<"hv", "HasHV", "true",
                                    "Enable RH850 G4MH hypervisor extensions">;
 def FeatureFixedDiv : SubtargetFeature<"fixed-div", "HasFixedDiv", "true",
                                          "Use fixed-latency DIV/DIVU for deterministic WCET">;
+def FeatureCCRH : SubtargetFeature<"ccrh", "HasCCRH", "true",
+                                   "Use Renesas CC-RH calling convention and ABI">;
 
 //===----------------------------------------------------------------------===//
 // Register File, Calling Conventions & Instruction Descriptions
