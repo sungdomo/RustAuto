@@ -82,4 +82,10 @@ CXX="${CXX_BIN}" \
   --set rust.debuginfo-level-std=0 \
   --set build.optimized-compiler-builtins=false
 
+if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/lld" ]]; then
+  RUST_LLD_DIR="${RUST_DIR}/build/x86_64-unknown-linux-gnu/stage1/lib/rustlib/x86_64-unknown-linux-gnu/bin"
+  mkdir -p "${RUST_LLD_DIR}"
+  cp -f "${ROOT_DIR}/build/llvm-rustc/bin/lld" "${RUST_LLD_DIR}/rust-lld"
+fi
+
 echo "[build-rustc] Built stage-1 rustc. Next step: make install-toolchain"

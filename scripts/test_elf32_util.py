@@ -549,6 +549,45 @@ class TestElf32Util(unittest.TestCase):
                 self.assertEqual(info.entry, 0x70100000, msg=fname)
                 self.assertIn(expected_sym, info.symbols, msg=fname)
 
+    def test_check_size_subcommand(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            small = Path(tmp) / "small.elf"
+            large = Path(tmp) / "large.elf"
+            small.write_bytes(
+                build_synthetic_elf32(
+                    sections=[(".text", 1, b"\x00" * 16), (".text.foo", 1, b"\x00" * 8)]
+                )
+            )
+            large.write_bytes(
+                build_synthetic_elf32(
+                    sections=[(".text", 1, b"\x00" * 32), (".text.foo", 1, b"\x00" * 16)]
+                )
+            )
+            self.assertEqual(elf32_util.text_size(small), 24)
+            self.assertEqual(elf32_util.text_size(large), 48)
+            self.assertEqual(
+                elf32_util.main(
+                    ["check-size", str(small), str(large), "--max-small", "24", "--label", "t"]
+                ),
+                0,
+            )
+            self.assertEqual(
+                elf32_util.main(["check-size", str(large), str(small), "--label", "bad"]),
+                1,
+            )
+            self.assertEqual(
+                elf32_util.main(
+                    ["check-size", str(small), str(large), "--max-small", "20", "--label", "over"]
+                ),
+                1,
+            )
+            self.assertEqual(
+                elf32_util.main(
+                    ["check-size", "--report", f"tc37x:{small}:{large}", "--label", "cm"]
+                ),
+                0,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

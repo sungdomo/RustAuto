@@ -474,6 +474,43 @@ def _cmd_check_text(args: argparse.Namespace) -> int:
     return 0
 
 
+def text_size(path: str | os.PathLike[str]) -> int:
+    """Return total byte size of .text and .text.* sections in an ELF32 file."""
+    elf = parse_elf32(path)
+    return sum(
+        sz for name, sz in elf.section_sizes().items() if name == ".text" or name.startswith(".text.")
+    )
+
+
+def _cmd_check_size(args: argparse.Namespace) -> int:
+    if args.report:
+        for pair in args.report:
+            label, small_p, large_p = pair.split(":", 2)
+            small_sz = text_size(small_p)
+            large_sz = text_size(large_p)
+            print(f"[{args.label}] {label}: O2={large_sz}B Oz={small_sz}B")
+        return 0
+    if not args.small_elf or not args.large_elf:
+        raise ValueError("check-size requires <small_elf> <large_elf> or --report")
+    small_sz = text_size(args.small_elf)
+    large_sz = text_size(args.large_elf)
+    prefix = f"[{args.label}] " if args.label else ""
+    print(f"{prefix}.text* O2={large_sz}B Oz={small_sz}B")
+    if small_sz > large_sz:
+        print(
+            f"ERROR: {prefix}Oz ({small_sz}B) exceeds O2 ({large_sz}B)",
+            file=sys.stderr,
+        )
+        return 1
+    if args.max_small is not None and small_sz > args.max_small:
+        print(
+            f"ERROR: {prefix}Oz ({small_sz}B) exceeds budget ({args.max_small}B)",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="ELF32 RAM-range and section instruction verification utility"
@@ -542,6 +579,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Assert the word sequence appears in the section at --stride alignment",
     )
     p_txt.set_defaults(func=_cmd_check_text)
+
+    p_sz = sub.add_parser(
+        "check-size",
+        help="Verify -Oz .text* size <= -O2 .text* size (and optional budget)",
+    )
+    p_sz.add_argument("small_elf", nargs="?", help="Path to smaller (-Oz) ELF32")
+    p_sz.add_argument("large_elf", nargs="?", help="Path to baseline (-O2) ELF32")
+    p_sz.add_argument("--max-small", type=int, default=None, help="Optional max byte size for small ELF")
+    p_sz.add_argument("--label", default="opt-size", help="Label prefix for printed summary")
+    p_sz.add_argument(
+        "--report",
+        action="append",
+        metavar="LABEL:SMALL:LARGE",
+        help="Report one or more LABEL:SMALL:LARGE .text* size pairs without failing",
+    )
+    p_sz.set_defaults(func=_cmd_check_size)
 
     return parser
 
