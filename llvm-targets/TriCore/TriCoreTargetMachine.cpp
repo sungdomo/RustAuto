@@ -22,7 +22,10 @@ namespace {
 class TriCorePassConfig : public TargetPassConfig {
 public:
   TriCorePassConfig(TriCoreTargetMachine &TM, PassManagerBase &PM)
-      : TargetPassConfig(TM, PM) {}
+      : TargetPassConfig(TM, PM) {
+    if (TM.getOptLevel() != CodeGenOptLevel::None)
+      substitutePass(&PostRASchedulerID, &PostMachineSchedulerID);
+  }
 
   TriCoreTargetMachine &getTriCoreTargetMachine() const {
     return getTM<TriCoreTargetMachine>();

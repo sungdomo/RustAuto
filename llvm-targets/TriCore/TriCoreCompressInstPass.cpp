@@ -287,14 +287,21 @@ private:
       return false;
 
     case TriCore::LD32_w:
+    case TriCore::LD32_w_bol:
     case TriCore::LD32_bu:
+    case TriCore::LD32_bu_bol:
     case TriCore::LD32_h:
-    case TriCore::LD32_a: {
+    case TriCore::LD32_h_bol:
+    case TriCore::LD32_a:
+    case TriCore::LD32_a_bol: {
       if (!MI.getOperand(2).isImm())
         return false;
       int64_t Off = MI.getOperand(2).getImm();
-      if (Opc == TriCore::LD32_w &&
-          MI.getOperand(0).getReg() == TriCore::D15 &&
+      bool IsW = (Opc == TriCore::LD32_w || Opc == TriCore::LD32_w_bol);
+      bool IsBU = (Opc == TriCore::LD32_bu || Opc == TriCore::LD32_bu_bol);
+      bool IsH = (Opc == TriCore::LD32_h || Opc == TriCore::LD32_h_bol);
+      bool IsA = (Opc == TriCore::LD32_a || Opc == TriCore::LD32_a_bol);
+      if (IsW && MI.getOperand(0).getReg() == TriCore::D15 &&
           MI.getOperand(1).getReg() == TriCore::A10 &&
           Off >= 0 && Off <= 1020 && (Off & 3) == 0) {
         auto MIB =
@@ -303,8 +310,7 @@ private:
         MI.eraseFromParent();
         return true;
       }
-      if (Opc == TriCore::LD32_a &&
-          MI.getOperand(0).getReg() == TriCore::A15 &&
+      if (IsA && MI.getOperand(0).getReg() == TriCore::A15 &&
           MI.getOperand(1).getReg() == TriCore::A10 &&
           Off >= 0 && Off <= 1020 && (Off & 3) == 0) {
         auto MIB =
@@ -315,15 +321,13 @@ private:
       }
       if (MI.getOperand(1).getReg() == TriCore::A15) {
         unsigned Opc16 = 0;
-        if (Opc == TriCore::LD32_w && Off >= 0 && Off <= 60 && (Off & 3) == 0)
+        if (IsW && Off >= 0 && Off <= 60 && (Off & 3) == 0)
           Opc16 = TriCore::LD16_w_a15;
-        else if (Opc == TriCore::LD32_bu && Off >= 0 && Off <= 15)
+        else if (IsBU && Off >= 0 && Off <= 15)
           Opc16 = TriCore::LD16_bu_a15;
-        else if (Opc == TriCore::LD32_h && Off >= 0 && Off <= 30 &&
-                 (Off & 1) == 0)
+        else if (IsH && Off >= 0 && Off <= 30 && (Off & 1) == 0)
           Opc16 = TriCore::LD16_h_a15;
-        else if (Opc == TriCore::LD32_a && Off >= 0 && Off <= 60 &&
-                 (Off & 3) == 0)
+        else if (IsA && Off >= 0 && Off <= 60 && (Off & 3) == 0)
           Opc16 = TriCore::LD16_a_a15;
         if (Opc16) {
           auto MIB = BuildMI(MBB, MI, DL, TII->get(Opc16),
@@ -337,11 +341,11 @@ private:
       if (Off != 0)
         return false;
       unsigned NewOpc = TriCore::LD16_w;
-      if (Opc == TriCore::LD32_bu)
+      if (IsBU)
         NewOpc = TriCore::LD16_bu;
-      else if (Opc == TriCore::LD32_h)
+      else if (IsH)
         NewOpc = TriCore::LD16_h;
-      else if (Opc == TriCore::LD32_a)
+      else if (IsA)
         NewOpc = TriCore::LD16_a;
       auto MIB =
           BuildMI(MBB, MI, DL, TII->get(NewOpc), MI.getOperand(0).getReg())
@@ -352,14 +356,21 @@ private:
     }
 
     case TriCore::ST32_w:
+    case TriCore::ST32_w_bol:
     case TriCore::ST32_b:
+    case TriCore::ST32_b_bol:
     case TriCore::ST32_h:
-    case TriCore::ST32_a: {
+    case TriCore::ST32_h_bol:
+    case TriCore::ST32_a:
+    case TriCore::ST32_a_bol: {
       if (!MI.getOperand(1).isImm())
         return false;
       int64_t Off = MI.getOperand(1).getImm();
-      if (Opc == TriCore::ST32_w &&
-          MI.getOperand(0).getReg() == TriCore::A10 &&
+      bool IsW = (Opc == TriCore::ST32_w || Opc == TriCore::ST32_w_bol);
+      bool IsB = (Opc == TriCore::ST32_b || Opc == TriCore::ST32_b_bol);
+      bool IsH = (Opc == TriCore::ST32_h || Opc == TriCore::ST32_h_bol);
+      bool IsA = (Opc == TriCore::ST32_a || Opc == TriCore::ST32_a_bol);
+      if (IsW && MI.getOperand(0).getReg() == TriCore::A10 &&
           MI.getOperand(2).getReg() == TriCore::D15 &&
           Off >= 0 && Off <= 1020 && (Off & 3) == 0) {
         auto MIB =
@@ -368,8 +379,7 @@ private:
         MI.eraseFromParent();
         return true;
       }
-      if (Opc == TriCore::ST32_a &&
-          MI.getOperand(0).getReg() == TriCore::A10 &&
+      if (IsA && MI.getOperand(0).getReg() == TriCore::A10 &&
           MI.getOperand(2).getReg() == TriCore::A15 &&
           Off >= 0 && Off <= 1020 && (Off & 3) == 0) {
         auto MIB =
@@ -380,15 +390,13 @@ private:
       }
       if (MI.getOperand(0).getReg() == TriCore::A15) {
         unsigned Opc16 = 0;
-        if (Opc == TriCore::ST32_w && Off >= 0 && Off <= 60 && (Off & 3) == 0)
+        if (IsW && Off >= 0 && Off <= 60 && (Off & 3) == 0)
           Opc16 = TriCore::ST16_w_a15;
-        else if (Opc == TriCore::ST32_b && Off >= 0 && Off <= 15)
+        else if (IsB && Off >= 0 && Off <= 15)
           Opc16 = TriCore::ST16_b_a15;
-        else if (Opc == TriCore::ST32_h && Off >= 0 && Off <= 30 &&
-                 (Off & 1) == 0)
+        else if (IsH && Off >= 0 && Off <= 30 && (Off & 1) == 0)
           Opc16 = TriCore::ST16_h_a15;
-        else if (Opc == TriCore::ST32_a && Off >= 0 && Off <= 60 &&
-                 (Off & 3) == 0)
+        else if (IsA && Off >= 0 && Off <= 60 && (Off & 3) == 0)
           Opc16 = TriCore::ST16_a_a15;
         if (Opc16) {
           auto MIB = BuildMI(MBB, MI, DL, TII->get(Opc16))
@@ -402,11 +410,11 @@ private:
       if (Off != 0)
         return false;
       unsigned NewOpc = TriCore::ST16_w;
-      if (Opc == TriCore::ST32_b)
+      if (IsB)
         NewOpc = TriCore::ST16_b;
-      else if (Opc == TriCore::ST32_h)
+      else if (IsH)
         NewOpc = TriCore::ST16_h;
-      else if (Opc == TriCore::ST32_a)
+      else if (IsA)
         NewOpc = TriCore::ST16_a;
       auto MIB = BuildMI(MBB, MI, DL, TII->get(NewOpc))
                      .add(MI.getOperand(0))

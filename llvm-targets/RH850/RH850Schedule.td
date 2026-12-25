@@ -190,3 +190,139 @@ def : InstRW<[WriteG4MHFXUSqrt], (instrs SQRTF_S4)>;
 def : InstRW<[WriteG4MHFXURsqrt], (instrs RSQRTF_S4)>;
 
 } // SchedModel = RH850G4MHModel
+
+//===----------------------------------------------------------------------===//
+// Renesas RH850/G3M & G3KH In-Order Pipeline Scheduling Model
+//===----------------------------------------------------------------------===//
+
+def RH850G3MModel : SchedMachineModel {
+  let IssueWidth = 1;
+  let MicroOpBufferSize = 0;
+  let LoopMicroOpBufferSize = 0;
+  let LoadLatency = 3;
+  let MispredictPenalty = 4;
+  let PostRAScheduler = 1;
+  let CompleteModel = 0;
+}
+
+let SchedModel = RH850G3MModel in {
+
+def G3MInt : ProcResource<1>;
+def G3MLS  : ProcResource<1>;
+def G3MFPU : ProcResource<1>;
+
+def WriteG3MALU   : SchedWriteRes<[G3MInt]> { let Latency = 1; }
+def WriteG3MMul   : SchedWriteRes<[G3MInt]> { let Latency = 3; }
+def WriteG3MDivQ  : SchedWriteRes<[G3MInt]> {
+  let Latency = 12;
+  let ReleaseAtCycles = [12];
+}
+def WriteG3MDiv   : SchedWriteRes<[G3MInt]> {
+  let Latency = 19;
+  let ReleaseAtCycles = [19];
+}
+
+def WriteG3MLoad   : SchedWriteRes<[G3MLS]> { let Latency = 3; }
+def WriteG3MStore  : SchedWriteRes<[G3MLS]> { let Latency = 1; }
+def WriteG3MAtomic : SchedWriteRes<[G3MLS]> {
+  let Latency = 10;
+  let ReleaseAtCycles = [10];
+}
+def WriteG3MBr     : SchedWriteRes<[G3MInt]> { let Latency = 1; }
+
+def WriteG3MFPU    : SchedWriteRes<[G3MFPU]> { let Latency = 4; }
+def WriteG3MFPUCmp : SchedWriteRes<[G3MFPU]> { let Latency = 1; }
+def WriteG3MTRFSR  : SchedWriteRes<[G3MFPU]> { let Latency = 5; }
+def WriteG3MFDivS  : SchedWriteRes<[G3MFPU]> {
+  let Latency = 11;
+  let ReleaseAtCycles = [8];
+}
+def WriteG3MFSqrtS : SchedWriteRes<[G3MFPU]> {
+  let Latency = 17;
+  let ReleaseAtCycles = [14];
+}
+def WriteG3MFPMulD : SchedWriteRes<[G3MFPU]> {
+  let Latency = 7;
+  let ReleaseAtCycles = [4];
+}
+def WriteG3MFDivD  : SchedWriteRes<[G3MFPU]> {
+  let Latency = 19;
+  let ReleaseAtCycles = [16];
+}
+def WriteG3MFSqrtD : SchedWriteRes<[G3MFPU]> {
+  let Latency = 33;
+  let ReleaseAtCycles = [30];
+}
+
+def : InstRW<[WriteG3MALU], (instregex
+  "^NOP16$", "^MOV16_rr$", "^MOV16_ri$", "^MOV48_ri$", "^MOV48_sym$",
+  "^MOVHI32_ri$", "^MOVEA32_ri$",
+  "^ADD16_rr$", "^ADD16_ri$", "^ADDI32_ri$", "^SUB16_rr$", "^SUBR16_rr$",
+  "^SATADD16_rr$", "^SATADD16_ri$", "^SATADD32_rrr$",
+  "^SATSUB16_rr$", "^SATSUB32_rrr$",
+  "^AND16_rr$", "^OR16_rr$", "^XOR16_rr$", "^NOT16_rr$",
+  "^ANDI32_ri$", "^ORI32_ri$", "^XORI32_ri$",
+  "^CMP16_rr$", "^CMP16_ri$", "^TST16_rr$", "^SETF32$",
+  "^CMOV32_rrr$", "^CMOV32_rir$", "^CMOV64_PSEUDO$",
+  "^ADF32_rrr$", "^SBF32_rrr$",
+  "^SHL16_ri$", "^SHR16_ri$", "^SAR16_ri$",
+  "^SHL32_rr$", "^SHR32_rr$", "^SAR32_rr$",
+  "^SHL32_rrr$", "^SHR32_rrr$", "^SAR32_rrr$",
+  "^ROTL32_ri$", "^ROTL32_rr$", "^BINS32$",
+  "^ZXB16$", "^SXB16$", "^ZXH16$", "^SXH16$",
+  "^BSW32_r$", "^BSH32_r$", "^HSW32_r$", "^HSH32_r$",
+  "^SCH0R32_r$", "^SCH1R32_r$", "^SCH0L32_r$", "^SCH1L32_r$",
+  "^CLL$", "^SYNCM$", "^SYNCP$", "^SYNCI$", "^SYNCE$",
+  "^DI$", "^EI$", "^TRAP32$", "^FETRAP16$", "^SYSCALL32$",
+  "^RIE16$", "^HALT$", "^SNOOZE$", "^LDSR$", "^STSR$",
+  "^CACHE$", "^PREF$", "^RESBANK$"
+)>;
+
+def : InstRW<[WriteG3MMul], (instrs MUL32_rr, MUL32_rrr, MULU32_rrr, MAC32, MACU32)>;
+def : InstRW<[WriteG3MDiv], (instrs DIV32_rr, DIVU32_rr)>;
+def : InstRW<[WriteG3MDivQ], (instrs DIVQ32_rr, DIVQU32_rr)>;
+
+def : InstRW<[WriteG3MLoad], (instregex
+  "^SLD16_", "^LD32_", "^LD48_dw$", "^DISPOSE32",
+  "^POPSP$", "^LDM_MP$", "^LDM_GSR$"
+)>;
+
+def : InstRW<[WriteG3MStore], (instregex
+  "^SST16_", "^ST32_", "^ST48_dw$", "^PREPARE32$",
+  "^PUSHSP$", "^STM_MP$", "^STM_GSR$"
+)>;
+
+def : InstRW<[WriteG3MAtomic], (instrs
+  LDL_W, LDL_BU, LDL_HU, STC_W, STC_B, STC_H
+)>;
+
+def : InstRW<[WriteG3MBr], (instrs
+  JMP_r, RET_LP,
+  BV16, BLTU16, BEQ16, BNH16, BN16, BR16, BLT16, BLE16,
+  BNV16, BGEU16, BNE16, BH16, BP16, BSA16, BGE16, BGT16,
+  BV32, BLTU32, BEQ32, BNH32, BN32, BR32, BLT32, BLE32,
+  BNV32, BGEU32, BNE32, BH32, BP32, BSA32, BGE32, BGT32,
+  JR32, JARL32_call, JARL32_r, EIRET, FERET, CALLT16, CTRET32
+)>;
+
+def : InstRW<[WriteG3MFPU], (instrs
+  ADDF32_rr, SUBF32_rr, MULF32_rr, MINF_S32_rr, MAXF_S32_rr,
+  FMAF_S32_rrr, FMSF_S32_rrr, FNMAF_S32_rrr, FNMSF_S32_rrr,
+  ABSF_S32_r, NEGF_S32_r, CMOVF_S32,
+  TRNCF_SW32_r, CVTF_WS32_r, TRNCF_SUW32_r, CVTF_UWS32_r,
+  ADDF_D32_rr, SUBF_D32_rr, MINF_D32_rr, MAXF_D32_rr,
+  ABSF_D32_r, NEGF_D32_r, CMOVF_D32,
+  CVTF_SD32_r, CVTF_DS32_r, CVTF_WD32_r, CVTF_UWD32_r,
+  TRNCF_DW32_r, TRNCF_DUW32_r, CVTF_LD32_r, CVTF_ULD32_r,
+  TRNCF_DL32_r, TRNCF_DUL32_r
+)>;
+
+def : InstRW<[WriteG3MFPUCmp], (instrs CMPF_S32, CMPF_D32)>;
+def : InstRW<[WriteG3MTRFSR], (instrs TRFSR32)>;
+def : InstRW<[WriteG3MFDivS], (instrs DIVF32_rr)>;
+def : InstRW<[WriteG3MFSqrtS], (instrs SQRTF_S32_r)>;
+def : InstRW<[WriteG3MFPMulD], (instrs MULF_D32_rr)>;
+def : InstRW<[WriteG3MFDivD], (instrs DIVF_D32_rr)>;
+def : InstRW<[WriteG3MFSqrtD], (instrs SQRTF_D32_r)>;
+
+} // SchedModel = RH850G3MModel

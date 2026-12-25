@@ -162,6 +162,25 @@ public:
                          CurDAG->getTargetConstant(Lo, dl, MVT::i32)));
       return;
     }
+    case ISD::SDIVREM:
+    case ISD::UDIVREM: {
+      unsigned Opc = (N->getOpcode() == ISD::SDIVREM) ? TriCore::DIV32_rr
+                                                      : TriCore::DIVU32_rr;
+      SDNode *Div = CurDAG->getMachineNode(Opc, dl, MVT::Untyped,
+                                           N->getOperand(0), N->getOperand(1));
+      SDNode *Quot = CurDAG->getMachineNode(
+          TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
+          {SDValue(Div, 0),
+           CurDAG->getTargetConstant(TriCore::subreg_even, dl, MVT::i32)});
+      SDNode *Rem = CurDAG->getMachineNode(
+          TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
+          {SDValue(Div, 0),
+           CurDAG->getTargetConstant(TriCore::subreg_odd, dl, MVT::i32)});
+      ReplaceUses(SDValue(N, 0), SDValue(Quot, 0));
+      ReplaceUses(SDValue(N, 1), SDValue(Rem, 0));
+      CurDAG->RemoveDeadNode(N);
+      return;
+    }
     case ISD::SMUL_LOHI:
     case ISD::UMUL_LOHI: {
       unsigned Opc = (N->getOpcode() == ISD::SMUL_LOHI) ? TriCore::MUL64_rr
@@ -373,6 +392,46 @@ public:
       ReplaceUses(SDValue(N, 0), SDValue(Lo, 0));
       ReplaceUses(SDValue(N, 1), SDValue(Hi, 0));
       CurDAG->RemoveDeadNode(N);
+      return;
+    }
+    case TriCoreISD::BUILD_PAIR64: {
+      SDNode *Pair = CurDAG->getMachineNode(
+          TargetOpcode::REG_SEQUENCE, dl, MVT::Untyped,
+          {CurDAG->getTargetConstant(TriCore::ExtRegsRegClassID, dl, MVT::i32),
+           N->getOperand(0),
+           CurDAG->getTargetConstant(TriCore::subreg_even, dl, MVT::i32),
+           N->getOperand(1),
+           CurDAG->getTargetConstant(TriCore::subreg_odd, dl, MVT::i32)});
+      ReplaceNode(N, Pair);
+      return;
+    }
+    case TriCoreISD::SPLIT_PAIR64: {
+      SDValue Src = N->getOperand(0);
+      if (!SDValue(N, 0).use_empty()) {
+        SDNode *Lo = CurDAG->getMachineNode(
+            TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
+            {Src, CurDAG->getTargetConstant(TriCore::subreg_even, dl,
+                                            MVT::i32)});
+        ReplaceUses(SDValue(N, 0), SDValue(Lo, 0));
+      }
+      if (!SDValue(N, 1).use_empty()) {
+        SDNode *Hi = CurDAG->getMachineNode(
+            TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
+            {Src, CurDAG->getTargetConstant(TriCore::subreg_odd, dl,
+                                            MVT::i32)});
+        ReplaceUses(SDValue(N, 1), SDValue(Hi, 0));
+      }
+      CurDAG->RemoveDeadNode(N);
+      return;
+    }
+    case TriCoreISD::F64_TO_PAIR:
+    case TriCoreISD::PAIR_TO_F64: {
+      SDNode *Copy = CurDAG->getMachineNode(
+          TargetOpcode::COPY_TO_REGCLASS, dl, N->getValueType(0),
+          {N->getOperand(0),
+           CurDAG->getTargetConstant(TriCore::ExtRegsRegClassID, dl,
+                                     MVT::i32)});
+      ReplaceNode(N, Copy);
       return;
     }
     case ISD::LOAD: {
