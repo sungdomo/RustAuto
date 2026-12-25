@@ -1,43 +1,79 @@
 use rustauto_stack_analyzer::{
-    AnalyzerConfig, IsrSpec, analyze_elf_with_config, parse_config_json, render_csv, render_dot,
-    render_json, render_sarif,
+    AnalyzerConfig, IsrSpec, analyze_elf_with_config, parse_config_json, parse_indirect_bounds,
+    render_csv, render_dot, render_json, render_sarif,
 };
 use std::env;
 use std::fs;
 use std::process;
 
-fn usage() -> ! {
-    eprintln!(
-        "Usage: rustauto-stack-analyzer <elf32> [--config <file.json>] [--entry <sym>]... \
-         [--isr <sym>:<prio>]... [--max-stack <bytes>] [--max-csa <frames>] \
-         [--indirect-calls <file>] [--strict] [--json] [--dot <path>] \
-         [--csv <path>] [--sarif <path>]"
-    );
-    process::exit(2);
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CliArgs {
+    elf_path: String,
+    config_path: Option<String>,
+    entries: Vec<String>,
+    isrs: Vec<IsrSpec>,
+    max_stack: Option<u64>,
+    max_csa: Option<u64>,
+    indirect_path: Option<String>,
+    dot_path: Option<String>,
+    csv_path: Option<String>,
+    sarif_path: Option<String>,
+    strict: bool,
+    as_json: bool,
 }
 
-fn parse_indirect_lines(spec: &str, cfg: &mut AnalyzerConfig) {
-    for line in spec.lines() {
-        let trimmed = line.split('#').next().unwrap_or("").trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some((caller, callees)) = trimmed.split_once(':') {
-            let entry = cfg.indirect_calls.entry(caller.trim().to_string()).or_default();
-            for c in callees.split(',') {
-                let cn = c.trim();
-                if !cn.is_empty() {
-                    entry.insert(cn.to_string());
-                }
-            }
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliOutcome {
+    Help,
+    Run(Box<CliArgs>),
 }
 
-fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+fn help_text() -> &'static str {
+    "\
+Usage: rustauto-stack-analyzer <elf32> [OPTIONS]
+
+Static worst-case stack-usage, TriCore CSA frame, and call-graph analyzer
+for TriCore (EM_TRICORE) and RH850 (EM_V800) ELF32 binaries.
+
+Arguments:
+  <elf32>                   Path to ELF32 object or executable
+
+Options:
+  --config <file.json>      Load JSON analyzer configuration manifest
+  --entry <sym>             Add entry-point symbol (repeatable)
+  --isr <sym>:<prio>        Add ISR symbol and numeric priority (repeatable)
+  --max-stack <bytes>       Fail if worst-case stack exceeds <bytes>
+  --max-csa <frames>        Fail if worst-case TriCore CSA frames exceed <frames>
+  --indirect-calls <file>   Load indirect-call bounds ('caller[@offset]: callee1, callee2')
+  --dot <path>              Write Graphviz DOT call graph to <path>
+  --csv <path>              Write deterministic CSV audit report to <path>
+  --sarif <path>            Write deterministic SARIF 2.1.0 audit report to <path>
+  --strict                  Fail on recursion, unresolved indirect calls, unknown or dynamic frames
+  --json                    Emit machine-readable JSON report to stdout
+  -h, --help                Print this help message and exit 0
+
+Exit codes:
+  0  Analysis passed (or --help displayed)
+  1  File, config, symbol validation, strict, or budget error
+  2  Invalid command-line arguments
+"
+}
+
+fn next_value<'a>(
+    args: &'a [String],
+    i: &mut usize,
+    flag: &str,
+    expected: &str,
+) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for {flag} (expected {expected})"))
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliOutcome, String> {
     if args.is_empty() {
-        usage();
+        return Err("missing required <elf32> input file".to_string());
     }
 
     let mut elf_path: Option<String> = None;
@@ -56,68 +92,129 @@ fn main() {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--help" | "-h" => return Ok(CliOutcome::Help),
             "--config" => {
-                i += 1;
-                config_path = Some(args.get(i).cloned().unwrap_or_else(|| usage()));
+                config_path = Some(next_value(args, &mut i, "--config", "<file.json>")?.to_string());
             }
             "--entry" => {
-                i += 1;
-                entries.push(args.get(i).cloned().unwrap_or_else(|| usage()));
+                entries.push(next_value(args, &mut i, "--entry", "<sym>")?.to_string());
             }
             "--isr" => {
-                i += 1;
-                let spec = args.get(i).unwrap_or_else(|| usage());
-                let (sym, prio_s) = spec.split_once(':').unwrap_or_else(|| usage());
-                let priority: u32 = prio_s.parse().unwrap_or_else(|_| usage());
+                let spec = next_value(args, &mut i, "--isr", "<sym>:<prio>")?;
+                let Some((sym, prio_s)) = spec.split_once(':') else {
+                    return Err(format!(
+                        "invalid --isr value '{spec}': expected '<sym>:<prio>'"
+                    ));
+                };
+                if sym.trim().is_empty() {
+                    return Err(format!(
+                        "invalid --isr value '{spec}': symbol name before ':' cannot be empty"
+                    ));
+                }
+                let priority: u32 = prio_s.parse().map_err(|_| {
+                    format!(
+                        "invalid --isr priority '{prio_s}' in '{spec}': expected unsigned 32-bit integer"
+                    )
+                })?;
                 isrs.push(IsrSpec {
                     symbol: sym.to_string(),
                     priority,
                 });
             }
             "--max-stack" => {
-                i += 1;
-                let v = args.get(i).unwrap_or_else(|| usage());
-                max_stack = Some(v.parse().unwrap_or_else(|_| usage()));
+                let v = next_value(args, &mut i, "--max-stack", "<bytes>")?;
+                let parsed: u64 = v.parse().map_err(|_| {
+                    format!("invalid --max-stack value '{v}': expected non-negative integer")
+                })?;
+                max_stack = Some(parsed);
             }
             "--max-csa" => {
-                i += 1;
-                let v = args.get(i).unwrap_or_else(|| usage());
-                max_csa = Some(v.parse().unwrap_or_else(|_| usage()));
+                let v = next_value(args, &mut i, "--max-csa", "<frames>")?;
+                let parsed: u64 = v.parse().map_err(|_| {
+                    format!("invalid --max-csa value '{v}': expected non-negative integer")
+                })?;
+                max_csa = Some(parsed);
             }
             "--indirect-calls" => {
-                i += 1;
-                indirect_path = Some(args.get(i).cloned().unwrap_or_else(|| usage()));
+                indirect_path =
+                    Some(next_value(args, &mut i, "--indirect-calls", "<file>")?.to_string());
             }
             "--dot" => {
-                i += 1;
-                dot_path = Some(args.get(i).cloned().unwrap_or_else(|| usage()));
+                dot_path = Some(next_value(args, &mut i, "--dot", "<path>")?.to_string());
             }
             "--csv" => {
-                i += 1;
-                csv_path = Some(args.get(i).cloned().unwrap_or_else(|| usage()));
+                csv_path = Some(next_value(args, &mut i, "--csv", "<path>")?.to_string());
             }
             "--sarif" => {
-                i += 1;
-                sarif_path = Some(args.get(i).cloned().unwrap_or_else(|| usage()));
+                sarif_path = Some(next_value(args, &mut i, "--sarif", "<path>")?.to_string());
             }
             "--strict" => strict = true,
             "--json" => as_json = true,
-            "--help" | "-h" => usage(),
-            other if !other.starts_with('-') && elf_path.is_none() => {
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag '{other}'"));
+            }
+            other => {
+                if let Some(existing) = &elf_path {
+                    return Err(format!(
+                        "unexpected positional argument '{other}' (ELF path already set to '{existing}')"
+                    ));
+                }
                 elf_path = Some(other.to_string());
             }
-            _ => usage(),
         }
         i += 1;
     }
 
-    let elf_path = elf_path.unwrap_or_else(|| usage());
-    let bytes = fs::read(&elf_path).unwrap_or_else(|e| {
-        eprintln!("error reading {elf_path}: {e}");
+    let Some(elf_path) = elf_path else {
+        return Err("missing required <elf32> input file".to_string());
+    };
+
+    Ok(CliOutcome::Run(Box::new(CliArgs {
+        elf_path,
+        config_path,
+        entries,
+        isrs,
+        max_stack,
+        max_csa,
+        indirect_path,
+        dot_path,
+        csv_path,
+        sarif_path,
+        strict,
+        as_json,
+    })))
+}
+
+fn format_scc_chain(scc: &[String]) -> String {
+    match scc {
+        [] => String::new(),
+        [single] => format!("{single} -> {single}"),
+        many => format!("{} -> {}", many.join(" -> "), many[0]),
+    }
+}
+
+fn main() {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let cli = match parse_cli_args(&raw_args) {
+        Ok(CliOutcome::Help) => {
+            print!("{}", help_text());
+            return;
+        }
+        Ok(CliOutcome::Run(cli)) => cli,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            eprintln!("Usage: rustauto-stack-analyzer <elf32> [OPTIONS]");
+            eprintln!("Try 'rustauto-stack-analyzer --help' for more information.");
+            process::exit(2);
+        }
+    };
+
+    let bytes = fs::read(&cli.elf_path).unwrap_or_else(|e| {
+        eprintln!("error reading {}: {e}", cli.elf_path);
         process::exit(1);
     });
 
-    let mut cfg = if let Some(cp) = config_path {
+    let mut cfg = if let Some(cp) = cli.config_path {
         let raw = fs::read_to_string(&cp).unwrap_or_else(|e| {
             eprintln!("error reading config {cp}: {e}");
             process::exit(1);
@@ -130,48 +227,54 @@ fn main() {
         AnalyzerConfig::default()
     };
 
-    cfg.entries.extend(entries);
-    cfg.isrs.extend(isrs);
-    if let Some(p) = indirect_path {
+    cfg.entries.extend(cli.entries);
+    cfg.isrs.extend(cli.isrs);
+    if let Some(p) = cli.indirect_path {
         let raw = fs::read_to_string(&p).unwrap_or_else(|e| {
             eprintln!("error reading indirect-calls file {p}: {e}");
             process::exit(1);
         });
-        parse_indirect_lines(&raw, &mut cfg);
+        let parsed = parse_indirect_bounds(&raw).unwrap_or_else(|e| {
+            eprintln!("indirect-calls parse error in {p}: {e}");
+            process::exit(1);
+        });
+        for (caller, callees) in parsed {
+            cfg.indirect_calls.entry(caller).or_default().extend(callees);
+        }
     }
-    if max_stack.is_some() {
-        cfg.max_stack = max_stack;
+    if cli.max_stack.is_some() {
+        cfg.max_stack = cli.max_stack;
     }
-    if max_csa.is_some() {
-        cfg.max_csa = max_csa;
+    if cli.max_csa.is_some() {
+        cfg.max_csa = cli.max_csa;
     }
-    cfg.strict |= strict;
+    cfg.strict |= cli.strict;
 
     let report = analyze_elf_with_config(&bytes, &cfg).unwrap_or_else(|e| {
         eprintln!("analysis error: {e}");
         process::exit(1);
     });
 
-    if let Some(dp) = dot_path {
+    if let Some(dp) = cli.dot_path {
         fs::write(&dp, render_dot(&report)).unwrap_or_else(|e| {
             eprintln!("error writing DOT {dp}: {e}");
             process::exit(1);
         });
     }
-    if let Some(cp) = csv_path {
+    if let Some(cp) = cli.csv_path {
         fs::write(&cp, render_csv(&report)).unwrap_or_else(|e| {
             eprintln!("error writing CSV {cp}: {e}");
             process::exit(1);
         });
     }
-    if let Some(sp) = sarif_path {
-        fs::write(&sp, render_sarif(&report, Some(&elf_path))).unwrap_or_else(|e| {
+    if let Some(sp) = cli.sarif_path {
+        fs::write(&sp, render_sarif(&report, Some(&cli.elf_path))).unwrap_or_else(|e| {
             eprintln!("error writing SARIF {sp}: {e}");
             process::exit(1);
         });
     }
 
-    if as_json {
+    if cli.as_json {
         print!("{}", render_json(&report));
     } else {
         println!(
@@ -187,6 +290,12 @@ fn main() {
             report.system_worst_stack_bytes,
             report.system_worst_csa_frames
         );
+        for scc in &report.recursive_sccs {
+            println!("  recursive_scc={}", format_scc_chain(scc));
+        }
+        for caller in &report.unresolved_indirect_callers {
+            println!("  unresolved_indirect_caller={caller}");
+        }
         for e in &report.entries {
             println!(
                 "  entry={} worst_stack={} B worst_csa={} (upper={} lower={}) cycle={} \
@@ -221,6 +330,25 @@ fn main() {
     if cfg.strict {
         if !report.recursive_sccs.is_empty() || !report.unresolved_indirect_callers.is_empty() {
             eprintln!("strict check failed: recursion or unresolved indirect calls detected");
+            if !report.recursive_sccs.is_empty() {
+                let chains: Vec<String> = report
+                    .recursive_sccs
+                    .iter()
+                    .map(|scc| format_scc_chain(scc))
+                    .collect();
+                eprintln!(
+                    "  recursive SCCs ({}): {}",
+                    chains.len(),
+                    chains.join("; ")
+                );
+            }
+            if !report.unresolved_indirect_callers.is_empty() {
+                eprintln!(
+                    "  unresolved indirect callers ({}): {}",
+                    report.unresolved_indirect_callers.len(),
+                    report.unresolved_indirect_callers.join(", ")
+                );
+            }
             failed = true;
         }
         if !report.unknown_frame_functions.is_empty() {
@@ -276,5 +404,118 @@ fn main() {
     }
     if failed {
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn test_parse_cli_help_flags() {
+        assert_eq!(parse_cli_args(&s(&["--help"])), Ok(CliOutcome::Help));
+        assert_eq!(parse_cli_args(&s(&["-h"])), Ok(CliOutcome::Help));
+        assert_eq!(
+            parse_cli_args(&s(&["app.elf", "--help"])),
+            Ok(CliOutcome::Help)
+        );
+        assert!(help_text().contains("--max-stack"));
+        assert!(help_text().contains("--strict"));
+    }
+
+    #[test]
+    fn test_parse_cli_valid_args() {
+        let out = parse_cli_args(&s(&[
+            "fw.elf",
+            "--config",
+            "cfg.json",
+            "--entry",
+            "rust_main",
+            "--isr",
+            "isr_fast:8",
+            "--max-stack",
+            "2048",
+            "--max-csa",
+            "12",
+            "--indirect-calls",
+            "ind.txt",
+            "--dot",
+            "out.dot",
+            "--csv",
+            "out.csv",
+            "--sarif",
+            "out.sarif",
+            "--strict",
+            "--json",
+        ]))
+        .unwrap();
+
+        assert_eq!(
+            out,
+            CliOutcome::Run(Box::new(CliArgs {
+                elf_path: "fw.elf".to_string(),
+                config_path: Some("cfg.json".to_string()),
+                entries: vec!["rust_main".to_string()],
+                isrs: vec![IsrSpec {
+                    symbol: "isr_fast".to_string(),
+                    priority: 8,
+                }],
+                max_stack: Some(2048),
+                max_csa: Some(12),
+                indirect_path: Some("ind.txt".to_string()),
+                dot_path: Some("out.dot".to_string()),
+                csv_path: Some("out.csv".to_string()),
+                sarif_path: Some("out.sarif".to_string()),
+                strict: true,
+                as_json: true,
+            }))
+        );
+    }
+
+    #[test]
+    fn test_parse_cli_errors() {
+        let err = parse_cli_args(&s(&[])).unwrap_err();
+        assert!(err.contains("missing required <elf32>"), "err={err}");
+
+        let err = parse_cli_args(&s(&["fw.elf", "--bogus"])).unwrap_err();
+        assert!(err.contains("unknown flag '--bogus'"), "err={err}");
+
+        let err = parse_cli_args(&s(&["fw.elf", "--entry"])).unwrap_err();
+        assert!(err.contains("missing value for --entry"), "err={err}");
+
+        let err = parse_cli_args(&s(&["fw.elf", "--isr", "foo"])).unwrap_err();
+        assert!(err.contains("invalid --isr value 'foo'"), "err={err}");
+
+        let err = parse_cli_args(&s(&["fw.elf", "--isr", ":4"])).unwrap_err();
+        assert!(err.contains("cannot be empty"), "err={err}");
+
+        let err = parse_cli_args(&s(&["fw.elf", "--isr", "isr_a:notnum"])).unwrap_err();
+        assert!(err.contains("invalid --isr priority 'notnum'"), "err={err}");
+
+        let err = parse_cli_args(&s(&["fw.elf", "--max-stack", "abc"])).unwrap_err();
+        assert!(err.contains("invalid --max-stack value 'abc'"), "err={err}");
+
+        let err = parse_cli_args(&s(&["fw.elf", "--max-csa", "-1"])).unwrap_err();
+        assert!(err.contains("invalid --max-csa value '-1'"), "err={err}");
+
+        let err = parse_cli_args(&s(&["fw.elf", "extra.elf"])).unwrap_err();
+        assert!(
+            err.contains("unexpected positional argument 'extra.elf'"),
+            "err={err}"
+        );
+    }
+
+    #[test]
+    fn test_format_scc_chain() {
+        assert_eq!(format_scc_chain(&[]), "");
+        assert_eq!(format_scc_chain(&s(&["self_rec"])), "self_rec -> self_rec");
+        assert_eq!(
+            format_scc_chain(&s(&["alpha", "beta"])),
+            "alpha -> beta -> alpha"
+        );
     }
 }

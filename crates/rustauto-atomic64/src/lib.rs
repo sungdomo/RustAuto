@@ -12,6 +12,46 @@ fn lock_bucket(addr: usize) -> &'static AtomicU32 {
     &LOCKS[(addr >> 3) & (LOCK_BUCKETS - 1)]
 }
 
+#[cfg(target_arch = "rh850")]
+mod rh850_irq {
+    //! Mirrors `rustauto_rh850::{PSW_ID_MASK, disable_and_save, restore, syncm}`
+    //! so `rustauto-atomic64` remains `#![no_std]` with zero external crate
+    //! dependencies when built ahead of HAL crates in the sysroot.
+
+    /// `PSW.ID` (bit 5): EI-level interrupt disable flag (`1` = disabled, `0` = enabled).
+    const PSW_ID_MASK: u32 = 1 << 5;
+
+    #[inline(always)]
+    pub(super) unsafe fn disable_and_save() -> u32 {
+        let saved: u32;
+        unsafe {
+            core::arch::asm!(
+                "stsr 5, {saved}, 0",
+                "di",
+                saved = out(reg) saved,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        saved
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn restore(saved: u32) {
+        if (saved & PSW_ID_MASK) == 0 {
+            unsafe {
+                core::arch::asm!("ei", options(nomem, nostack, preserves_flags));
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn syncm() {
+        unsafe {
+            core::arch::asm!("syncm", options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
 #[inline(always)]
 unsafe fn irq_save_disable() -> u32 {
     #[cfg(target_arch = "tricore")]
@@ -27,14 +67,8 @@ unsafe fn irq_save_disable() -> u32 {
     }
     #[cfg(target_arch = "rh850")]
     unsafe {
-        let saved: u32;
-        core::arch::asm!(
-            "stsr 5, {saved}, 0",
-            "di",
-            "syncm",
-            saved = out(reg) saved,
-            options(nomem, preserves_flags)
-        );
+        let saved = rh850_irq::disable_and_save();
+        rh850_irq::syncm();
         saved
     }
     #[cfg(not(any(target_arch = "tricore", target_arch = "rh850")))]
@@ -56,10 +90,8 @@ unsafe fn irq_restore(saved: u32) {
     }
     #[cfg(target_arch = "rh850")]
     unsafe {
-        core::arch::asm!("syncm", options(nomem, preserves_flags));
-        if (saved & 0x20) == 0 {
-            core::arch::asm!("ei", options(nomem, preserves_flags));
-        }
+        rh850_irq::syncm();
+        rh850_irq::restore(saved);
     }
     #[cfg(not(any(target_arch = "tricore", target_arch = "rh850")))]
     {
@@ -82,16 +114,28 @@ unsafe fn with_critical_section<R>(addr: usize, f: impl FnOnce() -> R) -> R {
     ret
 }
 
+/// Atomic 64-bit load libcall (`__atomic_load_8`).
+///
+/// # Safety
+/// `ptr` must be valid for 8-byte aligned reads.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __atomic_load_8(ptr: *const u64, _order: i32) -> u64 {
     unsafe { with_critical_section(ptr as usize, || ptr.read_volatile()) }
 }
 
+/// Atomic 64-bit store libcall (`__atomic_store_8`).
+///
+/// # Safety
+/// `ptr` must be valid for 8-byte aligned writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __atomic_store_8(ptr: *mut u64, val: u64, _order: i32) {
     unsafe { with_critical_section(ptr as usize, || ptr.write_volatile(val)) }
 }
 
+/// Atomic 64-bit exchange libcall (`__atomic_exchange_8`).
+///
+/// # Safety
+/// `ptr` must be valid for 8-byte aligned reads and writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __atomic_exchange_8(ptr: *mut u64, val: u64, _order: i32) -> u64 {
     unsafe {
@@ -103,6 +147,11 @@ pub unsafe extern "C" fn __atomic_exchange_8(ptr: *mut u64, val: u64, _order: i3
     }
 }
 
+/// Atomic 64-bit compare-exchange libcall (`__atomic_compare_exchange_8`).
+///
+/// # Safety
+/// `ptr` and `expected` must be valid for 8-byte aligned reads and writes and
+/// must not alias each other.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __atomic_compare_exchange_8(
     ptr: *mut u64,
@@ -126,6 +175,10 @@ pub unsafe extern "C" fn __atomic_compare_exchange_8(
     }
 }
 
+/// Atomic 64-bit fetch-add libcall (`__atomic_fetch_add_8`).
+///
+/// # Safety
+/// `ptr` must be valid for 8-byte aligned reads and writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __atomic_fetch_add_8(ptr: *mut u64, val: u64, _order: i32) -> u64 {
     unsafe {
@@ -137,6 +190,10 @@ pub unsafe extern "C" fn __atomic_fetch_add_8(ptr: *mut u64, val: u64, _order: i
     }
 }
 
+/// Atomic 64-bit fetch-sub libcall (`__atomic_fetch_sub_8`).
+///
+/// # Safety
+/// `ptr` must be valid for 8-byte aligned reads and writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __atomic_fetch_sub_8(ptr: *mut u64, val: u64, _order: i32) -> u64 {
     unsafe {
@@ -148,6 +205,10 @@ pub unsafe extern "C" fn __atomic_fetch_sub_8(ptr: *mut u64, val: u64, _order: i
     }
 }
 
+/// Atomic 64-bit fetch-and libcall (`__atomic_fetch_and_8`).
+///
+/// # Safety
+/// `ptr` must be valid for 8-byte aligned reads and writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __atomic_fetch_and_8(ptr: *mut u64, val: u64, _order: i32) -> u64 {
     unsafe {
@@ -159,6 +220,10 @@ pub unsafe extern "C" fn __atomic_fetch_and_8(ptr: *mut u64, val: u64, _order: i
     }
 }
 
+/// Atomic 64-bit fetch-or libcall (`__atomic_fetch_or_8`).
+///
+/// # Safety
+/// `ptr` must be valid for 8-byte aligned reads and writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __atomic_fetch_or_8(ptr: *mut u64, val: u64, _order: i32) -> u64 {
     unsafe {
@@ -170,6 +235,10 @@ pub unsafe extern "C" fn __atomic_fetch_or_8(ptr: *mut u64, val: u64, _order: i3
     }
 }
 
+/// Atomic 64-bit fetch-xor libcall (`__atomic_fetch_xor_8`).
+///
+/// # Safety
+/// `ptr` must be valid for 8-byte aligned reads and writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __atomic_fetch_xor_8(ptr: *mut u64, val: u64, _order: i32) -> u64 {
     unsafe {
