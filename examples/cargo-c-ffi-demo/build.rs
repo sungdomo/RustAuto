@@ -1,87 +1,109 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
+struct RustAutoToolchain {
+    bin_dir: Option<PathBuf>,
+    clang_triple: &'static str,
+    cpu: &'static str,
+}
+
+impl RustAutoToolchain {
+    const TARGET_MAP: &'static [(&'static str, &'static str, &'static str)] = &[
+        ("tricore-tc162", "tricore-unknown-none-eabi", "tc37x"),
+        ("tricore-tc18", "tricore-unknown-none-eabi", "tc49x"),
+        ("rh850-g3m", "rh850-unknown-none-eabi", "rh850g3m"),
+        ("rh850-g4mh", "rh850-unknown-none-eabi", "rh850g4mh"),
+    ];
+
+    fn discover(target: &str) -> Self {
+        let &(_, clang_triple, cpu) = Self::TARGET_MAP
+            .iter()
+            .find(|&&(prefix, _, _)| target.starts_with(prefix))
+            .unwrap_or_else(|| panic!("Unsupported target for cargo-c-ffi-demo: {target}"));
+
+        Self {
+            bin_dir: Self::resolve_bin_dir(),
+            clang_triple,
+            cpu,
+        }
+    }
+
+    fn resolve_bin_dir() -> Option<PathBuf> {
+        if let Ok(dir) = env::var("RUSTAUTO_TOOLCHAIN_DIR") {
+            return Some(PathBuf::from(dir).join("bin"));
+        }
+        if let Ok(rustc) = env::var("RUSTC") {
+            let rustc_path = PathBuf::from(&rustc);
+            if let Some(parent) = rustc_path.parent() {
+                if parent.join("clang").is_file() {
+                    return Some(parent.to_path_buf());
+                }
+            }
+            if let Ok(out) = Command::new(&rustc_path).args(["--print", "sysroot"]).output() {
+                if out.status.success() {
+                    let sysroot = String::from_utf8_lossy(&out.stdout);
+                    let bin = PathBuf::from(sysroot.trim()).join("bin");
+                    if bin.join("clang").is_file() {
+                        return Some(bin);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn tool(&self, name: &str) -> PathBuf {
+        match &self.bin_dir {
+            Some(dir) => dir.join(name),
+            None => PathBuf::from(name),
+        }
+    }
+
+    fn compile(&self, compiler: &str, flags: &[&str], src: &str, out: &Path) {
+        let status = Command::new(self.tool(compiler))
+            .arg(format!("--target={}", self.clang_triple))
+            .arg(format!("-mcpu={}", self.cpu))
+            .args(flags)
+            .args(["-ffreestanding", "-O2", "-g", "-Wall", "-Werror", "-c", src, "-o"])
+            .arg(out)
+            .status()
+            .unwrap_or_else(|e| panic!("failed to invoke {compiler}: {e}"));
+        assert!(status.success(), "{compiler} failed for {src}");
+    }
+
+    fn archive(&self, out: &Path, objs: &[&Path]) {
+        let status = Command::new(self.tool("llvm-ar"))
+            .arg("rcsD")
+            .arg(out)
+            .args(objs)
+            .status()
+            .expect("failed to invoke llvm-ar");
+        assert!(status.success(), "llvm-ar failed");
+    }
+}
+
 fn main() {
+    println!("cargo:rerun-if-env-changed=RUSTAUTO_TOOLCHAIN_DIR");
     println!("cargo:rerun-if-changed=csrc/sensor_c.c");
     println!("cargo:rerun-if-changed=csrc/ctrl_cpp.cpp");
 
     let target = env::var("TARGET").expect("TARGET not set");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
-
-    let tc_bin = if let Ok(dir) = env::var("RUSTAUTO_TOOLCHAIN_DIR") {
-        PathBuf::from(dir).join("bin")
-    } else {
-        let rustc = PathBuf::from(env::var("RUSTC").expect("RUSTC not set"));
-        rustc
-            .parent()
-            .expect("rustc parent dir")
-            .to_path_buf()
-    };
-
-    let (clang_triple, cpu) = match target.as_str() {
-        t if t.starts_with("tricore-tc162") => ("tricore-unknown-none-eabi", "tc37x"),
-        t if t.starts_with("tricore-tc18") => ("tricore-unknown-none-eabi", "tc49x"),
-        t if t.starts_with("rh850-g3m") => ("rh850-unknown-none-eabi", "rh850g3m"),
-        t if t.starts_with("rh850-g4mh") => ("rh850-unknown-none-eabi", "rh850g4mh"),
-        other => panic!("Unsupported target for cargo-c-ffi-demo: {other}"),
-    };
-
-    let clang = tc_bin.join("clang");
-    let clangxx = tc_bin.join("clang++");
-    let llvm_ar = tc_bin.join("llvm-ar");
+    let tc = RustAutoToolchain::discover(&target);
 
     let obj_c = out_dir.join("sensor_c.o");
     let obj_cpp = out_dir.join("ctrl_cpp.o");
     let lib_a = out_dir.join("libmixed_native.a");
 
-    let st_c = Command::new(&clang)
-        .args([
-            &format!("--target={clang_triple}"),
-            &format!("-mcpu={cpu}"),
-            "-ffreestanding",
-            "-O2",
-            "-g",
-            "-Wall",
-            "-Werror",
-            "-c",
-            "csrc/sensor_c.c",
-            "-o",
-        ])
-        .arg(&obj_c)
-        .status()
-        .expect("failed to invoke clang");
-    assert!(st_c.success(), "clang failed for sensor_c.c");
-
-    let st_cpp = Command::new(&clangxx)
-        .args([
-            &format!("--target={clang_triple}"),
-            &format!("-mcpu={cpu}"),
-            "-std=c++17",
-            "-ffreestanding",
-            "-fno-exceptions",
-            "-fno-rtti",
-            "-O2",
-            "-g",
-            "-Wall",
-            "-Werror",
-            "-c",
-            "csrc/ctrl_cpp.cpp",
-            "-o",
-        ])
-        .arg(&obj_cpp)
-        .status()
-        .expect("failed to invoke clang++");
-    assert!(st_cpp.success(), "clang++ failed for ctrl_cpp.cpp");
-
-    let st_ar = Command::new(&llvm_ar)
-        .arg("rcsD")
-        .arg(&lib_a)
-        .arg(&obj_c)
-        .arg(&obj_cpp)
-        .status()
-        .expect("failed to invoke llvm-ar");
-    assert!(st_ar.success(), "llvm-ar failed");
+    tc.compile("clang", &[], "csrc/sensor_c.c", &obj_c);
+    tc.compile(
+        "clang++",
+        &["-std=c++17", "-fno-exceptions", "-fno-rtti"],
+        "csrc/ctrl_cpp.cpp",
+        &obj_cpp,
+    );
+    tc.archive(&lib_a, &[&obj_c, &obj_cpp]);
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=mixed_native");

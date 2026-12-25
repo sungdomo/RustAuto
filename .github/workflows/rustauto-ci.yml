@@ -211,7 +211,7 @@ jobs:
                install-toolchain test-installed-c-ffi test-standalone-c test-std test-std-cpp-interop test-cmake-example \
                test-cargo-example test-cargo-std-example test-cargo-c-ffi test-lto test-c-fuzz \
                test-illd-interop test-mcdc test-stack-analyzer \
-               package-release all
+               package-release test-package-standalone all
 
       - name: Upload Release & Reproducibility Artifacts
         uses: actions/upload-artifact@v7

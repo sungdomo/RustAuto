@@ -853,7 +853,7 @@ new file mode 100644
 index 000000000..dcdcdbf6b
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_rustauto_eabi.rs
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,45 @@
 +use crate::spec::{
 +    Arch, Cc, LinkSelfContainedDefault, LinkerFlavor, Lld, Os, PanicStrategy, RelocModel, Target,
 +    TargetMetadata, TargetOptions,
@@ -878,6 +878,14 @@ index 000000000..dcdcdbf6b
 +            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
 +            linker: Some("rust-lld".into()),
 +            link_self_contained: LinkSelfContainedDefault::True,
++            post_link_args: TargetOptions::link_args(
++                LinkerFlavor::Gnu(Cc::No, Lld::Yes),
++                &[
++                    "--default-script=default.ld",
++                    "-z",
++                    "dead-reloc-in-nonalloc=.debug_info=0xffffffff",
++                ],
++            ),
 +            cpu: "rh850g3m".into(),
 +            features: "+g3m,+fpu".into(),
 +            max_atomic_width: Some(32),
@@ -934,7 +942,7 @@ new file mode 100644
 index 000000000..b1db6f229
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_rustauto_eabi.rs
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,45 @@
 +use crate::spec::{
 +    Arch, Cc, LinkSelfContainedDefault, LinkerFlavor, Lld, Os, PanicStrategy, RelocModel, Target,
 +    TargetMetadata, TargetOptions,
@@ -959,6 +967,14 @@ index 000000000..b1db6f229
 +            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
 +            linker: Some("rust-lld".into()),
 +            link_self_contained: LinkSelfContainedDefault::True,
++            post_link_args: TargetOptions::link_args(
++                LinkerFlavor::Gnu(Cc::No, Lld::Yes),
++                &[
++                    "--default-script=default.ld",
++                    "-z",
++                    "dead-reloc-in-nonalloc=.debug_info=0xffffffff",
++                ],
++            ),
 +            cpu: "rh850g4mh".into(),
 +            features: "+g4mh,+fpu,+hv".into(),
 +            max_atomic_width: Some(32),
@@ -1015,7 +1031,7 @@ new file mode 100644
 index 000000000..9d655b365
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/tricore_tc162_unknown_rustauto_eabi.rs
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,45 @@
 +use crate::spec::{
 +    Arch, Cc, LinkSelfContainedDefault, LinkerFlavor, Lld, Os, PanicStrategy, RelocModel, Target,
 +    TargetMetadata, TargetOptions,
@@ -1040,6 +1056,14 @@ index 000000000..9d655b365
 +            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
 +            linker: Some("rust-lld".into()),
 +            link_self_contained: LinkSelfContainedDefault::True,
++            post_link_args: TargetOptions::link_args(
++                LinkerFlavor::Gnu(Cc::No, Lld::Yes),
++                &[
++                    "--default-script=default.ld",
++                    "-z",
++                    "dead-reloc-in-nonalloc=.debug_info=0xffffffff",
++                ],
++            ),
 +            cpu: "tc37x".into(),
 +            features: "+tc162,+fpu".into(),
 +            max_atomic_width: Some(32),
@@ -1096,7 +1120,7 @@ new file mode 100644
 index 000000000..9f74b9def
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_rustauto_eabi.rs
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,45 @@
 +use crate::spec::{
 +    Arch, Cc, LinkSelfContainedDefault, LinkerFlavor, Lld, Os, PanicStrategy, RelocModel, Target,
 +    TargetMetadata, TargetOptions,
@@ -1121,6 +1145,14 @@ index 000000000..9f74b9def
 +            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
 +            linker: Some("rust-lld".into()),
 +            link_self_contained: LinkSelfContainedDefault::True,
++            post_link_args: TargetOptions::link_args(
++                LinkerFlavor::Gnu(Cc::No, Lld::Yes),
++                &[
++                    "--default-script=default.ld",
++                    "-z",
++                    "dead-reloc-in-nonalloc=.debug_info=0xffffffff",
++                ],
++            ),
 +            cpu: "tc49x".into(),
 +            features: "+tc18,+fpu,+dfpu,+hv".into(),
 +            max_atomic_width: Some(32),

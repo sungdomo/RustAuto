@@ -102,6 +102,12 @@ if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/clang" ]]; then
   fi
 fi
 
+LLVM_MC="${LLVM_MC:-${ROOT_DIR}/build/llvm-rustc/bin/llvm-mc}"
+if [[ ! -x "${LLVM_MC}" ]]; then
+  echo "ERROR: ${LLVM_MC} not found; build LLVM (llvm-mc) first." >&2
+  exit 1
+fi
+
 for tgt in "${TARGETS[@]}"; do
   src_dir="${ROOT_DIR}/build/sysroot/${tgt}"
   dst_dir="${PREFIX}/lib/rustlib/${tgt}/lib"
@@ -125,6 +131,43 @@ for tgt in "${TARGETS[@]}"; do
   if [[ -f "${src_dir}/libprofiler_builtins.rlib" ]]; then
     cp -f "${src_dir}/libprofiler_builtins.rlib" "${dst_dir}/libprofiler_builtins.rlib"
   fi
+
+  case "${tgt}" in
+    tricore-tc162-unknown-none-eabi)
+      mc_triple="tricore-unknown-none-eabi"
+      mc_cpu="tc37x"
+      start_src="${ROOT_DIR}/bsp/tricore-tc3xx/start_qemu.s"
+      ld_src="${ROOT_DIR}/bsp/tricore-tc3xx/qemu-testboard.x"
+      ;;
+    tricore-tc18-unknown-none-eabi)
+      mc_triple="tricore-unknown-none-eabi"
+      mc_cpu="tc49x"
+      start_src="${ROOT_DIR}/bsp/tricore-tc4xx/start.s"
+      ld_src="${ROOT_DIR}/bsp/tricore-tc4xx/memory.x"
+      ;;
+    rh850-g3m-unknown-none-eabi)
+      mc_triple="rh850-unknown-none-eabi"
+      mc_cpu="rh850g3m"
+      start_src="${ROOT_DIR}/bsp/rh850-u2x/start.s"
+      ld_src="${ROOT_DIR}/bsp/rh850-u2x/memory.x"
+      ;;
+    rh850-g4mh-unknown-none-eabi)
+      mc_triple="rh850-unknown-none-eabi"
+      mc_cpu="rh850g4mh"
+      start_src="${ROOT_DIR}/bsp/rh850-u2x/start.s"
+      ld_src="${ROOT_DIR}/bsp/rh850-u2x/memory.x"
+      ;;
+    *)
+      echo "ERROR: no BSP startup/linker mapping configured for ${tgt}" >&2
+      exit 1
+      ;;
+  esac
+
+  mkdir -p "${dst_dir}/self-contained"
+  "${LLVM_MC}" -triple="${mc_triple}" -mcpu="${mc_cpu}" -filetype=obj "${start_src}" -o "${dst_dir}/start.o"
+  cp -f "${dst_dir}/start.o" "${dst_dir}/self-contained/start.o"
+  cp -f "${ld_src}" "${dst_dir}/default.ld"
+  cp -f "${ld_src}" "${dst_dir}/self-contained/default.ld"
 done
 
 STD_TARGETS=(

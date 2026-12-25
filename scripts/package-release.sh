@@ -83,11 +83,15 @@ build_tarball() {
     mkdir -p "${pkg_dir}/scripts" "${pkg_dir}/examples/cargo-nostd-demo/.cargo" "${pkg_dir}/examples/cargo-nostd-demo/src"
     cp "${ROOT_DIR}/scripts/install-toolchain.sh" "${pkg_dir}/scripts/"
     cp "${ROOT_DIR}/examples/cargo-nostd-demo/Cargo.toml" "${pkg_dir}/examples/cargo-nostd-demo/"
+    if [[ -f "${ROOT_DIR}/examples/cargo-nostd-demo/Cargo.lock" ]]; then
+      cp "${ROOT_DIR}/examples/cargo-nostd-demo/Cargo.lock" "${pkg_dir}/examples/cargo-nostd-demo/"
+    fi
     cp "${ROOT_DIR}/examples/cargo-nostd-demo/.cargo/config.toml" "${pkg_dir}/examples/cargo-nostd-demo/.cargo/"
     cp "${ROOT_DIR}/examples/cargo-nostd-demo/src/main.rs" "${pkg_dir}/examples/cargo-nostd-demo/src/"
     cp -a "${ROOT_DIR}/examples/cmake-cpp-demo" "${pkg_dir}/examples/cmake-cpp-demo"
     cp -a "${ROOT_DIR}/examples/cargo-c-ffi-demo" "${pkg_dir}/examples/cargo-c-ffi-demo"
     cp -a "${ROOT_DIR}/examples/cargo-std-demo" "${pkg_dir}/examples/cargo-std-demo"
+    rm -rf "${pkg_dir}/examples/"*/target "${pkg_dir}/examples/"*/build
   fi
 
   cat > "${pkg_dir}/BUILD_METADATA.txt" <<EOF
