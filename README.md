@@ -52,7 +52,7 @@ All four `*-unknown-none-eabi` `#![no_std]` Rust targets ship `core`, `alloc`, `
 
 ### Standalone C11 / C++17 & Multilibs (`lib/clang-runtimes/multilib.yaml`)
 
-Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream `compiler-rt` builtins), `crt0.o`, multi-core-safe `libc.a` (`swap.w`+`dsync` / `ldl.w`+`stc.w`+`syncm` spinlocks + weak `_rustauto_core_id()` per-core `errno`), `libm.a`, `libc++.a` (with Itanium RTTI, zero-cost `.eh_frame` C++17 exception unwinding, `__cxa_guard_*` spinlocks, and 21+ C++17 headers), `default.ld`, and target intrinsic headers (`rustauto_tricore.h`, `rustauto_rh850.h`).
+Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream `compiler-rt` builtins), `crt0.o`, multi-core-safe `libc.a` (`swap.w`+`dsync` / `ldl.w`+`stc.w`+`syncm` spinlocks + weak `_rustauto_core_id()` per-core `errno`), `libm.a`, `libc++.a` (with Itanium RTTI, zero-cost `.eh_frame` C++17 exception unwinding, `__cxa_guard_*` spinlocks, and 21+ C++17 headers), `default.ld`, and target intrinsic/compatibility headers (`rustauto_tricore.h`, `IfxCpu_IntrinsicsRustAuto.h`, `rustauto_rh850.h`, `rustauto_ccrh.h`).
 
 | Multilib Dir | Triple | Matched `-mcpu=` | ELF `e_flags` | Runtime Notes |
 | :--- | :--- | :--- | :---: | :--- |
