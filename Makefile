@@ -14,12 +14,6 @@ SYSROOT_TARGETS := \
 	rh850-g3m-unknown-none-eabi \
 	rh850-g4mh-unknown-none-eabi
 
-STD_SYSROOT_TARGETS := \
-	tricore-tc162-unknown-rustauto-eabi \
-	tricore-tc18-unknown-rustauto-eabi \
-	rh850-g3m-unknown-rustauto-eabi \
-	rh850-g4mh-unknown-rustauto-eabi
-
 TBLGEN_MODES := \
 	-gen-register-info \
 	-gen-callingconv \
