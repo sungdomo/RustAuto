@@ -150,6 +150,15 @@ pub fn assign_tricore_eabi_return(ret: &AbiType) -> ArgLoc {
     }
 }
 
+/// Models RustAuto's **RH850 ELF-EABI** argument register and stack assignment
+/// (`r6`–`r9`, even-aligned 64-bit register pairs `r6:r7`/`r8:r9` skipping `r7`
+/// after a 32-bit argument, and 4-byte stack spills).
+///
+/// Despite the historical `ccrh` function name, this oracle reflects RustAuto's
+/// ELF-EABI lowering rather than full Renesas CC-RH rules (for example, CC-RH
+/// V2.08.00 packs a 64-bit argument after a 32-bit argument into unaligned
+/// `r7:r8`). See `docs/abi/RH850_ABI.md` and `qualification/ABI_INTEROP.md`
+/// for the verified compatible subset and documented divergences.
 pub fn assign_rh850_ccrh_args(params: &[AbiType]) -> Vec<ArgLoc> {
     const GPRS: [&str; 4] = ["r6", "r7", "r8", "r9"];
     let mut next_gpr = 0usize;
@@ -302,6 +311,14 @@ pub fn assign_rh850_ccrh_native_return(ret: &AbiType) -> ArgLoc {
     }
 }
 
+/// Models RustAuto's **RH850 ELF-EABI** return-value register assignment
+/// (`r10` for 32-bit scalars/pointers and `<= 4B` structs, `r10:r11` for 64-bit
+/// scalars and `<= 8B` structs, and indirect `sret` for larger structs).
+///
+/// Despite the historical `ccrh` function name, this oracle reflects RustAuto's
+/// ELF-EABI lowering rather than full Renesas CC-RH rules (CC-RH V2.08.00
+/// returns `<= 8B` structs via a hidden `sret` pointer in `r6`). See
+/// `docs/abi/RH850_ABI.md` and `qualification/ABI_INTEROP.md`.
 pub fn assign_rh850_ccrh_return(ret: &AbiType) -> ArgLoc {
     match *ret {
         AbiType::I8
@@ -375,7 +392,7 @@ pub fn generate_ffi_test_pair(
     );
 
     let r_src = format!(
-        "#[no_mangle]\n\
+        "#[unsafe(no_mangle)]\n\
          pub extern \"C\" fn rust_{case_name}({params_r}) -> {ret_r} {{\n\
              todo!(\"Phase 1 differential ABI body\")\n\
          }}\n",
@@ -474,6 +491,7 @@ mod tests {
         let (c_src, r_src) =
             generate_ffi_test_pair("add_ptr", &[AbiType::Ptr, AbiType::I32], &AbiType::I32);
         assert!(c_src.contains("extern int32_t rust_add_ptr(const void * p0, int32_t p1);"));
+        assert!(r_src.contains("#[unsafe(no_mangle)]"));
         assert!(r_src.contains("pub extern \"C\" fn rust_add_ptr(p0: *const core::ffi::c_void, p1: i32) -> i32"));
     }
 }

@@ -1,25 +1,63 @@
 #include <string.h>
 #include <stdint.h>
 
+typedef uint32_t __attribute__((may_alias)) word32_t;
+
+static inline uint32_t has_zero_byte(uint32_t x) {
+  return ((x - 0x01010101u) & ~x) & 0x80808080u;
+}
+
 void *memcpy(void *dst, const void *src, size_t n) {
   uint8_t *d = (uint8_t *)dst;
   const uint8_t *s = (const uint8_t *)src;
-  for (size_t i = 0; i < n; ++i)
-    d[i] = s[i];
+  if ((((uintptr_t)d ^ (uintptr_t)s) & 3u) == 0u) {
+    while (n > 0u && (((uintptr_t)d & 3u) != 0u)) {
+      *d++ = *s++;
+      --n;
+    }
+    word32_t *dw = (word32_t *)(void *)d;
+    const word32_t *sw = (const word32_t *)(const void *)s;
+    while (n >= 4u) {
+      *dw++ = *sw++;
+      n -= 4u;
+    }
+    d = (uint8_t *)dw;
+    s = (const uint8_t *)sw;
+  }
+  while (n > 0u) {
+    *d++ = *s++;
+    --n;
+  }
   return dst;
 }
 
 void *memmove(void *dst, const void *src, size_t n) {
   uint8_t *d = (uint8_t *)dst;
   const uint8_t *s = (const uint8_t *)src;
-  if (d == s || n == 0)
+  if (d == s || n == 0u)
     return dst;
-  if (d < s) {
-    for (size_t i = 0; i < n; ++i)
-      d[i] = s[i];
-  } else {
-    for (size_t i = n; i > 0; --i)
-      d[i - 1] = s[i - 1];
+  if ((uintptr_t)d - (uintptr_t)s >= n)
+    return memcpy(dst, src, n);
+
+  d += n;
+  s += n;
+  if ((((uintptr_t)d ^ (uintptr_t)s) & 3u) == 0u) {
+    while (n > 0u && (((uintptr_t)d & 3u) != 0u)) {
+      *--d = *--s;
+      --n;
+    }
+    word32_t *dw = (word32_t *)(void *)d;
+    const word32_t *sw = (const word32_t *)(const void *)s;
+    while (n >= 4u) {
+      *--dw = *--sw;
+      n -= 4u;
+    }
+    d = (uint8_t *)dw;
+    s = (const uint8_t *)sw;
+  }
+  while (n > 0u) {
+    *--d = *--s;
+    --n;
   }
   return dst;
 }
@@ -27,17 +65,55 @@ void *memmove(void *dst, const void *src, size_t n) {
 void *memset(void *dst, int c, size_t n) {
   uint8_t *d = (uint8_t *)dst;
   uint8_t v = (uint8_t)c;
-  for (size_t i = 0; i < n; ++i)
-    d[i] = v;
+  while (n > 0u && (((uintptr_t)d & 3u) != 0u)) {
+    *d++ = v;
+    --n;
+  }
+  if (n >= 4u) {
+    uint32_t word = (uint32_t)v * 0x01010101u;
+    word32_t *dw = (word32_t *)(void *)d;
+    while (n >= 4u) {
+      *dw++ = word;
+      n -= 4u;
+    }
+    d = (uint8_t *)dw;
+  }
+  while (n > 0u) {
+    *d++ = v;
+    --n;
+  }
   return dst;
 }
 
 int memcmp(const void *a, const void *b, size_t n) {
   const uint8_t *pa = (const uint8_t *)a;
   const uint8_t *pb = (const uint8_t *)b;
-  for (size_t i = 0; i < n; ++i) {
-    if (pa[i] != pb[i])
-      return (int)pa[i] - (int)pb[i];
+  if ((((uintptr_t)pa ^ (uintptr_t)pb) & 3u) == 0u) {
+    while (n > 0u && (((uintptr_t)pa & 3u) != 0u)) {
+      if (*pa != *pb)
+        return (int)*pa - (int)*pb;
+      ++pa;
+      ++pb;
+      --n;
+    }
+    const word32_t *wa = (const word32_t *)(const void *)pa;
+    const word32_t *wb = (const word32_t *)(const void *)pb;
+    while (n >= 4u) {
+      if (*wa != *wb)
+        break;
+      ++wa;
+      ++wb;
+      n -= 4u;
+    }
+    pa = (const uint8_t *)wa;
+    pb = (const uint8_t *)wb;
+  }
+  while (n > 0u) {
+    if (*pa != *pb)
+      return (int)*pa - (int)*pb;
+    ++pa;
+    ++pb;
+    --n;
   }
   return 0;
 }
@@ -45,18 +121,51 @@ int memcmp(const void *a, const void *b, size_t n) {
 void *memchr(const void *s, int c, size_t n) {
   const uint8_t *p = (const uint8_t *)s;
   uint8_t target = (uint8_t)c;
-  for (size_t i = 0; i < n; ++i) {
-    if (p[i] == target)
-      return (void *)(p + i);
+  while (n > 0u && (((uintptr_t)p & 3u) != 0u)) {
+    if (*p == target)
+      return (void *)p;
+    ++p;
+    --n;
+  }
+  if (n >= 4u) {
+    uint32_t mask = (uint32_t)target * 0x01010101u;
+    const word32_t *w = (const word32_t *)(const void *)p;
+    while (n >= 4u) {
+      uint32_t x = *w ^ mask;
+      if (has_zero_byte(x))
+        break;
+      ++w;
+      n -= 4u;
+    }
+    p = (const uint8_t *)w;
+  }
+  while (n > 0u) {
+    if (*p == target)
+      return (void *)p;
+    ++p;
+    --n;
   }
   return NULL;
 }
 
 size_t strlen(const char *s) {
-  size_t n = 0;
-  while (s[n] != '\0')
-    ++n;
-  return n;
+  const uint8_t *p = (const uint8_t *)s;
+  while (((uintptr_t)p & 3u) != 0u) {
+    if (*p == 0u)
+      return (size_t)(p - (const uint8_t *)s);
+    ++p;
+  }
+  const word32_t *w = (const word32_t *)(const void *)p;
+  for (;;) {
+    uint32_t x = *w;
+    if (has_zero_byte(x))
+      break;
+    ++w;
+  }
+  p = (const uint8_t *)w;
+  while (*p != 0u)
+    ++p;
+  return (size_t)(p - (const uint8_t *)s);
 }
 
 size_t strnlen(const char *s, size_t maxlen) {

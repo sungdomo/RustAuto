@@ -257,7 +257,7 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::PREFETCH, MVT::Other, Expand);
 
   if (STI.hasFPU()) {
-    setOperationAction(ISD::ConstantFP, MVT::f32, Legal);
+    setOperationAction(ISD::ConstantFP, MVT::f32, Expand);
     setOperationAction(ISD::FADD, MVT::f32, Legal);
     setOperationAction(ISD::FSUB, MVT::f32, Legal);
     setOperationAction(ISD::FMUL, MVT::f32, Legal);
@@ -303,8 +303,9 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
     setOperationAction(ISD::FMAXNUM, MVT::f32, Legal);
 
     // Double-precision hardware FPU (MVT::f64 on GPR64 even pairs)
+    setOperationAction(ISD::ConstantFP, MVT::f64, Expand);
     for (unsigned Opc :
-         {ISD::ConstantFP, ISD::FADD, ISD::FSUB, ISD::FMUL, ISD::FDIV,
+         {ISD::FADD, ISD::FSUB, ISD::FMUL, ISD::FDIV,
           ISD::FNEG, ISD::FABS, ISD::FSQRT, ISD::FMINNUM, ISD::FMAXNUM,
           ISD::LOAD, ISD::STORE, ISD::SELECT, ISD::FP_EXTEND, ISD::FP_ROUND,
           ISD::FP_TO_SINT, ISD::FP_TO_UINT})
@@ -550,6 +551,25 @@ SDValue RH850TargetLowering::LowerConstantPool(SDValue Op,
           : DAG.getTargetConstantPool(CP->getConstVal(), MVT::i32,
                                       CP->getAlign(), CP->getOffset());
   return DAG.getNode(RH850ISD::WRAPPER, dl, MVT::i32, TargetSym);
+}
+
+bool RH850TargetLowering::isFPImmLegal(const APFloat &Imm, EVT VT,
+                                       bool ForCodeSize) const {
+  if (VT == MVT::f32) {
+    uint32_t Bits = static_cast<uint32_t>(Imm.bitcastToAPInt().getZExtValue());
+    int32_t SBits = static_cast<int32_t>(Bits);
+    if (isInt<16>(SBits) || (Bits & 0xFFFFu) == 0)
+      return true;
+    return !ForCodeSize;
+  }
+  if (VT == MVT::f64) {
+    uint64_t Bits = Imm.bitcastToAPInt().getZExtValue();
+    uint32_t Lo = static_cast<uint32_t>(Bits & 0xFFFFFFFFu);
+    uint32_t Hi = static_cast<uint32_t>(Bits >> 32);
+    int32_t SHi = static_cast<int32_t>(Hi);
+    return Lo == 0 && (isInt<16>(SHi) || (Hi & 0xFFFFu) == 0);
+  }
+  return false;
 }
 
 SDValue RH850TargetLowering::LowerExternalSymbol(SDValue Op,
