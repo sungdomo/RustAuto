@@ -69,7 +69,8 @@ public:
   bool hasHV() const { return HasHV; }
   bool hasFixedDiv() const { return HasFixedDiv; }
 
-  bool enableMachineScheduler() const override { return HasG4MH; }
+  bool enableMachineScheduler() const override { return true; }
+  bool enablePostRAScheduler() const override { return !HasG4MH; }
 };
 
 } // end namespace llvm

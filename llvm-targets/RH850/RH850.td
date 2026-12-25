@@ -44,8 +44,8 @@ def RH850AsmWriter : AsmWriter {
 // Supported RH850 Processors
 //===----------------------------------------------------------------------===//
 
-def : ProcessorModel<"rh850g3m",  NoSchedModel, [FeatureG3M,  FeatureFPU]>;
-def : ProcessorModel<"rh850g3kh", NoSchedModel, [FeatureG3KH, FeatureFPU]>;
+def : ProcessorModel<"rh850g3m",  RH850G3MModel, [FeatureG3M,  FeatureFPU]>;
+def : ProcessorModel<"rh850g3kh", RH850G3MModel, [FeatureG3KH, FeatureFPU]>;
 def : ProcessorModel<"rh850g4mh", RH850G4MHModel,
                      [FeatureG4MH, FeatureFPU, FeatureHV]>;
 def : ProcessorModel<"rh850g4mh-fxu", RH850G4MHModel,
