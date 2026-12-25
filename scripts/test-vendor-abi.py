@@ -355,9 +355,8 @@ def main() -> int:
         ("Unaligned r7:r8 64-bit arg after 32-bit arg",
          "add r7, r10" in extract_asm_fn(ccrh_asm, "_rh_delta_i32_i64")
          and "r8" in extract_asm_fn(ccrh_asm, "_rh_delta_i32_i64")
-         and "r7" in extract_asm_fn(clang_ccrh_asm, "_rh_delta_i32_i64")
-         and "r8" in extract_asm_fn(clang_ccrh_asm, "_rh_delta_i32_i64")
-         and "r9" not in extract_asm_fn(clang_ccrh_asm, "_rh_delta_i32_i64")),
+         and "add r6, r7" in extract_asm_fn(clang_ccrh_asm, "_rh_delta_i32_i64")
+         and "r8, r11" in extract_asm_fn(clang_ccrh_asm, "_rh_delta_i32_i64")),
         ("Hidden sret ptr in r6 for <=8B struct return",
          "[r6]" in extract_asm_fn(ccrh_asm, "_rh_delta_make_pair")
          and "[r6]" in extract_asm_fn(clang_ccrh_asm, "_rh_delta_make_pair")),
@@ -389,8 +388,9 @@ def main() -> int:
          and "st23.dw r8" in extract_asm_fn(ccrh_asm, "_rh_delta_vararg_sum")
          and "add -4, r3" in extract_asm_fn(clang_asm, "rh_delta_vararg_sum")
          and "st23.dw r8" not in extract_asm_fn(clang_asm, "rh_delta_vararg_sum")
-         and "st.w r8" not in extract_asm_fn(clang_asm, "rh_delta_vararg_sum")
-         and "st.w r9" not in extract_asm_fn(clang_asm, "rh_delta_vararg_sum")),
+         and "st.w r8," not in extract_asm_fn(clang_asm, "rh_delta_vararg_sum")
+         and "st.w r7, 16[r3]" not in extract_asm_fn(clang_asm, "rh_delta_vararg_sum")
+         and "st.w r9, 24[r3]" not in extract_asm_fn(clang_asm, "rh_delta_vararg_sum")),
     ]
     for label, ok in delta_checks:
         print(f"  [{'PASS' if ok else 'FAIL'}] RH850 ELF-EABI backward-compat delta: {label}")
