@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 rustauto-elf = { path = "../rustauto-elf" }
+rustauto-targets = { path = "../rustauto-targets" }
 
 [[bin]]
 name = "rustauto-stack-analyzer"

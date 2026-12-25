@@ -32,6 +32,13 @@ impl JsonValue {
         }
     }
 
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            JsonValue::Number(n) => u64::try_from(*n).ok(),
+            _ => None,
+        }
+    }
+
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             JsonValue::Bool(b) => Some(*b),
@@ -485,5 +492,38 @@ mod tests {
         assert!(parse_json(r#""\uDE97""#).is_err());
         assert!(parse_json(r#""\u123G""#).is_err());
         assert!(parse_json("\"\n\"").is_err());
+    }
+
+    #[test]
+    fn parse_multibyte_utf8_strings() {
+        let input = r#"{"clé": "café", "日本語": "テスト🚗"}"#;
+        let parsed = parse_json(input).unwrap();
+        let obj = parsed.as_object().unwrap();
+        assert_eq!(obj.get("clé").and_then(JsonValue::as_str), Some("café"));
+        assert_eq!(
+            obj.get("日本語").and_then(JsonValue::as_str),
+            Some("テスト🚗")
+        );
+    }
+
+    #[test]
+    fn as_u64_handles_signed_and_unsigned_values() {
+        assert_eq!(JsonValue::Number(0).as_u64(), Some(0));
+        assert_eq!(JsonValue::Number(42).as_u64(), Some(42));
+        assert_eq!(
+            JsonValue::Number(i64::MAX).as_u64(),
+            Some(i64::MAX as u64)
+        );
+        assert_eq!(JsonValue::Number(-1).as_u64(), None);
+        assert_eq!(JsonValue::Number(i64::MIN).as_u64(), None);
+        assert_eq!(JsonValue::Null.as_u64(), None);
+        assert_eq!(JsonValue::Bool(true).as_u64(), None);
+        assert_eq!(JsonValue::String("42".to_string()).as_u64(), None);
+    }
+
+    #[test]
+    fn reject_trailing_bytes() {
+        assert!(parse_json(r#"{"a": 1} extra"#).is_err());
+        assert!(parse_json("123 456").is_err());
     }
 }

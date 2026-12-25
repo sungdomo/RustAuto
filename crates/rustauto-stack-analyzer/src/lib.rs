@@ -1,6 +1,8 @@
 //! Zero-dependency static worst-case stack-usage and call-graph analyzer for
 //! TriCore (`EM_TRICORE`) and RH850 (`EM_V800`) ELF32 objects/executables.
 
+pub use rustauto_targets::json::MAX_JSON_DEPTH;
+use rustauto_targets::json::{JsonValue, parse_json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -1174,258 +1176,36 @@ pub fn estimate_rh850_frame_bytes(code: &[u8]) -> Option<u64> {
     if found { Some(frame) } else { None }
 }
 
-#[derive(Debug, Clone)]
-enum JsonVal {
-    Null,
-    Bool(bool),
-    Num(u64),
-    Str(String),
-    Arr(Vec<JsonVal>),
-    Obj(BTreeMap<String, JsonVal>),
-}
-
-/// Maximum allowed nesting depth for JSON configuration manifests.
-pub const MAX_JSON_DEPTH: usize = 128;
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    depth: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn skip_ws(&mut self) {
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn expect(&mut self, ch: u8) -> Result<(), String> {
-        self.skip_ws();
-        match self.peek() {
-            Some(b) if b == ch => {
-                self.pos += 1;
-                Ok(())
-            }
-            _ => Err(format!(
-                "JSON parse error at byte {}: expected '{}'",
-                self.pos, ch as char
-            )),
-        }
-    }
-
-    fn parse_str(&mut self) -> Result<String, String> {
-        self.expect(b'"')?;
-        let mut out = String::new();
-        while let Some(&b) = self.bytes.get(self.pos) {
-            self.pos += 1;
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    let esc = *self
-                        .bytes
-                        .get(self.pos)
-                        .ok_or_else(|| "JSON parse error: truncated escape".to_string())?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        _ => {
-                            return Err(format!(
-                                "JSON parse error at byte {}: unsupported escape \\{}",
-                                self.pos, esc as char
-                            ));
-                        }
-                    }
-                }
-                c if c.is_ascii() => out.push(c as char),
-                _ => {
-                    let start = self.pos - 1;
-                    while self
-                        .bytes
-                        .get(self.pos)
-                        .is_some_and(|&x| (x & 0xC0) == 0x80)
-                    {
-                        self.pos += 1;
-                    }
-                    let s = std::str::from_utf8(&self.bytes[start..self.pos])
-                        .map_err(|_| format!("JSON parse error at byte {start}: invalid UTF-8"))?;
-                    out.push_str(s);
-                }
-            }
-        }
-        Err("JSON parse error: unterminated string".to_string())
-    }
-
-    fn parse_u64(&mut self) -> Result<u64, String> {
-        self.skip_ws();
-        let start = self.pos;
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if b.is_ascii_digit() {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        if self.pos == start {
-            return Err(format!(
-                "JSON parse error at byte {}: expected unsigned integer",
-                self.pos
-            ));
-        }
-        let s = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "invalid number".to_string())?;
-        s.parse::<u64>()
-            .map_err(|_| format!("JSON parse error at byte {start}: invalid integer '{s}'"))
-    }
-
-    fn with_depth<F>(&mut self, f: F) -> Result<JsonVal, String>
-    where
-        F: FnOnce(&mut Self) -> Result<JsonVal, String>,
-    {
-        if self.depth >= MAX_JSON_DEPTH {
-            return Err(format!(
-                "JSON parse error at byte {}: maximum nesting depth ({MAX_JSON_DEPTH}) exceeded",
-                self.pos
-            ));
-        }
-        self.depth += 1;
-        let res = f(self);
-        self.depth -= 1;
-        res
-    }
-
-    fn parse_val(&mut self) -> Result<JsonVal, String> {
-        self.skip_ws();
-        match self.peek() {
-            Some(b'"') => Ok(JsonVal::Str(self.parse_str()?)),
-            Some(b'0'..=b'9') => Ok(JsonVal::Num(self.parse_u64()?)),
-            Some(b't') if self.bytes[self.pos..].starts_with(b"true") => {
-                self.pos += 4;
-                Ok(JsonVal::Bool(true))
-            }
-            Some(b'f') if self.bytes[self.pos..].starts_with(b"false") => {
-                self.pos += 5;
-                Ok(JsonVal::Bool(false))
-            }
-            Some(b'n') if self.bytes[self.pos..].starts_with(b"null") => {
-                self.pos += 4;
-                Ok(JsonVal::Null)
-            }
-            Some(b'[') => self.with_depth(|p| {
-                p.pos += 1;
-                let mut arr = Vec::new();
-                p.skip_ws();
-                if p.peek() == Some(b']') {
-                    p.pos += 1;
-                    return Ok(JsonVal::Arr(arr));
-                }
-                loop {
-                    arr.push(p.parse_val()?);
-                    p.skip_ws();
-                    match p.peek() {
-                        Some(b',') => p.pos += 1,
-                        Some(b']') => {
-                            p.pos += 1;
-                            return Ok(JsonVal::Arr(arr));
-                        }
-                        _ => {
-                            return Err(format!(
-                                "JSON parse error at byte {}: expected ',' or ']'",
-                                p.pos
-                            ));
-                        }
-                    }
-                }
-            }),
-            Some(b'{') => self.with_depth(|p| {
-                p.pos += 1;
-                let mut map = BTreeMap::new();
-                p.skip_ws();
-                if p.peek() == Some(b'}') {
-                    p.pos += 1;
-                    return Ok(JsonVal::Obj(map));
-                }
-                loop {
-                    let k = p.parse_str()?;
-                    p.expect(b':')?;
-                    let v = p.parse_val()?;
-                    map.insert(k, v);
-                    p.skip_ws();
-                    match p.peek() {
-                        Some(b',') => p.pos += 1,
-                        Some(b'}') => {
-                            p.pos += 1;
-                            return Ok(JsonVal::Obj(map));
-                        }
-                        _ => {
-                            return Err(format!(
-                                "JSON parse error at byte {}: expected ',' or '}}'",
-                                p.pos
-                            ));
-                        }
-                    }
-                }
-            }),
-            _ => Err(format!("JSON parse error at byte {}", self.pos)),
-        }
-    }
-}
-
 /// Parse a zero-dependency JSON analyzer configuration manifest.
 pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
-    let mut p = JsonParser {
-        bytes: input.as_bytes(),
-        pos: 0,
-        depth: 0,
-    };
-    let root = p.parse_val()?;
-    p.skip_ws();
-    if p.pos != p.bytes.len() {
-        return Err(format!(
-            "JSON parse error: trailing bytes at offset {}",
-            p.pos
-        ));
-    }
-    let JsonVal::Obj(obj) = root else {
+    let root = parse_json(input)?;
+    let JsonValue::Object(obj) = root else {
         return Err("config root must be a JSON object".to_string());
     };
 
     let mut cfg = AnalyzerConfig::default();
     for (k, v) in obj {
         match (k.as_str(), v) {
-            ("entries", JsonVal::Arr(arr)) => {
+            ("entries", JsonValue::Array(arr)) => {
                 for item in arr {
-                    let JsonVal::Str(s) = item else {
+                    let JsonValue::String(s) = item else {
                         return Err("config 'entries' elements must be strings".to_string());
                     };
                     cfg.entries.push(s);
                 }
             }
-            ("isrs", JsonVal::Arr(arr)) => {
+            ("isrs", JsonValue::Array(arr)) => {
                 for item in arr {
-                    let JsonVal::Obj(o) = item else {
+                    let JsonValue::Object(o) = item else {
                         return Err("config 'isrs' elements must be objects".to_string());
                     };
-                    let Some(JsonVal::Str(symbol)) = o.get("symbol") else {
+                    let Some(JsonValue::String(symbol)) = o.get("symbol") else {
                         return Err("ISR entry missing string 'symbol'".to_string());
                     };
-                    let Some(JsonVal::Num(priority)) = o.get("priority") else {
-                        return Err(format!("ISR '{symbol}' missing integer 'priority'"));
+                    let Some(priority) = o.get("priority").and_then(JsonValue::as_u64) else {
+                        return Err(format!("ISR '{symbol}' missing unsigned integer 'priority'"));
                     };
-                    let prio_u32 = u32::try_from(*priority)
+                    let prio_u32 = u32::try_from(priority)
                         .map_err(|_| format!("ISR '{symbol}' priority overflows u32"))?;
                     cfg.isrs.push(IsrSpec {
                         symbol: symbol.clone(),
@@ -1433,35 +1213,47 @@ pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
                     });
                 }
             }
-            ("indirect_calls", JsonVal::Obj(map)) => {
+            ("indirect_calls", JsonValue::Object(map)) => {
                 for (caller, callees) in map {
-                    let JsonVal::Arr(arr) = callees else {
+                    let JsonValue::Array(arr) = callees else {
                         return Err(format!(
                             "indirect_calls['{caller}'] must be an array of strings"
                         ));
                     };
                     let set = cfg.indirect_calls.entry(caller).or_default();
                     for item in arr {
-                        let JsonVal::Str(s) = item else {
+                        let JsonValue::String(s) = item else {
                             return Err("indirect_calls callee must be a string".to_string());
                         };
                         set.insert(s);
                     }
                 }
             }
-            ("stack_overrides", JsonVal::Obj(map)) => {
+            ("stack_overrides", JsonValue::Object(map)) => {
                 for (sym, bytes) in map {
-                    let JsonVal::Num(b) = bytes else {
-                        return Err(format!("stack_overrides['{sym}'] must be an integer"));
+                    let Some(b) = bytes.as_u64() else {
+                        return Err(format!(
+                            "stack_overrides['{sym}'] must be an unsigned integer"
+                        ));
                     };
                     cfg.stack_overrides.insert(sym, b);
                 }
             }
-            ("max_stack", JsonVal::Num(b)) => cfg.max_stack = Some(b),
-            ("max_stack", JsonVal::Null) => cfg.max_stack = None,
-            ("max_csa", JsonVal::Num(c)) => cfg.max_csa = Some(c),
-            ("max_csa", JsonVal::Null) => cfg.max_csa = None,
-            ("strict", JsonVal::Bool(b)) => cfg.strict = b,
+            ("max_stack", val @ JsonValue::Number(_)) => {
+                let Some(b) = val.as_u64() else {
+                    return Err("config 'max_stack' must be a non-negative integer".to_string());
+                };
+                cfg.max_stack = Some(b);
+            }
+            ("max_stack", JsonValue::Null) => cfg.max_stack = None,
+            ("max_csa", val @ JsonValue::Number(_)) => {
+                let Some(c) = val.as_u64() else {
+                    return Err("config 'max_csa' must be a non-negative integer".to_string());
+                };
+                cfg.max_csa = Some(c);
+            }
+            ("max_csa", JsonValue::Null) => cfg.max_csa = None,
+            ("strict", JsonValue::Bool(b)) => cfg.strict = b,
             (other, _) => return Err(format!("unknown or invalid config key '{other}'")),
         }
     }
@@ -3051,18 +2843,8 @@ mod tests {
         assert!(report.functions.contains_key("isr_lo_b"));
     }
 
-    fn parse_raw_json_val(input: &str) -> Result<JsonVal, String> {
-        let mut p = JsonParser {
-            bytes: input.as_bytes(),
-            pos: 0,
-            depth: 0,
-        };
-        let v = p.parse_val()?;
-        p.skip_ws();
-        if p.pos != p.bytes.len() {
-            return Err(format!("trailing bytes at offset {}", p.pos));
-        }
-        Ok(v)
+    fn parse_raw_json_val(input: &str) -> Result<JsonValue, String> {
+        parse_json(input)
     }
 
     fn nested_arrays(depth: usize) -> String {
@@ -3146,6 +2928,36 @@ mod tests {
             err.contains(&MAX_JSON_DEPTH.to_string()) && err.contains("byte"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_config_json_utf8_null_limits_and_negative_rejection() {
+        let cfg = parse_config_json(
+            r#"{
+                "entries": ["réseau_main", "タスク"],
+                "indirect_calls": {"呼び出し": ["calleé_🚗"]},
+                "stack_overrides": {"réseau_main": 128},
+                "max_stack": null,
+                "max_csa": null
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.entries, vec!["réseau_main", "タスク"]);
+        assert_eq!(
+            cfg.indirect_calls
+                .get("呼び出し")
+                .map(|s| s.iter().cloned().collect::<Vec<_>>()),
+            Some(vec!["calleé_🚗".to_string()])
+        );
+        assert_eq!(cfg.stack_overrides.get("réseau_main"), Some(&128));
+        assert_eq!(cfg.max_stack, None);
+        assert_eq!(cfg.max_csa, None);
+
+        // Negative integers must be rejected for all unsigned fields.
+        assert!(parse_config_json(r#"{"isrs": [{"symbol": "isr_a", "priority": -1}]}"#).is_err());
+        assert!(parse_config_json(r#"{"stack_overrides": {"fn_a": -16}}"#).is_err());
+        assert!(parse_config_json(r#"{"max_stack": -64}"#).is_err());
+        assert!(parse_config_json(r#"{"max_csa": -2}"#).is_err());
     }
 
     fn build_synthetic_tricore_elf() -> Vec<u8> {
@@ -3826,13 +3638,8 @@ mod tests {
         let sarif2 = render_sarif(&report, Some("build/app.elf"));
         assert_eq!(sarif1, sarif2);
         // Validate SARIF is syntactically valid JSON using our zero-dep parser
-        let mut parser = JsonParser {
-            bytes: sarif1.as_bytes(),
-            pos: 0,
-            depth: 0,
-        };
-        let val = parser.parse_val().expect("SARIF must be valid JSON");
-        assert!(matches!(val, JsonVal::Obj(_)));
+        let val = parse_json(&sarif1).expect("SARIF must be valid JSON");
+        assert!(matches!(val, JsonValue::Object(_)));
         assert!(sarif1.contains("\"version\": \"2.1.0\""));
         assert!(sarif1.contains("RUSTAUTO-STACK-005"));
         assert!(sarif1.contains("RUSTAUTO-STACK-007"));
