@@ -731,9 +731,13 @@ enum JsonVal {
     Obj(BTreeMap<String, JsonVal>),
 }
 
+/// Maximum allowed nesting depth for JSON configuration manifests.
+pub const MAX_JSON_DEPTH: usize = 128;
+
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -834,6 +838,22 @@ impl<'a> JsonParser<'a> {
             .map_err(|_| format!("JSON parse error at byte {start}: invalid integer '{s}'"))
     }
 
+    fn with_depth<F>(&mut self, f: F) -> Result<JsonVal, String>
+    where
+        F: FnOnce(&mut Self) -> Result<JsonVal, String>,
+    {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!(
+                "JSON parse error at byte {}: maximum nesting depth ({MAX_JSON_DEPTH}) exceeded",
+                self.pos
+            ));
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
+
     fn parse_val(&mut self) -> Result<JsonVal, String> {
         self.skip_ws();
         match self.peek() {
@@ -851,61 +871,61 @@ impl<'a> JsonParser<'a> {
                 self.pos += 4;
                 Ok(JsonVal::Null)
             }
-            Some(b'[') => {
-                self.pos += 1;
+            Some(b'[') => self.with_depth(|p| {
+                p.pos += 1;
                 let mut arr = Vec::new();
-                self.skip_ws();
-                if self.peek() == Some(b']') {
-                    self.pos += 1;
+                p.skip_ws();
+                if p.peek() == Some(b']') {
+                    p.pos += 1;
                     return Ok(JsonVal::Arr(arr));
                 }
                 loop {
-                    arr.push(self.parse_val()?);
-                    self.skip_ws();
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
+                    arr.push(p.parse_val()?);
+                    p.skip_ws();
+                    match p.peek() {
+                        Some(b',') => p.pos += 1,
                         Some(b']') => {
-                            self.pos += 1;
+                            p.pos += 1;
                             return Ok(JsonVal::Arr(arr));
                         }
                         _ => {
                             return Err(format!(
                                 "JSON parse error at byte {}: expected ',' or ']'",
-                                self.pos
+                                p.pos
                             ));
                         }
                     }
                 }
-            }
-            Some(b'{') => {
-                self.pos += 1;
+            }),
+            Some(b'{') => self.with_depth(|p| {
+                p.pos += 1;
                 let mut map = BTreeMap::new();
-                self.skip_ws();
-                if self.peek() == Some(b'}') {
-                    self.pos += 1;
+                p.skip_ws();
+                if p.peek() == Some(b'}') {
+                    p.pos += 1;
                     return Ok(JsonVal::Obj(map));
                 }
                 loop {
-                    let k = self.parse_str()?;
-                    self.expect(b':')?;
-                    let v = self.parse_val()?;
+                    let k = p.parse_str()?;
+                    p.expect(b':')?;
+                    let v = p.parse_val()?;
                     map.insert(k, v);
-                    self.skip_ws();
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
+                    p.skip_ws();
+                    match p.peek() {
+                        Some(b',') => p.pos += 1,
                         Some(b'}') => {
-                            self.pos += 1;
+                            p.pos += 1;
                             return Ok(JsonVal::Obj(map));
                         }
                         _ => {
                             return Err(format!(
                                 "JSON parse error at byte {}: expected ',' or '}}'",
-                                self.pos
+                                p.pos
                             ));
                         }
                     }
                 }
-            }
+            }),
             _ => Err(format!("JSON parse error at byte {}", self.pos)),
         }
     }
@@ -916,6 +936,7 @@ pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
     let mut p = JsonParser {
         bytes: input.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     let root = p.parse_val()?;
     p.skip_ws();
@@ -1857,6 +1878,103 @@ mod tests {
         assert!(!report.functions.contains_key("rust_main"));
         assert!(!report.functions.contains_key("isr_lo_a"));
         assert!(report.functions.contains_key("isr_lo_b"));
+    }
+
+    fn parse_raw_json_val(input: &str) -> Result<JsonVal, String> {
+        let mut p = JsonParser {
+            bytes: input.as_bytes(),
+            pos: 0,
+            depth: 0,
+        };
+        let v = p.parse_val()?;
+        p.skip_ws();
+        if p.pos != p.bytes.len() {
+            return Err(format!("trailing bytes at offset {}", p.pos));
+        }
+        Ok(v)
+    }
+
+    fn nested_arrays(depth: usize) -> String {
+        format!("{}{}", "[".repeat(depth), "]".repeat(depth))
+    }
+
+    fn nested_objects(depth: usize) -> String {
+        let mut s = String::new();
+        for _ in 0..depth {
+            s.push_str("{\"a\":");
+        }
+        s.push('1');
+        for _ in 0..depth {
+            s.push('}');
+        }
+        s
+    }
+
+    fn nested_mixed(depth: usize) -> String {
+        let mut s = String::new();
+        let mut closers = Vec::with_capacity(depth);
+        for i in 0..depth {
+            if i % 2 == 0 {
+                s.push('[');
+                closers.push(']');
+            } else {
+                s.push_str("{\"a\":");
+                closers.push('}');
+            }
+        }
+        s.push('1');
+        for c in closers.into_iter().rev() {
+            s.push(c);
+        }
+        s
+    }
+
+    #[test]
+    fn test_json_depth_limit_arrays_objects_and_mixed() {
+        // Boundary depth is allowed for arrays, objects, and mixed nesting.
+        assert!(parse_raw_json_val(&nested_arrays(MAX_JSON_DEPTH)).is_ok());
+        assert!(parse_raw_json_val(&nested_objects(MAX_JSON_DEPTH)).is_ok());
+        assert!(parse_raw_json_val(&nested_mixed(MAX_JSON_DEPTH)).is_ok());
+
+        // Exceeding boundary depth by 1 fails with byte offset and limit.
+        let arr_err = parse_raw_json_val(&nested_arrays(MAX_JSON_DEPTH + 1)).unwrap_err();
+        assert!(
+            arr_err.contains(&MAX_JSON_DEPTH.to_string()) && arr_err.contains("byte 128"),
+            "unexpected error: {arr_err}"
+        );
+
+        let obj_err = parse_raw_json_val(&nested_objects(MAX_JSON_DEPTH + 1)).unwrap_err();
+        assert!(
+            obj_err.contains(&MAX_JSON_DEPTH.to_string()) && obj_err.contains("byte"),
+            "unexpected error: {obj_err}"
+        );
+
+        let mixed_err = parse_raw_json_val(&nested_mixed(MAX_JSON_DEPTH + 1)).unwrap_err();
+        assert!(
+            mixed_err.contains(&MAX_JSON_DEPTH.to_string()) && mixed_err.contains("byte"),
+            "unexpected error: {mixed_err}"
+        );
+
+        // Many sibling containers at shallow depth succeed (depth decrements on exit).
+        let siblings = vec!["{}"; MAX_JSON_DEPTH + 64].join(",");
+        assert!(parse_raw_json_val(&format!("[{siblings}]")).is_ok());
+    }
+
+    #[test]
+    fn test_parse_config_json_rejects_50000_deep_json_without_stack_overflow() {
+        let deep_arr = nested_arrays(50_000);
+        let err = parse_config_json(&deep_arr).unwrap_err();
+        assert!(
+            err.contains(&MAX_JSON_DEPTH.to_string()) && err.contains("byte 128"),
+            "unexpected error: {err}"
+        );
+
+        let deep_obj = nested_objects(50_000);
+        let err = parse_config_json(&deep_obj).unwrap_err();
+        assert!(
+            err.contains(&MAX_JSON_DEPTH.to_string()) && err.contains("byte"),
+            "unexpected error: {err}"
+        );
     }
 
     fn build_synthetic_tricore_elf() -> Vec<u8> {
