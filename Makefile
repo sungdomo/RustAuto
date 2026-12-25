@@ -1,5 +1,6 @@
 CARGO ?= $(HOME)/.cargo/bin/cargo
 RUSTC ?= $(HOME)/.cargo/bin/rustc
+RUSTAUTO_VERSION ?= 0.4.0
 RUSTC_STAGE1 ?= upstream/rust/build/x86_64-unknown-linux-gnu/stage1/bin/rustc
 LLVM_TBLGEN ?= $(shell command -v llvm-tblgen-22 2>/dev/null || command -v llvm-tblgen 2>/dev/null || echo /usr/bin/llvm-tblgen)
 LLVM_INC ?= $(if $(wildcard /usr/include/llvm-22/llvm/Target/Target.td),/usr/include/llvm-22,/usr/lib/llvm-22/include)
@@ -29,7 +30,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil test-illd-interop test-illd-interop-hil test-mcdc test-mcdc-hil test-stack-analyzer test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
+.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil test-illd-interop test-illd-interop-hil test-mcdc test-mcdc-hil test-stack-analyzer test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test-release-smoke test qemu-smoke clean
 
 all: check-env check-patches verify-tblgen test
 
@@ -475,11 +476,13 @@ test-validation: test-link
 	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --edition 2024 -g -C opt-level=z --extern core=build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/validation/val_coremark_bench.rs -o build/validation/val_coremark_Oz.elf
 	@echo "Validation suite (native atomics, core semantics matrix, CoreMark kernel, SHA-256 repro) passed."
 
-package-release: build-sysroot
-	bash scripts/package-release.sh build/release/rustauto-0.4.0-linux-x86_64.tar.gz build/release/rustauto-0.4.0-linux-x86_64.verify.tar.gz
-	cmp -s build/release/rustauto-0.4.0-linux-x86_64.tar.gz build/release/rustauto-0.4.0-linux-x86_64.verify.tar.gz
-	(cd build/release && sha256sum rustauto-0.4.0-linux-x86_64.tar.gz > rustauto-0.4.0-linux-x86_64.tar.gz.sha256)
-	rm -f build/release/rustauto-0.4.0-linux-x86_64.verify.tar.gz
+package-release: build-sysroot build-atomic64 build-rh850-hal build-tricore-hal
+	RUSTAUTO_VERSION="$(RUSTAUTO_VERSION)" bash scripts/package-release.sh \
+		"build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.tar.gz" \
+		"build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.verify.tar.gz"
+	cmp -s "build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.tar.gz" "build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.verify.tar.gz"
+	(cd build/release && sha256sum "rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.tar.gz" > "rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.tar.gz.sha256")
+	rm -f "build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.verify.tar.gz"
 	@echo "Reproducible release archive verified via cmp -s and SHA-256."
 
 build-atomic64: build-sysroot
@@ -503,7 +506,7 @@ build-tricore-hal: build-sysroot
 	done
 	@echo "TriCore HAL crate (rustauto_tricore) built for all TriCore targets."
 
-install-toolchain: build-sysroot build-atomic64 build-rh850-hal build-tricore-hal build-c-runtime
+install-toolchain: build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal build-c-runtime
 	bash scripts/install-toolchain.sh
 
 test-isa-ext: test-link build-atomic64
@@ -870,22 +873,33 @@ test-stack-analyzer: install-toolchain
 hil-tc4d9-dwarf: build-tc4d9-hil
 	$(HIL_PYTHON) scripts/hil-tc4d9-dwarf.py --elf build/rustc/tricore_tc4d9_hil.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
-test-cargo-example: test-link install-toolchain
+test-cargo-example: install-toolchain
 	@mkdir -p build/validation
-	(cd examples/cargo-nostd-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target tricore-tc162-unknown-none-eabi)
-	(cd examples/cargo-nostd-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target rh850-g4mh-unknown-none-eabi)
+	@set -e; for spec in \
+		"tricore-tc162-unknown-none-eabi:Siemens Tricore:0x100000" \
+		"tricore-tc18-unknown-none-eabi:Siemens Tricore:0x80000" \
+		"rh850-g3m-unknown-none-eabi:Renesas V850 (using RH850 ABI):0x101501" \
+		"rh850-g4mh-unknown-none-eabi:Renesas V850 (using RH850 ABI):0x301501"; do \
+		t="$${spec%%:*}"; rest="$${spec#*:}"; mach="$${rest%%:*}"; ef="$${rest#*:}"; \
+		(cd examples/cargo-nostd-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target "$$t"); \
+		elf="build/cargo-example/$$t/release/cargo-nostd-demo"; \
+		readelf -h "$$elf" | grep -q "$$mach"; \
+		readelf -h "$$elf" | grep -q "$$ef"; \
+		$(LLVM_DWARFDUMP) --verify "$$elf"; \
+	done
 	cp -f build/cargo-example/tricore-tc162-unknown-none-eabi/release/cargo-nostd-demo build/validation/cargo_nostd_demo.tricore.elf
 	cp -f build/cargo-example/rh850-g4mh-unknown-none-eabi/release/cargo-nostd-demo build/validation/cargo_nostd_demo.rh850.elf
-	readelf -h build/validation/cargo_nostd_demo.tricore.elf | grep -q "Siemens Tricore"
-	readelf -h build/validation/cargo_nostd_demo.rh850.elf | grep -q "Renesas V850 (using RH850 ABI)"
-	$(LLVM_DWARFDUMP) --verify build/validation/cargo_nostd_demo.tricore.elf
-	$(LLVM_DWARFDUMP) --verify build/validation/cargo_nostd_demo.rh850.elf
-	@echo "Turnkey Cargo #![no_std] builds passed for TriCore and RH850."
+	@echo "Turnkey Cargo #![no_std] builds passed for all 4 TriCore and RH850 targets."
 
-package-toolchain: build-sysroot build-atomic64 build-rh850-hal build-tricore-hal build-c-runtime
-	bash scripts/package-release.sh --with-toolchain build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz
-	(cd build/release && sha256sum rustauto-0.4.0-linux-x86_64-full.tar.gz > rustauto-0.4.0-linux-x86_64-full.tar.gz.sha256)
+package-toolchain: build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal build-c-runtime
+	RUSTAUTO_VERSION="$(RUSTAUTO_VERSION)" bash scripts/package-release.sh --with-toolchain \
+		"build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz"
+	(cd build/release && sha256sum "rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz" > "rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz.sha256")
 	@echo "Self-contained toolchain tarball built."
+
+test-release-smoke: package-toolchain
+	RUSTAUTO_VERSION="$(RUSTAUTO_VERSION)" CARGO="$(CARGO)" bash scripts/test-release-smoke.sh \
+		"build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz"
 
 build-u2b24e-hil: build-sysroot build-rh850-hal
 	@mkdir -p build/bsp build/rustc
@@ -1102,16 +1116,21 @@ test-cmake-example: install-toolchain
 	set +e; build/cmake-demo/host_demo; exp=$$?; set -e; \
 	python3 -c 'import sys, importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); exp=int(sys.argv[1]); elf="build/cmake-demo/tc37x/cmake_cpp_demo.elf"; pc=m.find_symbol(elf,"_halt"); got=m.run_qemu_tricore(elf,pc); assert got==exp, f"CMake demo mismatch: {got} != {exp}"; print(f"CMake demo QEMU tc37x PASS: d2={got} == host={exp}")' "$$exp"
 
-test-cargo-c-ffi: test-link install-toolchain
+test-cargo-c-ffi: install-toolchain
 	@mkdir -p build/validation
-	(cd examples/cargo-c-ffi-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-c-ffi" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" RUSTAUTO_TOOLCHAIN_DIR="$(CURDIR)/build/toolchain" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target tricore-tc162-unknown-none-eabi)
-	(cd examples/cargo-c-ffi-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-c-ffi" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" RUSTAUTO_TOOLCHAIN_DIR="$(CURDIR)/build/toolchain" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target rh850-g4mh-unknown-none-eabi)
+	@set -e; for spec in \
+		"tricore-tc162-unknown-none-eabi:0x100000" \
+		"tricore-tc18-unknown-none-eabi:0x80000" \
+		"rh850-g3m-unknown-none-eabi:0x101501" \
+		"rh850-g4mh-unknown-none-eabi:0x301501"; do \
+		t="$${spec%%:*}"; ef="$${spec#*:}"; \
+		(cd examples/cargo-c-ffi-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-c-ffi" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" RUSTAUTO_TOOLCHAIN_DIR="$(CURDIR)/build/toolchain" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target "$$t"); \
+		elf="build/cargo-c-ffi/$$t/release/cargo-c-ffi-demo"; \
+		readelf -h "$$elf" | grep -q "$$ef"; \
+		$(LLVM_DWARFDUMP) --verify "$$elf"; \
+	done
 	cp -f build/cargo-c-ffi/tricore-tc162-unknown-none-eabi/release/cargo-c-ffi-demo build/validation/cargo_c_ffi.tricore.elf
 	cp -f build/cargo-c-ffi/rh850-g4mh-unknown-none-eabi/release/cargo-c-ffi-demo build/validation/cargo_c_ffi.rh850.elf
-	readelf -h build/validation/cargo_c_ffi.tricore.elf | grep -q "0x100000"
-	readelf -h build/validation/cargo_c_ffi.rh850.elf | grep -q "0x301501"
-	$(LLVM_DWARFDUMP) --verify build/validation/cargo_c_ffi.tricore.elf
-	$(LLVM_DWARFDUMP) --verify build/validation/cargo_c_ffi.rh850.elf
 	python3 -c 'import sys, importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); elf="build/validation/cargo_c_ffi.tricore.elf"; pc=m.find_symbol(elf,"_halt"); got=m.run_qemu_tricore(elf,pc); assert got==182, f"Cargo C/C++ FFI mismatch: {got} != 182"; print(f"Cargo mixed Rust+C+C++17 FFI QEMU tc37x PASS: d2={got} == 182")'
 
 test-lto: test-link install-toolchain

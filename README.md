@@ -111,20 +111,22 @@ Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream
 
 ```bash
 make all                  # Check host tools, verify TableGen, run workspace & QEMU tc37x tests
-make install-toolchain    # Stage rustc + clang/clang++ + lld + 4 Rust sysroots + 5 C/C++ multilibs
+make install-toolchain    # Stage rustc + clang/clang++ + lld + 4 no_std & 4 std sysroots + 5 C/C++ multilibs
 make test-standalone-c    # Standalone C11/C++17 (RTTI, setjmp, multi-core errno/locks, all 5 multilibs)
 make test-std             # Target std & panic=unwind across all 4 *-unknown-rustauto-eabi targets + QEMU tc37x
 make test-std-cpp-interop # Mixed Rust std panic=unwind + C++17 throw/catch & RAII cleanup on QEMU tc37x
 make test-cmake-example   # Build examples/cmake-cpp-demo via cmake/*.cmake & run tc37x on QEMU
-make test-cargo-example   # Build examples/cargo-nostd-demo for TriCore & RH850
+make test-cargo-example   # Build examples/cargo-nostd-demo across all 4 TriCore & RH850 targets
 make test-cargo-std-example # Build examples/cargo-std-demo (4 std targets) & run tc162 on QEMU tc37x
-make test-cargo-c-ffi     # Build mixed Rust+C+C++17 Cargo crate & run tc37x on QEMU
+make test-cargo-c-ffi     # Build mixed Rust+C+C++17 Cargo crate across all 4 targets & run tc37x on QEMU
 make test-lto             # Verify Full LTO, ThinLTO & cross-language Rust+C ThinLTO
 make test-c-fuzz          # Run 100 deterministic UB-free C11 differential fuzz programs
 make test-illd-interop    # AURIX iLLD / TASKING intrinsics, lsl-to-ld.py, QEMU tc37x + linker checks
 make test-mcdc            # ISO 26262-6 C11 & Rust #![no_std] MC/DC coverage (QEMU tc37x + RH850 link)
 make test-stack-analyzer  # Static worst-case stack, CSA, & call-graph analysis (TriCore + RH850)
-make package-release      # Build reproducible release archive + SHA-256 manifest
+make package-release      # Build reproducible sysroot/BSP release archive + SHA-256 manifest
+make package-toolchain    # Build self-contained binary toolchain & examples archive + SHA-256 manifest
+make test-release-smoke   # Clean-room extraction smoke test: install release archive & build all 4 examples
 ```
 
 ### RAM-Only HIL Targets
@@ -192,8 +194,10 @@ RustAuto/
 └── scripts/
     ├── check-env.sh            # Verify host tools & disk capacity
     ├── sync-upstream.sh        # Clone pinned LLVM 22 / rustc, apply patches, wire symlinks
-    ├── install-toolchain.sh    # Stage turnkey toolchain + 4-target sysroots
+    ├── install-toolchain.sh    # Stage turnkey toolchain + 8-target sysroots from source checkout
+    ├── install-release.sh      # Install & link prebuilt toolchain from an extracted release archive
     ├── package-release.sh      # Build reproducible release archive + SHA-256 manifest
+    ├── test-release-smoke.sh   # Clean-room extraction & build smoke test for full release archives
     ├── hil-tc4d9*.py           # RAM-only AURIX TC4D9XP HIL runners (base/ext/hv/DWARF)
     └── hil-u2b24e.py           # RAM-only RH850/U2B24E HIL runner (dry-run/winIDEA/GDB)
 ```
