@@ -29,7 +29,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil test-illd-interop test-illd-interop-hil test-mcdc test-mcdc-hil test-stack-analyzer test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
+.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil test-illd-interop test-illd-interop-hil test-mcdc test-mcdc-hil test-stack-analyzer stack-check test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
 
 all: check-env check-patches verify-tblgen test
 
@@ -866,6 +866,16 @@ test-stack-analyzer: install-toolchain
 	python3 -c 'import json; d=json.load(open("build/stack-analyzer/rh_report.json")); assert d["functions"]["disasm_leaf"]["stack_size_source"]=="disasm", d["functions"]["disasm_leaf"]; assert d["functions"]["disasm_leaf"]["frame_bytes"]>0; assert len(d["isr_preemption_levels"])==2; assert d["system_worst_stack_bytes"] > d["entries"][0]["worst_stack_bytes"]; print("RH report OK:", d["system_worst_stack_bytes"], "B")'
 	@! target/release/rustauto-stack-analyzer build/stack-analyzer/rh_stack.elf --config tests/stack-analyzer/config_rh.json --max-stack 16 >/dev/null 2>&1
 	@echo "Static stack-usage & call-graph analyzer tests passed (TriCore + RH850)."
+
+# Reusable post-link strict stack verification target:
+#   make stack-check ELF=path/to/app.elf [STACK_CONFIG=cfg.json] [STACK_CSV=out.csv] [STACK_SARIF=out.sarif]
+stack-check:
+	@test -n "$(ELF)" || (echo "Usage: make stack-check ELF=<path/to/firmware.elf> [STACK_CONFIG=...] [STACK_CSV=...] [STACK_SARIF=...]" >&2; exit 2)
+	RUSTAUTO_STACK_CONFIG="$(STACK_CONFIG)" \
+	RUSTAUTO_STACK_CSV="$(STACK_CSV)" \
+	RUSTAUTO_STACK_SARIF="$(STACK_SARIF)" \
+	RUSTAUTO_STACK_ARGS="$(STACK_ARGS)" \
+	bash scripts/cargo-stack-check.sh "$(ELF)"
 
 hil-tc4d9-dwarf: build-tc4d9-hil
 	$(HIL_PYTHON) scripts/hil-tc4d9-dwarf.py --elf build/rustc/tricore_tc4d9_hil.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)

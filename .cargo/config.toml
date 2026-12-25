@@ -1,0 +1,4 @@
+[alias]
+# Run strict worst-case stack and CSA verification on a linked ELF32 binary:
+#   cargo stack-check path/to/firmware.elf [--config cfg.json] [--csv out.csv] [--sarif out.sarif]
+stack-check = "run --release --package rustauto-stack-analyzer -- --strict"

@@ -1,5 +1,6 @@
 use rustauto_stack_analyzer::{
-    AnalyzerConfig, IsrSpec, analyze_elf_with_config, parse_config_json, render_dot, render_json,
+    AnalyzerConfig, IsrSpec, analyze_elf_with_config, parse_config_json, render_csv, render_dot,
+    render_json, render_sarif,
 };
 use std::env;
 use std::fs;
@@ -9,7 +10,8 @@ fn usage() -> ! {
     eprintln!(
         "Usage: rustauto-stack-analyzer <elf32> [--config <file.json>] [--entry <sym>]... \
          [--isr <sym>:<prio>]... [--max-stack <bytes>] [--max-csa <frames>] \
-         [--indirect-calls <file>] [--strict] [--json] [--dot <path>]"
+         [--indirect-calls <file>] [--strict] [--json] [--dot <path>] \
+         [--csv <path>] [--sarif <path>]"
     );
     process::exit(2);
 }
@@ -46,6 +48,8 @@ fn main() {
     let mut max_csa: Option<u64> = None;
     let mut indirect_path: Option<String> = None;
     let mut dot_path: Option<String> = None;
+    let mut csv_path: Option<String> = None;
+    let mut sarif_path: Option<String> = None;
     let mut strict = false;
     let mut as_json = false;
 
@@ -87,6 +91,14 @@ fn main() {
             "--dot" => {
                 i += 1;
                 dot_path = Some(args.get(i).cloned().unwrap_or_else(|| usage()));
+            }
+            "--csv" => {
+                i += 1;
+                csv_path = Some(args.get(i).cloned().unwrap_or_else(|| usage()));
+            }
+            "--sarif" => {
+                i += 1;
+                sarif_path = Some(args.get(i).cloned().unwrap_or_else(|| usage()));
             }
             "--strict" => strict = true,
             "--json" => as_json = true,
@@ -146,52 +158,87 @@ fn main() {
             process::exit(1);
         });
     }
+    if let Some(cp) = csv_path {
+        fs::write(&cp, render_csv(&report)).unwrap_or_else(|e| {
+            eprintln!("error writing CSV {cp}: {e}");
+            process::exit(1);
+        });
+    }
+    if let Some(sp) = sarif_path {
+        fs::write(&sp, render_sarif(&report, Some(&elf_path))).unwrap_or_else(|e| {
+            eprintln!("error writing SARIF {sp}: {e}");
+            process::exit(1);
+        });
+    }
 
     if as_json {
         print!("{}", render_json(&report));
     } else {
         println!(
             "rustauto-stack-analyzer: arch={} functions={} recursive_sccs={} \
-             unresolved_indirect={} system_worst_stack={} B system_worst_csa={}",
+             unresolved_indirect={} unknown_frames={} dynamic_stack={} \
+             system_worst_stack={} B system_worst_csa={}",
             report.arch,
             report.functions.len(),
             report.recursive_sccs.len(),
             report.unresolved_indirect_callers.len(),
+            report.unknown_frame_functions.len(),
+            report.dynamic_stack_functions.len(),
             report.system_worst_stack_bytes,
             report.system_worst_csa_frames
         );
         for e in &report.entries {
             println!(
-                "  entry={} worst_stack={} B worst_csa={} cycle={} unresolved_indirect={} \
-                 chain={}",
+                "  entry={} worst_stack={} B worst_csa={} (upper={} lower={}) cycle={} \
+                 unresolved_indirect={} unknown={} dynamic={} chain={}",
                 e.entry,
                 e.worst_stack_bytes,
                 e.worst_csa_frames,
+                e.worst_upper_csa_frames,
+                e.worst_lower_csa_frames,
                 e.has_cycle,
                 e.unresolved_indirect,
+                e.has_unknown_frame,
+                e.has_dynamic_stack,
                 e.critical_chain.join(" -> ")
             );
         }
         for isr in &report.isrs {
             println!(
-                "  isr={} prio={} worst_stack={} B worst_csa={} chain={}",
+                "  isr={} prio={} worst_stack={} B worst_csa={} (upper={} lower={}) chain={}",
                 isr.symbol,
                 isr.priority,
                 isr.worst_stack_bytes,
                 isr.worst_csa_frames,
+                isr.worst_upper_csa_frames,
+                isr.worst_lower_csa_frames,
                 isr.critical_chain.join(" -> ")
             );
         }
     }
 
     let mut failed = false;
-    if cfg.strict
-        && (!report.recursive_sccs.is_empty() || !report.unresolved_indirect_callers.is_empty())
-    {
-        eprintln!("strict check failed: recursion or unresolved indirect calls detected");
-        failed = true;
+    if cfg.strict {
+        if !report.recursive_sccs.is_empty() || !report.unresolved_indirect_callers.is_empty() {
+            eprintln!("strict check failed: recursion or unresolved indirect calls detected");
+            failed = true;
+        }
+        if !report.unknown_frame_functions.is_empty() {
+            eprintln!(
+                "strict check failed: unknown stack frame size in reachable functions (add stack_overrides): {}",
+                report.unknown_frame_functions.join(", ")
+            );
+            failed = true;
+        }
+        if !report.dynamic_stack_functions.is_empty() {
+            eprintln!(
+                "strict check failed: dynamic stack allocation in reachable functions (add stack_overrides): {}",
+                report.dynamic_stack_functions.join(", ")
+            );
+            failed = true;
+        }
     }
-    if let Some(limit) = cfg.max_stack {
+    if let Some(limit) = report.effective_max_stack_bytes {
         for e in &report.entries {
             if e.worst_stack_bytes > limit {
                 eprintln!(
@@ -209,7 +256,7 @@ fn main() {
             failed = true;
         }
     }
-    if let Some(limit) = cfg.max_csa {
+    if let Some(limit) = report.effective_max_csa_frames {
         for e in &report.entries {
             if e.worst_csa_frames > limit {
                 eprintln!(
