@@ -230,7 +230,7 @@ if [[ -z "${CARGO_BIN}" ]]; then
 fi
 
 echo "[package-release] Running target catalog parity preflight check..."
-"${CARGO_BIN}" run --quiet --manifest-path "${ROOT_DIR}/Cargo.toml" -p rustauto-targets -- check --root "${ROOT_DIR}"
+"${CARGO_BIN}" run --quiet --manifest-path "${ROOT_DIR}/Cargo.toml" -p rustauto-targets --bin rustauto-targets -- check --root "${ROOT_DIR}"
 
 for out_file in "${OUT_FILES[@]}"; do
   build_tarball "${out_file}"
