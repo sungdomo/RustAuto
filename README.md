@@ -107,6 +107,21 @@ Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream
 
 ## Quickstart
 
+### Installing from a Prebuilt Binary Tarball (Linux x86\_64)
+
+Download `rustauto-0.4.0-linux-x86_64-full.tar.gz` (and `.sha256`) from CI release artifacts, verify its digest, and run the bundled installer offline:
+
+```bash
+sha256sum -c rustauto-0.4.0-linux-x86_64-full.tar.gz.sha256
+tar -xzf rustauto-0.4.0-linux-x86_64-full.tar.gz
+cd rustauto-0.4.0-linux-x86_64
+./scripts/install-toolchain.sh --link                  # Installs to ~/.local/rustauto and links 'rustauto' in rustup
+# ./scripts/install-toolchain.sh --prefix /opt/rustauto --link
+
+cd examples/cargo-nostd-demo
+cargo +rustauto build --offline --release --target tricore-tc162-unknown-none-eabi
+```
+
 ### Host Verification
 
 ```bash
