@@ -850,7 +850,7 @@ index 000000000..f7d2b8e7e
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_rustauto_eabi.rs b/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_rustauto_eabi.rs
 new file mode 100644
-index 000000000..dcdcdbf6b
+index 000000000..95c8b37fb
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_rustauto_eabi.rs
 @@ -0,0 +1,45 @@
@@ -894,7 +894,7 @@ index 000000000..dcdcdbf6b
 +            default_uwtable: true,
 +            relocation_model: RelocModel::Static,
 +            emit_debug_gdb_scripts: false,
-+            eh_frame_header: false,
++            eh_frame_header: true,
 +            ..Default::default()
 +        },
 +    }
@@ -939,7 +939,7 @@ index 000000000..4f4cee32a
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_rustauto_eabi.rs b/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_rustauto_eabi.rs
 new file mode 100644
-index 000000000..b1db6f229
+index 000000000..b44121327
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_rustauto_eabi.rs
 @@ -0,0 +1,45 @@
@@ -983,7 +983,7 @@ index 000000000..b1db6f229
 +            default_uwtable: true,
 +            relocation_model: RelocModel::Static,
 +            emit_debug_gdb_scripts: false,
-+            eh_frame_header: false,
++            eh_frame_header: true,
 +            ..Default::default()
 +        },
 +    }
@@ -1028,7 +1028,7 @@ index 000000000..833a4bdf0
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/tricore_tc162_unknown_rustauto_eabi.rs b/compiler/rustc_target/src/spec/targets/tricore_tc162_unknown_rustauto_eabi.rs
 new file mode 100644
-index 000000000..9d655b365
+index 000000000..0d24af076
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/tricore_tc162_unknown_rustauto_eabi.rs
 @@ -0,0 +1,45 @@
@@ -1072,7 +1072,7 @@ index 000000000..9d655b365
 +            default_uwtable: true,
 +            relocation_model: RelocModel::Static,
 +            emit_debug_gdb_scripts: false,
-+            eh_frame_header: false,
++            eh_frame_header: true,
 +            ..Default::default()
 +        },
 +    }
@@ -1117,7 +1117,7 @@ index 000000000..19b62ba2e
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_rustauto_eabi.rs b/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_rustauto_eabi.rs
 new file mode 100644
-index 000000000..9f74b9def
+index 000000000..1be6512bf
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_rustauto_eabi.rs
 @@ -0,0 +1,45 @@
@@ -1161,7 +1161,7 @@ index 000000000..9f74b9def
 +            default_uwtable: true,
 +            relocation_model: RelocModel::Static,
 +            emit_debug_gdb_scripts: false,
-+            eh_frame_header: false,
++            eh_frame_header: true,
 +            ..Default::default()
 +        },
 +    }
