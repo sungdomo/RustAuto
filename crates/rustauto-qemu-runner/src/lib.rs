@@ -1,12 +1,121 @@
 use rustauto_elf::{build_minimal_exec_elf32, validate_for_arch, EM_TRICORE};
 use rustauto_targets::Architecture;
-use std::fs;
+use std::collections::hash_map::RandomState;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_TEMP_DIR_ATTEMPTS: usize = 64;
+
+struct PrivateTempDir {
+    path: PathBuf,
+}
+
+impl PrivateTempDir {
+    fn new(prefix: &str) -> Result<Self, String> {
+        Self::new_in(&std::env::temp_dir(), prefix)
+    }
+
+    fn new_in(base_dir: &Path, prefix: &str) -> Result<Self, String> {
+        let pid = std::process::id();
+        let mut builder = DirBuilder::new();
+        builder.recursive(false);
+        #[cfg(unix)]
+        builder.mode(0o700);
+
+        for _ in 0..MAX_TEMP_DIR_ATTEMPTS {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let rand_hex = random_hex_128(pid, seq);
+            let candidate = base_dir.join(format!("{prefix}-{pid}-{seq}-{rand_hex}"));
+            match builder.create(&candidate) {
+                Ok(()) => return Ok(Self { path: candidate }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "failed to create private temp dir {}: {e}",
+                        candidate.display()
+                    ));
+                }
+            }
+        }
+
+        Err(format!(
+            "failed to create private temp dir under {} after {MAX_TEMP_DIR_ATTEMPTS} attempts: path collisions",
+            base_dir.display()
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn random_hex_128(pid: u32, seq: u64) -> String {
+    let mut bytes = [0u8; 16];
+    let filled_from_os = fill_os_random(&mut bytes);
+    if !filled_from_os {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut h1 = RandomState::new().build_hasher();
+        h1.write_u32(pid);
+        h1.write_u64(seq);
+        h1.write_u128(nanos);
+        let a = h1.finish();
+
+        let mut h2 = RandomState::new().build_hasher();
+        h2.write_u64(a);
+        h2.write_u64(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let b = h2.finish();
+
+        bytes[..8].copy_from_slice(&a.to_le_bytes());
+        bytes[8..].copy_from_slice(&b.to_le_bytes());
+    }
+
+    let mut hex = String::with_capacity(32);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+#[cfg(unix)]
+fn fill_os_random(buf: &mut [u8]) -> bool {
+    use std::io::Read;
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(buf))
+        .is_ok()
+}
+
+#[cfg(not(unix))]
+fn fill_os_random(_buf: &mut [u8]) -> bool {
+    false
+}
+
+fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(path)?;
+    file.write_all(contents)
+}
 
 pub const TRICORE_TESTBOARD_ENTRY: u32 = 0x8000_0000;
 
@@ -52,13 +161,11 @@ pub fn run_tricore_elf_smoke_at(
 ) -> Result<QemuTraceResult, String> {
     validate_for_arch(elf_bytes, Architecture::TriCore)?;
 
-    let pid = std::process::id();
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let elf_path = std::env::temp_dir().join(format!("rustauto-qemu-{pid}-{seq}.elf"));
-    let log_path = std::env::temp_dir().join(format!("rustauto-qemu-{pid}-{seq}.log"));
+    let temp_dir = PrivateTempDir::new("rustauto-qemu")?;
+    let elf_path = temp_dir.path().join("image.elf");
+    let log_path = temp_dir.path().join("qemu.log");
 
-    let _ = fs::remove_file(&log_path);
-    fs::write(&elf_path, elf_bytes)
+    write_private_file(&elf_path, elf_bytes)
         .map_err(|e| format!("failed to write temp ELF {}: {e}", elf_path.display()))?;
 
     let mut child = Command::new("qemu-system-tricore")
@@ -81,10 +188,7 @@ pub fn run_tricore_elf_smoke_at(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| {
-            let _ = fs::remove_file(&elf_path);
-            format!("failed to spawn qemu-system-tricore: {e}")
-        })?;
+        .map_err(|e| format!("failed to spawn qemu-system-tricore: {e}"))?;
 
     let start = Instant::now();
     let deadline = Duration::from_millis(timeout_ms);
@@ -92,8 +196,6 @@ pub fn run_tricore_elf_smoke_at(
 
     while start.elapsed() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
-            let _ = fs::remove_file(&elf_path);
-            let _ = fs::remove_file(&log_path);
             return Err(format!("qemu-system-tricore exited unexpectedly with {status}"));
         }
         let log_len = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
@@ -125,8 +227,7 @@ pub fn run_tricore_elf_smoke_at(
         }
     }
 
-    let _ = fs::remove_file(&elf_path);
-    let _ = fs::remove_file(&log_path);
+    drop(temp_dir);
 
     let pc_visited_entry = raw_log.contains("PC: 80000000");
     let d2_value = match stop_pc {
@@ -268,17 +369,17 @@ GPR D00: d0006ff4 00000000 0000c7d9";
             return;
         }
 
-        let pid = std::process::id();
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let ll_path = std::env::temp_dir().join(format!("rustauto-ret5-{pid}-{seq}.ll"));
-        let obj_path = std::env::temp_dir().join(format!("rustauto-ret5-{pid}-{seq}.o"));
+        let temp_dir =
+            PrivateTempDir::new("rustauto-ret5").expect("failed to create private temp dir");
+        let ll_path = temp_dir.path().join("input.ll");
+        let obj_path = temp_dir.path().join("output.o");
         let ir = "target datalayout = \"e-m:e-p:32:32-i64:32-n32-S64\"\n\
                   target triple = \"tricore-unknown-none-eabi\"\n\n\
                   define i32 @ret_five() {\n\
                   entry:\n\
                     ret i32 5\n\
                   }\n";
-        fs::write(&ll_path, ir).expect("failed to write temp IR");
+        write_private_file(&ll_path, ir.as_bytes()).expect("failed to write temp IR");
 
         let status = Command::new(&llc_path)
             .arg("-mtriple=tricore-unknown-none-eabi")
@@ -289,11 +390,10 @@ GPR D00: d0006ff4 00000000 0000c7d9";
             .arg(&obj_path)
             .status()
             .expect("failed to invoke llc");
-        let _ = fs::remove_file(&ll_path);
         assert!(status.success(), "llc exited with {status}");
 
         let obj_bytes = fs::read(&obj_path).expect("failed to read llc output .o");
-        let _ = fs::remove_file(&obj_path);
+        drop(temp_dir);
 
         let report = validate_for_arch(&obj_bytes, Architecture::TriCore)
             .expect("llc output failed TriCore ELF validation");
@@ -344,10 +444,10 @@ GPR D00: d0006ff4 00000000 0000c7d9";
             return;
         }
 
-        let pid = std::process::id();
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let ll_path = std::env::temp_dir().join(format!("rustauto-sum5-{pid}-{seq}.ll"));
-        let obj_path = std::env::temp_dir().join(format!("rustauto-sum5-{pid}-{seq}.o"));
+        let temp_dir =
+            PrivateTempDir::new("rustauto-sum5").expect("failed to create private temp dir");
+        let ll_path = temp_dir.path().join("input.ll");
+        let obj_path = temp_dir.path().join("output.o");
         let ir = "target datalayout = \"e-m:e-p:32:32-i64:32-n32-S64\"\n\
                   target triple = \"tricore-unknown-none-eabi\"\n\n\
                   define i32 @sum_to_5() {\n\
@@ -363,7 +463,7 @@ GPR D00: d0006ff4 00000000 0000c7d9";
                   exit:\n\
                     ret i32 %acc.next\n\
                   }\n";
-        fs::write(&ll_path, ir).expect("failed to write temp loop IR");
+        write_private_file(&ll_path, ir.as_bytes()).expect("failed to write temp loop IR");
 
         let status = Command::new(&llc_path)
             .arg("-mtriple=tricore-unknown-none-eabi")
@@ -374,11 +474,10 @@ GPR D00: d0006ff4 00000000 0000c7d9";
             .arg(&obj_path)
             .status()
             .expect("failed to invoke llc");
-        let _ = fs::remove_file(&ll_path);
         assert!(status.success(), "llc exited with {status}");
 
         let obj_bytes = fs::read(&obj_path).expect("failed to read llc loop .o");
-        let _ = fs::remove_file(&obj_path);
+        drop(temp_dir);
 
         let report = validate_for_arch(&obj_bytes, Architecture::TriCore)
             .expect("llc loop output failed TriCore ELF validation");
@@ -432,11 +531,11 @@ GPR D00: d0006ff4 00000000 0000c7d9";
             return None;
         }
 
-        let pid = std::process::id();
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let rs_path = std::env::temp_dir().join(format!("rustauto-{tag}-{pid}-{seq}.rs"));
-        let obj_path = std::env::temp_dir().join(format!("rustauto-{tag}-{pid}-{seq}.o"));
-        fs::write(&rs_path, src).expect("failed to write temp Rust source");
+        let temp_dir = PrivateTempDir::new(&format!("rustauto-{tag}"))
+            .expect("failed to create private temp dir");
+        let rs_path = temp_dir.path().join("input.rs");
+        let obj_path = temp_dir.path().join("output.o");
+        write_private_file(&rs_path, src.as_bytes()).expect("failed to write temp Rust source");
 
         let status = Command::new(&rustc_path)
             .arg("--target")
@@ -450,11 +549,10 @@ GPR D00: d0006ff4 00000000 0000c7d9";
             .arg(&obj_path)
             .status()
             .expect("failed to invoke stage1 rustc");
-        let _ = fs::remove_file(&rs_path);
         assert!(status.success(), "stage1 rustc exited with {status}");
 
         let obj_bytes = fs::read(&obj_path).expect("failed to read stage1 rustc .o");
-        let _ = fs::remove_file(&obj_path);
+        drop(temp_dir);
 
         let report = validate_for_arch(&obj_bytes, Architecture::TriCore)
             .expect("stage1 rustc output failed TriCore ELF validation");
@@ -759,5 +857,118 @@ GPR D00: d0006ff4 00000000 0000c7d9";
             0x8a77_54ae,
             1200,
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_private_temp_dir_mode_0700_and_drop_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir_path = {
+            let temp_dir = PrivateTempDir::new("rustauto-mode-test")
+                .expect("failed to create private temp dir");
+            let path = temp_dir.path().to_path_buf();
+            assert!(path.is_dir(), "expected temp dir to exist: {}", path.display());
+
+            let dir_mode = fs::metadata(&path)
+                .expect("failed to stat temp dir")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "expected mode 0o700, got {dir_mode:o}");
+
+            let file_path = path.join("payload.bin");
+            write_private_file(&file_path, b"hello").expect("failed to create private file");
+            let file_mode = fs::metadata(&file_path)
+                .expect("failed to stat private file")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600, "expected mode 0o600, got {file_mode:o}");
+
+            let err = write_private_file(&file_path, b"overwrite")
+                .expect_err("create_new must reject pre-existing file");
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+
+            path
+        };
+
+        assert!(
+            !dir_path.exists(),
+            "expected PrivateTempDir to be removed on drop: {}",
+            dir_path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_tricore_elf_smoke_does_not_follow_predicted_symlink() {
+        use std::os::unix::fs::symlink;
+
+        const CHILD_ENV: &str = "RUSTAUTO_SYMLINK_REGRESSION_CHILD";
+        const CANARY_ENV: &str = "RUSTAUTO_SYMLINK_CANARY_PATH";
+        const SENTINEL: &[u8] = b"CANARY-MUST-NOT-BE-OVERWRITTEN\n";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let scratch_tmp = std::env::temp_dir();
+            let canary_path = PathBuf::from(
+                std::env::var_os(CANARY_ENV).expect("missing canary path env var"),
+            );
+            let pid = std::process::id();
+            let predicted_elf = scratch_tmp.join(format!("rustauto-qemu-{pid}-1.elf"));
+            symlink(&canary_path, &predicted_elf).expect("failed to create predicted symlink");
+
+            let elf = build_tricore_smoke_elf();
+            let _ = run_tricore_elf_smoke(&elf, "tc37x", 200);
+
+            let canary_after = fs::read(&canary_path).expect("failed to read canary file");
+            assert_eq!(
+                canary_after, SENTINEL,
+                "predicted symlink target was overwritten by run_tricore_elf_smoke"
+            );
+
+            let leftover_dirs: Vec<PathBuf> = fs::read_dir(&scratch_tmp)
+                .expect("failed to list scratch TMPDIR")
+                .filter_map(|e| e.ok().map(|entry| entry.path()))
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("rustauto-qemu-") && p.is_dir())
+                })
+                .collect();
+            assert!(
+                leftover_dirs.is_empty(),
+                "expected no leftover private temp dirs, found: {leftover_dirs:?}"
+            );
+            return;
+        }
+
+        let scratch_tmp = PrivateTempDir::new("rustauto-symlink-scratch")
+            .expect("failed to create scratch TMPDIR");
+        let canary_dir = PrivateTempDir::new("rustauto-symlink-canary")
+            .expect("failed to create canary dir");
+        let canary_path = canary_dir.path().join("canary.txt");
+        write_private_file(&canary_path, SENTINEL).expect("failed to write canary file");
+
+        let exe = std::env::current_exe().expect("failed to locate test binary");
+        let output = Command::new(exe)
+            .arg("--exact")
+            .arg("tests::test_run_tricore_elf_smoke_does_not_follow_predicted_symlink")
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1")
+            .env(CANARY_ENV, &canary_path)
+            .env("TMPDIR", scratch_tmp.path())
+            .output()
+            .expect("failed to spawn child test process");
+
+        assert!(
+            output.status.success(),
+            "child regression test failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let canary_after = fs::read(&canary_path).expect("failed to read canary after child exit");
+        assert_eq!(canary_after, SENTINEL);
     }
 }
