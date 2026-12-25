@@ -27,7 +27,10 @@ fn main() {
     println!("cargo:rerun-if-changed={}", prof_c.display());
     println!(
         "cargo:rerun-if-changed={}",
-        runtime_c.join("include").join("rustauto_profile.h").display()
+        runtime_c
+            .join("include")
+            .join("rustauto_profile.h")
+            .display()
     );
     println!(
         "cargo:rerun-if-changed={}",

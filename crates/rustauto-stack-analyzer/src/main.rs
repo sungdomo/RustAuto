@@ -94,7 +94,8 @@ fn parse_cli_args(args: &[String]) -> Result<CliOutcome, String> {
         match args[i].as_str() {
             "--help" | "-h" => return Ok(CliOutcome::Help),
             "--config" => {
-                config_path = Some(next_value(args, &mut i, "--config", "<file.json>")?.to_string());
+                config_path =
+                    Some(next_value(args, &mut i, "--config", "<file.json>")?.to_string());
             }
             "--entry" => {
                 entries.push(next_value(args, &mut i, "--entry", "<sym>")?.to_string());
@@ -239,7 +240,10 @@ fn main() {
             process::exit(1);
         });
         for (caller, callees) in parsed {
-            cfg.indirect_calls.entry(caller).or_default().extend(callees);
+            cfg.indirect_calls
+                .entry(caller)
+                .or_default()
+                .extend(callees);
         }
     }
     if cli.max_stack.is_some() {
@@ -336,11 +340,7 @@ fn main() {
                     .iter()
                     .map(|scc| format_scc_chain(scc))
                     .collect();
-                eprintln!(
-                    "  recursive SCCs ({}): {}",
-                    chains.len(),
-                    chains.join("; ")
-                );
+                eprintln!("  recursive SCCs ({}): {}", chains.len(), chains.join("; "));
             }
             if !report.unresolved_indirect_callers.is_empty() {
                 eprintln!(

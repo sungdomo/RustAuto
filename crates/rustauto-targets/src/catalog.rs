@@ -1,6 +1,6 @@
 use crate::{
-    validate_spec_str_with_options, Architecture, CpuProfile, ValidationOptions, ValidationProfile,
-    VendorToolchain,
+    Architecture, CpuProfile, ValidationOptions, ValidationProfile, VendorToolchain,
+    validate_spec_str_with_options,
 };
 use std::collections::BTreeSet;
 use std::fmt;
@@ -516,16 +516,17 @@ fn check_targets_dir(repo_root: &Path, errors: &mut Vec<ParityError>) {
         Ok(entries) => {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                        if !expected_files.contains(name) {
-                            errors.push(ParityError {
-                                source: format!("targets/{name}"),
-                                target: name.to_string(),
-                                message: "unexpected JSON file in targets/ not present in canonical catalog".to_string(),
-                            });
-                        }
-                    }
+                if path.extension().and_then(|s| s.to_str()) == Some("json")
+                    && let Some(name) = path.file_name().and_then(|s| s.to_str())
+                    && !expected_files.contains(name)
+                {
+                    errors.push(ParityError {
+                        source: format!("targets/{name}"),
+                        target: name.to_string(),
+                        message:
+                            "unexpected JSON file in targets/ not present in canonical catalog"
+                                .to_string(),
+                    });
                 }
             }
         }
@@ -586,20 +587,44 @@ pub fn check_rustc_patch_str(raw: &str, errors: &mut Vec<ParityError>) {
         };
 
         let required_snippets = [
-            ("data_layout", format!("data_layout: \"{}\".into()", target.data_layout)),
-            ("llvm_target", format!("llvm_target: \"{}\".into()", target.llvm_target)),
-            ("pointer_width", format!("pointer_width: {}", target.pointer_width)),
+            (
+                "data_layout",
+                format!("data_layout: \"{}\".into()", target.data_layout),
+            ),
+            (
+                "llvm_target",
+                format!("llvm_target: \"{}\".into()", target.llvm_target),
+            ),
+            (
+                "pointer_width",
+                format!("pointer_width: {}", target.pointer_width),
+            ),
             ("arch", format!("arch: {expected_arch}")),
-            ("c_int_width", format!("c_int_width: {}", target.c_int_width)),
-            ("linker", format!("linker: Some(\"{}\".into())", target.linker)),
+            (
+                "c_int_width",
+                format!("c_int_width: {}", target.c_int_width),
+            ),
+            (
+                "linker",
+                format!("linker: Some(\"{}\".into())", target.linker),
+            ),
             ("cpu", format!("cpu: \"{}\".into()", target.default_cpu)),
-            ("features", format!("features: \"{}\".into()", target.features)),
+            (
+                "features",
+                format!("features: \"{}\".into()", target.features),
+            ),
             (
                 "max_atomic_width",
                 format!("max_atomic_width: Some({})", target.max_atomic_width),
             ),
-            ("panic_strategy", format!("panic_strategy: {expected_panic}")),
-            ("relocation_model", format!("relocation_model: {expected_reloc}")),
+            (
+                "panic_strategy",
+                format!("panic_strategy: {expected_panic}"),
+            ),
+            (
+                "relocation_model",
+                format!("relocation_model: {expected_reloc}"),
+            ),
             (
                 "emit_debug_gdb_scripts",
                 format!("emit_debug_gdb_scripts: {}", target.emit_debug_gdb_scripts),
@@ -626,7 +651,9 @@ pub fn check_rustc_patch_str(raw: &str, errors: &mut Vec<ParityError>) {
                 errors.push(ParityError {
                     source: format!("patches/rust-1.100-rustauto.patch ({spec_file})"),
                     target: target.triple.to_string(),
-                    message: format!("field 'llvm_abiname' does not match expected '{expected_abi}'"),
+                    message: format!(
+                        "field 'llvm_abiname' does not match expected '{expected_abi}'"
+                    ),
                 });
             }
         }
@@ -641,14 +668,12 @@ pub fn check_rustc_patch_str(raw: &str, errors: &mut Vec<ParityError>) {
                     });
                 }
             }
-            "none" => {
-                if body.contains("os: Os::RustAuto") {
-                    errors.push(ParityError {
-                        source: format!("patches/rust-1.100-rustauto.patch ({spec_file})"),
-                        target: target.triple.to_string(),
-                        message: "unexpected 'os: Os::RustAuto' on bare-metal none target".to_string(),
-                    });
-                }
+            "none" if body.contains("os: Os::RustAuto") => {
+                errors.push(ParityError {
+                    source: format!("patches/rust-1.100-rustauto.patch ({spec_file})"),
+                    target: target.triple.to_string(),
+                    message: "unexpected 'os: Os::RustAuto' on bare-metal none target".to_string(),
+                });
             }
             _ => {}
         }
@@ -682,11 +707,7 @@ fn extract_patch_added_file(patch: &str, rel_path: &str) -> Option<String> {
         }
     }
 
-    if in_section {
-        Some(out)
-    } else {
-        None
-    }
+    if in_section { Some(out) } else { None }
 }
 
 fn check_safety_manual(repo_root: &Path, errors: &mut Vec<ParityError>) {
@@ -767,7 +788,7 @@ pub fn check_safety_manual_str(raw: &str, errors: &mut Vec<ParityError>) {
 
             if target.triple == "rh850-g4mh-unknown-none-eabi" {
                 let lower = line.to_ascii_lowercase();
-                if !lower.contains("opt-in") || !tokens.iter().any(|t| *t == "+simd") {
+                if !lower.contains("opt-in") || !tokens.contains(&"+simd") {
                     errors.push(ParityError {
                         source: "qualification/SAFETY_MANUAL.md".to_string(),
                         target: target.triple.to_string(),
@@ -775,7 +796,7 @@ pub fn check_safety_manual_str(raw: &str, errors: &mut Vec<ParityError>) {
                     });
                 }
             }
-        } else if !tokens.iter().any(|t| *t == target.default_cpu) {
+        } else if !tokens.contains(&target.default_cpu) {
             errors.push(ParityError {
                 source: "qualification/SAFETY_MANUAL.md".to_string(),
                 target: target.triple.to_string(),

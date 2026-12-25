@@ -26,8 +26,7 @@ fn run() -> Result<i32, String> {
 
     // 2. Build-only mode: verify ELF32 structure and LLVM profile sections cleanly.
     if cfg.runner == RunnerKind::None && cfg.profraw.is_none() && cfg.reassemble_chunks.is_empty() {
-        let bytes =
-            fs::read(&elf).map_err(|e| format!("failed to read {}: {e}", elf.display()))?;
+        let bytes = fs::read(&elf).map_err(|e| format!("failed to read {}: {e}", elf.display()))?;
         let sections = list_elf32_sections(&bytes)?;
         let required = [
             "__llvm_prf_names",
@@ -57,8 +56,7 @@ fn run() -> Result<i32, String> {
         };
         let json = render_json_report(&report);
         if let Some(out) = &cfg.json_out {
-            fs::write(out, &json)
-                .map_err(|e| format!("failed to write {}: {e}", out.display()))?;
+            fs::write(out, &json).map_err(|e| format!("failed to write {}: {e}", out.display()))?;
         }
         if cfg.json_stdout {
             print!("{json}");
@@ -117,10 +115,10 @@ fn run() -> Result<i32, String> {
 
     let json = render_json_report(&report);
     if let Some(out) = &cfg.json_out {
-        if let Some(parent) = out.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = fs::create_dir_all(parent);
-            }
+        if let Some(parent) = out.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
         }
         fs::write(out, &json).map_err(|e| format!("failed to write {}: {e}", out.display()))?;
     }

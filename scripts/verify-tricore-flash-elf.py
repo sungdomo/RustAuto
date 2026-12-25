@@ -361,7 +361,7 @@ def _build_synthetic_elf(corrupt: str | None = None) -> tuple[bytes, str]:
         (sbss4_vma, 4),
         (0xFFFFFFFF, 0xFFFFFFFF),
     ]
-    clear_bytes = b"".join(struct.pack("<II", d, l) for d, l in clear_entries)
+    clear_bytes = b"".join(struct.pack("<II", d, length) for d, length in clear_entries)
 
     copy_entries = [
         (pspr_lma, pspr, pspr_size),
@@ -372,7 +372,7 @@ def _build_synthetic_elf(corrupt: str | None = None) -> tuple[bytes, str]:
     if corrupt != "missing_sdata4_copy":
         copy_entries.append((sdata4_lma, sdata4_vma, 4))
     copy_entries.append((0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF))
-    copy_bytes = b"".join(struct.pack("<III", s, d, l) for s, d, l in copy_entries)
+    copy_bytes = b"".join(struct.pack("<III", s, d, length) for s, d, length in copy_entries)
 
     # Assemble ELF binary: EHDR (52) + 6 PHDRs (192) + section payloads + symtab + strtab + shstrtab + SHDRs
     ehdr_size = 52

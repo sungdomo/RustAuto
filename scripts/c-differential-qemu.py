@@ -13,7 +13,7 @@ _SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from elf32_util import find_symbol, read_elf32_flags
+from elf32_util import find_symbol, read_elf32_flags  # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 CLANG = os.path.join(ROOT, "build", "llvm-rustc", "bin", "clang")

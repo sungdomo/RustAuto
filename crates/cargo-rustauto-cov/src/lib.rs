@@ -346,10 +346,10 @@ pub fn extract_cargo_executable_from_json(stdout: &str) -> Option<PathBuf> {
         if !line.contains("\"compiler-artifact\"") {
             continue;
         }
-        if let Some(val) = extract_json_string_field(line, "executable") {
-            if !val.is_empty() {
-                last_exec = Some(PathBuf::from(val));
-            }
+        if let Some(val) = extract_json_string_field(line, "executable")
+            && !val.is_empty()
+        {
+            last_exec = Some(PathBuf::from(val));
         }
     }
     last_exec
@@ -494,10 +494,10 @@ pub fn build_cargo_mcdc(cfg: &CliConfig, tc: &ToolchainPaths) -> Result<PathBuf,
     if let Ok(config_txt) = fs::read_to_string(&config_path) {
         flag_parts.extend(parse_target_rustflags_from_config(&config_txt, &cfg.target));
     }
-    if let Ok(existing_flags) = env::var("RUSTFLAGS") {
-        if !existing_flags.trim().is_empty() {
-            flag_parts.push(existing_flags);
-        }
+    if let Ok(existing_flags) = env::var("RUSTFLAGS")
+        && !existing_flags.trim().is_empty()
+    {
+        flag_parts.push(existing_flags);
     }
     // Inject stabilized MC/DC instrumentation flags with ZERO unstable `-Z` flags.
     flag_parts.push("-C instrument-coverage=mcdc -C opt-level=0 -g".to_string());
@@ -512,10 +512,7 @@ pub fn build_cargo_mcdc(cfg: &CliConfig, tc: &ToolchainPaths) -> Result<PathBuf,
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
-        return Err(format!(
-            "cargo build failed ({}):\n{stderr}",
-            output.status
-        ));
+        return Err(format!("cargo build failed ({}):\n{stderr}", output.status));
     }
 
     extract_cargo_executable_from_json(&stdout).ok_or_else(|| {
@@ -577,10 +574,10 @@ pub fn find_elf32_symbol(bytes: &[u8], target_name: &str) -> Result<u32, String>
             let e = sym_off + sidx * sym_entsize;
             let st_name = read_u32_le(bytes, e).ok_or("truncated st_name")? as usize;
             let st_value = read_u32_le(bytes, e + 4).ok_or("truncated st_value")?;
-            if let Some(name) = read_cstr(strtab, st_name) {
-                if name == target_name {
-                    return Ok(st_value);
-                }
+            if let Some(name) = read_cstr(strtab, st_name)
+                && name == target_name
+            {
+                return Ok(st_value);
             }
         }
     }
@@ -614,11 +611,7 @@ pub fn list_elf32_sections(bytes: &[u8]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-pub fn lookup_symbol_with_fallback(
-    elf: &Path,
-    sym: &str,
-    llvm_nm: &Path,
-) -> Result<u32, String> {
+pub fn lookup_symbol_with_fallback(elf: &Path, sym: &str, llvm_nm: &Path) -> Result<u32, String> {
     let bytes = fs::read(elf).map_err(|e| format!("failed to read {}: {e}", elf.display()))?;
     if let Ok(addr) = find_elf32_symbol(&bytes, sym) {
         return Ok(addr);
@@ -668,7 +661,7 @@ pub fn decode_tricore_d2(regs_hex: &str) -> Result<u32, String> {
 }
 
 pub fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err(format!("odd-length hex string ({} bytes)", s.len()));
     }
     let bytes = s.as_bytes();
@@ -1036,10 +1029,10 @@ pub fn parse_llvm_cov_report(report: &str) -> Result<CoverageSummary, String> {
         }
         let mut pcts: Vec<f64> = Vec::new();
         for tok in line.split_whitespace() {
-            if let Some(num_s) = tok.strip_suffix('%') {
-                if let Ok(v) = num_s.parse::<f64>() {
-                    pcts.push(v);
-                }
+            if let Some(num_s) = tok.strip_suffix('%')
+                && let Ok(v) = num_s.parse::<f64>()
+            {
+                pcts.push(v);
             }
         }
         if pcts.is_empty() {
@@ -1201,7 +1194,12 @@ fn fmt_opt_path(p: Option<&Path>) -> String {
 }
 
 pub fn render_json_report(rep: &CoverageReport) -> String {
-    let failures_json: Vec<String> = rep.verdict.failures.iter().map(|f| json_escape(f)).collect();
+    let failures_json: Vec<String> = rep
+        .verdict
+        .failures
+        .iter()
+        .map(|f| json_escape(f))
+        .collect();
     let (mcdc_str, region_str, fn_str, line_str, branch_str) = match &rep.summary {
         Some(s) => (
             format!("{:.2}", s.mcdc_pct),
@@ -1296,7 +1294,10 @@ mod tests {
             "/tmp/cov.json",
         ]);
         let cfg = parse_args(&args).unwrap().unwrap();
-        assert_eq!(cfg.manifest_path, Some(PathBuf::from("tests/mcdc/Cargo.toml")));
+        assert_eq!(
+            cfg.manifest_path,
+            Some(PathBuf::from("tests/mcdc/Cargo.toml"))
+        );
         assert_eq!(cfg.target, "rh850-g4mh-unknown-none-eabi");
         assert!(cfg.no_default_features);
         assert_eq!(cfg.features, vec!["streaming"]);
@@ -1404,24 +1405,19 @@ TOTAL                               7                 0   100.00%           1   
         elf.extend_from_slice(strtab);
         elf.extend_from_slice(&symtab);
 
-        let push_shdr = |buf: &mut Vec<u8>,
-                         name: u32,
-                         ty: u32,
-                         off: u32,
-                         sz: u32,
-                         link: u32,
-                         entsz: u32| {
-            buf.extend_from_slice(&name.to_le_bytes());
-            buf.extend_from_slice(&ty.to_le_bytes());
-            buf.extend_from_slice(&0u32.to_le_bytes()); // flags
-            buf.extend_from_slice(&0u32.to_le_bytes()); // addr
-            buf.extend_from_slice(&off.to_le_bytes());
-            buf.extend_from_slice(&sz.to_le_bytes());
-            buf.extend_from_slice(&link.to_le_bytes());
-            buf.extend_from_slice(&0u32.to_le_bytes()); // info
-            buf.extend_from_slice(&1u32.to_le_bytes()); // align
-            buf.extend_from_slice(&entsz.to_le_bytes());
-        };
+        let push_shdr =
+            |buf: &mut Vec<u8>, name: u32, ty: u32, off: u32, sz: u32, link: u32, entsz: u32| {
+                buf.extend_from_slice(&name.to_le_bytes());
+                buf.extend_from_slice(&ty.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes()); // flags
+                buf.extend_from_slice(&0u32.to_le_bytes()); // addr
+                buf.extend_from_slice(&off.to_le_bytes());
+                buf.extend_from_slice(&sz.to_le_bytes());
+                buf.extend_from_slice(&link.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes()); // info
+                buf.extend_from_slice(&1u32.to_le_bytes()); // align
+                buf.extend_from_slice(&entsz.to_le_bytes());
+            };
         push_shdr(&mut elf, 0, 0, 0, 0, 0, 0);
         push_shdr(&mut elf, 1, 3, shstr_off, shstrtab.len() as u32, 0, 0);
         push_shdr(&mut elf, 11, 3, str_off, strtab.len() as u32, 0, 0);
@@ -1453,7 +1449,7 @@ TOTAL                               7                 0   100.00%           1   
         fs::write(tmp.join("chunk_02.bin"), &payload[128..]).unwrap();
 
         let out_file = tmp.join("reassembled.profraw");
-        let n = reassemble_chunks(&[tmp.clone()], &out_file).unwrap();
+        let n = reassemble_chunks(std::slice::from_ref(&tmp), &out_file).unwrap();
         assert_eq!(n, 192);
         assert_eq!(fs::read(&out_file).unwrap(), payload);
 

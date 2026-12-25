@@ -10,7 +10,7 @@ _SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-import elf32_util
+import elf32_util  # noqa: E402
 
 MAILBOX_ADDR = 0xFDE00000
 LOCAL_RAM_RANGE = elf32_util.U2B24E_LOCAL_RAM_RANGE

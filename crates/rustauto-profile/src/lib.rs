@@ -143,11 +143,7 @@ struct StreamCtx<'a, F, E> {
     err: Option<E>,
 }
 
-unsafe extern "C" fn stream_trampoline<F, E>(
-    chunk: *const u8,
-    len: usize,
-    ctx: *mut c_void,
-) -> i32
+unsafe extern "C" fn stream_trampoline<F, E>(chunk: *const u8, len: usize, ctx: *mut c_void) -> i32
 where
     F: FnMut(&[u8]) -> Result<(), E>,
 {
@@ -317,7 +313,8 @@ mod tests {
     fn streaming_rejects_empty_scratch_and_propagates_sink_error() {
         let _guard = TEST_MUTEX.lock().unwrap();
         let mut empty = [];
-        let err = stream_chunks(&mut empty, |_| -> Result<(), &'static str> { Ok(()) }).unwrap_err();
+        let err =
+            stream_chunks(&mut empty, |_| -> Result<(), &'static str> { Ok(()) }).unwrap_err();
         assert_eq!(err, StreamError::InvalidScratchBuffer);
 
         let mut scratch = [0u8; 32];

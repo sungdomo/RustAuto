@@ -140,10 +140,7 @@ impl<'a> Parser<'a> {
             Some(b'f') => self.parse_literal(b"false", JsonValue::Bool(false)),
             Some(b'n') => self.parse_literal(b"null", JsonValue::Null),
             Some(b'-') | Some(b'0'..=b'9') => self.parse_number(),
-            Some(c) => Err(format!(
-                "unexpected byte 0x{:02x} at byte {}",
-                c, self.pos
-            )),
+            Some(c) => Err(format!("unexpected byte 0x{:02x} at byte {}", c, self.pos)),
             None => Err("unexpected EOF while parsing JSON value".to_string()),
         }
     }
@@ -176,10 +173,7 @@ impl<'a> Parser<'a> {
 
     fn parse_hex4(&mut self) -> Result<u16, String> {
         if self.pos + 4 > self.bytes.len() {
-            return Err(format!(
-                "truncated \\uXXXX escape at byte {}",
-                self.pos
-            ));
+            return Err(format!("truncated \\uXXXX escape at byte {}", self.pos));
         }
         let hex_slice = &self.input[self.pos..self.pos + 4];
         if !hex_slice.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -214,8 +208,7 @@ impl<'a> Parser<'a> {
                     first, second, self.pos
                 ));
             }
-            let combined =
-                0x10000 + (((first as u32 - 0xD800) << 10) | (second as u32 - 0xDC00));
+            let combined = 0x10000 + (((first as u32 - 0xD800) << 10) | (second as u32 - 0xDC00));
             char::from_u32(combined).ok_or_else(|| {
                 format!(
                     "invalid unicode scalar U+{:04X} from surrogate pair",
@@ -228,9 +221,8 @@ impl<'a> Parser<'a> {
                 first, self.pos
             ))
         } else {
-            char::from_u32(first as u32).ok_or_else(|| {
-                format!("invalid unicode scalar U+{:04X}", first)
-            })
+            char::from_u32(first as u32)
+                .ok_or_else(|| format!("invalid unicode scalar U+{:04X}", first))
         }
     }
 
@@ -475,14 +467,8 @@ mod tests {
             obj.get("escapes").and_then(JsonValue::as_str),
             Some("a\u{0008}b\u{000C}c\nd\re\tf\"\\/")
         );
-        assert_eq!(
-            obj.get("bmp").and_then(JsonValue::as_str),
-            Some("Aé€")
-        );
-        assert_eq!(
-            obj.get("astral").and_then(JsonValue::as_str),
-            Some("🚗")
-        );
+        assert_eq!(obj.get("bmp").and_then(JsonValue::as_str), Some("Aé€"));
+        assert_eq!(obj.get("astral").and_then(JsonValue::as_str), Some("🚗"));
     }
 
     #[test]
@@ -510,10 +496,7 @@ mod tests {
     fn as_u64_handles_signed_and_unsigned_values() {
         assert_eq!(JsonValue::Number(0).as_u64(), Some(0));
         assert_eq!(JsonValue::Number(42).as_u64(), Some(42));
-        assert_eq!(
-            JsonValue::Number(i64::MAX).as_u64(),
-            Some(i64::MAX as u64)
-        );
+        assert_eq!(JsonValue::Number(i64::MAX).as_u64(), Some(i64::MAX as u64));
         assert_eq!(JsonValue::Number(-1).as_u64(), None);
         assert_eq!(JsonValue::Number(i64::MIN).as_u64(), None);
         assert_eq!(JsonValue::Null.as_u64(), None);

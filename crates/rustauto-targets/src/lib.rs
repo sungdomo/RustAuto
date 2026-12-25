@@ -2,7 +2,7 @@ pub mod catalog;
 pub mod json;
 
 use catalog::{allowed_arch_cpu_summary, lookup_arch_cpu};
-use json::{parse_json, JsonValue};
+use json::{JsonValue, parse_json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
@@ -95,20 +95,10 @@ impl fmt::Display for FieldViolation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetSpecError {
-    Io {
-        path: String,
-        message: String,
-    },
-    JsonParse {
-        message: String,
-    },
-    InvalidRoot {
-        expected: String,
-        actual: String,
-    },
-    Validation {
-        violations: Vec<FieldViolation>,
-    },
+    Io { path: String, message: String },
+    JsonParse { message: String },
+    InvalidRoot { expected: String, actual: String },
+    Validation { violations: Vec<FieldViolation> },
 }
 
 impl TargetSpecError {
@@ -205,52 +195,52 @@ pub fn validate_spec_str_with_options(
     let data_layout = require_non_empty_str(obj, "data-layout", &mut violations);
     let features = require_str(obj, "features", &mut violations);
 
-    if let Some(endian) = require_str(obj, "target-endian", &mut violations) {
-        if endian != "little" {
-            violations.push(FieldViolation {
-                field: "target-endian".to_string(),
-                expected: "little".to_string(),
-                actual: endian.to_string(),
-                message: "target-endian must be 'little'".to_string(),
-            });
-        }
+    if let Some(endian) = require_str(obj, "target-endian", &mut violations)
+        && endian != "little"
+    {
+        violations.push(FieldViolation {
+            field: "target-endian".to_string(),
+            expected: "little".to_string(),
+            actual: endian.to_string(),
+            message: "target-endian must be 'little'".to_string(),
+        });
     }
 
-    if let Some(ptr_width) = require_str(obj, "target-pointer-width", &mut violations) {
-        if ptr_width != "32" {
-            violations.push(FieldViolation {
-                field: "target-pointer-width".to_string(),
-                expected: "32".to_string(),
-                actual: ptr_width.to_string(),
-                message: "target-pointer-width must be '32'".to_string(),
-            });
-        }
+    if let Some(ptr_width) = require_str(obj, "target-pointer-width", &mut violations)
+        && ptr_width != "32"
+    {
+        violations.push(FieldViolation {
+            field: "target-pointer-width".to_string(),
+            expected: "32".to_string(),
+            actual: ptr_width.to_string(),
+            message: "target-pointer-width must be '32'".to_string(),
+        });
     }
 
     let os = require_str(obj, "os", &mut violations);
     match options.profile {
         ValidationProfile::SafetyNoStd => {
-            if let Some(os_val) = os {
-                if os_val != "none" {
-                    violations.push(FieldViolation {
-                        field: "os".to_string(),
-                        expected: "none".to_string(),
-                        actual: os_val.to_string(),
-                        message: "SafetyNoStd profile requires os == 'none'".to_string(),
-                    });
-                }
+            if let Some(os_val) = os
+                && os_val != "none"
+            {
+                violations.push(FieldViolation {
+                    field: "os".to_string(),
+                    expected: "none".to_string(),
+                    actual: os_val.to_string(),
+                    message: "SafetyNoStd profile requires os == 'none'".to_string(),
+                });
             }
         }
         ValidationProfile::StdUnwind => {
-            if let Some(os_val) = os {
-                if os_val != "rustauto" {
-                    violations.push(FieldViolation {
-                        field: "os".to_string(),
-                        expected: "rustauto".to_string(),
-                        actual: os_val.to_string(),
-                        message: "StdUnwind profile requires os == 'rustauto'".to_string(),
-                    });
-                }
+            if let Some(os_val) = os
+                && os_val != "rustauto"
+            {
+                violations.push(FieldViolation {
+                    field: "os".to_string(),
+                    expected: "rustauto".to_string(),
+                    actual: os_val.to_string(),
+                    message: "StdUnwind profile requires os == 'rustauto'".to_string(),
+                });
             }
         }
     }
@@ -258,42 +248,42 @@ pub fn validate_spec_str_with_options(
     let panic_strategy = require_str(obj, "panic-strategy", &mut violations);
     match options.profile {
         ValidationProfile::SafetyNoStd => {
-            if let Some(ps) = panic_strategy {
-                if ps != "abort" {
-                    violations.push(FieldViolation {
-                        field: "panic-strategy".to_string(),
-                        expected: "abort".to_string(),
-                        actual: ps.to_string(),
-                        message: "SafetyNoStd profile requires panic-strategy == 'abort'"
-                            .to_string(),
-                    });
-                }
+            if let Some(ps) = panic_strategy
+                && ps != "abort"
+            {
+                violations.push(FieldViolation {
+                    field: "panic-strategy".to_string(),
+                    expected: "abort".to_string(),
+                    actual: ps.to_string(),
+                    message: "SafetyNoStd profile requires panic-strategy == 'abort'".to_string(),
+                });
             }
         }
         ValidationProfile::StdUnwind => {
-            if let Some(ps) = panic_strategy {
-                if ps != "unwind" && ps != "abort" {
-                    violations.push(FieldViolation {
-                        field: "panic-strategy".to_string(),
-                        expected: "unwind | abort".to_string(),
-                        actual: ps.to_string(),
-                        message: "StdUnwind profile permits panic-strategy 'unwind' or 'abort'"
-                            .to_string(),
-                    });
-                }
+            if let Some(ps) = panic_strategy
+                && ps != "unwind"
+                && ps != "abort"
+            {
+                violations.push(FieldViolation {
+                    field: "panic-strategy".to_string(),
+                    expected: "unwind | abort".to_string(),
+                    actual: ps.to_string(),
+                    message: "StdUnwind profile permits panic-strategy 'unwind' or 'abort'"
+                        .to_string(),
+                });
             }
         }
     }
 
-    if let Some(reloc_model) = require_str(obj, "relocation-model", &mut violations) {
-        if reloc_model != "static" {
-            violations.push(FieldViolation {
-                field: "relocation-model".to_string(),
-                expected: "static".to_string(),
-                actual: reloc_model.to_string(),
-                message: "relocation-model must be 'static'".to_string(),
-            });
-        }
+    if let Some(reloc_model) = require_str(obj, "relocation-model", &mut violations)
+        && reloc_model != "static"
+    {
+        violations.push(FieldViolation {
+            field: "relocation-model".to_string(),
+            expected: "static".to_string(),
+            actual: reloc_model.to_string(),
+            message: "relocation-model must be 'static'".to_string(),
+        });
     }
 
     let max_atomic_width = match obj.get("max-atomic-width") {
@@ -344,21 +334,22 @@ pub fn validate_spec_str_with_options(
         _ => None,
     };
 
-    if let Some(feat_str) = features {
-        if options.profile == ValidationProfile::SafetyNoStd && feature_enabled(feat_str, "simd") {
-            let fxu_allowed = match (arch_str, cpu) {
-                (Some("rh850"), Some("rh850g4mh-fxu")) => true,
-                (Some("rh850"), Some("rh850g4mh")) => options.allow_fxu_simd,
-                _ => false,
-            };
-            if !fxu_allowed {
-                violations.push(FieldViolation {
+    if let Some(feat_str) = features
+        && options.profile == ValidationProfile::SafetyNoStd
+        && feature_enabled(feat_str, "simd")
+    {
+        let fxu_allowed = match (arch_str, cpu) {
+            (Some("rh850"), Some("rh850g4mh-fxu")) => true,
+            (Some("rh850"), Some("rh850g4mh")) => options.allow_fxu_simd,
+            _ => false,
+        };
+        if !fxu_allowed {
+            violations.push(FieldViolation {
                     field: "features".to_string(),
                     expected: "omit '+simd' under SafetyNoStd unless cpu == 'rh850g4mh-fxu' or allow_fxu_simd is enabled".to_string(),
                     actual: feat_str.to_string(),
                     message: "'+simd' is opt-in under SafetyNoStd because only FXU-equipped RH850/U2x cores (PE0/PE2) implement FXU".to_string(),
                 });
-            }
         }
     }
 
@@ -546,16 +537,12 @@ pub fn parse_patch_target_specs(patch: &str) -> Result<BTreeMap<String, PatchTar
                 &mut specs,
             )?;
 
-            if let Some(rest) = line.strip_prefix(PREFIX) {
-                if let Some(file_part) = rest.split_whitespace().next() {
-                    if let Some(stem) = file_part.strip_suffix(SUFFIX) {
-                        if stem.ends_with("_unknown_none_eabi")
-                            || stem.ends_with("_unknown_none_ccrh")
-                        {
-                            current_triple = Some(stem.replace('_', "-"));
-                        }
-                    }
-                }
+            if let Some(rest) = line.strip_prefix(PREFIX)
+                && let Some(file_part) = rest.split_whitespace().next()
+                && let Some(stem) = file_part.strip_suffix(SUFFIX)
+                && (stem.ends_with("_unknown_none_eabi") || stem.ends_with("_unknown_none_ccrh"))
+            {
+                current_triple = Some(stem.replace('_', "-"));
             }
             continue;
         }
@@ -1073,7 +1060,9 @@ pub fn validate_rustc_args<S: AsRef<str>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use catalog::{check_repo_parity, check_rustc_patch_str, check_safety_manual_str, TARGET_CATALOG};
+    use catalog::{
+        TARGET_CATALOG, check_repo_parity, check_rustc_patch_str, check_safety_manual_str,
+    };
     use std::path::PathBuf;
 
     fn repo_root() -> PathBuf {
@@ -1087,7 +1076,9 @@ mod tests {
     }
 
     fn repo_patch_path() -> PathBuf {
-        repo_root().join("patches").join("rust-1.100-rustauto.patch")
+        repo_root()
+            .join("patches")
+            .join("rust-1.100-rustauto.patch")
     }
 
     #[test]
@@ -1275,7 +1266,10 @@ mod tests {
             "max-atomic-width": 32
         }"#;
         let err = validate_spec_str(bad).unwrap_err();
-        assert!(err.to_string().contains("little"), "unexpected error: {err}");
+        assert!(
+            err.to_string().contains("little"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -1376,8 +1370,8 @@ mod tests {
             "max-atomic-width": 32
         }"#;
         let drifted = validate_spec_str(drifted_json).expect("valid standalone json");
-        let errs = check_spec_parity("tricore-tc18-unknown-none-eabi", &drifted, tc18_patch)
-            .unwrap_err();
+        let errs =
+            check_spec_parity("tricore-tc18-unknown-none-eabi", &drifted, tc18_patch).unwrap_err();
         assert!(
             errs.iter()
                 .any(|e| e.contains("+dfpu") && e.contains("+hv")),

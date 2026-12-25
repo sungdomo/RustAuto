@@ -1,5 +1,5 @@
 use rustauto_targets::{
-    check_specs_against_patch, validate_rustc_args, SafetyCheckConfig, ValidationOutcome,
+    SafetyCheckConfig, ValidationOutcome, check_specs_against_patch, validate_rustc_args,
 };
 use std::env;
 use std::path::PathBuf;
