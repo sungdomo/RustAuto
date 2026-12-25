@@ -549,7 +549,9 @@ pub fn parse_patch_target_specs(patch: &str) -> Result<BTreeMap<String, PatchTar
             if let Some(rest) = line.strip_prefix(PREFIX) {
                 if let Some(file_part) = rest.split_whitespace().next() {
                     if let Some(stem) = file_part.strip_suffix(SUFFIX) {
-                        if stem.ends_with("_unknown_none_eabi") {
+                        if stem.ends_with("_unknown_none_eabi")
+                            || stem.ends_with("_unknown_none_ccrh")
+                        {
                             current_triple = Some(stem.replace('_', "-"));
                         }
                     }
@@ -605,7 +607,7 @@ pub fn parse_patch_target_specs(patch: &str) -> Result<BTreeMap<String, PatchTar
     )?;
 
     if specs.is_empty() {
-        return Err("no *-unknown-none-eabi target specs found in patch".to_string());
+        return Err("no *-unknown-none-{eabi,ccrh} target specs found in patch".to_string());
     }
 
     Ok(specs)
@@ -1345,9 +1347,11 @@ mod tests {
     fn repository_specs_match_rustc_patch() {
         let checked = check_specs_against_patch(&repo_targets_dir(), &repo_patch_path())
             .unwrap_or_else(|errs| panic!("spec parity check failed:\n{}", errs.join("\n")));
-        assert_eq!(checked.len(), 4);
+        assert_eq!(checked.len(), 6);
         assert!(checked.contains(&"tricore-tc18-unknown-none-eabi".to_string()));
         assert!(checked.contains(&"rh850-g4mh-unknown-none-eabi".to_string()));
+        assert!(checked.contains(&"rh850-g3m-unknown-none-ccrh".to_string()));
+        assert!(checked.contains(&"rh850-g4mh-unknown-none-ccrh".to_string()));
     }
 
     #[test]
@@ -1366,6 +1370,7 @@ mod tests {
             "features": "+tc18,+fpu",
             "target-endian": "little",
             "target-pointer-width": "32",
+            "os": "none",
             "panic-strategy": "abort",
             "relocation-model": "static",
             "max-atomic-width": 32

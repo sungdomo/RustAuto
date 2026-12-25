@@ -105,10 +105,10 @@ check-env:
 	bash scripts/check-env.sh
 
 generate-targets:
-	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) run --quiet -p rustauto-targets -- generate
+	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) run --quiet -p rustauto-targets --bin rustauto-targets -- generate
 
 check-targets:
-	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) run --quiet -p rustauto-targets -- check
+	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) run --quiet -p rustauto-targets --bin rustauto-targets -- check
 
 update-patches:
 	git -C upstream/llvm-project diff HEAD > patches/llvm-22-rustauto.patch
