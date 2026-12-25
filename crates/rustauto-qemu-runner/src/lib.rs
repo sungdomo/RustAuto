@@ -3,7 +3,7 @@ use rustauto_targets::Architecture;
 use std::collections::hash_map::RandomState;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -118,6 +118,9 @@ fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
 }
 
 pub const TRICORE_TESTBOARD_ENTRY: u32 = 0x8000_0000;
+const MAX_TRACE_LOG_BYTES: u64 = 32 * 1024 * 1024;
+const TRACE_READ_CHUNK_BYTES: usize = 64 * 1024;
+const ENTRY_PC_MARKER: &str = "PC: 80000000";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QemuTraceResult {
@@ -192,26 +195,20 @@ pub fn run_tricore_elf_smoke_at(
 
     let start = Instant::now();
     let deadline = Duration::from_millis(timeout_ms);
-    let mut raw_log = String::new();
+    let mut tailer = TraceLogTailer::new(stop_pc, MAX_TRACE_LOG_BYTES);
 
     while start.elapsed() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
+            tailer.close();
             return Err(format!(
                 "qemu-system-tricore exited unexpectedly with {status}"
             ));
         }
-        let log_len = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
-        if log_len >= 32 * 1024 * 1024 {
+        tailer.drain(&log_path);
+        if (stop_pc.is_some() && tailer.d2_value().is_some())
+            || tailer.bytes_read() >= MAX_TRACE_LOG_BYTES
+        {
             break;
-        }
-        if let Ok(contents) = fs::read_to_string(&log_path) {
-            if let Some(pc) = stop_pc
-                && parse_d2_at_pc(&contents, pc).is_some()
-            {
-                raw_log = contents;
-                break;
-            }
-            raw_log = contents;
         }
         thread::sleep(Duration::from_millis(25));
     }
@@ -219,22 +216,14 @@ pub fn run_tricore_elf_smoke_at(
     let _ = child.kill();
     let _ = child.wait();
 
-    let needs_reread =
-        raw_log.is_empty() || stop_pc.is_some_and(|pc| parse_d2_at_pc(&raw_log, pc).is_none());
-    if needs_reread
-        && let Ok(contents) = fs::read_to_string(&log_path)
-        && !contents.is_empty()
-    {
-        raw_log = contents;
+    if tailer.raw_log().is_empty() || stop_pc.is_none() || tailer.d2_value().is_none() {
+        tailer.drain(&log_path);
     }
+    tailer.close();
 
     drop(temp_dir);
 
-    let pc_visited_entry = raw_log.contains("PC: 80000000");
-    let d2_value = match stop_pc {
-        Some(pc) => parse_d2_at_pc(&raw_log, pc),
-        None => parse_d2_from_log(&raw_log),
-    };
+    let (raw_log, pc_visited_entry, d2_value) = tailer.into_parts();
 
     Ok(QemuTraceResult {
         raw_log,
@@ -257,53 +246,198 @@ fn preview_log(log: &str) -> String {
     )
 }
 
-fn parse_d2_from_log(log: &str) -> Option<u32> {
+fn parse_gpr_d00_line(trimmed: &str) -> Option<u32> {
     // QEMU prints TriCore GPR rows as:
     //   "GPR D00: <d0> <d1> <d2> <d3>"
-    // Take the last occurrence in the log so we observe post-mov state.
-    let mut found = None;
-    for line in log.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("GPR D00:") {
-            let cols: Vec<&str> = rest.split_whitespace().collect();
-            if let Some(d2_hex) = cols.get(2)
-                && let Ok(val) = u32::from_str_radix(d2_hex, 16)
-            {
-                found = Some(val);
-            }
+    // Validate four 8-character hex columns in place without heap allocations.
+    let rest = trimmed.strip_prefix("GPR D00:")?;
+    let mut count = 0usize;
+    let mut d2_hex = None;
+    for col in rest.split_whitespace() {
+        if col.len() != 8 {
+            return None;
         }
+        if count == 2 {
+            d2_hex = Some(col);
+        }
+        count += 1;
     }
-    found
+    if count < 4 {
+        return None;
+    }
+    u32::from_str_radix(d2_hex?, 16).ok()
 }
 
-fn parse_d2_at_pc(log: &str, target_pc: u32) -> Option<u32> {
-    let pc_prefix = format!("PC: {target_pc:08x}");
-    let mut in_target = false;
-    let mut found = None;
-    for line in log.split_inclusive('\n') {
-        if !line.ends_with('\n') {
-            break;
+struct TraceStreamParser {
+    pc_prefix: Option<String>,
+    in_target: bool,
+    pc_visited_entry: bool,
+    d2_value: Option<u32>,
+    carry: String,
+}
+
+impl TraceStreamParser {
+    fn new(target_pc: Option<u32>) -> Self {
+        Self {
+            pc_prefix: target_pc.map(|pc| format!("PC: {pc:08x}")),
+            in_target: false,
+            pc_visited_entry: false,
+            d2_value: None,
+            carry: String::new(),
+        }
+    }
+
+    fn feed(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        let rest = if self.carry.is_empty() {
+            chunk
+        } else if let Some(first_nl) = chunk.find('\n') {
+            let mut line_buf = std::mem::take(&mut self.carry);
+            line_buf.push_str(&chunk[..=first_nl]);
+            self.process_line(&line_buf);
+            line_buf.clear();
+            self.carry = line_buf;
+            &chunk[first_nl + 1..]
+        } else {
+            self.carry.push_str(chunk);
+            return;
+        };
+
+        if let Some(last_nl) = rest.rfind('\n') {
+            for line in rest[..=last_nl].split_inclusive('\n') {
+                self.process_line(line);
+            }
+            if last_nl + 1 < rest.len() {
+                self.carry.push_str(&rest[last_nl + 1..]);
+            }
+        } else if !rest.is_empty() {
+            self.carry.push_str(rest);
+        }
+    }
+
+    fn process_line(&mut self, line: &str) {
+        if !self.pc_visited_entry && line.contains(ENTRY_PC_MARKER) {
+            self.pc_visited_entry = true;
         }
         let trimmed = line.trim();
-        if trimmed.starts_with("PC:") {
-            in_target = trimmed.starts_with(&pc_prefix)
-                && trimmed
-                    .as_bytes()
-                    .get(pc_prefix.len())
-                    .is_none_or(|b| b.is_ascii_whitespace());
-            continue;
-        }
-        if in_target && let Some(rest) = trimmed.strip_prefix("GPR D00:") {
-            let cols: Vec<&str> = rest.split_whitespace().collect();
-            if cols.len() >= 4
-                && cols.iter().all(|c| c.len() == 8)
-                && let Ok(val) = u32::from_str_radix(cols[2], 16)
+        if let Some(ref pc_prefix) = self.pc_prefix {
+            if trimmed.starts_with("PC:") {
+                self.in_target = trimmed.starts_with(pc_prefix.as_str())
+                    && trimmed
+                        .as_bytes()
+                        .get(pc_prefix.len())
+                        .is_none_or(|b| b.is_ascii_whitespace());
+                return;
+            }
+            if self.in_target
+                && let Some(val) = parse_gpr_d00_line(trimmed)
             {
-                found = Some(val);
+                self.d2_value = Some(val);
+            }
+        } else if let Some(val) = parse_gpr_d00_line(trimmed) {
+            self.d2_value = Some(val);
+        }
+    }
+
+    fn pc_visited_entry(&self) -> bool {
+        self.pc_visited_entry || self.carry.contains(ENTRY_PC_MARKER)
+    }
+
+    fn d2_value(&self) -> Option<u32> {
+        self.d2_value
+    }
+}
+
+struct TraceLogTailer {
+    stop_on_match: bool,
+    max_bytes: u64,
+    bytes_read: u64,
+    file: Option<fs::File>,
+    buf: Vec<u8>,
+    raw_log: String,
+    parser: TraceStreamParser,
+}
+
+impl TraceLogTailer {
+    fn new(stop_pc: Option<u32>, max_bytes: u64) -> Self {
+        Self {
+            stop_on_match: stop_pc.is_some(),
+            max_bytes,
+            bytes_read: 0,
+            file: None,
+            buf: vec![0u8; TRACE_READ_CHUNK_BYTES],
+            raw_log: String::new(),
+            parser: TraceStreamParser::new(stop_pc),
+        }
+    }
+
+    fn drain(&mut self, log_path: &Path) {
+        if self.file.is_none() {
+            match fs::File::open(log_path) {
+                Ok(f) => self.file = Some(f),
+                Err(_) => return,
+            }
+        }
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        while self.bytes_read < self.max_bytes {
+            let remaining = (self.max_bytes - self.bytes_read) as usize;
+            let to_read = self.buf.len().min(remaining);
+            match file.read(&mut self.buf[..to_read]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.bytes_read += n as u64;
+                    let chunk = String::from_utf8_lossy(&self.buf[..n]);
+                    self.raw_log.push_str(&chunk);
+                    self.parser.feed(&chunk);
+                    if self.stop_on_match && self.parser.d2_value().is_some() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
         }
     }
-    found
+
+    fn close(&mut self) {
+        self.file = None;
+    }
+
+    fn bytes_read(&self) -> u64 {
+        self.bytes_read
+    }
+
+    fn raw_log(&self) -> &str {
+        &self.raw_log
+    }
+
+    fn d2_value(&self) -> Option<u32> {
+        self.parser.d2_value()
+    }
+
+    fn into_parts(self) -> (String, bool, Option<u32>) {
+        let pc_visited_entry = self.parser.pc_visited_entry();
+        let d2_value = self.parser.d2_value();
+        (self.raw_log, pc_visited_entry, d2_value)
+    }
+}
+
+#[allow(dead_code)]
+fn parse_d2_from_log(log: &str) -> Option<u32> {
+    let mut parser = TraceStreamParser::new(None);
+    parser.feed(log);
+    parser.d2_value()
+}
+
+#[allow(dead_code)]
+fn parse_d2_at_pc(log: &str, target_pc: u32) -> Option<u32> {
+    let mut parser = TraceStreamParser::new(Some(target_pc));
+    parser.feed(log);
+    parser.d2_value()
 }
 
 #[cfg(test)]
@@ -332,6 +466,134 @@ GPR D00: d0006ff4 00000000 0000c7d9 00000000
         let partial = "PC: 80000c6e PSW: 08000b82 ICR: 00000000
 GPR D00: d0006ff4 00000000 0000c7d9";
         assert_eq!(parse_d2_at_pc(partial, 0x8000_0c6e), None);
+    }
+
+    #[test]
+    fn streaming_parser_handles_arbitrary_chunk_boundaries() {
+        let trace = "PC: 80000000 PSW: 00000b80 ICR: 00000000\n\
+GPR A08: 00000000 00000000 d0006f40 80000c6e\n\
+GPR D00: d0006ff4 000000b6 00a0903e fffffff0\n\
+PC: 80000c6e PSW: 08000b82 ICR: 00000000\n\
+GPR A08: 00000000 00000000 d0006f40 80000c6e\n\
+GPR D00: d0006ff4 00000000 0000c7d9 00000000\n\
+PC: 80000c6e PSW: 08000b82 ICR: 00000000\n\
+GPR D00: d0006ff4 00000000 0000beef";
+
+        let expected = parse_d2_at_pc(trace, 0x8000_0c6e);
+        assert_eq!(expected, Some(0xc7d9));
+
+        for chunk_size in [1usize, 2, 3, 5, 7, 11, 17, 32, 64, 128, trace.len()] {
+            let mut parser = TraceStreamParser::new(Some(0x8000_0c6e));
+            let bytes = trace.as_bytes();
+            let mut offset = 0;
+            while offset < bytes.len() {
+                let end = (offset + chunk_size).min(bytes.len());
+                let chunk = std::str::from_utf8(&bytes[offset..end]).unwrap();
+                parser.feed(chunk);
+                offset = end;
+            }
+            assert!(
+                parser.pc_visited_entry(),
+                "expected entry PC visited for chunk_size={chunk_size}"
+            );
+            assert_eq!(
+                parser.d2_value(),
+                expected,
+                "mismatch for chunk_size={chunk_size}"
+            );
+        }
+
+        // Verify splitting directly across PC: and GPR D00: lines then completing the final line.
+        let mut parser = TraceStreamParser::new(Some(0x8000_0c6e));
+        parser.feed("PC: 80000");
+        assert!(!parser.pc_visited_entry());
+        parser.feed("000 PSW: 00000b80\nGPR A08: 00000000 00000000 d0006f40 80000c6e\n");
+        assert!(parser.pc_visited_entry());
+        assert_eq!(parser.d2_value(), None);
+
+        parser.feed("PC: 8000");
+        parser.feed("0c6e PSW: 08000b82\nGPR D00: d0006ff4 00000000 0000");
+        assert_eq!(parser.d2_value(), None);
+        parser.feed("c7d9 00000000");
+        // Still unterminated -> must remain None.
+        assert_eq!(parser.d2_value(), None);
+        parser.feed("\n");
+        assert_eq!(parser.d2_value(), Some(0xc7d9));
+    }
+
+    #[test]
+    fn trace_log_tailer_reads_incrementally_without_rereading_and_enforces_cap() {
+        use std::io::Write;
+
+        let pid = std::process::id();
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let log_path = std::env::temp_dir().join(format!("rustauto-tailer-test-{pid}-{seq}.log"));
+        let _ = fs::remove_file(&log_path);
+
+        let mut tailer = TraceLogTailer::new(Some(0x8000_0c6e), 1024);
+        // Draining before the file exists is a safe no-op.
+        tailer.drain(&log_path);
+        assert_eq!(tailer.bytes_read(), 0);
+        assert_eq!(tailer.d2_value(), None);
+
+        let part1 = "PC: 80000000 PSW: 00000b80 ICR: 00000000\n\
+GPR A08: 00000000 00000000 d0006f40 80000c6e\n\
+GPR D00: d0006ff4 000000b6 00a0903e fffffff0\n\
+PC: 80000c6e PSW: 08000b82 ICR: 00000000\n\
+GPR D00: d0006ff4 00000000 ";
+        let part2 = "0000c7d9 00000000\n";
+
+        let mut writer = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&log_path)
+            .expect("failed to create temp trace file");
+        writer.write_all(part1.as_bytes()).unwrap();
+        writer.flush().unwrap();
+
+        tailer.drain(&log_path);
+        assert_eq!(tailer.bytes_read(), part1.len() as u64);
+        assert_eq!(tailer.d2_value(), None);
+
+        // Repeated drain with no new bytes reads 0 additional bytes.
+        tailer.drain(&log_path);
+        assert_eq!(tailer.bytes_read(), part1.len() as u64);
+
+        writer.write_all(part2.as_bytes()).unwrap();
+        writer.flush().unwrap();
+
+        tailer.drain(&log_path);
+        assert_eq!(tailer.bytes_read(), (part1.len() + part2.len()) as u64);
+        assert_eq!(tailer.d2_value(), Some(0xc7d9));
+
+        tailer.close();
+        let (raw_log, pc_visited_entry, d2_value) = tailer.into_parts();
+        assert!(pc_visited_entry);
+        assert_eq!(d2_value, Some(0xc7d9));
+        assert_eq!(raw_log, format!("{part1}{part2}"));
+
+        // Verify max_bytes cap is respected even if file is larger.
+        let big_noise = "PC: 80000004 PSW: 00000b80 ICR: 00000000\n".repeat(40);
+        writer.write_all(big_noise.as_bytes()).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        let mut capped = TraceLogTailer::new(Some(0x8000_0fff), 256);
+        capped.drain(&log_path);
+        assert_eq!(capped.bytes_read(), 256);
+        assert_eq!(capped.raw_log().len(), 256);
+        capped.close();
+
+        let _ = fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn parse_d2_from_log_validates_four_columns_without_alloc() {
+        let log = "GPR D00: d0006ff4 00000000 00000005 00000000\n\
+GPR D00: d0006ff4 00000000 0000002a 00000000\n\
+GPR D00: d0006ff4 00000000 000000ff\n";
+        assert_eq!(parse_d2_from_log(log), Some(0x2a));
     }
 
     #[test]

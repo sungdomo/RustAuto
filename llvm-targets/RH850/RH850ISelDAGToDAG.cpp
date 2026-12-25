@@ -329,6 +329,18 @@ public:
       CurDAG->RemoveDeadNode(N);
       return;
     }
+    case ISD::SDIVREM:
+    case ISD::UDIVREM: {
+      bool IsSigned = (N->getOpcode() == ISD::SDIVREM);
+      unsigned Opc =
+          Subtarget->hasFixedDiv()
+              ? (IsSigned ? RH850::DIV32_rr : RH850::DIVU32_rr)
+              : (IsSigned ? RH850::DIVQ32_rr : RH850::DIVQU32_rr);
+      ReplaceNode(N, CurDAG->getMachineNode(Opc, dl, MVT::i32, MVT::i32,
+                                            N->getOperand(1),
+                                            N->getOperand(0)));
+      return;
+    }
     case ISD::SMUL_LOHI:
     case ISD::UMUL_LOHI: {
       unsigned Opc = (N->getOpcode() == ISD::SMUL_LOHI) ? RH850::MUL32_rrr

@@ -65,7 +65,8 @@ public:
   bool hasDFPU() const { return HasDFPU; }
   bool hasHV() const { return HasHV; }
 
-  bool enableMachineScheduler() const override { return HasTC18; }
+  bool enableMachineScheduler() const override { return true; }
+  bool enablePostRAScheduler() const override { return true; }
 };
 
 } // end namespace llvm

@@ -520,6 +520,21 @@ jobs:
           key: rustauto-toolchain-run-${{ github.run_id }}-${{ github.run_attempt }}
           fail-on-cache-miss: true
 
+      - name: Resolve Release Version
+        id: version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="0.4.0"
+          fi
+          if [[ -z "${VERSION}" ]]; then
+            echo "ERROR: could not resolve non-empty RUSTAUTO_VERSION from '${GITHUB_REF_NAME}'" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "RUSTAUTO_VERSION=${VERSION}" >> "$GITHUB_ENV"
+
       - name: Package Base Release & Self-Contained Toolchain Archives
         run: |
           make LLC=build/llvm-rustc/bin/llc \
@@ -529,11 +544,12 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rustauto-release-artifacts
+          if-no-files-found: error
           path: |
-            build/release/rustauto-0.4.0-linux-x86_64.tar.gz
-            build/release/rustauto-0.4.0-linux-x86_64.tar.gz.sha256
-            build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz
-            build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz.sha256
+            build/release/rustauto-${{ steps.version.outputs.version }}-linux-x86_64.tar.gz
+            build/release/rustauto-${{ steps.version.outputs.version }}-linux-x86_64.tar.gz.sha256
+            build/release/rustauto-${{ steps.version.outputs.version }}-linux-x86_64-full.tar.gz
+            build/release/rustauto-${{ steps.version.outputs.version }}-linux-x86_64-full.tar.gz.sha256
 
   qualification-suite:
     name: Full Compiler Build, Validation Suite & Reproducible Release
@@ -565,3 +581,72 @@ jobs:
             echo "ERROR: One or more qualification jobs did not succeed." >&2
             exit 1
           fi
+
+  release:
+    name: Attest & Publish GitHub Release
+    needs: qualification-suite
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download Release & Toolchain Artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: rustauto-release-artifacts
+          path: artifacts/release
+
+      - name: Download Reproducibility Artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: rustauto-reproducibility-artifacts
+          path: artifacts/validation
+
+      - name: Resolve Version & Verify Artifact Checksums
+        id: release-meta
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ -z "${VERSION}" ]]; then
+            echo "ERROR: could not derive release version from tag '${GITHUB_REF_NAME}'" >&2
+            exit 1
+          fi
+          TARBALL="artifacts/release/rustauto-${VERSION}-linux-x86_64.tar.gz"
+          CHECKSUM="artifacts/release/rustauto-${VERSION}-linux-x86_64.tar.gz.sha256"
+          REPRO="artifacts/validation/reproducibility.sha256"
+          for f in "${TARBALL}" "${CHECKSUM}" "${REPRO}"; do
+            if [[ ! -s "${f}" ]]; then
+              echo "ERROR: expected release artifact missing or empty: ${f}" >&2
+              exit 1
+            fi
+          done
+          (cd artifacts/release && sha256sum -c "rustauto-${VERSION}-linux-x86_64.tar.gz.sha256")
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tarball=${TARBALL}" >> "$GITHUB_OUTPUT"
+          echo "checksum=${CHECKSUM}" >> "$GITHUB_OUTPUT"
+          echo "repro=${REPRO}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest Build Provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: ${{ steps.release-meta.outputs.tarball }}
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+          TARBALL: ${{ steps.release-meta.outputs.tarball }}
+          CHECKSUM: ${{ steps.release-meta.outputs.checksum }}
+          REPRO: ${{ steps.release-meta.outputs.repro }}
+        run: |
+          set -euo pipefail
+          gh release create "${TAG_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
+            --generate-notes \
+            --title "RustAuto ${TAG_NAME}" \
+            "${TARBALL}" \
+            "${CHECKSUM}" \
+            "${REPRO}"

@@ -7,6 +7,7 @@
 #include "RH850Subtarget.h"
 #include "MCTargetDesc/RH850MCTargetDesc.h"
 #include "RH850.h"
+#include "llvm/Target/TargetMachine.h"
 
 using namespace llvm;
 
@@ -18,18 +19,25 @@ using namespace llvm;
 
 void RH850Subtarget::anchor() {}
 
+static StringRef selectRH850CPU(StringRef CPU) {
+  return CPU.empty() ? "rh850g3m" : CPU;
+}
+
 RH850Subtarget &
 RH850Subtarget::initializeSubtargetDependencies(StringRef CPU, StringRef FS) {
-  std::string CPUName = CPU.empty() ? "rh850g3m" : CPU.str();
+  StringRef CPUName = selectRH850CPU(CPU);
   ParseSubtargetFeatures(CPUName, /*TuneCPU=*/CPUName, FS);
   return *this;
 }
 
 RH850Subtarget::RH850Subtarget(const Triple &TT, const std::string &CPU,
                                const std::string &FS, const TargetMachine &TM)
-    : RH850GenSubtargetInfo(TT, CPU, /*TuneCPU=*/CPU, FS),
+    : RH850GenSubtargetInfo(TT, selectRH850CPU(CPU),
+                            /*TuneCPU=*/selectRH850CPU(CPU), FS),
       InstrInfo(initializeSubtargetDependencies(CPU, FS)),
       FrameLowering(*this), TLInfo(TM, *this) {
+  IsCCRH = HasCCRH || TM.Options.MCOptions.getABIName() == "ccrh" ||
+           TT.getEnvironmentName().equals_insensitive("ccrh");
   TSInfo = std::make_unique<SelectionDAGTargetInfo>();
 }
 

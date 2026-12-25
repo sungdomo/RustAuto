@@ -169,7 +169,17 @@ mod tests {
                 CpuProfile::G3m,
             ),
             (
+                "rh850-g3m-unknown-none-ccrh.json",
+                Architecture::Rh850,
+                CpuProfile::G3m,
+            ),
+            (
                 "rh850-g4mh-unknown-none-eabi.json",
+                Architecture::Rh850,
+                CpuProfile::G4mh,
+            ),
+            (
+                "rh850-g4mh-unknown-none-ccrh.json",
                 Architecture::Rh850,
                 CpuProfile::G4mh,
             ),
