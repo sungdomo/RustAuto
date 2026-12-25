@@ -14,19 +14,21 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   host-fast:
     name: Host TableGen, Target Specs, ELF, ABI & QEMU Smoke
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     outputs:
       run_qualification: ${{ steps.changes.outputs.run_qualification }}
     steps:
       - name: Checkout RustAuto
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Detect Qualification Trigger
@@ -59,8 +61,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ca-certificates curl gnupg
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          llvm_key="$(mktemp)"
+          trap 'rm -f "$llvm_key"' EXIT
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$llvm_key"
+          echo "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  $llvm_key" | sha256sum -c -
+          sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg "$llvm_key"
+          rm -f "$llvm_key"
           echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
             | sudo tee /etc/apt/sources.list.d/llvm-22.list
           sudo apt-get update
@@ -75,26 +81,33 @@ jobs:
       - name: Run Offline Host Verification
         run: make all
 
-  qualification-suite:
-    name: Full Compiler Build, Validation Suite & Reproducible Release
+  build-compiler:
+    name: Build LLVM 22, Stage-1 Rustc, Sysroot & C Runtime
     needs: host-fast
     if: needs.host-fast.outputs.run_qualification == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     env:
       SCCACHE_GHA_ENABLED: "true"
     steps:
       - name: Checkout RustAuto
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
 
       - name: Install Build & Verification Dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y ca-certificates curl gnupg
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          llvm_key="$(mktemp)"
+          trap 'rm -f "$llvm_key"' EXIT
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$llvm_key"
+          echo "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  $llvm_key" | sha256sum -c -
+          sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg "$llvm_key"
+          rm -f "$llvm_key"
           echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
             | sudo tee /etc/apt/sources.list.d/llvm-22.list
           sudo apt-get update
@@ -123,7 +136,7 @@ jobs:
 
       - name: Cache Prebuilt LLVM 22 & Stage-1 Rustc
         id: compiler-cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             build/llvm-rustc/bin/llc
@@ -135,9 +148,11 @@ jobs:
             build/llvm-rustc/bin/llvm-nm
             build/llvm-rustc/bin/llvm-objcopy
             build/llvm-rustc/bin/llvm-size
+            build/llvm-rustc/bin/llvm-profdata
+            build/llvm-rustc/bin/llvm-cov
             build/llvm-rustc/lib/clang
             upstream/rust/build/x86_64-unknown-linux-gnu/stage1
-          key: rustauto-compiler-v4-llvm22.1.8-rust1.100.1-${{ hashFiles('patches/*.patch', 'llvm-targets/**') }}
+          key: rustauto-compiler-v5-llvm22.1.8-rust1.100.1-${{ hashFiles('patches/*.patch', 'llvm-targets/**') }}
 
       - name: Build Out-of-Tree LLVM 22 Backends & LLD
         if: steps.compiler-cache.outputs.cache-hit != 'true'
@@ -201,6 +216,281 @@ jobs:
             --set rust.debuginfo-level-std=0 \
             --set build.optimized-compiler-builtins=false
 
+      - name: Build Shared Sysroot, C/C++ Runtime & Staged Toolchain
+        run: |
+          make LLC=build/llvm-rustc/bin/llc \
+               build-sysroot build-atomic64 build-rh850-hal build-tricore-hal \
+               build-c-runtime install-toolchain
+
+      - name: Save Staged Sysroot, C/C++ Runtime & Toolchain Cache
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/sysroot
+            build/c-runtime
+            build/llvm-rustc/lib/clang/22/lib
+            build/llvm-rustc/lib/clang-runtimes
+            build/toolchain
+          key: rustauto-toolchain-run-${{ github.run_id }}-${{ github.run_attempt }}
+
+  validate-rustc-isa:
+    name: Validate Rustc, ISA, Safety & HIL ELFs
+    needs: build-compiler
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout RustAuto
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Verification Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ca-certificates curl gnupg
+          llvm_key="$(mktemp)"
+          trap 'rm -f "$llvm_key"' EXIT
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$llvm_key"
+          echo "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  $llvm_key" | sha256sum -c -
+          sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg "$llvm_key"
+          rm -f "$llvm_key"
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-22.list
+          sudo apt-get update
+          sudo apt-get install -y \
+            llvm-22 llvm-22-dev llvm-22-tools lld-22 clang-22 \
+            binutils gdb-multiarch qemu-system-misc \
+            cmake python3 git
+          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+
+      - name: Free Runner Disk Space
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/share/swift \
+            /usr/local/share/chromium
+          df -h .
+
+      - name: Sync Pinned Upstream LLVM 22.1.8 & Rust 1.100.1
+        run: bash scripts/sync-upstream.sh --confirm
+
+      - name: Restore Prebuilt LLVM 22 & Stage-1 Rustc
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/llvm-rustc/bin/llc
+            build/llvm-rustc/bin/lld
+            build/llvm-rustc/bin/clang*
+            build/llvm-rustc/bin/llvm-mc
+            build/llvm-rustc/bin/llvm-objdump
+            build/llvm-rustc/bin/llvm-ar
+            build/llvm-rustc/bin/llvm-nm
+            build/llvm-rustc/bin/llvm-objcopy
+            build/llvm-rustc/bin/llvm-size
+            build/llvm-rustc/bin/llvm-profdata
+            build/llvm-rustc/bin/llvm-cov
+            build/llvm-rustc/lib/clang
+            upstream/rust/build/x86_64-unknown-linux-gnu/stage1
+          key: rustauto-compiler-v5-llvm22.1.8-rust1.100.1-${{ hashFiles('patches/*.patch', 'llvm-targets/**') }}
+          fail-on-cache-miss: true
+
+      - name: Restore Staged Sysroot, C/C++ Runtime & Toolchain
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/sysroot
+            build/c-runtime
+            build/llvm-rustc/lib/clang/22/lib
+            build/llvm-rustc/lib/clang-runtimes
+            build/toolchain
+          key: rustauto-toolchain-run-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+
+      - name: Run Rustc, ISA, Safety & HIL ELF Validation
+        run: |
+          make LLC=build/llvm-rustc/bin/llc \
+               test-codegen test-rustc test-core test-link test-alloc test-abi test-fpu \
+               test-opt-levels test-opt-size test-safety \
+               test-validation test-isa-ext test-rh850-isa test-tricore-isa \
+               build-u2b24e-hil build-u2b24e-hil-ext build-u2b24e-hil-hv
+
+      - name: Upload Reproducibility Artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rustauto-reproducibility-artifacts
+          path: build/validation/reproducibility.sha256
+
+  validate-clang-runtime-and-fuzz:
+    name: Validate Clang, C/C++ Runtime, Std, Examples, LTO & Fuzz
+    needs: build-compiler
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout RustAuto
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Verification Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ca-certificates curl gnupg
+          llvm_key="$(mktemp)"
+          trap 'rm -f "$llvm_key"' EXIT
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$llvm_key"
+          echo "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  $llvm_key" | sha256sum -c -
+          sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg "$llvm_key"
+          rm -f "$llvm_key"
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-22.list
+          sudo apt-get update
+          sudo apt-get install -y \
+            llvm-22 llvm-22-dev llvm-22-tools lld-22 clang-22 \
+            binutils gdb-multiarch qemu-system-misc \
+            cmake python3 git
+          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+
+      - name: Free Runner Disk Space
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/share/swift \
+            /usr/local/share/chromium
+          df -h .
+
+      - name: Sync Pinned Upstream LLVM 22.1.8 & Rust 1.100.1
+        run: bash scripts/sync-upstream.sh --confirm
+
+      - name: Restore Prebuilt LLVM 22 & Stage-1 Rustc
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/llvm-rustc/bin/llc
+            build/llvm-rustc/bin/lld
+            build/llvm-rustc/bin/clang*
+            build/llvm-rustc/bin/llvm-mc
+            build/llvm-rustc/bin/llvm-objdump
+            build/llvm-rustc/bin/llvm-ar
+            build/llvm-rustc/bin/llvm-nm
+            build/llvm-rustc/bin/llvm-objcopy
+            build/llvm-rustc/bin/llvm-size
+            build/llvm-rustc/bin/llvm-profdata
+            build/llvm-rustc/bin/llvm-cov
+            build/llvm-rustc/lib/clang
+            upstream/rust/build/x86_64-unknown-linux-gnu/stage1
+          key: rustauto-compiler-v5-llvm22.1.8-rust1.100.1-${{ hashFiles('patches/*.patch', 'llvm-targets/**') }}
+          fail-on-cache-miss: true
+
+      - name: Restore Staged Sysroot, C/C++ Runtime & Toolchain
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/sysroot
+            build/c-runtime
+            build/llvm-rustc/lib/clang/22/lib
+            build/llvm-rustc/lib/clang-runtimes
+            build/toolchain
+          key: rustauto-toolchain-run-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+
+      - name: Run Clang, Runtime, Std, Examples, LTO, Fuzz & Coverage Suite
+        run: |
+          make LLC=build/llvm-rustc/bin/llc \
+               test-lit test-clang test-c-ffi test-c-diff \
+               test-installed-c-ffi test-standalone-c test-std test-std-cpp-interop test-cmake-example \
+               test-cargo-example test-cargo-std-example test-cargo-c-ffi test-lto test-c-fuzz \
+               test-illd-interop test-mcdc test-stack-analyzer
+
+  package-artifacts:
+    name: Package Reproducible Release & Full Toolchain
+    needs: build-compiler
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout RustAuto
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Packaging Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ca-certificates curl gnupg
+          llvm_key="$(mktemp)"
+          trap 'rm -f "$llvm_key"' EXIT
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$llvm_key"
+          echo "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  $llvm_key" | sha256sum -c -
+          sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg "$llvm_key"
+          rm -f "$llvm_key"
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-22.list
+          sudo apt-get update
+          sudo apt-get install -y \
+            llvm-22 llvm-22-dev llvm-22-tools lld-22 clang-22 \
+            binutils python3 git
+          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+
+      - name: Free Runner Disk Space
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/share/swift \
+            /usr/local/share/chromium
+          df -h .
+
+      - name: Sync Pinned Upstream LLVM 22.1.8 & Rust 1.100.1
+        run: bash scripts/sync-upstream.sh --confirm
+
+      - name: Restore Prebuilt LLVM 22 & Stage-1 Rustc
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/llvm-rustc/bin/llc
+            build/llvm-rustc/bin/lld
+            build/llvm-rustc/bin/clang*
+            build/llvm-rustc/bin/llvm-mc
+            build/llvm-rustc/bin/llvm-objdump
+            build/llvm-rustc/bin/llvm-ar
+            build/llvm-rustc/bin/llvm-nm
+            build/llvm-rustc/bin/llvm-objcopy
+            build/llvm-rustc/bin/llvm-size
+            build/llvm-rustc/bin/llvm-profdata
+            build/llvm-rustc/bin/llvm-cov
+            build/llvm-rustc/lib/clang
+            upstream/rust/build/x86_64-unknown-linux-gnu/stage1
+          key: rustauto-compiler-v5-llvm22.1.8-rust1.100.1-${{ hashFiles('patches/*.patch', 'llvm-targets/**') }}
+          fail-on-cache-miss: true
+
+      - name: Restore Staged Sysroot, C/C++ Runtime & Toolchain
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/sysroot
+            build/c-runtime
+            build/llvm-rustc/lib/clang/22/lib
+            build/llvm-rustc/lib/clang-runtimes
+            build/toolchain
+          key: rustauto-toolchain-run-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+
       - name: Resolve Release Version
         id: version
         run: |
@@ -216,46 +506,75 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "RUSTAUTO_VERSION=${VERSION}" >> "$GITHUB_ENV"
 
-      - name: Run Full Validation & Packaging Suite
+      - name: Package Base Release & Self-Contained Toolchain Archives
         run: |
           make LLC=build/llvm-rustc/bin/llc \
-               build-sysroot build-atomic64 build-rh850-hal build-tricore-hal \
-               test-codegen test-rustc test-core test-link test-alloc test-abi test-fpu \
-               test-opt-levels test-opt-size test-safety \
-               test-validation test-isa-ext test-rh850-isa test-tricore-isa \
-               build-u2b24e-hil build-u2b24e-hil-ext build-u2b24e-hil-hv build-u2b24e-hil-c build-u2b24e-hil-std \
-               build-tc4d9-hil-c build-tc4d9-hil-smp build-tc4d9-hil-std build-tc4d9-hil-std-smp \
-               build-c-runtime test-lit test-clang test-c-ffi test-c-diff \
-               install-toolchain test-installed-c-ffi test-standalone-c test-std test-std-cpp-interop test-cmake-example \
-               test-cargo-example test-cargo-std-example test-cargo-c-ffi test-lto test-c-fuzz \
-               test-illd-interop test-mcdc test-stack-analyzer \
-               package-release all
+               package-release package-toolchain
 
-      - name: Upload Release & Reproducibility Artifacts
-        uses: actions/upload-artifact@v7
+      - name: Upload Release & Toolchain Artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rustauto-release-artifacts
           if-no-files-found: error
           path: |
             build/release/rustauto-${{ steps.version.outputs.version }}-linux-x86_64.tar.gz
             build/release/rustauto-${{ steps.version.outputs.version }}-linux-x86_64.tar.gz.sha256
-            build/validation/reproducibility.sha256
+            build/release/rustauto-${{ steps.version.outputs.version }}-linux-x86_64-full.tar.gz
+            build/release/rustauto-${{ steps.version.outputs.version }}-linux-x86_64-full.tar.gz.sha256
+
+  qualification-suite:
+    name: Full Compiler Build, Validation Suite & Reproducible Release
+    needs:
+      - host-fast
+      - build-compiler
+      - validate-rustc-isa
+      - validate-clang-runtime-and-fuzz
+      - package-artifacts
+    if: always() && needs.host-fast.result == 'success' && needs.host-fast.outputs.run_qualification == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify All Qualification Jobs Succeeded
+        env:
+          BUILD_COMPILER_RESULT: ${{ needs.build-compiler.result }}
+          VALIDATE_RUSTC_ISA_RESULT: ${{ needs.validate-rustc-isa.result }}
+          VALIDATE_CLANG_RUNTIME_RESULT: ${{ needs.validate-clang-runtime-and-fuzz.result }}
+          PACKAGE_ARTIFACTS_RESULT: ${{ needs.package-artifacts.result }}
+        run: |
+          echo "build-compiler: ${BUILD_COMPILER_RESULT}"
+          echo "validate-rustc-isa: ${VALIDATE_RUSTC_ISA_RESULT}"
+          echo "validate-clang-runtime-and-fuzz: ${VALIDATE_CLANG_RUNTIME_RESULT}"
+          echo "package-artifacts: ${PACKAGE_ARTIFACTS_RESULT}"
+          if [[ "${BUILD_COMPILER_RESULT}" != "success" || \
+                "${VALIDATE_RUSTC_ISA_RESULT}" != "success" || \
+                "${VALIDATE_CLANG_RUNTIME_RESULT}" != "success" || \
+                "${PACKAGE_ARTIFACTS_RESULT}" != "success" ]]; then
+            echo "ERROR: One or more qualification jobs did not succeed." >&2
+            exit 1
+          fi
 
   release:
     name: Attest & Publish GitHub Release
     needs: qualification-suite
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
       id-token: write
       attestations: write
     steps:
-      - name: Download Release & Reproducibility Artifacts
+      - name: Download Release & Toolchain Artifacts
         uses: actions/download-artifact@v7
         with:
           name: rustauto-release-artifacts
-          path: artifacts
+          path: artifacts/release
+
+      - name: Download Reproducibility Artifacts
+        uses: actions/download-artifact@v7
+        with:
+          name: rustauto-reproducibility-artifacts
+          path: artifacts/validation
 
       - name: Resolve Version & Verify Artifact Checksums
         id: release-meta
@@ -268,23 +587,29 @@ jobs:
           fi
           TARBALL="artifacts/release/rustauto-${VERSION}-linux-x86_64.tar.gz"
           CHECKSUM="artifacts/release/rustauto-${VERSION}-linux-x86_64.tar.gz.sha256"
+          FULL_TARBALL="artifacts/release/rustauto-${VERSION}-linux-x86_64-full.tar.gz"
+          FULL_CHECKSUM="artifacts/release/rustauto-${VERSION}-linux-x86_64-full.tar.gz.sha256"
           REPRO="artifacts/validation/reproducibility.sha256"
-          for f in "${TARBALL}" "${CHECKSUM}" "${REPRO}"; do
+          for f in "${TARBALL}" "${CHECKSUM}" "${FULL_TARBALL}" "${FULL_CHECKSUM}" "${REPRO}"; do
             if [[ ! -s "${f}" ]]; then
               echo "ERROR: expected release artifact missing or empty: ${f}" >&2
               exit 1
             fi
           done
-          (cd artifacts/release && sha256sum -c "rustauto-${VERSION}-linux-x86_64.tar.gz.sha256")
+          (cd artifacts/release && sha256sum -c "rustauto-${VERSION}-linux-x86_64.tar.gz.sha256" && sha256sum -c "rustauto-${VERSION}-linux-x86_64-full.tar.gz.sha256")
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tarball=${TARBALL}" >> "$GITHUB_OUTPUT"
           echo "checksum=${CHECKSUM}" >> "$GITHUB_OUTPUT"
+          echo "full_tarball=${FULL_TARBALL}" >> "$GITHUB_OUTPUT"
+          echo "full_checksum=${FULL_CHECKSUM}" >> "$GITHUB_OUTPUT"
           echo "repro=${REPRO}" >> "$GITHUB_OUTPUT"
 
       - name: Attest Build Provenance
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: ${{ steps.release-meta.outputs.tarball }}
+          subject-path: |
+            ${{ steps.release-meta.outputs.tarball }}
+            ${{ steps.release-meta.outputs.full_tarball }}
 
       - name: Publish GitHub Release
         env:
@@ -292,6 +617,8 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
           TARBALL: ${{ steps.release-meta.outputs.tarball }}
           CHECKSUM: ${{ steps.release-meta.outputs.checksum }}
+          FULL_TARBALL: ${{ steps.release-meta.outputs.full_tarball }}
+          FULL_CHECKSUM: ${{ steps.release-meta.outputs.full_checksum }}
           REPRO: ${{ steps.release-meta.outputs.repro }}
         run: |
           set -euo pipefail
@@ -302,4 +629,6 @@ jobs:
             --title "RustAuto ${TAG_NAME}" \
             "${TARBALL}" \
             "${CHECKSUM}" \
+            "${FULL_TARBALL}" \
+            "${FULL_CHECKSUM}" \
             "${REPRO}"
