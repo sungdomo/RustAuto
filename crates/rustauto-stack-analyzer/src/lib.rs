@@ -3,7 +3,7 @@
 
 pub use rustauto_targets::json::MAX_JSON_DEPTH;
 use rustauto_targets::json::{JsonValue, parse_json};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 pub use rustauto_elf::{EM_TRICORE, EM_V800};
@@ -732,89 +732,16 @@ pub fn detect_rh850_dynamic_stack(code: &[u8]) -> bool {
     false
 }
 
-fn find_sccs(funcs: &BTreeMap<String, FuncInfo>) -> Vec<Vec<String>> {
-    struct Tarjan<'a> {
-        funcs: &'a BTreeMap<String, FuncInfo>,
-        index: usize,
-        indices: HashMap<String, usize>,
-        low: HashMap<String, usize>,
-        stack: Vec<String>,
-        on_stack: HashSet<String>,
-        sccs: Vec<Vec<String>>,
-    }
-    impl<'a> Tarjan<'a> {
-        fn strongconnect(&mut self, v: &str) {
-            self.indices.insert(v.to_string(), self.index);
-            self.low.insert(v.to_string(), self.index);
-            self.index += 1;
-            self.stack.push(v.to_string());
-            self.on_stack.insert(v.to_string());
-
-            if let Some(info) = self.funcs.get(v) {
-                for w in info
-                    .direct_calls
-                    .iter()
-                    .map(|e| &e.target)
-                    .chain(info.bound_indirect_callees.iter())
-                {
-                    if !self.funcs.contains_key(w) {
-                        continue;
-                    }
-                    if !self.indices.contains_key(w) {
-                        self.strongconnect(w);
-                        let lw = self.low[w];
-                        let lv = self.low[v];
-                        if lw < lv {
-                            self.low.insert(v.to_string(), lw);
-                        }
-                    } else if self.on_stack.contains(w) {
-                        let iw = self.indices[w];
-                        let lv = self.low[v];
-                        if iw < lv {
-                            self.low.insert(v.to_string(), iw);
-                        }
-                    }
-                }
-            }
-
-            if self.low[v] == self.indices[v] {
-                let mut scc = Vec::new();
-                while let Some(w) = self.stack.pop() {
-                    self.on_stack.remove(&w);
-                    let done = w == v;
-                    scc.push(w);
-                    if done {
-                        break;
-                    }
-                }
-                let is_self_loop = scc.len() == 1
-                    && self.funcs.get(&scc[0]).is_some_and(|fi| {
-                        fi.direct_calls.iter().any(|e| e.target == scc[0])
-                            || fi.bound_indirect_callees.contains(&scc[0])
-                    });
-                if scc.len() > 1 || is_self_loop {
-                    scc.sort();
-                    self.sccs.push(scc);
-                }
-            }
-        }
-    }
-
-    let mut t = Tarjan {
-        funcs,
-        index: 0,
-        indices: HashMap::new(),
-        low: HashMap::new(),
-        stack: Vec::new(),
-        on_stack: HashSet::new(),
-        sccs: Vec::new(),
-    };
-    for name in funcs.keys() {
-        if !t.indices.contains_key(name) {
-            t.strongconnect(name);
-        }
-    }
-    t.sccs
+#[derive(Clone, Copy)]
+struct WorstMemo {
+    stack_bytes: u64,
+    upper_csa: u64,
+    lower_csa: u64,
+    best_callee: Option<usize>,
+    has_cycle: bool,
+    unresolved_indirect: bool,
+    has_unknown_frame: bool,
+    has_dynamic_stack: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -832,6 +759,356 @@ struct WorstResult {
 impl WorstResult {
     fn total_csa(&self) -> u64 {
         self.upper_csa + self.lower_csa
+    }
+}
+
+struct CallGraph<'a> {
+    names: Vec<&'a str>,
+    name_to_id: HashMap<&'a str, usize>,
+    frame_bytes: Vec<u64>,
+    has_svlcx: Vec<bool>,
+    has_unresolved_indirect: Vec<bool>,
+    has_unknown_frame: Vec<bool>,
+    has_dynamic_stack: Vec<bool>,
+    /// Max `(upper, lower)` TriCore CSA cost from unbound indirect call sites.
+    unbound_indirect_csa: Vec<(u64, u64)>,
+    /// Max `(upper, lower)` TriCore CSA cost from resolved external call edges.
+    external_edge_csa: Vec<(u64, u64)>,
+    /// Dense internal outgoing edges `(callee_id, kind)`.
+    adj: Vec<Vec<(usize, CallEdgeKind)>>,
+}
+
+impl<'a> CallGraph<'a> {
+    fn from_funcs(funcs: &'a BTreeMap<String, FuncInfo>) -> Self {
+        let n = funcs.len();
+        let mut names = Vec::with_capacity(n);
+        let mut name_to_id = HashMap::with_capacity(n);
+        let mut frame_bytes = Vec::with_capacity(n);
+        let mut has_svlcx = Vec::with_capacity(n);
+        let mut has_unresolved_indirect = Vec::with_capacity(n);
+        let mut has_unknown_frame = Vec::with_capacity(n);
+        let mut has_dynamic_stack = Vec::with_capacity(n);
+
+        for (id, (name, info)) in funcs.iter().enumerate() {
+            names.push(name.as_str());
+            name_to_id.insert(name.as_str(), id);
+            frame_bytes.push(info.frame_bytes);
+            has_svlcx.push(info.has_svlcx);
+            has_unresolved_indirect.push(info.has_unresolved_indirect());
+            has_unknown_frame.push(info.stack_size_source == StackSizeSource::Unknown);
+            has_dynamic_stack.push(info.stack_size_source == StackSizeSource::Dynamic);
+        }
+
+        let mut unbound_indirect_csa = vec![(0u64, 0u64); n];
+        let mut external_edge_csa = vec![(0u64, 0u64); n];
+        let mut adj = Vec::with_capacity(n);
+
+        let bump_max = |slot: &mut (u64, u64), cand: (u64, u64)| {
+            if cand.0 + cand.1 > slot.0 + slot.1 {
+                *slot = cand;
+            }
+        };
+
+        for (id, info) in funcs.values().enumerate() {
+            let mut callees = Vec::with_capacity(
+                info.direct_calls.len() + info.bound_indirect_callees.len(),
+            );
+            for edge in &info.direct_calls {
+                if let Some(&callee_id) = name_to_id.get(edge.target.as_str()) {
+                    callees.push((callee_id, edge.kind));
+                } else {
+                    bump_max(&mut external_edge_csa[id], edge.kind.tricore_csa_cost());
+                }
+            }
+            if !info.indirect_call_sites.is_empty() {
+                for site in &info.indirect_call_sites {
+                    if site.bound_callees.is_empty() {
+                        bump_max(&mut unbound_indirect_csa[id], site.kind.tricore_csa_cost());
+                    } else {
+                        for callee in &site.bound_callees {
+                            if let Some(&callee_id) = name_to_id.get(callee.as_str()) {
+                                callees.push((callee_id, site.kind));
+                            } else {
+                                bump_max(
+                                    &mut external_edge_csa[id],
+                                    site.kind.tricore_csa_cost(),
+                                );
+                            }
+                        }
+                    }
+                }
+            } else if info.indirect_calls > 0 || !info.bound_indirect_callees.is_empty() {
+                if info.bound_indirect_callees.is_empty() {
+                    bump_max(&mut unbound_indirect_csa[id], (1, 0));
+                } else {
+                    for callee in &info.bound_indirect_callees {
+                        if let Some(&callee_id) = name_to_id.get(callee.as_str()) {
+                            callees.push((callee_id, CallEdgeKind::Call));
+                        } else {
+                            bump_max(&mut external_edge_csa[id], (1, 0));
+                        }
+                    }
+                }
+            }
+            adj.push(callees);
+        }
+
+        Self {
+            names,
+            name_to_id,
+            frame_bytes,
+            has_svlcx,
+            has_unresolved_indirect,
+            has_unknown_frame,
+            has_dynamic_stack,
+            unbound_indirect_csa,
+            external_edge_csa,
+            adj,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    fn find_sccs(&self) -> Vec<Vec<String>> {
+        struct Tarjan<'a> {
+            graph: &'a CallGraph<'a>,
+            index: usize,
+            indices: Vec<Option<usize>>,
+            low: Vec<usize>,
+            stack: Vec<usize>,
+            on_stack: Vec<bool>,
+            sccs: Vec<Vec<String>>,
+        }
+        impl<'a> Tarjan<'a> {
+            fn strongconnect(&mut self, v: usize) {
+                self.indices[v] = Some(self.index);
+                self.low[v] = self.index;
+                self.index += 1;
+                self.stack.push(v);
+                self.on_stack[v] = true;
+
+                for &(w, _) in &self.graph.adj[v] {
+                    if self.indices[w].is_none() {
+                        self.strongconnect(w);
+                        if self.low[w] < self.low[v] {
+                            self.low[v] = self.low[w];
+                        }
+                    } else if self.on_stack[w] {
+                        let iw = self.indices[w].unwrap();
+                        if iw < self.low[v] {
+                            self.low[v] = iw;
+                        }
+                    }
+                }
+
+                if self.low[v] == self.indices[v].unwrap() {
+                    let mut scc_ids = Vec::new();
+                    while let Some(w) = self.stack.pop() {
+                        self.on_stack[w] = false;
+                        scc_ids.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    let is_self_loop = scc_ids.len() == 1
+                        && self.graph.adj[scc_ids[0]]
+                            .iter()
+                            .any(|&(w, _)| w == scc_ids[0]);
+                    if scc_ids.len() > 1 || is_self_loop {
+                        scc_ids.sort_unstable();
+                        self.sccs.push(
+                            scc_ids
+                                .into_iter()
+                                .map(|id| self.graph.names[id].to_string())
+                                .collect(),
+                        );
+                    }
+                }
+            }
+        }
+
+        let n = self.len();
+        let mut t = Tarjan {
+            graph: self,
+            index: 0,
+            indices: vec![None; n],
+            low: vec![0; n],
+            stack: Vec::new(),
+            on_stack: vec![false; n],
+            sccs: Vec::new(),
+        };
+        for id in 0..n {
+            if t.indices[id].is_none() {
+                t.strongconnect(id);
+            }
+        }
+        t.sccs
+    }
+
+    fn compute_worst_id(
+        &self,
+        id: usize,
+        is_tricore: bool,
+        visiting: &mut [bool],
+        memo: &mut [Option<WorstMemo>],
+    ) -> Result<WorstMemo, String> {
+        if let Some(cached) = memo[id] {
+            return Ok(cached);
+        }
+        if visiting[id] {
+            return Ok(WorstMemo {
+                stack_bytes: 0,
+                upper_csa: 0,
+                lower_csa: 0,
+                best_callee: None,
+                has_cycle: true,
+                unresolved_indirect: false,
+                has_unknown_frame: false,
+                has_dynamic_stack: false,
+            });
+        }
+        visiting[id] = true;
+
+        let mut best_child_stack = 0u64;
+        let mut best_child_stack_csa = 0u64;
+        let (mut best_child_upper_csa, mut best_child_lower_csa) = if is_tricore {
+            let u = self.unbound_indirect_csa[id];
+            let e = self.external_edge_csa[id];
+            if e.0 + e.1 > u.0 + u.1 { e } else { u }
+        } else {
+            (0, 0)
+        };
+        let mut best_callee = None;
+        let mut has_cycle = false;
+        let mut unresolved = self.has_unresolved_indirect[id];
+        let mut has_unknown = self.has_unknown_frame[id];
+        let mut has_dynamic = self.has_dynamic_stack[id];
+        let name = self.names[id];
+
+        for &(callee_id, kind) in &self.adj[id] {
+            let (edge_upper, edge_lower) = if is_tricore {
+                kind.tricore_csa_cost()
+            } else {
+                (0, 0)
+            };
+            if callee_id == id {
+                has_cycle = true;
+                if edge_upper + edge_lower > best_child_upper_csa + best_child_lower_csa {
+                    best_child_upper_csa = edge_upper;
+                    best_child_lower_csa = edge_lower;
+                }
+                continue;
+            }
+            let child = self.compute_worst_id(callee_id, is_tricore, visiting, memo)?;
+            has_cycle |= child.has_cycle;
+            unresolved |= child.unresolved_indirect;
+            has_unknown |= child.has_unknown_frame;
+            has_dynamic |= child.has_dynamic_stack;
+
+            let path_upper = edge_upper
+                .checked_add(child.upper_csa)
+                .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+            let path_lower = edge_lower
+                .checked_add(child.lower_csa)
+                .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+            let path_csa = path_upper
+                .checked_add(path_lower)
+                .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+
+            if path_csa > best_child_upper_csa + best_child_lower_csa {
+                best_child_upper_csa = path_upper;
+                best_child_lower_csa = path_lower;
+            }
+            if child.stack_bytes > best_child_stack
+                || (child.stack_bytes == best_child_stack && path_csa > best_child_stack_csa)
+            {
+                best_child_stack = child.stack_bytes;
+                best_child_stack_csa = path_csa;
+                best_callee = Some(callee_id);
+            }
+        }
+
+        visiting[id] = false;
+
+        let self_lower_csa = if is_tricore && self.has_svlcx[id] {
+            1u64
+        } else {
+            0u64
+        };
+        let total_stack = self.frame_bytes[id]
+            .checked_add(best_child_stack)
+            .ok_or_else(|| format!("stack usage overflow while analyzing '{name}'"))?;
+        let total_lower = self_lower_csa
+            .checked_add(best_child_lower_csa)
+            .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+        best_child_upper_csa
+            .checked_add(total_lower)
+            .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+
+        let res = WorstMemo {
+            stack_bytes: total_stack,
+            upper_csa: best_child_upper_csa,
+            lower_csa: total_lower,
+            best_callee,
+            has_cycle,
+            unresolved_indirect: unresolved,
+            has_unknown_frame: has_unknown,
+            has_dynamic_stack: has_dynamic,
+        };
+        memo[id] = Some(res);
+        Ok(res)
+    }
+
+    fn reconstruct_chain(&self, start: usize, memo: &[Option<WorstMemo>]) -> Vec<String> {
+        let mut chain = Vec::new();
+        let mut visited = vec![0u64; self.names.len().div_ceil(64)];
+        let mut cur = Some(start);
+        while let Some(id) = cur {
+            let word = id / 64;
+            let bit = 1u64 << (id % 64);
+            if (visited[word] & bit) != 0 {
+                break;
+            }
+            visited[word] |= bit;
+            chain.push(self.names[id].to_string());
+            cur = memo[id].and_then(|m| m.best_callee);
+        }
+        chain
+    }
+
+    fn compute_worst_root(
+        &self,
+        name: &str,
+        is_tricore: bool,
+        visiting: &mut [bool],
+        memo: &mut [Option<WorstMemo>],
+    ) -> Result<WorstResult, String> {
+        let Some(&id) = self.name_to_id.get(name) else {
+            return Ok(WorstResult {
+                stack_bytes: 0,
+                upper_csa: 0,
+                lower_csa: 0,
+                chain: vec![name.to_string()],
+                has_cycle: false,
+                unresolved_indirect: false,
+                has_unknown_frame: false,
+                has_dynamic_stack: false,
+            });
+        };
+        let res = self.compute_worst_id(id, is_tricore, visiting, memo)?;
+        let chain = self.reconstruct_chain(id, memo);
+        Ok(WorstResult {
+            stack_bytes: res.stack_bytes,
+            upper_csa: res.upper_csa,
+            lower_csa: res.lower_csa,
+            chain,
+            has_cycle: res.has_cycle,
+            unresolved_indirect: res.unresolved_indirect,
+            has_unknown_frame: res.has_unknown_frame,
+            has_dynamic_stack: res.has_dynamic_stack,
+        })
     }
 }
 
@@ -856,158 +1133,6 @@ fn collect_reachable(roots: &[String], funcs: &BTreeMap<String, FuncInfo>) -> BT
         }
     }
     visited
-}
-
-fn compute_worst(
-    name: &str,
-    funcs: &BTreeMap<String, FuncInfo>,
-    is_tricore: bool,
-    visiting: &mut HashSet<String>,
-    memo: &mut HashMap<String, WorstResult>,
-) -> Result<WorstResult, String> {
-    if let Some(cached) = memo.get(name) {
-        return Ok(cached.clone());
-    }
-    let Some(info) = funcs.get(name) else {
-        return Ok(WorstResult {
-            stack_bytes: 0,
-            upper_csa: 0,
-            lower_csa: 0,
-            chain: vec![name.to_string()],
-            has_cycle: false,
-            unresolved_indirect: false,
-            has_unknown_frame: false,
-            has_dynamic_stack: false,
-        });
-    };
-    if !visiting.insert(name.to_string()) {
-        return Ok(WorstResult {
-            stack_bytes: 0,
-            upper_csa: 0,
-            lower_csa: 0,
-            chain: vec![format!("{name} (cycle)")],
-            has_cycle: true,
-            unresolved_indirect: false,
-            has_unknown_frame: false,
-            has_dynamic_stack: false,
-        });
-    }
-
-    let mut best_child_stack = 0u64;
-    let mut best_child_stack_csa = 0u64;
-    let mut best_child_upper_csa = 0u64;
-    let mut best_child_lower_csa = 0u64;
-    let mut best_chain = Vec::new();
-    let mut has_cycle = false;
-    let mut unresolved = info.has_unresolved_indirect();
-    let mut has_unknown = info.stack_size_source == StackSizeSource::Unknown;
-    let mut has_dynamic = info.stack_size_source == StackSizeSource::Dynamic;
-
-    // Collect all outgoing typed call edges (direct + indirect sites).
-    let mut outgoing: Vec<(&str, CallEdgeKind)> = Vec::new();
-    for edge in &info.direct_calls {
-        outgoing.push((edge.target.as_str(), edge.kind));
-    }
-    if !info.indirect_call_sites.is_empty() {
-        for site in &info.indirect_call_sites {
-            if site.bound_callees.is_empty() {
-                if is_tricore {
-                    let (eu, el) = site.kind.tricore_csa_cost();
-                    if eu + el > best_child_upper_csa + best_child_lower_csa {
-                        best_child_upper_csa = eu;
-                        best_child_lower_csa = el;
-                    }
-                }
-            } else {
-                for callee in &site.bound_callees {
-                    outgoing.push((callee.as_str(), site.kind));
-                }
-            }
-        }
-    } else if info.indirect_calls > 0 || !info.bound_indirect_callees.is_empty() {
-        if info.bound_indirect_callees.is_empty() {
-            if is_tricore && best_child_upper_csa + best_child_lower_csa < 1 {
-                best_child_upper_csa = 1;
-                best_child_lower_csa = 0;
-            }
-        } else {
-            for callee in &info.bound_indirect_callees {
-                outgoing.push((callee.as_str(), CallEdgeKind::Call));
-            }
-        }
-    }
-
-    for (callee, kind) in outgoing {
-        let (edge_upper, edge_lower) = if is_tricore {
-            kind.tricore_csa_cost()
-        } else {
-            (0, 0)
-        };
-        if callee == name {
-            has_cycle = true;
-            if edge_upper + edge_lower > best_child_upper_csa + best_child_lower_csa {
-                best_child_upper_csa = edge_upper;
-                best_child_lower_csa = edge_lower;
-            }
-            continue;
-        }
-        let child = compute_worst(callee, funcs, is_tricore, visiting, memo)?;
-        has_cycle |= child.has_cycle;
-        unresolved |= child.unresolved_indirect;
-        has_unknown |= child.has_unknown_frame;
-        has_dynamic |= child.has_dynamic_stack;
-
-        let path_upper = edge_upper
-            .checked_add(child.upper_csa)
-            .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
-        let path_lower = edge_lower
-            .checked_add(child.lower_csa)
-            .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
-        let path_csa = path_upper
-            .checked_add(path_lower)
-            .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
-
-        if path_csa > best_child_upper_csa + best_child_lower_csa {
-            best_child_upper_csa = path_upper;
-            best_child_lower_csa = path_lower;
-        }
-        if child.stack_bytes > best_child_stack
-            || (child.stack_bytes == best_child_stack && path_csa > best_child_stack_csa)
-        {
-            best_child_stack = child.stack_bytes;
-            best_child_stack_csa = path_csa;
-            best_chain = child.chain;
-        }
-    }
-
-    visiting.remove(name);
-
-    let self_lower_csa = if is_tricore && info.has_svlcx { 1u64 } else { 0u64 };
-
-    let mut chain = vec![name.to_string()];
-    chain.extend(best_chain);
-    let total_stack = info
-        .frame_bytes
-        .checked_add(best_child_stack)
-        .ok_or_else(|| format!("stack usage overflow while analyzing '{name}'"))?;
-    let total_lower = self_lower_csa
-        .checked_add(best_child_lower_csa)
-        .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
-    best_child_upper_csa
-        .checked_add(total_lower)
-        .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
-    let res = WorstResult {
-        stack_bytes: total_stack,
-        upper_csa: best_child_upper_csa,
-        lower_csa: total_lower,
-        chain,
-        has_cycle,
-        unresolved_indirect: unresolved,
-        has_unknown_frame: has_unknown,
-        has_dynamic_stack: has_dynamic,
-    };
-    memo.insert(name.to_string(), res.clone());
-    Ok(res)
 }
 
 /// Estimate a TriCore function's static frame allocation from its prologue
@@ -1381,6 +1506,7 @@ pub fn analyze_elf_with_config(
     let syms = parse_elf32_symbols(bytes, &sections)?;
 
     let mut funcs: BTreeMap<String, FuncInfo> = BTreeMap::new();
+    let mut func_shndx: HashMap<String, usize> = HashMap::new();
     let mut addr_to_func: BTreeMap<u32, String> = BTreeMap::new();
     for sym in &syms {
         if sym.st_type() == STT_FUNC
@@ -1388,7 +1514,8 @@ pub fn analyze_elf_with_config(
             && sym.st_shndx != 0
             && sym.st_shndx < 0xFF00
         {
-            let sec = sections.get(sym.st_shndx as usize).ok_or_else(|| {
+            let sec_idx = sym.st_shndx as usize;
+            let sec = sections.get(sec_idx).ok_or_else(|| {
                 format!(
                     "symbol '{}' has out-of-bounds section index {}",
                     sym.name, sym.st_shndx
@@ -1400,6 +1527,7 @@ pub fn analyze_elf_with_config(
                 sym.st_value
             };
             addr_to_func.entry(abs_addr).or_insert_with(|| sym.name.clone());
+            func_shndx.entry(sym.name.clone()).or_insert(sec_idx);
             funcs.entry(sym.name.clone()).or_insert_with(|| FuncInfo {
                 name: sym.name.clone(),
                 addr: abs_addr,
@@ -1419,10 +1547,18 @@ pub fn analyze_elf_with_config(
     validate_config_symbols(cfg, &funcs)?;
 
     // Parse `.stack_sizes` sections (handling optional `.rela.stack_sizes` in ET_REL).
+    let stack_size_sec_indices: BTreeSet<usize> = sections
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, sh)| (sh.name == ".stack_sizes").then_some(idx))
+        .collect();
     let mut relas_by_sec: HashMap<usize, BTreeMap<u32, u32>> = HashMap::new();
     for sh in &sections {
         if sh.sh_type == SHT_RELA && sh.sh_entsize >= 12 {
             let target_sec = sh.sh_info as usize;
+            if !stack_size_sec_indices.contains(&target_sec) {
+                continue;
+            }
             let count = (sh.sh_size / sh.sh_entsize) as usize;
             let map = relas_by_sec.entry(target_sec).or_default();
             for i in 0..count {
@@ -1491,12 +1627,18 @@ pub fn analyze_elf_with_config(
         if size == 0 {
             continue;
         }
-        let Some(sec) = sections.iter().find(|s| {
+        let fits_sec = |s: &Elf32Shdr| {
             s.sh_type == SHT_PROGBITS
                 && (s.sh_flags & SHF_EXECINSTR) != 0
                 && addr >= s.sh_addr
                 && addr.saturating_add(size) <= s.sh_addr.saturating_add(s.sh_size)
-        }) else {
+        };
+        let Some(sec) = func_shndx
+            .get(&name)
+            .and_then(|&idx| sections.get(idx))
+            .filter(|s| fits_sec(s))
+            .or_else(|| sections.iter().find(|s| fits_sec(s)))
+        else {
             continue;
         };
         let rel = (addr - sec.sh_addr) as usize;
@@ -1607,7 +1749,8 @@ pub fn analyze_elf_with_config(
         }
     }
 
-    let recursive_sccs = find_sccs(&funcs);
+    let graph = CallGraph::from_funcs(&funcs);
+    let recursive_sccs = graph.find_sccs();
     let unresolved_indirect_callers: Vec<String> = funcs
         .values()
         .filter(|f| f.has_unresolved_indirect())
@@ -1661,10 +1804,11 @@ pub fn analyze_elf_with_config(
         .collect();
 
     let mut entries = Vec::new();
-    let mut memo = HashMap::new();
+    let mut memo = vec![None; graph.len()];
+    let mut visiting = vec![false; graph.len()];
     for root in roots {
-        let mut visiting = HashSet::new();
-        let res = compute_worst(&root, &funcs, is_tricore, &mut visiting, &mut memo)?;
+        visiting.fill(false);
+        let res = graph.compute_worst_root(&root, is_tricore, &mut visiting, &mut memo)?;
         entries.push(EntryReport {
             entry: root,
             worst_stack_bytes: res.stack_bytes,
@@ -1683,8 +1827,8 @@ pub fn analyze_elf_with_config(
     let mut isrs = Vec::new();
     let mut levels: BTreeMap<u32, IsrLevelReport> = BTreeMap::new();
     for spec in &cfg.isrs {
-        let mut visiting = HashSet::new();
-        let res = compute_worst(&spec.symbol, &funcs, is_tricore, &mut visiting, &mut memo)?;
+        visiting.fill(false);
+        let res = graph.compute_worst_root(&spec.symbol, is_tricore, &mut visiting, &mut memo)?;
         // Hardware entry into a TriCore ISR saves 1 upper-context CSA frame.
         let wc_upper = if is_tricore {
             res.upper_csa
@@ -2686,10 +2830,13 @@ mod tests {
                 bound_indirect_callees: BTreeSet::new(),
             },
         );
-        assert!(find_sccs(&funcs).is_empty());
-        let mut visiting = HashSet::new();
-        let mut memo = HashMap::new();
-        let res = compute_worst("root", &funcs, true, &mut visiting, &mut memo).unwrap();
+        let graph = CallGraph::from_funcs(&funcs);
+        assert!(graph.find_sccs().is_empty());
+        let mut visiting = vec![false; graph.len()];
+        let mut memo = vec![None; graph.len()];
+        let res = graph
+            .compute_worst_root("root", true, &mut visiting, &mut memo)
+            .unwrap();
         assert_eq!(res.stack_bytes, 112);
         assert_eq!(res.total_csa(), 3); // root upper+lower (svlcx) + mid upper
         assert_eq!(res.upper_csa, 2);
@@ -2701,9 +2848,338 @@ mod tests {
             target: "mid".into(),
             kind: CallEdgeKind::Call,
         });
-        let sccs = find_sccs(&funcs);
+        let graph = CallGraph::from_funcs(&funcs);
+        let sccs = graph.find_sccs();
         assert_eq!(sccs.len(), 1);
         assert_eq!(sccs[0], vec!["leaf", "mid"]);
+    }
+
+    fn encode_tricore_call32(pc: u32, target: u32) -> [u8; 4] {
+        let disp = ((target as i64 - pc as i64) >> 1) as u32 & 0x00FF_FFFF;
+        [
+            0x6D,
+            ((disp >> 16) & 0xFF) as u8,
+            (disp & 0xFF) as u8,
+            ((disp >> 8) & 0xFF) as u8,
+        ]
+    }
+
+    #[test]
+    fn test_deep_diamond_dag_multi_section_with_stack_sizes() {
+        const STAGES: usize = 64;
+        const BASE_ADDR: u32 = 0x8000_0000;
+        const FUNC_SIZE: u32 = 12;
+
+        let total_funcs = STAGES * 3 + 1;
+        let leaf_idx = STAGES * 3;
+        let addr_of = |idx: usize| BASE_ADDR + (idx as u32) * FUNC_SIZE;
+
+        let mut names = Vec::with_capacity(total_funcs);
+        for s in 0..STAGES {
+            names.push(if s == 0 {
+                "rust_main".to_string()
+            } else {
+                format!("stage_{s:02}_entry")
+            });
+            names.push(format!("stage_{s:02}_heavy"));
+            names.push(format!("stage_{s:02}_light"));
+        }
+        names.push("leaf".to_string());
+
+        let mut shstr = vec![0u8];
+        let mut add_shstr = |s: &str| -> u32 {
+            let off = shstr.len() as u32;
+            shstr.extend_from_slice(s.as_bytes());
+            shstr.push(0);
+            off
+        };
+
+        let mut strtab = vec![0u8];
+        let mut symtab = vec![0u8; 16];
+        let mut text_blobs = Vec::with_capacity(total_funcs);
+        let mut stack_sizes = Vec::new();
+
+        for (idx, name) in names.iter().enumerate() {
+            let pc = addr_of(idx);
+            let mut code = Vec::with_capacity(FUNC_SIZE as usize);
+            if idx == leaf_idx {
+                code.extend_from_slice(&[0x20, 24]);
+                code.extend_from_slice(&[0x00, 0x90]);
+                code.resize(FUNC_SIZE as usize, 0x00);
+            } else {
+                code.extend_from_slice(&[0x20, 200]);
+                let s = idx / 3;
+                let role = idx % 3;
+                match role {
+                    0 => {
+                        let heavy = addr_of(3 * s + 1);
+                        let light = addr_of(3 * s + 2);
+                        code.extend_from_slice(&encode_tricore_call32(pc + 2, heavy));
+                        code.extend_from_slice(&encode_tricore_call32(pc + 6, light));
+                    }
+                    1 | 2 => {
+                        let next = addr_of(if s + 1 < STAGES { 3 * (s + 1) } else { leaf_idx });
+                        code.extend_from_slice(&encode_tricore_call32(pc + 2, next));
+                        code.extend_from_slice(&[0x00, 0x90, 0x00, 0x90]);
+                    }
+                    _ => unreachable!(),
+                }
+                code.extend_from_slice(&[0x00, 0x90]);
+                let frame_sz = match role {
+                    0 => 8u64,
+                    1 => 40u64,
+                    2 => 16u64,
+                    _ => unreachable!(),
+                };
+                stack_sizes.extend_from_slice(&pc.to_le_bytes());
+                stack_sizes.extend_from_slice(&encode_uleb128(frame_sz));
+            }
+            text_blobs.push(code);
+
+            let name_off = strtab.len() as u32;
+            strtab.extend_from_slice(name.as_bytes());
+            strtab.push(0);
+            let mut sym = [0u8; 16];
+            sym[0..4].copy_from_slice(&name_off.to_le_bytes());
+            sym[4..8].copy_from_slice(&pc.to_le_bytes());
+            sym[8..12].copy_from_slice(&FUNC_SIZE.to_le_bytes());
+            sym[12] = (1 << 4) | STT_FUNC;
+            let shndx = (1 + idx) as u16;
+            sym[14..16].copy_from_slice(&shndx.to_le_bytes());
+            symtab.extend_from_slice(&sym);
+        }
+
+        let dummy_rela = [0u8; 24];
+        let mut buf = vec![0u8; 52];
+        let mut shdrs: Vec<[u8; 40]> = Vec::new();
+        let push_sh = |shdrs: &mut Vec<[u8; 40]>,
+                       name: u32,
+                       ty: u32,
+                       flags: u32,
+                       addr: u32,
+                       off: u32,
+                       sz: u32,
+                       link: u32,
+                       info: u32,
+                       entsize: u32| {
+            let mut sh = [0u8; 40];
+            sh[0..4].copy_from_slice(&name.to_le_bytes());
+            sh[4..8].copy_from_slice(&ty.to_le_bytes());
+            sh[8..12].copy_from_slice(&flags.to_le_bytes());
+            sh[12..16].copy_from_slice(&addr.to_le_bytes());
+            sh[16..20].copy_from_slice(&off.to_le_bytes());
+            sh[20..24].copy_from_slice(&sz.to_le_bytes());
+            sh[24..28].copy_from_slice(&link.to_le_bytes());
+            sh[28..32].copy_from_slice(&info.to_le_bytes());
+            sh[36..40].copy_from_slice(&entsize.to_le_bytes());
+            shdrs.push(sh);
+        };
+
+        push_sh(&mut shdrs, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        for (idx, blob) in text_blobs.iter().enumerate() {
+            let off = buf.len() as u32;
+            buf.extend_from_slice(blob);
+            let sname = add_shstr(&format!(".text.{}", names[idx]));
+            push_sh(
+                &mut shdrs,
+                sname,
+                SHT_PROGBITS,
+                SHF_EXECINSTR | 2,
+                addr_of(idx),
+                off,
+                blob.len() as u32,
+                0,
+                0,
+                0,
+            );
+        }
+
+        let rela_off = buf.len() as u32;
+        buf.extend_from_slice(&dummy_rela);
+        let rela_name = add_shstr(".rela.text.rust_main");
+        push_sh(
+            &mut shdrs,
+            rela_name,
+            SHT_RELA,
+            0,
+            0,
+            rela_off,
+            dummy_rela.len() as u32,
+            0,
+            1,
+            12,
+        );
+
+        let ss_off = buf.len() as u32;
+        buf.extend_from_slice(&stack_sizes);
+        let ss_name = add_shstr(".stack_sizes");
+        push_sh(
+            &mut shdrs,
+            ss_name,
+            SHT_PROGBITS,
+            0,
+            0,
+            ss_off,
+            stack_sizes.len() as u32,
+            0,
+            0,
+            0,
+        );
+
+        let sym_idx = shdrs.len() as u32;
+        let str_idx = sym_idx + 1;
+        let shstr_idx = (sym_idx + 2) as u16;
+
+        let sym_off = buf.len() as u32;
+        buf.extend_from_slice(&symtab);
+        let sym_name = add_shstr(".symtab");
+        push_sh(
+            &mut shdrs,
+            sym_name,
+            SHT_SYMTAB,
+            0,
+            0,
+            sym_off,
+            symtab.len() as u32,
+            str_idx,
+            1,
+            16,
+        );
+
+        let str_off = buf.len() as u32;
+        buf.extend_from_slice(&strtab);
+        let str_name = add_shstr(".strtab");
+        push_sh(
+            &mut shdrs,
+            str_name,
+            SHT_STRTAB,
+            0,
+            0,
+            str_off,
+            strtab.len() as u32,
+            0,
+            0,
+            0,
+        );
+
+        let shstr_name = add_shstr(".shstrtab");
+        let shstr_off = buf.len() as u32;
+        buf.extend_from_slice(&shstr);
+        push_sh(
+            &mut shdrs,
+            shstr_name,
+            SHT_STRTAB,
+            0,
+            0,
+            shstr_off,
+            shstr.len() as u32,
+            0,
+            0,
+            0,
+        );
+
+        let shoff = buf.len() as u32;
+        let shnum = shdrs.len() as u16;
+        for sh in &shdrs {
+            buf.extend_from_slice(sh);
+        }
+
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 1;
+        buf[5] = 1;
+        buf[6] = 1;
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        buf[18..20].copy_from_slice(&EM_TRICORE.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[32..36].copy_from_slice(&shoff.to_le_bytes());
+        buf[40..42].copy_from_slice(&52u16.to_le_bytes());
+        buf[46..48].copy_from_slice(&40u16.to_le_bytes());
+        buf[48..50].copy_from_slice(&shnum.to_le_bytes());
+        buf[50..52].copy_from_slice(&shstr_idx.to_le_bytes());
+
+        let cfg = AnalyzerConfig {
+            entries: vec!["rust_main".to_string()],
+            ..AnalyzerConfig::default()
+        };
+        let report = analyze_elf_with_config(&buf, &cfg).unwrap();
+        assert_eq!(report.functions.len(), total_funcs);
+        assert!(report.recursive_sccs.is_empty());
+        assert_eq!(
+            report.functions["rust_main"].stack_size_source,
+            StackSizeSource::Section
+        );
+        assert_eq!(report.functions["rust_main"].frame_bytes, 8);
+        assert_eq!(
+            report.functions["leaf"].stack_size_source,
+            StackSizeSource::Disasm
+        );
+        assert_eq!(report.functions["leaf"].frame_bytes, 24);
+
+        let mut expected_chain = Vec::with_capacity(STAGES * 2 + 1);
+        for s in 0..STAGES {
+            expected_chain.push(if s == 0 {
+                "rust_main".to_string()
+            } else {
+                format!("stage_{s:02}_entry")
+            });
+            expected_chain.push(format!("stage_{s:02}_heavy"));
+        }
+        expected_chain.push("leaf".to_string());
+
+        let entry = &report.entries[0];
+        assert_eq!(entry.entry, "rust_main");
+        assert_eq!(entry.worst_stack_bytes, (STAGES as u64) * (8 + 40) + 24);
+        assert_eq!(entry.worst_csa_frames, (STAGES as u64) * 2);
+        assert!(!entry.has_cycle);
+        assert!(!entry.unresolved_indirect);
+        assert_eq!(entry.critical_chain, expected_chain);
+    }
+
+    #[test]
+    fn test_reconstruct_chain_cycle_guard() {
+        let mut funcs = BTreeMap::new();
+        for name in ["a", "b"] {
+            funcs.insert(
+                name.to_string(),
+                FuncInfo {
+                    name: name.to_string(),
+                    addr: 0,
+                    size: 4,
+                    frame_bytes: 16,
+                    has_stack_size: true,
+                    stack_size_source: StackSizeSource::Section,
+                    has_svlcx: false,
+                    direct_calls: BTreeSet::new(),
+                    indirect_calls: 0,
+                    indirect_call_sites: Vec::new(),
+                    bound_indirect_callees: BTreeSet::new(),
+                },
+            );
+        }
+        let graph = CallGraph::from_funcs(&funcs);
+        let memo = vec![
+            Some(WorstMemo {
+                stack_bytes: 32,
+                upper_csa: 1,
+                lower_csa: 0,
+                best_callee: Some(1),
+                has_cycle: true,
+                unresolved_indirect: false,
+                has_unknown_frame: false,
+                has_dynamic_stack: false,
+            }),
+            Some(WorstMemo {
+                stack_bytes: 32,
+                upper_csa: 1,
+                lower_csa: 0,
+                best_callee: Some(0),
+                has_cycle: true,
+                unresolved_indirect: false,
+                has_unknown_frame: false,
+                has_dynamic_stack: false,
+            }),
+        ];
+        assert_eq!(graph.reconstruct_chain(0, &memo), vec!["a", "b"]);
     }
 
     #[test]
