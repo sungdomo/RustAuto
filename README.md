@@ -107,10 +107,34 @@ Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream
 
 ## Quickstart
 
-### Host Verification
+### 1. Host Verification (Offline)
+
+Runs without network access or upstream clones:
 
 ```bash
-make all                  # Check host tools, verify TableGen, run workspace & QEMU tc37x tests
+make all                  # Check host tools (LLVM 22 + rustup), verify TableGen, run workspace & QEMU tc37x tests
+```
+
+### 2. Upstream Sync
+
+Upstream `llvm-project` (`llvmorg-22.1.8`) and `rust-lang/rust` (`1.100.1`) are not vendored in this repository (~40+ GiB free disk required):
+
+```bash
+./scripts/sync-upstream.sh            # Dry-run: prints clone, patch, and symlink plan
+./scripts/sync-upstream.sh --confirm  # Clones pinned LLVM 22 & rustc into upstream/, applies patches, wires symlinks
+```
+
+### 3. Compiler Bootstrap
+
+Build out-of-tree LLVM 22 (`build/llvm-rustc`) and stage-1 `rustc` using the same bootstrap scripts invoked by CI:
+
+```bash
+make bootstrap-compiler   # Runs make build-llvm (build/llvm-rustc) followed by make build-rustc (stage-1 rustc)
+```
+
+### 4. Toolchain Staging & Verification
+
+```bash
 make install-toolchain    # Stage rustc + clang/clang++ + lld + 4 Rust sysroots + 5 C/C++ multilibs
 make test-standalone-c    # Standalone C11/C++17 (RTTI, setjmp, multi-core errno/locks, all 5 multilibs)
 make test-std             # Target std & panic=unwind across all 4 *-unknown-rustauto-eabi targets + QEMU tc37x
@@ -142,15 +166,6 @@ make hil-tc4d9 hil-tc4d9-ext hil-tc4d9-hv hil-tc4d9-dwarf hil-tc4d9-c hil-tc4d9-
 
 # Validate RH850/U2B24E (dry-run by default; pass RH850_HIL_BACKEND=winidea|gdb with probe)
 make hil-u2b24e hil-u2b24e-ext hil-u2b24e-hv
-```
-
-### Building the Full Cross-Compiler
-
-Upstream `llvm-project` (`llvmorg-22.1.8`) and `rust-lang/rust` (`1.100.1`) are not vendored in this repository (~40+ GiB free disk required):
-
-```bash
-./scripts/sync-upstream.sh            # Dry-run: prints clone, patch, and symlink plan
-./scripts/sync-upstream.sh --confirm  # Clones pinned LLVM 22 & rustc into upstream/
 ```
 
 ## Repository Layout
@@ -190,8 +205,10 @@ RustAuto/
 ├── docs/                       # Architecture, roadmap & ABI specifications
 ├── qualification/              # ISO 26262-8 TCL plan, safety manual, matrix & known bugs
 └── scripts/
-    ├── check-env.sh            # Verify host tools & disk capacity
+    ├── check-env.sh            # Verify host tools, LLVM 22 versions & disk capacity
     ├── sync-upstream.sh        # Clone pinned LLVM 22 / rustc, apply patches, wire symlinks
+    ├── build-llvm.sh           # Configure & build out-of-tree LLVM 22 (build/llvm-rustc)
+    ├── build-rustc.sh          # Generate bootstrap.toml & build stage-1 rustc
     ├── install-toolchain.sh    # Stage turnkey toolchain + 4-target sysroots
     ├── package-release.sh      # Build reproducible release archive + SHA-256 manifest
     ├── hil-tc4d9*.py           # RAM-only AURIX TC4D9XP HIL runners (base/ext/hv/DWARF)

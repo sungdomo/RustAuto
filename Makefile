@@ -29,7 +29,7 @@ TBLGEN_MODES := \
 	-gen-emitter \
 	-gen-dag-isel
 
-.PHONY: all check-env check-patches update-patches verify-tblgen test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil test-illd-interop test-illd-interop-hil test-mcdc test-mcdc-hil test-stack-analyzer test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
+.PHONY: all check-env check-patches update-patches verify-tblgen build-llvm build-rustc bootstrap-compiler test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil test-illd-interop test-illd-interop-hil test-mcdc test-mcdc-hil test-stack-analyzer test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
 
 all: check-env check-patches verify-tblgen test
 
@@ -96,6 +96,15 @@ test:
 qemu-smoke:
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) test -p rustauto-qemu-runner -- --nocapture
 
+build-llvm:
+	bash scripts/build-llvm.sh
+
+build-rustc:
+	bash scripts/build-rustc.sh
+
+bootstrap-compiler: build-llvm build-rustc
+	@echo "Bootstrap complete. Next step: make install-toolchain"
+
 build-llc:
 	@if [ ! -f build/llvm/CMakeCache.txt ]; then \
 		cmake -S upstream/llvm-project/llvm -B build/llvm \
@@ -151,7 +160,7 @@ test-codegen:
 	@echo "Codegen tests passed for TriCore and RH850 (IR + Rust -> .s & .o)."
 
 test-rustc:
-	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; build stage1 compiler/rustc first." >&2; exit 1)
+	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; run 'make bootstrap-compiler' first." >&2; exit 1)
 	@$(RUSTC_STAGE1) --print target-list | grep -q "^tricore-tc162-unknown-none-eabi$$"
 	@$(RUSTC_STAGE1) --print target-list | grep -q "^tricore-tc18-unknown-none-eabi$$"
 	@$(RUSTC_STAGE1) --print target-list | grep -q "^rh850-g3m-unknown-none-eabi$$"
@@ -172,7 +181,7 @@ test-rustc:
 	@echo "Direct stage1 rustc tests passed for TriCore and RH850."
 
 test-core:
-	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; build stage1 compiler/rustc first." >&2; exit 1)
+	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; run 'make bootstrap-compiler' first." >&2; exit 1)
 	@mkdir -p build/sysroot build/rustc
 	$(RUSTC_STAGE1) --target tricore-tc162-unknown-none-eabi --crate-name core --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked upstream/rust/library/core/src/lib.rs -o build/sysroot/libcore.tricore.rlib
 	$(RUSTC_STAGE1) --target rh850-g4mh-unknown-none-eabi --crate-name core --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked upstream/rust/library/core/src/lib.rs -o build/sysroot/libcore.rh850.rlib
@@ -191,7 +200,7 @@ test-core:
 	@echo "Upstream core, compiler_builtins, and #![no_std] tests passed for TriCore and RH850."
 
 build-sysroot:
-	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; build stage1 compiler/rustc first." >&2; exit 1)
+	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; run 'make bootstrap-compiler' first." >&2; exit 1)
 	@set -e; for tgt in $(SYSROOT_TARGETS); do \
 		echo "[sysroot] Building core, compiler_builtins & alloc for $$tgt"; \
 		mkdir -p build/sysroot/$$tgt; \
@@ -210,7 +219,7 @@ build-sysroot:
 	@echo "Sysroot build (core, compiler_builtins, alloc) passed for all 4 targets."
 
 build-std-sysroot:
-	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; build stage1 compiler/rustc first." >&2; exit 1)
+	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; run 'make bootstrap-compiler' first." >&2; exit 1)
 	cd upstream/rust && BOOTSTRAP_SKIP_TARGET_SANITY=1 python3 x.py build --stage 1 library/std library/proc_macro \
 		--target x86_64-unknown-linux-gnu,tricore-tc162-unknown-rustauto-eabi,tricore-tc18-unknown-rustauto-eabi,rh850-g3m-unknown-rustauto-eabi,rh850-g4mh-unknown-rustauto-eabi \
 		--warnings=warn \
@@ -291,8 +300,8 @@ test-cargo-std-example: install-toolchain
 	python3 -c 'import importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); p="build/cargo-std-example/tricore-tc162-unknown-rustauto-eabi/release/cargo-std-demo"; got=m.run_qemu_tricore(p,m.find_symbol(p,"_halt")); assert got==66, f"cargo-std-demo mismatch: d2={got} != 66"; print(f"Turnkey Cargo std+unwind QEMU tc37x PASS: d2={got} == 66")'
 
 test-link: build-sysroot
-	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; build stage1 compiler/rustc first." >&2; exit 1)
-	@test -x $(LLVM_MC) || (echo "ERROR: $(LLVM_MC) not built." >&2; exit 1)
+	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; run 'make bootstrap-compiler' first." >&2; exit 1)
+	@test -x $(LLVM_MC) || (echo "ERROR: $(LLVM_MC) not built; run 'make bootstrap-compiler' first." >&2; exit 1)
 	@mkdir -p build/bsp build/rustc
 	mkdir -p upstream/rust/build/x86_64-unknown-linux-gnu/stage1/lib/rustlib/x86_64-unknown-linux-gnu/bin
 	cp -f build/llvm-rustc/bin/lld upstream/rust/build/x86_64-unknown-linux-gnu/stage1/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld

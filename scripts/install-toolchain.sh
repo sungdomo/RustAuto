@@ -32,7 +32,7 @@ HOST_BIN_SRC="${STAGE1}/lib/rustlib/x86_64-unknown-linux-gnu/bin"
 HOST_LIB_SRC="${STAGE1}/lib/rustlib/x86_64-unknown-linux-gnu/lib"
 
 if [[ ! -x "${STAGE1}/bin/rustc" ]]; then
-  echo "ERROR: ${STAGE1}/bin/rustc not found; build stage1 rustc first." >&2
+  echo "ERROR: ${STAGE1}/bin/rustc not found; run 'make bootstrap-compiler' first." >&2
   exit 1
 fi
 
