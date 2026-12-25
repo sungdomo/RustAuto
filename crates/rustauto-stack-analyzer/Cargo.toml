@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[dependencies]
+rustauto-targets = { path = "../rustauto-targets" }
+
 [[bin]]
 name = "rustauto-stack-analyzer"
 path = "src/main.rs"
