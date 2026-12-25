@@ -94,7 +94,10 @@ impl<'a> Parser<'a> {
             Some(b'f') => self.parse_literal(b"false", JsonValue::Bool(false)),
             Some(b'n') => self.parse_literal(b"null", JsonValue::Null),
             Some(b'-') | Some(b'0'..=b'9') => self.parse_number(),
-            Some(c) => Err(format!("unexpected character '{}' at byte {}", c as char, self.pos)),
+            Some(c) => Err(format!(
+                "unexpected character '{}' at byte {}",
+                c as char, self.pos
+            )),
             None => Err("unexpected EOF while parsing JSON value".to_string()),
         }
     }

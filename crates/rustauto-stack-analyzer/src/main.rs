@@ -1,5 +1,5 @@
 use rustauto_stack_analyzer::{
-    AnalyzerConfig, IsrSpec, analyze_elf_with_config, parse_config_json, render_dot, render_json,
+    analyze_elf_with_config, parse_config_json, render_dot, render_json, AnalyzerConfig, IsrSpec,
 };
 use std::env;
 use std::fs;
@@ -21,7 +21,10 @@ fn parse_indirect_lines(spec: &str, cfg: &mut AnalyzerConfig) {
             continue;
         }
         if let Some((caller, callees)) = trimmed.split_once(':') {
-            let entry = cfg.indirect_calls.entry(caller.trim().to_string()).or_default();
+            let entry = cfg
+                .indirect_calls
+                .entry(caller.trim().to_string())
+                .or_default();
             for c in callees.split(',') {
                 let cn = c.trim();
                 if !cn.is_empty() {

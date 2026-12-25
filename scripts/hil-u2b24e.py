@@ -4,7 +4,6 @@
 import argparse
 import os
 import struct
-import sys
 
 MAILBOX_ADDR = 0xFDE00000
 LOCAL_RAM_RANGE = (0xFDE00000, 0xFDE10000)

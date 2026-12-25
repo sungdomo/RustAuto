@@ -103,7 +103,8 @@ EOF
 
   (
     cd "${pkg_dir}"
-    find . -type f ! -name MANIFEST.sha256 | LC_ALL=C sort | xargs sha256sum > MANIFEST.sha256
+    find . -type f ! -name MANIFEST.sha256 | LC_ALL=C sort | xargs sha256sum > "${stage_root}/MANIFEST.sha256"
+    mv "${stage_root}/MANIFEST.sha256" MANIFEST.sha256
     sha256sum -c MANIFEST.sha256 >/dev/null
   )
 

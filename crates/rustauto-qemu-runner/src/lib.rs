@@ -94,7 +94,9 @@ pub fn run_tricore_elf_smoke_at(
         if let Ok(Some(status)) = child.try_wait() {
             let _ = fs::remove_file(&elf_path);
             let _ = fs::remove_file(&log_path);
-            return Err(format!("qemu-system-tricore exited unexpectedly with {status}"));
+            return Err(format!(
+                "qemu-system-tricore exited unexpectedly with {status}"
+            ));
         }
         let log_len = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
         if log_len >= 32 * 1024 * 1024 {
@@ -115,8 +117,8 @@ pub fn run_tricore_elf_smoke_at(
     let _ = child.kill();
     let _ = child.wait();
 
-    let needs_reread = raw_log.is_empty()
-        || stop_pc.is_some_and(|pc| parse_d2_at_pc(&raw_log, pc).is_none());
+    let needs_reread =
+        raw_log.is_empty() || stop_pc.is_some_and(|pc| parse_d2_at_pc(&raw_log, pc).is_none());
     if needs_reread {
         if let Ok(contents) = fs::read_to_string(&log_path) {
             if !contents.is_empty() {
@@ -148,7 +150,11 @@ fn preview_log(log: &str) -> String {
     }
     let head_end = log.floor_char_boundary(1500);
     let tail_start = log.ceil_char_boundary(log.len().saturating_sub(1500));
-    format!("{}\n...<truncated>...\n{}", &log[..head_end], &log[tail_start..])
+    format!(
+        "{}\n...<truncated>...\n{}",
+        &log[..head_end],
+        &log[tail_start..]
+    )
 }
 
 fn parse_d2_from_log(log: &str) -> Option<u32> {
@@ -248,12 +254,17 @@ GPR D00: d0006ff4 00000000 0000c7d9";
     }
 
     fn find_llc_binary() -> PathBuf {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
         let primary = root.join("build").join("llvm").join("bin").join("llc");
         if primary.exists() {
             primary
         } else {
-            root.join("build").join("llvm-rustc").join("bin").join("llc")
+            root.join("build")
+                .join("llvm-rustc")
+                .join("bin")
+                .join("llc")
         }
     }
 
@@ -318,8 +329,13 @@ GPR D00: d0006ff4 00000000 0000c7d9";
             TRICORE_TESTBOARD_ENTRY,
             &text,
         );
-        let res = run_tricore_elf_smoke_at(&exec_elf, "tc37x", Some(TRICORE_TESTBOARD_ENTRY + text.len() as u32 - 2), 1500)
-            .expect("QEMU execution of llc-compiled TriCore machine code failed");
+        let res = run_tricore_elf_smoke_at(
+            &exec_elf,
+            "tc37x",
+            Some(TRICORE_TESTBOARD_ENTRY + text.len() as u32 - 2),
+            1500,
+        )
+        .expect("QEMU execution of llc-compiled TriCore machine code failed");
         assert!(
             res.pc_visited_entry,
             "expected QEMU trace to visit entry 0x80000000; log:\n{}",
@@ -401,8 +417,13 @@ GPR D00: d0006ff4 00000000 0000c7d9";
             TRICORE_TESTBOARD_ENTRY,
             &text,
         );
-        let res = run_tricore_elf_smoke_at(&exec_elf, "tc37x", Some(TRICORE_TESTBOARD_ENTRY + text.len() as u32 - 2), 1500)
-            .expect("QEMU execution of llc-compiled TriCore loop failed");
+        let res = run_tricore_elf_smoke_at(
+            &exec_elf,
+            "tc37x",
+            Some(TRICORE_TESTBOARD_ENTRY + text.len() as u32 - 2),
+            1500,
+        )
+        .expect("QEMU execution of llc-compiled TriCore loop failed");
         assert!(
             res.pc_visited_entry,
             "expected QEMU trace to visit entry 0x80000000; log:\n{}",
@@ -416,7 +437,10 @@ GPR D00: d0006ff4 00000000 0000c7d9";
         );
     }
 
-    fn run_stage1_rustc_tricore_on_qemu(src: &str, tag: &str) -> Option<(Vec<u8>, QemuTraceResult)> {
+    fn run_stage1_rustc_tricore_on_qemu(
+        src: &str,
+        tag: &str,
+    ) -> Option<(Vec<u8>, QemuTraceResult)> {
         let rustc_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -428,7 +452,10 @@ GPR D00: d0006ff4 00000000 0000c7d9";
             .join("bin")
             .join("rustc");
         if !rustc_path.exists() {
-            eprintln!("Skipping QEMU test {tag}: {} not built yet", rustc_path.display());
+            eprintln!(
+                "Skipping QEMU test {tag}: {} not built yet",
+                rustc_path.display()
+            );
             return None;
         }
 
@@ -477,8 +504,13 @@ GPR D00: d0006ff4 00000000 0000c7d9";
             TRICORE_TESTBOARD_ENTRY,
             &text,
         );
-        let res = run_tricore_elf_smoke_at(&exec_elf, "tc37x", Some(TRICORE_TESTBOARD_ENTRY + text.len() as u32 - 2), 1500)
-            .expect("QEMU execution of stage1 rustc TriCore code failed");
+        let res = run_tricore_elf_smoke_at(
+            &exec_elf,
+            "tc37x",
+            Some(TRICORE_TESTBOARD_ENTRY + text.len() as u32 - 2),
+            1500,
+        )
+        .expect("QEMU execution of stage1 rustc TriCore code failed");
         assert!(
             res.pc_visited_entry,
             "expected QEMU trace to visit entry 0x80000000; log:\n{}",

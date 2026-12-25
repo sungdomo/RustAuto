@@ -133,7 +133,10 @@ pub fn parse_elf32(bytes: &[u8]) -> Result<(Elf32Header, Vec<Elf32Phdr>), String
     Ok((hdr, phdrs))
 }
 
-pub fn validate_for_arch(bytes: &[u8], arch: Architecture) -> Result<Elf32ValidationReport, String> {
+pub fn validate_for_arch(
+    bytes: &[u8],
+    arch: Architecture,
+) -> Result<Elf32ValidationReport, String> {
     let (hdr, phdrs) = parse_elf32(bytes)?;
     let expected_machine = match arch {
         Architecture::TriCore => EM_TRICORE,

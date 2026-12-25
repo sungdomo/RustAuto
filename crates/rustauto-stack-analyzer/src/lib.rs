@@ -562,8 +562,18 @@ pub fn estimate_tricore_frame_bytes(code: &[u8]) -> Option<u64> {
             } else if hw == 0x9000
                 || matches!(
                     b0,
-                    0x3C | 0xDC | 0x7C | 0xFC | 0x1E | 0x5E | 0x6E | 0x7E | 0x9E | 0xBE | 0xDE
-                        | 0xEE | 0xFE
+                    0x3C | 0xDC
+                        | 0x7C
+                        | 0xFC
+                        | 0x1E
+                        | 0x5E
+                        | 0x6E
+                        | 0x7E
+                        | 0x9E
+                        | 0xBE
+                        | 0xDE
+                        | 0xEE
+                        | 0xFE
                 )
             {
                 break;
@@ -616,7 +626,11 @@ pub fn estimate_tricore_frame_bytes(code: &[u8]) -> Option<u64> {
             off += 4;
         }
     }
-    if found { Some(frame) } else { None }
+    if found {
+        Some(frame)
+    } else {
+        None
+    }
 }
 
 /// Estimate an RH850 function's static frame allocation from its prologue bytes
@@ -668,9 +682,7 @@ pub fn estimate_rh850_frame_bytes(code: &[u8]) -> Option<u64> {
                 break;
             }
             // 32-bit jarl [reg1], reg2 or jarl/jr disp22
-            if ((hw0 & 0xFFE0) == 0x07E0 && (hw1 & 0x07FF) == 0x0160)
-                || (hw0 & 0x07C0) == 0x0780
-            {
+            if ((hw0 & 0xFFE0) == 0x07E0 && (hw1 & 0x07FF) == 0x0160) || (hw0 & 0x07C0) == 0x0780 {
                 break;
             }
             // ADDI32_ri (0b110000) / MOVEA32_ri (0b110001): reg1=r3, reg2=r3, imm16<0
@@ -701,7 +713,11 @@ pub fn estimate_rh850_frame_bytes(code: &[u8]) -> Option<u64> {
             off += 2;
         }
     }
-    if found { Some(frame) } else { None }
+    if found {
+        Some(frame)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1069,7 +1085,9 @@ pub fn analyze_elf_with_config(
             } else {
                 sym.value
             };
-            addr_to_func.entry(abs_addr).or_insert_with(|| sym.name.clone());
+            addr_to_func
+                .entry(abs_addr)
+                .or_insert_with(|| sym.name.clone());
             funcs.entry(sym.name.clone()).or_insert_with(|| FuncInfo {
                 name: sym.name.clone(),
                 addr: abs_addr,
@@ -1267,15 +1285,15 @@ pub fn analyze_elf_with_config(
             compute_worst(&spec.symbol, &funcs, is_tricore, &mut visiting, &mut memo);
         // Hardware entry into a TriCore ISR saves 1 upper-context CSA frame.
         let wc = if is_tricore { wc_body + 1 } else { wc_body };
-        let lvl = levels.entry(spec.priority).or_insert_with(|| IsrLevelReport {
-            priority: spec.priority,
-            max_stack_bytes: 0,
-            max_csa_frames: 0,
-            worst_isr: spec.symbol.clone(),
-        });
-        if ws > lvl.max_stack_bytes
-            || (ws == lvl.max_stack_bytes && wc > lvl.max_csa_frames)
-        {
+        let lvl = levels
+            .entry(spec.priority)
+            .or_insert_with(|| IsrLevelReport {
+                priority: spec.priority,
+                max_stack_bytes: 0,
+                max_csa_frames: 0,
+                worst_isr: spec.symbol.clone(),
+            });
+        if ws > lvl.max_stack_bytes || (ws == lvl.max_stack_bytes && wc > lvl.max_csa_frames) {
             lvl.max_stack_bytes = ws;
             lvl.max_csa_frames = wc;
             lvl.worst_isr = spec.symbol.clone();
@@ -1292,16 +1310,21 @@ pub fn analyze_elf_with_config(
     }
 
     let isr_preemption_levels: Vec<IsrLevelReport> = levels.into_values().collect();
-    let max_entry_stack = entries.iter().map(|e| e.worst_stack_bytes).max().unwrap_or(0);
-    let max_entry_csa = entries.iter().map(|e| e.worst_csa_frames).max().unwrap_or(0);
+    let max_entry_stack = entries
+        .iter()
+        .map(|e| e.worst_stack_bytes)
+        .max()
+        .unwrap_or(0);
+    let max_entry_csa = entries
+        .iter()
+        .map(|e| e.worst_csa_frames)
+        .max()
+        .unwrap_or(0);
     let isr_stack_sum: u64 = isr_preemption_levels
         .iter()
         .map(|l| l.max_stack_bytes)
         .sum();
-    let isr_csa_sum: u64 = isr_preemption_levels
-        .iter()
-        .map(|l| l.max_csa_frames)
-        .sum();
+    let isr_csa_sum: u64 = isr_preemption_levels.iter().map(|l| l.max_csa_frames).sum();
 
     Ok(AnalysisReport {
         arch: if is_tricore {
@@ -1349,10 +1372,7 @@ pub fn render_dot(report: &AnalysisReport) -> String {
             out.push_str(&format!("  \"{}\" -> \"{}\";\n", fi.name, c));
         }
         for c in &fi.bound_indirect_callees {
-            out.push_str(&format!(
-                "  \"{}\" -> \"{}\" [style=dashed];\n",
-                fi.name, c
-            ));
+            out.push_str(&format!("  \"{}\" -> \"{}\" [style=dashed];\n", fi.name, c));
         }
     }
     out.push_str("}\n");
@@ -1419,7 +1439,10 @@ pub fn render_json(report: &AnalysisReport) -> String {
     s.push_str("  \"entries\": [\n");
     for (i, e) in report.entries.iter().enumerate() {
         s.push_str("    {\n");
-        s.push_str(&format!("      \"entry\": \"{}\",\n", json_escape(&e.entry)));
+        s.push_str(&format!(
+            "      \"entry\": \"{}\",\n",
+            json_escape(&e.entry)
+        ));
         s.push_str(&format!(
             "      \"worst_stack_bytes\": {},\n",
             e.worst_stack_bytes
@@ -1529,7 +1552,15 @@ mod tests {
         let mut directs = BTreeSet::new();
         let mut ind = 0;
         let mut svlcx = false;
-        decode_tricore_calls(&code, 0x1000, 0x100C, &map, &mut directs, &mut ind, &mut svlcx);
+        decode_tricore_calls(
+            &code,
+            0x1000,
+            0x100C,
+            &map,
+            &mut directs,
+            &mut ind,
+            &mut svlcx,
+        );
         assert!(svlcx);
         assert!(directs.contains("callee"));
         assert_eq!(ind, 1);
@@ -1610,7 +1641,11 @@ mod tests {
         assert_eq!(chain, vec!["root", "mid", "leaf"]);
         assert!(!cyc && !unr);
 
-        funcs.get_mut("leaf").unwrap().direct_calls.insert("mid".into());
+        funcs
+            .get_mut("leaf")
+            .unwrap()
+            .direct_calls
+            .insert("mid".into());
         let sccs = find_sccs(&funcs);
         assert_eq!(sccs.len(), 1);
         assert_eq!(sccs[0], vec!["leaf", "mid"]);
@@ -1619,11 +1654,17 @@ mod tests {
     #[test]
     fn test_tricore_disasm_frame_estimation() {
         // sub.a a10, 0x30 (48 B)
-        assert_eq!(estimate_tricore_frame_bytes(&[0x20, 0x30, 0x00, 0x90]), Some(48));
+        assert_eq!(
+            estimate_tricore_frame_bytes(&[0x20, 0x30, 0x00, 0x90]),
+            Some(48)
+        );
 
         // lea a10, [a10]-64 (BO: off10 = 0x3C0 -> hi4=0xF, lo6=0x00, op2=0x28)
-        let lea_bo: u32 = 0x49 | (10 << 8) | (10 << 12) | (0x00 << 16) | (0x28 << 22) | (0xF << 28);
-        assert_eq!(estimate_tricore_frame_bytes(&lea_bo.to_le_bytes()), Some(64));
+        let lea_bo: u32 = 0x49 | (10 << 8) | (10 << 12) | (0x28 << 22) | (0xF << 28);
+        assert_eq!(
+            estimate_tricore_frame_bytes(&lea_bo.to_le_bytes()),
+            Some(64)
+        );
 
         // lea a10, [a10]-512 (BOL: off16 = 0xFE00 -> lo6=0x00, mid4=0x8, hi6=0x3F)
         let off16 = (-512i16) as u16 as u32;
@@ -1633,10 +1674,16 @@ mod tests {
             | ((off16 & 0x3F) << 16)
             | (((off16 >> 10) & 0x3F) << 22)
             | (((off16 >> 6) & 0xF) << 28);
-        assert_eq!(estimate_tricore_frame_bytes(&lea_bol.to_le_bytes()), Some(512));
+        assert_eq!(
+            estimate_tricore_frame_bytes(&lea_bol.to_le_bytes()),
+            Some(512)
+        );
 
         // Stops at ret (0x9000) before a later sub.a a10, 80.
-        assert_eq!(estimate_tricore_frame_bytes(&[0x00, 0x90, 0x20, 0x50]), None);
+        assert_eq!(
+            estimate_tricore_frame_bytes(&[0x00, 0x90, 0x20, 0x50]),
+            None
+        );
     }
 
     #[test]
@@ -1701,16 +1748,25 @@ mod tests {
         // Verify distinct priorities sum and equal priorities take max via synthetic ELF32.
         let elf = build_synthetic_tricore_elf();
         let report = analyze_elf_with_config(&elf, &cfg).unwrap();
-        assert_eq!(report.functions["isr_hi"].stack_size_source, StackSizeSource::Override);
+        assert_eq!(
+            report.functions["isr_hi"].stack_size_source,
+            StackSizeSource::Override
+        );
         assert_eq!(report.functions["isr_hi"].frame_bytes, 96);
-        assert_eq!(report.functions["isr_lo_a"].stack_size_source, StackSizeSource::Disasm);
-        assert_eq!(report.functions["isr_lo_b"].stack_size_source, StackSizeSource::Disasm);
+        assert_eq!(
+            report.functions["isr_lo_a"].stack_size_source,
+            StackSizeSource::Disasm
+        );
+        assert_eq!(
+            report.functions["isr_lo_b"].stack_size_source,
+            StackSizeSource::Disasm
+        );
         assert_eq!(report.isr_preemption_levels.len(), 2);
         // prio 2: max(isr_lo_a=32, isr_lo_b=64) = 64 B, 1 CSA
         // prio 10: isr_hi=96 B (override), 1 CSA
         // entry rust_main=16 B, 0 CSA
         assert_eq!(report.system_worst_stack_bytes, 16 + 64 + 96);
-        assert_eq!(report.system_worst_csa_frames, 0 + 1 + 1);
+        assert_eq!(report.system_worst_csa_frames, 1 + 1);
     }
 
     fn build_synthetic_tricore_elf() -> Vec<u8> {

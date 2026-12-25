@@ -24,6 +24,11 @@ REQUIRED_TOOLS=(
 OPTIONAL_TOOLS=(
   ninja
   ccache
+  rustfmt
+  cargo-clippy
+  ruff
+  shellcheck
+  pre-commit
 )
 
 missing=0

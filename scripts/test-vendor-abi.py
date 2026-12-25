@@ -76,7 +76,7 @@ def parse_elf32(path: Path, check_ram: bool = False):
     if data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
         raise ValueError(f"{path} is not ELF32 little-endian")
     e_entry, e_phoff, e_shoff = struct.unpack_from("<III", data, 24)
-    e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
+    e_phentsize, e_phnum, e_shentsize, e_shnum, _e_shstrndx = struct.unpack_from(
         "<HHHHH", data, 42
     )
     segs = []
@@ -92,10 +92,6 @@ def parse_elf32(path: Path, check_ram: bool = False):
             if p_filesz > 0:
                 segs.append((p_paddr, data[p_offset : p_offset + p_filesz], p_memsz))
 
-    sh_str_off, sh_str_sz = struct.unpack_from(
-        "<II", data, e_shoff + e_shstrndx * e_shentsize + 16
-    )
-    shstrtab = data[sh_str_off : sh_str_off + sh_str_sz]
     syms: dict[str, tuple[int, int]] = {}
     for i in range(e_shnum):
         sh_name, sh_type, _f, _a, sh_off, sh_sz, sh_link, _i, _al, sh_es = struct.unpack_from(
@@ -422,7 +418,7 @@ def main() -> int:
     lines += [
         "## 2. RH850 G4MH — Renesas CC-RH V2.08.00 vs RustAuto ELF-EABI",
         "",
-        f"- **`lld` direct link (`rh850_rustauto_ccrh.o` + `rh850_ccrh_probe.obj`)**: "
+        "- **`lld` direct link (`rh850_rustauto_ccrh.o` + `rh850_ccrh_probe.obj`)**: "
         + ("**PASS** (`rh850_ccrh_interop.elf`)" if lld_ok else f"Rejected (`{lld_proc.stderr.strip().splitlines()[0]}`)"),
         "",
         "### Compatible Subset (Verified Identical Register/Stack Lowering)",

@@ -225,12 +225,9 @@ pub fn assign_rh850_ccrh_args(params: &[AbiType]) -> Vec<ArgLoc> {
 
 pub fn assign_rh850_ccrh_return(ret: &AbiType) -> ArgLoc {
     match *ret {
-        AbiType::I8
-        | AbiType::I16
-        | AbiType::I32
-        | AbiType::U32
-        | AbiType::F32
-        | AbiType::Ptr => ArgLoc::Reg("r10"),
+        AbiType::I8 | AbiType::I16 | AbiType::I32 | AbiType::U32 | AbiType::F32 | AbiType::Ptr => {
+            ArgLoc::Reg("r10")
+        }
         AbiType::I64 | AbiType::U64 | AbiType::F64 => ArgLoc::RegPair("r10", "r11"),
         AbiType::Struct { size, .. } if size <= 4 => ArgLoc::Reg("r10"),
         AbiType::Struct { size, .. } if size <= 8 => ArgLoc::RegPair("r10", "r11"),
@@ -347,12 +344,7 @@ mod tests {
 
     #[test]
     fn rh850_ccrh_shared_gprs_and_spill() {
-        let params = [
-            AbiType::Ptr,
-            AbiType::I64,
-            AbiType::U32,
-            AbiType::I32,
-        ];
+        let params = [AbiType::Ptr, AbiType::I64, AbiType::U32, AbiType::I32];
         let locs = assign_rh850_ccrh_args(&params);
         assert_eq!(
             locs,
@@ -375,6 +367,8 @@ mod tests {
         let (c_src, r_src) =
             generate_ffi_test_pair("add_ptr", &[AbiType::Ptr, AbiType::I32], &AbiType::I32);
         assert!(c_src.contains("extern int32_t rust_add_ptr(const void * p0, int32_t p1);"));
-        assert!(r_src.contains("pub extern \"C\" fn rust_add_ptr(p0: *const core::ffi::c_void, p1: i32) -> i32"));
+        assert!(r_src.contains(
+            "pub extern \"C\" fn rust_add_ptr(p0: *const core::ffi::c_void, p1: i32) -> i32"
+        ));
     }
 }
