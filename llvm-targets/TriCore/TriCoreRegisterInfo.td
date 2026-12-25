@@ -83,7 +83,7 @@ def AddrRegs : RegisterClass<"TriCore", [i32], 32, (add
   A0, A1, A8, A9, A10, A11
 )>;
 
-def ExtRegs : RegisterClass<"TriCore", [f64, untyped], 64, (add
+def ExtRegs : RegisterClass<"TriCore", [untyped, i64, f64], 64, (add
   E0, E2, E4, E6, E8, E10, E12, E14
 )>;
 

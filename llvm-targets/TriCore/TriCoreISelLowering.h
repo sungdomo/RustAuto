@@ -35,6 +35,19 @@ public:
   getRegForInlineAsmConstraint(const TargetRegisterInfo *TRI,
                                StringRef Constraint, MVT VT) const override;
 
+  unsigned getNumRegisters(LLVMContext &Context, EVT VT,
+                           std::optional<MVT> RegisterVT = std::nullopt) const override;
+
+  bool splitValueIntoRegisterParts(
+      SelectionDAG &DAG, const SDLoc &DL, SDValue Val, SDValue *Parts,
+      unsigned NumParts, MVT PartVT,
+      std::optional<CallingConv::ID> CC) const override;
+
+  SDValue joinRegisterPartsIntoValue(
+      SelectionDAG &DAG, const SDLoc &DL, const SDValue *Parts,
+      unsigned NumParts, MVT PartVT, EVT ValueVT,
+      std::optional<CallingConv::ID> CC) const override;
+
   bool shouldInsertFencesForAtomic(const Instruction *I) const override {
     return true;
   }

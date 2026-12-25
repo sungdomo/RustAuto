@@ -366,12 +366,72 @@ TriCoreTargetLowering::getRegForInlineAsmConstraint(
     case 'a':
       return std::make_pair(0U, &TriCore::AddrRegsRegClass);
     case 'e':
-      return std::make_pair(0U, &TriCore::ExtRegsRegClass);
+      if (VT == MVT::i64 || VT == MVT::f64 || VT == MVT::Untyped ||
+          VT == MVT::Other)
+        return std::make_pair(0U, &TriCore::ExtRegsRegClass);
+      break;
     default:
       break;
     }
   }
   return TargetLowering::getRegForInlineAsmConstraint(TRI, Constraint, VT);
+}
+
+unsigned TriCoreTargetLowering::getNumRegisters(
+    LLVMContext &Context, EVT VT, std::optional<MVT> RegisterVT) const {
+  if ((VT == MVT::i64 || VT == MVT::f64) && RegisterVT &&
+      *RegisterVT == MVT::Untyped)
+    return 1;
+  return TargetLowering::getNumRegisters(Context, VT, RegisterVT);
+}
+
+bool TriCoreTargetLowering::splitValueIntoRegisterParts(
+    SelectionDAG &DAG, const SDLoc &DL, SDValue Val, SDValue *Parts,
+    unsigned NumParts, MVT PartVT, std::optional<CallingConv::ID> CC) const {
+  EVT ValueVT = Val.getValueType();
+  if (NumParts == 1 && PartVT == MVT::Untyped) {
+    if (ValueVT == MVT::i64) {
+      auto [Lo, Hi] = DAG.SplitScalar(Val, DL, MVT::i32, MVT::i32);
+      Parts[0] =
+          DAG.getNode(TriCoreISD::BUILD_PAIR64, DL, MVT::Untyped, Lo, Hi);
+      return true;
+    }
+    if (ValueVT == MVT::f64) {
+      if (Subtarget.hasDFPU()) {
+        Parts[0] = DAG.getNode(TriCoreISD::F64_TO_PAIR, DL, MVT::Untyped, Val);
+        return true;
+      }
+      Val = DAG.getBitcast(MVT::i64, Val);
+      auto [Lo, Hi] = DAG.SplitScalar(Val, DL, MVT::i32, MVT::i32);
+      Parts[0] =
+          DAG.getNode(TriCoreISD::BUILD_PAIR64, DL, MVT::Untyped, Lo, Hi);
+      return true;
+    }
+  }
+  return false;
+}
+
+SDValue TriCoreTargetLowering::joinRegisterPartsIntoValue(
+    SelectionDAG &DAG, const SDLoc &DL, const SDValue *Parts, unsigned NumParts,
+    MVT PartVT, EVT ValueVT, std::optional<CallingConv::ID> CC) const {
+  if (NumParts == 1 && PartVT == MVT::Untyped) {
+    if (ValueVT == MVT::i64) {
+      SDValue Split = DAG.getNode(TriCoreISD::SPLIT_PAIR64, DL,
+                                  DAG.getVTList(MVT::i32, MVT::i32), Parts[0]);
+      return DAG.getNode(ISD::BUILD_PAIR, DL, MVT::i64, Split.getValue(0),
+                         Split.getValue(1));
+    }
+    if (ValueVT == MVT::f64) {
+      if (Subtarget.hasDFPU())
+        return DAG.getNode(TriCoreISD::PAIR_TO_F64, DL, MVT::f64, Parts[0]);
+      SDValue Split = DAG.getNode(TriCoreISD::SPLIT_PAIR64, DL,
+                                  DAG.getVTList(MVT::i32, MVT::i32), Parts[0]);
+      SDValue Pair = DAG.getNode(ISD::BUILD_PAIR, DL, MVT::i64,
+                                 Split.getValue(0), Split.getValue(1));
+      return DAG.getBitcast(MVT::f64, Pair);
+    }
+  }
+  return SDValue();
 }
 
 TargetLowering::AtomicExpansionKind
@@ -504,6 +564,14 @@ const char *TriCoreTargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "TriCoreISD::REM64";
   case TriCoreISD::REM64U:
     return "TriCoreISD::REM64U";
+  case TriCoreISD::BUILD_PAIR64:
+    return "TriCoreISD::BUILD_PAIR64";
+  case TriCoreISD::SPLIT_PAIR64:
+    return "TriCoreISD::SPLIT_PAIR64";
+  case TriCoreISD::F64_TO_PAIR:
+    return "TriCoreISD::F64_TO_PAIR";
+  case TriCoreISD::PAIR_TO_F64:
+    return "TriCoreISD::PAIR_TO_F64";
   case TriCoreISD::HI:
     return "TriCoreISD::HI";
   case TriCoreISD::LO:
