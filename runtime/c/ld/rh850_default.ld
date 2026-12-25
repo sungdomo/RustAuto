@@ -56,6 +56,13 @@ SECTIONS
     KEEP(*(.gcc_except_table .gcc_except_table.*))
   } > CFLASH
 
+  .eh_frame_hdr : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__eh_frame_hdr_start = .);
+    KEEP(*(.eh_frame_hdr))
+    PROVIDE_HIDDEN(__eh_frame_hdr_end = .);
+  } > CFLASH
+
   .eh_frame : ALIGN(4)
   {
     PROVIDE_HIDDEN(__eh_frame_start = .);

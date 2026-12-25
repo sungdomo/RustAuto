@@ -69,7 +69,7 @@ def decode_mailbox(mode: str, raw: bytes) -> bool:
     raise ValueError(f"Unknown mode: {mode}")
 
 
-def run_winidea(elf_path: str, workspace: str, mode: str, e_entry: int, segs, syms):
+def run_winidea(workspace: str, mode: str, e_entry: int, segs, syms):
     import isystem.connect as ic  # type: ignore
 
     cm = ic.ConnectionMgr()
@@ -137,7 +137,7 @@ def main():
     if args.backend == "winidea":
         if not args.workspace:
             raise SystemExit("--workspace is required for --backend winidea")
-        ok = run_winidea(args.elf, args.workspace, args.mode, e_entry, segs, syms)
+        ok = run_winidea(args.workspace, args.mode, e_entry, segs, syms)
         if not ok:
             raise SystemExit("[hil-u2b24e] FAIL: mailbox verification failed")
         print("[hil-u2b24e] PASS")

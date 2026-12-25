@@ -22,6 +22,13 @@ static rustauto_spinlock_t g_heap_lock = RUSTAUTO_SPINLOCK_INIT;
 
 static size_t align8(size_t n) { return (n + 7u) & ~(size_t)7u; }
 
+static int align8_checked(size_t n, size_t *out) {
+  if (n > SIZE_MAX - 7u)
+    return 0;
+  *out = (n + 7u) & ~(size_t)7u;
+  return 1;
+}
+
 static void heap_init(void) {
   if (g_heap_head)
     return;
@@ -40,7 +47,7 @@ static void heap_init(void) {
 
 static void split_block(HeapBlock *b, size_t need) {
   size_t hdr = align8(sizeof(HeapBlock));
-  if (b->size >= need + hdr + 8u) {
+  if (b->size >= need && b->size - need >= hdr + 8u) {
     HeapBlock *nb = (HeapBlock *)((uint8_t *)b + hdr + need);
     nb->size = b->size - need - hdr;
     nb->free = 1;
@@ -56,8 +63,10 @@ static void split_block(HeapBlock *b, size_t need) {
 static void *malloc_unlocked(size_t size) {
   if (size == 0)
     return NULL;
+  size_t need;
+  if (!align8_checked(size, &need))
+    return NULL;
   heap_init();
-  size_t need = align8(size);
   size_t hdr = align8(sizeof(HeapBlock));
   for (HeapBlock *b = g_heap_head; b; b = b->next) {
     if (b->free && b->size >= need) {
@@ -131,10 +140,14 @@ void *realloc(void *ptr, size_t size) {
     free(ptr);
     return NULL;
   }
+  size_t need;
+  if (!align8_checked(size, &need)) {
+    errno = ENOMEM;
+    return NULL;
+  }
   rustauto_spin_lock(&g_heap_lock);
   size_t hdr = align8(sizeof(HeapBlock));
   HeapBlock *b = (HeapBlock *)((uint8_t *)ptr - hdr);
-  size_t need = align8(size);
   if (b->size >= need) {
     split_block(b, need);
     rustauto_spin_unlock(&g_heap_lock);
