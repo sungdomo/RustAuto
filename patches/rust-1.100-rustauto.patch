@@ -965,7 +965,7 @@ index 000000000..f7d2b8e7e
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_rustauto_eabi.rs b/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_rustauto_eabi.rs
 new file mode 100644
-index 000000000..ec40cf4c5
+index 000000000..253b7eb91
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_rustauto_eabi.rs
 @@ -0,0 +1,45 @@
@@ -994,7 +994,7 @@ index 000000000..ec40cf4c5
 +            linker: Some("rust-lld".into()),
 +            link_self_contained: LinkSelfContainedDefault::True,
 +            post_link_args: TargetOptions::link_args(
-+                LinkerFlavor::Gnu(Cc::No, Lld::Yes),
++                LinkerFlavor::Gnu(Cc::No, Lld::No),
 +                &[
 +                    "--default-script=default.ld",
 +                    "-z",
@@ -1094,7 +1094,7 @@ index 000000000..4f4cee32a
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_rustauto_eabi.rs b/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_rustauto_eabi.rs
 new file mode 100644
-index 000000000..3da6cc17c
+index 000000000..074ecc600
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_rustauto_eabi.rs
 @@ -0,0 +1,45 @@
@@ -1123,7 +1123,7 @@ index 000000000..3da6cc17c
 +            linker: Some("rust-lld".into()),
 +            link_self_contained: LinkSelfContainedDefault::True,
 +            post_link_args: TargetOptions::link_args(
-+                LinkerFlavor::Gnu(Cc::No, Lld::Yes),
++                LinkerFlavor::Gnu(Cc::No, Lld::No),
 +                &[
 +                    "--default-script=default.ld",
 +                    "-z",
@@ -1183,7 +1183,7 @@ index 000000000..833a4bdf0
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/tricore_tc162_unknown_rustauto_eabi.rs b/compiler/rustc_target/src/spec/targets/tricore_tc162_unknown_rustauto_eabi.rs
 new file mode 100644
-index 000000000..1b81ec30e
+index 000000000..48e141fc4
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/tricore_tc162_unknown_rustauto_eabi.rs
 @@ -0,0 +1,45 @@
@@ -1212,7 +1212,7 @@ index 000000000..1b81ec30e
 +            linker: Some("rust-lld".into()),
 +            link_self_contained: LinkSelfContainedDefault::True,
 +            post_link_args: TargetOptions::link_args(
-+                LinkerFlavor::Gnu(Cc::No, Lld::Yes),
++                LinkerFlavor::Gnu(Cc::No, Lld::No),
 +                &[
 +                    "--default-script=default.ld",
 +                    "-z",
@@ -1272,7 +1272,7 @@ index 000000000..19b62ba2e
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_rustauto_eabi.rs b/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_rustauto_eabi.rs
 new file mode 100644
-index 000000000..a1dc1cddb
+index 000000000..f9994a87d
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_rustauto_eabi.rs
 @@ -0,0 +1,45 @@
@@ -1301,7 +1301,7 @@ index 000000000..a1dc1cddb
 +            linker: Some("rust-lld".into()),
 +            link_self_contained: LinkSelfContainedDefault::True,
 +            post_link_args: TargetOptions::link_args(
-+                LinkerFlavor::Gnu(Cc::No, Lld::Yes),
++                LinkerFlavor::Gnu(Cc::No, Lld::No),
 +                &[
 +                    "--default-script=default.ld",
 +                    "-z",
