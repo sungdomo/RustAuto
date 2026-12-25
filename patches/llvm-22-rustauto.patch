@@ -857,7 +857,7 @@ index 77a2c73f0..6e1d46885 100644
      break;
    }
 diff --git a/clang/lib/Driver/ToolChains/BareMetal.cpp b/clang/lib/Driver/ToolChains/BareMetal.cpp
-index 6574651b7..c42145ffe 100644
+index 6574651b7..6cc095b75 100644
 --- a/clang/lib/Driver/ToolChains/BareMetal.cpp
 +++ b/clang/lib/Driver/ToolChains/BareMetal.cpp
 @@ -348,10 +348,21 @@ void BareMetal::findMultilibs(const Driver &D, const llvm::Triple &Triple,
@@ -894,10 +894,15 @@ index 6574651b7..c42145ffe 100644
      return ToolChain::UNW_None;
  
    return ToolChain::GetUnwindLibType(Args);
-@@ -676,6 +689,15 @@ void baremetal::Linker::ConstructJob(Compilation &C, const JobAction &JA,
+@@ -676,6 +689,20 @@ void baremetal::Linker::ConstructJob(Compilation &C, const JobAction &JA,
                    {options::OPT_L, options::OPT_u, options::OPT_T_Group,
                     options::OPT_s, options::OPT_t, options::OPT_r});
  
++  if ((Arch == llvm::Triple::tricore || Arch == llvm::Triple::rh850) &&
++      !Args.hasArg(options::OPT_r)) {
++    CmdArgs.push_back("--eh-frame-hdr");
++  }
++
 +  if ((Arch == llvm::Triple::tricore || Arch == llvm::Triple::rh850) &&
 +      !Args.hasArg(options::OPT_T_Group, options::OPT_r, options::OPT_nostdlib)) {
 +    std::string DefaultLD = TC.GetFilePath("default.ld");
