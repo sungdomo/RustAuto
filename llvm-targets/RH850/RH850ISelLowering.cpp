@@ -56,13 +56,20 @@ static bool CC_RH850_Split64(unsigned ValNo, MVT ValVT, MVT LocVT,
         State.AllocateReg(R);
   };
 
+  const bool IsCCRH =
+      State.getMachineFunction().getSubtarget<RH850Subtarget>().isCCRHABI();
+
   if (Pending.size() == 2) {
     MCRegister Reg0, Reg1;
     if (!State.isAllocated(RH850::R6) && !State.isAllocated(RH850::R7)) {
       Reg0 = State.AllocateReg(RH850::R6);
       Reg1 = State.AllocateReg(RH850::R7);
+    } else if (IsCCRH && !State.isAllocated(RH850::R7) &&
+               !State.isAllocated(RH850::R8)) {
+      Reg0 = State.AllocateReg(RH850::R7);
+      Reg1 = State.AllocateReg(RH850::R8);
     } else if (!State.isAllocated(RH850::R8) && !State.isAllocated(RH850::R9)) {
-      if (!State.isAllocated(RH850::R7))
+      if (!IsCCRH && !State.isAllocated(RH850::R7))
         State.AllocateReg(RH850::R7);
       Reg0 = State.AllocateReg(RH850::R8);
       Reg1 = State.AllocateReg(RH850::R9);
@@ -102,11 +109,23 @@ static bool CC_RH850_F64(unsigned ValNo, MVT ValVT, MVT LocVT,
   if (ValVT != MVT::f64)
     return false;
 
+  const bool IsCCRH =
+      State.getMachineFunction().getSubtarget<RH850Subtarget>().isCCRHABI();
+
   MCRegister Reg;
   if (!State.isAllocated(RH850::R6) && !State.isAllocated(RH850::R7)) {
     Reg = State.AllocateReg(RH850::R6_R7);
+  } else if (IsCCRH && !State.isAllocated(RH850::R7) &&
+             !State.isAllocated(RH850::R8)) {
+    State.AllocateReg(RH850::R7);
+    State.AllocateReg(RH850::R8);
+    State.addLoc(
+        CCValAssign::getCustomReg(ValNo, ValVT, RH850::R7, MVT::i32, LocInfo));
+    State.addLoc(
+        CCValAssign::getCustomReg(ValNo, ValVT, RH850::R8, MVT::i32, LocInfo));
+    return true;
   } else if (!State.isAllocated(RH850::R8) && !State.isAllocated(RH850::R9)) {
-    if (!State.isAllocated(RH850::R7))
+    if (!IsCCRH && !State.isAllocated(RH850::R7))
       State.AllocateReg(RH850::R7);
     Reg = State.AllocateReg(RH850::R8_R9);
   }
@@ -204,12 +223,12 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i8, Legal);
   setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i16, Legal);
 
-  setOperationAction(ISD::SDIV, MVT::i32, Legal);
-  setOperationAction(ISD::UDIV, MVT::i32, Legal);
-  setOperationAction(ISD::SREM, MVT::i32, Legal);
-  setOperationAction(ISD::UREM, MVT::i32, Legal);
-  setOperationAction(ISD::SDIVREM, MVT::i32, Expand);
-  setOperationAction(ISD::UDIVREM, MVT::i32, Expand);
+  setOperationAction(ISD::SDIV, MVT::i32, Expand);
+  setOperationAction(ISD::UDIV, MVT::i32, Expand);
+  setOperationAction(ISD::SREM, MVT::i32, Expand);
+  setOperationAction(ISD::UREM, MVT::i32, Expand);
+  setOperationAction(ISD::SDIVREM, MVT::i32, Legal);
+  setOperationAction(ISD::UDIVREM, MVT::i32, Legal);
 
   for (unsigned Opc :
        {ISD::MULHS, ISD::MULHU, ISD::SMUL_LOHI, ISD::UMUL_LOHI, ISD::ADDC,
@@ -238,7 +257,7 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::PREFETCH, MVT::Other, Expand);
 
   if (STI.hasFPU()) {
-    setOperationAction(ISD::ConstantFP, MVT::f32, Legal);
+    setOperationAction(ISD::ConstantFP, MVT::f32, Expand);
     setOperationAction(ISD::FADD, MVT::f32, Legal);
     setOperationAction(ISD::FSUB, MVT::f32, Legal);
     setOperationAction(ISD::FMUL, MVT::f32, Legal);
@@ -284,8 +303,9 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
     setOperationAction(ISD::FMAXNUM, MVT::f32, Legal);
 
     // Double-precision hardware FPU (MVT::f64 on GPR64 even pairs)
+    setOperationAction(ISD::ConstantFP, MVT::f64, Expand);
     for (unsigned Opc :
-         {ISD::ConstantFP, ISD::FADD, ISD::FSUB, ISD::FMUL, ISD::FDIV,
+         {ISD::FADD, ISD::FSUB, ISD::FMUL, ISD::FDIV,
           ISD::FNEG, ISD::FABS, ISD::FSQRT, ISD::FMINNUM, ISD::FMAXNUM,
           ISD::LOAD, ISD::STORE, ISD::SELECT, ISD::FP_EXTEND, ISD::FP_ROUND,
           ISD::FP_TO_SINT, ISD::FP_TO_UINT})
@@ -533,6 +553,25 @@ SDValue RH850TargetLowering::LowerConstantPool(SDValue Op,
   return DAG.getNode(RH850ISD::WRAPPER, dl, MVT::i32, TargetSym);
 }
 
+bool RH850TargetLowering::isFPImmLegal(const APFloat &Imm, EVT VT,
+                                       bool ForCodeSize) const {
+  if (VT == MVT::f32) {
+    uint32_t Bits = static_cast<uint32_t>(Imm.bitcastToAPInt().getZExtValue());
+    int32_t SBits = static_cast<int32_t>(Bits);
+    if (isInt<16>(SBits) || (Bits & 0xFFFFu) == 0)
+      return true;
+    return !ForCodeSize;
+  }
+  if (VT == MVT::f64) {
+    uint64_t Bits = Imm.bitcastToAPInt().getZExtValue();
+    uint32_t Lo = static_cast<uint32_t>(Bits & 0xFFFFFFFFu);
+    uint32_t Hi = static_cast<uint32_t>(Bits >> 32);
+    int32_t SHi = static_cast<int32_t>(Hi);
+    return Lo == 0 && (isInt<16>(SHi) || (Hi & 0xFFFFu) == 0);
+  }
+  return false;
+}
+
 SDValue RH850TargetLowering::LowerExternalSymbol(SDValue Op,
                                                  SelectionDAG &DAG) const {
   auto *N = cast<ExternalSymbolSDNode>(Op);
@@ -659,8 +698,25 @@ SDValue RH850TargetLowering::LowerFormalArguments(
 
   for (unsigned i = 0, e = ArgLocs.size(); i != e; ++i) {
     const CCValAssign &VA = ArgLocs[i];
-    const ISD::InputArg &In = Ins[i];
-    if (VA.isRegLoc()) {
+    const ISD::InputArg &In = Ins[VA.getValNo()];
+    if (VA.needsCustom()) {
+      assert(VA.getValVT() == MVT::f64 && i + 1 < e &&
+             "Unexpected custom CCValAssign in RH850 LowerFormalArguments");
+      const CCValAssign &HiVA = ArgLocs[++i];
+      Register LoVReg = MRI.createVirtualRegister(&RH850::GPRRegClass);
+      Register HiVReg = MRI.createVirtualRegister(&RH850::GPRRegClass);
+      MRI.addLiveIn(VA.getLocReg(), LoVReg);
+      MRI.addLiveIn(HiVA.getLocReg(), HiVReg);
+      SDValue Lo = DAG.getCopyFromReg(Chain, dl, LoVReg, MVT::i32);
+      SDValue Hi = DAG.getCopyFromReg(Chain, dl, HiVReg, MVT::i32);
+      SDValue Ops[] = {
+          DAG.getTargetConstant(RH850::GPR64RegClassID, dl, MVT::i32), Lo,
+          DAG.getTargetConstant(RH850::sub_even, dl, MVT::i32), Hi,
+          DAG.getTargetConstant(RH850::sub_odd, dl, MVT::i32)};
+      SDValue Pair(
+          DAG.getMachineNode(TargetOpcode::REG_SEQUENCE, dl, MVT::f64, Ops), 0);
+      InVals.push_back(Pair);
+    } else if (VA.isRegLoc()) {
       EVT RegVT = VA.getLocVT();
       const TargetRegisterClass *RC =
           (RegVT == MVT::f64)
@@ -690,8 +746,44 @@ SDValue RH850TargetLowering::LowerFormalArguments(
   }
 
   if (IsVarArg) {
-    int VarArgFI = MFI.CreateFixedObject(4, CCInfo.getStackSize(), true);
-    MF.getInfo<RH850MachineFunctionInfo>()->setVarArgsFrameIndex(VarArgFI);
+    auto *FuncInfo = MF.getInfo<RH850MachineFunctionInfo>();
+    if (Subtarget.isCCRHABI()) {
+      static const MCPhysReg ArgRegs[] = {RH850::R6, RH850::R7, RH850::R8,
+                                          RH850::R9};
+      SmallVector<MCPhysReg, 4> UnallocatedRegs;
+      for (MCPhysReg Reg : ArgRegs) {
+        if (!CCInfo.isAllocated(Reg))
+          UnallocatedRegs.push_back(Reg);
+      }
+      if (!UnallocatedRegs.empty()) {
+        unsigned SaveSize = UnallocatedRegs.size() * 4;
+        FuncInfo->setVarArgsSaveSize(SaveSize);
+        SmallVector<SDValue, 4> StoreChains;
+        int FirstFI = 0;
+        for (unsigned Idx = 0, Num = UnallocatedRegs.size(); Idx != Num;
+             ++Idx) {
+          int64_t SlotOff = -static_cast<int64_t>(SaveSize) +
+                            static_cast<int64_t>(Idx) * 4;
+          int FI = MFI.CreateFixedObject(4, SlotOff, /*isImmutable=*/false);
+          if (Idx == 0)
+            FirstFI = FI;
+          Register VReg = MRI.createVirtualRegister(&RH850::GPRRegClass);
+          MRI.addLiveIn(UnallocatedRegs[Idx], VReg);
+          SDValue Val = DAG.getCopyFromReg(Chain, dl, VReg, MVT::i32);
+          SDValue FIN = DAG.getFrameIndex(FI, MVT::i32);
+          StoreChains.push_back(DAG.getStore(
+              Chain, dl, Val, FIN, MachinePointerInfo::getFixedStack(MF, FI)));
+        }
+        FuncInfo->setVarArgsFrameIndex(FirstFI);
+        Chain = DAG.getNode(ISD::TokenFactor, dl, MVT::Other, StoreChains);
+      } else {
+        int VarArgFI = MFI.CreateFixedObject(4, CCInfo.getStackSize(), true);
+        FuncInfo->setVarArgsFrameIndex(VarArgFI);
+      }
+    } else {
+      int VarArgFI = MFI.CreateFixedObject(4, CCInfo.getStackSize(), true);
+      FuncInfo->setVarArgsFrameIndex(VarArgFI);
+    }
   }
 
   return Chain;
@@ -714,7 +806,7 @@ SDValue RH850TargetLowering::LowerCall(
   MachineFunction &MF = DAG.getMachineFunction();
   SmallVector<CCValAssign, 16> ArgLocs;
   CCState CCInfo(CallConv, IsVarArg, MF, ArgLocs, *DAG.getContext());
-  if (IsVarArg) {
+  if (IsVarArg && !Subtarget.isCCRHABI()) {
     for (unsigned i = 0, e = Outs.size(); i != e; ++i) {
       const ISD::OutputArg &Out = Outs[i];
       bool Res = (Out.OrigArgIndex >= CLI.NumFixedArgs)
@@ -738,8 +830,18 @@ SDValue RH850TargetLowering::LowerCall(
 
   for (unsigned i = 0, e = ArgLocs.size(); i != e; ++i) {
     const CCValAssign &VA = ArgLocs[i];
-    const ISD::OutputArg &Out = Outs[i];
-    SDValue Arg = OutVals[i];
+    const ISD::OutputArg &Out = Outs[VA.getValNo()];
+    SDValue Arg = OutVals[VA.getValNo()];
+    if (VA.needsCustom()) {
+      assert(VA.getValVT() == MVT::f64 && i + 1 < e &&
+             "Unexpected custom CCValAssign in RH850 LowerCall");
+      const CCValAssign &HiVA = ArgLocs[++i];
+      SDValue Lo = DAG.getTargetExtractSubreg(RH850::sub_even, dl, MVT::i32, Arg);
+      SDValue Hi = DAG.getTargetExtractSubreg(RH850::sub_odd, dl, MVT::i32, Arg);
+      RegsToPass.emplace_back(VA.getLocReg(), Lo);
+      RegsToPass.emplace_back(HiVA.getLocReg(), Hi);
+      continue;
+    }
     switch (VA.getLocInfo()) {
     case CCValAssign::Full:
       break;

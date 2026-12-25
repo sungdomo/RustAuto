@@ -14,6 +14,7 @@ namespace llvm {
 
 class RH850MachineFunctionInfo : public MachineFunctionInfo {
   int VarArgsFrameIndex = 0;
+  unsigned VarArgsSaveSize = 0;
   Register SRetReturnReg;
 
 public:
@@ -29,6 +30,9 @@ public:
 
   int getVarArgsFrameIndex() const { return VarArgsFrameIndex; }
   void setVarArgsFrameIndex(int Index) { VarArgsFrameIndex = Index; }
+
+  unsigned getVarArgsSaveSize() const { return VarArgsSaveSize; }
+  void setVarArgsSaveSize(unsigned Size) { VarArgsSaveSize = Size; }
 
   Register getSRetReturnReg() const { return SRetReturnReg; }
   void setSRetReturnReg(Register Reg) { SRetReturnReg = Reg; }

@@ -396,3 +396,19 @@ void RH850InstrInfo::insertIndirectBranch(MachineBasicBlock &MBB,
   BuildMI(&MBB, DL, get(RH850::MOV48_sym), RH850::R1).addMBB(&NewDestBB);
   BuildMI(&MBB, DL, get(RH850::JMP_r)).addReg(RH850::R1, RegState::Kill);
 }
+
+bool RH850InstrInfo::isSchedulingBoundary(const MachineInstr &MI,
+                                          const MachineBasicBlock *MBB,
+                                          const MachineFunction &MF) const {
+  switch (MI.getOpcode()) {
+  case RH850::SYNCM:
+  case RH850::SYNCP:
+  case RH850::SYNCI:
+  case RH850::SYNCE:
+  case RH850::DI:
+  case RH850::EI:
+    return true;
+  default:
+    return TargetInstrInfo::isSchedulingBoundary(MI, MBB, MF);
+  }
+}

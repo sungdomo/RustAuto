@@ -24,6 +24,8 @@ def FeatureHV   : SubtargetFeature<"hv", "HasHV", "true",
                                    "Enable RH850 G4MH hypervisor extensions">;
 def FeatureFixedDiv : SubtargetFeature<"fixed-div", "HasFixedDiv", "true",
                                          "Use fixed-latency DIV/DIVU for deterministic WCET">;
+def FeatureCCRH : SubtargetFeature<"ccrh", "HasCCRH", "true",
+                                   "Use Renesas CC-RH calling convention and ABI">;
 
 //===----------------------------------------------------------------------===//
 // Register File, Calling Conventions & Instruction Descriptions
@@ -44,8 +46,8 @@ def RH850AsmWriter : AsmWriter {
 // Supported RH850 Processors
 //===----------------------------------------------------------------------===//
 
-def : ProcessorModel<"rh850g3m",  NoSchedModel, [FeatureG3M,  FeatureFPU]>;
-def : ProcessorModel<"rh850g3kh", NoSchedModel, [FeatureG3KH, FeatureFPU]>;
+def : ProcessorModel<"rh850g3m",  RH850G3MModel, [FeatureG3M,  FeatureFPU]>;
+def : ProcessorModel<"rh850g3kh", RH850G3MModel, [FeatureG3KH, FeatureFPU]>;
 def : ProcessorModel<"rh850g4mh", RH850G4MHModel,
                      [FeatureG4MH, FeatureFPU, FeatureHV]>;
 def : ProcessorModel<"rh850g4mh-fxu", RH850G4MHModel,
