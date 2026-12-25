@@ -150,6 +150,15 @@ pub fn assign_tricore_eabi_return(ret: &AbiType) -> ArgLoc {
     }
 }
 
+/// Models RustAuto's **RH850 ELF-EABI** argument register and stack assignment
+/// (`r6`–`r9`, even-aligned 64-bit register pairs `r6:r7`/`r8:r9` skipping `r7`
+/// after a 32-bit argument, and 4-byte stack spills).
+///
+/// Despite the historical `ccrh` function name, this oracle reflects RustAuto's
+/// ELF-EABI lowering rather than full Renesas CC-RH rules (for example, CC-RH
+/// V2.08.00 packs a 64-bit argument after a 32-bit argument into unaligned
+/// `r7:r8`). See `docs/abi/RH850_ABI.md` and `qualification/ABI_INTEROP.md`
+/// for the verified compatible subset and documented divergences.
 pub fn assign_rh850_ccrh_args(params: &[AbiType]) -> Vec<ArgLoc> {
     const GPRS: [&str; 4] = ["r6", "r7", "r8", "r9"];
     let mut next_gpr = 0usize;
@@ -223,6 +232,93 @@ pub fn assign_rh850_ccrh_args(params: &[AbiType]) -> Vec<ArgLoc> {
     out
 }
 
+pub fn assign_rh850_ccrh_native_args(params: &[AbiType]) -> Vec<ArgLoc> {
+    const GPRS: [&str; 4] = ["r6", "r7", "r8", "r9"];
+    let mut next_gpr = 0usize;
+    let mut stack_off = 0u32;
+    let mut spilled = false;
+    let mut out = Vec::with_capacity(params.len());
+
+    for ty in params {
+        match *ty {
+            AbiType::I8
+            | AbiType::I16
+            | AbiType::I32
+            | AbiType::U32
+            | AbiType::F32
+            | AbiType::Ptr => {
+                if !spilled && next_gpr < GPRS.len() {
+                    out.push(ArgLoc::Reg(GPRS[next_gpr]));
+                    next_gpr += 1;
+                } else {
+                    spilled = true;
+                    out.push(ArgLoc::Stack {
+                        offset: stack_off,
+                        size: 4,
+                    });
+                    stack_off += 4;
+                }
+            }
+            AbiType::I64 | AbiType::U64 | AbiType::F64 => {
+                // Renesas CC-RH packs 64-bit args into consecutive GPRs (including r7:r8).
+                if !spilled && next_gpr + 1 < GPRS.len() {
+                    out.push(ArgLoc::RegPair(GPRS[next_gpr], GPRS[next_gpr + 1]));
+                    next_gpr += 2;
+                } else {
+                    spilled = true;
+                    out.push(ArgLoc::Stack {
+                        offset: stack_off,
+                        size: 8,
+                    });
+                    stack_off += 8;
+                }
+            }
+            AbiType::Struct { size, .. } => {
+                let words = size.div_ceil(4).max(1);
+                if !spilled && words == 1 && next_gpr < GPRS.len() {
+                    out.push(ArgLoc::Reg(GPRS[next_gpr]));
+                    next_gpr += 1;
+                } else if !spilled && words == 2 && next_gpr + 1 < GPRS.len() {
+                    out.push(ArgLoc::RegPair(GPRS[next_gpr], GPRS[next_gpr + 1]));
+                    next_gpr += 2;
+                } else {
+                    spilled = true;
+                    let aligned_bytes = words * 4;
+                    out.push(ArgLoc::Stack {
+                        offset: stack_off,
+                        size: aligned_bytes,
+                    });
+                    stack_off += aligned_bytes;
+                }
+            }
+        }
+    }
+
+    out
+}
+
+pub fn assign_rh850_ccrh_native_return(ret: &AbiType) -> ArgLoc {
+    match *ret {
+        AbiType::I8
+        | AbiType::I16
+        | AbiType::I32
+        | AbiType::U32
+        | AbiType::F32
+        | AbiType::Ptr => ArgLoc::Reg("r10"),
+        AbiType::I64 | AbiType::U64 | AbiType::F64 => ArgLoc::RegPair("r10", "r11"),
+        // Renesas CC-RH returns all structs (including <= 8B) via hidden sret ptr in r6.
+        AbiType::Struct { .. } => ArgLoc::IndirectReg("r6"),
+    }
+}
+
+/// Models RustAuto's **RH850 ELF-EABI** return-value register assignment
+/// (`r10` for 32-bit scalars/pointers and `<= 4B` structs, `r10:r11` for 64-bit
+/// scalars and `<= 8B` structs, and indirect `sret` for larger structs).
+///
+/// Despite the historical `ccrh` function name, this oracle reflects RustAuto's
+/// ELF-EABI lowering rather than full Renesas CC-RH rules (CC-RH V2.08.00
+/// returns `<= 8B` structs via a hidden `sret` pointer in `r6`). See
+/// `docs/abi/RH850_ABI.md` and `qualification/ABI_INTEROP.md`.
 pub fn assign_rh850_ccrh_return(ret: &AbiType) -> ArgLoc {
     match *ret {
         AbiType::I8
@@ -367,6 +463,26 @@ mod tests {
         assert_eq!(
             assign_rh850_ccrh_return(&AbiType::U64),
             ArgLoc::RegPair("r10", "r11")
+        );
+    }
+
+    #[test]
+    fn rh850_ccrh_native_unaligned_pair_and_small_struct_sret() {
+        let params = [AbiType::I32, AbiType::I64, AbiType::U32, AbiType::I32];
+        let locs = assign_rh850_ccrh_native_args(&params);
+        assert_eq!(
+            locs,
+            vec![
+                ArgLoc::Reg("r6"),
+                // CC-RH packs 64-bit arg into unaligned r7:r8 after 32-bit arg
+                ArgLoc::RegPair("r7", "r8"),
+                ArgLoc::Reg("r9"),
+                ArgLoc::Stack { offset: 0, size: 4 },
+            ]
+        );
+        assert_eq!(
+            assign_rh850_ccrh_native_return(&AbiType::Struct { size: 8, align: 4 }),
+            ArgLoc::IndirectReg("r6")
         );
     }
 

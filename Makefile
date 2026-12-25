@@ -8,6 +8,7 @@ LLVM_MC ?= build/llvm-rustc/bin/llvm-mc
 LLVM_OBJDUMP ?= build/llvm-rustc/bin/llvm-objdump
 LLVM_DWARFDUMP ?= $(shell command -v llvm-dwarfdump-22 2>/dev/null || command -v llvm-dwarfdump 2>/dev/null || echo /usr/bin/llvm-dwarfdump)
 LLC ?= $(if $(wildcard build/llvm/bin/llc),build/llvm/bin/llc,build/llvm-rustc/bin/llc)
+RUSTAUTO_VERSION ?= 0.4.0
 
 SYSROOT_TARGETS := \
 	tricore-tc162-unknown-none-eabi \
@@ -73,11 +74,14 @@ TBLGEN_MODES := \
 
 .DELETE_ON_ERROR:
 
-.PHONY: all force-rebuild check-env check-patches check-examples update-patches verify-tblgen test-c-runtime-host test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil test-illd-interop test-illd-interop-hil test-mcdc test-mcdc-hil test-stack-analyzer test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example test-package-standalone package-release package-toolchain test qemu-smoke clean
+.PHONY: all force-rebuild check-env check-patches check-docs check-examples update-patches verify-tblgen test-c-runtime-host test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil test-illd-interop test-illd-interop-hil test-mcdc test-mcdc-hil test-stack-analyzer test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example test-package-standalone package-release package-toolchain test qemu-smoke clean
 
 force-rebuild:
 
-all: check-env check-patches check-examples verify-tblgen test
+all: check-env check-patches check-docs check-examples verify-tblgen test
+
+check-docs:
+	python3 scripts/check-docs.py
 
 check-examples:
 	@set -e; \
@@ -575,10 +579,10 @@ test-validation: test-link
 	@echo "Validation suite (native atomics, core semantics matrix, CoreMark kernel, SHA-256 repro) passed."
 
 package-release: build-sysroot
-	bash scripts/package-release.sh build/release/rustauto-0.4.0-linux-x86_64.tar.gz build/release/rustauto-0.4.0-linux-x86_64.verify.tar.gz
-	cmp -s build/release/rustauto-0.4.0-linux-x86_64.tar.gz build/release/rustauto-0.4.0-linux-x86_64.verify.tar.gz
-	(cd build/release && sha256sum rustauto-0.4.0-linux-x86_64.tar.gz > rustauto-0.4.0-linux-x86_64.tar.gz.sha256)
-	rm -f build/release/rustauto-0.4.0-linux-x86_64.verify.tar.gz
+	RUSTAUTO_VERSION="$(RUSTAUTO_VERSION)" bash scripts/package-release.sh build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.tar.gz build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.verify.tar.gz
+	cmp -s build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.tar.gz build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.verify.tar.gz
+	(cd build/release && sha256sum rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.tar.gz > rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.tar.gz.sha256)
+	rm -f build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.verify.tar.gz
 	@echo "Reproducible release archive verified via cmp -s and SHA-256."
 
 $(ATOMIC64_RLIBS): build/sysroot/%/librustauto_atomic64.rlib: build/sysroot/%/libcore.rlib build/sysroot/%/libcompiler_builtins.rlib $(RUSTC_STAGE1) $(ATOMIC64_SRCS) $(FORCE_PREREQ)
@@ -1013,14 +1017,14 @@ test-cargo-example: install-toolchain
 	@echo "Turnkey standalone Cargo #![no_std] builds passed for all 4 TriCore and RH850 targets."
 
 package-toolchain: build-sysroot build-atomic64 build-rh850-hal build-tricore-hal build-c-runtime
-	bash scripts/package-release.sh --with-toolchain build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz
-	(cd build/release && sha256sum rustauto-0.4.0-linux-x86_64-full.tar.gz > rustauto-0.4.0-linux-x86_64-full.tar.gz.sha256)
+	RUSTAUTO_VERSION="$(RUSTAUTO_VERSION)" bash scripts/package-release.sh --with-toolchain build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz
+	(cd build/release && sha256sum rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz > rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz.sha256)
 	@echo "Self-contained toolchain tarball built."
 
 test-package-standalone: package-toolchain
 	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
-	tar -xzf build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz -C "$$tmp"; \
-	pkg_dir="$$tmp/rustauto-0.4.0-linux-x86_64"; \
+	tar -xzf build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz -C "$$tmp"; \
+	pkg_dir="$$tmp/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64"; \
 	tc_rustc="$$pkg_dir/toolchain/bin/rustc"; \
 	mkdir -p "$$tmp/work"; \
 	cp -a "$$pkg_dir/examples/cargo-nostd-demo" "$$tmp/work/cargo-nostd-demo"; \

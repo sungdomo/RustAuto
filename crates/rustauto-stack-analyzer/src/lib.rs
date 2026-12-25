@@ -193,24 +193,155 @@ fn sext(val: u32, bits: u32) -> i64 {
     ((val << shift) as i32 >> shift) as i64
 }
 
-fn parse_indirect_bounds(spec: &str) -> BTreeMap<String, BTreeSet<String>> {
+/// Parse indirect-call bounds lines of the form `<caller>: <callee1>, <callee2>`.
+/// Blank lines and `#` comments are ignored. Malformed lines return an error
+/// containing the 1-based line number and reason.
+pub fn parse_indirect_bounds(spec: &str) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for line in spec.lines() {
+    for (idx, line) in spec.lines().enumerate() {
+        let line_no = idx + 1;
         let trimmed = line.split('#').next().unwrap_or("").trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Some((caller, callees)) = trimmed.split_once(':') {
-            let entry = out.entry(caller.trim().to_string()).or_default();
-            for c in callees.split(',') {
-                let cn = c.trim();
-                if !cn.is_empty() {
-                    entry.insert(cn.to_string());
-                }
+        let Some((caller_raw, callees_raw)) = trimmed.split_once(':') else {
+            return Err(format!(
+                "line {line_no}: expected '<caller>: <callee1>, <callee2>' (missing ':')"
+            ));
+        };
+        let caller = caller_raw.trim();
+        if caller.is_empty() {
+            return Err(format!("line {line_no}: empty caller before ':'"));
+        }
+        let mut parsed_callees = Vec::new();
+        for c in callees_raw.split(',') {
+            let cn = c.trim();
+            if !cn.is_empty() {
+                parsed_callees.push(cn.to_string());
+            }
+        }
+        if parsed_callees.is_empty() {
+            return Err(format!(
+                "line {line_no}: caller '{caller}' lists no callees"
+            ));
+        }
+        let entry = out.entry(caller.to_string()).or_default();
+        entry.extend(parsed_callees);
+    }
+    Ok(out)
+}
+
+fn levenshtein_distance(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    if a_chars.is_empty() {
+        return b_chars.len();
+    }
+    if b_chars.is_empty() {
+        return a_chars.len();
+    }
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0usize; b_chars.len() + 1];
+    for (i, &ac) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in b_chars.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1)
+                .min(curr[j] + 1)
+                .min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
+fn suggest_close_symbols(
+    target: &str,
+    funcs: &BTreeMap<String, FuncInfo>,
+    limit: usize,
+) -> Vec<String> {
+    if target.is_empty() || funcs.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let target_lower = target.to_ascii_lowercase();
+    let target_len = target_lower.chars().count();
+    let max_dist = if target_len <= 2 {
+        1
+    } else {
+        (target_len / 2).clamp(2, 4)
+    };
+
+    let mut scored: Vec<(usize, usize, &str)> = Vec::new();
+    for name in funcs.keys() {
+        let cand_lower = name.to_ascii_lowercase();
+        let dist = levenshtein_distance(&target_lower, &cand_lower);
+        let is_substr = target_len >= 3
+            && (cand_lower.contains(&target_lower) || target_lower.contains(&cand_lower));
+        if dist <= max_dist || is_substr {
+            let exact_dist = levenshtein_distance(target, name);
+            scored.push((dist, exact_dist, name.as_str()));
+        }
+    }
+    scored.sort_unstable();
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, name)| name.to_string())
+        .collect()
+}
+
+fn validate_config_symbols(
+    cfg: &AnalyzerConfig,
+    funcs: &BTreeMap<String, FuncInfo>,
+) -> Result<(), String> {
+    let mut missing: Vec<(String, String)> = Vec::new();
+
+    for entry in &cfg.entries {
+        if !funcs.contains_key(entry) {
+            missing.push((entry.clone(), "entries".to_string()));
+        }
+    }
+    for isr in &cfg.isrs {
+        if !funcs.contains_key(&isr.symbol) {
+            missing.push((isr.symbol.clone(), format!("isrs (priority {})", isr.priority)));
+        }
+    }
+    for (caller, callees) in &cfg.indirect_calls {
+        if !funcs.contains_key(caller) {
+            missing.push((caller.clone(), "indirect_calls caller".to_string()));
+        }
+        for callee in callees {
+            if !funcs.contains_key(callee) {
+                missing.push((
+                    callee.clone(),
+                    format!("indirect_calls callee for '{caller}'"),
+                ));
             }
         }
     }
-    out
+    for sym in cfg.stack_overrides.keys() {
+        if !funcs.contains_key(sym) {
+            missing.push((sym.clone(), "stack_overrides".to_string()));
+        }
+    }
+
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    let mut msg = String::from("unknown symbol(s) in configuration:");
+    for (sym, source) in missing {
+        let suggestions = suggest_close_symbols(&sym, funcs, 3);
+        if suggestions.is_empty() {
+            msg.push_str(&format!("\n  - '{sym}' (in {source})"));
+        } else {
+            msg.push_str(&format!(
+                "\n  - '{sym}' (in {source}); did you mean: {}?",
+                suggestions.join(", ")
+            ));
+        }
+    }
+    Err(msg)
 }
 
 /// Decode direct calls, cross-function tail jumps, indirect calls, and `svlcx`
@@ -1188,6 +1319,8 @@ pub fn analyze_elf_with_config(
         }
     }
 
+    validate_config_symbols(cfg, &funcs)?;
+
     // Parse `.stack_sizes` sections (handling optional `.rela.stack_sizes` in ET_REL).
     let mut relas_by_sec: HashMap<usize, BTreeMap<u32, u32>> = HashMap::new();
     for sh in &sections {
@@ -1456,7 +1589,7 @@ pub fn analyze_elf(
         ..AnalyzerConfig::default()
     };
     if let Some(spec) = indirect_spec {
-        cfg.indirect_calls = parse_indirect_bounds(spec);
+        cfg.indirect_calls = parse_indirect_bounds(spec)?;
     }
     analyze_elf_with_config(bytes, &cfg)
 }
@@ -1984,14 +2117,20 @@ mod tests {
         let sh_str_name = 15u32;
         let sh_shstr_name = 23u32;
 
-        // 4 functions, each a single 2-byte `ret` (0x00, 0x90).
-        let text: Vec<u8> = [0x00u8, 0x90].repeat(5);
+        // 7 functions, each a single 2-byte `ret` (0x00, 0x90).
+        let names = [
+            "rust_main",
+            "isr_lo_a",
+            "isr_lo_b",
+            "isr_hi",
+            "ext_asm",
+            "dispatch",
+            "cb_a",
+        ];
+        let text: Vec<u8> = [0x00u8, 0x90].repeat(names.len());
         let mut strtab = vec![0u8];
         let mut symtab = vec![0u8; 16]; // STN_UNDEF
-        for (idx, name) in ["rust_main", "isr_lo_a", "isr_lo_b", "isr_hi", "ext_asm"]
-            .iter()
-            .enumerate()
-        {
+        for (idx, name) in names.iter().enumerate() {
             let name_off = strtab.len() as u32;
             strtab.extend_from_slice(name.as_bytes());
             strtab.push(0);
@@ -2488,6 +2627,43 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_missing_symbols_all_sources_and_suggestions() {
+        let elf = build_synthetic_tricore_elf();
+        let mut cfg = AnalyzerConfig::default();
+        cfg.entries.push("rust_mian".to_string());
+        cfg.isrs.push(IsrSpec {
+            symbol: "isr_lo".to_string(),
+            priority: 4,
+        });
+        cfg.indirect_calls
+            .entry("disptch".to_string())
+            .or_default()
+            .insert("cb_b".to_string());
+        cfg.stack_overrides.insert("ext_asmm".to_string(), 128);
+        cfg.stack_overrides
+            .insert("zzz_completely_unknown".to_string(), 64);
+
+        let err = analyze_elf_with_config(&elf, &cfg).unwrap_err();
+        assert!(err.contains("'rust_mian' (in entries)"), "err={err}");
+        assert!(err.contains("rust_main"), "err={err}");
+        assert!(err.contains("'isr_lo' (in isrs (priority 4))"), "err={err}");
+        assert!(err.contains("isr_lo_a"), "err={err}");
+        assert!(err.contains("'disptch' (in indirect_calls caller)"), "err={err}");
+        assert!(err.contains("dispatch"), "err={err}");
+        assert!(
+            err.contains("'cb_b' (in indirect_calls callee for 'disptch')"),
+            "err={err}"
+        );
+        assert!(err.contains("cb_a"), "err={err}");
+        assert!(err.contains("'ext_asmm' (in stack_overrides)"), "err={err}");
+        assert!(err.contains("ext_asm"), "err={err}");
+        assert!(
+            err.contains("'zzz_completely_unknown' (in stack_overrides)"),
+            "err={err}"
+        );
+    }
+
+    #[test]
     fn test_stack_sizes_section_header_offset_overflow_returns_err() {
         let elf = build_tricore_elf_with_stack_sizes(None, Some((0xFFFF_FFF0, 0x20)));
         let cfg = AnalyzerConfig {
@@ -2496,5 +2672,42 @@ mod tests {
         };
         let err = analyze_elf_with_config(&elf, &cfg).unwrap_err();
         assert_eq!(err, "truncated .stack_sizes");
+    }
+
+    #[test]
+    fn test_parse_indirect_bounds_valid_and_malformed() {
+        let ok = parse_indirect_bounds(
+            "\n# header comment\n  dispatch : cb_a, cb_b # trailing comment\n\nfoo: bar\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ok.get("dispatch"),
+            Some(&BTreeSet::from(["cb_a".to_string(), "cb_b".to_string()]))
+        );
+        assert_eq!(ok.get("foo"), Some(&BTreeSet::from(["bar".to_string()])));
+
+        let err_missing_colon = parse_indirect_bounds("# ok\n\ndispatch cb_a\n").unwrap_err();
+        assert!(err_missing_colon.contains("line 3"), "err={err_missing_colon}");
+        assert!(
+            err_missing_colon.contains("missing ':'"),
+            "err={err_missing_colon}"
+        );
+
+        let err_empty_caller = parse_indirect_bounds("a: b\n   : cb_a\n").unwrap_err();
+        assert!(err_empty_caller.contains("line 2"), "err={err_empty_caller}");
+        assert!(
+            err_empty_caller.contains("empty caller"),
+            "err={err_empty_caller}"
+        );
+
+        let err_empty_callees = parse_indirect_bounds("dispatch: , , # comment\n").unwrap_err();
+        assert!(
+            err_empty_callees.contains("line 1"),
+            "err={err_empty_callees}"
+        );
+        assert!(
+            err_empty_callees.contains("no callees"),
+            "err={err_empty_callees}"
+        );
     }
 }

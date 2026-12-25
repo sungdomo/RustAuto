@@ -28,13 +28,13 @@ Live **AURIX TC4D9XP** silicon verdict (`iC7mini-198684` + `winIDEA`): **10/10 P
 | 8 | stack-only varargs (va_start/va_arg) | `150` | `150` | **PASS** |
 | 9 | 3-way chain (rustc -> GCC -> rustc -> Clang -> GCC) | `198` | `198` | **PASS** |
 
-## 2. RH850 G4MH — Renesas CC-RH V2.08.00 vs RustAuto ELF-EABI
+## 2. RH850 G4MH — Renesas CC-RH V2.08.00 vs RustAuto (`-mabi=ccrh` & ELF-EABI)
 
-- **`lld` direct link (`rh850_rustauto_ccrh.o` + `rh850_ccrh_probe.obj`)**: Rejected (`lld: error: /home/smoon/GitHub/RustAuto/build/vendor-abi/rh850_ccrh_probe.obj:(function _rh_eval_mixed: .text+0x34): unknown relocation (Unknown (100)) against symbol .text`)
+- **`lld` direct link (`rh850_rustauto_ccrh.o` + `rh850_ccrh_probe.obj`)**: **PASS** (`R_V850_PC9 = 100` / `0x64` and verified `EM_V800` CC-RH relocations decoded and applied in `lld/ELF/Arch/RH850.cpp`; unverified relocation types remain rejected in `RH850::getRelExpr`).
 
 ### Compatible Subset (Verified Identical Register/Stack Lowering)
 
-| ABI Case | CC-RH V2.08.00 & RustAuto ELF-EABI | Status |
+| ABI Case | CC-RH V2.08.00 & RustAuto | Status |
 | :--- | :--- | :---: |
 | r6..r9 scalar args -> r10 ret | Identical | **PASS** |
 | 6-arg stack spill ([r3+0], [r3+4]) | Identical | **PASS** |
@@ -43,13 +43,13 @@ Live **AURIX TC4D9XP** silicon verdict (`iC7mini-198684` + `winIDEA`): **10/10 P
 | <=8B Pair struct arg (r6, r7 -> r10) | Identical | **PASS** |
 | <=8B MixedPI arg (0[r6] + r7 -> r10) | Identical | **PASS** |
 
-### Documented CC-RH vs ELF-EABI Divergences (Programmatically Asserted)
+### Opt-In CC-RH ABI Mode Parity (`-mabi=ccrh` / `rh850-*-unknown-none-ccrh`)
 
-| Divergence | CC-RH V2.08.00 | RustAuto ELF-EABI | Asserted |
-| :--- | :--- | :--- | :---: |
-| Leading symbol prefix | `_sym` | `sym` | **PASS** |
-| 64-bit arg after 32-bit arg | Unaligned `r7:r8` | Even-aligned `r8:r9` (`r7` skipped) | **PASS** |
-| `<= 8B` struct return | Hidden `sret` ptr in `r6` | Direct in `r10:r11` | **PASS** |
-| Variadic functions | Callee pushes `r7..r9` save area | Stack-only varargs | **PASS** |
+| ABI Rule | CC-RH V2.08.00 | RustAuto (`-mabi=ccrh`) | RustAuto ELF-EABI (default) | Status |
+| :--- | :--- | :--- | :--- | :---: |
+| Leading symbol prefix | `_sym` | `_sym` | `sym` | **PASS** |
+| 64-bit arg after 32-bit arg | Unaligned `r7:r8` | Unaligned `r7:r8` | Even-aligned `r8:r9` (`r7` skipped) | **PASS** |
+| `<= 8B` struct return | Hidden `sret` ptr in `r6` | Hidden `sret` ptr in `r6` | Direct in `r10:r11` | **PASS** |
+| Variadic functions | Callee pushes `r7..r9` save area | Callee pushes `r7..r9` save area | Stack-only varargs | **PASS** |
 
-See `qualification/SAFETY_MANUAL.md` for mandatory C/Rust interop rules when linking against CC-RH objects.
+See `qualification/SAFETY_MANUAL.md` for selecting `-mabi=ccrh` / `rh850-*-unknown-none-ccrh` when linking directly with Renesas CC-RH objects.

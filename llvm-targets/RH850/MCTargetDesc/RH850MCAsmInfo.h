@@ -11,13 +11,14 @@
 
 namespace llvm {
 
+class MCTargetOptions;
 class Triple;
 
 class RH850MCAsmInfo : public MCAsmInfoELF {
   void anchor() override;
 
 public:
-  explicit RH850MCAsmInfo(const Triple &TT);
+  explicit RH850MCAsmInfo(const Triple &TT, const MCTargetOptions &Options);
 };
 
 } // end namespace llvm

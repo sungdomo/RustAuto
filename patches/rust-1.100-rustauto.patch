@@ -612,16 +612,17 @@ index 6be16e8d8..687d237b5 100644
              arch @ (Arch::SpirV | Arch::Other(_)) => {
 diff --git a/compiler/rustc_target/src/callconv/rh850.rs b/compiler/rustc_target/src/callconv/rh850.rs
 new file mode 100644
-index 000000000..e08e6daa7
+index 000000000..aacf0717b
 --- /dev/null
 +++ b/compiler/rustc_target/src/callconv/rh850.rs
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,45 @@
 +use rustc_abi::TyAbiInterface;
 +
 +use crate::callconv::{ArgAbi, FnAbi};
++use crate::spec::{HasTargetSpec, LlvmAbi};
 +
-+fn classify_ret<Ty>(ret: &mut ArgAbi<'_, Ty>) {
-+    if ret.layout.is_aggregate() && ret.layout.size.bits() > 64 {
++fn classify_ret<Ty>(ret: &mut ArgAbi<'_, Ty>, is_ccrh: bool) {
++    if ret.layout.is_aggregate() && (is_ccrh || ret.layout.size.bits() > 64) {
 +        ret.make_indirect();
 +    } else {
 +        ret.extend_integer_width_to(32);
@@ -646,9 +647,11 @@ index 000000000..e08e6daa7
 +pub(crate) fn compute_abi_info<'a, Ty, C>(cx: &C, fn_abi: &mut FnAbi<'a, Ty>)
 +where
 +    Ty: TyAbiInterface<'a, C> + Copy,
++    C: HasTargetSpec,
 +{
++    let is_ccrh = cx.target_spec().llvm_abiname == LlvmAbi::Ccrh;
 +    if !fn_abi.ret.is_ignore() {
-+        classify_ret(&mut fn_abi.ret);
++        classify_ret(&mut fn_abi.ret, is_ccrh);
 +    }
 +
 +    for arg in fn_abi.args.iter_mut() {
@@ -726,10 +729,10 @@ index 000000000..3e9f65b1a
 +    }
 +}
 diff --git a/compiler/rustc_target/src/spec/mod.rs b/compiler/rustc_target/src/spec/mod.rs
-index 2d7cd049e..4aa7ab030 100644
+index 2d7cd049e..7a6fa48e0 100644
 --- a/compiler/rustc_target/src/spec/mod.rs
 +++ b/compiler/rustc_target/src/spec/mod.rs
-@@ -1538,6 +1538,14 @@ fn $module() {
+@@ -1538,6 +1538,16 @@ fn $module() {
      ("thumbv7a-vex-v5", thumbv7a_vex_v5),
  
      ("msp430-none-elf", msp430_none_elf),
@@ -738,13 +741,15 @@ index 2d7cd049e..4aa7ab030 100644
 +    ("tricore-tc18-unknown-none-eabi", tricore_tc18_unknown_none_eabi),
 +    ("tricore-tc18-unknown-rustauto-eabi", tricore_tc18_unknown_rustauto_eabi),
 +    ("rh850-g3m-unknown-none-eabi", rh850_g3m_unknown_none_eabi),
++    ("rh850-g3m-unknown-none-ccrh", rh850_g3m_unknown_none_ccrh),
 +    ("rh850-g3m-unknown-rustauto-eabi", rh850_g3m_unknown_rustauto_eabi),
 +    ("rh850-g4mh-unknown-none-eabi", rh850_g4mh_unknown_none_eabi),
++    ("rh850-g4mh-unknown-none-ccrh", rh850_g4mh_unknown_none_ccrh),
 +    ("rh850-g4mh-unknown-rustauto-eabi", rh850_g4mh_unknown_rustauto_eabi),
  
      ("aarch64_be-unknown-hermit", aarch64_be_unknown_hermit),
      ("aarch64-unknown-hermit", aarch64_unknown_hermit),
-@@ -1774,12 +1782,14 @@ pub enum Arch {
+@@ -1774,12 +1784,14 @@ pub enum Arch {
          Nvptx64 = "nvptx64",
          PowerPC = "powerpc",
          PowerPC64 = "powerpc64",
@@ -759,7 +764,7 @@ index 2d7cd049e..4aa7ab030 100644
          Wasm32 = "wasm32",
          Wasm64 = "wasm64",
          X86 = "x86",
-@@ -1811,12 +1821,14 @@ pub fn desc_symbol(&self) -> Symbol {
+@@ -1811,12 +1823,14 @@ pub fn desc_symbol(&self) -> Symbol {
              Self::Nvptx64 => sym::nvptx64,
              Self::PowerPC => sym::powerpc,
              Self::PowerPC64 => sym::powerpc64,
@@ -774,7 +779,7 @@ index 2d7cd049e..4aa7ab030 100644
              Self::Wasm32 => sym::wasm32,
              Self::Wasm64 => sym::wasm64,
              Self::X86 => sym::x86,
-@@ -1834,7 +1846,7 @@ pub fn supports_scalable_vectors(&self) -> bool {
+@@ -1834,7 +1848,7 @@ pub fn supports_scalable_vectors(&self) -> bool {
              AArch64 | RiscV32 | RiscV64 => true,
              AmdGpu | Arm | Arm64EC | Avr | Bpf | CSky | Hexagon | LoongArch32 | LoongArch64
              | M68k | Mips | Mips32r6 | Mips64 | Mips64r6 | Msp430 | Nvptx64 | PowerPC
@@ -783,7 +788,7 @@ index 2d7cd049e..4aa7ab030 100644
              | Xtensa | Other(_) => false,
          }
      }
-@@ -1877,6 +1889,7 @@ pub enum Os {
+@@ -1877,6 +1891,7 @@ pub enum Os {
          Qurt = "qurt",
          Redox = "redox",
          Rtems = "rtems",
@@ -791,7 +796,16 @@ index 2d7cd049e..4aa7ab030 100644
          Solaris = "solaris",
          SolidAsp3 = "solid_asp3",
          TeeOs = "teeos",
-@@ -2116,7 +2129,7 @@ pub fn supports_c_variadic_definitions(&self) -> CVariadicStatus {
+@@ -1994,6 +2009,8 @@ pub enum LlvmAbi {
+         ElfV2 = "elfv2",
+         // AArch64
+         Pauthtest = "pauthtest",
++        // Renesas RH850
++        Ccrh = "ccrh",
+ 
+         Unspecified = "",
+     }
+@@ -2116,7 +2133,7 @@ pub fn supports_c_variadic_definitions(&self) -> CVariadicStatus {
              // - Check that calling c-variadic functions defined in Rust can be called from C.
              // For most targets `tests/run-make/c-link-to-rust-va-list-fn` can be used here.
              // For no_std targets a manual setup may be needed.
@@ -800,7 +814,7 @@ index 2d7cd049e..4aa7ab030 100644
                  CVariadicStatus::Unstable { feature: sym::c_variadic_experimental_arch }
              }
  
-@@ -3083,7 +3096,9 @@ pub fn object_architecture(
+@@ -3083,7 +3100,9 @@ pub fn object_architecture(
              Arch::Arm64EC => (Architecture::Aarch64, Some(object::SubArchitecture::Arm64EC)),
              Arch::AmdGpu
              | Arch::Nvptx64
@@ -810,6 +824,46 @@ index 2d7cd049e..4aa7ab030 100644
              | Arch::Wasm32
              | Arch::Wasm64
              | Arch::Other(_) => return None,
+diff --git a/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_none_ccrh.rs b/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_none_ccrh.rs
+new file mode 100644
+index 000000000..330f2e539
+--- /dev/null
++++ b/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_none_ccrh.rs
+@@ -0,0 +1,34 @@
++use crate::spec::{
++    Arch, Cc, LinkerFlavor, Lld, LlvmAbi, PanicStrategy, RelocModel, Target, TargetMetadata,
++    TargetOptions,
++};
++
++pub(crate) fn target() -> Target {
++    Target {
++        data_layout: "e-m:o-p:32:32-i64:32-n32-S32".into(),
++        llvm_target: "rh850-unknown-none-ccrh".into(),
++        metadata: TargetMetadata {
++            description: Some("Renesas RH850 G3M / G3KH (CC-RH ABI)".into()),
++            tier: Some(3),
++            host_tools: Some(false),
++            std: Some(false),
++        },
++        pointer_width: 32,
++        arch: Arch::Rh850,
++
++        options: TargetOptions {
++            c_int_width: 32,
++            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
++            linker: Some("rust-lld".into()),
++            cpu: "rh850g3m".into(),
++            features: "+g3m,+fpu".into(),
++            llvm_abiname: LlvmAbi::Ccrh,
++            max_atomic_width: Some(32),
++            panic_strategy: PanicStrategy::Abort,
++            relocation_model: RelocModel::Static,
++            emit_debug_gdb_scripts: false,
++            eh_frame_header: false,
++            ..Default::default()
++        },
++    }
++}
 diff --git a/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_none_eabi.rs b/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_none_eabi.rs
 new file mode 100644
 index 000000000..f7d2b8e7e
@@ -895,6 +949,46 @@ index 000000000..95c8b37fb
 +            relocation_model: RelocModel::Static,
 +            emit_debug_gdb_scripts: false,
 +            eh_frame_header: true,
++            ..Default::default()
++        },
++    }
++}
+diff --git a/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_none_ccrh.rs b/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_none_ccrh.rs
+new file mode 100644
+index 000000000..fa0d3e44f
+--- /dev/null
++++ b/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_none_ccrh.rs
+@@ -0,0 +1,34 @@
++use crate::spec::{
++    Arch, Cc, LinkerFlavor, Lld, LlvmAbi, PanicStrategy, RelocModel, Target, TargetMetadata,
++    TargetOptions,
++};
++
++pub(crate) fn target() -> Target {
++    Target {
++        data_layout: "e-m:o-p:32:32-i64:32-n32-S32".into(),
++        llvm_target: "rh850-unknown-none-ccrh".into(),
++        metadata: TargetMetadata {
++            description: Some("Renesas RH850 G4MH (CC-RH ABI)".into()),
++            tier: Some(3),
++            host_tools: Some(false),
++            std: Some(false),
++        },
++        pointer_width: 32,
++        arch: Arch::Rh850,
++
++        options: TargetOptions {
++            c_int_width: 32,
++            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
++            linker: Some("rust-lld".into()),
++            cpu: "rh850g4mh".into(),
++            features: "+g4mh,+fpu,+hv".into(),
++            llvm_abiname: LlvmAbi::Ccrh,
++            max_atomic_width: Some(32),
++            panic_strategy: PanicStrategy::Abort,
++            relocation_model: RelocModel::Static,
++            emit_debug_gdb_scripts: false,
++            eh_frame_header: false,
 +            ..Default::default()
 +        },
 +    }

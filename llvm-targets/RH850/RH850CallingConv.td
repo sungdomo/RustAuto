@@ -16,7 +16,10 @@ def CC_RH850_CCRH : CallingConv<[
   CCAssignToStack<4, 4>
 ]>;
 
-// Stack-only variadic arguments after fixed parameters.
+// Stack-only variadic arguments after fixed parameters (ELF-EABI default).
+// Under opt-in CC-RH ABI mode (-mabi=ccrh), variadic arguments are passed
+// through CC_RH850_CCRH (using remaining r6..r9 before spilling to stack)
+// and saved into a callee register save area.
 def CC_RH850_VarArg : CallingConv<[
   CCCustom<"CC_RH850_ByVal">,
   CCIfType<[i8, i16], CCPromoteToType<i32>>,

@@ -83,9 +83,11 @@ def AddrRegs : RegisterClass<"TriCore", [i32], 32, (add
   A0, A1, A8, A9, A10, A11
 )>;
 
-def ExtRegs : RegisterClass<"TriCore", [f64, untyped], 64, (add
+def ExtRegs : RegisterClass<"TriCore", [untyped, i64, f64], 64, (add
   E0, E2, E4, E6, E8, E10, E12, E14
-)>;
+)> {
+  let Size = 64;
+}
 
 def PairAddrRegs : RegisterClass<"TriCore", [i64], 64, (add
   P0, P2, P4, P6, P8, P10, P12, P14

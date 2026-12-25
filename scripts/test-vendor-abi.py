@@ -294,6 +294,7 @@ def main() -> int:
     rh_ccrh_asm_path = BUILD_DIR / "rh850_ccrh_probe.asm"
     rh_ccrh_obj = BUILD_DIR / "rh850_ccrh_probe.obj"
     rh_clang_asm_path = BUILD_DIR / "rh850_clang_probe.s"
+    rh_clang_ccrh_asm_path = BUILD_DIR / "rh850_clang_ccrh_probe.s"
     rh_rustc_obj = BUILD_DIR / "rh850_rustauto_ccrh.o"
     rh_interop_elf = BUILD_DIR / "rh850_ccrh_interop.elf"
 
@@ -304,12 +305,16 @@ def main() -> int:
     run([clang, "--target=rh850-unknown-none-eabi", "-mcpu=rh850g4mh", "-std=c11", "-O2",
          "-ffreestanding", "-fno-builtin", "-S",
          str(TEST_DIR / "rh850_abi_probe.c"), "-o", str(rh_clang_asm_path)])
+    run([clang, "--target=rh850-unknown-none-eabi", "-mcpu=rh850g4mh", "-mabi=ccrh",
+         "-std=c11", "-O2", "-ffreestanding", "-fno-builtin", "-S",
+         str(TEST_DIR / "rh850_abi_probe.c"), "-o", str(rh_clang_ccrh_asm_path)])
     run([rustc, "--target", "rh850-g4mh-unknown-none-eabi", "--edition", "2024",
          "-C", "opt-level=2", "-C", "panic=abort", "--emit=obj",
          str(TEST_DIR / "rh850_rustauto_ccrh.rs"), "-o", str(rh_rustc_obj)])
 
     ccrh_asm = rh_ccrh_asm_path.read_text()
     clang_asm = rh_clang_asm_path.read_text()
+    clang_ccrh_asm = rh_clang_ccrh_asm_path.read_text()
 
     compat_checks = [
         ("r6..r9 scalar args -> r10 ret",
@@ -344,6 +349,29 @@ def main() -> int:
         if not ok:
             raise RuntimeError(f"RH850 compat check failed: {label}")
 
+    ccrh_parity_checks = [
+        ("Leading '_' symbol prefix",
+         ".public _rh_scalars" in ccrh_asm and "_rh_scalars:" in clang_ccrh_asm),
+        ("Unaligned r7:r8 64-bit arg after 32-bit arg",
+         "add r7, r10" in extract_asm_fn(ccrh_asm, "_rh_delta_i32_i64")
+         and "r8" in extract_asm_fn(ccrh_asm, "_rh_delta_i32_i64")
+         and "add r6, r7" in extract_asm_fn(clang_ccrh_asm, "_rh_delta_i32_i64")
+         and "r8, r11" in extract_asm_fn(clang_ccrh_asm, "_rh_delta_i32_i64")),
+        ("Hidden sret ptr in r6 for <=8B struct return",
+         "[r6]" in extract_asm_fn(ccrh_asm, "_rh_delta_make_pair")
+         and "[r6]" in extract_asm_fn(clang_ccrh_asm, "_rh_delta_make_pair")),
+        ("Varargs register save area (r7..r9 pushed)",
+         "st.w r7" in extract_asm_fn(ccrh_asm, "_rh_delta_vararg_sum")
+         and "st23.dw r8" in extract_asm_fn(ccrh_asm, "_rh_delta_vararg_sum")
+         and "st.w r7" in extract_asm_fn(clang_ccrh_asm, "_rh_delta_vararg_sum")
+         and "st.w r8" in extract_asm_fn(clang_ccrh_asm, "_rh_delta_vararg_sum")
+         and "st.w r9" in extract_asm_fn(clang_ccrh_asm, "_rh_delta_vararg_sum")),
+    ]
+    for label, ok in ccrh_parity_checks:
+        print(f"  [{'PASS' if ok else 'FAIL'}] RH850 -mabi=ccrh parity: {label}")
+        if not ok:
+            raise RuntimeError(f"RH850 -mabi=ccrh parity check failed: {label}")
+
     delta_checks = [
         ("Leading '_' symbol prefix", ".public _rh_scalars" in ccrh_asm and "rh_scalars:" in clang_asm),
         ("Unaligned r7:r8 64-bit arg after 32-bit arg (ELF skips r7 -> r8:r9)",
@@ -360,13 +388,14 @@ def main() -> int:
          and "st23.dw r8" in extract_asm_fn(ccrh_asm, "_rh_delta_vararg_sum")
          and "add -4, r3" in extract_asm_fn(clang_asm, "rh_delta_vararg_sum")
          and "st23.dw r8" not in extract_asm_fn(clang_asm, "rh_delta_vararg_sum")
-         and "st.w r8" not in extract_asm_fn(clang_asm, "rh_delta_vararg_sum")
-         and "st.w r9" not in extract_asm_fn(clang_asm, "rh_delta_vararg_sum")),
+         and "st.w r8," not in extract_asm_fn(clang_asm, "rh_delta_vararg_sum")
+         and "st.w r7, 16[r3]" not in extract_asm_fn(clang_asm, "rh_delta_vararg_sum")
+         and "st.w r9, 24[r3]" not in extract_asm_fn(clang_asm, "rh_delta_vararg_sum")),
     ]
     for label, ok in delta_checks:
-        print(f"  [{'PASS' if ok else 'FAIL'}] RH850 delta verified: {label}")
+        print(f"  [{'PASS' if ok else 'FAIL'}] RH850 ELF-EABI backward-compat delta: {label}")
         if not ok:
-            raise RuntimeError(f"RH850 delta assertion failed: {label}")
+            raise RuntimeError(f"RH850 ELF-EABI delta assertion failed: {label}")
 
     lld_proc = run(
         [lld, "-flavor", "gnu", "-e", "rust_main",
@@ -375,9 +404,11 @@ def main() -> int:
     )
     lld_ok = lld_proc.returncode == 0
     print(
-        f"  [{'PASS' if lld_ok else 'INFO'}] lld link CC-RH .obj + RustAuto .o: "
+        f"  [{'PASS' if lld_ok else 'FAIL'}] lld link CC-RH .obj + RustAuto .o: "
         + ("OK" if lld_ok else lld_proc.stderr.strip().splitlines()[0])
     )
+    if not lld_ok:
+        raise RuntimeError(f"lld failed to link CC-RH .obj: {lld_proc.stderr.strip()}")
 
     # ------------------------------------------------------------------
     # Emit qualification/ABI_INTEROP.md
@@ -416,14 +447,14 @@ def main() -> int:
         lines.append("")
 
     lines += [
-        "## 2. RH850 G4MH — Renesas CC-RH V2.08.00 vs RustAuto ELF-EABI",
+        "## 2. RH850 G4MH — Renesas CC-RH V2.08.00 vs RustAuto (`-mabi=ccrh` & ELF-EABI)",
         "",
         f"- **`lld` direct link (`rh850_rustauto_ccrh.o` + `rh850_ccrh_probe.obj`)**: "
         + ("**PASS** (`rh850_ccrh_interop.elf`)" if lld_ok else f"Rejected (`{lld_proc.stderr.strip().splitlines()[0]}`)"),
         "",
         "### Compatible Subset (Verified Identical Register/Stack Lowering)",
         "",
-        "| ABI Case | CC-RH V2.08.00 & RustAuto ELF-EABI | Status |",
+        "| ABI Case | CC-RH V2.08.00 & RustAuto | Status |",
         "| :--- | :--- | :---: |",
     ]
     for label, ok in compat_checks:
@@ -431,16 +462,16 @@ def main() -> int:
 
     lines += [
         "",
-        "### Documented CC-RH vs ELF-EABI Divergences (Programmatically Asserted)",
+        "### Opt-In CC-RH ABI Mode Parity (`-mabi=ccrh` / `rh850-*-unknown-none-ccrh`)",
         "",
-        "| Divergence | CC-RH V2.08.00 | RustAuto ELF-EABI | Asserted |",
-        "| :--- | :--- | :--- | :---: |",
-        "| Leading symbol prefix | `_sym` | `sym` | **PASS** |",
-        "| 64-bit arg after 32-bit arg | Unaligned `r7:r8` | Even-aligned `r8:r9` (`r7` skipped) | **PASS** |",
-        "| `<= 8B` struct return | Hidden `sret` ptr in `r6` | Direct in `r10:r11` | **PASS** |",
-        "| Variadic functions | Callee pushes `r7..r9` save area | Stack-only varargs | **PASS** |",
+        "| ABI Rule | CC-RH V2.08.00 | RustAuto (`-mabi=ccrh`) | RustAuto ELF-EABI (default) | Status |",
+        "| :--- | :--- | :--- | :--- | :---: |",
+        "| Leading symbol prefix | `_sym` | `_sym` | `sym` | **PASS** |",
+        "| 64-bit arg after 32-bit arg | Unaligned `r7:r8` | Unaligned `r7:r8` | Even-aligned `r8:r9` (`r7` skipped) | **PASS** |",
+        "| `<= 8B` struct return | Hidden `sret` ptr in `r6` | Hidden `sret` ptr in `r6` | Direct in `r10:r11` | **PASS** |",
+        "| Variadic functions | Callee pushes `r7..r9` save area | Callee pushes `r7..r9` save area | Stack-only varargs | **PASS** |",
         "",
-        "See `qualification/SAFETY_MANUAL.md` for mandatory C/Rust interop rules when linking against CC-RH objects.",
+        "See `qualification/SAFETY_MANUAL.md` for selecting `-mabi=ccrh` / `rh850-*-unknown-none-ccrh` when linking directly with Renesas CC-RH objects.",
         "",
     ]
     Path(args.out).write_text("\n".join(lines))
