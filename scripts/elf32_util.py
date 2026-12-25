@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+"""Shared standard-library ELF32 little-endian parser, RAM-range checker, and CLI.
+
+Consolidates ELF32 header validation, PT_LOAD RAM-only guardrails, section
+extraction, SHT_SYMTAB symbol decoding, and Makefile binary verification checks
+into a single zero-dependency module.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import struct
+import sys
+
+ELF_MAGIC = b"\x7fELF"
+ELFCLASS32 = 1
+ELFDATA2LSB = 1
+
+PT_LOAD = 1
+SHT_SYMTAB = 2
+
+EM_V800 = 36
+EM_TRICORE = 44
+
+ELF32_EHDR_SIZE = 52
+ELF32_PHDR_SIZE = 32
+ELF32_SHDR_SIZE = 40
+ELF32_SYM_SIZE = 16
+
+# Explicit target RAM profiles: each maps a profile name to allowed (lo, hi)
+# half-open address windows [lo, hi).
+TC4D9_PSPR0_RANGE = (0x70100000, 0x70110000)
+TC4D9_DSPR0_UPPER_RANGE = (0x70030000, 0x70038000)
+TC4D9_DSPR0_STD_RANGE = (0x70010000, 0x70038000)
+TC4D9_DSPR0_VENDOR_RANGE = (0x70020000, 0x70038000)
+
+U2B24E_LOCAL_RAM_RANGE = (0xFDE00000, 0xFDE10000)
+U2B24E_CLUSTER_RAM_RANGE = (0xFE000000, 0xFE060000)
+U2B24E_CLUSTER_RAM_C_RANGE = (0xFE000000, 0xFE040000)
+
+RAM_PROFILES: dict[str, tuple[tuple[int, int], ...]] = {
+    "tc4d9": (TC4D9_PSPR0_RANGE, TC4D9_DSPR0_UPPER_RANGE),
+    "tc4d9-std": (TC4D9_PSPR0_RANGE, TC4D9_DSPR0_STD_RANGE),
+    "tc4d9-vendor": (TC4D9_PSPR0_RANGE, TC4D9_DSPR0_VENDOR_RANGE),
+    "u2b24e": (U2B24E_LOCAL_RAM_RANGE, U2B24E_CLUSTER_RAM_RANGE),
+    "u2b24e-c": (U2B24E_LOCAL_RAM_RANGE, U2B24E_CLUSTER_RAM_C_RANGE),
+}
+
+RamRangesSpec = Sequence[tuple[int, int]] | str
+
+
+@dataclass(frozen=True)
+class ProgramHeader:
+    p_type: int
+    p_offset: int
+    p_vaddr: int
+    p_paddr: int
+    p_filesz: int
+    p_memsz: int
+    p_flags: int
+    p_align: int
+
+
+@dataclass(frozen=True)
+class SectionHeader:
+    name: str
+    sh_name: int
+    sh_type: int
+    sh_flags: int
+    sh_addr: int
+    sh_offset: int
+    sh_size: int
+    sh_link: int
+    sh_info: int
+    sh_addralign: int
+    sh_entsize: int
+
+
+def resolve_ram_ranges(ranges: RamRangesSpec) -> tuple[tuple[int, int], ...]:
+    """Resolve a named RAM profile or explicit sequence of (lo, hi) windows."""
+    if isinstance(ranges, str):
+        if ranges not in RAM_PROFILES:
+            valid = ", ".join(sorted(RAM_PROFILES))
+            raise ValueError(f"Unknown RAM profile {ranges!r} (expected one of: {valid})")
+        return RAM_PROFILES[ranges]
+    resolved = tuple((int(lo), int(hi)) for lo, hi in ranges)
+    if not resolved:
+        raise ValueError("RAM ranges must not be empty")
+    return resolved
+
+
+def in_ram(addr: int, size: int, ranges: RamRangesSpec) -> bool:
+    """Return True if [addr, addr + size) lies wholly within an allowed RAM window."""
+    if size < 0:
+        return False
+    end = addr + size
+    windows = resolve_ram_ranges(ranges)
+    return any(addr >= lo and end <= hi for lo, hi in windows)
+
+
+class Elf32:
+    """Parsed ELF32 little-endian binary."""
+
+    def __init__(
+        self,
+        data: bytes,
+        *,
+        path: str | None = None,
+        expected_machine: int | None = None,
+    ) -> None:
+        label = path or "<bytes>"
+        if len(data) < ELF32_EHDR_SIZE or data[:4] != ELF_MAGIC:
+            raise ValueError(f"{label} is not an ELF file")
+        if data[4] != ELFCLASS32 or data[5] != ELFDATA2LSB:
+            raise ValueError(f"{label} is not ELF32 little-endian")
+
+        (
+            self.e_type,
+            self.e_machine,
+            self.e_version,
+            self.e_entry,
+            self.e_phoff,
+            self.e_shoff,
+            self.e_flags,
+            self.e_ehsize,
+            self.e_phentsize,
+            self.e_phnum,
+            self.e_shentsize,
+            self.e_shnum,
+            self.e_shstrndx,
+        ) = struct.unpack_from("<HHIIIIIHHHHHH", data, 16)
+
+        if expected_machine is not None and self.e_machine != expected_machine:
+            raise ValueError(
+                f"{label}: unexpected e_machine={self.e_machine} (expected {expected_machine})"
+            )
+
+        self.path = path
+        self.data = data
+        self._phdrs: list[ProgramHeader] | None = None
+        self._shdrs: list[SectionHeader] | None = None
+
+    @property
+    def _label(self) -> str:
+        return self.path or "<bytes>"
+
+    def program_headers(self) -> list[ProgramHeader]:
+        """Return all ELF32 program headers."""
+        if self._phdrs is not None:
+            return list(self._phdrs)
+        phdrs: list[ProgramHeader] = []
+        if self.e_phnum > 0:
+            if self.e_phentsize < ELF32_PHDR_SIZE:
+                raise ValueError(
+                    f"{self._label}: invalid e_phentsize={self.e_phentsize}"
+                )
+            for i in range(self.e_phnum):
+                off = self.e_phoff + i * self.e_phentsize
+                if off + ELF32_PHDR_SIZE > len(self.data):
+                    raise ValueError(
+                        f"{self._label}: truncated program header table at index {i}"
+                    )
+                phdrs.append(
+                    ProgramHeader(*struct.unpack_from("<IIIIIIII", self.data, off))
+                )
+        self._phdrs = phdrs
+        return list(phdrs)
+
+    def section_headers(self) -> list[SectionHeader]:
+        """Return all ELF32 section headers with decoded section names."""
+        if self._shdrs is not None:
+            return list(self._shdrs)
+        if self.e_shnum == 0 or self.e_shoff == 0:
+            self._shdrs = []
+            return []
+        if self.e_shentsize < ELF32_SHDR_SIZE:
+            raise ValueError(f"{self._label}: invalid e_shentsize={self.e_shentsize}")
+
+        raw_shdrs: list[tuple[int, ...]] = []
+        for i in range(self.e_shnum):
+            off = self.e_shoff + i * self.e_shentsize
+            if off + ELF32_SHDR_SIZE > len(self.data):
+                raise ValueError(
+                    f"{self._label}: truncated section header table at index {i}"
+                )
+            raw_shdrs.append(struct.unpack_from("<IIIIIIIIII", self.data, off))
+
+        shstrtab = b""
+        if 0 < self.e_shstrndx < self.e_shnum:
+            shstr = raw_shdrs[self.e_shstrndx]
+            sh_off, sh_sz = shstr[4], shstr[5]
+            shstrtab = self.data[sh_off : sh_off + sh_sz]
+
+        shdrs: list[SectionHeader] = []
+        for fields in raw_shdrs:
+            sh_name = fields[0]
+            name = ""
+            if sh_name < len(shstrtab):
+                end = shstrtab.find(b"\x00", sh_name)
+                if end != -1:
+                    name = shstrtab[sh_name:end].decode("utf-8", errors="ignore")
+            shdrs.append(SectionHeader(name, *fields))
+
+        self._shdrs = shdrs
+        return list(shdrs)
+
+    def load_segments(
+        self,
+        ram_ranges: RamRangesSpec | None = None,
+        *,
+        include_empty: bool = False,
+    ) -> list[tuple[int, bytes, int]]:
+        """Return PT_LOAD segments as (p_paddr, payload_bytes, p_memsz).
+
+        If ``ram_ranges`` is provided (either a profile name or sequence of
+        ``(lo, hi)`` windows), every PT_LOAD segment (including zero-filesz
+        BSS segments) is checked against those windows and any out-of-range
+        segment raises ``RuntimeError``.
+        """
+        windows = resolve_ram_ranges(ram_ranges) if ram_ranges is not None else None
+        segs: list[tuple[int, bytes, int]] = []
+        for ph in self.program_headers():
+            if ph.p_type != PT_LOAD:
+                continue
+            if windows is not None and not in_ram(ph.p_paddr, ph.p_memsz, windows):
+                allowed = ", ".join(f"0x{lo:08x}..0x{hi:08x}" for lo, hi in windows)
+                raise RuntimeError(
+                    f"Refusing non-RAM PT_LOAD segment in {self._label}: "
+                    f"paddr=0x{ph.p_paddr:08x} memsz=0x{ph.p_memsz:x} "
+                    f"(allowed: {allowed})"
+                )
+            if ph.p_filesz > 0 or include_empty:
+                segs.append(
+                    (
+                        ph.p_paddr,
+                        self.data[ph.p_offset : ph.p_offset + ph.p_filesz],
+                        ph.p_memsz,
+                    )
+                )
+        return segs
+
+    def _iter_symtab(self) -> Iterable[tuple[str, int, int]]:
+        shdrs = self.section_headers()
+        for sh in shdrs:
+            if (
+                sh.sh_type != SHT_SYMTAB
+                or sh.sh_entsize != ELF32_SYM_SIZE
+                or sh.sh_link >= len(shdrs)
+            ):
+                continue
+            str_sh = shdrs[sh.sh_link]
+            strtab = self.data[str_sh.sh_offset : str_sh.sh_offset + str_sh.sh_size]
+            for pos in range(sh.sh_offset, sh.sh_offset + sh.sh_size, ELF32_SYM_SIZE):
+                if pos + ELF32_SYM_SIZE > len(self.data):
+                    break
+                st_name, st_value, st_size, _st_info, _st_other, _st_shndx = (
+                    struct.unpack_from("<IIIBBH", self.data, pos)
+                )
+                if st_name < len(strtab):
+                    end = strtab.find(b"\x00", st_name)
+                    if end != -1:
+                        name = strtab[st_name:end].decode("utf-8", errors="ignore")
+                        if name:
+                            yield name, st_value, st_size
+
+    def symbols(
+        self,
+        names: Iterable[str] | None = None,
+        *,
+        predicate: Callable[[str], bool] | None = None,
+    ) -> dict[str, int]:
+        """Return a mapping of symbol name -> st_value from SHT_SYMTAB."""
+        wanted = set(names) if names is not None else None
+        syms: dict[str, int] = {}
+        for name, st_value, _st_size in self._iter_symtab():
+            if wanted is not None and name not in wanted:
+                continue
+            if predicate is not None and not predicate(name):
+                continue
+            syms[name] = st_value
+        return syms
+
+    def symbols_with_size(
+        self,
+        names: Iterable[str] | None = None,
+        *,
+        predicate: Callable[[str], bool] | None = None,
+    ) -> dict[str, tuple[int, int]]:
+        """Return a mapping of symbol name -> (st_value, st_size) from SHT_SYMTAB."""
+        wanted = set(names) if names is not None else None
+        syms: dict[str, tuple[int, int]] = {}
+        for name, st_value, st_size in self._iter_symtab():
+            if wanted is not None and name not in wanted:
+                continue
+            if predicate is not None and not predicate(name):
+                continue
+            syms[name] = (st_value, st_size)
+        return syms
+
+    def find_symbol(self, sym_name: str) -> int:
+        """Return st_value for ``sym_name`` or raise ``RuntimeError`` if absent."""
+        for name, st_value, _st_size in self._iter_symtab():
+            if name == sym_name:
+                return st_value
+        raise RuntimeError(f"Symbol {sym_name} not found in {self._label}")
+
+    def section_bytes(self, section_name: str) -> bytes:
+        """Return raw bytes for the first section named ``section_name``."""
+        for sh in self.section_headers():
+            if sh.name == section_name:
+                return self.data[sh.sh_offset : sh.sh_offset + sh.sh_size]
+        raise KeyError(f"Section {section_name!r} not found in {self._label}")
+
+    def section_sizes(self) -> dict[str, int]:
+        """Return aggregated section sizes keyed by section name."""
+        sizes: dict[str, int] = {}
+        for sh in self.section_headers():
+            sizes[sh.name] = sizes.get(sh.name, 0) + sh.sh_size
+        return sizes
+
+
+def parse_elf32_bytes(
+    data: bytes,
+    *,
+    path: str | None = None,
+    expected_machine: int | None = None,
+) -> Elf32:
+    """Parse an ELF32 little-endian binary from an in-memory bytes buffer."""
+    return Elf32(data, path=path, expected_machine=expected_machine)
+
+
+def parse_elf32(
+    path: str | os.PathLike[str],
+    *,
+    expected_machine: int | None = None,
+) -> Elf32:
+    """Read and parse an ELF32 little-endian binary from ``path``."""
+    p = Path(path)
+    return Elf32(p.read_bytes(), path=str(p), expected_machine=expected_machine)
+
+
+def read_elf32_flags(path: str | os.PathLike[str]) -> int:
+    """Return the ELF32 ``e_flags`` field from ``path``."""
+    return parse_elf32(path).e_flags
+
+
+def find_symbol(path: str | os.PathLike[str], sym_name: str) -> int:
+    """Return the ``st_value`` of ``sym_name`` in ``path`` or raise ``RuntimeError``."""
+    return parse_elf32(path).find_symbol(sym_name)
+
+
+def read_section(path: str | os.PathLike[str], section_name: str) -> bytes:
+    """Return the raw bytes of ``section_name`` from ``path``."""
+    return parse_elf32(path).section_bytes(section_name)
+
+
+def _parse_int(value: str) -> int:
+    return int(value, 0)
+
+
+def _parse_range_arg(spec: str) -> tuple[int, int]:
+    parts = spec.split(":")
+    if len(parts) != 2:
+        raise ValueError(f"Invalid range {spec!r}; expected LO:HI")
+    lo, hi = _parse_int(parts[0]), _parse_int(parts[1])
+    if hi < lo:
+        raise ValueError(f"Invalid range {spec!r}; HI < LO")
+    return lo, hi
+
+
+def _parse_word_list(spec: str) -> tuple[int, ...]:
+    items = [tok.strip() for tok in spec.split(",") if tok.strip()]
+    if not items:
+        raise ValueError(f"Empty word list: {spec!r}")
+    return tuple(_parse_int(tok) for tok in items)
+
+
+def _parse_expect_at(spec: str) -> tuple[int, tuple[int, ...]]:
+    if ":" not in spec:
+        raise ValueError(f"Invalid --expect-at {spec!r}; expected OFFSET:V1[,V2,...]")
+    off_s, vals_s = spec.split(":", 1)
+    return _parse_int(off_s), _parse_word_list(vals_s)
+
+
+def _parse_contains(spec: str) -> tuple[str | None, tuple[int, ...]]:
+    if "=" in spec:
+        label, vals_s = spec.split("=", 1)
+        return label, _parse_word_list(vals_s)
+    return None, _parse_word_list(spec)
+
+
+def _cmd_check_ram(args: argparse.Namespace) -> int:
+    windows: list[tuple[int, int]] = []
+    if args.profile:
+        windows.extend(resolve_ram_ranges(args.profile))
+    for r in args.range or []:
+        windows.append(_parse_range_arg(r))
+    if not windows:
+        raise ValueError("Specify --profile and/or at least one --range LO:HI")
+
+    elf = parse_elf32(args.elf, expected_machine=args.machine)
+    bad: list[tuple[str, str]] = []
+    for ph in elf.program_headers():
+        if ph.p_type == PT_LOAD and not in_ram(ph.p_paddr, ph.p_memsz, windows):
+            bad.append((hex(ph.p_paddr), hex(ph.p_memsz)))
+    if bad:
+        print(f"ERROR: non-RAM PT_LOAD in {args.elf}: {bad}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_check_text(args: argparse.Namespace) -> int:
+    elf = parse_elf32(args.elf)
+    sec = elf.section_bytes(args.section)
+    width = args.width
+    elem_size = width // 8
+    fmt_char = "H" if width == 16 else "I"
+    stride = args.stride if args.stride is not None else elem_size
+    if stride <= 0:
+        raise ValueError(f"--stride must be positive, got {stride}")
+
+    checks_at: list[tuple[int, tuple[int, ...]]] = []
+    if args.expect_prefix:
+        checks_at.append((0, _parse_word_list(args.expect_prefix)))
+    for spec in args.expect_at or []:
+        checks_at.append(_parse_expect_at(spec))
+
+    for offset, expected in checks_at:
+        need = offset + len(expected) * elem_size
+        if offset < 0 or need > len(sec):
+            print(
+                f"ERROR: {args.elf} {args.section} too short ({len(sec)}B) "
+                f"for {len(expected)}x{width}-bit words at offset {offset}",
+                file=sys.stderr,
+            )
+            return 1
+        got = struct.unpack_from(f"<{len(expected)}{fmt_char}", sec, offset)
+        if got != expected:
+            print(
+                f"ERROR: {args.elf} {args.section} mismatch at offset {offset}: "
+                f"got {[hex(x) for x in got]}, expected {[hex(x) for x in expected]}",
+                file=sys.stderr,
+            )
+            return 1
+
+    contains_specs = [_parse_contains(s) for s in (args.contains or [])]
+    if contains_specs:
+        lengths = sorted({len(seq) for _lbl, seq in contains_specs})
+        by_len: dict[int, set[tuple[int, ...]]] = {}
+        for k in lengths:
+            span = k * elem_size
+            found: set[tuple[int, ...]] = set()
+            for pos in range(0, len(sec) - span + 1, stride):
+                found.add(struct.unpack_from(f"<{k}{fmt_char}", sec, pos))
+            by_len[k] = found
+
+        missing: list[str] = []
+        for label, seq in contains_specs:
+            if seq not in by_len[len(seq)]:
+                seq_str = ",".join(hex(v) for v in seq)
+                missing.append(f"{label}={seq_str}" if label else f"({seq_str})")
+        if missing:
+            print(
+                f"ERROR: {args.elf} {args.section} missing expected encodings: "
+                f"{', '.join(missing)}",
+                file=sys.stderr,
+            )
+            return 1
+
+    return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="ELF32 RAM-range and section instruction verification utility"
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_ram = sub.add_parser(
+        "check-ram",
+        help="Verify all PT_LOAD segments lie within allowed RAM ranges",
+    )
+    p_ram.add_argument("elf", help="Path to ELF32 binary")
+    p_ram.add_argument(
+        "--profile",
+        choices=sorted(RAM_PROFILES),
+        help="Named target RAM profile",
+    )
+    p_ram.add_argument(
+        "--range",
+        action="append",
+        metavar="LO:HI",
+        help="Additional allowed RAM window [LO, HI) in hex or decimal",
+    )
+    p_ram.add_argument(
+        "--machine",
+        type=_parse_int,
+        default=None,
+        help="Optional expected ELF e_machine value",
+    )
+    p_ram.set_defaults(func=_cmd_check_ram)
+
+    p_txt = sub.add_parser(
+        "check-text",
+        help="Verify instruction words in an ELF32 section (default: .text)",
+    )
+    p_txt.add_argument("elf", help="Path to ELF32 object or executable")
+    p_txt.add_argument("--section", default=".text", help="Section name (default: .text)")
+    p_txt.add_argument(
+        "--width",
+        type=int,
+        choices=(16, 32),
+        default=32,
+        help="Instruction element width in bits (16 or 32)",
+    )
+    p_txt.add_argument(
+        "--stride",
+        type=int,
+        default=None,
+        help="Byte stride when scanning --contains patterns (default: width/8)",
+    )
+    p_txt.add_argument(
+        "--expect-prefix",
+        default=None,
+        metavar="V1,V2,...",
+        help="Assert exact little-endian words starting at offset 0",
+    )
+    p_txt.add_argument(
+        "--expect-at",
+        action="append",
+        metavar="OFFSET:V1,V2,...",
+        help="Assert exact little-endian words at byte OFFSET",
+    )
+    p_txt.add_argument(
+        "--contains",
+        action="append",
+        metavar="[LABEL=]V1[,V2,...]",
+        help="Assert the word sequence appears in the section at --stride alignment",
+    )
+    p_txt.set_defaults(func=_cmd_check_text)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

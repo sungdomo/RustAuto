@@ -9,54 +9,20 @@ import subprocess
 import sys
 import time
 
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import elf32_util
+
 MAILBOX_ADDR = 0x70030000
-PSPR0_RANGE = (0x70100000, 0x70110000)
-DSPR0_RANGE = (0x70030000, 0x70038000)
-
-
-def in_ram(addr: int, size: int) -> bool:
-    end = addr + size
-    return any(addr >= lo and end <= hi for lo, hi in (PSPR0_RANGE, DSPR0_RANGE))
+PSPR0_RANGE = elf32_util.TC4D9_PSPR0_RANGE
+DSPR0_RANGE = elf32_util.TC4D9_DSPR0_UPPER_RANGE
 
 
 def parse_elf(path: str):
-    with open(path, "rb") as f:
-        data = f.read()
-    if data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
-        raise ValueError(f"{path} is not ELF32 little-endian")
-
-    e_entry, e_phoff, e_shoff = struct.unpack_from("<III", data, 24)
-    e_phentsize, e_phnum, e_shentsize, e_shnum, _ = struct.unpack_from("<HHHHH", data, 42)
-
-    segs = []
-    for i in range(e_phnum):
-        p_type, p_offset, _va, p_paddr, p_filesz, p_memsz, _fl, _al = struct.unpack_from(
-            "<IIIIIIII", data, e_phoff + i * e_phentsize
-        )
-        if p_type == 1:
-            if not in_ram(p_paddr, p_memsz):
-                raise RuntimeError(
-                    f"Refusing non-RAM PT_LOAD segment: paddr=0x{p_paddr:08x} memsz=0x{p_memsz:x}"
-                )
-            if p_filesz > 0:
-                segs.append((p_paddr, data[p_offset : p_offset + p_filesz], p_memsz))
-
-    syms = {}
-    for i in range(e_shnum):
-        _n, sh_type, _f, _a, sh_off, sh_sz, sh_link, _i, _al, sh_es = struct.unpack_from(
-            "<IIIIIIIIII", data, e_shoff + i * e_shentsize
-        )
-        if sh_type == 2 and sh_es == 16 and sh_link < e_shnum:
-            str_off, str_sz = struct.unpack_from("<II", data, e_shoff + sh_link * e_shentsize + 16)
-            strtab = data[str_off : str_off + str_sz]
-            for pos in range(sh_off, sh_off + sh_sz, 16):
-                st_name, st_value, _sz, _inf, _oth, _shn = struct.unpack_from("<IIIBBH", data, pos)
-                end = strtab.find(b"\x00", st_name)
-                if end != -1:
-                    name = strtab[st_name:end].decode("utf-8", errors="ignore")
-                    if name in ("_start", "_halt"):
-                        syms[name] = st_value
-    return e_entry, segs, syms
+    elf = elf32_util.parse_elf32(path)
+    return elf.e_entry, elf.load_segments("tc4d9"), elf.symbols(("_start", "_halt"))
 
 
 def port_open(host: str, port: int) -> bool:

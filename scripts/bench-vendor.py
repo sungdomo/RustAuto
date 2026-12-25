@@ -18,11 +18,17 @@ import sys
 import time
 from pathlib import Path
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import elf32_util
+
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_DIR = ROOT / "build" / "bench-vendor"
 MAILBOX_ADDR = 0x70030000
-PSPR0_RANGE = (0x70100000, 0x70110000)
-DSPR0_RANGE = (0x70020000, 0x70038000)
+PSPR0_RANGE = elf32_util.TC4D9_PSPR0_RANGE
+DSPR0_RANGE = elf32_util.TC4D9_DSPR0_VENDOR_RANGE
 
 KERNELS = ("bench_coremark", "bench_crc32", "bench_fir", "bench_dfpu")
 DEFAULT_AURIX_GCC = "/mnt/data/BSPs/Infineon/aurixgcc_03-2026/bin/tricore-elf-gcc"
@@ -47,59 +53,14 @@ def run(cmd: list[str], allow_fail: bool = False) -> subprocess.CompletedProcess
     return proc
 
 
-def in_ram(addr: int, size: int) -> bool:
-    end = addr + size
-    return any(addr >= lo and end <= hi for lo, hi in (PSPR0_RANGE, DSPR0_RANGE))
-
-
 def parse_elf32(path: Path):
-    data = path.read_bytes()
-    if data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
-        raise ValueError(f"{path} is not ELF32 little-endian")
-    e_entry, e_phoff, e_shoff = struct.unpack_from("<III", data, 24)
-    e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
-        "<HHHHH", data, 42
+    elf = elf32_util.parse_elf32(path)
+    return (
+        elf.e_entry,
+        elf.load_segments("tc4d9-vendor"),
+        elf.symbols_with_size(),
+        elf.section_sizes(),
     )
-    segs = []
-    for i in range(e_phnum):
-        p_type, p_offset, _va, p_paddr, p_filesz, p_memsz, _fl, _al = struct.unpack_from(
-            "<IIIIIIII", data, e_phoff + i * e_phentsize
-        )
-        if p_type == 1:
-            if not in_ram(p_paddr, p_memsz):
-                raise RuntimeError(
-                    f"Non-RAM PT_LOAD in {path}: paddr=0x{p_paddr:08x} memsz=0x{p_memsz:x}"
-                )
-            if p_filesz > 0:
-                segs.append((p_paddr, data[p_offset : p_offset + p_filesz], p_memsz))
-
-    sh_str_off, sh_str_sz = struct.unpack_from(
-        "<II", data, e_shoff + e_shstrndx * e_shentsize + 16
-    )
-    shstrtab = data[sh_str_off : sh_str_off + sh_str_sz]
-    sec_sizes: dict[str, int] = {}
-    syms: dict[str, tuple[int, int]] = {}
-
-    for i in range(e_shnum):
-        sh_name, sh_type, _f, _a, sh_off, sh_sz, sh_link, _i, _al, sh_es = struct.unpack_from(
-            "<IIIIIIIIII", data, e_shoff + i * e_shentsize
-        )
-        end = shstrtab.find(b"\x00", sh_name)
-        sname = shstrtab[sh_name:end].decode("utf-8", errors="ignore") if end != -1 else ""
-        sec_sizes[sname] = sec_sizes.get(sname, 0) + sh_sz
-        if sh_type == 2 and sh_es == 16 and sh_link < e_shnum:
-            str_off, str_sz = struct.unpack_from("<II", data, e_shoff + sh_link * e_shentsize + 16)
-            strtab = data[str_off : str_off + str_sz]
-            for pos in range(sh_off, sh_off + sh_sz, 16):
-                st_name, st_value, st_size, _inf, _oth, _shn = struct.unpack_from(
-                    "<IIIBBH", data, pos
-                )
-                s_end = strtab.find(b"\x00", st_name)
-                if s_end != -1:
-                    name = strtab[st_name:s_end].decode("utf-8", errors="ignore")
-                    if name:
-                        syms[name] = (st_value, st_size)
-    return e_entry, segs, syms, sec_sizes
 
 
 def obj_text_and_funcs(path: Path) -> tuple[int, int, dict[str, int]]:

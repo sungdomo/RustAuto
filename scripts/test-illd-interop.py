@@ -29,6 +29,12 @@ import sys
 import time
 from pathlib import Path
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import elf32_util
+
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_DIR = ROOT / "build" / "illd-interop"
 TEST_DIR = ROOT / "tests" / "illd-interop"
@@ -38,8 +44,8 @@ LLD = ROOT / "build" / "llvm-rustc" / "bin" / "lld"
 LLVM_NM = ROOT / "build" / "llvm-rustc" / "bin" / "llvm-nm"
 DEFAULT_AURIX_LD = "/mnt/data/BSPs/Infineon/aurixgcc_03-2026/bin/tricore-elf-ld"
 MAILBOX_ADDR = 0x70030000
-PSPR0_RANGE = (0x70100000, 0x70110000)
-DSPR0_RANGE = (0x70020000, 0x70038000)
+PSPR0_RANGE = elf32_util.TC4D9_PSPR0_RANGE
+DSPR0_RANGE = elf32_util.TC4D9_DSPR0_VENDOR_RANGE
 
 
 def run(cmd: list[str]) -> subprocess.CompletedProcess:
@@ -61,27 +67,8 @@ def load_qemu_helper():
 
 
 def parse_elf32(path: Path, check_ram: bool = False):
-    data = path.read_bytes()
-    e_entry, e_phoff, e_shoff = struct.unpack_from("<III", data, 24)
-    e_phentsize, e_phnum, _shes, _shn, _shstr = struct.unpack_from("<HHHHH", data, 42)
-    segs = []
-    for i in range(e_phnum):
-        p_type, p_offset, _va, p_paddr, p_filesz, p_memsz, _fl, _al = struct.unpack_from(
-            "<IIIIIIII", data, e_phoff + i * e_phentsize
-        )
-        if p_type == 1:
-            if check_ram:
-                ok = any(
-                    p_paddr >= lo and p_paddr + p_memsz <= hi
-                    for lo, hi in (PSPR0_RANGE, DSPR0_RANGE)
-                )
-                if not ok:
-                    raise RuntimeError(
-                        f"Non-RAM PT_LOAD in {path}: 0x{p_paddr:08x} (+0x{p_memsz:x})"
-                    )
-            if p_filesz > 0:
-                segs.append((p_paddr, data[p_offset : p_offset + p_filesz], p_memsz))
-    return e_entry, segs
+    elf = elf32_util.parse_elf32(path)
+    return elf.e_entry, elf.load_segments("tc4d9-vendor" if check_ram else None)
 
 
 def port_open(host: str, port: int) -> bool:

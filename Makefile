@@ -570,7 +570,7 @@ test-rh850-isa: test-link build-rh850-hal
 	@set -e; for insn in "sld\.b[[:space:]]+12\[ep\], r6" "sld\.bu[[:space:]]+15\[ep\], r7" "sld\.h[[:space:]]+24\[ep\], r8" "sld\.hu[[:space:]]+30\[ep\], r9" "sst\.b[[:space:]]+r6, 13\[ep\]" "sst\.h[[:space:]]+r8, 26\[ep\]" "mac[[:space:]]+r6, r7, r8, r10" "macu[[:space:]]+r6, r7, r12, r14" "callt[[:space:]]+3" "ctret"; do \
 		$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh --mattr=+simd build/codegen/rh850_phase5d_fxu_isa.elf | grep -qE "$$insn"; \
 	done
-	python3 -c 'import struct; b=open("build/codegen/rh850_phase5d_fxu_isa.o","rb").read(); shoff,=struct.unpack_from("<I",b,32); shsz,shnum,shstr=struct.unpack_from("<HHH",b,46); so,ss=struct.unpack_from("<II",b,shoff+shstr*shsz+16); st=b[so:so+ss]; txt=[b[o:o+z] for i in range(shnum) for n,_,_,_,o,z in [struct.unpack_from("<IIIIII",b,shoff+i*shsz)] if st[n:st.find(b"\0",n)]==b".text"][0]; h=list(struct.unpack_from("<"+"H"*(len(txt)//2),txt)); assert h[:6]==[0x330c,0x386f,0x440c,0x487f,0x338d,0x448d], h[:6]; pairs=set(zip(h,h[1:])); triples=set(zip(h,h[1:],h[2:])); assert all(t in triples for t in [(0x07a6,0x0a9d,0x0010),(0x07a6,0x0abd,0x0020),(0x07a1,0x2e1d,0x1003),(0x07a1,0x369d,0x10e4)]), "missing FXU 48-bit encoding"; assert all(p in pairs for p in [(0x17e1,0x1da4),(0x17e1,0x1cc0),(0x17e1,0x1d84),(0x0fea,0x65a0),(0x0fe2,0x25a0),(0x17f9,0x3da0),(0x1fff,0x1da0)]), "missing FXU 32-bit encoding"'
+	python3 scripts/elf32_util.py check-text build/codegen/rh850_phase5d_fxu_isa.o --width 16 --expect-prefix 0x330c,0x386f,0x440c,0x487f,0x338d,0x448d --contains 0x07a6,0x0a9d,0x0010 --contains 0x07a6,0x0abd,0x0020 --contains 0x07a1,0x2e1d,0x1003 --contains 0x07a1,0x369d,0x10e4 --contains 0x17e1,0x1da4 --contains 0x17e1,0x1cc0 --contains 0x17e1,0x1d84 --contains 0x0fea,0x65a0 --contains 0x0fe2,0x25a0 --contains 0x17f9,0x3da0 --contains 0x1fff,0x1da0
 	@set -e; for insn in "sld\.b 12\[ep\], r6" "sld\.bu 15\[ep\], r7" "sld\.h 24\[ep\], r8" "sld\.hu 30\[ep\], r9" "sst\.b r6, 13\[ep\]" "sst\.h r8, 26\[ep\]" "mac r6, r7, r8, r10" "macu r6, r7, r12, r14" "callt 3" "ctret" "ldv\.qw 16\[r6\], wr1" "stv\.qw wr1, 32\[r6\]" "addf\.s4 wr1, wr2, wr3" "fmaf\.s4 wr1, wr2, wr3" "cmpf\.s4 eq, wr1, wr2, wr3" "cmovf\.w4 wr3, wr1, wr2, wr5" "shflv\.w4 228, wr1, wr2, wr6" "flpv\.s4 1, wr2, wr7" "trfsrv\.w4 3, wr3" "cvtf\.ws4 wr1, wr12" "trncf\.sw4 wr1, wr4"; do \
 		build/llvm-rustc/bin/llvm-objdump -d --mattr=+simd build/codegen/rh850_phase5d_fxu_isa.o | grep -qE "$$insn"; \
 	done
@@ -613,7 +613,7 @@ test-rh850-isa: test-link build-rh850-hal
 	grep -qE "mov[[:space:]]+4194304, r1" build/codegen/rh850_long_thunk.dis
 	grep -qE "jmp[[:space:]]+\[r1\]" build/codegen/rh850_long_thunk.dis
 	printf "\tnop\n\tnop\n1:\n\tnop\n\tloop r8, 1b\n" | $(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj - -o build/codegen/rh850_loop32.o
-	python3 -c 'import struct; b=open("build/codegen/rh850_loop32.o","rb").read(); shoff,=struct.unpack_from("<I",b,32); shsz,shnum,shstr=struct.unpack_from("<HHH",b,46); so,ss=struct.unpack_from("<II",b,shoff+shstr*shsz+16); st=b[so:so+ss]; txt=[b[o:o+z] for i in range(shnum) for n,_,_,_,o,z in [struct.unpack_from("<IIIIII",b,shoff+i*shsz)] if st[n:st.find(b"\0",n)]==b".text"][0]; hw=struct.unpack_from("<HH",txt,6); assert hw==(0x06E8,0x0003), [hex(x) for x in hw]'
+	python3 scripts/elf32_util.py check-text build/codegen/rh850_loop32.o --width 16 --expect-at 6:0x06E8,0x0003
 	@echo "RH850 Phase 5a/5b/5c/5d + P0 EABI/SDA/BranchRelax/e_flags/LongThunk verified."
 	$(MAKE) build-u2b24e-hil-c build-u2b24e-hil-std
 
@@ -621,17 +621,17 @@ test-tricore-isa: test-link build-tricore-hal
 	@mkdir -p build/codegen build/rustc build/bsp
 	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj tests/codegen/tricore_phase6_tc18_isa.s -o build/codegen/tricore_phase6_tc18_isa.o
 	build/llvm-rustc/bin/lld -flavor gnu -e tricore_phase6_tc18_test build/codegen/tricore_phase6_tc18_isa.o -o build/codegen/tricore_phase6_tc18_isa.elf
-	python3 -c 'import struct; b=open("build/codegen/tricore_phase6_tc18_isa.o","rb").read(); shoff,=struct.unpack_from("<I",b,32); shsz,shnum,shstr=struct.unpack_from("<HHH",b,46); so,ss=struct.unpack_from("<II",b,shoff+shstr*shsz+16); st=b[so:so+ss]; txt=[b[o:o+z] for i in range(shnum) for n,_,_,_,o,z in [struct.unpack_from("<IIIIII",b,shoff+i*shsz)] if st[n:st.find(b"\0",n)]==b".text"][0]; words=set(); [words.add(struct.unpack_from("<I",txt,i)[0]) for i in range(0,len(txt)-3,2)]; exp={"enable":0x0300000D,"disable":0x0340000D,"disable_d4":0x03C0040D,"restore_d4":0x0380040D,"lsync":0x0880000D,"div64":0x2202644B,"add.f_1H":0x2421056B,"add.df_2H":0x2422066B,"hvcall_5":0x004050AD,"rfh":0x05C0000D}; missing={k:hex(v) for k,v in exp.items() if v not in words}; assert not missing, f"missing TC1.8 encodings: {missing}"; first4=struct.unpack_from("<IIII",txt,0); assert first4==(0x0300000D,0x0340000D,0x03C0040D,0x0380040D), [hex(x) for x in first4]'
+	python3 scripts/elf32_util.py check-text build/codegen/tricore_phase6_tc18_isa.o --width 32 --stride 2 --expect-prefix 0x0300000D,0x0340000D,0x03C0040D,0x0380040D --contains enable=0x0300000D --contains disable=0x0340000D --contains disable_d4=0x03C0040D --contains restore_d4=0x0380040D --contains lsync=0x0880000D --contains div64=0x2202644B --contains add.f_1H=0x2421056B --contains add.df_2H=0x2422066B --contains hvcall_5=0x004050AD --contains rfh=0x05C0000D
 	build/llvm-rustc/bin/llvm-objdump -d build/codegen/tricore_phase6_tc18_isa.o > build/codegen/tricore_phase6_tc18_isa.dis
 	@set -e; for insn in "enable" "disable" "disable d4" "restore d4" "mfcr d4" "mtcr" "svlcx" "rslcx" "lsync" "addx d2, d4, d5" "addc d3, d6, d7" "subx d2, d4, d5" "subc d3, d6, d7" "adds d2" "adds\.u d2" "subs d2" "subs\.u d2" "min d2" "max d2" "abs d2, d4" "cadd d2" "seln d2" "mul e2, d4, d5" "mul\.u e2, d4, d5" "madd e2, e4, d6, d7" "div64 e2, e4, e6" "div64\.u e2, e4, e6" "rem64 e2, e4, e6" "rem64\.u e2, e4, e6" "clz d2, d4" "clo d2, d4" "cls d2, d4" "popcnt\.w d2, d4" "shuffle d2, d4, 27" "dextr d2, d4, d5, 8" "extr d2, d4, 0, 8" "extr\.u d2, d4, 4, 12" "insert d2, d4, d5, 8, 8" "ld\.d e2, \[a4\]0" "st\.d \[a4\]8, e2" "ldmst \[a4\]0, e2" "swapmsk\.w \[a4\]0, e2" "movh\.a a2" "add\.a a2, a4, a5" "sub\.a a2, a4, a5" "addsc\.a a2, a4, d4, 2" "eq\.a d2, a4, a5" "ne\.a d2, a4, a5" "lt\.a d2, a4, a5" "ge\.a d2, a4, a5" "cachea\.i \[a4\]0" "cachei\.wi \[a4\]0" "add\.f d2, d4, d5" "msub\.f d2, d4, d5, d6" "abs\.f d2, d4" "neg\.f d2, d4" "ftohp d2, d4" "hptof d2, d4" "add\.df e2, e4, e6" "sub\.df e2, e4, e6" "mul\.df e2, e4, e6" "div\.df e2, e4, e6" "madd\.df e2, e4, e6, e8" "msub\.df e2, e4, e6, e8" "cmp\.df d2, e4, e6" "dftoiz d2, e4" "itodf e2, d4" "dftof d2, e4" "ftodf e2, d4" "hvcall 5" "mfdcr e2" "mtdcr" "cachea\.wi\.vm \[a4\]0" "add\.h d2, d4, d5" "sub\.h d2, d4, d5" "adds\.h d2, d4, d5" "subs\.h d2, d4, d5" "mul\.q d2, d4, d5, 1" "madd\.q d2, d4, d5, d6, 1" "msub\.q d2, d4, d5, d6, 1" "ftoq31 d2, d4, d5" "ftoq31z d2, d4, d5" "q31tof d2, d4, d5" "not d2" "rsub d2" "sh d2, 2" "cmov d2, d15, d4" "cmovn d2, d15, d5" "mov\.a a5, 3" "sub\.a a10, 16" "loop a5," "loopu " "rfh" "rfm"; do \
 		grep -qE "$$insn" build/codegen/tricore_phase6_tc18_isa.dis || (echo "MISSING disasm: $$insn" && exit 1); \
 	done
 	printf "\tadd.f d2, d4, d5\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj - -o build/codegen/tricore_tc162_addf.o
-	python3 -c 'import struct; b=open("build/codegen/tricore_tc162_addf.o","rb").read(); shoff,=struct.unpack_from("<I",b,32); shsz,shnum,shstr=struct.unpack_from("<HHH",b,46); so,ss=struct.unpack_from("<II",b,shoff+shstr*shsz+16); st=b[so:so+ss]; txt=[b[o:o+z] for i in range(shnum) for n,_,_,_,o,z in [struct.unpack_from("<IIIIII",b,shoff+i*shsz)] if st[n:st.find(b"\0",n)]==b".text"][0]; w,=struct.unpack_from("<I",txt,0); assert w==0x2420056B, hex(w)'
+	python3 scripts/elf32_util.py check-text build/codegen/tricore_tc162_addf.o --width 32 --expect-prefix 0x2420056B
 	printf "\tdiv e2, d4, d5\n\tdiv.u e2, d4, d5\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj - -o build/codegen/tricore_tc18_div32.o
-	python3 -c 'import struct; b=open("build/codegen/tricore_tc18_div32.o","rb").read(); shoff,=struct.unpack_from("<I",b,32); shsz,shnum,shstr=struct.unpack_from("<HHH",b,46); so,ss=struct.unpack_from("<II",b,shoff+shstr*shsz+16); st=b[so:so+ss]; txt=[b[o:o+z] for i in range(shnum) for n,_,_,_,o,z in [struct.unpack_from("<IIIIII",b,shoff+i*shsz)] if st[n:st.find(b"\0",n)]==b".text"][0]; w=struct.unpack_from("<II",txt,0); assert w==(0x2201544B,0x2211544B), [hex(x) for x in w]'
+	python3 scripts/elf32_util.py check-text build/codegen/tricore_tc18_div32.o --width 32 --expect-prefix 0x2201544B,0x2211544B
 	printf "\taddsc.a a2, a4, d5, 2\n\tsh d2, d4, 5\n\tsh d2, d4, -18\n\tsha d2, d4, -18\n\tand d2, d4, 7\n\tor d2, d4, 15\n\txor d2, d4, 31\n\tjeq d4, 0, target\n\tjne d4, 5, target\n\tjlt d4, -3, target\n\tjge d4, 4, target\n\tjlt.u d4, 7, target\n\tjge.u d4, 8, target\ntarget:\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj - -o build/codegen/tricore_imm_alu_brc.o
-	python3 -c 'import struct; b=open("build/codegen/tricore_imm_alu_brc.o","rb").read(); shoff,=struct.unpack_from("<I",b,32); shsz,shnum,shstr=struct.unpack_from("<HHH",b,46); so,ss=struct.unpack_from("<II",b,shoff+shstr*shsz+16); st=b[so:so+ss]; txt=[b[o:o+z] for i in range(shnum) for n,_,_,_,o,z in [struct.unpack_from("<IIIIII",b,shoff+i*shsz)] if st[n:st.find(b"\0",n)]==b".text"][0]; got=struct.unpack_from("<13I",txt,0); exp=(0x26024501,0x2000548F,0x201EE48F,0x203EE48F,0x2100748F,0x2140F48F,0x2181F48F,0x000C04DF,0x800A54DF,0x0008D4BF,0x000644FF,0x800474BF,0x800284FF); assert got==exp, ([hex(x) for x in got], [hex(x) for x in exp])'
+	python3 scripts/elf32_util.py check-text build/codegen/tricore_imm_alu_brc.o --width 32 --expect-prefix 0x26024501,0x2000548F,0x201EE48F,0x203EE48F,0x2100748F,0x2140F48F,0x2181F48F,0x000C04DF,0x800A54DF,0x0008D4BF,0x000644FF,0x800474BF,0x800284FF
 	! printf "\tsh d2, d4, 256\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj - -o /dev/null 2>/dev/null
 	! printf "\tand d2, d4, 512\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj - -o /dev/null 2>/dev/null
 	! printf "\tjeq d4, 8, target\ntarget:\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj - -o /dev/null 2>/dev/null
@@ -701,7 +701,7 @@ build-tc4d9-hil: build-sysroot build-tricore-hal
 	$(RUSTC_STAGE1) --target tricore-tc18-unknown-none-eabi --edition 2024 -g -O -L build/sysroot/tricore-tc18-unknown-none-eabi --extern core=build/sysroot/tricore-tc18-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc18-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_tricore=build/sysroot/tricore-tc18-unknown-none-eabi/librustauto_tricore.rlib -C link-arg=-Tbsp/tricore-tc4xx/ram-hil.x -C link-arg=build/bsp/tricore_tc4xx_start_ram.o tests/rustc/tricore_tc4d9_hil.rs -o build/rustc/tricore_tc4d9_hil.elf
 	readelf -h build/rustc/tricore_tc4d9_hil.elf | grep -q "EXEC (Executable file)"
 	readelf -h build/rustc/tricore_tc4d9_hil.elf | grep -q "Siemens Tricore"
-	python3 -c 'import struct; b=open("build/rustc/tricore_tc4d9_hil.elf","rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0x70100000 and a+s<=0x70110000) or (a>=0x70030000 and a+s<=0x70038000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"'
+	python3 scripts/elf32_util.py check-ram build/rustc/tricore_tc4d9_hil.elf --profile tc4d9
 	$(LLVM_DWARFDUMP) --verify build/rustc/tricore_tc4d9_hil.elf
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/rustc/tricore_tc4d9_hil.elf > build/rustc/tricore_tc4d9_hil.dis
 	@set -e; for insn in "mul\.f " "add\.df " "div64 " "add\.h " "mfcr " "lsync"; do \
@@ -719,7 +719,7 @@ build-tc4d9-hil-ext: build-sysroot build-tricore-hal
 	@set -e; for opt in 2 z; do \
 		$(RUSTC_STAGE1) --target tricore-tc18-unknown-none-eabi --edition 2024 -g -C opt-level=$$opt -L build/sysroot/tricore-tc18-unknown-none-eabi --extern core=build/sysroot/tricore-tc18-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc18-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_tricore=build/sysroot/tricore-tc18-unknown-none-eabi/librustauto_tricore.rlib -C link-arg=-Tbsp/tricore-tc4xx/ram-hil.x -C link-arg=build/bsp/tricore_tc4xx_start_ram.o tests/rustc/tricore_tc4d9_hil_ext.rs -o build/rustc/tricore_tc4d9_hil_ext_O$$opt.elf; \
 		readelf -h build/rustc/tricore_tc4d9_hil_ext_O$$opt.elf | grep -q "0x80000"; \
-		python3 -c 'import struct,sys; b=open(sys.argv[1],"rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0x70100000 and a+s<=0x70110000) or (a>=0x70030000 and a+s<=0x70038000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"' build/rustc/tricore_tc4d9_hil_ext_O$$opt.elf; \
+		python3 scripts/elf32_util.py check-ram build/rustc/tricore_tc4d9_hil_ext_O$$opt.elf --profile tc4d9; \
 		$(LLVM_DWARFDUMP) --verify build/rustc/tricore_tc4d9_hil_ext_O$$opt.elf; \
 	done
 	@echo "RAM-only TC4D9XP extended HIL ELFs (-O2, -Oz) verified."
@@ -733,7 +733,7 @@ build-tc4d9-hil-hv: build-sysroot build-tricore-hal
 	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc4dx -filetype=obj bsp/tricore-tc4xx/start_ram.s -o build/bsp/tricore_tc4xx_start_ram.o
 	$(RUSTC_STAGE1) --target tricore-tc18-unknown-none-eabi --edition 2024 -g -O -L build/sysroot/tricore-tc18-unknown-none-eabi --extern core=build/sysroot/tricore-tc18-unknown-none-eabi/libcore.rlib --extern compiler_builtins=build/sysroot/tricore-tc18-unknown-none-eabi/libcompiler_builtins.rlib --extern rustauto_tricore=build/sysroot/tricore-tc18-unknown-none-eabi/librustauto_tricore.rlib -C link-arg=-Tbsp/tricore-tc4xx/ram-hil.x -C link-arg=build/bsp/tricore_tc4xx_start_ram.o tests/rustc/tricore_tc4d9_hil_hv.rs -o build/rustc/tricore_tc4d9_hil_hv.elf
 	readelf -h build/rustc/tricore_tc4d9_hil_hv.elf | grep -q "0x80000"
-	python3 -c 'import struct; b=open("build/rustc/tricore_tc4d9_hil_hv.elf","rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0x70100000 and a+s<=0x70110000) or (a>=0x70030000 and a+s<=0x70038000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"'
+	python3 scripts/elf32_util.py check-ram build/rustc/tricore_tc4d9_hil_hv.elf --profile tc4d9
 	$(LLVM_DWARFDUMP) --verify build/rustc/tricore_tc4d9_hil_hv.elf
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/rustc/tricore_tc4d9_hil_hv.elf > build/rustc/tricore_tc4d9_hil_hv.dis
 	@set -e; for insn in "mtdcr" "mfdcr" "rfh" "hvcall 7" "hvcall 42"; do \
@@ -751,7 +751,7 @@ build-tc4d9-hil-c: install-toolchain
 	readelf -h build/clang-hil/tc4d9_hil_c.elf | grep -q "0x80000"
 	readelf -S build/clang-hil/tc4d9_hil_c.elf | grep -q "\.eh_frame"
 	readelf -S build/clang-hil/tc4d9_hil_c.elf | grep -q "\.gcc_except_table"
-	python3 -c 'import struct; b=open("build/clang-hil/tc4d9_hil_c.elf","rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0x70100000 and a+s<=0x70110000) or (a>=0x70030000 and a+s<=0x70038000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"'
+	python3 scripts/elf32_util.py check-ram build/clang-hil/tc4d9_hil_c.elf --profile tc4d9
 	$(LLVM_DWARFDUMP) --verify build/clang-hil/tc4d9_hil_c.elf
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/clang-hil/tc4d9_hil_c.elf > build/clang-hil/tc4d9_hil_c.dis
 	@set -e; for pat in "add\.df " "swap\.w " "\[a0\]" "\[a1\]" "__cxa_throw"; do \
@@ -772,7 +772,7 @@ build-tc4d9-hil-smp: install-toolchain
 	readelf -h build/clang-hil/tc4d9_hil_smp.elf | grep -q "0x80000"
 	readelf -S build/clang-hil/tc4d9_hil_smp.elf | grep -q "\.eh_frame"
 	readelf -S build/clang-hil/tc4d9_hil_smp.elf | grep -q "\.gcc_except_table"
-	python3 -c 'import struct; b=open("build/clang-hil/tc4d9_hil_smp.elf","rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0x70100000 and a+s<=0x70110000) or (a>=0x70030000 and a+s<=0x70038000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"'
+	python3 scripts/elf32_util.py check-ram build/clang-hil/tc4d9_hil_smp.elf --profile tc4d9
 	$(LLVM_DWARFDUMP) --verify build/clang-hil/tc4d9_hil_smp.elf
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/clang-hil/tc4d9_hil_smp.elf > build/clang-hil/tc4d9_hil_smp.dis
 	@set -e; for pat in "swap\.w " "__atomic_fetch_add_8" "__cxa_throw" "__tc4d9_cpu1_entry"; do \
@@ -792,7 +792,7 @@ build-tc4d9-hil-std: install-toolchain
 	build/llvm-rustc/bin/llvm-nm build/rustc-std/tc4d9_hil_std.elf | grep -q "rust_eh_personality"
 	build/llvm-rustc/bin/llvm-nm build/rustc-std/tc4d9_hil_std.elf | grep -q "_Unwind_RaiseException"
 	build/llvm-rustc/bin/llvm-nm build/rustc-std/tc4d9_hil_std.elf | grep -q "_Unwind_Resume"
-	python3 -c 'import struct; b=open("build/rustc-std/tc4d9_hil_std.elf","rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0x70100000 and a+s<=0x70110000) or (a>=0x70010000 and a+s<=0x70038000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"'
+	python3 scripts/elf32_util.py check-ram build/rustc-std/tc4d9_hil_std.elf --profile tc4d9-std
 	$(LLVM_DWARFDUMP) --verify build/rustc-std/tc4d9_hil_std.elf
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/rustc-std/tc4d9_hil_std.elf > build/rustc-std/tc4d9_hil_std.dis
 	@set -e; for pat in "debug" "mfcr " "(add|mul)\.df "; do \
@@ -812,7 +812,7 @@ build-tc4d9-hil-std-smp: install-toolchain
 	build/llvm-rustc/bin/llvm-nm build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "rust_eh_personality"
 	build/llvm-rustc/bin/llvm-nm build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "_Unwind_RaiseException"
 	build/llvm-rustc/bin/llvm-nm build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "__tc4d9_cpu1_entry"
-	python3 -c 'import struct; b=open("build/rustc-std/tc4d9_hil_std_smp.elf","rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0x70100000 and a+s<=0x70110000) or (a>=0x70010000 and a+s<=0x70038000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"'
+	python3 scripts/elf32_util.py check-ram build/rustc-std/tc4d9_hil_std_smp.elf --profile tc4d9-std
 	$(LLVM_DWARFDUMP) --verify build/rustc-std/tc4d9_hil_std_smp.elf
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/rustc-std/tc4d9_hil_std_smp.elf > build/rustc-std/tc4d9_hil_std_smp.dis
 	@set -e; for pat in "debug" "mfcr " "(cmpswap|swap)\.w "; do \
@@ -924,7 +924,7 @@ build-u2b24e-hil-c: install-toolchain
 	readelf -h build/clang-hil/u2b24e_hil_c.elf | grep -q "0x301501"
 	readelf -S build/clang-hil/u2b24e_hil_c.elf | grep -q "\.eh_frame"
 	readelf -S build/clang-hil/u2b24e_hil_c.elf | grep -q "\.gcc_except_table"
-	python3 -c 'import struct; b=open("build/clang-hil/u2b24e_hil_c.elf","rb").read(); _,phoff=struct.unpack_from("<II",b,24); entsz,phnum=struct.unpack_from("<HH",b,42); ok=lambda a,s: (a>=0xFE000000 and a+s<=0xFE040000) or (a>=0xFDE00000 and a+s<=0xFDE10000); bad=[(hex(pa),hex(ms)) for i in range(phnum) for t,_,_,pa,_,ms,_,_ in [struct.unpack_from("<IIIIIIII",b,phoff+i*entsz)] if t==1 and not ok(pa,ms)]; assert not bad, f"non-RAM PT_LOAD: {bad}"'
+	python3 scripts/elf32_util.py check-ram build/clang-hil/u2b24e_hil_c.elf --profile u2b24e-c
 	$(LLVM_DWARFDUMP) --verify build/clang-hil/u2b24e_hil_c.elf
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=rh850g4mh build/clang-hil/u2b24e_hil_c.elf > build/clang-hil/u2b24e_hil_c.dis
 	@set -e; for pat in "addf\.d " "ldl\.w " ", (gp|r4), " "__cxa_throw"; do \

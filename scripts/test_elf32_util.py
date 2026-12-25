@@ -1,0 +1,544 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/elf32_util.py and refactored script integrations."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import elf32_util
+
+
+def build_synthetic_elf32(
+    *,
+    e_type: int = 2,
+    e_machine: int = elf32_util.EM_TRICORE,
+    e_entry: int = 0x70100000,
+    e_flags: int = 0x00080000,
+    ei_class: int = elf32_util.ELFCLASS32,
+    ei_data: int = elf32_util.ELFDATA2LSB,
+    magic: bytes = elf32_util.ELF_MAGIC,
+    segments: list[tuple[int, int, bytes, int]] | None = None,
+    sections: list[tuple[str, int, bytes]] | None = None,
+    symbols: list[tuple[str, int, int]] | None = None,
+) -> bytes:
+    """Build a minimal valid (or intentionally malformed) ELF32 binary.
+
+    ``segments`` entries are ``(p_type, p_paddr, payload_bytes, p_memsz)``.
+    ``sections`` entries are ``(name, sh_type, content_bytes)``.
+    ``symbols`` entries are ``(name, st_value, st_size)``.
+    """
+    segments = list(segments or [])
+    sections = list(sections or [])
+    symbols = list(symbols or [])
+
+    ehdr_size = 52
+    phdr_size = 32
+    shdr_size = 40
+
+    e_phoff = ehdr_size if segments else 0
+    cursor = ehdr_size + len(segments) * phdr_size
+
+    # Place segment payloads
+    seg_records: list[tuple[int, int, int, int, int, int]] = []
+    seg_blobs = bytearray()
+    for p_type, p_paddr, payload, p_memsz in segments:
+        p_offset = cursor
+        seg_blobs.extend(payload)
+        cursor += len(payload)
+        seg_records.append((p_type, p_offset, p_paddr, len(payload), p_memsz, 5))
+
+    # Build section list: [NULL, ...user sections, optional .strtab + .symtab, .shstrtab]
+    shstrtab = bytearray(b"\x00")
+    sh_entries: list[tuple[int, int, int, int, int, int, int, int, int, int]] = []
+    sec_blobs = bytearray()
+
+    def add_shstr(name: str) -> int:
+        if not name:
+            return 0
+        off = len(shstrtab)
+        shstrtab.extend(name.encode("utf-8") + b"\x00")
+        return off
+
+    # Index 0: SHT_NULL
+    sh_entries.append((0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+
+    for name, sh_type, content in sections:
+        sh_name = add_shstr(name)
+        sh_offset = cursor
+        sec_blobs.extend(content)
+        cursor += len(content)
+        sh_entries.append((sh_name, sh_type, 0, 0, sh_offset, len(content), 0, 0, 1, 0))
+
+    if symbols:
+        strtab = bytearray(b"\x00")
+        symtab = bytearray(b"\x00" * 16)  # STN_UNDEF
+        for sym_name, st_value, st_size in symbols:
+            st_name = len(strtab)
+            strtab.extend(sym_name.encode("utf-8") + b"\x00")
+            symtab.extend(struct.pack("<IIIBBH", st_name, st_value, st_size, 0x12, 0, 1))
+
+        strtab_idx = len(sh_entries)
+        strtab_off = cursor
+        sec_blobs.extend(strtab)
+        cursor += len(strtab)
+        sh_entries.append(
+            (add_shstr(".strtab"), 3, 0, 0, strtab_off, len(strtab), 0, 0, 1, 0)
+        )
+
+        symtab_off = cursor
+        sec_blobs.extend(symtab)
+        cursor += len(symtab)
+        sh_entries.append(
+            (
+                add_shstr(".symtab"),
+                elf32_util.SHT_SYMTAB,
+                0,
+                0,
+                symtab_off,
+                len(symtab),
+                strtab_idx,
+                1,
+                4,
+                16,
+            )
+        )
+
+    if len(sh_entries) > 1:
+        e_shstrndx = len(sh_entries)
+        shstr_name = add_shstr(".shstrtab")
+        shstr_off = cursor
+        sec_blobs.extend(shstrtab)
+        cursor += len(shstrtab)
+        sh_entries.append(
+            (shstr_name, 3, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0)
+        )
+        e_shoff = cursor
+        e_shnum = len(sh_entries)
+    else:
+        e_shstrndx = 0
+        e_shoff = 0
+        e_shnum = 0
+
+    e_ident = magic + bytes([ei_class, ei_data, 1]) + b"\x00" * 9
+    ehdr = e_ident + struct.pack(
+        "<HHIIIIIHHHHHH",
+        e_type,
+        e_machine,
+        1,  # EV_CURRENT
+        e_entry,
+        e_phoff,
+        e_shoff,
+        e_flags,
+        ehdr_size,
+        phdr_size if segments else 0,
+        len(segments),
+        shdr_size if e_shnum else 0,
+        e_shnum,
+        e_shstrndx,
+    )
+
+    phdr_bytes = b"".join(
+        struct.pack("<IIIIIIII", p_type, p_off, p_paddr, p_paddr, filesz, memsz, flags, 4)
+        for p_type, p_off, p_paddr, filesz, memsz, flags in seg_records
+    )
+    shdr_bytes = (
+        b"".join(struct.pack("<IIIIIIIIII", *entry) for entry in sh_entries)
+        if e_shnum
+        else b""
+    )
+
+    return ehdr + phdr_bytes + bytes(seg_blobs) + bytes(sec_blobs) + shdr_bytes
+
+
+class TestElf32Util(unittest.TestCase):
+    def test_valid_header_and_metadata(self) -> None:
+        raw = build_synthetic_elf32(
+            e_machine=elf32_util.EM_V800,
+            e_entry=0xFE000100,
+            e_flags=0x00301501,
+        )
+        elf = elf32_util.parse_elf32_bytes(raw, expected_machine=elf32_util.EM_V800)
+        self.assertEqual(elf.e_machine, elf32_util.EM_V800)
+        self.assertEqual(elf.e_entry, 0xFE000100)
+        self.assertEqual(elf.e_flags, 0x00301501)
+        self.assertEqual(elf.program_headers(), [])
+        self.assertEqual(elf.section_headers(), [])
+
+    def test_invalid_headers_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            elf32_util.parse_elf32_bytes(b"short")
+        with self.assertRaises(ValueError):
+            elf32_util.parse_elf32_bytes(build_synthetic_elf32(magic=b"NOPE"))
+        with self.assertRaises(ValueError):
+            elf32_util.parse_elf32_bytes(build_synthetic_elf32(ei_class=2))  # ELF64
+        with self.assertRaises(ValueError):
+            elf32_util.parse_elf32_bytes(build_synthetic_elf32(ei_data=2))  # big-endian
+        with self.assertRaises(ValueError):
+            elf32_util.parse_elf32_bytes(
+                build_synthetic_elf32(e_machine=elf32_util.EM_TRICORE),
+                expected_machine=elf32_util.EM_V800,
+            )
+
+    def test_ram_profiles_accept_and_reject_boundaries(self) -> None:
+        # TC4D9 upper DSPR0 vs std DSPR0 vs vendor DSPR0
+        self.assertTrue(elf32_util.in_ram(0x70100000, 0x10000, "tc4d9"))
+        self.assertFalse(elf32_util.in_ram(0x70100000, 0x10001, "tc4d9"))
+        self.assertTrue(elf32_util.in_ram(0x70030000, 0x8000, "tc4d9"))
+        self.assertFalse(elf32_util.in_ram(0x70020000, 0x1000, "tc4d9"))
+        self.assertTrue(elf32_util.in_ram(0x70020000, 0x1000, "tc4d9-vendor"))
+        self.assertFalse(elf32_util.in_ram(0x70010000, 0x1000, "tc4d9-vendor"))
+        self.assertTrue(elf32_util.in_ram(0x70010000, 0x28000, "tc4d9-std"))
+        self.assertFalse(elf32_util.in_ram(0x80000000, 0x100, "tc4d9-std"))
+
+        # RH850/U2B24E: u2b24e allows up to 0xFE060000, u2b24e-c allows up to 0xFE040000
+        self.assertTrue(elf32_util.in_ram(0xFDE00000, 0x10000, "u2b24e"))
+        self.assertTrue(elf32_util.in_ram(0xFE040000, 0x20000, "u2b24e"))
+        self.assertFalse(elf32_util.in_ram(0xFE040000, 0x100, "u2b24e-c"))
+        self.assertTrue(elf32_util.in_ram(0xFE000000, 0x40000, "u2b24e-c"))
+        self.assertFalse(elf32_util.in_ram(0x70100000, -1, "tc4d9"))
+
+        with self.assertRaises(ValueError):
+            elf32_util.in_ram(0x70100000, 4, "unknown-profile")
+
+    def test_load_segments_ram_enforcement(self) -> None:
+        raw_ok = build_synthetic_elf32(
+            segments=[
+                (elf32_util.PT_LOAD, 0x70100000, b"\x01\x02\x03\x04", 4),
+                (elf32_util.PT_LOAD, 0x70030000, b"", 0x100),  # BSS-only segment in RAM
+                (4, 0x80000000, b"\xaa\xbb", 2),  # PT_NOTE outside RAM (ignored)
+            ]
+        )
+        elf_ok = elf32_util.parse_elf32_bytes(raw_ok)
+        segs = elf_ok.load_segments("tc4d9")
+        self.assertEqual(segs, [(0x70100000, b"\x01\x02\x03\x04", 4)])
+
+        # Out-of-range PFLASH PT_LOAD must raise RuntimeError
+        raw_pflash = build_synthetic_elf32(
+            segments=[(elf32_util.PT_LOAD, 0x80000000, b"\x00\x00\x00\x00", 4)]
+        )
+        elf_pflash = elf32_util.parse_elf32_bytes(raw_pflash)
+        with self.assertRaises(RuntimeError):
+            elf_pflash.load_segments("tc4d9")
+
+        # Even a zero-filesz BSS PT_LOAD outside RAM must be rejected
+        raw_bad_bss = build_synthetic_elf32(
+            segments=[(elf32_util.PT_LOAD, 0x70010000, b"", 0x200)]
+        )
+        elf_bad_bss = elf32_util.parse_elf32_bytes(raw_bad_bss)
+        with self.assertRaises(RuntimeError):
+            elf_bad_bss.load_segments("tc4d9")
+        # But accepted under tc4d9-std
+        self.assertEqual(elf_bad_bss.load_segments("tc4d9-std"), [])
+
+    def test_sections_and_symbols(self) -> None:
+        text_bytes = struct.pack("<4I", 0x0300000D, 0x0340000D, 0x03C0040D, 0x0380040D)
+        ro_bytes = b"RustAuto\x00"
+        raw = build_synthetic_elf32(
+            sections=[
+                (".text", 1, text_bytes),
+                (".rodata", 1, ro_bytes),
+            ],
+            symbols=[
+                ("_start", 0x70100000, 16),
+                ("_halt", 0x70100010, 4),
+                ("_RNvC4demo3fib", 0x70100020, 64),
+            ],
+        )
+        elf = elf32_util.parse_elf32_bytes(raw)
+        self.assertEqual(elf.section_bytes(".text"), text_bytes)
+        with self.assertRaises(KeyError):
+            elf.section_bytes(".nonexistent")
+        sizes = elf.section_sizes()
+        self.assertEqual(sizes[".text"], len(text_bytes))
+        self.assertEqual(sizes[".rodata"], len(ro_bytes))
+
+        self.assertEqual(
+            elf.symbols(),
+            {"_start": 0x70100000, "_halt": 0x70100010, "_RNvC4demo3fib": 0x70100020},
+        )
+        self.assertEqual(elf.symbols(("_start", "_halt")), {"_start": 0x70100000, "_halt": 0x70100010})
+        self.assertEqual(
+            elf.symbols(predicate=lambda n: "fib" in n),
+            {"_RNvC4demo3fib": 0x70100020},
+        )
+        self.assertEqual(
+            elf.symbols_with_size(("_start",)),
+            {"_start": (0x70100000, 16)},
+        )
+        self.assertEqual(elf.find_symbol("_halt"), 0x70100010)
+        with self.assertRaises(RuntimeError):
+            elf.find_symbol("missing_symbol")
+
+    def test_cli_check_ram(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ok_path = Path(td) / "ok.elf"
+            bad_path = Path(td) / "bad.elf"
+            ok_path.write_bytes(
+                build_synthetic_elf32(
+                    segments=[(elf32_util.PT_LOAD, 0xFE000000, b"\x00" * 16, 16)]
+                )
+            )
+            bad_path.write_bytes(
+                build_synthetic_elf32(
+                    segments=[(elf32_util.PT_LOAD, 0xFE040000, b"\x00" * 16, 16)]
+                )
+            )
+
+            self.assertEqual(
+                elf32_util.main(["check-ram", str(ok_path), "--profile", "u2b24e-c"]),
+                0,
+            )
+            self.assertEqual(
+                elf32_util.main(["check-ram", str(bad_path), "--profile", "u2b24e-c"]),
+                1,
+            )
+            self.assertEqual(
+                elf32_util.main(["check-ram", str(bad_path), "--profile", "u2b24e"]),
+                0,
+            )
+            self.assertEqual(
+                elf32_util.main(
+                    ["check-ram", str(bad_path), "--range", "0xFE040000:0xFE050000"]
+                ),
+                0,
+            )
+
+    def test_cli_check_text_all_makefile_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 16-bit halfwords: prefix + pair + triple (like Makefile L573)
+            hw_path = Path(td) / "fxu.o"
+            hw_bytes = struct.pack(
+                "<11H",
+                0x330C, 0x386F, 0x440C, 0x487F, 0x338D, 0x448D,
+                0x07A6, 0x0A9D, 0x0010,
+                0x17E1, 0x1DA4,
+            )
+            hw_path.write_bytes(build_synthetic_elf32(sections=[(".text", 1, hw_bytes)]))
+            self.assertEqual(
+                elf32_util.main(
+                    [
+                        "check-text",
+                        str(hw_path),
+                        "--width",
+                        "16",
+                        "--expect-prefix",
+                        "0x330c,0x386f,0x440c,0x487f,0x338d,0x448d",
+                        "--contains",
+                        "0x07a6,0x0a9d,0x0010",
+                        "--contains",
+                        "0x17e1,0x1da4",
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(
+                elf32_util.main(
+                    [
+                        "check-text",
+                        str(hw_path),
+                        "--width",
+                        "16",
+                        "--contains",
+                        "0xdead,0xbeef",
+                    ]
+                ),
+                1,
+            )
+
+            # 16-bit halfwords at offset 6 (like Makefile L616)
+            loop_path = Path(td) / "loop.o"
+            loop_bytes = struct.pack("<5H", 0, 0, 0, 0x06E8, 0x0003)
+            loop_path.write_bytes(build_synthetic_elf32(sections=[(".text", 1, loop_bytes)]))
+            self.assertEqual(
+                elf32_util.main(
+                    ["check-text", str(loop_path), "--width", "16", "--expect-at", "6:0x06E8,0x0003"]
+                ),
+                0,
+            )
+            self.assertEqual(
+                elf32_util.main(
+                    ["check-text", str(loop_path), "--width", "16", "--expect-at", "6:0x06E8,0x0004"]
+                ),
+                1,
+            )
+
+            # 32-bit words with stride 2 (unaligned 2-byte boundary, like Makefile L624)
+            tc_path = Path(td) / "tc18.o"
+            tc_bytes = (
+                struct.pack("<4I", 0x0300000D, 0x0340000D, 0x03C0040D, 0x0380040D)
+                + struct.pack("<H", 0x0000)  # 16-bit density instruction shifts alignment by 2
+                + struct.pack("<I", 0x2202644B)
+            )
+            tc_path.write_bytes(build_synthetic_elf32(sections=[(".text", 1, tc_bytes)]))
+            self.assertEqual(
+                elf32_util.main(
+                    [
+                        "check-text",
+                        str(tc_path),
+                        "--width",
+                        "32",
+                        "--stride",
+                        "2",
+                        "--expect-prefix",
+                        "0x0300000D,0x0340000D,0x03C0040D,0x0380040D",
+                        "--contains",
+                        "div64=0x2202644B",
+                    ]
+                ),
+                0,
+            )
+            # Without stride=2 (default stride=4), unaligned word is not matched
+            self.assertEqual(
+                elf32_util.main(
+                    [
+                        "check-text",
+                        str(tc_path),
+                        "--width",
+                        "32",
+                        "--contains",
+                        "div64=0x2202644B",
+                    ]
+                ),
+                1,
+            )
+
+    def test_cross_script_importlib_and_dry_run_hil(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Test hil-u2b24e.py --backend dry-run via subprocess (valid RAM & rejected non-RAM)
+            rh_elf = Path(td) / "u2b.elf"
+            rh_elf.write_bytes(
+                build_synthetic_elf32(
+                    e_machine=elf32_util.EM_V800,
+                    e_entry=0xFE000000,
+                    e_flags=0x00301501,
+                    segments=[(elf32_util.PT_LOAD, 0xFE000000, b"\x00" * 32, 32)],
+                    symbols=[
+                        ("_start", 0xFE000000, 8),
+                        ("rust_main", 0xFE000008, 8),
+                        ("_halt", 0xFE000010, 4),
+                        ("HIL_MAILBOX", 0xFDE00000, 44),
+                    ],
+                )
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "hil-u2b24e.py"),
+                    "--elf",
+                    str(rh_elf),
+                    "--mode",
+                    "base",
+                    "--backend",
+                    "dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+
+            rh_bad = Path(td) / "u2b_bad.elf"
+            rh_bad.write_bytes(
+                build_synthetic_elf32(
+                    e_machine=elf32_util.EM_V800,
+                    e_entry=0x00000000,
+                    e_flags=0x00301501,
+                    segments=[(elf32_util.PT_LOAD, 0x00000000, b"\x00" * 16, 16)],
+                    symbols=[("_start", 0, 4), ("rust_main", 4, 4), ("_halt", 8, 4)],
+                )
+            )
+            proc_bad = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "hil-u2b24e.py"),
+                    "--elf",
+                    str(rh_bad),
+                    "--mode",
+                    "base",
+                    "--backend",
+                    "dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc_bad.returncode, 0)
+
+            # 2. Test loading refactored scripts via importlib
+            tc_elf = Path(td) / "tc.elf"
+            tc_elf.write_bytes(
+                build_synthetic_elf32(
+                    e_machine=elf32_util.EM_TRICORE,
+                    e_entry=0x70100000,
+                    e_flags=0x00080000,
+                    segments=[(elf32_util.PT_LOAD, 0x70100000, b"\x01\x02\x03\x04", 4)],
+                    sections=[(".text", 1, b"\x01\x02\x03\x04")],
+                    symbols=[
+                        ("_start", 0x70100000, 4),
+                        ("_halt", 0x70100004, 2),
+                        ("rust_main", 0x70100008, 8),
+                        ("_RNvC4demo3fib", 0x70100010, 16),
+                        ("__TRAP_TABLE", 0x70100100, 0),
+                        ("__HV_TRAP_TABLE", 0x70100200, 0),
+                        ("__DATA_BEGIN", 0x70030000, 0),
+                    ],
+                )
+            )
+
+            def load_script(filename: str):
+                spec = importlib.util.spec_from_file_location(
+                    filename.replace("-", "_").replace(".py", ""),
+                    SCRIPTS_DIR / filename,
+                )
+                assert spec and spec.loader
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+
+            mod_cd = load_script("c-differential-qemu.py")
+            self.assertEqual(mod_cd.find_symbol(str(tc_elf), "_halt"), 0x70100004)
+            self.assertEqual(mod_cd.read_elf32_flags(str(tc_elf)), 0x00080000)
+
+            mod_illd = load_script("test-illd-interop.py")
+            entry, segs = mod_illd.parse_elf32(tc_elf, check_ram=True)
+            self.assertEqual(entry, 0x70100000)
+            self.assertEqual(segs, [(0x70100000, b"\x01\x02\x03\x04", 4)])
+
+            mod_abi = load_script("test-vendor-abi.py")
+            entry, segs, syms_sz = mod_abi.parse_elf32(tc_elf, check_ram=True)
+            self.assertEqual(entry, 0x70100000)
+            self.assertEqual(syms_sz["_start"], (0x70100000, 4))
+
+            mod_bench = load_script("bench-vendor.py")
+            entry, segs, syms_sz, sec_sz = mod_bench.parse_elf32(tc_elf)
+            self.assertEqual(entry, 0x70100000)
+            self.assertEqual(sec_sz[".text"], 4)
+
+            for fname, expected_sym in (
+                ("hil-tc4d9.py", "_halt"),
+                ("hil-tc4d9-c.py", "_halt"),
+                ("hil-tc4d9-dwarf.py", "_RNvC4demo3fib"),
+                ("hil-tc4d9-ext.py", "__TRAP_TABLE"),
+                ("hil-tc4d9-hv.py", "__HV_TRAP_TABLE"),
+                ("hil-tc4d9-smp.py", "_halt"),
+                ("hil-tc4d9-std.py", "_halt"),
+                ("hil-tc4d9-std-smp.py", "__DATA_BEGIN"),
+            ):
+                mod = load_script(fname)
+                entry, segs, syms = mod.parse_elf(str(tc_elf))
+                self.assertEqual(entry, 0x70100000, msg=fname)
+                self.assertIn(expected_sym, syms, msg=fname)
+
+
+if __name__ == "__main__":
+    unittest.main()
