@@ -112,7 +112,7 @@ index a565e1fee..1abb9dee9 100644
 +    );
  }
 diff --git a/compiler/rustc_session/src/config.rs b/compiler/rustc_session/src/config.rs
-index 753a4ed..84625c2 100644
+index 753a4ed0d..84625c24f 100644
 --- a/compiler/rustc_session/src/config.rs
 +++ b/compiler/rustc_session/src/config.rs
 @@ -167,6 +167,10 @@ pub enum InstrumentCoverage {
@@ -148,7 +148,7 @@ index 753a4ed..84625c2 100644
              early_dcx.early_fatal(
                  "option `-C instrument-coverage` is not compatible with either `-C profile-use` \
 diff --git a/compiler/rustc_session/src/options.rs b/compiler/rustc_session/src/options.rs
-index 0e06713..61ccac0 100644
+index 0e0671301..61ccac0c7 100644
 --- a/compiler/rustc_session/src/options.rs
 +++ b/compiler/rustc_session/src/options.rs
 @@ -847,7 +847,8 @@ mod desc {
@@ -161,7 +161,7 @@ index 0e06713..61ccac0 100644
      pub(crate) const parse_coverage_options: &str = "`block` | `branch` | `condition`";
      pub(crate) const parse_codegen_retag_options: &str =
          "either no value or a comma-separated list of settings: `no-precise-im`, `no-precise-pin`";
-@@ -1611,7 +1612,9 @@ pub mod parse {
+@@ -1611,7 +1612,9 @@ pub(crate) fn parse_instrument_coverage(
          // Parse values that have historically been accepted by stable compilers,
          // even though they're currently just aliases for boolean values.
          *slot = match v {
@@ -965,7 +965,7 @@ index 000000000..f7d2b8e7e
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_rustauto_eabi.rs b/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_rustauto_eabi.rs
 new file mode 100644
-index 000000000..95c8b37fb
+index 000000000..ec40cf4c5
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_rustauto_eabi.rs
 @@ -0,0 +1,45 @@
@@ -1094,7 +1094,7 @@ index 000000000..4f4cee32a
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_rustauto_eabi.rs b/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_rustauto_eabi.rs
 new file mode 100644
-index 000000000..b44121327
+index 000000000..3da6cc17c
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_rustauto_eabi.rs
 @@ -0,0 +1,45 @@
@@ -1183,7 +1183,7 @@ index 000000000..833a4bdf0
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/tricore_tc162_unknown_rustauto_eabi.rs b/compiler/rustc_target/src/spec/targets/tricore_tc162_unknown_rustauto_eabi.rs
 new file mode 100644
-index 000000000..0d24af076
+index 000000000..1b81ec30e
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/tricore_tc162_unknown_rustauto_eabi.rs
 @@ -0,0 +1,45 @@
@@ -1272,7 +1272,7 @@ index 000000000..19b62ba2e
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_rustauto_eabi.rs b/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_rustauto_eabi.rs
 new file mode 100644
-index 000000000..1be6512bf
+index 000000000..a1dc1cddb
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_rustauto_eabi.rs
 @@ -0,0 +1,45 @@
