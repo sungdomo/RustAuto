@@ -2,6 +2,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "dwarf_cursor.h"
+
 extern "C" {
 extern const uint8_t __eh_frame_start[] __attribute__((weak));
 extern const uint8_t __eh_frame_end[] __attribute__((weak));
@@ -123,90 +125,6 @@ void *_Unwind_GetGR(_Unwind_Context *ctx, int reg) {
 } // extern "C"
 
 /* -------------------------------------------------------------------------- */
-/* DWARF ULEB128/SLEB128 & Pointer Encoding Helpers                           */
-/* -------------------------------------------------------------------------- */
-
-static uint32_t read_u32_unaligned(const uint8_t *p) {
-  uint32_t v = 0;
-  std::memcpy(&v, p, sizeof(v));
-  return v;
-}
-
-static uint16_t read_u16_unaligned(const uint8_t *p) {
-  uint16_t v = 0;
-  std::memcpy(&v, p, sizeof(v));
-  return v;
-}
-
-static uint64_t read_uleb128(const uint8_t *&p) {
-  uint64_t res = 0;
-  unsigned shift = 0;
-  for (;;) {
-    uint8_t b = *p++;
-    res |= static_cast<uint64_t>(b & 0x7Fu) << shift;
-    if ((b & 0x80u) == 0u)
-      break;
-    shift += 7u;
-  }
-  return res;
-}
-
-static int64_t read_sleb128(const uint8_t *&p) {
-  int64_t res = 0;
-  unsigned shift = 0;
-  uint8_t b = 0;
-  do {
-    b = *p++;
-    res |= static_cast<int64_t>(b & 0x7Fu) << shift;
-    shift += 7u;
-  } while ((b & 0x80u) != 0u);
-  if (shift < 64u && (b & 0x40u) != 0u)
-    res |= -(1LL << shift);
-  return res;
-}
-
-static uintptr_t read_encoded_ptr(const uint8_t *&p, uint8_t enc, bool apply_rel = true) {
-  if (enc == 0xFFu) /* DW_EH_PE_omit */
-    return 0;
-  const uint8_t *field = p;
-  uintptr_t val = 0;
-  switch (enc & 0x0Fu) {
-  case 0x00u: /* absptr (32-bit on TriCore/RH850) */
-  case 0x03u: /* udata4 */
-    val = read_u32_unaligned(p);
-    p += 4;
-    break;
-  case 0x0Bu: /* sdata4 */
-    val = static_cast<uintptr_t>(static_cast<int32_t>(read_u32_unaligned(p)));
-    p += 4;
-    break;
-  case 0x02u: /* udata2 */
-    val = read_u16_unaligned(p);
-    p += 2;
-    break;
-  case 0x0Au: /* sdata2 */
-    val = static_cast<uintptr_t>(static_cast<int16_t>(read_u16_unaligned(p)));
-    p += 2;
-    break;
-  case 0x01u: /* uleb128 */
-    val = static_cast<uintptr_t>(read_uleb128(p));
-    break;
-  case 0x09u: /* sleb128 */
-    val = static_cast<uintptr_t>(read_sleb128(p));
-    break;
-  default:
-    return 0;
-  }
-  if (apply_rel) {
-    if ((enc & 0x70u) == 0x10u) /* DW_EH_PE_pcrel */
-      val += reinterpret_cast<uintptr_t>(field);
-    if ((enc & 0x80u) != 0u && val != 0u) /* DW_EH_PE_indirect */
-      val = read_u32_unaligned(reinterpret_cast<const uint8_t *>(val));
-  }
-  return val;
-}
-
-/* -------------------------------------------------------------------------- */
 /* .eh_frame CIE / FDE Lookup                                                 */
 /* -------------------------------------------------------------------------- */
 
@@ -216,6 +134,7 @@ struct CieInfo {
   uint32_t ret_addr_reg;
   uint8_t fde_enc;
   uint8_t lsda_enc;
+  bool has_z_aug;
   uintptr_t personality;
   const uint8_t *init_insns;
   const uint8_t *init_end;
@@ -231,98 +150,143 @@ struct FdeInfo {
   const uint8_t *cfi_end;
 };
 
-static bool parse_cie(const uint8_t *cie_start, CieInfo &out) {
-  uint32_t len = read_u32_unaligned(cie_start);
-  if (len == 0u || len == 0xFFFFFFFFu)
+static bool parse_cie(const uint8_t *cie_start, const uint8_t *eh_end, CieInfo &out) {
+  DwarfCursor hdr{cie_start, eh_end};
+  uint32_t len = 0u;
+  if (!hdr.read_u32(len) || len == 0u || len == 0xFFFFFFFFu)
     return false;
-  const uint8_t *end = cie_start + 4u + len;
-  const uint8_t *p = cie_start + 4u;
-  if (read_u32_unaligned(p) != 0u) /* CIE ID must be 0 */
+  if (!hdr.has_bytes(len))
     return false;
-  p += 4u;
 
-  uint8_t ver = *p++;
-  if (ver != 1u && ver != 3u)
+  DwarfCursor c{hdr.cur, hdr.cur + len};
+  uint32_t cie_id = 0u;
+  if (!c.read_u32(cie_id) || cie_id != 0u) /* CIE ID must be 0 */
     return false;
-  const char *aug = reinterpret_cast<const char *>(p);
-  while (p < end && *p != '\0')
-    ++p;
-  if (p >= end)
-    return false;
-  ++p; /* skip NUL */
 
-  out.code_align = static_cast<uint32_t>(read_uleb128(p));
-  out.data_align = static_cast<int32_t>(read_sleb128(p));
-  out.ret_addr_reg = (ver == 1u) ? static_cast<uint32_t>(*p++)
-                                 : static_cast<uint32_t>(read_uleb128(p));
+  uint8_t ver = 0u;
+  if (!c.read_u8(ver) || (ver != 1u && ver != 3u))
+    return false;
+
+  const char *aug = reinterpret_cast<const char *>(c.cur);
+  bool found_nul = false;
+  while (c.cur < c.end) {
+    uint8_t ch = 0u;
+    if (!c.read_u8(ch))
+      return false;
+    if (ch == '\0') {
+      found_nul = true;
+      break;
+    }
+  }
+  if (!found_nul)
+    return false;
+
+  uint64_t code_align = 0u;
+  int64_t data_align = 0;
+  uint64_t ret_addr_reg = 0u;
+  if (!c.read_uleb128(code_align) || !c.read_sleb128(data_align))
+    return false;
+  if (ver == 1u) {
+    uint8_t reg8 = 0u;
+    if (!c.read_u8(reg8))
+      return false;
+    ret_addr_reg = reg8;
+  } else {
+    if (!c.read_uleb128(ret_addr_reg))
+      return false;
+  }
+
+  out.code_align = static_cast<uint32_t>(code_align);
+  out.data_align = static_cast<int32_t>(data_align);
+  out.ret_addr_reg = static_cast<uint32_t>(ret_addr_reg);
   out.fde_enc = 0x00u;
   out.lsda_enc = 0xFFu;
+  out.has_z_aug = (aug[0] == 'z');
   out.personality = 0u;
 
-  if (aug[0] == 'z') {
-    uint64_t aug_len = read_uleb128(p);
-    const uint8_t *aug_end = p + static_cast<size_t>(aug_len);
-    for (const char *a = aug + 1; *a && p < aug_end; ++a) {
+  if (out.has_z_aug) {
+    uint64_t aug_len = 0u;
+    if (!c.read_uleb128(aug_len) || aug_len > static_cast<uint64_t>(c.remaining()))
+      return false;
+    const uint8_t *aug_end = c.cur + static_cast<size_t>(aug_len);
+    DwarfCursor ac{c.cur, aug_end};
+    for (const char *a = aug + 1; *a && ac.cur < ac.end; ++a) {
       if (*a == 'L') {
-        out.lsda_enc = *p++;
+        if (!ac.read_u8(out.lsda_enc))
+          return false;
       } else if (*a == 'P') {
-        uint8_t penc = *p++;
-        out.personality = read_encoded_ptr(p, penc, true);
+        uint8_t penc = 0u;
+        if (!ac.read_u8(penc) || !ac.read_encoded_ptr(penc, out.personality, true))
+          return false;
       } else if (*a == 'R') {
-        out.fde_enc = *p++;
+        if (!ac.read_u8(out.fde_enc))
+          return false;
       }
     }
-    p = aug_end;
+    c.cur = aug_end;
   }
-  out.init_insns = p;
-  out.init_end = end;
+  out.init_insns = c.cur;
+  out.init_end = c.end;
   return true;
 }
 
 static bool find_fde(uintptr_t lookup_pc, FdeInfo &out) {
-  if (!__eh_frame_start || !__eh_frame_end)
+  if (!__eh_frame_start || !__eh_frame_end || __eh_frame_start > __eh_frame_end)
     return false;
-  const uint8_t *p = __eh_frame_start;
-  while (p + 8u <= __eh_frame_end) {
-    uint32_t len = read_u32_unaligned(p);
-    if (len == 0u || len == 0xFFFFFFFFu)
+  DwarfCursor eh{__eh_frame_start, __eh_frame_end};
+  while (eh.has_bytes(8u)) {
+    uint32_t len = 0u;
+    if (!eh.read_u32(len) || len == 0u || len == 0xFFFFFFFFu)
       break;
-    const uint8_t *end = p + 4u + len;
-    if (end > __eh_frame_end)
+    if (!eh.has_bytes(len))
       break;
-    const uint8_t *id_ptr = p + 4u;
-    uint32_t cie_ptr_off = read_u32_unaligned(id_ptr);
-    if (cie_ptr_off != 0u) {
+    const uint8_t *id_ptr = eh.cur;
+    const uint8_t *rec_end = eh.cur + len;
+    DwarfCursor fde_cur{id_ptr, rec_end};
+    uint32_t cie_ptr_off = 0u;
+    if (!fde_cur.read_u32(cie_ptr_off))
+      break;
+    if (cie_ptr_off != 0u &&
+        cie_ptr_off <= static_cast<size_t>(id_ptr - __eh_frame_start)) {
       const uint8_t *cie_start = id_ptr - cie_ptr_off;
       CieInfo cie{};
-      if (parse_cie(cie_start, cie)) {
-        const uint8_t *fp = id_ptr + 4u;
-        uintptr_t pc_begin = read_encoded_ptr(fp, cie.fde_enc, true);
-        uintptr_t pc_range = read_encoded_ptr(fp, cie.fde_enc, false);
-        if (lookup_pc >= pc_begin && lookup_pc < pc_begin + pc_range) {
+      if (parse_cie(cie_start, __eh_frame_end, cie)) {
+        uintptr_t pc_begin = 0u;
+        uintptr_t pc_range = 0u;
+        if (fde_cur.read_encoded_ptr(cie.fde_enc, pc_begin, true) &&
+            fde_cur.read_encoded_ptr(cie.fde_enc, pc_range, false) &&
+            lookup_pc >= pc_begin && (lookup_pc - pc_begin) < pc_range) {
           uintptr_t lsda = 0u;
-          if (cie.init_insns) {
-            const uint8_t *aug_check = cie_start + 9u;
-            if (*aug_check == 'z') {
-              uint64_t aug_len = read_uleb128(fp);
-              const uint8_t *aug_end = fp + static_cast<size_t>(aug_len);
-              if (cie.lsda_enc != 0xFFu && fp < aug_end)
-                lsda = read_encoded_ptr(fp, cie.lsda_enc, true);
-              fp = aug_end;
+          bool ok = true;
+          if (cie.has_z_aug) {
+            uint64_t aug_len = 0u;
+            if (!fde_cur.read_uleb128(aug_len) ||
+                aug_len > static_cast<uint64_t>(fde_cur.remaining())) {
+              ok = false;
+            } else {
+              const uint8_t *aug_end = fde_cur.cur + static_cast<size_t>(aug_len);
+              DwarfCursor ac{fde_cur.cur, aug_end};
+              if (cie.lsda_enc != 0xFFu && ac.cur < ac.end) {
+                if (!ac.read_encoded_ptr(cie.lsda_enc, lsda, true))
+                  ok = false;
+              }
+              fde_cur.cur = aug_end;
             }
           }
-          out.pc_begin = pc_begin;
-          out.pc_end = pc_begin + pc_range;
-          out.lsda = lsda;
-          out.personality = cie.personality;
-          out.cie = cie;
-          out.cfi_insns = fp;
-          out.cfi_end = end;
-          return true;
+          if (ok) {
+            out.pc_begin = pc_begin;
+            out.pc_end = pc_begin + pc_range;
+            out.lsda = lsda;
+            out.personality = cie.personality;
+            out.cie = cie;
+            out.cfi_insns = fde_cur.cur;
+            out.cfi_end = fde_cur.end;
+            return true;
+          }
         }
       }
     }
-    p = end;
+    eh.cur = rec_end;
   }
   return false;
 }
@@ -475,18 +439,24 @@ static void exec_cfi_program(const uint8_t *p, const uint8_t *end, uintptr_t loc
                              const CfiState &init_st) {
   CfiState stack[4];
   int sp = 0;
+  DwarfCursor c{p, end};
+  const uint64_t data_align_u = static_cast<uint64_t>(static_cast<int64_t>(cie.data_align));
 
-  while (p < end && loc <= target_pc) {
-    uint8_t op = *p++;
+  while (c.cur < c.end && loc <= target_pc) {
+    uint8_t op = 0u;
+    if (!c.read_u8(op))
+      return;
     uint8_t hi = op & 0xC0u;
     uint8_t lo = op & 0x3Fu;
     if (hi == 0x40u) { /* DW_CFA_advance_loc */
       loc += static_cast<uintptr_t>(lo) * cie.code_align;
     } else if (hi == 0x80u) { /* DW_CFA_offset */
-      uint64_t uoff = read_uleb128(p);
+      uint64_t uoff = 0u;
+      if (!c.read_uleb128(uoff))
+        return;
       if (lo < kCfiMaxRegs) {
         st.regs[lo].kind = RULE_OFFSET;
-        st.regs[lo].off = static_cast<int32_t>(static_cast<int64_t>(uoff) * cie.data_align);
+        st.regs[lo].off = static_cast<int32_t>(uoff * data_align_u);
       }
     } else if (hi == 0xC0u) { /* DW_CFA_restore */
       if (lo < kCfiMaxRegs)
@@ -495,47 +465,67 @@ static void exec_cfi_program(const uint8_t *p, const uint8_t *end, uintptr_t loc
       switch (op) {
       case 0x00u: /* DW_CFA_nop */
         break;
-      case 0x02u: /* DW_CFA_advance_loc1 */
-        loc += static_cast<uintptr_t>(*p++) * cie.code_align;
+      case 0x02u: { /* DW_CFA_advance_loc1 */
+        uint8_t d = 0u;
+        if (!c.read_u8(d))
+          return;
+        loc += static_cast<uintptr_t>(d) * cie.code_align;
         break;
-      case 0x03u: /* DW_CFA_advance_loc2 */
-        loc += static_cast<uintptr_t>(read_u16_unaligned(p)) * cie.code_align;
-        p += 2;
+      }
+      case 0x03u: { /* DW_CFA_advance_loc2 */
+        uint16_t d = 0u;
+        if (!c.read_u16(d))
+          return;
+        loc += static_cast<uintptr_t>(d) * cie.code_align;
         break;
-      case 0x04u: /* DW_CFA_advance_loc4 */
-        loc += static_cast<uintptr_t>(read_u32_unaligned(p)) * cie.code_align;
-        p += 4;
+      }
+      case 0x04u: { /* DW_CFA_advance_loc4 */
+        uint32_t d = 0u;
+        if (!c.read_u32(d))
+          return;
+        loc += static_cast<uintptr_t>(d) * cie.code_align;
         break;
+      }
       case 0x05u: { /* DW_CFA_offset_extended */
-        uint64_t r = read_uleb128(p);
-        uint64_t uoff = read_uleb128(p);
+        uint64_t r = 0u;
+        uint64_t uoff = 0u;
+        if (!c.read_uleb128(r) || !c.read_uleb128(uoff))
+          return;
         if (r < kCfiMaxRegs) {
           st.regs[r].kind = RULE_OFFSET;
-          st.regs[r].off = static_cast<int32_t>(static_cast<int64_t>(uoff) * cie.data_align);
+          st.regs[r].off = static_cast<int32_t>(uoff * data_align_u);
         }
         break;
       }
       case 0x06u: { /* DW_CFA_restore_extended */
-        uint64_t r = read_uleb128(p);
+        uint64_t r = 0u;
+        if (!c.read_uleb128(r))
+          return;
         if (r < kCfiMaxRegs)
           st.regs[r] = init_st.regs[r];
         break;
       }
       case 0x07u: { /* DW_CFA_undefined */
-        uint64_t r = read_uleb128(p);
+        uint64_t r = 0u;
+        if (!c.read_uleb128(r))
+          return;
         if (r < kCfiMaxRegs)
           st.regs[r].kind = RULE_UNDEF;
         break;
       }
       case 0x08u: { /* DW_CFA_same_value */
-        uint64_t r = read_uleb128(p);
+        uint64_t r = 0u;
+        if (!c.read_uleb128(r))
+          return;
         if (r < kCfiMaxRegs)
           st.regs[r].kind = RULE_SAME;
         break;
       }
       case 0x09u: { /* DW_CFA_register */
-        uint64_t r1 = read_uleb128(p);
-        uint64_t r2 = read_uleb128(p);
+        uint64_t r1 = 0u;
+        uint64_t r2 = 0u;
+        if (!c.read_uleb128(r1) || !c.read_uleb128(r2))
+          return;
         if (r1 < kCfiMaxRegs && r2 < kCfiMaxRegs) {
           st.regs[r1].kind = RULE_REG;
           st.regs[r1].reg = static_cast<uint8_t>(r2);
@@ -550,32 +540,56 @@ static void exec_cfi_program(const uint8_t *p, const uint8_t *end, uintptr_t loc
         if (sp > 0)
           st = stack[--sp];
         break;
-      case 0x0Cu: /* DW_CFA_def_cfa */
-        st.cfa_reg = static_cast<uint32_t>(read_uleb128(p));
-        st.cfa_off = static_cast<int32_t>(read_uleb128(p));
+      case 0x0Cu: { /* DW_CFA_def_cfa */
+        uint64_t reg = 0u;
+        uint64_t off = 0u;
+        if (!c.read_uleb128(reg) || !c.read_uleb128(off))
+          return;
+        st.cfa_reg = static_cast<uint32_t>(reg);
+        st.cfa_off = static_cast<int32_t>(off);
         break;
-      case 0x0Du: /* DW_CFA_def_cfa_register */
-        st.cfa_reg = static_cast<uint32_t>(read_uleb128(p));
+      }
+      case 0x0Du: { /* DW_CFA_def_cfa_register */
+        uint64_t reg = 0u;
+        if (!c.read_uleb128(reg))
+          return;
+        st.cfa_reg = static_cast<uint32_t>(reg);
         break;
-      case 0x0Eu: /* DW_CFA_def_cfa_offset */
-        st.cfa_off = static_cast<int32_t>(read_uleb128(p));
+      }
+      case 0x0Eu: { /* DW_CFA_def_cfa_offset */
+        uint64_t off = 0u;
+        if (!c.read_uleb128(off))
+          return;
+        st.cfa_off = static_cast<int32_t>(off);
         break;
+      }
       case 0x11u: { /* DW_CFA_offset_extended_sf */
-        uint64_t r = read_uleb128(p);
-        int64_t soff = read_sleb128(p);
+        uint64_t r = 0u;
+        int64_t soff = 0;
+        if (!c.read_uleb128(r) || !c.read_sleb128(soff))
+          return;
         if (r < kCfiMaxRegs) {
           st.regs[r].kind = RULE_OFFSET;
-          st.regs[r].off = static_cast<int32_t>(soff * cie.data_align);
+          st.regs[r].off = static_cast<int32_t>(static_cast<uint64_t>(soff) * data_align_u);
         }
         break;
       }
-      case 0x12u: /* DW_CFA_def_cfa_sf */
-        st.cfa_reg = static_cast<uint32_t>(read_uleb128(p));
-        st.cfa_off = static_cast<int32_t>(read_sleb128(p) * cie.data_align);
+      case 0x12u: { /* DW_CFA_def_cfa_sf */
+        uint64_t reg = 0u;
+        int64_t soff = 0;
+        if (!c.read_uleb128(reg) || !c.read_sleb128(soff))
+          return;
+        st.cfa_reg = static_cast<uint32_t>(reg);
+        st.cfa_off = static_cast<int32_t>(static_cast<uint64_t>(soff) * data_align_u);
         break;
-      case 0x13u: /* DW_CFA_def_cfa_offset_sf */
-        st.cfa_off = static_cast<int32_t>(read_sleb128(p) * cie.data_align);
+      }
+      case 0x13u: { /* DW_CFA_def_cfa_offset_sf */
+        int64_t soff = 0;
+        if (!c.read_sleb128(soff))
+          return;
+        st.cfa_off = static_cast<int32_t>(static_cast<uint64_t>(soff) * data_align_u);
         break;
+      }
       default:
         return;
       }
@@ -602,7 +616,7 @@ static bool rh850_step_frame(const FdeInfo &fde, uintptr_t lookup_pc, RH850Unwin
   for (uint32_t r = 0; r < kCfiMaxRegs; ++r) {
     if (st.regs[r].kind == RULE_OFFSET) {
       const uint8_t *slot = reinterpret_cast<const uint8_t *>(cfa + st.regs[r].off);
-      next.gpr[r] = read_u32_unaligned(slot);
+      next.gpr[r] = dwarf_read_u32_unaligned(slot);
     } else if (st.regs[r].kind == RULE_REG) {
       next.gpr[r] = regs.gpr[st.regs[r].reg];
     }
