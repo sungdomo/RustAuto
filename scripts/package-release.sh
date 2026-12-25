@@ -219,6 +219,18 @@ EOF
   trap - RETURN
 }
 
+CARGO_BIN="${CARGO:-}"
+if [[ -z "${CARGO_BIN}" ]]; then
+  if [[ -x "${HOME}/.cargo/bin/cargo" ]]; then
+    CARGO_BIN="${HOME}/.cargo/bin/cargo"
+  else
+    CARGO_BIN="$(command -v cargo)"
+  fi
+fi
+
+echo "[package-release] Running target catalog parity preflight check..."
+"${CARGO_BIN}" run --quiet --manifest-path "${ROOT_DIR}/Cargo.toml" -p rustauto-targets -- check --root "${ROOT_DIR}"
+
 for out_file in "${OUT_FILES[@]}"; do
   build_tarball "${out_file}"
   echo "[package-release] Built ${out_file}"

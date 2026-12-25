@@ -3,7 +3,7 @@
   "data-layout": "e-m:e-p:32:32-i64:32-n32-S64",
   "arch": "tricore",
   "cpu": "tc49x",
-  "features": "+tc18,+fpu",
+  "features": "+tc18,+fpu,+dfpu,+hv",
   "target-endian": "little",
   "target-pointer-width": "32",
   "target-c-int-width": "32",

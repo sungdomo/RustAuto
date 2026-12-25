@@ -12,7 +12,7 @@ This Safety Manual defines the verified toolchain configuration, mandatory compi
     - `tricore-tc162-unknown-none-eabi` (Infineon AURIX TC2xx / TC3xx, `-mcpu=tc37x`, `+tc162,+fpu`, `EF_TRICORE_V1_6_2 = 0x100000`)
     - `tricore-tc18-unknown-none-eabi` (Infineon AURIX TC4xx, `-mcpu=tc49x`, `+tc18,+fpu,+dfpu,+hv`, `EF_TRICORE_V1_8 = 0x80000`)
     - `rh850-g3m-unknown-none-eabi` (Renesas RH850/F1x, `-mcpu=rh850g3m`, `+g3m,+fpu`)
-    - `rh850-g4mh-unknown-none-eabi` (Renesas RH850/U2x / E2x, `-mcpu=rh850g4mh`, `+g4mh,+fpu,+simd,+hv`)
+    - `rh850-g4mh-unknown-none-eabi` (Renesas RH850/U2x / E2x, `-mcpu=rh850g4mh`, `+g4mh,+fpu,+hv`; `+simd` is opt-in for FXU-equipped cores such as PE0/PE2 via `-mcpu=rh850g4mh-fxu` or `-C target-feature=+simd`)
   - Target `std` + `panic=unwind` (`target_os = "rustauto"`, self-contained `crt0.o`/`libc.a`/`libm.a`/`libunwind.a`/`default.ld`, also supports `-C panic=abort`):
     - `tricore-tc162-unknown-rustauto-eabi` (`tc37x`, `0x100000`)
     - `tricore-tc18-unknown-rustauto-eabi` (`tc49x`, `0x80000`)
