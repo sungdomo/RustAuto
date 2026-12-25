@@ -17,6 +17,21 @@ static inline uint16_t dwarf_read_u16_unaligned(const uint8_t *p) {
   return v;
 }
 
+static inline size_t dwarf_fixed_encoded_ptr_size(uint8_t enc) {
+  switch (enc & 0x0Fu) {
+  case 0x00u: /* absptr */
+    return sizeof(uintptr_t);
+  case 0x02u: /* udata2 */
+  case 0x0Au: /* sdata2 */
+    return 2u;
+  case 0x03u: /* udata4 */
+  case 0x0Bu: /* sdata4 */
+    return 4u;
+  default:
+    return 0u;
+  }
+}
+
 struct DwarfCursor {
   const uint8_t *cur;
   const uint8_t *end;
@@ -95,7 +110,8 @@ struct DwarfCursor {
     }
   }
 
-  bool read_encoded_ptr(uint8_t enc, uintptr_t &out, bool apply_rel = true) {
+  bool read_encoded_ptr(uint8_t enc, uintptr_t &out, bool apply_rel = true,
+                        uintptr_t datarel_base = 0u) {
     if (enc == 0xFFu) { /* DW_EH_PE_omit */
       out = 0u;
       return true;
@@ -150,8 +166,11 @@ struct DwarfCursor {
       return false;
     }
     if (apply_rel) {
-      if ((enc & 0x70u) == 0x10u) /* DW_EH_PE_pcrel */
+      uint8_t rel = enc & 0x70u;
+      if (rel == 0x10u) /* DW_EH_PE_pcrel */
         val += reinterpret_cast<uintptr_t>(field);
+      else if (rel == 0x30u) /* DW_EH_PE_datarel */
+        val += datarel_base;
       if ((enc & 0x80u) != 0u && val != 0u) /* DW_EH_PE_indirect */
         val = dwarf_read_u32_unaligned(reinterpret_cast<const uint8_t *>(val));
     }

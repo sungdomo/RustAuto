@@ -7,6 +7,8 @@
 extern "C" {
 extern const uint8_t __eh_frame_start[] __attribute__((weak));
 extern const uint8_t __eh_frame_end[] __attribute__((weak));
+extern const uint8_t __eh_frame_hdr_start[] __attribute__((weak));
+extern const uint8_t __eh_frame_hdr_end[] __attribute__((weak));
 }
 
 /* Standard Itanium C++ ABI / _Unwind reason and action codes. */
@@ -125,7 +127,7 @@ void *_Unwind_GetGR(_Unwind_Context *ctx, int reg) {
 } // extern "C"
 
 /* -------------------------------------------------------------------------- */
-/* .eh_frame CIE / FDE Lookup                                                 */
+/* .eh_frame / .eh_frame_hdr CIE & FDE Lookup (bounded DwarfCursor + cache)   */
 /* -------------------------------------------------------------------------- */
 
 struct CieInfo {
@@ -150,7 +152,21 @@ struct FdeInfo {
   const uint8_t *cfi_end;
 };
 
+struct CieCacheEntry {
+  const uint8_t *cie_start;
+  CieInfo cie;
+};
+
+struct CieCache {
+  static constexpr uint32_t kCapacity = 8u;
+  CieCacheEntry entries[kCapacity];
+  uint32_t count = 0u;
+  uint32_t next_slot = 0u;
+};
+
 static bool parse_cie(const uint8_t *cie_start, const uint8_t *eh_end, CieInfo &out) {
+  if (!cie_start || !eh_end || cie_start >= eh_end)
+    return false;
   DwarfCursor hdr{cie_start, eh_end};
   uint32_t len = 0u;
   if (!hdr.read_u32(len) || len == 0u || len == 0xFFFFFFFFu)
@@ -170,10 +186,7 @@ static bool parse_cie(const uint8_t *cie_start, const uint8_t *eh_end, CieInfo &
   const char *aug = reinterpret_cast<const char *>(c.cur);
   bool found_nul = false;
   while (c.cur < c.end) {
-    uint8_t ch = 0u;
-    if (!c.read_u8(ch))
-      return false;
-    if (ch == '\0') {
+    if (*c.cur++ == 0u) {
       found_nul = true;
       break;
     }
@@ -183,9 +196,10 @@ static bool parse_cie(const uint8_t *cie_start, const uint8_t *eh_end, CieInfo &
 
   uint64_t code_align = 0u;
   int64_t data_align = 0;
-  uint64_t ret_addr_reg = 0u;
-  if (!c.read_uleb128(code_align) || !c.read_sleb128(data_align))
+  if (!c.read_uleb128(code_align) || code_align == 0u || !c.read_sleb128(data_align))
     return false;
+
+  uint64_t ret_addr_reg = 0u;
   if (ver == 1u) {
     uint8_t reg8 = 0u;
     if (!c.read_u8(reg8))
@@ -230,61 +244,182 @@ static bool parse_cie(const uint8_t *cie_start, const uint8_t *eh_end, CieInfo &
   return true;
 }
 
-static bool find_fde(uintptr_t lookup_pc, FdeInfo &out) {
+static bool get_cie(const uint8_t *cie_start, const uint8_t *eh_end, CieCache &cache,
+                    CieInfo &out) {
+  for (uint32_t i = 0u; i < cache.count; ++i) {
+    if (cache.entries[i].cie_start == cie_start) {
+      out = cache.entries[i].cie;
+      return true;
+    }
+  }
+  if (!parse_cie(cie_start, eh_end, out))
+    return false;
+  uint32_t slot = (cache.count < CieCache::kCapacity) ? cache.count++ : cache.next_slot;
+  cache.entries[slot].cie_start = cie_start;
+  cache.entries[slot].cie = out;
+  cache.next_slot = (slot + 1u) & (CieCache::kCapacity - 1u);
+  return true;
+}
+
+static bool parse_fde_at(const uint8_t *fde_ptr, const uint8_t *eh_start, const uint8_t *eh_end,
+                         uintptr_t lookup_pc, CieCache &cie_cache, FdeInfo &out) {
+  if (!fde_ptr || !eh_start || !eh_end || fde_ptr < eh_start || fde_ptr >= eh_end)
+    return false;
+  DwarfCursor hdr{fde_ptr, eh_end};
+  uint32_t len = 0u;
+  if (!hdr.read_u32(len) || len == 0u || len == 0xFFFFFFFFu || !hdr.has_bytes(len))
+    return false;
+
+  const uint8_t *id_ptr = hdr.cur;
+  const uint8_t *rec_end = hdr.cur + len;
+  DwarfCursor fde_cur{id_ptr, rec_end};
+  uint32_t cie_ptr_off = 0u;
+  if (!fde_cur.read_u32(cie_ptr_off) || cie_ptr_off == 0u)
+    return false;
+  if (cie_ptr_off > static_cast<size_t>(id_ptr - eh_start))
+    return false;
+
+  const uint8_t *cie_start = id_ptr - cie_ptr_off;
+  CieInfo cie{};
+  if (!get_cie(cie_start, eh_end, cie_cache, cie))
+    return false;
+
+  uintptr_t pc_begin = 0u;
+  uintptr_t pc_range = 0u;
+  if (!fde_cur.read_encoded_ptr(cie.fde_enc, pc_begin, true) ||
+      !fde_cur.read_encoded_ptr(cie.fde_enc, pc_range, false))
+    return false;
+  if (lookup_pc < pc_begin || (lookup_pc - pc_begin) >= pc_range)
+    return false;
+
+  uintptr_t lsda = 0u;
+  if (cie.has_z_aug) {
+    uint64_t aug_len = 0u;
+    if (!fde_cur.read_uleb128(aug_len) || aug_len > static_cast<uint64_t>(fde_cur.remaining()))
+      return false;
+    const uint8_t *aug_end = fde_cur.cur + static_cast<size_t>(aug_len);
+    if (cie.lsda_enc != 0xFFu && fde_cur.cur < aug_end) {
+      DwarfCursor ac{fde_cur.cur, aug_end};
+      if (!ac.read_encoded_ptr(cie.lsda_enc, lsda, true))
+        return false;
+    }
+    fde_cur.cur = aug_end;
+  }
+
+  out.pc_begin = pc_begin;
+  out.pc_end = pc_begin + pc_range;
+  out.lsda = lsda;
+  out.personality = cie.personality;
+  out.cie = cie;
+  out.cfi_insns = fde_cur.cur;
+  out.cfi_end = fde_cur.end;
+  return true;
+}
+
+enum class HdrLookup {
+  kNoHeader = 0,
+  kFound = 1,
+  kNotFound = 2,
+};
+
+static HdrLookup find_fde_hdr(uintptr_t lookup_pc, CieCache &cie_cache, FdeInfo &out) {
+  const uint8_t *hdr = __eh_frame_hdr_start;
+  const uint8_t *hdr_end = __eh_frame_hdr_end;
+  if (!hdr || !hdr_end || hdr_end <= hdr)
+    return HdrLookup::kNoHeader;
+  const uint8_t *eh_start = __eh_frame_start;
+  const uint8_t *eh_end = __eh_frame_end;
+  if (!eh_start || !eh_end || eh_end <= eh_start)
+    return HdrLookup::kNoHeader;
+
+  DwarfCursor hc{hdr, hdr_end};
+  uint8_t version = 0u;
+  uint8_t eh_frame_ptr_enc = 0u;
+  uint8_t fde_count_enc = 0u;
+  uint8_t table_enc = 0u;
+  if (!hc.read_u8(version) || !hc.read_u8(eh_frame_ptr_enc) ||
+      !hc.read_u8(fde_count_enc) || !hc.read_u8(table_enc))
+    return HdrLookup::kNoHeader;
+  if (version != 1u || fde_count_enc == 0xFFu || table_enc == 0xFFu)
+    return HdrLookup::kNoHeader;
+
+  uintptr_t datarel_base = reinterpret_cast<uintptr_t>(hdr);
+  if (eh_frame_ptr_enc != 0xFFu) {
+    uintptr_t eh_ptr = 0u;
+    if (!hc.read_encoded_ptr(eh_frame_ptr_enc, eh_ptr, true, datarel_base))
+      return HdrLookup::kNoHeader;
+  }
+
+  uintptr_t fde_count_raw = 0u;
+  if (!hc.read_encoded_ptr(fde_count_enc, fde_count_raw, false, datarel_base))
+    return HdrLookup::kNoHeader;
+  size_t fde_count = static_cast<size_t>(fde_count_raw);
+  if (fde_count == 0u)
+    return HdrLookup::kNoHeader;
+
+  size_t field_size = dwarf_fixed_encoded_ptr_size(table_enc);
+  if (field_size == 0u)
+    return HdrLookup::kNoHeader;
+  size_t entry_size = field_size * 2u;
+  if (hc.remaining() / entry_size < fde_count)
+    return HdrLookup::kNoHeader;
+
+  const uint8_t *table_start = hc.cur;
+  size_t lo = 0u;
+  size_t hi = fde_count;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2u;
+    DwarfCursor ec{table_start + mid * entry_size, hdr_end};
+    uintptr_t init_loc = 0u;
+    if (!ec.read_encoded_ptr(table_enc, init_loc, true, datarel_base))
+      return HdrLookup::kNoHeader;
+    if (init_loc <= lookup_pc)
+      lo = mid + 1u;
+    else
+      hi = mid;
+  }
+  if (lo == 0u)
+    return HdrLookup::kNotFound;
+
+  DwarfCursor ec{table_start + (lo - 1u) * entry_size, hdr_end};
+  uintptr_t init_loc = 0u;
+  uintptr_t fde_addr = 0u;
+  if (!ec.read_encoded_ptr(table_enc, init_loc, true, datarel_base) ||
+      !ec.read_encoded_ptr(table_enc, fde_addr, true, datarel_base))
+    return HdrLookup::kNotFound;
+  if (fde_addr == 0u)
+    return HdrLookup::kNotFound;
+
+  const uint8_t *fde_ptr = reinterpret_cast<const uint8_t *>(fde_addr);
+  return parse_fde_at(fde_ptr, eh_start, eh_end, lookup_pc, cie_cache, out)
+             ? HdrLookup::kFound
+             : HdrLookup::kNotFound;
+}
+
+static bool find_fde(uintptr_t lookup_pc, FdeInfo &out, CieCache *cie_cache = nullptr) {
+  CieCache local_cache{};
+  CieCache &cache = cie_cache ? *cie_cache : local_cache;
+
+  HdrLookup hdr_rc = find_fde_hdr(lookup_pc, cache, out);
+  if (hdr_rc == HdrLookup::kFound)
+    return true;
+  if (hdr_rc == HdrLookup::kNotFound)
+    return false;
+
   if (!__eh_frame_start || !__eh_frame_end || __eh_frame_start > __eh_frame_end)
     return false;
   DwarfCursor eh{__eh_frame_start, __eh_frame_end};
   while (eh.has_bytes(8u)) {
+    const uint8_t *rec_start = eh.cur;
     uint32_t len = 0u;
     if (!eh.read_u32(len) || len == 0u || len == 0xFFFFFFFFu)
       break;
     if (!eh.has_bytes(len))
       break;
-    const uint8_t *id_ptr = eh.cur;
     const uint8_t *rec_end = eh.cur + len;
-    DwarfCursor fde_cur{id_ptr, rec_end};
-    uint32_t cie_ptr_off = 0u;
-    if (!fde_cur.read_u32(cie_ptr_off))
-      break;
-    if (cie_ptr_off != 0u &&
-        cie_ptr_off <= static_cast<size_t>(id_ptr - __eh_frame_start)) {
-      const uint8_t *cie_start = id_ptr - cie_ptr_off;
-      CieInfo cie{};
-      if (parse_cie(cie_start, __eh_frame_end, cie)) {
-        uintptr_t pc_begin = 0u;
-        uintptr_t pc_range = 0u;
-        if (fde_cur.read_encoded_ptr(cie.fde_enc, pc_begin, true) &&
-            fde_cur.read_encoded_ptr(cie.fde_enc, pc_range, false) &&
-            lookup_pc >= pc_begin && (lookup_pc - pc_begin) < pc_range) {
-          uintptr_t lsda = 0u;
-          bool ok = true;
-          if (cie.has_z_aug) {
-            uint64_t aug_len = 0u;
-            if (!fde_cur.read_uleb128(aug_len) ||
-                aug_len > static_cast<uint64_t>(fde_cur.remaining())) {
-              ok = false;
-            } else {
-              const uint8_t *aug_end = fde_cur.cur + static_cast<size_t>(aug_len);
-              DwarfCursor ac{fde_cur.cur, aug_end};
-              if (cie.lsda_enc != 0xFFu && ac.cur < ac.end) {
-                if (!ac.read_encoded_ptr(cie.lsda_enc, lsda, true))
-                  ok = false;
-              }
-              fde_cur.cur = aug_end;
-            }
-          }
-          if (ok) {
-            out.pc_begin = pc_begin;
-            out.pc_end = pc_begin + pc_range;
-            out.lsda = lsda;
-            out.personality = cie.personality;
-            out.cie = cie;
-            out.cfi_insns = fde_cur.cur;
-            out.cfi_end = fde_cur.end;
-            return true;
-          }
-        }
-      }
+    if (dwarf_read_u32_unaligned(eh.cur) != 0u) {
+      if (parse_fde_at(rec_start, __eh_frame_start, __eh_frame_end, lookup_pc, cache, out))
+        return true;
     }
     eh.cur = rec_end;
   }
@@ -307,7 +442,7 @@ struct TcLandingPlan {
 static inline uint32_t *csa_ptr_from_link(uint32_t link) {
   uint32_t seg = (link >> 16) & 0xFu;
   uint32_t idx = link & 0xFFFFu;
-  return reinterpret_cast<uint32_t *>((seg << 28) | (idx << 6));
+  return reinterpret_cast<uint32_t *>(static_cast<uintptr_t>((seg << 28) | (idx << 6)));
 }
 
 extern "C" uint32_t _rustauto_tc_unwind(UnwindException *ue, uint32_t cur_pcxi,
@@ -326,6 +461,9 @@ extern "C" uint32_t _rustauto_tc_unwind(UnwindException *ue, uint32_t cur_pcxi,
   struct FrameEntry {
     uint32_t csa_link;
     uintptr_t ret_pc;
+    uintptr_t pc_begin;
+    uintptr_t lsda;
+    uintptr_t personality;
   };
   FrameEntry frames[kMaxFrames];
   uint32_t nframes = 0u;
@@ -336,12 +474,13 @@ extern "C" uint32_t _rustauto_tc_unwind(UnwindException *ue, uint32_t cur_pcxi,
          nframes < kMaxFrames) {
     uint32_t link = raw_pcxi & kLinkMask;
     uint32_t *csa = csa_ptr_from_link(link);
-    frames[nframes++] = FrameEntry{link, pc};
+    frames[nframes++] = FrameEntry{link, pc, 0u, 0u, 0u};
     pc = csa[3];       /* caller A11 (return address into outer frame) */
     raw_pcxi = csa[0]; /* caller PCXI */
   }
 
   uint32_t start = is_resume ? 1u : 0u;
+  CieCache cie_cache{};
 
   /* Phase 1: search for matching handler via each frame's personality function. */
   uint32_t handler_idx = nframes;
@@ -350,8 +489,11 @@ extern "C" uint32_t _rustauto_tc_unwind(UnwindException *ue, uint32_t cur_pcxi,
       continue;
     FdeInfo fde{};
     uintptr_t lookup = frames[i].ret_pc - 1u;
-    if (!find_fde(lookup, fde) || fde.personality == 0u)
+    if (!find_fde(lookup, fde, &cie_cache) || fde.personality == 0u)
       continue;
+    frames[i].pc_begin = fde.pc_begin;
+    frames[i].lsda = fde.lsda;
+    frames[i].personality = fde.personality;
     auto pers = reinterpret_cast<PersonalityFn>(fde.personality);
     _Unwind_Context ctx{frames[i].ret_pc, fde.pc_begin, fde.lsda, 0u, 0u, 0u, false};
     int rc = pers(1, kUaSearchPhase, ue->exception_class, ue, &ctx);
@@ -370,17 +512,13 @@ extern "C" uint32_t _rustauto_tc_unwind(UnwindException *ue, uint32_t cur_pcxi,
     return static_cast<uint32_t>(kUrcEndOfStack);
   }
 
-  /* Phase 2: invoke personality for cleanups and the matched handler frame. */
+  /* Phase 2: invoke personality for cleanups and the matched handler frame using cached metadata. */
   for (uint32_t i = start; i <= handler_idx; ++i) {
-    if (frames[i].ret_pc == 0u)
+    if (frames[i].ret_pc == 0u || frames[i].personality == 0u)
       continue;
-    FdeInfo fde{};
-    uintptr_t lookup = frames[i].ret_pc - 1u;
-    if (!find_fde(lookup, fde) || fde.personality == 0u)
-      continue;
-    auto pers = reinterpret_cast<PersonalityFn>(fde.personality);
+    auto pers = reinterpret_cast<PersonalityFn>(frames[i].personality);
     int actions = kUaCleanupPhase | (i == handler_idx ? kUaHandlerFrame : 0);
-    _Unwind_Context ctx{frames[i].ret_pc, fde.pc_begin, fde.lsda, 0u, 0u, 0u, false};
+    _Unwind_Context ctx{frames[i].ret_pc, frames[i].pc_begin, frames[i].lsda, 0u, 0u, 0u, false};
     int rc = pers(1, actions, ue->exception_class, ue, &ctx);
     if (rc == kUrcInstallContext) {
       if (!ctx.installed)
@@ -615,7 +753,8 @@ static bool rh850_step_frame(const FdeInfo &fde, uintptr_t lookup_pc, RH850Unwin
   next.gpr[3] = cfa;
   for (uint32_t r = 0; r < kCfiMaxRegs; ++r) {
     if (st.regs[r].kind == RULE_OFFSET) {
-      const uint8_t *slot = reinterpret_cast<const uint8_t *>(cfa + st.regs[r].off);
+      const uint8_t *slot = reinterpret_cast<const uint8_t *>(
+          static_cast<uintptr_t>(cfa + static_cast<uint32_t>(st.regs[r].off)));
       next.gpr[r] = dwarf_read_u32_unaligned(slot);
     } else if (st.regs[r].kind == RULE_REG) {
       next.gpr[r] = regs.gpr[st.regs[r].reg];
@@ -630,16 +769,39 @@ static bool rh850_step_frame(const FdeInfo &fde, uintptr_t lookup_pc, RH850Unwin
 extern "C" uint32_t _rustauto_rh850_unwind(UnwindException *ue, RH850UnwindRegs *entry_regs,
                                            uint32_t is_resume) {
   constexpr uint32_t kMaxFrames = 64u;
+  constexpr uint32_t kCacheFrames = 32u;
+
+  struct RH850CachedFrame {
+    uint32_t pc;
+    uint32_t sp;
+    uint32_t callee_saved[12]; /* r20..r31 */
+    uintptr_t pc_begin;
+    uintptr_t lsda;
+    uintptr_t personality;
+  };
+
+  RH850CachedFrame cache[kCacheFrames];
+  CieCache cie_cache{};
   RH850UnwindRegs cur = *entry_regs;
   bool skip = (is_resume != 0u);
 
-  /* Phase 1: search for matching handler via each frame's personality function. */
+  /* Phase 1: search for matching handler and cache frame metadata + callee-saved regs. */
   uint32_t handler_depth = kMaxFrames;
   for (uint32_t d = 0; d < kMaxFrames && cur.pc != 0u; ++d) {
     FdeInfo fde{};
     uintptr_t lookup = cur.pc - 1u;
-    if (!find_fde(lookup, fde))
+    if (!find_fde(lookup, fde, &cie_cache))
       break;
+    if (d < kCacheFrames) {
+      RH850CachedFrame &cf = cache[d];
+      cf.pc = cur.pc;
+      cf.sp = cur.gpr[3];
+      for (uint32_t r = 0u; r < 12u; ++r)
+        cf.callee_saved[r] = cur.gpr[20u + r];
+      cf.pc_begin = fde.pc_begin;
+      cf.lsda = fde.lsda;
+      cf.personality = fde.personality;
+    }
     if (!skip && fde.personality != 0u) {
       auto pers = reinterpret_cast<PersonalityFn>(fde.personality);
       _Unwind_Context ctx{cur.pc, fde.pc_begin, fde.lsda, 0u, 0u, 0u, false};
@@ -663,34 +825,71 @@ extern "C" uint32_t _rustauto_rh850_unwind(UnwindException *ue, RH850UnwindRegs 
     return static_cast<uint32_t>(kUrcEndOfStack);
   }
 
-  /* Phase 2: unwind to first cleanup or matched handler frame. */
-  cur = *entry_regs;
-  skip = (is_resume != 0u);
-  for (uint32_t d = 0; d <= handler_depth && cur.pc != 0u; ++d) {
-    FdeInfo fde{};
-    uintptr_t lookup = cur.pc - 1u;
-    if (!find_fde(lookup, fde))
-      break;
-    if (!skip && fde.personality != 0u) {
-      auto pers = reinterpret_cast<PersonalityFn>(fde.personality);
-      int actions = kUaCleanupPhase | (d == handler_depth ? kUaHandlerFrame : 0);
-      _Unwind_Context ctx{cur.pc, fde.pc_begin, fde.lsda, 0u, 0u, 0u, false};
-      int rc = pers(1, actions, ue->exception_class, ue, &ctx);
-      if (rc == kUrcInstallContext) {
-        if (!ctx.installed)
-          std::abort();
-        cur.pc = static_cast<uint32_t>(ctx.landing_pad);
-        cur.exc_ptr = static_cast<uint32_t>(ctx.gr_exc);
-        cur.selector = static_cast<uint32_t>(ctx.gr_sel);
-        *entry_regs = cur;
-        return static_cast<uint32_t>(kUrcNoReason);
-      }
-      if (rc != kUrcContinueUnwind)
+  /* Phase 2: unwind to first cleanup or matched handler frame using cached snapshots. */
+  uint32_t start = is_resume ? 1u : 0u;
+  uint32_t cached_end = (handler_depth < kCacheFrames) ? (handler_depth + 1u) : kCacheFrames;
+  for (uint32_t d = start; d < cached_end; ++d) {
+    const RH850CachedFrame &cf = cache[d];
+    if (cf.personality == 0u)
+      continue;
+    auto pers = reinterpret_cast<PersonalityFn>(cf.personality);
+    int actions = kUaCleanupPhase | (d == handler_depth ? kUaHandlerFrame : 0);
+    _Unwind_Context ctx{cf.pc, cf.pc_begin, cf.lsda, 0u, 0u, 0u, false};
+    int rc = pers(1, actions, ue->exception_class, ue, &ctx);
+    if (rc == kUrcInstallContext) {
+      if (!ctx.installed)
         std::abort();
+      entry_regs->gpr[3] = cf.sp;
+      for (uint32_t r = 0u; r < 12u; ++r)
+        entry_regs->gpr[20u + r] = cf.callee_saved[r];
+      entry_regs->pc = static_cast<uint32_t>(ctx.landing_pad);
+      entry_regs->exc_ptr = static_cast<uint32_t>(ctx.gr_exc);
+      entry_regs->selector = static_cast<uint32_t>(ctx.gr_sel);
+      return static_cast<uint32_t>(kUrcNoReason);
     }
-    skip = false;
-    if (!rh850_step_frame(fde, lookup, cur))
-      break;
+    if (rc != kUrcContinueUnwind)
+      std::abort();
+  }
+
+  /* Fallback if stack depth exceeded bounded cache capacity: resume stepping from last cached frame. */
+  if (handler_depth >= kCacheFrames) {
+    const RH850CachedFrame &last = cache[kCacheFrames - 1u];
+    cur = *entry_regs;
+    cur.pc = last.pc;
+    cur.gpr[3] = last.sp;
+    for (uint32_t r = 0u; r < 12u; ++r)
+      cur.gpr[20u + r] = last.callee_saved[r];
+
+    FdeInfo step_fde{};
+    uintptr_t step_lookup = cur.pc - 1u;
+    if (find_fde(step_lookup, step_fde, &cie_cache) &&
+        rh850_step_frame(step_fde, step_lookup, cur)) {
+      for (uint32_t d = kCacheFrames; d <= handler_depth && cur.pc != 0u; ++d) {
+        FdeInfo fde{};
+        uintptr_t lookup = cur.pc - 1u;
+        if (!find_fde(lookup, fde, &cie_cache))
+          break;
+        if (fde.personality != 0u) {
+          auto pers = reinterpret_cast<PersonalityFn>(fde.personality);
+          int actions = kUaCleanupPhase | (d == handler_depth ? kUaHandlerFrame : 0);
+          _Unwind_Context ctx{cur.pc, fde.pc_begin, fde.lsda, 0u, 0u, 0u, false};
+          int rc = pers(1, actions, ue->exception_class, ue, &ctx);
+          if (rc == kUrcInstallContext) {
+            if (!ctx.installed)
+              std::abort();
+            cur.pc = static_cast<uint32_t>(ctx.landing_pad);
+            cur.exc_ptr = static_cast<uint32_t>(ctx.gr_exc);
+            cur.selector = static_cast<uint32_t>(ctx.gr_sel);
+            *entry_regs = cur;
+            return static_cast<uint32_t>(kUrcNoReason);
+          }
+          if (rc != kUrcContinueUnwind)
+            std::abort();
+        }
+        if (!rh850_step_frame(fde, lookup, cur))
+          break;
+      }
+    }
   }
 
   std::abort();

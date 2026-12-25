@@ -886,7 +886,7 @@ index 000000000..dcdcdbf6b
 +            default_uwtable: true,
 +            relocation_model: RelocModel::Static,
 +            emit_debug_gdb_scripts: false,
-+            eh_frame_header: false,
++            eh_frame_header: true,
 +            ..Default::default()
 +        },
 +    }
@@ -967,7 +967,7 @@ index 000000000..b1db6f229
 +            default_uwtable: true,
 +            relocation_model: RelocModel::Static,
 +            emit_debug_gdb_scripts: false,
-+            eh_frame_header: false,
++            eh_frame_header: true,
 +            ..Default::default()
 +        },
 +    }
@@ -1048,7 +1048,7 @@ index 000000000..9d655b365
 +            default_uwtable: true,
 +            relocation_model: RelocModel::Static,
 +            emit_debug_gdb_scripts: false,
-+            eh_frame_header: false,
++            eh_frame_header: true,
 +            ..Default::default()
 +        },
 +    }
@@ -1129,7 +1129,7 @@ index 000000000..9f74b9def
 +            default_uwtable: true,
 +            relocation_model: RelocModel::Static,
 +            emit_debug_gdb_scripts: false,
-+            eh_frame_header: false,
++            eh_frame_header: true,
 +            ..Default::default()
 +        },
 +    }

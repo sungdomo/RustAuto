@@ -30,6 +30,7 @@ static constexpr int kUrcInstallContext = 7;
 static constexpr int kUrcContinueUnwind = 8;
 
 static constexpr int kUaSearchPhase = 1;
+static constexpr int kUaHandlerFrame = 4;
 
 #ifdef __TRICORE__
 static constexpr int kExcPtrReg = 4;
@@ -191,6 +192,11 @@ void __cxa_rethrow(void) {
   if (!cxa)
     std::terminate();
   cxa->handlerCount = -cxa->handlerCount;
+  cxa->handlerSwitchValue = 0;
+  cxa->actionRecord = nullptr;
+  cxa->languageSpecificData = nullptr;
+  cxa->catchTemp = 0;
+  cxa->adjustedPtr = obj_from_cxa(cxa);
   st.uncaught_count++;
   _Unwind_RaiseException(&cxa->unwindHeader);
   std::terminate();
@@ -390,18 +396,44 @@ extern "C" int __gxx_personality_v0(int version, int actions, uint64_t exc_class
   if (!lsda)
     return kUrcContinueUnwind;
 
+  const bool is_cxx = (exc_class == kCxxExceptionClass);
+  const bool search_only = (actions & kUaSearchPhase) != 0;
+
+  /* Phase 2 fast path: reuse Phase 1 cached handler state for native C++ exceptions. */
+  if (!search_only && (actions & kUaHandlerFrame) != 0 && is_cxx) {
+    CxaException *cxa = cxa_from_unwind(ue);
+    if (cxa->catchTemp != 0u &&
+        cxa->languageSpecificData == reinterpret_cast<const uint8_t *>(lsda)) {
+      _Unwind_SetGR(ctx, kExcPtrReg, reinterpret_cast<void *>(ue));
+      _Unwind_SetGR(ctx, kExcSelReg,
+                    reinterpret_cast<void *>(static_cast<uintptr_t>(cxa->handlerSwitchValue)));
+      _Unwind_SetIP(ctx, reinterpret_cast<void *>(cxa->catchTemp));
+      return kUrcInstallContext;
+    }
+  }
+
   int ip_before_insn = 0;
   uintptr_t ip = reinterpret_cast<uintptr_t>(_Unwind_GetIPInfo(ctx, &ip_before_insn));
   uintptr_t lookup_pc = ip_before_insn ? ip : (ip - 1u);
   uintptr_t region_start = reinterpret_cast<uintptr_t>(_Unwind_GetRegionStart(ctx));
 
-  bool search_only = (actions & kUaSearchPhase) != 0;
   LsdaResult r = run_lsda(lsda, region_start, lookup_pc, exc_class, ue, search_only);
-  if (search_only)
-    return (r.kind == EH_FOUND_HANDLER) ? kUrcHandlerFound : kUrcContinueUnwind;
+  if (search_only) {
+    if (r.kind == EH_FOUND_HANDLER) {
+      if (is_cxx) {
+        CxaException *cxa = cxa_from_unwind(ue);
+        cxa->languageSpecificData = reinterpret_cast<const uint8_t *>(lsda);
+        cxa->catchTemp = r.landing_pad;
+        cxa->handlerSwitchValue = r.selector;
+        cxa->adjustedPtr = r.adjusted_ptr;
+      }
+      return kUrcHandlerFound;
+    }
+    return kUrcContinueUnwind;
+  }
 
   if (r.kind == EH_FOUND_HANDLER) {
-    if (exc_class == kCxxExceptionClass)
+    if (is_cxx)
       cxa_from_unwind(ue)->adjustedPtr = r.adjusted_ptr;
     _Unwind_SetGR(ctx, kExcPtrReg, reinterpret_cast<void *>(ue));
     _Unwind_SetGR(ctx, kExcSelReg, reinterpret_cast<void *>(static_cast<uintptr_t>(r.selector)));

@@ -319,6 +319,7 @@ test-std: install-toolchain
 		readelf -h "$$elf" | grep -q "$$mach"; \
 		readelf -h "$$elf" | grep -q "$$ef"; \
 		readelf -S "$$elf" | grep -q "\.eh_frame"; \
+		readelf -S "$$elf" | grep -q "\.eh_frame_hdr"; \
 		readelf -S "$$elf" | grep -q "\.gcc_except_table"; \
 		build/llvm-rustc/bin/llvm-nm "$$elf" | grep -q "rust_eh_personality"; \
 		build/llvm-rustc/bin/llvm-nm "$$elf" | grep -q "_Unwind_RaiseException"; \
@@ -1142,8 +1143,10 @@ test-standalone-c: install-toolchain
 	readelf -h build/clang-standalone/cpp_exc_rh850g3m.elf | grep -q "0x101501"
 	readelf -h build/clang-standalone/cpp_exc_rh850.elf | grep -q "0x301501"
 	readelf -S build/clang-standalone/cpp_exc_tc37.elf | grep -q "\.eh_frame"
+	readelf -S build/clang-standalone/cpp_exc_tc37.elf | grep -q "\.eh_frame_hdr"
 	readelf -S build/clang-standalone/cpp_exc_tc37.elf | grep -q "\.gcc_except_table"
 	readelf -S build/clang-standalone/cpp_exc_rh850.elf | grep -q "\.eh_frame"
+	readelf -S build/clang-standalone/cpp_exc_rh850.elf | grep -q "\.eh_frame_hdr"
 	readelf -S build/clang-standalone/cpp_exc_rh850.elf | grep -q "\.gcc_except_table"
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc49x build/toolchain/lib/clang-runtimes/tricore/tc18/lib/libm.a | grep -qE "add\.df|mul\.df|sub\.df"
 	build/llvm-rustc/bin/llvm-objdump -d --mcpu=tc37x build/toolchain/lib/clang-runtimes/tricore/tc162/lib/libc.a | grep -q "swap\.w"
