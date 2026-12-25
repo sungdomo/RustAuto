@@ -26,6 +26,9 @@ public:
 
   SDValue LowerOperation(SDValue Op, SelectionDAG &DAG) const override;
 
+  bool isFPImmLegal(const APFloat &Imm, EVT VT,
+                    bool ForCodeSize) const override;
+
   ConstraintType getConstraintType(StringRef Constraint) const override;
 
   std::pair<unsigned, const TargetRegisterClass *>
