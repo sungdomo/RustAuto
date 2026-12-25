@@ -2,6 +2,7 @@
 //! TriCore (`EM_TRICORE`) and RH850 (`EM_V800`) ELF32 objects/executables.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 
 pub const EM_V800: u16 = 36;
 pub const EM_TRICORE: u16 = 44;
@@ -978,7 +979,41 @@ pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
 }
 
 fn json_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn dot_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_ascii_control() => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Analyze a little-endian ELF32 image with full configuration support.
@@ -1339,19 +1374,21 @@ pub fn analyze_elf(
 pub fn render_dot(report: &AnalysisReport) -> String {
     let mut out = String::from("digraph callgraph {\n  node [shape=box];\n");
     for fi in report.functions.values() {
+        let escaped_name = dot_escape(&fi.name);
         let label = if report.e_machine == EM_TRICORE && fi.has_svlcx {
-            format!("{}\\n{} B (svlcx)", fi.name, fi.frame_bytes)
+            format!("{escaped_name}\\n{} B (svlcx)", fi.frame_bytes)
         } else {
-            format!("{}\\n{} B", fi.name, fi.frame_bytes)
+            format!("{escaped_name}\\n{} B", fi.frame_bytes)
         };
-        out.push_str(&format!("  \"{}\" [label=\"{}\"];\n", fi.name, label));
+        out.push_str(&format!("  \"{escaped_name}\" [label=\"{label}\"];\n"));
         for c in &fi.direct_calls {
-            out.push_str(&format!("  \"{}\" -> \"{}\";\n", fi.name, c));
+            let escaped_callee = dot_escape(c);
+            out.push_str(&format!("  \"{escaped_name}\" -> \"{escaped_callee}\";\n"));
         }
         for c in &fi.bound_indirect_callees {
+            let escaped_callee = dot_escape(c);
             out.push_str(&format!(
-                "  \"{}\" -> \"{}\" [style=dashed];\n",
-                fi.name, c
+                "  \"{escaped_name}\" -> \"{escaped_callee}\" [style=dashed];\n"
             ));
         }
     }
@@ -1362,7 +1399,7 @@ pub fn render_dot(report: &AnalysisReport) -> String {
 pub fn render_json(report: &AnalysisReport) -> String {
     let mut s = String::new();
     s.push_str("{\n");
-    s.push_str(&format!("  \"arch\": \"{}\",\n", report.arch));
+    s.push_str(&format!("  \"arch\": \"{}\",\n", json_escape(&report.arch)));
     s.push_str(&format!("  \"e_machine\": {},\n", report.e_machine));
     s.push_str(&format!(
         "  \"function_count\": {},\n",
@@ -1843,5 +1880,150 @@ mod tests {
         buf[50..52].copy_from_slice(&4u16.to_le_bytes());
         let _ = &mut shstr;
         buf
+    }
+
+    #[test]
+    fn test_dot_escape_and_render_dot_special_symbols() {
+        assert_eq!(dot_escape("normal_sym"), "normal_sym");
+        assert_eq!(
+            dot_escape("a\"b\\c\nd\re\tf\x01g\x7f"),
+            "a\\\"b\\\\c\\nd\\re\\tf\\x01g\\x7f"
+        );
+
+        let inj = "f\" [comment=\"INJECTED_DOT_MARKER\"]; //";
+        let ctrl = "ctrl\nline\r\t\x01\\end";
+        let indirect_callee = "ind\"callee\\\n\x01";
+
+        let mut functions = BTreeMap::new();
+        functions.insert(
+            inj.to_string(),
+            FuncInfo {
+                name: inj.to_string(),
+                addr: 0x1000,
+                size: 4,
+                frame_bytes: 32,
+                has_stack_size: true,
+                stack_size_source: StackSizeSource::Section,
+                has_svlcx: true,
+                direct_calls: BTreeSet::from([ctrl.to_string()]),
+                indirect_calls: 1,
+                bound_indirect_callees: BTreeSet::from([indirect_callee.to_string()]),
+            },
+        );
+        functions.insert(
+            ctrl.to_string(),
+            FuncInfo {
+                name: ctrl.to_string(),
+                addr: 0x1004,
+                size: 4,
+                frame_bytes: 16,
+                has_stack_size: true,
+                stack_size_source: StackSizeSource::Section,
+                has_svlcx: false,
+                direct_calls: BTreeSet::new(),
+                indirect_calls: 0,
+                bound_indirect_callees: BTreeSet::new(),
+            },
+        );
+
+        let report = AnalysisReport {
+            arch: "tricore".to_string(),
+            e_machine: EM_TRICORE,
+            functions,
+            recursive_sccs: Vec::new(),
+            unresolved_indirect_callers: Vec::new(),
+            entries: Vec::new(),
+            isrs: Vec::new(),
+            isr_preemption_levels: Vec::new(),
+            system_worst_stack_bytes: 0,
+            system_worst_csa_frames: 0,
+        };
+
+        let dot = render_dot(&report);
+        // Must not contain unescaped DOT attribute injection payload.
+        assert!(!dot.contains("\"f\" [comment=\"INJECTED_DOT_MARKER\"]; //"));
+        // Escaped node ID and label (preserving intentional \n before byte count).
+        let esc_inj = "f\\\" [comment=\\\"INJECTED_DOT_MARKER\\\"]; //";
+        let esc_ctrl = "ctrl\\nline\\r\\t\\x01\\\\end";
+        let esc_ind = "ind\\\"callee\\\\\\n\\x01";
+        assert!(dot.contains(&format!(
+            "  \"{esc_inj}\" [label=\"{esc_inj}\\n32 B (svlcx)\"];\n"
+        )));
+        assert!(dot.contains(&format!("  \"{esc_inj}\" -> \"{esc_ctrl}\";\n")));
+        assert!(dot.contains(&format!(
+            "  \"{esc_inj}\" -> \"{esc_ind}\" [style=dashed];\n"
+        )));
+        assert!(dot.contains(&format!("  \"{esc_ctrl}\" [label=\"{esc_ctrl}\\n16 B\"];\n")));
+        // No raw control characters (other than structural '\n' line terminators).
+        assert!(
+            dot.bytes()
+                .all(|b| b == b'\n' || !(b < 0x20 || b == 0x7f))
+        );
+    }
+
+    #[test]
+    fn test_json_escape_and_render_json_control_chars() {
+        assert_eq!(json_escape("normal_sym"), "normal_sym");
+        assert_eq!(
+            json_escape("a\"b\\c\x08\x0c\n\r\t\x00\x01\x1f"),
+            "a\\\"b\\\\c\\b\\f\\n\\r\\t\\u0000\\u0001\\u001f"
+        );
+
+        let sym = "sym\"\\\x08\x0c\n\r\t\x01";
+        let mut functions = BTreeMap::new();
+        functions.insert(
+            sym.to_string(),
+            FuncInfo {
+                name: sym.to_string(),
+                addr: 0x1000,
+                size: 4,
+                frame_bytes: 24,
+                has_stack_size: true,
+                stack_size_source: StackSizeSource::Section,
+                has_svlcx: false,
+                direct_calls: BTreeSet::new(),
+                indirect_calls: 0,
+                bound_indirect_callees: BTreeSet::new(),
+            },
+        );
+
+        let report = AnalysisReport {
+            arch: "tricore".to_string(),
+            e_machine: EM_TRICORE,
+            functions,
+            recursive_sccs: vec![vec![sym.to_string()]],
+            unresolved_indirect_callers: vec![sym.to_string()],
+            entries: vec![EntryReport {
+                entry: sym.to_string(),
+                worst_stack_bytes: 24,
+                worst_csa_frames: 0,
+                critical_chain: vec![sym.to_string()],
+                has_cycle: false,
+                unresolved_indirect: false,
+            }],
+            isrs: vec![IsrReport {
+                symbol: sym.to_string(),
+                priority: 1,
+                worst_stack_bytes: 24,
+                worst_csa_frames: 1,
+                critical_chain: vec![sym.to_string()],
+                has_cycle: false,
+                unresolved_indirect: false,
+            }],
+            isr_preemption_levels: vec![IsrLevelReport {
+                priority: 1,
+                max_stack_bytes: 24,
+                max_csa_frames: 1,
+                worst_isr: sym.to_string(),
+            }],
+            system_worst_stack_bytes: 48,
+            system_worst_csa_frames: 1,
+        };
+
+        let json = render_json(&report);
+        let expected_escaped = "sym\\\"\\\\\\b\\f\\n\\r\\t\\u0001";
+        assert!(json.contains(&format!("\"{expected_escaped}\"")));
+        // Every non-structural byte must not be an unescaped ASCII control character.
+        assert!(json.bytes().all(|b| b == b'\n' || b >= 0x20));
     }
 }
