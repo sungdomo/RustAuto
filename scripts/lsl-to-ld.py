@@ -136,6 +136,30 @@ def parse_size(raw: str) -> int:
     return val
 
 
+_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+_SECTION_NAME_RE = re.compile(r"\A[A-Za-z_.][A-Za-z0-9_.]*\Z")
+_SELECT_PATTERN_RE = re.compile(r"\A[A-Za-z0-9_.*?-]+\Z")
+
+
+def _validate_ident(name: str, kind: str) -> str:
+    if not _IDENT_RE.fullmatch(name):
+        raise ValueError(f"Invalid LSL {kind} identifier: {name!r}")
+    return name
+
+
+def _validate_select_pattern(pat: str) -> str:
+    if not _SELECT_PATTERN_RE.fullmatch(pat):
+        raise ValueError(f"Invalid LSL select pattern: {pat!r}")
+    return pat
+
+
+def _sanitize_source_name(source_name: str) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", source_name)
+    while "*/" in cleaned or "/*" in cleaned:
+        cleaned = cleaned.replace("*/", "").replace("/*", "")
+    return cleaned.strip() or "input.lsl"
+
+
 def _parse_mem_ref(raw: str | None) -> tuple[str | None, int | None]:
     if not raw:
         return None, None
@@ -145,7 +169,9 @@ def _parse_mem_ref(raw: str | None) -> tuple[str | None, int | None]:
         return m.group(1), None
     if re.fullmatch(r"0[xX][0-9a-fA-F]+|\d+", s):
         return None, int(s, 0)
-    return s, None
+    if _IDENT_RE.fullmatch(s):
+        return s, None
+    raise ValueError(f"Invalid LSL memory reference: {raw!r}")
 
 
 def tokenize(
@@ -334,13 +360,19 @@ class _LslParser:
     ) -> None:
         self.tokens = tokens
         self.pos = 0
-        self.root_base_dir = root_base_dir
-        self.include_dirs = [Path(d) for d in include_dirs]
+        self.root_base_dir = root_base_dir.resolve() if root_base_dir is not None else None
+        self.include_dirs = [Path(d).resolve() for d in include_dirs]
+        self.allowed_roots: tuple[Path, ...] = tuple(
+            r for r in (self.root_base_dir, *self.include_dirs) if r is not None
+        )
         self.allow_unsupported = allow_unsupported
         self.diagnostics = diagnostics
         self.seen_files: set[Path] = set()
         self.model = LslModel()
         self._anon_group_counter = 0
+
+    def _is_within_allowed(self, path: Path) -> bool:
+        return any(path.is_relative_to(allowed) for allowed in self.allowed_roots)
 
     def _peek(self, offset: int = 0) -> Token:
         idx = self.pos + offset
@@ -454,6 +486,7 @@ class _LslParser:
             self._next()
             if self._match("PUNCT", "="):
                 val_parts: list[str] = []
+                prev_tok: Token | None = None
                 paren_depth = 0
                 bracket_depth = 0
                 while self._peek().kind != "EOF":
@@ -474,7 +507,14 @@ class _LslParser:
                         bracket_depth += 1
                     elif t.kind == "PUNCT" and t.value == "]":
                         bracket_depth -= 1
+                    if (
+                        prev_tok is not None
+                        and prev_tok.kind in ("IDENT", "NUMBER", "STRING")
+                        and t.kind in ("IDENT", "NUMBER", "STRING")
+                    ):
+                        val_parts.append(" ")
                     val_parts.append(t.value)
+                    prev_tok = t
                 attrs.append((key_tok, key_tok.value, "".join(val_parts).strip()))
             else:
                 attrs.append((key_tok, key_tok.value, None))
@@ -483,31 +523,60 @@ class _LslParser:
         return attrs
 
     def _resolve_include(self, rel_path: str, inc_tok: Token) -> Path | None:
-        candidates: list[Path] = []
         rel = Path(rel_path)
         if rel.is_absolute():
-            candidates.append(rel)
-        else:
-            search_dirs: list[Path] = []
-            if inc_tok.base_dir is not None:
-                search_dirs.append(inc_tok.base_dir)
-            if self.root_base_dir is not None and self.root_base_dir not in search_dirs:
-                search_dirs.append(self.root_base_dir)
-            for d in self.include_dirs:
-                if d not in search_dirs:
-                    search_dirs.append(d)
-            for d in search_dirs:
-                candidates.append(d / rel)
+            self._report_error(
+                inc_tok,
+                "disallowed-include",
+                f"Absolute LSL include path is not allowed: {rel_path!r}",
+            )
+            return None
 
-        for cand in candidates:
-            if cand.is_file():
-                return cand.resolve()
+        search_dirs: list[Path] = []
+        if inc_tok.base_dir is not None:
+            search_dirs.append(inc_tok.base_dir.resolve())
+        if self.root_base_dir is not None and self.root_base_dir not in search_dirs:
+            search_dirs.append(self.root_base_dir)
+        for d in self.include_dirs:
+            if d not in search_dirs:
+                search_dirs.append(d)
 
-        searched = (
-            ", ".join(str(c.parent) for c in candidates)
-            if candidates
-            else "<no search directories configured>"
-        )
+        if not search_dirs:
+            self._report_error(
+                inc_tok,
+                "missing-include",
+                f"Cannot find include file {rel_path!r} (searched: <no search directories configured>)",
+                hint="pass -I <dir> to specify include search directories",
+            )
+            return None
+
+        primary_dir = search_dirs[0]
+        primary_target = (primary_dir / rel).resolve()
+        if self.allowed_roots and not self._is_within_allowed(primary_target):
+            self._report_error(
+                inc_tok,
+                "disallowed-include",
+                f"LSL include path {rel_path!r} resolves outside allowed root directories: {primary_target}",
+            )
+            return None
+        if primary_target.is_file():
+            return primary_target
+
+        for inc_root in search_dirs[1:]:
+            candidate = (inc_root / rel).resolve()
+            if self.allowed_roots and not self._is_within_allowed(candidate):
+                if ".." not in rel.parts:
+                    self._report_error(
+                        inc_tok,
+                        "disallowed-include",
+                        f"LSL include path {rel_path!r} resolves outside allowed root directories: {candidate}",
+                    )
+                    return None
+                continue
+            if candidate.is_file():
+                return candidate
+
+        searched = ", ".join(str(d) for d in search_dirs)
         self._report_error(
             inc_tok,
             "missing-include",
@@ -706,7 +775,10 @@ class _LslParser:
                 except ValueError as exc:
                     self._report_error(attr_tok, "syntax-error", str(exc))
             elif k == "mem" and v is not None:
-                mem = _parse_mem_ref(v)[0]
+                try:
+                    mem = _parse_mem_ref(v)[0]
+                except ValueError as exc:
+                    self._report_error(attr_tok, "syntax-error", str(exc))
 
         if size is not None:
             self.model.specials.append(
@@ -772,11 +844,17 @@ class _LslParser:
                 except ValueError as exc:
                     self._report_error(attr_tok, "syntax-error", str(exc))
             elif k == "run_addr" and v is not None:
-                rm, ra = _parse_mem_ref(v)
-                run_mem, run_addr = rm, ra
+                try:
+                    rm, ra = _parse_mem_ref(v)
+                    run_mem, run_addr = rm, ra
+                except ValueError as exc:
+                    self._report_error(attr_tok, "syntax-error", str(exc))
             elif k == "load_addr" and v is not None:
-                lm, _ = _parse_mem_ref(v)
-                load_mem = lm
+                try:
+                    lm, _ = _parse_mem_ref(v)
+                    load_mem = lm
+                except ValueError as exc:
+                    self._report_error(attr_tok, "syntax-error", str(exc))
 
         # Inherit placement and attributes from parent group if nested
         if parent is not None:
@@ -878,7 +956,13 @@ class _LslParser:
     def _parse_select(self, grp: SectionGroup) -> None:
         sel_tok = self._next()  # consume 'select'
         if self._peek().kind == "STRING":
-            pat = self._next().value
+            pat_tok = self._next()
+            try:
+                pat = _validate_select_pattern(pat_tok.value)
+            except ValueError as exc:
+                self._report_error(pat_tok, "syntax-error", str(exc))
+                self._match("PUNCT", ";")
+                return
             grp.selects.append(pat)
             self._match("PUNCT", ";")
             return
@@ -1085,7 +1169,7 @@ def parse_lsl(
 
 
 def _select_to_input_spec(pat: str) -> str:
-    p = pat.strip()
+    p = _validate_select_pattern(pat)
     return f"*({p})"
 
 
@@ -1193,16 +1277,19 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
     # Remove any previous emission-stage diagnostics to keep emit_gnu_ld idempotent
     model.diagnostics = [d for d in model.diagnostics if d.code != "sda-fallback"]
 
+    safe_source_name = _sanitize_source_name(source_name)
+    entry_sym = _validate_ident(model.entry, "entry")
     lines: list[str] = [
-        f"/* Auto-generated from TASKING LSL '{source_name}' by scripts/lsl-to-ld.py */",
+        f"/* Auto-generated from TASKING LSL '{safe_source_name}' by scripts/lsl-to-ld.py */",
         'OUTPUT_FORMAT("elf32-tricore")',
         "OUTPUT_ARCH(tricore)",
-        f"ENTRY({model.entry})",
+        f"ENTRY({entry_sym})",
         "",
         "MEMORY",
         "{",
     ]
     for m in model.memories:
+        _validate_ident(m.name, "memory")
         lines.append(
             f"  {m.name} ({m.flags}) : ORIGIN = 0x{m.origin:08X}, LENGTH = 0x{m.size:X}"
         )
@@ -1262,6 +1349,16 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
         return run_mem, load_mem
 
     def _emit_group(grp: SectionGroup) -> None:
+        if not _SECTION_NAME_RE.fullmatch(grp.name):
+            raise ValueError(f"Invalid LSL group name: {grp.name!r}")
+        if grp.run_mem is not None and grp.run_mem not in mem_by_name:
+            raise ValueError(
+                f"Unknown memory region in run_addr for group {grp.name!r}: {grp.run_mem!r}"
+            )
+        if grp.load_mem is not None and grp.load_mem not in mem_by_name:
+            raise ValueError(
+                f"Unknown memory region in load_addr for group {grp.name!r}: {grp.load_mem!r}"
+            )
         sec_name = _sec_name(grp)
         run_mem, load_mem = _resolve_group_mems(grp, sec_name)
         is_bss = _is_bss_group(grp, run_mem, mem_by_name)
@@ -1317,6 +1414,7 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
 
     for sp in model.specials:
         emitted_specials = True
+        _validate_ident(sp.name, sp.kind)
         mem = sp.mem or default_ram
         if mem not in mem_by_name:
             mem = default_ram
@@ -1700,15 +1798,32 @@ def run_self_test() -> int:
     lld = root / "build" / "llvm-rustc" / "bin" / "lld"
 
     with tempfile.TemporaryDirectory() as inc_td:
-        inc_dir = Path(inc_td)
+        outer_dir = Path(inc_td)
+        inc_dir = outer_dir / "project"
+        sub_dir = inc_dir / "nested"
+        shared_dir = outer_dir / "shared"
+        sub_dir.mkdir(parents=True)
+        shared_dir.mkdir(parents=True)
+
         (inc_dir / "tc1_extra.lsl").write_text(
             "memory DSPR1 { mau = 8; size = 64K; type = ram; "
             "map ( dest=bus:tc1:fpi_bus, dest_offset=0x60000000, size=64K ); }\n"
             "csa csa1 (size = 4K, align = 64, mem = mem:DSPR1);\n"
             "stack ustack1 (size = 8K, align = 8, mem = mem:DSPR1);\n"
+            'include "nested/istack.lsl";\n',
+            encoding="utf-8",
+        )
+        (sub_dir / "istack.lsl").write_text(
             "stack istack0 (size = 2K, align = 8, mem = mem:DSPR0);\n",
             encoding="utf-8",
         )
+        outside_file = outer_dir / "outside.lsl"
+        outside_file.write_text('entry "CANARY_OUTSIDE_READ";\n', encoding="utf-8")
+        shared_file = shared_dir / "common.lsl"
+        shared_file.write_text('entry "SHARED_ENTRY";\n', encoding="utf-8")
+        symlink_escape = inc_dir / "escape_link.lsl"
+        symlink_escape.symlink_to(outside_file)
+
         wrapped_lsl = (
             'include "tc1_extra.lsl";\n'
             "derivative tc4dx {\n"
@@ -1716,6 +1831,53 @@ def run_self_test() -> int:
             + "}\n"
         )
         model = parse_lsl(wrapped_lsl, base_dir=inc_dir, source_name="self_test.lsl")
+
+        # Verify path traversal, absolute paths, and escaping symlinks are rejected.
+        for bad_inc in (
+            'include "../outside.lsl";\n',
+            f'include "{outside_file}";\n',
+            'include "escape_link.lsl";\n',
+        ):
+            try:
+                parse_lsl(bad_inc, base_dir=inc_dir)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"Expected ValueError for disallowed include: {bad_inc!r}")
+
+        # Verify nested include cannot escape the original root_dir via ../../.
+        (sub_dir / "escape_nested.lsl").write_text('include "../../outside.lsl";\n', encoding="utf-8")
+        try:
+            parse_lsl('include "nested/escape_nested.lsl";\n', base_dir=inc_dir)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Expected ValueError for nested traversal outside root_dir")
+
+        # Verify explicit include_dirs opt-in allows shared directory includes while still
+        # rejecting paths outside all allowed roots.
+        shared_rel_model = parse_lsl(
+            'include "../shared/common.lsl";\n',
+            base_dir=inc_dir,
+            include_dirs=[shared_dir],
+        )
+        assert shared_rel_model.entry == "SHARED_ENTRY", shared_rel_model.entry
+        shared_direct_model = parse_lsl(
+            'include "common.lsl";\n',
+            base_dir=inc_dir,
+            include_dirs=[shared_dir],
+        )
+        assert shared_direct_model.entry == "SHARED_ENTRY", shared_direct_model.entry
+        try:
+            parse_lsl(
+                'include "../outside.lsl";\n',
+                base_dir=inc_dir,
+                include_dirs=[shared_dir],
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Expected ValueError for include outside root_dir and include_dirs")
     assert len(model.memories) == 3, model.memories
     assert model.memories[1].origin == 0x80000000
     assert model.memories[2].origin == 0x70000000
@@ -1746,6 +1908,80 @@ def run_self_test() -> int:
     assert any("_SMALL_DATA4_" in m for m in fallback_msgs), fallback_msgs
 
     _run_extended_self_tests()
+
+    # Security regression checks: reject crafted select, run_addr, load_addr, and neutralize source_name.
+    def _expect_value_error(label: str, fn) -> None:
+        try:
+            fn()
+        except ValueError:
+            return
+        raise AssertionError(f"Expected ValueError for {label}")
+
+    base_mem = (
+        "memory RAM { mau = 8; size = 64K; type = ram; "
+        "map ( dest=bus:tc0:fpi_bus, dest_offset=0x70000000, size=64K ); }\n"
+    )
+    _expect_value_error(
+        "select breakout",
+        lambda: parse_lsl(
+            base_mem
+            + 'section_layout :vtc:linear { group .text (run_addr=mem:RAM) '
+            '{ select ".text) INCLUDE INJECTED_SELECT_MARKER.ld *(.x"; } }\n'
+        ),
+    )
+    _expect_value_error(
+        "select whitespace/newline",
+        lambda: _select_to_input_spec(".text*\n"),
+    )
+    _expect_value_error(
+        "run_addr fallback injection",
+        lambda: parse_lsl(
+            base_mem
+            + "section_layout :vtc:linear { group .text (run_addr=RAM\n"
+            'INCLUDE INJECTED_MEMREF_MARKER.ld) { select ".text*"; } }\n'
+        ),
+    )
+    _expect_value_error(
+        "run_addr trailing payload after mem:",
+        lambda: parse_lsl(
+            base_mem
+            + "section_layout :vtc:linear { group .text (run_addr=mem:RAM INCLUDE evil.ld) "
+            '{ select ".text*"; } }\n'
+        ),
+    )
+    _expect_value_error(
+        "load_addr injection",
+        lambda: parse_lsl(
+            base_mem
+            + "section_layout :vtc:linear { group .data (run_addr=mem:RAM, "
+            'load_addr=RAM\nINCLUDE evil.ld) { select ".data*"; } }\n'
+        ),
+    )
+    _expect_value_error(
+        "undeclared run_addr memory region",
+        lambda: emit_gnu_ld(
+            parse_lsl(
+                base_mem
+                + 'section_layout :vtc:linear { group .text (run_addr=mem:UNKNOWN_MEM) { select ".text*"; } }\n'
+            )
+        ),
+    )
+    _expect_value_error(
+        "undeclared load_addr memory region",
+        lambda: emit_gnu_ld(
+            parse_lsl(
+                base_mem
+                + "section_layout :vtc:linear { group .data (run_addr=mem:RAM, load_addr=mem:UNKNOWN_ROM) "
+                '{ select ".data*"; } }\n'
+            )
+        ),
+    )
+    sanitized_ld = emit_gnu_ld(model, "evil**// */ INCLUDE evil.ld /*\nINCLUDE evil2.ld")
+    header_line = sanitized_ld.splitlines()[0]
+    assert header_line.startswith("/* ") and header_line.endswith(" */"), header_line
+    assert "*/" not in header_line[2:-2], header_line
+    assert "/*" not in header_line[2:-2], header_line
+    assert "\nINCLUDE evil2.ld" not in sanitized_ld, sanitized_ld
 
     if llvm_mc.is_file() and lld.is_file():
         with tempfile.TemporaryDirectory() as td:
@@ -1784,7 +2020,7 @@ def main() -> int:
         "--include-dir",
         action="append",
         default=[],
-        help="Additional directory to search for LSL include files (repeatable)",
+        help="Additional allowed root directory to search for LSL include files (repeatable)",
     )
     ap.add_argument(
         "--allow-unsupported",
@@ -1800,8 +2036,8 @@ def main() -> int:
         ap.error("input .lsl path is required unless --self-test is given")
 
     in_path = Path(args.input).resolve()
-    src = in_path.read_text(encoding="utf-8")
     include_dirs = [Path(d).resolve() for d in args.include_dir]
+    src = in_path.read_text(encoding="utf-8")
 
     try:
         model = parse_lsl(
@@ -1811,15 +2047,17 @@ def main() -> int:
             source_name=args.input,
             allow_unsupported=args.allow_unsupported,
         )
+        out = emit_gnu_ld(model, os.path.basename(args.input))
     except LslParseError as exc:
         for diag in exc.diagnostics:
             print(diag.format(), file=sys.stderr)
         return 1
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
-    out = emit_gnu_ld(model, os.path.basename(args.input))
     for diag in model.diagnostics:
         print(diag.format(), file=sys.stderr)
-
     if args.output:
         Path(args.output).write_text(out, encoding="utf-8")
     else:
