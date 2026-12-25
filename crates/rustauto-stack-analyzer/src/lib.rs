@@ -130,17 +130,31 @@ struct ElfSym {
 }
 
 fn rd_u16(b: &[u8], off: usize) -> Result<u16, String> {
+    let end = off
+        .checked_add(2)
+        .ok_or_else(|| format!("truncated u16 at {off}"))?;
     let s = b
-        .get(off..off + 2)
+        .get(off..end)
         .ok_or_else(|| format!("truncated u16 at {off}"))?;
     Ok(u16::from_le_bytes([s[0], s[1]]))
 }
 
 fn rd_u32(b: &[u8], off: usize) -> Result<u32, String> {
+    let end = off
+        .checked_add(4)
+        .ok_or_else(|| format!("truncated u32 at {off}"))?;
     let s = b
-        .get(off..off + 4)
+        .get(off..end)
         .ok_or_else(|| format!("truncated u32 at {off}"))?;
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn section_slice<'a>(bytes: &'a [u8], off: u32, size: u32, err: &str) -> Result<&'a [u8], String> {
+    let start = off as usize;
+    let end = start
+        .checked_add(size as usize)
+        .ok_or_else(|| err.to_string())?;
+    bytes.get(start..end).ok_or_else(|| err.to_string())
 }
 
 fn cstr(tab: &[u8], off: usize) -> String {
@@ -474,15 +488,15 @@ fn compute_worst(
     is_tricore: bool,
     visiting: &mut HashSet<String>,
     memo: &mut HashMap<String, (u64, u64, Vec<String>, bool, bool)>,
-) -> (u64, u64, Vec<String>, bool, bool) {
+) -> Result<(u64, u64, Vec<String>, bool, bool), String> {
     if let Some(cached) = memo.get(name) {
-        return cached.clone();
+        return Ok(cached.clone());
     }
     let Some(info) = funcs.get(name) else {
-        return (0, 0, vec![name.to_string()], false, false);
+        return Ok((0, 0, vec![name.to_string()], false, false));
     };
     if !visiting.insert(name.to_string()) {
-        return (0, 0, vec![format!("{name} (cycle)")], true, false);
+        return Ok((0, 0, vec![format!("{name} (cycle)")], true, false));
     }
 
     let mut best_child_stack = 0u64;
@@ -502,7 +516,8 @@ fn compute_worst(
             continue;
         }
         has_any_callee = true;
-        let (cs, cc, cchain, cyc, unr) = compute_worst(callee, funcs, is_tricore, visiting, memo);
+        let (cs, cc, cchain, cyc, unr) =
+            compute_worst(callee, funcs, is_tricore, visiting, memo)?;
         has_cycle |= cyc;
         unresolved |= unr;
         if cs > best_child_stack || (cs == best_child_stack && cc > best_child_csa) {
@@ -528,15 +543,16 @@ fn compute_worst(
 
     let mut chain = vec![name.to_string()];
     chain.extend(best_chain);
-    let res = (
-        info.frame_bytes + best_child_stack,
-        self_csa + best_child_csa,
-        chain,
-        has_cycle,
-        unresolved,
-    );
+    let total_stack = info
+        .frame_bytes
+        .checked_add(best_child_stack)
+        .ok_or_else(|| format!("stack usage overflow while analyzing '{name}'"))?;
+    let total_csa = self_csa
+        .checked_add(best_child_csa)
+        .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+    let res = (total_stack, total_csa, chain, has_cycle, unresolved);
     memo.insert(name.to_string(), res.clone());
-    res
+    Ok(res)
 }
 
 /// Estimate a TriCore function's static frame allocation from its prologue
@@ -1039,26 +1055,44 @@ pub fn analyze_elf_with_config(
         return Err("ELF is missing section headers".to_string());
     }
 
-    let shstr_hdr_off = e_shoff + e_shstrndx * e_shentsize;
-    let shstr_off = rd_u32(bytes, shstr_hdr_off + 16)? as usize;
-    let shstr_sz = rd_u32(bytes, shstr_hdr_off + 20)? as usize;
-    let shstrtab = bytes
-        .get(shstr_off..shstr_off + shstr_sz)
-        .ok_or_else(|| "truncated .shstrtab".to_string())?;
+    let shstr_hdr_off = e_shstrndx
+        .checked_mul(e_shentsize)
+        .and_then(|o| e_shoff.checked_add(o))
+        .ok_or_else(|| "ELF section header table offset overflow".to_string())?;
+    let shstr_off = rd_u32(
+        bytes,
+        shstr_hdr_off
+            .checked_add(16)
+            .ok_or_else(|| "ELF section header offset overflow".to_string())?,
+    )?;
+    let shstr_sz = rd_u32(
+        bytes,
+        shstr_hdr_off
+            .checked_add(20)
+            .ok_or_else(|| "ELF section header offset overflow".to_string())?,
+    )?;
+    let shstrtab = section_slice(bytes, shstr_off, shstr_sz, "truncated .shstrtab")?;
 
     let mut sections = Vec::with_capacity(e_shnum);
     for i in 0..e_shnum {
-        let base = e_shoff + i * e_shentsize;
+        let base = i
+            .checked_mul(e_shentsize)
+            .and_then(|o| e_shoff.checked_add(o))
+            .ok_or_else(|| "ELF section header offset overflow".to_string())?;
+        let field = |delta: usize| {
+            base.checked_add(delta)
+                .ok_or_else(|| "ELF section header offset overflow".to_string())
+        };
         sections.push(SectionHeader {
             name: cstr(shstrtab, rd_u32(bytes, base)? as usize),
-            sh_type: rd_u32(bytes, base + 4)?,
-            sh_flags: rd_u32(bytes, base + 8)?,
-            sh_addr: rd_u32(bytes, base + 12)?,
-            sh_offset: rd_u32(bytes, base + 16)?,
-            sh_size: rd_u32(bytes, base + 20)?,
-            sh_link: rd_u32(bytes, base + 24)?,
-            sh_info: rd_u32(bytes, base + 28)?,
-            sh_entsize: rd_u32(bytes, base + 36)?,
+            sh_type: rd_u32(bytes, field(4)?)?,
+            sh_flags: rd_u32(bytes, field(8)?)?,
+            sh_addr: rd_u32(bytes, field(12)?)?,
+            sh_offset: rd_u32(bytes, field(16)?)?,
+            sh_size: rd_u32(bytes, field(20)?)?,
+            sh_link: rd_u32(bytes, field(24)?)?,
+            sh_info: rd_u32(bytes, field(28)?)?,
+            sh_entsize: rd_u32(bytes, field(36)?)?,
         });
     }
 
@@ -1069,19 +1103,27 @@ pub fn analyze_elf_with_config(
             if link_idx >= sections.len() || sections[link_idx].sh_type != SHT_STRTAB {
                 continue;
             }
-            let st_off = sections[link_idx].sh_offset as usize;
-            let st_sz = sections[link_idx].sh_size as usize;
-            let strtab = bytes
-                .get(st_off..st_off + st_sz)
-                .ok_or_else(|| "truncated .strtab".to_string())?;
+            let strtab = section_slice(
+                bytes,
+                sections[link_idx].sh_offset,
+                sections[link_idx].sh_size,
+                "truncated .strtab",
+            )?;
             let count = (sh.sh_size / sh.sh_entsize) as usize;
             for i in 0..count {
-                let pos = sh.sh_offset as usize + i * sh.sh_entsize as usize;
+                let pos = i
+                    .checked_mul(sh.sh_entsize as usize)
+                    .and_then(|o| (sh.sh_offset as usize).checked_add(o))
+                    .ok_or_else(|| "truncated .symtab".to_string())?;
+                let field = |delta: usize| {
+                    pos.checked_add(delta)
+                        .ok_or_else(|| "truncated .symtab".to_string())
+                };
                 let st_name = rd_u32(bytes, pos)? as usize;
-                let st_value = rd_u32(bytes, pos + 4)?;
-                let st_size = rd_u32(bytes, pos + 8)?;
-                let st_info = *bytes.get(pos + 12).unwrap_or(&0);
-                let shndx = rd_u16(bytes, pos + 14)?;
+                let st_value = rd_u32(bytes, field(4)?)?;
+                let st_size = rd_u32(bytes, field(8)?)?;
+                let st_info = *bytes.get(field(12)?).unwrap_or(&0);
+                let shndx = rd_u16(bytes, field(14)?)?;
                 syms.push(ElfSym {
                     name: cstr(strtab, st_name),
                     value: st_value,
@@ -1133,9 +1175,16 @@ pub fn analyze_elf_with_config(
             let count = (sh.sh_size / sh.sh_entsize) as usize;
             let map = relas_by_sec.entry(target_sec).or_default();
             for i in 0..count {
-                let pos = sh.sh_offset as usize + i * sh.sh_entsize as usize;
+                let pos = i
+                    .checked_mul(sh.sh_entsize as usize)
+                    .and_then(|o| (sh.sh_offset as usize).checked_add(o))
+                    .ok_or_else(|| "truncated .rela section".to_string())?;
                 let r_offset = rd_u32(bytes, pos)?;
-                let r_info = rd_u32(bytes, pos + 4)?;
+                let r_info = rd_u32(
+                    bytes,
+                    pos.checked_add(4)
+                        .ok_or_else(|| "truncated .rela section".to_string())?,
+                )?;
                 let sym_idx = r_info >> 8;
                 map.insert(r_offset, sym_idx);
             }
@@ -1146,9 +1195,7 @@ pub fn analyze_elf_with_config(
         if sh.name != ".stack_sizes" {
             continue;
         }
-        let data = bytes
-            .get(sh.sh_offset as usize..(sh.sh_offset + sh.sh_size) as usize)
-            .ok_or_else(|| "truncated .stack_sizes".to_string())?;
+        let data = section_slice(bytes, sh.sh_offset, sh.sh_size, "truncated .stack_sizes")?;
         let rela_map = relas_by_sec.get(&sec_idx);
         let mut pos = 0usize;
         while pos < data.len() {
@@ -1203,8 +1250,13 @@ pub fn analyze_elf_with_config(
             continue;
         };
         let rel = (addr - sec.sh_addr) as usize;
-        let f_off = sec.sh_offset as usize + rel;
-        let Some(code) = bytes.get(f_off..f_off + size as usize) else {
+        let Some(f_off) = (sec.sh_offset as usize).checked_add(rel) else {
+            continue;
+        };
+        let Some(f_end) = f_off.checked_add(size as usize) else {
+            continue;
+        };
+        let Some(code) = bytes.get(f_off..f_end) else {
             continue;
         };
         let mut directs = BTreeSet::new();
@@ -1287,7 +1339,7 @@ pub fn analyze_elf_with_config(
     for root in roots {
         let mut visiting = HashSet::new();
         let (ws, wc, chain, cyc, unr) =
-            compute_worst(&root, &funcs, is_tricore, &mut visiting, &mut memo);
+            compute_worst(&root, &funcs, is_tricore, &mut visiting, &mut memo)?;
         entries.push(EntryReport {
             entry: root,
             worst_stack_bytes: ws,
@@ -1304,9 +1356,15 @@ pub fn analyze_elf_with_config(
     for spec in &cfg.isrs {
         let mut visiting = HashSet::new();
         let (ws, wc_body, chain, cyc, unr) =
-            compute_worst(&spec.symbol, &funcs, is_tricore, &mut visiting, &mut memo);
+            compute_worst(&spec.symbol, &funcs, is_tricore, &mut visiting, &mut memo)?;
         // Hardware entry into a TriCore ISR saves 1 upper-context CSA frame.
-        let wc = if is_tricore { wc_body + 1 } else { wc_body };
+        let wc = if is_tricore {
+            wc_body
+                .checked_add(1)
+                .ok_or_else(|| format!("CSA frame count overflow for ISR '{}'", spec.symbol))?
+        } else {
+            wc_body
+        };
         let lvl = levels.entry(spec.priority).or_insert_with(|| IsrLevelReport {
             priority: spec.priority,
             max_stack_bytes: 0,
@@ -1334,14 +1392,20 @@ pub fn analyze_elf_with_config(
     let isr_preemption_levels: Vec<IsrLevelReport> = levels.into_values().collect();
     let max_entry_stack = entries.iter().map(|e| e.worst_stack_bytes).max().unwrap_or(0);
     let max_entry_csa = entries.iter().map(|e| e.worst_csa_frames).max().unwrap_or(0);
-    let isr_stack_sum: u64 = isr_preemption_levels
+    let isr_stack_sum = isr_preemption_levels
         .iter()
-        .map(|l| l.max_stack_bytes)
-        .sum();
-    let isr_csa_sum: u64 = isr_preemption_levels
+        .try_fold(0u64, |acc, l| acc.checked_add(l.max_stack_bytes))
+        .ok_or_else(|| "stack usage overflow across ISR preemption levels".to_string())?;
+    let isr_csa_sum = isr_preemption_levels
         .iter()
-        .map(|l| l.max_csa_frames)
-        .sum();
+        .try_fold(0u64, |acc, l| acc.checked_add(l.max_csa_frames))
+        .ok_or_else(|| "CSA frame count overflow across ISR preemption levels".to_string())?;
+    let system_worst_stack_bytes = max_entry_stack
+        .checked_add(isr_stack_sum)
+        .ok_or_else(|| "system stack usage overflow".to_string())?;
+    let system_worst_csa_frames = max_entry_csa
+        .checked_add(isr_csa_sum)
+        .ok_or_else(|| "system CSA frame count overflow".to_string())?;
 
     Ok(AnalysisReport {
         arch: if is_tricore {
@@ -1356,8 +1420,8 @@ pub fn analyze_elf_with_config(
         entries,
         isrs,
         isr_preemption_levels,
-        system_worst_stack_bytes: max_entry_stack + isr_stack_sum,
-        system_worst_csa_frames: max_entry_csa + isr_csa_sum,
+        system_worst_stack_bytes,
+        system_worst_csa_frames,
     })
 }
 
@@ -1646,7 +1710,7 @@ mod tests {
         let mut visiting = HashSet::new();
         let mut memo = HashMap::new();
         let (ws, wc, chain, cyc, unr) =
-            compute_worst("root", &funcs, true, &mut visiting, &mut memo);
+            compute_worst("root", &funcs, true, &mut visiting, &mut memo).unwrap();
         assert_eq!(ws, 112);
         assert_eq!(wc, 3); // root upper+lower (svlcx) + mid upper
         assert_eq!(chain, vec!["root", "mid", "leaf"]);
@@ -2006,6 +2070,192 @@ mod tests {
         );
     }
 
+    fn encode_uleb128(mut val: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut byte = (val & 0x7F) as u8;
+            val >>= 7;
+            if val != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if val == 0 {
+                break;
+            }
+        }
+        out
+    }
+
+    fn build_tricore_elf_with_stack_sizes(
+        stack_sizes_payload: Option<&[u8]>,
+        custom_stack_sizes_sh: Option<(u32, u32)>,
+    ) -> Vec<u8> {
+        let shstr = b"\0.text\0.symtab\0.strtab\0.shstrtab\0.stack_sizes\0";
+        let sh_text_name = 1u32;
+        let sh_sym_name = 7u32;
+        let sh_str_name = 15u32;
+        let sh_shstr_name = 23u32;
+        let sh_stack_sizes_name = 33u32;
+
+        // main at 0x1000 (size 6): call +6 (0x1006 -> callee) + ret
+        // CALL32 disp24 = (0x1006 - 0x1000) / 2 = 3 -> [0x6D, 0x00, 0x03, 0x00]
+        // callee at 0x1006 (size 2): ret [0x00, 0x90]
+        let text: Vec<u8> = vec![0x6D, 0x00, 0x03, 0x00, 0x00, 0x90, 0x00, 0x90];
+
+        let mut strtab = vec![0u8];
+        let mut symtab = vec![0u8; 16]; // STN_UNDEF
+        for (name, addr, size) in [("main", 0x1000u32, 6u32), ("callee", 0x1006u32, 2u32)] {
+            let name_off = strtab.len() as u32;
+            strtab.extend_from_slice(name.as_bytes());
+            strtab.push(0);
+            let mut s = [0u8; 16];
+            s[0..4].copy_from_slice(&name_off.to_le_bytes());
+            s[4..8].copy_from_slice(&addr.to_le_bytes());
+            s[8..12].copy_from_slice(&size.to_le_bytes());
+            s[12] = (1 << 4) | STT_FUNC;
+            s[14..16].copy_from_slice(&1u16.to_le_bytes());
+            symtab.extend_from_slice(&s);
+        }
+
+        let mut buf = vec![0u8; 52];
+        let text_off = buf.len() as u32;
+        buf.extend_from_slice(&text);
+        let sym_off = buf.len() as u32;
+        buf.extend_from_slice(&symtab);
+        let str_off = buf.len() as u32;
+        buf.extend_from_slice(&strtab);
+        let shstr_off = buf.len() as u32;
+        buf.extend_from_slice(shstr);
+        let (ss_off, ss_sz) = if let Some((o, s)) = custom_stack_sizes_sh {
+            (o, s)
+        } else if let Some(payload) = stack_sizes_payload {
+            let o = buf.len() as u32;
+            buf.extend_from_slice(payload);
+            (o, payload.len() as u32)
+        } else {
+            (0, 0)
+        };
+        let shoff = buf.len() as u32;
+
+        let push_sh = |b: &mut Vec<u8>,
+                       name: u32,
+                       ty: u32,
+                       flags: u32,
+                       addr: u32,
+                       off: u32,
+                       sz: u32,
+                       link: u32,
+                       info: u32,
+                       entsize: u32| {
+            let mut sh = [0u8; 40];
+            sh[0..4].copy_from_slice(&name.to_le_bytes());
+            sh[4..8].copy_from_slice(&ty.to_le_bytes());
+            sh[8..12].copy_from_slice(&flags.to_le_bytes());
+            sh[12..16].copy_from_slice(&addr.to_le_bytes());
+            sh[16..20].copy_from_slice(&off.to_le_bytes());
+            sh[20..24].copy_from_slice(&sz.to_le_bytes());
+            sh[24..28].copy_from_slice(&link.to_le_bytes());
+            sh[28..32].copy_from_slice(&info.to_le_bytes());
+            sh[36..40].copy_from_slice(&entsize.to_le_bytes());
+            b.extend_from_slice(&sh);
+        };
+        push_sh(&mut buf, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        push_sh(
+            &mut buf,
+            sh_text_name,
+            SHT_PROGBITS,
+            SHF_EXECINSTR | 2,
+            0x1000,
+            text_off,
+            text.len() as u32,
+            0,
+            0,
+            0,
+        );
+        push_sh(
+            &mut buf,
+            sh_sym_name,
+            SHT_SYMTAB,
+            0,
+            0,
+            sym_off,
+            symtab.len() as u32,
+            3,
+            1,
+            16,
+        );
+        push_sh(
+            &mut buf,
+            sh_str_name,
+            SHT_STRTAB,
+            0,
+            0,
+            str_off,
+            strtab.len() as u32,
+            0,
+            0,
+            0,
+        );
+        push_sh(
+            &mut buf,
+            sh_shstr_name,
+            SHT_STRTAB,
+            0,
+            0,
+            shstr_off,
+            shstr.len() as u32,
+            0,
+            0,
+            0,
+        );
+        push_sh(
+            &mut buf,
+            sh_stack_sizes_name,
+            SHT_PROGBITS,
+            0,
+            0,
+            ss_off,
+            ss_sz,
+            0,
+            0,
+            0,
+        );
+
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 1; // ELFCLASS32
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        buf[18..20].copy_from_slice(&EM_TRICORE.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[32..36].copy_from_slice(&shoff.to_le_bytes());
+        buf[40..42].copy_from_slice(&52u16.to_le_bytes());
+        buf[46..48].copy_from_slice(&40u16.to_le_bytes());
+        buf[48..50].copy_from_slice(&6u16.to_le_bytes());
+        buf[50..52].copy_from_slice(&4u16.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn test_call_chain_stack_overflow_returns_err() {
+        let mut ss = Vec::new();
+        ss.extend_from_slice(&0x1000u32.to_le_bytes());
+        ss.extend_from_slice(&encode_uleb128(u64::MAX - 15));
+        ss.extend_from_slice(&0x1006u32.to_le_bytes());
+        ss.extend_from_slice(&encode_uleb128(32));
+
+        let elf = build_tricore_elf_with_stack_sizes(Some(&ss), None);
+        let cfg = AnalyzerConfig {
+            entries: vec!["main".to_string()],
+            ..AnalyzerConfig::default()
+        };
+        let err = analyze_elf_with_config(&elf, &cfg).unwrap_err();
+        assert!(
+            err.contains("stack usage overflow"),
+            "unexpected error: {err}"
+        );
+    }
+
     #[test]
     fn test_json_escape_and_render_json_control_chars() {
         assert_eq!(json_escape("normal_sym"), "normal_sym");
@@ -2070,5 +2320,63 @@ mod tests {
         assert!(json.contains(&format!("\"{expected_escaped}\"")));
         // Every non-structural byte must not be an unescaped ASCII control character.
         assert!(json.bytes().all(|b| b == b'\n' || b >= 0x20));
+    }
+
+    #[test]
+    fn test_isr_preemption_and_system_stack_overflow_returns_err() {
+        let elf = build_synthetic_tricore_elf();
+
+        // Two distinct ISR priority levels whose frames sum past u64::MAX.
+        let mut cfg = AnalyzerConfig {
+            entries: vec!["rust_main".to_string()],
+            isrs: vec![
+                IsrSpec {
+                    symbol: "isr_lo_a".to_string(),
+                    priority: 2,
+                },
+                IsrSpec {
+                    symbol: "isr_hi".to_string(),
+                    priority: 10,
+                },
+            ],
+            ..AnalyzerConfig::default()
+        };
+        cfg.stack_overrides
+            .insert("isr_lo_a".to_string(), u64::MAX - 10);
+        cfg.stack_overrides.insert("isr_hi".to_string(), 32);
+        let err = analyze_elf_with_config(&elf, &cfg).unwrap_err();
+        assert!(
+            err.contains("stack usage overflow"),
+            "unexpected error: {err}"
+        );
+
+        // Single ISR at u64::MAX combined with entry stack (16 B) overflows system total.
+        let mut cfg_sys = AnalyzerConfig {
+            entries: vec!["rust_main".to_string()],
+            isrs: vec![IsrSpec {
+                symbol: "isr_hi".to_string(),
+                priority: 10,
+            }],
+            ..AnalyzerConfig::default()
+        };
+        cfg_sys
+            .stack_overrides
+            .insert("isr_hi".to_string(), u64::MAX);
+        let err_sys = analyze_elf_with_config(&elf, &cfg_sys).unwrap_err();
+        assert!(
+            err_sys.contains("stack usage overflow"),
+            "unexpected error: {err_sys}"
+        );
+    }
+
+    #[test]
+    fn test_stack_sizes_section_header_offset_overflow_returns_err() {
+        let elf = build_tricore_elf_with_stack_sizes(None, Some((0xFFFF_FFF0, 0x20)));
+        let cfg = AnalyzerConfig {
+            entries: vec!["main".to_string()],
+            ..AnalyzerConfig::default()
+        };
+        let err = analyze_elf_with_config(&elf, &cfg).unwrap_err();
+        assert_eq!(err, "truncated .stack_sizes");
     }
 }
