@@ -4,6 +4,8 @@
 #include <exception>
 #include <typeinfo>
 
+#include "dwarf_cursor.h"
+
 struct _Unwind_Context;
 
 extern "C" {
@@ -28,6 +30,7 @@ static constexpr int kUrcInstallContext = 7;
 static constexpr int kUrcContinueUnwind = 8;
 
 static constexpr int kUaSearchPhase = 1;
+static constexpr int kUaHandlerFrame = 4;
 
 #ifdef __TRICORE__
 static constexpr int kExcPtrReg = 4;
@@ -104,6 +107,8 @@ static void cxx_exception_cleanup(int, UnwindException *ue) {
 extern "C" {
 
 void *__cxa_allocate_exception(size_t thrown_size) {
+  if (thrown_size > SIZE_MAX - sizeof(CxaException))
+    std::terminate();
   size_t total = sizeof(CxaException) + thrown_size;
   void *mem = std::calloc(1u, total);
   if (!mem)
@@ -187,6 +192,11 @@ void __cxa_rethrow(void) {
   if (!cxa)
     std::terminate();
   cxa->handlerCount = -cxa->handlerCount;
+  cxa->handlerSwitchValue = 0;
+  cxa->actionRecord = nullptr;
+  cxa->languageSpecificData = nullptr;
+  cxa->catchTemp = 0;
+  cxa->adjustedPtr = obj_from_cxa(cxa);
   st.uncaught_count++;
   _Unwind_RaiseException(&cxa->unwindHeader);
   std::terminate();
@@ -197,86 +207,6 @@ void __cxa_rethrow(void) {
 /* -------------------------------------------------------------------------- */
 /* DWARF LSDA Helpers for __gxx_personality_v0                                */
 /* -------------------------------------------------------------------------- */
-
-static uint32_t read_u32_unaligned(const uint8_t *p) {
-  uint32_t v = 0;
-  std::memcpy(&v, p, sizeof(v));
-  return v;
-}
-
-static uint16_t read_u16_unaligned(const uint8_t *p) {
-  uint16_t v = 0;
-  std::memcpy(&v, p, sizeof(v));
-  return v;
-}
-
-static uint64_t read_uleb128(const uint8_t *&p) {
-  uint64_t res = 0;
-  unsigned shift = 0;
-  for (;;) {
-    uint8_t b = *p++;
-    res |= static_cast<uint64_t>(b & 0x7Fu) << shift;
-    if ((b & 0x80u) == 0u)
-      break;
-    shift += 7u;
-  }
-  return res;
-}
-
-static int64_t read_sleb128(const uint8_t *&p) {
-  int64_t res = 0;
-  unsigned shift = 0;
-  uint8_t b = 0;
-  do {
-    b = *p++;
-    res |= static_cast<int64_t>(b & 0x7Fu) << shift;
-    shift += 7u;
-  } while ((b & 0x80u) != 0u);
-  if (shift < 64u && (b & 0x40u) != 0u)
-    res |= -(1LL << shift);
-  return res;
-}
-
-static uintptr_t read_encoded_ptr(const uint8_t *&p, uint8_t enc, bool apply_rel = true) {
-  if (enc == 0xFFu) /* DW_EH_PE_omit */
-    return 0;
-  const uint8_t *field = p;
-  uintptr_t val = 0;
-  switch (enc & 0x0Fu) {
-  case 0x00u:
-  case 0x03u:
-    val = read_u32_unaligned(p);
-    p += 4;
-    break;
-  case 0x0Bu:
-    val = static_cast<uintptr_t>(static_cast<int32_t>(read_u32_unaligned(p)));
-    p += 4;
-    break;
-  case 0x02u:
-    val = read_u16_unaligned(p);
-    p += 2;
-    break;
-  case 0x0Au:
-    val = static_cast<uintptr_t>(static_cast<int16_t>(read_u16_unaligned(p)));
-    p += 2;
-    break;
-  case 0x01u:
-    val = static_cast<uintptr_t>(read_uleb128(p));
-    break;
-  case 0x09u:
-    val = static_cast<uintptr_t>(read_sleb128(p));
-    break;
-  default:
-    return 0;
-  }
-  if (apply_rel) {
-    if ((enc & 0x70u) == 0x10u)
-      val += reinterpret_cast<uintptr_t>(field);
-    if ((enc & 0x80u) != 0u && val != 0u)
-      val = read_u32_unaligned(reinterpret_cast<const uint8_t *>(val));
-  }
-  return val;
-}
 
 static size_t encoded_ptr_size(uint8_t enc) {
   switch (enc & 0x0Fu) {
@@ -311,30 +241,60 @@ static LsdaResult run_lsda(uintptr_t lsda, uintptr_t region_start, uintptr_t loo
   if (!lsda)
     return res;
 
-  const uint8_t *p = reinterpret_cast<const uint8_t *>(lsda);
-  uint8_t lpstart_enc = *p++;
-  uintptr_t lpstart = (lpstart_enc == 0xFFu) ? region_start
-                                             : read_encoded_ptr(p, lpstart_enc, true);
-  uint8_t ttype_enc = *p++;
+  /* Itanium ABI does not pass an explicit LSDA end pointer; cap the initial
+   * header cursor safely below UINTPTR_MAX without pointer wraparound. */
+  constexpr size_t kMaxLsdaSpan = 1024u * 1024u;
+  uintptr_t avail = UINTPTR_MAX - lsda;
+  size_t span = (avail < kMaxLsdaSpan) ? static_cast<size_t>(avail) : kMaxLsdaSpan;
+  const uint8_t *lsda_base = reinterpret_cast<const uint8_t *>(lsda);
+  DwarfCursor c{lsda_base, lsda_base + span};
+
+  uint8_t lpstart_enc = 0u;
+  if (!c.read_u8(lpstart_enc))
+    return res;
+  uintptr_t lpstart = region_start;
+  if (lpstart_enc != 0xFFu) {
+    if (!c.read_encoded_ptr(lpstart_enc, lpstart, true))
+      return res;
+  }
+
+  uint8_t ttype_enc = 0u;
+  if (!c.read_u8(ttype_enc))
+    return res;
   const uint8_t *ttype_end = nullptr;
   if (ttype_enc != 0xFFu) {
-    uint64_t off = read_uleb128(p);
-    ttype_end = p + static_cast<size_t>(off);
+    uint64_t off = 0u;
+    if (!c.read_uleb128(off) || off > static_cast<uint64_t>(c.remaining()))
+      return res;
+    ttype_end = c.cur + static_cast<size_t>(off);
   }
-  uint8_t cs_enc = *p++;
-  uint64_t cs_len = read_uleb128(p);
-  const uint8_t *cs_end = p + static_cast<size_t>(cs_len);
+
+  uint8_t cs_enc = 0u;
+  uint64_t cs_len = 0u;
+  if (!c.read_u8(cs_enc) || !c.read_uleb128(cs_len))
+    return res;
+  if (cs_len > static_cast<uint64_t>(c.remaining()))
+    return res;
+  const uint8_t *cs_end = c.cur + static_cast<size_t>(cs_len);
+  if (ttype_end != nullptr && cs_end > ttype_end)
+    return res;
   const uint8_t *action_table = cs_end;
 
   uintptr_t ip_rel = lookup_pc - region_start;
   uintptr_t matched_lpad = 0u;
   uint64_t matched_action = 0u;
-  while (p < cs_end) {
-    uintptr_t cs_start = read_encoded_ptr(p, cs_enc, false);
-    uintptr_t cs_size = read_encoded_ptr(p, cs_enc, false);
-    uintptr_t cs_lpad = read_encoded_ptr(p, cs_enc, false);
-    uint64_t cs_action = read_uleb128(p);
-    if (ip_rel >= cs_start && ip_rel < cs_start + cs_size) {
+  DwarfCursor cs{c.cur, cs_end};
+  while (cs.cur < cs.end) {
+    uintptr_t cs_start = 0u;
+    uintptr_t cs_size = 0u;
+    uintptr_t cs_lpad = 0u;
+    uint64_t cs_action = 0u;
+    if (!cs.read_encoded_ptr(cs_enc, cs_start, false) ||
+        !cs.read_encoded_ptr(cs_enc, cs_size, false) ||
+        !cs.read_encoded_ptr(cs_enc, cs_lpad, false) ||
+        !cs.read_uleb128(cs_action))
+      return res;
+    if (ip_rel >= cs_start && (ip_rel - cs_start) < cs_size) {
       matched_lpad = cs_lpad;
       matched_action = cs_action;
       break;
@@ -361,17 +321,32 @@ static LsdaResult run_lsda(uintptr_t lsda, uintptr_t region_start, uintptr_t loo
   void *thrown_obj = cxa ? obj_from_cxa(cxa) : nullptr;
   size_t ti_sz = encoded_ptr_size(ttype_enc);
 
-  const uint8_t *act = action_table + static_cast<size_t>(matched_action - 1u);
+  const uint8_t *action_end = (ttype_end != nullptr) ? ttype_end : c.end;
+  uint64_t action_off = matched_action - 1u;
+  if (action_off >= static_cast<uint64_t>(action_end - action_table))
+    return res;
+  const uint8_t *act = action_table + static_cast<size_t>(action_off);
   bool saw_cleanup = false;
-  for (;;) {
-    int64_t tfilter = read_sleb128(act);
-    const uint8_t *next_pos = act;
-    int64_t next_off = read_sleb128(act);
+  for (unsigned steps = 0u; steps < 256u; ++steps) {
+    DwarfCursor ac{act, action_end};
+    int64_t tfilter = 0;
+    if (!ac.read_sleb128(tfilter))
+      return res;
+    const uint8_t *next_pos = ac.cur;
+    int64_t next_off = 0;
+    if (!ac.read_sleb128(next_off))
+      return res;
     if (tfilter == 0) {
       saw_cleanup = true;
     } else if (tfilter > 0 && ttype_end != nullptr) {
+      size_t max_entries = static_cast<size_t>(ttype_end - action_table) / ti_sz;
+      if (static_cast<uint64_t>(tfilter) > static_cast<uint64_t>(max_entries))
+        return res;
       const uint8_t *tp = ttype_end - static_cast<size_t>(tfilter) * ti_sz;
-      uintptr_t ti_addr = read_encoded_ptr(tp, ttype_enc, true);
+      DwarfCursor tc{tp, ttype_end};
+      uintptr_t ti_addr = 0u;
+      if (!tc.read_encoded_ptr(ttype_enc, ti_addr, true))
+        return res;
       const auto *catch_ti = reinterpret_cast<const std::type_info *>(ti_addr);
       if (is_cxx) {
         if (const void *adj = __rustauto_catch_match(cxa->exceptionType, catch_ti, thrown_obj)) {
@@ -391,7 +366,17 @@ static LsdaResult run_lsda(uintptr_t lsda, uintptr_t region_start, uintptr_t loo
     }
     if (next_off == 0)
       break;
-    act = next_pos + static_cast<ptrdiff_t>(next_off);
+    if (next_off < 0) {
+      uint64_t back = 0u - static_cast<uint64_t>(next_off);
+      if (back > static_cast<uint64_t>(next_pos - action_table))
+        return res;
+      act = next_pos - static_cast<size_t>(back);
+    } else {
+      uint64_t fwd = static_cast<uint64_t>(next_off);
+      if (fwd >= static_cast<uint64_t>(action_end - next_pos))
+        return res;
+      act = next_pos + static_cast<size_t>(fwd);
+    }
   }
 
   if (saw_cleanup && !search_only) {
@@ -411,18 +396,44 @@ extern "C" int __gxx_personality_v0(int version, int actions, uint64_t exc_class
   if (!lsda)
     return kUrcContinueUnwind;
 
+  const bool is_cxx = (exc_class == kCxxExceptionClass);
+  const bool search_only = (actions & kUaSearchPhase) != 0;
+
+  /* Phase 2 fast path: reuse Phase 1 cached handler state for native C++ exceptions. */
+  if (!search_only && (actions & kUaHandlerFrame) != 0 && is_cxx) {
+    CxaException *cxa = cxa_from_unwind(ue);
+    if (cxa->catchTemp != 0u &&
+        cxa->languageSpecificData == reinterpret_cast<const uint8_t *>(lsda)) {
+      _Unwind_SetGR(ctx, kExcPtrReg, reinterpret_cast<void *>(ue));
+      _Unwind_SetGR(ctx, kExcSelReg,
+                    reinterpret_cast<void *>(static_cast<uintptr_t>(cxa->handlerSwitchValue)));
+      _Unwind_SetIP(ctx, reinterpret_cast<void *>(cxa->catchTemp));
+      return kUrcInstallContext;
+    }
+  }
+
   int ip_before_insn = 0;
   uintptr_t ip = reinterpret_cast<uintptr_t>(_Unwind_GetIPInfo(ctx, &ip_before_insn));
   uintptr_t lookup_pc = ip_before_insn ? ip : (ip - 1u);
   uintptr_t region_start = reinterpret_cast<uintptr_t>(_Unwind_GetRegionStart(ctx));
 
-  bool search_only = (actions & kUaSearchPhase) != 0;
   LsdaResult r = run_lsda(lsda, region_start, lookup_pc, exc_class, ue, search_only);
-  if (search_only)
-    return (r.kind == EH_FOUND_HANDLER) ? kUrcHandlerFound : kUrcContinueUnwind;
+  if (search_only) {
+    if (r.kind == EH_FOUND_HANDLER) {
+      if (is_cxx) {
+        CxaException *cxa = cxa_from_unwind(ue);
+        cxa->languageSpecificData = reinterpret_cast<const uint8_t *>(lsda);
+        cxa->catchTemp = r.landing_pad;
+        cxa->handlerSwitchValue = r.selector;
+        cxa->adjustedPtr = r.adjusted_ptr;
+      }
+      return kUrcHandlerFound;
+    }
+    return kUrcContinueUnwind;
+  }
 
   if (r.kind == EH_FOUND_HANDLER) {
-    if (exc_class == kCxxExceptionClass)
+    if (is_cxx)
       cxa_from_unwind(ue)->adjustedPtr = r.adjusted_ptr;
     _Unwind_SetGR(ctx, kExcPtrReg, reinterpret_cast<void *>(ue));
     _Unwind_SetGR(ctx, kExcSelReg, reinterpret_cast<void *>(static_cast<uintptr_t>(r.selector)));

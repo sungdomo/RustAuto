@@ -33,6 +33,10 @@ class RH850MCCodeEmitter : public MCCodeEmitter {
                              SmallVectorImpl<MCFixup> &Fixups,
                              const MCSubtargetInfo &STI) const;
 
+  unsigned getFixupOpValue(const MCInst &MI, unsigned OpNo,
+                           SmallVectorImpl<MCFixup> &Fixups, uint32_t Offset,
+                           MCFixupKind Kind, bool PCRel = false) const;
+
   unsigned getBranch9TargetOpValue(const MCInst &MI, unsigned OpNo,
                                    SmallVectorImpl<MCFixup> &Fixups,
                                    const MCSubtargetInfo &STI) const;
@@ -125,43 +129,39 @@ unsigned RH850MCCodeEmitter::getMachineOpValue(
   llvm_unreachable("Unhandled MCOperand in RH850MCCodeEmitter");
 }
 
-unsigned RH850MCCodeEmitter::getBranch9TargetOpValue(
+unsigned RH850MCCodeEmitter::getFixupOpValue(
     const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
-    const MCSubtargetInfo &STI) const {
+    uint32_t Offset, MCFixupKind Kind, bool PCRel) const {
   const MCOperand &MO = MI.getOperand(OpNo);
   if (MO.isImm())
     return static_cast<unsigned>(MO.getImm());
-  assert(MO.isExpr() && "Expected expr for RH850 branch9 target");
-  Fixups.push_back(MCFixup::create(
-      0, MO.getExpr(), static_cast<MCFixupKind>(RH850::fixup_rh850_pcrel9),
-      /*PCRel=*/true));
+  assert(MO.isExpr() && "Expected expr for RH850 fixup operand");
+  Fixups.push_back(MCFixup::create(Offset, MO.getExpr(), Kind, PCRel));
   return 0;
+}
+
+unsigned RH850MCCodeEmitter::getBranch9TargetOpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  return getFixupOpValue(
+      MI, OpNo, Fixups, 0, static_cast<MCFixupKind>(RH850::fixup_rh850_pcrel9),
+      /*PCRel=*/true);
 }
 
 unsigned RH850MCCodeEmitter::getBranch17TargetOpValue(
     const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
     const MCSubtargetInfo &STI) const {
-  const MCOperand &MO = MI.getOperand(OpNo);
-  if (MO.isImm())
-    return static_cast<unsigned>(MO.getImm());
-  assert(MO.isExpr() && "Expected expr for RH850 branch17 target");
-  Fixups.push_back(MCFixup::create(
-      0, MO.getExpr(), static_cast<MCFixupKind>(RH850::fixup_rh850_pcrel17),
-      /*PCRel=*/true));
-  return 0;
+  return getFixupOpValue(
+      MI, OpNo, Fixups, 0, static_cast<MCFixupKind>(RH850::fixup_rh850_pcrel17),
+      /*PCRel=*/true);
 }
 
 unsigned RH850MCCodeEmitter::getBranch22TargetOpValue(
     const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
     const MCSubtargetInfo &STI) const {
-  const MCOperand &MO = MI.getOperand(OpNo);
-  if (MO.isImm())
-    return static_cast<unsigned>(MO.getImm());
-  assert(MO.isExpr() && "Expected expr for RH850 branch22 target");
-  Fixups.push_back(MCFixup::create(
-      0, MO.getExpr(), static_cast<MCFixupKind>(RH850::fixup_rh850_pcrel22),
-      /*PCRel=*/true));
-  return 0;
+  return getFixupOpValue(
+      MI, OpNo, Fixups, 0, static_cast<MCFixupKind>(RH850::fixup_rh850_pcrel22),
+      /*PCRel=*/true);
 }
 
 unsigned RH850MCCodeEmitter::getLoop16TargetOpValue(
@@ -180,24 +180,14 @@ unsigned RH850MCCodeEmitter::getLoop16TargetOpValue(
 unsigned RH850MCCodeEmitter::getImm32OpValue(const MCInst &MI, unsigned OpNo,
                                              SmallVectorImpl<MCFixup> &Fixups,
                                              const MCSubtargetInfo &STI) const {
-  const MCOperand &MO = MI.getOperand(OpNo);
-  if (MO.isImm())
-    return static_cast<unsigned>(MO.getImm());
-  assert(MO.isExpr() && "Expected expr for RH850 sym32 operand");
-  Fixups.push_back(MCFixup::create(2, MO.getExpr(), FK_Data_4));
-  return 0;
+  return getFixupOpValue(MI, OpNo, Fixups, 2, FK_Data_4);
 }
 
 unsigned RH850MCCodeEmitter::getSda16OpValue(const MCInst &MI, unsigned OpNo,
                                               SmallVectorImpl<MCFixup> &Fixups,
                                               const MCSubtargetInfo &STI) const {
-  const MCOperand &MO = MI.getOperand(OpNo);
-  if (MO.isImm())
-    return static_cast<unsigned>(MO.getImm());
-  assert(MO.isExpr() && "Expected expr for RH850 sda16 operand");
-  Fixups.push_back(MCFixup::create(
-      2, MO.getExpr(), static_cast<MCFixupKind>(RH850::fixup_rh850_sda16)));
-  return 0;
+  return getFixupOpValue(
+      MI, OpNo, Fixups, 2, static_cast<MCFixupKind>(RH850::fixup_rh850_sda16));
 }
 
 MCCodeEmitter *createRH850MCCodeEmitter(const MCInstrInfo &MCII,

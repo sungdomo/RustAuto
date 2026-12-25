@@ -72,6 +72,10 @@ public:
                             MachineBasicBlock &RestoreBB,
                             const DebugLoc &DL, int64_t BrOffset = 0,
                             RegScavenger *RS = nullptr) const override;
+
+  bool isSchedulingBoundary(const MachineInstr &MI,
+                            const MachineBasicBlock *MBB,
+                            const MachineFunction &MF) const override;
 };
 
 } // end namespace llvm

@@ -55,13 +55,11 @@ Safety-related projects **MUST**:
   - Branch relaxation (`BranchRelaxationPassID`) flips conditional 15-bit branches to inverted branch + 24-bit `j`, and LLD emits 12-byte `R_TRICORE_24REL` long-branch thunks (`movh.a a3; lea a3, [a3]lo; ji a3; nop`) when targets exceed `±16 MiB`.
   - Startup code (`bsp/tricore-tc3xx/start_qemu.s` or `bsp/tricore-tc4xx/start_ram.s`) MUST initialize the CSA linked list (`PCXI`/`FCX`/`LCX`), set `a0` to `_SMALL_DATA_` when `.sdata`/`.sbss` is used, and copy `.data` from Flash (`LMA`) to RAM (`VMA`) + zero `.bss` before calling `rust_main`.
 - **RH850 CC-RH ABI (Renesas CS+ / e² studio Interop, see `qualification/ABI_INTEROP.md`)**:
-  - Compatible subset (verified identically across **Renesas CC-RH V2.08.00** and RustAuto ELF-EABI): arguments in `r6`–`r9`, returns in `r10` (`r10:r11` for 64-bit), stack spill at `[r3+0]`/`[r3+4]`, `f32` (`addf.s r7, r6, r10`), even-aligned `f64` (`addf.d r8, r6, r10`), and `<= 8B` `Pair`/`MixedPI` struct **arguments**.
-  - **Mandatory CC-RH vs ELF-EABI Interop Rules** (programmatically asserted in `scripts/test-vendor-abi.py`):
-    1. **Leading `_` symbol prefix**: CC-RH emits `_sym` (use `#[link_name = "_sym"]` in Rust FFI when targeting CC-RH symbols).
-    2. **64-bit argument alignment after a 32-bit argument**: CC-RH passes unaligned `r7:r8`, whereas RustAuto ELF-EABI skips `r7` and passes even-aligned `r8:r9`; use explicit pointer/wrapper shims or avoid odd-offset 64-bit parameters across boundaries.
-    3. **`<= 8B` struct return values**: CC-RH uses a hidden `sret` pointer in `r6`, whereas RustAuto ELF-EABI returns directly in `r10:r11`; return `<= 8B` structs via explicit out-pointer parameters across boundaries.
-    4. **Variadic functions**: CC-RH pushes `r7..r9` to a register save area on the stack, whereas RustAuto ELF-EABI uses stack-only varargs; do not call variadic functions directly across CC-RH/ELF-EABI boundaries.
-  - Note: `lld` rejects Renesas CC-RH proprietary relocation type `100` in `.obj` files (`qualification/ABI_INTEROP.md`); link CC-RH objects with Renesas `rlink` or recompile shared C modules with RustAuto `clang`.
+  - **Opt-in Native CC-RH ABI Mode (`-mabi=ccrh` in Clang/LLVM; `rh850-g3m-unknown-none-ccrh` and `rh850-g4mh-unknown-none-ccrh` targets in `rustc`)**:
+    - Matches Renesas CC-RH V2.08.00 natively without manual FFI shims or external linkers: leading `_` symbol prefixes, unaligned `r7:r8` 64-bit argument pairs after a 32-bit argument, hidden `r6` `sret` returns for `<= 8B` structs, and callee-saved `r7..r9` variadic register save areas.
+    - `lld` directly links Renesas CC-RH `.obj` files by decoding and applying `R_V850_PC9` (relocation type `100` / `0x64`) and verified `EM_V800` relocations while still rejecting unverified relocation types.
+  - **Default ELF-EABI Targets (`rh850-g3m-unknown-none-eabi`, `rh850-g4mh-unknown-none-eabi`)**:
+    - Preserved unchanged for existing RustAuto Clang + `rustc` builds (no leading `_`, even-aligned `r8:r9` 64-bit args, direct `r10:r11` returns for `<= 8B` structs, stack-only varargs). Only when mixing default ELF-EABI objects directly with CC-RH `.obj` files must callers bridge those four ABI differences explicitly.
   - Startup code (`bsp/rh850-u2x/start.s`) MUST reserve reset/exception vectors (avoiding `.text` overlap with `0x00000000`), copy `.data`, zero `.bss`, and set `sp` (`r3`) before `rust_main`.
 
 ## 5. Interrupts, Critical Sections & Memory Ordering
