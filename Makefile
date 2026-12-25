@@ -74,14 +74,32 @@ TBLGEN_MODES := \
 
 .DELETE_ON_ERROR:
 
-.PHONY: all force-rebuild check-env check-patches check-docs update-patches verify-tblgen test-c-runtime-host test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil test-illd-interop test-illd-interop-hil test-mcdc test-mcdc-hil test-stack-analyzer test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example package-release package-toolchain test qemu-smoke clean
+.PHONY: all force-rebuild check-env check-patches check-docs check-examples update-patches verify-tblgen test-c-runtime-host test-lit test-clang test-c-ffi test-c-diff test-installed-c-ffi build-c-runtime test-standalone-c test-cmake-example test-cargo-c-ffi test-cargo-std-example test-std-cpp-interop bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil test-illd-interop test-illd-interop-hil test-mcdc test-mcdc-hil test-stack-analyzer test-lto test-c-fuzz build-llc build-sysroot build-std-sysroot build-atomic64 build-rh850-hal build-tricore-hal install-toolchain test-codegen test-rustc test-core test-link test-std test-rh850-isa test-tricore-isa build-tc4d9-hil hil-tc4d9 build-tc4d9-hil-ext hil-tc4d9-ext build-tc4d9-hil-hv hil-tc4d9-hv build-tc4d9-hil-c build-tc4d9-hil-std hil-tc4d9-std build-tc4d9-hil-std-smp hil-tc4d9-std-smp hil-tc4d9-dwarf build-u2b24e-hil-std hil-u2b24e-std test-alloc test-abi test-fpu test-opt-levels test-opt-size test-safety test-validation test-isa-ext test-cargo-example test-package-standalone package-release package-toolchain test qemu-smoke clean
 
 force-rebuild:
 
-all: check-env check-patches check-docs verify-tblgen test
+all: check-env check-patches check-docs check-examples verify-tblgen test
 
 check-docs:
 	python3 scripts/check-docs.py
+
+check-examples:
+	@set -e; \
+	for f in \
+		examples/cargo-nostd-demo/.cargo/config.toml \
+		examples/cargo-c-ffi-demo/.cargo/config.toml \
+		examples/cargo-std-demo/.cargo/config.toml \
+		examples/cargo-c-ffi-demo/build-native.sh; do \
+		if grep -q '\.\./\.\./' "$$f"; then \
+			echo "ERROR: parent-relative path found in $$f" >&2; \
+			exit 1; \
+		fi; \
+	done; \
+	if grep -qE '(-Tdefault\.ld|dead-reloc-in-nonalloc)' examples/cargo-std-demo/.cargo/config.toml; then \
+		echo "ERROR: manual LLD defaults should not be repeated in examples/cargo-std-demo/.cargo/config.toml" >&2; \
+		exit 1; \
+	fi
+	@echo "Cargo example portability checks passed."
 
 check-env:
 	bash scripts/check-env.sh
@@ -357,17 +375,16 @@ test-std-cpp-interop: install-toolchain
 	python3 -c 'import importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); p="build/rustc-std/std_cpp_unwind_tc162.elf"; got=m.run_qemu_tricore(p,m.find_symbol(p,"_halt")); assert got==91, f"std+cpp unwind mismatch: d2={got} != 91"; print(f"Rust std + C++17 cross-language unwind QEMU tc37x PASS: d2={got} == 91")'
 
 test-cargo-std-example: install-toolchain
-	@mkdir -p build/rustc-std
-	(cd examples/cargo-std-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-std-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target tricore-tc162-unknown-rustauto-eabi)
-	(cd examples/cargo-std-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-std-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target tricore-tc18-unknown-rustauto-eabi)
-	(cd examples/cargo-std-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-std-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target rh850-g3m-unknown-rustauto-eabi)
-	(cd examples/cargo-std-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-std-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target rh850-g4mh-unknown-rustauto-eabi)
-	@set -e; for spec in \
+	@mkdir -p build/rustc-std build/cargo-std-example
+	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	cp -a examples/cargo-std-demo "$$tmp/cargo-std-demo"; \
+	for spec in \
 		"tricore-tc162-unknown-rustauto-eabi:Siemens Tricore:0x100000" \
 		"tricore-tc18-unknown-rustauto-eabi:Siemens Tricore:0x80000" \
 		"rh850-g3m-unknown-rustauto-eabi:Renesas V850 (using RH850 ABI):0x101501" \
 		"rh850-g4mh-unknown-rustauto-eabi:Renesas V850 (using RH850 ABI):0x301501"; do \
 		t="$${spec%%:*}"; rest="$${spec#*:}"; mach="$${rest%%:*}"; ef="$${rest#*:}"; \
+		(cd "$$tmp/cargo-std-demo" && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-std-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target "$$t"); \
 		elf="build/cargo-std-example/$$t/release/cargo-std-demo"; \
 		readelf -h "$$elf" | grep -q "$$mach"; \
 		readelf -h "$$elf" | grep -q "$$ef"; \
@@ -988,22 +1005,60 @@ test-stack-analyzer: install-toolchain
 hil-tc4d9-dwarf: build-tc4d9-hil
 	$(HIL_PYTHON) scripts/hil-tc4d9-dwarf.py --elf build/rustc/tricore_tc4d9_hil.elf --workspace "$(WINIDEA_WORKSPACE)" $(HIL_ARGS)
 
-test-cargo-example: test-link install-toolchain
-	@mkdir -p build/validation
-	(cd examples/cargo-nostd-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target tricore-tc162-unknown-none-eabi)
-	(cd examples/cargo-nostd-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target rh850-g4mh-unknown-none-eabi)
+test-cargo-example: install-toolchain
+	@mkdir -p build/validation build/cargo-example
+	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	cp -a examples/cargo-nostd-demo "$$tmp/cargo-nostd-demo"; \
+	for spec in \
+		"tricore-tc162-unknown-none-eabi:Siemens Tricore:0x100000" \
+		"tricore-tc18-unknown-none-eabi:Siemens Tricore:0x80000" \
+		"rh850-g3m-unknown-none-eabi:Renesas V850 (using RH850 ABI):0x101501" \
+		"rh850-g4mh-unknown-none-eabi:Renesas V850 (using RH850 ABI):0x301501"; do \
+		t="$${spec%%:*}"; rest="$${spec#*:}"; mach="$${rest%%:*}"; ef="$${rest#*:}"; \
+		(cd "$$tmp/cargo-nostd-demo" && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-example" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target "$$t"); \
+		elf="build/cargo-example/$$t/release/cargo-nostd-demo"; \
+		readelf -h "$$elf" | grep -q "$$mach"; \
+		readelf -h "$$elf" | grep -q "$$ef"; \
+		if [ "$$t" = "tricore-tc18-unknown-none-eabi" ]; then \
+			readelf -S "$$elf" | grep -q " 7000"; \
+			! readelf -S "$$elf" | grep -q " d000"; \
+		fi; \
+		$(LLVM_DWARFDUMP) --verify "$$elf"; \
+	done
 	cp -f build/cargo-example/tricore-tc162-unknown-none-eabi/release/cargo-nostd-demo build/validation/cargo_nostd_demo.tricore.elf
 	cp -f build/cargo-example/rh850-g4mh-unknown-none-eabi/release/cargo-nostd-demo build/validation/cargo_nostd_demo.rh850.elf
-	readelf -h build/validation/cargo_nostd_demo.tricore.elf | grep -q "Siemens Tricore"
-	readelf -h build/validation/cargo_nostd_demo.rh850.elf | grep -q "Renesas V850 (using RH850 ABI)"
-	$(LLVM_DWARFDUMP) --verify build/validation/cargo_nostd_demo.tricore.elf
-	$(LLVM_DWARFDUMP) --verify build/validation/cargo_nostd_demo.rh850.elf
-	@echo "Turnkey Cargo #![no_std] builds passed for TriCore and RH850."
+	@echo "Turnkey standalone Cargo #![no_std] builds passed for all 4 TriCore and RH850 targets."
 
 package-toolchain: build-sysroot build-atomic64 build-rh850-hal build-tricore-hal build-c-runtime
 	RUSTAUTO_VERSION="$(RUSTAUTO_VERSION)" bash scripts/package-release.sh --with-toolchain build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz
 	(cd build/release && sha256sum rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz > rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz.sha256)
 	@echo "Self-contained toolchain tarball built."
+
+test-package-standalone: package-toolchain
+	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	tar -xzf build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz -C "$$tmp"; \
+	pkg_dir="$$tmp/rustauto-0.4.0-linux-x86_64"; \
+	tc_rustc="$$pkg_dir/toolchain/bin/rustc"; \
+	mkdir -p "$$tmp/work"; \
+	cp -a "$$pkg_dir/examples/cargo-nostd-demo" "$$tmp/work/cargo-nostd-demo"; \
+	cp -a "$$pkg_dir/examples/cargo-c-ffi-demo" "$$tmp/work/cargo-c-ffi-demo"; \
+	cp -a "$$pkg_dir/examples/cargo-std-demo" "$$tmp/work/cargo-std-demo"; \
+	for demo in cargo-nostd-demo cargo-c-ffi-demo; do \
+		for t in $(SYSROOT_TARGETS); do \
+			(cd "$$tmp/work/$$demo" && RUSTC="$$tc_rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target "$$t"); \
+			elf="$$tmp/work/$$demo/target/$$t/release/$$demo"; \
+			if [ "$$t" = "tricore-tc18-unknown-none-eabi" ]; then \
+				readelf -S "$$elf" | grep -q " 7000"; \
+				! readelf -S "$$elf" | grep -q " d000"; \
+			fi; \
+			$(LLVM_DWARFDUMP) --verify "$$elf"; \
+		done; \
+	done; \
+	for t in $(STD_SYSROOT_TARGETS); do \
+		(cd "$$tmp/work/cargo-std-demo" && RUSTC="$$tc_rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target "$$t"); \
+		$(LLVM_DWARFDUMP) --verify "$$tmp/work/cargo-std-demo/target/$$t/release/cargo-std-demo"; \
+	done
+	@echo "Standalone release tarball Cargo example builds passed for all 3 demos across all targets."
 
 build-u2b24e-hil: build-sysroot build-rh850-hal
 	@mkdir -p build/bsp build/rustc
@@ -1226,16 +1281,28 @@ test-cmake-example: install-toolchain
 	set +e; build/cmake-demo/host_demo; exp=$$?; set -e; \
 	python3 -c 'import sys, importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); exp=int(sys.argv[1]); elf="build/cmake-demo/tc37x/cmake_cpp_demo.elf"; pc=m.find_symbol(elf,"_halt"); got=m.run_qemu_tricore(elf,pc); assert got==exp, f"CMake demo mismatch: {got} != {exp}"; print(f"CMake demo QEMU tc37x PASS: d2={got} == host={exp}")' "$$exp"
 
-test-cargo-c-ffi: test-link install-toolchain
-	@mkdir -p build/validation
-	(cd examples/cargo-c-ffi-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-c-ffi" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" RUSTAUTO_TOOLCHAIN_DIR="$(CURDIR)/build/toolchain" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target tricore-tc162-unknown-none-eabi)
-	(cd examples/cargo-c-ffi-demo && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-c-ffi" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" RUSTAUTO_TOOLCHAIN_DIR="$(CURDIR)/build/toolchain" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target rh850-g4mh-unknown-none-eabi)
+test-cargo-c-ffi: install-toolchain
+	@mkdir -p build/validation build/cargo-c-ffi
+	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	cp -a examples/cargo-c-ffi-demo "$$tmp/cargo-c-ffi-demo"; \
+	for spec in \
+		"tricore-tc162-unknown-none-eabi:Siemens Tricore:0x100000" \
+		"tricore-tc18-unknown-none-eabi:Siemens Tricore:0x80000" \
+		"rh850-g3m-unknown-none-eabi:Renesas V850 (using RH850 ABI):0x101501" \
+		"rh850-g4mh-unknown-none-eabi:Renesas V850 (using RH850 ABI):0x301501"; do \
+		t="$${spec%%:*}"; rest="$${spec#*:}"; mach="$${rest%%:*}"; ef="$${rest#*:}"; \
+		(cd "$$tmp/cargo-c-ffi-demo" && CARGO_TARGET_DIR="$(CURDIR)/build/cargo-c-ffi" RUSTC="$(CURDIR)/build/toolchain/bin/rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target "$$t"); \
+		elf="build/cargo-c-ffi/$$t/release/cargo-c-ffi-demo"; \
+		readelf -h "$$elf" | grep -q "$$mach"; \
+		readelf -h "$$elf" | grep -q "$$ef"; \
+		if [ "$$t" = "tricore-tc18-unknown-none-eabi" ]; then \
+			readelf -S "$$elf" | grep -q " 7000"; \
+			! readelf -S "$$elf" | grep -q " d000"; \
+		fi; \
+		$(LLVM_DWARFDUMP) --verify "$$elf"; \
+	done
 	cp -f build/cargo-c-ffi/tricore-tc162-unknown-none-eabi/release/cargo-c-ffi-demo build/validation/cargo_c_ffi.tricore.elf
 	cp -f build/cargo-c-ffi/rh850-g4mh-unknown-none-eabi/release/cargo-c-ffi-demo build/validation/cargo_c_ffi.rh850.elf
-	readelf -h build/validation/cargo_c_ffi.tricore.elf | grep -q "0x100000"
-	readelf -h build/validation/cargo_c_ffi.rh850.elf | grep -q "0x301501"
-	$(LLVM_DWARFDUMP) --verify build/validation/cargo_c_ffi.tricore.elf
-	$(LLVM_DWARFDUMP) --verify build/validation/cargo_c_ffi.rh850.elf
 	python3 -c 'import sys, importlib.util; s=importlib.util.spec_from_file_location("cd","scripts/c-differential-qemu.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); elf="build/validation/cargo_c_ffi.tricore.elf"; pc=m.find_symbol(elf,"_halt"); got=m.run_qemu_tricore(elf,pc); assert got==182, f"Cargo C/C++ FFI mismatch: {got} != 182"; print(f"Cargo mixed Rust+C+C++17 FFI QEMU tc37x PASS: d2={got} == 182")'
 
 test-lto: test-link install-toolchain

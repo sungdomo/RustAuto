@@ -9,8 +9,46 @@ fi
 TARGET="$1"
 OUT_DIR="$2"
 DEMO_DIR="$(cd "$(dirname "$0")" && pwd)"
-TC_DIR="${RUSTAUTO_TOOLCHAIN_DIR:-${DEMO_DIR}/../../build/toolchain}"
-TC_BIN="${TC_DIR}/bin"
+
+resolve_tc_bin() {
+  if [[ -n "${RUSTAUTO_TOOLCHAIN_DIR:-}" ]]; then
+    echo "${RUSTAUTO_TOOLCHAIN_DIR}/bin"
+    return 0
+  fi
+  if [[ -n "${RUSTC:-}" ]]; then
+    local rustc_bin sysroot
+    rustc_bin="$(cd "$(dirname "${RUSTC}")" && pwd)"
+    if [[ -x "${rustc_bin}/clang" ]]; then
+      echo "${rustc_bin}"
+      return 0
+    fi
+    if sysroot="$("${RUSTC}" --print sysroot 2>/dev/null)" && [[ -x "${sysroot}/bin/clang" ]]; then
+      echo "${sysroot}/bin"
+      return 0
+    fi
+  fi
+  if command -v clang >/dev/null 2>&1; then
+    dirname "$(command -v clang)"
+    return 0
+  fi
+  if command -v rustc >/dev/null 2>&1; then
+    local rustc_path rustc_bin sysroot
+    rustc_path="$(command -v rustc)"
+    rustc_bin="$(cd "$(dirname "${rustc_path}")" && pwd)"
+    if [[ -x "${rustc_bin}/clang" ]]; then
+      echo "${rustc_bin}"
+      return 0
+    fi
+    if sysroot="$("${rustc_path}" --print sysroot 2>/dev/null)" && [[ -x "${sysroot}/bin/clang" ]]; then
+      echo "${sysroot}/bin"
+      return 0
+    fi
+  fi
+  echo "ERROR: could not locate RustAuto toolchain bin/ (set RUSTAUTO_TOOLCHAIN_DIR, RUSTC, or PATH)." >&2
+  exit 1
+}
+
+TC_BIN="$(resolve_tc_bin)"
 
 case "${TARGET}" in
   tricore-tc162-*) TRIPLE="tricore-unknown-none-eabi"; CPU="tc37x" ;;

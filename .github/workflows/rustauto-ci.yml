@@ -509,7 +509,7 @@ jobs:
       - name: Package Base Release & Self-Contained Toolchain Archives
         run: |
           make LLC=build/llvm-rustc/bin/llc \
-               package-release package-toolchain
+               package-release package-toolchain test-package-standalone
 
       - name: Upload Release & Toolchain Artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -1,27 +1,7 @@
-[target.tricore-tc162-unknown-rustauto-eabi]
-rustflags = [
-  "-C", "link-arg=-Tdefault.ld",
-  "-C", "link-arg=-z",
-  "-C", "link-arg=dead-reloc-in-nonalloc=.debug_info=0xffffffff",
-]
-
-[target.tricore-tc18-unknown-rustauto-eabi]
-rustflags = [
-  "-C", "link-arg=-Tdefault.ld",
-  "-C", "link-arg=-z",
-  "-C", "link-arg=dead-reloc-in-nonalloc=.debug_info=0xffffffff",
-]
-
-[target.rh850-g3m-unknown-rustauto-eabi]
-rustflags = [
-  "-C", "link-arg=-Tdefault.ld",
-  "-C", "link-arg=-z",
-  "-C", "link-arg=dead-reloc-in-nonalloc=.debug_info=0xffffffff",
-]
-
-[target.rh850-g4mh-unknown-rustauto-eabi]
-rustflags = [
-  "-C", "link-arg=-Tdefault.ld",
-  "-C", "link-arg=-z",
-  "-C", "link-arg=dead-reloc-in-nonalloc=.debug_info=0xffffffff",
-]
+# All *-unknown-rustauto-eabi targets automatically link against the
+# sysroot-provided crt0.o, libc/libm/libunwind, and default linker script
+# with LLD debug relocation defaults.
+# To override the memory map for a custom board, add a target section such as:
+#
+# [target.tricore-tc18-unknown-rustauto-eabi]
+# rustflags = ["-C", "link-arg=-Tcustom.x"]
