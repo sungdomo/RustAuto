@@ -4,10 +4,16 @@
 from concurrent.futures import ThreadPoolExecutor
 import glob
 import os
-import struct
 import subprocess
+import sys
 import tempfile
 import time
+
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from elf32_util import find_symbol, read_elf32_flags
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 CLANG = os.path.join(ROOT, "build", "llvm-rustc", "bin", "clang")
@@ -23,33 +29,6 @@ DWARFDUMP = (
     == 0
     else "llvm-dwarfdump"
 )
-
-
-def find_symbol(elf_path: str, sym_name: str) -> int:
-    data = open(elf_path, "rb").read()
-    _e_entry, _e_phoff, e_shoff = struct.unpack_from("<III", data, 24)
-    _ephes, _ephn, e_shentsize, e_shnum, _ = struct.unpack_from("<HHHHH", data, 42)
-    for i in range(e_shnum):
-        off = e_shoff + i * e_shentsize
-        _, sh_type, _, _, sh_offset, sh_size, sh_link, _, _, sh_es = struct.unpack_from(
-            "<IIIIIIIIII", data, off
-        )
-        if sh_type == 2 and sh_es == 16 and sh_link < e_shnum:
-            str_off = e_shoff + sh_link * e_shentsize
-            st_off, st_sz = struct.unpack_from("<II", data, str_off + 16)
-            strtab = data[st_off : st_off + st_sz]
-            for j in range(0, sh_size, 16):
-                st_name, st_val = struct.unpack_from("<II", data, sh_offset + j)
-                end = strtab.find(b"\0", st_name)
-                if strtab[st_name:end].decode("ascii", errors="ignore") == sym_name:
-                    return st_val
-    raise RuntimeError(f"Symbol {sym_name} not found in {elf_path}")
-
-
-def read_elf32_flags(elf_path: str) -> int:
-    with open(elf_path, "rb") as f:
-        hdr = f.read(52)
-    return struct.unpack_from("<I", hdr, 36)[0]
 
 
 MAX_TRACE_LOG_BYTES = 32 * 1024 * 1024

@@ -11,20 +11,27 @@ from pathlib import Path
 import socket
 import struct
 import subprocess
+import sys
 import time
 from typing import Any
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import elf32_util  # noqa: E402
 
 MAILBOX_ADDR = 0x70030000
 CPU0_CSFR_BASE = 0xF8810000
 DEFAULT_PSW = 0x00000B80
 
-PSPR0_RANGE: tuple[int, int] = (0x70100000, 0x70110000)
+PSPR0_RANGE: tuple[int, int] = elf32_util.TC4D9_PSPR0_RANGE
 # Standard ram-hil.x upper DSPR0 window (hil-tc4d9*.py non-std suites).
-DSPR0_RANGE_UPPER: tuple[int, int] = (0x70030000, 0x70038000)
+DSPR0_RANGE_UPPER: tuple[int, int] = elf32_util.TC4D9_DSPR0_UPPER_RANGE
 # Vendor benchmark / ABI / iLLD / MC/DC DSPR0 window.
-DSPR0_RANGE_VENDOR: tuple[int, int] = (0x70020000, 0x70038000)
+DSPR0_RANGE_VENDOR: tuple[int, int] = elf32_util.TC4D9_DSPR0_VENDOR_RANGE
 # Extended Rust std (ram-hil-std.x) DSPR0 window.
-DSPR0_RANGE_STD: tuple[int, int] = (0x70010000, 0x70038000)
+DSPR0_RANGE_STD: tuple[int, int] = elf32_util.TC4D9_DSPR0_STD_RANGE
 # Default alias matching baseline ram-hil.x profile.
 DSPR0_RANGE: tuple[int, int] = DSPR0_RANGE_UPPER
 
@@ -51,10 +58,7 @@ def in_ram(
     pspr0_range: tuple[int, int] = PSPR0_RANGE,
 ) -> bool:
     """Return True iff [addr, addr + size) lies strictly inside PSPR0 or DSPR0."""
-    if size < 0:
-        return False
-    end = addr + size
-    return any(addr >= lo and end <= hi for lo, hi in (pspr0_range, dspr0_range))
+    return elf32_util.in_ram(addr, size, (pspr0_range, dspr0_range))
 
 
 def parse_elf32(
@@ -68,93 +72,15 @@ def parse_elf32(
     include_sections: bool = False,
 ) -> Elf32Info:
     """Parse an ELF32 little-endian file, enforcing RAM-only PT_LOAD bounds when enabled."""
-    elf_path = Path(path)
-    data = elf_path.read_bytes()
-    if len(data) < 52 or data[:4] != b"\x7fELF":
-        raise ValueError(f"{elf_path} is not an ELF file")
-    if data[4] != 1 or data[5] != 1:
-        raise ValueError(f"{elf_path} is not ELF32 little-endian")
-
-    e_entry, e_phoff, e_shoff = struct.unpack_from("<III", data, 24)
-    e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
-        "<HHHHH", data, 42
-    )
-
-    segs: list[tuple[int, bytes, int]] = []
-    for i in range(e_phnum):
-        off = e_phoff + i * e_phentsize
-        p_type, p_offset, _p_vaddr, p_paddr, p_filesz, p_memsz, _p_flags, _p_align = (
-            struct.unpack_from("<IIIIIIII", data, off)
-        )
-        if p_type == 1:  # PT_LOAD
-            if check_ram and not in_ram(
-                p_paddr, p_memsz, dspr0_range=dspr0_range, pspr0_range=pspr0_range
-            ):
-                raise RuntimeError(
-                    f"Refusing non-RAM PT_LOAD segment in {elf_path}: "
-                    f"paddr=0x{p_paddr:08x} memsz=0x{p_memsz:x} "
-                    f"(allowed: PSPR0=0x{pspr0_range[0]:08x}..0x{pspr0_range[1]:08x}, "
-                    f"DSPR0=0x{dspr0_range[0]:08x}..0x{dspr0_range[1]:08x})"
-                )
-            if p_filesz > 0:
-                segs.append((p_paddr, data[p_offset : p_offset + p_filesz], p_memsz))
-
-    wanted_syms = set(symbols) if symbols is not None else None
-    shstrtab = b""
-    if include_sections and e_shnum > 0 and e_shstrndx < e_shnum:
-        sh_str_off, sh_str_sz = struct.unpack_from(
-            "<II", data, e_shoff + e_shstrndx * e_shentsize + 16
-        )
-        shstrtab = data[sh_str_off : sh_str_off + sh_str_sz]
-
-    sec_sizes: dict[str, int] = {}
-    syms: dict[str, int] = {}
-    sym_sizes: dict[str, int] = {}
-
-    for i in range(e_shnum):
-        off = e_shoff + i * e_shentsize
-        (
-            sh_name,
-            sh_type,
-            _sh_flags,
-            _sh_addr,
-            sh_offset,
-            sh_size,
-            sh_link,
-            _sh_info,
-            _sh_align,
-            sh_es,
-        ) = struct.unpack_from("<IIIIIIIIII", data, off)
-
-        if include_sections and sh_name < len(shstrtab):
-            end = shstrtab.find(b"\x00", sh_name)
-            sname = shstrtab[sh_name:end].decode("utf-8", errors="ignore") if end != -1 else ""
-            sec_sizes[sname] = sec_sizes.get(sname, 0) + sh_size
-
-        if sh_type == 2 and sh_es == 16 and sh_link < e_shnum:  # SHT_SYMTAB
-            str_off, str_sz = struct.unpack_from(
-                "<II", data, e_shoff + sh_link * e_shentsize + 16
-            )
-            strtab = data[str_off : str_off + str_sz]
-            for pos in range(sh_offset, sh_offset + sh_size, 16):
-                st_name, st_value, st_size, _st_info, _st_other, _st_shndx = (
-                    struct.unpack_from("<IIIBBH", data, pos)
-                )
-                if st_name < len(strtab):
-                    end = strtab.find(b"\x00", st_name)
-                    if end != -1:
-                        name = strtab[st_name:end].decode("utf-8", errors="ignore")
-                        if not name:
-                            continue
-                        if wanted_syms is not None and name not in wanted_syms:
-                            continue
-                        if symbol_filter is not None and not symbol_filter(name):
-                            continue
-                        syms[name] = st_value
-                        sym_sizes[name] = st_size
-
+    elf = elf32_util.parse_elf32(Path(path))
+    ram_windows = (pspr0_range, dspr0_range) if check_ram else None
+    segs = elf.load_segments(ram_windows)
+    raw_syms = elf.symbols_with_size(symbols, predicate=symbol_filter)
+    syms = {name: val for name, (val, _sz) in raw_syms.items()}
+    sym_sizes = {name: sz for name, (_val, sz) in raw_syms.items()}
+    sec_sizes = elf.section_sizes() if include_sections else {}
     return Elf32Info(
-        entry=e_entry,
+        entry=elf.e_entry,
         segments=segs,
         symbols=syms,
         symbol_sizes=sym_sizes,

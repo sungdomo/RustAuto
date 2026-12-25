@@ -4,70 +4,22 @@
 import argparse
 import os
 import struct
+import sys
+
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import elf32_util
 
 MAILBOX_ADDR = 0xFDE00000
-LOCAL_RAM_RANGE = (0xFDE00000, 0xFDE10000)
-CLUSTER_RAM_RANGE = (0xFE000000, 0xFE060000)
-
-
-def in_ram(addr: int, size: int) -> bool:
-    end = addr + size
-    return any(addr >= lo and end <= hi for lo, hi in (LOCAL_RAM_RANGE, CLUSTER_RAM_RANGE))
+LOCAL_RAM_RANGE = elf32_util.U2B24E_LOCAL_RAM_RANGE
+CLUSTER_RAM_RANGE = elf32_util.U2B24E_CLUSTER_RAM_RANGE
 
 
 def parse_elf(path: str):
-    with open(path, "rb") as f:
-        data = f.read()
-    if data[:4] != b"\x7fELF":
-        raise ValueError(f"{path} is not an ELF file")
-    if data[4] != 1 or data[5] != 1:
-        raise ValueError(f"{path} is not ELF32 little-endian")
-
-    e_machine = struct.unpack_from("<H", data, 18)[0]
-    if e_machine != 36:  # EM_V800
-        raise ValueError(f"{path}: unexpected e_machine={e_machine} (expected 36 / EM_V800)")
-
-    e_entry, e_phoff, e_shoff, e_flags = struct.unpack_from("<IIII", data, 24)
-    e_phentsize, e_phnum, e_shentsize, e_shnum, _e_shstrndx = struct.unpack_from(
-        "<HHHHH", data, 42
-    )
-
-    segs = []
-    for i in range(e_phnum):
-        off = e_phoff + i * e_phentsize
-        p_type, p_offset, _p_vaddr, p_paddr, p_filesz, p_memsz, _p_flags, _p_align = (
-            struct.unpack_from("<IIIIIIII", data, off)
-        )
-        if p_type == 1:  # PT_LOAD
-            if not in_ram(p_paddr, p_memsz):
-                raise RuntimeError(
-                    f"Refusing non-RAM PT_LOAD segment: paddr=0x{p_paddr:08x} "
-                    f"memsz=0x{p_memsz:x} (allowed: LOCAL_RAM/CLUSTER_RAM only)"
-                )
-            if p_filesz > 0:
-                segs.append((p_paddr, data[p_offset : p_offset + p_filesz], p_memsz))
-
-    syms = {}
-    for i in range(e_shnum):
-        off = e_shoff + i * e_shentsize
-        _sh_name, sh_type, _sh_flags, _sh_addr, sh_offset, sh_size, sh_link, _info, _al, sh_es = (
-            struct.unpack_from("<IIIIIIIIII", data, off)
-        )
-        if sh_type == 2 and sh_es == 16 and sh_link < e_shnum:  # SHT_SYMTAB
-            str_off = e_shoff + sh_link * e_shentsize
-            str_tab_off, str_tab_sz = struct.unpack_from("<II", data, str_off + 16)
-            strtab = data[str_tab_off : str_tab_off + str_tab_sz]
-            for j in range(0, sh_size, 16):
-                st_name, st_value, _st_size, _st_info, _st_other, _st_shndx = (
-                    struct.unpack_from("<IIIBBH", data, sh_offset + j)
-                )
-                if st_name < len(strtab):
-                    end = strtab.find(b"\0", st_name)
-                    name = strtab[st_name:end].decode("ascii", errors="ignore")
-                    if name:
-                        syms[name] = st_value
-
-    return e_entry, e_flags, segs, syms
+    elf = elf32_util.parse_elf32(path, expected_machine=elf32_util.EM_V800)
+    return elf.e_entry, elf.e_flags, elf.load_segments("u2b24e"), elf.symbols()
 
 
 def decode_mailbox(mode: str, raw: bytes) -> bool:
