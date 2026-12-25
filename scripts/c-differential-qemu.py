@@ -52,29 +52,116 @@ def read_elf32_flags(elf_path: str) -> int:
     return struct.unpack_from("<I", hdr, 36)[0]
 
 
+MAX_TRACE_LOG_BYTES = 32 * 1024 * 1024
+TRACE_READ_CHUNK_BYTES = 64 * 1024
+
+
+class TraceStreamParser:
+    """Stateful streaming line parser for QEMU `-d cpu` TriCore trace logs."""
+
+    def __init__(self, target_pc: int) -> None:
+        self._prefix = f"PC: {target_pc:08x}"
+        self._prefix_len = len(self._prefix)
+        self._in_target = False
+        self._carry = ""
+        self.d2_value: int | None = None
+
+    def feed(self, chunk: str) -> int | None:
+        if not chunk:
+            return self.d2_value
+        if self._carry:
+            chunk = self._carry + chunk
+            self._carry = ""
+        last_nl = chunk.rfind("\n")
+        if last_nl == -1:
+            self._carry = chunk
+            return self.d2_value
+        complete = chunk[:last_nl]
+        self._carry = chunk[last_nl + 1 :]
+
+        prefix = self._prefix
+        in_target = self._in_target
+        if not in_target and prefix not in complete:
+            return self.d2_value
+
+        prefix_len = self._prefix_len
+        d2_value = self.d2_value
+        for line in complete.split("\n"):
+            t = line.strip()
+            if t.startswith("PC:"):
+                in_target = t.startswith(prefix) and (
+                    len(t) == prefix_len or t[prefix_len].isspace()
+                )
+                continue
+            if in_target and t.startswith("GPR D00:"):
+                cols = t[8:].split()
+                if len(cols) >= 4 and all(len(c) == 8 for c in cols[:4]):
+                    try:
+                        d2_value = int(cols[2], 16)
+                    except ValueError:
+                        pass
+        self._in_target = in_target
+        self.d2_value = d2_value
+        return d2_value
+
+
+class TraceLogTailer:
+    """Managed incremental reader for a growing QEMU `-d cpu` trace file."""
+
+    def __init__(
+        self,
+        log_path: str,
+        target_pc: int,
+        max_bytes: int = MAX_TRACE_LOG_BYTES,
+        chunk_size: int = TRACE_READ_CHUNK_BYTES,
+    ) -> None:
+        self.log_path = log_path
+        self.max_bytes = max_bytes
+        self.chunk_size = chunk_size
+        self.parser = TraceStreamParser(target_pc)
+        self.bytes_read = 0
+        self._fh = None
+
+    def __enter__(self) -> "TraceLogTailer":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            finally:
+                self._fh = None
+
+    def drain(self) -> int | None:
+        if self._fh is None:
+            try:
+                self._fh = open(self.log_path, "rb")
+            except FileNotFoundError:
+                return self.parser.d2_value
+        while self.bytes_read < self.max_bytes:
+            to_read = min(self.chunk_size, self.max_bytes - self.bytes_read)
+            raw = self._fh.read(to_read)
+            if not raw:
+                break
+            self.bytes_read += len(raw)
+            self.parser.feed(raw.decode("utf-8", errors="ignore"))
+            if self.parser.d2_value is not None:
+                break
+        return self.parser.d2_value
+
+
 def parse_d2_at_pc(log: str, target_pc: int):
-    prefix = f"PC: {target_pc:08x}"
-    in_target = False
-    found = None
-    for line in log.splitlines(keepends=True):
-        if not line.endswith("\n"):
-            break
-        t = line.strip()
-        if t.startswith("PC:"):
-            in_target = t.startswith(prefix) and (
-                len(t) == len(prefix) or t[len(prefix)].isspace()
-            )
-            continue
-        if in_target and t.startswith("GPR D00:"):
-            cols = t[len("GPR D00:") :].split()
-            if len(cols) >= 4 and all(len(c) == 8 for c in cols[:4]):
-                found = int(cols[2], 16)
-    return found
+    parser = TraceStreamParser(target_pc)
+    return parser.feed(log)
 
 
 def run_qemu_tricore(elf_path: str, halt_pc: int, timeout_s: float = 10.0) -> int:
     with tempfile.NamedTemporaryFile(prefix="rustauto-cdiff-", suffix=".log", delete=False) as tf:
         log_path = tf.name
+    proc = None
     try:
         proc = subprocess.Popen(
             [
@@ -99,23 +186,29 @@ def run_qemu_tricore(elf_path: str, halt_pc: int, timeout_s: float = 10.0) -> in
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        t0 = time.monotonic()
-        val = None
-        while time.monotonic() - t0 < timeout_s:
-            if os.path.exists(log_path):
-                txt = open(log_path, errors="ignore").read()
-                val = parse_d2_at_pc(txt, halt_pc)
-                if val is not None:
+        with TraceLogTailer(log_path, halt_pc, max_bytes=MAX_TRACE_LOG_BYTES) as tailer:
+            t0 = time.monotonic()
+            val = None
+            while time.monotonic() - t0 < timeout_s:
+                val = tailer.drain()
+                if val is not None or tailer.bytes_read >= MAX_TRACE_LOG_BYTES:
                     break
-            time.sleep(0.02)
-        proc.kill()
-        proc.wait()
-        if val is None and os.path.exists(log_path):
-            val = parse_d2_at_pc(open(log_path, errors="ignore").read(), halt_pc)
+                if proc.poll() is not None:
+                    val = tailer.drain()
+                    break
+                time.sleep(0.02)
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            if val is None:
+                val = tailer.drain()
         if val is None:
             raise RuntimeError(f"QEMU timeout waiting for PC=0x{halt_pc:08x} on {elf_path}")
         return val
     finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
         if os.path.exists(log_path):
             os.unlink(log_path)
 
