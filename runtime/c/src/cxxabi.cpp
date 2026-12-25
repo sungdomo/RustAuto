@@ -261,20 +261,23 @@ int __cxa_guard_acquire(uint64_t *guard) {
       rustauto_spin_unlock(&g_guard_lock);
       return 0;
     }
-    if (flag[1] == 0u) {
-      flag[1] = 1u;
+    if (__atomic_load_n(&flag[1], __ATOMIC_RELAXED) == 0u) {
+      __atomic_store_n(&flag[1], 1u, __ATOMIC_RELEASE);
       rustauto_spin_unlock(&g_guard_lock);
       return 1;
     }
     rustauto_spin_unlock(&g_guard_lock);
-    __asm__ volatile("" ::: "memory");
+    while (__atomic_load_n(&flag[0], __ATOMIC_RELAXED) == 0u &&
+           __atomic_load_n(&flag[1], __ATOMIC_RELAXED) != 0u) {
+      rustauto_cpu_relax();
+    }
   }
 }
 
 void __cxa_guard_release(uint64_t *guard) {
   uint8_t *flag = reinterpret_cast<uint8_t *>(guard);
   rustauto_spin_lock(&g_guard_lock);
-  flag[1] = 0u;
+  __atomic_store_n(&flag[1], 0u, __ATOMIC_RELEASE);
   __atomic_store_n(&flag[0], 1u, __ATOMIC_RELEASE);
   rustauto_spin_unlock(&g_guard_lock);
 }
@@ -282,7 +285,7 @@ void __cxa_guard_release(uint64_t *guard) {
 void __cxa_guard_abort(uint64_t *guard) {
   uint8_t *flag = reinterpret_cast<uint8_t *>(guard);
   rustauto_spin_lock(&g_guard_lock);
-  flag[1] = 0u;
+  __atomic_store_n(&flag[1], 0u, __ATOMIC_RELEASE);
   rustauto_spin_unlock(&g_guard_lock);
 }
 

@@ -4,12 +4,22 @@ use core::cell::UnsafeCell;
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+#[repr(align(64))]
+struct CacheAlignedLock(AtomicU32);
+
 const LOCK_BUCKETS: usize = 16;
-static LOCKS: [AtomicU32; LOCK_BUCKETS] = [const { AtomicU32::new(0) }; LOCK_BUCKETS];
+static LOCKS: [CacheAlignedLock; LOCK_BUCKETS] =
+    [const { CacheAlignedLock(AtomicU32::new(0)) }; LOCK_BUCKETS];
+
+const _: () = {
+    assert!(core::mem::size_of::<CacheAlignedLock>() == 64);
+    assert!(core::mem::align_of::<CacheAlignedLock>() == 64);
+    assert!(core::mem::size_of::<[CacheAlignedLock; LOCK_BUCKETS]>() == 64 * LOCK_BUCKETS);
+};
 
 #[inline(always)]
 fn lock_bucket(addr: usize) -> &'static AtomicU32 {
-    &LOCKS[(addr >> 3) & (LOCK_BUCKETS - 1)]
+    &LOCKS[(addr >> 3) & (LOCK_BUCKETS - 1)].0
 }
 
 #[inline(always)]
@@ -74,7 +84,9 @@ unsafe fn with_critical_section<R>(addr: usize, f: impl FnOnce() -> R) -> R {
     let saved = unsafe { irq_save_disable() };
     let lock = lock_bucket(addr);
     while lock.swap(1, Ordering::Acquire) != 0 {
-        spin_loop();
+        while lock.load(Ordering::Relaxed) != 0 {
+            spin_loop();
+        }
     }
     let ret = f();
     lock.store(0, Ordering::Release);
