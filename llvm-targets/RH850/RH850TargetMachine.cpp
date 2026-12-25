@@ -22,7 +22,10 @@ namespace {
 class RH850PassConfig : public TargetPassConfig {
 public:
   RH850PassConfig(RH850TargetMachine &TM, PassManagerBase &PM)
-      : TargetPassConfig(TM, PM) {}
+      : TargetPassConfig(TM, PM) {
+    if (TM.getOptLevel() != CodeGenOptLevel::None)
+      substitutePass(&PostRASchedulerID, &PostMachineSchedulerID);
+  }
 
   RH850TargetMachine &getRH850TargetMachine() const {
     return getTM<RH850TargetMachine>();
@@ -50,8 +53,8 @@ RH850TargetMachine::RH850TargetMachine(
     const TargetOptions &Options, std::optional<Reloc::Model> RM,
     std::optional<CodeModel::Model> CM, CodeGenOptLevel OL, bool JIT)
     : CodeGenTargetMachineImpl(
-          T, TT.computeDataLayout(), TT, CPU, FS, Options,
-          RM.value_or(Reloc::Static),
+          T, TT.computeDataLayout(Options.MCOptions.getABIName()), TT, CPU, FS,
+          Options, RM.value_or(Reloc::Static),
           getEffectiveCodeModel(CM, CodeModel::Small), OL),
       TLOF(std::make_unique<TargetLoweringObjectFileELF>()),
       Subtarget(TT, std::string(CPU), std::string(FS), *this) {

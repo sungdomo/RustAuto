@@ -186,12 +186,12 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i8, Legal);
   setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i16, Legal);
 
-  setOperationAction(ISD::SDIV, MVT::i32, Legal);
-  setOperationAction(ISD::UDIV, MVT::i32, Legal);
-  setOperationAction(ISD::SREM, MVT::i32, Legal);
-  setOperationAction(ISD::UREM, MVT::i32, Legal);
-  setOperationAction(ISD::SDIVREM, MVT::i32, Expand);
-  setOperationAction(ISD::UDIVREM, MVT::i32, Expand);
+  setOperationAction(ISD::SDIV, MVT::i32, Expand);
+  setOperationAction(ISD::UDIV, MVT::i32, Expand);
+  setOperationAction(ISD::SREM, MVT::i32, Expand);
+  setOperationAction(ISD::UREM, MVT::i32, Expand);
+  setOperationAction(ISD::SDIVREM, MVT::i32, Legal);
+  setOperationAction(ISD::UDIVREM, MVT::i32, Legal);
   if (STI.hasTC18()) {
     setOperationAction(ISD::SDIV, MVT::i64, Custom);
     setOperationAction(ISD::UDIV, MVT::i64, Custom);
@@ -226,7 +226,7 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::PREFETCH, MVT::Other, Expand);
 
   if (STI.hasFPU()) {
-    setOperationAction(ISD::ConstantFP, MVT::f32, Legal);
+    setOperationAction(ISD::ConstantFP, MVT::f32, Expand);
     setOperationAction(ISD::FADD, MVT::f32, Legal);
     setOperationAction(ISD::FSUB, MVT::f32, Legal);
     setOperationAction(ISD::FMUL, MVT::f32, Legal);
@@ -301,7 +301,7 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
   }
 
   if (STI.hasDFPU()) {
-    setOperationAction(ISD::ConstantFP, MVT::f64, Legal);
+    setOperationAction(ISD::ConstantFP, MVT::f64, Expand);
     setOperationAction(ISD::FADD, MVT::f64, Legal);
     setOperationAction(ISD::FSUB, MVT::f64, Legal);
     setOperationAction(ISD::FMUL, MVT::f64, Legal);
@@ -366,12 +366,72 @@ TriCoreTargetLowering::getRegForInlineAsmConstraint(
     case 'a':
       return std::make_pair(0U, &TriCore::AddrRegsRegClass);
     case 'e':
-      return std::make_pair(0U, &TriCore::ExtRegsRegClass);
+      if (VT == MVT::i64 || VT == MVT::f64 || VT == MVT::Untyped ||
+          VT == MVT::Other)
+        return std::make_pair(0U, &TriCore::ExtRegsRegClass);
+      break;
     default:
       break;
     }
   }
   return TargetLowering::getRegForInlineAsmConstraint(TRI, Constraint, VT);
+}
+
+unsigned TriCoreTargetLowering::getNumRegisters(
+    LLVMContext &Context, EVT VT, std::optional<MVT> RegisterVT) const {
+  if ((VT == MVT::i64 || VT == MVT::f64) && RegisterVT &&
+      *RegisterVT == MVT::Untyped)
+    return 1;
+  return TargetLowering::getNumRegisters(Context, VT, RegisterVT);
+}
+
+bool TriCoreTargetLowering::splitValueIntoRegisterParts(
+    SelectionDAG &DAG, const SDLoc &DL, SDValue Val, SDValue *Parts,
+    unsigned NumParts, MVT PartVT, std::optional<CallingConv::ID> CC) const {
+  EVT ValueVT = Val.getValueType();
+  if (NumParts == 1 && PartVT == MVT::Untyped) {
+    if (ValueVT == MVT::i64) {
+      auto [Lo, Hi] = DAG.SplitScalar(Val, DL, MVT::i32, MVT::i32);
+      Parts[0] =
+          DAG.getNode(TriCoreISD::BUILD_PAIR64, DL, MVT::Untyped, Lo, Hi);
+      return true;
+    }
+    if (ValueVT == MVT::f64) {
+      if (Subtarget.hasDFPU()) {
+        Parts[0] = DAG.getNode(TriCoreISD::F64_TO_PAIR, DL, MVT::Untyped, Val);
+        return true;
+      }
+      Val = DAG.getBitcast(MVT::i64, Val);
+      auto [Lo, Hi] = DAG.SplitScalar(Val, DL, MVT::i32, MVT::i32);
+      Parts[0] =
+          DAG.getNode(TriCoreISD::BUILD_PAIR64, DL, MVT::Untyped, Lo, Hi);
+      return true;
+    }
+  }
+  return false;
+}
+
+SDValue TriCoreTargetLowering::joinRegisterPartsIntoValue(
+    SelectionDAG &DAG, const SDLoc &DL, const SDValue *Parts, unsigned NumParts,
+    MVT PartVT, EVT ValueVT, std::optional<CallingConv::ID> CC) const {
+  if (NumParts == 1 && PartVT == MVT::Untyped) {
+    if (ValueVT == MVT::i64) {
+      SDValue Split = DAG.getNode(TriCoreISD::SPLIT_PAIR64, DL,
+                                  DAG.getVTList(MVT::i32, MVT::i32), Parts[0]);
+      return DAG.getNode(ISD::BUILD_PAIR, DL, MVT::i64, Split.getValue(0),
+                         Split.getValue(1));
+    }
+    if (ValueVT == MVT::f64) {
+      if (Subtarget.hasDFPU())
+        return DAG.getNode(TriCoreISD::PAIR_TO_F64, DL, MVT::f64, Parts[0]);
+      SDValue Split = DAG.getNode(TriCoreISD::SPLIT_PAIR64, DL,
+                                  DAG.getVTList(MVT::i32, MVT::i32), Parts[0]);
+      SDValue Pair = DAG.getNode(ISD::BUILD_PAIR, DL, MVT::i64,
+                                 Split.getValue(0), Split.getValue(1));
+      return DAG.getBitcast(MVT::f64, Pair);
+    }
+  }
+  return SDValue();
 }
 
 TargetLowering::AtomicExpansionKind
@@ -504,6 +564,14 @@ const char *TriCoreTargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "TriCoreISD::REM64";
   case TriCoreISD::REM64U:
     return "TriCoreISD::REM64U";
+  case TriCoreISD::BUILD_PAIR64:
+    return "TriCoreISD::BUILD_PAIR64";
+  case TriCoreISD::SPLIT_PAIR64:
+    return "TriCoreISD::SPLIT_PAIR64";
+  case TriCoreISD::F64_TO_PAIR:
+    return "TriCoreISD::F64_TO_PAIR";
+  case TriCoreISD::PAIR_TO_F64:
+    return "TriCoreISD::PAIR_TO_F64";
   case TriCoreISD::HI:
     return "TriCoreISD::HI";
   case TriCoreISD::LO:
@@ -632,6 +700,25 @@ SDValue TriCoreTargetLowering::LowerConstantPool(SDValue Op,
           : DAG.getTargetConstantPool(CP->getConstVal(), MVT::i32,
                                       CP->getAlign(), CP->getOffset());
   return makeTriCoreHiLoAddress(TargetSym, dl, DAG);
+}
+
+bool TriCoreTargetLowering::isFPImmLegal(const APFloat &Imm, EVT VT,
+                                         bool ForCodeSize) const {
+  if (VT == MVT::f32) {
+    uint32_t Bits = static_cast<uint32_t>(Imm.bitcastToAPInt().getZExtValue());
+    int32_t SBits = static_cast<int32_t>(Bits);
+    if (isInt<16>(SBits) || (Bits & 0xFFFFu) == 0)
+      return true;
+    return !ForCodeSize;
+  }
+  if (VT == MVT::f64) {
+    uint64_t Bits = Imm.bitcastToAPInt().getZExtValue();
+    uint32_t Lo = static_cast<uint32_t>(Bits & 0xFFFFFFFFu);
+    uint32_t Hi = static_cast<uint32_t>(Bits >> 32);
+    int32_t SHi = static_cast<int32_t>(Hi);
+    return Lo == 0 && (isInt<16>(SHi) || (Hi & 0xFFFFu) == 0);
+  }
+  return false;
 }
 
 SDValue TriCoreTargetLowering::LowerExternalSymbol(SDValue Op,

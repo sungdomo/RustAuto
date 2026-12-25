@@ -67,44 +67,42 @@ static inline uint32_t __tricore_swap(volatile uint32_t *addr, uint32_t val) {
 
 static inline uint32_t __tricore_cmpswap(volatile uint32_t *addr, uint32_t val,
                                          uint32_t cmp) {
-  register uint32_t __lo __asm__("d4") = val;
-  register uint32_t __hi __asm__("d5") = cmp;
-  __asm__ volatile("cmpswap.w [%2]0, e4"
-                   : "+d"(__lo), "+d"(__hi)
+  uint64_t __pair = ((uint64_t)cmp << 32) | (uint64_t)val;
+  __asm__ volatile("cmpswap.w [%1]0, %0"
+                   : "+e"(__pair)
                    : "a"(addr)
                    : "memory");
-  return __lo;
+  return (uint32_t)__pair;
 }
 
 static inline uint32_t __tricore_swapmskw(volatile uint32_t *addr, uint32_t val,
                                           uint32_t mask) {
-  register uint32_t __lo __asm__("d4") = val;
-  register uint32_t __hi __asm__("d5") = mask;
-  __asm__ volatile("swapmsk.w [%2]0, e4"
-                   : "+d"(__lo), "+d"(__hi)
+  uint64_t __pair = ((uint64_t)mask << 32) | (uint64_t)val;
+  __asm__ volatile("swapmsk.w [%1]0, %0"
+                   : "+e"(__pair)
                    : "a"(addr)
                    : "memory");
-  return __lo;
+  return (uint32_t)__pair;
 }
 
 static inline void __tricore_ldmst(volatile void *addr, uint32_t mask,
                                    uint32_t val) {
-  register uint32_t __lo __asm__("d4") = val;
-  register uint32_t __hi __asm__("d5") = mask;
-  __asm__ volatile("ldmst [%0]0, e4"
+  uint64_t __pair = ((uint64_t)mask << 32) | (uint64_t)val;
+  __asm__ volatile("ldmst [%0]0, %1"
                    :
-                   : "a"(addr), "d"(__lo), "d"(__hi)
+                   : "a"(addr), "e"(__pair)
                    : "memory");
 }
 
 #define __tricore_imaskldmst(addr, val, offset, bits)                          \
   do {                                                                         \
-    register uint32_t __v __asm__("d6") = (uint32_t)(val);                     \
-    __asm__ volatile("imask e4, %0, %1, %2\n\t"                                \
-                     "ldmst [%3]0, e4"                                         \
-                     :                                                         \
-                     : "d"(__v), "i"(offset), "i"(bits), "a"(addr)             \
-                     : "d4", "d5", "memory");                                  \
+    uint64_t __tmp;                                                            \
+    __asm__ volatile("imask %0, %1, %2, %3\n\t"                                \
+                     "ldmst [%4]0, %0"                                         \
+                     : "=&e"(__tmp)                                            \
+                     : "d"((uint32_t)(val)), "i"(offset), "i"(bits),           \
+                       "a"(addr)                                               \
+                     : "memory");                                              \
   } while (0)
 
 #define __tricore_st_t(addr, bpos, bval)                                       \

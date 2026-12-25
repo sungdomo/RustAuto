@@ -49,7 +49,7 @@ static MCSubtargetInfo *createRH850MCSubtargetInfo(const Triple &TT,
 static MCAsmInfo *createRH850MCAsmInfo(const MCRegisterInfo &MRI,
                                        const Triple &TT,
                                        const MCTargetOptions &Options) {
-  MCAsmInfo *MAI = new RH850MCAsmInfo(TT);
+  MCAsmInfo *MAI = new RH850MCAsmInfo(TT, Options);
   MCCFIInstruction Inst = MCCFIInstruction::cfiDefCfa(
       nullptr, MRI.getDwarfRegNum(RH850::R3, true), 0);
   MAI->addInitialFrameState(Inst);

@@ -480,7 +480,19 @@ mod tests {
                 "+g3m,+fpu",
             ),
             (
+                "rh850-g3m-unknown-none-ccrh.json",
+                Architecture::Rh850,
+                CpuProfile::G3m,
+                "+g3m,+fpu",
+            ),
+            (
                 "rh850-g4mh-unknown-none-eabi.json",
+                Architecture::Rh850,
+                CpuProfile::G4mh,
+                "+g4mh,+fpu,+hv",
+            ),
+            (
+                "rh850-g4mh-unknown-none-ccrh.json",
                 Architecture::Rh850,
                 CpuProfile::G4mh,
                 "+g4mh,+fpu,+hv",
@@ -686,5 +698,15 @@ mod tests {
         let mut patch_errors = Vec::new();
         check_rustc_patch_str("", &mut patch_errors);
         assert_eq!(patch_errors.len(), TARGET_CATALOG.len());
+    }
+
+    #[test]
+    fn rejects_deeply_nested_spec_without_stack_overflow() {
+        let deep = format!("{}{}", "[".repeat(50_000), "]".repeat(50_000));
+        let err = validate_spec_str(&deep).unwrap_err();
+        assert!(
+            err.to_string().contains(&json::MAX_JSON_DEPTH.to_string()),
+            "unexpected error: {err}"
+        );
     }
 }

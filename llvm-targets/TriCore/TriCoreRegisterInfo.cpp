@@ -13,8 +13,10 @@
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstr.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/TargetFrameLowering.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MathExtras.h"
 #include <algorithm>
 
 using namespace llvm;
@@ -151,4 +153,174 @@ bool TriCoreRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
 
 Register TriCoreRegisterInfo::getFrameRegister(const MachineFunction &MF) const {
   return ST.getFrameLowering()->hasFP(MF) ? TriCore::A14 : TriCore::A10;
+}
+
+bool TriCoreRegisterInfo::getRegAllocationHints(
+    Register VirtReg, ArrayRef<MCPhysReg> Order,
+    SmallVectorImpl<MCPhysReg> &Hints, const MachineFunction &MF,
+    const VirtRegMap *VRM, const LiveRegMatrix *Matrix) const {
+  bool BaseHard = TargetRegisterInfo::getRegAllocationHints(
+      VirtReg, Order, Hints, MF, VRM, Matrix);
+
+  const MachineRegisterInfo &MRI = MF.getRegInfo();
+  const TargetRegisterClass *RC = MRI.getRegClass(VirtReg);
+  const bool HasFP = ST.getFrameLowering()->hasFP(MF);
+
+  auto addHint = [&](MCPhysReg Reg, unsigned Score) {
+    if (Score == 0 || !llvm::is_contained(Order, Reg) ||
+        llvm::is_contained(Hints, Reg))
+      return;
+    if (Hints.empty() || Score >= 2)
+      Hints.insert(Hints.begin(), Reg);
+    else
+      Hints.push_back(Reg);
+  };
+
+  if (RC == &TriCore::DataRegsRegClass) {
+    unsigned D15Score = 0;
+    for (const MachineInstr &MI : MRI.reg_nodbg_instructions(VirtReg)) {
+      unsigned Opc = MI.getOpcode();
+      switch (Opc) {
+      case TriCore::MOV32_ri:
+        if (MI.getOperand(0).isReg() && MI.getOperand(0).getReg() == VirtReg &&
+            MI.getOperand(1).isImm()) {
+          int64_t Imm = MI.getOperand(1).getImm();
+          if (Imm >= 0 && Imm <= 255 && !isInt<4>(Imm))
+            ++D15Score;
+        }
+        break;
+      case TriCore::JEQ32_ri:
+      case TriCore::JNE32_ri:
+        if (MI.getOperand(0).isReg() && MI.getOperand(0).getReg() == VirtReg &&
+            MI.getOperand(1).isImm() && MI.getOperand(1).getImm() == 0)
+          ++D15Score;
+        break;
+      case TriCore::SEL32_rrr:
+        if (MI.getOperand(1).isReg() && MI.getOperand(1).getReg() == VirtReg)
+          ++D15Score;
+        break;
+      case TriCore::LD32_w:
+      case TriCore::LD32_w_bol:
+        if (MI.getOperand(0).isReg() && MI.getOperand(0).getReg() == VirtReg &&
+            MI.getOperand(2).isImm()) {
+          bool IsA10 = MI.getOperand(1).isReg() &&
+                       MI.getOperand(1).getReg() == TriCore::A10;
+          bool IsFI = !HasFP && MI.getOperand(1).isFI();
+          int64_t Off = MI.getOperand(2).getImm();
+          if ((IsA10 && Off > 0 && Off <= 1020 && (Off & 3) == 0) ||
+              (IsFI && Off >= 0 && Off <= 1020 && (Off & 3) == 0 &&
+               (Off > 0 || MF.getFrameInfo().estimateStackSize(MF) > 4)))
+            ++D15Score;
+        }
+        break;
+      case TriCore::ST32_w:
+      case TriCore::ST32_w_bol:
+        if (MI.getOperand(2).isReg() && MI.getOperand(2).getReg() == VirtReg &&
+            MI.getOperand(1).isImm()) {
+          bool IsA10 = MI.getOperand(0).isReg() &&
+                       MI.getOperand(0).getReg() == TriCore::A10;
+          bool IsFI = !HasFP && MI.getOperand(0).isFI();
+          int64_t Off = MI.getOperand(1).getImm();
+          if ((IsA10 && Off > 0 && Off <= 1020 && (Off & 3) == 0) ||
+              (IsFI && Off >= 0 && Off <= 1020 && (Off & 3) == 0 &&
+               (Off > 0 || MF.getFrameInfo().estimateStackSize(MF) > 4)))
+            ++D15Score;
+        }
+        break;
+      default:
+        break;
+      }
+    }
+    addHint(TriCore::D15, D15Score);
+  } else if (RC == &TriCore::AddrRegsRegClass) {
+    unsigned A15Score = 0;
+    for (const MachineInstr &MI : MRI.reg_nodbg_instructions(VirtReg)) {
+      unsigned Opc = MI.getOpcode();
+      switch (Opc) {
+      case TriCore::LD32_w:
+      case TriCore::LD32_w_bol:
+      case TriCore::LD32_a:
+      case TriCore::LD32_a_bol:
+        if (MI.getOperand(1).isReg() && MI.getOperand(1).getReg() == VirtReg &&
+            MI.getOperand(2).isImm()) {
+          int64_t Off = MI.getOperand(2).getImm();
+          if (Off > 0 && Off <= 60 && (Off & 3) == 0)
+            ++A15Score;
+        }
+        if ((Opc == TriCore::LD32_a || Opc == TriCore::LD32_a_bol) &&
+            MI.getOperand(0).isReg() && MI.getOperand(0).getReg() == VirtReg &&
+            MI.getOperand(2).isImm()) {
+          bool IsSP = (MI.getOperand(1).isReg() &&
+                       MI.getOperand(1).getReg() == TriCore::A10) ||
+                      (!HasFP && MI.getOperand(1).isFI());
+          int64_t Off = MI.getOperand(2).getImm();
+          if (IsSP && Off >= 0 && Off <= 1020 && (Off & 3) == 0)
+            ++A15Score;
+        }
+        break;
+      case TriCore::LD32_bu:
+      case TriCore::LD32_bu_bol:
+        if (MI.getOperand(1).isReg() && MI.getOperand(1).getReg() == VirtReg &&
+            MI.getOperand(2).isImm()) {
+          int64_t Off = MI.getOperand(2).getImm();
+          if (Off > 0 && Off <= 15)
+            ++A15Score;
+        }
+        break;
+      case TriCore::LD32_h:
+      case TriCore::LD32_h_bol:
+        if (MI.getOperand(1).isReg() && MI.getOperand(1).getReg() == VirtReg &&
+            MI.getOperand(2).isImm()) {
+          int64_t Off = MI.getOperand(2).getImm();
+          if (Off > 0 && Off <= 30 && (Off & 1) == 0)
+            ++A15Score;
+        }
+        break;
+      case TriCore::ST32_w:
+      case TriCore::ST32_w_bol:
+      case TriCore::ST32_a:
+      case TriCore::ST32_a_bol:
+        if (MI.getOperand(0).isReg() && MI.getOperand(0).getReg() == VirtReg &&
+            MI.getOperand(1).isImm()) {
+          int64_t Off = MI.getOperand(1).getImm();
+          if (Off > 0 && Off <= 60 && (Off & 3) == 0)
+            ++A15Score;
+        }
+        if ((Opc == TriCore::ST32_a || Opc == TriCore::ST32_a_bol) &&
+            MI.getOperand(2).isReg() && MI.getOperand(2).getReg() == VirtReg &&
+            MI.getOperand(1).isImm()) {
+          bool IsSP = (MI.getOperand(0).isReg() &&
+                       MI.getOperand(0).getReg() == TriCore::A10) ||
+                      (!HasFP && MI.getOperand(0).isFI());
+          int64_t Off = MI.getOperand(1).getImm();
+          if (IsSP && Off >= 0 && Off <= 1020 && (Off & 3) == 0)
+            ++A15Score;
+        }
+        break;
+      case TriCore::ST32_b:
+      case TriCore::ST32_b_bol:
+        if (MI.getOperand(0).isReg() && MI.getOperand(0).getReg() == VirtReg &&
+            MI.getOperand(1).isImm()) {
+          int64_t Off = MI.getOperand(1).getImm();
+          if (Off > 0 && Off <= 15)
+            ++A15Score;
+        }
+        break;
+      case TriCore::ST32_h:
+      case TriCore::ST32_h_bol:
+        if (MI.getOperand(0).isReg() && MI.getOperand(0).getReg() == VirtReg &&
+            MI.getOperand(1).isImm()) {
+          int64_t Off = MI.getOperand(1).getImm();
+          if (Off > 0 && Off <= 30 && (Off & 1) == 0)
+            ++A15Score;
+        }
+        break;
+      default:
+        break;
+      }
+    }
+    addHint(TriCore::A15, A15Score);
+  }
+
+  return BaseHard;
 }

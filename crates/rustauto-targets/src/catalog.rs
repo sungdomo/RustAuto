@@ -19,6 +19,7 @@ pub struct CatalogTarget {
     pub cpu_profile: CpuProfile,
     pub vendor_toolchain: VendorToolchain,
     pub features: &'static str,
+    pub llvm_abiname: Option<&'static str>,
     pub target_endian: &'static str,
     pub pointer_width: u32,
     pub c_int_width: u32,
@@ -54,6 +55,7 @@ pub const TARGET_CATALOG: &[CatalogTarget] = &[
         cpu_profile: CpuProfile::Tc162,
         vendor_toolchain: VendorToolchain::InfineonTaskingAds,
         features: "+tc162,+fpu",
+        llvm_abiname: None,
         target_endian: "little",
         pointer_width: 32,
         c_int_width: 32,
@@ -82,6 +84,7 @@ pub const TARGET_CATALOG: &[CatalogTarget] = &[
         cpu_profile: CpuProfile::Tc18,
         vendor_toolchain: VendorToolchain::InfineonTaskingAds,
         features: "+tc18,+fpu,+dfpu,+hv",
+        llvm_abiname: None,
         target_endian: "little",
         pointer_width: 32,
         c_int_width: 32,
@@ -110,12 +113,42 @@ pub const TARGET_CATALOG: &[CatalogTarget] = &[
         cpu_profile: CpuProfile::G3m,
         vendor_toolchain: VendorToolchain::RenesasCcRh,
         features: "+g3m,+fpu",
+        llvm_abiname: None,
         target_endian: "little",
         pointer_width: 32,
         c_int_width: 32,
         os: "none",
         env: "",
         abi: "eabi",
+        executables: true,
+        linker: "rust-lld",
+        linker_flavor: "gnu-lld",
+        panic_strategy: "abort",
+        relocation_model: "static",
+        max_atomic_width: 32,
+        emit_debug_gdb_scripts: false,
+        eh_frame_header: false,
+        validation_profile: ValidationProfile::SafetyNoStd,
+        shipped_json: true,
+    },
+    CatalogTarget {
+        triple: "rh850-g3m-unknown-none-ccrh",
+        llvm_target: "rh850-unknown-none-ccrh",
+        data_layout: "e-m:o-p:32:32-i64:32-n32-S32",
+        arch_str: "rh850",
+        arch: Architecture::Rh850,
+        default_cpu: "rh850g3m",
+        allowed_cpus: G3M_CPUS,
+        cpu_profile: CpuProfile::G3m,
+        vendor_toolchain: VendorToolchain::RenesasCcRh,
+        features: "+g3m,+fpu",
+        llvm_abiname: Some("ccrh"),
+        target_endian: "little",
+        pointer_width: 32,
+        c_int_width: 32,
+        os: "none",
+        env: "",
+        abi: "ccrh",
         executables: true,
         linker: "rust-lld",
         linker_flavor: "gnu-lld",
@@ -138,12 +171,42 @@ pub const TARGET_CATALOG: &[CatalogTarget] = &[
         cpu_profile: CpuProfile::G4mh,
         vendor_toolchain: VendorToolchain::RenesasCcRh,
         features: "+g4mh,+fpu,+hv",
+        llvm_abiname: None,
         target_endian: "little",
         pointer_width: 32,
         c_int_width: 32,
         os: "none",
         env: "",
         abi: "eabi",
+        executables: true,
+        linker: "rust-lld",
+        linker_flavor: "gnu-lld",
+        panic_strategy: "abort",
+        relocation_model: "static",
+        max_atomic_width: 32,
+        emit_debug_gdb_scripts: false,
+        eh_frame_header: false,
+        validation_profile: ValidationProfile::SafetyNoStd,
+        shipped_json: true,
+    },
+    CatalogTarget {
+        triple: "rh850-g4mh-unknown-none-ccrh",
+        llvm_target: "rh850-unknown-none-ccrh",
+        data_layout: "e-m:o-p:32:32-i64:32-n32-S32",
+        arch_str: "rh850",
+        arch: Architecture::Rh850,
+        default_cpu: "rh850g4mh",
+        allowed_cpus: G4MH_CPUS,
+        cpu_profile: CpuProfile::G4mh,
+        vendor_toolchain: VendorToolchain::RenesasCcRh,
+        features: "+g4mh,+fpu,+hv",
+        llvm_abiname: Some("ccrh"),
+        target_endian: "little",
+        pointer_width: 32,
+        c_int_width: 32,
+        os: "none",
+        env: "",
+        abi: "ccrh",
         executables: true,
         linker: "rust-lld",
         linker_flavor: "gnu-lld",
@@ -166,6 +229,7 @@ pub const TARGET_CATALOG: &[CatalogTarget] = &[
         cpu_profile: CpuProfile::Tc162,
         vendor_toolchain: VendorToolchain::InfineonTaskingAds,
         features: "+tc162,+fpu",
+        llvm_abiname: None,
         target_endian: "little",
         pointer_width: 32,
         c_int_width: 32,
@@ -179,7 +243,7 @@ pub const TARGET_CATALOG: &[CatalogTarget] = &[
         relocation_model: "static",
         max_atomic_width: 32,
         emit_debug_gdb_scripts: false,
-        eh_frame_header: false,
+        eh_frame_header: true,
         validation_profile: ValidationProfile::StdUnwind,
         shipped_json: false,
     },
@@ -194,6 +258,7 @@ pub const TARGET_CATALOG: &[CatalogTarget] = &[
         cpu_profile: CpuProfile::Tc18,
         vendor_toolchain: VendorToolchain::InfineonTaskingAds,
         features: "+tc18,+fpu,+dfpu,+hv",
+        llvm_abiname: None,
         target_endian: "little",
         pointer_width: 32,
         c_int_width: 32,
@@ -207,7 +272,7 @@ pub const TARGET_CATALOG: &[CatalogTarget] = &[
         relocation_model: "static",
         max_atomic_width: 32,
         emit_debug_gdb_scripts: false,
-        eh_frame_header: false,
+        eh_frame_header: true,
         validation_profile: ValidationProfile::StdUnwind,
         shipped_json: false,
     },
@@ -222,6 +287,7 @@ pub const TARGET_CATALOG: &[CatalogTarget] = &[
         cpu_profile: CpuProfile::G3m,
         vendor_toolchain: VendorToolchain::RenesasCcRh,
         features: "+g3m,+fpu",
+        llvm_abiname: None,
         target_endian: "little",
         pointer_width: 32,
         c_int_width: 32,
@@ -235,7 +301,7 @@ pub const TARGET_CATALOG: &[CatalogTarget] = &[
         relocation_model: "static",
         max_atomic_width: 32,
         emit_debug_gdb_scripts: false,
-        eh_frame_header: false,
+        eh_frame_header: true,
         validation_profile: ValidationProfile::StdUnwind,
         shipped_json: false,
     },
@@ -250,6 +316,7 @@ pub const TARGET_CATALOG: &[CatalogTarget] = &[
         cpu_profile: CpuProfile::G4mh,
         vendor_toolchain: VendorToolchain::RenesasCcRh,
         features: "+g4mh,+fpu,+hv",
+        llvm_abiname: None,
         target_endian: "little",
         pointer_width: 32,
         c_int_width: 32,
@@ -263,7 +330,7 @@ pub const TARGET_CATALOG: &[CatalogTarget] = &[
         relocation_model: "static",
         max_atomic_width: 32,
         emit_debug_gdb_scripts: false,
-        eh_frame_header: false,
+        eh_frame_header: true,
         validation_profile: ValidationProfile::StdUnwind,
         shipped_json: false,
     },
@@ -279,6 +346,10 @@ impl CatalogTarget {
     }
 
     pub fn render_json(&self) -> String {
+        let abiname_line = match self.llvm_abiname {
+            Some(abi) => format!("  \"llvm-abiname\": \"{abi}\",\n"),
+            None => String::new(),
+        };
         format!(
             concat!(
                 "{{\n",
@@ -287,6 +358,7 @@ impl CatalogTarget {
                 "  \"arch\": \"{}\",\n",
                 "  \"cpu\": \"{}\",\n",
                 "  \"features\": \"{}\",\n",
+                "{}",
                 "  \"target-endian\": \"{}\",\n",
                 "  \"target-pointer-width\": \"{}\",\n",
                 "  \"target-c-int-width\": \"{}\",\n",
@@ -308,6 +380,7 @@ impl CatalogTarget {
             self.arch_str,
             self.default_cpu,
             self.features,
+            abiname_line,
             self.target_endian,
             self.pointer_width,
             self.c_int_width,
@@ -547,6 +620,17 @@ pub fn check_rustc_patch_str(raw: &str, errors: &mut Vec<ParityError>) {
             }
         }
 
+        if let Some("ccrh") = target.llvm_abiname {
+            let expected_abi = "llvm_abiname: LlvmAbi::Ccrh";
+            if !body.contains(expected_abi) {
+                errors.push(ParityError {
+                    source: format!("patches/rust-1.100-rustauto.patch ({spec_file})"),
+                    target: target.triple.to_string(),
+                    message: format!("field 'llvm_abiname' does not match expected '{expected_abi}'"),
+                });
+            }
+        }
+
         match target.os {
             "rustauto" => {
                 if !body.contains("os: Os::RustAuto") {
@@ -624,6 +708,17 @@ fn check_safety_manual(repo_root: &Path, errors: &mut Vec<ParityError>) {
 
 pub fn check_safety_manual_str(raw: &str, errors: &mut Vec<ParityError>) {
     for target in TARGET_CATALOG {
+        if target.abi == "ccrh" {
+            let token = format!("`{}`", target.triple);
+            if !raw.contains(&token) {
+                errors.push(ParityError {
+                    source: "qualification/SAFETY_MANUAL.md".to_string(),
+                    target: target.triple.to_string(),
+                    message: format!("missing CC-RH target reference '{token}'"),
+                });
+            }
+            continue;
+        }
         let prefix = format!("- `{}`", target.triple);
         let Some(line) = raw.lines().find(|l| l.trim_start().starts_with(&prefix)) else {
             errors.push(ParityError {

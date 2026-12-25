@@ -40,8 +40,8 @@ def TriCoreAsmWriter : AsmWriter {
 // Supported TriCore Processors
 //===----------------------------------------------------------------------===//
 
-def : ProcessorModel<"tc27x", NoSchedModel, [FeatureTC162, FeatureFPU]>;
-def : ProcessorModel<"tc37x", NoSchedModel, [FeatureTC162, FeatureFPU]>;
+def : ProcessorModel<"tc27x", TC162Model, [FeatureTC162, FeatureFPU]>;
+def : ProcessorModel<"tc37x", TC162Model, [FeatureTC162, FeatureFPU]>;
 def : ProcessorModel<"tc49x", TC18Model,    [FeatureTC18,  FeatureFPU, FeatureDFPU, FeatureHV]>;
 def : ProcessorModel<"tc4dx", TC18Model,    [FeatureTC18,  FeatureFPU, FeatureDFPU, FeatureHV]>;
 

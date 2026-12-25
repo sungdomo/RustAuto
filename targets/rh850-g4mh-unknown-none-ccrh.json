@@ -1,0 +1,22 @@
+{
+  "llvm-target": "rh850-unknown-none-ccrh",
+  "data-layout": "e-m:o-p:32:32-i64:32-n32-S32",
+  "arch": "rh850",
+  "cpu": "rh850g4mh",
+  "features": "+g4mh,+fpu,+hv",
+  "llvm-abiname": "ccrh",
+  "target-endian": "little",
+  "target-pointer-width": "32",
+  "target-c-int-width": "32",
+  "os": "none",
+  "env": "",
+  "abi": "ccrh",
+  "executables": true,
+  "linker": "rust-lld",
+  "linker-flavor": "gnu-lld",
+  "panic-strategy": "abort",
+  "relocation-model": "static",
+  "max-atomic-width": 32,
+  "emit-debug-gdb-scripts": false,
+  "eh-frame-header": false
+}

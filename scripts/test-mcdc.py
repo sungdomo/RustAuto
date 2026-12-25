@@ -20,7 +20,6 @@ import os
 import re
 import struct
 import subprocess
-import sys
 import tempfile
 import time
 import socket
@@ -271,7 +270,6 @@ def run_hil_mcdc(elf: Path, profraw: Path, workspace: str, winidea: str, host: s
                  launch: bool, reboot_flash: bool, timeout_ms: int) -> None:
     import isystem.connect as ic
 
-    sys.path.insert(0, str(ROOT / "scripts"))
     import importlib.util
     spec = importlib.util.spec_from_file_location("illd", ROOT / "scripts" / "test-illd-interop.py")
     illd = importlib.util.module_from_spec(spec)
