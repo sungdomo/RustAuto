@@ -109,16 +109,42 @@ def _extract_attr(attrs: str, key: str) -> str | None:
     return m.group(1).strip() if m else None
 
 
+_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+_SECTION_NAME_RE = re.compile(r"\A[A-Za-z_.][A-Za-z0-9_.]*\Z")
+_SELECT_PATTERN_RE = re.compile(r"\A[A-Za-z0-9_.*?-]+\Z")
+
+
+def _validate_ident(name: str, kind: str) -> str:
+    if not _IDENT_RE.fullmatch(name):
+        raise ValueError(f"Invalid LSL {kind} identifier: {name!r}")
+    return name
+
+
+def _validate_select_pattern(pat: str) -> str:
+    if not _SELECT_PATTERN_RE.fullmatch(pat):
+        raise ValueError(f"Invalid LSL select pattern: {pat!r}")
+    return pat
+
+
+def _sanitize_source_name(source_name: str) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", source_name)
+    while "*/" in cleaned or "/*" in cleaned:
+        cleaned = cleaned.replace("*/", "").replace("/*", "")
+    return cleaned.strip() or "input.lsl"
+
+
 def _parse_mem_ref(raw: str | None) -> tuple[str | None, int | None]:
     if not raw:
         return None, None
     s = raw.strip().strip('"')
-    m = re.match(r"mem:([A-Za-z_][A-Za-z0-9_]*)", s)
+    m = re.fullmatch(r"mem:([A-Za-z_][A-Za-z0-9_]*)", s)
     if m:
         return m.group(1), None
     if re.fullmatch(r"0x[0-9a-fA-F]+|\d+", s):
         return None, int(s, 0)
-    return s, None
+    if _IDENT_RE.fullmatch(s):
+        return s, None
+    raise ValueError(f"Invalid LSL memory reference: {raw!r}")
 
 
 def expand_includes(
@@ -252,7 +278,7 @@ def parse_lsl(
                 size=parse_size(size_s) if size_s else None,
             )
             for sm in re.finditer(r'\bselect\s+"([^"]+)"\s*;', body):
-                grp.selects.append(sm.group(1))
+                grp.selects.append(_validate_select_pattern(sm.group(1)))
             if grp.selects or grp.reserved:
                 model.groups.append(grp)
             pos = brace_end + 1
@@ -287,11 +313,7 @@ def parse_lsl(
 
 
 def _select_to_input_spec(pat: str) -> str:
-    p = pat.strip()
-    if p.startswith(".text") or p.startswith(".rodata") or p.startswith("."):
-        return f"*({p})"
-    if p.startswith("*"):
-        return f"*({p})"
+    p = _validate_select_pattern(pat)
     return f"*({p})"
 
 
@@ -303,16 +325,19 @@ def _find_default_mem(model: LslModel, kind: str) -> str:
 
 
 def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
+    safe_source_name = _sanitize_source_name(source_name)
+    entry_sym = _validate_ident(model.entry, "entry")
     lines: list[str] = [
-        f"/* Auto-generated from TASKING LSL '{source_name}' by scripts/lsl-to-ld.py */",
+        f"/* Auto-generated from TASKING LSL '{safe_source_name}' by scripts/lsl-to-ld.py */",
         'OUTPUT_FORMAT("elf32-tricore")',
         "OUTPUT_ARCH(tricore)",
-        f"ENTRY({model.entry})",
+        f"ENTRY({entry_sym})",
         "",
         "MEMORY",
         "{",
     ]
     for m in model.memories:
+        _validate_ident(m.name, "memory")
         lines.append(f"  {m.name} ({m.flags}) : ORIGIN = 0x{m.origin:08X}, LENGTH = 0x{m.size:X}")
     lines.extend(["}", "", "SECTIONS", "{"])
 
@@ -321,6 +346,8 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
     mem_by_name = {m.name: m for m in model.memories}
 
     def _emit_group(grp: SectionGroup) -> None:
+        if not _SECTION_NAME_RE.fullmatch(grp.name):
+            raise ValueError(f"Invalid LSL group name: {grp.name!r}")
         sec_name = grp.name if grp.name.startswith(".") else f".{grp.name}"
         addr_part = f" 0x{grp.run_addr:08X}" if grp.run_addr is not None else ""
         noload = " (NOLOAD)" if grp.reserved or "bss" in sec_name else ""
@@ -345,6 +372,10 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
         lines.append(f"    . = ALIGN({grp.align});")
         lines.append("  }")
         run_mem = grp.run_mem
+        if run_mem is not None and run_mem not in mem_by_name:
+            raise ValueError(f"Unknown memory region in run_addr for group {grp.name!r}: {run_mem!r}")
+        if grp.load_mem is not None and grp.load_mem not in mem_by_name:
+            raise ValueError(f"Unknown memory region in load_addr for group {grp.name!r}: {grp.load_mem!r}")
         if not run_mem and grp.run_addr is not None:
             for m in model.memories:
                 if m.origin <= grp.run_addr < m.origin + m.size:
@@ -366,6 +397,7 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
 
     for sp in model.specials:
         emitted_specials = True
+        _validate_ident(sp.name, sp.kind)
         mem = sp.mem or default_ram
         if mem not in mem_by_name:
             mem = default_ram
@@ -663,6 +695,80 @@ def run_self_test() -> int:
     assert "__clear_table = .;" in ld_text
     assert "__copy_table = .;" in ld_text
     assert "__PFLASH0_UNCACHED = ORIGIN(PFLASH0) + 0x20000000" in ld_text
+
+    # Security regression checks: reject crafted select, run_addr, load_addr, and neutralize source_name.
+    def _expect_value_error(label: str, fn) -> None:
+        try:
+            fn()
+        except ValueError:
+            return
+        raise AssertionError(f"Expected ValueError for {label}")
+
+    base_mem = (
+        "memory RAM { mau = 8; size = 64K; type = ram; "
+        "map ( dest=bus:tc0:fpi_bus, dest_offset=0x70000000, size=64K ); }\n"
+    )
+    _expect_value_error(
+        "select breakout",
+        lambda: parse_lsl(
+            base_mem
+            + 'section_layout :vtc:linear { group .text (run_addr=mem:RAM) '
+            '{ select ".text) INCLUDE INJECTED_SELECT_MARKER.ld *(.x"; } }\n'
+        ),
+    )
+    _expect_value_error(
+        "select whitespace/newline",
+        lambda: _select_to_input_spec(".text*\n"),
+    )
+    _expect_value_error(
+        "run_addr fallback injection",
+        lambda: parse_lsl(
+            base_mem
+            + "section_layout :vtc:linear { group .text (run_addr=RAM\n"
+            'INCLUDE INJECTED_MEMREF_MARKER.ld) { select ".text*"; } }\n'
+        ),
+    )
+    _expect_value_error(
+        "run_addr trailing payload after mem:",
+        lambda: parse_lsl(
+            base_mem
+            + "section_layout :vtc:linear { group .text (run_addr=mem:RAM INCLUDE evil.ld) "
+            '{ select ".text*"; } }\n'
+        ),
+    )
+    _expect_value_error(
+        "load_addr injection",
+        lambda: parse_lsl(
+            base_mem
+            + "section_layout :vtc:linear { group .data (run_addr=mem:RAM, "
+            'load_addr=RAM\nINCLUDE evil.ld) { select ".data*"; } }\n'
+        ),
+    )
+    _expect_value_error(
+        "undeclared run_addr memory region",
+        lambda: emit_gnu_ld(
+            parse_lsl(
+                base_mem
+                + 'section_layout :vtc:linear { group .text (run_addr=mem:UNKNOWN_MEM) { select ".text*"; } }\n'
+            )
+        ),
+    )
+    _expect_value_error(
+        "undeclared load_addr memory region",
+        lambda: emit_gnu_ld(
+            parse_lsl(
+                base_mem
+                + "section_layout :vtc:linear { group .data (run_addr=mem:RAM, load_addr=mem:UNKNOWN_ROM) "
+                '{ select ".data*"; } }\n'
+            )
+        ),
+    )
+    sanitized_ld = emit_gnu_ld(model, "evil**// */ INCLUDE evil.ld /*\nINCLUDE evil2.ld")
+    header_line = sanitized_ld.splitlines()[0]
+    assert header_line.startswith("/* ") and header_line.endswith(" */"), header_line
+    assert "*/" not in header_line[2:-2], header_line
+    assert "/*" not in header_line[2:-2], header_line
+    assert "\nINCLUDE evil2.ld" not in sanitized_ld, sanitized_ld
 
     if llvm_mc.is_file() and lld.is_file():
         with tempfile.TemporaryDirectory() as td:
