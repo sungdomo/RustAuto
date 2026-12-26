@@ -27,6 +27,7 @@ TOOLCHAIN_BINARIES=(
   lld
   llvm-profdata
   llvm-cov
+  rustauto-self-test
   rustauto-stack-analyzer
   rustauto-safety-check
   cargo-rustauto-cov

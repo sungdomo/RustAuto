@@ -345,6 +345,31 @@ class TestCliContracts(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             self.assertIn("STUB_ANALYZER:fw.elf --strict", proc.stdout)
 
+    def test_cargo_stack_check_outside_source_tree_prints_recovery_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            isolated = Path(td)
+            scripts_dir = isolated / "scripts"
+            scripts_dir.mkdir()
+            copied = scripts_dir / "cargo-stack-check.sh"
+            copied.write_text(
+                (SCRIPTS_DIR / "cargo-stack-check.sh").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            copied.chmod(0o755)
+
+            proc = subprocess.run(
+                ["bash", str(copied), "dummy.elf"],
+                cwd=isolated,
+                env={"PATH": "/usr/bin:/bin"},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("rustauto-self-test", proc.stderr)
+            self.assertIn("RUSTAUTO_STACK_ANALYZER", proc.stderr)
+            self.assertNotIn("manifest-path", proc.stderr)
+
     def test_sync_upstream_dry_run_and_unexpected_arg(self) -> None:
         dry_run = _run(["bash", str(SCRIPTS_DIR / "sync-upstream.sh")])
         self.assertEqual(dry_run.returncode, 0, msg=dry_run.stderr)

@@ -100,11 +100,9 @@ $(STAMP_DIR)/c-runtime.stamp: scripts/build-c-runtime.py $(C_RUNTIME_SRCS) $(COM
 
 build-c-runtime: $(STAMP_DIR)/c-runtime.stamp ## Build freestanding C/C++ runtimes
 
-build-safety-tools: ## Build release host safety, stack-analysis, and MC/DC coverage CLIs
+build-safety-tools: ## Build release host safety, self-test, stack-analysis, and MC/DC coverage CLIs
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release \
-		-p rustauto-targets --bin rustauto-safety-check \
-		-p rustauto-stack-analyzer --bin rustauto-stack-analyzer \
-		-p cargo-rustauto-cov --bin cargo-rustauto-cov
+		-p rustauto-targets -p rustauto-stack-analyzer -p cargo-rustauto-cov
 
 $(STAMP_DIR)/install-toolchain.stamp: build-safety-tools $(ALL_SYSROOT_RLIBS) $(STAMP_DIR)/c-runtime.stamp $(RUSTC_STAGE1) $(STD_SYSROOT_RLIBS) scripts/install-toolchain.sh $(FORCE_PREREQ)
 	@mkdir -p $(@D)

@@ -279,6 +279,13 @@ install_from_archive() {
     echo "Target prefix '${PREFIX}' was not modified." >&2
     exit 1
   fi
+  for tool in rustauto-self-test rustauto-safety-check rustauto-stack-analyzer cargo-rustauto-cov; do
+    if [[ ! -x "${PREBUILT_DIR}/bin/${tool}" ]]; then
+      echo "ERROR: prebuilt ${tool} not found at ${PREBUILT_DIR}/bin/${tool}." >&2
+      echo "This archive appears incomplete; re-download the full *-full.tar.gz release archive." >&2
+      exit 1
+    fi
+  done
 
   local resolved_src="${PREBUILT_DIR}"
   if command -v realpath >/dev/null 2>&1; then
@@ -301,6 +308,20 @@ install_from_archive() {
   done
   if [[ ! -f "${PREFIX}/scripts/elf32_util.py" ]]; then
     cp -pf "${ROOT_DIR}/scripts/elf32_util.py" "${PREFIX}/scripts/elf32_util.py"
+  fi
+
+  local prefix_manifest="${PREFIX}/MANIFEST.sha256"
+  sed -n 's|^\([0-9a-fA-F]\{64\}[[:space:]][[:space:]*]\)\./toolchain/|\1./|p' "${MANIFEST_FILE}" > "${prefix_manifest}.tmp.$$"
+  if [[ -s "${prefix_manifest}.tmp.$$" ]]; then
+    mv -f "${prefix_manifest}.tmp.$$" "${prefix_manifest}"
+  else
+    rm -f "${prefix_manifest}.tmp.$$"
+    cp -pf "${MANIFEST_FILE}" "${prefix_manifest}"
+  fi
+
+  local tc162_ld="${PREFIX}/lib/rustlib/tricore-tc162-unknown-none-eabi/lib/default.ld"
+  if [[ -f "${tc162_ld}" ]] && grep -qiE 'tricore_testboard|0xd0000000' "${tc162_ld}"; then
+    echo "[install-toolchain] WARNING: tricore-tc162-unknown-none-eabi stages QEMU-only defaults (start_qemu.s / qemu-testboard.x, DSPR0=0xD0000000); for physical AURIX TC3xx silicon link with bsp/tricore-tc3xx/start.s and memory.x (see bsp/tricore-tc3xx/README.md)." >&2
   fi
 }
 
@@ -380,13 +401,13 @@ install_from_source_tree() {
     fi
     copy_deref_if_newer "${ROOT_DIR}/build/llvm-rustc/bin/${tool}" "${PREFIX}/bin/${tool}"
   done
-  for tool in rustauto-stack-analyzer rustauto-safety-check cargo-rustauto-cov; do
+  for tool in rustauto-self-test rustauto-safety-check rustauto-stack-analyzer cargo-rustauto-cov; do
     if [[ -x "${ROOT_DIR}/target/release/${tool}" ]]; then
       copy_if_newer "${ROOT_DIR}/target/release/${tool}" "${PREFIX}/bin/${tool}"
     elif [[ -x "${ROOT_DIR}/target/debug/${tool}" ]]; then
       copy_if_newer "${ROOT_DIR}/target/debug/${tool}" "${PREFIX}/bin/${tool}"
     else
-      echo "ERROR: ${tool} not found in ${ROOT_DIR}/target/release or ${ROOT_DIR}/target/debug; run 'make build-safety-tools' first." >&2
+      echo "ERROR: required RustAuto binary '${tool}' not found in ${ROOT_DIR}/target/release or ${ROOT_DIR}/target/debug; run 'make build-safety-tools' first." >&2
       exit 1
     fi
   done
@@ -457,6 +478,7 @@ install_from_source_tree() {
         mc_cpu="tc37x"
         start_src="${ROOT_DIR}/bsp/tricore-tc3xx/start_qemu.s"
         ld_src="${ROOT_DIR}/bsp/tricore-tc3xx/qemu-testboard.x"
+        echo "[install-toolchain] WARNING: staging QEMU-only defaults (start_qemu.s / qemu-testboard.x, DSPR0=0xD0000000) for tricore-tc162-unknown-none-eabi; for physical AURIX TC3xx silicon use bsp/tricore-tc3xx/start.s and memory.x (see bsp/tricore-tc3xx/README.md)." >&2
         ;;
       tricore-tc18-unknown-none-eabi)
         mc_triple="tricore-unknown-none-eabi"
@@ -569,6 +591,8 @@ if (( ARCHIVE_MODE == 1 )); then
 [install-toolchain] Setup instructions:
   Add binaries to PATH:
     export PATH="${PREFIX}/bin:\$PATH"
+  Verify installation health:
+    "${PREFIX}/bin/rustauto-self-test"
 EOF
   if [[ -n "${LINK_NAME}" ]]; then
     cat <<EOF

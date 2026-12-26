@@ -166,6 +166,9 @@ echo "[test-release-tarball] Running clean-room CLI and helper script smoke chec
   "${INSTALL_PREFIX}/scripts/cargo-stack-check.sh" --help >/dev/null
 )
 
+echo "[test-release-tarball] Running rustauto-self-test against ${INSTALL_PREFIX}..."
+"${INSTALL_PREFIX}/bin/rustauto-self-test" --prefix "${INSTALL_PREFIX}" --rustup-toolchain "${LINK_NAME}"
+
 build_cargo_example() {
   local example_name="$1"
   local target_subdir="$2"

@@ -78,8 +78,8 @@ if [[ -z "${ANALYZER}" ]]; then
     cargo build --release --manifest-path "${REPO_ROOT}/Cargo.toml" -p rustauto-stack-analyzer >&2
     ANALYZER="${REPO_ROOT}/target/release/rustauto-stack-analyzer"
   else
-    echo "ERROR: rustauto-stack-analyzer not found in installed prefix or PATH." >&2
-    echo "  Add <rustauto-prefix>/bin to PATH or set RUSTAUTO_STACK_ANALYZER=/path/to/rustauto-stack-analyzer." >&2
+    echo "ERROR: rustauto-stack-analyzer was not found in installed prefix or PATH and no RustAuto source checkout exists at ${REPO_ROOT}." >&2
+    echo "  Verify your installed toolchain with 'rustauto-self-test', add '<prefix>/bin' to PATH, or set RUSTAUTO_STACK_ANALYZER=/path/to/rustauto-stack-analyzer." >&2
     exit 1
   fi
 fi

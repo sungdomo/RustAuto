@@ -16,6 +16,10 @@ fn safety_check_bin() -> &'static str {
     env!("CARGO_BIN_EXE_rustauto-safety-check")
 }
 
+fn self_test_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_rustauto-self-test")
+}
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -297,4 +301,288 @@ fn rustauto_safety_check_wrapper_forwards_rustc_flags_untouched() {
         stdout.starts_with("rustc "),
         "expected rustc version output, got: {stdout}"
     );
+}
+
+#[cfg(unix)]
+fn write_executable(path: &Path, content: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, content).unwrap();
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).unwrap();
+}
+
+#[cfg(unix)]
+fn create_mock_toolchain_prefix(root: &Path) {
+    use rustauto_targets::ValidationProfile;
+    use rustauto_targets::catalog::TARGET_CATALOG;
+    use rustauto_targets::self_test::{
+        REQUIRED_BINARIES, REQUIRED_CLANG_MULTILIB_FILES, REQUIRED_CLANG_MULTILIBS,
+        REQUIRED_NOSTD_RLIBS,
+    };
+    use rustauto_targets::sha256::sha256_file;
+
+    let mut manifest_files: Vec<String> = Vec::new();
+
+    for bin in REQUIRED_BINARIES {
+        let rel = format!("bin/{bin}");
+        let p = root.join(&rel);
+        write_executable(&p, "#!/bin/sh\nexit 0\n");
+        manifest_files.push(rel);
+    }
+
+    for entry in TARGET_CATALOG {
+        let lib_rel_dir = format!("lib/rustlib/{}/lib", entry.triple);
+        let lib_dir = root.join(&lib_rel_dir);
+        fs::create_dir_all(&lib_dir).unwrap();
+        match entry.validation_profile {
+            ValidationProfile::SafetyNoStd => {
+                for rlib in REQUIRED_NOSTD_RLIBS {
+                    let rel = format!("{lib_rel_dir}/{rlib}");
+                    fs::write(root.join(&rel), b"rlib-stub").unwrap();
+                    manifest_files.push(rel);
+                }
+                let hal = if entry.triple.starts_with("tricore-") {
+                    "librustauto_tricore.rlib"
+                } else {
+                    "librustauto_rh850.rlib"
+                };
+                let hal_rel = format!("{lib_rel_dir}/{hal}");
+                fs::write(root.join(&hal_rel), b"hal-stub").unwrap();
+                manifest_files.push(hal_rel);
+            }
+            ValidationProfile::StdUnwind => {
+                let rel = format!("{lib_rel_dir}/libstd-0000000000000000.rlib");
+                fs::write(root.join(&rel), b"std-rlib-stub").unwrap();
+                manifest_files.push(rel);
+            }
+        }
+    }
+
+    // Stage QEMU-only default.ld for tc162 to verify the diagnostic warning.
+    let tc162_ld_rel = "lib/rustlib/tricore-tc162-unknown-none-eabi/lib/default.ld";
+    fs::write(
+        root.join(tc162_ld_rel),
+        "/* QEMU tricore_testboard */\nMEMORY { DSPR0 : ORIGIN = 0xD0000000, LENGTH = 240K }\n",
+    )
+    .unwrap();
+    manifest_files.push(tc162_ld_rel.to_string());
+
+    let rt_root = root.join("lib/clang-runtimes");
+    fs::create_dir_all(&rt_root).unwrap();
+    let yaml_rel = "lib/clang-runtimes/multilib.yaml";
+    fs::write(root.join(yaml_rel), "MultilibVersion: 1.0\n").unwrap();
+    manifest_files.push(yaml_rel.to_string());
+
+    for profile in REQUIRED_CLANG_MULTILIBS {
+        for f in REQUIRED_CLANG_MULTILIB_FILES {
+            let rel = format!("lib/clang-runtimes/{profile}/{f}");
+            let p = root.join(&rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"clang-rt-stub").unwrap();
+            manifest_files.push(rel);
+        }
+    }
+
+    manifest_files.sort();
+    let mut manifest_content = String::new();
+    for rel in &manifest_files {
+        let digest = sha256_file(&root.join(rel)).unwrap();
+        manifest_content.push_str(&format!("{digest}  ./{rel}\n"));
+    }
+    fs::write(root.join("MANIFEST.sha256"), manifest_content).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn rustauto_self_test_clean_prefix_json_and_failure_codes() {
+    use rustauto_targets::json::{JsonValue, parse_json};
+    use rustauto_targets::self_test::{
+        EXIT_BINARY_FAILURE, EXIT_CLANG_RUNTIME_FAILURE, EXIT_MANIFEST_FAILURE,
+        EXIT_RUSTUP_FAILURE, EXIT_SYSROOT_FAILURE,
+    };
+
+    let prefix = unique_temp_dir("self_test_clean");
+    create_mock_toolchain_prefix(&prefix);
+
+    // 1. Clean prefix passes with exit 0 and emits QEMU-only tc162 warning.
+    let out = Command::new(self_test_bin())
+        .args(["--prefix", prefix.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Result: PASS (exit code 0)"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("tricore-tc162-unknown-none-eabi")
+            && stdout.contains("bsp/tricore-tc3xx/README.md"),
+        "expected QEMU-only tc162 warning, got: {stdout}"
+    );
+
+    // 2. --json emits valid deterministic JSON.
+    let json_out = Command::new(self_test_bin())
+        .args(["--prefix", prefix.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(json_out.status.code(), Some(0));
+    let json_str = String::from_utf8_lossy(&json_out.stdout);
+    let parsed = parse_json(&json_str).expect("valid self-test JSON");
+    let obj = parsed.as_object().unwrap();
+    assert_eq!(obj.get("passed").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(obj.get("exit_code").and_then(JsonValue::as_i64), Some(0));
+
+    // 3. Requested nonexistent --rustup-toolchain exits 14.
+    let rustup_fail = Command::new(self_test_bin())
+        .args([
+            "--prefix",
+            prefix.to_str().unwrap(),
+            "--rustup-toolchain",
+            "definitely-nonexistent-rustauto-link-99999",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(rustup_fail.status.code(), Some(EXIT_RUSTUP_FAILURE));
+
+    // 4. Corrupting a staged binary exits 13 (MANIFEST.sha256 mismatch).
+    let rustc_path = prefix.join("bin/rustc");
+    fs::write(&rustc_path, "#!/bin/sh\n# corrupted\nexit 0\n").unwrap();
+    let corrupt_out = Command::new(self_test_bin())
+        .args(["--prefix", prefix.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        corrupt_out.status.code(),
+        Some(EXIT_MANIFEST_FAILURE),
+        "stdout={}",
+        String::from_utf8_lossy(&corrupt_out.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&corrupt_out.stdout).contains("SHA-256 mismatch"),
+        "stdout={}",
+        String::from_utf8_lossy(&corrupt_out.stdout)
+    );
+
+    // 5. Deleting a Clang multilib runtime exits 12.
+    fs::remove_file(prefix.join("lib/clang-runtimes/tricore/tc162/lib/libc.a")).unwrap();
+    let rt_out = Command::new(self_test_bin())
+        .args(["--prefix", prefix.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(rt_out.status.code(), Some(EXIT_CLANG_RUNTIME_FAILURE));
+
+    // 6. Deleting a sysroot .rlib exits 11.
+    fs::remove_file(prefix.join("lib/rustlib/tricore-tc18-unknown-none-eabi/lib/libcore.rlib"))
+        .unwrap();
+    let sysroot_out = Command::new(self_test_bin())
+        .args(["--prefix", prefix.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(sysroot_out.status.code(), Some(EXIT_SYSROOT_FAILURE));
+
+    // 7. Deleting a required binary exits 10.
+    fs::remove_file(prefix.join("bin/cargo-rustauto-cov")).unwrap();
+    let bin_out = Command::new(self_test_bin())
+        .args(["--prefix", prefix.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(bin_out.status.code(), Some(EXIT_BINARY_FAILURE));
+
+    let _ = fs::remove_dir_all(&prefix);
+}
+
+#[test]
+#[cfg(unix)]
+fn rustauto_safety_check_cli_emits_audit_manifest_and_enforces_clang_and_rh850() {
+    use rustauto_targets::json::{JsonValue, parse_json};
+
+    let dir = unique_temp_dir("safety_check_audit");
+    let fake_clangxx = dir.join("clang++");
+    write_executable(
+        &fake_clangxx,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"clang version 22.1.8\"; exit 0; fi\nexit 0\n",
+    );
+    let manifest_pass = dir.join("pass_audit.json");
+    let manifest_fail = dir.join("fail_audit.json");
+
+    // Passing C++17 RH850 release build with RUSTAUTO_ACK_HOST_ONLY_TARGET=1.
+    let pass_out = Command::new(safety_check_bin())
+        .env("RUSTAUTO_SAFETY_PROFILE", "release")
+        .env("RUSTAUTO_ACK_HOST_ONLY_TARGET", "1")
+        .env("RUSTAUTO_AUDIT_MANIFEST", &manifest_pass)
+        .args([
+            fake_clangxx.to_str().unwrap(),
+            "--target=rh850-unknown-none-eabi",
+            "-mcpu=rh850g4mh",
+            "-O2",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-fstack-size-section",
+            "-ffile-prefix-map=/work=/src",
+            "-c",
+            "main.cpp",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        pass_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&pass_out.stderr).contains("KB-001"),
+        "expected KB-001 warning on stderr"
+    );
+    let pass_json = parse_json(&fs::read_to_string(&manifest_pass).unwrap()).unwrap();
+    let pass_obj = pass_json.as_object().unwrap();
+    assert_eq!(
+        pass_obj.get("verdict").and_then(JsonValue::as_str),
+        Some("pass")
+    );
+    assert_eq!(
+        pass_obj.get("compiler_kind").and_then(JsonValue::as_str),
+        Some("clang++")
+    );
+    assert_eq!(
+        pass_obj.get("compiler_version").and_then(JsonValue::as_str),
+        Some("clang version 22.1.8")
+    );
+
+    // Failing C++17 build (missing -fno-exceptions and -O3) still writes fail audit manifest.
+    let fail_out = Command::new(safety_check_bin())
+        .env("RUSTAUTO_SAFETY_PROFILE", "release")
+        .env("RUSTAUTO_AUDIT_MANIFEST", &manifest_fail)
+        .args([
+            fake_clangxx.to_str().unwrap(),
+            "--target=tricore-unknown-none-eabi",
+            "-O3",
+            "-c",
+            "main.cpp",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(fail_out.status.code(), Some(1));
+    let fail_json = parse_json(&fs::read_to_string(&manifest_fail).unwrap()).unwrap();
+    assert_eq!(
+        fail_json
+            .as_object()
+            .unwrap()
+            .get("verdict")
+            .and_then(JsonValue::as_str),
+        Some("fail")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }
