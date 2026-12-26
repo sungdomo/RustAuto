@@ -383,9 +383,18 @@ pub unsafe extern "C" fn rh850_nested_restore_fence(ptr: *mut u32) {
     );
 }
 
+fn clippy_driver_available() -> bool {
+    Command::new("clippy-driver")
+        .arg("--version")
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
 #[test]
 fn tricore_and_rh850_critical_section_compile_nostd_deny_docs_and_reject_send() {
     let root = repo_root();
+    let has_clippy = clippy_driver_available();
     let crates = [
         ("tricore", root.join("crates/rustauto-tricore/src/lib.rs")),
         ("rh850", root.join("crates/rustauto-rh850/src/lib.rs")),
@@ -435,20 +444,23 @@ fn tricore_and_rh850_critical_section_compile_nostd_deny_docs_and_reject_send() 
             String::from_utf8_lossy(&rustc_out.stderr)
         );
 
-        // Also run clippy-driver if available to enforce clippy::missing_safety_doc.
-        if let Ok(clippy_out) = Command::new("clippy-driver")
-            .args([
-                "--edition=2024",
-                "--crate-name=cs_check",
-                "--crate-type=lib",
-                "-D",
-                "warnings",
-                "-o",
-            ])
-            .arg(&rlib_path)
-            .arg(&lib_path)
-            .output()
-        {
+        // Also run clippy-driver when the clippy component is installed to enforce
+        // clippy::missing_safety_doc. Checking `clippy-driver --version` avoids
+        // failing on rustup's proxy shim under `--profile minimal` toolchains.
+        if has_clippy {
+            let clippy_out = Command::new("clippy-driver")
+                .args([
+                    "--edition=2024",
+                    "--crate-name=cs_check",
+                    "--crate-type=lib",
+                    "-D",
+                    "warnings",
+                    "-o",
+                ])
+                .arg(&rlib_path)
+                .arg(&lib_path)
+                .output()
+                .expect("run clippy-driver on CriticalSection harness");
             assert!(
                 clippy_out.status.success(),
                 "{arch} CriticalSection failed clippy check:\n{}",
