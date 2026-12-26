@@ -7,10 +7,47 @@ UPSTREAM_DIR="${ROOT_DIR}/upstream"
 LLVM_TAG="${LLVM_TAG:-llvmorg-22.1.8}"
 RUST_TAG="${RUST_TAG:-1.100.1}"
 
+usage() {
+  cat <<EOF
+Usage: $0 [--confirm] [-h|--help]
+
+Sync pinned upstream LLVM (${LLVM_TAG}) and Rust (${RUST_TAG}) sources, apply
+RustAuto patches, and symlink llvm-targets/{TriCore,RH850}.
+
+Options:
+  --confirm    Execute network clones, patch application, and symlinks.
+               Without --confirm, prints the dry-run plan and exits 0.
+  -h, --help   Show this help message and exit.
+
+Environment variables:
+  LLVM_TAG     Upstream llvm-project git tag (default: llvmorg-22.1.8)
+  RUST_TAG     Upstream rust git tag (default: 1.100.1)
+EOF
+}
+
 CONFIRM=0
-if [[ "${1:-}" == "--confirm" ]]; then
-  CONFIRM=1
-fi
+while (( $# > 0 )); do
+  case "$1" in
+    --confirm)
+      CONFIRM=1
+      shift 1
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -*)
+      echo "ERROR: unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+    *)
+      echo "ERROR: unexpected argument: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
 
 echo "=== RustAuto Upstream Sync Plan ==="
 echo "  Root:        ${ROOT_DIR}"

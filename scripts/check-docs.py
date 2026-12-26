@@ -17,6 +17,7 @@ Verifies:
 
 from __future__ import annotations
 
+import argparse
 import pathlib
 import re
 import sys
@@ -581,7 +582,10 @@ def check_tcl_plan(errors: list[str]) -> None:
             errors.append(f"{rel}: missing {label} ('{needle}')")
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.parse_args(argv)
+
     errors: list[str] = []
     all_crates = load_cargo_crates(errors)
     target_jsons = load_target_jsons(errors)

@@ -3,19 +3,18 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 
+import cli_util
+
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "build/clang-standalone"
 SRC = "tests/clang/standalone"
-TC_BIN = Path(os.environ.get("TOOLCHAIN_BIN", "build/toolchain/bin"))
-LLVM_OBJDUMP = os.environ.get("LLVM_OBJDUMP", "build/llvm-rustc/bin/llvm-objdump")
-LLVM_NM = os.environ.get("LLVM_NM", "build/llvm-rustc/bin/llvm-nm")
-LLVM_DWARFDUMP = os.environ.get("LLVM_DWARFDUMP", "llvm-dwarfdump")
 
 HOST_BUILDS = [
     (["cc", "-O2", "-Wall", "-Werror", f"{SRC}/standalone_c_app.c", "-lm", "-o", "build/clang-standalone/host_c"]),
@@ -43,26 +42,66 @@ CROSS_CASES: list[tuple[str, str, list[str], str, str, bool]] = [
 ]
 
 RUNTIME_CHECKS = [
-    ("tc49x", "build/toolchain/lib/clang-runtimes/tricore/tc18/lib/libm.a", r"add\.df|mul\.df|sub\.df"),
-    ("tc37x", "build/toolchain/lib/clang-runtimes/tricore/tc162/lib/libc.a", r"swap\.w"),
-    ("tc37x", "build/toolchain/lib/clang-runtimes/tricore/tc162/lib/libc++.a", r"swap\.w"),
-    ("rh850g3m", "build/toolchain/lib/clang-runtimes/rh850/g3m/lib/libc.a", r"ldl\.w"),
-    ("rh850g4mh", "build/toolchain/lib/clang-runtimes/rh850/g4mh/lib/libc++.a", r"ldl\.w"),
+    ("tc49x", "lib/clang-runtimes/tricore/tc18/lib/libm.a", r"add\.df|mul\.df|sub\.df"),
+    ("tc37x", "lib/clang-runtimes/tricore/tc162/lib/libc.a", r"swap\.w"),
+    ("tc37x", "lib/clang-runtimes/tricore/tc162/lib/libc++.a", r"swap\.w"),
+    ("rh850g3m", "lib/clang-runtimes/rh850/g3m/lib/libc.a", r"ldl\.w"),
+    ("rh850g4mh", "lib/clang-runtimes/rh850/g4mh/lib/libc++.a", r"ldl\.w"),
 ]
+
+ATOMIC_FREE_ARCHIVES = (
+    "lib/clang-runtimes/tricore/tc162/lib/libc.a",
+    "lib/clang-runtimes/rh850/g3m/lib/libc.a",
+)
+
+
+def runtime_archive_path(tc_bin: Path, rel_path: str) -> Path:
+    """Resolve a runtime archive path relative to the parent of ``TOOLCHAIN_BIN``."""
+    return tc_bin.parent / rel_path
 
 
 def _run(cmd: list[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, cwd=ROOT, text=True, capture_output=capture, check=True)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=(
+            "Environment variables: TOOLCHAIN_BIN (default: build/toolchain/bin), "
+            "LLVM_OBJDUMP (default: build/llvm-rustc/bin/llvm-objdump), "
+            "LLVM_NM (default: build/llvm-rustc/bin/llvm-nm), "
+            "LLVM_DWARFDUMP (default: llvm-dwarfdump-22 or llvm-dwarfdump)."
+        ),
+    )
+    parser.parse_args(argv)
+
+    tc_bin = Path(os.environ.get("TOOLCHAIN_BIN", "build/toolchain/bin"))
+    llvm_objdump = os.environ.get("LLVM_OBJDUMP", "build/llvm-rustc/bin/llvm-objdump")
+    llvm_nm = os.environ.get("LLVM_NM", "build/llvm-rustc/bin/llvm-nm")
+    llvm_dwarfdump = cli_util.resolve_dwarfdump()
+
+    cli_util.require_tools(
+        [
+            cli_util.ToolSpec("clang", tc_bin / "clang", "Run 'make install-toolchain' or set TOOLCHAIN_BIN."),
+            cli_util.ToolSpec("clang++", tc_bin / "clang++", "Run 'make install-toolchain' or set TOOLCHAIN_BIN."),
+            cli_util.ToolSpec("llvm-objdump", llvm_objdump, "Run 'make build-llvm' or set LLVM_OBJDUMP."),
+            cli_util.ToolSpec("llvm-nm", llvm_nm, "Run 'make build-llvm' or set LLVM_NM."),
+            cli_util.ToolSpec("llvm-dwarfdump", llvm_dwarfdump, "Install LLVM 22 tools or set LLVM_DWARFDUMP."),
+            cli_util.ToolSpec("cc", "cc", "Install a host C compiler."),
+            cli_util.ToolSpec("c++", "c++", "Install a host C++ compiler."),
+            cli_util.ToolSpec("readelf", "readelf", "Install binutils (readelf)."),
+        ],
+        root=ROOT,
+    )
+
     OUT.mkdir(parents=True, exist_ok=True)
     for cmd in HOST_BUILDS:
         _run(cmd)
 
     for name, tool, flags, src, eflags, check_eh in CROSS_CASES:
         elf = f"build/clang-standalone/{name}"
-        _run([str(TC_BIN / tool), *flags, src, "-o", elf])
+        _run([str(tc_bin / tool), *flags, src, "-o", elf])
         hdr = _run(["readelf", "-h", elf], capture=True).stdout
         if eflags not in hdr:
             print(f"ERROR: expected {eflags} in {elf}", file=sys.stderr)
@@ -73,18 +112,17 @@ def main() -> int:
                 if sec not in secs:
                     print(f"ERROR: missing section {sec} in {elf}", file=sys.stderr)
                     return 1
-        _run([LLVM_DWARFDUMP, "--verify", elf])
+        _run([llvm_dwarfdump, "--verify", elf])
 
-    for cpu, archive, pat in RUNTIME_CHECKS:
-        dis = _run([LLVM_OBJDUMP, "-d", f"--mcpu={cpu}", archive], capture=True).stdout
+    for cpu, rel_archive, pat in RUNTIME_CHECKS:
+        archive = str(runtime_archive_path(tc_bin, rel_archive))
+        dis = _run([llvm_objdump, "-d", f"--mcpu={cpu}", archive], capture=True).stdout
         if re.search(pat, dis) is None:
             print(f"ERROR: missing /{pat}/ in {archive}", file=sys.stderr)
             return 1
-    for archive in (
-        "build/toolchain/lib/clang-runtimes/tricore/tc162/lib/libc.a",
-        "build/toolchain/lib/clang-runtimes/rh850/g3m/lib/libc.a",
-    ):
-        syms = _run([LLVM_NM, "-u", archive], capture=True).stdout
+    for rel_archive in ATOMIC_FREE_ARCHIVES:
+        archive = str(runtime_archive_path(tc_bin, rel_archive))
+        syms = _run([llvm_nm, "-u", archive], capture=True).stdout
         if "__atomic_" in syms:
             print(f"ERROR: unexpected unresolved __atomic_ symbol in {archive}", file=sys.stderr)
             return 1

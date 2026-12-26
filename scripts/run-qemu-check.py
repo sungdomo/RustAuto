@@ -21,6 +21,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+import cli_util
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -32,6 +34,47 @@ def _load_qemu_runner():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def _split_spec(spec: str) -> tuple[str, str, str]:
+    if "=" not in spec:
+        raise ValueError(f"Invalid spec '{spec}' (expected ELF=EXPECTED[:LABEL])")
+    elf, rhs = spec.split("=", 1)
+    if not elf:
+        raise ValueError(f"Invalid spec '{spec}': missing ELF path (expected ELF=EXPECTED[:LABEL])")
+    # Split optional :LABEL from the right, ignoring ':' in '@exit:PATH'.
+    if rhs.startswith("@exit:"):
+        rest = rhs[len("@exit:") :]
+        if ":" in rest:
+            bin_path, label = rest.rsplit(":", 1)
+            expected_raw = f"@exit:{bin_path}"
+        else:
+            bin_path = rest
+            expected_raw, label = rhs, elf
+        if not bin_path:
+            raise ValueError(f"Invalid spec '{spec}': missing host binary after '@exit:'")
+    elif rhs.startswith("@"):
+        if ":" in rhs:
+            expected_raw, label = rhs.rsplit(":", 1)
+        else:
+            expected_raw, label = rhs, elf
+        if len(expected_raw) <= 1:
+            raise ValueError(f"Invalid spec '{spec}': missing host binary after '@'")
+    elif ":" in rhs:
+        expected_raw, label = rhs.rsplit(":", 1)
+    else:
+        expected_raw, label = rhs, elf
+
+    if not expected_raw:
+        raise ValueError(f"Invalid spec '{spec}': missing EXPECTED value (expected ELF=EXPECTED[:LABEL])")
+    if not expected_raw.startswith("@"):
+        try:
+            int(expected_raw, 0)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid spec '{spec}': EXPECTED '{expected_raw}' is not an integer or @HOST_BIN"
+            ) from exc
+    return elf, expected_raw, label
 
 
 def _resolve_expected(raw: str) -> int:
@@ -47,35 +90,45 @@ def _resolve_expected(raw: str) -> int:
 
 
 def _parse_spec(spec: str) -> tuple[str, int, str]:
-    if "=" not in spec:
-        raise ValueError(f"Invalid spec '{spec}' (expected ELF=EXPECTED[:LABEL])")
-    elf, rhs = spec.split("=", 1)
-    # Split optional :LABEL from the right, ignoring ':' in '@exit:PATH'.
-    if rhs.startswith("@exit:"):
-        rest = rhs[len("@exit:") :]
-        if ":" in rest:
-            bin_path, label = rest.rsplit(":", 1)
-            expected_raw = f"@exit:{bin_path}"
-        else:
-            expected_raw, label = rhs, elf
-    elif ":" in rhs:
-        expected_raw, label = rhs.rsplit(":", 1)
-    else:
-        expected_raw, label = rhs, elf
+    elf, expected_raw, label = _split_spec(spec)
     return elf, _resolve_expected(expected_raw), label
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("--symbol", default="_halt", help="Halt symbol name (default: _halt)")
     parser.add_argument("specs", nargs="+", metavar="ELF=EXPECTED[:LABEL]")
     args = parser.parse_args(argv)
 
-    runner = _load_qemu_runner()
+    parsed_specs: list[tuple[str, str, str]] = []
     for raw in args.specs:
-        elf, expected, label = _parse_spec(raw)
-        pc = runner.find_symbol(elf, args.symbol)
-        got = runner.run_qemu_tricore(elf, pc)
+        try:
+            parsed_specs.append(_split_spec(raw))
+        except ValueError as exc:
+            parser.error(str(exc))
+
+    cli_util.require_tools(
+        [
+            cli_util.ToolSpec(
+                "qemu-system-tricore",
+                "qemu-system-tricore",
+                "Install qemu-system-misc (e.g. 'sudo apt-get install qemu-system-misc').",
+            ),
+        ],
+        root=ROOT,
+    )
+
+    runner = _load_qemu_runner()
+    for elf, expected_raw, label in parsed_specs:
+        try:
+            expected = _resolve_expected(expected_raw)
+            pc = runner.find_symbol(elf, args.symbol)
+            got = runner.run_qemu_tricore(elf, pc)
+        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+            cli_util.die(f"{label}: {exc}")
         if got != expected:
             print(
                 f"ERROR: {label} mismatch: tc37x d2={got} != expected={expected}",
