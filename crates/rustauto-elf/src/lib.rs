@@ -248,6 +248,14 @@ pub fn parse_elf32_sections(bytes: &[u8], hdr: &Elf32Header) -> Result<Vec<Elf32
     let shentsz = hdr.e_shentsize as usize;
     let shnum = hdr.e_shnum as usize;
 
+    let sh_table_end = shnum
+        .checked_mul(shentsz)
+        .and_then(|sz| shoff.checked_add(sz))
+        .ok_or_else(|| "section header table offset overflow".to_string())?;
+    if sh_table_end > bytes.len() {
+        return Err("section header table out of bounds".to_string());
+    }
+
     let mut sections = Vec::with_capacity(shnum);
     for idx in 0..shnum {
         let base = idx
@@ -310,6 +318,12 @@ pub fn parse_elf32_symbols(bytes: &[u8], sections: &[Elf32Shdr]) -> Result<Vec<E
             .ok_or_else(|| "symtab strtab out of bounds".to_string())?;
 
         let sym_off = sh.sh_offset as usize;
+        let sym_end = sym_off
+            .checked_add(sh.sh_size as usize)
+            .ok_or_else(|| "symbol table offset overflow".to_string())?;
+        if sym_end > bytes.len() {
+            return Err("symbol table out of bounds".to_string());
+        }
         let sym_entsz = sh.sh_entsize as usize;
         let count = (sh.sh_size / sh.sh_entsize) as usize;
         syms.reserve(count);
@@ -640,6 +654,67 @@ mod tests {
         let (hdr, _) = parse_elf32(&elf).unwrap();
         let err = parse_elf32_sections(&elf, &hdr).unwrap_err();
         assert!(err.contains("out of bounds"), "{err}");
+    }
+
+    #[test]
+    fn rejects_oversized_symtab_without_allocating() {
+        // Synthetic 172-byte ELF32 (EM_TRICORE=44): SHT_NULL, 1-byte SHT_STRTAB,
+        // and SHT_SYMTAB with sh_link=1, sh_entsize=16, sh_offset=0, sh_size=0xFFFF_FFF0.
+        let mut buf = vec![0u8; 52 + 3 * 40];
+        buf[0..4].copy_from_slice(&ELF_MAGIC);
+        buf[4] = ELFCLASS32;
+        buf[5] = ELFDATA2LSB;
+        buf[6] = EV_CURRENT;
+        buf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        buf[18..20].copy_from_slice(&EM_TRICORE.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[32..36].copy_from_slice(&52u32.to_le_bytes()); // e_shoff
+        buf[40..42].copy_from_slice(&52u16.to_le_bytes()); // e_ehsize
+        buf[46..48].copy_from_slice(&40u16.to_le_bytes()); // e_shentsize
+        buf[48..50].copy_from_slice(&3u16.to_le_bytes()); // e_shnum
+
+        // Section 1: 1-byte SHT_STRTAB at offset 0
+        let s1 = &mut buf[52 + 40..52 + 80];
+        s1[4..8].copy_from_slice(&SHT_STRTAB.to_le_bytes());
+        s1[20..24].copy_from_slice(&1u32.to_le_bytes());
+        s1[32..36].copy_from_slice(&1u32.to_le_bytes());
+
+        // Section 2: oversized SHT_SYMTAB
+        let s2 = &mut buf[52 + 80..52 + 120];
+        s2[4..8].copy_from_slice(&SHT_SYMTAB.to_le_bytes());
+        s2[20..24].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+        s2[24..28].copy_from_slice(&1u32.to_le_bytes()); // sh_link
+        s2[32..36].copy_from_slice(&4u32.to_le_bytes()); // sh_addralign
+        s2[36..40].copy_from_slice(&16u32.to_le_bytes()); // sh_entsize
+
+        assert_eq!(buf.len(), 172);
+        let (hdr, _) = parse_elf32(&buf).unwrap();
+        let sections = parse_elf32_sections(&buf, &hdr).unwrap();
+        let err = parse_elf32_symbols(&buf, &sections).unwrap_err();
+        assert!(err.contains("symbol table out of bounds"), "{err}");
+
+        let err2 = find_symbol_value_elf32(&buf, "_halt").unwrap_err();
+        assert!(err2.contains("symbol table out of bounds"), "{err2}");
+    }
+
+    #[test]
+    fn rejects_oversized_section_header_table_without_allocating() {
+        let mut buf = vec![0u8; 52];
+        buf[0..4].copy_from_slice(&ELF_MAGIC);
+        buf[4] = ELFCLASS32;
+        buf[5] = ELFDATA2LSB;
+        buf[6] = EV_CURRENT;
+        buf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        buf[18..20].copy_from_slice(&EM_TRICORE.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[32..36].copy_from_slice(&52u32.to_le_bytes()); // e_shoff
+        buf[40..42].copy_from_slice(&52u16.to_le_bytes()); // e_ehsize
+        buf[46..48].copy_from_slice(&40u16.to_le_bytes()); // e_shentsize
+        buf[48..50].copy_from_slice(&u16::MAX.to_le_bytes()); // e_shnum
+
+        let (hdr, _) = parse_elf32(&buf).unwrap();
+        let err = parse_elf32_sections(&buf, &hdr).unwrap_err();
+        assert!(err.contains("section header table out of bounds"), "{err}");
     }
 
     #[test]
