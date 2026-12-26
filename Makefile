@@ -98,7 +98,7 @@ check-patches: ## Verify upstream LLVM/Rust patch integrity and sync
 	done
 	@echo "Patch integrity and upstream sync checks passed."
 
-test-c-runtime-host: ## Build and run host C runtime overflow tests
+test-c-runtime-host: ## Build and run host C runtime allocator tests
 	@mkdir -p build/c-runtime-host
 	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-Dmalloc=ra_malloc -Dcalloc=ra_calloc -Drealloc=ra_realloc -Dfree=ra_free \
@@ -108,6 +108,8 @@ test-c-runtime-host: ## Build and run host C runtime overflow tests
 		-c runtime/c/src/stdlib.c -o build/c-runtime-host/stdlib.o
 	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_alloc_overflow_test.c build/c-runtime-host/stdlib.o -o build/c-runtime-host/stdlib_alloc_overflow_test
 	build/c-runtime-host/stdlib_alloc_overflow_test
+	$(HOST_CC) -O2 -Wall -Werror -pthread tests/runtime/stdlib_realloc_concurrency_test.c build/c-runtime-host/stdlib.o -o build/c-runtime-host/stdlib_realloc_concurrency_test
+	build/c-runtime-host/stdlib_realloc_concurrency_test
 
 test: test-c-runtime-host ## Run host C runtime, Cargo workspace, flash-ELF, CLI contract, and startup parity tests
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) test --workspace
