@@ -150,6 +150,10 @@ def uimm2_imm  : ImmLeaf<i32, [{ return isUInt<2>(Imm); }]>;
 def uimm4_imm  : ImmLeaf<i32, [{ return isUInt<4>(Imm); }]>;
 def uimm5_imm  : ImmLeaf<i32, [{ return isUInt<5>(Imm); }]>;
 def uimm9_imm  : ImmLeaf<i32, [{ return isUInt<9>(Imm); }]>;
+def uimm5_timm  : TImmLeaf<i32, [{ return isUInt<5>(Imm); }]>;
+def uimm8_timm  : TImmLeaf<i32, [{ return isUInt<8>(Imm); }]>;
+def uimm9_timm  : TImmLeaf<i32, [{ return isUInt<9>(Imm); }]>;
+def uimm16_timm : TImmLeaf<i32, [{ return isUInt<16>(Imm); }]>;
 
 def NEG_IMM : SDNodeXForm<imm, [{
   int64_t Val = -static_cast<int64_t>(N->getSExtValue());
@@ -192,7 +196,7 @@ def ADJCALLSTACKUP : InstTC16<(outs), (ins simm16:$amt1, simm16:$amt2),
 
 def NOP16 : InstTC16<(outs), (ins), "nop", []> {
   let Inst{15-0} = 0x0000;
-  let hasSideEffects = 0;
+  let hasSideEffects = 1;
 }
 
 def DEBUG16 : InstTC16<(outs), (ins), "debug", [(trap)]> {
@@ -1398,7 +1402,7 @@ def ST32_t : InstTC32<(outs), (ins abs18:$addr, uimm3:$bpos, uimm1:$val),
   let hasSideEffects = 1;
 }
 
-let mayLoad = 1, mayStore = 1 in {
+let mayLoad = 1, mayStore = 1, hasSideEffects = 1 in {
 def LDMST32 : InstTC32<(outs), (ins AddrRegs:$rs1, simm10:$off, ExtRegs:$ed),
                        "ldmst [$rs1]$off, $ed", []> {
   bits<4>  ed;
@@ -1426,7 +1430,7 @@ def SWAPMSK32_w : InstTC32<(outs ExtRegs:$ed_out),
   let Inst{27-22} = 0x22;
   let Inst{31-28} = off{9-6};
 }
-} // mayLoad = 1, mayStore = 1
+} // mayLoad = 1, mayStore = 1, hasSideEffects = 1
 
 multiclass TriCoreLoadPats<PatFrags LoadOp, Instruction Inst> {
   def : Pat<(i32 (LoadOp DataRegs:$ptr)),
@@ -1467,7 +1471,7 @@ defm : TriCoreStorePats<atomic_store_32, ST32_w>;
 defm : TriCoreStorePats<atomic_store_8, ST32_b>;
 defm : TriCoreStorePats<atomic_store_16, ST32_h>;
 
-let mayLoad = 1, mayStore = 1 in {
+let mayLoad = 1, mayStore = 1, hasSideEffects = 1 in {
 def SWAP32_w : InstTC32<(outs DataRegs:$rd_out),
                         (ins AddrRegs:$rs1, simm10:$off, DataRegs:$rd),
                         "swap.w [$rs1]$off, $rd", []> {
@@ -1497,12 +1501,13 @@ def CMPSWAP32_w : InstTC32<(outs ExtRegs:$ed_out),
   let Inst{27-22} = 0x23;
   let Inst{31-28} = off{9-6};
 }
-} // mayLoad = 1, mayStore = 1
+} // mayLoad = 1, mayStore = 1, hasSideEffects = 1
 
 def : Pat<(i32 (atomic_swap_i32 DataRegs:$ptr, DataRegs:$val)),
           (SWAP32_w (MOV_A32_rd DataRegs:$ptr), 0, DataRegs:$val)>;
 
-let isPseudo = 1, usesCustomInserter = 1, mayLoad = 1, mayStore = 1 in
+let isPseudo = 1, usesCustomInserter = 1, mayLoad = 1, mayStore = 1,
+    hasSideEffects = 1 in {
 def ATOMIC_CMP_SWAP_W32_PSEUDO
     : InstTC16<(outs DataRegs:$old),
                (ins DataRegs:$ptr, DataRegs:$cmp, DataRegs:$swap),
@@ -1511,6 +1516,25 @@ def ATOMIC_CMP_SWAP_W32_PSEUDO
                      (atomic_cmp_swap_i32 DataRegs:$ptr, DataRegs:$cmp,
                                           DataRegs:$swap))]> {
   let Inst{15-0} = 0;
+}
+
+def LDMST_PSEUDO
+    : InstTC16<(outs), (ins DataRegs:$ptr, DataRegs:$val, DataRegs:$mask),
+               "# LDMST_PSEUDO $ptr, $val, $mask",
+               [(int_tricore_ldmst DataRegs:$ptr, DataRegs:$val,
+                                   DataRegs:$mask)]> {
+  let Inst{15-0} = 0;
+}
+
+def SWAPMSKW_PSEUDO
+    : InstTC16<(outs DataRegs:$old),
+               (ins DataRegs:$ptr, DataRegs:$val, DataRegs:$mask),
+               "# SWAPMSKW_PSEUDO $old, $ptr, $val, $mask",
+               [(set (i32 DataRegs:$old),
+                     (int_tricore_swapmskw DataRegs:$ptr, DataRegs:$val,
+                                           DataRegs:$mask))]> {
+  let Inst{15-0} = 0;
+}
 }
 
 let Predicates = [OptForSize], AddedComplexity = 2 in {
@@ -1892,6 +1916,33 @@ def ABS32_r : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs2),
   let Inst{27-20} = 0x1C;
   let Inst{31-28} = rd;
 }
+
+let hasSideEffects = 0 in {
+def ABSDIF32_rr : InstTC32_RR<0x0B, 0x0E, "absdif">;
+
+def ABSS32_r : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs2),
+                        "abss $rd, $rs2", []> {
+  bits<4> rd;
+  bits<4> rs2;
+  let Inst{7-0}   = 0x0B;
+  let Inst{11-8}  = 0x0;
+  let Inst{15-12} = rs2;
+  let Inst{19-16} = 0x0;
+  let Inst{27-20} = 0x1D;
+  let Inst{31-28} = rd;
+}
+
+def PARITY32_r : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1),
+                          "parity $rd, $rs1", []> {
+  bits<4> rd;
+  bits<4> rs1;
+  let Inst{7-0}   = 0x4B;
+  let Inst{11-8}  = rs1;
+  let Inst{19-12} = 0x00;
+  let Inst{27-20} = 0x02;
+  let Inst{31-28} = rd;
+}
+} // hasSideEffects = 0
 
 // Conditional select / add / sub (RRR format, op1 = 0x2B)
 class InstTC32_RRR2B<bits<4> op2, string mnemonic, list<dag> pattern = []>
@@ -3051,3 +3102,62 @@ def : Pat<(TriCoreCall tglobaladdr:$disp), (CALL32 tglobaladdr:$disp)>;
 def : Pat<(TriCoreCall texternalsym:$disp), (CALL32 texternalsym:$disp)>;
 def : Pat<(brind (i32 DataRegs:$ptr)),
           (JI16_a (MOV_A32_rd DataRegs:$ptr))>;
+
+//===----------------------------------------------------------------------===//
+// TriCore Target Intrinsic Patterns
+//===----------------------------------------------------------------------===//
+
+def : Pat<(int_tricore_clo DataRegs:$v), (CLO32_r DataRegs:$v)>;
+def : Pat<(int_tricore_cls DataRegs:$v), (CLS32_r DataRegs:$v)>;
+def : Pat<(int_tricore_clz DataRegs:$v), (CLZ32_r DataRegs:$v)>;
+def : Pat<(int_tricore_absdif DataRegs:$a, DataRegs:$b),
+          (ABSDIF32_rr DataRegs:$a, DataRegs:$b)>;
+def : Pat<(int_tricore_abss DataRegs:$v), (ABSS32_r DataRegs:$v)>;
+def : Pat<(int_tricore_abs DataRegs:$v), (ABS32_r DataRegs:$v)>;
+def : Pat<(int_tricore_parity DataRegs:$v), (PARITY32_r DataRegs:$v)>;
+def : Pat<(int_tricore_min DataRegs:$a, DataRegs:$b),
+          (MIN32_rr DataRegs:$a, DataRegs:$b)>;
+def : Pat<(int_tricore_max DataRegs:$a, DataRegs:$b),
+          (MAX32_rr DataRegs:$a, DataRegs:$b)>;
+def : Pat<(int_tricore_minu DataRegs:$a, DataRegs:$b),
+          (MINU32_rr DataRegs:$a, DataRegs:$b)>;
+def : Pat<(int_tricore_maxu DataRegs:$a, DataRegs:$b),
+          (MAXU32_rr DataRegs:$a, DataRegs:$b)>;
+def : Pat<(int_tricore_satb DataRegs:$v), (SATB32 DataRegs:$v)>;
+def : Pat<(int_tricore_satbu DataRegs:$v), (SATBU32 DataRegs:$v)>;
+def : Pat<(int_tricore_sath DataRegs:$v), (SATH32 DataRegs:$v)>;
+def : Pat<(int_tricore_sathu DataRegs:$v), (SATHU32 DataRegs:$v)>;
+def : Pat<(int_tricore_crc32 DataRegs:$crc, DataRegs:$data),
+          (CRC32B_W DataRegs:$crc, DataRegs:$data)>;
+def : Pat<(int_tricore_extru DataRegs:$v, uimm5_timm:$pos, uimm5_timm:$w),
+          (EXTRU32_ri DataRegs:$v, uimm5_timm:$pos, uimm5_timm:$w)>;
+def : Pat<(int_tricore_extr DataRegs:$v, uimm5_timm:$pos, uimm5_timm:$w),
+          (EXTR32_ri DataRegs:$v, uimm5_timm:$pos, uimm5_timm:$w)>;
+def : Pat<(int_tricore_ins DataRegs:$t, uimm5_timm:$p1, DataRegs:$s, uimm5_timm:$p2),
+          (INS_T32 DataRegs:$t, uimm5_timm:$p1, DataRegs:$s, uimm5_timm:$p2)>;
+def : Pat<(int_tricore_insn DataRegs:$t, uimm5_timm:$p1, DataRegs:$s, uimm5_timm:$p2),
+          (INSN_T32 DataRegs:$t, uimm5_timm:$p1, DataRegs:$s, uimm5_timm:$p2)>;
+
+def : Pat<(int_tricore_mfcr uimm16_timm:$csfr), (MFCR32 uimm16_timm:$csfr)>;
+def : Pat<(int_tricore_mtcr uimm16_timm:$csfr, DataRegs:$v),
+          (MTCR32 uimm16_timm:$csfr, DataRegs:$v)>;
+def : Pat<(int_tricore_isync), (ISYNC)>;
+def : Pat<(int_tricore_dsync), (DSYNC)>;
+let Predicates = [HasTC18] in
+def : Pat<(int_tricore_lsync), (LSYNC32)>;
+def : Pat<(int_tricore_nop), (NOP16)>;
+def : Pat<(int_tricore_wait), (WAIT32)>;
+def : Pat<(int_tricore_debug), (DEBUG16)>;
+def : Pat<(int_tricore_disable), (DISABLE)>;
+def : Pat<(int_tricore_enable), (ENABLE)>;
+def : Pat<(int_tricore_disable_and_save), (DISABLE_d)>;
+def : Pat<(int_tricore_restore DataRegs:$v), (RESTORE_d DataRegs:$v)>;
+def : Pat<(int_tricore_svlcx), (SVLCX32)>;
+def : Pat<(int_tricore_rslcx), (RSLCX32)>;
+def : Pat<(int_tricore_bisr uimm8_timm:$imm8), (BISR16 uimm8_timm:$imm8)>;
+def : Pat<(int_tricore_syscall uimm9_timm:$tin), (SYSCALL32 uimm9_timm:$tin)>;
+
+def : Pat<(int_tricore_swap DataRegs:$ptr, DataRegs:$val),
+          (SWAP32_w (MOV_A32_rd DataRegs:$ptr), 0, DataRegs:$val)>;
+def : Pat<(int_tricore_cmpswap DataRegs:$ptr, DataRegs:$val, DataRegs:$cmp),
+          (ATOMIC_CMP_SWAP_W32_PSEUDO DataRegs:$ptr, DataRegs:$cmp, DataRegs:$val)>;

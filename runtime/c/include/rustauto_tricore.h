@@ -64,97 +64,49 @@ extern "C" {
 #define TRICORE_CSFR_VM6_PETHRESH 0xB218u
 #define TRICORE_CSFR_VM7_PETHRESH 0xB21Cu
 
-#define __tricore_mfcr(addr)                                                   \
-  __extension__({                                                              \
-    uint32_t __val;                                                            \
-    __asm__ volatile("mfcr %0, %1" : "=d"(__val) : "i"(addr) : "memory");      \
-    __val;                                                                     \
-  })
+#define __tricore_mfcr(addr) ((uint32_t)__builtin_tricore_mfcr(addr))
 
 #define __tricore_mtcr(addr, val)                                              \
-  do {                                                                         \
-    uint32_t __val = (uint32_t)(val);                                          \
-    __asm__ volatile("mtcr %0, %1" : : "i"(addr), "d"(__val) : "memory");      \
-  } while (0)
+  __builtin_tricore_mtcr((addr), (uint32_t)(val))
 
-static inline void __tricore_isync(void) {
-  __asm__ volatile("isync" ::: "memory");
-}
-static inline void __tricore_dsync(void) {
-  __asm__ volatile("dsync" ::: "memory");
-}
+static inline void __tricore_isync(void) { __builtin_tricore_isync(); }
+static inline void __tricore_dsync(void) { __builtin_tricore_dsync(); }
 #ifdef __TC18__
-static inline void __tricore_lsync(void) {
-  __asm__ volatile("lsync" ::: "memory");
-}
+static inline void __tricore_lsync(void) { __builtin_tricore_lsync(); }
 #endif /* __TC18__ */
-static inline void __tricore_nop(void) {
-  __asm__ volatile("nop" ::: "memory");
-}
-static inline void __tricore_wait(void) {
-  __asm__ volatile("wait" ::: "memory");
-}
-static inline void __tricore_debug(void) {
-  __asm__ volatile("debug" ::: "memory");
-}
-static inline void __tricore_disable(void) {
-  __asm__ volatile("disable" ::: "memory");
-}
-static inline void __tricore_enable(void) {
-  __asm__ volatile("enable" ::: "memory");
-}
-static inline void __tricore_svlcx(void) {
-  __asm__ volatile("svlcx" ::: "memory");
-}
-static inline void __tricore_rslcx(void) {
-  __asm__ volatile("rslcx" ::: "memory");
-}
+static inline void __tricore_nop(void) { __builtin_tricore_nop(); }
+static inline void __tricore_wait(void) { __builtin_tricore_wait(); }
+static inline void __tricore_debug(void) { __builtin_tricore_debug(); }
+static inline void __tricore_disable(void) { __builtin_tricore_disable(); }
+static inline void __tricore_enable(void) { __builtin_tricore_enable(); }
+static inline void __tricore_svlcx(void) { __builtin_tricore_svlcx(); }
+static inline void __tricore_rslcx(void) { __builtin_tricore_rslcx(); }
 
 static inline uint32_t __tricore_disable_and_save(void) {
-  uint32_t prev;
-  __asm__ volatile("disable %0" : "=d"(prev) : : "memory");
-  return prev;
+  return __builtin_tricore_disable_and_save();
 }
 
 static inline void __tricore_restore(uint32_t state) {
-  __asm__ volatile("restore %0" : : "d"(state) : "memory");
+  __builtin_tricore_restore(state);
 }
 
 static inline uint32_t __tricore_swap(volatile uint32_t *addr, uint32_t val) {
-  __asm__ volatile("swap.w [%1]0, %0"
-                   : "+d"(val)
-                   : "a"(addr)
-                   : "memory");
-  return val;
+  return __builtin_tricore_swap(addr, val);
 }
 
 static inline uint32_t __tricore_cmpswap(volatile uint32_t *addr, uint32_t val,
                                          uint32_t cmp) {
-  uint64_t __pair = ((uint64_t)cmp << 32) | (uint64_t)val;
-  __asm__ volatile("cmpswap.w [%1]0, %0"
-                   : "+e"(__pair)
-                   : "a"(addr)
-                   : "memory");
-  return (uint32_t)__pair;
+  return __builtin_tricore_cmpswap(addr, val, cmp);
 }
 
 static inline uint32_t __tricore_swapmskw(volatile uint32_t *addr, uint32_t val,
                                           uint32_t mask) {
-  uint64_t __pair = ((uint64_t)mask << 32) | (uint64_t)val;
-  __asm__ volatile("swapmsk.w [%1]0, %0"
-                   : "+e"(__pair)
-                   : "a"(addr)
-                   : "memory");
-  return (uint32_t)__pair;
+  return __builtin_tricore_swapmskw(addr, val, mask);
 }
 
 static inline void __tricore_ldmst(volatile void *addr, uint32_t mask,
                                    uint32_t val) {
-  uint64_t __pair = ((uint64_t)mask << 32) | (uint64_t)val;
-  __asm__ volatile("ldmst [%0]0, %1"
-                   :
-                   : "a"(addr), "e"(__pair)
-                   : "memory");
+  __builtin_tricore_ldmst(addr, mask, val);
 }
 
 #define __tricore_imaskldmst(addr, val, offset, bits)                          \
@@ -174,114 +126,94 @@ static inline void __tricore_ldmst(volatile void *addr, uint32_t mask,
                    : "i"(addr), "i"(bpos), "i"(bval)                           \
                    : "memory")
 
-#define __tricore_bisr(priority)                                               \
-  __asm__ volatile("bisr %0" : : "i"(priority) : "memory")
+#define __tricore_bisr(priority) __builtin_tricore_bisr(priority)
 
-#define __tricore_syscall(tin)                                                 \
-  __asm__ volatile("syscall %0" : : "i"(tin) : "memory")
+#define __tricore_syscall(tin) __builtin_tricore_syscall(tin)
 
 #define __tricore_extru(a, p, w)                                               \
-  __extension__({                                                              \
-    uint32_t __res;                                                            \
-    __asm__("extr.u %0, %1, %2, %3"                                            \
-            : "=d"(__res)                                                      \
-            : "d"((uint32_t)(a)), "i"(p), "i"(w));                             \
-    __res;                                                                     \
-  })
+  ((uint32_t)__builtin_tricore_extru((uint32_t)(a), (p), (w)))
 
 #define __tricore_extr(a, p, w)                                                \
-  __extension__({                                                              \
-    int32_t __res;                                                             \
-    __asm__("extr %0, %1, %2, %3"                                              \
-            : "=d"(__res)                                                      \
-            : "d"((int32_t)(a)), "i"(p), "i"(w));                              \
-    __res;                                                                     \
-  })
+  ((int32_t)__builtin_tricore_extr((int32_t)(a), (p), (w)))
 
 #define __tricore_ins(trg, trgbit, src, srcbit)                                \
-  __extension__({                                                              \
-    uint32_t __res;                                                            \
-    __asm__("ins.t %0, %1, %2, %3, %4"                                         \
-            : "=d"(__res)                                                      \
-            : "d"((uint32_t)(trg)), "i"(trgbit), "d"((uint32_t)(src)),         \
-              "i"(srcbit));                                                    \
-    __res;                                                                     \
-  })
+  ((uint32_t)__builtin_tricore_ins((uint32_t)(trg), (trgbit), (uint32_t)(src), \
+                                   (srcbit)))
 
 #define __tricore_insn(trg, trgbit, src, srcbit)                               \
-  __extension__({                                                              \
-    uint32_t __res;                                                            \
-    __asm__("insn.t %0, %1, %2, %3, %4"                                        \
-            : "=d"(__res)                                                      \
-            : "d"((uint32_t)(trg)), "i"(trgbit), "d"((uint32_t)(src)),         \
-              "i"(srcbit));                                                    \
-    __res;                                                                     \
-  })
+  ((uint32_t)__builtin_tricore_insn((uint32_t)(trg), (trgbit),                 \
+                                    (uint32_t)(src), (srcbit)))
 
 static inline uint32_t __tricore_clz(uint32_t a) {
-  uint32_t res;
-  __asm__("clz %0, %1" : "=d"(res) : "d"(a));
-  return res;
+  return __builtin_tricore_clz(a);
+}
+
+static inline uint32_t __tricore_clo(uint32_t a) {
+  return __builtin_tricore_clo(a);
+}
+
+static inline uint32_t __tricore_cls(int32_t a) {
+  return __builtin_tricore_cls(a);
 }
 
 static inline int32_t __tricore_min(int32_t a, int32_t b) {
-  int32_t res;
-  __asm__("min %0, %1, %2" : "=d"(res) : "d"(a), "d"(b));
-  return res;
+  return __builtin_tricore_min(a, b);
 }
 
 static inline int32_t __tricore_max(int32_t a, int32_t b) {
-  int32_t res;
-  __asm__("max %0, %1, %2" : "=d"(res) : "d"(a), "d"(b));
-  return res;
+  return __builtin_tricore_max(a, b);
 }
 
 static inline uint32_t __tricore_minu(uint32_t a, uint32_t b) {
-  uint32_t res;
-  __asm__("min.u %0, %1, %2" : "=d"(res) : "d"(a), "d"(b));
-  return res;
+  return __builtin_tricore_minu(a, b);
 }
 
 static inline uint32_t __tricore_maxu(uint32_t a, uint32_t b) {
-  uint32_t res;
-  __asm__("max.u %0, %1, %2" : "=d"(res) : "d"(a), "d"(b));
-  return res;
+  return __builtin_tricore_maxu(a, b);
 }
 
 static inline int32_t __tricore_abs(int32_t a) {
-  int32_t res;
-  __asm__("abs %0, %1" : "=d"(res) : "d"(a));
-  return res;
+  return __builtin_tricore_abs(a);
+}
+
+static inline int32_t __tricore_absdif(int32_t a, int32_t b) {
+  return __builtin_tricore_absdif(a, b);
+}
+
+static inline int32_t __tricore_abss(int32_t a) {
+  return __builtin_tricore_abss(a);
+}
+
+static inline uint32_t __tricore_parity(uint32_t a) {
+  return __builtin_tricore_parity(a);
+}
+
+static inline uint32_t __tricore_rol(uint32_t a, uint32_t n) {
+  return __builtin_tricore_rol(a, n);
+}
+
+static inline uint32_t __tricore_ror(uint32_t a, uint32_t n) {
+  return __builtin_tricore_ror(a, n);
 }
 
 static inline int32_t __tricore_satb(int32_t a) {
-  int32_t res;
-  __asm__("sat.b %0, %1" : "=d"(res) : "d"(a));
-  return res;
+  return __builtin_tricore_satb(a);
 }
 
 static inline uint32_t __tricore_satbu(uint32_t a) {
-  uint32_t res;
-  __asm__("sat.bu %0, %1" : "=d"(res) : "d"(a));
-  return res;
+  return __builtin_tricore_satbu(a);
 }
 
 static inline int32_t __tricore_sath(int32_t a) {
-  int32_t res;
-  __asm__("sat.h %0, %1" : "=d"(res) : "d"(a));
-  return res;
+  return __builtin_tricore_sath(a);
 }
 
 static inline uint32_t __tricore_sathu(uint32_t a) {
-  uint32_t res;
-  __asm__("sat.hu %0, %1" : "=d"(res) : "d"(a));
-  return res;
+  return __builtin_tricore_sathu(a);
 }
 
 static inline uint32_t __tricore_crc32(uint32_t crc, uint32_t data) {
-  uint32_t res;
-  __asm__("crc32 %0, %1, %2" : "=d"(res) : "d"(crc), "d"(data));
-  return res;
+  return __builtin_tricore_crc32(crc, data);
 }
 
 static inline uint32_t __tricore_get_a11(void) {

@@ -114,6 +114,8 @@ def sda16 : Operand<i32> {
 
 def simm5_imm       : ImmLeaf<i32, [{ return isInt<5>(Imm); }]>;
 def uimm5_imm       : ImmLeaf<i32, [{ return isUInt<5>(Imm); }]>;
+def uimm3_timm      : TImmLeaf<i32, [{ return isUInt<3>(Imm); }]>;
+def uimm5_timm      : TImmLeaf<i32, [{ return isUInt<5>(Imm); }]>;
 def simm16_imm      : ImmLeaf<i32, [{ return isInt<16>(Imm); }]>;
 def uimm16_imm      : ImmLeaf<i32, [{ return isUInt<16>(Imm); }]>;
 def simm16_even_imm : ImmLeaf<i32, [{ return isInt<16>(Imm) && ((Imm & 1) == 0); }]>;
@@ -152,7 +154,7 @@ def ADJCALLSTACKUP : InstRH16<(outs), (ins simm16:$amt1, simm16:$amt2),
 
 def NOP16 : InstRH16<(outs), (ins), "nop", []> {
   let Inst{15-0} = 0x0000;
-  let hasSideEffects = 0;
+  let hasSideEffects = 1;
 }
 
 def MOV16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg1),
@@ -1249,6 +1251,7 @@ def LDL_W : InstRH32<(outs GPR:$reg3), (ins GPR:$reg1),
   let Inst{10-5}  = 0b111111;
   let Inst{4-0}   = reg1;
   let mayLoad = 1;
+  let hasSideEffects = 1;
 }
 
 def STC_W : InstRH32<(outs GPR:$reg3_out), (ins GPR:$reg3, GPR:$reg1),
@@ -1262,6 +1265,77 @@ def STC_W : InstRH32<(outs GPR:$reg3_out), (ins GPR:$reg3, GPR:$reg1),
   let Inst{10-5}  = 0b111111;
   let Inst{4-0}   = reg1;
   let mayStore = 1;
+  let hasSideEffects = 1;
+}
+
+// Bit Manipulation Instructions (Format VIII: bit#3, disp16[reg1] and Format IX: reg2, [reg1])
+class InstRH_BitImm<bits<2> subop, string mnemonic>
+    : InstRH32<(outs), (ins uimm3:$bit3, GPR:$reg1, simm16:$disp),
+               !strconcat(mnemonic, " $bit3, $disp[$reg1]"), []> {
+  bits<3>  bit3;
+  bits<5>  reg1;
+  bits<16> disp;
+  let Inst{31-16} = disp;
+  let Inst{15-14} = subop;
+  let Inst{13-11} = bit3;
+  let Inst{10-5}  = 0b111110;
+  let Inst{4-0}   = reg1;
+  let Defs = [PSW];
+  let hasSideEffects = 1;
+}
+
+class InstRH_BitReg<bits<16> hiop, string mnemonic>
+    : InstRH32<(outs), (ins GPR:$reg2, GPR:$reg1),
+               !strconcat(mnemonic, " $reg2, [$reg1]"), []> {
+  bits<5> reg1;
+  bits<5> reg2;
+  let Inst{31-16} = hiop;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+  let Defs = [PSW];
+  let hasSideEffects = 1;
+}
+
+let mayLoad = 1, mayStore = 1 in {
+def SET1_imm : InstRH_BitImm<0b00, "set1">;
+def NOT1_imm : InstRH_BitImm<0b01, "not1">;
+def CLR1_imm : InstRH_BitImm<0b10, "clr1">;
+def SET1_reg : InstRH_BitReg<0x00E0, "set1">;
+def NOT1_reg : InstRH_BitReg<0x00E2, "not1">;
+def CLR1_reg : InstRH_BitReg<0x00E4, "clr1">;
+} // mayLoad = 1, mayStore = 1
+
+let mayLoad = 1 in {
+def TST1_imm : InstRH_BitImm<0b11, "tst1">;
+def TST1_reg : InstRH_BitReg<0x00E6, "tst1">;
+} // mayLoad = 1
+
+let isPseudo = 1, usesCustomInserter = 1, mayLoad = 1, hasSideEffects = 1,
+    Defs = [PSW] in
+def TST1_PSEUDO : InstRH16<(outs GPR:$dst), (ins GPR:$ptr, uimm3:$bit3),
+                           "-- TST1_PSEUDO $dst, $ptr, $bit3",
+                           [(set (i32 GPR:$dst),
+                                 (int_rh850_tst1 GPR:$ptr, uimm3_timm:$bit3))]> {
+  let Inst{15-0} = 0;
+}
+
+def CAXI : InstRH32<(outs GPR:$reg3_out),
+                    (ins GPR:$reg1, GPR:$reg2, GPR:$reg3),
+                    "caxi [$reg1], $reg2, $reg3", []> {
+  bits<5> reg1;
+  bits<5> reg2;
+  bits<5> reg3;
+  let Constraints = "$reg3_out = $reg3";
+  let Inst{31-27} = reg3;
+  let Inst{26-16} = 0b00011101110;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = 0b111111;
+  let Inst{4-0}   = reg1;
+  let mayLoad = 1;
+  let mayStore = 1;
+  let hasSideEffects = 1;
+  let Defs = [PSW];
 }
 
 let Predicates = [HasG4MH] in {
@@ -2488,3 +2562,52 @@ def : Pat<(v4i32 (bitconvert (v4f32 WR:$src))),
           (COPY_TO_REGCLASS WR:$src, WR)>;
 
 } // Predicates = [HasSIMD]
+
+//===----------------------------------------------------------------------===//
+// RH850 Target Intrinsic Patterns
+//===----------------------------------------------------------------------===//
+
+def : Pat<(int_rh850_set1 GPR:$ptr, uimm3_timm:$bit3),
+          (SET1_imm uimm3_timm:$bit3, GPR:$ptr, 0)>;
+def : Pat<(int_rh850_set1 (add GPR:$ptr, simm16_imm:$disp), uimm3_timm:$bit3),
+          (SET1_imm uimm3_timm:$bit3, GPR:$ptr, simm16_imm:$disp)>;
+def : Pat<(int_rh850_clr1 GPR:$ptr, uimm3_timm:$bit3),
+          (CLR1_imm uimm3_timm:$bit3, GPR:$ptr, 0)>;
+def : Pat<(int_rh850_clr1 (add GPR:$ptr, simm16_imm:$disp), uimm3_timm:$bit3),
+          (CLR1_imm uimm3_timm:$bit3, GPR:$ptr, simm16_imm:$disp)>;
+def : Pat<(int_rh850_not1 GPR:$ptr, uimm3_timm:$bit3),
+          (NOT1_imm uimm3_timm:$bit3, GPR:$ptr, 0)>;
+def : Pat<(int_rh850_not1 (add GPR:$ptr, simm16_imm:$disp), uimm3_timm:$bit3),
+          (NOT1_imm uimm3_timm:$bit3, GPR:$ptr, simm16_imm:$disp)>;
+
+def : Pat<(int_rh850_caxi GPR:$ptr, GPR:$cmp, GPR:$newval),
+          (CAXI GPR:$ptr, GPR:$cmp, GPR:$newval)>;
+def : Pat<(int_rh850_ldlw GPR:$ptr), (LDL_W GPR:$ptr)>;
+def : Pat<(int_rh850_stcw GPR:$ptr, GPR:$val), (STC_W GPR:$val, GPR:$ptr)>;
+
+def : Pat<(int_rh850_stsr uimm5_timm:$regID, uimm5_timm:$selID),
+          (STSR uimm5_timm:$regID, uimm5_timm:$selID)>;
+def : Pat<(int_rh850_ldsr GPR:$val, uimm5_timm:$regID, uimm5_timm:$selID),
+          (LDSR GPR:$val, uimm5_timm:$regID, uimm5_timm:$selID)>;
+
+def : Pat<(int_rh850_di), (DI)>;
+def : Pat<(int_rh850_ei), (EI)>;
+def : Pat<(int_rh850_synci), (SYNCI)>;
+def : Pat<(int_rh850_syncm), (SYNCM)>;
+def : Pat<(int_rh850_syncp), (SYNCP)>;
+def : Pat<(int_rh850_synce), (SYNCE)>;
+def : Pat<(int_rh850_cll), (CLL)>;
+def : Pat<(int_rh850_nop), (NOP16)>;
+def : Pat<(int_rh850_halt), (HALT)>;
+def : Pat<(int_rh850_snooze), (SNOOZE)>;
+
+def : Pat<(int_rh850_bsw GPR:$v), (BSW32_r GPR:$v)>;
+def : Pat<(int_rh850_bsh GPR:$v), (BSH32_r GPR:$v)>;
+def : Pat<(int_rh850_hsw GPR:$v), (HSW32_r GPR:$v)>;
+def : Pat<(int_rh850_hsh GPR:$v), (HSH32_r GPR:$v)>;
+def : Pat<(int_rh850_sch0r GPR:$v), (SCH0R32_r GPR:$v)>;
+def : Pat<(int_rh850_sch1r GPR:$v), (SCH1R32_r GPR:$v)>;
+def : Pat<(int_rh850_sch0l GPR:$v), (SCH0L32_r GPR:$v)>;
+def : Pat<(int_rh850_sch1l GPR:$v), (SCH1L32_r GPR:$v)>;
+def : Pat<(int_rh850_satadd GPR:$a, GPR:$b), (SATADD32_rrr GPR:$a, GPR:$b)>;
+def : Pat<(int_rh850_satsub GPR:$a, GPR:$b), (SATSUB32_rrr GPR:$a, GPR:$b)>;

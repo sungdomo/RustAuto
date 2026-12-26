@@ -42,6 +42,270 @@ index e98592f62..97d75a569 100644
  def AVRSignal : InheritableAttr, TargetSpecificAttr<TargetAVR> {
    let Spellings = [GCC<"signal">];
    let Subjects = SubjectList<[Function]>;
+diff --git a/clang/include/clang/Basic/BuiltinsRH850.td b/clang/include/clang/Basic/BuiltinsRH850.td
+new file mode 100644
+index 000000000..48e356e06
+--- /dev/null
++++ b/clang/include/clang/Basic/BuiltinsRH850.td
+@@ -0,0 +1,92 @@
++//===--- BuiltinsRH850.td - RH850 Builtin function database -*- tablegen -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// This file defines the RH850-specific builtin function database, exposing both
++// canonical __builtin_rh850_* names and Renesas CC-RH compatible intrinsics.
++//
++//===----------------------------------------------------------------------===//
++
++include "clang/Basic/BuiltinsBase.td"
++
++class RH850Builtin<list<string> spellings, string prototype,
++                   string features = ""> : TargetBuiltin {
++  let Spellings = spellings;
++  let Prototype = prototype;
++  let Features = features;
++}
++
++// Bit manipulation, atomic, system register, barrier, and execution control
++let Attributes = [NoThrow] in {
++  def Set1 : RH850Builtin<["__builtin_rh850_set1", "__set1"],
++                          "void(void volatile*, _Constant unsigned int)">;
++  def Clr1 : RH850Builtin<["__builtin_rh850_clr1", "__clr1"],
++                          "void(void volatile*, _Constant unsigned int)">;
++  def Not1 : RH850Builtin<["__builtin_rh850_not1", "__not1"],
++                          "void(void volatile*, _Constant unsigned int)">;
++  def Tst1 : RH850Builtin<["__builtin_rh850_tst1", "__tst1"],
++                          "int(void const volatile*, _Constant unsigned int)">;
++
++  def Caxi : RH850Builtin<["__builtin_rh850_caxi", "__caxi"],
++                          "unsigned int(void volatile*, unsigned int, unsigned int)">;
++  def Ldlw : RH850Builtin<["__builtin_rh850_ldlw", "__ldlw"],
++                          "unsigned int(void const volatile*)">;
++  def Stcw : RH850Builtin<["__builtin_rh850_stcw", "__stcw"],
++                          "unsigned int(void volatile*, unsigned int)">;
++
++  // System register access:
++  //   __builtin_rh850_stsr(regID, selID) / __stsr_rh(regID, selID)
++  //   __stsr(regID)                      (selID = 0)
++  //   __builtin_rh850_ldsr(val, regID, selID)
++  //   __ldsr(regID, val)                 (selID = 0)
++  //   __ldsr_rh(regID, selID, val)
++  def Stsr : RH850Builtin<["__builtin_rh850_stsr", "__stsr_rh"],
++                          "unsigned int(_Constant unsigned int, _Constant unsigned int)">;
++  def Stsr0 : RH850Builtin<["__stsr"],
++                           "unsigned int(_Constant unsigned int)">;
++  def Ldsr : RH850Builtin<["__builtin_rh850_ldsr"],
++                          "void(unsigned int, _Constant unsigned int, _Constant unsigned int)">;
++  def Ldsr0 : RH850Builtin<["__ldsr"],
++                           "void(_Constant unsigned int, unsigned int)">;
++  def LdsrRh : RH850Builtin<["__ldsr_rh"],
++                            "void(_Constant unsigned int, _Constant unsigned int, unsigned int)">;
++
++  def Di : RH850Builtin<["__builtin_rh850_di", "__di", "__DI"], "void()">;
++  def Ei : RH850Builtin<["__builtin_rh850_ei", "__ei", "__EI"], "void()">;
++  def Synci : RH850Builtin<["__builtin_rh850_synci", "__synci"], "void()">;
++  def Syncm : RH850Builtin<["__builtin_rh850_syncm", "__syncm"], "void()">;
++  def Syncp : RH850Builtin<["__builtin_rh850_syncp", "__syncp"], "void()">;
++  def Synce : RH850Builtin<["__builtin_rh850_synce", "__synce"], "void()">;
++  def Cll : RH850Builtin<["__builtin_rh850_cll", "__cll"], "void()">;
++  def Nop : RH850Builtin<["__builtin_rh850_nop", "__nop"], "void()">;
++  def Halt : RH850Builtin<["__builtin_rh850_halt", "__halt"], "void()">;
++  def Snooze : RH850Builtin<["__builtin_rh850_snooze", "__snooze"], "void()">;
++}
++
++// Pure byte/halfword swap, bit search, and saturating arithmetic
++let Attributes = [NoThrow, Const] in {
++  def Bsw : RH850Builtin<["__builtin_rh850_bsw", "__bsw"],
++                         "unsigned int(unsigned int)">;
++  def Bsh : RH850Builtin<["__builtin_rh850_bsh", "__bsh"],
++                         "unsigned int(unsigned int)">;
++  def Hsw : RH850Builtin<["__builtin_rh850_hsw", "__hsw"],
++                         "unsigned int(unsigned int)">;
++  def Hsh : RH850Builtin<["__builtin_rh850_hsh", "__hsh"],
++                         "unsigned int(unsigned int)">;
++  def Sch0r : RH850Builtin<["__builtin_rh850_sch0r", "__sch0r"],
++                           "unsigned int(unsigned int)">;
++  def Sch1r : RH850Builtin<["__builtin_rh850_sch1r", "__sch1r"],
++                           "unsigned int(unsigned int)">;
++  def Sch0l : RH850Builtin<["__builtin_rh850_sch0l", "__sch0l"],
++                           "unsigned int(unsigned int)">;
++  def Sch1l : RH850Builtin<["__builtin_rh850_sch1l", "__sch1l"],
++                           "unsigned int(unsigned int)">;
++  def Satadd : RH850Builtin<["__builtin_rh850_satadd", "__satadd"],
++                            "int(int, int)">;
++  def Satsub : RH850Builtin<["__builtin_rh850_satsub", "__satsub"],
++                            "int(int, int)">;
++}
+diff --git a/clang/include/clang/Basic/BuiltinsTriCore.td b/clang/include/clang/Basic/BuiltinsTriCore.td
+new file mode 100644
+index 000000000..8f3fe138a
+--- /dev/null
++++ b/clang/include/clang/Basic/BuiltinsTriCore.td
+@@ -0,0 +1,104 @@
++//===- BuiltinsTriCore.td - TriCore Builtin database ------*- tablegen -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// This file defines the TriCore-specific builtin function database, exposing
++// HighTec-compatible __builtin_tricore_* names and TASKING-style intrinsics.
++//
++//===----------------------------------------------------------------------===//
++
++include "clang/Basic/BuiltinsBase.td"
++
++class TriCoreBuiltin<list<string> spellings, string prototype,
++                     string features = ""> : TargetBuiltin {
++  let Spellings = spellings;
++  let Prototype = prototype;
++  let Features = features;
++}
++
++// Pure bit-counting, math, saturation, CRC32, rotate, and bitfield builtins
++let Attributes = [NoThrow, Const] in {
++  def Clo : TriCoreBuiltin<["__builtin_tricore_clo", "__clo"],
++                           "unsigned int(unsigned int)">;
++  def Cls : TriCoreBuiltin<["__builtin_tricore_cls", "__cls"],
++                           "unsigned int(int)">;
++  def Clz : TriCoreBuiltin<["__builtin_tricore_clz", "__clz"],
++                           "unsigned int(int)">;
++  def Absdif : TriCoreBuiltin<["__builtin_tricore_absdif", "__absdif"],
++                              "int(int, int)">;
++  def Abss : TriCoreBuiltin<["__builtin_tricore_abss", "__abss"],
++                            "int(int)">;
++  def Abs : TriCoreBuiltin<["__builtin_tricore_abs", "__abs"],
++                           "int(int)">;
++  def Parity : TriCoreBuiltin<["__builtin_tricore_parity", "__parity"],
++                              "unsigned int(unsigned int)">;
++  def Rol : TriCoreBuiltin<["__builtin_tricore_rol", "__rol"],
++                           "unsigned int(unsigned int, unsigned int)">;
++  def Ror : TriCoreBuiltin<["__builtin_tricore_ror", "__ror"],
++                           "unsigned int(unsigned int, unsigned int)">;
++  def Min : TriCoreBuiltin<["__builtin_tricore_min", "__min"],
++                           "int(int, int)">;
++  def Max : TriCoreBuiltin<["__builtin_tricore_max", "__max"],
++                           "int(int, int)">;
++  def Minu : TriCoreBuiltin<["__builtin_tricore_minu", "__minu"],
++                            "unsigned int(unsigned int, unsigned int)">;
++  def Maxu : TriCoreBuiltin<["__builtin_tricore_maxu", "__maxu"],
++                            "unsigned int(unsigned int, unsigned int)">;
++  def Satb : TriCoreBuiltin<["__builtin_tricore_satb", "__satb"],
++                            "int(int)">;
++  def Satbu : TriCoreBuiltin<["__builtin_tricore_satbu", "__satbu"],
++                             "unsigned int(unsigned int)">;
++  def Sath : TriCoreBuiltin<["__builtin_tricore_sath", "__sath"],
++                            "int(int)">;
++  def Sathu : TriCoreBuiltin<["__builtin_tricore_sathu", "__sathu"],
++                             "unsigned int(unsigned int)">;
++  def Crc32 : TriCoreBuiltin<["__builtin_tricore_crc32", "__crc32"],
++                             "unsigned int(unsigned int, unsigned int)">;
++  def Extru : TriCoreBuiltin<["__builtin_tricore_extru", "__extru"],
++                             "unsigned int(unsigned int, _Constant unsigned int, _Constant unsigned int)">;
++  def Extr : TriCoreBuiltin<["__builtin_tricore_extr", "__extr"],
++                            "int(int, _Constant unsigned int, _Constant unsigned int)">;
++  def Ins : TriCoreBuiltin<["__builtin_tricore_ins", "__ins"],
++                           "unsigned int(unsigned int, _Constant unsigned int, unsigned int, _Constant unsigned int)">;
++  def Insn : TriCoreBuiltin<["__builtin_tricore_insn", "__insn"],
++                            "unsigned int(unsigned int, _Constant unsigned int, unsigned int, _Constant unsigned int)">;
++}
++
++// Core SFR access, barriers, interrupt/context control, and atomics
++let Attributes = [NoThrow] in {
++  def Mfcr : TriCoreBuiltin<["__builtin_tricore_mfcr", "__mfcr"],
++                            "unsigned int(_Constant unsigned int)">;
++  def Mtcr : TriCoreBuiltin<["__builtin_tricore_mtcr", "__mtcr"],
++                            "void(_Constant unsigned int, unsigned int)">;
++  def Isync : TriCoreBuiltin<["__builtin_tricore_isync", "__isync"], "void()">;
++  def Dsync : TriCoreBuiltin<["__builtin_tricore_dsync", "__dsync"], "void()">;
++  def Lsync : TriCoreBuiltin<["__builtin_tricore_lsync", "__lsync"], "void()", "tc18">;
++  def Nop : TriCoreBuiltin<["__builtin_tricore_nop", "__nop"], "void()">;
++  def Wait : TriCoreBuiltin<["__builtin_tricore_wait", "__wait"], "void()">;
++  def Debug : TriCoreBuiltin<["__builtin_tricore_debug", "__debug"], "void()">;
++  def Disable : TriCoreBuiltin<["__builtin_tricore_disable", "__disable"], "void()">;
++  def Enable : TriCoreBuiltin<["__builtin_tricore_enable", "__enable"], "void()">;
++  def DisableAndSave : TriCoreBuiltin<["__builtin_tricore_disable_and_save", "__disable_and_save"],
++                                      "unsigned int()">;
++  def Restore : TriCoreBuiltin<["__builtin_tricore_restore", "__restore"],
++                               "void(unsigned int)">;
++  def Svlcx : TriCoreBuiltin<["__builtin_tricore_svlcx", "__svlcx"], "void()">;
++  def Rslcx : TriCoreBuiltin<["__builtin_tricore_rslcx", "__rslcx"], "void()">;
++  def Bisr : TriCoreBuiltin<["__builtin_tricore_bisr", "__bisr"],
++                            "void(_Constant unsigned int)">;
++  def Syscall : TriCoreBuiltin<["__builtin_tricore_syscall", "__syscall"],
++                               "void(_Constant unsigned int)">;
++
++  def Ldmst : TriCoreBuiltin<["__builtin_tricore_ldmst", "__ldmst"],
++                             "void(void volatile*, unsigned int, unsigned int)">;
++  def Swap : TriCoreBuiltin<["__builtin_tricore_swap", "__swap"],
++                            "unsigned int(void volatile*, unsigned int)">;
++  def Cmpswap : TriCoreBuiltin<["__builtin_tricore_cmpswap", "__cmpAndSwap"],
++                               "unsigned int(void volatile*, unsigned int, unsigned int)">;
++  def Swapmskw : TriCoreBuiltin<["__builtin_tricore_swapmskw", "__swapmskw"],
++                                "unsigned int(void volatile*, unsigned int, unsigned int)">;
++}
+diff --git a/clang/include/clang/Basic/CMakeLists.txt b/clang/include/clang/Basic/CMakeLists.txt
+index cfd165e6f..0df549e76 100644
+--- a/clang/include/clang/Basic/CMakeLists.txt
++++ b/clang/include/clang/Basic/CMakeLists.txt
+@@ -106,10 +106,18 @@ clang_tablegen(BuiltinsNVPTX.inc -gen-clang-builtins
+   SOURCE BuiltinsNVPTX.td
+   TARGET ClangBuiltinsNVPTX)
+ 
++clang_tablegen(BuiltinsRH850.inc -gen-clang-builtins
++  SOURCE BuiltinsRH850.td
++  TARGET ClangBuiltinsRH850)
++
+ clang_tablegen(BuiltinsRISCV.inc -gen-clang-builtins
+   SOURCE BuiltinsRISCV.td
+   TARGET ClangBuiltinsRISCV)
+ 
++clang_tablegen(BuiltinsTriCore.inc -gen-clang-builtins
++  SOURCE BuiltinsTriCore.td
++  TARGET ClangBuiltinsTriCore)
++
+ clang_tablegen(BuiltinsSPIRVCommon.inc -gen-clang-builtins
+   SOURCE BuiltinsSPIRVCommon.td
+   TARGET ClangBuiltinsSPIRVCommon)
+diff --git a/clang/include/clang/Basic/TargetBuiltins.h b/clang/include/clang/Basic/TargetBuiltins.h
+index d5e8299f8..f30b0e67d 100644
+--- a/clang/include/clang/Basic/TargetBuiltins.h
++++ b/clang/include/clang/Basic/TargetBuiltins.h
+@@ -110,6 +110,28 @@ namespace clang {
+   };
+   }
+ 
++  /// RH850 builtins
++  namespace RH850 {
++  enum {
++    LastTIBuiltin = clang::Builtin::FirstTSBuiltin - 1,
++#define GET_BUILTIN_ENUMERATORS
++#include "clang/Basic/BuiltinsRH850.inc"
++#undef GET_BUILTIN_ENUMERATORS
++    LastTSBuiltin
++  };
++  }
++
++  /// TriCore builtins
++  namespace TriCore {
++  enum {
++    LastTIBuiltin = clang::Builtin::FirstTSBuiltin - 1,
++#define GET_BUILTIN_ENUMERATORS
++#include "clang/Basic/BuiltinsTriCore.inc"
++#undef GET_BUILTIN_ENUMERATORS
++    LastTSBuiltin
++  };
++  }
++
+   /// PPC builtins
+   namespace PPC {
+     enum {
 diff --git a/clang/lib/Basic/CMakeLists.txt b/clang/lib/Basic/CMakeLists.txt
 index adfc6ee32..21f4c42b2 100644
 --- a/clang/lib/Basic/CMakeLists.txt
@@ -93,10 +357,10 @@ index 263253918..bc580d59b 100644
      case llvm::Triple::Linux:
 diff --git a/clang/lib/Basic/Targets/RH850.cpp b/clang/lib/Basic/Targets/RH850.cpp
 new file mode 100644
-index 000000000..7c8a436a3
+index 000000000..520882f53
 --- /dev/null
 +++ b/clang/lib/Basic/Targets/RH850.cpp
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,169 @@
 +//===--- RH850.cpp - Implement RH850 target feature support ---------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -107,10 +371,30 @@ index 000000000..7c8a436a3
 +
 +#include "RH850.h"
 +#include "clang/Basic/MacroBuilder.h"
++#include "clang/Basic/TargetBuiltins.h"
 +#include "llvm/ADT/StringSwitch.h"
 +
 +using namespace clang;
 +using namespace clang::targets;
++
++static constexpr int NumBuiltins =
++    clang::RH850::LastTSBuiltin - Builtin::FirstTSBuiltin;
++
++#define GET_BUILTIN_STR_TABLE
++#include "clang/Basic/BuiltinsRH850.inc"
++#undef GET_BUILTIN_STR_TABLE
++
++static constexpr Builtin::Info BuiltinInfos[] = {
++#define GET_BUILTIN_INFOS
++#include "clang/Basic/BuiltinsRH850.inc"
++#undef GET_BUILTIN_INFOS
++};
++static_assert(std::size(BuiltinInfos) == NumBuiltins);
++
++llvm::SmallVector<Builtin::InfosShard>
++RH850TargetInfo::getTargetBuiltins() const {
++  return {{&BuiltinStrings, BuiltinInfos}};
++}
 +
 +const char *const RH850TargetInfo::GCCRegNames[] = {
 +    "r0",   "r1",   "r2",   "r3",   "r4",   "r5",   "r6",   "r7",
@@ -248,10 +532,10 @@ index 000000000..7c8a436a3
 +}
 diff --git a/clang/lib/Basic/Targets/RH850.h b/clang/lib/Basic/Targets/RH850.h
 new file mode 100644
-index 000000000..dad01b436
+index 000000000..5eb34b797
 --- /dev/null
 +++ b/clang/lib/Basic/Targets/RH850.h
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,96 @@
 +//===--- RH850.h - Declare RH850 target feature support ---------*- C++ -*-===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -309,9 +593,7 @@ index 000000000..dad01b436
 +  void getTargetDefines(const LangOptions &Opts,
 +                        MacroBuilder &Builder) const override;
 +
-+  llvm::SmallVector<Builtin::InfosShard> getTargetBuiltins() const override {
-+    return {};
-+  }
++  llvm::SmallVector<Builtin::InfosShard> getTargetBuiltins() const override;
 +
 +  bool isValidCPUName(StringRef Name) const override;
 +  bool setCPU(const std::string &Name) override;
@@ -352,10 +634,10 @@ index 000000000..dad01b436
 +#endif
 diff --git a/clang/lib/Basic/Targets/TriCore.cpp b/clang/lib/Basic/Targets/TriCore.cpp
 new file mode 100644
-index 000000000..0a91a200c
+index 000000000..aedc9fe94
 --- /dev/null
 +++ b/clang/lib/Basic/Targets/TriCore.cpp
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,127 @@
 +//===--- TriCore.cpp - Implement TriCore target feature support -----------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -366,10 +648,30 @@ index 000000000..0a91a200c
 +
 +#include "TriCore.h"
 +#include "clang/Basic/MacroBuilder.h"
++#include "clang/Basic/TargetBuiltins.h"
 +#include "llvm/ADT/StringSwitch.h"
 +
 +using namespace clang;
 +using namespace clang::targets;
++
++static constexpr int NumBuiltins =
++    clang::TriCore::LastTSBuiltin - Builtin::FirstTSBuiltin;
++
++#define GET_BUILTIN_STR_TABLE
++#include "clang/Basic/BuiltinsTriCore.inc"
++#undef GET_BUILTIN_STR_TABLE
++
++static constexpr Builtin::Info BuiltinInfos[] = {
++#define GET_BUILTIN_INFOS
++#include "clang/Basic/BuiltinsTriCore.inc"
++#undef GET_BUILTIN_INFOS
++};
++static_assert(std::size(BuiltinInfos) == NumBuiltins);
++
++llvm::SmallVector<Builtin::InfosShard>
++TriCoreTargetInfo::getTargetBuiltins() const {
++  return {{&BuiltinStrings, BuiltinInfos}};
++}
 +
 +const char *const TriCoreTargetInfo::GCCRegNames[] = {
 +    "d0",  "d1",  "d2",  "d3",  "d4",  "d5",  "d6",  "d7",
@@ -465,10 +767,10 @@ index 000000000..0a91a200c
 +}
 diff --git a/clang/lib/Basic/Targets/TriCore.h b/clang/lib/Basic/Targets/TriCore.h
 new file mode 100644
-index 000000000..9566046de
+index 000000000..951805013
 --- /dev/null
 +++ b/clang/lib/Basic/Targets/TriCore.h
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,94 @@
 +//===--- TriCore.h - Declare TriCore target feature support -----*- C++ -*-===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -522,9 +824,7 @@ index 000000000..9566046de
 +  void getTargetDefines(const LangOptions &Opts,
 +                        MacroBuilder &Builder) const override;
 +
-+  llvm::SmallVector<Builtin::InfosShard> getTargetBuiltins() const override {
-+    return {};
-+  }
++  llvm::SmallVector<Builtin::InfosShard> getTargetBuiltins() const override;
 +
 +  bool isValidCPUName(StringRef Name) const override;
 +  bool setCPU(const std::string &Name) override;
@@ -565,11 +865,38 @@ index 000000000..9566046de
 +} // namespace clang
 +
 +#endif
+diff --git a/clang/lib/CodeGen/CGBuiltin.cpp b/clang/lib/CodeGen/CGBuiltin.cpp
+index dd8ba79ed..55c6ec288 100644
+--- a/clang/lib/CodeGen/CGBuiltin.cpp
++++ b/clang/lib/CodeGen/CGBuiltin.cpp
+@@ -98,6 +98,10 @@ static Value *EmitTargetArchBuiltinExpr(CodeGenFunction *CGF,
+     return CGF->EmitBPFBuiltinExpr(BuiltinID, E);
+   case llvm::Triple::dxil:
+     return CGF->EmitDirectXBuiltinExpr(BuiltinID, E);
++  case llvm::Triple::rh850:
++    return CGF->EmitRH850BuiltinExpr(BuiltinID, E);
++  case llvm::Triple::tricore:
++    return CGF->EmitTriCoreBuiltinExpr(BuiltinID, E);
+   case llvm::Triple::x86:
+   case llvm::Triple::x86_64:
+     return CGF->EmitX86BuiltinExpr(BuiltinID, E);
 diff --git a/clang/lib/CodeGen/CMakeLists.txt b/clang/lib/CodeGen/CMakeLists.txt
-index dbbc35b37..8710beae6 100644
+index dbbc35b37..d49d73b50 100644
 --- a/clang/lib/CodeGen/CMakeLists.txt
 +++ b/clang/lib/CodeGen/CMakeLists.txt
-@@ -146,11 +146,13 @@ add_clang_library(clangCodeGen
+@@ -124,9 +124,11 @@ add_clang_library(clangCodeGen
+   TargetBuiltins/Hexagon.cpp
+   TargetBuiltins/NVPTX.cpp
+   TargetBuiltins/PPC.cpp
++  TargetBuiltins/RH850.cpp
+   TargetBuiltins/RISCV.cpp
+   TargetBuiltins/SPIR.cpp
+   TargetBuiltins/SystemZ.cpp
++  TargetBuiltins/TriCore.cpp
+   TargetBuiltins/WebAssembly.cpp
+   TargetBuiltins/X86.cpp
+   TargetInfo.cpp
+@@ -146,11 +148,13 @@ add_clang_library(clangCodeGen
    Targets/Mips.cpp
    Targets/NVPTX.cpp
    Targets/PPC.cpp
@@ -583,6 +910,19 @@ index dbbc35b37..8710beae6 100644
    Targets/VE.cpp
    Targets/WebAssembly.cpp
    Targets/X86.cpp
+diff --git a/clang/lib/CodeGen/CodeGenFunction.h b/clang/lib/CodeGen/CodeGenFunction.h
+index 13c8f2002..4e7b9821a 100644
+--- a/clang/lib/CodeGen/CodeGenFunction.h
++++ b/clang/lib/CodeGen/CodeGenFunction.h
+@@ -4902,6 +4902,8 @@ public:
+   getSpecConstantFunction(const clang::QualType &SpecConstantType);
+ 
+   llvm::Value *EmitDirectXBuiltinExpr(unsigned BuiltinID, const CallExpr *E);
++  llvm::Value *EmitRH850BuiltinExpr(unsigned BuiltinID, const CallExpr *E);
++  llvm::Value *EmitTriCoreBuiltinExpr(unsigned BuiltinID, const CallExpr *E);
+   llvm::Value *EmitSPIRVBuiltinExpr(unsigned BuiltinID, const CallExpr *E);
+   llvm::Value *EmitScalarOrConstFoldImmArg(unsigned ICEArguments, unsigned Idx,
+                                            const CallExpr *E);
 diff --git a/clang/lib/CodeGen/CodeGenModule.cpp b/clang/lib/CodeGen/CodeGenModule.cpp
 index 85ed38f14..7b05fcbdb 100644
 --- a/clang/lib/CodeGen/CodeGenModule.cpp
@@ -600,6 +940,388 @@ index 85ed38f14..7b05fcbdb 100644
    case llvm::Triple::riscv32:
    case llvm::Triple::riscv64: {
      StringRef ABIStr = Target.getABI();
+diff --git a/clang/lib/CodeGen/TargetBuiltins/RH850.cpp b/clang/lib/CodeGen/TargetBuiltins/RH850.cpp
+new file mode 100644
+index 000000000..e4198cac3
+--- /dev/null
++++ b/clang/lib/CodeGen/TargetBuiltins/RH850.cpp
+@@ -0,0 +1,162 @@
++//===--------- RH850.cpp - Emit LLVM Code for RH850 builtins --------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "CodeGenFunction.h"
++#include "clang/Basic/TargetBuiltins.h"
++#include "llvm/IR/Intrinsics.h"
++#include "llvm/IR/IntrinsicsRH850.h"
++
++using namespace clang;
++using namespace CodeGen;
++using namespace llvm;
++
++Value *CodeGenFunction::EmitRH850BuiltinExpr(unsigned BuiltinID,
++                                             const CallExpr *E) {
++  auto emitConstI32 = [&](unsigned Idx) -> Value * {
++    return Builder.getInt32(
++        E->getArg(Idx)->EvaluateKnownConstInt(getContext()).getZExtValue());
++  };
++
++  auto emitVoid0 = [&](Intrinsic::ID ID) -> Value * {
++    return Builder.CreateIntrinsic(ID, {}, ArrayRef<Value *>{});
++  };
++
++  auto emitUnaryI32 = [&](Intrinsic::ID ID) -> Value * {
++    return Builder.CreateIntrinsic(ID, {}, {EmitScalarExpr(E->getArg(0))});
++  };
++
++  auto emitBinaryI32 = [&](Intrinsic::ID ID) -> Value * {
++    return Builder.CreateIntrinsic(
++        ID, {}, {EmitScalarExpr(E->getArg(0)), EmitScalarExpr(E->getArg(1))});
++  };
++
++  switch (BuiltinID) {
++  case RH850::BI__builtin_rh850_set1:
++  case RH850::BI__set1:
++    return Builder.CreateIntrinsic(
++        Intrinsic::rh850_set1, {},
++        {EmitScalarExpr(E->getArg(0)), emitConstI32(1)});
++  case RH850::BI__builtin_rh850_clr1:
++  case RH850::BI__clr1:
++    return Builder.CreateIntrinsic(
++        Intrinsic::rh850_clr1, {},
++        {EmitScalarExpr(E->getArg(0)), emitConstI32(1)});
++  case RH850::BI__builtin_rh850_not1:
++  case RH850::BI__not1:
++    return Builder.CreateIntrinsic(
++        Intrinsic::rh850_not1, {},
++        {EmitScalarExpr(E->getArg(0)), emitConstI32(1)});
++  case RH850::BI__builtin_rh850_tst1:
++  case RH850::BI__tst1:
++    return Builder.CreateIntrinsic(
++        Intrinsic::rh850_tst1, {},
++        {EmitScalarExpr(E->getArg(0)), emitConstI32(1)});
++
++  case RH850::BI__builtin_rh850_caxi:
++  case RH850::BI__caxi:
++    return Builder.CreateIntrinsic(
++        Intrinsic::rh850_caxi, {},
++        {EmitScalarExpr(E->getArg(0)), EmitScalarExpr(E->getArg(1)),
++         EmitScalarExpr(E->getArg(2))});
++  case RH850::BI__builtin_rh850_ldlw:
++  case RH850::BI__ldlw:
++    return Builder.CreateIntrinsic(Intrinsic::rh850_ldlw, {},
++                                   {EmitScalarExpr(E->getArg(0))});
++  case RH850::BI__builtin_rh850_stcw:
++  case RH850::BI__stcw:
++    return Builder.CreateIntrinsic(
++        Intrinsic::rh850_stcw, {},
++        {EmitScalarExpr(E->getArg(0)), EmitScalarExpr(E->getArg(1))});
++
++  case RH850::BI__builtin_rh850_stsr:
++  case RH850::BI__stsr_rh:
++    return Builder.CreateIntrinsic(Intrinsic::rh850_stsr, {},
++                                   {emitConstI32(0), emitConstI32(1)});
++  case RH850::BI__stsr:
++    return Builder.CreateIntrinsic(Intrinsic::rh850_stsr, {},
++                                   {emitConstI32(0), Builder.getInt32(0)});
++  case RH850::BI__builtin_rh850_ldsr:
++    return Builder.CreateIntrinsic(
++        Intrinsic::rh850_ldsr, {},
++        {EmitScalarExpr(E->getArg(0)), emitConstI32(1), emitConstI32(2)});
++  case RH850::BI__ldsr:
++    return Builder.CreateIntrinsic(
++        Intrinsic::rh850_ldsr, {},
++        {EmitScalarExpr(E->getArg(1)), emitConstI32(0), Builder.getInt32(0)});
++  case RH850::BI__ldsr_rh:
++    return Builder.CreateIntrinsic(
++        Intrinsic::rh850_ldsr, {},
++        {EmitScalarExpr(E->getArg(2)), emitConstI32(0), emitConstI32(1)});
++
++  case RH850::BI__builtin_rh850_di:
++  case RH850::BI__di:
++  case RH850::BI__DI:
++    return emitVoid0(Intrinsic::rh850_di);
++  case RH850::BI__builtin_rh850_ei:
++  case RH850::BI__ei:
++  case RH850::BI__EI:
++    return emitVoid0(Intrinsic::rh850_ei);
++  case RH850::BI__builtin_rh850_synci:
++  case RH850::BI__synci:
++    return emitVoid0(Intrinsic::rh850_synci);
++  case RH850::BI__builtin_rh850_syncm:
++  case RH850::BI__syncm:
++    return emitVoid0(Intrinsic::rh850_syncm);
++  case RH850::BI__builtin_rh850_syncp:
++  case RH850::BI__syncp:
++    return emitVoid0(Intrinsic::rh850_syncp);
++  case RH850::BI__builtin_rh850_synce:
++  case RH850::BI__synce:
++    return emitVoid0(Intrinsic::rh850_synce);
++  case RH850::BI__builtin_rh850_cll:
++  case RH850::BI__cll:
++    return emitVoid0(Intrinsic::rh850_cll);
++  case RH850::BI__builtin_rh850_nop:
++  case RH850::BI__nop:
++    return emitVoid0(Intrinsic::rh850_nop);
++  case RH850::BI__builtin_rh850_halt:
++  case RH850::BI__halt:
++    return emitVoid0(Intrinsic::rh850_halt);
++  case RH850::BI__builtin_rh850_snooze:
++  case RH850::BI__snooze:
++    return emitVoid0(Intrinsic::rh850_snooze);
++
++  case RH850::BI__builtin_rh850_bsw:
++  case RH850::BI__bsw:
++    return emitUnaryI32(Intrinsic::rh850_bsw);
++  case RH850::BI__builtin_rh850_bsh:
++  case RH850::BI__bsh:
++    return emitUnaryI32(Intrinsic::rh850_bsh);
++  case RH850::BI__builtin_rh850_hsw:
++  case RH850::BI__hsw:
++    return emitUnaryI32(Intrinsic::rh850_hsw);
++  case RH850::BI__builtin_rh850_hsh:
++  case RH850::BI__hsh:
++    return emitUnaryI32(Intrinsic::rh850_hsh);
++  case RH850::BI__builtin_rh850_sch0r:
++  case RH850::BI__sch0r:
++    return emitUnaryI32(Intrinsic::rh850_sch0r);
++  case RH850::BI__builtin_rh850_sch1r:
++  case RH850::BI__sch1r:
++    return emitUnaryI32(Intrinsic::rh850_sch1r);
++  case RH850::BI__builtin_rh850_sch0l:
++  case RH850::BI__sch0l:
++    return emitUnaryI32(Intrinsic::rh850_sch0l);
++  case RH850::BI__builtin_rh850_sch1l:
++  case RH850::BI__sch1l:
++    return emitUnaryI32(Intrinsic::rh850_sch1l);
++  case RH850::BI__builtin_rh850_satadd:
++  case RH850::BI__satadd:
++    return emitBinaryI32(Intrinsic::rh850_satadd);
++  case RH850::BI__builtin_rh850_satsub:
++  case RH850::BI__satsub:
++    return emitBinaryI32(Intrinsic::rh850_satsub);
++  default:
++    return nullptr;
++  }
++}
+diff --git a/clang/lib/CodeGen/TargetBuiltins/TriCore.cpp b/clang/lib/CodeGen/TargetBuiltins/TriCore.cpp
+new file mode 100644
+index 000000000..7317da3f9
+--- /dev/null
++++ b/clang/lib/CodeGen/TargetBuiltins/TriCore.cpp
+@@ -0,0 +1,208 @@
++//===--------- TriCore.cpp - Emit LLVM Code for TriCore builtins ----------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "CodeGenFunction.h"
++#include "clang/Basic/TargetBuiltins.h"
++#include "llvm/IR/Intrinsics.h"
++#include "llvm/IR/IntrinsicsTriCore.h"
++
++using namespace clang;
++using namespace CodeGen;
++using namespace llvm;
++
++Value *CodeGenFunction::EmitTriCoreBuiltinExpr(unsigned BuiltinID,
++                                               const CallExpr *E) {
++  auto emitConstI32 = [&](unsigned Idx) -> Value * {
++    return Builder.getInt32(
++        E->getArg(Idx)->EvaluateKnownConstInt(getContext()).getZExtValue());
++  };
++
++  auto emitVoid0 = [&](Intrinsic::ID ID) -> Value * {
++    return Builder.CreateIntrinsic(ID, {}, ArrayRef<Value *>{});
++  };
++
++  auto emitUnaryI32 = [&](Intrinsic::ID ID) -> Value * {
++    return Builder.CreateIntrinsic(ID, {}, {EmitScalarExpr(E->getArg(0))});
++  };
++
++  auto emitBinaryI32 = [&](Intrinsic::ID ID) -> Value * {
++    return Builder.CreateIntrinsic(
++        ID, {}, {EmitScalarExpr(E->getArg(0)), EmitScalarExpr(E->getArg(1))});
++  };
++
++  switch (BuiltinID) {
++  case TriCore::BI__builtin_tricore_clo:
++  case TriCore::BI__clo:
++    return emitUnaryI32(Intrinsic::tricore_clo);
++  case TriCore::BI__builtin_tricore_cls:
++  case TriCore::BI__cls:
++    return emitUnaryI32(Intrinsic::tricore_cls);
++  case TriCore::BI__builtin_tricore_clz:
++  case TriCore::BI__clz:
++    return emitUnaryI32(Intrinsic::tricore_clz);
++  case TriCore::BI__builtin_tricore_absdif:
++  case TriCore::BI__absdif:
++    return emitBinaryI32(Intrinsic::tricore_absdif);
++  case TriCore::BI__builtin_tricore_abss:
++  case TriCore::BI__abss:
++    return emitUnaryI32(Intrinsic::tricore_abss);
++  case TriCore::BI__builtin_tricore_abs:
++  case TriCore::BI__abs:
++    return emitUnaryI32(Intrinsic::tricore_abs);
++  case TriCore::BI__builtin_tricore_parity:
++  case TriCore::BI__parity:
++    return emitUnaryI32(Intrinsic::tricore_parity);
++  case TriCore::BI__builtin_tricore_rol:
++  case TriCore::BI__rol: {
++    Value *Val = EmitScalarExpr(E->getArg(0));
++    Value *Amt = EmitScalarExpr(E->getArg(1));
++    return Builder.CreateIntrinsic(Intrinsic::fshl, {Int32Ty}, {Val, Val, Amt});
++  }
++  case TriCore::BI__builtin_tricore_ror:
++  case TriCore::BI__ror: {
++    Value *Val = EmitScalarExpr(E->getArg(0));
++    Value *Amt = EmitScalarExpr(E->getArg(1));
++    return Builder.CreateIntrinsic(Intrinsic::fshr, {Int32Ty}, {Val, Val, Amt});
++  }
++  case TriCore::BI__builtin_tricore_min:
++  case TriCore::BI__min:
++    return emitBinaryI32(Intrinsic::tricore_min);
++  case TriCore::BI__builtin_tricore_max:
++  case TriCore::BI__max:
++    return emitBinaryI32(Intrinsic::tricore_max);
++  case TriCore::BI__builtin_tricore_minu:
++  case TriCore::BI__minu:
++    return emitBinaryI32(Intrinsic::tricore_minu);
++  case TriCore::BI__builtin_tricore_maxu:
++  case TriCore::BI__maxu:
++    return emitBinaryI32(Intrinsic::tricore_maxu);
++  case TriCore::BI__builtin_tricore_satb:
++  case TriCore::BI__satb:
++    return emitUnaryI32(Intrinsic::tricore_satb);
++  case TriCore::BI__builtin_tricore_satbu:
++  case TriCore::BI__satbu:
++    return emitUnaryI32(Intrinsic::tricore_satbu);
++  case TriCore::BI__builtin_tricore_sath:
++  case TriCore::BI__sath:
++    return emitUnaryI32(Intrinsic::tricore_sath);
++  case TriCore::BI__builtin_tricore_sathu:
++  case TriCore::BI__sathu:
++    return emitUnaryI32(Intrinsic::tricore_sathu);
++  case TriCore::BI__builtin_tricore_crc32:
++  case TriCore::BI__crc32:
++    return emitBinaryI32(Intrinsic::tricore_crc32);
++  case TriCore::BI__builtin_tricore_extru:
++  case TriCore::BI__extru:
++    return Builder.CreateIntrinsic(
++        Intrinsic::tricore_extru, {},
++        {EmitScalarExpr(E->getArg(0)), emitConstI32(1), emitConstI32(2)});
++  case TriCore::BI__builtin_tricore_extr:
++  case TriCore::BI__extr:
++    return Builder.CreateIntrinsic(
++        Intrinsic::tricore_extr, {},
++        {EmitScalarExpr(E->getArg(0)), emitConstI32(1), emitConstI32(2)});
++  case TriCore::BI__builtin_tricore_ins:
++  case TriCore::BI__ins:
++    return Builder.CreateIntrinsic(
++        Intrinsic::tricore_ins, {},
++        {EmitScalarExpr(E->getArg(0)), emitConstI32(1),
++         EmitScalarExpr(E->getArg(2)), emitConstI32(3)});
++  case TriCore::BI__builtin_tricore_insn:
++  case TriCore::BI__insn:
++    return Builder.CreateIntrinsic(
++        Intrinsic::tricore_insn, {},
++        {EmitScalarExpr(E->getArg(0)), emitConstI32(1),
++         EmitScalarExpr(E->getArg(2)), emitConstI32(3)});
++
++  case TriCore::BI__builtin_tricore_mfcr:
++  case TriCore::BI__mfcr:
++    return Builder.CreateIntrinsic(Intrinsic::tricore_mfcr, {},
++                                   {emitConstI32(0)});
++  case TriCore::BI__builtin_tricore_mtcr:
++  case TriCore::BI__mtcr:
++    return Builder.CreateIntrinsic(
++        Intrinsic::tricore_mtcr, {},
++        {emitConstI32(0), EmitScalarExpr(E->getArg(1))});
++  case TriCore::BI__builtin_tricore_isync:
++  case TriCore::BI__isync:
++    return emitVoid0(Intrinsic::tricore_isync);
++  case TriCore::BI__builtin_tricore_dsync:
++  case TriCore::BI__dsync:
++    return emitVoid0(Intrinsic::tricore_dsync);
++  case TriCore::BI__builtin_tricore_lsync:
++  case TriCore::BI__lsync:
++    return emitVoid0(Intrinsic::tricore_lsync);
++  case TriCore::BI__builtin_tricore_nop:
++  case TriCore::BI__nop:
++    return emitVoid0(Intrinsic::tricore_nop);
++  case TriCore::BI__builtin_tricore_wait:
++  case TriCore::BI__wait:
++    return emitVoid0(Intrinsic::tricore_wait);
++  case TriCore::BI__builtin_tricore_debug:
++  case TriCore::BI__debug:
++    return emitVoid0(Intrinsic::tricore_debug);
++  case TriCore::BI__builtin_tricore_disable:
++  case TriCore::BI__disable:
++    return emitVoid0(Intrinsic::tricore_disable);
++  case TriCore::BI__builtin_tricore_enable:
++  case TriCore::BI__enable:
++    return emitVoid0(Intrinsic::tricore_enable);
++  case TriCore::BI__builtin_tricore_disable_and_save:
++  case TriCore::BI__disable_and_save:
++    return emitVoid0(Intrinsic::tricore_disable_and_save);
++  case TriCore::BI__builtin_tricore_restore:
++  case TriCore::BI__restore:
++    return emitUnaryI32(Intrinsic::tricore_restore);
++  case TriCore::BI__builtin_tricore_svlcx:
++  case TriCore::BI__svlcx:
++    return emitVoid0(Intrinsic::tricore_svlcx);
++  case TriCore::BI__builtin_tricore_rslcx:
++  case TriCore::BI__rslcx:
++    return emitVoid0(Intrinsic::tricore_rslcx);
++  case TriCore::BI__builtin_tricore_bisr:
++  case TriCore::BI__bisr:
++    return Builder.CreateIntrinsic(Intrinsic::tricore_bisr, {},
++                                   {emitConstI32(0)});
++  case TriCore::BI__builtin_tricore_syscall:
++  case TriCore::BI__syscall:
++    return Builder.CreateIntrinsic(Intrinsic::tricore_syscall, {},
++                                   {emitConstI32(0)});
++
++  case TriCore::BI__builtin_tricore_ldmst:
++  case TriCore::BI__ldmst: {
++    Value *Ptr = EmitScalarExpr(E->getArg(0));
++    Value *Mask = EmitScalarExpr(E->getArg(1));
++    Value *Val = EmitScalarExpr(E->getArg(2));
++    return Builder.CreateIntrinsic(Intrinsic::tricore_ldmst, {},
++                                   {Ptr, Val, Mask});
++  }
++  case TriCore::BI__builtin_tricore_swap:
++  case TriCore::BI__swap:
++    return Builder.CreateIntrinsic(
++        Intrinsic::tricore_swap, {},
++        {EmitScalarExpr(E->getArg(0)), EmitScalarExpr(E->getArg(1))});
++  case TriCore::BI__builtin_tricore_cmpswap:
++  case TriCore::BI__cmpAndSwap: {
++    Value *Ptr = EmitScalarExpr(E->getArg(0));
++    Value *Val = EmitScalarExpr(E->getArg(1));
++    Value *Cmp = EmitScalarExpr(E->getArg(2));
++    return Builder.CreateIntrinsic(Intrinsic::tricore_cmpswap, {},
++                                   {Ptr, Val, Cmp});
++  }
++  case TriCore::BI__builtin_tricore_swapmskw:
++  case TriCore::BI__swapmskw: {
++    Value *Ptr = EmitScalarExpr(E->getArg(0));
++    Value *Val = EmitScalarExpr(E->getArg(1));
++    Value *Mask = EmitScalarExpr(E->getArg(2));
++    return Builder.CreateIntrinsic(Intrinsic::tricore_swapmskw, {},
++                                   {Ptr, Val, Mask});
++  }
++  default:
++    return nullptr;
++  }
++}
 diff --git a/clang/lib/CodeGen/TargetInfo.h b/clang/lib/CodeGen/TargetInfo.h
 index db06584d7..781db428e 100644
 --- a/clang/lib/CodeGen/TargetInfo.h
@@ -1029,6 +1751,97 @@ index 10a1a412e..8434ea902 100644
    case llvm::Triple::m68k:
      return m68k::getM68kTargetCPU(Args);
  
+diff --git a/clang/lib/Sema/SemaChecking.cpp b/clang/lib/Sema/SemaChecking.cpp
+index 77246a5d6..b87570b3e 100644
+--- a/clang/lib/Sema/SemaChecking.cpp
++++ b/clang/lib/Sema/SemaChecking.cpp
+@@ -53,6 +53,7 @@
+ #include "clang/Basic/SourceManager.h"
+ #include "clang/Basic/Specifiers.h"
+ #include "clang/Basic/SyncScope.h"
++#include "clang/Basic/TargetBuiltins.h"
+ #include "clang/Basic/TargetInfo.h"
+ #include "clang/Basic/TypeTraits.h"
+ #include "clang/Lex/Lexer.h" // TODO: Extract static functions to fix layering.
+@@ -2069,6 +2070,67 @@ CheckBuiltinTargetInSupported(Sema &S, CallExpr *TheCall,
+ static void CheckNonNullArgument(Sema &S, const Expr *ArgExpr,
+                                  SourceLocation CallSiteLoc);
+ 
++static bool checkRH850BuiltinFunctionCall(Sema &S, unsigned BuiltinID,
++                                          CallExpr *TheCall) {
++  switch (BuiltinID) {
++  case RH850::BI__builtin_rh850_set1:
++  case RH850::BI__set1:
++  case RH850::BI__builtin_rh850_clr1:
++  case RH850::BI__clr1:
++  case RH850::BI__builtin_rh850_not1:
++  case RH850::BI__not1:
++  case RH850::BI__builtin_rh850_tst1:
++  case RH850::BI__tst1:
++    return S.BuiltinConstantArgRange(TheCall, 1, 0, 7);
++  case RH850::BI__builtin_rh850_stsr:
++  case RH850::BI__stsr_rh:
++    return S.BuiltinConstantArgRange(TheCall, 0, 0, 31) ||
++           S.BuiltinConstantArgRange(TheCall, 1, 0, 31);
++  case RH850::BI__stsr:
++  case RH850::BI__ldsr:
++    return S.BuiltinConstantArgRange(TheCall, 0, 0, 31);
++  case RH850::BI__builtin_rh850_ldsr:
++    return S.BuiltinConstantArgRange(TheCall, 1, 0, 31) ||
++           S.BuiltinConstantArgRange(TheCall, 2, 0, 31);
++  case RH850::BI__ldsr_rh:
++    return S.BuiltinConstantArgRange(TheCall, 0, 0, 31) ||
++           S.BuiltinConstantArgRange(TheCall, 1, 0, 31);
++  default:
++    return false;
++  }
++}
++
++static bool checkTriCoreBuiltinFunctionCall(Sema &S, unsigned BuiltinID,
++                                            CallExpr *TheCall) {
++  switch (BuiltinID) {
++  case TriCore::BI__builtin_tricore_mfcr:
++  case TriCore::BI__mfcr:
++  case TriCore::BI__builtin_tricore_mtcr:
++  case TriCore::BI__mtcr:
++    return S.BuiltinConstantArgRange(TheCall, 0, 0, 0xFFFF);
++  case TriCore::BI__builtin_tricore_extru:
++  case TriCore::BI__extru:
++  case TriCore::BI__builtin_tricore_extr:
++  case TriCore::BI__extr:
++    return S.BuiltinConstantArgRange(TheCall, 1, 0, 31) ||
++           S.BuiltinConstantArgRange(TheCall, 2, 0, 31);
++  case TriCore::BI__builtin_tricore_ins:
++  case TriCore::BI__ins:
++  case TriCore::BI__builtin_tricore_insn:
++  case TriCore::BI__insn:
++    return S.BuiltinConstantArgRange(TheCall, 1, 0, 31) ||
++           S.BuiltinConstantArgRange(TheCall, 3, 0, 31);
++  case TriCore::BI__builtin_tricore_bisr:
++  case TriCore::BI__bisr:
++    return S.BuiltinConstantArgRange(TheCall, 0, 0, 255);
++  case TriCore::BI__builtin_tricore_syscall:
++  case TriCore::BI__syscall:
++    return S.BuiltinConstantArgRange(TheCall, 0, 0, 511);
++  default:
++    return false;
++  }
++}
++
+ bool Sema::CheckTSBuiltinFunctionCall(const TargetInfo &TI, unsigned BuiltinID,
+                                       CallExpr *TheCall) {
+   switch (TI.getTriple().getArch()) {
+@@ -2076,6 +2138,10 @@ bool Sema::CheckTSBuiltinFunctionCall(const TargetInfo &TI, unsigned BuiltinID,
+     // Some builtins don't require additional checking, so just consider these
+     // acceptable.
+     return false;
++  case llvm::Triple::rh850:
++    return checkRH850BuiltinFunctionCall(*this, BuiltinID, TheCall);
++  case llvm::Triple::tricore:
++    return checkTriCoreBuiltinFunctionCall(*this, BuiltinID, TheCall);
+   case llvm::Triple::arm:
+   case llvm::Triple::armeb:
+   case llvm::Triple::thumb:
 diff --git a/clang/lib/Sema/SemaDeclAttr.cpp b/clang/lib/Sema/SemaDeclAttr.cpp
 index 3f0ea5c8f..8988d1694 100644
 --- a/clang/lib/Sema/SemaDeclAttr.cpp
@@ -1883,6 +2696,241 @@ index 000000000..c18e158a4
 +ELF_RELOC(R_TRICORE_16S2,    83)
 +ELF_RELOC(R_TRICORE_16S3,    84)
 +ELF_RELOC(R_TRICORE_PCXI,    85)
+diff --git a/llvm/include/llvm/IR/CMakeLists.txt b/llvm/include/llvm/IR/CMakeLists.txt
+index c5c4cc4d2..3df8a3519 100644
+--- a/llvm/include/llvm/IR/CMakeLists.txt
++++ b/llvm/include/llvm/IR/CMakeLists.txt
+@@ -18,9 +18,11 @@ tablegen(LLVM IntrinsicsMips.h -gen-intrinsic-enums -intrinsic-prefix=mips)
+ tablegen(LLVM IntrinsicsNVPTX.h -gen-intrinsic-enums -intrinsic-prefix=nvvm)
+ tablegen(LLVM IntrinsicsPowerPC.h -gen-intrinsic-enums -intrinsic-prefix=ppc)
+ tablegen(LLVM IntrinsicsR600.h -gen-intrinsic-enums -intrinsic-prefix=r600)
++tablegen(LLVM IntrinsicsRH850.h -gen-intrinsic-enums -intrinsic-prefix=rh850)
+ tablegen(LLVM IntrinsicsRISCV.h -gen-intrinsic-enums -intrinsic-prefix=riscv)
+ tablegen(LLVM IntrinsicsSPIRV.h -gen-intrinsic-enums -intrinsic-prefix=spv)
+ tablegen(LLVM IntrinsicsS390.h -gen-intrinsic-enums -intrinsic-prefix=s390)
++tablegen(LLVM IntrinsicsTriCore.h -gen-intrinsic-enums -intrinsic-prefix=tricore)
+ tablegen(LLVM IntrinsicsWebAssembly.h -gen-intrinsic-enums -intrinsic-prefix=wasm)
+ tablegen(LLVM IntrinsicsX86.h -gen-intrinsic-enums -intrinsic-prefix=x86)
+ tablegen(LLVM IntrinsicsXCore.h -gen-intrinsic-enums -intrinsic-prefix=xcore)
+diff --git a/llvm/include/llvm/IR/Intrinsics.td b/llvm/include/llvm/IR/Intrinsics.td
+index 1c63b4eb9..53bc861a5 100644
+--- a/llvm/include/llvm/IR/Intrinsics.td
++++ b/llvm/include/llvm/IR/Intrinsics.td
+@@ -2977,5 +2977,7 @@ include "llvm/IR/IntrinsicsSPIRV.td"
+ include "llvm/IR/IntrinsicsVE.td"
+ include "llvm/IR/IntrinsicsDirectX.td"
+ include "llvm/IR/IntrinsicsLoongArch.td"
++include "llvm/IR/IntrinsicsRH850.td"
++include "llvm/IR/IntrinsicsTriCore.td"
+ 
+ #endif // TEST_INTRINSICS_SUPPRESS_DEFS
+diff --git a/llvm/include/llvm/IR/IntrinsicsRH850.td b/llvm/include/llvm/IR/IntrinsicsRH850.td
+new file mode 100644
+index 000000000..cc4e0f7e7
+--- /dev/null
++++ b/llvm/include/llvm/IR/IntrinsicsRH850.td
+@@ -0,0 +1,76 @@
++//===- IntrinsicsRH850.td - Defines RH850 intrinsics -------*- tablegen -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// This file defines all of the RH850-specific intrinsics.
++//
++//===----------------------------------------------------------------------===//
++
++let TargetPrefix = "rh850" in {
++  // Bit manipulation instructions (modify memory & PSW.Z; keep side effects)
++  def int_rh850_set1 : Intrinsic<[], [llvm_ptr_ty, llvm_i32_ty],
++                                 [IntrHasSideEffects, ImmArg<ArgIndex<1>>]>;
++  def int_rh850_clr1 : Intrinsic<[], [llvm_ptr_ty, llvm_i32_ty],
++                                 [IntrHasSideEffects, ImmArg<ArgIndex<1>>]>;
++  def int_rh850_not1 : Intrinsic<[], [llvm_ptr_ty, llvm_i32_ty],
++                                 [IntrHasSideEffects, ImmArg<ArgIndex<1>>]>;
++  def int_rh850_tst1 : Intrinsic<[llvm_i32_ty], [llvm_ptr_ty, llvm_i32_ty],
++                                 [IntrHasSideEffects, ImmArg<ArgIndex<1>>]>;
++
++  // Atomic & LL/SC instructions
++  def int_rh850_caxi : Intrinsic<[llvm_i32_ty],
++                                 [llvm_ptr_ty, llvm_i32_ty, llvm_i32_ty],
++                                 [IntrHasSideEffects]>;
++  def int_rh850_ldlw : Intrinsic<[llvm_i32_ty], [llvm_ptr_ty],
++                                 [IntrHasSideEffects]>;
++  def int_rh850_stcw : Intrinsic<[llvm_i32_ty], [llvm_ptr_ty, llvm_i32_ty],
++                                 [IntrHasSideEffects]>;
++
++  // System register access
++  def int_rh850_stsr : Intrinsic<[llvm_i32_ty], [llvm_i32_ty, llvm_i32_ty],
++                                 [IntrHasSideEffects, ImmArg<ArgIndex<0>>,
++                                  ImmArg<ArgIndex<1>>]>;
++  def int_rh850_ldsr : Intrinsic<[], [llvm_i32_ty, llvm_i32_ty, llvm_i32_ty],
++                                 [IntrHasSideEffects, ImmArg<ArgIndex<1>>,
++                                  ImmArg<ArgIndex<2>>]>;
++
++  // Interrupt control, barriers, and execution control
++  def int_rh850_di     : Intrinsic<[], [], [IntrHasSideEffects]>;
++  def int_rh850_ei     : Intrinsic<[], [], [IntrHasSideEffects]>;
++  def int_rh850_synci  : Intrinsic<[], [], [IntrHasSideEffects]>;
++  def int_rh850_syncm  : Intrinsic<[], [], [IntrHasSideEffects]>;
++  def int_rh850_syncp  : Intrinsic<[], [], [IntrHasSideEffects]>;
++  def int_rh850_synce  : Intrinsic<[], [], [IntrHasSideEffects]>;
++  def int_rh850_cll    : Intrinsic<[], [], [IntrHasSideEffects]>;
++  def int_rh850_nop    : Intrinsic<[], [], [IntrHasSideEffects]>;
++  def int_rh850_halt   : Intrinsic<[], [], [IntrHasSideEffects]>;
++  def int_rh850_snooze : Intrinsic<[], [], [IntrHasSideEffects]>;
++
++  // Pure byte/halfword swap, bit search, and saturating arithmetic
++  def int_rh850_bsw    : DefaultAttrsIntrinsic<[llvm_i32_ty], [llvm_i32_ty],
++                                               [IntrNoMem, IntrSpeculatable]>;
++  def int_rh850_bsh    : DefaultAttrsIntrinsic<[llvm_i32_ty], [llvm_i32_ty],
++                                               [IntrNoMem, IntrSpeculatable]>;
++  def int_rh850_hsw    : DefaultAttrsIntrinsic<[llvm_i32_ty], [llvm_i32_ty],
++                                               [IntrNoMem, IntrSpeculatable]>;
++  def int_rh850_hsh    : DefaultAttrsIntrinsic<[llvm_i32_ty], [llvm_i32_ty],
++                                               [IntrNoMem, IntrSpeculatable]>;
++  def int_rh850_sch0r  : DefaultAttrsIntrinsic<[llvm_i32_ty], [llvm_i32_ty],
++                                               [IntrNoMem, IntrSpeculatable]>;
++  def int_rh850_sch1r  : DefaultAttrsIntrinsic<[llvm_i32_ty], [llvm_i32_ty],
++                                               [IntrNoMem, IntrSpeculatable]>;
++  def int_rh850_sch0l  : DefaultAttrsIntrinsic<[llvm_i32_ty], [llvm_i32_ty],
++                                               [IntrNoMem, IntrSpeculatable]>;
++  def int_rh850_sch1l  : DefaultAttrsIntrinsic<[llvm_i32_ty], [llvm_i32_ty],
++                                               [IntrNoMem, IntrSpeculatable]>;
++  def int_rh850_satadd : DefaultAttrsIntrinsic<[llvm_i32_ty],
++                                               [llvm_i32_ty, llvm_i32_ty],
++                                               [IntrNoMem, IntrSpeculatable]>;
++  def int_rh850_satsub : DefaultAttrsIntrinsic<[llvm_i32_ty],
++                                               [llvm_i32_ty, llvm_i32_ty],
++                                               [IntrNoMem, IntrSpeculatable]>;
++}
+diff --git a/llvm/include/llvm/IR/IntrinsicsTriCore.td b/llvm/include/llvm/IR/IntrinsicsTriCore.td
+new file mode 100644
+index 000000000..43eb361b8
+--- /dev/null
++++ b/llvm/include/llvm/IR/IntrinsicsTriCore.td
+@@ -0,0 +1,119 @@
++//===- IntrinsicsTriCore.td - Defines TriCore intrinsics ---*- tablegen -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// This file defines all of the TriCore-specific intrinsics.
++//
++//===----------------------------------------------------------------------===//
++
++let TargetPrefix = "tricore" in {
++  // Pure bit-counting, math, saturation, CRC32, and bitfield intrinsics
++  def int_tricore_clo    : DefaultAttrsIntrinsic<[llvm_i32_ty], [llvm_i32_ty],
++                                                 [IntrNoMem, IntrSpeculatable]>;
++  def int_tricore_cls    : DefaultAttrsIntrinsic<[llvm_i32_ty], [llvm_i32_ty],
++                                                 [IntrNoMem, IntrSpeculatable]>;
++  def int_tricore_clz    : DefaultAttrsIntrinsic<[llvm_i32_ty], [llvm_i32_ty],
++                                                 [IntrNoMem, IntrSpeculatable]>;
++  def int_tricore_absdif : DefaultAttrsIntrinsic<[llvm_i32_ty],
++                                                 [llvm_i32_ty, llvm_i32_ty],
++                                                 [IntrNoMem, IntrSpeculatable]>;
++  def int_tricore_abss   : DefaultAttrsIntrinsic<[llvm_i32_ty], [llvm_i32_ty],
++                                                 [IntrNoMem, IntrSpeculatable]>;
++  def int_tricore_abs    : DefaultAttrsIntrinsic<[llvm_i32_ty], [llvm_i32_ty],
++                                                 [IntrNoMem, IntrSpeculatable]>;
++  def int_tricore_parity : DefaultAttrsIntrinsic<[llvm_i32_ty], [llvm_i32_ty],
++                                                 [IntrNoMem, IntrSpeculatable]>;
++  def int_tricore_min    : DefaultAttrsIntrinsic<[llvm_i32_ty],
++                                                 [llvm_i32_ty, llvm_i32_ty],
++                                                 [IntrNoMem, IntrSpeculatable]>;
++  def int_tricore_max    : DefaultAttrsIntrinsic<[llvm_i32_ty],
++                                                 [llvm_i32_ty, llvm_i32_ty],
++                                                 [IntrNoMem, IntrSpeculatable]>;
++  def int_tricore_minu   : DefaultAttrsIntrinsic<[llvm_i32_ty],
++                                                 [llvm_i32_ty, llvm_i32_ty],
++                                                 [IntrNoMem, IntrSpeculatable]>;
++  def int_tricore_maxu   : DefaultAttrsIntrinsic<[llvm_i32_ty],
++                                                 [llvm_i32_ty, llvm_i32_ty],
++                                                 [IntrNoMem, IntrSpeculatable]>;
++  def int_tricore_satb   : DefaultAttrsIntrinsic<[llvm_i32_ty], [llvm_i32_ty],
++                                                 [IntrNoMem, IntrSpeculatable]>;
++  def int_tricore_satbu  : DefaultAttrsIntrinsic<[llvm_i32_ty], [llvm_i32_ty],
++                                                 [IntrNoMem, IntrSpeculatable]>;
++  def int_tricore_sath   : DefaultAttrsIntrinsic<[llvm_i32_ty], [llvm_i32_ty],
++                                                 [IntrNoMem, IntrSpeculatable]>;
++  def int_tricore_sathu  : DefaultAttrsIntrinsic<[llvm_i32_ty], [llvm_i32_ty],
++                                                 [IntrNoMem, IntrSpeculatable]>;
++  def int_tricore_crc32  : DefaultAttrsIntrinsic<[llvm_i32_ty],
++                                                 [llvm_i32_ty, llvm_i32_ty],
++                                                 [IntrNoMem, IntrSpeculatable]>;
++  def int_tricore_extru  : DefaultAttrsIntrinsic<[llvm_i32_ty],
++                                                 [llvm_i32_ty, llvm_i32_ty,
++                                                  llvm_i32_ty],
++                                                 [IntrNoMem, IntrSpeculatable,
++                                                  ImmArg<ArgIndex<1>>,
++                                                  ImmArg<ArgIndex<2>>]>;
++  def int_tricore_extr   : DefaultAttrsIntrinsic<[llvm_i32_ty],
++                                                 [llvm_i32_ty, llvm_i32_ty,
++                                                  llvm_i32_ty],
++                                                 [IntrNoMem, IntrSpeculatable,
++                                                  ImmArg<ArgIndex<1>>,
++                                                  ImmArg<ArgIndex<2>>]>;
++  def int_tricore_ins    : DefaultAttrsIntrinsic<[llvm_i32_ty],
++                                                 [llvm_i32_ty, llvm_i32_ty,
++                                                  llvm_i32_ty, llvm_i32_ty],
++                                                 [IntrNoMem, IntrSpeculatable,
++                                                  ImmArg<ArgIndex<1>>,
++                                                  ImmArg<ArgIndex<3>>]>;
++  def int_tricore_insn   : DefaultAttrsIntrinsic<[llvm_i32_ty],
++                                                 [llvm_i32_ty, llvm_i32_ty,
++                                                  llvm_i32_ty, llvm_i32_ty],
++                                                 [IntrNoMem, IntrSpeculatable,
++                                                  ImmArg<ArgIndex<1>>,
++                                                  ImmArg<ArgIndex<3>>]>;
++
++  // Core SFR access
++  def int_tricore_mfcr : Intrinsic<[llvm_i32_ty], [llvm_i32_ty],
++                                   [IntrHasSideEffects, ImmArg<ArgIndex<0>>]>;
++  def int_tricore_mtcr : Intrinsic<[], [llvm_i32_ty, llvm_i32_ty],
++                                   [IntrHasSideEffects, ImmArg<ArgIndex<0>>]>;
++
++  // Memory/pipeline barriers, interrupt control, and context instructions
++  def int_tricore_isync            : Intrinsic<[], [], [IntrHasSideEffects]>;
++  def int_tricore_dsync            : Intrinsic<[], [], [IntrHasSideEffects]>;
++  def int_tricore_lsync            : Intrinsic<[], [], [IntrHasSideEffects]>;
++  def int_tricore_nop              : Intrinsic<[], [], [IntrHasSideEffects]>;
++  def int_tricore_wait             : Intrinsic<[], [], [IntrHasSideEffects]>;
++  def int_tricore_debug            : Intrinsic<[], [], [IntrHasSideEffects]>;
++  def int_tricore_disable          : Intrinsic<[], [], [IntrHasSideEffects]>;
++  def int_tricore_enable           : Intrinsic<[], [], [IntrHasSideEffects]>;
++  def int_tricore_disable_and_save : Intrinsic<[llvm_i32_ty], [],
++                                               [IntrHasSideEffects]>;
++  def int_tricore_restore          : Intrinsic<[], [llvm_i32_ty],
++                                               [IntrHasSideEffects]>;
++  def int_tricore_svlcx            : Intrinsic<[], [], [IntrHasSideEffects]>;
++  def int_tricore_rslcx            : Intrinsic<[], [], [IntrHasSideEffects]>;
++  def int_tricore_bisr             : Intrinsic<[], [llvm_i32_ty],
++                                               [IntrHasSideEffects,
++                                                ImmArg<ArgIndex<0>>]>;
++  def int_tricore_syscall          : Intrinsic<[], [llvm_i32_ty],
++                                               [IntrHasSideEffects,
++                                                ImmArg<ArgIndex<0>>]>;
++
++  // Atomic read-modify-write instructions (lo/hi words packed into ExtReg pair in ISel)
++  def int_tricore_ldmst    : Intrinsic<[],
++                                       [llvm_ptr_ty, llvm_i32_ty, llvm_i32_ty],
++                                       [IntrHasSideEffects]>;
++  def int_tricore_swap     : Intrinsic<[llvm_i32_ty],
++                                       [llvm_ptr_ty, llvm_i32_ty],
++                                       [IntrHasSideEffects]>;
++  def int_tricore_cmpswap  : Intrinsic<[llvm_i32_ty],
++                                       [llvm_ptr_ty, llvm_i32_ty, llvm_i32_ty],
++                                       [IntrHasSideEffects]>;
++  def int_tricore_swapmskw : Intrinsic<[llvm_i32_ty],
++                                       [llvm_ptr_ty, llvm_i32_ty, llvm_i32_ty],
++                                       [IntrHasSideEffects]>;
++}
 diff --git a/llvm/include/llvm/IR/RuntimeLibcalls.td b/llvm/include/llvm/IR/RuntimeLibcalls.td
 index e7d636841..768145cb8 100644
 --- a/llvm/include/llvm/IR/RuntimeLibcalls.td

@@ -1118,6 +1118,19 @@ MachineBasicBlock *RH850TargetLowering::EmitInstrWithCustomInserter(
     return ExitMBB;
   }
 
+  if (Opc == RH850::TST1_PSEUDO) {
+    Register DstReg = MI.getOperand(0).getReg();
+    Register PtrReg = MI.getOperand(1).getReg();
+    int64_t BitImm = MI.getOperand(2).getImm();
+    BuildMI(*BB, MI, DL, TII.get(RH850::TST1_imm))
+        .addImm(BitImm)
+        .addReg(PtrReg)
+        .addImm(0);
+    BuildMI(*BB, MI, DL, TII.get(RH850::SETF32), DstReg).addImm(10); // nz
+    MI.eraseFromParent();
+    return BB;
+  }
+
   llvm_unreachable("Unexpected instruction in EmitInstrWithCustomInserter");
 }
 

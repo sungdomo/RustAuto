@@ -499,6 +499,56 @@ MachineBasicBlock *TriCoreTargetLowering::EmitInstrWithCustomInserter(
     return BB;
   }
 
+  if (Opc == TriCore::LDMST_PSEUDO) {
+    Register PtrReg = MI.getOperand(0).getReg();
+    Register ValReg = MI.getOperand(1).getReg();
+    Register MaskReg = MI.getOperand(2).getReg();
+
+    Register AddrReg = MRI.createVirtualRegister(&TriCore::AddrRegsRegClass);
+    Register PairIn = MRI.createVirtualRegister(&TriCore::ExtRegsRegClass);
+
+    BuildMI(*BB, MI, DL, TII.get(TriCore::MOV_A32_rd), AddrReg).addReg(PtrReg);
+    BuildMI(*BB, MI, DL, TII.get(TargetOpcode::REG_SEQUENCE), PairIn)
+        .addReg(ValReg)
+        .addImm(TriCore::subreg_even)
+        .addReg(MaskReg)
+        .addImm(TriCore::subreg_odd);
+    BuildMI(*BB, MI, DL, TII.get(TriCore::LDMST32))
+        .addReg(AddrReg)
+        .addImm(0)
+        .addReg(PairIn);
+
+    MI.eraseFromParent();
+    return BB;
+  }
+
+  if (Opc == TriCore::SWAPMSKW_PSEUDO) {
+    Register OldReg = MI.getOperand(0).getReg();
+    Register PtrReg = MI.getOperand(1).getReg();
+    Register ValReg = MI.getOperand(2).getReg();
+    Register MaskReg = MI.getOperand(3).getReg();
+
+    Register AddrReg = MRI.createVirtualRegister(&TriCore::AddrRegsRegClass);
+    Register PairIn = MRI.createVirtualRegister(&TriCore::ExtRegsRegClass);
+    Register PairOut = MRI.createVirtualRegister(&TriCore::ExtRegsRegClass);
+
+    BuildMI(*BB, MI, DL, TII.get(TriCore::MOV_A32_rd), AddrReg).addReg(PtrReg);
+    BuildMI(*BB, MI, DL, TII.get(TargetOpcode::REG_SEQUENCE), PairIn)
+        .addReg(ValReg)
+        .addImm(TriCore::subreg_even)
+        .addReg(MaskReg)
+        .addImm(TriCore::subreg_odd);
+    BuildMI(*BB, MI, DL, TII.get(TriCore::SWAPMSK32_w), PairOut)
+        .addReg(AddrReg)
+        .addImm(0)
+        .addReg(PairIn);
+    BuildMI(*BB, MI, DL, TII.get(TargetOpcode::COPY), OldReg)
+        .addReg(PairOut, 0, TriCore::subreg_even);
+
+    MI.eraseFromParent();
+    return BB;
+  }
+
   assert(Opc == TriCore::ATOMIC_CMP_SWAP_W32_PSEUDO &&
          "Unexpected instruction in TriCore EmitInstrWithCustomInserter");
 

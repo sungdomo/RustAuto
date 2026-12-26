@@ -71,46 +71,37 @@ typedef unsigned char Ifx_UReg_8Bit;
 #define __mfcr(regaddr) __tricore_mfcr(regaddr)
 #define __mtcr(regaddr, val) __tricore_mtcr(regaddr, val)
 
-IFX_INLINE void __isync(void) { __tricore_isync(); }
-IFX_INLINE void __dsync(void) { __tricore_dsync(); }
+#define __isync() __tricore_isync()
+#define __dsync() __tricore_dsync()
 #ifdef __TC18__
-IFX_INLINE void __lsync(void) { __tricore_lsync(); }
+#define __lsync() __tricore_lsync()
 #endif /* __TC18__ */
-IFX_INLINE void __nop(void) { __tricore_nop(); }
-IFX_INLINE void __wait(void) { __tricore_wait(); }
-IFX_INLINE void __debug(void) { __tricore_debug(); }
-IFX_INLINE void __disable(void) { __tricore_disable(); }
-IFX_INLINE void __enable(void) { __tricore_enable(); }
-IFX_INLINE void __svlcx(void) { __tricore_svlcx(); }
-IFX_INLINE void __rslcx(void) { __tricore_rslcx(); }
+#define __nop() __tricore_nop()
+#define __wait() __tricore_wait()
+#define __debug() __tricore_debug()
+#define __disable() __tricore_disable()
+#define __enable() __tricore_enable()
+#define __svlcx() __tricore_svlcx()
+#define __rslcx() __tricore_rslcx()
 
-IFX_INLINE uint32_t __disable_and_save(void) {
-  return __tricore_disable_and_save();
-}
-IFX_INLINE void __restore(uint32_t state) { __tricore_restore(state); }
+#define __disable_and_save() __tricore_disable_and_save()
+#define __restore(state) __tricore_restore(state)
 
-IFX_INLINE void __ldmst(volatile void *address, uint32_t mask, uint32_t value) {
-  __tricore_ldmst(address, mask, value);
-}
+#define __ldmst(address, mask, value) __tricore_ldmst((address), (mask), (value))
 
 #define __imaskldmst(address, value, bitoffset, bits)                          \
   __tricore_imaskldmst(address, value, bitoffset, bits)
 
-IFX_INLINE uint32_t __swap(volatile unsigned int *place, unsigned int value) {
-  return __tricore_swap((volatile uint32_t *)place, (uint32_t)value);
-}
+#define __swap(place, value)                                                   \
+  __tricore_swap((volatile uint32_t *)(place), (uint32_t)(value))
 
-IFX_INLINE uint32_t __cmpAndSwap(volatile unsigned int *address,
-                                 unsigned int value, unsigned int condition) {
-  return __tricore_cmpswap((volatile uint32_t *)address, (uint32_t)value,
-                           (uint32_t)condition);
-}
+#define __cmpAndSwap(address, value, condition)                                \
+  __tricore_cmpswap((volatile uint32_t *)(address), (uint32_t)(value),         \
+                    (uint32_t)(condition))
 
-IFX_INLINE uint32_t __swapmskw(volatile unsigned int *address,
-                               unsigned int value, unsigned int mask) {
-  return __tricore_swapmskw((volatile uint32_t *)address, (uint32_t)value,
-                            (uint32_t)mask);
-}
+#define __swapmskw(address, value, mask)                                       \
+  __tricore_swapmskw((volatile uint32_t *)(address), (uint32_t)(value),        \
+                     (uint32_t)(mask))
 
 #define __extru(a, p, w) __tricore_extru(a, p, w)
 #define __extr(a, p, w) __tricore_extr(a, p, w)
@@ -121,48 +112,24 @@ IFX_INLINE uint32_t __swapmskw(volatile unsigned int *address,
 #define __bisr(priority) __tricore_bisr(priority)
 #define __syscall(tin) __tricore_syscall(tin)
 
-IFX_INLINE uint32_t __clz(int32_t a) { return __tricore_clz((uint32_t)a); }
-IFX_INLINE int32_t __min(int32_t a, int32_t b) { return __tricore_min(a, b); }
-IFX_INLINE int32_t __max(int32_t a, int32_t b) { return __tricore_max(a, b); }
-IFX_INLINE uint32_t __minu(uint32_t a, uint32_t b) {
-  return __tricore_minu(a, b);
-}
-IFX_INLINE uint32_t __maxu(uint32_t a, uint32_t b) {
-  return __tricore_maxu(a, b);
-}
-IFX_INLINE int32_t __abs(int32_t a) { return __tricore_abs(a); }
-IFX_INLINE int32_t __satb(int32_t a) { return __tricore_satb(a); }
-IFX_INLINE uint32_t __satbu(uint32_t a) { return __tricore_satbu(a); }
-IFX_INLINE int32_t __sath(int32_t a) { return __tricore_sath(a); }
-IFX_INLINE uint32_t __sathu(uint32_t a) { return __tricore_sathu(a); }
-IFX_INLINE uint32_t __crc32(uint32_t b, uint32_t a) {
-  return __tricore_crc32(b, a);
-}
-IFX_INLINE int32_t __absdif(int32_t a, int32_t b) {
-  return (a >= b) ? (a - b) : (b - a);
-}
-IFX_INLINE int32_t __abss(int32_t a) {
-  return (a == (int32_t)0x80000000u) ? 0x7FFFFFFF : (a < 0 ? -a : a);
-}
-IFX_INLINE uint32_t __parity(uint32_t a) {
-  return (uint32_t)__builtin_parity(a);
-}
-IFX_INLINE uint32_t __rol(uint32_t a, uint32_t n) {
-  n &= 31u;
-  return n ? ((a << n) | (a >> (32u - n))) : a;
-}
-IFX_INLINE uint32_t __ror(uint32_t a, uint32_t n) {
-  n &= 31u;
-  return n ? ((a >> n) | (a << (32u - n))) : a;
-}
-IFX_INLINE uint32_t __clo(uint32_t a) {
-  return (~a == 0u) ? 32u : (uint32_t)__builtin_clz(~a);
-}
-IFX_INLINE uint32_t __cls(int32_t a) {
-  uint32_t x = (uint32_t)a;
-  uint32_t y = (x ^ (x << 1)) >> 1;
-  return (y == 0u) ? 31u : ((uint32_t)__builtin_clz(y) - 1u);
-}
+#define __clz(a) __tricore_clz((uint32_t)(a))
+#define __clo(a) __tricore_clo((uint32_t)(a))
+#define __cls(a) __tricore_cls((int32_t)(a))
+#define __min(a, b) __tricore_min((a), (b))
+#define __max(a, b) __tricore_max((a), (b))
+#define __minu(a, b) __tricore_minu((a), (b))
+#define __maxu(a, b) __tricore_maxu((a), (b))
+#define __abs(a) __tricore_abs(a)
+#define __absdif(a, b) __tricore_absdif((a), (b))
+#define __abss(a) __tricore_abss(a)
+#define __parity(a) __tricore_parity(a)
+#define __rol(a, n) __tricore_rol((a), (n))
+#define __ror(a, n) __tricore_ror((a), (n))
+#define __satb(a) __tricore_satb(a)
+#define __satbu(a) __tricore_satbu(a)
+#define __sath(a) __tricore_sath(a)
+#define __sathu(a) __tricore_sathu(a)
+#define __crc32(b, a) __tricore_crc32((b), (a))
 #define __setAddressReg(reg, val)                                              \
   __asm__ volatile("mov.a " #reg ", %0" : : "d"((uint32_t)(val)) : "memory")
 IFX_INLINE void *__getA11(void) { return (void *)__tricore_get_a11(); }

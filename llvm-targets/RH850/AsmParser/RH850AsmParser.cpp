@@ -1029,6 +1029,16 @@ MatchResult RH850AsmParser::match3Op(SMLoc IDLoc, StringRef Mnemonic,
       return emitInst(Inst, RH850::STC_W, regOp(Op1), regOp(Op1), baseOp(Op2));
     }
     if (unsigned Opc = StringSwitch<unsigned>(Mnemonic)
+                           .Case("set1", RH850::SET1_reg)
+                           .Case("not1", RH850::NOT1_reg)
+                           .Case("clr1", RH850::CLR1_reg)
+                           .Case("tst1", RH850::TST1_reg)
+                           .Default(0)) {
+      if (!hasZeroOffset(Op2))
+        return error(Op2.getStartLoc(), Mnemonic + " reg2, [reg1] requires zero displacement");
+      return emitInst(Inst, Opc, regOp(Op1), baseOp(Op2));
+    }
+    if (unsigned Opc = StringSwitch<unsigned>(Mnemonic)
                            .Case("stc.b", RH850::STC_B)
                            .Case("stc.h", RH850::STC_H)
                            .Default(0)) {
@@ -1077,6 +1087,19 @@ MatchResult RH850AsmParser::match3Op(SMLoc IDLoc, StringRef Mnemonic,
       if (!hasZeroOffset(Op2))
         return error(Op2.getStartLoc(), "pref expects [reg] operand");
       return emitInst(Inst, RH850::PREF, immOp(PrefOp), baseOp(Op2));
+    }
+    if (unsigned Opc = StringSwitch<unsigned>(Mnemonic)
+                           .Case("set1", RH850::SET1_imm)
+                           .Case("not1", RH850::NOT1_imm)
+                           .Case("clr1", RH850::CLR1_imm)
+                           .Case("tst1", RH850::TST1_imm)
+                           .Default(0)) {
+      int64_t Bit = 0, Off = 0;
+      if (!Op1.evalConstImm(Bit) || Bit < 0 || Bit > 7)
+        return error(Op1.getStartLoc(), "expected bit#3 in [0, 7]");
+      if (!Op2.getMemOffset()->evaluateAsAbsolute(Off) || !isInt<16>(Off))
+        return error(Op2.getStartLoc(), "expected simm16 offset");
+      return emitInst(Inst, Opc, immOp(Bit), baseOp(Op2), immOp(Off));
     }
     return MatchResult::NoMatch;
   }
@@ -1297,6 +1320,13 @@ MatchResult RH850AsmParser::match4Op(SMLoc IDLoc, StringRef Mnemonic,
         return MatchResult::Error;
       return emitInst(Inst, VLL.Opc, regOp(Op3), immOp(LaneImm), baseOp(Op2), immOp(Off));
     }
+  }
+
+  if (Op1.isMem() && Op2.isReg() && Op3.isReg() && Mnemonic == "caxi") {
+    if (!hasZeroOffset(Op1))
+      return error(Op1.getStartLoc(), "caxi requires [reg1] operand");
+    return emitInst(Inst, RH850::CAXI, regOp(Op3), baseOp(Op1), regOp(Op2),
+                    regOp(Op3));
   }
 
   return MatchResult::NoMatch;
