@@ -35,16 +35,33 @@ help: ## Show this target and variable summary
 	@echo "  FUZZ_COUNT / FUZZ_SEED (defaults: $(FUZZ_COUNT) / $(FUZZ_SEED))"
 	@echo "  ELF / STACK_CONFIG / STACK_CSV / STACK_SARIF / STACK_ARGS (for stack-check)"
 
-fmt: ## Format all Rust crates with rustfmt
+STANDALONE_CARGO_MANIFESTS := \
+	crates/rustauto-atomic64/Cargo.toml \
+	crates/rustauto-rh850/Cargo.toml \
+	crates/rustauto-tricore/Cargo.toml \
+	examples/cargo-c-ffi-demo/Cargo.toml \
+	examples/cargo-nostd-demo/Cargo.toml \
+	examples/cargo-std-demo/Cargo.toml \
+	examples/cmake-cpp-demo/rust_dsp/Cargo.toml \
+	tests/mcdc/Cargo.toml
+
+fmt: ## Format all workspace and standalone Rust crates with rustfmt
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) fmt --all
+	@set -e; for m in $(STANDALONE_CARGO_MANIFESTS); do \
+		PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) fmt --manifest-path "$$m"; \
+	done
 
-fmt-check: ## Check Rust formatting without modifying files
+fmt-check: ## Check Rust formatting across workspace and standalone crates
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) fmt --all -- --check
+	@set -e; for m in $(STANDALONE_CARGO_MANIFESTS); do \
+		PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) fmt --manifest-path "$$m" -- --check; \
+	done
 
-lint: fmt-check ## Run rustfmt, clippy, ruff, and shellcheck
+lint: fmt-check ## Run rustfmt, clippy, ruff, shellcheck, and file hygiene checks
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) clippy --workspace --all-targets -- -D warnings
-	$(RUFF) check --select E4,E7,E9,F scripts/
-	$(SHELLCHECK) scripts/*.sh
+	$(RUFF) check --select E4,E7,E9,F scripts/ tests/
+	$(SHELLCHECK) scripts/*.sh examples/cargo-c-ffi-demo/build-native.sh
+	python3 scripts/check-hygiene.py
 
 check-env: ## Verify host toolchain, LLVM headers, and disk space
 	bash scripts/check-env.sh

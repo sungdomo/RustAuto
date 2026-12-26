@@ -30,20 +30,11 @@ jobs:
         run: |
           rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
           rustup default 1.100.1
-          python3 -m pip install --user --break-system-packages ruff==0.17.6 shellcheck-py==0.11.0.1
+          python3 -m pip install --user --break-system-packages ruff==0.17.6 shellcheck-py==0.11.0.1 pyyaml==6.0.2
           echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Check Rust Formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Lint Python Scripts (Ruff)
-        run: ruff check --select E4,E7,E9,F scripts/
-
-      - name: Lint Shell Scripts (ShellCheck)
-        run: shellcheck scripts/*.sh
+      - name: Run Format, Static Lint & File Hygiene Checks
+        run: make lint
 
   host-fast:
     name: Host TableGen, Target Specs, ELF, ABI & QEMU Smoke

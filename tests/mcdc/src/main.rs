@@ -17,13 +17,29 @@ pub extern "C" fn rust_main() -> u32 {
     // ISO 26262-6 ASIL D MC/DC independence vectors for:
     //   speed_ok != 0 && (obstacle != 0 || manual_override != 0)
     let mut r = 0i32;
-    r = r.wrapping_add(rust_safety_decision(black_box(1), black_box(1), black_box(0)));
-    r = r.wrapping_add(rust_safety_decision(black_box(0), black_box(1), black_box(0)));
+    r = r.wrapping_add(rust_safety_decision(
+        black_box(1),
+        black_box(1),
+        black_box(0),
+    ));
+    r = r.wrapping_add(rust_safety_decision(
+        black_box(0),
+        black_box(1),
+        black_box(0),
+    ));
     #[cfg(feature = "full-vectors")]
     {
-        r = r.wrapping_add(rust_safety_decision(black_box(1), black_box(0), black_box(1)));
+        r = r.wrapping_add(rust_safety_decision(
+            black_box(1),
+            black_box(0),
+            black_box(1),
+        ));
     }
-    r = r.wrapping_add(rust_safety_decision(black_box(1), black_box(0), black_box(0)));
+    r = r.wrapping_add(rust_safety_decision(
+        black_box(1),
+        black_box(0),
+        black_box(0),
+    ));
 
     if r < 0 {
         return 0;
