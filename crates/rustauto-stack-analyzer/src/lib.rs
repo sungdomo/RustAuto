@@ -2,7 +2,7 @@
 //! TriCore (`EM_TRICORE`) and RH850 (`EM_V800`) ELF32 objects/executables.
 
 pub use rustauto_targets::json::MAX_JSON_DEPTH;
-use rustauto_targets::json::{JsonValue, parse_json};
+use rustauto_targets::json::{JsonValue, escape_json_string, parse_json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
@@ -1390,26 +1390,6 @@ pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
     Ok(cfg)
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 fn csv_escape(s: &str) -> String {
     if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
         format!("\"{}\"", s.replace('"', "\"\""))
@@ -1988,7 +1968,10 @@ fn fmt_opt_u64(v: Option<u64>) -> String {
 pub fn render_json(report: &AnalysisReport) -> String {
     let mut s = String::new();
     s.push_str("{\n");
-    s.push_str(&format!("  \"arch\": \"{}\",\n", json_escape(&report.arch)));
+    s.push_str(&format!(
+        "  \"arch\": {},\n",
+        escape_json_string(&report.arch)
+    ));
     s.push_str(&format!("  \"e_machine\": {},\n", report.e_machine));
     s.push_str(&format!(
         "  \"function_count\": {},\n",
@@ -2036,7 +2019,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
             if j > 0 {
                 s.push_str(", ");
             }
-            s.push_str(&format!("\"{}\"", json_escape(n)));
+            s.push_str(&escape_json_string(n));
         }
         s.push(']');
     }
@@ -2046,7 +2029,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
         if i > 0 {
             s.push_str(", ");
         }
-        s.push_str(&format!("\"{}\"", json_escape(n)));
+        s.push_str(&escape_json_string(n));
     }
     s.push_str("],\n");
     s.push_str("  \"unknown_frame_functions\": [");
@@ -2054,7 +2037,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
         if i > 0 {
             s.push_str(", ");
         }
-        s.push_str(&format!("\"{}\"", json_escape(n)));
+        s.push_str(&escape_json_string(n));
     }
     s.push_str("],\n");
     s.push_str("  \"dynamic_stack_functions\": [");
@@ -2062,15 +2045,15 @@ pub fn render_json(report: &AnalysisReport) -> String {
         if i > 0 {
             s.push_str(", ");
         }
-        s.push_str(&format!("\"{}\"", json_escape(n)));
+        s.push_str(&escape_json_string(n));
     }
     s.push_str("],\n");
     s.push_str("  \"functions\": {\n");
     for (i, fi) in report.functions.values().enumerate() {
         s.push_str(&format!(
-            "    \"{}\": {{\"frame_bytes\": {}, \"stack_size_source\": \"{}\", \
+            "    {}: {{\"frame_bytes\": {}, \"stack_size_source\": \"{}\", \
              \"has_svlcx\": {}}}",
-            json_escape(&fi.name),
+            escape_json_string(&fi.name),
             fi.frame_bytes,
             fi.stack_size_source.as_str(),
             fi.has_svlcx
@@ -2086,8 +2069,8 @@ pub fn render_json(report: &AnalysisReport) -> String {
     for (i, e) in report.entries.iter().enumerate() {
         s.push_str("    {\n");
         s.push_str(&format!(
-            "      \"entry\": \"{}\",\n",
-            json_escape(&e.entry)
+            "      \"entry\": {},\n",
+            escape_json_string(&e.entry)
         ));
         s.push_str(&format!(
             "      \"worst_stack_bytes\": {},\n",
@@ -2123,7 +2106,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
             if j > 0 {
                 s.push_str(", ");
             }
-            s.push_str(&format!("\"{}\"", json_escape(n)));
+            s.push_str(&escape_json_string(n));
         }
         s.push_str("]\n");
         s.push_str(if i + 1 < report.entries.len() {
@@ -2137,8 +2120,8 @@ pub fn render_json(report: &AnalysisReport) -> String {
     for (i, isr) in report.isrs.iter().enumerate() {
         s.push_str("    {\n");
         s.push_str(&format!(
-            "      \"symbol\": \"{}\",\n",
-            json_escape(&isr.symbol)
+            "      \"symbol\": {},\n",
+            escape_json_string(&isr.symbol)
         ));
         s.push_str(&format!("      \"priority\": {},\n", isr.priority));
         s.push_str(&format!(
@@ -2175,7 +2158,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
             if j > 0 {
                 s.push_str(", ");
             }
-            s.push_str(&format!("\"{}\"", json_escape(n)));
+            s.push_str(&escape_json_string(n));
         }
         s.push_str("]\n");
         s.push_str(if i + 1 < report.isrs.len() {
@@ -2189,11 +2172,11 @@ pub fn render_json(report: &AnalysisReport) -> String {
     for (i, lvl) in report.isr_preemption_levels.iter().enumerate() {
         s.push_str(&format!(
             "    {{\"priority\": {}, \"max_stack_bytes\": {}, \"max_csa_frames\": {}, \
-             \"worst_isr\": \"{}\"}}",
+             \"worst_isr\": {}}}",
             lvl.priority,
             lvl.max_stack_bytes,
             lvl.max_csa_frames,
-            json_escape(&lvl.worst_isr)
+            escape_json_string(&lvl.worst_isr)
         ));
         s.push_str(if i + 1 < report.isr_preemption_levels.len() {
             ",\n"
@@ -2373,7 +2356,7 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
             ),
             symbol: Some(sym.clone()),
             props: vec![
-                ("symbol".into(), format!("\"{}\"", json_escape(sym))),
+                ("symbol".into(), escape_json_string(sym)),
                 ("stack_size_source".into(), "\"unknown\"".into()),
             ],
         });
@@ -2387,7 +2370,7 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
             ),
             symbol: Some(sym.clone()),
             props: vec![
-                ("symbol".into(), format!("\"{}\"", json_escape(sym))),
+                ("symbol".into(), escape_json_string(sym)),
                 ("stack_size_source".into(), "\"dynamic\"".into()),
             ],
         });
@@ -2399,7 +2382,7 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
             level: "error",
             message: format!("Recursive call cycle detected: [{joined}]"),
             symbol: scc.first().cloned(),
-            props: vec![("scc".into(), format!("\"{}\"", json_escape(&joined)))],
+            props: vec![("scc".into(), escape_json_string(&joined))],
         });
     }
     for caller in &report.unresolved_indirect_callers {
@@ -2410,7 +2393,7 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
                 "Function '{caller}' has unresolved indirect call site(s); bind callees via indirect_calls"
             ),
             symbol: Some(caller.clone()),
-            props: vec![("symbol".into(), format!("\"{}\"", json_escape(caller)))],
+            props: vec![("symbol".into(), escape_json_string(caller))],
         });
     }
 
@@ -2431,7 +2414,7 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
                 ),
                 symbol: Some(e.entry.clone()),
                 props: vec![
-                    ("entry".into(), format!("\"{}\"", json_escape(&e.entry))),
+                    ("entry".into(), escape_json_string(&e.entry)),
                     ("worst_stack_bytes".into(), e.worst_stack_bytes.to_string()),
                     ("stack_budget_bytes".into(), limit.to_string()),
                 ],
@@ -2453,7 +2436,7 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
                 ),
                 symbol: Some(e.entry.clone()),
                 props: vec![
-                    ("entry".into(), format!("\"{}\"", json_escape(&e.entry))),
+                    ("entry".into(), escape_json_string(&e.entry)),
                     ("worst_csa_frames".into(), e.worst_csa_frames.to_string()),
                     ("csa_budget_frames".into(), limit.to_string()),
                 ],
@@ -2479,7 +2462,7 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
             symbol: Some(e.entry.clone()),
             props: vec![
                 ("record_type".into(), "\"entry\"".into()),
-                ("entry".into(), format!("\"{}\"", json_escape(&e.entry))),
+                ("entry".into(), escape_json_string(&e.entry)),
                 ("worst_stack_bytes".into(), e.worst_stack_bytes.to_string()),
                 ("worst_csa_frames".into(), e.worst_csa_frames.to_string()),
                 (
@@ -2526,10 +2509,7 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
             props: vec![
                 ("record_type".into(), "\"isr_level\"".into()),
                 ("priority".into(), lvl.priority.to_string()),
-                (
-                    "worst_isr".into(),
-                    format!("\"{}\"", json_escape(&lvl.worst_isr)),
-                ),
+                ("worst_isr".into(), escape_json_string(&lvl.worst_isr)),
                 ("max_stack_bytes".into(), lvl.max_stack_bytes.to_string()),
                 ("max_csa_frames".into(), lvl.max_csa_frames.to_string()),
             ],
@@ -2680,20 +2660,20 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
         s.push_str(&format!("          \"ruleId\": \"{}\",\n", r.rule_id));
         s.push_str(&format!("          \"level\": \"{}\",\n", r.level));
         s.push_str(&format!(
-            "          \"message\": {{\"text\": \"{}\"}},\n",
-            json_escape(&r.message)
+            "          \"message\": {{\"text\": {}}},\n",
+            escape_json_string(&r.message)
         ));
         s.push_str("          \"locations\": [\n");
         s.push_str("            {\n");
         s.push_str(&format!(
-            "              \"physicalLocation\": {{\"artifactLocation\": {{\"uri\": \"{}\"}}}}",
-            json_escape(artifact_uri)
+            "              \"physicalLocation\": {{\"artifactLocation\": {{\"uri\": {}}}}}",
+            escape_json_string(artifact_uri)
         ));
         if let Some(sym) = &r.symbol {
             s.push_str(",\n");
             s.push_str(&format!(
-                "              \"logicalLocations\": [{{\"name\": \"{}\", \"kind\": \"function\"}}]\n",
-                json_escape(sym)
+                "              \"logicalLocations\": [{{\"name\": {}, \"kind\": \"function\"}}]\n",
+                escape_json_string(sym)
             ));
         } else {
             s.push('\n');
@@ -2705,7 +2685,7 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
             if pi > 0 {
                 s.push_str(", ");
             }
-            s.push_str(&format!("\"{}\": {}", json_escape(pk), pv));
+            s.push_str(&format!("{}: {}", escape_json_string(pk), pv));
         }
         s.push_str("}\n");
         s.push_str(if idx + 1 < results.len() {
@@ -3363,86 +3343,16 @@ mod tests {
         assert!(report.functions.contains_key("isr_lo_b"));
     }
 
-    fn parse_raw_json_val(input: &str) -> Result<JsonValue, String> {
-        parse_json(input)
-    }
-
-    fn nested_arrays(depth: usize) -> String {
-        format!("{}{}", "[".repeat(depth), "]".repeat(depth))
-    }
-
-    fn nested_objects(depth: usize) -> String {
-        let mut s = String::new();
-        for _ in 0..depth {
-            s.push_str("{\"a\":");
-        }
-        s.push('1');
-        for _ in 0..depth {
-            s.push('}');
-        }
-        s
-    }
-
-    fn nested_mixed(depth: usize) -> String {
-        let mut s = String::new();
-        let mut closers = Vec::with_capacity(depth);
-        for i in 0..depth {
-            if i % 2 == 0 {
-                s.push('[');
-                closers.push(']');
-            } else {
-                s.push_str("{\"a\":");
-                closers.push('}');
-            }
-        }
-        s.push('1');
-        for c in closers.into_iter().rev() {
-            s.push(c);
-        }
-        s
-    }
-
-    #[test]
-    fn test_json_depth_limit_arrays_objects_and_mixed() {
-        // Boundary depth is allowed for arrays, objects, and mixed nesting.
-        assert!(parse_raw_json_val(&nested_arrays(MAX_JSON_DEPTH)).is_ok());
-        assert!(parse_raw_json_val(&nested_objects(MAX_JSON_DEPTH)).is_ok());
-        assert!(parse_raw_json_val(&nested_mixed(MAX_JSON_DEPTH)).is_ok());
-
-        // Exceeding boundary depth by 1 fails with byte offset and limit.
-        let arr_err = parse_raw_json_val(&nested_arrays(MAX_JSON_DEPTH + 1)).unwrap_err();
-        assert!(
-            arr_err.contains(&MAX_JSON_DEPTH.to_string()) && arr_err.contains("byte 128"),
-            "unexpected error: {arr_err}"
-        );
-
-        let obj_err = parse_raw_json_val(&nested_objects(MAX_JSON_DEPTH + 1)).unwrap_err();
-        assert!(
-            obj_err.contains(&MAX_JSON_DEPTH.to_string()) && obj_err.contains("byte"),
-            "unexpected error: {obj_err}"
-        );
-
-        let mixed_err = parse_raw_json_val(&nested_mixed(MAX_JSON_DEPTH + 1)).unwrap_err();
-        assert!(
-            mixed_err.contains(&MAX_JSON_DEPTH.to_string()) && mixed_err.contains("byte"),
-            "unexpected error: {mixed_err}"
-        );
-
-        // Many sibling containers at shallow depth succeed (depth decrements on exit).
-        let siblings = vec!["{}"; MAX_JSON_DEPTH + 64].join(",");
-        assert!(parse_raw_json_val(&format!("[{siblings}]")).is_ok());
-    }
-
     #[test]
     fn test_parse_config_json_rejects_50000_deep_json_without_stack_overflow() {
-        let deep_arr = nested_arrays(50_000);
+        let deep_arr = format!("{}{}", "[".repeat(50_000), "]".repeat(50_000));
         let err = parse_config_json(&deep_arr).unwrap_err();
         assert!(
             err.contains(&MAX_JSON_DEPTH.to_string()) && err.contains("byte 128"),
             "unexpected error: {err}"
         );
 
-        let deep_obj = nested_objects(50_000);
+        let deep_obj = format!("{}{}{}", "{\"a\":".repeat(50_000), "1", "}".repeat(50_000));
         let err = parse_config_json(&deep_obj).unwrap_err();
         assert!(
             err.contains(&MAX_JSON_DEPTH.to_string()) && err.contains("byte"),
@@ -4448,10 +4358,10 @@ mod tests {
 
     #[test]
     fn test_json_escape_and_render_json_control_chars() {
-        assert_eq!(json_escape("normal_sym"), "normal_sym");
+        assert_eq!(escape_json_string("normal_sym"), "\"normal_sym\"");
         assert_eq!(
-            json_escape("a\"b\\c\x08\x0c\n\r\t\x00\x01\x1f"),
-            "a\\\"b\\\\c\\b\\f\\n\\r\\t\\u0000\\u0001\\u001f"
+            escape_json_string("a\"b\\c\x08\x0c\n\r\t\x00\x01\x1f"),
+            "\"a\\\"b\\\\c\\b\\f\\n\\r\\t\\u0000\\u0001\\u001f\""
         );
 
         let sym = "sym\"\\\x08\x0c\n\r\t\x01";

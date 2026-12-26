@@ -1,3 +1,4 @@
+use rustauto_targets::json::{JsonValue, escape_json_string, parse_json};
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
@@ -356,45 +357,22 @@ pub fn extract_cargo_executable_from_json(stdout: &str) -> Option<PathBuf> {
         if !line.contains("\"compiler-artifact\"") {
             continue;
         }
-        if let Some(val) = extract_json_string_field(line, "executable")
-            && !val.is_empty()
+        let Ok(val) = parse_json(line) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        if obj.get("reason").and_then(JsonValue::as_str) != Some("compiler-artifact") {
+            continue;
+        }
+        if let Some(exec) = obj.get("executable").and_then(JsonValue::as_str)
+            && !exec.is_empty()
         {
-            last_exec = Some(PathBuf::from(val));
+            last_exec = Some(PathBuf::from(exec));
         }
     }
     last_exec
-}
-
-fn extract_json_string_field(json_line: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\":");
-    let start = json_line.find(&needle)? + needle.len();
-    let rest = json_line[start..].trim_start();
-    if rest.starts_with("null") || !rest.starts_with('"') {
-        return None;
-    }
-    let bytes = rest.as_bytes();
-    let mut out = String::new();
-    let mut i = 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => return Some(out),
-            b'\\' if i + 1 < bytes.len() => {
-                i += 1;
-                match bytes[i] {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    other => out.push(other as char),
-                }
-            }
-            ch => out.push(ch as char),
-        }
-        i += 1;
-    }
-    None
 }
 
 /// Parse `rustflags = [...]` under `[target.<triple>]` from a `.cargo/config.toml` string
@@ -1289,24 +1267,6 @@ pub struct CoverageReport {
     pub raw_report: Option<String>,
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 fn fmt_f64(x: f64) -> String {
     if x.is_finite() {
         let normalized = if x == 0.0 { 0.0 } else { x };
@@ -1325,7 +1285,7 @@ fn fmt_opt_f64(v: Option<f64>) -> String {
 
 fn fmt_opt_path(p: Option<&Path>) -> String {
     match p {
-        Some(path) => json_escape(&path.display().to_string()),
+        Some(path) => escape_json_string(&path.display().to_string()),
         None => "null".to_string(),
     }
 }
@@ -1335,7 +1295,7 @@ pub fn render_json_report(rep: &CoverageReport) -> String {
         .verdict
         .failures
         .iter()
-        .map(|f| json_escape(f))
+        .map(|f| escape_json_string(f))
         .collect();
     let (mcdc_str, region_str, fn_str, line_str, branch_str) = match &rep.summary {
         Some(s) => (
@@ -1354,7 +1314,7 @@ pub fn render_json_report(rep: &CoverageReport) -> String {
         ),
     };
     let raw_str = match &rep.raw_report {
-        Some(r) => json_escape(r),
+        Some(r) => escape_json_string(r),
         None => "null".to_string(),
     };
 
@@ -1382,9 +1342,9 @@ pub fn render_json_report(rep: &CoverageReport) -> String {
   \"failures\": [{}],\n\
   \"llvm_cov_report\": {}\n\
 }}\n",
-        json_escape(&rep.target),
-        json_escape(rep.runner.as_str()),
-        json_escape(&rep.elf.display().to_string()),
+        escape_json_string(&rep.target),
+        escape_json_string(rep.runner.as_str()),
+        escape_json_string(&rep.elf.display().to_string()),
         fmt_opt_path(rep.profraw.as_deref()),
         fmt_opt_path(rep.profdata.as_deref()),
         region_str,
@@ -2196,5 +2156,45 @@ rustflags = ["-C", "link-arg=-T../../bsp/rh850-u2x/memory.x"]
         assert!(json.contains("\"min_branch\": null"));
         assert!(json.contains("\"min_line\": 0.00"));
         assert!(json.contains("\"passed\": false"));
+    }
+
+    #[test]
+    fn cargo_json_executable_extraction_decodes_utf8_unicode_escapes_and_skips_invalid() {
+        let sample = "\
+{\"reason\":\"compiler-message\",\"message\":{\"rendered\":\"note: \\\"compiler-artifact\\\" mentioned\"}}\n\
+not valid json mentioning \"compiler-artifact\" and \"executable\":\"/bad/path\"\n\
+{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///work/日本語#0.1.0\",\"target\":{\"kind\":[\"lib\"],\"name\":\"helper\"},\"profile\":{\"opt_level\":\"0\",\"debuginfo\":2,\"debug_assertions\":true,\"overflow_checks\":true,\"test\":false},\"features\":[],\"filenames\":[],\"executable\":\"\",\"fresh\":false}\n\
+{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///work/日本語#0.1.0\",\"target\":{\"kind\":[\"bin\"],\"name\":\"mcdc-runner\"},\"profile\":{\"opt_level\":\"0\",\"debuginfo\":2,\"debug_assertions\":true,\"overflow_checks\":true,\"test\":false},\"features\":[],\"filenames\":[\"/work/réseau/日本語/\\u006dcdc-\\u65e5\\u672c\"],\"executable\":\"/work/réseau/日本語/\\u006dcdc-\\u65e5\\u672c\",\"fresh\":false}\n\
+{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///work/日本語#0.1.0\",\"executable\":null}\n\
+{\"reason\":\"build-finished\",\"success\":true}\n";
+        let path = extract_cargo_executable_from_json(sample).unwrap();
+        assert_eq!(path, PathBuf::from("/work/réseau/日本語/mcdc-日本"));
+
+        let empty_only = "{\"reason\":\"compiler-artifact\",\"executable\":\"\"}\n\
+                          {\"reason\":\"compiler-artifact\",\"executable\":null}\n";
+        assert_eq!(extract_cargo_executable_from_json(empty_only), None);
+    }
+
+    #[test]
+    fn json_report_escapes_control_chars_with_shared_helper() {
+        let rep = CoverageReport {
+            target: "target\"\\\x08\x0c\n\r\t\x01".to_string(),
+            runner: RunnerKind::None,
+            elf: PathBuf::from("dir/app\"\x08.elf"),
+            profraw: None,
+            profdata: None,
+            summary: None,
+            thresholds: ThresholdConfig::default(),
+            verdict: ThresholdVerdict {
+                passed: false,
+                failures: vec!["fail:\x08\x0c\n\r\t\x02\"\\".to_string()],
+            },
+            raw_report: Some("line1\x08\x0c\nline2\t\"\\".to_string()),
+        };
+        let json = render_json_report(&rep);
+        assert!(json.contains("\"target\": \"target\\\"\\\\\\b\\f\\n\\r\\t\\u0001\""));
+        assert!(json.contains("\"elf\": \"dir/app\\\"\\b.elf\""));
+        assert!(json.contains("\"failures\": [\"fail:\\b\\f\\n\\r\\t\\u0002\\\"\\\\\"]"));
+        assert!(json.contains("\"llvm_cov_report\": \"line1\\b\\f\\nline2\\t\\\"\\\\\""));
     }
 }

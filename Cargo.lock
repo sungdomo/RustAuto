@@ -7,6 +7,7 @@ name = "cargo-rustauto-cov"
 version = "0.1.0"
 dependencies = [
  "rustauto-elf",
+ "rustauto-targets",
 ]
 
 [[package]]
