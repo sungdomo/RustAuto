@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Differential C/C++17 torture harness: host vs TriCore QEMU & RH850/TC49x/FXU ELF+DWARF."""
 
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 import glob
 import os
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -19,16 +21,12 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 CLANG = os.path.join(ROOT, "build", "llvm-rustc", "bin", "clang")
 LLD = os.path.join(ROOT, "build", "llvm-rustc", "bin", "lld")
 LLVM_MC = os.path.join(ROOT, "build", "llvm-rustc", "bin", "llvm-mc")
-DWARFDUMP = (
-    "llvm-dwarfdump-22"
-    if subprocess.call(
-        ["which", "llvm-dwarfdump-22"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    == 0
-    else "llvm-dwarfdump"
-)
+
+
+def get_dwarfdump() -> str:
+    import cli_util
+
+    return cli_util.resolve_dwarfdump()
 
 
 MAX_TRACE_LOG_BYTES = 32 * 1024 * 1024
@@ -201,7 +199,9 @@ def run_single_test(
     host_driver_c: str,
     host_driver_cpp: str,
     opts: list[str],
+    dwarfdump: str | None = None,
 ) -> tuple[str, list[str], int]:
+    dwarfdump_bin = dwarfdump or get_dwarfdump()
     name = os.path.basename(src)
     is_cpp = name.endswith(".cpp")
     lang_flags = (
@@ -274,7 +274,7 @@ def run_single_test(
         subprocess.check_call(
             [LLD, "-flavor", "gnu", "--gc-sections", "-T", rh_lds, rh_start, rh_obj, rh_libc, rh_rt, "-o", rh_elf]
         )
-        subprocess.check_call([DWARFDUMP, "--verify", rh_elf], stdout=subprocess.DEVNULL)
+        subprocess.check_call([dwarfdump_bin, "--verify", rh_elf], stdout=subprocess.DEVNULL)
         passed += 1
         lines.append(
             f"  [PASS] {name:30s} {opt}  host=tc37x={expected} (0x{expected:x})  rh850=ELF+DWARF OK"
@@ -298,7 +298,7 @@ def run_single_test(
             tc49_start, tc49_obj, tc49_libc, tc49_rt, "-o", tc49_elf,
         ]
     )
-    subprocess.check_call([DWARFDUMP, "--verify", tc49_elf], stdout=subprocess.DEVNULL)
+    subprocess.check_call([dwarfdump_bin, "--verify", tc49_elf], stdout=subprocess.DEVNULL)
 
     fxu_obj = os.path.join(td, f"{name}.fxu.O2.o")
     fxu_elf = os.path.join(td, f"{name}.fxu.O2.elf")
@@ -316,14 +316,37 @@ def run_single_test(
             rh_start, fxu_obj, fxu_libc, fxu_rt, "-o", fxu_elf,
         ]
     )
-    subprocess.check_call([DWARFDUMP, "--verify", fxu_elf], stdout=subprocess.DEVNULL)
+    subprocess.check_call([dwarfdump_bin, "--verify", fxu_elf], stdout=subprocess.DEVNULL)
     lines.append(
         f"  [PASS] {name:30s} -O2  tc49x=0x{tc49_flags:x}+ELF+DWARF  rh850-fxu=0x{fxu_flags:x}+ELF+DWARF"
     )
     return name, lines, passed
 
 
-def main():
+def main(argv: list[str] | None = None) -> int:
+    import cli_util
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.parse_args(argv)
+
+    clang_bin = os.environ.get("CLANG", CLANG)
+    lld_bin = os.environ.get("LLD", LLD)
+    llvm_mc_bin = os.environ.get("LLVM_MC", LLVM_MC)
+    dwarfdump_bin = get_dwarfdump()
+
+    cli_util.require_tools(
+        [
+            cli_util.ToolSpec("clang", clang_bin, "Run 'make build-llvm' (or set CLANG)."),
+            cli_util.ToolSpec("lld", lld_bin, "Run 'make build-llvm' (or set LLD)."),
+            cli_util.ToolSpec("llvm-mc", llvm_mc_bin, "Run 'make build-llvm' (or set LLVM_MC)."),
+            cli_util.ToolSpec("llvm-dwarfdump", dwarfdump_bin, "Install LLVM 22 tools or set LLVM_DWARFDUMP."),
+            cli_util.ToolSpec("qemu-system-tricore", "qemu-system-tricore", "Install qemu-system-misc."),
+            cli_util.ToolSpec("cc", "cc", "Install a host C compiler."),
+            cli_util.ToolSpec("c++", "c++", "Install a host C++ compiler."),
+        ],
+        root=Path(ROOT),
+    )
+
     torture_dir = os.path.join(ROOT, "tests", "clang", "torture")
     tests = sorted(
         glob.glob(os.path.join(torture_dir, "*.c"))
@@ -340,7 +363,7 @@ def main():
         rh_start = os.path.join(td, "rh_start.o")
         subprocess.check_call(
             [
-                LLVM_MC,
+                llvm_mc_bin,
                 "-triple=tricore-unknown-none-eabi",
                 "-mcpu=tc37x",
                 "-filetype=obj",
@@ -351,7 +374,7 @@ def main():
         )
         subprocess.check_call(
             [
-                LLVM_MC,
+                llvm_mc_bin,
                 "-triple=tricore-unknown-none-eabi",
                 "-mcpu=tc49x",
                 "-filetype=obj",
@@ -362,7 +385,7 @@ def main():
         )
         subprocess.check_call(
             [
-                LLVM_MC,
+                llvm_mc_bin,
                 "-triple=rh850-unknown-none-eabi",
                 "-mcpu=rh850g4mh",
                 "-filetype=obj",
@@ -373,15 +396,17 @@ def main():
         )
 
         host_driver_c = os.path.join(td, "driver.c")
-        open(host_driver_c, "w").write(
-            '#include <stdio.h>\nextern unsigned rust_main(void);\n'
-            'int main(void){ printf("%u\\n", rust_main()); return 0; }\n'
-        )
+        with open(host_driver_c, "w", encoding="utf-8") as fh:
+            fh.write(
+                '#include <stdio.h>\nextern unsigned rust_main(void);\n'
+                'int main(void){ printf("%u\\n", rust_main()); return 0; }\n'
+            )
         host_driver_cpp = os.path.join(td, "driver.cpp")
-        open(host_driver_cpp, "w").write(
-            '#include <stdio.h>\nextern "C" unsigned rust_main(void);\n'
-            'int main(void){ printf("%u\\n", rust_main()); return 0; }\n'
-        )
+        with open(host_driver_cpp, "w", encoding="utf-8") as fh:
+            fh.write(
+                '#include <stdio.h>\nextern "C" unsigned rust_main(void);\n'
+                'int main(void){ printf("%u\\n", rust_main()); return 0; }\n'
+            )
 
         t0 = time.monotonic()
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -396,6 +421,7 @@ def main():
                     host_driver_c,
                     host_driver_cpp,
                     opts,
+                    dwarfdump_bin,
                 )
                 for src in tests
             ]
@@ -412,7 +438,8 @@ def main():
             f"differential runs ({len(tests)} tests x {len(opts)} opts + tc49x/fxu -O2 checks) "
             f"in {dt:.1f}s."
         )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

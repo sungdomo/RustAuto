@@ -8,6 +8,7 @@ and preserves cross-references to qualification artifacts.
 
 from __future__ import annotations
 
+import argparse
 import pathlib
 import re
 import sys
@@ -99,7 +100,10 @@ def check_readme_doc(errors: list[str]) -> None:
             )
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.parse_args(argv)
+
     errors: list[str] = []
     check_rh850_abi_doc(errors)
     check_readme_doc(errors)

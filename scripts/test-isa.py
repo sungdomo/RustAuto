@@ -466,7 +466,15 @@ def verify_tricore(tools: dict[str, str]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    import cli_util
+
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=(
+            "Environment variables: LLVM_MC, LLD, LLC, LLVM_OBJDUMP, "
+            "LLVM_DWARFDUMP, RUSTC_STAGE1."
+        ),
+    )
     parser.add_argument("--arch", choices=("rh850", "tricore"), required=True)
     args = parser.parse_args(argv)
     tools = {
@@ -474,12 +482,24 @@ def main(argv: list[str] | None = None) -> int:
         "LLD": os.environ.get("LLD", "build/llvm-rustc/bin/lld"),
         "LLC": os.environ.get("LLC", "build/llvm-rustc/bin/llc"),
         "LLVM_OBJDUMP": os.environ.get("LLVM_OBJDUMP", "build/llvm-rustc/bin/llvm-objdump"),
-        "LLVM_DWARFDUMP": os.environ.get("LLVM_DWARFDUMP", "llvm-dwarfdump"),
+        "LLVM_DWARFDUMP": cli_util.resolve_dwarfdump(),
         "RUSTC_STAGE1": os.environ.get(
             "RUSTC_STAGE1",
             "upstream/rust/build/x86_64-unknown-linux-gnu/stage1/bin/rustc",
         ),
     }
+    cli_util.require_tools(
+        [
+            cli_util.ToolSpec("llvm-mc", tools["LLVM_MC"], "Run 'make build-llvm' (or set LLVM_MC)."),
+            cli_util.ToolSpec("lld", tools["LLD"], "Run 'make build-llvm' (or set LLD)."),
+            cli_util.ToolSpec("llc", tools["LLC"], "Run 'make build-llvm' (or set LLC)."),
+            cli_util.ToolSpec("llvm-objdump", tools["LLVM_OBJDUMP"], "Run 'make build-llvm' (or set LLVM_OBJDUMP)."),
+            cli_util.ToolSpec("llvm-dwarfdump", tools["LLVM_DWARFDUMP"], "Install LLVM 22 tools or set LLVM_DWARFDUMP."),
+            cli_util.ToolSpec("rustc (stage1)", tools["RUSTC_STAGE1"], "Run 'make build-rustc' or 'make bootstrap-compiler' (or set RUSTC_STAGE1)."),
+            cli_util.ToolSpec("readelf", "readelf", "Install binutils (readelf)."),
+        ],
+        root=ROOT,
+    )
     if args.arch == "rh850":
         verify_rh850(tools)
     else:

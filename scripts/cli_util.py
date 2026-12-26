@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Shared standard-library CLI preflight, tool resolution, and error helpers.
+
+Provides executable preflight checks, lazy llvm-dwarfdump resolution, and
+consistent stderr error reporting so developer scripts fail fast with
+actionable recovery hints instead of raw Python tracebacks.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import shutil
+import sys
+from typing import NoReturn
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    """Required executable and actionable recovery hint when missing."""
+
+    name: str
+    path: str | Path
+    hint: str
+
+
+def die(message: str, code: int = 1) -> NoReturn:
+    """Print an error message to stderr and exit with a non-zero status."""
+    print(f"ERROR: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def _is_explicit_path(tool: str | Path) -> bool:
+    raw = os.fspath(tool)
+    if os.sep in raw:
+        return True
+    if os.altsep is not None and os.altsep in raw:
+        return True
+    return False
+
+
+def resolve_tool(tool: str | Path, *, root: Path | None = None) -> str | None:
+    """Return an executable path for ``tool`` or ``None`` if unavailable.
+
+    Explicit paths (containing a directory separator) are checked directly as
+    executable files, resolving relative paths against ``root`` when given.
+    Bare command names are looked up on ``PATH`` via ``shutil.which``.
+    """
+    raw = os.fspath(tool)
+    if not raw:
+        return None
+    if _is_explicit_path(raw):
+        candidate = Path(raw)
+        if not candidate.is_absolute() and root is not None:
+            candidate = root / candidate
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+        return None
+    return shutil.which(raw)
+
+
+def find_missing_tools(
+    specs: Sequence[ToolSpec],
+    *,
+    root: Path | None = None,
+) -> list[ToolSpec]:
+    """Return all ``ToolSpec`` entries that are missing or not executable."""
+    missing: list[ToolSpec] = []
+    for spec in specs:
+        if resolve_tool(spec.path, root=root) is None:
+            missing.append(spec)
+    return missing
+
+
+def require_tools(
+    specs: Sequence[ToolSpec],
+    *,
+    root: Path | None = None,
+) -> None:
+    """Verify all required tools exist and are executable, or exit non-zero."""
+    missing = find_missing_tools(specs, root=root)
+    if not missing:
+        return
+    lines = ["Missing required tool(s):"]
+    for spec in missing:
+        lines.append(f"  - {spec.name}: {os.fspath(spec.path)}")
+        if spec.hint:
+            lines.append(f"    Recovery: {spec.hint}")
+    print("\n".join(lines), file=sys.stderr)
+    raise SystemExit(1)
+
+
+def resolve_dwarfdump(env_var: str = "LLVM_DWARFDUMP") -> str:
+    """Lazily resolve ``llvm-dwarfdump`` without spawning subprocesses.
+
+    Honors ``env_var`` when set and non-empty; otherwise prefers
+    ``llvm-dwarfdump-22`` on ``PATH`` and falls back to ``llvm-dwarfdump``.
+    """
+    override = os.environ.get(env_var, "").strip()
+    if override:
+        return override
+    if shutil.which("llvm-dwarfdump-22") is not None:
+        return "llvm-dwarfdump-22"
+    return "llvm-dwarfdump"
