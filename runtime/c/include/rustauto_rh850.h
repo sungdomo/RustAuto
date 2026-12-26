@@ -23,45 +23,47 @@ extern "C" {
 #ifdef __RH850__
 
 /* System register access (stsr / ldsr). */
-#define __rh850_stsr(reg, sel)                                                  \
-  __extension__({                                                               \
-    uint32_t __val;                                                             \
-    __asm__ volatile("stsr %1, %0, %2"                                          \
-                     : "=r"(__val)                                              \
-                     : "i"(reg), "i"(sel)                                       \
-                     : "memory");                                               \
-    __val;                                                                      \
-  })
+#define __rh850_stsr(reg, sel) ((uint32_t)__builtin_rh850_stsr((reg), (sel)))
 
 #define __rh850_ldsr(val, reg, sel)                                             \
-  do {                                                                          \
-    uint32_t __val = (uint32_t)(val);                                           \
-    __asm__ volatile("ldsr %0, %1, %2"                                          \
-                     :                                                          \
-                     : "r"(__val), "i"(reg), "i"(sel)                           \
-                     : "memory");                                               \
-  } while (0)
+  __builtin_rh850_ldsr((uint32_t)(val), (reg), (sel))
+
+/* Bit manipulation instructions (set1 / clr1 / not1 / tst1). */
+#define __rh850_set1(addr, bit) __builtin_rh850_set1((addr), (bit))
+#define __rh850_clr1(addr, bit) __builtin_rh850_clr1((addr), (bit))
+#define __rh850_not1(addr, bit) __builtin_rh850_not1((addr), (bit))
+#define __rh850_tst1(addr, bit) ((uint32_t)__builtin_rh850_tst1((addr), (bit)))
+
+/* Atomic compare-and-exchange and LL/SC instructions (caxi / ldl.w / stc.w). */
+static inline uint32_t __rh850_caxi(volatile uint32_t *addr, uint32_t cmp,
+                                    uint32_t newval) {
+  return __builtin_rh850_caxi(addr, cmp, newval);
+}
+
+static inline uint32_t __rh850_ldlw(volatile uint32_t *addr) {
+  return __builtin_rh850_ldlw(addr);
+}
+
+static inline uint32_t __rh850_stcw(volatile uint32_t *addr, uint32_t val) {
+  return __builtin_rh850_stcw(addr, val);
+}
 
 /* Memory, pipeline, instruction, exception, and LL/SC synchronization. */
-static inline void __rh850_synci(void) { __asm__ volatile("synci" ::: "memory"); }
-static inline void __rh850_syncm(void) { __asm__ volatile("syncm" ::: "memory"); }
-static inline void __rh850_syncp(void) { __asm__ volatile("syncp" ::: "memory"); }
-static inline void __rh850_synce(void) { __asm__ volatile("synce" ::: "memory"); }
-static inline void __rh850_cll(void) { __asm__ volatile("cll" ::: "memory"); }
+static inline void __rh850_synci(void) { __builtin_rh850_synci(); }
+static inline void __rh850_syncm(void) { __builtin_rh850_syncm(); }
+static inline void __rh850_syncp(void) { __builtin_rh850_syncp(); }
+static inline void __rh850_synce(void) { __builtin_rh850_synce(); }
+static inline void __rh850_cll(void) { __builtin_rh850_cll(); }
 
 /* Interrupt control and critical-section save/restore. */
-static inline void __rh850_di(void) { __asm__ volatile("di" ::: "memory"); }
-static inline void __rh850_ei(void) { __asm__ volatile("ei" ::: "memory"); }
+static inline void __rh850_di(void) { __builtin_rh850_di(); }
+static inline void __rh850_ei(void) { __builtin_rh850_ei(); }
 static inline void __rh850_disable(void) { __rh850_di(); }
 static inline void __rh850_enable(void) { __rh850_ei(); }
 
 static inline uint32_t __rh850_disable_and_save(void) {
-  uint32_t __psw;
-  __asm__ volatile("stsr 5, %0, 0\n\t"
-                   "di"
-                   : "=r"(__psw)
-                   :
-                   : "memory");
+  uint32_t __psw = __rh850_stsr(5, 0);
+  __rh850_di();
   return __psw;
 }
 
@@ -72,12 +74,10 @@ static inline void __rh850_restore(uint32_t state) {
 }
 
 /* Execution control and low-power wait. */
-static inline void __rh850_nop(void) { __asm__ volatile("nop" ::: "memory"); }
-static inline void __rh850_halt(void) { __asm__ volatile("halt" ::: "memory"); }
+static inline void __rh850_nop(void) { __builtin_rh850_nop(); }
+static inline void __rh850_halt(void) { __builtin_rh850_halt(); }
 static inline void __rh850_wait(void) { __rh850_halt(); }
-static inline void __rh850_snooze(void) {
-  __asm__ volatile("snooze" ::: "memory");
-}
+static inline void __rh850_snooze(void) { __builtin_rh850_snooze(); }
 
 /* Cache maintenance and prefetch. */
 #define __rh850_cache(op, addr)                                                 \
@@ -142,63 +142,43 @@ static inline void __rh850_stm_gsr(uint32_t *buf) {
 
 /* Byte/halfword swap, bit search, and saturating arithmetic intrinsics. */
 static inline uint32_t __rh850_bsw(uint32_t a) {
-  uint32_t res;
-  __asm__("bsw %1, %0" : "=r"(res) : "r"(a));
-  return res;
+  return __builtin_rh850_bsw(a);
 }
 
 static inline uint32_t __rh850_bsh(uint32_t a) {
-  uint32_t res;
-  __asm__("bsh %1, %0" : "=r"(res) : "r"(a));
-  return res;
+  return __builtin_rh850_bsh(a);
 }
 
 static inline uint32_t __rh850_hsw(uint32_t a) {
-  uint32_t res;
-  __asm__("hsw %1, %0" : "=r"(res) : "r"(a));
-  return res;
+  return __builtin_rh850_hsw(a);
 }
 
 static inline uint32_t __rh850_hsh(uint32_t a) {
-  uint32_t res;
-  __asm__("hsh %1, %0" : "=r"(res) : "r"(a));
-  return res;
+  return __builtin_rh850_hsh(a);
 }
 
 static inline uint32_t __rh850_sch0r(uint32_t a) {
-  uint32_t res;
-  __asm__("sch0r %1, %0" : "=r"(res) : "r"(a));
-  return res;
+  return __builtin_rh850_sch0r(a);
 }
 
 static inline uint32_t __rh850_sch1r(uint32_t a) {
-  uint32_t res;
-  __asm__("sch1r %1, %0" : "=r"(res) : "r"(a));
-  return res;
+  return __builtin_rh850_sch1r(a);
 }
 
 static inline uint32_t __rh850_sch0l(uint32_t a) {
-  uint32_t res;
-  __asm__("sch0l %1, %0" : "=r"(res) : "r"(a));
-  return res;
+  return __builtin_rh850_sch0l(a);
 }
 
 static inline uint32_t __rh850_sch1l(uint32_t a) {
-  uint32_t res;
-  __asm__("sch1l %1, %0" : "=r"(res) : "r"(a));
-  return res;
+  return __builtin_rh850_sch1l(a);
 }
 
 static inline int32_t __rh850_satadd(int32_t a, int32_t b) {
-  int32_t res;
-  __asm__("satadd %2, %1, %0" : "=r"(res) : "r"(a), "r"(b));
-  return res;
+  return __builtin_rh850_satadd(a, b);
 }
 
 static inline int32_t __rh850_satsub(int32_t a, int32_t b) {
-  int32_t res;
-  __asm__("satsub %2, %1, %0" : "=r"(res) : "r"(a), "r"(b));
-  return res;
+  return __builtin_rh850_satsub(a, b);
 }
 
 #else

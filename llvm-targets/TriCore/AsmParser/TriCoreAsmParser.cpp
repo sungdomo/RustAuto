@@ -702,6 +702,8 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
     } else if (op(1).isDataReg() && op(2).isDataReg()) {
       unsigned Opc = StringSwitch<unsigned>(Mnemonic)
                          .Case("abs", TriCore::ABS32_r)
+                         .Case("abss", TriCore::ABSS32_r)
+                         .Case("parity", TriCore::PARITY32_r)
                          .Case("clz", TriCore::CLZ32_r)
                          .Case("clo", TriCore::CLO32_r)
                          .Case("cls", TriCore::CLS32_r)
@@ -925,6 +927,7 @@ bool TriCoreAsmParser::matchAndEmitInstruction(
                          .Case("adds.u", TriCore::ADDSU32_rr)
                          .Case("subs", TriCore::SUBS32_rr)
                          .Case("subs.u", TriCore::SUBSU32_rr)
+                         .Case("absdif", TriCore::ABSDIF32_rr)
                          .Case("min", TriCore::MIN32_rr)
                          .Case("min.u", TriCore::MINU32_rr)
                          .Case("max", TriCore::MAX32_rr)

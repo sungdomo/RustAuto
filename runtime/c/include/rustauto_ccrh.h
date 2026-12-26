@@ -75,9 +75,20 @@ extern "C" {
 #define __stsr_rh(regID, selID) __rh850_stsr((regID), (selID))
 #define __ldsr_rh(regID, selID, val) __rh850_ldsr((val), (regID), (selID))
 
+/* Bit manipulation & atomic instructions (CC-RH names). */
+#define __set1(addr, bit) __rh850_set1((addr), (bit))
+#define __clr1(addr, bit) __rh850_clr1((addr), (bit))
+#define __not1(addr, bit) __rh850_not1((addr), (bit))
+#define __tst1(addr, bit) __rh850_tst1((addr), (bit))
+#define __caxi(addr, cmp, newval)                                              \
+  __rh850_caxi((volatile uint32_t *)(addr), (uint32_t)(cmp), (uint32_t)(newval))
+#define __ldlw(addr) __rh850_ldlw((volatile uint32_t *)(addr))
+#define __stcw(addr, val)                                                      \
+  __rh850_stcw((volatile uint32_t *)(addr), (uint32_t)(val))
+
 /* Interrupt control & critical-section helpers. */
-CCRH_INLINE void __DI(void) { __rh850_di(); }
-CCRH_INLINE void __EI(void) { __rh850_ei(); }
+#define __DI() __rh850_di()
+#define __EI() __rh850_ei()
 CCRH_INLINE void __disable(void) { __rh850_disable(); }
 CCRH_INLINE void __enable(void) { __rh850_enable(); }
 CCRH_INLINE uint32_t __disable_and_save(void) {
@@ -86,17 +97,17 @@ CCRH_INLINE uint32_t __disable_and_save(void) {
 CCRH_INLINE void __restore(uint32_t state) { __rh850_restore(state); }
 
 /* Execution control & low-power wait. */
-CCRH_INLINE void __nop(void) { __rh850_nop(); }
-CCRH_INLINE void __halt(void) { __rh850_halt(); }
+#define __nop() __rh850_nop()
+#define __halt() __rh850_halt()
 CCRH_INLINE void __wait(void) { __rh850_wait(); }
-CCRH_INLINE void __snooze(void) { __rh850_snooze(); }
+#define __snooze() __rh850_snooze()
 
 /* Synchronization barriers & LL/SC reservation clear. */
-CCRH_INLINE void __synce(void) { __rh850_synce(); }
-CCRH_INLINE void __synci(void) { __rh850_synci(); }
-CCRH_INLINE void __syncm(void) { __rh850_syncm(); }
-CCRH_INLINE void __syncp(void) { __rh850_syncp(); }
-CCRH_INLINE void __cll(void) { __rh850_cll(); }
+#define __synce() __rh850_synce()
+#define __synci() __rh850_synci()
+#define __syncm() __rh850_syncm()
+#define __syncp() __rh850_syncp()
+#define __cll() __rh850_cll()
 
 /* Cache maintenance & prefetch. */
 #define __cache(op, addr) __rh850_cache((op), (addr))
@@ -120,20 +131,16 @@ CCRH_INLINE void __ldm_gsr(const uint32_t *buf) { __rh850_ldm_gsr(buf); }
 CCRH_INLINE void __stm_gsr(uint32_t *buf) { __rh850_stm_gsr(buf); }
 
 /* Byte/halfword swap, bit search, and saturating arithmetic. */
-CCRH_INLINE uint32_t __bsw(uint32_t a) { return __rh850_bsw(a); }
-CCRH_INLINE uint32_t __bsh(uint32_t a) { return __rh850_bsh(a); }
-CCRH_INLINE uint32_t __hsw(uint32_t a) { return __rh850_hsw(a); }
-CCRH_INLINE uint32_t __hsh(uint32_t a) { return __rh850_hsh(a); }
-CCRH_INLINE uint32_t __sch0r(uint32_t a) { return __rh850_sch0r(a); }
-CCRH_INLINE uint32_t __sch1r(uint32_t a) { return __rh850_sch1r(a); }
-CCRH_INLINE uint32_t __sch0l(uint32_t a) { return __rh850_sch0l(a); }
-CCRH_INLINE uint32_t __sch1l(uint32_t a) { return __rh850_sch1l(a); }
-CCRH_INLINE int32_t __satadd(int32_t a, int32_t b) {
-  return __rh850_satadd(a, b);
-}
-CCRH_INLINE int32_t __satsub(int32_t a, int32_t b) {
-  return __rh850_satsub(a, b);
-}
+#define __bsw(a) __rh850_bsw(a)
+#define __bsh(a) __rh850_bsh(a)
+#define __hsw(a) __rh850_hsw(a)
+#define __hsh(a) __rh850_hsh(a)
+#define __sch0r(a) __rh850_sch0r(a)
+#define __sch1r(a) __rh850_sch1r(a)
+#define __sch0l(a) __rh850_sch0l(a)
+#define __sch1l(a) __rh850_sch1l(a)
+#define __satadd(a, b) __rh850_satadd((a), (b))
+#define __satsub(a, b) __rh850_satsub((a), (b))
 
 #endif /* __RH850__ */
 

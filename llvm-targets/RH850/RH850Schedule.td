@@ -127,7 +127,7 @@ def : InstRW<[WriteG4MHDivQ], (instrs DIVQ32_rr, DIVQU32_rr)>;
 
 def : InstRW<[WriteG4MHLoad], (instregex
   "^SLD16_", "^LD32_", "^LD48_dw$", "^DISPOSE32",
-  "^POPSP$", "^LDM_MP$", "^LDM_GSR$"
+  "^POPSP$", "^LDM_MP$", "^LDM_GSR$", "^TST1_"
 )>;
 
 def : InstRW<[WriteG4MHStore], (instregex
@@ -136,7 +136,8 @@ def : InstRW<[WriteG4MHStore], (instregex
 )>;
 
 def : InstRW<[WriteG4MHAtomic], (instrs
-  LDL_W, LDL_BU, LDL_HU, STC_W, STC_B, STC_H
+  LDL_W, LDL_BU, LDL_HU, STC_W, STC_B, STC_H,
+  SET1_imm, NOT1_imm, CLR1_imm, SET1_reg, NOT1_reg, CLR1_reg, CAXI
 )>;
 
 def : InstRW<[WriteG4MHBr], (instrs
@@ -284,7 +285,7 @@ def : InstRW<[WriteG3MDivQ], (instrs DIVQ32_rr, DIVQU32_rr)>;
 
 def : InstRW<[WriteG3MLoad], (instregex
   "^SLD16_", "^LD32_", "^LD48_dw$", "^DISPOSE32",
-  "^POPSP$", "^LDM_MP$", "^LDM_GSR$"
+  "^POPSP$", "^LDM_MP$", "^LDM_GSR$", "^TST1_"
 )>;
 
 def : InstRW<[WriteG3MStore], (instregex
@@ -293,7 +294,8 @@ def : InstRW<[WriteG3MStore], (instregex
 )>;
 
 def : InstRW<[WriteG3MAtomic], (instrs
-  LDL_W, LDL_BU, LDL_HU, STC_W, STC_B, STC_H
+  LDL_W, LDL_BU, LDL_HU, STC_W, STC_B, STC_H,
+  SET1_imm, NOT1_imm, CLR1_imm, SET1_reg, NOT1_reg, CLR1_reg, CAXI
 )>;
 
 def : InstRW<[WriteG3MBr], (instrs
