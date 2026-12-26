@@ -13,6 +13,8 @@ Verifies:
   TriCore CSA/DWARF unwinding on `*-unknown-rustauto-eabi` and C++17 builds.
 - qualification/TRACEABILITY_MATRIX.md cites specific `mk/*.mk` modules instead of
   monolithic `Makefile` and every referenced repository file path exists on disk.
+- AGENTS.md stays synchronized with local-runnable jobs in .github/workflows/rustauto-ci.yml
+  and workspace.members in Cargo.toml.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from __future__ import annotations
 import argparse
 import pathlib
 import re
+import shlex
 import sys
 import tomllib
 
@@ -29,6 +32,7 @@ MAKEFILE = ROOT / "Makefile"
 TARGETS_DIR = ROOT / "targets"
 CRATES_DIR = ROOT / "crates"
 INSTALL_TOOLCHAIN_SH = ROOT / "scripts" / "install-toolchain.sh"
+CI_WORKFLOW = ROOT / ".github" / "workflows" / "rustauto-ci.yml"
 
 RH850_ABI_DOC = ROOT / "docs" / "abi" / "RH850_ABI.md"
 TRICORE_EABI_DOC = ROOT / "docs" / "abi" / "TRICORE_EABI.md"
@@ -36,8 +40,14 @@ ARCHITECTURE_DOC = ROOT / "docs" / "ARCHITECTURE.md"
 ROADMAP_DOC = ROOT / "docs" / "ROADMAP.md"
 TRACEABILITY_DOC = ROOT / "qualification" / "TRACEABILITY_MATRIX.md"
 README_DOC = ROOT / "README.md"
+AGENTS_DOC = ROOT / "AGENTS.md"
 QUAL_REPORT_DOC = ROOT / "qualification" / "QUALIFICATION_REPORT.md"
 TCL_PLAN_DOC = ROOT / "qualification" / "TCL_PLAN.md"
+
+CI_ONLY_JOBS = frozenset({"qualification-suite", "release"})
+MAKE_FLAGS_WITH_ARG = frozenset(
+    {"-C", "-f", "-I", "-o", "-W", "--file", "--makefile", "--directory"}
+)
 
 CCRH_TARGETS = (
     "rh850-g3m-unknown-none-ccrh",
@@ -83,11 +93,11 @@ def extract_markdown_section(text: str, heading: str) -> str:
     return match.group(1) if match else ""
 
 
-def load_cargo_crates(errors: list[str]) -> list[str]:
-    """Parse Cargo.toml for all workspace members and excluded crates/* directories."""
+def load_cargo_crates(errors: list[str]) -> tuple[list[str], list[str]]:
+    """Parse Cargo.toml for all crates and workspace.members under crates/."""
     if not CARGO_TOML.is_file():
         errors.append("Missing required file: Cargo.toml")
-        return []
+        return [], []
 
     data = tomllib.loads(CARGO_TOML.read_text(encoding="utf-8"))
     workspace = data.get("workspace", {})
@@ -117,7 +127,147 @@ def load_cargo_crates(errors: list[str]) -> list[str]:
                     f"Cargo.toml: references crates/{crate} which does not exist on disk"
                 )
 
-    return all_crates
+    return all_crates, members
+
+
+def join_shell_continuations(script: str) -> str:
+    """Join backslash-escaped line continuations in a shell script."""
+    return re.sub(r"\\\r?\n[ \t]*", " ", script)
+
+
+def extract_make_targets_from_script(script: str) -> list[str]:
+    """Extract ordered, unique `make` target names from a shell script."""
+    targets: list[str] = []
+    seen: set[str] = set()
+    joined = join_shell_continuations(script)
+
+    for raw_line in joined.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        for subcmd in re.split(r"\s*(?:&&|\|\||;)\s*", line):
+            subcmd = subcmd.strip()
+            if not subcmd or not re.match(r"^make(?:\s|$)", subcmd):
+                continue
+            try:
+                tokens = shlex.split(subcmd, comments=True)
+            except ValueError:
+                tokens = subcmd.split()
+            if not tokens or tokens[0] != "make":
+                continue
+
+            skip_next = False
+            for token in tokens[1:]:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if token in MAKE_FLAGS_WITH_ARG:
+                    skip_next = True
+                    continue
+                if token.startswith("-") or "=" in token:
+                    continue
+                if token not in seen:
+                    seen.add(token)
+                    targets.append(token)
+
+    return targets
+
+
+def extract_tarball_smoke_commands(script: str) -> list[str]:
+    """Extract `bash scripts/test-release-tarball.sh ...` commands from a shell script."""
+    commands: list[str] = []
+    joined = join_shell_continuations(script)
+    for raw_line in joined.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        for subcmd in re.split(r"\s*(?:&&|\|\||;)\s*", line):
+            subcmd = subcmd.strip()
+            if re.match(r"^bash\s+scripts/test-release-tarball\.sh(?:\s|$)", subcmd):
+                normalized = re.sub(r"\s+", " ", subcmd)
+                if normalized not in commands:
+                    commands.append(normalized)
+    return commands
+
+
+def load_ci_local_jobs(errors: list[str]) -> dict[str, dict[str, list[str]]]:
+    """Parse .github/workflows/rustauto-ci.yml for local-runnable jobs and commands."""
+    if not CI_WORKFLOW.is_file():
+        errors.append(f"Missing required file: {CI_WORKFLOW.relative_to(ROOT)}")
+        return {}
+
+    lines = CI_WORKFLOW.read_text(encoding="utf-8").splitlines()
+    jobs: dict[str, dict[str, list[str]]] = {}
+    in_jobs = False
+    current_job: str | None = None
+    idx = 0
+    total = len(lines)
+
+    while idx < total:
+        line = lines[idx]
+        if not in_jobs:
+            if re.match(r"^jobs:\s*(?:#.*)?$", line):
+                in_jobs = True
+            idx += 1
+            continue
+
+        if line.strip() and not line.lstrip().startswith("#") and not line.startswith(" "):
+            break
+
+        job_match = re.match(r"^  ([a-z0-9][a-z0-9-]*):\s*(?:#.*)?$", line)
+        if job_match:
+            job_id = job_match.group(1)
+            if job_id in CI_ONLY_JOBS:
+                current_job = None
+            else:
+                current_job = job_id
+                jobs[current_job] = {"make_targets": [], "tarball_commands": []}
+            idx += 1
+            continue
+
+        if current_job is None:
+            idx += 1
+            continue
+
+        run_match = re.match(r"^(\s+)(?:-\s+)?run:\s*(.*)$", line)
+        if run_match:
+            run_indent = len(run_match.group(1))
+            rest = run_match.group(2).strip()
+            if re.match(r"^[|>][+-]?\d*(?:\s*#.*)?$", rest):
+                block_lines: list[str] = []
+                idx += 1
+                while idx < total:
+                    sub = lines[idx]
+                    if not sub.strip():
+                        block_lines.append("")
+                        idx += 1
+                        continue
+                    sub_indent = len(sub) - len(sub.lstrip(" "))
+                    if sub_indent <= run_indent:
+                        break
+                    block_lines.append(sub[sub_indent:])
+                    idx += 1
+                script = "\n".join(block_lines)
+            else:
+                script = rest
+                idx += 1
+
+            job_entry = jobs[current_job]
+            for target in extract_make_targets_from_script(script):
+                if target not in job_entry["make_targets"]:
+                    job_entry["make_targets"].append(target)
+            for cmd in extract_tarball_smoke_commands(script):
+                if cmd not in job_entry["tarball_commands"]:
+                    job_entry["tarball_commands"].append(cmd)
+            continue
+
+        idx += 1
+
+    if not jobs:
+        errors.append(
+            f"{CI_WORKFLOW.relative_to(ROOT)}: failed to parse any local-runnable CI jobs"
+        )
+    return jobs
 
 
 def load_target_jsons(errors: list[str]) -> list[str]:
@@ -582,15 +732,162 @@ def check_tcl_plan(errors: list[str]) -> None:
             errors.append(f"{rel}: missing {label} ('{needle}')")
 
 
+def extract_agents_job_sections(text: str) -> dict[str, str]:
+    """Extract level-3 job sections ('### ... (`<job_id>`)') from AGENTS.md."""
+    ci_section = extract_markdown_section(text, "Local Commands Matching CI Jobs")
+    if not ci_section:
+        return {}
+
+    heading_pattern = re.compile(r"^###\s+.*?\(`([a-z0-9-]+)`\)\s*$", re.MULTILINE)
+    matches = list(heading_pattern.finditer(ci_section))
+    sections: dict[str, str] = {}
+    for idx, match in enumerate(matches):
+        start = match.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(ci_section)
+        sections[match.group(1)] = ci_section[start:end]
+    return sections
+
+
+def extract_fenced_code_blocks(section: str) -> list[str]:
+    """Return contents of fenced Markdown code blocks in `section`."""
+    return [
+        m.group(1)
+        for m in re.finditer(r"```[^\n]*\n(.*?)```", section, re.DOTALL)
+    ]
+
+
+def ci_command_to_pattern(ci_cmd: str) -> re.Pattern[str]:
+    """Convert a CI command containing `${{ ... }}` placeholders into a regex."""
+    parts = re.split(r"\$\{\{[^}]+\}\}", ci_cmd)
+    regex = r"[^\s]+".join(re.escape(part) for part in parts)
+    return re.compile(rf"^{regex}$")
+
+
+def check_agents_doc(
+    errors: list[str],
+    workspace_members: list[str],
+    ci_local_jobs: dict[str, dict[str, list[str]]],
+) -> None:
+    if not AGENTS_DOC.is_file():
+        errors.append(f"Missing required file: {AGENTS_DOC.relative_to(ROOT)}")
+        return
+
+    text = AGENTS_DOC.read_text(encoding="utf-8")
+    rel = AGENTS_DOC.relative_to(ROOT)
+
+    job_sections = extract_agents_job_sections(text)
+    if not job_sections:
+        errors.append(
+            f"{rel}: missing '## Local Commands Matching CI Jobs' section or job headings"
+        )
+    else:
+        for job_id, ci_info in ci_local_jobs.items():
+            if job_id not in job_sections:
+                errors.append(
+                    f"{rel}: missing heading for local-runnable CI job '{job_id}' "
+                    f"from {CI_WORKFLOW.relative_to(ROOT)}"
+                )
+                continue
+
+            section = job_sections[job_id]
+            code_blocks = extract_fenced_code_blocks(section)
+            doc_targets: list[str] = []
+            doc_tarball_cmds: list[str] = []
+            for block in code_blocks:
+                for target in extract_make_targets_from_script(block):
+                    if target not in doc_targets:
+                        doc_targets.append(target)
+                for cmd in extract_tarball_smoke_commands(block):
+                    if cmd not in doc_tarball_cmds:
+                        doc_tarball_cmds.append(cmd)
+
+            ci_targets = ci_info["make_targets"]
+            for target in ci_targets:
+                if target not in doc_targets:
+                    errors.append(
+                        f"{rel}: '{job_id}' section is missing make target '{target}' "
+                        f"from {CI_WORKFLOW.relative_to(ROOT)}"
+                    )
+
+            if (
+                "build-safety-tools" in ci_targets
+                and "install-toolchain" in ci_targets
+                and ci_targets.index("build-safety-tools")
+                < ci_targets.index("install-toolchain")
+                and "build-safety-tools" in doc_targets
+                and "install-toolchain" in doc_targets
+                and doc_targets.index("build-safety-tools")
+                > doc_targets.index("install-toolchain")
+            ):
+                errors.append(
+                    f"{rel}: '{job_id}' section must run 'build-safety-tools' "
+                    "before 'install-toolchain'"
+                )
+
+            for ci_cmd in ci_info["tarball_commands"]:
+                cmd_pattern = ci_command_to_pattern(ci_cmd)
+                if not any(cmd_pattern.match(doc_cmd) for doc_cmd in doc_tarball_cmds):
+                    errors.append(
+                        f"{rel}: '{job_id}' section is missing tarball smoke command "
+                        f"matching '{ci_cmd}'"
+                    )
+
+    scope_match = re.search(r"^- \*\*Workspace scope\*\*:(.*)$", text, re.MULTILINE)
+    if not scope_match:
+        errors.append(f"{rel}: missing '- **Workspace scope**:' guardrail bullet")
+        return
+
+    scope_line = scope_match.group(1)
+    count_match = re.search(r"\b(\d+)\s+host workspace crates\b", scope_line)
+    if not count_match:
+        errors.append(
+            f"{rel}: '- **Workspace scope**:' bullet must state '<N> host workspace crates'"
+        )
+    else:
+        documented_count = int(count_match.group(1))
+        if documented_count != len(workspace_members):
+            errors.append(
+                f"{rel}: '- **Workspace scope**:' lists {documented_count} host workspace "
+                f"crates, but Cargo.toml defines {len(workspace_members)}"
+            )
+
+    crates_match = re.search(r"host workspace crates\s*\(([^)]+)\)", scope_line)
+    if not crates_match:
+        errors.append(
+            f"{rel}: '- **Workspace scope**:' bullet must list workspace member crates in parentheses"
+        )
+    else:
+        documented_crates = BACKTICK_PATTERN.findall(crates_match.group(1))
+        expected_set = set(workspace_members)
+        documented_set = set(documented_crates)
+        missing = sorted(expected_set - documented_set)
+        extra = sorted(documented_set - expected_set)
+        if missing:
+            errors.append(
+                f"{rel}: '- **Workspace scope**:' is missing Cargo.toml workspace member(s): "
+                + ", ".join(missing)
+            )
+        if extra:
+            errors.append(
+                f"{rel}: '- **Workspace scope**:' lists unknown non-workspace crate(s): "
+                + ", ".join(extra)
+            )
+        if len(documented_crates) != len(documented_set):
+            errors.append(
+                f"{rel}: '- **Workspace scope**:' contains duplicate crate names"
+            )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args(argv)
 
     errors: list[str] = []
-    all_crates = load_cargo_crates(errors)
+    all_crates, workspace_members = load_cargo_crates(errors)
     target_jsons = load_target_jsons(errors)
     mk_includes = load_makefile_includes(errors)
     staged_targets = load_staged_rust_targets(errors)
+    ci_local_jobs = load_ci_local_jobs(errors)
 
     check_rh850_abi_doc(errors)
     check_readme_doc(errors, all_crates, target_jsons, mk_includes, staged_targets)
@@ -600,6 +897,7 @@ def main(argv: list[str] | None = None) -> int:
     check_traceability_matrix_doc(errors)
     check_qualification_report(errors)
     check_tcl_plan(errors)
+    check_agents_doc(errors, workspace_members, ci_local_jobs)
 
     if errors:
         print("Documentation consistency check FAILED:", file=sys.stderr)
