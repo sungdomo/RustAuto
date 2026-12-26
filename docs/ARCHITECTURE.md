@@ -5,12 +5,12 @@ RustAuto pairs an upstream-aligned `rustc` frontend (`1.100.1`) and **Clang / Cl
 ## 1. End-to-End Compilation Pipeline
 
 ```text
-  Rust Source (.rs) + core + compiler_builtins + alloc + rustauto-atomic64
+  Rust Source (.rs) + core + compiler_builtins + alloc + rustauto-atomic64 (or std + unwind)
   C11 / C++17 Source (.c / .cpp) + multilib (libc / libm / libc++ / compiler-rt)
           │
           ▼
-    rustc 1.100.1 (4 target JSONs)   |   clang / clang++ 22 (5-ISA multilib.yaml)
-    • Policy: panic=abort, relocation-model=static, no_std
+    rustc 1.100.1 (6 target JSONs in targets/, 8 staged targets)  |  clang / clang++ 22 (5-ISA multilib.yaml)
+    • 4 no_std *-unknown-none-eabi (panic=abort, static) + 4 std *-unknown-rustauto-eabi (panic=unwind)
           │
           ▼  LLVM IR / Bitcode (-flto, -flto=thin, -C linker-plugin-lto)
     LLVM 22 Optimizer & Codegen (out-of-tree targets symlinked into llvm/lib/Target/)
@@ -42,12 +42,35 @@ While assembly emission (`.s`) is supported for instruction-selection inspection
 4. **Deterministic, Reproducible Builds (ISO 26262)**:
    - Emitting ELF directly inside LLVM MC avoids external text-assembler non-determinism (timestamps, temp paths, tool version drift) so builds are bit-for-bit reproducible.
 
-## 3. Shared Verification Infrastructure
+## 3. Target Inventory, Shared Verification Workspace & Modular Build
 
-Before expanding Instruction Selection (`ISel`) and Register Allocation (`RegAlloc`), RustAuto establishes four offline verification crates:
+### Target Specifications & Staged Rust Targets
 
-- `rustauto-targets`: Validates target spec invariants (`little`-endian, 32-bit pointers, `panic=abort`, `static` relocations, 32-bit atomics).
-- `rustauto-elf`: Builds, parses, and validates ELF32 headers and `PT_LOAD` program headers for `EM_TRICORE` (`44`) and `EM_V800` (`36`).
-- `rustauto-abi-harness`: Executable oracle for **TriCore EABI** and **Renesas CC-RH ABI** argument/return assignment and C/Rust FFI test generation.
-- `rustauto-qemu-runner`: Executes generated TriCore ELF32 images in `qemu-system-tricore` (`tricore_testboard`, `-cpu tc37x`) and inspects live CPU/instruction traces.
-- `scripts/c-differential-qemu.py` & `scripts/c-fuzz-qemu.py`: Parallel differential C11/C++17 torture harness (28 tests × `-O0`/`-O2`/`-Oz` + `tc49x`/`fxu`) and deterministic UB-free C11 fuzzer (100+ programs × `-O2`/`-Oz`) verified bit-exact against host `cc`.
+- **Target Spec JSONs (`targets/`, 6 files)**:
+  - `tricore-tc162-unknown-none-eabi.json`, `tricore-tc18-unknown-none-eabi.json`
+  - `rh850-g3m-unknown-none-eabi.json`, `rh850-g4mh-unknown-none-eabi.json`
+  - `rh850-g3m-unknown-none-ccrh.json`, `rh850-g4mh-unknown-none-ccrh.json` (CC-RH interop profiles)
+- **Staged Rust Targets (`scripts/install-toolchain.sh`, 8 targets)**:
+  - `#![no_std]` + `panic=abort` (4): `tricore-tc162-unknown-none-eabi`, `tricore-tc18-unknown-none-eabi`, `rh850-g3m-unknown-none-eabi`, `rh850-g4mh-unknown-none-eabi`
+  - Self-contained `std` + `panic=unwind` (4): `tricore-tc162-unknown-rustauto-eabi`, `tricore-tc18-unknown-rustauto-eabi`, `rh850-g3m-unknown-rustauto-eabi`, `rh850-g4mh-unknown-rustauto-eabi`
+
+### Offline Host Workspace & Target Crates (`Cargo.toml`, 11 directories under `crates/`)
+
+RustAuto maintains **7 offline host workspace crates** (zero external crate dependencies, **110/110** workspace unit tests) and **4 excluded target-only `#![no_std]` crates**:
+
+- **Host Workspace Members (7)**:
+  - `rustauto-targets`: Validates target spec invariants (`little`-endian, 32-bit pointers, `panic=abort` for `no_std`, `static` relocations, 32-bit atomics) and safety wrapper flags.
+  - `rustauto-elf`: Builds, parses, and validates ELF32 headers and `PT_LOAD` program headers for `EM_TRICORE` (`44`) and `EM_V800` (`36`).
+  - `rustauto-abi-harness`: Executable oracle for **TriCore EABI** and **Renesas CC-RH ABI** argument/return assignment and C/Rust FFI test generation.
+  - `rustauto-qemu-runner`: Executes generated TriCore ELF32 images in `qemu-system-tricore` (`tricore_testboard`, `-cpu tc37x`) and inspects live CPU/instruction traces.
+  - `rustauto-stack-analyzer`: Static worst-case stack-usage, TriCore CSA frame depth, ISR preemption-priority nesting, and call-graph analyzer (`.stack_sizes` + disassembly fallback).
+  - `rustauto-profile`: Safe `#![no_std]` LLVM Raw Profile v10 buffer and chunked streaming library for ISO 26262-6 MC/DC coverage.
+  - `cargo-rustauto-cov`: Zero-dependency Cargo subcommand for MC/DC instrumentation, profile merging, and threshold gating.
+- **Excluded Target Crates (4)**:
+  - `rustauto-atomic64`: Multi-core-safe `#![no_std]` 64-bit software atomics (`__atomic_*_8` shim).
+  - `rustauto-tricore`: `#![no_std]` TriCore HAL (CSFR, IRQs, cache, HV, DSP).
+  - `rustauto-rh850`: `#![no_std]` RH850 HAL (sysregs, IRQs, cache, HV, FXU, PMU).
+  - `rustauto-profiler-builtins`: Bare-metal `profiler_builtins` sysroot crate backing `-C instrument-coverage=mcdc`.
+- **Modular Build & Verification Drivers (`Makefile` + `mk/*.mk`, 6 modules)**:
+  - `mk/common.mk` (shared variables, target lists, macros), `mk/build.mk` (LLVM, stage-1 `rustc`, sysroot, C runtime, toolchain staging), `mk/test-rust.mk` (Rust codegen, ABI, FPU, optimization, safety, validation, `std`, ISA tests), `mk/test-c.mk` (lit, Clang, C/C++17 differential torture, LTO, fuzzing), `mk/hil.mk` (RAM-only TC4D9XP & RH850/U2B24E HIL builds and runners), and `mk/packaging.mk` (Cargo demos, vendor parity/MC/DC/stack checks, reproducible release tarballs).
+  - `scripts/c-differential-qemu.py` & `scripts/c-fuzz-qemu.py`: Parallel differential C11/C++17 torture harness (28 tests × `-O0`/`-O2`/`-Oz` + `tc49x`/`fxu`) and deterministic UB-free C11 fuzzer (100+ programs × `-O2`/`-Oz`) verified bit-exact against host `cc`.
