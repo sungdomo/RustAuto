@@ -5,13 +5,19 @@
 	test-isa-ext test-rh850-isa test-tricore-isa
 
 verify-tblgen: ## Run llvm-tblgen checks for TriCore and RH850
-	@mkdir -p build/tblgen/TriCore build/tblgen/RH850
+	@rm -rf build/tblgen/inc
+	@mkdir -p build/tblgen/TriCore build/tblgen/RH850 build/tblgen/inc/llvm/include/llvm/IR
+	@cp $(LLVM_INC)/llvm/IR/Intrinsics.td build/tblgen/inc/llvm/include/llvm/IR/Intrinsics.td
+	@git apply --directory=build/tblgen/inc \
+		--include='*llvm/include/llvm/IR/Intrinsics*.td' \
+		patches/llvm-22-rustauto.patch
 	@set -e; for mode in $(TBLGEN_MODES) -gen-disassembler; do \
 		out_name=$$(echo "$$mode" | sed 's/^-gen-//; s/^disassembler$$/disasm/'); \
 		for pair in TriCore:TriCore RH850:RH850; do \
 			dir="$${pair%%:*}"; pfx="$${pair#*:}"; \
 			echo "[llvm-tblgen $$dir] $$mode"; \
-			$(LLVM_TBLGEN) $$mode -I llvm-targets/$$dir -I $(LLVM_INC) \
+			$(LLVM_TBLGEN) $$mode -I llvm-targets/$$dir \
+				-I build/tblgen/inc/llvm/include -I $(LLVM_INC) \
 				llvm-targets/$$dir/$$pfx.td -o build/tblgen/$$dir/$${pfx}Gen$${out_name}.inc; \
 			test -s build/tblgen/$$dir/$${pfx}Gen$${out_name}.inc; \
 		done; \
