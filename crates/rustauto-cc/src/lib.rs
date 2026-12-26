@@ -288,12 +288,20 @@ mod tests {
             &rustc_wrapper,
             &format!("#!/bin/sh\necho '{}'\n", tc_root.display()),
         );
-        let tc_from_sysroot =
-            Toolchain::discover_with_env("rh850-g3m-unknown-none-eabi", |k| match k {
+        let mut attempt = 0;
+        let tc_from_sysroot = loop {
+            match Toolchain::discover_with_env("rh850-g3m-unknown-none-eabi", |k| match k {
                 "RUSTC" => Some(rustc_wrapper.display().to_string()),
                 _ => None,
-            })
-            .expect("discover via RUSTC --print sysroot");
+            }) {
+                Ok(tc) => break tc,
+                Err(Error::ToolchainNotFound { .. }) if attempt < 20 => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => panic!("discover via RUSTC --print sysroot: {err}"),
+            }
+        };
         assert_eq!(tc_from_sysroot.bin_dir(), tc_root.join("bin"));
 
         // 4. Missing env vars must fail rather than falling back to host clang

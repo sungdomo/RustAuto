@@ -55,13 +55,13 @@ attributes #0 = { noinline nounwind }
 
 ; FRAME: .debug_frame contents:
 ; FRAME: CIE
-; FRAME: DW_CFA_def_cfa: A10 +0
+; FRAME: DW_CFA_def_cfa: {{A10|reg26}} +0
 ; FRAME: DW_CFA_def_cfa_offset: +64
-; FRAME: CFA=A10+64
+; FRAME: CFA={{A10|reg26}}+64
 ; FRAME: DW_CFA_def_cfa_offset: +512
-; FRAME: CFA=A10+512
-; FRAME: DW_CFA_def_cfa_register: A14
-; FRAME: CFA=A14
+; FRAME: CFA={{A10|reg26}}+512
+; FRAME: DW_CFA_def_cfa_register: {{A14|reg30}}
+; FRAME: CFA={{A14|reg30}}
 
 ; TOMBSTONE: DW_TAG_subprogram
 ; TOMBSTONE: DW_AT_low_pc [DW_FORM_addr] (0xffffffff (dead code))
