@@ -1,0 +1,74 @@
+# Shared toolchain discovery and validation helper for RustAuto CMake toolchain files.
+# Minimum supported CMake version: 3.20.
+
+include_guard()
+
+function(rustauto_init_toolchain)
+  set(options "")
+  set(oneValueArgs TARGET_NAME DEFAULT_CPU)
+  set(multiValueArgs ALLOWED_CPUS)
+  cmake_parse_arguments(_ra "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
+
+  if(_ra_UNPARSED_ARGUMENTS)
+    message(FATAL_ERROR
+      "rustauto_init_toolchain(): unexpected argument(s): ${_ra_UNPARSED_ARGUMENTS}"
+    )
+  endif()
+  if(_ra_KEYWORDS_MISSING_VALUES)
+    message(FATAL_ERROR
+      "rustauto_init_toolchain(): missing value(s) for keyword(s): ${_ra_KEYWORDS_MISSING_VALUES}"
+    )
+  endif()
+  if(NOT _ra_TARGET_NAME OR NOT _ra_DEFAULT_CPU OR NOT _ra_ALLOWED_CPUS)
+    message(FATAL_ERROR
+      "rustauto_init_toolchain() requires TARGET_NAME, DEFAULT_CPU, and ALLOWED_CPUS"
+    )
+  endif()
+
+  if(NOT DEFINED RUSTAUTO_TOOLCHAIN_DIR)
+    if(DEFINED ENV{RUSTAUTO_TOOLCHAIN_DIR} AND NOT "$ENV{RUSTAUTO_TOOLCHAIN_DIR}" STREQUAL "")
+      set(RUSTAUTO_TOOLCHAIN_DIR "$ENV{RUSTAUTO_TOOLCHAIN_DIR}" CACHE PATH "RustAuto toolchain root")
+    elseif(EXISTS "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../build/toolchain/bin/clang")
+      get_filename_component(_ra_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../build/toolchain" ABSOLUTE)
+      set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root")
+    elseif(EXISTS "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../toolchain/bin/clang")
+      get_filename_component(_ra_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../toolchain" ABSOLUTE)
+      set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root")
+    else()
+      message(FATAL_ERROR
+        "RUSTAUTO_TOOLCHAIN_DIR not found; set -DRUSTAUTO_TOOLCHAIN_DIR=/path/to/toolchain "
+        "or export RUSTAUTO_TOOLCHAIN_DIR."
+      )
+    endif()
+  endif()
+
+  foreach(_ra_tool IN ITEMS clang clang++ ld.lld)
+    set(_ra_tool_path "${RUSTAUTO_TOOLCHAIN_DIR}/bin/${_ra_tool}")
+    if(NOT EXISTS "${_ra_tool_path}" OR IS_DIRECTORY "${_ra_tool_path}")
+      message(FATAL_ERROR
+        "Invalid RUSTAUTO_TOOLCHAIN_DIR='${RUSTAUTO_TOOLCHAIN_DIR}': "
+        "missing required toolchain binary '${_ra_tool_path}'. "
+        "Set -DRUSTAUTO_TOOLCHAIN_DIR=/path/to/toolchain (or ENV{RUSTAUTO_TOOLCHAIN_DIR}) "
+        "to a valid RustAuto toolchain root."
+      )
+    endif()
+  endforeach()
+
+  string(JOIN ", " _ra_allowed_cpus_str ${_ra_ALLOWED_CPUS})
+  set(RUSTAUTO_CPU "${_ra_DEFAULT_CPU}" CACHE STRING "${_ra_TARGET_NAME} CPU (${_ra_allowed_cpus_str})")
+  set_property(CACHE RUSTAUTO_CPU PROPERTY STRINGS ${_ra_ALLOWED_CPUS})
+
+  if(NOT "${RUSTAUTO_CPU}" IN_LIST _ra_ALLOWED_CPUS)
+    message(FATAL_ERROR
+      "Unsupported RUSTAUTO_CPU='${RUSTAUTO_CPU}' for ${_ra_TARGET_NAME}. "
+      "Supported values: ${_ra_allowed_cpus_str}."
+    )
+  endif()
+
+  list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES
+    RUSTAUTO_TOOLCHAIN_DIR
+    RUSTAUTO_CPU
+    RUSTAUTO_STACK_ANALYZER
+  )
+  set(CMAKE_TRY_COMPILE_PLATFORM_VARIABLES "${CMAKE_TRY_COMPILE_PLATFORM_VARIABLES}" PARENT_SCOPE)
+endfunction()
