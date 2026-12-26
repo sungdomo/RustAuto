@@ -1,7 +1,10 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -108,6 +111,19 @@ fn rustauto_targets_equals_root_and_invalid_args() {
     }
 }
 
+fn run_command_retry_etxtbsy(cmd: &mut Command) -> Output {
+    for attempt in 0..20 {
+        match cmd.output() {
+            Ok(out) => return out,
+            Err(err) if err.kind() == ErrorKind::ExecutableFileBusy && attempt < 19 => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("failed to run command {cmd:?}: {err}"),
+        }
+    }
+    unreachable!("loop returns or panics on final attempt")
+}
+
 #[test]
 fn relocated_rustauto_targets_discovers_repo_root_at_runtime() {
     let bin_dir = unique_temp_dir("relocated_bin");
@@ -116,15 +132,17 @@ fn relocated_rustauto_targets_discovers_repo_root_at_runtime() {
             .file_name()
             .expect("binary filename"),
     );
-    fs::copy(targets_bin(), &relocated_bin).unwrap();
+    if fs::hard_link(targets_bin(), &relocated_bin).is_err() {
+        fs::copy(targets_bin(), &relocated_bin).unwrap();
+    }
 
     // Run relocated binary from a nested directory inside the repo checkout.
     let nested_cwd = repo_root().join("crates").join("rustauto-targets");
-    let out_inside = Command::new(&relocated_bin)
-        .current_dir(&nested_cwd)
-        .arg("check")
-        .output()
-        .unwrap();
+    let out_inside = run_command_retry_etxtbsy(
+        Command::new(&relocated_bin)
+            .current_dir(&nested_cwd)
+            .arg("check"),
+    );
     assert_eq!(
         out_inside.status.code(),
         Some(0),
@@ -138,11 +156,11 @@ fn relocated_rustauto_targets_discovers_repo_root_at_runtime() {
     );
 
     // Run relocated binary from outside any repo checkout -> clear error, exit 1.
-    let out_outside = Command::new(&relocated_bin)
-        .current_dir(&bin_dir)
-        .arg("check")
-        .output()
-        .unwrap();
+    let out_outside = run_command_retry_etxtbsy(
+        Command::new(&relocated_bin)
+            .current_dir(&bin_dir)
+            .arg("check"),
+    );
     let _ = fs::remove_dir_all(&bin_dir);
     assert_eq!(out_outside.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out_outside.stderr);
