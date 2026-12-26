@@ -620,8 +620,21 @@ pub fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+const MAX_RSP_SKIP_BYTES: usize = 4096;
+const MAX_RSP_PACKET_BYTES: usize = 65_536;
+
+fn parse_hex_nibble(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(format!("invalid hex digit 0x{b:02x}")),
+    }
+}
+
 fn recv_rsp_packet(stream: &mut TcpStream) -> Result<String, String> {
     let mut byte = [0u8; 1];
+    let mut skipped = 0usize;
     loop {
         let n = stream
             .read(&mut byte)
@@ -631,6 +644,12 @@ fn recv_rsp_packet(stream: &mut TcpStream) -> Result<String, String> {
         }
         if byte[0] == b'$' {
             break;
+        }
+        skipped += 1;
+        if skipped > MAX_RSP_SKIP_BYTES {
+            return Err(format!(
+                "QEMU GDB-RSP exceeded maximum {MAX_RSP_SKIP_BYTES} skipped bytes before '$'"
+            ));
         }
     }
     let mut payload = Vec::new();
@@ -646,9 +665,31 @@ fn recv_rsp_packet(stream: &mut TcpStream) -> Result<String, String> {
             stream
                 .read_exact(&mut csum)
                 .map_err(|e| format!("QEMU GDB-RSP checksum read error: {e}"))?;
+            let expected = match (parse_hex_nibble(csum[0]), parse_hex_nibble(csum[1])) {
+                (Ok(hi), Ok(lo)) => (hi << 4) | lo,
+                _ => {
+                    let _ = stream.write_all(b"-");
+                    return Err(format!(
+                        "QEMU GDB-RSP invalid checksum hex bytes: {:02x} {:02x}",
+                        csum[0], csum[1]
+                    ));
+                }
+            };
+            let actual: u8 = payload.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+            if actual != expected {
+                let _ = stream.write_all(b"-");
+                return Err(format!(
+                    "QEMU GDB-RSP checksum mismatch: expected #{expected:02x}, computed #{actual:02x}"
+                ));
+            }
             // Send '+' ACK
             let _ = stream.write_all(b"+");
             return Ok(String::from_utf8_lossy(&payload).into_owned());
+        }
+        if payload.len() >= MAX_RSP_PACKET_BYTES {
+            return Err(format!(
+                "QEMU GDB-RSP packet payload exceeded maximum size of {MAX_RSP_PACKET_BYTES} bytes"
+            ));
         }
         payload.push(byte[0]);
     }
@@ -1542,5 +1583,115 @@ rustflags = ["-C", "link-arg=-T../../bsp/rh850-u2x/memory.x"]
         );
         let rh = parse_target_rustflags_from_config(cfg_toml, "rh850-g4mh-unknown-none-eabi");
         assert_eq!(rh, vec!["-C", "link-arg=-T../../bsp/rh850-u2x/memory.x"]);
+    }
+
+    fn run_rsp_server_test(server_bytes: Vec<u8>) -> (Result<String, String>, Vec<u8>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = conn.write_all(&server_bytes);
+            let _ = conn.shutdown(std::net::Shutdown::Write);
+            let mut ack_buf = Vec::new();
+            let _ = conn.read_to_end(&mut ack_buf);
+            ack_buf
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let res = recv_rsp_packet(&mut client);
+        drop(client);
+
+        let ack_buf = server.join().unwrap();
+        (res, ack_buf)
+    }
+
+    #[test]
+    fn recv_rsp_packet_accepts_valid_packets_and_leading_acks() {
+        // Lowercase hex checksum with leading '+' ACK bytes
+        let (res, ack) = run_rsp_server_test(b"+++$OK#9a".to_vec());
+        assert_eq!(res.unwrap(), "OK");
+        assert_eq!(ack, b"+");
+
+        // Uppercase hex checksum
+        let (res, ack) = run_rsp_server_test(b"$OK#9A".to_vec());
+        assert_eq!(res.unwrap(), "OK");
+        assert_eq!(ack, b"+");
+
+        // Empty payload
+        let (res, ack) = run_rsp_server_test(b"$#00".to_vec());
+        assert_eq!(res.unwrap(), "");
+        assert_eq!(ack, b"+");
+
+        // Exact boundary: MAX_RSP_SKIP_BYTES leading bytes before '$'
+        let mut boundary_skip = vec![b'+'; MAX_RSP_SKIP_BYTES];
+        boundary_skip.extend_from_slice(b"$OK#9a");
+        let (res, ack) = run_rsp_server_test(boundary_skip);
+        assert_eq!(res.unwrap(), "OK");
+        assert_eq!(ack, b"+");
+
+        // Exact boundary: MAX_RSP_PACKET_BYTES payload bytes
+        let max_payload = "a".repeat(MAX_RSP_PACKET_BYTES);
+        let (res, ack) = run_rsp_server_test(encode_rsp_packet(&max_payload));
+        assert_eq!(res.unwrap().len(), MAX_RSP_PACKET_BYTES);
+        assert_eq!(ack, b"+");
+    }
+
+    #[test]
+    fn recv_rsp_packet_rejects_invalid_checksum() {
+        // Mismatched checksum ($OK#9b instead of #9a)
+        let (res, ack) = run_rsp_server_test(b"$OK#9b".to_vec());
+        let err = res.unwrap_err();
+        assert!(err.contains("checksum mismatch"), "unexpected error: {err}");
+        assert_eq!(ack, b"-");
+
+        // Non-hex checksum digits
+        let (res, ack) = run_rsp_server_test(b"$OK#zz".to_vec());
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("invalid checksum hex"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(ack, b"-");
+    }
+
+    #[test]
+    fn recv_rsp_packet_rejects_oversized_payload() {
+        let mut oversized = Vec::with_capacity(MAX_RSP_PACKET_BYTES + 5);
+        oversized.push(b'$');
+        oversized.resize(1 + MAX_RSP_PACKET_BYTES + 1, b'a');
+        oversized.extend_from_slice(b"#00");
+
+        let (res, ack) = run_rsp_server_test(oversized);
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("exceeded maximum size"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !ack.contains(&b'+'),
+            "must not send '+' ACK on oversized packet"
+        );
+    }
+
+    #[test]
+    fn recv_rsp_packet_rejects_excessive_pre_packet_noise() {
+        let mut noisy = vec![b'+'; MAX_RSP_SKIP_BYTES + 1];
+        noisy.extend_from_slice(b"$OK#9a");
+
+        let (res, ack) = run_rsp_server_test(noisy);
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("exceeded maximum") && err.contains("skipped bytes"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !ack.contains(&b'+'),
+            "must not send '+' ACK on excessive noise"
+        );
     }
 }
