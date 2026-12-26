@@ -30,7 +30,7 @@ Unlike ARM or RISC-V, TriCore `call` and `ret` instructions **automatically** sa
 - **Compiler Implications**:
   - Function prologues do **not** push `d8`–`d15` or `a12`–`a15` onto the data stack (`a10`), because the hardware `call` already saved them into a CSA block.
   - Stack-depth analysis (`-Z emit-stack-sizes`) must track **both** data stack bytes and worst-case CSA call depth to prevent `FCX` CSA pool exhaustion traps.
-  - Only `panic = "abort"` is permitted. Stack unwinding across hardware CSA chains is unsupported for safety-critical builds.
+  - For safety-critical ASIL D `#![no_std]` builds (`*-unknown-none-eabi`), `panic = "abort"` is mandatory to guarantee zero exception-handling overhead and deterministic latency. For hosted-style target `std` (`*-unknown-rustauto-eabi`, `KB-005`) and C++17 (`-fexceptions`, `KB-007`) builds, TriCore hardware CSA + Itanium DWARF `.eh_frame` unwinding (`runtime/c/src/unwind_core.cpp`, handling TC1.8 `PCXI.UL` bit 20 vs TC1.6.2 bit 22) is supported and verified on live AURIX TC4D9XP silicon and QEMU `tc37x`.
   - Interrupt Service Routines (ISRs) return via `rfe` rather than `ret` and save/restore lower context if clobbering caller-saved registers.
 
 ## 3. TriCore EABI Calling Convention

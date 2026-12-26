@@ -97,7 +97,7 @@ Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream
 
 | Check | Status | Coverage |
 | :--- | :---: | :--- |
-| TableGen & Host Workspace | **PASS** | `TriCore.td` / `RH850.td` verification + **31/31** workspace unit tests incl. 7/7 `rustauto-stack-analyzer` (zero external crate deps) |
+| TableGen & Host Workspace | **PASS** | `TriCore.td` / `RH850.td` verification + **110/110** workspace unit tests incl. 40 `rustauto-stack-analyzer`, 26 `rustauto-targets`, 20 `rustauto-qemu-runner`, 8 `cargo-rustauto-cov`, 6 `rustauto-elf`, 6 `rustauto-profile`, 4 `rustauto-abi-harness` (zero external crate deps) |
 | `llvm-lit` Regression Suite | **26/26 PASS** | Target ABI, interrupt attributes, iLLD ISA encodings (+11 16-bit ops), large-frame BOL subwords, loop density (`density-v2.ll`), aligned `R_TRICORE_16SM=5`, and `multilib.yaml` selection |
 | Static Stack & Call-Graph | **PASS** | `make test-stack-analyzer` v2 (disasm fallback, ISR preemption-priority nesting + CSA, JSON `--config`/`--isr`/`stack_overrides`; TriCore `152 B`/`6` CSA, RH850 `160 B`, strict/negative checks) |
 | C/C++17 Differential Torture | **84/84 PASS** | 28 C11/C++17 tests × (`-O0`, `-O2`, `-Oz`) live on QEMU `tc37x` + `tc49x`/`fxu` ELF+DWARF |
@@ -152,7 +152,7 @@ make bootstrap-compiler   # Runs make build-llvm (build/llvm-rustc) followed by 
 ### 4. Toolchain Staging & Verification
 
 ```bash
-make install-toolchain    # Stage rustc + clang/clang++ + lld + 6 no_std + 4 std Rust sysroots + 5 C/C++ multilibs
+make install-toolchain    # Stage rustc + clang/clang++ + lld + 10 Rust target sysroots (6 no_std + 4 std) + 5 C/C++ multilibs
 make test-standalone-c    # Standalone C11/C++17 (RTTI, setjmp, multi-core errno/locks, all 5 multilibs)
 make test-std             # Target std & panic=unwind across all 4 *-unknown-rustauto-eabi targets + QEMU tc37x
 make test-std-cpp-interop # Mixed Rust std panic=unwind + C++17 throw/catch & RAII cleanup on QEMU tc37x
@@ -192,9 +192,22 @@ make hil-u2b24e hil-u2b24e-ext hil-u2b24e-hv
 
 ```text
 RustAuto/
-├── Cargo.toml                  # Offline host workspace (zero external crate deps)
-├── Makefile                    # TableGen, LLVM/rustc, ISA, HIL, and packaging targets
-├── targets/                    # Custom rustc target specification JSONs
+├── Cargo.toml                  # Offline host workspace (7 host crates + 4 excluded target crates)
+├── Makefile                    # Entry-point Makefile (includes mk/*.mk fragments)
+├── mk/
+│   ├── common.mk               # Shared toolchain variables, target lists, Make macros & BSP startup
+│   ├── build.mk                # LLVM 22, stage-1 rustc, sysroot, C/C++ runtime & toolchain staging
+│   ├── test-rust.mk            # Rust codegen, ABI, FPU, opt, safety, validation, std & ISA gates
+│   ├── test-c.mk               # llvm-lit, Clang, C11/C++17 differential torture, LTO & fuzzing
+│   ├── hil.mk                  # RAM-only AURIX TC4D9XP & RH850/U2B24E HIL builds and runners
+│   └── packaging.mk            # Cargo demos, vendor interop/MC/DC/stack checks & release tarballs
+├── targets/                    # 6 custom rustc target specification JSONs
+│   ├── tricore-tc162-unknown-none-eabi.json
+│   ├── tricore-tc18-unknown-none-eabi.json
+│   ├── rh850-g3m-unknown-none-eabi.json
+│   ├── rh850-g4mh-unknown-none-eabi.json
+│   ├── rh850-g3m-unknown-none-ccrh.json
+│   └── rh850-g4mh-unknown-none-ccrh.json
 ├── patches/                    # Upstream patches for LLVM 22.1.8 and rustc 1.100.1
 ├── llvm-targets/
 │   ├── TriCore/                # LLVM 22 TriCore backend (ISel, MC, AsmParser, Disassembler)
@@ -204,9 +217,13 @@ RustAuto/
 │   ├── rustauto-elf/           # ELF32 builder, parser & architecture header validator
 │   ├── rustauto-abi-harness/   # TriCore EABI & RH850 ELF-EABI calling convention oracle
 │   ├── rustauto-qemu-runner/   # Live qemu-system-tricore TC37x execution harness
-│   ├── rustauto-atomic64/      # no_std 64-bit software atomics library
-│   ├── rustauto-tricore/       # no_std TriCore HAL (CSFR, IRQs, cache, HV, DSP)
-│   └── rustauto-rh850/         # no_std RH850 HAL (sysregs, IRQs, cache, HV, FXU, PMU)
+│   ├── rustauto-stack-analyzer/# Static worst-case stack, CSA & call-graph analyzer
+│   ├── rustauto-profile/       # Safe no_std LLVM Raw Profile v10 MC/DC buffer & streaming API
+│   ├── cargo-rustauto-cov/     # Zero-dep Cargo MC/DC instrumentation & reporting CLI
+│   ├── rustauto-atomic64/      # no_std 64-bit software atomics library (excluded target crate)
+│   ├── rustauto-tricore/       # no_std TriCore HAL: CSFR, IRQs, cache, HV, DSP (excluded)
+│   ├── rustauto-rh850/         # no_std RH850 HAL: sysregs, IRQs, cache, HV, FXU, PMU (excluded)
+│   └── rustauto-profiler-builtins/ # Bare-metal profiler_builtins sysroot crate (excluded)
 ├── bsp/
 │   ├── tricore-tc3xx/          # AURIX TC3xx linker scripts + TASKING .lsl mapping
 │   ├── tricore-tc4xx/          # AURIX TC4Dx Flash & RAM-only HIL linker scripts/startup
@@ -223,11 +240,15 @@ RustAuto/
 ├── qualification/              # ISO 26262-8 TCL plan, safety manual, matrix & known bugs
 └── scripts/
     ├── check-env.sh            # Verify host tools, LLVM 22 versions & disk capacity
+    ├── check-docs.py           # Offline docs, RH850 ABI, layout & traceability parity checker
     ├── sync-upstream.sh        # Clone pinned LLVM 22 / rustc, apply patches, wire symlinks
     ├── build-llvm.sh           # Configure & build out-of-tree LLVM 22 (build/llvm-rustc)
     ├── build-rustc.sh          # Generate bootstrap.toml & build stage-1 rustc
-    ├── install-toolchain.sh    # Stage turnkey toolchain + 6 no_std / 4 std sysroots
+    ├── install-toolchain.sh    # Stage turnkey toolchain + 10 Rust target sysroots (6 no_std + 4 std)
     ├── package-release.sh      # Build reproducible release archive + SHA-256 manifest
+    ├── test-isa.py             # TriCore & RH850 ISA encoding/disassembly verification driver
+    ├── test-standalone-c.py    # Standalone C11/C++17 multilib, RTTI, EH & setjmp test driver
+    ├── run-qemu-check.py       # QEMU tc37x ELF execution & register assertion driver
     ├── hil-tc4d9*.py           # RAM-only AURIX TC4D9XP HIL runners (base/ext/hv/DWARF)
     └── hil-u2b24e.py           # RAM-only RH850/U2B24E HIL runner (dry-run/winIDEA/GDB)
 ```
