@@ -31,9 +31,21 @@ runs:
             'build/c-runtime' \
             'build/llvm-rustc/lib/clang/22/lib' \
             'build/llvm-rustc/lib/clang-runtimes' \
-            'build/toolchain'
+            'build/toolchain' \
+            'build/stamps' \
+            'target/release/rustauto-targets' \
+            'target/release/rustauto-safety-check' \
+            'target/release/rustauto-self-test' \
+            'target/release/rustauto-stack-analyzer' \
+            'target/release/cargo-rustauto-cov' \
+            'target/release/rustauto-runner'
           echo "EOF"
         } >> "$GITHUB_OUTPUT"
+
+    - name: Record Cache Stamp Input Digests
+      if: inputs.mode == 'save'
+      shell: bash
+      run: python3 scripts/cache-stamps.py record
 
     - name: Save Staged Sysroot, C/C++ Runtime & Toolchain Cache
       if: inputs.mode == 'save'
@@ -49,3 +61,8 @@ runs:
         path: ${{ steps.config.outputs.path }}
         key: ${{ steps.config.outputs.key }}
         fail-on-cache-miss: true
+
+    - name: Verify Digests & Normalize Restored Cache Timestamps
+      if: inputs.mode == 'restore'
+      shell: bash
+      run: python3 scripts/cache-stamps.py restore

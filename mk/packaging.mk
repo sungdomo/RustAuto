@@ -110,8 +110,7 @@ test-mcdc: install-toolchain ## Run MC/DC coverage verification (QEMU)
 test-mcdc-hil: check-hil-env install-toolchain ## Run MC/DC coverage verification on TC4D9XP HIL
 	$(HIL_PYTHON) scripts/test-mcdc.py --hil --workspace "$(WINIDEA_WORKSPACE)" --reboot-flash
 
-test-stack-analyzer: install-toolchain ## Verify static stack-usage & call-graph analyzer
-	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --release -p rustauto-stack-analyzer
+test-stack-analyzer: install-toolchain build-safety-tools ## Verify static stack-usage & call-graph analyzer
 	@mkdir -p build/stack-analyzer
 	$(TOOLCHAIN_BIN)/clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -g -ffreestanding -fno-builtin -fstack-size-section -c tests/stack-analyzer/stack_test.c -o build/stack-analyzer/tc_stack.o
 	$(TOOLCHAIN_BIN)/clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -g -ffreestanding -fno-builtin -c tests/stack-analyzer/no_stack_size.c -o build/stack-analyzer/tc_nosize.o

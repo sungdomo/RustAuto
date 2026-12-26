@@ -3,6 +3,8 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -140,14 +142,109 @@ def max_tree_mtime_ns(root_dir: str, *, exclude_subdir: str | None = None, suffi
     return latest
 
 
-def is_fresh(target: str, max_dep_mtime_ns: int, force: bool = False) -> bool:
+def is_fresh(
+    target: str,
+    max_dep_mtime_ns: int,
+    force: bool = False,
+    *,
+    recorded_digest: str | None = None,
+    current_digest: str | None = None,
+) -> bool:
     if force:
         return False
     try:
         st = os.stat(target)
     except OSError:
         return False
-    return st.st_size > 0 and st.st_mtime_ns >= max_dep_mtime_ns
+    if st.st_size <= 0:
+        return False
+    if st.st_mtime_ns >= max_dep_mtime_ns:
+        return True
+    return (
+        recorded_digest is not None
+        and current_digest is not None
+        and recorded_digest == current_digest
+    )
+
+
+def _sha256_file(path: str, cache: dict[str, str]) -> str:
+    digest = cache.get(path)
+    if digest is not None:
+        return digest
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    digest = h.hexdigest()
+    cache[path] = digest
+    return digest
+
+
+def _tree_digest(
+    root_dir: str,
+    cache: dict[str, str],
+    *,
+    exclude_subdir: str | None = None,
+    suffix: str | None = None,
+) -> str:
+    h = hashlib.sha256()
+    if not os.path.isdir(root_dir):
+        return h.hexdigest()
+    paths: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root_dir):
+        dirnames.sort()
+        if exclude_subdir is not None and dirpath == root_dir and exclude_subdir in dirnames:
+            dirnames.remove(exclude_subdir)
+        for name in sorted(filenames):
+            if suffix is not None and not name.endswith(suffix):
+                continue
+            paths.append(os.path.join(dirpath, name))
+    for full in paths:
+        rel = os.path.relpath(full, root_dir)
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(_sha256_file(full, cache).encode("ascii"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def _combine_digest(parts: list[str]) -> str:
+    h = hashlib.sha256()
+    for part in parts:
+        h.update(part.encode("utf-8"))
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def load_digest_manifest(path: str) -> dict[str, str]:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return {str(k): str(v) for k, v in data.items()}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_digest_manifest(path: str, digests: dict[str, str]) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp_path = atomic_temp_path(path)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(digests, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.lexists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def atomic_temp_path(target: str) -> str:
@@ -317,6 +414,8 @@ def prepare_variant(
     cfg: dict,
     builtin_srcs: list[str],
     dep_mtimes: dict[str, int],
+    dep_digests: dict[str, str],
+    file_hashes: dict[str, str],
 ) -> dict:
     subdir = cfg["dir"]
     triple = cfg["triple"]
@@ -337,12 +436,29 @@ def prepare_variant(
     clang_rt_base_mt = max(script_mt, dep_mtimes["clang"], dep_mtimes["c_headers"], dep_mtimes["builtin_headers"])
     clangxx_base_mt = max(script_mt, dep_mtimes["clangxx"], dep_mtimes["all_headers"], dep_mtimes["src_headers"])
 
+    script_dg = dep_digests["script"]
+    mc_base_dg = _combine_digest([script_dg, dep_digests["llvm_mc"]])
+    crt0_base_dg = _combine_digest([mc_base_dg, dep_digests["bsp_common"]])
+    clang_c_base_dg = _combine_digest(
+        [script_dg, dep_digests["clang"], dep_digests["c_headers"], dep_digests["src_headers"]]
+    )
+    clang_rt_base_dg = _combine_digest(
+        [script_dg, dep_digests["clang"], dep_digests["c_headers"], dep_digests["builtin_headers"]]
+    )
+    clangxx_base_dg = _combine_digest(
+        [script_dg, dep_digests["clangxx"], dep_digests["all_headers"], dep_digests["src_headers"]]
+    )
+
+    def make_compile_job(cmd: list[str], obj: str, dep_mt: int, base_dg: str, src: str) -> tuple:
+        dg = _combine_digest([base_dg, _sha256_file(src, file_hashes), *cmd])
+        return (cmd, obj, dep_mt, dg)
+
     # 1. Assembly jobs (crt0.o, setjmp.o, unwind_asm.o)
     crt0_obj = os.path.join(work, "crt0.o")
     setjmp_obj = os.path.join(obj_c, "setjmp.o")
     unwind_asm_obj = os.path.join(obj_cxx, "unwind_asm.o")
     compile_jobs = [
-        (
+        make_compile_job(
             [
                 LLVM_MC,
                 f"-triple={triple}",
@@ -356,16 +472,22 @@ def prepare_variant(
             ],
             crt0_obj,
             max(crt0_base_mt, mtime_ns(cfg["crt0"])),
+            crt0_base_dg,
+            cfg["crt0"],
         ),
-        (
+        make_compile_job(
             [LLVM_MC, f"-triple={triple}", f"-mcpu={cpu}", "-filetype=obj", cfg["setjmp"]],
             setjmp_obj,
             max(mc_base_mt, mtime_ns(cfg["setjmp"])),
+            mc_base_dg,
+            cfg["setjmp"],
         ),
-        (
+        make_compile_job(
             [LLVM_MC, f"-triple={triple}", f"-mcpu={cpu}", "-filetype=obj", cfg["unwind_asm"]],
             unwind_asm_obj,
             max(mc_base_mt, mtime_ns(cfg["unwind_asm"])),
+            mc_base_dg,
+            cfg["unwind_asm"],
         ),
     ]
 
@@ -400,7 +522,9 @@ def prepare_variant(
                 src,
             ]
         )
-        compile_jobs.append((cmd, obj, max(clang_rt_base_mt, mtime_ns(src))))
+        compile_jobs.append(
+            make_compile_job(cmd, obj, max(clang_rt_base_mt, mtime_ns(src)), clang_rt_base_dg, src)
+        )
         rt_objs.append(obj)
 
     # 3. Embedded libc.a, libm.a, libclang_rt.profile.a, libunwind.a, libc++.a
@@ -410,22 +534,32 @@ def prepare_variant(
         src = os.path.join(RUNTIME_DIR, "src", name)
         obj = os.path.join(obj_c, name[:-2] + ".o")
         cmd = [CLANG] + common_c_flags + ["-Wall", "-Werror", "-c", src]
-        compile_jobs.append((cmd, obj, max(clang_c_base_mt, mtime_ns(src))))
+        compile_jobs.append(
+            make_compile_job(cmd, obj, max(clang_c_base_mt, mtime_ns(src)), clang_c_base_dg, src)
+        )
         c_objs.append(obj)
 
     m_src = os.path.join(RUNTIME_DIR, "src", "math.c")
     m_obj = os.path.join(obj_m, "math.o")
     compile_jobs.append(
-        ([CLANG] + common_c_flags + ["-Wall", "-Werror", "-c", m_src], m_obj, max(clang_c_base_mt, mtime_ns(m_src)))
+        make_compile_job(
+            [CLANG] + common_c_flags + ["-Wall", "-Werror", "-c", m_src],
+            m_obj,
+            max(clang_c_base_mt, mtime_ns(m_src)),
+            clang_c_base_dg,
+            m_src,
+        )
     )
 
     prof_src = os.path.join(RUNTIME_DIR, "src", "profile_baremetal.c")
     prof_obj = os.path.join(obj_rt, "profile_baremetal.o")
     compile_jobs.append(
-        (
+        make_compile_job(
             [CLANG] + common_c_flags + ["-Wall", "-Werror", "-c", prof_src],
             prof_obj,
             max(clang_c_base_mt, mtime_ns(prof_src)),
+            clang_c_base_dg,
+            prof_src,
         )
     )
 
@@ -462,7 +596,13 @@ def prepare_variant(
         (unwind_core_src, unwind_core_obj),
     ):
         compile_jobs.append(
-            ([CLANGXX] + cxx_common_flags + ["-c", src], obj, max(clangxx_base_mt, mtime_ns(src)))
+            make_compile_job(
+                [CLANGXX] + cxx_common_flags + ["-c", src],
+                obj,
+                max(clangxx_base_mt, mtime_ns(src)),
+                clangxx_base_dg,
+                src,
+            )
         )
 
     rt_lib = os.path.join(work, "libclang_rt.builtins.a")
@@ -473,13 +613,19 @@ def prepare_variant(
     libcxx_lib = os.path.join(work, "libc++.a")
 
     ar_base_mt = max(script_mt, dep_mtimes["llvm_ar"])
+    ar_base_dg = _combine_digest([script_dg, dep_digests["llvm_ar"]])
     archives = [
-        (rt_lib, rt_objs, max(ar_base_mt, dep_mtimes["builtins_cmake"])),
-        (prof_lib, [prof_obj], ar_base_mt),
-        (libc_lib, c_objs + [setjmp_obj, crt0_obj], ar_base_mt),
-        (libm_lib, [m_obj], ar_base_mt),
-        (libunwind_lib, [unwind_core_obj, unwind_asm_obj], ar_base_mt),
-        (libcxx_lib, [cxx_obj, unwind_obj, unwind_core_obj, unwind_asm_obj], ar_base_mt),
+        (
+            rt_lib,
+            rt_objs,
+            max(ar_base_mt, dep_mtimes["builtins_cmake"]),
+            _combine_digest([ar_base_dg, dep_digests["builtins_cmake"]]),
+        ),
+        (prof_lib, [prof_obj], ar_base_mt, ar_base_dg),
+        (libc_lib, c_objs + [setjmp_obj, crt0_obj], ar_base_mt, ar_base_dg),
+        (libm_lib, [m_obj], ar_base_mt, ar_base_dg),
+        (libunwind_lib, [unwind_core_obj, unwind_asm_obj], ar_base_mt, ar_base_dg),
+        (libcxx_lib, [cxx_obj, unwind_obj, unwind_core_obj, unwind_asm_obj], ar_base_mt, ar_base_dg),
     ]
 
     install_files = [
@@ -538,6 +684,7 @@ def main() -> None:
     builtin_srcs = discover_builtin_sources()
 
     include_dir = os.path.join(RUNTIME_DIR, "include")
+    builtins_cmake = os.path.join(BUILTINS_DIR, "CMakeLists.txt")
     dep_mtimes = {
         "script": mtime_ns(SCRIPT_PATH),
         "clang": mtime_ns(CLANG),
@@ -549,10 +696,32 @@ def main() -> None:
         "all_headers": max_tree_mtime_ns(include_dir),
         "src_headers": max_tree_mtime_ns(os.path.join(RUNTIME_DIR, "src"), suffix=".h"),
         "builtin_headers": max_tree_mtime_ns(BUILTINS_DIR, suffix=".h"),
-        "builtins_cmake": mtime_ns(os.path.join(BUILTINS_DIR, "CMakeLists.txt")),
+        "builtins_cmake": mtime_ns(builtins_cmake),
     }
 
-    variants = [prepare_variant(cfg, builtin_srcs, dep_mtimes) for cfg in MULTILIBS]
+    file_hashes: dict[str, str] = {}
+    dep_digests = {
+        "script": _sha256_file(SCRIPT_PATH, file_hashes),
+        "clang": _sha256_file(CLANG, file_hashes),
+        "clangxx": _sha256_file(CLANGXX, file_hashes),
+        "llvm_mc": _sha256_file(LLVM_MC, file_hashes),
+        "llvm_ar": _sha256_file(LLVM_AR, file_hashes),
+        "bsp_common": _tree_digest(BSP_COMMON_DIR, file_hashes),
+        "c_headers": _tree_digest(include_dir, file_hashes, exclude_subdir="c++"),
+        "all_headers": _tree_digest(include_dir, file_hashes),
+        "src_headers": _tree_digest(os.path.join(RUNTIME_DIR, "src"), file_hashes, suffix=".h"),
+        "builtin_headers": _tree_digest(BUILTINS_DIR, file_hashes, suffix=".h"),
+        "builtins_cmake": _sha256_file(builtins_cmake, file_hashes),
+    }
+
+    digest_manifest_path = os.path.join(OUT_ROOT, ".digests.json")
+    recorded_digests = load_digest_manifest(digest_manifest_path)
+    updated_digests = dict(recorded_digests)
+
+    variants = [
+        prepare_variant(cfg, builtin_srcs, dep_mtimes, dep_digests, file_hashes)
+        for cfg in MULTILIBS
+    ]
 
     rebuilt_objs = {v["cfg"]["dir"]: 0 for v in variants}
     rebuilt_ars = {v["cfg"]["dir"]: 0 for v in variants}
@@ -563,24 +732,53 @@ def main() -> None:
         compile_futs = []
         for v in variants:
             subdir = v["cfg"]["dir"]
-            for cmd_prefix, obj_path, max_dep_mt in v["compile_jobs"]:
-                if not is_fresh(obj_path, max_dep_mt, force=force):
-                    compile_futs.append((subdir, pool.submit(run_atomic_tool, cmd_prefix, obj_path)))
-        for subdir, fut in compile_futs:
+            for cmd_prefix, obj_path, max_dep_mt, job_dg in v["compile_jobs"]:
+                rel_key = os.path.relpath(obj_path, OUT_ROOT)
+                if not is_fresh(
+                    obj_path,
+                    max_dep_mt,
+                    force=force,
+                    recorded_digest=recorded_digests.get(rel_key),
+                    current_digest=job_dg,
+                ):
+                    compile_futs.append(
+                        (subdir, rel_key, job_dg, pool.submit(run_atomic_tool, cmd_prefix, obj_path))
+                    )
+                else:
+                    updated_digests[rel_key] = job_dg
+        for subdir, rel_key, job_dg, fut in compile_futs:
             fut.result()
+            updated_digests[rel_key] = job_dg
             rebuilt_objs[subdir] += 1
 
         # Phase 2: Archive all stale libraries across all variants concurrently
         archive_futs = []
         for v in variants:
             subdir = v["cfg"]["dir"]
-            for lib_path, objs, base_mt in v["archives"]:
+            for lib_path, objs, base_mt, base_dg in v["archives"]:
                 max_obj_mt = max([base_mt] + [mtime_ns(o) for o in objs])
-                if not is_fresh(lib_path, max_obj_mt, force=force):
-                    archive_futs.append((subdir, pool.submit(archive_atomic, lib_path, objs)))
-        for subdir, fut in archive_futs:
+                ar_dg = _combine_digest(
+                    [base_dg] + [updated_digests.get(os.path.relpath(o, OUT_ROOT), "") for o in objs]
+                )
+                rel_key = os.path.relpath(lib_path, OUT_ROOT)
+                if not is_fresh(
+                    lib_path,
+                    max_obj_mt,
+                    force=force,
+                    recorded_digest=recorded_digests.get(rel_key),
+                    current_digest=ar_dg,
+                ):
+                    archive_futs.append(
+                        (subdir, rel_key, ar_dg, pool.submit(archive_atomic, lib_path, objs))
+                    )
+                else:
+                    updated_digests[rel_key] = ar_dg
+        for subdir, rel_key, ar_dg, fut in archive_futs:
             fut.result()
+            updated_digests[rel_key] = ar_dg
             rebuilt_ars[subdir] += 1
+
+    save_digest_manifest(digest_manifest_path, updated_digests)
 
     # Phase 3: Incrementally install updated libraries & headers into multilib sysroot directories
     total_copied = 0

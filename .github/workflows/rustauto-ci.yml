@@ -78,7 +78,7 @@ jobs:
             echo "run_qualification=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if git diff --name-only "${DIFF_BASE}" HEAD | grep -qE '^(llvm-targets/|patches/|targets/|crates/|bsp/|runtime/|cmake/|tests/|examples/|mk/|Makefile$|scripts/(sync-upstream|build-llvm|build-rustc|install-toolchain|package-release|release-common|test-release-tarball|cargo-stack-check)\.sh$|scripts/(c-differential-qemu|c-fuzz-qemu|build-c-runtime|elf32_util|lsl-to-ld|run-qemu-check|test-isa|test-standalone-c|test-startup-parity|verify-tricore-flash-elf)\.py$)'; then
+          if git diff --name-only "${DIFF_BASE}" HEAD | grep -qE '^(llvm-targets/|patches/|targets/|crates/|bsp/|runtime/|cmake/|tests/|examples/|mk/|Makefile$|scripts/(sync-upstream|build-llvm|build-rustc|install-toolchain|package-release|release-common|test-release-tarball|cargo-stack-check)\.sh$|scripts/(c-differential-qemu|c-fuzz-qemu|build-c-runtime|cache-stamps|elf32_util|lsl-to-ld|run-qemu-check|test-isa|test-standalone-c|test-startup-parity|verify-tricore-flash-elf)\.py$)'; then
             echo "run_qualification=true" >> "$GITHUB_OUTPUT"
           else
             echo "run_qualification=false" >> "$GITHUB_OUTPUT"
@@ -136,7 +136,7 @@ jobs:
 
       - name: Build Shared Sysroot, C/C++ Runtime, Safety CLIs & Staged Toolchain
         run: |
-          make LLC=build/llvm-rustc/bin/llc \
+          make -j"$(nproc)" LLC=build/llvm-rustc/bin/llc \
                build-sysroot build-atomic64 build-rh850-hal build-tricore-hal \
                build-c-runtime build-safety-tools install-toolchain
 
@@ -164,9 +164,6 @@ jobs:
       - name: Free Runner Disk Space
         uses: ./.github/actions/free-runner-disk
 
-      - name: Sync Pinned Upstream LLVM 22.1.8 & Rust 1.100.1
-        run: bash scripts/sync-upstream.sh --confirm
-
       - name: Restore Prebuilt LLVM 22 & Stage-1 Rustc
         uses: ./.github/actions/compiler-cache
         with:
@@ -179,7 +176,7 @@ jobs:
 
       - name: Run Rustc, ISA, Safety & HIL ELF Validation
         run: |
-          make LLC=build/llvm-rustc/bin/llc \
+          make -j"$(nproc)" LLC=build/llvm-rustc/bin/llc \
                test-codegen test-rustc test-core test-link test-alloc test-abi test-fpu \
                test-opt-levels test-opt-size test-safety \
                test-validation test-isa-ext test-rh850-isa test-tricore-isa \
@@ -210,9 +207,6 @@ jobs:
       - name: Free Runner Disk Space
         uses: ./.github/actions/free-runner-disk
 
-      - name: Sync Pinned Upstream LLVM 22.1.8 & Rust 1.100.1
-        run: bash scripts/sync-upstream.sh --confirm
-
       - name: Restore Prebuilt LLVM 22 & Stage-1 Rustc
         uses: ./.github/actions/compiler-cache
         with:
@@ -225,7 +219,7 @@ jobs:
 
       - name: Run Clang, Runtime, Std, Examples, LTO, Fuzz & Coverage Suite
         run: |
-          make LLC=build/llvm-rustc/bin/llc \
+          make -j"$(nproc)" LLC=build/llvm-rustc/bin/llc \
                test-lit test-clang test-c-ffi test-c-diff \
                test-installed-c-ffi test-standalone-c test-startup-parity test-std test-std-cpp-interop test-cmake-example \
                test-cargo-example test-cargo-std-example test-cargo-c-ffi test-lto test-c-fuzz \
@@ -249,9 +243,6 @@ jobs:
 
       - name: Free Runner Disk Space
         uses: ./.github/actions/free-runner-disk
-
-      - name: Sync Pinned Upstream LLVM 22.1.8 & Rust 1.100.1
-        run: bash scripts/sync-upstream.sh --confirm
 
       - name: Restore Prebuilt LLVM 22 & Stage-1 Rustc
         uses: ./.github/actions/compiler-cache
@@ -280,7 +271,7 @@ jobs:
 
       - name: Package Base Release & Self-Contained Toolchain Archives
         run: |
-          make LLC=build/llvm-rustc/bin/llc \
+          make -j"$(nproc)" LLC=build/llvm-rustc/bin/llc \
                build-safety-tools package-release package-toolchain test-package-standalone
 
       - name: Clean-Room Binary Tarball Install & Smoke Test

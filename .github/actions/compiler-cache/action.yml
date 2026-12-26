@@ -19,7 +19,7 @@ runs:
       shell: bash
       env:
         CACHE_MODE: ${{ inputs.mode }}
-        CACHE_KEY: rustauto-compiler-v6-llvm22.1.8-rust1.100.1-${{ hashFiles('patches/*.patch', 'llvm-targets/**', 'scripts/build-llvm.sh', 'scripts/build-rustc.sh') }}
+        CACHE_KEY: rustauto-compiler-v7-llvm22.1.8-rust1.100.1-${{ hashFiles('patches/*.patch', 'llvm-targets/**', 'scripts/build-llvm.sh', 'scripts/build-rustc.sh') }}
       run: |
         case "${CACHE_MODE}" in
           cache|restore) ;;
@@ -45,6 +45,7 @@ runs:
             'build/llvm-rustc/bin/llvm-profdata' \
             'build/llvm-rustc/bin/llvm-cov' \
             'build/llvm-rustc/lib/clang' \
+            'upstream/llvm-project/llvm/utils/lit' \
             'upstream/rust/build/x86_64-unknown-linux-gnu/stage1' \
             'upstream/rust/build/x86_64-unknown-linux-gnu/stage1-tools-bin'
           echo "EOF"
