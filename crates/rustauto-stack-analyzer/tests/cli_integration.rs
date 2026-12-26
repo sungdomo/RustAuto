@@ -385,7 +385,7 @@ fn cli_version_writes_to_stdout_and_exits_zero() {
 #[test]
 fn cli_equals_flags_no_strict_and_double_dash_hyphen_elf() {
     // Build an ELF with an unknown frame so strict mode would fail.
-    let mut elf = MiniElf::new(EM_TRICORE);
+    let mut elf = ElfBuilder::new(EM_TRICORE);
     elf.add_func("rust_main", &[0x00, 0x90]); // Unknown frame
     let elf_dir =
         std::env::temp_dir().join(format!("rustauto_stack_hyphen_test_{}", std::process::id()));
