@@ -117,6 +117,22 @@ build_tarball() {
 
     mkdir -p "${pkg_dir}/scripts" "${pkg_dir}/examples/cargo-nostd-demo/.cargo" "${pkg_dir}/examples/cargo-nostd-demo/src" "${pkg_dir}/build/bsp"
     cp -p "${ROOT_DIR}/scripts/install-toolchain.sh" "${pkg_dir}/scripts/"
+    for helper in "${HELPER_SCRIPTS[@]}"; do
+      if [[ ! -x "${ROOT_DIR}/scripts/${helper}" ]]; then
+        echo "ERROR: missing required executable helper script ${ROOT_DIR}/scripts/${helper}." >&2
+        exit 1
+      fi
+      cp -p "${ROOT_DIR}/scripts/${helper}" "${pkg_dir}/scripts/"
+    done
+    for mod in "${HELPER_MODULES[@]}"; do
+      if [[ ! -f "${ROOT_DIR}/scripts/${mod}" ]]; then
+        echo "ERROR: missing required helper module ${ROOT_DIR}/scripts/${mod}." >&2
+        exit 1
+      fi
+      cp -p "${ROOT_DIR}/scripts/${mod}" "${pkg_dir}/scripts/"
+    done
+    verify_helper_scripts "${pkg_dir}/scripts" "release archive"
+    verify_helper_scripts "${pkg_dir}/toolchain/scripts" "staged toolchain"
     cp "${ROOT_DIR}/examples/cargo-nostd-demo/Cargo.toml" "${pkg_dir}/examples/cargo-nostd-demo/"
     if [[ -f "${ROOT_DIR}/examples/cargo-nostd-demo/Cargo.lock" ]]; then
       cp "${ROOT_DIR}/examples/cargo-nostd-demo/Cargo.lock" "${pkg_dir}/examples/cargo-nostd-demo/"

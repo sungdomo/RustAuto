@@ -78,7 +78,7 @@ jobs:
             echo "run_qualification=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if git diff --name-only "${DIFF_BASE}" HEAD | grep -qE '^(llvm-targets/|patches/|targets/|crates/|bsp/|runtime/|cmake/|tests/|examples/|mk/|Makefile$|scripts/(sync-upstream|build-llvm|build-rustc|install-toolchain|package-release|release-common|test-release-tarball)\.sh$|scripts/(c-differential-qemu|c-fuzz-qemu|build-c-runtime|elf32_util|run-qemu-check|test-isa|test-standalone-c|test-startup-parity)\.py$)'; then
+          if git diff --name-only "${DIFF_BASE}" HEAD | grep -qE '^(llvm-targets/|patches/|targets/|crates/|bsp/|runtime/|cmake/|tests/|examples/|mk/|Makefile$|scripts/(sync-upstream|build-llvm|build-rustc|install-toolchain|package-release|release-common|test-release-tarball|cargo-stack-check)\.sh$|scripts/(c-differential-qemu|c-fuzz-qemu|build-c-runtime|elf32_util|lsl-to-ld|run-qemu-check|test-isa|test-standalone-c|test-startup-parity|verify-tricore-flash-elf)\.py$)'; then
             echo "run_qualification=true" >> "$GITHUB_OUTPUT"
           else
             echo "run_qualification=false" >> "$GITHUB_OUTPUT"
@@ -134,11 +134,11 @@ jobs:
         if: steps.compiler-cache.outputs.cache-hit != 'true'
         run: make build-rustc
 
-      - name: Build Shared Sysroot, C/C++ Runtime & Staged Toolchain
+      - name: Build Shared Sysroot, C/C++ Runtime, Safety CLIs & Staged Toolchain
         run: |
           make LLC=build/llvm-rustc/bin/llc \
                build-sysroot build-atomic64 build-rh850-hal build-tricore-hal \
-               build-c-runtime install-toolchain
+               build-c-runtime build-safety-tools install-toolchain
 
       - name: Save Staged Sysroot, C/C++ Runtime & Toolchain Cache
         uses: ./.github/actions/toolchain-cache
@@ -245,7 +245,7 @@ jobs:
       - name: Install Packaging Dependencies
         uses: ./.github/actions/setup-llvm-rust
         with:
-          extra-apt-packages: git
+          extra-apt-packages: cmake git
 
       - name: Free Runner Disk Space
         uses: ./.github/actions/free-runner-disk
@@ -281,7 +281,7 @@ jobs:
       - name: Package Base Release & Self-Contained Toolchain Archives
         run: |
           make LLC=build/llvm-rustc/bin/llc \
-               package-release package-toolchain test-package-standalone
+               build-safety-tools package-release package-toolchain test-package-standalone
 
       - name: Clean-Room Binary Tarball Install & Smoke Test
         run: |

@@ -1,7 +1,7 @@
 ##@ Compiler, Sysroot & Toolchain Builds
 
 .PHONY: build-llvm build-rustc bootstrap-compiler build-llc build-sysroot build-std-sysroot \
-	build-atomic64 build-rh850-hal build-tricore-hal build-c-runtime install-toolchain
+	build-atomic64 build-rh850-hal build-tricore-hal build-c-runtime build-safety-tools install-toolchain
 
 build-llvm: ## Build out-of-tree LLVM 22 backends, clang, lld, and tools
 	bash scripts/build-llvm.sh
@@ -100,7 +100,13 @@ $(STAMP_DIR)/c-runtime.stamp: scripts/build-c-runtime.py $(C_RUNTIME_SRCS) $(COM
 
 build-c-runtime: $(STAMP_DIR)/c-runtime.stamp ## Build freestanding C/C++ runtimes
 
-$(STAMP_DIR)/install-toolchain.stamp: $(ALL_SYSROOT_RLIBS) $(STAMP_DIR)/c-runtime.stamp $(RUSTC_STAGE1) $(STD_SYSROOT_RLIBS) scripts/install-toolchain.sh $(FORCE_PREREQ)
+build-safety-tools: ## Build release host safety, stack-analysis, and MC/DC coverage CLIs
+	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release \
+		-p rustauto-targets --bin rustauto-safety-check \
+		-p rustauto-stack-analyzer --bin rustauto-stack-analyzer \
+		-p cargo-rustauto-cov --bin cargo-rustauto-cov
+
+$(STAMP_DIR)/install-toolchain.stamp: build-safety-tools $(ALL_SYSROOT_RLIBS) $(STAMP_DIR)/c-runtime.stamp $(RUSTC_STAGE1) $(STD_SYSROOT_RLIBS) scripts/install-toolchain.sh $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	bash scripts/install-toolchain.sh
 	@touch $@

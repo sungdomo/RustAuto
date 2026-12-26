@@ -51,7 +51,7 @@ package-release: build-sysroot ## Package reproducible release tarball + SHA-256
 	rm -f build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.verify.tar.gz
 	@echo "Reproducible release archive verified via cmp -s and SHA-256."
 
-package-toolchain: build-sysroot build-atomic64 build-rh850-hal build-tricore-hal build-c-runtime build/bsp/tricore_start_qemu.o build/bsp/rh850_start.o ## Package self-contained toolchain tarball + SHA-256
+package-toolchain: build-safety-tools build-sysroot build-atomic64 build-rh850-hal build-tricore-hal build-c-runtime build/bsp/tricore_start_qemu.o build/bsp/rh850_start.o ## Package self-contained toolchain tarball + SHA-256
 	RUSTAUTO_VERSION="$(RUSTAUTO_VERSION)" bash scripts/package-release.sh --with-toolchain \
 		build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz
 	(cd build/release && sha256sum rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz > rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz.sha256)
