@@ -15,6 +15,10 @@ name = "rustauto-abi-harness"
 version = "0.1.0"
 
 [[package]]
+name = "rustauto-cc"
+version = "0.1.0"
+
+[[package]]
 name = "rustauto-elf"
 version = "0.1.0"
 dependencies = [

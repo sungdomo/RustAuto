@@ -1,0 +1,15 @@
+[package]
+name = "rust_dsp"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["staticlib"]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+lto = false

@@ -8,6 +8,7 @@ members = [
     "crates/rustauto-stack-analyzer",
     "crates/rustauto-profile",
     "crates/cargo-rustauto-cov",
+    "crates/rustauto-cc",
 ]
 exclude = ["upstream", "crates/rustauto-atomic64", "crates/rustauto-rh850", "crates/rustauto-tricore", "crates/rustauto-profiler-builtins", "examples", "tests/mcdc"]
 

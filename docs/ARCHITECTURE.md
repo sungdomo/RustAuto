@@ -54,11 +54,11 @@ While assembly emission (`.s`) is supported for instruction-selection inspection
   - `#![no_std]` + `panic=abort` (4): `tricore-tc162-unknown-none-eabi`, `tricore-tc18-unknown-none-eabi`, `rh850-g3m-unknown-none-eabi`, `rh850-g4mh-unknown-none-eabi`
   - Self-contained `std` + `panic=unwind` (4): `tricore-tc162-unknown-rustauto-eabi`, `tricore-tc18-unknown-rustauto-eabi`, `rh850-g3m-unknown-rustauto-eabi`, `rh850-g4mh-unknown-rustauto-eabi`
 
-### Offline Host Workspace & Target Crates (`Cargo.toml`, 11 directories under `crates/`)
+### Offline Host Workspace & Target Crates (`Cargo.toml`, 12 directories under `crates/`)
 
-RustAuto maintains **7 offline host workspace crates** (zero external crate dependencies, **110/110** workspace unit tests) and **4 excluded target-only `#![no_std]` crates**:
+RustAuto maintains **8 offline host workspace crates** (zero external crate dependencies) and **4 excluded target-only `#![no_std]` crates**:
 
-- **Host Workspace Members (7)**:
+- **Host Workspace Members (8)**:
   - `rustauto-targets`: Validates target spec invariants (`little`-endian, 32-bit pointers, `panic=abort` for `no_std`, `static` relocations, 32-bit atomics) and safety wrapper flags.
   - `rustauto-elf`: Builds, parses, and validates ELF32 headers and `PT_LOAD` program headers for `EM_TRICORE` (`44`) and `EM_V800` (`36`).
   - `rustauto-abi-harness`: Executable oracle for **TriCore EABI** and **Renesas CC-RH ABI** argument/return assignment and C/Rust FFI test generation.
@@ -66,6 +66,7 @@ RustAuto maintains **7 offline host workspace crates** (zero external crate depe
   - `rustauto-stack-analyzer`: Static worst-case stack-usage, TriCore CSA frame depth, ISR preemption-priority nesting, and call-graph analyzer (`.stack_sizes` + disassembly fallback).
   - `rustauto-profile`: Safe `#![no_std]` LLVM Raw Profile v10 buffer and chunked streaming library for ISO 26262-6 MC/DC coverage.
   - `cargo-rustauto-cov`: Zero-dependency Cargo subcommand for MC/DC instrumentation, profile merging, and threshold gating.
+  - `rustauto-cc`: Host build-script crate for RustAuto toolchain discovery, target-to-CPU/ABI mapping (all 6 target JSONs including CC-RH), C/C++ compilation + `llvm-ar rcsD` archiving, and `bindgen` FFI configuration.
 - **Excluded Target Crates (4)**:
   - `rustauto-atomic64`: Multi-core-safe `#![no_std]` 64-bit software atomics (`__atomic_*_8` shim).
   - `rustauto-tricore`: `#![no_std]` TriCore HAL (CSFR, IRQs, cache, HV, DSP).

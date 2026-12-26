@@ -1,0 +1,276 @@
+use std::fmt;
+use std::fs;
+use std::path::Path;
+
+use crate::Error;
+
+/// Resolved Clang/LLVM compilation settings for a RustAuto Rust target triple or target JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetConfig {
+    pub rust_target: String,
+    pub clang_triple: String,
+    pub cpu: String,
+    pub extra_flags: Vec<String>,
+    pub multilib_subdir: Option<String>,
+}
+
+struct BuiltinTargetEntry {
+    rust_target: &'static str,
+    clang_triple: &'static str,
+    cpu: &'static str,
+    extra_flags: &'static [&'static str],
+    multilib_subdir: &'static str,
+}
+
+const BUILTIN_TARGETS: &[BuiltinTargetEntry] = &[
+    // 6 shipped #![no_std] target JSONs in targets/
+    BuiltinTargetEntry {
+        rust_target: "tricore-tc162-unknown-none-eabi",
+        clang_triple: "tricore-unknown-none-eabi",
+        cpu: "tc37x",
+        extra_flags: &[],
+        multilib_subdir: "tricore/tc162",
+    },
+    BuiltinTargetEntry {
+        rust_target: "tricore-tc18-unknown-none-eabi",
+        clang_triple: "tricore-unknown-none-eabi",
+        cpu: "tc49x",
+        extra_flags: &[],
+        multilib_subdir: "tricore/tc18",
+    },
+    BuiltinTargetEntry {
+        rust_target: "rh850-g3m-unknown-none-eabi",
+        clang_triple: "rh850-unknown-none-eabi",
+        cpu: "rh850g3m",
+        extra_flags: &[],
+        multilib_subdir: "rh850/g3m",
+    },
+    BuiltinTargetEntry {
+        rust_target: "rh850-g4mh-unknown-none-eabi",
+        clang_triple: "rh850-unknown-none-eabi",
+        cpu: "rh850g4mh",
+        extra_flags: &[],
+        multilib_subdir: "rh850/g4mh",
+    },
+    BuiltinTargetEntry {
+        rust_target: "rh850-g3m-unknown-none-ccrh",
+        clang_triple: "rh850-unknown-none-eabi",
+        cpu: "rh850g3m",
+        extra_flags: &["-mabi=ccrh"],
+        multilib_subdir: "rh850/g3m",
+    },
+    BuiltinTargetEntry {
+        rust_target: "rh850-g4mh-unknown-none-ccrh",
+        clang_triple: "rh850-unknown-none-eabi",
+        cpu: "rh850g4mh",
+        extra_flags: &["-mabi=ccrh"],
+        multilib_subdir: "rh850/g4mh",
+    },
+    // 4 companion std + panic=unwind targets
+    BuiltinTargetEntry {
+        rust_target: "tricore-tc162-unknown-rustauto-eabi",
+        clang_triple: "tricore-unknown-none-eabi",
+        cpu: "tc37x",
+        extra_flags: &[],
+        multilib_subdir: "tricore/tc162",
+    },
+    BuiltinTargetEntry {
+        rust_target: "tricore-tc18-unknown-rustauto-eabi",
+        clang_triple: "tricore-unknown-none-eabi",
+        cpu: "tc49x",
+        extra_flags: &[],
+        multilib_subdir: "tricore/tc18",
+    },
+    BuiltinTargetEntry {
+        rust_target: "rh850-g3m-unknown-rustauto-eabi",
+        clang_triple: "rh850-unknown-none-eabi",
+        cpu: "rh850g3m",
+        extra_flags: &[],
+        multilib_subdir: "rh850/g3m",
+    },
+    BuiltinTargetEntry {
+        rust_target: "rh850-g4mh-unknown-rustauto-eabi",
+        clang_triple: "rh850-unknown-none-eabi",
+        cpu: "rh850g4mh",
+        extra_flags: &[],
+        multilib_subdir: "rh850/g4mh",
+    },
+];
+
+impl TargetConfig {
+    /// Resolve Clang target triple, CPU, and ABI flags from a Rust target triple
+    /// or a path to a RustAuto target JSON file.
+    pub fn from_target(target: &str) -> Result<Self, Error> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err(Error::UnsupportedTarget {
+                target: target.to_string(),
+                supported: supported_targets_summary(),
+            });
+        }
+
+        let normalized = normalize_target_name(trimmed);
+        if let Some(entry) = BUILTIN_TARGETS
+            .iter()
+            .find(|entry| entry.rust_target == normalized)
+        {
+            return Ok(Self {
+                rust_target: entry.rust_target.to_string(),
+                clang_triple: entry.clang_triple.to_string(),
+                cpu: entry.cpu.to_string(),
+                extra_flags: entry.extra_flags.iter().map(|s| (*s).to_string()).collect(),
+                multilib_subdir: Some(entry.multilib_subdir.to_string()),
+            });
+        }
+
+        let as_path = Path::new(trimmed);
+        if as_path.extension().and_then(|s| s.to_str()) == Some("json") && as_path.is_file() {
+            return Self::from_json_file(as_path);
+        }
+
+        Err(Error::UnsupportedTarget {
+            target: target.to_string(),
+            supported: supported_targets_summary(),
+        })
+    }
+
+    /// Resolve a `TargetConfig` directly from a target specification JSON file on disk.
+    pub fn from_json_file(path: &Path) -> Result<Self, Error> {
+        let raw = fs::read_to_string(path).map_err(|source| Error::Io {
+            context: format!("reading target spec JSON '{}'", path.display()),
+            source,
+        })?;
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("custom-target");
+        Self::from_json_str(name, &raw)
+    }
+
+    /// Parse a target specification JSON string into a `TargetConfig`.
+    pub fn from_json_str(rust_target: &str, json: &str) -> Result<Self, Error> {
+        let llvm_target =
+            extract_json_string(json, "llvm-target").ok_or_else(|| Error::InvalidTargetSpec {
+                target: rust_target.to_string(),
+                message: "missing required string field 'llvm-target'".to_string(),
+            })?;
+        let cpu = extract_json_string(json, "cpu").ok_or_else(|| Error::InvalidTargetSpec {
+            target: rust_target.to_string(),
+            message: "missing required string field 'cpu'".to_string(),
+        })?;
+        let abi =
+            extract_json_string(json, "llvm-abiname").or_else(|| extract_json_string(json, "abi"));
+
+        let is_ccrh = abi.as_deref() == Some("ccrh") || llvm_target.ends_with("-ccrh");
+        let clang_triple = if is_ccrh && llvm_target.starts_with("rh850-") {
+            "rh850-unknown-none-eabi".to_string()
+        } else {
+            llvm_target
+        };
+
+        let mut extra_flags = Vec::new();
+        if is_ccrh {
+            extra_flags.push("-mabi=ccrh".to_string());
+        }
+
+        let multilib_subdir = infer_multilib_subdir(&clang_triple, &cpu);
+
+        Ok(Self {
+            rust_target: rust_target.to_string(),
+            clang_triple,
+            cpu,
+            extra_flags,
+            multilib_subdir,
+        })
+    }
+
+    /// Return the base Clang flags (`--target=...`, `-mcpu=...`, and any ABI flags such as `-mabi=ccrh`).
+    pub fn base_clang_args(&self) -> Vec<String> {
+        let mut args = Vec::with_capacity(2 + self.extra_flags.len());
+        args.push(format!("--target={}", self.clang_triple));
+        args.push(format!("-mcpu={}", self.cpu));
+        args.extend(self.extra_flags.iter().cloned());
+        args
+    }
+
+    /// Return all canonical built-in RustAuto target triples supported by `rustauto-cc`.
+    pub fn supported_targets() -> Vec<&'static str> {
+        BUILTIN_TARGETS.iter().map(|t| t.rust_target).collect()
+    }
+}
+
+impl fmt::Display for TargetConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} (clang={}, mcpu={})",
+            self.rust_target, self.clang_triple, self.cpu
+        )
+    }
+}
+
+fn normalize_target_name(raw: &str) -> &str {
+    let file_name = Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw);
+    file_name.strip_suffix(".json").unwrap_or(file_name)
+}
+
+fn supported_targets_summary() -> String {
+    BUILTIN_TARGETS
+        .iter()
+        .map(|entry| entry.rust_target)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn infer_multilib_subdir(clang_triple: &str, cpu: &str) -> Option<String> {
+    if clang_triple.starts_with("tricore-") {
+        match cpu {
+            "tc27x" | "tc37x" | "tc39x" => Some("tricore/tc162".to_string()),
+            "tc49x" | "tc4dx" => Some("tricore/tc18".to_string()),
+            _ => None,
+        }
+    } else if clang_triple.starts_with("rh850-") {
+        match cpu {
+            "rh850g3m" | "rh850g3kh" => Some("rh850/g3m".to_string()),
+            "rh850g4mh" => Some("rh850/g4mh".to_string()),
+            "rh850g4mh-fxu" => Some("rh850/g4mh-fxu".to_string()),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// Minimal zero-dependency extractor for top-level `"key": "value"` fields in target JSON files.
+fn extract_json_string(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut search_from = 0;
+    while let Some(pos) = json[search_from..].find(&needle) {
+        let after_key = search_from + pos + needle.len();
+        let rest = json[after_key..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let val_rest = after_colon.trim_start();
+            if let Some(after_quote) = val_rest.strip_prefix('"') {
+                let mut out = String::new();
+                let mut escaped = false;
+                for ch in after_quote.chars() {
+                    if escaped {
+                        out.push(ch);
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        return Some(out);
+                    } else {
+                        out.push(ch);
+                    }
+                }
+            }
+        }
+        search_from = after_key;
+    }
+    None
+}

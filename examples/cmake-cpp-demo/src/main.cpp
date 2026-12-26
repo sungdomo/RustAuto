@@ -1,4 +1,7 @@
 #include "dsp_c.h"
+#ifdef RUSTAUTO_WITH_RUST_STATICLIB
+#include "rust_dsp.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -18,6 +21,11 @@ int main() {
   dsp_update(&st, samples.data(), samples.size(), 1.5f);
 
   std::unique_ptr<int32_t> extra(new int32_t(bounded_bias(72).value_or(0)));
+#ifdef RUSTAUTO_WITH_RUST_STATICLIB
+  RustDspInput rust_in{st.acc, st.crc};
+  uint32_t h = rust_dsp_mix(rust_in, *extra);
+#else
   uint32_t h = st.crc ^ static_cast<uint32_t>(st.acc + *extra);
+#endif
   return static_cast<int>((h % 120u) + 5u);
 }

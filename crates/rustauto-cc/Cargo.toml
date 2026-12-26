@@ -1,0 +1,8 @@
+[package]
+name = "rustauto-cc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Build-script helper for compiling C/C++ drivers and generating bindgen FFI bindings with the RustAuto TriCore/RH850 toolchain"
+
+[dependencies]
