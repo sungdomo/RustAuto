@@ -12,14 +12,21 @@ Usage: $0 [--link-name <name>] [--skip-target-builds] <release-tarball.tar.gz>
 Clean-room smoke test for a self-contained RustAuto binary release tarball:
   1. Verifies the tarball SHA-256 digest file if <tarball>.sha256 exists.
   2. Extracts the archive into an isolated directory outside the source tree.
-  3. Verifies required binaries (rustc, cargo, clang, clang++, lld) and all
-     ten target sysroots (6 no_std with HAL/profiler libs + 4 std).
+  3. Verifies required binaries (rustc, cargo, clang, clang++, lld,
+     llvm-profdata, llvm-cov, rustauto-stack-analyzer, rustauto-safety-check,
+     cargo-rustauto-cov), helper scripts (lsl-to-ld.py, cargo-stack-check.sh,
+     verify-tricore-flash-elf.py), and all ten target sysroots (6 no_std with
+     HAL/profiler libs + 4 std).
   4. Verifies that corrupting a file causes install-toolchain.sh to fail
      before creating or modifying the target prefix.
-  5. Runs install-toolchain.sh --prefix <dir> --link <name> and verifies exit 0.
+  5. Runs install-toolchain.sh --prefix <dir> --link <name>, verifies exit 0,
+     checks installed safety CLIs and helper scripts, and runs clean-room CLI
+     smoke invocations.
   6. Builds examples/cargo-nostd-demo, examples/cargo-std-demo, and
      examples/cargo-c-ffi-demo with 'cargo +<name> build --offline --release'
-     without setting RUSTC or RUSTAUTO_TOOLCHAIN_DIR (unless --skip-target-builds).
+     and configures examples/cmake-cpp-demo with -DRUSTAUTO_ENABLE_STACK_CHECK=ON
+     without setting RUSTC or RUSTAUTO_TOOLCHAIN_DIR overrides for Cargo
+     (unless --skip-target-builds).
 EOF
 }
 
@@ -97,6 +104,23 @@ PKG_DIR="${PKG_DIRS[0]}"
 
 echo "[test-release-tarball] Checking extracted archive contents..."
 verify_toolchain_layout "${PKG_DIR}/toolchain" "${PKG_DIR}/sysroot"
+verify_helper_scripts "${PKG_DIR}/scripts" "extracted archive"
+verify_helper_scripts "${PKG_DIR}/toolchain/scripts" "extracted toolchain"
+
+for manifest_entry in \
+  "./toolchain/bin/rustauto-safety-check" \
+  "./toolchain/bin/rustauto-stack-analyzer" \
+  "./toolchain/bin/cargo-rustauto-cov" \
+  "./toolchain/bin/llvm-profdata" \
+  "./toolchain/bin/llvm-cov" \
+  "./scripts/lsl-to-ld.py" \
+  "./scripts/cargo-stack-check.sh" \
+  "./scripts/verify-tricore-flash-elf.py"; do
+  if ! grep -Fq "  ${manifest_entry}" "${PKG_DIR}/MANIFEST.sha256"; then
+    echo "ERROR: MANIFEST.sha256 missing expected entry '${manifest_entry}'." >&2
+    exit 1
+  fi
+done
 
 echo "[test-release-tarball] Testing checksum failure rejection before modifying prefix..."
 CORRUPT_DIR="${CLEAN_ROOT}/corrupt-pkg"
@@ -118,6 +142,29 @@ echo "[test-release-tarball] Running bundled installer with --link ${LINK_NAME}.
 LINKED_TOOLCHAIN=1
 
 verify_toolchain_binaries "${INSTALL_PREFIX}/bin" "installed prefix"
+verify_helper_scripts "${INSTALL_PREFIX}/scripts" "installed prefix"
+
+echo "[test-release-tarball] Running clean-room CLI and helper script smoke checks..."
+(
+  cd "${CLEAN_ROOT}"
+  "${INSTALL_PREFIX}/bin/rustauto-safety-check" --help >/dev/null
+  "${INSTALL_PREFIX}/bin/rustauto-safety-check" --version >/dev/null
+  "${INSTALL_PREFIX}/bin/rustauto-safety-check" --check-specs \
+    --targets-dir "${PKG_DIR}/targets" \
+    --patch "${PKG_DIR}/patches/rust-1.100-rustauto.patch" >/dev/null
+  "${INSTALL_PREFIX}/bin/rustauto-stack-analyzer" --help >/dev/null
+  "${INSTALL_PREFIX}/bin/rustauto-stack-analyzer" --version >/dev/null
+  "${INSTALL_PREFIX}/bin/cargo-rustauto-cov" --help >/dev/null
+  "${INSTALL_PREFIX}/bin/cargo-rustauto-cov" --version >/dev/null
+  "${INSTALL_PREFIX}/bin/llvm-profdata" --version >/dev/null
+  "${INSTALL_PREFIX}/bin/llvm-cov" --version >/dev/null
+  "${PKG_DIR}/scripts/lsl-to-ld.py" --self-test >/dev/null
+  "${INSTALL_PREFIX}/scripts/lsl-to-ld.py" --self-test >/dev/null
+  "${PKG_DIR}/scripts/verify-tricore-flash-elf.py" --self-test >/dev/null
+  "${INSTALL_PREFIX}/scripts/verify-tricore-flash-elf.py" --self-test >/dev/null
+  "${PKG_DIR}/scripts/cargo-stack-check.sh" --help >/dev/null
+  "${INSTALL_PREFIX}/scripts/cargo-stack-check.sh" --help >/dev/null
+)
 
 build_cargo_example() {
   local example_name="$1"
@@ -144,6 +191,23 @@ if (( SKIP_TARGET_BUILDS == 0 )); then
   build_cargo_example "cargo-nostd-demo" "nostd" "${NOSTD_TARGETS[@]}"
   build_cargo_example "cargo-std-demo" "std" "${STD_TARGETS[@]}"
   build_cargo_example "cargo-c-ffi-demo" "c-ffi" "${NOSTD_TARGETS[@]}"
+
+  echo "[test-release-tarball] Configuring examples/cmake-cpp-demo with -DRUSTAUTO_ENABLE_STACK_CHECK=ON..."
+  CMAKE_DEMO_BUILD="${CLEAN_ROOT}/cmake-cpp-demo-build"
+  (
+    cd "${CLEAN_ROOT}"
+    env -u RUSTAUTO_STACK_ANALYZER \
+      cmake -S "${PKG_DIR}/examples/cmake-cpp-demo" -B "${CMAKE_DEMO_BUILD}" \
+        -DCMAKE_TOOLCHAIN_FILE="${PKG_DIR}/cmake/tricore-rustauto.cmake" \
+        -DRUSTAUTO_TOOLCHAIN_DIR="${INSTALL_PREFIX}" \
+        -DRUSTAUTO_CPU=tc37x \
+        -DRUSTAUTO_ENABLE_STACK_CHECK=ON \
+        -DCMAKE_BUILD_TYPE=Release >/dev/null
+  )
+  if ! grep -qx "RUSTAUTO_STACK_ANALYZER:FILEPATH=${INSTALL_PREFIX}/bin/rustauto-stack-analyzer" "${CMAKE_DEMO_BUILD}/CMakeCache.txt"; then
+    echo "ERROR: CMake did not resolve RUSTAUTO_STACK_ANALYZER from installed prefix ${INSTALL_PREFIX}/bin/rustauto-stack-analyzer." >&2
+    exit 1
+  fi
 fi
 
 echo "[test-release-tarball] Clean-room binary tarball verification PASSED."

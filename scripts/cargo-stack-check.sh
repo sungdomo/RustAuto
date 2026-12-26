@@ -59,6 +59,9 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ANALYZER="${RUSTAUTO_STACK_ANALYZER:-}"
 if [[ -z "${ANALYZER}" ]]; then
   for cand in \
+    "${RUSTAUTO_TOOLCHAIN_DIR:+${RUSTAUTO_TOOLCHAIN_DIR}/bin/rustauto-stack-analyzer}" \
+    "${REPO_ROOT}/bin/rustauto-stack-analyzer" \
+    "${REPO_ROOT}/toolchain/bin/rustauto-stack-analyzer" \
     "${REPO_ROOT}/target/release/rustauto-stack-analyzer" \
     "${REPO_ROOT}/target/debug/rustauto-stack-analyzer" \
     "${REPO_ROOT}/build/toolchain/bin/rustauto-stack-analyzer" \
@@ -71,8 +74,14 @@ if [[ -z "${ANALYZER}" ]]; then
 fi
 
 if [[ -z "${ANALYZER}" ]]; then
-  cargo build --release --manifest-path "${REPO_ROOT}/Cargo.toml" -p rustauto-stack-analyzer >&2
-  ANALYZER="${REPO_ROOT}/target/release/rustauto-stack-analyzer"
+  if [[ -f "${REPO_ROOT}/Cargo.toml" && -d "${REPO_ROOT}/crates/rustauto-stack-analyzer" ]]; then
+    cargo build --release --manifest-path "${REPO_ROOT}/Cargo.toml" -p rustauto-stack-analyzer >&2
+    ANALYZER="${REPO_ROOT}/target/release/rustauto-stack-analyzer"
+  else
+    echo "ERROR: rustauto-stack-analyzer not found in installed prefix or PATH." >&2
+    echo "  Add <rustauto-prefix>/bin to PATH or set RUSTAUTO_STACK_ANALYZER=/path/to/rustauto-stack-analyzer." >&2
+    exit 1
+  fi
 fi
 
 if [[ "${ANALYZER}" == */* ]]; then

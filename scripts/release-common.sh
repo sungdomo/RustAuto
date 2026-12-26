@@ -25,6 +25,21 @@ TOOLCHAIN_BINARIES=(
   clang
   clang++
   lld
+  llvm-profdata
+  llvm-cov
+  rustauto-stack-analyzer
+  rustauto-safety-check
+  cargo-rustauto-cov
+)
+
+HELPER_SCRIPTS=(
+  lsl-to-ld.py
+  cargo-stack-check.sh
+  verify-tricore-flash-elf.py
+)
+
+HELPER_MODULES=(
+  elf32_util.py
 )
 
 verify_toolchain_binaries() {
@@ -38,6 +53,34 @@ verify_toolchain_binaries() {
         echo "ERROR: ${context} missing executable ${bin_dir}/${bin}" >&2
       else
         echo "ERROR: missing required toolchain binary ${bin_dir}/${bin}." >&2
+      fi
+      return 1
+    fi
+  done
+}
+
+verify_helper_scripts() {
+  local scripts_dir="$1"
+  local context="${2:-}"
+  local script
+
+  for script in "${HELPER_SCRIPTS[@]}"; do
+    if [[ ! -x "${scripts_dir}/${script}" ]]; then
+      if [[ -n "${context}" ]]; then
+        echo "ERROR: ${context} missing executable helper script ${scripts_dir}/${script}" >&2
+      else
+        echo "ERROR: missing required executable helper script ${scripts_dir}/${script}." >&2
+      fi
+      return 1
+    fi
+  done
+
+  for script in "${HELPER_MODULES[@]}"; do
+    if [[ ! -f "${scripts_dir}/${script}" ]]; then
+      if [[ -n "${context}" ]]; then
+        echo "ERROR: ${context} missing helper module ${scripts_dir}/${script}" >&2
+      else
+        echo "ERROR: missing required helper module ${scripts_dir}/${script}." >&2
       fi
       return 1
     fi

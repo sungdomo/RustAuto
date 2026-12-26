@@ -257,10 +257,26 @@ install_from_archive() {
   if [[ ! -x "${PREBUILT_DIR}/bin/rustc" ]]; then
     echo "ERROR: prebuilt rustc not found at ${PREBUILT_DIR}/bin/rustc." >&2
     echo "This archive does not appear to contain the binary toolchain (use the full *-full.tar.gz release archive)." >&2
+    echo "Target prefix '${PREFIX}' was not modified." >&2
     exit 1
   fi
-  if [[ ! -x "${PREBUILT_DIR}/bin/cargo" ]]; then
-    echo "ERROR: prebuilt cargo not found at ${PREBUILT_DIR}/bin/cargo." >&2
+  for tool in cargo llvm-profdata llvm-cov rustauto-stack-analyzer rustauto-safety-check cargo-rustauto-cov; do
+    if [[ ! -x "${PREBUILT_DIR}/bin/${tool}" ]]; then
+      echo "ERROR: prebuilt ${tool} not found or not executable at ${PREBUILT_DIR}/bin/${tool}." >&2
+      echo "Target prefix '${PREFIX}' was not modified." >&2
+      exit 1
+    fi
+  done
+  for helper in lsl-to-ld.py cargo-stack-check.sh verify-tricore-flash-elf.py; do
+    if [[ ! -x "${ROOT_DIR}/scripts/${helper}" ]]; then
+      echo "ERROR: helper script ${ROOT_DIR}/scripts/${helper} not found or not executable." >&2
+      echo "Target prefix '${PREFIX}' was not modified." >&2
+      exit 1
+    fi
+  done
+  if [[ ! -f "${ROOT_DIR}/scripts/elf32_util.py" ]]; then
+    echo "ERROR: helper module ${ROOT_DIR}/scripts/elf32_util.py not found." >&2
+    echo "Target prefix '${PREFIX}' was not modified." >&2
     exit 1
   fi
 
@@ -275,6 +291,16 @@ install_from_archive() {
     mkdir -p "${PREFIX}"
     cp -a "${PREBUILT_DIR}/." "${PREFIX}/"
     echo "[install-toolchain] Installed self-contained toolchain to ${PREFIX}"
+  fi
+
+  mkdir -p "${PREFIX}/scripts"
+  for helper in lsl-to-ld.py cargo-stack-check.sh verify-tricore-flash-elf.py; do
+    if [[ ! -x "${PREFIX}/scripts/${helper}" ]]; then
+      cp -pf "${ROOT_DIR}/scripts/${helper}" "${PREFIX}/scripts/${helper}"
+    fi
+  done
+  if [[ ! -f "${PREFIX}/scripts/elf32_util.py" ]]; then
+    cp -pf "${ROOT_DIR}/scripts/elf32_util.py" "${PREFIX}/scripts/elf32_util.py"
   fi
 }
 
@@ -359,8 +385,23 @@ install_from_source_tree() {
       copy_if_newer "${ROOT_DIR}/target/release/${tool}" "${PREFIX}/bin/${tool}"
     elif [[ -x "${ROOT_DIR}/target/debug/${tool}" ]]; then
       copy_if_newer "${ROOT_DIR}/target/debug/${tool}" "${PREFIX}/bin/${tool}"
+    else
+      echo "ERROR: ${tool} not found in ${ROOT_DIR}/target/release or ${ROOT_DIR}/target/debug; run 'make build-safety-tools' first." >&2
+      exit 1
     fi
   done
+  for helper in lsl-to-ld.py cargo-stack-check.sh verify-tricore-flash-elf.py; do
+    if [[ ! -x "${ROOT_DIR}/scripts/${helper}" ]]; then
+      echo "ERROR: helper script ${ROOT_DIR}/scripts/${helper} not found or not executable." >&2
+      exit 1
+    fi
+    copy_if_newer "${ROOT_DIR}/scripts/${helper}" "${PREFIX}/scripts/${helper}"
+  done
+  if [[ ! -f "${ROOT_DIR}/scripts/elf32_util.py" ]]; then
+    echo "ERROR: helper module ${ROOT_DIR}/scripts/elf32_util.py not found." >&2
+    exit 1
+  fi
+  copy_if_newer "${ROOT_DIR}/scripts/elf32_util.py" "${PREFIX}/scripts/elf32_util.py"
   if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/lld" ]]; then
     copy_deref_if_newer "${ROOT_DIR}/build/llvm-rustc/bin/lld" "${PREFIX}/bin/lld"
     ensure_symlink "lld" "${PREFIX}/bin/ld.lld"

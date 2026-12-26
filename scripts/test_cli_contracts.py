@@ -254,6 +254,97 @@ class TestCliContracts(unittest.TestCase):
         self.assertEqual(no_args.returncode, 2)
         self.assertIn("Usage:", no_args.stderr)
 
+    def test_cargo_stack_check_cleanroom_resolution_and_no_cargo_build(self) -> None:
+        script_src = (SCRIPTS_DIR / "cargo-stack-check.sh").read_text(encoding="utf-8")
+        stub_analyzer = '#!/bin/sh\nprintf "STUB_ANALYZER:%s\\n" "$*"\n'
+        stub_cargo = '#!/bin/sh\necho "UNEXPECTED_CARGO_BUILD" >&2\nexit 99\n'
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. Installed prefix layout (<prefix>/scripts/cargo-stack-check.sh + <prefix>/bin/rustauto-stack-analyzer)
+            prefix = root / "prefix"
+            (prefix / "scripts").mkdir(parents=True)
+            (prefix / "bin").mkdir(parents=True)
+            prefix_script = prefix / "scripts" / "cargo-stack-check.sh"
+            prefix_script.write_text(script_src, encoding="utf-8")
+            prefix_script.chmod(0o755)
+            prefix_bin = prefix / "bin" / "rustauto-stack-analyzer"
+            prefix_bin.write_text(stub_analyzer, encoding="utf-8")
+            prefix_bin.chmod(0o755)
+
+            proc = subprocess.run(
+                ["bash", str(prefix_script), "fw.elf"],
+                cwd=root,
+                env={"PATH": "/usr/bin:/bin"},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("STUB_ANALYZER:fw.elf --strict", proc.stdout)
+
+            # 2. Extracted archive layout (<pkg>/scripts/cargo-stack-check.sh + <pkg>/toolchain/bin/rustauto-stack-analyzer)
+            archive = root / "archive"
+            (archive / "scripts").mkdir(parents=True)
+            (archive / "toolchain" / "bin").mkdir(parents=True)
+            archive_script = archive / "scripts" / "cargo-stack-check.sh"
+            archive_script.write_text(script_src, encoding="utf-8")
+            archive_script.chmod(0o755)
+            archive_bin = archive / "toolchain" / "bin" / "rustauto-stack-analyzer"
+            archive_bin.write_text(stub_analyzer, encoding="utf-8")
+            archive_bin.chmod(0o755)
+
+            proc = subprocess.run(
+                ["bash", str(archive_script), "fw.elf"],
+                cwd=root,
+                env={"PATH": "/usr/bin:/bin"},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("STUB_ANALYZER:fw.elf --strict", proc.stdout)
+
+            # 3. Missing analyzer outside source checkout: must fail cleanly without calling cargo build
+            isolated = root / "isolated"
+            (isolated / "scripts").mkdir(parents=True)
+            (isolated / "fake-path").mkdir(parents=True)
+            iso_script = isolated / "scripts" / "cargo-stack-check.sh"
+            iso_script.write_text(script_src, encoding="utf-8")
+            iso_script.chmod(0o755)
+            fake_cargo = isolated / "fake-path" / "cargo"
+            fake_cargo.write_text(stub_cargo, encoding="utf-8")
+            fake_cargo.chmod(0o755)
+
+            proc = subprocess.run(
+                ["bash", str(iso_script), "fw.elf"],
+                cwd=root,
+                env={"PATH": f"{isolated / 'fake-path'}:/usr/bin:/bin"},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1, msg=proc.stderr)
+            self.assertNotIn("UNEXPECTED_CARGO_BUILD", proc.stderr)
+            self.assertIn("ERROR:", proc.stderr)
+            self.assertIn("RUSTAUTO_STACK_ANALYZER", proc.stderr)
+
+            # 4. PATH fallback outside source checkout
+            path_bin = isolated / "fake-path" / "rustauto-stack-analyzer"
+            path_bin.write_text(stub_analyzer, encoding="utf-8")
+            path_bin.chmod(0o755)
+            proc = subprocess.run(
+                ["bash", str(iso_script), "fw.elf"],
+                cwd=root,
+                env={"PATH": f"{isolated / 'fake-path'}:/usr/bin:/bin"},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("STUB_ANALYZER:fw.elf --strict", proc.stdout)
+
     def test_sync_upstream_dry_run_and_unexpected_arg(self) -> None:
         dry_run = _run(["bash", str(SCRIPTS_DIR / "sync-upstream.sh")])
         self.assertEqual(dry_run.returncode, 0, msg=dry_run.stderr)
