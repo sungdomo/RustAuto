@@ -234,10 +234,17 @@ bool RH850FrameLowering::spillCalleeSavedRegisters(
   if (CSI.empty())
     return false;
   int Mask = computeRH850List12Mask(CSI);
-  if (Mask <= 0)
-    return false;
-
   const RH850InstrInfo *TII = ST.getInstrInfo();
+  if (Mask <= 0) {
+    for (const CalleeSavedInfo &Info : CSI) {
+      MCRegister Reg = Info.getReg();
+      const TargetRegisterClass *RC = TRI->getMinimalPhysRegClass(Reg);
+      TII->storeRegToStackSlot(MBB, MI, Reg, true, Info.getFrameIdx(), RC,
+                               Register(), MachineInstr::FrameSetup);
+    }
+    return true;
+  }
+
   DebugLoc DL = MBB.findDebugLoc(MI);
   MachineInstrBuilder MIB = BuildMI(MBB, MI, DL, TII->get(RH850::PREPARE32))
                                 .addImm(Mask)
@@ -254,10 +261,17 @@ bool RH850FrameLowering::restoreCalleeSavedRegisters(
   if (CSI.empty())
     return false;
   int Mask = computeRH850List12Mask(CSI);
-  if (Mask <= 0)
-    return false;
-
   const RH850InstrInfo *TII = ST.getInstrInfo();
+  if (Mask <= 0) {
+    for (const CalleeSavedInfo &Info : llvm::reverse(CSI)) {
+      MCRegister Reg = Info.getReg();
+      const TargetRegisterClass *RC = TRI->getMinimalPhysRegClass(Reg);
+      TII->loadRegFromStackSlot(MBB, MI, Reg, Info.getFrameIdx(), RC,
+                                Register(), 0, MachineInstr::FrameDestroy);
+    }
+    return true;
+  }
+
   DebugLoc DL = MBB.findDebugLoc(MI);
   MachineInstrBuilder MIB = BuildMI(MBB, MI, DL, TII->get(RH850::DISPOSE32))
                                 .addImm(0)
@@ -325,6 +339,7 @@ static void emitISRPrologueSaves(MachineFunction &MF, MachineBasicBlock &MBB,
 
     ContMBB->splice(ContMBB->begin(), &MBB, CurPos, MBB.end());
     ContMBB->transferSuccessorsAndUpdatePHIs(&MBB);
+    MF.getInfo<RH850MachineFunctionInfo>()->setPrologueSplit(&MBB, ContMBB);
 
     // Guard FXU state save against UCPOP when PSW.CU1 (bit 17) is clear.
     BuildMI(&MBB, DL, TII->get(RH850::STSR), RH850::R1).addImm(5).addImm(0);
@@ -605,7 +620,10 @@ void RH850FrameLowering::emitPrologue(MachineFunction &MF,
 }
 
 void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
-                                      MachineBasicBlock &MBB) const {
+                                      MachineBasicBlock &OrigMBB) const {
+  MachineBasicBlock *SplitCont =
+      MF.getInfo<RH850MachineFunctionInfo>()->getPrologueContMBB(&OrigMBB);
+  MachineBasicBlock &MBB = SplitCont ? *SplitCont : OrigMBB;
   MachineFrameInfo &MFI = MF.getFrameInfo();
   uint64_t StackSize = MFI.getStackSize();
   uint64_t VarArgsSaveSize =

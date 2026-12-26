@@ -56,9 +56,13 @@ extern "C" fn hv_body() {
 }
 
 #[allow(deprecated)]
-tc::tricore_isr!(pub timer_isr => isr_body);
-#[allow(deprecated)]
-tc::tricore_hv_isr!(pub hypervisor_isr => hv_body);
+mod legacy_isr_trampolines {
+    use super::*;
+
+    tc::tricore_isr!(pub timer_isr => isr_body);
+    tc::tricore_hv_isr!(pub hypervisor_isr => hv_body);
+}
+use legacy_isr_trampolines::{hypervisor_isr, timer_isr};
 
 #[unsafe(no_mangle)]
 pub unsafe extern "tricore-interrupt" fn native_timer_isr() {
@@ -81,11 +85,15 @@ static ISR_TABLE: [unsafe extern "C" fn(); 2] = [timer_isr, hypervisor_isr];
 #[used]
 static NATIVE_ISR_TABLE: [unsafe extern "tricore-interrupt" fn(); 1] = [native_timer_isr];
 
+#[repr(transparent)]
+struct VectorPtr(*const ());
+unsafe impl Sync for VectorPtr {}
+
 #[used]
-static NATIVE_VECTOR_PTRS: [usize; 3] = [
-    native_timer_isr as *const () as usize,
-    native_trap_isr as *const () as usize,
-    native_hv_isr as *const () as usize,
+static NATIVE_VECTOR_PTRS: [VectorPtr; 3] = [
+    VectorPtr(native_timer_isr as *const ()),
+    VectorPtr(native_trap_isr as *const ()),
+    VectorPtr(native_hv_isr as *const ()),
 ];
 
 #[unsafe(no_mangle)]

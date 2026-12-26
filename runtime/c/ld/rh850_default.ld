@@ -15,6 +15,8 @@ PROVIDE(__HEAP_SIZE  = 64K);
 __LRAM_BEGIN = ORIGIN(LOCAL_RAM);
 __LRAM_END   = ORIGIN(LOCAL_RAM) + LENGTH(LOCAL_RAM);
 PROVIDE(__gp = ORIGIN(LOCAL_RAM) + 0x8000);
+PROVIDE(__tp = ORIGIN(CFLASH));
+PROVIDE(__ep = ORIGIN(LOCAL_RAM));
 
 SECTIONS
 {
@@ -118,6 +120,23 @@ SECTIONS
     . = ALIGN(4);
     __BSS_END = .;
   } > LOCAL_RAM
+
+  .shared_data : ALIGN(4)
+  {
+    __SHARED_DATA_BEGIN = .;
+    *(.shared_data .shared_data.*)
+    . = ALIGN(4);
+    __SHARED_DATA_END = .;
+  } > CLUSTER_RAM AT > CFLASH
+  __SHARED_DATA_LMA = LOADADDR(.shared_data);
+
+  .shared_bss (NOLOAD) : ALIGN(4)
+  {
+    __SHARED_BSS_BEGIN = .;
+    *(.shared_bss .shared_bss.*)
+    . = ALIGN(4);
+    __SHARED_BSS_END = .;
+  } > CLUSTER_RAM
 
   .heap (NOLOAD) : ALIGN(8)
   {

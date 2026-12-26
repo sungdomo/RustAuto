@@ -20,6 +20,8 @@ class RH850MachineFunctionInfo : public MachineFunctionInfo {
   int FXSRSaveFI = -1;
   int EIPCSaveFI = -1;
   int EIPSWSaveFI = -1;
+  MachineBasicBlock *PrologueEntryMBB = nullptr;
+  MachineBasicBlock *PrologueContMBB = nullptr;
 
 public:
   RH850MachineFunctionInfo(const Function &F, const TargetSubtargetInfo *STI)
@@ -52,6 +54,14 @@ public:
 
   int getEIPSWSaveFI() const { return EIPSWSaveFI; }
   void setEIPSWSaveFI(int FI) { EIPSWSaveFI = FI; }
+
+  void setPrologueSplit(MachineBasicBlock *Entry, MachineBasicBlock *Cont) {
+    PrologueEntryMBB = Entry;
+    PrologueContMBB = Cont;
+  }
+  MachineBasicBlock *getPrologueContMBB(const MachineBasicBlock *MBB) const {
+    return (MBB == PrologueEntryMBB) ? PrologueContMBB : nullptr;
+  }
 };
 
 } // end namespace llvm

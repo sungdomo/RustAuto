@@ -160,7 +160,7 @@ echo "[test-release-tarball] Verifying staged IDE, lint, and formatting binaries
 "${INSTALL_PREFIX}/bin/clangd" --version >/dev/null
 "${INSTALL_PREFIX}/bin/rustfmt" --version >/dev/null
 "${INSTALL_PREFIX}/bin/clippy-driver" --version >/dev/null
-"${INSTALL_PREFIX}/libexec/rust-analyzer-proc-macro-srv" --version >/dev/null
+RUST_ANALYZER_INTERNALS_DO_NOT_USE=1 "${INSTALL_PREFIX}/libexec/rust-analyzer-proc-macro-srv" --version >/dev/null
 
 echo "[test-release-tarball] Running clean-room CLI and helper script smoke checks..."
 (

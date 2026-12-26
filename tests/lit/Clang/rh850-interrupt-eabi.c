@@ -63,6 +63,8 @@ __attribute__((interrupt("ei-bank"))) void ei_bank_fpu_handler(void) {
 // Non-leaf ISR with calls must preserve FPSR (and FXSR guarded by PSW.CU1 under +simd).
 // CHECK-LABEL: ei_call_handler:
 // CHECK: stsr 6, r1, 0
+// G4MH-NOT: stv.w
+// G4MH-NOT: stsr 6, r1, 10
 // FXU: stsr 5, r1, 0
 // FXU: shr 17, r1
 // FXU: andi 1, r1, r1
@@ -123,6 +125,8 @@ __attribute__((interrupt("ei-nested"))) void ei_nested_fpu_handler(void) {
 // FXU: andi 1, r1, r1
 // FXU: ldsr r1, 6, 10
 // FXU: ldv.w
+// G4MH-NOT: stv.w
+// G4MH-NOT: stsr 6, r1, 10
 // CHECK: eiret
 __attribute__((interrupt)) void ei_fxu_handler(void) {
   g_vec_out = g_vec_a + g_vec_b;

@@ -76,8 +76,8 @@ CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}" \
 BOOTSTRAP_SKIP_TARGET_SANITY=1 \
 CC="${CC_BIN}" \
 CXX="${CXX_BIN}" \
-  python3 x.py build --stage 1 compiler/rustc library/std library/proc_macro \
-  --target x86_64-unknown-linux-gnu,tricore-tc162-unknown-rustauto-eabi,tricore-tc18-unknown-rustauto-eabi,rh850-g3m-unknown-rustauto-eabi,rh850-g4mh-unknown-rustauto-eabi \
+  python3 x.py build --stage 1 compiler/rustc library/std library/proc_macro clippy rustfmt rust-analyzer-proc-macro-srv \
+  --target x86_64-unknown-linux-gnu \
   --warnings=warn \
   --set rust.backtrace=false \
   --set rust.debuginfo-level-std=0 \
@@ -87,12 +87,42 @@ CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}" \
 BOOTSTRAP_SKIP_TARGET_SANITY=1 \
 CC="${CC_BIN}" \
 CXX="${CXX_BIN}" \
-  python3 x.py build --stage 1 clippy rustfmt rust-analyzer-proc-macro-srv \
-  --target x86_64-unknown-linux-gnu \
+  python3 x.py build --stage 1 library/std library/proc_macro \
+  --target x86_64-unknown-linux-gnu,tricore-tc162-unknown-rustauto-eabi,tricore-tc18-unknown-rustauto-eabi,rh850-g3m-unknown-rustauto-eabi,rh850-g4mh-unknown-rustauto-eabi \
   --warnings=warn \
   --set rust.backtrace=false \
   --set rust.debuginfo-level-std=0 \
   --set build.optimized-compiler-builtins=false
+
+STAGE1_DIR="${RUST_DIR}/build/x86_64-unknown-linux-gnu/stage1"
+STAGE1_TOOLS_BIN="${RUST_DIR}/build/x86_64-unknown-linux-gnu/stage1-tools-bin"
+for tool in clippy-driver cargo-clippy rustfmt cargo-fmt; do
+  if [[ ! -x "${STAGE1_DIR}/bin/${tool}" && ! -x "${STAGE1_TOOLS_BIN}/${tool}" ]]; then
+    echo "ERROR: missing stage-1 tool '${tool}' in ${STAGE1_DIR}/bin or ${STAGE1_TOOLS_BIN}" >&2
+    exit 1
+  fi
+done
+if [[ ! -x "${STAGE1_DIR}/libexec/rust-analyzer-proc-macro-srv" \
+  && ! -x "${STAGE1_DIR}/bin/rust-analyzer-proc-macro-srv" \
+  && ! -x "${STAGE1_TOOLS_BIN}/rust-analyzer-proc-macro-srv" ]]; then
+  echo "ERROR: missing stage-1 rust-analyzer-proc-macro-srv in ${STAGE1_DIR}" >&2
+  exit 1
+fi
+for tgt in \
+  x86_64-unknown-linux-gnu \
+  tricore-tc162-unknown-rustauto-eabi \
+  tricore-tc18-unknown-rustauto-eabi \
+  rh850-g3m-unknown-rustauto-eabi \
+  rh850-g4mh-unknown-rustauto-eabi; do
+  if ! compgen -G "${STAGE1_DIR}/lib/rustlib/${tgt}/lib/libstd*.rlib" >/dev/null; then
+    echo "ERROR: missing stage-1 std sysroot (libstd*.rlib) for ${tgt}" >&2
+    exit 1
+  fi
+done
+if ! compgen -G "${STAGE1_DIR}/lib/rustlib/x86_64-unknown-linux-gnu/lib/libproc_macro*.rlib" >/dev/null; then
+  echo "ERROR: missing stage-1 proc_macro sysroot (libproc_macro*.rlib) for x86_64-unknown-linux-gnu" >&2
+  exit 1
+fi
 
 if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/lld" ]]; then
   RUST_LLD_DIR="${RUST_DIR}/build/x86_64-unknown-linux-gnu/stage1/lib/rustlib/x86_64-unknown-linux-gnu/bin"

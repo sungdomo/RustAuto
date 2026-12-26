@@ -395,9 +395,19 @@ mod tests {
             "#!/bin/sh\nout=''\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--output\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\nprintf 'pub const MOCK_OK: i32 = 1;\\n' > \"$out\"\n",
         );
         let out_rs = tmp.path().join("gen/bindings.rs");
-        bg.bindgen_bin(&mock_bg)
-            .generate(&out_rs)
-            .expect("generate with mock bindgen");
+        let mut attempt = 0;
+        loop {
+            match bg.bindgen_bin(&mock_bg).generate(&out_rs) {
+                Ok(()) => break,
+                Err(Error::CommandSpawn { ref source, .. })
+                    if source.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 20 =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => panic!("generate with mock bindgen: {e}"),
+            }
+        }
         let generated = fs::read_to_string(&out_rs).expect("read generated bindings");
         assert!(generated.contains("MOCK_OK"));
     }

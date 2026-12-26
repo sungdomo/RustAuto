@@ -8,9 +8,9 @@ use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 use core::simd::num::{SimdFloat, SimdInt};
 use core::simd::{f32x4, i32x4};
 use rustauto_rh850::{
-    bsh, bsw, cache, callt, hsh, hsw, hvtrap, ldm_gsr, ldsr, nop, pref, rh850_banked_isr,
-    rh850_ei_fxu_isr, rh850_ei_isr, rh850_ei_nested_isr, rh850_fe_isr, rie, satadd, satsub, sch0l,
-    sch0r, sch1l, sch1r, sr, stm_gsr, stsr, syncm, trap0,
+    bsh, bsw, cache, callt, hsh, hsw, hvtrap, ldm_gsr, ldsr, nop, pref, rh850_ei_fxu_isr,
+    rh850_ei_nested_isr, rie, satadd, satsub, sch0l, sch0r, sch1l, sch1r, sr, stm_gsr, stsr, syncm,
+    trap0,
 };
 
 #[panic_handler]
@@ -37,11 +37,15 @@ pub extern "C" fn banked_handler_body() {
 }
 
 #[allow(deprecated)]
-rh850_ei_isr!(pub rh850_ei_trampoline => ei_handler_body);
-#[allow(deprecated)]
-rh850_fe_isr!(pub rh850_fe_trampoline => fe_handler_body);
-#[allow(deprecated)]
-rh850_banked_isr!(pub rh850_banked_trampoline => banked_handler_body);
+mod legacy_isr_trampolines {
+    use super::*;
+    use rustauto_rh850::{rh850_banked_isr, rh850_ei_isr, rh850_fe_isr};
+
+    rh850_ei_isr!(pub rh850_ei_trampoline => ei_handler_body);
+    rh850_fe_isr!(pub rh850_fe_trampoline => fe_handler_body);
+    rh850_banked_isr!(pub rh850_banked_trampoline => banked_handler_body);
+}
+use legacy_isr_trampolines::{rh850_banked_trampoline, rh850_ei_trampoline, rh850_fe_trampoline};
 rh850_ei_nested_isr!(pub rh850_ei_nested_trampoline => ei_handler_body);
 rh850_ei_fxu_isr!(pub rh850_ei_fxu_trampoline => ei_handler_body);
 
@@ -81,11 +85,15 @@ static ISR_TABLE: [unsafe extern "C" fn(); 5] = [
 #[used]
 static NATIVE_EI_TABLE: [unsafe extern "rh850-interrupt-ei" fn(); 1] = [native_ei_isr];
 
+#[repr(transparent)]
+struct VectorPtr(*const ());
+unsafe impl Sync for VectorPtr {}
+
 #[used]
-static NATIVE_VECTOR_PTRS: [usize; 3] = [
-    native_ei_isr as *const () as usize,
-    native_fe_isr as *const () as usize,
-    native_banked_isr as *const () as usize,
+static NATIVE_VECTOR_PTRS: [VectorPtr; 3] = [
+    VectorPtr(native_ei_isr as *const ()),
+    VectorPtr(native_fe_isr as *const ()),
+    VectorPtr(native_banked_isr as *const ()),
 ];
 
 #[inline(never)]

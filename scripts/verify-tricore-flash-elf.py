@@ -184,11 +184,18 @@ def verify_monotonic_pflash_sections(shdrs: list[elf32_util.SectionHeader]) -> N
 
     by_name = {sh.name: sh for sh in pflash_secs}
     if ".traptab_tc0" in by_name and ".inttab_tc0" in by_name:
-        trap_addr = by_name[".traptab_tc0"].sh_addr
-        int_addr = by_name[".inttab_tc0"].sh_addr
-        assert trap_addr < int_addr, (
-            f".traptab_tc0 (0x{trap_addr:08x}) must precede .inttab_tc0 (0x{int_addr:08x})"
-        )
+        trap_sh = by_name[".traptab_tc0"]
+        int_sh = by_name[".inttab_tc0"]
+        if trap_sh.sh_size > 0:
+            assert trap_sh.sh_addr + trap_sh.sh_size <= int_sh.sh_addr, (
+                f".traptab_tc0 (0x{trap_sh.sh_addr:08x}, size 0x{trap_sh.sh_size:x}) "
+                f"must precede .inttab_tc0 (0x{int_sh.sh_addr:08x})"
+            )
+        else:
+            assert trap_sh.sh_addr <= int_sh.sh_addr, (
+                f".traptab_tc0 (0x{trap_sh.sh_addr:08x}) "
+                f"must not follow .inttab_tc0 (0x{int_sh.sh_addr:08x})"
+            )
 
 
 def verify_flash_elf(

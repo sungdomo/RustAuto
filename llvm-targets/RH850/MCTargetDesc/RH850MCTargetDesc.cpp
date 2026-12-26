@@ -43,6 +43,12 @@ static MCRegisterInfo *createRH850MCRegisterInfo(const Triple &TT) {
 static MCSubtargetInfo *createRH850MCSubtargetInfo(const Triple &TT,
                                                    StringRef CPU,
                                                    StringRef FS) {
+  // Allow CPU/feature-agnostic module-asm scanning (e.g. ThinLTO
+  // ModuleSymbolTable::CollectAsmSymbols passing CPU="" and FS="") to parse
+  // G4MH/HV/FXU instructions while preserving strict feature checks whenever
+  // an explicit CPU or feature string is supplied.
+  if (CPU.empty() && FS.empty())
+    CPU = "rh850g4mh-fxu";
   return createRH850MCSubtargetInfoImpl(TT, CPU, /*TuneCPU=*/CPU, FS);
 }
 

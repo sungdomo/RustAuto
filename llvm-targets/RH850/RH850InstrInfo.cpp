@@ -119,7 +119,8 @@ void RH850InstrInfo::storeRegToStackSlot(
           .addReg(SrcReg, getKillRegState(IsKill && Lane == 3))
           .addFrameIndex(FrameIndex)
           .addImm(Lane * 4)
-          .addMemOperand(MMO);
+          .addMemOperand(MMO)
+          .setMIFlags(Flags);
     }
     return;
   }
@@ -130,7 +131,8 @@ void RH850InstrInfo::storeRegToStackSlot(
       .addReg(SrcReg, getKillRegState(IsKill))
       .addFrameIndex(FrameIndex)
       .addImm(0)
-      .addMemOperand(MMO);
+      .addMemOperand(MMO)
+      .setMIFlags(Flags);
 }
 
 void RH850InstrInfo::loadRegFromStackSlot(
@@ -151,14 +153,16 @@ void RH850InstrInfo::loadRegFromStackSlot(
         .addImm(1)
         .addFrameIndex(FrameIndex)
         .addImm(0)
-        .addMemOperand(MMO);
+        .addMemOperand(MMO)
+        .setMIFlags(Flags);
     for (unsigned Lane = 1; Lane < 4; ++Lane) {
       BuildMI(MBB, I, DL, get(RH850::LDV_W_LANE), DestReg)
           .addReg(DestReg)
           .addImm(1u << Lane)
           .addFrameIndex(FrameIndex)
           .addImm(Lane * 4)
-          .addMemOperand(MMO);
+          .addMemOperand(MMO)
+          .setMIFlags(Flags);
     }
     return;
   }
@@ -168,7 +172,8 @@ void RH850InstrInfo::loadRegFromStackSlot(
   BuildMI(MBB, I, DL, get(Opc), DestReg)
       .addFrameIndex(FrameIndex)
       .addImm(0)
-      .addMemOperand(MMO);
+      .addMemOperand(MMO)
+      .setMIFlags(Flags);
 }
 
 bool RH850InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
