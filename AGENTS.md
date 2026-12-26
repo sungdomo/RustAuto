@@ -119,7 +119,7 @@ make LLC=build/llvm-rustc/bin/llc package-release package-toolchain
 ## PR Merge, CI & Hygiene Guardrails
 
 - **Per-PR squash merge via GitHub**: Merge PRs individually with `gh pr merge <N> --squash --delete-branch` (never local `git merge --no-ff refs/remotes/pr/<N>` onto `main`). Repository settings enforce `allow_merge_commit: false`, `delete_branch_on_merge: true`, `PR_TITLE`, and `BLANK` commit body so `main` stays linear without back-merge noise. If a PR conflicts with `main`, resolve/rebase on the PR branch, push the PR branch, verify locally, then run `gh pr merge <N> --squash --delete-branch` and pull `main`.
-- **CI workflow invariants**: Keep `on.pull_request` disabled in `.github/workflows/rustauto-ci.yml`, keep `concurrency` set to `group: ${{ github.workflow }}-${{ github.ref }}` with `cancel-in-progress: true`, and pin all external `uses:` references to 40-character lowercase commit SHAs.
+- **CI workflow invariants**: Keep `on.pull_request` disabled in `.github/workflows/rustauto-ci.yml`, keep `concurrency` set to `group: ${{ github.workflow }}-${{ github.ref }}` with `cancel-in-progress: true`, pin all external `uses:` references to 40-character lowercase commit SHAs, keep `release` gated on both `lint` and `qualification-suite` (`needs: [lint, qualification-suite]`), and define explicit `timeout-minutes` on every workflow job.
 - **Qualification tables & test churn**: Never overwrite live TC4D9XP hardware tables in `qualification/BENCHMARKS.md` or `qualification/ABI_INTEROP.md`. After running host-only `make test-vendor-abi`, restore expected churn (`git checkout -- qualification/ABI_INTEROP.md`) before committing.
 
 ## Targets Excluded from CI
