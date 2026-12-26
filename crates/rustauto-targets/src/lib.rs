@@ -12,6 +12,8 @@ use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Architecture {
@@ -866,12 +868,25 @@ impl SafetyProfile {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafetyCheckConfig {
     pub profile: SafetyProfile,
     pub allow_no_overflow_checks: bool,
     pub ack_host_only_target: bool,
     pub audit_manifest: Option<PathBuf>,
+    pub audit_cache: bool,
+}
+
+impl Default for SafetyCheckConfig {
+    fn default() -> Self {
+        Self {
+            profile: SafetyProfile::Auto,
+            allow_no_overflow_checks: false,
+            ack_host_only_target: false,
+            audit_manifest: None,
+            audit_cache: true,
+        }
+    }
 }
 
 fn parse_env_bool(var_name: &str) -> Result<bool, String> {
@@ -883,6 +898,24 @@ fn parse_env_bool(var_name: &str) -> Result<bool, String> {
         Err(env::VarError::NotPresent) => Ok(false),
         Err(env::VarError::NotUnicode(_)) => Err(format!("{var_name} contains invalid UTF-8")),
     }
+}
+
+fn parse_env_bool_default_true(var_name: &str) -> Result<bool, String> {
+    match env::var(var_name) {
+        Ok(val) => match val.trim().to_ascii_lowercase().as_str() {
+            "" | "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            other => Err(format!(
+                "invalid {var_name}='{other}' (expected 0, 1, false, true, no, yes, off, or on)"
+            )),
+        },
+        Err(env::VarError::NotPresent) => Ok(true),
+        Err(env::VarError::NotUnicode(_)) => Err(format!("{var_name} contains invalid UTF-8")),
+    }
+}
+
+fn audit_cache_enabled_from_env() -> bool {
+    parse_env_bool_default_true("RUSTAUTO_AUDIT_CACHE").unwrap_or(true)
 }
 
 impl SafetyCheckConfig {
@@ -897,6 +930,7 @@ impl SafetyCheckConfig {
 
         let allow_no_overflow_checks = parse_env_bool("RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS")?;
         let ack_host_only_target = parse_env_bool("RUSTAUTO_ACK_HOST_ONLY_TARGET")?;
+        let audit_cache = parse_env_bool_default_true("RUSTAUTO_AUDIT_CACHE")?;
 
         let audit_manifest = match env::var("RUSTAUTO_AUDIT_MANIFEST") {
             Ok(val) => {
@@ -918,6 +952,7 @@ impl SafetyCheckConfig {
             allow_no_overflow_checks,
             ack_host_only_target,
             audit_manifest,
+            audit_cache,
         })
     }
 }
@@ -1737,17 +1772,369 @@ fn query_compiler_version(compiler: &str) -> String {
     }
 }
 
-/// Build a deterministic ISO 26262-8 JSON build audit manifest for a non-bypassed safety check.
-pub fn build_audit_manifest_json(compiler: &str, report: &ValidationReport) -> JsonValue {
-    let compiler_sha256 = resolve_executable_path(compiler)
-        .and_then(|p| sha256::sha256_file(&p).ok())
-        .unwrap_or_else(|| "unavailable".to_string());
-    let tool_sha256 = env::current_exe()
-        .ok()
-        .and_then(|p| sha256::sha256_file(&p).ok())
-        .unwrap_or_else(|| "unavailable".to_string());
-    let compiler_version = query_compiler_version(compiler);
+const AUDIT_CACHE_SCHEMA_VERSION: &str = "1";
 
+/// Derive the metadata-keyed sidecar cache path adjacent to an audit manifest file.
+pub fn audit_cache_path(manifest_path: &Path) -> PathBuf {
+    let file_name = manifest_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("audit.json");
+    manifest_path.with_file_name(format!(".{file_name}.cache.json"))
+}
+
+fn unique_temp_path(target: &Path, fallback_name: &str) -> PathBuf {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let file_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(fallback_name);
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    target.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileFingerprint {
+    canonical_path: String,
+    len: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    dev: Option<u64>,
+    ino: Option<u64>,
+}
+
+fn system_time_to_unix_parts(t: SystemTime) -> (i64, u32) {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => (
+            i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+            d.subsec_nanos(),
+        ),
+        Err(err) => {
+            let d = err.duration();
+            let secs = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+            let nanos = d.subsec_nanos();
+            if nanos == 0 {
+                (-secs, 0)
+            } else {
+                (-secs - 1, 1_000_000_000 - nanos)
+            }
+        }
+    }
+}
+
+fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    let canonical = fs::canonicalize(path).ok()?;
+    let canonical_path = canonical.to_str()?.to_string();
+    let metadata = fs::metadata(&canonical).ok()?;
+    let modified = metadata.modified().ok()?;
+    let (mtime_secs, mtime_nanos) = system_time_to_unix_parts(modified);
+
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (Some(metadata.dev()), Some(metadata.ino()))
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (None, None);
+
+    Some(FileFingerprint {
+        canonical_path,
+        len: metadata.len(),
+        mtime_secs,
+        mtime_nanos,
+        dev,
+        ino,
+    })
+}
+
+fn is_valid_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn parse_u64_field(obj: &BTreeMap<String, JsonValue>, key: &str) -> Option<u64> {
+    match obj.get(key)? {
+        JsonValue::String(s) => s.parse::<u64>().ok(),
+        JsonValue::Number(n) => u64::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+fn parse_opt_u64_field(obj: &BTreeMap<String, JsonValue>, key: &str) -> Option<Option<u64>> {
+    match obj.get(key)? {
+        JsonValue::Null => Some(None),
+        JsonValue::String(s) => s.parse::<u64>().ok().map(Some),
+        JsonValue::Number(n) => u64::try_from(*n).ok().map(Some),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedBinaryEntry {
+    fingerprint: FileFingerprint,
+    sha256: String,
+    versions: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Default)]
+struct AuditSidecarCache {
+    entries: BTreeMap<String, CachedBinaryEntry>,
+}
+
+impl AuditSidecarCache {
+    fn load(cache_path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(cache_path) else {
+            return Self::default();
+        };
+        let Ok(parsed) = parse_json(&raw) else {
+            return Self::default();
+        };
+        let Some(root) = parsed.as_object() else {
+            return Self::default();
+        };
+        if root.get("schema_version").and_then(JsonValue::as_str)
+            != Some(AUDIT_CACHE_SCHEMA_VERSION)
+        {
+            return Self::default();
+        }
+        let Some(entries_obj) = root.get("entries").and_then(JsonValue::as_object) else {
+            return Self::default();
+        };
+
+        let mut entries = BTreeMap::new();
+        for (canonical_path, entry_val) in entries_obj {
+            let Some(obj) = entry_val.as_object() else {
+                continue;
+            };
+            let Some(len) = parse_u64_field(obj, "len") else {
+                continue;
+            };
+            let Some(mtime_secs) = obj.get("mtime_secs").and_then(JsonValue::as_i64) else {
+                continue;
+            };
+            let Some(mtime_nanos_u64) = obj.get("mtime_nanos").and_then(JsonValue::as_u64) else {
+                continue;
+            };
+            let Ok(mtime_nanos) = u32::try_from(mtime_nanos_u64) else {
+                continue;
+            };
+            let Some(dev) = parse_opt_u64_field(obj, "dev") else {
+                continue;
+            };
+            let Some(ino) = parse_opt_u64_field(obj, "ino") else {
+                continue;
+            };
+            let Some(sha256) = obj.get("sha256").and_then(JsonValue::as_str) else {
+                continue;
+            };
+            if !is_valid_sha256_hex(sha256) {
+                continue;
+            }
+
+            let mut versions = BTreeMap::new();
+            if let Some(ver_obj) = obj.get("versions").and_then(JsonValue::as_object) {
+                for (compiler_key, ver_val) in ver_obj {
+                    if let Some(ver_str) = ver_val.as_str() {
+                        versions.insert(compiler_key.clone(), ver_str.to_string());
+                    }
+                }
+            }
+
+            entries.insert(
+                canonical_path.clone(),
+                CachedBinaryEntry {
+                    fingerprint: FileFingerprint {
+                        canonical_path: canonical_path.clone(),
+                        len,
+                        mtime_secs,
+                        mtime_nanos,
+                        dev,
+                        ino,
+                    },
+                    sha256: sha256.to_string(),
+                    versions,
+                },
+            );
+        }
+
+        Self { entries }
+    }
+
+    fn to_json_value(&self) -> JsonValue {
+        let mut entries_map = BTreeMap::new();
+        for (canonical_path, entry) in &self.entries {
+            let mut obj = BTreeMap::new();
+            obj.insert(
+                "len".to_string(),
+                JsonValue::String(entry.fingerprint.len.to_string()),
+            );
+            obj.insert(
+                "mtime_secs".to_string(),
+                JsonValue::Number(entry.fingerprint.mtime_secs),
+            );
+            obj.insert(
+                "mtime_nanos".to_string(),
+                JsonValue::Number(i64::from(entry.fingerprint.mtime_nanos)),
+            );
+            obj.insert(
+                "dev".to_string(),
+                match entry.fingerprint.dev {
+                    Some(v) => JsonValue::String(v.to_string()),
+                    None => JsonValue::Null,
+                },
+            );
+            obj.insert(
+                "ino".to_string(),
+                match entry.fingerprint.ino {
+                    Some(v) => JsonValue::String(v.to_string()),
+                    None => JsonValue::Null,
+                },
+            );
+            obj.insert(
+                "sha256".to_string(),
+                JsonValue::String(entry.sha256.clone()),
+            );
+            let mut versions_map = BTreeMap::new();
+            for (k, v) in &entry.versions {
+                versions_map.insert(k.clone(), JsonValue::String(v.clone()));
+            }
+            obj.insert("versions".to_string(), JsonValue::Object(versions_map));
+            entries_map.insert(canonical_path.clone(), JsonValue::Object(obj));
+        }
+
+        let mut root = BTreeMap::new();
+        root.insert(
+            "schema_version".to_string(),
+            JsonValue::String(AUDIT_CACHE_SCHEMA_VERSION.to_string()),
+        );
+        root.insert("entries".to_string(), JsonValue::Object(entries_map));
+        JsonValue::Object(root)
+    }
+
+    fn save_best_effort(&self, cache_path: &Path) {
+        let json_text = self.to_json_value().to_json_pretty();
+        let tmp_path = unique_temp_path(cache_path, "audit.json.cache.json");
+        if fs::write(&tmp_path, json_text.as_bytes()).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return;
+        }
+        if fs::rename(&tmp_path, cache_path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+    }
+}
+
+fn resolve_audit_metadata(compiler: &str, cache_path: Option<&Path>) -> (String, String, String) {
+    let Some(cache_path) = cache_path else {
+        let compiler_sha256 = resolve_executable_path(compiler)
+            .and_then(|p| sha256::sha256_file(&p).ok())
+            .unwrap_or_else(|| "unavailable".to_string());
+        let tool_sha256 = env::current_exe()
+            .ok()
+            .and_then(|p| sha256::sha256_file(&p).ok())
+            .unwrap_or_else(|| "unavailable".to_string());
+        let compiler_version = query_compiler_version(compiler);
+        return (compiler_sha256, tool_sha256, compiler_version);
+    };
+
+    let mut cache = AuditSidecarCache::load(cache_path);
+    let mut dirty = false;
+
+    let (compiler_sha256, compiler_version) = match resolve_executable_path(compiler) {
+        Some(compiler_path) => match file_fingerprint(&compiler_path) {
+            Some(fp) => {
+                if let Some(entry) = cache.entries.get_mut(&fp.canonical_path)
+                    && entry.fingerprint == fp
+                {
+                    let sha = entry.sha256.clone();
+                    let version = if let Some(cached_ver) = entry.versions.get(compiler) {
+                        cached_ver.clone()
+                    } else {
+                        let live_ver = query_compiler_version(compiler);
+                        entry
+                            .versions
+                            .insert(compiler.to_string(), live_ver.clone());
+                        dirty = true;
+                        live_ver
+                    };
+                    (sha, version)
+                } else {
+                    let live_sha = sha256::sha256_file(&compiler_path).ok();
+                    let live_ver = query_compiler_version(compiler);
+                    if let Some(sha) = live_sha {
+                        let mut versions = BTreeMap::new();
+                        versions.insert(compiler.to_string(), live_ver.clone());
+                        cache.entries.insert(
+                            fp.canonical_path.clone(),
+                            CachedBinaryEntry {
+                                fingerprint: fp,
+                                sha256: sha.clone(),
+                                versions,
+                            },
+                        );
+                        dirty = true;
+                        (sha, live_ver)
+                    } else {
+                        ("unavailable".to_string(), live_ver)
+                    }
+                }
+            }
+            None => {
+                let live_sha = sha256::sha256_file(&compiler_path)
+                    .ok()
+                    .unwrap_or_else(|| "unavailable".to_string());
+                let live_ver = query_compiler_version(compiler);
+                (live_sha, live_ver)
+            }
+        },
+        None => ("unavailable".to_string(), query_compiler_version(compiler)),
+    };
+
+    let tool_sha256 = match env::current_exe().ok() {
+        Some(tool_path) => match file_fingerprint(&tool_path) {
+            Some(fp) => {
+                if let Some(entry) = cache.entries.get(&fp.canonical_path)
+                    && entry.fingerprint == fp
+                {
+                    entry.sha256.clone()
+                } else if let Ok(sha) = sha256::sha256_file(&tool_path) {
+                    cache.entries.insert(
+                        fp.canonical_path.clone(),
+                        CachedBinaryEntry {
+                            fingerprint: fp,
+                            sha256: sha.clone(),
+                            versions: BTreeMap::new(),
+                        },
+                    );
+                    dirty = true;
+                    sha
+                } else {
+                    "unavailable".to_string()
+                }
+            }
+            None => sha256::sha256_file(&tool_path)
+                .ok()
+                .unwrap_or_else(|| "unavailable".to_string()),
+        },
+        None => "unavailable".to_string(),
+    };
+
+    if dirty {
+        cache.save_best_effort(cache_path);
+    }
+
+    (compiler_sha256, tool_sha256, compiler_version)
+}
+
+fn build_audit_manifest_json_with_metadata(
+    compiler: &str,
+    report: &ValidationReport,
+    compiler_sha256: String,
+    tool_sha256: String,
+    compiler_version: String,
+) -> JsonValue {
     let mut root = BTreeMap::new();
     root.insert(
         "schema_version".to_string(),
@@ -1841,11 +2228,25 @@ pub fn build_audit_manifest_json(compiler: &str, report: &ValidationReport) -> J
     JsonValue::Object(root)
 }
 
-/// Write a deterministic ISO 26262-8 build audit manifest JSON file atomically.
-pub fn write_audit_manifest(
+/// Build a deterministic ISO 26262-8 JSON build audit manifest for a non-bypassed safety check.
+pub fn build_audit_manifest_json(compiler: &str, report: &ValidationReport) -> JsonValue {
+    let (compiler_sha256, tool_sha256, compiler_version) = resolve_audit_metadata(compiler, None);
+    build_audit_manifest_json_with_metadata(
+        compiler,
+        report,
+        compiler_sha256,
+        tool_sha256,
+        compiler_version,
+    )
+}
+
+/// Write a deterministic ISO 26262-8 build audit manifest JSON file atomically,
+/// optionally reusing cached binary digests and compiler version metadata in a sidecar file.
+pub fn write_audit_manifest_with_cache(
     path: &Path,
     compiler: &str,
     report: &ValidationReport,
+    use_cache: bool,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -1858,12 +2259,25 @@ pub fn write_audit_manifest(
         })?;
     }
 
-    let json_text = build_audit_manifest_json(compiler, report).to_json_pretty();
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("audit.json");
-    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    let cache_path = use_cache.then(|| audit_cache_path(path));
+    let (compiler_sha256, tool_sha256, compiler_version) =
+        resolve_audit_metadata(compiler, cache_path.as_deref());
+    let json_text = build_audit_manifest_json_with_metadata(
+        compiler,
+        report,
+        compiler_sha256,
+        tool_sha256,
+        compiler_version,
+    )
+    .to_json_pretty();
+
+    if let Ok(existing) = fs::read(path)
+        && existing == json_text.as_bytes()
+    {
+        return Ok(());
+    }
+
+    let tmp_path = unique_temp_path(path, "audit.json");
     fs::write(&tmp_path, json_text.as_bytes()).map_err(|err| {
         format!(
             "failed to write temporary audit manifest '{}': {err}",
@@ -1877,6 +2291,15 @@ pub fn write_audit_manifest(
             path.display()
         )
     })
+}
+
+/// Write a deterministic ISO 26262-8 build audit manifest JSON file atomically.
+pub fn write_audit_manifest(
+    path: &Path,
+    compiler: &str,
+    report: &ValidationReport,
+) -> Result<(), String> {
+    write_audit_manifest_with_cache(path, compiler, report, audit_cache_enabled_from_env())
 }
 
 #[cfg(test)]
@@ -3115,5 +3538,265 @@ mod tests {
             .and_then(JsonValue::as_str)
             .expect("tool_sha256");
         assert_eq!(tool_sha.len(), 64, "expected 64-hex SHA-256: {tool_sha}");
+    }
+
+    #[test]
+    fn audit_cache_path_derives_sidecar_next_to_manifest() {
+        assert_eq!(
+            audit_cache_path(Path::new("/tmp/build/audit.json")),
+            PathBuf::from("/tmp/build/.audit.json.cache.json")
+        );
+        assert_eq!(
+            audit_cache_path(Path::new("audit-manifest.json")),
+            PathBuf::from(".audit-manifest.json.cache.json")
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_test_script(path: &Path, content: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn audit_sidecar_cache_reuses_digests_skips_version_probes_and_matches_uncached_bytes() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = TestTempDir::new("audit-cache-hit");
+        let probe_log = dir.path.join("version_probes.log");
+        let stub_clang = dir.path.join("clang");
+        write_test_script(
+            &stub_clang,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo hit >> '{}'\n  echo 'clang version 22.1.8'\n  exit 0\nfi\nexit 0\n",
+                probe_log.display()
+            ),
+        );
+        let compiler = stub_clang.to_str().unwrap();
+
+        let pass_args = [
+            "--target=tricore-unknown-none-eabi",
+            "-mcpu=tc49x",
+            "-O2",
+            "-fstack-size-section",
+            "-ffile-prefix-map=/work=/src",
+            "-c",
+            "main.c",
+        ];
+        let fail_args = ["--target=tricore-unknown-none-eabi", "-O3", "-c", "main.c"];
+        let cfg = SafetyCheckConfig {
+            profile: SafetyProfile::Release,
+            ..SafetyCheckConfig::default()
+        };
+        let pass_report = validate_clang_args_detailed(CompilerKind::ClangC, &pass_args, &cfg);
+        let fail_report = validate_clang_args_detailed(CompilerKind::ClangC, &fail_args, &cfg);
+        assert!(pass_report.is_passed());
+        assert!(!fail_report.is_passed());
+
+        let cached_manifest = dir.path.join("cached_audit.json");
+        let uncached_manifest = dir.path.join("uncached_audit.json");
+        let cache_file = audit_cache_path(&cached_manifest);
+
+        // First cached write populates the sidecar cache and probes --version once.
+        write_audit_manifest_with_cache(&cached_manifest, compiler, &pass_report, true)
+            .expect("first cached pass write");
+        assert!(cache_file.is_file(), "sidecar cache file must be created");
+        let first_inode = fs::metadata(&cached_manifest).unwrap().ino();
+        assert_eq!(
+            fs::read_to_string(&probe_log).unwrap().lines().count(),
+            1,
+            "first write must probe --version once"
+        );
+
+        // Second cached write with identical report hits the cache and skips manifest rewrite.
+        write_audit_manifest_with_cache(&cached_manifest, compiler, &pass_report, true)
+            .expect("second cached pass write");
+        let second_inode = fs::metadata(&cached_manifest).unwrap().ino();
+        assert_eq!(
+            first_inode, second_inode,
+            "unchanged manifest bytes must skip atomic temp-file rename"
+        );
+        assert_eq!(
+            fs::read_to_string(&probe_log).unwrap().lines().count(),
+            1,
+            "cache hit must not spawn --version again"
+        );
+
+        // Uncached write produces byte-identical manifest for pass verdict and does not create a sidecar.
+        write_audit_manifest_with_cache(&uncached_manifest, compiler, &pass_report, false)
+            .expect("uncached pass write");
+        assert!(
+            !audit_cache_path(&uncached_manifest).exists(),
+            "uncached mode must not create sidecar cache"
+        );
+        assert_eq!(
+            fs::read(&cached_manifest).unwrap(),
+            fs::read(&uncached_manifest).unwrap(),
+            "cached and uncached pass manifests must be byte-for-byte identical"
+        );
+        assert_eq!(
+            fs::read_to_string(&probe_log).unwrap().lines().count(),
+            2,
+            "uncached write must probe --version live"
+        );
+
+        // Cached fail verdict reuses sidecar without probing --version and matches uncached fail manifest.
+        write_audit_manifest_with_cache(&cached_manifest, compiler, &fail_report, true)
+            .expect("cached fail write");
+        assert_eq!(
+            fs::read_to_string(&probe_log).unwrap().lines().count(),
+            2,
+            "cached fail verdict must reuse cached compiler version"
+        );
+        write_audit_manifest_with_cache(&uncached_manifest, compiler, &fail_report, false)
+            .expect("uncached fail write");
+        assert_eq!(
+            fs::read(&cached_manifest).unwrap(),
+            fs::read(&uncached_manifest).unwrap(),
+            "cached and uncached fail manifests must be byte-for-byte identical"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn audit_sidecar_cache_recovers_from_corrupt_json_and_unwritable_cache_path() {
+        let dir = TestTempDir::new("audit-cache-fallback");
+        let stub_clang = dir.path.join("clang");
+        write_test_script(
+            &stub_clang,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'clang version 22.1.8'; exit 0; fi\nexit 0\n",
+        );
+        let compiler = stub_clang.to_str().unwrap();
+        let args = [
+            "--target=tricore-unknown-none-eabi",
+            "-mcpu=tc49x",
+            "-O2",
+            "-fstack-size-section",
+            "-ffile-prefix-map=/work=/src",
+            "-c",
+            "main.c",
+        ];
+        let report = validate_clang_args_detailed(
+            CompilerKind::ClangC,
+            &args,
+            &SafetyCheckConfig {
+                profile: SafetyProfile::Release,
+                ..SafetyCheckConfig::default()
+            },
+        );
+
+        // 1. Corrupt/partial sidecar JSON is ignored and replaced cleanly.
+        let manifest_a = dir.path.join("corrupt_test.json");
+        let cache_a = audit_cache_path(&manifest_a);
+        fs::write(&cache_a, "{ truncated json").unwrap();
+        write_audit_manifest_with_cache(&manifest_a, compiler, &report, true)
+            .expect("must recover from corrupt sidecar cache");
+        let expected_sha = sha256::sha256_file(&stub_clang).unwrap();
+        let parsed = parse_json(&fs::read_to_string(&manifest_a).unwrap()).unwrap();
+        assert_eq!(
+            parsed
+                .as_object()
+                .unwrap()
+                .get("compiler_sha256")
+                .and_then(JsonValue::as_str),
+            Some(expected_sha.as_str())
+        );
+        assert!(
+            parse_json(&fs::read_to_string(&cache_a).unwrap()).is_ok(),
+            "corrupt sidecar cache must be repaired with valid JSON"
+        );
+
+        // 2. Unwritable sidecar destination (e.g. blocked by a directory) falls back without failing.
+        let manifest_b = dir.path.join("unwritable_cache.json");
+        let cache_b = audit_cache_path(&manifest_b);
+        fs::create_dir_all(&cache_b).unwrap();
+        write_audit_manifest_with_cache(&manifest_b, compiler, &report, true)
+            .expect("cache persistence failure must never fail manifest write");
+        assert_eq!(
+            fs::read(&manifest_a).unwrap(),
+            fs::read(&manifest_b).unwrap()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn audit_sidecar_cache_invalidates_when_compiler_binary_is_modified() {
+        let dir = TestTempDir::new("audit-cache-invalidation");
+        let stub_clang = dir.path.join("clang");
+        write_test_script(
+            &stub_clang,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'clang version 22.1.8'; exit 0; fi\nexit 0\n",
+        );
+        let compiler = stub_clang.to_str().unwrap();
+        let args = [
+            "--target=tricore-unknown-none-eabi",
+            "-mcpu=tc49x",
+            "-O2",
+            "-fstack-size-section",
+            "-ffile-prefix-map=/work=/src",
+            "-c",
+            "main.c",
+        ];
+        let report = validate_clang_args_detailed(
+            CompilerKind::ClangC,
+            &args,
+            &SafetyCheckConfig {
+                profile: SafetyProfile::Release,
+                ..SafetyCheckConfig::default()
+            },
+        );
+        let manifest = dir.path.join("audit.json");
+
+        write_audit_manifest_with_cache(&manifest, compiler, &report, true).unwrap();
+        let sha_v1 = sha256::sha256_file(&stub_clang).unwrap();
+        let m1 = parse_json(&fs::read_to_string(&manifest).unwrap()).unwrap();
+        assert_eq!(
+            m1.as_object()
+                .unwrap()
+                .get("compiler_sha256")
+                .and_then(JsonValue::as_str),
+            Some(sha_v1.as_str())
+        );
+        assert_eq!(
+            m1.as_object()
+                .unwrap()
+                .get("compiler_version")
+                .and_then(JsonValue::as_str),
+            Some("clang version 22.1.8")
+        );
+
+        // Replace the stub compiler binary with a new version and different length/content.
+        let stub_v2_tmp = dir.path.join("clang.v2");
+        write_test_script(
+            &stub_v2_tmp,
+            "#!/bin/sh\n# upgraded toolchain binary\nif [ \"$1\" = \"--version\" ]; then echo 'clang version 22.2.0'; exit 0; fi\nexit 0\n",
+        );
+        fs::rename(&stub_v2_tmp, &stub_clang).unwrap();
+        let sha_v2 = sha256::sha256_file(&stub_clang).unwrap();
+        assert_ne!(sha_v1, sha_v2);
+
+        write_audit_manifest_with_cache(&manifest, compiler, &report, true).unwrap();
+        let m2 = parse_json(&fs::read_to_string(&manifest).unwrap()).unwrap();
+        assert_eq!(
+            m2.as_object()
+                .unwrap()
+                .get("compiler_sha256")
+                .and_then(JsonValue::as_str),
+            Some(sha_v2.as_str())
+        );
+        assert_eq!(
+            m2.as_object()
+                .unwrap()
+                .get("compiler_version")
+                .and_then(JsonValue::as_str),
+            Some("clang version 22.2.0")
+        );
     }
 }

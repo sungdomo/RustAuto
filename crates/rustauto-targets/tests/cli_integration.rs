@@ -710,3 +710,265 @@ fn rustauto_safety_check_cli_emits_audit_manifest_and_enforces_clang_and_rh850()
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[cfg(unix)]
+fn rustauto_safety_check_sidecar_cache_skips_version_probes_and_honors_opt_out() {
+    use rustauto_targets::audit_cache_path;
+
+    let dir = unique_temp_dir("safety_check_cache_hit");
+    let probe_log = dir.join("probes.log");
+    let fake_clang = dir.join("clang");
+    write_executable(
+        &fake_clang,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo probe >> '{}'\n  echo 'clang version 22.1.8'\n  exit 0\nfi\nexit 0\n",
+            probe_log.display()
+        ),
+    );
+
+    let cached_manifest = dir.join("cached.json");
+    let uncached_manifest = dir.join("uncached.json");
+    let clang_args = [
+        fake_clang.to_str().unwrap(),
+        "--target=tricore-unknown-none-eabi",
+        "-mcpu=tc49x",
+        "-O2",
+        "-fstack-size-section",
+        "-ffile-prefix-map=/work=/src",
+        "-c",
+        "unit.c",
+    ];
+
+    // Two cached invocations should probe --version only once.
+    for _ in 0..2 {
+        let out = Command::new(safety_check_bin())
+            .env("RUSTAUTO_SAFETY_PROFILE", "release")
+            .env("RUSTAUTO_AUDIT_MANIFEST", &cached_manifest)
+            .env_remove("RUSTAUTO_AUDIT_CACHE")
+            .args(clang_args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(audit_cache_path(&cached_manifest).is_file());
+    assert_eq!(
+        fs::read_to_string(&probe_log).unwrap().lines().count(),
+        1,
+        "second cached invocation must skip --version probe"
+    );
+
+    // Two uncached invocations (RUSTAUTO_AUDIT_CACHE=0) must probe --version every time
+    // without creating a sidecar cache, while emitting byte-identical manifest JSON.
+    for _ in 0..2 {
+        let out = Command::new(safety_check_bin())
+            .env("RUSTAUTO_SAFETY_PROFILE", "release")
+            .env("RUSTAUTO_AUDIT_MANIFEST", &uncached_manifest)
+            .env("RUSTAUTO_AUDIT_CACHE", "0")
+            .args(clang_args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(
+        !audit_cache_path(&uncached_manifest).exists(),
+        "RUSTAUTO_AUDIT_CACHE=0 must not create sidecar cache"
+    );
+    assert_eq!(
+        fs::read_to_string(&probe_log).unwrap().lines().count(),
+        3,
+        "each uncached invocation must probe --version live"
+    );
+    assert_eq!(
+        fs::read(&cached_manifest).unwrap(),
+        fs::read(&uncached_manifest).unwrap(),
+        "cached and uncached manifests must be byte-for-byte identical"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[cfg(unix)]
+fn rustauto_safety_check_invalidates_sidecar_cache_on_compiler_replacement() {
+    use rustauto_targets::json::{JsonValue, parse_json};
+    use rustauto_targets::sha256::sha256_file;
+
+    let dir = unique_temp_dir("safety_check_cache_invalidate");
+    let fake_clang = dir.join("clang");
+    write_executable(
+        &fake_clang,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'clang version 22.1.8'; exit 0; fi\nexit 0\n",
+    );
+    let manifest = dir.join("audit.json");
+    let clang_args = [
+        fake_clang.to_str().unwrap(),
+        "--target=tricore-unknown-none-eabi",
+        "-mcpu=tc49x",
+        "-O2",
+        "-fstack-size-section",
+        "-ffile-prefix-map=/work=/src",
+        "-c",
+        "unit.c",
+    ];
+
+    let out1 = Command::new(safety_check_bin())
+        .env("RUSTAUTO_SAFETY_PROFILE", "release")
+        .env("RUSTAUTO_AUDIT_MANIFEST", &manifest)
+        .env_remove("RUSTAUTO_AUDIT_CACHE")
+        .args(clang_args)
+        .output()
+        .unwrap();
+    assert_eq!(out1.status.code(), Some(0));
+    let sha1 = sha256_file(&fake_clang).unwrap();
+    let json1 = parse_json(&fs::read_to_string(&manifest).unwrap()).unwrap();
+    assert_eq!(
+        json1
+            .as_object()
+            .unwrap()
+            .get("compiler_sha256")
+            .and_then(JsonValue::as_str),
+        Some(sha1.as_str())
+    );
+    assert_eq!(
+        json1
+            .as_object()
+            .unwrap()
+            .get("compiler_version")
+            .and_then(JsonValue::as_str),
+        Some("clang version 22.1.8")
+    );
+
+    // Atomically replace the compiler binary on disk.
+    let replacement = dir.join("clang.new");
+    write_executable(
+        &replacement,
+        "#!/bin/sh\n# replaced compiler binary\nif [ \"$1\" = \"--version\" ]; then echo 'clang version 22.9.0'; exit 0; fi\nexit 0\n",
+    );
+    fs::rename(&replacement, &fake_clang).unwrap();
+    let sha2 = sha256_file(&fake_clang).unwrap();
+    assert_ne!(sha1, sha2);
+
+    let out2 = Command::new(safety_check_bin())
+        .env("RUSTAUTO_SAFETY_PROFILE", "release")
+        .env("RUSTAUTO_AUDIT_MANIFEST", &manifest)
+        .env_remove("RUSTAUTO_AUDIT_CACHE")
+        .args(clang_args)
+        .output()
+        .unwrap();
+    assert_eq!(out2.status.code(), Some(0));
+    let json2 = parse_json(&fs::read_to_string(&manifest).unwrap()).unwrap();
+    assert_eq!(
+        json2
+            .as_object()
+            .unwrap()
+            .get("compiler_sha256")
+            .and_then(JsonValue::as_str),
+        Some(sha2.as_str())
+    );
+    assert_eq!(
+        json2
+            .as_object()
+            .unwrap()
+            .get("compiler_version")
+            .and_then(JsonValue::as_str),
+        Some("clang version 22.9.0")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[cfg(unix)]
+fn rustauto_safety_check_concurrent_invocations_preserve_valid_json() {
+    use rustauto_targets::audit_cache_path;
+    use rustauto_targets::json::{JsonValue, parse_json};
+    use rustauto_targets::sha256::sha256_file;
+
+    let dir = unique_temp_dir("safety_check_cache_concurrency");
+    let fake_clang = dir.join("clang");
+    write_executable(
+        &fake_clang,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'clang version 22.1.8'; exit 0; fi\nexit 0\n",
+    );
+    let expected_sha = sha256_file(&fake_clang).unwrap();
+    let manifest = dir.join("shared_audit.json");
+
+    let mut handles = Vec::new();
+    for idx in 0..16 {
+        let compiler = fake_clang.to_str().unwrap().to_string();
+        let manifest_path = manifest.clone();
+        handles.push(thread::spawn(move || {
+            let src = format!("unit_{idx}.c");
+            let out = Command::new(safety_check_bin())
+                .env("RUSTAUTO_SAFETY_PROFILE", "release")
+                .env("RUSTAUTO_AUDIT_MANIFEST", &manifest_path)
+                .env_remove("RUSTAUTO_AUDIT_CACHE")
+                .args([
+                    compiler.as_str(),
+                    "--target=tricore-unknown-none-eabi",
+                    "-mcpu=tc49x",
+                    "-O2",
+                    "-fstack-size-section",
+                    "-ffile-prefix-map=/work=/src",
+                    "-c",
+                    src.as_str(),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "worker {idx} failed: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.stderr.is_empty(),
+                "worker {idx} unexpected stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }));
+    }
+
+    for handle in handles {
+        handle.join().expect("worker thread panicked");
+    }
+
+    let manifest_json = parse_json(&fs::read_to_string(&manifest).unwrap())
+        .expect("shared manifest must be valid JSON after concurrent writes");
+    let manifest_obj = manifest_json.as_object().unwrap();
+    assert_eq!(
+        manifest_obj.get("verdict").and_then(JsonValue::as_str),
+        Some("pass")
+    );
+    assert_eq!(
+        manifest_obj
+            .get("compiler_sha256")
+            .and_then(JsonValue::as_str),
+        Some(expected_sha.as_str())
+    );
+
+    let cache_path = audit_cache_path(&manifest);
+    let cache_json = parse_json(&fs::read_to_string(&cache_path).unwrap())
+        .expect("shared sidecar cache must be valid JSON after concurrent writes");
+    assert_eq!(
+        cache_json
+            .as_object()
+            .unwrap()
+            .get("schema_version")
+            .and_then(JsonValue::as_str),
+        Some("1")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
