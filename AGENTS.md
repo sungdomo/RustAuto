@@ -53,10 +53,16 @@ pre-commit run --all-files
 
 ### 2. Host Fast Verification (`host-fast`)
 
-Runs environment checks, patch integrity checks, TableGen verification for TriCore and RH850, and offline host workspace + QEMU smoke tests:
+Runs environment checks, patch integrity checks, TableGen verification for TriCore and RH850, and offline host workspace, C runtime, Python `unittest` (`scripts/test_elf32_util.py`, `tests/test_hil_common.py`, `tests/validation/test_qemu_trace_tailing.py`), flash-ELF, CLI contract, startup parity, and QEMU smoke tests:
 
 ```bash
 make all
+```
+
+You can also run the offline host test suite directly (including `test-c-runtime-host`, `test-python-host`, Cargo workspace tests, and script self-tests):
+
+```bash
+make test
 ```
 
 ### 3. Shared Sysroot, C/C++ Runtime & Staged Toolchain (`build-compiler`)
