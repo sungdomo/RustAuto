@@ -356,7 +356,7 @@ pub unsafe fn stsr<const REG_ID: u8, const SEL_ID: u8>() -> u32 {
             reg_id = const REG_ID,
             dst = out(reg) val,
             sel_id = const SEL_ID,
-            options(nomem, nostack, preserves_flags),
+            options(nostack, preserves_flags),
         );
     }
     val
@@ -378,7 +378,7 @@ pub unsafe fn ldsr<const REG_ID: u8, const SEL_ID: u8>(val: u32) {
             src = in(reg) val,
             reg_id = const REG_ID,
             sel_id = const SEL_ID,
-            options(nomem, nostack, preserves_flags),
+            options(nostack, preserves_flags),
         );
     }
 }
@@ -403,7 +403,7 @@ pub unsafe fn read_sr<const REG: u16>() -> u32 {
             reg_id = const (REG & 0xFF) as u8,
             dst = out(reg) val,
             sel_id = const (REG >> 8) as u8,
-            options(nomem, nostack, preserves_flags),
+            options(nostack, preserves_flags),
         );
     }
     val
@@ -428,7 +428,7 @@ pub unsafe fn write_sr<const REG: u16>(val: u32) {
             src = in(reg) val,
             reg_id = const (REG & 0xFF) as u8,
             sel_id = const (REG >> 8) as u8,
-            options(nomem, nostack, preserves_flags),
+            options(nostack, preserves_flags),
         );
     }
 }
@@ -436,25 +436,25 @@ pub unsafe fn write_sr<const REG: u16>(val: u32) {
 /// Synchronize memory accesses (`syncm`).
 #[inline(always)]
 pub fn syncm() {
-    unsafe { core::arch::asm!("syncm", options(nomem, nostack, preserves_flags)) }
+    unsafe { core::arch::asm!("syncm", options(nostack, preserves_flags)) }
 }
 
 /// Synchronize the instruction pipeline (`syncp`).
 #[inline(always)]
 pub fn syncp() {
-    unsafe { core::arch::asm!("syncp", options(nomem, nostack, preserves_flags)) }
+    unsafe { core::arch::asm!("syncp", options(nostack, preserves_flags)) }
 }
 
 /// Synchronize the instruction pipeline and instruction fetch (`synci`).
 #[inline(always)]
 pub fn synci() {
-    unsafe { core::arch::asm!("synci", options(nomem, nostack, preserves_flags)) }
+    unsafe { core::arch::asm!("synci", options(nostack, preserves_flags)) }
 }
 
 /// Synchronize pending exceptions (`synce`).
 #[inline(always)]
 pub fn synce() {
-    unsafe { core::arch::asm!("synce", options(nomem, nostack, preserves_flags)) }
+    unsafe { core::arch::asm!("synce", options(nostack, preserves_flags)) }
 }
 
 /// Disable EI-level maskable interrupts (`di`, sets `PSW.ID = 1`).
@@ -464,7 +464,7 @@ pub fn synce() {
 /// real-time fault or watchdog handlers if held too long.
 #[inline(always)]
 pub unsafe fn di() {
-    unsafe { core::arch::asm!("di", options(nomem, nostack, preserves_flags)) }
+    unsafe { core::arch::asm!("di", options(nostack, preserves_flags)) }
 }
 
 /// Enable EI-level maskable interrupts (`ei`, clears `PSW.ID = 0`).
@@ -475,7 +475,7 @@ pub unsafe fn di() {
 /// sections must be properly initialized.
 #[inline(always)]
 pub unsafe fn ei() {
-    unsafe { core::arch::asm!("ei", options(nomem, nostack, preserves_flags)) }
+    unsafe { core::arch::asm!("ei", options(nostack, preserves_flags)) }
 }
 
 /// Disable EI-level maskable interrupts (portable alias for [`di`]).
@@ -512,7 +512,7 @@ pub unsafe fn disable_and_save() -> u32 {
             "stsr 5, {dst}, 0",
             "di",
             dst = out(reg) prev,
-            options(nomem, nostack, preserves_flags),
+            options(nostack, preserves_flags),
         );
     }
     prev
@@ -523,7 +523,10 @@ pub unsafe fn disable_and_save() -> u32 {
 ///
 /// Assumes interrupts are currently disabled (as paired with
 /// [`disable_and_save`]) and re-enables them via `ei` if `PSW.ID`
-/// ([`PSW_ID_MASK`]) was clear (`0`) in `prev`.
+/// ([`PSW_ID_MASK`]) was clear (`0`) in `prev`. Issues a
+/// [`core::sync::atomic::compiler_fence`] with `Ordering::Release`
+/// unconditionally so nested critical sections preserve compiler memory
+/// ordering even when `PSW.ID` was already set and `ei` is skipped.
 ///
 /// # Safety
 /// Requires supervisor privilege (`PSW.UM == 0`). `prev` must be a `PSW` value
@@ -531,9 +534,79 @@ pub unsafe fn disable_and_save() -> u32 {
 /// immediately trigger pending ISRs.
 #[inline(always)]
 pub unsafe fn restore(prev: u32) {
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
     if (prev & PSW_ID_MASK) == 0 {
         unsafe { ei() };
     }
+}
+
+/// Scoped RAII critical-section guard that masks EI-level interrupts on entry
+/// and restores the prior interrupt enable state (`PSW.ID`) on drop.
+///
+/// Dropping this guard invokes [`restore`] with the saved `PSW` captured by
+/// [`disable_and_save`], ensuring interrupts are restored on normal scope exit,
+/// early returns, and stack unwinding (`panic = "unwind"`).
+///
+/// This type is `!Send` and `!Sync` so that an interrupt mask acquired on one
+/// core or thread cannot be transferred to another.
+#[must_use = "dropping the guard immediately restores the previous interrupt state"]
+pub struct CriticalSection {
+    saved: u32,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl CriticalSection {
+    /// Enter a critical section by saving the current `PSW` and disabling
+    /// EI-level interrupts via [`disable_and_save`].
+    ///
+    /// Interrupts are restored automatically when the returned guard is dropped.
+    ///
+    /// # Safety
+    /// Requires supervisor privilege (`PSW.UM == 0`). Masking interrupts for
+    /// extended periods can delay fault or watchdog servicing, and dropping the
+    /// guard may immediately vector to pending ISRs if interrupts were
+    /// previously enabled.
+    #[inline(always)]
+    pub unsafe fn enter() -> Self {
+        let saved = unsafe { disable_and_save() };
+        Self {
+            saved,
+            _not_send: core::marker::PhantomData,
+        }
+    }
+
+    /// Return the raw `PSW` value captured when entering this critical section.
+    #[inline(always)]
+    pub const fn saved_state(&self) -> u32 {
+        self.saved
+    }
+}
+
+impl Drop for CriticalSection {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // SAFETY: `self.saved` was captured by `disable_and_save` in
+        // `CriticalSection::enter`, where the caller upheld the supervisor
+        // privilege requirements for interrupt masking and restoration.
+        unsafe { restore(self.saved) };
+    }
+}
+
+/// Execute closure `f` with EI-level interrupts masked, restoring the prior
+/// interrupt enable state (`PSW.ID`) when `f` returns or unwinds.
+///
+/// This is a scoped convenience wrapper around [`CriticalSection::enter`] that
+/// guarantees [`restore`] runs on normal exits, early returns, and unwinding
+/// panics.
+///
+/// # Safety
+/// Requires supervisor privilege (`PSW.UM == 0`). Masking interrupts for
+/// extended periods can delay fault or watchdog servicing, and restoring the
+/// prior state on exit may immediately vector to pending ISRs.
+#[inline(always)]
+pub unsafe fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = unsafe { CriticalSection::enter() };
+    f()
 }
 
 /// Stop CPU execution until an interrupt or reset occurs (`halt`).
@@ -543,7 +616,7 @@ pub unsafe fn restore(prev: u32) {
 /// interrupts masked will stall the core indefinitely.
 #[inline(always)]
 pub unsafe fn halt() {
-    unsafe { core::arch::asm!("halt", options(nomem, nostack, preserves_flags)) }
+    unsafe { core::arch::asm!("halt", options(nostack, preserves_flags)) }
 }
 
 /// Enter low-power wait-for-interrupt state (portable alias for [`halt`]).
@@ -562,13 +635,13 @@ pub unsafe fn wait() {
 /// and introduces a hardware-defined execution pause.
 #[inline(always)]
 pub unsafe fn snooze() {
-    unsafe { core::arch::asm!("snooze", options(nomem, nostack, preserves_flags)) }
+    unsafe { core::arch::asm!("snooze", options(nostack, preserves_flags)) }
 }
 
 /// Clear the processor's LL/SC load-link reservation (`cll`).
 #[inline(always)]
 pub fn cll() {
-    unsafe { core::arch::asm!("cll", options(nomem, nostack, preserves_flags)) }
+    unsafe { core::arch::asm!("cll", options(nostack, preserves_flags)) }
 }
 
 /// Trigger an FE-level software trap (`fetrap vec`, `1..=15`).
@@ -585,7 +658,7 @@ pub unsafe fn fetrap<const VEC: u8>() {
         core::arch::asm!(
             "fetrap {vec}",
             vec = const VEC,
-            options(nomem, nostack, preserves_flags),
+            options(nostack, preserves_flags),
         );
     }
 }
@@ -620,7 +693,7 @@ pub unsafe fn syscall<const VEC: u8>() {
         core::arch::asm!(
             "syscall {vec}",
             vec = const VEC,
-            options(nomem, nostack),
+            options(nostack),
         );
     }
 }
@@ -747,7 +820,7 @@ pub unsafe fn hvtrap<const VEC: u8>() {
         core::arch::asm!(
             "hvtrap {vec}",
             vec = const VEC,
-            options(nomem, nostack),
+            options(nostack),
         );
     }
 }

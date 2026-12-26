@@ -29,7 +29,7 @@ mod rh850_irq {
                 "stsr 5, {saved}, 0",
                 "di",
                 saved = out(reg) saved,
-                options(nomem, nostack, preserves_flags),
+                options(nostack, preserves_flags),
             );
         }
         saved
@@ -37,9 +37,10 @@ mod rh850_irq {
 
     #[inline(always)]
     pub(super) unsafe fn restore(saved: u32) {
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
         if (saved & PSW_ID_MASK) == 0 {
             unsafe {
-                core::arch::asm!("ei", options(nomem, nostack, preserves_flags));
+                core::arch::asm!("ei", options(nostack, preserves_flags));
             }
         }
     }
@@ -47,7 +48,7 @@ mod rh850_irq {
     #[inline(always)]
     pub(super) fn syncm() {
         unsafe {
-            core::arch::asm!("syncm", options(nomem, nostack, preserves_flags));
+            core::arch::asm!("syncm", options(nostack, preserves_flags));
         }
     }
 }
@@ -61,7 +62,7 @@ unsafe fn irq_save_disable() -> u32 {
             "disable {saved}",
             "dsync",
             saved = out(reg) saved,
-            options(nomem, preserves_flags)
+            options(preserves_flags)
         );
         saved
     }
@@ -85,7 +86,7 @@ unsafe fn irq_restore(saved: u32) {
             "dsync",
             "restore {saved}",
             saved = in(reg) saved,
-            options(nomem, preserves_flags)
+            options(preserves_flags)
         );
     }
     #[cfg(target_arch = "rh850")]
