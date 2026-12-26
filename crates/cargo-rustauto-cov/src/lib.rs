@@ -183,6 +183,18 @@ pub fn usage_text() -> &'static str {
        -h, --help                     Print this help message"
 }
 
+fn parse_percentage(s: &str, label: &str) -> Result<f64, String> {
+    let v = s
+        .parse::<f64>()
+        .map_err(|e| format!("invalid {label} '{s}': {e}"))?;
+    if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+        return Err(format!(
+            "invalid {label} '{s}': must be a finite percentage in 0.0..=100.0"
+        ));
+    }
+    Ok(if v == 0.0 { 0.0 } else { v })
+}
+
 fn parse_u32_hex_or_dec(s: &str) -> Result<u32, String> {
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         u32::from_str_radix(hex, 16).map_err(|e| format!("invalid hex value '{s}': {e}"))
@@ -245,23 +257,15 @@ pub fn parse_args(raw_args: &[String]) -> Result<Option<CliConfig>, String> {
             "--out-dir" => cfg.out_dir = PathBuf::from(next_val(&mut i, flag)?),
             "--min-mcdc" => {
                 let v = next_val(&mut i, flag)?;
-                cfg.thresholds.min_mcdc = v
-                    .parse::<f64>()
-                    .map_err(|e| format!("invalid --min-mcdc '{v}': {e}"))?;
+                cfg.thresholds.min_mcdc = parse_percentage(&v, "--min-mcdc")?;
             }
             "--min-branch" => {
                 let v = next_val(&mut i, flag)?;
-                cfg.thresholds.min_branch = Some(
-                    v.parse::<f64>()
-                        .map_err(|e| format!("invalid --min-branch '{v}': {e}"))?,
-                );
+                cfg.thresholds.min_branch = Some(parse_percentage(&v, "--min-branch")?);
             }
             "--min-line" => {
                 let v = next_val(&mut i, flag)?;
-                cfg.thresholds.min_line = Some(
-                    v.parse::<f64>()
-                        .map_err(|e| format!("invalid --min-line '{v}': {e}"))?,
-                );
+                cfg.thresholds.min_line = Some(parse_percentage(&v, "--min-line")?);
             }
             "--json" => cfg.json_stdout = true,
             "--json-out" => cfg.json_out = Some(PathBuf::from(next_val(&mut i, flag)?)),
@@ -1029,9 +1033,8 @@ pub fn parse_llvm_cov_report(report: &str) -> Result<CoverageSummary, String> {
         }
         let mut pcts: Vec<f64> = Vec::new();
         for tok in line.split_whitespace() {
-            if let Some(num_s) = tok.strip_suffix('%')
-                && let Ok(v) = num_s.parse::<f64>()
-            {
+            if let Some(num_s) = tok.strip_suffix('%') {
+                let v = parse_percentage(num_s, "llvm-cov TOTAL percentage")?;
                 pcts.push(v);
             }
         }
@@ -1065,38 +1068,49 @@ pub struct ThresholdVerdict {
     pub failures: Vec<String>,
 }
 
+fn check_threshold(metric: &str, actual: Option<f64>, threshold: f64, failures: &mut Vec<String>) {
+    match actual {
+        Some(val) if !(val.is_finite() && threshold.is_finite() && val + 1e-9 >= threshold) => {
+            if !val.is_finite() || !threshold.is_finite() {
+                failures.push(format!(
+                    "{metric} coverage evaluation failed due to non-finite value (actual={val}, threshold={threshold})"
+                ));
+            } else {
+                failures.push(format!(
+                    "{metric} coverage {val:.2}% is below required threshold {threshold:.2}%"
+                ));
+            }
+        }
+        None if !threshold.is_finite() => {
+            failures.push(format!(
+                "{metric} coverage unavailable and threshold is non-finite ({threshold})"
+            ));
+        }
+        None => {
+            failures.push(format!(
+                "{metric} coverage unavailable (required >= {threshold:.2}%)"
+            ));
+        }
+        Some(_) => {}
+    }
+}
+
 pub fn evaluate_thresholds(
     summary: &CoverageSummary,
     thresholds: &ThresholdConfig,
 ) -> ThresholdVerdict {
     let mut failures = Vec::new();
-    if summary.mcdc_pct + 1e-9 < thresholds.min_mcdc {
-        failures.push(format!(
-            "MC/DC coverage {:.2}% is below required threshold {:.2}%",
-            summary.mcdc_pct, thresholds.min_mcdc
-        ));
-    }
+    check_threshold(
+        "MC/DC",
+        Some(summary.mcdc_pct),
+        thresholds.min_mcdc,
+        &mut failures,
+    );
     if let Some(min_br) = thresholds.min_branch {
-        match summary.branch_pct {
-            Some(br) if br + 1e-9 < min_br => failures.push(format!(
-                "Branch coverage {br:.2}% is below required threshold {min_br:.2}%"
-            )),
-            None => failures.push(format!(
-                "Branch coverage unavailable (required >= {min_br:.2}%)"
-            )),
-            _ => {}
-        }
+        check_threshold("Branch", summary.branch_pct, min_br, &mut failures);
     }
     if let Some(min_ln) = thresholds.min_line {
-        match summary.line_pct {
-            Some(ln) if ln + 1e-9 < min_ln => failures.push(format!(
-                "Line coverage {ln:.2}% is below required threshold {min_ln:.2}%"
-            )),
-            None => failures.push(format!(
-                "Line coverage unavailable (required >= {min_ln:.2}%)"
-            )),
-            _ => {}
-        }
+        check_threshold("Line", summary.line_pct, min_ln, &mut failures);
     }
     ThresholdVerdict {
         passed: failures.is_empty(),
@@ -1179,9 +1193,18 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+fn fmt_f64(x: f64) -> String {
+    if x.is_finite() {
+        let normalized = if x == 0.0 { 0.0 } else { x };
+        format!("{normalized:.2}")
+    } else {
+        "null".to_string()
+    }
+}
+
 fn fmt_opt_f64(v: Option<f64>) -> String {
     match v {
-        Some(x) => format!("{x:.2}"),
+        Some(x) => fmt_f64(x),
         None => "null".to_string(),
     }
 }
@@ -1202,7 +1225,7 @@ pub fn render_json_report(rep: &CoverageReport) -> String {
         .collect();
     let (mcdc_str, region_str, fn_str, line_str, branch_str) = match &rep.summary {
         Some(s) => (
-            format!("{:.2}", s.mcdc_pct),
+            fmt_f64(s.mcdc_pct),
             fmt_opt_f64(s.region_pct),
             fmt_opt_f64(s.function_pct),
             fmt_opt_f64(s.line_pct),
@@ -1237,7 +1260,7 @@ pub fn render_json_report(rep: &CoverageReport) -> String {
     \"mcdc_percent\": {}\n\
   }},\n\
   \"thresholds\": {{\n\
-    \"min_mcdc\": {:.2},\n\
+    \"min_mcdc\": {},\n\
     \"min_branch\": {},\n\
     \"min_line\": {}\n\
   }},\n\
@@ -1255,7 +1278,7 @@ pub fn render_json_report(rep: &CoverageReport) -> String {
         line_str,
         branch_str,
         mcdc_str,
-        rep.thresholds.min_mcdc,
+        fmt_f64(rep.thresholds.min_mcdc),
         fmt_opt_f64(rep.thresholds.min_branch),
         fmt_opt_f64(rep.thresholds.min_line),
         rep.verdict.passed,
@@ -1508,5 +1531,152 @@ rustflags = ["-C", "link-arg=-T../../bsp/rh850-u2x/memory.x"]
         );
         let rh = parse_target_rustflags_from_config(cfg_toml, "rh850-g4mh-unknown-none-eabi");
         assert_eq!(rh, vec!["-C", "link-arg=-T../../bsp/rh850-u2x/memory.x"]);
+    }
+
+    #[test]
+    fn parse_args_rejects_non_finite_and_out_of_range_thresholds() {
+        for flag in ["--min-mcdc", "--min-branch", "--min-line"] {
+            for bad in ["NaN", "inf", "-inf", "-1.0", "101.0"] {
+                let args = svec(&[flag, bad]);
+                assert!(
+                    parse_args(&args).is_err(),
+                    "expected {flag} {bad} to be rejected"
+                );
+            }
+        }
+
+        // Valid boundary values including -0.0 (normalized to 0.0) and 100.0.
+        let args = svec(&[
+            "--min-mcdc",
+            "100.0",
+            "--min-branch",
+            "-0.0",
+            "--min-line",
+            "0.0",
+        ]);
+        let cfg = parse_args(&args).unwrap().unwrap();
+        assert_eq!(cfg.thresholds.min_mcdc, 100.0);
+        assert_eq!(cfg.thresholds.min_branch, Some(0.0));
+        assert!(!cfg.thresholds.min_branch.unwrap().is_sign_negative());
+        assert_eq!(cfg.thresholds.min_line, Some(0.0));
+    }
+
+    #[test]
+    fn parse_llvm_cov_report_rejects_non_finite_and_out_of_range_percentages() {
+        for bad in ["NaN%", "inf%", "-inf%", "-1.00%", "101.00%"] {
+            let report =
+                format!("TOTAL 7 0 100.00% 1 0 100.00% 7 0 100.00% 6 0 100.00% 3 0 {bad}\n");
+            assert!(
+                parse_llvm_cov_report(&report).is_err(),
+                "expected TOTAL row with {bad} to be rejected"
+            );
+        }
+
+        let neg_zero = "TOTAL 7 0 100.00% 1 0 100.00% 7 0 100.00% 6 0 100.00% 3 0 -0.00%\n";
+        let sum = parse_llvm_cov_report(neg_zero).unwrap();
+        assert_eq!(sum.mcdc_pct, 0.0);
+        assert!(!sum.mcdc_pct.is_sign_negative());
+    }
+
+    #[test]
+    fn evaluate_thresholds_fails_closed_on_non_finite_values() {
+        let non_finite = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+
+        // Non-finite measured values against valid thresholds must fail closed.
+        let strict_thresholds = ThresholdConfig {
+            min_mcdc: 100.0,
+            min_branch: Some(100.0),
+            min_line: Some(100.0),
+        };
+        for bad in non_finite {
+            let sum = CoverageSummary {
+                region_pct: Some(100.0),
+                function_pct: Some(100.0),
+                line_pct: Some(bad),
+                branch_pct: Some(bad),
+                mcdc_pct: bad,
+            };
+            let verdict = evaluate_thresholds(&sum, &strict_thresholds);
+            assert!(
+                !verdict.passed,
+                "expected non-finite measured value {bad} to fail"
+            );
+            assert_eq!(verdict.failures.len(), 3);
+        }
+
+        // Non-finite configured thresholds against 0% or 100% measurements must fail closed.
+        let zero_summary = CoverageSummary {
+            region_pct: Some(0.0),
+            function_pct: Some(0.0),
+            line_pct: Some(0.0),
+            branch_pct: Some(0.0),
+            mcdc_pct: 0.0,
+        };
+        for bad in non_finite {
+            let thresholds = ThresholdConfig {
+                min_mcdc: bad,
+                min_branch: Some(bad),
+                min_line: Some(bad),
+            };
+            let verdict = evaluate_thresholds(&zero_summary, &thresholds);
+            assert!(
+                !verdict.passed,
+                "expected non-finite threshold {bad} to fail"
+            );
+            assert_eq!(verdict.failures.len(), 3);
+        }
+
+        // Preserve 1e-9 tolerance for floating-point rounding near 100.0.
+        let near_100 = CoverageSummary {
+            region_pct: Some(100.0),
+            function_pct: Some(100.0),
+            line_pct: Some(99.9999999995),
+            branch_pct: Some(99.9999999995),
+            mcdc_pct: 99.9999999995,
+        };
+        let verdict = evaluate_thresholds(&near_100, &strict_thresholds);
+        assert!(verdict.passed);
+        assert!(verdict.failures.is_empty());
+    }
+
+    #[test]
+    fn render_json_report_handles_non_finite_as_null_and_normalizes_neg_zero() {
+        let rep = CoverageReport {
+            target: DEFAULT_TARGET.to_string(),
+            runner: RunnerKind::Qemu,
+            elf: PathBuf::from("app.elf"),
+            profraw: None,
+            profdata: None,
+            summary: Some(CoverageSummary {
+                region_pct: Some(f64::NAN),
+                function_pct: Some(f64::INFINITY),
+                line_pct: Some(f64::NEG_INFINITY),
+                branch_pct: Some(-0.0),
+                mcdc_pct: f64::NAN,
+            }),
+            thresholds: ThresholdConfig {
+                min_mcdc: f64::NAN,
+                min_branch: Some(f64::INFINITY),
+                min_line: Some(-0.0),
+            },
+            verdict: ThresholdVerdict {
+                passed: false,
+                failures: vec!["non-finite".to_string()],
+            },
+            raw_report: None,
+        };
+        let json = render_json_report(&rep);
+        assert!(!json.contains("NaN"));
+        assert!(!json.contains("inf"));
+        assert!(!json.contains("-0.00"));
+        assert!(json.contains("\"region_percent\": null"));
+        assert!(json.contains("\"function_percent\": null"));
+        assert!(json.contains("\"line_percent\": null"));
+        assert!(json.contains("\"branch_percent\": 0.00"));
+        assert!(json.contains("\"mcdc_percent\": null"));
+        assert!(json.contains("\"min_mcdc\": null"));
+        assert!(json.contains("\"min_branch\": null"));
+        assert!(json.contains("\"min_line\": 0.00"));
+        assert!(json.contains("\"passed\": false"));
     }
 }
