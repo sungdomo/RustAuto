@@ -109,9 +109,10 @@ test-c-runtime-host: ## Build and run host C runtime overflow tests
 	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_alloc_overflow_test.c build/c-runtime-host/stdlib.o -o build/c-runtime-host/stdlib_alloc_overflow_test
 	build/c-runtime-host/stdlib_alloc_overflow_test
 
-test: test-c-runtime-host ## Run host C runtime, Cargo workspace, and flash-ELF tests
+test: test-c-runtime-host ## Run host C runtime, Cargo workspace, flash-ELF, and startup parity tests
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) test --workspace
 	python3 scripts/verify-tricore-flash-elf.py --self-test
+	python3 scripts/test-startup-parity.py --static-only
 
 qemu-smoke: ## Run rustauto-qemu-runner smoke tests
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) test -p rustauto-qemu-runner -- --nocapture

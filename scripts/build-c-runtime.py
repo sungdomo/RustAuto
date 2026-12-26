@@ -20,6 +20,7 @@ LLVM_AR = os.path.join(LLVM_BIN, "llvm-ar")
 
 BUILTINS_DIR = os.path.join(ROOT, "upstream", "llvm-project", "compiler-rt", "lib", "builtins")
 RUNTIME_DIR = os.path.join(ROOT, "runtime", "c")
+BSP_COMMON_DIR = os.path.join(ROOT, "bsp", "common")
 OUT_ROOT = os.path.join(ROOT, "build", "c-runtime")
 CLANG_RT_ROOT = os.path.join(ROOT, "build", "llvm-rustc", "lib", "clang", "22", "lib")
 RUNTIMES_ROOT = os.path.join(ROOT, "build", "llvm-rustc", "lib", "clang-runtimes")
@@ -331,6 +332,7 @@ def prepare_variant(
 
     script_mt = dep_mtimes["script"]
     mc_base_mt = max(script_mt, dep_mtimes["llvm_mc"])
+    crt0_base_mt = max(mc_base_mt, dep_mtimes["bsp_common"])
     clang_c_base_mt = max(script_mt, dep_mtimes["clang"], dep_mtimes["c_headers"], dep_mtimes["src_headers"])
     clang_rt_base_mt = max(script_mt, dep_mtimes["clang"], dep_mtimes["c_headers"], dep_mtimes["builtin_headers"])
     clangxx_base_mt = max(script_mt, dep_mtimes["clangxx"], dep_mtimes["all_headers"], dep_mtimes["src_headers"])
@@ -341,9 +343,19 @@ def prepare_variant(
     unwind_asm_obj = os.path.join(obj_cxx, "unwind_asm.o")
     compile_jobs = [
         (
-            [LLVM_MC, f"-triple={triple}", f"-mcpu={cpu}", "-filetype=obj", cfg["crt0"]],
+            [
+                LLVM_MC,
+                f"-triple={triple}",
+                f"-mcpu={cpu}",
+                "-I",
+                ROOT,
+                "-I",
+                BSP_COMMON_DIR,
+                "-filetype=obj",
+                cfg["crt0"],
+            ],
             crt0_obj,
-            max(mc_base_mt, mtime_ns(cfg["crt0"])),
+            max(crt0_base_mt, mtime_ns(cfg["crt0"])),
         ),
         (
             [LLVM_MC, f"-triple={triple}", f"-mcpu={cpu}", "-filetype=obj", cfg["setjmp"]],
@@ -532,6 +544,7 @@ def main() -> None:
         "clangxx": mtime_ns(CLANGXX),
         "llvm_mc": mtime_ns(LLVM_MC),
         "llvm_ar": mtime_ns(LLVM_AR),
+        "bsp_common": max_tree_mtime_ns(BSP_COMMON_DIR),
         "c_headers": max_tree_mtime_ns(include_dir, exclude_subdir="c++"),
         "all_headers": max_tree_mtime_ns(include_dir),
         "src_headers": max_tree_mtime_ns(os.path.join(RUNTIME_DIR, "src"), suffix=".h"),

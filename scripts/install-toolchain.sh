@@ -439,7 +439,7 @@ install_from_source_tree() {
     esac
 
     mkdir -p "${dst_dir}/self-contained"
-    "${LLVM_MC}" -triple="${mc_triple}" -mcpu="${mc_cpu}" -filetype=obj "${start_src}" -o "${dst_dir}/start.o"
+    "${LLVM_MC}" -triple="${mc_triple}" -mcpu="${mc_cpu}" -I "${ROOT_DIR}" -I "${ROOT_DIR}/bsp/common" -filetype=obj "${start_src}" -o "${dst_dir}/start.o"
     cp -f "${dst_dir}/start.o" "${dst_dir}/self-contained/start.o"
     cp -f "${ld_src}" "${dst_dir}/default.ld"
     cp -f "${ld_src}" "${dst_dir}/self-contained/default.ld"

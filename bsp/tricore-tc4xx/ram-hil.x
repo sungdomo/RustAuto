@@ -10,9 +10,9 @@ MEMORY
 
 ENTRY(_start)
 
-__CSA_SIZE   = 8K;  /* Must be a multiple of 64 bytes */
-__HEAP_SIZE  = 4K;
-__STACK_SIZE = 4K;
+PROVIDE(__CSA_SIZE   = 8K);  /* Must be a multiple of 64 bytes */
+PROVIDE(__HEAP_SIZE  = 4K);
+PROVIDE(__STACK_SIZE = 4K);
 
 SECTIONS
 {
@@ -73,6 +73,25 @@ SECTIONS
     PROVIDE_HIDDEN(__eh_frame_end = .);
   } > PSPR0
 
+  .pspr_code : ALIGN(4)
+  {
+    __PSPR_BEGIN = .;
+    *(.pspr .pspr.*)
+    . = ALIGN(4);
+    __PSPR_END = .;
+  } > PSPR0
+
+  /* Linker-generated RAM-only startup clear table (leaves .mailbox untouched) */
+  .clear_sec : ALIGN(4)
+  {
+    __clear_table = .;
+    LONG(0 + ADDR(.bss));   LONG(SIZEOF(.bss));
+    LONG(0 + ADDR(.sbss));  LONG(SIZEOF(.sbss));
+    LONG(0 + ADDR(.sbss3)); LONG(SIZEOF(.sbss3));
+    LONG(0 + ADDR(.sbss4)); LONG(SIZEOF(.sbss4));
+    LONG(-1); LONG(-1);
+  } > PSPR0
+
   .mailbox (NOLOAD) : ALIGN(64)
   {
     __MAILBOX_BEGIN = .;
@@ -85,6 +104,7 @@ SECTIONS
     __SDATA_BEGIN = .;
     _SMALL_DATA_ = .;
     *(.sdata .sdata.*)
+    . = ALIGN(4);
     __SDATA_END = .;
   } > DSPR0
 
@@ -92,29 +112,42 @@ SECTIONS
   {
     __SBSS_BEGIN = .;
     *(.sbss .sbss.*)
+    . = ALIGN(4);
     __SBSS_END = .;
   } > DSPR0
 
   .sdata3 : ALIGN(4)
   {
+    __SDATA3_BEGIN = .;
     _SMALL_DATA3_ = .;
     *(.sdata3 .sdata3.* .a8data .a8data.*)
+    . = ALIGN(4);
+    __SDATA3_END = .;
   } > DSPR0
 
   .sbss3 (NOLOAD) : ALIGN(4)
   {
+    __SBSS3_BEGIN = .;
     *(.sbss3 .sbss3.*)
+    . = ALIGN(4);
+    __SBSS3_END = .;
   } > DSPR0
 
   .sdata4 : ALIGN(4)
   {
+    __SDATA4_BEGIN = .;
     _SMALL_DATA4_ = .;
     *(.sdata4 .sdata4.* .a9data .a9data.*)
+    . = ALIGN(4);
+    __SDATA4_END = .;
   } > DSPR0
 
   .sbss4 (NOLOAD) : ALIGN(4)
   {
+    __SBSS4_BEGIN = .;
     *(.sbss4 .sbss4.*)
+    . = ALIGN(4);
+    __SBSS4_END = .;
   } > DSPR0
 
   .heap (NOLOAD) : ALIGN(8)
@@ -157,6 +190,7 @@ SECTIONS
   {
     __DATA_BEGIN = .;
     *(.data .data.*)
+    . = ALIGN(4);
     __DATA_END = .;
   } > DSPR0
 
@@ -165,6 +199,7 @@ SECTIONS
     __BSS_BEGIN = .;
     *(.bss .bss.*)
     *(COMMON)
+    . = ALIGN(4);
     __BSS_END = .;
   } > DSPR0
   __ALL_BSS_BEGIN = __SBSS_BEGIN;

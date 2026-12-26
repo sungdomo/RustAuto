@@ -8,6 +8,7 @@
 !runtime/**/*.s
 !tests/**/*.s
 *.inc
+!bsp/**/*.inc
 .DS_Store
 tests/lit/**/Output/
 tests/lit/.lit_test_times.txt

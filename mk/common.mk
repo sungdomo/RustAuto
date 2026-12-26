@@ -57,7 +57,8 @@ PROFILER_BUILTINS_SRCS := $(shell find crates/rustauto-profiler-builtins/src -ty
 ATOMIC64_SRCS := $(shell find crates/rustauto-atomic64/src -type f 2>/dev/null)
 RH850_HAL_SRCS := $(shell find crates/rustauto-rh850/src -type f 2>/dev/null)
 TRICORE_HAL_SRCS := $(shell find crates/rustauto-tricore/src -type f 2>/dev/null)
-C_RUNTIME_SRCS := $(shell find runtime/c -type f 2>/dev/null)
+BSP_COMMON_SRCS := $(shell find bsp/common -type f 2>/dev/null)
+C_RUNTIME_SRCS := $(shell find runtime/c -type f 2>/dev/null) $(BSP_COMMON_SRCS)
 COMPILER_RT_SRCS := $(if $(wildcard upstream/llvm-project/compiler-rt/lib/builtins),$(shell find upstream/llvm-project/compiler-rt/lib/builtins -maxdepth 1 -type f 2>/dev/null))
 C_RUNTIME_TOOLS := build/llvm-rustc/bin/clang build/llvm-rustc/bin/clang++ build/llvm-rustc/bin/llvm-mc build/llvm-rustc/bin/llvm-ar
 
@@ -122,26 +123,26 @@ $(STAGE1_RUST_LLD): $(LLD)
 	cp -f $< $@
 
 # Shared BSP startup objects (built once on demand).
-build/bsp/tricore_start_qemu.o: bsp/tricore-tc3xx/start_qemu.s
+build/bsp/tricore_start_qemu.o: bsp/tricore-tc3xx/start_qemu.s bsp/common/tricore_startup.inc
 	@mkdir -p $(@D)
-	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj $< -o $@
+	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -I . -I bsp/common -filetype=obj $< -o $@
 
-build/bsp/tricore_tc3xx_start.o: bsp/tricore-tc3xx/start.s
+build/bsp/tricore_tc3xx_start.o: bsp/tricore-tc3xx/start.s bsp/common/tricore_startup.inc
 	@mkdir -p $(@D)
-	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj $< -o $@
+	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -I . -I bsp/common -filetype=obj $< -o $@
 
-build/bsp/tricore_tc4xx_start.o: bsp/tricore-tc4xx/start.s
+build/bsp/tricore_tc4xx_start.o: bsp/tricore-tc4xx/start.s bsp/common/tricore_startup.inc
 	@mkdir -p $(@D)
-	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc4dx -filetype=obj $< -o $@
+	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc4dx -I . -I bsp/common -filetype=obj $< -o $@
 
-build/bsp/tricore_tc4xx_start_ram.o: bsp/tricore-tc4xx/start_ram.s
+build/bsp/tricore_tc4xx_start_ram.o: bsp/tricore-tc4xx/start_ram.s bsp/common/tricore_startup.inc
 	@mkdir -p $(@D)
-	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc4dx -filetype=obj $< -o $@
+	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc4dx -I . -I bsp/common -filetype=obj $< -o $@
 
-build/bsp/rh850_start.o: bsp/rh850-u2x/start.s
+build/bsp/rh850_start.o: bsp/rh850-u2x/start.s bsp/common/rh850_vectors.inc
 	@mkdir -p $(@D)
-	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj $< -o $@
+	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -I . -I bsp/common -filetype=obj $< -o $@
 
-build/bsp/rh850_start_ram.o: bsp/rh850-u2x/start_ram.s
+build/bsp/rh850_start_ram.o: bsp/rh850-u2x/start_ram.s bsp/common/rh850_vectors.inc
 	@mkdir -p $(@D)
-	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj $< -o $@
+	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -I . -I bsp/common -filetype=obj $< -o $@

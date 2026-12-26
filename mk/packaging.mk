@@ -112,7 +112,7 @@ test-stack-analyzer: install-toolchain ## Verify static stack-usage & call-graph
 	@mkdir -p build/stack-analyzer
 	$(TOOLCHAIN_BIN)/clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -g -ffreestanding -fno-builtin -fstack-size-section -c tests/stack-analyzer/stack_test.c -o build/stack-analyzer/tc_stack.o
 	$(TOOLCHAIN_BIN)/clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -g -ffreestanding -fno-builtin -c tests/stack-analyzer/no_stack_size.c -o build/stack-analyzer/tc_nosize.o
-	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -filetype=obj bsp/tricore-tc4xx/start_ram.s -o build/stack-analyzer/tc_start.o
+	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc49x -I . -I bsp/common -filetype=obj bsp/tricore-tc4xx/start_ram.s -o build/stack-analyzer/tc_start.o
 	$(LLD) -flavor gnu -T bsp/tricore-tc4xx/ram-hil.x build/stack-analyzer/tc_start.o build/stack-analyzer/tc_stack.o build/stack-analyzer/tc_nosize.o -o build/stack-analyzer/tc_stack.elf
 	target/release/rustauto-stack-analyzer build/stack-analyzer/tc_stack.elf --config tests/stack-analyzer/config_tc.json --json --dot build/stack-analyzer/tc_stack.dot > build/stack-analyzer/tc_report.json
 	python3 -c 'import json; d=json.load(open("build/stack-analyzer/tc_report.json")); assert d["functions"]["disasm_leaf"]["stack_size_source"]=="disasm" and d["functions"]["disasm_leaf"]["frame_bytes"]>0 and len(d["isr_preemption_levels"])==2 and d["system_worst_stack_bytes"]>d["entries"][0]["worst_stack_bytes"] and d["system_worst_csa_frames"]>d["entries"][0]["worst_csa_frames"]; print("TC report OK:", d["system_worst_stack_bytes"], "B,", d["system_worst_csa_frames"], "CSA")'
@@ -120,7 +120,7 @@ test-stack-analyzer: install-toolchain ## Verify static stack-usage & call-graph
 	@! target/release/rustauto-stack-analyzer build/stack-analyzer/tc_stack.elf --entry rust_main --isr isr_low:2 --isr isr_fast:8 --strict >/dev/null 2>&1
 	$(TOOLCHAIN_BIN)/clang --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -O2 -g -ffreestanding -fno-builtin -fstack-size-section -c tests/stack-analyzer/stack_test.c -o build/stack-analyzer/rh_stack.o
 	$(TOOLCHAIN_BIN)/clang --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -O2 -g -ffreestanding -fno-builtin -c tests/stack-analyzer/no_stack_size.c -o build/stack-analyzer/rh_nosize.o
-	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj bsp/rh850-u2x/start.s -o build/stack-analyzer/rh_start.o
+	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -I . -I bsp/common -filetype=obj bsp/rh850-u2x/start.s -o build/stack-analyzer/rh_start.o
 	$(LLD) -flavor gnu -T runtime/c/ld/rh850_default.ld build/stack-analyzer/rh_start.o build/stack-analyzer/rh_stack.o build/stack-analyzer/rh_nosize.o -o build/stack-analyzer/rh_stack.elf
 	target/release/rustauto-stack-analyzer build/stack-analyzer/rh_stack.elf --config tests/stack-analyzer/config_rh.json --json --dot build/stack-analyzer/rh_stack.dot > build/stack-analyzer/rh_report.json
 	python3 -c 'import json; d=json.load(open("build/stack-analyzer/rh_report.json")); assert d["functions"]["disasm_leaf"]["stack_size_source"]=="disasm" and d["functions"]["disasm_leaf"]["frame_bytes"]>0 and len(d["isr_preemption_levels"])==2 and d["system_worst_stack_bytes"]>d["entries"][0]["worst_stack_bytes"]; print("RH report OK:", d["system_worst_stack_bytes"], "B")'

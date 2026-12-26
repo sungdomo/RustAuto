@@ -192,7 +192,7 @@ def main() -> int:
     # ------------------------------------------------------------------
     tc_start_o = BUILD_DIR / "tc_start_ram.o"
     tc_harness_o = BUILD_DIR / "tc_harness.o"
-    run([llvm_mc, "-triple=tricore-unknown-none-eabi", "-mcpu=tc4dx", "-filetype=obj", tc_start_s, "-o", str(tc_start_o)])
+    run([llvm_mc, "-triple=tricore-unknown-none-eabi", "-mcpu=tc4dx", "-I", str(ROOT), "-I", str(ROOT / "bsp" / "common"), "-filetype=obj", tc_start_s, "-o", str(tc_start_o)])
     run([clang, "--target=tricore-unknown-none-eabi", "-mcpu=tc49x", "-std=c11", "-O2", "-ffreestanding", "-I", bench_h_dir, "-c", tc_harness_c, "-o", str(tc_harness_o)])
 
     tricore_ld = find_tool(

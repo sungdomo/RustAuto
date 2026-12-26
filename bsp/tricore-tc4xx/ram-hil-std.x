@@ -12,9 +12,9 @@ MEMORY
 
 ENTRY(_start)
 
-__CSA_SIZE   = 8K;  /* Must be a multiple of 64 bytes */
-__HEAP_SIZE  = 16K;
-__STACK_SIZE = 16K;
+PROVIDE(__CSA_SIZE   = 8K);  /* Must be a multiple of 64 bytes */
+PROVIDE(__HEAP_SIZE  = 16K);
+PROVIDE(__STACK_SIZE = 16K);
 
 SECTIONS
 {
@@ -26,6 +26,15 @@ SECTIONS
     . = ALIGN(256);
     KEEP(*(.text.hv_trap_table))
     *(.text .text.*)
+    . = ALIGN(4);
+  } > PSPR0
+
+  .pspr_code : ALIGN(4)
+  {
+    __PSPR_BEGIN = .;
+    *(.pspr .pspr.*)
+    . = ALIGN(4);
+    __PSPR_END = .;
   } > PSPR0
 
   .rodata : ALIGN(4)
@@ -75,11 +84,23 @@ SECTIONS
     PROVIDE_HIDDEN(__eh_frame_end = .);
   } > DSPR0_DATA
 
+  /* Linker-generated RAM-only startup clear table (leaves .mailbox untouched) */
+  .clear_sec : ALIGN(4)
+  {
+    __clear_table = .;
+    LONG(0 + ADDR(.bss));   LONG(SIZEOF(.bss));
+    LONG(0 + ADDR(.sbss));  LONG(SIZEOF(.sbss));
+    LONG(0 + ADDR(.sbss3)); LONG(SIZEOF(.sbss3));
+    LONG(0 + ADDR(.sbss4)); LONG(SIZEOF(.sbss4));
+    LONG(-1); LONG(-1);
+  } > DSPR0_DATA
+
   .sdata : ALIGN(4)
   {
     __SDATA_BEGIN = .;
     _SMALL_DATA_ = .;
     *(.sdata .sdata.*)
+    . = ALIGN(4);
     __SDATA_END = .;
   } > DSPR0_DATA
 
@@ -87,29 +108,42 @@ SECTIONS
   {
     __SBSS_BEGIN = .;
     *(.sbss .sbss.*)
+    . = ALIGN(4);
     __SBSS_END = .;
   } > DSPR0_DATA
 
   .sdata3 : ALIGN(4)
   {
+    __SDATA3_BEGIN = .;
     _SMALL_DATA3_ = .;
     *(.sdata3 .sdata3.* .a8data .a8data.*)
+    . = ALIGN(4);
+    __SDATA3_END = .;
   } > DSPR0_DATA
 
   .sbss3 (NOLOAD) : ALIGN(4)
   {
+    __SBSS3_BEGIN = .;
     *(.sbss3 .sbss3.*)
+    . = ALIGN(4);
+    __SBSS3_END = .;
   } > DSPR0_DATA
 
   .sdata4 : ALIGN(4)
   {
+    __SDATA4_BEGIN = .;
     _SMALL_DATA4_ = .;
     *(.sdata4 .sdata4.* .a9data .a9data.*)
+    . = ALIGN(4);
+    __SDATA4_END = .;
   } > DSPR0_DATA
 
   .sbss4 (NOLOAD) : ALIGN(4)
   {
+    __SBSS4_BEGIN = .;
     *(.sbss4 .sbss4.*)
+    . = ALIGN(4);
+    __SBSS4_END = .;
   } > DSPR0_DATA
 
   __llvm_prf_names : ALIGN(8)
@@ -144,6 +178,7 @@ SECTIONS
   {
     __DATA_BEGIN = .;
     *(.data .data.*)
+    . = ALIGN(4);
     __DATA_END = .;
   } > DSPR0_DATA
 
@@ -152,6 +187,7 @@ SECTIONS
     __BSS_BEGIN = .;
     *(.bss .bss.*)
     *(COMMON)
+    . = ALIGN(4);
     __BSS_END = .;
   } > DSPR0_DATA
   __ALL_BSS_BEGIN = __SBSS_BEGIN;
