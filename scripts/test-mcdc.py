@@ -50,8 +50,12 @@ LLVM_COV = ROOT / "build" / "toolchain" / "bin" / "llvm-cov"
 QEMU_TRICORE = "qemu-system-tricore"
 
 
-def run(cmd: list[str], cwd: Path = ROOT) -> subprocess.CompletedProcess:
-    proc = subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
+def run(
+    cmd: list[str],
+    cwd: Path = ROOT,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
+    proc = subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True)
     if proc.returncode != 0:
         raise RuntimeError(
             f"Command failed ({proc.returncode}): {' '.join(cmd)}\n"
@@ -416,20 +420,25 @@ def main(argv: list[str] | None = None) -> int:
 
     mcdc_manifest = TEST_DIR / "Cargo.toml"
     tc_dir = ROOT / "build" / "toolchain"
+    cargo_env = os.environ.copy()
+    cargo_env["CARGO_TARGET_DIR"] = str(BUILD_DIR / "cargo_target")
 
     # 2a. Positive 4-vector Cargo MC/DC check on QEMU tc37x -> 100.00% PASS
     rs_full_json = BUILD_DIR / "rs_full_report.json"
-    run([
-        str(cov_bin),
-        "--manifest-path", str(mcdc_manifest),
-        "--target", "tricore-tc162-unknown-none-eabi",
-        "--toolchain-dir", str(tc_dir),
-        "--out-dir", str(BUILD_DIR / "cargo_rs_full"),
-        "--runner", "qemu",
-        "--ignore-filename-regex", r"(rustauto-profile|tests/mcdc/src/main\.rs)",
-        "--min-mcdc", "100.0",
-        "--json-out", str(rs_full_json),
-    ])
+    run(
+        [
+            str(cov_bin),
+            "--manifest-path", str(mcdc_manifest),
+            "--target", "tricore-tc162-unknown-none-eabi",
+            "--toolchain-dir", str(tc_dir),
+            "--out-dir", str(BUILD_DIR / "cargo_rs_full"),
+            "--runner", "qemu",
+            "--ignore-filename-regex", r"(rustauto-profile|tests/mcdc/src/main\.rs)",
+            "--min-mcdc", "100.0",
+            "--json-out", str(rs_full_json),
+        ],
+        env=cargo_env,
+    )
     print("[mcdc] Rust tc37x Cargo MC/DC full vectors (QEMU, -C instrument-coverage=mcdc) PASS (100.00%)")
 
     # 2b. Negative missing-vector Cargo MC/DC check (3 vectors) -> must fail cleanly (<100%)
@@ -447,7 +456,7 @@ def main(argv: list[str] | None = None) -> int:
             "--min-mcdc", "100.0",
             "--json-out", str(rs_part_json),
         ],
-        cwd=ROOT, text=True, capture_output=True,
+        cwd=ROOT, env=cargo_env, text=True, capture_output=True,
     )
     assert neg_proc.returncode == 1, (
         f"Rust negative MC/DC check should fail with exit 1, got {neg_proc.returncode}\n"
@@ -457,14 +466,17 @@ def main(argv: list[str] | None = None) -> int:
 
     # 2c. Multi-target Cargo MC/DC instrumented ELF builds (TC1.8 & RH850 G4MH, zero -Z flags)
     for tgt in ("tricore-tc18-unknown-none-eabi", "rh850-g4mh-unknown-none-eabi"):
-        run([
-            str(cov_bin),
-            "--manifest-path", str(mcdc_manifest),
-            "--target", tgt,
-            "--toolchain-dir", str(tc_dir),
-            "--out-dir", str(BUILD_DIR / f"cargo_rs_{tgt}"),
-            "--runner", "none",
-        ])
+        run(
+            [
+                str(cov_bin),
+                "--manifest-path", str(mcdc_manifest),
+                "--target", tgt,
+                "--toolchain-dir", str(tc_dir),
+                "--out-dir", str(BUILD_DIR / f"cargo_rs_{tgt}"),
+                "--runner", "none",
+            ],
+            env=cargo_env,
+        )
         print(f"[mcdc] Rust {tgt} Cargo MC/DC instrumented ELF build PASS")
 
     # 2d. Multi-profile merging (repeated --profraw) + ISO 26262-6 --audit-bundle verification
