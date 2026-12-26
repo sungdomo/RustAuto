@@ -331,9 +331,10 @@ jobs:
 
   release:
     name: Attest & Publish GitHub Release
-    needs: qualification-suite
+    needs: [lint, qualification-suite]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
       id-token: write
