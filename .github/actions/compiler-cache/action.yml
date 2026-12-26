@@ -1,0 +1,66 @@
+name: Compiler Cache
+description: Cache or restore the prebuilt LLVM 22 and stage-1 rustc artifacts.
+
+inputs:
+  mode:
+    description: Cache operation mode ('cache' for build-compiler, 'restore' for downstream jobs).
+    required: true
+
+outputs:
+  cache-hit:
+    description: Whether an exact compiler cache hit occurred.
+    value: ${{ steps.cache.outputs.cache-hit || steps.restore.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve Compiler Cache Configuration
+      id: config
+      shell: bash
+      env:
+        CACHE_MODE: ${{ inputs.mode }}
+        CACHE_KEY: rustauto-compiler-v5-llvm22.1.8-rust1.100.1-${{ hashFiles('patches/*.patch', 'llvm-targets/**') }}
+      run: |
+        case "${CACHE_MODE}" in
+          cache|restore) ;;
+          *)
+            echo "ERROR: unsupported compiler-cache mode '${CACHE_MODE}' (expected 'cache' or 'restore')" >&2
+            exit 1
+            ;;
+        esac
+        {
+          echo "key=${CACHE_KEY}"
+          echo "path<<EOF"
+          printf '%s\n' \
+            'build/llvm-rustc/bin/llc' \
+            'build/llvm-rustc/bin/lld' \
+            'build/llvm-rustc/bin/clang*' \
+            'build/llvm-rustc/bin/llvm-mc' \
+            'build/llvm-rustc/bin/llvm-objdump' \
+            'build/llvm-rustc/bin/llvm-ar' \
+            'build/llvm-rustc/bin/llvm-nm' \
+            'build/llvm-rustc/bin/llvm-objcopy' \
+            'build/llvm-rustc/bin/llvm-size' \
+            'build/llvm-rustc/bin/llvm-profdata' \
+            'build/llvm-rustc/bin/llvm-cov' \
+            'build/llvm-rustc/lib/clang' \
+            'upstream/rust/build/x86_64-unknown-linux-gnu/stage1'
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Cache Prebuilt LLVM 22 & Stage-1 Rustc
+      id: cache
+      if: inputs.mode == 'cache'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.config.outputs.path }}
+        key: ${{ steps.config.outputs.key }}
+
+    - name: Restore Prebuilt LLVM 22 & Stage-1 Rustc
+      id: restore
+      if: inputs.mode == 'restore'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.config.outputs.path }}
+        key: ${{ steps.config.outputs.key }}
+        fail-on-cache-miss: true
