@@ -183,8 +183,10 @@ fn rh850_hal_side_effecting_asm_omits_nomem_and_restore_has_release_fence() {
         "fetrap",
         "syscall",
         "hvtrap",
+        "trap0",
+        "rie",
     ];
-    assert_eq!(side_effecting_fns.len(), 17);
+    assert_eq!(side_effecting_fns.len(), 19);
 
     for name in side_effecting_fns {
         let body = extract_fn_source(&src, name);
@@ -198,10 +200,16 @@ fn rh850_hal_side_effecting_asm_omits_nomem_and_restore_has_release_fence() {
         );
     }
 
-    assert!(
-        !src.contains("nomem"),
-        "rustauto-rh850/src/lib.rs should not pass `nomem` to any asm! block"
-    );
+    let pure_alu_fns = [
+        "bsw", "bsh", "hsw", "hsh", "sch0r", "sch1r", "sch0l", "sch1l", "satadd", "satsub",
+    ];
+    for name in pure_alu_fns {
+        let body = extract_fn_source(&src, name);
+        assert!(
+            body.contains("pure") && body.contains("nomem"),
+            "RH850 pure ALU `{name}` must retain `pure` and `nomem`:\n{body}"
+        );
+    }
 
     let restore_body = extract_fn_source(&src, "restore");
     assert!(
