@@ -13,6 +13,12 @@ pub const DEFAULT_HALT_SYMBOL: &str = "_halt";
 pub const DEFAULT_BUF_SYMBOL: &str = "g_prof_buf";
 pub const DEFAULT_HIL_MAILBOX_ADDR: u32 = 0x7003_0000;
 
+/// Canonical TC4D9XP RAM windows `[lo, hi)` matching `scripts/elf32_util.py`.
+pub const TC4D9_PSPR0_RANGE: (u32, u32) = (0x7010_0000, 0x7011_0000);
+pub const TC4D9_DSPR0_RANGE: (u32, u32) = (0x7001_0000, 0x7003_8000);
+const TC4D9_RAM_WINDOWS: [(u32, u32); 2] = [TC4D9_PSPR0_RANGE, TC4D9_DSPR0_RANGE];
+const WINIDEA_MAILBOX_SIZE: u32 = 16;
+
 /// LLVM Raw Profile v10 32-bit magic (`0xff 'l' 'p' 'r' 'o' 'f' 'R' 0x81`).
 pub const PROF_RAW_MAGIC_32: u64 = ((255u64) << 56)
     | ((b'l' as u64) << 48)
@@ -798,6 +804,92 @@ pub fn extract_profile_qemu(
     result
 }
 
+fn in_tc4d9_ram(addr: u32, size: u32) -> bool {
+    let Some(end) = addr.checked_add(size) else {
+        return false;
+    };
+    TC4D9_RAM_WINDOWS
+        .iter()
+        .any(|&(lo, hi)| addr >= lo && end <= hi && (size > 0 || addr < hi))
+}
+
+fn format_tc4d9_ram_windows() -> String {
+    TC4D9_RAM_WINDOWS
+        .iter()
+        .map(|&(lo, hi)| format!("0x{lo:08x}..0x{hi:08x}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn check_tc4d9_ram_range(addr: u32, size: u32, label: &str) -> Result<(), String> {
+    if !in_tc4d9_ram(addr, size) {
+        return Err(format!(
+            "refusing non-RAM {label}: addr=0x{addr:08x} size=0x{size:x} (allowed TC4D9XP RAM windows: {})",
+            format_tc4d9_ram_windows()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_winidea_elf32_image(bytes: &[u8]) -> Result<(), String> {
+    let (hdr, phdrs) = rustauto_elf::parse_elf32(bytes)?;
+    check_tc4d9_ram_range(hdr.e_entry, 1, "ELF entry address")?;
+
+    for (idx, ph) in phdrs.iter().enumerate() {
+        if ph.p_type != rustauto_elf::PT_LOAD {
+            continue;
+        }
+        if ph.p_filesz > ph.p_memsz {
+            return Err(format!(
+                "invalid PT_LOAD segment {idx}: p_filesz (0x{:x}) > p_memsz (0x{:x})",
+                ph.p_filesz, ph.p_memsz
+            ));
+        }
+        if ph.p_memsz == 0 {
+            continue;
+        }
+        let file_end = ph
+            .p_offset
+            .checked_add(ph.p_filesz)
+            .ok_or_else(|| format!("PT_LOAD segment {idx} file offset overflow"))?;
+        if (file_end as usize) > bytes.len() {
+            return Err(format!(
+                "PT_LOAD segment {idx} exceeds ELF file size: p_offset=0x{:x} p_filesz=0x{:x} elf_len=0x{:x}",
+                ph.p_offset,
+                ph.p_filesz,
+                bytes.len()
+            ));
+        }
+        check_tc4d9_ram_range(ph.p_paddr, ph.p_memsz, &format!("PT_LOAD segment {idx}"))?;
+    }
+
+    Ok(())
+}
+
+fn validate_winidea_addresses(
+    halt_addr: u32,
+    buf_addr: u32,
+    mailbox_addr: u32,
+) -> Result<(), String> {
+    check_tc4d9_ram_range(halt_addr, 1, "halt symbol address")?;
+    check_tc4d9_ram_range(buf_addr, 1, "profile buffer address")?;
+    check_tc4d9_ram_range(mailbox_addr, WINIDEA_MAILBOX_SIZE, "winIDEA mailbox range")?;
+    Ok(())
+}
+
+/// Validate an ELF32 binary and target addresses against allowed TC4D9XP RAM windows
+/// and strict segment bounds before invoking the winIDEA Python loader.
+pub fn validate_winidea_elf32(
+    bytes: &[u8],
+    halt_addr: u32,
+    buf_addr: u32,
+    mailbox_addr: u32,
+) -> Result<(), String> {
+    validate_winidea_elf32_image(bytes)?;
+    validate_winidea_addresses(halt_addr, buf_addr, mailbox_addr)?;
+    Ok(())
+}
+
 /// Extract `.profraw` from live AURIX TC4D9XP silicon via winIDEA `isystem.connect`.
 pub fn extract_profile_winidea(
     elf: &Path,
@@ -805,19 +897,64 @@ pub fn extract_profile_winidea(
     cfg: &CliConfig,
     tc: &ToolchainPaths,
 ) -> Result<usize, String> {
+    let elf_bytes = fs::read(elf).map_err(|e| format!("failed to read {}: {e}", elf.display()))?;
+    validate_winidea_elf32_image(&elf_bytes)?;
+
     let halt_addr = lookup_symbol_with_fallback(elf, &cfg.halt_symbol, &tc.llvm_nm)?;
     let buf_addr = lookup_symbol_with_fallback(elf, &cfg.buf_symbol, &tc.llvm_nm)?;
+    validate_winidea_addresses(halt_addr, buf_addr, cfg.winidea.mailbox_addr)?;
 
     let py_script = r#"
 import struct, sys, time
 from pathlib import Path
 import isystem.connect as ic
 
+RAM_WINDOWS = ((0x70100000, 0x70110000), (0x70010000, 0x70038000))
+BSS_CHUNK_SIZE = 4096
+
+def check_ram(addr, size, label):
+    if addr < 0 or size < 0 or addr + size > 0x100000000:
+        raise RuntimeError(f"Refusing out-of-bounds {label}: addr=0x{addr:08x} size=0x{size:x}")
+    end = addr + size
+    if not any(addr >= lo and end <= hi and (size > 0 or addr < hi) for lo, hi in RAM_WINDOWS):
+        allowed = ", ".join(f"0x{lo:08x}..0x{hi:08x}" for lo, hi in RAM_WINDOWS)
+        raise RuntimeError(f"Refusing non-RAM {label}: addr=0x{addr:08x} size=0x{size:x} (allowed: {allowed})")
+
 elf_path, out_path = Path(sys.argv[1]), Path(sys.argv[2])
 host, port = sys.argv[3], int(sys.argv[4])
 halt_addr, buf_addr = int(sys.argv[5], 16), int(sys.argv[6], 16)
 mbox_addr, timeout_ms = int(sys.argv[7], 16), int(sys.argv[8])
 reboot_flash = sys.argv[9] == "1"
+
+data = elf_path.read_bytes()
+if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1 or data[6] != 1:
+    raise RuntimeError(f"Invalid ELF32 little-endian header in {elf_path}")
+e_entry, e_phoff = struct.unpack_from("<II", data, 24)
+e_phentsize, e_phnum = struct.unpack_from("<HH", data, 42)
+if e_phnum > 0 and e_phentsize < 32:
+    raise RuntimeError(f"Invalid ELF32 e_phentsize={e_phentsize}")
+
+check_ram(e_entry, 1, "ELF entry address")
+check_ram(halt_addr, 1, "halt symbol address")
+check_ram(buf_addr, 1, "profile buffer address")
+check_ram(mbox_addr, 16, "winIDEA mailbox range")
+
+load_segments = []
+for i in range(e_phnum):
+    ph_off = e_phoff + i * e_phentsize
+    if ph_off + 32 > len(data):
+        raise RuntimeError(f"ELF32 program header {i} out of bounds")
+    p_type, p_off, _vaddr, p_paddr, p_filesz, p_memsz = struct.unpack_from("<IIIIII", data, ph_off)
+    if p_type != 1:
+        continue
+    if p_filesz > p_memsz:
+        raise RuntimeError(f"Invalid PT_LOAD segment {i}: p_filesz=0x{p_filesz:x} > p_memsz=0x{p_memsz:x}")
+    if p_memsz == 0:
+        continue
+    if p_off + p_filesz > len(data):
+        raise RuntimeError(f"PT_LOAD segment {i} exceeds ELF file size")
+    check_ram(p_paddr, p_memsz, f"PT_LOAD segment {i}")
+    load_segments.append((p_paddr, p_off, p_filesz, p_memsz))
 
 cmgr = ic.ConnectionMgr()
 try:
@@ -829,21 +966,20 @@ try:
     exec_c.reset()
     exec_c.waitUntilStopped(5000)
 
-    data = elf_path.read_bytes()
-    e_entry, e_phoff = struct.unpack_from("<II", data, 24)
-    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 42)
-    for i in range(e_phnum):
-        p_type, p_off, _vaddr, p_paddr, p_filesz, p_memsz = struct.unpack_from(
-            "<IIIIII", data, e_phoff + i * e_phentsize
-        )
-        if p_type != 1 or p_memsz == 0:
-            continue
-        payload = data[p_off:p_off + p_filesz]
-        if payload:
+    for p_paddr, p_off, p_filesz, p_memsz in load_segments:
+        if p_filesz > 0:
+            payload = data[p_off:p_off + p_filesz]
             data_c.writeMemory(ic.IConnectDebug.fMonitor, 0, p_paddr, len(payload), 1, ic.VectorBYTE(payload))
         if p_memsz > p_filesz:
-            zeros = bytes(p_memsz - p_filesz)
-            data_c.writeMemory(ic.IConnectDebug.fMonitor, 0, p_paddr + p_filesz, len(zeros), 1, ic.VectorBYTE(zeros))
+            bss_addr = p_paddr + p_filesz
+            remaining = p_memsz - p_filesz
+            zero_chunk = bytes(min(remaining, BSS_CHUNK_SIZE))
+            while remaining > 0:
+                n = min(remaining, BSS_CHUNK_SIZE)
+                chunk = zero_chunk if n == len(zero_chunk) else bytes(n)
+                data_c.writeMemory(ic.IConnectDebug.fMonitor, 0, bss_addr, n, 1, ic.VectorBYTE(chunk))
+                bss_addr += n
+                remaining -= n
 
     data_c.writeMemory(ic.IConnectDebug.fMonitor, 0, mbox_addr, 16, 1, ic.VectorBYTE(bytes(16)))
     data_c.writeRegister(ic.IConnectDebug.fMonitor, "PSW", ic.CValueType(32, 0x00000B80))
@@ -863,6 +999,7 @@ try:
     magic, sz, _r, ok = struct.unpack("<IIII", mb)
     if magic != 0xC0DE0010 or ok != 1 or not (128 <= sz <= 65536):
         raise RuntimeError(f"winIDEA mailbox error: magic=0x{magic:08x} sz={sz} ok={ok}")
+    check_ram(buf_addr, sz, "profile buffer read")
     raw = bytes(data_c.readMemory(ic.IConnectDebug.fMonitor, 0, buf_addr, sz, 1))[:sz]
     out_path.write_bytes(raw)
     if reboot_flash:
@@ -1692,6 +1829,202 @@ rustflags = ["-C", "link-arg=-T../../bsp/rh850-u2x/memory.x"]
         assert!(
             !ack.contains(&b'+'),
             "must not send '+' ACK on excessive noise"
+        );
+    }
+
+    fn build_winidea_test_elf32(
+        entry: u32,
+        phdrs: &[(u32, u32, u32, u32, u32)],
+        extra_payload_len: usize,
+    ) -> Vec<u8> {
+        let phoff = 52u32;
+        let header_and_phdrs = 52 + phdrs.len() * 32;
+        let mut elf = vec![0u8; header_and_phdrs + extra_payload_len];
+        elf[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+        elf[4] = 1; // ELFCLASS32
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&rustauto_elf::ET_EXEC.to_le_bytes());
+        elf[18..20].copy_from_slice(&rustauto_elf::EM_TRICORE.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..28].copy_from_slice(&entry.to_le_bytes());
+        elf[28..32].copy_from_slice(&phoff.to_le_bytes());
+        elf[40..42].copy_from_slice(&52u16.to_le_bytes());
+        elf[42..44].copy_from_slice(&32u16.to_le_bytes());
+        elf[44..46].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
+
+        for (i, &(p_type, p_offset, p_paddr, p_filesz, p_memsz)) in phdrs.iter().enumerate() {
+            let base = 52 + i * 32;
+            elf[base..base + 4].copy_from_slice(&p_type.to_le_bytes());
+            elf[base + 4..base + 8].copy_from_slice(&p_offset.to_le_bytes());
+            elf[base + 8..base + 12].copy_from_slice(&p_paddr.to_le_bytes());
+            elf[base + 12..base + 16].copy_from_slice(&p_paddr.to_le_bytes());
+            elf[base + 16..base + 20].copy_from_slice(&p_filesz.to_le_bytes());
+            elf[base + 20..base + 24].copy_from_slice(&p_memsz.to_le_bytes());
+            elf[base + 24..base + 28]
+                .copy_from_slice(&(rustauto_elf::PF_R | rustauto_elf::PF_X).to_le_bytes());
+            elf[base + 28..base + 32].copy_from_slice(&4u32.to_le_bytes());
+        }
+        elf
+    }
+
+    #[test]
+    fn winidea_validator_accepts_ram_only_elf32() {
+        let data_off = (52 + 4 * 32) as u32;
+        let elf = build_winidea_test_elf32(
+            0x7010_0000,
+            &[
+                // PSPR0 code segment
+                (rustauto_elf::PT_LOAD, data_off, 0x7010_0000, 16, 16),
+                // DSPR0 data + BSS segment
+                (rustauto_elf::PT_LOAD, data_off + 16, 0x7001_0000, 8, 0x1000),
+                // Empty PT_LOAD (p_filesz == 0, p_memsz == 0) is ignored
+                (rustauto_elf::PT_LOAD, 0, 0x8000_0000, 0, 0),
+                // Non-PT_LOAD segment (PT_NOTE = 4) is ignored
+                (4, 0, 0x8000_0000, 0, 16),
+            ],
+            64,
+        );
+        validate_winidea_elf32(&elf, 0x7010_0020, 0x7002_0000, DEFAULT_HIL_MAILBOX_ADDR).unwrap();
+    }
+
+    #[test]
+    fn winidea_validator_rejects_pflash_segment() {
+        let data_off = (52 + 32) as u32;
+        let elf = build_winidea_test_elf32(
+            0x7010_0000,
+            &[(rustauto_elf::PT_LOAD, data_off, 0x8000_0000, 4, 4)],
+            16,
+        );
+        let err = validate_winidea_elf32(&elf, 0x7010_0020, 0x7002_0000, DEFAULT_HIL_MAILBOX_ADDR)
+            .unwrap_err();
+        assert!(err.contains("refusing non-RAM"), "{err}");
+        assert!(err.contains("0x80000000"), "{err}");
+    }
+
+    #[test]
+    fn winidea_validator_rejects_filesz_gt_memsz_and_truncated_offsets() {
+        let data_off = (52 + 32) as u32;
+
+        // p_filesz > p_memsz (non-zero memsz)
+        let bad_sz = build_winidea_test_elf32(
+            0x7010_0000,
+            &[(rustauto_elf::PT_LOAD, data_off, 0x7010_0000, 16, 8)],
+            32,
+        );
+        let err =
+            validate_winidea_elf32(&bad_sz, 0x7010_0020, 0x7002_0000, DEFAULT_HIL_MAILBOX_ADDR)
+                .unwrap_err();
+        assert!(err.contains("p_filesz"), "{err}");
+
+        // p_memsz == 0 with p_filesz > 0 must be rejected, not skipped
+        let bad_zero_memsz = build_winidea_test_elf32(
+            0x7010_0000,
+            &[(rustauto_elf::PT_LOAD, data_off, 0x7010_0000, 4, 0)],
+            16,
+        );
+        let err_zero = validate_winidea_elf32(
+            &bad_zero_memsz,
+            0x7010_0020,
+            0x7002_0000,
+            DEFAULT_HIL_MAILBOX_ADDR,
+        )
+        .unwrap_err();
+        assert!(err_zero.contains("p_filesz"), "{err_zero}");
+
+        // Truncated file offset (p_offset + p_filesz > elf.len())
+        let truncated = build_winidea_test_elf32(
+            0x7010_0000,
+            &[(rustauto_elf::PT_LOAD, data_off, 0x7010_0000, 64, 64)],
+            8,
+        );
+        let err_trunc = validate_winidea_elf32(
+            &truncated,
+            0x7010_0020,
+            0x7002_0000,
+            DEFAULT_HIL_MAILBOX_ADDR,
+        )
+        .unwrap_err();
+        assert!(err_trunc.contains("exceeds ELF file size"), "{err_trunc}");
+
+        // u32 overflow in p_offset + p_filesz
+        let overflow_off = build_winidea_test_elf32(
+            0x7010_0000,
+            &[(rustauto_elf::PT_LOAD, u32::MAX - 4, 0x7010_0000, 16, 16)],
+            16,
+        );
+        let err_ovf = validate_winidea_elf32(
+            &overflow_off,
+            0x7010_0020,
+            0x7002_0000,
+            DEFAULT_HIL_MAILBOX_ADDR,
+        )
+        .unwrap_err();
+        assert!(err_ovf.contains("overflow"), "{err_ovf}");
+    }
+
+    #[test]
+    fn winidea_validator_rejects_oversized_bss_and_non_ram_addresses() {
+        let data_off = (52 + 32) as u32;
+
+        // Oversized BSS segment (p_filesz = 0, p_memsz = 0xFFFF_0000) overflows u32 and leaves RAM
+        let oom_bss = build_winidea_test_elf32(
+            0x7010_0000,
+            &[(rustauto_elf::PT_LOAD, data_off, 0x7003_0000, 0, 0xFFFF_0000)],
+            0,
+        );
+        let err =
+            validate_winidea_elf32(&oom_bss, 0x7010_0020, 0x7002_0000, DEFAULT_HIL_MAILBOX_ADDR)
+                .unwrap_err();
+        assert!(err.contains("refusing non-RAM"), "{err}");
+
+        // Valid segment, invalid e_entry / halt_addr / buf_addr / mailbox_addr
+        let valid_seg = build_winidea_test_elf32(
+            0x8000_0000,
+            &[(rustauto_elf::PT_LOAD, data_off, 0x7010_0000, 4, 4)],
+            16,
+        );
+        assert!(
+            validate_winidea_elf32(
+                &valid_seg,
+                0x7010_0020,
+                0x7002_0000,
+                DEFAULT_HIL_MAILBOX_ADDR,
+            )
+            .unwrap_err()
+            .contains("ELF entry")
+        );
+
+        let valid_elf = build_winidea_test_elf32(
+            0x7010_0000,
+            &[(rustauto_elf::PT_LOAD, data_off, 0x7010_0000, 4, 4)],
+            16,
+        );
+        assert!(
+            validate_winidea_elf32(
+                &valid_elf,
+                0x8000_0000,
+                0x7002_0000,
+                DEFAULT_HIL_MAILBOX_ADDR,
+            )
+            .unwrap_err()
+            .contains("halt symbol")
+        );
+        assert!(
+            validate_winidea_elf32(
+                &valid_elf,
+                0x7010_0020,
+                0xF000_0000,
+                DEFAULT_HIL_MAILBOX_ADDR,
+            )
+            .unwrap_err()
+            .contains("profile buffer")
+        );
+        // Mailbox straddling end of DSPR0 (0x7003_8000)
+        assert!(
+            validate_winidea_elf32(&valid_elf, 0x7010_0020, 0x7002_0000, 0x7003_7FF4)
+                .unwrap_err()
+                .contains("mailbox")
         );
     }
 }
