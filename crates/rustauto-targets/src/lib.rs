@@ -158,6 +158,7 @@ pub struct TargetSpec {
     pub os: String,
     pub panic_strategy: String,
     pub max_atomic_width: i64,
+    pub post_link_args: Vec<String>,
 }
 
 pub fn load_and_validate_spec(path: &Path) -> Result<TargetSpec, TargetSpecError> {
@@ -357,6 +358,44 @@ pub fn validate_spec_str_with_options(
         }
     }
 
+    let mut post_link_args = Vec::new();
+    if let Some(pla_val) = obj.get("post-link-args") {
+        match pla_val.as_object() {
+            Some(flavor_map) => {
+                if let Some(gnu_lld_val) = flavor_map.get("gnu-lld") {
+                    match gnu_lld_val {
+                        JsonValue::Array(items) => {
+                            for item in items {
+                                match item.as_str() {
+                                    Some(s) => post_link_args.push(s.to_string()),
+                                    None => violations.push(FieldViolation {
+                                        field: "post-link-args.gnu-lld".to_string(),
+                                        expected: "array of strings".to_string(),
+                                        actual: item.type_name().to_string(),
+                                        message: "post-link-args.gnu-lld entries must be strings"
+                                            .to_string(),
+                                    }),
+                                }
+                            }
+                        }
+                        other => violations.push(FieldViolation {
+                            field: "post-link-args.gnu-lld".to_string(),
+                            expected: "array".to_string(),
+                            actual: other.type_name().to_string(),
+                            message: "post-link-args.gnu-lld must be an array".to_string(),
+                        }),
+                    }
+                }
+            }
+            None => violations.push(FieldViolation {
+                field: "post-link-args".to_string(),
+                expected: "object".to_string(),
+                actual: pla_val.type_name().to_string(),
+                message: "post-link-args must be an object".to_string(),
+            }),
+        }
+    }
+
     if !violations.is_empty() {
         return Err(TargetSpecError::Validation { violations });
     }
@@ -373,6 +412,7 @@ pub fn validate_spec_str_with_options(
         os: os.unwrap().to_string(),
         panic_strategy: panic_strategy.unwrap().to_string(),
         max_atomic_width: max_atomic_width.unwrap(),
+        post_link_args,
     })
 }
 
@@ -447,6 +487,7 @@ pub struct PatchTargetSpec {
     pub max_atomic_width: i64,
     pub panic_strategy: String,
     pub relocation_model: String,
+    pub post_link_args: Vec<String>,
 }
 
 pub fn normalize_features(features: &str) -> BTreeSet<String> {
@@ -485,6 +526,8 @@ pub fn parse_patch_target_specs(patch: &str) -> Result<BTreeMap<String, PatchTar
     let mut max_atomic_width: Option<i64> = None;
     let mut panic_strategy: Option<String> = None;
     let mut relocation_model: Option<String> = None;
+    let mut post_link_args: Vec<String> = Vec::new();
+    let mut in_post_link_args = false;
 
     let flush = |current_triple: &mut Option<String>,
                  llvm_target: &mut Option<String>,
@@ -494,9 +537,13 @@ pub fn parse_patch_target_specs(patch: &str) -> Result<BTreeMap<String, PatchTar
                  max_atomic_width: &mut Option<i64>,
                  panic_strategy: &mut Option<String>,
                  relocation_model: &mut Option<String>,
+                 post_link_args: &mut Vec<String>,
+                 in_post_link_args: &mut bool,
                  specs: &mut BTreeMap<String, PatchTargetSpec>|
      -> Result<(), String> {
+        *in_post_link_args = false;
         let Some(triple) = current_triple.take() else {
+            post_link_args.clear();
             return Ok(());
         };
         let spec = PatchTargetSpec {
@@ -522,6 +569,7 @@ pub fn parse_patch_target_specs(patch: &str) -> Result<BTreeMap<String, PatchTar
             relocation_model: relocation_model
                 .take()
                 .ok_or_else(|| format!("patch target '{triple}' missing relocation_model"))?,
+            post_link_args: std::mem::take(post_link_args),
         };
         specs.insert(triple, spec);
         Ok(())
@@ -538,6 +586,8 @@ pub fn parse_patch_target_specs(patch: &str) -> Result<BTreeMap<String, PatchTar
                 &mut max_atomic_width,
                 &mut panic_strategy,
                 &mut relocation_model,
+                &mut post_link_args,
+                &mut in_post_link_args,
                 &mut specs,
             )?;
 
@@ -562,7 +612,18 @@ pub fn parse_patch_target_specs(patch: &str) -> Result<BTreeMap<String, PatchTar
             continue;
         }
         let trimmed = added.trim();
-        if trimmed.starts_with("llvm_target:") {
+        if in_post_link_args {
+            if let Some(arg) = extract_quoted_str(trimmed) {
+                post_link_args.push(arg);
+            }
+            if trimmed == ")," {
+                in_post_link_args = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("post_link_args:") {
+            in_post_link_args = true;
+        } else if trimmed.starts_with("llvm_target:") {
             llvm_target = extract_quoted_str(trimmed);
         } else if trimmed.starts_with("data_layout:") {
             data_layout = extract_quoted_str(trimmed);
@@ -594,6 +655,8 @@ pub fn parse_patch_target_specs(patch: &str) -> Result<BTreeMap<String, PatchTar
         &mut max_atomic_width,
         &mut panic_strategy,
         &mut relocation_model,
+        &mut post_link_args,
+        &mut in_post_link_args,
         &mut specs,
     )?;
 
@@ -667,6 +730,13 @@ pub fn check_spec_parity(
         errors.push(format!(
             "{target_name}: patch relocation_model must be 'static', got '{}'",
             patch_spec.relocation_model
+        ));
+    }
+
+    if json_spec.post_link_args != patch_spec.post_link_args {
+        errors.push(format!(
+            "{target_name}: post-link-args mismatch (json={:?}, patch={:?})",
+            json_spec.post_link_args, patch_spec.post_link_args
         ));
     }
 
@@ -2162,6 +2232,46 @@ mod tests {
             errs.iter()
                 .any(|e| e.contains("+dfpu") && e.contains("+hv")),
             "expected missing +dfpu/+hv diagnostic, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn verifies_nostd_tombstone_post_link_args_parity() {
+        let expected_args = vec![
+            "-z".to_string(),
+            "dead-reloc-in-nonalloc=.debug_info=0xffffffff".to_string(),
+        ];
+        let patch_raw = fs::read_to_string(repo_patch_path()).expect("read rustc patch");
+        let patch_specs = parse_patch_target_specs(&patch_raw).expect("parse patch specs");
+        for (triple, spec) in &patch_specs {
+            assert_eq!(
+                spec.post_link_args, expected_args,
+                "patch target {triple} missing DWARF tombstone post_link_args"
+            );
+        }
+
+        let tc162_patch = patch_specs
+            .get("tricore-tc162-unknown-none-eabi")
+            .expect("tc162 in patch");
+        let missing_pla_json = r#"{
+            "llvm-target": "tricore-unknown-none-eabi",
+            "data-layout": "e-m:e-p:32:32-i64:32-n32-S64",
+            "arch": "tricore",
+            "cpu": "tc37x",
+            "features": "+tc162,+fpu",
+            "target-endian": "little",
+            "target-pointer-width": "32",
+            "os": "none",
+            "panic-strategy": "abort",
+            "relocation-model": "static",
+            "max-atomic-width": 32
+        }"#;
+        let parsed = validate_spec_str(missing_pla_json).expect("valid json");
+        let errs =
+            check_spec_parity("tricore-tc162-unknown-none-eabi", &parsed, tc162_patch).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("post-link-args")),
+            "expected post-link-args drift error, got: {errs:?}"
         );
     }
 

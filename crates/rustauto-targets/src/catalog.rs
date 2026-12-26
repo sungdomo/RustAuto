@@ -29,6 +29,7 @@ pub struct CatalogTarget {
     pub executables: bool,
     pub linker: &'static str,
     pub linker_flavor: &'static str,
+    pub post_link_args: &'static [&'static str],
     pub panic_strategy: &'static str,
     pub relocation_model: &'static str,
     pub max_atomic_width: i64,
@@ -42,6 +43,12 @@ const TC162_CPUS: &[&str] = &["tc27x", "tc37x", "tc39x"];
 const TC18_CPUS: &[&str] = &["tc49x", "tc4dx"];
 const G3M_CPUS: &[&str] = &["rh850g3m", "rh850g3kh"];
 const G4MH_CPUS: &[&str] = &["rh850g4mh", "rh850g4mh-fxu"];
+const NOSTD_POST_LINK_ARGS: &[&str] = &["-z", "dead-reloc-in-nonalloc=.debug_info=0xffffffff"];
+const STD_POST_LINK_ARGS: &[&str] = &[
+    "--default-script=default.ld",
+    "-z",
+    "dead-reloc-in-nonalloc=.debug_info=0xffffffff",
+];
 
 pub const TARGET_CATALOG: &[CatalogTarget] = &[
     CatalogTarget {
@@ -65,6 +72,7 @@ pub const TARGET_CATALOG: &[CatalogTarget] = &[
         executables: true,
         linker: "rust-lld",
         linker_flavor: "gnu-lld",
+        post_link_args: NOSTD_POST_LINK_ARGS,
         panic_strategy: "abort",
         relocation_model: "static",
         max_atomic_width: 32,
@@ -94,6 +102,7 @@ pub const TARGET_CATALOG: &[CatalogTarget] = &[
         executables: true,
         linker: "rust-lld",
         linker_flavor: "gnu-lld",
+        post_link_args: NOSTD_POST_LINK_ARGS,
         panic_strategy: "abort",
         relocation_model: "static",
         max_atomic_width: 32,
@@ -123,6 +132,7 @@ pub const TARGET_CATALOG: &[CatalogTarget] = &[
         executables: true,
         linker: "rust-lld",
         linker_flavor: "gnu-lld",
+        post_link_args: NOSTD_POST_LINK_ARGS,
         panic_strategy: "abort",
         relocation_model: "static",
         max_atomic_width: 32,
@@ -152,6 +162,7 @@ pub const TARGET_CATALOG: &[CatalogTarget] = &[
         executables: true,
         linker: "rust-lld",
         linker_flavor: "gnu-lld",
+        post_link_args: NOSTD_POST_LINK_ARGS,
         panic_strategy: "abort",
         relocation_model: "static",
         max_atomic_width: 32,
@@ -181,6 +192,7 @@ pub const TARGET_CATALOG: &[CatalogTarget] = &[
         executables: true,
         linker: "rust-lld",
         linker_flavor: "gnu-lld",
+        post_link_args: NOSTD_POST_LINK_ARGS,
         panic_strategy: "abort",
         relocation_model: "static",
         max_atomic_width: 32,
@@ -210,6 +222,7 @@ pub const TARGET_CATALOG: &[CatalogTarget] = &[
         executables: true,
         linker: "rust-lld",
         linker_flavor: "gnu-lld",
+        post_link_args: NOSTD_POST_LINK_ARGS,
         panic_strategy: "abort",
         relocation_model: "static",
         max_atomic_width: 32,
@@ -239,6 +252,7 @@ pub const TARGET_CATALOG: &[CatalogTarget] = &[
         executables: true,
         linker: "rust-lld",
         linker_flavor: "gnu-lld",
+        post_link_args: STD_POST_LINK_ARGS,
         panic_strategy: "unwind",
         relocation_model: "static",
         max_atomic_width: 32,
@@ -268,6 +282,7 @@ pub const TARGET_CATALOG: &[CatalogTarget] = &[
         executables: true,
         linker: "rust-lld",
         linker_flavor: "gnu-lld",
+        post_link_args: STD_POST_LINK_ARGS,
         panic_strategy: "unwind",
         relocation_model: "static",
         max_atomic_width: 32,
@@ -297,6 +312,7 @@ pub const TARGET_CATALOG: &[CatalogTarget] = &[
         executables: true,
         linker: "rust-lld",
         linker_flavor: "gnu-lld",
+        post_link_args: STD_POST_LINK_ARGS,
         panic_strategy: "unwind",
         relocation_model: "static",
         max_atomic_width: 32,
@@ -326,6 +342,7 @@ pub const TARGET_CATALOG: &[CatalogTarget] = &[
         executables: true,
         linker: "rust-lld",
         linker_flavor: "gnu-lld",
+        post_link_args: STD_POST_LINK_ARGS,
         panic_strategy: "unwind",
         relocation_model: "static",
         max_atomic_width: 32,
@@ -350,6 +367,20 @@ impl CatalogTarget {
             Some(abi) => format!("  \"llvm-abiname\": \"{abi}\",\n"),
             None => String::new(),
         };
+        let post_link_args_block = if self.post_link_args.is_empty() {
+            String::new()
+        } else {
+            let rendered_args = self
+                .post_link_args
+                .iter()
+                .map(|arg| format!("      \"{arg}\""))
+                .collect::<Vec<_>>()
+                .join(",\n");
+            format!(
+                "  \"post-link-args\": {{\n    \"{}\": [\n{rendered_args}\n    ]\n  }},\n",
+                self.linker_flavor
+            )
+        };
         format!(
             concat!(
                 "{{\n",
@@ -368,6 +399,7 @@ impl CatalogTarget {
                 "  \"executables\": {},\n",
                 "  \"linker\": \"{}\",\n",
                 "  \"linker-flavor\": \"{}\",\n",
+                "{}",
                 "  \"panic-strategy\": \"{}\",\n",
                 "  \"relocation-model\": \"{}\",\n",
                 "  \"max-atomic-width\": {},\n",
@@ -390,6 +422,7 @@ impl CatalogTarget {
             self.executables,
             self.linker,
             self.linker_flavor,
+            post_link_args_block,
             self.panic_strategy,
             self.relocation_model,
             self.max_atomic_width,
@@ -655,6 +688,28 @@ pub fn check_rustc_patch_str(raw: &str, errors: &mut Vec<ParityError>) {
                         "field 'llvm_abiname' does not match expected '{expected_abi}'"
                     ),
                 });
+            }
+        }
+
+        if !target.post_link_args.is_empty() {
+            if !body.contains("post_link_args: TargetOptions::link_args(") {
+                errors.push(ParityError {
+                    source: format!("patches/rust-1.100-rustauto.patch ({spec_file})"),
+                    target: target.triple.to_string(),
+                    message: "missing expected 'post_link_args: TargetOptions::link_args('"
+                        .to_string(),
+                });
+            } else {
+                for arg in target.post_link_args {
+                    let quoted = format!("\"{arg}\"");
+                    if !body.contains(&quoted) {
+                        errors.push(ParityError {
+                            source: format!("patches/rust-1.100-rustauto.patch ({spec_file})"),
+                            target: target.triple.to_string(),
+                            message: format!("post_link_args missing expected argument {quoted}"),
+                        });
+                    }
+                }
             }
         }
 
