@@ -33,8 +33,10 @@ RH850RegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
     StringRef Kind =
         MF->getFunction().getFnAttribute("interrupt").getValueAsString();
     if (Kind == "ei-bank")
-      return CSR_RH850_ISR_BANK_SaveList;
-    return CSR_RH850_ISR_SaveList;
+      return ST.hasSIMD() ? CSR_RH850_ISR_BANK_SIMD_SaveList
+                          : CSR_RH850_ISR_BANK_SaveList;
+    return ST.hasSIMD() ? CSR_RH850_ISR_SIMD_SaveList
+                        : CSR_RH850_ISR_SaveList;
   }
   return CSR_RH850_CCRH_SaveList;
 }

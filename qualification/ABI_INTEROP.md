@@ -52,4 +52,14 @@ Live **AURIX TC4D9XP** silicon verdict (`iC7mini-198684` + `winIDEA`): **10/10 P
 | `<= 8B` struct return | Hidden `sret` ptr in `r6` | Hidden `sret` ptr in `r6` | Direct in `r10:r11` | **PASS** |
 | Variadic functions | Callee pushes `r7..r9` save area | Callee pushes `r7..r9` save area | Stack-only varargs | **PASS** |
 
-See `qualification/SAFETY_MANUAL.md` for selecting `-mabi=ccrh` / `rh850-*-unknown-none-ccrh` when linking directly with Renesas CC-RH objects.
+### RH850 Interrupt Context Preservation Parity (vs. Renesas CC-RH V2.08.00 `#pragma interrupt`)
+
+| ISR Scenario / Target | Renesas CC-RH V2.08.00 (`#pragma interrupt`) | RustAuto Clang/LLVM (`__attribute__((interrupt(...)))`) | RustAuto HAL Macros (`crates/rustauto-rh850`) |
+| :--- | :--- | :--- | :--- |
+| Pure integer leaf ISR (G3M / G4MH / G4MH-FXU) | GPRs only (no `FPSR`/`FXU` overhead) | Modified GPRs only; zero `FPSR`/`FXSR`/`WR` saves | `rh850_ei_isr!` / `rh850_fe_isr!` / `rh850_banked_isr!` (`FPSR` omitted when `not(target_feature = "fpu")`) |
+| FPU or non-leaf ISR (G3M & G4MH, `+fpu`) | Preserves `FPSR` (`SR6, 0`) | Automatic `stsr 6, r1, 0` / `ldsr r1, 6, 0` (`+4 B`) | Automatic `FPSR` save/restore under `target_feature = "fpu"` (`+4 B`) |
+| Banked EI ISR (`"ei-bank"`) | Hardware bank + `FPSR` restored before `resbank` | `FPSR` (and guarded FXU) restored before `resbank` + `eiret` | `rh850_banked_isr!` restores `FPSR` strictly before `resbank` + `eiret` |
+| Nested EI ISR (`enable=true` / `"ei-nested"`) | Saves `EIPC`/`EIPSW`, `ei` ... `di`, restores before `eiret` | `"ei-nested"` saves `EIPC`/`EIPSW` (`+8 B`) bracketed by `ei`/`di` | `rh850_ei_nested_isr!` saves `EIPC`/`EIPSW` (`+8 B`) bracketed by `ei`/`di` |
+| G4MH-FXU SIMD ISR (`+simd`) | Preserves `FXSR` (`SR6, 10`) and `WR0..WR31` | PEI spills touched `WR`s + `FXSR` (`SR6, 10`), runtime-guarded on `PSW.CU1` (bit 17) to prevent `UCPOP` | `rh850_ei_fxu_isr!` (`+520 B` FXU block) saves/restores `FXSR` + `WR0..WR31` only when `PSW.CU1 == 1` |
+
+See `qualification/SAFETY_MANUAL.md` for selecting `-mabi=ccrh` / `rh850-*-unknown-none-ccrh` when linking directly with Renesas CC-RH objects and for exact ISR stack-budget and `PSW.CU1` preconditions.

@@ -86,6 +86,17 @@ RUSTC_WRAPPER=rustauto-safety-check cargo build --release --target tricore-tc18-
 - Available privileged/interrupt instructions verified in LLVM MC & AsmParser:
   - TriCore: `disable`, `enable`, `rfe`, `dsync`, `isync`, `mtcr`.
   - RH850: `di`, `ei`, `eiret`, `syncm`, `syncp`, `ldl.w`, `stc.w`.
+- **RH850 ISR Context Preservation (G3M, G4MH, and G4MH-FXU `+simd`)**:
+  - **Compiler-managed C/C++ ISRs (`__attribute__((interrupt("ei"|"fe"|"ei-bank"|"ei-nested")))`)**:
+    - **Pure integer leaf ISRs** (no calls, no FPU/FXU instructions): save only modified GPRs with zero `FPSR`, `FXSR`, or `WR` spill overhead.
+    - **`FPSR` (`SR6, 0`) preservation (G3M & G4MH with `+fpu`)**: automatically saved via `stsr 6, r1, 0` and restored via `ldsr r1, 6, 0` whenever an ISR executes any floating-point instruction (`cmpf.*`, `addf.*`, etc.) or calls another function, preserving `FPSR.CC0` across preempted `cmpf.*` + `trfsr` sequences. In banked EI interrupts (`"ei-bank"`), `FPSR` is restored strictly before `resbank` and `eiret`. Stack impact: `+4 B` (plus `r1` spill slot `+4 B` on non-banked ISRs if not already saved).
+    - **G4MH-FXU (`+simd`) preservation**: `RH850RegisterInfo` selects `WR0..WR31`-aware ISR callee-saved lists (`CSR_RH850_ISR_SIMD` / `CSR_RH850_ISR_BANK_SIMD`), spilling only touched `WR` vectors (or all 32 across calls) via 4-byte-aligned `stv.w`/`ldv.w` (`+16 B` per spilled `WR`, up to `+512 B`) and saving `FXSR` (`SR6, 10`, `+4 B`). All `WR` spills and `FXSR` transfers are guarded at runtime by `PSW.CU1` (bit 17), so entering an ISR with `PSW.CU1 == 0` never triggers a coprocessor unusable (`UCPOP`) exception.
+    - **Nested EI interrupts (`"ei-nested"`)**: saves `EIPC` (`SR0, 0`) and `EIPSW` (`SR1, 0`) (`+8 B`) before issuing `ei`, and issues `di` before restoring `EIPSW`/`EIPC` and executing `eiret`.
+  - **Rust `#![no_std]` HAL ISR macros (`crates/rustauto-rh850`)**:
+    - `rh850_ei_isr!` (`76 B` with `+fpu` / `72 B` soft-float), `rh850_fe_isr!` (`76 B` / `72 B`), and `rh850_banked_isr!` (`4 B` / `0 B`, restoring `FPSR` strictly before `resbank` + `eiret`) automatically preserve `FPSR` when `target_feature = "fpu"` is enabled.
+    - `rh850_ei_nested_isr!` (`84 B` with `+fpu` / `80 B` soft-float) preserves `EIPC`/`EIPSW` bracketed by `ei`/`di`.
+    - `rh850_ei_fxu_isr!` (`596 B` with `+fpu` / `592 B` soft-float, requires `+simd`) guards `FXSR` and `WR0..WR31` save/restore on `PSW.CU1` (bit 17); handlers must not clear `PSW.CU1` while it was set on ISR entry.
+  - **Static stack budgeting**: Add the above trampoline/context-save bytes per active interrupt priority level when configuring `rustauto-stack-analyzer --isr <sym>:<prio>`.
 - Any `core::arch::asm!` critical-section wrapper must preserve clobber contracts and avoid panicking while interrupts are disabled.
 - `core::sync::atomic::fence` lowers to `dsync` (TriCore) and `syncm` (RH850).
 - Hardware single-copy / multi-core atomics up to 32 bits (`max_atomic_width = 32`):
@@ -126,7 +137,7 @@ Verified on physical **Infineon AURIX TriBoard TC4X9 (`TC4D9XP`, `CPU_ID = 0x00c
   - `malloc`/`calloc`/`realloc`/`free`, `std::set_terminate`/`std::get_terminate`, `__cxa_guard_acquire`/`release`/`abort`, and `__cxa_atexit`/`__cxa_finalize` are serialized with acquire/release spinlocks (`runtime/c/src/rustauto_lock.h`) lowering to native `swap.w` + `dsync` (TriCore) and `ldl.w`/`stc.w` + `syncm` (RH850).
   - `errno` is indexed per core (8 slots) via the weak overridable hook `uint32_t _rustauto_core_id(void)` (default returns `0`). Multi-core applications MUST override `_rustauto_core_id()` to return the hardware core index (`0..7`).
 - **Interrupt Attributes & Non-Local Jumps**:
-  - Hardware ISR ABI attributes: `__attribute__((tricore_interrupt("isr"|"trap"|"hv")))` and `__attribute__((rh850_interrupt("ei"|"fe"|"ei-bank")))`.
+  - Hardware ISR ABI attributes: `__attribute__((interrupt("isr"|"trap"|"hv")))` on TriCore and `__attribute__((interrupt("ei"|"fe"|"ei-bank"|"ei-nested")))` on RH850 (with automatic `FPSR`, `PSW.CU1`-guarded G4MH-FXU `FXSR`/`WR0..WR31`, and nested `EIPC`/`EIPSW` context preservation per §5).
   - Bare-metal `setjmp`/`longjmp` (`<setjmp.h>` with `returns_twice`) unwinds TriCore CSAs and restores caller `PSW.CDC` and outer `A11`; avoid `longjmp` across hardware ISR boundaries and qualify `setjmp` usage with `volatile` locals per ISO C11.
 - **RTTI, Exceptions & LTO**:
   - Embedded `libc++.a` provides Itanium RTTI (`dynamic_cast` across single, multiple, and virtual inheritance) and zero-cost Itanium DWARF `.eh_frame` C++17 exception unwinding (`runtime/c/src/unwind.cpp`, separate archive members so `-fno-exceptions` pays zero size cost). Safety-critical C++17 firmware should still prefer `-fno-exceptions` for deterministic worst-case latency (see `KB-007` in `qualification/KNOWN_BUGS.md`).

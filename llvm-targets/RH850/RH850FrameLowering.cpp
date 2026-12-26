@@ -20,7 +20,7 @@
 using namespace llvm;
 
 namespace {
-enum class RH850IntKind { None, EI, FE, EIBank };
+enum class RH850IntKind { None, EI, FE, EIBank, EINested };
 } // namespace
 
 static RH850IntKind getRH850InterruptKind(const MachineFunction &MF) {
@@ -31,7 +31,91 @@ static RH850IntKind getRH850InterruptKind(const MachineFunction &MF) {
     return RH850IntKind::FE;
   if (Val == "ei-bank")
     return RH850IntKind::EIBank;
+  if (Val == "ei-nested")
+    return RH850IntKind::EINested;
   return RH850IntKind::EI;
+}
+
+static bool isRH850FPUOpcode(unsigned Opc) {
+  switch (Opc) {
+  case RH850::ADDF32_rr:
+  case RH850::SUBF32_rr:
+  case RH850::MULF32_rr:
+  case RH850::DIVF32_rr:
+  case RH850::MINF_S32_rr:
+  case RH850::MAXF_S32_rr:
+  case RH850::ABSF_S32_r:
+  case RH850::NEGF_S32_r:
+  case RH850::SQRTF_S32_r:
+  case RH850::FMAF_S32_rrr:
+  case RH850::FMSF_S32_rrr:
+  case RH850::FNMAF_S32_rrr:
+  case RH850::FNMSF_S32_rrr:
+  case RH850::TRNCF_SW32_r:
+  case RH850::CVTF_WS32_r:
+  case RH850::TRNCF_SUW32_r:
+  case RH850::CVTF_UWS32_r:
+  case RH850::CMPF_S32:
+  case RH850::TRFSR32:
+  case RH850::CMOVF_S32:
+  case RH850::CMOVF_D32:
+  case RH850::ADDF_D32_rr:
+  case RH850::SUBF_D32_rr:
+  case RH850::MULF_D32_rr:
+  case RH850::DIVF_D32_rr:
+  case RH850::MINF_D32_rr:
+  case RH850::MAXF_D32_rr:
+  case RH850::SQRTF_D32_r:
+  case RH850::ABSF_D32_r:
+  case RH850::NEGF_D32_r:
+  case RH850::CMPF_D32:
+  case RH850::CVTF_SD32_r:
+  case RH850::CVTF_DS32_r:
+  case RH850::CVTF_WD32_r:
+  case RH850::CVTF_UWD32_r:
+  case RH850::TRNCF_DW32_r:
+  case RH850::TRNCF_DUW32_r:
+  case RH850::CVTF_LD32_r:
+  case RH850::CVTF_ULD32_r:
+  case RH850::TRNCF_DL32_r:
+  case RH850::TRNCF_DUL32_r:
+  case RH850::TRFSRV_W4:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool functionUsesFPU(const MachineFunction &MF,
+                            const TargetRegisterInfo *TRI) {
+  for (const MachineBasicBlock &MBB : MF) {
+    for (const MachineInstr &MI : MBB) {
+      if (MI.isDebugInstr())
+        continue;
+      if (isRH850FPUOpcode(MI.getOpcode()) ||
+          MI.readsRegister(RH850::FPSR, TRI) ||
+          MI.modifiesRegister(RH850::FPSR, TRI))
+        return true;
+    }
+  }
+  return false;
+}
+
+static bool functionUsesFXU(const MachineFunction &MF) {
+  for (const MachineBasicBlock &MBB : MF) {
+    for (const MachineInstr &MI : MBB) {
+      if (MI.isDebugInstr())
+        continue;
+      if (MI.getOpcode() == RH850::TRFSRV_W4)
+        return true;
+      for (const MachineOperand &MO : MI.operands()) {
+        if (MO.isReg() && MO.getReg().isPhysical() &&
+            RH850::WRRegClass.contains(MO.getReg()))
+          return true;
+      }
+    }
+  }
+  return false;
 }
 
 static int computeRH850List12Mask(ArrayRef<CalleeSavedInfo> CSI) {
@@ -93,10 +177,36 @@ void RH850FrameLowering::determineCalleeSaves(MachineFunction &MF,
                                               BitVector &SavedRegs,
                                               RegScavenger *RS) const {
   TargetFrameLowering::determineCalleeSaves(MF, SavedRegs, RS);
-  if (MF.getFrameInfo().hasCalls())
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  if (MFI.hasCalls())
     SavedRegs.set(RH850::R31);
   if (hasFP(MF))
     SavedRegs.set(RH850::R29);
+
+  RH850IntKind IntKind = getRH850InterruptKind(MF);
+  if (IntKind == RH850IntKind::None)
+    return;
+
+  auto *FuncInfo = MF.getInfo<RH850MachineFunctionInfo>();
+  const bool HasCalls = MFI.hasCalls();
+  const bool SaveFPSR =
+      ST.hasFPU() && (HasCalls || functionUsesFPU(MF, ST.getRegisterInfo()));
+  const bool SaveFXSR = ST.hasSIMD() && (HasCalls || functionUsesFXU(MF));
+  const bool SaveNested = (IntKind == RH850IntKind::EINested);
+
+  if (SaveFPSR)
+    FuncInfo->setFPSRSaveFI(MFI.CreateStackObject(4, Align(4), false));
+  if (SaveFXSR)
+    FuncInfo->setFXSRSaveFI(MFI.CreateStackObject(4, Align(4), false));
+  if (SaveNested) {
+    FuncInfo->setEIPCSaveFI(MFI.CreateStackObject(4, Align(4), false));
+    FuncInfo->setEIPSWSaveFI(MFI.CreateStackObject(4, Align(4), false));
+  }
+
+  // R1 is reserved as scratch for system register transfers; ensure PEI saves
+  // and restores R1 for non-banked ISRs (banked ISRs save R1 in HW banks).
+  if ((SaveFPSR || SaveFXSR || SaveNested) && IntKind != RH850IntKind::EIBank)
+    SavedRegs.set(RH850::R1);
 }
 
 static void emitRH850StackAdjustment(MachineBasicBlock &MBB,
@@ -166,6 +276,202 @@ static uint64_t computeRH850List12Bytes(uint32_t Mask) {
   return Count * 4;
 }
 
+static void emitISRPrologueSaves(MachineFunction &MF, MachineBasicBlock &MBB,
+                                 MachineBasicBlock::iterator InsertPos,
+                                 const DebugLoc &DL, const RH850InstrInfo *TII,
+                                 RH850IntKind IntKind) {
+  if (IntKind == RH850IntKind::None)
+    return;
+
+  const auto *FuncInfo = MF.getInfo<RH850MachineFunctionInfo>();
+  const int FPSRFI = FuncInfo->getFPSRSaveFI();
+  const int FXSRFI = FuncInfo->getFXSRSaveFI();
+  const int EIPCFI = FuncInfo->getEIPCSaveFI();
+  const int EIPSWFI = FuncInfo->getEIPSWSaveFI();
+  if (FPSRFI < 0 && FXSRFI < 0 && EIPCFI < 0 && EIPSWFI < 0)
+    return;
+
+  // Collect PEI-emitted FXU vector spills so they execute only when PSW.CU1=1.
+  SmallVector<MachineInstr *, 128> WRSpills;
+  if (FXSRFI >= 0) {
+    for (auto It = MBB.begin(); It != InsertPos; ++It) {
+      if (It->getFlag(MachineInstr::FrameSetup) &&
+          It->getOpcode() == RH850::STV_W)
+        WRSpills.push_back(&*It);
+    }
+  }
+
+  if (FPSRFI >= 0) {
+    BuildMI(MBB, InsertPos, DL, TII->get(RH850::STSR), RH850::R1)
+        .addImm(6)
+        .addImm(0);
+    BuildMI(MBB, InsertPos, DL, TII->get(RH850::ST32_w))
+        .addReg(RH850::R1)
+        .addFrameIndex(FPSRFI)
+        .addImm(0);
+  }
+
+  MachineBasicBlock *CurMBB = &MBB;
+  MachineBasicBlock::iterator CurPos = InsertPos;
+
+  if (FXSRFI >= 0) {
+    MachineBasicBlock *SaveFXUMBB =
+        MF.CreateMachineBasicBlock(MBB.getBasicBlock());
+    MachineBasicBlock *ContMBB =
+        MF.CreateMachineBasicBlock(MBB.getBasicBlock());
+    auto NextMBB = std::next(MBB.getIterator());
+    MF.insert(NextMBB, SaveFXUMBB);
+    MF.insert(NextMBB, ContMBB);
+
+    ContMBB->splice(ContMBB->begin(), &MBB, CurPos, MBB.end());
+    ContMBB->transferSuccessorsAndUpdatePHIs(&MBB);
+
+    // Guard FXU state save against UCPOP when PSW.CU1 (bit 17) is clear.
+    BuildMI(&MBB, DL, TII->get(RH850::STSR), RH850::R1).addImm(5).addImm(0);
+    BuildMI(&MBB, DL, TII->get(RH850::SHR16_ri), RH850::R1)
+        .addReg(RH850::R1)
+        .addImm(17);
+    BuildMI(&MBB, DL, TII->get(RH850::ANDI32_ri), RH850::R1)
+        .addReg(RH850::R1)
+        .addImm(1);
+    BuildMI(&MBB, DL, TII->get(RH850::BEQ32)).addMBB(ContMBB);
+
+    for (MachineInstr *SpillMI : WRSpills)
+      SaveFXUMBB->splice(SaveFXUMBB->end(), &MBB, SpillMI->getIterator());
+    BuildMI(SaveFXUMBB, DL, TII->get(RH850::STSR), RH850::R1)
+        .addImm(6)
+        .addImm(10);
+    BuildMI(SaveFXUMBB, DL, TII->get(RH850::ST32_w))
+        .addReg(RH850::R1)
+        .addFrameIndex(FXSRFI)
+        .addImm(0);
+
+    MBB.addSuccessor(SaveFXUMBB);
+    MBB.addSuccessor(ContMBB);
+    SaveFXUMBB->addSuccessor(ContMBB);
+
+    CurMBB = ContMBB;
+    CurPos = ContMBB->begin();
+  }
+
+  if (IntKind == RH850IntKind::EINested && EIPCFI >= 0 && EIPSWFI >= 0) {
+    BuildMI(*CurMBB, CurPos, DL, TII->get(RH850::STSR), RH850::R1)
+        .addImm(0)
+        .addImm(0);
+    BuildMI(*CurMBB, CurPos, DL, TII->get(RH850::ST32_w))
+        .addReg(RH850::R1)
+        .addFrameIndex(EIPCFI)
+        .addImm(0);
+    BuildMI(*CurMBB, CurPos, DL, TII->get(RH850::STSR), RH850::R1)
+        .addImm(1)
+        .addImm(0);
+    BuildMI(*CurMBB, CurPos, DL, TII->get(RH850::ST32_w))
+        .addReg(RH850::R1)
+        .addFrameIndex(EIPSWFI)
+        .addImm(0);
+    BuildMI(*CurMBB, CurPos, DL, TII->get(RH850::EI));
+  }
+}
+
+static MachineBasicBlock *
+emitISREpilogueRestores(MachineFunction &MF, MachineBasicBlock &MBB,
+                        MachineBasicBlock::iterator InsertPos,
+                        MachineBasicBlock::iterator TermIt, const DebugLoc &DL,
+                        const RH850InstrInfo *TII, RH850IntKind IntKind) {
+  if (IntKind == RH850IntKind::None)
+    return &MBB;
+
+  const auto *FuncInfo = MF.getInfo<RH850MachineFunctionInfo>();
+  const int FPSRFI = FuncInfo->getFPSRSaveFI();
+  const int FXSRFI = FuncInfo->getFXSRSaveFI();
+  const int EIPCFI = FuncInfo->getEIPCSaveFI();
+  const int EIPSWFI = FuncInfo->getEIPSWSaveFI();
+  if (FPSRFI < 0 && FXSRFI < 0 && EIPCFI < 0 && EIPSWFI < 0)
+    return &MBB;
+
+  if (IntKind == RH850IntKind::EINested && EIPCFI >= 0 && EIPSWFI >= 0) {
+    BuildMI(MBB, InsertPos, DL, TII->get(RH850::DI));
+    BuildMI(MBB, InsertPos, DL, TII->get(RH850::LD32_w), RH850::R1)
+        .addFrameIndex(EIPSWFI)
+        .addImm(0);
+    BuildMI(MBB, InsertPos, DL, TII->get(RH850::LDSR))
+        .addReg(RH850::R1)
+        .addImm(1)
+        .addImm(0);
+    BuildMI(MBB, InsertPos, DL, TII->get(RH850::LD32_w), RH850::R1)
+        .addFrameIndex(EIPCFI)
+        .addImm(0);
+    BuildMI(MBB, InsertPos, DL, TII->get(RH850::LDSR))
+        .addReg(RH850::R1)
+        .addImm(0)
+        .addImm(0);
+  }
+
+  MachineBasicBlock *EpMBB = &MBB;
+  MachineBasicBlock::iterator EpPos = InsertPos;
+
+  if (FXSRFI >= 0) {
+    SmallVector<MachineInstr *, 128> WRReloads;
+    for (auto It = InsertPos; It != TermIt; ++It) {
+      if (It->getFlag(MachineInstr::FrameDestroy) &&
+          (It->getOpcode() == RH850::LDV_W ||
+           It->getOpcode() == RH850::LDV_W_LANE))
+        WRReloads.push_back(&*It);
+    }
+
+    MachineBasicBlock *RestoreFXUMBB =
+        MF.CreateMachineBasicBlock(MBB.getBasicBlock());
+    MachineBasicBlock *AfterFXUMBB =
+        MF.CreateMachineBasicBlock(MBB.getBasicBlock());
+    auto NextMBB = std::next(MBB.getIterator());
+    MF.insert(NextMBB, RestoreFXUMBB);
+    MF.insert(NextMBB, AfterFXUMBB);
+
+    AfterFXUMBB->splice(AfterFXUMBB->begin(), &MBB, InsertPos, MBB.end());
+    AfterFXUMBB->transferSuccessorsAndUpdatePHIs(&MBB);
+
+    // Guard FXU state restore against UCPOP when PSW.CU1 (bit 17) is clear.
+    BuildMI(&MBB, DL, TII->get(RH850::STSR), RH850::R1).addImm(5).addImm(0);
+    BuildMI(&MBB, DL, TII->get(RH850::SHR16_ri), RH850::R1)
+        .addReg(RH850::R1)
+        .addImm(17);
+    BuildMI(&MBB, DL, TII->get(RH850::ANDI32_ri), RH850::R1)
+        .addReg(RH850::R1)
+        .addImm(1);
+    BuildMI(&MBB, DL, TII->get(RH850::BEQ32)).addMBB(AfterFXUMBB);
+
+    BuildMI(RestoreFXUMBB, DL, TII->get(RH850::LD32_w), RH850::R1)
+        .addFrameIndex(FXSRFI)
+        .addImm(0);
+    BuildMI(RestoreFXUMBB, DL, TII->get(RH850::LDSR))
+        .addReg(RH850::R1)
+        .addImm(6)
+        .addImm(10);
+    for (MachineInstr *ReloadMI : WRReloads)
+      RestoreFXUMBB->splice(RestoreFXUMBB->end(), AfterFXUMBB,
+                            ReloadMI->getIterator());
+
+    MBB.addSuccessor(RestoreFXUMBB);
+    MBB.addSuccessor(AfterFXUMBB);
+    RestoreFXUMBB->addSuccessor(AfterFXUMBB);
+
+    EpMBB = AfterFXUMBB;
+    EpPos = AfterFXUMBB->begin();
+  }
+
+  if (FPSRFI >= 0) {
+    BuildMI(*EpMBB, EpPos, DL, TII->get(RH850::LD32_w), RH850::R1)
+        .addFrameIndex(FPSRFI)
+        .addImm(0);
+    BuildMI(*EpMBB, EpPos, DL, TII->get(RH850::LDSR))
+        .addReg(RH850::R1)
+        .addImm(6)
+        .addImm(0);
+  }
+
+  return EpMBB;
+}
+
 void RH850FrameLowering::emitPrologue(MachineFunction &MF,
                                       MachineBasicBlock &MBB) const {
   MachineFrameInfo &MFI = MF.getFrameInfo();
@@ -173,6 +479,7 @@ void RH850FrameLowering::emitPrologue(MachineFunction &MF,
   uint64_t VarArgsSaveSize =
       MF.getInfo<RH850MachineFunctionInfo>()->getVarArgsSaveSize();
   const RH850InstrInfo *TII = ST.getInstrInfo();
+  const RH850IntKind IntKind = getRH850InterruptKind(MF);
 
   MachineBasicBlock::iterator PrepareIt = MBB.end();
   for (auto It = MBB.begin(), End = MBB.end(); It != End; ++It) {
@@ -264,6 +571,7 @@ void RH850FrameLowering::emitPrologue(MachineFunction &MF,
                 MCCFIInstruction::createDefCfaRegister(
                     nullptr, TRI->getDwarfRegNum(RH850::R29, true)));
     }
+    emitISRPrologueSaves(MF, MBB, InsertPos, DL, TII, IntKind);
     return;
   }
 
@@ -286,6 +594,14 @@ void RH850FrameLowering::emitPrologue(MachineFunction &MF,
               MCCFIInstruction::createDefCfaRegister(
                   nullptr, TRI->getDwarfRegNum(RH850::R29, true)));
   }
+
+  // Advance past PEI FrameSetup CSR spills so R1 is saved before ISR transfers.
+  MachineBasicBlock::iterator AfterCSR = MBBI;
+  while (AfterCSR != MBB.end() &&
+         (AfterCSR->getFlag(MachineInstr::FrameSetup) ||
+          AfterCSR->isCFIInstruction() || AfterCSR->isDebugInstr()))
+    ++AfterCSR;
+  emitISRPrologueSaves(MF, MBB, AfterCSR, DL, TII, IntKind);
 }
 
 void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
@@ -309,23 +625,25 @@ void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
       break;
   }
 
-  auto emitInterruptReturn = [&]() {
-    if (IntKind == RH850IntKind::None || TermIt == MBB.end() ||
+  auto emitInterruptReturn = [&](MachineBasicBlock &RetMBB) {
+    if (IntKind == RH850IntKind::None || TermIt == RetMBB.end() ||
         TermIt->getOpcode() != RH850::RET_LP)
       return;
     DebugLoc DL = TermIt->getDebugLoc();
     if (IntKind == RH850IntKind::EIBank)
-      BuildMI(MBB, TermIt, DL, TII->get(RH850::RESBANK));
-    BuildMI(MBB, TermIt, DL,
+      BuildMI(RetMBB, TermIt, DL, TII->get(RH850::RESBANK));
+    BuildMI(RetMBB, TermIt, DL,
             TII->get(IntKind == RH850IntKind::FE ? RH850::FERET : RH850::EIRET));
-    MBB.erase(TermIt);
+    RetMBB.erase(TermIt);
   };
 
   const bool UseFP = hasFP(MF);
   if (DisposeIt != MBB.end()) {
     DebugLoc DL = DisposeIt->getDebugLoc();
+    MachineBasicBlock *EpMBB = emitISREpilogueRestores(
+        MF, MBB, DisposeIt, TermIt, DL, TII, IntKind);
     if (UseFP)
-      BuildMI(MBB, DisposeIt, DL, TII->get(RH850::MOV16_rr), RH850::R3)
+      BuildMI(*EpMBB, DisposeIt, DL, TII->get(RH850::MOV16_rr), RH850::R3)
           .addReg(RH850::R29);
     int64_t Mask = DisposeIt->getOperand(1).getImm();
     uint64_t CSRBytes = computeRH850List12Bytes(static_cast<uint32_t>(Mask));
@@ -335,40 +653,50 @@ void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
       if (LocalBytes <= 124 && (LocalBytes % 4) == 0) {
         Imm5 = static_cast<int64_t>(LocalBytes / 4);
       } else {
-        emitRH850StackAdjustment(MBB, DisposeIt, DL, TII,
+        emitRH850StackAdjustment(*EpMBB, DisposeIt, DL, TII,
                                  static_cast<int64_t>(LocalBytes));
       }
     }
     DisposeIt->getOperand(0).setImm(Imm5);
     if (VarArgsSaveSize > 0) {
-      emitRH850StackAdjustment(MBB, std::next(DisposeIt), DL, TII,
+      emitRH850StackAdjustment(*EpMBB, std::next(DisposeIt), DL, TII,
                                static_cast<int64_t>(VarArgsSaveSize));
-      emitInterruptReturn();
-    } else if (IntKind == RH850IntKind::None && TermIt != MBB.end() &&
+      emitInterruptReturn(*EpMBB);
+    } else if (IntKind == RH850IntKind::None && TermIt != EpMBB->end() &&
                TermIt->getOpcode() == RH850::RET_LP) {
       MachineInstrBuilder RetMIB =
-          BuildMI(MBB, DisposeIt, DL, TII->get(RH850::DISPOSE32_RET))
+          BuildMI(*EpMBB, DisposeIt, DL, TII->get(RH850::DISPOSE32_RET))
               .addImm(Imm5)
               .addImm(Mask);
       for (unsigned i = 2, e = DisposeIt->getNumOperands(); i != e; ++i)
         RetMIB.add(DisposeIt->getOperand(i));
-      MBB.erase(DisposeIt);
-      MBB.erase(TermIt);
+      EpMBB->erase(DisposeIt);
+      EpMBB->erase(TermIt);
     } else {
-      emitInterruptReturn();
+      emitInterruptReturn(*EpMBB);
     }
     return;
   }
 
   DebugLoc EpDL = (TermIt != MBB.end()) ? TermIt->getDebugLoc() : DebugLoc();
+  MachineBasicBlock::iterator BeforeCSR = TermIt;
+  while (BeforeCSR != MBB.begin()) {
+    auto Prev = std::prev(BeforeCSR);
+    if (Prev->getFlag(MachineInstr::FrameDestroy) || Prev->isDebugInstr())
+      BeforeCSR = Prev;
+    else
+      break;
+  }
+  MachineBasicBlock *EpMBB = emitISREpilogueRestores(
+      MF, MBB, BeforeCSR, TermIt, EpDL, TII, IntKind);
   if (UseFP)
-    BuildMI(MBB, TermIt, EpDL, TII->get(RH850::MOV16_rr), RH850::R3)
+    BuildMI(*EpMBB, TermIt, EpDL, TII->get(RH850::MOV16_rr), RH850::R3)
         .addReg(RH850::R29);
   uint64_t TotalStack = StackSize + VarArgsSaveSize;
   if (TotalStack != 0)
-    emitRH850StackAdjustment(MBB, TermIt, EpDL, TII,
+    emitRH850StackAdjustment(*EpMBB, TermIt, EpDL, TII,
                              static_cast<int64_t>(TotalStack));
-  emitInterruptReturn();
+  emitInterruptReturn(*EpMBB);
 }
 
 MachineBasicBlock::iterator RH850FrameLowering::eliminateCallFramePseudoInstr(

@@ -51,3 +51,22 @@ def CSR_RH850_ISR : CalleeSavedRegs<(add
 def CSR_RH850_ISR_BANK : CalleeSavedRegs<(add
   R20, R21, R22, R23, R24, R25, R26, R27, R28, R29
 )>;
+
+// Full ISR caller-context save set with G4MH FXU vector registers (+simd).
+def CSR_RH850_ISR_SIMD : CalleeSavedRegs<(add
+  CSR_RH850_ISR,
+  WR0, WR1, WR2, WR3, WR4, WR5, WR6, WR7,
+  WR8, WR9, WR10, WR11, WR12, WR13, WR14, WR15,
+  WR16, WR17, WR18, WR19, WR20, WR21, WR22, WR23,
+  WR24, WR25, WR26, WR27, WR28, WR29, WR30, WR31
+)>;
+
+// Banked EI interrupt save set with G4MH FXU vector registers (+simd).
+// Hardware register banks save only GPRs (r1,r2,r6..r19,r30,r31), not WR0..WR31.
+def CSR_RH850_ISR_BANK_SIMD : CalleeSavedRegs<(add
+  CSR_RH850_ISR_BANK,
+  WR0, WR1, WR2, WR3, WR4, WR5, WR6, WR7,
+  WR8, WR9, WR10, WR11, WR12, WR13, WR14, WR15,
+  WR16, WR17, WR18, WR19, WR20, WR21, WR22, WR23,
+  WR24, WR25, WR26, WR27, WR28, WR29, WR30, WR31
+)>;

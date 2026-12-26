@@ -16,6 +16,10 @@ class RH850MachineFunctionInfo : public MachineFunctionInfo {
   int VarArgsFrameIndex = 0;
   unsigned VarArgsSaveSize = 0;
   Register SRetReturnReg;
+  int FPSRSaveFI = -1;
+  int FXSRSaveFI = -1;
+  int EIPCSaveFI = -1;
+  int EIPSWSaveFI = -1;
 
 public:
   RH850MachineFunctionInfo(const Function &F, const TargetSubtargetInfo *STI)
@@ -36,6 +40,18 @@ public:
 
   Register getSRetReturnReg() const { return SRetReturnReg; }
   void setSRetReturnReg(Register Reg) { SRetReturnReg = Reg; }
+
+  int getFPSRSaveFI() const { return FPSRSaveFI; }
+  void setFPSRSaveFI(int FI) { FPSRSaveFI = FI; }
+
+  int getFXSRSaveFI() const { return FXSRSaveFI; }
+  void setFXSRSaveFI(int FI) { FXSRSaveFI = FI; }
+
+  int getEIPCSaveFI() const { return EIPCSaveFI; }
+  void setEIPCSaveFI(int FI) { EIPCSaveFI = FI; }
+
+  int getEIPSWSaveFI() const { return EIPSWSaveFI; }
+  void setEIPSWSaveFI(int FI) { EIPSWSaveFI = FI; }
 };
 
 } // end namespace llvm

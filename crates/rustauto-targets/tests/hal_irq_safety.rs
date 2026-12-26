@@ -779,3 +779,239 @@ fn main() {{
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+fn extract_rh850_isr_macros_section(src: &str) -> &str {
+    let start = src
+        .find("/// Generates an EI-level hardware interrupt trampoline")
+        .expect("find start of RH850 ISR macros section");
+    &src[start..]
+}
+
+#[test]
+fn rh850_isr_macros_compile_with_deny_docs_and_expand_expected_trampolines() {
+    let path = repo_root().join("crates/rustauto-rh850/src/lib.rs");
+    let src = fs::read_to_string(&path).expect("read crates/rustauto-rh850/src/lib.rs");
+    let macros_section = extract_rh850_isr_macros_section(&src);
+
+    // 1. Verify macro definitions compile cleanly under #![no_std] + #![deny(missing_docs)] + -D warnings.
+    let tmp = TempDir::new("rh850_isr_macros");
+    let lib_src = tmp.path.join("isr_macros_lib.rs");
+    let lib_rlib = tmp.path.join("libisr_macros.rlib");
+    let lib_harness = format!(
+        "#![no_std]\n\
+         #![deny(missing_docs)]\n\
+         #![deny(clippy::missing_safety_doc)]\n\
+         //! Test harness for RH850 ISR trampoline macros.\n\
+         {macros_section}\n"
+    );
+    fs::write(&lib_src, &lib_harness).expect("write isr_macros_lib.rs");
+
+    let rustc_lib = Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--crate-name=isr_macros_check",
+            "--crate-type=lib",
+            "-D",
+            "warnings",
+            "-o",
+        ])
+        .arg(&lib_rlib)
+        .arg(&lib_src)
+        .output()
+        .expect("run rustc on RH850 ISR macro harness");
+    assert!(
+        rustc_lib.status.success(),
+        "RH850 ISR macros failed #![no_std]/missing_docs check:\n{}",
+        String::from_utf8_lossy(&rustc_lib.stderr)
+    );
+
+    if clippy_driver_available() {
+        let clippy_lib = Command::new("clippy-driver")
+            .args([
+                "--edition=2024",
+                "--crate-name=isr_macros_check",
+                "--crate-type=lib",
+                "-D",
+                "warnings",
+                "-o",
+            ])
+            .arg(&lib_rlib)
+            .arg(&lib_src)
+            .output()
+            .expect("run clippy-driver on RH850 ISR macro harness");
+        assert!(
+            clippy_lib.status.success(),
+            "RH850 ISR macros failed clippy check:\n{}",
+            String::from_utf8_lossy(&clippy_lib.stderr)
+        );
+    }
+
+    // 2. Compile & execute macro expansion harness (replacing `core::arch::naked_asm!`
+    //    with a host capture macro and toggling `target_feature = "fpu"` via cfg flag)
+    //    to verify exact emitted trampoline assembly for all 5 ISR macros.
+    let capture_macros = macros_section
+        .replace("core::arch::naked_asm!", "capture_naked_asm!")
+        .replace("#[unsafe(naked)]\n", "")
+        .replace("#[unsafe(no_mangle)]\n", "")
+        .replace("target_feature = \"fpu\"", "feature = \"mock_fpu\"");
+
+    let expand_src = tmp.path.join("isr_expand_test.rs");
+    let expand_harness = format!(
+        r#"
+use std::cell::RefCell;
+
+thread_local! {{
+    static LAST_ASM: RefCell<Vec<&'static str>> = const {{ RefCell::new(Vec::new()) }};
+}}
+
+macro_rules! capture_naked_asm {{
+    ($($line:literal),+ , handler = sym $h:path $(,)?) => {{
+        let _ = $h as extern "C" fn();
+        LAST_ASM.with(|cell| {{
+            *cell.borrow_mut() = vec![$($line),+];
+        }});
+    }};
+}}
+
+{capture_macros}
+
+extern "C" fn dummy_handler() {{}}
+
+rh850_ei_isr!(pub isr_ei => dummy_handler);
+rh850_fe_isr!(pub isr_fe => dummy_handler);
+rh850_banked_isr!(pub isr_banked => dummy_handler);
+rh850_ei_nested_isr!(pub isr_nested => dummy_handler);
+rh850_ei_fxu_isr!(pub isr_fxu => dummy_handler);
+
+fn capture(f: unsafe extern "C" fn()) -> Vec<&'static str> {{
+    unsafe {{ f() }};
+    LAST_ASM.with(|cell| cell.borrow().clone())
+}}
+
+fn pos(asm: &[&str], needle: &str) -> usize {{
+    asm.iter()
+        .position(|&s| s == needle)
+        .unwrap_or_else(|| panic!("missing instruction `{{needle}}` in:\n{{asm:#?}}"))
+}}
+
+fn main() {{
+    let has_fpu = cfg!(feature = "mock_fpu");
+
+    // 1. rh850_ei_isr!
+    let ei = capture(isr_ei);
+    assert_eq!(ei.last().copied(), Some("eiret"));
+    let jarl_ei = pos(&ei, "jarl {{handler}}, r31");
+    if has_fpu {{
+        assert!(pos(&ei, "stsr 6, r1, 0") < jarl_ei);
+        assert!(pos(&ei, "ldsr r1, 6, 0") > jarl_ei);
+    }} else {{
+        assert!(!ei.contains(&"stsr 6, r1, 0"));
+        assert!(!ei.contains(&"ldsr r1, 6, 0"));
+    }}
+
+    // 2. rh850_fe_isr!
+    let fe = capture(isr_fe);
+    assert_eq!(fe.last().copied(), Some("feret"));
+    let jarl_fe = pos(&fe, "jarl {{handler}}, r31");
+    if has_fpu {{
+        assert!(pos(&fe, "stsr 6, r1, 0") < jarl_fe);
+        assert!(pos(&fe, "ldsr r1, 6, 0") > jarl_fe);
+    }} else {{
+        assert!(!fe.contains(&"stsr 6, r1, 0"));
+        assert!(!fe.contains(&"ldsr r1, 6, 0"));
+    }}
+
+    // 3. rh850_banked_isr!
+    let banked = capture(isr_banked);
+    let resbank_idx = pos(&banked, "resbank");
+    let eiret_idx = pos(&banked, "eiret");
+    assert!(resbank_idx < eiret_idx);
+    if has_fpu {{
+        let save_fpsr = pos(&banked, "stsr 6, r1, 0");
+        let jarl_b = pos(&banked, "jarl {{handler}}, r31");
+        let restore_fpsr = pos(&banked, "ldsr r1, 6, 0");
+        assert!(save_fpsr < jarl_b);
+        assert!(jarl_b < restore_fpsr);
+        assert!(restore_fpsr < resbank_idx);
+    }} else {{
+        assert!(!banked.contains(&"stsr 6, r1, 0"));
+        assert!(!banked.contains(&"ldsr r1, 6, 0"));
+    }}
+
+    // 4. rh850_ei_nested_isr!
+    let nested = capture(isr_nested);
+    let save_eipc = pos(&nested, "stsr 0, r6, 0");
+    let save_eipsw = pos(&nested, "stsr 1, r7, 0");
+    let ei_idx = pos(&nested, "ei");
+    let jarl_n = pos(&nested, "jarl {{handler}}, r31");
+    let di_idx = pos(&nested, "di");
+    let restore_eipsw = pos(&nested, "ldsr r7, 1, 0");
+    let restore_eipc = pos(&nested, "ldsr r6, 0, 0");
+    let eiret_n = pos(&nested, "eiret");
+    assert!(save_eipc < ei_idx && save_eipsw < ei_idx);
+    assert!(ei_idx < jarl_n && jarl_n < di_idx);
+    assert!(di_idx < restore_eipsw && restore_eipsw < restore_eipc && restore_eipc < eiret_n);
+    if has_fpu {{
+        assert!(pos(&nested, "stsr 6, r1, 0") < ei_idx);
+        assert!(pos(&nested, "ldsr r1, 6, 0") > di_idx);
+    }} else {{
+        assert!(!nested.contains(&"stsr 6, r1, 0"));
+        assert!(!nested.contains(&"ldsr r1, 6, 0"));
+    }}
+
+    // 5. rh850_ei_fxu_isr!
+    let fxu = capture(isr_fxu);
+    let psw_read = pos(&fxu, "stsr 5, r1, 0");
+    let cu1_shift = pos(&fxu, "shr 17, r1");
+    let cu1_mask = pos(&fxu, "andi 1, r1, r1");
+    let save_fxsr = pos(&fxu, "stsr 6, r2, 10");
+    let jarl_f = pos(&fxu, "jarl {{handler}}, r31");
+    let restore_fxsr = pos(&fxu, "ldsr r2, 6, 10");
+    let eiret_f = pos(&fxu, "eiret");
+    assert!(psw_read < cu1_shift && cu1_shift < cu1_mask && cu1_mask < save_fxsr);
+    assert!(save_fxsr < jarl_f && jarl_f < restore_fxsr && restore_fxsr < eiret_f);
+    assert_eq!(fxu.iter().filter(|s| s.starts_with("stv.w ")).count(), 128);
+    assert_eq!(fxu.iter().filter(|s| s.starts_with("ldv.w ")).count(), 128);
+    assert!(fxu.contains(&"stv.w 0, wr0, 0[r3]"));
+    assert!(fxu.contains(&"stv.w 3, wr31, 508[r3]"));
+    assert!(fxu.contains(&"ldv.w 1, 0[r3], wr0"));
+    assert!(fxu.contains(&"ldv.w 8, 508[r3], wr31"));
+    if has_fpu {{
+        assert!(pos(&fxu, "stsr 6, r1, 0") < psw_read);
+        assert!(pos(&fxu, "ldsr r1, 6, 0") > restore_fxsr);
+    }} else {{
+        assert!(!fxu.contains(&"stsr 6, r1, 0"));
+        assert!(!fxu.contains(&"ldsr r1, 6, 0"));
+    }}
+}}
+"#
+    );
+    fs::write(&expand_src, expand_harness).expect("write isr_expand_test.rs");
+
+    for (label, extra_args) in [
+        ("with_fpu", vec!["--cfg", "feature=\"mock_fpu\""]),
+        ("without_fpu", vec![]),
+    ] {
+        let exe = tmp.path.join(format!("isr_expand_{label}"));
+        let mut cmd = Command::new("rustc");
+        cmd.args(["--edition=2024", "-o"]).arg(&exe);
+        cmd.args(&extra_args);
+        cmd.arg(&expand_src);
+        let compile = cmd.output().expect("compile isr_expand_test.rs");
+        assert!(
+            compile.status.success(),
+            "RH850 ISR macro expansion test ({label}) failed to compile:\n{}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+
+        let run = Command::new(&exe)
+            .output()
+            .expect("execute isr_expand_test binary");
+        assert!(
+            run.status.success(),
+            "RH850 ISR macro expansion test ({label}) failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+}

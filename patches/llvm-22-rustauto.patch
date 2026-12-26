@@ -31,8 +31,8 @@ index e98592f62..327871497 100644
 +  let Spellings = [GCC<"interrupt">];
 +  let Subjects = SubjectList<[Function]>;
 +  let Args = [EnumArgument<"Interrupt", "InterruptType", /*is_string=*/true,
-+                           ["ei", "fe", "ei-bank", ""],
-+                           ["EI", "FE", "EIBank", "Generic"],
++                           ["ei", "fe", "ei-bank", "ei-nested", ""],
++                           ["EI", "FE", "EIBank", "EINested", "Generic"],
 +                           1>];
 +  let ParseKind = "Interrupt";
 +  let HasCustomParsing = 1;
@@ -622,7 +622,7 @@ new file mode 100644
 index 000000000..b71f5539a
 --- /dev/null
 +++ b/clang/lib/CodeGen/Targets/RH850.cpp
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,112 @@
 +//===- RH850.cpp ---------------------------------------------------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -721,6 +721,8 @@ index 000000000..b71f5539a
 +        Kind = "fe";
 +      else if (Attr->getInterrupt() == RH850InterruptAttr::EIBank)
 +        Kind = "ei-bank";
++      else if (Attr->getInterrupt() == RH850InterruptAttr::EINested)
++        Kind = "ei-nested";
 +      Fn->addFnAttr("interrupt", Kind);
 +    }
 +  }
