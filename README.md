@@ -20,7 +20,7 @@
 
 **RustAuto** pairs `rustc 1.100.1` with out-of-tree **LLVM 22 (`llvmorg-22.1.8`)** target backends—including MC direct ELF32/DWARF emission, assemblers, LLD target support, and native `llvm-objdump` disassemblers—for `no_std` safety-critical automotive firmware.
 
-- **Two Automotive Families, Four Targets**: Infineon **AURIX TriCore** (`TC1.6.2`, `TC1.8`) and Renesas **RH850** (`G3M`/`G3KH`, `G4MH`).
+- **Two Automotive Families, Six `#![no_std]` Targets (Ten Total)**: Infineon **AURIX TriCore** (`TC1.6.2`, `TC1.8`) and Renesas **RH850** (`G3M`/`G3KH`, `G4MH` in default ELF-EABI and opt-in native CC-RH `-mabi=ccrh` modes), plus four companion `std` targets.
 - **Commercial Compiler & Linker Parity**: Full EABI lowering (`byval` aggregates, large `sret`, stack-only varargs, dynamic `alloca` with FP), Small Data Area (`.sdata`/`.sbss`), `BranchRelaxation`, architecture ELF `e_flags`, and LLD long-branch thunks (`TriCoreLongThunk` / `RH850LongThunk`).
 - **Hardware-Native Execution**: Hardware FPU (`f32`/`f64`), DSP / 128-bit FXU FP-SIMD, hardware atomics (`cmpswap.w`/`swap.w` & `ldl`/`stc` LL/SC), virtualization (`+hv`), and hardware ISR ABIs (`svlcx`/`rslcx`/`rfe`, `eiret`/`feret`/`resbank`).
 - **Vendor Toolchain Interoperability**: Compatible with **AURIX Development Studio / TASKING / winIDEA** and **Renesas CS+ / e² studio / CC-RH**.
@@ -45,10 +45,12 @@ flowchart LR
 | :--- | :--- | :---: | :---: | :--- |
 | `tricore-tc162-unknown-none-eabi` | TriCore 1.6.2 (TC2xx / TC3xx) | `tc37x` | `0x100000` | Single-precision FPU (`+fpu`), CSA / ISR ABI, packed/fractional DSP, `-Oz` 16-bit codegen, `A0` SDA, QEMU `tc37x` |
 | `tricore-tc18-unknown-none-eabi` | TriCore 1.8 (TC4xx) | `tc49x` | `0x80000` | IEEE 754-2019 `f32`/`f64` DFPU (`+fpu`, `+dfpu`), `f16` conversions, native 64-bit `div64`/`rem64`/`msub`, `+hv`, `A0` SDA |
-| `rh850-g3m-unknown-none-eabi` | RH850 G3M / G3KH (F1x / U2A) | `rh850g3m` | `0x101501` | FPU (`+fpu`), ELF-EABI (verified CC-RH subset), compressed 16-bit codegen, `gp` SDA, `r29` FP, hardware ISR ABI |
-| `rh850-g4mh-unknown-none-eabi` | RH850 G4MH (U2x) | `rh850g4mh` | `0x301501` (`0x301505` FXU) | `f32`/`f64` FPU, ELF-EABI (verified CC-RH subset), 128-bit FXU FP-SIMD (`+simd`), virtualization (`+hv`), `CALLT`/`CTRET`, `gp` SDA, ISR ABI |
+| `rh850-g3m-unknown-none-eabi` | RH850 G3M / G3KH (F1x / U2A) | `rh850g3m` | `0x101501` | FPU (`+fpu`), ELF-EABI (default), compressed 16-bit codegen, `gp` SDA, `r29` FP, hardware ISR ABI |
+| `rh850-g4mh-unknown-none-eabi` | RH850 G4MH (U2x) | `rh850g4mh` | `0x301501` (`0x301505` FXU) | `f32`/`f64` FPU, ELF-EABI (default), 128-bit FXU FP-SIMD (`+simd`), virtualization (`+hv`), `CALLT`/`CTRET`, `gp` SDA, ISR ABI |
+| `rh850-g3m-unknown-none-ccrh` | RH850 G3M / G3KH (F1x / U2A) | `rh850g3m` | `0x101501` | FPU (`+fpu`), opt-in native Renesas CC-RH ABI (`-mabi=ccrh`: leading `_`, `r7:r8`, `r6` `sret`, `r7..r9` varargs), direct `lld` CC-RH linking |
+| `rh850-g4mh-unknown-none-ccrh` | RH850 G4MH (U2x) | `rh850g4mh` | `0x301501` (`0x301505` FXU) | `f32`/`f64` FPU, opt-in native Renesas CC-RH ABI (`-mabi=ccrh`), 128-bit FXU FP-SIMD (`+simd`), virtualization (`+hv`), direct `lld` CC-RH linking |
 
-All four `*-unknown-none-eabi` `#![no_std]` Rust targets ship `core`, `alloc`, `compiler_builtins`, software 64-bit atomics (`rustauto-atomic64`), direct ELF32/DWARF linking via `rust-lld`, and native `llvm-objdump` disassembly. Four companion `*-unknown-rustauto-eabi` targets (`target_os = "rustauto"`, `LinkSelfContainedDefault::True`) additionally ship full target `std`, `unwind`, `panic_unwind`, `panic_abort`, and self-contained `crt0.o`/`libc.a`/`libm.a`/`libunwind.a`/`default.ld` backed by the generic Itanium DWARF unwinder (`runtime/c/src/unwind_core.cpp`, with TC1.8 `PCXI.UL` bit 20 vs TC1.6.2 bit 22) — verified live on **AURIX TC4D9XP** silicon (`hil-tc4d9-std.py`, **10/10 PASS**), on QEMU `tc37x` (`std_unwind_test.rs`, `panic=unwind` & `-C panic=abort`, `d2=85 == host=85`, zero `-L` flags), and ELF/DWARF-verified on all 4 targets. The staged `rustc` toolchain also includes host `std` and `proc_macro` so Cargo `build.rs` scripts and procedural macros run natively.
+All six `#![no_std]` Rust targets (four `*-unknown-none-eabi` plus two opt-in CC-RH `rh850-*-unknown-none-ccrh` targets) ship `core`, `alloc`, `compiler_builtins`, `profiler_builtins`, software 64-bit atomics (`rustauto-atomic64`), target HAL crates, direct ELF32/DWARF linking via `rust-lld` (including direct linking of Renesas CC-RH `R_V850_PC9` / `100` and `R_V850_PC16U` / `95` relocations), and native `llvm-objdump` disassembly. Four companion `*-unknown-rustauto-eabi` targets (`target_os = "rustauto"`, `LinkSelfContainedDefault::True`, 10 Rust targets total) additionally ship full target `std`, `unwind`, `panic_unwind`, `panic_abort`, and self-contained `crt0.o`/`libc.a`/`libm.a`/`libunwind.a`/`default.ld` backed by the generic Itanium DWARF unwinder (`runtime/c/src/unwind_core.cpp`, with TC1.8 `PCXI.UL` bit 20 vs TC1.6.2 bit 22) — verified live on **AURIX TC4D9XP** silicon (`hil-tc4d9-std.py`, **10/10 PASS**), on QEMU `tc37x` (`std_unwind_test.rs`, `panic=unwind` & `-C panic=abort`, `d2=85 == host=85`, zero `-L` flags), and ELF/DWARF-verified on all 4 targets. The staged `rustc` toolchain also includes host `std` and `proc_macro` so Cargo `build.rs` scripts and procedural macros run natively.
 
 ### Standalone C11 / C++17 & Multilibs (`lib/clang-runtimes/multilib.yaml`)
 
@@ -78,7 +80,7 @@ Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream
 | **Rust `std` & `panic=unwind`** (`hil-tc4d9-std.py`) | **10/10 PASS** | Collections `1489`, 64B `alloc`, `Mutex`/`RwLock`/`OnceLock`/`TLS` `176`, `println!`, LIFO `Drop` `0x321`, `resume_unwind` `99`, 40× CSA `20`, `f64` DFPU `63` |
 | **Dual-Core `std` SMP HIL** (`hil-tc4d9-std-smp.py`) | **12/12 PASS** | Live `CPU0+CPU1`: `Mutex` `4000`, `RwLock` `2000`, `OnceLock` `0x777`, `TLS` `101`/`202`, heap `64`/`64`, `catch_unwind` `210`/`2100` (`DIV`/`DIV.U` `1H` fix) |
 | **Vendor Baseline** (`bench-vendor.py`) | **PASS** | Live TC4D9XP vs **AURIX GCC 11.3.1 `-O2`** (`645,741` cyc, `970 B`): Clang `-O2` **`-35.5%`** (`416,718` cyc, **1.55×** faster, **`1,526 B`**), `rustc -O2` **`-33.7%`** (`427,819` cyc, **1.51×** faster, **`1,810 B`**), Clang `-Oz` **`-10.3%`** (`579,355` cyc, `1,064 B`), `rustc -Oz` **`-9.2%`** (`586,065` cyc, `1,538 B`); G4MH Clang `-O2` **`1,242 B` (-14.6%)** / `-Oz` **`956 B` (-34.3%)** vs **CC-RH `-Ospeed`** in [BENCHMARKS.md](qualification/BENCHMARKS.md) |
-| **3-Way Vendor ABI Interop** (`test-vendor-abi.py`) | **10/10 PASS** | Live TC4D9XP **AURIX GCC 11.3.1** + RustAuto Clang + `rustc` (`tricore-elf-ld --mcpu=tc18`); RH850 **CC-RH V2.08.00** 6/6 compat + 4/4 deltas in [ABI_INTEROP.md](qualification/ABI_INTEROP.md) |
+| **3-Way Vendor ABI Interop** (`test-vendor-abi.py`) | **10/10 PASS** | Live TC4D9XP **AURIX GCC 11.3.1** + RustAuto Clang + `rustc` (`tricore-elf-ld --mcpu=tc18`); RH850 **CC-RH V2.08.00** 6/6 compat + 4/4 `-mabi=ccrh` parity + direct `lld` link in [ABI_INTEROP.md](qualification/ABI_INTEROP.md) |
 | **iLLD / TASKING Interop** (`test-illd-interop.py`) | **10/10 PASS** | Live TC4D9XP `IfxCpu_IntrinsicsRustAuto.h`, `A0`/`A1`/`A8`/`A9`, bidirectional `aurixgcc` ↔ `ld.lld` (`KB-008`), `magic=0x111d4d90`, `mask=0x3ff`, `aurix-tc4dx-illd.ld`, `lsl-to-ld.py` v2 |
 | **ISO 26262-6 MC/DC** (`test-mcdc.py`) | **100.00% PASS** | Live TC4D9XP C11 Raw Profile v10 (`libclang_rt.profile.a`) **100.00%** MC/DC; QEMU `tc37x` C11 `100.00%`/`66.67%` & Rust `#![no_std]` `100.00%` |
 
@@ -103,7 +105,7 @@ Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream
 | Full / Thin / Cross-Lang LTO | **PASS** | C11, C++17 (`-flto`/`-flto=thin`), and Rust+C (`-C linker-plugin-lto`) on QEMU `tc37x` + RH850 |
 | Turnkey CMake & Cargo FFI | **PASS** | CMake toolchain files (`tc37x`/`tc49x`/`g3m`/`g4mh`) + mixed Rust+C+C++17 Cargo demo |
 | Target `std` & `panic=unwind` (`KB-005`) | **PASS (TC4D9XP + QEMU `tc37x`)** | Live **AURIX TC4D9XP** silicon (`10/10 PASS`, TC1.8 `PCXI.UL` bit-20 fix) + all 4 `*-unknown-rustauto-eabi` ELF/DWARF clean + QEMU `tc37x` `d2=85 == host=85` + Cargo `std` demo (`d2=66`) + mixed Rust/C++17 unwind (`d2=91`) |
-| Packaging & Reproducibility | **PASS** | Turnkey toolchain (`rustc`, `clang`/`clang++`, `lld`, 5 multilibs, 8 Rust targets), SHA-256 release archive |
+| Packaging & Reproducibility | **PASS** | Turnkey toolchain (`rustc`, `clang`/`clang++`, `lld`, 5 multilibs, 10 Rust targets), SHA-256 release archive |
 
 ## Quickstart
 
@@ -150,7 +152,7 @@ make bootstrap-compiler   # Runs make build-llvm (build/llvm-rustc) followed by 
 ### 4. Toolchain Staging & Verification
 
 ```bash
-make install-toolchain    # Stage rustc + clang/clang++ + lld + 4 Rust sysroots + 5 C/C++ multilibs
+make install-toolchain    # Stage rustc + clang/clang++ + lld + 6 no_std + 4 std Rust sysroots + 5 C/C++ multilibs
 make test-standalone-c    # Standalone C11/C++17 (RTTI, setjmp, multi-core errno/locks, all 5 multilibs)
 make test-std             # Target std & panic=unwind across all 4 *-unknown-rustauto-eabi targets + QEMU tc37x
 make test-std-cpp-interop # Mixed Rust std panic=unwind + C++17 throw/catch & RAII cleanup on QEMU tc37x
@@ -224,7 +226,7 @@ RustAuto/
     ├── sync-upstream.sh        # Clone pinned LLVM 22 / rustc, apply patches, wire symlinks
     ├── build-llvm.sh           # Configure & build out-of-tree LLVM 22 (build/llvm-rustc)
     ├── build-rustc.sh          # Generate bootstrap.toml & build stage-1 rustc
-    ├── install-toolchain.sh    # Stage turnkey toolchain + 4-target sysroots
+    ├── install-toolchain.sh    # Stage turnkey toolchain + 6 no_std / 4 std sysroots
     ├── package-release.sh      # Build reproducible release archive + SHA-256 manifest
     ├── hil-tc4d9*.py           # RAM-only AURIX TC4D9XP HIL runners (base/ext/hv/DWARF)
     └── hil-u2b24e.py           # RAM-only RH850/U2B24E HIL runner (dry-run/winIDEA/GDB)
@@ -239,7 +241,7 @@ RustAuto/
 | Architecture | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Compiler pipeline, direct ELF32/DWARF emission & LLD design |
 | Roadmap | [docs/ROADMAP.md](docs/ROADMAP.md) | Engineering milestones and qualification roadmap |
 | TriCore ABI | [docs/abi/TRICORE_EABI.md](docs/abi/TRICORE_EABI.md) | Split register file, CSA, EABI, DWARF & atomics |
-| RH850 ABI | [docs/abi/RH850_ABI.md](docs/abi/RH850_ABI.md) | ELF-EABI profile, verified CC-RH subset & divergences, G3M/G4MH |
+| RH850 ABI | [docs/abi/RH850_ABI.md](docs/abi/RH850_ABI.md) | ELF-EABI (default) & opt-in native CC-RH (`-mabi=ccrh`) ABI, direct `lld` interop, G3M/G4MH |
 | ABI Interop | [qualification/ABI_INTEROP.md](qualification/ABI_INTEROP.md) | Verified 3-way TriCore vendor interop & RH850 CC-RH vs ELF-EABI matrix |
 | Qualification | [qualification/TCL_PLAN.md](qualification/TCL_PLAN.md) | ISO 26262-8 Clause 11 qualification plan |
 | Qualification Report | [qualification/QUALIFICATION_REPORT.md](qualification/QUALIFICATION_REPORT.md) | Consolidated `v0.4.0` ISO 26262-8 evidence summary & RH850 blocker status |

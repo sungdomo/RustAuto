@@ -8,17 +8,19 @@ This Safety Manual defines the verified toolchain configuration, mandatory compi
 - **Backend / Code Generator**: LLVM `llvmorg-22.1.8` with out-of-tree `TriCore` and `RH850` backends (`llvm-targets/TriCore`, `llvm-targets/RH850`).
 - **Linker**: Upstream LLD (`LLD 22.1.8`, installed as `rust-lld`) with TriCore (`EM_TRICORE = 44`, `EF_TRICORE_*`, `R_TRICORE_24REL` long-branch thunks, Infineon/GNU-aligned `R_TRICORE_16SM=5`/`16SB=48`/`HI=6`/`LO=7`/`LO2=8`/`18ABS=9`/`15REL=11`/`16OFF=19`/`8ABS=20`/`16ABS=21`/`RELAX=82`, RustAuto-only `16S2=83`/`16S3=84`, `R_TRICORE_PCXI=85`) and RH850 (`EM_V800 = 36`, `EF_RH850_ABI`) support (`patches/llvm-22-rustauto.patch`).
 - **Supported Targets**:
-  - `#![no_std]` + `panic=abort` (zero-overhead safety baseline):
+  - `#![no_std]` + `panic=abort` (zero-overhead safety baseline, 6 targets):
     - `tricore-tc162-unknown-none-eabi` (Infineon AURIX TC2xx / TC3xx, `-mcpu=tc37x`, `+tc162,+fpu`, `EF_TRICORE_V1_6_2 = 0x100000`)
     - `tricore-tc18-unknown-none-eabi` (Infineon AURIX TC4xx, `-mcpu=tc49x`, `+tc18,+fpu,+dfpu,+hv`, `EF_TRICORE_V1_8 = 0x80000`)
     - `rh850-g3m-unknown-none-eabi` (Renesas RH850/F1x, `-mcpu=rh850g3m`, `+g3m,+fpu`)
     - `rh850-g4mh-unknown-none-eabi` (Renesas RH850/U2x / E2x, `-mcpu=rh850g4mh`, `+g4mh,+fpu,+hv`; `+simd` is opt-in for FXU-equipped cores such as PE0/PE2 via `-mcpu=rh850g4mh-fxu` or `-C target-feature=+simd`)
-  - Target `std` + `panic=unwind` (`target_os = "rustauto"`, self-contained `crt0.o`/`libc.a`/`libm.a`/`libunwind.a`/`default.ld`, also supports `-C panic=abort`):
+    - `rh850-g3m-unknown-none-ccrh` (Renesas RH850/F1x, opt-in native CC-RH ABI, `-mcpu=rh850g3m`, `+g3m,+fpu`, `0x101501`)
+    - `rh850-g4mh-unknown-none-ccrh` (Renesas RH850/U2x / E2x, opt-in native CC-RH ABI, `-mcpu=rh850g4mh`, `+g4mh,+fpu,+hv`, `0x301501`)
+  - Target `std` + `panic=unwind` (`target_os = "rustauto"`, self-contained `crt0.o`/`libc.a`/`libm.a`/`libunwind.a`/`default.ld`, also supports `-C panic=abort`, 4 targets; 10 Rust targets total):
     - `tricore-tc162-unknown-rustauto-eabi` (`tc37x`, `0x100000`)
     - `tricore-tc18-unknown-rustauto-eabi` (`tc49x`, `0x80000`)
     - `rh850-g3m-unknown-rustauto-eabi` (`rh850g3m`, `0x101501`)
     - `rh850-g4mh-unknown-rustauto-eabi` (`rh850g4mh`, `0x301501`)
-- **Sysroot Crates**: `core`, `compiler_builtins`, and `alloc` on `*-unknown-none-eabi`; full `std`, `unwind`, `panic_unwind`, and `panic_abort` on `*-unknown-rustauto-eabi` built from pinned upstream Rust `1.100.1` sources.
+- **Sysroot Crates**: `core`, `compiler_builtins`, and `alloc` on `*-unknown-none-eabi` and `rh850-*-unknown-none-ccrh`; full `std`, `unwind`, `panic_unwind`, and `panic_abort` on `*-unknown-rustauto-eabi` built from pinned upstream Rust `1.100.1` sources.
 
 ## 2. Mandatory Safety Build Configuration
 
@@ -26,7 +28,7 @@ Safety-related projects **MUST**:
 1. Build with `#![no_std]` and `-C panic=abort` (unwinding across C/AUTOSAR ISR or CSA boundaries is unsupported).
 2. Explicitly select overflow semantics:
    - Default debug/safety checks (`-C overflow-checks=yes`), OR explicitly document wrapping arithmetic where wraparound is intended (`wrapping_*`).
-3. Verify across the same optimization level (`-C opt-level=0`, `-C opt-level=2`, or `-C opt-level=z`) used for target certification (`test-opt-levels` covers all 4 targets x 3 optimization levels).
+3. Verify across the same optimization level (`-C opt-level=0`, `-C opt-level=2`, or `-C opt-level=z`) used for target certification (`test-opt-levels` covers all 6 `#![no_std]` targets x 3 optimization levels).
 4. Enable reproducible and stack-budget metadata flags in safety releases:
    - `--remap-path-prefix=$(pwd)=/src` (bit-identical output verified via `cmp -s`)
    - `-Z emit-stack-sizes` (`.stack_sizes` emission for static worst-case stack budgeting)
@@ -110,7 +112,7 @@ Verified on physical **Infineon AURIX TriBoard TC4X9 (`TC4D9XP`, `CPU_ID = 0x00c
 | Rust `std` & `panic=unwind` HIL (`hil-tc4d9-std.py`) | **10/10 PASS** (`core_id=0`, `Vec`/`Box`/`HashMap`/`BTreeMap` `1489`, 64B `alloc`, `Mutex`/`RwLock`/`OnceLock`/`TLS` `176`, `println!`, LIFO `Drop` `catch_unwind` `0x321`, `resume_unwind` `99`, 40× >32-CSA loop `20`, `f64` DFPU `63`; TC1.8 `PCXI.UL` bit-20 fix verified) |
 | Dual-Core `CPU0+CPU1` Rust `std` SMP HIL (`hil-tc4d9-std-smp.py`) | **12/12 PASS** (`core_id` `0`/`1`, `Mutex` `4000`, `RwLock` `2000`, `OnceLock` `0x777`, per-core `thread_local!` `101`/`202`, concurrent `Box`/`Vec` heap `64`/`64`, concurrent `catch_unwind`+`Drop` `210`/`2100`; `DIV`/`DIV.U` `Inst{19-16}=0x1` fix verified) |
 | Vendor Baseline (`bench-vendor.py`, see `BENCHMARKS.md`) | **PASS** (TC4D9XP vs **AURIX GCC 11.3.1 `-O2`** `645,741 cyc` / `970 B`: Clang `-O2` **`416,718 cyc` (-35.5%, 1.55×, `1,526 B`)**, `rustc -O2` **`427,819 cyc` (-33.7%, 1.51×, `1,810 B`)**, Clang `-Oz` **`579,355 cyc` (-10.3%, `1,064 B`)**, `rustc -Oz` **`586,065 cyc` (-9.2%, `1,538 B`)**, 4/4 bit-exact checksums; G4MH size vs **CC-RH V2.08.00** `-Ospeed` `1,454 B`: Clang `-O2` **`1,242 B` (-14.6%)**, Clang `-Oz` **`956 B` (-34.3%)**, `rustc -O2` `1,524 B`, `rustc -Oz` **`1,398 B` (-3.9%)**) |
-| 3-Way Vendor ABI Interop (`test-vendor-abi.py`, see `ABI_INTEROP.md`) | **10/10 PASS** (Live TC4D9XP **AURIX GCC 11.3.1** + RustAuto Clang + `rustc` linked via `tricore-elf-ld --mcpu=tc18`; RH850 **CC-RH V2.08.00** 6/6 compat + 4/4 deltas asserted) |
+| 3-Way Vendor ABI Interop (`test-vendor-abi.py`, see `ABI_INTEROP.md`) | **10/10 PASS** (Live TC4D9XP **AURIX GCC 11.3.1** + RustAuto Clang + `rustc` linked via `tricore-elf-ld --mcpu=tc18`; RH850 **CC-RH V2.08.00** 6/6 compat + 4/4 `-mabi=ccrh` parity + direct `lld` `R_V850_PC9` (`100`) link) |
 | iLLD / TASKING Interop (`test-illd-interop.py`) | **10/10 PASS** (Live TC4D9XP `magic=0x111d4d90`, `mask=0x3ff`; QEMU `tc37x` 10/10; `aurix-tc4dx-illd.ld` + `lsl-to-ld.py` v2 self-test + bidirectional `aurixgcc` ↔ `ld.lld` Step 5a/5b) |
 | ISO 26262-6 MC/DC Coverage (`test-mcdc.py`) | **100.00% PASS** (Live TC4D9XP C11 `100.00%` MC/DC; QEMU `tc37x` C11 `100.00%` / `66.67%` neg + Rust `#![no_std]` `100.00%`; RH850 G4MH ELF link) |
 | Static Stack & Call-Graph Analyzer (`test-stack-analyzer`) | **PASS** (`rustauto-stack-analyzer` v2: disasm prologue fallback, ISR preemption-priority nesting + TriCore CSA accounting, zero-dep JSON `--config`/`--isr`/`stack_overrides`; TriCore `152 B` / `6` CSA, RH850 `160 B`, negative budget & strict checks) |

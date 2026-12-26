@@ -21,3 +21,15 @@ rustflags = [
   "-C", "link-arg=-Tdefault.ld",
   "-C", "link-arg=-l:start.o",
 ]
+
+[target.rh850-g3m-unknown-none-ccrh]
+rustflags = [
+  "-C", "link-arg=-Tdefault.ld",
+  "-C", "link-arg=-l:start.o",
+]
+
+[target.rh850-g4mh-unknown-none-ccrh]
+rustflags = [
+  "-C", "link-arg=-Tdefault.ld",
+  "-C", "link-arg=-l:start.o",
+]

@@ -8,6 +8,8 @@ NOSTD_TARGETS=(
   tricore-tc18-unknown-none-eabi
   rh850-g3m-unknown-none-eabi
   rh850-g4mh-unknown-none-eabi
+  rh850-g3m-unknown-none-ccrh
+  rh850-g4mh-unknown-none-ccrh
 )
 
 STD_TARGETS=(

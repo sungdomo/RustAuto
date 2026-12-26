@@ -127,7 +127,7 @@ test-fpu: test-link ## Verify FPU/DFPU codegen and execution
 	$(LLVM_DWARFDUMP) --verify build/rustc/tricore_fpu_exec.elf
 	@echo "Hardware FPU (+fpu) and interrupt tests passed for TriCore and RH850."
 
-test-opt-levels: build-sysroot ## Verify -O0/-O2/-Oz optimization matrix across all 4 targets
+test-opt-levels: build-sysroot ## Verify -O0/-O2/-Oz optimization matrix across all 6 targets
 	@mkdir -p build/rustc/opt_matrix
 	@set -e; for spec in $(TARGET_SPECS); do \
 		tgt="$${spec%%:*}"; rest="$${spec#*:}"; expected="$${rest%%:*}"; \
@@ -139,7 +139,7 @@ test-opt-levels: build-sysroot ## Verify -O0/-O2/-Oz optimization matrix across 
 			readelf -h build/rustc/opt_matrix/core_$$tgt-O$$opt.o | grep -q "$$expected"; \
 		done; \
 	done
-	@echo "Optimization matrix (-O0, -O2, -Oz) passed across all 4 targets."
+	@echo "Optimization matrix (-O0, -O2, -Oz) passed across all 6 targets."
 
 test-opt-size: test-link test-fpu ## Verify code-size compression (-Oz) & scheduler output
 	@mkdir -p build/rustc
