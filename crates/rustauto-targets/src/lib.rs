@@ -1,6 +1,8 @@
 pub mod catalog;
 pub mod cli;
 pub mod json;
+pub mod self_test;
+pub mod sha256;
 
 use catalog::{allowed_arch_cpu_summary, lookup_arch_cpu, lookup_target};
 use json::{JsonValue, parse_json};
@@ -783,12 +785,34 @@ impl SafetyProfile {
             )),
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Debug => "debug",
+            Self::Integration => "integration",
+            Self::Release => "release",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SafetyCheckConfig {
     pub profile: SafetyProfile,
     pub allow_no_overflow_checks: bool,
+    pub ack_host_only_target: bool,
+    pub audit_manifest: Option<PathBuf>,
+}
+
+fn parse_env_bool(var_name: &str) -> Result<bool, String> {
+    match env::var(var_name) {
+        Ok(val) => Ok(matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )),
+        Err(env::VarError::NotPresent) => Ok(false),
+        Err(env::VarError::NotUnicode(_)) => Err(format!("{var_name} contains invalid UTF-8")),
+    }
 }
 
 impl SafetyCheckConfig {
@@ -801,21 +825,62 @@ impl SafetyCheckConfig {
             }
         };
 
-        let allow_no_overflow_checks = match env::var("RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS") {
-            Ok(val) => matches!(
-                val.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            ),
-            Err(env::VarError::NotPresent) => false,
+        let allow_no_overflow_checks = parse_env_bool("RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS")?;
+        let ack_host_only_target = parse_env_bool("RUSTAUTO_ACK_HOST_ONLY_TARGET")?;
+
+        let audit_manifest = match env::var("RUSTAUTO_AUDIT_MANIFEST") {
+            Ok(val) => {
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(trimmed))
+                }
+            }
+            Err(env::VarError::NotPresent) => None,
             Err(env::VarError::NotUnicode(_)) => {
-                return Err("RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS contains invalid UTF-8".to_string());
+                return Err("RUSTAUTO_AUDIT_MANIFEST contains invalid UTF-8".to_string());
             }
         };
 
         Ok(Self {
             profile,
             allow_no_overflow_checks,
+            ack_host_only_target,
+            audit_manifest,
         })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompilerKind {
+    Rustc,
+    ClangC,
+    ClangCxx,
+}
+
+impl CompilerKind {
+    pub fn detect(compiler: &str) -> Self {
+        let name = Path::new(compiler)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(compiler)
+            .to_ascii_lowercase();
+        if name.starts_with("clang++") || name.starts_with("g++") || name == "c++" {
+            Self::ClangCxx
+        } else if name.starts_with("clang") || name.starts_with("gcc") || name == "cc" {
+            Self::ClangC
+        } else {
+            Self::Rustc
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rustc => "rustc",
+            Self::ClangC => "clang",
+            Self::ClangCxx => "clang++",
+        }
     }
 }
 
@@ -825,23 +890,69 @@ pub enum ValidationOutcome {
     Passed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationReport {
+    pub outcome: ValidationOutcome,
+    pub compiler_kind: CompilerKind,
+    pub target: Option<String>,
+    pub safety_profile: SafetyProfile,
+    pub effective_profile: &'static str,
+    pub validated_flags: Vec<String>,
+    pub active_opt_outs: Vec<String>,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+impl ValidationReport {
+    pub fn bypassed(compiler_kind: CompilerKind, safety_profile: SafetyProfile) -> Self {
+        Self {
+            outcome: ValidationOutcome::Bypassed,
+            compiler_kind,
+            target: None,
+            safety_profile,
+            effective_profile: "bypassed",
+            validated_flags: Vec::new(),
+            active_opt_outs: Vec::new(),
+            warnings: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    pub fn is_passed(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
 const MAX_RESPONSE_FILE_DEPTH: usize = 8;
 const MAX_RESPONSE_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_EXPANDED_ARGS: usize = 16_384;
 
-pub fn is_safety_target(target: &str) -> bool {
-    let normalized = if target.ends_with(".json") {
+fn normalize_target_name(target: &str) -> &str {
+    if target.ends_with(".json") {
         Path::new(target)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or(target)
     } else {
         target
-    };
+    }
+}
+
+pub fn is_safety_target(target: &str) -> bool {
+    let normalized = normalize_target_name(target);
     if let Some(entry) = lookup_target(normalized) {
         return entry.validation_profile == ValidationProfile::SafetyNoStd;
     }
     normalized.ends_with("-unknown-none-eabi") || normalized.ends_with("-unknown-none-ccrh")
+}
+
+pub fn is_host_only_target(target: &str) -> bool {
+    normalize_target_name(target).starts_with("rh850-")
+}
+
+pub fn is_clang_safety_target(target: &str) -> bool {
+    let normalized = normalize_target_name(target);
+    normalized.starts_with("tricore-") || normalized.starts_with("rh850-")
 }
 
 fn expand_response_file(
@@ -937,7 +1048,34 @@ pub fn validate_rustc_args<S: AsRef<str>>(
     args: &[S],
     config: &SafetyCheckConfig,
 ) -> Result<ValidationOutcome, Vec<String>> {
-    let expanded_args = expand_rustc_args(args).map_err(|err| vec![err])?;
+    let report = validate_rustc_args_detailed(args, config);
+    if report.errors.is_empty() {
+        Ok(report.outcome)
+    } else {
+        Err(report.errors)
+    }
+}
+
+pub fn validate_rustc_args_detailed<S: AsRef<str>>(
+    args: &[S],
+    config: &SafetyCheckConfig,
+) -> ValidationReport {
+    let expanded_args = match expand_rustc_args(args) {
+        Ok(v) => v,
+        Err(err) => {
+            return ValidationReport {
+                outcome: ValidationOutcome::Passed,
+                compiler_kind: CompilerKind::Rustc,
+                target: None,
+                safety_profile: config.profile,
+                effective_profile: config.profile.as_str(),
+                validated_flags: Vec::new(),
+                active_opt_outs: Vec::new(),
+                warnings: Vec::new(),
+                errors: vec![err],
+            };
+        }
+    };
 
     let mut target: Option<String> = None;
     let mut is_proc_macro = false;
@@ -946,8 +1084,9 @@ pub fn validate_rustc_args<S: AsRef<str>>(
     let mut overflow_checks: Option<bool> = None;
     let mut debug_assertions: Option<bool> = None;
     let mut debuginfo_enabled = false;
-    let mut has_remap_path_prefix = false;
+    let mut remap_path_prefixes: Vec<String> = Vec::new();
     let mut emit_stack_sizes = false;
+    let mut disallowed_z_flags: Vec<String> = Vec::new();
 
     let mut apply_codegen = |opt: &str| {
         let (key, val) = match opt.split_once('=') {
@@ -999,6 +1138,8 @@ pub fn validate_rustc_args<S: AsRef<str>>(
                 Some(v) => parse_rustc_bool(v).unwrap_or(false),
                 None => true,
             };
+        } else {
+            disallowed_z_flags.push(opt.to_string());
         }
     };
 
@@ -1016,7 +1157,7 @@ pub fn validate_rustc_args<S: AsRef<str>>(
         ) || arg.starts_with("--print=")
             || arg.starts_with("--explain=")
         {
-            return Ok(ValidationOutcome::Bypassed);
+            return ValidationReport::bypassed(CompilerKind::Rustc, config.profile);
         }
 
         if arg == "--target" {
@@ -1055,6 +1196,7 @@ pub fn validate_rustc_args<S: AsRef<str>>(
                 i += 2;
                 continue;
             }
+            apply_z("");
         } else if let Some(opt) = arg.strip_prefix("-Z") {
             apply_z(opt);
         } else if arg == "-O" {
@@ -1062,34 +1204,43 @@ pub fn validate_rustc_args<S: AsRef<str>>(
         } else if arg == "-g" {
             apply_codegen("debuginfo=2");
         } else if arg == "--remap-path-prefix" {
-            if expanded_args.get(i + 1).is_some() {
-                has_remap_path_prefix = true;
+            if let Some(next) = expanded_args.get(i + 1) {
+                remap_path_prefixes.push(next.clone());
                 i += 2;
                 continue;
             }
-        } else if arg.starts_with("--remap-path-prefix=") {
-            has_remap_path_prefix = true;
+        } else if let Some(val) = arg.strip_prefix("--remap-path-prefix=") {
+            remap_path_prefixes.push(val.to_string());
         }
 
         i += 1;
     }
 
     if is_proc_macro {
-        return Ok(ValidationOutcome::Bypassed);
+        return ValidationReport::bypassed(CompilerKind::Rustc, config.profile);
     }
 
     let Some(target_val) = target.as_deref() else {
-        return Ok(ValidationOutcome::Bypassed);
+        return ValidationReport::bypassed(CompilerKind::Rustc, config.profile);
     };
 
     if !is_safety_target(target_val) {
-        return Ok(ValidationOutcome::Bypassed);
+        return ValidationReport::bypassed(CompilerKind::Rustc, config.profile);
     }
 
     let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let mut validated_flags = Vec::new();
+    let mut active_opt_outs = Vec::new();
+
+    for z_flag in &disallowed_z_flags {
+        errors.push(format!(
+            "unqualified unstable flag '-Z {z_flag}' is disallowed for safety target '{target_val}'; only '-Z emit-stack-sizes' is permitted (see qualification/SAFETY_MANUAL.md Section 2)"
+        ));
+    }
 
     match panic_strategy.as_deref() {
-        Some("abort") => {}
+        Some("abort") => validated_flags.push("-C panic=abort".to_string()),
         Some(other) => errors.push(format!(
             "target '{target_val}' requires '-C panic=abort', got '-C panic={other}' (see qualification/SAFETY_MANUAL.md Section 2)"
         )),
@@ -1103,6 +1254,8 @@ pub fn validate_rustc_args<S: AsRef<str>>(
         errors.push(format!(
             "unverified '-C opt-level={effective_opt}' for target '{target_val}'; qualified levels are 0, 2, or z (see qualification/SAFETY_MANUAL.md Section 2)"
         ));
+    } else {
+        validated_flags.push(format!("-C opt-level={effective_opt}"));
     }
 
     let is_release = match config.profile {
@@ -1110,6 +1263,22 @@ pub fn validate_rustc_args<S: AsRef<str>>(
         SafetyProfile::Debug | SafetyProfile::Integration => false,
         SafetyProfile::Auto => matches!(effective_opt, "2" | "z"),
     };
+    let effective_profile = match config.profile {
+        SafetyProfile::Release => "release",
+        SafetyProfile::Debug => "debug",
+        SafetyProfile::Integration => "integration",
+        SafetyProfile::Auto => {
+            if is_release {
+                "release"
+            } else {
+                "debug"
+            }
+        }
+    };
+
+    if config.allow_no_overflow_checks {
+        active_opt_outs.push("RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS=1".to_string());
+    }
 
     if overflow_checks == Some(false) && !config.allow_no_overflow_checks {
         errors.push(format!(
@@ -1123,8 +1292,11 @@ pub fn validate_rustc_args<S: AsRef<str>>(
         errors.push(format!(
             "release build for safety target '{target_val}' disables overflow checks by default; pass '-C overflow-checks=yes' or set RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS=1 for documented wrapping semantics"
         ));
+    } else if overflow_checks == Some(true) || debug_assertions == Some(true) {
+        validated_flags.push("-C overflow-checks=yes".to_string());
     }
 
+    let has_remap_path_prefix = !remap_path_prefixes.is_empty();
     if is_release {
         if !has_remap_path_prefix {
             errors.push(format!(
@@ -1137,18 +1309,504 @@ pub fn validate_rustc_args<S: AsRef<str>>(
             ));
         }
     }
+    for prefix in &remap_path_prefixes {
+        validated_flags.push(format!("--remap-path-prefix={prefix}"));
+    }
+    if emit_stack_sizes {
+        validated_flags.push("-Z emit-stack-sizes".to_string());
+    }
 
     if config.profile == SafetyProfile::Integration && !debuginfo_enabled {
         errors.push(format!(
             "integration build for safety target '{target_val}' requires DWARF debug info ('-g' or '-C debuginfo=2') for llvm-dwarfdump verification"
         ));
+    } else if debuginfo_enabled {
+        validated_flags.push("-C debuginfo=enabled".to_string());
     }
 
-    if errors.is_empty() {
-        Ok(ValidationOutcome::Passed)
-    } else {
-        Err(errors)
+    if is_host_only_target(target_val) {
+        warnings.push(format!(
+            "KB-001 / KL-01: target '{target_val}' is host-verified only (no physical RH850 silicon qualification claimed; see qualification/QUALIFICATION_REPORT.md and qualification/SAFETY_MANUAL.md Section 8)"
+        ));
+        if config.ack_host_only_target {
+            active_opt_outs.push("RUSTAUTO_ACK_HOST_ONLY_TARGET=1".to_string());
+        } else if config.profile == SafetyProfile::Release {
+            errors.push(format!(
+                "KB-001 / KL-01: release profile build for host-only target '{target_val}' requires explicit acknowledgment (set RUSTAUTO_ACK_HOST_ONLY_TARGET=1; no physical RH850 silicon qualification is claimed)"
+            ));
+        }
     }
+
+    active_opt_outs.sort();
+
+    ValidationReport {
+        outcome: ValidationOutcome::Passed,
+        compiler_kind: CompilerKind::Rustc,
+        target: Some(target_val.to_string()),
+        safety_profile: config.profile,
+        effective_profile,
+        validated_flags,
+        active_opt_outs,
+        warnings,
+        errors,
+    }
+}
+
+fn is_cmake_probe_path(arg: &str) -> bool {
+    arg.contains("CMakeCCompilerId")
+        || arg.contains("CMakeCXXCompilerId")
+        || arg.contains("CMakeTmp")
+        || arg.contains("CMakeScratch")
+        || arg.ends_with("testCCompiler.c")
+        || arg.ends_with("testCXXCompiler.cxx")
+}
+
+fn classify_source_ext(arg: &str) -> Option<&'static str> {
+    let lower = arg.to_ascii_lowercase();
+    if lower.ends_with(".cpp")
+        || lower.ends_with(".cxx")
+        || lower.ends_with(".cc")
+        || lower.ends_with(".c++")
+    {
+        Some("cxx")
+    } else if lower.ends_with(".c") {
+        Some("c")
+    } else if lower.ends_with(".s") {
+        Some("asm")
+    } else {
+        None
+    }
+}
+
+pub fn validate_clang_args_detailed<S: AsRef<str>>(
+    compiler_kind: CompilerKind,
+    args: &[S],
+    config: &SafetyCheckConfig,
+) -> ValidationReport {
+    let expanded_args = match expand_rustc_args(args) {
+        Ok(v) => v,
+        Err(err) => {
+            return ValidationReport {
+                outcome: ValidationOutcome::Passed,
+                compiler_kind,
+                target: None,
+                safety_profile: config.profile,
+                effective_profile: config.profile.as_str(),
+                validated_flags: Vec::new(),
+                active_opt_outs: Vec::new(),
+                warnings: Vec::new(),
+                errors: vec![err],
+            };
+        }
+    };
+
+    let mut target: Option<String> = None;
+    let mut opt_level: Option<String> = None;
+    let mut no_exceptions: Option<bool> = None;
+    let mut no_rtti: Option<bool> = None;
+    let mut stack_size_section = false;
+    let mut file_prefix_maps: Vec<String> = Vec::new();
+    let mut debuginfo_enabled = false;
+    let mut has_compile_flag = false;
+    let mut has_c_source = false;
+    let mut has_cxx_source = false;
+    let mut has_asm_source = false;
+    let mut explicit_lang: Option<String> = None;
+
+    let mut i = 0;
+    while i < expanded_args.len() {
+        let arg = expanded_args[i].as_str();
+
+        if arg == "--" {
+            break;
+        }
+
+        if matches!(
+            arg,
+            "--version"
+                | "-v"
+                | "-V"
+                | "-###"
+                | "-h"
+                | "--help"
+                | "-dumpmachine"
+                | "-dumpversion"
+                | "-E"
+                | "-dM"
+        ) || arg.starts_with("-print-")
+            || arg.starts_with("--print-")
+        {
+            return ValidationReport::bypassed(compiler_kind, config.profile);
+        }
+
+        if is_cmake_probe_path(arg) {
+            return ValidationReport::bypassed(compiler_kind, config.profile);
+        }
+
+        if arg == "--target" || arg == "-target" {
+            if let Some(next) = expanded_args.get(i + 1) {
+                target = Some(next.clone());
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("--target=") {
+            target = Some(val.to_string());
+        } else if arg == "-x" {
+            if let Some(next) = expanded_args.get(i + 1) {
+                explicit_lang = Some(next.to_ascii_lowercase());
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("-x") {
+            explicit_lang = Some(val.to_ascii_lowercase());
+        } else if arg == "-c" || arg == "-S" {
+            has_compile_flag = true;
+        } else if arg == "-O" || (arg.starts_with("-O") && arg.len() >= 3 && !arg.starts_with("-o"))
+        {
+            opt_level = Some(arg.to_string());
+        } else if arg == "-fno-exceptions" {
+            no_exceptions = Some(true);
+        } else if arg == "-fexceptions" {
+            no_exceptions = Some(false);
+        } else if arg == "-fno-rtti" {
+            no_rtti = Some(true);
+        } else if arg == "-frtti" {
+            no_rtti = Some(false);
+        } else if arg == "-fstack-size-section" {
+            stack_size_section = true;
+        } else if arg == "-fno-stack-size-section" {
+            stack_size_section = false;
+        } else if let Some(val) = arg.strip_prefix("-ffile-prefix-map=") {
+            if !val.is_empty() {
+                file_prefix_maps.push(arg.to_string());
+            }
+        } else if arg == "-g0" {
+            debuginfo_enabled = false;
+        } else if arg == "-g"
+            || arg.starts_with("-gdwarf")
+            || matches!(arg, "-g1" | "-g2" | "-g3" | "-ggdb")
+        {
+            debuginfo_enabled = true;
+        } else if !arg.starts_with('-') {
+            match classify_source_ext(arg) {
+                Some("cxx") => has_cxx_source = true,
+                Some("c") => has_c_source = true,
+                Some("asm") => has_asm_source = true,
+                _ => {}
+            }
+        }
+
+        i += 1;
+    }
+
+    let Some(target_val) = target.as_deref() else {
+        return ValidationReport::bypassed(compiler_kind, config.profile);
+    };
+
+    if !is_clang_safety_target(target_val) {
+        return ValidationReport::bypassed(compiler_kind, config.profile);
+    }
+
+    // Bypass pure link-only invocations and pure assembly compilations.
+    let lang_is_asm = matches!(
+        explicit_lang.as_deref(),
+        Some("assembler" | "assembler-with-cpp")
+    );
+    let lang_is_c_or_cxx = matches!(
+        explicit_lang.as_deref(),
+        Some("c" | "c++" | "c-header" | "c++-header")
+    );
+    if lang_is_asm || (has_asm_source && !has_c_source && !has_cxx_source && !lang_is_c_or_cxx) {
+        return ValidationReport::bypassed(compiler_kind, config.profile);
+    }
+    if !has_compile_flag && !has_c_source && !has_cxx_source && !lang_is_c_or_cxx {
+        return ValidationReport::bypassed(compiler_kind, config.profile);
+    }
+
+    let is_cxx = match explicit_lang.as_deref() {
+        Some("c++" | "c++-header") => true,
+        Some("c" | "c-header") => false,
+        _ => compiler_kind == CompilerKind::ClangCxx || has_cxx_source,
+    };
+
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let mut validated_flags = Vec::new();
+    let mut active_opt_outs = Vec::new();
+
+    let effective_opt = opt_level.as_deref().unwrap_or("-O0");
+    if !matches!(effective_opt, "-O0" | "-O2" | "-Oz") {
+        errors.push(format!(
+            "unqualified optimization level '{effective_opt}' for target '{target_val}'; qualified levels are -O0, -O2, or -Oz (see qualification/SAFETY_MANUAL.md Section 2)"
+        ));
+    } else {
+        validated_flags.push(effective_opt.to_string());
+    }
+
+    let is_release = match config.profile {
+        SafetyProfile::Release => true,
+        SafetyProfile::Debug | SafetyProfile::Integration => false,
+        SafetyProfile::Auto => matches!(effective_opt, "-O2" | "-Oz"),
+    };
+    let effective_profile = match config.profile {
+        SafetyProfile::Release => "release",
+        SafetyProfile::Debug => "debug",
+        SafetyProfile::Integration => "integration",
+        SafetyProfile::Auto => {
+            if is_release {
+                "release"
+            } else {
+                "debug"
+            }
+        }
+    };
+
+    if is_cxx {
+        if no_exceptions != Some(true) {
+            errors.push(format!(
+                "C++ safety build for target '{target_val}' requires '-fno-exceptions' for deterministic worst-case latency (see qualification/SAFETY_MANUAL.md Section 7)"
+            ));
+        } else {
+            validated_flags.push("-fno-exceptions".to_string());
+        }
+        if no_rtti != Some(true) {
+            errors.push(format!(
+                "C++ safety build for target '{target_val}' requires '-fno-rtti' (see qualification/SAFETY_MANUAL.md Section 7)"
+            ));
+        } else {
+            validated_flags.push("-fno-rtti".to_string());
+        }
+    }
+
+    if is_release {
+        if !stack_size_section {
+            errors.push(format!(
+                "release C/C++ build for target '{target_val}' requires '-fstack-size-section' for static worst-case stack budgeting (set RUSTAUTO_SAFETY_PROFILE=debug for local dev builds)"
+            ));
+        }
+        if file_prefix_maps.is_empty() {
+            errors.push(format!(
+                "release C/C++ build for target '{target_val}' requires '-ffile-prefix-map=<src>=/src' for bit-identical reproducibility (set RUSTAUTO_SAFETY_PROFILE=debug for local dev builds)"
+            ));
+        }
+    }
+    if stack_size_section {
+        validated_flags.push("-fstack-size-section".to_string());
+    }
+    for fpm in &file_prefix_maps {
+        validated_flags.push(fpm.clone());
+    }
+
+    if config.profile == SafetyProfile::Integration && !debuginfo_enabled {
+        errors.push(format!(
+            "integration C/C++ build for target '{target_val}' requires DWARF debug info ('-g') for llvm-dwarfdump verification"
+        ));
+    } else if debuginfo_enabled {
+        validated_flags.push("-g".to_string());
+    }
+
+    if is_host_only_target(target_val) {
+        warnings.push(format!(
+            "KB-001 / KL-01: target '{target_val}' is host-verified only (no physical RH850 silicon qualification claimed; see qualification/QUALIFICATION_REPORT.md and qualification/SAFETY_MANUAL.md Section 8)"
+        ));
+        if config.ack_host_only_target {
+            active_opt_outs.push("RUSTAUTO_ACK_HOST_ONLY_TARGET=1".to_string());
+        } else if config.profile == SafetyProfile::Release {
+            errors.push(format!(
+                "KB-001 / KL-01: release profile build for host-only target '{target_val}' requires explicit acknowledgment (set RUSTAUTO_ACK_HOST_ONLY_TARGET=1; no physical RH850 silicon qualification is claimed)"
+            ));
+        }
+    }
+
+    active_opt_outs.sort();
+
+    ValidationReport {
+        outcome: ValidationOutcome::Passed,
+        compiler_kind,
+        target: Some(target_val.to_string()),
+        safety_profile: config.profile,
+        effective_profile,
+        validated_flags,
+        active_opt_outs,
+        warnings,
+        errors,
+    }
+}
+
+fn resolve_executable_path(program: &str) -> Option<PathBuf> {
+    let direct = Path::new(program);
+    if program.contains(std::path::MAIN_SEPARATOR) || program.contains('/') {
+        return direct.is_file().then(|| direct.to_path_buf());
+    }
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn query_compiler_version(compiler: &str) -> String {
+    match std::process::Command::new(compiler)
+        .arg("--version")
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            stdout
+                .lines()
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown")
+                .to_string()
+        }
+        _ => "unknown".to_string(),
+    }
+}
+
+/// Build a deterministic ISO 26262-8 JSON build audit manifest for a non-bypassed safety check.
+pub fn build_audit_manifest_json(compiler: &str, report: &ValidationReport) -> JsonValue {
+    let compiler_sha256 = resolve_executable_path(compiler)
+        .and_then(|p| sha256::sha256_file(&p).ok())
+        .unwrap_or_else(|| "unavailable".to_string());
+    let tool_sha256 = env::current_exe()
+        .ok()
+        .and_then(|p| sha256::sha256_file(&p).ok())
+        .unwrap_or_else(|| "unavailable".to_string());
+    let compiler_version = query_compiler_version(compiler);
+
+    let mut root = BTreeMap::new();
+    root.insert(
+        "schema_version".to_string(),
+        JsonValue::String("1".to_string()),
+    );
+    root.insert(
+        "tool".to_string(),
+        JsonValue::String("rustauto-safety-check".to_string()),
+    );
+    root.insert(
+        "tool_version".to_string(),
+        JsonValue::String(env!("CARGO_PKG_VERSION").to_string()),
+    );
+    root.insert("tool_sha256".to_string(), JsonValue::String(tool_sha256));
+    root.insert(
+        "compiler".to_string(),
+        JsonValue::String(compiler.to_string()),
+    );
+    root.insert(
+        "compiler_kind".to_string(),
+        JsonValue::String(report.compiler_kind.as_str().to_string()),
+    );
+    root.insert(
+        "compiler_version".to_string(),
+        JsonValue::String(compiler_version),
+    );
+    root.insert(
+        "compiler_sha256".to_string(),
+        JsonValue::String(compiler_sha256),
+    );
+    root.insert(
+        "target".to_string(),
+        match &report.target {
+            Some(t) => JsonValue::String(t.clone()),
+            None => JsonValue::Null,
+        },
+    );
+    root.insert(
+        "safety_profile".to_string(),
+        JsonValue::String(report.safety_profile.as_str().to_string()),
+    );
+    root.insert(
+        "effective_profile".to_string(),
+        JsonValue::String(report.effective_profile.to_string()),
+    );
+    root.insert(
+        "validated_flags".to_string(),
+        JsonValue::Array(
+            report
+                .validated_flags
+                .iter()
+                .map(|s| JsonValue::String(s.clone()))
+                .collect(),
+        ),
+    );
+    root.insert(
+        "active_opt_outs".to_string(),
+        JsonValue::Array(
+            report
+                .active_opt_outs
+                .iter()
+                .map(|s| JsonValue::String(s.clone()))
+                .collect(),
+        ),
+    );
+    root.insert(
+        "warnings".to_string(),
+        JsonValue::Array(
+            report
+                .warnings
+                .iter()
+                .map(|s| JsonValue::String(s.clone()))
+                .collect(),
+        ),
+    );
+    root.insert(
+        "errors".to_string(),
+        JsonValue::Array(
+            report
+                .errors
+                .iter()
+                .map(|s| JsonValue::String(s.clone()))
+                .collect(),
+        ),
+    );
+    root.insert(
+        "verdict".to_string(),
+        JsonValue::String(if report.is_passed() { "pass" } else { "fail" }.to_string()),
+    );
+
+    JsonValue::Object(root)
+}
+
+/// Write a deterministic ISO 26262-8 build audit manifest JSON file atomically.
+pub fn write_audit_manifest(
+    path: &Path,
+    compiler: &str,
+    report: &ValidationReport,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "failed to create audit manifest directory '{}': {err}",
+                parent.display()
+            )
+        })?;
+    }
+
+    let json_text = build_audit_manifest_json(compiler, report).to_json_pretty();
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("audit.json");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    fs::write(&tmp_path, json_text.as_bytes()).map_err(|err| {
+        format!(
+            "failed to write temporary audit manifest '{}': {err}",
+            tmp_path.display()
+        )
+    })?;
+    fs::rename(&tmp_path, path).map_err(|err| {
+        let _ = fs::remove_file(&tmp_path);
+        format!(
+            "failed to finalize audit manifest '{}': {err}",
+            path.display()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1606,6 +2264,7 @@ mod tests {
         let opt_out_cfg = SafetyCheckConfig {
             profile: SafetyProfile::Auto,
             allow_no_overflow_checks: true,
+            ..SafetyCheckConfig::default()
         };
         assert_eq!(
             validate_rustc_args(&disabled_args, &opt_out_cfg),
@@ -1639,6 +2298,7 @@ mod tests {
         let debug_profile = SafetyCheckConfig {
             profile: SafetyProfile::Debug,
             allow_no_overflow_checks: false,
+            ..SafetyCheckConfig::default()
         };
         assert_eq!(
             validate_rustc_args(&release_missing, &debug_profile),
@@ -1648,6 +2308,7 @@ mod tests {
         let integration_profile = SafetyCheckConfig {
             profile: SafetyProfile::Integration,
             allow_no_overflow_checks: false,
+            ..SafetyCheckConfig::default()
         };
         let int_errs = validate_rustc_args(&release_missing, &integration_profile).unwrap_err();
         assert!(
@@ -2029,5 +2690,320 @@ mod tests {
             validate_rustc_args(&valid_with_sep, &cfg),
             Ok(ValidationOutcome::Passed)
         );
+    }
+
+    #[test]
+    fn wrapper_rejects_unapproved_z_flags_and_allows_emit_stack_sizes() {
+        let cfg = SafetyCheckConfig::default();
+
+        for bad_z in [
+            vec!["-Z", "unstable-options"],
+            vec!["-Z", "macro-backtrace"],
+            vec!["-Z", "force-unstable-if-unmarked"],
+            vec!["-Zsanitizer=address"],
+            vec!["-Z"],
+        ] {
+            let mut args = vec![
+                "--target",
+                "tricore-tc18-unknown-none-eabi",
+                "-C",
+                "panic=abort",
+                "-C",
+                "opt-level=0",
+            ];
+            args.extend(bad_z.iter().copied());
+            let errs = validate_rustc_args(&args, &cfg).unwrap_err();
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains("unqualified unstable flag '-Z")),
+                "expected -Z allowlist error for {bad_z:?}, got: {errs:?}"
+            );
+        }
+
+        // Allowed -Z emit-stack-sizes passes in release build.
+        let allowed = [
+            "--target",
+            "tricore-tc18-unknown-none-eabi",
+            "-C",
+            "panic=abort",
+            "-C",
+            "opt-level=2",
+            "-C",
+            "overflow-checks=yes",
+            "--remap-path-prefix=/work=/src",
+            "-Z",
+            "emit-stack-sizes",
+            "src/lib.rs",
+        ];
+        assert_eq!(
+            validate_rustc_args(&allowed, &cfg),
+            Ok(ValidationOutcome::Passed)
+        );
+
+        // Host build script / std target still bypasses arbitrary -Z flags.
+        let host_z = ["-Z", "unstable-options", "build.rs"];
+        assert_eq!(
+            validate_rustc_args(&host_z, &cfg),
+            Ok(ValidationOutcome::Bypassed)
+        );
+    }
+
+    #[test]
+    fn wrapper_enforces_rh850_kb001_warning_and_release_ack() {
+        for target in [
+            "rh850-g3m-unknown-none-eabi",
+            "rh850-g4mh-unknown-none-eabi",
+            "rh850-g3m-unknown-none-ccrh",
+            "rh850-g4mh-unknown-none-ccrh",
+        ] {
+            let args = [
+                "--target",
+                target,
+                "-C",
+                "panic=abort",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "overflow-checks=yes",
+                "--remap-path-prefix=/work=/src",
+                "-Z",
+                "emit-stack-sizes",
+                "src/lib.rs",
+            ];
+
+            // Auto profile passes with KB-001 / KL-01 warning.
+            let auto_report = validate_rustc_args_detailed(&args, &SafetyCheckConfig::default());
+            assert!(auto_report.is_passed(), "errors={:?}", auto_report.errors);
+            assert!(
+                auto_report
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("KB-001") && w.contains("KL-01")),
+                "expected KB-001/KL-01 warning for {target}, got: {:?}",
+                auto_report.warnings
+            );
+
+            // Explicit release profile requires RUSTAUTO_ACK_HOST_ONLY_TARGET=1.
+            let rel_no_ack = SafetyCheckConfig {
+                profile: SafetyProfile::Release,
+                ..SafetyCheckConfig::default()
+            };
+            let rel_err = validate_rustc_args(&args, &rel_no_ack).unwrap_err();
+            assert!(
+                rel_err
+                    .iter()
+                    .any(|e| e.contains("RUSTAUTO_ACK_HOST_ONLY_TARGET=1")),
+                "expected RH850 release ack error for {target}, got: {rel_err:?}"
+            );
+
+            let rel_with_ack = SafetyCheckConfig {
+                profile: SafetyProfile::Release,
+                ack_host_only_target: true,
+                ..SafetyCheckConfig::default()
+            };
+            let rel_report = validate_rustc_args_detailed(&args, &rel_with_ack);
+            assert!(rel_report.is_passed(), "errors={:?}", rel_report.errors);
+            assert!(
+                rel_report
+                    .active_opt_outs
+                    .iter()
+                    .any(|o| o == "RUSTAUTO_ACK_HOST_ONLY_TARGET=1"),
+                "expected active opt-out in report: {:?}",
+                rel_report.active_opt_outs
+            );
+        }
+    }
+
+    #[test]
+    fn wrapper_validates_clang_c_and_cxx_safety_flags() {
+        let cfg = SafetyCheckConfig::default();
+
+        // Valid C11 release build.
+        let c_ok = [
+            "--target=tricore-unknown-none-eabi",
+            "-mcpu=tc37x",
+            "-O2",
+            "-fstack-size-section",
+            "-ffile-prefix-map=/work=/src",
+            "-c",
+            "src/dsp.c",
+            "-o",
+            "dsp.o",
+        ];
+        let report = validate_clang_args_detailed(CompilerKind::ClangC, &c_ok, &cfg);
+        assert!(report.is_passed(), "errors={:?}", report.errors);
+        assert_eq!(report.outcome, ValidationOutcome::Passed);
+
+        // Valid C++17 release build.
+        let cxx_ok = [
+            "--target=tricore-unknown-none-eabi",
+            "-mcpu=tc49x",
+            "-Oz",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-fstack-size-section",
+            "-ffile-prefix-map=/work=/src",
+            "-c",
+            "src/main.cpp",
+            "-o",
+            "main.o",
+        ];
+        let report = validate_clang_args_detailed(CompilerKind::ClangCxx, &cxx_ok, &cfg);
+        assert!(report.is_passed(), "errors={:?}", report.errors);
+
+        // Unqualified -O3 and missing C++ / release safety flags fail.
+        let cxx_bad = [
+            "--target=tricore-unknown-none-eabi",
+            "-mcpu=tc49x",
+            "-O3",
+            "-fexceptions",
+            "-c",
+            "src/main.cpp",
+            "-o",
+            "main.o",
+        ];
+        let report = validate_clang_args_detailed(
+            CompilerKind::ClangCxx,
+            &cxx_bad,
+            &SafetyCheckConfig {
+                profile: SafetyProfile::Release,
+                ..SafetyCheckConfig::default()
+            },
+        );
+        assert!(!report.is_passed());
+        assert!(report.errors.iter().any(|e| e.contains("-O3")));
+        assert!(report.errors.iter().any(|e| e.contains("-fno-exceptions")));
+        assert!(report.errors.iter().any(|e| e.contains("-fno-rtti")));
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("-fstack-size-section"))
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("-ffile-prefix-map"))
+        );
+
+        // RH850 Clang release requires KB-001 acknowledgment.
+        let rh_c = [
+            "--target=rh850-unknown-none-eabi",
+            "-mcpu=rh850g4mh",
+            "-O2",
+            "-fstack-size-section",
+            "-ffile-prefix-map=/work=/src",
+            "-c",
+            "src/dsp.c",
+        ];
+        let rh_report = validate_clang_args_detailed(
+            CompilerKind::ClangC,
+            &rh_c,
+            &SafetyCheckConfig {
+                profile: SafetyProfile::Release,
+                ..SafetyCheckConfig::default()
+            },
+        );
+        assert!(!rh_report.is_passed());
+        assert!(rh_report.warnings.iter().any(|w| w.contains("KB-001")));
+        assert!(
+            rh_report
+                .errors
+                .iter()
+                .any(|e| e.contains("RUSTAUTO_ACK_HOST_ONLY_TARGET=1"))
+        );
+
+        // CMake compiler-ID probe, host builds, version probes, and link-only invocations bypass.
+        for bypass_args in [
+            vec!["--version"],
+            vec!["-O3", "-c", "host.c"],
+            vec![
+                "--target=tricore-unknown-none-eabi",
+                "-O3",
+                "-c",
+                "CMakeFiles/3.28/CompilerIdC/CMakeCCompilerId.c",
+            ],
+            vec![
+                "--target=tricore-unknown-none-eabi",
+                "a.o",
+                "b.o",
+                "-o",
+                "app.elf",
+            ],
+        ] {
+            let r = validate_clang_args_detailed(CompilerKind::ClangC, &bypass_args, &cfg);
+            assert_eq!(
+                r.outcome,
+                ValidationOutcome::Bypassed,
+                "expected bypass for {bypass_args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_manifest_writes_deterministic_iso26262_json() {
+        let dir = TestTempDir::new("audit-manifest");
+        let manifest_path = dir.path.join("nested").join("audit.json");
+        let args = [
+            "--target",
+            "rh850-g4mh-unknown-none-ccrh",
+            "-C",
+            "panic=abort",
+            "-C",
+            "opt-level=2",
+            "-C",
+            "overflow-checks=yes",
+            "--remap-path-prefix=/work=/src",
+            "-Z",
+            "emit-stack-sizes",
+            "src/lib.rs",
+        ];
+        let cfg = SafetyCheckConfig {
+            profile: SafetyProfile::Release,
+            ack_host_only_target: true,
+            ..SafetyCheckConfig::default()
+        };
+        let report = validate_rustc_args_detailed(&args, &cfg);
+        assert!(report.is_passed());
+
+        write_audit_manifest(&manifest_path, "rustc", &report).expect("write first manifest");
+        let first = fs::read_to_string(&manifest_path).expect("read first manifest");
+        write_audit_manifest(&manifest_path, "rustc", &report).expect("write second manifest");
+        let second = fs::read_to_string(&manifest_path).expect("read second manifest");
+        assert_eq!(
+            first, second,
+            "audit manifest must be byte-for-byte deterministic"
+        );
+
+        let parsed = parse_json(&first).expect("audit manifest must be valid JSON");
+        let obj = parsed.as_object().expect("root JSON object");
+        assert_eq!(
+            obj.get("schema_version").and_then(JsonValue::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            obj.get("target").and_then(JsonValue::as_str),
+            Some("rh850-g4mh-unknown-none-ccrh")
+        );
+        assert_eq!(obj.get("verdict").and_then(JsonValue::as_str), Some("pass"));
+        assert_eq!(
+            obj.get("safety_profile").and_then(JsonValue::as_str),
+            Some("release")
+        );
+        let compiler_sha = obj
+            .get("compiler_sha256")
+            .and_then(JsonValue::as_str)
+            .expect("compiler_sha256");
+        assert_eq!(
+            compiler_sha.len(),
+            64,
+            "expected 64-hex SHA-256: {compiler_sha}"
+        );
+        let tool_sha = obj
+            .get("tool_sha256")
+            .and_then(JsonValue::as_str)
+            .expect("tool_sha256");
+        assert_eq!(tool_sha.len(), 64, "expected 64-hex SHA-256: {tool_sha}");
     }
 }

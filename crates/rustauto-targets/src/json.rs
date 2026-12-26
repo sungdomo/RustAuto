@@ -72,6 +72,76 @@ impl JsonValue {
             JsonValue::Object(_) => "object",
         }
     }
+
+    /// Serialize this JSON value into deterministic pretty-printed JSON with sorted object keys.
+    pub fn to_json_pretty(&self) -> String {
+        let mut out = String::new();
+        write_pretty(self, 0, &mut out);
+        out.push('\n');
+        out
+    }
+}
+
+fn write_pretty(value: &JsonValue, indent: usize, out: &mut String) {
+    match value {
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        JsonValue::Number(n) => out.push_str(&n.to_string()),
+        JsonValue::Float(f) => {
+            if f.is_finite() {
+                let normalized = if *f == 0.0 { 0.0 } else { *f };
+                out.push_str(&normalized.to_string());
+            } else {
+                out.push_str("null");
+            }
+        }
+        JsonValue::String(s) => out.push_str(&escape_json_string(s)),
+        JsonValue::Array(items) => {
+            if items.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            out.push_str("[\n");
+            let child_indent = indent + 2;
+            for (idx, item) in items.iter().enumerate() {
+                push_indent(out, child_indent);
+                write_pretty(item, child_indent, out);
+                if idx + 1 < items.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            push_indent(out, indent);
+            out.push(']');
+        }
+        JsonValue::Object(map) => {
+            if map.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            out.push_str("{\n");
+            let child_indent = indent + 2;
+            let len = map.len();
+            for (idx, (k, v)) in map.iter().enumerate() {
+                push_indent(out, child_indent);
+                out.push_str(&escape_json_string(k));
+                out.push_str(": ");
+                write_pretty(v, child_indent, out);
+                if idx + 1 < len {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            push_indent(out, indent);
+            out.push('}');
+        }
+    }
+}
+
+fn push_indent(out: &mut String, spaces: usize) {
+    for _ in 0..spaces {
+        out.push(' ');
+    }
 }
 
 pub const MAX_JSON_DEPTH: usize = 128;

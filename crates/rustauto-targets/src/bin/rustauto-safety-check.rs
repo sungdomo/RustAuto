@@ -3,14 +3,15 @@ use rustauto_targets::cli::{
     print_version,
 };
 use rustauto_targets::{
-    SafetyCheckConfig, ValidationOutcome, check_specs_against_patch, validate_rustc_args,
+    CompilerKind, SafetyCheckConfig, ValidationOutcome, check_specs_against_patch,
+    validate_clang_args_detailed, validate_rustc_args_detailed, write_audit_manifest,
 };
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const TOOL_NAME: &str = "rustauto-safety-check";
-const USAGE_LINE: &str = "rustauto-safety-check --check-specs [--targets-dir <dir>] [--patch <path>] | rustauto-safety-check <rustc> <rustc-args...>";
+const USAGE_LINE: &str = "rustauto-safety-check --check-specs [--targets-dir <dir>] [--patch <path>] | rustauto-safety-check <rustc|clang|clang++> <compiler-args...>";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CliAction {
@@ -31,7 +32,7 @@ fn help_text() -> &'static str {
 Usage:
   rustauto-safety-check --check-specs [--targets-dir <dir>] [--patch <path>]
   RUSTC_WRAPPER=rustauto-safety-check cargo build --target <target> ...
-  rustauto-safety-check <rustc> <rustc-args...>
+  rustauto-safety-check <rustc|clang|clang++> <compiler-args...>
 
 Options:
   --check-specs             Verify targets/*.json specs against the rustc patch
@@ -40,9 +41,11 @@ Options:
   -h, --help                Print this help message and exit 0
   -V, --version             Print version information and exit 0
 
-Environment variables (RUSTC_WRAPPER mode):
+Environment variables (RUSTC_WRAPPER / CMAKE_*_COMPILER_LAUNCHER mode):
   RUSTAUTO_SAFETY_PROFILE=auto|debug|integration|release
   RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS=1
+  RUSTAUTO_ACK_HOST_ONLY_TARGET=1
+  RUSTAUTO_AUDIT_MANIFEST=/path/to/audit-manifest.json
 "
 }
 
@@ -168,15 +171,32 @@ fn run_wrapper(rustc: &str, rustc_args: &[String]) -> ExitCode {
         }
     };
 
-    match validate_rustc_args(rustc_args, &config) {
-        Ok(ValidationOutcome::Bypassed | ValidationOutcome::Passed) => {}
-        Err(errors) => {
-            eprintln!("rustauto-safety-check: ISO 26262-8 safety flag validation failed:");
-            for err in errors {
-                eprintln!("  - {err}");
-            }
-            return ExitCode::from(EXIT_ERROR as u8);
+    let compiler_kind = CompilerKind::detect(rustc);
+    let report = match compiler_kind {
+        CompilerKind::Rustc => validate_rustc_args_detailed(rustc_args, &config),
+        CompilerKind::ClangC | CompilerKind::ClangCxx => {
+            validate_clang_args_detailed(compiler_kind, rustc_args, &config)
         }
+    };
+
+    for warning in &report.warnings {
+        eprintln!("rustauto-safety-check: warning: {warning}");
+    }
+
+    if report.outcome != ValidationOutcome::Bypassed
+        && let Some(manifest_path) = &config.audit_manifest
+        && let Err(err) = write_audit_manifest(manifest_path, rustc, &report)
+    {
+        eprintln!("rustauto-safety-check: audit manifest error: {err}");
+        return ExitCode::from(EXIT_ERROR as u8);
+    }
+
+    if !report.errors.is_empty() {
+        eprintln!("rustauto-safety-check: ISO 26262-8 safety flag validation failed:");
+        for err in &report.errors {
+            eprintln!("  - {err}");
+        }
+        return ExitCode::from(EXIT_ERROR as u8);
     }
 
     match Command::new(rustc).args(rustc_args).status() {
