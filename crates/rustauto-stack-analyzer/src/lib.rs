@@ -1411,10 +1411,21 @@ fn json_escape(s: &str) -> String {
 }
 
 fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    let is_formula_trigger = |c: char| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r');
+    let needs_formula_prefix = s.chars().next().is_some_and(is_formula_trigger)
+        || s.trim_start()
+            .chars()
+            .next()
+            .is_some_and(is_formula_trigger);
+    let neutralized: std::borrow::Cow<'_, str> = if needs_formula_prefix {
+        std::borrow::Cow::Owned(format!("'{s}"))
     } else {
-        s.to_string()
+        std::borrow::Cow::Borrowed(s)
+    };
+    if neutralized.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", neutralized.replace('"', "\"\""))
+    } else {
+        neutralized.into_owned()
     }
 }
 
@@ -4169,6 +4180,72 @@ mod tests {
         assert!(sarif1.contains("RUSTAUTO-STACK-005"));
         assert!(sarif1.contains("RUSTAUTO-STACK-007"));
         assert!(sarif1.contains("isr_hi"));
+    }
+
+    #[test]
+    fn test_csv_escape_and_render_csv_formula_neutralization() {
+        // Normal identifiers and empty string remain unchanged
+        assert_eq!(csv_escape(""), "");
+        assert_eq!(csv_escape("rust_main"), "rust_main");
+        assert_eq!(csv_escape("isr_hi"), "isr_hi");
+        assert_eq!(csv_escape("system_total"), "system_total");
+        assert_eq!(csv_escape("  normal_indented"), "  normal_indented");
+        assert_eq!(csv_escape("a,b"), "\"a,b\"");
+        assert_eq!(csv_escape("a\"b"), "\"a\"\"b\"");
+
+        // Direct formula trigger prefixes
+        assert_eq!(csv_escape("=1+1"), "'=1+1");
+        assert_eq!(csv_escape("+1+1"), "'+1+1");
+        assert_eq!(csv_escape("-1+1"), "'-1+1");
+        assert_eq!(csv_escape("@SUM"), "'@SUM");
+        assert_eq!(csv_escape("\t=1+1"), "'\t=1+1");
+        assert_eq!(csv_escape("\tfoo"), "'\tfoo");
+        assert_eq!(csv_escape("\r=1+1"), "\"'\r=1+1\"");
+        assert_eq!(csv_escape("\rfoo"), "\"'\rfoo\"");
+
+        // Leading whitespace before formula trigger
+        assert_eq!(csv_escape("  =1+1"), "'  =1+1");
+        assert_eq!(csv_escape(" +cmd"), "' +cmd");
+        assert_eq!(csv_escape("\n=1+1"), "\"'\n=1+1\"");
+
+        // Formula trigger combined with RFC 4180 delimiters
+        assert_eq!(csv_escape("@SUM(1,1)"), "\"'@SUM(1,1)\"");
+        assert_eq!(csv_escape("=a,\"b\""), "\"'=a,\"\"b\"\"\"");
+
+        // End-to-end render_csv check across function, entry, isr, isr_level, and critical_chain
+        let mut eb = ElfBuilder::new(EM_TRICORE);
+        eb.add_func("=1+1", &[0x20, 32, 0x00, 0x90]);
+        eb.add_func("+1+1", &[0x20, 16, 0x00, 0x90]);
+        eb.add_func("-1+1", &[0x20, 24, 0x00, 0x90]);
+        eb.add_func("@SUM(1,1)", &[0x20, 40, 0x00, 0x90]);
+        eb.add_func("\t=tab", &[0x20, 16, 0x00, 0x90]);
+        eb.add_func("\r=cr", &[0x20, 16, 0x00, 0x90]);
+        let elf = eb.build();
+
+        let cfg = AnalyzerConfig {
+            entries: vec!["=1+1".into(), "@SUM(1,1)".into()],
+            isrs: vec![IsrSpec {
+                symbol: "-1+1".into(),
+                priority: 3,
+            }],
+            ..AnalyzerConfig::default()
+        };
+        let report = analyze_elf_with_config(&elf, &cfg).unwrap();
+        let csv = render_csv(&report);
+
+        assert!(csv.contains("function,'=1+1,,32,"));
+        assert!(csv.contains("function,'+1+1,,16,"));
+        assert!(csv.contains("function,'-1+1,,24,"));
+        assert!(csv.contains("function,\"'@SUM(1,1)\",,40,"));
+        assert!(csv.contains("function,'\t=tab,,16,"));
+        assert!(csv.contains("function,\"'\r=cr\",,16,"));
+        assert!(csv.contains("entry,'=1+1,,32,32,"));
+        assert!(csv.contains(",pass,'=1+1\n"));
+        assert!(csv.contains("entry,\"'@SUM(1,1)\",,40,40,"));
+        assert!(csv.contains(",pass,\"'@SUM(1,1)\"\n"));
+        assert!(csv.contains("isr,'-1+1,3,24,"));
+        assert!(csv.contains(",pass,'-1+1\n"));
+        assert!(csv.contains("isr_level,'-1+1,3,"));
     }
 
     #[test]
