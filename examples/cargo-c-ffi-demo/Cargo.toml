@@ -13,3 +13,10 @@ panic = "abort"
 opt-level = 2
 panic = "abort"
 lto = false
+
+[lints.clippy]
+panic = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+undocumented_unsafe_blocks = "deny"

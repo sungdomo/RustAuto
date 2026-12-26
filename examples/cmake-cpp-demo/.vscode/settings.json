@@ -1,0 +1,8 @@
+{
+  "clangd.path": "${env:HOME}/.local/rustauto/bin/clangd",
+  "clangd.arguments": [
+    "--background-index",
+    "--compile-commands-dir=${workspaceFolder}/build",
+    "--query-driver=${env:HOME}/.local/rustauto/bin/clang*"
+  ]
+}

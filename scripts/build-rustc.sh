@@ -53,7 +53,8 @@ download-ci-llvm = false
 
 [build]
 submodules = false
-extended = false
+extended = true
+tools = ["clippy", "rustfmt", "rust-analyzer-proc-macro-srv"]
 docs = false
 host = ["x86_64-unknown-linux-gnu"]
 target = ["x86_64-unknown-linux-gnu"]
@@ -77,6 +78,17 @@ CC="${CC_BIN}" \
 CXX="${CXX_BIN}" \
   python3 x.py build --stage 1 compiler/rustc library/std library/proc_macro \
   --target x86_64-unknown-linux-gnu,tricore-tc162-unknown-rustauto-eabi,tricore-tc18-unknown-rustauto-eabi,rh850-g3m-unknown-rustauto-eabi,rh850-g4mh-unknown-rustauto-eabi \
+  --warnings=warn \
+  --set rust.backtrace=false \
+  --set rust.debuginfo-level-std=0 \
+  --set build.optimized-compiler-builtins=false
+
+CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}" \
+BOOTSTRAP_SKIP_TARGET_SANITY=1 \
+CC="${CC_BIN}" \
+CXX="${CXX_BIN}" \
+  python3 x.py build --stage 1 clippy rustfmt rust-analyzer-proc-macro-srv \
+  --target x86_64-unknown-linux-gnu \
   --warnings=warn \
   --set rust.backtrace=false \
   --set rust.debuginfo-level-std=0 \

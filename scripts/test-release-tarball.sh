@@ -12,20 +12,23 @@ Usage: $0 [--link-name <name>] [--skip-target-builds] <release-tarball.tar.gz>
 Clean-room smoke test for a self-contained RustAuto binary release tarball:
   1. Verifies the tarball SHA-256 digest file if <tarball>.sha256 exists.
   2. Extracts the archive into an isolated directory outside the source tree.
-  3. Verifies required binaries (rustc, cargo, clang, clang++, lld,
-     llvm-profdata, llvm-cov, rustauto-stack-analyzer, rustauto-safety-check,
-     cargo-rustauto-cov), helper scripts (lsl-to-ld.py, cargo-stack-check.sh,
-     verify-tricore-flash-elf.py), and all ten target sysroots (6 no_std with
-     HAL/profiler libs + 4 std).
+  3. Verifies required binaries (rustc, cargo, clang, clang++, clangd, lld,
+     llvm-profdata, llvm-cov, rustauto-self-test, rustauto-stack-analyzer,
+     rustauto-safety-check, cargo-rustauto-cov, rustauto-runner, clippy-driver,
+     cargo-clippy, rustfmt, cargo-fmt, rust-analyzer-proc-macro-srv),
+     helper scripts (lsl-to-ld.py, cargo-stack-check.sh,
+     verify-tricore-flash-elf.py), rust-src, and all ten target sysroots
+     (6 no_std with HAL/profiler libs + 4 std).
   4. Verifies that corrupting a file causes install-toolchain.sh to fail
      before creating or modifying the target prefix.
   5. Runs install-toolchain.sh --prefix <dir> --link <name>, verifies exit 0,
-     checks installed safety CLIs and helper scripts, and runs clean-room CLI
-     smoke invocations.
-  6. Builds examples/cargo-nostd-demo, examples/cargo-std-demo, and
-     examples/cargo-c-ffi-demo with 'cargo +<name> build --offline --release'
-     and configures examples/cmake-cpp-demo with -DRUSTAUTO_ENABLE_STACK_CHECK=ON
-     without setting RUSTC or RUSTAUTO_TOOLCHAIN_DIR overrides for Cargo
+     checks installed safety CLIs, IDE tools, and helper scripts, and runs
+     clean-room CLI smoke invocations and rustauto-self-test.
+  6. Verifies 'cargo +<name> fmt --check', 'cargo +<name> clippy', and
+     'cargo +<name> build --offline --release' on examples/cargo-nostd-demo,
+     examples/cargo-std-demo, and examples/cargo-c-ffi-demo, and configures
+     examples/cmake-cpp-demo with -DRUSTAUTO_ENABLE_STACK_CHECK=ON without
+     setting RUSTC or RUSTAUTO_TOOLCHAIN_DIR overrides for Cargo
      (unless --skip-target-builds).
 EOF
 }
@@ -108,11 +111,19 @@ verify_helper_scripts "${PKG_DIR}/scripts" "extracted archive"
 verify_helper_scripts "${PKG_DIR}/toolchain/scripts" "extracted toolchain"
 
 for manifest_entry in \
+  "./toolchain/bin/rustauto-self-test" \
   "./toolchain/bin/rustauto-safety-check" \
   "./toolchain/bin/rustauto-stack-analyzer" \
   "./toolchain/bin/cargo-rustauto-cov" \
+  "./toolchain/bin/rustauto-runner" \
   "./toolchain/bin/llvm-profdata" \
   "./toolchain/bin/llvm-cov" \
+  "./toolchain/bin/clangd" \
+  "./toolchain/bin/clippy-driver" \
+  "./toolchain/bin/cargo-clippy" \
+  "./toolchain/bin/rustfmt" \
+  "./toolchain/bin/cargo-fmt" \
+  "./toolchain/libexec/rust-analyzer-proc-macro-srv" \
   "./scripts/lsl-to-ld.py" \
   "./scripts/cargo-stack-check.sh" \
   "./scripts/verify-tricore-flash-elf.py"; do
@@ -142,7 +153,14 @@ echo "[test-release-tarball] Running bundled installer with --link ${LINK_NAME}.
 LINKED_TOOLCHAIN=1
 
 verify_toolchain_binaries "${INSTALL_PREFIX}/bin" "installed prefix"
+verify_toolchain_ide_assets "${INSTALL_PREFIX}" "installed prefix"
 verify_helper_scripts "${INSTALL_PREFIX}/scripts" "installed prefix"
+
+echo "[test-release-tarball] Verifying staged IDE, lint, and formatting binaries..."
+"${INSTALL_PREFIX}/bin/clangd" --version >/dev/null
+"${INSTALL_PREFIX}/bin/rustfmt" --version >/dev/null
+"${INSTALL_PREFIX}/bin/clippy-driver" --version >/dev/null
+"${INSTALL_PREFIX}/libexec/rust-analyzer-proc-macro-srv" --version >/dev/null
 
 echo "[test-release-tarball] Running clean-room CLI and helper script smoke checks..."
 (
@@ -169,16 +187,31 @@ echo "[test-release-tarball] Running clean-room CLI and helper script smoke chec
 echo "[test-release-tarball] Running rustauto-self-test against ${INSTALL_PREFIX}..."
 "${INSTALL_PREFIX}/bin/rustauto-self-test" --prefix "${INSTALL_PREFIX}" --rustup-toolchain "${LINK_NAME}"
 
+check_cargo_example_fmt() {
+  local example_name="$1"
+  echo "  [${example_name}] cargo +${LINK_NAME} fmt --check"
+  (
+    cd "${PKG_DIR}/examples/${example_name}"
+    env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR \
+      cargo "+${LINK_NAME}" fmt --check
+  )
+}
+
 build_cargo_example() {
   local example_name="$1"
   local target_subdir="$2"
   shift 2
   local tgt
 
+  check_cargo_example_fmt "${example_name}"
+
   for tgt in "$@"; do
-    echo "  [${example_name}] ${tgt}"
+    echo "  [${example_name}] clippy + build (${tgt})"
     (
       cd "${PKG_DIR}/examples/${example_name}"
+      env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR \
+        CARGO_TARGET_DIR="${TARGET_OUT}/${target_subdir}" \
+        cargo "+${LINK_NAME}" clippy --offline --release --target "${tgt}" -- -D warnings
       env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR \
         CARGO_TARGET_DIR="${TARGET_OUT}/${target_subdir}" \
         cargo "+${LINK_NAME}" build --offline --release --target "${tgt}"
