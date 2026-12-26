@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 /// Documented exit codes per failure category (matching `ferrocene-self-test` style).
 pub const EXIT_SELF_TEST_OK: i32 = 0;
@@ -579,43 +581,36 @@ fn check_manifest(
         }
     };
 
-    let mut errors = Vec::new();
-    let mut checked = 0usize;
+    let mut indexed_errors: Vec<(usize, String)> = Vec::new();
+    let mut entries: Vec<(usize, &str, PathBuf)> = Vec::new();
 
     for (line_idx, line) in content.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
         let Some((expected, rel_path)) = parse_manifest_line(line) else {
-            errors.push(format!(
-                "malformed checksum line {} in '{}'",
-                line_idx + 1,
-                manifest_path.display()
+            indexed_errors.push((
+                line_idx,
+                format!(
+                    "malformed checksum line {} in '{}'",
+                    line_idx + 1,
+                    manifest_path.display()
+                ),
             ));
             continue;
         };
-        checked += 1;
         let normalized_rel = rel_path.strip_prefix("./").unwrap_or(rel_path);
         let full_path = base_dir.join(normalized_rel);
-        match sha256_file(&full_path) {
-            Ok(actual) => {
-                if !actual.eq_ignore_ascii_case(expected) {
-                    errors.push(format!(
-                        "SHA-256 mismatch for '{}' (expected {}, got {})",
-                        full_path.display(),
-                        expected,
-                        actual
-                    ));
-                }
-            }
-            Err(err) => {
-                errors.push(format!(
-                    "manifest file '{}' unreadable or missing: {err}",
-                    full_path.display()
-                ));
-            }
-        }
+        entries.push((line_idx, expected, full_path));
     }
+
+    let checked = entries.len();
+    let max_workers = thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    indexed_errors.extend(verify_manifest_entries(&entries, max_workers));
+    indexed_errors.sort_by_key(|(line_idx, _)| *line_idx);
+    let mut errors: Vec<String> = indexed_errors.into_iter().map(|(_, err)| err).collect();
 
     if checked == 0 && errors.is_empty() {
         errors.push(format!(
@@ -646,6 +641,73 @@ fn check_manifest(
         errors,
         remediation,
     }
+}
+
+fn verify_manifest_entry(expected: &str, full_path: &Path) -> Option<String> {
+    match sha256_file(full_path) {
+        Ok(actual) => {
+            if !actual.eq_ignore_ascii_case(expected) {
+                Some(format!(
+                    "SHA-256 mismatch for '{}' (expected {}, got {})",
+                    full_path.display(),
+                    expected,
+                    actual
+                ))
+            } else {
+                None
+            }
+        }
+        Err(err) => Some(format!(
+            "manifest file '{}' unreadable or missing: {err}",
+            full_path.display()
+        )),
+    }
+}
+
+fn verify_manifest_entries(
+    entries: &[(usize, &str, PathBuf)],
+    max_workers: usize,
+) -> Vec<(usize, String)> {
+    let worker_count = max_workers.min(entries.len());
+    if worker_count <= 1 {
+        let mut errors = Vec::new();
+        for (line_idx, expected, full_path) in entries {
+            if let Some(err) = verify_manifest_entry(expected, full_path) {
+                errors.push((*line_idx, err));
+            }
+        }
+        return errors;
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let worker_errors: Vec<Vec<(usize, String)>> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            handles.push(scope.spawn(|| {
+                let mut local_errors = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some((line_idx, expected, full_path)) = entries.get(idx) else {
+                        break;
+                    };
+                    if let Some(err) = verify_manifest_entry(expected, full_path) {
+                        local_errors.push((*line_idx, err));
+                    }
+                }
+                local_errors
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("manifest hashing worker panicked"))
+            .collect()
+    });
+
+    let mut errors = Vec::new();
+    for local_errors in worker_errors {
+        errors.extend(local_errors);
+    }
+    errors
 }
 
 fn check_rustup_link(prefix: &Path, requested_name: Option<&str>) -> CheckCategoryReport {
@@ -795,5 +857,194 @@ fn check_rustup_link(prefix: &Path, requested_name: Option<&str>) -> CheckCatego
             errors: Vec::new(),
             remediation: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sha256::sha256_bytes;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_DIR_ID: AtomicUsize = AtomicUsize::new(0);
+
+    fn unique_test_dir(stem: &str) -> PathBuf {
+        let id = TEST_DIR_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rustauto_self_test_{}_{}_{}",
+            std::process::id(),
+            id,
+            stem
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn check_manifest_passes_multiple_files_with_uneven_sizes() {
+        let dir = unique_test_dir("manifest_multi_pass");
+        let mut manifest = String::new();
+
+        for i in 0..16usize {
+            let rel = format!("file_{i:02}.bin");
+            let payload = vec![(i as u8).wrapping_mul(37); (i + 1) * 4096];
+            fs::write(dir.join(&rel), &payload).unwrap();
+            let digest = sha256_bytes(&payload);
+            let digest_str = if i % 2 == 0 {
+                digest.to_uppercase()
+            } else {
+                digest
+            };
+            let prefix = if i % 3 == 0 { "./" } else { "" };
+            manifest.push_str(&format!("{digest_str}  {prefix}{rel}\n"));
+        }
+
+        let manifest_path = dir.join("MANIFEST.sha256");
+        fs::write(&manifest_path, manifest).unwrap();
+
+        let mut warnings = Vec::new();
+        let report = check_manifest(&dir, Some(&manifest_path), &mut warnings);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(report.status, CheckStatus::Pass);
+        assert_eq!(report.checked_count, 16);
+        assert!(report.errors.is_empty(), "errors={:?}", report.errors);
+        assert!(report.remediation.is_none());
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn check_manifest_preserves_deterministic_line_order_across_error_types() {
+        let dir = unique_test_dir("manifest_error_order");
+
+        let ok_payload = b"valid-file-content";
+        let ok_digest = sha256_bytes(ok_payload);
+        fs::write(dir.join("ok.bin"), ok_payload).unwrap();
+
+        let bad1_payload = vec![0xAA; 128 * 1024];
+        fs::write(dir.join("bad1.bin"), &bad1_payload).unwrap();
+        let bad2_payload = b"small-mismatch";
+        fs::write(dir.join("bad2.bin"), bad2_payload).unwrap();
+
+        let wrong_digest_1 = "0".repeat(64);
+        let wrong_digest_2 = "f".repeat(64);
+
+        let manifest_content = format!(
+            "not-a-valid-line\n\
+             {wrong_digest_1}  ./bad1.bin\n\
+             \n\
+             {ok_digest}  ./missing_a.bin\n\
+             {ok_digest}  ./ok.bin\n\
+             another bad line\n\
+             {wrong_digest_2}  ./bad2.bin\n\
+             {ok_digest}  ./missing_b.bin\n"
+        );
+        let manifest_path = dir.join("MANIFEST.sha256");
+        fs::write(&manifest_path, &manifest_content).unwrap();
+
+        let mut warnings = Vec::new();
+        let report = check_manifest(&dir, Some(&manifest_path), &mut warnings);
+
+        assert_eq!(report.status, CheckStatus::Fail);
+        assert_eq!(report.exit_code, EXIT_MANIFEST_FAILURE);
+        assert_eq!(report.checked_count, 5);
+        assert!(report.remediation.is_some());
+        assert_eq!(report.errors.len(), 6, "errors={:?}", report.errors);
+
+        assert!(
+            report.errors[0].contains("malformed checksum line 1"),
+            "err0={}",
+            report.errors[0]
+        );
+        assert!(
+            report.errors[1].contains("SHA-256 mismatch") && report.errors[1].contains("bad1.bin"),
+            "err1={}",
+            report.errors[1]
+        );
+        assert!(
+            report.errors[2].contains("unreadable or missing")
+                && report.errors[2].contains("missing_a.bin"),
+            "err2={}",
+            report.errors[2]
+        );
+        assert!(
+            report.errors[3].contains("malformed checksum line 6"),
+            "err3={}",
+            report.errors[3]
+        );
+        assert!(
+            report.errors[4].contains("SHA-256 mismatch") && report.errors[4].contains("bad2.bin"),
+            "err4={}",
+            report.errors[4]
+        );
+        assert!(
+            report.errors[5].contains("unreadable or missing")
+                && report.errors[5].contains("missing_b.bin"),
+            "err5={}",
+            report.errors[5]
+        );
+
+        // Verify exact parity between 1-worker and multi-worker hashing paths.
+        let entries = vec![
+            (1, wrong_digest_1.as_str(), dir.join("bad1.bin")),
+            (3, ok_digest.as_str(), dir.join("missing_a.bin")),
+            (4, ok_digest.as_str(), dir.join("ok.bin")),
+            (6, wrong_digest_2.as_str(), dir.join("bad2.bin")),
+            (7, ok_digest.as_str(), dir.join("missing_b.bin")),
+        ];
+        let mut serial_errors = verify_manifest_entries(&entries, 1);
+        serial_errors.sort_by_key(|(idx, _)| *idx);
+        for _ in 0..8 {
+            let mut parallel_errors = verify_manifest_entries(&entries, 4);
+            parallel_errors.sort_by_key(|(idx, _)| *idx);
+            assert_eq!(parallel_errors, serial_errors);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_manifest_handles_single_entry_and_empty_manifests() {
+        let dir = unique_test_dir("manifest_single_and_empty");
+        let payload = b"single-entry-data";
+        fs::write(dir.join("only.bin"), payload).unwrap();
+        let digest = sha256_bytes(payload);
+
+        // Single valid entry passes via the single-thread fast path.
+        let single_ok = dir.join("single_ok.sha256");
+        fs::write(&single_ok, format!("{digest}  ./only.bin\n")).unwrap();
+        let mut warnings = Vec::new();
+        let ok_report = check_manifest(&dir, Some(&single_ok), &mut warnings);
+        assert_eq!(ok_report.status, CheckStatus::Pass);
+        assert_eq!(ok_report.checked_count, 1);
+        assert!(ok_report.errors.is_empty());
+
+        // Single mismatched entry fails with exact mismatch diagnostic.
+        let single_bad = dir.join("single_bad.sha256");
+        fs::write(&single_bad, format!("{}  ./only.bin\n", "a".repeat(64))).unwrap();
+        let bad_report = check_manifest(&dir, Some(&single_bad), &mut warnings);
+        assert_eq!(bad_report.status, CheckStatus::Fail);
+        assert_eq!(bad_report.checked_count, 1);
+        assert_eq!(bad_report.errors.len(), 1);
+        assert!(bad_report.errors[0].contains("SHA-256 mismatch"));
+
+        // Empty and whitespace-only manifests fail with the empty-manifest error.
+        for (name, content) in [("empty.sha256", ""), ("blank.sha256", "  \n\t\n")] {
+            let empty_manifest = dir.join(name);
+            fs::write(&empty_manifest, content).unwrap();
+            let empty_report = check_manifest(&dir, Some(&empty_manifest), &mut warnings);
+            assert_eq!(empty_report.status, CheckStatus::Fail, "manifest={name}");
+            assert_eq!(empty_report.exit_code, EXIT_MANIFEST_FAILURE);
+            assert_eq!(empty_report.checked_count, 0);
+            assert_eq!(empty_report.errors.len(), 1);
+            assert!(
+                empty_report.errors[0].contains("contains no checksum entries"),
+                "err={}",
+                empty_report.errors[0]
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

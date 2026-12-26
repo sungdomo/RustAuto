@@ -504,6 +504,130 @@ fn rustauto_self_test_clean_prefix_json_and_failure_codes() {
 
 #[test]
 #[cfg(unix)]
+fn rustauto_self_test_manifest_error_order_single_and_empty() {
+    use rustauto_targets::json::{JsonValue, parse_json};
+    use rustauto_targets::self_test::EXIT_MANIFEST_FAILURE;
+    use rustauto_targets::sha256::sha256_file;
+
+    let prefix = unique_temp_dir("self_test_manifest_cases");
+    create_mock_toolchain_prefix(&prefix);
+
+    // 1. Interleaved malformed, missing, and mismatched entries preserve manifest line order in JSON.
+    let rustc_digest = sha256_file(&prefix.join("bin/rustc")).unwrap();
+    let bad_digest_1 = "0".repeat(64);
+    let bad_digest_2 = "f".repeat(64);
+    let mixed_manifest = prefix.join("MANIFEST.mixed.sha256");
+    fs::write(
+        &mixed_manifest,
+        format!(
+            "bad-line-one\n\
+             {bad_digest_1}  ./bin/rustc\n\
+             {rustc_digest}  ./bin/does-not-exist-a\n\
+             {rustc_digest}  ./bin/rustc\n\
+             bad-line-five\n\
+             {bad_digest_2}  ./bin/cargo\n\
+             {rustc_digest}  ./bin/does-not-exist-b\n"
+        ),
+    )
+    .unwrap();
+
+    let mixed_out = Command::new(self_test_bin())
+        .args([
+            "--prefix",
+            prefix.to_str().unwrap(),
+            "--manifest",
+            mixed_manifest.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(mixed_out.status.code(), Some(EXIT_MANIFEST_FAILURE));
+    let parsed = parse_json(&String::from_utf8_lossy(&mixed_out.stdout)).unwrap();
+    let checks = parsed
+        .as_object()
+        .unwrap()
+        .get("checks")
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    let manifest_check = checks
+        .iter()
+        .find(|c| {
+            c.as_object()
+                .and_then(|o| o.get("category"))
+                .and_then(JsonValue::as_str)
+                == Some("manifest")
+        })
+        .unwrap()
+        .as_object()
+        .unwrap();
+    assert_eq!(
+        manifest_check.get("status").and_then(JsonValue::as_str),
+        Some("fail")
+    );
+    assert_eq!(
+        manifest_check
+            .get("checked_count")
+            .and_then(JsonValue::as_i64),
+        Some(5)
+    );
+    let errors: Vec<&str> = manifest_check
+        .get("errors")
+        .and_then(JsonValue::as_array)
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(errors.len(), 6, "errors={errors:?}");
+    assert!(errors[0].contains("malformed checksum line 1"));
+    assert!(errors[1].contains("SHA-256 mismatch") && errors[1].contains("bin/rustc"));
+    assert!(errors[2].contains("unreadable or missing") && errors[2].contains("does-not-exist-a"));
+    assert!(errors[3].contains("malformed checksum line 5"));
+    assert!(errors[4].contains("SHA-256 mismatch") && errors[4].contains("bin/cargo"));
+    assert!(errors[5].contains("unreadable or missing") && errors[5].contains("does-not-exist-b"));
+
+    // 2. Single-entry manifest passes with exit 0.
+    let single_manifest = prefix.join("MANIFEST.single.sha256");
+    fs::write(&single_manifest, format!("{rustc_digest}  ./bin/rustc\n")).unwrap();
+    let single_out = Command::new(self_test_bin())
+        .args([
+            "--prefix",
+            prefix.to_str().unwrap(),
+            "--manifest",
+            single_manifest.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        single_out.status.code(),
+        Some(0),
+        "stdout={}",
+        String::from_utf8_lossy(&single_out.stdout)
+    );
+
+    // 3. Empty manifest fails with EXIT_MANIFEST_FAILURE.
+    let empty_manifest = prefix.join("MANIFEST.empty.sha256");
+    fs::write(&empty_manifest, "\n").unwrap();
+    let empty_out = Command::new(self_test_bin())
+        .args([
+            "--prefix",
+            prefix.to_str().unwrap(),
+            "--manifest",
+            empty_manifest.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(empty_out.status.code(), Some(EXIT_MANIFEST_FAILURE));
+    assert!(
+        String::from_utf8_lossy(&empty_out.stdout).contains("contains no checksum entries"),
+        "stdout={}",
+        String::from_utf8_lossy(&empty_out.stdout)
+    );
+
+    let _ = fs::remove_dir_all(&prefix);
+}
+
+#[test]
+#[cfg(unix)]
 fn rustauto_safety_check_cli_emits_audit_manifest_and_enforces_clang_and_rh850() {
     use rustauto_targets::json::{JsonValue, parse_json};
 
