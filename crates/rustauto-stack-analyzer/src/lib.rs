@@ -2785,9 +2785,13 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
 }
 
 #[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use rustauto_elf::{SHT_STRTAB, SHT_SYMTAB};
+    use crate::common::{ElfBuilder, RawSection, encode_uleb128};
 
     #[test]
     fn test_uleb128_decoding() {
@@ -2968,18 +2972,7 @@ mod tests {
         }
         names.push("leaf".to_string());
 
-        let mut shstr = vec![0u8];
-        let mut add_shstr = |s: &str| -> u32 {
-            let off = shstr.len() as u32;
-            shstr.extend_from_slice(s.as_bytes());
-            shstr.push(0);
-            off
-        };
-
-        let mut strtab = vec![0u8];
-        let mut symtab = vec![0u8; 16];
-        let mut text_blobs = Vec::with_capacity(total_funcs);
-        let mut stack_sizes = Vec::new();
+        let mut eb = ElfBuilder::new(EM_TRICORE);
 
         for (idx, name) in names.iter().enumerate() {
             let pc = addr_of(idx);
@@ -3017,171 +3010,23 @@ mod tests {
                     2 => 16u64,
                     _ => unreachable!(),
                 };
-                stack_sizes.extend_from_slice(&pc.to_le_bytes());
-                stack_sizes.extend_from_slice(&encode_uleb128(frame_sz));
+                eb.add_stack_size(pc, frame_sz);
             }
-            text_blobs.push(code);
-
-            let name_off = strtab.len() as u32;
-            strtab.extend_from_slice(name.as_bytes());
-            strtab.push(0);
-            let mut sym = [0u8; 16];
-            sym[0..4].copy_from_slice(&name_off.to_le_bytes());
-            sym[4..8].copy_from_slice(&pc.to_le_bytes());
-            sym[8..12].copy_from_slice(&FUNC_SIZE.to_le_bytes());
-            sym[12] = (1 << 4) | STT_FUNC;
-            let shndx = (1 + idx) as u16;
-            sym[14..16].copy_from_slice(&shndx.to_le_bytes());
-            symtab.extend_from_slice(&sym);
+            eb.add_text_section_func(&format!(".text.{name}"), name, pc, &code);
         }
 
-        let dummy_rela = [0u8; 24];
-        let mut buf = vec![0u8; 52];
-        let mut shdrs: Vec<[u8; 40]> = Vec::new();
-        let push_sh = |shdrs: &mut Vec<[u8; 40]>,
-                       name: u32,
-                       ty: u32,
-                       flags: u32,
-                       addr: u32,
-                       off: u32,
-                       sz: u32,
-                       link: u32,
-                       info: u32,
-                       entsize: u32| {
-            let mut sh = [0u8; 40];
-            sh[0..4].copy_from_slice(&name.to_le_bytes());
-            sh[4..8].copy_from_slice(&ty.to_le_bytes());
-            sh[8..12].copy_from_slice(&flags.to_le_bytes());
-            sh[12..16].copy_from_slice(&addr.to_le_bytes());
-            sh[16..20].copy_from_slice(&off.to_le_bytes());
-            sh[20..24].copy_from_slice(&sz.to_le_bytes());
-            sh[24..28].copy_from_slice(&link.to_le_bytes());
-            sh[28..32].copy_from_slice(&info.to_le_bytes());
-            sh[36..40].copy_from_slice(&entsize.to_le_bytes());
-            shdrs.push(sh);
-        };
+        eb.add_raw_section(RawSection {
+            name: ".rela.text.rust_main".to_string(),
+            sh_type: SHT_RELA,
+            sh_flags: 0,
+            sh_addr: 0,
+            sh_link: 0,
+            sh_info: 1,
+            sh_entsize: 12,
+            data: vec![0u8; 24],
+        });
 
-        push_sh(&mut shdrs, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        for (idx, blob) in text_blobs.iter().enumerate() {
-            let off = buf.len() as u32;
-            buf.extend_from_slice(blob);
-            let sname = add_shstr(&format!(".text.{}", names[idx]));
-            push_sh(
-                &mut shdrs,
-                sname,
-                SHT_PROGBITS,
-                SHF_EXECINSTR | 2,
-                addr_of(idx),
-                off,
-                blob.len() as u32,
-                0,
-                0,
-                0,
-            );
-        }
-
-        let rela_off = buf.len() as u32;
-        buf.extend_from_slice(&dummy_rela);
-        let rela_name = add_shstr(".rela.text.rust_main");
-        push_sh(
-            &mut shdrs,
-            rela_name,
-            SHT_RELA,
-            0,
-            0,
-            rela_off,
-            dummy_rela.len() as u32,
-            0,
-            1,
-            12,
-        );
-
-        let ss_off = buf.len() as u32;
-        buf.extend_from_slice(&stack_sizes);
-        let ss_name = add_shstr(".stack_sizes");
-        push_sh(
-            &mut shdrs,
-            ss_name,
-            SHT_PROGBITS,
-            0,
-            0,
-            ss_off,
-            stack_sizes.len() as u32,
-            0,
-            0,
-            0,
-        );
-
-        let sym_idx = shdrs.len() as u32;
-        let str_idx = sym_idx + 1;
-        let shstr_idx = (sym_idx + 2) as u16;
-
-        let sym_off = buf.len() as u32;
-        buf.extend_from_slice(&symtab);
-        let sym_name = add_shstr(".symtab");
-        push_sh(
-            &mut shdrs,
-            sym_name,
-            SHT_SYMTAB,
-            0,
-            0,
-            sym_off,
-            symtab.len() as u32,
-            str_idx,
-            1,
-            16,
-        );
-
-        let str_off = buf.len() as u32;
-        buf.extend_from_slice(&strtab);
-        let str_name = add_shstr(".strtab");
-        push_sh(
-            &mut shdrs,
-            str_name,
-            SHT_STRTAB,
-            0,
-            0,
-            str_off,
-            strtab.len() as u32,
-            0,
-            0,
-            0,
-        );
-
-        let shstr_name = add_shstr(".shstrtab");
-        let shstr_off = buf.len() as u32;
-        buf.extend_from_slice(&shstr);
-        push_sh(
-            &mut shdrs,
-            shstr_name,
-            SHT_STRTAB,
-            0,
-            0,
-            shstr_off,
-            shstr.len() as u32,
-            0,
-            0,
-            0,
-        );
-
-        let shoff = buf.len() as u32;
-        let shnum = shdrs.len() as u16;
-        for sh in &shdrs {
-            buf.extend_from_slice(sh);
-        }
-
-        buf[0..4].copy_from_slice(b"\x7fELF");
-        buf[4] = 1;
-        buf[5] = 1;
-        buf[6] = 1;
-        buf[16..18].copy_from_slice(&2u16.to_le_bytes());
-        buf[18..20].copy_from_slice(&EM_TRICORE.to_le_bytes());
-        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
-        buf[32..36].copy_from_slice(&shoff.to_le_bytes());
-        buf[40..42].copy_from_slice(&52u16.to_le_bytes());
-        buf[46..48].copy_from_slice(&40u16.to_le_bytes());
-        buf[48..50].copy_from_slice(&shnum.to_le_bytes());
-        buf[50..52].copy_from_slice(&shstr_idx.to_le_bytes());
+        let buf = eb.build();
 
         let cfg = AnalyzerConfig {
             entries: vec!["rust_main".to_string()],
@@ -3474,360 +3319,16 @@ mod tests {
     }
 
     fn build_synthetic_tricore_elf() -> Vec<u8> {
-        let mut shstr = Vec::from(&b"\0.text\0.symtab\0.strtab\0.shstrtab\0"[..]);
-        let sh_text_name = 1u32;
-        let sh_sym_name = 7u32;
-        let sh_str_name = 15u32;
-        let sh_shstr_name = 23u32;
-
-        // 7 functions, each a single 2-byte `ret` (0x00, 0x90).
-        let names = [
-            "rust_main",
-            "isr_lo_a",
-            "isr_lo_b",
-            "isr_hi",
-            "ext_asm",
-            "dispatch",
-            "cb_a",
-        ];
-        let text: Vec<u8> = [0x00u8, 0x90].repeat(names.len());
-        let mut strtab = vec![0u8];
-        let mut symtab = vec![0u8; 16]; // STN_UNDEF
-        for (idx, name) in names.iter().enumerate() {
-            let name_off = strtab.len() as u32;
-            strtab.extend_from_slice(name.as_bytes());
-            strtab.push(0);
-            let mut s = [0u8; 16];
-            s[0..4].copy_from_slice(&name_off.to_le_bytes());
-            s[4..8].copy_from_slice(&(0x1000u32 + (idx as u32) * 2).to_le_bytes());
-            s[8..12].copy_from_slice(&2u32.to_le_bytes());
-            s[12] = (1 << 4) | STT_FUNC;
-            s[14..16].copy_from_slice(&1u16.to_le_bytes());
-            symtab.extend_from_slice(&s);
-        }
-        // Give rust_main=sub.a 16, isr_lo_a=sub.a 32, isr_lo_b=sub.a 64, isr_hi=ret (override 96)
-        let mut text_patched = text;
-        text_patched[0..2].copy_from_slice(&[0x20, 16]);
-        text_patched[2..4].copy_from_slice(&[0x20, 32]);
-        text_patched[4..6].copy_from_slice(&[0x20, 64]);
-
-        let mut buf = vec![0u8; 52];
-        let text_off = buf.len() as u32;
-        buf.extend_from_slice(&text_patched);
-        let sym_off = buf.len() as u32;
-        buf.extend_from_slice(&symtab);
-        let str_off = buf.len() as u32;
-        buf.extend_from_slice(&strtab);
-        let shstr_off = buf.len() as u32;
-        buf.extend_from_slice(&shstr);
-        let shoff = buf.len() as u32;
-
-        let push_sh = |b: &mut Vec<u8>,
-                       name: u32,
-                       ty: u32,
-                       flags: u32,
-                       addr: u32,
-                       off: u32,
-                       sz: u32,
-                       link: u32,
-                       info: u32,
-                       entsize: u32| {
-            let mut sh = [0u8; 40];
-            sh[0..4].copy_from_slice(&name.to_le_bytes());
-            sh[4..8].copy_from_slice(&ty.to_le_bytes());
-            sh[8..12].copy_from_slice(&flags.to_le_bytes());
-            sh[12..16].copy_from_slice(&addr.to_le_bytes());
-            sh[16..20].copy_from_slice(&off.to_le_bytes());
-            sh[20..24].copy_from_slice(&sz.to_le_bytes());
-            sh[24..28].copy_from_slice(&link.to_le_bytes());
-            sh[28..32].copy_from_slice(&info.to_le_bytes());
-            sh[36..40].copy_from_slice(&entsize.to_le_bytes());
-            b.extend_from_slice(&sh);
-        };
-        push_sh(&mut buf, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        push_sh(
-            &mut buf,
-            sh_text_name,
-            SHT_PROGBITS,
-            SHF_EXECINSTR | 2,
-            0x1000,
-            text_off,
-            text_patched.len() as u32,
-            0,
-            0,
-            0,
-        );
-        push_sh(
-            &mut buf,
-            sh_sym_name,
-            rustauto_elf::SHT_SYMTAB,
-            0,
-            0,
-            sym_off,
-            symtab.len() as u32,
-            3,
-            1,
-            16,
-        );
-        push_sh(
-            &mut buf,
-            sh_str_name,
-            rustauto_elf::SHT_STRTAB,
-            0,
-            0,
-            str_off,
-            strtab.len() as u32,
-            0,
-            0,
-            0,
-        );
-        push_sh(
-            &mut buf,
-            sh_shstr_name,
-            rustauto_elf::SHT_STRTAB,
-            0,
-            0,
-            shstr_off,
-            shstr.len() as u32,
-            0,
-            0,
-            0,
-        );
-
-        // ELF32 header
-        buf[0..4].copy_from_slice(b"\x7fELF");
-        buf[4] = 1; // ELFCLASS32
-        buf[5] = 1; // ELFDATA2LSB
-        buf[6] = 1; // EV_CURRENT
-        buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-        buf[18..20].copy_from_slice(&EM_TRICORE.to_le_bytes());
-        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
-        buf[32..36].copy_from_slice(&shoff.to_le_bytes());
-        buf[40..42].copy_from_slice(&52u16.to_le_bytes());
-        buf[46..48].copy_from_slice(&40u16.to_le_bytes());
-        buf[48..50].copy_from_slice(&5u16.to_le_bytes());
-        buf[50..52].copy_from_slice(&4u16.to_le_bytes());
-        let _ = &mut shstr;
-        buf
-    }
-
-    struct ElfBuilder {
-        e_machine: u16,
-        text_base: u32,
-        text: Vec<u8>,
-        syms: Vec<(String, u32, u32, u8, u16)>,
-        stack_sizes: Vec<(u32, u64)>,
-        stack_sec_size: Option<u32>,
-        csa_sec_size: Option<u32>,
-    }
-
-    impl ElfBuilder {
-        fn new(e_machine: u16) -> Self {
-            Self {
-                e_machine,
-                text_base: 0x1000,
-                text: Vec::new(),
-                syms: Vec::new(),
-                stack_sizes: Vec::new(),
-                stack_sec_size: None,
-                csa_sec_size: None,
-            }
-        }
-
-        fn add_func(&mut self, name: &str, code: &[u8]) -> u32 {
-            let addr = self.text_base + self.text.len() as u32;
-            self.text.extend_from_slice(code);
-            self.syms
-                .push((name.to_string(), addr, code.len() as u32, STT_FUNC, 1));
-            addr
-        }
-
-        fn add_abs_sym(&mut self, name: &str, value: u32) {
-            self.syms.push((name.to_string(), value, 0, 0, 0xFFF1));
-        }
-
-        fn add_stack_size(&mut self, addr: u32, frame_bytes: u64) {
-            self.stack_sizes.push((addr, frame_bytes));
-        }
-
-        fn build(&self) -> Vec<u8> {
-            let mut shstr = Vec::from(&b"\0.text\0.symtab\0.strtab\0.shstrtab\0"[..]);
-            let sh_text_name = 1u32;
-            let sh_sym_name = 7u32;
-            let sh_str_name = 15u32;
-            let sh_shstr_name = 23u32;
-
-            let sh_ss_name = if !self.stack_sizes.is_empty() {
-                let off = shstr.len() as u32;
-                shstr.extend_from_slice(b".stack_sizes\0");
-                Some(off)
-            } else {
-                None
-            };
-            let sh_stack_name = self.stack_sec_size.map(|_| {
-                let off = shstr.len() as u32;
-                shstr.extend_from_slice(b".stack\0");
-                off
-            });
-            let sh_csa_name = self.csa_sec_size.map(|_| {
-                let off = shstr.len() as u32;
-                shstr.extend_from_slice(b".csa\0");
-                off
-            });
-
-            let mut strtab = vec![0u8];
-            let mut symtab = vec![0u8; 16];
-            for (name, val, sz, ty, shndx) in &self.syms {
-                let name_off = strtab.len() as u32;
-                strtab.extend_from_slice(name.as_bytes());
-                strtab.push(0);
-                let mut s = [0u8; 16];
-                s[0..4].copy_from_slice(&name_off.to_le_bytes());
-                s[4..8].copy_from_slice(&val.to_le_bytes());
-                s[8..12].copy_from_slice(&sz.to_le_bytes());
-                s[12] = (1 << 4) | (*ty & 0xF);
-                s[14..16].copy_from_slice(&shndx.to_le_bytes());
-                symtab.extend_from_slice(&s);
-            }
-
-            let mut ss_bytes = Vec::new();
-            for &(addr, mut val) in &self.stack_sizes {
-                ss_bytes.extend_from_slice(&addr.to_le_bytes());
-                loop {
-                    let mut byte = (val & 0x7F) as u8;
-                    val >>= 7;
-                    if val != 0 {
-                        byte |= 0x80;
-                    }
-                    ss_bytes.push(byte);
-                    if val == 0 {
-                        break;
-                    }
-                }
-            }
-
-            let mut buf = vec![0u8; 52];
-            let text_off = buf.len() as u32;
-            buf.extend_from_slice(&self.text);
-            let sym_off = buf.len() as u32;
-            buf.extend_from_slice(&symtab);
-            let str_off = buf.len() as u32;
-            buf.extend_from_slice(&strtab);
-            let shstr_off = buf.len() as u32;
-            buf.extend_from_slice(&shstr);
-            let ss_off = buf.len() as u32;
-            buf.extend_from_slice(&ss_bytes);
-            let shoff = buf.len() as u32;
-
-            let mut sh_count = 0u16;
-            let mut push_sh = |b: &mut Vec<u8>,
-                               name: u32,
-                               ty: u32,
-                               flags: u32,
-                               addr: u32,
-                               off: u32,
-                               sz: u32,
-                               link: u32,
-                               info: u32,
-                               entsize: u32| {
-                let mut sh = [0u8; 40];
-                sh[0..4].copy_from_slice(&name.to_le_bytes());
-                sh[4..8].copy_from_slice(&ty.to_le_bytes());
-                sh[8..12].copy_from_slice(&flags.to_le_bytes());
-                sh[12..16].copy_from_slice(&addr.to_le_bytes());
-                sh[16..20].copy_from_slice(&off.to_le_bytes());
-                sh[20..24].copy_from_slice(&sz.to_le_bytes());
-                sh[24..28].copy_from_slice(&link.to_le_bytes());
-                sh[28..32].copy_from_slice(&info.to_le_bytes());
-                sh[36..40].copy_from_slice(&entsize.to_le_bytes());
-                b.extend_from_slice(&sh);
-                sh_count += 1;
-            };
-            push_sh(&mut buf, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-            push_sh(
-                &mut buf,
-                sh_text_name,
-                SHT_PROGBITS,
-                SHF_EXECINSTR | 2,
-                self.text_base,
-                text_off,
-                self.text.len() as u32,
-                0,
-                0,
-                0,
-            );
-            push_sh(
-                &mut buf,
-                sh_sym_name,
-                SHT_SYMTAB,
-                0,
-                0,
-                sym_off,
-                symtab.len() as u32,
-                3,
-                1,
-                16,
-            );
-            push_sh(
-                &mut buf,
-                sh_str_name,
-                SHT_STRTAB,
-                0,
-                0,
-                str_off,
-                strtab.len() as u32,
-                0,
-                0,
-                0,
-            );
-            push_sh(
-                &mut buf,
-                sh_shstr_name,
-                SHT_STRTAB,
-                0,
-                0,
-                shstr_off,
-                shstr.len() as u32,
-                0,
-                0,
-                0,
-            );
-            if let Some(name) = sh_ss_name {
-                push_sh(
-                    &mut buf,
-                    name,
-                    SHT_PROGBITS,
-                    0,
-                    0,
-                    ss_off,
-                    ss_bytes.len() as u32,
-                    0,
-                    0,
-                    0,
-                );
-            }
-            if let (Some(name), Some(sz)) = (sh_stack_name, self.stack_sec_size) {
-                // SHT_NOBITS = 8
-                push_sh(&mut buf, name, 8, 3, 0x7000_2000, 0, sz, 0, 0, 0);
-            }
-            if let (Some(name), Some(sz)) = (sh_csa_name, self.csa_sec_size) {
-                push_sh(&mut buf, name, 8, 3, 0x7000_0000, 0, sz, 0, 0, 0);
-            }
-
-            buf[0..4].copy_from_slice(b"\x7fELF");
-            buf[4] = 1;
-            buf[5] = 1;
-            buf[6] = 1;
-            buf[16..18].copy_from_slice(&2u16.to_le_bytes());
-            buf[18..20].copy_from_slice(&self.e_machine.to_le_bytes());
-            buf[20..24].copy_from_slice(&1u32.to_le_bytes());
-            buf[32..36].copy_from_slice(&shoff.to_le_bytes());
-            buf[40..42].copy_from_slice(&52u16.to_le_bytes());
-            buf[46..48].copy_from_slice(&40u16.to_le_bytes());
-            buf[48..50].copy_from_slice(&sh_count.to_le_bytes());
-            buf[50..52].copy_from_slice(&4u16.to_le_bytes());
-            buf
-        }
+        let mut eb = ElfBuilder::new(EM_TRICORE);
+        // Give rust_main=sub.a 16, isr_lo_a=sub.a 32, isr_lo_b=sub.a 64, remaining=ret
+        eb.add_func("rust_main", &[0x20, 16]);
+        eb.add_func("isr_lo_a", &[0x20, 32]);
+        eb.add_func("isr_lo_b", &[0x20, 64]);
+        eb.add_func("isr_hi", &[0x00, 0x90]);
+        eb.add_func("ext_asm", &[0x00, 0x90]);
+        eb.add_func("dispatch", &[0x00, 0x90]);
+        eb.add_func("cb_a", &[0x00, 0x90]);
+        eb.build()
     }
 
     fn encode_tc_rel24(op: u8, pc: u32, target: u32) -> [u8; 4] {
@@ -4319,170 +3820,22 @@ mod tests {
         assert!(dot.bytes().all(|b| b == b'\n' || !(b < 0x20 || b == 0x7f)));
     }
 
-    fn encode_uleb128(mut val: u64) -> Vec<u8> {
-        let mut out = Vec::new();
-        loop {
-            let mut byte = (val & 0x7F) as u8;
-            val >>= 7;
-            if val != 0 {
-                byte |= 0x80;
-            }
-            out.push(byte);
-            if val == 0 {
-                break;
-            }
-        }
-        out
-    }
-
     fn build_tricore_elf_with_stack_sizes(
         stack_sizes_payload: Option<&[u8]>,
         custom_stack_sizes_sh: Option<(u32, u32)>,
     ) -> Vec<u8> {
-        let shstr = b"\0.text\0.symtab\0.strtab\0.shstrtab\0.stack_sizes\0";
-        let sh_text_name = 1u32;
-        let sh_sym_name = 7u32;
-        let sh_str_name = 15u32;
-        let sh_shstr_name = 23u32;
-        let sh_stack_sizes_name = 33u32;
-
+        let mut eb = ElfBuilder::new(EM_TRICORE);
         // main at 0x1000 (size 6): call +6 (0x1006 -> callee) + ret
         // CALL32 disp24 = (0x1006 - 0x1000) / 2 = 3 -> [0x6D, 0x00, 0x03, 0x00]
         // callee at 0x1006 (size 2): ret [0x00, 0x90]
-        let text: Vec<u8> = vec![0x6D, 0x00, 0x03, 0x00, 0x00, 0x90, 0x00, 0x90];
-
-        let mut strtab = vec![0u8];
-        let mut symtab = vec![0u8; 16]; // STN_UNDEF
-        for (name, addr, size) in [("main", 0x1000u32, 6u32), ("callee", 0x1006u32, 2u32)] {
-            let name_off = strtab.len() as u32;
-            strtab.extend_from_slice(name.as_bytes());
-            strtab.push(0);
-            let mut s = [0u8; 16];
-            s[0..4].copy_from_slice(&name_off.to_le_bytes());
-            s[4..8].copy_from_slice(&addr.to_le_bytes());
-            s[8..12].copy_from_slice(&size.to_le_bytes());
-            s[12] = (1 << 4) | STT_FUNC;
-            s[14..16].copy_from_slice(&1u16.to_le_bytes());
-            symtab.extend_from_slice(&s);
-        }
-
-        let mut buf = vec![0u8; 52];
-        let text_off = buf.len() as u32;
-        buf.extend_from_slice(&text);
-        let sym_off = buf.len() as u32;
-        buf.extend_from_slice(&symtab);
-        let str_off = buf.len() as u32;
-        buf.extend_from_slice(&strtab);
-        let shstr_off = buf.len() as u32;
-        buf.extend_from_slice(shstr);
-        let (ss_off, ss_sz) = if let Some((o, s)) = custom_stack_sizes_sh {
-            (o, s)
+        eb.add_func("main", &[0x6D, 0x00, 0x03, 0x00, 0x00, 0x90]);
+        eb.add_func("callee", &[0x00, 0x90]);
+        if let Some((sh_offset, sh_size)) = custom_stack_sizes_sh {
+            eb.set_stack_sizes_header_override(sh_offset, sh_size);
         } else if let Some(payload) = stack_sizes_payload {
-            let o = buf.len() as u32;
-            buf.extend_from_slice(payload);
-            (o, payload.len() as u32)
-        } else {
-            (0, 0)
-        };
-        let shoff = buf.len() as u32;
-
-        let push_sh = |b: &mut Vec<u8>,
-                       name: u32,
-                       ty: u32,
-                       flags: u32,
-                       addr: u32,
-                       off: u32,
-                       sz: u32,
-                       link: u32,
-                       info: u32,
-                       entsize: u32| {
-            let mut sh = [0u8; 40];
-            sh[0..4].copy_from_slice(&name.to_le_bytes());
-            sh[4..8].copy_from_slice(&ty.to_le_bytes());
-            sh[8..12].copy_from_slice(&flags.to_le_bytes());
-            sh[12..16].copy_from_slice(&addr.to_le_bytes());
-            sh[16..20].copy_from_slice(&off.to_le_bytes());
-            sh[20..24].copy_from_slice(&sz.to_le_bytes());
-            sh[24..28].copy_from_slice(&link.to_le_bytes());
-            sh[28..32].copy_from_slice(&info.to_le_bytes());
-            sh[36..40].copy_from_slice(&entsize.to_le_bytes());
-            b.extend_from_slice(&sh);
-        };
-        push_sh(&mut buf, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        push_sh(
-            &mut buf,
-            sh_text_name,
-            SHT_PROGBITS,
-            SHF_EXECINSTR | 2,
-            0x1000,
-            text_off,
-            text.len() as u32,
-            0,
-            0,
-            0,
-        );
-        push_sh(
-            &mut buf,
-            sh_sym_name,
-            SHT_SYMTAB,
-            0,
-            0,
-            sym_off,
-            symtab.len() as u32,
-            3,
-            1,
-            16,
-        );
-        push_sh(
-            &mut buf,
-            sh_str_name,
-            SHT_STRTAB,
-            0,
-            0,
-            str_off,
-            strtab.len() as u32,
-            0,
-            0,
-            0,
-        );
-        push_sh(
-            &mut buf,
-            sh_shstr_name,
-            SHT_STRTAB,
-            0,
-            0,
-            shstr_off,
-            shstr.len() as u32,
-            0,
-            0,
-            0,
-        );
-        push_sh(
-            &mut buf,
-            sh_stack_sizes_name,
-            SHT_PROGBITS,
-            0,
-            0,
-            ss_off,
-            ss_sz,
-            0,
-            0,
-            0,
-        );
-
-        buf[0..4].copy_from_slice(b"\x7fELF");
-        buf[4] = 1; // ELFCLASS32
-        buf[5] = 1; // ELFDATA2LSB
-        buf[6] = 1; // EV_CURRENT
-        buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-        buf[18..20].copy_from_slice(&EM_TRICORE.to_le_bytes());
-        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
-        buf[32..36].copy_from_slice(&shoff.to_le_bytes());
-        buf[40..42].copy_from_slice(&52u16.to_le_bytes());
-        buf[46..48].copy_from_slice(&40u16.to_le_bytes());
-        buf[48..50].copy_from_slice(&6u16.to_le_bytes());
-        buf[50..52].copy_from_slice(&4u16.to_le_bytes());
-        buf
+            eb.set_raw_stack_sizes(payload);
+        }
+        eb.build()
     }
 
     #[test]
