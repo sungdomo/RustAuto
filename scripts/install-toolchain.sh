@@ -113,17 +113,22 @@ ensure_symlink() {
 sync_dir_incremental() {
   local src_dir="$1"
   local dst_dir="$2"
-  python3 - "${src_dir}" "${dst_dir}" <<'PY'
+  local exclude_vcs="${3:-0}"
+  python3 - "${src_dir}" "${dst_dir}" "${exclude_vcs}" <<'PY'
 import os
 import shutil
 import sys
 
 src_root = sys.argv[1]
 dst_root = sys.argv[2]
+exclude_vcs = sys.argv[3] == "1"
 
 src_entries = {}
 src_dirs = {""}
 for dirpath, dirnames, filenames in os.walk(src_root):
+    if exclude_vcs:
+        dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__")]
+        filenames = [f for f in filenames if f != ".git"]
     rel_dir = os.path.relpath(dirpath, src_root)
     if rel_dir == ".":
         rel_dir = ""
@@ -260,7 +265,11 @@ install_from_archive() {
     echo "Target prefix '${PREFIX}' was not modified." >&2
     exit 1
   fi
-  for tool in cargo llvm-profdata llvm-cov rustauto-stack-analyzer rustauto-safety-check cargo-rustauto-cov; do
+  for tool in \
+    cargo llvm-profdata llvm-cov \
+    rustauto-self-test rustauto-safety-check rustauto-stack-analyzer \
+    cargo-rustauto-cov rustauto-runner \
+    clangd clippy-driver cargo-clippy rustfmt cargo-fmt rust-analyzer-proc-macro-srv; do
     if [[ ! -x "${PREBUILT_DIR}/bin/${tool}" ]]; then
       echo "ERROR: prebuilt ${tool} not found or not executable at ${PREBUILT_DIR}/bin/${tool}." >&2
       echo "Target prefix '${PREFIX}' was not modified." >&2
@@ -279,13 +288,6 @@ install_from_archive() {
     echo "Target prefix '${PREFIX}' was not modified." >&2
     exit 1
   fi
-  for tool in rustauto-self-test rustauto-safety-check rustauto-stack-analyzer cargo-rustauto-cov; do
-    if [[ ! -x "${PREBUILT_DIR}/bin/${tool}" ]]; then
-      echo "ERROR: prebuilt ${tool} not found at ${PREBUILT_DIR}/bin/${tool}." >&2
-      echo "This archive appears incomplete; re-download the full *-full.tar.gz release archive." >&2
-      exit 1
-    fi
-  done
 
   local resolved_src="${PREBUILT_DIR}"
   if command -v realpath >/dev/null 2>&1; then
@@ -351,10 +353,41 @@ install_from_source_tree() {
     rh850-g4mh-unknown-none-ccrh
   )
 
-  mkdir -p "${PREFIX}/bin" "${PREFIX}/lib" "${PREFIX}/lib/rustlib/x86_64-unknown-linux-gnu/bin"
+  mkdir -p "${PREFIX}/bin" "${PREFIX}/libexec" "${PREFIX}/lib" "${PREFIX}/lib/rustlib/x86_64-unknown-linux-gnu/bin"
   copy_if_newer "${STAGE1}/bin/rustc" "${PREFIX}/bin/rustc"
   copy_deref_if_newer "${cargo_src}" "${PREFIX}/bin/cargo"
   chmod +x "${PREFIX}/bin/cargo"
+
+  STAGE1_TOOLS_BIN="${ROOT_DIR}/upstream/rust/build/x86_64-unknown-linux-gnu/stage1-tools-bin"
+  for tool in clippy-driver cargo-clippy rustfmt cargo-fmt; do
+    if [[ -x "${STAGE1}/bin/${tool}" ]]; then
+      copy_if_newer "${STAGE1}/bin/${tool}" "${PREFIX}/bin/${tool}"
+    elif [[ -x "${STAGE1_TOOLS_BIN}/${tool}" ]]; then
+      copy_if_newer "${STAGE1_TOOLS_BIN}/${tool}" "${PREFIX}/bin/${tool}"
+    else
+      echo "ERROR: ${STAGE1}/bin/${tool} not found; run 'make build-rustc' to build stage-1 IDE/lint tools." >&2
+      exit 1
+    fi
+  done
+
+  if [[ -x "${STAGE1}/libexec/rust-analyzer-proc-macro-srv" ]]; then
+    copy_if_newer "${STAGE1}/libexec/rust-analyzer-proc-macro-srv" "${PREFIX}/libexec/rust-analyzer-proc-macro-srv"
+  elif [[ -x "${STAGE1}/bin/rust-analyzer-proc-macro-srv" ]]; then
+    copy_if_newer "${STAGE1}/bin/rust-analyzer-proc-macro-srv" "${PREFIX}/libexec/rust-analyzer-proc-macro-srv"
+  elif [[ -x "${STAGE1_TOOLS_BIN}/rust-analyzer-proc-macro-srv" ]]; then
+    copy_if_newer "${STAGE1_TOOLS_BIN}/rust-analyzer-proc-macro-srv" "${PREFIX}/libexec/rust-analyzer-proc-macro-srv"
+  else
+    echo "ERROR: rust-analyzer-proc-macro-srv not found in ${STAGE1}/libexec; run 'make build-rustc' first." >&2
+    exit 1
+  fi
+  ensure_symlink "../libexec/rust-analyzer-proc-macro-srv" "${PREFIX}/bin/rust-analyzer-proc-macro-srv"
+
+  RUST_SRC_DIR="${ROOT_DIR}/upstream/rust/library"
+  if [[ ! -f "${RUST_SRC_DIR}/core/src/lib.rs" ]]; then
+    echo "ERROR: ${RUST_SRC_DIR}/core/src/lib.rs not found; run './scripts/sync-upstream.sh --confirm' first." >&2
+    exit 1
+  fi
+  sync_dir_incremental "${RUST_SRC_DIR}" "${PREFIX}/lib/rustlib/src/rust/library" 1
   for drv in "${STAGE1}"/lib/librustc_driver*.so; do
     if [[ -f "${drv}" ]]; then
       copy_if_newer "${drv}" "${PREFIX}/lib/$(basename "${drv}")"
@@ -444,6 +477,11 @@ install_from_source_tree() {
       sync_dir_incremental "${ROOT_DIR}/build/llvm-rustc/lib/clang-runtimes" "${PREFIX}/lib/clang-runtimes"
     fi
   fi
+  if [[ ! -x "${ROOT_DIR}/build/llvm-rustc/bin/clangd" ]]; then
+    echo "ERROR: ${ROOT_DIR}/build/llvm-rustc/bin/clangd not found or not executable; run 'make build-llvm' first." >&2
+    exit 1
+  fi
+  copy_deref_if_newer "${ROOT_DIR}/build/llvm-rustc/bin/clangd" "${PREFIX}/bin/clangd"
   local LLVM_MC="${LLVM_MC:-${ROOT_DIR}/build/llvm-rustc/bin/llvm-mc}"
   if [[ ! -x "${LLVM_MC}" ]]; then
     echo "ERROR: ${LLVM_MC} not found; build LLVM (llvm-mc) first." >&2

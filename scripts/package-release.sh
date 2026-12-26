@@ -124,7 +124,7 @@ build_tarball() {
 
     verify_toolchain_layout "${pkg_dir}/toolchain"
 
-    mkdir -p "${pkg_dir}/scripts" "${pkg_dir}/crates" "${pkg_dir}/examples" "${pkg_dir}/build/bsp"
+    mkdir -p "${pkg_dir}/scripts" "${pkg_dir}/crates" "${pkg_dir}/examples" "${pkg_dir}/docs" "${pkg_dir}/build/bsp"
     cp -p "${ROOT_DIR}/scripts/install-toolchain.sh" "${pkg_dir}/scripts/"
     for helper in "${HELPER_SCRIPTS[@]}"; do
       if [[ ! -x "${ROOT_DIR}/scripts/${helper}" ]]; then
@@ -144,6 +144,9 @@ build_tarball() {
     verify_helper_scripts "${pkg_dir}/toolchain/scripts" "staged toolchain"
     cp -a "${ROOT_DIR}/crates/rustauto-cc" "${pkg_dir}/crates/rustauto-cc"
     rm -rf "${pkg_dir}/crates/rustauto-cc/target"
+    if [[ -f "${ROOT_DIR}/docs/IDE_SETUP.md" ]]; then
+      cp "${ROOT_DIR}/docs/IDE_SETUP.md" "${pkg_dir}/docs/"
+    fi
     cp -a "${ROOT_DIR}/examples/cargo-nostd-demo" "${pkg_dir}/examples/cargo-nostd-demo"
     cp -a "${ROOT_DIR}/examples/cmake-cpp-demo" "${pkg_dir}/examples/cmake-cpp-demo"
     cp -a "${ROOT_DIR}/examples/cargo-c-ffi-demo" "${pkg_dir}/examples/cargo-c-ffi-demo"
@@ -177,6 +180,7 @@ Version: ${VERSION}
 LLVM_Baseline: llvmorg-22.1.8
 Rust_Baseline: 1.100.1
 Clang_C_CXX: Standalone C11 / C++17 (multilib.yaml: tc162, tc18, g3m, g4mh, g4mh-fxu)
+IDE_Tools: rust-src, clippy-driver, cargo-clippy, rustfmt, cargo-fmt, rust-analyzer-proc-macro-srv, clangd
 Source_Date_Epoch: ${SOURCE_DATE_EPOCH}
 Targets: ${NOSTD_TARGETS[*]}
 Std_Targets: ${STD_TARGETS[*]}

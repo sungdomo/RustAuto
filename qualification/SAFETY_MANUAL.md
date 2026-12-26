@@ -51,6 +51,26 @@ RUSTC_WRAPPER=rustauto-safety-check cargo build --release --target tricore-tc18-
 - **Overflow opt-out (`RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS=1`)**: Permits `-C overflow-checks=no` or release builds without `-C overflow-checks=yes` only when wrapping arithmetic is explicitly documented.
 - **Target spec parity**: Run `rustauto-safety-check --check-specs` (also gated in `make all` and `make test-safety`) to verify `targets/*.json` matches the built-in compiler target definitions in `patches/rust-1.100-rustauto.patch`.
 
+### Automotive Safety Clippy Lint Preset & Formatting
+
+Safety-related `#![no_std]` firmware crates SHOULD enable the following `[lints.clippy]` preset in `Cargo.toml` (also bundled in `examples/cargo-nostd-demo/Cargo.toml` and `examples/cargo-c-ffi-demo/Cargo.toml`) to prohibit implicit panics, unchecked indexing, and undocumented `unsafe` blocks before code review:
+
+```toml
+[lints.clippy]
+panic = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+undocumented_unsafe_blocks = "deny"
+```
+
+Run target-aware static linting and formatting directly with the staged RustAuto toolchain (`clippy-driver`, `cargo-clippy`, `rustfmt`, `cargo-fmt`, `rust-src`, `rust-analyzer-proc-macro-srv`, and `clangd` are bundled in the release archive; see `docs/IDE_SETUP.md` for VS Code and `clangd` templates):
+
+```bash
+cargo +rustauto fmt --check
+cargo +rustauto clippy --offline --target tricore-tc18-unknown-none-eabi -- -D warnings
+```
+
 ## 3. Floating-Point (`+fpu` / `+dfpu`) & Math Policy
 
 - **`f32` (Hardware Single-Precision FPU)**:

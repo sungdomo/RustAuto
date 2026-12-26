@@ -64,7 +64,8 @@ CMAKE_ARGS+=(
   -DLLVM_BUILD_UTILS=OFF
   -DLLVM_TARGETS_TO_BUILD=X86
   "-DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD=TriCore;RH850"
-  "-DLLVM_ENABLE_PROJECTS=clang;lld"
+  "-DLLVM_ENABLE_PROJECTS=clang;clang-tools-extra;lld"
+  -DCLANG_TOOLS_EXTRA_INCLUDE_DOCS=OFF
   -DLLVM_INCLUDE_TESTS=OFF
   -DLLVM_INCLUDE_BENCHMARKS=OFF
   -DLLVM_INCLUDE_EXAMPLES=OFF
@@ -72,7 +73,7 @@ CMAKE_ARGS+=(
 
 cmake "${CMAKE_ARGS[@]}"
 cmake --build "${BUILD_DIR}" \
-  --target llvm-libraries llvm-headers llvm-config llc llvm-mc llvm-objdump lld clang llvm-ar llvm-nm llvm-objcopy llvm-size llvm-profdata llvm-cov \
+  --target llvm-libraries llvm-headers llvm-config llc llvm-mc llvm-objdump lld clang clangd llvm-ar llvm-nm llvm-objcopy llvm-size llvm-profdata llvm-cov \
   -j"${JOBS}"
 
 if [[ "${LAUNCHER}" == "sccache" ]]; then

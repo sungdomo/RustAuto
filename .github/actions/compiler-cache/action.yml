@@ -19,7 +19,7 @@ runs:
       shell: bash
       env:
         CACHE_MODE: ${{ inputs.mode }}
-        CACHE_KEY: rustauto-compiler-v5-llvm22.1.8-rust1.100.1-${{ hashFiles('patches/*.patch', 'llvm-targets/**') }}
+        CACHE_KEY: rustauto-compiler-v6-llvm22.1.8-rust1.100.1-${{ hashFiles('patches/*.patch', 'llvm-targets/**', 'scripts/build-llvm.sh', 'scripts/build-rustc.sh') }}
       run: |
         case "${CACHE_MODE}" in
           cache|restore) ;;
@@ -35,6 +35,7 @@ runs:
             'build/llvm-rustc/bin/llc' \
             'build/llvm-rustc/bin/lld' \
             'build/llvm-rustc/bin/clang*' \
+            'build/llvm-rustc/bin/clangd' \
             'build/llvm-rustc/bin/llvm-mc' \
             'build/llvm-rustc/bin/llvm-objdump' \
             'build/llvm-rustc/bin/llvm-ar' \
@@ -44,7 +45,8 @@ runs:
             'build/llvm-rustc/bin/llvm-profdata' \
             'build/llvm-rustc/bin/llvm-cov' \
             'build/llvm-rustc/lib/clang' \
-            'upstream/rust/build/x86_64-unknown-linux-gnu/stage1'
+            'upstream/rust/build/x86_64-unknown-linux-gnu/stage1' \
+            'upstream/rust/build/x86_64-unknown-linux-gnu/stage1-tools-bin'
           echo "EOF"
         } >> "$GITHUB_OUTPUT"
 

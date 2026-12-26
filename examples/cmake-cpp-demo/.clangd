@@ -1,0 +1,14 @@
+CompileFlags:
+  CompilationDatabase: build
+  Add:
+    - --target=tricore-unknown-none-eabi
+    - -mcpu=tc37x
+    - -ffreestanding
+---
+If:
+  PathMatch: .*\.cpp
+CompileFlags:
+  Add:
+    - -std=c++17
+    - -fno-exceptions
+    - -fno-rtti

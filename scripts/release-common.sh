@@ -24,6 +24,7 @@ TOOLCHAIN_BINARIES=(
   cargo
   clang
   clang++
+  clangd
   lld
   llvm-profdata
   llvm-cov
@@ -32,6 +33,11 @@ TOOLCHAIN_BINARIES=(
   rustauto-safety-check
   cargo-rustauto-cov
   rustauto-runner
+  clippy-driver
+  cargo-clippy
+  rustfmt
+  cargo-fmt
+  rust-analyzer-proc-macro-srv
 )
 
 HELPER_SCRIPTS=(
@@ -83,6 +89,34 @@ verify_helper_scripts() {
         echo "ERROR: ${context} missing helper module ${scripts_dir}/${script}" >&2
       else
         echo "ERROR: missing required helper module ${scripts_dir}/${script}." >&2
+      fi
+      return 1
+    fi
+  done
+}
+
+verify_toolchain_ide_assets() {
+  local toolchain_dir="$1"
+  local context="${2:-}"
+  local proc_macro_srv="${toolchain_dir}/libexec/rust-analyzer-proc-macro-srv"
+  local rust_src_root="${toolchain_dir}/lib/rustlib/src/rust/library"
+  local req_src
+
+  if [[ ! -x "${proc_macro_srv}" ]]; then
+    if [[ -n "${context}" ]]; then
+      echo "ERROR: ${context} missing executable ${proc_macro_srv}" >&2
+    else
+      echo "ERROR: missing required proc-macro server ${proc_macro_srv}." >&2
+    fi
+    return 1
+  fi
+
+  for req_src in core/src/lib.rs alloc/src/lib.rs std/src/lib.rs proc_macro/src/lib.rs; do
+    if [[ ! -f "${rust_src_root}/${req_src}" ]]; then
+      if [[ -n "${context}" ]]; then
+        echo "ERROR: ${context} missing rust-src file ${rust_src_root}/${req_src}" >&2
+      else
+        echo "ERROR: missing required rust-src file ${rust_src_root}/${req_src}." >&2
       fi
       return 1
     fi
@@ -143,6 +177,7 @@ verify_toolchain_layout() {
   local tgt
 
   verify_toolchain_binaries "${toolchain_dir}/bin" || return 1
+  verify_toolchain_ide_assets "${toolchain_dir}" || return 1
 
   for tgt in "${NOSTD_TARGETS[@]}"; do
     verify_nostd_sysroot_dir "${tgt}" "${toolchain_dir}/lib/rustlib/${tgt}/lib" || return 1
