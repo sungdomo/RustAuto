@@ -1065,6 +1065,12 @@ pub fn satsub(a: i32, b: i32) -> i32 {
 /// (`SR6, 0`) across `$handler` so floating-point comparisons (`cmpf.*`/`trfsr`)
 /// and rounding/status flags in preempted tasks are preserved.
 ///
+/// # Deprecation
+/// Prefer a native `pub unsafe extern "rh850-interrupt-ei" fn ...()` function
+/// instead of this naked trampoline macro. The native ABI lets LLVM save only
+/// clobbered registers and return directly via `eiret` instead of
+/// unconditionally spilling all 18 caller-saved GPRs and branching via `jarl`.
+///
 /// # Safety
 /// - **Handler ABI**: `$handler` must have the exact `extern "C" fn()` signature
 ///   (enforced at compile time).
@@ -1078,6 +1084,9 @@ pub fn satsub(a: i32, b: i32) -> i32 {
 ///   EI interrupts.
 /// - **Entry contract**: The generated symbol must only be entered via EI-level
 ///   hardware interrupt/exception vectoring, never called as an ordinary function.
+#[deprecated(
+    note = "use `pub unsafe extern \"rh850-interrupt-ei\" fn` directly so LLVM saves only clobbered registers and emits `eiret` without a `jarl` trampoline"
+)]
 #[macro_export]
 macro_rules! rh850_ei_isr {
     ($vis:vis $isr:ident => $handler:path) => {
@@ -1126,6 +1135,12 @@ macro_rules! rh850_ei_isr {
 /// When compiled with `target_feature = "fpu"`, the trampoline also saves and
 /// restores `FPSR` (`SR6, 0`) across `$handler`.
 ///
+/// # Deprecation
+/// Prefer a native `pub unsafe extern "rh850-interrupt-fe" fn ...()` function
+/// instead of this naked trampoline macro. The native ABI lets LLVM save only
+/// clobbered registers and return directly via `feret` instead of
+/// unconditionally spilling all 18 caller-saved GPRs and branching via `jarl`.
+///
 /// # Safety
 /// - **Handler ABI**: `$handler` must have the exact `extern "C" fn()` signature
 ///   (enforced at compile time).
@@ -1139,6 +1154,9 @@ macro_rules! rh850_ei_isr {
 ///   exceptions/NMIs.
 /// - **Entry contract**: The generated symbol must only be entered via FE-level
 ///   hardware exception/NMI vectoring, never called as an ordinary function.
+#[deprecated(
+    note = "use `pub unsafe extern \"rh850-interrupt-fe\" fn` directly so LLVM saves only clobbered registers and emits `feret` without a `jarl` trampoline"
+)]
 #[macro_export]
 macro_rules! rh850_fe_isr {
     ($vis:vis $isr:ident => $handler:path) => {
@@ -1188,6 +1206,12 @@ macro_rules! rh850_fe_isr {
 /// (`SR6, 0`) before calling `$handler` and restores `FPSR` strictly before
 /// executing `resbank` and `eiret`.
 ///
+/// # Deprecation
+/// Prefer a native `pub unsafe extern "rh850-interrupt-ei-bank" fn ...()`
+/// function instead of this naked trampoline macro. The native ABI emits
+/// `resbank` and `eiret` directly inside the handler without a `jarl`
+/// trampoline.
+///
 /// # Safety
 /// - **Handler ABI**: `$handler` must have the exact `extern "C" fn()` signature
 ///   (enforced at compile time).
@@ -1204,6 +1228,9 @@ macro_rules! rh850_fe_isr {
 ///   frame.
 /// - **Entry contract**: The generated symbol must only be entered via a
 ///   hardware-banked EI interrupt vector, never called as an ordinary function.
+#[deprecated(
+    note = "use `pub unsafe extern \"rh850-interrupt-ei-bank\" fn` directly to emit `resbank` and `eiret` without a `jarl` trampoline"
+)]
 #[macro_export]
 macro_rules! rh850_banked_isr {
     ($vis:vis $isr:ident => $handler:path) => {

@@ -45,7 +45,8 @@ Unlike ARM or RISC-V, TriCore `call` and `ret` instructions **automatically** sa
   - Aggregates `33..=64` bits (including mixed `{ ptr, i32 }`, `{ i32, ptr }`, `{ ptr, ptr }`, `{ u32, u32 }`) are coerced to `i64` in even extended data pairs (`e4`, `e6`, or `e2` return) identically in both Clang (`clang/lib/CodeGen/Targets/TriCore.cpp`) and `rustc` (`rustc_target/src/callconv/tricore.rs`).
   - Larger aggregates (`> 64` bits) are passed indirectly via a pointer in `a4`–`a7` (or stack), and large returns use an `sret` pointer passed in `a4` (returned in `a2`).
 - **Interrupt Attributes & Non-Local Jumps**:
-  - `__attribute__((tricore_interrupt("isr"|"trap"|"hv")))` emits `svlcx` / `rslcx` + `rfe` (or `rfh` on `+hv`).
+  - Clang C/C++: `__attribute__((interrupt("isr"|"trap"|"hv")))` emits `svlcx` / `rslcx` + `rfe` (or `rfh` when `+hv` is enabled; falls back to `rfe` on targets without `+hv`).
+  - Rust (`rustc`): `extern "tricore-interrupt"`, `extern "tricore-interrupt-trap"`, and `extern "tricore-interrupt-hv"` map directly to LLVM `"interrupt"="isr"`, `"trap"`, and `"hv"`, emitting `svlcx` / `rslcx` + `rfe` (or `rfh` when `+hv` is enabled, falling back to `rfe` without `+hv`) without a nested `call` trampoline or extra 64-byte CSA frame. Interrupt functions must accept zero arguments, return `()` or `!`, and cannot be called directly from normal Rust code.
   - Bare-metal `setjmp`/`longjmp` unwinds intermediate CSA frames back onto `FCX`, restores exact caller `PSW` (including `CDC`), `PCXI`, and outer `A11`, and resumes via `ji a3`.
 - **Return Values**:
   - Pointers in `a2`.

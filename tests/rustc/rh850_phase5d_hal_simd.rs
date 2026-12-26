@@ -4,6 +4,7 @@
 
 use core::hint::black_box;
 use core::panic::PanicInfo;
+use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 use core::simd::num::{SimdFloat, SimdInt};
 use core::simd::{f32x4, i32x4};
 use rustauto_rh850::{
@@ -35,11 +36,38 @@ pub extern "C" fn banked_handler_body() {
     syncm();
 }
 
+#[allow(deprecated)]
 rh850_ei_isr!(pub rh850_ei_trampoline => ei_handler_body);
+#[allow(deprecated)]
 rh850_fe_isr!(pub rh850_fe_trampoline => fe_handler_body);
+#[allow(deprecated)]
 rh850_banked_isr!(pub rh850_banked_trampoline => banked_handler_body);
 rh850_ei_nested_isr!(pub rh850_ei_nested_trampoline => ei_handler_body);
 rh850_ei_fxu_isr!(pub rh850_ei_fxu_trampoline => ei_handler_body);
+
+#[used]
+static mut NATIVE_EI_TICKS: u32 = 0;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "rh850-interrupt-ei" fn native_ei_isr() {
+    unsafe {
+        let cur = read_volatile(addr_of_mut!(NATIVE_EI_TICKS));
+        write_volatile(addr_of_mut!(NATIVE_EI_TICKS), cur.wrapping_add(1));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "rh850-interrupt-fe" fn native_fe_isr() {
+    unsafe {
+        let psw = stsr::<{ sr::PSW.0 }, { sr::PSW.1 }>();
+        ldsr::<{ sr::EIPSW.0 }, { sr::EIPSW.1 }>(psw);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "rh850-interrupt-ei-bank" fn native_banked_isr() {
+    syncm();
+}
 
 #[used]
 static ISR_TABLE: [unsafe extern "C" fn(); 5] = [
@@ -48,6 +76,16 @@ static ISR_TABLE: [unsafe extern "C" fn(); 5] = [
     rh850_banked_trampoline,
     rh850_ei_nested_trampoline,
     rh850_ei_fxu_trampoline,
+];
+
+#[used]
+static NATIVE_EI_TABLE: [unsafe extern "rh850-interrupt-ei" fn(); 1] = [native_ei_isr];
+
+#[used]
+static NATIVE_VECTOR_PTRS: [usize; 3] = [
+    native_ei_isr as *const () as usize,
+    native_fe_isr as *const () as usize,
+    native_banked_isr as *const () as usize,
 ];
 
 #[inline(never)]
@@ -147,6 +185,8 @@ pub extern "C" fn rust_main() -> u32 {
         f32x4::from_array([5.0, 6.0, 7.0, 8.0]),
     )
     .to_array();
+    let _native_tbl = black_box(&NATIVE_EI_TABLE as *const _);
+    let _native_ptrs = black_box(&NATIVE_VECTOR_PTRS as *const _);
     peid.wrapping_add(b)
         .wrapping_add(d)
         .wrapping_add(m)

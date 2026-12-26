@@ -46,6 +46,56 @@ def _assert_absent(text: str, pattern: str, label: str) -> None:
         raise RuntimeError(f"UNEXPECTED {label} match for /{pattern}/")
 
 
+def _extract_asm_function(asm_text: str, symbol: str) -> str:
+    match = re.search(rf"^{re.escape(symbol)}:\s*$", asm_text, re.MULTILINE)
+    if match is None:
+        raise RuntimeError(f"Missing assembly symbol '{symbol}'")
+    tail = asm_text[match.end() :]
+    end = re.search(r"^\.Lfunc_end[0-9]+:|^\s*\.section\b", tail, re.MULTILINE)
+    return tail[: end.start()] if end is not None else tail
+
+
+def _extract_disasm_function(disasm_text: str, symbol: str) -> str:
+    match = re.search(rf"^[0-9a-f]+\s+<{re.escape(symbol)}>:\s*$", disasm_text, re.MULTILINE)
+    if match is None:
+        raise RuntimeError(f"Missing disassembly symbol '{symbol}'")
+    tail = disasm_text[match.end() :]
+    end = re.search(r"^[0-9a-f]+\s+<[^>]+>:\s*$", tail, re.MULTILINE)
+    return tail[: end.start()] if end is not None else tail
+
+
+def _assert_rustc_fails(
+    rustc: str,
+    target: str,
+    code: str,
+    expected_stderr: str,
+    label: str,
+) -> None:
+    sysroot = f"build/sysroot/{target}"
+    cmd = [
+        rustc,
+        "--crate-type=lib",
+        "--target",
+        target,
+        "--edition",
+        "2024",
+        "--extern",
+        f"core={sysroot}/libcore.rlib",
+        "--extern",
+        f"compiler_builtins={sysroot}/libcompiler_builtins.rlib",
+        "-",
+        "-o",
+        "/dev/null",
+    ]
+    proc = _run(cmd, stdin=code, capture=True, check=False)
+    if proc.returncode == 0:
+        raise RuntimeError(f"Expected rustc to reject {label} on {target}")
+    if re.search(expected_stderr, proc.stderr) is None:
+        raise RuntimeError(
+            f"Unexpected rustc diagnostic for {label} on {target} (expected /{expected_stderr}/):\n{proc.stderr}"
+        )
+
+
 def _assert_mc_fails(llvm_mc: str, triple: str, cpu: str, asm: str, extra: list[str] | None = None) -> None:
     cmd = [llvm_mc, f"-triple={triple}", f"-mcpu={cpu}", *(extra or []), "-filetype=obj", "-", "-o", "/dev/null"]
     proc = _run(cmd, stdin=asm, capture=True, check=False)
@@ -246,6 +296,46 @@ def verify_rh850(tools: dict[str, str]) -> None:
         r"sch0r ", r"sch1r ", r"sch0l ", r"sch1l ", r"satadd ", r"satsub ",
     ], "rh850_phase5d_hal_simd.s")
 
+    # Native RH850 interrupt ABIs: direct eiret/feret/resbank without jarl trampoline or 18-GPR spill
+    for sym, req_pats in [
+        ("native_ei_isr", [r"\beiret\b"]),
+        ("native_fe_isr", [r"\bferet\b"]),
+        ("native_banked_isr", [r"\bresbank\b", r"\beiret\b"]),
+    ]:
+        fn_s = _extract_asm_function(hal_s, sym)
+        _check_patterns(fn_s, req_pats, f"rh850_phase5d_hal_simd.s:{sym}")
+        _assert_absent(fn_s, r"\bjarl\b", f"rh850_phase5d_hal_simd.s:{sym} jarl")
+        fn_dis = _extract_disasm_function(hal_dis, sym)
+        _check_patterns(fn_dis, req_pats, f"rh850_phase5d_hal_simd.elf:{sym}")
+        _assert_absent(fn_dis, r"\bjarl\b", f"rh850_phase5d_hal_simd.elf:{sym} jarl")
+    ei_s = _extract_asm_function(hal_s, "native_ei_isr")
+    _assert_absent(ei_s, r"pushsp\s+r6-r19", "rh850_phase5d_hal_simd.s:native_ei_isr full 18-GPR spill")
+
+    # Negative rustc diagnostics for RH850 interrupt ABIs
+    for label, snippet, err_pat in [
+        (
+            "rh850-interrupt-ei with parameter",
+            '#![no_std]\npub unsafe extern "rh850-interrupt-ei" fn bad_arg(_x: u32) {}\n',
+            r"may not have parameters|cannot have parameters|interrupt",
+        ),
+        (
+            "rh850-interrupt-ei with return value",
+            '#![no_std]\npub unsafe extern "rh850-interrupt-ei" fn bad_ret() -> u32 { 0 }\n',
+            r"return type|interrupt",
+        ),
+        (
+            "tricore-interrupt on RH850 target",
+            '#![no_std]\npub unsafe extern "tricore-interrupt" fn wrong_arch() {}\n',
+            r"not a supported ABI|tricore-interrupt",
+        ),
+        (
+            "direct call to rh850-interrupt-ei",
+            '#![no_std]\npub unsafe extern "rh850-interrupt-ei" fn isr() {}\npub unsafe fn caller() { unsafe { isr(); } }\n',
+            r"cannot be called|rh850-interrupt-ei",
+        ),
+    ]:
+        _assert_rustc_fails(rustc, "rh850-g4mh-unknown-none-eabi", snippet, err_pat, label)
+
     _run([llc, "-mtriple=rh850-unknown-none-eabi", "-mcpu=rh850g4mh", "-filetype=asm",
           "tests/codegen/rh850_p0_abi.ll", "-o", "build/codegen/rh850_p0_abi_g4mh.s"])
     for cpu, out_o, ef in [
@@ -406,6 +496,45 @@ def verify_tricore(tools: dict[str, str]) -> None:
         r"rem64\.u ", r"add\.h ", r"sub\.h ", r"adds\.h ", r"subs\.h ", r"mul\.q ", r"madd\.q ",
         r"msub\.q ", r"ftoq31z ", r"q31tof ",
     ], "tc18 elf")
+
+    # Native TriCore interrupt ABIs: direct svlcx/rslcx + rfe/rfh with no nested call trampoline
+    tc18_s = (ROOT / "build/rustc/tricore_phase6_tc18_hal_dfpu.s").read_text()
+    for sym, ret_pat in [
+        ("native_timer_isr", r"\brfe\b"),
+        ("native_trap_isr", r"\brfe\b"),
+        ("native_hv_isr", r"\brfh\b"),
+    ]:
+        fn_s = _extract_asm_function(tc18_s, sym)
+        _check_patterns(fn_s, [r"\bsvlcx\b", r"\brslcx\b", ret_pat], f"tricore_phase6_tc18_hal_dfpu.s:{sym}")
+        _assert_absent(fn_s, r"\bcall[ai]?\b", f"tricore_phase6_tc18_hal_dfpu.s:{sym} nested call")
+        fn_dis = _extract_disasm_function(tc18_dis, sym)
+        _check_patterns(fn_dis, [r"\bsvlcx\b", r"\brslcx\b", ret_pat], f"tricore_phase6_tc18_hal_dfpu.elf:{sym}")
+        _assert_absent(fn_dis, r"\bcall[ai]?\b", f"tricore_phase6_tc18_hal_dfpu.elf:{sym} nested call")
+
+    # Negative rustc diagnostics for TriCore interrupt ABIs
+    for label, snippet, err_pat in [
+        (
+            "tricore-interrupt with parameter",
+            '#![no_std]\npub unsafe extern "tricore-interrupt" fn bad_arg(_x: u32) {}\n',
+            r"may not have parameters|cannot have parameters|interrupt",
+        ),
+        (
+            "tricore-interrupt with return value",
+            '#![no_std]\npub unsafe extern "tricore-interrupt" fn bad_ret() -> u32 { 0 }\n',
+            r"return type|interrupt",
+        ),
+        (
+            "rh850-interrupt-ei on TriCore target",
+            '#![no_std]\npub unsafe extern "rh850-interrupt-ei" fn wrong_arch() {}\n',
+            r"not a supported ABI|rh850-interrupt-ei",
+        ),
+        (
+            "direct call to tricore-interrupt",
+            '#![no_std]\npub unsafe extern "tricore-interrupt" fn isr() {}\npub unsafe fn caller() { unsafe { isr(); } }\n',
+            r"cannot be called|tricore-interrupt",
+        ),
+    ]:
+        _assert_rustc_fails(rustc, "tricore-tc18-unknown-none-eabi", snippet, err_pat, label)
     _assert_absent(_readelf(["-s", "build/rustc/tricore_phase6_tc18_hal_dfpu.elf"]),
                    r" __(div|udiv|mod|umod)di3$", "tc18 libcall")
     _run(["python3", "scripts/verify-tricore-flash-elf.py",
