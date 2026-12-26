@@ -523,92 +523,28 @@ pub fn build_cargo_mcdc(cfg: &CliConfig, tc: &ToolchainPaths) -> Result<PathBuf,
     })
 }
 
-fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
-    let s = bytes.get(off..off + 4)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-fn read_cstr(table: &[u8], off: usize) -> Option<&str> {
-    if off >= table.len() {
-        return None;
-    }
-    let slice = &table[off..];
-    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    std::str::from_utf8(&slice[..end]).ok()
-}
-
 /// Pure-Rust ELF32 symbol lookup over `.symtab` + `.strtab`.
 pub fn find_elf32_symbol(bytes: &[u8], target_name: &str) -> Result<u32, String> {
-    let (hdr, _) = rustauto_elf::parse_elf32(bytes)?;
-    if hdr.e_shoff == 0 || hdr.e_shnum == 0 || hdr.e_shentsize < 40 {
-        return Err("ELF has no section header table".to_string());
-    }
-
-    const SHT_SYMTAB: u32 = 2;
-    let shoff = hdr.e_shoff as usize;
-    let shent = hdr.e_shentsize as usize;
-
-    for idx in 0..hdr.e_shnum as usize {
-        let base = shoff + idx * shent;
-        let sh_type = read_u32_le(bytes, base + 4).ok_or("truncated section header")?;
-        if sh_type != SHT_SYMTAB {
-            continue;
-        }
-        let sym_off = read_u32_le(bytes, base + 16).ok_or("truncated symtab offset")? as usize;
-        let sym_size = read_u32_le(bytes, base + 20).ok_or("truncated symtab size")? as usize;
-        let str_idx = read_u32_le(bytes, base + 24).ok_or("truncated symtab link")? as usize;
-        let sym_entsize = read_u32_le(bytes, base + 36).ok_or("truncated symtab entsize")? as usize;
-        if sym_entsize < 16 || str_idx >= hdr.e_shnum as usize {
-            continue;
-        }
-
-        let str_base = shoff + str_idx * shent;
-        let str_off = read_u32_le(bytes, str_base + 16).ok_or("truncated strtab offset")? as usize;
-        let str_size = read_u32_le(bytes, str_base + 20).ok_or("truncated strtab size")? as usize;
-        let strtab = bytes
-            .get(str_off..str_off.saturating_add(str_size))
-            .ok_or("strtab out of bounds")?;
-
-        let count = sym_size / sym_entsize;
-        for sidx in 0..count {
-            let e = sym_off + sidx * sym_entsize;
-            let st_name = read_u32_le(bytes, e).ok_or("truncated st_name")? as usize;
-            let st_value = read_u32_le(bytes, e + 4).ok_or("truncated st_value")?;
-            if let Some(name) = read_cstr(strtab, st_name)
-                && name == target_name
-            {
-                return Ok(st_value);
-            }
-        }
-    }
-
-    Err(format!("symbol '{target_name}' not found in ELF32 symtab"))
+    rustauto_elf::find_symbol_value_elf32(bytes, target_name)?
+        .ok_or_else(|| format!("symbol '{target_name}' not found in ELF32 symtab"))
 }
 
 /// List all section names in an ELF32 binary.
 pub fn list_elf32_sections(bytes: &[u8]) -> Result<Vec<String>, String> {
     let (hdr, _) = rustauto_elf::parse_elf32(bytes)?;
-    if hdr.e_shoff == 0 || hdr.e_shnum == 0 || hdr.e_shstrndx >= hdr.e_shnum {
+    let sections = rustauto_elf::parse_elf32_sections(bytes, &hdr)?;
+    let shstrndx = hdr.e_shstrndx as usize;
+    if shstrndx == 0 || shstrndx >= sections.len() {
         return Err("ELF has no valid section header string table".to_string());
     }
-    let shoff = hdr.e_shoff as usize;
-    let shent = hdr.e_shentsize as usize;
-    let shstr_base = shoff + (hdr.e_shstrndx as usize) * shent;
-    let shstr_off = read_u32_le(bytes, shstr_base + 16).ok_or("truncated shstrtab")? as usize;
-    let shstr_size = read_u32_le(bytes, shstr_base + 20).ok_or("truncated shstrtab size")? as usize;
-    let shstrtab = bytes
-        .get(shstr_off..shstr_off.saturating_add(shstr_size))
-        .ok_or("shstrtab out of bounds")?;
+    let shstr_off = sections[shstrndx].sh_offset as usize;
+    let shstr_size = sections[shstrndx].sh_size as usize;
+    shstr_off
+        .checked_add(shstr_size)
+        .and_then(|end| bytes.get(shstr_off..end))
+        .ok_or_else(|| "shstrtab out of bounds".to_string())?;
 
-    let mut out = Vec::with_capacity(hdr.e_shnum as usize);
-    for idx in 0..hdr.e_shnum as usize {
-        let base = shoff + idx * shent;
-        let sh_name = read_u32_le(bytes, base).ok_or("truncated sh_name")? as usize;
-        if let Some(name) = read_cstr(shstrtab, sh_name) {
-            out.push(name.to_string());
-        }
-    }
-    Ok(out)
+    Ok(sections.into_iter().map(|sh| sh.name).collect())
 }
 
 pub fn lookup_symbol_with_fallback(elf: &Path, sym: &str, llvm_nm: &Path) -> Result<u32, String> {
@@ -1429,6 +1365,104 @@ TOTAL                               7                 0   100.00%           1   
 
         let secs = list_elf32_sections(&elf).unwrap();
         assert!(secs.iter().any(|s| s == ".symtab"));
+    }
+
+    fn build_minimal_elf32_with_sections() -> (Vec<u8>, usize) {
+        let shstrtab = b"\0.shstrtab\0__llvm_prf_names\0";
+        let shstr_off = 52u32;
+        let shoff = shstr_off + shstrtab.len() as u32;
+
+        let mut elf = vec![0u8; 52];
+        elf[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+        elf[4] = 1; // ELFCLASS32
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&44u16.to_le_bytes()); // EM_TRICORE
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[32..36].copy_from_slice(&shoff.to_le_bytes());
+        elf[40..42].copy_from_slice(&52u16.to_le_bytes()); // e_ehsize
+        elf[46..48].copy_from_slice(&40u16.to_le_bytes()); // e_shentsize
+        elf[48..50].copy_from_slice(&3u16.to_le_bytes()); // e_shnum
+        elf[50..52].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx
+
+        elf.extend_from_slice(shstrtab);
+
+        let push_shdr = |buf: &mut Vec<u8>, name: u32, ty: u32, off: u32, sz: u32| {
+            buf.extend_from_slice(&name.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // flags
+            buf.extend_from_slice(&0u32.to_le_bytes()); // addr
+            buf.extend_from_slice(&off.to_le_bytes());
+            buf.extend_from_slice(&sz.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // link
+            buf.extend_from_slice(&0u32.to_le_bytes()); // info
+            buf.extend_from_slice(&1u32.to_le_bytes()); // align
+            buf.extend_from_slice(&0u32.to_le_bytes()); // entsize
+        };
+        push_shdr(&mut elf, 0, 0, 0, 0);
+        push_shdr(&mut elf, 1, 3, shstr_off, shstrtab.len() as u32);
+        push_shdr(&mut elf, 11, 1, 0, 0);
+
+        (elf, shoff as usize)
+    }
+
+    #[test]
+    fn list_elf32_sections_rejects_invalid_shstrndx_and_oob_shstrtab() {
+        let (base_elf, shoff) = build_minimal_elf32_with_sections();
+        let secs = list_elf32_sections(&base_elf).unwrap();
+        assert_eq!(secs, vec!["", ".shstrtab", "__llvm_prf_names"]);
+
+        // e_shstrndx == 0 (SHN_UNDEF)
+        let mut zero_shstrndx = base_elf.clone();
+        zero_shstrndx[50..52].copy_from_slice(&0u16.to_le_bytes());
+        let err = list_elf32_sections(&zero_shstrndx).unwrap_err();
+        assert!(err.contains("string table"), "{err}");
+
+        // e_shstrndx >= e_shnum
+        let mut oob_shstrndx = base_elf.clone();
+        oob_shstrndx[50..52].copy_from_slice(&99u16.to_le_bytes());
+        let err = list_elf32_sections(&oob_shstrndx).unwrap_err();
+        assert!(err.contains("string table"), "{err}");
+
+        // .shstrtab extends past EOF
+        let mut oob_shstrtab = base_elf.clone();
+        let shstr_hdr = shoff + 40;
+        oob_shstrtab[shstr_hdr + 20..shstr_hdr + 24].copy_from_slice(&4096u32.to_le_bytes());
+        let err = list_elf32_sections(&oob_shstrtab).unwrap_err();
+        assert!(err.contains("shstrtab out of bounds"), "{err}");
+
+        // .shstrtab offset + size overflows u32 / exceeds EOF
+        let mut overflow_shstrtab = base_elf.clone();
+        overflow_shstrtab[shstr_hdr + 16..shstr_hdr + 20].copy_from_slice(&u32::MAX.to_le_bytes());
+        overflow_shstrtab[shstr_hdr + 20..shstr_hdr + 24].copy_from_slice(&16u32.to_le_bytes());
+        let err = list_elf32_sections(&overflow_shstrtab).unwrap_err();
+        assert!(err.contains("shstrtab out of bounds"), "{err}");
+    }
+
+    #[test]
+    fn elf32_parsers_reject_invalid_shentsize_and_truncated_or_overflowing_shdrs() {
+        let (base_elf, _) = build_minimal_elf32_with_sections();
+
+        // e_shentsize < 40
+        let mut small_shentsize = base_elf.clone();
+        small_shentsize[46..48].copy_from_slice(&36u16.to_le_bytes());
+        assert!(list_elf32_sections(&small_shentsize).is_err());
+        assert!(find_elf32_symbol(&small_shentsize, "_halt").is_err());
+
+        // Truncated section header table
+        let mut truncated = base_elf.clone();
+        truncated.truncate(truncated.len() - 10);
+        let err = list_elf32_sections(&truncated).unwrap_err();
+        assert!(err.contains("out of bounds"), "{err}");
+        let err = find_elf32_symbol(&truncated, "_halt").unwrap_err();
+        assert!(err.contains("out of bounds"), "{err}");
+
+        // Overflowing / out-of-bounds e_shoff
+        let mut overflowing = base_elf;
+        overflowing[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(list_elf32_sections(&overflowing).is_err());
+        assert!(find_elf32_symbol(&overflowing, "_halt").is_err());
     }
 
     #[test]
