@@ -988,7 +988,7 @@ GPR D00: d0006ff4 00000000 000000ff\n";
 
     #[test]
     fn test_validation_tricore_isa_ext_on_qemu() {
-        run_validation_tricore_elf("build/validation/val_isa_ext.elf", 492, 5000);
+        run_validation_tricore_elf("build/validation/val_isa_ext.elf", 579, 5000);
     }
 
     #[test]
