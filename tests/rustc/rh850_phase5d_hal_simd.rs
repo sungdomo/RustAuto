@@ -8,8 +8,8 @@ use core::simd::num::{SimdFloat, SimdInt};
 use core::simd::{f32x4, i32x4};
 use rustauto_rh850::{
     bsh, bsw, cache, callt, hsh, hsw, hvtrap, ldm_gsr, ldsr, nop, pref, rh850_banked_isr,
-    rh850_ei_isr, rh850_fe_isr, rie, satadd, satsub, sch0l, sch0r, sch1l, sch1r, sr, stm_gsr, stsr,
-    syncm, trap0,
+    rh850_ei_fxu_isr, rh850_ei_isr, rh850_ei_nested_isr, rh850_fe_isr, rie, satadd, satsub, sch0l,
+    sch0r, sch1l, sch1r, sr, stm_gsr, stsr, syncm, trap0,
 };
 
 #[panic_handler]
@@ -38,12 +38,16 @@ pub extern "C" fn banked_handler_body() {
 rh850_ei_isr!(pub rh850_ei_trampoline => ei_handler_body);
 rh850_fe_isr!(pub rh850_fe_trampoline => fe_handler_body);
 rh850_banked_isr!(pub rh850_banked_trampoline => banked_handler_body);
+rh850_ei_nested_isr!(pub rh850_ei_nested_trampoline => ei_handler_body);
+rh850_ei_fxu_isr!(pub rh850_ei_fxu_trampoline => ei_handler_body);
 
 #[used]
-static ISR_TABLE: [unsafe extern "C" fn(); 3] = [
+static ISR_TABLE: [unsafe extern "C" fn(); 5] = [
     rh850_ei_trampoline,
     rh850_fe_trampoline,
     rh850_banked_trampoline,
+    rh850_ei_nested_trampoline,
+    rh850_ei_fxu_trampoline,
 ];
 
 #[inline(never)]

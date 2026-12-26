@@ -1060,6 +1060,11 @@ pub fn satsub(a: i32, b: i32) -> i32 {
 
 /// Generates an EI-level hardware interrupt trampoline (`eiret`) around an `extern "C" fn()`.
 ///
+/// When compiled with `target_feature = "fpu"` (enabled by default on RH850G3M
+/// and RH850G4MH targets), the trampoline also saves and restores `FPSR`
+/// (`SR6, 0`) across `$handler` so floating-point comparisons (`cmpf.*`/`trfsr`)
+/// and rounding/status flags in preempted tasks are preserved.
+///
 /// # Safety
 /// - **Handler ABI**: `$handler` must have the exact `extern "C" fn()` signature
 ///   (enforced at compile time).
@@ -1067,15 +1072,37 @@ pub fn satsub(a: i32, b: i32) -> i32 {
 ///   boundary; unwinding out of an interrupt trampoline is immediate undefined
 ///   behavior.
 /// - **Stack & vector setup**: The active stack pointer (`r3`) must have
-///   sufficient space for the saved caller-saved registers and `$handler`'s
-///   frame, and `EBASE`/`INTBP` must be configured before enabling EI
-///   interrupts.
+///   sufficient space for the saved caller-saved registers (72 bytes, plus
+///   4 bytes for `FPSR` when `target_feature = "fpu"` is enabled) and
+///   `$handler`'s frame, and `EBASE`/`INTBP` must be configured before enabling
+///   EI interrupts.
 /// - **Entry contract**: The generated symbol must only be entered via EI-level
 ///   hardware interrupt/exception vectoring, never called as an ordinary function.
 #[macro_export]
 macro_rules! rh850_ei_isr {
     ($vis:vis $isr:ident => $handler:path) => {
         const _: extern "C" fn() = $handler;
+        #[cfg(target_feature = "fpu")]
+        #[unsafe(naked)]
+        #[unsafe(no_mangle)]
+        $vis unsafe extern "C" fn $isr() {
+            core::arch::naked_asm!(
+                "pushsp r1-r2",
+                "pushsp r6-r19",
+                "pushsp r30-r31",
+                "stsr 6, r1, 0",
+                "pushsp r1-r1",
+                "jarl {handler}, r31",
+                "popsp r1-r1",
+                "ldsr r1, 6, 0",
+                "popsp r30-r31",
+                "popsp r6-r19",
+                "popsp r1-r2",
+                "eiret",
+                handler = sym $handler,
+            );
+        }
+        #[cfg(not(target_feature = "fpu"))]
         #[unsafe(naked)]
         #[unsafe(no_mangle)]
         $vis unsafe extern "C" fn $isr() {
@@ -1096,6 +1123,9 @@ macro_rules! rh850_ei_isr {
 
 /// Generates an FE-level hardware exception/NMI trampoline (`feret`) around an `extern "C" fn()`.
 ///
+/// When compiled with `target_feature = "fpu"`, the trampoline also saves and
+/// restores `FPSR` (`SR6, 0`) across `$handler`.
+///
 /// # Safety
 /// - **Handler ABI**: `$handler` must have the exact `extern "C" fn()` signature
 ///   (enforced at compile time).
@@ -1103,14 +1133,37 @@ macro_rules! rh850_ei_isr {
 ///   boundary; unwinding out of an FE exception trampoline is immediate
 ///   undefined behavior.
 /// - **Stack & vector setup**: The active stack pointer (`r3`) must have
-///   sufficient space for the saved caller-saved registers and `$handler`'s
-///   frame, and `EBASE` must be configured for FE-level exceptions/NMIs.
+///   sufficient space for the saved caller-saved registers (72 bytes, plus
+///   4 bytes for `FPSR` when `target_feature = "fpu"` is enabled) and
+///   `$handler`'s frame, and `EBASE` must be configured for FE-level
+///   exceptions/NMIs.
 /// - **Entry contract**: The generated symbol must only be entered via FE-level
 ///   hardware exception/NMI vectoring, never called as an ordinary function.
 #[macro_export]
 macro_rules! rh850_fe_isr {
     ($vis:vis $isr:ident => $handler:path) => {
         const _: extern "C" fn() = $handler;
+        #[cfg(target_feature = "fpu")]
+        #[unsafe(naked)]
+        #[unsafe(no_mangle)]
+        $vis unsafe extern "C" fn $isr() {
+            core::arch::naked_asm!(
+                "pushsp r1-r2",
+                "pushsp r6-r19",
+                "pushsp r30-r31",
+                "stsr 6, r1, 0",
+                "pushsp r1-r1",
+                "jarl {handler}, r31",
+                "popsp r1-r1",
+                "ldsr r1, 6, 0",
+                "popsp r30-r31",
+                "popsp r6-r19",
+                "popsp r1-r2",
+                "feret",
+                handler = sym $handler,
+            );
+        }
+        #[cfg(not(target_feature = "fpu"))]
         #[unsafe(naked)]
         #[unsafe(no_mangle)]
         $vis unsafe extern "C" fn $isr() {
@@ -1131,6 +1184,10 @@ macro_rules! rh850_fe_isr {
 
 /// Generates a hardware-register-banked EI interrupt trampoline (`resbank` + `eiret`).
 ///
+/// When compiled with `target_feature = "fpu"`, the trampoline saves `FPSR`
+/// (`SR6, 0`) before calling `$handler` and restores `FPSR` strictly before
+/// executing `resbank` and `eiret`.
+///
 /// # Safety
 /// - **Handler ABI**: `$handler` must have the exact `extern "C" fn()` signature
 ///   (enforced at compile time).
@@ -1142,12 +1199,31 @@ macro_rules! rh850_fe_isr {
 ///   configured and enabled for this interrupt priority level with sufficient
 ///   free bank depth; otherwise hardware will not save caller-saved registers on
 ///   entry and `resbank` will corrupt CPU state or fault.
+/// - **Stack setup**: When `target_feature = "fpu"` is enabled, `r3` must have
+///   at least 4 bytes available for saving `FPSR` in addition to `$handler`'s
+///   frame.
 /// - **Entry contract**: The generated symbol must only be entered via a
 ///   hardware-banked EI interrupt vector, never called as an ordinary function.
 #[macro_export]
 macro_rules! rh850_banked_isr {
     ($vis:vis $isr:ident => $handler:path) => {
         const _: extern "C" fn() = $handler;
+        #[cfg(target_feature = "fpu")]
+        #[unsafe(naked)]
+        #[unsafe(no_mangle)]
+        $vis unsafe extern "C" fn $isr() {
+            core::arch::naked_asm!(
+                "stsr 6, r1, 0",
+                "pushsp r1-r1",
+                "jarl {handler}, r31",
+                "popsp r1-r1",
+                "ldsr r1, 6, 0",
+                "resbank",
+                "eiret",
+                handler = sym $handler,
+            );
+        }
+        #[cfg(not(target_feature = "fpu"))]
         #[unsafe(naked)]
         #[unsafe(no_mangle)]
         $vis unsafe extern "C" fn $isr() {
@@ -1158,5 +1234,432 @@ macro_rules! rh850_banked_isr {
                 handler = sym $handler,
             );
         }
+    };
+}
+
+/// Generates a nested EI-level hardware interrupt trampoline (`ei` / `di` + `eiret`)
+/// around an `extern "C" fn()`.
+///
+/// Saves caller-saved GPRs, `FPSR` (when `target_feature = "fpu"` is enabled),
+/// `EIPC` (`SR0, 0`), and `EIPSW` (`SR1, 0`) before executing `ei` to allow
+/// higher-priority EI interrupts to preempt `$handler`. On return from
+/// `$handler`, disables interrupts with `di`, restores `EIPSW`, `EIPC`, `FPSR`,
+/// and GPRs, and returns via `eiret`.
+///
+/// # Safety
+/// - **Handler ABI**: `$handler` must have the exact `extern "C" fn()` signature
+///   (enforced at compile time).
+/// - **No unwinding**: `$handler` must never panic/unwind across the naked ISR
+///   boundary; unwinding out of an interrupt trampoline is immediate undefined
+///   behavior.
+/// - **Stack & priority setup**: The active stack pointer (`r3`) must have
+///   sufficient space for nested interrupt frames (80 bytes without FPU or
+///   84 bytes with `target_feature = "fpu"`, plus `$handler`'s frame per active
+///   nesting level), and the interrupt controller priority masks (`PMR`/`ISPR`)
+///   must prevent unbounded re-entrancy on the same interrupt source.
+/// - **Entry contract**: The generated symbol must only be entered via EI-level
+///   hardware interrupt/exception vectoring, never called as an ordinary function.
+#[macro_export]
+macro_rules! rh850_ei_nested_isr {
+    ($vis:vis $isr:ident => $handler:path) => {
+        const _: extern "C" fn() = $handler;
+        #[cfg(target_feature = "fpu")]
+        #[unsafe(naked)]
+        #[unsafe(no_mangle)]
+        $vis unsafe extern "C" fn $isr() {
+            core::arch::naked_asm!(
+                "pushsp r1-r2",
+                "pushsp r6-r19",
+                "pushsp r30-r31",
+                "stsr 6, r1, 0",
+                "stsr 0, r6, 0",
+                "stsr 1, r7, 0",
+                "pushsp r1-r1",
+                "pushsp r6-r7",
+                "ei",
+                "jarl {handler}, r31",
+                "di",
+                "popsp r6-r7",
+                "popsp r1-r1",
+                "ldsr r7, 1, 0",
+                "ldsr r6, 0, 0",
+                "ldsr r1, 6, 0",
+                "popsp r30-r31",
+                "popsp r6-r19",
+                "popsp r1-r2",
+                "eiret",
+                handler = sym $handler,
+            );
+        }
+        #[cfg(not(target_feature = "fpu"))]
+        #[unsafe(naked)]
+        #[unsafe(no_mangle)]
+        $vis unsafe extern "C" fn $isr() {
+            core::arch::naked_asm!(
+                "pushsp r1-r2",
+                "pushsp r6-r19",
+                "pushsp r30-r31",
+                "stsr 0, r6, 0",
+                "stsr 1, r7, 0",
+                "pushsp r6-r7",
+                "ei",
+                "jarl {handler}, r31",
+                "di",
+                "popsp r6-r7",
+                "ldsr r7, 1, 0",
+                "ldsr r6, 0, 0",
+                "popsp r30-r31",
+                "popsp r6-r19",
+                "popsp r1-r2",
+                "eiret",
+                handler = sym $handler,
+            );
+        }
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __rh850_ei_fxu_isr_impl {
+    (
+        $vis:vis $isr:ident => $handler:path,
+        fpsr_save: [$($fpsr_save:literal),*],
+        fpsr_restore: [$($fpsr_restore:literal),*]
+    ) => {
+        #[unsafe(naked)]
+        #[unsafe(no_mangle)]
+        $vis unsafe extern "C" fn $isr() {
+            core::arch::naked_asm!(
+                "pushsp r1-r2",
+                "pushsp r6-r19",
+                "pushsp r30-r31",
+                $($fpsr_save,)*
+                "addi -520, r3, r3",
+                "stsr 5, r1, 0",
+                "shr 17, r1",
+                "andi 1, r1, r1",
+                "st.w r1, 516[r3]",
+                "be 2f",
+                "stsr 6, r2, 10",
+                "st.w r2, 512[r3]",
+                "stv.w 0, wr0, 0[r3]",
+                "stv.w 1, wr0, 4[r3]",
+                "stv.w 2, wr0, 8[r3]",
+                "stv.w 3, wr0, 12[r3]",
+                "stv.w 0, wr1, 16[r3]",
+                "stv.w 1, wr1, 20[r3]",
+                "stv.w 2, wr1, 24[r3]",
+                "stv.w 3, wr1, 28[r3]",
+                "stv.w 0, wr2, 32[r3]",
+                "stv.w 1, wr2, 36[r3]",
+                "stv.w 2, wr2, 40[r3]",
+                "stv.w 3, wr2, 44[r3]",
+                "stv.w 0, wr3, 48[r3]",
+                "stv.w 1, wr3, 52[r3]",
+                "stv.w 2, wr3, 56[r3]",
+                "stv.w 3, wr3, 60[r3]",
+                "stv.w 0, wr4, 64[r3]",
+                "stv.w 1, wr4, 68[r3]",
+                "stv.w 2, wr4, 72[r3]",
+                "stv.w 3, wr4, 76[r3]",
+                "stv.w 0, wr5, 80[r3]",
+                "stv.w 1, wr5, 84[r3]",
+                "stv.w 2, wr5, 88[r3]",
+                "stv.w 3, wr5, 92[r3]",
+                "stv.w 0, wr6, 96[r3]",
+                "stv.w 1, wr6, 100[r3]",
+                "stv.w 2, wr6, 104[r3]",
+                "stv.w 3, wr6, 108[r3]",
+                "stv.w 0, wr7, 112[r3]",
+                "stv.w 1, wr7, 116[r3]",
+                "stv.w 2, wr7, 120[r3]",
+                "stv.w 3, wr7, 124[r3]",
+                "stv.w 0, wr8, 128[r3]",
+                "stv.w 1, wr8, 132[r3]",
+                "stv.w 2, wr8, 136[r3]",
+                "stv.w 3, wr8, 140[r3]",
+                "stv.w 0, wr9, 144[r3]",
+                "stv.w 1, wr9, 148[r3]",
+                "stv.w 2, wr9, 152[r3]",
+                "stv.w 3, wr9, 156[r3]",
+                "stv.w 0, wr10, 160[r3]",
+                "stv.w 1, wr10, 164[r3]",
+                "stv.w 2, wr10, 168[r3]",
+                "stv.w 3, wr10, 172[r3]",
+                "stv.w 0, wr11, 176[r3]",
+                "stv.w 1, wr11, 180[r3]",
+                "stv.w 2, wr11, 184[r3]",
+                "stv.w 3, wr11, 188[r3]",
+                "stv.w 0, wr12, 192[r3]",
+                "stv.w 1, wr12, 196[r3]",
+                "stv.w 2, wr12, 200[r3]",
+                "stv.w 3, wr12, 204[r3]",
+                "stv.w 0, wr13, 208[r3]",
+                "stv.w 1, wr13, 212[r3]",
+                "stv.w 2, wr13, 216[r3]",
+                "stv.w 3, wr13, 220[r3]",
+                "stv.w 0, wr14, 224[r3]",
+                "stv.w 1, wr14, 228[r3]",
+                "stv.w 2, wr14, 232[r3]",
+                "stv.w 3, wr14, 236[r3]",
+                "stv.w 0, wr15, 240[r3]",
+                "stv.w 1, wr15, 244[r3]",
+                "stv.w 2, wr15, 248[r3]",
+                "stv.w 3, wr15, 252[r3]",
+                "stv.w 0, wr16, 256[r3]",
+                "stv.w 1, wr16, 260[r3]",
+                "stv.w 2, wr16, 264[r3]",
+                "stv.w 3, wr16, 268[r3]",
+                "stv.w 0, wr17, 272[r3]",
+                "stv.w 1, wr17, 276[r3]",
+                "stv.w 2, wr17, 280[r3]",
+                "stv.w 3, wr17, 284[r3]",
+                "stv.w 0, wr18, 288[r3]",
+                "stv.w 1, wr18, 292[r3]",
+                "stv.w 2, wr18, 296[r3]",
+                "stv.w 3, wr18, 300[r3]",
+                "stv.w 0, wr19, 304[r3]",
+                "stv.w 1, wr19, 308[r3]",
+                "stv.w 2, wr19, 312[r3]",
+                "stv.w 3, wr19, 316[r3]",
+                "stv.w 0, wr20, 320[r3]",
+                "stv.w 1, wr20, 324[r3]",
+                "stv.w 2, wr20, 328[r3]",
+                "stv.w 3, wr20, 332[r3]",
+                "stv.w 0, wr21, 336[r3]",
+                "stv.w 1, wr21, 340[r3]",
+                "stv.w 2, wr21, 344[r3]",
+                "stv.w 3, wr21, 348[r3]",
+                "stv.w 0, wr22, 352[r3]",
+                "stv.w 1, wr22, 356[r3]",
+                "stv.w 2, wr22, 360[r3]",
+                "stv.w 3, wr22, 364[r3]",
+                "stv.w 0, wr23, 368[r3]",
+                "stv.w 1, wr23, 372[r3]",
+                "stv.w 2, wr23, 376[r3]",
+                "stv.w 3, wr23, 380[r3]",
+                "stv.w 0, wr24, 384[r3]",
+                "stv.w 1, wr24, 388[r3]",
+                "stv.w 2, wr24, 392[r3]",
+                "stv.w 3, wr24, 396[r3]",
+                "stv.w 0, wr25, 400[r3]",
+                "stv.w 1, wr25, 404[r3]",
+                "stv.w 2, wr25, 408[r3]",
+                "stv.w 3, wr25, 412[r3]",
+                "stv.w 0, wr26, 416[r3]",
+                "stv.w 1, wr26, 420[r3]",
+                "stv.w 2, wr26, 424[r3]",
+                "stv.w 3, wr26, 428[r3]",
+                "stv.w 0, wr27, 432[r3]",
+                "stv.w 1, wr27, 436[r3]",
+                "stv.w 2, wr27, 440[r3]",
+                "stv.w 3, wr27, 444[r3]",
+                "stv.w 0, wr28, 448[r3]",
+                "stv.w 1, wr28, 452[r3]",
+                "stv.w 2, wr28, 456[r3]",
+                "stv.w 3, wr28, 460[r3]",
+                "stv.w 0, wr29, 464[r3]",
+                "stv.w 1, wr29, 468[r3]",
+                "stv.w 2, wr29, 472[r3]",
+                "stv.w 3, wr29, 476[r3]",
+                "stv.w 0, wr30, 480[r3]",
+                "stv.w 1, wr30, 484[r3]",
+                "stv.w 2, wr30, 488[r3]",
+                "stv.w 3, wr30, 492[r3]",
+                "stv.w 0, wr31, 496[r3]",
+                "stv.w 1, wr31, 500[r3]",
+                "stv.w 2, wr31, 504[r3]",
+                "stv.w 3, wr31, 508[r3]",
+                "2:",
+                "jarl {handler}, r31",
+                "ld.w 516[r3], r1",
+                "cmp 0, r1",
+                "be 3f",
+                "ld.w 512[r3], r2",
+                "ldsr r2, 6, 10",
+                "ldv.w 1, 0[r3], wr0",
+                "ldv.w 2, 4[r3], wr0",
+                "ldv.w 4, 8[r3], wr0",
+                "ldv.w 8, 12[r3], wr0",
+                "ldv.w 1, 16[r3], wr1",
+                "ldv.w 2, 20[r3], wr1",
+                "ldv.w 4, 24[r3], wr1",
+                "ldv.w 8, 28[r3], wr1",
+                "ldv.w 1, 32[r3], wr2",
+                "ldv.w 2, 36[r3], wr2",
+                "ldv.w 4, 40[r3], wr2",
+                "ldv.w 8, 44[r3], wr2",
+                "ldv.w 1, 48[r3], wr3",
+                "ldv.w 2, 52[r3], wr3",
+                "ldv.w 4, 56[r3], wr3",
+                "ldv.w 8, 60[r3], wr3",
+                "ldv.w 1, 64[r3], wr4",
+                "ldv.w 2, 68[r3], wr4",
+                "ldv.w 4, 72[r3], wr4",
+                "ldv.w 8, 76[r3], wr4",
+                "ldv.w 1, 80[r3], wr5",
+                "ldv.w 2, 84[r3], wr5",
+                "ldv.w 4, 88[r3], wr5",
+                "ldv.w 8, 92[r3], wr5",
+                "ldv.w 1, 96[r3], wr6",
+                "ldv.w 2, 100[r3], wr6",
+                "ldv.w 4, 104[r3], wr6",
+                "ldv.w 8, 108[r3], wr6",
+                "ldv.w 1, 112[r3], wr7",
+                "ldv.w 2, 116[r3], wr7",
+                "ldv.w 4, 120[r3], wr7",
+                "ldv.w 8, 124[r3], wr7",
+                "ldv.w 1, 128[r3], wr8",
+                "ldv.w 2, 132[r3], wr8",
+                "ldv.w 4, 136[r3], wr8",
+                "ldv.w 8, 140[r3], wr8",
+                "ldv.w 1, 144[r3], wr9",
+                "ldv.w 2, 148[r3], wr9",
+                "ldv.w 4, 152[r3], wr9",
+                "ldv.w 8, 156[r3], wr9",
+                "ldv.w 1, 160[r3], wr10",
+                "ldv.w 2, 164[r3], wr10",
+                "ldv.w 4, 168[r3], wr10",
+                "ldv.w 8, 172[r3], wr10",
+                "ldv.w 1, 176[r3], wr11",
+                "ldv.w 2, 180[r3], wr11",
+                "ldv.w 4, 184[r3], wr11",
+                "ldv.w 8, 188[r3], wr11",
+                "ldv.w 1, 192[r3], wr12",
+                "ldv.w 2, 196[r3], wr12",
+                "ldv.w 4, 200[r3], wr12",
+                "ldv.w 8, 204[r3], wr12",
+                "ldv.w 1, 208[r3], wr13",
+                "ldv.w 2, 212[r3], wr13",
+                "ldv.w 4, 216[r3], wr13",
+                "ldv.w 8, 220[r3], wr13",
+                "ldv.w 1, 224[r3], wr14",
+                "ldv.w 2, 228[r3], wr14",
+                "ldv.w 4, 232[r3], wr14",
+                "ldv.w 8, 236[r3], wr14",
+                "ldv.w 1, 240[r3], wr15",
+                "ldv.w 2, 244[r3], wr15",
+                "ldv.w 4, 248[r3], wr15",
+                "ldv.w 8, 252[r3], wr15",
+                "ldv.w 1, 256[r3], wr16",
+                "ldv.w 2, 260[r3], wr16",
+                "ldv.w 4, 264[r3], wr16",
+                "ldv.w 8, 268[r3], wr16",
+                "ldv.w 1, 272[r3], wr17",
+                "ldv.w 2, 276[r3], wr17",
+                "ldv.w 4, 280[r3], wr17",
+                "ldv.w 8, 284[r3], wr17",
+                "ldv.w 1, 288[r3], wr18",
+                "ldv.w 2, 292[r3], wr18",
+                "ldv.w 4, 296[r3], wr18",
+                "ldv.w 8, 300[r3], wr18",
+                "ldv.w 1, 304[r3], wr19",
+                "ldv.w 2, 308[r3], wr19",
+                "ldv.w 4, 312[r3], wr19",
+                "ldv.w 8, 316[r3], wr19",
+                "ldv.w 1, 320[r3], wr20",
+                "ldv.w 2, 324[r3], wr20",
+                "ldv.w 4, 328[r3], wr20",
+                "ldv.w 8, 332[r3], wr20",
+                "ldv.w 1, 336[r3], wr21",
+                "ldv.w 2, 340[r3], wr21",
+                "ldv.w 4, 344[r3], wr21",
+                "ldv.w 8, 348[r3], wr21",
+                "ldv.w 1, 352[r3], wr22",
+                "ldv.w 2, 356[r3], wr22",
+                "ldv.w 4, 360[r3], wr22",
+                "ldv.w 8, 364[r3], wr22",
+                "ldv.w 1, 368[r3], wr23",
+                "ldv.w 2, 372[r3], wr23",
+                "ldv.w 4, 376[r3], wr23",
+                "ldv.w 8, 380[r3], wr23",
+                "ldv.w 1, 384[r3], wr24",
+                "ldv.w 2, 388[r3], wr24",
+                "ldv.w 4, 392[r3], wr24",
+                "ldv.w 8, 396[r3], wr24",
+                "ldv.w 1, 400[r3], wr25",
+                "ldv.w 2, 404[r3], wr25",
+                "ldv.w 4, 408[r3], wr25",
+                "ldv.w 8, 412[r3], wr25",
+                "ldv.w 1, 416[r3], wr26",
+                "ldv.w 2, 420[r3], wr26",
+                "ldv.w 4, 424[r3], wr26",
+                "ldv.w 8, 428[r3], wr26",
+                "ldv.w 1, 432[r3], wr27",
+                "ldv.w 2, 436[r3], wr27",
+                "ldv.w 4, 440[r3], wr27",
+                "ldv.w 8, 444[r3], wr27",
+                "ldv.w 1, 448[r3], wr28",
+                "ldv.w 2, 452[r3], wr28",
+                "ldv.w 4, 456[r3], wr28",
+                "ldv.w 8, 460[r3], wr28",
+                "ldv.w 1, 464[r3], wr29",
+                "ldv.w 2, 468[r3], wr29",
+                "ldv.w 4, 472[r3], wr29",
+                "ldv.w 8, 476[r3], wr29",
+                "ldv.w 1, 480[r3], wr30",
+                "ldv.w 2, 484[r3], wr30",
+                "ldv.w 4, 488[r3], wr30",
+                "ldv.w 8, 492[r3], wr30",
+                "ldv.w 1, 496[r3], wr31",
+                "ldv.w 2, 500[r3], wr31",
+                "ldv.w 4, 504[r3], wr31",
+                "ldv.w 8, 508[r3], wr31",
+                "3:",
+                "addi 520, r3, r3",
+                $($fpsr_restore,)*
+                "popsp r30-r31",
+                "popsp r6-r19",
+                "popsp r1-r2",
+                "eiret",
+                handler = sym $handler,
+            );
+        }
+    };
+}
+
+/// Generates an EI-level hardware interrupt trampoline (`eiret`) that preserves
+/// caller-saved GPRs, `FPSR` (when `target_feature = "fpu"` is enabled), and
+/// RH850G4MH FXU context (`FXSR` and `WR0..WR31`) guarded by `PSW.CU1`.
+///
+/// When `PSW.CU1` (bit 17) is clear on interrupt entry, the trampoline skips
+/// all FXU instructions so it never triggers a coprocessor unusable (`UCPOP`)
+/// exception. When `PSW.CU1` is set, it saves and restores `FXSR` (`SR6, 10`)
+/// and all 32 128-bit vector registers `WR0..WR31` via 4-byte-aligned
+/// `stv.w`/`ldv.w` transfers.
+///
+/// # Safety
+/// - **Handler ABI**: `$handler` must have the exact `extern "C" fn()` signature
+///   (enforced at compile time).
+/// - **Target feature**: Requires an RH850G4MH/U2B target built with `+simd` so
+///   the assembler accepts `stv.w`/`ldv.w` FXU instructions.
+/// - **`PSW.CU1` contract**: `$handler` must not clear `PSW.CU1` if it was set
+///   on interrupt entry (otherwise restoring FXU state on exit would raise
+///   `UCPOP`).
+/// - **No unwinding**: `$handler` must never panic/unwind across the naked ISR
+///   boundary; unwinding out of an interrupt trampoline is immediate undefined
+///   behavior.
+/// - **Stack & vector setup**: The active stack pointer (`r3`) must have
+///   sufficient space for the saved context frame (592 bytes without FPU or
+///   596 bytes with `target_feature = "fpu"`, plus `$handler`'s frame), and
+///   `EBASE`/`INTBP` must be configured before enabling EI interrupts.
+/// - **Entry contract**: The generated symbol must only be entered via EI-level
+///   hardware interrupt/exception vectoring, never called as an ordinary function.
+#[macro_export]
+macro_rules! rh850_ei_fxu_isr {
+    ($vis:vis $isr:ident => $handler:path) => {
+        const _: extern "C" fn() = $handler;
+        #[cfg(target_feature = "fpu")]
+        $crate::__rh850_ei_fxu_isr_impl!(
+            $vis $isr => $handler,
+            fpsr_save: ["stsr 6, r1, 0", "pushsp r1-r1"],
+            fpsr_restore: ["popsp r1-r1", "ldsr r1, 6, 0"]
+        );
+        #[cfg(not(target_feature = "fpu"))]
+        $crate::__rh850_ei_fxu_isr_impl!(
+            $vis $isr => $handler,
+            fpsr_save: [],
+            fpsr_restore: []
+        );
     };
 }

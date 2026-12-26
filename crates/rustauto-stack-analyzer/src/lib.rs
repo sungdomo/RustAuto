@@ -1337,6 +1337,23 @@ pub fn estimate_rh850_frame_bytes(code: &[u8]) -> Option<u64> {
                 off += 4;
                 continue;
             }
+            // PUSHSP r{rh}-r{rt}: Inst{31-27}=rt, Inst{26-16}=0b00101100000,
+            // Inst{15-5}=0b01000111111, Inst{4-0}=rh.
+            if (hw0 & 0xFFE0) == 0x47E0 && (hw1 & 0x07FF) == 0x0160 {
+                let rh = hw0 & 0x1F;
+                let rt = (hw1 >> 11) & 0x1F;
+                if rt >= rh {
+                    let pushed = u64::from(rt - rh + 1) * 4;
+                    frame = frame.saturating_add(pushed);
+                    found = true;
+                }
+                off += 4;
+                continue;
+            }
+            // POPSP r{rh}-r{rt}: epilogue boundary.
+            if (hw0 & 0xFFE0) == 0x67E0 && (hw1 & 0x07FF) == 0x0160 {
+                break;
+            }
             // DISPOSE32 / DISPOSE32_RET
             if ((insn >> 6) & 0x3FF) == 0b0000011001 {
                 break;
@@ -3180,6 +3197,26 @@ mod tests {
         stopped.extend_from_slice(&addi_hw0.to_le_bytes());
         stopped.extend_from_slice(&((-32i16) as u16).to_le_bytes());
         assert_eq!(estimate_rh850_frame_bytes(&stopped), None);
+
+        // PUSHSP + ADDI32_ri ISR trampoline prologue (e.g. rh850_ei_fxu_isr! with FPU):
+        // pushsp r1-r2 (8 B) + pushsp r6-r19 (56 B) + pushsp r30-r31 (8 B)
+        // + pushsp r1-r1 (4 B, FPSR) + addi -520, r3, r3 (520 B, FXU) => 596 B.
+        let encode_pushsp = |rh: u16, rt: u16| -> [u8; 4] {
+            let p_hw0: u16 = 0x47E0 | (rh & 0x1F);
+            let p_hw1: u16 = ((rt & 0x1F) << 11) | 0x0160;
+            let mut out = [0u8; 4];
+            out[0..2].copy_from_slice(&p_hw0.to_le_bytes());
+            out[2..4].copy_from_slice(&p_hw1.to_le_bytes());
+            out
+        };
+        let mut isr_code = Vec::new();
+        isr_code.extend_from_slice(&encode_pushsp(1, 2));
+        isr_code.extend_from_slice(&encode_pushsp(6, 19));
+        isr_code.extend_from_slice(&encode_pushsp(30, 31));
+        isr_code.extend_from_slice(&encode_pushsp(1, 1));
+        isr_code.extend_from_slice(&addi_hw0.to_le_bytes());
+        isr_code.extend_from_slice(&((-520i16) as u16).to_le_bytes());
+        assert_eq!(estimate_rh850_frame_bytes(&isr_code), Some(596));
     }
 
     #[test]
