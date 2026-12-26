@@ -98,20 +98,33 @@ def dump_qemu_via_rsp(elf: Path, halt_addr: int, buf_addr: int, out_profraw: Pat
         cs = sum(payload.encode()) & 0xFF
         return f"${payload}#{cs:02x}".encode()
 
+    rx_buf = bytearray()
+
     def recv_pkt(sock: socket.socket) -> str:
-        buf = bytearray()
-        while True:
-            ch = sock.recv(1)
-            if not ch:
+        def fill_rx() -> None:
+            chunk = sock.recv(16384)
+            if not chunk:
                 raise RuntimeError("QEMU GDB-RSP EOF")
-            if ch == b"$":
-                break
+            rx_buf.extend(chunk)
+
         while True:
-            ch = sock.recv(1)
-            if ch == b"#":
-                sock.recv(2)
-                return buf.decode("ascii", errors="ignore")
-            buf.extend(ch)
+            idx = rx_buf.find(b"$")
+            if idx != -1:
+                del rx_buf[: idx + 1]
+                break
+            rx_buf.clear()
+            fill_rx()
+        while True:
+            idx = rx_buf.find(b"#")
+            if idx != -1:
+                payload = bytes(rx_buf[:idx])
+                del rx_buf[: idx + 1]
+                break
+            fill_rx()
+        while len(rx_buf) < 2:
+            fill_rx()
+        del rx_buf[:2]
+        return payload.decode("ascii", errors="ignore")
 
     port_sock = socket.socket()
     port_sock.bind(("127.0.0.1", 0))
@@ -133,6 +146,7 @@ def dump_qemu_via_rsp(elf: Path, halt_addr: int, buf_addr: int, out_profraw: Pat
                 time.sleep(0.05)
         assert sock is not None, "Could not connect to QEMU GDB-RSP"
         sock.settimeout(5.0)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.sendall(pkt(f"Z0,{halt_addr:x},2"))
         recv_pkt(sock)
         sock.sendall(pkt("c"))
@@ -146,13 +160,25 @@ def dump_qemu_via_rsp(elf: Path, halt_addr: int, buf_addr: int, out_profraw: Pat
         assert 128 <= prof_len <= 65536, f"Unexpected profile buffer size d2={prof_len}"
         data = bytearray()
         off = 0
+        max_chunk = 4096
         while off < prof_len:
-            chunk = min(256, prof_len - off)
+            chunk = min(max_chunk, prof_len - off)
             sock.sendall(pkt(f"m{buf_addr + off:x},{chunk:x}"))
             resp = recv_pkt(sock)
-            assert not resp.startswith("E"), f"GDB memory read error: {resp}"
-            data.extend(bytes.fromhex(resp))
-            off += chunk
+            if resp.startswith("E"):
+                if chunk > 256:
+                    max_chunk = max(chunk // 2, 256)
+                    continue
+                raise AssertionError(f"GDB memory read error: {resp}")
+            decoded = bytes.fromhex(resp)
+            if not decoded:
+                raise RuntimeError(
+                    f"GDB memory read returned empty response at 0x{buf_addr + off:08x}"
+                )
+            remaining = prof_len - off
+            take = min(len(decoded), remaining)
+            data.extend(decoded[:take])
+            off += take
         out_profraw.write_bytes(bytes(data))
         sock.sendall(pkt("k"))
         sock.close()
