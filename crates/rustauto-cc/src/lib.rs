@@ -346,21 +346,333 @@ mod tests {
         let calls = fs::read_to_string(&log_file).expect("read log");
         let lines: Vec<&str> = calls.lines().collect();
         assert_eq!(lines.len(), 3);
-        assert!(lines[0].contains("/bin/clang "));
-        assert!(lines[0].contains("--target=rh850-unknown-none-eabi"));
-        assert!(lines[0].contains("-mcpu=rh850g4mh"));
-        assert!(lines[0].contains("-mabi=ccrh"));
-        assert!(lines[0].contains("-ffreestanding"));
-        assert!(lines[0].contains("-flto=thin"));
-        assert!(lines[0].contains("-DAUTOSAR_MODE=1"));
 
-        assert!(lines[1].contains("/bin/clang++ "));
-        assert!(lines[1].contains("-std=c++17"));
-        assert!(lines[1].contains("-fno-exceptions"));
-        assert!(lines[1].contains("-fno-rtti"));
+        let clang_line = lines[..2]
+            .iter()
+            .copied()
+            .find(|line| line.contains("/bin/clang "))
+            .expect("clang invocation in log");
+        assert!(clang_line.contains("--target=rh850-unknown-none-eabi"));
+        assert!(clang_line.contains("-mcpu=rh850g4mh"));
+        assert!(clang_line.contains("-mabi=ccrh"));
+        assert!(clang_line.contains("-ffreestanding"));
+        assert!(clang_line.contains("-flto=thin"));
+        assert!(clang_line.contains("-DAUTOSAR_MODE=1"));
+
+        let clangxx_line = lines[..2]
+            .iter()
+            .copied()
+            .find(|line| line.contains("/bin/clang++ "))
+            .expect("clang++ invocation in log");
+        assert!(clangxx_line.contains("-std=c++17"));
+        assert!(clangxx_line.contains("-fno-exceptions"));
+        assert!(clangxx_line.contains("-fno-rtti"));
 
         assert!(lines[2].contains("/bin/llvm-ar rcsD "));
         assert!(lines[2].contains("libmixed_native.a"));
+        let idx_c = lines[2]
+            .find("00_sensor_c.o")
+            .expect("00_sensor_c.o in llvm-ar args");
+        let idx_cpp = lines[2]
+            .find("01_ctrl_cpp.o")
+            .expect("01_ctrl_cpp.o in llvm-ar args");
+        assert!(idx_c < idx_cpp);
+    }
+
+    #[test]
+    fn resolves_worker_count_priority_and_clamping() {
+        use crate::build::resolve_worker_count;
+
+        // Explicit Build::jobs takes highest priority over NUM_JOBS and available_parallelism.
+        assert_eq!(resolve_worker_count(Some(2), Some("8"), Some(16), 10), 2);
+        // NUM_JOBS takes priority over available_parallelism when explicit jobs is unset.
+        assert_eq!(resolve_worker_count(None, Some("4"), Some(16), 10), 4);
+        // Whitespace around NUM_JOBS is trimmed.
+        assert_eq!(resolve_worker_count(None, Some(" 3 "), Some(16), 10), 3);
+        // Invalid or zero NUM_JOBS falls back to available_parallelism.
+        assert_eq!(resolve_worker_count(None, Some("0"), Some(6), 10), 6);
+        assert_eq!(
+            resolve_worker_count(None, Some("not-a-num"), Some(6), 10),
+            6
+        );
+        assert_eq!(resolve_worker_count(None, Some(""), Some(6), 10), 6);
+        // Fallback to 1 when everything is unset.
+        assert_eq!(resolve_worker_count(None, None, None, 10), 1);
+        // Clamping to 1..=source_count (single-file build clamps to 1, explicit 0 clamps to 1).
+        assert_eq!(resolve_worker_count(Some(8), Some("8"), Some(8), 1), 1);
+        assert_eq!(resolve_worker_count(Some(8), Some("8"), Some(8), 3), 3);
+        assert_eq!(resolve_worker_count(Some(0), Some("8"), Some(8), 4), 1);
+    }
+
+    #[test]
+    fn build_parallel_concurrency_overlap_and_job_limit() {
+        let tmp = TempDir::new("parallel-concurrency");
+        let tc_root = tmp.path().join("tc");
+        let log_file = tmp.path().join("calls.log");
+        make_mock_toolchain(&tc_root, &log_file);
+
+        let active_dir = tmp.path().join("active");
+        let lock_dir = tmp.path().join("lock");
+        let max_file = tmp.path().join("max_active.txt");
+        fs::create_dir_all(&active_dir).expect("create active dir");
+
+        let mock_clang = format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             active_dir='{}'\n\
+             lock_dir='{}'\n\
+             max_file='{}'\n\
+             marker=\"$active_dir/$$\"\n\
+             : > \"$marker\"\n\
+             while ! mkdir \"$lock_dir\" 2>/dev/null; do :; done\n\
+             cur=$(ls -1 \"$active_dir\" | wc -l | tr -d ' ')\n\
+             prev=0\n\
+             if [ -f \"$max_file\" ]; then prev=$(cat \"$max_file\"); fi\n\
+             if [ \"$cur\" -gt \"$prev\" ]; then printf '%s\\n' \"$cur\" > \"$max_file\"; fi\n\
+             rmdir \"$lock_dir\"\n\
+             sleep 0.12\n\
+             rm -f \"$marker\"\n",
+            active_dir.display(),
+            lock_dir.display(),
+            max_file.display(),
+        );
+        write_executable(&tc_root.join("bin/clang"), &mock_clang);
+
+        let tc = Toolchain::from_root(&tc_root, "tricore-tc162-unknown-none-eabi").expect("tc");
+        let sources: Vec<String> = (0..8).map(|i| format!("csrc/file_{i}.c")).collect();
+
+        // 1. NUM_JOBS=1 enforces serial execution (max 1 concurrent compiler).
+        let _ = fs::remove_file(&max_file);
+        let mut build = tc.build();
+        build
+            .files(&sources)
+            .out_dir(tmp.path().join("out_env1"))
+            .emit_cargo_directives(false);
+        let mut stderr_buf = Vec::new();
+        build
+            .compile_with_env_and_stderr(
+                "env1",
+                |k| (k == "NUM_JOBS").then(|| "1".to_string()),
+                &mut stderr_buf,
+            )
+            .expect("compile with NUM_JOBS=1");
+        let max_env1: usize = fs::read_to_string(&max_file)
+            .expect("read max_file")
+            .trim()
+            .parse()
+            .expect("parse max_env1");
+        assert_eq!(
+            max_env1, 1,
+            "NUM_JOBS=1 must run at most 1 compiler at a time"
+        );
+
+        // 2. Explicit .jobs(1) overrides NUM_JOBS=4.
+        let _ = fs::remove_file(&max_file);
+        let mut build = tc.build();
+        build
+            .files(&sources)
+            .jobs(1)
+            .out_dir(tmp.path().join("out_jobs1"))
+            .emit_cargo_directives(false);
+        stderr_buf.clear();
+        build
+            .compile_with_env_and_stderr(
+                "jobs1",
+                |k| (k == "NUM_JOBS").then(|| "4".to_string()),
+                &mut stderr_buf,
+            )
+            .expect("compile with .jobs(1)");
+        let max_jobs1: usize = fs::read_to_string(&max_file)
+            .expect("read max_file")
+            .trim()
+            .parse()
+            .expect("parse max_jobs1");
+        assert_eq!(max_jobs1, 1, ".jobs(1) must override NUM_JOBS=4");
+
+        // 3. NUM_JOBS=4 runs multiple compilers concurrently, bounded to <= 4.
+        let _ = fs::remove_file(&max_file);
+        let mut build = tc.build();
+        build
+            .files(&sources)
+            .out_dir(tmp.path().join("out_env4"))
+            .emit_cargo_directives(false);
+        stderr_buf.clear();
+        build
+            .compile_with_env_and_stderr(
+                "env4",
+                |k| (k == "NUM_JOBS").then(|| "4".to_string()),
+                &mut stderr_buf,
+            )
+            .expect("compile with NUM_JOBS=4");
+        let max_env4: usize = fs::read_to_string(&max_file)
+            .expect("read max_file")
+            .trim()
+            .parse()
+            .expect("parse max_env4");
+        assert!(
+            (2..=4).contains(&max_env4),
+            "expected concurrent overlap in 2..=4 with NUM_JOBS=4, got {max_env4}"
+        );
+    }
+
+    #[test]
+    fn build_parallel_failure_deterministic_stderr_and_fail_fast() {
+        let tmp = TempDir::new("parallel-failure");
+        let tc_root = tmp.path().join("tc");
+        let log_file = tmp.path().join("calls.log");
+        make_mock_toolchain(&tc_root, &log_file);
+
+        let started_log = tmp.path().join("started.log");
+        let mock_clang = format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             src=''\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = \"-c\" ]; then src=\"$2\"; shift 2; continue; fi\n\
+               shift\n\
+             done\n\
+             printf '%s\\n' \"$src\" >> '{}'\n\
+             case \"$src\" in\n\
+               *src_0.c)\n\
+                 sleep 0.08\n\
+                 printf 'diag-0-stdout\\n'\n\
+                 printf 'diag-0-stderr\\n' >&2\n\
+                 exit 0\n\
+                 ;;\n\
+               *src_1.c)\n\
+                 sleep 0.18\n\
+                 printf 'diag-1-stderr\\n' >&2\n\
+                 exit 11\n\
+                 ;;\n\
+               *src_2.c)\n\
+                 sleep 0.02\n\
+                 printf 'diag-2-stderr\\n' >&2\n\
+                 exit 22\n\
+                 ;;\n\
+               *src_3.c)\n\
+                 sleep 0.12\n\
+                 printf 'diag-3-stderr\\n' >&2\n\
+                 exit 0\n\
+                 ;;\n\
+               *)\n\
+                 sleep 0.05\n\
+                 exit 0\n\
+                 ;;\n\
+             esac\n",
+            started_log.display()
+        );
+        write_executable(&tc_root.join("bin/clang"), &mock_clang);
+
+        let tc = Toolchain::from_root(&tc_root, "tricore-tc162-unknown-none-eabi").expect("tc");
+        let sources: Vec<String> = (0..8).map(|i| format!("csrc/src_{i}.c")).collect();
+        let mut build = tc.build();
+        build
+            .files(&sources)
+            .jobs(4)
+            .out_dir(tmp.path().join("out"))
+            .emit_cargo_directives(false);
+
+        let mut stderr_buf = Vec::new();
+        let err = build
+            .compile_with_env_and_stderr("fail_test", |_| None, &mut stderr_buf)
+            .expect_err("expected compilation failure");
+
+        match err {
+            Error::CommandFailed { status_code, .. } => {
+                assert_eq!(
+                    status_code,
+                    Some(11),
+                    "expected lowest-index failure (src_1 exit 11), not earlier-finishing src_2 (exit 22)"
+                );
+            }
+            other => panic!("expected Error::CommandFailed, got {other:?}"),
+        }
+
+        let stderr_text = String::from_utf8(stderr_buf).expect("utf8 stderr");
+        let pos0_out = stderr_text
+            .find("diag-0-stdout")
+            .expect("stdout captured to stderr");
+        let pos0_err = stderr_text
+            .find("diag-0-stderr")
+            .expect("src_0 stderr present");
+        let pos1 = stderr_text
+            .find("diag-1-stderr")
+            .expect("src_1 stderr present");
+        let pos2 = stderr_text
+            .find("diag-2-stderr")
+            .expect("src_2 stderr present");
+        let pos3 = stderr_text
+            .find("diag-3-stderr")
+            .expect("src_3 stderr present");
+        assert!(
+            pos0_out < pos0_err && pos0_err < pos1 && pos1 < pos2 && pos2 < pos3,
+            "diagnostics must be flushed in ascending source-index order, got:\n{stderr_text}"
+        );
+
+        // Fail-fast: remaining queued jobs (src_4..src_7) must not start after src_2 fails at 20ms.
+        let started = fs::read_to_string(&started_log).expect("read started log");
+        let started_count = started.lines().count();
+        assert_eq!(
+            started_count, 4,
+            "expected only the 4 in-flight jobs to start before fail-fast stop, got:\n{started}"
+        );
+
+        // llvm-ar must not have been invoked.
+        assert!(
+            !log_file.exists(),
+            "llvm-ar should not be invoked when compilation fails"
+        );
+    }
+
+    #[test]
+    fn build_parallel_preserves_archive_object_order_regardless_of_completion_order() {
+        let tmp = TempDir::new("parallel-determinism");
+        let tc_root = tmp.path().join("tc");
+        let log_file = tmp.path().join("calls.log");
+        make_mock_toolchain(&tc_root, &log_file);
+
+        // Sleep longer for lower indices so higher-index files finish first.
+        let mock_clang = "#!/bin/sh\n\
+            set -eu\n\
+            src=''\n\
+            while [ $# -gt 0 ]; do\n\
+              if [ \"$1\" = \"-c\" ]; then src=\"$2\"; shift 2; continue; fi\n\
+              shift\n\
+            done\n\
+            case \"$src\" in\n\
+              *f0.c) sleep 0.15 ;;\n\
+              *f1.c) sleep 0.12 ;;\n\
+              *f2.c) sleep 0.09 ;;\n\
+              *f3.c) sleep 0.06 ;;\n\
+              *f4.c) sleep 0.03 ;;\n\
+              *f5.c) sleep 0.01 ;;\n\
+            esac\n";
+        write_executable(&tc_root.join("bin/clang"), mock_clang);
+
+        let tc = Toolchain::from_root(&tc_root, "tricore-tc162-unknown-none-eabi").expect("tc");
+        let out_dir = tmp.path().join("out");
+        let sources: Vec<String> = (0..6).map(|i| format!("csrc/f{i}.c")).collect();
+        tc.build()
+            .files(&sources)
+            .jobs(4)
+            .out_dir(&out_dir)
+            .emit_cargo_directives(false)
+            .compile("ordered_lib")
+            .expect("parallel compile");
+
+        let calls = fs::read_to_string(&log_file).expect("read calls.log");
+        let ar_line = calls
+            .lines()
+            .find(|l| l.contains("/bin/llvm-ar rcsD "))
+            .expect("llvm-ar line");
+        let expected_objects: Vec<String> = (0..6)
+            .map(|i| out_dir.join(format!("{i:02}_f{i}.o")).display().to_string())
+            .collect();
+        let expected_tail = expected_objects.join(" ");
+        assert!(
+            ar_line.ends_with(&expected_tail),
+            "expected llvm-ar to receive objects in exact registration order:\nexpected tail: {expected_tail}\nactual line:   {ar_line}"
+        );
     }
 
     #[test]
