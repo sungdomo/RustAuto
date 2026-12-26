@@ -124,7 +124,7 @@ build_tarball() {
 
     verify_toolchain_layout "${pkg_dir}/toolchain"
 
-    mkdir -p "${pkg_dir}/scripts" "${pkg_dir}/examples" "${pkg_dir}/build/bsp"
+    mkdir -p "${pkg_dir}/scripts" "${pkg_dir}/crates" "${pkg_dir}/examples" "${pkg_dir}/build/bsp"
     cp -p "${ROOT_DIR}/scripts/install-toolchain.sh" "${pkg_dir}/scripts/"
     for helper in "${HELPER_SCRIPTS[@]}"; do
       if [[ ! -x "${ROOT_DIR}/scripts/${helper}" ]]; then
@@ -142,6 +142,8 @@ build_tarball() {
     done
     verify_helper_scripts "${pkg_dir}/scripts" "release archive"
     verify_helper_scripts "${pkg_dir}/toolchain/scripts" "staged toolchain"
+    cp -a "${ROOT_DIR}/crates/rustauto-cc" "${pkg_dir}/crates/rustauto-cc"
+    rm -rf "${pkg_dir}/crates/rustauto-cc/target"
     cp -a "${ROOT_DIR}/examples/cargo-nostd-demo" "${pkg_dir}/examples/cargo-nostd-demo"
     cp -a "${ROOT_DIR}/examples/cmake-cpp-demo" "${pkg_dir}/examples/cmake-cpp-demo"
     cp -a "${ROOT_DIR}/examples/cargo-c-ffi-demo" "${pkg_dir}/examples/cargo-c-ffi-demo"
@@ -150,7 +152,8 @@ build_tarball() {
       "${pkg_dir}/examples/cargo-nostd-demo/target" \
       "${pkg_dir}/examples/cargo-c-ffi-demo/target" \
       "${pkg_dir}/examples/cargo-std-demo/target" \
-      "${pkg_dir}/examples/cmake-cpp-demo/build"
+      "${pkg_dir}/examples/cmake-cpp-demo/build" \
+      "${pkg_dir}/examples/cmake-cpp-demo/rust_dsp/target"
 
     if [[ -f "${ROOT_DIR}/build/bsp/tricore_start_qemu.o" ]]; then
       cp "${ROOT_DIR}/build/bsp/tricore_start_qemu.o" "${pkg_dir}/build/bsp/tricore_start_qemu.o"

@@ -1,3 +1,5 @@
+#include "mixed_native.h"
+
 #include <cstdint>
 
 class PidAccumulator {

@@ -1,6 +1,7 @@
 # CMake toolchain file for RustAuto Infineon AURIX TriCore (C11 / C++17)
-# Note: rustauto-common.cmake and rustauto-stack-check.cmake must remain in the
-# same directory as this toolchain file.
+# Note: rustauto-common.cmake, rustauto-stack-check.cmake, and
+# rustauto-cargo-staticlib.cmake must remain in the same directory as this
+# toolchain file.
 
 set(CMAKE_SYSTEM_NAME Generic)
 set(CMAKE_SYSTEM_PROCESSOR tricore)
@@ -60,3 +61,4 @@ set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
 
 include("${CMAKE_CURRENT_LIST_DIR}/rustauto-stack-check.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/rustauto-cargo-staticlib.cmake")

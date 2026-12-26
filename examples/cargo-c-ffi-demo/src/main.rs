@@ -4,17 +4,11 @@
 use core::hint::black_box;
 use core::panic::PanicInfo;
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct SensorSample {
-    pub raw: i32,
-    pub gain: i32,
+mod ffi {
+    include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
 
-unsafe extern "C" {
-    fn c_sensor_scale(s: SensorSample, bias_out: *mut i32) -> i32;
-    fn cpp_pid_eval(e0: i32, e1: i32) -> i32;
-}
+use ffi::{SensorSample, c_sensor_scale, cpp_pid_eval};
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {

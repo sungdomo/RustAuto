@@ -14,6 +14,25 @@ add_executable(cmake_cpp_demo.elf src/main.cpp)
 target_link_libraries(cmake_cpp_demo.elf PRIVATE dsp_c m)
 target_compile_options(cmake_cpp_demo.elf PRIVATE -fno-exceptions -fno-rtti -Wall -Werror -g)
 
+option(RUSTAUTO_ENABLE_RUST_STATICLIB "Build and link the #![no_std] Rust staticlib into cmake_cpp_demo.elf" OFF)
+option(RUSTAUTO_ENABLE_THIN_LTO "Enable cross-language ThinLTO between C/C++ and Rust staticlib" OFF)
+if(RUSTAUTO_ENABLE_RUST_STATICLIB AND COMMAND rustauto_add_rust_staticlib)
+  set(_rust_dsp_extra_args "")
+  if(RUSTAUTO_ENABLE_THIN_LTO)
+    list(APPEND _rust_dsp_extra_args THIN_LTO)
+    target_compile_options(dsp_c PRIVATE -flto=thin)
+  endif()
+  rustauto_add_rust_staticlib(rust_dsp
+    CRATE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/rust_dsp"
+    HEADER "rust_dsp.h"
+    CBINDGEN_CONFIG "${CMAKE_CURRENT_SOURCE_DIR}/rust_dsp/cbindgen.toml"
+    OFFLINE
+    ${_rust_dsp_extra_args}
+  )
+  target_link_libraries(cmake_cpp_demo.elf PRIVATE rust_dsp)
+  target_compile_definitions(cmake_cpp_demo.elf PRIVATE RUSTAUTO_WITH_RUST_STATICLIB=1)
+endif()
+
 option(RUSTAUTO_ENABLE_STACK_CHECK "Run rustauto-stack-analyzer --strict after linking" OFF)
 if(RUSTAUTO_ENABLE_STACK_CHECK AND COMMAND rustauto_add_stack_check)
   rustauto_add_stack_check(cmake_cpp_demo.elf

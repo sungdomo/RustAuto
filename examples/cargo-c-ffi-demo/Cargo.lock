@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "cargo-c-ffi-demo"
 version = "0.1.0"
+dependencies = [
+ "rustauto-cc",
+]
+
+[[package]]
+name = "rustauto-cc"
+version = "0.1.0"

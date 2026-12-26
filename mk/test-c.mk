@@ -143,7 +143,65 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 	grep -q -- "--max-stack 2048" "$$root/target-check.log"; \
 	grep -q -- "--max-csa 16" "$$root/target-check.log"; \
 	grep -q -- "--indirect-calls bounds.txt" "$$root/target-check.log"; \
-	echo "[cmake-validation] All CMake toolchain and stack-check validation tests passed."
+	mkdir -p "$$root/probe-staticlib/crate/src" "$$root/staticlib-tc/bin"; \
+	for b in clang clang++ ld.lld rustc; do \
+		printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_STATICLIB_LOG:-}" ]; then printf "%%s\\n" "$$0 $$* [RUSTC=$${RUSTC:-} RUSTFLAGS=$${RUSTFLAGS:-}]" >> "$$RUSTAUTO_STATICLIB_LOG"; fi\nout=""\nwhile [ $$# -gt 0 ]; do\n  if [ "$$1" = "-o" ]; then out="$$2"; shift 2; continue; fi\n  shift\ndone\nif [ -n "$$out" ]; then mkdir -p "$$(dirname "$$out")"; : > "$$out"; fi\n' > "$$root/staticlib-tc/bin/$$b"; \
+		chmod +x "$$root/staticlib-tc/bin/$$b"; \
+	done; \
+	printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_STATICLIB_LOG:-}" ]; then printf "%%s\\n" "$$0 $$* [RUSTC=$${RUSTC:-} RUSTFLAGS=$${RUSTFLAGS:-}]" >> "$$RUSTAUTO_STATICLIB_LOG"; fi\ntgt=""; tdir=""\nwhile [ $$# -gt 0 ]; do\n  case "$$1" in\n    --target) tgt="$$2"; shift 2 ;; \n    --target-dir) tdir="$$2"; shift 2 ;; \n    *) shift ;; \n  esac\ndone\nmkdir -p "$$tdir/$$tgt/release"\n: > "$$tdir/$$tgt/release/librust_dsp.a"\n' > "$$root/staticlib-tc/bin/cargo"; \
+	chmod +x "$$root/staticlib-tc/bin/cargo"; \
+	printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_STATICLIB_LOG:-}" ]; then printf "%%s\\n" "$$0 $$*" >> "$$RUSTAUTO_STATICLIB_LOG"; fi\nout=""\nwhile [ $$# -gt 0 ]; do\n  if [ "$$1" = "--output" ]; then out="$$2"; shift 2; continue; fi\n  shift\ndone\nmkdir -p "$$(dirname "$$out")"\nprintf "/* mock header */\\n" > "$$out"\n' > "$$root/staticlib-tc/bin/cbindgen"; \
+	chmod +x "$$root/staticlib-tc/bin/cbindgen"; \
+	printf '[package]\nname = "rust_dsp"\nversion = "0.1.0"\nedition = "2024"\n[lib]\ncrate-type = ["staticlib"]\n' > "$$root/probe-staticlib/crate/Cargo.toml"; \
+	printf '#![no_std]\n' > "$$root/probe-staticlib/crate/src/lib.rs"; \
+	printf 'cmake_minimum_required(VERSION 3.20)\nproject(probe_staticlib LANGUAGES NONE)\nif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BAD_KW")\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate" BAD_FLAG 1)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MISSING_RUSTC")\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate")\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MISSING_CBINDGEN")\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate" HEADER "rust_dsp.h")\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "SOURCE_MODE")\n  rustauto_add_rust_staticlib(rust_src SOURCE "$${CMAKE_CURRENT_SOURCE_DIR}/crate/src/lib.rs" CRATE_NAME rust_src THIN_LTO)\nelse()\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate" HEADER "rust_dsp.h" THIN_LTO OFFLINE)\n  get_target_property(_inc rust_dsp INTERFACE_INCLUDE_DIRECTORIES)\n  get_target_property(_copts rust_dsp INTERFACE_COMPILE_OPTIONS)\n  get_target_property(_lopts rust_dsp INTERFACE_LINK_OPTIONS)\n  file(WRITE "$${CMAKE_CURRENT_BINARY_DIR}/props.txt" "INC=$${_inc}\\nCOPTS=$${_copts}\\nLOPTS=$${_lopts}\\n")\nendif()\n' > "$$root/probe-staticlib/CMakeLists.txt"; \
+	if cmake -S "$$root/probe-staticlib" -B "$$root/sl-bad-kw" \
+		-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/tricore-rustauto.cmake" \
+		-DRUSTAUTO_TOOLCHAIN_DIR="$$root/staticlib-tc" \
+		-DTEST_MODE=BAD_KW >"$$root/sl-bad-kw.log" 2>&1; then \
+		echo "ERROR: expected unknown keyword BAD_FLAG to fail" >&2; exit 1; \
+	fi; \
+	grep -q "BAD_FLAG" "$$root/sl-bad-kw.log"; \
+	if cmake -S "$$root/probe-staticlib" -B "$$root/sl-no-rustc" \
+		-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/tricore-rustauto.cmake" \
+		-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
+		-DTEST_MODE=MISSING_RUSTC >"$$root/sl-no-rustc.log" 2>&1; then \
+		echo "ERROR: expected missing rustc in toolchain to fail" >&2; exit 1; \
+	fi; \
+	grep -q "bin/rustc" "$$root/sl-no-rustc.log"; \
+	if PATH="/usr/bin:/bin" cmake -S "$$root/probe-staticlib" -B "$$root/sl-no-cbindgen" \
+		-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/tricore-rustauto.cmake" \
+		-DRUSTAUTO_TOOLCHAIN_DIR="$$root/staticlib-tc" \
+		-DRUSTAUTO_CBINDGEN="/nonexistent/cbindgen" \
+		-DTEST_MODE=MISSING_CBINDGEN >"$$root/sl-no-cbindgen.log" 2>&1; then \
+		echo "ERROR: expected invalid RUSTAUTO_CBINDGEN to fail" >&2; exit 1; \
+	fi; \
+	grep -q "cbindgen" "$$root/sl-no-cbindgen.log"; \
+	for spec in "tricore-rustauto.cmake:tc37x:tricore-tc162-unknown-none-eabi" "tricore-rustauto.cmake:tc49x:tricore-tc18-unknown-none-eabi" "rh850-rustauto.cmake:rh850g3m:rh850-g3m-unknown-none-eabi" "rh850-rustauto.cmake:rh850g4mh:rh850-g4mh-unknown-none-eabi"; do \
+		old_ifs="$$IFS"; IFS=:; set -- $$spec; IFS="$$old_ifs"; \
+		tc="$$1"; cpu="$$2"; exp_triple="$$3"; \
+		bdir="$$root/sl-ok-$$cpu"; log="$$root/sl-ok-$$cpu.log"; \
+		cmake -S "$$root/probe-staticlib" -B "$$bdir" \
+			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" \
+			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/staticlib-tc" \
+			-DRUSTAUTO_CPU="$$cpu" >/dev/null; \
+		grep -q "COPTS=-flto=thin" "$$bdir/props.txt"; \
+		grep -q "LOPTS=-flto=thin" "$$bdir/props.txt"; \
+		RUSTAUTO_STATICLIB_LOG="$$log" cmake --build "$$bdir" --target rust_dsp_rustauto_build >/dev/null; \
+		grep -q -- "--target $$exp_triple" "$$log"; \
+		grep -q -- "-C linker-plugin-lto -C lto=thin" "$$log"; \
+		grep -q -- "cbindgen --lang c --output" "$$log"; \
+		test -s "$$bdir/rustauto_staticlib/rust_dsp/include/rust_dsp.h"; \
+	done; \
+	cmake -S "$$root/probe-staticlib" -B "$$root/sl-src" \
+		-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/rh850-rustauto.cmake" \
+		-DRUSTAUTO_TOOLCHAIN_DIR="$$root/staticlib-tc" \
+		-DRUSTAUTO_CPU="rh850g4mh" \
+		-DTEST_MODE=SOURCE_MODE >/dev/null; \
+	RUSTAUTO_STATICLIB_LOG="$$root/sl-src.log" cmake --build "$$root/sl-src" --target rust_src_rustauto_build >/dev/null; \
+	grep -q -- "--crate-type staticlib" "$$root/sl-src.log"; \
+	grep -q -- "--target rh850-g4mh-unknown-none-eabi" "$$root/sl-src.log"; \
+	echo "[cmake-validation] All CMake toolchain, staticlib, and stack-check validation tests passed."
 
 test-cmake-example: install-toolchain test-cmake-validation ## Verify CMake cross-compilation example
 	@mkdir -p build/cmake-demo
