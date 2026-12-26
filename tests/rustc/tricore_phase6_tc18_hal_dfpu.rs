@@ -55,11 +55,38 @@ extern "C" fn hv_body() {
     tc::lsync();
 }
 
+#[allow(deprecated)]
 tc::tricore_isr!(pub timer_isr => isr_body);
+#[allow(deprecated)]
 tc::tricore_hv_isr!(pub hypervisor_isr => hv_body);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "tricore-interrupt" fn native_timer_isr() {
+    tc::dsync();
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "tricore-interrupt-trap" fn native_trap_isr() {
+    tc::dsync();
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "tricore-interrupt-hv" fn native_hv_isr() {
+    tc::lsync();
+}
 
 #[used]
 static ISR_TABLE: [unsafe extern "C" fn(); 2] = [timer_isr, hypervisor_isr];
+
+#[used]
+static NATIVE_ISR_TABLE: [unsafe extern "tricore-interrupt" fn(); 1] = [native_timer_isr];
+
+#[used]
+static NATIVE_VECTOR_PTRS: [usize; 3] = [
+    native_timer_isr as *const () as usize,
+    native_trap_isr as *const () as usize,
+    native_hv_isr as *const () as usize,
+];
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_main() -> u32 {
@@ -152,6 +179,8 @@ pub extern "C" fn rust_main() -> u32 {
     let pspr_fold = black_box(pspr_hot_mix as extern "C" fn(u32, u32) -> u32)(sda_fold, 7);
 
     let _tbl = black_box(&ISR_TABLE as *const _);
+    let _native_tbl = black_box(&NATIVE_ISR_TABLE as *const _);
+    let _native_ptrs = black_box(&NATIVE_VECTOR_PTRS as *const _);
     (di as u32)
         .wrapping_add(fs as u32)
         .wrapping_add(pair_out as u32)

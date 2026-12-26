@@ -74,6 +74,9 @@ Automated tests in `qualification/ABI_INTEROP.md` verify **4/4** native CC-RH pa
 - **Atomics (`max-atomic-width = 32`)**:
   - Lowered to Load-Linked / Store-Conditional (`ldl.w` / `stc.w`) retry loops.
   - Memory ordering barriers emit `syncm` (memory sync) and `syncp` (pipeline sync).
+- **Interrupt Attributes & Native Rust Interrupt ABIs**:
+  - Clang C/C++: `__attribute__((interrupt("ei"|"fe"|"ei-bank")))` attaches LLVM `"interrupt"` (`"ei"`, `"fe"`, or `"ei-bank"`), saving only clobbered registers via `CSR_RH850_ISR_SaveList` / `CSR_RH850_ISR_BANK_SaveList` and returning directly via `eiret`, `feret`, or `resbank` + `eiret`.
+  - Rust (`rustc`): `extern "rh850-interrupt-ei"`, `extern "rh850-interrupt-fe"`, and `extern "rh850-interrupt-ei-bank"` lower to the same LLVM `"interrupt"` attributes without a `jarl` trampoline or unconditional 18-GPR spill. Interrupt functions must accept zero arguments, return `()` or `!`, and cannot be called directly from normal Rust code.
 - **G3M / G3KH vs. G4MH**:
   - **G3M / G3KH**: Single-issue (or limited superscalar), optional single-precision FPU (`+fpu`).
   - **G4MH**: Dual-issue pipeline scheduling, single/double-precision FPU, SIMD extensions (`+simd`), and hardware hypervisor instructions (`hvcall` / `hvtrap` via `+hv`).

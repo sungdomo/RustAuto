@@ -655,6 +655,13 @@ pub unsafe fn cachea_wi_vm(addr: *const u8) {
 
 /// Generates a hardware interrupt/trap trampoline (`svlcx` + `call` + `rslcx` + `rfe`).
 ///
+/// # Deprecation
+/// Prefer native `pub unsafe extern "tricore-interrupt" fn ...()` or
+/// `pub unsafe extern "tricore-interrupt-trap" fn ...()` functions instead of
+/// this naked trampoline macro. Native interrupt ABIs emit `svlcx`, `rslcx`,
+/// and `rfe` directly inside the handler without allocating an extra 64-byte
+/// CSA frame for a nested `call`.
+///
 /// # Safety
 /// - **Handler ABI**: `$handler` must have the exact `extern "C" fn()` signature
 ///   (enforced at compile time).
@@ -667,6 +674,9 @@ pub unsafe fn cachea_wi_vm(addr: *const u8) {
 ///   properly configured before interrupts/traps are enabled.
 /// - **Entry contract**: The generated symbol must only be entered via hardware
 ///   interrupt or trap vectoring, never called as an ordinary function.
+#[deprecated(
+    note = "use `pub unsafe extern \"tricore-interrupt\" fn` or `extern \"tricore-interrupt-trap\" fn` directly to avoid the extra 64-byte CSA frame"
+)]
 #[macro_export]
 macro_rules! tricore_isr {
     ($vis:vis $isr:ident => $handler:path) => {
@@ -687,6 +697,12 @@ macro_rules! tricore_isr {
 
 /// Generates a TC1.8 hypervisor trap/interrupt trampoline (`svlcx` + `call` + `rslcx` + `rfh`).
 ///
+/// # Deprecation
+/// Prefer a native `pub unsafe extern "tricore-interrupt-hv" fn ...()`
+/// function instead of this naked trampoline macro. Native hypervisor
+/// interrupt ABIs emit `svlcx`, `rslcx`, and `rfh` (when `+hv` is enabled)
+/// directly without allocating an extra 64-byte CSA frame for a nested `call`.
+///
 /// # Safety
 /// - **Handler ABI**: `$handler` must have the exact `extern "C" fn()` signature
 ///   (enforced at compile time).
@@ -700,6 +716,9 @@ macro_rules! tricore_isr {
 ///   configured before hypervisor traps/interrupts are enabled.
 /// - **Entry contract**: The generated symbol must only be entered via TC1.8
 ///   hypervisor vectoring, never called as an ordinary function.
+#[deprecated(
+    note = "use `pub unsafe extern \"tricore-interrupt-hv\" fn` directly to avoid the extra 64-byte CSA frame"
+)]
 #[macro_export]
 macro_rules! tricore_hv_isr {
     ($vis:vis $isr:ident => $handler:path) => {

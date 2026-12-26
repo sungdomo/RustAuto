@@ -1,3 +1,91 @@
+diff --git a/compiler/rustc_abi/src/canon_abi.rs b/compiler/rustc_abi/src/canon_abi.rs
+index 6b4963ae9..f2b53900c 100644
+--- a/compiler/rustc_abi/src/canon_abi.rs
++++ b/compiler/rustc_abi/src/canon_abi.rs
+@@ -98,8 +98,14 @@ fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                 InterruptKind::Avr => ExternAbi::AvrInterrupt,
+                 InterruptKind::AvrNonBlocking => ExternAbi::AvrNonBlockingInterrupt,
+                 InterruptKind::Msp430 => ExternAbi::Msp430Interrupt,
++                InterruptKind::Rh850Ei => ExternAbi::Rh850InterruptEi,
++                InterruptKind::Rh850EiBank => ExternAbi::Rh850InterruptEiBank,
++                InterruptKind::Rh850Fe => ExternAbi::Rh850InterruptFe,
+                 InterruptKind::RiscvMachine => ExternAbi::RiscvInterruptM,
+                 InterruptKind::RiscvSupervisor => ExternAbi::RiscvInterruptS,
++                InterruptKind::TriCore => ExternAbi::TriCoreInterrupt,
++                InterruptKind::TriCoreHv => ExternAbi::TriCoreInterruptHv,
++                InterruptKind::TriCoreTrap => ExternAbi::TriCoreInterruptTrap,
+                 InterruptKind::X86 => ExternAbi::X86Interrupt,
+             },
+             CanonAbi::X86(x86_call) => match x86_call {
+@@ -127,8 +133,14 @@ pub enum InterruptKind {
+     Avr,
+     AvrNonBlocking,
+     Msp430,
++    Rh850Ei,
++    Rh850EiBank,
++    Rh850Fe,
+     RiscvMachine,
+     RiscvSupervisor,
++    TriCore,
++    TriCoreHv,
++    TriCoreTrap,
+     X86,
+ }
+ 
+diff --git a/compiler/rustc_abi/src/extern_abi.rs b/compiler/rustc_abi/src/extern_abi.rs
+index 79cee81d0..6fb1d3da3 100644
+--- a/compiler/rustc_abi/src/extern_abi.rs
++++ b/compiler/rustc_abi/src/extern_abi.rs
+@@ -91,8 +91,14 @@ pub enum ExternAbi {
+     AvrInterrupt,
+     AvrNonBlockingInterrupt,
+     Msp430Interrupt,
++    Rh850InterruptEi,
++    Rh850InterruptEiBank,
++    Rh850InterruptFe,
+     RiscvInterruptM,
+     RiscvInterruptS,
++    TriCoreInterrupt,
++    TriCoreInterruptHv,
++    TriCoreInterruptTrap,
+     X86Interrupt,
+ 
+     /* x86 */
+@@ -198,6 +204,9 @@ fn from_str(s: &str) -> Result<$e_name, Self::Err> {
+             LlvmIntrinsic =><= "llvm-intrinsic",
+             Msp430Interrupt =><= "msp430-interrupt",
+             PtxKernel =><= "ptx-kernel",
++            Rh850InterruptEi =><= "rh850-interrupt-ei",
++            Rh850InterruptEiBank =><= "rh850-interrupt-ei-bank",
++            Rh850InterruptFe =><= "rh850-interrupt-fe",
+             RiscvInterruptM =><= "riscv-interrupt-m",
+             RiscvInterruptS =><= "riscv-interrupt-s",
+             RustCall =><= "rust-call",
+@@ -213,6 +222,9 @@ fn from_str(s: &str) -> Result<$e_name, Self::Err> {
+             RustTail =><= "tail",
+             Thiscall { unwind: false } =><= "thiscall",
+             Thiscall { unwind: true } =><= "thiscall-unwind",
++            TriCoreInterrupt =><= "tricore-interrupt",
++            TriCoreInterruptHv =><= "tricore-interrupt-hv",
++            TriCoreInterruptTrap =><= "tricore-interrupt-trap",
+             Vectorcall { unwind: false } =><= "vectorcall",
+             Vectorcall { unwind: true } =><= "vectorcall-unwind",
+             Win64 { unwind: false } =><= "win64",
+@@ -328,8 +340,14 @@ pub fn supports_guaranteed_tail_call(self) -> bool {
+             Self::AvrInterrupt
+             | Self::AvrNonBlockingInterrupt
+             | Self::Msp430Interrupt
++            | Self::Rh850InterruptEi
++            | Self::Rh850InterruptEiBank
++            | Self::Rh850InterruptFe
+             | Self::RiscvInterruptM
+             | Self::RiscvInterruptS
++            | Self::TriCoreInterrupt
++            | Self::TriCoreInterruptHv
++            | Self::TriCoreInterruptTrap
+             | Self::X86Interrupt => {
+                 // See https://godbolt.org/z/Edfjnxxcq. Interrupts cannot be called directly.
+                 false
 diff --git a/compiler/rustc_ast_lowering/src/asm.rs b/compiler/rustc_ast_lowering/src/asm.rs
 index 92b3f77ce..33bd56478 100644
 --- a/compiler/rustc_ast_lowering/src/asm.rs
@@ -11,6 +99,87 @@ index 92b3f77ce..33bd56478 100644
              );
              if !is_stable
                  && !self.tcx.features().asm_experimental_arch()
+diff --git a/compiler/rustc_ast_lowering/src/stability.rs b/compiler/rustc_ast_lowering/src/stability.rs
+index be28edcbf..dd69b124e 100644
+--- a/compiler/rustc_ast_lowering/src/stability.rs
++++ b/compiler/rustc_ast_lowering/src/stability.rs
+@@ -78,7 +78,13 @@ pub fn extern_abi_stability(abi: ExternAbi) -> Result<(), UnstableAbi> {
+         | ExternAbi::Win64 { .. }
+         | ExternAbi::SysV64 { .. }
+         | ExternAbi::System { .. }
+-        | ExternAbi::EfiApi => Ok(()),
++        | ExternAbi::EfiApi
++        | ExternAbi::TriCoreInterrupt
++        | ExternAbi::TriCoreInterruptTrap
++        | ExternAbi::TriCoreInterruptHv
++        | ExternAbi::Rh850InterruptEi
++        | ExternAbi::Rh850InterruptFe
++        | ExternAbi::Rh850InterruptEiBank => Ok(()),
+         ExternAbi::LlvmIntrinsic => Err(UnstableAbi {
+             abi,
+             feature: sym::link_llvm_intrinsics,
+diff --git a/compiler/rustc_codegen_gcc/src/abi.rs b/compiler/rustc_codegen_gcc/src/abi.rs
+index 5b88cebb4..a79904a80 100644
+--- a/compiler/rustc_codegen_gcc/src/abi.rs
++++ b/compiler/rustc_codegen_gcc/src/abi.rs
+@@ -333,6 +333,12 @@ pub fn conv_to_fn_attribute<'gcc>(sess: &Session, conv: CanonAbi) -> Option<FnAt
+             InterruptKind::Msp430 => FnAttribute::Msp430Interrupt,
+             InterruptKind::RiscvMachine => FnAttribute::RiscvInterrupt("machine"),
+             InterruptKind::RiscvSupervisor => FnAttribute::RiscvInterrupt("supervisor"),
++            InterruptKind::TriCore
++            | InterruptKind::TriCoreTrap
++            | InterruptKind::TriCoreHv
++            | InterruptKind::Rh850Ei
++            | InterruptKind::Rh850Fe
++            | InterruptKind::Rh850EiBank => return None,
+             InterruptKind::X86 => FnAttribute::X86Interrupt,
+         },
+         CanonAbi::X86(x86_call) => match x86_call {
+diff --git a/compiler/rustc_codegen_llvm/src/abi.rs b/compiler/rustc_codegen_llvm/src/abi.rs
+index e16f34483..2874040f9 100644
+--- a/compiler/rustc_codegen_llvm/src/abi.rs
++++ b/compiler/rustc_codegen_llvm/src/abi.rs
+@@ -468,6 +468,24 @@ fn apply_attrs_llfn(
+             CanonAbi::Interrupt(InterruptKind::RiscvSupervisor) => {
+                 func_attrs.push(llvm::CreateAttrStringValue(cx.llcx, "interrupt", "supervisor"))
+             }
++            CanonAbi::Interrupt(InterruptKind::TriCore) => {
++                func_attrs.push(llvm::CreateAttrStringValue(cx.llcx, "interrupt", "isr"))
++            }
++            CanonAbi::Interrupt(InterruptKind::TriCoreTrap) => {
++                func_attrs.push(llvm::CreateAttrStringValue(cx.llcx, "interrupt", "trap"))
++            }
++            CanonAbi::Interrupt(InterruptKind::TriCoreHv) => {
++                func_attrs.push(llvm::CreateAttrStringValue(cx.llcx, "interrupt", "hv"))
++            }
++            CanonAbi::Interrupt(InterruptKind::Rh850Ei) => {
++                func_attrs.push(llvm::CreateAttrStringValue(cx.llcx, "interrupt", "ei"))
++            }
++            CanonAbi::Interrupt(InterruptKind::Rh850Fe) => {
++                func_attrs.push(llvm::CreateAttrStringValue(cx.llcx, "interrupt", "fe"))
++            }
++            CanonAbi::Interrupt(InterruptKind::Rh850EiBank) => {
++                func_attrs.push(llvm::CreateAttrStringValue(cx.llcx, "interrupt", "ei-bank"))
++            }
+             CanonAbi::Arm(ArmCall::CCmseNonSecureEntry) => {
+                 func_attrs.push(llvm::CreateAttrString(cx.llcx, "cmse_nonsecure_entry"))
+             }
+@@ -819,7 +837,14 @@ pub(crate) fn to_llvm_calling_convention(sess: &Session, abi: CanonAbi) -> llvm:
+             InterruptKind::Avr => llvm::AvrInterrupt,
+             InterruptKind::AvrNonBlocking => llvm::AvrNonBlockingInterrupt,
+             InterruptKind::Msp430 => llvm::Msp430Intr,
+-            InterruptKind::RiscvMachine | InterruptKind::RiscvSupervisor => llvm::CCallConv,
++            InterruptKind::RiscvMachine
++            | InterruptKind::RiscvSupervisor
++            | InterruptKind::TriCore
++            | InterruptKind::TriCoreTrap
++            | InterruptKind::TriCoreHv
++            | InterruptKind::Rh850Ei
++            | InterruptKind::Rh850Fe
++            | InterruptKind::Rh850EiBank => llvm::CCallConv,
+             InterruptKind::X86 => llvm::X86_Intr,
+         },
+         CanonAbi::Arm(arm_call) => match arm_call {
 diff --git a/compiler/rustc_codegen_llvm/src/asm.rs b/compiler/rustc_codegen_llvm/src/asm.rs
 index 218887205..5a33bb287 100644
 --- a/compiler/rustc_codegen_llvm/src/asm.rs
@@ -111,6 +280,104 @@ index a565e1fee..1abb9dee9 100644
 +        LLVMInitializeRH850AsmParser
 +    );
  }
+diff --git a/compiler/rustc_middle/src/ty/layout.rs b/compiler/rustc_middle/src/ty/layout.rs
+index 7952b97e9..c27dd742f 100644
+--- a/compiler/rustc_middle/src/ty/layout.rs
++++ b/compiler/rustc_middle/src/ty/layout.rs
+@@ -1336,6 +1336,12 @@ pub fn fn_can_unwind(tcx: TyCtxt<'_>, fn_def_id: Option<DefId>, abi: ExternAbi)
+         | Custom
+         | RiscvInterruptM
+         | RiscvInterruptS
++        | Rh850InterruptEi
++        | Rh850InterruptFe
++        | Rh850InterruptEiBank
++        | TriCoreInterrupt
++        | TriCoreInterruptTrap
++        | TriCoreInterruptHv
+         | RustInvalid
+         | Swift
+         | LlvmIntrinsic => false,
+diff --git a/compiler/rustc_public/src/abi.rs b/compiler/rustc_public/src/abi.rs
+index 72387fce1..d73b20165 100644
+--- a/compiler/rustc_public/src/abi.rs
++++ b/compiler/rustc_public/src/abi.rs
+@@ -645,6 +645,8 @@ pub enum CallConvention {
+     AvrNonBlockingInterrupt,
+ 
+     RiscvInterrupt,
++    TriCoreInterrupt,
++    Rh850Interrupt,
+ }
+ 
+ #[non_exhaustive]
+diff --git a/compiler/rustc_public/src/ty/tys.rs b/compiler/rustc_public/src/ty/tys.rs
+index 179d969a5..32a48d8a8 100644
+--- a/compiler/rustc_public/src/ty/tys.rs
++++ b/compiler/rustc_public/src/ty/tys.rs
+@@ -871,6 +871,12 @@ pub enum Abi {
+     RustCold,
+     RiscvInterruptM,
+     RiscvInterruptS,
++    Rh850InterruptEi,
++    Rh850InterruptFe,
++    Rh850InterruptEiBank,
++    TriCoreInterrupt,
++    TriCoreInterruptTrap,
++    TriCoreInterruptHv,
+     RustPreserveNone,
+     RustTail,
+     RustInvalid,
+diff --git a/compiler/rustc_public/src/unstable/convert/internal.rs b/compiler/rustc_public/src/unstable/convert/internal.rs
+index e8a089fd8..4b4f9d282 100644
+--- a/compiler/rustc_public/src/unstable/convert/internal.rs
++++ b/compiler/rustc_public/src/unstable/convert/internal.rs
+@@ -619,6 +619,12 @@ fn internal<'tcx>(
+             Abi::RustInvalid => rustc_abi::ExternAbi::RustInvalid,
+             Abi::RiscvInterruptM => rustc_abi::ExternAbi::RiscvInterruptM,
+             Abi::RiscvInterruptS => rustc_abi::ExternAbi::RiscvInterruptS,
++            Abi::Rh850InterruptEi => rustc_abi::ExternAbi::Rh850InterruptEi,
++            Abi::Rh850InterruptFe => rustc_abi::ExternAbi::Rh850InterruptFe,
++            Abi::Rh850InterruptEiBank => rustc_abi::ExternAbi::Rh850InterruptEiBank,
++            Abi::TriCoreInterrupt => rustc_abi::ExternAbi::TriCoreInterrupt,
++            Abi::TriCoreInterruptTrap => rustc_abi::ExternAbi::TriCoreInterruptTrap,
++            Abi::TriCoreInterruptHv => rustc_abi::ExternAbi::TriCoreInterruptHv,
+             Abi::RustPreserveNone => rustc_abi::ExternAbi::RustPreserveNone,
+             Abi::RustTail => rustc_abi::ExternAbi::RustTail,
+             Abi::Custom => rustc_abi::ExternAbi::Custom,
+diff --git a/compiler/rustc_public/src/unstable/convert/stable/abi.rs b/compiler/rustc_public/src/unstable/convert/stable/abi.rs
+index 1ac0b706e..a23658c88 100644
+--- a/compiler/rustc_public/src/unstable/convert/stable/abi.rs
++++ b/compiler/rustc_public/src/unstable/convert/stable/abi.rs
+@@ -141,6 +141,12 @@ fn stable(&self, _: &mut Tables<'_, BridgeTys>, _: &CompilerCtxt<'_, BridgeTys>)
+                 InterruptKind::RiscvMachine | InterruptKind::RiscvSupervisor => {
+                     CallConvention::RiscvInterrupt
+                 }
++                InterruptKind::TriCore
++                | InterruptKind::TriCoreTrap
++                | InterruptKind::TriCoreHv => CallConvention::TriCoreInterrupt,
++                InterruptKind::Rh850Ei
++                | InterruptKind::Rh850Fe
++                | InterruptKind::Rh850EiBank => CallConvention::Rh850Interrupt,
+                 InterruptKind::X86 => CallConvention::X86Intr,
+             },
+             CanonAbi::X86(x86_call) => match x86_call {
+diff --git a/compiler/rustc_public/src/unstable/convert/stable/ty.rs b/compiler/rustc_public/src/unstable/convert/stable/ty.rs
+index c3eebccb6..104dc05e4 100644
+--- a/compiler/rustc_public/src/unstable/convert/stable/ty.rs
++++ b/compiler/rustc_public/src/unstable/convert/stable/ty.rs
+@@ -1046,6 +1046,12 @@ fn stable(&self, _: &mut Tables<'_, BridgeTys>, _: &CompilerCtxt<'_, BridgeTys>)
+             ExternAbi::RustInvalid => Abi::RustInvalid,
+             ExternAbi::RiscvInterruptM => Abi::RiscvInterruptM,
+             ExternAbi::RiscvInterruptS => Abi::RiscvInterruptS,
++            ExternAbi::Rh850InterruptEi => Abi::Rh850InterruptEi,
++            ExternAbi::Rh850InterruptFe => Abi::Rh850InterruptFe,
++            ExternAbi::Rh850InterruptEiBank => Abi::Rh850InterruptEiBank,
++            ExternAbi::TriCoreInterrupt => Abi::TriCoreInterrupt,
++            ExternAbi::TriCoreInterruptTrap => Abi::TriCoreInterruptTrap,
++            ExternAbi::TriCoreInterruptHv => Abi::TriCoreInterruptHv,
+             ExternAbi::Custom => Abi::Custom,
+             ExternAbi::Swift => Abi::Swift,
+         }
 diff --git a/compiler/rustc_session/src/config.rs b/compiler/rustc_session/src/config.rs
 index 753a4ed0d..84625c24f 100644
 --- a/compiler/rustc_session/src/config.rs
@@ -789,6 +1056,77 @@ index 000000000..3e9f65b1a
 +        classify_arg(cx, arg);
 +    }
 +}
+diff --git a/compiler/rustc_target/src/spec/abi_map.rs b/compiler/rustc_target/src/spec/abi_map.rs
+index 41c867bdd..2a703a254 100644
+--- a/compiler/rustc_target/src/spec/abi_map.rs
++++ b/compiler/rustc_target/src/spec/abi_map.rs
+@@ -59,8 +59,10 @@ pub fn from_target(target: &Target) -> Self {
+             Arch::LoongArch32 | Arch::LoongArch64 => ArchKind::LoongArch,
+             Arch::Msp430 => ArchKind::Msp430,
+             Arch::Nvptx64 => ArchKind::Nvptx,
++            Arch::Rh850 => ArchKind::Rh850,
+             Arch::RiscV32 | Arch::RiscV64 => ArchKind::Riscv,
+             Arch::SpirV => ArchKind::Spirv,
++            Arch::TriCore => ArchKind::TriCore,
+             Arch::Wasm32 | Arch::Wasm64 => ArchKind::Wasm,
+             Arch::X86 => ArchKind::X86,
+             Arch::X86_64 => ArchKind::X86_64,
+@@ -190,12 +192,30 @@ pub fn canonize_abi(&self, extern_abi: ExternAbi, has_c_varargs: bool) -> AbiMap
+             (ExternAbi::Msp430Interrupt, ArchKind::Msp430) => {
+                 CanonAbi::Interrupt(InterruptKind::Msp430)
+             }
++            (ExternAbi::Rh850InterruptEi, ArchKind::Rh850) => {
++                CanonAbi::Interrupt(InterruptKind::Rh850Ei)
++            }
++            (ExternAbi::Rh850InterruptFe, ArchKind::Rh850) => {
++                CanonAbi::Interrupt(InterruptKind::Rh850Fe)
++            }
++            (ExternAbi::Rh850InterruptEiBank, ArchKind::Rh850) => {
++                CanonAbi::Interrupt(InterruptKind::Rh850EiBank)
++            }
+             (ExternAbi::RiscvInterruptM, ArchKind::Riscv) => {
+                 CanonAbi::Interrupt(InterruptKind::RiscvMachine)
+             }
+             (ExternAbi::RiscvInterruptS, ArchKind::Riscv) => {
+                 CanonAbi::Interrupt(InterruptKind::RiscvSupervisor)
+             }
++            (ExternAbi::TriCoreInterrupt, ArchKind::TriCore) => {
++                CanonAbi::Interrupt(InterruptKind::TriCore)
++            }
++            (ExternAbi::TriCoreInterruptTrap, ArchKind::TriCore) => {
++                CanonAbi::Interrupt(InterruptKind::TriCoreTrap)
++            }
++            (ExternAbi::TriCoreInterruptHv, ArchKind::TriCore) => {
++                CanonAbi::Interrupt(InterruptKind::TriCoreHv)
++            }
+             (ExternAbi::X86Interrupt, ArchKind::X86 | ArchKind::X86_64) => {
+                 CanonAbi::Interrupt(InterruptKind::X86)
+             }
+@@ -203,8 +223,14 @@ pub fn canonize_abi(&self, extern_abi: ExternAbi, has_c_varargs: bool) -> AbiMap
+                 ExternAbi::AvrInterrupt
+                 | ExternAbi::AvrNonBlockingInterrupt
+                 | ExternAbi::Msp430Interrupt
++                | ExternAbi::Rh850InterruptEi
++                | ExternAbi::Rh850InterruptFe
++                | ExternAbi::Rh850InterruptEiBank
+                 | ExternAbi::RiscvInterruptM
+                 | ExternAbi::RiscvInterruptS
++                | ExternAbi::TriCoreInterrupt
++                | ExternAbi::TriCoreInterruptTrap
++                | ExternAbi::TriCoreInterruptHv
+                 | ExternAbi::X86Interrupt,
+                 _,
+             ) => return AbiMapping::Invalid,
+@@ -223,7 +249,9 @@ enum ArchKind {
+     LoongArch,
+     Msp430,
+     Nvptx,
++    Rh850,
+     Riscv,
++    TriCore,
+     X86,
+     X86_64,
+     Wasm,
 diff --git a/compiler/rustc_target/src/spec/mod.rs b/compiler/rustc_target/src/spec/mod.rs
 index 2d7cd049e..7a6fa48e0 100644
 --- a/compiler/rustc_target/src/spec/mod.rs
