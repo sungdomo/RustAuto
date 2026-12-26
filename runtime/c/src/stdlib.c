@@ -372,9 +372,9 @@ void *realloc(void *ptr, size_t size) {
     errno = ENOMEM;
     return NULL;
   }
-  memcpy(np, ptr, sz);
-  free_unlocked(ptr);
   rustauto_spin_unlock(&g_heap_lock);
+  memcpy(np, ptr, sz);
+  free(ptr);
   return np;
 }
 
