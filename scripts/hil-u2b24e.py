@@ -3,8 +3,11 @@
 
 import argparse
 import os
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 
 _SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPTS_DIR not in sys.path:
@@ -13,6 +16,8 @@ if _SCRIPTS_DIR not in sys.path:
 import elf32_util  # noqa: E402
 
 MAILBOX_ADDR = 0xFDE00000
+MAILBOX_SIZE = 64
+DEFAULT_GDB_TIMEOUT_S = 30
 LOCAL_RAM_RANGE = elf32_util.U2B24E_LOCAL_RAM_RANGE
 CLUSTER_RAM_RANGE = elf32_util.U2B24E_CLUSTER_RAM_RANGE
 
@@ -96,13 +101,141 @@ def run_winidea(workspace: str, mode: str, e_entry: int, segs, syms):
     return decode_mailbox(mode, raw)
 
 
-def run_gdb(elf_path: str, target: str, mode: str, segs, syms):
+def resolve_gdb_bin(cli_gdb_bin: str = "") -> str:
+    explicit = cli_gdb_bin.strip() or os.environ.get("RH850_GDB", "").strip()
+    if explicit:
+        if os.path.isfile(explicit) and os.access(explicit, os.X_OK):
+            return explicit
+        found = shutil.which(explicit)
+        if found:
+            return found
+        raise SystemExit(
+            f"Configured GDB binary '{explicit}' not found or not executable "
+            "(check --gdb-bin or RH850_GDB)."
+        )
+
+    for candidate in ("gdb-multiarch", "rh850-elf-gdb", "v850-elf-gdb", "gdb"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+
     raise SystemExit(
-        f"GDB backend ({target}) ready for live E2/J-Link probe: "
-        f"load RAM-only {len(segs)} segment(s) from {elf_path}, "
-        f"break _halt (0x{syms.get('_halt', 0):08x}), dump 64B @ "
-        f"0x{syms.get('HIL_MAILBOX', MAILBOX_ADDR):08x} for mode={mode}."
+        "No compatible GDB binary found on PATH (tried gdb-multiarch, rh850-elf-gdb, "
+        "v850-elf-gdb, gdb). Install gdb-multiarch or pass --gdb-bin / RH850_GDB."
     )
+
+
+def build_gdb_batch_script(
+    target: str,
+    e_entry: int,
+    mb_addr: int,
+    halt_addr: int,
+    zero_bin_path: str,
+    seg_files: list[tuple[int, str]],
+    out_bin_path: str,
+) -> str:
+    lines = [
+        "set pagination off",
+        "set confirm off",
+        f"target remote {target}",
+        f"restore {zero_bin_path} binary 0x{mb_addr:08x}",
+    ]
+    for paddr, seg_path in seg_files:
+        lines.append(f"restore {seg_path} binary 0x{paddr:08x}")
+    lines.extend(
+        [
+            f"set $pc = 0x{e_entry:08x}",
+            f"break *0x{halt_addr:08x}",
+            "continue",
+            f"dump binary memory {out_bin_path} 0x{mb_addr:08x} 0x{mb_addr + MAILBOX_SIZE:08x}",
+            "detach",
+            "quit",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def run_gdb(
+    elf_path: str,
+    target: str,
+    mode: str,
+    e_entry: int,
+    segs,
+    syms,
+    *,
+    gdb_bin: str = "",
+    timeout_s: int = DEFAULT_GDB_TIMEOUT_S,
+) -> bool:
+    gdb = resolve_gdb_bin(gdb_bin)
+    mb_addr = syms.get("HIL_MAILBOX", MAILBOX_ADDR)
+    halt_addr = syms["_halt"]
+
+    with tempfile.TemporaryDirectory(prefix="rustauto-hil-gdb-") as tmpdir:
+        zero_bin = os.path.join(tmpdir, "mailbox_zero.bin")
+        out_bin = os.path.join(tmpdir, "mailbox_out.bin")
+        script_path = os.path.join(tmpdir, "hil.gdb")
+
+        with open(zero_bin, "wb") as f:
+            f.write(b"\x00" * MAILBOX_SIZE)
+
+        seg_files: list[tuple[int, str]] = []
+        for idx, (paddr, payload, memsz) in enumerate(segs):
+            seg_path = os.path.join(tmpdir, f"seg_{idx}.bin")
+            data = payload
+            if memsz > len(payload):
+                data = payload + (b"\x00" * (memsz - len(payload)))
+            with open(seg_path, "wb") as f:
+                f.write(data)
+            seg_files.append((paddr, seg_path))
+
+        script = build_gdb_batch_script(
+            target=target,
+            e_entry=e_entry,
+            mb_addr=mb_addr,
+            halt_addr=halt_addr,
+            zero_bin_path=zero_bin,
+            seg_files=seg_files,
+            out_bin_path=out_bin,
+        )
+        with open(script_path, "w", encoding="utf-8") as f:
+            f.write(script)
+
+        cmd = [gdb, "-nx", "-batch", "-x", script_path]
+        try:
+            proc = subprocess.run(
+                cmd,
+                text=True,
+                capture_output=True,
+                timeout=timeout_s,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise SystemExit(
+                f"[hil-u2b24e] GDB timed out after {timeout_s}s connecting to {target} "
+                f"for {elf_path}"
+            ) from exc
+
+        if proc.returncode != 0:
+            raise SystemExit(
+                f"[hil-u2b24e] GDB ({gdb}) failed with exit code {proc.returncode} "
+                f"for {elf_path} on {target}:\n"
+                f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+
+        if not os.path.isfile(out_bin):
+            raise SystemExit(
+                f"[hil-u2b24e] GDB did not produce mailbox dump {out_bin} "
+                f"(STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr})"
+            )
+
+        with open(out_bin, "rb") as f:
+            raw = f.read()
+        if len(raw) < MAILBOX_SIZE:
+            raise SystemExit(
+                f"[hil-u2b24e] Expected {MAILBOX_SIZE}B mailbox dump, got {len(raw)}B"
+            )
+
+    return decode_mailbox(mode, raw[:MAILBOX_SIZE])
 
 
 def main():
@@ -112,6 +245,17 @@ def main():
     ap.add_argument("--backend", choices=["dry-run", "winidea", "gdb"], default="dry-run")
     ap.add_argument("--workspace", default="", help="winIDEA workspace (.xjrf)")
     ap.add_argument("--gdb-target", default="localhost:2331", help="GDB server host:port")
+    ap.add_argument(
+        "--gdb-bin",
+        default="",
+        help="GDB executable path or name (overrides RH850_GDB env var)",
+    )
+    ap.add_argument(
+        "--gdb-timeout",
+        type=int,
+        default=DEFAULT_GDB_TIMEOUT_S,
+        help=f"GDB batch timeout in seconds (default: {DEFAULT_GDB_TIMEOUT_S})",
+    )
     args = ap.parse_args()
 
     if not os.path.isfile(args.elf):
@@ -143,7 +287,20 @@ def main():
         print("[hil-u2b24e] PASS")
         return
     if args.backend == "gdb":
-        run_gdb(args.elf, args.gdb_target, args.mode, segs, syms)
+        ok = run_gdb(
+            args.elf,
+            args.gdb_target,
+            args.mode,
+            e_entry,
+            segs,
+            syms,
+            gdb_bin=args.gdb_bin,
+            timeout_s=args.gdb_timeout,
+        )
+        if not ok:
+            raise SystemExit("[hil-u2b24e] FAIL: mailbox verification failed")
+        print("[hil-u2b24e] PASS")
+        return
 
 
 if __name__ == "__main__":

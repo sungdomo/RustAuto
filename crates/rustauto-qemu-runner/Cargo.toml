@@ -7,3 +7,7 @@ license.workspace = true
 [dependencies]
 rustauto-elf = { path = "../rustauto-elf" }
 rustauto-targets = { path = "../rustauto-targets" }
+
+[[bin]]
+name = "rustauto-runner"
+path = "src/main.rs"

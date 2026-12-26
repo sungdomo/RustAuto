@@ -379,6 +379,180 @@ class TestCliContracts(unittest.TestCase):
         self.assertNotEqual(bad_pos.returncode, 0)
         self.assertIn("ERROR:", bad_pos.stderr)
 
+    def test_hil_u2b24e_gdb_backend_pass_fail_and_ram_only_guard(self) -> None:
+        import struct
+
+        def build_rh850_elf(load_paddr: int) -> bytes:
+            code = b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+            shstr = b"\x00.text\x00.symtab\x00.strtab\x00.shstrtab\x00"
+            strtab = bytearray(b"\x00")
+            symtab = bytearray(16)  # STN_UNDEF
+            for name, val in (
+                ("_start", load_paddr),
+                ("rust_main", load_paddr + 4),
+                ("_halt", load_paddr + 8),
+                ("HIL_MAILBOX", 0xFDE00000),
+            ):
+                off = len(strtab)
+                strtab.extend(name.encode("ascii") + b"\x00")
+                symtab.extend(struct.pack("<IIIBBH", off, val, 4, (1 << 4) | 2, 0, 1))
+
+            buf = bytearray(0x100)
+            text_off = len(buf)
+            buf.extend(code)
+            sym_off = len(buf)
+            buf.extend(symtab)
+            str_off = len(buf)
+            buf.extend(strtab)
+            shstr_off = len(buf)
+            buf.extend(shstr)
+            shoff = len(buf)
+
+            def add_sh(
+                name: int,
+                ty: int,
+                flags: int,
+                addr: int,
+                off: int,
+                sz: int,
+                link: int,
+                info: int,
+                entsz: int,
+            ) -> None:
+                buf.extend(
+                    struct.pack("<IIIIIIIIII", name, ty, flags, addr, off, sz, link, info, 4, entsz)
+                )
+
+            add_sh(0, 0, 0, 0, 0, 0, 0, 0, 0)
+            add_sh(1, 1, 6, load_paddr, text_off, len(code), 0, 0, 0)
+            add_sh(7, 2, 0, 0, sym_off, len(symtab), 3, 1, 16)
+            add_sh(15, 3, 0, 0, str_off, len(strtab), 0, 0, 0)
+            add_sh(23, 3, 0, 0, shstr_off, len(shstr), 0, 0, 0)
+
+            buf[0:16] = b"\x7fELF\x01\x01\x01" + b"\x00" * 9
+            struct.pack_into(
+                "<HHIIIIIHHHHHH",
+                buf,
+                16,
+                2,  # ET_EXEC
+                36,  # EM_V800
+                1,
+                load_paddr,
+                52,  # e_phoff
+                shoff,
+                0x301501,
+                52,
+                32,
+                1,
+                40,
+                5,
+                4,
+            )
+            struct.pack_into(
+                "<IIIIIIII",
+                buf,
+                52,
+                1,  # PT_LOAD
+                text_off,
+                load_paddr,
+                load_paddr,
+                len(code),
+                len(code) + 16,  # verify zero-padding memsz > filesz
+                5,
+                0x100,
+            )
+            return bytes(buf)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ram_elf = root / "ram_hil.elf"
+            ram_elf.write_bytes(build_rh850_elf(0xFE000000))
+            flash_elf = root / "flash_bad.elf"
+            flash_elf.write_bytes(build_rh850_elf(0x00000000))
+
+            mock_gdb = root / "mock-gdb.py"
+            mock_gdb.write_text(
+                f"#!{sys.executable}\n"
+                "import os, re, struct, sys\n"
+                "args = sys.argv[1:]\n"
+                "assert '-batch' in args and '-x' in args, f'unexpected args: {args}'\n"
+                "script = open(args[args.index('-x') + 1], encoding='utf-8').read()\n"
+                "assert 'target remote localhost:2331' in script, script\n"
+                "assert 'binary 0xfde00000' in script, script\n"
+                "assert 'binary 0xfe000000' in script, script\n"
+                "assert 'set $pc = 0xfe000000' in script, script\n"
+                "assert 'break *0xfe000008' in script, script\n"
+                "assert 'continue' in script, script\n"
+                "m = re.search(r'dump binary memory (\\S+) 0xfde00000 0xfde00040', script)\n"
+                "assert m is not None, script\n"
+                "status = int(os.environ.get('MOCK_MB_STATUS', '1'))\n"
+                "payload = struct.pack('<11I', 0x52483835, 1, 0, 55, 1, 0, 0, 0, 0, 0x1234, status)\n"
+                "payload += b'\\x00' * (64 - len(payload))\n"
+                "open(m.group(1), 'wb').write(payload)\n",
+                encoding="utf-8",
+            )
+            mock_gdb.chmod(mock_gdb.stat().st_mode | stat.S_IXUSR)
+
+            # 1. Valid RAM-only ELF + passing mailbox via --gdb-bin
+            ok_proc = _run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "hil-u2b24e.py"),
+                    "--elf",
+                    str(ram_elf),
+                    "--mode",
+                    "base",
+                    "--backend",
+                    "gdb",
+                    "--gdb-bin",
+                    str(mock_gdb),
+                    "--gdb-target",
+                    "localhost:2331",
+                ]
+            )
+            self.assertEqual(
+                ok_proc.returncode,
+                0,
+                msg=f"hil-u2b24e GDB PASS failed:\nSTDOUT:\n{ok_proc.stdout}\nSTDERR:\n{ok_proc.stderr}",
+            )
+            self.assertIn("[hil-u2b24e] PASS", ok_proc.stdout)
+            self.assertIn("magic=0x52483835", ok_proc.stdout)
+
+            # 2. Failing mailbox status via RH850_GDB env var
+            fail_proc = _run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "hil-u2b24e.py"),
+                    "--elf",
+                    str(ram_elf),
+                    "--mode",
+                    "base",
+                    "--backend",
+                    "gdb",
+                ],
+                env_overrides={"RH850_GDB": str(mock_gdb), "MOCK_MB_STATUS": "0"},
+            )
+            self.assertNotEqual(fail_proc.returncode, 0)
+            self.assertIn("FAIL: mailbox verification failed", fail_proc.stderr)
+
+            # 3. Code Flash PT_LOAD segment must be rejected before GDB is invoked
+            flash_proc = _run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "hil-u2b24e.py"),
+                    "--elf",
+                    str(flash_elf),
+                    "--mode",
+                    "base",
+                    "--backend",
+                    "gdb",
+                    "--gdb-bin",
+                    "/nonexistent/must-not-be-invoked",
+                ]
+            )
+            self.assertNotEqual(flash_proc.returncode, 0)
+            self.assertIn("Refusing non-RAM PT_LOAD segment", flash_proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

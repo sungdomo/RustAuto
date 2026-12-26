@@ -42,3 +42,4 @@ Select `--target=tricore-unknown-none-eabi -mcpu=tc37x` (also matches `tc27x` an
 1. Confirm `BMHD` (Boot Mode Header) placement if flashing physical AURIX silicon.
 2. Verify `FCX` / `LCX` CSA initialization matches `__CSA_BEGIN`..`__CSA_END` and `A0`/`A1`/`A8`/`A9` match `_SMALL_DATA*`.
 3. Verify DWARF register mapping (`0..15`=`d0..d15`, `16..31`=`a0..a15`) and call-stack unwinding across hardware CSA links.
+4. Starter debugger configurations shipped in this directory: `debug.cmm` (Lauterbach TRACE32), `.gdbinit` (`gdb-multiarch` for QEMU/probe), and `launch.json` (VS Code).

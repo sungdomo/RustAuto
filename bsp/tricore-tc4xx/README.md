@@ -69,5 +69,6 @@ make hil-tc4d9 hil-tc4d9-ext hil-tc4d9-hv hil-tc4d9-dwarf hil-tc4d9-c hil-tc4d9-
 Prerequisites for live HIL:
 - Python venv at `build/venv-hil` with `isystem.connect` installed.
 - `winIDEA` (Snap `latest/edge`, `9.21.389+`) configured with `Emulator=iC7mini` and `SubCPU/SFRName=TC4D9XP` (default workspace `~/Documents/RustAuto.xjrf`).
+- Starter debugger configurations shipped in this directory: `debug.cmm` (Lauterbach TRACE32 RAM-only load), `.gdbinit` (`gdb-multiarch`), and `launch.json` (VS Code).
 
 > **Note:** On Flash-booted TC4Dx silicon, pair `memory.x` with a valid Boot Mode Header (BMHD) in `.boot.bmhd`, disable/service CPU & safety watchdogs, and configure `BIV`, `BTV`, and `BHV` before enabling interrupts or virtualization (`VCON0.VEN`).
