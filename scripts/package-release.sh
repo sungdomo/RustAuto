@@ -46,6 +46,7 @@ build_tarball() {
     "${pkg_dir}/targets" \
     "${pkg_dir}/patches" \
     "${pkg_dir}/cmake" \
+    "${pkg_dir}/bsp/common" \
     "${pkg_dir}/bsp/tricore-tc3xx" \
     "${pkg_dir}/bsp/tricore-tc4xx" \
     "${pkg_dir}/bsp/rh850-u2x" \
@@ -55,6 +56,7 @@ build_tarball() {
   cp "${ROOT_DIR}"/targets/*.json "${pkg_dir}/targets/"
   cp "${ROOT_DIR}"/patches/*.patch "${pkg_dir}/patches/"
   cp "${ROOT_DIR}"/cmake/*.cmake "${pkg_dir}/cmake/"
+  cp "${ROOT_DIR}"/bsp/common/* "${pkg_dir}/bsp/common/"
   cp "${ROOT_DIR}"/bsp/tricore-tc3xx/* "${pkg_dir}/bsp/tricore-tc3xx/"
   cp "${ROOT_DIR}"/bsp/tricore-tc4xx/* "${pkg_dir}/bsp/tricore-tc4xx/"
   cp "${ROOT_DIR}"/bsp/rh850-u2x/* "${pkg_dir}/bsp/rh850-u2x/"
@@ -133,13 +135,15 @@ build_tarball() {
     if [[ -f "${ROOT_DIR}/build/bsp/tricore_start_qemu.o" ]]; then
       cp "${ROOT_DIR}/build/bsp/tricore_start_qemu.o" "${pkg_dir}/build/bsp/tricore_start_qemu.o"
     elif [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/llvm-mc" ]]; then
-      "${ROOT_DIR}/build/llvm-rustc/bin/llvm-mc" -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj \
+      "${ROOT_DIR}/build/llvm-rustc/bin/llvm-mc" -triple=tricore-unknown-none-eabi -mcpu=tc37x \
+        -I "${ROOT_DIR}" -I "${ROOT_DIR}/bsp/common" -filetype=obj \
         "${ROOT_DIR}/bsp/tricore-tc3xx/start_qemu.s" -o "${pkg_dir}/build/bsp/tricore_start_qemu.o"
     fi
     if [[ -f "${ROOT_DIR}/build/bsp/rh850_start.o" ]]; then
       cp "${ROOT_DIR}/build/bsp/rh850_start.o" "${pkg_dir}/build/bsp/rh850_start.o"
     elif [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/llvm-mc" ]]; then
-      "${ROOT_DIR}/build/llvm-rustc/bin/llvm-mc" -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj \
+      "${ROOT_DIR}/build/llvm-rustc/bin/llvm-mc" -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh \
+        -I "${ROOT_DIR}" -I "${ROOT_DIR}/bsp/common" -filetype=obj \
         "${ROOT_DIR}/bsp/rh850-u2x/start.s" -o "${pkg_dir}/build/bsp/rh850_start.o"
     fi
   fi

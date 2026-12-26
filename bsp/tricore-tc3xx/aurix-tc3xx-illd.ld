@@ -5,10 +5,10 @@ OUTPUT_FORMAT("elf32-tricore")
 OUTPUT_ARCH(tricore)
 ENTRY(_start)
 
-__CSA0_SIZE    = 8K;   /* Must be a multiple of 64 bytes */
-__USTACK0_SIZE = 16K;
-__ISTACK0_SIZE = 4K;
-__HEAP_SIZE    = 16K;
+PROVIDE(__CSA0_SIZE    = 8K);  /* Must be a multiple of 64 bytes */
+PROVIDE(__USTACK0_SIZE = 16K);
+PROVIDE(__ISTACK0_SIZE = 4K);
+PROVIDE(__HEAP_SIZE    = 16K);
 
 MEMORY
 {
@@ -98,18 +98,22 @@ SECTIONS
   .clear_sec : ALIGN(4)
   {
     __clear_table = .;
-    LONG(0 + ADDR(.bss)); LONG(SIZEOF(.bss));
-    LONG(0 + ADDR(.sbss)); LONG(SIZEOF(.sbss));
-    LONG(0 + ADDR(.zbss)); LONG(SIZEOF(.zbss));
+    LONG(0 + ADDR(.bss));   LONG(SIZEOF(.bss));
+    LONG(0 + ADDR(.sbss));  LONG(SIZEOF(.sbss));
+    LONG(0 + ADDR(.sbss3)); LONG(SIZEOF(.sbss3));
+    LONG(0 + ADDR(.sbss4)); LONG(SIZEOF(.sbss4));
+    LONG(0 + ADDR(.zbss));  LONG(SIZEOF(.zbss));
     LONG(-1); LONG(-1);
   } > PFLASH0
 
   .copy_sec : ALIGN(4)
   {
     __copy_table = .;
-    LONG(LOADADDR(.data)); LONG(0 + ADDR(.data)); LONG(SIZEOF(.data));
-    LONG(LOADADDR(.sdata)); LONG(0 + ADDR(.sdata)); LONG(SIZEOF(.sdata));
-    LONG(LOADADDR(.zdata)); LONG(0 + ADDR(.zdata)); LONG(SIZEOF(.zdata));
+    LONG(LOADADDR(.data));   LONG(0 + ADDR(.data));   LONG(SIZEOF(.data));
+    LONG(LOADADDR(.sdata));  LONG(0 + ADDR(.sdata));  LONG(SIZEOF(.sdata));
+    LONG(LOADADDR(.sdata3)); LONG(0 + ADDR(.sdata3)); LONG(SIZEOF(.sdata3));
+    LONG(LOADADDR(.sdata4)); LONG(0 + ADDR(.sdata4)); LONG(SIZEOF(.sdata4));
+    LONG(LOADADDR(.zdata));  LONG(0 + ADDR(.zdata));  LONG(SIZEOF(.zdata));
     LONG(-1); LONG(-1); LONG(-1);
   } > PFLASH0
 
@@ -171,8 +175,10 @@ SECTIONS
 
   .sbss3 (NOLOAD) : ALIGN(4)
   {
+    __SBSS3_BEGIN = .;
     *(.sbss3 .sbss3.*)
     . = ALIGN(4);
+    __SBSS3_END = .;
   } > DSPR0
 
   .sdata4 : ALIGN(4)
@@ -186,8 +192,10 @@ SECTIONS
 
   .sbss4 (NOLOAD) : ALIGN(4)
   {
+    __SBSS4_BEGIN = .;
     *(.sbss4 .sbss4.*)
     . = ALIGN(4);
+    __SBSS4_END = .;
   } > DSPR0
 
   .zdata : ALIGN(4)

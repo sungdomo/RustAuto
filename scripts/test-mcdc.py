@@ -231,17 +231,18 @@ def build_c_mcdc_elf(mode: str, is_hil: bool = False) -> tuple[Path, Path]:
         "-I", str(ROOT / "runtime" / "c" / "include"),
         "-c", str(drv_c), "-o", str(drv_o),
     ])
+    mc_inc = ["-I", str(ROOT), "-I", str(ROOT / "bsp" / "common")]
     if is_hil:
         run([
             str(LLVM_MC), "-triple=tricore-unknown-none-eabi", f"-mcpu={cpu}",
-            "-filetype=obj", str(ROOT / "bsp" / "tricore-tc4xx" / "start_ram.s"),
+            *mc_inc, "-filetype=obj", str(ROOT / "bsp" / "tricore-tc4xx" / "start_ram.s"),
             "-o", str(start_o),
         ])
         ld_script = ROOT / "bsp" / "tricore-tc4xx" / "ram-hil.x"
     else:
         run([
             str(LLVM_MC), "-triple=tricore-unknown-none-eabi", f"-mcpu={cpu}",
-            "-filetype=obj", str(ROOT / "bsp" / "tricore-tc3xx" / "start_qemu.s"),
+            *mc_inc, "-filetype=obj", str(ROOT / "bsp" / "tricore-tc3xx" / "start_qemu.s"),
             "-o", str(start_o),
         ])
         ld_script = ROOT / "runtime" / "c" / "ld" / "tricore_default.ld"
@@ -363,14 +364,15 @@ def main(argv: list[str] | None = None) -> int:
         cov_bin = ROOT / "target" / "release" / "cargo-rustauto-cov"
 
     # Assemble target startup objects referenced by tests/mcdc/.cargo/config.toml
+    mc_inc = ["-I", str(ROOT), "-I", str(ROOT / "bsp" / "common")]
     run([
         str(LLVM_MC), "-triple=tricore-unknown-none-eabi", "-mcpu=tc49x",
-        "-filetype=obj", str(ROOT / "bsp" / "tricore-tc4xx" / "start.s"),
+        *mc_inc, "-filetype=obj", str(ROOT / "bsp" / "tricore-tc4xx" / "start.s"),
         "-o", str(BUILD_DIR / "start_tc49x.o"),
     ])
     run([
         str(LLVM_MC), "-triple=rh850-unknown-none-eabi", "-mcpu=rh850g4mh",
-        "-filetype=obj", str(ROOT / "bsp" / "rh850-u2x" / "start.s"),
+        *mc_inc, "-filetype=obj", str(ROOT / "bsp" / "rh850-u2x" / "start.s"),
         "-o", str(BUILD_DIR / "start_g4mh.o"),
     ])
 
@@ -448,7 +450,7 @@ def main(argv: list[str] | None = None) -> int:
     ])
     run([
         str(LLVM_MC), "-triple=rh850-unknown-none-eabi", "-mcpu=rh850g4mh",
-        "-filetype=obj", str(ROOT / "bsp" / "rh850-u2x" / "start.s"),
+        *mc_inc, "-filetype=obj", str(ROOT / "bsp" / "rh850-u2x" / "start.s"),
         "-o", str(rh_start_o),
     ])
     rh_rt = ROOT / "build" / "toolchain" / "lib" / "clang-runtimes" / "rh850" / "g4mh" / "lib"

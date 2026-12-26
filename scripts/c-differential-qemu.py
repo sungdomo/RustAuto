@@ -361,11 +361,13 @@ def main(argv: list[str] | None = None) -> int:
         tc_start = os.path.join(td, "tc_start.o")
         tc49_start = os.path.join(td, "tc49_start.o")
         rh_start = os.path.join(td, "rh_start.o")
+        mc_inc = ["-I", ROOT, "-I", os.path.join(ROOT, "bsp", "common")]
         subprocess.check_call(
             [
                 llvm_mc_bin,
                 "-triple=tricore-unknown-none-eabi",
                 "-mcpu=tc37x",
+                *mc_inc,
                 "-filetype=obj",
                 os.path.join(ROOT, "bsp/tricore-tc3xx/start_qemu.s"),
                 "-o",
@@ -377,6 +379,7 @@ def main(argv: list[str] | None = None) -> int:
                 llvm_mc_bin,
                 "-triple=tricore-unknown-none-eabi",
                 "-mcpu=tc49x",
+                *mc_inc,
                 "-filetype=obj",
                 os.path.join(ROOT, "bsp/tricore-tc4xx/start.s"),
                 "-o",
@@ -388,6 +391,7 @@ def main(argv: list[str] | None = None) -> int:
                 llvm_mc_bin,
                 "-triple=rh850-unknown-none-eabi",
                 "-mcpu=rh850g4mh",
+                *mc_inc,
                 "-filetype=obj",
                 os.path.join(ROOT, "bsp/rh850-u2x/start.s"),
                 "-o",

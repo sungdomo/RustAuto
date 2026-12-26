@@ -1,6 +1,6 @@
 ##@ Clang, C/C++, Examples & Fuzz Verification
 
-.PHONY: test-lit test-clang test-c-ffi test-c-diff test-standalone-c test-cmake-example \
+.PHONY: test-lit test-clang test-c-ffi test-c-diff test-standalone-c test-startup-parity test-cmake-example \
 	test-cmake-validation test-lto test-c-fuzz test-installed-c-ffi
 
 test-lit: build-c-runtime ## Run LLVM lit test suite
@@ -45,6 +45,10 @@ test-c-diff: build-c-runtime ## Run C differential tests on QEMU
 test-standalone-c: install-toolchain ## Verify standalone C11/C++17 apps and exceptions
 	TOOLCHAIN_BIN="$(TOOLCHAIN_BIN)" LLVM_OBJDUMP="$(LLVM_OBJDUMP)" LLVM_NM="$(LLVM_NM)" \
 		LLVM_DWARFDUMP="$(LLVM_DWARFDUMP)" python3 scripts/test-standalone-c.py
+
+test-startup-parity: build-c-runtime ## Verify TriCore & RH850 startup/linker parity and --defsym/weak overrides
+	LLVM_MC="$(LLVM_MC)" LLD="$(LLD)" LLVM_OBJDUMP="$(LLVM_OBJDUMP)" \
+		python3 scripts/test-startup-parity.py
 
 test-cmake-validation: ## Verify CMake toolchain validation and stack-check hardening
 	@set -e; \

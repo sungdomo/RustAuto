@@ -156,7 +156,8 @@ def main() -> int:
     tc_rustc_o = BUILD_DIR / "tc_rustauto_side.o"
     tc_elf = BUILD_DIR / "tc4d9_vendor_abi.elf"
 
-    run([llvm_mc, "-triple=tricore-unknown-none-eabi", "-mcpu=tc4dx", "-filetype=obj",
+    run([llvm_mc, "-triple=tricore-unknown-none-eabi", "-mcpu=tc4dx",
+         "-I", str(ROOT), "-I", str(ROOT / "bsp" / "common"), "-filetype=obj",
          str(ROOT / "bsp" / "tricore-tc4xx" / "start_ram.s"), "-o", str(tc_start_o)])
     run([aurix_gcc, "-mcpu=tc4DAx", "-std=c11", "-O2", "-ffreestanding", "-fno-builtin",
          "-c", str(TEST_DIR / "tc_gcc_side.c"), "-o", str(tc_gcc_o)])

@@ -11,8 +11,8 @@ MEMORY
 
 ENTRY(_start)
 
-__CSA_SIZE   = 8K;   /* Must be a multiple of 64 bytes */
-__STACK_SIZE = 16K;
+PROVIDE(__CSA_SIZE   = 8K);  /* Must be a multiple of 64 bytes */
+PROVIDE(__STACK_SIZE = 16K);
 
 SECTIONS
 {

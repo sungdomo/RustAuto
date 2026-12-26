@@ -3,15 +3,16 @@
 MEMORY
 {
   PFLASH0 (rx)  : ORIGIN = 0x80000000, LENGTH = 3M
+  PSPR0   (rwx) : ORIGIN = 0xC0000000, LENGTH = 48K
   DSPR0   (rwx) : ORIGIN = 0xD0000000, LENGTH = 48K
 }
 
 ENTRY(_start)
 EXTERN(_start)
 
-__CSA_SIZE   = 8K;   /* Must be a multiple of 64 bytes */
-__STACK_SIZE = 16K;
-__HEAP_SIZE  = 16K;
+PROVIDE(__CSA_SIZE   = 8K);  /* Must be a multiple of 64 bytes */
+PROVIDE(__STACK_SIZE = 16K);
+PROVIDE(__HEAP_SIZE  = 16K);
 
 SECTIONS
 {
@@ -22,12 +23,20 @@ SECTIONS
     KEEP(*(.inttab*))
     KEEP(*(.traptab*))
     *(.text .text.*)
+    . = ALIGN(4);
   } > PFLASH0
 
   .rodata : ALIGN(4)
   {
-    PROVIDE(_SMALL_DATA2_ = .);
     *(.rodata .rodata.*)
+    . = ALIGN(4);
+  } > PFLASH0
+
+  .sdata2 : ALIGN(4)
+  {
+    _SMALL_DATA2_ = .;
+    *(.sdata2 .sdata2.* .srodata .srodata.* .zrodata .zrodata.*)
+    . = ALIGN(4);
   } > PFLASH0
 
   .init_array : ALIGN(4)
@@ -66,6 +75,37 @@ SECTIONS
     PROVIDE_HIDDEN(__eh_frame_end = .);
   } > PFLASH0
 
+  /* Linker-generated startup clear & copy tables (iLLD/TASKING tuple layout) */
+  .clear_sec : ALIGN(4)
+  {
+    __clear_table = .;
+    LONG(0 + ADDR(.bss));   LONG(SIZEOF(.bss));
+    LONG(0 + ADDR(.sbss));  LONG(SIZEOF(.sbss));
+    LONG(0 + ADDR(.sbss3)); LONG(SIZEOF(.sbss3));
+    LONG(0 + ADDR(.sbss4)); LONG(SIZEOF(.sbss4));
+    LONG(-1); LONG(-1);
+  } > PFLASH0
+
+  .copy_sec : ALIGN(4)
+  {
+    __copy_table = .;
+    LONG(LOADADDR(.pspr_code)); LONG(0 + ADDR(.pspr_code)); LONG(SIZEOF(.pspr_code));
+    LONG(LOADADDR(.data));      LONG(0 + ADDR(.data));      LONG(SIZEOF(.data));
+    LONG(LOADADDR(.sdata));     LONG(0 + ADDR(.sdata));     LONG(SIZEOF(.sdata));
+    LONG(LOADADDR(.sdata3));    LONG(0 + ADDR(.sdata3));    LONG(SIZEOF(.sdata3));
+    LONG(LOADADDR(.sdata4));    LONG(0 + ADDR(.sdata4));    LONG(SIZEOF(.sdata4));
+    LONG(-1); LONG(-1); LONG(-1);
+  } > PFLASH0
+
+  .pspr_code : ALIGN(4)
+  {
+    __PSPR_BEGIN = .;
+    *(.pspr .pspr.*)
+    . = ALIGN(4);
+    __PSPR_END = .;
+  } > PSPR0 AT > PFLASH0
+  __PSPR_LMA = LOADADDR(.pspr_code);
+
   /* Hardware Context Save Area (CSA): strictly 64-byte aligned at segment 0xD + 0x1000 */
   .csa 0xD0001000 (NOLOAD) : ALIGN(64)
   {
@@ -103,14 +143,62 @@ SECTIONS
     PROVIDE(__stop___llvm_prf_bits = .);
   } > DSPR0
 
+  /* Paired Small Data Area sections in DSPR0 (contiguous per base register) */
+  .sdata : ALIGN(4)
+  {
+    __SDATA_BEGIN = .;
+    _SMALL_DATA_ = .;
+    *(.sdata .sdata.*)
+    . = ALIGN(4);
+    __SDATA_END = .;
+  } > DSPR0 AT > PFLASH0
+
+  .sbss (NOLOAD) : ALIGN(4)
+  {
+    __SBSS_BEGIN = .;
+    *(.sbss .sbss.*)
+    . = ALIGN(4);
+    __SBSS_END = .;
+  } > DSPR0
+
+  .sdata3 : ALIGN(4)
+  {
+    __SDATA3_BEGIN = .;
+    _SMALL_DATA3_ = .;
+    *(.sdata3 .sdata3.* .a8data .a8data.*)
+    . = ALIGN(4);
+    __SDATA3_END = .;
+  } > DSPR0 AT > PFLASH0
+
+  .sbss3 (NOLOAD) : ALIGN(4)
+  {
+    __SBSS3_BEGIN = .;
+    *(.sbss3 .sbss3.*)
+    . = ALIGN(4);
+    __SBSS3_END = .;
+  } > DSPR0
+
+  .sdata4 : ALIGN(4)
+  {
+    __SDATA4_BEGIN = .;
+    _SMALL_DATA4_ = .;
+    *(.sdata4 .sdata4.* .a9data .a9data.*)
+    . = ALIGN(4);
+    __SDATA4_END = .;
+  } > DSPR0 AT > PFLASH0
+
+  .sbss4 (NOLOAD) : ALIGN(4)
+  {
+    __SBSS4_BEGIN = .;
+    *(.sbss4 .sbss4.*)
+    . = ALIGN(4);
+    __SBSS4_END = .;
+  } > DSPR0
+
   .data : ALIGN(4)
   {
     __DATA_BEGIN = .;
-    PROVIDE(_SMALL_DATA_ = .);
-    PROVIDE(_SMALL_DATA3_ = .);
-    PROVIDE(_SMALL_DATA4_ = .);
     *(.data .data.*)
-    *(.sdata .sdata.*)
     . = ALIGN(4);
     __DATA_END = .;
   } > DSPR0 AT > PFLASH0
@@ -120,7 +208,6 @@ SECTIONS
   {
     __BSS_BEGIN = .;
     *(.bss .bss.*)
-    *(.sbss .sbss.*)
     *(COMMON)
     . = ALIGN(4);
     __BSS_END = .;

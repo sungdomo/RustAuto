@@ -143,9 +143,10 @@ def main() -> int:
         "-std=c11", "-O2", "-ffreestanding", "-fno-builtin", "-Wall", "-Werror",
         "-c", str(TEST_DIR / "illd_main.c"), "-o", str(main_tc4),
     ])
+    mc_inc = ["-I", str(ROOT), "-I", str(ROOT / "bsp" / "common")]
     run([
         str(LLVM_MC), "-triple=tricore-unknown-none-eabi", "-mcpu=tc4dx",
-        "-filetype=obj", str(ROOT / "bsp" / "tricore-tc4xx" / "start_ram.s"),
+        *mc_inc, "-filetype=obj", str(ROOT / "bsp" / "tricore-tc4xx" / "start_ram.s"),
         "-o", str(start_tc4),
     ])
     run([
@@ -181,19 +182,7 @@ def main() -> int:
     drv_tc3 = BUILD_DIR / "illd_drv_tc3.o"
     main_tc3 = BUILD_DIR / "illd_main_tc3.o"
     start_tc3 = BUILD_DIR / "start_tc3.o"
-    qemu_wrap = BUILD_DIR / "illd_qemu_wrap.s"
     qemu_elf = BUILD_DIR / "illd_tc3_qemu.elf"
-    base_qemu_s = (ROOT / "bsp" / "tricore-tc3xx" / "start_qemu.s").read_text(encoding="utf-8")
-    sda_init = (
-        "\tmovh d1, hi:_SMALL_DATA_\n\taddi d1, d1, lo:_SMALL_DATA_\n\tmov.a a0, d1\n"
-        "\tmovh d1, hi:_SMALL_DATA2_\n\taddi d1, d1, lo:_SMALL_DATA2_\n\tmov.a a1, d1\n"
-        "\tmovh d1, hi:_SMALL_DATA3_\n\taddi d1, d1, lo:_SMALL_DATA3_\n\tmov.a a8, d1\n"
-        "\tmovh d1, hi:_SMALL_DATA4_\n\taddi d1, d1, lo:_SMALL_DATA4_\n\tmov.a a9, d1\n"
-    )
-    qemu_wrap.write_text(
-        base_qemu_s.replace("\tmov.a a10, d1\n", "\tmov.a a10, d1\n" + sda_init, 1),
-        encoding="utf-8",
-    )
     run([
         str(CLANG), "--target=tricore-unknown-none-eabi", "-mcpu=tc37x",
         "-std=c11", "-O2", "-ffreestanding", "-fno-builtin", "-Wall", "-Werror",
@@ -213,7 +202,7 @@ def main() -> int:
     ])
     run([
         str(LLVM_MC), "-triple=tricore-unknown-none-eabi", "-mcpu=tc37x",
-        "-filetype=obj", str(qemu_wrap),
+        *mc_inc, "-filetype=obj", str(ROOT / "bsp" / "tricore-tc3xx" / "start_qemu.s"),
         "-o", str(start_tc3),
     ])
     run([
@@ -281,7 +270,7 @@ def main() -> int:
     )
     run([
         str(LLVM_MC), "-triple=tricore-unknown-none-eabi", "-mcpu=tc4dx",
-        "-filetype=obj", str(hil_wrap), "-o", str(hil_main_tc4),
+        *mc_inc, "-filetype=obj", str(hil_wrap), "-o", str(hil_main_tc4),
     ])
     run([
         str(LLD), "-flavor", "gnu", "-T",
