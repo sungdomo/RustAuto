@@ -61,7 +61,7 @@ make all
 
 ### 3. Shared Sysroot, C/C++ Runtime & Staged Toolchain (`build-compiler`)
 
-Builds the 4 bare-metal Rust sysroots, 64-bit atomic shim, RH850/TriCore HALs, 5 C11/C++17 multilib runtimes, and stages the self-contained toolchain under `build/toolchain`:
+Builds the 6 `#![no_std]` bare-metal Rust sysroots (plus 4 `std` targets when built), 64-bit atomic shim, RH850/TriCore HALs, 5 C11/C++17 multilib runtimes, and stages the self-contained toolchain under `build/toolchain`:
 
 ```bash
 make LLC=build/llvm-rustc/bin/llc \
@@ -90,7 +90,7 @@ Validates `llvm-lit`, Clang C11/C++17, C/Rust FFI, QEMU differential torture, in
 ```bash
 make LLC=build/llvm-rustc/bin/llc \
      test-lit test-clang test-c-ffi test-c-diff \
-     test-installed-c-ffi test-standalone-c test-std test-std-cpp-interop test-cmake-example \
+     test-installed-c-ffi test-standalone-c test-startup-parity test-std test-std-cpp-interop test-cmake-example \
      test-cargo-example test-cargo-std-example test-cargo-c-ffi test-lto test-c-fuzz \
      test-illd-interop test-mcdc test-stack-analyzer
 ```
@@ -113,8 +113,14 @@ make LLC=build/llvm-rustc/bin/llc package-release package-toolchain
 ## Guardrails & Workspace Boundaries
 
 - **No lint suppressions**: Fix reported issues in code rather than adding `#[allow(...)]`, `# noqa`, or `# shellcheck disable=...`, and do not weaken compiler or linter flags.
-- **Workspace scope**: `Cargo.toml` defines the 5 host workspace crates (`rustauto-targets`, `rustauto-elf`, `rustauto-abi-harness`, `rustauto-qemu-runner`, `rustauto-stack-analyzer`). Do not modify `upstream/` or the excluded bare-metal crates during workspace Clippy/formatting runs.
+- **Workspace scope**: `Cargo.toml` defines the 7 host workspace crates (`rustauto-targets`, `rustauto-elf`, `rustauto-abi-harness`, `rustauto-qemu-runner`, `rustauto-stack-analyzer`, `rustauto-profile`, `cargo-rustauto-cov`) with zero external crate dependencies. Do not modify `upstream/` or the excluded bare-metal crates during workspace Clippy/formatting runs.
 - **Patch integrity**: Do not auto-format or strip trailing whitespace from `patches/*.patch`, as unified diff context lines must remain intact for `make check-patches`.
+
+## PR Merge, CI & Hygiene Guardrails
+
+- **Per-PR squash merge via GitHub**: Merge PRs individually with `gh pr merge <N> --squash --delete-branch` (never local `git merge --no-ff refs/remotes/pr/<N>` onto `main`). Repository settings enforce `allow_merge_commit: false`, `delete_branch_on_merge: true`, `PR_TITLE`, and `BLANK` commit body so `main` stays linear without back-merge noise. If a PR conflicts with `main`, resolve/rebase on the PR branch, push the PR branch, verify locally, then run `gh pr merge <N> --squash --delete-branch` and pull `main`.
+- **CI workflow invariants**: Keep `on.pull_request` disabled in `.github/workflows/rustauto-ci.yml`, keep `concurrency` set to `group: ${{ github.workflow }}-${{ github.ref }}` with `cancel-in-progress: true`, and pin all external `uses:` references to 40-character lowercase commit SHAs.
+- **Qualification tables & test churn**: Never overwrite live TC4D9XP hardware tables in `qualification/BENCHMARKS.md` or `qualification/ABI_INTEROP.md`. After running host-only `make test-vendor-abi` or `make test-mcdc`, restore expected churn (`git checkout -- qualification/ABI_INTEROP.md tests/mcdc/target && git clean -fd tests/mcdc/target`) before committing.
 
 ## Targets Excluded from CI
 
