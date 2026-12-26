@@ -7,10 +7,11 @@ import struct
 import sys
 from pathlib import Path
 
-PT_LOAD = 1
-SHT_SYMTAB = 2
-SHT_RELA = 4
-SHT_REL = 9
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import elf32_util  # noqa: E402
 
 COPY_SECTIONS = (".pspr_code", ".data", ".sdata", ".sdata3", ".sdata4")
 CLEAR_SECTIONS = (".bss", ".sbss", ".sbss3", ".sbss4")
@@ -32,121 +33,31 @@ REQUIRED_START_RELOCS = (
 )
 
 
-def _cstr(blob: bytes, off: int) -> str:
-    end = blob.find(b"\0", off)
-    if end == -1:
-        end = len(blob)
-    return blob[off:end].decode("utf-8", errors="replace")
+def _parse_elf32_checked(data: bytes, *, path: Path | None = None) -> elf32_util.Elf32:
+    try:
+        elf = elf32_util.parse_elf32_bytes(data, path=str(path) if path is not None else None)
+        elf.program_headers()
+        elf.section_headers()
+        return elf
+    except ValueError as exc:
+        raise AssertionError(str(exc)) from exc
 
 
-def parse_elf32(data: bytes) -> dict:
-    if data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
-        raise AssertionError("Not a 32-bit little-endian ELF file")
-
-    e_phoff, e_shoff = struct.unpack_from("<II", data, 28)
-    e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
-        "<HHHHH", data, 42
-    )
-
-    phdrs = []
-    for i in range(e_phnum):
-        p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align = (
-            struct.unpack_from("<IIIIIIII", data, e_phoff + i * e_phentsize)
-        )
-        phdrs.append(
-            {
-                "type": p_type,
-                "offset": p_offset,
-                "vaddr": p_vaddr,
-                "paddr": p_paddr,
-                "filesz": p_filesz,
-                "memsz": p_memsz,
-                "flags": p_flags,
-                "align": p_align,
-            }
-        )
-
-    sh_raw = []
-    for i in range(e_shnum):
-        fields = struct.unpack_from("<IIIIIIIIII", data, e_shoff + i * e_shentsize)
-        sh_raw.append(
-            {
-                "name_off": fields[0],
-                "type": fields[1],
-                "flags": fields[2],
-                "addr": fields[3],
-                "offset": fields[4],
-                "size": fields[5],
-                "link": fields[6],
-                "info": fields[7],
-                "addralign": fields[8],
-                "entsize": fields[9],
-            }
-        )
-
-    shstr_sec = sh_raw[e_shstrndx]
-    shstr = data[shstr_sec["offset"] : shstr_sec["offset"] + shstr_sec["size"]]
-
-    sections = {}
-    for sh in sh_raw:
-        name = _cstr(shstr, sh["name_off"])
-        sh["name"] = name
-        if name:
-            sections[name] = sh
-
-    symbols = {}
-    sym_list = []
-    for sh in sh_raw:
-        if sh["type"] == SHT_SYMTAB and sh["entsize"] >= 16:
-            str_sec = sh_raw[sh["link"]]
-            strtab = data[str_sec["offset"] : str_sec["offset"] + str_sec["size"]]
-            count = sh["size"] // sh["entsize"]
-            for idx in range(count):
-                st_name, st_value, st_size, st_info, st_other, st_shndx = (
-                    struct.unpack_from(
-                        "<IIIBBH", data, sh["offset"] + idx * sh["entsize"]
-                    )
-                )
-                sname = _cstr(strtab, st_name)
-                sym_list.append(sname)
-                if sname:
-                    symbols[sname] = st_value
-
-    reloc_syms = set()
-    for sh in sh_raw:
-        if sh["type"] in (SHT_REL, SHT_RELA) and sh["entsize"] >= 8:
-            count = sh["size"] // sh["entsize"]
-            for idx in range(count):
-                _, r_info = struct.unpack_from(
-                    "<II", data, sh["offset"] + idx * sh["entsize"]
-                )
-                sym_idx = r_info >> 8
-                if 0 <= sym_idx < len(sym_list) and sym_list[sym_idx]:
-                    reloc_syms.add(sym_list[sym_idx])
-
-    return {
-        "phdrs": phdrs,
-        "sections": sections,
-        "symbols": symbols,
-        "reloc_syms": reloc_syms,
-    }
-
-
-def section_lma(sec: dict, phdrs: list[dict]) -> int:
-    vaddr = sec["addr"]
-    off = sec["offset"]
-    size = sec["size"]
+def section_lma(sec: elf32_util.SectionHeader, phdrs: list[elf32_util.ProgramHeader]) -> int:
+    vaddr = sec.sh_addr
+    off = sec.sh_offset
+    size = sec.sh_size
     for ph in phdrs:
-        if ph["type"] != PT_LOAD:
+        if ph.p_type != elf32_util.PT_LOAD:
             continue
         if (
-            ph["vaddr"] <= vaddr
-            and vaddr + size <= ph["vaddr"] + ph["filesz"]
-            and ph["offset"] <= off
-            and off + size <= ph["offset"] + ph["filesz"]
+            ph.p_vaddr <= vaddr
+            and vaddr + size <= ph.p_vaddr + ph.p_filesz
+            and ph.p_offset <= off
+            and off + size <= ph.p_offset + ph.p_filesz
         ):
-            return ph["paddr"] + (vaddr - ph["vaddr"])
-    raise AssertionError(f"Section {sec['name']} (0x{vaddr:08x}) not covered by PT_LOAD")
+            return ph.p_paddr + (vaddr - ph.p_vaddr)
+    raise AssertionError(f"Section {sec.name} (0x{vaddr:08x}) not covered by PT_LOAD")
 
 
 def extract_function_disasm(dis_text: str, func_name: str) -> str:
@@ -177,11 +88,10 @@ def parse_imm(token: str) -> int:
 
 
 def verify_flash_elf(elf_path: Path, dis_path: Path, obj_path: Path | None = None) -> None:
-    elf_bytes = elf_path.read_bytes()
-    elf = parse_elf32(elf_bytes)
-    secs = elf["sections"]
-    syms = elf["symbols"]
-    phdrs = elf["phdrs"]
+    elf = _parse_elf32_checked(elf_path.read_bytes(), path=elf_path)
+    secs = {sh.name: sh for sh in elf.section_headers() if sh.name}
+    syms = elf.symbols()
+    phdrs = elf.program_headers()
 
     # 1. Verify required sections exist, are non-empty, 4-byte aligned, and placed in expected regions.
     for name in COPY_SECTIONS + CLEAR_SECTIONS + (".clear_sec", ".copy_sec", ".csa"):
@@ -189,23 +99,23 @@ def verify_flash_elf(elf_path: Path, dis_path: Path, obj_path: Path | None = Non
             raise AssertionError(f"Missing required section: {name}")
 
     pspr = secs[".pspr_code"]
-    assert 0x70100000 <= pspr["addr"] < 0x70110000, f".pspr_code VMA out of PSPR0: 0x{pspr['addr']:08x}"
-    assert pspr["size"] > 0 and pspr["addr"] % 4 == 0 and pspr["size"] % 4 == 0, (
-        f".pspr_code invalid size/alignment: addr=0x{pspr['addr']:08x} size={pspr['size']}"
+    assert 0x70100000 <= pspr.sh_addr < 0x70110000, f".pspr_code VMA out of PSPR0: 0x{pspr.sh_addr:08x}"
+    assert pspr.sh_size > 0 and pspr.sh_addr % 4 == 0 and pspr.sh_size % 4 == 0, (
+        f".pspr_code invalid size/alignment: addr=0x{pspr.sh_addr:08x} size={pspr.sh_size}"
     )
 
     for name in (".data", ".sdata", ".sdata3", ".sdata4", ".bss", ".sbss", ".sbss3", ".sbss4"):
         s = secs[name]
-        assert 0x70000000 <= s["addr"] < 0x7003C000, f"{name} VMA out of DSPR0: 0x{s['addr']:08x}"
-        assert s["size"] > 0, f"{name} must be non-empty in flash verification test"
-        assert s["addr"] % 4 == 0 and s["size"] % 4 == 0, (
-            f"{name} must be 4-byte aligned: addr=0x{s['addr']:08x} size={s['size']}"
+        assert 0x70000000 <= s.sh_addr < 0x7003C000, f"{name} VMA out of DSPR0: 0x{s.sh_addr:08x}"
+        assert s.sh_size > 0, f"{name} must be non-empty in flash verification test"
+        assert s.sh_addr % 4 == 0 and s.sh_size % 4 == 0, (
+            f"{name} must be 4-byte aligned: addr=0x{s.sh_addr:08x} size={s.sh_size}"
         )
 
     csa = secs[".csa"]
-    assert 0x70000000 <= csa["addr"] < 0x7003C000, f".csa out of DSPR0: 0x{csa['addr']:08x}"
-    assert csa["addr"] % 64 == 0 and csa["size"] % 64 == 0 and csa["size"] >= 128, (
-        f".csa invalid alignment/size: addr=0x{csa['addr']:08x} size={csa['size']}"
+    assert 0x70000000 <= csa.sh_addr < 0x7003C000, f".csa out of DSPR0: 0x{csa.sh_addr:08x}"
+    assert csa.sh_addr % 64 == 0 and csa.sh_size % 64 == 0 and csa.sh_size >= 128, (
+        f".csa invalid alignment/size: addr=0x{csa.sh_addr:08x} size={csa.sh_size}"
     )
     csa_begin = syms.get("__CSA_BEGIN")
     csa_end = syms.get("__CSA_END")
@@ -221,18 +131,18 @@ def verify_flash_elf(elf_path: Path, dis_path: Path, obj_path: Path | None = Non
         sb = secs[sbss_name]
         base = syms.get(base_sym)
         assert base is not None, f"Missing SDA base symbol {base_sym}"
-        assert base == sd["addr"], f"{base_sym} (0x{base:08x}) != {sdata_name} (0x{sd['addr']:08x})"
-        assert sb["addr"] == sd["addr"] + sd["size"], (
-            f"{sbss_name} (0x{sb['addr']:08x}) is not contiguous with {sdata_name} end (0x{sd['addr'] + sd['size']:08x})"
+        assert base == sd.sh_addr, f"{base_sym} (0x{base:08x}) != {sdata_name} (0x{sd.sh_addr:08x})"
+        assert sb.sh_addr == sd.sh_addr + sd.sh_size, (
+            f"{sbss_name} (0x{sb.sh_addr:08x}) is not contiguous with {sdata_name} end (0x{sd.sh_addr + sd.sh_size:08x})"
         )
-        span = (sb["addr"] + sb["size"]) - base
+        span = (sb.sh_addr + sb.sh_size) - base
         assert span < 0x8000, f"SDA group {sdata_name}+{sbss_name} exceeds 16-bit signed range: {span}"
 
     # 3. Verify __copy_table entries in .copy_sec.
     copy_sec = secs[".copy_sec"]
-    assert 0x80000000 <= copy_sec["addr"] < 0x80400000, f".copy_sec not in PFLASH: 0x{copy_sec['addr']:08x}"
-    assert syms.get("__copy_table") == copy_sec["addr"], "__copy_table symbol must match .copy_sec address"
-    copy_blob = elf_bytes[copy_sec["offset"] : copy_sec["offset"] + copy_sec["size"]]
+    assert 0x80000000 <= copy_sec.sh_addr < 0x80400000, f".copy_sec not in PFLASH: 0x{copy_sec.sh_addr:08x}"
+    assert syms.get("__copy_table") == copy_sec.sh_addr, "__copy_table symbol must match .copy_sec address"
+    copy_blob = elf.section_bytes(".copy_sec")
     copy_entries = []
     terminated = False
     for off in range(0, len(copy_blob), 12):
@@ -247,19 +157,19 @@ def verify_flash_elf(elf_path: Path, dis_path: Path, obj_path: Path | None = Non
     for name in COPY_SECTIONS:
         s = secs[name]
         expected_lma = section_lma(s, phdrs)
-        assert s["addr"] in copy_by_dst, f"Missing __copy_table entry for {name} (dst=0x{s['addr']:08x})"
-        got_src, got_len = copy_by_dst[s["addr"]]
+        assert s.sh_addr in copy_by_dst, f"Missing __copy_table entry for {name} (dst=0x{s.sh_addr:08x})"
+        got_src, got_len = copy_by_dst[s.sh_addr]
         assert got_src == expected_lma, (
             f"__copy_table src mismatch for {name}: got 0x{got_src:08x}, expected LMA 0x{expected_lma:08x}"
         )
         assert 0x80000000 <= got_src < 0x80400000, f"__copy_table src for {name} not in PFLASH: 0x{got_src:08x}"
-        assert got_len == s["size"], f"__copy_table len mismatch for {name}: got {got_len}, expected {s['size']}"
+        assert got_len == s.sh_size, f"__copy_table len mismatch for {name}: got {got_len}, expected {s.sh_size}"
 
     # 4. Verify __clear_table entries in .clear_sec.
     clear_sec = secs[".clear_sec"]
-    assert 0x80000000 <= clear_sec["addr"] < 0x80400000, f".clear_sec not in PFLASH: 0x{clear_sec['addr']:08x}"
-    assert syms.get("__clear_table") == clear_sec["addr"], "__clear_table symbol must match .clear_sec address"
-    clear_blob = elf_bytes[clear_sec["offset"] : clear_sec["offset"] + clear_sec["size"]]
+    assert 0x80000000 <= clear_sec.sh_addr < 0x80400000, f".clear_sec not in PFLASH: 0x{clear_sec.sh_addr:08x}"
+    assert syms.get("__clear_table") == clear_sec.sh_addr, "__clear_table symbol must match .clear_sec address"
+    clear_blob = elf.section_bytes(".clear_sec")
     clear_entries = []
     terminated = False
     for off in range(0, len(clear_blob), 8):
@@ -273,9 +183,9 @@ def verify_flash_elf(elf_path: Path, dis_path: Path, obj_path: Path | None = Non
     clear_by_dst = {dst: length for dst, length in clear_entries}
     for name in CLEAR_SECTIONS:
         s = secs[name]
-        assert s["addr"] in clear_by_dst, f"Missing __clear_table entry for {name} (dst=0x{s['addr']:08x})"
-        got_len = clear_by_dst[s["addr"]]
-        assert got_len == s["size"], f"__clear_table len mismatch for {name}: got {got_len}, expected {s['size']}"
+        assert s.sh_addr in clear_by_dst, f"Missing __clear_table entry for {name} (dst=0x{s.sh_addr:08x})"
+        got_len = clear_by_dst[s.sh_addr]
+        assert got_len == s.sh_size, f"__clear_table len mismatch for {name}: got {got_len}, expected {s.sh_size}"
 
     # 5. Verify _start disassembly instructions and table references.
     start_dis = extract_function_disasm(dis_path.read_text(encoding="utf-8"), "_start")
@@ -320,8 +230,9 @@ def verify_flash_elf(elf_path: Path, dis_path: Path, obj_path: Path | None = Non
 
     # 6. Optionally verify startup object relocations.
     if obj_path is not None:
-        obj = parse_elf32(obj_path.read_bytes())
-        missing_relocs = [s for s in REQUIRED_START_RELOCS if s not in obj["reloc_syms"]]
+        obj = _parse_elf32_checked(obj_path.read_bytes(), path=obj_path)
+        reloc_syms = obj.relocation_symbols()
+        missing_relocs = [s for s in REQUIRED_START_RELOCS if s not in reloc_syms]
         if missing_relocs:
             raise AssertionError(f"{obj_path} missing startup relocations: {missing_relocs}")
 
@@ -441,7 +352,7 @@ def _build_synthetic_elf(corrupt: str | None = None) -> tuple[bytes, str]:
         (".data", 1, 3, data_vma, data_off, 4, 0, 0, 4, 0),
         (".bss", 8, 3, bss_vma, 0, 4, 0, 0, 4, 0),
         (".csa", 8, 3, csa_vma, 0, csa_size, 0, 0, 64, 0),
-        (".symtab", SHT_SYMTAB, 0, 0, sym_off, sym_sz, 14, 1, 4, 16),
+        (".symtab", elf32_util.SHT_SYMTAB, 0, 0, sym_off, sym_sz, 14, 1, 4, 16),
         (".strtab", 3, 0, 0, str_off, str_sz, 0, 0, 1, 0),
         (".shstrtab", 3, 0, 0, 0, 0, 0, 0, 1, 0),
     ]
@@ -478,12 +389,12 @@ def _build_synthetic_elf(corrupt: str | None = None) -> tuple[bytes, str]:
 
     phdrs = b"".join(
         [
-            struct.pack("<IIIIIIII", PT_LOAD, clear_off, clear_addr, clear_addr, clear_sz + copy_sz, 0x100, 5, 4),
-            struct.pack("<IIIIIIII", PT_LOAD, pspr_off, pspr, pspr_lma, pspr_size, pspr_size, 7, 4),
-            struct.pack("<IIIIIIII", PT_LOAD, sdata_off, sdata_vma, sdata_lma, 4, 8, 6, 4),
-            struct.pack("<IIIIIIII", PT_LOAD, sdata3_off, sdata3_vma, sdata3_lma, 4, 8, 6, 4),
-            struct.pack("<IIIIIIII", PT_LOAD, sdata4_off, sdata4_vma, sdata4_lma, 4, 8, 6, 4),
-            struct.pack("<IIIIIIII", PT_LOAD, data_off, data_vma, data_lma, 4, 8, 6, 4),
+            struct.pack("<IIIIIIII", elf32_util.PT_LOAD, clear_off, clear_addr, clear_addr, clear_sz + copy_sz, 0x100, 5, 4),
+            struct.pack("<IIIIIIII", elf32_util.PT_LOAD, pspr_off, pspr, pspr_lma, pspr_size, pspr_size, 7, 4),
+            struct.pack("<IIIIIIII", elf32_util.PT_LOAD, sdata_off, sdata_vma, sdata_lma, 4, 8, 6, 4),
+            struct.pack("<IIIIIIII", elf32_util.PT_LOAD, sdata3_off, sdata3_vma, sdata3_lma, 4, 8, 6, 4),
+            struct.pack("<IIIIIIII", elf32_util.PT_LOAD, sdata4_off, sdata4_vma, sdata4_lma, 4, 8, 6, 4),
+            struct.pack("<IIIIIIII", elf32_util.PT_LOAD, data_off, data_vma, data_lma, 4, 8, 6, 4),
         ]
     )
 
