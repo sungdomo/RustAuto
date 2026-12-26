@@ -50,11 +50,12 @@ resolve_tc_bin() {
 
 TC_BIN="$(resolve_tc_bin)"
 
+EXTRA_FLAGS=()
 case "${TARGET}" in
   tricore-tc162-*) TRIPLE="tricore-unknown-none-eabi"; CPU="tc37x" ;;
   tricore-tc18-*)  TRIPLE="tricore-unknown-none-eabi"; CPU="tc49x" ;;
-  rh850-g3m-*-ccrh)  TRIPLE="rh850-unknown-none-ccrh"; CPU="rh850g3m" ;;
-  rh850-g4mh-*-ccrh) TRIPLE="rh850-unknown-none-ccrh"; CPU="rh850g4mh" ;;
+  rh850-g3m-*-ccrh)  TRIPLE="rh850-unknown-none-eabi"; CPU="rh850g3m";  EXTRA_FLAGS=(-mabi=ccrh) ;;
+  rh850-g4mh-*-ccrh) TRIPLE="rh850-unknown-none-eabi"; CPU="rh850g4mh"; EXTRA_FLAGS=(-mabi=ccrh) ;;
   rh850-g3m-*)     TRIPLE="rh850-unknown-none-eabi";   CPU="rh850g3m" ;;
   rh850-g4mh-*)    TRIPLE="rh850-unknown-none-eabi";   CPU="rh850g4mh" ;;
   *)
@@ -64,10 +65,10 @@ case "${TARGET}" in
 esac
 
 mkdir -p "${OUT_DIR}"
-"${TC_BIN}/clang" --target="${TRIPLE}" -mcpu="${CPU}" \
+"${TC_BIN}/clang" --target="${TRIPLE}" -mcpu="${CPU}" "${EXTRA_FLAGS[@]}" \
   -ffreestanding -O2 -g -Wall -Werror \
   -c "${DEMO_DIR}/csrc/sensor_c.c" -o "${OUT_DIR}/sensor_c.o"
-"${TC_BIN}/clang++" --target="${TRIPLE}" -mcpu="${CPU}" \
+"${TC_BIN}/clang++" --target="${TRIPLE}" -mcpu="${CPU}" "${EXTRA_FLAGS[@]}" \
   -std=c++17 -ffreestanding -fno-exceptions -fno-rtti -O2 -g -Wall -Werror \
   -c "${DEMO_DIR}/csrc/ctrl_cpp.cpp" -o "${OUT_DIR}/ctrl_cpp.o"
 "${TC_BIN}/llvm-ar" rcsD "${OUT_DIR}/libmixed_native.a" \
