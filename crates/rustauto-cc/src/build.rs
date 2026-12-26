@@ -1,7 +1,12 @@
 use std::env;
 use std::fs;
+use std::io::{self, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
 
 use crate::Error;
 use crate::toolchain::Toolchain;
@@ -16,6 +21,22 @@ enum SourceLang {
 struct SourceInput {
     path: PathBuf,
     lang: SourceLang,
+}
+
+#[derive(Debug)]
+struct CompileJob {
+    index: usize,
+    program: PathBuf,
+    args: Vec<String>,
+    input: PathBuf,
+    output: PathBuf,
+}
+
+#[derive(Debug)]
+struct JobOutcome {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    error: Option<Error>,
 }
 
 /// Builder for compiling freestanding C and C++ sources and archiving them with `llvm-ar rcsD`.
@@ -35,6 +56,7 @@ pub struct Build<'a> {
     thin_lto: bool,
     out_dir: Option<PathBuf>,
     emit_cargo_directives: bool,
+    jobs: Option<usize>,
 }
 
 impl<'a> Build<'a> {
@@ -55,6 +77,7 @@ impl<'a> Build<'a> {
             thin_lto: false,
             out_dir: None,
             emit_cargo_directives: true,
+            jobs: None,
         }
     }
 
@@ -173,6 +196,15 @@ impl<'a> Build<'a> {
         self
     }
 
+    /// Override the maximum number of concurrent compiler invocations.
+    ///
+    /// When unset, `Build::compile` reads Cargo's `NUM_JOBS` environment variable,
+    /// then falls back to `std::thread::available_parallelism()`, and finally `1`.
+    pub fn jobs(&mut self, jobs: usize) -> &mut Self {
+        self.jobs = Some(jobs);
+        self
+    }
+
     /// Return the resolved compiler flags for a C or C++ source file (excluding `-c <src> -o <obj>`).
     pub fn compile_args_for(&self, is_cpp: bool) -> Vec<String> {
         let mut args = self.toolchain.target().base_clang_args();
@@ -212,6 +244,20 @@ impl<'a> Build<'a> {
     /// Compile all registered C/C++ sources, archive them into `lib<lib_name>.a` with
     /// `llvm-ar rcsD`, and emit Cargo rerun and link directives.
     pub fn compile(&self, lib_name: &str) -> Result<PathBuf, Error> {
+        let mut stderr = io::stderr().lock();
+        self.compile_with_env_and_stderr(lib_name, |key| env::var(key).ok(), &mut stderr)
+    }
+
+    pub(crate) fn compile_with_env_and_stderr<F, W>(
+        &self,
+        lib_name: &str,
+        get_env: F,
+        stderr_out: &mut W,
+    ) -> Result<PathBuf, Error>
+    where
+        F: Fn(&str) -> Option<String>,
+        W: Write,
+    {
         if self.sources.is_empty() {
             return Err(Error::InvalidConfig(
                 "rustauto_cc::Build::compile called with no C or C++ source files".to_string(),
@@ -225,9 +271,7 @@ impl<'a> Build<'a> {
 
         let out_dir = match &self.out_dir {
             Some(dir) => dir.clone(),
-            None => {
-                PathBuf::from(env::var("OUT_DIR").map_err(|_| Error::MissingEnvVar("OUT_DIR"))?)
-            }
+            None => PathBuf::from(get_env("OUT_DIR").ok_or(Error::MissingEnvVar("OUT_DIR"))?),
         };
         fs::create_dir_all(&out_dir).map_err(|source| Error::Io {
             context: format!("creating output directory '{}'", out_dir.display()),
@@ -245,6 +289,7 @@ impl<'a> Build<'a> {
             }
         }
 
+        let mut compile_jobs = Vec::with_capacity(self.sources.len());
         let mut objects = Vec::with_capacity(self.sources.len());
         for (idx, src) in self.sources.iter().enumerate() {
             let stem = src
@@ -257,19 +302,27 @@ impl<'a> Build<'a> {
                 SourceLang::C => ("clang", false),
                 SourceLang::Cpp => ("clang++", true),
             };
-            let args = self.compile_args_for(is_cpp);
-            run_tool(
-                &self.toolchain.tool(compiler),
-                &args,
-                &[
-                    "-c".to_string(),
-                    src.path.display().to_string(),
-                    "-o".to_string(),
-                    obj_path.display().to_string(),
-                ],
-            )?;
+            compile_jobs.push(CompileJob {
+                index: idx,
+                program: self.toolchain.tool(compiler),
+                args: self.compile_args_for(is_cpp),
+                input: src.path.clone(),
+                output: obj_path.clone(),
+            });
             objects.push(obj_path);
         }
+
+        let num_jobs_env = get_env("NUM_JOBS");
+        let available = thread::available_parallelism().ok().map(NonZeroUsize::get);
+        let worker_count = resolve_worker_count(
+            self.jobs,
+            num_jobs_env.as_deref(),
+            available,
+            compile_jobs.len(),
+        );
+
+        let outcomes = execute_compile_jobs(&compile_jobs, worker_count);
+        flush_outcomes(outcomes, stderr_out)?;
 
         let archive_path = out_dir.join(format!("lib{lib_name}.a"));
         if archive_path.exists() {
@@ -291,6 +344,128 @@ impl<'a> Build<'a> {
 
         Ok(archive_path)
     }
+}
+
+pub(crate) fn resolve_worker_count(
+    explicit_jobs: Option<usize>,
+    num_jobs_env: Option<&str>,
+    available_parallelism: Option<usize>,
+    source_count: usize,
+) -> usize {
+    let parsed_env_jobs = num_jobs_env
+        .and_then(|val| val.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0);
+    let requested = explicit_jobs
+        .or(parsed_env_jobs)
+        .or(available_parallelism)
+        .unwrap_or(1);
+    requested.clamp(1, source_count.max(1))
+}
+
+fn execute_compile_jobs(jobs: &[CompileJob], worker_count: usize) -> Vec<Option<JobOutcome>> {
+    if worker_count <= 1 {
+        let mut outcomes: Vec<Option<JobOutcome>> = (0..jobs.len()).map(|_| None).collect();
+        for job in jobs {
+            let outcome = run_compile_job(job);
+            let failed = outcome.error.is_some();
+            outcomes[job.index] = Some(outcome);
+            if failed {
+                break;
+            }
+        }
+        return outcomes;
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let outcomes: Mutex<Vec<Option<JobOutcome>>> =
+        Mutex::new((0..jobs.len()).map(|_| None).collect());
+
+    thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                loop {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= jobs.len() {
+                        break;
+                    }
+                    let job = &jobs[idx];
+                    let outcome = run_compile_job(job);
+                    if outcome.error.is_some() {
+                        stop.store(true, Ordering::Release);
+                    }
+                    outcomes.lock().unwrap_or_else(|e| e.into_inner())[job.index] = Some(outcome);
+                }
+            });
+        }
+    });
+
+    outcomes.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
+fn run_compile_job(job: &CompileJob) -> JobOutcome {
+    let output = Command::new(&job.program)
+        .args(&job.args)
+        .arg("-c")
+        .arg(&job.input)
+        .arg("-o")
+        .arg(&job.output)
+        .output();
+
+    match output {
+        Ok(out) => {
+            let error = if out.status.success() {
+                None
+            } else {
+                Some(Error::CommandFailed {
+                    program: job.program.clone(),
+                    status_code: out.status.code(),
+                })
+            };
+            JobOutcome {
+                stdout: out.stdout,
+                stderr: out.stderr,
+                error,
+            }
+        }
+        Err(source) => JobOutcome {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            error: Some(Error::CommandSpawn {
+                program: job.program.clone(),
+                source,
+            }),
+        },
+    }
+}
+
+fn flush_outcomes<W: Write>(
+    outcomes: Vec<Option<JobOutcome>>,
+    stderr_out: &mut W,
+) -> Result<(), Error> {
+    let mut first_error = None;
+    for outcome in outcomes.into_iter().flatten() {
+        if !outcome.stdout.is_empty() {
+            let _ = stderr_out.write_all(&outcome.stdout);
+        }
+        if !outcome.stderr.is_empty() {
+            let _ = stderr_out.write_all(&outcome.stderr);
+        }
+        if first_error.is_none()
+            && let Some(err) = outcome.error
+        {
+            first_error = Some(err);
+        }
+    }
+    let _ = stderr_out.flush();
+
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn run_tool(program: &Path, args: &[String], tail: &[String]) -> Result<(), Error> {
