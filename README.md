@@ -192,7 +192,7 @@ make hil-u2b24e hil-u2b24e-ext hil-u2b24e-hv
 
 ```text
 RustAuto/
-├── Cargo.toml                  # Offline host workspace (8 host crates + 4 excluded target crates)
+├── Cargo.toml                  # Offline host workspace (9 host crates + 4 excluded target crates)
 ├── Makefile                    # Entry-point Makefile (includes mk/*.mk fragments)
 ├── mk/
 │   ├── common.mk               # Shared toolchain variables, target lists, Make macros & BSP startup
@@ -219,6 +219,7 @@ RustAuto/
 │   ├── rustauto-qemu-runner/   # Live qemu-system-tricore TC37x execution harness
 │   ├── rustauto-stack-analyzer/# Static worst-case stack, CSA & call-graph analyzer
 │   ├── rustauto-profile/       # Safe no_std LLVM Raw Profile v10 MC/DC buffer & streaming API
+│   ├── rustauto-bmhd/          # Zero-dep no_std AURIX TC3xx/TC4xx UCB BMHD CRC32 generator
 │   ├── cargo-rustauto-cov/     # Zero-dep Cargo MC/DC instrumentation & reporting CLI
 │   ├── rustauto-cc/            # Build-script crate for C/C++ compilation, llvm-ar & bindgen FFI
 │   ├── rustauto-atomic64/      # no_std 64-bit software atomics library (excluded target crate)

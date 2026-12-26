@@ -1,3 +1,4 @@
+	/* Multi-PE Flash startup for Renesas RH850/U2x (PE0..PE3, G4MH) */
 	.include "bsp/common/rh850_vectors.inc"
 
 	.section .text._start,"ax",@progbits
@@ -5,7 +6,7 @@
 	.p2align 2
 	.type _start,@function
 _start:
-	/* Lockstep-safe GPR initialization (U2B HW UM Table 3.259). */
+	/* Lockstep-safe GPR initialization BEFORE any PEID branch (U2B HW UM Table 3.259). */
 	mov r0, r1
 	mov r0, r2
 	mov r0, r3
@@ -63,7 +64,7 @@ _start:
 	ldsr r0, 18, 2		/* RBIP */
 	synci
 
-	/* Zero-initialize Local RAM for ECC consistency (covers .bss and .stack). */
+	/* Zero-initialize this PE's self-mapped Local RAM (0xFDE00000) for ECC safety. */
 	mov __LRAM_BEGIN, r7
 	mov __LRAM_END, r8
 .Lecc_loop:
@@ -74,11 +75,30 @@ _start:
 	jr .Lecc_loop
 .Lecc_done:
 
-	/* Set stack pointer and Small Data Area global pointer after Local RAM ECC init. */
+	/* Initialize stack pointer (r3) and CC-RH cstart.asm base registers (r4=gp, r5=tp, r30=ep). */
 	mov __STACK_BEGIN, r3
 	mov __gp, r4
+	mov __tp, r5
+	mov __ep, r30
 
-	/* Copy initialized .data words from __DATA_LMA to __DATA_BEGIN..__DATA_END. */
+	/* Dispatch on PEID (SR0, 2) after lockstep-safe register and Local RAM ECC init. */
+	stsr 0, r6, 2		/* PEID */
+	andi 7, r6, r6
+	cmp 0, r6
+	be .Lpe0
+	cmp 1, r6
+	be .Lpe1
+	cmp 2, r6
+	be .Lpe2
+	cmp 3, r6
+	be .Lpe3
+	jr _halt
+
+.Lpe0:
+	/* Opt-in watchdog policy hook (weak no-op by default for safety compliance). */
+	jarl _rustauto_watchdog_init, r31
+
+	/* Copy initialized .data/.sdata words from __DATA_LMA to __DATA_BEGIN..__DATA_END. */
 	mov __DATA_LMA, r6
 	mov __DATA_BEGIN, r7
 	mov __DATA_END, r8
@@ -92,13 +112,90 @@ _start:
 	jr .Ldata_loop
 .Ldata_done:
 
+	/* Copy shared Cluster RAM initialized data from __SHARED_DATA_LMA. */
+	mov __SHARED_DATA_LMA, r6
+	mov __SHARED_DATA_BEGIN, r7
+	mov __SHARED_DATA_END, r8
+.Lshared_data_loop:
+	cmp r8, r7
+	bnl .Lshared_data_done
+	ld.w 0[r6], r9
+	st.w r9, 0[r7]
+	addi 4, r6, r6
+	addi 4, r7, r7
+	jr .Lshared_data_loop
+.Lshared_data_done:
+
+	/* Zero shared Cluster RAM .shared_bss. */
+	mov __SHARED_BSS_BEGIN, r7
+	mov __SHARED_BSS_END, r8
+.Lshared_bss_loop:
+	cmp r8, r7
+	bnl .Lshared_bss_done
+	st.w r0, 0[r7]
+	addi 4, r7, r7
+	jr .Lshared_bss_loop
+.Lshared_bss_done:
+
 .ifdef RH850_CCRH
 	jarl _rust_main, r31
 .else
 	jarl rust_main, r31
 .endif
+	jr _halt
+
+.Lpe1:
+.ifdef RH850_CCRH
+	jarl _rust_main_pe1, r31
+.else
+	jarl rust_main_pe1, r31
+.endif
+	jr _halt
+
+.Lpe2:
+.ifdef RH850_CCRH
+	jarl _rust_main_pe2, r31
+.else
+	jarl rust_main_pe2, r31
+.endif
+	jr _halt
+
+.Lpe3:
+.ifdef RH850_CCRH
+	jarl _rust_main_pe3, r31
+.else
+	jarl rust_main_pe3, r31
+.endif
+
 	.globl _halt
 _halt:
 	halt
 	jr _halt
 	.size _start, . - _start
+
+	/* Weak opt-in watchdog hook and default secondary-PE halt stubs. */
+	.weak _rustauto_watchdog_init
+	.p2align 2
+	.type _rustauto_watchdog_init,@function
+_rustauto_watchdog_init:
+	jmp [r31]
+
+.ifdef RH850_CCRH
+	.weak _rust_main_pe1
+	.weak _rust_main_pe2
+	.weak _rust_main_pe3
+	.p2align 2
+_rust_main_pe1:
+_rust_main_pe2:
+_rust_main_pe3:
+	jr _halt
+.else
+	.weak rust_main_pe1
+	.weak rust_main_pe2
+	.weak rust_main_pe3
+	.p2align 2
+rust_main_pe1:
+rust_main_pe2:
+rust_main_pe3:
+	jr _halt
+.endif

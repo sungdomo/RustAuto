@@ -7,6 +7,7 @@ members = [
     "crates/rustauto-qemu-runner",
     "crates/rustauto-stack-analyzer",
     "crates/rustauto-profile",
+    "crates/rustauto-bmhd",
     "crates/cargo-rustauto-cov",
     "crates/rustauto-cc",
 ]

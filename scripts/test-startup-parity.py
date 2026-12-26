@@ -127,7 +127,9 @@ LINKER_SCRIPT_SPECS = [
         "ram_only": False,
         "has_copy_table": True,
         "has_clear_table": True,
-        "has_pspr_code": False,
+        "has_pspr_code": True,
+        "multicore_flash": True,
+        "is_illd": True,
     },
     {
         "path": "bsp/tricore-tc4xx/memory.x",
@@ -196,7 +198,9 @@ LINKER_SCRIPT_SPECS = [
         "ram_only": False,
         "has_copy_table": True,
         "has_clear_table": True,
-        "has_pspr_code": False,
+        "has_pspr_code": True,
+        "multicore_flash": True,
+        "is_illd": True,
     },
     {
         "path": "runtime/c/ld/tricore_default.ld",
@@ -332,6 +336,35 @@ def verify_static_contracts(root: Path) -> None:
                 assert "__PSPR_BEGIN" in cleaned and "__PSPR_END" in cleaned, (
                     f"{spec['path']}: missing __PSPR_BEGIN/__PSPR_END"
                 )
+            if spec.get("is_illd"):
+                assert "LOADADDR(__llvm_prf_data)" in cleaned, (
+                    f"{spec['path']}: __copy_table missing __llvm_prf_data"
+                )
+                assert "ADDR(__llvm_prf_cnts)" in cleaned and "ADDR(__llvm_prf_bits)" in cleaned, (
+                    f"{spec['path']}: __clear_table missing __llvm_prf_cnts/__llvm_prf_bits"
+                )
+                trap_pos = cleaned.find(".traptab_tc0")
+                int_pos = cleaned.find(".inttab_tc0")
+                assert 0 <= trap_pos < int_pos, (
+                    f"{spec['path']}: .traptab_tc0 must precede .inttab_tc0"
+                )
+            if spec.get("multicore_flash") or spec["path"] in (
+                "bsp/tricore-tc3xx/memory.x",
+                "bsp/tricore-tc4xx/memory.x",
+            ):
+                for region in (
+                    "UCB_BMHD0_ORIG",
+                    "DSPR1",
+                    "DSPR5",
+                    "PSPR1",
+                    "PSPR5",
+                    "DLMU0",
+                    "DLMU5",
+                ):
+                    assert region in cleaned, f"{spec['path']}: missing multi-core/UCB region {region}"
+                assert "> UCB_BMHD0_ORIG" in cleaned, (
+                    f"{spec['path']}: .bmhd_0 must be placed in UCB_BMHD0_ORIG"
+                )
             for sym in (
                 "_SMALL_DATA_",
                 "_SMALL_DATA2_",
@@ -392,6 +425,24 @@ def verify_static_contracts(root: Path) -> None:
                 f"{rel_path}: RAM-HIL startup must not invoke tricore_run_copy_table"
             )
         assert f"call {entry_sym}" in src, f"{rel_path}: missing call {entry_sym}"
+        if rel_path in ("bsp/tricore-tc3xx/start.s", "bsp/tricore-tc4xx/start.s"):
+            for req in (
+                "mfcr d15, 0xFE1C",
+                "tricore_set_isp",
+                "tricore_run_init_array",
+                ".weak _rustauto_watchdog_init",
+                ".weak rust_main_core1",
+                ".weak rust_main_core5",
+            ):
+                assert req in src, f"{rel_path}: missing multi-core Flash startup contract {req}"
+            if "tc4xx" in rel_path:
+                assert "tricore_init_vectors_tc4xx" in src, (
+                    f"{rel_path}: missing TC4xx BHV vector setup"
+                )
+            else:
+                assert "tricore_init_vectors_tc3xx" in src, (
+                    f"{rel_path}: missing TC3xx BTV/BIV vector setup"
+                )
         if has_debug_halt:
             assert re.search(r"^\s*debug\s*$", src, re.M), f"{rel_path}: missing debug in _halt"
         for forbidden in ("0xD000", "0x0040", "0x005E", "0x007E", "0x0060", "0x0080"):
@@ -444,6 +495,20 @@ def verify_static_contracts(root: Path) -> None:
             f"{rel_path}: lockstep-safe GPR initialization missing"
         )
         assert f"jarl {entry_sym}, r31" in src, f"{rel_path}: missing jarl {entry_sym}, r31"
+        if rel_path == "bsp/rh850-u2x/start.s":
+            for req in (
+                "stsr 0, r6, 2",
+                "mov __gp, r4",
+                "mov __tp, r5",
+                "mov __ep, r30",
+                ".weak _rustauto_watchdog_init",
+                ".weak rust_main_pe1",
+                ".weak rust_main_pe3",
+            ):
+                assert req in src, f"{rel_path}: missing RH850 multi-PE/CC-RH startup contract {req}"
+            assert src.index("ldsr r0, 18, 2") < src.index("stsr 0, r6, 2"), (
+                f"{rel_path}: PEID dispatch must occur after lockstep-safe register init"
+            )
         if has_lram_ecc:
             assert "__LRAM_BEGIN" in src and "__LRAM_END" in src, (
                 f"{rel_path}: missing Local RAM ECC zeroing"
