@@ -225,6 +225,20 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::STACKRESTORE, MVT::Other, Expand);
   setOperationAction(ISD::PREFETCH, MVT::Other, Expand);
 
+  static constexpr unsigned FPExpandOps[] = {
+      ISD::FCOPYSIGN,     ISD::FREM,           ISD::FSQRT,
+      ISD::FSIN,          ISD::FCOS,           ISD::FSINCOS,
+      ISD::FPOW,          ISD::FPOWI,          ISD::FLOG,
+      ISD::FLOG2,         ISD::FLOG10,         ISD::FEXP,
+      ISD::FEXP2,         ISD::FFLOOR,         ISD::FCEIL,
+      ISD::FTRUNC,        ISD::FRINT,          ISD::FNEARBYINT,
+      ISD::FROUND,        ISD::FROUNDEVEN,     ISD::FMINIMUM,
+      ISD::FMAXIMUM,      ISD::FP_TO_SINT_SAT, ISD::FP_TO_UINT_SAT,
+      ISD::IS_FPCLASS,    ISD::LRINT,          ISD::LLRINT,
+      ISD::LROUND,        ISD::LLROUND,        ISD::FCANONICALIZE,
+      ISD::FLDEXP,        ISD::FFREXP,
+  };
+
   if (STI.hasFPU()) {
     setOperationAction(ISD::ConstantFP, MVT::f32, Expand);
     setOperationAction(ISD::FADD, MVT::f32, Legal);
@@ -277,19 +291,7 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
       setOperationAction(ISD::FMAXNUM, MVT::f32, Legal);
     }
 
-    for (unsigned Opc :
-         {ISD::FCOPYSIGN,
-          ISD::FREM,          ISD::FSQRT,        ISD::FSIN,
-          ISD::FCOS,          ISD::FSINCOS,      ISD::FPOW,
-          ISD::FPOWI,         ISD::FLOG,         ISD::FLOG2,
-          ISD::FLOG10,        ISD::FEXP,         ISD::FEXP2,
-          ISD::FFLOOR,        ISD::FCEIL,        ISD::FTRUNC,
-          ISD::FRINT,         ISD::FNEARBYINT,   ISD::FROUND,
-          ISD::FROUNDEVEN,    ISD::FMINIMUM,     ISD::FMAXIMUM,
-          ISD::FP_TO_SINT_SAT, ISD::FP_TO_UINT_SAT, ISD::IS_FPCLASS,
-          ISD::LRINT,         ISD::LLRINT,       ISD::LROUND,
-          ISD::LLROUND,       ISD::FCANONICALIZE, ISD::FLDEXP,
-          ISD::FFREXP})
+    for (unsigned Opc : FPExpandOps)
       setOperationAction(Opc, MVT::f32, Expand);
 
     if (!STI.hasTC18()) {
@@ -323,19 +325,7 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
     setOperationAction(ISD::SELECT_CC, MVT::f64, Expand);
     setOperationAction(ISD::BITCAST, MVT::f64, Expand);
 
-    for (unsigned Opc :
-         {ISD::FCOPYSIGN,
-          ISD::FREM,          ISD::FSQRT,        ISD::FSIN,
-          ISD::FCOS,          ISD::FSINCOS,      ISD::FPOW,
-          ISD::FPOWI,         ISD::FLOG,         ISD::FLOG2,
-          ISD::FLOG10,        ISD::FEXP,         ISD::FEXP2,
-          ISD::FFLOOR,        ISD::FCEIL,        ISD::FTRUNC,
-          ISD::FRINT,         ISD::FNEARBYINT,   ISD::FROUND,
-          ISD::FROUNDEVEN,    ISD::FMINIMUM,     ISD::FMAXIMUM,
-          ISD::FP_TO_SINT_SAT, ISD::FP_TO_UINT_SAT, ISD::IS_FPCLASS,
-          ISD::LRINT,         ISD::LLRINT,       ISD::LROUND,
-          ISD::LLROUND,       ISD::FCANONICALIZE, ISD::FLDEXP,
-          ISD::FFREXP})
+    for (unsigned Opc : FPExpandOps)
       setOperationAction(Opc, MVT::f64, Expand);
   }
 }
@@ -786,12 +776,13 @@ SDValue TriCoreTargetLowering::LowerDYNAMIC_STACKALLOC(
   return DAG.getMergeValues({NewSP, Chain}, dl);
 }
 
-SDValue TriCoreTargetLowering::LowerF32SETCC(SDValue LHS, SDValue RHS,
+SDValue TriCoreTargetLowering::LowerFPSETCC(TriCoreISD::NodeType CmpOpc,
+                                            SDValue LHS, SDValue RHS,
                                             ISD::CondCode CC, MVT ResVT,
                                             const SDLoc &dl,
                                             SelectionDAG &DAG) const {
-  // TriCore cmp.f bitmask: bit 0 (1) = LT, bit 1 (2) = EQ,
-  //                        bit 2 (4) = GT, bit 3 (8) = UNORD.
+  // TriCore cmp.f / cmp.df bitmask: bit 0 (1) = LT, bit 1 (2) = EQ,
+  //                                 bit 2 (4) = GT, bit 3 (8) = UNORD.
   uint32_t MaskBits = 0;
   switch (CC) {
   case ISD::SETFALSE:
@@ -849,82 +840,10 @@ SDValue TriCoreTargetLowering::LowerF32SETCC(SDValue LHS, SDValue RHS,
     MaskBits = 0xD;
     break;
   default:
-    llvm_unreachable("Unsupported float CondCode in TriCore");
+    llvm_unreachable("Unsupported floating-point CondCode in TriCore");
   }
 
-  SDValue CmpBits = DAG.getNode(TriCoreISD::FCMP, dl, MVT::i32, LHS, RHS);
-  SDValue Masked = DAG.getNode(ISD::AND, dl, MVT::i32, CmpBits,
-                               DAG.getConstant(MaskBits, dl, MVT::i32));
-  return DAG.getNode(TriCoreISD::SETCC, dl, ResVT,
-                     DAG.getConstant(ISD::SETNE, dl, MVT::i32), Masked,
-                     DAG.getConstant(0, dl, MVT::i32));
-}
-
-SDValue TriCoreTargetLowering::LowerF64SETCC(SDValue LHS, SDValue RHS,
-                                            ISD::CondCode CC, MVT ResVT,
-                                            const SDLoc &dl,
-                                            SelectionDAG &DAG) const {
-  uint32_t MaskBits = 0;
-  switch (CC) {
-  case ISD::SETFALSE:
-  case ISD::SETFALSE2:
-    return DAG.getConstant(0, dl, ResVT);
-  case ISD::SETTRUE:
-  case ISD::SETTRUE2:
-    return DAG.getConstant(1, dl, ResVT);
-  case ISD::SETOEQ:
-  case ISD::SETEQ:
-    MaskBits = 0x2;
-    break;
-  case ISD::SETOGT:
-  case ISD::SETGT:
-    MaskBits = 0x4;
-    break;
-  case ISD::SETOGE:
-  case ISD::SETGE:
-    MaskBits = 0x6;
-    break;
-  case ISD::SETOLT:
-  case ISD::SETLT:
-    MaskBits = 0x1;
-    break;
-  case ISD::SETOLE:
-  case ISD::SETLE:
-    MaskBits = 0x3;
-    break;
-  case ISD::SETONE:
-    MaskBits = 0x5;
-    break;
-  case ISD::SETO:
-    MaskBits = 0x7;
-    break;
-  case ISD::SETUO:
-    MaskBits = 0x8;
-    break;
-  case ISD::SETUEQ:
-    MaskBits = 0xA;
-    break;
-  case ISD::SETUGT:
-    MaskBits = 0xC;
-    break;
-  case ISD::SETUGE:
-    MaskBits = 0xE;
-    break;
-  case ISD::SETULT:
-    MaskBits = 0x9;
-    break;
-  case ISD::SETULE:
-    MaskBits = 0xB;
-    break;
-  case ISD::SETUNE:
-  case ISD::SETNE:
-    MaskBits = 0xD;
-    break;
-  default:
-    llvm_unreachable("Unsupported double CondCode in TriCore");
-  }
-
-  SDValue CmpBits = DAG.getNode(TriCoreISD::DFCMP, dl, MVT::i32, LHS, RHS);
+  SDValue CmpBits = DAG.getNode(CmpOpc, dl, MVT::i32, LHS, RHS);
   SDValue Masked = DAG.getNode(ISD::AND, dl, MVT::i32, CmpBits,
                                DAG.getConstant(MaskBits, dl, MVT::i32));
   return DAG.getNode(TriCoreISD::SETCC, dl, ResVT,
@@ -941,9 +860,10 @@ SDValue TriCoreTargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   SDLoc dl(Op);
 
   if (LHS.getValueType() == MVT::f32 || LHS.getValueType() == MVT::f64) {
-    SDValue Cond = (LHS.getValueType() == MVT::f64)
-                       ? LowerF64SETCC(LHS, RHS, CC, MVT::i32, dl, DAG)
-                       : LowerF32SETCC(LHS, RHS, CC, MVT::i32, dl, DAG);
+    TriCoreISD::NodeType CmpOpc = (LHS.getValueType() == MVT::f64)
+                                      ? TriCoreISD::DFCMP
+                                      : TriCoreISD::FCMP;
+    SDValue Cond = LowerFPSETCC(CmpOpc, LHS, RHS, CC, MVT::i32, dl, DAG);
     return DAG.getNode(TriCoreISD::BR_CC, dl, MVT::Other, Chain,
                        DAG.getConstant(ISD::SETNE, dl, MVT::i32), Cond,
                        DAG.getConstant(0, dl, MVT::i32), Dest);
@@ -982,9 +902,9 @@ SDValue TriCoreTargetLowering::LowerSETCC(SDValue Op, SelectionDAG &DAG) const {
   MVT VT = Op.getSimpleValueType();
 
   if (LHS.getValueType() == MVT::f32)
-    return LowerF32SETCC(LHS, RHS, CC, VT, dl, DAG);
+    return LowerFPSETCC(TriCoreISD::FCMP, LHS, RHS, CC, VT, dl, DAG);
   if (LHS.getValueType() == MVT::f64)
-    return LowerF64SETCC(LHS, RHS, CC, VT, dl, DAG);
+    return LowerFPSETCC(TriCoreISD::DFCMP, LHS, RHS, CC, VT, dl, DAG);
 
   bool Invert = false;
   switch (CC) {

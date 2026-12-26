@@ -90,10 +90,9 @@ public:
 private:
   SDValue LowerBR_CC(SDValue Op, SelectionDAG &DAG) const;
   SDValue LowerSETCC(SDValue Op, SelectionDAG &DAG) const;
-  SDValue LowerF32SETCC(SDValue LHS, SDValue RHS, ISD::CondCode CC, MVT ResVT,
-                        const SDLoc &dl, SelectionDAG &DAG) const;
-  SDValue LowerF64SETCC(SDValue LHS, SDValue RHS, ISD::CondCode CC, MVT ResVT,
-                        const SDLoc &dl, SelectionDAG &DAG) const;
+  SDValue LowerFPSETCC(TriCoreISD::NodeType CmpOpc, SDValue LHS, SDValue RHS,
+                       ISD::CondCode CC, MVT ResVT, const SDLoc &dl,
+                       SelectionDAG &DAG) const;
   SDValue LowerGlobalAddress(SDValue Op, SelectionDAG &DAG) const;
   SDValue LowerConstantPool(SDValue Op, SelectionDAG &DAG) const;
   SDValue LowerExternalSymbol(SDValue Op, SelectionDAG &DAG) const;
