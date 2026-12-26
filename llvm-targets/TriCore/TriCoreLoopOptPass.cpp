@@ -15,6 +15,7 @@
 #include "MCTargetDesc/TriCoreMCTargetDesc.h"
 #include "TriCore.h"
 #include "TriCoreInstrInfo.h"
+#include "TriCoreMachineFunctionInfo.h"
 #include "TriCoreRegisterInfo.h"
 #include "TriCoreSubtarget.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -333,7 +334,15 @@ private:
                            const LivePhysRegs &LivePreSuccs,
                            const SmallSet<Register, 4> &Claimed,
                            const TargetRegisterInfo *TRI) const {
+    bool RestrictToUpperContext = false;
+    if (MF.getFunction().hasFnAttribute("interrupt")) {
+      const auto *TMFI = MF.getInfo<TriCoreMachineFunctionInfo>();
+      RestrictToUpperContext = !TMFI->getNeedsLowerContextSave().value_or(true);
+    }
     for (MCPhysReg R : AllocatableAddrOrder) {
+      if (RestrictToUpperContext && R != TriCore::A12 && R != TriCore::A13 &&
+          R != TriCore::A14 && R != TriCore::A15)
+        continue;
       if (MF.getRegInfo().isReserved(R))
         continue;
       if (Claimed.count(R))

@@ -15,6 +15,7 @@
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/TargetFrameLowering.h"
+#include "llvm/IR/Function.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
 #include <algorithm>
@@ -64,6 +65,35 @@ TriCoreRegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   return Reserved;
 }
 
+unsigned TriCoreRegisterInfo::getFrameIndexBolOpcode(unsigned Opc) {
+  switch (Opc) {
+  case TriCore::LEA32:
+    return TriCore::LEA32_bol;
+  case TriCore::LD32_w:
+    return TriCore::LD32_w_bol;
+  case TriCore::LD32_b:
+    return TriCore::LD32_b_bol;
+  case TriCore::LD32_bu:
+    return TriCore::LD32_bu_bol;
+  case TriCore::LD32_h:
+    return TriCore::LD32_h_bol;
+  case TriCore::LD32_hu:
+    return TriCore::LD32_hu_bol;
+  case TriCore::ST32_w:
+    return TriCore::ST32_w_bol;
+  case TriCore::ST32_b:
+    return TriCore::ST32_b_bol;
+  case TriCore::ST32_h:
+    return TriCore::ST32_h_bol;
+  case TriCore::LD32_a:
+    return TriCore::LD32_a_bol;
+  case TriCore::ST32_a:
+    return TriCore::ST32_a_bol;
+  default:
+    return 0;
+  }
+}
+
 bool TriCoreRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
                                               int SPAdj, unsigned FIOperandNum,
                                               RegScavenger *RS) const {
@@ -86,45 +116,7 @@ bool TriCoreRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
 
   const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
   if (isInt<16>(Offset)) {
-    unsigned BolOpc = 0;
-    switch (MI.getOpcode()) {
-    case TriCore::LEA32:
-      BolOpc = TriCore::LEA32_bol;
-      break;
-    case TriCore::LD32_w:
-      BolOpc = TriCore::LD32_w_bol;
-      break;
-    case TriCore::LD32_b:
-      BolOpc = TriCore::LD32_b_bol;
-      break;
-    case TriCore::LD32_bu:
-      BolOpc = TriCore::LD32_bu_bol;
-      break;
-    case TriCore::LD32_h:
-      BolOpc = TriCore::LD32_h_bol;
-      break;
-    case TriCore::LD32_hu:
-      BolOpc = TriCore::LD32_hu_bol;
-      break;
-    case TriCore::ST32_w:
-      BolOpc = TriCore::ST32_w_bol;
-      break;
-    case TriCore::ST32_b:
-      BolOpc = TriCore::ST32_b_bol;
-      break;
-    case TriCore::ST32_h:
-      BolOpc = TriCore::ST32_h_bol;
-      break;
-    case TriCore::LD32_a:
-      BolOpc = TriCore::LD32_a_bol;
-      break;
-    case TriCore::ST32_a:
-      BolOpc = TriCore::ST32_a_bol;
-      break;
-    default:
-      break;
-    }
-    if (BolOpc) {
+    if (unsigned BolOpc = getFrameIndexBolOpcode(MI.getOpcode())) {
       MI.setDesc(TII.get(BolOpc));
       MI.getOperand(FIOperandNum).ChangeToRegister(getFrameRegister(MF), false);
       MI.getOperand(FIOperandNum + 1).ChangeToImmediate(Offset);
@@ -320,6 +312,42 @@ bool TriCoreRegisterInfo::getRegAllocationHints(
       }
     }
     addHint(TriCore::A15, A15Score);
+  }
+
+  // In interrupt/trap/hypervisor handlers, prefer hardware-saved upper-context
+  // registers ahead of lower-context registers so leaf handlers can elide
+  // `svlcx`/`rslcx`. Keep any scored D15/A15 16-bit density hints first.
+  if (!BaseHard && MF.getFunction().hasFnAttribute("interrupt")) {
+    auto appendUpperHints = [&](ArrayRef<MCPhysReg> Regs) {
+      for (MCPhysReg Reg : Regs) {
+        if (HasFP && (Reg == TriCore::A14 || Reg == TriCore::P14))
+          continue;
+        if (llvm::is_contained(Order, Reg) && !llvm::is_contained(Hints, Reg))
+          Hints.push_back(Reg);
+      }
+    };
+    if (RC == &TriCore::DataRegsRegClass) {
+      static const MCPhysReg UpperData[] = {
+          TriCore::D8,  TriCore::D9,  TriCore::D10, TriCore::D11,
+          TriCore::D12, TriCore::D13, TriCore::D14, TriCore::D15,
+      };
+      appendUpperHints(UpperData);
+    } else if (RC == &TriCore::AddrRegsRegClass) {
+      static const MCPhysReg UpperAddr[] = {
+          TriCore::A12, TriCore::A13, TriCore::A14, TriCore::A15,
+      };
+      appendUpperHints(UpperAddr);
+    } else if (RC == &TriCore::ExtRegsRegClass) {
+      static const MCPhysReg UpperExt[] = {
+          TriCore::E8, TriCore::E10, TriCore::E12, TriCore::E14,
+      };
+      appendUpperHints(UpperExt);
+    } else if (RC == &TriCore::PairAddrRegsRegClass) {
+      static const MCPhysReg UpperPairAddr[] = {
+          TriCore::P12, TriCore::P14,
+      };
+      appendUpperHints(UpperPairAddr);
+    }
   }
 
   return BaseHard;

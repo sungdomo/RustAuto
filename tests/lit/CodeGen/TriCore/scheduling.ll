@@ -97,19 +97,35 @@ define i32 @test_postra_spills_and_frame(i32 %a, i32 %b, i32 %c, i32 %d) {
   ret i32 %s8
 }
 
-; Interrupt handler must keep svlcx first and rslcx immediately before rfe.
+; Leaf interrupt handler elides svlcx/rslcx and returns via rfe.
+define void @test_isr_leaf(ptr %p) "interrupt"="isr" {
+; TC18-LABEL: test_isr_leaf:
+; TC18-NOT: svlcx
+; TC18: st.w
+; TC18-NOT: rslcx
+; TC18: rfe
+; TC162-LABEL: test_isr_leaf:
+; TC162-NOT: svlcx
+; TC162: st.w
+; TC162-NOT: rslcx
+; TC162: rfe
+  store volatile i32 42, ptr %p, align 4
+  ret void
+}
+
+; Non-leaf interrupt handler must keep svlcx first and rslcx immediately before rfe.
 define void @test_isr_barrier(ptr %p) "interrupt"="isr" {
 ; TC18-LABEL: test_isr_barrier:
 ; TC18: svlcx
-; TC18: st.w
+; TC18: call use_ptr
 ; TC18: rslcx
 ; TC18: rfe
 ; TC162-LABEL: test_isr_barrier:
 ; TC162: svlcx
-; TC162: st.w
+; TC162: call use_ptr
 ; TC162: rslcx
 ; TC162: rfe
-  store volatile i32 42, ptr %p, align 4
+  call void @use_ptr(ptr %p)
   ret void
 }
 

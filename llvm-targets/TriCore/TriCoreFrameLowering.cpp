@@ -6,6 +6,8 @@
 
 #include "TriCoreFrameLowering.h"
 #include "MCTargetDesc/TriCoreMCTargetDesc.h"
+#include "TriCoreMachineFunctionInfo.h"
+#include "TriCoreRegisterInfo.h"
 #include "TriCoreSubtarget.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
@@ -13,6 +15,7 @@
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/IR/Function.h"
 #include "llvm/MC/MCDwarf.h"
+#include "llvm/Support/MathExtras.h"
 
 using namespace llvm;
 
@@ -29,6 +32,91 @@ static TriCoreIntKind getTriCoreInterruptKind(const MachineFunction &MF) {
   if (Val == "hv")
     return TriCoreIntKind::HV;
   return TriCoreIntKind::ISR;
+}
+
+static bool isLowerContextReg(MCRegister Reg, const TargetRegisterInfo *TRI) {
+  static const MCPhysReg LowerRegs[] = {
+      TriCore::D0, TriCore::D1, TriCore::D2, TriCore::D3,
+      TriCore::D4, TriCore::D5, TriCore::D6, TriCore::D7,
+      TriCore::A2, TriCore::A3, TriCore::A4, TriCore::A5,
+      TriCore::A6, TriCore::A7,
+  };
+  for (MCPhysReg LowerReg : LowerRegs) {
+    if (TRI->regsOverlap(Reg, LowerReg))
+      return true;
+  }
+  return false;
+}
+
+static bool clobbersLowerContextReg(const MachineOperand &MO) {
+  static const MCPhysReg LowerRegs[] = {
+      TriCore::D0, TriCore::D1, TriCore::D2, TriCore::D3,
+      TriCore::D4, TriCore::D5, TriCore::D6, TriCore::D7,
+      TriCore::A2, TriCore::A3, TriCore::A4, TriCore::A5,
+      TriCore::A6, TriCore::A7, TriCore::E0, TriCore::E2,
+      TriCore::E4, TriCore::E6, TriCore::P2, TriCore::P4,
+      TriCore::P6,
+  };
+  for (MCPhysReg LowerReg : LowerRegs) {
+    if (MO.clobbersPhysReg(LowerReg))
+      return true;
+  }
+  return false;
+}
+
+bool TriCoreFrameLowering::needsLowerContextSave(
+    const MachineFunction &MF) const {
+  if (getTriCoreInterruptKind(MF) == TriCoreIntKind::None)
+    return false;
+
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  if (MFI.hasCalls() || MFI.hasVarSizedObjects())
+    return true;
+
+  const TargetRegisterInfo *TRI = ST.getRegisterInfo();
+  const bool UseFP = hasFP(MF);
+  const int64_t StackSize = static_cast<int64_t>(MFI.getStackSize());
+
+  for (const MachineBasicBlock &MBB : MF) {
+    for (const MachineInstr &MI : MBB) {
+      if (MI.isDebugInstr() || MI.isMetaInstruction())
+        continue;
+      if (MI.isInlineAsm() || MI.isCall())
+        return true;
+
+      for (unsigned Idx = 0, E = MI.getNumOperands(); Idx < E; ++Idx) {
+        const MachineOperand &MO = MI.getOperand(Idx);
+        if (MO.isReg()) {
+          if (!MO.isDef())
+            continue;
+          Register Reg = MO.getReg();
+          if (!Reg)
+            continue;
+          if (!Reg.isPhysical() || isLowerContextReg(Reg.asMCReg(), TRI))
+            return true;
+        } else if (MO.isRegMask()) {
+          if (clobbersLowerContextReg(MO))
+            return true;
+        } else if (MO.isFI()) {
+          if (Idx + 1 >= E || !MI.getOperand(Idx + 1).isImm())
+            return true;
+          int FrameIndex = MO.getIndex();
+          int64_t Offset =
+              MFI.getObjectOffset(FrameIndex) + MI.getOperand(Idx + 1).getImm();
+          if (!UseFP)
+            Offset += StackSize;
+          if (isInt<10>(Offset))
+            continue;
+          if (isInt<16>(Offset) &&
+              TriCoreRegisterInfo::getFrameIndexBolOpcode(MI.getOpcode()) != 0)
+            continue;
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
 }
 
 bool TriCoreFrameLowering::hasFPImpl(const MachineFunction &MF) const {
@@ -84,9 +172,15 @@ void TriCoreFrameLowering::emitPrologue(MachineFunction &MF,
   TriCoreIntKind IntKind = getTriCoreInterruptKind(MF);
 
   // Interrupt/trap/hypervisor handlers save the lower context via `svlcx`
-  // before touching D0..D7/A2..A7; upper context is saved by hardware on entry.
-  if (IntKind != TriCoreIntKind::None)
-    BuildMI(MBB, MBBI, DL, TII->get(TriCore::SVLCX32));
+  // only when the handler may modify D0..D7/A2..A7 (or clobber A3 during
+  // frame index elimination); upper context is saved by hardware on entry.
+  if (IntKind != TriCoreIntKind::None) {
+    bool SaveLowerContext = needsLowerContextSave(MF);
+    MF.getInfo<TriCoreMachineFunctionInfo>()->setNeedsLowerContextSave(
+        SaveLowerContext);
+    if (SaveLowerContext)
+      BuildMI(MBB, MBBI, DL, TII->get(TriCore::SVLCX32));
+  }
 
   MachineFrameInfo &MFI = MF.getFrameInfo();
   uint64_t StackSize = MFI.getStackSize();
@@ -175,7 +269,11 @@ void TriCoreFrameLowering::emitEpilogue(MachineFunction &MF,
   }
 
   if (IntKind != TriCoreIntKind::None) {
-    BuildMI(MBB, MBBI, DL, TII->get(TriCore::RSLCX32));
+    const auto *TMFI = MF.getInfo<TriCoreMachineFunctionInfo>();
+    bool SaveLowerContext =
+        TMFI->getNeedsLowerContextSave().value_or(needsLowerContextSave(MF));
+    if (SaveLowerContext)
+      BuildMI(MBB, MBBI, DL, TII->get(TriCore::RSLCX32));
     if (MBBI != MBB.end() && MBBI->getOpcode() == TriCore::RET16) {
       unsigned RetOpc =
           (IntKind == TriCoreIntKind::HV && ST.hasHV()) ? TriCore::RFH32
