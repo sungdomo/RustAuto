@@ -2,9 +2,16 @@ use rustauto_stack_analyzer::{
     AnalyzerConfig, IsrSpec, analyze_elf_with_config, parse_config_json, parse_indirect_bounds,
     render_csv, render_dot, render_json, render_sarif,
 };
+use rustauto_targets::cli::{
+    ArgParser, ArgToken, EXIT_ERROR, EXIT_OK, EXIT_USAGE, print_arg_error, print_help,
+    print_version,
+};
 use std::env;
 use std::fs;
 use std::process;
+
+const TOOL_NAME: &str = "rustauto-stack-analyzer";
+const USAGE_LINE: &str = "rustauto-stack-analyzer <elf32> [OPTIONS]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliArgs {
@@ -18,13 +25,14 @@ struct CliArgs {
     dot_path: Option<String>,
     csv_path: Option<String>,
     sarif_path: Option<String>,
-    strict: bool,
+    strict: Option<bool>,
     as_json: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CliOutcome {
     Help,
+    Version,
     Run(Box<CliArgs>),
 }
 
@@ -36,7 +44,7 @@ Static worst-case stack-usage, TriCore CSA frame, and call-graph analyzer
 for TriCore (EM_TRICORE) and RH850 (EM_V800) ELF32 binaries.
 
 Arguments:
-  <elf32>                   Path to ELF32 object or executable
+  <elf32>                   Path to ELF32 object or executable (use '--' before paths starting with '-')
 
 Options:
   --config <file.json>      Load JSON analyzer configuration manifest
@@ -49,26 +57,16 @@ Options:
   --csv <path>              Write deterministic CSV audit report to <path>
   --sarif <path>            Write deterministic SARIF 2.1.0 audit report to <path>
   --strict                  Fail on recursion, unresolved indirect calls, unknown or dynamic frames
+  --no-strict               Disable strict mode (overrides 'strict: true' from --config)
   --json                    Emit machine-readable JSON report to stdout
   -h, --help                Print this help message and exit 0
+  -V, --version             Print version information and exit 0
 
 Exit codes:
-  0  Analysis passed (or --help displayed)
+  0  Analysis passed (or --help / --version displayed)
   1  File, config, symbol validation, strict, or budget error
   2  Invalid command-line arguments
 "
-}
-
-fn next_value<'a>(
-    args: &'a [String],
-    i: &mut usize,
-    flag: &str,
-    expected: &str,
-) -> Result<&'a str, String> {
-    *i += 1;
-    args.get(*i)
-        .map(String::as_str)
-        .ok_or_else(|| format!("missing value for {flag} (expected {expected})"))
 }
 
 fn parse_cli_args(args: &[String]) -> Result<CliOutcome, String> {
@@ -86,22 +84,45 @@ fn parse_cli_args(args: &[String]) -> Result<CliOutcome, String> {
     let mut dot_path: Option<String> = None;
     let mut csv_path: Option<String> = None;
     let mut sarif_path: Option<String> = None;
-    let mut strict = false;
+    let mut strict: Option<bool> = None;
     let mut as_json = false;
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--help" | "-h" => return Ok(CliOutcome::Help),
-            "--config" => {
-                config_path =
-                    Some(next_value(args, &mut i, "--config", "<file.json>")?.to_string());
+    let mut parser = ArgParser::new(args);
+    while let Some(token) = parser.next_token() {
+        match token {
+            ArgToken::Flag { name, inline_value } if ArgParser::is_help_flag(name) => {
+                ArgParser::reject_value(name, inline_value)?;
+                return Ok(CliOutcome::Help);
             }
-            "--entry" => {
-                entries.push(next_value(args, &mut i, "--entry", "<sym>")?.to_string());
+            ArgToken::Flag { name, inline_value } if ArgParser::is_version_flag(name) => {
+                ArgParser::reject_value(name, inline_value)?;
+                return Ok(CliOutcome::Version);
             }
-            "--isr" => {
-                let spec = next_value(args, &mut i, "--isr", "<sym>:<prio>")?;
+            ArgToken::Flag {
+                name: "--config",
+                inline_value,
+            } => {
+                config_path = Some(
+                    parser
+                        .take_value("--config", inline_value, Some("<file.json>"))?
+                        .to_string(),
+                );
+            }
+            ArgToken::Flag {
+                name: "--entry",
+                inline_value,
+            } => {
+                entries.push(
+                    parser
+                        .take_value("--entry", inline_value, Some("<sym>"))?
+                        .to_string(),
+                );
+            }
+            ArgToken::Flag {
+                name: "--isr",
+                inline_value,
+            } => {
+                let spec = parser.take_value("--isr", inline_value, Some("<sym>:<prio>"))?;
                 let Some((sym, prio_s)) = spec.split_once(':') else {
                     return Err(format!(
                         "invalid --isr value '{spec}': expected '<sym>:<prio>'"
@@ -122,39 +143,91 @@ fn parse_cli_args(args: &[String]) -> Result<CliOutcome, String> {
                     priority,
                 });
             }
-            "--max-stack" => {
-                let v = next_value(args, &mut i, "--max-stack", "<bytes>")?;
+            ArgToken::Flag {
+                name: "--max-stack",
+                inline_value,
+            } => {
+                let v = parser.take_value("--max-stack", inline_value, Some("<bytes>"))?;
                 let parsed: u64 = v.parse().map_err(|_| {
                     format!("invalid --max-stack value '{v}': expected non-negative integer")
                 })?;
                 max_stack = Some(parsed);
             }
-            "--max-csa" => {
-                let v = next_value(args, &mut i, "--max-csa", "<frames>")?;
+            ArgToken::Flag {
+                name: "--max-csa",
+                inline_value,
+            } => {
+                let v = parser.take_value("--max-csa", inline_value, Some("<frames>"))?;
                 let parsed: u64 = v.parse().map_err(|_| {
                     format!("invalid --max-csa value '{v}': expected non-negative integer")
                 })?;
                 max_csa = Some(parsed);
             }
-            "--indirect-calls" => {
-                indirect_path =
-                    Some(next_value(args, &mut i, "--indirect-calls", "<file>")?.to_string());
+            ArgToken::Flag {
+                name: "--indirect-calls",
+                inline_value,
+            } => {
+                indirect_path = Some(
+                    parser
+                        .take_value("--indirect-calls", inline_value, Some("<file>"))?
+                        .to_string(),
+                );
             }
-            "--dot" => {
-                dot_path = Some(next_value(args, &mut i, "--dot", "<path>")?.to_string());
+            ArgToken::Flag {
+                name: "--dot",
+                inline_value,
+            } => {
+                dot_path = Some(
+                    parser
+                        .take_value("--dot", inline_value, Some("<path>"))?
+                        .to_string(),
+                );
             }
-            "--csv" => {
-                csv_path = Some(next_value(args, &mut i, "--csv", "<path>")?.to_string());
+            ArgToken::Flag {
+                name: "--csv",
+                inline_value,
+            } => {
+                csv_path = Some(
+                    parser
+                        .take_value("--csv", inline_value, Some("<path>"))?
+                        .to_string(),
+                );
             }
-            "--sarif" => {
-                sarif_path = Some(next_value(args, &mut i, "--sarif", "<path>")?.to_string());
+            ArgToken::Flag {
+                name: "--sarif",
+                inline_value,
+            } => {
+                sarif_path = Some(
+                    parser
+                        .take_value("--sarif", inline_value, Some("<path>"))?
+                        .to_string(),
+                );
             }
-            "--strict" => strict = true,
-            "--json" => as_json = true,
-            other if other.starts_with('-') => {
-                return Err(format!("unknown flag '{other}'"));
+            ArgToken::Flag {
+                name: "--strict",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--strict", inline_value)?;
+                strict = Some(true);
             }
-            other => {
+            ArgToken::Flag {
+                name: "--no-strict",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--no-strict", inline_value)?;
+                strict = Some(false);
+            }
+            ArgToken::Flag {
+                name: "--json",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--json", inline_value)?;
+                as_json = true;
+            }
+            ArgToken::Flag { name, .. } => {
+                return Err(format!("unknown flag '{name}'"));
+            }
+            ArgToken::Positional(other) => {
                 if let Some(existing) = &elf_path {
                     return Err(format!(
                         "unexpected positional argument '{other}' (ELF path already set to '{existing}')"
@@ -163,7 +236,6 @@ fn parse_cli_args(args: &[String]) -> Result<CliOutcome, String> {
                 elf_path = Some(other.to_string());
             }
         }
-        i += 1;
     }
 
     let Some(elf_path) = elf_path else {
@@ -198,15 +270,17 @@ fn main() {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     let cli = match parse_cli_args(&raw_args) {
         Ok(CliOutcome::Help) => {
-            print!("{}", help_text());
-            return;
+            print_help(help_text());
+            process::exit(EXIT_OK);
+        }
+        Ok(CliOutcome::Version) => {
+            print_version(TOOL_NAME, env!("CARGO_PKG_VERSION"));
+            process::exit(EXIT_OK);
         }
         Ok(CliOutcome::Run(cli)) => cli,
         Err(msg) => {
-            eprintln!("error: {msg}");
-            eprintln!("Usage: rustauto-stack-analyzer <elf32> [OPTIONS]");
-            eprintln!("Try 'rustauto-stack-analyzer --help' for more information.");
-            process::exit(2);
+            print_arg_error(TOOL_NAME, &msg, USAGE_LINE);
+            process::exit(EXIT_USAGE);
         }
     };
 
@@ -252,7 +326,9 @@ fn main() {
     if cli.max_csa.is_some() {
         cfg.max_csa = cli.max_csa;
     }
-    cfg.strict |= cli.strict;
+    if let Some(strict) = cli.strict {
+        cfg.strict = strict;
+    }
 
     let report = analyze_elf_with_config(&bytes, &cfg).unwrap_or_else(|e| {
         eprintln!("analysis error: {e}");
@@ -403,7 +479,7 @@ fn main() {
         }
     }
     if failed {
-        process::exit(1);
+        process::exit(EXIT_ERROR);
     }
 }
 
@@ -423,8 +499,12 @@ mod tests {
             parse_cli_args(&s(&["app.elf", "--help"])),
             Ok(CliOutcome::Help)
         );
+        assert_eq!(parse_cli_args(&s(&["--version"])), Ok(CliOutcome::Version));
+        assert_eq!(parse_cli_args(&s(&["-V"])), Ok(CliOutcome::Version));
         assert!(help_text().contains("--max-stack"));
         assert!(help_text().contains("--strict"));
+        assert!(help_text().contains("--no-strict"));
+        assert!(help_text().contains("--version"));
     }
 
     #[test]
@@ -470,8 +550,49 @@ mod tests {
                 dot_path: Some("out.dot".to_string()),
                 csv_path: Some("out.csv".to_string()),
                 sarif_path: Some("out.sarif".to_string()),
-                strict: true,
+                strict: Some(true),
                 as_json: true,
+            }))
+        );
+    }
+
+    #[test]
+    fn test_parse_cli_equals_flags_no_strict_and_double_dash() {
+        let out = parse_cli_args(&s(&[
+            "--config=cfg.json",
+            "--entry=rust_main",
+            "--isr=isr_fast:8",
+            "--max-stack=1024",
+            "--max-csa=6",
+            "--indirect-calls=ind.txt",
+            "--dot=out.dot",
+            "--csv=out.csv",
+            "--sarif=out.sarif",
+            "--strict",
+            "--no-strict",
+            "--",
+            "-weird.elf",
+        ]))
+        .unwrap();
+
+        assert_eq!(
+            out,
+            CliOutcome::Run(Box::new(CliArgs {
+                elf_path: "-weird.elf".to_string(),
+                config_path: Some("cfg.json".to_string()),
+                entries: vec!["rust_main".to_string()],
+                isrs: vec![IsrSpec {
+                    symbol: "isr_fast".to_string(),
+                    priority: 8,
+                }],
+                max_stack: Some(1024),
+                max_csa: Some(6),
+                indirect_path: Some("ind.txt".to_string()),
+                dot_path: Some("out.dot".to_string()),
+                csv_path: Some("out.csv".to_string()),
+                sarif_path: Some("out.sarif".to_string()),
+                strict: Some(false),
+                as_json: false,
             }))
         );
     }

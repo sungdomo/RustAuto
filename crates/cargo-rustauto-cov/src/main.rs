@@ -1,19 +1,18 @@
 use cargo_rustauto_cov::{
-    CoverageReport, RunnerKind, ThresholdVerdict, build_cargo_mcdc, discover_toolchain,
-    evaluate_thresholds, extract_profile_qemu, extract_profile_winidea, list_elf32_sections,
-    parse_args, reassemble_chunks, render_json_report, run_llvm_coverage_pipeline, usage_text,
+    CliAction, CliConfig, CoverageReport, RunnerKind, ThresholdVerdict, build_cargo_mcdc,
+    discover_toolchain, evaluate_thresholds, extract_profile_qemu, extract_profile_winidea,
+    list_elf32_sections, parse_cli_args, reassemble_chunks, render_json_report,
+    run_llvm_coverage_pipeline, usage_text,
 };
+use rustauto_targets::cli::{EXIT_OK, EXIT_USAGE, print_arg_error, print_help, print_version};
 use std::env;
 use std::fs;
 use std::process;
 
-fn run() -> Result<i32, String> {
-    let raw_args: Vec<String> = env::args().skip(1).collect();
-    let Some(cfg) = parse_args(&raw_args)? else {
-        println!("{}", usage_text());
-        return Ok(0);
-    };
+const TOOL_NAME: &str = "cargo-rustauto-cov";
+const USAGE_LINE: &str = "cargo-rustauto-cov [OPTIONS]";
 
+fn run(cfg: &CliConfig) -> Result<i32, String> {
     let tc = discover_toolchain(cfg.toolchain_dir.as_deref());
     fs::create_dir_all(&cfg.out_dir)
         .map_err(|e| format!("failed to create {}: {e}", cfg.out_dir.display()))?;
@@ -21,7 +20,7 @@ fn run() -> Result<i32, String> {
     // 1. Obtain ELF (either build with Cargo + stabilized `-C instrument-coverage=mcdc`, or reuse `--elf`).
     let elf = match &cfg.elf {
         Some(path) => path.clone(),
-        None => build_cargo_mcdc(&cfg, &tc)?,
+        None => build_cargo_mcdc(cfg, &tc)?,
     };
 
     // 2. Build-only mode: verify ELF32 structure and LLVM profile sections cleanly.
@@ -85,10 +84,10 @@ fn run() -> Result<i32, String> {
         let out_p = cfg.out_dir.join("coverage.profraw");
         match cfg.runner {
             RunnerKind::Qemu => {
-                extract_profile_qemu(&elf, &out_p, &cfg, &tc)?;
+                extract_profile_qemu(&elf, &out_p, cfg, &tc)?;
             }
             RunnerKind::WinIdea => {
-                extract_profile_winidea(&elf, &out_p, &cfg, &tc)?;
+                extract_profile_winidea(&elf, &out_p, cfg, &tc)?;
             }
             RunnerKind::None => unreachable!(),
         }
@@ -143,11 +142,28 @@ fn run() -> Result<i32, String> {
 }
 
 fn main() {
-    match run() {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let cfg = match parse_cli_args(&raw_args) {
+        Ok(CliAction::Help) => {
+            print_help(usage_text());
+            process::exit(EXIT_OK);
+        }
+        Ok(CliAction::Version) => {
+            print_version(TOOL_NAME, env!("CARGO_PKG_VERSION"));
+            process::exit(EXIT_OK);
+        }
+        Ok(CliAction::Run(cfg)) => cfg,
+        Err(err) => {
+            print_arg_error(TOOL_NAME, &err, USAGE_LINE);
+            process::exit(EXIT_USAGE);
+        }
+    };
+
+    match run(&cfg) {
         Ok(code) => process::exit(code),
         Err(err) => {
             eprintln!("cargo-rustauto-cov error: {err}");
-            process::exit(2);
+            process::exit(EXIT_USAGE);
         }
     }
 }

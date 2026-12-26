@@ -526,3 +526,74 @@ fn cli_enforces_elf_budgets_and_writes_csv_and_sarif() {
         String::from_utf8_lossy(&out_ok.stderr)
     );
 }
+
+#[test]
+fn cli_version_writes_to_stdout_and_exits_zero() {
+    for flag in ["-V", "--version"] {
+        let out = Command::new(bin_path()).arg(flag).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "flag={flag}");
+        assert!(
+            out.stderr.is_empty(),
+            "expected empty stderr for {flag}, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(&format!(
+                "rustauto-stack-analyzer {}",
+                env!("CARGO_PKG_VERSION")
+            )),
+            "stdout={stdout}"
+        );
+    }
+}
+
+#[test]
+fn cli_equals_flags_no_strict_and_double_dash_hyphen_elf() {
+    // Build an ELF with an unknown frame so strict mode would fail.
+    let mut elf = MiniElf::new(EM_TRICORE);
+    elf.add_func("rust_main", &[0x00, 0x90]); // Unknown frame
+    let elf_dir =
+        std::env::temp_dir().join(format!("rustauto_stack_hyphen_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&elf_dir);
+    fs::create_dir_all(&elf_dir).unwrap();
+    let elf_path = elf_dir.join("-weird.elf");
+    let cfg_path = elf_dir.join("strict_cfg.json");
+    fs::write(&elf_path, elf.build()).unwrap();
+    fs::write(&cfg_path, r#"{"entries":["rust_main"],"strict":true}"#).unwrap();
+
+    // Without --no-strict, config's strict: true causes failure.
+    let out_strict = Command::new(bin_path())
+        .current_dir(&elf_dir)
+        .arg(format!("--config={}", cfg_path.display()))
+        .arg("--max-stack=1024")
+        .arg("--")
+        .arg("-weird.elf")
+        .output()
+        .unwrap();
+    assert_eq!(out_strict.status.code(), Some(1));
+
+    // With --no-strict, config's strict: true is overridden and analysis succeeds.
+    let out_no_strict = Command::new(bin_path())
+        .current_dir(&elf_dir)
+        .arg(format!("--config={}", cfg_path.display()))
+        .arg("--max-stack=1024")
+        .arg("--no-strict")
+        .arg("--")
+        .arg("-weird.elf")
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&elf_dir);
+
+    assert_eq!(
+        out_no_strict.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_no_strict.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out_no_strict.stdout);
+    assert!(
+        stdout.contains("rustauto-stack-analyzer:"),
+        "stdout={stdout}"
+    );
+}

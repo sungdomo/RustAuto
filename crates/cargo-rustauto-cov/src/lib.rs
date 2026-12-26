@@ -1,3 +1,4 @@
+use rustauto_targets::cli::{ArgParser, ArgToken};
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
@@ -180,7 +181,15 @@ pub fn usage_text() -> &'static str {
        --json                         Print machine-readable JSON report to stdout\n\
        --json-out <path>              Write machine-readable JSON report to file\n\
        --ignore-filename-regex <re>   Skip files matching regex in llvm-cov report (repeatable)\n\
-       -h, --help                     Print this help message"
+       -h, --help                     Print this help message\n\
+       -V, --version                  Print version information"
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CliAction {
+    Help,
+    Version,
+    Run(Box<CliConfig>),
 }
 
 fn parse_u32_hex_or_dec(s: &str) -> Result<u32, String> {
@@ -192,7 +201,7 @@ fn parse_u32_hex_or_dec(s: &str) -> Result<u32, String> {
     }
 }
 
-pub fn parse_args(raw_args: &[String]) -> Result<Option<CliConfig>, String> {
+pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
     let mut cfg = CliConfig::default();
     let mut args = raw_args;
     // When invoked as `cargo rustauto-cov ...`, Cargo inserts `"rustauto-cov"` as args[0].
@@ -200,32 +209,101 @@ pub fn parse_args(raw_args: &[String]) -> Result<Option<CliConfig>, String> {
         args = &args[1..];
     }
 
-    let mut i = 0;
-    while i < args.len() {
-        let flag = args[i].as_str();
-        let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
-            *idx += 1;
-            args.get(*idx)
-                .cloned()
-                .ok_or_else(|| format!("missing value for {name}"))
-        };
-        match flag {
-            "-h" | "--help" => return Ok(None),
-            "--manifest-path" => cfg.manifest_path = Some(PathBuf::from(next_val(&mut i, flag)?)),
-            "--bin" => cfg.bin = Some(next_val(&mut i, flag)?),
-            "--target" => cfg.target = next_val(&mut i, flag)?,
-            "--features" => cfg.features.push(next_val(&mut i, flag)?),
-            "--no-default-features" => cfg.no_default_features = true,
-            "--release" => cfg.release = true,
-            "--elf" => cfg.elf = Some(PathBuf::from(next_val(&mut i, flag)?)),
-            "--profraw" => cfg.profraw = Some(PathBuf::from(next_val(&mut i, flag)?)),
-            "--reassemble-chunks" => {
-                cfg.reassemble_chunks
-                    .push(PathBuf::from(next_val(&mut i, flag)?));
+    let mut parser = ArgParser::new(args);
+    while let Some(token) = parser.next_token() {
+        match token {
+            ArgToken::Flag { name, inline_value } if ArgParser::is_help_flag(name) => {
+                ArgParser::reject_value(name, inline_value)?;
+                return Ok(CliAction::Help);
             }
-            "--runner" => {
-                let v = next_val(&mut i, flag)?;
-                cfg.runner = match v.as_str() {
+            ArgToken::Flag { name, inline_value } if ArgParser::is_version_flag(name) => {
+                ArgParser::reject_value(name, inline_value)?;
+                return Ok(CliAction::Version);
+            }
+            ArgToken::Flag {
+                name: "--manifest-path",
+                inline_value,
+            } => {
+                cfg.manifest_path = Some(PathBuf::from(parser.take_value(
+                    "--manifest-path",
+                    inline_value,
+                    None,
+                )?));
+            }
+            ArgToken::Flag {
+                name: "--bin",
+                inline_value,
+            } => {
+                cfg.bin = Some(parser.take_value("--bin", inline_value, None)?.to_string());
+            }
+            ArgToken::Flag {
+                name: "--target",
+                inline_value,
+            } => {
+                cfg.target = parser
+                    .take_value("--target", inline_value, None)?
+                    .to_string();
+            }
+            ArgToken::Flag {
+                name: "--features",
+                inline_value,
+            } => {
+                cfg.features.push(
+                    parser
+                        .take_value("--features", inline_value, None)?
+                        .to_string(),
+                );
+            }
+            ArgToken::Flag {
+                name: "--no-default-features",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--no-default-features", inline_value)?;
+                cfg.no_default_features = true;
+            }
+            ArgToken::Flag {
+                name: "--release",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--release", inline_value)?;
+                cfg.release = true;
+            }
+            ArgToken::Flag {
+                name: "--elf",
+                inline_value,
+            } => {
+                cfg.elf = Some(PathBuf::from(parser.take_value(
+                    "--elf",
+                    inline_value,
+                    None,
+                )?));
+            }
+            ArgToken::Flag {
+                name: "--profraw",
+                inline_value,
+            } => {
+                cfg.profraw = Some(PathBuf::from(parser.take_value(
+                    "--profraw",
+                    inline_value,
+                    None,
+                )?));
+            }
+            ArgToken::Flag {
+                name: "--reassemble-chunks",
+                inline_value,
+            } => {
+                cfg.reassemble_chunks.push(PathBuf::from(parser.take_value(
+                    "--reassemble-chunks",
+                    inline_value,
+                    None,
+                )?));
+            }
+            ArgToken::Flag {
+                name: "--runner",
+                inline_value,
+            } => {
+                let v = parser.take_value("--runner", inline_value, None)?;
+                cfg.runner = match v {
                     "qemu" => RunnerKind::Qemu,
                     "winidea" => RunnerKind::WinIdea,
                     "none" => RunnerKind::None,
@@ -236,65 +314,191 @@ pub fn parse_args(raw_args: &[String]) -> Result<Option<CliConfig>, String> {
                     }
                 };
             }
-            "--build-only" => cfg.runner = RunnerKind::None,
-            "--qemu-bin" => cfg.qemu_bin = next_val(&mut i, flag)?,
-            "--qemu-cpu" => cfg.qemu_cpu = next_val(&mut i, flag)?,
-            "--halt-symbol" => cfg.halt_symbol = next_val(&mut i, flag)?,
-            "--buf-symbol" => cfg.buf_symbol = next_val(&mut i, flag)?,
-            "--toolchain-dir" => cfg.toolchain_dir = Some(PathBuf::from(next_val(&mut i, flag)?)),
-            "--out-dir" => cfg.out_dir = PathBuf::from(next_val(&mut i, flag)?),
-            "--min-mcdc" => {
-                let v = next_val(&mut i, flag)?;
+            ArgToken::Flag {
+                name: "--build-only",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--build-only", inline_value)?;
+                cfg.runner = RunnerKind::None;
+            }
+            ArgToken::Flag {
+                name: "--qemu-bin",
+                inline_value,
+            } => {
+                cfg.qemu_bin = parser
+                    .take_value("--qemu-bin", inline_value, None)?
+                    .to_string();
+            }
+            ArgToken::Flag {
+                name: "--qemu-cpu",
+                inline_value,
+            } => {
+                cfg.qemu_cpu = parser
+                    .take_value("--qemu-cpu", inline_value, None)?
+                    .to_string();
+            }
+            ArgToken::Flag {
+                name: "--halt-symbol",
+                inline_value,
+            } => {
+                cfg.halt_symbol = parser
+                    .take_value("--halt-symbol", inline_value, None)?
+                    .to_string();
+            }
+            ArgToken::Flag {
+                name: "--buf-symbol",
+                inline_value,
+            } => {
+                cfg.buf_symbol = parser
+                    .take_value("--buf-symbol", inline_value, None)?
+                    .to_string();
+            }
+            ArgToken::Flag {
+                name: "--toolchain-dir",
+                inline_value,
+            } => {
+                cfg.toolchain_dir = Some(PathBuf::from(parser.take_value(
+                    "--toolchain-dir",
+                    inline_value,
+                    None,
+                )?));
+            }
+            ArgToken::Flag {
+                name: "--out-dir",
+                inline_value,
+            } => {
+                cfg.out_dir = PathBuf::from(parser.take_value("--out-dir", inline_value, None)?);
+            }
+            ArgToken::Flag {
+                name: "--min-mcdc",
+                inline_value,
+            } => {
+                let v = parser.take_value("--min-mcdc", inline_value, None)?;
                 cfg.thresholds.min_mcdc = v
                     .parse::<f64>()
                     .map_err(|e| format!("invalid --min-mcdc '{v}': {e}"))?;
             }
-            "--min-branch" => {
-                let v = next_val(&mut i, flag)?;
+            ArgToken::Flag {
+                name: "--min-branch",
+                inline_value,
+            } => {
+                let v = parser.take_value("--min-branch", inline_value, None)?;
                 cfg.thresholds.min_branch = Some(
                     v.parse::<f64>()
                         .map_err(|e| format!("invalid --min-branch '{v}': {e}"))?,
                 );
             }
-            "--min-line" => {
-                let v = next_val(&mut i, flag)?;
+            ArgToken::Flag {
+                name: "--min-line",
+                inline_value,
+            } => {
+                let v = parser.take_value("--min-line", inline_value, None)?;
                 cfg.thresholds.min_line = Some(
                     v.parse::<f64>()
                         .map_err(|e| format!("invalid --min-line '{v}': {e}"))?,
                 );
             }
-            "--json" => cfg.json_stdout = true,
-            "--json-out" => cfg.json_out = Some(PathBuf::from(next_val(&mut i, flag)?)),
-            "--ignore-filename-regex" => {
-                cfg.ignore_filename_regex.push(next_val(&mut i, flag)?);
+            ArgToken::Flag {
+                name: "--json",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--json", inline_value)?;
+                cfg.json_stdout = true;
             }
-            "--workspace" => cfg.winidea.workspace = next_val(&mut i, flag)?,
-            "--winidea" => cfg.winidea.winidea_bin = next_val(&mut i, flag)?,
-            "--host" => cfg.winidea.host = next_val(&mut i, flag)?,
-            "--port" => {
-                let v = next_val(&mut i, flag)?;
+            ArgToken::Flag {
+                name: "--json-out",
+                inline_value,
+            } => {
+                cfg.json_out = Some(PathBuf::from(parser.take_value(
+                    "--json-out",
+                    inline_value,
+                    None,
+                )?));
+            }
+            ArgToken::Flag {
+                name: "--ignore-filename-regex",
+                inline_value,
+            } => {
+                cfg.ignore_filename_regex.push(
+                    parser
+                        .take_value("--ignore-filename-regex", inline_value, None)?
+                        .to_string(),
+                );
+            }
+            ArgToken::Flag {
+                name: "--workspace",
+                inline_value,
+            } => {
+                cfg.winidea.workspace = parser
+                    .take_value("--workspace", inline_value, None)?
+                    .to_string();
+            }
+            ArgToken::Flag {
+                name: "--winidea",
+                inline_value,
+            } => {
+                cfg.winidea.winidea_bin = parser
+                    .take_value("--winidea", inline_value, None)?
+                    .to_string();
+            }
+            ArgToken::Flag {
+                name: "--host",
+                inline_value,
+            } => {
+                cfg.winidea.host = parser.take_value("--host", inline_value, None)?.to_string();
+            }
+            ArgToken::Flag {
+                name: "--port",
+                inline_value,
+            } => {
+                let v = parser.take_value("--port", inline_value, None)?;
                 cfg.winidea.port = v
                     .parse::<u16>()
                     .map_err(|e| format!("invalid --port '{v}': {e}"))?;
             }
-            "--mailbox-addr" => {
-                let v = next_val(&mut i, flag)?;
-                cfg.winidea.mailbox_addr = parse_u32_hex_or_dec(&v)?;
+            ArgToken::Flag {
+                name: "--mailbox-addr",
+                inline_value,
+            } => {
+                let v = parser.take_value("--mailbox-addr", inline_value, None)?;
+                cfg.winidea.mailbox_addr = parse_u32_hex_or_dec(v)?;
             }
-            "--timeout-ms" => {
-                let v = next_val(&mut i, flag)?;
+            ArgToken::Flag {
+                name: "--timeout-ms",
+                inline_value,
+            } => {
+                let v = parser.take_value("--timeout-ms", inline_value, None)?;
                 cfg.winidea.timeout_ms = v
                     .parse::<u32>()
                     .map_err(|e| format!("invalid --timeout-ms '{v}': {e}"))?;
             }
-            "--no-launch" => cfg.winidea.launch = false,
-            "--reboot-flash" => cfg.winidea.reboot_flash = true,
-            other => return Err(format!("unrecognized argument: {other}")),
+            ArgToken::Flag {
+                name: "--no-launch",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--no-launch", inline_value)?;
+                cfg.winidea.launch = false;
+            }
+            ArgToken::Flag {
+                name: "--reboot-flash",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--reboot-flash", inline_value)?;
+                cfg.winidea.reboot_flash = true;
+            }
+            ArgToken::Flag { name, .. } => return Err(format!("unrecognized argument: {name}")),
+            ArgToken::Positional(other) => return Err(format!("unrecognized argument: {other}")),
         }
-        i += 1;
     }
 
-    Ok(Some(cfg))
+    Ok(CliAction::Run(Box::new(cfg)))
+}
+
+pub fn parse_args(raw_args: &[String]) -> Result<Option<CliConfig>, String> {
+    match parse_cli_args(raw_args)? {
+        CliAction::Help | CliAction::Version => Ok(None),
+        CliAction::Run(cfg) => Ok(Some(*cfg)),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1306,6 +1510,91 @@ mod tests {
         assert_eq!(cfg.thresholds.min_branch, Some(90.0));
         assert!(cfg.json_stdout);
         assert_eq!(cfg.json_out, Some(PathBuf::from("/tmp/cov.json")));
+    }
+
+    #[test]
+    fn parse_cli_args_supports_equals_syntax_help_and_version() {
+        assert_eq!(parse_cli_args(&svec(&["-h"])), Ok(CliAction::Help));
+        assert_eq!(parse_cli_args(&svec(&["--help"])), Ok(CliAction::Help));
+        assert_eq!(
+            parse_cli_args(&svec(&["rustauto-cov", "--version"])),
+            Ok(CliAction::Version)
+        );
+        assert_eq!(parse_cli_args(&svec(&["-V"])), Ok(CliAction::Version));
+
+        let args = svec(&[
+            "--manifest-path=tests/mcdc/Cargo.toml",
+            "--bin=mcdc-runner",
+            "--target=tricore-tc162-unknown-none-eabi",
+            "--features=streaming",
+            "--elf=/tmp/app.elf",
+            "--profraw=/tmp/app.profraw",
+            "--reassemble-chunks=/tmp/chunks",
+            "--runner=winidea",
+            "--qemu-bin=/usr/bin/qemu",
+            "--qemu-cpu=tc39x",
+            "--halt-symbol=my_halt",
+            "--buf-symbol=my_buf",
+            "--toolchain-dir=/opt/rustauto",
+            "--out-dir=/tmp/out",
+            "--min-mcdc=98.5",
+            "--min-branch=91.0",
+            "--min-line=92.0",
+            "--json-out=/tmp/report.json",
+            "--ignore-filename-regex=tests/.*",
+            "--workspace=/tmp/ws.xjrf",
+            "--winidea=/opt/winidea",
+            "--host=10.0.0.1",
+            "--port=6000",
+            "--mailbox-addr=0x70031000",
+            "--timeout-ms=2500",
+            "--no-launch",
+            "--reboot-flash",
+        ]);
+        let CliAction::Run(cfg) = parse_cli_args(&args).unwrap() else {
+            panic!("expected Run action");
+        };
+        assert_eq!(
+            cfg.manifest_path,
+            Some(PathBuf::from("tests/mcdc/Cargo.toml"))
+        );
+        assert_eq!(cfg.bin.as_deref(), Some("mcdc-runner"));
+        assert_eq!(cfg.target, "tricore-tc162-unknown-none-eabi");
+        assert_eq!(cfg.features, vec!["streaming"]);
+        assert_eq!(cfg.elf, Some(PathBuf::from("/tmp/app.elf")));
+        assert_eq!(cfg.profraw, Some(PathBuf::from("/tmp/app.profraw")));
+        assert_eq!(cfg.reassemble_chunks, vec![PathBuf::from("/tmp/chunks")]);
+        assert_eq!(cfg.runner, RunnerKind::WinIdea);
+        assert_eq!(cfg.qemu_bin, "/usr/bin/qemu");
+        assert_eq!(cfg.qemu_cpu, "tc39x");
+        assert_eq!(cfg.halt_symbol, "my_halt");
+        assert_eq!(cfg.buf_symbol, "my_buf");
+        assert_eq!(cfg.toolchain_dir, Some(PathBuf::from("/opt/rustauto")));
+        assert_eq!(cfg.out_dir, PathBuf::from("/tmp/out"));
+        assert_eq!(cfg.thresholds.min_mcdc, 98.5);
+        assert_eq!(cfg.thresholds.min_branch, Some(91.0));
+        assert_eq!(cfg.thresholds.min_line, Some(92.0));
+        assert_eq!(cfg.json_out, Some(PathBuf::from("/tmp/report.json")));
+        assert_eq!(cfg.ignore_filename_regex, vec!["tests/.*"]);
+        assert_eq!(cfg.winidea.workspace, "/tmp/ws.xjrf");
+        assert_eq!(cfg.winidea.winidea_bin, "/opt/winidea");
+        assert_eq!(cfg.winidea.host, "10.0.0.1");
+        assert_eq!(cfg.winidea.port, 6000);
+        assert_eq!(cfg.winidea.mailbox_addr, 0x7003_1000);
+        assert_eq!(cfg.winidea.timeout_ms, 2500);
+        assert!(!cfg.winidea.launch);
+        assert!(cfg.winidea.reboot_flash);
+
+        assert!(
+            parse_cli_args(&svec(&["--json=true"]))
+                .unwrap_err()
+                .contains("does not take a value")
+        );
+        assert!(
+            parse_cli_args(&svec(&["--", "unexpected"]))
+                .unwrap_err()
+                .contains("unrecognized argument: unexpected")
+        );
     }
 
     #[test]

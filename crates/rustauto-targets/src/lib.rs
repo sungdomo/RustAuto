@@ -1,4 +1,5 @@
 pub mod catalog;
+pub mod cli;
 pub mod json;
 
 use catalog::{allowed_arch_cpu_summary, lookup_arch_cpu};
