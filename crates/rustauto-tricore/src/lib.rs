@@ -267,10 +267,171 @@ pub unsafe fn wait() {
     unsafe { core::arch::asm!("wait", options(nomem, nostack, preserves_flags)) }
 }
 
+/// Execute a no-operation instruction (`nop`).
+#[inline(always)]
+pub fn nop() {
+    unsafe { core::arch::asm!("nop", options(nomem, nostack, preserves_flags)) }
+}
+
 /// Trigger a hardware debug breakpoint event (`debug`).
 #[inline(always)]
 pub fn debug() {
     unsafe { core::arch::asm!("debug", options(nomem, nostack, preserves_flags)) }
+}
+
+/// Atomically swap a 32-bit word in memory with `val` (`swap.w [addr]0, d[a]`),
+/// returning the previous value.
+///
+/// # Safety
+/// `addr` must be a valid, 4-byte aligned, readable and writable pointer for
+/// the duration of the atomic memory access.
+#[inline(always)]
+pub unsafe fn swap(addr: *mut u32, mut val: u32) -> u32 {
+    unsafe {
+        core::arch::asm!(
+            "swap.w [{addr}]0, {val}",
+            addr = in(reg_addr) addr,
+            val = inout(reg_data) val,
+            options(nostack, preserves_flags),
+        );
+    }
+    val
+}
+
+/// Atomically compare a 32-bit word in memory against `cmp` and, if equal,
+/// swap it with `val` (`cmpswap.w [addr]0, E[a]`), returning the previous word
+/// value read from memory.
+///
+/// # Safety
+/// `addr` must be a valid, 4-byte aligned, readable and writable pointer for
+/// the duration of the atomic memory access.
+#[inline(always)]
+pub unsafe fn cmpswap(addr: *mut u32, mut val: u32, cmp: u32) -> u32 {
+    unsafe {
+        core::arch::asm!(
+            "cmpswap.w [{addr}]0, e2",
+            addr = in(reg_addr) addr,
+            inout("d2") val,
+            in("d3") cmp,
+            options(nostack, preserves_flags),
+        );
+    }
+    val
+}
+
+/// Atomically swap masked bits of a 32-bit word in memory (`swapmsk.w [addr]0, E[a]`),
+/// replacing bits where `mask` is `1` with the corresponding bits of `val`, and
+/// returning the previous word value read from memory.
+///
+/// # Safety
+/// `addr` must be a valid, 4-byte aligned, readable and writable pointer for
+/// the duration of the atomic memory access.
+#[inline(always)]
+pub unsafe fn swapmskw(addr: *mut u32, mut val: u32, mask: u32) -> u32 {
+    unsafe {
+        core::arch::asm!(
+            "swapmsk.w [{addr}]0, e2",
+            addr = in(reg_addr) addr,
+            inout("d2") val,
+            in("d3") mask,
+            options(nostack, preserves_flags),
+        );
+    }
+    val
+}
+
+/// Atomically load-modify-store masked bits of a 32-bit word in memory
+/// (`ldmst [addr]0, E[a]`), updating bits where `mask` is `1` with the
+/// corresponding bits of `val`.
+///
+/// # Safety
+/// `addr` must be a valid, 4-byte aligned, readable and writable pointer for
+/// the duration of the atomic memory access.
+#[inline(always)]
+pub unsafe fn ldmst(addr: *mut u32, mask: u32, val: u32) {
+    unsafe {
+        core::arch::asm!(
+            "ldmst [{addr}]0, e2",
+            addr = in(reg_addr) addr,
+            in("d2") val,
+            in("d3") mask,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Atomically update a bitfield of width `BITS` (`0..=31`) starting at bit
+/// `OFFSET` (`0..=31`) in memory with `val` (`imask` + `ldmst`).
+///
+/// # Safety
+/// `addr` must be a valid, 4-byte aligned, readable and writable pointer for
+/// the duration of the atomic memory access.
+#[inline(always)]
+pub unsafe fn imaskldmst<const OFFSET: u8, const BITS: u8>(addr: *mut u32, val: u32) {
+    const {
+        assert!(OFFSET < 32, "imaskldmst OFFSET must be in 0..31");
+        assert!(BITS < 32, "imaskldmst BITS must be in 0..31");
+    }
+    unsafe {
+        core::arch::asm!(
+            "imask e2, {val}, {offset}, {bits}",
+            "ldmst [{addr}]0, e2",
+            val = in(reg_data) val,
+            offset = const OFFSET,
+            bits = const BITS,
+            addr = in(reg_addr) addr,
+            out("d2") _,
+            out("d3") _,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Atomically store a single bit `BVAL` (`0` or `1`) at bit position `BPOS`
+/// (`0..=7`) of the 18-bit TriCore absolute address `ADDR` (`st.t addr, bpos, bval`).
+///
+/// # Safety
+/// `ADDR` must be a valid 18-bit TriCore absolute memory or peripheral address
+/// (`(ADDR & 0x0FFF_C000) == 0`) that is safe to write from the current
+/// privilege level.
+#[inline(always)]
+pub unsafe fn st_t<const ADDR: u32, const BPOS: u8, const BVAL: u8>() {
+    const {
+        assert!(
+            (ADDR & 0x0FFF_C000) == 0,
+            "st.t ADDR must be a valid 18-bit TriCore absolute address"
+        );
+        assert!(BPOS < 8, "st.t BPOS must be in 0..7");
+        assert!(BVAL <= 1, "st.t BVAL must be 0 or 1");
+    }
+    unsafe {
+        core::arch::asm!(
+            "st.t {addr}, {bpos}, {bval}",
+            addr = const ADDR,
+            bpos = const BPOS,
+            bval = const BVAL,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Begin Interrupt Service Routine (`bisr priority`, `0..=255`): save the lower
+/// context, set `ICR.CCPN = PRIORITY`, and enable interrupts (`ICR.IE = 1`).
+///
+/// # Safety
+/// Requires supervisor privilege, a valid CSA free list (`FCX`/`LCX`) with
+/// enough free contexts for the saved lower context, and a matching `rslcx` +
+/// `rfe` epilogue. Setting `ICR.IE = 1` at `PRIORITY` may immediately allow
+/// higher-priority interrupts to preempt execution.
+#[inline(always)]
+pub unsafe fn bisr<const PRIORITY: u8>() {
+    unsafe {
+        core::arch::asm!(
+            "bisr {prio}",
+            prio = const PRIORITY,
+            options(nostack, preserves_flags),
+        );
+    }
 }
 
 /// Raise a TriCore Class-6 System Call trap with Trap Identification Number `TIN` (`0..=511`).
@@ -423,9 +584,23 @@ pub unsafe fn cachea_wi_vm(addr: *const u8) {
 }
 
 /// Generates a hardware interrupt/trap trampoline (`svlcx` + `call` + `rslcx` + `rfe`).
+///
+/// # Safety
+/// - **Handler ABI**: `$handler` must have the exact `extern "C" fn()` signature
+///   (enforced at compile time).
+/// - **No unwinding**: `$handler` must never panic/unwind across the naked ISR
+///   boundary; unwinding out of an interrupt trampoline is immediate undefined
+///   behavior.
+/// - **TriCore CSA setup**: The Context Save Area free list (`FCX`/`LCX`) must
+///   be initialized with enough free CSAs for the hardware upper-context save,
+///   `svlcx`, and any nested calls inside `$handler`, and `BIV`/`BTV` must be
+///   properly configured before interrupts/traps are enabled.
+/// - **Entry contract**: The generated symbol must only be entered via hardware
+///   interrupt or trap vectoring, never called as an ordinary function.
 #[macro_export]
 macro_rules! tricore_isr {
     ($vis:vis $isr:ident => $handler:path) => {
+        const _: extern "C" fn() = $handler;
         #[unsafe(naked)]
         #[unsafe(no_mangle)]
         $vis unsafe extern "C" fn $isr() {
@@ -441,9 +616,24 @@ macro_rules! tricore_isr {
 }
 
 /// Generates a TC1.8 hypervisor trap/interrupt trampoline (`svlcx` + `call` + `rslcx` + `rfh`).
+///
+/// # Safety
+/// - **Handler ABI**: `$handler` must have the exact `extern "C" fn()` signature
+///   (enforced at compile time).
+/// - **No unwinding**: `$handler` must never panic/unwind across the naked ISR
+///   boundary; unwinding out of a hypervisor trampoline is immediate undefined
+///   behavior.
+/// - **TriCore CSA & hypervisor setup**: Requires TC1.8 virtualization (`+hv`)
+///   in hypervisor mode (`rfh`). The Context Save Area free list (`FCX`/`LCX`)
+///   must have sufficient free CSAs for the hardware upper-context save,
+///   `svlcx`, and any nested calls inside `$handler`, and `BHV` must be
+///   configured before hypervisor traps/interrupts are enabled.
+/// - **Entry contract**: The generated symbol must only be entered via TC1.8
+///   hypervisor vectoring, never called as an ordinary function.
 #[macro_export]
 macro_rules! tricore_hv_isr {
     ($vis:vis $isr:ident => $handler:path) => {
+        const _: extern "C" fn() = $handler;
         #[unsafe(naked)]
         #[unsafe(no_mangle)]
         $vis unsafe extern "C" fn $isr() {

@@ -73,7 +73,11 @@ typedef unsigned char Ifx_UReg_8Bit;
 
 IFX_INLINE void __isync(void) { __tricore_isync(); }
 IFX_INLINE void __dsync(void) { __tricore_dsync(); }
+#ifdef __TC18__
+IFX_INLINE void __lsync(void) { __tricore_lsync(); }
+#endif /* __TC18__ */
 IFX_INLINE void __nop(void) { __tricore_nop(); }
+IFX_INLINE void __wait(void) { __tricore_wait(); }
 IFX_INLINE void __debug(void) { __tricore_debug(); }
 IFX_INLINE void __disable(void) { __tricore_disable(); }
 IFX_INLINE void __enable(void) { __tricore_enable(); }
@@ -162,6 +166,22 @@ IFX_INLINE uint32_t __cls(int32_t a) {
 #define __setAddressReg(reg, val)                                              \
   __asm__ volatile("mov.a " #reg ", %0" : : "d"((uint32_t)(val)) : "memory")
 IFX_INLINE void *__getA11(void) { return (void *)__tricore_get_a11(); }
+
+IFX_INLINE void __cachea_i(const void *addr) { __tricore_cachea_i(addr); }
+IFX_INLINE void __cachea_w(const void *addr) { __tricore_cachea_w(addr); }
+IFX_INLINE void __cachea_wi(const void *addr) { __tricore_cachea_wi(addr); }
+IFX_INLINE void __cachei_i(const void *addr) { __tricore_cachei_i(addr); }
+IFX_INLINE void __cachei_w(const void *addr) { __tricore_cachei_w(addr); }
+IFX_INLINE void __cachei_wi(const void *addr) { __tricore_cachei_wi(addr); }
+
+#ifdef __TRICORE_HV__
+#define __mfdcr(regaddr) __tricore_mfdcr(regaddr)
+#define __mtdcr(regaddr, val) __tricore_mtdcr(regaddr, val)
+#define __hvcall(tin) __tricore_hvcall(tin)
+IFX_INLINE void __cachea_wi_vm(const void *addr) {
+  __tricore_cachea_wi_vm(addr);
+}
+#endif /* __TRICORE_HV__ */
 
 #endif /* __TRICORE__ */
 

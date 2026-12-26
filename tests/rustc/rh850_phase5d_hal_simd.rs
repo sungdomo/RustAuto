@@ -7,8 +7,9 @@ use core::panic::PanicInfo;
 use core::simd::num::{SimdFloat, SimdInt};
 use core::simd::{f32x4, i32x4};
 use rustauto_rh850::{
-    cache, callt, hvtrap, ldm_gsr, ldsr, pref, rh850_banked_isr, rh850_ei_isr, rh850_fe_isr, sr,
-    stm_gsr, stsr, syncm,
+    bsh, bsw, cache, callt, hsh, hsw, hvtrap, ldm_gsr, ldsr, nop, pref, rh850_banked_isr,
+    rh850_ei_isr, rh850_fe_isr, rie, satadd, satsub, sch0l, sch0r, sch1l, sch1r, sr, stm_gsr, stsr,
+    syncm, trap0,
 };
 
 #[panic_handler]
@@ -51,13 +52,27 @@ pub extern "C" fn rh850_5d_hal_ops(buf: &mut [u32; 8]) -> u32 {
     unsafe {
         let peid = stsr::<{ sr::PEID.0 }, { sr::PEID.1 }>();
         ldsr::<{ sr::EIWR.0 }, { sr::EIWR.1 }>(peid);
+        nop();
         cache::<0>(buf.as_ptr().cast());
         pref::<0>(buf.as_ptr().cast());
         callt::<3>();
+        trap0();
+        rie();
         hvtrap::<1>();
         stm_gsr(buf.as_mut_ptr());
         ldm_gsr(buf.as_ptr());
-        peid
+        let x = black_box(peid ^ 0x1234_5678);
+        let bit_fold = bsw(x)
+            ^ bsh(x)
+            ^ hsw(x)
+            ^ hsh(x)
+            ^ sch0r(x)
+            ^ sch1r(x)
+            ^ sch0l(x)
+            ^ sch1l(x)
+            ^ (satadd(black_box(x as i32), black_box(0x7000_0000)) as u32)
+            ^ (satsub(black_box(x as i32), black_box(-0x7000_0000)) as u32);
+        peid ^ bit_fold
     }
 }
 

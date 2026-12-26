@@ -242,6 +242,8 @@ def verify_rh850(tools: dict[str, str]) -> None:
         r"eiret", r"feret", r"resbank", r"bins ", r"div ", r"divu ", r"mac ", r"macu ",
         r"callt ", r"addf\.s4 ", r"mulf\.s4 ", r"cvtf\.ws4 ", r"trncf\.sw4 ", r"stsr ",
         r"ldsr ", r"cache ", r"pref ", r"hvtrap ", r"stm\.gsr ", r"ldm\.gsr ",
+        r"nop", r"trap 0", r"rie", r"bsw ", r"bsh ", r"hsw ", r"hsh ",
+        r"sch0r ", r"sch1r ", r"sch0l ", r"sch1l ", r"satadd ", r"satsub ",
     ], "rh850_phase5d_hal_simd.s")
 
     _run([llc, "-mtriple=rh850-unknown-none-eabi", "-mcpu=rh850g4mh", "-filetype=asm",
@@ -398,10 +400,11 @@ def verify_tricore(tools: dict[str, str]) -> None:
     (ROOT / "build/rustc/tricore_phase6_tc18_hal_dfpu.dis").write_text(tc18_dis)
     _check_patterns(tc18_dis, [
         r"enable", r"disable", r"lsync", r"hvcall 7", r"mfdcr", r"mtdcr", r"cachea\.wi\.vm",
-        r"svlcx", r"rslcx", r"rfe", r"rfh", r"add\.df ", r"sub\.df ", r"mul\.df ", r"div\.df ",
-        r"madd\.df ", r"dftoiz ", r"abs\.f ", r"div64 ", r"div64\.u ", r"rem64 ", r"rem64\.u ",
-        r"add\.h ", r"sub\.h ", r"adds\.h ", r"subs\.h ", r"mul\.q ", r"madd\.q ", r"msub\.q ",
-        r"ftoq31z ", r"q31tof ",
+        r"nop", r"swap\.w ", r"cmpswap\.w ", r"swapmsk\.w ", r"ldmst ", r"imask ", r"st\.t ",
+        r"bisr ", r"svlcx", r"rslcx", r"rfe", r"rfh", r"add\.df ", r"sub\.df ", r"mul\.df ",
+        r"div\.df ", r"madd\.df ", r"dftoiz ", r"abs\.f ", r"div64 ", r"div64\.u ", r"rem64 ",
+        r"rem64\.u ", r"add\.h ", r"sub\.h ", r"adds\.h ", r"subs\.h ", r"mul\.q ", r"madd\.q ",
+        r"msub\.q ", r"ftoq31z ", r"q31tof ",
     ], "tc18 elf")
     _assert_absent(_readelf(["-s", "build/rustc/tricore_phase6_tc18_hal_dfpu.elf"]),
                    r" __(div|udiv|mod|umod)di3$", "tc18 libcall")

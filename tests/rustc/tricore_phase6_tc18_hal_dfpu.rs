@@ -63,17 +63,27 @@ static ISR_TABLE: [unsafe extern "C" fn(); 2] = [timer_isr, hypervisor_isr];
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_main() -> u32 {
-    // Fixed ENABLE / DISABLE + TC1.8 LSYNC + +hv virtualized ops + reg_pair inline asm
-    unsafe {
+    // Fixed ENABLE / DISABLE + TC1.8 LSYNC + +hv virtualized ops + C-parity HAL primitives
+    let mut atomic_word = black_box(0x1234_5678u32);
+    let hal_fold = unsafe {
         tc::disable();
         tc::enable();
+        tc::nop();
         tc::lsync();
         tc::hvcall::<7>();
         let vcon = tc::mfdcr::<{ tc::csfr::VCON0 }>();
         tc::mtdcr::<{ tc::csfr::VCON0 }>(vcon);
         let dummy = 0x7000_0000usize as *const u8;
         tc::cachea_wi_vm(dummy);
-    }
+        let s0 = tc::swap(&mut atomic_word, 0x0000_0025);
+        let s1 = tc::cmpswap(&mut atomic_word, 0x0000_0099, 0x0000_0025);
+        let s2 = tc::swapmskw(&mut atomic_word, 0x0000_0006, 0x0000_000F);
+        tc::ldmst(&mut atomic_word, 0x0000_00F0, 0x0000_00A0);
+        tc::imaskldmst::<8, 4>(&mut atomic_word, 0x5);
+        tc::st_t::<0x7000_0000, 3, 1>();
+        tc::bisr::<1>();
+        s0 ^ s1 ^ s2 ^ black_box(atomic_word)
+    };
 
     // TC1.8 double-precision IEEE 754-2019 FPU (+dfpu)
     let x = black_box(3.5f64);
@@ -148,4 +158,5 @@ pub extern "C" fn rust_main() -> u32 {
         .wrapping_add(div_fold)
         .wrapping_add(dsp_fold)
         .wrapping_add(pspr_fold)
+        .wrapping_add(hal_fold)
 }
