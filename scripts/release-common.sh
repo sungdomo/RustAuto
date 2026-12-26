@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# Shared target lists and artifact verification helpers for repository release scripts.
+# Sourced by scripts/package-release.sh and scripts/test-release-tarball.sh.
+# Not packaged into release tarballs (scripts/install-toolchain.sh stays standalone).
+
+NOSTD_TARGETS=(
+  tricore-tc162-unknown-none-eabi
+  tricore-tc18-unknown-none-eabi
+  rh850-g3m-unknown-none-eabi
+  rh850-g4mh-unknown-none-eabi
+)
+
+STD_TARGETS=(
+  tricore-tc162-unknown-rustauto-eabi
+  tricore-tc18-unknown-rustauto-eabi
+  rh850-g3m-unknown-rustauto-eabi
+  rh850-g4mh-unknown-rustauto-eabi
+)
+
+TOOLCHAIN_BINARIES=(
+  rustc
+  cargo
+  clang
+  clang++
+  lld
+)
+
+verify_toolchain_binaries() {
+  local bin_dir="$1"
+  local context="${2:-}"
+  local bin
+
+  for bin in "${TOOLCHAIN_BINARIES[@]}"; do
+    if [[ ! -x "${bin_dir}/${bin}" ]]; then
+      if [[ -n "${context}" ]]; then
+        echo "ERROR: ${context} missing executable ${bin_dir}/${bin}" >&2
+      else
+        echo "ERROR: missing required toolchain binary ${bin_dir}/${bin}." >&2
+      fi
+      return 1
+    fi
+  done
+}
+
+verify_nostd_sysroot_dir() {
+  local tgt="$1"
+  local lib_dir="$2"
+  local context="${3:-}"
+  local req_lib
+
+  for req_lib in libcore.rlib libcompiler_builtins.rlib liballoc.rlib libprofiler_builtins.rlib; do
+    if [[ ! -f "${lib_dir}/${req_lib}" ]]; then
+      if [[ -n "${context}" ]]; then
+        echo "ERROR: missing ${lib_dir}/${req_lib} (${context})." >&2
+      else
+        echo "ERROR: missing ${lib_dir}/${req_lib}." >&2
+      fi
+      return 1
+    fi
+  done
+
+  case "${tgt}" in
+    tricore-*)
+      if [[ ! -f "${lib_dir}/librustauto_tricore.rlib" ]]; then
+        echo "ERROR: missing ${lib_dir}/librustauto_tricore.rlib; run 'make build-tricore-hal' first." >&2
+        return 1
+      fi
+      ;;
+    rh850-*)
+      if [[ ! -f "${lib_dir}/librustauto_rh850.rlib" ]]; then
+        echo "ERROR: missing ${lib_dir}/librustauto_rh850.rlib; run 'make build-rh850-hal' first." >&2
+        return 1
+      fi
+      ;;
+  esac
+}
+
+verify_std_sysroot_dir() {
+  local tgt="$1"
+  local lib_dir="$2"
+  local context="${3:-}"
+
+  if ! compgen -G "${lib_dir}/libstd*.rlib" >/dev/null; then
+    if [[ -n "${context}" ]]; then
+      echo "ERROR: missing std sysroot (libstd*.rlib) for ${tgt} in ${lib_dir} (${context}); run 'make build-std-sysroot' first." >&2
+    else
+      echo "ERROR: missing std sysroot (libstd*.rlib) for ${tgt} in ${lib_dir}; run 'make build-std-sysroot' first." >&2
+    fi
+    return 1
+  fi
+}
+
+verify_toolchain_layout() {
+  local toolchain_dir="$1"
+  local sysroot_dir="${2:-}"
+  local tgt
+
+  verify_toolchain_binaries "${toolchain_dir}/bin" || return 1
+
+  for tgt in "${NOSTD_TARGETS[@]}"; do
+    verify_nostd_sysroot_dir "${tgt}" "${toolchain_dir}/lib/rustlib/${tgt}/lib" || return 1
+    if [[ -n "${sysroot_dir}" ]]; then
+      verify_nostd_sysroot_dir "${tgt}" "${sysroot_dir}/${tgt}" || return 1
+    fi
+  done
+
+  for tgt in "${STD_TARGETS[@]}"; do
+    verify_std_sysroot_dir "${tgt}" "${toolchain_dir}/lib/rustlib/${tgt}/lib" || return 1
+    if [[ -n "${sysroot_dir}" ]]; then
+      verify_std_sysroot_dir "${tgt}" "${sysroot_dir}/${tgt}" || return 1
+    fi
+  done
+}
