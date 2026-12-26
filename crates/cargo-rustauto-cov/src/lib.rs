@@ -3,7 +3,7 @@ use rustauto_targets::json::{JsonValue, escape_json_string, parse_json};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -889,6 +889,9 @@ pub fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
 
 const MAX_RSP_SKIP_BYTES: usize = 4096;
 const MAX_RSP_PACKET_BYTES: usize = 65_536;
+const RSP_READ_BUF_CAPACITY: usize = 16 * 1024;
+const RSP_MEM_CHUNK_MAX: usize = 4096;
+const RSP_MEM_CHUNK_MIN: usize = 256;
 
 fn parse_hex_nibble(b: u8) -> Result<u8, String> {
     match b {
@@ -899,67 +902,128 @@ fn parse_hex_nibble(b: u8) -> Result<u8, String> {
     }
 }
 
-fn recv_rsp_packet(stream: &mut TcpStream) -> Result<String, String> {
-    let mut byte = [0u8; 1];
+fn recv_rsp_packet(reader: &mut BufReader<TcpStream>) -> Result<String, String> {
     let mut skipped = 0usize;
     loop {
-        let n = stream
-            .read(&mut byte)
-            .map_err(|e| format!("QEMU GDB-RSP read error: {e}"))?;
-        if n == 0 {
+        let buf = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("QEMU GDB-RSP read error: {e}")),
+        };
+        if buf.is_empty() {
             return Err("QEMU GDB-RSP EOF while waiting for '$'".to_string());
         }
-        if byte[0] == b'$' {
+        if let Some(pos) = buf.iter().position(|&b| b == b'$') {
+            skipped += pos;
+            if skipped > MAX_RSP_SKIP_BYTES {
+                return Err(format!(
+                    "QEMU GDB-RSP exceeded maximum {MAX_RSP_SKIP_BYTES} skipped bytes before '$'"
+                ));
+            }
+            reader.consume(pos + 1);
             break;
         }
-        skipped += 1;
+        let len = buf.len();
+        skipped += len;
+        reader.consume(len);
         if skipped > MAX_RSP_SKIP_BYTES {
             return Err(format!(
                 "QEMU GDB-RSP exceeded maximum {MAX_RSP_SKIP_BYTES} skipped bytes before '$'"
             ));
         }
     }
+
     let mut payload = Vec::new();
     loop {
-        let n = stream
-            .read(&mut byte)
-            .map_err(|e| format!("QEMU GDB-RSP read error: {e}"))?;
-        if n == 0 {
+        let buf = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("QEMU GDB-RSP read error: {e}")),
+        };
+        if buf.is_empty() {
             return Err("QEMU GDB-RSP EOF inside packet".to_string());
         }
-        if byte[0] == b'#' {
-            let mut csum = [0u8; 2];
-            stream
-                .read_exact(&mut csum)
-                .map_err(|e| format!("QEMU GDB-RSP checksum read error: {e}"))?;
-            let expected = match (parse_hex_nibble(csum[0]), parse_hex_nibble(csum[1])) {
-                (Ok(hi), Ok(lo)) => (hi << 4) | lo,
-                _ => {
-                    let _ = stream.write_all(b"-");
-                    return Err(format!(
-                        "QEMU GDB-RSP invalid checksum hex bytes: {:02x} {:02x}",
-                        csum[0], csum[1]
-                    ));
-                }
-            };
-            let actual: u8 = payload.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
-            if actual != expected {
-                let _ = stream.write_all(b"-");
+        if let Some(pos) = buf.iter().position(|&b| b == b'#') {
+            if payload.len() + pos > MAX_RSP_PACKET_BYTES {
                 return Err(format!(
-                    "QEMU GDB-RSP checksum mismatch: expected #{expected:02x}, computed #{actual:02x}"
+                    "QEMU GDB-RSP packet payload exceeded maximum size of {MAX_RSP_PACKET_BYTES} bytes"
                 ));
             }
-            // Send '+' ACK
-            let _ = stream.write_all(b"+");
-            return Ok(String::from_utf8_lossy(&payload).into_owned());
+            payload.extend_from_slice(&buf[..pos]);
+            reader.consume(pos + 1);
+            break;
         }
-        if payload.len() >= MAX_RSP_PACKET_BYTES {
+        let len = buf.len();
+        if payload.len() + len > MAX_RSP_PACKET_BYTES {
             return Err(format!(
                 "QEMU GDB-RSP packet payload exceeded maximum size of {MAX_RSP_PACKET_BYTES} bytes"
             ));
         }
-        payload.push(byte[0]);
+        payload.extend_from_slice(buf);
+        reader.consume(len);
     }
+
+    let mut csum = [0u8; 2];
+    reader
+        .read_exact(&mut csum)
+        .map_err(|e| format!("QEMU GDB-RSP checksum read error: {e}"))?;
+    let expected = match (parse_hex_nibble(csum[0]), parse_hex_nibble(csum[1])) {
+        (Ok(hi), Ok(lo)) => (hi << 4) | lo,
+        _ => {
+            let _ = reader.get_mut().write_all(b"-");
+            return Err(format!(
+                "QEMU GDB-RSP invalid checksum hex bytes: {:02x} {:02x}",
+                csum[0], csum[1]
+            ));
+        }
+    };
+    let actual: u8 = payload.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+    if actual != expected {
+        let _ = reader.get_mut().write_all(b"-");
+        return Err(format!(
+            "QEMU GDB-RSP checksum mismatch: expected #{expected:02x}, computed #{actual:02x}"
+        ));
+    }
+    // Send '+' ACK
+    let _ = reader.get_mut().write_all(b"+");
+    Ok(String::from_utf8_lossy(&payload).into_owned())
+}
+
+fn read_rsp_memory(
+    reader: &mut BufReader<TcpStream>,
+    buf_addr: u32,
+    prof_len: usize,
+) -> Result<Vec<u8>, String> {
+    let mut data = Vec::with_capacity(prof_len);
+    let mut off = 0usize;
+    let mut max_chunk = RSP_MEM_CHUNK_MAX;
+    while off < prof_len {
+        let chunk = (prof_len - off).min(max_chunk);
+        let addr = buf_addr.wrapping_add(off as u32);
+        reader
+            .get_mut()
+            .write_all(&encode_rsp_packet(&format!("m{addr:x},{chunk:x}")))
+            .map_err(|e| format!("GDB-RSP memory read failed: {e}"))?;
+        let resp = recv_rsp_packet(reader)?;
+        if resp.starts_with('E') {
+            if chunk > RSP_MEM_CHUNK_MIN {
+                max_chunk = (chunk / 2).max(RSP_MEM_CHUNK_MIN);
+                continue;
+            }
+            return Err(format!("GDB-RSP memory read error at 0x{addr:08x}: {resp}"));
+        }
+        let decoded = decode_hex(&resp)?;
+        if decoded.is_empty() {
+            return Err(format!(
+                "GDB-RSP memory read returned empty response at 0x{addr:08x}"
+            ));
+        }
+        let remaining = prof_len - off;
+        let take = decoded.len().min(remaining);
+        data.extend_from_slice(&decoded[..take]);
+        off += take;
+    }
+    Ok(data)
 }
 
 /// Execute the ELF on QEMU `tricore_testboard` via native Rust GDB-RSP and dump
@@ -1008,25 +1072,32 @@ pub fn extract_profile_qemu(
             }
             thread::sleep(Duration::from_millis(50));
         }
-        let mut stream = stream.ok_or("could not connect to QEMU GDB-RSP server")?;
+        let stream = stream.ok_or("could not connect to QEMU GDB-RSP server")?;
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .map_err(|e| format!("failed to set GDB-RSP timeout: {e}"))?;
-
         stream
+            .set_nodelay(true)
+            .map_err(|e| format!("failed to enable TCP_NODELAY on GDB-RSP socket: {e}"))?;
+        let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, stream);
+
+        reader
+            .get_mut()
             .write_all(&encode_rsp_packet(&format!("Z0,{halt_addr:x},2")))
             .map_err(|e| format!("GDB-RSP send breakpoint failed: {e}"))?;
-        let _ = recv_rsp_packet(&mut stream)?;
+        let _ = recv_rsp_packet(&mut reader)?;
 
-        stream
+        reader
+            .get_mut()
             .write_all(&encode_rsp_packet("c"))
             .map_err(|e| format!("GDB-RSP continue failed: {e}"))?;
-        let _ = recv_rsp_packet(&mut stream)?;
+        let _ = recv_rsp_packet(&mut reader)?;
 
-        stream
+        reader
+            .get_mut()
             .write_all(&encode_rsp_packet("g"))
             .map_err(|e| format!("GDB-RSP read regs failed: {e}"))?;
-        let regs_hex = recv_rsp_packet(&mut stream)?;
+        let regs_hex = recv_rsp_packet(&mut reader)?;
         let prof_len = decode_tricore_d2(&regs_hex)? as usize;
         if !(128..=65536).contains(&prof_len) {
             return Err(format!(
@@ -1034,23 +1105,9 @@ pub fn extract_profile_qemu(
             ));
         }
 
-        let mut data = Vec::with_capacity(prof_len);
-        let mut off = 0usize;
-        while off < prof_len {
-            let chunk = (prof_len - off).min(256);
-            let addr = buf_addr.wrapping_add(off as u32);
-            stream
-                .write_all(&encode_rsp_packet(&format!("m{addr:x},{chunk:x}")))
-                .map_err(|e| format!("GDB-RSP memory read failed: {e}"))?;
-            let resp = recv_rsp_packet(&mut stream)?;
-            if resp.starts_with('E') {
-                return Err(format!("GDB-RSP memory read error at 0x{addr:08x}: {resp}"));
-            }
-            data.extend_from_slice(&decode_hex(&resp)?);
-            off += chunk;
-        }
+        let data = read_rsp_memory(&mut reader, buf_addr, prof_len)?;
 
-        let _ = stream.write_all(&encode_rsp_packet("k"));
+        let _ = reader.get_mut().write_all(&encode_rsp_packet("k"));
         if let Some(parent) = out_profraw.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
@@ -2657,12 +2714,14 @@ rustflags = ["-C", "link-arg=-T../../bsp/rh850-u2x/memory.x"]
             ack_buf
         });
 
-        let mut client = TcpStream::connect(addr).unwrap();
+        let client = TcpStream::connect(addr).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let res = recv_rsp_packet(&mut client);
-        drop(client);
+        client.set_nodelay(true).unwrap();
+        let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, client);
+        let res = recv_rsp_packet(&mut reader);
+        drop(reader);
 
         let ack_buf = server.join().unwrap();
         (res, ack_buf)
@@ -2750,6 +2809,281 @@ rustflags = ["-C", "link-arg=-T../../bsp/rh850-u2x/memory.x"]
         assert!(
             !ack.contains(&b'+'),
             "must not send '+' ACK on excessive noise"
+        );
+    }
+
+    fn encode_hex_lower(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    fn parse_rsp_mem_request(pkt: &str) -> (u32, usize) {
+        let rest = pkt
+            .strip_prefix('m')
+            .expect("expected GDB-RSP memory read command");
+        let (addr_hex, len_hex) = rest.split_once(',').expect("expected addr,len");
+        let addr = u32::from_str_radix(addr_hex, 16).unwrap();
+        let len = usize::from_str_radix(len_hex, 16).unwrap();
+        (addr, len)
+    }
+
+    #[test]
+    fn recv_rsp_packet_handles_back_to_back_packets_in_single_segment() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut combined = Vec::new();
+        combined.push(b'+');
+        combined.extend_from_slice(&encode_rsp_packet("OK"));
+        combined.extend_from_slice(&encode_rsp_packet("T05"));
+        combined.extend_from_slice(&encode_rsp_packet("01020304"));
+
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = conn.set_nodelay(true);
+            let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+            conn.write_all(&combined).unwrap();
+            conn.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut ack_buf = Vec::new();
+            let _ = conn.read_to_end(&mut ack_buf);
+            ack_buf
+        });
+
+        let client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client.set_nodelay(true).unwrap();
+        let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, client);
+
+        assert_eq!(recv_rsp_packet(&mut reader).unwrap(), "OK");
+        assert_eq!(recv_rsp_packet(&mut reader).unwrap(), "T05");
+        assert_eq!(recv_rsp_packet(&mut reader).unwrap(), "01020304");
+        drop(reader);
+
+        let ack_buf = server.join().unwrap();
+        assert_eq!(ack_buf, b"+++");
+    }
+
+    #[test]
+    fn read_rsp_memory_handles_short_replies_and_rejects_empty_reply() {
+        let base_addr: u32 = 0x7001_0000;
+        let expected: Vec<u8> = (0..1024usize)
+            .map(|i| (i.wrapping_mul(37) & 0xff) as u8)
+            .collect();
+
+        // Part 1: Server caps each reply to 300 bytes regardless of requested chunk size.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_data = expected.clone();
+        let server = thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            conn.set_nodelay(true).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut srv_reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, conn);
+            let mut offsets = Vec::new();
+            while let Ok(req) = recv_rsp_packet(&mut srv_reader) {
+                let (req_addr, req_len) = parse_rsp_mem_request(&req);
+                let off = (req_addr - base_addr) as usize;
+                offsets.push(off);
+                let send_len = req_len.min(300).min(server_data.len() - off);
+                let reply = encode_hex_lower(&server_data[off..off + send_len]);
+                srv_reader
+                    .get_mut()
+                    .write_all(&encode_rsp_packet(&reply))
+                    .unwrap();
+                if off + send_len >= server_data.len() {
+                    break;
+                }
+            }
+            offsets
+        });
+
+        let client = TcpStream::connect(addr).unwrap();
+        client.set_nodelay(true).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, client);
+        let got = read_rsp_memory(&mut reader, base_addr, expected.len()).unwrap();
+        drop(reader);
+
+        let offsets = server.join().unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(offsets, vec![0, 300, 600, 900]);
+
+        // Part 2: Server returns empty non-error response "$#00".
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            conn.set_nodelay(true).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut srv_reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, conn);
+            let _ = recv_rsp_packet(&mut srv_reader).unwrap();
+            srv_reader
+                .get_mut()
+                .write_all(&encode_rsp_packet(""))
+                .unwrap();
+        });
+
+        let client = TcpStream::connect(addr).unwrap();
+        client.set_nodelay(true).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, client);
+        let err = read_rsp_memory(&mut reader, base_addr, 256).unwrap_err();
+        drop(reader);
+        server.join().unwrap();
+        assert!(
+            err.contains("empty response"),
+            "expected empty response error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn read_rsp_memory_falls_back_from_4k_to_256_on_error() {
+        let base_addr: u32 = 0x7002_0000;
+        let expected: Vec<u8> = (0..4096usize).map(|i| (i & 0xff) as u8).collect();
+
+        // Part 1: Server rejects chunks > 256 with "E01" and succeeds at 256.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_data = expected.clone();
+        let server = thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            conn.set_nodelay(true).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut srv_reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, conn);
+            let mut requested_lens = Vec::new();
+            while let Ok(req) = recv_rsp_packet(&mut srv_reader) {
+                let (req_addr, req_len) = parse_rsp_mem_request(&req);
+                requested_lens.push(req_len);
+                if req_len > 256 {
+                    srv_reader
+                        .get_mut()
+                        .write_all(&encode_rsp_packet("E01"))
+                        .unwrap();
+                    continue;
+                }
+                let off = (req_addr - base_addr) as usize;
+                let reply = encode_hex_lower(&server_data[off..off + req_len]);
+                srv_reader
+                    .get_mut()
+                    .write_all(&encode_rsp_packet(&reply))
+                    .unwrap();
+                if off + req_len >= server_data.len() {
+                    break;
+                }
+            }
+            requested_lens
+        });
+
+        let client = TcpStream::connect(addr).unwrap();
+        client.set_nodelay(true).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, client);
+        let got = read_rsp_memory(&mut reader, base_addr, expected.len()).unwrap();
+        drop(reader);
+
+        let requested_lens = server.join().unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(&requested_lens[..5], &[4096, 2048, 1024, 512, 256]);
+        // Subsequent chunks stay at 256 without retrying larger sizes.
+        assert!(requested_lens[5..].iter().all(|&len| len == 256));
+
+        // Part 2: Server returns E01 even at 256 bytes -> propagates error.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            conn.set_nodelay(true).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut srv_reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, conn);
+            while recv_rsp_packet(&mut srv_reader).is_ok() {
+                if srv_reader
+                    .get_mut()
+                    .write_all(&encode_rsp_packet("E01"))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let client = TcpStream::connect(addr).unwrap();
+        client.set_nodelay(true).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, client);
+        let err = read_rsp_memory(&mut reader, base_addr, 512).unwrap_err();
+        drop(reader);
+        server.join().unwrap();
+        assert!(
+            err.contains("GDB-RSP memory read error") && err.contains("E01"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn read_rsp_memory_64k_loopback_completes_under_50ms() {
+        let base_addr: u32 = 0x7001_0000;
+        let expected: Vec<u8> = (0..65_536usize)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 8)) & 0xff) as u8)
+            .collect();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_data = expected.clone();
+        let server = thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            conn.set_nodelay(true).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut srv_reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, conn);
+            let mut request_count = 0usize;
+            while let Ok(req) = recv_rsp_packet(&mut srv_reader) {
+                request_count += 1;
+                let (req_addr, req_len) = parse_rsp_mem_request(&req);
+                let off = (req_addr - base_addr) as usize;
+                let reply = encode_hex_lower(&server_data[off..off + req_len]);
+                srv_reader
+                    .get_mut()
+                    .write_all(&encode_rsp_packet(&reply))
+                    .unwrap();
+                if off + req_len >= server_data.len() {
+                    break;
+                }
+            }
+            request_count
+        });
+
+        let client = TcpStream::connect(addr).unwrap();
+        client.set_nodelay(true).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, client);
+
+        let start = std::time::Instant::now();
+        let got = read_rsp_memory(&mut reader, base_addr, expected.len()).unwrap();
+        let elapsed = start.elapsed();
+        drop(reader);
+
+        let request_count = server.join().unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(request_count, 16);
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "64 KiB loopback read took {elapsed:?} (expected < 50ms)"
         );
     }
 
