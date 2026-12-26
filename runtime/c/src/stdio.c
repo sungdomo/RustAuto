@@ -22,18 +22,54 @@ static void out_pad(OutBuf *o, char ch, int count) {
   }
 }
 
-static int fmt_uint(char *tmp, unsigned long long val, unsigned base, int upper) {
+static int fmt_hex(char *tmp, unsigned long long val, int upper) {
   const char *digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
   int n = 0;
-  if (val == 0) {
+  if (val == 0ULL) {
     tmp[n++] = '0';
     return n;
   }
-  while (val != 0) {
-    tmp[n++] = digits[val % base];
-    val /= base;
+  if (val <= (unsigned long long)UINT32_MAX) {
+    uint32_t v = (uint32_t)val;
+    while (v != 0u) {
+      tmp[n++] = digits[v & 0xFu];
+      v >>= 4;
+    }
+    return n;
+  }
+  while (val != 0ULL) {
+    tmp[n++] = digits[(unsigned)(val & 0xFu)];
+    val >>= 4;
   }
   return n;
+}
+
+static int fmt_u32_dec(char *tmp, uint32_t val) {
+  int n = 0;
+  if (val == 0u) {
+    tmp[n++] = '0';
+    return n;
+  }
+  while (val != 0u) {
+    uint32_t q = val / 10u;
+    uint32_t r = val - q * 10u;
+    tmp[n++] = (char)('0' + (int)r);
+    val = q;
+  }
+  return n;
+}
+
+static int fmt_u64_dec(char *tmp, unsigned long long val) {
+  if (val <= (unsigned long long)UINT32_MAX)
+    return fmt_u32_dec(tmp, (uint32_t)val);
+  int n = 0;
+  while (val > (unsigned long long)UINT32_MAX) {
+    unsigned long long q = val / 10ULL;
+    unsigned int r = (unsigned int)(val - q * 10ULL);
+    tmp[n++] = (char)('0' + (int)r);
+    val = q;
+  }
+  return n + fmt_u32_dec(tmp + n, (uint32_t)val);
 }
 
 static void fmt_float(OutBuf *o, double val, int width, int prec, int left,
@@ -83,11 +119,23 @@ static void fmt_float(OutBuf *o, double val, int width, int prec, int left,
   }
 
   char ibuf[32];
-  int ilen = fmt_uint(ibuf, ipart, 10u, 0);
+  int ilen = fmt_u64_dec(ibuf, ipart);
   char fbuf[16];
-  for (int i = prec - 1; i >= 0; --i) {
-    fbuf[i] = (char)('0' + (int)(fpart % 10ULL));
-    fpart /= 10ULL;
+  if (prec <= 9) {
+    uint32_t f32 = (uint32_t)fpart;
+    for (int i = prec - 1; i >= 0; --i) {
+      uint32_t q = f32 / 10u;
+      uint32_t r = f32 - q * 10u;
+      fbuf[i] = (char)('0' + (int)r);
+      f32 = q;
+    }
+  } else {
+    for (int i = prec - 1; i >= 0; --i) {
+      unsigned long long q = fpart / 10ULL;
+      unsigned int r = (unsigned int)(fpart - q * 10ULL);
+      fbuf[i] = (char)('0' + (int)r);
+      fpart = q;
+    }
   }
 
   int total = (sign ? 1 : 0) + ilen + (prec > 0 ? 1 + prec : 0);
@@ -217,8 +265,6 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
     }
 
     unsigned long long uval = 0;
-    unsigned base = 10u;
-    int upper = 0;
     if (spec == 'd' || spec == 'i') {
       long long sval = 0;
       if (len_mod == 2)
@@ -239,7 +285,7 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
           sign = ' ';
         uval = (unsigned long long)sval;
       }
-      base = 10u;
+      n = fmt_u64_dec(tmp, uval);
     } else if (spec == 'u' || spec == 'x' || spec == 'X') {
       if (len_mod == 2)
         uval = va_arg(ap, unsigned long long);
@@ -249,22 +295,20 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
         uval = va_arg(ap, size_t);
       else
         uval = va_arg(ap, unsigned int);
-      if (spec == 'x' || spec == 'X') {
-        base = 16u;
-        upper = (spec == 'X');
-      }
+      if (spec == 'u')
+        n = fmt_u64_dec(tmp, uval);
+      else
+        n = fmt_hex(tmp, uval, spec == 'X');
     } else if (spec == 'p') {
       uval = (uintptr_t)va_arg(ap, void *);
-      base = 16u;
       prefix = "0x";
       prefix_len = 2;
+      n = fmt_hex(tmp, uval, 0);
     } else {
       out_ch(&o, '%');
       out_ch(&o, spec);
       continue;
     }
-
-    n = fmt_uint(tmp, uval, base, upper);
     int zprec = (prec > n) ? (prec - n) : 0;
     if (prec == 0 && uval == 0) {
       n = 0;
