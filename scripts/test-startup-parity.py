@@ -647,6 +647,8 @@ def _extract_clear_table(elf: dict) -> dict[int, int]:
         if dst == 0xFFFFFFFF and length == 0xFFFFFFFF:
             terminated = True
             break
+        if length == 0 and dst in out:
+            continue
         out[dst] = length
     assert terminated, "__clear_table missing (-1, -1) terminator"
     return out
@@ -662,6 +664,8 @@ def _extract_copy_table(elf: dict) -> dict[int, tuple[int, int]]:
         if src == 0xFFFFFFFF and dst == 0xFFFFFFFF and length == 0xFFFFFFFF:
             terminated = True
             break
+        if length == 0 and dst in out:
+            continue
         out[dst] = (src, length)
     assert terminated, "__copy_table missing (-1, -1, -1) terminator"
     return out
@@ -696,25 +700,25 @@ pspr_hot_fn:
 
 \t.section .sdata,"aw",@progbits
 \t.p2align 2
-\t.word 0x11223344
+\t.long 0x11223344
 \t.section .sbss,"aw",@nobits
 \t.p2align 2
 \t.space 4
 \t.section .sdata3,"aw",@progbits
 \t.p2align 2
-\t.word 0x55667788
+\t.long 0x55667788
 \t.section .sbss3,"aw",@nobits
 \t.p2align 2
 \t.space 4
 \t.section .sdata4,"aw",@progbits
 \t.p2align 2
-\t.word 0x99AABBCC
+\t.long 0x99AABBCC
 \t.section .sbss4,"aw",@nobits
 \t.p2align 2
 \t.space 4
 \t.section .data,"aw",@progbits
 \t.p2align 2
-\t.word 0x10203040
+\t.long 0x10203040
 \t.section .bss,"aw",@nobits
 \t.p2align 2
 \t.space 4
@@ -732,7 +736,7 @@ __rustauto_crt_start:
 
 \t.section .data,"aw",@progbits
 \t.p2align 2
-\t.word 0x12345678
+\t.long 0x12345678
 \t.section .bss,"aw",@nobits
 \t.p2align 2
 \t.space 4
@@ -835,11 +839,11 @@ _default_exception_handler:
 
             for mode_name, size_map in (("default", spec["defaults"]), ("override", spec["overrides"])):
                 elf_path = work / f"case_{idx}_{mode_name}.elf"
-                cmd = [lld, "-flavor", "gnu", "-T", str(ld_path)]
+                cmd = [lld, "-flavor", "gnu"]
                 if mode_name == "override":
                     for sym, val in size_map.items():
                         cmd.append(f"--defsym={sym}={val}")
-                cmd.extend([str(start_o), str(fix_o), "-o", str(elf_path)])
+                cmd.extend(["-T", str(ld_path), str(start_o), str(fix_o), "-o", str(elf_path)])
                 _run(cmd)
 
                 elf = parse_elf32(elf_path)
