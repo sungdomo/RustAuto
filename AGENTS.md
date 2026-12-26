@@ -69,12 +69,14 @@ make test
 
 ### 3. Shared Sysroot, C/C++ Runtime & Staged Toolchain (`build-compiler`)
 
-Builds the 6 `#![no_std]` bare-metal Rust sysroots (plus 4 `std` targets when built), 64-bit atomic shim, RH850/TriCore HALs, 5 C11/C++17 multilib runtimes, and stages the self-contained toolchain under `build/toolchain`:
+Builds out-of-tree LLVM 22 and stage-1 `rustc` (if not already built), then builds the 6 `#![no_std]` bare-metal Rust sysroots (plus 4 `std` targets when built), 64-bit atomic shim, RH850/TriCore HALs, 5 C11/C++17 multilib runtimes, safety CLIs, and stages the self-contained toolchain under `build/toolchain`:
 
 ```bash
+make build-llvm
+make build-rustc
 make LLC=build/llvm-rustc/bin/llc \
      build-sysroot build-atomic64 build-rh850-hal build-tricore-hal \
-     build-c-runtime install-toolchain
+     build-c-runtime build-safety-tools install-toolchain
 ```
 
 ### 4. Rustc, ISA, Safety & HIL ELF Validation (`validate-rustc-isa`)
@@ -105,23 +107,18 @@ make LLC=build/llvm-rustc/bin/llc \
 
 ### 6. Release & Self-Contained Toolchain Packaging (`package-artifacts`)
 
-Builds and verifies the reproducible base release archive (`build/release/rustauto-0.4.0-linux-x86_64.tar.gz`) and the self-contained full toolchain archive (`build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz`), along with their `.sha256` checksum files:
+Builds and verifies the reproducible base release archive (`build/release/rustauto-0.4.0-linux-x86_64.tar.gz`) and the self-contained full toolchain archive (`build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz`), along with their `.sha256` checksum files, standalone packaging checks, and clean-room tarball smoke test:
 
 ```bash
-make LLC=build/llvm-rustc/bin/llc package-release
-make LLC=build/llvm-rustc/bin/llc package-toolchain
-```
-
-Or run both together (matching the `package-artifacts` CI job):
-
-```bash
-make LLC=build/llvm-rustc/bin/llc package-release package-toolchain
+make LLC=build/llvm-rustc/bin/llc \
+     build-safety-tools package-release package-toolchain test-package-standalone
+bash scripts/test-release-tarball.sh build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz
 ```
 
 ## Guardrails & Workspace Boundaries
 
 - **No lint suppressions**: Fix reported issues in code rather than adding `#[allow(...)]`, `# noqa`, or `# shellcheck disable=...`, and do not weaken compiler or linter flags.
-- **Workspace scope**: `Cargo.toml` defines the 7 host workspace crates (`rustauto-targets`, `rustauto-elf`, `rustauto-abi-harness`, `rustauto-qemu-runner`, `rustauto-stack-analyzer`, `rustauto-profile`, `cargo-rustauto-cov`) with zero external crate dependencies. Do not modify `upstream/` or the excluded bare-metal crates during workspace Clippy/formatting runs.
+- **Workspace scope**: `Cargo.toml` defines the 9 host workspace crates (`rustauto-targets`, `rustauto-elf`, `rustauto-abi-harness`, `rustauto-qemu-runner`, `rustauto-stack-analyzer`, `rustauto-profile`, `rustauto-bmhd`, `cargo-rustauto-cov`, `rustauto-cc`) with zero external crate dependencies. Do not modify `upstream/` or the excluded bare-metal crates during workspace Clippy/formatting runs.
 - **Patch integrity**: Do not auto-format or strip trailing whitespace from `patches/*.patch`, as unified diff context lines must remain intact for `make check-patches`.
 
 ## PR Merge, CI & Hygiene Guardrails
