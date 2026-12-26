@@ -1,0 +1,51 @@
+name: Toolchain Cache
+description: Save or restore the staged sysroot, C/C++ runtime, and toolchain cache.
+
+inputs:
+  mode:
+    description: Cache operation mode ('save' for build-compiler, 'restore' for downstream jobs).
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve Toolchain Cache Configuration
+      id: config
+      shell: bash
+      env:
+        CACHE_MODE: ${{ inputs.mode }}
+        CACHE_KEY: rustauto-toolchain-run-${{ github.run_id }}-${{ github.run_attempt }}
+      run: |
+        case "${CACHE_MODE}" in
+          save|restore) ;;
+          *)
+            echo "ERROR: unsupported toolchain-cache mode '${CACHE_MODE}' (expected 'save' or 'restore')" >&2
+            exit 1
+            ;;
+        esac
+        {
+          echo "key=${CACHE_KEY}"
+          echo "path<<EOF"
+          printf '%s\n' \
+            'build/sysroot' \
+            'build/c-runtime' \
+            'build/llvm-rustc/lib/clang/22/lib' \
+            'build/llvm-rustc/lib/clang-runtimes' \
+            'build/toolchain'
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Save Staged Sysroot, C/C++ Runtime & Toolchain Cache
+      if: inputs.mode == 'save'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.config.outputs.path }}
+        key: ${{ steps.config.outputs.key }}
+
+    - name: Restore Staged Sysroot, C/C++ Runtime & Toolchain
+      if: inputs.mode == 'restore'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.config.outputs.path }}
+        key: ${{ steps.config.outputs.key }}
+        fail-on-cache-miss: true

@@ -1,0 +1,39 @@
+name: Setup LLVM 22 and Rust 1.100.1
+description: Install pinned LLVM 22 APT toolchain, optional extra APT packages, and Rust 1.100.1 via rustup.
+
+inputs:
+  extra-apt-packages:
+    description: Optional space-separated list of additional APT packages to install.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Install LLVM 22 and Rust 1.100.1
+      shell: bash
+      env:
+        EXTRA_APT_PACKAGES: ${{ inputs.extra-apt-packages }}
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ca-certificates curl gnupg
+        llvm_key="$(mktemp)"
+        trap 'rm -f "$llvm_key"' EXIT
+        curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$llvm_key"
+        echo "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  $llvm_key" | sha256sum -c -
+        sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg "$llvm_key"
+        rm -f "$llvm_key"
+        echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
+          | sudo tee /etc/apt/sources.list.d/llvm-22.list
+        sudo apt-get update
+        extra_pkgs=()
+        if [[ -n "${EXTRA_APT_PACKAGES:-}" ]]; then
+          read -r -a extra_pkgs <<< "${EXTRA_APT_PACKAGES}"
+        fi
+        sudo apt-get install -y \
+          llvm-22 llvm-22-dev llvm-22-tools lld-22 clang-22 \
+          binutils python3 \
+          "${extra_pkgs[@]}"
+        echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
+        rustup toolchain install 1.100.1 --profile minimal
+        rustup default 1.100.1

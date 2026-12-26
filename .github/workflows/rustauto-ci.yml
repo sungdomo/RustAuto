@@ -85,25 +85,9 @@ jobs:
           fi
 
       - name: Install Host Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ca-certificates curl gnupg
-          llvm_key="$(mktemp)"
-          trap 'rm -f "$llvm_key"' EXIT
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$llvm_key"
-          echo "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  $llvm_key" | sha256sum -c -
-          sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg "$llvm_key"
-          rm -f "$llvm_key"
-          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm-22.list
-          sudo apt-get update
-          sudo apt-get install -y \
-            llvm-22 llvm-22-dev llvm-22-tools lld-22 clang-22 \
-            binutils gdb-multiarch qemu-system-misc \
-            cmake python3
-          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
-          rustup toolchain install 1.100.1 --profile minimal
-          rustup default 1.100.1
+        uses: ./.github/actions/setup-llvm-rust
+        with:
+          extra-apt-packages: gdb-multiarch qemu-system-misc cmake
 
       - name: Run Offline Host Verification
         run: make all
@@ -126,60 +110,21 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
 
       - name: Install Build & Verification Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ca-certificates curl gnupg
-          llvm_key="$(mktemp)"
-          trap 'rm -f "$llvm_key"' EXIT
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$llvm_key"
-          echo "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  $llvm_key" | sha256sum -c -
-          sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg "$llvm_key"
-          rm -f "$llvm_key"
-          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm-22.list
-          sudo apt-get update
-          sudo apt-get install -y \
-            llvm-22 llvm-22-dev llvm-22-tools lld-22 clang-22 \
-            binutils gdb-multiarch qemu-system-misc \
-            cmake ninja-build python3 git
-          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
-          rustup toolchain install 1.100.1 --profile minimal
-          rustup default 1.100.1
+        uses: ./.github/actions/setup-llvm-rust
+        with:
+          extra-apt-packages: gdb-multiarch qemu-system-misc cmake ninja-build git
 
       - name: Free Runner Disk Space
-        run: |
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /usr/local/lib/android \
-            /opt/ghc \
-            /opt/hostedtoolcache/CodeQL \
-            /usr/local/share/boost \
-            /usr/share/swift \
-            /usr/local/share/chromium
-          df -h .
+        uses: ./.github/actions/free-runner-disk
 
       - name: Sync Pinned Upstream LLVM 22.1.8 & Rust 1.100.1
         run: bash scripts/sync-upstream.sh --confirm
 
       - name: Cache Prebuilt LLVM 22 & Stage-1 Rustc
         id: compiler-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: ./.github/actions/compiler-cache
         with:
-          path: |
-            build/llvm-rustc/bin/llc
-            build/llvm-rustc/bin/lld
-            build/llvm-rustc/bin/clang*
-            build/llvm-rustc/bin/llvm-mc
-            build/llvm-rustc/bin/llvm-objdump
-            build/llvm-rustc/bin/llvm-ar
-            build/llvm-rustc/bin/llvm-nm
-            build/llvm-rustc/bin/llvm-objcopy
-            build/llvm-rustc/bin/llvm-size
-            build/llvm-rustc/bin/llvm-profdata
-            build/llvm-rustc/bin/llvm-cov
-            build/llvm-rustc/lib/clang
-            upstream/rust/build/x86_64-unknown-linux-gnu/stage1
-          key: rustauto-compiler-v5-llvm22.1.8-rust1.100.1-${{ hashFiles('patches/*.patch', 'llvm-targets/**') }}
+          mode: cache
 
       - name: Build Out-of-Tree LLVM 22 Backends & LLD
         if: steps.compiler-cache.outputs.cache-hit != 'true'
@@ -196,15 +141,9 @@ jobs:
                build-c-runtime install-toolchain
 
       - name: Save Staged Sysroot, C/C++ Runtime & Toolchain Cache
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: ./.github/actions/toolchain-cache
         with:
-          path: |
-            build/sysroot
-            build/c-runtime
-            build/llvm-rustc/lib/clang/22/lib
-            build/llvm-rustc/lib/clang-runtimes
-            build/toolchain
-          key: rustauto-toolchain-run-${{ github.run_id }}-${{ github.run_attempt }}
+          mode: save
 
   validate-rustc-isa:
     name: Validate Rustc, ISA, Safety & HIL ELFs
@@ -218,72 +157,25 @@ jobs:
           persist-credentials: false
 
       - name: Install Verification Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ca-certificates curl gnupg
-          llvm_key="$(mktemp)"
-          trap 'rm -f "$llvm_key"' EXIT
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$llvm_key"
-          echo "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  $llvm_key" | sha256sum -c -
-          sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg "$llvm_key"
-          rm -f "$llvm_key"
-          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm-22.list
-          sudo apt-get update
-          sudo apt-get install -y \
-            llvm-22 llvm-22-dev llvm-22-tools lld-22 clang-22 \
-            binutils gdb-multiarch qemu-system-misc \
-            cmake python3 git
-          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
-          rustup toolchain install 1.100.1 --profile minimal
-          rustup default 1.100.1
+        uses: ./.github/actions/setup-llvm-rust
+        with:
+          extra-apt-packages: gdb-multiarch qemu-system-misc cmake git
 
       - name: Free Runner Disk Space
-        run: |
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /usr/local/lib/android \
-            /opt/ghc \
-            /opt/hostedtoolcache/CodeQL \
-            /usr/local/share/boost \
-            /usr/share/swift \
-            /usr/local/share/chromium
-          df -h .
+        uses: ./.github/actions/free-runner-disk
 
       - name: Sync Pinned Upstream LLVM 22.1.8 & Rust 1.100.1
         run: bash scripts/sync-upstream.sh --confirm
 
       - name: Restore Prebuilt LLVM 22 & Stage-1 Rustc
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: ./.github/actions/compiler-cache
         with:
-          path: |
-            build/llvm-rustc/bin/llc
-            build/llvm-rustc/bin/lld
-            build/llvm-rustc/bin/clang*
-            build/llvm-rustc/bin/llvm-mc
-            build/llvm-rustc/bin/llvm-objdump
-            build/llvm-rustc/bin/llvm-ar
-            build/llvm-rustc/bin/llvm-nm
-            build/llvm-rustc/bin/llvm-objcopy
-            build/llvm-rustc/bin/llvm-size
-            build/llvm-rustc/bin/llvm-profdata
-            build/llvm-rustc/bin/llvm-cov
-            build/llvm-rustc/lib/clang
-            upstream/rust/build/x86_64-unknown-linux-gnu/stage1
-          key: rustauto-compiler-v5-llvm22.1.8-rust1.100.1-${{ hashFiles('patches/*.patch', 'llvm-targets/**') }}
-          fail-on-cache-miss: true
+          mode: restore
 
       - name: Restore Staged Sysroot, C/C++ Runtime & Toolchain
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: ./.github/actions/toolchain-cache
         with:
-          path: |
-            build/sysroot
-            build/c-runtime
-            build/llvm-rustc/lib/clang/22/lib
-            build/llvm-rustc/lib/clang-runtimes
-            build/toolchain
-          key: rustauto-toolchain-run-${{ github.run_id }}-${{ github.run_attempt }}
-          fail-on-cache-miss: true
+          mode: restore
 
       - name: Run Rustc, ISA, Safety & HIL ELF Validation
         run: |
@@ -311,72 +203,25 @@ jobs:
           persist-credentials: false
 
       - name: Install Verification Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ca-certificates curl gnupg
-          llvm_key="$(mktemp)"
-          trap 'rm -f "$llvm_key"' EXIT
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$llvm_key"
-          echo "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  $llvm_key" | sha256sum -c -
-          sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg "$llvm_key"
-          rm -f "$llvm_key"
-          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm-22.list
-          sudo apt-get update
-          sudo apt-get install -y \
-            llvm-22 llvm-22-dev llvm-22-tools lld-22 clang-22 \
-            binutils gdb-multiarch qemu-system-misc \
-            cmake python3 git
-          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
-          rustup toolchain install 1.100.1 --profile minimal
-          rustup default 1.100.1
+        uses: ./.github/actions/setup-llvm-rust
+        with:
+          extra-apt-packages: gdb-multiarch qemu-system-misc cmake git
 
       - name: Free Runner Disk Space
-        run: |
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /usr/local/lib/android \
-            /opt/ghc \
-            /opt/hostedtoolcache/CodeQL \
-            /usr/local/share/boost \
-            /usr/share/swift \
-            /usr/local/share/chromium
-          df -h .
+        uses: ./.github/actions/free-runner-disk
 
       - name: Sync Pinned Upstream LLVM 22.1.8 & Rust 1.100.1
         run: bash scripts/sync-upstream.sh --confirm
 
       - name: Restore Prebuilt LLVM 22 & Stage-1 Rustc
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: ./.github/actions/compiler-cache
         with:
-          path: |
-            build/llvm-rustc/bin/llc
-            build/llvm-rustc/bin/lld
-            build/llvm-rustc/bin/clang*
-            build/llvm-rustc/bin/llvm-mc
-            build/llvm-rustc/bin/llvm-objdump
-            build/llvm-rustc/bin/llvm-ar
-            build/llvm-rustc/bin/llvm-nm
-            build/llvm-rustc/bin/llvm-objcopy
-            build/llvm-rustc/bin/llvm-size
-            build/llvm-rustc/bin/llvm-profdata
-            build/llvm-rustc/bin/llvm-cov
-            build/llvm-rustc/lib/clang
-            upstream/rust/build/x86_64-unknown-linux-gnu/stage1
-          key: rustauto-compiler-v5-llvm22.1.8-rust1.100.1-${{ hashFiles('patches/*.patch', 'llvm-targets/**') }}
-          fail-on-cache-miss: true
+          mode: restore
 
       - name: Restore Staged Sysroot, C/C++ Runtime & Toolchain
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: ./.github/actions/toolchain-cache
         with:
-          path: |
-            build/sysroot
-            build/c-runtime
-            build/llvm-rustc/lib/clang/22/lib
-            build/llvm-rustc/lib/clang-runtimes
-            build/toolchain
-          key: rustauto-toolchain-run-${{ github.run_id }}-${{ github.run_attempt }}
-          fail-on-cache-miss: true
+          mode: restore
 
       - name: Run Clang, Runtime, Std, Examples, LTO, Fuzz & Coverage Suite
         run: |
@@ -398,71 +243,25 @@ jobs:
           persist-credentials: false
 
       - name: Install Packaging Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ca-certificates curl gnupg
-          llvm_key="$(mktemp)"
-          trap 'rm -f "$llvm_key"' EXIT
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$llvm_key"
-          echo "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  $llvm_key" | sha256sum -c -
-          sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg "$llvm_key"
-          rm -f "$llvm_key"
-          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm-22.list
-          sudo apt-get update
-          sudo apt-get install -y \
-            llvm-22 llvm-22-dev llvm-22-tools lld-22 clang-22 \
-            binutils python3 git
-          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
-          rustup toolchain install 1.100.1 --profile minimal
-          rustup default 1.100.1
+        uses: ./.github/actions/setup-llvm-rust
+        with:
+          extra-apt-packages: git
 
       - name: Free Runner Disk Space
-        run: |
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /usr/local/lib/android \
-            /opt/ghc \
-            /opt/hostedtoolcache/CodeQL \
-            /usr/local/share/boost \
-            /usr/share/swift \
-            /usr/local/share/chromium
-          df -h .
+        uses: ./.github/actions/free-runner-disk
 
       - name: Sync Pinned Upstream LLVM 22.1.8 & Rust 1.100.1
         run: bash scripts/sync-upstream.sh --confirm
 
       - name: Restore Prebuilt LLVM 22 & Stage-1 Rustc
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: ./.github/actions/compiler-cache
         with:
-          path: |
-            build/llvm-rustc/bin/llc
-            build/llvm-rustc/bin/lld
-            build/llvm-rustc/bin/clang*
-            build/llvm-rustc/bin/llvm-mc
-            build/llvm-rustc/bin/llvm-objdump
-            build/llvm-rustc/bin/llvm-ar
-            build/llvm-rustc/bin/llvm-nm
-            build/llvm-rustc/bin/llvm-objcopy
-            build/llvm-rustc/bin/llvm-size
-            build/llvm-rustc/bin/llvm-profdata
-            build/llvm-rustc/bin/llvm-cov
-            build/llvm-rustc/lib/clang
-            upstream/rust/build/x86_64-unknown-linux-gnu/stage1
-          key: rustauto-compiler-v5-llvm22.1.8-rust1.100.1-${{ hashFiles('patches/*.patch', 'llvm-targets/**') }}
-          fail-on-cache-miss: true
+          mode: restore
 
       - name: Restore Staged Sysroot, C/C++ Runtime & Toolchain
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: ./.github/actions/toolchain-cache
         with:
-          path: |
-            build/sysroot
-            build/c-runtime
-            build/llvm-rustc/lib/clang/22/lib
-            build/llvm-rustc/lib/clang-runtimes
-            build/toolchain
-          key: rustauto-toolchain-run-${{ github.run_id }}-${{ github.run_attempt }}
-          fail-on-cache-miss: true
+          mode: restore
 
       - name: Resolve Release Version
         id: version
