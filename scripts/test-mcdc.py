@@ -16,13 +16,16 @@ buffer, merges via `llvm-profdata`, and verifies:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
+import shutil
 import socket
 import struct
 import subprocess
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import cli_util
@@ -171,17 +174,21 @@ def parse_mcdc_pct(report_out: str) -> float:
 
 
 def build_driver_c(mode: str, is_hil: bool, fn_name: str = "safety_brake_decision") -> str:
-    calls = (
-        f"  r += {fn_name}(1, 1, 0);\n"
-        f"  r += {fn_name}(0, 1, 0);\n"
-        f"  r += {fn_name}(1, 0, 1);\n"
-        f"  r += {fn_name}(1, 0, 0);\n"
-        if mode == "full"
-        else
-        f"  r += {fn_name}(1, 1, 0);\n"
-        f"  r += {fn_name}(0, 1, 0);\n"
-        f"  r += {fn_name}(1, 0, 0);\n"
-    )
+    if mode == "full":
+        calls = (
+            f"  r += {fn_name}(1, 1, 0);\n"
+            f"  r += {fn_name}(0, 1, 0);\n"
+            f"  r += {fn_name}(1, 0, 1);\n"
+            f"  r += {fn_name}(1, 0, 0);\n"
+        )
+    elif mode == "complement":
+        calls = f"  r += {fn_name}(1, 0, 1);\n"
+    else:
+        calls = (
+            f"  r += {fn_name}(1, 1, 0);\n"
+            f"  r += {fn_name}(0, 1, 0);\n"
+            f"  r += {fn_name}(1, 0, 0);\n"
+        )
     mbox = (
         f"  volatile uint32_t *m = (volatile uint32_t *)0x{HIL_MBOX_ADDR:08x}u;\n"
         "  m[0] = 0xC0DE0010u;\n"
@@ -355,6 +362,11 @@ def main(argv: list[str] | None = None) -> int:
     dump_qemu_profile(elf_part, prof_part)
     check_coverage(elf_part, prof_part, "C11 tc37x missing independence vector (QEMU)", expect_full=False)
 
+    elf_comp, _ = build_c_mcdc_elf("complement", is_hil=False)
+    prof_comp = BUILD_DIR / "c_complement.profraw"
+    dump_qemu_profile(elf_comp, prof_comp)
+    check_coverage(elf_comp, prof_comp, "C11 tc37x complement vector only (QEMU)", expect_full=False)
+
     # 2. Rust #![no_std] MC/DC coverage via turnkey `cargo-rustauto-cov` (zero -Z flags, zero C driver)
     cov_bin = ROOT / "build" / "toolchain" / "bin" / "cargo-rustauto-cov"
     if not cov_bin.is_file():
@@ -428,6 +440,99 @@ def main(argv: list[str] | None = None) -> int:
             "--runner", "none",
         ])
         print(f"[mcdc] Rust {tgt} Cargo MC/DC instrumented ELF build PASS")
+
+    # 2d. Multi-profile merging (repeated --profraw) + ISO 26262-6 --audit-bundle verification
+    audit_dir = BUILD_DIR / "audit_bundle_multi"
+    if audit_dir.exists():
+        shutil.rmtree(audit_dir)
+    merged_json = BUILD_DIR / "c_merged_report.json"
+    run([
+        str(cov_bin),
+        "--elf", str(elf_part),
+        "--profraw", str(prof_comp),
+        "--profraw", str(prof_part),
+        "--runner", "none",
+        "--toolchain-dir", str(tc_dir),
+        "--out-dir", str(BUILD_DIR / "cargo_c_merged"),
+        "--audit-bundle", str(audit_dir),
+        "--min-mcdc", "100.0",
+        "--json-out", str(merged_json),
+    ])
+
+    assert (audit_dir / "coverage.profdata").is_file(), "missing merged coverage.profdata in audit bundle"
+    html_index = audit_dir / "html" / "index.html"
+    assert html_index.is_file(), f"missing HTML report {html_index}"
+    html_pages = list((audit_dir / "html").rglob("*.html"))
+    html_corpus = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in html_pages)
+    assert "mcdc_safety.c" in html_corpus and ("MC/DC" in html_corpus or "Condition" in html_corpus), (
+        "HTML audit report missing MC/DC truth table content"
+    )
+
+    lcov_path = audit_dir / "coverage.info"
+    lcov_text = lcov_path.read_text(encoding="utf-8")
+    for token in ("SF:", "DA:", "BRDA:", "end_of_record"):
+        assert token in lcov_text, f"LCOV export missing '{token}':\n{lcov_text[:500]}"
+
+    llvm_json_path = audit_dir / "coverage.llvm.json"
+    llvm_export = json.loads(llvm_json_path.read_text(encoding="utf-8"))
+    assert llvm_export.get("type") == "llvm.coverage.json.export", f"unexpected LLVM JSON type: {llvm_export.get('type')}"
+    llvm_data = llvm_export["data"][0]
+    assert llvm_data.get("functions"), "LLVM JSON export missing per-function data"
+    llvm_totals = llvm_data["totals"]
+    assert llvm_totals["mcdc"]["percent"] == 100.0, f"expected 100% MC/DC in LLVM JSON, got {llvm_totals['mcdc']}"
+
+    cobertura_path = audit_dir / "cobertura.xml"
+    cob_root = ET.fromstring(cobertura_path.read_text(encoding="utf-8"))
+    assert cob_root.tag == "coverage", f"unexpected Cobertura root tag: {cob_root.tag}"
+    exp_line_rate = (
+        llvm_totals["lines"]["covered"] / llvm_totals["lines"]["count"]
+        if llvm_totals["lines"]["count"] else 0.0
+    )
+    exp_branch_rate = (
+        llvm_totals["branches"]["covered"] / llvm_totals["branches"]["count"]
+        if llvm_totals["branches"]["count"] else 0.0
+    )
+    assert abs(float(cob_root.attrib["line-rate"]) - exp_line_rate) < 1e-4, (
+        f"Cobertura line-rate {cob_root.attrib['line-rate']} != LLVM JSON {exp_line_rate}"
+    )
+    assert abs(float(cob_root.attrib["branch-rate"]) - exp_branch_rate) < 1e-4, (
+        f"Cobertura branch-rate {cob_root.attrib['branch-rate']} != LLVM JSON {exp_branch_rate}"
+    )
+
+    manifest = json.loads((audit_dir / "audit-manifest.json").read_text(encoding="utf-8"))
+    assert len(manifest["profraw_inputs"]) == 2, f"expected 2 profraw inputs in manifest: {manifest}"
+    assert manifest["verdict"]["passed"] is True, f"expected passing verdict in manifest: {manifest}"
+    assert manifest["coverage"]["mcdc_percent"] == 100.0, f"unexpected manifest MC/DC: {manifest['coverage']}"
+    for art_key in ("html", "lcov", "llvm_json", "cobertura"):
+        assert manifest["artifacts"][art_key], f"missing artifact '{art_key}' in audit manifest"
+    flat_rep = json.loads(merged_json.read_text(encoding="utf-8"))
+    assert flat_rep["passed"] is True and flat_rep["coverage"]["mcdc_percent"] == 100.0
+    print("[mcdc] Multi-profile --profraw merge + ISO 26262-6 --audit-bundle (HTML/LCOV/LLVM-JSON/Cobertura) PASS")
+
+    # 2e. Multi-profile merging via --profraw-dir + selective --format lcov --format cobertura
+    merge_dir = BUILD_DIR / "profraw_merge_dir"
+    if merge_dir.exists():
+        shutil.rmtree(merge_dir)
+    merge_dir.mkdir(parents=True)
+    shutil.copy2(prof_part, merge_dir / "01_partial.profraw")
+    shutil.copy2(prof_comp, merge_dir / "02_complement.profraw")
+    dir_out = BUILD_DIR / "cargo_dir_formats"
+    if dir_out.exists():
+        shutil.rmtree(dir_out)
+    run([
+        str(cov_bin),
+        "--elf", str(elf_part),
+        "--profraw-dir", str(merge_dir),
+        "--runner", "none",
+        "--toolchain-dir", str(tc_dir),
+        "--out-dir", str(dir_out),
+        "--format", "lcov",
+        "--format", "cobertura",
+        "--min-mcdc", "100.0",
+    ])
+    assert (dir_out / "coverage.info").is_file() and (dir_out / "coverage.info").stat().st_size > 0
+    ET.fromstring((dir_out / "cobertura.xml").read_text(encoding="utf-8"))
+    print("[mcdc] Multi-profile --profraw-dir + --format lcov/cobertura PASS")
 
     # 3. RH850 G4MH C11 instrumented link verification
     rh_safety_o = BUILD_DIR / "mcdc_safety_g4mh.o"

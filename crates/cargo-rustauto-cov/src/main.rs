@@ -1,12 +1,14 @@
 use cargo_rustauto_cov::{
-    CliAction, CliConfig, CoverageReport, RunnerKind, ThresholdVerdict, build_cargo_mcdc,
-    discover_toolchain, evaluate_thresholds, extract_profile_qemu, extract_profile_winidea,
-    list_elf32_sections, parse_cli_args, reassemble_chunks, render_json_report,
-    run_llvm_coverage_pipeline, usage_text,
+    AuditManifest, CliAction, CliConfig, CoverageReport, ReportFormat, RunnerKind,
+    ThresholdVerdict, build_cargo_mcdc, collect_profraw_inputs, discover_toolchain,
+    evaluate_thresholds, extract_profile_qemu, extract_profile_winidea, generate_coverage_exports,
+    list_elf32_sections, parse_cli_args, reassemble_chunks, render_audit_manifest_json,
+    render_json_report, run_llvm_coverage_pipeline_multi, usage_text,
 };
 use rustauto_targets::cli::{EXIT_OK, EXIT_USAGE, print_arg_error, print_help, print_version};
 use std::env;
 use std::fs;
+use std::path::PathBuf;
 use std::process;
 
 const TOOL_NAME: &str = "cargo-rustauto-cov";
@@ -16,6 +18,10 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
     let tc = discover_toolchain(cfg.toolchain_dir.as_deref());
     fs::create_dir_all(&cfg.out_dir)
         .map_err(|e| format!("failed to create {}: {e}", cfg.out_dir.display()))?;
+    if let Some(bundle_dir) = &cfg.audit_bundle {
+        fs::create_dir_all(bundle_dir)
+            .map_err(|e| format!("failed to create {}: {e}", bundle_dir.display()))?;
+    }
 
     // 1. Obtain ELF (either build with Cargo + stabilized `-C instrument-coverage=mcdc`, or reuse `--elf`).
     let elf = match &cfg.elf {
@@ -24,7 +30,11 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
     };
 
     // 2. Build-only mode: verify ELF32 structure and LLVM profile sections cleanly.
-    if cfg.runner == RunnerKind::None && cfg.profraw.is_none() && cfg.reassemble_chunks.is_empty() {
+    if cfg.runner == RunnerKind::None
+        && cfg.profraw.is_empty()
+        && cfg.profraw_dirs.is_empty()
+        && cfg.reassemble_chunks.is_empty()
+    {
         let bytes = fs::read(&elf).map_err(|e| format!("failed to read {}: {e}", elf.display()))?;
         let sections = list_elf32_sections(&bytes)?;
         let required = [
@@ -73,14 +83,20 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
         return Ok(if verdict.passed { 0 } else { 1 });
     }
 
-    // 3. Obtain `.profraw` via existing file, chunk reassembly, QEMU GDB-RSP, or winIDEA HIL.
-    let profraw = if let Some(p) = &cfg.profraw {
-        p.clone()
-    } else if !cfg.reassemble_chunks.is_empty() {
+    // 3. Obtain `.profraw` input(s) via explicit `--profraw`/`--profraw-dir`,
+    //    chunk reassembly, QEMU GDB-RSP, or winIDEA HIL.
+    let mut profraw_inputs: Vec<PathBuf> = Vec::new();
+    if !cfg.profraw.is_empty() || !cfg.profraw_dirs.is_empty() {
+        profraw_inputs = collect_profraw_inputs(&cfg.profraw, &cfg.profraw_dirs)?;
+    }
+    if !cfg.reassemble_chunks.is_empty() {
         let out_p = cfg.out_dir.join("reassembled.profraw");
         reassemble_chunks(&cfg.reassemble_chunks, &out_p)?;
-        out_p
-    } else {
+        profraw_inputs.push(out_p);
+        profraw_inputs.sort();
+        profraw_inputs.dedup();
+    }
+    if profraw_inputs.is_empty() {
         let out_p = cfg.out_dir.join("coverage.profraw");
         match cfg.runner {
             RunnerKind::Qemu => {
@@ -91,20 +107,61 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
             }
             RunnerKind::None => unreachable!(),
         }
-        out_p
-    };
+        profraw_inputs.push(out_p);
+    }
 
-    // 4. Merge via `llvm-profdata` and evaluate MC/DC via `llvm-cov report --show-mcdc-summary`.
-    let profdata = cfg.out_dir.join("coverage.profdata");
-    let (summary, raw_report) =
-        run_llvm_coverage_pipeline(&elf, &profraw, &profdata, &cfg.ignore_filename_regex, &tc)?;
+    // 4. Validate all `.profraw` v10 headers, merge via `llvm-profdata`, and evaluate MC/DC.
+    let artifact_dir = cfg.audit_bundle.as_deref().unwrap_or(&cfg.out_dir);
+    let profdata = artifact_dir.join("coverage.profdata");
+    let (summary, raw_report) = run_llvm_coverage_pipeline_multi(
+        &elf,
+        &profraw_inputs,
+        &profdata,
+        &cfg.ignore_filename_regex,
+        &tc,
+    )?;
     let verdict = evaluate_thresholds(&summary, &cfg.thresholds);
+
+    // 5. Generate requested export formats (HTML truth tables, LCOV, LLVM JSON, Cobertura XML).
+    let effective_formats: Vec<ReportFormat> =
+        if cfg.formats.is_empty() && cfg.audit_bundle.is_some() {
+            ReportFormat::ALL.to_vec()
+        } else {
+            cfg.formats.clone()
+        };
+    let artifacts = generate_coverage_exports(
+        &elf,
+        &profdata,
+        artifact_dir,
+        &effective_formats,
+        &cfg.ignore_filename_regex,
+        &tc,
+    )?;
+
+    // 6. Write ISO 26262-6 audit bundle manifest when `--audit-bundle <dir>` is set.
+    if let Some(bundle_dir) = &cfg.audit_bundle {
+        let manifest = AuditManifest {
+            target: cfg.target.clone(),
+            runner: cfg.runner,
+            elf: elf.clone(),
+            profraw_inputs: profraw_inputs.clone(),
+            profdata: profdata.clone(),
+            artifacts,
+            summary: summary.clone(),
+            thresholds: cfg.thresholds.clone(),
+            verdict: verdict.clone(),
+        };
+        let manifest_path = bundle_dir.join("audit-manifest.json");
+        let manifest_json = render_audit_manifest_json(&manifest);
+        fs::write(&manifest_path, manifest_json)
+            .map_err(|e| format!("failed to write {}: {e}", manifest_path.display()))?;
+    }
 
     let report = CoverageReport {
         target: cfg.target.clone(),
         runner: cfg.runner,
         elf: elf.clone(),
-        profraw: Some(profraw),
+        profraw: profraw_inputs.first().cloned(),
         profdata: Some(profdata),
         summary: Some(summary.clone()),
         thresholds: cfg.thresholds.clone(),
