@@ -10,6 +10,17 @@ if [[ -d /usr/lib/llvm-22/bin ]]; then
   export PATH="/usr/lib/llvm-22/bin:${PATH}"
 fi
 
+CC_BIN="${CC:-$(command -v clang || true)}"
+CXX_BIN="${CXX:-$(command -v clang++ || true)}"
+if [[ -z "${CC_BIN}" || ! -x "${CC_BIN}" ]]; then
+  echo "ERROR: clang not found (set CC or install LLVM 22)." >&2
+  exit 1
+fi
+if [[ -z "${CXX_BIN}" || ! -x "${CXX_BIN}" ]]; then
+  echo "ERROR: clang++ not found (set CXX or install LLVM 22)." >&2
+  exit 1
+fi
+
 if [[ ! -f "${LLVM_SRC}/CMakeLists.txt" ]]; then
   echo "ERROR: ${LLVM_SRC}/CMakeLists.txt not found; run './scripts/sync-upstream.sh --confirm' first." >&2
   exit 1
@@ -44,8 +55,8 @@ fi
 
 CMAKE_ARGS+=(
   -DCMAKE_BUILD_TYPE=Release
-  -DCMAKE_C_COMPILER=clang
-  -DCMAKE_CXX_COMPILER=clang++
+  "-DCMAKE_C_COMPILER=${CC_BIN}"
+  "-DCMAKE_CXX_COMPILER=${CXX_BIN}"
   -DLLVM_USE_LINKER=lld
   -DLLVM_PARALLEL_LINK_JOBS=1
   -DLLVM_ENABLE_ZSTD=OFF
