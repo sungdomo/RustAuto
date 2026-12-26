@@ -164,7 +164,11 @@ _start:
 	jr .Ldata_loop
 .Ldata_done:
 
+.ifdef RH850_CCRH
+	jarl _rust_main, r31
+.else
 	jarl rust_main, r31
+.endif
 	.globl _halt
 _halt:
 	halt

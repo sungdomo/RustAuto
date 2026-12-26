@@ -9,7 +9,7 @@ Clean-room smoke test for a self-contained RustAuto binary release tarball:
   1. Verifies the tarball SHA-256 digest file if <tarball>.sha256 exists.
   2. Extracts the archive into an isolated directory outside the source tree.
   3. Verifies required binaries (rustc, cargo, clang, clang++, lld) and all
-     eight target sysroots (4 no_std with HAL/profiler libs + 4 std).
+     ten target sysroots (6 no_std with HAL/profiler libs + 4 std).
   4. Verifies that corrupting a file causes install-toolchain.sh to fail
      before creating or modifying the target prefix.
   5. Runs install-toolchain.sh --prefix <dir> --link <name> and verifies exit 0.
@@ -96,6 +96,8 @@ NOSTD_TARGETS=(
   tricore-tc18-unknown-none-eabi
   rh850-g3m-unknown-none-eabi
   rh850-g4mh-unknown-none-eabi
+  rh850-g3m-unknown-none-ccrh
+  rh850-g4mh-unknown-none-ccrh
 )
 
 STD_TARGETS=(

@@ -53,6 +53,8 @@ TC_BIN="$(resolve_tc_bin)"
 case "${TARGET}" in
   tricore-tc162-*) TRIPLE="tricore-unknown-none-eabi"; CPU="tc37x" ;;
   tricore-tc18-*)  TRIPLE="tricore-unknown-none-eabi"; CPU="tc49x" ;;
+  rh850-g3m-*-ccrh)  TRIPLE="rh850-unknown-none-ccrh"; CPU="rh850g3m" ;;
+  rh850-g4mh-*-ccrh) TRIPLE="rh850-unknown-none-ccrh"; CPU="rh850g4mh" ;;
   rh850-g3m-*)     TRIPLE="rh850-unknown-none-eabi";   CPU="rh850g3m" ;;
   rh850-g4mh-*)    TRIPLE="rh850-unknown-none-eabi";   CPU="rh850g4mh" ;;
   *)

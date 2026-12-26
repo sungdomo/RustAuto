@@ -52,7 +52,7 @@ $(SYSROOT_PROF_RLIBS): build/sysroot/%/libprofiler_builtins.rlib: build/sysroot/
 $(STAMP_DIR)/sysroot.stamp: $(SYSROOT_RLIBS)
 	@mkdir -p $(@D)
 	@touch $@
-	@echo "Sysroot build (core, compiler_builtins, alloc) passed for all 4 targets."
+	@echo "Sysroot build (core, compiler_builtins, alloc) passed for all 6 targets."
 
 build-sysroot: $(STAMP_DIR)/sysroot.stamp $(STAGE1_RUST_LLD) ## Build no_std core/compiler_builtins/alloc sysroots
 
@@ -69,7 +69,7 @@ $(ATOMIC64_RLIBS): build/sysroot/%/librustauto_atomic64.rlib: build/sysroot/%/li
 	@test -s $@
 
 $(STAMP_DIR)/atomic64.stamp: $(ATOMIC64_RLIBS)
-	@mkdir -p $(@D) && touch $@ && echo "64-bit atomic runtime shim built for all 4 targets."
+	@mkdir -p $(@D) && touch $@ && echo "64-bit atomic runtime shim built for all 6 targets."
 
 build-atomic64: $(STAMP_DIR)/atomic64.stamp ## Build rustauto-atomic64 runtime libraries
 

@@ -12,6 +12,8 @@ impl RustAutoToolchain {
     const TARGET_MAP: &'static [(&'static str, &'static str, &'static str)] = &[
         ("tricore-tc162", "tricore-unknown-none-eabi", "tc37x"),
         ("tricore-tc18", "tricore-unknown-none-eabi", "tc49x"),
+        ("rh850-g3m-unknown-none-ccrh", "rh850-unknown-none-ccrh", "rh850g3m"),
+        ("rh850-g4mh-unknown-none-ccrh", "rh850-unknown-none-ccrh", "rh850g4mh"),
         ("rh850-g3m", "rh850-unknown-none-eabi", "rh850g3m"),
         ("rh850-g4mh", "rh850-unknown-none-eabi", "rh850g4mh"),
     ];

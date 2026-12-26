@@ -300,6 +300,8 @@ install_from_source_tree() {
     tricore-tc18-unknown-none-eabi
     rh850-g3m-unknown-none-eabi
     rh850-g4mh-unknown-none-eabi
+    rh850-g3m-unknown-none-ccrh
+    rh850-g4mh-unknown-none-ccrh
   )
 
   mkdir -p "${PREFIX}/bin" "${PREFIX}/lib" "${PREFIX}/lib/rustlib/x86_64-unknown-linux-gnu/bin"
@@ -407,6 +409,7 @@ install_from_source_tree() {
       copy_if_newer "${src_dir}/libprofiler_builtins.rlib" "${dst_dir}/libprofiler_builtins.rlib"
     fi
 
+    mc_extra_flags=()
     case "${tgt}" in
       tricore-tc162-unknown-none-eabi)
         mc_triple="tricore-unknown-none-eabi"
@@ -432,6 +435,20 @@ install_from_source_tree() {
         start_src="${ROOT_DIR}/bsp/rh850-u2x/start.s"
         ld_src="${ROOT_DIR}/bsp/rh850-u2x/memory.x"
         ;;
+      rh850-g3m-unknown-none-ccrh)
+        mc_triple="rh850-unknown-none-ccrh"
+        mc_cpu="rh850g3m"
+        mc_extra_flags=(-defsym=RH850_CCRH=1)
+        start_src="${ROOT_DIR}/bsp/rh850-u2x/start.s"
+        ld_src="${ROOT_DIR}/bsp/rh850-u2x/memory.x"
+        ;;
+      rh850-g4mh-unknown-none-ccrh)
+        mc_triple="rh850-unknown-none-ccrh"
+        mc_cpu="rh850g4mh"
+        mc_extra_flags=(-defsym=RH850_CCRH=1)
+        start_src="${ROOT_DIR}/bsp/rh850-u2x/start.s"
+        ld_src="${ROOT_DIR}/bsp/rh850-u2x/memory.x"
+        ;;
       *)
         echo "ERROR: no BSP startup/linker mapping configured for ${tgt}" >&2
         exit 1
@@ -439,7 +456,11 @@ install_from_source_tree() {
     esac
 
     mkdir -p "${dst_dir}/self-contained"
-    "${LLVM_MC}" -triple="${mc_triple}" -mcpu="${mc_cpu}" -filetype=obj "${start_src}" -o "${dst_dir}/start.o"
+    if (( ${#mc_extra_flags[@]} > 0 )); then
+      "${LLVM_MC}" -triple="${mc_triple}" -mcpu="${mc_cpu}" "${mc_extra_flags[@]}" -filetype=obj "${start_src}" -o "${dst_dir}/start.o"
+    else
+      "${LLVM_MC}" -triple="${mc_triple}" -mcpu="${mc_cpu}" -filetype=obj "${start_src}" -o "${dst_dir}/start.o"
+    fi
     cp -f "${dst_dir}/start.o" "${dst_dir}/self-contained/start.o"
     cp -f "${ld_src}" "${dst_dir}/default.ld"
     cp -f "${ld_src}" "${dst_dir}/self-contained/default.ld"

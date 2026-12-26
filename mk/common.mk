@@ -36,9 +36,15 @@ SYSROOT_TARGETS := \
 	tricore-tc162-unknown-none-eabi \
 	tricore-tc18-unknown-none-eabi \
 	rh850-g3m-unknown-none-eabi \
-	rh850-g4mh-unknown-none-eabi
+	rh850-g4mh-unknown-none-eabi \
+	rh850-g3m-unknown-none-ccrh \
+	rh850-g4mh-unknown-none-ccrh
 TRICORE_TARGETS := tricore-tc162-unknown-none-eabi tricore-tc18-unknown-none-eabi
-RH850_TARGETS := rh850-g3m-unknown-none-eabi rh850-g4mh-unknown-none-eabi
+RH850_TARGETS := \
+	rh850-g3m-unknown-none-eabi \
+	rh850-g4mh-unknown-none-eabi \
+	rh850-g3m-unknown-none-ccrh \
+	rh850-g4mh-unknown-none-ccrh
 STD_SYSROOT_TARGETS := \
 	tricore-tc162-unknown-rustauto-eabi \
 	tricore-tc18-unknown-rustauto-eabi \
@@ -79,7 +85,9 @@ TARGET_SPECS := \
 	"tricore-tc162-unknown-none-eabi:Siemens Tricore:0x100000" \
 	"tricore-tc18-unknown-none-eabi:Siemens Tricore:0x80000" \
 	"rh850-g3m-unknown-none-eabi:Renesas V850 (using RH850 ABI):0x101501" \
-	"rh850-g4mh-unknown-none-eabi:Renesas V850 (using RH850 ABI):0x301501"
+	"rh850-g4mh-unknown-none-eabi:Renesas V850 (using RH850 ABI):0x301501" \
+	"rh850-g3m-unknown-none-ccrh:Renesas V850 (using RH850 ABI):0x101501" \
+	"rh850-g4mh-unknown-none-ccrh:Renesas V850 (using RH850 ABI):0x301501"
 
 STD_TARGET_SPECS := \
 	"tricore-tc162-unknown-rustauto-eabi:Siemens Tricore:0x100000" \
