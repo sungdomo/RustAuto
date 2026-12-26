@@ -21,10 +21,17 @@ declare double @llvm.minnum.f64(double, double)
 declare double @llvm.maxnum.f64(double, double)
 declare double @llvm.fma.f64(double, double, double)
 
+declare void @isr_external_helper(ptr)
+
 define void @isr_handler(ptr %p) "interrupt"="isr" {
   %v = load i32, ptr %p, align 4
   %n = add i32 %v, 1
   store i32 %n, ptr %p, align 4
+  ret void
+}
+
+define void @isr_call_handler(ptr %p) "interrupt"="isr" {
+  call void @isr_external_helper(ptr %p)
   ret void
 }
 

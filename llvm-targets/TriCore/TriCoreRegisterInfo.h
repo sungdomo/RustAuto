@@ -30,6 +30,8 @@ struct TriCoreRegisterInfo : public TriCoreGenRegisterInfo {
                            unsigned FIOperandNum,
                            RegScavenger *RS = nullptr) const override;
 
+  static unsigned getFrameIndexBolOpcode(unsigned Opc);
+
   Register getFrameRegister(const MachineFunction &MF) const override;
 
   bool getRegAllocationHints(Register VirtReg, ArrayRef<MCPhysReg> Order,

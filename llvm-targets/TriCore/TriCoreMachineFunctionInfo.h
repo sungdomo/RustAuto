@@ -9,12 +9,14 @@
 
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/Register.h"
+#include <optional>
 
 namespace llvm {
 
 class TriCoreMachineFunctionInfo : public MachineFunctionInfo {
   int VarArgsFrameIndex = 0;
   Register SRetReturnReg;
+  std::optional<bool> NeedsLowerContextSave;
 
 public:
   TriCoreMachineFunctionInfo(const Function &F, const TargetSubtargetInfo *STI)
@@ -32,6 +34,11 @@ public:
 
   Register getSRetReturnReg() const { return SRetReturnReg; }
   void setSRetReturnReg(Register Reg) { SRetReturnReg = Reg; }
+
+  std::optional<bool> getNeedsLowerContextSave() const {
+    return NeedsLowerContextSave;
+  }
+  void setNeedsLowerContextSave(bool Needs) { NeedsLowerContextSave = Needs; }
 };
 
 } // end namespace llvm

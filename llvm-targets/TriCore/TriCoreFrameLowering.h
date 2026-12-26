@@ -32,6 +32,7 @@ public:
                                 MachineBasicBlock::iterator I) const override;
 
   bool hasReservedCallFrame(const MachineFunction &MF) const override;
+  bool needsLowerContextSave(const MachineFunction &MF) const;
 
 protected:
   bool hasFPImpl(const MachineFunction &MF) const override;

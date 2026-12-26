@@ -7,9 +7,11 @@ struct PtrWrap {
   int *p;
 };
 
+extern void helper(void);
+
 // CHECK-LABEL: isr_handler:
-// CHECK: svlcx
-// CHECK: rslcx
+// CHECK-NOT: svlcx
+// CHECK-NOT: rslcx
 // CHECK: rfe
 __attribute__((interrupt)) void isr_handler(void) {
   volatile int x = 1;
@@ -17,13 +19,32 @@ __attribute__((interrupt)) void isr_handler(void) {
 }
 
 // CHECK-LABEL: hv_handler:
-// CHECK: svlcx
-// CHECK: rslcx
+// CHECK-NOT: svlcx
+// CHECK-NOT: rslcx
 // TC49: rfh
 // TC37: rfe
 __attribute__((interrupt("hv"))) void hv_handler(void) {
   volatile int y = 2;
   (void)y;
+}
+
+// CHECK-LABEL: isr_call_handler:
+// CHECK: svlcx
+// CHECK: call helper
+// CHECK: rslcx
+// CHECK: rfe
+__attribute__((interrupt)) void isr_call_handler(void) {
+  helper();
+}
+
+// CHECK-LABEL: hv_call_handler:
+// CHECK: svlcx
+// CHECK: call helper
+// CHECK: rslcx
+// TC49: rfh
+// TC37: rfe
+__attribute__((interrupt("hv"))) void hv_call_handler(void) {
+  helper();
 }
 
 // CHECK-LABEL: eabi_ptr_wrap:
