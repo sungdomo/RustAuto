@@ -1,24 +1,18 @@
 # CMake toolchain file for RustAuto Renesas RH850 (C11 / C++17)
+# Note: rustauto-common.cmake and rustauto-stack-check.cmake must remain in the
+# same directory as this toolchain file.
 
 set(CMAKE_SYSTEM_NAME Generic)
 set(CMAKE_SYSTEM_PROCESSOR rh850)
 set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
 
-if(NOT DEFINED RUSTAUTO_TOOLCHAIN_DIR)
-  if(DEFINED ENV{RUSTAUTO_TOOLCHAIN_DIR} AND EXISTS "$ENV{RUSTAUTO_TOOLCHAIN_DIR}/bin/clang")
-    set(RUSTAUTO_TOOLCHAIN_DIR "$ENV{RUSTAUTO_TOOLCHAIN_DIR}" CACHE PATH "RustAuto toolchain root")
-  elseif(EXISTS "${CMAKE_CURRENT_LIST_DIR}/../build/toolchain/bin/clang")
-    get_filename_component(_ra_root "${CMAKE_CURRENT_LIST_DIR}/../build/toolchain" ABSOLUTE)
-    set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root")
-  elseif(EXISTS "${CMAKE_CURRENT_LIST_DIR}/../toolchain/bin/clang")
-    get_filename_component(_ra_root "${CMAKE_CURRENT_LIST_DIR}/../toolchain" ABSOLUTE)
-    set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root")
-  else()
-    message(FATAL_ERROR "RUSTAUTO_TOOLCHAIN_DIR not found; set -DRUSTAUTO_TOOLCHAIN_DIR=/path/to/toolchain")
-  endif()
-endif()
+include("${CMAKE_CURRENT_LIST_DIR}/rustauto-common.cmake")
+rustauto_init_toolchain(
+  TARGET_NAME "RH850"
+  DEFAULT_CPU "rh850g4mh"
+  ALLOWED_CPUS rh850g3m rh850g3kh rh850g4mh rh850g4mh-fxu
+)
 
-set(RUSTAUTO_CPU "rh850g4mh" CACHE STRING "RH850 CPU (rh850g3m, rh850g3kh, rh850g4mh, rh850g4mh-fxu)")
 set(_ra_triple "rh850-unknown-none-eabi")
 set(_ra_bin "${RUSTAUTO_TOOLCHAIN_DIR}/bin")
 

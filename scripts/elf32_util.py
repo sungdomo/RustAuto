@@ -22,6 +22,8 @@ ELFDATA2LSB = 1
 
 PT_LOAD = 1
 SHT_SYMTAB = 2
+SHT_RELA = 4
+SHT_REL = 9
 
 EM_V800 = 36
 EM_TRICORE = 44
@@ -30,6 +32,7 @@ ELF32_EHDR_SIZE = 52
 ELF32_PHDR_SIZE = 32
 ELF32_SHDR_SIZE = 40
 ELF32_SYM_SIZE = 16
+ELF32_REL_SIZE = 8
 
 # Explicit target RAM profiles: each maps a profile name to allowed (lo, hi)
 # half-open address windows [lo, hi).
@@ -208,6 +211,34 @@ class Elf32:
         self._shdrs = shdrs
         return list(shdrs)
 
+    def _validate_load_segment(
+        self,
+        ph: ProgramHeader,
+        windows: tuple[tuple[int, int], ...] | None,
+    ) -> None:
+        if ph.p_filesz > ph.p_memsz:
+            raise ValueError(
+                f"Invalid PT_LOAD segment in {self._label}: "
+                f"paddr=0x{ph.p_paddr:08x} filesz=0x{ph.p_filesz:x} > "
+                f"memsz=0x{ph.p_memsz:x}"
+            )
+        if ph.p_offset + ph.p_filesz > len(self.data):
+            raise ValueError(
+                f"Truncated PT_LOAD segment in {self._label}: "
+                f"paddr=0x{ph.p_paddr:08x} offset=0x{ph.p_offset:x} "
+                f"filesz=0x{ph.p_filesz:x} exceeds file size 0x{len(self.data):x}"
+            )
+        if windows is not None and (
+            not in_ram(ph.p_paddr, ph.p_memsz, windows)
+            or not in_ram(ph.p_paddr, ph.p_filesz, windows)
+        ):
+            allowed = ", ".join(f"0x{lo:08x}..0x{hi:08x}" for lo, hi in windows)
+            raise RuntimeError(
+                f"Refusing non-RAM PT_LOAD segment in {self._label}: "
+                f"paddr=0x{ph.p_paddr:08x} filesz=0x{ph.p_filesz:x} "
+                f"memsz=0x{ph.p_memsz:x} (allowed: {allowed})"
+            )
+
     def load_segments(
         self,
         ram_ranges: RamRangesSpec | None = None,
@@ -216,23 +247,20 @@ class Elf32:
     ) -> list[tuple[int, bytes, int]]:
         """Return PT_LOAD segments as (p_paddr, payload_bytes, p_memsz).
 
-        If ``ram_ranges`` is provided (either a profile name or sequence of
-        ``(lo, hi)`` windows), every PT_LOAD segment (including zero-filesz
-        BSS segments) is checked against those windows and any out-of-range
-        segment raises ``RuntimeError``.
+        Every PT_LOAD segment is validated for ``p_filesz <= p_memsz`` and
+        ``p_offset + p_filesz <= len(self.data)`` (raising ``ValueError`` on
+        malformed or truncated segments). If ``ram_ranges`` is provided (either
+        a profile name or sequence of ``(lo, hi)`` windows), every PT_LOAD
+        segment (including zero-filesz BSS segments) is checked against those
+        windows for both ``p_memsz`` and ``p_filesz``, raising ``RuntimeError``
+        if out of range.
         """
         windows = resolve_ram_ranges(ram_ranges) if ram_ranges is not None else None
         segs: list[tuple[int, bytes, int]] = []
         for ph in self.program_headers():
             if ph.p_type != PT_LOAD:
                 continue
-            if windows is not None and not in_ram(ph.p_paddr, ph.p_memsz, windows):
-                allowed = ", ".join(f"0x{lo:08x}..0x{hi:08x}" for lo, hi in windows)
-                raise RuntimeError(
-                    f"Refusing non-RAM PT_LOAD segment in {self._label}: "
-                    f"paddr=0x{ph.p_paddr:08x} memsz=0x{ph.p_memsz:x} "
-                    f"(allowed: {allowed})"
-                )
+            self._validate_load_segment(ph, windows)
             if ph.p_filesz > 0 or include_empty:
                 segs.append(
                     (
@@ -243,29 +271,71 @@ class Elf32:
                 )
         return segs
 
-    def _iter_symtab(self) -> Iterable[tuple[str, int, int]]:
+    def _read_symtab(self, sym_sh: SectionHeader) -> list[tuple[str, int, int]]:
+        """Decode all entries in a single SHT_SYMTAB section, preserving positional indices."""
         shdrs = self.section_headers()
+        if (
+            sym_sh.sh_type != SHT_SYMTAB
+            or sym_sh.sh_entsize < ELF32_SYM_SIZE
+            or sym_sh.sh_link >= len(shdrs)
+        ):
+            return []
+        str_sh = shdrs[sym_sh.sh_link]
+        strtab = self.data[str_sh.sh_offset : str_sh.sh_offset + str_sh.sh_size]
+        entries: list[tuple[str, int, int]] = []
+        sec_end = sym_sh.sh_offset + sym_sh.sh_size
+        limit = min(sec_end, len(self.data))
+        for pos in range(sym_sh.sh_offset, limit, sym_sh.sh_entsize):
+            if pos + sym_sh.sh_entsize > limit:
+                break
+            st_name, st_value, st_size, _st_info, _st_other, _st_shndx = (
+                struct.unpack_from("<IIIBBH", self.data, pos)
+            )
+            name = ""
+            if st_name < len(strtab):
+                end = strtab.find(b"\x00", st_name)
+                if end != -1:
+                    name = strtab[st_name:end].decode("utf-8", errors="ignore")
+            entries.append((name, st_value, st_size))
+        return entries
+
+    def _iter_symtab(self) -> Iterable[tuple[str, int, int]]:
+        for sh in self.section_headers():
+            if sh.sh_type != SHT_SYMTAB:
+                continue
+            for name, st_value, st_size in self._read_symtab(sh):
+                if name:
+                    yield name, st_value, st_size
+
+    def relocation_symbols(self) -> set[str]:
+        """Return non-empty symbol names referenced by SHT_REL and SHT_RELA sections."""
+        shdrs = self.section_headers()
+        symtabs: dict[int, list[tuple[str, int, int]]] = {}
+        reloc_syms: set[str] = set()
         for sh in shdrs:
             if (
-                sh.sh_type != SHT_SYMTAB
-                or sh.sh_entsize != ELF32_SYM_SIZE
+                sh.sh_type not in (SHT_REL, SHT_RELA)
+                or sh.sh_entsize < ELF32_REL_SIZE
                 or sh.sh_link >= len(shdrs)
             ):
                 continue
-            str_sh = shdrs[sh.sh_link]
-            strtab = self.data[str_sh.sh_offset : str_sh.sh_offset + str_sh.sh_size]
-            for pos in range(sh.sh_offset, sh.sh_offset + sh.sh_size, ELF32_SYM_SIZE):
-                if pos + ELF32_SYM_SIZE > len(self.data):
+            if sh.sh_link not in symtabs:
+                symtabs[sh.sh_link] = self._read_symtab(shdrs[sh.sh_link])
+            symtab = symtabs[sh.sh_link]
+            if not symtab:
+                continue
+            sec_end = sh.sh_offset + sh.sh_size
+            limit = min(sec_end, len(self.data))
+            for pos in range(sh.sh_offset, limit, sh.sh_entsize):
+                if pos + sh.sh_entsize > limit:
                     break
-                st_name, st_value, st_size, _st_info, _st_other, _st_shndx = (
-                    struct.unpack_from("<IIIBBH", self.data, pos)
-                )
-                if st_name < len(strtab):
-                    end = strtab.find(b"\x00", st_name)
-                    if end != -1:
-                        name = strtab[st_name:end].decode("utf-8", errors="ignore")
-                        if name:
-                            yield name, st_value, st_size
+                _r_offset, r_info = struct.unpack_from("<II", self.data, pos)
+                sym_idx = r_info >> 8
+                if sym_idx < len(symtab):
+                    sym_name = symtab[sym_idx][0]
+                    if sym_name:
+                        reloc_syms.add(sym_name)
+        return reloc_syms
 
     def symbols(
         self,
@@ -403,13 +473,7 @@ def _cmd_check_ram(args: argparse.Namespace) -> int:
         raise ValueError("Specify --profile and/or at least one --range LO:HI")
 
     elf = parse_elf32(args.elf, expected_machine=args.machine)
-    bad: list[tuple[str, str]] = []
-    for ph in elf.program_headers():
-        if ph.p_type == PT_LOAD and not in_ram(ph.p_paddr, ph.p_memsz, windows):
-            bad.append((hex(ph.p_paddr), hex(ph.p_memsz)))
-    if bad:
-        print(f"ERROR: non-RAM PT_LOAD in {args.elf}: {bad}", file=sys.stderr)
-        return 1
+    elf.load_segments(windows, include_empty=True)
     return 0
 
 

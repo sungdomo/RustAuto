@@ -11,6 +11,11 @@
 
 #include "rustauto_profile.h"
 #include "rustauto_lock.h"
+#if defined(__TRICORE__)
+#include "rustauto_tricore.h"
+#elif defined(__RH850__)
+#include "rustauto_rh850.h"
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -23,6 +28,7 @@
 #define RUSTAUTO_PROF_RAW_VERSION 10u
 #define RUSTAUTO_IPVK_LAST 2u        /* IPVK_VTableTarget = 2 in LLVM 22 */
 #define RUSTAUTO_DATA_ENTRY_SIZE 48u /* 32-bit IntPtrT, align 8 */
+#define RUSTAUTO_PROF_SEGMENT_COUNT 9u
 
 /* Anchor referenced by LLVM-instrumented translation units.
  * Marked weak so linking alongside `libprofiler_builtins.rlib` does not collide. */
@@ -83,14 +89,9 @@ typedef struct {
  * while a core holds g_profile_lock. */
 static inline uint32_t rustauto_prof_irq_save(void) {
 #if defined(__TRICORE__)
-  uint32_t prev;
-  __asm__ volatile("disable %0" : "=d"(prev) : : "memory");
-  return prev;
+  return __tricore_disable_and_save();
 #elif defined(__RH850__)
-  uint32_t psw;
-  __asm__ volatile("stsr 5, %0, 0" : "=r"(psw) : : "memory");
-  __asm__ volatile("di" ::: "memory");
-  return psw;
+  return __rh850_disable_and_save();
 #else
   return 0u;
 #endif
@@ -98,11 +99,9 @@ static inline uint32_t rustauto_prof_irq_save(void) {
 
 static inline void rustauto_prof_irq_restore(uint32_t state) {
 #if defined(__TRICORE__)
-  __asm__ volatile("restore %0" : : "d"(state) : "memory");
+  __tricore_restore(state);
 #elif defined(__RH850__)
-  if ((state & (1u << 5)) == 0u) {
-    __asm__ volatile("ei" ::: "memory");
-  }
+  __rh850_restore(state);
 #else
   (void)state;
 #endif
@@ -127,12 +126,10 @@ static inline void rustauto_prof_unlock(uint32_t irq_state) {
 __attribute__((weak)) uint64_t
 __atomic_fetch_add_8(volatile uint64_t *ptr, uint64_t val, int memorder) {
   (void)memorder;
-  uint32_t irq = rustauto_prof_irq_save();
-  rustauto_spin_lock(&g_profile_lock);
+  uint32_t irq_state = rustauto_prof_lock();
   uint64_t old = *ptr;
   *ptr = old + val;
-  rustauto_spin_unlock(&g_profile_lock);
-  rustauto_prof_irq_restore(irq);
+  rustauto_prof_unlock(irq_state);
   return old;
 }
 #endif
@@ -201,6 +198,25 @@ static void rustauto_prof_build_header(const rustauto_prof_layout_t *layout,
   hdr->ValueKindLast = RUSTAUTO_IPVK_LAST;
 }
 
+static void rustauto_prof_build_segments(
+    const rustauto_prof_layout_t *layout, const rustauto_prof_header_t *hdr,
+    rustauto_prof_segment_t segments[RUSTAUTO_PROF_SEGMENT_COUNT]) {
+  segments[0] = (rustauto_prof_segment_t){(const uint8_t *)hdr, sizeof(*hdr)};
+  segments[1] = (rustauto_prof_segment_t){__start___llvm_prf_data,
+                                          (size_t)layout->data_sz};
+  segments[2] = (rustauto_prof_segment_t){
+      NULL, (size_t)(layout->data_padded - layout->data_sz)};
+  segments[3] = (rustauto_prof_segment_t){__start___llvm_prf_cnts,
+                                          (size_t)layout->cnts_sz};
+  segments[4] = (rustauto_prof_segment_t){NULL, (size_t)layout->cnts_pad};
+  segments[5] = (rustauto_prof_segment_t){__start___llvm_prf_bits,
+                                          (size_t)layout->bits_sz};
+  segments[6] = (rustauto_prof_segment_t){NULL, (size_t)layout->bits_pad};
+  segments[7] = (rustauto_prof_segment_t){__start___llvm_prf_names,
+                                          (size_t)layout->names_sz};
+  segments[8] = (rustauto_prof_segment_t){NULL, (size_t)layout->names_pad};
+}
+
 uint64_t __llvm_profile_get_magic(void) { return RUSTAUTO_PROF_RAW_MAGIC_32; }
 
 uint64_t __llvm_profile_get_version(void) { return RUSTAUTO_PROF_RAW_VERSION; }
@@ -243,35 +259,23 @@ int rustauto_profile_write_buffer(uint8_t *buf, size_t buf_len,
   rustauto_prof_header_t hdr;
   rustauto_prof_build_header(&layout, &hdr);
 
+  rustauto_prof_segment_t segments[RUSTAUTO_PROF_SEGMENT_COUNT];
+  rustauto_prof_build_segments(&layout, &hdr, segments);
+
   uint32_t irq_state = rustauto_prof_lock();
 
   uint8_t *dst = buf;
-  memcpy(dst, &hdr, sizeof(hdr));
-  dst += sizeof(hdr);
-
-  if (layout.data_sz)
-    memcpy(dst, __start___llvm_prf_data, (size_t)layout.data_sz);
-  if (layout.data_padded > layout.data_sz)
-    memset(dst + layout.data_sz, 0,
-           (size_t)(layout.data_padded - layout.data_sz));
-  dst += layout.data_padded;
-
-  if (layout.cnts_sz)
-    memcpy(dst, __start___llvm_prf_cnts, (size_t)layout.cnts_sz);
-  if (layout.cnts_pad)
-    memset(dst + layout.cnts_sz, 0, (size_t)layout.cnts_pad);
-  dst += layout.cnts_sz + layout.cnts_pad;
-
-  if (layout.bits_sz)
-    memcpy(dst, __start___llvm_prf_bits, (size_t)layout.bits_sz);
-  if (layout.bits_pad)
-    memset(dst + layout.bits_sz, 0, (size_t)layout.bits_pad);
-  dst += layout.bits_sz + layout.bits_pad;
-
-  if (layout.names_sz)
-    memcpy(dst, __start___llvm_prf_names, (size_t)layout.names_sz);
-  if (layout.names_pad)
-    memset(dst + layout.names_sz, 0, (size_t)layout.names_pad);
+  for (size_t i = 0u; i < RUSTAUTO_PROF_SEGMENT_COUNT; ++i) {
+    size_t len = segments[i].len;
+    if (len == 0u)
+      continue;
+    if (segments[i].src) {
+      memcpy(dst, segments[i].src, len);
+    } else {
+      memset(dst, 0, len);
+    }
+    dst += len;
+  }
 
   rustauto_prof_unlock(irq_state);
 
@@ -303,30 +307,21 @@ int rustauto_profile_stream(uint8_t *scratch, size_t scratch_len,
   rustauto_prof_header_t hdr;
   rustauto_prof_build_header(&layout, &hdr);
 
-  const rustauto_prof_segment_t segments[9] = {
-      {(const uint8_t *)&hdr, sizeof(hdr)},
-      {__start___llvm_prf_data, (size_t)layout.data_sz},
-      {NULL, (size_t)(layout.data_padded - layout.data_sz)},
-      {__start___llvm_prf_cnts, (size_t)layout.cnts_sz},
-      {NULL, (size_t)layout.cnts_pad},
-      {__start___llvm_prf_bits, (size_t)layout.bits_sz},
-      {NULL, (size_t)layout.bits_pad},
-      {__start___llvm_prf_names, (size_t)layout.names_sz},
-      {NULL, (size_t)layout.names_pad},
-  };
+  rustauto_prof_segment_t segments[RUSTAUTO_PROF_SEGMENT_COUNT];
+  rustauto_prof_build_segments(&layout, &hdr, segments);
 
   size_t seg_idx = 0u;
   size_t seg_off = 0u;
   size_t total_emitted = 0u;
 
-  while (seg_idx < 9u) {
+  while (seg_idx < RUSTAUTO_PROF_SEGMENT_COUNT) {
     size_t filled = 0u;
 
     /* Copy up to scratch_len bytes under IRQ-masked SMP lock, then release the
      * lock before invoking the user sink callback so ISRs or instrumented sink
      * code can never recursively deadlock on g_profile_lock. */
     uint32_t irq_state = rustauto_prof_lock();
-    while (seg_idx < 9u && filled < scratch_len) {
+    while (seg_idx < RUSTAUTO_PROF_SEGMENT_COUNT && filled < scratch_len) {
       size_t seg_len = segments[seg_idx].len;
       if (seg_off >= seg_len) {
         seg_idx++;

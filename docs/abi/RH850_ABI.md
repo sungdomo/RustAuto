@@ -1,7 +1,7 @@
 # Renesas RH850 ABI & Board-Vendor Interoperability Specification
 
 Target cores: **Renesas RH850 G3M / G3KH** (F1x, U2A) and **RH850 G4MH** (U2A/U2B/U2C).
-Implemented ABI profile: **RH850 ELF-EABI**, with a verified compatible subset and documented FFI rules for **Renesas CC-RH (CS+ / e² studio)**, plus vendor delta notes for Green Hills (`ccrh850`) and HighTec.
+Implemented ABI profiles: default **RH850 ELF-EABI** and opt-in native **Renesas CC-RH ABI** (`-mabi=ccrh` / `rh850-*-unknown-none-ccrh` for **Renesas CS+ / e² studio**), plus vendor delta notes for Green Hills (`ccrh850`) and HighTec.
 
 ## 1. Register Architecture
 
@@ -21,23 +21,29 @@ RH850 provides 32 general-purpose 32-bit registers (`r0`–`r31`):
 | `r30` | `30` | `ep` | Element Pointer (short load/store `sld`/`sst` base) |
 | `r31` | `31` | `lp` | Link Pointer (return address set by `jarl`) |
 
-## 2. Implemented ABI Profile: RH850 ELF-EABI
+## 2. Implemented ABI Profiles: RH850 ELF-EABI (Default) & Opt-In Native CC-RH (`-mabi=ccrh`)
 
-RustAuto implements a single **RH850 ELF-EABI** calling convention across `rustc` and `clang`/`clang++` (defined in `llvm-targets/RH850/RH850CallingConv.td`). For RH850, the Clang driver only parses `-mcpu=` (`rh850g3m`, `rh850g3kh`, `rh850g4mh`, `rh850g4mh-fxu`, per `getRH850MultilibFlags` in `patches/llvm-22-rustauto.patch`) and does not provide any ABI-selection CLI option.
+RustAuto implements two RH850 calling conventions across `rustc` and `clang`/`clang++` (defined in `llvm-targets/RH850/RH850CallingConv.td` and `Clang::RenderTargetOptions` in `patches/llvm-22-rustauto.patch`):
 
-- **Arguments**: First 4 word-sized arguments (scalars and pointers uniformly share GPRs) pass in `r6`, `r7`, `r8`, `r9`.
-- **64-bit Arguments (`i64`, `u64`, `f64`)**: Always consume an even-aligned consecutive register pair (`r6:r7` or `r8:r9`). When a 64-bit argument follows an odd number of 32-bit arguments (e.g., `r6` is occupied), `r7` is skipped and the 64-bit value is placed in `r8:r9`; if no even pair remains, it spills to the stack.
-- **Stack Spill**: 4-byte aligned stack slots above `sp` (`[r3+0]`, `[r3+4]`, ...) once argument registers are exhausted.
-- **Return Values**: 32-bit values and pointers return in `r10`; 64-bit scalars and `<= 8B` structs return directly in `r10:r11` (little-endian: `r10` = low 32 bits, `r11` = high 32 bits). Structs larger than 8 bytes return via a hidden `sret` pointer.
-- **Variadic Functions**: Stack-only varargs (`CC_RH850_VarArg`).
-- **Symbol Naming**: Unprefixed ELF symbols (`sym`, without a leading underscore).
-- **Callee-Saved Set**: `r20`–`r29` and `r31` (`lp`).
+1. **Default RH850 ELF-EABI Profile** (`--target=rh850-unknown-none-eabi` / `-mabi=eabi` in Clang; `rh850-g3m-unknown-none-eabi` and `rh850-g4mh-unknown-none-eabi` in `rustc`):
+   - **Arguments**: First 4 word-sized arguments (scalars and pointers uniformly share GPRs) pass in `r6`, `r7`, `r8`, `r9`.
+   - **64-bit Arguments (`i64`, `u64`, `f64`)**: Always consume an even-aligned consecutive register pair (`r6:r7` or `r8:r9`). When a 64-bit argument follows an odd number of 32-bit arguments (e.g., `r6` is occupied), `r7` is skipped and the 64-bit value is placed in `r8:r9`; if no even pair remains, it spills to the stack.
+   - **Stack Spill**: 4-byte aligned stack slots above `sp` (`[r3+0]`, `[r3+4]`, ...) once argument registers are exhausted.
+   - **Return Values**: 32-bit values and pointers return in `r10`; 64-bit scalars and `<= 8B` structs return directly in `r10:r11` (little-endian: `r10` = low 32 bits, `r11` = high 32 bits). Structs larger than 8 bytes return via a hidden `sret` pointer.
+   - **Variadic Functions**: Stack-only varargs (`CC_RH850_VarArg`).
+   - **Symbol Naming**: Unprefixed ELF symbols (`sym`, without a leading underscore).
+   - **Callee-Saved Set**: `r20`–`r29` and `r31` (`lp`).
+
+2. **Opt-In Native Renesas CC-RH ABI Mode** (`-mabi=ccrh` or `--target=rh850-unknown-none-ccrh` in Clang/LLVM; `rh850-g3m-unknown-none-ccrh` and `rh850-g4mh-unknown-none-ccrh` in `rustc`):
+   - **Driver & Target Selection**: Clang parses `-mabi=ccrh` (or defaults to `-target-abi ccrh` whenever the triple environment is `ccrh`, e.g., `--target=rh850-unknown-none-ccrh`) alongside `-mcpu=` (`rh850g3m`, `rh850g3kh`, `rh850g4mh`, `rh850g4mh-fxu`). In `rustc`, `rh850-g3m-unknown-none-ccrh` and `rh850-g4mh-unknown-none-ccrh` ship prebuilt `#![no_std]` sysroots (`core`, `compiler_builtins`, `alloc`, `profiler_builtins`, `rustauto_atomic64`, `rustauto_rh850`, `start.o`, `default.ld`) using `e-m:o` leading-underscore mangling and `llvm-abiname: "ccrh"`.
+   - **CC-RH V2.08.00 Native Parity**: Matches Renesas CC-RH V2.08.00 without manual FFI shims across all four ABI rules: leading `_` symbol prefix (`_sym`), unaligned `r7:r8` 64-bit argument pairs after a 32-bit argument, hidden `sret` pointer in `r6` for `<= 8B` struct returns, and callee-saved `r7..r9` variadic register save areas.
+   - **C/C++ Multilib Scope (`lib/clang-runtimes/`)**: Standalone C11/C++17 runtime multilibs in `lib/clang-runtimes/` (`multilib.yaml`: `rh850/g3m`, `rh850/g4mh`, `rh850/g4mh-fxu`) ship **ELF-EABI** archives only; `-mabi=ccrh` C/C++ multilib runtimes are not shipped (compile freestanding CC-RH C/C++ interop objects with `-ffreestanding -mabi=ccrh` or link against Renesas CC-RH runtime libraries).
 
 ### Verified Renesas CC-RH V2.08.00 Compatible Subset
 
-Automated vendor ABI verification in `qualification/ABI_INTEROP.md` (`scripts/test-vendor-abi.py`) confirms identical register and stack lowering between **Renesas CC-RH V2.08.00** and **RustAuto ELF-EABI** for the following six cases:
+Automated vendor ABI verification in `qualification/ABI_INTEROP.md` (`scripts/test-vendor-abi.py`) confirms identical register and stack lowering between **Renesas CC-RH V2.08.00** and both RustAuto RH850 ABI modes for the following six cases:
 
-| ABI Case | CC-RH V2.08.00 & RustAuto ELF-EABI |
+| ABI Case | CC-RH V2.08.00 & RustAuto |
 | :--- | :--- |
 | `r6`–`r9` scalar arguments -> `r10` return | Identical |
 | 6-argument stack spill (`[r3+0]`, `[r3+4]`) | Identical |
@@ -46,20 +52,20 @@ Automated vendor ABI verification in `qualification/ABI_INTEROP.md` (`scripts/te
 | `<= 8B` `Pair` struct argument (`r6`, `r7` -> `r10`) | Identical |
 | `<= 8B` `MixedPI` struct argument (`0[r6] + r7` -> `r10`) | Identical |
 
-### Documented CC-RH V2.08.00 vs. ELF-EABI Divergences & Mandatory FFI Workarounds
+### Opt-In CC-RH ABI Parity vs. Default ELF-EABI FFI Rules
 
-Automated tests in `qualification/ABI_INTEROP.md` programmatically assert four breaking divergences between Renesas CC-RH V2.08.00 and RustAuto ELF-EABI. When interoperating across a CC-RH / RustAuto boundary, engineers **MUST** follow the rules mandated in `qualification/SAFETY_MANUAL.md`:
+Automated tests in `qualification/ABI_INTEROP.md` verify **4/4** native CC-RH parity rules under `-mabi=ccrh` / `rh850-*-unknown-none-ccrh`. When instead mixing **default ELF-EABI** (`rh850-*-unknown-none-eabi`) objects directly with CC-RH `.obj` files, engineers **MUST** bridge the four differences per `qualification/SAFETY_MANUAL.md`:
 
-| Divergence | CC-RH V2.08.00 | RustAuto ELF-EABI | Mandatory FFI Workaround (`qualification/SAFETY_MANUAL.md`) |
-| :--- | :--- | :--- | :--- |
-| **Leading `_` symbol prefix** | `_sym` | `sym` | Use `#[link_name = "_sym"]` in Rust FFI declarations when targeting CC-RH symbols. |
-| **64-bit arg after 32-bit arg** | Unaligned `r7:r8` | Even-aligned `r8:r9` (`r7` skipped) | Use explicit pointer/wrapper shims or avoid odd-offset 64-bit parameters across boundaries. |
-| **`<= 8B` struct return** | Hidden `sret` pointer in `r6` | Direct in `r10:r11` | Return `<= 8B` structs via explicit out-pointer parameters across boundaries. |
-| **Variadic functions** | Callee pushes `r7..r9` register save area | Stack-only varargs | Do not call variadic functions directly across CC-RH / ELF-EABI boundaries. |
+| ABI Rule | CC-RH V2.08.00 | RustAuto (`-mabi=ccrh` / `*-ccrh`) | RustAuto ELF-EABI (default) | ELF-EABI Boundary Workaround (`qualification/SAFETY_MANUAL.md`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Leading `_` symbol prefix** | `_sym` | `_sym` | `sym` | Use `#[link_name = "_sym"]` in Rust FFI declarations when mixing ELF-EABI with CC-RH symbols. |
+| **64-bit arg after 32-bit arg** | Unaligned `r7:r8` | Unaligned `r7:r8` | Even-aligned `r8:r9` (`r7` skipped) | Use explicit pointer/wrapper shims or avoid odd-offset 64-bit parameters across ELF-EABI/CC-RH boundaries. |
+| **`<= 8B` struct return** | Hidden `sret` pointer in `r6` | Hidden `sret` pointer in `r6` | Direct in `r10:r11` | Return `<= 8B` structs via explicit out-pointer parameters across ELF-EABI/CC-RH boundaries. |
+| **Variadic functions** | Callee pushes `r7..r9` register save area | Callee pushes `r7..r9` register save area | Stack-only varargs | Do not call variadic functions directly across ELF-EABI / CC-RH boundaries. |
 
 ### Vendor ABI Delta Notes (Green Hills & HighTec)
 - **Green Hills (`ccrh850`)** and **HighTec** differ in `r20`–`r29` vs `r25`–`r29` small-data/thread-pointer reservations, `r4`/`r5` (`gp`/`tp`) initialization conventions, and 64-bit register pair alignment rules.
-- RustAuto does not implement alternate vendor ABI modes; cross-toolchain integration with Green Hills or HighTec must be restricted to the shared register/stack conventions or wrapped in explicit C shims.
+- RustAuto implements RH850 ELF-EABI (default) and opt-in Renesas CC-RH ABI (`-mabi=ccrh`), not Green Hills or HighTec vendor ABI modes; cross-toolchain integration with Green Hills or HighTec must be restricted to shared register/stack conventions or wrapped in explicit C shims.
 
 ## 3. Code Density, Atomics, and Core Variants
 
@@ -75,9 +81,9 @@ Automated tests in `qualification/ABI_INTEROP.md` programmatically assert four b
 ## 4. ELF Metadata & Vendor Toolchain Interop
 
 - **ELF Machine**: `EM_V800 = 36` (`0x24`) with RH850 architecture `e_flags` (`0x101501` for G3M/G3KH, `0x301501` for G4MH, `0x301505` for G4MH FXU), `EI_CLASS = ELFCLASS32`, `EI_DATA = ELFDATA2LSB`.
-- **Linker Interop (`lld` vs. Renesas `rlink`)**:
-  - RustAuto `lld` (`rust-lld`) **rejects Renesas CC-RH `.obj` files** because CC-RH emits proprietary relocation type `100` (`unknown relocation (Unknown (100)) against symbol .text`, verified in `qualification/ABI_INTEROP.md`).
-  - Per `qualification/SAFETY_MANUAL.md`, do not pass CC-RH `.obj` files to `lld`. Instead, link CC-RH objects together with RustAuto static libraries/objects using **Renesas `rlink`**, or recompile shared C modules with **RustAuto `clang`** (`--target=rh850-unknown-none-eabi -mcpu=...`).
+- **Linker Interop (`lld` direct CC-RH linking & Renesas `rlink`)**:
+  - RustAuto `lld` (`rust-lld`) **directly links Renesas CC-RH `.obj` files** by decoding and applying `R_V850_PC9` (relocation type `100` / `0x64`) and `R_V850_PC16U` (relocation type `95` / `0x5F`) alongside verified `EM_V800` relocations in `lld/ELF/Arch/RH850.cpp` (verified in `qualification/ABI_INTEROP.md`), while continuing to reject unverified relocation types in `RH850::getRelExpr`.
+  - Teams targeting Renesas CC-RH interop can link `rh850-*-unknown-none-ccrh` Rust objects and `-mabi=ccrh` Clang objects directly with CC-RH `.obj` files via `lld`, or link static libraries with **Renesas `rlink`**.
 - **Debugger Interop (Renesas CS+ / e² studio / TRACE32)**:
   - DWARF register IDs map 1:1 to `r0`–`r31` (`0..31`) plus FPU/system registers.
   - See `bsp/rh850-u2x/README.md` for mapping LLD sections to Renesas `rlink` `-start` section addresses and debugging via E2 Emulator / TRACE32.

@@ -6,26 +6,41 @@ struct RustAutoToolchain {
     bin_dir: Option<PathBuf>,
     clang_triple: &'static str,
     cpu: &'static str,
+    extra_flags: &'static [&'static str],
 }
 
 impl RustAutoToolchain {
-    const TARGET_MAP: &'static [(&'static str, &'static str, &'static str)] = &[
-        ("tricore-tc162", "tricore-unknown-none-eabi", "tc37x"),
-        ("tricore-tc18", "tricore-unknown-none-eabi", "tc49x"),
-        ("rh850-g3m", "rh850-unknown-none-eabi", "rh850g3m"),
-        ("rh850-g4mh", "rh850-unknown-none-eabi", "rh850g4mh"),
-    ];
+    const TARGET_MAP: &'static [(&'static str, &'static str, &'static str, &'static [&'static str])] =
+        &[
+            ("tricore-tc162", "tricore-unknown-none-eabi", "tc37x", &[]),
+            ("tricore-tc18", "tricore-unknown-none-eabi", "tc49x", &[]),
+            (
+                "rh850-g3m-unknown-none-ccrh",
+                "rh850-unknown-none-eabi",
+                "rh850g3m",
+                &["-mabi=ccrh"],
+            ),
+            (
+                "rh850-g4mh-unknown-none-ccrh",
+                "rh850-unknown-none-eabi",
+                "rh850g4mh",
+                &["-mabi=ccrh"],
+            ),
+            ("rh850-g3m", "rh850-unknown-none-eabi", "rh850g3m", &[]),
+            ("rh850-g4mh", "rh850-unknown-none-eabi", "rh850g4mh", &[]),
+        ];
 
     fn discover(target: &str) -> Self {
-        let &(_, clang_triple, cpu) = Self::TARGET_MAP
+        let &(_, clang_triple, cpu, extra_flags) = Self::TARGET_MAP
             .iter()
-            .find(|&&(prefix, _, _)| target.starts_with(prefix))
+            .find(|&&(prefix, _, _, _)| target.starts_with(prefix))
             .unwrap_or_else(|| panic!("Unsupported target for cargo-c-ffi-demo: {target}"));
 
         Self {
             bin_dir: Self::resolve_bin_dir(),
             clang_triple,
             cpu,
+            extra_flags,
         }
     }
 
@@ -64,6 +79,7 @@ impl RustAutoToolchain {
         let status = Command::new(self.tool(compiler))
             .arg(format!("--target={}", self.clang_triple))
             .arg(format!("-mcpu={}", self.cpu))
+            .args(self.extra_flags)
             .args(flags)
             .args(["-ffreestanding", "-O2", "-g", "-Wall", "-Werror", "-c", src, "-o"])
             .arg(out)

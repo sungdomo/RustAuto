@@ -2,6 +2,9 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/release-common.sh
+source "${ROOT_DIR}/scripts/release-common.sh"
+
 VERSION="${RUSTAUTO_VERSION:-0.4.0}"
 PKG_NAME="rustauto-${VERSION}-linux-x86_64"
 DEFAULT_OUT="${ROOT_DIR}/build/release/${PKG_NAME}.tar.gz"
@@ -22,20 +25,6 @@ fi
 
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "${ROOT_DIR}" log -1 --format=%ct 2>/dev/null || echo 1700000000)}"
 export TZ=UTC
-
-TARGETS=(
-  tricore-tc162-unknown-none-eabi
-  tricore-tc18-unknown-none-eabi
-  rh850-g3m-unknown-none-eabi
-  rh850-g4mh-unknown-none-eabi
-)
-
-STD_TARGETS=(
-  tricore-tc162-unknown-rustauto-eabi
-  tricore-tc18-unknown-rustauto-eabi
-  rh850-g3m-unknown-rustauto-eabi
-  rh850-g4mh-unknown-rustauto-eabi
-)
 
 STD_TARGET_SPECS=(
   "tricore-tc162-unknown-rustauto-eabi:tricore/tc162"
@@ -73,7 +62,7 @@ build_tarball() {
   cp "${ROOT_DIR}"/bsp/rh850-u2x/* "${pkg_dir}/bsp/rh850-u2x/"
   cp "${ROOT_DIR}"/qualification/*.md "${pkg_dir}/qualification/"
 
-  for tgt in "${TARGETS[@]}"; do
+  for tgt in "${NOSTD_TARGETS[@]}"; do
     local src_dir="${ROOT_DIR}/build/sysroot/${tgt}"
     local dst_dir="${pkg_dir}/sysroot/${tgt}"
     mkdir -p "${dst_dir}"
@@ -124,42 +113,7 @@ build_tarball() {
   if (( WITH_TOOLCHAIN == 1 )); then
     bash "${ROOT_DIR}/scripts/install-toolchain.sh" --prefix "${pkg_dir}/toolchain" >/dev/null
 
-    for bin in rustc cargo clang clang++ lld; do
-      if [[ ! -x "${pkg_dir}/toolchain/bin/${bin}" ]]; then
-        echo "ERROR: missing required toolchain binary ${pkg_dir}/toolchain/bin/${bin}." >&2
-        exit 1
-      fi
-    done
-    for tgt in "${TARGETS[@]}"; do
-      local tc_lib_dir="${pkg_dir}/toolchain/lib/rustlib/${tgt}/lib"
-      for req_lib in libcore.rlib libcompiler_builtins.rlib liballoc.rlib libprofiler_builtins.rlib; do
-        if [[ ! -f "${tc_lib_dir}/${req_lib}" ]]; then
-          echo "ERROR: missing ${tc_lib_dir}/${req_lib} in staged toolchain." >&2
-          exit 1
-        fi
-      done
-      case "${tgt}" in
-        tricore-*)
-          if [[ ! -f "${tc_lib_dir}/librustauto_tricore.rlib" ]]; then
-            echo "ERROR: missing ${tc_lib_dir}/librustauto_tricore.rlib; run 'make build-tricore-hal' first." >&2
-            exit 1
-          fi
-          ;;
-        rh850-*)
-          if [[ ! -f "${tc_lib_dir}/librustauto_rh850.rlib" ]]; then
-            echo "ERROR: missing ${tc_lib_dir}/librustauto_rh850.rlib; run 'make build-rh850-hal' first." >&2
-            exit 1
-          fi
-          ;;
-      esac
-    done
-    for tgt in "${STD_TARGETS[@]}"; do
-      local std_lib_dir="${pkg_dir}/toolchain/lib/rustlib/${tgt}/lib"
-      if ! compgen -G "${std_lib_dir}/libstd*.rlib" >/dev/null; then
-        echo "ERROR: missing std sysroot (libstd*.rlib) for ${tgt} in ${std_lib_dir}; run 'make build-std-sysroot' first." >&2
-        exit 1
-      fi
-    done
+    verify_toolchain_layout "${pkg_dir}/toolchain"
 
     mkdir -p "${pkg_dir}/scripts" "${pkg_dir}/examples/cargo-nostd-demo/.cargo" "${pkg_dir}/examples/cargo-nostd-demo/src" "${pkg_dir}/build/bsp"
     cp -p "${ROOT_DIR}/scripts/install-toolchain.sh" "${pkg_dir}/scripts/"
@@ -201,7 +155,7 @@ LLVM_Baseline: llvmorg-22.1.8
 Rust_Baseline: 1.100.1
 Clang_C_CXX: Standalone C11 / C++17 (multilib.yaml: tc162, tc18, g3m, g4mh, g4mh-fxu)
 Source_Date_Epoch: ${SOURCE_DATE_EPOCH}
-Targets: ${TARGETS[*]}
+Targets: ${NOSTD_TARGETS[*]}
 Std_Targets: ${STD_TARGETS[*]}
 EOF
 

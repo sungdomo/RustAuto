@@ -279,7 +279,14 @@ class WinIdeaSession:
         zero_bss: bool = False,
     ) -> None:
         """Upload ELF PT_LOAD segments to RAM, optionally zeroing BSS tail (memsz > filesz)."""
-        for paddr, blob, memsz in segments:
+        validated = list(segments)
+        for paddr, blob, memsz in validated:
+            if memsz < 0 or len(blob) > memsz:
+                raise ValueError(
+                    f"Refusing PT_LOAD segment with payload exceeding memsz: "
+                    f"paddr=0x{paddr:08x} filesz=0x{len(blob):x} memsz=0x{memsz:x}"
+                )
+        for paddr, blob, memsz in validated:
             self.write_memory(paddr, blob)
             if zero_bss and memsz > len(blob):
                 self.write_memory(paddr + len(blob), bytes(memsz - len(blob)))

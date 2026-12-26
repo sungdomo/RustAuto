@@ -16,6 +16,7 @@ buffer, merges via `llvm-profdata`, and verifies:
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import socket
 import struct
@@ -24,6 +25,7 @@ import tempfile
 import time
 from pathlib import Path
 
+import cli_util
 from hil_common import (
     DSPR0_RANGE_VENDOR,
     MAILBOX_ADDR as HIL_MBOX_ADDR,
@@ -317,11 +319,28 @@ def run_hil_mcdc(elf: Path, profraw: Path, workspace: str, winidea: str, host: s
             session.reboot_flash()
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--hil", action="store_true")
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument("--hil", action="store_true", help="Also run C11 MC/DC live on AURIX TC4D9XP silicon")
     add_winidea_args(ap, default_timeout_ms=5000, include_reboot_flash=True)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+
+    cli_util.require_tools(
+        [
+            cli_util.ToolSpec("clang", os.environ.get("CLANG", str(CLANG)), "Run 'make install-toolchain' first."),
+            cli_util.ToolSpec("rustc", os.environ.get("RUSTC", str(RUSTC)), "Run 'make install-toolchain' first."),
+            cli_util.ToolSpec("llvm-profdata", str(LLVM_PROFDATA), "Run 'make install-toolchain' first."),
+            cli_util.ToolSpec("llvm-cov", str(LLVM_COV), "Run 'make install-toolchain' first."),
+            cli_util.ToolSpec("llvm-mc", os.environ.get("LLVM_MC", str(LLVM_MC)), "Run 'make build-llvm' first."),
+            cli_util.ToolSpec("lld", os.environ.get("LLD", str(LLD)), "Run 'make build-llvm' first."),
+            cli_util.ToolSpec("llvm-nm", os.environ.get("LLVM_NM", str(LLVM_NM)), "Run 'make build-llvm' first."),
+            cli_util.ToolSpec("qemu-system-tricore", QEMU_TRICORE, "Install qemu-system-misc."),
+        ],
+        root=ROOT,
+    )
 
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
 

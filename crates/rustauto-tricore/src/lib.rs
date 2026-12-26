@@ -118,7 +118,7 @@ pub unsafe fn mfcr<const ADDR: u16>() -> u32 {
             "mfcr {dst}, {addr}",
             dst = out(reg_data) val,
             addr = const ADDR,
-            options(nomem, nostack, preserves_flags),
+            options(nostack, preserves_flags),
         );
     }
     val
@@ -135,7 +135,7 @@ pub unsafe fn mtcr<const ADDR: u16>(val: u32) {
             "mtcr {addr}, {src}",
             addr = const ADDR,
             src = in(reg_data) val,
-            options(nomem, nostack, preserves_flags),
+            options(nostack, preserves_flags),
         );
     }
 }
@@ -155,7 +155,7 @@ pub unsafe fn mfdcr<const ADDR: u16>() -> u64 {
             addr = const ADDR,
             out("d2") lo,
             out("d3") hi,
-            options(nomem, nostack, preserves_flags),
+            options(nostack, preserves_flags),
         );
     }
     (lo as u64) | ((hi as u64) << 32)
@@ -176,7 +176,7 @@ pub unsafe fn mtdcr<const ADDR: u16>(val: u64) {
             addr = const ADDR,
             in("d2") lo,
             in("d3") hi,
-            options(nomem, nostack, preserves_flags),
+            options(nostack, preserves_flags),
         );
     }
 }
@@ -184,20 +184,20 @@ pub unsafe fn mtdcr<const ADDR: u16>(val: u64) {
 /// Synchronize data memory accesses (`dsync`).
 #[inline(always)]
 pub fn dsync() {
-    unsafe { core::arch::asm!("dsync", options(nomem, nostack, preserves_flags)) }
+    unsafe { core::arch::asm!("dsync", options(nostack, preserves_flags)) }
 }
 
 /// Synchronize the instruction pipeline (`isync`).
 #[inline(always)]
 pub fn isync() {
-    unsafe { core::arch::asm!("isync", options(nomem, nostack, preserves_flags)) }
+    unsafe { core::arch::asm!("isync", options(nostack, preserves_flags)) }
 }
 
 /// Synchronize local memory accesses (`lsync`, TC1.8).
 #[cfg(target_feature = "tc18")]
 #[inline(always)]
 pub fn lsync() {
-    unsafe { core::arch::asm!("lsync", options(nomem, nostack, preserves_flags)) }
+    unsafe { core::arch::asm!("lsync", options(nostack, preserves_flags)) }
 }
 
 /// Enable interrupts (`enable`, sets `ICR.IE = 1`).
@@ -208,7 +208,7 @@ pub fn lsync() {
 /// handlers must be properly configured.
 #[inline(always)]
 pub unsafe fn enable() {
-    unsafe { core::arch::asm!("enable", options(nomem, nostack, preserves_flags)) }
+    unsafe { core::arch::asm!("enable", options(nostack, preserves_flags)) }
 }
 
 /// Disable interrupts (`disable`, clears `ICR.IE = 0`).
@@ -218,7 +218,7 @@ pub unsafe fn enable() {
 /// interrupts for extended periods can delay fault or watchdog servicing.
 #[inline(always)]
 pub unsafe fn disable() {
-    unsafe { core::arch::asm!("disable", options(nomem, nostack, preserves_flags)) }
+    unsafe { core::arch::asm!("disable", options(nostack, preserves_flags)) }
 }
 
 /// Save previous interrupt enable state (`ICR.IE`) and disable interrupts (`disable d[c]`).
@@ -234,7 +234,7 @@ pub unsafe fn disable_and_save() -> u32 {
         core::arch::asm!(
             "disable {dst}",
             dst = out(reg_data) prev,
-            options(nomem, nostack, preserves_flags),
+            options(nostack, preserves_flags),
         );
     }
     prev
@@ -252,9 +252,79 @@ pub unsafe fn restore(prev: u32) {
         core::arch::asm!(
             "restore {src}",
             src = in(reg_data) prev,
-            options(nomem, nostack, preserves_flags),
+            options(nostack, preserves_flags),
         );
     }
+}
+
+/// Scoped RAII critical-section guard that masks interrupts on entry and
+/// restores the prior interrupt enable state (`ICR.IE`) on drop.
+///
+/// Dropping this guard invokes [`restore`] with the saved state captured by
+/// [`disable_and_save`], ensuring interrupts are restored on normal scope exit,
+/// early returns, and stack unwinding (`panic = "unwind"`).
+///
+/// This type is `!Send` and `!Sync` so that an interrupt mask acquired on one
+/// core or thread cannot be transferred to another.
+#[must_use = "dropping the guard immediately restores the previous interrupt state"]
+pub struct CriticalSection {
+    saved: u32,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl CriticalSection {
+    /// Enter a critical section by saving the current interrupt enable state
+    /// (`ICR.IE`) and disabling interrupts via [`disable_and_save`].
+    ///
+    /// Interrupts are restored automatically when the returned guard is dropped.
+    ///
+    /// # Safety
+    /// Requires supervisor or user-1 privilege (depending on `PSW.IO`). Masking
+    /// interrupts for extended periods can delay fault or watchdog servicing,
+    /// and dropping the guard may immediately vector to pending ISRs if
+    /// interrupts were previously enabled.
+    #[inline(always)]
+    pub unsafe fn enter() -> Self {
+        let saved = unsafe { disable_and_save() };
+        Self {
+            saved,
+            _not_send: core::marker::PhantomData,
+        }
+    }
+
+    /// Return the raw interrupt state value captured when entering this
+    /// critical section.
+    #[inline(always)]
+    pub const fn saved_state(&self) -> u32 {
+        self.saved
+    }
+}
+
+impl Drop for CriticalSection {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // SAFETY: `self.saved` was captured by `disable_and_save` in
+        // `CriticalSection::enter`, where the caller upheld the privilege
+        // requirements for interrupt masking and restoration.
+        unsafe { restore(self.saved) };
+    }
+}
+
+/// Execute closure `f` with interrupts masked, restoring the prior interrupt
+/// enable state (`ICR.IE`) when `f` returns or unwinds.
+///
+/// This is a scoped convenience wrapper around [`CriticalSection::enter`] that
+/// guarantees [`restore`] runs on normal exits, early returns, and unwinding
+/// panics.
+///
+/// # Safety
+/// Requires supervisor or user-1 privilege (depending on `PSW.IO`). Masking
+/// interrupts for extended periods can delay fault or watchdog servicing, and
+/// restoring the prior state on exit may immediately vector to pending ISRs.
+#[inline(always)]
+pub unsafe fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = unsafe { CriticalSection::enter() };
+    f()
 }
 
 /// Halt execution until an enabled interrupt or trap occurs (`wait`).
@@ -264,13 +334,174 @@ pub unsafe fn restore(prev: u32) {
 /// stall the core indefinitely.
 #[inline(always)]
 pub unsafe fn wait() {
-    unsafe { core::arch::asm!("wait", options(nomem, nostack, preserves_flags)) }
+    unsafe { core::arch::asm!("wait", options(nostack, preserves_flags)) }
+}
+
+/// Execute a no-operation instruction (`nop`).
+#[inline(always)]
+pub fn nop() {
+    unsafe { core::arch::asm!("nop", options(nomem, nostack, preserves_flags)) }
 }
 
 /// Trigger a hardware debug breakpoint event (`debug`).
 #[inline(always)]
 pub fn debug() {
-    unsafe { core::arch::asm!("debug", options(nomem, nostack, preserves_flags)) }
+    unsafe { core::arch::asm!("debug", options(nostack, preserves_flags)) }
+}
+
+/// Atomically swap a 32-bit word in memory with `val` (`swap.w [addr]0, d[a]`),
+/// returning the previous value.
+///
+/// # Safety
+/// `addr` must be a valid, 4-byte aligned, readable and writable pointer for
+/// the duration of the atomic memory access.
+#[inline(always)]
+pub unsafe fn swap(addr: *mut u32, mut val: u32) -> u32 {
+    unsafe {
+        core::arch::asm!(
+            "swap.w [{addr}]0, {val}",
+            addr = in(reg_addr) addr,
+            val = inout(reg_data) val,
+            options(nostack, preserves_flags),
+        );
+    }
+    val
+}
+
+/// Atomically compare a 32-bit word in memory against `cmp` and, if equal,
+/// swap it with `val` (`cmpswap.w [addr]0, E[a]`), returning the previous word
+/// value read from memory.
+///
+/// # Safety
+/// `addr` must be a valid, 4-byte aligned, readable and writable pointer for
+/// the duration of the atomic memory access.
+#[inline(always)]
+pub unsafe fn cmpswap(addr: *mut u32, mut val: u32, cmp: u32) -> u32 {
+    unsafe {
+        core::arch::asm!(
+            "cmpswap.w [{addr}]0, e2",
+            addr = in(reg_addr) addr,
+            inout("d2") val,
+            in("d3") cmp,
+            options(nostack, preserves_flags),
+        );
+    }
+    val
+}
+
+/// Atomically swap masked bits of a 32-bit word in memory (`swapmsk.w [addr]0, E[a]`),
+/// replacing bits where `mask` is `1` with the corresponding bits of `val`, and
+/// returning the previous word value read from memory.
+///
+/// # Safety
+/// `addr` must be a valid, 4-byte aligned, readable and writable pointer for
+/// the duration of the atomic memory access.
+#[inline(always)]
+pub unsafe fn swapmskw(addr: *mut u32, mut val: u32, mask: u32) -> u32 {
+    unsafe {
+        core::arch::asm!(
+            "swapmsk.w [{addr}]0, e2",
+            addr = in(reg_addr) addr,
+            inout("d2") val,
+            in("d3") mask,
+            options(nostack, preserves_flags),
+        );
+    }
+    val
+}
+
+/// Atomically load-modify-store masked bits of a 32-bit word in memory
+/// (`ldmst [addr]0, E[a]`), updating bits where `mask` is `1` with the
+/// corresponding bits of `val`.
+///
+/// # Safety
+/// `addr` must be a valid, 4-byte aligned, readable and writable pointer for
+/// the duration of the atomic memory access.
+#[inline(always)]
+pub unsafe fn ldmst(addr: *mut u32, mask: u32, val: u32) {
+    unsafe {
+        core::arch::asm!(
+            "ldmst [{addr}]0, e2",
+            addr = in(reg_addr) addr,
+            in("d2") val,
+            in("d3") mask,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Atomically update a bitfield of width `BITS` (`0..=31`) starting at bit
+/// `OFFSET` (`0..=31`) in memory with `val` (`imask` + `ldmst`).
+///
+/// # Safety
+/// `addr` must be a valid, 4-byte aligned, readable and writable pointer for
+/// the duration of the atomic memory access.
+#[inline(always)]
+pub unsafe fn imaskldmst<const OFFSET: u8, const BITS: u8>(addr: *mut u32, val: u32) {
+    const {
+        assert!(OFFSET < 32, "imaskldmst OFFSET must be in 0..31");
+        assert!(BITS < 32, "imaskldmst BITS must be in 0..31");
+    }
+    unsafe {
+        core::arch::asm!(
+            "imask e2, {val}, {offset}, {bits}",
+            "ldmst [{addr}]0, e2",
+            val = in(reg_data) val,
+            offset = const OFFSET,
+            bits = const BITS,
+            addr = in(reg_addr) addr,
+            out("d2") _,
+            out("d3") _,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Atomically store a single bit `BVAL` (`0` or `1`) at bit position `BPOS`
+/// (`0..=7`) of the 18-bit TriCore absolute address `ADDR` (`st.t addr, bpos, bval`).
+///
+/// # Safety
+/// `ADDR` must be a valid 18-bit TriCore absolute memory or peripheral address
+/// (`(ADDR & 0x0FFF_C000) == 0`) that is safe to write from the current
+/// privilege level.
+#[inline(always)]
+pub unsafe fn st_t<const ADDR: u32, const BPOS: u8, const BVAL: u8>() {
+    const {
+        assert!(
+            (ADDR & 0x0FFF_C000) == 0,
+            "st.t ADDR must be a valid 18-bit TriCore absolute address"
+        );
+        assert!(BPOS < 8, "st.t BPOS must be in 0..7");
+        assert!(BVAL <= 1, "st.t BVAL must be 0 or 1");
+    }
+    unsafe {
+        core::arch::asm!(
+            "st.t {addr}, {bpos}, {bval}",
+            addr = const ADDR,
+            bpos = const BPOS,
+            bval = const BVAL,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Begin Interrupt Service Routine (`bisr priority`, `0..=255`): save the lower
+/// context, set `ICR.CCPN = PRIORITY`, and enable interrupts (`ICR.IE = 1`).
+///
+/// # Safety
+/// Requires supervisor privilege, a valid CSA free list (`FCX`/`LCX`) with
+/// enough free contexts for the saved lower context, and a matching `rslcx` +
+/// `rfe` epilogue. Setting `ICR.IE = 1` at `PRIORITY` may immediately allow
+/// higher-priority interrupts to preempt execution.
+#[inline(always)]
+pub unsafe fn bisr<const PRIORITY: u8>() {
+    unsafe {
+        core::arch::asm!(
+            "bisr {prio}",
+            prio = const PRIORITY,
+            options(nostack, preserves_flags),
+        );
+    }
 }
 
 /// Raise a TriCore Class-6 System Call trap with Trap Identification Number `TIN` (`0..=511`).
@@ -287,7 +518,7 @@ pub unsafe fn syscall<const TIN: u16>() {
         core::arch::asm!(
             "syscall {tin}",
             tin = const TIN,
-            options(nomem, nostack),
+            options(nostack),
         );
     }
 }
@@ -307,7 +538,7 @@ pub unsafe fn hvcall<const TIN: u16>() {
         core::arch::asm!(
             "hvcall {tin}",
             tin = const TIN,
-            options(nomem, nostack),
+            options(nostack),
         );
     }
 }
@@ -423,9 +654,23 @@ pub unsafe fn cachea_wi_vm(addr: *const u8) {
 }
 
 /// Generates a hardware interrupt/trap trampoline (`svlcx` + `call` + `rslcx` + `rfe`).
+///
+/// # Safety
+/// - **Handler ABI**: `$handler` must have the exact `extern "C" fn()` signature
+///   (enforced at compile time).
+/// - **No unwinding**: `$handler` must never panic/unwind across the naked ISR
+///   boundary; unwinding out of an interrupt trampoline is immediate undefined
+///   behavior.
+/// - **TriCore CSA setup**: The Context Save Area free list (`FCX`/`LCX`) must
+///   be initialized with enough free CSAs for the hardware upper-context save,
+///   `svlcx`, and any nested calls inside `$handler`, and `BIV`/`BTV` must be
+///   properly configured before interrupts/traps are enabled.
+/// - **Entry contract**: The generated symbol must only be entered via hardware
+///   interrupt or trap vectoring, never called as an ordinary function.
 #[macro_export]
 macro_rules! tricore_isr {
     ($vis:vis $isr:ident => $handler:path) => {
+        const _: extern "C" fn() = $handler;
         #[unsafe(naked)]
         #[unsafe(no_mangle)]
         $vis unsafe extern "C" fn $isr() {
@@ -441,9 +686,24 @@ macro_rules! tricore_isr {
 }
 
 /// Generates a TC1.8 hypervisor trap/interrupt trampoline (`svlcx` + `call` + `rslcx` + `rfh`).
+///
+/// # Safety
+/// - **Handler ABI**: `$handler` must have the exact `extern "C" fn()` signature
+///   (enforced at compile time).
+/// - **No unwinding**: `$handler` must never panic/unwind across the naked ISR
+///   boundary; unwinding out of a hypervisor trampoline is immediate undefined
+///   behavior.
+/// - **TriCore CSA & hypervisor setup**: Requires TC1.8 virtualization (`+hv`)
+///   in hypervisor mode (`rfh`). The Context Save Area free list (`FCX`/`LCX`)
+///   must have sufficient free CSAs for the hardware upper-context save,
+///   `svlcx`, and any nested calls inside `$handler`, and `BHV` must be
+///   configured before hypervisor traps/interrupts are enabled.
+/// - **Entry contract**: The generated symbol must only be entered via TC1.8
+///   hypervisor vectoring, never called as an ordinary function.
 #[macro_export]
 macro_rules! tricore_hv_isr {
     ($vis:vis $isr:ident => $handler:path) => {
+        const _: extern "C" fn() = $handler;
         #[unsafe(naked)]
         #[unsafe(no_mangle)]
         $vis unsafe extern "C" fn $isr() {

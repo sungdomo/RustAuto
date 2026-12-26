@@ -1,13 +1,15 @@
 pub mod catalog;
+pub mod cli;
 pub mod json;
 
-use catalog::{allowed_arch_cpu_summary, lookup_arch_cpu};
+use catalog::{allowed_arch_cpu_summary, lookup_arch_cpu, lookup_target};
 use json::{JsonValue, parse_json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Architecture {
@@ -823,6 +825,10 @@ pub enum ValidationOutcome {
     Passed,
 }
 
+const MAX_RESPONSE_FILE_DEPTH: usize = 8;
+const MAX_RESPONSE_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_EXPANDED_ARGS: usize = 16_384;
+
 pub fn is_safety_target(target: &str) -> bool {
     let normalized = if target.ends_with(".json") {
         Path::new(target)
@@ -832,7 +838,87 @@ pub fn is_safety_target(target: &str) -> bool {
     } else {
         target
     };
-    normalized.ends_with("-unknown-none-eabi")
+    if let Some(entry) = lookup_target(normalized) {
+        return entry.validation_profile == ValidationProfile::SafetyNoStd;
+    }
+    normalized.ends_with("-unknown-none-eabi") || normalized.ends_with("-unknown-none-ccrh")
+}
+
+fn expand_response_file(
+    path_str: &str,
+    depth: usize,
+    active_files: &mut Vec<PathBuf>,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    if path_str.is_empty() {
+        return Err("empty response file path '@' is not allowed".to_string());
+    }
+    if depth > MAX_RESPONSE_FILE_DEPTH {
+        return Err(format!(
+            "response file '{path_str}' exceeds maximum nesting depth of {MAX_RESPONSE_FILE_DEPTH}"
+        ));
+    }
+
+    let path = Path::new(path_str);
+    let identity = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if active_files.contains(&identity) {
+        return Err(format!(
+            "cyclic response file reference detected for '{path_str}'"
+        ));
+    }
+
+    let file = fs::File::open(path)
+        .map_err(|err| format!("failed to read response file '{path_str}': {err}"))?;
+    let mut raw = Vec::new();
+    file.take(MAX_RESPONSE_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|err| format!("failed to read response file '{path_str}': {err}"))?;
+    if raw.len() as u64 > MAX_RESPONSE_FILE_BYTES {
+        return Err(format!(
+            "response file '{path_str}' exceeds maximum size of {MAX_RESPONSE_FILE_BYTES} bytes"
+        ));
+    }
+
+    let content = String::from_utf8(raw)
+        .map_err(|_| format!("response file '{path_str}' contains invalid UTF-8"))?;
+
+    active_files.push(identity);
+    let result = (|| {
+        for line in content.lines() {
+            if let Some(nested_path) = line.strip_prefix('@') {
+                expand_response_file(nested_path, depth + 1, active_files, out)?;
+            } else {
+                if out.len() >= MAX_EXPANDED_ARGS {
+                    return Err(format!(
+                        "expanded rustc arguments exceed maximum limit of {MAX_EXPANDED_ARGS}"
+                    ));
+                }
+                out.push(line.to_string());
+            }
+        }
+        Ok(())
+    })();
+    active_files.pop();
+    result
+}
+
+fn expand_rustc_args<S: AsRef<str>>(args: &[S]) -> Result<Vec<String>, String> {
+    let mut expanded = Vec::with_capacity(args.len());
+    let mut active_files = Vec::new();
+    for arg in args {
+        let arg_str = arg.as_ref();
+        if let Some(path_str) = arg_str.strip_prefix('@') {
+            expand_response_file(path_str, 1, &mut active_files, &mut expanded)?;
+        } else {
+            if expanded.len() >= MAX_EXPANDED_ARGS {
+                return Err(format!(
+                    "expanded rustc arguments exceed maximum limit of {MAX_EXPANDED_ARGS}"
+                ));
+            }
+            expanded.push(arg_str.to_string());
+        }
+    }
+    Ok(expanded)
 }
 
 fn parse_rustc_bool(val: &str) -> Option<bool> {
@@ -851,6 +937,8 @@ pub fn validate_rustc_args<S: AsRef<str>>(
     args: &[S],
     config: &SafetyCheckConfig,
 ) -> Result<ValidationOutcome, Vec<String>> {
+    let expanded_args = expand_rustc_args(args).map_err(|err| vec![err])?;
+
     let mut target: Option<String> = None;
     let mut is_proc_macro = false;
     let mut panic_strategy: Option<String> = None;
@@ -866,7 +954,8 @@ pub fn validate_rustc_args<S: AsRef<str>>(
             Some((k, v)) => (k, Some(v)),
             None => (opt, None),
         };
-        match key {
+        let normalized_key = key.replace('_', "-");
+        match normalized_key.as_str() {
             "panic" => {
                 if let Some(v) = val {
                     panic_strategy = Some(v.to_string());
@@ -904,7 +993,8 @@ pub fn validate_rustc_args<S: AsRef<str>>(
             Some((k, v)) => (k, Some(v)),
             None => (opt, None),
         };
-        if key == "emit-stack-sizes" {
+        let normalized_key = key.replace('_', "-");
+        if normalized_key == "emit-stack-sizes" {
             emit_stack_sizes = match val {
                 Some(v) => parse_rustc_bool(v).unwrap_or(false),
                 None => true,
@@ -913,8 +1003,12 @@ pub fn validate_rustc_args<S: AsRef<str>>(
     };
 
     let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_ref();
+    while i < expanded_args.len() {
+        let arg = expanded_args[i].as_str();
+
+        if arg == "--" {
+            break;
+        }
 
         if matches!(
             arg,
@@ -926,16 +1020,16 @@ pub fn validate_rustc_args<S: AsRef<str>>(
         }
 
         if arg == "--target" {
-            if let Some(next) = args.get(i + 1) {
-                target = Some(next.as_ref().to_string());
+            if let Some(next) = expanded_args.get(i + 1) {
+                target = Some(next.clone());
                 i += 2;
                 continue;
             }
         } else if let Some(val) = arg.strip_prefix("--target=") {
             target = Some(val.to_string());
         } else if arg == "--crate-type" {
-            if let Some(next) = args.get(i + 1) {
-                if next.as_ref().split(',').any(|t| t == "proc-macro") {
+            if let Some(next) = expanded_args.get(i + 1) {
+                if next.split(',').any(|t| t == "proc-macro") {
                     is_proc_macro = true;
                 }
                 i += 2;
@@ -946,8 +1040,8 @@ pub fn validate_rustc_args<S: AsRef<str>>(
                 is_proc_macro = true;
             }
         } else if arg == "-C" || arg == "--codegen" {
-            if let Some(next) = args.get(i + 1) {
-                apply_codegen(next.as_ref());
+            if let Some(next) = expanded_args.get(i + 1) {
+                apply_codegen(next.as_str());
                 i += 2;
                 continue;
             }
@@ -956,8 +1050,8 @@ pub fn validate_rustc_args<S: AsRef<str>>(
         } else if let Some(opt) = arg.strip_prefix("--codegen=") {
             apply_codegen(opt);
         } else if arg == "-Z" {
-            if let Some(next) = args.get(i + 1) {
-                apply_z(next.as_ref());
+            if let Some(next) = expanded_args.get(i + 1) {
+                apply_z(next.as_str());
                 i += 2;
                 continue;
             }
@@ -968,7 +1062,7 @@ pub fn validate_rustc_args<S: AsRef<str>>(
         } else if arg == "-g" {
             apply_codegen("debuginfo=2");
         } else if arg == "--remap-path-prefix" {
-            if args.get(i + 1).is_some() {
+            if expanded_args.get(i + 1).is_some() {
                 has_remap_path_prefix = true;
                 i += 2;
                 continue;
@@ -1063,7 +1157,41 @@ mod tests {
     use catalog::{
         TARGET_CATALOG, check_repo_parity, check_rustc_patch_str, check_safety_manual_str,
     };
-    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestTempDir {
+        path: PathBuf,
+    }
+
+    impl TestTempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!(
+                "rustauto-targets-test-{}-{}-{id}",
+                std::process::id(),
+                label
+            ));
+            fs::create_dir_all(&path).expect("create test temp dir");
+            Self { path }
+        }
+
+        fn write_bytes(&self, name: &str, bytes: &[u8]) -> PathBuf {
+            let file_path = self.path.join(name);
+            fs::write(&file_path, bytes).expect("write temp file");
+            file_path
+        }
+
+        fn write_str(&self, name: &str, content: &str) -> PathBuf {
+            self.write_bytes(name, content.as_bytes())
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
 
     fn repo_root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1610,6 +1738,296 @@ mod tests {
         assert_eq!(
             validate_rustc_args(&std_target, &cfg),
             Ok(ValidationOutcome::Bypassed)
+        );
+    }
+
+    #[test]
+    fn wrapper_validates_all_safety_nostd_ccrh_targets() {
+        let cfg = SafetyCheckConfig::default();
+
+        for target in [
+            "rh850-g3m-unknown-none-ccrh",
+            "rh850-g4mh-unknown-none-ccrh",
+            "targets/rh850-g3m-unknown-none-ccrh.json",
+            "targets/rh850-g4mh-unknown-none-ccrh.json",
+            "custom/my-board-unknown-none-ccrh.json",
+        ] {
+            assert!(is_safety_target(target), "expected safety target: {target}");
+
+            let bad_args = [
+                "--target",
+                target,
+                "-C",
+                "panic=unwind",
+                "-C",
+                "opt-level=3",
+                "-C",
+                "overflow-checks=no",
+                "src/lib.rs",
+            ];
+            let errs = validate_rustc_args(&bad_args, &cfg).unwrap_err();
+            assert!(
+                errs.iter().any(|e| e.contains("panic=abort")),
+                "expected panic=abort error for {target}, got: {errs:?}"
+            );
+            assert!(
+                errs.iter().any(|e| e.contains("opt-level=3")),
+                "expected opt-level=3 error for {target}, got: {errs:?}"
+            );
+            assert!(
+                errs.iter().any(|e| e.contains("overflow-checks=no")),
+                "expected overflow-checks error for {target}, got: {errs:?}"
+            );
+
+            let valid_args = [
+                "--target",
+                target,
+                "-C",
+                "panic=abort",
+                "-C",
+                "opt-level=0",
+                "src/lib.rs",
+            ];
+            assert_eq!(
+                validate_rustc_args(&valid_args, &cfg),
+                Ok(ValidationOutcome::Passed)
+            );
+        }
+
+        // Every SafetyNoStd target in TARGET_CATALOG must be matched, and every StdUnwind bypassed.
+        for entry in TARGET_CATALOG {
+            let expected = entry.validation_profile == ValidationProfile::SafetyNoStd;
+            assert_eq!(
+                is_safety_target(entry.triple),
+                expected,
+                "catalog target {} mismatch",
+                entry.triple
+            );
+        }
+    }
+
+    #[test]
+    fn wrapper_normalizes_underscore_codegen_and_z_option_keys() {
+        let cfg = SafetyCheckConfig::default();
+
+        let bad_underscores = [
+            "--target",
+            "tricore-tc18-unknown-none-eabi",
+            "-C",
+            "panic=abort",
+            "-C",
+            "opt_level=3",
+            "-C",
+            "overflow_checks=no",
+            "src/lib.rs",
+        ];
+        let errs = validate_rustc_args(&bad_underscores, &cfg).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("opt-level=3")),
+            "expected opt-level=3 error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("overflow-checks=no")),
+            "expected overflow-checks error, got: {errs:?}"
+        );
+
+        let release_debug_assertions_disabled = [
+            "--target",
+            "tricore-tc18-unknown-none-eabi",
+            "-C",
+            "panic=abort",
+            "-C",
+            "opt_level=2",
+            "-C",
+            "debug_assertions=no",
+            "--remap-path-prefix=/work=/src",
+            "-Z",
+            "emit_stack_sizes",
+            "src/lib.rs",
+        ];
+        let errs = validate_rustc_args(&release_debug_assertions_disabled, &cfg).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("overflow checks")),
+            "expected release overflow-checks error, got: {errs:?}"
+        );
+
+        let valid_underscores = [
+            "--target",
+            "rh850-g4mh-unknown-none-ccrh",
+            "-C",
+            "panic=abort",
+            "--codegen=opt_level=z",
+            "-Coverflow_checks=yes",
+            "-Cdebug_assertions=yes",
+            "--remap-path-prefix=/work=/src",
+            "-Z",
+            "emit_stack_sizes",
+            "src/lib.rs",
+        ];
+        assert_eq!(
+            validate_rustc_args(&valid_underscores, &cfg),
+            Ok(ValidationOutcome::Passed)
+        );
+    }
+
+    #[test]
+    fn wrapper_expands_response_files_and_preserves_order() {
+        let cfg = SafetyCheckConfig::default();
+        let dir = TestTempDir::new("rsp-basic");
+
+        // Disallowed flags inside @file override earlier valid CLI flags (last-flag-wins).
+        let bad_rsp = dir.write_str(
+            "bad.rsp",
+            "-C\npanic=unwind\n-C\nopt-level=3\n-C\noverflow-checks=no\n",
+        );
+        let bad_rsp_arg = format!("@{}", bad_rsp.display());
+        let args = [
+            "--target",
+            "tricore-tc18-unknown-none-eabi",
+            "-C",
+            "panic=abort",
+            "-C",
+            "opt-level=0",
+            &bad_rsp_arg,
+            "src/lib.rs",
+        ];
+        let errs = validate_rustc_args(&args, &cfg).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("panic=unwind")));
+        assert!(errs.iter().any(|e| e.contains("opt-level=3")));
+        assert!(errs.iter().any(|e| e.contains("overflow-checks=no")));
+
+        // --target provided inside a response file must still trigger validation.
+        let target_rsp = dir.write_str(
+            "target.rsp",
+            "--target\nrh850-g3m-unknown-none-ccrh\n-C\nopt_level=3\n",
+        );
+        let target_rsp_arg = format!("@{}", target_rsp.display());
+        let errs = validate_rustc_args(&[target_rsp_arg.as_str(), "src/lib.rs"], &cfg).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("panic=abort")));
+        assert!(errs.iter().any(|e| e.contains("opt-level=3")));
+
+        // Nested response files with valid flags pass and preserve last-flag-wins.
+        let inner_rsp = dir.write_str(
+            "inner.rsp",
+            "-C\npanic=abort\n-C\nopt_level=2\n-C\noverflow_checks=yes\n",
+        );
+        let outer_rsp = dir.write_str(
+            "outer.rsp",
+            &format!(
+                "--target=rh850-g4mh-unknown-none-ccrh\n-C\npanic=unwind\n@{}\n--remap-path-prefix=/a=/src\n-Z\nemit_stack_sizes\n",
+                inner_rsp.display()
+            ),
+        );
+        let outer_rsp_arg = format!("@{}", outer_rsp.display());
+        assert_eq!(
+            validate_rustc_args(&[outer_rsp_arg.as_str(), "src/lib.rs"], &cfg),
+            Ok(ValidationOutcome::Passed)
+        );
+    }
+
+    #[test]
+    fn wrapper_fails_closed_on_invalid_cyclic_or_deep_response_files() {
+        let cfg = SafetyCheckConfig::default();
+        let dir = TestTempDir::new("rsp-errors");
+
+        // Missing response file.
+        let missing = dir.path.join("does-not-exist.rsp");
+        let missing_arg = format!("@{}", missing.display());
+        let errs = validate_rustc_args(&[missing_arg.as_str()], &cfg).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("failed to read response file")),
+            "expected missing file error, got: {errs:?}"
+        );
+
+        // Empty '@' response file path.
+        let errs = validate_rustc_args(&["@"], &cfg).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("empty response file")),
+            "expected empty response file error, got: {errs:?}"
+        );
+
+        // Invalid UTF-8 response file.
+        let bad_utf8 = dir.write_bytes("bad-utf8.rsp", &[0xff, 0xfe, 0x00]);
+        let bad_utf8_arg = format!("@{}", bad_utf8.display());
+        let errs = validate_rustc_args(&[bad_utf8_arg.as_str()], &cfg).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("invalid UTF-8")),
+            "expected invalid UTF-8 error, got: {errs:?}"
+        );
+
+        // Cyclic response file (a.rsp -> b.rsp -> a.rsp).
+        let a_path = dir.path.join("a.rsp");
+        let b_path = dir.path.join("b.rsp");
+        fs::write(&a_path, format!("@{}\n", b_path.display())).expect("write a.rsp");
+        fs::write(&b_path, format!("@{}\n", a_path.display())).expect("write b.rsp");
+        let a_arg = format!("@{}", a_path.display());
+        let errs = validate_rustc_args(&[a_arg.as_str()], &cfg).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("cyclic response file")),
+            "expected cyclic response file error, got: {errs:?}"
+        );
+
+        // Deeply nested response files exceeding MAX_RESPONSE_FILE_DEPTH.
+        let mut prev = dir.write_str("depth_leaf.rsp", "-C\npanic=abort\n");
+        for idx in 0..=MAX_RESPONSE_FILE_DEPTH {
+            prev = dir.write_str(
+                &format!("depth_{idx}.rsp"),
+                &format!("@{}\n", prev.display()),
+            );
+        }
+        let deep_arg = format!("@{}", prev.display());
+        let errs = validate_rustc_args(&[deep_arg.as_str()], &cfg).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("maximum nesting depth")),
+            "expected max nesting depth error, got: {errs:?}"
+        );
+
+        // Exceeding MAX_EXPANDED_ARGS.
+        let many_lines = "-g\n".repeat(MAX_EXPANDED_ARGS + 1);
+        let huge_rsp = dir.write_str("huge.rsp", &many_lines);
+        let huge_arg = format!("@{}", huge_rsp.display());
+        let errs = validate_rustc_args(&[huge_arg.as_str()], &cfg).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("maximum limit")),
+            "expected max expanded args error, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn wrapper_respects_double_dash_argument_terminator() {
+        let cfg = SafetyCheckConfig::default();
+
+        // Flags after '--' must not satisfy mandatory safety requirements or bypass checks.
+        let spoofed_after_sep = [
+            "--target",
+            "tricore-tc18-unknown-none-eabi",
+            "--",
+            "-C",
+            "panic=abort",
+            "--print=cfg",
+        ];
+        let errs = validate_rustc_args(&spoofed_after_sep, &cfg).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("panic=abort")),
+            "expected missing panic=abort error, got: {errs:?}"
+        );
+
+        // Positional args after '--' that look like disallowed flags must not be misparsed.
+        let valid_with_sep = [
+            "--target",
+            "tricore-tc18-unknown-none-eabi",
+            "-C",
+            "panic=abort",
+            "-C",
+            "opt-level=0",
+            "--",
+            "-C",
+            "opt-level=3",
+        ];
+        assert_eq!(
+            validate_rustc_args(&valid_with_sep, &cfg),
+            Ok(ValidationOutcome::Passed)
         );
     }
 }

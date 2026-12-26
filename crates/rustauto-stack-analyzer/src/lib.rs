@@ -2,7 +2,7 @@
 //! TriCore (`EM_TRICORE`) and RH850 (`EM_V800`) ELF32 objects/executables.
 
 pub use rustauto_targets::json::MAX_JSON_DEPTH;
-use rustauto_targets::json::{JsonValue, parse_json};
+use rustauto_targets::json::{JsonValue, escape_json_string, parse_json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
@@ -867,79 +867,75 @@ impl<'a> CallGraph<'a> {
     }
 
     fn find_sccs(&self) -> Vec<Vec<String>> {
-        struct Tarjan<'a> {
-            graph: &'a CallGraph<'a>,
-            index: usize,
-            indices: Vec<Option<usize>>,
-            low: Vec<usize>,
-            stack: Vec<usize>,
-            on_stack: Vec<bool>,
-            sccs: Vec<Vec<String>>,
-        }
-        impl<'a> Tarjan<'a> {
-            fn strongconnect(&mut self, v: usize) {
-                self.indices[v] = Some(self.index);
-                self.low[v] = self.index;
-                self.index += 1;
-                self.stack.push(v);
-                self.on_stack[v] = true;
-
-                for &(w, _) in &self.graph.adj[v] {
-                    if self.indices[w].is_none() {
-                        self.strongconnect(w);
-                        if self.low[w] < self.low[v] {
-                            self.low[v] = self.low[w];
-                        }
-                    } else if self.on_stack[w] {
-                        let iw = self.indices[w].unwrap();
-                        if iw < self.low[v] {
-                            self.low[v] = iw;
-                        }
-                    }
-                }
-
-                if self.low[v] == self.indices[v].unwrap() {
-                    let mut scc_ids = Vec::new();
-                    while let Some(w) = self.stack.pop() {
-                        self.on_stack[w] = false;
-                        scc_ids.push(w);
-                        if w == v {
-                            break;
-                        }
-                    }
-                    let is_self_loop = scc_ids.len() == 1
-                        && self.graph.adj[scc_ids[0]]
-                            .iter()
-                            .any(|&(w, _)| w == scc_ids[0]);
-                    if scc_ids.len() > 1 || is_self_loop {
-                        scc_ids.sort_unstable();
-                        self.sccs.push(
-                            scc_ids
-                                .into_iter()
-                                .map(|id| self.graph.names[id].to_string())
-                                .collect(),
-                        );
-                    }
-                }
-            }
-        }
-
         let n = self.len();
-        let mut t = Tarjan {
-            graph: self,
-            index: 0,
-            indices: vec![None; n],
-            low: vec![0; n],
-            stack: Vec::new(),
-            on_stack: vec![false; n],
-            sccs: Vec::new(),
-        };
-        for id in 0..n {
-            if t.indices[id].is_none() {
-                t.strongconnect(id);
+        let mut index = 0usize;
+        let mut indices = vec![None; n];
+        let mut low = vec![0usize; n];
+        let mut stack = Vec::new();
+        let mut on_stack = vec![false; n];
+        let mut sccs = Vec::new();
+        let mut frames: Vec<(usize, usize)> = Vec::new();
+
+        for start in 0..n {
+            if indices[start].is_some() {
+                continue;
+            }
+            indices[start] = Some(index);
+            low[start] = index;
+            index += 1;
+            stack.push(start);
+            on_stack[start] = true;
+            frames.push((start, 0));
+
+            while let Some(&mut (v, ref mut edge_idx)) = frames.last_mut() {
+                if *edge_idx < self.adj[v].len() {
+                    let (w, _) = self.adj[v][*edge_idx];
+                    *edge_idx += 1;
+                    if indices[w].is_none() {
+                        indices[w] = Some(index);
+                        low[w] = index;
+                        index += 1;
+                        stack.push(w);
+                        on_stack[w] = true;
+                        frames.push((w, 0));
+                    } else if on_stack[w] {
+                        let iw = indices[w].unwrap();
+                        if iw < low[v] {
+                            low[v] = iw;
+                        }
+                    }
+                } else {
+                    frames.pop();
+                    if low[v] == indices[v].unwrap() {
+                        let mut scc_ids = Vec::new();
+                        while let Some(w) = stack.pop() {
+                            on_stack[w] = false;
+                            scc_ids.push(w);
+                            if w == v {
+                                break;
+                            }
+                        }
+                        let is_self_loop = scc_ids.len() == 1
+                            && self.adj[scc_ids[0]].iter().any(|&(w, _)| w == scc_ids[0]);
+                        if scc_ids.len() > 1 || is_self_loop {
+                            scc_ids.sort_unstable();
+                            sccs.push(
+                                scc_ids
+                                    .into_iter()
+                                    .map(|id| self.names[id].to_string())
+                                    .collect(),
+                            );
+                        }
+                    }
+                    if let Some(&(parent, _)) = frames.last()
+                        && low[v] < low[parent]
+                    {
+                        low[parent] = low[v];
+                    }
+                }
             }
         }
-        t.sccs
+        sccs
     }
 
     fn compute_worst_id(
@@ -949,111 +945,187 @@ impl<'a> CallGraph<'a> {
         visiting: &mut [bool],
         memo: &mut [Option<WorstMemo>],
     ) -> Result<WorstMemo, String> {
+        const CYCLE_MEMO: WorstMemo = WorstMemo {
+            stack_bytes: 0,
+            upper_csa: 0,
+            lower_csa: 0,
+            best_callee: None,
+            has_cycle: true,
+            unresolved_indirect: false,
+            has_unknown_frame: false,
+            has_dynamic_stack: false,
+        };
+
+        struct Frame {
+            id: usize,
+            next_edge: usize,
+            best_child_stack: u64,
+            best_child_stack_csa: u64,
+            best_child_upper_csa: u64,
+            best_child_lower_csa: u64,
+            best_callee: Option<usize>,
+            has_cycle: bool,
+            unresolved: bool,
+            has_unknown: bool,
+            has_dynamic: bool,
+        }
+
+        impl Frame {
+            fn apply_child(
+                &mut self,
+                callee_id: usize,
+                kind: CallEdgeKind,
+                child: WorstMemo,
+                is_tricore: bool,
+                name: &str,
+            ) -> Result<(), String> {
+                let (edge_upper, edge_lower) = if is_tricore {
+                    kind.tricore_csa_cost()
+                } else {
+                    (0, 0)
+                };
+                self.has_cycle |= child.has_cycle;
+                self.unresolved |= child.unresolved_indirect;
+                self.has_unknown |= child.has_unknown_frame;
+                self.has_dynamic |= child.has_dynamic_stack;
+
+                let path_upper = edge_upper
+                    .checked_add(child.upper_csa)
+                    .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+                let path_lower = edge_lower
+                    .checked_add(child.lower_csa)
+                    .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+                let path_csa = path_upper
+                    .checked_add(path_lower)
+                    .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+
+                if path_csa > self.best_child_upper_csa + self.best_child_lower_csa {
+                    self.best_child_upper_csa = path_upper;
+                    self.best_child_lower_csa = path_lower;
+                }
+                if child.stack_bytes > self.best_child_stack
+                    || (child.stack_bytes == self.best_child_stack
+                        && path_csa > self.best_child_stack_csa)
+                {
+                    self.best_child_stack = child.stack_bytes;
+                    self.best_child_stack_csa = path_csa;
+                    self.best_callee = Some(callee_id);
+                }
+                Ok(())
+            }
+        }
+
         if let Some(cached) = memo[id] {
             return Ok(cached);
         }
         if visiting[id] {
-            return Ok(WorstMemo {
-                stack_bytes: 0,
-                upper_csa: 0,
-                lower_csa: 0,
-                best_callee: None,
-                has_cycle: true,
-                unresolved_indirect: false,
-                has_unknown_frame: false,
-                has_dynamic_stack: false,
-            });
+            return Ok(CYCLE_MEMO);
         }
-        visiting[id] = true;
 
-        let mut best_child_stack = 0u64;
-        let mut best_child_stack_csa = 0u64;
-        let (mut best_child_upper_csa, mut best_child_lower_csa) = if is_tricore {
-            let u = self.unbound_indirect_csa[id];
-            let e = self.external_edge_csa[id];
-            if e.0 + e.1 > u.0 + u.1 { e } else { u }
-        } else {
-            (0, 0)
-        };
-        let mut best_callee = None;
-        let mut has_cycle = false;
-        let mut unresolved = self.has_unresolved_indirect[id];
-        let mut has_unknown = self.has_unknown_frame[id];
-        let mut has_dynamic = self.has_dynamic_stack[id];
-        let name = self.names[id];
-
-        for &(callee_id, kind) in &self.adj[id] {
-            let (edge_upper, edge_lower) = if is_tricore {
-                kind.tricore_csa_cost()
+        let make_frame = |node_id: usize| -> Frame {
+            let (best_child_upper_csa, best_child_lower_csa) = if is_tricore {
+                let u = self.unbound_indirect_csa[node_id];
+                let e = self.external_edge_csa[node_id];
+                if e.0 + e.1 > u.0 + u.1 { e } else { u }
             } else {
                 (0, 0)
             };
-            if callee_id == id {
-                has_cycle = true;
-                if edge_upper + edge_lower > best_child_upper_csa + best_child_lower_csa {
-                    best_child_upper_csa = edge_upper;
-                    best_child_lower_csa = edge_lower;
+            Frame {
+                id: node_id,
+                next_edge: 0,
+                best_child_stack: 0,
+                best_child_stack_csa: 0,
+                best_child_upper_csa,
+                best_child_lower_csa,
+                best_callee: None,
+                has_cycle: false,
+                unresolved: self.has_unresolved_indirect[node_id],
+                has_unknown: self.has_unknown_frame[node_id],
+                has_dynamic: self.has_dynamic_stack[node_id],
+            }
+        };
+
+        visiting[id] = true;
+        let mut frames = vec![make_frame(id)];
+
+        loop {
+            let frame = frames.last_mut().unwrap();
+            let node_id = frame.id;
+            if frame.next_edge < self.adj[node_id].len() {
+                let (callee_id, kind) = self.adj[node_id][frame.next_edge];
+                frame.next_edge += 1;
+
+                if callee_id == node_id {
+                    let (edge_upper, edge_lower) = if is_tricore {
+                        kind.tricore_csa_cost()
+                    } else {
+                        (0, 0)
+                    };
+                    frame.has_cycle = true;
+                    if edge_upper + edge_lower
+                        > frame.best_child_upper_csa + frame.best_child_lower_csa
+                    {
+                        frame.best_child_upper_csa = edge_upper;
+                        frame.best_child_lower_csa = edge_lower;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            let child = self.compute_worst_id(callee_id, is_tricore, visiting, memo)?;
-            has_cycle |= child.has_cycle;
-            unresolved |= child.unresolved_indirect;
-            has_unknown |= child.has_unknown_frame;
-            has_dynamic |= child.has_dynamic_stack;
 
-            let path_upper = edge_upper
-                .checked_add(child.upper_csa)
-                .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
-            let path_lower = edge_lower
-                .checked_add(child.lower_csa)
-                .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
-            let path_csa = path_upper
-                .checked_add(path_lower)
-                .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+                if let Some(child) = memo[callee_id] {
+                    frame.apply_child(callee_id, kind, child, is_tricore, self.names[node_id])?;
+                } else if visiting[callee_id] {
+                    frame.apply_child(
+                        callee_id,
+                        kind,
+                        CYCLE_MEMO,
+                        is_tricore,
+                        self.names[node_id],
+                    )?;
+                } else {
+                    visiting[callee_id] = true;
+                    frames.push(make_frame(callee_id));
+                }
+            } else {
+                let frame = frames.pop().unwrap();
+                visiting[frame.id] = false;
+                let name = self.names[frame.id];
 
-            if path_csa > best_child_upper_csa + best_child_lower_csa {
-                best_child_upper_csa = path_upper;
-                best_child_lower_csa = path_lower;
-            }
-            if child.stack_bytes > best_child_stack
-                || (child.stack_bytes == best_child_stack && path_csa > best_child_stack_csa)
-            {
-                best_child_stack = child.stack_bytes;
-                best_child_stack_csa = path_csa;
-                best_callee = Some(callee_id);
+                let self_lower_csa = if is_tricore && self.has_svlcx[frame.id] {
+                    1u64
+                } else {
+                    0u64
+                };
+                let total_stack = self.frame_bytes[frame.id]
+                    .checked_add(frame.best_child_stack)
+                    .ok_or_else(|| format!("stack usage overflow while analyzing '{name}'"))?;
+                let total_lower = self_lower_csa
+                    .checked_add(frame.best_child_lower_csa)
+                    .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+                frame
+                    .best_child_upper_csa
+                    .checked_add(total_lower)
+                    .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+
+                let res = WorstMemo {
+                    stack_bytes: total_stack,
+                    upper_csa: frame.best_child_upper_csa,
+                    lower_csa: total_lower,
+                    best_callee: frame.best_callee,
+                    has_cycle: frame.has_cycle,
+                    unresolved_indirect: frame.unresolved,
+                    has_unknown_frame: frame.has_unknown,
+                    has_dynamic_stack: frame.has_dynamic,
+                };
+                memo[frame.id] = Some(res);
+
+                if let Some(parent) = frames.last_mut() {
+                    let (callee_id, kind) = self.adj[parent.id][parent.next_edge - 1];
+                    parent.apply_child(callee_id, kind, res, is_tricore, self.names[parent.id])?;
+                } else {
+                    return Ok(res);
+                }
             }
         }
-
-        visiting[id] = false;
-
-        let self_lower_csa = if is_tricore && self.has_svlcx[id] {
-            1u64
-        } else {
-            0u64
-        };
-        let total_stack = self.frame_bytes[id]
-            .checked_add(best_child_stack)
-            .ok_or_else(|| format!("stack usage overflow while analyzing '{name}'"))?;
-        let total_lower = self_lower_csa
-            .checked_add(best_child_lower_csa)
-            .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
-        best_child_upper_csa
-            .checked_add(total_lower)
-            .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
-
-        let res = WorstMemo {
-            stack_bytes: total_stack,
-            upper_csa: best_child_upper_csa,
-            lower_csa: total_lower,
-            best_callee,
-            has_cycle,
-            unresolved_indirect: unresolved,
-            has_unknown_frame: has_unknown,
-            has_dynamic_stack: has_dynamic,
-        };
-        memo[id] = Some(res);
-        Ok(res)
     }
 
     fn reconstruct_chain(&self, start: usize, memo: &[Option<WorstMemo>]) -> Vec<String> {
@@ -1390,31 +1462,22 @@ pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
     Ok(cfg)
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    let is_formula_trigger = |c: char| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r');
+    let needs_formula_prefix = s.chars().next().is_some_and(is_formula_trigger)
+        || s.trim_start()
+            .chars()
+            .next()
+            .is_some_and(is_formula_trigger);
+    let neutralized: std::borrow::Cow<'_, str> = if needs_formula_prefix {
+        std::borrow::Cow::Owned(format!("'{s}"))
     } else {
-        s.to_string()
+        std::borrow::Cow::Borrowed(s)
+    };
+    if neutralized.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", neutralized.replace('"', "\"\""))
+    } else {
+        neutralized.into_owned()
     }
 }
 
@@ -1988,7 +2051,10 @@ fn fmt_opt_u64(v: Option<u64>) -> String {
 pub fn render_json(report: &AnalysisReport) -> String {
     let mut s = String::new();
     s.push_str("{\n");
-    s.push_str(&format!("  \"arch\": \"{}\",\n", json_escape(&report.arch)));
+    s.push_str(&format!(
+        "  \"arch\": {},\n",
+        escape_json_string(&report.arch)
+    ));
     s.push_str(&format!("  \"e_machine\": {},\n", report.e_machine));
     s.push_str(&format!(
         "  \"function_count\": {},\n",
@@ -2036,7 +2102,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
             if j > 0 {
                 s.push_str(", ");
             }
-            s.push_str(&format!("\"{}\"", json_escape(n)));
+            s.push_str(&escape_json_string(n));
         }
         s.push(']');
     }
@@ -2046,7 +2112,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
         if i > 0 {
             s.push_str(", ");
         }
-        s.push_str(&format!("\"{}\"", json_escape(n)));
+        s.push_str(&escape_json_string(n));
     }
     s.push_str("],\n");
     s.push_str("  \"unknown_frame_functions\": [");
@@ -2054,7 +2120,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
         if i > 0 {
             s.push_str(", ");
         }
-        s.push_str(&format!("\"{}\"", json_escape(n)));
+        s.push_str(&escape_json_string(n));
     }
     s.push_str("],\n");
     s.push_str("  \"dynamic_stack_functions\": [");
@@ -2062,15 +2128,15 @@ pub fn render_json(report: &AnalysisReport) -> String {
         if i > 0 {
             s.push_str(", ");
         }
-        s.push_str(&format!("\"{}\"", json_escape(n)));
+        s.push_str(&escape_json_string(n));
     }
     s.push_str("],\n");
     s.push_str("  \"functions\": {\n");
     for (i, fi) in report.functions.values().enumerate() {
         s.push_str(&format!(
-            "    \"{}\": {{\"frame_bytes\": {}, \"stack_size_source\": \"{}\", \
+            "    {}: {{\"frame_bytes\": {}, \"stack_size_source\": \"{}\", \
              \"has_svlcx\": {}}}",
-            json_escape(&fi.name),
+            escape_json_string(&fi.name),
             fi.frame_bytes,
             fi.stack_size_source.as_str(),
             fi.has_svlcx
@@ -2086,8 +2152,8 @@ pub fn render_json(report: &AnalysisReport) -> String {
     for (i, e) in report.entries.iter().enumerate() {
         s.push_str("    {\n");
         s.push_str(&format!(
-            "      \"entry\": \"{}\",\n",
-            json_escape(&e.entry)
+            "      \"entry\": {},\n",
+            escape_json_string(&e.entry)
         ));
         s.push_str(&format!(
             "      \"worst_stack_bytes\": {},\n",
@@ -2123,7 +2189,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
             if j > 0 {
                 s.push_str(", ");
             }
-            s.push_str(&format!("\"{}\"", json_escape(n)));
+            s.push_str(&escape_json_string(n));
         }
         s.push_str("]\n");
         s.push_str(if i + 1 < report.entries.len() {
@@ -2137,8 +2203,8 @@ pub fn render_json(report: &AnalysisReport) -> String {
     for (i, isr) in report.isrs.iter().enumerate() {
         s.push_str("    {\n");
         s.push_str(&format!(
-            "      \"symbol\": \"{}\",\n",
-            json_escape(&isr.symbol)
+            "      \"symbol\": {},\n",
+            escape_json_string(&isr.symbol)
         ));
         s.push_str(&format!("      \"priority\": {},\n", isr.priority));
         s.push_str(&format!(
@@ -2175,7 +2241,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
             if j > 0 {
                 s.push_str(", ");
             }
-            s.push_str(&format!("\"{}\"", json_escape(n)));
+            s.push_str(&escape_json_string(n));
         }
         s.push_str("]\n");
         s.push_str(if i + 1 < report.isrs.len() {
@@ -2189,11 +2255,11 @@ pub fn render_json(report: &AnalysisReport) -> String {
     for (i, lvl) in report.isr_preemption_levels.iter().enumerate() {
         s.push_str(&format!(
             "    {{\"priority\": {}, \"max_stack_bytes\": {}, \"max_csa_frames\": {}, \
-             \"worst_isr\": \"{}\"}}",
+             \"worst_isr\": {}}}",
             lvl.priority,
             lvl.max_stack_bytes,
             lvl.max_csa_frames,
-            json_escape(&lvl.worst_isr)
+            escape_json_string(&lvl.worst_isr)
         ));
         s.push_str(if i + 1 < report.isr_preemption_levels.len() {
             ",\n"
@@ -2373,7 +2439,7 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
             ),
             symbol: Some(sym.clone()),
             props: vec![
-                ("symbol".into(), format!("\"{}\"", json_escape(sym))),
+                ("symbol".into(), escape_json_string(sym)),
                 ("stack_size_source".into(), "\"unknown\"".into()),
             ],
         });
@@ -2387,7 +2453,7 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
             ),
             symbol: Some(sym.clone()),
             props: vec![
-                ("symbol".into(), format!("\"{}\"", json_escape(sym))),
+                ("symbol".into(), escape_json_string(sym)),
                 ("stack_size_source".into(), "\"dynamic\"".into()),
             ],
         });
@@ -2399,7 +2465,7 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
             level: "error",
             message: format!("Recursive call cycle detected: [{joined}]"),
             symbol: scc.first().cloned(),
-            props: vec![("scc".into(), format!("\"{}\"", json_escape(&joined)))],
+            props: vec![("scc".into(), escape_json_string(&joined))],
         });
     }
     for caller in &report.unresolved_indirect_callers {
@@ -2410,7 +2476,7 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
                 "Function '{caller}' has unresolved indirect call site(s); bind callees via indirect_calls"
             ),
             symbol: Some(caller.clone()),
-            props: vec![("symbol".into(), format!("\"{}\"", json_escape(caller)))],
+            props: vec![("symbol".into(), escape_json_string(caller))],
         });
     }
 
@@ -2431,7 +2497,7 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
                 ),
                 symbol: Some(e.entry.clone()),
                 props: vec![
-                    ("entry".into(), format!("\"{}\"", json_escape(&e.entry))),
+                    ("entry".into(), escape_json_string(&e.entry)),
                     ("worst_stack_bytes".into(), e.worst_stack_bytes.to_string()),
                     ("stack_budget_bytes".into(), limit.to_string()),
                 ],
@@ -2453,7 +2519,7 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
                 ),
                 symbol: Some(e.entry.clone()),
                 props: vec![
-                    ("entry".into(), format!("\"{}\"", json_escape(&e.entry))),
+                    ("entry".into(), escape_json_string(&e.entry)),
                     ("worst_csa_frames".into(), e.worst_csa_frames.to_string()),
                     ("csa_budget_frames".into(), limit.to_string()),
                 ],
@@ -2479,7 +2545,7 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
             symbol: Some(e.entry.clone()),
             props: vec![
                 ("record_type".into(), "\"entry\"".into()),
-                ("entry".into(), format!("\"{}\"", json_escape(&e.entry))),
+                ("entry".into(), escape_json_string(&e.entry)),
                 ("worst_stack_bytes".into(), e.worst_stack_bytes.to_string()),
                 ("worst_csa_frames".into(), e.worst_csa_frames.to_string()),
                 (
@@ -2526,10 +2592,7 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
             props: vec![
                 ("record_type".into(), "\"isr_level\"".into()),
                 ("priority".into(), lvl.priority.to_string()),
-                (
-                    "worst_isr".into(),
-                    format!("\"{}\"", json_escape(&lvl.worst_isr)),
-                ),
+                ("worst_isr".into(), escape_json_string(&lvl.worst_isr)),
                 ("max_stack_bytes".into(), lvl.max_stack_bytes.to_string()),
                 ("max_csa_frames".into(), lvl.max_csa_frames.to_string()),
             ],
@@ -2680,20 +2743,20 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
         s.push_str(&format!("          \"ruleId\": \"{}\",\n", r.rule_id));
         s.push_str(&format!("          \"level\": \"{}\",\n", r.level));
         s.push_str(&format!(
-            "          \"message\": {{\"text\": \"{}\"}},\n",
-            json_escape(&r.message)
+            "          \"message\": {{\"text\": {}}},\n",
+            escape_json_string(&r.message)
         ));
         s.push_str("          \"locations\": [\n");
         s.push_str("            {\n");
         s.push_str(&format!(
-            "              \"physicalLocation\": {{\"artifactLocation\": {{\"uri\": \"{}\"}}}}",
-            json_escape(artifact_uri)
+            "              \"physicalLocation\": {{\"artifactLocation\": {{\"uri\": {}}}}}",
+            escape_json_string(artifact_uri)
         ));
         if let Some(sym) = &r.symbol {
             s.push_str(",\n");
             s.push_str(&format!(
-                "              \"logicalLocations\": [{{\"name\": \"{}\", \"kind\": \"function\"}}]\n",
-                json_escape(sym)
+                "              \"logicalLocations\": [{{\"name\": {}, \"kind\": \"function\"}}]\n",
+                escape_json_string(sym)
             ));
         } else {
             s.push('\n');
@@ -2705,7 +2768,7 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
             if pi > 0 {
                 s.push_str(", ");
             }
-            s.push_str(&format!("\"{}\": {}", json_escape(pk), pv));
+            s.push_str(&format!("{}: {}", escape_json_string(pk), pv));
         }
         s.push_str("}\n");
         s.push_str(if idx + 1 < results.len() {
@@ -2722,9 +2785,13 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
 }
 
 #[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use rustauto_elf::{SHT_STRTAB, SHT_SYMTAB};
+    use crate::common::{ElfBuilder, RawSection, encode_uleb128};
 
     #[test]
     fn test_uleb128_decoding() {
@@ -2905,18 +2972,7 @@ mod tests {
         }
         names.push("leaf".to_string());
 
-        let mut shstr = vec![0u8];
-        let mut add_shstr = |s: &str| -> u32 {
-            let off = shstr.len() as u32;
-            shstr.extend_from_slice(s.as_bytes());
-            shstr.push(0);
-            off
-        };
-
-        let mut strtab = vec![0u8];
-        let mut symtab = vec![0u8; 16];
-        let mut text_blobs = Vec::with_capacity(total_funcs);
-        let mut stack_sizes = Vec::new();
+        let mut eb = ElfBuilder::new(EM_TRICORE);
 
         for (idx, name) in names.iter().enumerate() {
             let pc = addr_of(idx);
@@ -2954,171 +3010,23 @@ mod tests {
                     2 => 16u64,
                     _ => unreachable!(),
                 };
-                stack_sizes.extend_from_slice(&pc.to_le_bytes());
-                stack_sizes.extend_from_slice(&encode_uleb128(frame_sz));
+                eb.add_stack_size(pc, frame_sz);
             }
-            text_blobs.push(code);
-
-            let name_off = strtab.len() as u32;
-            strtab.extend_from_slice(name.as_bytes());
-            strtab.push(0);
-            let mut sym = [0u8; 16];
-            sym[0..4].copy_from_slice(&name_off.to_le_bytes());
-            sym[4..8].copy_from_slice(&pc.to_le_bytes());
-            sym[8..12].copy_from_slice(&FUNC_SIZE.to_le_bytes());
-            sym[12] = (1 << 4) | STT_FUNC;
-            let shndx = (1 + idx) as u16;
-            sym[14..16].copy_from_slice(&shndx.to_le_bytes());
-            symtab.extend_from_slice(&sym);
+            eb.add_text_section_func(&format!(".text.{name}"), name, pc, &code);
         }
 
-        let dummy_rela = [0u8; 24];
-        let mut buf = vec![0u8; 52];
-        let mut shdrs: Vec<[u8; 40]> = Vec::new();
-        let push_sh = |shdrs: &mut Vec<[u8; 40]>,
-                       name: u32,
-                       ty: u32,
-                       flags: u32,
-                       addr: u32,
-                       off: u32,
-                       sz: u32,
-                       link: u32,
-                       info: u32,
-                       entsize: u32| {
-            let mut sh = [0u8; 40];
-            sh[0..4].copy_from_slice(&name.to_le_bytes());
-            sh[4..8].copy_from_slice(&ty.to_le_bytes());
-            sh[8..12].copy_from_slice(&flags.to_le_bytes());
-            sh[12..16].copy_from_slice(&addr.to_le_bytes());
-            sh[16..20].copy_from_slice(&off.to_le_bytes());
-            sh[20..24].copy_from_slice(&sz.to_le_bytes());
-            sh[24..28].copy_from_slice(&link.to_le_bytes());
-            sh[28..32].copy_from_slice(&info.to_le_bytes());
-            sh[36..40].copy_from_slice(&entsize.to_le_bytes());
-            shdrs.push(sh);
-        };
+        eb.add_raw_section(RawSection {
+            name: ".rela.text.rust_main".to_string(),
+            sh_type: SHT_RELA,
+            sh_flags: 0,
+            sh_addr: 0,
+            sh_link: 0,
+            sh_info: 1,
+            sh_entsize: 12,
+            data: vec![0u8; 24],
+        });
 
-        push_sh(&mut shdrs, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        for (idx, blob) in text_blobs.iter().enumerate() {
-            let off = buf.len() as u32;
-            buf.extend_from_slice(blob);
-            let sname = add_shstr(&format!(".text.{}", names[idx]));
-            push_sh(
-                &mut shdrs,
-                sname,
-                SHT_PROGBITS,
-                SHF_EXECINSTR | 2,
-                addr_of(idx),
-                off,
-                blob.len() as u32,
-                0,
-                0,
-                0,
-            );
-        }
-
-        let rela_off = buf.len() as u32;
-        buf.extend_from_slice(&dummy_rela);
-        let rela_name = add_shstr(".rela.text.rust_main");
-        push_sh(
-            &mut shdrs,
-            rela_name,
-            SHT_RELA,
-            0,
-            0,
-            rela_off,
-            dummy_rela.len() as u32,
-            0,
-            1,
-            12,
-        );
-
-        let ss_off = buf.len() as u32;
-        buf.extend_from_slice(&stack_sizes);
-        let ss_name = add_shstr(".stack_sizes");
-        push_sh(
-            &mut shdrs,
-            ss_name,
-            SHT_PROGBITS,
-            0,
-            0,
-            ss_off,
-            stack_sizes.len() as u32,
-            0,
-            0,
-            0,
-        );
-
-        let sym_idx = shdrs.len() as u32;
-        let str_idx = sym_idx + 1;
-        let shstr_idx = (sym_idx + 2) as u16;
-
-        let sym_off = buf.len() as u32;
-        buf.extend_from_slice(&symtab);
-        let sym_name = add_shstr(".symtab");
-        push_sh(
-            &mut shdrs,
-            sym_name,
-            SHT_SYMTAB,
-            0,
-            0,
-            sym_off,
-            symtab.len() as u32,
-            str_idx,
-            1,
-            16,
-        );
-
-        let str_off = buf.len() as u32;
-        buf.extend_from_slice(&strtab);
-        let str_name = add_shstr(".strtab");
-        push_sh(
-            &mut shdrs,
-            str_name,
-            SHT_STRTAB,
-            0,
-            0,
-            str_off,
-            strtab.len() as u32,
-            0,
-            0,
-            0,
-        );
-
-        let shstr_name = add_shstr(".shstrtab");
-        let shstr_off = buf.len() as u32;
-        buf.extend_from_slice(&shstr);
-        push_sh(
-            &mut shdrs,
-            shstr_name,
-            SHT_STRTAB,
-            0,
-            0,
-            shstr_off,
-            shstr.len() as u32,
-            0,
-            0,
-            0,
-        );
-
-        let shoff = buf.len() as u32;
-        let shnum = shdrs.len() as u16;
-        for sh in &shdrs {
-            buf.extend_from_slice(sh);
-        }
-
-        buf[0..4].copy_from_slice(b"\x7fELF");
-        buf[4] = 1;
-        buf[5] = 1;
-        buf[6] = 1;
-        buf[16..18].copy_from_slice(&2u16.to_le_bytes());
-        buf[18..20].copy_from_slice(&EM_TRICORE.to_le_bytes());
-        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
-        buf[32..36].copy_from_slice(&shoff.to_le_bytes());
-        buf[40..42].copy_from_slice(&52u16.to_le_bytes());
-        buf[46..48].copy_from_slice(&40u16.to_le_bytes());
-        buf[48..50].copy_from_slice(&shnum.to_le_bytes());
-        buf[50..52].copy_from_slice(&shstr_idx.to_le_bytes());
+        let buf = eb.build();
 
         let cfg = AnalyzerConfig {
             entries: vec!["rust_main".to_string()],
@@ -3363,86 +3271,16 @@ mod tests {
         assert!(report.functions.contains_key("isr_lo_b"));
     }
 
-    fn parse_raw_json_val(input: &str) -> Result<JsonValue, String> {
-        parse_json(input)
-    }
-
-    fn nested_arrays(depth: usize) -> String {
-        format!("{}{}", "[".repeat(depth), "]".repeat(depth))
-    }
-
-    fn nested_objects(depth: usize) -> String {
-        let mut s = String::new();
-        for _ in 0..depth {
-            s.push_str("{\"a\":");
-        }
-        s.push('1');
-        for _ in 0..depth {
-            s.push('}');
-        }
-        s
-    }
-
-    fn nested_mixed(depth: usize) -> String {
-        let mut s = String::new();
-        let mut closers = Vec::with_capacity(depth);
-        for i in 0..depth {
-            if i % 2 == 0 {
-                s.push('[');
-                closers.push(']');
-            } else {
-                s.push_str("{\"a\":");
-                closers.push('}');
-            }
-        }
-        s.push('1');
-        for c in closers.into_iter().rev() {
-            s.push(c);
-        }
-        s
-    }
-
-    #[test]
-    fn test_json_depth_limit_arrays_objects_and_mixed() {
-        // Boundary depth is allowed for arrays, objects, and mixed nesting.
-        assert!(parse_raw_json_val(&nested_arrays(MAX_JSON_DEPTH)).is_ok());
-        assert!(parse_raw_json_val(&nested_objects(MAX_JSON_DEPTH)).is_ok());
-        assert!(parse_raw_json_val(&nested_mixed(MAX_JSON_DEPTH)).is_ok());
-
-        // Exceeding boundary depth by 1 fails with byte offset and limit.
-        let arr_err = parse_raw_json_val(&nested_arrays(MAX_JSON_DEPTH + 1)).unwrap_err();
-        assert!(
-            arr_err.contains(&MAX_JSON_DEPTH.to_string()) && arr_err.contains("byte 128"),
-            "unexpected error: {arr_err}"
-        );
-
-        let obj_err = parse_raw_json_val(&nested_objects(MAX_JSON_DEPTH + 1)).unwrap_err();
-        assert!(
-            obj_err.contains(&MAX_JSON_DEPTH.to_string()) && obj_err.contains("byte"),
-            "unexpected error: {obj_err}"
-        );
-
-        let mixed_err = parse_raw_json_val(&nested_mixed(MAX_JSON_DEPTH + 1)).unwrap_err();
-        assert!(
-            mixed_err.contains(&MAX_JSON_DEPTH.to_string()) && mixed_err.contains("byte"),
-            "unexpected error: {mixed_err}"
-        );
-
-        // Many sibling containers at shallow depth succeed (depth decrements on exit).
-        let siblings = vec!["{}"; MAX_JSON_DEPTH + 64].join(",");
-        assert!(parse_raw_json_val(&format!("[{siblings}]")).is_ok());
-    }
-
     #[test]
     fn test_parse_config_json_rejects_50000_deep_json_without_stack_overflow() {
-        let deep_arr = nested_arrays(50_000);
+        let deep_arr = format!("{}{}", "[".repeat(50_000), "]".repeat(50_000));
         let err = parse_config_json(&deep_arr).unwrap_err();
         assert!(
             err.contains(&MAX_JSON_DEPTH.to_string()) && err.contains("byte 128"),
             "unexpected error: {err}"
         );
 
-        let deep_obj = nested_objects(50_000);
+        let deep_obj = format!("{}{}{}", "{\"a\":".repeat(50_000), "1", "}".repeat(50_000));
         let err = parse_config_json(&deep_obj).unwrap_err();
         assert!(
             err.contains(&MAX_JSON_DEPTH.to_string()) && err.contains("byte"),
@@ -3481,360 +3319,16 @@ mod tests {
     }
 
     fn build_synthetic_tricore_elf() -> Vec<u8> {
-        let mut shstr = Vec::from(&b"\0.text\0.symtab\0.strtab\0.shstrtab\0"[..]);
-        let sh_text_name = 1u32;
-        let sh_sym_name = 7u32;
-        let sh_str_name = 15u32;
-        let sh_shstr_name = 23u32;
-
-        // 7 functions, each a single 2-byte `ret` (0x00, 0x90).
-        let names = [
-            "rust_main",
-            "isr_lo_a",
-            "isr_lo_b",
-            "isr_hi",
-            "ext_asm",
-            "dispatch",
-            "cb_a",
-        ];
-        let text: Vec<u8> = [0x00u8, 0x90].repeat(names.len());
-        let mut strtab = vec![0u8];
-        let mut symtab = vec![0u8; 16]; // STN_UNDEF
-        for (idx, name) in names.iter().enumerate() {
-            let name_off = strtab.len() as u32;
-            strtab.extend_from_slice(name.as_bytes());
-            strtab.push(0);
-            let mut s = [0u8; 16];
-            s[0..4].copy_from_slice(&name_off.to_le_bytes());
-            s[4..8].copy_from_slice(&(0x1000u32 + (idx as u32) * 2).to_le_bytes());
-            s[8..12].copy_from_slice(&2u32.to_le_bytes());
-            s[12] = (1 << 4) | STT_FUNC;
-            s[14..16].copy_from_slice(&1u16.to_le_bytes());
-            symtab.extend_from_slice(&s);
-        }
-        // Give rust_main=sub.a 16, isr_lo_a=sub.a 32, isr_lo_b=sub.a 64, isr_hi=ret (override 96)
-        let mut text_patched = text;
-        text_patched[0..2].copy_from_slice(&[0x20, 16]);
-        text_patched[2..4].copy_from_slice(&[0x20, 32]);
-        text_patched[4..6].copy_from_slice(&[0x20, 64]);
-
-        let mut buf = vec![0u8; 52];
-        let text_off = buf.len() as u32;
-        buf.extend_from_slice(&text_patched);
-        let sym_off = buf.len() as u32;
-        buf.extend_from_slice(&symtab);
-        let str_off = buf.len() as u32;
-        buf.extend_from_slice(&strtab);
-        let shstr_off = buf.len() as u32;
-        buf.extend_from_slice(&shstr);
-        let shoff = buf.len() as u32;
-
-        let push_sh = |b: &mut Vec<u8>,
-                       name: u32,
-                       ty: u32,
-                       flags: u32,
-                       addr: u32,
-                       off: u32,
-                       sz: u32,
-                       link: u32,
-                       info: u32,
-                       entsize: u32| {
-            let mut sh = [0u8; 40];
-            sh[0..4].copy_from_slice(&name.to_le_bytes());
-            sh[4..8].copy_from_slice(&ty.to_le_bytes());
-            sh[8..12].copy_from_slice(&flags.to_le_bytes());
-            sh[12..16].copy_from_slice(&addr.to_le_bytes());
-            sh[16..20].copy_from_slice(&off.to_le_bytes());
-            sh[20..24].copy_from_slice(&sz.to_le_bytes());
-            sh[24..28].copy_from_slice(&link.to_le_bytes());
-            sh[28..32].copy_from_slice(&info.to_le_bytes());
-            sh[36..40].copy_from_slice(&entsize.to_le_bytes());
-            b.extend_from_slice(&sh);
-        };
-        push_sh(&mut buf, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        push_sh(
-            &mut buf,
-            sh_text_name,
-            SHT_PROGBITS,
-            SHF_EXECINSTR | 2,
-            0x1000,
-            text_off,
-            text_patched.len() as u32,
-            0,
-            0,
-            0,
-        );
-        push_sh(
-            &mut buf,
-            sh_sym_name,
-            rustauto_elf::SHT_SYMTAB,
-            0,
-            0,
-            sym_off,
-            symtab.len() as u32,
-            3,
-            1,
-            16,
-        );
-        push_sh(
-            &mut buf,
-            sh_str_name,
-            rustauto_elf::SHT_STRTAB,
-            0,
-            0,
-            str_off,
-            strtab.len() as u32,
-            0,
-            0,
-            0,
-        );
-        push_sh(
-            &mut buf,
-            sh_shstr_name,
-            rustauto_elf::SHT_STRTAB,
-            0,
-            0,
-            shstr_off,
-            shstr.len() as u32,
-            0,
-            0,
-            0,
-        );
-
-        // ELF32 header
-        buf[0..4].copy_from_slice(b"\x7fELF");
-        buf[4] = 1; // ELFCLASS32
-        buf[5] = 1; // ELFDATA2LSB
-        buf[6] = 1; // EV_CURRENT
-        buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-        buf[18..20].copy_from_slice(&EM_TRICORE.to_le_bytes());
-        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
-        buf[32..36].copy_from_slice(&shoff.to_le_bytes());
-        buf[40..42].copy_from_slice(&52u16.to_le_bytes());
-        buf[46..48].copy_from_slice(&40u16.to_le_bytes());
-        buf[48..50].copy_from_slice(&5u16.to_le_bytes());
-        buf[50..52].copy_from_slice(&4u16.to_le_bytes());
-        let _ = &mut shstr;
-        buf
-    }
-
-    struct ElfBuilder {
-        e_machine: u16,
-        text_base: u32,
-        text: Vec<u8>,
-        syms: Vec<(String, u32, u32, u8, u16)>,
-        stack_sizes: Vec<(u32, u64)>,
-        stack_sec_size: Option<u32>,
-        csa_sec_size: Option<u32>,
-    }
-
-    impl ElfBuilder {
-        fn new(e_machine: u16) -> Self {
-            Self {
-                e_machine,
-                text_base: 0x1000,
-                text: Vec::new(),
-                syms: Vec::new(),
-                stack_sizes: Vec::new(),
-                stack_sec_size: None,
-                csa_sec_size: None,
-            }
-        }
-
-        fn add_func(&mut self, name: &str, code: &[u8]) -> u32 {
-            let addr = self.text_base + self.text.len() as u32;
-            self.text.extend_from_slice(code);
-            self.syms
-                .push((name.to_string(), addr, code.len() as u32, STT_FUNC, 1));
-            addr
-        }
-
-        fn add_abs_sym(&mut self, name: &str, value: u32) {
-            self.syms.push((name.to_string(), value, 0, 0, 0xFFF1));
-        }
-
-        fn add_stack_size(&mut self, addr: u32, frame_bytes: u64) {
-            self.stack_sizes.push((addr, frame_bytes));
-        }
-
-        fn build(&self) -> Vec<u8> {
-            let mut shstr = Vec::from(&b"\0.text\0.symtab\0.strtab\0.shstrtab\0"[..]);
-            let sh_text_name = 1u32;
-            let sh_sym_name = 7u32;
-            let sh_str_name = 15u32;
-            let sh_shstr_name = 23u32;
-
-            let sh_ss_name = if !self.stack_sizes.is_empty() {
-                let off = shstr.len() as u32;
-                shstr.extend_from_slice(b".stack_sizes\0");
-                Some(off)
-            } else {
-                None
-            };
-            let sh_stack_name = self.stack_sec_size.map(|_| {
-                let off = shstr.len() as u32;
-                shstr.extend_from_slice(b".stack\0");
-                off
-            });
-            let sh_csa_name = self.csa_sec_size.map(|_| {
-                let off = shstr.len() as u32;
-                shstr.extend_from_slice(b".csa\0");
-                off
-            });
-
-            let mut strtab = vec![0u8];
-            let mut symtab = vec![0u8; 16];
-            for (name, val, sz, ty, shndx) in &self.syms {
-                let name_off = strtab.len() as u32;
-                strtab.extend_from_slice(name.as_bytes());
-                strtab.push(0);
-                let mut s = [0u8; 16];
-                s[0..4].copy_from_slice(&name_off.to_le_bytes());
-                s[4..8].copy_from_slice(&val.to_le_bytes());
-                s[8..12].copy_from_slice(&sz.to_le_bytes());
-                s[12] = (1 << 4) | (*ty & 0xF);
-                s[14..16].copy_from_slice(&shndx.to_le_bytes());
-                symtab.extend_from_slice(&s);
-            }
-
-            let mut ss_bytes = Vec::new();
-            for &(addr, mut val) in &self.stack_sizes {
-                ss_bytes.extend_from_slice(&addr.to_le_bytes());
-                loop {
-                    let mut byte = (val & 0x7F) as u8;
-                    val >>= 7;
-                    if val != 0 {
-                        byte |= 0x80;
-                    }
-                    ss_bytes.push(byte);
-                    if val == 0 {
-                        break;
-                    }
-                }
-            }
-
-            let mut buf = vec![0u8; 52];
-            let text_off = buf.len() as u32;
-            buf.extend_from_slice(&self.text);
-            let sym_off = buf.len() as u32;
-            buf.extend_from_slice(&symtab);
-            let str_off = buf.len() as u32;
-            buf.extend_from_slice(&strtab);
-            let shstr_off = buf.len() as u32;
-            buf.extend_from_slice(&shstr);
-            let ss_off = buf.len() as u32;
-            buf.extend_from_slice(&ss_bytes);
-            let shoff = buf.len() as u32;
-
-            let mut sh_count = 0u16;
-            let mut push_sh = |b: &mut Vec<u8>,
-                               name: u32,
-                               ty: u32,
-                               flags: u32,
-                               addr: u32,
-                               off: u32,
-                               sz: u32,
-                               link: u32,
-                               info: u32,
-                               entsize: u32| {
-                let mut sh = [0u8; 40];
-                sh[0..4].copy_from_slice(&name.to_le_bytes());
-                sh[4..8].copy_from_slice(&ty.to_le_bytes());
-                sh[8..12].copy_from_slice(&flags.to_le_bytes());
-                sh[12..16].copy_from_slice(&addr.to_le_bytes());
-                sh[16..20].copy_from_slice(&off.to_le_bytes());
-                sh[20..24].copy_from_slice(&sz.to_le_bytes());
-                sh[24..28].copy_from_slice(&link.to_le_bytes());
-                sh[28..32].copy_from_slice(&info.to_le_bytes());
-                sh[36..40].copy_from_slice(&entsize.to_le_bytes());
-                b.extend_from_slice(&sh);
-                sh_count += 1;
-            };
-            push_sh(&mut buf, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-            push_sh(
-                &mut buf,
-                sh_text_name,
-                SHT_PROGBITS,
-                SHF_EXECINSTR | 2,
-                self.text_base,
-                text_off,
-                self.text.len() as u32,
-                0,
-                0,
-                0,
-            );
-            push_sh(
-                &mut buf,
-                sh_sym_name,
-                SHT_SYMTAB,
-                0,
-                0,
-                sym_off,
-                symtab.len() as u32,
-                3,
-                1,
-                16,
-            );
-            push_sh(
-                &mut buf,
-                sh_str_name,
-                SHT_STRTAB,
-                0,
-                0,
-                str_off,
-                strtab.len() as u32,
-                0,
-                0,
-                0,
-            );
-            push_sh(
-                &mut buf,
-                sh_shstr_name,
-                SHT_STRTAB,
-                0,
-                0,
-                shstr_off,
-                shstr.len() as u32,
-                0,
-                0,
-                0,
-            );
-            if let Some(name) = sh_ss_name {
-                push_sh(
-                    &mut buf,
-                    name,
-                    SHT_PROGBITS,
-                    0,
-                    0,
-                    ss_off,
-                    ss_bytes.len() as u32,
-                    0,
-                    0,
-                    0,
-                );
-            }
-            if let (Some(name), Some(sz)) = (sh_stack_name, self.stack_sec_size) {
-                // SHT_NOBITS = 8
-                push_sh(&mut buf, name, 8, 3, 0x7000_2000, 0, sz, 0, 0, 0);
-            }
-            if let (Some(name), Some(sz)) = (sh_csa_name, self.csa_sec_size) {
-                push_sh(&mut buf, name, 8, 3, 0x7000_0000, 0, sz, 0, 0, 0);
-            }
-
-            buf[0..4].copy_from_slice(b"\x7fELF");
-            buf[4] = 1;
-            buf[5] = 1;
-            buf[6] = 1;
-            buf[16..18].copy_from_slice(&2u16.to_le_bytes());
-            buf[18..20].copy_from_slice(&self.e_machine.to_le_bytes());
-            buf[20..24].copy_from_slice(&1u32.to_le_bytes());
-            buf[32..36].copy_from_slice(&shoff.to_le_bytes());
-            buf[40..42].copy_from_slice(&52u16.to_le_bytes());
-            buf[46..48].copy_from_slice(&40u16.to_le_bytes());
-            buf[48..50].copy_from_slice(&sh_count.to_le_bytes());
-            buf[50..52].copy_from_slice(&4u16.to_le_bytes());
-            buf
-        }
+        let mut eb = ElfBuilder::new(EM_TRICORE);
+        // Give rust_main=sub.a 16, isr_lo_a=sub.a 32, isr_lo_b=sub.a 64, remaining=ret
+        eb.add_func("rust_main", &[0x20, 16]);
+        eb.add_func("isr_lo_a", &[0x20, 32]);
+        eb.add_func("isr_lo_b", &[0x20, 64]);
+        eb.add_func("isr_hi", &[0x00, 0x90]);
+        eb.add_func("ext_asm", &[0x00, 0x90]);
+        eb.add_func("dispatch", &[0x00, 0x90]);
+        eb.add_func("cb_a", &[0x00, 0x90]);
+        eb.build()
     }
 
     fn encode_tc_rel24(op: u8, pc: u32, target: u32) -> [u8; 4] {
@@ -4172,6 +3666,72 @@ mod tests {
     }
 
     #[test]
+    fn test_csv_escape_and_render_csv_formula_neutralization() {
+        // Normal identifiers and empty string remain unchanged
+        assert_eq!(csv_escape(""), "");
+        assert_eq!(csv_escape("rust_main"), "rust_main");
+        assert_eq!(csv_escape("isr_hi"), "isr_hi");
+        assert_eq!(csv_escape("system_total"), "system_total");
+        assert_eq!(csv_escape("  normal_indented"), "  normal_indented");
+        assert_eq!(csv_escape("a,b"), "\"a,b\"");
+        assert_eq!(csv_escape("a\"b"), "\"a\"\"b\"");
+
+        // Direct formula trigger prefixes
+        assert_eq!(csv_escape("=1+1"), "'=1+1");
+        assert_eq!(csv_escape("+1+1"), "'+1+1");
+        assert_eq!(csv_escape("-1+1"), "'-1+1");
+        assert_eq!(csv_escape("@SUM"), "'@SUM");
+        assert_eq!(csv_escape("\t=1+1"), "'\t=1+1");
+        assert_eq!(csv_escape("\tfoo"), "'\tfoo");
+        assert_eq!(csv_escape("\r=1+1"), "\"'\r=1+1\"");
+        assert_eq!(csv_escape("\rfoo"), "\"'\rfoo\"");
+
+        // Leading whitespace before formula trigger
+        assert_eq!(csv_escape("  =1+1"), "'  =1+1");
+        assert_eq!(csv_escape(" +cmd"), "' +cmd");
+        assert_eq!(csv_escape("\n=1+1"), "\"'\n=1+1\"");
+
+        // Formula trigger combined with RFC 4180 delimiters
+        assert_eq!(csv_escape("@SUM(1,1)"), "\"'@SUM(1,1)\"");
+        assert_eq!(csv_escape("=a,\"b\""), "\"'=a,\"\"b\"\"\"");
+
+        // End-to-end render_csv check across function, entry, isr, isr_level, and critical_chain
+        let mut eb = ElfBuilder::new(EM_TRICORE);
+        eb.add_func("=1+1", &[0x20, 32, 0x00, 0x90]);
+        eb.add_func("+1+1", &[0x20, 16, 0x00, 0x90]);
+        eb.add_func("-1+1", &[0x20, 24, 0x00, 0x90]);
+        eb.add_func("@SUM(1,1)", &[0x20, 40, 0x00, 0x90]);
+        eb.add_func("\t=tab", &[0x20, 16, 0x00, 0x90]);
+        eb.add_func("\r=cr", &[0x20, 16, 0x00, 0x90]);
+        let elf = eb.build();
+
+        let cfg = AnalyzerConfig {
+            entries: vec!["=1+1".into(), "@SUM(1,1)".into()],
+            isrs: vec![IsrSpec {
+                symbol: "-1+1".into(),
+                priority: 3,
+            }],
+            ..AnalyzerConfig::default()
+        };
+        let report = analyze_elf_with_config(&elf, &cfg).unwrap();
+        let csv = render_csv(&report);
+
+        assert!(csv.contains("function,'=1+1,,32,"));
+        assert!(csv.contains("function,'+1+1,,16,"));
+        assert!(csv.contains("function,'-1+1,,24,"));
+        assert!(csv.contains("function,\"'@SUM(1,1)\",,40,"));
+        assert!(csv.contains("function,'\t=tab,,16,"));
+        assert!(csv.contains("function,\"'\r=cr\",,16,"));
+        assert!(csv.contains("entry,'=1+1,,32,32,"));
+        assert!(csv.contains(",pass,'=1+1\n"));
+        assert!(csv.contains("entry,\"'@SUM(1,1)\",,40,40,"));
+        assert!(csv.contains(",pass,\"'@SUM(1,1)\"\n"));
+        assert!(csv.contains("isr,'-1+1,3,24,"));
+        assert!(csv.contains(",pass,'-1+1\n"));
+        assert!(csv.contains("isr_level,'-1+1,3,"));
+    }
+
+    #[test]
     fn test_dot_escape_and_render_dot_special_symbols() {
         assert_eq!(dot_escape("normal_sym"), "normal_sym");
         assert_eq!(
@@ -4260,170 +3820,22 @@ mod tests {
         assert!(dot.bytes().all(|b| b == b'\n' || !(b < 0x20 || b == 0x7f)));
     }
 
-    fn encode_uleb128(mut val: u64) -> Vec<u8> {
-        let mut out = Vec::new();
-        loop {
-            let mut byte = (val & 0x7F) as u8;
-            val >>= 7;
-            if val != 0 {
-                byte |= 0x80;
-            }
-            out.push(byte);
-            if val == 0 {
-                break;
-            }
-        }
-        out
-    }
-
     fn build_tricore_elf_with_stack_sizes(
         stack_sizes_payload: Option<&[u8]>,
         custom_stack_sizes_sh: Option<(u32, u32)>,
     ) -> Vec<u8> {
-        let shstr = b"\0.text\0.symtab\0.strtab\0.shstrtab\0.stack_sizes\0";
-        let sh_text_name = 1u32;
-        let sh_sym_name = 7u32;
-        let sh_str_name = 15u32;
-        let sh_shstr_name = 23u32;
-        let sh_stack_sizes_name = 33u32;
-
+        let mut eb = ElfBuilder::new(EM_TRICORE);
         // main at 0x1000 (size 6): call +6 (0x1006 -> callee) + ret
         // CALL32 disp24 = (0x1006 - 0x1000) / 2 = 3 -> [0x6D, 0x00, 0x03, 0x00]
         // callee at 0x1006 (size 2): ret [0x00, 0x90]
-        let text: Vec<u8> = vec![0x6D, 0x00, 0x03, 0x00, 0x00, 0x90, 0x00, 0x90];
-
-        let mut strtab = vec![0u8];
-        let mut symtab = vec![0u8; 16]; // STN_UNDEF
-        for (name, addr, size) in [("main", 0x1000u32, 6u32), ("callee", 0x1006u32, 2u32)] {
-            let name_off = strtab.len() as u32;
-            strtab.extend_from_slice(name.as_bytes());
-            strtab.push(0);
-            let mut s = [0u8; 16];
-            s[0..4].copy_from_slice(&name_off.to_le_bytes());
-            s[4..8].copy_from_slice(&addr.to_le_bytes());
-            s[8..12].copy_from_slice(&size.to_le_bytes());
-            s[12] = (1 << 4) | STT_FUNC;
-            s[14..16].copy_from_slice(&1u16.to_le_bytes());
-            symtab.extend_from_slice(&s);
-        }
-
-        let mut buf = vec![0u8; 52];
-        let text_off = buf.len() as u32;
-        buf.extend_from_slice(&text);
-        let sym_off = buf.len() as u32;
-        buf.extend_from_slice(&symtab);
-        let str_off = buf.len() as u32;
-        buf.extend_from_slice(&strtab);
-        let shstr_off = buf.len() as u32;
-        buf.extend_from_slice(shstr);
-        let (ss_off, ss_sz) = if let Some((o, s)) = custom_stack_sizes_sh {
-            (o, s)
+        eb.add_func("main", &[0x6D, 0x00, 0x03, 0x00, 0x00, 0x90]);
+        eb.add_func("callee", &[0x00, 0x90]);
+        if let Some((sh_offset, sh_size)) = custom_stack_sizes_sh {
+            eb.set_stack_sizes_header_override(sh_offset, sh_size);
         } else if let Some(payload) = stack_sizes_payload {
-            let o = buf.len() as u32;
-            buf.extend_from_slice(payload);
-            (o, payload.len() as u32)
-        } else {
-            (0, 0)
-        };
-        let shoff = buf.len() as u32;
-
-        let push_sh = |b: &mut Vec<u8>,
-                       name: u32,
-                       ty: u32,
-                       flags: u32,
-                       addr: u32,
-                       off: u32,
-                       sz: u32,
-                       link: u32,
-                       info: u32,
-                       entsize: u32| {
-            let mut sh = [0u8; 40];
-            sh[0..4].copy_from_slice(&name.to_le_bytes());
-            sh[4..8].copy_from_slice(&ty.to_le_bytes());
-            sh[8..12].copy_from_slice(&flags.to_le_bytes());
-            sh[12..16].copy_from_slice(&addr.to_le_bytes());
-            sh[16..20].copy_from_slice(&off.to_le_bytes());
-            sh[20..24].copy_from_slice(&sz.to_le_bytes());
-            sh[24..28].copy_from_slice(&link.to_le_bytes());
-            sh[28..32].copy_from_slice(&info.to_le_bytes());
-            sh[36..40].copy_from_slice(&entsize.to_le_bytes());
-            b.extend_from_slice(&sh);
-        };
-        push_sh(&mut buf, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        push_sh(
-            &mut buf,
-            sh_text_name,
-            SHT_PROGBITS,
-            SHF_EXECINSTR | 2,
-            0x1000,
-            text_off,
-            text.len() as u32,
-            0,
-            0,
-            0,
-        );
-        push_sh(
-            &mut buf,
-            sh_sym_name,
-            SHT_SYMTAB,
-            0,
-            0,
-            sym_off,
-            symtab.len() as u32,
-            3,
-            1,
-            16,
-        );
-        push_sh(
-            &mut buf,
-            sh_str_name,
-            SHT_STRTAB,
-            0,
-            0,
-            str_off,
-            strtab.len() as u32,
-            0,
-            0,
-            0,
-        );
-        push_sh(
-            &mut buf,
-            sh_shstr_name,
-            SHT_STRTAB,
-            0,
-            0,
-            shstr_off,
-            shstr.len() as u32,
-            0,
-            0,
-            0,
-        );
-        push_sh(
-            &mut buf,
-            sh_stack_sizes_name,
-            SHT_PROGBITS,
-            0,
-            0,
-            ss_off,
-            ss_sz,
-            0,
-            0,
-            0,
-        );
-
-        buf[0..4].copy_from_slice(b"\x7fELF");
-        buf[4] = 1; // ELFCLASS32
-        buf[5] = 1; // ELFDATA2LSB
-        buf[6] = 1; // EV_CURRENT
-        buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-        buf[18..20].copy_from_slice(&EM_TRICORE.to_le_bytes());
-        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
-        buf[32..36].copy_from_slice(&shoff.to_le_bytes());
-        buf[40..42].copy_from_slice(&52u16.to_le_bytes());
-        buf[46..48].copy_from_slice(&40u16.to_le_bytes());
-        buf[48..50].copy_from_slice(&6u16.to_le_bytes());
-        buf[50..52].copy_from_slice(&4u16.to_le_bytes());
-        buf
+            eb.set_raw_stack_sizes(payload);
+        }
+        eb.build()
     }
 
     #[test]
@@ -4448,10 +3860,10 @@ mod tests {
 
     #[test]
     fn test_json_escape_and_render_json_control_chars() {
-        assert_eq!(json_escape("normal_sym"), "normal_sym");
+        assert_eq!(escape_json_string("normal_sym"), "\"normal_sym\"");
         assert_eq!(
-            json_escape("a\"b\\c\x08\x0c\n\r\t\x00\x01\x1f"),
-            "a\\\"b\\\\c\\b\\f\\n\\r\\t\\u0000\\u0001\\u001f"
+            escape_json_string("a\"b\\c\x08\x0c\n\r\t\x00\x01\x1f"),
+            "\"a\\\"b\\\\c\\b\\f\\n\\r\\t\\u0000\\u0001\\u001f\""
         );
 
         let sym = "sym\"\\\x08\x0c\n\r\t\x01";
@@ -4666,5 +4078,84 @@ mod tests {
             err_empty_callees.contains("no callees"),
             "err={err_empty_callees}"
         );
+    }
+
+    #[test]
+    fn test_deep_40000_node_chain_find_sccs_and_compute_worst_root() {
+        const DEPTH: usize = 40_000;
+        const FRAME_BYTES: u64 = 16;
+
+        let mut funcs = BTreeMap::new();
+        for i in 0..DEPTH {
+            let name = format!("f_{i:05}");
+            let mut direct_calls = BTreeSet::new();
+            if i + 1 < DEPTH {
+                direct_calls.insert(CallEdge {
+                    target: format!("f_{:05}", i + 1),
+                    kind: CallEdgeKind::Call,
+                });
+            }
+            funcs.insert(
+                name.clone(),
+                FuncInfo {
+                    name,
+                    addr: (i as u32) * 4,
+                    size: 4,
+                    frame_bytes: FRAME_BYTES,
+                    has_stack_size: true,
+                    stack_size_source: StackSizeSource::Section,
+                    has_svlcx: false,
+                    direct_calls,
+                    indirect_calls: 0,
+                    indirect_call_sites: Vec::new(),
+                    bound_indirect_callees: BTreeSet::new(),
+                },
+            );
+        }
+
+        let graph = CallGraph::from_funcs(&funcs);
+        assert!(graph.find_sccs().is_empty());
+
+        let mut visiting = vec![false; graph.len()];
+        let mut memo = vec![None; graph.len()];
+        let res = graph
+            .compute_worst_root("f_00000", true, &mut visiting, &mut memo)
+            .unwrap();
+        assert_eq!(res.stack_bytes, (DEPTH as u64) * FRAME_BYTES);
+        assert_eq!(res.upper_csa, (DEPTH - 1) as u64);
+        assert_eq!(res.lower_csa, 0);
+        assert_eq!(res.total_csa(), (DEPTH - 1) as u64);
+        assert_eq!(res.chain.len(), DEPTH);
+        assert_eq!(res.chain.first().map(String::as_str), Some("f_00000"));
+        assert_eq!(res.chain.last().map(String::as_str), Some("f_39999"));
+        assert!(!res.has_cycle);
+        assert!(!res.unresolved_indirect);
+
+        // Closing the chain into a 40,000-node cycle must also succeed iteratively.
+        funcs
+            .get_mut("f_39999")
+            .unwrap()
+            .direct_calls
+            .insert(CallEdge {
+                target: "f_00000".to_string(),
+                kind: CallEdgeKind::Call,
+            });
+        let cyclic_graph = CallGraph::from_funcs(&funcs);
+        let sccs = cyclic_graph.find_sccs();
+        assert_eq!(sccs.len(), 1);
+        assert_eq!(sccs[0].len(), DEPTH);
+        assert_eq!(sccs[0].first().map(String::as_str), Some("f_00000"));
+        assert_eq!(sccs[0].last().map(String::as_str), Some("f_39999"));
+
+        let mut visiting = vec![false; cyclic_graph.len()];
+        let mut memo = vec![None; cyclic_graph.len()];
+        let cyclic_res = cyclic_graph
+            .compute_worst_root("f_00000", true, &mut visiting, &mut memo)
+            .unwrap();
+        assert!(cyclic_res.has_cycle);
+        assert_eq!(cyclic_res.stack_bytes, (DEPTH as u64) * FRAME_BYTES);
+        assert_eq!(cyclic_res.upper_csa, DEPTH as u64);
+        assert_eq!(cyclic_res.lower_csa, 0);
+        assert_eq!(cyclic_res.chain.len(), DEPTH);
     }
 }

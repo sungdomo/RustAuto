@@ -1,7 +1,7 @@
 ##@ Clang, C/C++, Examples & Fuzz Verification
 
 .PHONY: test-lit test-clang test-c-ffi test-c-diff test-standalone-c test-startup-parity test-cmake-example \
-	test-lto test-c-fuzz test-installed-c-ffi
+	test-cmake-validation test-lto test-c-fuzz test-installed-c-ffi
 
 test-lit: build-c-runtime ## Run LLVM lit test suite
 	python3 $(LLVM_LIT) -v tests/lit
@@ -50,7 +50,102 @@ test-startup-parity: build-c-runtime ## Verify TriCore & RH850 startup/linker pa
 	LLVM_MC="$(LLVM_MC)" LLD="$(LLD)" LLVM_OBJDUMP="$(LLVM_OBJDUMP)" \
 		python3 scripts/test-startup-parity.py
 
-test-cmake-example: install-toolchain ## Verify CMake cross-compilation example
+test-cmake-validation: ## Verify CMake toolchain validation and stack-check hardening
+	@set -e; \
+	root="$(CURDIR)/build/cmake-demo/validation"; \
+	rm -rf "$$root"; \
+	mkdir -p "$$root/mock-tc/bin" "$$root/partial-tc/bin" "$$root/standalone-cmake" "$$root/analyzer-dir" "$$root/probe-none" "$$root/probe-stack"; \
+	for b in clang clang++ ld.lld; do \
+		printf '#!/bin/sh\nexit 0\n' > "$$root/mock-tc/bin/$$b"; \
+		chmod +x "$$root/mock-tc/bin/$$b"; \
+	done; \
+	for b in clang clang++; do \
+		printf '#!/bin/sh\nexit 0\n' > "$$root/partial-tc/bin/$$b"; \
+		chmod +x "$$root/partial-tc/bin/$$b"; \
+	done; \
+	cp "$(CURDIR)"/cmake/*.cmake "$$root/standalone-cmake/"; \
+	printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_TEST_LOG:-}" ]; then printf "%%s\\n" "$$*" >> "$$RUSTAUTO_TEST_LOG"; fi\n' > "$$root/custom-analyzer"; \
+	chmod +x "$$root/custom-analyzer"; \
+	cp "$$root/custom-analyzer" "$$root/analyzer-dir/rustauto-stack-analyzer"; \
+	chmod +x "$$root/analyzer-dir/rustauto-stack-analyzer"; \
+	printf 'cmake_minimum_required(VERSION 3.20)\nproject(probe_none LANGUAGES NONE)\n' > "$$root/probe-none/CMakeLists.txt"; \
+	printf 'int main(void) { return 0; }\n' > "$$root/probe-stack/main.c"; \
+	for tc in tricore-rustauto.cmake rh850-rustauto.cmake; do \
+		if cmake -S examples/cmake-cpp-demo -B "$$root/bad-tc-$$tc" \
+			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" \
+			-DRUSTAUTO_TOOLCHAIN_DIR=/nonexistent/path >"$$root/bad-tc-$$tc.log" 2>&1; then \
+			echo "ERROR: expected bad RUSTAUTO_TOOLCHAIN_DIR to fail for $$tc" >&2; exit 1; \
+		fi; \
+		grep -q "RUSTAUTO_TOOLCHAIN_DIR" "$$root/bad-tc-$$tc.log"; \
+		grep -q "bin/clang" "$$root/bad-tc-$$tc.log"; \
+		! grep -q "The C compiler" "$$root/bad-tc-$$tc.log"; \
+	done; \
+	if cmake -S examples/cmake-cpp-demo -B "$$root/partial-tc-build" \
+		-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/tricore-rustauto.cmake" \
+		-DRUSTAUTO_TOOLCHAIN_DIR="$$root/partial-tc" >"$$root/partial-tc.log" 2>&1; then \
+		echo "ERROR: expected missing ld.lld to fail" >&2; exit 1; \
+	fi; \
+	grep -q "RUSTAUTO_TOOLCHAIN_DIR" "$$root/partial-tc.log"; \
+	grep -q "bin/ld.lld" "$$root/partial-tc.log"; \
+	if cmake -S examples/cmake-cpp-demo -B "$$root/bad-cpu-tc" \
+		-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/tricore-rustauto.cmake" \
+		-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
+		-DRUSTAUTO_CPU=tc397 >"$$root/bad-cpu-tc.log" 2>&1; then \
+		echo "ERROR: expected invalid TriCore CPU tc397 to fail" >&2; exit 1; \
+	fi; \
+	grep -q "tc397" "$$root/bad-cpu-tc.log"; \
+	tr '\n' ' ' < "$$root/bad-cpu-tc.log" | tr -s ' ' | grep -q "tc27x, tc37x, tc39x, tc49x, tc4dx"; \
+	if cmake -S examples/cmake-cpp-demo -B "$$root/bad-cpu-rh" \
+		-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/rh850-rustauto.cmake" \
+		-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
+		-DRUSTAUTO_CPU=g4mh >"$$root/bad-cpu-rh.log" 2>&1; then \
+		echo "ERROR: expected invalid RH850 CPU g4mh to fail" >&2; exit 1; \
+	fi; \
+	grep -q "g4mh" "$$root/bad-cpu-rh.log"; \
+	tr '\n' ' ' < "$$root/bad-cpu-rh.log" | tr -s ' ' | grep -q "rh850g3m, rh850g3kh, rh850g4mh, rh850g4mh-fxu"; \
+	for spec in "tricore-rustauto.cmake:tc37x" "tricore-rustauto.cmake:tc49x" "rh850-rustauto.cmake:rh850g3m" "rh850-rustauto.cmake:rh850g4mh"; do \
+		old_ifs="$$IFS"; IFS=:; set -- $$spec; IFS="$$old_ifs"; \
+		tc="$$1"; cpu="$$2"; \
+		cmake -S "$$root/probe-none" -B "$$root/ok-$$cpu" \
+			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" \
+			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
+			-DRUSTAUTO_CPU="$$cpu" >/dev/null; \
+	done; \
+	printf 'cmake_minimum_required(VERSION 3.20)\nproject(probe_stack LANGUAGES C)\ninclude("$${STACK_CHECK_MODULE}")\nadd_executable(probe_app main.c)\nif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BAD_KW")\n  rustauto_add_stack_check(probe_app MAX_STACKS 2048)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MISSING_VAL")\n  rustauto_add_stack_check(probe_app MAX_STACK)\nelse()\n  rustauto_add_stack_check(probe_app MAX_STACK 2048 MAX_CSA 16 INDIRECT_CALLS bounds.txt)\nendif()\n' > "$$root/probe-stack/CMakeLists.txt"; \
+	RUSTAUTO_STACK_ANALYZER="$$root/custom-analyzer" cmake -S "$$root/probe-stack" -B "$$root/env-inrepo" \
+		-DSTACK_CHECK_MODULE="$(CURDIR)/cmake/rustauto-stack-check.cmake" >/dev/null; \
+	grep -qx "RUSTAUTO_STACK_ANALYZER:FILEPATH=$$root/custom-analyzer" "$$root/env-inrepo/CMakeCache.txt"; \
+	RUSTAUTO_STACK_ANALYZER="$$root/custom-analyzer" cmake -S "$$root/probe-stack" -B "$$root/env-standalone" \
+		-DSTACK_CHECK_MODULE="$$root/standalone-cmake/rustauto-stack-check.cmake" >/dev/null; \
+	grep -qx "RUSTAUTO_STACK_ANALYZER:FILEPATH=$$root/custom-analyzer" "$$root/env-standalone/CMakeCache.txt"; \
+	RUSTAUTO_STACK_ANALYZER="$$root/analyzer-dir" cmake -S "$$root/probe-stack" -B "$$root/env-dir" \
+		-DSTACK_CHECK_MODULE="$$root/standalone-cmake/rustauto-stack-check.cmake" >/dev/null; \
+	grep -qx "RUSTAUTO_STACK_ANALYZER:FILEPATH=$$root/analyzer-dir/rustauto-stack-analyzer" "$$root/env-dir/CMakeCache.txt"; \
+	if RUSTAUTO_STACK_ANALYZER="$$root/custom-analyzer" cmake -S "$$root/probe-stack" -B "$$root/bad-kw" \
+		-DSTACK_CHECK_MODULE="$(CURDIR)/cmake/rustauto-stack-check.cmake" \
+		-DTEST_MODE=BAD_KW >"$$root/bad-kw.log" 2>&1; then \
+		echo "ERROR: expected unknown keyword MAX_STACKS to fail" >&2; exit 1; \
+	fi; \
+	grep -q "MAX_STACKS" "$$root/bad-kw.log"; \
+	if RUSTAUTO_STACK_ANALYZER="$$root/custom-analyzer" cmake -S "$$root/probe-stack" -B "$$root/missing-val" \
+		-DSTACK_CHECK_MODULE="$(CURDIR)/cmake/rustauto-stack-check.cmake" \
+		-DTEST_MODE=MISSING_VAL >"$$root/missing-val.log" 2>&1; then \
+		echo "ERROR: expected MAX_STACK without value to fail" >&2; exit 1; \
+	fi; \
+	grep -q "MAX_STACK" "$$root/missing-val.log"; \
+	RUSTAUTO_TEST_LOG="$$root/post-build.log" cmake --build "$$root/env-inrepo" >/dev/null; \
+	grep -q -- "--strict" "$$root/post-build.log"; \
+	grep -q -- "--max-stack 2048" "$$root/post-build.log"; \
+	grep -q -- "--max-csa 16" "$$root/post-build.log"; \
+	grep -q -- "--indirect-calls bounds.txt" "$$root/post-build.log"; \
+	RUSTAUTO_TEST_LOG="$$root/target-check.log" cmake --build "$$root/env-inrepo" --target probe_app_stack_check >/dev/null; \
+	grep -q -- "--strict" "$$root/target-check.log"; \
+	grep -q -- "--max-stack 2048" "$$root/target-check.log"; \
+	grep -q -- "--max-csa 16" "$$root/target-check.log"; \
+	grep -q -- "--indirect-calls bounds.txt" "$$root/target-check.log"; \
+	echo "[cmake-validation] All CMake toolchain and stack-check validation tests passed."
+
+test-cmake-example: install-toolchain test-cmake-validation ## Verify CMake cross-compilation example
 	@mkdir -p build/cmake-demo
 	cc -O2 -Wall -Werror -c examples/cmake-cpp-demo/src/dsp_c.c -o build/cmake-demo/host_dsp_c.o
 	c++ -std=c++17 -O2 -Wall -Werror build/cmake-demo/host_dsp_c.o examples/cmake-cpp-demo/src/main.cpp -lm -o build/cmake-demo/host_demo

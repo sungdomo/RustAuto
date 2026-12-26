@@ -11,12 +11,14 @@
 - **Rust Frontend**: `rustc 1.100.1` (`patches/rust-1.100-rustauto.patch`)
 - **LLVM / LLD / Clang Backend**: `llvmorg-22.1.8` (`patches/llvm-22-rustauto.patch`, out-of-tree `llvm-targets/TriCore`, `llvm-targets/RH850`)
 - **Host Workspace**: Zero third-party crate dependencies (`Cargo.toml`)
-- **Supported Rust Targets (8)**:
-  - `#![no_std]` + `panic=abort` (4):
+- **Supported Rust Targets (10)**:
+  - `#![no_std]` + `panic=abort` (6):
     - `tricore-tc162-unknown-none-eabi` (`tc37x`, `e_flags = 0x100000`, `core`/`alloc`/`compiler_builtins`)
     - `tricore-tc18-unknown-none-eabi` (`tc49x`, `e_flags = 0x80000`, `core`/`alloc`/`compiler_builtins`)
     - `rh850-g3m-unknown-none-eabi` (`rh850g3m`, `e_flags = 0x101501`, `core`/`alloc`/`compiler_builtins`)
     - `rh850-g4mh-unknown-none-eabi` (`rh850g4mh`, `e_flags = 0x301501`, `core`/`alloc`/`compiler_builtins`)
+    - `rh850-g3m-unknown-none-ccrh` (`rh850g3m`, `e_flags = 0x101501`, opt-in native CC-RH ABI, `core`/`alloc`/`compiler_builtins`)
+    - `rh850-g4mh-unknown-none-ccrh` (`rh850g4mh`, `e_flags = 0x301501`, opt-in native CC-RH ABI, `core`/`alloc`/`compiler_builtins`)
   - Target `std` + `panic=unwind` (`target_os = "rustauto"`, self-contained, 4):
     - `tricore-tc162-unknown-rustauto-eabi` (`tc37x`, `e_flags = 0x100000`)
     - `tricore-tc18-unknown-rustauto-eabi` (`tc49x`, `e_flags = 0x80000`)
@@ -91,7 +93,7 @@ Hardware: **Infineon AURIX TriBoard TC4X9 (`TC4D9XP`, `CPU_ID = 0x00c0c031`)** v
   - RAM-only U2B24E HIL ELFs (`base`, `ext`, `hv`, `c`, `std`) build cleanly with DWARF verification and `dry-run` runner validation.
   - **Renesas CC-RH V2.08.00** baseline comparisons:
     - Code size ([BENCHMARKS.md](BENCHMARKS.md)): RustAuto Clang `-O2` **`1,242 B` (-14.6%** vs CC-RH `-Ospeed` `1,454 B`), Clang `-Oz` **`956 B` (-34.3%** vs `-Ospeed`), `rustc -O2` `1,524 B` (+4.8%), `rustc -Oz` **`1,398 B` (-3.9%** vs `-Ospeed`).
-    - ABI matrix ([ABI_INTEROP.md](ABI_INTEROP.md)): **6/6** compatible subset checks PASS + **4/4** documented divergence assertions PASS (leading `_`, unaligned `r7:r8` vs `r8:r9`, hidden `r6` `sret` for `<=8B` structs, varargs `r7..r9` save area; `lld` rejects CC-RH proprietary reloc `100`).
+    - ABI matrix ([ABI_INTEROP.md](ABI_INTEROP.md)): **6/6** compatible subset checks PASS + **4/4** opt-in native CC-RH ABI (`-mabi=ccrh` / `rh850-*-unknown-none-ccrh`) parity checks PASS (leading `_`, unaligned `r7:r8`, hidden `r6` `sret` for `<=8B` structs, varargs `r7..r9` save area) + **PASS** direct `lld` linking of Renesas CC-RH `.obj` files (`R_V850_PC9` / relocation `100` and `R_V850_PC16U` / relocation `95`; default ELF-EABI targets remain preserved unchanged).
 - **Open Qualification Blockers**:
   - **`KB-001`**: No physical RH850/U2B24E or ISS silicon execution yet (awaiting Renesas E2 / E2 Lite, J-Link, or `iC7mini` 14-pin LPD4 adapter).
   - **`KB-003` (RH850 HW portion)**: Hardware cycle counts (`TSCOUNTL`/`TSCOUNTH`) remain pending probe availability.

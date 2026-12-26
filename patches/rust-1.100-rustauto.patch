@@ -887,13 +887,13 @@ index 2d7cd049e..7a6fa48e0 100644
              | Arch::Other(_) => return None,
 diff --git a/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_none_ccrh.rs b/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_none_ccrh.rs
 new file mode 100644
-index 000000000..330f2e539
+index 000000000..482f15b0e
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_none_ccrh.rs
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,35 @@
 +use crate::spec::{
-+    Arch, Cc, LinkerFlavor, Lld, LlvmAbi, PanicStrategy, RelocModel, Target, TargetMetadata,
-+    TargetOptions,
++    Arch, Cc, LinkSelfContainedDefault, LinkerFlavor, Lld, LlvmAbi, PanicStrategy, RelocModel,
++    Target, TargetMetadata, TargetOptions,
 +};
 +
 +pub(crate) fn target() -> Target {
@@ -913,6 +913,7 @@ index 000000000..330f2e539
 +            c_int_width: 32,
 +            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
 +            linker: Some("rust-lld".into()),
++            link_self_contained: LinkSelfContainedDefault::True,
 +            cpu: "rh850g3m".into(),
 +            features: "+g3m,+fpu".into(),
 +            llvm_abiname: LlvmAbi::Ccrh,
@@ -1018,13 +1019,13 @@ index 000000000..253b7eb91
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_none_ccrh.rs b/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_none_ccrh.rs
 new file mode 100644
-index 000000000..fa0d3e44f
+index 000000000..9a99f4429
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_none_ccrh.rs
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,35 @@
 +use crate::spec::{
-+    Arch, Cc, LinkerFlavor, Lld, LlvmAbi, PanicStrategy, RelocModel, Target, TargetMetadata,
-+    TargetOptions,
++    Arch, Cc, LinkSelfContainedDefault, LinkerFlavor, Lld, LlvmAbi, PanicStrategy, RelocModel,
++    Target, TargetMetadata, TargetOptions,
 +};
 +
 +pub(crate) fn target() -> Target {
@@ -1044,6 +1045,7 @@ index 000000000..fa0d3e44f
 +            c_int_width: 32,
 +            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
 +            linker: Some("rust-lld".into()),
++            link_self_contained: LinkSelfContainedDefault::True,
 +            cpu: "rh850g4mh".into(),
 +            features: "+g4mh,+fpu,+hv".into(),
 +            llvm_abiname: LlvmAbi::Ccrh,

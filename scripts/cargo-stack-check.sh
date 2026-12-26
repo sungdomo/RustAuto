@@ -17,10 +17,38 @@
 
 set -euo pipefail
 
+usage() {
+  cat <<EOF
+Usage: $0 <elf32> [rustauto-stack-analyzer args...]
+       $0 -h | --help
+
+Reusable post-link strict stack verification runner for Cargo and CI builds.
+
+Environment variables:
+  RUSTAUTO_STACK_ANALYZER  Path to rustauto-stack-analyzer binary
+  RUSTAUTO_STACK_CONFIG    Path to analyzer JSON config file
+  RUSTAUTO_STACK_CSV       Path to write deterministic CSV audit report
+  RUSTAUTO_STACK_SARIF     Path to write deterministic SARIF 2.1.0 audit report
+  RUSTAUTO_STACK_ARGS      Additional whitespace-separated CLI arguments
+EOF
+}
+
 if [[ $# -lt 1 ]]; then
-  echo "Usage: $0 <elf32> [rustauto-stack-analyzer args...]" >&2
+  usage >&2
   exit 2
 fi
+
+case "$1" in
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  -*)
+    echo "ERROR: unknown option: $1" >&2
+    usage >&2
+    exit 1
+    ;;
+esac
 
 ELF_PATH="$1"
 shift
@@ -45,6 +73,18 @@ fi
 if [[ -z "${ANALYZER}" ]]; then
   cargo build --release --manifest-path "${REPO_ROOT}/Cargo.toml" -p rustauto-stack-analyzer >&2
   ANALYZER="${REPO_ROOT}/target/release/rustauto-stack-analyzer"
+fi
+
+if [[ "${ANALYZER}" == */* ]]; then
+  if [[ ! -f "${ANALYZER}" || ! -x "${ANALYZER}" ]]; then
+    echo "ERROR: rustauto-stack-analyzer is not an executable file: ${ANALYZER}" >&2
+    echo "  Build with 'cargo build --release -p rustauto-stack-analyzer' or set RUSTAUTO_STACK_ANALYZER." >&2
+    exit 1
+  fi
+elif ! command -v "${ANALYZER}" >/dev/null 2>&1; then
+  echo "ERROR: rustauto-stack-analyzer command not found in PATH: ${ANALYZER}" >&2
+  echo "  Build with 'cargo build --release -p rustauto-stack-analyzer' or set RUSTAUTO_STACK_ANALYZER." >&2
+  exit 1
 fi
 
 CMD=("${ANALYZER}" "${ELF_PATH}" "--strict")

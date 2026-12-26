@@ -5,12 +5,15 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import os
+from pathlib import Path
 import random
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+
+import cli_util
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 TOOLCHAIN_BIN = os.path.join(ROOT, "build", "toolchain", "bin")
@@ -320,7 +323,7 @@ def run_one(
         return idx, seed, msg
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Randomized UB-free C11 differential fuzzer")
     parser.add_argument("--count", type=int, default=100, help="Number of programs to generate")
     parser.add_argument("--seed", type=int, default=20261223, help="Base PRNG seed")
@@ -330,7 +333,21 @@ def main() -> None:
         default=os.path.join(ROOT, "build", "c-fuzz", "failures"),
         help="Directory to save failing reproducers",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+
+    clang_bin = os.environ.get("CLANG", CLANG)
+    lld_bin = os.environ.get("LLD", LLD)
+    llvm_mc_bin = os.environ.get("LLVM_MC", LLVM_MC)
+    cli_util.require_tools(
+        [
+            cli_util.ToolSpec("clang", clang_bin, "Run 'make install-toolchain' first."),
+            cli_util.ToolSpec("lld", lld_bin, "Run 'make install-toolchain' or 'make build-llvm' first."),
+            cli_util.ToolSpec("llvm-mc", llvm_mc_bin, "Run 'make build-llvm' first."),
+            cli_util.ToolSpec("qemu-system-tricore", "qemu-system-tricore", "Install qemu-system-misc."),
+            cli_util.ToolSpec("cc", "cc", "Install a host C compiler."),
+        ],
+        root=Path(ROOT),
+    )
 
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="rustauto-cfuzz-") as td:
@@ -338,11 +355,11 @@ def main() -> None:
         rh_start = os.path.join(td, "rh_start.o")
         mc_inc = ["-I", ROOT, "-I", os.path.join(ROOT, "bsp", "common")]
         subprocess.check_call(
-            [LLVM_MC, "-triple=tricore-unknown-none-eabi", "-mcpu=tc37x", *mc_inc, "-filetype=obj",
+            [llvm_mc_bin, "-triple=tricore-unknown-none-eabi", "-mcpu=tc37x", *mc_inc, "-filetype=obj",
              os.path.join(ROOT, "bsp/tricore-tc3xx/start_qemu.s"), "-o", tc_start]
         )
         subprocess.check_call(
-            [LLVM_MC, "-triple=rh850-unknown-none-eabi", "-mcpu=rh850g4mh", *mc_inc, "-filetype=obj",
+            [llvm_mc_bin, "-triple=rh850-unknown-none-eabi", "-mcpu=rh850g4mh", *mc_inc, "-filetype=obj",
              os.path.join(ROOT, "bsp/rh850-u2x/start.s"), "-o", rh_start]
         )
 
@@ -428,7 +445,8 @@ def main() -> None:
             f"C differential fuzzer PASSED: {args.count}/{args.count} programs x (-O2, -Oz) "
             f"bit-exact on QEMU tc37x + RH850 ELF (seed={args.seed}, {dt:.1f}s)."
         )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

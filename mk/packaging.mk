@@ -27,7 +27,7 @@ test-cargo-example: install-toolchain ## Verify turnkey standalone Cargo #![no_s
 	$(call BUILD_CARGO_DEMO,cargo-nostd-demo,$(TARGET_SPECS),cargo-example,if [ "$$t" = "tricore-tc18-unknown-none-eabi" ]; then readelf -S "$$elf" | grep -q " 7000" && ! readelf -S "$$elf" | grep -q " d000"; fi;)
 	cp -f build/cargo-example/tricore-tc162-unknown-none-eabi/release/cargo-nostd-demo build/validation/cargo_nostd_demo.tricore.elf
 	cp -f build/cargo-example/rh850-g4mh-unknown-none-eabi/release/cargo-nostd-demo build/validation/cargo_nostd_demo.rh850.elf
-	@echo "Turnkey standalone Cargo #![no_std] builds passed for all 4 TriCore and RH850 targets."
+	@echo "Turnkey standalone Cargo #![no_std] builds passed for all 6 TriCore and RH850 targets."
 
 test-cargo-std-example: install-toolchain ## Verify turnkey Cargo std+unwind demo
 	@mkdir -p build/rustc-std build/cargo-std-example
