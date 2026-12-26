@@ -22,6 +22,8 @@ enum NodeType : unsigned {
   RET_GLUE,
   CALL,
   CALL_IND,
+  TAIL_CALL,
+  TAIL_CALL_IND,
   BR_CC,
   SETCC,
   FCMP,

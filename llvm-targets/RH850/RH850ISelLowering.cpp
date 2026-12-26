@@ -444,6 +444,10 @@ const char *RH850TargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "RH850ISD::CALL";
   case RH850ISD::CALL_IND:
     return "RH850ISD::CALL_IND";
+  case RH850ISD::TAIL_CALL:
+    return "RH850ISD::TAIL_CALL";
+  case RH850ISD::TAIL_CALL_IND:
+    return "RH850ISD::TAIL_CALL_IND";
   case RH850ISD::CMP:
     return "RH850ISD::CMP";
   case RH850ISD::BR_CC:
@@ -789,6 +793,94 @@ SDValue RH850TargetLowering::LowerFormalArguments(
   return Chain;
 }
 
+bool RH850TargetLowering::isEligibleForTailCallOptimization(
+    TargetLowering::CallLoweringInfo &CLI, CCState &CCInfo,
+    const SmallVectorImpl<CCValAssign> &ArgLocs) const {
+  if (!CLI.IsTailCall || CLI.IsPatchPoint)
+    return false;
+
+  SelectionDAG &DAG = CLI.DAG;
+  MachineFunction &MF = DAG.getMachineFunction();
+  const Function &CallerF = MF.getFunction();
+
+  // Interrupt handlers emit eiret/feret (and optional resbank/system-reg
+  // restores) and cannot bypass hardware exception returns via tail calls.
+  if (CallerF.hasFnAttribute("interrupt"))
+    return false;
+
+  // Exclude variadic callers, variadic callees, and calling conv mismatches.
+  if (CLI.IsVarArg || CallerF.isVarArg())
+    return false;
+  if (CLI.CallConv != CallerF.getCallingConv())
+    return false;
+
+  // Exclude outgoing stack arguments and byval arguments.
+  if (CCInfo.getStackSize() != 0)
+    return false;
+  for (const CCValAssign &VA : ArgLocs) {
+    if (!VA.isRegLoc())
+      return false;
+  }
+
+  bool CalleeHasSRet = false;
+  SDValue CalleeSRetVal;
+  for (unsigned i = 0, e = CLI.Outs.size(); i != e; ++i) {
+    const ISD::OutputArg &Out = CLI.Outs[i];
+    if (Out.Flags.isByVal())
+      return false;
+    if (Out.Flags.isSRet()) {
+      CalleeHasSRet = true;
+      CalleeSRetVal = CLI.OutVals[i];
+    }
+  }
+
+  // Exclude sret mismatches (and sret calls that do not forward the caller's
+  // incoming sret pointer).
+  bool CallerHasSRet = CallerF.hasStructRetAttr();
+  if (CallerHasSRet != CalleeHasSRet)
+    return false;
+  if (CallerHasSRet) {
+    Register CallerSRetReg =
+        MF.getInfo<RH850MachineFunctionInfo>()->getSRetReturnReg();
+    auto *CFR = dyn_cast_or_null<RegisterSDNode>(
+        CalleeSRetVal.getNode() && CalleeSRetVal.getOpcode() == ISD::CopyFromReg
+            ? CalleeSRetVal.getOperand(1).getNode()
+            : nullptr);
+    if (!CallerSRetReg.isValid() || !CFR || CFR->getReg() != CallerSRetReg)
+      return false;
+  }
+
+  // Verify return locations match between caller and callee.
+  if (!CallerF.getReturnType()->isVoidTy()) {
+    SmallVector<ISD::OutputArg, 4> CallerOuts;
+    GetReturnInfo(CallerF.getCallingConv(), CallerF.getReturnType(),
+                  CallerF.getAttributes(), CallerOuts, *this,
+                  MF.getDataLayout());
+
+    SmallVector<CCValAssign, 16> CallerRVLocs;
+    CCState CallerRVInfo(CallerF.getCallingConv(), CallerF.isVarArg(), MF,
+                         CallerRVLocs, *DAG.getContext());
+    CallerRVInfo.AnalyzeReturn(CallerOuts, RetCC_RH850_CCRH);
+
+    SmallVector<CCValAssign, 16> CalleeRVLocs;
+    CCState CalleeRVInfo(CLI.CallConv, CLI.IsVarArg, MF, CalleeRVLocs,
+                         *DAG.getContext());
+    CalleeRVInfo.AnalyzeCallResult(CLI.Ins, RetCC_RH850_CCRH);
+
+    if (CallerRVLocs.size() != CalleeRVLocs.size())
+      return false;
+    for (unsigned i = 0, e = CallerRVLocs.size(); i != e; ++i) {
+      if (!CallerRVLocs[i].isRegLoc() || !CalleeRVLocs[i].isRegLoc())
+        return false;
+      if (CallerRVLocs[i].getLocReg() != CalleeRVLocs[i].getLocReg() ||
+          CallerRVLocs[i].getLocVT() != CalleeRVLocs[i].getLocVT())
+        return false;
+    }
+  }
+
+  return true;
+}
+
 SDValue RH850TargetLowering::LowerCall(
     TargetLowering::CallLoweringInfo &CLI,
     SmallVectorImpl<SDValue> &InVals) const {
@@ -799,7 +891,6 @@ SDValue RH850TargetLowering::LowerCall(
   SmallVectorImpl<ISD::InputArg> &Ins = CLI.Ins;
   SDValue Chain = CLI.Chain;
   SDValue Callee = CLI.Callee;
-  CLI.IsTailCall = false;
   CallingConv::ID CallConv = CLI.CallConv;
   bool IsVarArg = CLI.IsVarArg;
 
@@ -821,8 +912,12 @@ SDValue RH850TargetLowering::LowerCall(
     CCInfo.AnalyzeCallOperands(Outs, CC_RH850_CCRH);
   }
 
+  bool IsTailCall = isEligibleForTailCallOptimization(CLI, CCInfo, ArgLocs);
+  CLI.IsTailCall = IsTailCall;
+
   unsigned NumBytes = CCInfo.getStackSize();
-  Chain = DAG.getCALLSEQ_START(Chain, NumBytes, 0, dl);
+  if (!IsTailCall)
+    Chain = DAG.getCALLSEQ_START(Chain, NumBytes, 0, dl);
 
   SmallVector<std::pair<Register, SDValue>, 8> RegsToPass;
   SmallVector<SDValue, 4> MemOpChains;
@@ -907,6 +1002,15 @@ SDValue RH850TargetLowering::LowerCall(
   Ops.push_back(Callee);
   for (const auto &[Reg, Val] : RegsToPass)
     Ops.push_back(DAG.getRegister(Reg, Val.getValueType()));
+
+  if (IsTailCall) {
+    MF.getFrameInfo().setHasTailCall();
+    if (Glue.getNode())
+      Ops.push_back(Glue);
+    return DAG.getNode(
+        IsDirectCall ? RH850ISD::TAIL_CALL : RH850ISD::TAIL_CALL_IND, dl,
+        MVT::Other, Ops);
+  }
 
   const TargetRegisterInfo *TRI = Subtarget.getRegisterInfo();
   const uint32_t *Mask = TRI->getCallPreservedMask(MF, CallConv);

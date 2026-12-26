@@ -435,6 +435,11 @@ bool TriCoreInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
   return true;
 }
 
+bool TriCoreInstrInfo::isTailCall(const MachineInstr &MI) const {
+  unsigned Opc = MI.getOpcode();
+  return Opc == TriCore::TAIL_CALL32 || Opc == TriCore::TAIL_CALLI32_d;
+}
+
 bool TriCoreInstrInfo::isSchedulingBoundary(const MachineInstr &MI,
                                             const MachineBasicBlock *MBB,
                                             const MachineFunction &MF) const {

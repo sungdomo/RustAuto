@@ -82,6 +82,21 @@ bool RH850AsmPrinter::PrintAsmMemoryOperand(const MachineInstr *MI,
 }
 
 void RH850AsmPrinter::emitInstruction(const MachineInstr *MI) {
+  if (MI->getOpcode() == RH850::TAIL_CALL32) {
+    MCInst JumpInst;
+    JumpInst.setOpcode(RH850::JR32);
+    JumpInst.addOperand(MCInstLowering.LowerOperand(MI->getOperand(0)));
+    EmitToStreamer(*OutStreamer, JumpInst);
+    return;
+  }
+  if (MI->getOpcode() == RH850::TAIL_CALLI16_r) {
+    MCInst JumpInst;
+    JumpInst.setOpcode(RH850::JMP_r);
+    JumpInst.addOperand(MCOperand::createReg(MI->getOperand(0).getReg()));
+    EmitToStreamer(*OutStreamer, JumpInst);
+    return;
+  }
+
   MCInst TmpInst;
   MCInstLowering.Lower(MI, TmpInst);
   EmitToStreamer(*OutStreamer, TmpInst);

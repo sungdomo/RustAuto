@@ -80,6 +80,11 @@ def GPR : RegisterClass<"RH850", [i32, f32], 32, (add
   R30, R31, R3, R4, R5, R0
 )>;
 
+// Caller-saved non-argument registers safe for indirect tail calls (r10..r19).
+def GPRTC : RegisterClass<"RH850", [i32], 32, (add
+  R10, R11, R12, R13, R14, R15, R16, R17, R18, R19
+)>;
+
 def GPR64 : RegisterClass<"RH850", [f64, untyped], 32, (add
   R6_R7, R8_R9, R10_R11, R12_R13, R14_R15, R16_R17, R18_R19,
   R20_R21, R22_R23, R24_R25, R26_R27, R28_R29
