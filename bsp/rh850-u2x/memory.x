@@ -1,14 +1,21 @@
-/* RustAuto LLD Linker Script Template for Renesas RH850/U2B (PE0 self view) */
+/* RustAuto LLD Linker Script Template for Renesas RH850/U2B (Multi-PE PE0..PE3) */
 /* Memory map per RH850/U2B Group Hardware User's Manual Table 4.1 (Single Map).
  * CFLASH defaults to 6M (valid on U2B6/U2B10/U2B24; U2B10=10M, U2B24=24M).
- * LOCAL_RAM is the 64 KB self-mapped PE LRAM (0xFDE00000-0xFDE0FFFF).
- * CLUSTER_RAM / GLOBAL_RAM uses Cluster 0 (512K at 0xFE000000; U2B6=384K). */
+ * LOCAL_RAM is the 64 KB self-mapped PE LRAM (0xFDE00000-0xFDE0FFFF) — each PE
+ * accesses its own private Local RAM through this identical virtual window.
+ * PE0_LRAM..PE3_LRAM provide global inter-PE views of each PE's Local RAM.
+ * CLUSTER_RAM / CLUSTER1_RAM provide shared Cluster RAM across PEs. */
 
 MEMORY
 {
-  CFLASH     (rx)  : ORIGIN = 0x00000000, LENGTH = 6M
-  LOCAL_RAM  (rwx) : ORIGIN = 0xFDE00000, LENGTH = 64K
-  CLUSTER_RAM (rwx): ORIGIN = 0xFE000000, LENGTH = 384K
+  CFLASH       (rx)  : ORIGIN = 0x00000000, LENGTH = 6M
+  LOCAL_RAM    (rwx) : ORIGIN = 0xFDE00000, LENGTH = 64K
+  PE0_LRAM     (rwx) : ORIGIN = 0xFDC00000, LENGTH = 64K
+  PE1_LRAM     (rwx) : ORIGIN = 0xFDA00000, LENGTH = 64K
+  PE2_LRAM     (rwx) : ORIGIN = 0xFD800000, LENGTH = 64K
+  PE3_LRAM     (rwx) : ORIGIN = 0xFD600000, LENGTH = 64K
+  CLUSTER_RAM  (rwx) : ORIGIN = 0xFE000000, LENGTH = 384K
+  CLUSTER1_RAM (rwx) : ORIGIN = 0xFE100000, LENGTH = 384K
 }
 
 ENTRY(_start)
@@ -16,7 +23,16 @@ ENTRY(_start)
 PROVIDE(__STACK_SIZE = 16K);
 __LRAM_BEGIN = ORIGIN(LOCAL_RAM);
 __LRAM_END   = ORIGIN(LOCAL_RAM) + LENGTH(LOCAL_RAM);
+__CRAM_BEGIN = ORIGIN(CLUSTER_RAM);
+__CRAM_END   = ORIGIN(CLUSTER_RAM) + LENGTH(CLUSTER_RAM);
+
+/* Renesas CC-RH cstart.asm register base symbols:
+ *   r4 (__gp): Small Data Area global pointer
+ *   r5 (__tp): Text / read-only constant base pointer
+ *   r30 (__ep): Element pointer for short-offset tiny data (.tdata) */
 PROVIDE(__gp = ORIGIN(LOCAL_RAM) + 0x8000);
+PROVIDE(__tp = ORIGIN(CFLASH));
+PROVIDE(__ep = ORIGIN(LOCAL_RAM));
 
 SECTIONS
 {
@@ -35,6 +51,14 @@ SECTIONS
   .rodata : ALIGN(4)
   {
     *(.rodata .rodata.*)
+  } > CFLASH
+
+  .init_array : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__init_array_start = .);
+    KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
+    KEEP(*(.init_array))
+    PROVIDE_HIDDEN(__init_array_end = .);
   } > CFLASH
 
   __llvm_prf_names : ALIGN(8)
@@ -65,11 +89,20 @@ SECTIONS
     PROVIDE(__stop___llvm_prf_bits = .);
   } > LOCAL_RAM
 
+  .tdata (NOLOAD) : ALIGN(4)
+  {
+    __TDATA_BEGIN = .;
+    *(.tdata .tdata.*)
+    . = ALIGN(4);
+    __TDATA_END = .;
+  } > LOCAL_RAM
+
   .data : ALIGN(4)
   {
     __DATA_BEGIN = .;
     *(.data .data.*)
     *(.sdata .sdata.*)
+    . = ALIGN(4);
     __DATA_END = .;
   } > LOCAL_RAM AT > CFLASH
   __DATA_LMA = LOADADDR(.data);
@@ -80,6 +113,7 @@ SECTIONS
     *(.bss .bss.*)
     *(.sbss .sbss.*)
     *(COMMON)
+    . = ALIGN(4);
     __BSS_END = .;
   } > LOCAL_RAM
 
@@ -90,6 +124,24 @@ SECTIONS
     . = ALIGN(8);
     __STACK_BEGIN = .;
   } > LOCAL_RAM
+
+  /* Shared multi-PE Cluster RAM sections */
+  .shared_data : ALIGN(4)
+  {
+    __SHARED_DATA_BEGIN = .;
+    *(.shared_data .shared_data.*)
+    . = ALIGN(4);
+    __SHARED_DATA_END = .;
+  } > CLUSTER_RAM AT > CFLASH
+  __SHARED_DATA_LMA = LOADADDR(.shared_data);
+
+  .shared_bss (NOLOAD) : ALIGN(4)
+  {
+    __SHARED_BSS_BEGIN = .;
+    *(.shared_bss .shared_bss.*)
+    . = ALIGN(4);
+    __SHARED_BSS_END = .;
+  } > CLUSTER_RAM
 
   /DISCARD/ :
   {

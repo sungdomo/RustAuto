@@ -65,6 +65,7 @@ RustAuto maintains **8 offline host workspace crates** (zero external crate depe
   - `rustauto-qemu-runner`: Executes generated TriCore ELF32 images in `qemu-system-tricore` (`tricore_testboard`, `-cpu tc37x`) and inspects live CPU/instruction traces.
   - `rustauto-stack-analyzer`: Static worst-case stack-usage, TriCore CSA frame depth, ISR preemption-priority nesting, and call-graph analyzer (`.stack_sizes` + disassembly fallback).
   - `rustauto-profile`: Safe `#![no_std]` LLVM Raw Profile v10 buffer and chunked streaming library for ISO 26262-6 MC/DC coverage.
+  - `rustauto-bmhd`: Zero-dependency `#![no_std]` compile-time AURIX TC3xx/TC4xx UCB Boot Mode Header (BMHD) generator with IEEE 802.3 CRC-32 and inverted CRC-32 confirmation.
   - `cargo-rustauto-cov`: Zero-dependency Cargo subcommand for MC/DC instrumentation, profile merging, and threshold gating.
   - `rustauto-cc`: Host build-script crate for RustAuto toolchain discovery, target-to-CPU/ABI mapping (all 6 target JSONs including CC-RH), C/C++ compilation + `llvm-ar rcsD` archiving, and `bindgen` FFI configuration.
 - **Excluded Target Crates (4)**:

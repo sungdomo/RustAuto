@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Verify TriCore TC3xx/TC4xx flash ELF layout, copy/clear tables, and _start disassembly."""
+"""Verify TriCore TC3xx/TC4xx multi-core flash ELF layout, UCB BMHD CRC32, copy/clear tables, and _start disassembly."""
 
 import argparse
 import re
 import struct
 import sys
+import zlib
 from pathlib import Path
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
@@ -28,9 +29,48 @@ REQUIRED_START_RELOCS = (
     "_SMALL_DATA4_",
     "__CSA_BEGIN",
     "__CSA_END",
+    "__ISTACK0",
+    "__TRAPTAB_CPU0",
+    "__INTTAB_CPU0",
+    "__init_array_start",
+    "__init_array_end",
     "__copy_table",
     "__clear_table",
 )
+MULTICORE_SYMBOLS = (
+    "__CSA1_BEGIN",
+    "__CSA1_END",
+    "__CSA2_BEGIN",
+    "__CSA2_END",
+    "__CSA3_BEGIN",
+    "__CSA3_END",
+    "__CSA4_BEGIN",
+    "__CSA4_END",
+    "__CSA5_BEGIN",
+    "__CSA5_END",
+    "__USTACK1",
+    "__USTACK2",
+    "__USTACK3",
+    "__USTACK4",
+    "__USTACK5",
+    "__ISTACK0",
+    "__ISTACK1",
+    "__ISTACK2",
+    "__ISTACK3",
+    "__ISTACK4",
+    "__ISTACK5",
+    "rust_main_core1",
+    "rust_main_core2",
+    "rust_main_core3",
+    "rust_main_core4",
+    "rust_main_core5",
+)
+
+BMHD_ID = 0xB359
+BMHD_CONFIRMATION_CODES = (0x43211234, 0x57B5327F)
+EF_TRICORE_TC18 = 0x80000
+EF_TRICORE_TC162 = 0x100000
+SHF_ALLOC = 0x2
 
 
 def _parse_elf32_checked(data: bytes, *, path: Path | None = None) -> elf32_util.Elf32:
@@ -87,13 +127,92 @@ def parse_imm(token: str) -> int:
     return int(token.strip(), 0)
 
 
-def verify_flash_elf(elf_path: Path, dis_path: Path, obj_path: Path | None = None) -> None:
+def verify_bmhd_section(elf: elf32_util.Elf32, bmhd_sec: elf32_util.SectionHeader) -> None:
+    """Verify .bmhd_0 placement in UCB space, BMHDID, IEEE 802.3 CRC32, and inverted CRC32."""
+    addr = bmhd_sec.sh_addr
+    assert not (0x80000000 <= addr < 0x80400000), (
+        f".bmhd_0 must be placed in UCB memory, not PFLASH: 0x{addr:08x}"
+    )
+    blob = elf.section_bytes(bmhd_sec.name)
+    assert len(blob) >= 512, f".bmhd_0 too small ({len(blob)} bytes, expected 512)"
+
+    is_tc4xx = elf.e_flags == EF_TRICORE_TC18
+    if is_tc4xx:
+        assert 0xAE404800 <= addr < 0xAE406000, (
+            f"TC4xx .bmhd_0 out of DMU UCB range (0xAE404800..0xAE406000): 0x{addr:08x}"
+        )
+        sal, _bmi, bmhdid, _stad, crcbmhd, crcbmhd_n = struct.unpack_from("<IHHIII", blob, 0)
+        assert sal == addr, f"TC4xx BMHD SAL (0x{sal:08x}) != section address (0x{addr:08x})"
+        expected_crc = zlib.crc32(blob[:12]) & 0xFFFFFFFF
+    else:
+        assert 0xAF400000 <= addr < 0xAF402000, (
+            f"TC3xx .bmhd_0 out of UCB range (0xAF400000..0xAF402000): 0x{addr:08x}"
+        )
+        _bmi, bmhdid, _stad, crcbmhd, crcbmhd_n = struct.unpack_from("<HHIII", blob, 0)
+        expected_crc = zlib.crc32(blob[:8]) & 0xFFFFFFFF
+
+    assert bmhdid == BMHD_ID, f".bmhd_0 invalid BMHDID: 0x{bmhdid:04x} != 0x{BMHD_ID:04x}"
+    assert crcbmhd == expected_crc, (
+        f".bmhd_0 CRC32 mismatch: got 0x{crcbmhd:08x}, expected 0x{expected_crc:08x}"
+    )
+    expected_inv = (~expected_crc) & 0xFFFFFFFF
+    assert crcbmhd_n == expected_inv, (
+        f".bmhd_0 inverted CRC32 mismatch: got 0x{crcbmhd_n:08x}, expected 0x{expected_inv:08x}"
+    )
+    (confirmation,) = struct.unpack_from("<I", blob, 0x1F0)
+    assert confirmation in BMHD_CONFIRMATION_CODES, (
+        f".bmhd_0 invalid confirmation code: 0x{confirmation:08x}"
+    )
+
+
+def verify_monotonic_pflash_sections(shdrs: list[elf32_util.SectionHeader]) -> None:
+    """Verify allocated PFLASH sections have monotonically non-decreasing addresses and .traptab_tc0 < .inttab_tc0."""
+    pflash_secs = [
+        sh
+        for sh in shdrs
+        if sh.name and (sh.sh_flags & SHF_ALLOC) and (0x80000000 <= sh.sh_addr < 0x80400000)
+    ]
+    prev_name = ""
+    prev_addr = -1
+    for sh in pflash_secs:
+        assert sh.sh_addr >= prev_addr, (
+            f"Non-monotonic PFLASH section order: {sh.name} (0x{sh.sh_addr:08x}) "
+            f"follows {prev_name} (0x{prev_addr:08x})"
+        )
+        prev_name = sh.name
+        prev_addr = sh.sh_addr
+
+    by_name = {sh.name: sh for sh in pflash_secs}
+    if ".traptab_tc0" in by_name and ".inttab_tc0" in by_name:
+        trap_addr = by_name[".traptab_tc0"].sh_addr
+        int_addr = by_name[".inttab_tc0"].sh_addr
+        assert trap_addr < int_addr, (
+            f".traptab_tc0 (0x{trap_addr:08x}) must precede .inttab_tc0 (0x{int_addr:08x})"
+        )
+
+
+def verify_flash_elf(
+    elf_path: Path,
+    dis_path: Path,
+    obj_path: Path | None = None,
+    *,
+    require_bmhd: bool = False,
+) -> None:
     elf = _parse_elf32_checked(elf_path.read_bytes(), path=elf_path)
-    secs = {sh.name: sh for sh in elf.section_headers() if sh.name}
+    shdrs = elf.section_headers()
+    secs = {sh.name: sh for sh in shdrs if sh.name}
     syms = elf.symbols()
     phdrs = elf.program_headers()
+    is_tc4xx = elf.e_flags == EF_TRICORE_TC18
 
-    # 1. Verify required sections exist, are non-empty, 4-byte aligned, and placed in expected regions.
+    # 1. Verify monotonic PFLASH layout and UCB BMHD if present (or required).
+    verify_monotonic_pflash_sections(shdrs)
+    if ".bmhd_0" in secs and secs[".bmhd_0"].sh_size > 0:
+        verify_bmhd_section(elf, secs[".bmhd_0"])
+    elif require_bmhd:
+        raise AssertionError("Missing required non-empty .bmhd_0 section in UCB memory")
+
+    # 2. Verify required sections exist, are non-empty, 4-byte aligned, and placed in expected regions.
     for name in COPY_SECTIONS + CLEAR_SECTIONS + (".clear_sec", ".copy_sec", ".csa"):
         if name not in secs:
             raise AssertionError(f"Missing required section: {name}")
@@ -125,7 +244,7 @@ def verify_flash_elf(elf_path: Path, dis_path: Path, obj_path: Path | None = Non
     )
     assert (csa_end - csa_begin) % 64 == 0, "CSA size must be a multiple of 64 bytes"
 
-    # 2. Verify paired .sdata* and .sbss* contiguity and 16-bit signed SDA offset range.
+    # 3. Verify paired .sdata* and .sbss* contiguity and 16-bit signed SDA offset range.
     for sdata_name, sbss_name, base_sym in SDA_PAIRS:
         sd = secs[sdata_name]
         sb = secs[sbss_name]
@@ -138,7 +257,7 @@ def verify_flash_elf(elf_path: Path, dis_path: Path, obj_path: Path | None = Non
         span = (sb.sh_addr + sb.sh_size) - base
         assert span < 0x8000, f"SDA group {sdata_name}+{sbss_name} exceeds 16-bit signed range: {span}"
 
-    # 3. Verify __copy_table entries in .copy_sec.
+    # 4. Verify __copy_table entries in .copy_sec.
     copy_sec = secs[".copy_sec"]
     assert 0x80000000 <= copy_sec.sh_addr < 0x80400000, f".copy_sec not in PFLASH: 0x{copy_sec.sh_addr:08x}"
     assert syms.get("__copy_table") == copy_sec.sh_addr, "__copy_table symbol must match .copy_sec address"
@@ -153,8 +272,19 @@ def verify_flash_elf(elf_path: Path, dis_path: Path, obj_path: Path | None = Non
         copy_entries.append((src, dst, length))
     assert terminated, "__copy_table missing (-1, -1, -1) terminator"
 
-    copy_by_dst = {dst: (src, length) for src, dst, length in copy_entries}
-    for name in COPY_SECTIONS:
+    copy_by_dst: dict[int, tuple[int, int]] = {}
+    for src, dst, length in copy_entries:
+        if length == 0 and dst in copy_by_dst:
+            continue
+        copy_by_dst[dst] = (src, length)
+
+    expected_copy = list(COPY_SECTIONS)
+    if "__llvm_prf_data" in secs:
+        prf_data = secs["__llvm_prf_data"]
+        if prf_data.sh_size > 0 and 0x70000000 <= prf_data.sh_addr < 0x7003C000:
+            expected_copy.append("__llvm_prf_data")
+
+    for name in expected_copy:
         s = secs[name]
         expected_lma = section_lma(s, phdrs)
         assert s.sh_addr in copy_by_dst, f"Missing __copy_table entry for {name} (dst=0x{s.sh_addr:08x})"
@@ -165,7 +295,7 @@ def verify_flash_elf(elf_path: Path, dis_path: Path, obj_path: Path | None = Non
         assert 0x80000000 <= got_src < 0x80400000, f"__copy_table src for {name} not in PFLASH: 0x{got_src:08x}"
         assert got_len == s.sh_size, f"__copy_table len mismatch for {name}: got {got_len}, expected {s.sh_size}"
 
-    # 4. Verify __clear_table entries in .clear_sec.
+    # 5. Verify __clear_table entries in .clear_sec.
     clear_sec = secs[".clear_sec"]
     assert 0x80000000 <= clear_sec.sh_addr < 0x80400000, f".clear_sec not in PFLASH: 0x{clear_sec.sh_addr:08x}"
     assert syms.get("__clear_table") == clear_sec.sh_addr, "__clear_table symbol must match .clear_sec address"
@@ -180,27 +310,50 @@ def verify_flash_elf(elf_path: Path, dis_path: Path, obj_path: Path | None = Non
         clear_entries.append((dst, length))
     assert terminated, "__clear_table missing (-1, -1) terminator"
 
-    clear_by_dst = {dst: length for dst, length in clear_entries}
-    for name in CLEAR_SECTIONS:
+    clear_by_dst: dict[int, int] = {}
+    for dst, length in clear_entries:
+        if length == 0 and dst in clear_by_dst:
+            continue
+        clear_by_dst[dst] = length
+
+    expected_clear = list(CLEAR_SECTIONS)
+    for prf_sec_name in ("__llvm_prf_cnts", "__llvm_prf_bits"):
+        if prf_sec_name in secs and secs[prf_sec_name].sh_size > 0:
+            expected_clear.append(prf_sec_name)
+
+    for name in expected_clear:
         s = secs[name]
         assert s.sh_addr in clear_by_dst, f"Missing __clear_table entry for {name} (dst=0x{s.sh_addr:08x})"
         got_len = clear_by_dst[s.sh_addr]
         assert got_len == s.sh_size, f"__clear_table len mismatch for {name}: got {got_len}, expected {s.sh_size}"
 
-    # 5. Verify _start disassembly instructions and table references.
+    # 6. Verify multi-core startup symbols.
+    missing_mc = [sym for sym in MULTICORE_SYMBOLS if sym not in syms]
+    if missing_mc:
+        raise AssertionError(f"Missing multi-core startup symbols: {missing_mc}")
+
+    # 7. Verify _start disassembly instructions, vector registers, and table references.
     start_dis = extract_function_disasm(dis_path.read_text(encoding="utf-8"), "_start")
     required_patterns = [
         ("disable", r"\bdisable\b"),
+        ("mfcr CORE_ID (0xFE1C)", r"\bmfcr\s+d\d+,\s*(-484|0xfe1c|65052)\b"),
         ("mov.a a0", r"\bmov\.a\s+a0,"),
         ("mov.a a1", r"\bmov\.a\s+a1,"),
         ("mov.a a8", r"\bmov\.a\s+a8,"),
         ("mov.a a9", r"\bmov\.a\s+a9,"),
         ("mov.a a10", r"\bmov\.a\s+a10,"),
         ("mtcr PCXI (0xFE00)", r"\bmtcr\s+(-512|0xfe00|65024)\b"),
+        ("mtcr BIV (0xFE20)", r"\bmtcr\s+(-480|0xfe20|65056)\b"),
+        ("mtcr BTV (0xFE24)", r"\bmtcr\s+(-476|0xfe24|65060)\b"),
+        ("mtcr ISP (0xFE28)", r"\bmtcr\s+(-472|0xfe28|65064)\b"),
         ("mtcr FCX (0xFE38)", r"\bmtcr\s+(-456|0xfe38|65080)\b"),
         ("mtcr LCX (0xFE3C)", r"\bmtcr\s+(-452|0xfe3c|65084)\b"),
+        ("calli (.init_array)", r"\bcalli\s+a\d+\b"),
         ("isync", r"\bisync\b"),
     ]
+    if is_tc4xx:
+        required_patterns.append(("mtcr BHV (0xB010)", r"\bmtcr\s+(-20464|0xb010|45072)\b"))
+
     for label, pat in required_patterns:
         if not re.search(pat, start_dis, re.IGNORECASE):
             raise AssertionError(f"_start disassembly missing required instruction: {label}")
@@ -228,7 +381,7 @@ def verify_flash_elf(elf_path: Path, dis_path: Path, obj_path: Path | None = Non
                 f"_start disassembly does not load {tbl_sym} (0x{tbl_addr:08x}); loaded={sorted(hex(a) for a in loaded_addrs)}"
             )
 
-    # 6. Optionally verify startup object relocations.
+    # 8. Optionally verify startup object relocations.
     if obj_path is not None:
         obj = _parse_elf32_checked(obj_path.read_bytes(), path=obj_path)
         reloc_syms = obj.relocation_symbols()
@@ -237,20 +390,55 @@ def verify_flash_elf(elf_path: Path, dis_path: Path, obj_path: Path | None = Non
             raise AssertionError(f"{obj_path} missing startup relocations: {missing_relocs}")
 
 
-def _build_synthetic_elf(corrupt: str | None = None) -> tuple[bytes, str]:
-    """Build a minimal valid 32-bit little-endian TriCore flash ELF + disassembly for --self-test."""
+def _build_bmhd_blob(*, is_tc4xx: bool, ucb_addr: int, corrupt: str | None = None) -> bytes:
+    buf = bytearray(512)
+    if is_tc4xx:
+        hdr = struct.pack("<IHHI", ucb_addr, 0x000F, BMHD_ID, 0x80000000)
+        crc = zlib.crc32(hdr) & 0xFFFFFFFF
+        inv_crc = (~crc) & 0xFFFFFFFF
+        if corrupt == "bad_bmhd_crc":
+            crc ^= 1
+        elif corrupt == "bad_bmhd_inv_crc":
+            inv_crc ^= 1
+        buf[0:12] = hdr
+        struct.pack_into("<II", buf, 12, crc, inv_crc)
+    else:
+        hdr = struct.pack("<HHI", 0x00FE, BMHD_ID, 0x80000000)
+        crc = zlib.crc32(hdr) & 0xFFFFFFFF
+        inv_crc = (~crc) & 0xFFFFFFFF
+        if corrupt == "bad_bmhd_crc":
+            crc ^= 1
+        elif corrupt == "bad_bmhd_inv_crc":
+            inv_crc ^= 1
+        buf[0:8] = hdr
+        struct.pack_into("<II", buf, 8, crc, inv_crc)
+    struct.pack_into("<I", buf, 0x1F0, 0x43211234)
+    return bytes(buf)
+
+
+def _build_synthetic_elf(
+    corrupt: str | None = None,
+    *,
+    is_tc4xx: bool = True,
+    illd: bool = False,
+) -> tuple[bytes, str]:
+    """Build a minimal valid 32-bit little-endian TriCore multi-core flash ELF + disassembly for --self-test."""
     pflash = 0x80000000
     dspr = 0x70000000
     pspr = 0x70100000
+    ucb_addr = pflash if corrupt == "bmhd_in_pflash" else (0xAE404800 if is_tc4xx else 0xAF400000)
 
     # Layout addresses
-    clear_addr = pflash + 0x0100
-    copy_addr = pflash + 0x0140
-    pspr_lma = pflash + 0x0200
-    sdata_lma = pflash + 0x0210
-    sdata3_lma = pflash + 0x0214
-    sdata4_lma = pflash + 0x0218
-    data_lma = pflash + 0x021C
+    traptab_addr = pflash + (0x2000 if corrupt == "non_monotonic_pflash" else 0x0100)
+    inttab_addr = pflash + (0x0100 if corrupt == "non_monotonic_pflash" else 0x2000)
+    clear_addr = pflash + 0x2100
+    copy_addr = pflash + 0x2180
+    pspr_lma = pflash + 0x2200
+    sdata_lma = pflash + 0x2210
+    sdata3_lma = pflash + 0x2214
+    sdata4_lma = pflash + 0x2218
+    data_lma = pflash + 0x221C
+    prf_data_lma = pflash + 0x2220
 
     sdata_vma = dspr + 0x0000
     sbss_vma = dspr + (0x0008 if corrupt == "non_contiguous_sbss" else 0x0004)
@@ -260,7 +448,10 @@ def _build_synthetic_elf(corrupt: str | None = None) -> tuple[bytes, str]:
     sbss4_vma = sdata4_vma + 0x0004
     data_vma = sbss4_vma + 0x0004
     bss_vma = data_vma + 0x0004
-    csa_vma = dspr + 0x0040
+    prf_data_vma = bss_vma + 0x0004
+    prf_cnts_vma = prf_data_vma + 0x0008
+    prf_bits_vma = prf_cnts_vma + 0x0008
+    csa_vma = dspr + 0x0080
     csa_size = 0x2000
 
     pspr_size = 14 if corrupt == "unaligned_pspr" else 16
@@ -270,8 +461,11 @@ def _build_synthetic_elf(corrupt: str | None = None) -> tuple[bytes, str]:
         (sbss_vma, 4),
         (sbss3_vma, 4),
         (sbss4_vma, 4),
-        (0xFFFFFFFF, 0xFFFFFFFF),
     ]
+    if illd and corrupt != "missing_prf_clear":
+        clear_entries.append((prf_cnts_vma, 8))
+        clear_entries.append((prf_bits_vma, 8))
+    clear_entries.append((0xFFFFFFFF, 0xFFFFFFFF))
     clear_bytes = b"".join(struct.pack("<II", d, length) for d, length in clear_entries)
 
     copy_entries = [
@@ -282,13 +476,16 @@ def _build_synthetic_elf(corrupt: str | None = None) -> tuple[bytes, str]:
     ]
     if corrupt != "missing_sdata4_copy":
         copy_entries.append((sdata4_lma, sdata4_vma, 4))
+    if illd and corrupt != "missing_prf_copy":
+        copy_entries.append((prf_data_lma, prf_data_vma, 8))
     copy_entries.append((0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF))
     copy_bytes = b"".join(struct.pack("<III", s, d, length) for s, d, length in copy_entries)
 
-    # Assemble ELF binary: EHDR (52) + 6 PHDRs (192) + section payloads + symtab + strtab + shstrtab + SHDRs
+    bmhd_bytes = _build_bmhd_blob(is_tc4xx=is_tc4xx, ucb_addr=ucb_addr, corrupt=corrupt)
+
     ehdr_size = 52
     phdr_size = 32
-    phnum = 6
+    phnum = 8 if illd else 7
     cur = ehdr_size + phnum * phdr_size
 
     def alloc_blob(blob: bytes) -> tuple[int, int]:
@@ -304,6 +501,7 @@ def _build_synthetic_elf(corrupt: str | None = None) -> tuple[bytes, str]:
         payloads.extend(blob)
         return off, sz
 
+    bmhd_off, bmhd_sz = push(bmhd_bytes)
     clear_off, clear_sz = push(clear_bytes)
     copy_off, copy_sz = push(copy_bytes)
     pspr_off, _ = push(b"\x00" * pspr_size)
@@ -311,6 +509,7 @@ def _build_synthetic_elf(corrupt: str | None = None) -> tuple[bytes, str]:
     sdata3_off, _ = push(b"\x88\x77\x66\x55")
     sdata4_off, _ = push(b"\xcc\xbb\xaa\x99")
     data_off, _ = push(b"\x40\x30\x20\x10")
+    prf_data_off, _ = push(b"\x01\x02\x03\x04\x05\x06\x07\x08")
 
     # Symbol table + strtab
     sym_defs = [
@@ -318,13 +517,31 @@ def _build_synthetic_elf(corrupt: str | None = None) -> tuple[bytes, str]:
         ("__clear_table", clear_addr),
         ("__copy_table", copy_addr),
         ("_SMALL_DATA_", sdata_vma),
-        ("_SMALL_DATA2_", pflash + 0x0080),
+        ("_SMALL_DATA2_", pflash + 0x2080),
         ("_SMALL_DATA3_", sdata3_vma),
         ("_SMALL_DATA4_", sdata4_vma),
         ("__CSA_BEGIN", csa_vma),
         ("__CSA_END", csa_vma + csa_size),
         ("__STACK_BEGIN", dspr + 0x6000),
+        ("__TRAPTAB_CPU0", traptab_addr),
+        ("__INTTAB_CPU0", inttab_addr),
+        ("__init_array_start", pflash + 0x2090),
+        ("__init_array_end", pflash + 0x2090),
     ]
+    for core in range(1, 6):
+        base = 0x70000000 - core * 0x10000000
+        sym_defs.extend(
+            [
+                (f"__CSA{core}_BEGIN", base),
+                (f"__CSA{core}_END", base + 0x2000),
+                (f"__ISTACK{core}", base + 0x3000),
+                (f"__USTACK{core}", base + 0x5000),
+                (f"rust_main_core{core}", pflash + 0x2400 + core * 4),
+            ]
+        )
+    if corrupt != "missing_multicore_sym":
+        sym_defs.append(("__ISTACK0", dspr + 0x5000))
+
     strtab = bytearray(b"\0")
     symtab = bytearray()
     for sname, sval in sym_defs:
@@ -340,6 +557,9 @@ def _build_synthetic_elf(corrupt: str | None = None) -> tuple[bytes, str]:
 
     sec_defs = [
         ("", 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        (".bmhd_0", 1, 2, ucb_addr, bmhd_off, bmhd_sz, 0, 0, 4, 0),
+        (".traptab_tc0", 1, 6, traptab_addr, clear_off, 0, 0, 0, 256, 0),
+        (".inttab_tc0", 1, 6, inttab_addr, clear_off, 0, 0, 0, 8192, 0),
         (".clear_sec", 1, 2, clear_addr, clear_off, clear_sz, 0, 0, 4, 0),
         (".copy_sec", 1, 2, copy_addr, copy_off, copy_sz, 0, 0, 4, 0),
         (".pspr_code", 1, 6, pspr, pspr_off, pspr_size, 0, 0, 4, 0),
@@ -352,10 +572,24 @@ def _build_synthetic_elf(corrupt: str | None = None) -> tuple[bytes, str]:
         (".data", 1, 3, data_vma, data_off, 4, 0, 0, 4, 0),
         (".bss", 8, 3, bss_vma, 0, 4, 0, 0, 4, 0),
         (".csa", 8, 3, csa_vma, 0, csa_size, 0, 0, 64, 0),
-        (".symtab", elf32_util.SHT_SYMTAB, 0, 0, sym_off, sym_sz, 14, 1, 4, 16),
-        (".strtab", 3, 0, 0, str_off, str_sz, 0, 0, 1, 0),
-        (".shstrtab", 3, 0, 0, 0, 0, 0, 0, 1, 0),
     ]
+    if illd:
+        sec_defs.extend(
+            [
+                ("__llvm_prf_data", 1, 3, prf_data_vma, prf_data_off, 8, 0, 0, 8, 0),
+                ("__llvm_prf_cnts", 8, 3, prf_cnts_vma, 0, 8, 0, 0, 8, 0),
+                ("__llvm_prf_bits", 8, 3, prf_bits_vma, 0, 8, 0, 0, 8, 0),
+            ]
+        )
+
+    strtab_idx = len(sec_defs) + 1
+    sec_defs.extend(
+        [
+            (".symtab", elf32_util.SHT_SYMTAB, 0, 0, sym_off, sym_sz, strtab_idx, 1, 4, 16),
+            (".strtab", 3, 0, 0, str_off, str_sz, 0, 0, 1, 0),
+            (".shstrtab", 3, 0, 0, 0, 0, 0, 0, 1, 0),
+        ]
+    )
 
     shstrtab = bytearray(b"\0")
     sh_name_offs = []
@@ -387,16 +621,20 @@ def _build_synthetic_elf(corrupt: str | None = None) -> tuple[bytes, str]:
         for i, sd in enumerate(sec_defs)
     )
 
-    phdrs = b"".join(
-        [
-            struct.pack("<IIIIIIII", elf32_util.PT_LOAD, clear_off, clear_addr, clear_addr, clear_sz + copy_sz, 0x100, 5, 4),
-            struct.pack("<IIIIIIII", elf32_util.PT_LOAD, pspr_off, pspr, pspr_lma, pspr_size, pspr_size, 7, 4),
-            struct.pack("<IIIIIIII", elf32_util.PT_LOAD, sdata_off, sdata_vma, sdata_lma, 4, 8, 6, 4),
-            struct.pack("<IIIIIIII", elf32_util.PT_LOAD, sdata3_off, sdata3_vma, sdata3_lma, 4, 8, 6, 4),
-            struct.pack("<IIIIIIII", elf32_util.PT_LOAD, sdata4_off, sdata4_vma, sdata4_lma, 4, 8, 6, 4),
-            struct.pack("<IIIIIIII", elf32_util.PT_LOAD, data_off, data_vma, data_lma, 4, 8, 6, 4),
-        ]
-    )
+    phdr_list = [
+        struct.pack("<IIIIIIII", elf32_util.PT_LOAD, bmhd_off, ucb_addr, ucb_addr, bmhd_sz, bmhd_sz, 4, 4),
+        struct.pack("<IIIIIIII", elf32_util.PT_LOAD, clear_off, clear_addr, clear_addr, clear_sz + copy_sz, 0x100, 5, 4),
+        struct.pack("<IIIIIIII", elf32_util.PT_LOAD, pspr_off, pspr, pspr_lma, pspr_size, pspr_size, 7, 4),
+        struct.pack("<IIIIIIII", elf32_util.PT_LOAD, sdata_off, sdata_vma, sdata_lma, 4, 8, 6, 4),
+        struct.pack("<IIIIIIII", elf32_util.PT_LOAD, sdata3_off, sdata3_vma, sdata3_lma, 4, 8, 6, 4),
+        struct.pack("<IIIIIIII", elf32_util.PT_LOAD, sdata4_off, sdata4_vma, sdata4_lma, 4, 8, 6, 4),
+        struct.pack("<IIIIIIII", elf32_util.PT_LOAD, data_off, data_vma, data_lma, 4, 8, 6, 4),
+    ]
+    if illd:
+        phdr_list.append(
+            struct.pack("<IIIIIIII", elf32_util.PT_LOAD, prf_data_off, prf_data_vma, prf_data_lma, 8, 8, 6, 8)
+        )
+    phdrs = b"".join(phdr_list)
 
     ehdr = struct.pack(
         "<16sHHIIIIIHHHHHH",
@@ -407,7 +645,7 @@ def _build_synthetic_elf(corrupt: str | None = None) -> tuple[bytes, str]:
         pflash,
         ehdr_size,
         shoff,
-        0x80000,
+        EF_TRICORE_TC18 if is_tc4xx else EF_TRICORE_TC162,
         ehdr_size,
         phdr_size,
         phnum,
@@ -428,25 +666,34 @@ def _build_synthetic_elf(corrupt: str | None = None) -> tuple[bytes, str]:
     copy_hi, copy_lo = split_hilo(copy_addr)
     clear_hi, clear_lo = split_hilo(clear_addr)
     disable_line = "" if corrupt == "missing_disable" else "80000000: 0d 00 40 03   disable\n"
+    core_id_line = "" if corrupt == "missing_core_id" else "80000004: 00 00 00 00   mfcr d15, -484\n"
+    btv_line = "" if corrupt == "missing_btv" else "80000028: 00 00 00 00   mtcr -476, d1\n"
+    bhv_line = "" if (not is_tc4xx or corrupt == "missing_bhv") else "80000034: 00 00 00 00   mtcr -20464, d1\n"
     dis = (
         "Disassembly of section .text:\n\n"
         "80000000 <_start>:\n"
         f"{disable_line}"
-        "80000004: 00 00 00 00   mov.a a10, d1\n"
-        "80000008: 00 00 00 00   mov.a a0, d1\n"
-        "8000000c: 00 00 00 00   mov.a a1, d1\n"
-        "80000010: 00 00 00 00   mov.a a8, d1\n"
-        "80000014: 00 00 00 00   mov.a a9, d1\n"
-        "80000018: 00 00 00 00   mtcr -512, d0\n"
-        "8000001c: 00 00 00 00   mtcr -456, d6\n"
-        "80000020: 00 00 00 00   mtcr -452, d6\n"
-        f"80000024: 00 00 00 00   movh d3, {copy_hi}\n"
-        f"80000028: 00 00 00 00   addi d3, d3, {copy_lo}\n"
-        f"8000002c: 00 00 00 00   movh d3, {clear_hi}\n"
-        f"80000030: 00 00 00 00   addi d3, d3, {clear_lo}\n"
-        "80000034: 00 00 00 00   isync\n"
-        "80000038 <_halt>:\n"
-        "80000038: 00 00 00 00   j 0\n"
+        f"{core_id_line}"
+        "80000008: 00 00 00 00   mov.a a10, d1\n"
+        "8000000c: 00 00 00 00   mov.a a0, d1\n"
+        "80000010: 00 00 00 00   mov.a a1, d1\n"
+        "80000014: 00 00 00 00   mov.a a8, d1\n"
+        "80000018: 00 00 00 00   mov.a a9, d1\n"
+        "8000001c: 00 00 00 00   mtcr -512, d0\n"
+        "80000020: 00 00 00 00   mtcr -456, d6\n"
+        "80000024: 00 00 00 00   mtcr -452, d6\n"
+        f"{btv_line}"
+        "8000002c: 00 00 00 00   mtcr -480, d1\n"
+        "80000030: 00 00 00 00   mtcr -472, d1\n"
+        f"{bhv_line}"
+        f"80000038: 00 00 00 00   movh d3, {copy_hi}\n"
+        f"8000003c: 00 00 00 00   addi d3, d3, {copy_lo}\n"
+        f"80000040: 00 00 00 00   movh d3, {clear_hi}\n"
+        f"80000044: 00 00 00 00   addi d3, d3, {clear_lo}\n"
+        "80000048: 00 00 00 00   calli a2\n"
+        "8000004c: 00 00 00 00   isync\n"
+        "80000050 <_halt>:\n"
+        "80000050: 00 00 00 00   j 0\n"
     )
     return ehdr + phdrs + bytes(payloads) + shdrs, dis
 
@@ -456,23 +703,52 @@ def run_self_test() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         td = Path(tmp)
-        elf_bytes, dis_text = _build_synthetic_elf()
         elf_p = td / "good.elf"
         dis_p = td / "good.dis"
-        elf_p.write_bytes(elf_bytes)
-        dis_p.write_text(dis_text, encoding="utf-8")
-        verify_flash_elf(elf_p, dis_p)
 
-        for mode in ("unaligned_pspr", "non_contiguous_sbss", "missing_sdata4_copy", "missing_disable"):
-            bad_elf, bad_dis = _build_synthetic_elf(corrupt=mode)
+        # 1. Valid TC4xx memory.x-style and TC3xx iLLD-style ELFs with UCB BMHD
+        for is_tc4xx, illd in ((True, False), (True, True), (False, False), (False, True)):
+            elf_bytes, dis_text = _build_synthetic_elf(is_tc4xx=is_tc4xx, illd=illd)
+            elf_p.write_bytes(elf_bytes)
+            dis_p.write_text(dis_text, encoding="utf-8")
+            verify_flash_elf(elf_p, dis_p, require_bmhd=True)
+
+        # 2. Negative corruption modes
+        tc4_modes = (
+            "unaligned_pspr",
+            "non_contiguous_sbss",
+            "missing_sdata4_copy",
+            "missing_disable",
+            "bad_bmhd_crc",
+            "bad_bmhd_inv_crc",
+            "bmhd_in_pflash",
+            "non_monotonic_pflash",
+            "missing_core_id",
+            "missing_btv",
+            "missing_bhv",
+            "missing_multicore_sym",
+        )
+        for mode in tc4_modes:
+            bad_elf, bad_dis = _build_synthetic_elf(corrupt=mode, is_tc4xx=True, illd=False)
             elf_p.write_bytes(bad_elf)
             dis_p.write_text(bad_dis, encoding="utf-8")
             try:
-                verify_flash_elf(elf_p, dis_p)
+                verify_flash_elf(elf_p, dis_p, require_bmhd=True)
             except AssertionError:
                 pass
             else:
-                raise AssertionError(f"Self-test failed to reject corruption mode: {mode}")
+                raise AssertionError(f"Self-test failed to reject TC4xx corruption mode: {mode}")
+
+        for mode in ("bad_bmhd_crc", "missing_prf_copy", "missing_prf_clear"):
+            bad_elf, bad_dis = _build_synthetic_elf(corrupt=mode, is_tc4xx=False, illd=True)
+            elf_p.write_bytes(bad_elf)
+            dis_p.write_text(bad_dis, encoding="utf-8")
+            try:
+                verify_flash_elf(elf_p, dis_p, require_bmhd=True)
+            except AssertionError:
+                pass
+            else:
+                raise AssertionError(f"Self-test failed to reject TC3xx iLLD corruption mode: {mode}")
 
     print("verify-tricore-flash-elf.py --self-test PASS")
 
@@ -482,6 +758,7 @@ def main() -> int:
     ap.add_argument("--elf", type=Path, help="Linked TriCore flash ELF")
     ap.add_argument("--dis", type=Path, help="llvm-objdump -d disassembly file")
     ap.add_argument("--obj", type=Path, default=None, help="Optional startup .o file for relocation check")
+    ap.add_argument("--require-bmhd", action="store_true", help="Fail if .bmhd_0 section is missing or empty")
     ap.add_argument("--self-test", action="store_true", help="Run built-in verifier self-test")
     args = ap.parse_args()
 
@@ -491,7 +768,7 @@ def main() -> int:
     if not args.elf or not args.dis:
         ap.error("--elf and --dis are required unless --self-test is given")
 
-    verify_flash_elf(args.elf, args.dis, args.obj)
+    verify_flash_elf(args.elf, args.dis, args.obj, require_bmhd=args.require_bmhd)
     print(f"[verify-tricore-flash-elf] PASS: {args.elf}")
     return 0
 

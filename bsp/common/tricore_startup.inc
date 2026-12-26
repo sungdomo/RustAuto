@@ -8,13 +8,8 @@
  *   - bsp/tricore-tc4xx/start_ram.s
  */
 
-.macro tricore_init_core_regs
-	disable
-
-	/* Initialize stack pointer (A10) and Small Data Area bases (A0/A1/A8/A9). */
-	movh d1, hi:__STACK_BEGIN
-	addi d1, d1, lo:__STACK_BEGIN
-	mov.a a10, d1
+.macro tricore_init_sda_bases
+	/* Initialize Small Data Area bases (A0/A1/A8/A9). */
 	movh d1, hi:_SMALL_DATA_
 	addi d1, d1, lo:_SMALL_DATA_
 	mov.a a0, d1
@@ -29,12 +24,18 @@
 	mov.a a9, d1
 .endm
 
-.macro tricore_init_csa
-	/* Initialize CSA free list dynamically from __CSA_BEGIN..__CSA_END (64-byte frames). */
-	movh d1, hi:__CSA_BEGIN
-	addi d1, d1, lo:__CSA_BEGIN
-	movh d2, hi:__CSA_END
-	addi d2, d2, lo:__CSA_END
+.macro tricore_init_core_regs
+	disable
+
+	/* Initialize stack pointer (A10) and Small Data Area bases (A0/A1/A8/A9). */
+	movh d1, hi:__STACK_BEGIN
+	addi d1, d1, lo:__STACK_BEGIN
+	mov.a a10, d1
+	tricore_init_sda_bases
+.endm
+
+.macro tricore_init_csa_from_regs
+	/* Initialize CSA free list dynamically from d1 (begin) .. d2 (end), 64-byte frames. */
 	mov d0, 0
 	mov d8, 16
 	/* Encode FCX/PCXI pointer: {addr[31:28] << 16 | addr[21:6]}. */
@@ -64,6 +65,43 @@
 	extr.u d5, d1, 6, 16
 	or d6, d4, d5
 	mtcr 0xFE3C, d6        /* LCX = penultimate CSA frame */
+	isync
+.endm
+
+.macro tricore_init_csa
+	/* Initialize Core 0 CSA free list dynamically from __CSA_BEGIN..__CSA_END (64-byte frames). */
+	movh d1, hi:__CSA_BEGIN
+	addi d1, d1, lo:__CSA_BEGIN
+	movh d2, hi:__CSA_END
+	addi d2, d2, lo:__CSA_END
+	tricore_init_csa_from_regs
+.endm
+
+.macro tricore_set_isp istack_sym
+	/* Configure Interrupt Stack Pointer CSFR (ISP = 0xFE28). */
+	movh d1, hi:\istack_sym
+	addi d1, d1, lo:\istack_sym
+	mtcr 0xFE28, d1        /* ISP */
+	isync
+.endm
+
+.macro tricore_init_vectors_tc3xx
+	/* Configure Trap Vector Table (BTV = 0xFE24) and Interrupt Vector Table (BIV = 0xFE20). */
+	movh d1, hi:__TRAPTAB_CPU0
+	addi d1, d1, lo:__TRAPTAB_CPU0
+	mtcr 0xFE24, d1        /* BTV */
+	movh d1, hi:__INTTAB_CPU0
+	addi d1, d1, lo:__INTTAB_CPU0
+	mtcr 0xFE20, d1        /* BIV */
+	isync
+.endm
+
+.macro tricore_init_vectors_tc4xx
+	/* Configure BTV (0xFE24), BIV (0xFE20), and TC1.8 Hypervisor Vector Table (BHV = 0xB010). */
+	tricore_init_vectors_tc3xx
+	movh d1, hi:__HVTAB_CPU0
+	addi d1, d1, lo:__HVTAB_CPU0
+	mtcr 0xB010, d1        /* BHV */
 	isync
 .endm
 
@@ -117,4 +155,23 @@
 	j .Lclear_entry_\@
 .Lclear_done_\@:
 	isync
+.endm
+
+.macro tricore_run_init_array
+	/* Invoke C/C++17/Rust static constructors in [__init_array_start, __init_array_end). */
+	movh d12, hi:__init_array_start
+	addi d12, d12, lo:__init_array_start
+	movh d13, hi:__init_array_end
+	addi d13, d13, lo:__init_array_end
+.Linit_array_loop_\@:
+	jge.u d12, d13, .Linit_array_done_\@
+	mov.a a2, d12
+	ld.w d0, [a2]0
+	jeq d0, 0, .Linit_array_next_\@
+	mov.a a2, d0
+	calli a2
+.Linit_array_next_\@:
+	addi d12, d12, 4
+	j .Linit_array_loop_\@
+.Linit_array_done_\@:
 .endm

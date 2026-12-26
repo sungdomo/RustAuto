@@ -1,27 +1,86 @@
-/* RustAuto LLD Linker Script Template for Infineon AURIX TC3xx (Core 0) */
-/* Representative memory layout; adjust sizes per TC37x / TC39x variant.  */
+/* RustAuto LLD Linker Script Template for Infineon AURIX TC3xx (Multi-Core CPU0..CPU5) */
+/* Representative TC39x memory layout; adjust sizes per TC37x / TC39x variant.          */
 
 MEMORY
 {
-  PFLASH0 (rx)  : ORIGIN = 0x80000000, LENGTH = 3M
-  DSPR0   (rwx) : ORIGIN = 0x70000000, LENGTH = 240K
-  PSPR0   (rwx) : ORIGIN = 0x70100000, LENGTH = 64K
-  DLMU0   (rwx) : ORIGIN = 0x90000000, LENGTH = 64K
+  PFLASH0        (rx)  : ORIGIN = 0x80000000, LENGTH = 3M
+  UCB_BMHD0_ORIG (rx)  : ORIGIN = 0xAF400000, LENGTH = 512
+  UCB_BMHD0_COPY (rx)  : ORIGIN = 0xAF401000, LENGTH = 512
+
+  DSPR0          (rwx) : ORIGIN = 0x70000000, LENGTH = 240K
+  DSPR1          (rwx) : ORIGIN = 0x60000000, LENGTH = 240K
+  DSPR2          (rwx) : ORIGIN = 0x50000000, LENGTH = 96K
+  DSPR3          (rwx) : ORIGIN = 0x40000000, LENGTH = 96K
+  DSPR4          (rwx) : ORIGIN = 0x30000000, LENGTH = 96K
+  DSPR5          (rwx) : ORIGIN = 0x10000000, LENGTH = 96K
+
+  PSPR0          (rwx) : ORIGIN = 0x70100000, LENGTH = 64K
+  PSPR1          (rwx) : ORIGIN = 0x60100000, LENGTH = 64K
+  PSPR2          (rwx) : ORIGIN = 0x50100000, LENGTH = 64K
+  PSPR3          (rwx) : ORIGIN = 0x40100000, LENGTH = 64K
+  PSPR4          (rwx) : ORIGIN = 0x30100000, LENGTH = 64K
+  PSPR5          (rwx) : ORIGIN = 0x10100000, LENGTH = 64K
+
+  DLMU0          (rwx) : ORIGIN = 0x90000000, LENGTH = 64K
+  DLMU1          (rwx) : ORIGIN = 0x90010000, LENGTH = 64K
+  DLMU2          (rwx) : ORIGIN = 0x90020000, LENGTH = 64K
+  DLMU3          (rwx) : ORIGIN = 0x90030000, LENGTH = 64K
+  DLMU4          (rwx) : ORIGIN = 0x90100000, LENGTH = 64K
+  DLMU5          (rwx) : ORIGIN = 0x90110000, LENGTH = 64K
 }
 
 ENTRY(_start)
 
 PROVIDE(__CSA_SIZE   = 8K);  /* Must be a multiple of 64 bytes */
 PROVIDE(__STACK_SIZE = 16K);
+PROVIDE(__ISTACK0_SIZE = 4K);
+
+PROVIDE(__CSA1_SIZE    = 8K);
+PROVIDE(__CSA2_SIZE    = 8K);
+PROVIDE(__CSA3_SIZE    = 8K);
+PROVIDE(__CSA4_SIZE    = 8K);
+PROVIDE(__CSA5_SIZE    = 8K);
+
+PROVIDE(__USTACK1_SIZE = 8K);
+PROVIDE(__USTACK2_SIZE = 8K);
+PROVIDE(__USTACK3_SIZE = 8K);
+PROVIDE(__USTACK4_SIZE = 8K);
+PROVIDE(__USTACK5_SIZE = 8K);
+
+PROVIDE(__ISTACK1_SIZE = 4K);
+PROVIDE(__ISTACK2_SIZE = 4K);
+PROVIDE(__ISTACK3_SIZE = 4K);
+PROVIDE(__ISTACK4_SIZE = 4K);
+PROVIDE(__ISTACK5_SIZE = 4K);
 
 SECTIONS
 {
+  /* Dedicated UCB Boot Mode Header regions (outside PFLASH0) */
+  .bmhd_0 : ALIGN(4)
+  {
+    KEEP(*(.bmhd_0 .boot.bmhd))
+  } > UCB_BMHD0_ORIG
+
+  .bmhd_0_copy : ALIGN(4)
+  {
+    KEEP(*(.bmhd_0_copy))
+  } > UCB_BMHD0_COPY
+
+  .traptab_tc0 : ALIGN(256)
+  {
+    __TRAPTAB_CPU0 = .;
+    KEEP(*(.traptab_tc0 .traptab*))
+  } > PFLASH0
+
+  .inttab_tc0 : ALIGN(8192)
+  {
+    __INTTAB_CPU0 = .;
+    KEEP(*(.inttab_tc0 .inttab*))
+  } > PFLASH0
+
   .text : ALIGN(4)
   {
-    KEEP(*(.boot.bmhd))
     KEEP(*(.text._start))
-    KEEP(*(.inttab*))
-    KEEP(*(.traptab*))
     *(.text .text.*)
     . = ALIGN(4);
   } > PFLASH0
@@ -37,6 +96,14 @@ SECTIONS
     _SMALL_DATA2_ = .;
     *(.sdata2 .sdata2.* .srodata .srodata.* .zrodata .zrodata.*)
     . = ALIGN(4);
+  } > PFLASH0
+
+  .init_array : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__init_array_start = .);
+    KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
+    KEEP(*(.init_array))
+    PROVIDE_HIDDEN(__init_array_end = .);
   } > PFLASH0
 
   /* Linker-generated startup clear & copy tables (iLLD/TASKING tuple layout) */
@@ -168,22 +235,155 @@ SECTIONS
     __BSS_END = .;
   } > DSPR0
 
-  /* Hardware Context Save Area (CSA): strictly 64-byte aligned */
+  /* Core 0 Hardware Context Save Area (CSA), Interrupt Stack, and User Stack */
   .csa (NOLOAD) : ALIGN(64)
   {
+    __CSA0_BEGIN = .;
     __CSA_BEGIN = .;
     . += __CSA_SIZE;
     . = ALIGN(64);
+    __CSA0_END = .;
     __CSA_END = .;
+  } > DSPR0
+
+  .istack (NOLOAD) : ALIGN(8)
+  {
+    __ISTACK0_END = .;
+    . += __ISTACK0_SIZE;
+    . = ALIGN(8);
+    __ISTACK0 = .;
   } > DSPR0
 
   .stack (NOLOAD) : ALIGN(8)
   {
+    __USTACK0_END = .;
     __STACK_END = .;
     . += __STACK_SIZE;
     . = ALIGN(8);
+    __USTACK0 = .;
     __STACK_BEGIN = .;
   } > DSPR0
+
+  /* Secondary Cores (CPU1..CPU5) per-core CSA, Interrupt Stack, and User Stack */
+  .csa_tc1 (NOLOAD) : ALIGN(64)
+  {
+    __CSA1_BEGIN = .;
+    . += __CSA1_SIZE;
+    . = ALIGN(64);
+    __CSA1_END = .;
+  } > DSPR1
+
+  .istack_tc1 (NOLOAD) : ALIGN(8)
+  {
+    __ISTACK1_END = .;
+    . += __ISTACK1_SIZE;
+    . = ALIGN(8);
+    __ISTACK1 = .;
+  } > DSPR1
+
+  .ustack_tc1 (NOLOAD) : ALIGN(8)
+  {
+    __USTACK1_END = .;
+    . += __USTACK1_SIZE;
+    . = ALIGN(8);
+    __USTACK1 = .;
+  } > DSPR1
+
+  .csa_tc2 (NOLOAD) : ALIGN(64)
+  {
+    __CSA2_BEGIN = .;
+    . += __CSA2_SIZE;
+    . = ALIGN(64);
+    __CSA2_END = .;
+  } > DSPR2
+
+  .istack_tc2 (NOLOAD) : ALIGN(8)
+  {
+    __ISTACK2_END = .;
+    . += __ISTACK2_SIZE;
+    . = ALIGN(8);
+    __ISTACK2 = .;
+  } > DSPR2
+
+  .ustack_tc2 (NOLOAD) : ALIGN(8)
+  {
+    __USTACK2_END = .;
+    . += __USTACK2_SIZE;
+    . = ALIGN(8);
+    __USTACK2 = .;
+  } > DSPR2
+
+  .csa_tc3 (NOLOAD) : ALIGN(64)
+  {
+    __CSA3_BEGIN = .;
+    . += __CSA3_SIZE;
+    . = ALIGN(64);
+    __CSA3_END = .;
+  } > DSPR3
+
+  .istack_tc3 (NOLOAD) : ALIGN(8)
+  {
+    __ISTACK3_END = .;
+    . += __ISTACK3_SIZE;
+    . = ALIGN(8);
+    __ISTACK3 = .;
+  } > DSPR3
+
+  .ustack_tc3 (NOLOAD) : ALIGN(8)
+  {
+    __USTACK3_END = .;
+    . += __USTACK3_SIZE;
+    . = ALIGN(8);
+    __USTACK3 = .;
+  } > DSPR3
+
+  .csa_tc4 (NOLOAD) : ALIGN(64)
+  {
+    __CSA4_BEGIN = .;
+    . += __CSA4_SIZE;
+    . = ALIGN(64);
+    __CSA4_END = .;
+  } > DSPR4
+
+  .istack_tc4 (NOLOAD) : ALIGN(8)
+  {
+    __ISTACK4_END = .;
+    . += __ISTACK4_SIZE;
+    . = ALIGN(8);
+    __ISTACK4 = .;
+  } > DSPR4
+
+  .ustack_tc4 (NOLOAD) : ALIGN(8)
+  {
+    __USTACK4_END = .;
+    . += __USTACK4_SIZE;
+    . = ALIGN(8);
+    __USTACK4 = .;
+  } > DSPR4
+
+  .csa_tc5 (NOLOAD) : ALIGN(64)
+  {
+    __CSA5_BEGIN = .;
+    . += __CSA5_SIZE;
+    . = ALIGN(64);
+    __CSA5_END = .;
+  } > DSPR5
+
+  .istack_tc5 (NOLOAD) : ALIGN(8)
+  {
+    __ISTACK5_END = .;
+    . += __ISTACK5_SIZE;
+    . = ALIGN(8);
+    __ISTACK5 = .;
+  } > DSPR5
+
+  .ustack_tc5 (NOLOAD) : ALIGN(8)
+  {
+    __USTACK5_END = .;
+    . += __USTACK5_SIZE;
+    . = ALIGN(8);
+    __USTACK5 = .;
+  } > DSPR5
 
   /DISCARD/ :
   {
