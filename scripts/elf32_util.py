@@ -208,6 +208,34 @@ class Elf32:
         self._shdrs = shdrs
         return list(shdrs)
 
+    def _validate_load_segment(
+        self,
+        ph: ProgramHeader,
+        windows: tuple[tuple[int, int], ...] | None,
+    ) -> None:
+        if ph.p_filesz > ph.p_memsz:
+            raise ValueError(
+                f"Invalid PT_LOAD segment in {self._label}: "
+                f"paddr=0x{ph.p_paddr:08x} filesz=0x{ph.p_filesz:x} > "
+                f"memsz=0x{ph.p_memsz:x}"
+            )
+        if ph.p_offset + ph.p_filesz > len(self.data):
+            raise ValueError(
+                f"Truncated PT_LOAD segment in {self._label}: "
+                f"paddr=0x{ph.p_paddr:08x} offset=0x{ph.p_offset:x} "
+                f"filesz=0x{ph.p_filesz:x} exceeds file size 0x{len(self.data):x}"
+            )
+        if windows is not None and (
+            not in_ram(ph.p_paddr, ph.p_memsz, windows)
+            or not in_ram(ph.p_paddr, ph.p_filesz, windows)
+        ):
+            allowed = ", ".join(f"0x{lo:08x}..0x{hi:08x}" for lo, hi in windows)
+            raise RuntimeError(
+                f"Refusing non-RAM PT_LOAD segment in {self._label}: "
+                f"paddr=0x{ph.p_paddr:08x} filesz=0x{ph.p_filesz:x} "
+                f"memsz=0x{ph.p_memsz:x} (allowed: {allowed})"
+            )
+
     def load_segments(
         self,
         ram_ranges: RamRangesSpec | None = None,
@@ -216,23 +244,20 @@ class Elf32:
     ) -> list[tuple[int, bytes, int]]:
         """Return PT_LOAD segments as (p_paddr, payload_bytes, p_memsz).
 
-        If ``ram_ranges`` is provided (either a profile name or sequence of
-        ``(lo, hi)`` windows), every PT_LOAD segment (including zero-filesz
-        BSS segments) is checked against those windows and any out-of-range
-        segment raises ``RuntimeError``.
+        Every PT_LOAD segment is validated for ``p_filesz <= p_memsz`` and
+        ``p_offset + p_filesz <= len(self.data)`` (raising ``ValueError`` on
+        malformed or truncated segments). If ``ram_ranges`` is provided (either
+        a profile name or sequence of ``(lo, hi)`` windows), every PT_LOAD
+        segment (including zero-filesz BSS segments) is checked against those
+        windows for both ``p_memsz`` and ``p_filesz``, raising ``RuntimeError``
+        if out of range.
         """
         windows = resolve_ram_ranges(ram_ranges) if ram_ranges is not None else None
         segs: list[tuple[int, bytes, int]] = []
         for ph in self.program_headers():
             if ph.p_type != PT_LOAD:
                 continue
-            if windows is not None and not in_ram(ph.p_paddr, ph.p_memsz, windows):
-                allowed = ", ".join(f"0x{lo:08x}..0x{hi:08x}" for lo, hi in windows)
-                raise RuntimeError(
-                    f"Refusing non-RAM PT_LOAD segment in {self._label}: "
-                    f"paddr=0x{ph.p_paddr:08x} memsz=0x{ph.p_memsz:x} "
-                    f"(allowed: {allowed})"
-                )
+            self._validate_load_segment(ph, windows)
             if ph.p_filesz > 0 or include_empty:
                 segs.append(
                     (
@@ -403,13 +428,7 @@ def _cmd_check_ram(args: argparse.Namespace) -> int:
         raise ValueError("Specify --profile and/or at least one --range LO:HI")
 
     elf = parse_elf32(args.elf, expected_machine=args.machine)
-    bad: list[tuple[str, str]] = []
-    for ph in elf.program_headers():
-        if ph.p_type == PT_LOAD and not in_ram(ph.p_paddr, ph.p_memsz, windows):
-            bad.append((hex(ph.p_paddr), hex(ph.p_memsz)))
-    if bad:
-        print(f"ERROR: non-RAM PT_LOAD in {args.elf}: {bad}", file=sys.stderr)
-        return 1
+    elf.load_segments(windows, include_empty=True)
     return 0
 
 

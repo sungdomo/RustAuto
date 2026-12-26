@@ -588,6 +588,181 @@ class TestElf32Util(unittest.TestCase):
                 0,
             )
 
+    def test_load_segments_rejects_filesz_exceeding_memsz_and_truncated_payload(self) -> None:
+        # TC4D9 DSPR0 upper limit bypass: p_paddr=0x70037FF0, p_memsz=4, p_filesz=0x100
+        # extends 240 bytes past 0x70038000 while p_memsz alone fits in RAM.
+        raw_bypass = build_synthetic_elf32(
+            segments=[(elf32_util.PT_LOAD, 0x70037FF0, b"\xaa" * 0x100, 4)]
+        )
+        elf_bypass = elf32_util.parse_elf32_bytes(raw_bypass)
+        with self.assertRaises(ValueError):
+            elf_bypass.load_segments("tc4d9")
+        with self.assertRaises(ValueError):
+            elf_bypass.load_segments(None)
+
+        # Truncated PT_LOAD payload where p_offset + p_filesz > len(data)
+        raw_valid = build_synthetic_elf32(
+            segments=[(elf32_util.PT_LOAD, 0x70100000, b"\x55" * 0x40, 0x40)]
+        )
+        raw_truncated = raw_valid[:-8]
+        elf_truncated = elf32_util.parse_elf32_bytes(raw_truncated)
+        with self.assertRaises(ValueError):
+            elf_truncated.load_segments("tc4d9")
+        with self.assertRaises(ValueError):
+            elf_truncated.load_segments(None)
+
+        # Non-PT_LOAD (PT_NOTE) with p_filesz > p_memsz outside RAM must still be ignored
+        raw_note = build_synthetic_elf32(
+            segments=[
+                (elf32_util.PT_LOAD, 0x70100000, b"\x01\x02\x03\x04", 4),
+                (4, 0x80000000, b"\xff" * 16, 4),
+            ]
+        )
+        elf_note = elf32_util.parse_elf32_bytes(raw_note)
+        self.assertEqual(
+            elf_note.load_segments("tc4d9"),
+            [(0x70100000, b"\x01\x02\x03\x04", 4)],
+        )
+
+    def test_cli_check_ram_rejects_filesz_and_truncated_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bypass_path = Path(td) / "bypass_tc4d9.elf"
+            bypass_path.write_bytes(
+                build_synthetic_elf32(
+                    segments=[(elf32_util.PT_LOAD, 0x70037FF0, b"\xaa" * 0x100, 4)]
+                )
+            )
+            self.assertEqual(
+                elf32_util.main(["check-ram", str(bypass_path), "--profile", "tc4d9"]),
+                1,
+            )
+
+            valid_raw = build_synthetic_elf32(
+                segments=[(elf32_util.PT_LOAD, 0x70100000, b"\x55" * 0x40, 0x40)]
+            )
+            truncated_path = Path(td) / "truncated_tc4d9.elf"
+            truncated_path.write_bytes(valid_raw[:-8])
+            self.assertEqual(
+                elf32_util.main(["check-ram", str(truncated_path), "--profile", "tc4d9"]),
+                1,
+            )
+
+            # Valid ELF with both initialized segment and zero-filesz BSS segment
+            valid_bss_path = Path(td) / "valid_bss_tc4d9.elf"
+            valid_bss_path.write_bytes(
+                build_synthetic_elf32(
+                    segments=[
+                        (elf32_util.PT_LOAD, 0x70100000, b"\x01\x02\x03\x04", 4),
+                        (elf32_util.PT_LOAD, 0x70030000, b"", 0x200),
+                    ]
+                )
+            )
+            self.assertEqual(
+                elf32_util.main(["check-ram", str(valid_bss_path), "--profile", "tc4d9"]),
+                0,
+            )
+
+    def test_hil_common_parse_elf32_and_write_segments_bounds(self) -> None:
+        import hil_common
+
+        with tempfile.TemporaryDirectory() as td:
+            bypass_path = Path(td) / "bypass_tc4d9.elf"
+            bypass_path.write_bytes(
+                build_synthetic_elf32(
+                    segments=[(elf32_util.PT_LOAD, 0x70037FF0, b"\xaa" * 0x100, 4)]
+                )
+            )
+            with self.assertRaises(ValueError):
+                hil_common.parse_elf32(bypass_path, check_ram=True)
+            with self.assertRaises(ValueError):
+                hil_common.parse_elf32(bypass_path, check_ram=False)
+
+            valid_raw = build_synthetic_elf32(
+                segments=[(elf32_util.PT_LOAD, 0x70100000, b"\x55" * 0x40, 0x40)]
+            )
+            truncated_path = Path(td) / "truncated_tc4d9.elf"
+            truncated_path.write_bytes(valid_raw[:-8])
+            with self.assertRaises(ValueError):
+                hil_common.parse_elf32(truncated_path, check_ram=True)
+            with self.assertRaises(ValueError):
+                hil_common.parse_elf32(truncated_path, check_ram=False)
+
+            valid_path = Path(td) / "valid_tc4d9.elf"
+            valid_path.write_bytes(valid_raw)
+            info = hil_common.parse_elf32(valid_path, check_ram=True)
+            self.assertEqual(info.segments, [(0x70100000, b"\x55" * 0x40, 0x40)])
+
+        # WinIdeaSession.write_segments must reject len(blob) > memsz before any write_memory call
+        from unittest.mock import patch
+
+        writes: list[tuple[int, bytes]] = []
+        session = hil_common.WinIdeaSession(workspace="dummy.xjrf", launch=False)
+        with patch.object(
+            session, "write_memory", side_effect=lambda addr, data: writes.append((addr, data))
+        ):
+            with self.assertRaises(ValueError):
+                session.write_segments(
+                    [
+                        (0x70100000, b"\x01\x02\x03\x04", 4),
+                        (0x70037FF0, b"\xaa" * 0x100, 4),
+                    ]
+                )
+            self.assertEqual(writes, [])
+
+            with self.assertRaises(ValueError):
+                session.write_segments([(0x70100000, b"", -1)])
+            self.assertEqual(writes, [])
+
+            session.write_segments(
+                [
+                    (0x70100000, b"\x01\x02\x03\x04", 8),
+                    (0x70030000, b"\x05\x06", 2),
+                ],
+                zero_bss=True,
+            )
+        self.assertEqual(
+            writes,
+            [
+                (0x70100000, b"\x01\x02\x03\x04"),
+                (0x70100004, b"\x00\x00\x00\x00"),
+                (0x70030000, b"\x05\x06"),
+            ],
+        )
+
+    def test_hil_u2b24e_dry_run_rejects_filesz_exceeding_memsz(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rh_bypass = Path(td) / "u2b_bypass.elf"
+            rh_bypass.write_bytes(
+                build_synthetic_elf32(
+                    e_machine=elf32_util.EM_V800,
+                    e_entry=0xFE000000,
+                    e_flags=0x00301501,
+                    segments=[(elf32_util.PT_LOAD, 0xFE05FFF0, b"\xaa" * 0x100, 4)],
+                    symbols=[
+                        ("_start", 0xFE000000, 8),
+                        ("rust_main", 0xFE000008, 8),
+                        ("_halt", 0xFE000010, 4),
+                        ("HIL_MAILBOX", 0xFDE00000, 44),
+                    ],
+                )
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "hil-u2b24e.py"),
+                    "--elf",
+                    str(rh_bypass),
+                    "--mode",
+                    "base",
+                    "--backend",
+                    "dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
