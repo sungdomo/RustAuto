@@ -588,6 +588,10 @@ const char *TriCoreTargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "TriCoreISD::CALL";
   case TriCoreISD::CALL_IND:
     return "TriCoreISD::CALL_IND";
+  case TriCoreISD::TAIL_CALL:
+    return "TriCoreISD::TAIL_CALL";
+  case TriCoreISD::TAIL_CALL_IND:
+    return "TriCoreISD::TAIL_CALL_IND";
   case TriCoreISD::BR_CC:
     return "TriCoreISD::BR_CC";
   case TriCoreISD::SETCC:
@@ -1052,6 +1056,98 @@ SDValue TriCoreTargetLowering::LowerFormalArguments(
   return Chain;
 }
 
+bool TriCoreTargetLowering::isEligibleForTailCallOptimization(
+    TargetLowering::CallLoweringInfo &CLI, CCState &CCInfo,
+    const SmallVectorImpl<CCValAssign> &ArgLocs) const {
+  if (!CLI.IsTailCall || CLI.IsPatchPoint)
+    return false;
+
+  SelectionDAG &DAG = CLI.DAG;
+  MachineFunction &MF = DAG.getMachineFunction();
+  const Function &CallerF = MF.getFunction();
+
+  // Interrupt/trap/hypervisor handlers emit svlcx/rslcx and rfe/rfh and
+  // cannot bypass hardware exception returns via sibling tail calls.
+  if (CallerF.hasFnAttribute("interrupt"))
+    return false;
+
+  // Exclude variadic callers, variadic callees, and calling conv mismatches.
+  if (CLI.IsVarArg || CallerF.isVarArg())
+    return false;
+  if (CLI.CallConv != CallerF.getCallingConv())
+    return false;
+
+  // Exclude outgoing stack arguments and byval arguments.
+  if (CCInfo.getStackSize() != 0)
+    return false;
+  for (const CCValAssign &VA : ArgLocs) {
+    if (!VA.isRegLoc())
+      return false;
+  }
+
+  bool CalleeHasSRet = false;
+  SDValue CalleeSRetVal;
+  for (unsigned i = 0, e = CLI.Outs.size(); i != e; ++i) {
+    const ISD::OutputArg &Out = CLI.Outs[i];
+    if (Out.Flags.isByVal())
+      return false;
+    if (Out.Flags.isSRet()) {
+      CalleeHasSRet = true;
+      CalleeSRetVal = CLI.OutVals[i];
+    }
+  }
+
+  // Exclude sret mismatches (and sret calls that do not forward the caller's
+  // incoming sret pointer).
+  bool CallerHasSRet = CallerF.hasStructRetAttr();
+  if (CallerHasSRet != CalleeHasSRet)
+    return false;
+  if (CallerHasSRet) {
+    Register CallerSRetReg =
+        MF.getInfo<TriCoreMachineFunctionInfo>()->getSRetReturnReg();
+    auto *CFR = dyn_cast_or_null<RegisterSDNode>(
+        CalleeSRetVal.getNode() && CalleeSRetVal.getOpcode() == ISD::CopyFromReg
+            ? CalleeSRetVal.getOperand(1).getNode()
+            : nullptr);
+    if (!CallerSRetReg.isValid() || !CFR || CFR->getReg() != CallerSRetReg)
+      return false;
+  }
+
+  // Verify return locations match between caller and callee.
+  if (!CallerF.getReturnType()->isVoidTy()) {
+    SmallVector<ISD::OutputArg, 4> CallerOuts;
+    GetReturnInfo(CallerF.getCallingConv(), CallerF.getReturnType(),
+                  CallerF.getAttributes(), CallerOuts, *this,
+                  MF.getDataLayout());
+    if (CallerF.getReturnType()->isPointerTy()) {
+      for (ISD::OutputArg &Out : CallerOuts)
+        Out.Flags.setPointer();
+    }
+
+    SmallVector<CCValAssign, 16> CallerRVLocs;
+    CCState CallerRVInfo(CallerF.getCallingConv(), CallerF.isVarArg(), MF,
+                         CallerRVLocs, *DAG.getContext());
+    CallerRVInfo.AnalyzeReturn(CallerOuts, RetCC_TriCore);
+
+    SmallVector<CCValAssign, 16> CalleeRVLocs;
+    CCState CalleeRVInfo(CLI.CallConv, CLI.IsVarArg, MF, CalleeRVLocs,
+                         *DAG.getContext());
+    CalleeRVInfo.AnalyzeCallResult(CLI.Ins, RetCC_TriCore);
+
+    if (CallerRVLocs.size() != CalleeRVLocs.size())
+      return false;
+    for (unsigned i = 0, e = CallerRVLocs.size(); i != e; ++i) {
+      if (!CallerRVLocs[i].isRegLoc() || !CalleeRVLocs[i].isRegLoc())
+        return false;
+      if (CallerRVLocs[i].getLocReg() != CalleeRVLocs[i].getLocReg() ||
+          CallerRVLocs[i].getLocVT() != CalleeRVLocs[i].getLocVT())
+        return false;
+    }
+  }
+
+  return true;
+}
+
 SDValue TriCoreTargetLowering::LowerCall(
     TargetLowering::CallLoweringInfo &CLI,
     SmallVectorImpl<SDValue> &InVals) const {
@@ -1062,7 +1158,6 @@ SDValue TriCoreTargetLowering::LowerCall(
   SmallVectorImpl<ISD::InputArg> &Ins = CLI.Ins;
   SDValue Chain = CLI.Chain;
   SDValue Callee = CLI.Callee;
-  CLI.IsTailCall = false;
   CallingConv::ID CallConv = CLI.CallConv;
   bool IsVarArg = CLI.IsVarArg;
 
@@ -1080,8 +1175,12 @@ SDValue TriCoreTargetLowering::LowerCall(
       llvm_unreachable("Unhandled TriCore call argument");
   }
 
+  bool IsTailCall = isEligibleForTailCallOptimization(CLI, CCInfo, ArgLocs);
+  CLI.IsTailCall = IsTailCall;
+
   unsigned NumBytes = alignTo(CCInfo.getStackSize(), 8);
-  Chain = DAG.getCALLSEQ_START(Chain, NumBytes, 0, dl);
+  if (!IsTailCall)
+    Chain = DAG.getCALLSEQ_START(Chain, NumBytes, 0, dl);
 
   SmallVector<std::pair<Register, SDValue>, 8> RegsToPass;
   SmallVector<SDValue, 4> MemOpChains;
@@ -1156,6 +1255,15 @@ SDValue TriCoreTargetLowering::LowerCall(
   Ops.push_back(Callee);
   for (const auto &[Reg, Val] : RegsToPass)
     Ops.push_back(DAG.getRegister(Reg, Val.getValueType()));
+
+  if (IsTailCall) {
+    MF.getFrameInfo().setHasTailCall();
+    if (Glue.getNode())
+      Ops.push_back(Glue);
+    return DAG.getNode(
+        IsDirectCall ? TriCoreISD::TAIL_CALL : TriCoreISD::TAIL_CALL_IND, dl,
+        MVT::Other, Ops);
+  }
 
   const TargetRegisterInfo *TRI = Subtarget.getRegisterInfo();
   const uint32_t *Mask = TRI->getCallPreservedMask(MF, CallConv);

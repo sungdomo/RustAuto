@@ -18,6 +18,10 @@ def TriCoreCall : SDNode<"TriCoreISD::CALL", SDT_TriCoreCall,
 def TriCoreCallInd : SDNode<"TriCoreISD::CALL_IND", SDT_TriCoreCall,
                             [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue,
                              SDNPVariadic]>;
+def TriCoreTailCall : SDNode<"TriCoreISD::TAIL_CALL", SDT_TriCoreCall,
+                             [SDNPHasChain, SDNPOptInGlue, SDNPVariadic]>;
+def TriCoreTailCallInd : SDNode<"TriCoreISD::TAIL_CALL_IND", SDT_TriCoreCall,
+                                [SDNPHasChain, SDNPOptInGlue, SDNPVariadic]>;
 
 def HasTC162 : Predicate<"Subtarget->hasTC162()">,
                AssemblerPredicate<(all_of FeatureTC162)>;
@@ -1685,6 +1689,20 @@ def CALLI32_d : InstTC32<(outs), (ins DataRegs:$rs1),
   let Inst{31-0} = 0;
 }
 
+let isPseudo = 1, isCall = 1, isReturn = 1, isTerminator = 1, isBarrier = 1 in {
+def TAIL_CALL32 : InstTC32<(outs), (ins calltarget24:$disp),
+                           "# TAIL_CALL32 $disp",
+                           [(TriCoreTailCall tglobaladdr:$disp)]> {
+  let Inst{31-0} = 0;
+}
+
+def TAIL_CALLI32_d : InstTC32<(outs), (ins DataRegs:$rs1),
+                              "# TAIL_CALLI32_d $rs1",
+                              [(TriCoreTailCallInd (i32 DataRegs:$rs1))]> {
+  let Inst{31-0} = 0;
+}
+}
+
 def JI16_a : InstTC16<(outs), (ins AddrRegs:$rs1), "ji $rs1", []> {
   bits<4> rs1;
   let Inst{7-0}   = 0xDC;
@@ -3100,6 +3118,8 @@ def CACHEI_WI_VM : InstTC_CACHE<0x49, 0x2F, "cachei.wi.vm">;
 
 def : Pat<(TriCoreCall tglobaladdr:$disp), (CALL32 tglobaladdr:$disp)>;
 def : Pat<(TriCoreCall texternalsym:$disp), (CALL32 texternalsym:$disp)>;
+def : Pat<(TriCoreTailCall texternalsym:$disp),
+          (TAIL_CALL32 texternalsym:$disp)>;
 def : Pat<(brind (i32 DataRegs:$ptr)),
           (JI16_a (MOV_A32_rd DataRegs:$ptr))>;
 

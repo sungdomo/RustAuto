@@ -320,6 +320,11 @@ bool RH850InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
   return true;
 }
 
+bool RH850InstrInfo::isTailCall(const MachineInstr &MI) const {
+  unsigned Opc = MI.getOpcode();
+  return Opc == RH850::TAIL_CALL32 || Opc == RH850::TAIL_CALLI16_r;
+}
+
 unsigned RH850InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   if (MI.isMetaInstruction())
     return 0;

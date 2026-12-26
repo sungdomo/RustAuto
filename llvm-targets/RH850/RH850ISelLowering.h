@@ -13,6 +13,8 @@
 
 namespace llvm {
 
+class CCState;
+class CCValAssign;
 class RH850Subtarget;
 
 class RH850TargetLowering : public TargetLowering {
@@ -90,6 +92,9 @@ private:
   SDValue LowerJumpTable(SDValue Op, SelectionDAG &DAG) const;
   SDValue LowerVASTART(SDValue Op, SelectionDAG &DAG) const;
   SDValue LowerDYNAMIC_STACKALLOC(SDValue Op, SelectionDAG &DAG) const;
+  bool isEligibleForTailCallOptimization(
+      TargetLowering::CallLoweringInfo &CLI, CCState &CCInfo,
+      const SmallVectorImpl<CCValAssign> &ArgLocs) const;
 };
 
 } // end namespace llvm

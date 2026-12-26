@@ -82,6 +82,27 @@ bool TriCoreAsmPrinter::PrintAsmMemoryOperand(const MachineInstr *MI,
 }
 
 void TriCoreAsmPrinter::emitInstruction(const MachineInstr *MI) {
+  if (MI->getOpcode() == TriCore::TAIL_CALL32) {
+    MCInst JumpInst;
+    JumpInst.setOpcode(TriCore::J32);
+    JumpInst.addOperand(MCInstLowering.LowerOperand(MI->getOperand(0)));
+    EmitToStreamer(*OutStreamer, JumpInst);
+    return;
+  }
+  if (MI->getOpcode() == TriCore::TAIL_CALLI32_d) {
+    MCInst MovInst;
+    MovInst.setOpcode(TriCore::MOV_A16_rd);
+    MovInst.addOperand(MCOperand::createReg(TriCore::A3));
+    MovInst.addOperand(MCOperand::createReg(MI->getOperand(0).getReg()));
+    EmitToStreamer(*OutStreamer, MovInst);
+
+    MCInst JumpInst;
+    JumpInst.setOpcode(TriCore::JI16_a);
+    JumpInst.addOperand(MCOperand::createReg(TriCore::A3));
+    EmitToStreamer(*OutStreamer, JumpInst);
+    return;
+  }
+
   MCInst TmpInst;
   MCInstLowering.Lower(MI, TmpInst);
   EmitToStreamer(*OutStreamer, TmpInst);

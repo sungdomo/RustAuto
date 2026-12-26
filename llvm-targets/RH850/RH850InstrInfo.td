@@ -18,6 +18,10 @@ def RH850Call : SDNode<"RH850ISD::CALL", SDT_RH850Call,
 def RH850CallInd : SDNode<"RH850ISD::CALL_IND", SDT_RH850Call,
                           [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue,
                            SDNPVariadic]>;
+def RH850TailCall : SDNode<"RH850ISD::TAIL_CALL", SDT_RH850Call,
+                           [SDNPHasChain, SDNPOptInGlue, SDNPVariadic]>;
+def RH850TailCallInd : SDNode<"RH850ISD::TAIL_CALL_IND", SDT_RH850Call,
+                              [SDNPHasChain, SDNPOptInGlue, SDNPVariadic]>;
 
 def HasG4MH : Predicate<"Subtarget->hasG4MH()">,
               AssemblerPredicate<(all_of FeatureG4MH)>;
@@ -1091,6 +1095,24 @@ def JARL32_r : InstRH32<(outs), (ins GPR:$reg1), "jarl [$reg1], r31",
 
 def : Pat<(RH850Call tglobaladdr:$disp), (JARL32_call tglobaladdr:$disp)>;
 def : Pat<(RH850Call texternalsym:$disp), (JARL32_call texternalsym:$disp)>;
+
+let Uses = [R31], isPseudo = 1, isCall = 1, isReturn = 1, isTerminator = 1,
+    isBarrier = 1 in {
+def TAIL_CALL32 : InstRH32<(outs), (ins calltarget22:$disp),
+                           "# TAIL_CALL32 $disp",
+                           [(RH850TailCall tglobaladdr:$disp)]> {
+  let Inst{31-0} = 0;
+}
+
+def TAIL_CALLI16_r : InstRH16<(outs), (ins GPRTC:$reg1),
+                              "# TAIL_CALLI16_r $reg1",
+                              [(RH850TailCallInd (i32 GPRTC:$reg1))]> {
+  let Inst{15-0} = 0;
+}
+}
+
+def : Pat<(RH850TailCall texternalsym:$disp),
+          (TAIL_CALL32 texternalsym:$disp)>;
 
 class InstRH_LD<bits<6> op, string mnemonic>
     : InstRH32<(outs GPR:$reg2), (ins GPR:$reg1, simm16:$disp),

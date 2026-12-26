@@ -173,12 +173,23 @@ bool RH850FrameLowering::hasFPImpl(const MachineFunction &MF) const {
   return MF.getFrameInfo().hasVarSizedObjects();
 }
 
+static bool hasNonTailCalls(const MachineFunction &MF,
+                            const RH850InstrInfo *TII) {
+  for (const MachineBasicBlock &MBB : MF)
+    for (const MachineInstr &MI : MBB)
+      if (MI.isCall() && !TII->isTailCall(MI))
+        return true;
+  return false;
+}
+
 void RH850FrameLowering::determineCalleeSaves(MachineFunction &MF,
                                               BitVector &SavedRegs,
                                               RegScavenger *RS) const {
   TargetFrameLowering::determineCalleeSaves(MF, SavedRegs, RS);
   MachineFrameInfo &MFI = MF.getFrameInfo();
-  if (MFI.hasCalls())
+  const bool HasNonTailCalls =
+      MFI.hasCalls() && hasNonTailCalls(MF, ST.getInstrInfo());
+  if (HasNonTailCalls)
     SavedRegs.set(RH850::R31);
   if (hasFP(MF))
     SavedRegs.set(RH850::R29);
