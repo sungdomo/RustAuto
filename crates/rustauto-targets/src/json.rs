@@ -5,6 +5,7 @@ pub enum JsonValue {
     Null,
     Bool(bool),
     Number(i64),
+    Float(f64),
     String(String),
     Array(Vec<JsonValue>),
     Object(BTreeMap<String, JsonValue>),
@@ -39,6 +40,21 @@ impl JsonValue {
         }
     }
 
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            JsonValue::Number(n) => Some(*n as f64),
+            JsonValue::Float(f) => Some(*f),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            JsonValue::Array(arr) => Some(arr.as_slice()),
+            _ => None,
+        }
+    }
+
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             JsonValue::Bool(b) => Some(*b),
@@ -50,7 +66,7 @@ impl JsonValue {
         match self {
             JsonValue::Null => "null",
             JsonValue::Bool(_) => "bool",
-            JsonValue::Number(_) => "number",
+            JsonValue::Number(_) | JsonValue::Float(_) => "number",
             JsonValue::String(_) => "string",
             JsonValue::Array(_) => "array",
             JsonValue::Object(_) => "object",
@@ -161,14 +177,54 @@ impl<'a> Parser<'a> {
         if self.bytes.get(self.pos) == Some(&b'-') {
             self.pos += 1;
         }
+        let int_start = self.pos;
         while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
             self.pos += 1;
         }
+        if self.pos == int_start {
+            return Err(format!("invalid number at byte {start}"));
+        }
+        let mut is_float = false;
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            is_float = true;
+            self.pos += 1;
+            let frac_start = self.pos;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(format!("invalid fractional number at byte {start}"));
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(format!("invalid exponent in number at byte {start}"));
+            }
+        }
         let s = &self.input[start..self.pos];
-        let n = s
-            .parse::<i64>()
-            .map_err(|e| format!("invalid integer '{s}': {e}"))?;
-        Ok(JsonValue::Number(n))
+        if is_float {
+            let f = s
+                .parse::<f64>()
+                .map_err(|e| format!("invalid float '{s}': {e}"))?;
+            if !f.is_finite() {
+                return Err(format!("non-finite float '{s}'"));
+            }
+            Ok(JsonValue::Float(f))
+        } else {
+            let n = s
+                .parse::<i64>()
+                .map_err(|e| format!("invalid integer '{s}': {e}"))?;
+            Ok(JsonValue::Number(n))
+        }
     }
 
     fn parse_hex4(&mut self) -> Result<u16, String> {
@@ -508,5 +564,25 @@ mod tests {
     fn reject_trailing_bytes() {
         assert!(parse_json(r#"{"a": 1} extra"#).is_err());
         assert!(parse_json("123 456").is_err());
+    }
+
+    #[test]
+    fn parses_floating_point_and_scientific_numbers() {
+        let parsed = parse_json(
+            r#"{"pct": 66.66666666666666, "whole": 100.0, "exp": 1.5e-2, "neg": -0.25, "int": 42, "arr": [1, 2.5]}"#,
+        )
+        .unwrap();
+        let obj = parsed.as_object().unwrap();
+        assert!((obj.get("pct").unwrap().as_f64().unwrap() - 66.66666666666666).abs() < 1e-12);
+        assert_eq!(obj.get("whole").unwrap().as_f64(), Some(100.0));
+        assert!((obj.get("exp").unwrap().as_f64().unwrap() - 0.015).abs() < 1e-12);
+        assert_eq!(obj.get("neg").unwrap().as_f64(), Some(-0.25));
+        assert_eq!(obj.get("int").unwrap().as_i64(), Some(42));
+        assert_eq!(obj.get("int").unwrap().as_f64(), Some(42.0));
+        assert_eq!(obj.get("arr").unwrap().as_array().unwrap().len(), 2);
+
+        assert!(parse_json("1.").is_err());
+        assert!(parse_json("1e").is_err());
+        assert!(parse_json("1e+").is_err());
     }
 }

@@ -1,5 +1,6 @@
 use rustauto_targets::cli::{ArgParser, ArgToken};
 use rustauto_targets::json::{JsonValue, escape_json_string, parse_json};
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
@@ -94,6 +95,39 @@ impl Default for ThresholdConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ReportFormat {
+    Html,
+    Lcov,
+    LlvmJson,
+    Cobertura,
+}
+
+impl ReportFormat {
+    pub const ALL: [Self; 4] = [Self::Html, Self::Lcov, Self::LlvmJson, Self::Cobertura];
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "html" => Ok(Self::Html),
+            "lcov" => Ok(Self::Lcov),
+            "llvm-json" => Ok(Self::LlvmJson),
+            "cobertura" => Ok(Self::Cobertura),
+            other => Err(format!(
+                "unknown report format '{other}' (expected html, lcov, llvm-json, or cobertura)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Html => "html",
+            Self::Lcov => "lcov",
+            Self::LlvmJson => "llvm-json",
+            Self::Cobertura => "cobertura",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CliConfig {
     pub manifest_path: Option<PathBuf>,
@@ -103,7 +137,8 @@ pub struct CliConfig {
     pub no_default_features: bool,
     pub release: bool,
     pub elf: Option<PathBuf>,
-    pub profraw: Option<PathBuf>,
+    pub profraw: Vec<PathBuf>,
+    pub profraw_dirs: Vec<PathBuf>,
     pub reassemble_chunks: Vec<PathBuf>,
     pub runner: RunnerKind,
     pub qemu_bin: String,
@@ -115,6 +150,8 @@ pub struct CliConfig {
     pub thresholds: ThresholdConfig,
     pub json_stdout: bool,
     pub json_out: Option<PathBuf>,
+    pub formats: Vec<ReportFormat>,
+    pub audit_bundle: Option<PathBuf>,
     pub ignore_filename_regex: Vec<String>,
     pub winidea: WinIdeaConfig,
 }
@@ -129,7 +166,8 @@ impl Default for CliConfig {
             no_default_features: false,
             release: false,
             elf: None,
-            profraw: None,
+            profraw: Vec::new(),
+            profraw_dirs: Vec::new(),
             reassemble_chunks: Vec::new(),
             runner: RunnerKind::Qemu,
             qemu_bin: String::from("qemu-system-tricore"),
@@ -141,6 +179,8 @@ impl Default for CliConfig {
             thresholds: ThresholdConfig::default(),
             json_stdout: false,
             json_out: None,
+            formats: Vec::new(),
+            audit_bundle: None,
             ignore_filename_regex: Vec::new(),
             winidea: WinIdeaConfig::default(),
         }
@@ -161,7 +201,8 @@ pub fn usage_text() -> &'static str {
      \n\
      Execution / Input Options:\n\
        --elf <path>                   Use prebuilt instrumented ELF instead of invoking Cargo\n\
-       --profraw <path>               Use existing .profraw file instead of running target\n\
+       --profraw <path>               Use existing .profraw file instead of running target (repeatable)\n\
+       --profraw-dir <dir>            Collect all .profraw files in directory in lexical order (repeatable)\n\
        --reassemble-chunks <path>...  Reassemble chunk files (or directory) into .profraw\n\
        --runner <qemu|winidea|none>   Target execution backend (default: qemu)\n\
        --build-only                   Alias for --runner none (build & verify ELF sections only)\n\
@@ -182,6 +223,8 @@ pub fn usage_text() -> &'static str {
      \n\
      Coverage & Report Options:\n\
        --out-dir <dir>                Output directory for .profraw/.profdata (default: target/rustauto-cov)\n\
+       --format <fmt>                 Export report format: html, lcov, llvm-json, cobertura (repeatable)\n\
+       --audit-bundle <dir>           Write merged .profdata, requested exports, and audit-manifest.json to <dir>\n\
        --min-mcdc <pct>               Minimum required MC/DC coverage % (default: 100.0)\n\
        --min-branch <pct>             Optional minimum branch coverage %\n\
        --min-line <pct>               Optional minimum line coverage %\n\
@@ -301,8 +344,18 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
                 name: "--profraw",
                 inline_value,
             } => {
-                cfg.profraw = Some(PathBuf::from(parser.take_value(
+                cfg.profraw.push(PathBuf::from(parser.take_value(
                     "--profraw",
+                    inline_value,
+                    None,
+                )?));
+            }
+            ArgToken::Flag {
+                name: "--profraw-dir",
+                inline_value,
+            } => {
+                cfg.profraw_dirs.push(PathBuf::from(parser.take_value(
+                    "--profraw-dir",
                     inline_value,
                     None,
                 )?));
@@ -422,6 +475,28 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
             } => {
                 cfg.json_out = Some(PathBuf::from(parser.take_value(
                     "--json-out",
+                    inline_value,
+                    None,
+                )?));
+            }
+            ArgToken::Flag {
+                name: "--format",
+                inline_value,
+            } => {
+                let raw = parser.take_value("--format", inline_value, None)?;
+                for part in raw.split(',') {
+                    let fmt = ReportFormat::parse(part.trim())?;
+                    if !cfg.formats.contains(&fmt) {
+                        cfg.formats.push(fmt);
+                    }
+                }
+            }
+            ArgToken::Flag {
+                name: "--audit-bundle",
+                inline_value,
+            } => {
+                cfg.audit_bundle = Some(PathBuf::from(parser.take_value(
+                    "--audit-bundle",
                     inline_value,
                     None,
                 )?));
@@ -1414,18 +1489,84 @@ pub fn evaluate_thresholds(
     }
 }
 
-pub fn run_llvm_coverage_pipeline(
+/// Collect `.profraw` inputs from explicit `--profraw` files and `--profraw-dir`
+/// directories in deterministic lexical order, failing if any `--profraw-dir`
+/// cannot be read or contains zero `.profraw` files.
+pub fn collect_profraw_inputs(
+    explicit_files: &[PathBuf],
+    dirs: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
+    let mut collected = Vec::new();
+    for dir in dirs {
+        let entries = fs::read_dir(dir)
+            .map_err(|e| format!("failed to read --profraw-dir '{}': {e}", dir.display()))?;
+        let mut dir_files: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                format!(
+                    "failed to iterate entry in --profraw-dir '{}': {e}",
+                    dir.display()
+                )
+            })?;
+            let path = entry.path();
+            if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("profraw") {
+                dir_files.push(path);
+            }
+        }
+        if dir_files.is_empty() {
+            return Err(format!(
+                "no .profraw files found in --profraw-dir '{}'",
+                dir.display()
+            ));
+        }
+        dir_files.sort();
+        collected.extend(dir_files);
+    }
+
+    collected.extend(explicit_files.iter().cloned());
+    collected.sort();
+    collected.dedup();
+    Ok(collected)
+}
+
+/// Validate every `.profraw` file's LLVM Raw Profile v10 header before invoking `llvm-profdata`.
+pub fn validate_profraw_files(files: &[PathBuf]) -> Result<Vec<ProfRawHeaderInfo>, String> {
+    if files.is_empty() {
+        return Err("no .profraw input files provided".to_string());
+    }
+    let mut infos = Vec::with_capacity(files.len());
+    for path in files {
+        let bytes = fs::read(path)
+            .map_err(|e| format!("failed to read .profraw '{}': {e}", path.display()))?;
+        let info = validate_profraw_v10_header(&bytes)
+            .map_err(|e| format!("invalid .profraw '{}': {e}", path.display()))?;
+        infos.push(info);
+    }
+    Ok(infos)
+}
+
+pub fn run_llvm_coverage_pipeline_multi(
     elf: &Path,
-    profraw: &Path,
+    profraws: &[PathBuf],
     profdata: &Path,
     ignore_filename_regex: &[String],
     tc: &ToolchainPaths,
 ) -> Result<(CoverageSummary, String), String> {
-    let merge = Command::new(&tc.llvm_profdata)
-        .args(["merge", "-sparse"])
-        .arg(profraw)
-        .arg("-o")
-        .arg(profdata)
+    validate_profraw_files(profraws)?;
+    if let Some(parent) = profdata.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+
+    let mut merge_cmd = Command::new(&tc.llvm_profdata);
+    merge_cmd.args(["merge", "-sparse"]);
+    for p in profraws {
+        merge_cmd.arg(p);
+    }
+    merge_cmd.arg("-o").arg(profdata);
+    let merge = merge_cmd
         .output()
         .map_err(|e| format!("failed to spawn {}: {e}", tc.llvm_profdata.display()))?;
     if !merge.status.success() {
@@ -1456,6 +1597,514 @@ pub fn run_llvm_coverage_pipeline(
     let report_text = String::from_utf8_lossy(&rep.stdout).into_owned();
     let summary = parse_llvm_cov_report(&report_text)?;
     Ok((summary, report_text))
+}
+
+pub fn run_llvm_coverage_pipeline(
+    elf: &Path,
+    profraw: &Path,
+    profdata: &Path,
+    ignore_filename_regex: &[String],
+    tc: &ToolchainPaths,
+) -> Result<(CoverageSummary, String), String> {
+    run_llvm_coverage_pipeline_multi(
+        elf,
+        &[profraw.to_path_buf()],
+        profdata,
+        ignore_filename_regex,
+        tc,
+    )
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GeneratedArtifacts {
+    pub html: Option<PathBuf>,
+    pub lcov: Option<PathBuf>,
+    pub llvm_json: Option<PathBuf>,
+    pub cobertura: Option<PathBuf>,
+}
+
+fn run_llvm_cov_export(
+    elf: &Path,
+    profdata: &Path,
+    format: &str,
+    ignore_filename_regex: &[String],
+    tc: &ToolchainPaths,
+) -> Result<String, String> {
+    let mut cmd = Command::new(&tc.llvm_cov);
+    cmd.arg("export")
+        .arg(elf)
+        .arg(format!("-instr-profile={}", profdata.display()))
+        .arg(format!("--format={format}"));
+    for re in ignore_filename_regex {
+        cmd.arg(format!("--ignore-filename-regex={re}"));
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to spawn {}: {e}", tc.llvm_cov.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "llvm-cov export --format={format} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Generate requested coverage report exports (`html`, `lcov`, `llvm-json`, `cobertura`)
+/// into `artifact_dir`.
+pub fn generate_coverage_exports(
+    elf: &Path,
+    profdata: &Path,
+    artifact_dir: &Path,
+    formats: &[ReportFormat],
+    ignore_filename_regex: &[String],
+    tc: &ToolchainPaths,
+) -> Result<GeneratedArtifacts, String> {
+    if formats.is_empty() {
+        return Ok(GeneratedArtifacts::default());
+    }
+    fs::create_dir_all(artifact_dir)
+        .map_err(|e| format!("failed to create {}: {e}", artifact_dir.display()))?;
+
+    let mut artifacts = GeneratedArtifacts::default();
+    let mut cached_llvm_json: Option<String> = None;
+
+    for &fmt in formats {
+        match fmt {
+            ReportFormat::Html => {
+                let html_dir = artifact_dir.join("html");
+                fs::create_dir_all(&html_dir)
+                    .map_err(|e| format!("failed to create {}: {e}", html_dir.display()))?;
+                let mut cmd = Command::new(&tc.llvm_cov);
+                cmd.arg("show")
+                    .arg(elf)
+                    .arg(format!("-instr-profile={}", profdata.display()))
+                    .arg("--format=html")
+                    .arg("--show-mcdc")
+                    .arg("--show-branches=count")
+                    .arg(format!("--output-dir={}", html_dir.display()));
+                for re in ignore_filename_regex {
+                    cmd.arg(format!("--ignore-filename-regex={re}"));
+                }
+                let out = cmd
+                    .output()
+                    .map_err(|e| format!("failed to spawn {}: {e}", tc.llvm_cov.display()))?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "llvm-cov show --format=html failed:\n{}",
+                        String::from_utf8_lossy(&out.stderr)
+                    ));
+                }
+                artifacts.html = Some(html_dir.join("index.html"));
+            }
+            ReportFormat::Lcov => {
+                let lcov_text =
+                    run_llvm_cov_export(elf, profdata, "lcov", ignore_filename_regex, tc)?;
+                let lcov_path = artifact_dir.join("coverage.info");
+                fs::write(&lcov_path, lcov_text)
+                    .map_err(|e| format!("failed to write {}: {e}", lcov_path.display()))?;
+                artifacts.lcov = Some(lcov_path);
+            }
+            ReportFormat::LlvmJson => {
+                if cached_llvm_json.is_none() {
+                    cached_llvm_json = Some(run_llvm_cov_export(
+                        elf,
+                        profdata,
+                        "text",
+                        ignore_filename_regex,
+                        tc,
+                    )?);
+                }
+                let json_path = artifact_dir.join("coverage.llvm.json");
+                fs::write(&json_path, cached_llvm_json.as_deref().unwrap())
+                    .map_err(|e| format!("failed to write {}: {e}", json_path.display()))?;
+                artifacts.llvm_json = Some(json_path);
+            }
+            ReportFormat::Cobertura => {
+                if cached_llvm_json.is_none() {
+                    cached_llvm_json = Some(run_llvm_cov_export(
+                        elf,
+                        profdata,
+                        "text",
+                        ignore_filename_regex,
+                        tc,
+                    )?);
+                }
+                let xml = llvm_json_to_cobertura_xml(cached_llvm_json.as_deref().unwrap())?;
+                let xml_path = artifact_dir.join("cobertura.xml");
+                fs::write(&xml_path, xml)
+                    .map_err(|e| format!("failed to write {}: {e}", xml_path.display()))?;
+                artifacts.cobertura = Some(xml_path);
+            }
+        }
+    }
+
+    Ok(artifacts)
+}
+
+fn escape_xml_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn fmt_rate(covered: u64, valid: u64) -> String {
+    if valid == 0 {
+        return "0.000000".to_string();
+    }
+    let rate = (covered as f64) / (valid as f64);
+    let normalized = if !rate.is_finite() || rate <= 0.0 {
+        0.0
+    } else if rate >= 1.0 {
+        1.0
+    } else {
+        rate
+    };
+    format!("{normalized:.6}")
+}
+
+fn json_flag_truthy(val: &JsonValue) -> bool {
+    val.as_bool()
+        .or_else(|| val.as_u64().map(|n| n != 0))
+        .unwrap_or(false)
+}
+
+fn extract_metric_counts(summary: &BTreeMap<String, JsonValue>, key: &str) -> (u64, u64) {
+    let Some(obj) = summary.get(key).and_then(JsonValue::as_object) else {
+        return (0, 0);
+    };
+    let count = obj.get("count").and_then(JsonValue::as_u64).unwrap_or(0);
+    let covered = obj.get("covered").and_then(JsonValue::as_u64).unwrap_or(0);
+    (covered, count)
+}
+
+struct CoberturaFileData {
+    filename: String,
+    class_name: String,
+    lines_covered: u64,
+    lines_valid: u64,
+    branches_covered: u64,
+    branches_valid: u64,
+    line_hits: BTreeMap<u64, u64>,
+    line_branches: BTreeMap<u64, (u64, u64)>,
+}
+
+/// Translate an LLVM 22 `llvm-cov export --format=text` JSON payload into
+/// well-formed Cobertura XML using pure Rust and zero external dependencies.
+pub fn llvm_json_to_cobertura_xml(llvm_json: &str) -> Result<String, String> {
+    let root =
+        parse_json(llvm_json).map_err(|e| format!("failed to parse LLVM JSON export: {e}"))?;
+    let root_obj = root
+        .as_object()
+        .ok_or_else(|| "LLVM JSON export root must be a JSON object".to_string())?;
+    let data_arr = root_obj
+        .get("data")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| "LLVM JSON export missing 'data' array".to_string())?;
+
+    let mut total_lines_covered = 0u64;
+    let mut total_lines_valid = 0u64;
+    let mut total_branches_covered = 0u64;
+    let mut total_branches_valid = 0u64;
+    let mut has_totals = false;
+
+    let mut packages: BTreeMap<String, Vec<CoberturaFileData>> = BTreeMap::new();
+
+    for entry in data_arr {
+        let Some(entry_obj) = entry.as_object() else {
+            continue;
+        };
+        if let Some(totals) = entry_obj.get("totals").and_then(JsonValue::as_object) {
+            has_totals = true;
+            let (lc, lv) = extract_metric_counts(totals, "lines");
+            let (bc, bv) = extract_metric_counts(totals, "branches");
+            total_lines_covered = total_lines_covered.saturating_add(lc);
+            total_lines_valid = total_lines_valid.saturating_add(lv);
+            total_branches_covered = total_branches_covered.saturating_add(bc);
+            total_branches_valid = total_branches_valid.saturating_add(bv);
+        }
+
+        let Some(files) = entry_obj.get("files").and_then(JsonValue::as_array) else {
+            continue;
+        };
+        for file_val in files {
+            let Some(file_obj) = file_val.as_object() else {
+                continue;
+            };
+            let Some(filename) = file_obj.get("filename").and_then(JsonValue::as_str) else {
+                continue;
+            };
+
+            let mut line_hits: BTreeMap<u64, u64> = BTreeMap::new();
+            if let Some(segments) = file_obj.get("segments").and_then(JsonValue::as_array) {
+                for seg in segments {
+                    let Some(arr) = seg.as_array() else {
+                        continue;
+                    };
+                    if arr.len() < 6 {
+                        continue;
+                    }
+                    let Some(line) = arr[0].as_u64() else {
+                        continue;
+                    };
+                    let count = arr[2].as_u64().unwrap_or(0);
+                    let has_count = json_flag_truthy(&arr[3]);
+                    let is_gap = json_flag_truthy(&arr[5]);
+                    if has_count && !is_gap && line > 0 {
+                        line_hits
+                            .entry(line)
+                            .and_modify(|h| *h = (*h).max(count))
+                            .or_insert(count);
+                    }
+                }
+            }
+
+            let mut line_branches: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+            if let Some(branches) = file_obj.get("branches").and_then(JsonValue::as_array) {
+                for br in branches {
+                    let Some(arr) = br.as_array() else {
+                        continue;
+                    };
+                    if arr.len() < 6 {
+                        continue;
+                    }
+                    let Some(line) = arr[0].as_u64() else {
+                        continue;
+                    };
+                    let true_cnt = arr[4].as_u64().unwrap_or(0);
+                    let false_cnt = arr[5].as_u64().unwrap_or(0);
+                    let covered = u64::from(true_cnt > 0) + u64::from(false_cnt > 0);
+                    if line > 0 {
+                        line_branches
+                            .entry(line)
+                            .and_modify(|(c, v)| {
+                                *c = c.saturating_add(covered);
+                                *v = v.saturating_add(2);
+                            })
+                            .or_insert((covered, 2));
+                        line_hits
+                            .entry(line)
+                            .or_insert_with(|| true_cnt.saturating_add(false_cnt));
+                    }
+                }
+            }
+
+            let (lines_covered, lines_valid, branches_covered, branches_valid) =
+                if let Some(summary) = file_obj.get("summary").and_then(JsonValue::as_object) {
+                    let (lc, lv) = extract_metric_counts(summary, "lines");
+                    let (bc, bv) = extract_metric_counts(summary, "branches");
+                    (lc, lv, bc, bv)
+                } else {
+                    let lv = line_hits.len() as u64;
+                    let lc = line_hits.values().filter(|&&h| h > 0).count() as u64;
+                    let (bc, bv) = line_branches
+                        .values()
+                        .fold((0u64, 0u64), |(ac, av), &(c, v)| {
+                            (ac.saturating_add(c), av.saturating_add(v))
+                        });
+                    (lc, lv, bc, bv)
+                };
+
+            let path = Path::new(filename);
+            let pkg_name = path
+                .parent()
+                .and_then(|p| p.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(".")
+                .to_string();
+            let class_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(filename)
+                .to_string();
+
+            packages
+                .entry(pkg_name)
+                .or_default()
+                .push(CoberturaFileData {
+                    filename: filename.to_string(),
+                    class_name,
+                    lines_covered,
+                    lines_valid,
+                    branches_covered,
+                    branches_valid,
+                    line_hits,
+                    line_branches,
+                });
+        }
+    }
+
+    if !has_totals {
+        for files in packages.values() {
+            for f in files {
+                total_lines_covered = total_lines_covered.saturating_add(f.lines_covered);
+                total_lines_valid = total_lines_valid.saturating_add(f.lines_valid);
+                total_branches_covered = total_branches_covered.saturating_add(f.branches_covered);
+                total_branches_valid = total_branches_valid.saturating_add(f.branches_valid);
+            }
+        }
+    }
+
+    let mut xml = String::new();
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    xml.push_str(
+        "<!DOCTYPE coverage SYSTEM \"http://cobertura.sourceforge.net/xml/coverage-04.dtd\">\n",
+    );
+    xml.push_str(&format!(
+        "<coverage line-rate=\"{}\" branch-rate=\"{}\" lines-covered=\"{}\" lines-valid=\"{}\" branches-covered=\"{}\" branches-valid=\"{}\" complexity=\"0\" version=\"1.9\" timestamp=\"0\">\n",
+        fmt_rate(total_lines_covered, total_lines_valid),
+        fmt_rate(total_branches_covered, total_branches_valid),
+        total_lines_covered,
+        total_lines_valid,
+        total_branches_covered,
+        total_branches_valid,
+    ));
+    xml.push_str("  <sources>\n    <source>.</source>\n  </sources>\n");
+    xml.push_str("  <packages>\n");
+
+    for (pkg_name, mut files) in packages {
+        files.sort_by(|a, b| a.filename.cmp(&b.filename));
+        let (pkg_lc, pkg_lv, pkg_bc, pkg_bv) =
+            files.iter().fold((0u64, 0u64, 0u64, 0u64), |acc, f| {
+                (
+                    acc.0.saturating_add(f.lines_covered),
+                    acc.1.saturating_add(f.lines_valid),
+                    acc.2.saturating_add(f.branches_covered),
+                    acc.3.saturating_add(f.branches_valid),
+                )
+            });
+        xml.push_str(&format!(
+            "    <package name=\"{}\" line-rate=\"{}\" branch-rate=\"{}\" complexity=\"0\">\n",
+            escape_xml_attr(&pkg_name),
+            fmt_rate(pkg_lc, pkg_lv),
+            fmt_rate(pkg_bc, pkg_bv),
+        ));
+        xml.push_str("      <classes>\n");
+        for f in &files {
+            xml.push_str(&format!(
+                "        <class name=\"{}\" filename=\"{}\" line-rate=\"{}\" branch-rate=\"{}\" complexity=\"0\">\n",
+                escape_xml_attr(&f.class_name),
+                escape_xml_attr(&f.filename),
+                fmt_rate(f.lines_covered, f.lines_valid),
+                fmt_rate(f.branches_covered, f.branches_valid),
+            ));
+            xml.push_str("          <methods/>\n");
+            xml.push_str("          <lines>\n");
+            for (&line_no, &hits) in &f.line_hits {
+                if let Some(&(bc, bv)) = f.line_branches.get(&line_no) {
+                    let pct = if bv == 0 {
+                        0u64
+                    } else {
+                        ((bc as f64 / bv as f64) * 100.0).round() as u64
+                    };
+                    xml.push_str(&format!(
+                        "            <line number=\"{line_no}\" hits=\"{hits}\" branch=\"true\" condition-coverage=\"{pct}% ({bc}/{bv})\"/>\n"
+                    ));
+                } else {
+                    xml.push_str(&format!(
+                        "            <line number=\"{line_no}\" hits=\"{hits}\" branch=\"false\"/>\n"
+                    ));
+                }
+            }
+            xml.push_str("          </lines>\n");
+            xml.push_str("        </class>\n");
+        }
+        xml.push_str("      </classes>\n");
+        xml.push_str("    </package>\n");
+    }
+
+    xml.push_str("  </packages>\n");
+    xml.push_str("</coverage>\n");
+    Ok(xml)
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditManifest {
+    pub target: String,
+    pub runner: RunnerKind,
+    pub elf: PathBuf,
+    pub profraw_inputs: Vec<PathBuf>,
+    pub profdata: PathBuf,
+    pub artifacts: GeneratedArtifacts,
+    pub summary: CoverageSummary,
+    pub thresholds: ThresholdConfig,
+    pub verdict: ThresholdVerdict,
+}
+
+pub fn render_audit_manifest_json(manifest: &AuditManifest) -> String {
+    let profraws_json: Vec<String> = manifest
+        .profraw_inputs
+        .iter()
+        .map(|p| escape_json_string(&p.display().to_string()))
+        .collect();
+    let failures_json: Vec<String> = manifest
+        .verdict
+        .failures
+        .iter()
+        .map(|f| escape_json_string(f))
+        .collect();
+
+    format!(
+        "{{\n\
+  \"schema_version\": 1,\n\
+  \"tool\": \"cargo-rustauto-cov\",\n\
+  \"target\": {},\n\
+  \"runner\": {},\n\
+  \"elf\": {},\n\
+  \"profraw_inputs\": [{}],\n\
+  \"profdata\": {},\n\
+  \"artifacts\": {{\n\
+    \"html\": {},\n\
+    \"lcov\": {},\n\
+    \"llvm_json\": {},\n\
+    \"cobertura\": {}\n\
+  }},\n\
+  \"coverage\": {{\n\
+    \"region_percent\": {},\n\
+    \"function_percent\": {},\n\
+    \"line_percent\": {},\n\
+    \"branch_percent\": {},\n\
+    \"mcdc_percent\": {}\n\
+  }},\n\
+  \"thresholds\": {{\n\
+    \"min_mcdc\": {},\n\
+    \"min_branch\": {},\n\
+    \"min_line\": {}\n\
+  }},\n\
+  \"verdict\": {{\n\
+    \"passed\": {},\n\
+    \"failures\": [{}]\n\
+  }}\n\
+}}\n",
+        escape_json_string(&manifest.target),
+        escape_json_string(manifest.runner.as_str()),
+        escape_json_string(&manifest.elf.display().to_string()),
+        profraws_json.join(", "),
+        escape_json_string(&manifest.profdata.display().to_string()),
+        fmt_opt_path(manifest.artifacts.html.as_deref()),
+        fmt_opt_path(manifest.artifacts.lcov.as_deref()),
+        fmt_opt_path(manifest.artifacts.llvm_json.as_deref()),
+        fmt_opt_path(manifest.artifacts.cobertura.as_deref()),
+        fmt_opt_f64(manifest.summary.region_pct),
+        fmt_opt_f64(manifest.summary.function_pct),
+        fmt_opt_f64(manifest.summary.line_pct),
+        fmt_opt_f64(manifest.summary.branch_pct),
+        fmt_f64(manifest.summary.mcdc_pct),
+        fmt_f64(manifest.thresholds.min_mcdc),
+        fmt_opt_f64(manifest.thresholds.min_branch),
+        fmt_opt_f64(manifest.thresholds.min_line),
+        manifest.verdict.passed,
+        failures_json.join(", "),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -1659,7 +2308,7 @@ mod tests {
         assert_eq!(cfg.target, "tricore-tc162-unknown-none-eabi");
         assert_eq!(cfg.features, vec!["streaming"]);
         assert_eq!(cfg.elf, Some(PathBuf::from("/tmp/app.elf")));
-        assert_eq!(cfg.profraw, Some(PathBuf::from("/tmp/app.profraw")));
+        assert_eq!(cfg.profraw, vec![PathBuf::from("/tmp/app.profraw")]);
         assert_eq!(cfg.reassemble_chunks, vec![PathBuf::from("/tmp/chunks")]);
         assert_eq!(cfg.runner, RunnerKind::WinIdea);
         assert_eq!(cfg.qemu_bin, "/usr/bin/qemu");
@@ -2485,5 +3134,258 @@ not valid json mentioning \"compiler-artifact\" and \"executable\":\"/bad/path\"
         assert!(json.contains("\"elf\": \"dir/app\\\"\\b.elf\""));
         assert!(json.contains("\"failures\": [\"fail:\\b\\f\\n\\r\\t\\u0002\\\"\\\\\"]"));
         assert!(json.contains("\"llvm_cov_report\": \"line1\\b\\f\\nline2\\t\\\"\\\\\""));
+    }
+
+    fn make_valid_profraw_v10_bytes() -> Vec<u8> {
+        let mut payload = vec![0u8; 192];
+        payload[0..8].copy_from_slice(&PROF_RAW_MAGIC_32.to_le_bytes());
+        payload[8..16].copy_from_slice(&PROF_RAW_VERSION.to_le_bytes());
+        payload[24..32].copy_from_slice(&1u64.to_le_bytes());
+        payload[40..48].copy_from_slice(&4u64.to_le_bytes());
+        payload[56..64].copy_from_slice(&2u64.to_le_bytes());
+        payload[72..80].copy_from_slice(&16u64.to_le_bytes());
+        payload
+    }
+
+    #[test]
+    fn parse_args_supports_multi_profraw_dirs_formats_and_audit_bundle() {
+        let args = svec(&[
+            "--profraw",
+            "/tmp/b.profraw",
+            "--profraw=/tmp/a.profraw",
+            "--profraw-dir",
+            "/tmp/dir1",
+            "--profraw-dir=/tmp/dir2",
+            "--format",
+            "html",
+            "--format=lcov,cobertura",
+            "--format",
+            "llvm-json",
+            "--format",
+            "html",
+            "--audit-bundle",
+            "/tmp/audit-out",
+        ]);
+        let cfg = parse_args(&args).unwrap().unwrap();
+        assert_eq!(
+            cfg.profraw,
+            vec![
+                PathBuf::from("/tmp/b.profraw"),
+                PathBuf::from("/tmp/a.profraw")
+            ]
+        );
+        assert_eq!(
+            cfg.profraw_dirs,
+            vec![PathBuf::from("/tmp/dir1"), PathBuf::from("/tmp/dir2")]
+        );
+        assert_eq!(
+            cfg.formats,
+            vec![
+                ReportFormat::Html,
+                ReportFormat::Lcov,
+                ReportFormat::Cobertura,
+                ReportFormat::LlvmJson,
+            ]
+        );
+        assert_eq!(cfg.audit_bundle, Some(PathBuf::from("/tmp/audit-out")));
+
+        assert!(
+            parse_args(&svec(&["--format", "xml"]))
+                .unwrap_err()
+                .contains("unknown report format")
+        );
+        assert!(
+            parse_args(&svec(&["--format", "html,"]))
+                .unwrap_err()
+                .contains("unknown report format")
+        );
+    }
+
+    #[test]
+    fn collect_and_validate_profraw_inputs_lexical_order_and_errors() {
+        let tmp = env::temp_dir().join("rustauto_cov_multi_profraw_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let dir_a = tmp.join("suite_a");
+        let dir_empty = tmp.join("empty_dir");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_empty).unwrap();
+
+        let valid_bytes = make_valid_profraw_v10_bytes();
+        let p_z = dir_a.join("z_run.profraw");
+        let p_a = dir_a.join("a_run.profraw");
+        let p_explicit = tmp.join("m_explicit.profraw");
+        let p_ignored = dir_a.join("notes.txt");
+        fs::write(&p_z, &valid_bytes).unwrap();
+        fs::write(&p_a, &valid_bytes).unwrap();
+        fs::write(&p_explicit, &valid_bytes).unwrap();
+        fs::write(&p_ignored, b"not a profraw").unwrap();
+
+        let collected = collect_profraw_inputs(
+            &[p_explicit.clone(), p_a.clone()],
+            std::slice::from_ref(&dir_a),
+        )
+        .unwrap();
+        assert_eq!(
+            collected,
+            vec![p_explicit.clone(), p_a.clone(), p_z.clone()]
+        );
+        assert_eq!(validate_profraw_files(&collected).unwrap().len(), 3);
+
+        // Empty --profraw-dir fails with a clear error before llvm-profdata
+        let err_empty = collect_profraw_inputs(&[], std::slice::from_ref(&dir_empty)).unwrap_err();
+        assert!(err_empty.contains("no .profraw files found"), "{err_empty}");
+
+        // Corrupted .profraw header fails validation
+        let p_bad = tmp.join("corrupt.profraw");
+        fs::write(&p_bad, vec![0xDEu8; 192]).unwrap();
+        let err_bad = validate_profraw_files(&[p_a.clone(), p_bad]).unwrap_err();
+        assert!(
+            err_bad.contains("invalid LLVM Raw Profile magic"),
+            "{err_bad}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn llvm_json_to_cobertura_xml_translates_rates_lines_branches_and_escapes() {
+        let sample_llvm_json = r#"{
+  "type": "llvm.coverage.json.export",
+  "version": "2.0.1",
+  "data": [
+    {
+      "files": [
+        {
+          "filename": "tests/mcdc/mcdc_safety.rs",
+          "segments": [
+            [9, 1, 4, true, true, false],
+            [10, 5, 4, true, true, false],
+            [11, 9, 2, true, true, false],
+            [13, 9, 2, true, true, false],
+            [14, 5, 0, false, false, false]
+          ],
+          "branches": [
+            [10, 8, 10, 21, 3, 1, 0, 0, 4],
+            [10, 26, 10, 39, 1, 2, 0, 0, 4],
+            [10, 43, 10, 63, 1, 1, 0, 0, 4]
+          ],
+          "summary": {
+            "lines": { "count": 4, "covered": 4, "percent": 100.0 },
+            "branches": { "count": 6, "covered": 6, "notcovered": 0, "percent": 100.0 }
+          }
+        },
+        {
+          "filename": "src/aux&<check>.rs",
+          "segments": [
+            [5, 1, 1, true, true, false],
+            [6, 5, 0, true, true, false]
+          ],
+          "branches": [
+            [5, 4, 5, 12, 1, 0, 0, 0, 4]
+          ],
+          "summary": {
+            "lines": { "count": 2, "covered": 1, "percent": 50.0 },
+            "branches": { "count": 2, "covered": 1, "notcovered": 1, "percent": 50.0 }
+          }
+        }
+      ],
+      "totals": {
+        "lines": { "count": 6, "covered": 5, "percent": 83.33333333333334 },
+        "branches": { "count": 8, "covered": 7, "notcovered": 1, "percent": 87.5 }
+      }
+    }
+  ]
+}"#;
+        let xml = llvm_json_to_cobertura_xml(sample_llvm_json).unwrap();
+        assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+        assert!(xml.contains("line-rate=\"0.833333\""), "{xml}");
+        assert!(xml.contains("branch-rate=\"0.875000\""), "{xml}");
+        assert!(
+            xml.contains("lines-covered=\"5\" lines-valid=\"6\""),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("branches-covered=\"7\" branches-valid=\"8\""),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(
+                "<line number=\"10\" hits=\"4\" branch=\"true\" condition-coverage=\"100% (6/6)\"/>"
+            ),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(
+                "<line number=\"5\" hits=\"1\" branch=\"true\" condition-coverage=\"50% (1/2)\"/>"
+            ),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("filename=\"src/aux&amp;&lt;check&gt;.rs\""),
+            "{xml}"
+        );
+
+        assert!(llvm_json_to_cobertura_xml("not json").is_err());
+        assert!(llvm_json_to_cobertura_xml("{}").is_err());
+    }
+
+    #[test]
+    fn render_audit_manifest_json_emits_valid_parseable_manifest() {
+        let manifest = AuditManifest {
+            target: DEFAULT_TARGET.to_string(),
+            runner: RunnerKind::None,
+            elf: PathBuf::from("build/mcdc/app.elf"),
+            profraw_inputs: vec![
+                PathBuf::from("build/mcdc/a.profraw"),
+                PathBuf::from("build/mcdc/b.profraw"),
+            ],
+            profdata: PathBuf::from("build/bundle/coverage.profdata"),
+            artifacts: GeneratedArtifacts {
+                html: Some(PathBuf::from("build/bundle/html/index.html")),
+                lcov: Some(PathBuf::from("build/bundle/coverage.info")),
+                llvm_json: Some(PathBuf::from("build/bundle/coverage.llvm.json")),
+                cobertura: Some(PathBuf::from("build/bundle/cobertura.xml")),
+            },
+            summary: CoverageSummary {
+                region_pct: Some(100.0),
+                function_pct: Some(100.0),
+                line_pct: Some(100.0),
+                branch_pct: Some(100.0),
+                mcdc_pct: 100.0,
+            },
+            thresholds: ThresholdConfig::default(),
+            verdict: ThresholdVerdict {
+                passed: true,
+                failures: Vec::new(),
+            },
+        };
+        let rendered = render_audit_manifest_json(&manifest);
+        let parsed = parse_json(&rendered).expect("manifest JSON must parse cleanly");
+        let obj = parsed.as_object().unwrap();
+        assert_eq!(
+            obj.get("target").and_then(JsonValue::as_str),
+            Some(DEFAULT_TARGET)
+        );
+        assert_eq!(
+            obj.get("profraw_inputs")
+                .and_then(JsonValue::as_array)
+                .unwrap()
+                .len(),
+            2
+        );
+        let artifacts = obj.get("artifacts").and_then(JsonValue::as_object).unwrap();
+        assert_eq!(
+            artifacts.get("html").and_then(JsonValue::as_str),
+            Some("build/bundle/html/index.html")
+        );
+        assert_eq!(
+            artifacts.get("cobertura").and_then(JsonValue::as_str),
+            Some("build/bundle/cobertura.xml")
+        );
+        let verdict = obj.get("verdict").and_then(JsonValue::as_object).unwrap();
+        assert_eq!(
+            verdict.get("passed").and_then(JsonValue::as_bool),
+            Some(true)
+        );
     }
 }
