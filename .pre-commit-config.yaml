@@ -3,9 +3,9 @@ repos:
     rev: v6.0.0
     hooks:
       - id: trailing-whitespace
-        exclude: ^patches/
+        exclude: ^(patches|tests/mcdc/target)/
       - id: end-of-file-fixer
-        exclude: ^patches/
+        exclude: ^(patches|tests/mcdc/target)/
       - id: check-yaml
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
@@ -13,19 +13,19 @@ repos:
     hooks:
       - id: ruff-check
         args: [--select, "E4,E7,E9,F"]
-        files: ^scripts/
+        files: ^(scripts|tests)/
 
   - repo: https://github.com/shellcheck-py/shellcheck-py
     rev: v0.11.0.1
     hooks:
       - id: shellcheck
-        files: ^scripts/.*\.sh$
+        files: ^(scripts/.*\.sh|examples/cargo-c-ffi-demo/build-native\.sh)$
 
   - repo: local
     hooks:
       - id: cargo-fmt
-        name: cargo fmt --all -- --check
-        entry: cargo fmt --all -- --check
+        name: make fmt-check
+        entry: make fmt-check
         language: system
         types: [rust]
         pass_filenames: false

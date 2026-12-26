@@ -1,5 +1,9 @@
 import os
+import shutil
+
 import lit.formats
+
+config = globals()["config"]
 
 config.name = "RustAuto"
 config.test_format = lit.formats.ShTest(True)
@@ -19,7 +23,6 @@ config.substitutions.append(("%llc", tool("llc")))
 config.substitutions.append(("%llvm-mc", tool("llvm-mc")))
 config.substitutions.append(("%llvm-objdump", tool("llvm-objdump")))
 config.substitutions.append(("%lld", tool("lld")))
-import shutil
 fc = tool("FileCheck")
 if not os.path.exists(fc):
     fc = shutil.which("FileCheck") or shutil.which("FileCheck-22") or "/usr/lib/llvm-22/bin/FileCheck"

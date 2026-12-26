@@ -16,6 +16,7 @@ This guide documents how to run every RustAuto CI check group locally—includin
   Optional host linters used by `make lint` (also checked in `scripts/check-env.sh`):
   - `ruff` (`0.17.6`)
   - `shellcheck` (`shellcheck-py==0.11.0.1` or system `shellcheck`)
+  - `pyyaml` (`pyyaml==6.0.2`, required by `scripts/check-hygiene.py`)
   - `pre-commit`
 - **Host verification (`make all`)**: LLVM 22 (`llvm-tblgen-22`, `llvm-dwarfdump-22`), `binutils`, `qemu-system-misc` (`qemu-system-tricore`), `gdb-multiarch`, `cmake`, `python3`, and Rust `1.100.1`.
 - **Full compiler & validation suites**: Require pinned upstream LLVM 22.1.8 and Rust 1.100.1 sources (~40+ GiB free disk space):
@@ -31,13 +32,13 @@ This guide documents how to run every RustAuto CI check group locally—includin
 Run these commands before opening or updating a pull request:
 
 ```bash
-# Format all workspace Rust crates in place
+# Format all workspace and standalone Rust crates in place
 make fmt
 
-# Check Rust formatting without modifying files
+# Check Rust formatting across workspace and standalone crates without modifying files
 make fmt-check
 
-# Run the full CI lint suite locally (rustfmt, clippy, ruff, shellcheck)
+# Run the full CI lint suite locally (rustfmt, clippy, ruff, shellcheck, file hygiene)
 make lint
 
 # Run all pre-commit hooks across the repository
@@ -46,10 +47,11 @@ pre-commit run --all-files
 
 `make lint` runs the exact checks enforced by the `lint` job in `.github/workflows/rustauto-ci.yml`:
 
-1. `cargo fmt --all -- --check`
+1. `make fmt-check` (`cargo fmt --all -- --check` plus the 8 standalone `Cargo.toml` manifests)
 2. `cargo clippy --workspace --all-targets -- -D warnings`
-3. `ruff check --select E4,E7,E9,F scripts/`
-4. `shellcheck scripts/*.sh`
+3. `ruff check --select E4,E7,E9,F scripts/ tests/`
+4. `shellcheck scripts/*.sh examples/cargo-c-ffi-demo/build-native.sh`
+5. `python3 scripts/check-hygiene.py` (trailing whitespace, EOF newlines excluding `patches/` and `tests/mcdc/target/`, and YAML validation)
 
 ### 2. Host Fast Verification (`host-fast`)
 
