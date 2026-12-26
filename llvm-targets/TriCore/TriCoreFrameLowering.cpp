@@ -12,6 +12,7 @@
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/IR/Function.h"
+#include "llvm/MC/MCDwarf.h"
 
 using namespace llvm;
 
@@ -90,12 +91,26 @@ void TriCoreFrameLowering::emitPrologue(MachineFunction &MF,
   MachineFrameInfo &MFI = MF.getFrameInfo();
   uint64_t StackSize = MFI.getStackSize();
   bool UseFP = hasFP(MF);
+  const bool NeedsCFI = MF.needsFrameMoves();
+  const TargetRegisterInfo *TRI = ST.getRegisterInfo();
+  auto emitCFI = [&](MachineBasicBlock::iterator Pos, const DebugLoc &CfiDL,
+                     MCCFIInstruction &&Inst) {
+    unsigned CFIIndex = MF.addFrameInst(std::move(Inst));
+    BuildMI(MBB, Pos, CfiDL, TII->get(TargetOpcode::CFI_INSTRUCTION))
+        .addCFIIndex(CFIIndex);
+  };
 
   // Set up A14 frame pointer pointing to entry SP before adjusting A10.
-  // Hardware CSA automatically saves/restores A14 across call/ret.
-  if (UseFP)
+  // Hardware CSA automatically saves/restores A14 across call/ret, so no
+  // .cfi_offset spill rules are emitted for upper-context registers.
+  if (UseFP) {
     BuildMI(MBB, MBBI, DL, TII->get(TriCore::MOV_AA16), TriCore::A14)
         .addReg(TriCore::A10);
+    if (NeedsCFI)
+      emitCFI(MBBI, DL,
+              MCCFIInstruction::createDefCfaRegister(
+                  nullptr, TRI->getDwarfRegNum(TriCore::A14, true)));
+  }
 
   if (StackSize == 0)
     return;
@@ -103,10 +118,14 @@ void TriCoreFrameLowering::emitPrologue(MachineFunction &MF,
   if (StackSize <= 255) {
     BuildMI(MBB, MBBI, DL, TII->get(TriCore::SUB_A16_sp))
         .addImm(static_cast<int64_t>(StackSize));
-    return;
+  } else {
+    emitStackAdjustment(MBB, MBBI, DL, TII, -static_cast<int64_t>(StackSize));
   }
 
-  emitStackAdjustment(MBB, MBBI, DL, TII, -static_cast<int64_t>(StackSize));
+  if (NeedsCFI && !UseFP)
+    emitCFI(MBBI, DL,
+            MCCFIInstruction::cfiDefCfaOffset(nullptr,
+                                              static_cast<int>(StackSize)));
 }
 
 void TriCoreFrameLowering::emitEpilogue(MachineFunction &MF,
@@ -118,6 +137,16 @@ void TriCoreFrameLowering::emitEpilogue(MachineFunction &MF,
 
   MachineFrameInfo &MFI = MF.getFrameInfo();
   uint64_t StackSize = MFI.getStackSize();
+  const bool UseFP = hasFP(MF);
+  const bool NeedsCFI = MF.needsFrameMoves();
+  const TargetRegisterInfo *TRI = ST.getRegisterInfo();
+  auto emitCFI = [&](MachineBasicBlock::iterator Pos, const DebugLoc &CfiDL,
+                     MCCFIInstruction &&Inst) {
+    unsigned CFIIndex = MF.addFrameInst(std::move(Inst));
+    BuildMI(MBB, Pos, CfiDL, TII->get(TargetOpcode::CFI_INSTRUCTION))
+        .addCFIIndex(CFIIndex);
+  };
+
   // Hardware `ret`/`rfe`/`rfh` unconditionally restores upper-context A10 (SP)
   // and A14 (FP) from the CSA pool, so explicit epilogue SP restoration is
   // only needed for non-CSA-restoring terminators.
@@ -125,12 +154,23 @@ void TriCoreFrameLowering::emitEpilogue(MachineFunction &MF,
       MBBI != MBB.end() && (MBBI->getOpcode() == TriCore::RET16 ||
                             MBBI->getOpcode() == TriCore::RFE16 ||
                             MBBI->getOpcode() == TriCore::RFH32);
-  if (!HardwareRestoresSP) {
-    if (hasFP(MF)) {
+  bool NeedRestoreCFIState = false;
+  if (!HardwareRestoresSP && (UseFP || StackSize != 0)) {
+    if (NeedsCFI && std::next(MBB.getIterator()) != MF.end()) {
+      emitCFI(MBBI, DL, MCCFIInstruction::createRememberState(nullptr));
+      NeedRestoreCFIState = true;
+    }
+    if (UseFP) {
       BuildMI(MBB, MBBI, DL, TII->get(TriCore::MOV_AA16), TriCore::A10)
           .addReg(TriCore::A14);
-    } else if (StackSize != 0) {
+      if (NeedsCFI)
+        emitCFI(MBBI, DL,
+                MCCFIInstruction::createDefCfaRegister(
+                    nullptr, TRI->getDwarfRegNum(TriCore::A10, true)));
+    } else {
       emitStackAdjustment(MBB, MBBI, DL, TII, static_cast<int64_t>(StackSize));
+      if (NeedsCFI)
+        emitCFI(MBBI, DL, MCCFIInstruction::cfiDefCfaOffset(nullptr, 0));
     }
   }
 
@@ -144,6 +184,9 @@ void TriCoreFrameLowering::emitEpilogue(MachineFunction &MF,
       MBBI->eraseFromParent();
     }
   }
+
+  if (NeedRestoreCFIState)
+    emitCFI(MBB.end(), DL, MCCFIInstruction::createRestoreState(nullptr));
 }
 
 MachineBasicBlock::iterator

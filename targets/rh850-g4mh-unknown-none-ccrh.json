@@ -14,6 +14,12 @@
   "executables": true,
   "linker": "rust-lld",
   "linker-flavor": "gnu-lld",
+  "post-link-args": {
+    "gnu-lld": [
+      "-z",
+      "dead-reloc-in-nonalloc=.debug_info=0xffffffff"
+    ]
+  },
   "panic-strategy": "abort",
   "relocation-model": "static",
   "max-atomic-width": 32,

@@ -1225,10 +1225,10 @@ index 2d7cd049e..7a6fa48e0 100644
              | Arch::Other(_) => return None,
 diff --git a/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_none_ccrh.rs b/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_none_ccrh.rs
 new file mode 100644
-index 000000000..482f15b0e
+index 000000000..207d7fed5
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_none_ccrh.rs
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,42 @@
 +use crate::spec::{
 +    Arch, Cc, LinkSelfContainedDefault, LinkerFlavor, Lld, LlvmAbi, PanicStrategy, RelocModel,
 +    Target, TargetMetadata, TargetOptions,
@@ -1252,6 +1252,13 @@ index 000000000..482f15b0e
 +            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
 +            linker: Some("rust-lld".into()),
 +            link_self_contained: LinkSelfContainedDefault::True,
++            post_link_args: TargetOptions::link_args(
++                LinkerFlavor::Gnu(Cc::No, Lld::No),
++                &[
++                    "-z",
++                    "dead-reloc-in-nonalloc=.debug_info=0xffffffff",
++                ],
++            ),
 +            cpu: "rh850g3m".into(),
 +            features: "+g3m,+fpu".into(),
 +            llvm_abiname: LlvmAbi::Ccrh,
@@ -1266,10 +1273,10 @@ index 000000000..482f15b0e
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_none_eabi.rs b/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_none_eabi.rs
 new file mode 100644
-index 000000000..64d2b7441
+index 000000000..414164ba1
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/rh850_g3m_unknown_none_eabi.rs
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,41 @@
 +use crate::spec::{
 +    Arch, Cc, LinkSelfContainedDefault, LinkerFlavor, Lld, PanicStrategy, RelocModel, Target,
 +    TargetMetadata, TargetOptions,
@@ -1293,6 +1300,13 @@ index 000000000..64d2b7441
 +            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
 +            linker: Some("rust-lld".into()),
 +            link_self_contained: LinkSelfContainedDefault::True,
++            post_link_args: TargetOptions::link_args(
++                LinkerFlavor::Gnu(Cc::No, Lld::No),
++                &[
++                    "-z",
++                    "dead-reloc-in-nonalloc=.debug_info=0xffffffff",
++                ],
++            ),
 +            cpu: "rh850g3m".into(),
 +            features: "+g3m,+fpu".into(),
 +            max_atomic_width: Some(32),
@@ -1357,10 +1371,10 @@ index 000000000..253b7eb91
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_none_ccrh.rs b/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_none_ccrh.rs
 new file mode 100644
-index 000000000..9a99f4429
+index 000000000..e47750d67
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_none_ccrh.rs
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,42 @@
 +use crate::spec::{
 +    Arch, Cc, LinkSelfContainedDefault, LinkerFlavor, Lld, LlvmAbi, PanicStrategy, RelocModel,
 +    Target, TargetMetadata, TargetOptions,
@@ -1384,6 +1398,13 @@ index 000000000..9a99f4429
 +            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
 +            linker: Some("rust-lld".into()),
 +            link_self_contained: LinkSelfContainedDefault::True,
++            post_link_args: TargetOptions::link_args(
++                LinkerFlavor::Gnu(Cc::No, Lld::No),
++                &[
++                    "-z",
++                    "dead-reloc-in-nonalloc=.debug_info=0xffffffff",
++                ],
++            ),
 +            cpu: "rh850g4mh".into(),
 +            features: "+g4mh,+fpu,+hv".into(),
 +            llvm_abiname: LlvmAbi::Ccrh,
@@ -1398,10 +1419,10 @@ index 000000000..9a99f4429
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_none_eabi.rs b/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_none_eabi.rs
 new file mode 100644
-index 000000000..d86eedb8c
+index 000000000..f07971213
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/rh850_g4mh_unknown_none_eabi.rs
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,41 @@
 +use crate::spec::{
 +    Arch, Cc, LinkSelfContainedDefault, LinkerFlavor, Lld, PanicStrategy, RelocModel, Target,
 +    TargetMetadata, TargetOptions,
@@ -1425,6 +1446,13 @@ index 000000000..d86eedb8c
 +            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
 +            linker: Some("rust-lld".into()),
 +            link_self_contained: LinkSelfContainedDefault::True,
++            post_link_args: TargetOptions::link_args(
++                LinkerFlavor::Gnu(Cc::No, Lld::No),
++                &[
++                    "-z",
++                    "dead-reloc-in-nonalloc=.debug_info=0xffffffff",
++                ],
++            ),
 +            cpu: "rh850g4mh".into(),
 +            features: "+g4mh,+fpu,+hv".into(),
 +            max_atomic_width: Some(32),
@@ -1489,10 +1517,10 @@ index 000000000..074ecc600
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/tricore_tc162_unknown_none_eabi.rs b/compiler/rustc_target/src/spec/targets/tricore_tc162_unknown_none_eabi.rs
 new file mode 100644
-index 000000000..eba2049d9
+index 000000000..bb92f3921
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/tricore_tc162_unknown_none_eabi.rs
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,41 @@
 +use crate::spec::{
 +    Arch, Cc, LinkSelfContainedDefault, LinkerFlavor, Lld, PanicStrategy, RelocModel, Target,
 +    TargetMetadata, TargetOptions,
@@ -1516,6 +1544,13 @@ index 000000000..eba2049d9
 +            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
 +            linker: Some("rust-lld".into()),
 +            link_self_contained: LinkSelfContainedDefault::True,
++            post_link_args: TargetOptions::link_args(
++                LinkerFlavor::Gnu(Cc::No, Lld::No),
++                &[
++                    "-z",
++                    "dead-reloc-in-nonalloc=.debug_info=0xffffffff",
++                ],
++            ),
 +            cpu: "tc37x".into(),
 +            features: "+tc162,+fpu".into(),
 +            max_atomic_width: Some(32),
@@ -1580,10 +1615,10 @@ index 000000000..48e141fc4
 +}
 diff --git a/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_none_eabi.rs b/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_none_eabi.rs
 new file mode 100644
-index 000000000..57bc11287
+index 000000000..5a0076504
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/tricore_tc18_unknown_none_eabi.rs
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,41 @@
 +use crate::spec::{
 +    Arch, Cc, LinkSelfContainedDefault, LinkerFlavor, Lld, PanicStrategy, RelocModel, Target,
 +    TargetMetadata, TargetOptions,
@@ -1607,6 +1642,13 @@ index 000000000..57bc11287
 +            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
 +            linker: Some("rust-lld".into()),
 +            link_self_contained: LinkSelfContainedDefault::True,
++            post_link_args: TargetOptions::link_args(
++                LinkerFlavor::Gnu(Cc::No, Lld::No),
++                &[
++                    "-z",
++                    "dead-reloc-in-nonalloc=.debug_info=0xffffffff",
++                ],
++            ),
 +            cpu: "tc49x".into(),
 +            features: "+tc18,+fpu,+dfpu,+hv".into(),
 +            max_atomic_width: Some(32),

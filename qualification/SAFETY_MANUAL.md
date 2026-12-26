@@ -32,7 +32,7 @@ Safety-related projects **MUST**:
 4. Enable reproducible and stack-budget metadata flags in safety releases:
    - `--remap-path-prefix=$(pwd)=/src` (bit-identical output verified via `cmp -s`)
    - `-Z emit-stack-sizes` (`.stack_sizes` emission for static worst-case stack budgeting)
-5. Emit DWARF debug info (`-g`) during integration builds and run `llvm-dwarfdump --verify` cleanly against linked ELFs before debugger import (**Infineon ADS / winIDEA / TRACE32 / UDE** and **Renesas CS+ / e² studio**). For `*-unknown-rustauto-eabi` `std` builds using `--gc-sections`, pass `-C link-arg=-z -C link-arg=dead-reloc-in-nonalloc=.debug_info=0xffffffff` so discarded monomorphizations emit valid DWARF tombstones.
+5. Emit DWARF debug info (`-g`) during integration builds and run `llvm-dwarfdump --verify` cleanly against linked ELFs before debugger import (**Infineon ADS / winIDEA / TRACE32 / UDE** and **Renesas CS+ / e² studio**). All RustAuto targets (`*-unknown-none-eabi`, `*-unknown-none-ccrh`, and `*-unknown-rustauto-eabi`) pass `-z dead-reloc-in-nonalloc=.debug_info=0xffffffff` by default in `post_link_args` so `--gc-sections` emits valid `0xffffffff` DWARF tombstones for discarded functions without manual `-C link-arg` flags, and TriCore emits `.debug_frame` CFA rules (`A10` offsets and `A14` dynamic-alloca frame-pointer transitions) for accurate stack-local inspection.
 
 ### Automated Build-Time Enforcement (`rustauto-safety-check`)
 
