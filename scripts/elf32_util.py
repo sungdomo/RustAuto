@@ -22,6 +22,8 @@ ELFDATA2LSB = 1
 
 PT_LOAD = 1
 SHT_SYMTAB = 2
+SHT_RELA = 4
+SHT_REL = 9
 
 EM_V800 = 36
 EM_TRICORE = 44
@@ -30,6 +32,7 @@ ELF32_EHDR_SIZE = 52
 ELF32_PHDR_SIZE = 32
 ELF32_SHDR_SIZE = 40
 ELF32_SYM_SIZE = 16
+ELF32_REL_SIZE = 8
 
 # Explicit target RAM profiles: each maps a profile name to allowed (lo, hi)
 # half-open address windows [lo, hi).
@@ -268,29 +271,71 @@ class Elf32:
                 )
         return segs
 
-    def _iter_symtab(self) -> Iterable[tuple[str, int, int]]:
+    def _read_symtab(self, sym_sh: SectionHeader) -> list[tuple[str, int, int]]:
+        """Decode all entries in a single SHT_SYMTAB section, preserving positional indices."""
         shdrs = self.section_headers()
+        if (
+            sym_sh.sh_type != SHT_SYMTAB
+            or sym_sh.sh_entsize < ELF32_SYM_SIZE
+            or sym_sh.sh_link >= len(shdrs)
+        ):
+            return []
+        str_sh = shdrs[sym_sh.sh_link]
+        strtab = self.data[str_sh.sh_offset : str_sh.sh_offset + str_sh.sh_size]
+        entries: list[tuple[str, int, int]] = []
+        sec_end = sym_sh.sh_offset + sym_sh.sh_size
+        limit = min(sec_end, len(self.data))
+        for pos in range(sym_sh.sh_offset, limit, sym_sh.sh_entsize):
+            if pos + sym_sh.sh_entsize > limit:
+                break
+            st_name, st_value, st_size, _st_info, _st_other, _st_shndx = (
+                struct.unpack_from("<IIIBBH", self.data, pos)
+            )
+            name = ""
+            if st_name < len(strtab):
+                end = strtab.find(b"\x00", st_name)
+                if end != -1:
+                    name = strtab[st_name:end].decode("utf-8", errors="ignore")
+            entries.append((name, st_value, st_size))
+        return entries
+
+    def _iter_symtab(self) -> Iterable[tuple[str, int, int]]:
+        for sh in self.section_headers():
+            if sh.sh_type != SHT_SYMTAB:
+                continue
+            for name, st_value, st_size in self._read_symtab(sh):
+                if name:
+                    yield name, st_value, st_size
+
+    def relocation_symbols(self) -> set[str]:
+        """Return non-empty symbol names referenced by SHT_REL and SHT_RELA sections."""
+        shdrs = self.section_headers()
+        symtabs: dict[int, list[tuple[str, int, int]]] = {}
+        reloc_syms: set[str] = set()
         for sh in shdrs:
             if (
-                sh.sh_type != SHT_SYMTAB
-                or sh.sh_entsize != ELF32_SYM_SIZE
+                sh.sh_type not in (SHT_REL, SHT_RELA)
+                or sh.sh_entsize < ELF32_REL_SIZE
                 or sh.sh_link >= len(shdrs)
             ):
                 continue
-            str_sh = shdrs[sh.sh_link]
-            strtab = self.data[str_sh.sh_offset : str_sh.sh_offset + str_sh.sh_size]
-            for pos in range(sh.sh_offset, sh.sh_offset + sh.sh_size, ELF32_SYM_SIZE):
-                if pos + ELF32_SYM_SIZE > len(self.data):
+            if sh.sh_link not in symtabs:
+                symtabs[sh.sh_link] = self._read_symtab(shdrs[sh.sh_link])
+            symtab = symtabs[sh.sh_link]
+            if not symtab:
+                continue
+            sec_end = sh.sh_offset + sh.sh_size
+            limit = min(sec_end, len(self.data))
+            for pos in range(sh.sh_offset, limit, sh.sh_entsize):
+                if pos + sh.sh_entsize > limit:
                     break
-                st_name, st_value, st_size, _st_info, _st_other, _st_shndx = (
-                    struct.unpack_from("<IIIBBH", self.data, pos)
-                )
-                if st_name < len(strtab):
-                    end = strtab.find(b"\x00", st_name)
-                    if end != -1:
-                        name = strtab[st_name:end].decode("utf-8", errors="ignore")
-                        if name:
-                            yield name, st_value, st_size
+                _r_offset, r_info = struct.unpack_from("<II", self.data, pos)
+                sym_idx = r_info >> 8
+                if sym_idx < len(symtab):
+                    sym_name = symtab[sym_idx][0]
+                    if sym_name:
+                        reloc_syms.add(sym_name)
+        return reloc_syms
 
     def symbols(
         self,

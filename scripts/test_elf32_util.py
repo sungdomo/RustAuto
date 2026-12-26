@@ -30,16 +30,19 @@ def build_synthetic_elf32(
     segments: list[tuple[int, int, bytes, int]] | None = None,
     sections: list[tuple[str, int, bytes]] | None = None,
     symbols: list[tuple[str, int, int]] | None = None,
+    relocations: list[tuple[str, int, bytes, int]] | None = None,
 ) -> bytes:
     """Build a minimal valid (or intentionally malformed) ELF32 binary.
 
     ``segments`` entries are ``(p_type, p_paddr, payload_bytes, p_memsz)``.
     ``sections`` entries are ``(name, sh_type, content_bytes)``.
     ``symbols`` entries are ``(name, st_value, st_size)``.
+    ``relocations`` entries are ``(name, sh_type, content_bytes, sh_entsize)``.
     """
     segments = list(segments or [])
     sections = list(sections or [])
     symbols = list(symbols or [])
+    relocations = list(relocations or [])
 
     ehdr_size = 52
     phdr_size = 32
@@ -79,12 +82,16 @@ def build_synthetic_elf32(
         cursor += len(content)
         sh_entries.append((sh_name, sh_type, 0, 0, sh_offset, len(content), 0, 0, 1, 0))
 
+    symtab_idx = 0
     if symbols:
         strtab = bytearray(b"\x00")
         symtab = bytearray(b"\x00" * 16)  # STN_UNDEF
         for sym_name, st_value, st_size in symbols:
-            st_name = len(strtab)
-            strtab.extend(sym_name.encode("utf-8") + b"\x00")
+            if sym_name:
+                st_name = len(strtab)
+                strtab.extend(sym_name.encode("utf-8") + b"\x00")
+            else:
+                st_name = 0
             symtab.extend(struct.pack("<IIIBBH", st_name, st_value, st_size, 0x12, 0, 1))
 
         strtab_idx = len(sh_entries)
@@ -95,6 +102,7 @@ def build_synthetic_elf32(
             (add_shstr(".strtab"), 3, 0, 0, strtab_off, len(strtab), 0, 0, 1, 0)
         )
 
+        symtab_idx = len(sh_entries)
         symtab_off = cursor
         sec_blobs.extend(symtab)
         cursor += len(symtab)
@@ -110,6 +118,25 @@ def build_synthetic_elf32(
                 1,
                 4,
                 16,
+            )
+        )
+
+    for rel_name, rel_type, rel_content, rel_entsize in relocations:
+        rel_off = cursor
+        sec_blobs.extend(rel_content)
+        cursor += len(rel_content)
+        sh_entries.append(
+            (
+                add_shstr(rel_name),
+                rel_type,
+                0,
+                0,
+                rel_off,
+                len(rel_content),
+                symtab_idx,
+                0,
+                4,
+                rel_entsize,
             )
         )
 
@@ -762,6 +789,212 @@ class TestElf32Util(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(proc.returncode, 0)
+
+    def test_relocation_symbols_rel_rela_unnamed_and_out_of_range(self) -> None:
+        # Positional indices in .symtab:
+        # 0: STN_UNDEF (""), 1: "", 2: "__STACK_BEGIN", 3: "", 4: "__copy_table", 5: "_SMALL_DATA_"
+        symbols = [
+            ("", 0, 0),
+            ("__STACK_BEGIN", 0x70006000, 0),
+            ("", 0, 0),
+            ("__copy_table", 0x80000140, 0),
+            ("_SMALL_DATA_", 0x70000000, 0),
+        ]
+        rel_entries = b"".join(
+            [
+                struct.pack("<II", 0x00, (0 << 8) | 1),   # STN_UNDEF -> ignored
+                struct.pack("<II", 0x04, (1 << 8) | 1),   # unnamed entry -> ignored
+                struct.pack("<II", 0x08, (2 << 8) | 1),   # __STACK_BEGIN
+                struct.pack("<II", 0x0C, (99 << 8) | 1),  # out-of-range -> ignored
+            ]
+        )
+        rela_entries = b"".join(
+            [
+                struct.pack("<IIi", 0x10, (3 << 8) | 2, 0),    # unnamed entry -> ignored
+                struct.pack("<IIi", 0x14, (4 << 8) | 2, 4),    # __copy_table
+                struct.pack("<IIi", 0x18, (5 << 8) | 2, -4),   # _SMALL_DATA_
+                struct.pack("<IIi", 0x1C, (42 << 8) | 2, 0),   # out-of-range -> ignored
+            ]
+        )
+        raw = build_synthetic_elf32(
+            symbols=symbols,
+            relocations=[
+                (".rel.text", elf32_util.SHT_REL, rel_entries, elf32_util.ELF32_REL_SIZE),
+                (".rela.text", elf32_util.SHT_RELA, rela_entries, 12),
+            ],
+        )
+        elf = elf32_util.parse_elf32_bytes(raw)
+        self.assertEqual(
+            elf.relocation_symbols(),
+            {"__STACK_BEGIN", "__copy_table", "_SMALL_DATA_"},
+        )
+        self.assertEqual(
+            elf.symbols(),
+            {
+                "__STACK_BEGIN": 0x70006000,
+                "__copy_table": 0x80000140,
+                "_SMALL_DATA_": 0x70000000,
+            },
+        )
+
+    def test_relocation_symbols_truncated_and_malformed_tables(self) -> None:
+        # 1. Relocation section with trailing partial entry (12 bytes for entsize=8)
+        rel_partial = struct.pack("<II", 0x0, (1 << 8) | 1) + b"\xaa\xbb\xcc\xdd"
+        raw_partial = build_synthetic_elf32(
+            symbols=[("alpha", 0x1000, 4)],
+            relocations=[(".rel.text", elf32_util.SHT_REL, rel_partial, 8)],
+        )
+        self.assertEqual(
+            elf32_util.parse_elf32_bytes(raw_partial).relocation_symbols(),
+            {"alpha"},
+        )
+
+        # 2. Relocation section whose sh_offset + sh_size extends beyond EOF
+        raw_eof = bytearray(
+            build_synthetic_elf32(
+                symbols=[("beta", 0x2000, 4)],
+                relocations=[
+                    (
+                        ".rela.text",
+                        elf32_util.SHT_RELA,
+                        struct.pack("<IIi", 0x0, (1 << 8) | 1, 0),
+                        12,
+                    )
+                ],
+            )
+        )
+        elf_eof = elf32_util.parse_elf32_bytes(bytes(raw_eof))
+        shdrs = elf_eof.section_headers()
+        rela_idx = next(i for i, s in enumerate(shdrs) if s.name == ".rela.text")
+        shdr_off = elf_eof.e_shoff + rela_idx * elf_eof.e_shentsize
+        # Inflate sh_size far past end of file
+        struct.pack_into("<I", raw_eof, shdr_off + 20, 0x10000)
+        self.assertEqual(
+            elf32_util.parse_elf32_bytes(bytes(raw_eof)).relocation_symbols(),
+            {"beta"},
+        )
+
+        # 3. Truncated symtab whose sh_size extends past EOF
+        raw_trunc_sym = bytearray(
+            build_synthetic_elf32(
+                symbols=[("gamma", 0x3000, 4)],
+                relocations=[
+                    (
+                        ".rel.text",
+                        elf32_util.SHT_REL,
+                        struct.pack("<II", 0x0, (1 << 8) | 1)
+                        + struct.pack("<II", 0x4, (5 << 8) | 1),
+                        8,
+                    )
+                ],
+            )
+        )
+        elf_ts = elf32_util.parse_elf32_bytes(bytes(raw_trunc_sym))
+        sym_idx = next(i for i, s in enumerate(elf_ts.section_headers()) if s.name == ".symtab")
+        sym_shdr_off = elf_ts.e_shoff + sym_idx * elf_ts.e_shentsize
+        struct.pack_into("<I", raw_trunc_sym, sym_shdr_off + 20, 0x10000)
+        self.assertEqual(
+            elf32_util.parse_elf32_bytes(bytes(raw_trunc_sym)).relocation_symbols(),
+            {"gamma"},
+        )
+
+        # 4. Invalid sh_entsize (< ELF32_REL_SIZE) and invalid sh_link skipped safely
+        raw_bad_entsize = build_synthetic_elf32(
+            symbols=[("delta", 0x4000, 4)],
+            relocations=[(".rel.text", elf32_util.SHT_REL, b"\x00" * 8, 4)],
+        )
+        self.assertEqual(
+            elf32_util.parse_elf32_bytes(raw_bad_entsize).relocation_symbols(),
+            set(),
+        )
+
+        raw_bad_link = bytearray(
+            build_synthetic_elf32(
+                symbols=[("delta", 0x4000, 4)],
+                relocations=[
+                    (".rel.text", elf32_util.SHT_REL, struct.pack("<II", 0, 1 << 8), 8)
+                ],
+            )
+        )
+        elf_bl = elf32_util.parse_elf32_bytes(bytes(raw_bad_link))
+        rel_idx = next(i for i, s in enumerate(elf_bl.section_headers()) if s.name == ".rel.text")
+        rel_shdr_off = elf_bl.e_shoff + rel_idx * elf_bl.e_shentsize
+        struct.pack_into("<I", raw_bad_link, rel_shdr_off + 24, 999)  # sh_link out of range
+        self.assertEqual(
+            elf32_util.parse_elf32_bytes(bytes(raw_bad_link)).relocation_symbols(),
+            set(),
+        )
+
+    def test_verify_tricore_flash_elf_migration(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "verify_tricore_flash_elf",
+            SCRIPTS_DIR / "verify-tricore-flash-elf.py",
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            elf_bytes, dis_text = mod._build_synthetic_elf()
+            elf_p = td / "flash.elf"
+            dis_p = td / "flash.dis"
+            elf_p.write_bytes(elf_bytes)
+            dis_p.write_text(dis_text, encoding="utf-8")
+
+            # Invalid ELF input must raise AssertionError (boundary conversion from ValueError)
+            bad_p = td / "bad.elf"
+            bad_p.write_bytes(b"not-an-elf")
+            with self.assertRaises(AssertionError):
+                mod.verify_flash_elf(bad_p, dis_p)
+
+            # Startup object with all REQUIRED_START_RELOCS via SHT_RELA passes CLI and API
+            req_syms = [(name, 0, 0) for name in mod.REQUIRED_START_RELOCS]
+            rela_all = b"".join(
+                struct.pack("<IIi", i * 4, ((i + 1) << 8) | 1, 0)
+                for i in range(len(req_syms))
+            )
+            obj_ok = td / "start_ok.o"
+            obj_ok.write_bytes(
+                build_synthetic_elf32(
+                    e_type=1,
+                    symbols=req_syms,
+                    relocations=[(".rela.text", elf32_util.SHT_RELA, rela_all, 12)],
+                )
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "verify-tricore-flash-elf.py"),
+                    "--elf",
+                    str(elf_p),
+                    "--dis",
+                    str(dis_p),
+                    "--obj",
+                    str(obj_ok),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+            self.assertIn(f"[verify-tricore-flash-elf] PASS: {elf_p}", proc.stdout)
+
+            # Startup object missing one relocation must fail with AssertionError
+            rela_missing = b"".join(
+                struct.pack("<IIi", i * 4, ((i + 1) << 8) | 1, 0)
+                for i in range(len(req_syms) - 1)
+            )
+            obj_bad = td / "start_missing.o"
+            obj_bad.write_bytes(
+                build_synthetic_elf32(
+                    e_type=1,
+                    symbols=req_syms,
+                    relocations=[(".rela.text", elf32_util.SHT_RELA, rela_missing, 12)],
+                )
+            )
+            with self.assertRaises(AssertionError):
+                mod.verify_flash_elf(elf_p, dis_p, obj_bad)
 
 
 if __name__ == "__main__":
