@@ -609,6 +609,12 @@ pub unsafe fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Execute a no-operation instruction (`nop`).
+#[inline(always)]
+pub fn nop() {
+    unsafe { core::arch::asm!("nop", options(nomem, nostack, preserves_flags)) }
+}
+
 /// Stop CPU execution until an interrupt or reset occurs (`halt`).
 ///
 /// # Safety
@@ -642,6 +648,27 @@ pub unsafe fn snooze() {
 #[inline(always)]
 pub fn cll() {
     unsafe { core::arch::asm!("cll", options(nostack, preserves_flags)) }
+}
+
+/// Trigger a software `TRAP0` exception (`trap 0`).
+///
+/// # Safety
+/// Transfers control to the `TRAP0` exception vector; `EBASE` and the trap
+/// exception handler must be configured and adhere to the caller's register
+/// and stack contract.
+#[inline(always)]
+pub unsafe fn trap0() {
+    unsafe { core::arch::asm!("trap 0") }
+}
+
+/// Intentionally trigger a Reserved Instruction Exception (`rie`).
+///
+/// # Safety
+/// Unconditionally raises a synchronous `RIE` exception; `EBASE` and the `RIE`
+/// exception handler must be configured to handle it safely.
+#[inline(always)]
+pub unsafe fn rie() {
+    unsafe { core::arch::asm!("rie") }
 }
 
 /// Trigger an FE-level software trap (`fetrap vec`, `1..=15`).
@@ -871,10 +898,184 @@ pub unsafe fn stm_gsr(buf: *mut u32) {
     }
 }
 
+/// Swap bytes within a 32-bit word (`bsw src, dst`, reversing byte order across all 4 bytes).
+#[inline(always)]
+pub fn bsw(a: u32) -> u32 {
+    let out: u32;
+    unsafe {
+        core::arch::asm!(
+            "bsw {src}, {dst}",
+            src = in(reg) a,
+            dst = out(reg) out,
+            options(pure, nomem, nostack),
+        );
+    }
+    out
+}
+
+/// Swap bytes within each 16-bit halfword of a 32-bit word (`bsh src, dst`).
+#[inline(always)]
+pub fn bsh(a: u32) -> u32 {
+    let out: u32;
+    unsafe {
+        core::arch::asm!(
+            "bsh {src}, {dst}",
+            src = in(reg) a,
+            dst = out(reg) out,
+            options(pure, nomem, nostack),
+        );
+    }
+    out
+}
+
+/// Swap the upper and lower 16-bit halfwords of a 32-bit word (`hsw src, dst`).
+#[inline(always)]
+pub fn hsw(a: u32) -> u32 {
+    let out: u32;
+    unsafe {
+        core::arch::asm!(
+            "hsw {src}, {dst}",
+            src = in(reg) a,
+            dst = out(reg) out,
+            options(pure, nomem, nostack),
+        );
+    }
+    out
+}
+
+/// Copy a 32-bit word while updating `PSW` halfword zero/sign flags (`hsh src, dst`).
+#[inline(always)]
+pub fn hsh(a: u32) -> u32 {
+    let out: u32;
+    unsafe {
+        core::arch::asm!(
+            "hsh {src}, {dst}",
+            src = in(reg) a,
+            dst = out(reg) out,
+            options(pure, nomem, nostack),
+        );
+    }
+    out
+}
+
+/// Search for the first `0` bit from the LSB (bit 0) toward the MSB (`sch0r src, dst`).
+///
+/// Returns the 1-based bit position (`1..=32`), or `0` if all bits are `1`.
+#[inline(always)]
+pub fn sch0r(a: u32) -> u32 {
+    let out: u32;
+    unsafe {
+        core::arch::asm!(
+            "sch0r {src}, {dst}",
+            src = in(reg) a,
+            dst = out(reg) out,
+            options(pure, nomem, nostack),
+        );
+    }
+    out
+}
+
+/// Search for the first `1` bit from the LSB (bit 0) toward the MSB (`sch1r src, dst`).
+///
+/// Returns the 1-based bit position (`1..=32`), or `0` if all bits are `0`.
+#[inline(always)]
+pub fn sch1r(a: u32) -> u32 {
+    let out: u32;
+    unsafe {
+        core::arch::asm!(
+            "sch1r {src}, {dst}",
+            src = in(reg) a,
+            dst = out(reg) out,
+            options(pure, nomem, nostack),
+        );
+    }
+    out
+}
+
+/// Search for the first `0` bit from the MSB (bit 31) toward the LSB (`sch0l src, dst`).
+///
+/// Returns the 1-based bit position from the MSB (`1..=32`), or `0` if all bits are `1`.
+#[inline(always)]
+pub fn sch0l(a: u32) -> u32 {
+    let out: u32;
+    unsafe {
+        core::arch::asm!(
+            "sch0l {src}, {dst}",
+            src = in(reg) a,
+            dst = out(reg) out,
+            options(pure, nomem, nostack),
+        );
+    }
+    out
+}
+
+/// Search for the first `1` bit from the MSB (bit 31) toward the LSB (`sch1l src, dst`).
+///
+/// Returns the 1-based bit position from the MSB (`1..=32`), or `0` if all bits are `0`.
+#[inline(always)]
+pub fn sch1l(a: u32) -> u32 {
+    let out: u32;
+    unsafe {
+        core::arch::asm!(
+            "sch1l {src}, {dst}",
+            src = in(reg) a,
+            dst = out(reg) out,
+            options(pure, nomem, nostack),
+        );
+    }
+    out
+}
+
+/// 32-bit signed saturating addition (`satadd b, a, dst`, computing `a.saturating_add(b)`).
+#[inline(always)]
+pub fn satadd(a: i32, b: i32) -> i32 {
+    let out: i32;
+    unsafe {
+        core::arch::asm!(
+            "satadd {b}, {a}, {dst}",
+            b = in(reg) b,
+            a = in(reg) a,
+            dst = out(reg) out,
+            options(pure, nomem, nostack),
+        );
+    }
+    out
+}
+
+/// 32-bit signed saturating subtraction (`satsub b, a, dst`, computing `a.saturating_sub(b)`).
+#[inline(always)]
+pub fn satsub(a: i32, b: i32) -> i32 {
+    let out: i32;
+    unsafe {
+        core::arch::asm!(
+            "satsub {b}, {a}, {dst}",
+            b = in(reg) b,
+            a = in(reg) a,
+            dst = out(reg) out,
+            options(pure, nomem, nostack),
+        );
+    }
+    out
+}
+
 /// Generates an EI-level hardware interrupt trampoline (`eiret`) around an `extern "C" fn()`.
+///
+/// # Safety
+/// - **Handler ABI**: `$handler` must have the exact `extern "C" fn()` signature
+///   (enforced at compile time).
+/// - **No unwinding**: `$handler` must never panic/unwind across the naked ISR
+///   boundary; unwinding out of an interrupt trampoline is immediate undefined
+///   behavior.
+/// - **Stack & vector setup**: The active stack pointer (`r3`) must have
+///   sufficient space for the saved caller-saved registers and `$handler`'s
+///   frame, and `EBASE`/`INTBP` must be configured before enabling EI
+///   interrupts.
+/// - **Entry contract**: The generated symbol must only be entered via EI-level
+///   hardware interrupt/exception vectoring, never called as an ordinary function.
 #[macro_export]
 macro_rules! rh850_ei_isr {
     ($vis:vis $isr:ident => $handler:path) => {
+        const _: extern "C" fn() = $handler;
         #[unsafe(naked)]
         #[unsafe(no_mangle)]
         $vis unsafe extern "C" fn $isr() {
@@ -894,9 +1095,22 @@ macro_rules! rh850_ei_isr {
 }
 
 /// Generates an FE-level hardware exception/NMI trampoline (`feret`) around an `extern "C" fn()`.
+///
+/// # Safety
+/// - **Handler ABI**: `$handler` must have the exact `extern "C" fn()` signature
+///   (enforced at compile time).
+/// - **No unwinding**: `$handler` must never panic/unwind across the naked ISR
+///   boundary; unwinding out of an FE exception trampoline is immediate
+///   undefined behavior.
+/// - **Stack & vector setup**: The active stack pointer (`r3`) must have
+///   sufficient space for the saved caller-saved registers and `$handler`'s
+///   frame, and `EBASE` must be configured for FE-level exceptions/NMIs.
+/// - **Entry contract**: The generated symbol must only be entered via FE-level
+///   hardware exception/NMI vectoring, never called as an ordinary function.
 #[macro_export]
 macro_rules! rh850_fe_isr {
     ($vis:vis $isr:ident => $handler:path) => {
+        const _: extern "C" fn() = $handler;
         #[unsafe(naked)]
         #[unsafe(no_mangle)]
         $vis unsafe extern "C" fn $isr() {
@@ -916,9 +1130,24 @@ macro_rules! rh850_fe_isr {
 }
 
 /// Generates a hardware-register-banked EI interrupt trampoline (`resbank` + `eiret`).
+///
+/// # Safety
+/// - **Handler ABI**: `$handler` must have the exact `extern "C" fn()` signature
+///   (enforced at compile time).
+/// - **No unwinding**: `$handler` must never panic/unwind across the naked ISR
+///   boundary; unwinding out of a register-banked ISR trampoline is immediate
+///   undefined behavior.
+/// - **RH850 `RBIP` register-bank setup**: The Register Bank Base Pointer
+///   ([`sr::RBIP`], `SR18, 2`) and hardware register-bank save mechanism must be
+///   configured and enabled for this interrupt priority level with sufficient
+///   free bank depth; otherwise hardware will not save caller-saved registers on
+///   entry and `resbank` will corrupt CPU state or fault.
+/// - **Entry contract**: The generated symbol must only be entered via a
+///   hardware-banked EI interrupt vector, never called as an ordinary function.
 #[macro_export]
 macro_rules! rh850_banked_isr {
     ($vis:vis $isr:ident => $handler:path) => {
+        const _: extern "C" fn() = $handler;
         #[unsafe(naked)]
         #[unsafe(no_mangle)]
         $vis unsafe extern "C" fn $isr() {

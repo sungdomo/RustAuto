@@ -201,6 +201,8 @@ static inline int32_t __rh850_satsub(int32_t a, int32_t b) {
   return res;
 }
 
+#else
+#error "rustauto_rh850.h requires an RH850 target (__RH850__ is not defined)"
 #endif /* __RH850__ */
 
 #ifdef __cplusplus
