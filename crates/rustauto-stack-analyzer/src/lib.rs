@@ -867,79 +867,75 @@ impl<'a> CallGraph<'a> {
     }
 
     fn find_sccs(&self) -> Vec<Vec<String>> {
-        struct Tarjan<'a> {
-            graph: &'a CallGraph<'a>,
-            index: usize,
-            indices: Vec<Option<usize>>,
-            low: Vec<usize>,
-            stack: Vec<usize>,
-            on_stack: Vec<bool>,
-            sccs: Vec<Vec<String>>,
-        }
-        impl<'a> Tarjan<'a> {
-            fn strongconnect(&mut self, v: usize) {
-                self.indices[v] = Some(self.index);
-                self.low[v] = self.index;
-                self.index += 1;
-                self.stack.push(v);
-                self.on_stack[v] = true;
-
-                for &(w, _) in &self.graph.adj[v] {
-                    if self.indices[w].is_none() {
-                        self.strongconnect(w);
-                        if self.low[w] < self.low[v] {
-                            self.low[v] = self.low[w];
-                        }
-                    } else if self.on_stack[w] {
-                        let iw = self.indices[w].unwrap();
-                        if iw < self.low[v] {
-                            self.low[v] = iw;
-                        }
-                    }
-                }
-
-                if self.low[v] == self.indices[v].unwrap() {
-                    let mut scc_ids = Vec::new();
-                    while let Some(w) = self.stack.pop() {
-                        self.on_stack[w] = false;
-                        scc_ids.push(w);
-                        if w == v {
-                            break;
-                        }
-                    }
-                    let is_self_loop = scc_ids.len() == 1
-                        && self.graph.adj[scc_ids[0]]
-                            .iter()
-                            .any(|&(w, _)| w == scc_ids[0]);
-                    if scc_ids.len() > 1 || is_self_loop {
-                        scc_ids.sort_unstable();
-                        self.sccs.push(
-                            scc_ids
-                                .into_iter()
-                                .map(|id| self.graph.names[id].to_string())
-                                .collect(),
-                        );
-                    }
-                }
-            }
-        }
-
         let n = self.len();
-        let mut t = Tarjan {
-            graph: self,
-            index: 0,
-            indices: vec![None; n],
-            low: vec![0; n],
-            stack: Vec::new(),
-            on_stack: vec![false; n],
-            sccs: Vec::new(),
-        };
-        for id in 0..n {
-            if t.indices[id].is_none() {
-                t.strongconnect(id);
+        let mut index = 0usize;
+        let mut indices = vec![None; n];
+        let mut low = vec![0usize; n];
+        let mut stack = Vec::new();
+        let mut on_stack = vec![false; n];
+        let mut sccs = Vec::new();
+        let mut frames: Vec<(usize, usize)> = Vec::new();
+
+        for start in 0..n {
+            if indices[start].is_some() {
+                continue;
+            }
+            indices[start] = Some(index);
+            low[start] = index;
+            index += 1;
+            stack.push(start);
+            on_stack[start] = true;
+            frames.push((start, 0));
+
+            while let Some(&mut (v, ref mut edge_idx)) = frames.last_mut() {
+                if *edge_idx < self.adj[v].len() {
+                    let (w, _) = self.adj[v][*edge_idx];
+                    *edge_idx += 1;
+                    if indices[w].is_none() {
+                        indices[w] = Some(index);
+                        low[w] = index;
+                        index += 1;
+                        stack.push(w);
+                        on_stack[w] = true;
+                        frames.push((w, 0));
+                    } else if on_stack[w] {
+                        let iw = indices[w].unwrap();
+                        if iw < low[v] {
+                            low[v] = iw;
+                        }
+                    }
+                } else {
+                    frames.pop();
+                    if low[v] == indices[v].unwrap() {
+                        let mut scc_ids = Vec::new();
+                        while let Some(w) = stack.pop() {
+                            on_stack[w] = false;
+                            scc_ids.push(w);
+                            if w == v {
+                                break;
+                            }
+                        }
+                        let is_self_loop = scc_ids.len() == 1
+                            && self.adj[scc_ids[0]].iter().any(|&(w, _)| w == scc_ids[0]);
+                        if scc_ids.len() > 1 || is_self_loop {
+                            scc_ids.sort_unstable();
+                            sccs.push(
+                                scc_ids
+                                    .into_iter()
+                                    .map(|id| self.names[id].to_string())
+                                    .collect(),
+                            );
+                        }
+                    }
+                    if let Some(&(parent, _)) = frames.last()
+                        && low[v] < low[parent]
+                    {
+                        low[parent] = low[v];
+                    }
+                }
             }
         }
-        t.sccs
+        sccs
     }
 
     fn compute_worst_id(
@@ -949,111 +945,187 @@ impl<'a> CallGraph<'a> {
         visiting: &mut [bool],
         memo: &mut [Option<WorstMemo>],
     ) -> Result<WorstMemo, String> {
+        const CYCLE_MEMO: WorstMemo = WorstMemo {
+            stack_bytes: 0,
+            upper_csa: 0,
+            lower_csa: 0,
+            best_callee: None,
+            has_cycle: true,
+            unresolved_indirect: false,
+            has_unknown_frame: false,
+            has_dynamic_stack: false,
+        };
+
+        struct Frame {
+            id: usize,
+            next_edge: usize,
+            best_child_stack: u64,
+            best_child_stack_csa: u64,
+            best_child_upper_csa: u64,
+            best_child_lower_csa: u64,
+            best_callee: Option<usize>,
+            has_cycle: bool,
+            unresolved: bool,
+            has_unknown: bool,
+            has_dynamic: bool,
+        }
+
+        impl Frame {
+            fn apply_child(
+                &mut self,
+                callee_id: usize,
+                kind: CallEdgeKind,
+                child: WorstMemo,
+                is_tricore: bool,
+                name: &str,
+            ) -> Result<(), String> {
+                let (edge_upper, edge_lower) = if is_tricore {
+                    kind.tricore_csa_cost()
+                } else {
+                    (0, 0)
+                };
+                self.has_cycle |= child.has_cycle;
+                self.unresolved |= child.unresolved_indirect;
+                self.has_unknown |= child.has_unknown_frame;
+                self.has_dynamic |= child.has_dynamic_stack;
+
+                let path_upper = edge_upper
+                    .checked_add(child.upper_csa)
+                    .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+                let path_lower = edge_lower
+                    .checked_add(child.lower_csa)
+                    .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+                let path_csa = path_upper
+                    .checked_add(path_lower)
+                    .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+
+                if path_csa > self.best_child_upper_csa + self.best_child_lower_csa {
+                    self.best_child_upper_csa = path_upper;
+                    self.best_child_lower_csa = path_lower;
+                }
+                if child.stack_bytes > self.best_child_stack
+                    || (child.stack_bytes == self.best_child_stack
+                        && path_csa > self.best_child_stack_csa)
+                {
+                    self.best_child_stack = child.stack_bytes;
+                    self.best_child_stack_csa = path_csa;
+                    self.best_callee = Some(callee_id);
+                }
+                Ok(())
+            }
+        }
+
         if let Some(cached) = memo[id] {
             return Ok(cached);
         }
         if visiting[id] {
-            return Ok(WorstMemo {
-                stack_bytes: 0,
-                upper_csa: 0,
-                lower_csa: 0,
-                best_callee: None,
-                has_cycle: true,
-                unresolved_indirect: false,
-                has_unknown_frame: false,
-                has_dynamic_stack: false,
-            });
+            return Ok(CYCLE_MEMO);
         }
-        visiting[id] = true;
 
-        let mut best_child_stack = 0u64;
-        let mut best_child_stack_csa = 0u64;
-        let (mut best_child_upper_csa, mut best_child_lower_csa) = if is_tricore {
-            let u = self.unbound_indirect_csa[id];
-            let e = self.external_edge_csa[id];
-            if e.0 + e.1 > u.0 + u.1 { e } else { u }
-        } else {
-            (0, 0)
-        };
-        let mut best_callee = None;
-        let mut has_cycle = false;
-        let mut unresolved = self.has_unresolved_indirect[id];
-        let mut has_unknown = self.has_unknown_frame[id];
-        let mut has_dynamic = self.has_dynamic_stack[id];
-        let name = self.names[id];
-
-        for &(callee_id, kind) in &self.adj[id] {
-            let (edge_upper, edge_lower) = if is_tricore {
-                kind.tricore_csa_cost()
+        let make_frame = |node_id: usize| -> Frame {
+            let (best_child_upper_csa, best_child_lower_csa) = if is_tricore {
+                let u = self.unbound_indirect_csa[node_id];
+                let e = self.external_edge_csa[node_id];
+                if e.0 + e.1 > u.0 + u.1 { e } else { u }
             } else {
                 (0, 0)
             };
-            if callee_id == id {
-                has_cycle = true;
-                if edge_upper + edge_lower > best_child_upper_csa + best_child_lower_csa {
-                    best_child_upper_csa = edge_upper;
-                    best_child_lower_csa = edge_lower;
+            Frame {
+                id: node_id,
+                next_edge: 0,
+                best_child_stack: 0,
+                best_child_stack_csa: 0,
+                best_child_upper_csa,
+                best_child_lower_csa,
+                best_callee: None,
+                has_cycle: false,
+                unresolved: self.has_unresolved_indirect[node_id],
+                has_unknown: self.has_unknown_frame[node_id],
+                has_dynamic: self.has_dynamic_stack[node_id],
+            }
+        };
+
+        visiting[id] = true;
+        let mut frames = vec![make_frame(id)];
+
+        loop {
+            let frame = frames.last_mut().unwrap();
+            let node_id = frame.id;
+            if frame.next_edge < self.adj[node_id].len() {
+                let (callee_id, kind) = self.adj[node_id][frame.next_edge];
+                frame.next_edge += 1;
+
+                if callee_id == node_id {
+                    let (edge_upper, edge_lower) = if is_tricore {
+                        kind.tricore_csa_cost()
+                    } else {
+                        (0, 0)
+                    };
+                    frame.has_cycle = true;
+                    if edge_upper + edge_lower
+                        > frame.best_child_upper_csa + frame.best_child_lower_csa
+                    {
+                        frame.best_child_upper_csa = edge_upper;
+                        frame.best_child_lower_csa = edge_lower;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            let child = self.compute_worst_id(callee_id, is_tricore, visiting, memo)?;
-            has_cycle |= child.has_cycle;
-            unresolved |= child.unresolved_indirect;
-            has_unknown |= child.has_unknown_frame;
-            has_dynamic |= child.has_dynamic_stack;
 
-            let path_upper = edge_upper
-                .checked_add(child.upper_csa)
-                .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
-            let path_lower = edge_lower
-                .checked_add(child.lower_csa)
-                .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
-            let path_csa = path_upper
-                .checked_add(path_lower)
-                .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+                if let Some(child) = memo[callee_id] {
+                    frame.apply_child(callee_id, kind, child, is_tricore, self.names[node_id])?;
+                } else if visiting[callee_id] {
+                    frame.apply_child(
+                        callee_id,
+                        kind,
+                        CYCLE_MEMO,
+                        is_tricore,
+                        self.names[node_id],
+                    )?;
+                } else {
+                    visiting[callee_id] = true;
+                    frames.push(make_frame(callee_id));
+                }
+            } else {
+                let frame = frames.pop().unwrap();
+                visiting[frame.id] = false;
+                let name = self.names[frame.id];
 
-            if path_csa > best_child_upper_csa + best_child_lower_csa {
-                best_child_upper_csa = path_upper;
-                best_child_lower_csa = path_lower;
-            }
-            if child.stack_bytes > best_child_stack
-                || (child.stack_bytes == best_child_stack && path_csa > best_child_stack_csa)
-            {
-                best_child_stack = child.stack_bytes;
-                best_child_stack_csa = path_csa;
-                best_callee = Some(callee_id);
+                let self_lower_csa = if is_tricore && self.has_svlcx[frame.id] {
+                    1u64
+                } else {
+                    0u64
+                };
+                let total_stack = self.frame_bytes[frame.id]
+                    .checked_add(frame.best_child_stack)
+                    .ok_or_else(|| format!("stack usage overflow while analyzing '{name}'"))?;
+                let total_lower = self_lower_csa
+                    .checked_add(frame.best_child_lower_csa)
+                    .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+                frame
+                    .best_child_upper_csa
+                    .checked_add(total_lower)
+                    .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+
+                let res = WorstMemo {
+                    stack_bytes: total_stack,
+                    upper_csa: frame.best_child_upper_csa,
+                    lower_csa: total_lower,
+                    best_callee: frame.best_callee,
+                    has_cycle: frame.has_cycle,
+                    unresolved_indirect: frame.unresolved,
+                    has_unknown_frame: frame.has_unknown,
+                    has_dynamic_stack: frame.has_dynamic,
+                };
+                memo[frame.id] = Some(res);
+
+                if let Some(parent) = frames.last_mut() {
+                    let (callee_id, kind) = self.adj[parent.id][parent.next_edge - 1];
+                    parent.apply_child(callee_id, kind, res, is_tricore, self.names[parent.id])?;
+                } else {
+                    return Ok(res);
+                }
             }
         }
-
-        visiting[id] = false;
-
-        let self_lower_csa = if is_tricore && self.has_svlcx[id] {
-            1u64
-        } else {
-            0u64
-        };
-        let total_stack = self.frame_bytes[id]
-            .checked_add(best_child_stack)
-            .ok_or_else(|| format!("stack usage overflow while analyzing '{name}'"))?;
-        let total_lower = self_lower_csa
-            .checked_add(best_child_lower_csa)
-            .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
-        best_child_upper_csa
-            .checked_add(total_lower)
-            .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
-
-        let res = WorstMemo {
-            stack_bytes: total_stack,
-            upper_csa: best_child_upper_csa,
-            lower_csa: total_lower,
-            best_callee,
-            has_cycle,
-            unresolved_indirect: unresolved,
-            has_unknown_frame: has_unknown,
-            has_dynamic_stack: has_dynamic,
-        };
-        memo[id] = Some(res);
-        Ok(res)
     }
 
     fn reconstruct_chain(&self, start: usize, memo: &[Option<WorstMemo>]) -> Vec<String> {
@@ -4653,5 +4725,84 @@ mod tests {
             err_empty_callees.contains("no callees"),
             "err={err_empty_callees}"
         );
+    }
+
+    #[test]
+    fn test_deep_40000_node_chain_find_sccs_and_compute_worst_root() {
+        const DEPTH: usize = 40_000;
+        const FRAME_BYTES: u64 = 16;
+
+        let mut funcs = BTreeMap::new();
+        for i in 0..DEPTH {
+            let name = format!("f_{i:05}");
+            let mut direct_calls = BTreeSet::new();
+            if i + 1 < DEPTH {
+                direct_calls.insert(CallEdge {
+                    target: format!("f_{:05}", i + 1),
+                    kind: CallEdgeKind::Call,
+                });
+            }
+            funcs.insert(
+                name.clone(),
+                FuncInfo {
+                    name,
+                    addr: (i as u32) * 4,
+                    size: 4,
+                    frame_bytes: FRAME_BYTES,
+                    has_stack_size: true,
+                    stack_size_source: StackSizeSource::Section,
+                    has_svlcx: false,
+                    direct_calls,
+                    indirect_calls: 0,
+                    indirect_call_sites: Vec::new(),
+                    bound_indirect_callees: BTreeSet::new(),
+                },
+            );
+        }
+
+        let graph = CallGraph::from_funcs(&funcs);
+        assert!(graph.find_sccs().is_empty());
+
+        let mut visiting = vec![false; graph.len()];
+        let mut memo = vec![None; graph.len()];
+        let res = graph
+            .compute_worst_root("f_00000", true, &mut visiting, &mut memo)
+            .unwrap();
+        assert_eq!(res.stack_bytes, (DEPTH as u64) * FRAME_BYTES);
+        assert_eq!(res.upper_csa, (DEPTH - 1) as u64);
+        assert_eq!(res.lower_csa, 0);
+        assert_eq!(res.total_csa(), (DEPTH - 1) as u64);
+        assert_eq!(res.chain.len(), DEPTH);
+        assert_eq!(res.chain.first().map(String::as_str), Some("f_00000"));
+        assert_eq!(res.chain.last().map(String::as_str), Some("f_39999"));
+        assert!(!res.has_cycle);
+        assert!(!res.unresolved_indirect);
+
+        // Closing the chain into a 40,000-node cycle must also succeed iteratively.
+        funcs
+            .get_mut("f_39999")
+            .unwrap()
+            .direct_calls
+            .insert(CallEdge {
+                target: "f_00000".to_string(),
+                kind: CallEdgeKind::Call,
+            });
+        let cyclic_graph = CallGraph::from_funcs(&funcs);
+        let sccs = cyclic_graph.find_sccs();
+        assert_eq!(sccs.len(), 1);
+        assert_eq!(sccs[0].len(), DEPTH);
+        assert_eq!(sccs[0].first().map(String::as_str), Some("f_00000"));
+        assert_eq!(sccs[0].last().map(String::as_str), Some("f_39999"));
+
+        let mut visiting = vec![false; cyclic_graph.len()];
+        let mut memo = vec![None; cyclic_graph.len()];
+        let cyclic_res = cyclic_graph
+            .compute_worst_root("f_00000", true, &mut visiting, &mut memo)
+            .unwrap();
+        assert!(cyclic_res.has_cycle);
+        assert_eq!(cyclic_res.stack_bytes, (DEPTH as u64) * FRAME_BYTES);
+        assert_eq!(cyclic_res.upper_csa, DEPTH as u64);
+        assert_eq!(cyclic_res.lower_csa, 0);
+        assert_eq!(cyclic_res.chain.len(), DEPTH);
     }
 }
