@@ -383,11 +383,18 @@ install_from_source_tree() {
   ensure_symlink "../libexec/rust-analyzer-proc-macro-srv" "${PREFIX}/bin/rust-analyzer-proc-macro-srv"
 
   RUST_SRC_DIR="${ROOT_DIR}/upstream/rust/library"
+  STAGED_RUST_SRC_DIR="${ROOT_DIR}/build/toolchain/lib/rustlib/src/rust/library"
+  if [[ ! -f "${RUST_SRC_DIR}/core/src/lib.rs" && -f "${STAGED_RUST_SRC_DIR}/core/src/lib.rs" ]]; then
+    RUST_SRC_DIR="${STAGED_RUST_SRC_DIR}"
+  fi
   if [[ ! -f "${RUST_SRC_DIR}/core/src/lib.rs" ]]; then
     echo "ERROR: ${RUST_SRC_DIR}/core/src/lib.rs not found; run './scripts/sync-upstream.sh --confirm' first." >&2
     exit 1
   fi
-  sync_dir_incremental "${RUST_SRC_DIR}" "${PREFIX}/lib/rustlib/src/rust/library" 1
+  RUST_SRC_DST="${PREFIX}/lib/rustlib/src/rust/library"
+  if [[ "$(realpath -m "${RUST_SRC_DIR}")" != "$(realpath -m "${RUST_SRC_DST}")" ]]; then
+    sync_dir_incremental "${RUST_SRC_DIR}" "${RUST_SRC_DST}" 1
+  fi
   for drv in "${STAGE1}"/lib/librustc_driver*.so; do
     if [[ -f "${drv}" ]]; then
       copy_if_newer "${drv}" "${PREFIX}/lib/$(basename "${drv}")"

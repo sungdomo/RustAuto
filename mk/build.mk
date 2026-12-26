@@ -100,11 +100,15 @@ $(STAMP_DIR)/c-runtime.stamp: scripts/build-c-runtime.py $(C_RUNTIME_SRCS) $(COM
 
 build-c-runtime: $(STAMP_DIR)/c-runtime.stamp ## Build freestanding C/C++ runtimes
 
-build-safety-tools: ## Build release host safety, self-test, stack-analysis, runner, and MC/DC coverage CLIs
+$(STAMP_DIR)/safety-tools.stamp: $(SAFETY_TOOLS_SRCS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release \
 		-p rustauto-targets -p rustauto-stack-analyzer -p cargo-rustauto-cov -p rustauto-qemu-runner
+	@touch $@
 
-$(STAMP_DIR)/install-toolchain.stamp: build-safety-tools $(ALL_SYSROOT_RLIBS) $(STAMP_DIR)/c-runtime.stamp $(RUSTC_STAGE1) $(STD_SYSROOT_RLIBS) scripts/install-toolchain.sh $(FORCE_PREREQ)
+build-safety-tools: $(STAMP_DIR)/safety-tools.stamp ## Build release host safety, self-test, stack-analysis, runner, and MC/DC coverage CLIs
+
+$(STAMP_DIR)/install-toolchain.stamp: $(STAMP_DIR)/safety-tools.stamp $(ALL_SYSROOT_RLIBS) $(STAMP_DIR)/c-runtime.stamp $(RUSTC_STAGE1) $(STD_SYSROOT_RLIBS) scripts/install-toolchain.sh $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	bash scripts/install-toolchain.sh
 	@touch $@

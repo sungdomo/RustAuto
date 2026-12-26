@@ -61,20 +61,18 @@ test-rustc: ## Verify direct stage-1 rustc compilation
 	done
 	@echo "Direct stage1 rustc tests passed for TriCore and RH850."
 
-test-core: ## Verify core/compiler_builtins and #![no_std] builds
-	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; run 'make bootstrap-compiler' first." >&2; exit 1)
-	@mkdir -p build/sysroot build/rustc
+test-core: build-sysroot ## Verify core/compiler_builtins and #![no_std] builds
+	@mkdir -p build/rustc
 	@set -e; for pair in tricore-tc162-unknown-none-eabi:tricore rh850-g4mh-unknown-none-eabi:rh850; do \
 		tgt="$${pair%%:*}"; tag="$${pair#*:}"; \
-		$(RUSTC_STAGE1) --target $$tgt --crate-name core --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked upstream/rust/library/core/src/lib.rs -o build/sysroot/libcore.$$tag.rlib; \
-		$(RUSTC_STAGE1) --target $$tgt --crate-name compiler_builtins --edition 2024 --crate-type rlib -O --cap-lints=allow -Z force-unstable-if-unmarked --cfg 'feature="compiler-builtins"' --cfg 'feature="unmangled-names"' --cfg 'feature="mem"' --cfg intrinsics_enabled --cfg optimizations_enabled --extern core=build/sysroot/libcore.$$tag.rlib upstream/rust/library/compiler-builtins/compiler-builtins/src/lib.rs -o build/sysroot/libcompiler_builtins.$$tag.rlib; \
+		exp=$$([ "$$tag" = tricore ] && echo 'Siemens Tricore' || echo 'Renesas V850 (using RH850 ABI)'); \
 		for e in asm obj; do \
 			ext=$$([ "$$e" = asm ] && echo s || echo o); \
-			$(RUSTC_STAGE1) --target $$tgt --edition 2024 --emit=$$e -O --extern core=build/sysroot/libcore.$$tag.rlib --extern compiler_builtins=build/sysroot/libcompiler_builtins.$$tag.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/nostd_core_smoke.$$tag.$$ext; \
+			$(RUSTC_STAGE1) --target $$tgt --edition 2024 --emit=$$e -O -L build/sysroot/$$tgt --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/nostd_core_smoke.$$tag.$$ext; \
 		done; \
-		readelf -h build/sysroot/libcore.$$tag.rlib 2>/dev/null | grep -q "$$([ "$$tag" = tricore ] && echo 'Siemens Tricore' || echo 'Renesas V850 (using RH850 ABI)')"; \
-		readelf -h build/sysroot/libcompiler_builtins.$$tag.rlib 2>/dev/null | grep -q "$$([ "$$tag" = tricore ] && echo 'Siemens Tricore' || echo 'Renesas V850 (using RH850 ABI)')"; \
-		readelf -h build/rustc/nostd_core_smoke.$$tag.o | grep -q "$$([ "$$tag" = tricore ] && echo 'Siemens Tricore' || echo 'Renesas V850 (using RH850 ABI)')"; \
+		readelf -h build/sysroot/$$tgt/libcore.rlib 2>/dev/null | grep -q "$$exp"; \
+		readelf -h build/sysroot/$$tgt/libcompiler_builtins.rlib 2>/dev/null | grep -q "$$exp"; \
+		readelf -h build/rustc/nostd_core_smoke.$$tag.o | grep -q "$$exp"; \
 	done
 	@echo "Upstream core, compiler_builtins, and #![no_std] tests passed for TriCore and RH850."
 
@@ -269,13 +267,13 @@ test-isa-ext: test-link build-atomic64 ## Verify extended ISA (div/divu/divq/fma
 	$(LLVM_DWARFDUMP) --verify build/validation/val_isa_ext.elf && $(LLVM_DWARFDUMP) --verify build/validation/val_isa_ext.rh850.elf
 	@echo "Extended ISA (div/divu/divq/fma/sqrt/abs/neg + atomic64 shim) passed for TriCore and RH850."
 
-test-rh850-isa: test-link build-rh850-hal build/bsp/rh850_start.o ## Verify RH850 G3M/G4MH/FXU/SIMD ISA, HAL & thunks
+test-rh850-isa: test-link build-rh850-hal build/bsp/rh850_start.o build/bsp/rh850_start_ram.o ## Verify RH850 G3M/G4MH/FXU/SIMD ISA, HAL & thunks
 	LLVM_MC="$(LLVM_MC)" LLD="$(LLD)" LLC="$(LLC)" LLVM_OBJDUMP="$(LLVM_OBJDUMP)" \
 		LLVM_DWARFDUMP="$(LLVM_DWARFDUMP)" RUSTC_STAGE1="$(RUSTC_STAGE1)" \
 		python3 scripts/test-isa.py --arch rh850
 	$(MAKE) build-u2b24e-hil-c build-u2b24e-hil-std
 
-test-tricore-isa: test-link build-tricore-hal build/bsp/tricore_tc4xx_start.o build/bsp/tricore_tc3xx_start.o build/bsp/tricore_start_qemu.o ## Verify TriCore TC1.6.2/TC1.8/HV ISA, HAL & thunks
+test-tricore-isa: test-link build-tricore-hal build/bsp/tricore_tc4xx_start.o build/bsp/tricore_tc4xx_start_ram.o build/bsp/tricore_tc3xx_start.o build/bsp/tricore_start_qemu.o ## Verify TriCore TC1.6.2/TC1.8/HV ISA, HAL & thunks
 	LLVM_MC="$(LLVM_MC)" LLD="$(LLD)" LLC="$(LLC)" LLVM_OBJDUMP="$(LLVM_OBJDUMP)" \
 		LLVM_DWARFDUMP="$(LLVM_DWARFDUMP)" RUSTC_STAGE1="$(RUSTC_STAGE1)" \
 		python3 scripts/test-isa.py --arch tricore
