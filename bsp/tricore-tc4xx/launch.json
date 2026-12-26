@@ -1,0 +1,33 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "RustAuto TriCore TC4xx (Hardware GDB Server :2331)",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/target/tricore-tc18-unknown-none-eabi/debug/${workspaceFolderBasename}",
+      "cwd": "${workspaceFolder}",
+      "MIMode": "gdb",
+      "miDebuggerPath": "gdb-multiarch",
+      "miDebuggerServerAddress": "localhost:2331",
+      "stopAtEntry": false,
+      "setupCommands": [
+        {
+          "description": "Enable pretty printing",
+          "text": "-enable-pretty-printing",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Break on rust_main",
+          "text": "break rust_main",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Break on _halt",
+          "text": "break _halt",
+          "ignoreFailures": true
+        }
+      ]
+    }
+  ]
+}

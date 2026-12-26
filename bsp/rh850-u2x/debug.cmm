@@ -1,0 +1,56 @@
+; =============================================================================
+; RustAuto Lauterbach TRACE32 Starter Script — Renesas RH850/U2x (G4MH)
+; =============================================================================
+; Usage:
+;   DO bsp/rh850-u2x/debug.cmm <path/to/firmware.elf> [R7F702544]
+;
+; Targets:
+;   rh850-g4mh-unknown-none-eabi / rh850-g4mh-unknown-rustauto-eabi
+; RAM-only HIL memory map (bsp/rh850-u2x/ram-hil-u2b.x — zero Code Flash writes):
+;   CLUSTER_RAM : 0xFE000000..0xFE060000
+;   LOCAL_RAM   : 0xFDE00000..0xFDE10000 (HIL_MAILBOX at 0xFDE00000)
+; =============================================================================
+
+ENTRY &elf &cpu
+
+IF "&elf"==""
+(
+  &elf="build/rustc/rh850_u2b24e_hil.elf"
+)
+IF "&cpu"==""
+(
+  &cpu="R7F702544"
+)
+
+RESet
+SYStem.CPU &cpu
+SYStem.Up
+
+; Clear 64-byte HIL_MAILBOX in self-mapped LOCAL_RAM (0xFDE00000) before load
+Data.Set D:0xFDE00000++0x3F %Long 0x0
+
+; Load RAM-only ELF into CLUSTER_RAM / LOCAL_RAM (strictly zero Code Flash writes)
+Data.LOAD.Elf "&elf"
+
+; Set breakpoints on entry and _halt
+IF sYmbol.EXIST(rust_main)
+(
+  Break.Set rust_main /Program
+)
+IF sYmbol.EXIST(_halt)
+(
+  Break.Set _halt /Program
+)
+
+; Open source, RH850 registers (r0..r31, PSW), call stack, and HIL_MAILBOX views
+WinCLEAR
+WinPOS 0% 0% 60% 60%
+List.auto
+WinPOS 60% 0% 40% 60%
+Register.view /SpotLight
+WinPOS 0% 60% 50% 40%
+Frame.view /Locals /Caller
+WinPOS 50% 60% 50% 40%
+Data.dump D:0xFDE00000++0x3F /Long
+
+ENDDO

@@ -401,7 +401,10 @@ install_from_source_tree() {
     fi
     copy_deref_if_newer "${ROOT_DIR}/build/llvm-rustc/bin/${tool}" "${PREFIX}/bin/${tool}"
   done
-  for tool in rustauto-self-test rustauto-safety-check rustauto-stack-analyzer cargo-rustauto-cov; do
+  if [[ ! -x "${ROOT_DIR}/target/release/rustauto-runner" && ! -x "${ROOT_DIR}/target/debug/rustauto-runner" ]]; then
+    env -u RUSTC "${cargo_src}" build --offline --release --manifest-path "${ROOT_DIR}/Cargo.toml" -p rustauto-qemu-runner --bin rustauto-runner
+  fi
+  for tool in rustauto-self-test rustauto-safety-check rustauto-stack-analyzer cargo-rustauto-cov rustauto-runner; do
     if [[ -x "${ROOT_DIR}/target/release/${tool}" ]]; then
       copy_if_newer "${ROOT_DIR}/target/release/${tool}" "${PREFIX}/bin/${tool}"
     elif [[ -x "${ROOT_DIR}/target/debug/${tool}" ]]; then

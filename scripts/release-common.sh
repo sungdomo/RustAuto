@@ -31,6 +31,7 @@ TOOLCHAIN_BINARIES=(
   rustauto-stack-analyzer
   rustauto-safety-check
   cargo-rustauto-cov
+  rustauto-runner
 )
 
 HELPER_SCRIPTS=(

@@ -56,11 +56,20 @@ build_tarball() {
   cp "${ROOT_DIR}"/targets/*.json "${pkg_dir}/targets/"
   cp "${ROOT_DIR}"/patches/*.patch "${pkg_dir}/patches/"
   cp "${ROOT_DIR}"/cmake/*.cmake "${pkg_dir}/cmake/"
-  cp "${ROOT_DIR}"/bsp/common/* "${pkg_dir}/bsp/common/"
-  cp "${ROOT_DIR}"/bsp/tricore-tc3xx/* "${pkg_dir}/bsp/tricore-tc3xx/"
-  cp "${ROOT_DIR}"/bsp/tricore-tc4xx/* "${pkg_dir}/bsp/tricore-tc4xx/"
-  cp "${ROOT_DIR}"/bsp/rh850-u2x/* "${pkg_dir}/bsp/rh850-u2x/"
+  cp -a "${ROOT_DIR}/bsp/common/." "${pkg_dir}/bsp/common/"
+  cp -a "${ROOT_DIR}/bsp/tricore-tc3xx/." "${pkg_dir}/bsp/tricore-tc3xx/"
+  cp -a "${ROOT_DIR}/bsp/tricore-tc4xx/." "${pkg_dir}/bsp/tricore-tc4xx/"
+  cp -a "${ROOT_DIR}/bsp/rh850-u2x/." "${pkg_dir}/bsp/rh850-u2x/"
   cp "${ROOT_DIR}"/qualification/*.md "${pkg_dir}/qualification/"
+
+  for bsp_dir in tricore-tc3xx tricore-tc4xx rh850-u2x; do
+    for dbg_file in debug.cmm .gdbinit launch.json; do
+      if [[ ! -f "${pkg_dir}/bsp/${bsp_dir}/${dbg_file}" ]]; then
+        echo "ERROR: missing starter debugger template ${pkg_dir}/bsp/${bsp_dir}/${dbg_file}" >&2
+        exit 1
+      fi
+    done
+  done
 
   for tgt in "${NOSTD_TARGETS[@]}"; do
     local src_dir="${ROOT_DIR}/build/sysroot/${tgt}"
@@ -115,7 +124,7 @@ build_tarball() {
 
     verify_toolchain_layout "${pkg_dir}/toolchain"
 
-    mkdir -p "${pkg_dir}/scripts" "${pkg_dir}/examples/cargo-nostd-demo/.cargo" "${pkg_dir}/examples/cargo-nostd-demo/src" "${pkg_dir}/build/bsp"
+    mkdir -p "${pkg_dir}/scripts" "${pkg_dir}/examples" "${pkg_dir}/build/bsp"
     cp -p "${ROOT_DIR}/scripts/install-toolchain.sh" "${pkg_dir}/scripts/"
     for helper in "${HELPER_SCRIPTS[@]}"; do
       if [[ ! -x "${ROOT_DIR}/scripts/${helper}" ]]; then
@@ -133,12 +142,7 @@ build_tarball() {
     done
     verify_helper_scripts "${pkg_dir}/scripts" "release archive"
     verify_helper_scripts "${pkg_dir}/toolchain/scripts" "staged toolchain"
-    cp "${ROOT_DIR}/examples/cargo-nostd-demo/Cargo.toml" "${pkg_dir}/examples/cargo-nostd-demo/"
-    if [[ -f "${ROOT_DIR}/examples/cargo-nostd-demo/Cargo.lock" ]]; then
-      cp "${ROOT_DIR}/examples/cargo-nostd-demo/Cargo.lock" "${pkg_dir}/examples/cargo-nostd-demo/"
-    fi
-    cp "${ROOT_DIR}/examples/cargo-nostd-demo/.cargo/config.toml" "${pkg_dir}/examples/cargo-nostd-demo/.cargo/"
-    cp "${ROOT_DIR}/examples/cargo-nostd-demo/src/main.rs" "${pkg_dir}/examples/cargo-nostd-demo/src/"
+    cp -a "${ROOT_DIR}/examples/cargo-nostd-demo" "${pkg_dir}/examples/cargo-nostd-demo"
     cp -a "${ROOT_DIR}/examples/cmake-cpp-demo" "${pkg_dir}/examples/cmake-cpp-demo"
     cp -a "${ROOT_DIR}/examples/cargo-c-ffi-demo" "${pkg_dir}/examples/cargo-c-ffi-demo"
     cp -a "${ROOT_DIR}/examples/cargo-std-demo" "${pkg_dir}/examples/cargo-std-demo"

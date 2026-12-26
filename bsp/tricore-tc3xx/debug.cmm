@@ -1,0 +1,48 @@
+; =============================================================================
+; RustAuto Lauterbach TRACE32 Starter Script — Infineon AURIX TC3xx (TC1.6.2)
+; =============================================================================
+; Usage:
+;   DO bsp/tricore-tc3xx/debug.cmm <path/to/firmware.elf> [TC377TP]
+;
+; Targets:
+;   tricore-tc162-unknown-none-eabi / tricore-tc162-unknown-rustauto-eabi
+; Memory map (physical silicon via bsp/tricore-tc3xx/memory.x):
+;   PFLASH0 : 0x80000000 (cached) / 0xA0000000 (uncached)
+;   DSPR0   : 0x70000000   PSPR0 : 0x70100000
+; =============================================================================
+
+ENTRY &elf &cpu
+
+IF "&elf"==""
+(
+  &elf="target/tricore-tc162-unknown-none-eabi/debug/cargo-nostd-demo"
+)
+IF "&cpu"==""
+(
+  &cpu="TC377TP"
+)
+
+RESet
+SYStem.CPU &cpu
+SYStem.Up
+
+; Load ELF symbols and program sections (for flash programming, use FLASH.ReProgram)
+Data.LOAD.Elf "&elf"
+
+; Verify startup contract breakpoints
+Break.Set rust_main /Program
+IF sYmbol.EXIST(_halt)
+(
+  Break.Set _halt /Program
+)
+
+; Open source, register (D0..D15, A0..A15, PCXI/FCX/LCX), and call stack views
+WinCLEAR
+WinPOS 0% 0% 60% 65%
+List.auto
+WinPOS 60% 0% 40% 65%
+Register.view /SpotLight
+WinPOS 0% 65% 100% 35%
+Frame.view /Locals /Caller
+
+ENDDO

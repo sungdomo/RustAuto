@@ -1,0 +1,56 @@
+; =============================================================================
+; RustAuto Lauterbach TRACE32 Starter Script — Infineon AURIX TC4xx (TC1.8)
+; =============================================================================
+; Usage:
+;   DO bsp/tricore-tc4xx/debug.cmm <path/to/firmware.elf> [TC4D9XP]
+;
+; Targets:
+;   tricore-tc18-unknown-none-eabi / tricore-tc18-unknown-rustauto-eabi
+; RAM-only HIL memory map (bsp/tricore-tc4xx/ram-hil.x — zero PFLASH writes):
+;   PSPR0   : 0x70100000..0x70110000 (64 KiB)
+;   DSPR0   : 0x70030000..0x70038000 (32 KiB, mailbox at 0x70030000)
+; =============================================================================
+
+ENTRY &elf &cpu
+
+IF "&elf"==""
+(
+  &elf="build/rustc/tricore_tc4d9_hil.elf"
+)
+IF "&cpu"==""
+(
+  &cpu="TC4D9XP"
+)
+
+RESet
+SYStem.CPU &cpu
+SYStem.Up
+
+; Clear RAM-only HIL mailbox (128 bytes at DSPR0 0x70030000) before loading
+Data.Set D:0x70030000++0x7F %Long 0x0
+
+; Load RAM-only ELF into PSPR0/DSPR0 (no PFLASH programming)
+Data.LOAD.Elf "&elf"
+
+; Set breakpoints on entry and _halt
+IF sYmbol.EXIST(rust_main)
+(
+  Break.Set rust_main /Program
+)
+IF sYmbol.EXIST(_halt)
+(
+  Break.Set _halt /Program
+)
+
+; Open source, TC1.8 registers, call stack, and mailbox views
+WinCLEAR
+WinPOS 0% 0% 60% 60%
+List.auto
+WinPOS 60% 0% 40% 60%
+Register.view /SpotLight
+WinPOS 0% 60% 50% 40%
+Frame.view /Locals /Caller
+WinPOS 50% 60% 50% 40%
+Data.dump D:0x70030000++0x7F /Long
+
+ENDDO
