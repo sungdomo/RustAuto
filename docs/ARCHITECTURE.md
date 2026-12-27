@@ -56,9 +56,9 @@ While assembly emission (`.s`) is supported for instruction-selection inspection
 
 ### Offline Host Workspace & Target Crates (`Cargo.toml`, 12 directories under `crates/`)
 
-RustAuto maintains **8 offline host workspace crates** (zero external crate dependencies) and **4 excluded target-only `#![no_std]` crates**:
+RustAuto maintains **10 offline host workspace crates** (zero external crate dependencies) and **4 excluded target-only `#![no_std]` crates**:
 
-- **Host Workspace Members (8)**:
+- **Host Workspace Members (10)**:
   - `rustauto-targets`: Validates target spec invariants (`little`-endian, 32-bit pointers, `panic=abort` for `no_std`, `static` relocations, 32-bit atomics) and safety wrapper flags.
   - `rustauto-elf`: Builds, parses, and validates ELF32 headers and `PT_LOAD` program headers for `EM_TRICORE` (`44`) and `EM_V800` (`36`).
   - `rustauto-abi-harness`: Executable oracle for **TriCore EABI** and **Renesas CC-RH ABI** argument/return assignment and C/Rust FFI test generation.
@@ -67,6 +67,7 @@ RustAuto maintains **8 offline host workspace crates** (zero external crate depe
   - `rustauto-profile`: Safe `#![no_std]` LLVM Raw Profile v10 buffer and chunked streaming library for ISO 26262-6 MC/DC coverage.
   - `rustauto-bmhd`: Zero-dependency `#![no_std]` compile-time AURIX TC3xx/TC4xx UCB Boot Mode Header (BMHD) generator with IEEE 802.3 CRC-32 and inverted CRC-32 confirmation.
   - `cargo-rustauto-cov`: Zero-dependency Cargo subcommand for MC/DC instrumentation, profile merging, and threshold gating.
+  - `cargo-rustauto-new`: Zero-dependency Cargo subcommand for offline project scaffolding (`nostd`, `std`, `c-ffi`, `cmake-cpp`) across all 10 TriCore and RH850 targets with QEMU, silicon, and RAM-HIL board modes.
   - `rustauto-cc`: Host build-script crate for RustAuto toolchain discovery, target-to-CPU/ABI mapping (all 6 target JSONs including CC-RH), C/C++ compilation + `llvm-ar rcsD` archiving, and `bindgen` FFI configuration.
 - **Excluded Target Crates (4)**:
   - `rustauto-atomic64`: Multi-core-safe `#![no_std]` 64-bit software atomics (`__atomic_*_8` shim).

@@ -41,6 +41,7 @@ SAFETY_TOOL_BINS = (
     "target/release/rustauto-self-test",
     "target/release/rustauto-stack-analyzer",
     "target/release/cargo-rustauto-cov",
+    "target/release/cargo-rustauto-new",
     "target/release/rustauto-runner",
 )
 
@@ -141,6 +142,7 @@ def _prepare_mock_workspace(workspace: Path) -> None:
         "crates/rustauto-targets",
         "crates/rustauto-stack-analyzer",
         "crates/cargo-rustauto-cov",
+        "crates/cargo-rustauto-new",
         "crates/rustauto-qemu-runner",
         "crates/rustauto-elf",
         "runtime/c",
@@ -430,6 +432,7 @@ class TestCiCacheStamps(unittest.TestCase):
             "'target/release/rustauto-self-test'",
             "'target/release/rustauto-stack-analyzer'",
             "'target/release/cargo-rustauto-cov'",
+            "'target/release/cargo-rustauto-new'",
             "'target/release/rustauto-runner'",
             "python3 scripts/cache-stamps.py record",
             "python3 scripts/cache-stamps.py restore",

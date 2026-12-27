@@ -61,12 +61,14 @@ SAFETY_TOOL_BINS = (
     "target/release/rustauto-self-test",
     "target/release/rustauto-stack-analyzer",
     "target/release/cargo-rustauto-cov",
+    "target/release/cargo-rustauto-new",
     "target/release/rustauto-runner",
 )
 SAFETY_TOOL_CRATES = (
     "rustauto-targets",
     "rustauto-stack-analyzer",
     "cargo-rustauto-cov",
+    "cargo-rustauto-new",
     "rustauto-qemu-runner",
     "rustauto-elf",
 )

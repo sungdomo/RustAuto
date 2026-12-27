@@ -11,6 +11,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cargo-rustauto-new"
+version = "0.1.0"
+dependencies = [
+ "rustauto-targets",
+]
+
+[[package]]
 name = "rustauto-abi-harness"
 version = "0.1.0"
 

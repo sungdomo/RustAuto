@@ -1,0 +1,1155 @@
+use crate::{BoardMode, ResolvedAssets, TemplateKind};
+use rustauto_targets::catalog::CatalogTarget;
+use rustauto_targets::{Architecture, CpuProfile};
+use std::path::Path;
+
+pub struct BspSelection {
+    pub bsp_subdir: &'static str,
+    pub start_asm: &'static str,
+    pub linker_script: &'static str,
+    pub t32_cpu: &'static str,
+    pub gdb_port: u16,
+    pub needs_custom_link: bool,
+}
+
+pub fn select_bsp(target: &CatalogTarget, board: BoardMode) -> BspSelection {
+    let is_std = target.os == "rustauto";
+    let (bsp_subdir, t32_cpu) = match target.cpu_profile {
+        CpuProfile::Tc162 => ("tricore-tc3xx", "TC377TP"),
+        CpuProfile::Tc18 => ("tricore-tc4xx", "TC4D9XP"),
+        CpuProfile::G3m | CpuProfile::G4mh => ("rh850-u2x", "R7F702544"),
+    };
+
+    match board {
+        BoardMode::Qemu => BspSelection {
+            bsp_subdir,
+            start_asm: if target.cpu_profile == CpuProfile::Tc162 {
+                "start_qemu.s"
+            } else {
+                "start.s"
+            },
+            linker_script: if target.cpu_profile == CpuProfile::Tc162 {
+                "qemu-testboard.x"
+            } else {
+                "memory.x"
+            },
+            t32_cpu,
+            gdb_port: 1234,
+            needs_custom_link: false,
+        },
+        BoardMode::Silicon => BspSelection {
+            bsp_subdir,
+            start_asm: "start.s",
+            linker_script: "memory.x",
+            t32_cpu,
+            gdb_port: 2331,
+            needs_custom_link: true,
+        },
+        BoardMode::RamHil => {
+            let (start_asm, linker_script) = match target.cpu_profile {
+                CpuProfile::Tc162 => ("start.s", "memory.x"),
+                CpuProfile::Tc18 => (
+                    "start_ram.s",
+                    if is_std { "ram-hil-std.x" } else { "ram-hil.x" },
+                ),
+                CpuProfile::G3m | CpuProfile::G4mh => (
+                    "start_ram.s",
+                    if is_std {
+                        "ram-hil-u2b-std.x"
+                    } else {
+                        "ram-hil-u2b.x"
+                    },
+                ),
+            };
+            BspSelection {
+                bsp_subdir,
+                start_asm,
+                linker_script,
+                t32_cpu,
+                gdb_port: 2331,
+                needs_custom_link: true,
+            }
+        }
+    }
+}
+
+fn escape_quoted(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn path_str(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+pub fn sanitize_cmake_ident(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for (idx, ch) in name.chars().enumerate() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            if idx == 0 && ch.is_ascii_digit() {
+                out.push('_');
+            }
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "rustauto_app".to_string()
+    } else {
+        out
+    }
+}
+
+pub fn render_cargo_toml(
+    package_name: &str,
+    template: TemplateKind,
+    target: &CatalogTarget,
+    rustauto_cc_path: Option<&Path>,
+) -> String {
+    let is_std = target.os == "rustauto";
+    let mut out = format!(
+        "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        escape_quoted(package_name)
+    );
+
+    if template == TemplateKind::CFfi
+        && let Some(cc_path) = rustauto_cc_path
+    {
+        out.push_str(&format!(
+            "\n[build-dependencies]\nrustauto-cc = {{ path = \"{}\" }}\n",
+            escape_quoted(&path_str(cc_path))
+        ));
+    }
+
+    if is_std {
+        out.push_str(
+            "\n[profile.dev]\npanic = \"unwind\"\n\n[profile.release]\nopt-level = \"z\"\npanic = \"unwind\"\nlto = \"fat\"\n",
+        );
+    } else {
+        let opt = if template == TemplateKind::CFfi {
+            "2"
+        } else {
+            "\"z\""
+        };
+        out.push_str(&format!(
+            "\n[profile.dev]\npanic = \"abort\"\n\n[profile.release]\nopt-level = {opt}\npanic = \"abort\"\nlto = false\n\n[lints.clippy]\npanic = \"deny\"\nunwrap_used = \"deny\"\nexpect_used = \"deny\"\nindexing_slicing = \"deny\"\nundocumented_unsafe_blocks = \"deny\"\n"
+        ));
+    }
+
+    out
+}
+
+pub fn render_cargo_config(
+    target: &CatalogTarget,
+    board: BoardMode,
+    assets: &ResolvedAssets,
+) -> String {
+    let bsp = select_bsp(target, board);
+    let is_std = target.os == "rustauto";
+    let mut out = format!(
+        "[build]\ntarget = \"{}\"\n\n[target.{}]\n",
+        target.triple, target.triple
+    );
+
+    if board == BoardMode::Qemu {
+        out.push_str("runner = \"rustauto-runner\"\n");
+    }
+
+    if is_std {
+        if bsp.needs_custom_link {
+            let ld_path = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.linker_script);
+            out.push_str(&format!(
+                "# Custom {} linker script override (sysroot crt0/libc/libunwind linked automatically)\nrustflags = [\n  \"-C\", \"link-arg=-T{}\",\n]\n",
+                board.as_str(),
+                escape_quoted(&path_str(&ld_path))
+            ));
+        } else {
+            out.push_str(
+                "# *-unknown-rustauto-eabi links sysroot crt0.o, libc/libm/libunwind, and default.ld automatically.\n",
+            );
+        }
+    } else if bsp.needs_custom_link {
+        let ld_path = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.linker_script);
+        let start_path = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.start_asm);
+        out.push_str(&format!(
+            "# {} board mode: links {} and startup assembled from {} via build.rs\nrustflags = [\n  \"-C\", \"link-arg=-T{}\",\n]\n",
+            board.as_str(),
+            bsp.linker_script,
+            path_str(&start_path),
+            escape_quoted(&path_str(&ld_path))
+        ));
+    } else {
+        out.push_str(
+            "rustflags = [\n  \"-C\", \"link-arg=-Tdefault.ld\",\n  \"-C\", \"link-arg=-l:start.o\",\n]\n",
+        );
+    }
+
+    out
+}
+
+pub fn render_bsp_build_rs(
+    target: &CatalogTarget,
+    cpu: &str,
+    board: BoardMode,
+    assets: &ResolvedAssets,
+) -> String {
+    let bsp = select_bsp(target, board);
+    let start_s = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.start_asm);
+    let bsp_common = assets.bsp_dir.join("common");
+    let prefix_bin = assets.prefix_dir.join("bin");
+    let ccrh_flag = if target.abi == "ccrh" {
+        "    cmd.arg(\"-defsym=RH850_CCRH=1\");\n"
+    } else {
+        ""
+    };
+
+    format!(
+        r#"use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn locate_llvm_mc() -> PathBuf {{
+    if let Ok(explicit) = env::var("LLVM_MC")
+        && !explicit.is_empty()
+    {{
+        return PathBuf::from(explicit);
+    }}
+    if let Ok(tc_dir) = env::var("RUSTAUTO_TOOLCHAIN_DIR") {{
+        let candidate = PathBuf::from(tc_dir).join("bin").join("llvm-mc");
+        if candidate.is_file() {{
+            return candidate;
+        }}
+    }}
+    if let Ok(rustc) = env::var("RUSTC")
+        && let Some(bin_dir) = PathBuf::from(rustc).parent()
+    {{
+        let candidate = bin_dir.join("llvm-mc");
+        if candidate.is_file() {{
+            return candidate;
+        }}
+    }}
+    let staged = PathBuf::from("{prefix_bin}").join("llvm-mc");
+    if staged.is_file() {{
+        return staged;
+    }}
+    PathBuf::from("llvm-mc")
+}}
+
+fn main() {{
+    let start_src = "{start_s}";
+    let bsp_common = "{bsp_common}";
+    println!("cargo:rerun-if-changed={{start_src}}");
+    println!("cargo:rerun-if-env-changed=LLVM_MC");
+    println!("cargo:rerun-if-env-changed=RUSTAUTO_TOOLCHAIN_DIR");
+
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR not set"));
+    let start_obj = out_dir.join("start_bsp.o");
+
+    let llvm_mc = locate_llvm_mc();
+    let mut cmd = Command::new(&llvm_mc);
+    cmd.arg("-triple={llvm_target}")
+        .arg("-mcpu={cpu}")
+        .arg("-I")
+        .arg(bsp_common);
+{ccrh_flag}    cmd.arg("-filetype=obj")
+        .arg(start_src)
+        .arg("-o")
+        .arg(&start_obj);
+
+    let status = cmd
+        .status()
+        .unwrap_or_else(|e| panic!("failed to run {{}}: {{e}}", llvm_mc.display()));
+    assert!(
+        status.success(),
+        "llvm-mc failed assembling {{start_src}} with status {{status}}"
+    );
+
+    println!("cargo:rustc-link-arg={{}}", start_obj.display());
+}}
+"#,
+        prefix_bin = escape_quoted(&path_str(&prefix_bin)),
+        start_s = escape_quoted(&path_str(&start_s)),
+        bsp_common = escape_quoted(&path_str(&bsp_common)),
+        llvm_target = target.llvm_target,
+        cpu = cpu,
+        ccrh_flag = ccrh_flag,
+    )
+}
+
+pub fn render_c_ffi_build_rs(
+    target: &CatalogTarget,
+    cpu: &str,
+    board: BoardMode,
+    assets: &ResolvedAssets,
+) -> String {
+    let bsp = select_bsp(target, board);
+    let is_std = target.os == "rustauto";
+    let bsp_assembly = if !is_std && bsp.needs_custom_link {
+        let start_s = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.start_asm);
+        let bsp_common = assets.bsp_dir.join("common");
+        let prefix_bin = assets.prefix_dir.join("bin");
+        let ccrh_flag = if target.abi == "ccrh" {
+            "    cmd.arg(\"-defsym=RH850_CCRH=1\");\n"
+        } else {
+            ""
+        };
+        format!(
+            r#"
+    // Assemble physical BSP startup ({start_s})
+    let start_src = "{start_s}";
+    println!("cargo:rerun-if-changed={{start_src}}");
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR not set")?);
+    let start_obj = out_dir.join("start_bsp.o");
+    let llvm_mc = env::var_os("LLVM_MC")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {{
+            let staged = PathBuf::from("{prefix_bin}").join("llvm-mc");
+            if staged.is_file() {{ staged }} else {{ PathBuf::from("llvm-mc") }}
+        }});
+    let mut cmd = std::process::Command::new(&llvm_mc);
+    cmd.arg("-triple={llvm_target}")
+        .arg("-mcpu={cpu}")
+        .arg("-I")
+        .arg("{bsp_common}");
+{ccrh_flag}    cmd.arg("-filetype=obj")
+        .arg(start_src)
+        .arg("-o")
+        .arg(&start_obj);
+    let status = cmd.status()?;
+    if !status.success() {{
+        return Err(format!("llvm-mc failed assembling {{start_src}}").into());
+    }}
+    println!("cargo:rustc-link-arg={{}}", start_obj.display());
+"#,
+            start_s = escape_quoted(&path_str(&start_s)),
+            prefix_bin = escape_quoted(&path_str(&prefix_bin)),
+            bsp_common = escape_quoted(&path_str(&bsp_common)),
+            llvm_target = target.llvm_target,
+            cpu = cpu,
+            ccrh_flag = ccrh_flag,
+        )
+    } else {
+        String::new()
+    };
+
+    format!(
+        r##"use std::env;
+use std::error::Error;
+use std::fs;
+use std::path::PathBuf;
+
+const FALLBACK_BINDINGS: &str = r#"#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct SensorSample {{
+    pub raw: i32,
+    pub gain: i32,
+}}
+
+unsafe extern "C" {{
+    pub fn c_sensor_scale(s: SensorSample, bias_out: *mut i32) -> i32;
+    pub fn cpp_pid_eval(e0: i32, e1: i32) -> i32;
+}}
+"#;
+
+fn main() -> Result<(), Box<dyn Error>> {{
+    let tc = rustauto_cc::Toolchain::from_env()?;
+
+    tc.build()
+        .file("csrc/native_c.c")
+        .cpp_file("csrc/native_cpp.cpp")
+        .include("csrc")
+        .header("csrc/native.h")
+        .compile("native_drivers")?;
+
+    match tc
+        .bindgen()
+        .header("csrc/native.h")
+        .include("csrc")
+        .allowlist_type("SensorSample")
+        .allowlist_function("c_sensor_scale")
+        .allowlist_function("cpp_pid_eval")
+        .generate_to_out_dir("bindings.rs")
+    {{
+        Ok(_) => {{}}
+        Err(rustauto_cc::Error::BindgenNotFound {{ .. }}) => {{
+            let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR not set")?);
+            fs::write(out_dir.join("bindings.rs"), FALLBACK_BINDINGS)?;
+        }}
+        Err(err) => return Err(err.into()),
+    }}
+{bsp_assembly}
+    Ok(())
+}}
+"##
+    )
+}
+
+pub fn render_nostd_main_rs() -> &'static str {
+    r#"#![no_std]
+#![no_main]
+
+use core::hint::black_box;
+use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+static COUNTER: AtomicU32 = AtomicU32::new(10);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_main() -> u32 {
+    let prev = COUNTER.fetch_add(black_box(15), Ordering::SeqCst);
+    let cur = COUNTER.load(Ordering::Acquire);
+    let q = (black_box(125u32) / black_box(5u32))
+        .wrapping_add(prev)
+        .wrapping_add(cur);
+    let fp = ((black_box(3.5f32) * black_box(4.0f32)) + black_box(2.0f32)) as u32;
+    q.wrapping_add(fp)
+}
+"#
+}
+
+pub fn render_std_main_rs() -> &'static str {
+    r#"use std::panic::catch_unwind;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+const CAP: usize = 128;
+static BUF: [AtomicU8; CAP] = [const { AtomicU8::new(0) }; CAP];
+static LEN: AtomicUsize = AtomicUsize::new(0);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _rustauto_putc(c: i32) -> i32 {
+    let idx = LEN.fetch_add(1, Ordering::Relaxed);
+    if idx < CAP {
+        BUF[idx].store(c as u8, Ordering::Relaxed);
+    }
+    c & 0xFF
+}
+
+fn main() -> ExitCode {
+    let values: Vec<u32> = (1..=5u32).map(|i| i * i).collect();
+    let sum: u32 = values.iter().sum();
+    if sum != 55 {
+        return ExitCode::from(1);
+    }
+
+    let msg = format!("sum={sum}");
+    println!("{msg}");
+
+    let caught = catch_unwind(|| -> i32 {
+        panic!("rustauto-std-check");
+    });
+    if caught.is_ok() {
+        return ExitCode::from(2);
+    }
+
+    ExitCode::from(0)
+}
+"#
+}
+
+pub fn render_c_ffi_main_rs(target: &CatalogTarget) -> &'static str {
+    if target.os == "rustauto" {
+        r#"use std::hint::black_box;
+use std::process::ExitCode;
+
+mod ffi {
+    include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+}
+
+use ffi::{SensorSample, c_sensor_scale, cpp_pid_eval};
+
+fn main() -> ExitCode {
+    let sample = SensorSample {
+        raw: black_box(12),
+        gain: black_box(5),
+    };
+    let mut bias: i32 = 0;
+    // SAFETY: `c_sensor_scale` is a C ABI function compiled into `libnative_drivers.a`
+    // that reads `sample` by value and writes an initialized `i32` to `bias`.
+    let c_res = unsafe { c_sensor_scale(sample, &mut bias) };
+    // SAFETY: `cpp_pid_eval` is a C ABI wrapper over stateless C++17 arithmetic
+    // compiled into `libnative_drivers.a` with no pointer dereferences.
+    let cpp_res = unsafe { cpp_pid_eval(black_box(4), black_box(6)) };
+    let total = c_res + bias + cpp_res;
+    if total == 182 {
+        ExitCode::from(0)
+    } else {
+        ExitCode::from(1)
+    }
+}
+"#
+    } else {
+        r#"#![no_std]
+#![no_main]
+
+use core::hint::black_box;
+use core::panic::PanicInfo;
+
+mod ffi {
+    include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+}
+
+use ffi::{SensorSample, c_sensor_scale, cpp_pid_eval};
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_main() -> u32 {
+    let sample = SensorSample {
+        raw: black_box(12),
+        gain: black_box(5),
+    };
+    let mut bias: i32 = 0;
+    // SAFETY: `c_sensor_scale` is a C ABI function compiled into `libnative_drivers.a`
+    // that reads `sample` by value and writes an initialized `i32` to `bias`.
+    let c_res = unsafe { c_sensor_scale(sample, &mut bias) };
+    // SAFETY: `cpp_pid_eval` is a C ABI wrapper over stateless C++17 arithmetic
+    // compiled into `libnative_drivers.a` with no pointer dereferences.
+    let cpp_res = unsafe { cpp_pid_eval(black_box(4), black_box(6)) };
+    (c_res + bias + cpp_res) as u32
+}
+"#
+    }
+}
+
+pub fn render_c_ffi_header() -> &'static str {
+    r#"#ifndef RUSTAUTO_NATIVE_H
+#define RUSTAUTO_NATIVE_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct SensorSample {
+  int32_t raw;
+  int32_t gain;
+} SensorSample;
+
+int32_t c_sensor_scale(SensorSample s, int32_t *bias_out);
+int32_t cpp_pid_eval(int32_t e0, int32_t e1);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
+"#
+}
+
+pub fn render_c_ffi_c() -> &'static str {
+    r#"#include "native.h"
+
+int32_t c_sensor_scale(SensorSample s, int32_t *bias_out) {
+  int32_t scaled = s.raw * s.gain;
+  if (bias_out)
+    *bias_out = scaled + 7;
+  return scaled - 3;
+}
+"#
+}
+
+pub fn render_c_ffi_cpp() -> &'static str {
+    r#"#include "native.h"
+
+#include <cstdint>
+
+class PidAccumulator {
+  int32_t kp_;
+  int32_t ki_;
+  int32_t integral_{0};
+
+public:
+  constexpr PidAccumulator(int32_t kp, int32_t ki) : kp_(kp), ki_(ki) {}
+  int32_t step(int32_t err) {
+    integral_ += err;
+    return kp_ * err + ki_ * integral_;
+  }
+};
+
+extern "C" int32_t cpp_pid_eval(int32_t e0, int32_t e1) {
+  PidAccumulator pid(3, 2);
+  return pid.step(e0) + pid.step(e1);
+}
+"#
+}
+
+pub fn render_cmake_lists(
+    project_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    assets: &ResolvedAssets,
+) -> String {
+    let cmake_ident = sanitize_cmake_ident(project_name);
+    let toolchain_file_name = match target.arch {
+        Architecture::TriCore => "tricore-rustauto.cmake",
+        Architecture::Rh850 => "rh850-rustauto.cmake",
+    };
+    let toolchain_file = assets.cmake_dir.join(toolchain_file_name);
+
+    format!(
+        r#"cmake_minimum_required(VERSION 3.20)
+# Configure example:
+#   cmake -S . -B build \
+#     -DCMAKE_TOOLCHAIN_FILE="{toolchain_file}" \
+#     -DRUSTAUTO_CPU={cpu} \
+#     -DCMAKE_BUILD_TYPE=Release
+project({cmake_ident} LANGUAGES C CXX)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+add_library(dsp_c STATIC src/dsp_c.c)
+target_include_directories(dsp_c PUBLIC src)
+target_compile_options(dsp_c PRIVATE -Wall -Werror -g)
+
+add_executable({project_name}.elf src/main.cpp)
+target_link_libraries({project_name}.elf PRIVATE dsp_c m)
+target_compile_options({project_name}.elf PRIVATE -fno-exceptions -fno-rtti -Wall -Werror -g)
+
+option(RUSTAUTO_ENABLE_RUST_STATICLIB "Build and link the #![no_std] Rust staticlib into {project_name}.elf" OFF)
+option(RUSTAUTO_ENABLE_THIN_LTO "Enable cross-language ThinLTO between C/C++ and Rust staticlib" OFF)
+if(RUSTAUTO_ENABLE_RUST_STATICLIB AND COMMAND rustauto_add_rust_staticlib)
+  set(_rust_dsp_extra_args "")
+  if(RUSTAUTO_ENABLE_THIN_LTO)
+    list(APPEND _rust_dsp_extra_args THIN_LTO)
+    target_compile_options(dsp_c PRIVATE -flto=thin)
+  endif()
+  rustauto_add_rust_staticlib(rust_dsp
+    CRATE_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_dsp"
+    HEADER "rust_dsp.h"
+    CBINDGEN_CONFIG "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_dsp/cbindgen.toml"
+    OFFLINE
+    ${{_rust_dsp_extra_args}}
+  )
+  target_link_libraries({project_name}.elf PRIVATE rust_dsp)
+  target_compile_definitions({project_name}.elf PRIVATE RUSTAUTO_WITH_RUST_STATICLIB=1)
+endif()
+
+option(RUSTAUTO_ENABLE_STACK_CHECK "Run rustauto-stack-analyzer --strict after linking" OFF)
+if(RUSTAUTO_ENABLE_STACK_CHECK AND COMMAND rustauto_add_stack_check)
+  rustauto_add_stack_check({project_name}.elf
+    CSV "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.stack.csv"
+    SARIF "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.stack.sarif"
+  )
+endif()
+"#,
+        toolchain_file = path_str(&toolchain_file),
+        cpu = cpu,
+        cmake_ident = cmake_ident,
+        project_name = project_name,
+    )
+}
+
+pub fn render_cmake_dsp_h() -> &'static str {
+    r#"#ifndef RUSTAUTO_DSP_C_H
+#define RUSTAUTO_DSP_C_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+  int32_t acc;
+  uint32_t crc;
+} DspState;
+
+void dsp_update(DspState *st, const int16_t *samples, size_t n, float gain);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
+"#
+}
+
+pub fn render_cmake_dsp_c() -> &'static str {
+    r#"#include "dsp_c.h"
+
+#include <math.h>
+
+void dsp_update(DspState *st, const int16_t *samples, size_t n, float gain) {
+  if (!st || !samples)
+    return;
+  uint32_t h = st->crc ? st->crc : 2166136261u;
+  int32_t acc = st->acc;
+  for (size_t i = 0; i < n; ++i) {
+    float scaled = (float)samples[i] * gain;
+    int32_t v = (int32_t)floorf(scaled + 0.5f);
+    acc += v;
+    h = (h ^ (uint32_t)acc) * 16777619u;
+  }
+  st->acc = acc;
+  st->crc = h;
+}
+"#
+}
+
+pub fn render_cmake_main_cpp() -> &'static str {
+    r#"#include "dsp_c.h"
+#ifdef RUSTAUTO_WITH_RUST_STATICLIB
+#include "rust_dsp.h"
+#endif
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <optional>
+
+static std::optional<int32_t> bounded_bias(int32_t x) {
+  if (x < -100 || x > 100)
+    return std::nullopt;
+  return std::clamp(x, -50, 50);
+}
+
+int main() {
+  std::array<int16_t, 6> samples{4, -8, 12, 7, -3, 19};
+  DspState st{0, 0};
+  dsp_update(&st, samples.data(), samples.size(), 1.5f);
+
+  std::unique_ptr<int32_t> extra(new int32_t(bounded_bias(72).value_or(0)));
+#ifdef RUSTAUTO_WITH_RUST_STATICLIB
+  RustDspInput rust_in{st.acc, st.crc};
+  uint32_t h = rust_dsp_mix(rust_in, *extra);
+#else
+  uint32_t h = st.crc ^ static_cast<uint32_t>(st.acc + *extra);
+#endif
+  return static_cast<int>((h % 120u) + 5u);
+}
+"#
+}
+
+pub fn render_rust_dsp_cargo_toml() -> &'static str {
+    r#"[package]
+name = "rust_dsp"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["staticlib"]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+lto = false
+"#
+}
+
+pub fn render_rust_dsp_cbindgen_toml(project_name: &str) -> String {
+    format!(
+        r#"language = "C"
+cpp_compat = true
+include_guard = "RUSTAUTO_RUST_DSP_H"
+pragma_once = false
+autogen_warning = "/* Generated by cbindgen from {project_name}/rust_dsp — do not edit manually. */"
+style = "both"
+"#
+    )
+}
+
+pub fn render_rust_dsp_lib_rs() -> &'static str {
+    r#"#![no_std]
+
+use core::panic::PanicInfo;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RustDspInput {
+    pub acc: i32,
+    pub crc: u32,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dsp_mix(input: RustDspInput, extra: i32) -> u32 {
+    input.crc ^ (input.acc.wrapping_add(extra) as u32)
+}
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+"#
+}
+
+pub fn render_clangd(target: &CatalogTarget, cpu: &str, template: TemplateKind) -> String {
+    let mut out = String::from("CompileFlags:\n");
+    if template == TemplateKind::CmakeCpp {
+        out.push_str("  CompilationDatabase: build\n");
+    }
+    out.push_str("  Add:\n");
+    out.push_str(&format!("    - --target={}\n", target.llvm_target));
+    out.push_str(&format!("    - -mcpu={cpu}\n"));
+    if target.abi == "ccrh" {
+        out.push_str("    - -mabi=ccrh\n");
+    }
+    out.push_str("    - -ffreestanding\n");
+    if template == TemplateKind::CFfi {
+        out.push_str("    - -Wall\n    - -Wextra\n");
+    }
+    out.push_str(
+        "---\nIf:\n  PathMatch: .*\\.cpp\nCompileFlags:\n  Add:\n    - -std=c++17\n    - -fno-exceptions\n    - -fno-rtti\n",
+    );
+    out
+}
+
+pub fn render_vscode_settings(
+    target: &CatalogTarget,
+    template: TemplateKind,
+    rustup_toolchain: &str,
+    assets: &ResolvedAssets,
+) -> String {
+    let clangd_path = escape_quoted(&path_str(&assets.prefix_dir.join("bin").join("clangd")));
+    let clang_glob = escape_quoted(&path_str(&assets.prefix_dir.join("bin").join("clang*")));
+    let tc = escape_quoted(rustup_toolchain);
+
+    match template {
+        TemplateKind::NoStd | TemplateKind::Std => format!(
+            r#"{{
+  "rust-analyzer.cargo.target": "{triple}",
+  "rust-analyzer.cargo.allTargets": false,
+  "rust-analyzer.cargo.extraEnv": {{
+    "RUSTUP_TOOLCHAIN": "{tc}"
+  }},
+  "rust-analyzer.server.extraEnv": {{
+    "RUSTUP_TOOLCHAIN": "{tc}"
+  }},
+  "rust-analyzer.check.command": "clippy",
+  "rust-analyzer.check.allTargets": false,
+  "rust-analyzer.check.extraArgs": [
+    "--offline"
+  ],
+  "rust-analyzer.procMacro.enable": true
+}}
+"#,
+            triple = target.triple,
+        ),
+        TemplateKind::CFfi => format!(
+            r#"{{
+  "rust-analyzer.cargo.target": "{triple}",
+  "rust-analyzer.cargo.allTargets": false,
+  "rust-analyzer.cargo.extraEnv": {{
+    "RUSTUP_TOOLCHAIN": "{tc}"
+  }},
+  "rust-analyzer.server.extraEnv": {{
+    "RUSTUP_TOOLCHAIN": "{tc}"
+  }},
+  "rust-analyzer.check.command": "clippy",
+  "rust-analyzer.check.allTargets": false,
+  "rust-analyzer.check.extraArgs": [
+    "--offline"
+  ],
+  "rust-analyzer.procMacro.enable": true,
+  "clangd.path": "{clangd_path}",
+  "clangd.arguments": [
+    "--background-index",
+    "--query-driver={clang_glob}"
+  ]
+}}
+"#,
+            triple = target.triple,
+        ),
+        TemplateKind::CmakeCpp => format!(
+            r#"{{
+  "rust-analyzer.cargo.target": "{triple}",
+  "rust-analyzer.cargo.allTargets": false,
+  "rust-analyzer.cargo.extraEnv": {{
+    "RUSTUP_TOOLCHAIN": "{tc}"
+  }},
+  "clangd.path": "{clangd_path}",
+  "clangd.arguments": [
+    "--background-index",
+    "--compile-commands-dir=${{workspaceFolder}}/build",
+    "--query-driver={clang_glob}"
+  ]
+}}
+"#,
+            triple = target.triple,
+        ),
+    }
+}
+
+pub fn render_vscode_launch(
+    project_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    template: TemplateKind,
+    board: BoardMode,
+) -> String {
+    let bsp = select_bsp(target, board);
+    let entry_sym = if target.os == "rustauto" || template == TemplateKind::CmakeCpp {
+        "main"
+    } else {
+        "rust_main"
+    };
+    let board_label = match board {
+        BoardMode::Qemu => "QEMU",
+        BoardMode::Silicon => "Silicon Probe",
+        BoardMode::RamHil => "RAM-HIL Probe",
+    };
+    let arch_label = match target.arch {
+        Architecture::TriCore => "TriCore",
+        Architecture::Rh850 => "RH850",
+    };
+
+    if template == TemplateKind::CmakeCpp {
+        return format!(
+            r#"{{
+  "version": "0.2.0",
+  "configurations": [
+    {{
+      "name": "Debug {project_name} ({arch_label} {cpu} {board_label} :{port})",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${{workspaceFolder}}/build/{project_name}.elf",
+      "cwd": "${{workspaceFolder}}",
+      "MIMode": "gdb",
+      "miDebuggerPath": "gdb-multiarch",
+      "miDebuggerServerAddress": "localhost:{port}",
+      "stopAtEntry": false,
+      "setupCommands": [
+        {{
+          "description": "Enable pretty printing",
+          "text": "-enable-pretty-printing",
+          "ignoreFailures": true
+        }},
+        {{
+          "description": "Break on {entry_sym}",
+          "text": "break {entry_sym}",
+          "ignoreFailures": true
+        }},
+        {{
+          "description": "Break on _halt",
+          "text": "break _halt",
+          "ignoreFailures": true
+        }}
+      ]
+    }}
+  ]
+}}
+"#,
+            port = bsp.gdb_port,
+        );
+    }
+
+    format!(
+        r#"{{
+  "version": "0.2.0",
+  "configurations": [
+    {{
+      "name": "Debug {project_name} ({arch_label} {cpu} {board_label} :{port})",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${{workspaceFolder}}/target/{triple}/debug/{project_name}",
+      "cwd": "${{workspaceFolder}}",
+      "MIMode": "gdb",
+      "miDebuggerPath": "gdb-multiarch",
+      "miDebuggerServerAddress": "localhost:{port}",
+      "stopAtEntry": false,
+      "setupCommands": [
+        {{
+          "description": "Enable pretty printing",
+          "text": "-enable-pretty-printing",
+          "ignoreFailures": true
+        }},
+        {{
+          "description": "Break on {entry_sym}",
+          "text": "break {entry_sym}",
+          "ignoreFailures": true
+        }},
+        {{
+          "description": "Break on _halt",
+          "text": "break _halt",
+          "ignoreFailures": true
+        }}
+      ]
+    }},
+    {{
+      "name": "Debug {project_name} Release ({arch_label} {cpu} {board_label} :{port})",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${{workspaceFolder}}/target/{triple}/release/{project_name}",
+      "cwd": "${{workspaceFolder}}",
+      "MIMode": "gdb",
+      "miDebuggerPath": "gdb-multiarch",
+      "miDebuggerServerAddress": "localhost:{port}",
+      "stopAtEntry": false,
+      "setupCommands": [
+        {{
+          "description": "Break on {entry_sym}",
+          "text": "break {entry_sym}",
+          "ignoreFailures": true
+        }},
+        {{
+          "description": "Break on _halt",
+          "text": "break _halt",
+          "ignoreFailures": true
+        }}
+      ]
+    }}
+  ]
+}}
+"#,
+        triple = target.triple,
+        port = bsp.gdb_port,
+    )
+}
+
+pub fn render_debug_cmm(
+    project_name: &str,
+    target: &CatalogTarget,
+    template: TemplateKind,
+    board: BoardMode,
+) -> String {
+    let bsp = select_bsp(target, board);
+    let default_elf = if template == TemplateKind::CmakeCpp {
+        format!("build/{project_name}.elf")
+    } else {
+        format!("target/{}/debug/{project_name}", target.triple)
+    };
+    let entry_sym = if target.os == "rustauto" || template == TemplateKind::CmakeCpp {
+        "main"
+    } else {
+        "rust_main"
+    };
+    let banner = match target.cpu_profile {
+        CpuProfile::Tc162 => "Infineon AURIX TC3xx (TC1.6.2)",
+        CpuProfile::Tc18 => "Infineon AURIX TC4xx (TC1.8)",
+        CpuProfile::G3m => "Renesas RH850/G3M",
+        CpuProfile::G4mh => "Renesas RH850/U2x (G4MH)",
+    };
+
+    format!(
+        r#"; =============================================================================
+; RustAuto Lauterbach TRACE32 Script — {banner} ({project_name})
+; =============================================================================
+; Usage:
+;   DO debug.cmm [path/to/firmware.elf] [{t32_cpu}]
+;
+; Target: {triple} (board: {board})
+; =============================================================================
+
+ENTRY &elf &cpu
+
+IF "&elf"==""
+(
+  &elf="{default_elf}"
+)
+IF "&cpu"==""
+(
+  &cpu="{t32_cpu}"
+)
+
+RESet
+SYStem.CPU &cpu
+SYStem.Up
+
+Data.LOAD.Elf "&elf"
+
+IF sYmbol.EXIST({entry_sym})
+(
+  Break.Set {entry_sym} /Program
+)
+IF sYmbol.EXIST(_halt)
+(
+  Break.Set _halt /Program
+)
+
+WinCLEAR
+WinPOS 0% 0% 60% 65%
+List.auto
+WinPOS 60% 0% 40% 65%
+Register.view /SpotLight
+WinPOS 0% 65% 100% 35%
+Frame.view /Locals /Caller
+
+ENDDO
+"#,
+        t32_cpu = bsp.t32_cpu,
+        triple = target.triple,
+        board = board.as_str(),
+    )
+}
+
+pub fn render_gdbinit(
+    project_name: &str,
+    target: &CatalogTarget,
+    template: TemplateKind,
+    board: BoardMode,
+) -> String {
+    let bsp = select_bsp(target, board);
+    let entry_sym = if target.os == "rustauto" || template == TemplateKind::CmakeCpp {
+        "main"
+    } else {
+        "rust_main"
+    };
+    let (arch_title, reg_cmd, reg_doc) = match target.arch {
+        Architecture::TriCore => (
+            "TriCore",
+            "info registers d2 a0 a1 a8 a9 a10 a11 pc psw pcxi fcx lcx",
+            "Inspect TriCore return register (d2), SDA bases (a0/a1/a8/a9), stack (a10), return addr (a11), and CSA state.",
+        ),
+        Architecture::Rh850 => (
+            "RH850",
+            "info registers r3 r4 r5 r10 r30 r31 pc psw",
+            "Inspect RH850 stack (r3/sp), gp (r4), tp (r5), return (r10), ep (r30), lp (r31), pc, and psw.",
+        ),
+    };
+
+    format!(
+        r#"# RustAuto GDB Init — {project_name} ({triple}, board: {board})
+set pagination off
+set confirm off
+set print pretty on
+set disassemble-next-line auto
+
+target remote localhost:{port}
+
+break {entry_sym}
+break _halt
+
+define rustauto-regs
+  printf "=== {arch_title} Key Registers ===\n"
+  {reg_cmd}
+end
+document rustauto-regs
+{reg_doc}
+end
+"#,
+        triple = target.triple,
+        board = board.as_str(),
+        port = bsp.gdb_port,
+    )
+}
+
+pub fn render_gitignore(template: TemplateKind) -> &'static str {
+    match template {
+        TemplateKind::CmakeCpp => "/build\n/rust_dsp/target\n",
+        TemplateKind::NoStd | TemplateKind::Std | TemplateKind::CFfi => "/target\n",
+    }
+}

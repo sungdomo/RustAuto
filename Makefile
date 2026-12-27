@@ -73,11 +73,17 @@ check-examples: ## Verify Cargo example portability (no parent-relative paths)
 	@set -e; \
 	for f in \
 		examples/cargo-nostd-demo/.cargo/config.toml \
+		examples/cargo-nostd-demo/Cargo.toml \
 		examples/cargo-c-ffi-demo/.cargo/config.toml \
 		examples/cargo-std-demo/.cargo/config.toml \
+		examples/cargo-std-demo/Cargo.toml \
+		examples/cmake-cpp-demo/rust_dsp/Cargo.toml \
 		examples/cargo-c-ffi-demo/build-native.sh; do \
 		if grep -q '\.\./\.\./' "$$f"; then echo "ERROR: parent-relative path found in $$f" >&2; exit 1; fi; \
 	done; \
+	if grep -vF 'rustauto-cc = { path = "../../crates/rustauto-cc" }' examples/cargo-c-ffi-demo/Cargo.toml | grep -q '\.\./\.\./'; then \
+		echo "ERROR: unexpected parent-relative path found in examples/cargo-c-ffi-demo/Cargo.toml" >&2; exit 1; \
+	fi; \
 	if grep -qE '(-Tdefault\.ld|dead-reloc-in-nonalloc)' examples/cargo-std-demo/.cargo/config.toml; then \
 		echo "ERROR: manual LLD defaults should not be repeated in examples/cargo-std-demo/.cargo/config.toml" >&2; exit 1; \
 	fi

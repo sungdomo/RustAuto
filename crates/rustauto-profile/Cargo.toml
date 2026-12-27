@@ -1,8 +1,8 @@
 [package]
 name = "rustauto-profile"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
 description = "Safe #![no_std] Rust bindings for the RustAuto bare-metal LLVM Raw Profile v10 runtime"
 
 [lib]

@@ -495,13 +495,14 @@ import sys
 
 src_root = sys.argv[1]
 dst_root = sys.argv[2]
-exclude_vcs = sys.argv[3] == "1"
+exclude_vcs = sys.argv[3] if sys.argv[3] in ("1", "2") else ""
 
 src_entries = {}
 src_dirs = {""}
 for dirpath, dirnames, filenames in os.walk(src_root):
     if exclude_vcs:
-        dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__")]
+        excluded_dirs = (".git", "__pycache__", "target") if exclude_vcs == "2" else (".git", "__pycache__")
+        dirnames[:] = [d for d in dirnames if d not in excluded_dirs]
         filenames = [f for f in filenames if f != ".git"]
     rel_dir = os.path.relpath(dirpath, src_root)
     if rel_dir == ".":
@@ -642,7 +643,7 @@ install_from_archive() {
   for tool in \
     cargo llvm-profdata llvm-cov \
     rustauto-self-test rustauto-safety-check rustauto-stack-analyzer \
-    cargo-rustauto-cov rustauto-runner \
+    cargo-rustauto-cov cargo-rustauto-new rustauto-runner \
     clangd clang-tidy clippy-driver cargo-clippy rustfmt cargo-fmt rust-analyzer-proc-macro-srv; do
     if [[ ! -x "${PREBUILT_DIR}/bin/${tool}" ]]; then
       echo "ERROR: prebuilt ${tool} not found or not executable at ${PREBUILT_DIR}/bin/${tool}." >&2
@@ -685,6 +686,19 @@ install_from_archive() {
     if [[ -f "${ROOT_DIR}/SBOM.spdx.json" && ! -f "${PREFIX}/SBOM.spdx.json" ]]; then
       cp -pf "${ROOT_DIR}/SBOM.spdx.json" "${PREFIX}/SBOM.spdx.json"
     fi
+    local share_dir="${PREFIX}/share/rustauto"
+    mkdir -p "${share_dir}/crates"
+    for asset_dir in bsp cmake qualification; do
+      if [[ ! -d "${share_dir}/${asset_dir}" && -d "${ROOT_DIR}/${asset_dir}" ]]; then
+        cp -a "${ROOT_DIR}/${asset_dir}" "${share_dir}/${asset_dir}"
+      fi
+    done
+    for companion_crate in rustauto-cc rustauto-bmhd rustauto-profile; do
+      if [[ ! -d "${share_dir}/crates/${companion_crate}" && -d "${ROOT_DIR}/crates/${companion_crate}" ]]; then
+        cp -a "${ROOT_DIR}/crates/${companion_crate}" "${share_dir}/crates/${companion_crate}"
+        rm -rf "${share_dir}/crates/${companion_crate}/target"
+      fi
+    done
     local prefix_manifest="${PREFIX}/MANIFEST.sha256"
     sed -n 's|^\([0-9a-fA-F]\{64\}[[:space:]][[:space:]*]\)\./toolchain/|\1./|p' "${MANIFEST_FILE}" > "${prefix_manifest}.tmp.$$"
     if [[ -s "${prefix_manifest}.tmp.$$" ]]; then
@@ -717,6 +731,19 @@ install_from_archive() {
     if [[ -f "${ROOT_DIR}/SBOM.spdx.json" && ! -f "${STAGE_DIR}/SBOM.spdx.json" ]]; then
       cp -pf "${ROOT_DIR}/SBOM.spdx.json" "${STAGE_DIR}/SBOM.spdx.json"
     fi
+    local share_dir="${STAGE_DIR}/share/rustauto"
+    mkdir -p "${share_dir}/crates"
+    for asset_dir in bsp cmake qualification; do
+      if [[ ! -d "${share_dir}/${asset_dir}" && -d "${ROOT_DIR}/${asset_dir}" ]]; then
+        cp -a "${ROOT_DIR}/${asset_dir}" "${share_dir}/${asset_dir}"
+      fi
+    done
+    for companion_crate in rustauto-cc rustauto-bmhd rustauto-profile; do
+      if [[ ! -d "${share_dir}/crates/${companion_crate}" && -d "${ROOT_DIR}/crates/${companion_crate}" ]]; then
+        cp -a "${ROOT_DIR}/crates/${companion_crate}" "${share_dir}/crates/${companion_crate}"
+        rm -rf "${share_dir}/crates/${companion_crate}/target"
+      fi
+    done
 
     local stage_manifest="${STAGE_DIR}/MANIFEST.sha256"
     sed -n 's|^\([0-9a-fA-F]\{64\}[[:space:]][[:space:]*]\)\./toolchain/|\1./|p' "${MANIFEST_FILE}" > "${stage_manifest}.tmp.$$"
@@ -734,7 +761,7 @@ install_from_archive() {
     for tool in \
       rustc cargo llvm-profdata llvm-cov \
       rustauto-self-test rustauto-safety-check rustauto-stack-analyzer \
-      cargo-rustauto-cov rustauto-runner \
+      cargo-rustauto-cov cargo-rustauto-new rustauto-runner \
       clangd clang-tidy clippy-driver cargo-clippy rustfmt cargo-fmt rust-analyzer-proc-macro-srv; do
       if [[ ! -x "${STAGE_DIR}/bin/${tool}" ]]; then
         echo "ERROR: staged binary ${STAGE_DIR}/bin/${tool} is missing or not executable; target prefix '${PREFIX}' was not modified." >&2
@@ -894,7 +921,7 @@ install_from_source_tree() {
   if [[ ! -x "${ROOT_DIR}/target/release/rustauto-runner" && ! -x "${ROOT_DIR}/target/debug/rustauto-runner" ]]; then
     env -u RUSTC "${cargo_src}" build --offline --release --manifest-path "${ROOT_DIR}/Cargo.toml" -p rustauto-qemu-runner --bin rustauto-runner
   fi
-  for tool in rustauto-self-test rustauto-safety-check rustauto-stack-analyzer cargo-rustauto-cov rustauto-runner; do
+  for tool in rustauto-self-test rustauto-safety-check rustauto-stack-analyzer cargo-rustauto-cov cargo-rustauto-new rustauto-runner; do
     if [[ -x "${ROOT_DIR}/target/release/${tool}" ]]; then
       copy_if_newer "${ROOT_DIR}/target/release/${tool}" "${PREFIX}/bin/${tool}"
     elif [[ -x "${ROOT_DIR}/target/debug/${tool}" ]]; then
@@ -1067,6 +1094,19 @@ install_from_source_tree() {
           copy_if_newer "${rt_dir}/${rt_f}" "${dst_dir}/self-contained/${rt_f}"
         fi
       done
+    fi
+  done
+
+  local share_dir="${PREFIX}/share/rustauto"
+  mkdir -p "${share_dir}/crates"
+  for asset_dir in bsp cmake qualification; do
+    if [[ -d "${ROOT_DIR}/${asset_dir}" ]]; then
+      sync_dir_incremental "${ROOT_DIR}/${asset_dir}" "${share_dir}/${asset_dir}" 1
+    fi
+  done
+  for companion_crate in rustauto-cc rustauto-bmhd rustauto-profile; do
+    if [[ -d "${ROOT_DIR}/crates/${companion_crate}" ]]; then
+      sync_dir_incremental "${ROOT_DIR}/crates/${companion_crate}" "${share_dir}/crates/${companion_crate}" 2
     fi
   done
 

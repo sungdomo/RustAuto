@@ -564,6 +564,7 @@ class TestInstallToolchainLifecycle(unittest.TestCase):
         "rustauto-safety-check",
         "rustauto-stack-analyzer",
         "cargo-rustauto-cov",
+        "cargo-rustauto-new",
         "rustauto-runner",
         "clangd",
         "clang-tidy",

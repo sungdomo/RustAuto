@@ -118,7 +118,7 @@ bash scripts/test-release-tarball.sh build/release/rustauto-0.4.0-linux-x86_64-f
 ## Guardrails & Workspace Boundaries
 
 - **No lint suppressions**: Fix reported issues in code rather than adding `#[allow(...)]`, `# noqa`, or `# shellcheck disable=...`, and do not weaken compiler or linter flags.
-- **Workspace scope**: `Cargo.toml` defines the 9 host workspace crates (`rustauto-targets`, `rustauto-elf`, `rustauto-abi-harness`, `rustauto-qemu-runner`, `rustauto-stack-analyzer`, `rustauto-profile`, `rustauto-bmhd`, `cargo-rustauto-cov`, `rustauto-cc`) with zero external crate dependencies. Do not modify `upstream/` or the excluded bare-metal crates during workspace Clippy/formatting runs.
+- **Workspace scope**: `Cargo.toml` defines the 10 host workspace crates (`rustauto-targets`, `rustauto-elf`, `rustauto-abi-harness`, `rustauto-qemu-runner`, `rustauto-stack-analyzer`, `rustauto-profile`, `rustauto-bmhd`, `cargo-rustauto-cov`, `cargo-rustauto-new`, `rustauto-cc`) with zero external crate dependencies. Do not modify `upstream/` or the excluded bare-metal crates during workspace Clippy/formatting runs.
 - **Patch integrity**: Do not auto-format or strip trailing whitespace from `patches/*.patch`, as unified diff context lines must remain intact for `make check-patches`.
 
 ## PR Merge, CI & Hygiene Guardrails

@@ -1,8 +1,8 @@
 [package]
 name = "rustauto-bmhd"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
 description = "Zero-dependency #![no_std] compile-time UCB Boot Mode Header (BMHD) generator with IEEE 802.3 CRC32 for Infineon AURIX TC3xx and TC4xx"
 
 [lib]

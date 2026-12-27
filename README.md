@@ -229,6 +229,7 @@ RustAuto/
 │   ├── rustauto-profile/       # Safe no_std LLVM Raw Profile v10 MC/DC buffer & streaming API
 │   ├── rustauto-bmhd/          # Zero-dep no_std AURIX TC3xx/TC4xx UCB BMHD CRC32 generator
 │   ├── cargo-rustauto-cov/     # Zero-dep Cargo MC/DC instrumentation & reporting CLI
+│   ├── cargo-rustauto-new/     # Zero-dep offline project scaffolding CLI for TriCore & RH850
 │   ├── rustauto-cc/            # Build-script crate for C/C++ compilation, llvm-ar & bindgen FFI
 │   ├── rustauto-atomic64/      # no_std 64-bit software atomics library (excluded target crate)
 │   ├── rustauto-tricore/       # no_std TriCore HAL: CSFR, IRQs, cache, HV, DSP (excluded)

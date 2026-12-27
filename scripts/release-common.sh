@@ -33,6 +33,7 @@ TOOLCHAIN_BINARIES=(
   rustauto-stack-analyzer
   rustauto-safety-check
   cargo-rustauto-cov
+  cargo-rustauto-new
   rustauto-runner
   clippy-driver
   cargo-clippy
@@ -173,6 +174,37 @@ verify_std_sysroot_dir() {
   fi
 }
 
+verify_share_assets() {
+  local toolchain_dir="$1"
+  local context="${2:-}"
+  local share_dir="${toolchain_dir}/share/rustauto"
+  local req_file
+
+  for req_file in \
+    bsp/common/tricore_startup.inc \
+    bsp/tricore-tc3xx/start.s \
+    bsp/tricore-tc3xx/memory.x \
+    bsp/tricore-tc4xx/start.s \
+    bsp/tricore-tc4xx/memory.x \
+    bsp/rh850-u2x/start.s \
+    bsp/rh850-u2x/memory.x \
+    cmake/tricore-rustauto.cmake \
+    cmake/rh850-rustauto.cmake \
+    qualification/SAFETY_MANUAL.md \
+    crates/rustauto-cc/Cargo.toml \
+    crates/rustauto-bmhd/Cargo.toml \
+    crates/rustauto-profile/Cargo.toml; do
+    if [[ ! -f "${share_dir}/${req_file}" ]]; then
+      if [[ -n "${context}" ]]; then
+        echo "ERROR: ${context} missing staged share asset ${share_dir}/${req_file}" >&2
+      else
+        echo "ERROR: missing required staged share asset ${share_dir}/${req_file}." >&2
+      fi
+      return 1
+    fi
+  done
+}
+
 verify_toolchain_layout() {
   local toolchain_dir="$1"
   local sysroot_dir="${2:-}"
@@ -180,6 +212,7 @@ verify_toolchain_layout() {
 
   verify_toolchain_binaries "${toolchain_dir}/bin" || return 1
   verify_toolchain_ide_assets "${toolchain_dir}" || return 1
+  verify_share_assets "${toolchain_dir}" || return 1
 
   for tgt in "${NOSTD_TARGETS[@]}"; do
     verify_nostd_sysroot_dir "${tgt}" "${toolchain_dir}/lib/rustlib/${tgt}/lib" || return 1

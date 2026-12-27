@@ -147,8 +147,10 @@ build_tarball() {
     done
     verify_helper_scripts "${pkg_dir}/scripts" "release archive"
     verify_helper_scripts "${pkg_dir}/toolchain/scripts" "staged toolchain"
-    cp -a "${ROOT_DIR}/crates/rustauto-cc" "${pkg_dir}/crates/rustauto-cc"
-    rm -rf "${pkg_dir}/crates/rustauto-cc/target"
+    for companion_crate in rustauto-cc rustauto-bmhd rustauto-profile; do
+      cp -a "${ROOT_DIR}/crates/${companion_crate}" "${pkg_dir}/crates/${companion_crate}"
+      rm -rf "${pkg_dir}/crates/${companion_crate}/target"
+    done
     if [[ -f "${ROOT_DIR}/docs/IDE_SETUP.md" ]]; then
       cp "${ROOT_DIR}/docs/IDE_SETUP.md" "${pkg_dir}/docs/"
     fi

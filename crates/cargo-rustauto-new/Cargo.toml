@@ -1,0 +1,17 @@
+[package]
+name = "cargo-rustauto-new"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency offline project scaffolding CLI for RustAuto TriCore & RH850 targets"
+
+[lib]
+name = "cargo_rustauto_new"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cargo-rustauto-new"
+path = "src/main.rs"
+
+[dependencies]
+rustauto-targets = { path = "../rustauto-targets" }
