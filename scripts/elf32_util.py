@@ -9,6 +9,7 @@ into a single zero-dependency module.
 from __future__ import annotations
 
 import argparse
+import binascii
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import json
@@ -469,20 +470,51 @@ class Elf32:
         )
 
 
+def _build_crc32_lsb_table(poly: int) -> tuple[int, ...]:
+    table: list[int] = []
+    for i in range(256):
+        crc = i
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ poly
+            else:
+                crc >>= 1
+        table.append(crc)
+    return tuple(table)
+
+
+def _build_crc16_lsb_table(poly: int) -> tuple[int, ...]:
+    poly &= 0xFFFF
+    table: list[int] = []
+    for i in range(256):
+        crc = i
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ poly
+            else:
+                crc >>= 1
+        table.append(crc & 0xFFFF)
+    return tuple(table)
+
+
+_CRC32C_TABLE: tuple[int, ...] = _build_crc32_lsb_table(0x82F63B78)
+_CRC16_LSB_TABLES: dict[int, tuple[int, ...]] = {
+    0xA001: _build_crc16_lsb_table(0xA001),
+}
+
+
 def _crc32c(data: bytes) -> int:
     """Compute CRC-32C (Castagnoli, poly 0x1EDC6F41 reflected 0x82F63B78)."""
     crc = 0xFFFFFFFF
+    table = _CRC32C_TABLE
     for b in data:
-        crc ^= b
-        for _ in range(8):
-            if crc & 1:
-                crc = (crc >> 1) ^ 0x82F63B78
-            else:
-                crc >>= 1
+        crc = table[(crc ^ b) & 0xFF] ^ (crc >> 8)
     return (~crc) & 0xFFFFFFFF
 
 
 def _crc16_msb(data: bytes, *, poly: int, init: int) -> int:
+    if poly == 0x1021:
+        return binascii.crc_hqx(data, init & 0xFFFF)
     crc = init & 0xFFFF
     for b in data:
         crc ^= b << 8
@@ -495,14 +527,14 @@ def _crc16_msb(data: bytes, *, poly: int, init: int) -> int:
 
 
 def _crc16_lsb(data: bytes, *, poly: int, init: int) -> int:
+    poly &= 0xFFFF
+    table = _CRC16_LSB_TABLES.get(poly)
+    if table is None:
+        table = _build_crc16_lsb_table(poly)
+        _CRC16_LSB_TABLES[poly] = table
     crc = init & 0xFFFF
     for b in data:
-        crc ^= b
-        for _ in range(8):
-            if crc & 1:
-                crc = (crc >> 1) ^ poly
-            else:
-                crc >>= 1
+        crc = table[(crc ^ b) & 0xFF] ^ (crc >> 8)
     return crc & 0xFFFF
 
 
@@ -533,7 +565,23 @@ def compute_crc(algorithm: str, data: bytes) -> tuple[int, int]:
     return fn(data), width
 
 
-def _resolve_manifest_addr(elf: Elf32, spec: int | str, field_name: str) -> int:
+def _lookup_cached_symbol(
+    sym_map: Mapping[str, int],
+    sym_name: str,
+    label: str,
+) -> int:
+    if sym_name in sym_map:
+        return sym_map[sym_name]
+    raise RuntimeError(f"Symbol {sym_name} not found in {label}")
+
+
+def _resolve_manifest_addr(
+    elf: Elf32,
+    spec: int | str,
+    field_name: str,
+    *,
+    sym_map: Mapping[str, int] | None = None,
+) -> int:
     if isinstance(spec, int) and not isinstance(spec, bool):
         return spec
     if isinstance(spec, str):
@@ -541,8 +589,72 @@ def _resolve_manifest_addr(elf: Elf32, spec: int | str, field_name: str) -> int:
         try:
             return int(s, 0)
         except ValueError:
+            if sym_map is not None:
+                return _lookup_cached_symbol(sym_map, s, elf._label)
             return elf.find_symbol(s)
     raise ValueError(f"Invalid manifest {field_name}: {spec!r}")
+
+
+def _addr_to_file_offset_from_phdrs(
+    load_phdrs: Sequence[ProgramHeader],
+    addr: int,
+    size: int,
+    label: str,
+) -> int:
+    if size <= 0:
+        raise ValueError(f"Patch size must be positive, got {size}")
+    for ph in load_phdrs:
+        if ph.p_vaddr <= addr and addr + size <= ph.p_vaddr + ph.p_filesz:
+            return ph.p_offset + (addr - ph.p_vaddr)
+    for ph in load_phdrs:
+        if ph.p_paddr <= addr and addr + size <= ph.p_paddr + ph.p_filesz:
+            return ph.p_offset + (addr - ph.p_paddr)
+    raise ValueError(
+        f"Address range 0x{addr:08x}..0x{addr + size:08x} is not backed by PT_LOAD file data in {label}"
+    )
+
+
+def _read_paddr_range_from_buf(
+    data: bytes | bytearray,
+    load_phdrs: Sequence[ProgramHeader],
+    start: int,
+    end: int,
+    *,
+    fill: int = 0xFF,
+    max_length: int = MAX_PADDR_RANGE_BYTES,
+) -> bytes:
+    if isinstance(start, bool) or not isinstance(start, int) or isinstance(end, bool) or not isinstance(end, int):
+        raise ValueError(f"Address range bounds must be integers, got start={start!r}, end={end!r}")
+    if isinstance(fill, bool) or not isinstance(fill, int):
+        raise ValueError(f"Fill byte must be an integer in 0..255, got {fill!r}")
+    if isinstance(max_length, bool) or not isinstance(max_length, int) or max_length < 0:
+        raise ValueError(f"max_length must be a non-negative integer, got {max_length!r}")
+    if start < 0 or end < start:
+        raise ValueError(f"Invalid address range: 0x{start:08x}..0x{end:08x}")
+    if end > ELF32_ADDR_LIMIT:
+        raise ValueError(
+            f"Address range 0x{start:08x}..0x{end:08x} exceeds 32-bit address space "
+            f"(0x{ELF32_ADDR_LIMIT:08x})"
+        )
+    if not (0 <= fill <= 0xFF):
+        raise ValueError(f"Fill byte must be in 0..255, got {fill}")
+    length = end - start
+    if length > max_length:
+        raise ValueError(
+            f"Address range 0x{start:08x}..0x{end:08x} ({length} bytes) exceeds "
+            f"maximum allowed span ({max_length} bytes)"
+        )
+    out = bytearray([fill]) * length
+    for ph in load_phdrs:
+        seg_lo = ph.p_paddr
+        seg_hi = ph.p_paddr + ph.p_filesz
+        ov_lo = max(start, seg_lo)
+        ov_hi = min(end, seg_hi)
+        if ov_lo < ov_hi:
+            file_lo = ph.p_offset + (ov_lo - seg_lo)
+            file_hi = file_lo + (ov_hi - ov_lo)
+            out[ov_lo - start : ov_hi - start] = data[file_lo:file_hi]
+    return bytes(out)
 
 
 def patch_elf32_crcs(
@@ -561,6 +673,20 @@ def patch_elf32_crcs(
     entries = manifest.get("checksums")
     if not isinstance(entries, list):
         raise ValueError("CRC manifest missing 'checksums' list")
+    if not entries:
+        return bytes(elf_bytes), []
+
+    elf = Elf32(elf_bytes, path=path)
+    load_phdrs: list[ProgramHeader] = []
+    for ph in elf.program_headers():
+        if ph.p_type != PT_LOAD or ph.p_filesz == 0:
+            continue
+        elf._validate_load_segment(ph, None)
+        load_phdrs.append(ph)
+
+    sym_map: dict[str, int] = {}
+    for sym_name, st_value, _st_size in elf._iter_symtab():
+        sym_map.setdefault(sym_name, st_value)
 
     buf = bytearray(elf_bytes)
     results: list[dict[str, object]] = []
@@ -568,7 +694,6 @@ def patch_elf32_crcs(
     for entry in entries:
         if not isinstance(entry, Mapping):
             raise ValueError(f"Invalid checksum manifest entry: {entry!r}")
-        elf = Elf32(bytes(buf), path=path)
         name = str(entry.get("name", "<unnamed>"))
         symbol = str(entry.get("symbol", "")).strip()
         if not symbol:
@@ -579,8 +704,8 @@ def patch_elf32_crcs(
         if "start" not in entry or "end" not in entry:
             raise ValueError(f"Checksum entry {name!r} missing 'start' or 'end'")
 
-        start_addr = _resolve_manifest_addr(elf, entry["start"], "start")  # type: ignore[arg-type]
-        end_addr = _resolve_manifest_addr(elf, entry["end"], "end")  # type: ignore[arg-type]
+        start_addr = _resolve_manifest_addr(elf, entry["start"], "start", sym_map=sym_map)  # type: ignore[arg-type]
+        end_addr = _resolve_manifest_addr(elf, entry["end"], "end", sym_map=sym_map)  # type: ignore[arg-type]
         raw_fill = entry.get("fill", 0xFF)
         if isinstance(raw_fill, bool):
             raise ValueError(f"Invalid fill byte {raw_fill!r} for checksum {name!r}")
@@ -598,10 +723,12 @@ def patch_elf32_crcs(
 
         _probe_val, width = compute_crc(algorithm, b"")
         slot_bytes = width * (2 if invert else 1)
-        sym_addr = elf.find_symbol(symbol)
-        file_off = elf.addr_to_file_offset(sym_addr, slot_bytes)
+        sym_addr = _lookup_cached_symbol(sym_map, symbol, elf._label)
+        file_off = _addr_to_file_offset_from_phdrs(load_phdrs, sym_addr, slot_bytes, elf._label)
 
-        region = elf.read_paddr_range(
+        region = _read_paddr_range_from_buf(
+            buf,
+            load_phdrs,
             start_addr,
             end_addr,
             fill=fill,

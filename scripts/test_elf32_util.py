@@ -1356,6 +1356,333 @@ class TestElf32CrcPatching(unittest.TestCase):
             self.assertEqual(proc_ok.returncode, 0, msg=proc_ok.stderr)
             self.assertEqual(elf_p.read_bytes(), patched)
 
+    def test_crc_parity_with_bit_by_bit_reference(self) -> None:
+        import random
+        import zlib
+
+        def ref_crc32c(data: bytes) -> int:
+            crc = 0xFFFFFFFF
+            for b in data:
+                crc ^= b
+                for _ in range(8):
+                    crc = (crc >> 1) ^ 0x82F63B78 if (crc & 1) else (crc >> 1)
+            return (~crc) & 0xFFFFFFFF
+
+        def ref_crc16_msb(data: bytes, *, poly: int, init: int) -> int:
+            crc = init & 0xFFFF
+            for b in data:
+                crc ^= b << 8
+                for _ in range(8):
+                    if crc & 0x8000:
+                        crc = ((crc << 1) ^ poly) & 0xFFFF
+                    else:
+                        crc = (crc << 1) & 0xFFFF
+            return crc
+
+        def ref_crc16_lsb(data: bytes, *, poly: int, init: int) -> int:
+            crc = init & 0xFFFF
+            for b in data:
+                crc ^= b
+                for _ in range(8):
+                    crc = (crc >> 1) ^ poly if (crc & 1) else (crc >> 1)
+            return crc & 0xFFFF
+
+        rng = random.Random(0x5EED1234)
+        payloads = [
+            b"",
+            b"\x00",
+            b"\xff",
+            b"123456789",
+            rng.randbytes(4096),
+            rng.randbytes(16384),
+        ]
+        expected_fns = {
+            "crc32": (4, lambda d: zlib.crc32(d) & 0xFFFFFFFF),
+            "crc32_ieee": (4, lambda d: zlib.crc32(d) & 0xFFFFFFFF),
+            "crc-32": (4, lambda d: zlib.crc32(d) & 0xFFFFFFFF),
+            "ieee802.3": (4, lambda d: zlib.crc32(d) & 0xFFFFFFFF),
+            "crc32c": (4, ref_crc32c),
+            "crc32_castagnoli": (4, ref_crc32c),
+            "crc16": (2, lambda d: ref_crc16_msb(d, poly=0x1021, init=0xFFFF)),
+            "crc16_ccitt": (2, lambda d: ref_crc16_msb(d, poly=0x1021, init=0xFFFF)),
+            "crc16_ccitt_false": (2, lambda d: ref_crc16_msb(d, poly=0x1021, init=0xFFFF)),
+            "crc-16-ccitt": (2, lambda d: ref_crc16_msb(d, poly=0x1021, init=0xFFFF)),
+            "crc16_xmodem": (2, lambda d: ref_crc16_msb(d, poly=0x1021, init=0x0000)),
+            "crc16_modbus": (2, lambda d: ref_crc16_lsb(d, poly=0xA001, init=0xFFFF)),
+            "crc16_ibm": (2, lambda d: ref_crc16_lsb(d, poly=0xA001, init=0xFFFF)),
+        }
+        self.assertEqual(set(expected_fns), set(elf32_util.CRC_ALGORITHMS))
+
+        for payload in payloads:
+            for alg, (width, ref_fn) in expected_fns.items():
+                with self.subTest(algorithm=alg, length=len(payload)):
+                    self.assertEqual(
+                        elf32_util.compute_crc(alg, payload),
+                        (ref_fn(payload), width),
+                    )
+            # Non-default polynomials use fallback / dynamic LUT paths cleanly
+            self.assertEqual(
+                elf32_util._crc16_msb(payload[:256], poly=0x8005, init=0xFFFF),
+                ref_crc16_msb(payload[:256], poly=0x8005, init=0xFFFF),
+            )
+            self.assertEqual(
+                elf32_util._crc16_lsb(payload[:256], poly=0x8408, init=0xFFFF),
+                ref_crc16_lsb(payload[:256], poly=0x8408, init=0xFFFF),
+            )
+
+    def test_patch_crc_chained_entries_observe_earlier_patches(self) -> None:
+        base = 0x80000000
+        # 32 bytes data + 4B inner CRC32C + 2B outer CRC16-CCITT + 2B final CRC16-Modbus
+        data_part = bytes(range(32))
+        payload = data_part + b"\x00" * 8
+        raw_elf = build_synthetic_elf32(
+            e_entry=base,
+            segments=[(elf32_util.PT_LOAD, base, payload, len(payload))],
+            symbols=[
+                ("__DATA_START", base, 0),
+                ("__DATA_END", base + 32, 0),
+                ("__CRC_INNER", base + 32, 4),
+                ("__CRC_OUTER", base + 36, 2),
+                ("__CRC_FINAL", base + 38, 2),
+                ("__ALL_END", base + 40, 0),
+            ],
+        )
+        manifest = {
+            "version": 1,
+            "checksums": [
+                {
+                    "name": "inner_crc32c",
+                    "symbol": "__CRC_INNER",
+                    "algorithm": "crc32c",
+                    "start": "__DATA_START",
+                    "end": "__DATA_END",
+                    "exclude_self": True,
+                },
+                {
+                    "name": "outer_crc16_ccitt",
+                    "symbol": "__CRC_OUTER",
+                    "algorithm": "crc16_ccitt",
+                    "start": "__DATA_START",
+                    "end": base + 38,
+                    "exclude_self": True,
+                },
+                {
+                    "name": "final_crc16_modbus",
+                    "symbol": "__CRC_FINAL",
+                    "algorithm": "crc16_modbus",
+                    "start": "__DATA_START",
+                    "end": "__ALL_END",
+                    "exclude_self": True,
+                },
+            ],
+        }
+
+        patched, results = elf32_util.patch_elf32_crcs(raw_elf, manifest)
+        self.assertEqual(len(results), 3)
+
+        expected_inner, _ = elf32_util.compute_crc("crc32c", data_part)
+        inner_bytes = expected_inner.to_bytes(4, "little")
+        expected_outer, _ = elf32_util.compute_crc("crc16_ccitt", data_part + inner_bytes)
+        stale_outer, _ = elf32_util.compute_crc("crc16_ccitt", data_part + b"\x00" * 4)
+        self.assertNotEqual(expected_outer, stale_outer)
+
+        outer_bytes = expected_outer.to_bytes(2, "little")
+        expected_final, _ = elf32_util.compute_crc(
+            "crc16_modbus", data_part + inner_bytes + outer_bytes
+        )
+
+        self.assertEqual(results[0]["crc"], expected_inner)
+        self.assertEqual(results[1]["crc"], expected_outer)
+        self.assertEqual(results[2]["crc"], expected_final)
+
+        # Verification mode succeeds on patched ELF
+        _, verified = elf32_util.patch_elf32_crcs(patched, manifest, verify_only=True)
+        self.assertEqual([r["crc"] for r in verified], [expected_inner, expected_outer, expected_final])
+
+        # Corrupting the first patched slot causes verification to fail
+        corrupted = bytearray(patched)
+        inner_off = int(results[0]["file_offset"])  # type: ignore[arg-type]
+        corrupted[inner_off] ^= 0xFF
+        with self.assertRaises(ValueError):
+            elf32_util.patch_elf32_crcs(bytes(corrupted), manifest, verify_only=True)
+
+    def test_patch_crc_empty_manifest_duplicate_symbols_and_errors(self) -> None:
+        # Empty checksums list returns early without parsing ELF bytes
+        raw_non_elf = b"not-an-elf-binary"
+        out_bytes, out_res = elf32_util.patch_elf32_crcs(raw_non_elf, {"checksums": []})
+        self.assertEqual(out_bytes, raw_non_elf)
+        self.assertEqual(out_res, [])
+
+        # Duplicate symbol names preserve first-match semantics of find_symbol
+        base = 0x80000000
+        payload = b"123456789" + b"\x00" * 15
+        raw_elf = build_synthetic_elf32(
+            e_entry=base,
+            segments=[(elf32_util.PT_LOAD, base, payload, len(payload))],
+            symbols=[
+                ("__DUP_SLOT", base + 12, 4),
+                ("__DUP_SLOT", base + 16, 4),
+                ("__OUT_OF_RANGE", base + 0x1000, 4),
+            ],
+        )
+        dup_manifest = {
+            "checksums": [
+                {
+                    "name": "dup_test",
+                    "symbol": "__DUP_SLOT",
+                    "algorithm": "crc32",
+                    "start": base,
+                    "end": base + 9,
+                }
+            ]
+        }
+        patched, res = elf32_util.patch_elf32_crcs(raw_elf, dup_manifest)
+        self.assertEqual(res[0]["address"], base + 12)
+        elf32_util.patch_elf32_crcs(patched, dup_manifest, verify_only=True)
+
+        # Missing symbol raises RuntimeError
+        missing_sym_manifest = {
+            "checksums": [
+                {
+                    "name": "missing_sym",
+                    "symbol": "__DOES_NOT_EXIST",
+                    "algorithm": "crc32",
+                    "start": base,
+                    "end": base + 9,
+                }
+            ]
+        }
+        with self.assertRaises(RuntimeError):
+            elf32_util.patch_elf32_crcs(raw_elf, missing_sym_manifest)
+
+        # Unmapped symbol address raises ValueError
+        unmapped_manifest = {
+            "checksums": [
+                {
+                    "name": "unmapped_sym",
+                    "symbol": "__OUT_OF_RANGE",
+                    "algorithm": "crc32",
+                    "start": base,
+                    "end": base + 9,
+                }
+            ]
+        }
+        with self.assertRaises(ValueError):
+            elf32_util.patch_elf32_crcs(raw_elf, unmapped_manifest)
+
+    def test_patch_crc_hoisted_parsing_and_speedup_regression(self) -> None:
+        import random
+        import time
+        from unittest import mock
+
+        # 1. Verify CRC speedup vs bit-by-bit reference on a 32 KiB payload
+        data = random.Random(0xC0FFEE).randbytes(32768)
+
+        def slow_crc32c(buf: bytes) -> int:
+            crc = 0xFFFFFFFF
+            for b in buf:
+                crc ^= b
+                for _ in range(8):
+                    crc = (crc >> 1) ^ 0x82F63B78 if (crc & 1) else (crc >> 1)
+            return (~crc) & 0xFFFFFFFF
+
+        def slow_crc16_ccitt(buf: bytes) -> int:
+            crc = 0xFFFF
+            for b in buf:
+                crc ^= b << 8
+                for _ in range(8):
+                    crc = ((crc << 1) ^ 0x1021) & 0xFFFF if (crc & 0x8000) else ((crc << 1) & 0xFFFF)
+            return crc
+
+        t0 = time.perf_counter()
+        ref_32c = slow_crc32c(data)
+        slow_32c_s = time.perf_counter() - t0
+
+        t0 = time.perf_counter()
+        fast_32c, _ = elf32_util.compute_crc("crc32c", data)
+        fast_32c_s = time.perf_counter() - t0
+        self.assertEqual(fast_32c, ref_32c)
+        self.assertGreater(
+            slow_32c_s / max(fast_32c_s, 1e-9),
+            3.0,
+            msg=f"Expected >=3x CRC-32C speedup (slow={slow_32c_s:.4f}s, fast={fast_32c_s:.4f}s)",
+        )
+
+        t0 = time.perf_counter()
+        ref_16 = slow_crc16_ccitt(data)
+        slow_16_s = time.perf_counter() - t0
+
+        t0 = time.perf_counter()
+        fast_16, _ = elf32_util.compute_crc("crc16_ccitt", data)
+        fast_16_s = time.perf_counter() - t0
+        self.assertEqual(fast_16, ref_16)
+        self.assertGreater(
+            slow_16_s / max(fast_16_s, 1e-9),
+            20.0,
+            msg=f"Expected >=20x CRC-16-CCITT speedup (slow={slow_16_s:.4f}s, fast={fast_16_s:.4f}s)",
+        )
+
+        # 2. Verify Elf32 is parsed once across multi-entry manifest and achieves hoisting speedup
+        base = 0x80000000
+        num_entries = 16
+        payload = bytearray(256 * 1024)
+        payload[:4096] = data[:4096]
+        symbols: list[tuple[str, int, int]] = [
+            (f"__PAD_SYM_{i:04d}", base + i * 4, 4) for i in range(512)
+        ]
+        entries: list[dict[str, object]] = []
+        algs = ("crc32c", "crc16_ccitt", "crc16_xmodem", "crc16_modbus")
+        for i in range(num_entries):
+            slot_addr = base + 0x2000 + i * 8
+            start_sym = f"__R_START_{i}"
+            end_sym = f"__R_END_{i}"
+            slot_sym = f"__SLOT_{i}"
+            symbols.extend(
+                [
+                    (start_sym, base + i * 64, 0),
+                    (end_sym, base + (i + 1) * 64, 0),
+                    (slot_sym, slot_addr, 4),
+                ]
+            )
+            entries.append(
+                {
+                    "name": f"entry_{i}",
+                    "symbol": slot_sym,
+                    "algorithm": algs[i % len(algs)],
+                    "start": start_sym,
+                    "end": end_sym,
+                }
+            )
+        raw_elf = build_synthetic_elf32(
+            e_entry=base,
+            segments=[(elf32_util.PT_LOAD, base, bytes(payload), len(payload))],
+            symbols=symbols,
+        )
+        manifest = {"version": 1, "checksums": entries}
+
+        with mock.patch.object(elf32_util, "Elf32", wraps=elf32_util.Elf32) as elf_cls:
+            patched_batched, res_batched = elf32_util.patch_elf32_crcs(raw_elf, manifest)
+            self.assertEqual(elf_cls.call_count, 1)
+        self.assertEqual(len(res_batched), num_entries)
+
+        # Compare batched multi-entry call vs per-entry re-parsing
+        t0 = time.perf_counter()
+        patched_batched, _ = elf32_util.patch_elf32_crcs(raw_elf, manifest)
+        batched_s = time.perf_counter() - t0
+
+        t0 = time.perf_counter()
+        cur = raw_elf
+        for e in entries:
+            cur, _ = elf32_util.patch_elf32_crcs(cur, {"version": 1, "checksums": [e]})
+        per_entry_s = time.perf_counter() - t0
+
+        self.assertEqual(patched_batched, cur)
+        self.assertGreater(
+            per_entry_s / max(batched_s, 1e-9),
+            3.0,
+            msg=f"Expected >=3x hoisted parsing speedup (per_entry={per_entry_s:.4f}s, batched={batched_s:.4f}s)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
