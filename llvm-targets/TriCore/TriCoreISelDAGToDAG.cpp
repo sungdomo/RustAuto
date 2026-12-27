@@ -40,7 +40,11 @@ public:
     return false;
   }
 
-  bool SelectFIAddr(SDValue Addr, SDValue &Base, SDValue &Offset) {
+  bool SelectFIAddr(SDValue Addr, SDValue &Base, SDValue &Offset,
+                    bool AllowSimm16 = false) {
+    auto fitsOffset = [AllowSimm16](int64_t Imm) {
+      return AllowSimm16 ? isInt<16>(Imm) : isInt<10>(Imm);
+    };
     SDLoc dl(Addr);
     if (auto *FIN = dyn_cast<FrameIndexSDNode>(Addr)) {
       Base = CurDAG->getTargetFrameIndex(FIN->getIndex(), MVT::i32);
@@ -51,7 +55,7 @@ public:
       if (auto *FIN = dyn_cast<FrameIndexSDNode>(Addr.getOperand(0))) {
         if (auto *CN = dyn_cast<ConstantSDNode>(Addr.getOperand(1))) {
           int64_t Imm = CN->getSExtValue();
-          if (isInt<10>(Imm)) {
+          if (fitsOffset(Imm)) {
             Base = CurDAG->getTargetFrameIndex(FIN->getIndex(), MVT::i32);
             Offset = CurDAG->getTargetConstant(Imm, dl, MVT::i32);
             return true;
@@ -61,7 +65,7 @@ public:
       if (auto *FIN = dyn_cast<FrameIndexSDNode>(Addr.getOperand(1))) {
         if (auto *CN = dyn_cast<ConstantSDNode>(Addr.getOperand(0))) {
           int64_t Imm = CN->getSExtValue();
-          if (isInt<10>(Imm)) {
+          if (fitsOffset(Imm)) {
             Base = CurDAG->getTargetFrameIndex(FIN->getIndex(), MVT::i32);
             Offset = CurDAG->getTargetConstant(Imm, dl, MVT::i32);
             return true;
@@ -439,7 +443,9 @@ public:
       EVT VT = N->getValueType(0);
       if (LD->isUnindexed() && (VT == MVT::i32 || VT == MVT::f32 || VT == MVT::f64)) {
         SDValue Base, Off;
-        if (SelectFIAddr(LD->getBasePtr(), Base, Off)) {
+        bool AllowSimm16 = (VT != MVT::f64);
+        if (SelectFIAddr(LD->getBasePtr(), Base, Off, AllowSimm16)) {
+          bool UseBol = !isInt<10>(cast<ConstantSDNode>(Off)->getSExtValue());
           unsigned Opc = 0;
           if (VT == MVT::f64) {
             Opc = TriCore::LD32_d;
@@ -447,11 +453,15 @@ public:
             EVT MemVT = LD->getMemoryVT();
             ISD::LoadExtType Ext = LD->getExtensionType();
             if (MemVT == MVT::i32 || VT == MVT::f32)
-              Opc = TriCore::LD32_w;
+              Opc = UseBol ? TriCore::LD32_w_bol : TriCore::LD32_w;
             else if (MemVT == MVT::i8)
-              Opc = (Ext == ISD::SEXTLOAD) ? TriCore::LD32_b : TriCore::LD32_bu;
+              Opc = (Ext == ISD::SEXTLOAD)
+                        ? (UseBol ? TriCore::LD32_b_bol : TriCore::LD32_b)
+                        : (UseBol ? TriCore::LD32_bu_bol : TriCore::LD32_bu);
             else if (MemVT == MVT::i16)
-              Opc = (Ext == ISD::SEXTLOAD) ? TriCore::LD32_h : TriCore::LD32_hu;
+              Opc = (Ext == ISD::SEXTLOAD)
+                        ? (UseBol ? TriCore::LD32_h_bol : TriCore::LD32_h)
+                        : (UseBol ? TriCore::LD32_hu_bol : TriCore::LD32_hu);
           }
           if (Opc) {
             MachineSDNode *Res = CurDAG->getMachineNode(
@@ -471,14 +481,16 @@ public:
           (MemVT == MVT::i8 || MemVT == MVT::i16 || MemVT == MVT::i32 ||
            MemVT == MVT::f32 || MemVT == MVT::f64)) {
         SDValue Base, Off;
-        if (SelectFIAddr(ST->getBasePtr(), Base, Off)) {
-          unsigned Opc = TriCore::ST32_w;
+        bool AllowSimm16 = (MemVT != MVT::f64);
+        if (SelectFIAddr(ST->getBasePtr(), Base, Off, AllowSimm16)) {
+          bool UseBol = !isInt<10>(cast<ConstantSDNode>(Off)->getSExtValue());
+          unsigned Opc = UseBol ? TriCore::ST32_w_bol : TriCore::ST32_w;
           if (MemVT == MVT::f64)
             Opc = TriCore::ST32_d;
           else if (MemVT == MVT::i8)
-            Opc = TriCore::ST32_b;
+            Opc = UseBol ? TriCore::ST32_b_bol : TriCore::ST32_b;
           else if (MemVT == MVT::i16)
-            Opc = TriCore::ST32_h;
+            Opc = UseBol ? TriCore::ST32_h_bol : TriCore::ST32_h;
           MachineSDNode *Res = CurDAG->getMachineNode(
               Opc, dl, MVT::Other, {Base, Off, ST->getValue(), ST->getChain()});
           CurDAG->setNodeMemRefs(Res, {ST->getMemOperand()});

@@ -68,26 +68,37 @@ TriCoreRegisterInfo::getReservedRegs(const MachineFunction &MF) const {
 unsigned TriCoreRegisterInfo::getFrameIndexBolOpcode(unsigned Opc) {
   switch (Opc) {
   case TriCore::LEA32:
+  case TriCore::LEA32_bol:
     return TriCore::LEA32_bol;
   case TriCore::LD32_w:
+  case TriCore::LD32_w_bol:
     return TriCore::LD32_w_bol;
   case TriCore::LD32_b:
+  case TriCore::LD32_b_bol:
     return TriCore::LD32_b_bol;
   case TriCore::LD32_bu:
+  case TriCore::LD32_bu_bol:
     return TriCore::LD32_bu_bol;
   case TriCore::LD32_h:
+  case TriCore::LD32_h_bol:
     return TriCore::LD32_h_bol;
   case TriCore::LD32_hu:
+  case TriCore::LD32_hu_bol:
     return TriCore::LD32_hu_bol;
   case TriCore::ST32_w:
+  case TriCore::ST32_w_bol:
     return TriCore::ST32_w_bol;
   case TriCore::ST32_b:
+  case TriCore::ST32_b_bol:
     return TriCore::ST32_b_bol;
   case TriCore::ST32_h:
+  case TriCore::ST32_h_bol:
     return TriCore::ST32_h_bol;
   case TriCore::LD32_a:
+  case TriCore::LD32_a_bol:
     return TriCore::LD32_a_bol;
   case TriCore::ST32_a:
+  case TriCore::ST32_a_bol:
     return TriCore::ST32_a_bol;
   default:
     return 0;
