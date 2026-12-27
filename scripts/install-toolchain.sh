@@ -1125,6 +1125,7 @@ install_from_source_tree() {
       rh850-g3m-unknown-none-ccrh)
         mc_triple="rh850-unknown-none-ccrh"
         mc_cpu="rh850g3m"
+        rt_sub="rh850/g3m-ccrh"
         start_src="${ROOT_DIR}/bsp/rh850-u2x/start.s"
         ld_src="${ROOT_DIR}/bsp/rh850-u2x/memory.x"
         mc_extra_flags=(-defsym=RH850_CCRH=1)
@@ -1132,6 +1133,7 @@ install_from_source_tree() {
       rh850-g4mh-unknown-none-ccrh)
         mc_triple="rh850-unknown-none-ccrh"
         mc_cpu="rh850g4mh"
+        rt_sub="rh850/g4mh-ccrh"
         start_src="${ROOT_DIR}/bsp/rh850-u2x/start.s"
         ld_src="${ROOT_DIR}/bsp/rh850-u2x/memory.x"
         mc_extra_flags=(-defsym=RH850_CCRH=1)

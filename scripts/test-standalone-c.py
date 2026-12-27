@@ -39,6 +39,12 @@ CROSS_CASES: list[tuple[str, str, list[str], str, str, bool]] = [
     ("cpp_exc_tc49.elf", "clang++", ["--target=tricore-unknown-none-eabi", "-mcpu=tc49x", "-std=c++17", "-fexceptions", "-frtti", "-O2", "-g", "-Wall", "-Werror"], f"{SRC}/cpp_exceptions_test.cpp", "0x80000", False),
     ("cpp_exc_rh850g3m.elf", "clang++", ["--target=rh850-unknown-none-eabi", "-mcpu=rh850g3m", "-std=c++17", "-fexceptions", "-frtti", "-O2", "-g", "-Wall", "-Werror"], f"{SRC}/cpp_exceptions_test.cpp", "0x101501", False),
     ("cpp_exc_rh850.elf", "clang++", ["--target=rh850-unknown-none-eabi", "-std=c++17", "-fexceptions", "-frtti", "-O2", "-g", "-Wall", "-Werror"], f"{SRC}/cpp_exceptions_test.cpp", "0x301501", True),
+    ("c_rh850g3m_ccrh.elf", "clang", ["--target=rh850-unknown-none-ccrh", "-mcpu=rh850g3m", "-O2", "-g", "-Wall", "-Werror", "-lm"], f"{SRC}/standalone_c_app.c", "0x101501", False),
+    ("c_rh850_ccrh.elf", "clang", ["--target=rh850-unknown-none-ccrh", "-O2", "-g", "-Wall", "-Werror", "-lm"], f"{SRC}/standalone_c_app.c", "0x301501", False),
+    ("c_rh850_mabi_ccrh.elf", "clang", ["--target=rh850-unknown-none-eabi", "-mabi=ccrh", "-O2", "-g", "-Wall", "-Werror", "-lm"], f"{SRC}/standalone_c_app.c", "0x301501", False),
+    ("c_rh850fxu_ccrh.elf", "clang", ["--target=rh850-unknown-none-ccrh", "-mcpu=rh850g4mh-fxu", "-O2", "-g", "-Wall", "-Werror", "-lm"], f"{SRC}/standalone_c_app.c", "0x301505", False),
+    ("cpp_full_rh850_ccrh.elf", "clang++", ["--target=rh850-unknown-none-ccrh", "-std=c++17", "-O2", "-g", "-Wall", "-Werror"], f"{SRC}/standalone_cpp_full_app.cpp", "0x301501", False),
+    ("cpp_exc_rh850_ccrh.elf", "clang++", ["--target=rh850-unknown-none-ccrh", "-std=c++17", "-fexceptions", "-frtti", "-O2", "-g", "-Wall", "-Werror"], f"{SRC}/cpp_exceptions_test.cpp", "0x301501", True),
 ]
 
 RUNTIME_CHECKS = [
@@ -47,11 +53,14 @@ RUNTIME_CHECKS = [
     ("tc37x", "lib/clang-runtimes/tricore/tc162/lib/libc++.a", r"swap\.w"),
     ("rh850g3m", "lib/clang-runtimes/rh850/g3m/lib/libc.a", r"ldl\.w"),
     ("rh850g4mh", "lib/clang-runtimes/rh850/g4mh/lib/libc++.a", r"ldl\.w"),
+    ("rh850g3m", "lib/clang-runtimes/rh850/g3m-ccrh/lib/libc.a", r"ldl\.w"),
+    ("rh850g4mh", "lib/clang-runtimes/rh850/g4mh-ccrh/lib/libc++.a", r"ldl\.w"),
 ]
 
 ATOMIC_FREE_ARCHIVES = (
     "lib/clang-runtimes/tricore/tc162/lib/libc.a",
     "lib/clang-runtimes/rh850/g3m/lib/libc.a",
+    "lib/clang-runtimes/rh850/g3m-ccrh/lib/libc.a",
 )
 
 

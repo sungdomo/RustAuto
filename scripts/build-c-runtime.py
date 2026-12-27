@@ -78,6 +78,39 @@ MULTILIBS = [
         "ld": os.path.join(RUNTIME_DIR, "ld", "rh850_default.ld"),
         "default_for_triple": False,
     },
+    {
+        "dir": "rh850/g3m-ccrh",
+        "triple": "rh850-unknown-none-ccrh",
+        "cpu": "rh850g3m",
+        "abi": "ccrh",
+        "crt0": os.path.join(RUNTIME_DIR, "crt", "rh850_crt0.s"),
+        "setjmp": os.path.join(RUNTIME_DIR, "crt", "rh850_setjmp.s"),
+        "unwind_asm": os.path.join(RUNTIME_DIR, "crt", "rh850_unwind.s"),
+        "ld": os.path.join(RUNTIME_DIR, "ld", "rh850_default.ld"),
+        "default_for_triple": False,
+    },
+    {
+        "dir": "rh850/g4mh-ccrh",
+        "triple": "rh850-unknown-none-ccrh",
+        "cpu": "rh850g4mh",
+        "abi": "ccrh",
+        "crt0": os.path.join(RUNTIME_DIR, "crt", "rh850_crt0.s"),
+        "setjmp": os.path.join(RUNTIME_DIR, "crt", "rh850_setjmp.s"),
+        "unwind_asm": os.path.join(RUNTIME_DIR, "crt", "rh850_unwind.s"),
+        "ld": os.path.join(RUNTIME_DIR, "ld", "rh850_default.ld"),
+        "default_for_triple": True,
+    },
+    {
+        "dir": "rh850/g4mh-fxu-ccrh",
+        "triple": "rh850-unknown-none-ccrh",
+        "cpu": "rh850g4mh-fxu",
+        "abi": "ccrh",
+        "crt0": os.path.join(RUNTIME_DIR, "crt", "rh850_crt0.s"),
+        "setjmp": os.path.join(RUNTIME_DIR, "crt", "rh850_setjmp.s"),
+        "unwind_asm": os.path.join(RUNTIME_DIR, "crt", "rh850_unwind.s"),
+        "ld": os.path.join(RUNTIME_DIR, "ld", "rh850_default.ld"),
+        "default_for_triple": False,
+    },
 ]
 
 MULTILIB_YAML = """MultilibVersion: 1.0
@@ -88,17 +121,27 @@ Variants:
 - Dir: tricore/tc18
   Flags: [--target=tricore-unknown-none-eabi, -mcpu=tc18]
 - Dir: rh850/g3m
-  Flags: [--target=rh850-unknown-none-eabi, -mcpu=rh850g3m]
+  Flags: [--target=rh850-unknown-none-eabi, -mcpu=rh850g3m, -mabi=eabi]
 - Dir: rh850/g4mh
-  Flags: [--target=rh850-unknown-none-eabi, -mcpu=rh850g4mh]
+  Flags: [--target=rh850-unknown-none-eabi, -mcpu=rh850g4mh, -mabi=eabi]
 - Dir: rh850/g4mh-fxu
-  Flags: [--target=rh850-unknown-none-eabi, -mcpu=rh850g4mh-fxu]
+  Flags: [--target=rh850-unknown-none-eabi, -mcpu=rh850g4mh-fxu, -mabi=eabi]
+- Dir: rh850/g3m-ccrh
+  Flags: [--target=rh850-unknown-none-ccrh, -mcpu=rh850g3m, -mabi=ccrh]
+- Dir: rh850/g4mh-ccrh
+  Flags: [--target=rh850-unknown-none-ccrh, -mcpu=rh850g4mh, -mabi=ccrh]
+- Dir: rh850/g4mh-fxu-ccrh
+  Flags: [--target=rh850-unknown-none-ccrh, -mcpu=rh850g4mh-fxu, -mabi=ccrh]
 
 Mappings:
 - Match: --target=tricore.*
   Flags: [--target=tricore-unknown-none-eabi]
 - Match: --target=rh850.*
   Flags: [--target=rh850-unknown-none-eabi]
+- Match: --target=rh850.*-ccrh
+  Flags: [--target=rh850-unknown-none-ccrh]
+- Match: -mabi=ccrh
+  Flags: [--target=rh850-unknown-none-ccrh]
 - Match: -mcpu=(tc27x|tc37x|tc39x)
   Flags: [-mcpu=tc162]
 - Match: -mcpu=(tc49x|tc4dx)
@@ -473,6 +516,10 @@ def prepare_variant(
         return (cmd, obj, dep_mt, base_dg_key, src)
 
     # 1. Assembly jobs (crt0.o, setjmp.o, unwind_asm.o)
+    is_ccrh = cfg.get("abi") == "ccrh"
+    mc_abi_flags = ["-defsym=RH850_CCRH=1"] if is_ccrh else []
+    c_abi_flags = ["-mabi=ccrh"] if is_ccrh else []
+
     crt0_obj = os.path.join(work, "crt0.o")
     setjmp_obj = os.path.join(obj_c, "setjmp.o")
     unwind_asm_obj = os.path.join(obj_cxx, "unwind_asm.o")
@@ -482,6 +529,7 @@ def prepare_variant(
                 LLVM_MC,
                 f"-triple={triple}",
                 f"-mcpu={cpu}",
+                *mc_abi_flags,
                 "-I",
                 ROOT,
                 "-I",
@@ -495,14 +543,14 @@ def prepare_variant(
             cfg["crt0"],
         ),
         make_compile_job(
-            [LLVM_MC, f"-triple={triple}", f"-mcpu={cpu}", "-filetype=obj", cfg["setjmp"]],
+            [LLVM_MC, f"-triple={triple}", f"-mcpu={cpu}", *mc_abi_flags, "-filetype=obj", cfg["setjmp"]],
             setjmp_obj,
             max(mc_base_mt, mtime_ns(cfg["setjmp"])),
             "mc",
             cfg["setjmp"],
         ),
         make_compile_job(
-            [LLVM_MC, f"-triple={triple}", f"-mcpu={cpu}", "-filetype=obj", cfg["unwind_asm"]],
+            [LLVM_MC, f"-triple={triple}", f"-mcpu={cpu}", *mc_abi_flags, "-filetype=obj", cfg["unwind_asm"]],
             unwind_asm_obj,
             max(mc_base_mt, mtime_ns(cfg["unwind_asm"])),
             "mc",
@@ -513,6 +561,7 @@ def prepare_variant(
     common_c_flags = [
         f"--target={triple}",
         f"-mcpu={cpu}",
+        *c_abi_flags,
         "-O2",
         "-ffreestanding",
         "-fno-builtin",
@@ -591,6 +640,7 @@ def prepare_variant(
     cxx_common_flags = [
         f"--target={triple}",
         f"-mcpu={cpu}",
+        *c_abi_flags,
         "-std=c++17",
         "-O2",
         "-ffreestanding",
@@ -712,7 +762,7 @@ def main() -> None:
     t0 = time.monotonic()
 
     # Remove stale pre-multilib flat triple directories and fallback builtins that shadow multilibs
-    for stale in ("tricore-unknown-none-eabi", "rh850-unknown-none-eabi"):
+    for stale in ("tricore-unknown-none-eabi", "rh850-unknown-none-eabi", "rh850-unknown-none-ccrh"):
         for base in (RUNTIMES_ROOT, CLANG_RT_ROOT):
             stale_path = os.path.join(base, stale)
             if os.path.isdir(stale_path):

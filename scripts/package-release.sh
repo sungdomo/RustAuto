@@ -194,7 +194,7 @@ Product: RustAuto Compiler Distribution
 Version: ${VERSION}
 LLVM_Baseline: llvmorg-22.1.8
 Rust_Baseline: 1.100.1
-Clang_C_CXX: Standalone C11 / C++17 (multilib.yaml: tc162, tc18, g3m, g4mh, g4mh-fxu)
+Clang_C_CXX: Standalone C11 / C++17 (multilib.yaml: tc162, tc18, g3m, g4mh, g4mh-fxu, g3m-ccrh, g4mh-ccrh, g4mh-fxu-ccrh)
 IDE_Tools: rust-src, clippy-driver, cargo-clippy, rustfmt, cargo-fmt, rust-analyzer-proc-macro-srv, clangd, clang-tidy
 Source_Date_Epoch: ${SOURCE_DATE_EPOCH}
 Targets: ${NOSTD_TARGETS[*]}

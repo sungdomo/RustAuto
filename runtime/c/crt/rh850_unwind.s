@@ -1,15 +1,29 @@
 	.section .text._Unwind_RaiseException,"ax",@progbits
+.ifdef RH850_CCRH
+	.globl __Unwind_RaiseException
+	.p2align 2
+	.type __Unwind_RaiseException,@function
+__Unwind_RaiseException:
+.else
 	.globl _Unwind_RaiseException
 	.p2align 2
 	.type _Unwind_RaiseException,@function
 _Unwind_RaiseException:
+.endif
 	mov 0, r8
 	jr .Lrh_unwind_common
 
+.ifdef RH850_CCRH
+	.globl __Unwind_Resume
+	.p2align 2
+	.type __Unwind_Resume,@function
+__Unwind_Resume:
+.else
 	.globl _Unwind_Resume
 	.p2align 2
 	.type _Unwind_Resume,@function
 _Unwind_Resume:
+.endif
 	mov 1, r8
 
 .Lrh_unwind_common:
@@ -33,7 +47,11 @@ _Unwind_Resume:
 	st.w r31, 128[r3]   /* initial pc = return address */
 
 	mov r3, r7          /* &regs */
+.ifdef RH850_CCRH
+	jarl __rustauto_rh850_unwind, r31
+.else
 	jarl _rustauto_rh850_unwind, r31
+.endif
 	cmp r0, r10
 	be .Lrh_install
 	ld.w 124[r3], r31

@@ -68,7 +68,7 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 	chmod +x "$$root/custom-analyzer"; \
 	cp "$$root/custom-analyzer" "$$root/analyzer-dir/rustauto-stack-analyzer"; \
 	chmod +x "$$root/analyzer-dir/rustauto-stack-analyzer"; \
-	printf 'cmake_minimum_required(VERSION 3.20)\nproject(probe_none LANGUAGES NONE)\n' > "$$root/probe-none/CMakeLists.txt"; \
+	printf 'cmake_minimum_required(VERSION 3.20)\nproject(probe_none LANGUAGES NONE)\nfile(WRITE "$${CMAKE_CURRENT_BINARY_DIR}/tc_vars.txt" "ABI=$${RUSTAUTO_ABI}\\nCTGT=$${CMAKE_C_COMPILER_TARGET}\\nCXXTGT=$${CMAKE_CXX_COMPILER_TARGET}\\nASMTGT=$${CMAKE_ASM_COMPILER_TARGET}\\nCFLAGS=$${CMAKE_C_FLAGS_INIT}\\nCXXFLAGS=$${CMAKE_CXX_FLAGS_INIT}\\nASMFLAGS=$${CMAKE_ASM_FLAGS_INIT}\\nLDFLAGS=$${CMAKE_EXE_LINKER_FLAGS_INIT}\\nTRY=$${CMAKE_TRY_COMPILE_PLATFORM_VARIABLES}\\n")\n' > "$$root/probe-none/CMakeLists.txt"; \
 	printf 'int main(void) { return 0; }\n' > "$$root/probe-stack/main.c"; \
 	for tc in tricore-rustauto.cmake rh850-rustauto.cmake; do \
 		if cmake -S examples/cmake-cpp-demo -B "$$root/bad-tc-$$tc" \
@@ -110,6 +110,37 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" \
 			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
 			-DRUSTAUTO_CPU="$$cpu" >/dev/null; \
+		grep -qx "ABI=eabi" "$$root/ok-$$cpu/tc_vars.txt"; \
+		grep -q "RUSTAUTO_ABI" "$$root/ok-$$cpu/tc_vars.txt"; \
+	done; \
+	if cmake -S "$$root/probe-none" -B "$$root/bad-abi-tc" \
+		-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/tricore-rustauto.cmake" \
+		-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
+		-DRUSTAUTO_ABI=ccrh >"$$root/bad-abi-tc.log" 2>&1; then \
+		echo "ERROR: expected TriCore RUSTAUTO_ABI=ccrh to fail" >&2; exit 1; \
+	fi; \
+	grep -q "RUSTAUTO_ABI='ccrh'" "$$root/bad-abi-tc.log"; \
+	if cmake -S "$$root/probe-none" -B "$$root/bad-abi-rh" \
+		-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/rh850-rustauto.cmake" \
+		-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
+		-DRUSTAUTO_ABI=invalid >"$$root/bad-abi-rh.log" 2>&1; then \
+		echo "ERROR: expected invalid RH850 RUSTAUTO_ABI=invalid to fail" >&2; exit 1; \
+	fi; \
+	grep -q "RUSTAUTO_ABI='invalid'" "$$root/bad-abi-rh.log"; \
+	for cpu in rh850g3m rh850g3kh rh850g4mh rh850g4mh-fxu; do \
+		cmake -S "$$root/probe-none" -B "$$root/ok-ccrh-$$cpu" \
+			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/rh850-rustauto.cmake" \
+			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
+			-DRUSTAUTO_CPU="$$cpu" \
+			-DRUSTAUTO_ABI=ccrh >/dev/null; \
+		grep -qx "ABI=ccrh" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
+		grep -qx "CTGT=rh850-unknown-none-ccrh" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
+		grep -qx "CXXTGT=rh850-unknown-none-ccrh" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
+		grep -qx "ASMTGT=rh850-unknown-none-ccrh" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
+		grep -q "^CFLAGS=-mcpu=$$cpu -mabi=ccrh -fstack-size-section" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
+		grep -q "^CXXFLAGS=-mcpu=$$cpu -mabi=ccrh -fno-exceptions -fno-rtti -fstack-size-section" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
+		grep -qx "ASMFLAGS=-mcpu=$$cpu -mabi=ccrh" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
+		grep -qx "LDFLAGS=-mcpu=$$cpu -mabi=ccrh" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
 	done; \
 	mkdir -p "$$root/safety-tc/bin" "$$root/probe-safety"; \
 	for b in clang clang++ ld.lld rustauto-safety-check; do \
@@ -209,7 +240,7 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 	chmod +x "$$root/staticlib-tc/bin/cbindgen"; \
 	printf '[package]\nname = "rust_dsp"\nversion = "0.1.0"\nedition = "2024"\n[lib]\ncrate-type = ["staticlib"]\n' > "$$root/probe-staticlib/crate/Cargo.toml"; \
 	printf '#![no_std]\n' > "$$root/probe-staticlib/crate/src/lib.rs"; \
-	printf 'cmake_minimum_required(VERSION 3.20)\nproject(probe_staticlib LANGUAGES NONE)\nif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BAD_KW")\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate" BAD_FLAG 1)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MISSING_RUSTC")\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate")\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MISSING_CBINDGEN")\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate" HEADER "rust_dsp.h")\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "SOURCE_MODE")\n  rustauto_add_rust_staticlib(rust_src SOURCE "$${CMAKE_CURRENT_SOURCE_DIR}/crate/src/lib.rs" CRATE_NAME rust_src THIN_LTO)\nelse()\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate" HEADER "rust_dsp.h" THIN_LTO OFFLINE)\n  get_target_property(_inc rust_dsp INTERFACE_INCLUDE_DIRECTORIES)\n  get_target_property(_copts rust_dsp INTERFACE_COMPILE_OPTIONS)\n  get_target_property(_lopts rust_dsp INTERFACE_LINK_OPTIONS)\n  file(WRITE "$${CMAKE_CURRENT_BINARY_DIR}/props.txt" "INC=$${_inc}\\nCOPTS=$${_copts}\\nLOPTS=$${_lopts}\\n")\nendif()\n' > "$$root/probe-staticlib/CMakeLists.txt"; \
+	printf 'cmake_minimum_required(VERSION 3.20)\nproject(probe_staticlib LANGUAGES NONE)\nif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BAD_KW")\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate" BAD_FLAG 1)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MISSING_RUSTC")\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate")\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MISSING_CBINDGEN")\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate" HEADER "rust_dsp.h")\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "SOURCE_MODE")\n  rustauto_add_rust_staticlib(rust_src SOURCE "$${CMAKE_CURRENT_SOURCE_DIR}/crate/src/lib.rs" CRATE_NAME rust_src THIN_LTO)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "ABI_CCRH")\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate" ABI ccrh)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "ABI_EABI")\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate" ABI eabi)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "TARGET_CCRH")\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate" TARGET rh850-g4mh-unknown-none-ccrh)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "TARGET_EABI")\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate" TARGET rh850-g4mh-unknown-none-eabi)\nelse()\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate" HEADER "rust_dsp.h" THIN_LTO OFFLINE)\n  get_target_property(_inc rust_dsp INTERFACE_INCLUDE_DIRECTORIES)\n  get_target_property(_copts rust_dsp INTERFACE_COMPILE_OPTIONS)\n  get_target_property(_lopts rust_dsp INTERFACE_LINK_OPTIONS)\n  file(WRITE "$${CMAKE_CURRENT_BINARY_DIR}/props.txt" "INC=$${_inc}\\nCOPTS=$${_copts}\\nLOPTS=$${_lopts}\\n")\nendif()\n' > "$$root/probe-staticlib/CMakeLists.txt"; \
 	if cmake -S "$$root/probe-staticlib" -B "$$root/sl-bad-kw" \
 		-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/tricore-rustauto.cmake" \
 		-DRUSTAUTO_TOOLCHAIN_DIR="$$root/staticlib-tc" \
@@ -232,22 +263,49 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 		echo "ERROR: expected invalid RUSTAUTO_CBINDGEN to fail" >&2; exit 1; \
 	fi; \
 	grep -q "cbindgen" "$$root/sl-no-cbindgen.log"; \
-	for spec in "tricore-rustauto.cmake:tc37x:tricore-tc162-unknown-none-eabi" "tricore-rustauto.cmake:tc49x:tricore-tc18-unknown-none-eabi" "rh850-rustauto.cmake:rh850g3m:rh850-g3m-unknown-none-eabi" "rh850-rustauto.cmake:rh850g4mh:rh850-g4mh-unknown-none-eabi"; do \
+	for spec in \
+		"tricore-rustauto.cmake:tc37x:eabi:tricore-tc162-unknown-none-eabi" \
+		"tricore-rustauto.cmake:tc49x:eabi:tricore-tc18-unknown-none-eabi" \
+		"rh850-rustauto.cmake:rh850g3m:eabi:rh850-g3m-unknown-none-eabi" \
+		"rh850-rustauto.cmake:rh850g4mh:eabi:rh850-g4mh-unknown-none-eabi" \
+		"rh850-rustauto.cmake:rh850g3m:ccrh:rh850-g3m-unknown-none-ccrh" \
+		"rh850-rustauto.cmake:rh850g4mh:ccrh:rh850-g4mh-unknown-none-ccrh"; do \
 		old_ifs="$$IFS"; IFS=:; set -- $$spec; IFS="$$old_ifs"; \
-		tc="$$1"; cpu="$$2"; exp_triple="$$3"; \
-		bdir="$$root/sl-ok-$$cpu"; log="$$root/sl-ok-$$cpu.log"; \
+		tc="$$1"; cpu="$$2"; abi="$$3"; exp_triple="$$4"; \
+		bdir="$$root/sl-ok-$$cpu-$$abi"; log="$$root/sl-ok-$$cpu-$$abi.log"; \
 		cmake -S "$$root/probe-staticlib" -B "$$bdir" \
 			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" \
 			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/staticlib-tc" \
-			-DRUSTAUTO_CPU="$$cpu" >/dev/null; \
+			-DRUSTAUTO_CPU="$$cpu" \
+			-DRUSTAUTO_ABI="$$abi" >/dev/null; \
 		grep -q "COPTS=-flto=thin" "$$bdir/props.txt"; \
 		grep -q "LOPTS=-flto=thin" "$$bdir/props.txt"; \
+		if [ "$$abi" = "ccrh" ]; then \
+			grep -q -- "-mabi=ccrh" "$$bdir/props.txt"; \
+		fi; \
 		RUSTAUTO_STATICLIB_LOG="$$log" cmake --build "$$bdir" --target rust_dsp_rustauto_build >/dev/null; \
 		grep -q -- "--target $$exp_triple" "$$log"; \
 		grep -q -- "\"-C\",\"target-cpu=$$cpu\"" "$$log"; \
 		grep -q -- "\"-C\",\"linker-plugin-lto\",\"-C\",\"lto=thin\"" "$$log"; \
 		grep -q -- "cbindgen --lang c --output" "$$log"; \
 		test -s "$$bdir/rustauto_staticlib/rust_dsp/include/rust_dsp.h"; \
+	done; \
+	for spec in \
+		"eabi:ABI_CCRH:ccrh" \
+		"ccrh:ABI_EABI:eabi" \
+		"eabi:TARGET_CCRH:ccrh" \
+		"ccrh:TARGET_EABI:eabi"; do \
+		old_ifs="$$IFS"; IFS=:; set -- $$spec; IFS="$$old_ifs"; \
+		tc_abi="$$1"; mode="$$2"; other_abi="$$3"; \
+		if cmake -S "$$root/probe-staticlib" -B "$$root/sl-conflict-$$tc_abi-$$mode" \
+			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/rh850-rustauto.cmake" \
+			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/staticlib-tc" \
+			-DRUSTAUTO_ABI="$$tc_abi" \
+			-DTEST_MODE="$$mode" >"$$root/sl-conflict-$$tc_abi-$$mode.log" 2>&1; then \
+			echo "ERROR: expected ABI conflict ($$tc_abi vs $$mode) to fail" >&2; exit 1; \
+		fi; \
+		grep -q "RUSTAUTO_ABI='$$tc_abi'" "$$root/sl-conflict-$$tc_abi-$$mode.log"; \
+		grep -q "$$other_abi" "$$root/sl-conflict-$$tc_abi-$$mode.log"; \
 	done; \
 	cmake -S "$$root/probe-staticlib" -B "$$root/sl-src" \
 		-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/rh850-rustauto.cmake" \
@@ -258,6 +316,14 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 	grep -q -- "--crate-type staticlib" "$$root/sl-src.log"; \
 	grep -q -- "--target rh850-g4mh-unknown-none-eabi" "$$root/sl-src.log"; \
 	grep -q -- "-C target-cpu=rh850g4mh" "$$root/sl-src.log"; \
+	cmake -S "$$root/probe-staticlib" -B "$$root/sl-src-ccrh" \
+		-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/rh850-rustauto.cmake" \
+		-DRUSTAUTO_TOOLCHAIN_DIR="$$root/staticlib-tc" \
+		-DRUSTAUTO_CPU="rh850g4mh" \
+		-DRUSTAUTO_ABI="ccrh" \
+		-DTEST_MODE=SOURCE_MODE >/dev/null; \
+	RUSTAUTO_STATICLIB_LOG="$$root/sl-src-ccrh.log" cmake --build "$$root/sl-src-ccrh" --target rust_src_rustauto_build >/dev/null; \
+	grep -q -- "--target rh850-g4mh-unknown-none-ccrh" "$$root/sl-src-ccrh.log"; \
 	python3 scripts/test-cmake-staticlib.py; \
 	mkdir -p "$$root/probe-tidy" "$$root/tidy-dir" "$$root/scripts"; \
 	cp -a "$(CURDIR)/cmake/clang-tidy" "$$root/standalone-cmake/clang-tidy"; \
@@ -325,15 +391,22 @@ test-cmake-example: install-toolchain test-cmake-validation ## Verify CMake cros
 	cc -O2 -Wall -Werror -c examples/cmake-cpp-demo/src/dsp_c.c -o build/cmake-demo/host_dsp_c.o
 	c++ -std=c++17 -O2 -Wall -Werror build/cmake-demo/host_dsp_c.o examples/cmake-cpp-demo/src/main.cpp -lm -o build/cmake-demo/host_demo
 	@set -e; \
-	for spec in "tricore-rustauto.cmake:tc37x:0x100000" "tricore-rustauto.cmake:tc49x:0x80000" "rh850-rustauto.cmake:rh850g3m:0x101501" "rh850-rustauto.cmake:rh850g4mh:0x301501"; do \
+	for spec in \
+		"tricore-rustauto.cmake:tc37x:eabi:0x100000" \
+		"tricore-rustauto.cmake:tc49x:eabi:0x80000" \
+		"rh850-rustauto.cmake:rh850g3m:eabi:0x101501" \
+		"rh850-rustauto.cmake:rh850g4mh:eabi:0x301501" \
+		"rh850-rustauto.cmake:rh850g3m:ccrh:0x101501" \
+		"rh850-rustauto.cmake:rh850g4mh:ccrh:0x301501"; do \
 		old_ifs="$$IFS"; IFS=:; set -- $$spec; IFS="$$old_ifs"; \
-		tc="$$1"; cpu="$$2"; ef="$$3"; \
-		bdir="build/cmake-demo/$$cpu"; rm -rf "$$bdir"; \
-		cmake -S examples/cmake-cpp-demo -B "$$bdir" -DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" -DRUSTAUTO_CPU="$$cpu" -DCMAKE_BUILD_TYPE=Release >/dev/null; \
+		tc="$$1"; cpu="$$2"; abi="$$3"; ef="$$4"; \
+		if [ "$$abi" = "eabi" ]; then bdir="build/cmake-demo/$$cpu"; else bdir="build/cmake-demo/$$cpu-$$abi"; fi; \
+		rm -rf "$$bdir"; \
+		cmake -S examples/cmake-cpp-demo -B "$$bdir" -DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" -DRUSTAUTO_CPU="$$cpu" -DRUSTAUTO_ABI="$$abi" -DCMAKE_BUILD_TYPE=Release >/dev/null; \
 		cmake --build "$$bdir" -j$$(nproc) >/dev/null; \
 		readelf -h "$$bdir/cmake_cpp_demo.elf" | grep -q "$$ef"; \
 		$(LLVM_DWARFDUMP) --verify "$$bdir/cmake_cpp_demo.elf"; \
-		echo "[cmake-demo] $$cpu ($$ef) built + DWARF OK"; \
+		echo "[cmake-demo] $$cpu ($$abi, $$ef) built + DWARF OK"; \
 	done
 	python3 scripts/run-qemu-check.py "build/cmake-demo/tc37x/cmake_cpp_demo.elf=@exit:build/cmake-demo/host_demo:CMake demo"
 

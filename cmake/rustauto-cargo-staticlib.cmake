@@ -53,6 +53,8 @@ function(rustauto_resolve_rust_target OUT_VAR)
 
   if(_rart_ABI)
     set(_abi "${_rart_ABI}")
+  elseif(DEFINED RUSTAUTO_ABI AND NOT "${RUSTAUTO_ABI}" STREQUAL "")
+    set(_abi "${RUSTAUTO_ABI}")
   else()
     set(_abi "eabi")
   endif()
@@ -312,13 +314,51 @@ function(rustauto_add_rust_staticlib TARGET_NAME)
     )
   endif()
 
+  set(_toolchain_abi "")
+  if(DEFINED RUSTAUTO_ABI AND NOT "${RUSTAUTO_ABI}" STREQUAL "")
+    set(_toolchain_abi "${RUSTAUTO_ABI}")
+  endif()
+
+  if(RARS_ABI AND _toolchain_abi AND NOT "${RARS_ABI}" STREQUAL "${_toolchain_abi}")
+    message(FATAL_ERROR
+      "rustauto_add_rust_staticlib(${TARGET_NAME}): ABI '${RARS_ABI}' conflicts with "
+      "toolchain RUSTAUTO_ABI='${_toolchain_abi}'. Pass -DRUSTAUTO_ABI=${RARS_ABI} when "
+      "configuring CMake or omit/align the ABI argument so C/C++ and Rust targets use the same ABI."
+    )
+  endif()
+
+  set(_resolved_abi "")
   if(RARS_TARGET)
     set(_rust_triple "${RARS_TARGET}")
+    if("${RARS_TARGET}" MATCHES "-ccrh$")
+      set(_resolved_abi "ccrh")
+    elseif("${RARS_TARGET}" MATCHES "-eabi$")
+      set(_resolved_abi "eabi")
+    endif()
+    if(RARS_ABI AND _resolved_abi AND NOT "${RARS_ABI}" STREQUAL "${_resolved_abi}")
+      message(FATAL_ERROR
+        "rustauto_add_rust_staticlib(${TARGET_NAME}): ABI '${RARS_ABI}' conflicts with "
+        "TARGET '${RARS_TARGET}' (ABI '${_resolved_abi}')."
+      )
+    endif()
+    if(_resolved_abi AND _toolchain_abi AND NOT "${_resolved_abi}" STREQUAL "${_toolchain_abi}")
+      message(FATAL_ERROR
+        "rustauto_add_rust_staticlib(${TARGET_NAME}): TARGET '${RARS_TARGET}' (ABI '${_resolved_abi}') "
+        "conflicts with toolchain RUSTAUTO_ABI='${_toolchain_abi}'. Pass -DRUSTAUTO_ABI=${_resolved_abi} "
+        "when configuring CMake or select a matching TARGET so C/C++ and Rust targets use the same ABI."
+      )
+    endif()
   else()
     if(RARS_ABI)
       rustauto_resolve_rust_target(_rust_triple ABI "${RARS_ABI}")
+      set(_resolved_abi "${RARS_ABI}")
     else()
       rustauto_resolve_rust_target(_rust_triple)
+      if(_toolchain_abi)
+        set(_resolved_abi "${_toolchain_abi}")
+      else()
+        set(_resolved_abi "eabi")
+      endif()
     endif()
   endif()
 
@@ -565,5 +605,9 @@ function(rustauto_add_rust_staticlib TARGET_NAME)
   if(RARS_THIN_LTO)
     set_property(TARGET "${TARGET_NAME}" APPEND PROPERTY INTERFACE_COMPILE_OPTIONS "-flto=thin")
     set_property(TARGET "${TARGET_NAME}" APPEND PROPERTY INTERFACE_LINK_OPTIONS "-flto=thin")
+  endif()
+  if("${_resolved_abi}" STREQUAL "ccrh")
+    set_property(TARGET "${TARGET_NAME}" APPEND PROPERTY INTERFACE_COMPILE_OPTIONS "-mabi=ccrh")
+    set_property(TARGET "${TARGET_NAME}" APPEND PROPERTY INTERFACE_LINK_OPTIONS "-mabi=ccrh")
   endif()
 endfunction()

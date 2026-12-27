@@ -13,7 +13,11 @@ _start:
 	rh850_copy_data
 	rh850_init_shared_ram
 
+.ifdef RH850_CCRH
+	jarl ___rustauto_crt_start, r31
+.else
 	jarl __rustauto_crt_start, r31
+.endif
 	.globl _halt
 _halt:
 	halt

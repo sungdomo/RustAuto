@@ -1654,7 +1654,7 @@ diff --git a/clang/lib/Driver/ToolChain.cpp b/clang/lib/Driver/ToolChain.cpp
 index 77a2c73f0..6e1d46885 100644
 --- a/clang/lib/Driver/ToolChain.cpp
 +++ b/clang/lib/Driver/ToolChain.cpp
-@@ -336,6 +336,19 @@ static void getRISCVMultilibFlags(const Driver &D, const llvm::Triple &Triple,
+@@ -336,6 +336,29 @@ static void getRISCVMultilibFlags(const Driver &D, const llvm::Triple &Triple,
    Result.push_back(("-mabi=" + riscv::getRISCVABI(Args, Triple)).str());
  }
  
@@ -1664,17 +1664,27 @@ index 77a2c73f0..6e1d46885 100644
 +  Result.push_back("-mcpu=" + CPU.lower());
 +}
 +
-+static void getRH850MultilibFlags(const llvm::opt::ArgList &Args,
++static void getRH850MultilibFlags(const llvm::Triple &Triple,
++                                  const llvm::opt::ArgList &Args,
 +                                  Multilib::flags_list &Result) {
 +  StringRef CPU =
 +      Args.getLastArgValue(clang::options::OPT_mcpu_EQ, "rh850g4mh");
 +  Result.push_back("-mcpu=" + CPU.lower());
++  StringRef ABI;
++  if (const llvm::opt::Arg *A = Args.getLastArg(clang::options::OPT_mabi_EQ)) {
++    ABI = A->getValue();
++  } else if (Triple.getEnvironmentName().equals_insensitive("ccrh")) {
++    ABI = "ccrh";
++  } else {
++    ABI = "eabi";
++  }
++  Result.push_back("-mabi=" + ABI.lower());
 +}
 +
  Multilib::flags_list
  ToolChain::getMultilibFlags(const llvm::opt::ArgList &Args) const {
    using namespace clang::options;
-@@ -372,6 +385,12 @@ ToolChain::getMultilibFlags(const llvm::opt::ArgList &Args) const {
+@@ -372,6 +395,12 @@ ToolChain::getMultilibFlags(const llvm::opt::ArgList &Args) const {
    case llvm::Triple::riscv64:
      getRISCVMultilibFlags(D, Triple, Args, Result);
      break;
@@ -1682,7 +1692,7 @@ index 77a2c73f0..6e1d46885 100644
 +    getTriCoreMultilibFlags(Args, Result);
 +    break;
 +  case llvm::Triple::rh850:
-+    getRH850MultilibFlags(Args, Result);
++    getRH850MultilibFlags(Triple, Args, Result);
 +    break;
    default:
      break;

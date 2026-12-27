@@ -14,6 +14,8 @@ rustauto_init_toolchain(
   TARGET_TRIPLE "rh850-unknown-none-eabi"
   DEFAULT_CPU "rh850g4mh"
   ALLOWED_CPUS rh850g3m rh850g3kh rh850g4mh rh850g4mh-fxu
+  DEFAULT_ABI "eabi"
+  ALLOWED_ABIS eabi ccrh
 )
 include("${CMAKE_CURRENT_LIST_DIR}/rustauto-stack-check.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/rustauto-clang-tidy.cmake")

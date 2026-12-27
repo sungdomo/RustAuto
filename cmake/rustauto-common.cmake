@@ -5,8 +5,8 @@ include_guard()
 
 function(rustauto_init_toolchain)
   set(options "")
-  set(oneValueArgs TARGET_NAME TARGET_TRIPLE DEFAULT_CPU)
-  set(multiValueArgs ALLOWED_CPUS)
+  set(oneValueArgs TARGET_NAME TARGET_TRIPLE DEFAULT_CPU DEFAULT_ABI)
+  set(multiValueArgs ALLOWED_CPUS ALLOWED_ABIS)
   cmake_parse_arguments(_ra "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
   if(_ra_UNPARSED_ARGUMENTS)
@@ -96,10 +96,28 @@ function(rustauto_init_toolchain)
     )
   endif()
 
+  if(NOT _ra_DEFAULT_ABI)
+    set(_ra_DEFAULT_ABI "eabi")
+  endif()
+  if(NOT _ra_ALLOWED_ABIS)
+    set(_ra_ALLOWED_ABIS eabi)
+  endif()
+  string(JOIN ", " _ra_allowed_abis_str ${_ra_ALLOWED_ABIS})
+  set(RUSTAUTO_ABI "${_ra_DEFAULT_ABI}" CACHE STRING "${_ra_TARGET_NAME} ABI (${_ra_allowed_abis_str})")
+  set_property(CACHE RUSTAUTO_ABI PROPERTY STRINGS ${_ra_ALLOWED_ABIS})
+
+  if(NOT "${RUSTAUTO_ABI}" IN_LIST _ra_ALLOWED_ABIS)
+    message(FATAL_ERROR
+      "Unsupported RUSTAUTO_ABI='${RUSTAUTO_ABI}' for ${_ra_TARGET_NAME}. "
+      "Supported values: ${_ra_allowed_abis_str}."
+    )
+  endif()
+
   list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES
     RUSTAUTO_TOOLCHAIN_DIR
     RUSTAUTO_CPU
     RUSTAUTO_SAFETY_CHECK
+    RUSTAUTO_ABI
     RUSTAUTO_STACK_ANALYZER
     RUSTAUTO_CLANG_TIDY
     RUSTAUTO_RUSTC
@@ -130,19 +148,26 @@ function(rustauto_init_toolchain)
   set(CMAKE_SIZE "${_ra_bin}/llvm-size" CACHE FILEPATH "Size")
   set(CMAKE_LINKER "${_ra_bin}/ld.lld" CACHE FILEPATH "Linker")
 
-  set(CMAKE_C_COMPILER_TARGET "${_ra_TARGET_TRIPLE}" PARENT_SCOPE)
-  set(CMAKE_CXX_COMPILER_TARGET "${_ra_TARGET_TRIPLE}" PARENT_SCOPE)
-  set(CMAKE_ASM_COMPILER_TARGET "${_ra_TARGET_TRIPLE}" PARENT_SCOPE)
+  set(_ra_effective_triple "${_ra_TARGET_TRIPLE}")
+  set(_ra_abi_flag "")
+  if("${RUSTAUTO_ABI}" STREQUAL "ccrh")
+    string(REGEX REPLACE "-eabi$" "-ccrh" _ra_effective_triple "${_ra_TARGET_TRIPLE}")
+    set(_ra_abi_flag " -mabi=ccrh")
+  endif()
+
+  set(CMAKE_C_COMPILER_TARGET "${_ra_effective_triple}" PARENT_SCOPE)
+  set(CMAKE_CXX_COMPILER_TARGET "${_ra_effective_triple}" PARENT_SCOPE)
+  set(CMAKE_ASM_COMPILER_TARGET "${_ra_effective_triple}" PARENT_SCOPE)
 
   set(_ra_prefix_map "")
   if(CMAKE_SOURCE_DIR)
     set(_ra_prefix_map " -ffile-prefix-map=${CMAKE_SOURCE_DIR}=/src")
   endif()
 
-  set(CMAKE_C_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU} -fstack-size-section${_ra_prefix_map}" PARENT_SCOPE)
-  set(CMAKE_CXX_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU} -fno-exceptions -fno-rtti -fstack-size-section${_ra_prefix_map}" PARENT_SCOPE)
-  set(CMAKE_ASM_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}" PARENT_SCOPE)
-  set(CMAKE_EXE_LINKER_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}" PARENT_SCOPE)
+  set(CMAKE_C_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag} -fstack-size-section${_ra_prefix_map}" PARENT_SCOPE)
+  set(CMAKE_CXX_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag} -fno-exceptions -fno-rtti -fstack-size-section${_ra_prefix_map}" PARENT_SCOPE)
+  set(CMAKE_ASM_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag}" PARENT_SCOPE)
+  set(CMAKE_EXE_LINKER_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag}" PARENT_SCOPE)
 
   set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG" CACHE STRING "Flags used by the C compiler during RELEASE builds.")
   set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG -fno-exceptions -fno-rtti" CACHE STRING "Flags used by the CXX compiler during RELEASE builds.")

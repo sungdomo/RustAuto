@@ -40,17 +40,21 @@ SECTIONS
   .init_array : ALIGN(4)
   {
     PROVIDE_HIDDEN(__init_array_start = .);
+    PROVIDE_HIDDEN(___init_array_start = .);
     KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) SORT_BY_INIT_PRIORITY(.ctors.*)))
     KEEP(*(.init_array .ctors))
     PROVIDE_HIDDEN(__init_array_end = .);
+    PROVIDE_HIDDEN(___init_array_end = .);
   } > CFLASH
 
   .fini_array : ALIGN(4)
   {
     PROVIDE_HIDDEN(__fini_array_start = .);
+    PROVIDE_HIDDEN(___fini_array_start = .);
     KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*) SORT_BY_INIT_PRIORITY(.dtors.*)))
     KEEP(*(.fini_array .dtors))
     PROVIDE_HIDDEN(__fini_array_end = .);
+    PROVIDE_HIDDEN(___fini_array_end = .);
   } > CFLASH
 
   .gcc_except_table : ALIGN(4)
@@ -61,44 +65,56 @@ SECTIONS
   .eh_frame_hdr : ALIGN(4)
   {
     PROVIDE_HIDDEN(__eh_frame_hdr_start = .);
+    PROVIDE_HIDDEN(___eh_frame_hdr_start = .);
     KEEP(*(.eh_frame_hdr))
     PROVIDE_HIDDEN(__eh_frame_hdr_end = .);
+    PROVIDE_HIDDEN(___eh_frame_hdr_end = .);
   } > CFLASH
 
   .eh_frame : ALIGN(4)
   {
     PROVIDE_HIDDEN(__eh_frame_start = .);
+    PROVIDE_HIDDEN(___eh_frame_start = .);
     KEEP(*(.eh_frame .eh_frame.*))
     LONG(0);
     PROVIDE_HIDDEN(__eh_frame_end = .);
+    PROVIDE_HIDDEN(___eh_frame_end = .);
   } > CFLASH
 
   __llvm_prf_names : ALIGN(8)
   {
     PROVIDE(__start___llvm_prf_names = .);
+    PROVIDE(___start___llvm_prf_names = .);
     KEEP(*(__llvm_prf_names))
     PROVIDE(__stop___llvm_prf_names = .);
+    PROVIDE(___stop___llvm_prf_names = .);
   } > CFLASH
 
   __llvm_prf_data : ALIGN(8)
   {
     PROVIDE(__start___llvm_prf_data = .);
+    PROVIDE(___start___llvm_prf_data = .);
     KEEP(*(__llvm_prf_data))
     PROVIDE(__stop___llvm_prf_data = .);
+    PROVIDE(___stop___llvm_prf_data = .);
   } > CFLASH
 
   __llvm_prf_cnts : ALIGN(8)
   {
     PROVIDE(__start___llvm_prf_cnts = .);
+    PROVIDE(___start___llvm_prf_cnts = .);
     KEEP(*(__llvm_prf_cnts))
     PROVIDE(__stop___llvm_prf_cnts = .);
+    PROVIDE(___stop___llvm_prf_cnts = .);
   } > LOCAL_RAM
 
   __llvm_prf_bits : ALIGN(8)
   {
     PROVIDE(__start___llvm_prf_bits = .);
+    PROVIDE(___start___llvm_prf_bits = .);
     KEEP(*(__llvm_prf_bits))
     PROVIDE(__stop___llvm_prf_bits = .);
+    PROVIDE(___stop___llvm_prf_bits = .);
   } > LOCAL_RAM
 
   .data : ALIGN(4)
@@ -141,17 +157,21 @@ SECTIONS
   .heap (NOLOAD) : ALIGN(8)
   {
     __HEAP_BEGIN = .;
+    PROVIDE(___HEAP_BEGIN = .);
     . += __HEAP_SIZE;
     . = ALIGN(8);
     __HEAP_END = .;
+    PROVIDE(___HEAP_END = .);
   } > CLUSTER_RAM
 
   .stack (NOLOAD) : ALIGN(8)
   {
     __STACK_END = .;
+    PROVIDE(___STACK_END = .);
     . += __STACK_SIZE;
     . = ALIGN(8);
     __STACK_BEGIN = .;
+    PROVIDE(___STACK_BEGIN = .);
   } > LOCAL_RAM
 
   /DISCARD/ :
