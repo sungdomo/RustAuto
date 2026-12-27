@@ -552,18 +552,65 @@ def verify_static_contracts(root: Path) -> None:
             f"rh850_vectors.inc: missing default label {handler}:"
         )
 
+    rh_start_inc = root / "bsp/common/rh850_startup.inc"
+    assert rh_start_inc.is_file(), "Missing bsp/common/rh850_startup.inc"
+    rh_start_txt = rh_start_inc.read_text(encoding="utf-8")
+    for required in (
+        ".macro rh850_init_gprs",
+        ".macro rh850_init_sysregs psw_cu_mask=0x00010000, init_bank2=1",
+        ".macro rh850_zero_words begin_sym, end_sym",
+        ".macro rh850_copy_words lma_sym, begin_sym, end_sym",
+        "mov r0, r1",
+        "mov r0, r31",
+        "stsr 5, r6, 0",
+        "mov \\psw_cu_mask, r7",
+        "ldsr r6, 5, 0",
+        "syncp",
+        "ldsr r0, 0, 0",
+        "ldsr r0, 6, 0",
+        "mov _reset_vector, r6",
+        "ldsr r6, 3, 1",
+        "ldsr r0, 4, 1",
+        ".if \\init_bank2",
+        "ldsr r0, 6, 2",
+        "ldsr r0, 8, 2",
+        "ldsr r0, 18, 2",
+        "synci",
+        ".Lzero_loop_\\@:",
+        "st.w r0, 0[r7]",
+        ".Lcopy_loop_\\@:",
+        "ld.w 0[r6], r9",
+        "st.w r9, 0[r7]",
+    ):
+        assert required in rh_start_txt, f"bsp/common/rh850_startup.inc missing: {required}"
+
     for rel_path, _cpu, entry_sym, has_lram_ecc in RH850_STARTUPS:
         src = (root / rel_path).read_text(encoding="utf-8")
         assert '.include "bsp/common/rh850_vectors.inc"' in src, (
             f"{rel_path}: must include bsp/common/rh850_vectors.inc"
         )
+        assert '.include "bsp/common/rh850_startup.inc"' in src, (
+            f"{rel_path}: must include bsp/common/rh850_startup.inc"
+        )
         assert ".section .vectortable" not in src, f"{rel_path}: duplicated .vectortable section"
         assert ".globl _default_exception_handler" not in src, (
             f"{rel_path}: non-weak _default_exception_handler"
         )
-        assert "mov r0, r1" in src and "mov r0, r31" in src, (
-            f"{rel_path}: lockstep-safe GPR initialization missing"
+        for forbidden_inline in (
+            "mov r0, r1",
+            "mov r0, r31",
+            "ldsr r6, 5, 0",
+            "ldsr r6, 3, 1",
+            "st.w r0, 0[r7]",
+            "ld.w 0[r6], r9",
+        ):
+            assert forbidden_inline not in src, (
+                f"{rel_path}: duplicated inline startup sequence ({forbidden_inline})"
+            )
+        assert re.search(r"^\s*rh850_init_gprs\s*$", src, re.M), (
+            f"{rel_path}: missing rh850_init_gprs macro invocation"
         )
+        assert "rh850_init_sysregs" in src, f"{rel_path}: missing rh850_init_sysregs macro invocation"
         assert f"jarl {entry_sym}, r31" in src, f"{rel_path}: missing jarl {entry_sym}, r31"
         if rel_path == "bsp/rh850-u2x/start.s":
             for req in (
@@ -571,6 +618,10 @@ def verify_static_contracts(root: Path) -> None:
                 "mov __gp, r4",
                 "mov __tp, r5",
                 "mov __ep, r30",
+                "rh850_zero_words __LRAM_BEGIN, __LRAM_END",
+                "rh850_copy_words __DATA_LMA, __DATA_BEGIN, __DATA_END",
+                "rh850_copy_words __SHARED_DATA_LMA, __SHARED_DATA_BEGIN, __SHARED_DATA_END",
+                "rh850_zero_words __SHARED_BSS_BEGIN, __SHARED_BSS_END",
                 "jarl _rustauto_watchdog_init, r31",
                 "jarl _rustauto_clock_init, r31",
                 "jarl _rustauto_release_secondary_cores, r31",
@@ -581,8 +632,33 @@ def verify_static_contracts(root: Path) -> None:
                 ".weak rust_main_pe3",
             ):
                 assert req in src, f"{rel_path}: missing RH850 multi-PE/CC-RH startup contract {req}"
-            assert src.index("ldsr r0, 18, 2") < src.index("stsr 0, r6, 2"), (
-                f"{rel_path}: PEID dispatch must occur after lockstep-safe register init"
+            assert re.search(r"^\s*rh850_init_sysregs\s*$", src, re.M), (
+                f"{rel_path}: must invoke rh850_init_sysregs with default PSW.CU0 and bank-2 init"
+            )
+            assert (
+                src.index("rh850_init_gprs")
+                < src.index("rh850_init_sysregs")
+                < src.index("stsr 0, r6, 2")
+            ), f"{rel_path}: PEID dispatch must occur after lockstep-safe register init"
+        elif rel_path == "bsp/rh850-u2x/start_ram.s":
+            assert re.search(r"^\s*rh850_init_sysregs\s+0x00030000,\s*0\s*$", src, re.M), (
+                f"{rel_path}: RAM-HIL must invoke rh850_init_sysregs 0x00030000, 0"
+            )
+            assert "rh850_zero_words __BSS_BEGIN, __BSS_END" in src, (
+                f"{rel_path}: missing RAM-HIL .bss zeroing macro"
+            )
+            assert "rh850_copy_words" not in src, (
+                f"{rel_path}: RAM-HIL startup must not invoke rh850_copy_words"
+            )
+        else:
+            assert re.search(r"^\s*rh850_init_sysregs\s*$", src, re.M), (
+                f"{rel_path}: CRT0 must invoke rh850_init_sysregs with default PSW.CU0 and bank-2 init"
+            )
+            assert "rh850_zero_words __LRAM_BEGIN, __LRAM_END" in src, (
+                f"{rel_path}: missing Local RAM ECC zeroing macro"
+            )
+            assert "rh850_copy_words __DATA_LMA, __DATA_BEGIN, __DATA_END" in src, (
+                f"{rel_path}: missing .data copy macro"
             )
         if has_lram_ecc:
             assert "__LRAM_BEGIN" in src and "__LRAM_END" in src, (
@@ -668,6 +744,30 @@ def run_self_test() -> None:
                 "bsp/tricore-tc4xx/start.s",
                 "call _rustauto_clock_init",
                 "",
+            ),
+            (
+                "drop_rh850_startup_include",
+                "runtime/c/crt/rh850_crt0.s",
+                '.include "bsp/common/rh850_startup.inc"\n',
+                "",
+            ),
+            (
+                "inline_rh850_gprs",
+                "bsp/rh850-u2x/start_ram.s",
+                "rh850_init_gprs",
+                "mov r0, r1",
+            ),
+            (
+                "drop_rh850_bank2_init",
+                "bsp/common/rh850_startup.inc",
+                "ldsr r0, 18, 2",
+                "",
+            ),
+            (
+                "drop_rh850_ram_cu1_mask",
+                "bsp/rh850-u2x/start_ram.s",
+                "rh850_init_sysregs 0x00030000, 0",
+                "rh850_init_sysregs",
             ),
         ]
 

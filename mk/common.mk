@@ -160,10 +160,10 @@ build/bsp/tricore_tc4xx_start_ram.o: bsp/tricore-tc4xx/start_ram.s bsp/common/tr
 	@mkdir -p $(@D)
 	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc4dx -I . -I bsp/common -filetype=obj $< -o $@
 
-build/bsp/rh850_start.o: bsp/rh850-u2x/start.s bsp/common/rh850_vectors.inc
+build/bsp/rh850_start.o: bsp/rh850-u2x/start.s bsp/common/rh850_vectors.inc bsp/common/rh850_startup.inc
 	@mkdir -p $(@D)
 	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -I . -I bsp/common -filetype=obj $< -o $@
 
-build/bsp/rh850_start_ram.o: bsp/rh850-u2x/start_ram.s bsp/common/rh850_vectors.inc
+build/bsp/rh850_start_ram.o: bsp/rh850-u2x/start_ram.s bsp/common/rh850_vectors.inc bsp/common/rh850_startup.inc
 	@mkdir -p $(@D)
 	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -I . -I bsp/common -filetype=obj $< -o $@
