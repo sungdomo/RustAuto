@@ -42,6 +42,7 @@ enum NodeType : unsigned {
   SDA2,
   SDA3,
   SDA4,
+  ABS18,
 };
 } // namespace TriCoreISD
 

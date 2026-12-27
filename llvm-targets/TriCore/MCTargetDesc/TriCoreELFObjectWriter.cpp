@@ -54,6 +54,8 @@ protected:
       return ELF::R_TRICORE_16S2;
     case TriCore::fixup_tricore_sda16_a9:
       return ELF::R_TRICORE_16S3;
+    case TriCore::fixup_tricore_abs18:
+      return ELF::R_TRICORE_18ABS;
     default:
       llvm_unreachable("Unsupported TriCore ELF fixup kind");
     }

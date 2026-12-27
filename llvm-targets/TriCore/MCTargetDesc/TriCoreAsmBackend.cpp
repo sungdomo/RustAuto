@@ -43,6 +43,7 @@ public:
         {"fixup_tricore_sda16_a1", 16, 16, 0},
         {"fixup_tricore_sda16_a8", 16, 16, 0},
         {"fixup_tricore_sda16_a9", 16, 16, 0},
+        {"fixup_tricore_abs18", 12, 18, 0},
     };
     if (Kind < FirstTargetFixupKind)
       return MCAsmBackend::getFixupKindInfo(Kind);
@@ -107,6 +108,15 @@ public:
                                      (((Imm16 >> 10) & 0x03) << 6));
       Data[3] = static_cast<uint8_t>(((Imm16 >> 12) & 0x0F) |
                                      (((Imm16 >> 6) & 0x0F) << 4));
+      return;
+    }
+    if (Kind == TriCore::fixup_tricore_abs18) {
+      uint32_t Addr = static_cast<uint32_t>(Value);
+      uint32_t V = ((Addr >> 28) << 14) | (Addr & 0x3FFFu);
+      Data[1] = (Data[1] & 0x0F) | static_cast<uint8_t>(((V >> 14) & 0x0F) << 4);
+      Data[2] = static_cast<uint8_t>((V & 0x3F) | (((V >> 10) & 0x03) << 6));
+      Data[3] = static_cast<uint8_t>(((V >> 12) & 0x03) |
+                                     (((V >> 6) & 0x0F) << 4));
       return;
     }
 

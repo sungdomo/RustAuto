@@ -81,6 +81,7 @@ SECTIONS
     __clear_table = .;
     LONG(0 + ADDR(.bss));   LONG(SIZEOF(.bss));
     LONG(0 + ADDR(.sbss));  LONG(SIZEOF(.sbss));
+    LONG(0 + ADDR(.zbss));  LONG(SIZEOF(.zbss));
     LONG(0 + ADDR(.sbss3)); LONG(SIZEOF(.sbss3));
     LONG(0 + ADDR(.sbss4)); LONG(SIZEOF(.sbss4));
     LONG(-1); LONG(-1);
@@ -92,6 +93,7 @@ SECTIONS
     LONG(LOADADDR(.pspr_code)); LONG(0 + ADDR(.pspr_code)); LONG(SIZEOF(.pspr_code));
     LONG(LOADADDR(.data));      LONG(0 + ADDR(.data));      LONG(SIZEOF(.data));
     LONG(LOADADDR(.sdata));     LONG(0 + ADDR(.sdata));     LONG(SIZEOF(.sdata));
+    LONG(LOADADDR(.zdata));     LONG(0 + ADDR(.zdata));     LONG(SIZEOF(.zdata));
     LONG(LOADADDR(.sdata3));    LONG(0 + ADDR(.sdata3));    LONG(SIZEOF(.sdata3));
     LONG(LOADADDR(.sdata4));    LONG(0 + ADDR(.sdata4));    LONG(SIZEOF(.sdata4));
     LONG(-1); LONG(-1); LONG(-1);
@@ -105,6 +107,23 @@ SECTIONS
     __PSPR_END = .;
   } > PSPR0 AT > PFLASH0
   __PSPR_LMA = LOADADDR(.pspr_code);
+
+  /* 18-bit absolute-addressable near data (.zdata / .zbss) in DSPR0 0xD0000000..0xD0000FFF */
+  .zdata : ALIGN(4)
+  {
+    __ZDATA_BEGIN = .;
+    *(.zdata .zdata.*)
+    . = ALIGN(4);
+    __ZDATA_END = .;
+  } > DSPR0 AT > PFLASH0
+
+  .zbss (NOLOAD) : ALIGN(4)
+  {
+    __ZBSS_BEGIN = .;
+    *(.zbss .zbss.*)
+    . = ALIGN(4);
+    __ZBSS_END = .;
+  } > DSPR0
 
   /* Hardware Context Save Area (CSA): strictly 64-byte aligned at segment 0xD + 0x1000 */
   .csa 0xD0001000 (NOLOAD) : ALIGN(64)

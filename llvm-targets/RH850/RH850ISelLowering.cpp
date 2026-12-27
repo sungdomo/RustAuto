@@ -9,7 +9,9 @@
 #include "RH850InstrInfo.h"
 #include "RH850MachineFunctionInfo.h"
 #include "RH850Subtarget.h"
+#include "RH850TargetObjectFile.h"
 #include "llvm/IR/GlobalValue.h"
+#include "llvm/IR/GlobalVariable.h"
 #include <algorithm>
 #include "llvm/CodeGen/CallingConvLower.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
@@ -18,6 +20,7 @@
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/SelectionDAG.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Target/TargetMachine.h"
 
 using namespace llvm;
 
@@ -498,6 +501,25 @@ SDValue RH850TargetLowering::LowerOperation(SDValue Op,
   }
 }
 
+static StringRef getEffectiveRH850GlobalSection(const GlobalValue *GV,
+                                                const TargetMachine &TM) {
+  if (GV->hasSection())
+    return GV->getSection();
+  const auto *GVA = dyn_cast<GlobalVariable>(GV);
+  if (!GVA || GVA->isDeclaration())
+    return StringRef();
+  SectionKind Kind = TargetLoweringObjectFile::getKindForGlobal(GVA, TM);
+  if (Kind.isBSS() && GVA->hasAttribute("bss-section"))
+    return GVA->getAttribute("bss-section").getValueAsString();
+  if (Kind.isData() && GVA->hasAttribute("data-section"))
+    return GVA->getAttribute("data-section").getValueAsString();
+  if (Kind.isReadOnly() && GVA->hasAttribute("rodata-section"))
+    return GVA->getAttribute("rodata-section").getValueAsString();
+  if (Kind.isReadOnlyWithRel() && GVA->hasAttribute("relro-section"))
+    return GVA->getAttribute("relro-section").getValueAsString();
+  return StringRef();
+}
+
 SDValue RH850TargetLowering::LowerGlobalAddress(SDValue Op,
                                                 SelectionDAG &DAG) const {
   auto *N = cast<GlobalAddressSDNode>(Op);
@@ -505,10 +527,17 @@ SDValue RH850TargetLowering::LowerGlobalAddress(SDValue Op,
   const GlobalValue *GV = N->getGlobal();
   SDValue TargetSym =
       DAG.getTargetGlobalAddress(GV, dl, MVT::i32, N->getOffset());
-  if (GV->hasSection()) {
-    StringRef Sec = GV->getSection();
+  StringRef Sec = getEffectiveRH850GlobalSection(GV, getTargetMachine());
+  if (!Sec.empty()) {
     if (Sec == ".sdata" || Sec == ".sbss" || Sec.starts_with(".sdata.") ||
         Sec.starts_with(".sbss."))
+      return DAG.getNode(RH850ISD::SDA, dl, MVT::i32, TargetSym);
+    return DAG.getNode(RH850ISD::WRAPPER, dl, MVT::i32, TargetSym);
+  }
+  if (const auto *GO = dyn_cast<GlobalObject>(GV)) {
+    const auto &TLOF = static_cast<const RH850TargetObjectFile &>(
+        *getTargetMachine().getObjFileLowering());
+    if (TLOF.isGlobalInSmallSection(GO, getTargetMachine()))
       return DAG.getNode(RH850ISD::SDA, dl, MVT::i32, TargetSym);
   }
   return DAG.getNode(RH850ISD::WRAPPER, dl, MVT::i32, TargetSym);

@@ -25,6 +25,7 @@ add_llvm_target(TriCoreCodeGen
   TriCoreRegisterInfo.cpp
   TriCoreSubtarget.cpp
   TriCoreTargetMachine.cpp
+  TriCoreTargetObjectFile.cpp
 
   LINK_COMPONENTS
   Analysis

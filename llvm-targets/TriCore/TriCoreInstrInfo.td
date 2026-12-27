@@ -52,6 +52,7 @@ def TriCoreSDA : SDNode<"TriCoreISD::SDA", SDT_TriCoreHiLo>;
 def TriCoreSDA2 : SDNode<"TriCoreISD::SDA2", SDT_TriCoreHiLo>;
 def TriCoreSDA3 : SDNode<"TriCoreISD::SDA3", SDT_TriCoreHiLo>;
 def TriCoreSDA4 : SDNode<"TriCoreISD::SDA4", SDT_TriCoreHiLo>;
+def TriCoreABS18 : SDNode<"TriCoreISD::ABS18", SDT_TriCoreHiLo>;
 
 def SDT_TriCoreCallSeqStart : SDCallSeqStart<[SDTCisVT<0, i32>,
                                               SDTCisVT<1, i32>]>;
@@ -144,6 +145,9 @@ def sda16a8sym : Operand<i32> {
 }
 def sda16a9sym : Operand<i32> {
   let EncoderMethod = "getSda16A9OpValue";
+}
+def abs18sym : Operand<i32> {
+  let EncoderMethod = "getAbs18SymOpValue";
 }
 
 def simm4_imm  : ImmLeaf<i32, [{ return isInt<4>(Imm); }]>;
@@ -978,6 +982,26 @@ def LEA32_sda_a9 : InstTC32<(outs AddrRegs:$rd), (ins sda16a9sym:$sym),
 
 def : Pat<(TriCoreSDA4 tglobaladdr:$sym),
           (MOV_D32_ra (LEA32_sda_a9 tglobaladdr:$sym))>;
+
+// 18-bit absolute addressing for .zdata / .zbss (R_TRICORE_18ABS).
+// TriCore ABS format: LEA A[a], off18 (opcode 0xC5, op2 = 0x0).
+let isCodeGenOnly = 1, hasSideEffects = 0 in
+def LEA32_abs : InstTC32<(outs AddrRegs:$rd), (ins abs18sym:$sym),
+                         "lea $rd, $sym", []> {
+  bits<4>  rd;
+  bits<18> sym;
+  let Inst{7-0}   = 0xC5;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = sym{17-14};
+  let Inst{21-16} = sym{5-0};
+  let Inst{23-22} = sym{11-10};
+  let Inst{25-24} = sym{13-12};
+  let Inst{27-26} = 0x0;
+  let Inst{31-28} = sym{9-6};
+}
+
+def : Pat<(TriCoreABS18 tglobaladdr:$sym),
+          (MOV_D32_ra (LEA32_abs tglobaladdr:$sym))>;
 
 //===----------------------------------------------------------------------===//
 // 32-bit ALU, Multiply, Shifts & Comparisons

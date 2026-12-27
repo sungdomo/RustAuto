@@ -42,6 +42,7 @@ CLANG = ROOT / "build" / "toolchain" / "bin" / "clang"
 LLVM_MC = ROOT / "build" / "llvm-rustc" / "bin" / "llvm-mc"
 LLD = ROOT / "build" / "llvm-rustc" / "bin" / "lld"
 LLVM_NM = ROOT / "build" / "llvm-rustc" / "bin" / "llvm-nm"
+LLVM_OBJDUMP = ROOT / "build" / "llvm-rustc" / "bin" / "llvm-objdump"
 DEFAULT_AURIX_LD = "/mnt/data/BSPs/Infineon/aurixgcc_03-2026/bin/tricore-elf-ld"
 
 
@@ -214,6 +215,33 @@ def main() -> int:
     got = qm.run_qemu_tricore(str(qemu_elf), qm.find_symbol(str(qemu_elf), "_halt"))
     assert got == 0x3FF, f"iLLD QEMU tc37x mismatch: got=0x{got:x} expected=0x3ff"
     print(f"[illd-interop] QEMU tc37x PASS (10/10 bits, mask=0x{got:03x})")
+
+    # 4b. Verify __near (.zdata/.zbss) R_TRICORE_18ABS + tricore_default.ld + QEMU tc37x
+    near_obj = BUILD_DIR / "near_zdata_qemu.o"
+    crt0_obj = BUILD_DIR / "tricore_crt0.o"
+    near_elf = BUILD_DIR / "near_zdata_qemu.elf"
+    run([
+        str(CLANG), "--target=tricore-unknown-none-eabi", "-mcpu=tc37x",
+        "-std=c11", "-O2", "-ffreestanding", "-fno-builtin", "-Wall", "-Werror",
+        "-I", str(ROOT / "runtime" / "c" / "include"),
+        "-c", str(TEST_DIR / "near_zdata_qemu.c"), "-o", str(near_obj),
+    ])
+    relocs = " ".join(run([str(LLVM_OBJDUMP), "-r", str(near_obj)]).stdout.split())
+    assert "R_TRICORE_18ABS g_near_init" in relocs, f"Missing R_TRICORE_18ABS for g_near_init:\n{relocs}"
+    assert "R_TRICORE_18ABS g_near_bss" in relocs, f"Missing R_TRICORE_18ABS for g_near_bss:\n{relocs}"
+    run([
+        str(LLVM_MC), "-triple=tricore-unknown-none-eabi", "-mcpu=tc37x",
+        *mc_inc, "-filetype=obj", str(ROOT / "runtime" / "c" / "crt" / "tricore_crt0.s"),
+        "-o", str(crt0_obj),
+    ])
+    run([
+        str(LLD), "-flavor", "gnu", "-T",
+        str(ROOT / "runtime" / "c" / "ld" / "tricore_default.ld"),
+        str(crt0_obj), str(near_obj), "-o", str(near_elf),
+    ])
+    got_near = qm.run_qemu_tricore(str(near_elf), qm.find_symbol(str(near_elf), "_halt"))
+    assert got_near == 0x7, f"__near QEMU tc37x mismatch: got=0x{got_near:x} expected=0x7"
+    print(f"[illd-interop] __near (.zdata/.zbss R_TRICORE_18ABS) QEMU tc37x PASS (mask=0x{got_near:x})")
 
     # 5. Optional bidirectional AURIX GCC <-> RustAuto LLD link checks (KB-008)
     aurix_ld = DEFAULT_AURIX_LD if os.path.isfile(DEFAULT_AURIX_LD) else shutil.which("tricore-elf-ld")

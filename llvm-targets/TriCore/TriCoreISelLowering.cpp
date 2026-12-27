@@ -9,6 +9,7 @@
 #include "TriCoreInstrInfo.h"
 #include "TriCoreMachineFunctionInfo.h"
 #include "TriCoreSubtarget.h"
+#include "TriCoreTargetObjectFile.h"
 #include "llvm/CodeGen/CallingConvLower.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -16,7 +17,9 @@
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/SelectionDAG.h"
 #include "llvm/IR/GlobalValue.h"
+#include "llvm/IR/GlobalVariable.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Target/TargetMachine.h"
 #include <algorithm>
 
 using namespace llvm;
@@ -628,6 +631,8 @@ const char *TriCoreTargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "TriCoreISD::SDA3";
   case TriCoreISD::SDA4:
     return "TriCoreISD::SDA4";
+  case TriCoreISD::ABS18:
+    return "TriCoreISD::ABS18";
   }
   return nullptr;
 }
@@ -704,6 +709,25 @@ static SDValue makeTriCoreHiLoAddress(SDValue TargetSym, const SDLoc &dl,
   return DAG.getNode(ISD::ADD, dl, MVT::i32, Hi, Lo);
 }
 
+static StringRef getEffectiveTriCoreGlobalSection(const GlobalValue *GV,
+                                                  const TargetMachine &TM) {
+  if (GV->hasSection())
+    return GV->getSection();
+  const auto *GVA = dyn_cast<GlobalVariable>(GV);
+  if (!GVA || GVA->isDeclaration())
+    return StringRef();
+  SectionKind Kind = TargetLoweringObjectFile::getKindForGlobal(GVA, TM);
+  if (Kind.isBSS() && GVA->hasAttribute("bss-section"))
+    return GVA->getAttribute("bss-section").getValueAsString();
+  if (Kind.isData() && GVA->hasAttribute("data-section"))
+    return GVA->getAttribute("data-section").getValueAsString();
+  if (Kind.isReadOnly() && GVA->hasAttribute("rodata-section"))
+    return GVA->getAttribute("rodata-section").getValueAsString();
+  if (Kind.isReadOnlyWithRel() && GVA->hasAttribute("relro-section"))
+    return GVA->getAttribute("relro-section").getValueAsString();
+  return StringRef();
+}
+
 SDValue TriCoreTargetLowering::LowerGlobalAddress(SDValue Op,
                                                   SelectionDAG &DAG) const {
   auto *N = cast<GlobalAddressSDNode>(Op);
@@ -711,8 +735,11 @@ SDValue TriCoreTargetLowering::LowerGlobalAddress(SDValue Op,
   const GlobalValue *GV = N->getGlobal();
   SDValue TargetSym =
       DAG.getTargetGlobalAddress(GV, dl, MVT::i32, N->getOffset());
-  if (GV->hasSection()) {
-    StringRef Sec = GV->getSection();
+  StringRef Sec = getEffectiveTriCoreGlobalSection(GV, getTargetMachine());
+  if (!Sec.empty()) {
+    if (Sec == ".zdata" || Sec == ".zbss" || Sec.starts_with(".zdata.") ||
+        Sec.starts_with(".zbss."))
+      return DAG.getNode(TriCoreISD::ABS18, dl, MVT::i32, TargetSym);
     if (Sec == ".sdata" || Sec == ".sbss" || Sec.starts_with(".sdata.") ||
         Sec.starts_with(".sbss."))
       return DAG.getNode(TriCoreISD::SDA, dl, MVT::i32, TargetSym);
@@ -721,14 +748,24 @@ SDValue TriCoreTargetLowering::LowerGlobalAddress(SDValue Op,
         Sec.starts_with(".sbss2.") || Sec.starts_with(".srodata.") ||
         Sec.starts_with(".zrodata."))
       return DAG.getNode(TriCoreISD::SDA2, dl, MVT::i32, TargetSym);
-    if (Sec == ".sdata3" || Sec == ".sbss3" || Sec == ".a8data" ||
-        Sec.starts_with(".sdata3.") || Sec.starts_with(".sbss3.") ||
-        Sec.starts_with(".a8data."))
+    if (Sec == ".sdata3" || Sec == ".sbss3" || Sec.starts_with(".a8data") ||
+        Sec.starts_with(".sdata3.") || Sec.starts_with(".sbss3."))
       return DAG.getNode(TriCoreISD::SDA3, dl, MVT::i32, TargetSym);
-    if (Sec == ".sdata4" || Sec == ".sbss4" || Sec == ".a9data" ||
-        Sec.starts_with(".sdata4.") || Sec.starts_with(".sbss4.") ||
-        Sec.starts_with(".a9data."))
+    if (Sec == ".sdata4" || Sec == ".sbss4" || Sec.starts_with(".a9data") ||
+        Sec.starts_with(".sdata4.") || Sec.starts_with(".sbss4."))
       return DAG.getNode(TriCoreISD::SDA4, dl, MVT::i32, TargetSym);
+    return makeTriCoreHiLoAddress(TargetSym, dl, DAG);
+  }
+  if (const auto *GO = dyn_cast<GlobalObject>(GV)) {
+    const auto &TLOF = static_cast<const TriCoreTargetObjectFile &>(
+        *getTargetMachine().getObjFileLowering());
+    if (TLOF.isGlobalInSmallSection(GO, getTargetMachine())) {
+      SectionKind Kind =
+          TargetLoweringObjectFile::getKindForGlobal(GO, getTargetMachine());
+      if (Kind.isReadOnly())
+        return DAG.getNode(TriCoreISD::SDA2, dl, MVT::i32, TargetSym);
+      return DAG.getNode(TriCoreISD::SDA, dl, MVT::i32, TargetSym);
+    }
   }
   return makeTriCoreHiLoAddress(TargetSym, dl, DAG);
 }

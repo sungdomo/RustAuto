@@ -273,6 +273,23 @@ index cfd165e6f..0df549e76 100644
  clang_tablegen(BuiltinsSPIRVCommon.inc -gen-clang-builtins
    SOURCE BuiltinsSPIRVCommon.td
    TARGET ClangBuiltinsSPIRVCommon)
+diff --git a/clang/include/clang/Basic/DiagnosticParseKinds.td b/clang/include/clang/Basic/DiagnosticParseKinds.td
+index 63fc4bf2e..b1466645a 100644
+--- a/clang/include/clang/Basic/DiagnosticParseKinds.td
++++ b/clang/include/clang/Basic/DiagnosticParseKinds.td
+@@ -1257,6 +1257,12 @@ def err_pragma_expected_clang_section_name : Error<
+   "expected one of [bss|data|rodata|text|relro] section kind in '#pragma %0'">;
+ def err_pragma_clang_section_expected_equal : Error<
+   "expected '=' following '#pragma clang section %select{invalid|bss|data|rodata|text|relro}0'">;
++def err_pragma_section_unknown_kind : Error<
++  "unknown section kind '%0' in '#pragma section'">;
++def err_pragma_section_unsupported_flag : Error<
++  "unsupported section flag '%0' in '#pragma section'">;
++def err_pragma_section_invalid_syntax : Error<
++  "invalid syntax in '#pragma section'; %0">;
+ def warn_pragma_expected_section_name : Warning<
+   "expected a string literal for the section name in '#pragma %0' - ignored">,
+   InGroup<IgnoredPragmas>;
 diff --git a/clang/include/clang/Basic/TargetBuiltins.h b/clang/include/clang/Basic/TargetBuiltins.h
 index d5e8299f8..f30b0e67d 100644
 --- a/clang/include/clang/Basic/TargetBuiltins.h
@@ -306,6 +323,56 @@ index d5e8299f8..f30b0e67d 100644
    /// PPC builtins
    namespace PPC {
      enum {
+diff --git a/clang/include/clang/Options/Options.td b/clang/include/clang/Options/Options.td
+index b2b8dc5d4..d25676ef0 100644
+--- a/clang/include/clang/Options/Options.td
++++ b/clang/include/clang/Options/Options.td
+@@ -5341,6 +5341,15 @@ def mno_relax : Flag<["-"], "mno-relax">, Group<m_Group>,
+ def msmall_data_limit_EQ : Joined<["-"], "msmall-data-limit=">, Group<m_Group>,
+   Alias<G>,
+   HelpText<"Put global and static data smaller than the limit into a special section">;
++def msmall_data_EQ : Joined<["-"], "msmall-data=">, Group<m_Group>,
++  Alias<G>,
++  HelpText<"Put global and static data up to <size> bytes into small data sections (HighTec/GCC compatibility)">;
++def default_near_size_EQ : Joined<["--"], "default-near-size=">, Group<m_Group>,
++  Alias<G>,
++  HelpText<"Put global and static data up to <size> bytes into small data sections (TASKING compatibility)">;
++def Xsdata_EQ : Joined<["-"], "Xsdata=">, Group<m_Group>,
++  Alias<G>,
++  HelpText<"Put global and static data up to <size> bytes into small data sections (CC-RH compatibility)">;
+ let Flags = [TargetSpecific] in {
+ def msave_restore : Flag<["-"], "msave-restore">, Group<m_riscv_Features_Group>,
+   HelpText<"Enable using library calls for save and restore">;
+diff --git a/clang/include/clang/Parse/Parser.h b/clang/include/clang/Parse/Parser.h
+index f7e7b0ec5..b8c4109e0 100644
+--- a/clang/include/clang/Parse/Parser.h
++++ b/clang/include/clang/Parse/Parser.h
+@@ -7006,6 +7006,7 @@ private:
+   std::unique_ptr<PragmaHandler> OpenMPHandler;
+   std::unique_ptr<PragmaHandler> OpenACCHandler;
+   std::unique_ptr<PragmaHandler> PCSectionHandler;
++  std::unique_ptr<PragmaHandler> AutoSectionHandler;
+   std::unique_ptr<PragmaHandler> MSCommentHandler;
+   std::unique_ptr<PragmaHandler> MSDetectMismatchHandler;
+   std::unique_ptr<PragmaHandler> FPEvalMethodHandler;
+diff --git a/clang/include/clang/Sema/Sema.h b/clang/include/clang/Sema/Sema.h
+index d68ed7c75..378ac91d6 100644
+--- a/clang/include/clang/Sema/Sema.h
++++ b/clang/include/clang/Sema/Sema.h
+@@ -2172,6 +2172,13 @@ public:
+                                PragmaClangSectionKind SecKind,
+                                StringRef SecName);
+ 
++  /// ActOnPragmaSection - Called on well formed \#pragma section
++  /// (TASKING / HighTec / CC-RH MemMap.h directives).
++  void ActOnPragmaSection(SourceLocation PragmaLoc,
++                          PragmaClangSectionAction Action,
++                          PragmaClangSectionKind SecKind,
++                          StringRef SecName, bool AllKinds = false);
++
+   /// ActOnPragmaOptionsAlign - Called on well formed \#pragma options align.
+   void ActOnPragmaOptionsAlign(PragmaOptionsAlignKind Kind,
+                                SourceLocation PragmaLoc);
 diff --git a/clang/lib/Basic/CMakeLists.txt b/clang/lib/Basic/CMakeLists.txt
 index adfc6ee32..21f4c42b2 100644
 --- a/clang/lib/Basic/CMakeLists.txt
@@ -924,7 +991,7 @@ index 13c8f2002..4e7b9821a 100644
    llvm::Value *EmitScalarOrConstFoldImmArg(unsigned ICEArguments, unsigned Idx,
                                             const CallExpr *E);
 diff --git a/clang/lib/CodeGen/CodeGenModule.cpp b/clang/lib/CodeGen/CodeGenModule.cpp
-index 85ed38f14..7b05fcbdb 100644
+index 85ed38f14..26e13b775 100644
 --- a/clang/lib/CodeGen/CodeGenModule.cpp
 +++ b/clang/lib/CodeGen/CodeGenModule.cpp
 @@ -223,6 +223,12 @@ createTargetCodeGenInfo(CodeGenModule &CGM) {
@@ -940,6 +1007,18 @@ index 85ed38f14..7b05fcbdb 100644
    case llvm::Triple::riscv32:
    case llvm::Triple::riscv64: {
      StringRef ABIStr = Target.getABI();
+@@ -1630,7 +1636,10 @@ void CodeGenModule::EmitOpenCLMetadata() {
+ 
+ void CodeGenModule::EmitBackendOptionsMetadata(
+     const CodeGenOptions &CodeGenOpts) {
+-  if (getTriple().isRISCV()) {
++  if (getTriple().isRISCV() ||
++      ((getTriple().getArch() == llvm::Triple::tricore ||
++        getTriple().getArch() == llvm::Triple::rh850) &&
++       CodeGenOpts.SmallDataLimit > 0)) {
+     getModule().addModuleFlag(llvm::Module::Min, "SmallDataLimit",
+                               CodeGenOpts.SmallDataLimit);
+   }
 diff --git a/clang/lib/CodeGen/TargetBuiltins/RH850.cpp b/clang/lib/CodeGen/TargetBuiltins/RH850.cpp
 new file mode 100644
 index 000000000..e4198cac3
@@ -1686,7 +1765,7 @@ index d3d415b33..a3e1130a6 100644
    getDefaultUnwindTableLevel(const llvm::opt::ArgList &Args) const override {
      return UnwindTableLevel::None;
 diff --git a/clang/lib/Driver/ToolChains/Clang.cpp b/clang/lib/Driver/ToolChains/Clang.cpp
-index 3fd5eef60..302dfff58 100644
+index 3fd5eef60..afc8b4d28 100644
 --- a/clang/lib/Driver/ToolChains/Clang.cpp
 +++ b/clang/lib/Driver/ToolChains/Clang.cpp
 @@ -1214,6 +1214,8 @@ static bool isSignedCharDefault(const llvm::Triple &Triple) {
@@ -1698,7 +1777,7 @@ index 3fd5eef60..302dfff58 100644
    case llvm::Triple::ppcle:
    case llvm::Triple::ppc64le:
    case llvm::Triple::riscv32:
-@@ -1562,6 +1564,20 @@ void Clang::RenderTargetOptions(const llvm::Triple &EffectiveTriple,
+@@ -1562,6 +1564,32 @@ void Clang::RenderTargetOptions(const llvm::Triple &EffectiveTriple,
      AddPPCTargetArgs(Args, CmdArgs);
      break;
  
@@ -1713,6 +1792,18 @@ index 3fd5eef60..302dfff58 100644
 +    }
 +    CmdArgs.push_back("-target-abi");
 +    CmdArgs.push_back(Args.MakeArgString(ABIName));
++    if (const Arg *A = Args.getLastArg(options::OPT_G)) {
++      CmdArgs.push_back("-msmall-data-limit");
++      CmdArgs.push_back(A->getValue());
++    }
++    break;
++  }
++
++  case llvm::Triple::tricore: {
++    if (const Arg *A = Args.getLastArg(options::OPT_G)) {
++      CmdArgs.push_back("-msmall-data-limit");
++      CmdArgs.push_back(A->getValue());
++    }
 +    break;
 +  }
 +
@@ -1751,6 +1842,311 @@ index 10a1a412e..8434ea902 100644
    case llvm::Triple::m68k:
      return m68k::getM68kTargetCPU(Args);
  
+diff --git a/clang/lib/Parse/ParsePragma.cpp b/clang/lib/Parse/ParsePragma.cpp
+index 7e8b339f5..1341708d3 100644
+--- a/clang/lib/Parse/ParsePragma.cpp
++++ b/clang/lib/Parse/ParsePragma.cpp
+@@ -65,6 +65,16 @@ private:
+   Sema &Actions;
+ };
+ 
++struct PragmaAutoSectionHandler : public PragmaHandler {
++  explicit PragmaAutoSectionHandler(Sema &S)
++      : PragmaHandler("section"), Actions(S) {}
++  void HandlePragma(Preprocessor &PP, PragmaIntroducer Introducer,
++                    Token &FirstToken) override;
++
++private:
++  Sema &Actions;
++};
++
+ struct PragmaMSStructHandler : public PragmaHandler {
+   explicit PragmaMSStructHandler() : PragmaHandler("ms_struct") {}
+   void HandlePragma(Preprocessor &PP, PragmaIntroducer Introducer,
+@@ -454,6 +464,11 @@ void Parser::initializePragmaHandlers() {
+   PCSectionHandler = std::make_unique<PragmaClangSectionHandler>(Actions);
+   PP.AddPragmaHandler("clang", PCSectionHandler.get());
+ 
++  if (!getLangOpts().MicrosoftExt) {
++    AutoSectionHandler = std::make_unique<PragmaAutoSectionHandler>(Actions);
++    PP.AddPragmaHandler(AutoSectionHandler.get());
++  }
++
+   if (getLangOpts().OpenCL) {
+     OpenCLExtensionHandler = std::make_unique<PragmaOpenCLExtensionHandler>();
+     PP.AddPragmaHandler("OPENCL", OpenCLExtensionHandler.get());
+@@ -603,6 +618,11 @@ void Parser::resetPragmaHandlers() {
+   PP.RemovePragmaHandler("clang", PCSectionHandler.get());
+   PCSectionHandler.reset();
+ 
++  if (AutoSectionHandler) {
++    PP.RemovePragmaHandler(AutoSectionHandler.get());
++    AutoSectionHandler.reset();
++  }
++
+   PP.RemovePragmaHandler(FloatControlHandler.get());
+   FloatControlHandler.reset();
+   if (getLangOpts().MicrosoftExt) {
+@@ -2345,6 +2365,213 @@ void PragmaClangSectionHandler::HandlePragma(Preprocessor &PP,
+   }
+ }
+ 
++// #pragma section (TASKING VX-toolset, HighTec AURIX GCC, Renesas CC-RH)
++void PragmaAutoSectionHandler::HandlePragma(Preprocessor &PP,
++                                            PragmaIntroducer Introducer,
++                                            Token &FirstToken) {
++  SourceLocation PragmaLoc = FirstToken.getLocation();
++  Token Tok;
++  PP.Lex(Tok); // eat 'section'
++
++  // Bare '#pragma section' resets all active section overrides.
++  if (Tok.is(tok::eod)) {
++    Actions.ActOnPragmaSection(PragmaLoc, PragmaClangSectionAction::Clear,
++                               PragmaClangSectionKind::Invalid, "",
++                               /*AllKinds=*/true);
++    return;
++  }
++
++  // HighTec AURIX GCC form: #pragma section "<name>" <flags> [<align>]
++  if (tok::isStringLiteral(Tok.getKind())) {
++    std::string SecName;
++    if (!PP.FinishLexStringLiteral(Tok, SecName, "pragma section",
++                                   /*MacroExpansion=*/true))
++      return;
++
++    if (SecName.empty() && Tok.is(tok::eod)) {
++      Actions.ActOnPragmaSection(PragmaLoc, PragmaClangSectionAction::Clear,
++                                 PragmaClangSectionKind::Invalid, "",
++                                 /*AllKinds=*/true);
++      return;
++    }
++
++    if (Tok.is(tok::eod)) {
++      PP.Diag(Tok.getLocation(), diag::err_pragma_section_invalid_syntax)
++          << "expected section flags after section name";
++      return;
++    }
++
++    if (!Tok.getIdentifierInfo()) {
++      PP.Diag(Tok.getLocation(), diag::err_pragma_section_invalid_syntax)
++          << "expected section flags identifier";
++      return;
++    }
++
++    StringRef Flags = Tok.getIdentifierInfo()->getName();
++    bool HasX = false, HasW = false, HasB = false;
++    for (char C : Flags) {
++      switch (C) {
++      case 'a':
++      case 's':
++      case 'z':
++      case 'f':
++      case 'n':
++      case 'p':
++        break;
++      case 'w':
++        HasW = true;
++        break;
++      case 'x':
++        HasX = true;
++        break;
++      case 'B':
++      case 'c':
++        HasB = true;
++        break;
++      default:
++        PP.Diag(Tok.getLocation(), diag::err_pragma_section_unsupported_flag)
++            << std::string(1, C);
++        return;
++      }
++    }
++
++    PragmaClangSectionKind SecKind = PragmaClangSectionKind::Rodata;
++    if (HasX)
++      SecKind = PragmaClangSectionKind::Text;
++    else if (HasB)
++      SecKind = PragmaClangSectionKind::BSS;
++    else if (HasW)
++      SecKind = PragmaClangSectionKind::Data;
++
++    PP.Lex(Tok); // eat flags
++    if (Tok.is(tok::numeric_constant))
++      PP.Lex(Tok); // eat optional alignment
++
++    if (Tok.isNot(tok::eod)) {
++      PP.Diag(Tok.getLocation(), diag::err_pragma_section_invalid_syntax)
++          << "unexpected trailing tokens";
++      return;
++    }
++
++    Actions.ActOnPragmaSection(PragmaLoc,
++                               SecName.empty()
++                                   ? PragmaClangSectionAction::Clear
++                                   : PragmaClangSectionAction::Set,
++                               SecKind, SecName);
++    return;
++  }
++
++  // TASKING / CC-RH forms start with a keyword or identifier.
++  const IdentifierInfo *KindII = Tok.getIdentifierInfo();
++  if (!KindII) {
++    PP.Diag(Tok.getLocation(), diag::err_pragma_section_invalid_syntax)
++        << "expected section kind, section name, 'restore', or 'default'";
++    return;
++  }
++
++  StringRef KindName = KindII->getName();
++  if (KindName == "restore" || KindName == "default") {
++    PP.Lex(Tok);
++    if (Tok.isNot(tok::eod)) {
++      PP.Diag(Tok.getLocation(), diag::err_pragma_section_invalid_syntax)
++          << "unexpected tokens after 'restore'/'default'";
++      return;
++    }
++    Actions.ActOnPragmaSection(PragmaLoc, PragmaClangSectionAction::Clear,
++                               PragmaClangSectionKind::Invalid, "",
++                               /*AllKinds=*/true);
++    return;
++  }
++
++  bool AllKinds = false;
++  PragmaClangSectionKind SecKind = PragmaClangSectionKind::Invalid;
++  if (KindName == "code" || KindName == "text")
++    SecKind = PragmaClangSectionKind::Text;
++  else if (KindName == "data" || KindName == "fardata" ||
++           KindName == "neardata")
++    SecKind = PragmaClangSectionKind::Data;
++  else if (KindName == "bss" || KindName == "farbss" || KindName == "nearbss")
++    SecKind = PragmaClangSectionKind::BSS;
++  else if (KindName == "rodata" || KindName == "rom" || KindName == "farrom" ||
++           KindName == "nearrom" || KindName == "const")
++    SecKind = PragmaClangSectionKind::Rodata;
++  else if (KindName == "all")
++    AllKinds = true;
++  else {
++    PP.Diag(Tok.getLocation(), diag::err_pragma_section_unknown_kind)
++        << KindName;
++    return;
++  }
++
++  PP.Lex(Tok); // eat section kind
++  if (Tok.is(tok::eod)) {
++    PP.Diag(Tok.getLocation(), diag::err_pragma_section_invalid_syntax)
++        << "expected section name, 'restore', or 'default'";
++    return;
++  }
++
++  if (const IdentifierInfo *ArgII = Tok.getIdentifierInfo()) {
++    if (ArgII->isStr("restore") || ArgII->isStr("default")) {
++      PP.Lex(Tok);
++      if (Tok.isNot(tok::eod)) {
++        PP.Diag(Tok.getLocation(), diag::err_pragma_section_invalid_syntax)
++            << "unexpected trailing tokens";
++        return;
++      }
++      Actions.ActOnPragmaSection(PragmaLoc, PragmaClangSectionAction::Clear,
++                                 SecKind, "", AllKinds);
++      return;
++    }
++  }
++
++  std::string SecName;
++  if (tok::isStringLiteral(Tok.getKind())) {
++    if (!PP.FinishLexStringLiteral(Tok, SecName, "pragma section",
++                                   /*MacroExpansion=*/true))
++      return;
++  } else if (Tok.is(tok::period) || Tok.getIdentifierInfo() != nullptr) {
++    // CC-RH unquoted section name (e.g. MY_CODE or .my_code).
++    bool First = true;
++    while (Tok.isNot(tok::eod)) {
++      if (!First && Tok.hasLeadingSpace())
++        break;
++      if (Tok.is(tok::period))
++        SecName.push_back('.');
++      else if (Tok.is(tok::minus))
++        SecName.push_back('-');
++      else if (Tok.getIdentifierInfo())
++        SecName.append(Tok.getIdentifierInfo()->getName());
++      else if (Tok.is(tok::numeric_constant))
++        SecName.append(PP.getSpelling(Tok));
++      else
++        break;
++      First = false;
++      PP.Lex(Tok);
++    }
++    if (SecName.empty()) {
++      PP.Diag(Tok.getLocation(), diag::err_pragma_section_invalid_syntax)
++          << "expected section name";
++      return;
++    }
++  } else {
++    PP.Diag(Tok.getLocation(), diag::err_pragma_section_invalid_syntax)
++        << "expected section name";
++    return;
++  }
++
++  if (Tok.isNot(tok::eod)) {
++    PP.Diag(Tok.getLocation(), diag::err_pragma_section_invalid_syntax)
++        << "unexpected trailing tokens";
++    return;
++  }
++
++  Actions.ActOnPragmaSection(
++      PragmaLoc,
++      SecName.empty() ? PragmaClangSectionAction::Clear
++                      : PragmaClangSectionAction::Set,
++      SecKind, SecName, AllKinds);
++}
++
+ // #pragma 'align' '=' {'native','natural','mac68k','power','reset'}
+ // #pragma 'options 'align' '=' {'native','natural','mac68k','power','reset'}
+ // #pragma 'align' '(' {'native','natural','mac68k','power','reset'} ')'
+diff --git a/clang/lib/Sema/SemaAttr.cpp b/clang/lib/Sema/SemaAttr.cpp
+index 7729c113e..30977f6b9 100644
+--- a/clang/lib/Sema/SemaAttr.cpp
++++ b/clang/lib/Sema/SemaAttr.cpp
+@@ -435,6 +435,41 @@ void Sema::ActOnPragmaClangSection(SourceLocation PragmaLoc,
+   CSec->PragmaLocation = PragmaLoc;
+ }
+ 
++void Sema::ActOnPragmaSection(SourceLocation PragmaLoc,
++                              PragmaClangSectionAction Action,
++                              PragmaClangSectionKind SecKind,
++                              StringRef SecName, bool AllKinds) {
++  if (AllKinds) {
++    PragmaClangSection *AllSecs[] = {
++        &PragmaClangBSSSection, &PragmaClangDataSection,
++        &PragmaClangRodataSection, &PragmaClangRelroSection,
++        &PragmaClangTextSection};
++    if (Action == PragmaClangSectionAction::Clear) {
++      for (PragmaClangSection *S : AllSecs)
++        S->Valid = false;
++      return;
++    }
++    if (llvm::Error E = isValidSectionSpecifier(SecName)) {
++      Diag(PragmaLoc, diag::err_pragma_section_invalid_for_target)
++          << toString(std::move(E));
++      for (PragmaClangSection *S : AllSecs)
++        S->Valid = false;
++      return;
++    }
++    for (PragmaClangSection *S : AllSecs) {
++      S->Valid = true;
++      S->SectionName = std::string(SecName);
++      S->PragmaLocation = PragmaLoc;
++    }
++    return;
++  }
++
++  ActOnPragmaClangSection(PragmaLoc, Action, SecKind, SecName);
++  if (SecKind == PragmaClangSectionKind::Rodata)
++    ActOnPragmaClangSection(PragmaLoc, Action, PragmaClangSectionKind::Relro,
++                            SecName);
++}
++
+ void Sema::ActOnPragmaPack(SourceLocation PragmaLoc, PragmaMsStackAction Action,
+                            StringRef SlotLabel, Expr *Alignment) {
+   bool IsXLPragma = getLangOpts().XLPragmaPack;
 diff --git a/clang/lib/Sema/SemaChecking.cpp b/clang/lib/Sema/SemaChecking.cpp
 index 77246a5d6..b87570b3e 100644
 --- a/clang/lib/Sema/SemaChecking.cpp

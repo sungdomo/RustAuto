@@ -101,6 +101,10 @@ class TriCoreMCCodeEmitter : public MCCodeEmitter {
                              SmallVectorImpl<MCFixup> &Fixups,
                              const MCSubtargetInfo &STI) const;
 
+  unsigned getAbs18SymOpValue(const MCInst &MI, unsigned OpNo,
+                              SmallVectorImpl<MCFixup> &Fixups,
+                              const MCSubtargetInfo &STI) const;
+
 public:
   TriCoreMCCodeEmitter(MCContext &Ctx, const MCInstrInfo &MCII)
       : Ctx(Ctx), MCII(MCII) {}
@@ -300,6 +304,14 @@ unsigned TriCoreMCCodeEmitter::getSda16A9OpValue(
   return getFixupOpValue(
       MI, OpNo, Fixups,
       static_cast<MCFixupKind>(TriCore::fixup_tricore_sda16_a9));
+}
+
+unsigned TriCoreMCCodeEmitter::getAbs18SymOpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  return getFixupOpValue(
+      MI, OpNo, Fixups,
+      static_cast<MCFixupKind>(TriCore::fixup_tricore_abs18));
 }
 
 MCCodeEmitter *createTriCoreMCCodeEmitter(const MCInstrInfo &MCII,

@@ -7,6 +7,7 @@
 #include "RH850TargetMachine.h"
 #include "RH850.h"
 #include "RH850MachineFunctionInfo.h"
+#include "RH850TargetObjectFile.h"
 #include "RH850TargetTransformInfo.h"
 #include "TargetInfo/RH850TargetInfo.h"
 #include "llvm/CodeGen/Passes.h"
@@ -56,7 +57,7 @@ RH850TargetMachine::RH850TargetMachine(
           T, TT.computeDataLayout(Options.MCOptions.getABIName()), TT, CPU, FS,
           Options, RM.value_or(Reloc::Static),
           getEffectiveCodeModel(CM, CodeModel::Small), OL),
-      TLOF(std::make_unique<TargetLoweringObjectFileELF>()),
+      TLOF(std::make_unique<RH850TargetObjectFile>()),
       Subtarget(TT, std::string(CPU), std::string(FS), *this) {
   initAsmInfo();
 }

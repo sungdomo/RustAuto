@@ -24,6 +24,7 @@ add_llvm_target(RH850CodeGen
   RH850RegisterInfo.cpp
   RH850Subtarget.cpp
   RH850TargetMachine.cpp
+  RH850TargetObjectFile.cpp
 
   LINK_COMPONENTS
   Analysis

@@ -8,6 +8,7 @@
 #include "TargetInfo/TriCoreTargetInfo.h"
 #include "TriCore.h"
 #include "TriCoreMachineFunctionInfo.h"
+#include "TriCoreTargetObjectFile.h"
 #include "TriCoreTargetTransformInfo.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
@@ -57,7 +58,7 @@ TriCoreTargetMachine::TriCoreTargetMachine(
           T, TT.computeDataLayout(), TT, CPU, FS, Options,
           RM.value_or(Reloc::Static),
           getEffectiveCodeModel(CM, CodeModel::Small), OL),
-      TLOF(std::make_unique<TargetLoweringObjectFileELF>()),
+      TLOF(std::make_unique<TriCoreTargetObjectFile>()),
       Subtarget(TT, std::string(CPU), std::string(FS), *this) {
   initAsmInfo();
 }
