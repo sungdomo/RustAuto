@@ -209,14 +209,15 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 	cp "$$root/custom-clang-tidy" "$$root/tidy-dir/clang-tidy"; \
 	chmod +x "$$root/tidy-dir/clang-tidy"; \
 	printf 'int main(void) { return 0; }\n' > "$$root/probe-tidy/main.c"; \
-	printf 'cmake_minimum_required(VERSION 3.20)\nproject(probe_tidy LANGUAGES C)\ninclude("$${TIDY_MODULE}")\nadd_executable(probe_tidy_app main.c)\nif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BAD_KW")\n  rustauto_add_clang_tidy(probe_tidy_app PRESETS c11)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MISSING_VAL")\n  rustauto_add_clang_tidy(probe_tidy_app PRESET)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BOTH_PC")\n  rustauto_add_clang_tidy(probe_tidy_app PRESET c11 CONFIG "$${CMAKE_CURRENT_SOURCE_DIR}/main.c")\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BAD_PRESET")\n  rustauto_add_clang_tidy(probe_tidy_app PRESET c99)\nelse()\n  rustauto_add_clang_tidy(probe_tidy_app PRESET c11 TEXT "$${CMAKE_CURRENT_BINARY_DIR}/tidy.txt" SARIF "$${CMAKE_CURRENT_BINARY_DIR}/tidy.sarif")\nendif()\n' > "$$root/probe-tidy/CMakeLists.txt"; \
+	printf 'int helper(void) { return 42; }\n' > "$$root/probe-tidy/helper.c"; \
+	printf 'cmake_minimum_required(VERSION 3.20)\nproject(probe_tidy LANGUAGES C)\ninclude("$${TIDY_MODULE}")\nif(DEFINED TEST_MODE AND (TEST_MODE STREQUAL "MULTI_JOBS" OR TEST_MODE STREQUAL "MULTI_SERIAL" OR TEST_MODE STREQUAL "MULTI_DIRECT" OR TEST_MODE STREQUAL "MULTI_CACHE_JOBS"))\n  add_executable(probe_tidy_app main.c helper.c)\nelse()\n  add_executable(probe_tidy_app main.c)\nendif()\nif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BAD_KW")\n  rustauto_add_clang_tidy(probe_tidy_app PRESETS c11)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MISSING_VAL")\n  rustauto_add_clang_tidy(probe_tidy_app PRESET)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BOTH_PC")\n  rustauto_add_clang_tidy(probe_tidy_app PRESET c11 CONFIG "$${CMAKE_CURRENT_SOURCE_DIR}/main.c")\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BAD_PRESET")\n  rustauto_add_clang_tidy(probe_tidy_app PRESET c99)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BAD_JOBS_NEG")\n  rustauto_add_clang_tidy(probe_tidy_app PRESET c11 JOBS -1)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BAD_JOBS_STR")\n  rustauto_add_clang_tidy(probe_tidy_app PRESET c11 JOBS abc)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MULTI_JOBS")\n  rustauto_add_clang_tidy(probe_tidy_app PRESET c11 JOBS 2 TEXT "$${CMAKE_CURRENT_BINARY_DIR}/tidy.txt" SARIF "$${CMAKE_CURRENT_BINARY_DIR}/tidy.sarif")\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MULTI_SERIAL")\n  rustauto_add_clang_tidy(probe_tidy_app PRESET c11 JOBS 1 TEXT "$${CMAKE_CURRENT_BINARY_DIR}/tidy.txt")\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MULTI_DIRECT")\n  rustauto_add_clang_tidy(probe_tidy_app PRESET c11 JOBS 2)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MULTI_CACHE_JOBS")\n  rustauto_add_clang_tidy(probe_tidy_app PRESET c11 TEXT "$${CMAKE_CURRENT_BINARY_DIR}/tidy.txt")\nelse()\n  rustauto_add_clang_tidy(probe_tidy_app PRESET c11 TEXT "$${CMAKE_CURRENT_BINARY_DIR}/tidy.txt" SARIF "$${CMAKE_CURRENT_BINARY_DIR}/tidy.sarif")\nendif()\n' > "$$root/probe-tidy/CMakeLists.txt"; \
 	RUSTAUTO_CLANG_TIDY="$$root/custom-clang-tidy" cmake -S "$$root/probe-tidy" -B "$$root/tidy-inrepo" \
 		-DTIDY_MODULE="$(CURDIR)/cmake/rustauto-clang-tidy.cmake" >/dev/null; \
 	grep -qx "RUSTAUTO_CLANG_TIDY:FILEPATH=$$root/custom-clang-tidy" "$$root/tidy-inrepo/CMakeCache.txt"; \
 	RUSTAUTO_CLANG_TIDY="$$root/tidy-dir" cmake -S "$$root/probe-tidy" -B "$$root/tidy-dir-build" \
 		-DTIDY_MODULE="$$root/standalone-cmake/rustauto-clang-tidy.cmake" >/dev/null; \
 	grep -qx "RUSTAUTO_CLANG_TIDY:FILEPATH=$$root/tidy-dir/clang-tidy" "$$root/tidy-dir-build/CMakeCache.txt"; \
-	for mode_pat in "BAD_KW:PRESETS" "MISSING_VAL:PRESET" "BOTH_PC:cannot specify both" "BAD_PRESET:c99"; do \
+	for mode_pat in "BAD_KW:PRESETS" "MISSING_VAL:PRESET" "BOTH_PC:cannot specify both" "BAD_PRESET:c99" "BAD_JOBS_NEG:invalid JOBS" "BAD_JOBS_STR:invalid JOBS"; do \
 		old_ifs="$$IFS"; IFS=:; set -- $$mode_pat; IFS="$$old_ifs"; \
 		mode="$$1"; pat="$$2"; \
 		if RUSTAUTO_CLANG_TIDY="$$root/custom-clang-tidy" cmake -S "$$root/probe-tidy" -B "$$root/tidy-$$mode" \
@@ -226,12 +227,39 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 		fi; \
 		grep -q "$$pat" "$$root/tidy-$$mode.log"; \
 	done; \
+	if RUSTAUTO_CLANG_TIDY="$$root/custom-clang-tidy" cmake -S "$$root/probe-tidy" -B "$$root/tidy-bad-cache-jobs" \
+		-DTIDY_MODULE="$(CURDIR)/cmake/rustauto-clang-tidy.cmake" \
+		-DRUSTAUTO_CLANG_TIDY_JOBS=-2 >"$$root/tidy-bad-cache-jobs.log" 2>&1; then \
+		echo "ERROR: expected invalid RUSTAUTO_CLANG_TIDY_JOBS to fail" >&2; exit 1; \
+	fi; \
+	grep -q "invalid JOBS" "$$root/tidy-bad-cache-jobs.log"; \
 	RUSTAUTO_TIDY_LOG="$$root/tidy-run.log" cmake --build "$$root/tidy-inrepo" --target probe_tidy_app_clang_tidy >/dev/null; \
 	grep -q -- "c11-automotive.clang-tidy" "$$root/tidy-run.log"; \
 	grep -q -- "--warnings-as-errors=\*" "$$root/tidy-run.log"; \
 	test -f "$$root/tidy-inrepo/tidy.txt"; \
 	test -s "$$root/tidy-inrepo/tidy.sarif"; \
 	python3 -c 'import json; d=json.load(open("'"$$root"'/tidy-inrepo/tidy.sarif")); assert d["version"]=="2.1.0" and d["runs"][0]["tool"]["driver"]["name"]=="clang-tidy"'; \
+	RUSTAUTO_CLANG_TIDY="$$root/custom-clang-tidy" cmake -S "$$root/probe-tidy" -B "$$root/tidy-multi-jobs" \
+		-DTIDY_MODULE="$(CURDIR)/cmake/rustauto-clang-tidy.cmake" \
+		-DTEST_MODE=MULTI_JOBS >/dev/null; \
+	RUSTAUTO_TIDY_LOG="$$root/tidy-multi-jobs.log" cmake --build "$$root/tidy-multi-jobs" --target probe_tidy_app_clang_tidy >/dev/null; \
+	test "$$(wc -l < "$$root/tidy-multi-jobs.log")" -eq 2; \
+	RUSTAUTO_CLANG_TIDY="$$root/custom-clang-tidy" cmake -S "$$root/probe-tidy" -B "$$root/tidy-multi-serial" \
+		-DTIDY_MODULE="$(CURDIR)/cmake/rustauto-clang-tidy.cmake" \
+		-DTEST_MODE=MULTI_SERIAL >/dev/null; \
+	RUSTAUTO_TIDY_LOG="$$root/tidy-multi-serial.log" cmake --build "$$root/tidy-multi-serial" --target probe_tidy_app_clang_tidy >/dev/null; \
+	test "$$(wc -l < "$$root/tidy-multi-serial.log")" -eq 1; \
+	RUSTAUTO_CLANG_TIDY="$$root/custom-clang-tidy" cmake -S "$$root/probe-tidy" -B "$$root/tidy-multi-direct" \
+		-DTIDY_MODULE="$(CURDIR)/cmake/rustauto-clang-tidy.cmake" \
+		-DTEST_MODE=MULTI_DIRECT >/dev/null; \
+	RUSTAUTO_TIDY_LOG="$$root/tidy-multi-direct.log" cmake --build "$$root/tidy-multi-direct" --target probe_tidy_app_clang_tidy >/dev/null; \
+	test "$$(wc -l < "$$root/tidy-multi-direct.log")" -eq 2; \
+	RUSTAUTO_CLANG_TIDY="$$root/custom-clang-tidy" cmake -S "$$root/probe-tidy" -B "$$root/tidy-multi-cache" \
+		-DTIDY_MODULE="$(CURDIR)/cmake/rustauto-clang-tidy.cmake" \
+		-DTEST_MODE=MULTI_CACHE_JOBS \
+		-DRUSTAUTO_CLANG_TIDY_JOBS=1 >/dev/null; \
+	RUSTAUTO_TIDY_LOG="$$root/tidy-multi-cache.log" cmake --build "$$root/tidy-multi-cache" --target probe_tidy_app_clang_tidy >/dev/null; \
+	test "$$(wc -l < "$$root/tidy-multi-cache.log")" -eq 1; \
 	echo "[cmake-validation] All CMake toolchain, staticlib, stack-check, and clang-tidy validation tests passed."
 
 test-cmake-example: install-toolchain test-cmake-validation ## Verify CMake cross-compilation example
