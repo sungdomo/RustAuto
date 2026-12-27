@@ -29,14 +29,15 @@ def build_synthetic_elf32(
     magic: bytes = elf32_util.ELF_MAGIC,
     segments: list[tuple[int, int, bytes, int]] | None = None,
     sections: list[tuple[str, int, bytes]] | None = None,
-    symbols: list[tuple[str, int, int]] | None = None,
+    symbols: list[tuple[str, int, int] | tuple[str, int, int, int]] | None = None,
     relocations: list[tuple[str, int, bytes, int]] | None = None,
 ) -> bytes:
     """Build a minimal valid (or intentionally malformed) ELF32 binary.
 
     ``segments`` entries are ``(p_type, p_paddr, payload_bytes, p_memsz)``.
     ``sections`` entries are ``(name, sh_type, content_bytes)``.
-    ``symbols`` entries are ``(name, st_value, st_size)``.
+    ``symbols`` entries are ``(name, st_value, st_size)`` or
+    ``(name, st_value, st_size, st_info)``.
     ``relocations`` entries are ``(name, sh_type, content_bytes, sh_entsize)``.
     """
     segments = list(segments or [])
@@ -86,13 +87,18 @@ def build_synthetic_elf32(
     if symbols:
         strtab = bytearray(b"\x00")
         symtab = bytearray(b"\x00" * 16)  # STN_UNDEF
-        for sym_name, st_value, st_size in symbols:
+        for sym_entry in symbols:
+            if len(sym_entry) == 4:
+                sym_name, st_value, st_size, st_info = sym_entry
+            else:
+                sym_name, st_value, st_size = sym_entry
+                st_info = 0x12
             if sym_name:
                 st_name = len(strtab)
                 strtab.extend(sym_name.encode("utf-8") + b"\x00")
             else:
                 st_name = 0
-            symtab.extend(struct.pack("<IIIBBH", st_name, st_value, st_size, 0x12, 0, 1))
+            symtab.extend(struct.pack("<IIIBBH", st_name, st_value, st_size, st_info, 0, 1))
 
         strtab_idx = len(sh_entries)
         strtab_off = cursor
@@ -996,6 +1002,136 @@ class TestElf32Util(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 mod.verify_flash_elf(elf_p, dis_p, obj_bad)
 
+    def test_symbol_bindings_constants_and_filters(self) -> None:
+        self.assertEqual(elf32_util.STB_LOCAL, 0)
+        self.assertEqual(elf32_util.STB_GLOBAL, 1)
+        self.assertEqual(elf32_util.STB_WEAK, 2)
+
+        raw = build_synthetic_elf32(
+            symbols=[
+                ("local_obj", 0x1000, 4, (elf32_util.STB_LOCAL << 4) | 1),
+                ("global_fn", 0x2000, 16, (elf32_util.STB_GLOBAL << 4) | 2),
+                ("_weak_handler", 0x3000, 8, (elf32_util.STB_WEAK << 4) | 0),
+                ("_weak_other", 0x3008, 8, (elf32_util.STB_WEAK << 4) | 2),
+            ]
+        )
+        elf = elf32_util.parse_elf32_bytes(raw)
+
+        self.assertEqual(
+            elf.symbol_bindings(),
+            {
+                "local_obj": elf32_util.STB_LOCAL,
+                "global_fn": elf32_util.STB_GLOBAL,
+                "_weak_handler": elf32_util.STB_WEAK,
+                "_weak_other": elf32_util.STB_WEAK,
+            },
+        )
+        self.assertEqual(
+            elf.symbol_bindings(["local_obj", "_weak_handler", "missing"]),
+            {
+                "local_obj": elf32_util.STB_LOCAL,
+                "_weak_handler": elf32_util.STB_WEAK,
+            },
+        )
+        self.assertEqual(
+            elf.symbol_bindings(predicate=lambda n: n.startswith("_weak_")),
+            {
+                "_weak_handler": elf32_util.STB_WEAK,
+                "_weak_other": elf32_util.STB_WEAK,
+            },
+        )
+        self.assertEqual(
+            elf.symbol_bindings(
+                ["_weak_handler", "global_fn"],
+                predicate=lambda n: n.startswith("_"),
+            ),
+            {"_weak_handler": elf32_util.STB_WEAK},
+        )
+
+        # ELF without SHT_SYMTAB returns empty dict
+        elf_empty = elf32_util.parse_elf32_bytes(build_synthetic_elf32())
+        self.assertEqual(elf_empty.symbol_bindings(), {})
+
+    def test_startup_parity_migration(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "test_startup_parity",
+            SCRIPTS_DIR / "test-startup-parity.py",
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        for removed_attr in (
+            "PT_LOAD",
+            "SHT_SYMTAB",
+            "SHT_REL",
+            "SHT_RELA",
+            "STB_WEAK",
+            "_cstr",
+            "parse_elf32",
+            "_in_any_range",
+        ):
+            self.assertFalse(
+                hasattr(mod, removed_attr),
+                f"Expected {removed_attr} to be removed from test-startup-parity.py",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+
+            # Invalid ELF magic must raise AssertionError (boundary conversion from ValueError)
+            bad_p = td / "bad.elf"
+            bad_p.write_bytes(b"not-an-elf")
+            with self.assertRaises(AssertionError):
+                mod._parse_elf32_checked(bad_p)
+
+            # Truncated section header table must also raise AssertionError
+            valid_raw = build_synthetic_elf32(
+                sections=[(".text", 1, b"\x00\x00\x00\x00")],
+            )
+            trunc_p = td / "trunc.elf"
+            trunc_p.write_bytes(valid_raw[:-8])
+            with self.assertRaises(AssertionError):
+                mod._parse_elf32_checked(trunc_p)
+
+            # Clear and copy table extractors work on Elf32 instances
+            clear_blob = struct.pack("<IIII", 0x70000000, 16, 0xFFFFFFFF, 0xFFFFFFFF)
+            copy_blob = struct.pack(
+                "<IIIIII", 0x80001000, 0x70000100, 32, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF
+            )
+            tables_p = td / "tables.elf"
+            tables_p.write_bytes(
+                build_synthetic_elf32(
+                    sections=[
+                        (".clear_sec", 1, clear_blob),
+                        (".copy_sec", 1, copy_blob),
+                    ],
+                )
+            )
+            parsed = mod._parse_elf32_checked(tables_p)
+            self.assertIsInstance(parsed, elf32_util.Elf32)
+            self.assertEqual(mod._extract_clear_table(parsed), {0x70000000: 16})
+            self.assertEqual(mod._extract_copy_table(parsed), {0x70000100: (0x80001000, 32)})
+
+            # Missing terminator raises AssertionError
+            bad_clear_p = td / "bad_clear.elf"
+            bad_clear_p.write_bytes(
+                build_synthetic_elf32(
+                    sections=[(".clear_sec", 1, struct.pack("<II", 0x70000000, 16))],
+                )
+            )
+            with self.assertRaises(AssertionError):
+                mod._extract_clear_table(mod._parse_elf32_checked(bad_clear_p))
+
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "test-startup-parity.py"), "--static-only"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+        self.assertIn("[startup-parity] Static contract checks + mutation self-tests PASS", proc.stdout)
+
 
 class TestElf32CrcPatching(unittest.TestCase):
     def test_crc_standard_check_vectors(self) -> None:
@@ -1153,6 +1289,535 @@ class TestElf32CrcPatching(unittest.TestCase):
             )
             self.assertEqual(proc_inplace.returncode, 0, msg=proc_inplace.stderr)
             self.assertEqual(elf_in.read_bytes(), patched)
+
+    def test_read_paddr_range_bounds_and_edge_cases(self) -> None:
+        top_base = 0xFFFF_FFF0
+        top_payload = b"\x11\x22\x33\x44"
+        raw_elf = build_synthetic_elf32(
+            e_entry=top_base,
+            segments=[(elf32_util.PT_LOAD, top_base, top_payload, len(top_payload))],
+        )
+        elf = elf32_util.parse_elf32_bytes(raw_elf)
+
+        # Empty 0-byte range is valid (including at the 32-bit ceiling).
+        self.assertEqual(elf.read_paddr_range(0x8000_0000, 0x8000_0000), b"")
+        self.assertEqual(elf.read_paddr_range(0x1_0000_0000, 0x1_0000_0000), b"")
+
+        # Exact 32-bit upper boundary (end == 0x1_0000_0000) succeeds when within max_length.
+        data = elf.read_paddr_range(top_base, 0x1_0000_0000, fill=0xAA)
+        self.assertEqual(len(data), 16)
+        self.assertEqual(data[:4], top_payload)
+        self.assertEqual(data[4:], b"\xaa" * 12)
+
+        # Wide 4 GiB span fails fast with ValueError without allocating gigabytes of RAM.
+        with self.assertRaisesRegex(ValueError, "exceeds maximum allowed span"):
+            elf.read_paddr_range(0x0000_0000, 0xFFFF_FFFF)
+
+        # Exceeding 32-bit address space is rejected even for small spans.
+        with self.assertRaisesRegex(ValueError, "32-bit address space"):
+            elf.read_paddr_range(0xFFFF_FFF0, 0x1_0000_0001)
+
+        # Default and custom max_length bounds are enforced.
+        with self.assertRaisesRegex(ValueError, "exceeds maximum allowed span"):
+            elf.read_paddr_range(0x8000_0000, 0x8000_0000 + elf32_util.MAX_PADDR_RANGE_BYTES + 1)
+        with self.assertRaisesRegex(ValueError, "exceeds maximum allowed span"):
+            elf.read_paddr_range(0x8000_0000, 0x8000_0000 + 17, max_length=16)
+        self.assertEqual(len(elf.read_paddr_range(top_base, top_base + 16, max_length=16)), 16)
+
+        # Negative and non-integer / boolean inputs raise ValueError.
+        for bad_args in (
+            (-1, 0),
+            (0x8000_0010, 0x8000_0000),
+            (True, 4),
+            (0, False),
+            (0.0, 4),
+        ):
+            with self.subTest(bad_args=bad_args):
+                with self.assertRaises(ValueError):
+                    elf.read_paddr_range(*bad_args)  # type: ignore[arg-type]
+
+        for bad_max in (-1, True, 16.5, "16"):
+            with self.subTest(bad_max=bad_max):
+                with self.assertRaises(ValueError):
+                    elf.read_paddr_range(top_base, top_base + 4, max_length=bad_max)  # type: ignore[arg-type]
+
+        for bad_fill in (-1, 256, True, "0xff"):
+            with self.subTest(bad_fill=bad_fill):
+                with self.assertRaises(ValueError):
+                    elf.read_paddr_range(top_base, top_base + 4, fill=bad_fill)  # type: ignore[arg-type]
+
+    def test_patch_crc_rejects_oversized_and_invalid_ranges(self) -> None:
+        import json
+
+        base = 0x8000_0000
+        payload = b"123456789" + b"\x00" * 7
+        raw_elf = build_synthetic_elf32(
+            e_entry=base,
+            segments=[(elf32_util.PT_LOAD, base, payload, len(payload))],
+            symbols=[
+                ("__RANGE_START", 0x0000_0000, 0),
+                ("__RANGE_END", 0xFFFF_FFFF, 0),
+                ("__CRC32_SLOT", base + 12, 4),
+            ],
+        )
+
+        def make_manifest(start: object, end: object, fill: object = 0xFF) -> dict[str, object]:
+            return {
+                "version": 1,
+                "checksums": [
+                    {
+                        "name": "bad_range",
+                        "symbol": "__CRC32_SLOT",
+                        "algorithm": "crc32",
+                        "start": start,
+                        "end": end,
+                        "fill": fill,
+                    }
+                ],
+            }
+
+        # Wide symbol range (0x00000000..0xFFFFFFFF) fails cleanly with ValueError.
+        with self.assertRaisesRegex(ValueError, "exceeds maximum allowed span"):
+            elf32_util.patch_elf32_crcs(
+                raw_elf,
+                make_manifest("__RANGE_START", "__RANGE_END"),
+                verify_only=True,
+            )
+
+        # Oversized literal manifest span fails cleanly with ValueError.
+        with self.assertRaisesRegex(ValueError, "exceeds maximum allowed span"):
+            elf32_util.patch_elf32_crcs(
+                raw_elf,
+                make_manifest(base, base + elf32_util.MAX_PADDR_RANGE_BYTES + 1),
+            )
+
+        # Values above 0x1_0000_0000 fail cleanly with ValueError.
+        with self.assertRaisesRegex(ValueError, "32-bit address space"):
+            elf32_util.patch_elf32_crcs(
+                raw_elf,
+                make_manifest(0xFFFF_FF00, 0x1_0000_0001),
+            )
+
+        # Negative and non-integer manifest inputs fail cleanly with ValueError.
+        for bad_start, bad_end, bad_fill in (
+            (-16, base, 0xFF),
+            ("-0x10", base, 0xFF),
+            (True, base + 4, 0xFF),
+            (base, False, 0xFF),
+            (None, base + 4, 0xFF),
+            (1.5, base + 4, 0xFF),
+            (base, base + 4, True),
+            (base, base + 4, None),
+        ):
+            with self.subTest(start=bad_start, end=bad_end, fill=bad_fill):
+                with self.assertRaises(ValueError):
+                    elf32_util.patch_elf32_crcs(
+                        raw_elf,
+                        make_manifest(bad_start, bad_end, bad_fill),
+                    )
+
+        # Explicit opt-in max_range_bytes controls allowed span size.
+        small_manifest = make_manifest(base, base + 9)
+        with self.assertRaisesRegex(ValueError, "exceeds maximum allowed span"):
+            elf32_util.patch_elf32_crcs(raw_elf, small_manifest, max_range_bytes=8)
+        patched, results = elf32_util.patch_elf32_crcs(raw_elf, small_manifest, max_range_bytes=9)
+        self.assertEqual(results[0]["crc"], 0xCBF43926)
+
+        # CLI patch-crc rejects wide symbol range with ERROR: and exit code 1 (no MemoryError).
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            elf_p = td_p / "tiny_wide.elf"
+            man_wide = td_p / "manifest_wide.json"
+            man_small = td_p / "manifest_small.json"
+            elf_p.write_bytes(raw_elf)
+            man_wide.write_text(
+                json.dumps(make_manifest("__RANGE_START", "__RANGE_END")),
+                encoding="utf-8",
+            )
+            man_small.write_text(json.dumps(small_manifest), encoding="utf-8")
+
+            proc_wide = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "elf32_util.py"),
+                    "patch-crc",
+                    str(elf_p),
+                    "--manifest",
+                    str(man_wide),
+                    "--verify",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_wide.returncode, 1)
+            self.assertIn("ERROR:", proc_wide.stderr)
+            self.assertNotIn("MemoryError", proc_wide.stderr)
+            self.assertNotIn("Traceback", proc_wide.stderr)
+
+            # CLI --max-range-bytes enforces explicit custom limits.
+            proc_tight = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "elf32_util.py"),
+                    "patch-crc",
+                    str(elf_p),
+                    "--manifest",
+                    str(man_small),
+                    "--max-range-bytes",
+                    "8",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_tight.returncode, 1)
+            self.assertIn("ERROR:", proc_tight.stderr)
+
+            proc_ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "elf32_util.py"),
+                    "patch-crc",
+                    str(elf_p),
+                    "--manifest",
+                    str(man_small),
+                    "--max-range-bytes",
+                    "9",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_ok.returncode, 0, msg=proc_ok.stderr)
+            self.assertEqual(elf_p.read_bytes(), patched)
+
+    def test_crc_parity_with_bit_by_bit_reference(self) -> None:
+        import random
+        import zlib
+
+        def ref_crc32c(data: bytes) -> int:
+            crc = 0xFFFFFFFF
+            for b in data:
+                crc ^= b
+                for _ in range(8):
+                    crc = (crc >> 1) ^ 0x82F63B78 if (crc & 1) else (crc >> 1)
+            return (~crc) & 0xFFFFFFFF
+
+        def ref_crc16_msb(data: bytes, *, poly: int, init: int) -> int:
+            crc = init & 0xFFFF
+            for b in data:
+                crc ^= b << 8
+                for _ in range(8):
+                    if crc & 0x8000:
+                        crc = ((crc << 1) ^ poly) & 0xFFFF
+                    else:
+                        crc = (crc << 1) & 0xFFFF
+            return crc
+
+        def ref_crc16_lsb(data: bytes, *, poly: int, init: int) -> int:
+            crc = init & 0xFFFF
+            for b in data:
+                crc ^= b
+                for _ in range(8):
+                    crc = (crc >> 1) ^ poly if (crc & 1) else (crc >> 1)
+            return crc & 0xFFFF
+
+        rng = random.Random(0x5EED1234)
+        payloads = [
+            b"",
+            b"\x00",
+            b"\xff",
+            b"123456789",
+            rng.randbytes(4096),
+            rng.randbytes(16384),
+        ]
+        expected_fns = {
+            "crc32": (4, lambda d: zlib.crc32(d) & 0xFFFFFFFF),
+            "crc32_ieee": (4, lambda d: zlib.crc32(d) & 0xFFFFFFFF),
+            "crc-32": (4, lambda d: zlib.crc32(d) & 0xFFFFFFFF),
+            "ieee802.3": (4, lambda d: zlib.crc32(d) & 0xFFFFFFFF),
+            "crc32c": (4, ref_crc32c),
+            "crc32_castagnoli": (4, ref_crc32c),
+            "crc16": (2, lambda d: ref_crc16_msb(d, poly=0x1021, init=0xFFFF)),
+            "crc16_ccitt": (2, lambda d: ref_crc16_msb(d, poly=0x1021, init=0xFFFF)),
+            "crc16_ccitt_false": (2, lambda d: ref_crc16_msb(d, poly=0x1021, init=0xFFFF)),
+            "crc-16-ccitt": (2, lambda d: ref_crc16_msb(d, poly=0x1021, init=0xFFFF)),
+            "crc16_xmodem": (2, lambda d: ref_crc16_msb(d, poly=0x1021, init=0x0000)),
+            "crc16_modbus": (2, lambda d: ref_crc16_lsb(d, poly=0xA001, init=0xFFFF)),
+            "crc16_ibm": (2, lambda d: ref_crc16_lsb(d, poly=0xA001, init=0xFFFF)),
+        }
+        self.assertEqual(set(expected_fns), set(elf32_util.CRC_ALGORITHMS))
+
+        for payload in payloads:
+            for alg, (width, ref_fn) in expected_fns.items():
+                with self.subTest(algorithm=alg, length=len(payload)):
+                    self.assertEqual(
+                        elf32_util.compute_crc(alg, payload),
+                        (ref_fn(payload), width),
+                    )
+            # Non-default polynomials use fallback / dynamic LUT paths cleanly
+            self.assertEqual(
+                elf32_util._crc16_msb(payload[:256], poly=0x8005, init=0xFFFF),
+                ref_crc16_msb(payload[:256], poly=0x8005, init=0xFFFF),
+            )
+            self.assertEqual(
+                elf32_util._crc16_lsb(payload[:256], poly=0x8408, init=0xFFFF),
+                ref_crc16_lsb(payload[:256], poly=0x8408, init=0xFFFF),
+            )
+
+    def test_patch_crc_chained_entries_observe_earlier_patches(self) -> None:
+        base = 0x80000000
+        # 32 bytes data + 4B inner CRC32C + 2B outer CRC16-CCITT + 2B final CRC16-Modbus
+        data_part = bytes(range(32))
+        payload = data_part + b"\x00" * 8
+        raw_elf = build_synthetic_elf32(
+            e_entry=base,
+            segments=[(elf32_util.PT_LOAD, base, payload, len(payload))],
+            symbols=[
+                ("__DATA_START", base, 0),
+                ("__DATA_END", base + 32, 0),
+                ("__CRC_INNER", base + 32, 4),
+                ("__CRC_OUTER", base + 36, 2),
+                ("__CRC_FINAL", base + 38, 2),
+                ("__ALL_END", base + 40, 0),
+            ],
+        )
+        manifest = {
+            "version": 1,
+            "checksums": [
+                {
+                    "name": "inner_crc32c",
+                    "symbol": "__CRC_INNER",
+                    "algorithm": "crc32c",
+                    "start": "__DATA_START",
+                    "end": "__DATA_END",
+                    "exclude_self": True,
+                },
+                {
+                    "name": "outer_crc16_ccitt",
+                    "symbol": "__CRC_OUTER",
+                    "algorithm": "crc16_ccitt",
+                    "start": "__DATA_START",
+                    "end": base + 38,
+                    "exclude_self": True,
+                },
+                {
+                    "name": "final_crc16_modbus",
+                    "symbol": "__CRC_FINAL",
+                    "algorithm": "crc16_modbus",
+                    "start": "__DATA_START",
+                    "end": "__ALL_END",
+                    "exclude_self": True,
+                },
+            ],
+        }
+
+        patched, results = elf32_util.patch_elf32_crcs(raw_elf, manifest)
+        self.assertEqual(len(results), 3)
+
+        expected_inner, _ = elf32_util.compute_crc("crc32c", data_part)
+        inner_bytes = expected_inner.to_bytes(4, "little")
+        expected_outer, _ = elf32_util.compute_crc("crc16_ccitt", data_part + inner_bytes)
+        stale_outer, _ = elf32_util.compute_crc("crc16_ccitt", data_part + b"\x00" * 4)
+        self.assertNotEqual(expected_outer, stale_outer)
+
+        outer_bytes = expected_outer.to_bytes(2, "little")
+        expected_final, _ = elf32_util.compute_crc(
+            "crc16_modbus", data_part + inner_bytes + outer_bytes
+        )
+
+        self.assertEqual(results[0]["crc"], expected_inner)
+        self.assertEqual(results[1]["crc"], expected_outer)
+        self.assertEqual(results[2]["crc"], expected_final)
+
+        # Verification mode succeeds on patched ELF
+        _, verified = elf32_util.patch_elf32_crcs(patched, manifest, verify_only=True)
+        self.assertEqual([r["crc"] for r in verified], [expected_inner, expected_outer, expected_final])
+
+        # Corrupting the first patched slot causes verification to fail
+        corrupted = bytearray(patched)
+        inner_off = int(results[0]["file_offset"])  # type: ignore[arg-type]
+        corrupted[inner_off] ^= 0xFF
+        with self.assertRaises(ValueError):
+            elf32_util.patch_elf32_crcs(bytes(corrupted), manifest, verify_only=True)
+
+    def test_patch_crc_empty_manifest_duplicate_symbols_and_errors(self) -> None:
+        # Empty checksums list returns early without parsing ELF bytes
+        raw_non_elf = b"not-an-elf-binary"
+        out_bytes, out_res = elf32_util.patch_elf32_crcs(raw_non_elf, {"checksums": []})
+        self.assertEqual(out_bytes, raw_non_elf)
+        self.assertEqual(out_res, [])
+
+        # Duplicate symbol names preserve first-match semantics of find_symbol
+        base = 0x80000000
+        payload = b"123456789" + b"\x00" * 15
+        raw_elf = build_synthetic_elf32(
+            e_entry=base,
+            segments=[(elf32_util.PT_LOAD, base, payload, len(payload))],
+            symbols=[
+                ("__DUP_SLOT", base + 12, 4),
+                ("__DUP_SLOT", base + 16, 4),
+                ("__OUT_OF_RANGE", base + 0x1000, 4),
+            ],
+        )
+        dup_manifest = {
+            "checksums": [
+                {
+                    "name": "dup_test",
+                    "symbol": "__DUP_SLOT",
+                    "algorithm": "crc32",
+                    "start": base,
+                    "end": base + 9,
+                }
+            ]
+        }
+        patched, res = elf32_util.patch_elf32_crcs(raw_elf, dup_manifest)
+        self.assertEqual(res[0]["address"], base + 12)
+        elf32_util.patch_elf32_crcs(patched, dup_manifest, verify_only=True)
+
+        # Missing symbol raises RuntimeError
+        missing_sym_manifest = {
+            "checksums": [
+                {
+                    "name": "missing_sym",
+                    "symbol": "__DOES_NOT_EXIST",
+                    "algorithm": "crc32",
+                    "start": base,
+                    "end": base + 9,
+                }
+            ]
+        }
+        with self.assertRaises(RuntimeError):
+            elf32_util.patch_elf32_crcs(raw_elf, missing_sym_manifest)
+
+        # Unmapped symbol address raises ValueError
+        unmapped_manifest = {
+            "checksums": [
+                {
+                    "name": "unmapped_sym",
+                    "symbol": "__OUT_OF_RANGE",
+                    "algorithm": "crc32",
+                    "start": base,
+                    "end": base + 9,
+                }
+            ]
+        }
+        with self.assertRaises(ValueError):
+            elf32_util.patch_elf32_crcs(raw_elf, unmapped_manifest)
+
+    def test_patch_crc_hoisted_parsing_and_speedup_regression(self) -> None:
+        import random
+        import time
+        from unittest import mock
+
+        # 1. Verify CRC speedup vs bit-by-bit reference on a 32 KiB payload
+        data = random.Random(0xC0FFEE).randbytes(32768)
+
+        def slow_crc32c(buf: bytes) -> int:
+            crc = 0xFFFFFFFF
+            for b in buf:
+                crc ^= b
+                for _ in range(8):
+                    crc = (crc >> 1) ^ 0x82F63B78 if (crc & 1) else (crc >> 1)
+            return (~crc) & 0xFFFFFFFF
+
+        def slow_crc16_ccitt(buf: bytes) -> int:
+            crc = 0xFFFF
+            for b in buf:
+                crc ^= b << 8
+                for _ in range(8):
+                    crc = ((crc << 1) ^ 0x1021) & 0xFFFF if (crc & 0x8000) else ((crc << 1) & 0xFFFF)
+            return crc
+
+        t0 = time.perf_counter()
+        ref_32c = slow_crc32c(data)
+        slow_32c_s = time.perf_counter() - t0
+
+        t0 = time.perf_counter()
+        fast_32c, _ = elf32_util.compute_crc("crc32c", data)
+        fast_32c_s = time.perf_counter() - t0
+        self.assertEqual(fast_32c, ref_32c)
+        self.assertGreater(
+            slow_32c_s / max(fast_32c_s, 1e-9),
+            3.0,
+            msg=f"Expected >=3x CRC-32C speedup (slow={slow_32c_s:.4f}s, fast={fast_32c_s:.4f}s)",
+        )
+
+        t0 = time.perf_counter()
+        ref_16 = slow_crc16_ccitt(data)
+        slow_16_s = time.perf_counter() - t0
+
+        t0 = time.perf_counter()
+        fast_16, _ = elf32_util.compute_crc("crc16_ccitt", data)
+        fast_16_s = time.perf_counter() - t0
+        self.assertEqual(fast_16, ref_16)
+        self.assertGreater(
+            slow_16_s / max(fast_16_s, 1e-9),
+            20.0,
+            msg=f"Expected >=20x CRC-16-CCITT speedup (slow={slow_16_s:.4f}s, fast={fast_16_s:.4f}s)",
+        )
+
+        # 2. Verify Elf32 is parsed once across multi-entry manifest and achieves hoisting speedup
+        base = 0x80000000
+        num_entries = 16
+        payload = bytearray(256 * 1024)
+        payload[:4096] = data[:4096]
+        symbols: list[tuple[str, int, int]] = [
+            (f"__PAD_SYM_{i:04d}", base + i * 4, 4) for i in range(512)
+        ]
+        entries: list[dict[str, object]] = []
+        algs = ("crc32c", "crc16_ccitt", "crc16_xmodem", "crc16_modbus")
+        for i in range(num_entries):
+            slot_addr = base + 0x2000 + i * 8
+            start_sym = f"__R_START_{i}"
+            end_sym = f"__R_END_{i}"
+            slot_sym = f"__SLOT_{i}"
+            symbols.extend(
+                [
+                    (start_sym, base + i * 64, 0),
+                    (end_sym, base + (i + 1) * 64, 0),
+                    (slot_sym, slot_addr, 4),
+                ]
+            )
+            entries.append(
+                {
+                    "name": f"entry_{i}",
+                    "symbol": slot_sym,
+                    "algorithm": algs[i % len(algs)],
+                    "start": start_sym,
+                    "end": end_sym,
+                }
+            )
+        raw_elf = build_synthetic_elf32(
+            e_entry=base,
+            segments=[(elf32_util.PT_LOAD, base, bytes(payload), len(payload))],
+            symbols=symbols,
+        )
+        manifest = {"version": 1, "checksums": entries}
+
+        with mock.patch.object(elf32_util, "Elf32", wraps=elf32_util.Elf32) as elf_cls:
+            patched_batched, res_batched = elf32_util.patch_elf32_crcs(raw_elf, manifest)
+            self.assertEqual(elf_cls.call_count, 1)
+        self.assertEqual(len(res_batched), num_entries)
+
+        # Compare batched multi-entry call vs per-entry re-parsing
+        t0 = time.perf_counter()
+        patched_batched, _ = elf32_util.patch_elf32_crcs(raw_elf, manifest)
+        batched_s = time.perf_counter() - t0
+
+        t0 = time.perf_counter()
+        cur = raw_elf
+        for e in entries:
+            cur, _ = elf32_util.patch_elf32_crcs(cur, {"version": 1, "checksums": [e]})
+        per_entry_s = time.perf_counter() - t0
+
+        self.assertEqual(patched_batched, cur)
+        self.assertGreater(
+            per_entry_s / max(batched_s, 1e-9),
+            3.0,
+            msg=f"Expected >=3x hoisted parsing speedup (per_entry={per_entry_s:.4f}s, batched={batched_s:.4f}s)",
+        )
 
 
 if __name__ == "__main__":

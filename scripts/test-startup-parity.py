@@ -12,6 +12,7 @@ Supports two modes:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -21,13 +22,13 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = Path(__file__).resolve().parent.parent
+try:
+    import elf32_util
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import elf32_util
 
-PT_LOAD = 1
-SHT_SYMTAB = 2
-SHT_REL = 9
-SHT_RELA = 4
-STB_WEAK = 2
+ROOT = Path(__file__).resolve().parent.parent
 
 SIZE_SYMBOLS = (
     "__CSA_SIZE",
@@ -284,8 +285,8 @@ LINKER_SCRIPT_SPECS = [
 TRICORE_STARTUPS = [
     ("runtime/c/crt/tricore_crt0.s", "tc37x", True, "__rustauto_crt_start", False),
     ("bsp/tricore-tc3xx/start_qemu.s", "tc37x", True, "rust_main", False),
-    ("bsp/tricore-tc3xx/start.s", "tc37x", True, "rust_main", False),
-    ("bsp/tricore-tc4xx/start.s", "tc4dx", True, "rust_main", False),
+    ("bsp/tricore-tc3xx/start.s", "tc37x", True, "rust_main", True),
+    ("bsp/tricore-tc4xx/start.s", "tc4dx", True, "rust_main", True),
     ("bsp/tricore-tc4xx/start_ram.s", "tc4dx", False, "rust_main", True),
 ]
 
@@ -481,7 +482,9 @@ def verify_static_contracts(root: Path) -> None:
                 f"{rel_path}: RAM-HIL/QEMU/CRT0 startup must not include tricore_traptab.inc"
             )
         if has_debug_halt:
-            assert re.search(r"^\s*debug\s*$", src, re.M), f"{rel_path}: missing debug in _halt"
+            assert re.search(r"^_halt:\s*\n\s*debug\s*\n\s*j\s+_halt\b", src, re.M), (
+                f"{rel_path}: _halt must execute debug before j _halt"
+            )
         for forbidden in ("0xD000", "0x0040", "0x005E", "0x007E", "0x0060", "0x0080"):
             assert forbidden not in src, f"{rel_path}: hardcoded CSA constant {forbidden} found"
 
@@ -504,19 +507,72 @@ def verify_static_contracts(root: Path) -> None:
         assert not re.search(rf"^\s*\.globl\s+{re.escape(def_sym)}\b", tc_trap_txt, re.M), (
             f"tricore_traptab.inc: {def_sym} must not be .globl"
         )
-    for handler in (*TRICORE_TRAP_HANDLERS, *TRICORE_HV_TRAP_HANDLERS):
-        assert re.search(rf"^\s*\.weak\s+{re.escape(handler)}\b", tc_trap_txt, re.M), (
-            f"tricore_traptab.inc: missing .weak {handler}"
+        assert re.search(
+            rf"^{re.escape(def_sym)}:\s*\n\s*debug\s*\n\s*j\s+{re.escape(def_sym)}\b",
+            tc_trap_txt,
+            re.M,
+        ), f"tricore_traptab.inc: {def_sym} must emit debug before j {def_sym}"
+    for handlers, default_target in (
+        (TRICORE_TRAP_HANDLERS, "_default_trap_handler"),
+        (TRICORE_HV_TRAP_HANDLERS, "_default_hv_trap_handler"),
+    ):
+        for idx, handler in enumerate(handlers):
+            assert re.search(rf"^\s*\.weak\s+{re.escape(handler)}\b", tc_trap_txt, re.M), (
+                f"tricore_traptab.inc: missing .weak {handler}"
+            )
+            assert not re.search(rf"^\s*\.globl\s+{re.escape(handler)}\b", tc_trap_txt, re.M), (
+                f"tricore_traptab.inc: {handler} must not be .globl"
+            )
+            assert re.search(rf"^\s*j\s+{re.escape(handler)}\b", tc_trap_txt, re.M), (
+                f"tricore_traptab.inc: missing vector slot j {handler}"
+            )
+            assert re.search(rf"^{re.escape(handler)}:\s*$", tc_trap_txt, re.M), (
+                f"tricore_traptab.inc: missing default label {handler}:"
+            )
+            stub_pat = (
+                rf"^{re.escape(handler)}:\s*\n"
+                rf"\s*mov\s+d14,\s*{idx}\s*\n"
+                rf"\s*debug\s*\n"
+                rf"\s*j\s+{re.escape(default_target)}\b"
+            )
+            assert re.search(stub_pat, tc_trap_txt, re.M), (
+                f"tricore_traptab.inc: {handler} must load class {idx} into d14, execute debug, "
+                f"and jump to {default_target}"
+            )
+
+    # 2c. Verify TriCore debug scripts (TRACE32, VS Code launch.json, GDB .gdbinit).
+    tc_debug_expectations = (
+        ("bsp/tricore-tc3xx", ("_default_trap_handler",)),
+        ("bsp/tricore-tc4xx", ("_default_trap_handler", "_default_hv_trap_handler")),
+    )
+    for bsp_dir, req_trap_syms in tc_debug_expectations:
+        cmm_txt = (root / bsp_dir / "debug.cmm").read_text(encoding="utf-8")
+        launch_cfg = json.loads((root / bsp_dir / "launch.json").read_text(encoding="utf-8"))
+        setup_texts = [
+            cmd.get("text", "")
+            for cfg in launch_cfg.get("configurations", [])
+            for cmd in cfg.get("setupCommands", [])
+        ]
+        gdb_txt = (root / bsp_dir / ".gdbinit").read_text(encoding="utf-8")
+        for sym in req_trap_syms:
+            assert f"Break.Set {sym} /Program" in cmm_txt, (
+                f"{bsp_dir}/debug.cmm: missing automatic breakpoint for {sym}"
+            )
+            assert f"break {sym}" in setup_texts, (
+                f"{bsp_dir}/launch.json: missing setupCommands breakpoint for {sym}"
+            )
+            assert re.search(rf"^\s*break\s+{re.escape(sym)}\b", gdb_txt, re.M), (
+                f"{bsp_dir}/.gdbinit: missing automatic breakpoint for {sym}"
+            )
+        regs_match = re.search(
+            r"^define\s+rustauto-regs\b(.*?)^end\b", gdb_txt, re.M | re.S
         )
-        assert not re.search(rf"^\s*\.globl\s+{re.escape(handler)}\b", tc_trap_txt, re.M), (
-            f"tricore_traptab.inc: {handler} must not be .globl"
-        )
-        assert re.search(rf"^\s*j\s+{re.escape(handler)}\b", tc_trap_txt, re.M), (
-            f"tricore_traptab.inc: missing vector slot j {handler}"
-        )
-        assert re.search(rf"^{re.escape(handler)}:\s*$", tc_trap_txt, re.M), (
-            f"tricore_traptab.inc: missing default label {handler}:"
-        )
+        assert regs_match is not None, f"{bsp_dir}/.gdbinit: missing rustauto-regs helper"
+        regs_body = regs_match.group(1)
+        for reg in ("d14", "d15"):
+            assert re.search(rf"\b{reg}\b", regs_body), (
+                f"{bsp_dir}/.gdbinit: rustauto-regs missing {reg}"
+            )
 
     # 3. Verify shared RH850 32-slot vector table include and all 3 RH850 startup assemblies.
     rh_inc = root / "bsp/common/rh850_vectors.inc"
@@ -669,6 +725,30 @@ def run_self_test() -> None:
                 "call _rustauto_clock_init",
                 "",
             ),
+            (
+                "collapse_tricore_trap_stub",
+                "bsp/common/tricore_traptab.inc",
+                "_trap_class4_bus:\n\tmov d14, 4\n\tdebug\n\tj _default_trap_handler",
+                "_trap_class4_bus:\n\tj _default_trap_handler",
+            ),
+            (
+                "drop_tc3xx_halt_debug",
+                "bsp/tricore-tc3xx/start.s",
+                "_halt:\n\tdebug\n\tj _halt",
+                "_halt:\n\tj _halt",
+            ),
+            (
+                "drop_tc4xx_hv_gdb_break",
+                "bsp/tricore-tc4xx/.gdbinit",
+                "break _default_hv_trap_handler",
+                "",
+            ),
+            (
+                "drop_tc3xx_gdb_d14",
+                "bsp/tricore-tc3xx/.gdbinit",
+                "info registers d2 d14 d15 ",
+                "info registers d2 d15 ",
+            ),
         ]
 
         for name, rel_file, old, new in mutations:
@@ -686,112 +766,26 @@ def run_self_test() -> None:
                 target.write_text(orig, encoding="utf-8")
 
 
-def _cstr(blob: bytes, off: int) -> str:
-    end = blob.find(b"\0", off)
-    if end == -1:
-        end = len(blob)
-    return blob[off:end].decode("utf-8", errors="replace")
+def _parse_elf32_checked(path: Path) -> elf32_util.Elf32:
+    try:
+        elf = elf32_util.parse_elf32(path)
+        elf.program_headers()
+        elf.section_headers()
+        return elf
+    except ValueError as exc:
+        raise AssertionError(str(exc)) from exc
 
 
-def parse_elf32(path: Path) -> dict:
-    data = path.read_bytes()
-    if data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
-        raise AssertionError(f"{path}: not a 32-bit little-endian ELF")
-
-    e_phoff, e_shoff = struct.unpack_from("<II", data, 28)
-    e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHHHH", data, 42)
-
-    phdrs = []
-    for i in range(e_phnum):
-        p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align = struct.unpack_from(
-            "<IIIIIIII", data, e_phoff + i * e_phentsize
-        )
-        phdrs.append(
-            {
-                "type": p_type,
-                "offset": p_offset,
-                "vaddr": p_vaddr,
-                "paddr": p_paddr,
-                "filesz": p_filesz,
-                "memsz": p_memsz,
-                "flags": p_flags,
-                "align": p_align,
-            }
-        )
-
-    sh_raw = []
-    for i in range(e_shnum):
-        fields = struct.unpack_from("<IIIIIIIIII", data, e_shoff + i * e_shentsize)
-        sh_raw.append(
-            {
-                "name_off": fields[0],
-                "type": fields[1],
-                "flags": fields[2],
-                "addr": fields[3],
-                "offset": fields[4],
-                "size": fields[5],
-                "link": fields[6],
-                "info": fields[7],
-                "addralign": fields[8],
-                "entsize": fields[9],
-            }
-        )
-
-    shstr_sec = sh_raw[e_shstrndx]
-    shstr = data[shstr_sec["offset"] : shstr_sec["offset"] + shstr_sec["size"]]
-
-    sections = {}
-    for sh in sh_raw:
-        name = _cstr(shstr, sh["name_off"])
-        sh["name"] = name
-        if name:
-            sections[name] = sh
-
-    symbols = {}
-    sym_binds = {}
-    sym_list = []
-    for sh in sh_raw:
-        if sh["type"] == SHT_SYMTAB and sh["entsize"] >= 16:
-            str_sec = sh_raw[sh["link"]]
-            strtab = data[str_sec["offset"] : str_sec["offset"] + str_sec["size"]]
-            count = sh["size"] // sh["entsize"]
-            for idx in range(count):
-                st_name, st_value, _st_size, st_info, _st_other, _st_shndx = struct.unpack_from(
-                    "<IIIBBH", data, sh["offset"] + idx * sh["entsize"]
-                )
-                sname = _cstr(strtab, st_name)
-                sym_list.append(sname)
-                if sname:
-                    symbols[sname] = st_value
-                    sym_binds[sname] = st_info >> 4
-
-    reloc_syms = set()
-    for sh in sh_raw:
-        if sh["type"] in (SHT_REL, SHT_RELA) and sh["entsize"] >= 8:
-            count = sh["size"] // sh["entsize"]
-            for idx in range(count):
-                _, r_info = struct.unpack_from("<II", data, sh["offset"] + idx * sh["entsize"])
-                sym_idx = r_info >> 8
-                if 0 <= sym_idx < len(sym_list) and sym_list[sym_idx]:
-                    reloc_syms.add(sym_list[sym_idx])
-
-    return {
-        "data": data,
-        "phdrs": phdrs,
-        "sections": sections,
-        "symbols": symbols,
-        "sym_binds": sym_binds,
-        "reloc_syms": reloc_syms,
-    }
+def _sections_by_name(elf: elf32_util.Elf32) -> dict[str, elf32_util.SectionHeader]:
+    return {sh.name: sh for sh in elf.section_headers() if sh.name}
 
 
 def _run(cmd: list[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, cwd=ROOT, text=True, capture_output=capture, check=True)
 
 
-def _extract_clear_table(elf: dict) -> dict[int, int]:
-    sec = elf["sections"][".clear_sec"]
-    blob = elf["data"][sec["offset"] : sec["offset"] + sec["size"]]
+def _extract_clear_table(elf: elf32_util.Elf32) -> dict[int, int]:
+    blob = elf.section_bytes(".clear_sec")
     out: dict[int, int] = {}
     terminated = False
     for off in range(0, len(blob), 8):
@@ -806,9 +800,8 @@ def _extract_clear_table(elf: dict) -> dict[int, int]:
     return out
 
 
-def _extract_copy_table(elf: dict) -> dict[int, tuple[int, int]]:
-    sec = elf["sections"][".copy_sec"]
-    blob = elf["data"][sec["offset"] : sec["offset"] + sec["size"]]
+def _extract_copy_table(elf: elf32_util.Elf32) -> dict[int, tuple[int, int]]:
+    blob = elf.section_bytes(".copy_sec")
     out: dict[int, tuple[int, int]] = {}
     terminated = False
     for off in range(0, len(blob), 12):
@@ -821,12 +814,6 @@ def _extract_copy_table(elf: dict) -> dict[int, tuple[int, int]]:
         out[dst] = (src, length)
     assert terminated, "__copy_table missing (-1, -1, -1) terminator"
     return out
-
-
-def _in_any_range(addr: int, size: int, ranges: tuple[tuple[int, int], ...]) -> bool:
-    if size == 0:
-        return True
-    return any(lo <= addr and addr + size <= hi for lo, hi in ranges)
 
 
 def verify_linked_elfs(llvm_mc: str, lld: str, llvm_objdump: str) -> None:
@@ -955,7 +942,7 @@ _default_exception_handler:
         for rel_path, cpu, needs_copy, _entry, _dbg in TRICORE_STARTUPS:
             obj = work / (rel_path.replace("/", "_") + ".o")
             _run([llvm_mc, "-triple=tricore-unknown-none-eabi", f"-mcpu={cpu}", *mc_inc, "-filetype=obj", str(ROOT / rel_path), "-o", str(obj)])
-            parsed_obj = parse_elf32(obj)
+            parsed_obj = _parse_elf32_checked(obj)
             req_relocs = [
                 "__STACK_BEGIN",
                 "_SMALL_DATA_",
@@ -968,17 +955,19 @@ _default_exception_handler:
             ]
             if needs_copy:
                 req_relocs.append("__copy_table")
-            missing = [s for s in req_relocs if s not in parsed_obj["reloc_syms"]]
+            reloc_syms = parsed_obj.relocation_symbols()
+            missing = [s for s in req_relocs if s not in reloc_syms]
             assert not missing, f"{rel_path}: missing relocations {missing}"
             start_objs[rel_path] = obj
 
         for rel_path, cpu, _entry, _ecc in RH850_STARTUPS:
             obj = work / (rel_path.replace("/", "_") + ".o")
             _run([llvm_mc, "-triple=rh850-unknown-none-eabi", f"-mcpu={cpu}", *mc_inc, "-filetype=obj", str(ROOT / rel_path), "-o", str(obj)])
-            parsed_obj = parse_elf32(obj)
+            parsed_obj = _parse_elf32_checked(obj)
+            sym_binds = parsed_obj.symbol_bindings()
             for sym in ("_default_exception_handler", *RH850_NON_RESET_HANDLERS):
-                assert parsed_obj["sym_binds"].get(sym) == STB_WEAK, (
-                    f"{rel_path}: expected STB_WEAK for {sym}, got {parsed_obj['sym_binds'].get(sym)}"
+                assert sym_binds.get(sym) == elf32_util.STB_WEAK, (
+                    f"{rel_path}: expected STB_WEAK for {sym}, got {sym_binds.get(sym)}"
                 )
             start_objs[rel_path] = obj
 
@@ -998,57 +987,79 @@ _default_exception_handler:
                 cmd.extend(["-T", str(ld_path), str(start_o), str(fix_o), "-o", str(elf_path)])
                 _run(cmd)
 
-                elf = parse_elf32(elf_path)
-                secs = elf["sections"]
+                elf = _parse_elf32_checked(elf_path)
+                secs = _sections_by_name(elf)
                 for sym, expected_sz in size_map.items():
                     sec_name = spec["sections"][sym]
                     assert sec_name in secs, f"{spec['path']} ({mode_name}): missing section {sec_name}"
-                    got_sz = secs[sec_name]["size"]
+                    got_sz = secs[sec_name].sh_size
                     assert got_sz == expected_sz, (
                         f"{spec['path']} ({mode_name}): {sec_name} size {got_sz} != expected {expected_sz} ({sym})"
                     )
 
                 if spec["ram_only"]:
-                    for ph in elf["phdrs"]:
-                        if ph["type"] != PT_LOAD or ph["memsz"] == 0:
+                    for ph in elf.program_headers():
+                        if ph.p_type != elf32_util.PT_LOAD or ph.p_memsz == 0:
                             continue
-                        assert _in_any_range(ph["vaddr"], ph["memsz"], spec["ram_ranges"]), (
-                            f"{spec['path']}: PT_LOAD VMA 0x{ph['vaddr']:08x}+{ph['memsz']} outside RAM"
+                        assert elf32_util.in_ram(ph.p_vaddr, ph.p_memsz, spec["ram_ranges"]), (
+                            f"{spec['path']}: PT_LOAD VMA 0x{ph.p_vaddr:08x}+{ph.p_memsz} outside RAM"
                         )
-                        assert _in_any_range(ph["paddr"], ph["filesz"], spec["ram_ranges"]), (
-                            f"{spec['path']}: PT_LOAD LMA 0x{ph['paddr']:08x}+{ph['filesz']} outside RAM"
-                        )
+                        if ph.p_filesz > 0:
+                            assert elf32_util.in_ram(ph.p_paddr, ph.p_filesz, spec["ram_ranges"]), (
+                                f"{spec['path']}: PT_LOAD LMA 0x{ph.p_paddr:08x}+{ph.p_filesz} outside RAM"
+                            )
 
                 if spec["arch"] == "tricore" and mode_name == "default":
                     if spec["start"] in ("bsp/tricore-tc3xx/start.s", "bsp/tricore-tc4xx/start.s"):
+                        syms = elf.symbols()
                         assert ".traptab_tc0" in secs, f"{spec['path']}: missing .traptab_tc0 section"
                         tt = secs[".traptab_tc0"]
-                        assert tt["size"] >= 256 and tt["addr"] % 256 == 0, (
+                        assert tt.sh_size >= 256 and tt.sh_addr % 256 == 0, (
                             f"{spec['path']}: .traptab_tc0 invalid size/alignment: "
-                            f"addr=0x{tt['addr']:08x} size={tt['size']}"
+                            f"addr=0x{tt.sh_addr:08x} size={tt.sh_size}"
                         )
-                        assert elf["symbols"]["__TRAPTAB_CPU0"] != elf["symbols"]["_start"], (
+                        assert syms["__TRAPTAB_CPU0"] != syms["_start"], (
                             f"{spec['path']}: __TRAPTAB_CPU0 must not alias _start"
                         )
+                        trap_addrs = {
+                            h: elf["symbols"][h] for h in TRICORE_TRAP_HANDLERS
+                        }
+                        assert len(set(trap_addrs.values())) == len(TRICORE_TRAP_HANDLERS), (
+                            f"{spec['path']}: standard trap class stubs must have unique addresses: {trap_addrs}"
+                        )
+                        for h, addr in trap_addrs.items():
+                            assert tt["addr"] <= addr < tt["addr"] + tt["size"], (
+                                f"{spec['path']}: {h} (0x{addr:08x}) outside .traptab_tc0"
+                            )
                         if spec["start"] == "bsp/tricore-tc4xx/start.s":
                             assert ".hvtab_tc0" in secs, f"{spec['path']}: missing .hvtab_tc0 section"
                             hv = secs[".hvtab_tc0"]
-                            assert hv["size"] >= 256 and hv["addr"] % 256 == 0, (
+                            assert hv.sh_size >= 256 and hv.sh_addr % 256 == 0, (
                                 f"{spec['path']}: .hvtab_tc0 invalid size/alignment: "
-                                f"addr=0x{hv['addr']:08x} size={hv['size']}"
+                                f"addr=0x{hv.sh_addr:08x} size={hv.sh_size}"
                             )
-                            assert elf["symbols"]["__HVTAB_CPU0"] != elf["symbols"]["_start"], (
+                            assert syms["__HVTAB_CPU0"] != syms["_start"], (
                                 f"{spec['path']}: __HVTAB_CPU0 must not alias _start"
                             )
+                            hv_addrs = {
+                                h: elf["symbols"][h] for h in TRICORE_HV_TRAP_HANDLERS
+                            }
+                            assert len(set(hv_addrs.values())) == len(TRICORE_HV_TRAP_HANDLERS), (
+                                f"{spec['path']}: HV trap class stubs must have unique addresses: {hv_addrs}"
+                            )
+                            for h, addr in hv_addrs.items():
+                                assert hv["addr"] <= addr < hv["addr"] + hv["size"], (
+                                    f"{spec['path']}: {h} (0x{addr:08x}) outside .hvtab_tc0"
+                                )
                     if spec.get("has_clear_table"):
                         clear_tbl = _extract_clear_table(elf)
                         for bss_sec in (".bss", ".sbss", ".sbss3", ".sbss4"):
                             s = secs[bss_sec]
-                            assert clear_tbl.get(s["addr"]) == s["size"], (
+                            assert clear_tbl.get(s.sh_addr) == s.sh_size, (
                                 f"{spec['path']}: __clear_table mismatch for {bss_sec}"
                             )
                         if ".mailbox" in secs:
-                            assert secs[".mailbox"]["addr"] not in clear_tbl, (
+                            assert secs[".mailbox"].sh_addr not in clear_tbl, (
                                 f"{spec['path']}: .mailbox must not be cleared by __clear_table"
                             )
                     if spec.get("has_copy_table"):
@@ -1058,7 +1069,7 @@ _default_exception_handler:
                             expected_copy.append(".pspr_code")
                         for c_sec in expected_copy:
                             s = secs[c_sec]
-                            assert s["addr"] in copy_tbl and copy_tbl[s["addr"]][1] == s["size"], (
+                            assert s.sh_addr in copy_tbl and copy_tbl[s.sh_addr][1] == s.sh_size, (
                                 f"{spec['path']}: __copy_table mismatch for {c_sec}"
                             )
 
@@ -1077,6 +1088,14 @@ _default_exception_handler:
                             ("isync", r"\bisync\b"),
                         ):
                             assert re.search(pat, dis, re.I), f"{spec['start']}: disassembly missing {label}"
+                        if spec["start"] in ("bsp/tricore-tc3xx/start.s", "bsp/tricore-tc4xx/start.s"):
+                            assert re.search(r"\bdebug\b", dis, re.I), (
+                                f"{spec['start']}: disassembly missing debug halt instruction"
+                            )
+                            for cls_idx in range(8):
+                                assert re.search(rf"\bmov\s+d14,\s*{cls_idx}\b", dis, re.I), (
+                                    f"{spec['start']}: disassembly missing trap class load mov d14, {cls_idx}"
+                                )
                         checked_tc_disasm.add(spec["start"])
 
         assert len(checked_tc_disasm) == len(TRICORE_STARTUPS), (
@@ -1096,27 +1115,31 @@ _default_exception_handler:
             # 1) Override specific slots (_hvtrap_handler, _trap0_handler, _eiint0_handler, _eiint15_handler).
             ovr_slots_elf = work / f"rh_ovr_slots_{idx}.elf"
             _run([lld, "-flavor", "gnu", "-T", str(ld_path), str(start_o), str(rh_fix_o), str(rh_ovr_slots_o), "-o", str(ovr_slots_elf)])
-            elf_s = parse_elf32(ovr_slots_elf)
-            text_sec = elf_s["sections"][".text"]
+            elf_s = _parse_elf32_checked(ovr_slots_elf)
+            secs_s = _sections_by_name(elf_s)
+            syms_s = elf_s.symbols()
+            text_sec = secs_s[".text"]
             for h in ("_hvtrap_handler", "_trap0_handler", "_eiint0_handler", "_eiint15_handler"):
-                addr = elf_s["symbols"][h]
-                assert text_sec["addr"] <= addr < text_sec["addr"] + text_sec["size"], (
+                addr = syms_s[h]
+                assert text_sec.sh_addr <= addr < text_sec.sh_addr + text_sec.sh_size, (
                     f"{start_rel}: overridden {h} (0x{addr:08x}) did not resolve to user .text handler"
                 )
             # Non-overridden slot stays in .vectortable default trampoline.
-            vt_sec = elf_s["sections"][".vectortable"]
-            syserr_addr = elf_s["symbols"]["_syserr_handler"]
-            assert vt_sec["addr"] <= syserr_addr < vt_sec["addr"] + vt_sec["size"], (
+            vt_sec = secs_s[".vectortable"]
+            syserr_addr = syms_s["_syserr_handler"]
+            assert vt_sec.sh_addr <= syserr_addr < vt_sec.sh_addr + vt_sec.sh_size, (
                 f"{start_rel}: non-overridden _syserr_handler unexpectedly moved out of .vectortable"
             )
 
             # 2) Override _default_exception_handler alone.
             ovr_def_elf = work / f"rh_ovr_def_{idx}.elf"
             _run([lld, "-flavor", "gnu", "-T", str(ld_path), str(start_o), str(rh_fix_o), str(rh_ovr_def_o), "-o", str(ovr_def_elf)])
-            elf_d = parse_elf32(ovr_def_elf)
-            text_sec_d = elf_d["sections"][".text"]
-            def_addr = elf_d["symbols"]["_default_exception_handler"]
-            assert text_sec_d["addr"] <= def_addr < text_sec_d["addr"] + text_sec_d["size"], (
+            elf_d = _parse_elf32_checked(ovr_def_elf)
+            secs_d = _sections_by_name(elf_d)
+            syms_d = elf_d.symbols()
+            text_sec_d = secs_d[".text"]
+            def_addr = syms_d["_default_exception_handler"]
+            assert text_sec_d.sh_addr <= def_addr < text_sec_d.sh_addr + text_sec_d.sh_size, (
                 f"{start_rel}: overridden _default_exception_handler did not resolve to user .text handler"
             )
 
@@ -1156,28 +1179,32 @@ _default_trap_handler:
             # 1) Override a single trap class (_trap_class6_syscall) while leaving other 7 classes in .traptab_tc0.
             ovr_slot_elf = work / f"tc_ovr_slot_{idx}.elf"
             _run([lld, "-flavor", "gnu", "-T", str(ld_path), str(start_o), str(fix_o), str(slot_o), "-o", str(ovr_slot_elf)])
-            elf_s = parse_elf32(ovr_slot_elf)
-            text_sec = elf_s["sections"][".text"]
-            tt_sec = elf_s["sections"][".traptab_tc0"]
-            sys_addr = elf_s["symbols"]["_trap_class6_syscall"]
-            assert text_sec["addr"] <= sys_addr < text_sec["addr"] + text_sec["size"], (
+            elf_s = _parse_elf32_checked(ovr_slot_elf)
+            secs_s = _sections_by_name(elf_s)
+            syms_s = elf_s.symbols()
+            text_sec = secs_s[".text"]
+            tt_sec = secs_s[".traptab_tc0"]
+            sys_addr = syms_s["_trap_class6_syscall"]
+            assert text_sec.sh_addr <= sys_addr < text_sec.sh_addr + text_sec.sh_size, (
                 f"{start_rel}: overridden _trap_class6_syscall did not resolve to user .text handler"
             )
             for other in TRICORE_TRAP_HANDLERS:
                 if other == "_trap_class6_syscall":
                     continue
-                oaddr = elf_s["symbols"][other]
-                assert tt_sec["addr"] <= oaddr < tt_sec["addr"] + tt_sec["size"], (
+                oaddr = syms_s[other]
+                assert tt_sec.sh_addr <= oaddr < tt_sec.sh_addr + tt_sec.sh_size, (
                     f"{start_rel}: non-overridden {other} unexpectedly moved out of .traptab_tc0"
                 )
 
             # 2) Override _default_trap_handler alone.
             ovr_def_elf = work / f"tc_ovr_def_{idx}.elf"
             _run([lld, "-flavor", "gnu", "-T", str(ld_path), str(start_o), str(fix_o), str(def_o), "-o", str(ovr_def_elf)])
-            elf_d = parse_elf32(ovr_def_elf)
-            text_sec_d = elf_d["sections"][".text"]
-            def_addr = elf_d["symbols"]["_default_trap_handler"]
-            assert text_sec_d["addr"] <= def_addr < text_sec_d["addr"] + text_sec_d["size"], (
+            elf_d = _parse_elf32_checked(ovr_def_elf)
+            secs_d = _sections_by_name(elf_d)
+            syms_d = elf_d.symbols()
+            text_sec_d = secs_d[".text"]
+            def_addr = syms_d["_default_trap_handler"]
+            assert text_sec_d.sh_addr <= def_addr < text_sec_d.sh_addr + text_sec_d.sh_size, (
                 f"{start_rel}: overridden _default_trap_handler did not resolve to user .text handler"
             )
 

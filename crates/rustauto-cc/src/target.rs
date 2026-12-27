@@ -97,7 +97,33 @@ const BUILTIN_TARGETS: &[BuiltinTargetEntry] = &[
     },
 ];
 
+const ALLOWED_TRICORE_CPUS: &[&str] = &["tc27x", "tc37x", "tc39x", "tc49x", "tc4dx"];
+const ALLOWED_RH850_CPUS: &[&str] = &["rh850g3m", "rh850g3kh", "rh850g4mh", "rh850g4mh-fxu"];
+
 impl TargetConfig {
+    /// Override the target CPU (e.g. `"tc4dx"` or `"rh850g4mh-fxu"`), validating it
+    /// against the architecture's allowed CPU list and recomputing `multilib_subdir`.
+    pub fn with_cpu(mut self, cpu: &str) -> Result<Self, Error> {
+        let trimmed = cpu.trim();
+        let allowed = allowed_cpus_for_triple(&self.clang_triple).ok_or_else(|| {
+            Error::InvalidConfig(format!(
+                "cannot override CPU to '{cpu}' for target '{}' (clang triple '{}' has no known CPU list)",
+                self.rust_target, self.clang_triple
+            ))
+        })?;
+        if !allowed.contains(&trimmed) {
+            return Err(Error::InvalidConfig(format!(
+                "unsupported CPU '{cpu}' for target '{}' (clang triple '{}'). Supported CPUs: {}",
+                self.rust_target,
+                self.clang_triple,
+                allowed.join(", ")
+            )));
+        }
+        self.cpu = trimmed.to_string();
+        self.multilib_subdir = infer_multilib_subdir(&self.clang_triple, &self.cpu);
+        Ok(self)
+    }
+
     /// Resolve Clang target triple, CPU, and ABI flags from a Rust target triple
     /// or a path to a RustAuto target JSON file.
     pub fn from_target(target: &str) -> Result<Self, Error> {
@@ -223,6 +249,16 @@ fn supported_targets_summary() -> String {
         .map(|entry| entry.rust_target)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn allowed_cpus_for_triple(clang_triple: &str) -> Option<&'static [&'static str]> {
+    if clang_triple.starts_with("tricore-") {
+        Some(ALLOWED_TRICORE_CPUS)
+    } else if clang_triple.starts_with("rh850-") {
+        Some(ALLOWED_RH850_CPUS)
+    } else {
+        None
+    }
 }
 
 fn infer_multilib_subdir(clang_triple: &str, cpu: &str) -> Option<String> {

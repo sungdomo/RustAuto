@@ -137,6 +137,13 @@ impl Toolchain {
         &self.target
     }
 
+    /// Override the target CPU (e.g. `"tc4dx"` or `"rh850g4mh-fxu"`), validating it
+    /// against the target architecture's allowed CPU list and updating `multilib_subdir`.
+    pub fn with_cpu(mut self, cpu: &str) -> Result<Self, Error> {
+        self.target = self.target.with_cpu(cpu)?;
+        Ok(self)
+    }
+
     /// Return the path to a tool inside the RustAuto toolchain `bin/` directory.
     pub fn tool(&self, name: &str) -> PathBuf {
         self.bin_dir.join(name)

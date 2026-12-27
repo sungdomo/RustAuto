@@ -35,6 +35,10 @@ IF sYmbol.EXIST(_halt)
 (
   Break.Set _halt /Program
 )
+IF sYmbol.EXIST(_default_trap_handler)
+(
+  Break.Set _default_trap_handler /Program
+)
 
 ; Open source, register (D0..D15, A0..A15, PCXI/FCX/LCX), call stack, and RTT console views
 WinCLEAR

@@ -13,33 +13,8 @@ from hil_common import (
     WinIdeaSession,
     add_winidea_args,
     parse_elf32,
+    walk_csa_chain,
 )
-
-
-def decode_csa_addr(pcxi: int) -> int:
-    seg = (pcxi >> 16) & 0xF
-    off = (pcxi & 0xFFFF) << 6
-    return (seg << 28) | off
-
-
-def walk_csa_chain(session: WinIdeaSession, pcxi: int, max_depth: int = 12):
-    frames = []
-    cur = pcxi
-    for _ in range(max_depth):
-        if (cur & 0xFFFFF) == 0:
-            break
-        addr = decode_csa_addr(cur)
-        is_upper = bool((cur >> 20) & 1)
-        raw = session.read_memory(addr, 64)
-        words = struct.unpack("<16I", raw)
-        next_pcxi = words[0]
-        if is_upper:
-            ra = words[3]  # A11 return address in upper context
-            frames.append((addr, "upper", ra))
-        else:
-            frames.append((addr, "lower", words[1]))
-        cur = next_pcxi
-    return frames
 
 
 def main() -> int:
@@ -116,9 +91,12 @@ def main() -> int:
                     f"BP#{depth}: PC=0x{pc:08x} ({loc.getFileName()}:{loc.getLineNumber()}) "
                     f"D4={d4} PCXI=0x{pcxi:08x} CSA_depth={len(csa_frames)}"
                 )
-                for i, (caddr, kind, ra) in enumerate(csa_frames):
-                    sym = ac.getSymbolAtAddress(ic.IConnectDebug.sFunctions, 0, ra)
-                    print(f"   CSA[{i}] @0x{caddr:08x} ({kind}) RA=0x{ra:08x} ({sym})")
+                for i, frame in enumerate(csa_frames):
+                    sym = ac.getSymbolAtAddress(ic.IConnectDebug.sFunctions, 0, frame.return_addr)
+                    print(
+                        f"   CSA[{i}] @0x{frame.addr:08x} ({frame.kind}) "
+                        f"RA=0x{frame.return_addr:08x} ({sym})"
+                    )
 
                 if depth == 3:
                     try:
