@@ -1,6 +1,8 @@
 use rustauto_elf::{EM_TRICORE, EM_V800, find_symbol_value_elf32, parse_elf32, validate_for_arch};
 use rustauto_qemu_runner::external::{ExternalSimConfig, run_elf_external};
-use rustauto_qemu_runner::gdb::{GdbConfig, GdbMode, run_elf_gdb};
+use rustauto_qemu_runner::gdb::{
+    GdbConfig, GdbMode, run_elf_gdb, validate_gdb_target, validate_halt_symbol,
+};
 use rustauto_qemu_runner::{
     DEFAULT_GDB_PORT, DEFAULT_TRICORE_CPU, DEFAULT_TRICORE_MACHINE,
     run_tricore_elf_for_machine_with_rtt, run_tricore_elf_gdb_for_machine,
@@ -192,7 +194,13 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
     };
     let mut halt_symbol = DEFAULT_HALT_SYMBOL.to_string();
     let mut gdb_port = parse_gdb_env(env_vars.gdb, env_vars.gdb_port)?;
-    let mut gdb_target = non_empty_trimmed(env_vars.gdb_target);
+    let mut gdb_target = match env_vars.gdb_target {
+        Some(raw) if !raw.is_empty() => {
+            validate_gdb_target(raw).map_err(|e| format!("invalid RUSTAUTO_GDB_TARGET: {e}"))?;
+            Some(raw.to_string())
+        }
+        _ => None,
+    };
     let mut gdb_bin = non_empty_trimmed(env_vars.gdb_bin);
     let mut gdb_mode = GdbMode::Batch;
     let mut sim_cmd = non_empty_trimmed(env_vars.sim_cmd);
@@ -276,10 +284,8 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
                 inline_value,
             } => {
                 let val = parser.take_value("--gdb-target", inline_value, Some("<HOST:PORT>"))?;
-                if val.trim().is_empty() {
-                    return Err("--gdb-target must not be empty".to_string());
-                }
-                gdb_target = Some(val.trim().to_string());
+                validate_gdb_target(val).map_err(|e| format!("invalid --gdb-target: {e}"))?;
+                gdb_target = Some(val.to_string());
             }
             ArgToken::Flag {
                 name: "--gdb-bin",
@@ -336,9 +342,7 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
                 inline_value,
             } => {
                 let val = parser.take_value("--symbol", inline_value, Some("<SYMBOL>"))?;
-                if val.trim().is_empty() {
-                    return Err("--symbol must not be empty".to_string());
-                }
+                validate_halt_symbol(val).map_err(|e| format!("invalid --symbol: {e}"))?;
                 halt_symbol = val.to_string();
             }
             ArgToken::Flag {
@@ -925,6 +929,44 @@ mod tests {
                     quiet: Some("maybe"),
                     ..RunnerEnv::default()
                 },
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_with_env(
+                &s(&["app.elf", "--gdb-target", "127.0.0.1:2331\nquit"]),
+                RunnerEnv::default(),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_with_env(
+                &s(&["app.elf", "--gdb-target", "|sh -c id"]),
+                RunnerEnv::default(),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_with_env(
+                &s(&["app.elf"]),
+                RunnerEnv {
+                    gdb_target: Some("127.0.0.1:2331\rquit"),
+                    ..RunnerEnv::default()
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_with_env(
+                &s(&["app.elf", "--symbol", "_halt\nquit"]),
+                RunnerEnv::default(),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_with_env(
+                &s(&["app.elf", "--symbol", "*0xfe000000"]),
+                RunnerEnv::default(),
             )
             .is_err()
         );

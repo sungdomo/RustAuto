@@ -391,3 +391,318 @@ fn profraw_dir_empty_and_corrupt_fail_before_llvm_profdata_and_threshold_failure
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+fn make_minimal_elf32_with_sections_and_symbols(
+    e_machine: u16,
+    sections: &[&str],
+    symbols: &[(&str, u32)],
+) -> Vec<u8> {
+    let mut shstrtab = vec![0u8];
+    let mut sec_name_offs = Vec::new();
+    for name in sections {
+        sec_name_offs.push(shstrtab.len() as u32);
+        shstrtab.extend_from_slice(name.as_bytes());
+        shstrtab.push(0);
+    }
+    let shstrtab_name_off = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".shstrtab\0");
+    let strtab_name_off = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".strtab\0");
+    let symtab_name_off = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".symtab\0");
+
+    let mut strtab = vec![0u8];
+    let mut symtab = vec![0u8; 16]; // STN_UNDEF
+    for &(name, value) in symbols {
+        let name_off = strtab.len() as u32;
+        strtab.extend_from_slice(name.as_bytes());
+        strtab.push(0);
+        symtab.extend_from_slice(&name_off.to_le_bytes());
+        symtab.extend_from_slice(&value.to_le_bytes());
+        symtab.extend_from_slice(&4u32.to_le_bytes()); // st_size
+        symtab.push(0x12); // STB_GLOBAL | STT_FUNC
+        symtab.push(0);
+        symtab.extend_from_slice(&1u16.to_le_bytes()); // st_shndx
+    }
+
+    let mut buf = vec![0u8; 52]; // ELF32 header
+    buf[0..4].copy_from_slice(b"\x7fELF");
+    buf[4] = 1; // ELFCLASS32
+    buf[5] = 1; // ELFDATA2LSB
+    buf[6] = 1; // EV_CURRENT
+    buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    buf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    buf[40..42].copy_from_slice(&52u16.to_le_bytes()); // e_ehsize
+    buf[46..48].copy_from_slice(&40u16.to_le_bytes()); // e_shentsize
+
+    let shstrtab_off = buf.len() as u32;
+    buf.extend_from_slice(&shstrtab);
+    let strtab_off = buf.len() as u32;
+    buf.extend_from_slice(&strtab);
+    while !buf.len().is_multiple_of(4) {
+        buf.push(0);
+    }
+    let symtab_off = buf.len() as u32;
+    buf.extend_from_slice(&symtab);
+    while !buf.len().is_multiple_of(4) {
+        buf.push(0);
+    }
+
+    let shoff = buf.len() as u32;
+    // Section 0: SHT_NULL
+    // Sections 1..=sections.len(): requested profile sections
+    // Section shstrtab_idx: .shstrtab
+    // Section strtab_idx: .strtab
+    // Section symtab_idx: .symtab
+    let shstrtab_idx = (1 + sections.len()) as u16;
+    let strtab_idx = shstrtab_idx + 1;
+    let shnum = strtab_idx + 2;
+
+    let push_shdr = |out: &mut Vec<u8>,
+                     sh_name: u32,
+                     sh_type: u32,
+                     sh_offset: u32,
+                     sh_size: u32,
+                     sh_link: u32,
+                     sh_entsize: u32| {
+        out.extend_from_slice(&sh_name.to_le_bytes());
+        out.extend_from_slice(&sh_type.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // sh_flags
+        out.extend_from_slice(&0u32.to_le_bytes()); // sh_addr
+        out.extend_from_slice(&sh_offset.to_le_bytes());
+        out.extend_from_slice(&sh_size.to_le_bytes());
+        out.extend_from_slice(&sh_link.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // sh_info
+        out.extend_from_slice(&1u32.to_le_bytes()); // sh_addralign
+        out.extend_from_slice(&sh_entsize.to_le_bytes());
+    };
+
+    push_shdr(&mut buf, 0, 0, 0, 0, 0, 0);
+    for name_off in sec_name_offs {
+        push_shdr(&mut buf, name_off, 1, 52, 0, 0, 0);
+    }
+    push_shdr(
+        &mut buf,
+        shstrtab_name_off,
+        3,
+        shstrtab_off,
+        shstrtab.len() as u32,
+        0,
+        0,
+    );
+    push_shdr(
+        &mut buf,
+        strtab_name_off,
+        3,
+        strtab_off,
+        strtab.len() as u32,
+        0,
+        0,
+    );
+    push_shdr(
+        &mut buf,
+        symtab_name_off,
+        2,
+        symtab_off,
+        symtab.len() as u32,
+        strtab_idx as u32,
+        16,
+    );
+
+    buf[32..36].copy_from_slice(&shoff.to_le_bytes());
+    buf[48..50].copy_from_slice(&shnum.to_le_bytes());
+    buf[50..52].copy_from_slice(&shstrtab_idx.to_le_bytes());
+    buf
+}
+
+#[test]
+fn rh850_preflight_fails_before_cargo_and_allows_build_only_and_profraw() {
+    let tmp = env::temp_dir().join("rustauto_cov_cli_rh850_preflight_test");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Default RH850 invocation fails fast BEFORE Cargo runs (even with nonexistent manifest).
+    let out_preflight = Command::new(bin_path())
+        .args([
+            "--target",
+            "rh850-g4mh-unknown-none-elf",
+            "--manifest-path",
+            tmp.join("nonexistent/Cargo.toml").to_str().unwrap(),
+            "--out-dir",
+            tmp.join("never_created").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_preflight.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out_preflight.stderr);
+    assert!(
+        stderr.contains("upstream QEMU does not ship an RH850 CPU emulator"),
+        "stderr={stderr}"
+    );
+    for flag in [
+        "--runner winidea",
+        "--profraw",
+        "--profraw-dir",
+        "--reassemble-chunks",
+        "--build-only",
+        "--qemu-bin <path>",
+    ] {
+        assert!(
+            stderr.contains(flag),
+            "expected '{flag}' in stderr:\n{stderr}"
+        );
+    }
+    assert!(
+        !tmp.join("never_created").exists(),
+        "preflight should fail before creating out-dir or invoking Cargo"
+    );
+
+    // 2. RH850 with --build-only succeeds without triggering the QEMU preflight error.
+    let rh_elf = tmp.join("rh850_app.elf");
+    let rh_elf_bytes = make_minimal_elf32_with_sections_and_symbols(
+        rustauto_elf::EM_V800,
+        &[
+            "__llvm_prf_names",
+            "__llvm_prf_data",
+            "__llvm_prf_cnts",
+            "__llvm_prf_bits",
+        ],
+        &[("_halt", 0xFE00_0020), ("g_prof_buf", 0xFDE0_2000)],
+    );
+    fs::write(&rh_elf, &rh_elf_bytes).unwrap();
+    let out_build_only = Command::new(bin_path())
+        .args([
+            "--target",
+            "rh850-g4mh-unknown-none-elf",
+            "--build-only",
+            "--elf",
+            rh_elf.to_str().unwrap(),
+            "--out-dir",
+            tmp.join("out_build_only").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_build_only.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_build_only.stdout),
+        String::from_utf8_lossy(&out_build_only.stderr)
+    );
+
+    // 3. RH850 with --profraw succeeds without triggering the QEMU preflight error.
+    let tc_dir = create_mock_toolchain(&tmp.join("tc"), "100.00");
+    let profraw = tmp.join("rh850.profraw");
+    fs::write(&profraw, make_valid_profraw()).unwrap();
+    let out_profraw = Command::new(bin_path())
+        .args([
+            "--target",
+            "rh850-g4mh-unknown-none-elf",
+            "--elf",
+            rh_elf.to_str().unwrap(),
+            "--profraw",
+            profraw.to_str().unwrap(),
+            "--toolchain-dir",
+            tc_dir.to_str().unwrap(),
+            "--out-dir",
+            tmp.join("out_profraw").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_profraw.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_profraw.stdout),
+        String::from_utf8_lossy(&out_profraw.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn qemu_bin_failing_mock_exits_fast_with_stderr_and_missing_bin_prints_guidance() {
+    use std::time::{Duration, Instant};
+
+    let tmp = env::temp_dir().join("rustauto_cov_cli_qemu_diag_test");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let elf = tmp.join("app.elf");
+    let elf_bytes = make_minimal_elf32_with_sections_and_symbols(
+        rustauto_elf::EM_V800,
+        &[
+            "__llvm_prf_names",
+            "__llvm_prf_data",
+            "__llvm_prf_cnts",
+            "__llvm_prf_bits",
+        ],
+        &[("_halt", 0xFE00_0020), ("g_prof_buf", 0xFDE0_2000)],
+    );
+    fs::write(&elf, &elf_bytes).unwrap();
+
+    // 1. Failing mock script exits in < 250ms with non-zero exit status and stderr text.
+    let mock_qemu = tmp.join("mock-qemu-fail.sh");
+    write_executable(
+        &mock_qemu,
+        "#!/bin/sh\necho 'custom-qemu: invalid -M flag for rh850' >&2\nexit 19\n",
+    );
+    let start = Instant::now();
+    let out_fail = Command::new(bin_path())
+        .args([
+            "--target",
+            "rh850-g4mh-unknown-none-elf",
+            "--elf",
+            elf.to_str().unwrap(),
+            "--qemu-bin",
+            mock_qemu.to_str().unwrap(),
+            "--out-dir",
+            tmp.join("out_fail").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(out_fail.status.code(), Some(2));
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "expected failing mock QEMU to exit in <250ms, took {elapsed:?}"
+    );
+    let stderr_fail = String::from_utf8_lossy(&out_fail.stderr);
+    assert!(
+        stderr_fail.contains("19"),
+        "expected exit code 19 in stderr:\n{stderr_fail}"
+    );
+    assert!(
+        stderr_fail.contains("custom-qemu: invalid -M flag for rh850"),
+        "expected mock stderr in output:\n{stderr_fail}"
+    );
+
+    // 2. Nonexistent --qemu-bin prints binary path and recovery guidance.
+    let missing_bin = tmp.join("no-such-qemu-binary");
+    let out_missing = Command::new(bin_path())
+        .args([
+            "--target",
+            "rh850-g4mh-unknown-none-elf",
+            "--elf",
+            elf.to_str().unwrap(),
+            "--qemu-bin",
+            missing_bin.to_str().unwrap(),
+            "--out-dir",
+            tmp.join("out_missing").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_missing.status.code(), Some(2));
+    let stderr_missing = String::from_utf8_lossy(&out_missing.stderr);
+    assert!(
+        stderr_missing.contains(missing_bin.to_str().unwrap()),
+        "expected missing binary path in stderr:\n{stderr_missing}"
+    );
+    assert!(
+        stderr_missing.contains("--qemu-bin"),
+        "expected recovery guidance in stderr:\n{stderr_missing}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
