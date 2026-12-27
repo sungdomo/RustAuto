@@ -436,7 +436,8 @@ pub fn usage_text() -> &'static str {
        --features <list>              Comma-separated Cargo features\n\
        --no-default-features          Disable default Cargo features\n\
        --release                      Build in release profile (still keeps -C opt-level=0 for MC/DC)\n\
-       --toolchain-dir <dir>          Path to staged RustAuto toolchain (default: auto-detect)\n\
+       --toolchain-dir <dir>          Path to staged RustAuto toolchain (alias: --prefix; default: auto-detect)\n\
+       --prefix <dir>                 Alias for --toolchain-dir\n\
      \n\
      Execution / Input Options:\n\
        --elf <path>                   Use prebuilt instrumented ELF instead of invoking Cargo\n\
@@ -685,15 +686,8 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
                     .take_value("--buf-symbol", inline_value, None)?
                     .to_string();
             }
-            ArgToken::Flag {
-                name: "--toolchain-dir",
-                inline_value,
-            } => {
-                cfg.toolchain_dir = Some(PathBuf::from(parser.take_value(
-                    "--toolchain-dir",
-                    inline_value,
-                    None,
-                )?));
+            ArgToken::Flag { name, inline_value } if ArgParser::is_toolchain_dir_flag(name) => {
+                cfg.toolchain_dir = Some(parser.take_toolchain_dir(name, inline_value)?);
             }
             ArgToken::Flag {
                 name: "--out-dir",
@@ -869,36 +863,35 @@ pub struct ToolchainPaths {
     pub toolchain_dir: Option<PathBuf>,
 }
 
-fn find_tool(toolchain_dir: Option<&Path>, name: &str) -> PathBuf {
-    if let Some(dir) = toolchain_dir {
-        let candidate = dir.join("bin").join(name);
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    PathBuf::from(name)
+pub fn discover_toolchain(explicit: Option<&Path>) -> Result<ToolchainPaths, String> {
+    let resolved = rustauto_targets::toolchain::discover_toolchain_root(explicit)
+        .map_err(|err| err.to_string())?;
+    Ok(toolchain_paths_from_root(resolved.root))
 }
 
-pub fn discover_toolchain(explicit: Option<&Path>) -> ToolchainPaths {
-    let tc_dir = explicit
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("RUSTAUTO_TOOLCHAIN").map(PathBuf::from))
-        .or_else(|| {
-            let local = PathBuf::from("build/toolchain");
-            if local.join("bin/rustc").is_file() {
-                Some(local)
-            } else {
-                None
-            }
-        });
+pub fn discover_toolchain_with_env<F>(
+    ctx: &rustauto_targets::toolchain::ToolchainDiscoveryContext<'_>,
+    get_env: F,
+) -> Result<ToolchainPaths, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let resolved =
+        rustauto_targets::toolchain::discover_toolchain_root_with_env(ctx, get_env, |path, _| {
+            rustauto_targets::toolchain::is_toolchain_root(path)
+        })
+        .map_err(|err| err.to_string())?;
+    Ok(toolchain_paths_from_root(resolved.root))
+}
 
-    let tc_ref = tc_dir.as_deref();
+fn toolchain_paths_from_root(root: PathBuf) -> ToolchainPaths {
+    let bin_dir = root.join("bin");
     ToolchainPaths {
-        rustc: find_tool(tc_ref, "rustc"),
-        llvm_profdata: find_tool(tc_ref, "llvm-profdata"),
-        llvm_cov: find_tool(tc_ref, "llvm-cov"),
-        llvm_nm: find_tool(tc_ref, "llvm-nm"),
-        toolchain_dir: tc_dir,
+        rustc: bin_dir.join("rustc"),
+        llvm_profdata: bin_dir.join("llvm-profdata"),
+        llvm_cov: bin_dir.join("llvm-cov"),
+        llvm_nm: bin_dir.join("llvm-nm"),
+        toolchain_dir: Some(root),
     }
 }
 

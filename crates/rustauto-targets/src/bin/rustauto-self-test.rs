@@ -1,17 +1,18 @@
 use rustauto_targets::cli::{
-    ArgParser, ArgToken, EXIT_OK, EXIT_USAGE, print_arg_error, print_help, print_version,
+    ArgParser, ArgToken, EXIT_ERROR, EXIT_OK, EXIT_USAGE, print_arg_error, print_help,
+    print_version,
 };
 use rustauto_targets::self_test::{
     EXIT_BINARY_FAILURE, EXIT_CLANG_RUNTIME_FAILURE, EXIT_COMPILE_LINK_FAILURE,
     EXIT_MANIFEST_FAILURE, EXIT_RUSTUP_FAILURE, EXIT_SYSROOT_FAILURE, SelfTestOptions,
-    detect_default_prefix, run_self_test,
+    resolve_default_prefix, run_self_test,
 };
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 const TOOL_NAME: &str = "rustauto-self-test";
-const USAGE_LINE: &str = "rustauto-self-test [--prefix <dir>] [--manifest <path>] [--rustup-toolchain <name>] [--skip-compile-check] [--json]";
+const USAGE_LINE: &str = "rustauto-self-test [--toolchain-dir <dir> | --prefix <dir>] [--manifest <path>] [--rustup-toolchain <name>] [--skip-compile-check] [--json]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CliAction {
@@ -38,7 +39,8 @@ checksums, SPDX 2.3 SBOM.spdx.json, optional rustup links, and embedded
 compile-link smoke checks) with zero source-tree dependencies.
 
 Options:
-  --prefix <dir>              Toolchain prefix to verify (default: parent of bin/ or $RUSTAUTO_TOOLCHAIN_DIR)
+  --toolchain-dir <dir>       Toolchain prefix to verify (alias: --prefix; default: env/exe/home/repo discovery)
+  --prefix <dir>              Alias for --toolchain-dir
   --manifest <path>           Override MANIFEST.sha256 path to verify
   --rustup-toolchain <name>   Require a specific rustup toolchain link pointing to <prefix>
   --skip-compile-check        Skip host compile-link smoke checks (marks compile-link as skipped)
@@ -48,6 +50,7 @@ Options:
 
 Exit codes:
   0   All checks passed (warnings may still be emitted)
+  1   Toolchain prefix could not be discovered
   2   Invalid command-line arguments
   {EXIT_BINARY_FAILURE}  Missing or non-executable required toolchain binary
   {EXIT_SYSROOT_FAILURE}  Missing target sysroot .rlib library or rust-src file
@@ -77,12 +80,8 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 ArgParser::reject_value(name, inline_value)?;
                 return Ok(CliAction::Version);
             }
-            ArgToken::Flag {
-                name: "--prefix",
-                inline_value,
-            } => {
-                let val = parser.take_value("--prefix", inline_value, Some("<dir>"))?;
-                prefix = Some(PathBuf::from(val));
+            ArgToken::Flag { name, inline_value } if ArgParser::is_toolchain_dir_flag(name) => {
+                prefix = Some(parser.take_toolchain_dir(name, inline_value)?);
             }
             ArgToken::Flag {
                 name: "--manifest",
@@ -149,17 +148,14 @@ fn main() -> ExitCode {
             json,
         }) => {
             let current_exe = env::current_exe().ok();
-            let resolved_prefix = match prefix
-                .or_else(|| detect_default_prefix(current_exe.as_deref()))
-            {
-                Some(p) => p,
-                None => {
-                    eprintln!(
-                        "{TOOL_NAME}: error: could not determine toolchain prefix; pass --prefix <dir> or set RUSTAUTO_TOOLCHAIN_DIR"
-                    );
-                    return ExitCode::from(EXIT_USAGE as u8);
-                }
-            };
+            let resolved_prefix =
+                match resolve_default_prefix(prefix.as_deref(), current_exe.as_deref()) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        eprintln!("{TOOL_NAME}: error: {err}");
+                        return ExitCode::from(EXIT_ERROR as u8);
+                    }
+                };
 
             let report = run_self_test(&SelfTestOptions {
                 prefix: resolved_prefix,
@@ -217,6 +213,26 @@ mod tests {
         );
         assert_eq!(
             parse_cli_args(&svec(&["--prefix", "/opt/rustauto"])),
+            Ok(CliAction::Run {
+                prefix: Some(PathBuf::from("/opt/rustauto")),
+                manifest_override: None,
+                rustup_toolchain: None,
+                skip_compile_check: false,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&svec(&["--toolchain-dir", "/opt/rustauto"])),
+            Ok(CliAction::Run {
+                prefix: Some(PathBuf::from("/opt/rustauto")),
+                manifest_override: None,
+                rustup_toolchain: None,
+                skip_compile_check: false,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&svec(&["--toolchain-dir=/opt/rustauto"])),
             Ok(CliAction::Run {
                 prefix: Some(PathBuf::from("/opt/rustauto")),
                 manifest_override: None,

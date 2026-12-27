@@ -1205,3 +1205,87 @@ fn rustauto_safety_check_concurrent_invocations_preserve_valid_json() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[cfg(unix)]
+fn rustauto_self_test_accepts_toolchain_dir_env_precedence_and_fails_closed() {
+    let base = unique_temp_dir("self_test_discovery");
+    let valid_prefix = base.join("valid_tc");
+    create_mock_toolchain_prefix(&valid_prefix);
+    let broken_prefix = base.join("broken_tc");
+    fs::create_dir_all(&broken_prefix).unwrap();
+    let empty_home = base.join("empty_home");
+    let outside = base.join("outside");
+    fs::create_dir_all(&empty_home).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    // 1. --toolchain-dir works as an alias for --prefix.
+    let out = Command::new(self_test_bin())
+        .current_dir(&outside)
+        .env_remove("RUSTAUTO_TOOLCHAIN_DIR")
+        .env_remove("RUSTAUTO_PREFIX")
+        .env_remove("RUSTAUTO_TOOLCHAIN")
+        .env("HOME", &empty_home)
+        .args(["--toolchain-dir", valid_prefix.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 2. RUSTAUTO_TOOLCHAIN_DIR takes precedence over RUSTAUTO_PREFIX and RUSTAUTO_TOOLCHAIN.
+    let out_env = Command::new(self_test_bin())
+        .current_dir(&outside)
+        .env("RUSTAUTO_TOOLCHAIN_DIR", &valid_prefix)
+        .env("RUSTAUTO_PREFIX", &broken_prefix)
+        .env("RUSTAUTO_TOOLCHAIN", &broken_prefix)
+        .env("HOME", &empty_home)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_env.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_env.stdout),
+        String::from_utf8_lossy(&out_env.stderr)
+    );
+
+    // 3. RUSTAUTO_TOOLCHAIN works when higher-precedence vars are unset.
+    let out_tc_env = Command::new(self_test_bin())
+        .current_dir(&outside)
+        .env_remove("RUSTAUTO_TOOLCHAIN_DIR")
+        .env_remove("RUSTAUTO_PREFIX")
+        .env("RUSTAUTO_TOOLCHAIN", &valid_prefix)
+        .env("HOME", &empty_home)
+        .output()
+        .unwrap();
+    assert_eq!(out_tc_env.status.code(), Some(0));
+
+    // 4. Outside source tree with no configured toolchain fails with exit code 1 and actionable error.
+    let out_none = Command::new(self_test_bin())
+        .current_dir(&outside)
+        .env_remove("RUSTAUTO_TOOLCHAIN_DIR")
+        .env_remove("RUSTAUTO_PREFIX")
+        .env_remove("RUSTAUTO_TOOLCHAIN")
+        .env("HOME", &empty_home)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_none.status.code(),
+        Some(1),
+        "stderr={}",
+        String::from_utf8_lossy(&out_none.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out_none.stderr);
+    assert!(
+        stderr.contains("could not locate a RustAuto toolchain root"),
+        "stderr={stderr}"
+    );
+    assert!(stderr.contains("RUSTAUTO_TOOLCHAIN_DIR"), "stderr={stderr}");
+
+    let _ = fs::remove_dir_all(&base);
+}

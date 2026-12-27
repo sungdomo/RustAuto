@@ -2,6 +2,10 @@ use crate::ValidationProfile;
 use crate::catalog::TARGET_CATALOG;
 use crate::json::{JsonValue, parse_json};
 use crate::sha256::sha256_file_nofollow;
+use crate::toolchain::{
+    ToolchainDiscoveryContext, ToolchainDiscoveryError, ToolchainSource,
+    discover_toolchain_root_with_env,
+};
 use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
 use std::ffi::{OsStr, OsString};
@@ -276,25 +280,41 @@ impl SelfTestReport {
     }
 }
 
-/// Infer default toolchain prefix from `current_exe` (`<prefix>/bin/rustauto-self-test`)
-/// or `RUSTAUTO_TOOLCHAIN_DIR`.
+/// Infer default toolchain prefix using the shared RustAuto toolchain discovery order:
+/// `RUSTAUTO_TOOLCHAIN_DIR`, `RUSTAUTO_PREFIX`, `RUSTAUTO_TOOLCHAIN`, `current_exe` parent
+/// (`<prefix>/bin/rustauto-self-test`), `~/.local/rustauto/current`, `~/.local/rustauto`,
+/// and `<repo_root>/build/toolchain`.
 pub fn detect_default_prefix(current_exe: Option<&Path>) -> Option<PathBuf> {
-    if let Ok(env_dir) = std::env::var("RUSTAUTO_TOOLCHAIN_DIR") {
-        let trimmed = env_dir.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    if let Some(exe) = current_exe {
-        let canonical = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
-        if let Some(bin_dir) = canonical.parent()
-            && bin_dir.file_name().and_then(|n| n.to_str()) == Some("bin")
-            && let Some(prefix) = bin_dir.parent()
-        {
-            return Some(prefix.to_path_buf());
-        }
-    }
-    None
+    resolve_default_prefix(None, current_exe).ok()
+}
+
+/// Resolve the toolchain prefix for `rustauto-self-test`, returning an actionable
+/// [`ToolchainDiscoveryError`] listing checked locations when no prefix can be found.
+pub fn resolve_default_prefix(
+    explicit: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> Result<PathBuf, ToolchainDiscoveryError> {
+    let current_dir = std::env::current_dir().ok();
+    let home_dir = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let ctx = ToolchainDiscoveryContext {
+        explicit,
+        current_exe,
+        current_dir: current_dir.as_deref(),
+        home_dir: home_dir.as_deref(),
+    };
+    discover_toolchain_root_with_env(
+        &ctx,
+        |key| std::env::var(key).ok(),
+        |path, source| {
+            matches!(
+                source,
+                ToolchainSource::CliFlag | ToolchainSource::EnvVar(_) | ToolchainSource::CurrentExe
+            ) || path.is_dir()
+        },
+    )
+    .map(|resolved| resolved.root)
 }
 
 pub fn run_self_test(options: &SelfTestOptions) -> SelfTestReport {

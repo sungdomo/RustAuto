@@ -9,6 +9,11 @@ use crate::build::Build;
 use crate::target::TargetConfig;
 
 const REQUIRED_TOOLS: &[&str] = &["clang", "clang++", "llvm-ar"];
+const TOOLCHAIN_ENV_VARS: &[&str] = &[
+    "RUSTAUTO_TOOLCHAIN_DIR",
+    "RUSTAUTO_PREFIX",
+    "RUSTAUTO_TOOLCHAIN",
+];
 
 /// Discovered RustAuto toolchain installation and active target configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,11 +25,15 @@ pub struct Toolchain {
 
 impl Toolchain {
     /// Discover the RustAuto toolchain and active Cargo `TARGET` from standard build-script
-    /// environment variables (`TARGET`, `RUSTAUTO_TOOLCHAIN_DIR`, `RUSTC`).
+    /// environment variables (`TARGET`, `RUSTAUTO_TOOLCHAIN_DIR`, `RUSTAUTO_PREFIX`,
+    /// `RUSTAUTO_TOOLCHAIN`, `RUSTC`).
     ///
-    /// Emits `cargo:rerun-if-env-changed` for `RUSTAUTO_TOOLCHAIN_DIR` and `RUSTC`.
+    /// Emits `cargo:rerun-if-env-changed` for `RUSTAUTO_TOOLCHAIN_DIR`, `RUSTAUTO_PREFIX`,
+    /// `RUSTAUTO_TOOLCHAIN`, and `RUSTC`.
     pub fn from_env() -> Result<Self, Error> {
-        println!("cargo:rerun-if-env-changed=RUSTAUTO_TOOLCHAIN_DIR");
+        for var in TOOLCHAIN_ENV_VARS {
+            println!("cargo:rerun-if-env-changed={var}");
+        }
         println!("cargo:rerun-if-env-changed=RUSTC");
         let target = env::var("TARGET").map_err(|_| Error::MissingEnvVar("TARGET"))?;
         Self::discover(&target)
@@ -34,8 +43,11 @@ impl Toolchain {
     ///
     /// Search order (never silently falls back to host system compilers):
     /// 1. `RUSTAUTO_TOOLCHAIN_DIR` -> `<dir>/bin`
-    /// 2. `RUSTC` parent directory (when `clang` sits beside `rustc`)
-    /// 3. `<RUSTC> --print sysroot` -> `<sysroot>/bin`
+    /// 2. `RUSTAUTO_PREFIX` -> `<dir>/bin`
+    /// 3. `RUSTAUTO_TOOLCHAIN` -> `<dir>/bin`
+    /// 4. `RUSTC` parent directory (when `clang` sits beside `rustc`)
+    /// 5. `<RUSTC> --print sysroot` -> `<sysroot>/bin`
+    /// 6. `~/.local/rustauto/current` (then `~/.local/rustauto`) -> `<dir>/bin`
     pub fn discover(target: &str) -> Result<Self, Error> {
         Self::discover_with_env(target, |key| env::var(key).ok())
     }
@@ -59,22 +71,21 @@ impl Toolchain {
     {
         let target_cfg = TargetConfig::from_target(target)?;
 
-        if let Some(tc_dir) = get_env("RUSTAUTO_TOOLCHAIN_DIR") {
-            let trimmed = tc_dir.trim();
-            if !trimmed.is_empty() {
-                let root = PathBuf::from(trimmed);
-                let bin_dir = root.join("bin");
-                validate_bin_dir(&bin_dir).map_err(|err| Error::ToolchainNotFound {
-                    details: format!(
-                        "RUSTAUTO_TOOLCHAIN_DIR='{}' is invalid: {err}",
-                        root.display()
-                    ),
-                })?;
-                return Ok(Self {
-                    root_dir: root,
-                    bin_dir,
-                    target: target_cfg,
-                });
+        for &env_var in TOOLCHAIN_ENV_VARS {
+            if let Some(tc_dir) = get_env(env_var) {
+                let trimmed = tc_dir.trim();
+                if !trimmed.is_empty() {
+                    let root = PathBuf::from(trimmed);
+                    let bin_dir = root.join("bin");
+                    validate_bin_dir(&bin_dir).map_err(|err| Error::ToolchainNotFound {
+                        details: format!("{env_var}='{}' is invalid: {err}", root.display()),
+                    })?;
+                    return Ok(Self {
+                        root_dir: root,
+                        bin_dir,
+                        target: target_cfg,
+                    });
+                }
             }
         }
 
@@ -114,10 +125,31 @@ impl Toolchain {
             }
         }
 
+        if let Some(home) = get_env("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                let home_dir = PathBuf::from(trimmed);
+                for candidate in [
+                    home_dir.join(".local").join("rustauto").join("current"),
+                    home_dir.join(".local").join("rustauto"),
+                ] {
+                    let bin_dir = candidate.join("bin");
+                    if bin_dir.join("clang").is_file() {
+                        validate_bin_dir(&bin_dir)?;
+                        return Ok(Self {
+                            root_dir: candidate,
+                            bin_dir,
+                            target: target_cfg,
+                        });
+                    }
+                }
+            }
+        }
+
         Err(Error::ToolchainNotFound {
-            details: "could not locate RustAuto toolchain bin/ directory via RUSTAUTO_TOOLCHAIN_DIR or RUSTC sysroot; \
+            details: "could not locate RustAuto toolchain bin/ directory via RUSTAUTO_TOOLCHAIN_DIR, RUSTAUTO_PREFIX, RUSTAUTO_TOOLCHAIN, RUSTC sysroot, or ~/.local/rustauto/current; \
                       refusing to fall back to host system compilers. \
-                      Set RUSTAUTO_TOOLCHAIN_DIR=/path/to/toolchain or invoke Cargo with the RustAuto toolchain (e.g. 'cargo +rustauto')."
+                      Set RUSTAUTO_TOOLCHAIN_DIR=/path/to/toolchain (or RUSTAUTO_PREFIX / RUSTAUTO_TOOLCHAIN) or invoke Cargo with the RustAuto toolchain (e.g. 'cargo +rustauto')."
                 .to_string(),
         })
     }

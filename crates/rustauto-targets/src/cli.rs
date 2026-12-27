@@ -116,6 +116,24 @@ impl<'a> ArgParser<'a> {
     pub fn is_version_flag(flag: &str) -> bool {
         matches!(flag, "-V" | "--version")
     }
+
+    /// Return whether `flag` is a standard toolchain root alias (`--toolchain-dir` or `--prefix`).
+    pub fn is_toolchain_dir_flag(flag: &str) -> bool {
+        matches!(flag, "--toolchain-dir" | "--prefix")
+    }
+
+    /// Consume the directory path for a `--toolchain-dir` or `--prefix` option flag.
+    pub fn take_toolchain_dir(
+        &mut self,
+        flag: &str,
+        inline_value: Option<&'a str>,
+    ) -> Result<PathBuf, String> {
+        let val = self.take_value(flag, inline_value, Some("<dir>"))?;
+        if val.trim().is_empty() {
+            return Err(format!("empty value for {flag} (expected <dir>)"));
+        }
+        Ok(PathBuf::from(val))
+    }
 }
 
 /// Format a standard `<tool> <version>` line.
@@ -315,5 +333,57 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn toolchain_dir_flag_helper_accepts_both_aliases() {
+        assert!(ArgParser::is_toolchain_dir_flag("--toolchain-dir"));
+        assert!(ArgParser::is_toolchain_dir_flag("--prefix"));
+        assert!(!ArgParser::is_toolchain_dir_flag("--root"));
+
+        let args = svec(&[
+            "--toolchain-dir",
+            "/opt/tc1",
+            "--prefix=/opt/tc2",
+            "--toolchain-dir=/opt/tc3",
+            "--prefix",
+            "/opt/tc4",
+        ]);
+        let mut p = ArgParser::new(&args);
+
+        let mut parsed = Vec::new();
+        while let Some(tok) = p.next_token() {
+            match tok {
+                ArgToken::Flag { name, inline_value } if ArgParser::is_toolchain_dir_flag(name) => {
+                    parsed.push(p.take_toolchain_dir(name, inline_value).unwrap());
+                }
+                other => panic!("unexpected token: {other:?}"),
+            }
+        }
+        assert_eq!(
+            parsed,
+            vec![
+                PathBuf::from("/opt/tc1"),
+                PathBuf::from("/opt/tc2"),
+                PathBuf::from("/opt/tc3"),
+                PathBuf::from("/opt/tc4"),
+            ]
+        );
+
+        let missing = svec(&["--prefix"]);
+        let mut pm = ArgParser::new(&missing);
+        let _ = pm.next_token();
+        assert_eq!(
+            pm.take_toolchain_dir("--prefix", None),
+            Err("missing value for --prefix (expected <dir>)".to_string())
+        );
+
+        let empty = svec(&["--toolchain-dir="]);
+        let mut pe = ArgParser::new(&empty);
+        let _ = pe.next_token();
+        assert_eq!(
+            pe.take_toolchain_dir("--toolchain-dir", Some("")),
+            Err("empty value for --toolchain-dir (expected <dir>)".to_string())
+        );
     }
 }

@@ -8,13 +8,17 @@ use rustauto_qemu_runner::{
     run_tricore_elf_for_machine_with_rtt, run_tricore_elf_gdb_for_machine,
 };
 use rustauto_targets::Architecture;
-use rustauto_targets::cli::{ArgParser, ArgToken, EXIT_ERROR, EXIT_OK, EXIT_USAGE};
+use rustauto_targets::cli::{
+    ArgParser, ArgToken, EXIT_ERROR, EXIT_OK, EXIT_USAGE, print_arg_error,
+};
 use std::env;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::process;
 
+const TOOL_NAME: &str = "rustauto-runner";
+const USAGE_LINE: &str = "rustauto-runner [OPTIONS] <ELF_PATH>";
 const DEFAULT_TIMEOUT_MS: u64 = 5000;
 const DEFAULT_HALT_SYMBOL: &str = "_halt";
 
@@ -637,7 +641,7 @@ fn main() {
             }
         },
         Err(err) => {
-            eprintln!("ERROR: {err}");
+            print_arg_error(TOOL_NAME, &err, USAGE_LINE);
             process::exit(EXIT_USAGE);
         }
     }

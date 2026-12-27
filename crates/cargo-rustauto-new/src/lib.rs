@@ -2,7 +2,10 @@ pub mod templates;
 
 use rustauto_targets::Architecture;
 use rustauto_targets::catalog::{CatalogTarget, TARGET_CATALOG, lookup_target};
-use rustauto_targets::cli::{ArgParser, ArgToken};
+use rustauto_targets::cli::{ArgParser, ArgToken, discover_repo_root};
+use rustauto_targets::toolchain::{
+    ToolchainDiscoveryContext, ToolchainSource, discover_toolchain_root_with_env, is_toolchain_root,
+};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -217,12 +220,8 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
                 let val = parser.take_value("--name", inline_value, Some("<name>"))?;
                 package_name = Some(val.to_string());
             }
-            ArgToken::Flag {
-                name: flag @ ("--prefix" | "--toolchain-dir"),
-                inline_value,
-            } => {
-                let val = parser.take_value(flag, inline_value, Some("<dir>"))?;
-                prefix = Some(PathBuf::from(val));
+            ArgToken::Flag { name, inline_value } if ArgParser::is_toolchain_dir_flag(name) => {
+                prefix = Some(parser.take_toolchain_dir(name, inline_value)?);
             }
             ArgToken::Flag {
                 name: "--rustup-toolchain",
@@ -393,9 +392,14 @@ pub fn resolve_board(
     }
 }
 
-fn assets_from_prefix(prefix: &Path) -> Option<ResolvedAssets> {
+fn has_prefix_assets(prefix: &Path) -> bool {
     let share = prefix.join("share").join("rustauto");
-    if share.join("bsp").is_dir() || share.join("crates").is_dir() || share.join("cmake").is_dir() {
+    share.join("bsp").is_dir() || share.join("crates").is_dir() || share.join("cmake").is_dir()
+}
+
+fn assets_from_prefix(prefix: &Path) -> Option<ResolvedAssets> {
+    if has_prefix_assets(prefix) {
+        let share = prefix.join("share").join("rustauto");
         return Some(ResolvedAssets {
             prefix_dir: prefix.to_path_buf(),
             bsp_dir: share.join("bsp"),
@@ -409,13 +413,13 @@ fn assets_from_prefix(prefix: &Path) -> Option<ResolvedAssets> {
 fn assets_from_repo_root(
     root: &Path,
     rustauto_home: Option<&Path>,
-    home: Option<&Path>,
+    home_dir: Option<&Path>,
 ) -> Option<ResolvedAssets> {
     if root.join("bsp").is_dir() && root.join("crates").join("rustauto-cc").is_dir() {
         let prefix_dir = if root.join("build").join("toolchain").is_dir() {
             root.join("build").join("toolchain")
         } else {
-            default_home_prefix_from(rustauto_home, home)
+            default_home_prefix_from(rustauto_home, home_dir)
         };
         return Some(ResolvedAssets {
             prefix_dir,
@@ -446,43 +450,63 @@ fn default_home_prefix_from(rustauto_home: Option<&Path>, home: Option<&Path>) -
     if current.is_dir() {
         return current;
     }
-    if assets_from_prefix(&base).is_some() {
+    if has_prefix_assets(&base) {
         return base;
     }
     current
 }
 
-fn discover_assets_with_env<F>(explicit_prefix: Option<&Path>, get_env: F) -> ResolvedAssets
-where
-    F: Fn(&str) -> Option<OsString>,
-{
-    let env_prefixes = [
-        get_env("RUSTAUTO_PREFIX").map(PathBuf::from),
-        get_env("RUSTAUTO_TOOLCHAIN_DIR").map(PathBuf::from),
-    ];
-    let rustauto_home = get_env("RUSTAUTO_HOME").map(PathBuf::from);
-    let home = get_env("HOME").map(PathBuf::from);
-    discover_assets_with(
-        explicit_prefix,
-        &env_prefixes,
-        None,
-        rustauto_home.as_deref(),
-        home.as_deref(),
-        None,
-    )
+pub fn discover_assets(explicit_prefix: Option<&Path>) -> ResolvedAssets {
+    let current_exe = env::current_exe().ok();
+    let current_dir = env::current_dir().ok();
+    let home_dir = env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let ctx = ToolchainDiscoveryContext {
+        explicit: explicit_prefix,
+        current_exe: current_exe.as_deref(),
+        current_dir: current_dir.as_deref(),
+        home_dir: home_dir.as_deref(),
+    };
+    discover_assets_with_env(&ctx, |key| env::var(key).ok())
 }
 
-fn discover_assets_with(
-    explicit_prefix: Option<&Path>,
-    env_prefixes: &[Option<PathBuf>],
-    exe_path: Option<&Path>,
-    rustauto_home: Option<&Path>,
-    home: Option<&Path>,
-    cwd: Option<&Path>,
-) -> ResolvedAssets {
-    if let Some(p) = explicit_prefix {
-        let abs = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+pub fn discover_assets_with_env<F>(
+    ctx: &ToolchainDiscoveryContext<'_>,
+    get_env: F,
+) -> ResolvedAssets
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let rustauto_home = get_env("RUSTAUTO_HOME")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let tc_ctx = if rustauto_home.is_some() {
+        ToolchainDiscoveryContext {
+            home_dir: None,
+            ..*ctx
+        }
+    } else {
+        *ctx
+    };
+    if let Ok(resolved) = discover_toolchain_root_with_env(&tc_ctx, &get_env, |path, source| {
+        matches!(
+            source,
+            ToolchainSource::CliFlag | ToolchainSource::EnvVar(_)
+        ) || has_prefix_assets(path)
+            || (source == ToolchainSource::RepoBuildToolchain && is_toolchain_root(path))
+    }) {
+        let abs = fs::canonicalize(&resolved.root).unwrap_or(resolved.root);
         if let Some(found) = assets_from_prefix(&abs) {
+            return found;
+        }
+        if resolved.source == ToolchainSource::RepoBuildToolchain
+            && let Some(cwd) = ctx.current_dir
+            && let Ok(repo_root) = discover_repo_root(cwd)
+            && let Some(found) =
+                assets_from_repo_root(&repo_root, rustauto_home.as_deref(), ctx.home_dir)
+        {
             return found;
         }
         let share = abs.join("share").join("rustauto");
@@ -494,41 +518,31 @@ fn discover_assets_with(
         };
     }
 
-    for env_prefix in env_prefixes.iter().flatten() {
-        if !env_prefix.as_os_str().is_empty() {
-            let abs = fs::canonicalize(env_prefix).unwrap_or_else(|_| env_prefix.clone());
-            if let Some(found) = assets_from_prefix(&abs) {
-                return found;
-            }
+    let env_home = get_env("HOME")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let effective_home = ctx.home_dir.or(env_home.as_deref());
+
+    if let Some(ref rh) = rustauto_home {
+        let rh_cur = rh.join("current");
+        if let Some(found) = assets_from_prefix(&rh_cur) {
+            return found;
+        }
+        if let Some(found) = assets_from_prefix(rh) {
+            return found;
         }
     }
 
-    if let Some(exe) = exe_path
-        && let Some(bin_dir) = exe.parent()
-        && let Some(prefix_candidate) = bin_dir.parent()
-        && let Some(found) = assets_from_prefix(prefix_candidate)
+    if let Some(cwd) = ctx.current_dir
+        && let Ok(repo_root) = discover_repo_root(cwd)
+        && let Some(found) =
+            assets_from_repo_root(&repo_root, rustauto_home.as_deref(), effective_home)
     {
         return found;
     }
 
-    let base_home = rustauto_home_dir_from(rustauto_home, home);
-    let current_home = base_home.join("current");
-    if let Some(found) = assets_from_prefix(&current_home) {
-        return found;
-    }
-    if let Some(found) = assets_from_prefix(&base_home) {
-        return found;
-    }
-
-    if let Some(cwd) = cwd {
-        for ancestor in cwd.ancestors() {
-            if let Some(found) = assets_from_repo_root(ancestor, rustauto_home, home) {
-                return found;
-            }
-        }
-    }
-
-    let home_prefix = default_home_prefix_from(rustauto_home, home);
+    let home_prefix = default_home_prefix_from(rustauto_home.as_deref(), effective_home);
     let share = home_prefix.join("share").join("rustauto");
     ResolvedAssets {
         prefix_dir: home_prefix,
@@ -536,25 +550,6 @@ fn discover_assets_with(
         cmake_dir: share.join("cmake"),
         crates_dir: share.join("crates"),
     }
-}
-
-pub fn discover_assets(explicit_prefix: Option<&Path>) -> ResolvedAssets {
-    let env_prefixes = [
-        env::var_os("RUSTAUTO_PREFIX").map(PathBuf::from),
-        env::var_os("RUSTAUTO_TOOLCHAIN_DIR").map(PathBuf::from),
-    ];
-    let exe_path = env::current_exe().ok();
-    let rustauto_home = env::var_os("RUSTAUTO_HOME").map(PathBuf::from);
-    let home = env::var_os("HOME").map(PathBuf::from);
-    let cwd = env::current_dir().ok();
-    discover_assets_with(
-        explicit_prefix,
-        &env_prefixes,
-        exe_path.as_deref(),
-        rustauto_home.as_deref(),
-        home.as_deref(),
-        cwd.as_deref(),
-    )
 }
 
 fn check_destination_dir(dest: &Path, force: bool) -> Result<(), String> {
@@ -662,17 +657,36 @@ where
     if let Some(prefix) = cfg.prefix.as_deref() {
         validate_no_control_chars_path("--prefix", prefix)?;
     } else {
-        for env_key in ["RUSTAUTO_PREFIX", "RUSTAUTO_TOOLCHAIN_DIR"] {
+        for env_key in [
+            "RUSTAUTO_PREFIX",
+            "RUSTAUTO_TOOLCHAIN_DIR",
+            "RUSTAUTO_TOOLCHAIN",
+            "RUSTAUTO_HOME",
+        ] {
             if let Some(val) = get_env(env_key)
                 && !val.is_empty()
             {
                 validate_no_control_chars_path(env_key, Path::new(&val))?;
             }
         }
+        if let Some(val) = get_env("HOME")
+            && !val.is_empty()
+        {
+            validate_no_control_chars_path("resolved prefix_dir (HOME)", Path::new(&val))?;
+        }
     }
 
     check_destination_dir(&cfg.project_dir, cfg.force)?;
-    let assets = discover_assets_with_env(cfg.prefix.as_deref(), get_env);
+    let current_exe = env::current_exe().ok();
+    let current_dir = env::current_dir().ok();
+    let home_dir = get_env("HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let ctx = ToolchainDiscoveryContext {
+        explicit: cfg.prefix.as_deref(),
+        current_exe: current_exe.as_deref(),
+        current_dir: current_dir.as_deref(),
+        home_dir: home_dir.as_deref(),
+    };
+    let assets = discover_assets_with_env(&ctx, |k| get_env(k).and_then(|v| v.into_string().ok()));
     validate_resolved_assets(&assets)?;
 
     let rustauto_cc_dep = if cfg.template == TemplateKind::CFfi {
@@ -1479,6 +1493,37 @@ mod tests {
         assert!(!dest_home.exists());
     }
 
+    fn discover_assets_with(
+        explicit_prefix: Option<&Path>,
+        env_prefixes: &[Option<PathBuf>],
+        exe_path: Option<&Path>,
+        rustauto_home: Option<&Path>,
+        home: Option<&Path>,
+        cwd: Option<&Path>,
+    ) -> ResolvedAssets {
+        let ctx = ToolchainDiscoveryContext {
+            explicit: explicit_prefix,
+            current_exe: exe_path,
+            current_dir: cwd,
+            home_dir: home,
+        };
+        let p0 = env_prefixes
+            .first()
+            .and_then(|o| o.as_deref())
+            .and_then(|p| p.to_str());
+        let p1 = env_prefixes
+            .get(1)
+            .and_then(|o| o.as_deref())
+            .and_then(|p| p.to_str());
+        let rh = rustauto_home.and_then(|p| p.to_str());
+        discover_assets_with_env(&ctx, |k| match k {
+            "RUSTAUTO_PREFIX" => p0.map(str::to_string),
+            "RUSTAUTO_TOOLCHAIN_DIR" => p1.map(str::to_string),
+            "RUSTAUTO_HOME" => rh.map(str::to_string),
+            _ => None,
+        })
+    }
+
     #[test]
     fn discover_assets_prefers_current_prefix_over_legacy_home() {
         let root = temp_dir("discover_current");
@@ -1830,6 +1875,61 @@ mod tests {
         assert!(cm_steps.contains("-DRUSTAUTO_CPU=tc49x"));
         assert!(cm_steps.contains("cmake --build build"));
         assert!(cm_steps.contains("rustauto-runner --cpu tc49x build/cpp_ecu.elf"));
+    }
+
+    #[test]
+    fn discover_assets_follows_shared_toolchain_precedence() {
+        let root = temp_dir("asset_precedence");
+        let env_dir = make_mock_prefix(&root.join("env_dir"));
+        let env_prefix = make_mock_prefix(&root.join("env_prefix"));
+        let env_tc = make_mock_prefix(&root.join("env_tc"));
+        let home = root.join("home");
+        let home_current = home.join(".local/rustauto/current");
+        let home_default = home.join(".local/rustauto");
+        fs::create_dir_all(home_current.join("share/rustauto/bsp")).unwrap();
+        fs::create_dir_all(home_default.join("share/rustauto/bsp")).unwrap();
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+
+        let ctx = ToolchainDiscoveryContext {
+            explicit: None,
+            current_exe: None,
+            current_dir: Some(&outside),
+            home_dir: Some(&home),
+        };
+
+        // 1. RUSTAUTO_TOOLCHAIN_DIR beats RUSTAUTO_PREFIX and RUSTAUTO_TOOLCHAIN.
+        let a1 = discover_assets_with_env(&ctx, |k| match k {
+            "RUSTAUTO_TOOLCHAIN_DIR" => Some(env_dir.display().to_string()),
+            "RUSTAUTO_PREFIX" => Some(env_prefix.display().to_string()),
+            "RUSTAUTO_TOOLCHAIN" => Some(env_tc.display().to_string()),
+            _ => None,
+        });
+        assert_eq!(a1.prefix_dir, fs::canonicalize(&env_dir).unwrap());
+
+        // 2. RUSTAUTO_PREFIX beats RUSTAUTO_TOOLCHAIN.
+        let a2 = discover_assets_with_env(&ctx, |k| match k {
+            "RUSTAUTO_PREFIX" => Some(env_prefix.display().to_string()),
+            "RUSTAUTO_TOOLCHAIN" => Some(env_tc.display().to_string()),
+            _ => None,
+        });
+        assert_eq!(a2.prefix_dir, fs::canonicalize(&env_prefix).unwrap());
+
+        // 3. RUSTAUTO_TOOLCHAIN beats ~/.local/rustauto/current.
+        let a3 = discover_assets_with_env(&ctx, |k| match k {
+            "RUSTAUTO_TOOLCHAIN" => Some(env_tc.display().to_string()),
+            _ => None,
+        });
+        assert_eq!(a3.prefix_dir, fs::canonicalize(&env_tc).unwrap());
+
+        // 4. ~/.local/rustauto/current beats ~/.local/rustauto.
+        let a4 = discover_assets_with_env(&ctx, |_| None);
+        assert_eq!(a4.prefix_dir, fs::canonicalize(&home_current).unwrap());
+
+        // 5. ~/.local/rustauto is used when current is absent.
+        fs::remove_dir_all(&home_current).unwrap();
+        let a5 = discover_assets_with_env(&ctx, |_| None);
+        assert_eq!(a5.prefix_dir, fs::canonicalize(&home_default).unwrap());
 
         let _ = fs::remove_dir_all(&root);
     }

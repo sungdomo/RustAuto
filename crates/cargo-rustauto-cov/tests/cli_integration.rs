@@ -330,7 +330,7 @@ fn profraw_dir_empty_and_corrupt_fail_before_llvm_profdata_and_threshold_failure
         ])
         .output()
         .unwrap();
-    assert_eq!(out_empty.status.code(), Some(2));
+    assert_eq!(out_empty.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&out_empty.stderr).contains("no .profraw files found"),
         "stderr={}",
@@ -354,7 +354,7 @@ fn profraw_dir_empty_and_corrupt_fail_before_llvm_profdata_and_threshold_failure
         ])
         .output()
         .unwrap();
-    assert_eq!(out_corrupt.status.code(), Some(2));
+    assert_eq!(out_corrupt.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&out_corrupt.stderr).contains("invalid LLVM Raw Profile magic"),
         "stderr={}",
@@ -534,7 +534,7 @@ fn rh850_preflight_fails_before_cargo_and_allows_build_only_and_profraw() {
         ])
         .output()
         .unwrap();
-    assert_eq!(out_preflight.status.code(), Some(2));
+    assert_eq!(out_preflight.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out_preflight.stderr);
     assert!(
         stderr.contains("upstream QEMU does not ship an RH850 CPU emulator"),
@@ -663,7 +663,7 @@ fn qemu_bin_failing_mock_exits_fast_with_stderr_and_missing_bin_prints_guidance(
         .output()
         .unwrap();
     let elapsed = start.elapsed();
-    assert_eq!(out_fail.status.code(), Some(2));
+    assert_eq!(out_fail.status.code(), Some(1));
     assert!(
         elapsed < Duration::from_millis(250),
         "expected failing mock QEMU to exit in <250ms, took {elapsed:?}"
@@ -693,7 +693,7 @@ fn qemu_bin_failing_mock_exits_fast_with_stderr_and_missing_bin_prints_guidance(
         ])
         .output()
         .unwrap();
-    assert_eq!(out_missing.status.code(), Some(2));
+    assert_eq!(out_missing.status.code(), Some(1));
     let stderr_missing = String::from_utf8_lossy(&out_missing.stderr);
     assert!(
         stderr_missing.contains(missing_bin.to_str().unwrap()),
@@ -702,6 +702,121 @@ fn qemu_bin_failing_mock_exits_fast_with_stderr_and_missing_bin_prints_guidance(
     assert!(
         stderr_missing.contains("--qemu-bin"),
         "expected recovery guidance in stderr:\n{stderr_missing}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn prefix_alias_env_precedence_and_fail_closed_outside_repo() {
+    let tmp = env::temp_dir().join("rustauto_cov_cli_discovery_test");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let empty_home = tmp.join("empty_home");
+    let outside_dir = tmp.join("outside");
+    fs::create_dir_all(&empty_home).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    let elf = tmp.join("app.elf");
+    fs::write(&elf, b"\x7fELFmock").unwrap();
+    let profraw = tmp.join("run.profraw");
+    fs::write(&profraw, make_valid_profraw()).unwrap();
+
+    // 1. Running outside the source tree with no configured toolchain fails closed with exit code 1.
+    let out_missing = Command::new(bin_path())
+        .current_dir(&outside_dir)
+        .env_remove("RUSTAUTO_TOOLCHAIN_DIR")
+        .env_remove("RUSTAUTO_PREFIX")
+        .env_remove("RUSTAUTO_TOOLCHAIN")
+        .env("HOME", &empty_home)
+        .args([
+            "--elf",
+            elf.to_str().unwrap(),
+            "--profraw",
+            profraw.to_str().unwrap(),
+            "--runner",
+            "none",
+            "--out-dir",
+            tmp.join("out_missing").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_missing.status.code(),
+        Some(1),
+        "stderr={}",
+        String::from_utf8_lossy(&out_missing.stderr)
+    );
+    let stderr_missing = String::from_utf8_lossy(&out_missing.stderr);
+    assert!(
+        stderr_missing.contains("could not locate a RustAuto toolchain root"),
+        "stderr={stderr_missing}"
+    );
+    assert!(
+        stderr_missing.contains("RUSTAUTO_TOOLCHAIN_DIR"),
+        "stderr={stderr_missing}"
+    );
+
+    // 2. --prefix alias resolves identically to --toolchain-dir.
+    let tc_prefix = create_mock_toolchain(&tmp.join("tc_prefix"), "100.00");
+    let out_prefix = Command::new(bin_path())
+        .current_dir(&outside_dir)
+        .env_remove("RUSTAUTO_TOOLCHAIN_DIR")
+        .env_remove("RUSTAUTO_PREFIX")
+        .env_remove("RUSTAUTO_TOOLCHAIN")
+        .env("HOME", &empty_home)
+        .args([
+            "--elf",
+            elf.to_str().unwrap(),
+            "--profraw",
+            profraw.to_str().unwrap(),
+            "--runner",
+            "none",
+            "--prefix",
+            tc_prefix.to_str().unwrap(),
+            "--out-dir",
+            tmp.join("out_prefix").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_prefix.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_prefix.stdout),
+        String::from_utf8_lossy(&out_prefix.stderr)
+    );
+
+    // 3. RUSTAUTO_TOOLCHAIN_DIR beats RUSTAUTO_PREFIX and RUSTAUTO_TOOLCHAIN.
+    let tc_pass = create_mock_toolchain(&tmp.join("tc_pass"), "100.00");
+    let tc_fail = create_mock_toolchain(&tmp.join("tc_fail"), "50.00");
+    let out_env_order = Command::new(bin_path())
+        .current_dir(&outside_dir)
+        .env("RUSTAUTO_TOOLCHAIN_DIR", &tc_pass)
+        .env("RUSTAUTO_PREFIX", &tc_fail)
+        .env("RUSTAUTO_TOOLCHAIN", &tc_fail)
+        .env("HOME", &empty_home)
+        .args([
+            "--elf",
+            elf.to_str().unwrap(),
+            "--profraw",
+            profraw.to_str().unwrap(),
+            "--runner",
+            "none",
+            "--out-dir",
+            tmp.join("out_env_order").to_str().unwrap(),
+            "--min-mcdc",
+            "100.0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_env_order.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_env_order.stdout),
+        String::from_utf8_lossy(&out_env_order.stderr)
     );
 
     let _ = fs::remove_dir_all(&tmp);

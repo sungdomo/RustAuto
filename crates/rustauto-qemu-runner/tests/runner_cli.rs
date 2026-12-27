@@ -1241,3 +1241,24 @@ fn runner_gdb_rejects_injected_targets_and_symbols_before_spawning_gdb() {
         assert!(script.contains(&format!("break {symbol}")), "{script}");
     }
 }
+
+#[test]
+fn runner_invalid_flag_uses_shared_print_arg_error_and_exits_two() {
+    let bin = env!("CARGO_BIN_EXE_rustauto-runner");
+    let out = Command::new(bin).arg("--unknown-flag").output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("rustauto-runner: error:"),
+        "expected standardized error header, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("Usage: rustauto-runner [OPTIONS] <ELF_PATH>"),
+        "expected Usage line, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("Try 'rustauto-runner --help' for more information."),
+        "expected help hint, got:\n{stderr}"
+    );
+}

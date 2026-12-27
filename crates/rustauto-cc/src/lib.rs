@@ -323,6 +323,74 @@ mod tests {
     }
 
     #[test]
+    fn discovers_toolchain_env_precedence_and_home_current() {
+        let tmp = TempDir::new("discover-precedence");
+        let tc_dir = tmp.path().join("tc_dir");
+        let tc_prefix = tmp.path().join("tc_prefix");
+        let tc_env = tmp.path().join("tc_env");
+        let home = tmp.path().join("home");
+        let home_current = home.join(".local/rustauto/current");
+        let home_default = home.join(".local/rustauto");
+        let log_file = tmp.path().join("calls.log");
+
+        for dir in [&tc_dir, &tc_prefix, &tc_env, &home_current, &home_default] {
+            make_mock_toolchain(dir, &log_file);
+        }
+
+        // 1. RUSTAUTO_TOOLCHAIN_DIR wins over RUSTAUTO_PREFIX and RUSTAUTO_TOOLCHAIN.
+        let resolved =
+            Toolchain::discover_with_env("tricore-tc162-unknown-none-eabi", |k| match k {
+                "RUSTAUTO_TOOLCHAIN_DIR" => Some(tc_dir.display().to_string()),
+                "RUSTAUTO_PREFIX" => Some(tc_prefix.display().to_string()),
+                "RUSTAUTO_TOOLCHAIN" => Some(tc_env.display().to_string()),
+                "HOME" => Some(home.display().to_string()),
+                _ => None,
+            })
+            .expect("RUSTAUTO_TOOLCHAIN_DIR");
+        assert_eq!(resolved.root_dir(), tc_dir);
+
+        // 2. RUSTAUTO_PREFIX wins over RUSTAUTO_TOOLCHAIN.
+        let resolved =
+            Toolchain::discover_with_env("tricore-tc162-unknown-none-eabi", |k| match k {
+                "RUSTAUTO_PREFIX" => Some(tc_prefix.display().to_string()),
+                "RUSTAUTO_TOOLCHAIN" => Some(tc_env.display().to_string()),
+                "HOME" => Some(home.display().to_string()),
+                _ => None,
+            })
+            .expect("RUSTAUTO_PREFIX");
+        assert_eq!(resolved.root_dir(), tc_prefix);
+
+        // 3. RUSTAUTO_TOOLCHAIN wins over ~/.local/rustauto/current.
+        let resolved =
+            Toolchain::discover_with_env("tricore-tc162-unknown-none-eabi", |k| match k {
+                "RUSTAUTO_TOOLCHAIN" => Some(tc_env.display().to_string()),
+                "HOME" => Some(home.display().to_string()),
+                _ => None,
+            })
+            .expect("RUSTAUTO_TOOLCHAIN");
+        assert_eq!(resolved.root_dir(), tc_env);
+
+        // 4. ~/.local/rustauto/current wins over ~/.local/rustauto.
+        let resolved =
+            Toolchain::discover_with_env("tricore-tc162-unknown-none-eabi", |k| match k {
+                "HOME" => Some(home.display().to_string()),
+                _ => None,
+            })
+            .expect("~/.local/rustauto/current");
+        assert_eq!(resolved.root_dir(), home_current);
+
+        // 5. ~/.local/rustauto is used when current is absent.
+        fs::remove_dir_all(&home_current).unwrap();
+        let resolved =
+            Toolchain::discover_with_env("tricore-tc162-unknown-none-eabi", |k| match k {
+                "HOME" => Some(home.display().to_string()),
+                _ => None,
+            })
+            .expect("~/.local/rustauto");
+        assert_eq!(resolved.root_dir(), home_default);
+    }
+
+    #[test]
     fn build_invokes_clang_clangxx_and_llvm_ar_with_expected_flags() {
         let tmp = TempDir::new("build");
         let tc_root = tmp.path().join("tc");
