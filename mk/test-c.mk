@@ -155,6 +155,17 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 		fi; \
 		grep -q "maybe" "$$root/sc-cli-bad-$$tag.log"; \
 	done; \
+	mkdir -p "$$root/installed-prefix/share/rustauto/cmake" "$$root/installed-prefix/bin"; \
+	cp "$(CURDIR)"/cmake/*.cmake "$$root/installed-prefix/share/rustauto/cmake/"; \
+	cp "$$root/mock-tc/bin/"* "$$root/installed-prefix/bin/"; \
+	env -u RUSTAUTO_TOOLCHAIN_DIR -u RUSTAUTO_HOME cmake -S "$$root/probe-none" -B "$$root/ok-installed-prefix" \
+		-DCMAKE_TOOLCHAIN_FILE="$$root/installed-prefix/share/rustauto/cmake/tricore-rustauto.cmake" >/dev/null; \
+	grep -qx "RUSTAUTO_TOOLCHAIN_DIR:PATH=$$root/installed-prefix" "$$root/ok-installed-prefix/CMakeCache.txt"; \
+	mkdir -p "$$root/home-root/current/bin"; \
+	cp "$$root/mock-tc/bin/"* "$$root/home-root/current/bin/"; \
+	env -u RUSTAUTO_TOOLCHAIN_DIR RUSTAUTO_HOME="$$root/home-root" cmake -S "$$root/probe-none" -B "$$root/ok-rustauto-home" \
+		-DCMAKE_TOOLCHAIN_FILE="$$root/standalone-cmake/tricore-rustauto.cmake" >/dev/null; \
+	grep -qx "RUSTAUTO_TOOLCHAIN_DIR:PATH=$$root/home-root/current" "$$root/ok-rustauto-home/CMakeCache.txt"; \
 	printf 'cmake_minimum_required(VERSION 3.20)\nproject(probe_stack LANGUAGES C)\ninclude("$${STACK_CHECK_MODULE}")\nadd_executable(probe_app main.c)\nif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BAD_KW")\n  rustauto_add_stack_check(probe_app MAX_STACKS 2048)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MISSING_VAL")\n  rustauto_add_stack_check(probe_app MAX_STACK)\nelse()\n  rustauto_add_stack_check(probe_app MAX_STACK 2048 MAX_CSA 16 INDIRECT_CALLS bounds.txt)\nendif()\n' > "$$root/probe-stack/CMakeLists.txt"; \
 	RUSTAUTO_STACK_ANALYZER="$$root/custom-analyzer" cmake -S "$$root/probe-stack" -B "$$root/env-inrepo" \
 		-DSTACK_CHECK_MODULE="$(CURDIR)/cmake/rustauto-stack-check.cmake" >/dev/null; \

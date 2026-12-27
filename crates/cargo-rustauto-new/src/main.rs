@@ -1,4 +1,6 @@
-use cargo_rustauto_new::{CliAction, parse_cli_args, scaffold_project, usage_text};
+use cargo_rustauto_new::{
+    CliAction, parse_cli_args, render_next_steps, scaffold_project, usage_text,
+};
 use rustauto_targets::cli::{
     EXIT_ERROR, EXIT_OK, EXIT_USAGE, print_arg_error, print_help, print_version,
 };
@@ -34,6 +36,7 @@ fn main() {
                     "[cargo-rustauto-new] Generated {} file(s).",
                     summary.written_files.len()
                 );
+                println!("{}", render_next_steps(&summary));
                 process::exit(EXIT_OK);
             }
             Err(err) => {

@@ -1,5 +1,6 @@
 pub mod templates;
 
+use rustauto_targets::Architecture;
 use rustauto_targets::catalog::{CatalogTarget, TARGET_CATALOG, lookup_target};
 use rustauto_targets::cli::{ArgParser, ArgToken};
 use std::env;
@@ -79,7 +80,7 @@ pub struct CliConfig {
     pub package_name: Option<String>,
     pub target: Option<String>,
     pub template: TemplateKind,
-    pub board: BoardMode,
+    pub board: Option<BoardMode>,
     pub cpu: Option<String>,
     pub prefix: Option<PathBuf>,
     pub rustup_toolchain: String,
@@ -110,6 +111,8 @@ pub struct ScaffoldSummary {
     pub cpu: String,
     pub template: TemplateKind,
     pub board: BoardMode,
+    pub prefix_dir: PathBuf,
+    pub cmake_dir: PathBuf,
     pub written_files: Vec<PathBuf>,
 }
 
@@ -135,12 +138,12 @@ Options:
   -t, --target <TRIPLE>           Target triple (default: tricore-tc162-unknown-none-eabi,
                                   or tricore-tc162-unknown-rustauto-eabi for --template std)
       --template <KIND>           Starter template: nostd, std, c-ffi, cmake-cpp (default: nostd)
-      --board <MODE>              Target board profile: qemu, silicon, ram-hil (default: qemu)
+      --board <MODE>              Target board profile: qemu, silicon, ram-hil (default: qemu for TriCore, silicon for RH850)
       --cpu <CPU>                 Override CPU derivative (validated against target catalog)
       --name <NAME>               Override Cargo package / project name (default: <PATH> basename)
       --prefix <DIR>              RustAuto toolchain prefix containing share/rustauto/
       --toolchain-dir <DIR>       Alias for --prefix
-      --rustup-toolchain <NAME>   Rustup toolchain name for VS Code settings (default: rustauto)
+      --rustup-toolchain <NAME>   Rustup toolchain name for rust-toolchain.toml and VS Code settings (default: rustauto)
       --vendor-crates             Copy companion crates (e.g. rustauto-cc) into project/vendor/
       --force                     Allow scaffolding into a non-empty directory / overwriting files
   -h, --help                      Print this help message
@@ -162,7 +165,7 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
     let mut package_name: Option<String> = None;
     let mut target: Option<String> = None;
     let mut template = TemplateKind::NoStd;
-    let mut board = BoardMode::Qemu;
+    let mut board: Option<BoardMode> = None;
     let mut cpu: Option<String> = None;
     let mut prefix: Option<PathBuf> = None;
     let mut rustup_toolchain = String::from("rustauto");
@@ -198,7 +201,7 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
                 inline_value,
             } => {
                 let val = parser.take_value("--board", inline_value, Some("<mode>"))?;
-                board = BoardMode::parse(val)?;
+                board = Some(BoardMode::parse(val)?);
             }
             ArgToken::Flag {
                 name: "--cpu",
@@ -375,6 +378,21 @@ pub fn validate_resolved_assets(assets: &ResolvedAssets) -> Result<(), String> {
     Ok(())
 }
 
+pub fn resolve_board(
+    target: &CatalogTarget,
+    requested: Option<BoardMode>,
+) -> Result<BoardMode, String> {
+    match (target.arch, requested) {
+        (Architecture::TriCore, None) => Ok(BoardMode::Qemu),
+        (Architecture::Rh850, None) => Ok(BoardMode::Silicon),
+        (Architecture::Rh850, Some(BoardMode::Qemu)) => Err(format!(
+            "board mode 'qemu' is not supported for RH850 target '{}' (QEMU does not support RH850; use '--board silicon' or '--board ram-hil')",
+            target.triple
+        )),
+        (_, Some(mode)) => Ok(mode),
+    }
+}
+
 fn assets_from_prefix(prefix: &Path) -> Option<ResolvedAssets> {
     let share = prefix.join("share").join("rustauto");
     if share.join("bsp").is_dir() || share.join("crates").is_dir() || share.join("cmake").is_dir() {
@@ -388,15 +406,16 @@ fn assets_from_prefix(prefix: &Path) -> Option<ResolvedAssets> {
     None
 }
 
-fn assets_from_repo_root<F>(root: &Path, get_env: &F) -> Option<ResolvedAssets>
-where
-    F: Fn(&str) -> Option<OsString>,
-{
+fn assets_from_repo_root(
+    root: &Path,
+    rustauto_home: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<ResolvedAssets> {
     if root.join("bsp").is_dir() && root.join("crates").join("rustauto-cc").is_dir() {
         let prefix_dir = if root.join("build").join("toolchain").is_dir() {
             root.join("build").join("toolchain")
         } else {
-            default_home_prefix_with_env(get_env)
+            default_home_prefix_from(rustauto_home, home)
         };
         return Some(ResolvedAssets {
             prefix_dir,
@@ -408,25 +427,59 @@ where
     None
 }
 
-fn default_home_prefix_with_env<F>(get_env: &F) -> PathBuf
-where
-    F: Fn(&str) -> Option<OsString>,
-{
-    get_env("HOME")
-        .map(PathBuf::from)
+fn rustauto_home_dir_from(rustauto_home: Option<&Path>, home: Option<&Path>) -> PathBuf {
+    if let Some(dir) = rustauto_home
+        && !dir.as_os_str().is_empty()
+    {
+        return dir.to_path_buf();
+    }
+    home.filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("/usr/local"))
         .join(".local")
         .join("rustauto")
 }
 
-pub fn discover_assets(explicit_prefix: Option<&Path>) -> ResolvedAssets {
-    discover_assets_with_env(explicit_prefix, |k| env::var_os(k))
+fn default_home_prefix_from(rustauto_home: Option<&Path>, home: Option<&Path>) -> PathBuf {
+    let base = rustauto_home_dir_from(rustauto_home, home);
+    let current = base.join("current");
+    if current.is_dir() {
+        return current;
+    }
+    if assets_from_prefix(&base).is_some() {
+        return base;
+    }
+    current
 }
 
 fn discover_assets_with_env<F>(explicit_prefix: Option<&Path>, get_env: F) -> ResolvedAssets
 where
     F: Fn(&str) -> Option<OsString>,
 {
+    let env_prefixes = [
+        get_env("RUSTAUTO_PREFIX").map(PathBuf::from),
+        get_env("RUSTAUTO_TOOLCHAIN_DIR").map(PathBuf::from),
+    ];
+    let rustauto_home = get_env("RUSTAUTO_HOME").map(PathBuf::from);
+    let home = get_env("HOME").map(PathBuf::from);
+    discover_assets_with(
+        explicit_prefix,
+        &env_prefixes,
+        None,
+        rustauto_home.as_deref(),
+        home.as_deref(),
+        None,
+    )
+}
+
+fn discover_assets_with(
+    explicit_prefix: Option<&Path>,
+    env_prefixes: &[Option<PathBuf>],
+    exe_path: Option<&Path>,
+    rustauto_home: Option<&Path>,
+    home: Option<&Path>,
+    cwd: Option<&Path>,
+) -> ResolvedAssets {
     if let Some(p) = explicit_prefix {
         let abs = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         if let Some(found) = assets_from_prefix(&abs) {
@@ -441,19 +494,16 @@ where
         };
     }
 
-    for env_key in ["RUSTAUTO_PREFIX", "RUSTAUTO_TOOLCHAIN_DIR"] {
-        if let Some(val) = get_env(env_key)
-            && !val.is_empty()
-        {
-            let p = PathBuf::from(val);
-            let abs = fs::canonicalize(&p).unwrap_or(p);
+    for env_prefix in env_prefixes.iter().flatten() {
+        if !env_prefix.as_os_str().is_empty() {
+            let abs = fs::canonicalize(env_prefix).unwrap_or_else(|_| env_prefix.clone());
             if let Some(found) = assets_from_prefix(&abs) {
                 return found;
             }
         }
     }
 
-    if let Ok(exe) = env::current_exe()
+    if let Some(exe) = exe_path
         && let Some(bin_dir) = exe.parent()
         && let Some(prefix_candidate) = bin_dir.parent()
         && let Some(found) = assets_from_prefix(prefix_candidate)
@@ -461,19 +511,24 @@ where
         return found;
     }
 
-    let home_prefix = default_home_prefix_with_env(&get_env);
-    if let Some(found) = assets_from_prefix(&home_prefix) {
+    let base_home = rustauto_home_dir_from(rustauto_home, home);
+    let current_home = base_home.join("current");
+    if let Some(found) = assets_from_prefix(&current_home) {
+        return found;
+    }
+    if let Some(found) = assets_from_prefix(&base_home) {
         return found;
     }
 
-    if let Ok(cwd) = env::current_dir() {
+    if let Some(cwd) = cwd {
         for ancestor in cwd.ancestors() {
-            if let Some(found) = assets_from_repo_root(ancestor, &get_env) {
+            if let Some(found) = assets_from_repo_root(ancestor, rustauto_home, home) {
                 return found;
             }
         }
     }
 
+    let home_prefix = default_home_prefix_from(rustauto_home, home);
     let share = home_prefix.join("share").join("rustauto");
     ResolvedAssets {
         prefix_dir: home_prefix,
@@ -481,6 +536,25 @@ where
         cmake_dir: share.join("cmake"),
         crates_dir: share.join("crates"),
     }
+}
+
+pub fn discover_assets(explicit_prefix: Option<&Path>) -> ResolvedAssets {
+    let env_prefixes = [
+        env::var_os("RUSTAUTO_PREFIX").map(PathBuf::from),
+        env::var_os("RUSTAUTO_TOOLCHAIN_DIR").map(PathBuf::from),
+    ];
+    let exe_path = env::current_exe().ok();
+    let rustauto_home = env::var_os("RUSTAUTO_HOME").map(PathBuf::from);
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let cwd = env::current_dir().ok();
+    discover_assets_with(
+        explicit_prefix,
+        &env_prefixes,
+        exe_path.as_deref(),
+        rustauto_home.as_deref(),
+        home.as_deref(),
+        cwd.as_deref(),
+    )
 }
 
 fn check_destination_dir(dest: &Path, force: bool) -> Result<(), String> {
@@ -567,6 +641,7 @@ where
     F: Fn(&str) -> Option<OsString>,
 {
     let (target, cpu) = resolve_target_and_cpu(cfg)?;
+    let board = resolve_board(target, cfg.board)?;
 
     let package_name = match &cfg.package_name {
         Some(n) => n.clone(),
@@ -625,7 +700,8 @@ where
     })?;
 
     let mut written = Vec::new();
-    let bsp = templates::select_bsp(target, cfg.board);
+    let bsp = templates::select_bsp(target, board);
+    let rust_toolchain_toml = templates::render_rust_toolchain_toml(&cfg.rustup_toolchain);
 
     match cfg.template {
         TemplateKind::NoStd => {
@@ -637,15 +713,21 @@ where
             )?;
             write_project_file(
                 &cfg.project_dir,
+                "rust-toolchain.toml",
+                &rust_toolchain_toml,
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
                 ".cargo/config.toml",
-                &templates::render_cargo_config(target, cfg.board, &assets),
+                &templates::render_cargo_config(target, cpu, board, &assets),
                 &mut written,
             )?;
             if bsp.needs_custom_link {
                 write_project_file(
                     &cfg.project_dir,
                     "build.rs",
-                    &templates::render_bsp_build_rs(target, cpu, cfg.board, &assets),
+                    &templates::render_bsp_build_rs(target, cpu, board, &assets),
                     &mut written,
                 )?;
             }
@@ -665,8 +747,14 @@ where
             )?;
             write_project_file(
                 &cfg.project_dir,
+                "rust-toolchain.toml",
+                &rust_toolchain_toml,
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
                 ".cargo/config.toml",
-                &templates::render_cargo_config(target, cfg.board, &assets),
+                &templates::render_cargo_config(target, cpu, board, &assets),
                 &mut written,
             )?;
             write_project_file(
@@ -695,14 +783,20 @@ where
             )?;
             write_project_file(
                 &cfg.project_dir,
+                "rust-toolchain.toml",
+                &rust_toolchain_toml,
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
                 ".cargo/config.toml",
-                &templates::render_cargo_config(target, cfg.board, &assets),
+                &templates::render_cargo_config(target, cpu, board, &assets),
                 &mut written,
             )?;
             write_project_file(
                 &cfg.project_dir,
                 "build.rs",
-                &templates::render_c_ffi_build_rs(target, cpu, cfg.board, &assets),
+                &templates::render_c_ffi_build_rs(target, cpu, board, &assets),
                 &mut written,
             )?;
             write_project_file(
@@ -769,6 +863,12 @@ where
             )?;
             write_project_file(
                 &cfg.project_dir,
+                "rust_dsp/rust-toolchain.toml",
+                &rust_toolchain_toml,
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
                 "rust_dsp/cbindgen.toml",
                 &templates::render_rust_dsp_cbindgen_toml(&package_name),
                 &mut written,
@@ -797,19 +897,19 @@ where
     write_project_file(
         &cfg.project_dir,
         ".vscode/launch.json",
-        &templates::render_vscode_launch(&package_name, target, cpu, cfg.template, cfg.board),
+        &templates::render_vscode_launch(&package_name, target, cpu, cfg.template, board),
         &mut written,
     )?;
     write_project_file(
         &cfg.project_dir,
         "debug.cmm",
-        &templates::render_debug_cmm(&package_name, target, cfg.template, cfg.board),
+        &templates::render_debug_cmm(&package_name, target, cfg.template, board),
         &mut written,
     )?;
     write_project_file(
         &cfg.project_dir,
         ".gdbinit",
-        &templates::render_gdbinit(&package_name, target, cfg.template, cfg.board),
+        &templates::render_gdbinit(&package_name, target, cfg.template, board),
         &mut written,
     )?;
     write_project_file(
@@ -825,9 +925,66 @@ where
         target_triple: target.triple.to_string(),
         cpu: cpu.to_string(),
         template: cfg.template,
-        board: cfg.board,
+        board,
+        prefix_dir: assets.prefix_dir,
+        cmake_dir: assets.cmake_dir,
         written_files: written,
     })
+}
+
+fn format_shell_path(path: &Path) -> String {
+    let raw = path.display().to_string();
+    if raw.chars().any(char::is_whitespace) {
+        format!("\"{}\"", raw.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        raw
+    }
+}
+
+pub fn render_next_steps(summary: &ScaffoldSummary) -> String {
+    let cd_path = format_shell_path(&summary.project_dir);
+    let mut lines = vec!["Next steps:".to_string(), format!("  cd {cd_path}")];
+
+    match summary.template {
+        TemplateKind::NoStd | TemplateKind::Std | TemplateKind::CFfi => {
+            lines.push("  cargo build".to_string());
+            if summary.board == BoardMode::Qemu {
+                lines.push("  cargo run".to_string());
+            } else {
+                lines.push(format!(
+                    "  # Flash or debug target/{}/debug/{} with debug.cmm (TRACE32) or .gdbinit (gdb-multiarch)",
+                    summary.target_triple, summary.package_name
+                ));
+            }
+        }
+        TemplateKind::CmakeCpp => {
+            let toolchain_file_name = match lookup_target(&summary.target_triple).map(|t| t.arch) {
+                Some(Architecture::Rh850) => "rh850-rustauto.cmake",
+                _ => "tricore-rustauto.cmake",
+            };
+            let toolchain_file = summary.cmake_dir.join(toolchain_file_name);
+            lines.push(format!(
+                "  cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=\"{}\" -DRUSTAUTO_TOOLCHAIN_DIR=\"{}\" -DRUSTAUTO_CPU={} -DCMAKE_BUILD_TYPE=Release",
+                toolchain_file.display(),
+                summary.prefix_dir.display(),
+                summary.cpu,
+            ));
+            lines.push("  cmake --build build".to_string());
+            if summary.board == BoardMode::Qemu {
+                lines.push(format!(
+                    "  rustauto-runner --cpu {} build/{}.elf",
+                    summary.cpu, summary.package_name
+                ));
+            } else {
+                lines.push(format!(
+                    "  # Flash or debug build/{}.elf with debug.cmm (TRACE32) or .gdbinit (gdb-multiarch)",
+                    summary.package_name
+                ));
+            }
+        }
+    }
+
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -913,7 +1070,12 @@ mod tests {
             Some("tricore-tc162-unknown-none-eabi")
         );
         assert_eq!(cfg.template, TemplateKind::NoStd);
-        assert_eq!(cfg.board, BoardMode::Silicon);
+        assert_eq!(cfg.board, Some(BoardMode::Silicon));
+
+        let CliAction::Run(default_cfg) = parse_cli_args(&svec(&["my-ecu"])).unwrap() else {
+            panic!("expected Run action");
+        };
+        assert_eq!(default_cfg.board, None);
 
         assert_eq!(parse_cli_args(&svec(&["--help"])), Ok(CliAction::Help));
         assert_eq!(
@@ -933,7 +1095,7 @@ mod tests {
             package_name: None,
             target: Some("tricore-tc162-unknown-none-eabi".to_string()),
             template: TemplateKind::NoStd,
-            board: BoardMode::Silicon,
+            board: Some(BoardMode::Silicon),
             cpu: None,
             prefix: Some(prefix.clone()),
             rustup_toolchain: "rustauto".to_string(),
@@ -982,14 +1144,15 @@ mod tests {
             package_name: None,
             target: Some("rh850-g4mh-unknown-none-eabi".to_string()),
             template: TemplateKind::CFfi,
-            board: BoardMode::Qemu,
+            board: None,
             cpu: None,
             prefix: Some(prefix.clone()),
             rustup_toolchain: "rustauto".to_string(),
             vendor_crates: false,
             force: false,
         };
-        scaffold_project(&cfg).unwrap();
+        let summary = scaffold_project(&cfg).unwrap();
+        assert_eq!(summary.board, BoardMode::Silicon);
 
         let cargo_toml = fs::read_to_string(dest_prefix.join("Cargo.toml")).unwrap();
         assert!(cargo_toml.contains("share/rustauto/crates/rustauto-cc"));
@@ -1044,7 +1207,7 @@ mod tests {
                     package_name: Some("ecu-demo".to_string()),
                     target: Some(target.triple.to_string()),
                     template: tmpl,
-                    board: BoardMode::Qemu,
+                    board: None,
                     cpu: None,
                     prefix: Some(prefix.clone()),
                     rustup_toolchain: "rustauto".to_string(),
@@ -1079,7 +1242,7 @@ mod tests {
             package_name: None,
             target: Some("tricore-tc162-unknown-none-eabi".to_string()),
             template: TemplateKind::NoStd,
-            board: BoardMode::Qemu,
+            board: Some(BoardMode::Qemu),
             cpu: None,
             prefix: Some(prefix),
             rustup_toolchain: "rustauto".to_string(),
@@ -1105,7 +1268,7 @@ mod tests {
             package_name: None,
             target: Some("tricore-tc162-unknown-none-eabi".to_string()),
             template: TemplateKind::Std,
-            board: BoardMode::Qemu,
+            board: Some(BoardMode::Qemu),
             cpu: None,
             prefix: None,
             rustup_toolchain: "rustauto".to_string(),
@@ -1137,7 +1300,7 @@ mod tests {
             package_name: None,
             target: Some("rh850-g4mh-unknown-none-ccrh".to_string()),
             template: TemplateKind::CmakeCpp,
-            board: BoardMode::Silicon,
+            board: Some(BoardMode::Silicon),
             cpu: Some("rh850g4mh-fxu".to_string()),
             prefix: Some(prefix.clone()),
             rustup_toolchain: "rustauto".to_string(),
@@ -1149,6 +1312,7 @@ mod tests {
         let cmake = fs::read_to_string(dest_cmake.join("CMakeLists.txt")).unwrap();
         assert!(cmake.contains("project(dsp_app LANGUAGES C CXX)"));
         assert!(cmake.contains("rh850-rustauto.cmake"));
+        assert!(cmake.contains("-DRUSTAUTO_TOOLCHAIN_DIR="));
         assert!(cmake.contains("dsp-app.elf"));
 
         let clangd = fs::read_to_string(dest_cmake.join(".clangd")).unwrap();
@@ -1166,7 +1330,7 @@ mod tests {
             package_name: None,
             target: Some("tricore-tc18-unknown-none-eabi".to_string()),
             template: TemplateKind::NoStd,
-            board: BoardMode::RamHil,
+            board: Some(BoardMode::RamHil),
             cpu: None,
             prefix: Some(prefix.clone()),
             rustup_toolchain: "rustauto".to_string(),
@@ -1186,7 +1350,7 @@ mod tests {
             package_name: None,
             target: Some("tricore-tc162-unknown-rustauto-eabi".to_string()),
             template: TemplateKind::Std,
-            board: BoardMode::Qemu,
+            board: Some(BoardMode::Qemu),
             cpu: None,
             prefix: Some(prefix),
             rustup_toolchain: "rustauto".to_string(),
@@ -1195,7 +1359,7 @@ mod tests {
         };
         scaffold_project(&cfg_std).unwrap();
         let std_cfg = fs::read_to_string(dest_std.join(".cargo/config.toml")).unwrap();
-        assert!(std_cfg.contains("runner = \"rustauto-runner\""));
+        assert!(std_cfg.contains("runner = \"rustauto-runner --cpu tc37x\""));
         assert!(!std_cfg.contains("-Tdefault.ld"));
         assert!(!std_cfg.contains("dead-reloc-in-nonalloc"));
 
@@ -1221,7 +1385,7 @@ mod tests {
                 package_name: Some("ecu_test".to_string()),
                 target: Some("tricore-tc162-unknown-none-eabi".to_string()),
                 template: TemplateKind::CFfi,
-                board: BoardMode::Silicon,
+                board: Some(BoardMode::Silicon),
                 cpu: None,
                 prefix: Some(PathBuf::from(format!("/tmp/rustauto-prefix{bad_suffix}"))),
                 rustup_toolchain: "rustauto".to_string(),
@@ -1242,7 +1406,7 @@ mod tests {
                 package_name: Some("ecu_test".to_string()),
                 target: Some("tricore-tc162-unknown-none-eabi".to_string()),
                 template: TemplateKind::NoStd,
-                board: BoardMode::Qemu,
+                board: Some(BoardMode::Qemu),
                 cpu: None,
                 prefix: Some(valid_prefix.clone()),
                 rustup_toolchain: format!("rustauto{bad_suffix}"),
@@ -1266,7 +1430,7 @@ mod tests {
                 package_name: Some("ecu_test".to_string()),
                 target: Some("tricore-tc162-unknown-none-eabi".to_string()),
                 template: TemplateKind::CmakeCpp,
-                board: BoardMode::Qemu,
+                board: Some(BoardMode::Qemu),
                 cpu: None,
                 prefix: None,
                 rustup_toolchain: "rustauto".to_string(),
@@ -1296,7 +1460,7 @@ mod tests {
             package_name: Some("ecu_test".to_string()),
             target: Some("tricore-tc162-unknown-none-eabi".to_string()),
             template: TemplateKind::NoStd,
-            board: BoardMode::Qemu,
+            board: Some(BoardMode::Qemu),
             cpu: None,
             prefix: None,
             rustup_toolchain: "rustauto".to_string(),
@@ -1313,6 +1477,44 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("prefix_dir"), "err={err}");
         assert!(!dest_home.exists());
+    }
+
+    #[test]
+    fn discover_assets_prefers_current_prefix_over_legacy_home() {
+        let root = temp_dir("discover_current");
+        let fake_home = root.join("home");
+        let legacy_root = fake_home.join(".local").join("rustauto");
+        let current_root = legacy_root.join("current");
+
+        // Populate both legacy ~/.local/rustauto and ~/.local/rustauto/current
+        fs::create_dir_all(legacy_root.join("share/rustauto/cmake")).unwrap();
+        fs::create_dir_all(current_root.join("share/rustauto/cmake")).unwrap();
+
+        let found_home = discover_assets_with(None, &[], None, None, Some(&fake_home), None);
+        assert_eq!(found_home.prefix_dir, current_root);
+
+        // RUSTAUTO_HOME/current also takes precedence over legacy RUSTAUTO_HOME
+        let custom_home = root.join("custom_rustauto_home");
+        let custom_current = custom_home.join("current");
+        fs::create_dir_all(custom_home.join("share/rustauto/cmake")).unwrap();
+        fs::create_dir_all(custom_current.join("share/rustauto/cmake")).unwrap();
+
+        let found_custom =
+            discover_assets_with(None, &[], None, Some(&custom_home), Some(&fake_home), None);
+        assert_eq!(found_custom.prefix_dir, custom_current);
+
+        // Removing current falls back to legacy ~/.local/rustauto
+        fs::remove_dir_all(&current_root).unwrap();
+        let found_legacy = discover_assets_with(None, &[], None, None, Some(&fake_home), None);
+        assert_eq!(found_legacy.prefix_dir, legacy_root);
+
+        // When neither exists, fallback points to canonical .../current
+        let empty_home = root.join("empty_home");
+        let found_empty = discover_assets_with(None, &[], None, None, Some(&empty_home), None);
+        assert_eq!(
+            found_empty.prefix_dir,
+            empty_home.join(".local/rustauto/current")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1348,7 +1550,8 @@ mod tests {
             crates_dir: injected_prefix.join("share/rustauto/crates"),
         };
 
-        let cargo_cfg = templates::render_cargo_config(target, BoardMode::Silicon, &assets);
+        let cargo_cfg =
+            templates::render_cargo_config(target, target.default_cpu, BoardMode::Silicon, &assets);
         assert!(!cargo_cfg.contains('\r'));
         assert!(
             !cargo_cfg
@@ -1413,7 +1616,7 @@ mod tests {
             package_name: None,
             target: Some("tricore-tc162-unknown-none-eabi".to_string()),
             template: TemplateKind::CFfi,
-            board: BoardMode::Silicon,
+            board: Some(BoardMode::Silicon),
             cpu: None,
             prefix: Some(prefix),
             rustup_toolchain: "rustauto".to_string(),
@@ -1424,6 +1627,209 @@ mod tests {
 
         let settings = fs::read_to_string(dest.join(".vscode/settings.json")).unwrap();
         assert!(settings.contains(r#"my prefix \"quoted\""#));
+    }
+
+    #[test]
+    fn scaffolds_rust_toolchain_toml_for_all_templates() {
+        let root = temp_dir("rust_toolchain_toml");
+        let prefix = make_mock_prefix(&root);
+
+        let cases = [
+            (
+                "proj-nostd",
+                TemplateKind::NoStd,
+                "tricore-tc162-unknown-none-eabi",
+                "rustauto",
+                "rust-toolchain.toml",
+            ),
+            (
+                "proj-std",
+                TemplateKind::Std,
+                "tricore-tc162-unknown-rustauto-eabi",
+                "rustauto-0.4.0",
+                "rust-toolchain.toml",
+            ),
+            (
+                "proj-cffi",
+                TemplateKind::CFfi,
+                "tricore-tc18-unknown-none-eabi",
+                "rustauto-custom",
+                "rust-toolchain.toml",
+            ),
+            (
+                "proj-cmake",
+                TemplateKind::CmakeCpp,
+                "tricore-tc18-unknown-none-eabi",
+                "rustauto-0.4.0",
+                "rust_dsp/rust-toolchain.toml",
+            ),
+        ];
+
+        for (dir_name, template, target, channel, expected_rel) in cases {
+            let dest = root.join(dir_name);
+            let cfg = CliConfig {
+                project_dir: dest.clone(),
+                package_name: None,
+                target: Some(target.to_string()),
+                template,
+                board: None,
+                cpu: None,
+                prefix: Some(prefix.clone()),
+                rustup_toolchain: channel.to_string(),
+                vendor_crates: false,
+                force: false,
+            };
+            scaffold_project(&cfg).unwrap();
+            let tc_content = fs::read_to_string(dest.join(expected_rel)).unwrap();
+            assert_eq!(
+                tc_content,
+                format!("[toolchain]\nchannel = \"{channel}\"\n")
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renders_cpu_flag_in_tricore_qemu_runner_and_respects_cpu_override() {
+        let root = temp_dir("tricore_qemu_cpu");
+        let prefix = make_mock_prefix(&root);
+        let assets = discover_assets(Some(&prefix));
+
+        let tc18 = lookup_target("tricore-tc18-unknown-none-eabi").unwrap();
+        let default_cfg = templates::render_cargo_config(tc18, "tc49x", BoardMode::Qemu, &assets);
+        assert!(default_cfg.contains("runner = \"rustauto-runner --cpu tc49x\""));
+
+        let custom_cfg = templates::render_cargo_config(tc18, "tc4dx", BoardMode::Qemu, &assets);
+        assert!(custom_cfg.contains("runner = \"rustauto-runner --cpu tc4dx\""));
+
+        let dest = root.join("tc18-override");
+        let cfg = CliConfig {
+            project_dir: dest.clone(),
+            package_name: None,
+            target: Some("tricore-tc18-unknown-none-eabi".to_string()),
+            template: TemplateKind::NoStd,
+            board: None,
+            cpu: Some("tc4dx".to_string()),
+            prefix: Some(prefix),
+            rustup_toolchain: "rustauto".to_string(),
+            vendor_crates: false,
+            force: false,
+        };
+        let summary = scaffold_project(&cfg).unwrap();
+        assert_eq!(summary.board, BoardMode::Qemu);
+        assert_eq!(summary.cpu, "tc4dx");
+        let written_cfg = fs::read_to_string(dest.join(".cargo/config.toml")).unwrap();
+        assert!(written_cfg.contains("runner = \"rustauto-runner --cpu tc4dx\""));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rh850_defaults_to_silicon_omits_runner_and_rejects_qemu() {
+        let root = temp_dir("rh850_board");
+        let prefix = make_mock_prefix(&root);
+
+        let dest_ok = root.join("rh850-default");
+        let cfg_default = CliConfig {
+            project_dir: dest_ok.clone(),
+            package_name: None,
+            target: Some("rh850-g4mh-unknown-none-eabi".to_string()),
+            template: TemplateKind::NoStd,
+            board: None,
+            cpu: None,
+            prefix: Some(prefix.clone()),
+            rustup_toolchain: "rustauto".to_string(),
+            vendor_crates: false,
+            force: false,
+        };
+        let summary = scaffold_project(&cfg_default).unwrap();
+        assert_eq!(summary.board, BoardMode::Silicon);
+
+        let cargo_cfg = fs::read_to_string(dest_ok.join(".cargo/config.toml")).unwrap();
+        assert!(!cargo_cfg.contains("runner ="));
+        assert!(cargo_cfg.contains("bsp/rh850-u2x/memory.x"));
+
+        let cfg_qemu = CliConfig {
+            project_dir: root.join("rh850-qemu"),
+            board: Some(BoardMode::Qemu),
+            ..cfg_default
+        };
+        let err = scaffold_project(&cfg_qemu).unwrap_err();
+        assert!(err.contains("RH850"), "err={err}");
+        assert!(err.contains("silicon"), "err={err}");
+        assert!(err.contains("ram-hil"), "err={err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renders_template_appropriate_next_steps() {
+        let root = temp_dir("next_steps");
+        let prefix = make_mock_prefix(&root);
+
+        // 1. TriCore QEMU Cargo project
+        let tc_dest = root.join("my_ecu");
+        let tc_summary = scaffold_project(&CliConfig {
+            project_dir: tc_dest.clone(),
+            package_name: None,
+            target: Some("tricore-tc18-unknown-none-eabi".to_string()),
+            template: TemplateKind::NoStd,
+            board: None,
+            cpu: None,
+            prefix: Some(prefix.clone()),
+            rustup_toolchain: "rustauto".to_string(),
+            vendor_crates: false,
+            force: false,
+        })
+        .unwrap();
+        let tc_steps = render_next_steps(&tc_summary);
+        assert!(tc_steps.contains(&format!("cd {}", tc_dest.display())));
+        assert!(tc_steps.contains("cargo build"));
+        assert!(tc_steps.contains("cargo run"));
+
+        // 2. RH850 Silicon Cargo project (no cargo run)
+        let rh_dest = root.join("rh_ecu");
+        let rh_summary = scaffold_project(&CliConfig {
+            project_dir: rh_dest.clone(),
+            package_name: None,
+            target: Some("rh850-g4mh-unknown-none-eabi".to_string()),
+            template: TemplateKind::NoStd,
+            board: None,
+            cpu: None,
+            prefix: Some(prefix.clone()),
+            rustup_toolchain: "rustauto".to_string(),
+            vendor_crates: false,
+            force: false,
+        })
+        .unwrap();
+        let rh_steps = render_next_steps(&rh_summary);
+        assert!(rh_steps.contains("cargo build"));
+        assert!(!rh_steps.contains("cargo run"));
+        assert!(rh_steps.contains("debug.cmm"));
+
+        // 3. CMake C++ project
+        let cm_dest = root.join("cpp_ecu");
+        let cm_summary = scaffold_project(&CliConfig {
+            project_dir: cm_dest.clone(),
+            package_name: None,
+            target: Some("tricore-tc18-unknown-none-eabi".to_string()),
+            template: TemplateKind::CmakeCpp,
+            board: None,
+            cpu: None,
+            prefix: Some(prefix),
+            rustup_toolchain: "rustauto".to_string(),
+            vendor_crates: false,
+            force: false,
+        })
+        .unwrap();
+        let cm_steps = render_next_steps(&cm_summary);
+        assert!(cm_steps.contains("cmake -S . -B build"));
+        assert!(cm_steps.contains("tricore-rustauto.cmake"));
+        assert!(cm_steps.contains("-DRUSTAUTO_TOOLCHAIN_DIR="));
+        assert!(cm_steps.contains("-DRUSTAUTO_CPU=tc49x"));
+        assert!(cm_steps.contains("cmake --build build"));
+        assert!(cm_steps.contains("rustauto-runner --cpu tc49x build/cpp_ecu.elf"));
 
         let _ = fs::remove_dir_all(&root);
     }

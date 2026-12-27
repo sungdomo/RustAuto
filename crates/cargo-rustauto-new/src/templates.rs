@@ -183,8 +183,16 @@ pub fn render_cargo_toml(
     out
 }
 
+pub fn render_rust_toolchain_toml(rustup_toolchain: &str) -> String {
+    format!(
+        "[toolchain]\nchannel = \"{}\"\n",
+        escape_quoted(rustup_toolchain)
+    )
+}
+
 pub fn render_cargo_config(
     target: &CatalogTarget,
+    cpu: &str,
     board: BoardMode,
     assets: &ResolvedAssets,
 ) -> String {
@@ -195,8 +203,8 @@ pub fn render_cargo_config(
         target.triple, target.triple
     );
 
-    if board == BoardMode::Qemu {
-        out.push_str("runner = \"rustauto-runner\"\n");
+    if board == BoardMode::Qemu && target.arch == Architecture::TriCore {
+        out.push_str(&format!("runner = \"rustauto-runner --cpu {cpu}\"\n"));
     }
 
     if is_std {
@@ -644,12 +652,14 @@ pub fn render_cmake_lists(
         Architecture::Rh850 => "rh850-rustauto.cmake",
     };
     let toolchain_file = assets.cmake_dir.join(toolchain_file_name);
+    let toolchain_dir = sanitize_comment(&path_str(&assets.prefix_dir));
 
     format!(
         r#"cmake_minimum_required(VERSION 3.20)
 # Configure example:
 #   cmake -S . -B build \
 #     -DCMAKE_TOOLCHAIN_FILE="{toolchain_file}" \
+#     -DRUSTAUTO_TOOLCHAIN_DIR="{toolchain_dir}" \
 #     -DRUSTAUTO_CPU={cpu} \
 #     -DCMAKE_BUILD_TYPE=Release
 project({cmake_ident} LANGUAGES C CXX)

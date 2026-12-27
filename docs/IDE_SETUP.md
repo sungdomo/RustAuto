@@ -96,7 +96,7 @@ For CMake projects (`examples/cmake-cpp-demo`), generate `compile_commands.json`
 
 ```bash
 cmake -S examples/cmake-cpp-demo -B examples/cmake-cpp-demo/build \
-  -DCMAKE_TOOLCHAIN_FILE=cmake/tricore-tc37x.cmake \
+  -DCMAKE_TOOLCHAIN_FILE=cmake/tricore-rustauto.cmake \
   -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 ```
 
@@ -177,12 +177,12 @@ cargo +rustauto clippy --offline --manifest-path examples/cargo-c-ffi-demo/Cargo
   --target tricore-tc162-unknown-none-eabi -- -D warnings
 
 # Check C11 and C++17 FFI sources with the bundled TriCore target flags
-~/.local/rustauto/bin/clang-tidy \
+~/.local/rustauto/current/bin/clang-tidy \
   --config-file=examples/cargo-c-ffi-demo/.clang-tidy \
   examples/cargo-c-ffi-demo/csrc/sensor_c.c \
   -- --target=tricore-unknown-none-eabi -mcpu=tc37x -std=c11 -ffreestanding -Iexamples/cargo-c-ffi-demo/csrc
 
-~/.local/rustauto/bin/clang-tidy \
+~/.local/rustauto/current/bin/clang-tidy \
   --config-file=examples/cargo-c-ffi-demo/.clang-tidy \
   examples/cargo-c-ffi-demo/csrc/ctrl_cpp.cpp \
   -- --target=tricore-unknown-none-eabi -mcpu=tc37x -std=c++17 -fno-exceptions -fno-rtti -ffreestanding -Iexamples/cargo-c-ffi-demo/csrc
