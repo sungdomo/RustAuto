@@ -1,5 +1,8 @@
 use rustauto_targets::Architecture;
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+
 pub const EM_V800: u16 = 36;
 pub const EM_TRICORE: u16 = 44;
 
@@ -496,120 +499,15 @@ mod tests {
     }
 
     fn build_test_rel_elf32(e_shstrndx_override: Option<u16>) -> Vec<u8> {
-        let shstr = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
-        let text = [0x82u8, 0x52, 0x00, 0x90];
-        let mut strtab = vec![0u8];
-        let mut symtab = vec![0u8; 16]; // index 0: STN_UNDEF
-        for (name, val, size) in [("foo", 0x0u32, 4u32), ("bar", 0x10u32, 8u32)] {
-            let name_off = strtab.len() as u32;
-            strtab.extend_from_slice(name.as_bytes());
-            strtab.push(0);
-            let mut s = [0u8; 16];
-            s[0..4].copy_from_slice(&name_off.to_le_bytes());
-            s[4..8].copy_from_slice(&val.to_le_bytes());
-            s[8..12].copy_from_slice(&size.to_le_bytes());
-            s[12] = (1 << 4) | STT_FUNC;
-            s[14..16].copy_from_slice(&1u16.to_le_bytes());
-            symtab.extend_from_slice(&s);
+        let mut builder = test_support::Elf32Builder::new(ET_REL, EM_TRICORE);
+        let text_idx = builder.add_text(0, SHF_EXECINSTR, &[0x82, 0x52, 0x00, 0x90]);
+        builder
+            .add_func_symbol("foo", 0x0, 4, text_idx)
+            .add_func_symbol("bar", 0x10, 8, text_idx);
+        if let Some(shstrndx) = e_shstrndx_override {
+            builder.shstrndx_override(shstrndx);
         }
-
-        let mut buf = vec![0u8; 52];
-        let text_off = buf.len() as u32;
-        buf.extend_from_slice(&text);
-        let sym_off = buf.len() as u32;
-        buf.extend_from_slice(&symtab);
-        let str_off = buf.len() as u32;
-        buf.extend_from_slice(&strtab);
-        let shstr_off = buf.len() as u32;
-        buf.extend_from_slice(shstr);
-        let shoff = buf.len() as u32;
-
-        let push_sh = |b: &mut Vec<u8>,
-                       name: u32,
-                       ty: u32,
-                       flags: u32,
-                       addr: u32,
-                       off: u32,
-                       sz: u32,
-                       link: u32,
-                       info: u32,
-                       entsize: u32| {
-            let mut sh = [0u8; 40];
-            sh[0..4].copy_from_slice(&name.to_le_bytes());
-            sh[4..8].copy_from_slice(&ty.to_le_bytes());
-            sh[8..12].copy_from_slice(&flags.to_le_bytes());
-            sh[12..16].copy_from_slice(&addr.to_le_bytes());
-            sh[16..20].copy_from_slice(&off.to_le_bytes());
-            sh[20..24].copy_from_slice(&sz.to_le_bytes());
-            sh[24..28].copy_from_slice(&link.to_le_bytes());
-            sh[28..32].copy_from_slice(&info.to_le_bytes());
-            sh[36..40].copy_from_slice(&entsize.to_le_bytes());
-            b.extend_from_slice(&sh);
-        };
-
-        push_sh(&mut buf, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        push_sh(
-            &mut buf,
-            1,
-            SHT_PROGBITS,
-            SHF_EXECINSTR,
-            0,
-            text_off,
-            text.len() as u32,
-            0,
-            0,
-            0,
-        );
-        push_sh(
-            &mut buf,
-            7,
-            SHT_SYMTAB,
-            0,
-            0,
-            sym_off,
-            symtab.len() as u32,
-            3,
-            1,
-            16,
-        );
-        push_sh(
-            &mut buf,
-            15,
-            SHT_STRTAB,
-            0,
-            0,
-            str_off,
-            strtab.len() as u32,
-            0,
-            0,
-            0,
-        );
-        push_sh(
-            &mut buf,
-            23,
-            SHT_STRTAB,
-            0,
-            0,
-            shstr_off,
-            shstr.len() as u32,
-            0,
-            0,
-            0,
-        );
-
-        buf[0..4].copy_from_slice(&ELF_MAGIC);
-        buf[4] = ELFCLASS32;
-        buf[5] = ELFDATA2LSB;
-        buf[6] = EV_CURRENT;
-        buf[16..18].copy_from_slice(&ET_REL.to_le_bytes());
-        buf[18..20].copy_from_slice(&EM_TRICORE.to_le_bytes());
-        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
-        buf[32..36].copy_from_slice(&shoff.to_le_bytes());
-        buf[40..42].copy_from_slice(&52u16.to_le_bytes());
-        buf[46..48].copy_from_slice(&40u16.to_le_bytes());
-        buf[48..50].copy_from_slice(&5u16.to_le_bytes());
-        buf[50..52].copy_from_slice(&e_shstrndx_override.unwrap_or(4).to_le_bytes());
-        buf
+        builder.build()
     }
 
     #[test]
@@ -739,5 +637,96 @@ mod tests {
             find_symbol_value_elf32(&no_shstr, "foo").unwrap(),
             Some(0x0)
         );
+    }
+
+    #[test]
+    fn elf32_builder_supports_segments_multi_text_sections_and_symbols() {
+        use test_support::{
+            Elf32Builder, ProgramHeaderSpec, SHF_ALLOC, SHN_ABS, STB_GLOBAL, SectionSpec,
+            SymbolSpec,
+        };
+
+        let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        builder
+            .entry(0x8000_0000)
+            .flags(0x0010_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(
+                0x8000_0000,
+                &[0x00, 0x00, 0x00, 0x3c],
+            ))
+            .add_phdr(ProgramHeaderSpec::load_fill(0x7001_0000, 8, 0x100, 0xAA));
+
+        let idx_a = builder.add_text_section(
+            ".text.alpha",
+            0x8000_0000,
+            SHF_EXECINSTR | SHF_ALLOC,
+            &[0x00, 0x00],
+        );
+        let idx_b = builder.add_text_section(
+            ".text.beta",
+            0x8000_0100,
+            SHF_EXECINSTR | SHF_ALLOC,
+            &[0x00, 0x3c],
+        );
+        builder
+            .add_func_symbol("alpha", 0x8000_0000, 2, idx_a)
+            .add_symbol(SymbolSpec::typed(
+                "beta_obj",
+                0x8000_0100,
+                2,
+                (STB_GLOBAL << 4) | 1,
+                idx_b,
+            ))
+            .add_abs_symbol("__stack_top", 0x7002_0000)
+            .add_section(SectionSpec::progbits(".custom", &[1, 2, 3, 4]));
+
+        let (elf, shoff) = builder.build_with_shoff();
+        let (hdr, phdrs) = parse_elf32(&elf).unwrap();
+        assert_eq!(hdr.e_type, ET_EXEC);
+        assert_eq!(hdr.e_machine, EM_TRICORE);
+        assert_eq!(hdr.e_entry, 0x8000_0000);
+        assert_eq!(hdr.e_flags, 0x0010_0000);
+        assert_eq!(hdr.e_shoff as usize, shoff);
+        assert_eq!(phdrs.len(), 2);
+        assert_eq!(phdrs[0].p_vaddr, 0x8000_0000);
+        assert_eq!(phdrs[0].p_filesz, 4);
+        assert_eq!(phdrs[1].p_paddr, 0x7001_0000);
+        assert_eq!(phdrs[1].p_filesz, 8);
+        assert_eq!(phdrs[1].p_memsz, 0x100);
+        assert_eq!(
+            &elf[phdrs[1].p_offset as usize..phdrs[1].p_offset as usize + 8],
+            &[0xAA; 8]
+        );
+
+        let report = validate_for_arch(&elf, Architecture::TriCore).unwrap();
+        assert_eq!(report.load_segments, 2);
+        assert_eq!(report.total_filesz, 12);
+
+        let sections = parse_elf32_sections(&elf, &hdr).unwrap();
+        let names: Vec<&str> = sections.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "",
+                ".text.alpha",
+                ".text.beta",
+                ".symtab",
+                ".strtab",
+                ".shstrtab",
+                ".custom"
+            ]
+        );
+
+        let syms = parse_elf32_symbols(&elf, &sections).unwrap();
+        assert_eq!(syms.len(), 4);
+        assert_eq!(syms[0].name, "");
+        assert_eq!(syms[0].st_shndx, 0);
+        assert_eq!(syms[1].name, "alpha");
+        assert_eq!(syms[1].st_shndx, idx_a);
+        assert_eq!(syms[2].name, "beta_obj");
+        assert_eq!(syms[2].st_shndx, idx_b);
+        assert_eq!(syms[3].name, "__stack_top");
+        assert_eq!(syms[3].st_value, 0x7002_0000);
+        assert_eq!(syms[3].st_shndx, SHN_ABS);
     }
 }

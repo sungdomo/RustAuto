@@ -16,3 +16,6 @@ path = "src/main.rs"
 [dependencies]
 rustauto-elf = { path = "../rustauto-elf" }
 rustauto-targets = { path = "../rustauto-targets" }
+
+[dev-dependencies]
+rustauto-elf = { path = "../rustauto-elf", features = ["test-support"] }

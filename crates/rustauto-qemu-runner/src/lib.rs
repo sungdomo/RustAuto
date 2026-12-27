@@ -1655,108 +1655,39 @@ GPR D00: d0006ff4 00000000 000000ff\n";
 
     #[cfg(unix)]
     fn build_tricore_elf_with_rtt_symbol(rtt_addr: u32, halt_addr: u32) -> Vec<u8> {
-        let code: [u8; 6] = [0x00, 0x00, 0x82, 0x52, 0x3c, 0x00];
-        let shstr = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
-        let mut strtab = vec![0u8];
-        let mut symtab = vec![0u8; 16]; // STN_UNDEF
-        for (name, val, shndx) in [
-            ("_halt", halt_addr, 1u16),
-            (SEGGER_RTT_SYMBOL, rtt_addr, 1u16),
-        ] {
-            let name_off = strtab.len() as u32;
-            strtab.extend_from_slice(name.as_bytes());
-            strtab.push(0);
-            symtab.extend_from_slice(&name_off.to_le_bytes());
-            symtab.extend_from_slice(&val.to_le_bytes());
-            symtab.extend_from_slice(&48u32.to_le_bytes());
-            symtab.push((1 << 4) | 1); // STB_GLOBAL | STT_OBJECT
-            symtab.push(0);
-            symtab.extend_from_slice(&shndx.to_le_bytes());
-        }
-
-        let mut buf = vec![0u8; 0x100];
-        let text_off = buf.len() as u32;
-        buf.extend_from_slice(&code);
-        let sym_off = buf.len() as u32;
-        buf.extend_from_slice(&symtab);
-        let str_off = buf.len() as u32;
-        buf.extend_from_slice(&strtab);
-        let shstr_off = buf.len() as u32;
-        buf.extend_from_slice(shstr);
-        let shoff = buf.len() as u32;
-
-        let push_sh = |b: &mut Vec<u8>,
-                       name: u32,
-                       ty: u32,
-                       flags: u32,
-                       addr: u32,
-                       off: u32,
-                       sz: u32,
-                       link: u32,
-                       info: u32,
-                       entsz: u32| {
-            for w in [name, ty, flags, addr, off, sz, link, info, 4, entsz] {
-                b.extend_from_slice(&w.to_le_bytes());
-            }
+        use rustauto_elf::test_support::{
+            Elf32Builder, ProgramHeaderSpec, SHF_ALLOC, STB_GLOBAL, SymbolSpec,
         };
-        push_sh(&mut buf, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        push_sh(
-            &mut buf,
-            1,
-            1,
-            6,
+        let code: [u8; 6] = [0x00, 0x00, 0x82, 0x52, 0x3c, 0x00];
+        let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, EM_TRICORE);
+        builder
+            .entry(TRICORE_TESTBOARD_ENTRY)
+            .flags(0x0010_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(
+                TRICORE_TESTBOARD_ENTRY,
+                &code,
+            ));
+        let text_idx = builder.add_text(
             TRICORE_TESTBOARD_ENTRY,
-            text_off,
-            code.len() as u32,
-            0,
-            0,
-            0,
+            rustauto_elf::SHF_EXECINSTR | SHF_ALLOC,
+            &code,
         );
-        push_sh(&mut buf, 7, 2, 0, 0, sym_off, symtab.len() as u32, 3, 1, 16);
-        push_sh(&mut buf, 15, 3, 0, 0, str_off, strtab.len() as u32, 0, 0, 0);
-        push_sh(
-            &mut buf,
-            23,
-            3,
-            0,
-            0,
-            shstr_off,
-            shstr.len() as u32,
-            0,
-            0,
-            0,
-        );
-
-        buf[0..16].copy_from_slice(&[0x7F, b'E', b'L', b'F', 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-        buf[18..20].copy_from_slice(&EM_TRICORE.to_le_bytes());
-        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
-        buf[24..28].copy_from_slice(&TRICORE_TESTBOARD_ENTRY.to_le_bytes());
-        buf[28..32].copy_from_slice(&52u32.to_le_bytes()); // e_phoff
-        buf[32..36].copy_from_slice(&shoff.to_le_bytes());
-        buf[36..40].copy_from_slice(&0x0010_0000u32.to_le_bytes());
-        buf[40..42].copy_from_slice(&52u16.to_le_bytes());
-        buf[42..44].copy_from_slice(&32u16.to_le_bytes());
-        buf[44..46].copy_from_slice(&1u16.to_le_bytes());
-        buf[46..48].copy_from_slice(&40u16.to_le_bytes());
-        buf[48..50].copy_from_slice(&5u16.to_le_bytes());
-        buf[50..52].copy_from_slice(&4u16.to_le_bytes());
-
-        // PT_LOAD
-        let ph = [
-            1u32,
-            text_off,
-            TRICORE_TESTBOARD_ENTRY,
-            TRICORE_TESTBOARD_ENTRY,
-            code.len() as u32,
-            code.len() as u32,
-            5,
-            0x100,
-        ];
-        for (i, w) in ph.iter().enumerate() {
-            buf[52 + i * 4..56 + i * 4].copy_from_slice(&w.to_le_bytes());
-        }
-        buf
+        builder
+            .add_symbol(SymbolSpec::typed(
+                "_halt",
+                halt_addr,
+                48,
+                (STB_GLOBAL << 4) | 1,
+                text_idx,
+            ))
+            .add_symbol(SymbolSpec::typed(
+                SEGGER_RTT_SYMBOL,
+                rtt_addr,
+                48,
+                (STB_GLOBAL << 4) | 1,
+                text_idx,
+            ));
+        builder.build()
     }
 
     #[cfg(unix)]

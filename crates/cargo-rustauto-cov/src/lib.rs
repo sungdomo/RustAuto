@@ -3058,65 +3058,12 @@ TOTAL                               7                 0   100.00%           1   
 
     #[test]
     fn elf32_symtab_symbol_and_section_lookup() {
-        // Construct a minimal valid ELF32 LE image with 3 sections:
-        // 0: NULL, 1: .shstrtab, 2: .strtab, 3: .symtab
-        let shstrtab = b"\0.shstrtab\0.strtab\0.symtab\0__llvm_prf_names\0";
-        let strtab = b"\0_halt\0g_prof_buf\0";
-
-        let mut symtab = Vec::new();
-        // Symbol 0: STN_UNDEF (16 bytes)
-        symtab.extend_from_slice(&[0u8; 16]);
-        // Symbol 1: _halt at 0x80000120 (name offset 1)
-        symtab.extend_from_slice(&1u32.to_le_bytes());
-        symtab.extend_from_slice(&0x8000_0120u32.to_le_bytes());
-        symtab.extend_from_slice(&4u32.to_le_bytes());
-        symtab.extend_from_slice(&[0x12, 0, 1, 0]);
-        // Symbol 2: g_prof_buf at 0xD0000400 (name offset 7)
-        symtab.extend_from_slice(&7u32.to_le_bytes());
-        symtab.extend_from_slice(&0xD000_0400u32.to_le_bytes());
-        symtab.extend_from_slice(&2048u32.to_le_bytes());
-        symtab.extend_from_slice(&[0x11, 0, 1, 0]);
-
-        let shstr_off = 52u32;
-        let str_off = shstr_off + shstrtab.len() as u32;
-        let sym_off = str_off + strtab.len() as u32;
-        let shoff = sym_off + symtab.len() as u32;
-
-        let mut elf = vec![0u8; 52];
-        elf[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
-        elf[4] = 1; // ELFCLASS32
-        elf[5] = 1; // ELFDATA2LSB
-        elf[6] = 1; // EV_CURRENT
-        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-        elf[18..20].copy_from_slice(&44u16.to_le_bytes()); // EM_TRICORE
-        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
-        elf[32..36].copy_from_slice(&shoff.to_le_bytes());
-        elf[40..42].copy_from_slice(&52u16.to_le_bytes()); // e_ehsize
-        elf[46..48].copy_from_slice(&40u16.to_le_bytes()); // e_shentsize
-        elf[48..50].copy_from_slice(&4u16.to_le_bytes()); // e_shnum
-        elf[50..52].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx
-
-        elf.extend_from_slice(shstrtab);
-        elf.extend_from_slice(strtab);
-        elf.extend_from_slice(&symtab);
-
-        let push_shdr =
-            |buf: &mut Vec<u8>, name: u32, ty: u32, off: u32, sz: u32, link: u32, entsz: u32| {
-                buf.extend_from_slice(&name.to_le_bytes());
-                buf.extend_from_slice(&ty.to_le_bytes());
-                buf.extend_from_slice(&0u32.to_le_bytes()); // flags
-                buf.extend_from_slice(&0u32.to_le_bytes()); // addr
-                buf.extend_from_slice(&off.to_le_bytes());
-                buf.extend_from_slice(&sz.to_le_bytes());
-                buf.extend_from_slice(&link.to_le_bytes());
-                buf.extend_from_slice(&0u32.to_le_bytes()); // info
-                buf.extend_from_slice(&1u32.to_le_bytes()); // align
-                buf.extend_from_slice(&entsz.to_le_bytes());
-            };
-        push_shdr(&mut elf, 0, 0, 0, 0, 0, 0);
-        push_shdr(&mut elf, 1, 3, shstr_off, shstrtab.len() as u32, 0, 0);
-        push_shdr(&mut elf, 11, 3, str_off, strtab.len() as u32, 0, 0);
-        push_shdr(&mut elf, 19, 2, sym_off, symtab.len() as u32, 2, 16);
+        use rustauto_elf::test_support::{Elf32Builder, SymbolSpec};
+        let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_TRICORE);
+        builder
+            .add_symbol(SymbolSpec::typed("_halt", 0x8000_0120, 4, 0x12, 1))
+            .add_symbol(SymbolSpec::typed("g_prof_buf", 0xD000_0400, 2048, 0x11, 1));
+        let elf = builder.build();
 
         assert_eq!(find_elf32_symbol(&elf, "_halt").unwrap(), 0x8000_0120);
         assert_eq!(find_elf32_symbol(&elf, "g_prof_buf").unwrap(), 0xD000_0400);
@@ -3127,43 +3074,12 @@ TOTAL                               7                 0   100.00%           1   
     }
 
     fn build_minimal_elf32_with_sections() -> (Vec<u8>, usize) {
-        let shstrtab = b"\0.shstrtab\0__llvm_prf_names\0";
-        let shstr_off = 52u32;
-        let shoff = shstr_off + shstrtab.len() as u32;
-
-        let mut elf = vec![0u8; 52];
-        elf[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
-        elf[4] = 1; // ELFCLASS32
-        elf[5] = 1; // ELFDATA2LSB
-        elf[6] = 1; // EV_CURRENT
-        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-        elf[18..20].copy_from_slice(&44u16.to_le_bytes()); // EM_TRICORE
-        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
-        elf[32..36].copy_from_slice(&shoff.to_le_bytes());
-        elf[40..42].copy_from_slice(&52u16.to_le_bytes()); // e_ehsize
-        elf[46..48].copy_from_slice(&40u16.to_le_bytes()); // e_shentsize
-        elf[48..50].copy_from_slice(&3u16.to_le_bytes()); // e_shnum
-        elf[50..52].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx
-
-        elf.extend_from_slice(shstrtab);
-
-        let push_shdr = |buf: &mut Vec<u8>, name: u32, ty: u32, off: u32, sz: u32| {
-            buf.extend_from_slice(&name.to_le_bytes());
-            buf.extend_from_slice(&ty.to_le_bytes());
-            buf.extend_from_slice(&0u32.to_le_bytes()); // flags
-            buf.extend_from_slice(&0u32.to_le_bytes()); // addr
-            buf.extend_from_slice(&off.to_le_bytes());
-            buf.extend_from_slice(&sz.to_le_bytes());
-            buf.extend_from_slice(&0u32.to_le_bytes()); // link
-            buf.extend_from_slice(&0u32.to_le_bytes()); // info
-            buf.extend_from_slice(&1u32.to_le_bytes()); // align
-            buf.extend_from_slice(&0u32.to_le_bytes()); // entsize
-        };
-        push_shdr(&mut elf, 0, 0, 0, 0);
-        push_shdr(&mut elf, 1, 3, shstr_off, shstrtab.len() as u32);
-        push_shdr(&mut elf, 11, 1, 0, 0);
-
-        (elf, shoff as usize)
+        use rustauto_elf::test_support::{Elf32Builder, SectionSpec};
+        let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_TRICORE);
+        let mut prf_names = SectionSpec::progbits("__llvm_prf_names", &[]);
+        prf_names.sh_offset_override = Some(0);
+        builder.add_section(prf_names);
+        builder.build_with_shoff()
     }
 
     #[test]
@@ -3695,35 +3611,7 @@ rustflags = ["-C", "link-arg=-T../../bsp/rh850-u2x/memory.x"]
         phdrs: &[(u32, u32, u32, u32, u32)],
         extra_payload_len: usize,
     ) -> Vec<u8> {
-        let phoff = 52u32;
-        let header_and_phdrs = 52 + phdrs.len() * 32;
-        let mut elf = vec![0u8; header_and_phdrs + extra_payload_len];
-        elf[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
-        elf[4] = 1; // ELFCLASS32
-        elf[5] = 1; // ELFDATA2LSB
-        elf[6] = 1; // EV_CURRENT
-        elf[16..18].copy_from_slice(&rustauto_elf::ET_EXEC.to_le_bytes());
-        elf[18..20].copy_from_slice(&rustauto_elf::EM_TRICORE.to_le_bytes());
-        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
-        elf[24..28].copy_from_slice(&entry.to_le_bytes());
-        elf[28..32].copy_from_slice(&phoff.to_le_bytes());
-        elf[40..42].copy_from_slice(&52u16.to_le_bytes());
-        elf[42..44].copy_from_slice(&32u16.to_le_bytes());
-        elf[44..46].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
-
-        for (i, &(p_type, p_offset, p_paddr, p_filesz, p_memsz)) in phdrs.iter().enumerate() {
-            let base = 52 + i * 32;
-            elf[base..base + 4].copy_from_slice(&p_type.to_le_bytes());
-            elf[base + 4..base + 8].copy_from_slice(&p_offset.to_le_bytes());
-            elf[base + 8..base + 12].copy_from_slice(&p_paddr.to_le_bytes());
-            elf[base + 12..base + 16].copy_from_slice(&p_paddr.to_le_bytes());
-            elf[base + 16..base + 20].copy_from_slice(&p_filesz.to_le_bytes());
-            elf[base + 20..base + 24].copy_from_slice(&p_memsz.to_le_bytes());
-            elf[base + 24..base + 28]
-                .copy_from_slice(&(rustauto_elf::PF_R | rustauto_elf::PF_X).to_le_bytes());
-            elf[base + 28..base + 32].copy_from_slice(&4u32.to_le_bytes());
-        }
-        elf
+        build_profile_test_elf32(rustauto_elf::EM_TRICORE, entry, phdrs, extra_payload_len)
     }
 
     #[test]
@@ -4427,9 +4315,15 @@ not valid json mentioning \"compiler-artifact\" and \"executable\":\"/bad/path\"
         phdrs: &[(u32, u32, u32, u32, u32)],
         extra_payload_len: usize,
     ) -> Vec<u8> {
-        let mut elf = build_winidea_test_elf32(entry, phdrs, extra_payload_len);
-        elf[18..20].copy_from_slice(&e_machine.to_le_bytes());
-        elf
+        use rustauto_elf::test_support::{Elf32Builder, ProgramHeaderSpec};
+        let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, e_machine);
+        builder.entry(entry).extra_zero_payload(extra_payload_len);
+        for &(p_type, p_offset, p_paddr, p_filesz, p_memsz) in phdrs {
+            builder.add_phdr(ProgramHeaderSpec::raw(
+                p_type, p_offset, p_paddr, p_filesz, p_memsz,
+            ));
+        }
+        builder.build()
     }
 
     #[test]
@@ -4555,140 +4449,23 @@ not valid json mentioning \"compiler-artifact\" and \"executable\":\"/bad/path\"
         symbols: &[(&str, u32, u8)], // (name, st_value, st_info)
         extra_sections: &[(&str, &[u8])],
     ) -> Vec<u8> {
-        let mut shstrtab = vec![0u8];
-        let mut push_shstr = |name: &str| -> u32 {
-            let off = shstrtab.len() as u32;
-            shstrtab.extend_from_slice(name.as_bytes());
-            shstrtab.push(0);
-            off
+        use rustauto_elf::test_support::{
+            Elf32Builder, ProgramHeaderSpec, SectionSpec, SymbolSpec,
         };
-        let shstr_name = push_shstr(".shstrtab");
-        let str_name = push_shstr(".strtab");
-        let sym_name = push_shstr(".symtab");
-        let extra_sec_names: Vec<u32> = extra_sections.iter().map(|(n, _)| push_shstr(n)).collect();
-
-        let mut strtab = vec![0u8];
-        let mut symtab = vec![0u8; 16]; // STN_UNDEF
+        let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, e_machine);
+        builder.entry(entry).with_symtab();
+        for &(p_paddr, p_filesz, p_memsz) in phdrs {
+            builder.add_phdr(ProgramHeaderSpec::load_fill(
+                p_paddr, p_filesz, p_memsz, 0xAA,
+            ));
+        }
         for &(name, val, info) in symbols {
-            let name_off = strtab.len() as u32;
-            strtab.extend_from_slice(name.as_bytes());
-            strtab.push(0);
-            symtab.extend_from_slice(&name_off.to_le_bytes());
-            symtab.extend_from_slice(&val.to_le_bytes());
-            symtab.extend_from_slice(&4u32.to_le_bytes());
-            symtab.extend_from_slice(&[info, 0, 1, 0]);
+            builder.add_symbol(SymbolSpec::typed(name, val, 4, info, 1));
         }
-
-        let phoff = 52u32;
-        let mut elf = vec![0u8; 52 + phdrs.len() * 32];
-        let mut seg_offsets = Vec::with_capacity(phdrs.len());
-        for &(_paddr, filesz, _memsz) in phdrs {
-            let off = elf.len() as u32;
-            seg_offsets.push(off);
-            elf.resize(elf.len() + filesz as usize, 0xAA);
+        for &(name, data) in extra_sections {
+            builder.add_section(SectionSpec::progbits(name, data));
         }
-
-        let shstr_off = elf.len() as u32;
-        elf.extend_from_slice(&shstrtab);
-        let str_off = elf.len() as u32;
-        elf.extend_from_slice(&strtab);
-        let sym_off = elf.len() as u32;
-        elf.extend_from_slice(&symtab);
-
-        let mut extra_offsets = Vec::with_capacity(extra_sections.len());
-        for &(_name, data) in extra_sections {
-            let off = elf.len() as u32;
-            extra_offsets.push((off, data.len() as u32));
-            elf.extend_from_slice(data);
-        }
-
-        let shoff = elf.len() as u32;
-        let shnum = (4 + extra_sections.len()) as u16;
-
-        elf[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
-        elf[4] = 1;
-        elf[5] = 1;
-        elf[6] = 1;
-        elf[16..18].copy_from_slice(&rustauto_elf::ET_EXEC.to_le_bytes());
-        elf[18..20].copy_from_slice(&e_machine.to_le_bytes());
-        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
-        elf[24..28].copy_from_slice(&entry.to_le_bytes());
-        elf[28..32].copy_from_slice(&phoff.to_le_bytes());
-        elf[32..36].copy_from_slice(&shoff.to_le_bytes());
-        elf[40..42].copy_from_slice(&52u16.to_le_bytes());
-        elf[42..44].copy_from_slice(&32u16.to_le_bytes());
-        elf[44..46].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
-        elf[46..48].copy_from_slice(&40u16.to_le_bytes());
-        elf[48..50].copy_from_slice(&shnum.to_le_bytes());
-        elf[50..52].copy_from_slice(&1u16.to_le_bytes());
-
-        for (i, &(p_paddr, p_filesz, p_memsz)) in phdrs.iter().enumerate() {
-            let base = 52 + i * 32;
-            elf[base..base + 4].copy_from_slice(&rustauto_elf::PT_LOAD.to_le_bytes());
-            elf[base + 4..base + 8].copy_from_slice(&seg_offsets[i].to_le_bytes());
-            elf[base + 8..base + 12].copy_from_slice(&p_paddr.to_le_bytes());
-            elf[base + 12..base + 16].copy_from_slice(&p_paddr.to_le_bytes());
-            elf[base + 16..base + 20].copy_from_slice(&p_filesz.to_le_bytes());
-            elf[base + 20..base + 24].copy_from_slice(&p_memsz.to_le_bytes());
-            elf[base + 24..base + 28]
-                .copy_from_slice(&(rustauto_elf::PF_R | rustauto_elf::PF_X).to_le_bytes());
-            elf[base + 28..base + 32].copy_from_slice(&4u32.to_le_bytes());
-        }
-
-        let push_shdr =
-            |buf: &mut Vec<u8>, name: u32, ty: u32, off: u32, sz: u32, link: u32, entsz: u32| {
-                buf.extend_from_slice(&name.to_le_bytes());
-                buf.extend_from_slice(&ty.to_le_bytes());
-                buf.extend_from_slice(&0u32.to_le_bytes());
-                buf.extend_from_slice(&0u32.to_le_bytes());
-                buf.extend_from_slice(&off.to_le_bytes());
-                buf.extend_from_slice(&sz.to_le_bytes());
-                buf.extend_from_slice(&link.to_le_bytes());
-                buf.extend_from_slice(&0u32.to_le_bytes());
-                buf.extend_from_slice(&1u32.to_le_bytes());
-                buf.extend_from_slice(&entsz.to_le_bytes());
-            };
-        push_shdr(&mut elf, 0, 0, 0, 0, 0, 0);
-        push_shdr(
-            &mut elf,
-            shstr_name,
-            rustauto_elf::SHT_STRTAB,
-            shstr_off,
-            shstrtab.len() as u32,
-            0,
-            0,
-        );
-        push_shdr(
-            &mut elf,
-            str_name,
-            rustauto_elf::SHT_STRTAB,
-            str_off,
-            strtab.len() as u32,
-            0,
-            0,
-        );
-        push_shdr(
-            &mut elf,
-            sym_name,
-            rustauto_elf::SHT_SYMTAB,
-            sym_off,
-            symtab.len() as u32,
-            2,
-            16,
-        );
-        for (idx, &(off, sz)) in extra_offsets.iter().enumerate() {
-            push_shdr(
-                &mut elf,
-                extra_sec_names[idx],
-                rustauto_elf::SHT_PROGBITS,
-                off,
-                sz,
-                0,
-                0,
-            );
-        }
-
-        elf
+        builder.build()
     }
 
     #[test]
