@@ -12,6 +12,7 @@ Supports two modes:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -284,8 +285,8 @@ LINKER_SCRIPT_SPECS = [
 TRICORE_STARTUPS = [
     ("runtime/c/crt/tricore_crt0.s", "tc37x", True, "__rustauto_crt_start", False),
     ("bsp/tricore-tc3xx/start_qemu.s", "tc37x", True, "rust_main", False),
-    ("bsp/tricore-tc3xx/start.s", "tc37x", True, "rust_main", False),
-    ("bsp/tricore-tc4xx/start.s", "tc4dx", True, "rust_main", False),
+    ("bsp/tricore-tc3xx/start.s", "tc37x", True, "rust_main", True),
+    ("bsp/tricore-tc4xx/start.s", "tc4dx", True, "rust_main", True),
     ("bsp/tricore-tc4xx/start_ram.s", "tc4dx", False, "rust_main", True),
 ]
 
@@ -481,7 +482,9 @@ def verify_static_contracts(root: Path) -> None:
                 f"{rel_path}: RAM-HIL/QEMU/CRT0 startup must not include tricore_traptab.inc"
             )
         if has_debug_halt:
-            assert re.search(r"^\s*debug\s*$", src, re.M), f"{rel_path}: missing debug in _halt"
+            assert re.search(r"^_halt:\s*\n\s*debug\s*\n\s*j\s+_halt\b", src, re.M), (
+                f"{rel_path}: _halt must execute debug before j _halt"
+            )
         for forbidden in ("0xD000", "0x0040", "0x005E", "0x007E", "0x0060", "0x0080"):
             assert forbidden not in src, f"{rel_path}: hardcoded CSA constant {forbidden} found"
 
@@ -504,19 +507,72 @@ def verify_static_contracts(root: Path) -> None:
         assert not re.search(rf"^\s*\.globl\s+{re.escape(def_sym)}\b", tc_trap_txt, re.M), (
             f"tricore_traptab.inc: {def_sym} must not be .globl"
         )
-    for handler in (*TRICORE_TRAP_HANDLERS, *TRICORE_HV_TRAP_HANDLERS):
-        assert re.search(rf"^\s*\.weak\s+{re.escape(handler)}\b", tc_trap_txt, re.M), (
-            f"tricore_traptab.inc: missing .weak {handler}"
+        assert re.search(
+            rf"^{re.escape(def_sym)}:\s*\n\s*debug\s*\n\s*j\s+{re.escape(def_sym)}\b",
+            tc_trap_txt,
+            re.M,
+        ), f"tricore_traptab.inc: {def_sym} must emit debug before j {def_sym}"
+    for handlers, default_target in (
+        (TRICORE_TRAP_HANDLERS, "_default_trap_handler"),
+        (TRICORE_HV_TRAP_HANDLERS, "_default_hv_trap_handler"),
+    ):
+        for idx, handler in enumerate(handlers):
+            assert re.search(rf"^\s*\.weak\s+{re.escape(handler)}\b", tc_trap_txt, re.M), (
+                f"tricore_traptab.inc: missing .weak {handler}"
+            )
+            assert not re.search(rf"^\s*\.globl\s+{re.escape(handler)}\b", tc_trap_txt, re.M), (
+                f"tricore_traptab.inc: {handler} must not be .globl"
+            )
+            assert re.search(rf"^\s*j\s+{re.escape(handler)}\b", tc_trap_txt, re.M), (
+                f"tricore_traptab.inc: missing vector slot j {handler}"
+            )
+            assert re.search(rf"^{re.escape(handler)}:\s*$", tc_trap_txt, re.M), (
+                f"tricore_traptab.inc: missing default label {handler}:"
+            )
+            stub_pat = (
+                rf"^{re.escape(handler)}:\s*\n"
+                rf"\s*mov\s+d14,\s*{idx}\s*\n"
+                rf"\s*debug\s*\n"
+                rf"\s*j\s+{re.escape(default_target)}\b"
+            )
+            assert re.search(stub_pat, tc_trap_txt, re.M), (
+                f"tricore_traptab.inc: {handler} must load class {idx} into d14, execute debug, "
+                f"and jump to {default_target}"
+            )
+
+    # 2c. Verify TriCore debug scripts (TRACE32, VS Code launch.json, GDB .gdbinit).
+    tc_debug_expectations = (
+        ("bsp/tricore-tc3xx", ("_default_trap_handler",)),
+        ("bsp/tricore-tc4xx", ("_default_trap_handler", "_default_hv_trap_handler")),
+    )
+    for bsp_dir, req_trap_syms in tc_debug_expectations:
+        cmm_txt = (root / bsp_dir / "debug.cmm").read_text(encoding="utf-8")
+        launch_cfg = json.loads((root / bsp_dir / "launch.json").read_text(encoding="utf-8"))
+        setup_texts = [
+            cmd.get("text", "")
+            for cfg in launch_cfg.get("configurations", [])
+            for cmd in cfg.get("setupCommands", [])
+        ]
+        gdb_txt = (root / bsp_dir / ".gdbinit").read_text(encoding="utf-8")
+        for sym in req_trap_syms:
+            assert f"Break.Set {sym} /Program" in cmm_txt, (
+                f"{bsp_dir}/debug.cmm: missing automatic breakpoint for {sym}"
+            )
+            assert f"break {sym}" in setup_texts, (
+                f"{bsp_dir}/launch.json: missing setupCommands breakpoint for {sym}"
+            )
+            assert re.search(rf"^\s*break\s+{re.escape(sym)}\b", gdb_txt, re.M), (
+                f"{bsp_dir}/.gdbinit: missing automatic breakpoint for {sym}"
+            )
+        regs_match = re.search(
+            r"^define\s+rustauto-regs\b(.*?)^end\b", gdb_txt, re.M | re.S
         )
-        assert not re.search(rf"^\s*\.globl\s+{re.escape(handler)}\b", tc_trap_txt, re.M), (
-            f"tricore_traptab.inc: {handler} must not be .globl"
-        )
-        assert re.search(rf"^\s*j\s+{re.escape(handler)}\b", tc_trap_txt, re.M), (
-            f"tricore_traptab.inc: missing vector slot j {handler}"
-        )
-        assert re.search(rf"^{re.escape(handler)}:\s*$", tc_trap_txt, re.M), (
-            f"tricore_traptab.inc: missing default label {handler}:"
-        )
+        assert regs_match is not None, f"{bsp_dir}/.gdbinit: missing rustauto-regs helper"
+        regs_body = regs_match.group(1)
+        for reg in ("d14", "d15"):
+            assert re.search(rf"\b{reg}\b", regs_body), (
+                f"{bsp_dir}/.gdbinit: rustauto-regs missing {reg}"
+            )
 
     # 3. Verify shared RH850 32-slot vector table include and all 3 RH850 startup assemblies.
     rh_inc = root / "bsp/common/rh850_vectors.inc"
@@ -668,6 +724,30 @@ def run_self_test() -> None:
                 "bsp/tricore-tc4xx/start.s",
                 "call _rustauto_clock_init",
                 "",
+            ),
+            (
+                "collapse_tricore_trap_stub",
+                "bsp/common/tricore_traptab.inc",
+                "_trap_class4_bus:\n\tmov d14, 4\n\tdebug\n\tj _default_trap_handler",
+                "_trap_class4_bus:\n\tj _default_trap_handler",
+            ),
+            (
+                "drop_tc3xx_halt_debug",
+                "bsp/tricore-tc3xx/start.s",
+                "_halt:\n\tdebug\n\tj _halt",
+                "_halt:\n\tj _halt",
+            ),
+            (
+                "drop_tc4xx_hv_gdb_break",
+                "bsp/tricore-tc4xx/.gdbinit",
+                "break _default_hv_trap_handler",
+                "",
+            ),
+            (
+                "drop_tc3xx_gdb_d14",
+                "bsp/tricore-tc3xx/.gdbinit",
+                "info registers d2 d14 d15 ",
+                "info registers d2 d15 ",
             ),
         ]
 
@@ -1030,6 +1110,16 @@ _default_exception_handler:
                         assert elf["symbols"]["__TRAPTAB_CPU0"] != elf["symbols"]["_start"], (
                             f"{spec['path']}: __TRAPTAB_CPU0 must not alias _start"
                         )
+                        trap_addrs = {
+                            h: elf["symbols"][h] for h in TRICORE_TRAP_HANDLERS
+                        }
+                        assert len(set(trap_addrs.values())) == len(TRICORE_TRAP_HANDLERS), (
+                            f"{spec['path']}: standard trap class stubs must have unique addresses: {trap_addrs}"
+                        )
+                        for h, addr in trap_addrs.items():
+                            assert tt["addr"] <= addr < tt["addr"] + tt["size"], (
+                                f"{spec['path']}: {h} (0x{addr:08x}) outside .traptab_tc0"
+                            )
                         if spec["start"] == "bsp/tricore-tc4xx/start.s":
                             assert ".hvtab_tc0" in secs, f"{spec['path']}: missing .hvtab_tc0 section"
                             hv = secs[".hvtab_tc0"]
@@ -1040,6 +1130,16 @@ _default_exception_handler:
                             assert elf["symbols"]["__HVTAB_CPU0"] != elf["symbols"]["_start"], (
                                 f"{spec['path']}: __HVTAB_CPU0 must not alias _start"
                             )
+                            hv_addrs = {
+                                h: elf["symbols"][h] for h in TRICORE_HV_TRAP_HANDLERS
+                            }
+                            assert len(set(hv_addrs.values())) == len(TRICORE_HV_TRAP_HANDLERS), (
+                                f"{spec['path']}: HV trap class stubs must have unique addresses: {hv_addrs}"
+                            )
+                            for h, addr in hv_addrs.items():
+                                assert hv["addr"] <= addr < hv["addr"] + hv["size"], (
+                                    f"{spec['path']}: {h} (0x{addr:08x}) outside .hvtab_tc0"
+                                )
                     if spec.get("has_clear_table"):
                         clear_tbl = _extract_clear_table(elf)
                         for bss_sec in (".bss", ".sbss", ".sbss3", ".sbss4"):
@@ -1077,6 +1177,14 @@ _default_exception_handler:
                             ("isync", r"\bisync\b"),
                         ):
                             assert re.search(pat, dis, re.I), f"{spec['start']}: disassembly missing {label}"
+                        if spec["start"] in ("bsp/tricore-tc3xx/start.s", "bsp/tricore-tc4xx/start.s"):
+                            assert re.search(r"\bdebug\b", dis, re.I), (
+                                f"{spec['start']}: disassembly missing debug halt instruction"
+                            )
+                            for cls_idx in range(8):
+                                assert re.search(rf"\bmov\s+d14,\s*{cls_idx}\b", dis, re.I), (
+                                    f"{spec['start']}: disassembly missing trap class load mov d14, {cls_idx}"
+                                )
                         checked_tc_disasm.add(spec["start"])
 
         assert len(checked_tc_disasm) == len(TRICORE_STARTUPS), (

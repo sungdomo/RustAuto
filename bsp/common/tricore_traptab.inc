@@ -46,18 +46,57 @@ _tricore_traptab_tc0:
 	j _trap_class7_nmi		/* 0x0E0 Class 7: Non-Maskable Interrupt (NMI) */
 	.p2align 5
 
+	.p2align 1
 _trap_class0_mmu:
+	mov d14, 0
+	debug
+	j _default_trap_handler
+
+	.p2align 1
 _trap_class1_protection:
+	mov d14, 1
+	debug
+	j _default_trap_handler
+
+	.p2align 1
 _trap_class2_instruction:
+	mov d14, 2
+	debug
+	j _default_trap_handler
+
+	.p2align 1
 _trap_class3_context:
+	mov d14, 3
+	debug
+	j _default_trap_handler
+
+	.p2align 1
 _trap_class4_bus:
+	mov d14, 4
+	debug
+	j _default_trap_handler
+
+	.p2align 1
 _trap_class5_assertion:
+	mov d14, 5
+	debug
+	j _default_trap_handler
+
+	.p2align 1
 _trap_class6_syscall:
+	mov d14, 6
+	debug
+	j _default_trap_handler
+
+	.p2align 1
 _trap_class7_nmi:
+	mov d14, 7
+	debug
 	j _default_trap_handler
 
 	.p2align 1
 _default_trap_handler:
+	debug
 	j _default_trap_handler
 
 .ifdef TRICORE_TC18
@@ -91,17 +130,56 @@ _tricore_hvtab_tc0:
 	j _hv_trap_class7		/* 0x0E0 HV Class 7 */
 	.p2align 5
 
+	.p2align 1
 _hv_trap_class0_hvcall:
+	mov d14, 0
+	debug
+	j _default_hv_trap_handler
+
+	.p2align 1
 _hv_trap_class1:
+	mov d14, 1
+	debug
+	j _default_hv_trap_handler
+
+	.p2align 1
 _hv_trap_class2:
+	mov d14, 2
+	debug
+	j _default_hv_trap_handler
+
+	.p2align 1
 _hv_trap_class3:
+	mov d14, 3
+	debug
+	j _default_hv_trap_handler
+
+	.p2align 1
 _hv_trap_class4:
+	mov d14, 4
+	debug
+	j _default_hv_trap_handler
+
+	.p2align 1
 _hv_trap_class5:
+	mov d14, 5
+	debug
+	j _default_hv_trap_handler
+
+	.p2align 1
 _hv_trap_class6:
+	mov d14, 6
+	debug
+	j _default_hv_trap_handler
+
+	.p2align 1
 _hv_trap_class7:
+	mov d14, 7
+	debug
 	j _default_hv_trap_handler
 
 	.p2align 1
 _default_hv_trap_handler:
+	debug
 	j _default_hv_trap_handler
 .endif
