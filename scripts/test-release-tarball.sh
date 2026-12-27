@@ -33,8 +33,8 @@ Clean-room smoke test for a self-contained RustAuto binary release tarball:
      'cargo build --offline --release' (via rust-toolchain.toml with no
      +rustauto override) on examples/cargo-nostd-demo, examples/cargo-std-demo,
      and examples/cargo-c-ffi-demo, and configures examples/cmake-cpp-demo
-     with -DRUSTAUTO_ENABLE_STACK_CHECK=ON without setting RUSTC or
-     RUSTAUTO_TOOLCHAIN_DIR overrides for Cargo (unless --skip-target-builds).
+     from the installed prefix with -DRUSTAUTO_ENABLE_STACK_CHECK=ON without
+     setting RUSTC or RUSTAUTO_TOOLCHAIN_DIR overrides (unless --skip-target-builds).
 EOF
 }
 
@@ -375,18 +375,21 @@ if (( SKIP_TARGET_BUILDS == 0 )); then
   build_cargo_example "cargo-std-demo" "std" "${STD_TARGETS[@]}"
   build_cargo_example "cargo-c-ffi-demo" "c-ffi" "${NOSTD_TARGETS[@]}"
 
-  echo "[test-release-tarball] Configuring examples/cmake-cpp-demo with -DRUSTAUTO_ENABLE_STACK_CHECK=ON..."
+  echo "[test-release-tarball] Configuring examples/cmake-cpp-demo from installed prefix with -DRUSTAUTO_ENABLE_STACK_CHECK=ON..."
   CMAKE_DEMO_BUILD="${CLEAN_ROOT}/cmake-cpp-demo-build"
   (
     cd "${CLEAN_ROOT}"
-    env -u RUSTAUTO_STACK_ANALYZER \
+    env -u RUSTAUTO_TOOLCHAIN_DIR -u RUSTAUTO_STACK_ANALYZER \
       cmake -S "${PKG_DIR}/examples/cmake-cpp-demo" -B "${CMAKE_DEMO_BUILD}" \
-        -DCMAKE_TOOLCHAIN_FILE="${PKG_DIR}/cmake/tricore-rustauto.cmake" \
-        -DRUSTAUTO_TOOLCHAIN_DIR="${INSTALL_PREFIX}" \
+        -DCMAKE_TOOLCHAIN_FILE="${INSTALL_PREFIX}/share/rustauto/cmake/tricore-rustauto.cmake" \
         -DRUSTAUTO_CPU=tc37x \
         -DRUSTAUTO_ENABLE_STACK_CHECK=ON \
         -DCMAKE_BUILD_TYPE=Release >/dev/null
   )
+  if ! grep -qx "RUSTAUTO_TOOLCHAIN_DIR:PATH=${INSTALL_PREFIX}" "${CMAKE_DEMO_BUILD}/CMakeCache.txt"; then
+    echo "ERROR: CMake did not auto-discover RUSTAUTO_TOOLCHAIN_DIR from installed prefix ${INSTALL_PREFIX}." >&2
+    exit 1
+  fi
   if ! grep -qx "RUSTAUTO_STACK_ANALYZER:FILEPATH=${INSTALL_PREFIX}/bin/rustauto-stack-analyzer" "${CMAKE_DEMO_BUILD}/CMakeCache.txt"; then
     echo "ERROR: CMake did not resolve RUSTAUTO_STACK_ANALYZER from installed prefix ${INSTALL_PREFIX}/bin/rustauto-stack-analyzer." >&2
     exit 1

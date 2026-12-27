@@ -15,11 +15,15 @@ Verifies:
   monolithic `Makefile` and every referenced repository file path exists on disk.
 - AGENTS.md stays synchronized with local-runnable jobs in .github/workflows/rustauto-ci.yml
   and workspace.members in Cargo.toml.
+- docs/IDE_SETUP.md and examples/*/.vscode/settings.json avoid stale ~/.local/rustauto/bin/
+  paths, nonexistent cmake/*.cmake filenames, cargo +rustauto commands, and RUSTUP_TOOLCHAIN
+  overrides.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
 import re
 import shlex
@@ -43,6 +47,8 @@ README_DOC = ROOT / "README.md"
 CLI_REFERENCE_DOC = ROOT / "docs" / "CLI_REFERENCE.md"
 IDE_SETUP_DOC = ROOT / "docs" / "IDE_SETUP.md"
 AGENTS_DOC = ROOT / "AGENTS.md"
+IDE_SETUP_DOC = ROOT / "docs" / "IDE_SETUP.md"
+EXAMPLES_DIR = ROOT / "examples"
 QUAL_REPORT_DOC = ROOT / "qualification" / "QUALIFICATION_REPORT.md"
 SAFETY_MANUAL_DOC = ROOT / "qualification" / "SAFETY_MANUAL.md"
 TCL_PLAN_DOC = ROOT / "qualification" / "TCL_PLAN.md"
@@ -74,6 +80,15 @@ FORBIDDEN_NO_ABI_FLAG = re.compile(
     r"(?:does not provide any ABI-selection CLI option|only parses `-mcpu=`|implements a single[^\n.]{0,40}ELF-EABI)",
     re.IGNORECASE,
 )
+FORBIDDEN_EIGHT_TARGETS = re.compile(
+    r"(?:\b8 Rust targets\b|Supported Rust Targets \(8\))",
+    re.IGNORECASE,
+)
+STALE_RUSTAUTO_BIN_PATH = re.compile(
+    r"(?:~|\$\{env:HOME\}|\$HOME)/\.local/rustauto/bin/"
+)
+FORBIDDEN_CARGO_PLUS_RUSTAUTO = re.compile(r"\bcargo\s+\+rustauto\b")
+CMAKE_FILE_REF_PATTERN = re.compile(r"\bcmake/[A-Za-z0-9._-]+\.cmake\b")
 MK_INCLUDE_PATTERN = re.compile(r"^include\s+(mk/\S+)\s*$", re.MULTILINE)
 BRACE_PATTERN = re.compile(r"\{([^{}]+)\}")
 BACKTICK_PATTERN = re.compile(r"`([^`]+)`")
@@ -1353,6 +1368,68 @@ def check_cli_and_ide_docs(
                 )
 
 
+
+def check_ide_setup_and_vscode_templates(errors: list[str]) -> None:
+    if not IDE_SETUP_DOC.is_file():
+        errors.append(f"Missing required file: {IDE_SETUP_DOC.relative_to(ROOT)}")
+    else:
+        text = IDE_SETUP_DOC.read_text(encoding="utf-8")
+        rel = IDE_SETUP_DOC.relative_to(ROOT)
+
+        stale_match = STALE_RUSTAUTO_BIN_PATH.search(text)
+        if stale_match:
+            errors.append(
+                f"{rel}: contains stale unversioned bin path '{stale_match.group(0)}' "
+                "(expected '.local/rustauto/current/bin/')"
+            )
+
+        if "RUSTUP_TOOLCHAIN" in text:
+            errors.append(
+                f"{rel}: contains 'RUSTUP_TOOLCHAIN' override that conflicts with rust-toolchain.toml pinning"
+            )
+
+        plus_match = FORBIDDEN_CARGO_PLUS_RUSTAUTO.search(text)
+        if plus_match:
+            errors.append(
+                f"{rel}: contains '{plus_match.group(0)}' override that conflicts with rust-toolchain.toml pinning"
+            )
+
+        for cmake_ref in sorted(set(CMAKE_FILE_REF_PATTERN.findall(text))):
+            if not (ROOT / cmake_ref).is_file():
+                errors.append(
+                    f"{rel}: references missing CMake file '{cmake_ref}'"
+                )
+
+    if not EXAMPLES_DIR.is_dir():
+        errors.append(f"Missing required directory: {EXAMPLES_DIR.relative_to(ROOT)}")
+        return
+
+    settings_files = sorted(EXAMPLES_DIR.glob("*/.vscode/settings.json"))
+    if not settings_files:
+        errors.append("examples/*/.vscode/settings.json: no VS Code template files found")
+        return
+
+    for settings_path in settings_files:
+        rel = settings_path.relative_to(ROOT)
+        text = settings_path.read_text(encoding="utf-8")
+        try:
+            json.loads(text)
+        except json.JSONDecodeError as exc:
+            errors.append(f"{rel}: invalid JSON ({exc})")
+
+        stale_match = STALE_RUSTAUTO_BIN_PATH.search(text)
+        if stale_match:
+            errors.append(
+                f"{rel}: contains stale unversioned bin path '{stale_match.group(0)}' "
+                "(expected '.local/rustauto/current/bin/')"
+            )
+
+        if "RUSTUP_TOOLCHAIN" in text:
+            errors.append(
+                f"{rel}: contains 'RUSTUP_TOOLCHAIN' override that conflicts with rust-toolchain.toml pinning"
+            )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args(argv)
@@ -1397,6 +1474,7 @@ def main(argv: list[str] | None = None) -> int:
     check_qualification_report(errors, matrix_reqs, staged_targets, staged_nostd)
     check_tcl_plan(errors, staged_targets, staged_nostd)
     check_agents_doc(errors, workspace_members, ci_local_jobs)
+    check_ide_setup_and_vscode_templates(errors)
 
     if errors:
         print("Documentation consistency check FAILED:", file=sys.stderr)

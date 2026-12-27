@@ -26,12 +26,12 @@ function(rustauto_init_toolchain)
   endif()
 
   if(NOT DEFINED RUSTAUTO_TOOLCHAIN_DIR OR "${RUSTAUTO_TOOLCHAIN_DIR}" STREQUAL "")
+    get_filename_component(_ra_cmake_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}" ABSOLUTE)
+    set(_ra_home "")
     if(DEFINED ENV{RUSTAUTO_HOME} AND NOT "$ENV{RUSTAUTO_HOME}" STREQUAL "")
       set(_ra_home "$ENV{RUSTAUTO_HOME}")
     elseif(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL "")
       set(_ra_home "$ENV{HOME}/.local/rustauto")
-    else()
-      set(_ra_home "")
     endif()
     if(DEFINED ENV{RUSTAUTO_TOOLCHAIN_DIR} AND NOT "$ENV{RUSTAUTO_TOOLCHAIN_DIR}" STREQUAL "")
       set(RUSTAUTO_TOOLCHAIN_DIR "$ENV{RUSTAUTO_TOOLCHAIN_DIR}" CACHE PATH "RustAuto toolchain root" FORCE)
@@ -39,25 +39,37 @@ function(rustauto_init_toolchain)
       set(RUSTAUTO_TOOLCHAIN_DIR "$ENV{RUSTAUTO_PREFIX}" CACHE PATH "RustAuto toolchain root" FORCE)
     elseif(DEFINED ENV{RUSTAUTO_TOOLCHAIN} AND NOT "$ENV{RUSTAUTO_TOOLCHAIN}" STREQUAL "")
       set(RUSTAUTO_TOOLCHAIN_DIR "$ENV{RUSTAUTO_TOOLCHAIN}" CACHE PATH "RustAuto toolchain root" FORCE)
-    elseif(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL "" AND EXISTS "$ENV{HOME}/.local/rustauto/current/bin/clang")
-      get_filename_component(_ra_root "$ENV{HOME}/.local/rustauto/current" ABSOLUTE)
-      set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root" FORCE)
-    elseif(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL "" AND EXISTS "$ENV{HOME}/.local/rustauto/bin/clang")
-      get_filename_component(_ra_root "$ENV{HOME}/.local/rustauto" ABSOLUTE)
-      set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root" FORCE)
-    elseif(EXISTS "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../build/toolchain/bin/clang")
-      get_filename_component(_ra_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../build/toolchain" ABSOLUTE)
-      set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root" FORCE)
-    elseif(EXISTS "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../toolchain/bin/clang")
-      get_filename_component(_ra_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../toolchain" ABSOLUTE)
-      set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root" FORCE)
-    elseif(EXISTS "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../../bin/clang")
+    elseif(_ra_cmake_dir MATCHES "/share/rustauto/cmake$"
+           AND EXISTS "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../../bin/clang"
+           AND NOT IS_DIRECTORY "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../../bin/clang")
       get_filename_component(_ra_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../.." ABSOLUTE)
       set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root" FORCE)
-    elseif(NOT "${_ra_home}" STREQUAL "" AND EXISTS "${_ra_home}/current/bin/clang")
+    elseif(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL ""
+           AND EXISTS "$ENV{HOME}/.local/rustauto/current/bin/clang"
+           AND NOT IS_DIRECTORY "$ENV{HOME}/.local/rustauto/current/bin/clang")
+      get_filename_component(_ra_root "$ENV{HOME}/.local/rustauto/current" ABSOLUTE)
+      set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root" FORCE)
+    elseif(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL ""
+           AND EXISTS "$ENV{HOME}/.local/rustauto/bin/clang"
+           AND NOT IS_DIRECTORY "$ENV{HOME}/.local/rustauto/bin/clang")
+      get_filename_component(_ra_root "$ENV{HOME}/.local/rustauto" ABSOLUTE)
+      set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root" FORCE)
+    elseif(EXISTS "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../build/toolchain/bin/clang"
+           AND NOT IS_DIRECTORY "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../build/toolchain/bin/clang")
+      get_filename_component(_ra_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../build/toolchain" ABSOLUTE)
+      set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root" FORCE)
+    elseif(EXISTS "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../toolchain/bin/clang"
+           AND NOT IS_DIRECTORY "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../toolchain/bin/clang")
+      get_filename_component(_ra_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../toolchain" ABSOLUTE)
+      set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root" FORCE)
+    elseif(NOT "${_ra_home}" STREQUAL ""
+           AND EXISTS "${_ra_home}/current/bin/clang"
+           AND NOT IS_DIRECTORY "${_ra_home}/current/bin/clang")
       get_filename_component(_ra_root "${_ra_home}/current" ABSOLUTE)
       set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root" FORCE)
-    elseif(NOT "${_ra_home}" STREQUAL "" AND EXISTS "${_ra_home}/bin/clang")
+    elseif(NOT "${_ra_home}" STREQUAL ""
+           AND EXISTS "${_ra_home}/bin/clang"
+           AND NOT IS_DIRECTORY "${_ra_home}/bin/clang")
       get_filename_component(_ra_root "${_ra_home}" ABSOLUTE)
       set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root" FORCE)
     else()

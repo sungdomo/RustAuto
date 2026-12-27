@@ -90,12 +90,6 @@ cargo rustauto-new my-cpp-app --template cmake-cpp --target tricore-tc162-unknow
 {
   "rust-analyzer.cargo.target": "tricore-tc162-unknown-none-eabi",
   "rust-analyzer.cargo.allTargets": false,
-  "rust-analyzer.cargo.extraEnv": {
-    "RUSTUP_TOOLCHAIN": "rustauto"
-  },
-  "rust-analyzer.server.extraEnv": {
-    "RUSTUP_TOOLCHAIN": "rustauto"
-  },
   "rust-analyzer.check.command": "clippy",
   "rust-analyzer.check.allTargets": false,
   "rust-analyzer.check.extraArgs": [
@@ -189,11 +183,11 @@ cmake --build examples/cmake-cpp-demo/build-g4mh --target dsp_c_clang_tidy cmake
 
 #### Mixed Rust + C/C++ Cargo FFI Projects (`examples/cargo-c-ffi-demo`)
 
-Run `clang-tidy` using the starter `.clang-tidy` file next to `cargo +rustauto clippy` in one CI pipeline:
+Run `clang-tidy` using the starter `.clang-tidy` file next to `cargo clippy` in one CI pipeline:
 
 ```bash
 # Check Rust #![no_std] code
-cargo +rustauto clippy --offline --manifest-path examples/cargo-c-ffi-demo/Cargo.toml \
+cargo clippy --offline --manifest-path examples/cargo-c-ffi-demo/Cargo.toml \
   --target tricore-tc162-unknown-none-eabi -- -D warnings
 
 # Check C11 and C++17 FFI sources with the bundled TriCore target flags

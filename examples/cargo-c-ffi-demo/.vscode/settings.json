@@ -1,21 +1,15 @@
 {
   "rust-analyzer.cargo.target": "tricore-tc162-unknown-none-eabi",
   "rust-analyzer.cargo.allTargets": false,
-  "rust-analyzer.cargo.extraEnv": {
-    "RUSTUP_TOOLCHAIN": "rustauto"
-  },
-  "rust-analyzer.server.extraEnv": {
-    "RUSTUP_TOOLCHAIN": "rustauto"
-  },
   "rust-analyzer.check.command": "clippy",
   "rust-analyzer.check.allTargets": false,
   "rust-analyzer.check.extraArgs": [
     "--offline"
   ],
   "rust-analyzer.procMacro.enable": true,
-  "clangd.path": "${env:HOME}/.local/rustauto/bin/clangd",
+  "clangd.path": "${env:HOME}/.local/rustauto/current/bin/clangd",
   "clangd.arguments": [
     "--background-index",
-    "--query-driver=${env:HOME}/.local/rustauto/bin/clang*"
+    "--query-driver=${env:HOME}/.local/rustauto/current/bin/clang*"
   ]
 }
