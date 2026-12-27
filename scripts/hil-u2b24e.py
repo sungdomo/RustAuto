@@ -3,6 +3,7 @@
 
 import argparse
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -125,6 +126,71 @@ def resolve_gdb_bin(cli_gdb_bin: str = "") -> str:
     )
 
 
+_IPV6_HOST_RE = re.compile(r"^[0-9A-Fa-f:.]+(?:%[A-Za-z0-9._-]+)?$")
+_HOST_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]*$")
+_SERIAL_POSIX_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
+_SERIAL_COM_RE = re.compile(r"^COM[0-9]+$", re.IGNORECASE)
+
+
+def _parse_gdb_port(port_str: str) -> int:
+    if not port_str.isascii() or not port_str.isdigit():
+        raise ValueError(
+            f"invalid port '{port_str}' in GDB target (expected 1..=65535)"
+        )
+    port = int(port_str)
+    if port < 1 or port > 65535:
+        raise ValueError(
+            f"invalid port '{port_str}' in GDB target (expected 1..=65535)"
+        )
+    return port
+
+
+def validate_gdb_target(target: str) -> None:
+    if not target:
+        raise ValueError("GDB target must not be empty")
+    if target.startswith("|"):
+        raise ValueError("GDB pipe targets starting with '|' are not allowed")
+    if any((not ch.isascii()) or ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in target):
+        raise ValueError(
+            "GDB target must not contain whitespace, newlines, or control characters"
+        )
+
+    if target.startswith("["):
+        if "]:" not in target[1:]:
+            raise ValueError(
+                f"invalid IPv6 GDB target '{target}' (expected [ipv6]:<port>)"
+            )
+        addr, port_str = target[1:].split("]:", 1)
+        if ":" not in addr or not _IPV6_HOST_RE.fullmatch(addr):
+            raise ValueError(
+                f"invalid IPv6 address in GDB target '{target}' (expected [ipv6]:<port>)"
+            )
+        _parse_gdb_port(port_str)
+        return
+
+    if _SERIAL_POSIX_RE.fullmatch(target) or _SERIAL_COM_RE.fullmatch(target):
+        return
+
+    if ":" in target:
+        host, port_str = target.split(":", 1)
+        if ":" in port_str:
+            raise ValueError(
+                f"invalid GDB target '{target}' (use [ipv6]:<port> for IPv6 addresses)"
+            )
+        if host and not _HOST_RE.fullmatch(host):
+            raise ValueError(
+                f"invalid host '{host}' in GDB target '{target}' "
+                "(expected <host>:<port>, [ipv6]:<port>, or serial device path)"
+            )
+        _parse_gdb_port(port_str)
+        return
+
+    raise ValueError(
+        f"invalid GDB target '{target}' "
+        "(expected <host>:<port>, [ipv6]:<port>, or serial device path)"
+    )
+
+
 def build_gdb_batch_script(
     target: str,
     e_entry: int,
@@ -134,6 +200,7 @@ def build_gdb_batch_script(
     seg_files: list[tuple[int, str]],
     out_bin_path: str,
 ) -> str:
+    validate_gdb_target(target)
     lines = [
         "set pagination off",
         "set confirm off",
@@ -166,6 +233,10 @@ def run_gdb(
     gdb_bin: str = "",
     timeout_s: int = DEFAULT_GDB_TIMEOUT_S,
 ) -> bool:
+    try:
+        validate_gdb_target(target)
+    except ValueError as exc:
+        raise SystemExit(f"[hil-u2b24e] Invalid --gdb-target: {exc}") from exc
     gdb = resolve_gdb_bin(gdb_bin)
     mb_addr = syms.get("HIL_MAILBOX", MAILBOX_ADDR)
     halt_addr = syms["_halt"]
@@ -257,6 +328,12 @@ def main():
         help=f"GDB batch timeout in seconds (default: {DEFAULT_GDB_TIMEOUT_S})",
     )
     args = ap.parse_args()
+
+    if args.backend == "gdb":
+        try:
+            validate_gdb_target(args.gdb_target)
+        except ValueError as exc:
+            raise SystemExit(f"[hil-u2b24e] Invalid --gdb-target: {exc}") from exc
 
     if not os.path.isfile(args.elf):
         raise SystemExit(f"ELF not found: {args.elf}")

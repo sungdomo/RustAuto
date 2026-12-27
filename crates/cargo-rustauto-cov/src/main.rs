@@ -4,6 +4,7 @@ use cargo_rustauto_cov::{
     evaluate_thresholds, extract_profile_qemu, extract_profile_winidea, generate_coverage_exports,
     inspect_c_cpp_instrumentation, list_elf32_sections, parse_cli_args, reassemble_chunks,
     render_audit_manifest_json, render_json_report, run_llvm_coverage_pipeline_multi, usage_text,
+    validate_runner_preflight,
 };
 use rustauto_targets::cli::{EXIT_OK, EXIT_USAGE, print_arg_error, print_help, print_version};
 use std::env;
@@ -15,6 +16,7 @@ const TOOL_NAME: &str = "cargo-rustauto-cov";
 const USAGE_LINE: &str = "cargo-rustauto-cov [OPTIONS]";
 
 fn run(cfg: &CliConfig) -> Result<i32, String> {
+    validate_runner_preflight(cfg)?;
     let tc = discover_toolchain(cfg.toolchain_dir.as_deref());
     fs::create_dir_all(&cfg.out_dir)
         .map_err(|e| format!("failed to create {}: {e}", cfg.out_dir.display()))?;
