@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 from pathlib import Path
 import struct
 import subprocess
@@ -459,6 +461,269 @@ class TestWinIdeaSession(unittest.TestCase):
                 ec.stop.assert_called_once()
 
 
+class TestCsaUnwinding(unittest.TestCase):
+    def test_decode_csa_addr(self) -> None:
+        self.assertEqual(hil_common.decode_csa_addr(0x00070100), 0x70004000)
+        self.assertEqual(hil_common.decode_csa_addr(0x00170100), 0x70004000)
+        self.assertEqual(hil_common.decode_csa_addr(0x00DDFFFF), 0xD03FFFC0)
+        self.assertEqual(hil_common.decode_csa_addr(0x00000000), 0x00000000)
+
+    def test_walk_csa_chain_upper_lower_and_termination(self) -> None:
+        # Frame 0 (upper) @ seg=7, off=0x0010 -> 0x70000400, links to Frame 1 (lower)
+        pcxi0 = (1 << 20) | (7 << 16) | 0x0010
+        pcxi1 = (0 << 20) | (7 << 16) | 0x0011
+        pcxi2 = (1 << 20) | (7 << 16) | 0x0012
+
+        f0_words = (pcxi1, 0x00000B80, 0x70037F00, 0x70100044) + tuple(range(4, 16))
+        f1_words = (pcxi2, 0x70100088, 0x11111111, 0x22222222) + tuple(range(104, 116))
+        f2_words = (0x00100000, 0x00000B80, 0x70037F40, 0x701000CC) + tuple(range(204, 216))
+
+        mem = {
+            0x70000400: struct.pack("<16I", *f0_words),
+            0x70000440: struct.pack("<16I", *f1_words),
+            0x70000480: struct.pack("<16I", *f2_words),
+        }
+        fake_session = mock.MagicMock()
+        fake_session.read_memory.side_effect = lambda addr, size: mem[addr][:size]
+
+        frames = hil_common.walk_csa_chain(fake_session, pcxi0, max_depth=8)
+        self.assertEqual(len(frames), 3)
+
+        self.assertEqual(frames[0].addr, 0x70000400)
+        self.assertTrue(frames[0].is_upper)
+        self.assertEqual(frames[0].kind, "upper")
+        self.assertEqual(frames[0].next_pcxi, pcxi1)
+        self.assertEqual(frames[0].return_addr, 0x70100044)
+        self.assertEqual(frames[0].words, f0_words)
+
+        self.assertEqual(frames[1].addr, 0x70000440)
+        self.assertFalse(frames[1].is_upper)
+        self.assertEqual(frames[1].kind, "lower")
+        self.assertEqual(frames[1].next_pcxi, pcxi2)
+        self.assertEqual(frames[1].return_addr, 0x70100088)
+        self.assertEqual(frames[1].words, f1_words)
+
+        self.assertEqual(frames[2].addr, 0x70000480)
+        self.assertTrue(frames[2].is_upper)
+        self.assertEqual(frames[2].return_addr, 0x701000CC)
+
+    def test_walk_csa_chain_respects_max_depth_and_zero_link(self) -> None:
+        pcxi_self = (1 << 20) | (7 << 16) | 0x0001
+        raw_self = struct.pack("<16I", pcxi_self, *([0] * 15))
+        fake_session = mock.MagicMock()
+        fake_session.read_memory.return_value = raw_self
+
+        frames = hil_common.walk_csa_chain(fake_session, pcxi_self, max_depth=3)
+        self.assertEqual(len(frames), 3)
+        self.assertEqual(fake_session.read_memory.call_count, 3)
+
+        fake_session.reset_mock()
+        self.assertEqual(hil_common.walk_csa_chain(fake_session, 0x00100000), [])
+        fake_session.read_memory.assert_not_called()
+
+
+class TestMailboxHelpers(unittest.TestCase):
+    def test_log_elf_segments_and_read_mailbox_u32(self) -> None:
+        elf = hil_common.Elf32Info(
+            entry=0x70100000,
+            segments=[(0x70100000, b"\x00" * 16, 16)],
+            symbols={"_halt": 0x70100020},
+            symbol_sizes={},
+            section_sizes={},
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            hil_common.log_elf_segments(elf)
+        out = buf.getvalue()
+        self.assertIn("ELF entry=0x70100000 _halt=0x70100020 segs=1", out)
+        self.assertIn("PT_LOAD paddr=0x70100000 filesz=16 memsz=16 (RAM OK)", out)
+
+        fake_session = mock.MagicMock()
+        fake_session.read_memory.return_value = struct.pack("<3I", 0x11111111, 42, 0xCAFEBABE)
+        got = hil_common.read_mailbox_u32(fake_session, ("a", "b", "c"))
+        fake_session.read_memory.assert_called_once_with(hil_common.MAILBOX_ADDR, 12)
+        self.assertEqual(got, {"a": 0x11111111, "b": 42, "c": 0xCAFEBABE})
+        self.assertEqual(hil_common.read_mailbox_u32(fake_session, ()), {})
+
+    def test_verify_mailbox_pass_fail_info(self) -> None:
+        fields = ("magic", "bad", "info_only")
+        got = {"magic": 0x52555354, "bad": 0x00000001, "info_only": 7}
+        expected = {"magic": 0x52555354, "bad": 0x00000002}
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            mismatches = hil_common.verify_mailbox(fields, got, expected, name_width=12)
+        self.assertEqual(mismatches, ["bad"])
+        out = buf.getvalue()
+        self.assertIn("  PASS magic        = 0x52555354 (expected 0x52555354)", out)
+        self.assertIn("  FAIL bad          = 0x00000001 (expected 0x00000002)", out)
+        self.assertIn("  INFO info_only    = 0x00000007 (7)", out)
+
+
+class TestRunTc4d9MailboxTest(unittest.TestCase):
+    def _write_test_elf(
+        self,
+        td: str,
+        *,
+        data_addr: int = 0x70030100,
+        extra_symbols: list[tuple[str, int, int]] | None = None,
+    ) -> Path:
+        elf_path = Path(td) / "suite.elf"
+        symbols = [("_start", 0x70100000, 16), ("_halt", 0x70100020, 4)]
+        if extra_symbols:
+            symbols.extend(extra_symbols)
+        elf_path.write_bytes(
+            build_elf32(
+                entry=0x70100000,
+                segments=[
+                    (0x70100000, b"\x01\x02\x03\x04" * 4, 16),
+                    (data_addr, b"\xAA\xBB\xCC\xDD", 4),
+                ],
+                symbols=symbols,
+            )
+        )
+        return elf_path
+
+    def test_pass_flow_callbacks_and_reboot_flash(self) -> None:
+        pkg, ic, _cmgr, _sess, ec, dc = make_fake_ic()
+        dc.readMemory.return_value = struct.pack("<3I", 0x52555354, 55, 0x1234)
+        events: list[str] = []
+
+        with tempfile.TemporaryDirectory() as td:
+            elf_path = self._write_test_elf(td)
+            args = hil_common.parse_tc4d9_args(
+                "test",
+                str(elf_path),
+                include_reboot_flash=True,
+                argv=["--reboot-flash", "--timeout-ms", "4000"],
+            )
+            stdout_buf = io.StringIO()
+            with (
+                mock.patch.dict(sys.modules, {"isystem": pkg, "isystem.connect": ic}),
+                mock.patch.object(hil_common, "port_open", return_value=True),
+                contextlib.redirect_stdout(stdout_buf),
+            ):
+                rc = hil_common.run_tc4d9_mailbox_test(
+                    args,
+                    fields=("magic", "fib10", "cpu_id"),
+                    expected={"magic": 0x52555354, "fib10": 55},
+                    suite_label="TEST HIL",
+                    name_width=12,
+                    reboot_flash_message="Rebooting flash...",
+                    before_halt=lambda _s, _e: events.append("before_halt"),
+                    after_halt=lambda _s, _e: events.append("after_halt"),
+                    after_upload=lambda _s, _e: events.append("after_upload"),
+                    on_post_run=lambda _s, _e, _h: events.append("on_post_run"),
+                    after_verify=lambda _s, _e, _g, m: events.append(f"after_verify:{m}"),
+                )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            events,
+            ["before_halt", "after_halt", "after_upload", "on_post_run", "after_verify:[]"],
+        )
+        ec.resetAndRun.assert_called_once()
+        out = stdout_buf.getvalue()
+        self.assertIn("PASS magic", out)
+        self.assertIn("INFO cpu_id", out)
+        self.assertIn("Rebooting flash...", out)
+        self.assertIn("TEST HIL PASSED: 2/2 assertions verified", out)
+
+    def test_std_range_hv_overrides_and_dynamic_expected(self) -> None:
+        pkg, ic, _cmgr, _sess, ec, dc = make_fake_ic()
+        dc.readMemory.return_value = struct.pack("<2I", 0x48563138, 0x70100100)
+
+        with tempfile.TemporaryDirectory() as td:
+            elf_path = self._write_test_elf(
+                td,
+                data_addr=0x70010000,
+                extra_symbols=[("__HV_TRAP_TABLE", 0x70100100, 32)],
+            )
+            args = hil_common.parse_tc4d9_args("hv", str(elf_path), argv=[])
+            stdout_buf = io.StringIO()
+            with (
+                mock.patch.dict(sys.modules, {"isystem": pkg, "isystem.connect": ic}),
+                mock.patch.object(hil_common, "port_open", return_value=True),
+                contextlib.redirect_stdout(stdout_buf),
+            ):
+                rc = hil_common.run_tc4d9_mailbox_test(
+                    args,
+                    fields=("magic", "bhv_after"),
+                    expected=lambda elf, _got: {
+                        "magic": 0x48563138,
+                        "bhv_after": elf.symbols["__HV_TRAP_TABLE"],
+                    },
+                    suite_label="HV HIL",
+                    dspr0_range=hil_common.DSPR0_RANGE_STD,
+                    symbols=("_start", "_halt", "__HV_TRAP_TABLE"),
+                    mailbox_zero_size=128,
+                    reset_halt=True,
+                    fallback_run=False,
+                )
+
+        self.assertEqual(rc, 0)
+        ec.reset.assert_called_once()
+        # Last writeMemory call before run is zero_mailbox(128)
+        zero_call = dc.writeMemory.call_args_list[-1].args
+        self.assertEqual(zero_call[2], hil_common.MAILBOX_ADDR)
+        self.assertEqual(zero_call[3], 128)
+
+    def test_mismatch_and_stderr_routing(self) -> None:
+        pkg, ic, _cmgr, _sess, _ec, dc = make_fake_ic()
+        dc.readMemory.return_value = struct.pack("<2I", 0xDEAD, 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            elf_path = self._write_test_elf(td)
+            args = hil_common.parse_tc4d9_args("fail", str(elf_path), argv=[])
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.dict(sys.modules, {"isystem": pkg, "isystem.connect": ic}),
+                mock.patch.object(hil_common, "port_open", return_value=True),
+                contextlib.redirect_stdout(out_buf),
+                contextlib.redirect_stderr(err_buf),
+            ):
+                rc = hil_common.run_tc4d9_mailbox_test(
+                    args,
+                    expected={"magic": 0x1234, "ok": 1},
+                    suite_label="EXT HIL",
+                    fail_to_stderr=True,
+                    fail_message=lambda m: f"EXT FAILED: {m}",
+                )
+
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL magic", out_buf.getvalue())
+        self.assertIn("EXT FAILED: ['magic']", err_buf.getvalue())
+
+    def test_connection_error_returns_2_and_pflash_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            elf_path = self._write_test_elf(td)
+            args = hil_common.parse_tc4d9_args("conn", str(elf_path), argv=[])
+            err_buf = io.StringIO()
+            with (
+                mock.patch.dict(sys.modules, {"isystem": None, "isystem.connect": None}),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(err_buf),
+            ):
+                rc = hil_common.run_tc4d9_mailbox_test(
+                    args,
+                    expected={"magic": 1},
+                    suite_label="CONN HIL",
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn("ERROR:", err_buf.getvalue())
+
+            pflash_elf = Path(td) / "pflash.elf"
+            pflash_elf.write_bytes(
+                build_elf32(entry=0x80000000, segments=[(0x80000000, b"\x00\x00", 2)])
+            )
+            bad_args = hil_common.parse_tc4d9_args("pflash", str(pflash_elf), argv=[])
+            with self.assertRaises(RuntimeError):
+                hil_common.run_tc4d9_mailbox_test(
+                    bad_args,
+                    expected={"magic": 1},
+                    suite_label="PFLASH",
+                )
+
+
 class TestRefactoredScriptsHygiene(unittest.TestCase):
     REFACTORED_SCRIPTS = (
         "hil-tc4d9.py",
@@ -503,6 +768,42 @@ class TestRefactoredScriptsHygiene(unittest.TestCase):
         dl_idx = src.index("downloadWithoutCode()")
         wr_idx = src.index("write_segments(")
         self.assertLess(dl_idx, wr_idx)
+
+    def test_mailbox_runners_delegate_to_shared_runner(self) -> None:
+        mailbox_runners = (
+            "hil-tc4d9.py",
+            "hil-tc4d9-c.py",
+            "hil-tc4d9-ext.py",
+            "hil-tc4d9-hv.py",
+            "hil-tc4d9-smp.py",
+            "hil-tc4d9-std.py",
+            "hil-tc4d9-std-smp.py",
+        )
+        forbidden = (
+            "WinIdeaSession",
+            "except WinIdeaConnectionError",
+            "read_memory(MAILBOX_ADDR",
+        )
+        for name in mailbox_runners:
+            src = (SCRIPTS_DIR / name).read_text(encoding="utf-8")
+            self.assertIn("run_tc4d9_mailbox_test(", src, msg=f"{name} must delegate to run_tc4d9_mailbox_test")
+            for pat in forbidden:
+                self.assertNotIn(pat, src, msg=f"{name} still contains inline {pat}")
+
+    def test_csa_scripts_delegate_to_shared_walker(self) -> None:
+        forbidden = (
+            "def decode_csa_addr(",
+            "def walk_csa_chain(",
+            ">> 20",
+            "<< 6",
+            "read_memory(csa_addr, 64)",
+            "read_memory(addr, 64)",
+        )
+        for name in ("hil-tc4d9-dwarf.py", "hil-tc4d9-std-smp.py"):
+            src = (SCRIPTS_DIR / name).read_text(encoding="utf-8")
+            self.assertIn("walk_csa_chain(", src, msg=f"{name} must call shared walk_csa_chain")
+            for pat in forbidden:
+                self.assertNotIn(pat, src, msg=f"{name} still contains local CSA logic {pat}")
 
 
 if __name__ == "__main__":
