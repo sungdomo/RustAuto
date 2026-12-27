@@ -3,12 +3,18 @@ use crate::catalog::TARGET_CATALOG;
 use crate::json::{JsonValue, parse_json};
 use crate::sha256::sha256_file;
 use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Documented exit codes per failure category (matching `ferrocene-self-test` style).
 pub const EXIT_SELF_TEST_OK: i32 = 0;
@@ -85,7 +91,8 @@ const ET_DYN: u16 = 3;
 const EM_V800: u16 = 36;
 const EM_TRICORE: u16 = 44;
 
-static COMPILE_TEMP_DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
+static COMPILE_TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_TEMP_DIR_ATTEMPTS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelfTestOptions {
@@ -1119,21 +1126,45 @@ struct TempDirGuard {
 
 impl TempDirGuard {
     fn new(stem: &str) -> Result<Self, String> {
-        let seq = COMPILE_TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rustauto_self_test_{}_{}_{}",
-            std::process::id(),
-            seq,
-            stem
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).map_err(|err| {
-            format!(
-                "failed to create isolated temporary directory '{}': {err}",
-                path.display()
-            )
-        })?;
-        Ok(Self { path })
+        Self::new_in(&std::env::temp_dir(), stem)
+    }
+
+    fn new_in(base_dir: &Path, stem: &str) -> Result<Self, String> {
+        let pid = std::process::id();
+        Self::new_in_with(base_dir, || {
+            let seq = COMPILE_TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let rand_hex = random_hex_128(pid, seq);
+            format!("rustauto_self_test_{pid}_{seq}_{rand_hex}_{stem}")
+        })
+    }
+
+    fn new_in_with<F>(base_dir: &Path, mut next_name: F) -> Result<Self, String>
+    where
+        F: FnMut() -> String,
+    {
+        let mut builder = DirBuilder::new();
+        builder.recursive(false);
+        #[cfg(unix)]
+        builder.mode(0o700);
+
+        for _ in 0..MAX_TEMP_DIR_ATTEMPTS {
+            let candidate = base_dir.join(next_name());
+            match builder.create(&candidate) {
+                Ok(()) => return Ok(Self { path: candidate }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(format!(
+                        "failed to create isolated temporary directory '{}': {err}",
+                        candidate.display()
+                    ));
+                }
+            }
+        }
+
+        Err(format!(
+            "failed to create isolated temporary directory under '{}' after {MAX_TEMP_DIR_ATTEMPTS} attempts: path collisions",
+            base_dir.display()
+        ))
     }
 
     fn path(&self) -> &Path {
@@ -1145,6 +1176,59 @@ impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+fn random_hex_128(pid: u32, seq: u64) -> String {
+    let mut bytes = [0u8; 16];
+    let filled_from_os = fill_os_random(&mut bytes);
+    if !filled_from_os {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut h1 = RandomState::new().build_hasher();
+        h1.write_u32(pid);
+        h1.write_u64(seq);
+        h1.write_u128(nanos);
+        let a = h1.finish();
+
+        let mut h2 = RandomState::new().build_hasher();
+        h2.write_u64(a);
+        h2.write_u64(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let b = h2.finish();
+
+        bytes[..8].copy_from_slice(&a.to_le_bytes());
+        bytes[8..].copy_from_slice(&b.to_le_bytes());
+    }
+
+    let mut hex = String::with_capacity(32);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+#[cfg(unix)]
+fn fill_os_random(buf: &mut [u8]) -> bool {
+    use std::io::Read;
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(buf))
+        .is_ok()
+}
+
+#[cfg(not(unix))]
+fn fill_os_random(_buf: &mut [u8]) -> bool {
+    false
+}
+
+fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(path)?;
+    file.write_all(contents)
 }
 
 fn validate_elf32(path: &Path, expected_machine: u16) -> Result<(), String> {
@@ -1323,7 +1407,7 @@ fn check_compile_link(prefix: &Path, skip: bool) -> CheckCategoryReport {
     ];
 
     for (path, content) in sources {
-        if let Err(err) = fs::write(path, content) {
+        if let Err(err) = write_private_file(path, content.as_bytes()) {
             return CheckCategoryReport {
                 category: "compile-link".to_string(),
                 exit_code: EXIT_COMPILE_LINK_FAILURE,
@@ -2000,5 +2084,213 @@ exit 0
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_dir_guard_creates_private_0700_unique_dirs_and_cleans_up_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (path_a, path_b) = {
+            let guard_a = TempDirGuard::new("unit_private_a")
+                .expect("failed to create first isolated temp dir");
+            let guard_b = TempDirGuard::new("unit_private_b")
+                .expect("failed to create second isolated temp dir");
+
+            let path_a = guard_a.path().to_path_buf();
+            let path_b = guard_b.path().to_path_buf();
+            assert_ne!(path_a, path_b, "consecutive temp dirs must be distinct");
+
+            for (path, expected_stem) in [(&path_a, "unit_private_a"), (&path_b, "unit_private_b")]
+            {
+                assert!(path.is_dir(), "expected dir to exist: {}", path.display());
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .expect("temp dir name must be valid UTF-8");
+                assert!(
+                    name.starts_with("rustauto_self_test_") && name.ends_with(expected_stem),
+                    "unexpected temp dir name: {name}"
+                );
+                let mode = fs::metadata(path)
+                    .expect("failed to stat temp dir")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o700, "expected mode 0o700, got {mode:o}");
+            }
+
+            (path_a, path_b)
+        };
+
+        assert!(
+            !path_a.exists(),
+            "expected TempDirGuard to remove {} on drop",
+            path_a.display()
+        );
+        assert!(
+            !path_b.exists(),
+            "expected TempDirGuard to remove {} on drop",
+            path_b.display()
+        );
+    }
+
+    #[test]
+    fn temp_dir_guard_retries_on_collision_without_modifying_existing_dir() {
+        let base = TempDirGuard::new("collision_base").expect("failed to create base dir");
+        let existing_dir = base.path().join("colliding_dir");
+        fs::create_dir(&existing_dir).expect("failed to pre-create colliding dir");
+        let sentinel_file = existing_dir.join("sentinel.txt");
+        fs::write(&sentinel_file, b"keep-me").expect("failed to write sentinel");
+
+        let mut attempt = 0usize;
+        let guard = TempDirGuard::new_in_with(base.path(), || {
+            attempt += 1;
+            if attempt == 1 {
+                "colliding_dir".to_string()
+            } else {
+                "fresh_dir".to_string()
+            }
+        })
+        .expect("TempDirGuard should retry past AlreadyExists");
+
+        assert_eq!(attempt, 2);
+        assert_eq!(guard.path(), base.path().join("fresh_dir"));
+        assert!(guard.path().is_dir());
+        assert_eq!(
+            fs::read(&sentinel_file).expect("pre-existing sentinel must remain intact"),
+            b"keep-me"
+        );
+        drop(guard);
+
+        let mut exhausted_attempts = 0usize;
+        let err = TempDirGuard::new_in_with(base.path(), || {
+            exhausted_attempts += 1;
+            "colliding_dir".to_string()
+        })
+        .err()
+        .expect("exhausting all collision attempts must fail");
+        assert_eq!(exhausted_attempts, MAX_TEMP_DIR_ATTEMPTS);
+        assert!(
+            err.contains("path collisions"),
+            "expected collision error, got: {err}"
+        );
+        assert_eq!(
+            fs::read(&sentinel_file).expect("sentinel must remain intact after collision failure"),
+            b"keep-me"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_file_enforces_0600_and_rejects_existing_files_and_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = TempDirGuard::new("private_file_test").expect("failed to create temp dir");
+        let file_path = dir.path().join("smoke.rs");
+        write_private_file(&file_path, b"fn main() {}\n")
+            .expect("write_private_file should create new file");
+
+        let mode = fs::metadata(&file_path)
+            .expect("failed to stat private file")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "expected mode 0o600, got {mode:o}");
+
+        let dup_err = write_private_file(&file_path, b"overwrite")
+            .expect_err("write_private_file must reject existing file");
+        assert_eq!(dup_err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&file_path).unwrap(), b"fn main() {}\n");
+
+        let canary_path = dir.path().join("canary.txt");
+        write_private_file(&canary_path, b"CANARY-UNTOUCHED\n")
+            .expect("failed to write canary file");
+        let symlink_path = dir.path().join("nostd_smoke.rs");
+        symlink(&canary_path, &symlink_path).expect("failed to create symlink");
+
+        let sym_err = write_private_file(&symlink_path, b"malicious-overwrite")
+            .expect_err("write_private_file must refuse to follow symlink");
+        assert_eq!(sym_err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read(&canary_path).unwrap(),
+            b"CANARY-UNTOUCHED\n",
+            "symlink target must not be overwritten"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_compile_link_does_not_overwrite_symlink_in_predicted_dir() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        const CHILD_ENV: &str = "RUSTAUTO_SELF_TEST_SYMLINK_CHILD";
+        const CANARY_ENV: &str = "RUSTAUTO_SELF_TEST_CANARY_PATH";
+        const PREFIX_ENV: &str = "RUSTAUTO_SELF_TEST_PREFIX_PATH";
+        const SENTINEL: &[u8] = b"CANARY-MUST-NOT-BE-OVERWRITTEN\n";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let scratch_tmp = std::env::temp_dir();
+            let canary_path =
+                PathBuf::from(std::env::var_os(CANARY_ENV).expect("missing canary path env var"));
+            let prefix_path =
+                PathBuf::from(std::env::var_os(PREFIX_ENV).expect("missing prefix path env var"));
+            let pid = std::process::id();
+            let predicted_dir =
+                scratch_tmp.join(format!("rustauto_self_test_{pid}_0_compile_link"));
+            fs::create_dir(&predicted_dir).expect("failed to pre-create predicted dir");
+            symlink(&canary_path, predicted_dir.join("nostd_smoke.rs"))
+                .expect("failed to pre-plant nostd_smoke.rs symlink");
+            let mut ro_perms = fs::metadata(&predicted_dir).unwrap().permissions();
+            ro_perms.set_mode(0o555);
+            fs::set_permissions(&predicted_dir, ro_perms).unwrap();
+
+            let _report = check_compile_link(&prefix_path, false);
+
+            let canary_after = fs::read(&canary_path).expect("failed to read canary file");
+            assert_eq!(
+                canary_after, SENTINEL,
+                "canary file was overwritten through pre-planted symlink"
+            );
+
+            // Restore write permission so parent TempDirGuard can clean up scratch_tmp.
+            let mut rw_perms = fs::metadata(&predicted_dir).unwrap().permissions();
+            rw_perms.set_mode(0o700);
+            fs::set_permissions(&predicted_dir, rw_perms).unwrap();
+            return;
+        }
+
+        let scratch_tmp =
+            TempDirGuard::new("symlink_scratch_tmp").expect("failed to create scratch TMPDIR");
+        let canary_dir =
+            TempDirGuard::new("symlink_canary_dir").expect("failed to create canary dir");
+        let empty_prefix =
+            TempDirGuard::new("symlink_empty_prefix").expect("failed to create empty prefix");
+        let canary_path = canary_dir.path().join("canary.txt");
+        write_private_file(&canary_path, SENTINEL).expect("failed to write canary file");
+
+        let exe = std::env::current_exe().expect("failed to locate test binary");
+        let output = Command::new(exe)
+            .arg("--exact")
+            .arg("self_test::tests::check_compile_link_does_not_overwrite_symlink_in_predicted_dir")
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1")
+            .env(CANARY_ENV, &canary_path)
+            .env(PREFIX_ENV, empty_prefix.path())
+            .env("TMPDIR", scratch_tmp.path())
+            .output()
+            .expect("failed to spawn child test process");
+
+        assert!(
+            output.status.success(),
+            "child regression test failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read(&canary_path).expect("failed to read canary after child exit"),
+            SENTINEL
+        );
     }
 }
