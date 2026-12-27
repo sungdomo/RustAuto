@@ -164,6 +164,7 @@ fn equals_syntax_accepted_and_invalid_args_exit_two_with_usage() {
         &["--json=true"][..],
         &["--runner=invalid"][..],
         &["--format=bogus"][..],
+        &["--target-profile=bogus"][..],
     ] {
         let out = Command::new(bin_path()).args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "args={args:?}");
@@ -256,6 +257,17 @@ fn multi_profraw_and_audit_bundle_end_to_end() {
     let manifest_txt = fs::read_to_string(bundle_dir.join("audit-manifest.json")).unwrap();
     let manifest_val = parse_json(&manifest_txt).unwrap();
     let mobj = manifest_val.as_object().unwrap();
+    assert_eq!(
+        mobj.get("target_profile").and_then(JsonValue::as_str),
+        Some("tc3xx")
+    );
+    assert_eq!(
+        mobj.get("c_cpp_instrumentation")
+            .and_then(JsonValue::as_object)
+            .and_then(|c| c.get("mode"))
+            .and_then(JsonValue::as_str),
+        Some("external")
+    );
     assert_eq!(
         mobj.get("profraw_inputs")
             .and_then(JsonValue::as_array)

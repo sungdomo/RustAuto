@@ -28,7 +28,7 @@ use std::io;
 use std::path::PathBuf;
 
 pub use bindgen::Bindgen;
-pub use build::Build;
+pub use build::{Build, CoverageMode, ENV_COV_MODE};
 pub use target::TargetConfig;
 pub use toolchain::Toolchain;
 
@@ -953,5 +953,114 @@ mod tests {
             !tc_wrapper_log.exists(),
             "rustauto-safety-check must not run when .safety_check(false) is set"
         );
+    }
+
+    #[test]
+    fn build_detects_rustauto_cov_mode_mcdc_and_emits_rerun_directive() {
+        let tmp = TempDir::new("cov-mcdc");
+        let tc_root = tmp.path().join("tc");
+        let log_file = tmp.path().join("calls.log");
+        make_mock_toolchain(&tc_root, &log_file);
+
+        let tc = Toolchain::from_root(&tc_root, "tricore-tc162-unknown-none-eabi").expect("tc");
+        let out_dir = tmp.path().join("out");
+
+        // Mirrors examples/cargo-c-ffi-demo/build.rs without any edits to build.rs.
+        let mut build = tc.build();
+        build
+            .file("csrc/sensor_c.c")
+            .cpp_file("csrc/ctrl_cpp.cpp")
+            .include("csrc")
+            .header("csrc/mixed_native.h")
+            .out_dir(&out_dir);
+
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        build
+            .compile_with_env_and_io(
+                "mixed_native",
+                |k| match k {
+                    "RUSTAUTO_COV_MODE" => Some("mcdc".to_string()),
+                    "NUM_JOBS" => Some("1".to_string()),
+                    _ => None,
+                },
+                &mut stdout_buf,
+                &mut stderr_buf,
+            )
+            .expect("compile with RUSTAUTO_COV_MODE=mcdc");
+
+        let directives = String::from_utf8(stdout_buf).expect("utf8 cargo directives");
+        assert!(
+            directives.contains("cargo:rerun-if-env-changed=RUSTAUTO_COV_MODE\n"),
+            "missing rerun-if-env-changed=RUSTAUTO_COV_MODE in:\n{directives}"
+        );
+
+        let calls = fs::read_to_string(&log_file).expect("read calls.log");
+        let lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(lines.len(), 3);
+
+        let clang_line = lines
+            .iter()
+            .copied()
+            .find(|l| l.contains("/bin/clang "))
+            .expect("clang invocation");
+        let clangxx_line = lines
+            .iter()
+            .copied()
+            .find(|l| l.contains("/bin/clang++ "))
+            .expect("clang++ invocation");
+
+        for line in [clang_line, clangxx_line] {
+            assert!(
+                line.contains("-fprofile-instr-generate -fcoverage-mapping -fcoverage-mcdc -O0 -g"),
+                "expected MC/DC flags in invocation: {line}"
+            );
+            assert!(
+                !line.contains("-O2"),
+                "MC/DC build must override -O2 with -O0: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_coverage_mode_off_overrides_env_and_unset_env_is_bit_identical() {
+        let tmp = TempDir::new("cov-override");
+        let tc_root = tmp.path().join("tc");
+        let log_file = tmp.path().join("calls.log");
+        make_mock_toolchain(&tc_root, &log_file);
+
+        let tc = Toolchain::from_root(&tc_root, "tricore-tc18-unknown-none-eabi").expect("tc");
+
+        // 1. Default build when RUSTAUTO_COV_MODE is unset produces no coverage flags.
+        let default_build = tc.build();
+        let default_c = default_build.compile_args_for_with_env(false, &|_| None);
+        let default_cpp = default_build.compile_args_for_with_env(true, &|_| None);
+        for args in [&default_c, &default_cpp] {
+            assert!(args.contains(&"-O2".to_string()));
+            assert!(args.contains(&"-g".to_string()));
+            assert!(!args.contains(&"-fprofile-instr-generate".to_string()));
+            assert!(!args.contains(&"-fcoverage-mapping".to_string()));
+            assert!(!args.contains(&"-fcoverage-mcdc".to_string()));
+        }
+
+        // 2. Explicit CoverageMode::Off overrides RUSTAUTO_COV_MODE=mcdc and stays bit-identical.
+        let mut opt_out = tc.build();
+        opt_out.coverage_mode(CoverageMode::Off);
+        let opt_out_c = opt_out
+            .compile_args_for_with_env(false, &|k| (k == ENV_COV_MODE).then(|| "mcdc".to_string()));
+        let opt_out_cpp = opt_out
+            .compile_args_for_with_env(true, &|k| (k == ENV_COV_MODE).then(|| "mcdc".to_string()));
+        assert_eq!(opt_out_c, default_c);
+        assert_eq!(opt_out_cpp, default_cpp);
+
+        // 3. Explicit CoverageMode::Mcdc enables flags even when env is unset and debug(false).
+        let mut forced_mcdc = tc.build();
+        forced_mcdc.debug(false).coverage_mode(CoverageMode::Mcdc);
+        let forced_c = forced_mcdc.compile_args_for_with_env(false, &|_| None);
+        assert!(forced_c.contains(&"-fprofile-instr-generate".to_string()));
+        assert!(forced_c.contains(&"-fcoverage-mapping".to_string()));
+        assert!(forced_c.contains(&"-fcoverage-mcdc".to_string()));
+        assert!(forced_c.contains(&"-O0".to_string()));
+        assert!(forced_c.contains(&"-g".to_string()));
     }
 }

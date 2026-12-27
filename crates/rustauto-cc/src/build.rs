@@ -11,6 +11,30 @@ use std::thread;
 use crate::Error;
 use crate::toolchain::Toolchain;
 
+/// Environment variable set by `cargo-rustauto-cov` to propagate coverage mode
+/// into Cargo build scripts without requiring per-crate `build.rs` edits.
+pub const ENV_COV_MODE: &str = "RUSTAUTO_COV_MODE";
+
+/// Source-based LLVM coverage instrumentation mode for freestanding C/C++ builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverageMode {
+    /// Disable C/C++ coverage instrumentation (overrides `RUSTAUTO_COV_MODE`).
+    Off,
+    /// Enable LLVM MC/DC instrumentation (`-fprofile-instr-generate -fcoverage-mapping -fcoverage-mcdc -O0 -g`).
+    Mcdc,
+}
+
+impl CoverageMode {
+    /// Parse a coverage mode environment value (e.g. `RUSTAUTO_COV_MODE=mcdc`).
+    pub fn from_env_value(val: &str) -> Self {
+        if val.trim().eq_ignore_ascii_case("mcdc") {
+            Self::Mcdc
+        } else {
+            Self::Off
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourceLang {
     C,
@@ -67,6 +91,7 @@ pub struct Build<'a> {
     out_dir: Option<PathBuf>,
     emit_cargo_directives: bool,
     jobs: Option<usize>,
+    coverage_mode: Option<CoverageMode>,
 }
 
 impl<'a> Build<'a> {
@@ -91,6 +116,7 @@ impl<'a> Build<'a> {
             out_dir: None,
             emit_cargo_directives: true,
             jobs: None,
+            coverage_mode: None,
         }
     }
 
@@ -251,30 +277,72 @@ impl<'a> Build<'a> {
         self
     }
 
+    /// Explicitly override the coverage instrumentation mode for this archive.
+    ///
+    /// When unset, `Build` automatically inspects `RUSTAUTO_COV_MODE` (enabling
+    /// LLVM MC/DC instrumentation when `RUSTAUTO_COV_MODE=mcdc`). Pass
+    /// `CoverageMode::Off` to opt out for third-party or ROM-constrained C/C++
+    /// translation units that cannot compile with `-O0` or `-fcoverage-mcdc`.
+    pub fn coverage_mode(&mut self, mode: CoverageMode) -> &mut Self {
+        self.coverage_mode = Some(mode);
+        self
+    }
+
+    /// Resolve the active [`CoverageMode`] using an injected environment lookup.
+    pub(crate) fn resolve_coverage_mode_with_env<F>(&self, get_env: &F) -> CoverageMode
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(explicit) = self.coverage_mode {
+            return explicit;
+        }
+        get_env(ENV_COV_MODE)
+            .as_deref()
+            .map(CoverageMode::from_env_value)
+            .unwrap_or(CoverageMode::Off)
+    }
+
     /// Return the resolved compiler flags for a C or C++ source file (excluding `-c <src> -o <obj>`).
     pub fn compile_args_for(&self, is_cpp: bool) -> Vec<String> {
         self.compile_args_for_with_env(is_cpp, &|key| env::var(key).ok())
     }
 
+    /// Return the resolved compiler flags for a C or C++ source file (excluding `-c <src> -o <obj>`),
+    /// using an injected environment lookup for `OPT_LEVEL`, `CARGO_MANIFEST_DIR`, and `RUSTAUTO_COV_MODE`.
     pub(crate) fn compile_args_for_with_env<F>(&self, is_cpp: bool, get_env: &F) -> Vec<String>
     where
         F: Fn(&str) -> Option<String>,
     {
+        let cov_mode = self.resolve_coverage_mode_with_env(get_env);
         let mut args = self.toolchain.target().base_clang_args();
         args.push("-ffreestanding".to_string());
-        let opt_level = self
-            .opt_level
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .or_else(|| {
-                get_env("OPT_LEVEL")
-                    .map(|s| s.trim().to_string())
+        match cov_mode {
+            CoverageMode::Mcdc => {
+                args.push("-fprofile-instr-generate".to_string());
+                args.push("-fcoverage-mapping".to_string());
+                args.push("-fcoverage-mcdc".to_string());
+                args.push("-O0".to_string());
+                args.push("-g".to_string());
+            }
+            CoverageMode::Off => {
+                let opt_level = self
+                    .opt_level
+                    .as_deref()
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_else(|| "2".to_string());
-        args.push(format!("-O{opt_level}"));
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        get_env("OPT_LEVEL")
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_else(|| "2".to_string());
+                args.push(format!("-O{opt_level}"));
+                if self.debug {
+                    args.push("-g".to_string());
+                }
+            }
+        }
         if self.stack_size_section {
             args.push("-fstack-size-section".to_string());
         }
@@ -307,9 +375,6 @@ impl<'a> Build<'a> {
                 }
             }
             FilePrefixMap::Disabled => {}
-        }
-        if self.debug {
-            args.push("-g".to_string());
         }
         if self.warnings_into_errors {
             args.push("-Wall".to_string());
@@ -399,10 +464,12 @@ impl<'a> Build<'a> {
     /// Compile all registered C/C++ sources, archive them into `lib<lib_name>.a` with
     /// `llvm-ar rcsD`, and emit Cargo rerun and link directives.
     pub fn compile(&self, lib_name: &str) -> Result<PathBuf, Error> {
+        let mut stdout = io::stdout().lock();
         let mut stderr = io::stderr().lock();
-        self.compile_with_env_and_stderr(lib_name, |key| env::var(key).ok(), &mut stderr)
+        self.compile_with_env_and_io(lib_name, |key| env::var(key).ok(), &mut stdout, &mut stderr)
     }
 
+    #[cfg(test)]
     pub(crate) fn compile_with_env_and_stderr<F, W>(
         &self,
         lib_name: &str,
@@ -411,6 +478,22 @@ impl<'a> Build<'a> {
     ) -> Result<PathBuf, Error>
     where
         F: Fn(&str) -> Option<String>,
+        W: Write,
+    {
+        let mut sink = io::sink();
+        self.compile_with_env_and_io(lib_name, get_env, &mut sink, stderr_out)
+    }
+
+    pub(crate) fn compile_with_env_and_io<F, O, W>(
+        &self,
+        lib_name: &str,
+        get_env: F,
+        stdout_out: &mut O,
+        stderr_out: &mut W,
+    ) -> Result<PathBuf, Error>
+    where
+        F: Fn(&str) -> Option<String>,
+        O: Write,
         W: Write,
     {
         if self.sources.is_empty() {
@@ -434,18 +517,31 @@ impl<'a> Build<'a> {
         })?;
 
         if self.emit_cargo_directives {
-            println!("cargo:rerun-if-env-changed=RUSTAUTO_TOOLCHAIN_DIR");
-            println!("cargo:rerun-if-env-changed=RUSTC");
-            println!("cargo:rerun-if-env-changed=OPT_LEVEL");
-            println!("cargo:rerun-if-env-changed=RUSTC_WRAPPER");
-            println!("cargo:rerun-if-env-changed=RUSTAUTO_SAFETY_CHECK");
-            println!("cargo:rerun-if-env-changed=RUSTAUTO_SAFETY_PROFILE");
-            println!("cargo:rerun-if-env-changed=RUSTAUTO_AUDIT_MANIFEST");
+            let _ = writeln!(
+                stdout_out,
+                "cargo:rerun-if-env-changed=RUSTAUTO_TOOLCHAIN_DIR"
+            );
+            let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed=RUSTC");
+            let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed=OPT_LEVEL");
+            let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed=RUSTC_WRAPPER");
+            let _ = writeln!(
+                stdout_out,
+                "cargo:rerun-if-env-changed=RUSTAUTO_SAFETY_CHECK"
+            );
+            let _ = writeln!(
+                stdout_out,
+                "cargo:rerun-if-env-changed=RUSTAUTO_SAFETY_PROFILE"
+            );
+            let _ = writeln!(
+                stdout_out,
+                "cargo:rerun-if-env-changed=RUSTAUTO_AUDIT_MANIFEST"
+            );
+            let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed={ENV_COV_MODE}");
             for src in &self.sources {
-                println!("cargo:rerun-if-changed={}", src.path.display());
+                let _ = writeln!(stdout_out, "cargo:rerun-if-changed={}", src.path.display());
             }
             for hdr in &self.headers {
-                println!("cargo:rerun-if-changed={}", hdr.display());
+                let _ = writeln!(stdout_out, "cargo:rerun-if-changed={}", hdr.display());
             }
         }
 
@@ -509,8 +605,12 @@ impl<'a> Build<'a> {
         run_tool(&self.toolchain.tool("llvm-ar"), &ar_args, &[])?;
 
         if self.emit_cargo_directives {
-            println!("cargo:rustc-link-search=native={}", out_dir.display());
-            println!("cargo:rustc-link-lib=static={lib_name}");
+            let _ = writeln!(
+                stdout_out,
+                "cargo:rustc-link-search=native={}",
+                out_dir.display()
+            );
+            let _ = writeln!(stdout_out, "cargo:rustc-link-lib=static={lib_name}");
         }
 
         Ok(archive_path)

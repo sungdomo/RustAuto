@@ -1,3 +1,4 @@
+use rustauto_targets::Architecture;
 use rustauto_targets::cli::{ArgParser, ArgToken};
 use rustauto_targets::json::{JsonValue, escape_json_string, parse_json};
 use std::collections::BTreeMap;
@@ -15,12 +16,139 @@ pub const DEFAULT_MIN_MCDC: f64 = 100.0;
 pub const DEFAULT_HALT_SYMBOL: &str = "_halt";
 pub const DEFAULT_BUF_SYMBOL: &str = "g_prof_buf";
 pub const DEFAULT_HIL_MAILBOX_ADDR: u32 = 0x7003_0000;
+pub const RH850_U2B24E_MAILBOX_ADDR: u32 = 0xFDE0_0000;
+pub const ENV_RUSTAUTO_COV_MODE: &str = "RUSTAUTO_COV_MODE";
 
 /// Canonical TC4D9XP RAM windows `[lo, hi)` matching `scripts/elf32_util.py`.
 pub const TC4D9_PSPR0_RANGE: (u32, u32) = (0x7010_0000, 0x7011_0000);
 pub const TC4D9_DSPR0_RANGE: (u32, u32) = (0x7001_0000, 0x7003_8000);
-const TC4D9_RAM_WINDOWS: [(u32, u32); 2] = [TC4D9_PSPR0_RANGE, TC4D9_DSPR0_RANGE];
+
+/// Canonical AURIX TC3xx CPU0 RAM windows `[lo, hi)` matching `bsp/tricore-tc3xx/memory.x`.
+pub const TC3XX_PSPR0_RANGE: (u32, u32) = (0x7010_0000, 0x7011_0000);
+pub const TC3XX_DSPR0_RANGE: (u32, u32) = (0x7000_0000, 0x7003_C000);
+
+/// Canonical Renesas RH850/U2B24E RAM windows `[lo, hi)` matching `scripts/elf32_util.py`
+/// and `scripts/hil-u2b24e.py`.
+pub const U2B24E_LOCAL_RAM_RANGE: (u32, u32) = (0xFDE0_0000, 0xFDE1_0000);
+pub const U2B24E_CLUSTER_RAM_RANGE: (u32, u32) = (0xFE00_0000, 0xFE06_0000);
+
 const WINIDEA_MAILBOX_SIZE: u32 = 16;
+const WINIDEA_MAILBOX_MAGIC: u32 = 0xC0DE_0010;
+
+/// How QEMU GDB-RSP retrieves the dumped `.profraw` byte length after hitting `_halt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QemuLengthStrategy {
+    /// Read TriCore `$d2` from the GDB-RSP `g` register packet.
+    TriCoreRegD2,
+    /// Read a 32-bit little-endian byte length from a named ELF symbol (e.g. `g_prof_len`)
+    /// or fall back to the target's HIL mailbox header `[magic, size, reserved, ok]`.
+    SymbolOrMailbox { len_symbol: &'static str },
+}
+
+/// Built-in target extraction profile describing RAM windows, HIL registers/mailbox,
+/// and QEMU GDB-RSP settings for a supported microcontroller family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetProfile {
+    pub name: &'static str,
+    pub arch: Architecture,
+    pub expected_elf_machine: u16,
+    pub ram_windows: &'static [(u32, u32)],
+    pub default_mailbox_addr: u32,
+    pub winidea_startup_regs: &'static [(&'static str, u32)],
+    pub default_qemu_bin: &'static str,
+    pub default_qemu_machine: &'static str,
+    pub default_qemu_cpu: &'static str,
+    pub qemu_breakpoint_kind: u8,
+    pub qemu_length_strategy: QemuLengthStrategy,
+}
+
+const TC4D9XP_RAM_WINDOWS: &[(u32, u32)] = &[TC4D9_PSPR0_RANGE, TC4D9_DSPR0_RANGE];
+const TC3XX_RAM_WINDOWS: &[(u32, u32)] = &[TC3XX_PSPR0_RANGE, TC3XX_DSPR0_RANGE];
+const U2B24E_RAM_WINDOWS: &[(u32, u32)] = &[U2B24E_LOCAL_RAM_RANGE, U2B24E_CLUSTER_RAM_RANGE];
+const TRICORE_STARTUP_REGS: &[(&str, u32)] = &[("PSW", 0x0000_0B80)];
+const RH850_STARTUP_REGS: &[(&str, u32)] = &[];
+
+pub const TC4D9XP_PROFILE: TargetProfile = TargetProfile {
+    name: "tc4d9xp",
+    arch: Architecture::TriCore,
+    expected_elf_machine: rustauto_elf::EM_TRICORE,
+    ram_windows: TC4D9XP_RAM_WINDOWS,
+    default_mailbox_addr: DEFAULT_HIL_MAILBOX_ADDR,
+    winidea_startup_regs: TRICORE_STARTUP_REGS,
+    default_qemu_bin: "qemu-system-tricore",
+    default_qemu_machine: "tricore_testboard",
+    default_qemu_cpu: "tc49x",
+    qemu_breakpoint_kind: 2,
+    qemu_length_strategy: QemuLengthStrategy::TriCoreRegD2,
+};
+
+pub const TC3XX_PROFILE: TargetProfile = TargetProfile {
+    name: "tc3xx",
+    arch: Architecture::TriCore,
+    expected_elf_machine: rustauto_elf::EM_TRICORE,
+    ram_windows: TC3XX_RAM_WINDOWS,
+    default_mailbox_addr: DEFAULT_HIL_MAILBOX_ADDR,
+    winidea_startup_regs: TRICORE_STARTUP_REGS,
+    default_qemu_bin: "qemu-system-tricore",
+    default_qemu_machine: "tricore_testboard",
+    default_qemu_cpu: "tc37x",
+    qemu_breakpoint_kind: 2,
+    qemu_length_strategy: QemuLengthStrategy::TriCoreRegD2,
+};
+
+pub const RH850_U2B24E_PROFILE: TargetProfile = TargetProfile {
+    name: "rh850-u2b24e",
+    arch: Architecture::Rh850,
+    expected_elf_machine: rustauto_elf::EM_V800,
+    ram_windows: U2B24E_RAM_WINDOWS,
+    default_mailbox_addr: RH850_U2B24E_MAILBOX_ADDR,
+    winidea_startup_regs: RH850_STARTUP_REGS,
+    default_qemu_bin: "qemu-system-rh850",
+    default_qemu_machine: "rh850-u2b24e",
+    default_qemu_cpu: "rh850g4mh",
+    qemu_breakpoint_kind: 2,
+    qemu_length_strategy: QemuLengthStrategy::SymbolOrMailbox {
+        len_symbol: "g_prof_len",
+    },
+};
+
+pub const TARGET_PROFILES: &[&TargetProfile] =
+    &[&TC4D9XP_PROFILE, &TC3XX_PROFILE, &RH850_U2B24E_PROFILE];
+
+/// Look up a built-in [`TargetProfile`] by profile name or canonical alias.
+pub fn lookup_target_profile(name: &str) -> Result<&'static TargetProfile, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "tc4d9xp" | "tc4d9" | "tc4xx" | "tc49x" => Ok(&TC4D9XP_PROFILE),
+        "tc3xx" | "tc37x" | "tc39x" => Ok(&TC3XX_PROFILE),
+        "rh850-u2b24e" | "u2b24e" | "rh850" => Ok(&RH850_U2B24E_PROFILE),
+        other => Err(format!(
+            "unknown target profile '{other}' (expected one of: tc4d9xp, tc3xx, rh850-u2b24e)"
+        )),
+    }
+}
+
+/// Resolve the active [`TargetProfile`] from an optional explicit `--target-profile`
+/// override or automatically from the `--target` triple.
+pub fn resolve_target_profile(
+    target: &str,
+    explicit_profile: Option<&str>,
+) -> Result<&'static TargetProfile, String> {
+    if let Some(profile_name) = explicit_profile {
+        return lookup_target_profile(profile_name);
+    }
+    let lowered = target.trim().to_ascii_lowercase();
+    if lowered.starts_with("tricore-tc18") {
+        Ok(&TC4D9XP_PROFILE)
+    } else if lowered.starts_with("tricore-tc162") || lowered.starts_with("tricore") {
+        Ok(&TC3XX_PROFILE)
+    } else if lowered.starts_with("rh850") {
+        Ok(&RH850_U2B24E_PROFILE)
+    } else {
+        Err(format!(
+            "cannot infer target extraction profile for target '{target}' (specify --target-profile tc4d9xp|tc3xx|rh850-u2b24e)"
+        ))
+    }
+}
 
 /// LLVM Raw Profile v10 32-bit magic (`0xff 'l' 'p' 'r' 'o' 'f' 'R' 0x81`).
 pub const PROF_RAW_MAGIC_32: u64 = ((255u64) << 56)
@@ -133,6 +261,7 @@ pub struct CliConfig {
     pub manifest_path: Option<PathBuf>,
     pub bin: Option<String>,
     pub target: String,
+    pub target_profile: Option<String>,
     pub features: Vec<String>,
     pub no_default_features: bool,
     pub release: bool,
@@ -142,6 +271,7 @@ pub struct CliConfig {
     pub reassemble_chunks: Vec<PathBuf>,
     pub runner: RunnerKind,
     pub qemu_bin: String,
+    pub qemu_machine: Option<String>,
     pub qemu_cpu: String,
     pub halt_symbol: String,
     pub buf_symbol: String,
@@ -154,6 +284,9 @@ pub struct CliConfig {
     pub audit_bundle: Option<PathBuf>,
     pub ignore_filename_regex: Vec<String>,
     pub winidea: WinIdeaConfig,
+    qemu_bin_explicit: bool,
+    qemu_cpu_explicit: bool,
+    mailbox_addr_explicit: bool,
 }
 
 impl Default for CliConfig {
@@ -162,6 +295,7 @@ impl Default for CliConfig {
             manifest_path: None,
             bin: None,
             target: DEFAULT_TARGET.to_string(),
+            target_profile: None,
             features: Vec::new(),
             no_default_features: false,
             release: false,
@@ -171,6 +305,7 @@ impl Default for CliConfig {
             reassemble_chunks: Vec::new(),
             runner: RunnerKind::Qemu,
             qemu_bin: String::from("qemu-system-tricore"),
+            qemu_machine: None,
             qemu_cpu: String::from("tc37x"),
             halt_symbol: DEFAULT_HALT_SYMBOL.to_string(),
             buf_symbol: DEFAULT_BUF_SYMBOL.to_string(),
@@ -183,6 +318,51 @@ impl Default for CliConfig {
             audit_bundle: None,
             ignore_filename_regex: Vec::new(),
             winidea: WinIdeaConfig::default(),
+            qemu_bin_explicit: false,
+            qemu_cpu_explicit: false,
+            mailbox_addr_explicit: false,
+        }
+    }
+}
+
+impl CliConfig {
+    /// Resolve the active [`TargetProfile`] for this CLI configuration.
+    pub fn resolve_profile(&self) -> Result<&'static TargetProfile, String> {
+        resolve_target_profile(&self.target, self.target_profile.as_deref())
+    }
+
+    /// Return the effective HIL mailbox address, falling back to the active
+    /// profile's canonical mailbox address when `--mailbox-addr` was not overridden.
+    pub fn effective_mailbox_addr(&self, profile: &TargetProfile) -> u32 {
+        if self.mailbox_addr_explicit || self.winidea.mailbox_addr != DEFAULT_HIL_MAILBOX_ADDR {
+            self.winidea.mailbox_addr
+        } else {
+            profile.default_mailbox_addr
+        }
+    }
+
+    /// Return the effective QEMU binary for `profile`.
+    pub fn effective_qemu_bin<'a>(&'a self, profile: &'a TargetProfile) -> &'a str {
+        if self.qemu_bin_explicit || self.qemu_bin != "qemu-system-tricore" {
+            &self.qemu_bin
+        } else {
+            profile.default_qemu_bin
+        }
+    }
+
+    /// Return the effective QEMU machine (`-M`) for `profile`.
+    pub fn effective_qemu_machine<'a>(&'a self, profile: &'a TargetProfile) -> &'a str {
+        self.qemu_machine
+            .as_deref()
+            .unwrap_or(profile.default_qemu_machine)
+    }
+
+    /// Return the effective QEMU CPU (`-cpu`) for `profile`.
+    pub fn effective_qemu_cpu<'a>(&'a self, profile: &'a TargetProfile) -> &'a str {
+        if self.qemu_cpu_explicit || self.qemu_cpu != "tc37x" {
+            &self.qemu_cpu
+        } else {
+            profile.default_qemu_cpu
         }
     }
 }
@@ -194,6 +374,7 @@ pub fn usage_text() -> &'static str {
        --manifest-path <Cargo.toml>   Path to Cargo.toml of #![no_std] crate\n\
        --bin <name>                   Binary target to build\n\
        --target <triple>              Target triple (default: tricore-tc162-unknown-none-eabi)\n\
+       --target-profile <profile>     Target extraction profile: tc4d9xp, tc3xx, rh850-u2b24e (default: auto from --target)\n\
        --features <list>              Comma-separated Cargo features\n\
        --no-default-features          Disable default Cargo features\n\
        --release                      Build in release profile (still keeps -C opt-level=0 for MC/DC)\n\
@@ -206,8 +387,9 @@ pub fn usage_text() -> &'static str {
        --reassemble-chunks <path>...  Reassemble chunk files (or directory) into .profraw\n\
        --runner <qemu|winidea|none>   Target execution backend (default: qemu)\n\
        --build-only                   Alias for --runner none (build & verify ELF sections only)\n\
-       --qemu-bin <path>              QEMU binary (default: qemu-system-tricore)\n\
-       --qemu-cpu <cpu>               QEMU CPU model (default: tc37x)\n\
+       --qemu-bin <path>              QEMU binary (default: profile-selected)\n\
+       --qemu-machine <machine>       QEMU machine model for -M (default: profile-selected)\n\
+       --qemu-cpu <cpu>               QEMU CPU model (default: profile-selected)\n\
        --halt-symbol <sym>            Halt breakpoint symbol (default: _halt)\n\
        --buf-symbol <sym>             Profile buffer symbol (default: g_prof_buf)\n\
      \n\
@@ -216,7 +398,7 @@ pub fn usage_text() -> &'static str {
        --winidea <path>               winIDEA executable path\n\
        --host <ip>                    winIDEA host (default: 127.0.0.1)\n\
        --port <port>                  winIDEA port (default: 5315)\n\
-       --mailbox-addr <hex>           HIL mailbox address (default: 0x70030000)\n\
+       --mailbox-addr <hex>           HIL mailbox address (default: profile-selected)\n\
        --timeout-ms <ms>              HIL execution timeout (default: 5000)\n\
        --no-launch                    Do not launch winIDEA if not listening\n\
        --reboot-flash                 Reset and run target after HIL capture\n\
@@ -305,6 +487,14 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
                 cfg.target = parser
                     .take_value("--target", inline_value, None)?
                     .to_string();
+            }
+            ArgToken::Flag {
+                name: "--target-profile",
+                inline_value,
+            } => {
+                let raw = parser.take_value("--target-profile", inline_value, None)?;
+                let profile = lookup_target_profile(raw)?;
+                cfg.target_profile = Some(profile.name.to_string());
             }
             ArgToken::Flag {
                 name: "--features",
@@ -400,6 +590,17 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
                 cfg.qemu_bin = parser
                     .take_value("--qemu-bin", inline_value, None)?
                     .to_string();
+                cfg.qemu_bin_explicit = true;
+            }
+            ArgToken::Flag {
+                name: "--qemu-machine",
+                inline_value,
+            } => {
+                cfg.qemu_machine = Some(
+                    parser
+                        .take_value("--qemu-machine", inline_value, None)?
+                        .to_string(),
+                );
             }
             ArgToken::Flag {
                 name: "--qemu-cpu",
@@ -408,6 +609,7 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
                 cfg.qemu_cpu = parser
                     .take_value("--qemu-cpu", inline_value, None)?
                     .to_string();
+                cfg.qemu_cpu_explicit = true;
             }
             ArgToken::Flag {
                 name: "--halt-symbol",
@@ -548,6 +750,7 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
             } => {
                 let v = parser.take_value("--mailbox-addr", inline_value, None)?;
                 cfg.winidea.mailbox_addr = parse_u32_hex_or_dec(v)?;
+                cfg.mailbox_addr_explicit = true;
             }
             ArgToken::Flag {
                 name: "--timeout-ms",
@@ -574,6 +777,18 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
             }
             ArgToken::Flag { name, .. } => return Err(format!("unrecognized argument: {name}")),
             ArgToken::Positional(other) => return Err(format!("unrecognized argument: {other}")),
+        }
+    }
+
+    if let Ok(profile) = cfg.resolve_profile() {
+        if !cfg.mailbox_addr_explicit {
+            cfg.winidea.mailbox_addr = profile.default_mailbox_addr;
+        }
+        if !cfg.qemu_bin_explicit {
+            cfg.qemu_bin = profile.default_qemu_bin.to_string();
+        }
+        if !cfg.qemu_cpu_explicit {
+            cfg.qemu_cpu = profile.default_qemu_cpu.to_string();
         }
     }
 
@@ -725,9 +940,12 @@ pub fn parse_target_rustflags_from_config(config_toml: &str, target: &str) -> Ve
     flags
 }
 
-/// Build the target Cargo crate with the stabilized `-C instrument-coverage=mcdc` flag
-/// and zero `-Z` flags.
-pub fn build_cargo_mcdc(cfg: &CliConfig, tc: &ToolchainPaths) -> Result<PathBuf, String> {
+/// Construct the `cargo build` command used for MC/DC instrumentation.
+///
+/// Injects stabilized `-C instrument-coverage=mcdc -C opt-level=0 -g` into `RUSTFLAGS`
+/// (zero unstable `-Z` flags) and exports `RUSTAUTO_COV_MODE=mcdc` so `rustauto-cc`
+/// build scripts automatically instrument C and C++ translation units.
+pub fn build_cargo_mcdc_command(cfg: &CliConfig, tc: &ToolchainPaths) -> Command {
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let mut cmd = Command::new(&cargo);
     cmd.args(["build", "--message-format=json", "--target", &cfg.target]);
@@ -769,9 +987,18 @@ pub fn build_cargo_mcdc(cfg: &CliConfig, tc: &ToolchainPaths) -> Result<PathBuf,
     // Inject stabilized MC/DC instrumentation flags with ZERO unstable `-Z` flags.
     flag_parts.push("-C instrument-coverage=mcdc -C opt-level=0 -g".to_string());
     cmd.env("RUSTFLAGS", flag_parts.join(" "));
+    // Signal MC/DC coverage mode to Cargo build scripts (e.g. `rustauto-cc`).
+    cmd.env(ENV_RUSTAUTO_COV_MODE, "mcdc");
     if tc.rustc.is_file() {
         cmd.env("RUSTC", &tc.rustc);
     }
+    cmd
+}
+
+/// Build the target Cargo crate with the stabilized `-C instrument-coverage=mcdc` flag
+/// and zero `-Z` flags, propagating `RUSTAUTO_COV_MODE=mcdc` to `rustauto-cc` build scripts.
+pub fn build_cargo_mcdc(cfg: &CliConfig, tc: &ToolchainPaths) -> Result<PathBuf, String> {
+    let mut cmd = build_cargo_mcdc_command(cfg, tc);
 
     let output = cmd
         .output()
@@ -1026,16 +1253,132 @@ fn read_rsp_memory(
     Ok(data)
 }
 
-/// Execute the ELF on QEMU `tricore_testboard` via native Rust GDB-RSP and dump
-/// `g_prof_buf` of length `$d2` upon hitting `_halt`.
+/// Resolved source for reading the dumped `.profraw` byte length over GDB-RSP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QemuLenSource {
+    /// Decode TriCore `$d2` from the GDB-RSP `g` register reply.
+    TriCoreRegD2,
+    /// Read a little-endian `u32` byte length from target RAM at `addr`.
+    SymbolU32(u32),
+    /// Read the 16-byte HIL mailbox `[magic, size, reserved, ok]` at `addr`.
+    Mailbox(u32),
+}
+
+/// Build the QEMU binary and argument list for `profile` without hardcoding
+/// `tricore_testboard` or TriCore CPU defaults for non-TriCore targets.
+pub fn build_qemu_command_args(
+    cfg: &CliConfig,
+    profile: &TargetProfile,
+    elf: &Path,
+    gdb_port: u16,
+) -> (String, Vec<String>) {
+    let qemu_bin = cfg.effective_qemu_bin(profile).to_string();
+    let machine = cfg.effective_qemu_machine(profile).to_string();
+    let cpu = cfg.effective_qemu_cpu(profile).to_string();
+    let args = vec![
+        "-M".to_string(),
+        machine,
+        "-cpu".to_string(),
+        cpu,
+        "-nographic".to_string(),
+        "-S".to_string(),
+        "-gdb".to_string(),
+        format!("tcp:127.0.0.1:{gdb_port}"),
+        "-kernel".to_string(),
+        elf.display().to_string(),
+    ];
+    (qemu_bin, args)
+}
+
+pub(crate) fn run_qemu_rsp_session(
+    reader: &mut BufReader<TcpStream>,
+    halt_addr: u32,
+    buf_addr: u32,
+    len_source: QemuLenSource,
+    breakpoint_kind: u8,
+) -> Result<Vec<u8>, String> {
+    reader
+        .get_mut()
+        .write_all(&encode_rsp_packet(&format!(
+            "Z0,{halt_addr:x},{breakpoint_kind}"
+        )))
+        .map_err(|e| format!("GDB-RSP send breakpoint failed: {e}"))?;
+    let _ = recv_rsp_packet(reader)?;
+
+    reader
+        .get_mut()
+        .write_all(&encode_rsp_packet("c"))
+        .map_err(|e| format!("GDB-RSP continue failed: {e}"))?;
+    let _ = recv_rsp_packet(reader)?;
+
+    let prof_len = match len_source {
+        QemuLenSource::TriCoreRegD2 => {
+            reader
+                .get_mut()
+                .write_all(&encode_rsp_packet("g"))
+                .map_err(|e| format!("GDB-RSP read regs failed: {e}"))?;
+            let regs_hex = recv_rsp_packet(reader)?;
+            let len = decode_tricore_d2(&regs_hex)? as usize;
+            if !(128..=65536).contains(&len) {
+                return Err(format!(
+                    "unexpected profile buffer length in d2={len} (expected 128..=65536)"
+                ));
+            }
+            len
+        }
+        QemuLenSource::SymbolU32(len_addr) => {
+            let raw = read_rsp_memory(reader, len_addr, 4)?;
+            let len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+            if !(128..=65536).contains(&len) {
+                return Err(format!(
+                    "unexpected profile buffer length at 0x{len_addr:08x}={len} (expected 128..=65536)"
+                ));
+            }
+            len
+        }
+        QemuLenSource::Mailbox(mbox_addr) => {
+            let raw = read_rsp_memory(reader, mbox_addr, WINIDEA_MAILBOX_SIZE as usize)?;
+            let magic = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            let sz = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+            let ok = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+            if magic != WINIDEA_MAILBOX_MAGIC || ok != 1 || !(128..=65536).contains(&sz) {
+                return Err(format!(
+                    "QEMU mailbox error at 0x{mbox_addr:08x}: magic=0x{magic:08x} sz={sz} ok={ok}"
+                ));
+            }
+            sz
+        }
+    };
+
+    let data = read_rsp_memory(reader, buf_addr, prof_len)?;
+    let _ = reader.get_mut().write_all(&encode_rsp_packet("k"));
+    Ok(data)
+}
+
+/// Execute the ELF on QEMU via native Rust GDB-RSP using the active [`TargetProfile`]
+/// and dump `g_prof_buf` upon hitting `_halt`.
 pub fn extract_profile_qemu(
     elf: &Path,
     out_profraw: &Path,
     cfg: &CliConfig,
     tc: &ToolchainPaths,
 ) -> Result<usize, String> {
+    let profile = cfg.resolve_profile()?;
     let halt_addr = lookup_symbol_with_fallback(elf, &cfg.halt_symbol, &tc.llvm_nm)?;
     let buf_addr = lookup_symbol_with_fallback(elf, &cfg.buf_symbol, &tc.llvm_nm)?;
+
+    let len_source = match profile.qemu_length_strategy {
+        QemuLengthStrategy::TriCoreRegD2 => QemuLenSource::TriCoreRegD2,
+        QemuLengthStrategy::SymbolOrMailbox { len_symbol } => {
+            if let Ok(len_addr) = lookup_symbol_with_fallback(elf, len_symbol, &tc.llvm_nm) {
+                QemuLenSource::SymbolU32(len_addr)
+            } else {
+                let mbox_addr = lookup_symbol_with_fallback(elf, "HIL_MAILBOX", &tc.llvm_nm)
+                    .unwrap_or_else(|_| cfg.effective_mailbox_addr(profile));
+                QemuLenSource::Mailbox(mbox_addr)
+            }
+        }
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("failed to allocate ephemeral port: {e}"))?;
@@ -1045,23 +1388,13 @@ pub fn extract_profile_qemu(
         .port();
     drop(listener);
 
-    let mut child = Command::new(&cfg.qemu_bin)
-        .args([
-            "-M",
-            "tricore_testboard",
-            "-cpu",
-            &cfg.qemu_cpu,
-            "-nographic",
-            "-S",
-            "-gdb",
-            &format!("tcp:127.0.0.1:{port}"),
-            "-kernel",
-        ])
-        .arg(elf)
+    let (qemu_bin, qemu_args) = build_qemu_command_args(cfg, profile, elf, port);
+    let mut child = Command::new(&qemu_bin)
+        .args(&qemu_args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("failed to spawn {}: {e}", cfg.qemu_bin))?;
+        .map_err(|e| format!("failed to spawn {qemu_bin}: {e}"))?;
 
     let result = (|| -> Result<usize, String> {
         let mut stream = None;
@@ -1081,33 +1414,14 @@ pub fn extract_profile_qemu(
             .map_err(|e| format!("failed to enable TCP_NODELAY on GDB-RSP socket: {e}"))?;
         let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, stream);
 
-        reader
-            .get_mut()
-            .write_all(&encode_rsp_packet(&format!("Z0,{halt_addr:x},2")))
-            .map_err(|e| format!("GDB-RSP send breakpoint failed: {e}"))?;
-        let _ = recv_rsp_packet(&mut reader)?;
+        let data = run_qemu_rsp_session(
+            &mut reader,
+            halt_addr,
+            buf_addr,
+            len_source,
+            profile.qemu_breakpoint_kind,
+        )?;
 
-        reader
-            .get_mut()
-            .write_all(&encode_rsp_packet("c"))
-            .map_err(|e| format!("GDB-RSP continue failed: {e}"))?;
-        let _ = recv_rsp_packet(&mut reader)?;
-
-        reader
-            .get_mut()
-            .write_all(&encode_rsp_packet("g"))
-            .map_err(|e| format!("GDB-RSP read regs failed: {e}"))?;
-        let regs_hex = recv_rsp_packet(&mut reader)?;
-        let prof_len = decode_tricore_d2(&regs_hex)? as usize;
-        if !(128..=65536).contains(&prof_len) {
-            return Err(format!(
-                "unexpected profile buffer length in d2={prof_len} (expected 128..=65536)"
-            ));
-        }
-
-        let data = read_rsp_memory(&mut reader, buf_addr, prof_len)?;
-
-        let _ = reader.get_mut().write_all(&encode_rsp_packet("k"));
         if let Some(parent) = out_profraw.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
@@ -1122,36 +1436,69 @@ pub fn extract_profile_qemu(
     result
 }
 
-fn in_tc4d9_ram(addr: u32, size: u32) -> bool {
+fn in_ram_windows(addr: u32, size: u32, windows: &[(u32, u32)]) -> bool {
     let Some(end) = addr.checked_add(size) else {
         return false;
     };
-    TC4D9_RAM_WINDOWS
+    windows
         .iter()
         .any(|&(lo, hi)| addr >= lo && end <= hi && (size > 0 || addr < hi))
 }
 
-fn format_tc4d9_ram_windows() -> String {
-    TC4D9_RAM_WINDOWS
+fn format_ram_windows(windows: &[(u32, u32)]) -> String {
+    windows
         .iter()
         .map(|&(lo, hi)| format!("0x{lo:08x}..0x{hi:08x}"))
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-fn check_tc4d9_ram_range(addr: u32, size: u32, label: &str) -> Result<(), String> {
-    if !in_tc4d9_ram(addr, size) {
+/// Format RAM windows for the embedded winIDEA Python bridge (`0xlo:0xhi,...`).
+pub fn format_ram_windows_arg(windows: &[(u32, u32)]) -> String {
+    windows
+        .iter()
+        .map(|&(lo, hi)| format!("0x{lo:08x}:0x{hi:08x}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Format architecture-specific startup register writes for the embedded winIDEA
+/// Python bridge (`REG=0xval,...`, or empty string when none are required).
+pub fn format_startup_regs_arg(regs: &[(&str, u32)]) -> String {
+    regs.iter()
+        .map(|&(name, val)| format!("{name}=0x{val:08x}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn check_profile_ram_range(
+    addr: u32,
+    size: u32,
+    label: &str,
+    profile: &TargetProfile,
+) -> Result<(), String> {
+    if !in_ram_windows(addr, size, profile.ram_windows) {
         return Err(format!(
-            "refusing non-RAM {label}: addr=0x{addr:08x} size=0x{size:x} (allowed TC4D9XP RAM windows: {})",
-            format_tc4d9_ram_windows()
+            "refusing non-RAM {label}: addr=0x{addr:08x} size=0x{size:x} (allowed {} RAM windows: {})",
+            profile.name,
+            format_ram_windows(profile.ram_windows)
         ));
     }
     Ok(())
 }
 
-fn validate_winidea_elf32_image(bytes: &[u8]) -> Result<(), String> {
+fn validate_winidea_elf32_image_for_profile(
+    bytes: &[u8],
+    profile: &TargetProfile,
+) -> Result<(), String> {
     let (hdr, phdrs) = rustauto_elf::parse_elf32(bytes)?;
-    check_tc4d9_ram_range(hdr.e_entry, 1, "ELF entry address")?;
+    if hdr.e_machine != profile.expected_elf_machine {
+        return Err(format!(
+            "ELF e_machine mismatch for profile '{}': expected {} ({:?}), got {}",
+            profile.name, profile.expected_elf_machine, profile.arch, hdr.e_machine
+        ));
+    }
+    check_profile_ram_range(hdr.e_entry, 1, "ELF entry address", profile)?;
 
     for (idx, ph) in phdrs.iter().enumerate() {
         if ph.p_type != rustauto_elf::PT_LOAD {
@@ -1178,20 +1525,45 @@ fn validate_winidea_elf32_image(bytes: &[u8]) -> Result<(), String> {
                 bytes.len()
             ));
         }
-        check_tc4d9_ram_range(ph.p_paddr, ph.p_memsz, &format!("PT_LOAD segment {idx}"))?;
+        check_profile_ram_range(
+            ph.p_paddr,
+            ph.p_memsz,
+            &format!("PT_LOAD segment {idx}"),
+            profile,
+        )?;
     }
 
     Ok(())
 }
 
-fn validate_winidea_addresses(
+fn validate_winidea_addresses_for_profile(
     halt_addr: u32,
     buf_addr: u32,
     mailbox_addr: u32,
+    profile: &TargetProfile,
 ) -> Result<(), String> {
-    check_tc4d9_ram_range(halt_addr, 1, "halt symbol address")?;
-    check_tc4d9_ram_range(buf_addr, 1, "profile buffer address")?;
-    check_tc4d9_ram_range(mailbox_addr, WINIDEA_MAILBOX_SIZE, "winIDEA mailbox range")?;
+    check_profile_ram_range(halt_addr, 1, "halt symbol address", profile)?;
+    check_profile_ram_range(buf_addr, 1, "profile buffer address", profile)?;
+    check_profile_ram_range(
+        mailbox_addr,
+        WINIDEA_MAILBOX_SIZE,
+        "winIDEA mailbox range",
+        profile,
+    )?;
+    Ok(())
+}
+
+/// Validate an ELF32 binary and target addresses against `profile`'s allowed RAM
+/// windows and strict segment bounds before invoking the winIDEA Python loader.
+pub fn validate_winidea_elf32_for_profile(
+    bytes: &[u8],
+    halt_addr: u32,
+    buf_addr: u32,
+    mailbox_addr: u32,
+    profile: &TargetProfile,
+) -> Result<(), String> {
+    validate_winidea_elf32_image_for_profile(bytes, profile)?;
+    validate_winidea_addresses_for_profile(halt_addr, buf_addr, mailbox_addr, profile)?;
     Ok(())
 }
 
@@ -1203,32 +1575,45 @@ pub fn validate_winidea_elf32(
     buf_addr: u32,
     mailbox_addr: u32,
 ) -> Result<(), String> {
-    validate_winidea_elf32_image(bytes)?;
-    validate_winidea_addresses(halt_addr, buf_addr, mailbox_addr)?;
-    Ok(())
+    validate_winidea_elf32_for_profile(bytes, halt_addr, buf_addr, mailbox_addr, &TC4D9XP_PROFILE)
 }
 
-/// Extract `.profraw` from live AURIX TC4D9XP silicon via winIDEA `isystem.connect`.
-pub fn extract_profile_winidea(
-    elf: &Path,
-    out_profraw: &Path,
-    cfg: &CliConfig,
-    tc: &ToolchainPaths,
-) -> Result<usize, String> {
-    let elf_bytes = fs::read(elf).map_err(|e| format!("failed to read {}: {e}", elf.display()))?;
-    validate_winidea_elf32_image(&elf_bytes)?;
-
-    let halt_addr = lookup_symbol_with_fallback(elf, &cfg.halt_symbol, &tc.llvm_nm)?;
-    let buf_addr = lookup_symbol_with_fallback(elf, &cfg.buf_symbol, &tc.llvm_nm)?;
-    validate_winidea_addresses(halt_addr, buf_addr, cfg.winidea.mailbox_addr)?;
-
-    let py_script = r#"
+const WINIDEA_BRIDGE_PY: &str = r#"
 import struct, sys, time
 from pathlib import Path
 import isystem.connect as ic
 
-RAM_WINDOWS = ((0x70100000, 0x70110000), (0x70010000, 0x70038000))
 BSS_CHUNK_SIZE = 4096
+
+def parse_ram_windows(spec):
+    windows = []
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        lo_s, hi_s = item.split(":", 1)
+        windows.append((int(lo_s, 0), int(hi_s, 0)))
+    if not windows:
+        raise RuntimeError("RAM windows specification must not be empty")
+    return tuple(windows)
+
+def parse_startup_regs(spec):
+    regs = []
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        name, val_s = item.split("=", 1)
+        regs.append((name.strip(), int(val_s, 0)))
+    return regs
+
+elf_path, out_path = Path(sys.argv[1]), Path(sys.argv[2])
+host, port = sys.argv[3], int(sys.argv[4])
+halt_addr, buf_addr = int(sys.argv[5], 16), int(sys.argv[6], 16)
+mbox_addr, timeout_ms = int(sys.argv[7], 16), int(sys.argv[8])
+reboot_flash = sys.argv[9] == "1"
+RAM_WINDOWS = parse_ram_windows(sys.argv[10])
+STARTUP_REGS = parse_startup_regs(sys.argv[11])
 
 def check_ram(addr, size, label):
     if addr < 0 or size < 0 or addr + size > 0x100000000:
@@ -1237,12 +1622,6 @@ def check_ram(addr, size, label):
     if not any(addr >= lo and end <= hi and (size > 0 or addr < hi) for lo, hi in RAM_WINDOWS):
         allowed = ", ".join(f"0x{lo:08x}..0x{hi:08x}" for lo, hi in RAM_WINDOWS)
         raise RuntimeError(f"Refusing non-RAM {label}: addr=0x{addr:08x} size=0x{size:x} (allowed: {allowed})")
-
-elf_path, out_path = Path(sys.argv[1]), Path(sys.argv[2])
-host, port = sys.argv[3], int(sys.argv[4])
-halt_addr, buf_addr = int(sys.argv[5], 16), int(sys.argv[6], 16)
-mbox_addr, timeout_ms = int(sys.argv[7], 16), int(sys.argv[8])
-reboot_flash = sys.argv[9] == "1"
 
 data = elf_path.read_bytes()
 if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1 or data[6] != 1:
@@ -1300,7 +1679,8 @@ try:
                 remaining -= n
 
     data_c.writeMemory(ic.IConnectDebug.fMonitor, 0, mbox_addr, 16, 1, ic.VectorBYTE(bytes(16)))
-    data_c.writeRegister(ic.IConnectDebug.fMonitor, "PSW", ic.CValueType(32, 0x00000B80))
+    for reg_name, reg_val in STARTUP_REGS:
+        data_c.writeRegister(ic.IConnectDebug.fMonitor, reg_name, ic.CValueType(32, reg_val))
     data_c.writeRegister(ic.IConnectDebug.fMonitor, "PC", ic.CValueType(32, e_entry))
     try:
         exec_c.runUntilAddress(0, halt_addr)
@@ -1330,21 +1710,51 @@ finally:
         pass
 "#;
 
-    let python = env::var("HIL_PYTHON").unwrap_or_else(|_| "python3".to_string());
-    let output = Command::new(&python)
-        .args([
-            "-c",
-            py_script,
-            elf.to_str().ok_or("invalid elf path")?,
-            out_profraw.to_str().ok_or("invalid profraw path")?,
-            &cfg.winidea.host,
-            &cfg.winidea.port.to_string(),
-            &format!("0x{halt_addr:08x}"),
-            &format!("0x{buf_addr:08x}"),
-            &format!("0x{:08x}", cfg.winidea.mailbox_addr),
-            &cfg.winidea.timeout_ms.to_string(),
-            if cfg.winidea.reboot_flash { "1" } else { "0" },
-        ])
+/// Extract `.profraw` from target silicon (or a mock `isystem.connect` bridge)
+/// using the active [`TargetProfile`]'s RAM windows, mailbox address, and
+/// architecture-specific startup register writes.
+pub fn extract_profile_winidea_with_python(
+    elf: &Path,
+    out_profraw: &Path,
+    cfg: &CliConfig,
+    tc: &ToolchainPaths,
+    python_bin: &str,
+    extra_env: &[(&str, &str)],
+) -> Result<usize, String> {
+    let profile = cfg.resolve_profile()?;
+    let mailbox_addr = cfg.effective_mailbox_addr(profile);
+
+    let elf_bytes = fs::read(elf).map_err(|e| format!("failed to read {}: {e}", elf.display()))?;
+    validate_winidea_elf32_image_for_profile(&elf_bytes, profile)?;
+
+    let halt_addr = lookup_symbol_with_fallback(elf, &cfg.halt_symbol, &tc.llvm_nm)?;
+    let buf_addr = lookup_symbol_with_fallback(elf, &cfg.buf_symbol, &tc.llvm_nm)?;
+    validate_winidea_addresses_for_profile(halt_addr, buf_addr, mailbox_addr, profile)?;
+
+    let ram_windows_arg = format_ram_windows_arg(profile.ram_windows);
+    let startup_regs_arg = format_startup_regs_arg(profile.winidea_startup_regs);
+
+    let mut cmd = Command::new(python_bin);
+    cmd.args([
+        "-c",
+        WINIDEA_BRIDGE_PY,
+        elf.to_str().ok_or("invalid elf path")?,
+        out_profraw.to_str().ok_or("invalid profraw path")?,
+        &cfg.winidea.host,
+        &cfg.winidea.port.to_string(),
+        &format!("0x{halt_addr:08x}"),
+        &format!("0x{buf_addr:08x}"),
+        &format!("0x{mailbox_addr:08x}"),
+        &cfg.winidea.timeout_ms.to_string(),
+        if cfg.winidea.reboot_flash { "1" } else { "0" },
+        &ram_windows_arg,
+        &startup_regs_arg,
+    ]);
+    for &(k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    let output = cmd
         .output()
         .map_err(|e| format!("failed to run winIDEA HIL python bridge: {e}"))?;
 
@@ -1357,6 +1767,18 @@ finally:
     let meta = fs::metadata(out_profraw)
         .map_err(|e| format!("failed to stat {}: {e}", out_profraw.display()))?;
     Ok(meta.len() as usize)
+}
+
+/// Extract `.profraw` from live silicon via winIDEA `isystem.connect` using the
+/// active [`TargetProfile`].
+pub fn extract_profile_winidea(
+    elf: &Path,
+    out_profraw: &Path,
+    cfg: &CliConfig,
+    tc: &ToolchainPaths,
+) -> Result<usize, String> {
+    let python = env::var("HIL_PYTHON").unwrap_or_else(|_| "python3".to_string());
+    extract_profile_winidea_with_python(elf, out_profraw, cfg, tc, &python, &[])
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2084,14 +2506,165 @@ pub fn llvm_json_to_cobertura_xml(llvm_json: &str) -> Result<String, String> {
     Ok(xml)
 }
 
+const STT_FILE: u8 = 4;
+
+fn is_c_cpp_source_path(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    Path::new(trimmed)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "c" | "cc" | "cpp" | "cxx"
+            )
+        })
+}
+
+/// Inspect an ELF32 binary for C/C++ translation units via `.symtab` `STT_FILE`
+/// symbols and (when absent) `.debug_str` filename strings.
+pub fn detect_elf32_c_cpp_units(bytes: &[u8]) -> Vec<String> {
+    let Ok((hdr, _)) = rustauto_elf::parse_elf32(bytes) else {
+        return Vec::new();
+    };
+    let Ok(sections) = rustauto_elf::parse_elf32_sections(bytes, &hdr) else {
+        return Vec::new();
+    };
+
+    let mut units = Vec::new();
+    if let Ok(syms) = rustauto_elf::parse_elf32_symbols(bytes, &sections) {
+        for sym in syms {
+            if sym.st_type() == STT_FILE && is_c_cpp_source_path(&sym.name) {
+                units.push(sym.name);
+            }
+        }
+    }
+
+    if units.is_empty() {
+        for sh in &sections {
+            if sh.name != ".debug_str" || sh.sh_size == 0 {
+                continue;
+            }
+            let off = sh.sh_offset as usize;
+            let sz = sh.sh_size as usize;
+            let Some(slice) = off.checked_add(sz).and_then(|end| bytes.get(off..end)) else {
+                continue;
+            };
+            for raw in slice.split(|&b| b == 0) {
+                if let Ok(s) = std::str::from_utf8(raw)
+                    && is_c_cpp_source_path(s)
+                {
+                    units.push(s.to_string());
+                }
+            }
+        }
+    }
+
+    units.sort();
+    units.dedup();
+    units
+}
+
+/// Extract C/C++ source filenames that have coverage rows in an `llvm-cov report` table.
+pub fn extract_mapped_c_cpp_files_from_report(raw_report: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for line in raw_report.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Filename")
+            || trimmed.starts_with("TOTAL")
+            || trimmed.starts_with("---")
+        {
+            continue;
+        }
+        if let Some(first_tok) = trimmed.split_whitespace().next()
+            && is_c_cpp_source_path(first_tok)
+        {
+            files.push(first_tok.to_string());
+        }
+    }
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// C/C++ instrumentation audit status recorded in `audit-manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CCppInstrumentationStatus {
+    pub mode: String,
+    pub c_cpp_units_detected: Vec<String>,
+    pub c_cpp_mapped_files: Vec<String>,
+    pub missing_c_cpp_coverage: bool,
+    pub warning: Option<String>,
+}
+
+impl Default for CCppInstrumentationStatus {
+    fn default() -> Self {
+        Self {
+            mode: "mcdc".to_string(),
+            c_cpp_units_detected: Vec::new(),
+            c_cpp_mapped_files: Vec::new(),
+            missing_c_cpp_coverage: false,
+            warning: None,
+        }
+    }
+}
+
+/// Audit whether any C/C++ debug units in `elf_bytes` are missing LLVM coverage
+/// mapping records.
+pub fn inspect_c_cpp_instrumentation(
+    elf_bytes: &[u8],
+    raw_report: Option<&str>,
+    mode: &str,
+) -> CCppInstrumentationStatus {
+    let c_cpp_units_detected = detect_elf32_c_cpp_units(elf_bytes);
+    let c_cpp_mapped_files = raw_report
+        .map(extract_mapped_c_cpp_files_from_report)
+        .unwrap_or_default();
+
+    let has_covmap_section = rustauto_elf::parse_elf32(elf_bytes)
+        .ok()
+        .and_then(|(hdr, _)| rustauto_elf::parse_elf32_sections(elf_bytes, &hdr).ok())
+        .is_some_and(|secs| {
+            secs.iter()
+                .any(|sh| sh.name == "__llvm_covmap" && sh.sh_size > 0)
+        });
+
+    let missing_c_cpp_coverage = !c_cpp_units_detected.is_empty()
+        && (!has_covmap_section || (raw_report.is_some() && c_cpp_mapped_files.is_empty()));
+
+    let warning = if missing_c_cpp_coverage {
+        Some(format!(
+            "ELF contains {} C/C++ debug unit(s) ({}) with zero LLVM coverage mapping records",
+            c_cpp_units_detected.len(),
+            c_cpp_units_detected.join(", ")
+        ))
+    } else {
+        None
+    };
+
+    CCppInstrumentationStatus {
+        mode: mode.to_string(),
+        c_cpp_units_detected,
+        c_cpp_mapped_files,
+        missing_c_cpp_coverage,
+        warning,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AuditManifest {
     pub target: String,
+    pub target_profile: String,
     pub runner: RunnerKind,
     pub elf: PathBuf,
     pub profraw_inputs: Vec<PathBuf>,
     pub profdata: PathBuf,
     pub artifacts: GeneratedArtifacts,
+    pub c_cpp_instrumentation: CCppInstrumentationStatus,
     pub summary: CoverageSummary,
     pub thresholds: ThresholdConfig,
     pub verdict: ThresholdVerdict,
@@ -2109,12 +2682,29 @@ pub fn render_audit_manifest_json(manifest: &AuditManifest) -> String {
         .iter()
         .map(|f| escape_json_string(f))
         .collect();
+    let detected_units_json: Vec<String> = manifest
+        .c_cpp_instrumentation
+        .c_cpp_units_detected
+        .iter()
+        .map(|u| escape_json_string(u))
+        .collect();
+    let mapped_files_json: Vec<String> = manifest
+        .c_cpp_instrumentation
+        .c_cpp_mapped_files
+        .iter()
+        .map(|f| escape_json_string(f))
+        .collect();
+    let c_cpp_warning_json = match &manifest.c_cpp_instrumentation.warning {
+        Some(w) => escape_json_string(w),
+        None => "null".to_string(),
+    };
 
     format!(
         "{{\n\
   \"schema_version\": 1,\n\
   \"tool\": \"cargo-rustauto-cov\",\n\
   \"target\": {},\n\
+  \"target_profile\": {},\n\
   \"runner\": {},\n\
   \"elf\": {},\n\
   \"profraw_inputs\": [{}],\n\
@@ -2124,6 +2714,13 @@ pub fn render_audit_manifest_json(manifest: &AuditManifest) -> String {
     \"lcov\": {},\n\
     \"llvm_json\": {},\n\
     \"cobertura\": {}\n\
+  }},\n\
+  \"c_cpp_instrumentation\": {{\n\
+    \"mode\": {},\n\
+    \"c_cpp_units_detected\": [{}],\n\
+    \"c_cpp_mapped_files\": [{}],\n\
+    \"missing_c_cpp_coverage\": {},\n\
+    \"warning\": {}\n\
   }},\n\
   \"coverage\": {{\n\
     \"region_percent\": {},\n\
@@ -2143,6 +2740,7 @@ pub fn render_audit_manifest_json(manifest: &AuditManifest) -> String {
   }}\n\
 }}\n",
         escape_json_string(&manifest.target),
+        escape_json_string(&manifest.target_profile),
         escape_json_string(manifest.runner.as_str()),
         escape_json_string(&manifest.elf.display().to_string()),
         profraws_json.join(", "),
@@ -2151,6 +2749,11 @@ pub fn render_audit_manifest_json(manifest: &AuditManifest) -> String {
         fmt_opt_path(manifest.artifacts.lcov.as_deref()),
         fmt_opt_path(manifest.artifacts.llvm_json.as_deref()),
         fmt_opt_path(manifest.artifacts.cobertura.as_deref()),
+        escape_json_string(&manifest.c_cpp_instrumentation.mode),
+        detected_units_json.join(", "),
+        mapped_files_json.join(", "),
+        manifest.c_cpp_instrumentation.missing_c_cpp_coverage,
+        c_cpp_warning_json,
         fmt_opt_f64(manifest.summary.region_pct),
         fmt_opt_f64(manifest.summary.function_pct),
         fmt_opt_f64(manifest.summary.line_pct),
@@ -3667,6 +4270,7 @@ not valid json mentioning \"compiler-artifact\" and \"executable\":\"/bad/path\"
     fn render_audit_manifest_json_emits_valid_parseable_manifest() {
         let manifest = AuditManifest {
             target: DEFAULT_TARGET.to_string(),
+            target_profile: TC3XX_PROFILE.name.to_string(),
             runner: RunnerKind::None,
             elf: PathBuf::from("build/mcdc/app.elf"),
             profraw_inputs: vec![
@@ -3679,6 +4283,13 @@ not valid json mentioning \"compiler-artifact\" and \"executable\":\"/bad/path\"
                 lcov: Some(PathBuf::from("build/bundle/coverage.info")),
                 llvm_json: Some(PathBuf::from("build/bundle/coverage.llvm.json")),
                 cobertura: Some(PathBuf::from("build/bundle/cobertura.xml")),
+            },
+            c_cpp_instrumentation: CCppInstrumentationStatus {
+                mode: "mcdc".to_string(),
+                c_cpp_units_detected: vec!["sensor_c.c".to_string(), "ctrl_cpp.cpp".to_string()],
+                c_cpp_mapped_files: vec!["sensor_c.c".to_string(), "ctrl_cpp.cpp".to_string()],
+                missing_c_cpp_coverage: false,
+                warning: None,
             },
             summary: CoverageSummary {
                 region_pct: Some(100.0),
@@ -3701,6 +4312,21 @@ not valid json mentioning \"compiler-artifact\" and \"executable\":\"/bad/path\"
             Some(DEFAULT_TARGET)
         );
         assert_eq!(
+            obj.get("target_profile").and_then(JsonValue::as_str),
+            Some("tc3xx")
+        );
+        let c_cpp = obj
+            .get("c_cpp_instrumentation")
+            .and_then(JsonValue::as_object)
+            .unwrap();
+        assert_eq!(c_cpp.get("mode").and_then(JsonValue::as_str), Some("mcdc"));
+        assert_eq!(
+            c_cpp
+                .get("missing_c_cpp_coverage")
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
             obj.get("profraw_inputs")
                 .and_then(JsonValue::as_array)
                 .unwrap()
@@ -3720,6 +4346,691 @@ not valid json mentioning \"compiler-artifact\" and \"executable\":\"/bad/path\"
         assert_eq!(
             verdict.get("passed").and_then(JsonValue::as_bool),
             Some(true)
+        );
+    }
+
+    #[test]
+    fn build_cargo_mcdc_command_exports_cov_mode_and_zero_z_flags() {
+        let cfg = CliConfig {
+            target: "tricore-tc162-unknown-none-eabi".to_string(),
+            ..CliConfig::default()
+        };
+        let tc = ToolchainPaths {
+            rustc: PathBuf::from("/nonexistent/rustc"),
+            llvm_profdata: PathBuf::from("llvm-profdata"),
+            llvm_cov: PathBuf::from("llvm-cov"),
+            llvm_nm: PathBuf::from("llvm-nm"),
+            toolchain_dir: None,
+        };
+        let cmd = build_cargo_mcdc_command(&cfg, &tc);
+        let envs: BTreeMap<String, String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect();
+
+        assert_eq!(
+            envs.get(ENV_RUSTAUTO_COV_MODE).map(String::as_str),
+            Some("mcdc")
+        );
+        let rustflags = envs.get("RUSTFLAGS").expect("RUSTFLAGS set");
+        assert!(rustflags.contains("-C instrument-coverage=mcdc"));
+        assert!(rustflags.contains("-C opt-level=0"));
+        assert!(rustflags.contains("-g"));
+        assert!(
+            !rustflags.contains("-Z"),
+            "RUSTFLAGS must not contain unstable -Z flags: {rustflags}"
+        );
+    }
+
+    #[test]
+    fn resolves_target_profiles_from_target_triple_and_explicit_override() {
+        assert_eq!(
+            resolve_target_profile("tricore-tc162-unknown-none-eabi", None).unwrap(),
+            &TC3XX_PROFILE
+        );
+        assert_eq!(
+            resolve_target_profile("tricore-tc18-unknown-none-eabi", None).unwrap(),
+            &TC4D9XP_PROFILE
+        );
+        assert_eq!(
+            resolve_target_profile("rh850-g4mh-unknown-none-eabi", None).unwrap(),
+            &RH850_U2B24E_PROFILE
+        );
+        assert_eq!(
+            resolve_target_profile("rh850-g3m-unknown-none-ccrh", None).unwrap(),
+            &RH850_U2B24E_PROFILE
+        );
+        assert_eq!(
+            resolve_target_profile("tricore-tc162-unknown-none-eabi", Some("tc4d9xp")).unwrap(),
+            &TC4D9XP_PROFILE
+        );
+        assert!(resolve_target_profile("x86_64-unknown-linux-gnu", None).is_err());
+        assert!(lookup_target_profile("unknown-chip").is_err());
+
+        // CLI parsing auto-selects RH850 mailbox and QEMU defaults unless overridden.
+        let rh_cfg = parse_args(&svec(&[
+            "--target",
+            "rh850-g4mh-unknown-none-eabi",
+            "--runner",
+            "winidea",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(rh_cfg.winidea.mailbox_addr, RH850_U2B24E_MAILBOX_ADDR);
+        assert_eq!(rh_cfg.qemu_bin, "qemu-system-rh850");
+        assert_eq!(rh_cfg.qemu_cpu, "rh850g4mh");
+    }
+
+    fn build_profile_test_elf32(
+        e_machine: u16,
+        entry: u32,
+        phdrs: &[(u32, u32, u32, u32, u32)],
+        extra_payload_len: usize,
+    ) -> Vec<u8> {
+        let mut elf = build_winidea_test_elf32(entry, phdrs, extra_payload_len);
+        elf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+        elf
+    }
+
+    #[test]
+    fn elf32_ram_window_validation_covers_tc4d9xp_tc3xx_and_rh850_u2b24e() {
+        let data_off = (52 + 2 * 32) as u32;
+
+        // 1. TC4D9XP accepts PSPR0 + DSPR0 (0x7001_0000..0x7003_8000) and rejects lower DSPR0 (0x7000_0000).
+        let tc4_ok = build_profile_test_elf32(
+            rustauto_elf::EM_TRICORE,
+            0x7010_0000,
+            &[
+                (rustauto_elf::PT_LOAD, data_off, 0x7010_0000, 16, 16),
+                (rustauto_elf::PT_LOAD, data_off + 16, 0x7001_0000, 8, 0x1000),
+            ],
+            64,
+        );
+        validate_winidea_elf32_for_profile(
+            &tc4_ok,
+            0x7010_0020,
+            0x7002_0000,
+            DEFAULT_HIL_MAILBOX_ADDR,
+            &TC4D9XP_PROFILE,
+        )
+        .unwrap();
+
+        let tc4_oob = build_profile_test_elf32(
+            rustauto_elf::EM_TRICORE,
+            0x7010_0000,
+            &[
+                (rustauto_elf::PT_LOAD, data_off, 0x7010_0000, 16, 16),
+                (rustauto_elf::PT_LOAD, data_off + 16, 0x7000_0000, 8, 0x1000),
+            ],
+            64,
+        );
+        assert!(
+            validate_winidea_elf32_for_profile(
+                &tc4_oob,
+                0x7010_0020,
+                0x7002_0000,
+                DEFAULT_HIL_MAILBOX_ADDR,
+                &TC4D9XP_PROFILE,
+            )
+            .unwrap_err()
+            .contains("refusing non-RAM")
+        );
+
+        // 2. TC3xx accepts DSPR0 starting at 0x7000_0000..0x7003_C000 and rejects PFLASH (0x8000_0000).
+        validate_winidea_elf32_for_profile(
+            &tc4_oob,
+            0x7010_0020,
+            0x7003_9000,
+            DEFAULT_HIL_MAILBOX_ADDR,
+            &TC3XX_PROFILE,
+        )
+        .unwrap();
+        let tc3_pflash = build_profile_test_elf32(
+            rustauto_elf::EM_TRICORE,
+            0x7010_0000,
+            &[
+                (rustauto_elf::PT_LOAD, data_off, 0x8000_0000, 16, 16),
+                (rustauto_elf::PT_LOAD, data_off + 16, 0x7000_0000, 8, 8),
+            ],
+            64,
+        );
+        assert!(
+            validate_winidea_elf32_for_profile(
+                &tc3_pflash,
+                0x7010_0020,
+                0x7001_0000,
+                DEFAULT_HIL_MAILBOX_ADDR,
+                &TC3XX_PROFILE,
+            )
+            .unwrap_err()
+            .contains("refusing non-RAM")
+        );
+
+        // 3. RH850/U2B24E accepts Cluster RAM (0xFE00_0000..0xFE06_0000) + Local RAM (0xFDE0_0000..0xFDE1_0000)
+        //    and rejects Code Flash (0x0000_0000) or TC4D9XP RAM (0x7010_0000).
+        let rh_ok = build_profile_test_elf32(
+            rustauto_elf::EM_V800,
+            0xFE00_0000,
+            &[
+                (rustauto_elf::PT_LOAD, data_off, 0xFE00_0000, 16, 16),
+                (rustauto_elf::PT_LOAD, data_off + 16, 0xFDE0_0100, 8, 0x1000),
+            ],
+            64,
+        );
+        validate_winidea_elf32_for_profile(
+            &rh_ok,
+            0xFE00_0040,
+            0xFDE0_2000,
+            RH850_U2B24E_MAILBOX_ADDR,
+            &RH850_U2B24E_PROFILE,
+        )
+        .unwrap();
+
+        let rh_flash = build_profile_test_elf32(
+            rustauto_elf::EM_V800,
+            0xFE00_0000,
+            &[
+                (rustauto_elf::PT_LOAD, data_off, 0x0000_0000, 16, 16),
+                (rustauto_elf::PT_LOAD, data_off + 16, 0xFDE0_0100, 8, 8),
+            ],
+            64,
+        );
+        assert!(
+            validate_winidea_elf32_for_profile(
+                &rh_flash,
+                0xFE00_0040,
+                0xFDE0_2000,
+                RH850_U2B24E_MAILBOX_ADDR,
+                &RH850_U2B24E_PROFILE,
+            )
+            .unwrap_err()
+            .contains("refusing non-RAM")
+        );
+    }
+
+    fn build_elf32_with_load_and_symbols(
+        e_machine: u16,
+        entry: u32,
+        phdrs: &[(u32, u32, u32)],   // (p_paddr, p_filesz, p_memsz)
+        symbols: &[(&str, u32, u8)], // (name, st_value, st_info)
+        extra_sections: &[(&str, &[u8])],
+    ) -> Vec<u8> {
+        let mut shstrtab = vec![0u8];
+        let mut push_shstr = |name: &str| -> u32 {
+            let off = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(name.as_bytes());
+            shstrtab.push(0);
+            off
+        };
+        let shstr_name = push_shstr(".shstrtab");
+        let str_name = push_shstr(".strtab");
+        let sym_name = push_shstr(".symtab");
+        let extra_sec_names: Vec<u32> = extra_sections.iter().map(|(n, _)| push_shstr(n)).collect();
+
+        let mut strtab = vec![0u8];
+        let mut symtab = vec![0u8; 16]; // STN_UNDEF
+        for &(name, val, info) in symbols {
+            let name_off = strtab.len() as u32;
+            strtab.extend_from_slice(name.as_bytes());
+            strtab.push(0);
+            symtab.extend_from_slice(&name_off.to_le_bytes());
+            symtab.extend_from_slice(&val.to_le_bytes());
+            symtab.extend_from_slice(&4u32.to_le_bytes());
+            symtab.extend_from_slice(&[info, 0, 1, 0]);
+        }
+
+        let phoff = 52u32;
+        let mut elf = vec![0u8; 52 + phdrs.len() * 32];
+        let mut seg_offsets = Vec::with_capacity(phdrs.len());
+        for &(_paddr, filesz, _memsz) in phdrs {
+            let off = elf.len() as u32;
+            seg_offsets.push(off);
+            elf.resize(elf.len() + filesz as usize, 0xAA);
+        }
+
+        let shstr_off = elf.len() as u32;
+        elf.extend_from_slice(&shstrtab);
+        let str_off = elf.len() as u32;
+        elf.extend_from_slice(&strtab);
+        let sym_off = elf.len() as u32;
+        elf.extend_from_slice(&symtab);
+
+        let mut extra_offsets = Vec::with_capacity(extra_sections.len());
+        for &(_name, data) in extra_sections {
+            let off = elf.len() as u32;
+            extra_offsets.push((off, data.len() as u32));
+            elf.extend_from_slice(data);
+        }
+
+        let shoff = elf.len() as u32;
+        let shnum = (4 + extra_sections.len()) as u16;
+
+        elf[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+        elf[4] = 1;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&rustauto_elf::ET_EXEC.to_le_bytes());
+        elf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..28].copy_from_slice(&entry.to_le_bytes());
+        elf[28..32].copy_from_slice(&phoff.to_le_bytes());
+        elf[32..36].copy_from_slice(&shoff.to_le_bytes());
+        elf[40..42].copy_from_slice(&52u16.to_le_bytes());
+        elf[42..44].copy_from_slice(&32u16.to_le_bytes());
+        elf[44..46].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
+        elf[46..48].copy_from_slice(&40u16.to_le_bytes());
+        elf[48..50].copy_from_slice(&shnum.to_le_bytes());
+        elf[50..52].copy_from_slice(&1u16.to_le_bytes());
+
+        for (i, &(p_paddr, p_filesz, p_memsz)) in phdrs.iter().enumerate() {
+            let base = 52 + i * 32;
+            elf[base..base + 4].copy_from_slice(&rustauto_elf::PT_LOAD.to_le_bytes());
+            elf[base + 4..base + 8].copy_from_slice(&seg_offsets[i].to_le_bytes());
+            elf[base + 8..base + 12].copy_from_slice(&p_paddr.to_le_bytes());
+            elf[base + 12..base + 16].copy_from_slice(&p_paddr.to_le_bytes());
+            elf[base + 16..base + 20].copy_from_slice(&p_filesz.to_le_bytes());
+            elf[base + 20..base + 24].copy_from_slice(&p_memsz.to_le_bytes());
+            elf[base + 24..base + 28]
+                .copy_from_slice(&(rustauto_elf::PF_R | rustauto_elf::PF_X).to_le_bytes());
+            elf[base + 28..base + 32].copy_from_slice(&4u32.to_le_bytes());
+        }
+
+        let push_shdr =
+            |buf: &mut Vec<u8>, name: u32, ty: u32, off: u32, sz: u32, link: u32, entsz: u32| {
+                buf.extend_from_slice(&name.to_le_bytes());
+                buf.extend_from_slice(&ty.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend_from_slice(&off.to_le_bytes());
+                buf.extend_from_slice(&sz.to_le_bytes());
+                buf.extend_from_slice(&link.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend_from_slice(&1u32.to_le_bytes());
+                buf.extend_from_slice(&entsz.to_le_bytes());
+            };
+        push_shdr(&mut elf, 0, 0, 0, 0, 0, 0);
+        push_shdr(
+            &mut elf,
+            shstr_name,
+            rustauto_elf::SHT_STRTAB,
+            shstr_off,
+            shstrtab.len() as u32,
+            0,
+            0,
+        );
+        push_shdr(
+            &mut elf,
+            str_name,
+            rustauto_elf::SHT_STRTAB,
+            str_off,
+            strtab.len() as u32,
+            0,
+            0,
+        );
+        push_shdr(
+            &mut elf,
+            sym_name,
+            rustauto_elf::SHT_SYMTAB,
+            sym_off,
+            symtab.len() as u32,
+            2,
+            16,
+        );
+        for (idx, &(off, sz)) in extra_offsets.iter().enumerate() {
+            push_shdr(
+                &mut elf,
+                extra_sec_names[idx],
+                rustauto_elf::SHT_PROGBITS,
+                off,
+                sz,
+                0,
+                0,
+            );
+        }
+
+        elf
+    }
+
+    #[test]
+    fn winidea_bridge_sets_psw_for_tricore_and_skips_psw_with_rh850_mailbox() {
+        let tmp = env::temp_dir().join(format!(
+            "rustauto_cov_winidea_mock_bridge_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let py_pkg = tmp.join("mock_py/isystem");
+        fs::create_dir_all(&py_pkg).unwrap();
+        fs::write(py_pkg.join("__init__.py"), "").unwrap();
+
+        let mock_connect_py = r#"
+import json, os, struct
+from pathlib import Path
+
+LOG_PATH = Path(os.environ["MOCK_IC_LOG"])
+PROFRAW_SIZE = 192
+MAILBOX_MAGIC = 0xC0DE0010
+
+class IConnectDebug:
+    fMonitor = 0
+
+class CValueType:
+    def __init__(self, bits, val):
+        self.bits = bits
+        self.val = val
+
+def VectorBYTE(b):
+    return bytes(b)
+
+class ConnectionMgr:
+    def connect(self, host, port):
+        pass
+    def disconnect(self):
+        pass
+
+class CSessionCtrl:
+    def __init__(self, cmgr):
+        pass
+    def begin_attach(self):
+        pass
+
+class CExecutionController:
+    def __init__(self, cmgr):
+        pass
+    def reset(self):
+        pass
+    def waitUntilStopped(self, timeout_ms):
+        return True
+    def runUntilAddress(self, area, addr):
+        pass
+    def run(self):
+        pass
+    def stop(self):
+        pass
+
+class CDataController:
+    def __init__(self, cmgr):
+        self.events = []
+    def _record(self, ev):
+        with LOG_PATH.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(ev) + "\n")
+    def writeMemory(self, flags, area, addr, size, bpa, payload):
+        self._record({"op": "writeMemory", "addr": addr, "size": size})
+    def writeRegister(self, flags, name, val):
+        self._record({"op": "writeRegister", "name": name, "val": val.val})
+    def readMemory(self, flags, area, addr, size, bpa):
+        self._record({"op": "readMemory", "addr": addr, "size": size})
+        if size == 16:
+            return struct.pack("<IIII", MAILBOX_MAGIC, PROFRAW_SIZE, 0, 1)
+        return b"\xab" * size
+"#;
+        fs::write(py_pkg.join("connect.py"), mock_connect_py).unwrap();
+
+        let tc = ToolchainPaths {
+            rustc: PathBuf::from("rustc"),
+            llvm_profdata: PathBuf::from("llvm-profdata"),
+            llvm_cov: PathBuf::from("llvm-cov"),
+            llvm_nm: PathBuf::from("llvm-nm"),
+            toolchain_dir: None,
+        };
+        let py_path = tmp.join("mock_py");
+
+        // 1. TriCore TC4D9XP profile: must write PSW=0x00000B80 and read mailbox 0x70030000.
+        let tc4_elf = tmp.join("tc4d9.elf");
+        let tc4_bytes = build_elf32_with_load_and_symbols(
+            rustauto_elf::EM_TRICORE,
+            0x7010_0000,
+            &[(0x7010_0000, 16, 16), (0x7001_0000, 8, 0x1000)],
+            &[
+                ("_halt", 0x7010_0010, 0x12),
+                ("g_prof_buf", 0x7002_0000, 0x11),
+            ],
+            &[],
+        );
+        fs::write(&tc4_elf, &tc4_bytes).unwrap();
+        let tc4_log = tmp.join("tc4.log");
+        let tc4_out = tmp.join("tc4.profraw");
+        let tc4_cfg = parse_args(&svec(&[
+            "--target",
+            "tricore-tc18-unknown-none-eabi",
+            "--runner",
+            "winidea",
+        ]))
+        .unwrap()
+        .unwrap();
+        let n = extract_profile_winidea_with_python(
+            &tc4_elf,
+            &tc4_out,
+            &tc4_cfg,
+            &tc,
+            "python3",
+            &[
+                ("PYTHONPATH", py_path.to_str().unwrap()),
+                ("MOCK_IC_LOG", tc4_log.to_str().unwrap()),
+            ],
+        )
+        .expect("TriCore mock winIDEA extraction");
+        assert_eq!(n, 192);
+        let tc4_events = fs::read_to_string(&tc4_log).unwrap();
+        assert!(
+            tc4_events.contains("\"name\": \"PSW\", \"val\": 2944"),
+            "expected PSW=0x00000B80 (2944) write for TriCore, got:\n{tc4_events}"
+        );
+        assert!(
+            tc4_events.contains("\"op\": \"readMemory\", \"addr\": 1879244800, \"size\": 16"),
+            "expected mailbox read at 0x70030000 (1879244800), got:\n{tc4_events}"
+        );
+
+        // 2. RH850/U2B24E profile: must NOT write PSW and must use mailbox 0xFDE00000.
+        let rh_elf = tmp.join("rh850.elf");
+        let rh_bytes = build_elf32_with_load_and_symbols(
+            rustauto_elf::EM_V800,
+            0xFE00_0000,
+            &[(0xFE00_0000, 16, 16), (0xFDE0_0100, 8, 0x1000)],
+            &[
+                ("_halt", 0xFE00_0020, 0x12),
+                ("g_prof_buf", 0xFDE0_2000, 0x11),
+            ],
+            &[],
+        );
+        fs::write(&rh_elf, &rh_bytes).unwrap();
+        let rh_log = tmp.join("rh850.log");
+        let rh_out = tmp.join("rh850.profraw");
+        let rh_cfg = parse_args(&svec(&[
+            "--target",
+            "rh850-g4mh-unknown-none-eabi",
+            "--runner",
+            "winidea",
+        ]))
+        .unwrap()
+        .unwrap();
+        let n_rh = extract_profile_winidea_with_python(
+            &rh_elf,
+            &rh_out,
+            &rh_cfg,
+            &tc,
+            "python3",
+            &[
+                ("PYTHONPATH", py_path.to_str().unwrap()),
+                ("MOCK_IC_LOG", rh_log.to_str().unwrap()),
+            ],
+        )
+        .expect("RH850 mock winIDEA extraction");
+        assert_eq!(n_rh, 192);
+        let rh_events = fs::read_to_string(&rh_log).unwrap();
+        assert!(
+            !rh_events.contains("\"PSW\""),
+            "RH850 profile must skip TriCore PSW register write, got:\n{rh_events}"
+        );
+        assert!(
+            rh_events.contains("\"name\": \"PC\", \"val\": 4261412864"),
+            "expected PC=0xFE000000 (4261412864) write for RH850, got:\n{rh_events}"
+        );
+        assert!(
+            rh_events.contains("\"op\": \"readMemory\", \"addr\": 4259315712, \"size\": 16"),
+            "expected RH850 mailbox read at 0xFDE00000 (4259315712), got:\n{rh_events}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn qemu_profile_dispatch_and_non_tricore_rsp_length_retrieval() {
+        // 1. Verify QEMU command construction dispatches by profile (no hardcoded tricore_testboard).
+        let rh_cfg = parse_args(&svec(&["--target", "rh850-g4mh-unknown-none-eabi"]))
+            .unwrap()
+            .unwrap();
+        let rh_profile = rh_cfg.resolve_profile().unwrap();
+        let (rh_bin, rh_args) =
+            build_qemu_command_args(&rh_cfg, rh_profile, Path::new("/tmp/rh850.elf"), 12345);
+        assert_eq!(rh_bin, "qemu-system-rh850");
+        assert_eq!(rh_args[0], "-M");
+        assert_eq!(rh_args[1], "rh850-u2b24e");
+        assert!(!rh_args.iter().any(|a| a == "tricore_testboard"));
+        assert_eq!(rh_args[2], "-cpu");
+        assert_eq!(rh_args[3], "rh850g4mh");
+
+        // 2. Verify GDB-RSP session for RH850 reads length from symbol/mailbox and never sends 'g'.
+        let buf_addr: u32 = 0xFDE0_2000;
+        let mbox_addr: u32 = RH850_U2B24E_MAILBOX_ADDR;
+        let payload = make_valid_profraw_v10_bytes();
+        let payload_len = payload.len() as u32;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_payload = payload.clone();
+        let server = thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            conn.set_nodelay(true).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut srv_reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, conn);
+            let mut seen_cmds = Vec::new();
+            while let Ok(pkt) = recv_rsp_packet(&mut srv_reader) {
+                seen_cmds.push(pkt.clone());
+                if pkt.starts_with("Z0,") {
+                    srv_reader
+                        .get_mut()
+                        .write_all(&encode_rsp_packet("OK"))
+                        .unwrap();
+                } else if pkt == "c" {
+                    srv_reader
+                        .get_mut()
+                        .write_all(&encode_rsp_packet("T05"))
+                        .unwrap();
+                } else if pkt.starts_with('m') {
+                    let (req_addr, req_len) = parse_rsp_mem_request(&pkt);
+                    if req_addr == mbox_addr && req_len == 16 {
+                        let mut mb = Vec::with_capacity(16);
+                        mb.extend_from_slice(&WINIDEA_MAILBOX_MAGIC.to_le_bytes());
+                        mb.extend_from_slice(&payload_len.to_le_bytes());
+                        mb.extend_from_slice(&0u32.to_le_bytes());
+                        mb.extend_from_slice(&1u32.to_le_bytes());
+                        let reply = encode_hex_lower(&mb);
+                        srv_reader
+                            .get_mut()
+                            .write_all(&encode_rsp_packet(&reply))
+                            .unwrap();
+                    } else {
+                        let off = (req_addr - buf_addr) as usize;
+                        let reply = encode_hex_lower(&server_payload[off..off + req_len]);
+                        srv_reader
+                            .get_mut()
+                            .write_all(&encode_rsp_packet(&reply))
+                            .unwrap();
+                    }
+                } else if pkt == "k" {
+                    break;
+                }
+            }
+            seen_cmds
+        });
+
+        let client = TcpStream::connect(addr).unwrap();
+        client.set_nodelay(true).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, client);
+        let got = run_qemu_rsp_session(
+            &mut reader,
+            0xFE00_0020,
+            buf_addr,
+            QemuLenSource::Mailbox(mbox_addr),
+            rh_profile.qemu_breakpoint_kind,
+        )
+        .unwrap();
+        drop(reader);
+
+        let seen_cmds = server.join().unwrap();
+        assert_eq!(got, payload);
+        assert!(
+            !seen_cmds.iter().any(|c| c == "g"),
+            "RH850 QEMU extraction must not request TriCore 'g' register dump: {seen_cmds:?}"
+        );
+        assert!(
+            seen_cmds
+                .iter()
+                .any(|c| c == &format!("m{:x},10", RH850_U2B24E_MAILBOX_ADDR)),
+            "expected mailbox memory read in RSP commands: {seen_cmds:?}"
+        );
+    }
+
+    #[test]
+    fn inspect_c_cpp_instrumentation_warns_when_native_units_have_zero_covmap() {
+        // ELF with C/C++ STT_FILE units but NO __llvm_covmap section -> warns.
+        let uninstrumented = build_elf32_with_load_and_symbols(
+            rustauto_elf::EM_TRICORE,
+            0x7010_0000,
+            &[(0x7010_0000, 16, 16)],
+            &[
+                ("sensor_c.c", 0, STT_FILE),
+                ("ctrl_cpp.cpp", 0, STT_FILE),
+                ("main.rs", 0, STT_FILE),
+            ],
+            &[],
+        );
+        let rust_only_report =
+            "Filename Regions Missed Cover\nmain.rs 7 0 100.00%\nTOTAL 7 0 100.00%\n";
+        let status_missing =
+            inspect_c_cpp_instrumentation(&uninstrumented, Some(rust_only_report), "mcdc");
+        assert_eq!(
+            status_missing.c_cpp_units_detected,
+            vec!["ctrl_cpp.cpp", "sensor_c.c"]
+        );
+        assert!(status_missing.c_cpp_mapped_files.is_empty());
+        assert!(status_missing.missing_c_cpp_coverage);
+        assert!(
+            status_missing
+                .warning
+                .as_deref()
+                .unwrap()
+                .contains("zero LLVM coverage mapping records")
+        );
+
+        // ELF with C/C++ STT_FILE units AND __llvm_covmap + C/C++ report rows -> clean.
+        let instrumented = build_elf32_with_load_and_symbols(
+            rustauto_elf::EM_TRICORE,
+            0x7010_0000,
+            &[(0x7010_0000, 16, 16)],
+            &[
+                ("sensor_c.c", 0, STT_FILE),
+                ("ctrl_cpp.cpp", 0, STT_FILE),
+                ("main.rs", 0, STT_FILE),
+            ],
+            &[("__llvm_covmap", &[1, 2, 3, 4])],
+        );
+        let mixed_report = "\
+Filename Regions Missed Cover
+csrc/sensor_c.c 4 0 100.00%
+csrc/ctrl_cpp.cpp 6 0 100.00%
+src/main.rs 7 0 100.00%
+TOTAL 17 0 100.00%
+";
+        let status_ok = inspect_c_cpp_instrumentation(&instrumented, Some(mixed_report), "mcdc");
+        assert!(!status_ok.missing_c_cpp_coverage);
+        assert!(status_ok.warning.is_none());
+        assert_eq!(
+            status_ok.c_cpp_mapped_files,
+            vec!["csrc/ctrl_cpp.cpp", "csrc/sensor_c.c"]
         );
     }
 }

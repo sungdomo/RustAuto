@@ -2,8 +2,8 @@ use cargo_rustauto_cov::{
     AuditManifest, CliAction, CliConfig, CoverageReport, ReportFormat, RunnerKind,
     ThresholdVerdict, build_cargo_mcdc, collect_profraw_inputs, discover_toolchain,
     evaluate_thresholds, extract_profile_qemu, extract_profile_winidea, generate_coverage_exports,
-    list_elf32_sections, parse_cli_args, reassemble_chunks, render_audit_manifest_json,
-    render_json_report, run_llvm_coverage_pipeline_multi, usage_text,
+    inspect_c_cpp_instrumentation, list_elf32_sections, parse_cli_args, reassemble_chunks,
+    render_audit_manifest_json, render_json_report, run_llvm_coverage_pipeline_multi, usage_text,
 };
 use rustauto_targets::cli::{EXIT_OK, EXIT_USAGE, print_arg_error, print_help, print_version};
 use std::env;
@@ -138,15 +138,34 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
         &tc,
     )?;
 
-    // 6. Write ISO 26262-6 audit bundle manifest when `--audit-bundle <dir>` is set.
+    // 6. Inspect C/C++ instrumentation status and write ISO 26262-6 audit bundle manifest
+    //    when `--audit-bundle <dir>` is set.
+    let c_cpp_mode = if cfg.elf.is_some() {
+        "external"
+    } else {
+        "mcdc"
+    };
+    let elf_bytes = fs::read(&elf).unwrap_or_default();
+    let c_cpp_instrumentation =
+        inspect_c_cpp_instrumentation(&elf_bytes, Some(&raw_report), c_cpp_mode);
+    if let Some(warning) = &c_cpp_instrumentation.warning {
+        eprintln!("[cargo-rustauto-cov] WARNING: {warning}");
+    }
+
     if let Some(bundle_dir) = &cfg.audit_bundle {
+        let target_profile = cfg
+            .resolve_profile()
+            .map(|p| p.name.to_string())
+            .unwrap_or_else(|_| "unknown".to_string());
         let manifest = AuditManifest {
             target: cfg.target.clone(),
+            target_profile,
             runner: cfg.runner,
             elf: elf.clone(),
             profraw_inputs: profraw_inputs.clone(),
             profdata: profdata.clone(),
             artifacts,
+            c_cpp_instrumentation,
             summary: summary.clone(),
             thresholds: cfg.thresholds.clone(),
             verdict: verdict.clone(),
