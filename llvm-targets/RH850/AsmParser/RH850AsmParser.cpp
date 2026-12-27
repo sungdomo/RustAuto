@@ -918,7 +918,20 @@ MatchResult RH850AsmParser::match3Op(SMLoc IDLoc, StringRef Mnemonic,
                             .Default({0, 0u});
     if (LD.Opc) {
       int64_t Off = 0;
-      if (!Op1.getMemOffset()->evaluateAsAbsolute(Off) || !isInt<16>(Off))
+      if (!Op1.getMemOffset()->evaluateAsAbsolute(Off)) {
+        if (Op1.getMemBase().id() != RH850::R4)
+          return error(Op1.getStartLoc(), "expected simm16 offset");
+        unsigned SdaOpc = StringSwitch<unsigned>(Mnemonic)
+                              .Case("ld.w", RH850::LD32_w_sda)
+                              .Case("ld.h", RH850::LD32_h_sda)
+                              .Case("ld.hu", RH850::LD32_hu_sda)
+                              .Case("ld.b", RH850::LD32_b_sda)
+                              .Case("ld.bu", RH850::LD32_bu_sda)
+                              .Default(0);
+        return emitInst(Inst, SdaOpc, regOp(Op2),
+                        MCOperand::createExpr(Op1.getMemOffset()));
+      }
+      if (!isInt<16>(Off))
         return error(Op1.getStartLoc(), "expected simm16 offset");
       if ((Off & LD.AlignMask) != 0)
         return error(Op1.getStartLoc(), Mnemonic + " offset must be 2-byte aligned");
@@ -997,7 +1010,18 @@ MatchResult RH850AsmParser::match3Op(SMLoc IDLoc, StringRef Mnemonic,
                             .Default({0, 0u});
     if (ST.Opc) {
       int64_t Off = 0;
-      if (!Op2.getMemOffset()->evaluateAsAbsolute(Off) || !isInt<16>(Off))
+      if (!Op2.getMemOffset()->evaluateAsAbsolute(Off)) {
+        if (Op2.getMemBase().id() != RH850::R4)
+          return error(Op2.getStartLoc(), "expected simm16 offset");
+        unsigned SdaOpc = StringSwitch<unsigned>(Mnemonic)
+                              .Case("st.w", RH850::ST32_w_sda)
+                              .Case("st.h", RH850::ST32_h_sda)
+                              .Case("st.b", RH850::ST32_b_sda)
+                              .Default(0);
+        return emitInst(Inst, SdaOpc, regOp(Op1),
+                        MCOperand::createExpr(Op2.getMemOffset()));
+      }
+      if (!isInt<16>(Off))
         return error(Op2.getStartLoc(), "expected simm16 offset");
       if ((Off & ST.AlignMask) != 0)
         return error(Op2.getStartLoc(), Mnemonic + " offset must be 2-byte aligned");
@@ -1250,8 +1274,11 @@ MatchResult RH850AsmParser::match4Op(SMLoc IDLoc, StringRef Mnemonic,
     if (Op3.isReg()) {
       if (Mnemonic == "addi") {
         int64_t Imm = 0;
-        if (!Op1.evalConstImm(Imm))
+        if (!Op1.evalConstImm(Imm)) {
+          if (Op2.getReg().id() == RH850::R4)
+            return emitInst(Inst, RH850::ADDI32_sda, regOp(Op3), exprOp(Op1));
           return error(Op1.getStartLoc(), "expected constant immediate");
+        }
         return emitInst(Inst, RH850::ADDI32_ri, regOp(Op3), regOp(Op2), immOp(Imm));
       }
       if (Mnemonic == "rotl") {

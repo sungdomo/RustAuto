@@ -61,6 +61,14 @@ class RH850MCCodeEmitter : public MCCodeEmitter {
                            SmallVectorImpl<MCFixup> &Fixups,
                            const MCSubtargetInfo &STI) const;
 
+  unsigned getSda15_16OpValue(const MCInst &MI, unsigned OpNo,
+                              SmallVectorImpl<MCFixup> &Fixups,
+                              const MCSubtargetInfo &STI) const;
+
+  unsigned getSda16SplitOpValue(const MCInst &MI, unsigned OpNo,
+                                SmallVectorImpl<MCFixup> &Fixups,
+                                const MCSubtargetInfo &STI) const;
+
 public:
   RH850MCCodeEmitter(MCContext &Ctx, const MCInstrInfo &MCII)
       : Ctx(Ctx), MCII(MCII) {}
@@ -188,6 +196,22 @@ unsigned RH850MCCodeEmitter::getSda16OpValue(const MCInst &MI, unsigned OpNo,
                                               const MCSubtargetInfo &STI) const {
   return getFixupOpValue(
       MI, OpNo, Fixups, 2, static_cast<MCFixupKind>(RH850::fixup_rh850_sda16));
+}
+
+unsigned RH850MCCodeEmitter::getSda15_16OpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  return getFixupOpValue(
+      MI, OpNo, Fixups, 2,
+      static_cast<MCFixupKind>(RH850::fixup_rh850_sda15_16));
+}
+
+unsigned RH850MCCodeEmitter::getSda16SplitOpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  return getFixupOpValue(
+      MI, OpNo, Fixups, 0,
+      static_cast<MCFixupKind>(RH850::fixup_rh850_sda16_split));
 }
 
 MCCodeEmitter *createRH850MCCodeEmitter(const MCInstrInfo &MCII,

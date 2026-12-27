@@ -6,7 +6,9 @@
 ; RUN: %readelf -r %t.g4.o | %FileCheck %s --check-prefix=RELOC
 
 ; ASM-LABEL: test_sda:
-; ASM: addi sda_counter, gp, r{{[0-9]+}}
+; ASM-NOT: addi sda_counter, gp
+; ASM: ld.w sda_counter[gp], r{{[0-9]+}}
+; ASM: st.w r{{[0-9]+}}, sda_counter[gp]
 ; ASM-LABEL: test_sret:
 ; ASM: mov r6, r10
 ; ASM-LABEL: test_alloca:
@@ -16,4 +18,4 @@
 ; HDR-G4: Flags: 0x301501
 ; HDR-FXU: Flags: 0x301505
 
-; RELOC: {{00000[0-9a-f]0e}}
+; RELOC: {{00000[0-9a-f]0a}}

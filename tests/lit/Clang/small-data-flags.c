@@ -46,9 +46,10 @@ int32_t read_all(void) {
 // TC-DEFAULT: movh{{(\.a)?}} {{[ad][0-9]+}}, hi:small4
 
 // RH-SDA-LABEL: read_all:
-// RH-SDA-DAG: addi small4, gp, r{{[0-9]+}}
-// RH-SDA-DAG: addi small8, gp, r{{[0-9]+}}
-// RH-SDA-DAG: addi small_bss, gp, r{{[0-9]+}}
+// RH-SDA-NOT: addi {{small4|small8|small_bss}}, gp
+// RH-SDA-DAG: ld.w small4[gp], r{{[0-9]+}}
+// RH-SDA-DAG: ld.w small8[gp], r{{[0-9]+}}
+// RH-SDA-DAG: ld.w small_bss[gp], r{{[0-9]+}}
 // RH-SDA-DAG: mov large16, r{{[0-9]+}}
 // RH-SDA-DAG: mov explicit_sec, r{{[0-9]+}}
 // RH-SDA-DAG: .section .sdata,"aw",@progbits
@@ -56,5 +57,6 @@ int32_t read_all(void) {
 // RH-SDA-DAG: .section .custom_sec,"aw",@progbits
 
 // RH-DEFAULT-LABEL: read_all:
+// RH-DEFAULT-NOT: small4[gp]
 // RH-DEFAULT-NOT: addi small4, gp
 // RH-DEFAULT: mov small4, r{{[0-9]+}}

@@ -17,6 +17,8 @@ enum Fixups {
   fixup_rh850_pcrel22,
   fixup_rh850_loop16,
   fixup_rh850_sda16,
+  fixup_rh850_sda15_16,
+  fixup_rh850_sda16_split,
 
   LastTargetFixupKind,
   NumTargetFixupKinds = LastTargetFixupKind - FirstTargetFixupKind

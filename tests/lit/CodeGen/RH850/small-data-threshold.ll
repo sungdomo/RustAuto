@@ -8,14 +8,15 @@
 @g16 = global [4 x i32] [i32 1, i32 2, i32 3, i32 4], align 4
 
 ; ASM-LABEL: load_globals:
-; ASM-DAG: addi g4, gp, r{{[0-9]+}}
-; ASM-DAG: addi g8, gp, r{{[0-9]+}}
-; ASM-DAG: addi gbss, gp, r{{[0-9]+}}
+; ASM-NOT: addi {{g4|g8|gbss}}, gp
+; ASM-DAG: ld.w g4[gp], r{{[0-9]+}}
+; ASM-DAG: ld.w g8[gp], r{{[0-9]+}}
+; ASM-DAG: ld.w gbss[gp], r{{[0-9]+}}
 ; ASM-DAG: mov g16, r{{[0-9]+}}
 
-; RELOC-DAG: R_V850_SDA_16_16_OFFSET g4
-; RELOC-DAG: R_V850_SDA_16_16_OFFSET g8
-; RELOC-DAG: R_V850_SDA_16_16_OFFSET gbss
+; RELOC-DAG: R_V850_SDA_15_16_OFFSET g4
+; RELOC-DAG: R_V850_SDA_15_16_OFFSET g8
+; RELOC-DAG: R_V850_SDA_15_16_OFFSET gbss
 ; RELOC-DAG: R_V850_32 g16
 
 define i32 @load_globals() {

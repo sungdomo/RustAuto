@@ -115,6 +115,12 @@ def sym32 : Operand<i32> {
 def sda16 : Operand<i32> {
   let EncoderMethod = "getSda16OpValue";
 }
+def sda15_16 : Operand<i32> {
+  let EncoderMethod = "getSda15_16OpValue";
+}
+def sda16_split : Operand<i32> {
+  let EncoderMethod = "getSda16SplitOpValue";
+}
 
 def simm5_imm       : ImmLeaf<i32, [{ return isInt<5>(Imm); }]>;
 def uimm5_imm       : ImmLeaf<i32, [{ return isUInt<5>(Imm); }]>;
@@ -134,6 +140,8 @@ def HI16_XFORM : SDNodeXForm<imm, [{
 def OptForSize : Predicate<"CurDAG->shouldOptForSize()">;
 
 def fi_base : ComplexPattern<i32, 1, "SelectFIBase", [frameindex], []>;
+def sda_addr      : ComplexPattern<i32, 1, "SelectSdaAddr", [RH850Sda, add], []>;
+def sda_addr_even : ComplexPattern<i32, 1, "SelectSdaAddrEven", [RH850Sda, add], []>;
 
 //===----------------------------------------------------------------------===//
 // Pseudo Instructions
@@ -1195,54 +1203,142 @@ def ST32_w : InstRH_ST_DispBit16<0b111011, 1, "st.w">;
 def ST32_b : InstRH_ST<0b111010, "st.b">;
 def ST32_h : InstRH_ST_DispBit16<0b111011, 0, "st.h">;
 
-multiclass RH850LoadPats<PatFrags LoadOp, Instruction Inst> {
+let Uses = [R4], isCodeGenOnly = 1 in {
+class InstRH_LD_SDA<bits<6> op, string mnemonic>
+    : InstRH32<(outs GPR:$reg2), (ins sda16:$sym),
+               !strconcat(mnemonic, " $sym[gp], $reg2"), []> {
+  bits<5>  reg2;
+  bits<16> sym;
+  let Inst{31-16} = sym;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = op;
+  let Inst{4-0}   = 4;
+  let mayLoad = 1;
+  let hasSideEffects = 0;
+}
+
+class InstRH_ST_SDA<bits<6> op, string mnemonic>
+    : InstRH32<(outs), (ins GPR:$reg2, sda16:$sym),
+               !strconcat(mnemonic, " $reg2, $sym[gp]"), []> {
+  bits<5>  reg2;
+  bits<16> sym;
+  let Inst{31-16} = sym;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = op;
+  let Inst{4-0}   = 4;
+  let mayStore = 1;
+  let hasSideEffects = 0;
+}
+
+class InstRH_LD_DispBit16_SDA<bits<6> op, bit disp0, string mnemonic>
+    : InstRH32<(outs GPR:$reg2), (ins sda15_16:$sym),
+               !strconcat(mnemonic, " $sym[gp], $reg2"), []> {
+  bits<5>  reg2;
+  bits<16> sym;
+  let Inst{31-17} = sym{15-1};
+  let Inst{16}    = disp0;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = op;
+  let Inst{4-0}   = 4;
+  let mayLoad = 1;
+  let hasSideEffects = 0;
+}
+
+class InstRH_ST_DispBit16_SDA<bits<6> op, bit disp0, string mnemonic>
+    : InstRH32<(outs), (ins GPR:$reg2, sda15_16:$sym),
+               !strconcat(mnemonic, " $reg2, $sym[gp]"), []> {
+  bits<5>  reg2;
+  bits<16> sym;
+  let Inst{31-17} = sym{15-1};
+  let Inst{16}    = disp0;
+  let Inst{15-11} = reg2;
+  let Inst{10-5}  = op;
+  let Inst{4-0}   = 4;
+  let mayStore = 1;
+  let hasSideEffects = 0;
+}
+
+def LD32_w_sda  : InstRH_LD_DispBit16_SDA<0b111001, 1, "ld.w">;
+def LD32_b_sda  : InstRH_LD_SDA<0b111000, "ld.b">;
+def LD32_bu_sda : InstRH32<(outs GPR:$reg2), (ins sda16_split:$sym),
+                           "ld.bu $sym[gp], $reg2", []> {
+  bits<5>  reg2;
+  bits<16> sym;
+  let Inst{31-17} = sym{15-1};
+  let Inst{16}    = 1;
+  let Inst{15-11} = reg2;
+  let Inst{10-6}  = 0b11110;
+  let Inst{5}     = sym{0};
+  let Inst{4-0}   = 4;
+  let mayLoad = 1;
+  let hasSideEffects = 0;
+}
+def LD32_h_sda  : InstRH_LD_DispBit16_SDA<0b111001, 0, "ld.h">;
+def LD32_hu_sda : InstRH_LD_DispBit16_SDA<0b111111, 1, "ld.hu">;
+
+def ST32_w_sda : InstRH_ST_DispBit16_SDA<0b111011, 1, "st.w">;
+def ST32_b_sda : InstRH_ST_SDA<0b111010, "st.b">;
+def ST32_h_sda : InstRH_ST_DispBit16_SDA<0b111011, 0, "st.h">;
+} // Uses = [R4], isCodeGenOnly = 1
+
+multiclass RH850LoadPats<PatFrags LoadOp, Instruction Inst, Instruction SdaInst> {
   def : Pat<(i32 (LoadOp GPR:$ptr)), (Inst GPR:$ptr, 0)>;
   def : Pat<(i32 (LoadOp (add GPR:$ptr, simm16_imm:$disp))),
             (Inst GPR:$ptr, simm16_imm:$disp)>;
+  let AddedComplexity = 10 in
+  def : Pat<(i32 (LoadOp sda_addr:$sym)), (SdaInst sda_addr:$sym)>;
 }
 
-multiclass RH850LoadEvenPats<PatFrags LoadOp, Instruction Inst> {
+multiclass RH850LoadEvenPats<PatFrags LoadOp, Instruction Inst, Instruction SdaInst> {
   def : Pat<(i32 (LoadOp GPR:$ptr)), (Inst GPR:$ptr, 0)>;
   def : Pat<(i32 (LoadOp (add GPR:$ptr, simm16_even_imm:$disp))),
             (Inst GPR:$ptr, simm16_even_imm:$disp)>;
+  let AddedComplexity = 10 in
+  def : Pat<(i32 (LoadOp sda_addr_even:$sym)), (SdaInst sda_addr_even:$sym)>;
 }
 
-multiclass RH850StorePats<PatFrag StoreOp, Instruction Inst> {
+multiclass RH850StorePats<PatFrag StoreOp, Instruction Inst, Instruction SdaInst> {
   def : Pat<(StoreOp (i32 GPR:$val), GPR:$ptr), (Inst GPR:$val, GPR:$ptr, 0)>;
   def : Pat<(StoreOp (i32 GPR:$val), (add GPR:$ptr, simm16_imm:$disp)),
             (Inst GPR:$val, GPR:$ptr, simm16_imm:$disp)>;
+  let AddedComplexity = 10 in
+  def : Pat<(StoreOp (i32 GPR:$val), sda_addr:$sym),
+            (SdaInst GPR:$val, sda_addr:$sym)>;
 }
 
-multiclass RH850StoreEvenPats<PatFrag StoreOp, Instruction Inst> {
+multiclass RH850StoreEvenPats<PatFrag StoreOp, Instruction Inst, Instruction SdaInst> {
   def : Pat<(StoreOp (i32 GPR:$val), GPR:$ptr), (Inst GPR:$val, GPR:$ptr, 0)>;
   def : Pat<(StoreOp (i32 GPR:$val), (add GPR:$ptr, simm16_even_imm:$disp)),
             (Inst GPR:$val, GPR:$ptr, simm16_even_imm:$disp)>;
+  let AddedComplexity = 10 in
+  def : Pat<(StoreOp (i32 GPR:$val), sda_addr_even:$sym),
+            (SdaInst GPR:$val, sda_addr_even:$sym)>;
 }
 
-defm : RH850LoadEvenPats<load, LD32_w>;
-defm : RH850LoadPats<sextloadi8, LD32_b>;
-defm : RH850LoadPats<zextloadi8, LD32_bu>;
-defm : RH850LoadPats<extloadi8, LD32_bu>;
-defm : RH850LoadEvenPats<sextloadi16, LD32_h>;
-defm : RH850LoadEvenPats<zextloadi16, LD32_hu>;
-defm : RH850LoadEvenPats<extloadi16, LD32_hu>;
+defm : RH850LoadEvenPats<load, LD32_w, LD32_w_sda>;
+defm : RH850LoadPats<sextloadi8, LD32_b, LD32_b_sda>;
+defm : RH850LoadPats<zextloadi8, LD32_bu, LD32_bu_sda>;
+defm : RH850LoadPats<extloadi8, LD32_bu, LD32_bu_sda>;
+defm : RH850LoadEvenPats<sextloadi16, LD32_h, LD32_h_sda>;
+defm : RH850LoadEvenPats<zextloadi16, LD32_hu, LD32_hu_sda>;
+defm : RH850LoadEvenPats<extloadi16, LD32_hu, LD32_hu_sda>;
 
-defm : RH850StoreEvenPats<store, ST32_w>;
-defm : RH850StorePats<truncstorei8, ST32_b>;
-defm : RH850StoreEvenPats<truncstorei16, ST32_h>;
+defm : RH850StoreEvenPats<store, ST32_w, ST32_w_sda>;
+defm : RH850StorePats<truncstorei8, ST32_b, ST32_b_sda>;
+defm : RH850StoreEvenPats<truncstorei16, ST32_h, ST32_h_sda>;
 
 // Hardware Atomic Load/Store Patterns (up to 32-bit; fences inserted by AtomicExpandPass)
-defm : RH850LoadEvenPats<atomic_load_32, LD32_w>;
-defm : RH850LoadPats<atomic_load_sext_8, LD32_b>;
-defm : RH850LoadPats<atomic_load_azext_8, LD32_bu>;
-defm : RH850LoadPats<atomic_load_nonext_8, LD32_bu>;
-defm : RH850LoadEvenPats<atomic_load_sext_16, LD32_h>;
-defm : RH850LoadEvenPats<atomic_load_azext_16, LD32_hu>;
-defm : RH850LoadEvenPats<atomic_load_nonext_16, LD32_hu>;
+defm : RH850LoadEvenPats<atomic_load_32, LD32_w, LD32_w_sda>;
+defm : RH850LoadPats<atomic_load_sext_8, LD32_b, LD32_b_sda>;
+defm : RH850LoadPats<atomic_load_azext_8, LD32_bu, LD32_bu_sda>;
+defm : RH850LoadPats<atomic_load_nonext_8, LD32_bu, LD32_bu_sda>;
+defm : RH850LoadEvenPats<atomic_load_sext_16, LD32_h, LD32_h_sda>;
+defm : RH850LoadEvenPats<atomic_load_azext_16, LD32_hu, LD32_hu_sda>;
+defm : RH850LoadEvenPats<atomic_load_nonext_16, LD32_hu, LD32_hu_sda>;
 
-defm : RH850StoreEvenPats<atomic_store_32, ST32_w>;
-defm : RH850StorePats<atomic_store_8, ST32_b>;
-defm : RH850StoreEvenPats<atomic_store_16, ST32_h>;
+defm : RH850StoreEvenPats<atomic_store_32, ST32_w, ST32_w_sda>;
+defm : RH850StorePats<atomic_store_8, ST32_b, ST32_b_sda>;
+defm : RH850StoreEvenPats<atomic_store_16, ST32_h, ST32_h_sda>;
 
 let isPseudo = 1, usesCustomInserter = 1, mayLoad = 1, mayStore = 1,
     Defs = [PSW] in {
@@ -2163,6 +2259,11 @@ def : Pat<(store (f32 GPR:$val), GPR:$ptr),
           (ST32_w GPR:$val, GPR:$ptr, 0)>;
 def : Pat<(store (f32 GPR:$val), (add GPR:$ptr, simm16_even_imm:$disp)),
           (ST32_w GPR:$val, GPR:$ptr, simm16_even_imm:$disp)>;
+let AddedComplexity = 10 in {
+def : Pat<(f32 (load sda_addr_even:$sym)), (LD32_w_sda sda_addr_even:$sym)>;
+def : Pat<(store (f32 GPR:$val), sda_addr_even:$sym),
+          (ST32_w_sda GPR:$val, sda_addr_even:$sym)>;
+}
 
 } // Predicates = [HasFPU]
 

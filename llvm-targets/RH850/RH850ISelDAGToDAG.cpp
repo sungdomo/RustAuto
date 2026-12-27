@@ -277,6 +277,52 @@ public:
     return SelectFIAddrImpl(Addr, Base, Offset, 3, true);
   }
 
+  bool SelectSdaAddrImpl(SDValue Addr, SDValue &OutSym, bool EvenOnly) {
+    SDLoc dl(Addr);
+    SDValue SdaNode = Addr;
+    int64_t ExtraOff = 0;
+    if (Addr.getOpcode() == ISD::ADD) {
+      if (auto *CN = dyn_cast<ConstantSDNode>(Addr.getOperand(1))) {
+        SdaNode = Addr.getOperand(0);
+        ExtraOff = CN->getSExtValue();
+      } else if (auto *CN = dyn_cast<ConstantSDNode>(Addr.getOperand(0))) {
+        SdaNode = Addr.getOperand(1);
+        ExtraOff = CN->getSExtValue();
+      } else {
+        return false;
+      }
+    }
+    if (SdaNode.getOpcode() != RH850ISD::SDA)
+      return false;
+    auto *GA = dyn_cast<GlobalAddressSDNode>(SdaNode.getOperand(0));
+    if (!GA)
+      return false;
+    int64_t TotalOff = GA->getOffset() + ExtraOff;
+    if (!isInt<16>(TotalOff))
+      return false;
+    if (EvenOnly) {
+      if ((TotalOff & 1) != 0)
+        return false;
+      const GlobalValue *GV = GA->getGlobal();
+      if (GV->getPointerAlignment(CurDAG->getDataLayout()) < Align(2))
+        return false;
+    }
+    if (ExtraOff == 0)
+      OutSym = SdaNode.getOperand(0);
+    else
+      OutSym = CurDAG->getTargetGlobalAddress(GA->getGlobal(), dl, MVT::i32,
+                                              TotalOff);
+    return true;
+  }
+
+  bool SelectSdaAddr(SDValue Addr, SDValue &OutSym) {
+    return SelectSdaAddrImpl(Addr, OutSym, /*EvenOnly=*/false);
+  }
+
+  bool SelectSdaAddrEven(SDValue Addr, SDValue &OutSym) {
+    return SelectSdaAddrImpl(Addr, OutSym, /*EvenOnly=*/true);
+  }
+
   SDNode *emitImm32(const SDLoc &dl, EVT VT, uint32_t Bits) {
     int32_t SBits = static_cast<int32_t>(Bits);
     if (isInt<5>(SBits))
