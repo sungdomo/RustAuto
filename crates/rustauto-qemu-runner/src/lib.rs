@@ -1,3 +1,6 @@
+pub mod external;
+pub mod gdb;
+
 use rustauto_elf::{EM_TRICORE, build_minimal_exec_elf32, validate_for_arch};
 use rustauto_targets::Architecture;
 use std::collections::hash_map::RandomState;
@@ -15,12 +18,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_TEMP_DIR_ATTEMPTS: usize = 64;
 
-struct PrivateTempDir {
+pub(crate) struct PrivateTempDir {
     path: PathBuf,
 }
 
 impl PrivateTempDir {
-    fn new(prefix: &str) -> Result<Self, String> {
+    pub(crate) fn new(prefix: &str) -> Result<Self, String> {
         Self::new_in(&std::env::temp_dir(), prefix)
     }
 
@@ -53,7 +56,7 @@ impl PrivateTempDir {
         ))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -108,7 +111,7 @@ fn fill_os_random(_buf: &mut [u8]) -> bool {
     false
 }
 
-fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+pub(crate) fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -119,6 +122,7 @@ fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
 
 pub const TRICORE_TESTBOARD_ENTRY: u32 = 0x8000_0000;
 pub const DEFAULT_TRICORE_CPU: &str = "tc37x";
+pub const DEFAULT_TRICORE_MACHINE: &str = "tricore_testboard";
 pub const DEFAULT_GDB_PORT: u16 = 1234;
 const MAX_TRACE_LOG_BYTES: u64 = 32 * 1024 * 1024;
 const TRACE_READ_CHUNK_BYTES: usize = 64 * 1024;
@@ -133,14 +137,26 @@ pub fn qemu_tricore_bin() -> String {
         .unwrap_or_else(|| "qemu-system-tricore".to_string())
 }
 
-/// Builds the `qemu-system-tricore` arguments for interactive GDB stub debugging.
+/// Builds the `qemu-system-tricore` arguments for interactive GDB stub debugging
+/// on the default `tricore_testboard` machine.
 ///
 /// Uses `-gdb tcp::<port> -S` so QEMU pauses the CPU at reset until a GDB client
 /// attaches, without batch trace scraping (`-d cpu` / `-D`) or early timeout kill.
 pub fn build_tricore_gdb_args(elf_path: &Path, cpu: &str, gdb_port: u16) -> Vec<String> {
+    build_tricore_gdb_args_for_machine(elf_path, DEFAULT_TRICORE_MACHINE, cpu, gdb_port)
+}
+
+/// Builds the `qemu-system-tricore` arguments for interactive GDB stub debugging
+/// with an explicit QEMU machine (`-M <machine>`).
+pub fn build_tricore_gdb_args_for_machine(
+    elf_path: &Path,
+    machine: &str,
+    cpu: &str,
+    gdb_port: u16,
+) -> Vec<String> {
     vec![
         "-M".to_string(),
-        "tricore_testboard".to_string(),
+        machine.to_string(),
         "-cpu".to_string(),
         cpu.to_string(),
         "-nographic".to_string(),
@@ -153,9 +169,21 @@ pub fn build_tricore_gdb_args(elf_path: &Path, cpu: &str, gdb_port: u16) -> Vec<
 }
 
 /// Validates a TriCore ELF32 image and launches `qemu-system-tricore` paused on the
-/// requested GDB TCP port (`-gdb tcp::<port> -S`) until QEMU exits.
+/// requested GDB TCP port (`-gdb tcp::<port> -S`) on the default `tricore_testboard`
+/// machine until QEMU exits.
 pub fn run_tricore_elf_gdb(
     elf_path: &Path,
+    cpu: &str,
+    gdb_port: u16,
+) -> Result<std::process::ExitStatus, String> {
+    run_tricore_elf_gdb_for_machine(elf_path, DEFAULT_TRICORE_MACHINE, cpu, gdb_port)
+}
+
+/// Validates a TriCore ELF32 image and launches `qemu-system-tricore` paused on the
+/// requested GDB TCP port (`-gdb tcp::<port> -S`) for the specified QEMU machine.
+pub fn run_tricore_elf_gdb_for_machine(
+    elf_path: &Path,
+    machine: &str,
     cpu: &str,
     gdb_port: u16,
 ) -> Result<std::process::ExitStatus, String> {
@@ -164,10 +192,10 @@ pub fn run_tricore_elf_gdb(
     validate_for_arch(&elf_bytes, Architecture::TriCore)?;
 
     let qemu_bin = qemu_tricore_bin();
-    let args = build_tricore_gdb_args(elf_path, cpu, gdb_port);
+    let args = build_tricore_gdb_args_for_machine(elf_path, machine, cpu, gdb_port);
 
     eprintln!(
-        "[rustauto-runner] Starting {qemu_bin} (-M tricore_testboard -cpu {cpu}) paused for GDB on tcp::{gdb_port}"
+        "[rustauto-runner] Starting {qemu_bin} (-M {machine} -cpu {cpu}) paused for GDB on tcp::{gdb_port}"
     );
     eprintln!(
         "[rustauto-runner] Attach with:\n  gdb-multiarch -ex \"target remote :{gdb_port}\" {}",
@@ -231,6 +259,16 @@ pub fn run_tricore_elf_smoke_at(
     stop_pc: Option<u32>,
     timeout_ms: u64,
 ) -> Result<QemuTraceResult, String> {
+    run_tricore_elf_smoke_for_machine(elf_bytes, DEFAULT_TRICORE_MACHINE, cpu, stop_pc, timeout_ms)
+}
+
+pub fn run_tricore_elf_smoke_for_machine(
+    elf_bytes: &[u8],
+    machine: &str,
+    cpu: &str,
+    stop_pc: Option<u32>,
+    timeout_ms: u64,
+) -> Result<QemuTraceResult, String> {
     validate_for_arch(elf_bytes, Architecture::TriCore)?;
 
     let temp_dir = PrivateTempDir::new("rustauto-qemu")?;
@@ -243,7 +281,7 @@ pub fn run_tricore_elf_smoke_at(
     let qemu_bin = qemu_tricore_bin();
     let mut child = Command::new(&qemu_bin)
         .arg("-M")
-        .arg("tricore_testboard")
+        .arg(machine)
         .arg("-cpu")
         .arg(cpu)
         .arg("-nographic")
@@ -1214,6 +1252,28 @@ GPR D00: d0006ff4 00000000 000000ff\n";
             ]
         );
         assert!(!args.iter().any(|a| a == "-d" || a == "-D"));
+
+        let custom = build_tricore_gdb_args_for_machine(
+            Path::new("/tmp/tc49x.elf"),
+            "tricore_tc49x",
+            "tc49x",
+            3333,
+        );
+        assert_eq!(
+            custom,
+            vec![
+                "-M",
+                "tricore_tc49x",
+                "-cpu",
+                "tc49x",
+                "-nographic",
+                "-gdb",
+                "tcp::3333",
+                "-S",
+                "-kernel",
+                "/tmp/tc49x.elf",
+            ]
+        );
     }
 
     #[test]

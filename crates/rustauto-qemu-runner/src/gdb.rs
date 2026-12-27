@@ -1,0 +1,657 @@
+use crate::{PrivateTempDir, write_private_file};
+use rustauto_elf::{PT_LOAD, find_symbol_value_elf32, parse_elf32, validate_for_arch};
+use rustauto_targets::Architecture;
+use std::env;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub const HIL_MAILBOX_SIZE: usize = 64;
+
+const MAILBOX_MAGIC_BASE: u32 = 0x5248_3835; // "RH85"
+const MAILBOX_MAGIC_EXT: u32 = 0x5248_4558; // "RHEX"
+const MAILBOX_MAGIC_HV: u32 = 0x5248_4856; // "RHHV"
+const MAILBOX_MAGIC_STD: u32 = 0x5248_5354; // "RHST"
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GdbMode {
+    Batch,
+    Interactive,
+}
+
+impl GdbMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "batch" => Ok(Self::Batch),
+            "interactive" => Ok(Self::Interactive),
+            other => Err(format!(
+                "invalid --gdb-mode '{other}' (expected batch or interactive)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GdbConfig {
+    pub target: String,
+    pub gdb_bin: Option<String>,
+    pub mode: GdbMode,
+    pub halt_symbol: String,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailboxReport {
+    pub mode: &'static str,
+    pub magic: u32,
+    pub status: u32,
+    pub passed: bool,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GdbRunReport {
+    pub arch: Architecture,
+    pub entry: u32,
+    pub halt_addr: Option<u32>,
+    pub return_register: &'static str,
+    pub return_value: Option<u32>,
+    pub mailbox: Option<MailboxReport>,
+    pub raw_stdout: String,
+}
+
+pub fn return_register_for_arch(arch: Architecture) -> &'static str {
+    match arch {
+        Architecture::TriCore => "d2",
+        Architecture::Rh850 => "r10",
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Resolves the GDB executable path from an explicit CLI/env value or searches `PATH`
+/// for architecture-compatible GDB binaries.
+pub fn resolve_gdb_bin(explicit: Option<&str>, arch: Architecture) -> Result<String, String> {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = Path::new(raw);
+        if is_executable_file(path) {
+            return Ok(raw.to_string());
+        }
+        if !raw.contains(std::path::MAIN_SEPARATOR)
+            && let Some(found) = find_in_path(raw)
+        {
+            return Ok(found.display().to_string());
+        }
+        return Err(format!(
+            "configured GDB binary '{raw}' not found or not executable (check --gdb-bin or RUSTAUTO_GDB_BIN)"
+        ));
+    }
+
+    let candidates: &[&str] = match arch {
+        Architecture::Rh850 => &["gdb-multiarch", "rh850-elf-gdb", "v850-elf-gdb", "gdb"],
+        Architecture::TriCore => &["gdb-multiarch", "tricore-elf-gdb", "gdb"],
+    };
+
+    for candidate in candidates {
+        if let Some(found) = find_in_path(candidate) {
+            return Ok(found.display().to_string());
+        }
+    }
+
+    Err(format!(
+        "no compatible GDB binary found on PATH (tried {}). Install gdb-multiarch or pass --gdb-bin / RUSTAUTO_GDB_BIN.",
+        candidates.join(", ")
+    ))
+}
+
+/// Extracts all non-empty `PT_LOAD` segments from an ELF32 image, zero-padding each
+/// segment up to `p_memsz`.
+pub fn extract_load_segments(elf_bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>, String> {
+    let (_hdr, phdrs) = parse_elf32(elf_bytes)?;
+    let mut segments = Vec::new();
+    for ph in phdrs {
+        if ph.p_type != PT_LOAD || ph.p_memsz == 0 {
+            continue;
+        }
+        if ph.p_memsz < ph.p_filesz {
+            return Err("PT_LOAD segment has p_memsz < p_filesz".to_string());
+        }
+        let off = ph.p_offset as usize;
+        let filesz = ph.p_filesz as usize;
+        let memsz = ph.p_memsz as usize;
+        let end = off
+            .checked_add(filesz)
+            .ok_or_else(|| "PT_LOAD segment offset overflow".to_string())?;
+        let payload = elf_bytes
+            .get(off..end)
+            .ok_or_else(|| "PT_LOAD segment extends past EOF".to_string())?;
+        let mut data = Vec::with_capacity(memsz);
+        data.extend_from_slice(payload);
+        if memsz > filesz {
+            data.resize(memsz, 0);
+        }
+        let load_addr = if ph.p_paddr != 0 {
+            ph.p_paddr
+        } else {
+            ph.p_vaddr
+        };
+        segments.push((load_addr, data));
+    }
+    Ok(segments)
+}
+
+/// Builds a GDB batch command script that connects to a remote target, loads all
+/// `PT_LOAD` segments, sets `$pc` to `e_entry`, breaks at `halt_symbol`, runs to
+/// completion, prints the return register, optionally dumps `HIL_MAILBOX`, and detaches.
+pub fn build_gdb_batch_script(
+    target: &str,
+    e_entry: u32,
+    halt_symbol: &str,
+    halt_addr: Option<u32>,
+    return_register: &str,
+    seg_files: &[(u32, &Path)],
+    mailbox: Option<(u32, &Path, &Path)>,
+) -> String {
+    let mut lines = vec![
+        "set pagination off".to_string(),
+        "set confirm off".to_string(),
+        format!("target remote {target}"),
+    ];
+    if let Some((mb_addr, zero_bin, _out_bin)) = mailbox {
+        lines.push(format!(
+            "restore {} binary 0x{mb_addr:08x}",
+            zero_bin.display()
+        ));
+    }
+    for (paddr, seg_path) in seg_files {
+        lines.push(format!(
+            "restore {} binary 0x{paddr:08x}",
+            seg_path.display()
+        ));
+    }
+    lines.push(format!("set $pc = 0x{e_entry:08x}"));
+    match halt_addr {
+        Some(addr) => lines.push(format!("break *0x{addr:08x}")),
+        None => lines.push(format!("break {halt_symbol}")),
+    }
+    lines.push("continue".to_string());
+    lines.push(format!(
+        "printf \"RUSTAUTO_RET=0x%08x\\n\", (unsigned int)${return_register}"
+    ));
+    if let Some((mb_addr, _zero_bin, out_bin)) = mailbox {
+        let mb_end = mb_addr.wrapping_add(HIL_MAILBOX_SIZE as u32);
+        lines.push(format!(
+            "dump binary memory {} 0x{mb_addr:08x} 0x{mb_end:08x}",
+            out_bin.display()
+        ));
+    }
+    lines.push("detach".to_string());
+    lines.push("quit".to_string());
+    let mut script = lines.join("\n");
+    script.push('\n');
+    script
+}
+
+/// Builds a GDB initialization script for interactive debugging (`--gdb-mode interactive`).
+pub fn build_gdb_interactive_script(
+    target: &str,
+    e_entry: u32,
+    halt_symbol: &str,
+    halt_addr: Option<u32>,
+    seg_files: &[(u32, &Path)],
+) -> String {
+    let mut lines = vec![
+        "set pagination off".to_string(),
+        "set confirm off".to_string(),
+        format!("target remote {target}"),
+    ];
+    for (paddr, seg_path) in seg_files {
+        lines.push(format!(
+            "restore {} binary 0x{paddr:08x}",
+            seg_path.display()
+        ));
+    }
+    lines.push(format!("set $pc = 0x{e_entry:08x}"));
+    match halt_addr {
+        Some(addr) => lines.push(format!("break *0x{addr:08x}")),
+        None => lines.push(format!("break {halt_symbol}")),
+    }
+    let mut script = lines.join("\n");
+    script.push('\n');
+    script
+}
+
+/// Parses the last `RUSTAUTO_RET=0x<hex>` marker emitted by the GDB batch script.
+pub fn parse_gdb_return_value(stdout: &str) -> Option<u32> {
+    let mut found = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("RUSTAUTO_RET=") {
+            let token = rest.split_whitespace().next().unwrap_or("");
+            let parsed = if let Some(hex) = token
+                .strip_prefix("0x")
+                .or_else(|| token.strip_prefix("0X"))
+            {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                token.parse::<u32>().ok()
+            };
+            if let Some(val) = parsed {
+                found = Some(val);
+            }
+        }
+    }
+    found
+}
+
+fn read_u32_word(raw: &[u8], word_idx: usize) -> u32 {
+    let off = word_idx * 4;
+    u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
+}
+
+/// Decodes a 64-byte `HIL_MAILBOX` memory dump (matching `scripts/hil-u2b24e.py`).
+pub fn decode_hil_mailbox(raw: &[u8]) -> Result<MailboxReport, String> {
+    if raw.len() < HIL_MAILBOX_SIZE {
+        return Err(format!(
+            "expected {HIL_MAILBOX_SIZE}B HIL_MAILBOX dump, got {}B",
+            raw.len()
+        ));
+    }
+    let magic = read_u32_word(raw, 0);
+    let ver = read_u32_word(raw, 1);
+
+    match magic {
+        MAILBOX_MAGIC_BASE => {
+            let status = read_u32_word(raw, 10);
+            let fib10 = read_u32_word(raw, 3);
+            let crc = read_u32_word(raw, 9);
+            Ok(MailboxReport {
+                mode: "base",
+                magic,
+                status,
+                passed: status == 1,
+                summary: format!(
+                    "mode=base magic=0x{magic:08x} ver={ver} fib10={fib10} crc=0x{crc:08x} status=0x{status:08x}"
+                ),
+            })
+        }
+        MAILBOX_MAGIC_EXT => {
+            let status = read_u32_word(raw, 13);
+            let crc = read_u32_word(raw, 10);
+            Ok(MailboxReport {
+                mode: "ext",
+                magic,
+                status,
+                passed: status == 1,
+                summary: format!(
+                    "mode=ext magic=0x{magic:08x} ver={ver} crc=0x{crc:08x} status=0x{status:08x}"
+                ),
+            })
+        }
+        MAILBOX_MAGIC_HV => {
+            let status = read_u32_word(raw, 8);
+            let hvtrap_count = read_u32_word(raw, 5);
+            Ok(MailboxReport {
+                mode: "hv",
+                magic,
+                status,
+                passed: status == 1,
+                summary: format!(
+                    "mode=hv magic=0x{magic:08x} ver={ver} hvtrap_count={hvtrap_count} status=0x{status:08x}"
+                ),
+            })
+        }
+        MAILBOX_MAGIC_STD => {
+            let status = read_u32_word(raw, 10);
+            let collections = read_u32_word(raw, 2);
+            Ok(MailboxReport {
+                mode: "std",
+                magic,
+                status,
+                passed: status == 1,
+                summary: format!(
+                    "mode=std magic=0x{magic:08x} ver={ver} collections={collections} status=0x{status:08x}"
+                ),
+            })
+        }
+        _ => {
+            let status = read_u32_word(raw, 10);
+            Ok(MailboxReport {
+                mode: "raw",
+                magic,
+                status,
+                passed: true,
+                summary: format!("mode=raw magic=0x{magic:08x} ver={ver} status=0x{status:08x}"),
+            })
+        }
+    }
+}
+
+/// Validates an ELF32 image and executes it over GDB-RSP using either batch or interactive mode.
+pub fn run_elf_gdb(
+    elf_path: &Path,
+    elf_bytes: &[u8],
+    arch: Architecture,
+    cfg: &GdbConfig,
+) -> Result<GdbRunReport, String> {
+    validate_for_arch(elf_bytes, arch)?;
+    let (hdr, _) = parse_elf32(elf_bytes)?;
+    let gdb_bin = resolve_gdb_bin(cfg.gdb_bin.as_deref(), arch)?;
+    let segments = extract_load_segments(elf_bytes)?;
+    let halt_addr = find_symbol_value_elf32(elf_bytes, &cfg.halt_symbol).unwrap_or(None);
+    let mb_addr = find_symbol_value_elf32(elf_bytes, "HIL_MAILBOX").unwrap_or(None);
+    let ret_reg = return_register_for_arch(arch);
+
+    let temp_dir = PrivateTempDir::new("rustauto-gdb")?;
+    let mut seg_paths: Vec<(u32, PathBuf)> = Vec::with_capacity(segments.len());
+    for (idx, (paddr, data)) in segments.iter().enumerate() {
+        let seg_path = temp_dir.path().join(format!("seg_{idx}.bin"));
+        write_private_file(&seg_path, data)
+            .map_err(|e| format!("failed to write segment file {}: {e}", seg_path.display()))?;
+        seg_paths.push((*paddr, seg_path));
+    }
+    let seg_refs: Vec<(u32, &Path)> = seg_paths
+        .iter()
+        .map(|(paddr, path)| (*paddr, path.as_path()))
+        .collect();
+
+    let script_path = temp_dir.path().join("run.gdb");
+
+    if cfg.mode == GdbMode::Interactive {
+        let script = build_gdb_interactive_script(
+            &cfg.target,
+            hdr.e_entry,
+            &cfg.halt_symbol,
+            halt_addr,
+            &seg_refs,
+        );
+        write_private_file(&script_path, script.as_bytes())
+            .map_err(|e| format!("failed to write GDB script {}: {e}", script_path.display()))?;
+
+        let mut child = Command::new(&gdb_bin)
+            .arg("-nx")
+            .arg("-x")
+            .arg(&script_path)
+            .arg(elf_path)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("failed to spawn GDB '{gdb_bin}': {e}"))?;
+
+        let status = child
+            .wait()
+            .map_err(|e| format!("failed while waiting for GDB '{gdb_bin}': {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "GDB ({gdb_bin}) exited with {status} for {} on {}",
+                elf_path.display(),
+                cfg.target
+            ));
+        }
+
+        return Ok(GdbRunReport {
+            arch,
+            entry: hdr.e_entry,
+            halt_addr,
+            return_register: ret_reg,
+            return_value: None,
+            mailbox: None,
+            raw_stdout: String::new(),
+        });
+    }
+
+    let zero_bin = temp_dir.path().join("mailbox_zero.bin");
+    let out_bin = temp_dir.path().join("mailbox_out.bin");
+    let mailbox_paths = if let Some(addr) = mb_addr {
+        write_private_file(&zero_bin, &[0u8; HIL_MAILBOX_SIZE]).map_err(|e| {
+            format!(
+                "failed to write mailbox zero file {}: {e}",
+                zero_bin.display()
+            )
+        })?;
+        Some((addr, zero_bin.as_path(), out_bin.as_path()))
+    } else {
+        None
+    };
+
+    let script = build_gdb_batch_script(
+        &cfg.target,
+        hdr.e_entry,
+        &cfg.halt_symbol,
+        halt_addr,
+        ret_reg,
+        &seg_refs,
+        mailbox_paths,
+    );
+    write_private_file(&script_path, script.as_bytes())
+        .map_err(|e| format!("failed to write GDB script {}: {e}", script_path.display()))?;
+
+    let mut child = Command::new(&gdb_bin)
+        .arg("-nx")
+        .arg("-batch")
+        .arg("-x")
+        .arg(&script_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn GDB '{gdb_bin}': {e}"))?;
+
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let start = Instant::now();
+    let deadline = Duration::from_millis(cfg.timeout_ms);
+    let exit_status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if start.elapsed() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed while waiting for GDB '{gdb_bin}': {e}"));
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let raw_stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let raw_stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+
+    let Some(status) = exit_status else {
+        return Err(format!(
+            "GDB ({gdb_bin}) timed out after {}ms connecting to {} for {}",
+            cfg.timeout_ms,
+            cfg.target,
+            elf_path.display()
+        ));
+    };
+
+    if !status.success() {
+        return Err(format!(
+            "GDB ({gdb_bin}) failed with {status} for {} on {}:\nSTDOUT:\n{raw_stdout}\nSTDERR:\n{raw_stderr}",
+            elf_path.display(),
+            cfg.target
+        ));
+    }
+
+    let return_value = parse_gdb_return_value(&raw_stdout);
+    let mailbox = if mb_addr.is_some() && out_bin.is_file() {
+        let raw_mb = fs::read(&out_bin)
+            .map_err(|e| format!("failed to read mailbox dump {}: {e}", out_bin.display()))?;
+        let report = decode_hil_mailbox(&raw_mb)?;
+        if !report.passed {
+            return Err(format!(
+                "HIL_MAILBOX verification failed for {} on {}: {}",
+                elf_path.display(),
+                cfg.target,
+                report.summary
+            ));
+        }
+        Some(report)
+    } else {
+        None
+    };
+
+    Ok(GdbRunReport {
+        arch,
+        entry: hdr.e_entry,
+        halt_addr,
+        return_register: ret_reg,
+        return_value,
+        mailbox,
+        raw_stdout,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_batch_script_with_segments_and_mailbox() {
+        let seg0 = Path::new("/tmp/seg_0.bin");
+        let seg1 = Path::new("/tmp/seg_1.bin");
+        let zero = Path::new("/tmp/zero.bin");
+        let out = Path::new("/tmp/out.bin");
+
+        let script = build_gdb_batch_script(
+            "localhost:2331",
+            0xFE00_0000,
+            "_halt",
+            Some(0xFE00_0100),
+            "r10",
+            &[(0xFE00_0000, seg0), (0xFDE0_0040, seg1)],
+            Some((0xFDE0_0000, zero, out)),
+        );
+
+        let lines: Vec<&str> = script.lines().collect();
+        assert_eq!(lines[0], "set pagination off");
+        assert_eq!(lines[1], "set confirm off");
+        assert_eq!(lines[2], "target remote localhost:2331");
+        assert_eq!(lines[3], "restore /tmp/zero.bin binary 0xfde00000");
+        assert_eq!(lines[4], "restore /tmp/seg_0.bin binary 0xfe000000");
+        assert_eq!(lines[5], "restore /tmp/seg_1.bin binary 0xfde00040");
+        assert_eq!(lines[6], "set $pc = 0xfe000000");
+        assert_eq!(lines[7], "break *0xfe000100");
+        assert_eq!(lines[8], "continue");
+        assert_eq!(
+            lines[9],
+            "printf \"RUSTAUTO_RET=0x%08x\\n\", (unsigned int)$r10"
+        );
+        assert_eq!(
+            lines[10],
+            "dump binary memory /tmp/out.bin 0xfde00000 0xfde00040"
+        );
+        assert_eq!(lines[11], "detach");
+        assert_eq!(lines[12], "quit");
+    }
+
+    #[test]
+    fn builds_interactive_script_without_continue_or_quit() {
+        let seg0 = Path::new("/tmp/seg_0.bin");
+        let script = build_gdb_interactive_script(
+            "127.0.0.1:3333",
+            0x8000_0000,
+            "_halt",
+            None,
+            &[(0x8000_0000, seg0)],
+        );
+        assert!(script.contains("target remote 127.0.0.1:3333"));
+        assert!(script.contains("restore /tmp/seg_0.bin binary 0x80000000"));
+        assert!(script.contains("set $pc = 0x80000000"));
+        assert!(script.contains("break _halt"));
+        assert!(!script.contains("\ncontinue\n"));
+        assert!(!script.contains("\nquit\n"));
+    }
+
+    #[test]
+    fn parses_gdb_return_marker_hex_and_decimal() {
+        let out = "Breakpoint 1, 0xfe000100 in _halt ()\nRUSTAUTO_RET=0x0000002a\nDetaching...\n";
+        assert_eq!(parse_gdb_return_value(out), Some(42));
+
+        let dec = "RUSTAUTO_RET=123\n";
+        assert_eq!(parse_gdb_return_value(dec), Some(123));
+
+        assert_eq!(parse_gdb_return_value("no marker here"), None);
+    }
+
+    #[test]
+    fn decodes_hil_mailbox_pass_and_fail() {
+        let mut raw = [0u8; HIL_MAILBOX_SIZE];
+        raw[0..4].copy_from_slice(&MAILBOX_MAGIC_BASE.to_le_bytes());
+        raw[4..8].copy_from_slice(&1u32.to_le_bytes());
+        raw[12..16].copy_from_slice(&55u32.to_le_bytes());
+        raw[40..44].copy_from_slice(&1u32.to_le_bytes());
+        let ok = decode_hil_mailbox(&raw).unwrap();
+        assert_eq!(ok.mode, "base");
+        assert!(ok.passed);
+        assert!(ok.summary.contains("fib10=55"));
+
+        raw[40..44].copy_from_slice(&0u32.to_le_bytes());
+        let fail = decode_hil_mailbox(&raw).unwrap();
+        assert!(!fail.passed);
+    }
+
+    #[test]
+    fn gdb_mode_parsing_accepts_valid_and_rejects_invalid() {
+        assert_eq!(GdbMode::parse("batch").unwrap(), GdbMode::Batch);
+        assert_eq!(GdbMode::parse("INTERACTIVE").unwrap(), GdbMode::Interactive);
+        assert!(GdbMode::parse("invalid").is_err());
+    }
+}
