@@ -111,7 +111,7 @@ Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream
 
 ### Installing from a Prebuilt Binary Tarball (Linux x86\_64)
 
-Download `rustauto-0.4.0-linux-x86_64-full.tar.gz` (and `.sha256`) from CI release artifacts, verify its digest, and run the bundled installer offline:
+Download `rustauto-0.4.0-linux-x86_64-full.tar.gz` (and `.sha256`) from CI release artifacts, verify its digest, install offline, verify toolchain health, scaffold a firmware project, and execute it on QEMU:
 
 ```bash
 sha256sum -c rustauto-0.4.0-linux-x86_64-full.tar.gz.sha256
@@ -120,9 +120,14 @@ cd rustauto-0.4.0-linux-x86_64
 ./scripts/install-toolchain.sh --link                  # Installs atomically to ~/.local/rustauto/toolchains/0.4.0 and links 'rustauto-0.4.0' + 'rustauto'
 # ./scripts/install-toolchain.sh --prefix /opt/rustauto --link
 
-# Bundled examples include rust-toolchain.toml (channel = "rustauto-0.4.0"), so plain cargo commands work without +rustauto:
-cd examples/cargo-nostd-demo
-cargo build --offline --release --target tricore-tc162-unknown-none-eabi
+# Add the active toolchain binaries to PATH and run offline health checks:
+export PATH="${HOME}/.local/rustauto/current/bin:${PATH}"
+rustauto-self-test --rustup-toolchain rustauto
+
+# Scaffold a turnkey #![no_std] TriCore project (includes rust-toolchain.toml, .cargo/config.toml with runner = "rustauto-runner", and VS Code settings):
+cargo rustauto-new my-ecu-app --target tricore-tc162-unknown-none-eabi
+cd my-ecu-app
+cargo run --offline --release                          # Builds and executes the ELF on QEMU via rustauto-runner
 
 # Manage multiple qualified releases side by side (offline):
 ./scripts/install-toolchain.sh --list                  # Show installed versions and active marker
@@ -131,6 +136,8 @@ cargo build --offline --release --target tricore-tc162-unknown-none-eabi
 ./scripts/install-toolchain.sh --rollback              # Restore the previously active release
 ./scripts/install-toolchain.sh --uninstall 0.4.0       # Remove version directory and unlink 'rustauto-0.4.0'
 ```
+
+See [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) for all six shipped CLIs (`rustauto-self-test`, `cargo-rustauto-new`, `rustauto-runner`, `cargo-rustauto-cov`, `rustauto-safety-check`, `rustauto-stack-analyzer`) and companion crates (`rustauto-cc`, `rustauto-bmhd`, `rustauto-profile`).
 
 ### 1. Host Verification (Offline)
 
@@ -271,6 +278,7 @@ RustAuto/
 | Category | Document | Description |
 | :--- | :--- | :--- |
 | Architecture | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Compiler pipeline, direct ELF32/DWARF emission & LLD design |
+| CLI Reference | [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) | Shipped host CLIs (`rustauto-self-test`, `cargo-rustauto-new`, `rustauto-runner`, `cargo-rustauto-cov`, `rustauto-safety-check`, `rustauto-stack-analyzer`) & companion crates (`rustauto-cc`) |
 | IDE & Linting | [docs/IDE_SETUP.md](docs/IDE_SETUP.md) | VS Code (`rust-analyzer`, `clangd`), `rust-src`, formatting & automotive safety Clippy presets |
 | Roadmap | [docs/ROADMAP.md](docs/ROADMAP.md) | Engineering milestones and qualification roadmap |
 | TriCore ABI | [docs/abi/TRICORE_EABI.md](docs/abi/TRICORE_EABI.md) | Split register file, CSA, EABI, DWARF & atomics |

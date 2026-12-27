@@ -40,6 +40,8 @@ ARCHITECTURE_DOC = ROOT / "docs" / "ARCHITECTURE.md"
 ROADMAP_DOC = ROOT / "docs" / "ROADMAP.md"
 TRACEABILITY_DOC = ROOT / "qualification" / "TRACEABILITY_MATRIX.md"
 README_DOC = ROOT / "README.md"
+CLI_REFERENCE_DOC = ROOT / "docs" / "CLI_REFERENCE.md"
+IDE_SETUP_DOC = ROOT / "docs" / "IDE_SETUP.md"
 AGENTS_DOC = ROOT / "AGENTS.md"
 QUAL_REPORT_DOC = ROOT / "qualification" / "QUALIFICATION_REPORT.md"
 TCL_PLAN_DOC = ROOT / "qualification" / "TCL_PLAN.md"
@@ -322,6 +324,40 @@ def load_staged_rust_targets(errors: list[str]) -> list[str]:
     return staged
 
 
+def load_shipped_clis(errors: list[str]) -> list[str]:
+    """Parse scripts/install-toolchain.sh for shipped RustAuto host CLI binaries."""
+    if not INSTALL_TOOLCHAIN_SH.is_file():
+        errors.append("Missing required file: scripts/install-toolchain.sh")
+        return []
+    text = join_shell_continuations(INSTALL_TOOLCHAIN_SH.read_text(encoding="utf-8"))
+    clis: set[str] = set()
+    for match in re.finditer(r"\bfor\s+tool\s+in\s+([^;]+);\s*do\b", text):
+        for token in match.group(1).split():
+            if re.fullmatch(r"(?:cargo-)?rustauto-[a-z0-9-]+", token):
+                clis.add(token)
+    shipped = sorted(clis)
+    if not shipped:
+        errors.append("scripts/install-toolchain.sh: failed to parse shipped RustAuto CLIs")
+    return shipped
+
+
+def load_companion_crates(errors: list[str]) -> list[str]:
+    """Parse scripts/install-toolchain.sh for bundled companion crates."""
+    if not INSTALL_TOOLCHAIN_SH.is_file():
+        errors.append("Missing required file: scripts/install-toolchain.sh")
+        return []
+    text = join_shell_continuations(INSTALL_TOOLCHAIN_SH.read_text(encoding="utf-8"))
+    crates: set[str] = set()
+    for match in re.finditer(r"\bfor\s+companion_crate\s+in\s+([^;]+);\s*do\b", text):
+        for token in match.group(1).split():
+            if re.fullmatch(r"[a-z0-9-]+", token):
+                crates.add(token)
+    companion = sorted(crates)
+    if not companion:
+        errors.append("scripts/install-toolchain.sh: failed to parse bundled companion crates")
+    return companion
+
+
 def expand_braces(pattern: str) -> list[str]:
     """Expand shell-style `{a,b}` brace groups in a path pattern."""
     match = BRACE_PATTERN.search(pattern)
@@ -452,6 +488,8 @@ def check_readme_doc(
         errors.append(f"{rel}: missing '## Documentation & Qualification' section")
     else:
         for required_ref in (
+            "docs/CLI_REFERENCE.md",
+            "docs/IDE_SETUP.md",
             "docs/abi/RH850_ABI.md",
             "qualification/ABI_INTEROP.md",
             "qualification/SAFETY_MANUAL.md",
@@ -878,6 +916,32 @@ def check_agents_doc(
             )
 
 
+def check_cli_and_ide_docs(
+    errors: list[str],
+    shipped_clis: list[str],
+    companion_crates: list[str],
+) -> None:
+    """Verify every shipped CLI and companion crate is documented in CLI_REFERENCE.md and IDE_SETUP.md."""
+    for doc_path in (CLI_REFERENCE_DOC, IDE_SETUP_DOC):
+        rel = doc_path.relative_to(ROOT)
+        if not doc_path.is_file():
+            errors.append(f"Missing required file: {rel}")
+            continue
+        text = doc_path.read_text(encoding="utf-8")
+        for cli in shipped_clis:
+            if not re.search(rf"(?<![A-Za-z0-9_-]){re.escape(cli)}(?![A-Za-z0-9_-])", text):
+                errors.append(
+                    f"{rel}: missing documentation for shipped CLI '{cli}' "
+                    "from scripts/install-toolchain.sh"
+                )
+        for crate in companion_crates:
+            if not re.search(rf"(?<![A-Za-z0-9_-]){re.escape(crate)}(?![A-Za-z0-9_-])", text):
+                errors.append(
+                    f"{rel}: missing documentation for bundled companion crate '{crate}' "
+                    "from scripts/install-toolchain.sh"
+                )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args(argv)
@@ -887,11 +951,14 @@ def main(argv: list[str] | None = None) -> int:
     target_jsons = load_target_jsons(errors)
     mk_includes = load_makefile_includes(errors)
     staged_targets = load_staged_rust_targets(errors)
+    shipped_clis = load_shipped_clis(errors)
+    companion_crates = load_companion_crates(errors)
     ci_local_jobs = load_ci_local_jobs(errors)
 
     check_rh850_abi_doc(errors)
     check_readme_doc(errors, all_crates, target_jsons, mk_includes, staged_targets)
     check_architecture_doc(errors, all_crates, target_jsons, mk_includes, staged_targets)
+    check_cli_and_ide_docs(errors, shipped_clis, companion_crates)
     check_roadmap_doc(errors)
     check_tricore_eabi_doc(errors)
     check_traceability_matrix_doc(errors)

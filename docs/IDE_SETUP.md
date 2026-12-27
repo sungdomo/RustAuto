@@ -8,6 +8,13 @@ When you install RustAuto via `./scripts/install-toolchain.sh --link`, the insta
 
 | Component | Path in Toolchain Prefix | Purpose |
 | :--- | :--- | :--- |
+| `rustauto-self-test` | `bin/rustauto-self-test` | Offline toolchain integrity, sysroot, `MANIFEST.sha256`, `SBOM.spdx.json`, and compile-link health verifier |
+| `cargo-rustauto-new` | `bin/cargo-rustauto-new` | Offline project scaffolding CLI (`cargo rustauto-new`) generating `.vscode/`, `.clangd`, `.clang-tidy`, `rust-toolchain.toml`, and `.cargo/config.toml` |
+| `rustauto-runner` | `bin/rustauto-runner` | Cargo runner and QEMU / remote GDB / external simulator launcher for TriCore and RH850 ELF32 binaries |
+| `cargo-rustauto-cov` | `bin/cargo-rustauto-cov` | ISO 26262-6 MC/DC instrumentation, `.profraw` capture/merging, threshold gating, and audit export CLI |
+| `rustauto-safety-check` | `bin/rustauto-safety-check` | ISO 26262-8 compiler flag validator (`RUSTC_WRAPPER`, CMake compiler launcher, and automatic `rustauto-cc` wrapper) |
+| `rustauto-stack-analyzer` | `bin/rustauto-stack-analyzer` | Static worst-case stack, TriCore CSA frame, and call-graph analyzer for ELF32 binaries |
+| `rustauto-cc`, `rustauto-bmhd`, `rustauto-profile` | `share/rustauto/crates/` | Offline companion crates for C/C++ FFI `build.rs` compilation, AURIX UCB BMHD generation, and bare-metal MC/DC profiling |
 | `rust-src` | `lib/rustlib/src/rust/library/` | Full `core`, `alloc`, `std`, and `proc_macro` sources for `rust-analyzer` go-to-definition and type inference |
 | `rust-analyzer-proc-macro-srv` | `libexec/rust-analyzer-proc-macro-srv` (symlinked in `bin/`) | Procedural macro expansion server automatically discovered by `rust-analyzer` |
 | `clippy-driver` & `cargo-clippy` | `bin/clippy-driver`, `bin/cargo-clippy` | Target-aware Rust static analysis (`cargo clippy`) |
@@ -16,6 +23,8 @@ When you install RustAuto via `./scripts/install-toolchain.sh --link`, the insta
 | `clang-tidy` | `bin/clang-tidy` | LLVM 22 target-aware C11 / C++17 static analyzer (`cert-*`, `bugprone-*`, `clang-analyzer-*`, `cppcoreguidelines-*`, `hicpp-*`) |
 | Automotive `clang-tidy` presets | `share/rustauto/clang-tidy/` | Curated `c11-automotive.clang-tidy` and `cpp17-automotive.clang-tidy` presets with `WarningsAsErrors: '*'` |
 | `BUILD_METADATA.txt` & `MANIFEST.sha256` | Toolchain root | Release provenance metadata and offline SHA-256 integrity manifest (`--verify`) |
+
+For full CLI flags, environment variables, and `rustauto-cc` build-script usage, see [docs/CLI_REFERENCE.md](CLI_REFERENCE.md).
 
 ## 1. Install, Pin, and Manage Versioned Toolchains
 
@@ -59,10 +68,21 @@ Install the standard VS Code extensions:
 - **rust-analyzer** (`rust-lang.rust-analyzer`)
 - **clangd** (`llvm-vs-code-extensions.vscode-clangd`)
 
-Starter workspace templates are provided directly in the bundled examples:
-- `examples/cargo-nostd-demo/.vscode/settings.json` — `#![no_std]` Rust firmware (TriCore / RH850)
-- `examples/cargo-c-ffi-demo/.vscode/settings.json`, `.clangd`, and `.clang-tidy` — Mixed Rust + C11/C++17 FFI firmware
-- `examples/cmake-cpp-demo/.vscode/settings.json`, `.clangd`, and `.clang-tidy` — Standalone C11/C++17 CMake firmware
+Generate a ready-to-use workspace offline with `cargo rustauto-new` (automatically creates `.vscode/settings.json`, `rust-toolchain.toml`, `.cargo/config.toml` with `runner = "rustauto-runner"`, plus `.clangd` and `.clang-tidy` for C/C++ templates):
+
+```bash
+# #![no_std] Rust firmware (TriCore / RH850)
+cargo rustauto-new my-nostd-app --template nostd --target tricore-tc162-unknown-none-eabi
+
+# Target std + panic=unwind Rust firmware
+cargo rustauto-new my-std-app --template std --target tricore-tc162-unknown-rustauto-eabi
+
+# Mixed Rust + C11/C++17 FFI firmware (with rustauto-cc build.rs, .clangd, and .clang-tidy)
+cargo rustauto-new my-ffi-app --template c-ffi --target tricore-tc162-unknown-none-eabi
+
+# Standalone C11/C++17 CMake firmware (with CMake toolchain wiring, .clangd, and .clang-tidy)
+cargo rustauto-new my-cpp-app --template cmake-cpp --target tricore-tc162-unknown-none-eabi
+```
 
 ### Minimal `.vscode/settings.json` for `#![no_std]` Rust Firmware
 

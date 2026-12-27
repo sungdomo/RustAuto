@@ -1158,6 +1158,8 @@ if (( ARCHIVE_MODE == 1 )); then
     export PATH="${PREFIX}/bin:\$PATH"
   Verify installation health:
     "${PREFIX}/bin/rustauto-self-test"
+  Scaffold a starter firmware project (offline):
+    cargo rustauto-new my-ecu-app --target tricore-tc162-unknown-none-eabi
 EOF
   if (( MANAGED_VERSIONED_INSTALL == 1 && LINK_SET == 1 )) && [[ "${LINK_NAME}" == "rustauto" ]]; then
     cat <<EOF
