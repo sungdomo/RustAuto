@@ -21,15 +21,19 @@ Clean-room smoke test for a self-contained RustAuto binary release tarball:
      (6 no_std with HAL/profiler libs + 4 std).
   4. Verifies that corrupting a file causes install-toolchain.sh to fail
      before creating or modifying the target prefix.
-  5. Runs install-toolchain.sh --prefix <dir> --link <name>, verifies exit 0,
+  5. Verifies versioned install into isolated RUSTAUTO_HOME (toolchains/<ver>,
+     BUILD_METADATA.txt, MANIFEST.sha256, current/previous pointers, --list,
+     --verify), atomic re-install stale-artifact cleanup, side-by-side upgrade,
+     --rollback, and --uninstall.
+  6. Runs install-toolchain.sh --prefix <dir> --link <name>, verifies exit 0,
      checks installed safety CLIs, IDE tools, and helper scripts, and runs
      clean-room CLI smoke invocations and rustauto-self-test.
-  6. Verifies 'cargo +<name> fmt --check', 'cargo +<name> clippy', and
-     'cargo +<name> build --offline --release' on examples/cargo-nostd-demo,
-     examples/cargo-std-demo, and examples/cargo-c-ffi-demo, and configures
-     examples/cmake-cpp-demo with -DRUSTAUTO_ENABLE_STACK_CHECK=ON without
-     setting RUSTC or RUSTAUTO_TOOLCHAIN_DIR overrides for Cargo
-     (unless --skip-target-builds).
+  7. Verifies plain 'cargo fmt --check', 'cargo clippy', and
+     'cargo build --offline --release' (via rust-toolchain.toml with no
+     +rustauto override) on examples/cargo-nostd-demo, examples/cargo-std-demo,
+     and examples/cargo-c-ffi-demo, and configures examples/cmake-cpp-demo
+     with -DRUSTAUTO_ENABLE_STACK_CHECK=ON without setting RUSTC or
+     RUSTAUTO_TOOLCHAIN_DIR overrides for Cargo (unless --skip-target-builds).
 EOF
 }
 
@@ -87,9 +91,23 @@ fi
 
 CLEAN_ROOT="$(mktemp -d /tmp/rustauto-cleanroom.XXXXXX)"
 LINKED_TOOLCHAIN=0
+LINKED_VERSIONED_NAME=""
+LINKED_UPGRADE_NAME=""
+LINKED_DEFAULT_RUSTAUTO=0
 cleanup() {
-  if (( LINKED_TOOLCHAIN == 1 )) && command -v rustup >/dev/null 2>&1; then
-    rustup toolchain uninstall "${LINK_NAME}" >/dev/null 2>&1 || true
+  if command -v rustup >/dev/null 2>&1; then
+    if (( LINKED_TOOLCHAIN == 1 )); then
+      rustup toolchain uninstall "${LINK_NAME}" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "${LINKED_VERSIONED_NAME}" ]]; then
+      rustup toolchain uninstall "${LINKED_VERSIONED_NAME}" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "${LINKED_UPGRADE_NAME}" ]]; then
+      rustup toolchain uninstall "${LINKED_UPGRADE_NAME}" >/dev/null 2>&1 || true
+    fi
+    if (( LINKED_DEFAULT_RUSTAUTO == 1 )); then
+      rustup toolchain uninstall "rustauto" >/dev/null 2>&1 || true
+    fi
   fi
   rm -rf "${CLEAN_ROOT}"
 }
@@ -111,6 +129,7 @@ verify_helper_scripts "${PKG_DIR}/scripts" "extracted archive"
 verify_helper_scripts "${PKG_DIR}/toolchain/scripts" "extracted toolchain"
 
 for manifest_entry in \
+  "./toolchain/BUILD_METADATA.txt" \
   "./toolchain/bin/rustauto-self-test" \
   "./toolchain/bin/rustauto-safety-check" \
   "./toolchain/bin/rustauto-stack-analyzer" \
@@ -147,10 +166,118 @@ if [[ -e "${CORRUPT_PREFIX}" ]]; then
   exit 1
 fi
 
+ARCHIVE_VERSION="$(sed -n 's/^Version:[[:space:]]*//p' "${PKG_DIR}/BUILD_METADATA.txt" | head -n 1 | tr -d '\r')"
+if [[ -z "${ARCHIVE_VERSION}" ]]; then
+  echo "ERROR: could not parse Version: from ${PKG_DIR}/BUILD_METADATA.txt." >&2
+  exit 1
+fi
+if [[ ! -f "${PKG_DIR}/toolchain/BUILD_METADATA.txt" ]]; then
+  echo "ERROR: staged ${PKG_DIR}/toolchain/BUILD_METADATA.txt is missing." >&2
+  exit 1
+fi
+
+LIFECYCLE_HOME="${CLEAN_ROOT}/rustauto-home"
+echo "[test-release-tarball] Testing versioned install, atomic swap, upgrade, rollback, and uninstall (version ${ARCHIVE_VERSION})..."
+(cd "${CLEAN_ROOT}" && RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --link)
+LINKED_VERSIONED_NAME="rustauto-${ARCHIVE_VERSION}"
+LINKED_DEFAULT_RUSTAUTO=1
+
+VER_DIR="${LIFECYCLE_HOME}/toolchains/${ARCHIVE_VERSION}"
+if [[ ! -f "${VER_DIR}/BUILD_METADATA.txt" || ! -f "${VER_DIR}/MANIFEST.sha256" ]]; then
+  echo "ERROR: versioned install missing BUILD_METADATA.txt or MANIFEST.sha256 in ${VER_DIR}." >&2
+  exit 1
+fi
+if [[ "$(readlink "${LIFECYCLE_HOME}/current")" != "toolchains/${ARCHIVE_VERSION}" ]]; then
+  echo "ERROR: expected ${LIFECYCLE_HOME}/current -> toolchains/${ARCHIVE_VERSION}." >&2
+  exit 1
+fi
+if ! rustup toolchain list | awk '{print $1}' | grep -Fxq "rustauto-${ARCHIVE_VERSION}"; then
+  echo "ERROR: rustup missing versioned link 'rustauto-${ARCHIVE_VERSION}'." >&2
+  exit 1
+fi
+if ! rustup toolchain list | awk '{print $1}' | grep -Fxq "rustauto"; then
+  echo "ERROR: rustup missing default link 'rustauto'." >&2
+  exit 1
+fi
+
+RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --verify
+RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --verify "${ARCHIVE_VERSION}"
+if ! RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --list | grep -Fq "* ${ARCHIVE_VERSION} (active)"; then
+  echo "ERROR: --list did not mark ${ARCHIVE_VERSION} as active." >&2
+  exit 1
+fi
+
+# Verify atomic re-install removes stale shared libraries and rlibs.
+mkdir -p "${VER_DIR}/lib" "${VER_DIR}/lib/rustlib/stale-test"
+touch "${VER_DIR}/lib/librustc_driver-stale-test.so" "${VER_DIR}/lib/rustlib/stale-test/libstale.rlib"
+(cd "${CLEAN_ROOT}" && RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --link >/dev/null)
+if [[ -e "${VER_DIR}/lib/librustc_driver-stale-test.so" || -e "${VER_DIR}/lib/rustlib/stale-test/libstale.rlib" ]]; then
+  echo "ERROR: atomic re-install left stale librustc_driver*.so or *.rlib files in ${VER_DIR}." >&2
+  exit 1
+fi
+RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --verify
+
+# Synthesize a second versioned archive to test side-by-side upgrade, rollback, and uninstall.
+UPGRADE_VERSION="${ARCHIVE_VERSION}-upgrade"
+UPGRADE_PKG_DIR="${CLEAN_ROOT}/upgrade-pkg"
+cp -a "${PKG_DIR}" "${UPGRADE_PKG_DIR}"
+sed -i "s|^Version: .*|Version: ${UPGRADE_VERSION}|" \
+  "${UPGRADE_PKG_DIR}/BUILD_METADATA.txt" \
+  "${UPGRADE_PKG_DIR}/toolchain/BUILD_METADATA.txt"
+(
+  cd "${UPGRADE_PKG_DIR}"
+  find . -type f ! -name MANIFEST.sha256 | LC_ALL=C sort | xargs sha256sum > "${CLEAN_ROOT}/upgrade.MANIFEST.sha256"
+  mv -f "${CLEAN_ROOT}/upgrade.MANIFEST.sha256" MANIFEST.sha256
+)
+
+(cd "${CLEAN_ROOT}" && RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${UPGRADE_PKG_DIR}/scripts/install-toolchain.sh" --link >/dev/null)
+LINKED_UPGRADE_NAME="rustauto-${UPGRADE_VERSION}"
+
+UPGRADE_DIR="${LIFECYCLE_HOME}/toolchains/${UPGRADE_VERSION}"
+if [[ ! -d "${VER_DIR}" || ! -d "${UPGRADE_DIR}" ]]; then
+  echo "ERROR: side-by-side install did not preserve both ${ARCHIVE_VERSION} and ${UPGRADE_VERSION}." >&2
+  exit 1
+fi
+if [[ "$(readlink "${LIFECYCLE_HOME}/current")" != "toolchains/${UPGRADE_VERSION}" ]]; then
+  echo "ERROR: expected ${LIFECYCLE_HOME}/current -> toolchains/${UPGRADE_VERSION} after upgrade." >&2
+  exit 1
+fi
+if [[ "$(tr -d '\r\n' < "${LIFECYCLE_HOME}/previous")" != "${ARCHIVE_VERSION}" ]]; then
+  echo "ERROR: expected ${LIFECYCLE_HOME}/previous to record ${ARCHIVE_VERSION}." >&2
+  exit 1
+fi
+if ! rustup toolchain list | awk '{print $1}' | grep -Fxq "rustauto-${UPGRADE_VERSION}"; then
+  echo "ERROR: rustup missing upgraded versioned link 'rustauto-${UPGRADE_VERSION}'." >&2
+  exit 1
+fi
+
+RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --rollback
+if [[ "$(readlink "${LIFECYCLE_HOME}/current")" != "toolchains/${ARCHIVE_VERSION}" ]]; then
+  echo "ERROR: --rollback did not restore current symlink to toolchains/${ARCHIVE_VERSION}." >&2
+  exit 1
+fi
+RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --verify
+
+RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --uninstall "${UPGRADE_VERSION}"
+LINKED_UPGRADE_NAME=""
+if [[ -e "${UPGRADE_DIR}" ]]; then
+  echo "ERROR: --uninstall did not remove ${UPGRADE_DIR}." >&2
+  exit 1
+fi
+if rustup toolchain list | awk '{print $1}' | grep -Fxq "rustauto-${UPGRADE_VERSION}"; then
+  echo "ERROR: --uninstall did not remove rustup link 'rustauto-${UPGRADE_VERSION}'." >&2
+  exit 1
+fi
+
 INSTALL_PREFIX="${CLEAN_ROOT}/installed"
-echo "[test-release-tarball] Running bundled installer with --link ${LINK_NAME}..."
+echo "[test-release-tarball] Running bundled installer with --prefix and --link ${LINK_NAME}..."
 (cd "${CLEAN_ROOT}" && bash "${PKG_DIR}/scripts/install-toolchain.sh" --prefix "${INSTALL_PREFIX}" --link "${LINK_NAME}")
 LINKED_TOOLCHAIN=1
+if [[ ! -f "${INSTALL_PREFIX}/BUILD_METADATA.txt" || ! -f "${INSTALL_PREFIX}/MANIFEST.sha256" ]]; then
+  echo "ERROR: explicit --prefix install missing BUILD_METADATA.txt or MANIFEST.sha256." >&2
+  exit 1
+fi
+bash "${PKG_DIR}/scripts/install-toolchain.sh" --verify --prefix "${INSTALL_PREFIX}"
 
 verify_toolchain_binaries "${INSTALL_PREFIX}/bin" "installed prefix"
 verify_toolchain_ide_assets "${INSTALL_PREFIX}" "installed prefix"
@@ -189,11 +316,15 @@ echo "[test-release-tarball] Running rustauto-self-test against ${INSTALL_PREFIX
 
 check_cargo_example_fmt() {
   local example_name="$1"
-  echo "  [${example_name}] cargo +${LINK_NAME} fmt --check"
+  if [[ ! -f "${PKG_DIR}/examples/${example_name}/rust-toolchain.toml" ]]; then
+    echo "ERROR: ${PKG_DIR}/examples/${example_name}/rust-toolchain.toml is missing." >&2
+    exit 1
+  fi
+  echo "  [${example_name}] cargo fmt --check (via rust-toolchain.toml)"
   (
     cd "${PKG_DIR}/examples/${example_name}"
-    env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR \
-      cargo "+${LINK_NAME}" fmt --check
+    env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR -u RUSTUP_TOOLCHAIN \
+      cargo fmt --check
   )
 }
 
@@ -206,22 +337,22 @@ build_cargo_example() {
   check_cargo_example_fmt "${example_name}"
 
   for tgt in "$@"; do
-    echo "  [${example_name}] clippy + build (${tgt})"
+    echo "  [${example_name}] clippy + build (${tgt}, via rust-toolchain.toml)"
     (
       cd "${PKG_DIR}/examples/${example_name}"
-      env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR \
+      env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR -u RUSTUP_TOOLCHAIN \
         CARGO_TARGET_DIR="${TARGET_OUT}/${target_subdir}" \
-        cargo "+${LINK_NAME}" clippy --offline --release --target "${tgt}" -- -D warnings
-      env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR \
+        cargo clippy --offline --release --target "${tgt}" -- -D warnings
+      env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR -u RUSTUP_TOOLCHAIN \
         CARGO_TARGET_DIR="${TARGET_OUT}/${target_subdir}" \
-        cargo "+${LINK_NAME}" build --offline --release --target "${tgt}"
+        cargo build --offline --release --target "${tgt}"
     )
     test -s "${TARGET_OUT}/${target_subdir}/${tgt}/release/${example_name}"
   done
 }
 
 if (( SKIP_TARGET_BUILDS == 0 )); then
-  echo "[test-release-tarball] Building bundled Cargo examples with cargo +${LINK_NAME} (no RUSTC override)..."
+  echo "[test-release-tarball] Building bundled Cargo examples with plain cargo (rust-toolchain.toml, no +rustauto override)..."
   TARGET_OUT="${CLEAN_ROOT}/cargo-target"
 
   build_cargo_example "cargo-nostd-demo" "nostd" "${NOSTD_TARGETS[@]}"

@@ -63,7 +63,8 @@ test-package-standalone: package-toolchain ## Verify Cargo demos build offline f
 	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	tar -xzf build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz -C "$$tmp"; \
 	pkg_dir="$$tmp/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64"; \
-	tc_rustc="$$pkg_dir/toolchain/bin/rustc"; \
+	tc_bin="$$pkg_dir/toolchain/bin"; \
+	tc_cargo="$$tc_bin/cargo"; \
 	mkdir -p "$$tmp/work/examples" "$$tmp/work/crates"; \
 	cp -a "$$pkg_dir/crates/rustauto-cc" "$$tmp/work/crates/rustauto-cc"; \
 	for demo in cargo-nostd-demo cargo-c-ffi-demo cargo-std-demo; do \
@@ -71,14 +72,14 @@ test-package-standalone: package-toolchain ## Verify Cargo demos build offline f
 	done; \
 	for demo in cargo-nostd-demo cargo-c-ffi-demo; do \
 		for t in $(SYSROOT_TARGETS); do \
-			(cd "$$tmp/work/examples/$$demo" && RUSTC="$$tc_rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target "$$t"); \
+			(cd "$$tmp/work/examples/$$demo" && env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR PATH="$$tc_bin:$(PATH)" "$$tc_cargo" build --offline --release --target "$$t"); \
 			elf="$$tmp/work/examples/$$demo/target/$$t/release/$$demo"; \
 			if [ "$$t" = "tricore-tc18-unknown-none-eabi" ]; then readelf -S "$$elf" | grep -q " 7000" && ! readelf -S "$$elf" | grep -q " d000"; fi; \
 			$(LLVM_DWARFDUMP) --verify "$$elf"; \
 		done; \
 	done; \
 	for t in $(STD_SYSROOT_TARGETS); do \
-		(cd "$$tmp/work/examples/cargo-std-demo" && RUSTC="$$tc_rustc" PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release --target "$$t"); \
+		(cd "$$tmp/work/examples/cargo-std-demo" && env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR PATH="$$tc_bin:$(PATH)" "$$tc_cargo" build --offline --release --target "$$t"); \
 		$(LLVM_DWARFDUMP) --verify "$$tmp/work/examples/cargo-std-demo/target/$$t/release/cargo-std-demo"; \
 	done
 	@echo "Standalone release tarball Cargo example builds passed for all 3 demos across all targets."

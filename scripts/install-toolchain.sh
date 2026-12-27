@@ -4,21 +4,62 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 PREFIX=""
 PREFIX_SET=0
+LINK_SET=0
 LINK_NAME=""
+VERSION=""
+VERSION_SET=0
+ACTION="install"
+ACTION_SET=0
+ACTION_ARG=""
+STAGE_DIR=""
 
 usage() {
   cat <<EOF
-Usage: $0 [--prefix <dir>] [--link [toolchain-name]]
+Usage: $0 [options]
 
-Options:
+Install options:
   --prefix <dir>           Destination directory for the RustAuto toolchain.
-                           Defaults to ~/.local/rustauto when run from an
-                           extracted release archive, or <repo>/build/toolchain
-                           when run from a source checkout.
-  --link [toolchain-name]  Link the installed toolchain with rustup
-                           (default name: rustauto).
+                           Defaults to ~/.local/rustauto/toolchains/<version>
+                           when run from an extracted release archive (or
+                           ~/.local/rustauto if no version metadata is present),
+                           or <repo>/build/toolchain when run from a source checkout.
+  --version <ver>          Override the toolchain version (default: read from
+                           BUILD_METADATA.txt 'Version:' field).
+  --link [toolchain-name]  Link the installed toolchain with rustup.
+                           For versioned archive installs without a custom name
+                           (or with 'rustauto'), links both 'rustauto-<version>'
+                           and updates the default 'rustauto' link to the active
+                           version. With an explicit custom name or --prefix,
+                           links '<toolchain-name>' directly (default: rustauto).
+
+Lifecycle management options (operate on \${RUSTAUTO_HOME:-~/.local/rustauto}):
+  --list                   List installed RustAuto versions and active marker.
+  --activate <version>     Atomically switch the active 'current' symlink (and
+                           default 'rustauto' rustup link, if present) to <version>.
+  --rollback               Restore the previously active RustAuto version.
+  --verify [version]       Verify MANIFEST.sha256 for <version>, --prefix <dir>,
+                           or the currently active toolchain.
+  --uninstall <version>    Remove <version> and unlink its rustup entry.
   -h, --help               Show this help message.
 EOF
+}
+
+set_action() {
+  local new_action="$1"
+  if (( ACTION_SET == 1 )); then
+    echo "ERROR: cannot combine --${ACTION} with --${new_action}." >&2
+    exit 1
+  fi
+  ACTION="${new_action}"
+  ACTION_SET=1
+}
+
+validate_version() {
+  local ver="$1"
+  if [[ -z "${ver}" || ! "${ver}" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ || "${ver}" == *".."* ]]; then
+    echo "ERROR: invalid RustAuto version '${ver}'." >&2
+    exit 1
+  fi
 }
 
 while (( $# > 0 )); do
@@ -32,7 +73,18 @@ while (( $# > 0 )); do
       PREFIX_SET=1
       shift 2
       ;;
+    --version)
+      if (( $# < 2 )); then
+        echo "ERROR: --version requires a version argument." >&2
+        exit 1
+      fi
+      validate_version "$2"
+      VERSION="$2"
+      VERSION_SET=1
+      shift 2
+      ;;
     --link)
+      LINK_SET=1
       if (( $# >= 2 )) && [[ "$2" != --* ]]; then
         LINK_NAME="$2"
         shift 2
@@ -40,6 +92,44 @@ while (( $# > 0 )); do
         LINK_NAME="rustauto"
         shift 1
       fi
+      ;;
+    --list)
+      set_action "list"
+      shift 1
+      ;;
+    --activate)
+      if (( $# < 2 )); then
+        echo "ERROR: --activate requires a version argument." >&2
+        exit 1
+      fi
+      set_action "activate"
+      validate_version "$2"
+      ACTION_ARG="$2"
+      shift 2
+      ;;
+    --rollback)
+      set_action "rollback"
+      shift 1
+      ;;
+    --verify)
+      set_action "verify"
+      if (( $# >= 2 )) && [[ "$2" != -* ]]; then
+        validate_version "$2"
+        ACTION_ARG="$2"
+        shift 2
+      else
+        shift 1
+      fi
+      ;;
+    --uninstall)
+      if (( $# < 2 )); then
+        echo "ERROR: --uninstall requires a version argument." >&2
+        exit 1
+      fi
+      set_action "uninstall"
+      validate_version "$2"
+      ACTION_ARG="$2"
+      shift 2
       ;;
     -h|--help)
       usage
@@ -52,17 +142,70 @@ while (( $# > 0 )); do
   esac
 done
 
+resolve_abs_path() {
+  local p="$1"
+  if [[ "${p}" != /* ]]; then
+    p="$(pwd)/${p}"
+  fi
+  if command -v realpath >/dev/null 2>&1; then
+    realpath -m "${p}"
+  else
+    printf '%s\n' "${p}"
+  fi
+}
+
+read_metadata_version() {
+  local meta_file="$1"
+  if [[ ! -f "${meta_file}" ]]; then
+    return 1
+  fi
+  local raw=""
+  raw="$(sed -n 's/^Version:[[:space:]]*//p' "${meta_file}" | head -n 1 | tr -d '\r')"
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  if [[ -z "${raw}" ]]; then
+    return 1
+  fi
+  printf '%s\n' "${raw}"
+}
+
+if [[ -n "${RUSTAUTO_HOME:-}" ]]; then
+  INSTALL_ROOT="$(resolve_abs_path "${RUSTAUTO_HOME}")"
+elif [[ -n "${HOME:-}" ]]; then
+  INSTALL_ROOT="$(resolve_abs_path "${HOME}/.local/rustauto")"
+else
+  INSTALL_ROOT="$(resolve_abs_path "${ROOT_DIR}/build/rustauto")"
+fi
+TOOLCHAINS_DIR="${INSTALL_ROOT}/toolchains"
+CURRENT_LINK="${INSTALL_ROOT}/current"
+PREVIOUS_FILE="${INSTALL_ROOT}/previous"
+
 PREBUILT_DIR="${ROOT_DIR}/toolchain"
 MANIFEST_FILE="${ROOT_DIR}/MANIFEST.sha256"
+BUILD_METADATA_FILE="${ROOT_DIR}/BUILD_METADATA.txt"
 ARCHIVE_MODE=0
 if [[ -f "${MANIFEST_FILE}" || -x "${PREBUILT_DIR}/bin/rustc" ]]; then
   ARCHIVE_MODE=1
 fi
 
+if (( VERSION_SET == 0 && ARCHIVE_MODE == 1 )); then
+  if detected_ver="$(read_metadata_version "${BUILD_METADATA_FILE}")"; then
+    validate_version "${detected_ver}"
+    VERSION="${detected_ver}"
+  elif detected_ver="$(read_metadata_version "${PREBUILT_DIR}/BUILD_METADATA.txt")"; then
+    validate_version "${detected_ver}"
+    VERSION="${detected_ver}"
+  fi
+fi
+
+MANAGED_VERSIONED_INSTALL=0
 if (( PREFIX_SET == 0 )); then
   if (( ARCHIVE_MODE == 1 )); then
-    if [[ -n "${HOME:-}" ]]; then
-      PREFIX="${HOME}/.local/rustauto"
+    if [[ -n "${VERSION}" ]]; then
+      PREFIX="${TOOLCHAINS_DIR}/${VERSION}"
+      MANAGED_VERSIONED_INSTALL=1
+    elif [[ -n "${HOME:-}" || -n "${RUSTAUTO_HOME:-}" ]]; then
+      PREFIX="${INSTALL_ROOT}"
     else
       PREFIX="${ROOT_DIR}/build/toolchain"
     fi
@@ -71,13 +214,244 @@ if (( PREFIX_SET == 0 )); then
   fi
 fi
 
-# Resolve PREFIX to an absolute path without requiring it to exist yet.
-if [[ "${PREFIX}" != /* ]]; then
-  PREFIX="$(pwd)/${PREFIX}"
-fi
-if command -v realpath >/dev/null 2>&1; then
-  PREFIX="$(realpath -m "${PREFIX}")"
-fi
+PREFIX="$(resolve_abs_path "${PREFIX}")"
+
+cleanup_stage() {
+  if [[ -n "${STAGE_DIR}" && -d "${STAGE_DIR}" ]]; then
+    rm -rf "${STAGE_DIR}"
+  fi
+}
+trap cleanup_stage EXIT
+
+atomic_symlink() {
+  local target="$1"
+  local link_path="$2"
+  local parent_dir
+  local link_base
+  local tmp_link
+  parent_dir="$(dirname "${link_path}")"
+  link_base="$(basename "${link_path}")"
+  mkdir -p "${parent_dir}"
+  tmp_link="${parent_dir}/.${link_base}.tmp.$$"
+  rm -f "${tmp_link}"
+  ln -s "${target}" "${tmp_link}"
+  mv -Tf "${tmp_link}" "${link_path}"
+}
+
+get_active_version() {
+  if [[ -L "${CURRENT_LINK}" ]]; then
+    local target
+    target="$(readlink "${CURRENT_LINK}")"
+    if [[ -n "${target}" ]]; then
+      basename "${target}"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+write_previous_version() {
+  local ver="$1"
+  mkdir -p "${INSTALL_ROOT}"
+  local tmp_prev="${INSTALL_ROOT}/.previous.tmp.$$"
+  printf '%s\n' "${ver}" > "${tmp_prev}"
+  mv -f "${tmp_prev}" "${PREVIOUS_FILE}"
+}
+
+rustup_has_toolchain() {
+  local name="$1"
+  command -v rustup >/dev/null 2>&1 || return 1
+  rustup toolchain list 2>/dev/null | awk '{print $1}' | grep -Fxq "${name}"
+}
+
+link_versioned_rustup() {
+  local ver="$1"
+  local target_dir="$2"
+  local explicit_link="$3"
+  local link_name="$4"
+
+  if (( explicit_link == 1 )); then
+    if ! command -v rustup >/dev/null 2>&1; then
+      echo "ERROR: rustup not found on PATH; cannot link '${link_name}'." >&2
+      exit 1
+    fi
+    if [[ -n "${ver}" && "${link_name}" == "rustauto" ]]; then
+      rustup toolchain link "rustauto-${ver}" "${target_dir}"
+      echo "[install-toolchain] Linked rustup toolchain 'rustauto-${ver}' -> ${target_dir}"
+      rustup toolchain link "rustauto" "${target_dir}"
+      echo "[install-toolchain] Linked rustup toolchain 'rustauto' -> ${target_dir}"
+    else
+      rustup toolchain link "${link_name}" "${target_dir}"
+      echo "[install-toolchain] Linked rustup toolchain '${link_name}' -> ${target_dir}"
+    fi
+  elif rustup_has_toolchain "rustauto"; then
+    rustup toolchain link "rustauto" "${target_dir}"
+    echo "[install-toolchain] Updated rustup toolchain 'rustauto' -> ${target_dir}"
+  fi
+}
+
+activate_version() {
+  local ver="$1"
+  local target_dir="${TOOLCHAINS_DIR}/${ver}"
+  if [[ ! -d "${target_dir}" ]]; then
+    echo "ERROR: RustAuto version '${ver}' is not installed at ${target_dir}." >&2
+    exit 1
+  fi
+
+  local old_ver=""
+  if old_ver="$(get_active_version)"; then
+    if [[ "${old_ver}" != "${ver}" ]]; then
+      write_previous_version "${old_ver}"
+    fi
+  fi
+
+  atomic_symlink "toolchains/${ver}" "${CURRENT_LINK}"
+  echo "[install-toolchain] Active RustAuto toolchain: ${ver} (${CURRENT_LINK} -> toolchains/${ver})"
+  link_versioned_rustup "${ver}" "${target_dir}" "${LINK_SET}" "${LINK_NAME}"
+}
+
+cmd_list() {
+  local active_ver=""
+  active_ver="$(get_active_version 2>/dev/null || true)"
+
+  if [[ ! -d "${TOOLCHAINS_DIR}" ]]; then
+    echo "No RustAuto toolchains installed under ${TOOLCHAINS_DIR}."
+    return 0
+  fi
+
+  local found=0
+  local entry
+  local ver
+  for entry in "${TOOLCHAINS_DIR}"/*; do
+    if [[ -d "${entry}" ]]; then
+      ver="$(basename "${entry}")"
+      found=1
+      if [[ "${ver}" == "${active_ver}" ]]; then
+        printf '* %s (active)\n' "${ver}"
+      else
+        printf '  %s\n' "${ver}"
+      fi
+    fi
+  done
+
+  if (( found == 0 )); then
+    echo "No RustAuto toolchains installed under ${TOOLCHAINS_DIR}."
+  fi
+}
+
+cmd_rollback() {
+  if [[ ! -f "${PREVIOUS_FILE}" ]]; then
+    echo "ERROR: no previous RustAuto version recorded at ${PREVIOUS_FILE}." >&2
+    exit 1
+  fi
+  local prev_ver
+  prev_ver="$(tr -d '\r\n' < "${PREVIOUS_FILE}")"
+  if [[ -z "${prev_ver}" ]]; then
+    echo "ERROR: previous version record ${PREVIOUS_FILE} is empty." >&2
+    exit 1
+  fi
+  validate_version "${prev_ver}"
+  if [[ ! -d "${TOOLCHAINS_DIR}/${prev_ver}" ]]; then
+    echo "ERROR: previous RustAuto version '${prev_ver}' is no longer installed at ${TOOLCHAINS_DIR}/${prev_ver}." >&2
+    exit 1
+  fi
+  echo "[install-toolchain] Rolling back to RustAuto ${prev_ver}..."
+  activate_version "${prev_ver}"
+}
+
+cmd_verify() {
+  local target_dir=""
+  if [[ -n "${ACTION_ARG}" ]]; then
+    target_dir="${TOOLCHAINS_DIR}/${ACTION_ARG}"
+  elif (( PREFIX_SET == 1 )); then
+    target_dir="${PREFIX}"
+  elif [[ -L "${CURRENT_LINK}" || -d "${CURRENT_LINK}" ]]; then
+    target_dir="$(resolve_abs_path "${CURRENT_LINK}")"
+  else
+    echo "ERROR: no active RustAuto toolchain found at ${CURRENT_LINK}; specify a version or --prefix <dir>." >&2
+    exit 1
+  fi
+
+  if [[ ! -d "${target_dir}" ]]; then
+    echo "ERROR: toolchain directory not found: ${target_dir}." >&2
+    exit 1
+  fi
+  if [[ ! -f "${target_dir}/MANIFEST.sha256" ]]; then
+    echo "ERROR: MANIFEST.sha256 not found in ${target_dir}." >&2
+    exit 1
+  fi
+  if ! command -v sha256sum >/dev/null 2>&1; then
+    echo "ERROR: sha256sum not found on PATH; cannot verify ${target_dir}/MANIFEST.sha256." >&2
+    exit 1
+  fi
+
+  echo "[install-toolchain] Verifying installed toolchain integrity (${target_dir}/MANIFEST.sha256)..."
+  if ! (cd "${target_dir}" && sha256sum -c --quiet MANIFEST.sha256); then
+    echo "ERROR: Integrity verification FAILED for ${target_dir}." >&2
+    exit 1
+  fi
+  echo "[install-toolchain] Verification PASSED for ${target_dir}"
+}
+
+cmd_uninstall() {
+  local ver="$1"
+  local target_dir="${TOOLCHAINS_DIR}/${ver}"
+  if [[ ! -d "${target_dir}" ]]; then
+    echo "ERROR: RustAuto version '${ver}' is not installed at ${target_dir}." >&2
+    exit 1
+  fi
+
+  local active_ver=""
+  active_ver="$(get_active_version 2>/dev/null || true)"
+  if [[ "${active_ver}" == "${ver}" ]]; then
+    rm -f "${CURRENT_LINK}"
+    if rustup_has_toolchain "rustauto"; then
+      rustup toolchain uninstall "rustauto" >/dev/null
+      echo "[install-toolchain] Unlinked rustup toolchain 'rustauto'"
+    fi
+  fi
+
+  if [[ -f "${PREVIOUS_FILE}" ]]; then
+    local prev_ver
+    prev_ver="$(tr -d '\r\n' < "${PREVIOUS_FILE}")"
+    if [[ "${prev_ver}" == "${ver}" ]]; then
+      rm -f "${PREVIOUS_FILE}"
+    fi
+  fi
+
+  rm -rf "${target_dir}"
+  echo "[install-toolchain] Removed ${target_dir}"
+
+  if rustup_has_toolchain "rustauto-${ver}"; then
+    rustup toolchain uninstall "rustauto-${ver}" >/dev/null
+    echo "[install-toolchain] Unlinked rustup toolchain 'rustauto-${ver}'"
+  fi
+}
+
+case "${ACTION}" in
+  list)
+    cmd_list
+    exit 0
+    ;;
+  activate)
+    activate_version "${ACTION_ARG}"
+    exit 0
+    ;;
+  rollback)
+    cmd_rollback
+    exit 0
+    ;;
+  verify)
+    cmd_verify
+    exit 0
+    ;;
+  uninstall)
+    cmd_uninstall "${ACTION_ARG}"
+    exit 0
+    ;;
+  install)
+    ;;
+esac
 
 copy_if_newer() {
   local src="$1"
@@ -296,29 +670,99 @@ install_from_archive() {
 
   if [[ "${PREFIX}" == "${resolved_src}" ]]; then
     echo "[install-toolchain] Using prebuilt toolchain in place at ${PREFIX}"
-  else
-    mkdir -p "${PREFIX}"
-    cp -a "${PREBUILT_DIR}/." "${PREFIX}/"
-    echo "[install-toolchain] Installed self-contained toolchain to ${PREFIX}"
-  fi
-
-  mkdir -p "${PREFIX}/scripts"
-  for helper in lsl-to-ld.py cargo-stack-check.sh verify-tricore-flash-elf.py; do
-    if [[ ! -x "${PREFIX}/scripts/${helper}" ]]; then
-      cp -pf "${ROOT_DIR}/scripts/${helper}" "${PREFIX}/scripts/${helper}"
+    mkdir -p "${PREFIX}/scripts"
+    for helper in lsl-to-ld.py cargo-stack-check.sh verify-tricore-flash-elf.py; do
+      if [[ ! -x "${PREFIX}/scripts/${helper}" ]]; then
+        cp -pf "${ROOT_DIR}/scripts/${helper}" "${PREFIX}/scripts/${helper}"
+      fi
+    done
+    if [[ ! -f "${PREFIX}/scripts/elf32_util.py" ]]; then
+      cp -pf "${ROOT_DIR}/scripts/elf32_util.py" "${PREFIX}/scripts/elf32_util.py"
     fi
-  done
-  if [[ ! -f "${PREFIX}/scripts/elf32_util.py" ]]; then
-    cp -pf "${ROOT_DIR}/scripts/elf32_util.py" "${PREFIX}/scripts/elf32_util.py"
-  fi
-
-  local prefix_manifest="${PREFIX}/MANIFEST.sha256"
-  sed -n 's|^\([0-9a-fA-F]\{64\}[[:space:]][[:space:]*]\)\./toolchain/|\1./|p' "${MANIFEST_FILE}" > "${prefix_manifest}.tmp.$$"
-  if [[ -s "${prefix_manifest}.tmp.$$" ]]; then
-    mv -f "${prefix_manifest}.tmp.$$" "${prefix_manifest}"
+    if [[ -f "${BUILD_METADATA_FILE}" && ! -f "${PREFIX}/BUILD_METADATA.txt" ]]; then
+      cp -pf "${BUILD_METADATA_FILE}" "${PREFIX}/BUILD_METADATA.txt"
+    fi
+    local prefix_manifest="${PREFIX}/MANIFEST.sha256"
+    sed -n 's|^\([0-9a-fA-F]\{64\}[[:space:]][[:space:]*]\)\./toolchain/|\1./|p' "${MANIFEST_FILE}" > "${prefix_manifest}.tmp.$$"
+    if [[ -s "${prefix_manifest}.tmp.$$" ]]; then
+      mv -f "${prefix_manifest}.tmp.$$" "${prefix_manifest}"
+    else
+      rm -f "${prefix_manifest}.tmp.$$"
+      cp -pf "${MANIFEST_FILE}" "${prefix_manifest}"
+    fi
   else
-    rm -f "${prefix_manifest}.tmp.$$"
-    cp -pf "${MANIFEST_FILE}" "${prefix_manifest}"
+    local parent_dir
+    parent_dir="$(dirname "${PREFIX}")"
+    mkdir -p "${parent_dir}"
+
+    STAGE_DIR="$(mktemp -d "${parent_dir}/.rustauto-stage.XXXXXX")"
+    cp -a "${PREBUILT_DIR}/." "${STAGE_DIR}/"
+
+    mkdir -p "${STAGE_DIR}/scripts"
+    for helper in lsl-to-ld.py cargo-stack-check.sh verify-tricore-flash-elf.py; do
+      if [[ ! -x "${STAGE_DIR}/scripts/${helper}" ]]; then
+        cp -pf "${ROOT_DIR}/scripts/${helper}" "${STAGE_DIR}/scripts/${helper}"
+      fi
+    done
+    if [[ ! -f "${STAGE_DIR}/scripts/elf32_util.py" ]]; then
+      cp -pf "${ROOT_DIR}/scripts/elf32_util.py" "${STAGE_DIR}/scripts/elf32_util.py"
+    fi
+
+    if [[ -f "${BUILD_METADATA_FILE}" ]]; then
+      cp -pf "${BUILD_METADATA_FILE}" "${STAGE_DIR}/BUILD_METADATA.txt"
+    fi
+
+    local stage_manifest="${STAGE_DIR}/MANIFEST.sha256"
+    sed -n 's|^\([0-9a-fA-F]\{64\}[[:space:]][[:space:]*]\)\./toolchain/|\1./|p' "${MANIFEST_FILE}" > "${stage_manifest}.tmp.$$"
+    if [[ -s "${stage_manifest}.tmp.$$" ]]; then
+      mv -f "${stage_manifest}.tmp.$$" "${stage_manifest}"
+      if ! (cd "${STAGE_DIR}" && sha256sum -c --quiet MANIFEST.sha256); then
+        echo "ERROR: staged toolchain verification failed in ${STAGE_DIR}; target prefix '${PREFIX}' was not modified." >&2
+        exit 1
+      fi
+    else
+      rm -f "${stage_manifest}.tmp.$$"
+      cp -pf "${MANIFEST_FILE}" "${stage_manifest}"
+    fi
+
+    for tool in \
+      rustc cargo llvm-profdata llvm-cov \
+      rustauto-self-test rustauto-safety-check rustauto-stack-analyzer \
+      cargo-rustauto-cov rustauto-runner \
+      clangd clippy-driver cargo-clippy rustfmt cargo-fmt rust-analyzer-proc-macro-srv; do
+      if [[ ! -x "${STAGE_DIR}/bin/${tool}" ]]; then
+        echo "ERROR: staged binary ${STAGE_DIR}/bin/${tool} is missing or not executable; target prefix '${PREFIX}' was not modified." >&2
+        exit 1
+      fi
+    done
+    for helper in lsl-to-ld.py cargo-stack-check.sh verify-tricore-flash-elf.py; do
+      if [[ ! -x "${STAGE_DIR}/scripts/${helper}" ]]; then
+        echo "ERROR: staged helper ${STAGE_DIR}/scripts/${helper} is missing or not executable; target prefix '${PREFIX}' was not modified." >&2
+        exit 1
+      fi
+    done
+    if [[ ! -f "${STAGE_DIR}/scripts/elf32_util.py" ]]; then
+      echo "ERROR: staged helper module ${STAGE_DIR}/scripts/elf32_util.py is missing; target prefix '${PREFIX}' was not modified." >&2
+      exit 1
+    fi
+
+    if [[ -e "${PREFIX}" || -L "${PREFIX}" ]]; then
+      local backup_dir
+      backup_dir="$(mktemp -u "${parent_dir}/.rustauto-old.XXXXXX")"
+      mv "${PREFIX}" "${backup_dir}"
+      if mv "${STAGE_DIR}" "${PREFIX}"; then
+        STAGE_DIR=""
+        rm -rf "${backup_dir}"
+      else
+        mv "${backup_dir}" "${PREFIX}" || true
+        echo "ERROR: failed to move staged toolchain into ${PREFIX}; restored previous installation." >&2
+        exit 1
+      fi
+    else
+      mv "${STAGE_DIR}" "${PREFIX}"
+      STAGE_DIR=""
+    fi
+    echo "[install-toolchain] Installed self-contained toolchain to ${PREFIX}"
   fi
 
   local tc162_ld="${PREFIX}/lib/rustlib/tricore-tc162-unknown-none-eabi/lib/default.ld"
@@ -624,7 +1068,9 @@ else
   install_from_source_tree
 fi
 
-if [[ -n "${LINK_NAME}" ]]; then
+if (( MANAGED_VERSIONED_INSTALL == 1 )); then
+  activate_version "${VERSION}"
+elif (( LINK_SET == 1 )); then
   if ! command -v rustup >/dev/null 2>&1; then
     echo "ERROR: rustup not found on PATH; cannot link '${LINK_NAME}'." >&2
     exit 1
@@ -642,7 +1088,15 @@ if (( ARCHIVE_MODE == 1 )); then
   Verify installation health:
     "${PREFIX}/bin/rustauto-self-test"
 EOF
-  if [[ -n "${LINK_NAME}" ]]; then
+  if (( MANAGED_VERSIONED_INSTALL == 1 && LINK_SET == 1 )) && [[ "${LINK_NAME}" == "rustauto" ]]; then
+    cat <<EOF
+  Pin this release in a Cargo project (rust-toolchain.toml):
+    [toolchain]
+    channel = "rustauto-${VERSION}"
+  Build with Cargo via rustup (or plain 'cargo build' when rust-toolchain.toml is present):
+    cargo +rustauto-${VERSION} build --offline --release --target tricore-tc162-unknown-none-eabi
+EOF
+  elif (( LINK_SET == 1 )); then
     cat <<EOF
   Build with Cargo via rustup:
     cargo +${LINK_NAME} build --offline --release --target tricore-tc162-unknown-none-eabi

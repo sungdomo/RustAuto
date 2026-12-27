@@ -117,11 +117,19 @@ Download `rustauto-0.4.0-linux-x86_64-full.tar.gz` (and `.sha256`) from CI relea
 sha256sum -c rustauto-0.4.0-linux-x86_64-full.tar.gz.sha256
 tar -xzf rustauto-0.4.0-linux-x86_64-full.tar.gz
 cd rustauto-0.4.0-linux-x86_64
-./scripts/install-toolchain.sh --link                  # Installs to ~/.local/rustauto and links 'rustauto' in rustup
+./scripts/install-toolchain.sh --link                  # Installs atomically to ~/.local/rustauto/toolchains/0.4.0 and links 'rustauto-0.4.0' + 'rustauto'
 # ./scripts/install-toolchain.sh --prefix /opt/rustauto --link
 
+# Bundled examples include rust-toolchain.toml (channel = "rustauto-0.4.0"), so plain cargo commands work without +rustauto:
 cd examples/cargo-nostd-demo
-cargo +rustauto build --offline --release --target tricore-tc162-unknown-none-eabi
+cargo build --offline --release --target tricore-tc162-unknown-none-eabi
+
+# Manage multiple qualified releases side by side (offline):
+./scripts/install-toolchain.sh --list                  # Show installed versions and active marker
+./scripts/install-toolchain.sh --verify                # Verify installed files against MANIFEST.sha256
+./scripts/install-toolchain.sh --activate 0.4.0        # Atomically switch active 'current' symlink & 'rustauto' link
+./scripts/install-toolchain.sh --rollback              # Restore the previously active release
+./scripts/install-toolchain.sh --uninstall 0.4.0       # Remove version directory and unlink 'rustauto-0.4.0'
 ```
 
 ### 1. Host Verification (Offline)

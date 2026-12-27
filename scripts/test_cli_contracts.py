@@ -554,5 +554,278 @@ class TestCliContracts(unittest.TestCase):
             self.assertIn("Refusing non-RAM PT_LOAD segment", flash_proc.stderr)
 
 
+class TestInstallToolchainLifecycle(unittest.TestCase):
+    REQUIRED_TOOLS = (
+        "rustc",
+        "cargo",
+        "llvm-profdata",
+        "llvm-cov",
+        "rustauto-self-test",
+        "rustauto-safety-check",
+        "rustauto-stack-analyzer",
+        "cargo-rustauto-cov",
+        "rustauto-runner",
+        "clangd",
+        "clippy-driver",
+        "cargo-clippy",
+        "rustfmt",
+        "cargo-fmt",
+        "rust-analyzer-proc-macro-srv",
+    )
+    REQUIRED_HELPERS = (
+        "lsl-to-ld.py",
+        "cargo-stack-check.sh",
+        "verify-tricore-flash-elf.py",
+    )
+
+    def _create_mock_archive(self, archive_dir: Path, version: str) -> None:
+        installer_src = (SCRIPTS_DIR / "install-toolchain.sh").read_text(encoding="utf-8")
+        (archive_dir / "scripts").mkdir(parents=True)
+        (archive_dir / "toolchain" / "bin").mkdir(parents=True)
+        (archive_dir / "toolchain" / "lib").mkdir(parents=True)
+        (archive_dir / "toolchain" / "scripts").mkdir(parents=True)
+
+        installer_dst = archive_dir / "scripts" / "install-toolchain.sh"
+        installer_dst.write_text(installer_src, encoding="utf-8")
+        installer_dst.chmod(0o755)
+
+        for helper in self.REQUIRED_HELPERS:
+            for base in (archive_dir / "scripts", archive_dir / "toolchain" / "scripts"):
+                p = base / helper
+                p.write_text(f"#!/bin/sh\necho {helper} {version}\n", encoding="utf-8")
+                p.chmod(0o755)
+
+        for base in (archive_dir / "scripts", archive_dir / "toolchain" / "scripts"):
+            (base / "elf32_util.py").write_text(f"# elf32_util {version}\n", encoding="utf-8")
+
+        for tool in self.REQUIRED_TOOLS:
+            p = archive_dir / "toolchain" / "bin" / tool
+            p.write_text(f"#!/bin/sh\necho {tool} {version}\n", encoding="utf-8")
+            p.chmod(0o755)
+
+        (archive_dir / "toolchain" / "lib" / f"librustc_driver-{version}.so").write_text(
+            f"driver-{version}\n",
+            encoding="utf-8",
+        )
+
+        metadata = (
+            "Product: RustAuto Compiler Distribution\n"
+            f"Version: {version}\n"
+            "LLVM_Baseline: llvmorg-22.1.8\n"
+            "Rust_Baseline: 1.100.1\n"
+        )
+        (archive_dir / "BUILD_METADATA.txt").write_text(metadata, encoding="utf-8")
+        (archive_dir / "toolchain" / "BUILD_METADATA.txt").write_text(metadata, encoding="utf-8")
+
+        manifest_proc = subprocess.run(
+            [
+                "bash",
+                "-c",
+                "find . -type f ! -name MANIFEST.sha256 | LC_ALL=C sort | xargs sha256sum > MANIFEST.sha256",
+            ],
+            cwd=archive_dir,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        self.assertEqual(manifest_proc.returncode, 0)
+
+    def _create_mock_rustup(self, bin_dir: Path, state_dir: Path) -> None:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        state_dir.mkdir(parents=True, exist_ok=True)
+        mock_rustup = bin_dir / "rustup"
+        mock_rustup.write_text(
+            f"#!{sys.executable}\n"
+            "import os, pathlib, sys\n"
+            "state = pathlib.Path(os.environ['MOCK_RUSTUP_STATE'])\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] == ['toolchain', 'link']:\n"
+            "    name, target = args[2], args[3]\n"
+            "    (state / name).write_text(target, encoding='utf-8')\n"
+            "elif args[:2] == ['toolchain', 'uninstall']:\n"
+            "    p = state / args[2]\n"
+            "    if p.exists():\n"
+            "        p.unlink()\n"
+            "elif args[:2] == ['toolchain', 'list']:\n"
+            "    for p in sorted(state.iterdir()):\n"
+            "        print(p.name)\n"
+            "else:\n"
+            "    sys.stderr.write(f'unexpected rustup args: {args}\\n')\n"
+            "    sys.exit(2)\n",
+            encoding="utf-8",
+        )
+        mock_rustup.chmod(0o755)
+
+    def test_install_toolchain_help_and_version_validation(self) -> None:
+        proc = _run(["bash", str(SCRIPTS_DIR / "install-toolchain.sh"), "--help"])
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        for flag in ("--version", "--list", "--activate", "--rollback", "--verify", "--uninstall"):
+            self.assertIn(flag, proc.stdout)
+
+        bad_ver = _run(["bash", str(SCRIPTS_DIR / "install-toolchain.sh"), "--version", "../evil"])
+        self.assertNotEqual(bad_ver.returncode, 0)
+        self.assertIn("invalid RustAuto version", bad_ver.stderr)
+
+    def test_versioned_lifecycle_atomic_swap_rollback_and_uninstall(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            mock_bin = root / "mock-bin"
+            rustup_state = root / "rustup-state"
+            self._create_mock_rustup(mock_bin, rustup_state)
+
+            archive_030 = root / "rustauto-0.3.0"
+            archive_040 = root / "rustauto-0.4.0"
+            self._create_mock_archive(archive_030, "0.3.0")
+            self._create_mock_archive(archive_040, "0.4.0")
+
+            env = {
+                "HOME": str(fake_home),
+                "PATH": f"{mock_bin}:/usr/bin:/bin",
+                "MOCK_RUSTUP_STATE": str(rustup_state),
+            }
+
+            def run_installer(archive: Path, *args: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["bash", str(archive / "scripts" / "install-toolchain.sh"), *args],
+                    cwd=root,
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+
+            # 1. Install 0.3.0 with --link
+            p1 = run_installer(archive_030, "--link")
+            self.assertEqual(p1.returncode, 0, msg=f"STDOUT:\n{p1.stdout}\nSTDERR:\n{p1.stderr}")
+            tc_030 = fake_home / ".local" / "rustauto" / "toolchains" / "0.3.0"
+            self.assertTrue((tc_030 / "BUILD_METADATA.txt").is_file())
+            self.assertTrue((tc_030 / "MANIFEST.sha256").is_file())
+            self.assertEqual(
+                os.readlink(fake_home / ".local" / "rustauto" / "current"),
+                "toolchains/0.3.0",
+            )
+            self.assertEqual((rustup_state / "rustauto-0.3.0").read_text(encoding="utf-8"), str(tc_030))
+            self.assertEqual((rustup_state / "rustauto").read_text(encoding="utf-8"), str(tc_030))
+
+            # 2. Install 0.4.0 side-by-side with --link
+            p2 = run_installer(archive_040, "--link")
+            self.assertEqual(p2.returncode, 0, msg=f"STDOUT:\n{p2.stdout}\nSTDERR:\n{p2.stderr}")
+            tc_040 = fake_home / ".local" / "rustauto" / "toolchains" / "0.4.0"
+            self.assertTrue(tc_030.is_dir())
+            self.assertTrue(tc_040.is_dir())
+            self.assertTrue((tc_040 / "BUILD_METADATA.txt").is_file())
+            self.assertTrue((tc_040 / "MANIFEST.sha256").is_file())
+            self.assertEqual(
+                os.readlink(fake_home / ".local" / "rustauto" / "current"),
+                "toolchains/0.4.0",
+            )
+            self.assertEqual(
+                (fake_home / ".local" / "rustauto" / "previous").read_text(encoding="utf-8").strip(),
+                "0.3.0",
+            )
+            self.assertEqual((rustup_state / "rustauto-0.4.0").read_text(encoding="utf-8"), str(tc_040))
+            self.assertEqual((rustup_state / "rustauto").read_text(encoding="utf-8"), str(tc_040))
+
+            # 3. --list and --verify
+            lst = run_installer(archive_040, "--list")
+            self.assertEqual(lst.returncode, 0, msg=lst.stderr)
+            self.assertIn("* 0.4.0 (active)", lst.stdout)
+            self.assertIn("  0.3.0", lst.stdout)
+
+            ver_ok = run_installer(archive_040, "--verify")
+            self.assertEqual(ver_ok.returncode, 0, msg=ver_ok.stderr)
+            ver_030 = run_installer(archive_040, "--verify", "0.3.0")
+            self.assertEqual(ver_030.returncode, 0, msg=ver_030.stderr)
+
+            # 4. Atomic re-install over existing 0.4.0 removes stale driver/rlib/rmeta files
+            stale_so = tc_040 / "lib" / "librustc_driver-stale.so"
+            stale_rlib = tc_040 / "lib" / "libstale.rlib"
+            stale_rmeta = tc_040 / "lib" / "libstale.rmeta"
+            stale_so.write_text("stale", encoding="utf-8")
+            stale_rlib.write_text("stale", encoding="utf-8")
+            stale_rmeta.write_text("stale", encoding="utf-8")
+
+            reinstall = run_installer(archive_040, "--link")
+            self.assertEqual(reinstall.returncode, 0, msg=reinstall.stderr)
+            self.assertFalse(stale_so.exists())
+            self.assertFalse(stale_rlib.exists())
+            self.assertFalse(stale_rmeta.exists())
+            self.assertEqual(
+                (fake_home / ".local" / "rustauto" / "previous").read_text(encoding="utf-8").strip(),
+                "0.3.0",
+            )
+
+            # 5. Corrupted archive leaves active 0.4.0 untouched
+            corrupt_archive = root / "rustauto-corrupt"
+            self._create_mock_archive(corrupt_archive, "0.4.0")
+            with open(corrupt_archive / "toolchain" / "bin" / "rustc", "a", encoding="utf-8") as fh:
+                fh.write("# corrupt\n")
+            bad_install = run_installer(corrupt_archive, "--link")
+            self.assertNotEqual(bad_install.returncode, 0)
+            self.assertEqual(run_installer(archive_040, "--verify").returncode, 0)
+
+            # 6. Tampered installed file causes --verify to fail
+            tampered = tc_040 / "BUILD_METADATA.txt"
+            orig_meta = tampered.read_text(encoding="utf-8")
+            tampered.write_text(orig_meta + "tampered\n", encoding="utf-8")
+            ver_fail = run_installer(archive_040, "--verify", "0.4.0")
+            self.assertNotEqual(ver_fail.returncode, 0)
+            tampered.write_text(orig_meta, encoding="utf-8")
+
+            # 7. --rollback restores 0.3.0 and updates rustauto link
+            rb = run_installer(archive_040, "--rollback")
+            self.assertEqual(rb.returncode, 0, msg=rb.stderr)
+            self.assertEqual(
+                os.readlink(fake_home / ".local" / "rustauto" / "current"),
+                "toolchains/0.3.0",
+            )
+            self.assertEqual((rustup_state / "rustauto").read_text(encoding="utf-8"), str(tc_030))
+
+            # 8. --activate 0.4.0 switches forward again
+            act = run_installer(archive_040, "--activate", "0.4.0")
+            self.assertEqual(act.returncode, 0, msg=act.stderr)
+            self.assertEqual(
+                os.readlink(fake_home / ".local" / "rustauto" / "current"),
+                "toolchains/0.4.0",
+            )
+            self.assertEqual((rustup_state / "rustauto").read_text(encoding="utf-8"), str(tc_040))
+
+            # 9. --uninstall 0.3.0 removes directory and rustup link
+            un = run_installer(archive_040, "--uninstall", "0.3.0")
+            self.assertEqual(un.returncode, 0, msg=un.stderr)
+            self.assertFalse(tc_030.exists())
+            self.assertFalse((rustup_state / "rustauto-0.3.0").exists())
+            self.assertTrue((rustup_state / "rustauto-0.4.0").exists())
+
+            # 10. Explicit --prefix + --link custom preserves backward compatibility without mutating current
+            custom_prefix = root / "custom-prefix"
+            cust = run_installer(archive_040, "--prefix", str(custom_prefix), "--link", "custom-tc")
+            self.assertEqual(cust.returncode, 0, msg=cust.stderr)
+            self.assertTrue((custom_prefix / "BUILD_METADATA.txt").is_file())
+            self.assertTrue((custom_prefix / "MANIFEST.sha256").is_file())
+            self.assertEqual(
+                (rustup_state / "custom-tc").read_text(encoding="utf-8"),
+                str(custom_prefix),
+            )
+            self.assertEqual(
+                os.readlink(fake_home / ".local" / "rustauto" / "current"),
+                "toolchains/0.4.0",
+            )
+            self.assertEqual(
+                run_installer(archive_040, "--verify", "--prefix", str(custom_prefix)).returncode,
+                0,
+            )
+
+    def test_bundled_examples_pin_rust_toolchain_toml(self) -> None:
+        for demo in ("cargo-nostd-demo", "cargo-std-demo", "cargo-c-ffi-demo"):
+            manifest = ROOT_DIR / "examples" / demo / "rust-toolchain.toml"
+            self.assertTrue(manifest.is_file(), msg=f"missing {manifest}")
+            text = manifest.read_text(encoding="utf-8")
+            self.assertIn('[toolchain]', text)
+            self.assertIn('channel = "rustauto-0.4.0"', text)
+
+
 if __name__ == "__main__":
     unittest.main()

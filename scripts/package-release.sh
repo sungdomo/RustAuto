@@ -151,6 +151,12 @@ build_tarball() {
     cp -a "${ROOT_DIR}/examples/cmake-cpp-demo" "${pkg_dir}/examples/cmake-cpp-demo"
     cp -a "${ROOT_DIR}/examples/cargo-c-ffi-demo" "${pkg_dir}/examples/cargo-c-ffi-demo"
     cp -a "${ROOT_DIR}/examples/cargo-std-demo" "${pkg_dir}/examples/cargo-std-demo"
+    for demo in cargo-nostd-demo cargo-c-ffi-demo cargo-std-demo; do
+      if [[ -f "${pkg_dir}/examples/${demo}/rust-toolchain.toml" ]]; then
+        sed -i "s|^channel = \"rustauto-[^\"]*\"|channel = \"rustauto-${VERSION}\"|" \
+          "${pkg_dir}/examples/${demo}/rust-toolchain.toml"
+      fi
+    done
     rm -rf \
       "${pkg_dir}/examples/cargo-nostd-demo/target" \
       "${pkg_dir}/examples/cargo-c-ffi-demo/target" \
@@ -185,6 +191,10 @@ Source_Date_Epoch: ${SOURCE_DATE_EPOCH}
 Targets: ${NOSTD_TARGETS[*]}
 Std_Targets: ${STD_TARGETS[*]}
 EOF
+
+  if (( WITH_TOOLCHAIN == 1 )); then
+    cp -p "${pkg_dir}/BUILD_METADATA.txt" "${pkg_dir}/toolchain/BUILD_METADATA.txt"
+  fi
 
   (
     cd "${pkg_dir}"
