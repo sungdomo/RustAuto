@@ -553,6 +553,32 @@ class TestCliContracts(unittest.TestCase):
             self.assertNotEqual(flash_proc.returncode, 0)
             self.assertIn("Refusing non-RAM PT_LOAD segment", flash_proc.stderr)
 
+            # 4. Malformed --gdb-target values must be rejected before GDB is invoked
+            for bad_target in (
+                "127.0.0.1:2331\nquit",
+                "127.0.0.1:2331\rquit",
+                "|sh -c id",
+                "127.0.0.1:2331 extra",
+            ):
+                bad_proc = _run(
+                    [
+                        sys.executable,
+                        str(SCRIPTS_DIR / "hil-u2b24e.py"),
+                        "--elf",
+                        str(ram_elf),
+                        "--mode",
+                        "base",
+                        "--backend",
+                        "gdb",
+                        "--gdb-target",
+                        bad_target,
+                        "--gdb-bin",
+                        "/nonexistent/must-not-be-invoked",
+                    ]
+                )
+                self.assertNotEqual(bad_proc.returncode, 0, msg=f"accepted {bad_target!r}")
+                self.assertIn("Invalid --gdb-target", bad_proc.stderr)
+
 
 class TestInstallToolchainLifecycle(unittest.TestCase):
     REQUIRED_TOOLS = (

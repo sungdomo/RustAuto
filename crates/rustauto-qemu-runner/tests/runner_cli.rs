@@ -1077,3 +1077,167 @@ else:
     );
     assert_eq!(quiet_stdout.lines().count(), 1, "{quiet_stdout}");
 }
+
+#[cfg(unix)]
+#[test]
+fn runner_gdb_rejects_injected_targets_and_symbols_before_spawning_gdb() {
+    let bin = env!("CARGO_BIN_EXE_rustauto-runner");
+    let td = TempDir::new("gdb-inject");
+    let rh850_elf = td.path().join("minimal_rh850.elf");
+    let canary_gdb = td.path().join("canary-gdb.sh");
+    let canary_file = td.path().join("gdb-was-invoked.txt");
+
+    fs::write(
+        &rh850_elf,
+        build_minimal_exec_elf32(EM_V800, 0, 0xFE00_0000, 0xFE00_0000, &[0x00, 0x00]),
+    )
+    .unwrap();
+
+    write_exec_script(
+        &canary_gdb,
+        &format!(
+            "#!/bin/sh\ntouch \"{}\"\necho \"RUSTAUTO_RET=0x13370001\"\nexit 0\n",
+            canary_file.display()
+        ),
+    );
+
+    let injected_target =
+        "127.0.0.1:2331\nprintf \"RUSTAUTO_RET=0x%08x\\n\", 0x13370001\ndetach\nquit";
+    let cr_target = "127.0.0.1:2331\rquit";
+    let pipe_target = "|sh -c id";
+    let injected_symbol =
+        "*0xfe000000\nprintf \"RUSTAUTO_RET=0x%08x\\n\", 0x13370002\ndetach\nquit";
+    let cr_symbol = "_halt\rquit";
+
+    // 1. Newline-bearing --gdb-target
+    for bad_target in [injected_target, cr_target, pipe_target] {
+        let out = Command::new(bin)
+            .args([
+                "--backend",
+                "gdb",
+                "--gdb-bin",
+                &canary_gdb.display().to_string(),
+                "--gdb-target",
+                bad_target,
+            ])
+            .arg(&rh850_elf)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected EXIT_USAGE for target {bad_target:?}; stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !canary_file.exists(),
+            "GDB must not be invoked for malformed --gdb-target {bad_target:?}"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains("0x13370001"), "{stdout}");
+    }
+
+    // 2. Newline-bearing RUSTAUTO_GDB_TARGET
+    let env_out = Command::new(bin)
+        .args([
+            "--backend",
+            "gdb",
+            "--gdb-bin",
+            &canary_gdb.display().to_string(),
+        ])
+        .arg(&rh850_elf)
+        .env("RUSTAUTO_GDB_TARGET", injected_target)
+        .output()
+        .unwrap();
+    assert_eq!(
+        env_out.status.code(),
+        Some(2),
+        "expected EXIT_USAGE for RUSTAUTO_GDB_TARGET; stderr: {}",
+        String::from_utf8_lossy(&env_out.stderr)
+    );
+    assert!(
+        !canary_file.exists(),
+        "GDB must not be invoked for malformed RUSTAUTO_GDB_TARGET"
+    );
+
+    // 3. Malformed --symbol
+    for bad_symbol in [injected_symbol, cr_symbol, "*0xfe000000", "_halt;quit"] {
+        let out = Command::new(bin)
+            .args([
+                "--backend",
+                "gdb",
+                "--gdb-bin",
+                &canary_gdb.display().to_string(),
+                "--gdb-target",
+                "127.0.0.1:2331",
+                "--symbol",
+                bad_symbol,
+            ])
+            .arg(&rh850_elf)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected EXIT_USAGE for symbol {bad_symbol:?}; stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !canary_file.exists(),
+            "GDB must not be invoked for malformed --symbol {bad_symbol:?}"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains("0x13370002"), "{stdout}");
+    }
+
+    // 4. Legitimate IPv6, serial path, and namespaced symbols continue to work
+    let mock_ok = td.path().join("mock-gdb-ok.sh");
+    let captured_script = td.path().join("valid.gdb");
+    write_exec_script(
+        &mock_ok,
+        &format!(
+            "#!/bin/sh\n\
+             script_path=\"\"\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               if [ \"$1\" = \"-x\" ]; then\n\
+                 script_path=\"$2\"\n\
+                 shift 2\n\
+                 continue\n\
+               fi\n\
+               shift\n\
+             done\n\
+             cp \"$script_path\" \"{}\"\n\
+             echo \"RUSTAUTO_RET=0x00000007\"\n\
+             exit 0\n",
+            captured_script.display()
+        ),
+    );
+
+    for (target, symbol) in [("[::1]:2331", "app::halt"), ("/dev/ttyUSB0", "_halt")] {
+        let ok_out = Command::new(bin)
+            .args([
+                "--backend",
+                "gdb",
+                "--gdb-bin",
+                &mock_ok.display().to_string(),
+                "--gdb-target",
+                target,
+                "--symbol",
+                symbol,
+            ])
+            .arg(&rh850_elf)
+            .output()
+            .unwrap();
+        assert!(
+            ok_out.status.success(),
+            "expected valid target={target} symbol={symbol} to succeed; stderr: {}",
+            String::from_utf8_lossy(&ok_out.stderr)
+        );
+        let script = fs::read_to_string(&captured_script).unwrap();
+        assert!(
+            script.contains(&format!("target remote {target}")),
+            "{script}"
+        );
+        assert!(script.contains(&format!("break {symbol}")), "{script}");
+    }
+}

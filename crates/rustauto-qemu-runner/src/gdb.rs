@@ -215,6 +215,153 @@ pub fn extract_load_segments(elf_bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>, St
     Ok(segments)
 }
 
+fn parse_gdb_port(port_str: &str) -> Result<u16, String> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "invalid port '{port_str}' in GDB target (expected 1..=65535)"
+        ));
+    }
+    let port = port_str
+        .parse::<u16>()
+        .map_err(|_| format!("invalid port '{port_str}' in GDB target (expected 1..=65535)"))?;
+    if port == 0 {
+        return Err("invalid port '0' in GDB target (expected 1..=65535)".to_string());
+    }
+    Ok(port)
+}
+
+fn is_valid_ipv6_addr(addr: &str) -> bool {
+    if addr.is_empty() || !addr.contains(':') {
+        return false;
+    }
+    let (host, zone) = match addr.split_once('%') {
+        Some((h, z)) => (h, Some(z)),
+        None => (addr, None),
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+    {
+        return false;
+    }
+    if let Some(z) = zone
+        && (z.is_empty()
+            || !z
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+    {
+        return false;
+    }
+    true
+}
+
+fn is_valid_serial_device_path(target: &str) -> bool {
+    if target.starts_with('/') {
+        return target.len() > 1
+            && target
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'));
+    }
+    if target.len() > 3 && target[..3].eq_ignore_ascii_case("COM") {
+        let digits = &target[3..];
+        return !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+/// Validates a GDB remote target specification before it is interpolated into a GDB script.
+///
+/// Rejects empty strings, leading pipe (`|`) targets, whitespace, newlines, carriage returns,
+/// NUL bytes, and other control or non-ASCII characters. Accepts only `<host>:<port>`,
+/// `:<port>`, `[<ipv6>]:<port>`, or safe serial device paths (e.g., `/dev/ttyUSB0`, `COM3`).
+pub fn validate_gdb_target(target: &str) -> Result<(), String> {
+    if target.is_empty() {
+        return Err("GDB target must not be empty".to_string());
+    }
+    if target.starts_with('|') {
+        return Err("GDB pipe targets starting with '|' are not allowed".to_string());
+    }
+    if target
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || !c.is_ascii())
+    {
+        return Err(
+            "GDB target must not contain whitespace, newlines, or control characters".to_string(),
+        );
+    }
+
+    if let Some(rest) = target.strip_prefix('[') {
+        let Some((addr, port_str)) = rest.split_once("]:") else {
+            return Err(format!(
+                "invalid IPv6 GDB target '{target}' (expected [ipv6]:<port>)"
+            ));
+        };
+        if !is_valid_ipv6_addr(addr) {
+            return Err(format!(
+                "invalid IPv6 address in GDB target '{target}' (expected [ipv6]:<port>)"
+            ));
+        }
+        parse_gdb_port(port_str)?;
+        return Ok(());
+    }
+
+    if is_valid_serial_device_path(target) {
+        return Ok(());
+    }
+
+    if let Some((host, port_str)) = target.split_once(':') {
+        if port_str.contains(':') {
+            return Err(format!(
+                "invalid GDB target '{target}' (use [ipv6]:<port> for IPv6 addresses)"
+            ));
+        }
+        if !host.is_empty()
+            && (host.starts_with('-')
+                || !host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
+        {
+            return Err(format!(
+                "invalid host '{host}' in GDB target '{target}' (expected <host>:<port>, [ipv6]:<port>, or serial device path)"
+            ));
+        }
+        parse_gdb_port(port_str)?;
+        return Ok(());
+    }
+
+    Err(format!(
+        "invalid GDB target '{target}' (expected <host>:<port>, [ipv6]:<port>, or serial device path)"
+    ))
+}
+
+/// Validates a halt symbol name before it is interpolated into a GDB `break` command.
+///
+/// Rejects empty strings, whitespace, control characters, and non-symbol syntax, allowing
+/// only valid identifier characters (`A-Z`, `a-z`, `0-9`, `_`, `.`, `$`, `:`).
+pub fn validate_halt_symbol(symbol: &str) -> Result<(), String> {
+    if symbol.is_empty() {
+        return Err("halt symbol must not be empty".to_string());
+    }
+    if symbol
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || !c.is_ascii())
+    {
+        return Err(
+            "halt symbol must not contain whitespace, newlines, or control characters".to_string(),
+        );
+    }
+    if !symbol
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$' | b':'))
+    {
+        return Err(format!(
+            "invalid halt symbol '{symbol}' (allowed characters: A-Z, a-z, 0-9, '_', '.', '$', ':')"
+        ));
+    }
+    Ok(())
+}
+
 /// Builds a GDB batch command script that connects to a remote target, loads all
 /// `PT_LOAD` segments, sets `$pc` to `e_entry`, breaks at `halt_symbol`, runs to
 /// completion, prints the return register, optionally dumps `HIL_MAILBOX`, and detaches.
@@ -226,7 +373,10 @@ pub fn build_gdb_batch_script(
     return_register: &str,
     seg_files: &[(u32, &Path)],
     mailbox: Option<(u32, &Path, &Path)>,
-) -> String {
+) -> Result<String, String> {
+    validate_gdb_target(target)?;
+    validate_halt_symbol(halt_symbol)?;
+
     let mut lines = vec![
         "set pagination off".to_string(),
         "set confirm off".to_string(),
@@ -264,7 +414,7 @@ pub fn build_gdb_batch_script(
     lines.push("quit".to_string());
     let mut script = lines.join("\n");
     script.push('\n');
-    script
+    Ok(script)
 }
 
 /// Builds a GDB initialization script for interactive debugging (`--gdb-mode interactive`).
@@ -274,7 +424,10 @@ pub fn build_gdb_interactive_script(
     halt_symbol: &str,
     halt_addr: Option<u32>,
     seg_files: &[(u32, &Path)],
-) -> String {
+) -> Result<String, String> {
+    validate_gdb_target(target)?;
+    validate_halt_symbol(halt_symbol)?;
+
     let mut lines = vec![
         "set pagination off".to_string(),
         "set confirm off".to_string(),
@@ -293,7 +446,7 @@ pub fn build_gdb_interactive_script(
     }
     let mut script = lines.join("\n");
     script.push('\n');
-    script
+    Ok(script)
 }
 
 /// Parses the last `RUSTAUTO_RET=0x<hex>` marker emitted by the GDB batch script.
@@ -409,6 +562,8 @@ pub fn run_elf_gdb(
     arch: Architecture,
     cfg: &GdbConfig,
 ) -> Result<GdbRunReport, String> {
+    validate_gdb_target(&cfg.target)?;
+    validate_halt_symbol(&cfg.halt_symbol)?;
     validate_for_arch(elf_bytes, arch)?;
     let (hdr, _) = parse_elf32(elf_bytes)?;
     let segments = extract_load_segments(elf_bytes)?;
@@ -439,7 +594,7 @@ pub fn run_elf_gdb(
             &cfg.halt_symbol,
             halt_addr,
             &seg_refs,
-        );
+        )?;
         write_private_file(&script_path, script.as_bytes())
             .map_err(|e| format!("failed to write GDB script {}: {e}", script_path.display()))?;
 
@@ -498,7 +653,7 @@ pub fn run_elf_gdb(
         ret_reg,
         &seg_refs,
         mailbox_paths,
-    );
+    )?;
     write_private_file(&script_path, script.as_bytes())
         .map_err(|e| format!("failed to write GDB script {}: {e}", script_path.display()))?;
 
@@ -623,7 +778,8 @@ mod tests {
             "r10",
             &[(0xFE00_0000, seg0), (0xFDE0_0040, seg1)],
             Some((0xFDE0_0000, zero, out)),
-        );
+        )
+        .unwrap();
 
         let lines: Vec<&str> = script.lines().collect();
         assert_eq!(lines[0], "set pagination off");
@@ -656,7 +812,8 @@ mod tests {
             "_halt",
             None,
             &[(0x8000_0000, seg0)],
-        );
+        )
+        .unwrap();
         assert!(script.contains("target remote 127.0.0.1:3333"));
         assert!(script.contains("restore /tmp/seg_0.bin binary 0x80000000"));
         assert!(script.contains("set $pc = 0x80000000"));
@@ -1008,6 +1165,155 @@ mod tests {
         assert!(
             err.contains("exceeds per-segment limit"),
             "expected segment limit error before GDB/tempdir: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_gdb_target_accepts_safe_specs_and_rejects_injections() {
+        for valid in [
+            "localhost:2331",
+            "127.0.0.1:3333",
+            ":2331",
+            "[::1]:2331",
+            "[2001:db8::1]:3333",
+            "[fe80::1%eth0]:2331",
+            "probe-01.local:2331",
+            "/dev/ttyUSB0",
+            "/dev/serial/by-id/usb-SEGGER_J-Link-if00",
+            "COM3",
+        ] {
+            assert!(
+                validate_gdb_target(valid).is_ok(),
+                "expected valid GDB target: {valid:?}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "|sh -c id",
+            "|/bin/sh",
+            "127.0.0.1:2331\nprintf \"RUSTAUTO_RET=0x13370001\\n\"\nquit",
+            "127.0.0.1:2331\rquit",
+            "127.0.0.1:2331\0",
+            "127.0.0.1:2331 extra",
+            " 127.0.0.1:2331",
+            "127.0.0.1:2331 ",
+            "127.0.0.1:0",
+            "127.0.0.1:70000",
+            "127.0.0.1:abc",
+            "localhost",
+            "::1:2331",
+            "[::1]",
+            "[]:2331",
+            "[notipv6]:2331",
+            "-badhost:2331",
+            "/",
+            "/dev/ttyUSB0;quit",
+            "COM",
+            "COMabc",
+        ] {
+            assert!(
+                validate_gdb_target(invalid).is_err(),
+                "expected invalid GDB target to be rejected: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_halt_symbol_accepts_valid_identifiers_and_rejects_injections() {
+        for valid in [
+            "_halt",
+            "halt",
+            "app::halt",
+            "_ZN3app4halt17h1234567890abcdefE",
+            ".Lhalt",
+            "foo$bar",
+            "mod.sub::sym_1",
+        ] {
+            assert!(
+                validate_halt_symbol(valid).is_ok(),
+                "expected valid halt symbol: {valid:?}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "_halt\nprintf \"RUSTAUTO_RET=0x13370002\\n\"\nquit",
+            "_halt\rquit",
+            "_halt\0",
+            "_halt extra",
+            "*0xfe000000",
+            "*0xfe000000\nquit",
+            "_halt;quit",
+            "\"_halt\"",
+        ] {
+            assert!(
+                validate_halt_symbol(invalid).is_err(),
+                "expected invalid halt symbol to be rejected: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn script_builders_reject_malformed_target_and_symbol() {
+        let seg0 = Path::new("/tmp/seg_0.bin");
+        assert!(
+            build_gdb_batch_script(
+                "127.0.0.1:2331\nquit",
+                0xFE00_0000,
+                "_halt",
+                None,
+                "r10",
+                &[(0xFE00_0000, seg0)],
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            build_gdb_batch_script(
+                "|/bin/sh",
+                0xFE00_0000,
+                "_halt",
+                None,
+                "r10",
+                &[(0xFE00_0000, seg0)],
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            build_gdb_batch_script(
+                "127.0.0.1:2331",
+                0xFE00_0000,
+                "_halt\nquit",
+                None,
+                "r10",
+                &[(0xFE00_0000, seg0)],
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            build_gdb_interactive_script(
+                "127.0.0.1:2331\rquit",
+                0x8000_0000,
+                "_halt",
+                None,
+                &[(0x8000_0000, seg0)],
+            )
+            .is_err()
+        );
+        assert!(
+            build_gdb_interactive_script(
+                "127.0.0.1:2331",
+                0x8000_0000,
+                "*0x80000004\nquit",
+                None,
+                &[(0x8000_0000, seg0)],
+            )
+            .is_err()
         );
     }
 }
