@@ -50,6 +50,94 @@ public:
   }
 
 private:
+  bool tryCompressLoadStore(MachineBasicBlock &MBB, MachineInstr &MI,
+                            const TriCoreInstrInfo *TII) const {
+    struct LoadStoreCompressDesc {
+      unsigned Opc32;
+      unsigned Opc32Bol;
+      bool IsLoad;
+      unsigned SpOpc;
+      unsigned SpReg;
+      unsigned A15Opc;
+      int64_t A15MaxOff;
+      int64_t A15AlignMask;
+      unsigned ZeroOpc;
+    };
+
+    static constexpr LoadStoreCompressDesc Table[] = {
+        {TriCore::LD32_w, TriCore::LD32_w_bol, true, TriCore::LD16_w_sp,
+         TriCore::D15, TriCore::LD16_w_a15, 60, 3, TriCore::LD16_w},
+        {TriCore::LD32_bu, TriCore::LD32_bu_bol, true, 0, 0,
+         TriCore::LD16_bu_a15, 15, 0, TriCore::LD16_bu},
+        {TriCore::LD32_h, TriCore::LD32_h_bol, true, 0, 0, TriCore::LD16_h_a15,
+         30, 1, TriCore::LD16_h},
+        {TriCore::LD32_a, TriCore::LD32_a_bol, true, TriCore::LD16_a_sp,
+         TriCore::A15, TriCore::LD16_a_a15, 60, 3, TriCore::LD16_a},
+        {TriCore::ST32_w, TriCore::ST32_w_bol, false, TriCore::ST16_w_sp,
+         TriCore::D15, TriCore::ST16_w_a15, 60, 3, TriCore::ST16_w},
+        {TriCore::ST32_b, TriCore::ST32_b_bol, false, 0, 0, TriCore::ST16_b_a15,
+         15, 0, TriCore::ST16_b},
+        {TriCore::ST32_h, TriCore::ST32_h_bol, false, 0, 0, TriCore::ST16_h_a15,
+         30, 1, TriCore::ST16_h},
+        {TriCore::ST32_a, TriCore::ST32_a_bol, false, TriCore::ST16_a_sp,
+         TriCore::A15, TriCore::ST16_a_a15, 60, 3, TriCore::ST16_a},
+    };
+
+    unsigned Opc = MI.getOpcode();
+    const LoadStoreCompressDesc *Desc = nullptr;
+    for (const auto &Entry : Table) {
+      if (Opc == Entry.Opc32 || Opc == Entry.Opc32Bol) {
+        Desc = &Entry;
+        break;
+      }
+    }
+    if (!Desc)
+      return false;
+
+    unsigned ValIdx = Desc->IsLoad ? 0 : 2;
+    unsigned BaseIdx = Desc->IsLoad ? 1 : 0;
+    unsigned OffIdx = Desc->IsLoad ? 2 : 1;
+
+    if (!MI.getOperand(OffIdx).isImm())
+      return false;
+
+    DebugLoc DL = MI.getDebugLoc();
+    int64_t Off = MI.getOperand(OffIdx).getImm();
+    Register BaseReg = MI.getOperand(BaseIdx).getReg();
+    Register ValReg = MI.getOperand(ValIdx).getReg();
+
+    auto finalize = [&](MachineInstrBuilder MIB) -> bool {
+      MIB.cloneMemRefs(MI);
+      MI.eraseFromParent();
+      return true;
+    };
+
+    if (Desc->SpOpc && BaseReg == TriCore::A10 && ValReg == Desc->SpReg &&
+        Off >= 0 && Off <= 1020 && (Off & 3) == 0) {
+      return finalize(BuildMI(MBB, MI, DL, TII->get(Desc->SpOpc)).addImm(Off));
+    }
+
+    if (BaseReg == TriCore::A15 && Off >= 0 && Off <= Desc->A15MaxOff &&
+        (Off & Desc->A15AlignMask) == 0) {
+      if (Desc->IsLoad)
+        return finalize(
+            BuildMI(MBB, MI, DL, TII->get(Desc->A15Opc), ValReg).addImm(Off));
+      return finalize(BuildMI(MBB, MI, DL, TII->get(Desc->A15Opc))
+                          .addImm(Off)
+                          .add(MI.getOperand(ValIdx)));
+    }
+
+    if (Off != 0)
+      return false;
+
+    if (Desc->IsLoad)
+      return finalize(BuildMI(MBB, MI, DL, TII->get(Desc->ZeroOpc), ValReg)
+                          .add(MI.getOperand(BaseIdx)));
+    return finalize(BuildMI(MBB, MI, DL, TII->get(Desc->ZeroOpc))
+                        .add(MI.getOperand(BaseIdx))
+                        .add(MI.getOperand(ValIdx)));
+  }
+
   bool compressInstruction(MachineBasicBlock &MBB, MachineInstr &MI,
                            const TriCoreInstrInfo *TII) const {
     DebugLoc DL = MI.getDebugLoc();
@@ -75,6 +163,23 @@ private:
           .addReg(Other, getKillRegState(KillOther));
       MI.eraseFromParent();
       return true;
+    };
+
+    auto replaceSelfRI16 = [&](unsigned NewOpc) -> bool {
+      Register Rd = MI.getOperand(0).getReg();
+      if (Rd != MI.getOperand(1).getReg() || !MI.getOperand(2).isImm())
+        return false;
+      int64_t Imm = MI.getOperand(2).getImm();
+      if (Imm == 0) {
+        MI.eraseFromParent();
+        return true;
+      }
+      if (isInt<4>(Imm)) {
+        BuildMI(MBB, MI, DL, TII->get(NewOpc), Rd).addReg(Rd).addImm(Imm);
+        MI.eraseFromParent();
+        return true;
+      }
+      return false;
     };
 
     switch (Opc) {
@@ -161,23 +266,7 @@ private:
       return false;
 
     case TriCore::ADDI32_ri:
-      if (MI.getOperand(0).getReg() == MI.getOperand(1).getReg() &&
-          MI.getOperand(2).isImm()) {
-        int64_t Imm = MI.getOperand(2).getImm();
-        if (Imm == 0) {
-          MI.eraseFromParent();
-          return true;
-        }
-        if (isInt<4>(Imm)) {
-          Register Rd = MI.getOperand(0).getReg();
-          BuildMI(MBB, MI, DL, TII->get(TriCore::ADD16_ri), Rd)
-              .addReg(Rd)
-              .addImm(Imm);
-          MI.eraseFromParent();
-          return true;
-        }
-      }
-      return false;
+      return replaceSelfRI16(TriCore::ADD16_ri);
 
     case TriCore::ADD16_ri:
       if (MI.getOperand(2).isImm() && MI.getOperand(2).getImm() == 0) {
@@ -229,62 +318,14 @@ private:
       return false;
 
     case TriCore::SH32_ri:
-      if (MI.getOperand(0).getReg() == MI.getOperand(1).getReg() &&
-          MI.getOperand(2).isImm()) {
-        int64_t Imm = MI.getOperand(2).getImm();
-        if (Imm == 0) {
-          MI.eraseFromParent();
-          return true;
-        }
-        if (isInt<4>(Imm)) {
-          Register Rd = MI.getOperand(0).getReg();
-          BuildMI(MBB, MI, DL, TII->get(TriCore::SH16_ri), Rd)
-              .addReg(Rd)
-              .addImm(Imm);
-          MI.eraseFromParent();
-          return true;
-        }
-      }
-      return false;
+      return replaceSelfRI16(TriCore::SH16_ri);
 
     case TriCore::SHA32_ri:
-      if (MI.getOperand(0).getReg() == MI.getOperand(1).getReg() &&
-          MI.getOperand(2).isImm()) {
-        int64_t Imm = MI.getOperand(2).getImm();
-        if (Imm == 0) {
-          MI.eraseFromParent();
-          return true;
-        }
-        if (isInt<4>(Imm)) {
-          Register Rd = MI.getOperand(0).getReg();
-          BuildMI(MBB, MI, DL, TII->get(TriCore::SHA16_ri), Rd)
-              .addReg(Rd)
-              .addImm(Imm);
-          MI.eraseFromParent();
-          return true;
-        }
-      }
-      return false;
+      return replaceSelfRI16(TriCore::SHA16_ri);
 
     case TriCore::LEA32:
     case TriCore::LEA32_bol:
-      if (MI.getOperand(0).getReg() == MI.getOperand(1).getReg() &&
-          MI.getOperand(2).isImm()) {
-        int64_t Imm = MI.getOperand(2).getImm();
-        if (Imm == 0) {
-          MI.eraseFromParent();
-          return true;
-        }
-        if (isInt<4>(Imm)) {
-          Register Rd = MI.getOperand(0).getReg();
-          BuildMI(MBB, MI, DL, TII->get(TriCore::ADD_A16_ri), Rd)
-              .addReg(Rd)
-              .addImm(Imm);
-          MI.eraseFromParent();
-          return true;
-        }
-      }
-      return false;
+      return replaceSelfRI16(TriCore::ADD_A16_ri);
 
     case TriCore::LD32_w:
     case TriCore::LD32_w_bol:
@@ -293,68 +334,7 @@ private:
     case TriCore::LD32_h:
     case TriCore::LD32_h_bol:
     case TriCore::LD32_a:
-    case TriCore::LD32_a_bol: {
-      if (!MI.getOperand(2).isImm())
-        return false;
-      int64_t Off = MI.getOperand(2).getImm();
-      bool IsW = (Opc == TriCore::LD32_w || Opc == TriCore::LD32_w_bol);
-      bool IsBU = (Opc == TriCore::LD32_bu || Opc == TriCore::LD32_bu_bol);
-      bool IsH = (Opc == TriCore::LD32_h || Opc == TriCore::LD32_h_bol);
-      bool IsA = (Opc == TriCore::LD32_a || Opc == TriCore::LD32_a_bol);
-      if (IsW && MI.getOperand(0).getReg() == TriCore::D15 &&
-          MI.getOperand(1).getReg() == TriCore::A10 &&
-          Off >= 0 && Off <= 1020 && (Off & 3) == 0) {
-        auto MIB =
-            BuildMI(MBB, MI, DL, TII->get(TriCore::LD16_w_sp)).addImm(Off);
-        MIB.cloneMemRefs(MI);
-        MI.eraseFromParent();
-        return true;
-      }
-      if (IsA && MI.getOperand(0).getReg() == TriCore::A15 &&
-          MI.getOperand(1).getReg() == TriCore::A10 &&
-          Off >= 0 && Off <= 1020 && (Off & 3) == 0) {
-        auto MIB =
-            BuildMI(MBB, MI, DL, TII->get(TriCore::LD16_a_sp)).addImm(Off);
-        MIB.cloneMemRefs(MI);
-        MI.eraseFromParent();
-        return true;
-      }
-      if (MI.getOperand(1).getReg() == TriCore::A15) {
-        unsigned Opc16 = 0;
-        if (IsW && Off >= 0 && Off <= 60 && (Off & 3) == 0)
-          Opc16 = TriCore::LD16_w_a15;
-        else if (IsBU && Off >= 0 && Off <= 15)
-          Opc16 = TriCore::LD16_bu_a15;
-        else if (IsH && Off >= 0 && Off <= 30 && (Off & 1) == 0)
-          Opc16 = TriCore::LD16_h_a15;
-        else if (IsA && Off >= 0 && Off <= 60 && (Off & 3) == 0)
-          Opc16 = TriCore::LD16_a_a15;
-        if (Opc16) {
-          auto MIB = BuildMI(MBB, MI, DL, TII->get(Opc16),
-                             MI.getOperand(0).getReg())
-                         .addImm(Off);
-          MIB.cloneMemRefs(MI);
-          MI.eraseFromParent();
-          return true;
-        }
-      }
-      if (Off != 0)
-        return false;
-      unsigned NewOpc = TriCore::LD16_w;
-      if (IsBU)
-        NewOpc = TriCore::LD16_bu;
-      else if (IsH)
-        NewOpc = TriCore::LD16_h;
-      else if (IsA)
-        NewOpc = TriCore::LD16_a;
-      auto MIB =
-          BuildMI(MBB, MI, DL, TII->get(NewOpc), MI.getOperand(0).getReg())
-              .add(MI.getOperand(1));
-      MIB.cloneMemRefs(MI);
-      MI.eraseFromParent();
-      return true;
-    }
-
+    case TriCore::LD32_a_bol:
     case TriCore::ST32_w:
     case TriCore::ST32_w_bol:
     case TriCore::ST32_b:
@@ -362,67 +342,8 @@ private:
     case TriCore::ST32_h:
     case TriCore::ST32_h_bol:
     case TriCore::ST32_a:
-    case TriCore::ST32_a_bol: {
-      if (!MI.getOperand(1).isImm())
-        return false;
-      int64_t Off = MI.getOperand(1).getImm();
-      bool IsW = (Opc == TriCore::ST32_w || Opc == TriCore::ST32_w_bol);
-      bool IsB = (Opc == TriCore::ST32_b || Opc == TriCore::ST32_b_bol);
-      bool IsH = (Opc == TriCore::ST32_h || Opc == TriCore::ST32_h_bol);
-      bool IsA = (Opc == TriCore::ST32_a || Opc == TriCore::ST32_a_bol);
-      if (IsW && MI.getOperand(0).getReg() == TriCore::A10 &&
-          MI.getOperand(2).getReg() == TriCore::D15 &&
-          Off >= 0 && Off <= 1020 && (Off & 3) == 0) {
-        auto MIB =
-            BuildMI(MBB, MI, DL, TII->get(TriCore::ST16_w_sp)).addImm(Off);
-        MIB.cloneMemRefs(MI);
-        MI.eraseFromParent();
-        return true;
-      }
-      if (IsA && MI.getOperand(0).getReg() == TriCore::A10 &&
-          MI.getOperand(2).getReg() == TriCore::A15 &&
-          Off >= 0 && Off <= 1020 && (Off & 3) == 0) {
-        auto MIB =
-            BuildMI(MBB, MI, DL, TII->get(TriCore::ST16_a_sp)).addImm(Off);
-        MIB.cloneMemRefs(MI);
-        MI.eraseFromParent();
-        return true;
-      }
-      if (MI.getOperand(0).getReg() == TriCore::A15) {
-        unsigned Opc16 = 0;
-        if (IsW && Off >= 0 && Off <= 60 && (Off & 3) == 0)
-          Opc16 = TriCore::ST16_w_a15;
-        else if (IsB && Off >= 0 && Off <= 15)
-          Opc16 = TriCore::ST16_b_a15;
-        else if (IsH && Off >= 0 && Off <= 30 && (Off & 1) == 0)
-          Opc16 = TriCore::ST16_h_a15;
-        else if (IsA && Off >= 0 && Off <= 60 && (Off & 3) == 0)
-          Opc16 = TriCore::ST16_a_a15;
-        if (Opc16) {
-          auto MIB = BuildMI(MBB, MI, DL, TII->get(Opc16))
-                         .addImm(Off)
-                         .add(MI.getOperand(2));
-          MIB.cloneMemRefs(MI);
-          MI.eraseFromParent();
-          return true;
-        }
-      }
-      if (Off != 0)
-        return false;
-      unsigned NewOpc = TriCore::ST16_w;
-      if (IsB)
-        NewOpc = TriCore::ST16_b;
-      else if (IsH)
-        NewOpc = TriCore::ST16_h;
-      else if (IsA)
-        NewOpc = TriCore::ST16_a;
-      auto MIB = BuildMI(MBB, MI, DL, TII->get(NewOpc))
-                     .add(MI.getOperand(0))
-                     .add(MI.getOperand(2));
-      MIB.cloneMemRefs(MI);
-      MI.eraseFromParent();
-      return true;
-    }
+    case TriCore::ST32_a_bol:
+      return tryCompressLoadStore(MBB, MI, TII);
 
     default:
       return false;
