@@ -3,6 +3,7 @@ runner = "rustauto-runner"
 rustflags = [
   "-C", "link-arg=-Tdefault.ld",
   "-C", "link-arg=-l:start.o",
+  "-C", "link-arg=-lc",
 ]
 
 [target.tricore-tc18-unknown-none-eabi]
@@ -10,6 +11,7 @@ runner = "rustauto-runner"
 rustflags = [
   "-C", "link-arg=-Tdefault.ld",
   "-C", "link-arg=-l:start.o",
+  "-C", "link-arg=-lc",
 ]
 
 [target.rh850-g3m-unknown-none-eabi]
@@ -17,6 +19,7 @@ runner = "rustauto-runner"
 rustflags = [
   "-C", "link-arg=-Tdefault.ld",
   "-C", "link-arg=-l:start.o",
+  "-C", "link-arg=-lc",
 ]
 
 [target.rh850-g4mh-unknown-none-eabi]
@@ -24,6 +27,7 @@ runner = "rustauto-runner"
 rustflags = [
   "-C", "link-arg=-Tdefault.ld",
   "-C", "link-arg=-l:start.o",
+  "-C", "link-arg=-lc",
 ]
 
 [target.rh850-g3m-unknown-none-ccrh]

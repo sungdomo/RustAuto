@@ -1,5 +1,6 @@
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 extern int main(int argc, char **argv);
@@ -55,13 +56,54 @@ void exit(int status) {
   _Exit(status);
 }
 
-void abort(void) { _Exit(134); }
+__attribute__((weak)) void abort(void) { _Exit(134); }
+
+static void assert_puts(const char *s) {
+  if (!s)
+    s = "(unknown)";
+  while (*s != '\0') {
+    _rustauto_putc((unsigned char)*s);
+    ++s;
+  }
+}
+
+static void assert_put_int(int v) {
+  char buf[16];
+  unsigned int u;
+  int n = 0;
+  if (v < 0) {
+    _rustauto_putc('-');
+    u = (unsigned int)(-(v + 1)) + 1u;
+  } else {
+    u = (unsigned int)v;
+  }
+  if (u == 0u) {
+    _rustauto_putc('0');
+    return;
+  }
+  while (u != 0u) {
+    unsigned int q = u / 10u;
+    unsigned int r = u - q * 10u;
+    buf[n++] = (char)('0' + (int)r);
+    u = q;
+  }
+  while (n > 0) {
+    _rustauto_putc((unsigned char)buf[--n]);
+  }
+}
 
 void __assert_fail(const char *expr, const char *file, int line, const char *func) {
-  (void)expr;
-  (void)file;
-  (void)line;
-  (void)func;
+  assert_puts("Assertion failed: ");
+  assert_puts(expr);
+  assert_puts(", file ");
+  assert_puts(file);
+  assert_puts(", line ");
+  assert_put_int(line);
+  if (func && *func != '\0') {
+    assert_puts(", function ");
+    assert_puts(func);
+  }
+  _rustauto_putc('\n');
   abort();
 }
 

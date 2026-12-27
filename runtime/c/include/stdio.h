@@ -3,6 +3,7 @@
 
 #include <stdarg.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -10,10 +11,34 @@ extern "C" {
 
 #define EOF (-1)
 
+#ifndef RUSTAUTO_RTT_BUFFER_SIZE
+#define RUSTAUTO_RTT_BUFFER_SIZE 1024u
+#endif
+
+typedef struct {
+  const char *sName;
+  char *pBuffer;
+  uint32_t SizeOfBuffer;
+  volatile uint32_t WrOff;
+  volatile uint32_t RdOff;
+  uint32_t Flags;
+} SEGGER_RTT_BUFFER_UP;
+
+typedef struct {
+  char acID[16];
+  int32_t MaxNumUpBuffers;
+  int32_t MaxNumDownBuffers;
+  SEGGER_RTT_BUFFER_UP aUp[1];
+} SEGGER_RTT_CB;
+
+extern SEGGER_RTT_CB _SEGGER_RTT;
+
 int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap);
 int snprintf(char *buf, size_t size, const char *fmt, ...);
 int vsprintf(char *buf, const char *fmt, va_list ap);
 int sprintf(char *buf, const char *fmt, ...);
+int vprintf(const char *fmt, va_list ap);
+int printf(const char *fmt, ...);
 
 int _rustauto_putc(int c);
 int putchar(int c);

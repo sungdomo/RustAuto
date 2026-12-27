@@ -967,3 +967,113 @@ EOF\n\
         Some("tc39x")
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn runner_streams_rtt_console_before_summary_and_honors_quiet() {
+    let bin = env!("CARGO_BIN_EXE_rustauto-runner");
+    let td = TempDir::new("rtt-cli");
+    let elf_path = td.path().join("std_demo.elf");
+    let mock_qemu = td.path().join("mock-qemu-rtt.py");
+
+    let code: [u8; 6] = [0x00, 0x00, 0x82, 0x52, 0x3c, 0x00];
+    let buf = build_exec_elf_with_symbols(
+        EM_TRICORE,
+        0x8000_0000,
+        &code,
+        &[
+            ("_start", 0x8000_0000, 4),
+            ("_halt", 0x8000_0004, 2),
+            ("_SEGGER_RTT", 0xD000_0100, 48),
+        ],
+    );
+    fs::write(&elf_path, buf).unwrap();
+
+    write_exec_script(
+        &mock_qemu,
+        r#"#!/usr/bin/env python3
+import json, struct, sys, time
+args = sys.argv[1:]
+log_path = args[args.index("-D") + 1]
+with open(log_path, "w", encoding="utf-8") as lf:
+    lf.write("PC: 80000000 PSW: 00000b80 ICR: 00000000\n")
+    lf.write("PC: 80000004 PSW: 00000b82 ICR: 00000000\n")
+    lf.write("GPR D00: 00000000 00000000 00000042 00000000\n")
+    lf.flush()
+if "-qmp" in args:
+    msg = b"demo=42\n"
+    cb = bytearray(48)
+    cb[0:10] = b"SEGGER RTT"
+    struct.pack_into("<iiIIIIII", cb, 16, 1, 0, 0x80001000, 0xD0000200, 1024, len(msg), 0, 0)
+    ram = bytearray(1024)
+    ram[0:len(msg)] = msg
+    sys.stdout.write('{"QMP": {"version": {"qemu": {"major": 8}}}}\n')
+    sys.stdout.flush()
+    for raw in sys.stdin:
+        req = json.loads(raw)
+        if req.get("execute") == "qmp_capabilities":
+            sys.stdout.write('{"return": {}}\n')
+            sys.stdout.flush()
+        elif req.get("execute") == "pmemsave":
+            a = req["arguments"]
+            val, size, fn = a["val"], a["size"], a["filename"]
+            if val == 0xD0000100:
+                data = bytes(cb[:size])
+            elif 0xD0000200 <= val < 0xD0000200 + len(ram):
+                off = val - 0xD0000200
+                data = bytes(ram[off:off + size])
+            else:
+                data = b"\x00" * size
+            with open(fn, "wb") as f:
+                f.write(data)
+            sys.stdout.write('{"return": {}}\n')
+            sys.stdout.flush()
+else:
+    time.sleep(5)
+"#,
+    );
+
+    // Default run: streams "demo=42\n" before "[rustauto-runner] ... d2 = 66"
+    let out = Command::new(bin)
+        .arg(&elf_path)
+        .env("RUSTAUTO_QEMU_BIN", &mock_qemu)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let demo_pos = stdout
+        .find("demo=42\n")
+        .unwrap_or_else(|| panic!("missing demo=42 in: {stdout}"));
+    let summary_pos = stdout
+        .find("[rustauto-runner]")
+        .unwrap_or_else(|| panic!("missing summary in: {stdout}"));
+    assert!(
+        demo_pos < summary_pos,
+        "expected console before summary:\n{stdout}"
+    );
+    assert!(stdout.contains("d2 = 66 (0x00000042)"), "{stdout}");
+
+    // Quiet run: only prints the summary line
+    let quiet_out = Command::new(bin)
+        .arg("--quiet")
+        .arg(&elf_path)
+        .env("RUSTAUTO_QEMU_BIN", &mock_qemu)
+        .output()
+        .unwrap();
+    assert!(
+        quiet_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&quiet_out.stderr)
+    );
+    let quiet_stdout = String::from_utf8_lossy(&quiet_out.stdout);
+    assert!(!quiet_stdout.contains("demo=42"), "{quiet_stdout}");
+    assert!(
+        quiet_stdout.contains("d2 = 66 (0x00000042)"),
+        "{quiet_stdout}"
+    );
+    assert_eq!(quiet_stdout.lines().count(), 1, "{quiet_stdout}");
+}

@@ -1002,10 +1002,12 @@ install_from_source_tree() {
     fi
 
     mc_extra_flags=()
+    rt_sub=""
     case "${tgt}" in
       tricore-tc162-unknown-none-eabi)
         mc_triple="tricore-unknown-none-eabi"
         mc_cpu="tc37x"
+        rt_sub="tricore/tc162"
         start_src="${ROOT_DIR}/bsp/tricore-tc3xx/start_qemu.s"
         ld_src="${ROOT_DIR}/bsp/tricore-tc3xx/qemu-testboard.x"
         echo "[install-toolchain] WARNING: staging QEMU-only defaults (start_qemu.s / qemu-testboard.x, DSPR0=0xD0000000) for tricore-tc162-unknown-none-eabi; for physical AURIX TC3xx silicon use bsp/tricore-tc3xx/start.s and memory.x (see bsp/tricore-tc3xx/README.md)." >&2
@@ -1013,34 +1015,37 @@ install_from_source_tree() {
       tricore-tc18-unknown-none-eabi)
         mc_triple="tricore-unknown-none-eabi"
         mc_cpu="tc49x"
+        rt_sub="tricore/tc18"
         start_src="${ROOT_DIR}/bsp/tricore-tc4xx/start.s"
         ld_src="${ROOT_DIR}/bsp/tricore-tc4xx/memory.x"
         ;;
       rh850-g3m-unknown-none-eabi)
         mc_triple="rh850-unknown-none-eabi"
         mc_cpu="rh850g3m"
+        rt_sub="rh850/g3m"
         start_src="${ROOT_DIR}/bsp/rh850-u2x/start.s"
         ld_src="${ROOT_DIR}/bsp/rh850-u2x/memory.x"
         ;;
       rh850-g4mh-unknown-none-eabi)
         mc_triple="rh850-unknown-none-eabi"
         mc_cpu="rh850g4mh"
+        rt_sub="rh850/g4mh"
         start_src="${ROOT_DIR}/bsp/rh850-u2x/start.s"
         ld_src="${ROOT_DIR}/bsp/rh850-u2x/memory.x"
         ;;
       rh850-g3m-unknown-none-ccrh)
         mc_triple="rh850-unknown-none-ccrh"
         mc_cpu="rh850g3m"
-        mc_extra_flags=(-defsym=RH850_CCRH=1)
         start_src="${ROOT_DIR}/bsp/rh850-u2x/start.s"
         ld_src="${ROOT_DIR}/bsp/rh850-u2x/memory.x"
+        mc_extra_flags=(-defsym=RH850_CCRH=1)
         ;;
       rh850-g4mh-unknown-none-ccrh)
         mc_triple="rh850-unknown-none-ccrh"
         mc_cpu="rh850g4mh"
-        mc_extra_flags=(-defsym=RH850_CCRH=1)
         start_src="${ROOT_DIR}/bsp/rh850-u2x/start.s"
         ld_src="${ROOT_DIR}/bsp/rh850-u2x/memory.x"
+        mc_extra_flags=(-defsym=RH850_CCRH=1)
         ;;
       *)
         echo "ERROR: no BSP startup/linker mapping configured for ${tgt}" >&2
@@ -1057,6 +1062,10 @@ install_from_source_tree() {
     cp -f "${dst_dir}/start.o" "${dst_dir}/self-contained/start.o"
     cp -f "${ld_src}" "${dst_dir}/default.ld"
     cp -f "${ld_src}" "${dst_dir}/self-contained/default.ld"
+    if [[ -n "${rt_sub}" && -f "${ROOT_DIR}/build/llvm-rustc/lib/clang-runtimes/${rt_sub}/lib/libc.a" ]]; then
+      copy_if_newer "${ROOT_DIR}/build/llvm-rustc/lib/clang-runtimes/${rt_sub}/lib/libc.a" "${dst_dir}/libc.a"
+      copy_if_newer "${ROOT_DIR}/build/llvm-rustc/lib/clang-runtimes/${rt_sub}/lib/libc.a" "${dst_dir}/self-contained/libc.a"
+    fi
   done
 
   STD_TARGETS=(

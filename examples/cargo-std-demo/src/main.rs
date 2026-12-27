@@ -2,32 +2,7 @@ use std::collections::HashMap;
 use std::panic::catch_unwind;
 use std::process::ExitCode;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-
-const CAP: usize = 128;
-static BUF: [AtomicU8; CAP] = [const { AtomicU8::new(0) }; CAP];
-static LEN: AtomicUsize = AtomicUsize::new(0);
-
-#[unsafe(no_mangle)]
-pub extern "C" fn _rustauto_putc(c: i32) -> i32 {
-    let idx = LEN.fetch_add(1, Ordering::Relaxed);
-    if idx < CAP {
-        BUF[idx].store(c as u8, Ordering::Relaxed);
-    }
-    c & 0xFF
-}
-
-fn capture_contains(needle: &[u8]) -> bool {
-    let len = LEN.load(Ordering::Relaxed).min(CAP);
-    if needle.is_empty() || len < needle.len() {
-        return false;
-    }
-    let mut tmp = [0u8; CAP];
-    for (i, slot) in tmp.iter_mut().take(len).enumerate() {
-        *slot = BUF[i].load(Ordering::Relaxed);
-    }
-    tmp[..len].windows(needle.len()).any(|w| w == needle)
-}
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 static GLOBAL_MTX: Mutex<u32> = Mutex::new(10);
 static DROP_TRACE: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
@@ -85,10 +60,10 @@ fn main() -> ExitCode {
     }
 
     let msg = format!("demo={val}");
-    println!("{msg}");
-    if !capture_contains(b"demo=42") {
+    if msg != "demo=42" {
         return ExitCode::from(5);
     }
+    println!("{msg}");
 
     DROP_IDX.store(0, Ordering::SeqCst);
     let r = catch_unwind(|| outer_frame(1));

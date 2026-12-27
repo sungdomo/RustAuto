@@ -3,12 +3,13 @@ use rustauto_qemu_runner::external::{ExternalSimConfig, run_elf_external};
 use rustauto_qemu_runner::gdb::{GdbConfig, GdbMode, run_elf_gdb};
 use rustauto_qemu_runner::{
     DEFAULT_GDB_PORT, DEFAULT_TRICORE_CPU, DEFAULT_TRICORE_MACHINE,
-    run_tricore_elf_gdb_for_machine, run_tricore_elf_smoke_for_machine,
+    run_tricore_elf_for_machine_with_rtt, run_tricore_elf_gdb_for_machine,
 };
 use rustauto_targets::Architecture;
 use rustauto_targets::cli::{ArgParser, ArgToken, EXIT_ERROR, EXIT_OK, EXIT_USAGE};
 use std::env;
 use std::fs;
+use std::io;
 use std::path::PathBuf;
 use std::process;
 
@@ -46,6 +47,7 @@ struct RunnerEnv<'a> {
     machine: Option<&'a str>,
     cpu: Option<&'a str>,
     timeout_ms: Option<&'a str>,
+    quiet: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +63,7 @@ struct RunnerConfig {
     gdb_bin: Option<String>,
     gdb_mode: GdbMode,
     sim_cmd: Option<String>,
+    quiet: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +98,8 @@ Options:
   --gdb-mode <MODE>      GDB execution mode: batch (default) or interactive.
   --sim-cmd <TEMPLATE>   External simulator command template for --backend external
                          (env: RUSTAUTO_SIM_CMD). Placeholders: {{elf}}, {{cpu}}, {{halt_symbol}}, {{timeout_ms}}.
+  -q, --quiet            Suppress streaming target _SEGGER_RTT console output (print only the d2 summary).
+  --no-console           Alias for --quiet (also enabled via RUSTAUTO_QEMU_QUIET=1).
   -h, --help             Show this help message and exit.
   -V, --version          Show version information and exit.
 
@@ -108,7 +113,8 @@ Environment:
   RUSTAUTO_QEMU_BIN        Override qemu-system-tricore executable path.
   RUSTAUTO_QEMU_MACHINE    Default QEMU TriCore machine model.
   RUSTAUTO_QEMU_CPU        Default QEMU TriCore CPU model.
-  RUSTAUTO_QEMU_TIMEOUT_MS Default batch run timeout in milliseconds."
+  RUSTAUTO_QEMU_TIMEOUT_MS Default batch run timeout in milliseconds.
+  RUSTAUTO_QEMU_QUIET      Set to 1/true/yes to suppress target RTT console streaming."
     );
 }
 
@@ -150,6 +156,19 @@ fn non_empty_trimmed(opt: Option<&str>) -> Option<String> {
         .map(ToString::to_string)
 }
 
+fn parse_bool_env(raw: Option<&str>, name: &str) -> Result<bool, String> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    match val.to_ascii_lowercase().as_str() {
+        "0" | "false" | "no" | "off" => Ok(false),
+        "1" | "true" | "yes" | "on" => Ok(true),
+        _ => Err(format!(
+            "invalid {name} '{val}' (expected 0/1/true/false/yes/no/on/off)"
+        )),
+    }
+}
+
 fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<ParseOutcome, String> {
     let mut backend = match env_vars.backend.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => Some(RunnerBackend::parse(raw, "RUSTAUTO_RUNNER_BACKEND")?),
@@ -177,6 +196,7 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
     let mut gdb_bin = non_empty_trimmed(env_vars.gdb_bin);
     let mut gdb_mode = GdbMode::Batch;
     let mut sim_cmd = non_empty_trimmed(env_vars.sim_cmd);
+    let mut quiet = parse_bool_env(env_vars.quiet, "RUSTAUTO_QEMU_QUIET")?;
     let mut elf_path: Option<PathBuf> = None;
 
     // Track whether the next raw token was consumed as an optional port for `--gdb`.
@@ -321,6 +341,13 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
                 }
                 halt_symbol = val.to_string();
             }
+            ArgToken::Flag {
+                name: name @ ("-q" | "--quiet" | "--no-console"),
+                inline_value,
+            } => {
+                ArgParser::reject_value(name, inline_value)?;
+                quiet = true;
+            }
             ArgToken::Flag { name, .. } => {
                 return Err(format!("unknown option '{name}' (use --help for usage)"));
             }
@@ -349,6 +376,7 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
         gdb_bin,
         gdb_mode,
         sim_cmd,
+        quiet,
     }))
 }
 
@@ -384,13 +412,31 @@ fn run_qemu_backend(cfg: &RunnerConfig, elf_bytes: &[u8], entry: u32) -> Result<
 
     let stop_pc = find_symbol_value_elf32(elf_bytes, &cfg.halt_symbol).unwrap_or_default();
 
-    let res = run_tricore_elf_smoke_for_machine(
-        elf_bytes,
-        &cfg.machine,
-        &cfg.cpu,
-        stop_pc,
-        cfg.timeout_ms,
-    )?;
+    let res = if cfg.quiet {
+        run_tricore_elf_for_machine_with_rtt(
+            elf_bytes,
+            &cfg.machine,
+            &cfg.cpu,
+            stop_pc,
+            cfg.timeout_ms,
+            false,
+            None,
+        )?
+    } else {
+        let mut stdout = io::stdout();
+        run_tricore_elf_for_machine_with_rtt(
+            elf_bytes,
+            &cfg.machine,
+            &cfg.cpu,
+            stop_pc,
+            cfg.timeout_ms,
+            true,
+            Some(&mut stdout),
+        )?
+    };
+    if !cfg.quiet && !res.console_output.is_empty() && !res.console_output.ends_with('\n') {
+        println!();
+    }
     let entry_status = if res.pc_visited_entry { "ok" } else { "missed" };
 
     match (stop_pc, res.d2_value) {
@@ -555,6 +601,7 @@ fn main() {
     let env_machine = env::var("RUSTAUTO_QEMU_MACHINE").ok();
     let env_cpu = env::var("RUSTAUTO_QEMU_CPU").ok();
     let env_timeout_ms = env::var("RUSTAUTO_QEMU_TIMEOUT_MS").ok();
+    let env_quiet = env::var("RUSTAUTO_QEMU_QUIET").ok();
 
     let env_vars = RunnerEnv {
         backend: env_backend.as_deref(),
@@ -566,6 +613,7 @@ fn main() {
         machine: env_machine.as_deref(),
         cpu: env_cpu.as_deref(),
         timeout_ms: env_timeout_ms.as_deref(),
+        quiet: env_quiet.as_deref(),
     };
 
     match parse_args_with_env(&raw_args, env_vars) {
@@ -616,6 +664,7 @@ mod tests {
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
                 sim_cmd: None,
+                quiet: false,
             })
         );
 
@@ -635,6 +684,7 @@ mod tests {
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
                 sim_cmd: None,
+                quiet: false,
             })
         );
 
@@ -653,6 +703,7 @@ mod tests {
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
                 sim_cmd: None,
+                quiet: false,
             })
         );
 
@@ -672,8 +723,30 @@ mod tests {
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
                 sim_cmd: None,
+                quiet: false,
             })
         );
+
+        for flag in ["-q", "--quiet", "--no-console"] {
+            let out = parse_args_with_env(&s(&[flag, "app.elf"]), RunnerEnv::default()).unwrap();
+            assert_eq!(
+                out,
+                ParseOutcome::Run(RunnerConfig {
+                    elf_path: PathBuf::from("app.elf"),
+                    backend: None,
+                    machine: DEFAULT_TRICORE_MACHINE.to_string(),
+                    cpu: "tc37x".to_string(),
+                    timeout_ms: DEFAULT_TIMEOUT_MS,
+                    halt_symbol: "_halt".to_string(),
+                    gdb_port: None,
+                    gdb_target: None,
+                    gdb_bin: None,
+                    gdb_mode: GdbMode::Batch,
+                    sim_cmd: None,
+                    quiet: true,
+                })
+            );
+        }
     }
 
     #[test]
@@ -686,6 +759,7 @@ mod tests {
                 machine: Some("tc49x_board"),
                 cpu: Some("tc27x"),
                 timeout_ms: Some("2500"),
+                quiet: Some("1"),
                 ..RunnerEnv::default()
             },
         )
@@ -704,6 +778,7 @@ mod tests {
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
                 sim_cmd: None,
+                quiet: true,
             })
         );
 
@@ -711,6 +786,7 @@ mod tests {
             &s(&["app.elf"]),
             RunnerEnv {
                 gdb: Some("0"),
+                quiet: Some("false"),
                 ..RunnerEnv::default()
             },
         )
@@ -729,6 +805,7 @@ mod tests {
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
                 sim_cmd: None,
+                quiet: false,
             })
         );
 
@@ -754,6 +831,7 @@ mod tests {
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
                 sim_cmd: None,
+                quiet: false,
             })
         );
     }
@@ -789,6 +867,7 @@ mod tests {
                 gdb_bin: Some("/usr/bin/gdb-multiarch".to_string()),
                 gdb_mode: GdbMode::Interactive,
                 sim_cmd: None,
+                quiet: false,
             })
         );
 
@@ -815,6 +894,7 @@ mod tests {
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
                 sim_cmd: Some("tsim --cpu={cpu} {elf}".to_string()),
+                quiet: false,
             })
         );
     }
@@ -836,6 +916,17 @@ mod tests {
         );
         assert!(
             parse_args_with_env(&s(&["app.elf", "--machine", ""]), RunnerEnv::default()).is_err()
+        );
+        assert!(parse_args_with_env(&s(&["app.elf", "--quiet=1"]), RunnerEnv::default()).is_err());
+        assert!(
+            parse_args_with_env(
+                &s(&["app.elf"]),
+                RunnerEnv {
+                    quiet: Some("maybe"),
+                    ..RunnerEnv::default()
+                },
+            )
+            .is_err()
         );
     }
 

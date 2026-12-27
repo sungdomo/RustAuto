@@ -3,15 +3,21 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "rustauto_lock.h"
+
 typedef struct {
   char *buf;
   size_t size;
   size_t pos;
+  int (*emit)(int);
 } OutBuf;
 
 static void out_ch(OutBuf *o, char ch) {
-  if (o->pos + 1u < o->size)
+  if (o->emit) {
+    o->emit((unsigned char)ch);
+  } else if (o->pos + 1u < o->size) {
     o->buf[o->pos] = ch;
+  }
   ++o->pos;
 }
 
@@ -157,18 +163,17 @@ static void fmt_float(OutBuf *o, double val, int width, int prec, int left,
     out_pad(o, ' ', pad);
 }
 
-int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
-  OutBuf o = {buf, size, 0u};
+static int vformat_out(OutBuf *op, const char *fmt, va_list ap) {
   for (const char *p = fmt; *p != '\0'; ++p) {
     if (*p != '%') {
-      out_ch(&o, *p);
+      out_ch(op, *p);
       continue;
     }
     ++p;
     if (*p == '\0')
       break;
     if (*p == '%') {
-      out_ch(&o, '%');
+      out_ch(op, '%');
       continue;
     }
 
@@ -236,10 +241,10 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
       char ch = (char)va_arg(ap, int);
       int pad = width - 1;
       if (!left)
-        out_pad(&o, ' ', pad);
-      out_ch(&o, ch);
+        out_pad(op, ' ', pad);
+      out_ch(op, ch);
       if (left)
-        out_pad(&o, ' ', pad);
+        out_pad(op, ' ', pad);
       continue;
     }
     if (spec == 's') {
@@ -251,16 +256,16 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
         slen = prec;
       int pad = width - slen;
       if (!left)
-        out_pad(&o, ' ', pad);
+        out_pad(op, ' ', pad);
       for (int i = 0; i < slen; ++i)
-        out_ch(&o, s[i]);
+        out_ch(op, s[i]);
       if (left)
-        out_pad(&o, ' ', pad);
+        out_pad(op, ' ', pad);
       continue;
     }
     if (spec == 'f' || spec == 'F') {
       double dv = va_arg(ap, double);
-      fmt_float(&o, dv, width, prec, left, zero, plus, space, spec == 'F');
+      fmt_float(op, dv, width, prec, left, zero, plus, space, spec == 'F');
       continue;
     }
 
@@ -305,8 +310,8 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
       prefix_len = 2;
       n = fmt_hex(tmp, uval, 0);
     } else {
-      out_ch(&o, '%');
-      out_ch(&o, spec);
+      out_ch(op, '%');
+      out_ch(op, spec);
       continue;
     }
     int zprec = (prec > n) ? (prec - n) : 0;
@@ -319,24 +324,30 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
     int total = (sign ? 1 : 0) + prefix_len + zprec + n;
     int pad = width - total;
     if (!left && !zero)
-      out_pad(&o, ' ', pad);
+      out_pad(op, ' ', pad);
     if (sign)
-      out_ch(&o, sign);
+      out_ch(op, sign);
     for (int i = 0; i < prefix_len; ++i)
-      out_ch(&o, prefix[i]);
+      out_ch(op, prefix[i]);
     if (!left && zero)
-      out_pad(&o, '0', pad);
-    out_pad(&o, '0', zprec);
+      out_pad(op, '0', pad);
+    out_pad(op, '0', zprec);
     for (int i = n - 1; i >= 0; --i)
-      out_ch(&o, tmp[i]);
+      out_ch(op, tmp[i]);
     if (left)
-      out_pad(&o, ' ', pad);
+      out_pad(op, ' ', pad);
   }
+  return (int)op->pos;
+}
+
+int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
+  OutBuf o = {buf, size, 0u, NULL};
+  int ret = vformat_out(&o, fmt, ap);
   if (size > 0u) {
     size_t term = (o.pos < size) ? o.pos : (size - 1u);
     buf[term] = '\0';
   }
-  return (int)o.pos;
+  return ret;
 }
 
 int snprintf(char *buf, size_t size, const char *fmt, ...) {
@@ -359,7 +370,78 @@ int sprintf(char *buf, const char *fmt, ...) {
   return ret;
 }
 
-__attribute__((weak)) int _rustauto_putc(int c) { return c & 0xFF; }
+int vprintf(const char *fmt, va_list ap) {
+  OutBuf o = {NULL, 0u, 0u, _rustauto_putc};
+  return vformat_out(&o, fmt, ap);
+}
+
+int printf(const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  int ret = vprintf(fmt, ap);
+  va_end(ap);
+  return ret;
+}
+
+#if defined(__TRICORE__) || defined(__RH850__)
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(SEGGER_RTT_BUFFER_UP) == 24u, "SEGGER_RTT_BUFFER_UP must be 24 bytes on 32-bit targets");
+_Static_assert(sizeof(SEGGER_RTT_CB) == 48u, "SEGGER_RTT_CB must be 48 bytes on 32-bit targets");
+#endif
+#endif
+
+static char g_rtt_up_buf[RUSTAUTO_RTT_BUFFER_SIZE];
+static rustauto_spinlock_t g_rtt_lock = RUSTAUTO_SPINLOCK_INIT;
+
+SEGGER_RTT_CB _SEGGER_RTT = {
+    {'S', 'E', 'G', 'G', 'E', 'R', ' ', 'R', 'T', 'T', 0, 0, 0, 0, 0, 0},
+    1,
+    0,
+    {
+        {
+            "Terminal",
+            g_rtt_up_buf,
+            (uint32_t)sizeof(g_rtt_up_buf),
+            0u,
+            0u,
+            0u,
+        },
+    },
+};
+
+__attribute__((weak)) int _rustauto_putc(int c) {
+  unsigned char byte = (unsigned char)(c & 0xFF);
+  rustauto_spin_lock(&g_rtt_lock);
+
+  SEGGER_RTT_BUFFER_UP *up = &_SEGGER_RTT.aUp[0];
+  uint32_t size = up->SizeOfBuffer;
+  if (size > 1u && up->pBuffer != NULL) {
+    uint32_t wr = __atomic_load_n(&up->WrOff, __ATOMIC_RELAXED);
+    uint32_t rd = __atomic_load_n(&up->RdOff, __ATOMIC_ACQUIRE);
+    if (wr >= size)
+      wr = 0u;
+    if (rd >= size)
+      rd = 0u;
+
+    uint32_t next_wr = wr + 1u;
+    if (next_wr >= size)
+      next_wr = 0u;
+
+    /* Non-blocking drop-oldest mode: advance RdOff when full so firmware never stalls. */
+    if (next_wr == rd) {
+      uint32_t next_rd = rd + 1u;
+      if (next_rd >= size)
+        next_rd = 0u;
+      __atomic_store_n(&up->RdOff, next_rd, __ATOMIC_RELEASE);
+    }
+
+    up->pBuffer[wr] = (char)byte;
+    __atomic_store_n(&up->WrOff, next_wr, __ATOMIC_RELEASE);
+  }
+
+  rustauto_spin_unlock(&g_rtt_lock);
+  return (int)byte;
+}
 
 int putchar(int c) { return _rustauto_putc(c); }
 

@@ -121,7 +121,7 @@ check-patches: ## Verify upstream LLVM/Rust patch integrity and sync
 	done
 	@echo "Patch integrity and upstream sync checks passed."
 
-test-c-runtime-host: ## Build and run host C runtime allocator tests
+test-c-runtime-host: ## Build and run host C runtime allocator and RTT console tests
 	@mkdir -p build/c-runtime-host
 	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-Dmalloc=ra_malloc -Dcalloc=ra_calloc -Drealloc=ra_realloc -Dfree=ra_free \
@@ -133,6 +133,19 @@ test-c-runtime-host: ## Build and run host C runtime allocator tests
 	build/c-runtime-host/stdlib_alloc_overflow_test
 	$(HOST_CC) -O2 -Wall -Werror -pthread tests/runtime/stdlib_realloc_concurrency_test.c build/c-runtime-host/stdlib.o -o build/c-runtime-host/stdlib_realloc_concurrency_test
 	build/c-runtime-host/stdlib_realloc_concurrency_test
+	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
+		-Dvsnprintf=ra_vsnprintf -Dsnprintf=ra_snprintf -Dvsprintf=ra_vsprintf -Dsprintf=ra_sprintf \
+		-Dvprintf=ra_vprintf -Dprintf=ra_printf -Dputchar=ra_putchar -Dputs=ra_puts \
+		-c runtime/c/src/stdio.c -o build/c-runtime-host/stdio.o
+	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
+		-Dabort=ra_abort -Dexit=ra_exit -D_Exit=ra__Exit -Datexit=ra_atexit \
+		-D__assert_fail=ra_assert_fail -D__errno_location=ra_errno_location \
+		-D__rustauto_crt_start=ra_crt_start \
+		-c runtime/c/src/crt_start.c -o build/c-runtime-host/crt_start.o
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdio_rtt_test.c build/c-runtime-host/stdio.o build/c-runtime-host/crt_start.o -lm -o build/c-runtime-host/stdio_rtt_test
+	build/c-runtime-host/stdio_rtt_test
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdio_rtt_override_test.c build/c-runtime-host/stdio.o -lm -o build/c-runtime-host/stdio_rtt_override_test
+	build/c-runtime-host/stdio_rtt_override_test
 
 test-python-host: ## Run offline Python unittest suites (ELF32, HIL helpers, QEMU trace tailing, SBOM)
 	python3 -m unittest scripts/test_elf32_util.py

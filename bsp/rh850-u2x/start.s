@@ -174,6 +174,10 @@ _start:
 .endif
 
 	.globl _halt
+.ifdef RH850_CCRH
+	.globl __halt
+__halt:
+.endif
 _halt:
 	halt
 	jr _halt
@@ -199,6 +203,13 @@ _rustauto_release_secondary_cores:
 	jmp [r31]
 
 .ifdef RH850_CCRH
+	.weak __rustauto_putc
+	.p2align 2
+	.type __rustauto_putc,@function
+__rustauto_putc:
+	andi 0xFF, r6, r10
+	jmp [r31]
+
 	.weak _rust_main_pe1
 	.weak _rust_main_pe2
 	.weak _rust_main_pe3

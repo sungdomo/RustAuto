@@ -1,15 +1,36 @@
 #![no_std]
 #![no_main]
 
+use core::fmt::{self, Write};
 use core::hint::black_box;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-#[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    loop {
-        core::hint::spin_loop();
+unsafe extern "C" {
+    fn _rustauto_putc(c: i32) -> i32;
+    fn _halt() -> !;
+}
+
+struct RttConsole;
+
+impl Write for RttConsole {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for &b in s.as_bytes() {
+            // SAFETY: `_rustauto_putc` is a C runtime/BSP hook that writes one byte to the console.
+            unsafe {
+                _rustauto_putc(i32::from(b));
+            }
+        }
+        Ok(())
     }
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    let mut console = RttConsole;
+    let _ = writeln!(console, "PANIC: {info}");
+    // SAFETY: `_halt` is the BSP terminal halt symbol reached on fatal exit.
+    unsafe { _halt() }
 }
 
 static COUNTER: AtomicU32 = AtomicU32::new(10);

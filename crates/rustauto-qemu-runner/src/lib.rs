@@ -1,16 +1,18 @@
 pub mod external;
 pub mod gdb;
 
-use rustauto_elf::{EM_TRICORE, build_minimal_exec_elf32, validate_for_arch};
+use rustauto_elf::{
+    EM_TRICORE, build_minimal_exec_elf32, find_symbol_value_elf32, validate_for_arch,
+};
 use rustauto_targets::Architecture;
 use std::collections::hash_map::RandomState;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -124,6 +126,11 @@ pub const TRICORE_TESTBOARD_ENTRY: u32 = 0x8000_0000;
 pub const DEFAULT_TRICORE_CPU: &str = "tc37x";
 pub const DEFAULT_TRICORE_MACHINE: &str = "tricore_testboard";
 pub const DEFAULT_GDB_PORT: u16 = 1234;
+pub const SEGGER_RTT_SYMBOL: &str = "_SEGGER_RTT";
+const SEGGER_RTT_MAGIC: &[u8; 10] = b"SEGGER RTT";
+const SEGGER_RTT_CB_SIZE_32: usize = 48;
+const MAX_RTT_BUFFER_SIZE: u32 = 64 * 1024;
+const MAX_QMP_EVENT_LINES: usize = 64;
 const MAX_TRACE_LOG_BYTES: u64 = 32 * 1024 * 1024;
 const TRACE_READ_CHUNK_BYTES: usize = 64 * 1024;
 const ENTRY_PC_MARKER: &str = "PC: 80000000";
@@ -224,6 +231,211 @@ pub struct QemuTraceResult {
     pub raw_log: String,
     pub pc_visited_entry: bool,
     pub d2_value: Option<u32>,
+    pub console_output: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RttControlBlock32 {
+    max_num_up_buffers: i32,
+    max_num_down_buffers: i32,
+    up_p_buffer: u32,
+    up_size: u32,
+    up_wr_off: u32,
+    up_rd_off: u32,
+}
+
+impl RttControlBlock32 {
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < SEGGER_RTT_CB_SIZE_32 {
+            return None;
+        }
+        if &bytes[..SEGGER_RTT_MAGIC.len()] != SEGGER_RTT_MAGIC {
+            return None;
+        }
+        let max_num_up_buffers = i32::from_le_bytes(bytes[16..20].try_into().ok()?);
+        let max_num_down_buffers = i32::from_le_bytes(bytes[20..24].try_into().ok()?);
+        if max_num_up_buffers < 1 || max_num_down_buffers < 0 {
+            return None;
+        }
+        let up_p_buffer = u32::from_le_bytes(bytes[28..32].try_into().ok()?);
+        let up_size = u32::from_le_bytes(bytes[32..36].try_into().ok()?);
+        let up_wr_off = u32::from_le_bytes(bytes[36..40].try_into().ok()?);
+        let up_rd_off = u32::from_le_bytes(bytes[40..44].try_into().ok()?);
+        if up_p_buffer == 0 || up_size <= 1 || up_size > MAX_RTT_BUFFER_SIZE {
+            return None;
+        }
+        if up_wr_off >= up_size || up_rd_off >= up_size {
+            return None;
+        }
+        Some(Self {
+            max_num_up_buffers,
+            max_num_down_buffers,
+            up_p_buffer,
+            up_size,
+            up_wr_off,
+            up_rd_off,
+        })
+    }
+}
+
+#[derive(Default)]
+struct RttStreamState {
+    host_rd_off: Option<u32>,
+    last_target_rd_off: Option<u32>,
+}
+
+impl RttStreamState {
+    fn drain_with<F>(&mut self, cb: &RttControlBlock32, mut read_mem: F) -> Vec<u8>
+    where
+        F: FnMut(u32, usize) -> Option<Vec<u8>>,
+    {
+        if self.host_rd_off.is_none() || self.last_target_rd_off != Some(cb.up_rd_off) {
+            self.host_rd_off = Some(cb.up_rd_off);
+            self.last_target_rd_off = Some(cb.up_rd_off);
+        }
+        let rd = self.host_rd_off.unwrap_or(cb.up_rd_off);
+        let wr = cb.up_wr_off;
+        if rd == wr {
+            return Vec::new();
+        }
+
+        let mut out = Vec::new();
+        if wr > rd {
+            let Some(start) = cb.up_p_buffer.checked_add(rd) else {
+                return Vec::new();
+            };
+            let len = (wr - rd) as usize;
+            let Some(chunk) = read_mem(start, len) else {
+                return Vec::new();
+            };
+            out.extend_from_slice(&chunk);
+        } else {
+            let Some(tail_start) = cb.up_p_buffer.checked_add(rd) else {
+                return Vec::new();
+            };
+            let tail_len = (cb.up_size - rd) as usize;
+            let Some(tail) = read_mem(tail_start, tail_len) else {
+                return Vec::new();
+            };
+            out.extend_from_slice(&tail);
+            if wr > 0 {
+                let Some(head) = read_mem(cb.up_p_buffer, wr as usize) else {
+                    return Vec::new();
+                };
+                out.extend_from_slice(&head);
+            }
+        }
+        self.host_rd_off = Some(wr);
+        out
+    }
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+struct QmpSession {
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    dump_path: PathBuf,
+}
+
+impl QmpSession {
+    fn handshake(mut stdin: ChildStdin, stdout: ChildStdout, dump_path: PathBuf) -> Option<Self> {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 || !line.contains("QMP") {
+            return None;
+        }
+        stdin
+            .write_all(b"{\"execute\":\"qmp_capabilities\"}\n")
+            .ok()?;
+        stdin.flush().ok()?;
+        let mut session = Self {
+            stdin,
+            stdout: reader,
+            dump_path,
+        };
+        if !session.wait_for_return() {
+            return None;
+        }
+        Some(session)
+    }
+
+    fn wait_for_return(&mut self) -> bool {
+        let mut line = String::new();
+        for _ in 0..MAX_QMP_EVENT_LINES {
+            line.clear();
+            match self.stdout.read_line(&mut line) {
+                Ok(0) | Err(_) => return false,
+                Ok(_) => {
+                    if line.contains("\"return\"") {
+                        return true;
+                    }
+                    if line.contains("\"error\"") {
+                        return false;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn read_phys_mem(&mut self, addr: u32, size: usize) -> Option<Vec<u8>> {
+        if size == 0 {
+            return Some(Vec::new());
+        }
+        let path_str = self.dump_path.to_string_lossy();
+        let escaped = escape_json_str(&path_str);
+        let cmd = format!(
+            "{{\"execute\":\"pmemsave\",\"arguments\":{{\"val\":{addr},\"size\":{size},\"filename\":\"{escaped}\"}}}}\n"
+        );
+        self.stdin.write_all(cmd.as_bytes()).ok()?;
+        self.stdin.flush().ok()?;
+        if !self.wait_for_return() {
+            return None;
+        }
+        let data = fs::read(&self.dump_path).ok()?;
+        if data.len() < size {
+            return None;
+        }
+        Some(data[..size].to_vec())
+    }
+}
+
+fn poll_rtt_console(
+    qmp: &mut QmpSession,
+    rtt_addr: u32,
+    state: &mut RttStreamState,
+    console_output: &mut String,
+    stream_to: &mut Option<&mut dyn Write>,
+) {
+    let Some(cb_bytes) = qmp.read_phys_mem(rtt_addr, SEGGER_RTT_CB_SIZE_32) else {
+        return;
+    };
+    let Some(cb) = RttControlBlock32::parse(&cb_bytes) else {
+        return;
+    };
+    let bytes = state.drain_with(&cb, |addr, len| qmp.read_phys_mem(addr, len));
+    if bytes.is_empty() {
+        return;
+    }
+    if let Some(writer) = stream_to.as_deref_mut() {
+        let _ = writer.write_all(&bytes);
+        let _ = writer.flush();
+    }
+    console_output.push_str(&String::from_utf8_lossy(&bytes));
 }
 
 /// Builds a minimal TriCore TC1.6.2 ELF32 smoke image loaded at 0x8000_0000:
@@ -259,7 +471,15 @@ pub fn run_tricore_elf_smoke_at(
     stop_pc: Option<u32>,
     timeout_ms: u64,
 ) -> Result<QemuTraceResult, String> {
-    run_tricore_elf_smoke_for_machine(elf_bytes, DEFAULT_TRICORE_MACHINE, cpu, stop_pc, timeout_ms)
+    run_tricore_elf_for_machine_with_rtt(
+        elf_bytes,
+        DEFAULT_TRICORE_MACHINE,
+        cpu,
+        stop_pc,
+        timeout_ms,
+        true,
+        None,
+    )
 }
 
 pub fn run_tricore_elf_smoke_for_machine(
@@ -269,25 +489,66 @@ pub fn run_tricore_elf_smoke_for_machine(
     stop_pc: Option<u32>,
     timeout_ms: u64,
 ) -> Result<QemuTraceResult, String> {
+    run_tricore_elf_for_machine_with_rtt(elf_bytes, machine, cpu, stop_pc, timeout_ms, true, None)
+}
+
+pub fn run_tricore_elf_with_rtt(
+    elf_bytes: &[u8],
+    cpu: &str,
+    stop_pc: Option<u32>,
+    timeout_ms: u64,
+    capture_rtt: bool,
+    stream_to: Option<&mut dyn Write>,
+) -> Result<QemuTraceResult, String> {
+    run_tricore_elf_for_machine_with_rtt(
+        elf_bytes,
+        DEFAULT_TRICORE_MACHINE,
+        cpu,
+        stop_pc,
+        timeout_ms,
+        capture_rtt,
+        stream_to,
+    )
+}
+
+pub fn run_tricore_elf_for_machine_with_rtt(
+    elf_bytes: &[u8],
+    machine: &str,
+    cpu: &str,
+    stop_pc: Option<u32>,
+    timeout_ms: u64,
+    capture_rtt: bool,
+    mut stream_to: Option<&mut dyn Write>,
+) -> Result<QemuTraceResult, String> {
     validate_for_arch(elf_bytes, Architecture::TriCore)?;
+
+    let rtt_addr = if capture_rtt {
+        find_symbol_value_elf32(elf_bytes, SEGGER_RTT_SYMBOL).unwrap_or_default()
+    } else {
+        None
+    };
 
     let temp_dir = PrivateTempDir::new("rustauto-qemu")?;
     let elf_path = temp_dir.path().join("image.elf");
     let log_path = temp_dir.path().join("qemu.log");
+    let rtt_dump_path = temp_dir.path().join("rtt.bin");
 
     write_private_file(&elf_path, elf_bytes)
         .map_err(|e| format!("failed to write temp ELF {}: {e}", elf_path.display()))?;
 
     let qemu_bin = qemu_tricore_bin();
-    let mut child = Command::new(&qemu_bin)
-        .arg("-M")
+    let mut cmd = Command::new(&qemu_bin);
+    cmd.arg("-M")
         .arg(machine)
         .arg("-cpu")
         .arg(cpu)
-        .arg("-nographic")
-        .arg("-monitor")
-        .arg("none")
-        .arg("-serial")
+        .arg("-nographic");
+    if rtt_addr.is_some() {
+        cmd.arg("-qmp").arg("stdio");
+    } else {
+        cmd.arg("-monitor").arg("none");
+    }
+    cmd.arg("-serial")
         .arg("none")
         .arg("-d")
         .arg("cpu")
@@ -295,15 +556,29 @@ pub fn run_tricore_elf_smoke_for_machine(
         .arg(&log_path)
         .arg("-kernel")
         .arg(&elf_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            format!(
-                "failed to spawn {qemu_bin}: {e} (install qemu-system-misc or set RUSTAUTO_QEMU_BIN)"
-            )
-        })?;
+        .stderr(Stdio::piped());
+    if rtt_addr.is_some() {
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null()).stdout(Stdio::null());
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "failed to spawn {qemu_bin}: {e} (install qemu-system-misc or set RUSTAUTO_QEMU_BIN)"
+        )
+    })?;
+
+    let mut qmp = if rtt_addr.is_some() {
+        match (child.stdin.take(), child.stdout.take()) {
+            (Some(stdin), Some(stdout)) => QmpSession::handshake(stdin, stdout, rtt_dump_path),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let mut rtt_state = RttStreamState::default();
+    let mut console_output = String::new();
 
     let start = Instant::now();
     let deadline = Duration::from_millis(timeout_ms);
@@ -317,6 +592,15 @@ pub fn run_tricore_elf_smoke_for_machine(
             ));
         }
         tailer.drain(&log_path);
+        if let (Some(addr), Some(session)) = (rtt_addr, qmp.as_mut()) {
+            poll_rtt_console(
+                session,
+                addr,
+                &mut rtt_state,
+                &mut console_output,
+                &mut stream_to,
+            );
+        }
         if (stop_pc.is_some() && tailer.d2_value().is_some())
             || tailer.bytes_read() >= MAX_TRACE_LOG_BYTES
         {
@@ -324,6 +608,17 @@ pub fn run_tricore_elf_smoke_for_machine(
         }
         thread::sleep(Duration::from_millis(25));
     }
+
+    if let (Some(addr), Some(session)) = (rtt_addr, qmp.as_mut()) {
+        poll_rtt_console(
+            session,
+            addr,
+            &mut rtt_state,
+            &mut console_output,
+            &mut stream_to,
+        );
+    }
+    drop(qmp);
 
     let _ = child.kill();
     let _ = child.wait();
@@ -341,6 +636,7 @@ pub fn run_tricore_elf_smoke_for_machine(
         raw_log,
         pc_visited_entry,
         d2_value,
+        console_output,
     })
 }
 
@@ -1290,5 +1586,296 @@ GPR D00: d0006ff4 00000000 000000ff\n";
         write_private_file(&rh850_path, &rh850_elf).unwrap();
         let err = run_tricore_elf_gdb(&rh850_path, "tc37x", DEFAULT_GDB_PORT).unwrap_err();
         assert!(err.contains("e_machine mismatch"), "{err}");
+    }
+
+    fn encode_rtt_cb(p_buf: u32, size: u32, wr: u32, rd: u32) -> [u8; SEGGER_RTT_CB_SIZE_32] {
+        let mut cb = [0u8; SEGGER_RTT_CB_SIZE_32];
+        cb[..10].copy_from_slice(SEGGER_RTT_MAGIC);
+        cb[16..20].copy_from_slice(&1i32.to_le_bytes());
+        cb[20..24].copy_from_slice(&0i32.to_le_bytes());
+        cb[24..28].copy_from_slice(&0x8000_1000u32.to_le_bytes());
+        cb[28..32].copy_from_slice(&p_buf.to_le_bytes());
+        cb[32..36].copy_from_slice(&size.to_le_bytes());
+        cb[36..40].copy_from_slice(&wr.to_le_bytes());
+        cb[40..44].copy_from_slice(&rd.to_le_bytes());
+        cb[44..48].copy_from_slice(&0u32.to_le_bytes());
+        cb
+    }
+
+    #[test]
+    fn rtt_control_block_parse_and_stream_wraparound() {
+        let mut bad = encode_rtt_cb(0xD000_2000, 16, 4, 0);
+        bad[0] = b'X';
+        assert!(RttControlBlock32::parse(&bad).is_none());
+
+        // Out-of-range WrOff rejected
+        let oob = encode_rtt_cb(0xD000_2000, 16, 16, 0);
+        assert!(RttControlBlock32::parse(&oob).is_none());
+
+        let base = 0xD000_2000u32;
+        let mut ram = [0u8; 16];
+        let mut state = RttStreamState::default();
+
+        // Write "demo=42\n" (8 bytes at 0..8)
+        ram[0..8].copy_from_slice(b"demo=42\n");
+        let cb1 = RttControlBlock32::parse(&encode_rtt_cb(base, 16, 8, 0)).unwrap();
+        let got1 = state.drain_with(&cb1, |addr, len| {
+            let off = (addr - base) as usize;
+            Some(ram[off..off + len].to_vec())
+        });
+        assert_eq!(got1, b"demo=42\n");
+
+        // Second poll with no new bytes returns empty
+        let got_empty = state.drain_with(&cb1, |addr, len| {
+            let off = (addr - base) as usize;
+            Some(ram[off..off + len].to_vec())
+        });
+        assert!(got_empty.is_empty());
+
+        // Wraparound write: "panic!\n" across 8..15 -> 0..0 (wr=15, then wrap to 4)
+        ram[8..16].copy_from_slice(b"12345678");
+        ram[0..4].copy_from_slice(b"ABCD");
+        let cb2 = RttControlBlock32::parse(&encode_rtt_cb(base, 16, 4, 0)).unwrap();
+        let got2 = state.drain_with(&cb2, |addr, len| {
+            let off = (addr - base) as usize;
+            Some(ram[off..off + len].to_vec())
+        });
+        assert_eq!(got2, b"12345678ABCD");
+
+        // Target drop-oldest overwrite advances target RdOff -> host resyncs to new RdOff
+        ram[6..16].copy_from_slice(b"0123456789");
+        ram[0..5].copy_from_slice(b"hello");
+        let cb3 = RttControlBlock32::parse(&encode_rtt_cb(base, 16, 5, 6)).unwrap();
+        let got3 = state.drain_with(&cb3, |addr, len| {
+            let off = (addr - base) as usize;
+            Some(ram[off..off + len].to_vec())
+        });
+        assert_eq!(got3, b"0123456789hello");
+    }
+
+    #[cfg(unix)]
+    fn build_tricore_elf_with_rtt_symbol(rtt_addr: u32, halt_addr: u32) -> Vec<u8> {
+        let code: [u8; 6] = [0x00, 0x00, 0x82, 0x52, 0x3c, 0x00];
+        let shstr = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
+        let mut strtab = vec![0u8];
+        let mut symtab = vec![0u8; 16]; // STN_UNDEF
+        for (name, val, shndx) in [
+            ("_halt", halt_addr, 1u16),
+            (SEGGER_RTT_SYMBOL, rtt_addr, 1u16),
+        ] {
+            let name_off = strtab.len() as u32;
+            strtab.extend_from_slice(name.as_bytes());
+            strtab.push(0);
+            symtab.extend_from_slice(&name_off.to_le_bytes());
+            symtab.extend_from_slice(&val.to_le_bytes());
+            symtab.extend_from_slice(&48u32.to_le_bytes());
+            symtab.push((1 << 4) | 1); // STB_GLOBAL | STT_OBJECT
+            symtab.push(0);
+            symtab.extend_from_slice(&shndx.to_le_bytes());
+        }
+
+        let mut buf = vec![0u8; 0x100];
+        let text_off = buf.len() as u32;
+        buf.extend_from_slice(&code);
+        let sym_off = buf.len() as u32;
+        buf.extend_from_slice(&symtab);
+        let str_off = buf.len() as u32;
+        buf.extend_from_slice(&strtab);
+        let shstr_off = buf.len() as u32;
+        buf.extend_from_slice(shstr);
+        let shoff = buf.len() as u32;
+
+        let push_sh = |b: &mut Vec<u8>,
+                       name: u32,
+                       ty: u32,
+                       flags: u32,
+                       addr: u32,
+                       off: u32,
+                       sz: u32,
+                       link: u32,
+                       info: u32,
+                       entsz: u32| {
+            for w in [name, ty, flags, addr, off, sz, link, info, 4, entsz] {
+                b.extend_from_slice(&w.to_le_bytes());
+            }
+        };
+        push_sh(&mut buf, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        push_sh(
+            &mut buf,
+            1,
+            1,
+            6,
+            TRICORE_TESTBOARD_ENTRY,
+            text_off,
+            code.len() as u32,
+            0,
+            0,
+            0,
+        );
+        push_sh(&mut buf, 7, 2, 0, 0, sym_off, symtab.len() as u32, 3, 1, 16);
+        push_sh(&mut buf, 15, 3, 0, 0, str_off, strtab.len() as u32, 0, 0, 0);
+        push_sh(
+            &mut buf,
+            23,
+            3,
+            0,
+            0,
+            shstr_off,
+            shstr.len() as u32,
+            0,
+            0,
+            0,
+        );
+
+        buf[0..16].copy_from_slice(&[0x7F, b'E', b'L', b'F', 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        buf[18..20].copy_from_slice(&EM_TRICORE.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[24..28].copy_from_slice(&TRICORE_TESTBOARD_ENTRY.to_le_bytes());
+        buf[28..32].copy_from_slice(&52u32.to_le_bytes()); // e_phoff
+        buf[32..36].copy_from_slice(&shoff.to_le_bytes());
+        buf[36..40].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        buf[40..42].copy_from_slice(&52u16.to_le_bytes());
+        buf[42..44].copy_from_slice(&32u16.to_le_bytes());
+        buf[44..46].copy_from_slice(&1u16.to_le_bytes());
+        buf[46..48].copy_from_slice(&40u16.to_le_bytes());
+        buf[48..50].copy_from_slice(&5u16.to_le_bytes());
+        buf[50..52].copy_from_slice(&4u16.to_le_bytes());
+
+        // PT_LOAD
+        let ph = [
+            1u32,
+            text_off,
+            TRICORE_TESTBOARD_ENTRY,
+            TRICORE_TESTBOARD_ENTRY,
+            code.len() as u32,
+            code.len() as u32,
+            5,
+            0x100,
+        ];
+        for (i, w) in ph.iter().enumerate() {
+            buf[52 + i * 4..56 + i * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        buf
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_qemu_qmp_streams_rtt_console_and_respects_quiet() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD_ENV: &str = "RUSTAUTO_MOCK_QMP_CHILD";
+        const MOCK_BIN_ENV: &str = "RUSTAUTO_MOCK_QMP_BIN";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let mock_bin = std::env::var(MOCK_BIN_ENV).expect("missing mock bin env");
+            // SAFETY: single-threaded child process spawned solely for this test.
+            unsafe {
+                std::env::set_var("RUSTAUTO_QEMU_BIN", &mock_bin);
+            }
+            let rtt_addr = 0xD000_0100u32;
+            let halt_addr = 0x8000_0004u32;
+            let elf = build_tricore_elf_with_rtt_symbol(rtt_addr, halt_addr);
+            assert_eq!(
+                find_symbol_value_elf32(&elf, SEGGER_RTT_SYMBOL).unwrap(),
+                Some(rtt_addr)
+            );
+
+            // 1. Streaming enabled: captures "demo=42\n" and d2=66
+            let mut streamed = Vec::new();
+            let res = run_tricore_elf_with_rtt(
+                &elf,
+                "tc37x",
+                Some(halt_addr),
+                2000,
+                true,
+                Some(&mut streamed),
+            )
+            .expect("mock QMP run failed");
+            assert!(res.pc_visited_entry);
+            assert_eq!(res.d2_value, Some(66));
+            assert_eq!(res.console_output, "demo=42\n");
+            assert_eq!(streamed, b"demo=42\n");
+
+            // 2. Quiet mode (capture_rtt=false): no console output, d2=66 still works
+            let quiet_res =
+                run_tricore_elf_with_rtt(&elf, "tc37x", Some(halt_addr), 2000, false, None)
+                    .expect("mock quiet run failed");
+            assert_eq!(quiet_res.d2_value, Some(66));
+            assert!(quiet_res.console_output.is_empty());
+            return;
+        }
+
+        let temp_dir = PrivateTempDir::new("rustauto-mock-qmp").unwrap();
+        let mock_path = temp_dir.path().join("mock-qemu.py");
+        let mock_script = r#"#!/usr/bin/env python3
+import json, struct, sys, time
+
+args = sys.argv[1:]
+log_path = args[args.index("-D") + 1]
+use_qmp = "-qmp" in args
+
+with open(log_path, "w", encoding="utf-8") as lf:
+    lf.write("PC: 80000000 PSW: 00000b80 ICR: 00000000\n")
+    lf.write("PC: 80000004 PSW: 00000b80 ICR: 00000000\n")
+    lf.write("GPR D00: 00000000 00000000 00000042 00000000\n")
+    lf.flush()
+
+rtt_addr = 0xD0000100
+buf_addr = 0xD0000200
+msg = b"demo=42\n"
+cb = bytearray(48)
+cb[0:10] = b"SEGGER RTT"
+struct.pack_into("<iiIIIIII", cb, 16, 1, 0, 0x80001000, buf_addr, 1024, len(msg), 0, 0)
+ram = bytearray(1024)
+ram[0:len(msg)] = msg
+
+if use_qmp:
+    sys.stdout.write(json.dumps({"QMP": {"version": {"qemu": {"major": 8}}}}) + "\n")
+    sys.stdout.flush()
+    for raw in sys.stdin:
+        req = json.loads(raw)
+        cmd = req.get("execute")
+        if cmd == "qmp_capabilities":
+            sys.stdout.write('{"return": {}}\n')
+            sys.stdout.flush()
+        elif cmd == "pmemsave":
+            a = req["arguments"]
+            val, size, fn = a["val"], a["size"], a["filename"]
+            if val == rtt_addr:
+                data = bytes(cb[:size])
+            elif buf_addr <= val < buf_addr + len(ram):
+                off = val - buf_addr
+                data = bytes(ram[off:off + size])
+            else:
+                data = b"\x00" * size
+            with open(fn, "wb") as f:
+                f.write(data)
+            sys.stdout.write('{"return": {}}\n')
+            sys.stdout.flush()
+else:
+    time.sleep(5)
+"#;
+        write_private_file(&mock_path, mock_script.as_bytes()).unwrap();
+        let mut perms = fs::metadata(&mock_path).unwrap().permissions();
+        perms.set_mode(0o700);
+        fs::set_permissions(&mock_path, perms).unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let output = Command::new(exe)
+            .arg("--exact")
+            .arg("tests::mock_qemu_qmp_streams_rtt_console_and_respects_quiet")
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1")
+            .env(MOCK_BIN_ENV, &mock_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mock QMP child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
