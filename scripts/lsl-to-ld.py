@@ -3,36 +3,52 @@
 GNU linker scripts (.ld) for Infineon AURIX TriCore.
 
 Supported LSL constructs:
-  - include "<file>" (resolved across file dir, input dir, and -I search paths)
+  - C preprocessor directives (#define, #undef, #ifdef, #ifndef, #if, #elif,
+    #else, #endif, #include, #error) and CLI -D NAME[=VALUE] macro definitions
+  - include "<file>" (resolved across file dir, input dir, and -I search paths
+    with strict root sandboxing)
+  - architecture <name> [extends|: <base>] { ... }
+  - processor <name> { ... }
   - derivative <name> [: <base>] { ... }
+  - core <name> { ... }
   - memory <name> { mau = 8; size = <N[K|M|G]>; type = rom|ram; map (...); }
+  - section_setup [<space>] {
+      copytable (...);
+      vector_table "<name>" (...);
+      reserved ...;
+      stack / csa / heap ...;
+      checksum ...;
+    }
   - section_layout <space> {
       group [<name>] (ordered, run_addr = mem:<m>|<addr>,
           load_addr = mem:<m>, align = <N>, size = <N>, fill [= <N>],
           reserved, copy, nocopy) {
-        select "<pattern>";
+        select [[attr]] "<pattern>" | ("<p1>", "<p2>", ...);
+        checksum ...;
         group ... { ... }   // recursive nested groups
       }
     }
-  - stack <name> (size = <N[K|M]>, align = <N>, mem = mem:<m>);
-  - csa <name> (size = <N[K|M]>, align = <N>, mem = mem:<m>);
-  - heap <name> (size = <N[K|M]>, align = <N>, mem = mem:<m>);
+  - stack <name> (size|min_size = <N[K|M]>, align = <N>, mem = mem:<m>);
+  - csa <name> (size|min_size = <N[K|M]>, align = <N>, mem = mem:<m>);
+  - heap <name> (size|min_size = <N[K|M]>, align = <N>, mem = mem:<m>);
+  - checksum <name> (algorithm = crc32|crc32c|crc16|..., start = ..., end = ...);
   - entry "<sym>";
 
-Unsupported LSL constructs (e.g. section_setup, contiguous, priority,
-preprocessor directives) emit structured file:line diagnostics and fail with a
+Unsupported LSL constructs (e.g. contiguous, priority, unknown directives or
+checksum algorithms) emit structured file:line diagnostics and fail with a
 non-zero exit code unless --allow-unsupported is specified.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -61,6 +77,14 @@ class LslParseError(ValueError):
 
 
 @dataclass(frozen=True)
+class SourceLine:
+    text: str
+    file: str
+    line: int
+    base_dir: Path | None = None
+
+
+@dataclass(frozen=True)
 class Token:
     kind: str  # "IDENT", "STRING", "NUMBER", "PUNCT", "PREPROC", "EOF"
     value: str
@@ -79,6 +103,71 @@ class MemoryRegion:
     @property
     def flags(self) -> str:
         return "rx" if self.kind == "rom" else "rwx"
+
+
+@dataclass
+class BusMapping:
+    name: str
+    dest: str | None = None
+    src_offset: int | None = None
+    dest_offset: int | None = None
+    size: int | None = None
+    core: str | None = None
+
+
+@dataclass
+class CoreDef:
+    name: str
+    architecture: str | None = None
+    space_id_offset: int | None = None
+    copytable_space: str | None = None
+    imports: list[str] = field(default_factory=list)
+
+
+@dataclass
+class CopyTableEntry:
+    symbol: str
+    spaces: list[str] = field(default_factory=list)
+
+
+@dataclass
+class CopyTableConfig:
+    align: int = 4
+    dest: str | None = None
+    tables: list[CopyTableEntry] = field(default_factory=list)
+
+
+@dataclass
+class VectorTableDef:
+    name: str
+    size: int | None = None
+    vector_size: int | None = None
+    run_addr: int | None = None
+    run_mem: str | None = None
+    align: int | None = None
+    template: str | None = None
+    core_idx: str | None = None
+    source_file: str = "<input>"
+    source_line: int = 1
+
+
+@dataclass
+class ChecksumDef:
+    name: str
+    algorithm: str
+    start: int | str
+    end: int | str
+    symbol: str
+    width_bytes: int
+    run_mem: str | None = None
+    run_addr: int | None = None
+    align: int = 4
+    fill: int = 0xFF
+    byteorder: str = "little"
+    invert: bool = False
+    exclude_self: bool = True
+    source_file: str = "<input>"
+    source_line: int = 1
 
 
 @dataclass
@@ -108,6 +197,7 @@ class SpecialBlock:
     size: int
     align: int = 8
     mem: str | None = None
+    core_idx: str | None = None
 
 
 @dataclass
@@ -117,14 +207,23 @@ class LslModel:
     groups: list[SectionGroup] = field(default_factory=list)
     group_tree: list[SectionGroup] = field(default_factory=list)
     specials: list[SpecialBlock] = field(default_factory=list)
+    architectures: list[str] = field(default_factory=list)
+    processors: dict[str, str | None] = field(default_factory=dict)
+    cores: list[CoreDef] = field(default_factory=list)
+    bus_mappings: list[BusMapping] = field(default_factory=list)
+    copytable: CopyTableConfig | None = None
+    vector_tables: list[VectorTableDef] = field(default_factory=list)
+    checksums: list[ChecksumDef] = field(default_factory=list)
     diagnostics: list[Diagnostic] = field(default_factory=list)
 
 
-def parse_size(raw: str) -> int:
-    s = raw.strip().rstrip(";").strip()
-    m = re.fullmatch(r"(0[xX][0-9a-fA-F]+|\d+)\s*([kKmMgG])?", s)
+_SIZE_LITERAL_RE = re.compile(r"(0[xX][0-9a-fA-F]+|\d+)\s*([kKmMgG])?")
+
+
+def _parse_single_size_literal(s: str) -> int:
+    m = _SIZE_LITERAL_RE.fullmatch(s)
     if not m:
-        raise ValueError(f"Unsupported LSL size/address literal: {raw!r}")
+        raise ValueError(f"Unsupported LSL size/address literal: {s!r}")
     val = int(m.group(1), 0)
     unit = (m.group(2) or "").lower()
     if unit == "k":
@@ -136,9 +235,239 @@ def parse_size(raw: str) -> int:
     return val
 
 
+def _eval_int_expr(expr: str, *, allow_size_suffix: bool = False) -> int:
+    """Safely evaluate a constant integer expression (used for #if and size/align)."""
+    toks: list[tuple[str, str]] = []
+    i = 0
+    n = len(expr)
+    two_char_ops = ("<<", ">>", "<=", ">=", "==", "!=", "&&", "||")
+    one_char_ops = set("()+-*/%&|^~!<>=?:")
+    while i < n:
+        ch = expr[i]
+        if ch in " \t\r\f\v":
+            i += 1
+            continue
+        if ch.isdigit():
+            start = i
+            if ch == "0" and i + 1 < n and expr[i + 1] in "xX":
+                i += 2
+                if i >= n or expr[i] not in "0123456789abcdefABCDEF":
+                    raise ValueError(f"Malformed hex literal in expression: {expr!r}")
+                while i < n and expr[i] in "0123456789abcdefABCDEF":
+                    i += 1
+            else:
+                while i < n and expr[i].isdigit():
+                    i += 1
+            if allow_size_suffix and i < n and expr[i] in "kKmMgG" and (
+                i + 1 == n or not (expr[i + 1].isalnum() or expr[i + 1] == "_")
+            ):
+                i += 1
+            else:
+                while i < n and expr[i] in "uUlL":
+                    i += 1
+            toks.append(("NUM", expr[start:i]))
+            continue
+        if i + 1 < n and expr[i : i + 2] in two_char_ops:
+            toks.append(("OP", expr[i : i + 2]))
+            i += 2
+            continue
+        if ch in one_char_ops:
+            toks.append(("OP", ch))
+            i += 1
+            continue
+        raise ValueError(f"Unsupported token {ch!r} in constant expression: {expr!r}")
+
+    if not toks:
+        raise ValueError(f"Empty constant expression: {expr!r}")
+
+    pos = 0
+
+    def peek() -> tuple[str, str] | None:
+        return toks[pos] if pos < len(toks) else None
+
+    def consume() -> tuple[str, str]:
+        nonlocal pos
+        t = toks[pos]
+        pos += 1
+        return t
+
+    def parse_ternary() -> int:
+        cond = parse_lor()
+        if peek() == ("OP", "?"):
+            consume()
+            t_val = parse_ternary()
+            if peek() != ("OP", ":"):
+                raise ValueError(f"Expected ':' in ternary expression: {expr!r}")
+            consume()
+            f_val = parse_ternary()
+            return t_val if cond != 0 else f_val
+        return cond
+
+    def parse_lor() -> int:
+        left = parse_land()
+        while peek() == ("OP", "||"):
+            consume()
+            right = parse_land()
+            left = 1 if (left != 0 or right != 0) else 0
+        return left
+
+    def parse_land() -> int:
+        left = parse_bor()
+        while peek() == ("OP", "&&"):
+            consume()
+            right = parse_bor()
+            left = 1 if (left != 0 and right != 0) else 0
+        return left
+
+    def parse_bor() -> int:
+        left = parse_bxor()
+        while peek() == ("OP", "|"):
+            consume()
+            left = left | parse_bxor()
+        return left
+
+    def parse_bxor() -> int:
+        left = parse_band()
+        while peek() == ("OP", "^"):
+            consume()
+            left = left ^ parse_band()
+        return left
+
+    def parse_band() -> int:
+        left = parse_eq()
+        while peek() == ("OP", "&"):
+            consume()
+            left = left & parse_eq()
+        return left
+
+    def parse_eq() -> int:
+        left = parse_rel()
+        while peek() in (("OP", "=="), ("OP", "!=")):
+            op = consume()[1]
+            right = parse_rel()
+            left = int(left == right) if op == "==" else int(left != right)
+        return left
+
+    def parse_rel() -> int:
+        left = parse_shift()
+        while peek() in (("OP", "<"), ("OP", "<="), ("OP", ">"), ("OP", ">=")):
+            op = consume()[1]
+            right = parse_shift()
+            if op == "<":
+                left = int(left < right)
+            elif op == "<=":
+                left = int(left <= right)
+            elif op == ">":
+                left = int(left > right)
+            else:
+                left = int(left >= right)
+        return left
+
+    def parse_shift() -> int:
+        left = parse_add()
+        while peek() in (("OP", "<<"), ("OP", ">>")):
+            op = consume()[1]
+            right = parse_add()
+            if right < 0:
+                raise ValueError(f"Negative shift count in expression: {expr!r}")
+            left = (left << right) if op == "<<" else (left >> right)
+        return left
+
+    def parse_add() -> int:
+        left = parse_mul()
+        while peek() in (("OP", "+"), ("OP", "-")):
+            op = consume()[1]
+            right = parse_mul()
+            left = (left + right) if op == "+" else (left - right)
+        return left
+
+    def parse_mul() -> int:
+        left = parse_unary()
+        while peek() in (("OP", "*"), ("OP", "/"), ("OP", "%")):
+            op = consume()[1]
+            right = parse_unary()
+            if op == "*":
+                left *= right
+            else:
+                if right == 0:
+                    raise ValueError(f"Division by zero in expression: {expr!r}")
+                left = int(left / right) if op == "/" else (left % right)
+        return left
+
+    def parse_unary() -> int:
+        t = peek()
+        if t in (("OP", "+"), ("OP", "-"), ("OP", "~"), ("OP", "!")):
+            op = consume()[1]
+            val = parse_unary()
+            if op == "+":
+                return +val
+            if op == "-":
+                return -val
+            if op == "~":
+                return ~val
+            return 0 if val != 0 else 1
+        return parse_primary()
+
+    def parse_primary() -> int:
+        t = peek()
+        if t is None:
+            raise ValueError(f"Unexpected end of expression: {expr!r}")
+        if t == ("OP", "("):
+            consume()
+            val = parse_ternary()
+            if peek() != ("OP", ")"):
+                raise ValueError(f"Unmatched '(' in expression: {expr!r}")
+            consume()
+            return val
+        if t[0] == "NUM":
+            raw = consume()[1]
+            if allow_size_suffix and raw[-1] in "kKmMgG":
+                return _parse_single_size_literal(raw)
+            clean = raw.rstrip("uUlL")
+            if clean.startswith(("0x", "0X")):
+                return int(clean, 16)
+            if clean.startswith("0") and len(clean) > 1 and all(c in "01234567" for c in clean):
+                return int(clean, 8)
+            return int(clean, 10)
+        raise ValueError(f"Unexpected token {t[1]!r} in expression: {expr!r}")
+
+    result = parse_ternary()
+    if pos != len(toks):
+        raise ValueError(f"Trailing token {toks[pos][1]!r} in expression: {expr!r}")
+    return result
+
+
+def parse_size(raw: str) -> int:
+    s = raw.strip().rstrip(";").strip()
+    if not s or "\n" in s or "\r" in s:
+        raise ValueError(f"Unsupported LSL size/address literal: {raw!r}")
+    if _SIZE_LITERAL_RE.fullmatch(s):
+        return _parse_single_size_literal(s)
+    try:
+        return _eval_int_expr(s, allow_size_suffix=True)
+    except ValueError as exc:
+        raise ValueError(f"Unsupported LSL size/address literal: {raw!r}") from exc
+
+
 _IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
 _SECTION_NAME_RE = re.compile(r"\A[A-Za-z_.][A-Za-z0-9_.]*\Z")
-_SELECT_PATTERN_RE = re.compile(r"\A[A-Za-z0-9_.*?-]+\Z")
+_SELECT_ATOM_RE = re.compile(r"\A[A-Za-z0-9_.*?-]+\Z")
+
+SUPPORTED_CHECKSUM_ALGORITHMS: dict[str, tuple[str, int]] = {
+    "crc32": ("crc32", 4),
+    "crc32_ieee": ("crc32", 4),
+    "crc-32": ("crc32", 4),
+    "ieee802.3": ("crc32", 4),
+    "crc32c": ("crc32c", 4),
+    "crc32_castagnoli": ("crc32c", 4),
+    "crc16": ("crc16_ccitt", 2),
+    "crc16_ccitt": ("crc16_ccitt", 2),
+    "crc16_ccitt_false": ("crc16_ccitt", 2),
+    "crc-16-ccitt": ("crc16_ccitt", 2),
+    "crc16_xmodem": ("crc16_xmodem", 2),
+    "crc16_modbus": ("crc16_modbus", 2),
+    "crc16_ibm": ("crc16_modbus", 2),
+}
 
 
 def _validate_ident(name: str, kind: str) -> str:
@@ -147,10 +476,62 @@ def _validate_ident(name: str, kind: str) -> str:
     return name
 
 
-def _validate_select_pattern(pat: str) -> str:
-    if not _SELECT_PATTERN_RE.fullmatch(pat):
+def _parse_select_parts(pat: str) -> tuple[str | None, str | None, str]:
+    """Validate and split a TASKING select pattern into (archive, object, section).
+
+    Supports:
+      - ".data*"
+      - "[.data*]"
+      - "*:file.o:*"
+      - "*:file.o:.data*"
+      - "libfoo.a:file.o:.text*"
+    Strictly rejects whitespace, newlines, parentheses, braces, semicolons, quotes,
+    comment delimiters, and malformed brackets/colons to prevent linker-script injection.
+    """
+    if not pat or any(c.isspace() for c in pat):
         raise ValueError(f"Invalid LSL select pattern: {pat!r}")
+    inner = pat
+    if inner.startswith("[") or inner.endswith("]"):
+        if not (inner.startswith("[") and inner.endswith("]") and len(inner) >= 3):
+            raise ValueError(f"Invalid LSL select pattern: {pat!r}")
+        inner = inner[1:-1]
+    if "[" in inner or "]" in inner:
+        raise ValueError(f"Invalid LSL select pattern: {pat!r}")
+
+    parts = inner.split(":")
+    if len(parts) > 3:
+        raise ValueError(f"Invalid LSL select pattern: {pat!r}")
+
+    sec = parts[-1]
+    if not _SELECT_ATOM_RE.fullmatch(sec):
+        raise ValueError(f"Invalid LSL select pattern: {pat!r}")
+
+    if len(parts) == 1:
+        return None, None, sec
+    if len(parts) == 2:
+        obj = parts[0]
+        if obj and not _SELECT_ATOM_RE.fullmatch(obj):
+            raise ValueError(f"Invalid LSL select pattern: {pat!r}")
+        return None, (obj or None), sec
+
+    arch, obj = parts[0], parts[1]
+    if arch and not _SELECT_ATOM_RE.fullmatch(arch):
+        raise ValueError(f"Invalid LSL select pattern: {pat!r}")
+    if obj and not _SELECT_ATOM_RE.fullmatch(obj):
+        raise ValueError(f"Invalid LSL select pattern: {pat!r}")
+    return (arch or None), (obj or None), sec
+
+
+def _validate_select_pattern(pat: str) -> str:
+    _parse_select_parts(pat)
     return pat
+
+
+def _select_section_part(pat: str) -> str:
+    try:
+        return _parse_select_parts(pat)[2]
+    except ValueError:
+        return pat.strip()
 
 
 def _sanitize_source_name(source_name: str) -> str:
@@ -164,6 +545,8 @@ def _parse_mem_ref(raw: str | None) -> tuple[str | None, int | None]:
     if not raw:
         return None, None
     s = raw.strip().strip('"')
+    if "\n" in s or "\r" in s:
+        raise ValueError(f"Invalid LSL memory reference: {raw!r}")
     m = re.fullmatch(r"mem:([A-Za-z_][A-Za-z0-9_]*)", s)
     if m:
         return m.group(1), None
@@ -171,55 +554,225 @@ def _parse_mem_ref(raw: str | None) -> tuple[str | None, int | None]:
         return None, int(s, 0)
     if _IDENT_RE.fullmatch(s):
         return s, None
+    # Allow pure constant address arithmetic (e.g. 0x80000000 + 0x100) without identifiers
+    if not re.search(r"[A-Za-z_]", re.sub(r"0[xX][0-9a-fA-F]+", "", s)):
+        try:
+            return None, _eval_int_expr(s, allow_size_suffix=True)
+        except ValueError:
+            pass
     raise ValueError(f"Invalid LSL memory reference: {raw!r}")
 
 
-def tokenize(
-    text: str,
-    file_name: str = "<input>",
-    base_dir: Path | None = None,
-    diagnostics: list[Diagnostic] | None = None,
-) -> list[Token]:
-    tokens: list[Token] = []
-    n = len(text)
-    i = 0
-    line = 1
+def _resolve_include_path(
+    rel_path: str,
+    file_name: str,
+    line: int,
+    inc_base_dir: Path | None,
+    root_base_dir: Path | None,
+    include_dirs: Sequence[Path],
+    allowed_roots: tuple[Path, ...],
+    diagnostics: list[Diagnostic],
+) -> Path | None:
+    """Resolve an LSL include or C #include path within sandboxed root directories."""
+    rel = Path(rel_path)
+    if rel.is_absolute():
+        diagnostics.append(
+            Diagnostic(
+                severity="error",
+                file=file_name,
+                line=line,
+                code="disallowed-include",
+                message=f"Absolute LSL include path is not allowed: {rel_path!r}",
+            )
+        )
+        return None
 
-    while i < n:
-        ch = text[i]
+    search_dirs: list[Path] = []
+    if inc_base_dir is not None:
+        search_dirs.append(inc_base_dir.resolve())
+    if root_base_dir is not None and root_base_dir not in search_dirs:
+        search_dirs.append(root_base_dir)
+    for d in include_dirs:
+        rd = d.resolve()
+        if rd not in search_dirs:
+            search_dirs.append(rd)
 
-        # Whitespace
-        if ch in " \t\r\f\v":
-            i += 1
+    if not search_dirs:
+        diagnostics.append(
+            Diagnostic(
+                severity="error",
+                file=file_name,
+                line=line,
+                code="missing-include",
+                message=f"Cannot find include file {rel_path!r} (searched: <no search directories configured>)",
+                hint="pass -I <dir> to specify include search directories",
+            )
+        )
+        return None
+
+    def _within_allowed(path: Path) -> bool:
+        return any(path.is_relative_to(allowed) for allowed in allowed_roots)
+
+    primary_dir = search_dirs[0]
+    primary_target = (primary_dir / rel).resolve()
+    if allowed_roots and not _within_allowed(primary_target):
+        diagnostics.append(
+            Diagnostic(
+                severity="error",
+                file=file_name,
+                line=line,
+                code="disallowed-include",
+                message=f"LSL include path {rel_path!r} resolves outside allowed root directories: {primary_target}",
+            )
+        )
+        return None
+    if primary_target.is_file():
+        return primary_target
+
+    for inc_root in search_dirs[1:]:
+        candidate = (inc_root / rel).resolve()
+        if allowed_roots and not _within_allowed(candidate):
+            if ".." not in rel.parts:
+                diagnostics.append(
+                    Diagnostic(
+                        severity="error",
+                        file=file_name,
+                        line=line,
+                        code="disallowed-include",
+                        message=f"LSL include path {rel_path!r} resolves outside allowed root directories: {candidate}",
+                    )
+                )
+                return None
             continue
-        if ch == "\n":
-            line += 1
-            i += 1
-            continue
+        if candidate.is_file():
+            return candidate
 
-        # Line comment
-        if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            i += 2
-            while i < n and text[i] != "\n":
-                i += 1
-            continue
+    searched = ", ".join(str(d) for d in search_dirs)
+    diagnostics.append(
+        Diagnostic(
+            severity="error",
+            file=file_name,
+            line=line,
+            code="missing-include",
+            message=f"Cannot find include file {rel_path!r} (searched: {searched})",
+            hint="pass -I <dir> to specify include search directories",
+        )
+    )
+    return None
 
-        # Block comment
-        if ch == "/" and i + 1 < n and text[i + 1] == "*":
-            start_line = line
-            i += 2
-            closed = False
-            while i + 1 < n:
-                if text[i] == "\n":
+
+@dataclass
+class _MacroDef:
+    name: str
+    body: str
+    params: list[str] | None = None  # None for object-like macros
+
+
+class _LslPreprocessor:
+    """Line-preserving C preprocessor for TASKING LSL files."""
+
+    _MAX_INCLUDE_DEPTH = 64
+
+    def __init__(
+        self,
+        root_base_dir: Path | None,
+        include_dirs: Sequence[Path],
+        allow_unsupported: bool,
+        diagnostics: list[Diagnostic],
+        initial_defines: Mapping[str, str] | None = None,
+    ) -> None:
+        self.root_base_dir = root_base_dir.resolve() if root_base_dir is not None else None
+        self.include_dirs = [Path(d).resolve() for d in include_dirs]
+        self.allowed_roots: tuple[Path, ...] = tuple(
+            r for r in (self.root_base_dir, *self.include_dirs) if r is not None
+        )
+        self.allow_unsupported = allow_unsupported
+        self.diagnostics = diagnostics
+        self.macros: dict[str, _MacroDef] = {}
+        if initial_defines:
+            for k, v in initial_defines.items():
+                self.macros[k] = _MacroDef(name=k, body=str(v))
+
+    def _report_unsupported(self, file_name: str, line: int, code: str, message: str) -> None:
+        severity = "warning" if self.allow_unsupported else "error"
+        hint = (
+            None
+            if self.allow_unsupported
+            else "re-run with --allow-unsupported to downgrade unsupported LSL constructs to warnings"
+        )
+        self.diagnostics.append(
+            Diagnostic(
+                severity=severity,
+                file=file_name,
+                line=line,
+                code=code,
+                message=message,
+                hint=hint,
+            )
+        )
+
+    def _strip_comments_preserving_lines(
+        self, text: str, file_name: str
+    ) -> list[tuple[int, str]]:
+        """Return list of (1-based line_no, line_text) with // and /* */ stripped."""
+        out_lines: list[tuple[int, str]] = []
+        buf: list[str] = []
+        line = 1
+        i = 0
+        n = len(text)
+        in_str = False
+
+        while i < n:
+            ch = text[i]
+            if in_str:
+                buf.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    i += 1
+                    buf.append(text[i])
+                    if text[i] == "\n":
+                        out_lines.append((line, "".join(buf[:-1])))
+                        buf = []
+                        line += 1
+                    i += 1
+                    continue
+                if ch == '"':
+                    in_str = False
+                elif ch == "\n":
+                    out_lines.append((line, "".join(buf[:-1])))
+                    buf = []
                     line += 1
-                if text[i] == "*" and text[i + 1] == "/":
-                    i += 2
-                    closed = True
-                    break
                 i += 1
-            if not closed:
-                if diagnostics is not None:
-                    diagnostics.append(
+                continue
+
+            if ch == '"':
+                in_str = True
+                buf.append(ch)
+                i += 1
+                continue
+
+            if ch == "/" and i + 1 < n and text[i + 1] == "/":
+                i += 2
+                while i < n and text[i] != "\n":
+                    i += 1
+                continue
+
+            if ch == "/" and i + 1 < n and text[i + 1] == "*":
+                start_line = line
+                i += 2
+                closed = False
+                buf.append(" ")
+                while i + 1 < n:
+                    if text[i] == "\n":
+                        out_lines.append((line, "".join(buf)))
+                        buf = []
+                        line += 1
+                    if text[i] == "*" and text[i + 1] == "/":
+                        i += 2
+                        closed = True
+                        break
+                    i += 1
+                if not closed:
+                    self.diagnostics.append(
                         Diagnostic(
                             severity="error",
                             file=file_name,
@@ -228,108 +781,619 @@ def tokenize(
                             message="Unterminated block comment '/*'",
                         )
                     )
-                break
-            continue
-
-        # Preprocessor directive (#define, #if, #include, etc.)
-        if ch == "#":
-            start_line = line
-            start = i
-            while i < n and text[i] != "\n":
-                if text[i] == "\\" and i + 1 < n and text[i + 1] == "\n":
-                    line += 1
-                    i += 2
-                    continue
-                i += 1
-            tokens.append(
-                Token("PREPROC", text[start:i].strip(), file_name, start_line, base_dir)
-            )
-            continue
-
-        # String literal
-        if ch == '"':
-            start_line = line
-            i += 1
-            buf: list[str] = []
-            closed = False
-            while i < n:
-                c = text[i]
-                if c == "\\" and i + 1 < n:
-                    buf.append(text[i + 1])
-                    if text[i + 1] == "\n":
-                        line += 1
-                    i += 2
-                    continue
-                if c == '"':
-                    i += 1
-                    closed = True
                     break
-                if c == "\n":
-                    line += 1
-                buf.append(c)
+                continue
+
+            if ch == "\r":
                 i += 1
-            if not closed and diagnostics is not None:
+                continue
+
+            if ch == "\n":
+                out_lines.append((line, "".join(buf)))
+                buf = []
+                line += 1
+                i += 1
+                continue
+
+            buf.append(ch)
+            i += 1
+
+        if buf or not out_lines:
+            out_lines.append((line, "".join(buf)))
+        return out_lines
+
+    def _expand_macros(self, text: str, seen: frozenset[str] = frozenset()) -> str:
+        """Expand defined macros in text while preserving string literals."""
+        if not self.macros:
+            return text
+        out: list[str] = []
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if ch == '"':
+                start = i
+                i += 1
+                while i < n:
+                    if text[i] == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if text[i] == '"':
+                        i += 1
+                        break
+                    i += 1
+                out.append(text[start:i])
+                continue
+            if ch.isalpha() or ch == "_":
+                start = i
+                i += 1
+                while i < n and (text[i].isalnum() or text[i] == "_"):
+                    i += 1
+                ident = text[start:i]
+                mdef = self.macros.get(ident)
+                if mdef is None or ident in seen:
+                    out.append(ident)
+                    continue
+                if mdef.params is None:
+                    out.append(self._expand_macros(mdef.body, seen | {ident}))
+                    continue
+                # Function-like macro invocation: must be followed by '('
+                j = i
+                while j < n and text[j] in " \t":
+                    j += 1
+                if j >= n or text[j] != "(":
+                    out.append(ident)
+                    continue
+                # Parse arguments respecting nested parentheses and strings
+                j += 1
+                args: list[str] = []
+                arg_buf: list[str] = []
+                depth = 1
+                while j < n and depth > 0:
+                    c = text[j]
+                    if c == '"':
+                        arg_buf.append(c)
+                        j += 1
+                        while j < n:
+                            arg_buf.append(text[j])
+                            if text[j] == "\\" and j + 1 < n:
+                                j += 1
+                                arg_buf.append(text[j])
+                                j += 1
+                                continue
+                            if text[j] == '"':
+                                j += 1
+                                break
+                            j += 1
+                        continue
+                    if c == "(":
+                        depth += 1
+                        arg_buf.append(c)
+                    elif c == ")":
+                        depth -= 1
+                        if depth == 0:
+                            if arg_buf or args or mdef.params:
+                                args.append("".join(arg_buf).strip())
+                        else:
+                            arg_buf.append(c)
+                    elif c == "," and depth == 1:
+                        args.append("".join(arg_buf).strip())
+                        arg_buf = []
+                    else:
+                        arg_buf.append(c)
+                    j += 1
+                if depth != 0 or len(args) != len(mdef.params):
+                    out.append(ident)
+                    continue
+                i = j
+                expanded_args = [self._expand_macros(a, seen) for a in args]
+                param_map = dict(zip(mdef.params, expanded_args, strict=True))
+                sub = re.sub(
+                    r"\b[A-Za-z_][A-Za-z0-9_]*\b",
+                    lambda m: param_map.get(m.group(0), m.group(0)),
+                    mdef.body,
+                )
+                out.append(self._expand_macros(sub, seen | {ident}))
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    def _eval_if_expr(self, expr: str, file_name: str, line: int) -> bool:
+        """Evaluate a C preprocessor #if / #elif constant expression."""
+        # Step 1: resolve defined(X) and defined X before macro expansion
+        def _repl_defined(m: re.Match[str]) -> str:
+            sym = m.group(1) or m.group(2)
+            return "1" if sym in self.macros else "0"
+
+        step1 = re.sub(
+            r"\bdefined\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)|\bdefined\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+            _repl_defined,
+            expr,
+        )
+        # Reject malformed 'defined' without identifier
+        if re.search(r"\bdefined\b", step1):
+            self._report_unsupported(
+                file_name,
+                line,
+                "unsupported-preproc",
+                f"Malformed 'defined' operator in #if expression: {expr!r}",
+            )
+            return False
+
+        # Step 2: expand remaining macros
+        step2 = self._expand_macros(step1)
+
+        # Reject undefined function-like calls such as foo(1) or floating-point/string literals
+        if re.search(r'"|\'|\b\d+\.\d+', step2) or re.search(r"\b[A-Za-z_][A-Za-z0-9_]*\s*\(", step2):
+            self._report_unsupported(
+                file_name,
+                line,
+                "unsupported-preproc",
+                f"Unsupported #if expression: {expr!r}",
+            )
+            return False
+
+        # Step 3: replace remaining bare identifiers with 0 (C preprocessor rule)
+        step3 = re.sub(
+            r"(?<!0[xX])\b[A-Za-z_][A-Za-z0-9_]*\b",
+            "0",
+            step2,
+        )
+        try:
+            return _eval_int_expr(step3, allow_size_suffix=False) != 0
+        except ValueError as exc:
+            self._report_unsupported(
+                file_name,
+                line,
+                "unsupported-preproc",
+                f"Unsupported #if expression {expr!r}: {exc}",
+            )
+            return False
+
+    def preprocess(
+        self,
+        text: str,
+        file_name: str = "<input>",
+        base_dir: Path | None = None,
+        _include_stack: tuple[Path, ...] = (),
+    ) -> list[SourceLine]:
+        raw_lines = self._strip_comments_preserving_lines(text, file_name)
+        out: list[SourceLine] = []
+        # Conditional stack entries: (parent_active, branch_taken, current_active, seen_else, start_line)
+        cond_stack: list[list[object]] = []
+
+        def is_active() -> bool:
+            return all(bool(frame[2]) for frame in cond_stack)
+
+        idx = 0
+        total = len(raw_lines)
+        while idx < total:
+            line_no, line_text = raw_lines[idx]
+            idx += 1
+
+            stripped = line_text.lstrip()
+            if not stripped.startswith("#"):
+                if is_active():
+                    expanded = self._expand_macros(line_text)
+                    out.append(SourceLine(expanded, file_name, line_no, base_dir))
+                continue
+
+            # Join backslash-continued preprocessor directive lines
+            directive_buf = stripped[1:]
+            while directive_buf.endswith("\\") and idx < total:
+                directive_buf = directive_buf[:-1] + raw_lines[idx][1]
+                idx += 1
+
+            directive_str = directive_buf.strip()
+            if not directive_str:
+                continue  # null directive '#'
+
+            m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)(.*)", directive_str, re.DOTALL)
+            if not m:
+                self._report_unsupported(
+                    file_name,
+                    line_no,
+                    "unsupported-directive",
+                    f"Malformed preprocessor directive: #{directive_str}",
+                )
+                continue
+
+            kw = m.group(1)
+            rest = m.group(2).strip()
+
+            if kw == "ifdef":
+                parent_act = is_active()
+                if not _IDENT_RE.fullmatch(rest):
+                    self.diagnostics.append(
+                        Diagnostic(
+                            severity="error",
+                            file=file_name,
+                            line=line_no,
+                            code="syntax-error",
+                            message=f"Expected macro name after #ifdef, found {rest!r}",
+                        )
+                    )
+                    taken = False
+                else:
+                    taken = parent_act and (rest in self.macros)
+                cond_stack.append([parent_act, taken, taken, False, line_no])
+                continue
+
+            if kw == "ifndef":
+                parent_act = is_active()
+                if not _IDENT_RE.fullmatch(rest):
+                    self.diagnostics.append(
+                        Diagnostic(
+                            severity="error",
+                            file=file_name,
+                            line=line_no,
+                            code="syntax-error",
+                            message=f"Expected macro name after #ifndef, found {rest!r}",
+                        )
+                    )
+                    taken = False
+                else:
+                    taken = parent_act and (rest not in self.macros)
+                cond_stack.append([parent_act, taken, taken, False, line_no])
+                continue
+
+            if kw == "if":
+                parent_act = is_active()
+                taken = parent_act and self._eval_if_expr(rest, file_name, line_no)
+                cond_stack.append([parent_act, taken, taken, False, line_no])
+                continue
+
+            if kw == "elif":
+                if not cond_stack:
+                    self.diagnostics.append(
+                        Diagnostic(
+                            severity="error",
+                            file=file_name,
+                            line=line_no,
+                            code="syntax-error",
+                            message="#elif without matching #if",
+                        )
+                    )
+                    continue
+                frame = cond_stack[-1]
+                if frame[3]:
+                    self.diagnostics.append(
+                        Diagnostic(
+                            severity="error",
+                            file=file_name,
+                            line=line_no,
+                            code="syntax-error",
+                            message="#elif after #else",
+                        )
+                    )
+                    continue
+                parent_act = bool(frame[0])
+                already_taken = bool(frame[1])
+                if parent_act and not already_taken:
+                    now_taken = self._eval_if_expr(rest, file_name, line_no)
+                    frame[1] = now_taken
+                    frame[2] = now_taken
+                else:
+                    frame[2] = False
+                continue
+
+            if kw == "else":
+                if not cond_stack:
+                    self.diagnostics.append(
+                        Diagnostic(
+                            severity="error",
+                            file=file_name,
+                            line=line_no,
+                            code="syntax-error",
+                            message="#else without matching #if",
+                        )
+                    )
+                    continue
+                frame = cond_stack[-1]
+                if frame[3]:
+                    self.diagnostics.append(
+                        Diagnostic(
+                            severity="error",
+                            file=file_name,
+                            line=line_no,
+                            code="syntax-error",
+                            message="Duplicate #else directive",
+                        )
+                    )
+                    continue
+                frame[3] = True
+                parent_act = bool(frame[0])
+                already_taken = bool(frame[1])
+                frame[2] = parent_act and not already_taken
+                frame[1] = True
+                continue
+
+            if kw == "endif":
+                if not cond_stack:
+                    self.diagnostics.append(
+                        Diagnostic(
+                            severity="error",
+                            file=file_name,
+                            line=line_no,
+                            code="syntax-error",
+                            message="#endif without matching #if",
+                        )
+                    )
+                    continue
+                cond_stack.pop()
+                continue
+
+            if not is_active():
+                continue
+
+            if kw == "define":
+                # Check function-like macro: NAME(p1, p2) body (no space before '(')
+                fm = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\(([^)]*)\)(.*)", rest, re.DOTALL)
+                if fm:
+                    mname = fm.group(1)
+                    raw_params = fm.group(2).strip()
+                    mbody = fm.group(3).strip()
+                    if "..." in raw_params:
+                        self._report_unsupported(
+                            file_name,
+                            line_no,
+                            "unsupported-preproc",
+                            f"Variadic macro {mname!r} is not supported",
+                        )
+                        continue
+                    params = [p.strip() for p in raw_params.split(",") if p.strip()] if raw_params else []
+                    if any(not _IDENT_RE.fullmatch(p) for p in params):
+                        self.diagnostics.append(
+                            Diagnostic(
+                                severity="error",
+                                file=file_name,
+                                line=line_no,
+                                code="syntax-error",
+                                message=f"Invalid macro parameter list for {mname!r}: {raw_params!r}",
+                            )
+                        )
+                        continue
+                    self.macros[mname] = _MacroDef(name=mname, body=mbody, params=params)
+                    continue
+                om = re.match(r"([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.*))?", rest, re.DOTALL)
+                if not om:
+                    self.diagnostics.append(
+                        Diagnostic(
+                            severity="error",
+                            file=file_name,
+                            line=line_no,
+                            code="syntax-error",
+                            message=f"Invalid #define directive: {rest!r}",
+                        )
+                    )
+                    continue
+                mname = om.group(1)
+                mbody = (om.group(2) or "").strip()
+                self.macros[mname] = _MacroDef(name=mname, body=mbody, params=None)
+                continue
+
+            if kw == "undef":
+                if not _IDENT_RE.fullmatch(rest):
+                    self.diagnostics.append(
+                        Diagnostic(
+                            severity="error",
+                            file=file_name,
+                            line=line_no,
+                            code="syntax-error",
+                            message=f"Expected macro name after #undef, found {rest!r}",
+                        )
+                    )
+                    continue
+                self.macros.pop(rest, None)
+                continue
+
+            if kw == "include":
+                inc_spec = self._expand_macros(rest).strip()
+                im = re.fullmatch(r'"([^"]+)"|<([^>]+)>', inc_spec)
+                if not im:
+                    self.diagnostics.append(
+                        Diagnostic(
+                            severity="error",
+                            file=file_name,
+                            line=line_no,
+                            code="syntax-error",
+                            message=f"Invalid #include path: {rest!r}",
+                        )
+                    )
+                    continue
+                rel_path = im.group(1) or im.group(2)
+                target = _resolve_include_path(
+                    rel_path=rel_path,
+                    file_name=file_name,
+                    line=line_no,
+                    inc_base_dir=base_dir,
+                    root_base_dir=self.root_base_dir,
+                    include_dirs=self.include_dirs,
+                    allowed_roots=self.allowed_roots,
+                    diagnostics=self.diagnostics,
+                )
+                if target is None:
+                    continue
+                if target in _include_stack or len(_include_stack) >= self._MAX_INCLUDE_DEPTH:
+                    self.diagnostics.append(
+                        Diagnostic(
+                            severity="error",
+                            file=file_name,
+                            line=line_no,
+                            code="syntax-error",
+                            message=f"Recursive #include detected for {rel_path!r}",
+                        )
+                    )
+                    continue
+                inc_text = target.read_text(encoding="utf-8")
+                out.extend(
+                    self.preprocess(
+                        inc_text,
+                        file_name=str(target),
+                        base_dir=target.parent,
+                        _include_stack=(*_include_stack, target),
+                    )
+                )
+                continue
+
+            if kw == "error":
+                self.diagnostics.append(
+                    Diagnostic(
+                        severity="error",
+                        file=file_name,
+                        line=line_no,
+                        code="preproc-error",
+                        message=f"#error {rest}".strip(),
+                    )
+                )
+                continue
+
+            self._report_unsupported(
+                file_name,
+                line_no,
+                "unsupported-directive",
+                f"Unsupported preprocessor directive: #{kw}",
+            )
+
+        for frame in cond_stack:
+            self.diagnostics.append(
+                Diagnostic(
+                    severity="error",
+                    file=file_name,
+                    line=int(frame[4]),  # type: ignore[arg-type]
+                    code="syntax-error",
+                    message="Unterminated #if/#ifdef/#ifndef conditional block (missing #endif)",
+                )
+            )
+        return out
+
+
+def tokenize_lines(
+    source_lines: Sequence[SourceLine],
+    diagnostics: list[Diagnostic] | None = None,
+) -> list[Token]:
+    """Tokenize preprocessed SourceLines while preserving exact file and line attribution."""
+    tokens: list[Token] = []
+    last_file = "<input>"
+    last_line = 1
+    last_dir: Path | None = None
+
+    for sl in source_lines:
+        text = sl.text
+        file_name = sl.file
+        line = sl.line
+        base_dir = sl.base_dir
+        last_file, last_line, last_dir = file_name, line, base_dir
+        n = len(text)
+        i = 0
+
+        while i < n:
+            ch = text[i]
+
+            if ch in " \t\r\f\v\n":
+                i += 1
+                continue
+
+            if ch == "/" and i + 1 < n and text[i + 1] == "/":
+                break
+
+            if ch == '"':
+                i += 1
+                buf: list[str] = []
+                closed = False
+                while i < n:
+                    c = text[i]
+                    if c == "\\" and i + 1 < n:
+                        buf.append(text[i + 1])
+                        i += 2
+                        continue
+                    if c == '"':
+                        i += 1
+                        closed = True
+                        break
+                    buf.append(c)
+                    i += 1
+                if not closed and diagnostics is not None:
+                    diagnostics.append(
+                        Diagnostic(
+                            severity="error",
+                            file=file_name,
+                            line=line,
+                            code="syntax-error",
+                            message="Unterminated string literal",
+                        )
+                    )
+                tokens.append(Token("STRING", "".join(buf), file_name, line, base_dir))
+                continue
+
+            if ch.isdigit():
+                start = i
+                if ch == "0" and i + 1 < n and text[i + 1] in "xX":
+                    i += 2
+                    while i < n and text[i] in "0123456789abcdefABCDEF":
+                        i += 1
+                else:
+                    while i < n and text[i].isdigit():
+                        i += 1
+                if i < n and text[i] in "kKmMgG" and (
+                    i + 1 == n or not (text[i + 1].isalnum() or text[i + 1] == "_")
+                ):
+                    i += 1
+                tokens.append(Token("NUMBER", text[start:i], file_name, line, base_dir))
+                continue
+
+            if ch.isalpha() or ch == "_" or (
+                ch == "." and i + 1 < n and (text[i + 1].isalpha() or text[i + 1] == "_")
+            ):
+                start = i
+                i += 1
+                while i < n and (text[i].isalnum() or text[i] in "_."):
+                    i += 1
+                tokens.append(Token("IDENT", text[start:i], file_name, line, base_dir))
+                continue
+
+            if ch == "." and i + 1 < n and text[i + 1] == ".":
+                tokens.append(Token("PUNCT", "..", file_name, line, base_dir))
+                i += 2
+                continue
+
+            if ch in "{}()[];,=:+-*/<>|&!~?":
+                tokens.append(Token("PUNCT", ch, file_name, line, base_dir))
+                i += 1
+                continue
+
+            if diagnostics is not None:
                 diagnostics.append(
                     Diagnostic(
                         severity="error",
                         file=file_name,
-                        line=start_line,
+                        line=line,
                         code="syntax-error",
-                        message="Unterminated string literal",
+                        message=f"Unexpected character {ch!r}",
                     )
                 )
-            tokens.append(Token("STRING", "".join(buf), file_name, start_line, base_dir))
-            continue
-
-        # Numeric literal (hex or decimal, optional K/M/G suffix)
-        if ch.isdigit():
-            start = i
-            if ch == "0" and i + 1 < n and text[i + 1] in "xX":
-                i += 2
-                while i < n and text[i] in "0123456789abcdefABCDEF":
-                    i += 1
-            else:
-                while i < n and text[i].isdigit():
-                    i += 1
-            if i < n and text[i] in "kKmMgG" and (
-                i + 1 == n or not (text[i + 1].isalnum() or text[i + 1] == "_")
-            ):
-                i += 1
-            tokens.append(Token("NUMBER", text[start:i], file_name, line, base_dir))
-            continue
-
-        # Identifier (including leading dot for section/group names like .text, .sdata2)
-        if ch.isalpha() or ch == "_" or (
-            ch == "." and i + 1 < n and (text[i + 1].isalpha() or text[i + 1] == "_")
-        ):
-            start = i
             i += 1
-            while i < n and (text[i].isalnum() or text[i] in "_."):
-                i += 1
-            tokens.append(Token("IDENT", text[start:i], file_name, line, base_dir))
-            continue
 
-        # Punctuation / operators
-        if ch in "{}()[];,=:+-*/<>|&!~?":
-            tokens.append(Token("PUNCT", ch, file_name, line, base_dir))
-            i += 1
-            continue
-
-        # Unknown character
-        if diagnostics is not None:
-            diagnostics.append(
-                Diagnostic(
-                    severity="error",
-                    file=file_name,
-                    line=line,
-                    code="syntax-error",
-                    message=f"Unexpected character {ch!r}",
-                )
-            )
-        i += 1
-
-    tokens.append(Token("EOF", "", file_name, line, base_dir))
+    tokens.append(Token("EOF", "", last_file, last_line, last_dir))
     return tokens
+
+
+def tokenize(
+    text: str,
+    file_name: str = "<input>",
+    base_dir: Path | None = None,
+    diagnostics: list[Diagnostic] | None = None,
+) -> list[Token]:
+    pp = _LslPreprocessor(
+        root_base_dir=base_dir,
+        include_dirs=(),
+        allow_unsupported=False,
+        diagnostics=diagnostics if diagnostics is not None else [],
+    )
+    stripped = pp._strip_comments_preserving_lines(text, file_name)
+    lines = [SourceLine(lt, file_name, ln, base_dir) for ln, lt in stripped]
+    return tokenize_lines(lines, diagnostics=diagnostics)
 
 
 SUPPORTED_GROUP_ATTRS = frozenset(
@@ -346,7 +1410,17 @@ SUPPORTED_GROUP_ATTRS = frozenset(
     }
 )
 
-SUPPORTED_SPECIAL_ATTRS = frozenset({"size", "align", "mem", "fixed"})
+SUPPORTED_SPECIAL_ATTRS = frozenset({"size", "min_size", "align", "mem", "fixed", "id"})
+
+
+def _extract_core_idx(name: str | None) -> str | None:
+    if not name:
+        return None
+    m = re.search(r"(?:tc|core|cpu)(\d+)", name, re.IGNORECASE)
+    if m:
+        return m.group(1)
+    m2 = re.search(r"(\d+)$", name)
+    return m2.group(1) if m2 else None
 
 
 class _LslParser:
@@ -357,6 +1431,7 @@ class _LslParser:
         include_dirs: Sequence[Path],
         allow_unsupported: bool,
         diagnostics: list[Diagnostic],
+        preprocessor: _LslPreprocessor | None = None,
     ) -> None:
         self.tokens = tokens
         self.pos = 0
@@ -367,9 +1442,22 @@ class _LslParser:
         )
         self.allow_unsupported = allow_unsupported
         self.diagnostics = diagnostics
+        self.preprocessor = preprocessor or _LslPreprocessor(
+            root_base_dir=root_base_dir,
+            include_dirs=include_dirs,
+            allow_unsupported=allow_unsupported,
+            diagnostics=diagnostics,
+        )
         self.seen_files: set[Path] = set()
         self.model = LslModel()
         self._anon_group_counter = 0
+        self._core_stack: list[str] = []
+
+    def _active_core(self) -> str | None:
+        return self._core_stack[-1] if self._core_stack else None
+
+    def _active_core_idx(self) -> str | None:
+        return _extract_core_idx(self._active_core())
 
     def _is_within_allowed(self, path: Path) -> bool:
         return any(path.is_relative_to(allowed) for allowed in self.allowed_roots)
@@ -523,67 +1611,16 @@ class _LslParser:
         return attrs
 
     def _resolve_include(self, rel_path: str, inc_tok: Token) -> Path | None:
-        rel = Path(rel_path)
-        if rel.is_absolute():
-            self._report_error(
-                inc_tok,
-                "disallowed-include",
-                f"Absolute LSL include path is not allowed: {rel_path!r}",
-            )
-            return None
-
-        search_dirs: list[Path] = []
-        if inc_tok.base_dir is not None:
-            search_dirs.append(inc_tok.base_dir.resolve())
-        if self.root_base_dir is not None and self.root_base_dir not in search_dirs:
-            search_dirs.append(self.root_base_dir)
-        for d in self.include_dirs:
-            if d not in search_dirs:
-                search_dirs.append(d)
-
-        if not search_dirs:
-            self._report_error(
-                inc_tok,
-                "missing-include",
-                f"Cannot find include file {rel_path!r} (searched: <no search directories configured>)",
-                hint="pass -I <dir> to specify include search directories",
-            )
-            return None
-
-        primary_dir = search_dirs[0]
-        primary_target = (primary_dir / rel).resolve()
-        if self.allowed_roots and not self._is_within_allowed(primary_target):
-            self._report_error(
-                inc_tok,
-                "disallowed-include",
-                f"LSL include path {rel_path!r} resolves outside allowed root directories: {primary_target}",
-            )
-            return None
-        if primary_target.is_file():
-            return primary_target
-
-        for inc_root in search_dirs[1:]:
-            candidate = (inc_root / rel).resolve()
-            if self.allowed_roots and not self._is_within_allowed(candidate):
-                if ".." not in rel.parts:
-                    self._report_error(
-                        inc_tok,
-                        "disallowed-include",
-                        f"LSL include path {rel_path!r} resolves outside allowed root directories: {candidate}",
-                    )
-                    return None
-                continue
-            if candidate.is_file():
-                return candidate
-
-        searched = ", ".join(str(d) for d in search_dirs)
-        self._report_error(
-            inc_tok,
-            "missing-include",
-            f"Cannot find include file {rel_path!r} (searched: {searched})",
-            hint="pass -I <dir> to specify include search directories",
+        return _resolve_include_path(
+            rel_path=rel_path,
+            file_name=inc_tok.file,
+            line=inc_tok.line,
+            inc_base_dir=inc_tok.base_dir,
+            root_base_dir=self.root_base_dir,
+            include_dirs=self.include_dirs,
+            allowed_roots=self.allowed_roots,
+            diagnostics=self.diagnostics,
         )
-        return None
 
     def _parse_include(self) -> None:
         inc_tok = self._next()  # consume 'include'
@@ -613,17 +1650,42 @@ class _LslParser:
             return
         self.seen_files.add(target)
         inc_text = target.read_text(encoding="utf-8")
-        inc_tokens = tokenize(
+        inc_lines = self.preprocessor.preprocess(
             inc_text,
             file_name=str(target),
             base_dir=target.parent,
-            diagnostics=self.diagnostics,
+            _include_stack=(target,),
         )
+        inc_tokens = tokenize_lines(inc_lines, diagnostics=self.diagnostics)
         # Splice included tokens (without trailing EOF) at current parser position
         if inc_tokens and inc_tokens[-1].kind == "EOF":
             inc_tokens = inc_tokens[:-1]
         if inc_tokens:
             self.tokens[self.pos : self.pos] = inc_tokens
+
+    def _collect_expr_until(self, stop_puncts: set[str]) -> tuple[Token, str]:
+        first_tok = self._peek()
+        parts: list[str] = []
+        prev_tok: Token | None = None
+        paren_depth = 0
+        while self._peek().kind != "EOF":
+            t = self._peek()
+            if paren_depth == 0 and t.kind == "PUNCT" and t.value in stop_puncts:
+                break
+            self._next()
+            if t.kind == "PUNCT" and t.value == "(":
+                paren_depth += 1
+            elif t.kind == "PUNCT" and t.value == ")":
+                paren_depth -= 1
+            if (
+                prev_tok is not None
+                and prev_tok.kind in ("IDENT", "NUMBER", "STRING")
+                and t.kind in ("IDENT", "NUMBER", "STRING")
+            ):
+                parts.append(" ")
+            parts.append(t.value)
+            prev_tok = t
+        return first_tok, "".join(parts).strip()
 
     def _parse_entry(self) -> None:
         self._next()  # consume 'entry'
@@ -681,9 +1743,8 @@ class _LslParser:
             if tok.kind == "IDENT" and tok.value == "size":
                 self._next()
                 self._match("PUNCT", "=")
-                val_tok = self._peek()
-                if val_tok.kind in ("NUMBER", "IDENT"):
-                    raw = self._next().value
+                val_tok, raw = self._collect_expr_until({";", "}"})
+                if raw:
                     try:
                         size = parse_size(raw)
                     except ValueError as exc:
@@ -702,19 +1763,49 @@ class _LslParser:
             if tok.kind == "IDENT" and tok.value == "map":
                 self._next()
                 # Optional map name before '('
+                map_name = name
                 if self._peek().kind == "IDENT":
-                    self._next()
+                    map_name = self._next().value
                 attrs = self._collect_paren_attrs()
+                bm_dest: str | None = None
+                bm_src_off: int | None = None
+                bm_dest_off: int | None = None
+                bm_size: int | None = None
                 for attr_tok, k, v in attrs:
-                    if k in ("dest_offset", "addr") and v and origin is None:
+                    if k == "dest" and v:
+                        bm_dest = v
+                    elif k == "src_offset" and v:
                         try:
-                            origin = parse_size(v)
+                            bm_src_off = parse_size(v)
+                        except ValueError:
+                            pass
+                    elif k == "size" and v:
+                        try:
+                            bm_size = parse_size(v)
+                        except ValueError:
+                            pass
+                    elif k in ("dest_offset", "addr") and v:
+                        try:
+                            parsed_off = parse_size(v)
+                            bm_dest_off = parsed_off
+                            if origin is None:
+                                origin = parsed_off
                         except ValueError:
                             self._report_error(
                                 attr_tok,
                                 "syntax-error",
                                 f"Unsupported map {k} value {v!r} in memory '{name}'",
                             )
+                self.model.bus_mappings.append(
+                    BusMapping(
+                        name=map_name,
+                        dest=bm_dest,
+                        src_offset=bm_src_off,
+                        dest_offset=bm_dest_off,
+                        size=bm_size,
+                        core=self._active_core(),
+                    )
+                )
                 self._match("PUNCT", ";")
                 continue
             if tok.kind == "IDENT" and tok.value in ("mau", "speed", "priority", "fill"):
@@ -735,7 +1826,11 @@ class _LslParser:
         elif mem_tok:
             pass
 
-    def _parse_special(self, inherited_mem: str | None = None) -> None:
+    def _parse_special(
+        self,
+        inherited_mem: str | None = None,
+        core_idx: str | None = None,
+    ) -> None:
         kind_tok = self._next()
         kind = kind_tok.value
         name_tok = self._peek()
@@ -755,6 +1850,7 @@ class _LslParser:
         default_align = 64 if kind == "csa" else 8
         align = default_align
         mem = inherited_mem
+        eff_core_idx = core_idx or self._active_core_idx()
 
         for attr_tok, k, v in attrs:
             if k not in SUPPORTED_SPECIAL_ATTRS:
@@ -764,7 +1860,7 @@ class _LslParser:
                     f"Unsupported attribute {k!r} on {kind} '{name}'",
                 )
                 continue
-            if k == "size" and v is not None:
+            if k in ("size", "min_size") and v is not None:
                 try:
                     size = parse_size(v)
                 except ValueError as exc:
@@ -782,7 +1878,14 @@ class _LslParser:
 
         if size is not None:
             self.model.specials.append(
-                SpecialBlock(kind=kind, name=name, size=size, align=align, mem=mem)
+                SpecialBlock(
+                    kind=kind,
+                    name=name,
+                    size=size,
+                    align=align,
+                    mem=mem,
+                    core_idx=eff_core_idx,
+                )
             )
 
     def _parse_group(self, parent: SectionGroup | None = None) -> SectionGroup | None:
@@ -944,6 +2047,9 @@ class _LslParser:
             if tok.kind == "IDENT" and tok.value in ("stack", "csa", "heap"):
                 self._parse_special(inherited_mem=grp.run_mem)
                 continue
+            if tok.kind == "IDENT" and tok.value == "checksum":
+                self._parse_checksum(inherited_mem=grp.run_mem)
+                continue
             self._report_unsupported(
                 tok,
                 "unsupported-directive",
@@ -955,23 +2061,208 @@ class _LslParser:
 
     def _parse_select(self, grp: SectionGroup) -> None:
         sel_tok = self._next()  # consume 'select'
+
+        # Optional leading TASKING attribute filter: select [r+w] ".data*";
+        if self._peek().kind == "PUNCT" and self._peek().value == "[":
+            self._skip_balanced("[", "]")
+
+        patterns: list[Token] = []
         if self._peek().kind == "STRING":
-            pat_tok = self._next()
+            patterns.append(self._next())
+            # Allow optional union '|' or ',' between multiple string patterns
+            while self._peek().kind == "PUNCT" and self._peek().value in ("|", ","):
+                self._next()
+                if self._peek().kind == "PUNCT" and self._peek().value == "[":
+                    self._skip_balanced("[", "]")
+                if self._peek().kind == "STRING":
+                    patterns.append(self._next())
+                else:
+                    self._report_error(
+                        self._peek(),
+                        "syntax-error",
+                        f"Expected select pattern string, found {self._peek().value!r}",
+                    )
+                    break
+        elif self._peek().kind == "PUNCT" and self._peek().value == "(":
+            open_tok = self._next()
+            while self._peek().kind != "EOF":
+                if self._match("PUNCT", ")"):
+                    break
+                if self._peek().kind == "PUNCT" and self._peek().value in (",", "|"):
+                    self._next()
+                    continue
+                if self._peek().kind == "PUNCT" and self._peek().value == "[":
+                    self._skip_balanced("[", "]")
+                    continue
+                if self._peek().kind == "STRING":
+                    patterns.append(self._next())
+                    continue
+                self._report_error(
+                    self._peek(),
+                    "syntax-error",
+                    f"Expected select pattern string inside '(...)', found {self._peek().value!r}",
+                )
+                self._skip_balanced("(", ")") if self._peek().value == "(" else self._next()
+                break
+            else:
+                self._report_error(open_tok, "syntax-error", "Unmatched '(' in select")
+        else:
+            self._report_unsupported(
+                sel_tok,
+                "unsupported-directive",
+                f"Unsupported 'select' syntax starting with {self._peek().value!r} in group '{grp.name}'",
+            )
+            self._skip_statement_or_block()
+            return
+
+        # Optional trailing attribute filter: select ".text*" (attributes = rx);
+        if self._peek().kind == "PUNCT" and self._peek().value == "(":
+            self._collect_paren_attrs()
+
+        self._match("PUNCT", ";")
+
+        for pat_tok in patterns:
             try:
                 pat = _validate_select_pattern(pat_tok.value)
             except ValueError as exc:
                 self._report_error(pat_tok, "syntax-error", str(exc))
-                self._match("PUNCT", ";")
-                return
+                continue
             grp.selects.append(pat)
-            self._match("PUNCT", ";")
+
+    def _parse_checksum(self, inherited_mem: str | None = None) -> None:
+        cs_tok = self._next()  # consume 'checksum'
+        if self._peek().kind in ("IDENT", "STRING"):
+            raw_name = self._next().value
+        else:
+            raw_name = f"crc_{len(self.model.checksums)}"
+        name = re.sub(r"[^A-Za-z0-9_]", "_", raw_name)
+        if not name or not (name[0].isalpha() or name[0] == "_"):
+            name = f"crc_{name}"
+
+        attrs = self._collect_paren_attrs()
+        self._match("PUNCT", ";")
+
+        alg_raw: str | None = None
+        alg_tok: Token = cs_tok
+        start_val: int | str | None = None
+        end_val: int | str | None = None
+        run_mem: str | None = inherited_mem
+        run_addr: int | None = None
+        align: int | None = None
+        fill = 0xFF
+        symbol: str | None = None
+        byteorder = "little"
+        invert = False
+        exclude_self = True
+
+        def _parse_addr_or_sym(v: str, atok: Token, label: str) -> int | str | None:
+            cleaned = v.strip().strip('"')
+            try:
+                return parse_size(cleaned)
+            except ValueError:
+                if _IDENT_RE.fullmatch(cleaned):
+                    return cleaned
+                self._report_error(atok, "syntax-error", f"Invalid checksum {label}: {v!r}")
+                return None
+
+        for attr_tok, k, v in attrs:
+            kl = k.lower()
+            if kl in ("algorithm", "algo", "type") and v is not None:
+                alg_raw = v.strip().strip('"')
+                alg_tok = attr_tok
+            elif kl in ("start", "start_addr", "begin") and v is not None:
+                start_val = _parse_addr_or_sym(v, attr_tok, k)
+            elif kl in ("end", "end_addr") and v is not None:
+                end_val = _parse_addr_or_sym(v, attr_tok, k)
+            elif kl == "range" and v is not None:
+                if ".." in v:
+                    lo_s, hi_s = v.split("..", 1)
+                    start_val = _parse_addr_or_sym(lo_s, attr_tok, "range start")
+                    end_val = _parse_addr_or_sym(hi_s, attr_tok, "range end")
+                else:
+                    self._report_error(attr_tok, "syntax-error", f"Expected 'START .. END' in range, got {v!r}")
+            elif kl in ("run_addr", "mem") and v is not None:
+                try:
+                    rm, ra = _parse_mem_ref(v)
+                    if rm is not None:
+                        run_mem = rm
+                    if ra is not None:
+                        run_addr = ra
+                except ValueError as exc:
+                    self._report_error(attr_tok, "syntax-error", str(exc))
+            elif kl == "align" and v is not None:
+                try:
+                    align = parse_size(v)
+                except ValueError as exc:
+                    self._report_error(attr_tok, "syntax-error", str(exc))
+            elif kl == "fill" and v is not None:
+                try:
+                    fill = parse_size(v) & 0xFF
+                except ValueError as exc:
+                    self._report_error(attr_tok, "syntax-error", str(exc))
+            elif kl == "symbol" and v is not None:
+                cand = v.strip().strip('"')
+                if not _IDENT_RE.fullmatch(cand):
+                    self._report_error(attr_tok, "syntax-error", f"Invalid checksum symbol: {cand!r}")
+                else:
+                    symbol = cand
+            elif kl == "byteorder" and v is not None:
+                bo = v.strip().strip('"').lower()
+                if bo not in ("little", "big"):
+                    self._report_error(attr_tok, "syntax-error", f"Invalid checksum byteorder: {v!r}")
+                else:
+                    byteorder = bo
+            elif kl == "invert":
+                invert = True if v is None else v.strip().lower() in ("1", "true", "yes")
+            elif kl == "exclude_self":
+                exclude_self = True if v is None else v.strip().lower() in ("1", "true", "yes")
+            else:
+                self._report_unsupported(
+                    attr_tok,
+                    "unsupported-attr",
+                    f"Unsupported attribute {k!r} on checksum '{name}'",
+                )
+
+        if alg_raw is None:
+            self._report_error(cs_tok, "syntax-error", f"Checksum '{name}' missing required 'algorithm' attribute")
             return
-        self._report_unsupported(
-            sel_tok,
-            "unsupported-directive",
-            f"Unsupported 'select' syntax starting with {self._peek().value!r} in group '{grp.name}'",
+        alg_key = alg_raw.lower()
+        if alg_key not in SUPPORTED_CHECKSUM_ALGORITHMS:
+            self._report_unsupported(
+                alg_tok,
+                "unsupported-checksum",
+                f"Unsupported checksum algorithm {alg_raw!r} on checksum '{name}'",
+            )
+            return
+        canon_alg, width_bytes = SUPPORTED_CHECKSUM_ALGORITHMS[alg_key]
+
+        if start_val is None or end_val is None:
+            self._report_error(
+                cs_tok,
+                "syntax-error",
+                f"Checksum '{name}' requires both 'start' and 'end' (or 'range = START .. END')",
+            )
+            return
+
+        self.model.checksums.append(
+            ChecksumDef(
+                name=name,
+                algorithm=canon_alg,
+                start=start_val,
+                end=end_val,
+                symbol=symbol or f"__CHECKSUM_{name}",
+                width_bytes=width_bytes,
+                run_mem=run_mem,
+                run_addr=run_addr,
+                align=align if align is not None else width_bytes,
+                fill=fill,
+                byteorder=byteorder,
+                invert=invert,
+                exclude_self=exclude_self,
+                source_file=cs_tok.file,
+                source_line=cs_tok.line,
+            )
         )
-        self._skip_statement_or_block()
 
     def _flatten_group(self, grp: SectionGroup, inherited_run_addr: int | None = None) -> list[SectionGroup]:
         eff_run_addr = grp.run_addr if grp.run_addr is not None else inherited_run_addr
@@ -1055,6 +2346,9 @@ class _LslParser:
             if tok.kind == "IDENT" and tok.value in ("stack", "csa", "heap"):
                 self._parse_special()
                 continue
+            if tok.kind == "IDENT" and tok.value == "checksum":
+                self._parse_checksum()
+                continue
             self._report_unsupported(
                 tok,
                 "unsupported-directive",
@@ -1062,9 +2356,356 @@ class _LslParser:
             )
             self._skip_statement_or_block()
 
+    def _parse_copytable(self) -> None:
+        self._next()  # consume 'copytable'
+        cfg = self.model.copytable or CopyTableConfig()
+        if self._match("PUNCT", "("):
+            while self._peek().kind != "EOF":
+                if self._match("PUNCT", ")"):
+                    break
+                if self._match("PUNCT", ","):
+                    continue
+                tok = self._peek()
+                if tok.kind == "IDENT" and tok.value == "align":
+                    self._next()
+                    self._match("PUNCT", "=")
+                    val_tok, raw = self._collect_expr_until({",", ")"})
+                    if raw:
+                        try:
+                            cfg.align = parse_size(raw)
+                        except ValueError as exc:
+                            self._report_error(val_tok, "syntax-error", str(exc))
+                    continue
+                if tok.kind == "IDENT" and tok.value == "dest":
+                    self._next()
+                    self._match("PUNCT", "=")
+                    _vt, raw = self._collect_expr_until({",", ")"})
+                    cfg.dest = raw or None
+                    continue
+                if tok.kind == "IDENT" and tok.value == "table":
+                    self._next()
+                    if self._match("PUNCT", "{"):
+                        sym_name = ""
+                        spaces: list[str] = []
+                        while self._peek().kind != "EOF":
+                            if self._match("PUNCT", "}"):
+                                break
+                            if self._match("PUNCT", ";"):
+                                continue
+                            tt = self._peek()
+                            if tt.kind == "IDENT" and tt.value == "symbol":
+                                self._next()
+                                self._match("PUNCT", "=")
+                                if self._peek().kind in ("STRING", "IDENT"):
+                                    sym_name = self._next().value
+                                self._match("PUNCT", ";")
+                                continue
+                            if tt.kind == "IDENT" and tt.value == "space":
+                                self._next()
+                                self._match("PUNCT", "=")
+                                _st, raw_sp = self._collect_expr_until({";", "}"})
+                                for sp_item in raw_sp.split(","):
+                                    s_clean = sp_item.strip()
+                                    if s_clean:
+                                        spaces.append(s_clean)
+                                self._match("PUNCT", ";")
+                                continue
+                            self._skip_statement_or_block()
+                        if sym_name:
+                            cfg.tables.append(CopyTableEntry(symbol=sym_name, spaces=spaces))
+                    continue
+                # Skip any other unknown copytable attribute cleanly
+                self._next()
+                if self._match("PUNCT", "="):
+                    self._collect_expr_until({",", ")"})
+                elif self._peek().kind == "PUNCT" and self._peek().value == "{":
+                    self._skip_balanced("{", "}")
+        self._match("PUNCT", ";")
+        self.model.copytable = cfg
+
+    def _parse_vector_table(self, space_core_idx: str | None = None) -> None:
+        vt_tok = self._next()  # consume 'vector_table'
+        if self._peek().kind in ("STRING", "IDENT"):
+            raw_name = self._next().value
+        else:
+            raw_name = f"vectab_{len(self.model.vector_tables)}"
+        attrs = self._collect_paren_attrs()
+        self._match("PUNCT", ";")
+
+        size: int | None = None
+        vector_size: int | None = None
+        run_addr: int | None = None
+        run_mem: str | None = None
+        align: int | None = None
+        template: str | None = None
+
+        for attr_tok, k, v in attrs:
+            kl = k.lower()
+            if kl == "size" and v is not None:
+                try:
+                    size = parse_size(v)
+                except ValueError as exc:
+                    self._report_error(attr_tok, "syntax-error", str(exc))
+            elif kl == "vector_size" and v is not None:
+                try:
+                    vector_size = parse_size(v)
+                except ValueError as exc:
+                    self._report_error(attr_tok, "syntax-error", str(exc))
+            elif kl == "align" and v is not None:
+                try:
+                    align = parse_size(v)
+                except ValueError as exc:
+                    self._report_error(attr_tok, "syntax-error", str(exc))
+            elif kl == "run_addr" and v is not None:
+                try:
+                    rm, ra = _parse_mem_ref(v)
+                    run_mem, run_addr = rm, ra
+                except ValueError as exc:
+                    self._report_error(attr_tok, "syntax-error", str(exc))
+            elif kl == "template" and v is not None:
+                template = v.strip().strip('"')
+
+        core_idx = _extract_core_idx(raw_name) or space_core_idx or self._active_core_idx()
+        self.model.vector_tables.append(
+            VectorTableDef(
+                name=raw_name,
+                size=size,
+                vector_size=vector_size,
+                run_addr=run_addr,
+                run_mem=run_mem,
+                align=align,
+                template=template,
+                core_idx=core_idx,
+                source_file=vt_tok.file,
+                source_line=vt_tok.line,
+            )
+        )
+
+    def _parse_reserved_directive(self) -> None:
+        res_tok = self._next()  # consume 'reserved'
+        self._anon_group_counter += 1
+        name = f".reserved_{self._anon_group_counter}"
+        run_addr: int | None = None
+        run_mem: str | None = None
+        size: int | None = None
+        align = 4
+
+        if self._peek().kind == "IDENT" and self._peek(1).kind == "PUNCT" and self._peek(1).value == "(":
+            name = self._next().value
+        if self._peek().kind == "PUNCT" and self._peek().value == "(":
+            attrs = self._collect_paren_attrs()
+            for attr_tok, k, v in attrs:
+                if k == "run_addr" and v is not None:
+                    try:
+                        run_mem, run_addr = _parse_mem_ref(v)
+                    except ValueError as exc:
+                        self._report_error(attr_tok, "syntax-error", str(exc))
+                elif k == "size" and v is not None:
+                    try:
+                        size = parse_size(v)
+                    except ValueError as exc:
+                        self._report_error(attr_tok, "syntax-error", str(exc))
+                elif k == "align" and v is not None:
+                    try:
+                        align = parse_size(v)
+                    except ValueError as exc:
+                        self._report_error(attr_tok, "syntax-error", str(exc))
+            self._match("PUNCT", ";")
+        else:
+            # Form: reserved <start> .. <end>;
+            lo_tok, lo_s = self._collect_expr_until({"..", ";", "}"})
+            if self._match("PUNCT", ".."):
+                hi_tok, hi_s = self._collect_expr_until({";", "}"})
+                try:
+                    lo = parse_size(lo_s)
+                    hi = parse_size(hi_s)
+                    run_addr = lo
+                    size = max(0, hi - lo + 1)
+                except ValueError as exc:
+                    self._report_error(lo_tok if not lo_s else hi_tok, "syntax-error", str(exc))
+            self._match("PUNCT", ";")
+
+        grp = SectionGroup(
+            name=name,
+            run_mem=run_mem,
+            run_addr=run_addr,
+            align=align,
+            reserved=True,
+            size=size,
+            source_file=res_tok.file,
+            source_line=res_tok.line,
+        )
+        self.model.group_tree.append(grp)
+        self.model.groups.append(grp)
+
+    def _parse_section_setup(self) -> None:
+        self._next()  # consume 'section_setup'
+        space_parts: list[str] = []
+        while self._peek().kind != "EOF" and not (
+            self._peek().kind == "PUNCT" and self._peek().value == "{"
+        ):
+            if self._peek().kind == "PUNCT" and self._peek().value == "(":
+                self._skip_balanced("(", ")")
+            elif self._peek().kind == "PUNCT" and self._peek().value == ";":
+                self._next()
+                return
+            else:
+                space_parts.append(self._next().value)
+
+        space_core_idx = _extract_core_idx("".join(space_parts))
+        if not self._match("PUNCT", "{"):
+            self._report_error(
+                self._peek(),
+                "syntax-error",
+                "Expected '{' to open section_setup block",
+            )
+            return
+
+        while self._peek().kind != "EOF":
+            if self._match("PUNCT", "}"):
+                break
+            tok = self._peek()
+            if tok.kind == "PUNCT" and tok.value == ";":
+                self._next()
+                continue
+            if tok.kind == "IDENT" and tok.value == "include":
+                self._parse_include()
+                continue
+            if tok.kind == "IDENT" and tok.value == "copytable":
+                self._parse_copytable()
+                continue
+            if tok.kind == "IDENT" and tok.value == "vector_table":
+                self._parse_vector_table(space_core_idx=space_core_idx)
+                continue
+            if tok.kind == "IDENT" and tok.value == "reserved":
+                self._parse_reserved_directive()
+                continue
+            if tok.kind == "IDENT" and tok.value in ("stack", "csa", "heap"):
+                self._parse_special(core_idx=space_core_idx)
+                continue
+            if tok.kind == "IDENT" and tok.value == "checksum":
+                self._parse_checksum()
+                continue
+            self._report_unsupported(
+                tok,
+                "unsupported-directive",
+                f"Unsupported directive {tok.value!r} in section_setup",
+            )
+            self._skip_statement_or_block()
+
+    def _parse_bus_or_space(self) -> None:
+        kind = self._next().value  # 'bus' or 'space'
+        name = self._next().value if self._peek().kind == "IDENT" else kind
+        # Optional inline (...) attribute block
+        if self._peek().kind == "PUNCT" and self._peek().value == "(":
+            self._skip_balanced("(", ")")
+        if self._match("PUNCT", ";"):
+            return
+        if not self._match("PUNCT", "{"):
+            self._skip_statement_or_block()
+            return
+        while self._peek().kind != "EOF":
+            if self._match("PUNCT", "}"):
+                break
+            tok = self._peek()
+            if tok.kind == "PUNCT" and tok.value == ";":
+                self._next()
+                continue
+            if tok.kind == "IDENT" and tok.value == "include":
+                self._parse_include()
+                continue
+            if tok.kind == "IDENT" and tok.value == "map":
+                self._next()
+                map_name = name
+                if self._peek().kind == "IDENT":
+                    map_name = self._next().value
+                attrs = self._collect_paren_attrs()
+                bm = BusMapping(name=map_name, core=self._active_core())
+                for _at, k, v in attrs:
+                    if k == "dest" and v:
+                        bm.dest = v
+                    elif k == "src_offset" and v:
+                        try:
+                            bm.src_offset = parse_size(v)
+                        except ValueError:
+                            pass
+                    elif k == "dest_offset" and v:
+                        try:
+                            bm.dest_offset = parse_size(v)
+                        except ValueError:
+                            pass
+                    elif k == "size" and v:
+                        try:
+                            bm.size = parse_size(v)
+                        except ValueError:
+                            pass
+                self.model.bus_mappings.append(bm)
+                self._match("PUNCT", ";")
+                continue
+            self._skip_statement_or_block()
+
+    def _parse_architecture(self) -> None:
+        self._next()  # consume 'architecture'
+        arch_name = self._next().value if self._peek().kind == "IDENT" else "<anon>"
+        self.model.architectures.append(arch_name)
+        while self._peek().kind != "EOF" and not (
+            self._peek().kind == "PUNCT" and self._peek().value == "{"
+        ):
+            if self._peek().kind == "PUNCT" and self._peek().value == ";":
+                self._next()
+                return
+            self._next()
+        if not self._match("PUNCT", "{"):
+            self._report_error(
+                self._peek(), "syntax-error", f"Expected '{{' to open architecture '{arch_name}'"
+            )
+            return
+        self.parse_scope(stop_at_brace=True, allow_arch_items=True)
+
+    def _parse_processor(self) -> None:
+        self._next()  # consume 'processor'
+        proc_name = self._next().value if self._peek().kind == "IDENT" else "<anon>"
+        self.model.processors.setdefault(proc_name, None)
+        while self._peek().kind != "EOF" and not (
+            self._peek().kind == "PUNCT" and self._peek().value == "{"
+        ):
+            if self._peek().kind == "PUNCT" and self._peek().value == ";":
+                self._next()
+                return
+            self._next()
+        if not self._match("PUNCT", "{"):
+            self._report_error(
+                self._peek(), "syntax-error", f"Expected '{{' to open processor '{proc_name}'"
+            )
+            return
+        self.parse_scope(stop_at_brace=True, processor_name=proc_name, allow_arch_items=True)
+
+    def _parse_core(self) -> None:
+        self._next()  # consume 'core'
+        core_name = self._next().value if self._peek().kind == "IDENT" else f"core{len(self.model.cores)}"
+        core_def = CoreDef(name=core_name)
+        self.model.cores.append(core_def)
+        while self._peek().kind != "EOF" and not (
+            self._peek().kind == "PUNCT" and self._peek().value == "{"
+        ):
+            if self._peek().kind == "PUNCT" and self._peek().value == ";":
+                self._next()
+                return
+            self._next()
+        if not self._match("PUNCT", "{"):
+            self._report_error(
+                self._peek(), "syntax-error", f"Expected '{{' to open core '{core_name}'"
+            )
+            return
+        self._core_stack.append(core_name)
+        try:
+            self.parse_scope(stop_at_brace=True, core_def=core_def, allow_arch_items=True)
+        finally:
+            self._core_stack.pop()
+
     def _parse_derivative(self) -> None:
         self._next()  # consume 'derivative'
-        # Skip derivative name and optional ': base_derivative' until '{'
+        # Skip derivative name and optional ': base_derivative' / 'extends base' until '{'
         while self._peek().kind != "EOF" and not (
             self._peek().kind == "PUNCT" and self._peek().value == "{"
         ):
@@ -1077,9 +2718,16 @@ class _LslParser:
                 self._peek(), "syntax-error", "Expected '{' to open derivative block"
             )
             return
-        self.parse_scope(stop_at_brace=True)
+        self.parse_scope(stop_at_brace=True, allow_arch_items=True)
 
-    def parse_scope(self, stop_at_brace: bool = False) -> None:
+    def parse_scope(
+        self,
+        stop_at_brace: bool = False,
+        *,
+        core_def: CoreDef | None = None,
+        processor_name: str | None = None,
+        allow_arch_items: bool = False,
+    ) -> None:
         while self._peek().kind != "EOF":
             tok = self._peek()
             if stop_at_brace and tok.kind == "PUNCT" and tok.value == "}":
@@ -1104,7 +2752,30 @@ class _LslParser:
                 if kw == "entry":
                     self._parse_entry()
                     continue
+                if kw == "architecture":
+                    if core_def is not None and self._peek(1).kind == "PUNCT" and self._peek(1).value == "=":
+                        self._next()
+                        self._next()
+                        _vt, val = self._collect_expr_until({";", "}"})
+                        core_def.architecture = val or None
+                        self._match("PUNCT", ";")
+                        continue
+                    self._parse_architecture()
+                    continue
+                if kw == "processor":
+                    self._parse_processor()
+                    continue
+                if kw == "core":
+                    self._parse_core()
+                    continue
                 if kw == "derivative":
+                    if processor_name is not None and self._peek(1).kind == "PUNCT" and self._peek(1).value == "=":
+                        self._next()
+                        self._next()
+                        _vt, val = self._collect_expr_until({";", "}"})
+                        self.model.processors[processor_name] = val or None
+                        self._match("PUNCT", ";")
+                        continue
                     self._parse_derivative()
                     continue
                 if kw == "memory":
@@ -1113,8 +2784,47 @@ class _LslParser:
                 if kw == "section_layout":
                     self._parse_section_layout()
                     continue
+                if kw == "section_setup":
+                    self._parse_section_setup()
+                    continue
                 if kw in ("stack", "csa", "heap"):
                     self._parse_special()
+                    continue
+                if kw == "checksum":
+                    self._parse_checksum()
+                    continue
+                if kw in ("bus", "space"):
+                    self._parse_bus_or_space()
+                    continue
+                if allow_arch_items and kw in ("endianness", "vector_table"):
+                    if kw == "vector_table":
+                        self._parse_vector_table()
+                    else:
+                        self._skip_statement_or_block()
+                    continue
+                if core_def is not None and kw == "space_id_offset":
+                    self._next()
+                    self._match("PUNCT", "=")
+                    _vt, val = self._collect_expr_until({";", "}"})
+                    if val:
+                        try:
+                            core_def.space_id_offset = parse_size(val)
+                        except ValueError:
+                            pass
+                    self._match("PUNCT", ";")
+                    continue
+                if core_def is not None and kw == "copytable_space":
+                    self._next()
+                    self._match("PUNCT", "=")
+                    _vt, val = self._collect_expr_until({";", "}"})
+                    core_def.copytable_space = val or None
+                    self._match("PUNCT", ";")
+                    continue
+                if core_def is not None and kw == "import":
+                    self._next()
+                    if self._peek().kind == "IDENT":
+                        core_def.imports.append(self._next().value)
+                    self._match("PUNCT", ";")
                     continue
                 self._report_unsupported(
                     tok,
@@ -1138,27 +2848,40 @@ def parse_lsl(
     include_dirs: Sequence[Path] | None = None,
     source_name: str = "<input>",
     allow_unsupported: bool = False,
+    defines: Mapping[str, str] | None = None,
 ) -> LslModel:
     diagnostics: list[Diagnostic] = []
-    tokens = tokenize(
+    pp = _LslPreprocessor(
+        root_base_dir=base_dir,
+        include_dirs=include_dirs or (),
+        allow_unsupported=allow_unsupported,
+        diagnostics=diagnostics,
+        initial_defines=defines,
+    )
+    init_stack: tuple[Path, ...] = ()
+    if source_name and source_name != "<input>":
+        src_p = Path(source_name)
+        if not src_p.is_absolute() and base_dir is not None:
+            src_p = base_dir / src_p
+        if src_p.is_file():
+            init_stack = (src_p.resolve(),)
+    source_lines = pp.preprocess(
         text,
         file_name=source_name,
         base_dir=base_dir,
-        diagnostics=diagnostics,
+        _include_stack=init_stack,
     )
+    tokens = tokenize_lines(source_lines, diagnostics=diagnostics)
     parser = _LslParser(
         tokens=tokens,
         root_base_dir=base_dir,
         include_dirs=include_dirs or (),
         allow_unsupported=allow_unsupported,
         diagnostics=diagnostics,
+        preprocessor=pp,
     )
-    if source_name and source_name != "<input>":
-        src_p = Path(source_name)
-        if not src_p.is_absolute() and base_dir is not None:
-            src_p = base_dir / src_p
-        if src_p.is_file():
-            parser.seen_files.add(src_p.resolve())
+    if init_stack:
+        parser.seen_files.add(init_stack[0])
     parser.parse_scope(stop_at_brace=False)
     parser.model.diagnostics = diagnostics
 
@@ -1169,8 +2892,18 @@ def parse_lsl(
 
 
 def _select_to_input_spec(pat: str) -> str:
-    p = _validate_select_pattern(pat)
-    return f"*({p})"
+    arch, obj, sec = _parse_select_parts(pat)
+    if arch in (None, "*") and obj in (None, "*"):
+        return f"*({sec})"
+    if arch in (None, "*"):
+        assert obj is not None
+        obj_spec = obj if obj.startswith("*") else f"*{obj}"
+        return f"{obj_spec}({sec})"
+    assert arch is not None
+    arch_spec = arch if arch.startswith("*") else f"*{arch}"
+    if obj in (None, "*"):
+        return f"{arch_spec}:*({sec})"
+    return f"{arch_spec}:{obj}({sec})"
 
 
 def _find_default_mem(model: LslModel, kind: str) -> str:
@@ -1193,7 +2926,7 @@ def _is_bss_group(grp: SectionGroup, run_mem: str | None, mem_by_name: dict[str,
     is_ram = run_mem in mem_by_name and mem_by_name[run_mem].kind == "ram"
     if is_ram:
         for pat in grp.selects:
-            pl = pat.strip().lower()
+            pl = _select_section_part(pat).lower()
             if any(
                 pl.startswith(prefix)
                 for prefix in (".bss", ".sbss", ".zbss", ".sbss3", ".sbss4")
@@ -1223,7 +2956,7 @@ def _is_rom_like_name(sec_name: str) -> bool:
 def _match_sda_role(grp: SectionGroup) -> str | None:
     """Return which SDA symbol group this section satisfies, if any."""
     cname = grp.name.lstrip(".").lower()
-    pats = [p.strip().lower() for p in grp.selects]
+    pats = [_select_section_part(p).lower() for p in grp.selects]
 
     if cname in ("sdata2", "srodata", "zrodata") or any(
         p.startswith((".sdata2", ".srodata", ".zrodata")) for p in pats
@@ -1257,7 +2990,7 @@ def _match_sda_role(grp: SectionGroup) -> str | None:
 
 def _match_sda_bss_fallback(grp: SectionGroup) -> str | None:
     cname = grp.name.lstrip(".").lower()
-    pats = [p.strip().lower() for p in grp.selects]
+    pats = [_select_section_part(p).lower() for p in grp.selects]
     if cname == "sbss3" or any(p.startswith(".sbss3") for p in pats):
         return "a8"
     if cname == "sbss4" or any(p.startswith(".sbss4") for p in pats):
@@ -1288,7 +3021,13 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
         "MEMORY",
         "{",
     ]
+    # Deduplicate memory regions by name (preserving first order, keeping latest definition)
+    dedup_mems: dict[str, MemoryRegion] = {}
     for m in model.memories:
+        dedup_mems[m.name] = m
+    unique_memories = list(dedup_mems.values())
+
+    for m in unique_memories:
         _validate_ident(m.name, "memory")
         lines.append(
             f"  {m.name} ({m.flags}) : ORIGIN = 0x{m.origin:08X}, LENGTH = 0x{m.size:X}"
@@ -1297,7 +3036,7 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
 
     default_rom = _find_default_mem(model, "rom")
     default_ram = _find_default_mem(model, "ram")
-    mem_by_name = {m.name: m for m in model.memories}
+    mem_by_name = {m.name: m for m in unique_memories}
 
     # Resolve SDA section bindings ahead of emission
     sda_sections: dict[str, str] = {}
@@ -1373,7 +3112,8 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
             lines.append(f"    . += 0x{grp.size:X};")
         for pat in grp.selects:
             spec = _select_to_input_spec(pat)
-            if ".text._start" in pat or "traptab" in pat or "inttab" in pat or "bmhd" in pat:
+            sec_part = _select_section_part(pat)
+            if ".text._start" in sec_part or "traptab" in sec_part or "inttab" in sec_part or "bmhd" in sec_part:
                 lines.append(f"    KEEP({spec})")
             else:
                 lines.append(f"    {spec}")
@@ -1407,24 +3147,78 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
                 if sec_name not in copy_sections:
                     copy_sections.append(sec_name)
 
+    # Emit vector tables declared in section_setup (before general code groups)
+    for vt in model.vector_tables:
+        vt_clean = re.sub(r"[^A-Za-z0-9_]", "_", vt.name.lstrip("."))
+        if not vt_clean or not (vt_clean[0].isalpha() or vt_clean[0] == "_"):
+            vt_clean = f"vt_{vt_clean}"
+        sec_name = f".{vt_clean}"
+        vlow = vt_clean.lower()
+        idx = vt.core_idx or _extract_core_idx(vt_clean) or "0"
+        if vt.align is not None:
+            vt_align = vt.align
+        elif "inttab" in vlow:
+            vt_align = 8192
+        else:
+            vt_align = 256
+        run_mem = vt.run_mem
+        if not run_mem and vt.run_addr is not None:
+            for m in unique_memories:
+                if m.origin <= vt.run_addr < m.origin + m.size:
+                    run_mem = m.name
+                    break
+        if not run_mem:
+            run_mem = default_rom
+        addr_part = f" 0x{vt.run_addr:08X}" if vt.run_addr is not None else ""
+        lines.append(f"  {sec_name}{addr_part} : ALIGN({vt_align})")
+        lines.append("  {")
+        if "traptab" in vlow:
+            lines.append(f"    __TRAPTAB_CPU{idx} = .;")
+            lines.append(f"    KEEP(*(.{vt_clean} .traptab_tc{idx} .traptab*))")
+        elif "inttab" in vlow:
+            lines.append(f"    __INTTAB_CPU{idx} = .;")
+            lines.append(f"    KEEP(*(.{vt_clean} .inttab_tc{idx} .inttab*))")
+        else:
+            lines.append(f"    __VECTAB_{vt_clean} = .;")
+            if vt.template and _SELECT_ATOM_RE.fullmatch(vt.template):
+                lines.append(f"    KEEP(*(.{vt_clean} {vt.template}*))")
+            else:
+                lines.append(f"    KEEP(*(.{vt_clean} .{vt_clean}.*))")
+        lines.append(f"    . = ALIGN({vt_align});")
+        lines.append(f"  }} > {run_mem}")
+        lines.append("")
+
     emitted_specials = False
     for grp in model.groups:
         if grp.run_addr is None:
             _emit_group(grp)
 
+    seen_special_secs: set[str] = set()
     for sp in model.specials:
         emitted_specials = True
         _validate_ident(sp.name, sp.kind)
-        mem = sp.mem or default_ram
-        if mem not in mem_by_name:
+        idx_m = re.search(r"(\d+)$", sp.name)
+        idx = idx_m.group(1) if idx_m else (sp.core_idx or "0")
+
+        mem = sp.mem
+        if mem is None and sp.core_idx is not None:
+            for cand in (f"DSPR{sp.core_idx}", f"dspr{sp.core_idx}", f"DSPR_CPU{sp.core_idx}"):
+                if cand in mem_by_name:
+                    mem = cand
+                    break
+        if mem is None or mem not in mem_by_name:
             mem = default_ram
+
         sec_name = f".{sp.name}"
+        if sec_name in seen_special_secs or (not idx_m and sp.core_idx is not None):
+            sec_name = f".{sp.name}_tc{idx}"
+        seen_special_secs.add(sec_name)
+
         lines.append(f"  {sec_name} (NOLOAD) : ALIGN({sp.align})")
         lines.append("  {")
         if sp.kind == "csa":
-            idx_m = re.search(r"(\d+)$", sp.name)
-            idx = idx_m.group(1) if idx_m else "0"
             lines.append(f"    __CSA{idx} = .;")
+            lines.append(f"    __CSA{idx}_BEGIN = .;")
             if idx == "0":
                 lines.append("    __CSA_BEGIN = .;")
             lines.append(f"    . += 0x{sp.size:X};")
@@ -1433,11 +3227,13 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
             if idx == "0":
                 lines.append("    __CSA_END = .;")
         elif sp.kind == "stack":
-            idx_m = re.search(r"(\d+)$", sp.name)
-            idx = idx_m.group(1) if idx_m else "0"
             is_istack = sp.name.lower().startswith("istack")
-            if idx == "0" and not is_istack:
-                lines.append("    __STACK_END = .;")
+            if is_istack:
+                lines.append(f"    __ISTACK{idx}_END = .;")
+            else:
+                lines.append(f"    __USTACK{idx}_END = .;")
+                if idx == "0":
+                    lines.append("    __STACK_END = .;")
             lines.append(f"    . += 0x{sp.size:X};")
             lines.append(f"    . = ALIGN({sp.align});")
             if is_istack:
@@ -1452,6 +3248,33 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
             lines.append(f"    . = ALIGN({sp.align});")
             lines.append("    __HEAP_END = .;")
         lines.append(f"  }} > {mem}")
+        lines.append("")
+
+    # Emit aligned placeholder sections/symbols for LSL-declared checksums
+    for cs in model.checksums:
+        _validate_ident(cs.symbol, "checksum symbol")
+        cs_mem = cs.run_mem
+        if not cs_mem and cs.run_addr is not None:
+            for m in unique_memories:
+                if m.origin <= cs.run_addr < m.origin + m.size:
+                    cs_mem = m.name
+                    break
+        if not cs_mem or cs_mem not in mem_by_name:
+            cs_mem = default_rom
+        addr_part = f" 0x{cs.run_addr:08X}" if cs.run_addr is not None else ""
+        lines.append(f"  .checksum_{cs.name}{addr_part} : ALIGN({cs.align})")
+        lines.append("  {")
+        lines.append(f"    {cs.symbol} = .;")
+        if cs.width_bytes == 4:
+            lines.append("    LONG(0x00000000);")
+            if cs.invert:
+                lines.append("    LONG(0xFFFFFFFF);")
+        else:
+            lines.append("    SHORT(0x0000);")
+            if cs.invert:
+                lines.append("    SHORT(0xFFFF);")
+        lines.append(f"    . = ALIGN({cs.align});")
+        lines.append(f"  }} > {cs_mem}")
         lines.append("")
 
     for grp in model.groups:
@@ -1490,9 +3313,10 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
         key=lambda item: (_COPY_CANONICAL_ORDER.get(item[1], 100), item[0]),
     )
 
+    ct_align = model.copytable.align if model.copytable is not None else 4
     lines.extend(
         [
-            "  .clear_table : ALIGN(4)",
+            f"  .clear_table : ALIGN({ct_align})",
             "  {",
             "    __clear_table = .;",
         ]
@@ -1510,11 +3334,15 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
             "    LONG(-1);",
             f"  }} > {default_rom}",
             "",
-            "  .copy_table : ALIGN(4)",
+            f"  .copy_table : ALIGN({ct_align})",
             "  {",
             "    __copy_table = .;",
         ]
     )
+    if model.copytable is not None:
+        for tbl in model.copytable.tables:
+            if _IDENT_RE.fullmatch(tbl.symbol):
+                lines.append(f"    PROVIDE({tbl.symbol} = __copy_table);")
     for _, sec_name in ordered_copy:
         lines.extend(
             [
@@ -1533,7 +3361,7 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
         ]
     )
 
-    for m in model.memories:
+    for m in unique_memories:
         if m.kind == "rom" and 0x80000000 <= m.origin < 0xA0000000:
             lines.append(
                 f"  PROVIDE(__{m.name}_UNCACHED = ORIGIN({m.name}) + 0x20000000);"
@@ -1566,6 +3394,33 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
         ]
     )
     return "\n".join(lines)
+
+
+def emit_crc_manifest(model: LslModel, source_name: str = "input.lsl") -> dict[str, object]:
+    """Emit a structured JSON-serializable checksum manifest for post-link ELF patching."""
+    entries: list[dict[str, object]] = []
+    for cs in model.checksums:
+        start_val: str = f"0x{cs.start:08X}" if isinstance(cs.start, int) else cs.start
+        end_val: str = f"0x{cs.end:08X}" if isinstance(cs.end, int) else cs.end
+        entries.append(
+            {
+                "name": cs.name,
+                "symbol": cs.symbol,
+                "algorithm": cs.algorithm,
+                "width_bytes": cs.width_bytes,
+                "byteorder": cs.byteorder,
+                "start": start_val,
+                "end": end_val,
+                "fill": cs.fill,
+                "exclude_self": cs.exclude_self,
+                "invert": cs.invert,
+            }
+        )
+    return {
+        "version": 1,
+        "source": _sanitize_source_name(source_name),
+        "checksums": entries,
+    }
 
 
 SELF_TEST_LSL = """
@@ -1633,12 +3488,12 @@ def _run_extended_self_tests() -> None:
         assert "app.lsl:1: error: [missing-include]" in msg, msg
         assert "tc39x.lsl" in msg, msg
 
-    # 2. Unsupported directives (section_setup, contiguous, priority) fail by default
+    # 2. Unsupported directives (overlay, contiguous, priority) fail by default
     #    and succeed as warnings with --allow-unsupported
     unsupported_lsl = """
 memory PFLASH0 { mau = 8; size = 1M; type = rom; map ( dest_offset=0x80000000, size=1M ); }
 memory DSPR0 { mau = 8; size = 128K; type = ram; map ( dest_offset=0x70000000, size=128K ); }
-section_setup :vtc:linear { vector_table "vt0" (size = 256); }
+overlay ov0 { size = 256; }
 section_layout :vtc:linear
 {
     group .text (ordered, contiguous, priority = 1, run_addr=mem:PFLASH0, align=4)
@@ -1655,7 +3510,7 @@ section_layout :vtc:linear
         msg = str(exc)
         assert "unsupported-directive" in codes, exc.diagnostics
         assert "unsupported-attr" in codes, exc.diagnostics
-        assert "section_setup" in msg, msg
+        assert "overlay" in msg, msg
         assert "contiguous" in msg, msg
         assert "priority" in msg, msg
         assert "vendor.lsl:" in msg, msg
@@ -1664,7 +3519,7 @@ section_layout :vtc:linear
         unsupported_lsl, source_name="vendor.lsl", allow_unsupported=True
     )
     assert all(d.severity == "warning" for d in warn_model.diagnostics)
-    assert any("section_setup" in d.message for d in warn_model.diagnostics)
+    assert any("overlay" in d.message for d in warn_model.diagnostics)
     assert any("contiguous" in d.message for d in warn_model.diagnostics)
     assert any("priority" in d.message for d in warn_model.diagnostics)
 
@@ -1790,6 +3645,281 @@ section_layout :vtc:linear
         assert proc_ok.returncode == 0, proc_ok.stderr
         assert ".inner_vectors : ALIGN(32)" in proc_ok.stdout, proc_ok.stdout
         assert "FILL(0xAA);" in proc_ok.stdout, proc_ok.stdout
+
+    # 4. Audit iLLD fixture: #define, #ifndef, #if/#elif/#else/#endif, #undef, #include,
+    #    architecture/processor/core blocks, section_setup (copytable, vector_table, reserved),
+    #    extended select ([.data*], *:file.o:*, parenthesized, attribute filters), and checksums
+    with tempfile.TemporaryDirectory() as td:
+        root_dir = Path(td)
+        proj_dir = root_dir / "proj"
+        inc_dir = root_dir / "illd_inc"
+        proj_dir.mkdir()
+        inc_dir.mkdir()
+
+        (inc_dir / "tc4dx_arch.lsl").write_text(
+            """
+#ifndef __TC4DX_ARCH_LSL__
+#define __TC4DX_ARCH_LSL__
+#define PFLASH_BASE 0x80000000
+#define DSPR0_BASE  0x70000000
+#define DSPR1_BASE  0x60000000
+
+architecture TC
+{
+    endianness { little; }
+    bus fpi_bus { mau = 8; width = 32; }
+    space linear
+    {
+        id = 1;
+        mau = 8;
+        map (src_offset=0x0, dest_offset=0x0, size=4G, dest=bus:fpi_bus);
+    }
+}
+
+architecture TC1V1.8 extends TC
+{
+}
+
+processor mpe
+{
+    derivative = tc4dx;
+}
+
+derivative tc4dx
+{
+    core tc0
+    {
+        architecture = TC1V1.8;
+        space_id_offset = 100;
+        copytable_space = vtc:linear;
+        memory PFLASH0
+        {
+            mau = 8;
+            size = 4M;
+            type = rom;
+            map (dest=bus:tc0:fpi_bus, dest_offset=PFLASH_BASE, size=4M);
+        }
+        memory DSPR0
+        {
+            mau = 8;
+            size = 240K;
+            type = ram;
+            map (dest=bus:tc0:fpi_bus, dest_offset=DSPR0_BASE, size=240K);
+        }
+        csa csa (size = CSA_SIZE, align = 64);
+        stack ustack (min_size = 16K, fixed, align = 8);
+        stack istack (min_size = 4K, fixed, align = 8);
+    }
+    core tc1
+    {
+        architecture = TC1V1.8;
+        space_id_offset = 200;
+        memory DSPR1
+        {
+            mau = 8;
+            size = 240K;
+            type = ram;
+            map (dest=bus:tc1:fpi_bus, dest_offset=DSPR1_BASE, size=240K);
+        }
+        csa csa (size = 8K, align = 64);
+        stack ustack (min_size = 8K, fixed, align = 8);
+    }
+    core vtc
+    {
+        architecture = TC;
+        import tc0;
+        import tc1;
+    }
+}
+#endif
+""",
+            encoding="utf-8",
+        )
+
+        audit_lsl = """
+#ifndef CSA_SIZE
+#define CSA_SIZE 8K
+#endif
+#define ENABLE_CRC 1
+#define TEMP_MACRO 99
+#undef TEMP_MACRO
+#if defined(ENABLE_CRC) && (ENABLE_CRC == 1) && !defined(TEMP_MACRO)
+#define CRC_ALGO crc32
+#elif 0
+#define CRC_ALGO bad_algo
+#else
+#define CRC_ALGO crc16
+#endif
+
+#include "tc4dx_arch.lsl"
+
+entry "_start";
+
+section_setup :vtc:linear
+{
+    copytable
+    (
+        align = 4,
+        dest = linear,
+        table
+        {
+            symbol = "_lc_ub_table_tc0";
+            space = :tc0:linear, :tc0:abs18;
+        }
+    );
+    vector_table "traptab_tc0" (vector_size = 32, size = 8, run_addr = PFLASH_BASE + 0x100);
+    vector_table "inttab_tc0" (vector_size = 32, size = 256, run_addr = PFLASH_BASE + 0x2000);
+    reserved 0x7003B000 .. 0x7003B0FF;
+    checksum app_crc (algorithm = CRC_ALGO, start = PFLASH_BASE, end = 0x80004000, align = 4);
+    checksum app_crc16 (algorithm = crc16_ccitt, range = 0x80000000 .. 0x80001000, align = 2, invert = true);
+}
+
+section_layout :vtc:linear
+{
+    group .text (ordered, run_addr=mem:PFLASH0, align=4)
+    {
+        select [x] ".text._start";
+        select ("[.text*]", "*:file.o:*");
+    }
+    group .sdata2 (ordered, run_addr=mem:PFLASH0, align=4)
+    {
+        select "[.sdata2*]";
+    }
+    group .sdata (ordered, run_addr=mem:DSPR0, load_addr=mem:PFLASH0, align=4)
+    {
+        select [r+w] "[.sdata*]";
+    }
+    group .sdata3 (ordered, run_addr=mem:DSPR0, load_addr=mem:PFLASH0, align=4)
+    {
+        select "[.sdata3*]";
+    }
+    group .sdata4 (ordered, run_addr=mem:DSPR0, load_addr=mem:PFLASH0, align=4)
+    {
+        select "[.sdata4*]";
+    }
+    group .data (ordered, run_addr=mem:DSPR0, load_addr=mem:PFLASH0, align=4)
+    {
+        select "[.data*]";
+        select "*:driver.o:.data*" (attributes = rw);
+    }
+    group .bss (ordered, run_addr=mem:DSPR0, align=4)
+    {
+        select "[.bss*]";
+    }
+}
+"""
+        audit_path = proj_dir / "audit_illd.lsl"
+        out_ld_path = proj_dir / "audit_illd.ld"
+        audit_path.write_text(audit_lsl, encoding="utf-8")
+
+        proc_audit = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "-I",
+                str(inc_dir),
+                "-D",
+                "CSA_SIZE=12K",
+                "-o",
+                str(out_ld_path),
+                str(audit_path),
+            ],
+            text=True,
+            capture_output=True,
+        )
+        assert proc_audit.returncode == 0, f"Audit fixture failed:\n{proc_audit.stderr}"
+        ld_out = out_ld_path.read_text(encoding="utf-8")
+        crc_manifest_path = out_ld_path.with_suffix(".crc.json")
+        assert crc_manifest_path.is_file(), "Expected auto-generated .crc.json manifest"
+        manifest = json.loads(crc_manifest_path.read_text(encoding="utf-8"))
+        assert len(manifest["checksums"]) == 2, manifest
+        assert manifest["checksums"][0]["algorithm"] == "crc32", manifest
+        assert manifest["checksums"][0]["symbol"] == "__CHECKSUM_app_crc", manifest
+        assert manifest["checksums"][1]["algorithm"] == "crc16_ccitt", manifest
+        assert manifest["checksums"][1]["invert"] is True, manifest
+
+        assert "PFLASH0 (rx) : ORIGIN = 0x80000000, LENGTH = 0x400000" in ld_out, ld_out
+        assert "DSPR0 (rwx) : ORIGIN = 0x70000000, LENGTH = 0x3C000" in ld_out, ld_out
+        assert "DSPR1 (rwx) : ORIGIN = 0x60000000, LENGTH = 0x3C000" in ld_out, ld_out
+        assert "__TRAPTAB_CPU0 = .;" in ld_out, ld_out
+        assert "__INTTAB_CPU0 = .;" in ld_out, ld_out
+        assert "PROVIDE(_lc_ub_table_tc0 = __copy_table);" in ld_out, ld_out
+        assert ". += 0x3000;" in ld_out, ld_out  # -D CSA_SIZE=12K applied
+        assert "__CSA0_END = .;" in ld_out, ld_out
+        assert "__CSA1_END = .;" in ld_out, ld_out
+        assert "__USTACK0 = .;" in ld_out, ld_out
+        assert "__USTACK1 = .;" in ld_out, ld_out
+        assert "__ISTACK0 = .;" in ld_out, ld_out
+        assert "*file.o(*)" in ld_out, ld_out
+        assert "*driver.o(.data*)" in ld_out, ld_out
+        assert "*(.data*)" in ld_out, ld_out
+        assert "__CHECKSUM_app_crc = .;" in ld_out, ld_out
+        assert "__CHECKSUM_app_crc16 = .;" in ld_out, ld_out
+
+        # Verify model hierarchy metadata
+        audit_model = parse_lsl(
+            audit_lsl,
+            base_dir=proj_dir,
+            include_dirs=[inc_dir],
+            source_name="audit_illd.lsl",
+            defines={"CSA_SIZE": "12K"},
+        )
+        assert "TC" in audit_model.architectures and "TC1V1.8" in audit_model.architectures
+        assert audit_model.processors.get("mpe") == "tc4dx"
+        assert [c.name for c in audit_model.cores] == ["tc0", "tc1", "vtc"]
+        assert len(audit_model.bus_mappings) >= 4
+
+        # Verify exact file:line diagnostic preservation across #include + macro expansion
+        (inc_dir / "bad_inc.lsl").write_text(
+            "/* line 1 */\n"
+            "/* line 2 */\n"
+            "bad_unknown_directive foo;\n",
+            encoding="utf-8",
+        )
+        try:
+            parse_lsl(
+                '#define M 1\n#include "bad_inc.lsl"\n',
+                base_dir=proj_dir,
+                include_dirs=[inc_dir],
+                source_name="main.lsl",
+            )
+            raise AssertionError("Expected LslParseError for bad_inc.lsl")
+        except LslParseError as exc:
+            msg = str(exc)
+            assert "bad_inc.lsl:3: error: [unsupported-directive]" in msg, msg
+
+        # Verify #include respects sandbox (blocks ../ traversal, absolute paths, and escaping symlinks)
+        outside = root_dir / "secret.lsl"
+        outside.write_text('entry "SECRET";\n', encoding="utf-8")
+        esc_link = proj_dir / "esc.lsl"
+        esc_link.symlink_to(outside)
+        for bad_pp_inc in (
+            '#include "../secret.lsl"\n',
+            f'#include "{outside}"\n',
+            '#include "esc.lsl"\n',
+        ):
+            try:
+                parse_lsl(bad_pp_inc, base_dir=proj_dir)
+                raise AssertionError(f"Expected LslParseError for disallowed #include: {bad_pp_inc!r}")
+            except LslParseError as exc:
+                assert any(d.code == "disallowed-include" for d in exc.diagnostics), exc.diagnostics
+
+        # Verify unsupported #if expression and unknown checksum algorithm fail with file:line errors
+        try:
+            parse_lsl("#if unknown_fn(1)\n#endif\n", source_name="bad_if.lsl")
+            raise AssertionError("Expected LslParseError for unsupported #if expression")
+        except LslParseError as exc:
+            assert "bad_if.lsl:1: error: [unsupported-preproc]" in str(exc), str(exc)
+
+        try:
+            parse_lsl(
+                "memory PFLASH0 { mau = 8; size = 1M; type = rom; map (dest_offset=0x80000000, size=1M); }\n"
+                "section_setup :vtc:linear { checksum c0 (algorithm = sha999, start = 0x80000000, end = 0x80000100); }\n",
+                source_name="bad_crc.lsl",
+            )
+            raise AssertionError("Expected LslParseError for unknown checksum algorithm")
+        except LslParseError as exc:
+            assert "bad_crc.lsl:2: error: [unsupported-checksum]" in str(exc), str(exc)
 
 
 def run_self_test() -> int:
@@ -1930,6 +4060,30 @@ def run_self_test() -> int:
         ),
     )
     _expect_value_error(
+        "select bracket breakout",
+        lambda: parse_lsl(
+            base_mem
+            + 'section_layout :vtc:linear { group .text (run_addr=mem:RAM) '
+            '{ select "[.text) INCLUDE evil.ld]"; } }\n'
+        ),
+    )
+    _expect_value_error(
+        "select colon breakout",
+        lambda: parse_lsl(
+            base_mem
+            + 'section_layout :vtc:linear { group .text (run_addr=mem:RAM) '
+            '{ select "*:file.o):.text*"; } }\n'
+        ),
+    )
+    _expect_value_error(
+        "select too many colons",
+        lambda: parse_lsl(
+            base_mem
+            + 'section_layout :vtc:linear { group .text (run_addr=mem:RAM) '
+            '{ select "a:b:c:.text*"; } }\n'
+        ),
+    )
+    _expect_value_error(
         "select whitespace/newline",
         lambda: _select_to_input_spec(".text*\n"),
     )
@@ -2011,6 +4165,20 @@ def run_self_test() -> int:
     return 0
 
 
+def _parse_cli_defines(raw_defines: Sequence[str]) -> dict[str, str]:
+    defines: dict[str, str] = {}
+    for item in raw_defines:
+        if "=" in item:
+            name, val = item.split("=", 1)
+        else:
+            name, val = item, "1"
+        name = name.strip()
+        if not _IDENT_RE.fullmatch(name):
+            raise ValueError(f"Invalid macro name in -D: {item!r}")
+        defines[name] = val
+    return defines
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Translate TASKING .lsl to LLD GNU .ld")
     ap.add_argument("input", nargs="?", help="Input TASKING .lsl file")
@@ -2021,6 +4189,19 @@ def main() -> int:
         action="append",
         default=[],
         help="Additional allowed root directory to search for LSL include files (repeatable)",
+    )
+    ap.add_argument(
+        "-D",
+        "--define",
+        action="append",
+        default=[],
+        metavar="NAME[=VALUE]",
+        help="Predefine a preprocessor macro (repeatable)",
+    )
+    ap.add_argument(
+        "--crc-manifest",
+        default=None,
+        help="Output path for JSON checksum manifest (auto-written beside -o when checksums exist)",
     )
     ap.add_argument(
         "--allow-unsupported",
@@ -2040,12 +4221,14 @@ def main() -> int:
     src = in_path.read_text(encoding="utf-8")
 
     try:
+        defines = _parse_cli_defines(args.define)
         model = parse_lsl(
             src,
             base_dir=in_path.parent,
             include_dirs=include_dirs,
             source_name=args.input,
             allow_unsupported=args.allow_unsupported,
+            defines=defines,
         )
         out = emit_gnu_ld(model, os.path.basename(args.input))
     except LslParseError as exc:
@@ -2059,9 +4242,23 @@ def main() -> int:
     for diag in model.diagnostics:
         print(diag.format(), file=sys.stderr)
     if args.output:
-        Path(args.output).write_text(out, encoding="utf-8")
+        out_path = Path(args.output)
+        out_path.write_text(out, encoding="utf-8")
+        if args.crc_manifest or model.checksums:
+            manifest_path = (
+                Path(args.crc_manifest)
+                if args.crc_manifest
+                else out_path.with_suffix(".crc.json")
+            )
+            manifest = emit_crc_manifest(model, os.path.basename(args.input))
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     else:
         sys.stdout.write(out)
+        if args.crc_manifest:
+            manifest = emit_crc_manifest(model, os.path.basename(args.input))
+            Path(args.crc_manifest).write_text(
+                json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+            )
     return 0
 
 

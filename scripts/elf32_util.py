@@ -9,12 +9,14 @@ into a single zero-dependency module.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import struct
 import sys
+import zlib
 
 ELF_MAGIC = b"\x7fELF"
 ELFCLASS32 = 1
@@ -392,6 +394,218 @@ class Elf32:
             sizes[sh.name] = sizes.get(sh.name, 0) + sh.sh_size
         return sizes
 
+    def read_paddr_range(self, start: int, end: int, *, fill: int = 0xFF) -> bytes:
+        """Reconstruct contiguous bytes for physical/load address range [start, end).
+
+        Overlays all PT_LOAD file payloads by ``p_paddr``; uncovered gaps are
+        filled with ``fill`` (0..255, default 0xFF for erased NOR flash).
+        """
+        if start < 0 or end < start:
+            raise ValueError(f"Invalid address range: 0x{start:08x}..0x{end:08x}")
+        if not (0 <= fill <= 0xFF):
+            raise ValueError(f"Fill byte must be in 0..255, got {fill}")
+        length = end - start
+        buf = bytearray([fill]) * length
+        for ph in self.program_headers():
+            if ph.p_type != PT_LOAD or ph.p_filesz == 0:
+                continue
+            self._validate_load_segment(ph, None)
+            seg_lo = ph.p_paddr
+            seg_hi = ph.p_paddr + ph.p_filesz
+            ov_lo = max(start, seg_lo)
+            ov_hi = min(end, seg_hi)
+            if ov_lo < ov_hi:
+                file_lo = ph.p_offset + (ov_lo - seg_lo)
+                file_hi = file_lo + (ov_hi - ov_lo)
+                buf[ov_lo - start : ov_hi - start] = self.data[file_lo:file_hi]
+        return bytes(buf)
+
+    def addr_to_file_offset(self, addr: int, size: int) -> int:
+        """Map an address range [addr, addr + size) in a PT_LOAD segment to its ELF file offset."""
+        if size <= 0:
+            raise ValueError(f"Patch size must be positive, got {size}")
+        for ph in self.program_headers():
+            if ph.p_type != PT_LOAD or ph.p_filesz == 0:
+                continue
+            self._validate_load_segment(ph, None)
+            if ph.p_vaddr <= addr and addr + size <= ph.p_vaddr + ph.p_filesz:
+                return ph.p_offset + (addr - ph.p_vaddr)
+        for ph in self.program_headers():
+            if ph.p_type != PT_LOAD or ph.p_filesz == 0:
+                continue
+            if ph.p_paddr <= addr and addr + size <= ph.p_paddr + ph.p_filesz:
+                return ph.p_offset + (addr - ph.p_paddr)
+        raise ValueError(
+            f"Address range 0x{addr:08x}..0x{addr + size:08x} is not backed by PT_LOAD file data in {self._label}"
+        )
+
+
+def _crc32c(data: bytes) -> int:
+    """Compute CRC-32C (Castagnoli, poly 0x1EDC6F41 reflected 0x82F63B78)."""
+    crc = 0xFFFFFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ 0x82F63B78
+            else:
+                crc >>= 1
+    return (~crc) & 0xFFFFFFFF
+
+
+def _crc16_msb(data: bytes, *, poly: int, init: int) -> int:
+    crc = init & 0xFFFF
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ poly) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return crc
+
+
+def _crc16_lsb(data: bytes, *, poly: int, init: int) -> int:
+    crc = init & 0xFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ poly
+            else:
+                crc >>= 1
+    return crc & 0xFFFF
+
+
+CRC_ALGORITHMS: dict[str, tuple[str, int, Callable[[bytes], int]]] = {
+    "crc32": ("crc32", 4, lambda d: zlib.crc32(d) & 0xFFFFFFFF),
+    "crc32_ieee": ("crc32", 4, lambda d: zlib.crc32(d) & 0xFFFFFFFF),
+    "crc-32": ("crc32", 4, lambda d: zlib.crc32(d) & 0xFFFFFFFF),
+    "ieee802.3": ("crc32", 4, lambda d: zlib.crc32(d) & 0xFFFFFFFF),
+    "crc32c": ("crc32c", 4, _crc32c),
+    "crc32_castagnoli": ("crc32c", 4, _crc32c),
+    "crc16": ("crc16_ccitt", 2, lambda d: _crc16_msb(d, poly=0x1021, init=0xFFFF)),
+    "crc16_ccitt": ("crc16_ccitt", 2, lambda d: _crc16_msb(d, poly=0x1021, init=0xFFFF)),
+    "crc16_ccitt_false": ("crc16_ccitt", 2, lambda d: _crc16_msb(d, poly=0x1021, init=0xFFFF)),
+    "crc-16-ccitt": ("crc16_ccitt", 2, lambda d: _crc16_msb(d, poly=0x1021, init=0xFFFF)),
+    "crc16_xmodem": ("crc16_xmodem", 2, lambda d: _crc16_msb(d, poly=0x1021, init=0x0000)),
+    "crc16_modbus": ("crc16_modbus", 2, lambda d: _crc16_lsb(d, poly=0xA001, init=0xFFFF)),
+    "crc16_ibm": ("crc16_modbus", 2, lambda d: _crc16_lsb(d, poly=0xA001, init=0xFFFF)),
+}
+
+
+def compute_crc(algorithm: str, data: bytes) -> tuple[int, int]:
+    """Compute CRC value for ``algorithm`` over ``data``, returning ``(value, width_bytes)``."""
+    key = algorithm.strip().lower()
+    if key not in CRC_ALGORITHMS:
+        supported = ", ".join(sorted(CRC_ALGORITHMS))
+        raise ValueError(f"Unsupported CRC algorithm {algorithm!r} (supported: {supported})")
+    _canon, width, fn = CRC_ALGORITHMS[key]
+    return fn(data), width
+
+
+def _resolve_manifest_addr(elf: Elf32, spec: int | str, field_name: str) -> int:
+    if isinstance(spec, int):
+        return spec
+    if isinstance(spec, str):
+        s = spec.strip()
+        try:
+            return int(s, 0)
+        except ValueError:
+            return elf.find_symbol(s)
+    raise ValueError(f"Invalid manifest {field_name}: {spec!r}")
+
+
+def patch_elf32_crcs(
+    elf_bytes: bytes,
+    manifest: Mapping[str, object],
+    *,
+    path: str | None = None,
+    verify_only: bool = False,
+) -> tuple[bytes, list[dict[str, object]]]:
+    """Compute and patch (or verify) all checksum entries described by ``manifest``.
+
+    Returns ``(updated_elf_bytes, results)``. In ``verify_only`` mode, raises
+    ``ValueError`` if any slot in ``elf_bytes`` does not match the computed CRC.
+    """
+    entries = manifest.get("checksums")
+    if not isinstance(entries, list):
+        raise ValueError("CRC manifest missing 'checksums' list")
+
+    buf = bytearray(elf_bytes)
+    results: list[dict[str, object]] = []
+
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"Invalid checksum manifest entry: {entry!r}")
+        elf = Elf32(bytes(buf), path=path)
+        name = str(entry.get("name", "<unnamed>"))
+        symbol = str(entry.get("symbol", "")).strip()
+        if not symbol:
+            raise ValueError(f"Checksum entry {name!r} missing 'symbol'")
+        algorithm = str(entry.get("algorithm", "")).strip()
+        if not algorithm:
+            raise ValueError(f"Checksum entry {name!r} missing 'algorithm'")
+        if "start" not in entry or "end" not in entry:
+            raise ValueError(f"Checksum entry {name!r} missing 'start' or 'end'")
+
+        start_addr = _resolve_manifest_addr(elf, entry["start"], "start")  # type: ignore[arg-type]
+        end_addr = _resolve_manifest_addr(elf, entry["end"], "end")  # type: ignore[arg-type]
+        fill = int(entry.get("fill", 0xFF))  # type: ignore[arg-type]
+        byteorder = str(entry.get("byteorder", "little")).strip().lower()
+        if byteorder not in ("little", "big"):
+            raise ValueError(f"Invalid byteorder {byteorder!r} for checksum {name!r}")
+        invert = bool(entry.get("invert", False))
+        exclude_self = bool(entry.get("exclude_self", True))
+
+        _probe_val, width = compute_crc(algorithm, b"")
+        slot_bytes = width * (2 if invert else 1)
+        sym_addr = elf.find_symbol(symbol)
+        file_off = elf.addr_to_file_offset(sym_addr, slot_bytes)
+
+        region = elf.read_paddr_range(start_addr, end_addr, fill=fill)
+        if exclude_self:
+            ov_lo = max(start_addr, sym_addr)
+            ov_hi = min(end_addr, sym_addr + slot_bytes)
+            if ov_lo < ov_hi:
+                region = region[: ov_lo - start_addr] + region[ov_hi - start_addr :]
+
+        crc_val, width = compute_crc(algorithm, region)
+        mask = (1 << (width * 8)) - 1
+        packed = crc_val.to_bytes(width, byteorder)
+        if invert:
+            inv_val = (~crc_val) & mask
+            packed += inv_val.to_bytes(width, byteorder)
+        else:
+            inv_val = None
+
+        existing = bytes(buf[file_off : file_off + slot_bytes])
+        if verify_only:
+            if existing != packed:
+                raise ValueError(
+                    f"CRC mismatch for {name!r} ({symbol} @ 0x{sym_addr:08x}): "
+                    f"got {existing.hex()}, expected {packed.hex()}"
+                )
+        else:
+            buf[file_off : file_off + slot_bytes] = packed
+
+        results.append(
+            {
+                "name": name,
+                "symbol": symbol,
+                "address": sym_addr,
+                "file_offset": file_off,
+                "algorithm": algorithm,
+                "width_bytes": width,
+                "start": start_addr,
+                "end": end_addr,
+                "crc": crc_val,
+                "inverted_crc": inv_val,
+            }
+        )
+
+    return bytes(buf), results
+
 
 def parse_elf32_bytes(
     data: bytes,
@@ -575,6 +789,32 @@ def _cmd_check_size(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_patch_crc(args: argparse.Namespace) -> int:
+    elf_path = Path(args.elf)
+    manifest_path = Path(args.manifest)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    raw = elf_path.read_bytes()
+    patched, results = patch_elf32_crcs(
+        raw,
+        manifest,
+        path=str(elf_path),
+        verify_only=args.verify,
+    )
+    if not args.verify:
+        out_path = Path(args.output) if args.output else elf_path
+        out_path.write_bytes(patched)
+    action = "Verified" if args.verify else "Patched"
+    for r in results:
+        width = int(r["width_bytes"])  # type: ignore[arg-type]
+        hex_w = width * 2
+        print(
+            f"[patch-crc] {action} {r['name']} ({r['symbol']} @ 0x{r['address']:08x}): "
+            f"{r['algorithm']}=0x{r['crc']:0{hex_w}x} "
+            f"[0x{r['start']:08x}..0x{r['end']:08x})"
+        )
+    return 0
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="ELF32 RAM-range and section instruction verification utility"
@@ -659,6 +899,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Report one or more LABEL:SMALL:LARGE .text* size pairs without failing",
     )
     p_sz.set_defaults(func=_cmd_check_size)
+
+    p_crc = sub.add_parser(
+        "patch-crc",
+        help="Compute and patch (or verify) LSL-declared CRC32/CRC16 checksums in an ELF32 binary",
+    )
+    p_crc.add_argument("elf", help="Path to linked ELF32 binary")
+    p_crc.add_argument(
+        "--manifest",
+        required=True,
+        help="Path to JSON checksum manifest generated by scripts/lsl-to-ld.py",
+    )
+    p_crc.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Optional output ELF path (defaults to patching input ELF in place)",
+    )
+    p_crc.add_argument(
+        "--verify",
+        action="store_true",
+        help="Verify existing ELF checksum slots match manifest without modifying the file",
+    )
+    p_crc.set_defaults(func=_cmd_patch_crc)
 
     return parser
 

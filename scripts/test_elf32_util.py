@@ -997,5 +997,163 @@ class TestElf32Util(unittest.TestCase):
                 mod.verify_flash_elf(elf_p, dis_p, obj_bad)
 
 
+class TestElf32CrcPatching(unittest.TestCase):
+    def test_crc_standard_check_vectors(self) -> None:
+        vec = b"123456789"
+        expected = {
+            "crc32": (0xCBF43926, 4),
+            "crc32_ieee": (0xCBF43926, 4),
+            "crc32c": (0xE3069283, 4),
+            "crc16": (0x29B1, 2),
+            "crc16_ccitt": (0x29B1, 2),
+            "crc16_xmodem": (0x31C3, 2),
+            "crc16_modbus": (0x4B37, 2),
+        }
+        for alg, exp in expected.items():
+            with self.subTest(algorithm=alg):
+                self.assertEqual(elf32_util.compute_crc(alg, vec), exp)
+
+        with self.assertRaises(ValueError):
+            elf32_util.compute_crc("unknown_crc_alg", vec)
+
+    def test_patch_crc_inplace_output_verify_and_exclude_self(self) -> None:
+        import json
+
+        base = 0x80000000
+        # Payload: 16 bytes of data, 4-byte CRC32 slot at +16, 4-byte CRC16+inv slot at +20
+        payload = b"123456789" + b"\xaa" * 7 + b"\x00" * 8
+        raw_elf = build_synthetic_elf32(
+            e_entry=base,
+            segments=[(elf32_util.PT_LOAD, base, payload, len(payload))],
+            symbols=[
+                ("__RANGE_START", base, 0),
+                ("__RANGE_END", base + 9, 0),
+                ("__CRC32_SLOT", base + 16, 4),
+                ("__CRC16_INV_SLOT", base + 20, 4),
+            ],
+        )
+
+        manifest = {
+            "version": 1,
+            "source": "unit.lsl",
+            "checksums": [
+                {
+                    "name": "crc32_sym_range",
+                    "symbol": "__CRC32_SLOT",
+                    "algorithm": "crc32",
+                    "start": "__RANGE_START",
+                    "end": "__RANGE_END",
+                    "fill": 0xFF,
+                    "byteorder": "little",
+                    "invert": False,
+                    "exclude_self": True,
+                },
+                {
+                    "name": "crc16_self_inside",
+                    "symbol": "__CRC16_INV_SLOT",
+                    "algorithm": "crc16_ccitt",
+                    "start": f"0x{base:08X}",
+                    "end": f"0x{base + 24:08X}",
+                    "fill": 0xFF,
+                    "byteorder": "little",
+                    "invert": True,
+                    "exclude_self": True,
+                },
+            ],
+        }
+
+        # Unpatched ELF fails --verify
+        with self.assertRaises(ValueError):
+            elf32_util.patch_elf32_crcs(raw_elf, manifest, verify_only=True)
+
+        patched, results = elf32_util.patch_elf32_crcs(raw_elf, manifest)
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0]["crc"], 0xCBF43926)
+        self.assertEqual(results[1]["inverted_crc"], (~int(results[1]["crc"])) & 0xFFFF)  # type: ignore[arg-type]
+
+        # Patched ELF passes --verify
+        _, verify_res = elf32_util.patch_elf32_crcs(patched, manifest, verify_only=True)
+        self.assertEqual(verify_res[0]["crc"], 0xCBF43926)
+
+        # CLI test: -o output, in-place, and --verify
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            elf_in = td_p / "in.elf"
+            elf_out = td_p / "out.elf"
+            man_p = td_p / "in.crc.json"
+            elf_in.write_bytes(raw_elf)
+            man_p.write_text(json.dumps(manifest), encoding="utf-8")
+
+            # -o writes patched ELF without altering input
+            proc_out = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "elf32_util.py"),
+                    "patch-crc",
+                    str(elf_in),
+                    "--manifest",
+                    str(man_p),
+                    "-o",
+                    str(elf_out),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_out.returncode, 0, msg=proc_out.stderr)
+            self.assertEqual(elf_in.read_bytes(), raw_elf)
+            self.assertEqual(elf_out.read_bytes(), patched)
+
+            # --verify on output passes, on untouched input fails
+            proc_v_ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "elf32_util.py"),
+                    "patch-crc",
+                    str(elf_out),
+                    "--manifest",
+                    str(man_p),
+                    "--verify",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_v_ok.returncode, 0, msg=proc_v_ok.stderr)
+
+            proc_v_fail = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "elf32_util.py"),
+                    "patch-crc",
+                    str(elf_in),
+                    "--manifest",
+                    str(man_p),
+                    "--verify",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc_v_fail.returncode, 0)
+
+            # In-place patch updates elf_in directly
+            proc_inplace = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "elf32_util.py"),
+                    "patch-crc",
+                    str(elf_in),
+                    "--manifest",
+                    str(man_p),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_inplace.returncode, 0, msg=proc_inplace.stderr)
+            self.assertEqual(elf_in.read_bytes(), patched)
+
+
 if __name__ == "__main__":
     unittest.main()

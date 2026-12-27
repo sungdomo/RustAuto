@@ -2,6 +2,7 @@
 """Verify TriCore TC3xx/TC4xx multi-core flash ELF layout, UCB BMHD CRC32, copy/clear tables, and _start disassembly."""
 
 import argparse
+import json
 import re
 import struct
 import sys
@@ -204,8 +205,10 @@ def verify_flash_elf(
     obj_path: Path | None = None,
     *,
     require_bmhd: bool = False,
+    crc_manifest: Path | None = None,
 ) -> None:
-    elf = _parse_elf32_checked(elf_path.read_bytes(), path=elf_path)
+    elf_bytes = elf_path.read_bytes()
+    elf = _parse_elf32_checked(elf_bytes, path=elf_path)
     shdrs = elf.section_headers()
     secs = {sh.name: sh for sh in shdrs if sh.name}
     syms = elf.symbols()
@@ -412,6 +415,19 @@ def verify_flash_elf(
         if missing_relocs:
             raise AssertionError(f"{obj_path} missing startup relocations: {missing_relocs}")
 
+    # 9. Optionally verify LSL-declared post-link CRC checksum slots.
+    if crc_manifest is not None:
+        manifest_data = json.loads(crc_manifest.read_text(encoding="utf-8"))
+        try:
+            elf32_util.patch_elf32_crcs(
+                elf_bytes,
+                manifest_data,
+                path=str(elf_path),
+                verify_only=True,
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise AssertionError(f"LSL CRC manifest verification failed: {exc}") from exc
+
 
 def _build_bmhd_blob(*, is_tc4xx: bool, ucb_addr: int, corrupt: str | None = None) -> bytes:
     buf = bytearray(512)
@@ -551,6 +567,7 @@ def _build_synthetic_elf(
         ("__INTTAB_CPU0", inttab_addr),
         ("__init_array_start", pflash + 0x2090),
         ("__init_array_end", pflash + 0x2090),
+        ("__CHECKSUM_app", ucb_addr + 0x100),
     ]
     for core in range(1, 6):
         base = 0x70000000 - core * 0x10000000
@@ -776,6 +793,55 @@ def run_self_test() -> None:
             else:
                 raise AssertionError(f"Self-test failed to reject TC3xx iLLD corruption mode: {mode}")
 
+        # 3. Post-link LSL CRC manifest patching + verification (pass & tamper detection)
+        elf_bytes, dis_text = _build_synthetic_elf(is_tc4xx=True, illd=False)
+        manifest_p = td / "crc_manifest.json"
+        manifest_data = {
+            "version": 1,
+            "source": "self_test.lsl",
+            "checksums": [
+                {
+                    "name": "pflash_tables_crc32",
+                    "symbol": "__CHECKSUM_app",
+                    "algorithm": "crc32",
+                    "width_bytes": 4,
+                    "byteorder": "little",
+                    "start": "0x80002100",
+                    "end": "0x80002220",
+                    "fill": 255,
+                    "exclude_self": True,
+                    "invert": False,
+                }
+            ],
+        }
+        manifest_p.write_text(json.dumps(manifest_data), encoding="utf-8")
+        elf_p.write_bytes(elf_bytes)
+        dis_p.write_text(dis_text, encoding="utf-8")
+        # Unpatched ELF must fail CRC verification
+        try:
+            verify_flash_elf(elf_p, dis_p, require_bmhd=True, crc_manifest=manifest_p)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("Self-test failed to reject unpatched LSL CRC slot")
+
+        # Patched ELF must pass full verify_flash_elf (including BMHD, tables, and LSL CRC)
+        patched_bytes, results = elf32_util.patch_elf32_crcs(elf_bytes, manifest_data, path=str(elf_p))
+        assert len(results) == 1
+        elf_p.write_bytes(patched_bytes)
+        verify_flash_elf(elf_p, dis_p, require_bmhd=True, crc_manifest=manifest_p)
+
+        # Flipping one byte of the patched CRC must be rejected
+        tampered = bytearray(patched_bytes)
+        tampered[int(results[0]["file_offset"])] ^= 0x01  # type: ignore[arg-type]
+        elf_p.write_bytes(bytes(tampered))
+        try:
+            verify_flash_elf(elf_p, dis_p, require_bmhd=True, crc_manifest=manifest_p)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("Self-test failed to reject tampered LSL CRC slot")
+
     print("verify-tricore-flash-elf.py --self-test PASS")
 
 
@@ -785,6 +851,12 @@ def main() -> int:
     ap.add_argument("--dis", type=Path, help="llvm-objdump -d disassembly file")
     ap.add_argument("--obj", type=Path, default=None, help="Optional startup .o file for relocation check")
     ap.add_argument("--require-bmhd", action="store_true", help="Fail if .bmhd_0 section is missing or empty")
+    ap.add_argument(
+        "--crc-manifest",
+        type=Path,
+        default=None,
+        help="Optional JSON checksum manifest (from scripts/lsl-to-ld.py) to verify post-link CRCs",
+    )
     ap.add_argument("--self-test", action="store_true", help="Run built-in verifier self-test")
     args = ap.parse_args()
 
@@ -794,7 +866,13 @@ def main() -> int:
     if not args.elf or not args.dis:
         ap.error("--elf and --dis are required unless --self-test is given")
 
-    verify_flash_elf(args.elf, args.dis, args.obj, require_bmhd=args.require_bmhd)
+    verify_flash_elf(
+        args.elf,
+        args.dis,
+        args.obj,
+        require_bmhd=args.require_bmhd,
+        crc_manifest=args.crc_manifest,
+    )
     print(f"[verify-tricore-flash-elf] PASS: {args.elf}")
     return 0
 

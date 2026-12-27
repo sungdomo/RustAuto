@@ -161,6 +161,97 @@ def main() -> int:
         assert required in syms, f"Missing iLLD linker symbol: {required}"
     print("[illd-interop] aurix-tc4dx-illd.ld PFLASH link + iLLD symbol checks PASS")
 
+    # 2b. Convert a stock-style iLLD .lsl (with #define/#ifndef/#include, architecture/core,
+    #     section_setup copytable, extended select, and checksum), link via ld.lld, and patch CRC
+    lsl_inc_dir = BUILD_DIR / "illd_lsl_inc"
+    lsl_inc_dir.mkdir(parents=True, exist_ok=True)
+    (lsl_inc_dir / "tc4dx_mem.lsl").write_text(
+        """
+#ifndef __TC4DX_MEM_LSL__
+#define __TC4DX_MEM_LSL__
+architecture TC { endianness { little; } bus fpi_bus { mau = 8; width = 32; } }
+architecture TC1V1.8 extends TC {}
+processor mpe { derivative = tc4dx; }
+derivative tc4dx
+{
+    core tc0
+    {
+        architecture = TC1V1.8;
+        memory PFLASH0 { mau = 8; size = 4M; type = rom; map (dest=bus:tc0:fpi_bus, dest_offset=0x80000000, size=4M); }
+        memory DSPR0   { mau = 8; size = 240K; type = ram; map (dest=bus:tc0:fpi_bus, dest_offset=0x70000000, size=240K); }
+        csa csa (size = CSA_SIZE, align = 64);
+        stack ustack (min_size = 16K, fixed, align = 8);
+        stack istack (min_size = 4K, fixed, align = 8);
+    }
+}
+#endif
+""",
+        encoding="utf-8",
+    )
+    conv_lsl = BUILD_DIR / "tc4dx_illd_converted.lsl"
+    conv_ld = BUILD_DIR / "tc4dx_illd_converted.ld"
+    conv_crc = BUILD_DIR / "tc4dx_illd_converted.crc.json"
+    conv_elf = BUILD_DIR / "illd_tc4_from_lsl.elf"
+    conv_lsl.write_text(
+        """
+#ifndef CSA_SIZE
+#define CSA_SIZE 8K
+#endif
+#include "tc4dx_mem.lsl"
+entry "_start";
+section_setup :vtc:linear
+{
+    copytable (align = 4, dest = linear, table { symbol = "_lc_ub_table_tc0"; space = :tc0:linear; });
+    vector_table "traptab_tc0" (vector_size = 32, size = 8, run_addr = 0x80000100);
+    checksum illd_pflash (algorithm = crc32, start = 0x80000000, end = 0x80004000, align = 4);
+}
+section_layout :vtc:linear
+{
+    group .text (ordered, run_addr=mem:PFLASH0, align=4)
+    {
+        select [x] ".text._start";
+        select ("[.text*]", "*:illd_driver_sim.o:*");
+    }
+    group .rodata (ordered, run_addr=mem:PFLASH0, align=4) { select "[.rodata*]"; }
+    group .sdata2 (ordered, run_addr=mem:PFLASH0, align=4) { select "[.sdata2*]"; select "[.srodata*]"; }
+    group .sdata  (ordered, run_addr=mem:DSPR0, load_addr=mem:PFLASH0, align=4) { select "[.sdata*]"; }
+    group .sbss   (ordered, run_addr=mem:DSPR0, align=4) { select "[.sbss*]"; }
+    group .sdata3 (ordered, run_addr=mem:DSPR0, load_addr=mem:PFLASH0, align=4) { select "[.sdata3*]"; select "[.a8data*]"; }
+    group .sbss3  (ordered, run_addr=mem:DSPR0, align=4) { select "[.sbss3*]"; }
+    group .sdata4 (ordered, run_addr=mem:DSPR0, load_addr=mem:PFLASH0, align=4) { select "[.sdata4*]"; select "[.a9data*]"; }
+    group .sbss4  (ordered, run_addr=mem:DSPR0, align=4) { select "[.sbss4*]"; }
+    group .data   (ordered, run_addr=mem:DSPR0, load_addr=mem:PFLASH0, align=4) { select "[.data*]"; }
+    group .bss    (ordered, run_addr=mem:DSPR0, align=4) { select "[.bss*]"; }
+}
+""",
+        encoding="utf-8",
+    )
+    run([
+        sys.executable, str(ROOT / "scripts" / "lsl-to-ld.py"),
+        "-I", str(lsl_inc_dir), "-D", "CSA_SIZE=8K",
+        "-o", str(conv_ld), str(conv_lsl),
+    ])
+    assert conv_crc.is_file(), f"Missing generated CRC manifest: {conv_crc}"
+    run([
+        str(LLD), "-flavor", "gnu", "-T", str(conv_ld),
+        str(start_tc4), str(probe_tc4), str(drv_tc4), str(main_tc4),
+        "-o", str(conv_elf),
+    ])
+    conv_syms = run([str(LLVM_NM), str(conv_elf)]).stdout
+    for required in ("__A0_MEM", "__A1_MEM", "__A8_MEM", "__A9_MEM",
+                     "__CSA0_END", "__USTACK0", "__clear_table", "__copy_table",
+                     "__CHECKSUM_illd_pflash"):
+        assert required in conv_syms, f"Missing converted LSL linker symbol: {required}"
+    run([
+        sys.executable, str(ROOT / "scripts" / "elf32_util.py"),
+        "patch-crc", str(conv_elf), "--manifest", str(conv_crc),
+    ])
+    run([
+        sys.executable, str(ROOT / "scripts" / "elf32_util.py"),
+        "patch-crc", str(conv_elf), "--manifest", str(conv_crc), "--verify",
+    ])
+    print("[illd-interop] Converted iLLD .lsl -> ld.lld link + symbols + post-link CRC PASS")
+
     # 3. Verify __TRICORE_CORE__ predefined macro values
     macro_tc3 = run([
         str(CLANG), "--target=tricore-unknown-none-eabi", "-mcpu=tc37x",
