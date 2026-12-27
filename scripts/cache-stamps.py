@@ -9,6 +9,7 @@ or compiler change triggers an incremental rebuild.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -74,10 +75,11 @@ SAFETY_TOOL_CRATES = (
 )
 
 
-def _sha256_file(path: Path, cache: dict[Path, str]) -> str:
-    digest = cache.get(path)
-    if digest is not None:
-        return digest
+def _default_workers() -> int:
+    return min(16, max(1, os.cpu_count() or 4))
+
+
+def _sha256_file_uncached(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
         while True:
@@ -85,9 +87,48 @@ def _sha256_file(path: Path, cache: dict[Path, str]) -> str:
             if not chunk:
                 break
             h.update(chunk)
-    digest = h.hexdigest()
-    cache[path] = digest
+    return h.hexdigest()
+
+
+def _sha256_file(path: Path, cache: dict[Path, str]) -> str:
+    resolved = path.resolve()
+    digest = cache.get(resolved)
+    if digest is not None:
+        return digest
+    digest = _sha256_file_uncached(resolved)
+    cache[resolved] = digest
     return digest
+
+
+def _prefetch_sha256(
+    paths: list[Path],
+    cache: dict[Path, str],
+    workers: int | None = None,
+) -> None:
+    max_workers = _default_workers() if workers is None else max(1, workers)
+    unique_resolved: list[Path] = []
+    seen: set[Path] = set()
+    for path in paths:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if resolved not in cache and resolved not in seen and resolved.is_file():
+            seen.add(resolved)
+            unique_resolved.append(resolved)
+    if not unique_resolved:
+        return
+    if max_workers <= 1 or len(unique_resolved) == 1:
+        for resolved in unique_resolved:
+            cache[resolved] = _sha256_file_uncached(resolved)
+        return
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(unique_resolved))) as pool:
+        futures = [
+            (resolved, pool.submit(_sha256_file_uncached, resolved))
+            for resolved in unique_resolved
+        ]
+        for resolved, fut in futures:
+            cache[resolved] = fut.result()
 
 
 def _collect_files(
@@ -291,15 +332,32 @@ def _group_specs(root: Path) -> list[dict]:
     ]
 
 
-def record_manifest(root: Path) -> Path:
-    file_cache: dict[Path, str] = {}
-    groups_data: dict[str, dict] = {}
-
-    for spec in _group_specs(root):
+def _collect_group_files(
+    root: Path,
+    specs: list[dict],
+) -> list[tuple[dict, list[Path], list[Path]]]:
+    collected: list[tuple[dict, list[Path], list[Path]]] = []
+    for spec in specs:
         repo_files = _collect_files(root, spec["repo_inputs"])
         if spec.get("include_std_rlibs"):
             repo_files = sorted(set(repo_files) | set(_collect_std_sysroot_rlibs(root)))
         upstream_files = _collect_files(root, spec["optional_upstream_inputs"])
+        collected.append((spec, repo_files, upstream_files))
+    return collected
+
+
+def record_manifest(root: Path, *, workers: int | None = None) -> Path:
+    file_cache: dict[Path, str] = {}
+    groups_data: dict[str, dict] = {}
+
+    collected_groups = _collect_group_files(root, _group_specs(root))
+    all_paths: list[Path] = []
+    for _spec, repo_files, upstream_files in collected_groups:
+        all_paths.extend(repo_files)
+        all_paths.extend(upstream_files)
+    _prefetch_sha256(all_paths, file_cache, workers=workers)
+
+    for spec, repo_files, upstream_files in collected_groups:
         groups_data[spec["name"]] = {
             "repo_digest": _digest_files(root, repo_files, file_cache),
             "repo_file_count": len(repo_files),
@@ -330,7 +388,11 @@ def _touch_paths(paths: list[Path], ts_ns: int) -> int:
     return touched
 
 
-def restore_timestamps(root: Path) -> tuple[list[str], list[str]]:
+def restore_timestamps(
+    root: Path,
+    *,
+    workers: int | None = None,
+) -> tuple[list[str], list[str]]:
     manifest_path = root / MANIFEST_REL
     if not manifest_path.is_file():
         raise FileNotFoundError(
@@ -345,21 +407,29 @@ def restore_timestamps(root: Path) -> tuple[list[str], list[str]]:
     matched: list[str] = []
     mismatched: list[str] = []
 
-    # Compute a base timestamp strictly >= now and >= all tracked input mtimes.
-    all_specs = _group_specs(root)
+    # Collect group files once and compute a base timestamp >= now and >= all tracked input mtimes.
+    collected_groups = _collect_group_files(root, _group_specs(root))
     max_input_ns = time.time_ns()
-    for spec in all_specs:
-        files = _collect_files(root, spec["repo_inputs"] + spec["optional_upstream_inputs"])
-        if spec.get("include_std_rlibs"):
-            files.extend(_collect_std_sysroot_rlibs(root))
-        mt = _max_mtime_ns(files)
+    all_paths: list[Path] = []
+    for spec, repo_files, upstream_files in collected_groups:
+        mt = max(_max_mtime_ns(repo_files), _max_mtime_ns(upstream_files))
         if mt > max_input_ns:
             max_input_ns = mt
+        rec = recorded_groups.get(spec["name"])
+        if rec is not None:
+            all_paths.extend(repo_files)
+            if upstream_files and rec.get("upstream_digest") is not None:
+                all_paths.extend(upstream_files)
 
     lld_path = root / LLD_REL
     stage1_lld_path = root / STAGE1_RUST_LLD_REL
     if lld_path.is_file():
         max_input_ns = max(max_input_ns, lld_path.stat().st_mtime_ns)
+        if stage1_lld_path.is_file():
+            all_paths.append(lld_path)
+            all_paths.append(stage1_lld_path)
+
+    _prefetch_sha256(all_paths, file_cache, workers=workers)
 
     cur_ns = max_input_ns + 1_000_000
 
@@ -372,7 +442,7 @@ def restore_timestamps(root: Path) -> tuple[list[str], list[str]]:
         os.utime(stage1_lld_path, ns=(cur_ns, cur_ns))
         cur_ns += 1_000_000
 
-    for spec in all_specs:
+    for spec, repo_files, upstream_files in collected_groups:
         name = spec["name"]
         rec = recorded_groups.get(name)
         deps_ok = all(group_valid.get(dep, False) for dep in spec["deps"])
@@ -381,16 +451,12 @@ def restore_timestamps(root: Path) -> tuple[list[str], list[str]]:
             mismatched.append(name)
             continue
 
-        repo_files = _collect_files(root, spec["repo_inputs"])
-        if spec.get("include_std_rlibs"):
-            repo_files = sorted(set(repo_files) | set(_collect_std_sysroot_rlibs(root)))
         cur_repo_digest = _digest_files(root, repo_files, file_cache)
         if cur_repo_digest != rec.get("repo_digest"):
             group_valid[name] = False
             mismatched.append(name)
             continue
 
-        upstream_files = _collect_files(root, spec["optional_upstream_inputs"])
         if upstream_files:
             rec_up = rec.get("upstream_digest")
             if rec_up is None or _digest_files(root, upstream_files, file_cache) != rec_up:

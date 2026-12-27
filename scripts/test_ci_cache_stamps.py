@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import shutil
@@ -13,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPTS_DIR.parent
@@ -442,6 +445,194 @@ class TestCiCacheStamps(unittest.TestCase):
 
         cc_action = (ROOT_DIR / ".github/actions/compiler-cache/action.yml").read_text(encoding="utf-8")
         self.assertIn("'upstream/llvm-project/llvm/utils/lit'", cc_action)
+
+    def test_sha256_file_deduplicates_symlinked_clang_binaries(self) -> None:
+        bcr_mod = _load_module("build-c-runtime.py", "test_bcr_symlink_mod")
+        cs_mod = _load_module("cache-stamps.py", "test_cs_symlink_mod")
+        with tempfile.TemporaryDirectory(prefix="rustauto-symlink-hash-") as td:
+            bin_dir = Path(td)
+            clang22 = bin_dir / "clang-22"
+            payload = b"clang-22-binary-payload\n" * 64
+            clang22.write_bytes(payload)
+            expected = hashlib.sha256(payload).hexdigest()
+
+            clang = bin_dir / "clang"
+            clangxx = bin_dir / "clang++"
+            clang.symlink_to("clang-22")
+            clangxx.symlink_to("clang-22")
+
+            bcr_cache: dict[str, str] = {}
+            with mock.patch.object(
+                bcr_mod, "_sha256_file_uncached", wraps=bcr_mod._sha256_file_uncached
+            ) as bcr_uncached:
+                d1 = bcr_mod._sha256_file(str(clang), bcr_cache)
+                d2 = bcr_mod._sha256_file(str(clangxx), bcr_cache)
+                self.assertEqual(d1, expected)
+                self.assertEqual(d2, expected)
+                self.assertEqual(len(bcr_cache), 1)
+                self.assertIn(os.path.realpath(str(clang22)), bcr_cache)
+                self.assertEqual(bcr_uncached.call_count, 1)
+
+            cs_cache: dict[Path, str] = {}
+            with mock.patch.object(
+                cs_mod, "_sha256_file_uncached", wraps=cs_mod._sha256_file_uncached
+            ) as cs_uncached:
+                d3 = cs_mod._sha256_file(clang, cs_cache)
+                d4 = cs_mod._sha256_file(clangxx, cs_cache)
+                self.assertEqual(d3, expected)
+                self.assertEqual(d4, expected)
+                self.assertEqual(len(cs_cache), 1)
+                self.assertIn(clang22.resolve(), cs_cache)
+                self.assertEqual(cs_uncached.call_count, 1)
+
+    def test_cache_stamps_parallel_and_symlink_manifest_parity(self) -> None:
+        cs_mod = _load_module("cache-stamps.py", "test_cs_parity_mod")
+        with tempfile.TemporaryDirectory(prefix="rustauto-cache-parity-") as td:
+            ws = Path(td)
+            _prepare_mock_workspace(ws)
+
+            bin_dir = ws / "build/llvm-rustc/bin"
+            clang_payload = b"#!/bin/sh\n# clang-22 payload\nexit 0\n"
+            clang22 = bin_dir / "clang-22"
+            _write_file(clang22, clang_payload, executable=True)
+            (bin_dir / "clang").unlink()
+            (bin_dir / "clang++").unlink()
+            (bin_dir / "clang").symlink_to("clang-22")
+            (bin_dir / "clang++").symlink_to("clang-22")
+
+            # Compute serial reference manifest digests using raw relative paths.
+            expected_groups: dict[str, dict] = {}
+            for spec in cs_mod._group_specs(ws):
+                repo_files = cs_mod._collect_files(ws, spec["repo_inputs"])
+                if spec.get("include_std_rlibs"):
+                    repo_files = sorted(set(repo_files) | set(cs_mod._collect_std_sysroot_rlibs(ws)))
+                upstream_files = cs_mod._collect_files(ws, spec["optional_upstream_inputs"])
+
+                def _ref_digest(files: list[Path]) -> str:
+                    h = hashlib.sha256()
+                    for p in files:
+                        h.update(p.relative_to(ws).as_posix().encode("utf-8"))
+                        h.update(b"\0")
+                        h.update(hashlib.sha256(p.read_bytes()).hexdigest().encode("ascii"))
+                        h.update(b"\n")
+                    return h.hexdigest()
+
+                expected_groups[spec["name"]] = {
+                    "repo_digest": _ref_digest(repo_files),
+                    "repo_file_count": len(repo_files),
+                    "upstream_digest": _ref_digest(upstream_files) if upstream_files else None,
+                    "upstream_file_count": len(upstream_files),
+                }
+
+            manifest_path = cs_mod.record_manifest(ws, workers=4)
+            parallel_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(parallel_manifest["groups"], expected_groups)
+
+            serial_manifest_path = cs_mod.record_manifest(ws, workers=1)
+            serial_manifest = json.loads(serial_manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(parallel_manifest, serial_manifest)
+
+            matched, mismatched = cs_mod.restore_timestamps(ws, workers=4)
+            self.assertEqual(mismatched, [])
+            self.assertIn("c-runtime", matched)
+
+    def test_build_c_runtime_skips_hashing_on_fresh_incremental_run(self) -> None:
+        mod = _load_module("build-c-runtime.py", "test_bcr_defer_mod")
+        with tempfile.TemporaryDirectory(prefix="rustauto-bcr-defer-") as td:
+            ws = Path(td)
+            shutil.copytree(ROOT_DIR / "runtime/c", ws / "runtime/c")
+            shutil.copytree(ROOT_DIR / "bsp/common", ws / "bsp/common")
+            builtins = ws / "upstream/llvm-project/compiler-rt/lib/builtins"
+            builtins.mkdir(parents=True)
+            (builtins / "CMakeLists.txt").write_text("set(GENERIC_SOURCES adddf3.c)\n", encoding="utf-8")
+            (builtins / "adddf3.c").write_text("int adddf3(void) { return 0; }\n", encoding="utf-8")
+
+            bin_dir = ws / "build/llvm-rustc/bin"
+            bin_dir.mkdir(parents=True)
+            _write_file(bin_dir / "clang-22", b"clang-22-stub\n", executable=True)
+            (bin_dir / "clang").symlink_to("clang-22")
+            (bin_dir / "clang++").symlink_to("clang-22")
+            _write_file(bin_dir / "llvm-mc", b"llvm-mc-stub\n", executable=True)
+            _write_file(bin_dir / "llvm-ar", b"llvm-ar-stub\n", executable=True)
+
+            mod.ROOT = str(ws)
+            mod.LLVM_BIN = str(bin_dir)
+            mod.CLANG = str(bin_dir / "clang")
+            mod.CLANGXX = str(bin_dir / "clang++")
+            mod.LLVM_MC = str(bin_dir / "llvm-mc")
+            mod.LLVM_AR = str(bin_dir / "llvm-ar")
+            mod.BUILTINS_DIR = str(builtins)
+            mod.RUNTIME_DIR = str(ws / "runtime/c")
+            mod.BSP_COMMON_DIR = str(ws / "bsp/common")
+            mod.OUT_ROOT = str(ws / "build/c-runtime")
+            mod.CLANG_RT_ROOT = str(ws / "build/llvm-rustc/lib/clang/22/lib")
+            mod.RUNTIMES_ROOT = str(ws / "build/llvm-rustc/lib/clang-runtimes")
+            mod.MULTILIBS = [
+                {
+                    "dir": "tricore/tc162",
+                    "triple": "tricore-unknown-none-eabi",
+                    "cpu": "tc37x",
+                    "crt0": str(ws / "runtime/c/crt/tricore_crt0.s"),
+                    "setjmp": str(ws / "runtime/c/crt/tricore_setjmp.s"),
+                    "unwind_asm": str(ws / "runtime/c/crt/tricore_unwind.s"),
+                    "ld": str(ws / "runtime/c/ld/tricore_default.ld"),
+                    "default_for_triple": True,
+                }
+            ]
+
+            def fake_tool(_cmd_prefix: list[str], out_path: str) -> str:
+                Path(out_path).write_bytes(b"ELF-OBJ")
+                return out_path
+
+            def fake_ar(lib_path: str, _objs: list[str]) -> str:
+                Path(lib_path).write_bytes(b"!<arch>\n")
+                return lib_path
+
+            with (
+                mock.patch.object(mod, "run_atomic_tool", side_effect=fake_tool) as tool_mock,
+                mock.patch.object(mod, "archive_atomic", side_effect=fake_ar) as ar_mock,
+                mock.patch.object(sys, "argv", ["build-c-runtime.py", "--workers", "4"]),
+            ):
+                # 1. Cold build populates outputs and .digests.json.
+                mod.main()
+                self.assertGreater(tool_mock.call_count, 0)
+                self.assertGreater(ar_mock.call_count, 0)
+                digests_path = ws / "build/c-runtime/.digests.json"
+                self.assertTrue(digests_path.is_file())
+                initial_digests = json.loads(digests_path.read_text(encoding="utf-8"))
+                self.assertGreater(len(initial_digests), 0)
+
+                # 2. Fresh incremental run skips all SHA-256 hashing and .digests.json writes.
+                tool_mock.reset_mock()
+                ar_mock.reset_mock()
+                with (
+                    mock.patch.object(mod, "_sha256_file", wraps=mod._sha256_file) as sha_mock,
+                    mock.patch.object(
+                        mod, "_sha256_file_uncached", wraps=mod._sha256_file_uncached
+                    ) as uncached_mock,
+                    mock.patch.object(
+                        mod, "save_digest_manifest", wraps=mod.save_digest_manifest
+                    ) as save_mock,
+                ):
+                    mod.main()
+                    self.assertEqual(sha_mock.call_count, 0)
+                    self.assertEqual(uncached_mock.call_count, 0)
+                    self.assertEqual(save_mock.call_count, 0)
+                    self.assertEqual(tool_mock.call_count, 0)
+                    self.assertEqual(ar_mock.call_count, 0)
+
+                # 3. Missing .digests.json entry falls back to hashing without recompiling fresh outputs.
+                partial_digests = dict(initial_digests)
+                removed_key = next(iter(partial_digests))
+                del partial_digests[removed_key]
+                digests_path.write_text(json.dumps(partial_digests), encoding="utf-8")
+                with mock.patch.object(mod, "_sha256_file", wraps=mod._sha256_file) as sha_mock:
+                    mod.main()
+                    self.assertGreater(sha_mock.call_count, 0)
+                    self.assertEqual(tool_mock.call_count, 0)
+                    self.assertEqual(ar_mock.call_count, 0)
+                repopulated = json.loads(digests_path.read_text(encoding="utf-8"))
+                self.assertEqual(repopulated, initial_digests)
 
 
 if __name__ == "__main__":
