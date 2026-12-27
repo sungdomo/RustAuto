@@ -867,21 +867,14 @@ SDValue TriCoreTargetLowering::LowerDYNAMIC_STACKALLOC(
   return DAG.getMergeValues({NewSP, Chain}, dl);
 }
 
-SDValue TriCoreTargetLowering::LowerFPSETCC(TriCoreISD::NodeType CmpOpc,
-                                            SDValue LHS, SDValue RHS,
-                                            ISD::CondCode CC, MVT ResVT,
-                                            const SDLoc &dl,
-                                            SelectionDAG &DAG) const {
+SDValue TriCoreTargetLowering::LowerFPCmpMask(TriCoreISD::NodeType CmpOpc,
+                                              SDValue LHS, SDValue RHS,
+                                              ISD::CondCode CC, const SDLoc &dl,
+                                              SelectionDAG &DAG) const {
   // TriCore cmp.f / cmp.df bitmask: bit 0 (1) = LT, bit 1 (2) = EQ,
   //                                 bit 2 (4) = GT, bit 3 (8) = UNORD.
   uint32_t MaskBits = 0;
   switch (CC) {
-  case ISD::SETFALSE:
-  case ISD::SETFALSE2:
-    return DAG.getConstant(0, dl, ResVT);
-  case ISD::SETTRUE:
-  case ISD::SETTRUE2:
-    return DAG.getConstant(1, dl, ResVT);
   case ISD::SETOEQ:
   case ISD::SETEQ:
     MaskBits = 0x2;
@@ -935,8 +928,21 @@ SDValue TriCoreTargetLowering::LowerFPSETCC(TriCoreISD::NodeType CmpOpc,
   }
 
   SDValue CmpBits = DAG.getNode(CmpOpc, dl, MVT::i32, LHS, RHS);
-  SDValue Masked = DAG.getNode(ISD::AND, dl, MVT::i32, CmpBits,
-                               DAG.getConstant(MaskBits, dl, MVT::i32));
+  return DAG.getNode(ISD::AND, dl, MVT::i32, CmpBits,
+                     DAG.getConstant(MaskBits, dl, MVT::i32));
+}
+
+SDValue TriCoreTargetLowering::LowerFPSETCC(TriCoreISD::NodeType CmpOpc,
+                                            SDValue LHS, SDValue RHS,
+                                            ISD::CondCode CC, MVT ResVT,
+                                            const SDLoc &dl,
+                                            SelectionDAG &DAG) const {
+  if (CC == ISD::SETFALSE || CC == ISD::SETFALSE2)
+    return DAG.getConstant(0, dl, ResVT);
+  if (CC == ISD::SETTRUE || CC == ISD::SETTRUE2)
+    return DAG.getConstant(1, dl, ResVT);
+
+  SDValue Masked = LowerFPCmpMask(CmpOpc, LHS, RHS, CC, dl, DAG);
   return DAG.getNode(TriCoreISD::SETCC, dl, ResVT,
                      DAG.getConstant(ISD::SETNE, dl, MVT::i32), Masked,
                      DAG.getConstant(0, dl, MVT::i32));
@@ -951,12 +957,17 @@ SDValue TriCoreTargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   SDLoc dl(Op);
 
   if (LHS.getValueType() == MVT::f32 || LHS.getValueType() == MVT::f64) {
+    if (CC == ISD::SETFALSE || CC == ISD::SETFALSE2)
+      return Chain;
+    if (CC == ISD::SETTRUE || CC == ISD::SETTRUE2)
+      return DAG.getNode(ISD::BR, dl, MVT::Other, Chain, Dest);
+
     TriCoreISD::NodeType CmpOpc = (LHS.getValueType() == MVT::f64)
                                       ? TriCoreISD::DFCMP
                                       : TriCoreISD::FCMP;
-    SDValue Cond = LowerFPSETCC(CmpOpc, LHS, RHS, CC, MVT::i32, dl, DAG);
+    SDValue Masked = LowerFPCmpMask(CmpOpc, LHS, RHS, CC, dl, DAG);
     return DAG.getNode(TriCoreISD::BR_CC, dl, MVT::Other, Chain,
-                       DAG.getConstant(ISD::SETNE, dl, MVT::i32), Cond,
+                       DAG.getConstant(ISD::SETNE, dl, MVT::i32), Masked,
                        DAG.getConstant(0, dl, MVT::i32), Dest);
   }
 

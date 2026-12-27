@@ -92,6 +92,9 @@ public:
 private:
   SDValue LowerBR_CC(SDValue Op, SelectionDAG &DAG) const;
   SDValue LowerSETCC(SDValue Op, SelectionDAG &DAG) const;
+  SDValue LowerFPCmpMask(TriCoreISD::NodeType CmpOpc, SDValue LHS, SDValue RHS,
+                         ISD::CondCode CC, const SDLoc &dl,
+                         SelectionDAG &DAG) const;
   SDValue LowerFPSETCC(TriCoreISD::NodeType CmpOpc, SDValue LHS, SDValue RHS,
                        ISD::CondCode CC, MVT ResVT, const SDLoc &dl,
                        SelectionDAG &DAG) const;

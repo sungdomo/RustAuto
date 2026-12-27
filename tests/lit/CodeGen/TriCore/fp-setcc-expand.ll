@@ -133,7 +133,7 @@ else:
 ; TC49X-LABEL: f32_br_cc_olt:
 ; TC49X: cmp.f d{{[0-9]+}}, d4, d5
 ; TC49X: and d{{[0-9]+}}, d{{[0-9]+}}, 14
-; TC49X: ne d{{[0-9]+}}, d{{[0-9]+}}, d{{[0-9]+}}
+; TC49X-NOT: ne
 ; TC49X: jnz d{{[0-9]+}}, .LBB
 ; TC49X: ret
 
@@ -151,7 +151,7 @@ else:
 ; TC49X-LABEL: f32_br_cc_ugt:
 ; TC49X: cmp.f d{{[0-9]+}}, d4, d5
 ; TC49X: and d{{[0-9]+}}, d{{[0-9]+}}, 3
-; TC49X: ne d{{[0-9]+}}, d{{[0-9]+}}, d{{[0-9]+}}
+; TC49X-NOT: ne
 ; TC49X: jnz d{{[0-9]+}}, .LBB
 ; TC49X: ret
 
@@ -281,7 +281,7 @@ else:
 ; TC49X-LABEL: f64_br_cc_olt:
 ; TC49X: cmp.df d{{[0-9]+}}, e4, e6
 ; TC49X: and d{{[0-9]+}}, d{{[0-9]+}}, 14
-; TC49X: ne d{{[0-9]+}}, d{{[0-9]+}}, d{{[0-9]+}}
+; TC49X-NOT: ne
 ; TC49X: jnz d{{[0-9]+}}, .LBB
 ; TC49X: ret
 
@@ -299,7 +299,7 @@ else:
 ; TC49X-LABEL: f64_br_cc_ugt:
 ; TC49X: cmp.df d{{[0-9]+}}, e4, e6
 ; TC49X: and d{{[0-9]+}}, d{{[0-9]+}}, 3
-; TC49X: ne d{{[0-9]+}}, d{{[0-9]+}}, d{{[0-9]+}}
+; TC49X-NOT: ne
 ; TC49X: jnz d{{[0-9]+}}, .LBB
 ; TC49X: ret
 
