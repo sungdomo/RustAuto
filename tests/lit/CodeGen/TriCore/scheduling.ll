@@ -36,19 +36,19 @@ define i32 @test_div_occupancy(i32 %a, i32 %b, i32 %c, i32 %d) {
   ret i32 %res
 }
 
-; Address-pipe instructions (LEA32_sda, LEA32_sda_a1, LEA32_sda_a8, LEA32_sda_a9) paired with IP ALU ops.
+; LS-pipe instructions (LD32_w_bol_sda, _a1, _a8, _a9) paired with IP ALU ops.
 define i32 @test_addr_pipe_pairing(i32 %x, i32 %y) {
 ; TC18-LABEL: test_addr_pipe_pairing:
-; TC18-DAG: lea {{a[0-9]+}}, [a0]g_a0
-; TC18-DAG: lea {{a[0-9]+}}, [a1]g_a1
-; TC18-DAG: lea {{a[0-9]+}}, [a8]g_a8
-; TC18-DAG: lea {{a[0-9]+}}, [a9]g_a9
+; TC18-DAG: ld.w {{d[0-9]+}}, [a0]g_a0
+; TC18-DAG: ld.w {{d[0-9]+}}, [a1]g_a1
+; TC18-DAG: ld.w {{d[0-9]+}}, [a8]g_a8
+; TC18-DAG: ld.w {{d[0-9]+}}, [a9]g_a9
 ; TC18: ret
 ; TC162-LABEL: test_addr_pipe_pairing:
-; TC162-DAG: lea {{a[0-9]+}}, [a0]g_a0
-; TC162-DAG: lea {{a[0-9]+}}, [a1]g_a1
-; TC162-DAG: lea {{a[0-9]+}}, [a8]g_a8
-; TC162-DAG: lea {{a[0-9]+}}, [a9]g_a9
+; TC162-DAG: ld.w {{d[0-9]+}}, [a0]g_a0
+; TC162-DAG: ld.w {{d[0-9]+}}, [a1]g_a1
+; TC162-DAG: ld.w {{d[0-9]+}}, [a8]g_a8
+; TC162-DAG: ld.w {{d[0-9]+}}, [a9]g_a9
 ; TC162: ret
   %v0 = load i32, ptr @g_a0, align 4
   %v1 = load i32, ptr @g_a1, align 4

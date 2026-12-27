@@ -96,7 +96,7 @@ def : InstRW<[WriteTC18Addr], (instrs
   MOV_AA16, MOV_A16_rd, MOV_A16_ri, SUB_A16_sp,
   ADD_A16_rr, ADD_A16_ri,
   MOV_A32_rd, MOV_D32_ra, MOVH_A32_ri, MOVH_A32_sym,
-  LEA32, LEA32_bol, LEA32_bol_lo,
+  LEA32, LEA32_bol, LEA32_bol_lo, LEA32_abs,
   LEA32_sda, LEA32_sda_a1, LEA32_sda_a8, LEA32_sda_a9,
   ADD_A32_rr, SUB_A32_rr, ADDSC_A32,
   EQ_A32_rr, NE_A32_rr, LT_A32_rr, GE_A32_rr
@@ -221,7 +221,7 @@ def : InstRW<[WriteTC162Addr], (instrs
   MOV_AA16, MOV_A16_rd, MOV_A16_ri, SUB_A16_sp,
   ADD_A16_rr, ADD_A16_ri,
   MOV_A32_rd, MOV_D32_ra, MOVH_A32_ri, MOVH_A32_sym,
-  LEA32, LEA32_bol, LEA32_bol_lo,
+  LEA32, LEA32_bol, LEA32_bol_lo, LEA32_abs,
   LEA32_sda, LEA32_sda_a1, LEA32_sda_a8, LEA32_sda_a9,
   ADD_A32_rr, SUB_A32_rr, ADDSC_A32,
   EQ_A32_rr, NE_A32_rr, LT_A32_rr, GE_A32_rr

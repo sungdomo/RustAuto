@@ -12,9 +12,11 @@ define double @pool_f64_dfpu(double %x, double %y) minsize optsize {
 }
 
 ; TC49X-LABEL: pool_f64_dfpu:
-; TC49X: movh d{{[0-9]+}}, hi:.LCPI0_
-; TC49X: addi d{{[0-9]+}}, d{{[0-9]+}}, lo:.LCPI0_
-; TC49X: ld.d e{{[0-9]+}}, [a{{[0-9]+}}]0
+; TC49X-NOT: mov.d
+; TC49X-NOT: mov.a
+; TC49X: movh.a [[A:a[0-9]+]], hi:.LCPI0_
+; TC49X: lea [[B:a[0-9]+]], {{\[}}[[A]]{{\]}}lo:.LCPI0_
+; TC49X: ld.d e{{[0-9]+}}, {{\[}}[[B]]{{\]}}0
 ; TC49X: ret
 
 ; Zero and single-instruction f64/f32 literals must remain inline without
@@ -47,8 +49,10 @@ define float @pool_f32_minsize(float %x) minsize optsize {
 }
 
 ; TC49X-LABEL: pool_f32_minsize:
-; TC49X: hi:.LCPI
-; TC49X: ld.w d{{[0-9]+}}, [a{{[0-9]+}}]
+; TC49X-NOT: mov.d
+; TC49X-NOT: mov.a
+; TC49X: movh.a [[A:a[0-9]+]], hi:.LCPI
+; TC49X: ld.w d{{[0-9]+}}, {{\[}}[[A]]{{\]}}lo:.LCPI
 ; TC49X: ret
 
 ; Large stack-frame word access (offset >= 512, <= 1020) lowers via BOL and

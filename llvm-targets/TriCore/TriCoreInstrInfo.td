@@ -148,6 +148,7 @@ def sda16a9sym : Operand<i32> {
 }
 def abs18sym : Operand<i32> {
   let EncoderMethod = "getAbs18SymOpValue";
+  let DecoderMethod = "decodeAbs18";
 }
 
 def simm4_imm  : ImmLeaf<i32, [{ return isInt<4>(Imm); }]>;
@@ -1412,6 +1413,178 @@ def ST32_w_bol  : InstTC_ST_BOL<0x59, "st.w">;
 def ST32_b_bol  : InstTC_ST_BOL<0xE9, "st.b">;
 def ST32_h_bol  : InstTC_ST_BOL<0xF9, "st.h">;
 def ST32_a_bol  : InstTC_ST_BOL<0xB5, "st.a", AddrRegs>;
+
+// Symbolic BOL loads/stores with R_TRICORE_LO2 (folded MOVH.A + BOL access).
+class InstTC_LD_BOL_LO<bits<8> op, string mnemonic, RegisterClass RC = DataRegs>
+    : InstTC32<(outs RC:$rd), (ins AddrRegs:$rs1, bollo16sym:$sym),
+               !strconcat(mnemonic, " $rd, [$rs1]lo:$sym"), []> {
+  bits<4>  rd;
+  bits<4>  rs1;
+  bits<16> sym;
+  let Inst{7-0}   = op;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = rs1;
+  let Inst{21-16} = sym{5-0};
+  let Inst{27-22} = sym{15-10};
+  let Inst{31-28} = sym{9-6};
+  let mayLoad = 1;
+  let hasSideEffects = 0;
+  let isCodeGenOnly = 1;
+}
+
+class InstTC_ST_BOL_LO<bits<8> op, string mnemonic, RegisterClass RC = DataRegs>
+    : InstTC32<(outs), (ins AddrRegs:$rs1, bollo16sym:$sym, RC:$rs2),
+               !strconcat(mnemonic, " [$rs1]lo:$sym, $rs2"), []> {
+  bits<4>  rs1;
+  bits<16> sym;
+  bits<4>  rs2;
+  let Inst{7-0}   = op;
+  let Inst{11-8}  = rs2;
+  let Inst{15-12} = rs1;
+  let Inst{21-16} = sym{5-0};
+  let Inst{27-22} = sym{15-10};
+  let Inst{31-28} = sym{9-6};
+  let mayStore = 1;
+  let hasSideEffects = 0;
+  let isCodeGenOnly = 1;
+}
+
+def LD32_w_bol_lo  : InstTC_LD_BOL_LO<0x19, "ld.w">;
+def LD32_b_bol_lo  : InstTC_LD_BOL_LO<0x79, "ld.b">;
+def LD32_bu_bol_lo : InstTC_LD_BOL_LO<0x39, "ld.bu">;
+def LD32_h_bol_lo  : InstTC_LD_BOL_LO<0xC9, "ld.h">;
+def LD32_hu_bol_lo : InstTC_LD_BOL_LO<0xB9, "ld.hu">;
+def ST32_w_bol_lo  : InstTC_ST_BOL_LO<0x59, "st.w">;
+def ST32_b_bol_lo  : InstTC_ST_BOL_LO<0xE9, "st.b">;
+def ST32_h_bol_lo  : InstTC_ST_BOL_LO<0xF9, "st.h">;
+
+// Direct Small Data Area BOL loads/stores relative to A0/A1/A8/A9.
+class InstTC_LD_BOL_SDA<bits<8> op, bits<4> baseEnc, Register baseReg,
+                        string baseName, Operand symOp, string mnemonic>
+    : InstTC32<(outs DataRegs:$rd), (ins symOp:$sym),
+               !strconcat(mnemonic, " $rd, [", baseName, "]$sym"), []> {
+  bits<4>  rd;
+  bits<16> sym;
+  let Inst{7-0}   = op;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = baseEnc;
+  let Inst{21-16} = sym{5-0};
+  let Inst{27-22} = sym{15-10};
+  let Inst{31-28} = sym{9-6};
+  let Uses = [baseReg];
+  let mayLoad = 1;
+  let hasSideEffects = 0;
+  let isCodeGenOnly = 1;
+}
+
+class InstTC_ST_BOL_SDA<bits<8> op, bits<4> baseEnc, Register baseReg,
+                        string baseName, Operand symOp, string mnemonic>
+    : InstTC32<(outs), (ins symOp:$sym, DataRegs:$rs2),
+               !strconcat(mnemonic, " [", baseName, "]$sym, $rs2"), []> {
+  bits<16> sym;
+  bits<4>  rs2;
+  let Inst{7-0}   = op;
+  let Inst{11-8}  = rs2;
+  let Inst{15-12} = baseEnc;
+  let Inst{21-16} = sym{5-0};
+  let Inst{27-22} = sym{15-10};
+  let Inst{31-28} = sym{9-6};
+  let Uses = [baseReg];
+  let mayStore = 1;
+  let hasSideEffects = 0;
+  let isCodeGenOnly = 1;
+}
+
+// A0-relative SDA (R_TRICORE_16SM)
+def LD32_w_bol_sda  : InstTC_LD_BOL_SDA<0x19, 0x0, A0, "a0", sda16sym, "ld.w">;
+def LD32_b_bol_sda  : InstTC_LD_BOL_SDA<0x79, 0x0, A0, "a0", sda16sym, "ld.b">;
+def LD32_bu_bol_sda : InstTC_LD_BOL_SDA<0x39, 0x0, A0, "a0", sda16sym, "ld.bu">;
+def LD32_h_bol_sda  : InstTC_LD_BOL_SDA<0xC9, 0x0, A0, "a0", sda16sym, "ld.h">;
+def LD32_hu_bol_sda : InstTC_LD_BOL_SDA<0xB9, 0x0, A0, "a0", sda16sym, "ld.hu">;
+def ST32_w_bol_sda  : InstTC_ST_BOL_SDA<0x59, 0x0, A0, "a0", sda16sym, "st.w">;
+def ST32_b_bol_sda  : InstTC_ST_BOL_SDA<0xE9, 0x0, A0, "a0", sda16sym, "st.b">;
+def ST32_h_bol_sda  : InstTC_ST_BOL_SDA<0xF9, 0x0, A0, "a0", sda16sym, "st.h">;
+
+// A1-relative SDA2 (R_TRICORE_16SB)
+def LD32_w_bol_sda_a1  : InstTC_LD_BOL_SDA<0x19, 0x1, A1, "a1", sda16a1sym, "ld.w">;
+def LD32_b_bol_sda_a1  : InstTC_LD_BOL_SDA<0x79, 0x1, A1, "a1", sda16a1sym, "ld.b">;
+def LD32_bu_bol_sda_a1 : InstTC_LD_BOL_SDA<0x39, 0x1, A1, "a1", sda16a1sym, "ld.bu">;
+def LD32_h_bol_sda_a1  : InstTC_LD_BOL_SDA<0xC9, 0x1, A1, "a1", sda16a1sym, "ld.h">;
+def LD32_hu_bol_sda_a1 : InstTC_LD_BOL_SDA<0xB9, 0x1, A1, "a1", sda16a1sym, "ld.hu">;
+def ST32_w_bol_sda_a1  : InstTC_ST_BOL_SDA<0x59, 0x1, A1, "a1", sda16a1sym, "st.w">;
+def ST32_b_bol_sda_a1  : InstTC_ST_BOL_SDA<0xE9, 0x1, A1, "a1", sda16a1sym, "st.b">;
+def ST32_h_bol_sda_a1  : InstTC_ST_BOL_SDA<0xF9, 0x1, A1, "a1", sda16a1sym, "st.h">;
+
+// A8-relative SDA3 (R_TRICORE_16S2)
+def LD32_w_bol_sda_a8  : InstTC_LD_BOL_SDA<0x19, 0x8, A8, "a8", sda16a8sym, "ld.w">;
+def LD32_b_bol_sda_a8  : InstTC_LD_BOL_SDA<0x79, 0x8, A8, "a8", sda16a8sym, "ld.b">;
+def LD32_bu_bol_sda_a8 : InstTC_LD_BOL_SDA<0x39, 0x8, A8, "a8", sda16a8sym, "ld.bu">;
+def LD32_h_bol_sda_a8  : InstTC_LD_BOL_SDA<0xC9, 0x8, A8, "a8", sda16a8sym, "ld.h">;
+def LD32_hu_bol_sda_a8 : InstTC_LD_BOL_SDA<0xB9, 0x8, A8, "a8", sda16a8sym, "ld.hu">;
+def ST32_w_bol_sda_a8  : InstTC_ST_BOL_SDA<0x59, 0x8, A8, "a8", sda16a8sym, "st.w">;
+def ST32_b_bol_sda_a8  : InstTC_ST_BOL_SDA<0xE9, 0x8, A8, "a8", sda16a8sym, "st.b">;
+def ST32_h_bol_sda_a8  : InstTC_ST_BOL_SDA<0xF9, 0x8, A8, "a8", sda16a8sym, "st.h">;
+
+// A9-relative SDA4 (R_TRICORE_16S3)
+def LD32_w_bol_sda_a9  : InstTC_LD_BOL_SDA<0x19, 0x9, A9, "a9", sda16a9sym, "ld.w">;
+def LD32_b_bol_sda_a9  : InstTC_LD_BOL_SDA<0x79, 0x9, A9, "a9", sda16a9sym, "ld.b">;
+def LD32_bu_bol_sda_a9 : InstTC_LD_BOL_SDA<0x39, 0x9, A9, "a9", sda16a9sym, "ld.bu">;
+def LD32_h_bol_sda_a9  : InstTC_LD_BOL_SDA<0xC9, 0x9, A9, "a9", sda16a9sym, "ld.h">;
+def LD32_hu_bol_sda_a9 : InstTC_LD_BOL_SDA<0xB9, 0x9, A9, "a9", sda16a9sym, "ld.hu">;
+def ST32_w_bol_sda_a9  : InstTC_ST_BOL_SDA<0x59, 0x9, A9, "a9", sda16a9sym, "st.w">;
+def ST32_b_bol_sda_a9  : InstTC_ST_BOL_SDA<0xE9, 0x9, A9, "a9", sda16a9sym, "st.b">;
+def ST32_h_bol_sda_a9  : InstTC_ST_BOL_SDA<0xF9, 0x9, A9, "a9", sda16a9sym, "st.h">;
+
+// 18-bit Absolute (ABS format) loads/stores for .zdata / .zbss (R_TRICORE_18ABS).
+class InstTC_LD_ABS<bits<8> op1, bits<2> op2, string mnemonic,
+                    RegisterClass RC = DataRegs>
+    : InstTC32<(outs RC:$rd), (ins abs18sym:$sym),
+               !strconcat(mnemonic, " $rd, $sym"), []> {
+  bits<4>  rd;
+  bits<18> sym;
+  let Inst{7-0}   = op1;
+  let Inst{11-8}  = rd;
+  let Inst{15-12} = sym{17-14};
+  let Inst{21-16} = sym{5-0};
+  let Inst{23-22} = sym{11-10};
+  let Inst{25-24} = sym{13-12};
+  let Inst{27-26} = op2;
+  let Inst{31-28} = sym{9-6};
+  let mayLoad = 1;
+  let hasSideEffects = 0;
+}
+
+class InstTC_ST_ABS<bits<8> op1, bits<2> op2, string mnemonic,
+                    RegisterClass RC = DataRegs>
+    : InstTC32<(outs), (ins abs18sym:$sym, RC:$rs2),
+               !strconcat(mnemonic, " $sym, $rs2"), []> {
+  bits<18> sym;
+  bits<4>  rs2;
+  let Inst{7-0}   = op1;
+  let Inst{11-8}  = rs2;
+  let Inst{15-12} = sym{17-14};
+  let Inst{21-16} = sym{5-0};
+  let Inst{23-22} = sym{11-10};
+  let Inst{25-24} = sym{13-12};
+  let Inst{27-26} = op2;
+  let Inst{31-28} = sym{9-6};
+  let mayStore = 1;
+  let hasSideEffects = 0;
+}
+
+def LD32_b_abs  : InstTC_LD_ABS<0x05, 0x0, "ld.b">;
+def LD32_bu_abs : InstTC_LD_ABS<0x05, 0x1, "ld.bu">;
+def LD32_h_abs  : InstTC_LD_ABS<0x05, 0x2, "ld.h">;
+def LD32_hu_abs : InstTC_LD_ABS<0x05, 0x3, "ld.hu">;
+def LD32_w_abs  : InstTC_LD_ABS<0x85, 0x0, "ld.w">;
+def LD32_d_abs  : InstTC_LD_ABS<0x85, 0x1, "ld.d", ExtRegs>;
+def LD32_a_abs  : InstTC_LD_ABS<0x85, 0x2, "ld.a", AddrRegs>;
+
+def ST32_b_abs  : InstTC_ST_ABS<0x25, 0x0, "st.b">;
+def ST32_h_abs  : InstTC_ST_ABS<0x25, 0x2, "st.h">;
+def ST32_w_abs  : InstTC_ST_ABS<0xA5, 0x0, "st.w">;
+def ST32_d_abs  : InstTC_ST_ABS<0xA5, 0x1, "st.d", ExtRegs>;
+def ST32_a_abs  : InstTC_ST_ABS<0xA5, 0x2, "st.a", AddrRegs>;
 
 def ST32_t : InstTC32<(outs), (ins abs18:$addr, uimm3:$bpos, uimm1:$val),
                       "st.t $addr, $bpos, $val", []> {

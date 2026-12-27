@@ -8,10 +8,13 @@
 @g_a9 = global i32 4, section ".sdata4", align 4
 
 ; ASM-LABEL: load_all_sda:
-; ASM-DAG: lea {{a[0-9]+}}, [a0]g_a0
-; ASM-DAG: lea {{a[0-9]+}}, [a1]g_a1
-; ASM-DAG: lea {{a[0-9]+}}, [a8]g_a8
-; ASM-DAG: lea {{a[0-9]+}}, [a9]g_a9
+; ASM-NOT: lea
+; ASM-NOT: mov.d
+; ASM-NOT: mov.a
+; ASM-DAG: ld.w {{d[0-9]+}}, [a0]g_a0
+; ASM-DAG: ld.w {{d[0-9]+}}, [a1]g_a1
+; ASM-DAG: ld.w {{d[0-9]+}}, [a8]g_a8
+; ASM-DAG: ld.w {{d[0-9]+}}, [a9]g_a9
 
 ; RELOC-DAG: R_TRICORE_16SM g_a0
 ; RELOC-DAG: R_TRICORE_16SB g_a1

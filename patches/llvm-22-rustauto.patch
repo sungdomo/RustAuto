@@ -2514,7 +2514,7 @@ index 000000000..6808c5388
 +void elf::setRH850TargetInfo(Ctx &ctx) { ctx.target.reset(new RH850(ctx)); }
 diff --git a/lld/ELF/Arch/TriCore.cpp b/lld/ELF/Arch/TriCore.cpp
 new file mode 100644
-index 000000000..cbe777331
+index 000000000..e1bd211ae
 --- /dev/null
 +++ b/lld/ELF/Arch/TriCore.cpp
 @@ -0,0 +1,274 @@
@@ -2736,8 +2736,8 @@ index 000000000..cbe777331
 +    uint32_t v = ((addr >> 28) << 14) | (addr & 0x3FFFu);
 +    loc[1] = (loc[1] & 0x0F) | static_cast<uint8_t>(((v >> 14) & 0x0F) << 4);
 +    loc[2] = static_cast<uint8_t>((v & 0x3F) | (((v >> 10) & 0x03) << 6));
-+    loc[3] =
-+        static_cast<uint8_t>(((v >> 12) & 0x03) | (((v >> 6) & 0x0F) << 4));
++    loc[3] = (loc[3] & 0x0C) |
++             static_cast<uint8_t>(((v >> 12) & 0x03) | (((v >> 6) & 0x0F) << 4));
 +    break;
 +  }
 +  case R_TRICORE_PCXI: {

@@ -28,9 +28,9 @@ int32_t read_all(void) {
 // TC-SDA-LABEL: get_ro:
 // TC-SDA: lea {{a[0-9]+}}, [a1]small_ro
 // TC-SDA-LABEL: read_all:
-// TC-SDA-DAG: lea {{a[0-9]+}}, [a0]small4
-// TC-SDA-DAG: lea {{a[0-9]+}}, [a0]small8
-// TC-SDA-DAG: lea {{a[0-9]+}}, [a0]small_bss
+// TC-SDA-DAG: ld.w {{d[0-9]+}}, [a0]small4
+// TC-SDA-DAG: ld.w {{d[0-9]+}}, [a0]small8
+// TC-SDA-DAG: ld.w {{d[0-9]+}}, [a0]small_bss
 // TC-SDA-DAG: movh{{(\.a)?}} {{[ad][0-9]+}}, hi:large16
 // TC-SDA-DAG: movh{{(\.a)?}} {{[ad][0-9]+}}, hi:explicit_sec
 // TC-SDA-DAG: .section .sdata,"aw",@progbits

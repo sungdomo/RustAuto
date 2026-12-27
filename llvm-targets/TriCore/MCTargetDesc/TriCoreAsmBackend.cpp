@@ -115,7 +115,8 @@ public:
       uint32_t V = ((Addr >> 28) << 14) | (Addr & 0x3FFFu);
       Data[1] = (Data[1] & 0x0F) | static_cast<uint8_t>(((V >> 14) & 0x0F) << 4);
       Data[2] = static_cast<uint8_t>((V & 0x3F) | (((V >> 10) & 0x03) << 6));
-      Data[3] = static_cast<uint8_t>(((V >> 12) & 0x03) |
+      Data[3] = (Data[3] & 0x0C) |
+                static_cast<uint8_t>(((V >> 12) & 0x03) |
                                      (((V >> 6) & 0x0F) << 4));
       return;
     }

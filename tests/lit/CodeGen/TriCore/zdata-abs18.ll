@@ -7,8 +7,11 @@
 
 ; ASM-LABEL: read_near:
 ; ASM-NOT: movh.a
-; ASM-DAG: lea {{a[0-9]+}}, near_init
-; ASM-DAG: lea {{a[0-9]+}}, near_zero
+; ASM-NOT: lea
+; ASM-NOT: mov.d
+; ASM-NOT: mov.a
+; ASM-DAG: ld.w {{d[0-9]+}}, near_init
+; ASM-DAG: ld.w {{d[0-9]+}}, near_zero
 
 ; RELOC-DAG: R_TRICORE_18ABS near_init
 ; RELOC-DAG: R_TRICORE_18ABS near_zero

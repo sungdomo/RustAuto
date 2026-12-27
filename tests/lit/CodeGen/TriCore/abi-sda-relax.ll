@@ -4,7 +4,11 @@
 ; RUN: %readelf -r %t.o | %FileCheck %s --check-prefix=RELOC
 
 ; ASM-LABEL: test_sda:
-; ASM: lea a2, [a0]sda_counter
+; ASM-NOT: lea
+; ASM-NOT: mov.d
+; ASM-NOT: mov.a
+; ASM: ld.w {{d[0-9]+}}, [a0]sda_counter
+; ASM: st.w [a0]sda_counter, {{d[0-9]+}}
 ; ASM-LABEL: test_byval:
 ; ASM: lea a2, [a10]0
 ; ASM-LABEL: test_sret:

@@ -72,6 +72,235 @@ public:
     return false;
   }
 
+  enum class StaticAddrKind { None, ABS18, SDA0, SDA1, SDA8, SDA9, HiLo };
+
+  bool matchStaticAddr(SDValue Addr, StaticAddrKind &Kind,
+                       SDValue &TargetSym) const {
+    switch (Addr.getOpcode()) {
+    case TriCoreISD::ABS18:
+      Kind = StaticAddrKind::ABS18;
+      TargetSym = Addr.getOperand(0);
+      return true;
+    case TriCoreISD::SDA:
+      Kind = StaticAddrKind::SDA0;
+      TargetSym = Addr.getOperand(0);
+      return true;
+    case TriCoreISD::SDA2:
+      Kind = StaticAddrKind::SDA1;
+      TargetSym = Addr.getOperand(0);
+      return true;
+    case TriCoreISD::SDA3:
+      Kind = StaticAddrKind::SDA8;
+      TargetSym = Addr.getOperand(0);
+      return true;
+    case TriCoreISD::SDA4:
+      Kind = StaticAddrKind::SDA9;
+      TargetSym = Addr.getOperand(0);
+      return true;
+    case ISD::ADD: {
+      SDValue Op0 = Addr.getOperand(0);
+      SDValue Op1 = Addr.getOperand(1);
+      if (Op0.getOpcode() == TriCoreISD::HI &&
+          Op1.getOpcode() == TriCoreISD::LO &&
+          Op0.getOperand(0) == Op1.getOperand(0)) {
+        Kind = StaticAddrKind::HiLo;
+        TargetSym = Op0.getOperand(0);
+        return true;
+      }
+      if (Op1.getOpcode() == TriCoreISD::HI &&
+          Op0.getOpcode() == TriCoreISD::LO &&
+          Op1.getOperand(0) == Op0.getOperand(0)) {
+        Kind = StaticAddrKind::HiLo;
+        TargetSym = Op1.getOperand(0);
+        return true;
+      }
+      return false;
+    }
+    default:
+      return false;
+    }
+  }
+
+  bool trySelectStaticLoad(SDNode *N, SDValue BasePtr, SDValue Chain,
+                           MachineMemOperand *MMO, EVT VT, EVT MemVT,
+                           ISD::LoadExtType Ext) {
+    StaticAddrKind Kind = StaticAddrKind::None;
+    SDValue TargetSym;
+    if (!matchStaticAddr(BasePtr, Kind, TargetSym))
+      return false;
+
+    SDLoc dl(N);
+    if (VT == MVT::f64) {
+      if (MemVT != MVT::f64)
+        return false;
+      MachineSDNode *Res = nullptr;
+      if (Kind == StaticAddrKind::ABS18) {
+        Res = CurDAG->getMachineNode(TriCore::LD32_d_abs, dl, MVT::f64,
+                                     MVT::Other, {TargetSym, Chain});
+      } else {
+        SDNode *AddrNode = nullptr;
+        if (Kind == StaticAddrKind::HiLo) {
+          SDNode *Hi = CurDAG->getMachineNode(TriCore::MOVH_A32_sym, dl,
+                                              MVT::i32, {TargetSym});
+          AddrNode = CurDAG->getMachineNode(TriCore::LEA32_bol_lo, dl, MVT::i32,
+                                            {SDValue(Hi, 0), TargetSym});
+        } else {
+          unsigned LeaOpc = (Kind == StaticAddrKind::SDA0)   ? TriCore::LEA32_sda
+                            : (Kind == StaticAddrKind::SDA1) ? TriCore::LEA32_sda_a1
+                            : (Kind == StaticAddrKind::SDA8) ? TriCore::LEA32_sda_a8
+                                                             : TriCore::LEA32_sda_a9;
+          AddrNode = CurDAG->getMachineNode(LeaOpc, dl, MVT::i32, {TargetSym});
+        }
+        SDValue Zero = CurDAG->getTargetConstant(0, dl, MVT::i32);
+        Res = CurDAG->getMachineNode(TriCore::LD32_d, dl, MVT::f64, MVT::Other,
+                                     {SDValue(AddrNode, 0), Zero, Chain});
+      }
+      CurDAG->setNodeMemRefs(Res, {MMO});
+      ReplaceNode(N, Res);
+      return true;
+    }
+
+    if (VT == MVT::f32 && MemVT != MVT::f32)
+      return false;
+
+    // 0: w, 1: b, 2: bu, 3: h, 4: hu
+    int WidthIdx = -1;
+    if (MemVT == MVT::i32 || MemVT == MVT::f32)
+      WidthIdx = 0;
+    else if (MemVT == MVT::i8)
+      WidthIdx = (Ext == ISD::SEXTLOAD) ? 1 : 2;
+    else if (MemVT == MVT::i16)
+      WidthIdx = (Ext == ISD::SEXTLOAD) ? 3 : 4;
+    else
+      return false;
+
+    static constexpr unsigned AbsLoadOpc[5] = {
+        TriCore::LD32_w_abs, TriCore::LD32_b_abs, TriCore::LD32_bu_abs,
+        TriCore::LD32_h_abs, TriCore::LD32_hu_abs};
+    static constexpr unsigned Sda0LoadOpc[5] = {
+        TriCore::LD32_w_bol_sda, TriCore::LD32_b_bol_sda,
+        TriCore::LD32_bu_bol_sda, TriCore::LD32_h_bol_sda,
+        TriCore::LD32_hu_bol_sda};
+    static constexpr unsigned Sda1LoadOpc[5] = {
+        TriCore::LD32_w_bol_sda_a1, TriCore::LD32_b_bol_sda_a1,
+        TriCore::LD32_bu_bol_sda_a1, TriCore::LD32_h_bol_sda_a1,
+        TriCore::LD32_hu_bol_sda_a1};
+    static constexpr unsigned Sda8LoadOpc[5] = {
+        TriCore::LD32_w_bol_sda_a8, TriCore::LD32_b_bol_sda_a8,
+        TriCore::LD32_bu_bol_sda_a8, TriCore::LD32_h_bol_sda_a8,
+        TriCore::LD32_hu_bol_sda_a8};
+    static constexpr unsigned Sda9LoadOpc[5] = {
+        TriCore::LD32_w_bol_sda_a9, TriCore::LD32_b_bol_sda_a9,
+        TriCore::LD32_bu_bol_sda_a9, TriCore::LD32_h_bol_sda_a9,
+        TriCore::LD32_hu_bol_sda_a9};
+    static constexpr unsigned LoLoadOpc[5] = {
+        TriCore::LD32_w_bol_lo, TriCore::LD32_b_bol_lo, TriCore::LD32_bu_bol_lo,
+        TriCore::LD32_h_bol_lo, TriCore::LD32_hu_bol_lo};
+
+    MachineSDNode *Res = nullptr;
+    if (Kind == StaticAddrKind::HiLo) {
+      SDNode *Hi = CurDAG->getMachineNode(TriCore::MOVH_A32_sym, dl, MVT::i32,
+                                          {TargetSym});
+      Res = CurDAG->getMachineNode(LoLoadOpc[WidthIdx], dl, VT, MVT::Other,
+                                   {SDValue(Hi, 0), TargetSym, Chain});
+    } else {
+      unsigned Opc = (Kind == StaticAddrKind::ABS18)  ? AbsLoadOpc[WidthIdx]
+                     : (Kind == StaticAddrKind::SDA0) ? Sda0LoadOpc[WidthIdx]
+                     : (Kind == StaticAddrKind::SDA1) ? Sda1LoadOpc[WidthIdx]
+                     : (Kind == StaticAddrKind::SDA8) ? Sda8LoadOpc[WidthIdx]
+                                                      : Sda9LoadOpc[WidthIdx];
+      Res = CurDAG->getMachineNode(Opc, dl, VT, MVT::Other, {TargetSym, Chain});
+    }
+    CurDAG->setNodeMemRefs(Res, {MMO});
+    ReplaceNode(N, Res);
+    return true;
+  }
+
+  bool trySelectStaticStore(SDNode *N, SDValue BasePtr, SDValue Val,
+                            SDValue Chain, MachineMemOperand *MMO, EVT MemVT) {
+    StaticAddrKind Kind = StaticAddrKind::None;
+    SDValue TargetSym;
+    if (!matchStaticAddr(BasePtr, Kind, TargetSym))
+      return false;
+
+    SDLoc dl(N);
+    if (MemVT == MVT::f64) {
+      if (Val.getValueType() != MVT::f64)
+        return false;
+      MachineSDNode *Res = nullptr;
+      if (Kind == StaticAddrKind::ABS18) {
+        Res = CurDAG->getMachineNode(TriCore::ST32_d_abs, dl, MVT::Other,
+                                     {TargetSym, Val, Chain});
+      } else {
+        SDNode *AddrNode = nullptr;
+        if (Kind == StaticAddrKind::HiLo) {
+          SDNode *Hi = CurDAG->getMachineNode(TriCore::MOVH_A32_sym, dl,
+                                              MVT::i32, {TargetSym});
+          AddrNode = CurDAG->getMachineNode(TriCore::LEA32_bol_lo, dl, MVT::i32,
+                                            {SDValue(Hi, 0), TargetSym});
+        } else {
+          unsigned LeaOpc = (Kind == StaticAddrKind::SDA0)   ? TriCore::LEA32_sda
+                            : (Kind == StaticAddrKind::SDA1) ? TriCore::LEA32_sda_a1
+                            : (Kind == StaticAddrKind::SDA8) ? TriCore::LEA32_sda_a8
+                                                             : TriCore::LEA32_sda_a9;
+          AddrNode = CurDAG->getMachineNode(LeaOpc, dl, MVT::i32, {TargetSym});
+        }
+        SDValue Zero = CurDAG->getTargetConstant(0, dl, MVT::i32);
+        Res = CurDAG->getMachineNode(TriCore::ST32_d, dl, MVT::Other,
+                                     {SDValue(AddrNode, 0), Zero, Val, Chain});
+      }
+      CurDAG->setNodeMemRefs(Res, {MMO});
+      ReplaceNode(N, Res);
+      return true;
+    }
+
+    // 0: w, 1: b, 2: h
+    int WidthIdx = -1;
+    if (MemVT == MVT::i32 || MemVT == MVT::f32)
+      WidthIdx = 0;
+    else if (MemVT == MVT::i8)
+      WidthIdx = 1;
+    else if (MemVT == MVT::i16)
+      WidthIdx = 2;
+    else
+      return false;
+
+    static constexpr unsigned AbsStoreOpc[3] = {
+        TriCore::ST32_w_abs, TriCore::ST32_b_abs, TriCore::ST32_h_abs};
+    static constexpr unsigned Sda0StoreOpc[3] = {
+        TriCore::ST32_w_bol_sda, TriCore::ST32_b_bol_sda,
+        TriCore::ST32_h_bol_sda};
+    static constexpr unsigned Sda1StoreOpc[3] = {
+        TriCore::ST32_w_bol_sda_a1, TriCore::ST32_b_bol_sda_a1,
+        TriCore::ST32_h_bol_sda_a1};
+    static constexpr unsigned Sda8StoreOpc[3] = {
+        TriCore::ST32_w_bol_sda_a8, TriCore::ST32_b_bol_sda_a8,
+        TriCore::ST32_h_bol_sda_a8};
+    static constexpr unsigned Sda9StoreOpc[3] = {
+        TriCore::ST32_w_bol_sda_a9, TriCore::ST32_b_bol_sda_a9,
+        TriCore::ST32_h_bol_sda_a9};
+    static constexpr unsigned LoStoreOpc[3] = {
+        TriCore::ST32_w_bol_lo, TriCore::ST32_b_bol_lo, TriCore::ST32_h_bol_lo};
+
+    MachineSDNode *Res = nullptr;
+    if (Kind == StaticAddrKind::HiLo) {
+      SDNode *Hi = CurDAG->getMachineNode(TriCore::MOVH_A32_sym, dl, MVT::i32,
+                                          {TargetSym});
+      Res = CurDAG->getMachineNode(LoStoreOpc[WidthIdx], dl, MVT::Other,
+                                   {SDValue(Hi, 0), TargetSym, Val, Chain});
+    } else {
+      unsigned Opc = (Kind == StaticAddrKind::ABS18)  ? AbsStoreOpc[WidthIdx]
+                     : (Kind == StaticAddrKind::SDA0) ? Sda0StoreOpc[WidthIdx]
+                     : (Kind == StaticAddrKind::SDA1) ? Sda1StoreOpc[WidthIdx]
+                     : (Kind == StaticAddrKind::SDA8) ? Sda8StoreOpc[WidthIdx]
+                                                      : Sda9StoreOpc[WidthIdx];
+      Res = CurDAG->getMachineNode(Opc, dl, MVT::Other, {TargetSym, Val, Chain});
+    }
+    CurDAG->setNodeMemRefs(Res, {MMO});
+    ReplaceNode(N, Res);
+    return true;
+  }
+
   void Select(SDNode *N) override {
     if (N->isMachineOpcode()) {
       N->setNodeId(-1);
@@ -461,6 +690,10 @@ public:
             return;
           }
         }
+        if (trySelectStaticLoad(N, LD->getBasePtr(), LD->getChain(),
+                                LD->getMemOperand(), VT, LD->getMemoryVT(),
+                                LD->getExtensionType()))
+          return;
       }
       break;
     }
@@ -485,6 +718,32 @@ public:
           ReplaceNode(N, Res);
           return;
         }
+        if (trySelectStaticStore(N, ST->getBasePtr(), ST->getValue(),
+                                 ST->getChain(), ST->getMemOperand(), MemVT))
+          return;
+      }
+      break;
+    }
+    case ISD::ATOMIC_LOAD: {
+      auto *ALD = cast<AtomicSDNode>(N);
+      EVT VT = N->getValueType(0);
+      EVT MemVT = ALD->getMemoryVT();
+      if (VT == MVT::i32 &&
+          (MemVT == MVT::i8 || MemVT == MVT::i16 || MemVT == MVT::i32)) {
+        if (trySelectStaticLoad(N, ALD->getBasePtr(), ALD->getChain(),
+                                ALD->getMemOperand(), VT, MemVT,
+                                ALD->getExtensionType()))
+          return;
+      }
+      break;
+    }
+    case ISD::ATOMIC_STORE: {
+      auto *AST = cast<AtomicSDNode>(N);
+      EVT MemVT = AST->getMemoryVT();
+      if (MemVT == MVT::i8 || MemVT == MVT::i16 || MemVT == MVT::i32) {
+        if (trySelectStaticStore(N, AST->getBasePtr(), AST->getVal(),
+                                 AST->getChain(), AST->getMemOperand(), MemVT))
+          return;
       }
       break;
     }
