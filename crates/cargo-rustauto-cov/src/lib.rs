@@ -58,6 +58,7 @@ pub struct TargetProfile {
     pub default_qemu_bin: &'static str,
     pub default_qemu_machine: &'static str,
     pub default_qemu_cpu: &'static str,
+    pub upstream_qemu_supported: bool,
     pub qemu_breakpoint_kind: u8,
     pub qemu_length_strategy: QemuLengthStrategy,
 }
@@ -78,6 +79,7 @@ pub const TC4D9XP_PROFILE: TargetProfile = TargetProfile {
     default_qemu_bin: "qemu-system-tricore",
     default_qemu_machine: "tricore_testboard",
     default_qemu_cpu: "tc49x",
+    upstream_qemu_supported: true,
     qemu_breakpoint_kind: 2,
     qemu_length_strategy: QemuLengthStrategy::TriCoreRegD2,
 };
@@ -92,6 +94,7 @@ pub const TC3XX_PROFILE: TargetProfile = TargetProfile {
     default_qemu_bin: "qemu-system-tricore",
     default_qemu_machine: "tricore_testboard",
     default_qemu_cpu: "tc37x",
+    upstream_qemu_supported: true,
     qemu_breakpoint_kind: 2,
     qemu_length_strategy: QemuLengthStrategy::TriCoreRegD2,
 };
@@ -106,6 +109,7 @@ pub const RH850_U2B24E_PROFILE: TargetProfile = TargetProfile {
     default_qemu_bin: "qemu-system-rh850",
     default_qemu_machine: "rh850-u2b24e",
     default_qemu_cpu: "rh850g4mh",
+    upstream_qemu_supported: false,
     qemu_breakpoint_kind: 2,
     qemu_length_strategy: QemuLengthStrategy::SymbolOrMailbox {
         len_symbol: "g_prof_len",
@@ -341,9 +345,23 @@ impl CliConfig {
         }
     }
 
+    /// Return whether this configuration requires live QEMU execution.
+    pub fn requires_live_qemu(&self) -> bool {
+        self.runner == RunnerKind::Qemu
+            && self.profraw.is_empty()
+            && self.profraw_dirs.is_empty()
+            && self.reassemble_chunks.is_empty()
+    }
+
+    /// Return whether `--qemu-bin` was explicitly overridden by the caller.
+    pub fn has_explicit_qemu_bin(&self, profile: &TargetProfile) -> bool {
+        self.qemu_bin_explicit
+            || (self.qemu_bin != "qemu-system-tricore" && self.qemu_bin != profile.default_qemu_bin)
+    }
+
     /// Return the effective QEMU binary for `profile`.
     pub fn effective_qemu_bin<'a>(&'a self, profile: &'a TargetProfile) -> &'a str {
-        if self.qemu_bin_explicit || self.qemu_bin != "qemu-system-tricore" {
+        if self.has_explicit_qemu_bin(profile) {
             &self.qemu_bin
         } else {
             profile.default_qemu_bin
@@ -365,6 +383,46 @@ impl CliConfig {
             profile.default_qemu_cpu
         }
     }
+}
+
+/// Format an actionable diagnostic when a target profile does not have an
+/// upstream QEMU emulator and no custom `--qemu-bin` was provided.
+pub fn format_unsupported_qemu_diagnostic(target: &str, profile: &TargetProfile) -> String {
+    let arch_reason = match profile.arch {
+        Architecture::Rh850 => "upstream QEMU does not ship an RH850 CPU emulator",
+        Architecture::TriCore => "upstream QEMU does not support this target profile by default",
+    };
+    format!(
+        "target '{target}' (profile '{}') cannot run with the default QEMU backend because {arch_reason}.\n\
+         Choose one of the supported alternatives instead:\n\
+         - Hardware-in-the-loop (winIDEA):\n\
+             cargo-rustauto-cov --target {target} --runner winidea\n\
+         - Offline coverage report from existing .profraw capture(s):\n\
+             cargo-rustauto-cov --target {target} --profraw <file.profraw>\n\
+             cargo-rustauto-cov --target {target} --profraw-dir <dir>\n\
+             cargo-rustauto-cov --target {target} --reassemble-chunks <path>\n\
+         - Build and verify instrumented ELF sections only:\n\
+             cargo-rustauto-cov --target {target} --build-only\n\
+         - Custom QEMU fork with target support:\n\
+             cargo-rustauto-cov --target {target} --qemu-bin <path>",
+        profile.name
+    )
+}
+
+/// Validate runner readiness before invoking Cargo compilation.
+///
+/// Fails fast when live QEMU execution is requested for a target profile that
+/// upstream QEMU does not support (such as RH850) unless `--qemu-bin` is
+/// explicitly provided.
+pub fn validate_runner_preflight(cfg: &CliConfig) -> Result<(), String> {
+    if !cfg.requires_live_qemu() {
+        return Ok(());
+    }
+    let profile = cfg.resolve_profile()?;
+    if !profile.upstream_qemu_supported && !cfg.has_explicit_qemu_bin(profile) {
+        return Err(format_unsupported_qemu_diagnostic(&cfg.target, profile));
+    }
+    Ok(())
 }
 
 pub fn usage_text() -> &'static str {
@@ -1355,6 +1413,65 @@ pub(crate) fn run_qemu_rsp_session(
     Ok(data)
 }
 
+const QEMU_CONNECT_ATTEMPTS: usize = 60;
+const QEMU_CONNECT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_QEMU_STDERR_BYTES: usize = 16 * 1024;
+
+#[derive(Default)]
+struct CapturedStderr {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+fn spawn_stderr_drain(
+    mut stderr: impl Read + Send + 'static,
+) -> thread::JoinHandle<CapturedStderr> {
+    thread::spawn(move || {
+        let mut captured = CapturedStderr::default();
+        let mut buf = [0u8; 1024];
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remaining = MAX_QEMU_STDERR_BYTES.saturating_sub(captured.bytes.len());
+                    if remaining > 0 {
+                        let take = remaining.min(n);
+                        captured.bytes.extend_from_slice(&buf[..take]);
+                        if n > take {
+                            captured.truncated = true;
+                        }
+                    } else {
+                        captured.truncated = true;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        captured
+    })
+}
+
+fn format_qemu_command(qemu_bin: &str, qemu_args: &[String]) -> String {
+    let mut parts = Vec::with_capacity(1 + qemu_args.len());
+    parts.push(qemu_bin.to_string());
+    parts.extend(qemu_args.iter().cloned());
+    parts.join(" ")
+}
+
+fn append_qemu_stderr(err: String, captured: &CapturedStderr) -> String {
+    let text = String::from_utf8_lossy(&captured.bytes);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return err;
+    }
+    if captured.truncated {
+        format!("{err}\nQEMU stderr (truncated to {MAX_QEMU_STDERR_BYTES} bytes):\n{trimmed}")
+    } else {
+        format!("{err}\nQEMU stderr:\n{trimmed}")
+    }
+}
+
 /// Execute the ELF on QEMU via native Rust GDB-RSP using the active [`TargetProfile`]
 /// and dump `g_prof_buf` upon hitting `_halt`.
 pub fn extract_profile_qemu(
@@ -1363,7 +1480,29 @@ pub fn extract_profile_qemu(
     cfg: &CliConfig,
     tc: &ToolchainPaths,
 ) -> Result<usize, String> {
+    extract_profile_qemu_with_timeout(
+        elf,
+        out_profraw,
+        cfg,
+        tc,
+        QEMU_CONNECT_ATTEMPTS,
+        QEMU_CONNECT_POLL_INTERVAL,
+    )
+}
+
+pub(crate) fn extract_profile_qemu_with_timeout(
+    elf: &Path,
+    out_profraw: &Path,
+    cfg: &CliConfig,
+    tc: &ToolchainPaths,
+    connect_attempts: usize,
+    poll_interval: Duration,
+) -> Result<usize, String> {
     let profile = cfg.resolve_profile()?;
+    if !profile.upstream_qemu_supported && !cfg.has_explicit_qemu_bin(profile) {
+        return Err(format_unsupported_qemu_diagnostic(&cfg.target, profile));
+    }
+
     let halt_addr = lookup_symbol_with_fallback(elf, &cfg.halt_symbol, &tc.llvm_nm)?;
     let buf_addr = lookup_symbol_with_fallback(elf, &cfg.buf_symbol, &tc.llvm_nm)?;
 
@@ -1389,29 +1528,75 @@ pub fn extract_profile_qemu(
     drop(listener);
 
     let (qemu_bin, qemu_args) = build_qemu_command_args(cfg, profile, elf, port);
+    let cmd_display = format_qemu_command(&qemu_bin, &qemu_args);
     let mut child = Command::new(&qemu_bin)
         .args(&qemu_args)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("failed to spawn {qemu_bin}: {e}"))?;
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                format!(
+                    "failed to spawn QEMU binary '{qemu_bin}' (executable not found): {e}\n\
+                     command: {cmd_display}\n\
+                     hint: install '{qemu_bin}' on PATH or pass --qemu-bin <path> to specify a QEMU executable"
+                )
+            } else {
+                format!(
+                    "failed to spawn QEMU binary '{qemu_bin}': {e}\n\
+                     command: {cmd_display}\n\
+                     hint: verify '{qemu_bin}' is executable or pass --qemu-bin <path>"
+                )
+            }
+        })?;
+
+    let stderr_thread = child.stderr.take().map(spawn_stderr_drain);
+    let mut exited_early = false;
+    let connect_timeout_ms = poll_interval.as_millis() * connect_attempts as u128;
 
     let result = (|| -> Result<usize, String> {
         let mut stream = None;
-        for _ in 0..60 {
+        for _ in 0..connect_attempts {
             if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
                 stream = Some(s);
                 break;
             }
-            thread::sleep(Duration::from_millis(50));
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exited_early = true;
+                    return Err(format!(
+                        "QEMU exited before GDB-RSP server became ready ({status})\ncommand: {cmd_display}"
+                    ));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(format!(
+                        "failed to poll QEMU process status: {e}\ncommand: {cmd_display}"
+                    ));
+                }
+            }
+            thread::sleep(poll_interval);
         }
-        let stream = stream.ok_or("could not connect to QEMU GDB-RSP server")?;
+        let stream = match stream {
+            Some(s) => s,
+            None => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    exited_early = true;
+                    return Err(format!(
+                        "QEMU exited before GDB-RSP server became ready ({status})\ncommand: {cmd_display}"
+                    ));
+                }
+                return Err(format!(
+                    "could not connect to QEMU GDB-RSP server on 127.0.0.1:{port} after {connect_timeout_ms}ms\ncommand: {cmd_display}"
+                ));
+            }
+        };
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
-            .map_err(|e| format!("failed to set GDB-RSP timeout: {e}"))?;
-        stream
-            .set_nodelay(true)
-            .map_err(|e| format!("failed to enable TCP_NODELAY on GDB-RSP socket: {e}"))?;
+            .map_err(|e| format!("failed to set GDB-RSP timeout: {e}\ncommand: {cmd_display}"))?;
+        stream.set_nodelay(true).map_err(|e| {
+            format!("failed to enable TCP_NODELAY on GDB-RSP socket: {e}\ncommand: {cmd_display}")
+        })?;
         let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, stream);
 
         let data = run_qemu_rsp_session(
@@ -1420,7 +1605,8 @@ pub fn extract_profile_qemu(
             buf_addr,
             len_source,
             profile.qemu_breakpoint_kind,
-        )?;
+        )
+        .map_err(|e| format!("{e}\ncommand: {cmd_display}"))?;
 
         if let Some(parent) = out_profraw.parent() {
             fs::create_dir_all(parent)
@@ -1431,9 +1617,14 @@ pub fn extract_profile_qemu(
         Ok(data.len())
     })();
 
-    let _ = child.kill();
-    let _ = child.wait();
-    result
+    if !exited_early {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let stderr_capture = stderr_thread
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    result.map_err(|err| append_qemu_stderr(err, &stderr_capture))
 }
 
 fn in_ram_windows(addr: u32, size: u32, windows: &[(u32, u32)]) -> bool {
@@ -5032,5 +5223,286 @@ TOTAL 17 0 100.00%
             status_ok.c_cpp_mapped_files,
             vec!["csrc/ctrl_cpp.cpp", "csrc/sensor_c.c"]
         );
+    }
+
+    #[test]
+    fn preflight_rejects_rh850_default_qemu_and_allows_overrides_and_offline_modes() {
+        // TargetProfile marks upstream QEMU support accurately.
+        const {
+            assert!(TC4D9XP_PROFILE.upstream_qemu_supported);
+            assert!(TC3XX_PROFILE.upstream_qemu_supported);
+            assert!(!RH850_U2B24E_PROFILE.upstream_qemu_supported);
+        }
+
+        // 1. Default RH850 with QEMU runner fails preflight and lists all alternatives.
+        let rh_default = parse_args(&svec(&["--target", "rh850-g4mh-unknown-none-elf"]))
+            .unwrap()
+            .unwrap();
+        let err = validate_runner_preflight(&rh_default).unwrap_err();
+        assert!(
+            err.contains("upstream QEMU does not ship an RH850 CPU emulator"),
+            "err={err}"
+        );
+        for flag in [
+            "--runner winidea",
+            "--profraw",
+            "--profraw-dir",
+            "--reassemble-chunks",
+            "--build-only",
+            "--qemu-bin <path>",
+        ] {
+            assert!(
+                err.contains(flag),
+                "expected '{flag}' in preflight error:\n{err}"
+            );
+        }
+
+        // 2. Explicit --qemu-bin bypasses RH850 upstream QEMU preflight rejection.
+        let rh_custom_qemu = parse_args(&svec(&[
+            "--target",
+            "rh850-g4mh-unknown-none-elf",
+            "--qemu-bin",
+            "/opt/custom/qemu-system-rh850",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(validate_runner_preflight(&rh_custom_qemu).is_ok());
+
+        // 3. Offline inputs, --build-only, and --runner winidea pass preflight on RH850.
+        for args in [
+            &["--target", "rh850-g4mh-unknown-none-elf", "--build-only"][..],
+            &[
+                "--target",
+                "rh850-g4mh-unknown-none-elf",
+                "--runner",
+                "winidea",
+            ][..],
+            &[
+                "--target",
+                "rh850-g4mh-unknown-none-elf",
+                "--profraw",
+                "a.profraw",
+            ][..],
+            &[
+                "--target",
+                "rh850-g4mh-unknown-none-elf",
+                "--profraw-dir",
+                "captures",
+            ][..],
+            &[
+                "--target",
+                "rh850-g4mh-unknown-none-elf",
+                "--reassemble-chunks",
+                "chunks",
+            ][..],
+            &["--target", "tricore-tc162-unknown-none-eabi"][..],
+        ] {
+            let cfg = parse_args(&svec(args)).unwrap().unwrap();
+            assert!(
+                validate_runner_preflight(&cfg).is_ok(),
+                "expected preflight Ok for args={args:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_profile_qemu_reports_missing_binary_early_exit_timeout_and_rsp_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        let tmp = env::temp_dir().join(format!(
+            "rustauto_cov_qemu_diag_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let elf_path = tmp.join("test_app.elf");
+        let elf_bytes = build_elf32_with_load_and_symbols(
+            rustauto_elf::EM_TRICORE,
+            0x7010_0000,
+            &[(0x7010_0000, 16, 16), (0x7001_0000, 8, 0x1000)],
+            &[
+                ("_halt", 0x7010_0010, 0x12),
+                ("g_prof_buf", 0x7002_0000, 0x11),
+            ],
+            &[],
+        );
+        fs::write(&elf_path, &elf_bytes).unwrap();
+        let out_profraw = tmp.join("out.profraw");
+        let tc = ToolchainPaths {
+            rustc: PathBuf::from("rustc"),
+            llvm_profdata: PathBuf::from("llvm-profdata"),
+            llvm_cov: PathBuf::from("llvm-cov"),
+            llvm_nm: PathBuf::from("llvm-nm"),
+            toolchain_dir: None,
+        };
+
+        let write_script = |name: &str, body: &str| -> PathBuf {
+            let p = tmp.join(name);
+            fs::write(&p, body).unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        // 1. Nonexistent --qemu-bin prints binary path, command, and recovery hints.
+        let missing_bin = tmp.join("definitely-missing-qemu-bin");
+        let cfg_missing = parse_args(&svec(&[
+            "--target",
+            "tricore-tc162-unknown-none-eabi",
+            "--qemu-bin",
+            missing_bin.to_str().unwrap(),
+        ]))
+        .unwrap()
+        .unwrap();
+        let err_missing =
+            extract_profile_qemu(&elf_path, &out_profraw, &cfg_missing, &tc).unwrap_err();
+        assert!(
+            err_missing.contains(missing_bin.to_str().unwrap()),
+            "err_missing={err_missing}"
+        );
+        assert!(
+            err_missing.contains("command:"),
+            "err_missing={err_missing}"
+        );
+        assert!(
+            err_missing.contains("--qemu-bin"),
+            "err_missing={err_missing}"
+        );
+
+        // 2. Failing mock script exits quickly (< 250ms) with exit status, command, and stderr.
+        let fail_script = write_script(
+            "mock_qemu_fail.sh",
+            "#!/bin/sh\necho 'qemu-mock: unsupported machine model foo' >&2\nexit 42\n",
+        );
+        let cfg_fail = parse_args(&svec(&[
+            "--target",
+            "rh850-g4mh-unknown-none-elf",
+            "--qemu-bin",
+            fail_script.to_str().unwrap(),
+        ]))
+        .unwrap()
+        .unwrap();
+        let start = Instant::now();
+        let err_fail = extract_profile_qemu(&elf_path, &out_profraw, &cfg_fail, &tc).unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "expected early QEMU exit to abort in <250ms, took {elapsed:?}"
+        );
+        assert!(
+            err_fail.contains("42"),
+            "expected exit code 42 in error:\n{err_fail}"
+        );
+        assert!(
+            err_fail.contains("command:"),
+            "expected command line in error:\n{err_fail}"
+        );
+        assert!(
+            err_fail.contains("qemu-mock: unsupported machine model foo"),
+            "expected captured stderr in error:\n{err_fail}"
+        );
+
+        // 3. Verbose stderr (> MAX_QEMU_STDERR_BYTES) drains without blocking and reports truncation.
+        let verbose_script = write_script(
+            "mock_qemu_verbose.sh",
+            "#!/bin/sh\npython3 -c 'import sys; sys.stderr.write(\"E\" * 32768 + \"\\n\")'\nexit 7\n",
+        );
+        let cfg_verbose = parse_args(&svec(&[
+            "--target",
+            "tricore-tc162-unknown-none-eabi",
+            "--qemu-bin",
+            verbose_script.to_str().unwrap(),
+        ]))
+        .unwrap()
+        .unwrap();
+        let err_verbose =
+            extract_profile_qemu(&elf_path, &out_profraw, &cfg_verbose, &tc).unwrap_err();
+        assert!(
+            err_verbose.contains("truncated"),
+            "expected truncation notice:\n{err_verbose}"
+        );
+        assert!(err_verbose.contains("EEEE"), "err_verbose={err_verbose}");
+
+        // 4. Timeout diagnostics include invoked command and captured stderr.
+        let hang_script = write_script(
+            "mock_qemu_hang.sh",
+            "#!/bin/sh\necho 'qemu-mock: waiting forever without opening gdb port' >&2\nexec sleep 10\n",
+        );
+        let cfg_hang = parse_args(&svec(&[
+            "--target",
+            "tricore-tc162-unknown-none-eabi",
+            "--qemu-bin",
+            hang_script.to_str().unwrap(),
+        ]))
+        .unwrap()
+        .unwrap();
+        let err_timeout = extract_profile_qemu_with_timeout(
+            &elf_path,
+            &out_profraw,
+            &cfg_hang,
+            &tc,
+            4,
+            Duration::from_millis(25),
+        )
+        .unwrap_err();
+        assert!(
+            err_timeout.contains("could not connect to QEMU GDB-RSP server"),
+            "err_timeout={err_timeout}"
+        );
+        assert!(
+            err_timeout.contains("command:"),
+            "err_timeout={err_timeout}"
+        );
+        assert!(
+            err_timeout.contains("qemu-mock: waiting forever without opening gdb port"),
+            "err_timeout={err_timeout}"
+        );
+
+        // 5. RSP session failure includes captured stderr and command.
+        let rsp_drop_script = write_script(
+            "mock_qemu_rsp_drop.sh",
+            r#"#!/usr/bin/env python3
+import socket, sys
+port = None
+for i, arg in enumerate(sys.argv):
+    if arg == "-gdb" and i + 1 < len(sys.argv):
+        port = int(sys.argv[i + 1].rsplit(":", 1)[1])
+sys.stderr.write("qemu-mock: fatal guest crash during rsp\n")
+sys.stderr.flush()
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen(1)
+conn, _ = s.accept()
+conn.close()
+s.close()
+sys.exit(1)
+"#,
+        );
+        let cfg_rsp_drop = parse_args(&svec(&[
+            "--target",
+            "tricore-tc162-unknown-none-eabi",
+            "--qemu-bin",
+            rsp_drop_script.to_str().unwrap(),
+        ]))
+        .unwrap()
+        .unwrap();
+        let err_rsp =
+            extract_profile_qemu(&elf_path, &out_profraw, &cfg_rsp_drop, &tc).unwrap_err();
+        assert!(
+            err_rsp.contains("QEMU GDB-RSP"),
+            "expected RSP failure message:\n{err_rsp}"
+        );
+        assert!(err_rsp.contains("command:"), "err_rsp={err_rsp}");
+        assert!(
+            err_rsp.contains("qemu-mock: fatal guest crash during rsp"),
+            "expected captured stderr in RSP failure:\n{err_rsp}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
