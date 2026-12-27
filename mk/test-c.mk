@@ -148,7 +148,7 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 		printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_STATICLIB_LOG:-}" ]; then printf "%%s\\n" "$$0 $$* [RUSTC=$${RUSTC:-} RUSTFLAGS=$${RUSTFLAGS:-}]" >> "$$RUSTAUTO_STATICLIB_LOG"; fi\nout=""\nwhile [ $$# -gt 0 ]; do\n  if [ "$$1" = "-o" ]; then out="$$2"; shift 2; continue; fi\n  shift\ndone\nif [ -n "$$out" ]; then mkdir -p "$$(dirname "$$out")"; : > "$$out"; fi\n' > "$$root/staticlib-tc/bin/$$b"; \
 		chmod +x "$$root/staticlib-tc/bin/$$b"; \
 	done; \
-	printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_STATICLIB_LOG:-}" ]; then printf "%%s\\n" "$$0 $$* [RUSTC=$${RUSTC:-} RUSTFLAGS=$${RUSTFLAGS:-}]" >> "$$RUSTAUTO_STATICLIB_LOG"; fi\ntgt=""; tdir=""\nwhile [ $$# -gt 0 ]; do\n  case "$$1" in\n    --target) tgt="$$2"; shift 2 ;; \n    --target-dir) tdir="$$2"; shift 2 ;; \n    *) shift ;; \n  esac\ndone\nmkdir -p "$$tdir/$$tgt/release"\n: > "$$tdir/$$tgt/release/librust_dsp.a"\n' > "$$root/staticlib-tc/bin/cargo"; \
+	printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_STATICLIB_LOG:-}" ]; then printf "%%s\\n" "$$0 $$* [RUSTC=$${RUSTC:-} RUSTFLAGS=$${RUSTFLAGS:-}]" >> "$$RUSTAUTO_STATICLIB_LOG"; fi\ntgt=""; tdir=""; prof="debug"\nwhile [ $$# -gt 0 ]; do\n  case "$$1" in\n    --target) tgt="$$2"; shift 2 ;; \n    --target-dir) tdir="$$2"; shift 2 ;; \n    --release) prof="release"; shift ;; \n    --profile) prof="$$2"; shift 2 ;; \n    *) shift ;; \n  esac\ndone\nmkdir -p "$$tdir/$$tgt/$$prof"\n: > "$$tdir/$$tgt/$$prof/librust_dsp.a"\n' > "$$root/staticlib-tc/bin/cargo"; \
 	chmod +x "$$root/staticlib-tc/bin/cargo"; \
 	printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_STATICLIB_LOG:-}" ]; then printf "%%s\\n" "$$0 $$*" >> "$$RUSTAUTO_STATICLIB_LOG"; fi\nout=""\nwhile [ $$# -gt 0 ]; do\n  if [ "$$1" = "--output" ]; then out="$$2"; shift 2; continue; fi\n  shift\ndone\nmkdir -p "$$(dirname "$$out")"\nprintf "/* mock header */\\n" > "$$out"\n' > "$$root/staticlib-tc/bin/cbindgen"; \
 	chmod +x "$$root/staticlib-tc/bin/cbindgen"; \
@@ -189,7 +189,8 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 		grep -q "LOPTS=-flto=thin" "$$bdir/props.txt"; \
 		RUSTAUTO_STATICLIB_LOG="$$log" cmake --build "$$bdir" --target rust_dsp_rustauto_build >/dev/null; \
 		grep -q -- "--target $$exp_triple" "$$log"; \
-		grep -q -- "-C linker-plugin-lto -C lto=thin" "$$log"; \
+		grep -q -- "\"-C\",\"target-cpu=$$cpu\"" "$$log"; \
+		grep -q -- "\"-C\",\"linker-plugin-lto\",\"-C\",\"lto=thin\"" "$$log"; \
 		grep -q -- "cbindgen --lang c --output" "$$log"; \
 		test -s "$$bdir/rustauto_staticlib/rust_dsp/include/rust_dsp.h"; \
 	done; \
@@ -201,6 +202,8 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 	RUSTAUTO_STATICLIB_LOG="$$root/sl-src.log" cmake --build "$$root/sl-src" --target rust_src_rustauto_build >/dev/null; \
 	grep -q -- "--crate-type staticlib" "$$root/sl-src.log"; \
 	grep -q -- "--target rh850-g4mh-unknown-none-eabi" "$$root/sl-src.log"; \
+	grep -q -- "-C target-cpu=rh850g4mh" "$$root/sl-src.log"; \
+	python3 scripts/test-cmake-staticlib.py; \
 	mkdir -p "$$root/probe-tidy" "$$root/tidy-dir" "$$root/scripts"; \
 	cp -a "$(CURDIR)/cmake/clang-tidy" "$$root/standalone-cmake/clang-tidy"; \
 	cp -p "$(CURDIR)/scripts/clang-tidy-report.py" "$$root/scripts/clang-tidy-report.py"; \

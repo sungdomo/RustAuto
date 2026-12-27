@@ -1,7 +1,8 @@
 # CMake toolchain file for RustAuto Renesas RH850 (C11 / C++17)
 # Note: rustauto-common.cmake, rustauto-stack-check.cmake,
-# rustauto-clang-tidy.cmake, and rustauto-cargo-staticlib.cmake must remain in
-# the same directory as this toolchain file.
+# rustauto-clang-tidy.cmake, rustauto-cargo-staticlib.cmake, and
+# rustauto-cargo-build.cmake must remain in the same directory as this
+# toolchain file.
 
 set(CMAKE_SYSTEM_NAME Generic)
 set(CMAKE_SYSTEM_PROCESSOR rh850)
@@ -40,19 +41,20 @@ set(CMAKE_C_COMPILER_TARGET "${_ra_triple}")
 set(CMAKE_CXX_COMPILER_TARGET "${_ra_triple}")
 set(CMAKE_ASM_COMPILER_TARGET "${_ra_triple}")
 
-set(CMAKE_C_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}")
-set(CMAKE_CXX_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU} -fno-exceptions -fno-rtti")
-set(CMAKE_ASM_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}")
-set(CMAKE_EXE_LINKER_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}")
-
 set(_ra_prefix_map "")
 if(CMAKE_SOURCE_DIR)
   set(_ra_prefix_map " -ffile-prefix-map=${CMAKE_SOURCE_DIR}=/src")
 endif()
-set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG -fstack-size-section${_ra_prefix_map}" CACHE STRING "Flags used by the C compiler during RELEASE builds.")
-set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG -fno-exceptions -fno-rtti -fstack-size-section${_ra_prefix_map}" CACHE STRING "Flags used by the CXX compiler during RELEASE builds.")
-set(CMAKE_C_FLAGS_MINSIZEREL "-Oz -DNDEBUG -fstack-size-section${_ra_prefix_map}" CACHE STRING "Flags used by the C compiler during MINSIZEREL builds.")
-set(CMAKE_CXX_FLAGS_MINSIZEREL "-Oz -DNDEBUG -fno-exceptions -fno-rtti -fstack-size-section${_ra_prefix_map}" CACHE STRING "Flags used by the CXX compiler during MINSIZEREL builds.")
+
+set(CMAKE_C_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU} -fstack-size-section${_ra_prefix_map}")
+set(CMAKE_CXX_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU} -fno-exceptions -fno-rtti -fstack-size-section${_ra_prefix_map}")
+set(CMAKE_ASM_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}")
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}")
+
+set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG" CACHE STRING "Flags used by the C compiler during RELEASE builds.")
+set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG -fno-exceptions -fno-rtti" CACHE STRING "Flags used by the CXX compiler during RELEASE builds.")
+set(CMAKE_C_FLAGS_MINSIZEREL "-Oz -DNDEBUG" CACHE STRING "Flags used by the C compiler during MINSIZEREL builds.")
+set(CMAKE_CXX_FLAGS_MINSIZEREL "-Oz -DNDEBUG -fno-exceptions -fno-rtti" CACHE STRING "Flags used by the CXX compiler during MINSIZEREL builds.")
 
 set(CMAKE_FIND_ROOT_PATH "${RUSTAUTO_TOOLCHAIN_DIR}/lib/clang-runtimes")
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
