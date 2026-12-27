@@ -1,11 +1,11 @@
 use crate::ValidationProfile;
 use crate::catalog::TARGET_CATALOG;
 use crate::json::{JsonValue, parse_json};
-use crate::sha256::sha256_file;
+use crate::sha256::sha256_file_nofollow;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -617,6 +617,46 @@ fn parse_manifest_line(line: &str) -> Option<(&str, &str)> {
     Some((digest, path_part))
 }
 
+fn validate_manifest_rel_path(rel_path: &str) -> Result<PathBuf, &'static str> {
+    if rel_path.is_empty() {
+        return Err("empty path");
+    }
+    if rel_path.contains('\0') {
+        return Err("path contains NUL byte");
+    }
+    if rel_path.contains('\\') {
+        return Err("path contains backslash");
+    }
+    let path = Path::new(rel_path);
+    if path.is_absolute() {
+        return Err("absolute path is not allowed");
+    }
+
+    let mut normalized = PathBuf::new();
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(seg) => {
+                normalized.push(seg);
+                has_normal = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err("parent directory traversal ('..') is not allowed");
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err("absolute or prefixed path is not allowed");
+            }
+        }
+    }
+
+    if !has_normal {
+        return Err("path does not refer to a file inside manifest base directory");
+    }
+
+    Ok(normalized)
+}
+
 fn check_manifest(
     prefix: &Path,
     manifest_override: Option<&Path>,
@@ -658,6 +698,31 @@ fn check_manifest(
         }
     };
 
+    let canonical_base_target = if base_dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        base_dir.as_path()
+    };
+    let canonical_base_dir = match fs::canonicalize(canonical_base_target) {
+        Ok(dir) => dir,
+        Err(err) => {
+            return CheckCategoryReport {
+                category: "manifest".to_string(),
+                exit_code: EXIT_MANIFEST_FAILURE,
+                status: CheckStatus::Fail,
+                checked_count: 0,
+                details: Vec::new(),
+                errors: vec![format!(
+                    "failed to canonicalize manifest base directory '{}': {err}",
+                    base_dir.display()
+                )],
+                remediation: Some(
+                    "Verify the --manifest path or re-run scripts/install-toolchain.sh from an intact release archive.".to_string(),
+                ),
+            };
+        }
+    };
+
     let mut indexed_errors: Vec<(usize, String)> = Vec::new();
     let mut entries: Vec<(usize, &str, PathBuf)> = Vec::new();
 
@@ -676,7 +741,20 @@ fn check_manifest(
             ));
             continue;
         };
-        let normalized_rel = rel_path.strip_prefix("./").unwrap_or(rel_path);
+        let normalized_rel = match validate_manifest_rel_path(rel_path) {
+            Ok(rel) => rel,
+            Err(reason) => {
+                indexed_errors.push((
+                    line_idx,
+                    format!(
+                        "invalid manifest path on line {} in '{}': {reason} ('{rel_path}')",
+                        line_idx + 1,
+                        manifest_path.display()
+                    ),
+                ));
+                continue;
+            }
+        };
         let full_path = base_dir.join(normalized_rel);
         entries.push((line_idx, expected, full_path));
     }
@@ -685,7 +763,11 @@ fn check_manifest(
     let max_workers = thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1);
-    indexed_errors.extend(verify_manifest_entries(&entries, max_workers));
+    indexed_errors.extend(verify_manifest_entries(
+        &entries,
+        &canonical_base_dir,
+        max_workers,
+    ));
     indexed_errors.sort_by_key(|(line_idx, _)| *line_idx);
     let mut errors: Vec<String> = indexed_errors.into_iter().map(|(_, err)| err).collect();
 
@@ -720,8 +802,65 @@ fn check_manifest(
     }
 }
 
-fn verify_manifest_entry(expected: &str, full_path: &Path) -> Option<String> {
-    match sha256_file(full_path) {
+fn verify_manifest_entry(
+    expected: &str,
+    full_path: &Path,
+    canonical_base_dir: &Path,
+) -> Option<String> {
+    let meta = match fs::symlink_metadata(full_path) {
+        Ok(meta) => meta,
+        Err(err) => {
+            return Some(format!(
+                "manifest file '{}' unreadable or missing: {err}",
+                full_path.display()
+            ));
+        }
+    };
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        return Some(format!(
+            "manifest file '{}' is a symlink (only regular files inside '{}' are allowed)",
+            full_path.display(),
+            canonical_base_dir.display()
+        ));
+    }
+    if !file_type.is_file() {
+        return Some(format!(
+            "manifest file '{}' is not a regular file",
+            full_path.display()
+        ));
+    }
+
+    let Some(parent) = full_path.parent() else {
+        return Some(format!(
+            "manifest file '{}' has no parent directory inside '{}'",
+            full_path.display(),
+            canonical_base_dir.display()
+        ));
+    };
+    let parent_target = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let canonical_parent = match fs::canonicalize(parent_target) {
+        Ok(dir) => dir,
+        Err(err) => {
+            return Some(format!(
+                "manifest file '{}' parent directory unreadable: {err}",
+                full_path.display()
+            ));
+        }
+    };
+    if !canonical_parent.starts_with(canonical_base_dir) {
+        return Some(format!(
+            "manifest file '{}' resolves outside manifest base directory '{}'",
+            full_path.display(),
+            canonical_base_dir.display()
+        ));
+    }
+
+    match sha256_file_nofollow(full_path) {
         Ok(actual) => {
             if !actual.eq_ignore_ascii_case(expected) {
                 Some(format!(
@@ -743,13 +882,14 @@ fn verify_manifest_entry(expected: &str, full_path: &Path) -> Option<String> {
 
 fn verify_manifest_entries(
     entries: &[(usize, &str, PathBuf)],
+    canonical_base_dir: &Path,
     max_workers: usize,
 ) -> Vec<(usize, String)> {
     let worker_count = max_workers.min(entries.len());
     if worker_count <= 1 {
         let mut errors = Vec::new();
         for (line_idx, expected, full_path) in entries {
-            if let Some(err) = verify_manifest_entry(expected, full_path) {
+            if let Some(err) = verify_manifest_entry(expected, full_path, canonical_base_dir) {
                 errors.push((*line_idx, err));
             }
         }
@@ -767,7 +907,9 @@ fn verify_manifest_entries(
                     let Some((line_idx, expected, full_path)) = entries.get(idx) else {
                         break;
                     };
-                    if let Some(err) = verify_manifest_entry(expected, full_path) {
+                    if let Some(err) =
+                        verify_manifest_entry(expected, full_path, canonical_base_dir)
+                    {
                         local_errors.push((*line_idx, err));
                     }
                 }
@@ -1738,10 +1880,11 @@ mod tests {
             (6, wrong_digest_2.as_str(), dir.join("bad2.bin")),
             (7, ok_digest.as_str(), dir.join("missing_b.bin")),
         ];
-        let mut serial_errors = verify_manifest_entries(&entries, 1);
+        let canonical_dir = fs::canonicalize(&dir).unwrap();
+        let mut serial_errors = verify_manifest_entries(&entries, &canonical_dir, 1);
         serial_errors.sort_by_key(|(idx, _)| *idx);
         for _ in 0..8 {
-            let mut parallel_errors = verify_manifest_entries(&entries, 4);
+            let mut parallel_errors = verify_manifest_entries(&entries, &canonical_dir, 4);
             parallel_errors.sort_by_key(|(idx, _)| *idx);
             assert_eq!(parallel_errors, serial_errors);
         }
@@ -1791,6 +1934,172 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_manifest_rejects_traversal_absolute_and_special_paths_without_hashing_canary() {
+        let root = unique_test_dir("manifest_path_confinement");
+        let base_dir = root.join("prefix");
+        let outside_dir = root.join("outside");
+        fs::create_dir_all(base_dir.join("bin")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let canary_path = outside_dir.join("canary.txt");
+        let canary_payload = b"rustauto-inert-boundary-canary-2026\n";
+        fs::write(&canary_path, canary_payload).unwrap();
+        let canary_sha = sha256_bytes(canary_payload);
+
+        let valid_only_payload = b"valid-only-bin";
+        fs::write(base_dir.join("only.bin"), valid_only_payload).unwrap();
+        let valid_only_sha = sha256_bytes(valid_only_payload);
+
+        let valid_rustc_payload = b"valid-rustc-bin";
+        fs::write(base_dir.join("bin/rustc"), valid_rustc_payload).unwrap();
+        let valid_rustc_sha = sha256_bytes(valid_rustc_payload);
+
+        let zero_sha = "0".repeat(64);
+        let manifest_content = format!(
+            "{zero_sha}  ../outside/canary.txt\n\
+             {zero_sha}  {canary_abs}\n\
+             {zero_sha}  bin/../../outside/canary.txt\n\
+             {zero_sha}  ..\\outside\\canary.txt\n\
+             {zero_sha}  .\n\
+             {zero_sha}  ./\n\
+             {valid_only_sha}  ./only.bin\n\
+             {valid_rustc_sha}  bin/rustc\n",
+            canary_abs = canary_path.display(),
+        );
+        let manifest_path = base_dir.join("MANIFEST.sha256");
+        fs::write(&manifest_path, manifest_content).unwrap();
+
+        let mut warnings = Vec::new();
+        let report = check_manifest(&base_dir, Some(&manifest_path), &mut warnings);
+
+        assert_eq!(report.status, CheckStatus::Fail);
+        assert_eq!(report.exit_code, EXIT_MANIFEST_FAILURE);
+        assert_eq!(report.checked_count, 2);
+        assert_eq!(report.errors.len(), 6, "errors={:?}", report.errors);
+
+        for err in &report.errors {
+            assert!(
+                !err.contains(&canary_sha),
+                "canary SHA-256 leaked in error: {err}"
+            );
+            assert!(
+                err.contains("invalid manifest path"),
+                "expected invalid manifest path error, got: {err}"
+            );
+        }
+        assert!(report.errors[0].contains("line 1"));
+        assert!(report.errors[1].contains("line 2"));
+        assert!(report.errors[2].contains("line 3"));
+        assert!(report.errors[3].contains("line 4"));
+        assert!(report.errors[4].contains("line 5"));
+        assert!(report.errors[5].contains("line 6"));
+
+        // Verify valid relative paths (including redundant './') pass when listed alone.
+        let valid_manifest = base_dir.join("VALID.sha256");
+        fs::write(
+            &valid_manifest,
+            format!(
+                "{valid_only_sha}  ./only.bin\n\
+                 {valid_rustc_sha}  bin/rustc\n\
+                 {valid_rustc_sha}  ././bin/./rustc\n"
+            ),
+        )
+        .unwrap();
+        let valid_report = check_manifest(&base_dir, Some(&valid_manifest), &mut warnings);
+        assert_eq!(
+            valid_report.status,
+            CheckStatus::Pass,
+            "errors={:?}",
+            valid_report.errors
+        );
+        assert_eq!(valid_report.checked_count, 3);
+        assert!(valid_report.errors.is_empty());
+
+        // Verify NUL bytes are rejected by validate_manifest_rel_path.
+        assert!(validate_manifest_rel_path("bin/\0rustc").is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn check_manifest_rejects_symlinks_escaped_dirs_and_fifos_without_blocking() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_test_dir("manifest_symlink_fifo");
+        let base_dir = root.join("prefix");
+        let outside_dir = root.join("outside");
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let canary_path = outside_dir.join("canary.txt");
+        let canary_payload = b"rustauto-symlink-boundary-canary-2026\n";
+        fs::write(&canary_path, canary_payload).unwrap();
+        let canary_sha = sha256_bytes(canary_payload);
+
+        // 1. Direct file symlink pointing outside base_dir.
+        symlink(&canary_path, base_dir.join("escaped_link.txt")).unwrap();
+        // 2. Intermediate directory symlink pointing outside base_dir.
+        symlink(&outside_dir, base_dir.join("escaped_dir")).unwrap();
+        // 3. Unix FIFO inside base_dir.
+        let fifo_path = base_dir.join("inert_pipe");
+        let status = Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+        assert!(status.success(), "mkfifo failed");
+        // 4. Directory entry inside base_dir.
+        fs::create_dir_all(base_dir.join("subdir")).unwrap();
+
+        let zero_sha = "0".repeat(64);
+        let manifest_path = base_dir.join("MANIFEST.sha256");
+        fs::write(
+            &manifest_path,
+            format!(
+                "{zero_sha}  ./escaped_link.txt\n\
+                 {zero_sha}  ./escaped_dir/canary.txt\n\
+                 {zero_sha}  ./inert_pipe\n\
+                 {zero_sha}  ./subdir\n"
+            ),
+        )
+        .unwrap();
+
+        let mut warnings = Vec::new();
+        let report = check_manifest(&base_dir, Some(&manifest_path), &mut warnings);
+
+        assert_eq!(report.status, CheckStatus::Fail);
+        assert_eq!(report.exit_code, EXIT_MANIFEST_FAILURE);
+        assert_eq!(report.checked_count, 4);
+        assert_eq!(report.errors.len(), 4, "errors={:?}", report.errors);
+
+        for err in &report.errors {
+            assert!(
+                !err.contains(&canary_sha),
+                "canary SHA-256 leaked in error: {err}"
+            );
+        }
+        assert!(
+            report.errors[0].contains("symlink"),
+            "err0={}",
+            report.errors[0]
+        );
+        assert!(
+            report.errors[1].contains("resolves outside manifest base directory"),
+            "err1={}",
+            report.errors[1]
+        );
+        assert!(
+            report.errors[2].contains("not a regular file"),
+            "err2={}",
+            report.errors[2]
+        );
+        assert!(
+            report.errors[3].contains("not a regular file"),
+            "err3={}",
+            report.errors[3]
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]

@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -232,9 +232,13 @@ pub fn sha256_bytes(data: &[u8]) -> String {
     hasher.finalize_hex()
 }
 
-/// Compute lowercase hex SHA-256 digest of a file on disk using streaming I/O.
-pub fn sha256_file(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
+fn sha256_opened_regular_file(mut file: File, path: &Path) -> io::Result<String> {
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("'{}' is not a regular file", path.display()),
+        ));
+    }
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -245,6 +249,109 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize_hex())
+}
+
+#[cfg(unix)]
+fn open_read_nofollow(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+            )
+        ),
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+            )
+        ))]
+        const O_NOFOLLOW: i32 = 0o400_000;
+
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_NOFOLLOW: i32 = 0o100_000;
+
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        ))]
+        const O_NOFOLLOW: i32 = 0x0100;
+
+        opts.custom_flags(O_NOFOLLOW);
+    }
+
+    opts.open(path)
+}
+
+#[cfg(not(unix))]
+fn open_read_nofollow(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).open(path)
+}
+
+/// Compute lowercase hex SHA-256 digest of a regular file on disk using streaming I/O.
+///
+/// Rejects non-regular files (such as directories, FIFOs, or device nodes) before and
+/// after opening. Symlinks pointing to regular files are followed.
+pub fn sha256_file(path: &Path) -> io::Result<String> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("'{}' is not a regular file", path.display()),
+        ));
+    }
+    let file = File::open(path)?;
+    sha256_opened_regular_file(file, path)
+}
+
+/// Compute lowercase hex SHA-256 digest of a regular file without following symlinks.
+///
+/// Checks `symlink_metadata` before opening (preventing blocking `open(2)` on FIFOs or
+/// device nodes), opens with `O_NOFOLLOW` on Unix, and verifies `file.metadata()?.is_file()`
+/// after opening to close TOCTOU gaps.
+pub fn sha256_file_nofollow(path: &Path) -> io::Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("'{}' is a symlink", path.display()),
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("'{}' is not a regular file", path.display()),
+        ));
+    }
+    let file = open_read_nofollow(path)?;
+    sha256_opened_regular_file(file, path)
 }
 
 #[cfg(test)]
@@ -281,5 +388,45 @@ mod tests {
             h.update(chunk);
         }
         assert_eq!(h.finalize_hex(), single);
+    }
+
+    #[test]
+    fn sha256_file_rejects_directories_and_nofollow_rejects_symlinks() {
+        let dir = std::env::temp_dir().join(format!("rustauto_sha256_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let dir_err = sha256_file(&dir).unwrap_err();
+        assert_eq!(dir_err.kind(), io::ErrorKind::InvalidInput);
+        let dir_nf_err = sha256_file_nofollow(&dir).unwrap_err();
+        assert_eq!(dir_nf_err.kind(), io::ErrorKind::InvalidInput);
+
+        let file_path = dir.join("regular.txt");
+        fs::write(&file_path, b"abc").unwrap();
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(sha256_file(&file_path).unwrap(), expected);
+        assert_eq!(sha256_file_nofollow(&file_path).unwrap(), expected);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            use std::process::Command;
+
+            let link_path = dir.join("link.txt");
+            symlink(&file_path, &link_path).unwrap();
+            assert_eq!(sha256_file(&link_path).unwrap(), expected);
+            let link_err = sha256_file_nofollow(&link_path).unwrap_err();
+            assert_eq!(link_err.kind(), io::ErrorKind::InvalidInput);
+
+            let fifo_path = dir.join("test_pipe");
+            let status = Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+            assert!(status.success(), "mkfifo failed");
+            let fifo_err = sha256_file(&fifo_path).unwrap_err();
+            assert_eq!(fifo_err.kind(), io::ErrorKind::InvalidInput);
+            let fifo_nf_err = sha256_file_nofollow(&fifo_path).unwrap_err();
+            assert_eq!(fifo_nf_err.kind(), io::ErrorKind::InvalidInput);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
