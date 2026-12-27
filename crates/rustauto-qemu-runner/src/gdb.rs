@@ -1,13 +1,14 @@
-use crate::{PrivateTempDir, write_private_file};
+use crate::{PrivateTempDir, wait_child_with_timeout, write_private_file};
 use rustauto_elf::{PT_LOAD, find_symbol_value_elf32, parse_elf32, validate_for_arch};
 use rustauto_targets::Architecture;
+use rustauto_targets::self_test::is_executable_file;
 use std::env;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const HIL_MAILBOX_SIZE: usize = 64;
 
@@ -67,24 +68,6 @@ pub fn return_register_for_arch(arch: Architecture) -> &'static str {
     match arch {
         Architecture::TriCore => "d2",
         Architecture::Rh850 => "r10",
-    }
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
     }
 }
 
@@ -170,24 +153,20 @@ pub fn extract_load_segments(elf_bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>, St
     Ok(segments)
 }
 
-/// Builds a GDB batch command script that connects to a remote target, loads all
-/// `PT_LOAD` segments, sets `$pc` to `e_entry`, breaks at `halt_symbol`, runs to
-/// completion, prints the return register, optionally dumps `HIL_MAILBOX`, and detaches.
-pub fn build_gdb_batch_script(
+fn build_gdb_script_preamble(
     target: &str,
     e_entry: u32,
     halt_symbol: &str,
     halt_addr: Option<u32>,
-    return_register: &str,
     seg_files: &[(u32, &Path)],
-    mailbox: Option<(u32, &Path, &Path)>,
-) -> String {
+    mailbox_zero: Option<(u32, &Path)>,
+) -> Vec<String> {
     let mut lines = vec![
         "set pagination off".to_string(),
         "set confirm off".to_string(),
         format!("target remote {target}"),
     ];
-    if let Some((mb_addr, zero_bin, _out_bin)) = mailbox {
+    if let Some((mb_addr, zero_bin)) = mailbox_zero {
         lines.push(format!(
             "restore {} binary 0x{mb_addr:08x}",
             zero_bin.display()
@@ -204,6 +183,29 @@ pub fn build_gdb_batch_script(
         Some(addr) => lines.push(format!("break *0x{addr:08x}")),
         None => lines.push(format!("break {halt_symbol}")),
     }
+    lines
+}
+
+/// Builds a GDB batch command script that connects to a remote target, loads all
+/// `PT_LOAD` segments, sets `$pc` to `e_entry`, breaks at `halt_symbol`, runs to
+/// completion, prints the return register, optionally dumps `HIL_MAILBOX`, and detaches.
+pub fn build_gdb_batch_script(
+    target: &str,
+    e_entry: u32,
+    halt_symbol: &str,
+    halt_addr: Option<u32>,
+    return_register: &str,
+    seg_files: &[(u32, &Path)],
+    mailbox: Option<(u32, &Path, &Path)>,
+) -> String {
+    let mut lines = build_gdb_script_preamble(
+        target,
+        e_entry,
+        halt_symbol,
+        halt_addr,
+        seg_files,
+        mailbox.map(|(mb_addr, zero_bin, _out_bin)| (mb_addr, zero_bin)),
+    );
     lines.push("continue".to_string());
     lines.push(format!(
         "printf \"RUSTAUTO_RET=0x%08x\\n\", (unsigned int)${return_register}"
@@ -230,22 +232,7 @@ pub fn build_gdb_interactive_script(
     halt_addr: Option<u32>,
     seg_files: &[(u32, &Path)],
 ) -> String {
-    let mut lines = vec![
-        "set pagination off".to_string(),
-        "set confirm off".to_string(),
-        format!("target remote {target}"),
-    ];
-    for (paddr, seg_path) in seg_files {
-        lines.push(format!(
-            "restore {} binary 0x{paddr:08x}",
-            seg_path.display()
-        ));
-    }
-    lines.push(format!("set $pc = 0x{e_entry:08x}"));
-    match halt_addr {
-        Some(addr) => lines.push(format!("break *0x{addr:08x}")),
-        None => lines.push(format!("break {halt_symbol}")),
-    }
+    let lines = build_gdb_script_preamble(target, e_entry, halt_symbol, halt_addr, seg_files, None);
     let mut script = lines.join("\n");
     script.push('\n');
     script
@@ -483,26 +470,8 @@ pub fn run_elf_gdb(
         })
     });
 
-    let start = Instant::now();
-    let deadline = Duration::from_millis(cfg.timeout_ms);
-    let exit_status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if start.elapsed() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("failed while waiting for GDB '{gdb_bin}': {e}"));
-            }
-        }
-    };
+    let exit_status = wait_child_with_timeout(&mut child, Duration::from_millis(cfg.timeout_ms))
+        .map_err(|e| format!("failed while waiting for GDB '{gdb_bin}': {e}"))?;
 
     let stdout_bytes = stdout_handle
         .and_then(|h| h.join().ok())

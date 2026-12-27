@@ -1,9 +1,9 @@
+use crate::wait_child_with_timeout;
 use rustauto_elf::validate_for_arch;
 use rustauto_targets::Architecture;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalSimConfig {
@@ -180,35 +180,19 @@ pub fn run_elf_external(
         .spawn()
         .map_err(|e| format!("failed to spawn external simulator '{program}': {e}"))?;
 
-    let start = Instant::now();
-    let deadline = Duration::from_millis(cfg.timeout_ms);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return status.code().ok_or_else(|| {
-                    format!("external simulator '{program}' terminated by signal ({status})")
-                });
-            }
-            Ok(None) => {
-                if start.elapsed() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "external simulator '{program}' timed out after {}ms",
-                        cfg.timeout_ms
-                    ));
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "failed while waiting for external simulator '{program}': {e}"
-                ));
-            }
-        }
-    }
+    let exit_status = wait_child_with_timeout(&mut child, Duration::from_millis(cfg.timeout_ms))
+        .map_err(|e| format!("failed while waiting for external simulator '{program}': {e}"))?;
+
+    let Some(status) = exit_status else {
+        return Err(format!(
+            "external simulator '{program}' timed out after {}ms",
+            cfg.timeout_ms
+        ));
+    };
+
+    status
+        .code()
+        .ok_or_else(|| format!("external simulator '{program}' terminated by signal ({status})"))
 }
 
 #[cfg(test)]

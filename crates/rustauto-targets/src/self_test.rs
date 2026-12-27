@@ -328,7 +328,7 @@ pub fn run_self_test(options: &SelfTestOptions) -> SelfTestReport {
     }
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };

@@ -12,7 +12,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -120,6 +120,31 @@ pub(crate) fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()>
     opts.mode(0o600);
     let mut file = opts.open(path)?;
     file.write_all(contents)
+}
+
+pub(crate) fn wait_child_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+) -> io::Result<Option<ExitStatus>> {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(Some(status)),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(None);
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+    }
 }
 
 pub const TRICORE_TESTBOARD_ENTRY: u32 = 0x8000_0000;
@@ -1876,6 +1901,53 @@ else:
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_child_with_timeout_returns_exit_status_for_normal_exit() {
+        let mut ok_child = Command::new("sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("failed to spawn sh");
+        let status = wait_child_with_timeout(&mut ok_child, Duration::from_secs(2))
+            .expect("wait_child_with_timeout failed")
+            .expect("child should exit before timeout");
+        assert!(status.success());
+
+        let mut err_child = Command::new("sh")
+            .args(["-c", "exit 7"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("failed to spawn sh");
+        let status = wait_child_with_timeout(&mut err_child, Duration::from_secs(2))
+            .expect("wait_child_with_timeout failed")
+            .expect("child should exit before timeout");
+        assert_eq!(status.code(), Some(7));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_child_with_timeout_kills_and_reaps_timed_out_child() {
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 5"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("failed to spawn sleeping child");
+        let result = wait_child_with_timeout(&mut child, Duration::from_millis(50))
+            .expect("wait_child_with_timeout should not return io error on timeout");
+        assert!(result.is_none(), "expected timeout to return Ok(None)");
+        assert!(
+            matches!(child.try_wait(), Ok(Some(_))),
+            "timed out child should already be killed and reaped"
         );
     }
 }
