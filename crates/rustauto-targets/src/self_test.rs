@@ -3,7 +3,7 @@ use crate::catalog::TARGET_CATALOG;
 use crate::json::{JsonValue, parse_json};
 use crate::sha256::sha256_file;
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1220,9 +1220,9 @@ fn build_tool_path_env(prefix: &Path) -> OsString {
 fn run_smoke_command(
     label: &str,
     tool_path: &Path,
-    args: &[&str],
+    args: &[String],
     work_dir: &Path,
-    path_env: &OsString,
+    path_env: &OsStr,
     out_file: &Path,
     expected_machine: u16,
 ) -> Result<(), String> {
@@ -1265,7 +1265,317 @@ fn run_smoke_command(
     validate_elf32(out_file, expected_machine).map_err(|err| format!("{label}: {err}"))
 }
 
+struct SmokeStep {
+    label: String,
+    tool_path: PathBuf,
+    args: Vec<String>,
+    out_file: PathBuf,
+    expected_machine: u16,
+}
+
+enum SmokeJob {
+    Single(SmokeStep),
+    CompileAndLink { compile: SmokeStep, link: SmokeStep },
+}
+
+fn run_smoke_step(step: &SmokeStep, work_dir: &Path, path_env: &OsStr) -> Result<(), String> {
+    run_smoke_command(
+        &step.label,
+        &step.tool_path,
+        &step.args,
+        work_dir,
+        path_env,
+        &step.out_file,
+        step.expected_machine,
+    )
+}
+
+fn run_smoke_job(job: &SmokeJob, work_dir: &Path, path_env: &OsStr) -> Option<String> {
+    match job {
+        SmokeJob::Single(step) => run_smoke_step(step, work_dir, path_env).err(),
+        SmokeJob::CompileAndLink { compile, link } => {
+            if let Err(err) = run_smoke_step(compile, work_dir, path_env) {
+                return Some(err);
+            }
+            run_smoke_step(link, work_dir, path_env).err()
+        }
+    }
+}
+
+fn run_compile_link_jobs(
+    jobs: &[SmokeJob],
+    work_dir: &Path,
+    path_env: &OsStr,
+    max_workers: usize,
+) -> Vec<String> {
+    let worker_count = max_workers.min(jobs.len());
+    if worker_count <= 1 {
+        let mut errors = Vec::new();
+        for job in jobs {
+            if let Some(err) = run_smoke_job(job, work_dir, path_env) {
+                errors.push(err);
+            }
+        }
+        return errors;
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let worker_errors: Vec<Vec<(usize, String)>> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            handles.push(scope.spawn(|| {
+                let mut local_errors = Vec::new();
+                loop {
+                    let job_idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(job) = jobs.get(job_idx) else {
+                        break;
+                    };
+                    if let Some(err) = run_smoke_job(job, work_dir, path_env) {
+                        local_errors.push((job_idx, err));
+                    }
+                }
+                local_errors
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("compile-link smoke worker panicked"))
+            .collect()
+    });
+
+    let mut indexed_errors = Vec::new();
+    for local_errors in worker_errors {
+        indexed_errors.extend(local_errors);
+    }
+    indexed_errors.sort_by_key(|(job_idx, _)| *job_idx);
+    indexed_errors.into_iter().map(|(_, err)| err).collect()
+}
+
+fn build_compile_link_jobs(
+    prefix: &Path,
+    work_dir: &Path,
+    nostd_src: &Path,
+    std_src: &Path,
+    c11_src: &Path,
+    cpp17_src: &Path,
+    lld_src: &Path,
+) -> Vec<SmokeJob> {
+    let bin_dir = prefix.join("bin");
+    let rustc_bin = bin_dir.join("rustc");
+    let clang_bin = bin_dir.join("clang");
+    let clangxx_bin = bin_dir.join("clang++");
+    let lld_bin = bin_dir.join("lld");
+
+    let prefix_str = prefix.to_string_lossy().into_owned();
+    let nostd_src_str = nostd_src.to_string_lossy().into_owned();
+    let std_src_str = std_src.to_string_lossy().into_owned();
+    let c11_src_str = c11_src.to_string_lossy().into_owned();
+    let cpp17_src_str = cpp17_src.to_string_lossy().into_owned();
+    let lld_src_str = lld_src.to_string_lossy().into_owned();
+
+    let mut jobs = Vec::with_capacity(18);
+
+    let nostd_targets: &[(&str, &str, u16)] = &[
+        ("tc162", "tricore-tc162-unknown-none-eabi", EM_TRICORE),
+        ("tc18", "tricore-tc18-unknown-none-eabi", EM_TRICORE),
+        ("g3m", "rh850-g3m-unknown-none-eabi", EM_V800),
+        ("g4mh", "rh850-g4mh-unknown-none-eabi", EM_V800),
+    ];
+    for (tag, triple, machine) in nostd_targets {
+        let out_file = work_dir.join(format!("nostd_{tag}.elf"));
+        let out_str = out_file.to_string_lossy().into_owned();
+        jobs.push(SmokeJob::Single(SmokeStep {
+            label: format!("rustc no_std ({triple})"),
+            tool_path: rustc_bin.clone(),
+            args: vec![
+                "--sysroot".to_string(),
+                prefix_str.clone(),
+                "--target".to_string(),
+                (*triple).to_string(),
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "--edition".to_string(),
+                "2024".to_string(),
+                "-C".to_string(),
+                "opt-level=2".to_string(),
+                "-C".to_string(),
+                "link-arg=-Tdefault.ld".to_string(),
+                "-C".to_string(),
+                "link-arg=-l:start.o".to_string(),
+                nostd_src_str.clone(),
+                "-o".to_string(),
+                out_str,
+            ],
+            out_file,
+            expected_machine: *machine,
+        }));
+    }
+
+    let std_targets: &[(&str, &str, u16)] = &[
+        ("tc162", "tricore-tc162-unknown-rustauto-eabi", EM_TRICORE),
+        ("tc18", "tricore-tc18-unknown-rustauto-eabi", EM_TRICORE),
+        ("g3m", "rh850-g3m-unknown-rustauto-eabi", EM_V800),
+        ("g4mh", "rh850-g4mh-unknown-rustauto-eabi", EM_V800),
+    ];
+    for (tag, triple, machine) in std_targets {
+        let out_file = work_dir.join(format!("std_{tag}.elf"));
+        let out_str = out_file.to_string_lossy().into_owned();
+        jobs.push(SmokeJob::Single(SmokeStep {
+            label: format!("rustc std ({triple})"),
+            tool_path: rustc_bin.clone(),
+            args: vec![
+                "--sysroot".to_string(),
+                prefix_str.clone(),
+                "--target".to_string(),
+                (*triple).to_string(),
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "--edition".to_string(),
+                "2024".to_string(),
+                "-C".to_string(),
+                "opt-level=2".to_string(),
+                std_src_str.clone(),
+                "-o".to_string(),
+                out_str,
+            ],
+            out_file,
+            expected_machine: *machine,
+        }));
+    }
+
+    let clang_targets: &[(&str, &str, &str, u16)] = &[
+        (
+            "tc162",
+            "--target=tricore-unknown-none-eabi",
+            "-mcpu=tc37x",
+            EM_TRICORE,
+        ),
+        (
+            "tc18",
+            "--target=tricore-unknown-none-eabi",
+            "-mcpu=tc49x",
+            EM_TRICORE,
+        ),
+        (
+            "g3m",
+            "--target=rh850-unknown-none-eabi",
+            "-mcpu=rh850g3m",
+            EM_V800,
+        ),
+        (
+            "g4mh",
+            "--target=rh850-unknown-none-eabi",
+            "-mcpu=rh850g4mh",
+            EM_V800,
+        ),
+    ];
+    for (tag, target_flag, cpu_flag, machine) in clang_targets {
+        let c_out = work_dir.join(format!("c11_{tag}.elf"));
+        let c_out_str = c_out.to_string_lossy().into_owned();
+        jobs.push(SmokeJob::Single(SmokeStep {
+            label: format!("clang C11 ({tag})"),
+            tool_path: clang_bin.clone(),
+            args: vec![
+                (*target_flag).to_string(),
+                (*cpu_flag).to_string(),
+                "-std=c11".to_string(),
+                "-O2".to_string(),
+                c11_src_str.clone(),
+                "-o".to_string(),
+                c_out_str,
+            ],
+            out_file: c_out,
+            expected_machine: *machine,
+        }));
+
+        let cpp_out = work_dir.join(format!("cpp17_{tag}.elf"));
+        let cpp_out_str = cpp_out.to_string_lossy().into_owned();
+        jobs.push(SmokeJob::Single(SmokeStep {
+            label: format!("clang++ C++17 ({tag})"),
+            tool_path: clangxx_bin.clone(),
+            args: vec![
+                (*target_flag).to_string(),
+                (*cpu_flag).to_string(),
+                "-std=c++17".to_string(),
+                "-O2".to_string(),
+                cpp17_src_str.clone(),
+                "-o".to_string(),
+                cpp_out_str,
+            ],
+            out_file: cpp_out,
+            expected_machine: *machine,
+        }));
+    }
+
+    let lld_targets: &[(&str, &str, &str, u16)] = &[
+        (
+            "tc162",
+            "--target=tricore-unknown-none-eabi",
+            "-mcpu=tc37x",
+            EM_TRICORE,
+        ),
+        (
+            "g4mh",
+            "--target=rh850-unknown-none-eabi",
+            "-mcpu=rh850g4mh",
+            EM_V800,
+        ),
+    ];
+    for (tag, target_flag, cpu_flag, machine) in lld_targets {
+        let obj_file = work_dir.join(format!("lld_{tag}.o"));
+        let obj_str = obj_file.to_string_lossy().into_owned();
+        let elf_file = work_dir.join(format!("lld_{tag}.elf"));
+        let elf_str = elf_file.to_string_lossy().into_owned();
+        jobs.push(SmokeJob::CompileAndLink {
+            compile: SmokeStep {
+                label: format!("clang object ({tag})"),
+                tool_path: clang_bin.clone(),
+                args: vec![
+                    (*target_flag).to_string(),
+                    (*cpu_flag).to_string(),
+                    "-ffreestanding".to_string(),
+                    "-fno-builtin".to_string(),
+                    "-c".to_string(),
+                    lld_src_str.clone(),
+                    "-o".to_string(),
+                    obj_str.clone(),
+                ],
+                out_file: obj_file,
+                expected_machine: *machine,
+            },
+            link: SmokeStep {
+                label: format!("lld link ({tag})"),
+                tool_path: lld_bin.clone(),
+                args: vec![
+                    "-flavor".to_string(),
+                    "gnu".to_string(),
+                    "-e".to_string(),
+                    "_start".to_string(),
+                    obj_str,
+                    "-o".to_string(),
+                    elf_str,
+                ],
+                out_file: elf_file,
+                expected_machine: *machine,
+            },
+        });
+    }
+
+    jobs
+}
+
 fn check_compile_link(prefix: &Path, skip: bool) -> CheckCategoryReport {
+    let max_workers = thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    check_compile_link_with_workers(prefix, skip, max_workers)
+}
+
+fn check_compile_link_with_workers(
+    prefix: &Path,
+    skip: bool,
+    max_workers: usize,
+) -> CheckCategoryReport {
     if skip {
         return CheckCategoryReport {
             category: "compile-link".to_string(),
@@ -1341,243 +1651,12 @@ fn check_compile_link(prefix: &Path, skip: bool) -> CheckCategoryReport {
         }
     }
 
-    let bin_dir = prefix.join("bin");
-    let rustc_bin = bin_dir.join("rustc");
-    let clang_bin = bin_dir.join("clang");
-    let clangxx_bin = bin_dir.join("clang++");
-    let lld_bin = bin_dir.join("lld");
     let path_env = build_tool_path_env(prefix);
-
-    let prefix_str = prefix.to_string_lossy().into_owned();
-    let nostd_src_str = nostd_src.to_string_lossy().into_owned();
-    let std_src_str = std_src.to_string_lossy().into_owned();
-    let c11_src_str = c11_src.to_string_lossy().into_owned();
-    let cpp17_src_str = cpp17_src.to_string_lossy().into_owned();
-    let lld_src_str = lld_src.to_string_lossy().into_owned();
-
-    let mut errors = Vec::new();
-    let mut checked = 0usize;
-
-    let nostd_targets: &[(&str, &str, u16)] = &[
-        ("tc162", "tricore-tc162-unknown-none-eabi", EM_TRICORE),
-        ("tc18", "tricore-tc18-unknown-none-eabi", EM_TRICORE),
-        ("g3m", "rh850-g3m-unknown-none-eabi", EM_V800),
-        ("g4mh", "rh850-g4mh-unknown-none-eabi", EM_V800),
-    ];
-    for (tag, triple, machine) in nostd_targets {
-        checked += 1;
-        let out_file = work_dir.join(format!("nostd_{tag}.elf"));
-        let out_str = out_file.to_string_lossy().into_owned();
-        let args = [
-            "--sysroot",
-            prefix_str.as_str(),
-            "--target",
-            *triple,
-            "--crate-type",
-            "bin",
-            "--edition",
-            "2024",
-            "-C",
-            "opt-level=2",
-            "-C",
-            "link-arg=-Tdefault.ld",
-            "-C",
-            "link-arg=-l:start.o",
-            nostd_src_str.as_str(),
-            "-o",
-            out_str.as_str(),
-        ];
-        if let Err(err) = run_smoke_command(
-            &format!("rustc no_std ({triple})"),
-            &rustc_bin,
-            &args,
-            work_dir,
-            &path_env,
-            &out_file,
-            *machine,
-        ) {
-            errors.push(err);
-        }
-    }
-
-    let std_targets: &[(&str, &str, u16)] = &[
-        ("tc162", "tricore-tc162-unknown-rustauto-eabi", EM_TRICORE),
-        ("tc18", "tricore-tc18-unknown-rustauto-eabi", EM_TRICORE),
-        ("g3m", "rh850-g3m-unknown-rustauto-eabi", EM_V800),
-        ("g4mh", "rh850-g4mh-unknown-rustauto-eabi", EM_V800),
-    ];
-    for (tag, triple, machine) in std_targets {
-        checked += 1;
-        let out_file = work_dir.join(format!("std_{tag}.elf"));
-        let out_str = out_file.to_string_lossy().into_owned();
-        let args = [
-            "--sysroot",
-            prefix_str.as_str(),
-            "--target",
-            *triple,
-            "--crate-type",
-            "bin",
-            "--edition",
-            "2024",
-            "-C",
-            "opt-level=2",
-            std_src_str.as_str(),
-            "-o",
-            out_str.as_str(),
-        ];
-        if let Err(err) = run_smoke_command(
-            &format!("rustc std ({triple})"),
-            &rustc_bin,
-            &args,
-            work_dir,
-            &path_env,
-            &out_file,
-            *machine,
-        ) {
-            errors.push(err);
-        }
-    }
-
-    let clang_targets: &[(&str, &str, &str, u16)] = &[
-        (
-            "tc162",
-            "--target=tricore-unknown-none-eabi",
-            "-mcpu=tc37x",
-            EM_TRICORE,
-        ),
-        (
-            "tc18",
-            "--target=tricore-unknown-none-eabi",
-            "-mcpu=tc49x",
-            EM_TRICORE,
-        ),
-        (
-            "g3m",
-            "--target=rh850-unknown-none-eabi",
-            "-mcpu=rh850g3m",
-            EM_V800,
-        ),
-        (
-            "g4mh",
-            "--target=rh850-unknown-none-eabi",
-            "-mcpu=rh850g4mh",
-            EM_V800,
-        ),
-    ];
-    for (tag, target_flag, cpu_flag, machine) in clang_targets {
-        checked += 1;
-        let c_out = work_dir.join(format!("c11_{tag}.elf"));
-        let c_out_str = c_out.to_string_lossy().into_owned();
-        let c_args = [
-            *target_flag,
-            *cpu_flag,
-            "-std=c11",
-            "-O2",
-            c11_src_str.as_str(),
-            "-o",
-            c_out_str.as_str(),
-        ];
-        if let Err(err) = run_smoke_command(
-            &format!("clang C11 ({tag})"),
-            &clang_bin,
-            &c_args,
-            work_dir,
-            &path_env,
-            &c_out,
-            *machine,
-        ) {
-            errors.push(err);
-        }
-
-        checked += 1;
-        let cpp_out = work_dir.join(format!("cpp17_{tag}.elf"));
-        let cpp_out_str = cpp_out.to_string_lossy().into_owned();
-        let cpp_args = [
-            *target_flag,
-            *cpu_flag,
-            "-std=c++17",
-            "-O2",
-            cpp17_src_str.as_str(),
-            "-o",
-            cpp_out_str.as_str(),
-        ];
-        if let Err(err) = run_smoke_command(
-            &format!("clang++ C++17 ({tag})"),
-            &clangxx_bin,
-            &cpp_args,
-            work_dir,
-            &path_env,
-            &cpp_out,
-            *machine,
-        ) {
-            errors.push(err);
-        }
-    }
-
-    let lld_targets: &[(&str, &str, &str, u16)] = &[
-        (
-            "tc162",
-            "--target=tricore-unknown-none-eabi",
-            "-mcpu=tc37x",
-            EM_TRICORE,
-        ),
-        (
-            "g4mh",
-            "--target=rh850-unknown-none-eabi",
-            "-mcpu=rh850g4mh",
-            EM_V800,
-        ),
-    ];
-    for (tag, target_flag, cpu_flag, machine) in lld_targets {
-        checked += 1;
-        let obj_file = work_dir.join(format!("lld_{tag}.o"));
-        let obj_str = obj_file.to_string_lossy().into_owned();
-        let compile_args = [
-            *target_flag,
-            *cpu_flag,
-            "-ffreestanding",
-            "-fno-builtin",
-            "-c",
-            lld_src_str.as_str(),
-            "-o",
-            obj_str.as_str(),
-        ];
-        if let Err(err) = run_smoke_command(
-            &format!("clang object ({tag})"),
-            &clang_bin,
-            &compile_args,
-            work_dir,
-            &path_env,
-            &obj_file,
-            *machine,
-        ) {
-            errors.push(err);
-            continue;
-        }
-
-        let elf_file = work_dir.join(format!("lld_{tag}.elf"));
-        let elf_str = elf_file.to_string_lossy().into_owned();
-        let link_args = [
-            "-flavor",
-            "gnu",
-            "-e",
-            "_start",
-            obj_str.as_str(),
-            "-o",
-            elf_str.as_str(),
-        ];
-        if let Err(err) = run_smoke_command(
-            &format!("lld link ({tag})"),
-            &lld_bin,
-            &link_args,
-            work_dir,
-            &path_env,
-            &elf_file,
-            *machine,
-        ) {
-            errors.push(err);
-        }
-    }
+    let jobs = build_compile_link_jobs(
+        prefix, work_dir, &nostd_src, &std_src, &c11_src, &cpp17_src, &lld_src,
+    );
+    let checked = jobs.len();
+    let errors = run_compile_link_jobs(&jobs, work_dir, &path_env, max_workers);
 
     let status = if errors.is_empty() {
         CheckStatus::Pass
@@ -1998,6 +2077,197 @@ exit 0
             "errors={:?}",
             non_elf_fail.errors
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn check_compile_link_parallel_matches_serial_error_order() {
+        let dir = unique_test_dir("compile_link_parity");
+        let bin_dir = dir.join("bin");
+        let lld_log = dir.join("lld_invocations.log");
+
+        // Fail deterministically on a mix of rustc no_std, rustc std, clang C11,
+        // clang++ C++17, clang -c object (which must skip lld), and lld link.
+        write_exec_script(
+            &bin_dir.join("rustc"),
+            r#"#!/bin/sh
+out=""
+machine='\054\000'
+prev=""
+for arg in "$@"; do
+  case "$arg" in
+    *rh850*|*g3m*|*g4mh*) machine='\044\000' ;;
+  esac
+  if [ "$prev" = "-o" ]; then out="$arg"; prev=""; continue; fi
+  if [ "$arg" = "-o" ]; then prev="-o"; fi
+done
+case "$out" in
+  */nostd_tc18.elf) echo "rustc: broken tc18 nostd" >&2; exit 1 ;;
+  */std_g4mh.elf) echo "rustc: broken g4mh std" >&2; exit 1 ;;
+esac
+if [ -n "$out" ]; then
+  printf "\177ELF\001\001\001\000\000\000\000\000\000\000\000\000\002\000${machine}\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000" > "$out"
+fi
+exit 0
+"#,
+        );
+        write_exec_script(
+            &bin_dir.join("clang"),
+            r#"#!/bin/sh
+out=""
+machine='\054\000'
+prev=""
+for arg in "$@"; do
+  case "$arg" in
+    *rh850*|*g3m*|*g4mh*) machine='\044\000' ;;
+  esac
+  if [ "$prev" = "-o" ]; then out="$arg"; prev=""; continue; fi
+  if [ "$arg" = "-o" ]; then prev="-o"; fi
+done
+case "$out" in
+  *c11_g3m.elf) echo "clang: broken g3m c11" >&2; exit 1 ;;
+  *lld_tc162.o) echo "clang: broken tc162 obj" >&2; exit 1 ;;
+esac
+if [ -n "$out" ]; then
+  printf "\177ELF\001\001\001\000\000\000\000\000\000\000\000\000\002\000${machine}\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000" > "$out"
+fi
+exit 0
+"#,
+        );
+        write_exec_script(
+            &bin_dir.join("clang++"),
+            r#"#!/bin/sh
+out=""
+machine='\054\000'
+prev=""
+for arg in "$@"; do
+  case "$arg" in
+    *rh850*|*g3m*|*g4mh*) machine='\044\000' ;;
+  esac
+  if [ "$prev" = "-o" ]; then out="$arg"; prev=""; continue; fi
+  if [ "$arg" = "-o" ]; then prev="-o"; fi
+done
+case "$out" in
+  *cpp17_tc162.elf) echo "clang++: broken tc162 cpp17" >&2; exit 1 ;;
+esac
+if [ -n "$out" ]; then
+  printf "\177ELF\001\001\001\000\000\000\000\000\000\000\000\000\002\000${machine}\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000" > "$out"
+fi
+exit 0
+"#,
+        );
+        write_exec_script(
+            &bin_dir.join("lld"),
+            &format!(
+                r#"#!/bin/sh
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$arg"; prev=""; continue; fi
+  if [ "$arg" = "-o" ]; then prev="-o"; fi
+done
+printf '%s\n' "$out" >> '{}'
+case "$out" in
+  *lld_g4mh.elf) echo "lld: broken g4mh link" >&2; exit 1 ;;
+esac
+exit 0
+"#,
+                lld_log.display()
+            ),
+        );
+
+        let serial = check_compile_link_with_workers(&dir, false, 1);
+        assert_eq!(serial.status, CheckStatus::Fail);
+        assert_eq!(serial.checked_count, 18);
+        assert_eq!(serial.errors.len(), 6, "errors={:?}", serial.errors);
+        assert!(serial.errors[0].contains("rustc no_std (tricore-tc18-unknown-none-eabi)"));
+        assert!(serial.errors[1].contains("rustc std (rh850-g4mh-unknown-rustauto-eabi)"));
+        assert!(serial.errors[2].contains("clang++ C++17 (tc162)"));
+        assert!(serial.errors[3].contains("clang C11 (g3m)"));
+        assert!(serial.errors[4].contains("clang object (tc162)"));
+        assert!(serial.errors[5].contains("lld link (g4mh)"));
+
+        // Verify lld was skipped when clang -c failed for tc162.
+        let logged = fs::read_to_string(&lld_log).unwrap();
+        assert!(!logged.contains("lld_tc162.elf"), "lld log={logged}");
+        assert!(logged.contains("lld_g4mh.elf"), "lld log={logged}");
+
+        // Verify 0-worker fallback matches 1-worker output.
+        let zero_workers = check_compile_link_with_workers(&dir, false, 0);
+        assert_eq!(zero_workers.status, serial.status);
+        assert_eq!(zero_workers.checked_count, 18);
+        assert_eq!(zero_workers.errors, serial.errors);
+
+        // Verify multi-worker execution preserves exact deterministic error order.
+        for _ in 0..8 {
+            let parallel = check_compile_link_with_workers(&dir, false, 4);
+            assert_eq!(parallel.status, serial.status);
+            assert_eq!(parallel.checked_count, 18);
+            assert_eq!(parallel.errors, serial.errors);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn check_compile_link_executes_jobs_in_parallel_with_scoped_workers() {
+        let dir = unique_test_dir("compile_link_parallel_barrier");
+        let bin_dir = dir.join("bin");
+        let barrier_dir = dir.join("barrier");
+        fs::create_dir_all(&barrier_dir).unwrap();
+
+        let barrier_script = format!(
+            r#"#!/bin/sh
+barrier_dir='{}'
+: > "$barrier_dir/worker_$$"
+i=0
+while [ "$i" -lt 200 ]; do
+  count=$(ls -1 "$barrier_dir" | wc -l)
+  if [ "$count" -ge 2 ]; then
+    break
+  fi
+  sleep 0.01
+  i=$((i + 1))
+done
+count=$(ls -1 "$barrier_dir" | wc -l)
+if [ "$count" -lt 2 ]; then
+  echo "barrier timeout: expected at least 2 concurrent workers" >&2
+  exit 1
+fi
+out=""
+machine='\054\000'
+prev=""
+for arg in "$@"; do
+  case "$arg" in
+    *rh850*|*g3m*|*g4mh*) machine='\044\000' ;;
+  esac
+  if [ "$prev" = "-o" ]; then out="$arg"; prev=""; continue; fi
+  if [ "$arg" = "-o" ]; then prev="-o"; fi
+done
+if [ -n "$out" ]; then
+  printf "\177ELF\001\001\001\000\000\000\000\000\000\000\000\000\002\000${{machine}}\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000" > "$out"
+fi
+exit 0
+"#,
+            barrier_dir.display()
+        );
+
+        for tool in ["rustc", "clang", "clang++", "lld"] {
+            write_exec_script(&bin_dir.join(tool), &barrier_script);
+        }
+
+        let report = check_compile_link_with_workers(&dir, false, 4);
+        assert_eq!(
+            report.status,
+            CheckStatus::Pass,
+            "errors={:?}",
+            report.errors
+        );
+        assert_eq!(report.checked_count, 18);
+        assert!(report.errors.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }
