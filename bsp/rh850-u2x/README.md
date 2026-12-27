@@ -15,7 +15,7 @@ When linking Rust static libraries (`lib*.a`) inside **Renesas CS+** or **e² st
 
 ## RH850/U2B Startup & Hardware Notes
 - **Memory map (`RH850/U2B HW UM` Table 4.1)**: `CFLASH` at `0x00000000` (6 MB default; 10 MB U2B10 / 24 MB U2B24), self-mapped `LOCAL_RAM` at `0xFDE00000` (64 KB), `CLUSTER_RAM` at `0xFE000000` (Cluster 0; 384 KB U2B6 / 512 KB+ U2B10/U2B24).
-- **Lockstep & ECC (`U2B HW UM` §3.10.11 Table 3.259)**: `start.s` initializes `r1`–`r31`, enables FPU (`PSW.CU0`), clears basic + FPU system registers, and zeroes `LOCAL_RAM` before setting `sp`.
+- **Lockstep & ECC (`U2B HW UM` §3.10.11 Table 3.259)**: `start.s` initializes `r1`–`r31`, enables FPU (`PSW.CU0`), clears basic + FPU system registers, zeroes `LOCAL_RAM` before setting `sp`, and invokes weak `_rustauto_watchdog_init`, `_rustauto_clock_init`, and `_rustauto_release_secondary_cores` bring-up hooks (wired automatically when enabling opt-in `rustauto-rh850` `bringup-*` Cargo features).
 - **Asymmetric FXU (`U2B HW UM` Table 3.1)**: Only PE0 and PE2 (when enabled) implement FXU; `rh850-g4mh-unknown-none-eabi` keeps `+simd` opt-in so shared code runs safely on PE1/PE3–PE5.
 - **LL/SC atomics (`U2B HW UM` §3.10.13)**: `ldl.*`/`stc.*`/`caxi` are valid only in Local RAM and Cluster RAM.
 

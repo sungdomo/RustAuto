@@ -147,11 +147,11 @@ build/bsp/tricore_start_qemu.o: bsp/tricore-tc3xx/start_qemu.s bsp/common/tricor
 	@mkdir -p $(@D)
 	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -I . -I bsp/common -filetype=obj $< -o $@
 
-build/bsp/tricore_tc3xx_start.o: bsp/tricore-tc3xx/start.s bsp/common/tricore_startup.inc
+build/bsp/tricore_tc3xx_start.o: bsp/tricore-tc3xx/start.s bsp/common/tricore_startup.inc bsp/common/tricore_traptab.inc
 	@mkdir -p $(@D)
 	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -I . -I bsp/common -filetype=obj $< -o $@
 
-build/bsp/tricore_tc4xx_start.o: bsp/tricore-tc4xx/start.s bsp/common/tricore_startup.inc
+build/bsp/tricore_tc4xx_start.o: bsp/tricore-tc4xx/start.s bsp/common/tricore_startup.inc bsp/common/tricore_traptab.inc
 	@mkdir -p $(@D)
 	$(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc4dx -I . -I bsp/common -filetype=obj $< -o $@
 

@@ -1,0 +1,308 @@
+//! Register-protection helpers for AURIX TC3xx (`ENDINIT` / Safety `ENDINIT`)
+//! and AURIX TC4xx (`PROT` state machine).
+//!
+//! On AURIX TC3xx (TC1.6.2), critical SCU and peripheral registers are guarded
+//! by per-CPU `ENDINIT` (`SCU_WDTCPUxCON0`) and system-wide Safety `ENDINIT`
+//! (`SCU_WDTSCON0`). On AURIX TC4xx (TC1.8), `ENDINIT` is replaced by
+//! per-module `PROT` protection registers (`PROTSE` / `PROTCSE`).
+
+/// AURIX TC3xx SCU `ENDINIT` and Safety `ENDINIT` register-protection helpers.
+pub mod tc3xx {
+    use core::ptr::{read_volatile, write_volatile};
+
+    use crate::{dsync, isync};
+
+    /// Base address of the AURIX TC3xx System Control Unit (`SCU`).
+    pub const SCU_BASE: usize = 0xF003_6000;
+    /// Safety Watchdog Control Register 0 (`SCU_WDTSCON0`, `0xF003_60F0`).
+    pub const SCU_WDTSCON0: usize = SCU_BASE + 0x00F0;
+    /// CPU0 Watchdog Control Register 0 (`SCU_WDTCPU0CON0`, `0xF003_6100`).
+    pub const SCU_WDTCPU0CON0: usize = SCU_BASE + 0x0100;
+    /// Byte stride between consecutive `SCU_WDTCPUx` register blocks (`0x0C`).
+    pub const SCU_WDTCPU_STRIDE: usize = 0x0C;
+    /// Maximum supported CPU index on TC39x (`0..=5`).
+    pub const MAX_CPU_INDEX: u8 = 5;
+
+    /// `WDTCON0.ENDINIT` bit mask (bit 0).
+    pub const WDTCON0_ENDINIT_MASK: u32 = 1 << 0;
+    /// `WDTCON0.LCK` bit mask (bit 1).
+    pub const WDTCON0_LCK_MASK: u32 = 1 << 1;
+    /// `WDTCON0.PW` bitfield mask (bits `[15:2]`).
+    pub const WDTCON0_PW_MASK: u32 = 0xFFFC;
+    /// Hardware read-inversion mask for `WDTCON0.PW[7:2]` (bits `[7:2]`).
+    pub const WDTCON0_PW_INVERT_MASK: u32 = 0x00FC;
+
+    /// Return the MMIO address of `SCU_WDTCPU<cpu>CON0`.
+    ///
+    /// # Panics
+    /// Panics if `cpu > MAX_CPU_INDEX` (`5`).
+    #[inline(always)]
+    pub const fn cpu_wdtcon0_addr(cpu: u8) -> usize {
+        assert!(cpu <= MAX_CPU_INDEX, "TC3xx CPU index must be in 0..=5");
+        SCU_WDTCPU0CON0 + (cpu as usize) * SCU_WDTCPU_STRIDE
+    }
+
+    /// Encode the Password Access word for a TC3xx `WDTCON0` value.
+    ///
+    /// In TC3xx hardware, bits `[7:2]` of `PW` are read inverted, so a valid
+    /// Password Access XORs those bits back (`^ 0x00FC`), clears `LCK` (bit 1),
+    /// and sets `ENDINIT` (bit 0) to `1`.
+    #[inline(always)]
+    pub const fn encode_password_access(con0: u32) -> u32 {
+        (con0 & 0xFFFF_0000)
+            | ((con0 & WDTCON0_PW_MASK) ^ WDTCON0_PW_INVERT_MASK)
+            | WDTCON0_ENDINIT_MASK
+    }
+
+    /// Encode the Modify Access word for a TC3xx `WDTCON0` value.
+    ///
+    /// Sets `LCK = 1` (bit 1) to commit the requested `endinit` bit (`false` to
+    /// clear/unlock, `true` to set/lock) while preserving `REL` and `PW`.
+    #[inline(always)]
+    pub const fn encode_modify_access(con0: u32, endinit: bool) -> u32 {
+        let base = (con0 & 0xFFFF_0000)
+            | ((con0 & WDTCON0_PW_MASK) ^ WDTCON0_PW_INVERT_MASK)
+            | WDTCON0_LCK_MASK;
+        if endinit {
+            base | WDTCON0_ENDINIT_MASK
+        } else {
+            base
+        }
+    }
+
+    /// Read the uninverted 14-bit password field (`PW`) from a `WDTCON0` register.
+    ///
+    /// # Safety
+    /// `con0_addr` must point to a valid TC3xx `SCU_WDT*CON0` MMIO register.
+    #[inline(always)]
+    pub unsafe fn read_password(con0_addr: usize) -> u16 {
+        let con0 = unsafe { read_volatile(con0_addr as *const u32) };
+        (((con0 & WDTCON0_PW_MASK) ^ WDTCON0_PW_INVERT_MASK) >> 2) as u16
+    }
+
+    /// Read the uninverted password for `SCU_WDTCPU<cpu>CON0`.
+    ///
+    /// # Safety
+    /// Requires TC3xx silicon and privilege to access `SCU_WDTCPUxCON0`.
+    #[inline(always)]
+    pub unsafe fn read_cpu_password(cpu: u8) -> u16 {
+        unsafe { read_password(cpu_wdtcon0_addr(cpu)) }
+    }
+
+    /// Read the uninverted password for `SCU_WDTSCON0` (Safety Watchdog).
+    ///
+    /// # Safety
+    /// Requires TC3xx silicon and privilege to access `SCU_WDTSCON0`.
+    #[inline(always)]
+    pub unsafe fn read_safety_password() -> u16 {
+        unsafe { read_password(SCU_WDTSCON0) }
+    }
+
+    /// Execute the two-step Password Access + Modify Access sequence on `con0_addr`
+    /// to set or clear `ENDINIT`.
+    ///
+    /// # Safety
+    /// `con0_addr` must point to a valid TC3xx `SCU_WDT*CON0` register and the
+    /// caller must hold supervisor privilege. Clearing `ENDINIT` unlocks
+    /// safety-critical registers until re-locked.
+    #[inline]
+    pub unsafe fn write_endinit(con0_addr: usize, endinit: bool) {
+        let ptr = con0_addr as *mut u32;
+        unsafe {
+            let con0 = read_volatile(ptr);
+            // Step 1: Password Access (unlock CON0 by clearing LCK = 0).
+            write_volatile(ptr, encode_password_access(con0));
+            dsync();
+            // Step 2: Modify Access (commit ENDINIT and re-lock CON0 with LCK = 1).
+            write_volatile(ptr, encode_modify_access(con0, endinit));
+            dsync();
+            // Read back until hardware reflects the requested ENDINIT state.
+            let target_bit = u32::from(endinit);
+            while (read_volatile(ptr) & WDTCON0_ENDINIT_MASK) != target_bit {
+                core::hint::spin_loop();
+            }
+            isync();
+        }
+    }
+
+    /// Clear CPU `ENDINIT` for `cpu` (`0..=5`) to unlock CPU-protected registers.
+    ///
+    /// # Safety
+    /// Requires TC3xx silicon and supervisor privilege. The caller must re-lock
+    /// `ENDINIT` via [`set_cpu_endinit`] promptly before the watchdog times out.
+    #[inline]
+    pub unsafe fn clear_cpu_endinit(cpu: u8) {
+        unsafe { write_endinit(cpu_wdtcon0_addr(cpu), false) }
+    }
+
+    /// Set CPU `ENDINIT` for `cpu` (`0..=5`) to re-lock CPU-protected registers.
+    ///
+    /// # Safety
+    /// Requires TC3xx silicon and supervisor privilege.
+    #[inline]
+    pub unsafe fn set_cpu_endinit(cpu: u8) {
+        unsafe { write_endinit(cpu_wdtcon0_addr(cpu), true) }
+    }
+
+    /// Clear Safety `ENDINIT` (`SCU_WDTSCON0`) to unlock safety-protected registers.
+    ///
+    /// # Safety
+    /// Requires TC3xx silicon and supervisor privilege. The caller must re-lock
+    /// Safety `ENDINIT` via [`set_safety_endinit`] promptly.
+    #[inline]
+    pub unsafe fn clear_safety_endinit() {
+        unsafe { write_endinit(SCU_WDTSCON0, false) }
+    }
+
+    /// Set Safety `ENDINIT` (`SCU_WDTSCON0`) to re-lock safety-protected registers.
+    ///
+    /// # Safety
+    /// Requires TC3xx silicon and supervisor privilege.
+    #[inline]
+    pub unsafe fn set_safety_endinit() {
+        unsafe { write_endinit(SCU_WDTSCON0, true) }
+    }
+
+    /// Execute closure `f` with CPU `ENDINIT` cleared for `cpu`, re-locking
+    /// `ENDINIT` before returning.
+    ///
+    /// # Safety
+    /// Requires TC3xx silicon and supervisor privilege. `f` must not trigger an
+    /// unrecoverable trap or leave protected registers in an inconsistent state.
+    #[inline]
+    pub unsafe fn with_cpu_endinit_unlocked<R>(cpu: u8, f: impl FnOnce() -> R) -> R {
+        unsafe { clear_cpu_endinit(cpu) };
+        let res = f();
+        unsafe { set_cpu_endinit(cpu) };
+        res
+    }
+
+    /// Execute closure `f` with Safety `ENDINIT` cleared, re-locking Safety
+    /// `ENDINIT` before returning.
+    ///
+    /// # Safety
+    /// Requires TC3xx silicon and supervisor privilege. `f` must not trigger an
+    /// unrecoverable trap or leave safety-critical registers inconsistent.
+    #[inline]
+    pub unsafe fn with_safety_endinit_unlocked<R>(f: impl FnOnce() -> R) -> R {
+        unsafe { clear_safety_endinit() };
+        let res = f();
+        unsafe { set_safety_endinit() };
+        res
+    }
+}
+
+/// AURIX TC4xx (TC1.8) per-module `PROT` register-protection helpers.
+pub mod tc4xx {
+    use core::ptr::{read_volatile, write_volatile};
+
+    use crate::{dsync, isync};
+
+    /// SMM / Clock module `PROTSE` register (`0xF006_0000`).
+    pub const SMM_PROTSE: usize = 0xF006_0000;
+    /// Watchdog Timer Unit (`WTU`) `PROTSE` register (`0xF003_2000`).
+    pub const WTU_PROTSE: usize = 0xF003_2000;
+    /// CPU0 `PROTSE` register (`0xF880_0000`).
+    pub const CPU0_PROTSE: usize = 0xF880_0000;
+    /// Byte stride between consecutive CPU `PROTSE` blocks (`0x4_0000`).
+    pub const CPU_PROT_STRIDE: usize = 0x0004_0000;
+
+    /// `PROT.STATE` bitfield mask (bits `[2:0]`).
+    pub const PROT_STATE_MASK: u32 = 0x7;
+    /// `PROT.SWEN` state write-enable bit (bit 3).
+    pub const PROT_SWEN_MASK: u32 = 1 << 3;
+
+    /// AURIX TC4xx `PROT` state machine states (`PROT.STATE[2:0]`).
+    #[repr(u32)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ProtState {
+        /// Initial post-reset state (`0b000`).
+        Init = 0b000,
+        /// Normal protected run state (`0b001`).
+        Run = 0b001,
+        /// Unlocked configuration state (`0b010`).
+        Config = 0b010,
+        /// Secure configuration state (`0b011`).
+        ConfigSec = 0b011,
+        /// Secure check state (`0b100`).
+        CheckSec = 0b100,
+        /// Secure run state (`0b101`).
+        RunSec = 0b101,
+        /// Permanently locked run state until reset (`0b110`).
+        RunLock = 0b110,
+    }
+
+    /// Return the MMIO address of `CPU<cpu>_PROTSE` (`cpu` in `0..=5`).
+    ///
+    /// # Panics
+    /// Panics if `cpu > 5`.
+    #[inline(always)]
+    pub const fn cpu_protse_addr(cpu: u8) -> usize {
+        assert!(cpu <= 5, "TC4xx CPU index must be in 0..=5");
+        CPU0_PROTSE + (cpu as usize) * CPU_PROT_STRIDE
+    }
+
+    /// Encode a `PROT` register write word for transitioning to `state`.
+    #[inline(always)]
+    pub const fn encode_state_write(state: ProtState) -> u32 {
+        (state as u32) | PROT_SWEN_MASK
+    }
+
+    /// Read the current raw `PROT.STATE` field (`bits [2:0]`) from `prot_addr`.
+    ///
+    /// # Safety
+    /// `prot_addr` must point to a valid TC4xx `PROT` MMIO register.
+    #[inline(always)]
+    pub unsafe fn read_state(prot_addr: usize) -> u32 {
+        (unsafe { read_volatile(prot_addr as *const u32) }) & PROT_STATE_MASK
+    }
+
+    /// Request a `PROT` state transition on `prot_addr` by writing `STATE | SWEN`.
+    ///
+    /// # Safety
+    /// `prot_addr` must point to a valid TC4xx `PROT` MMIO register and the
+    /// current bus master must be permitted by the module's APU/owner rules.
+    #[inline]
+    pub unsafe fn set_state(prot_addr: usize, state: ProtState) {
+        unsafe {
+            write_volatile(prot_addr as *mut u32, encode_state_write(state));
+            dsync();
+            isync();
+        }
+    }
+
+    /// Transition a TC4xx `PROT` register into [`ProtState::Config`] to unlock
+    /// protected module configuration registers.
+    ///
+    /// # Safety
+    /// `prot_addr` must point to a valid TC4xx `PROT` MMIO register. The caller
+    /// should re-lock via [`lock_run`] after completing configuration writes.
+    #[inline]
+    pub unsafe fn unlock_config(prot_addr: usize) {
+        unsafe { set_state(prot_addr, ProtState::Config) }
+    }
+
+    /// Transition a TC4xx `PROT` register into [`ProtState::Run`] to lock
+    /// protected module configuration registers.
+    ///
+    /// # Safety
+    /// `prot_addr` must point to a valid TC4xx `PROT` MMIO register.
+    #[inline]
+    pub unsafe fn lock_run(prot_addr: usize) {
+        unsafe { set_state(prot_addr, ProtState::Run) }
+    }
+
+    /// Execute closure `f` with `prot_addr` unlocked in [`ProtState::Config`],
+    /// restoring [`ProtState::Run`] before returning.
+    ///
+    /// # Safety
+    /// `prot_addr` must point to a valid TC4xx `PROT` MMIO register and the
+    /// current master must have permission to transition its state.
+    #[inline]
+    pub unsafe fn with_prot_config<R>(prot_addr: usize, f: impl FnOnce() -> R) -> R {
+        unsafe { unlock_config(prot_addr) };
+        let res = f();
+        unsafe { lock_run(prot_addr) };
+        res
+    }
+}

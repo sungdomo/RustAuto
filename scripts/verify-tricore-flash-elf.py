@@ -212,8 +212,24 @@ def verify_flash_elf(
     phdrs = elf.program_headers()
     is_tc4xx = elf.e_flags == EF_TRICORE_TC18
 
-    # 1. Verify monotonic PFLASH layout and UCB BMHD if present (or required).
+    # 1. Verify monotonic PFLASH layout, non-empty 256-byte aligned .traptab_tc0, and UCB BMHD.
     verify_monotonic_pflash_sections(shdrs)
+    if ".traptab_tc0" not in secs:
+        raise AssertionError("Missing required section: .traptab_tc0")
+    traptab = secs[".traptab_tc0"]
+    assert traptab.sh_size >= 256 and traptab.sh_addr % 256 == 0, (
+        f".traptab_tc0 must be >= 256 bytes and 256-byte aligned: "
+        f"addr=0x{traptab.sh_addr:08x} size={traptab.sh_size}"
+    )
+    traptab_sym = syms.get("__TRAPTAB_CPU0")
+    start_sym = syms.get("_start")
+    assert traptab_sym == traptab.sh_addr, (
+        f"__TRAPTAB_CPU0 (0x{traptab_sym or 0:08x}) != .traptab_tc0 (0x{traptab.sh_addr:08x})"
+    )
+    if start_sym is not None:
+        assert traptab_sym != start_sym, (
+            f"__TRAPTAB_CPU0 (0x{traptab_sym:08x}) must not alias _start"
+        )
     if ".bmhd_0" in secs and secs[".bmhd_0"].sh_size > 0:
         verify_bmhd_section(elf, secs[".bmhd_0"])
     elif require_bmhd:
@@ -530,6 +546,7 @@ def _build_synthetic_elf(
         ("__CSA_BEGIN", csa_vma),
         ("__CSA_END", csa_vma + csa_size),
         ("__STACK_BEGIN", dspr + 0x6000),
+        ("_start", pflash + 0x2300),
         ("__TRAPTAB_CPU0", traptab_addr),
         ("__INTTAB_CPU0", inttab_addr),
         ("__init_array_start", pflash + 0x2090),
@@ -562,10 +579,11 @@ def _build_synthetic_elf(
     sym_off, sym_sz = push(bytes(symtab))
     str_off, str_sz = push(bytes(strtab))
 
+    traptab_size = 0 if corrupt == "empty_traptab" else 264
     sec_defs = [
         ("", 0, 0, 0, 0, 0, 0, 0, 0, 0),
         (".bmhd_0", 1, 2, ucb_addr, bmhd_off, bmhd_sz, 0, 0, 4, 0),
-        (".traptab_tc0", 1, 6, traptab_addr, clear_off, 0, 0, 0, 256, 0),
+        (".traptab_tc0", 1, 6, traptab_addr, clear_off, traptab_size, 0, 0, 256, 0),
         (".inttab_tc0", 1, 6, inttab_addr, clear_off, 0, 0, 0, 8192, 0),
         (".clear_sec", 1, 2, clear_addr, clear_off, clear_sz, 0, 0, 4, 0),
         (".copy_sec", 1, 2, copy_addr, copy_off, copy_sz, 0, 0, 4, 0),
@@ -734,6 +752,7 @@ def run_self_test() -> None:
             "missing_btv",
             "missing_bhv",
             "missing_multicore_sym",
+            "empty_traptab",
         )
         for mode in tc4_modes:
             bad_elf, bad_dis = _build_synthetic_elf(corrupt=mode, is_tc4xx=True, illd=False)

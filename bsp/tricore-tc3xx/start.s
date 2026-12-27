@@ -1,5 +1,6 @@
 	/* Multi-core Flash startup for Infineon AURIX TC3xx (CPU0..CPU5, TriCore TC1.6.2) */
 	.include "bsp/common/tricore_startup.inc"
+	.include "bsp/common/tricore_traptab.inc"
 
 	.section .text._start,"ax",@progbits
 	.globl _start
@@ -27,6 +28,9 @@ _start:
 
 	/* Opt-in watchdog policy hook (weak no-op by default for safety compliance). */
 	call _rustauto_watchdog_init
+
+	/* Opt-in clock/PLL initialization hook (weak no-op by default). */
+	call _rustauto_clock_init
 
 	tricore_run_copy_table
 	tricore_run_clear_table
@@ -122,6 +126,12 @@ _halt:
 	.p2align 1
 	.type _rustauto_watchdog_init,@function
 _rustauto_watchdog_init:
+	ret
+
+	.weak _rustauto_clock_init
+	.p2align 1
+	.type _rustauto_clock_init,@function
+_rustauto_clock_init:
 	ret
 
 	.weak _rustauto_release_secondary_cores

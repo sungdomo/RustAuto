@@ -3,7 +3,22 @@ name = "rustauto-tricore"
 version = "0.4.0"
 edition = "2024"
 license = "Apache-2.0 OR MIT"
-description = "Low-level Infineon TriCore TC1.6.2/TC1.8 (AURIX TC3xx/TC4xx) CSFR, cache, barrier, virtualization, and ISR HAL for RustAuto"
+description = "Low-level Infineon TriCore TC1.6.2/TC1.8 (AURIX TC3xx/TC4xx) CSFR, cache, barrier, virtualization, bring-up, and ISR HAL for RustAuto"
+
+[features]
+default = []
+# Export `_rustauto_watchdog_init` to disable CPU0 and Safety/Security watchdogs during Flash boot.
+bringup-disable-watchdog = []
+# Export `_rustauto_clock_init` to configure the default system PLL during Flash boot.
+bringup-clock-default = []
+# Export `_rustauto_release_secondary_cores` to release CPU1 into `_start` during Flash boot.
+bringup-release-cpu1 = []
+# Export `_rustauto_release_secondary_cores` to release CPU1..CPU5 into `_start` during Flash boot.
+bringup-release-all-cores = []
+# Convenience feature enabling watchdog disable and default PLL bring-up for Flash boot.
+bringup-flash = ["bringup-disable-watchdog", "bringup-clock-default"]
+# Convenience feature enabling Flash bring-up plus releasing all secondary cores (CPU1..CPU5).
+bringup-flash-smp = ["bringup-flash", "bringup-release-all-cores"]
 
 [lib]
 crate-type = ["rlib"]

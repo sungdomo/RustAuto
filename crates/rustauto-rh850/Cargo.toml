@@ -3,7 +3,22 @@ name = "rustauto-rh850"
 version = "0.4.0"
 edition = "2024"
 license = "Apache-2.0 OR MIT"
-description = "Low-level RH850G3M/RH850G4MH system register, cache, barrier, hypervisor, and ISR HAL for RustAuto"
+description = "Low-level RH850G3M/RH850G4MH system register, cache, barrier, hypervisor, bring-up, and ISR HAL for RustAuto"
+
+[features]
+default = []
+# Export `_rustauto_watchdog_init` to service WDTA0 during Flash boot.
+bringup-watchdog = []
+# Export `_rustauto_clock_init` to run basic MainOSC/PLL clock bring-up during Flash boot.
+bringup-clock-default = []
+# Export `_rustauto_release_secondary_cores` to release PE1 during Flash boot.
+bringup-release-pe1 = []
+# Export `_rustauto_release_secondary_cores` to release PE1..PE3 during Flash boot.
+bringup-release-all-pes = []
+# Convenience feature enabling watchdog servicing and default clock bring-up for Flash boot.
+bringup-flash = ["bringup-watchdog", "bringup-clock-default"]
+# Convenience feature enabling Flash bring-up plus releasing all secondary PEs (PE1..PE3).
+bringup-flash-smp = ["bringup-flash", "bringup-release-all-pes"]
 
 [lib]
 crate-type = ["rlib"]

@@ -114,7 +114,8 @@ hil-tc4d9-std: check-hil-env build-tc4d9-hil-std ## Run TC4D9XP Rust std HIL tes
 
 build-tc4d9-hil-std-smp: install-toolchain ## Build TC4D9XP dual-core Rust std SMP HIL ELF
 	@mkdir -p build/rustc-std
-	$(call RUSTC_TC,tricore-tc18-unknown-rustauto-eabi) -C opt-level=z -C lto=fat -g -C panic=unwind -C link-arg=-Tbsp/tricore-tc4xx/ram-hil-std.x -C link-arg=-z -C link-arg=dead-reloc-in-nonalloc=.debug_info=0xffffffff tests/rustc/tc4d9_hil_std_smp.rs -o build/rustc-std/tc4d9_hil_std_smp.elf
+	$(call RUSTC_TC,tricore-tc18-unknown-rustauto-eabi) --crate-name rustauto_tricore --crate-type rlib -C opt-level=z crates/rustauto-tricore/src/lib.rs -o build/rustc-std/librustauto_tricore.rlib
+	$(call RUSTC_TC,tricore-tc18-unknown-rustauto-eabi) -C opt-level=z -C lto=fat -g -C panic=unwind --extern rustauto_tricore=build/rustc-std/librustauto_tricore.rlib -C link-arg=-Tbsp/tricore-tc4xx/ram-hil-std.x -C link-arg=-z -C link-arg=dead-reloc-in-nonalloc=.debug_info=0xffffffff tests/rustc/tc4d9_hil_std_smp.rs -o build/rustc-std/tc4d9_hil_std_smp.elf
 	readelf -h build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "0x80000"
 	readelf -S build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "\.eh_frame" && readelf -S build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "\.gcc_except_table"
 	$(LLVM_NM) build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "rust_eh_personality" && $(LLVM_NM) build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "_Unwind_RaiseException" && $(LLVM_NM) build/rustc-std/tc4d9_hil_std_smp.elf | grep -q "__tc4d9_cpu1_entry"

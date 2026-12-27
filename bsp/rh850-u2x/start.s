@@ -98,6 +98,9 @@ _start:
 	/* Opt-in watchdog policy hook (weak no-op by default for safety compliance). */
 	jarl _rustauto_watchdog_init, r31
 
+	/* Opt-in clock/PLL initialization hook (weak no-op by default). */
+	jarl _rustauto_clock_init, r31
+
 	/* Copy initialized .data/.sdata words from __DATA_LMA to __DATA_BEGIN..__DATA_END. */
 	mov __DATA_LMA, r6
 	mov __DATA_BEGIN, r7
@@ -137,6 +140,9 @@ _start:
 	jr .Lshared_bss_loop
 .Lshared_bss_done:
 
+	/* Opt-in secondary-PE release hook (weak no-op by default). */
+	jarl _rustauto_release_secondary_cores, r31
+
 .ifdef RH850_CCRH
 	jarl _rust_main, r31
 .else
@@ -173,11 +179,23 @@ _halt:
 	jr _halt
 	.size _start, . - _start
 
-	/* Weak opt-in watchdog hook and default secondary-PE halt stubs. */
+	/* Weak opt-in bring-up hooks and default secondary-PE halt stubs. */
 	.weak _rustauto_watchdog_init
 	.p2align 2
 	.type _rustauto_watchdog_init,@function
 _rustauto_watchdog_init:
+	jmp [r31]
+
+	.weak _rustauto_clock_init
+	.p2align 2
+	.type _rustauto_clock_init,@function
+_rustauto_clock_init:
+	jmp [r31]
+
+	.weak _rustauto_release_secondary_cores
+	.p2align 2
+	.type _rustauto_release_secondary_cores,@function
+_rustauto_release_secondary_cores:
 	jmp [r31]
 
 .ifdef RH850_CCRH

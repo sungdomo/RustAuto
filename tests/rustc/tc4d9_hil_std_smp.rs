@@ -327,13 +327,10 @@ fn main() {
 
     unlock_cpu0_cpu1_apus();
 
-    // Wake CPU1 directly at __tc4d9_cpu1_entry (PSPR0).
+    // Wake CPU1 directly at __tc4d9_cpu1_entry (PSPR0) via rustauto_tricore SMP HAL.
     let entry_addr = __tc4d9_cpu1_entry as *const () as usize as u32;
     unsafe {
-        core::ptr::write_volatile(0xF885_FE08 as *mut u32, entry_addr);
-        core::arch::asm!("dsync\nisync", options(nostack));
-        core::ptr::write_volatile(0xF885_FE60 as *mut u32, 0);
-        core::arch::asm!("dsync\nisync", options(nostack));
+        rustauto_tricore::smp::tc4xx::start_core(rustauto_tricore::smp::CoreId::Cpu1, entry_addr);
     }
 
     let mut wait_loops = 0u32;

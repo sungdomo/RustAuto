@@ -72,6 +72,28 @@ RH850_NON_RESET_HANDLERS = (
     "_eiint15_handler",
 )
 
+TRICORE_TRAP_HANDLERS = (
+    "_trap_class0_mmu",
+    "_trap_class1_protection",
+    "_trap_class2_instruction",
+    "_trap_class3_context",
+    "_trap_class4_bus",
+    "_trap_class5_assertion",
+    "_trap_class6_syscall",
+    "_trap_class7_nmi",
+)
+
+TRICORE_HV_TRAP_HANDLERS = (
+    "_hv_trap_class0_hvcall",
+    "_hv_trap_class1",
+    "_hv_trap_class2",
+    "_hv_trap_class3",
+    "_hv_trap_class4",
+    "_hv_trap_class5",
+    "_hv_trap_class6",
+    "_hv_trap_class7",
+)
+
 # All 12 linker scripts with their expected default sizes, override test sizes,
 # section-size mappings, startup pairing, and invariants.
 LINKER_SCRIPT_SPECS = [
@@ -426,16 +448,27 @@ def verify_static_contracts(root: Path) -> None:
             )
         assert f"call {entry_sym}" in src, f"{rel_path}: missing call {entry_sym}"
         if rel_path in ("bsp/tricore-tc3xx/start.s", "bsp/tricore-tc4xx/start.s"):
+            assert '.include "bsp/common/tricore_traptab.inc"' in src, (
+                f"{rel_path}: must include bsp/common/tricore_traptab.inc"
+            )
             for req in (
                 "mfcr d15, 0xFE1C",
                 "tricore_set_isp",
                 "tricore_run_init_array",
+                "call _rustauto_watchdog_init",
+                "call _rustauto_clock_init",
+                "call _rustauto_release_secondary_cores",
                 ".weak _rustauto_watchdog_init",
+                ".weak _rustauto_clock_init",
+                ".weak _rustauto_release_secondary_cores",
                 ".weak rust_main_core1",
                 ".weak rust_main_core5",
             ):
                 assert req in src, f"{rel_path}: missing multi-core Flash startup contract {req}"
             if "tc4xx" in rel_path:
+                assert ".set TRICORE_TC18, 1" in src, (
+                    f"{rel_path}: missing .set TRICORE_TC18, 1 before tricore_traptab.inc"
+                )
                 assert "tricore_init_vectors_tc4xx" in src, (
                     f"{rel_path}: missing TC4xx BHV vector setup"
                 )
@@ -443,10 +476,47 @@ def verify_static_contracts(root: Path) -> None:
                 assert "tricore_init_vectors_tc3xx" in src, (
                     f"{rel_path}: missing TC3xx BTV/BIV vector setup"
                 )
+        else:
+            assert '.include "bsp/common/tricore_traptab.inc"' not in src, (
+                f"{rel_path}: RAM-HIL/QEMU/CRT0 startup must not include tricore_traptab.inc"
+            )
         if has_debug_halt:
             assert re.search(r"^\s*debug\s*$", src, re.M), f"{rel_path}: missing debug in _halt"
         for forbidden in ("0xD000", "0x0040", "0x005E", "0x007E", "0x0060", "0x0080"):
             assert forbidden not in src, f"{rel_path}: hardcoded CSA constant {forbidden} found"
+
+    # 2b. Verify shared TriCore weak trap vector table include (8-class .traptab_tc0 + TC1.8 .hvtab_tc0).
+    tc_trap_inc = root / "bsp/common/tricore_traptab.inc"
+    assert tc_trap_inc.is_file(), "Missing bsp/common/tricore_traptab.inc"
+    tc_trap_txt = tc_trap_inc.read_text(encoding="utf-8")
+    for req in (
+        '.section .traptab_tc0,"ax",@progbits',
+        '.section .hvtab_tc0,"ax",@progbits',
+        ".p2align 8",
+        ".p2align 5",
+        ".ifdef TRICORE_TC18",
+    ):
+        assert req in tc_trap_txt, f"bsp/common/tricore_traptab.inc missing: {req}"
+    for def_sym in ("_default_trap_handler", "_default_hv_trap_handler"):
+        assert re.search(rf"^\s*\.weak\s+{re.escape(def_sym)}\b", tc_trap_txt, re.M), (
+            f"tricore_traptab.inc: {def_sym} must be .weak"
+        )
+        assert not re.search(rf"^\s*\.globl\s+{re.escape(def_sym)}\b", tc_trap_txt, re.M), (
+            f"tricore_traptab.inc: {def_sym} must not be .globl"
+        )
+    for handler in (*TRICORE_TRAP_HANDLERS, *TRICORE_HV_TRAP_HANDLERS):
+        assert re.search(rf"^\s*\.weak\s+{re.escape(handler)}\b", tc_trap_txt, re.M), (
+            f"tricore_traptab.inc: missing .weak {handler}"
+        )
+        assert not re.search(rf"^\s*\.globl\s+{re.escape(handler)}\b", tc_trap_txt, re.M), (
+            f"tricore_traptab.inc: {handler} must not be .globl"
+        )
+        assert re.search(rf"^\s*j\s+{re.escape(handler)}\b", tc_trap_txt, re.M), (
+            f"tricore_traptab.inc: missing vector slot j {handler}"
+        )
+        assert re.search(rf"^{re.escape(handler)}:\s*$", tc_trap_txt, re.M), (
+            f"tricore_traptab.inc: missing default label {handler}:"
+        )
 
     # 3. Verify shared RH850 32-slot vector table include and all 3 RH850 startup assemblies.
     rh_inc = root / "bsp/common/rh850_vectors.inc"
@@ -501,7 +571,12 @@ def verify_static_contracts(root: Path) -> None:
                 "mov __gp, r4",
                 "mov __tp, r5",
                 "mov __ep, r30",
+                "jarl _rustauto_watchdog_init, r31",
+                "jarl _rustauto_clock_init, r31",
+                "jarl _rustauto_release_secondary_cores, r31",
                 ".weak _rustauto_watchdog_init",
+                ".weak _rustauto_clock_init",
+                ".weak _rustauto_release_secondary_cores",
                 ".weak rust_main_pe1",
                 ".weak rust_main_pe3",
             ):
@@ -581,6 +656,18 @@ def run_self_test() -> None:
                 "bsp/rh850-u2x/ram-hil-u2b.x",
                 "CLUSTER_RAM (rwx) : ORIGIN = 0xFE000000, LENGTH = 256K",
                 "CFLASH (rx) : ORIGIN = 0x00000000, LENGTH = 6M\n  CLUSTER_RAM (rwx) : ORIGIN = 0xFE000000, LENGTH = 256K",
+            ),
+            (
+                "non_weak_tricore_default_trap",
+                "bsp/common/tricore_traptab.inc",
+                ".weak _default_trap_handler",
+                ".globl _default_trap_handler",
+            ),
+            (
+                "drop_tc4xx_clock_hook",
+                "bsp/tricore-tc4xx/start.s",
+                "call _rustauto_clock_init",
+                "",
             ),
         ]
 
@@ -933,6 +1020,26 @@ _default_exception_handler:
                         )
 
                 if spec["arch"] == "tricore" and mode_name == "default":
+                    if spec["start"] in ("bsp/tricore-tc3xx/start.s", "bsp/tricore-tc4xx/start.s"):
+                        assert ".traptab_tc0" in secs, f"{spec['path']}: missing .traptab_tc0 section"
+                        tt = secs[".traptab_tc0"]
+                        assert tt["size"] >= 256 and tt["addr"] % 256 == 0, (
+                            f"{spec['path']}: .traptab_tc0 invalid size/alignment: "
+                            f"addr=0x{tt['addr']:08x} size={tt['size']}"
+                        )
+                        assert elf["symbols"]["__TRAPTAB_CPU0"] != elf["symbols"]["_start"], (
+                            f"{spec['path']}: __TRAPTAB_CPU0 must not alias _start"
+                        )
+                        if spec["start"] == "bsp/tricore-tc4xx/start.s":
+                            assert ".hvtab_tc0" in secs, f"{spec['path']}: missing .hvtab_tc0 section"
+                            hv = secs[".hvtab_tc0"]
+                            assert hv["size"] >= 256 and hv["addr"] % 256 == 0, (
+                                f"{spec['path']}: .hvtab_tc0 invalid size/alignment: "
+                                f"addr=0x{hv['addr']:08x} size={hv['size']}"
+                            )
+                            assert elf["symbols"]["__HVTAB_CPU0"] != elf["symbols"]["_start"], (
+                                f"{spec['path']}: __HVTAB_CPU0 must not alias _start"
+                            )
                     if spec.get("has_clear_table"):
                         clear_tbl = _extract_clear_table(elf)
                         for bss_sec in (".bss", ".sbss", ".sbss3", ".sbss4"):
@@ -1011,6 +1118,67 @@ _default_exception_handler:
             def_addr = elf_d["symbols"]["_default_exception_handler"]
             assert text_sec_d["addr"] <= def_addr < text_sec_d["addr"] + text_sec_d["size"], (
                 f"{start_rel}: overridden _default_exception_handler did not resolve to user .text handler"
+            )
+
+        # Verify weak trap class overrides on TC3xx and TC4xx Flash startups.
+        tc_ovr_slot_asm = """
+\t.section .text,"ax",@progbits
+\t.globl _trap_class6_syscall
+\t.p2align 1
+_trap_class6_syscall:
+\trfe
+"""
+        tc_ovr_def_asm = """
+\t.section .text,"ax",@progbits
+\t.globl _default_trap_handler
+\t.p2align 1
+_default_trap_handler:
+\tj _default_trap_handler
+"""
+        tc_ovr_slot_s = work / "tc_ovr_slot.s"
+        tc_ovr_slot_s.write_text(tc_ovr_slot_asm, encoding="utf-8")
+        tc_ovr_def_s = work / "tc_ovr_def.s"
+        tc_ovr_def_s.write_text(tc_ovr_def_asm, encoding="utf-8")
+
+        tc_cases = [
+            ("bsp/tricore-tc3xx/start.s", "bsp/tricore-tc3xx/memory.x", "tc37x"),
+            ("bsp/tricore-tc4xx/start.s", "bsp/tricore-tc4xx/memory.x", "tc4dx"),
+        ]
+        for idx, (start_rel, ld_rel, cpu) in enumerate(tc_cases):
+            start_o = start_objs[start_rel]
+            ld_path = ROOT / ld_rel
+            fix_o = tc_fix_objs[cpu]
+            slot_o = work / f"tc_ovr_slot_{cpu}.o"
+            def_o = work / f"tc_ovr_def_{cpu}.o"
+            _run([llvm_mc, "-triple=tricore-unknown-none-eabi", f"-mcpu={cpu}", "-filetype=obj", str(tc_ovr_slot_s), "-o", str(slot_o)])
+            _run([llvm_mc, "-triple=tricore-unknown-none-eabi", f"-mcpu={cpu}", "-filetype=obj", str(tc_ovr_def_s), "-o", str(def_o)])
+
+            # 1) Override a single trap class (_trap_class6_syscall) while leaving other 7 classes in .traptab_tc0.
+            ovr_slot_elf = work / f"tc_ovr_slot_{idx}.elf"
+            _run([lld, "-flavor", "gnu", "-T", str(ld_path), str(start_o), str(fix_o), str(slot_o), "-o", str(ovr_slot_elf)])
+            elf_s = parse_elf32(ovr_slot_elf)
+            text_sec = elf_s["sections"][".text"]
+            tt_sec = elf_s["sections"][".traptab_tc0"]
+            sys_addr = elf_s["symbols"]["_trap_class6_syscall"]
+            assert text_sec["addr"] <= sys_addr < text_sec["addr"] + text_sec["size"], (
+                f"{start_rel}: overridden _trap_class6_syscall did not resolve to user .text handler"
+            )
+            for other in TRICORE_TRAP_HANDLERS:
+                if other == "_trap_class6_syscall":
+                    continue
+                oaddr = elf_s["symbols"][other]
+                assert tt_sec["addr"] <= oaddr < tt_sec["addr"] + tt_sec["size"], (
+                    f"{start_rel}: non-overridden {other} unexpectedly moved out of .traptab_tc0"
+                )
+
+            # 2) Override _default_trap_handler alone.
+            ovr_def_elf = work / f"tc_ovr_def_{idx}.elf"
+            _run([lld, "-flavor", "gnu", "-T", str(ld_path), str(start_o), str(fix_o), str(def_o), "-o", str(ovr_def_elf)])
+            elf_d = parse_elf32(ovr_def_elf)
+            text_sec_d = elf_d["sections"][".text"]
+            def_addr = elf_d["symbols"]["_default_trap_handler"]
+            assert text_sec_d["addr"] <= def_addr < text_sec_d["addr"] + text_sec_d["size"], (
+                f"{start_rel}: overridden _default_trap_handler did not resolve to user .text handler"
             )
 
 
