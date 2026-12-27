@@ -682,6 +682,9 @@ install_from_archive() {
     if [[ -f "${BUILD_METADATA_FILE}" && ! -f "${PREFIX}/BUILD_METADATA.txt" ]]; then
       cp -pf "${BUILD_METADATA_FILE}" "${PREFIX}/BUILD_METADATA.txt"
     fi
+    if [[ -f "${ROOT_DIR}/SBOM.spdx.json" && ! -f "${PREFIX}/SBOM.spdx.json" ]]; then
+      cp -pf "${ROOT_DIR}/SBOM.spdx.json" "${PREFIX}/SBOM.spdx.json"
+    fi
     local prefix_manifest="${PREFIX}/MANIFEST.sha256"
     sed -n 's|^\([0-9a-fA-F]\{64\}[[:space:]][[:space:]*]\)\./toolchain/|\1./|p' "${MANIFEST_FILE}" > "${prefix_manifest}.tmp.$$"
     if [[ -s "${prefix_manifest}.tmp.$$" ]]; then
@@ -710,6 +713,9 @@ install_from_archive() {
 
     if [[ -f "${BUILD_METADATA_FILE}" ]]; then
       cp -pf "${BUILD_METADATA_FILE}" "${STAGE_DIR}/BUILD_METADATA.txt"
+    fi
+    if [[ -f "${ROOT_DIR}/SBOM.spdx.json" && ! -f "${STAGE_DIR}/SBOM.spdx.json" ]]; then
+      cp -pf "${ROOT_DIR}/SBOM.spdx.json" "${STAGE_DIR}/SBOM.spdx.json"
     fi
 
     local stage_manifest="${STAGE_DIR}/MANIFEST.sha256"
@@ -1063,6 +1069,17 @@ install_from_source_tree() {
       done
     fi
   done
+
+  if [[ -f "${ROOT_DIR}/scripts/generate-sbom.py" ]]; then
+    local sbom_version="${RUSTAUTO_VERSION:-0.4.0}"
+    local sbom_epoch="${SOURCE_DATE_EPOCH:-$(git -C "${ROOT_DIR}" log -1 --format=%ct 2>/dev/null || echo 1700000000)}"
+    python3 "${ROOT_DIR}/scripts/generate-sbom.py" \
+      --root "${ROOT_DIR}" \
+      --version "${sbom_version}" \
+      --pkg-name "rustauto-${sbom_version}-linux-x86_64" \
+      --source-date-epoch "${sbom_epoch}" \
+      --output "${PREFIX}/SBOM.spdx.json"
+  fi
 
   echo "[install-toolchain] Staged self-contained toolchain at ${PREFIX}"
 }

@@ -2,16 +2,16 @@ use rustauto_targets::cli::{
     ArgParser, ArgToken, EXIT_OK, EXIT_USAGE, print_arg_error, print_help, print_version,
 };
 use rustauto_targets::self_test::{
-    EXIT_BINARY_FAILURE, EXIT_CLANG_RUNTIME_FAILURE, EXIT_MANIFEST_FAILURE, EXIT_RUSTUP_FAILURE,
-    EXIT_SYSROOT_FAILURE, SelfTestOptions, detect_default_prefix, run_self_test,
+    EXIT_BINARY_FAILURE, EXIT_CLANG_RUNTIME_FAILURE, EXIT_COMPILE_LINK_FAILURE,
+    EXIT_MANIFEST_FAILURE, EXIT_RUSTUP_FAILURE, EXIT_SYSROOT_FAILURE, SelfTestOptions,
+    detect_default_prefix, run_self_test,
 };
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 const TOOL_NAME: &str = "rustauto-self-test";
-const USAGE_LINE: &str =
-    "rustauto-self-test [--prefix <dir>] [--manifest <path>] [--rustup-toolchain <name>] [--json]";
+const USAGE_LINE: &str = "rustauto-self-test [--prefix <dir>] [--manifest <path>] [--rustup-toolchain <name>] [--skip-compile-check] [--json]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CliAction {
@@ -21,6 +21,7 @@ enum CliAction {
         prefix: Option<PathBuf>,
         manifest_override: Option<PathBuf>,
         rustup_toolchain: Option<String>,
+        skip_compile_check: bool,
         json: bool,
     },
 }
@@ -31,14 +32,16 @@ fn help_text() -> String {
 Usage:
   {USAGE_LINE}
 
-Verify an installed RustAuto toolchain prefix (binaries, target sysroot .rlib
-libraries, Clang multilib runtimes, MANIFEST.sha256 checksums, and optional
-rustup links) with zero source-tree dependencies.
+Verify an installed RustAuto toolchain prefix (binaries, IDE assets, target
+sysroot .rlib libraries, rust-src, Clang multilib runtimes, MANIFEST.sha256
+checksums, SPDX 2.3 SBOM.spdx.json, optional rustup links, and embedded
+compile-link smoke checks) with zero source-tree dependencies.
 
 Options:
   --prefix <dir>              Toolchain prefix to verify (default: parent of bin/ or $RUSTAUTO_TOOLCHAIN_DIR)
   --manifest <path>           Override MANIFEST.sha256 path to verify
   --rustup-toolchain <name>   Require a specific rustup toolchain link pointing to <prefix>
+  --skip-compile-check        Skip host compile-link smoke checks (marks compile-link as skipped)
   --json                      Emit deterministic JSON report to stdout
   -h, --help                  Print this help message and exit 0
   -V, --version               Print version information and exit 0
@@ -47,10 +50,11 @@ Exit codes:
   0   All checks passed (warnings may still be emitted)
   2   Invalid command-line arguments
   {EXIT_BINARY_FAILURE}  Missing or non-executable required toolchain binary
-  {EXIT_SYSROOT_FAILURE}  Missing target sysroot .rlib library
-  {EXIT_CLANG_RUNTIME_FAILURE}  Missing Clang multilib runtime or multilib.yaml
-  {EXIT_MANIFEST_FAILURE}  MANIFEST.sha256 checksum verification failure
+  {EXIT_SYSROOT_FAILURE}  Missing target sysroot .rlib library or rust-src file
+  {EXIT_CLANG_RUNTIME_FAILURE}  Missing Clang multilib runtime, linker script, or multilib.yaml
+  {EXIT_MANIFEST_FAILURE}  MANIFEST.sha256 checksum or SBOM.spdx.json verification failure
   {EXIT_RUSTUP_FAILURE}  Requested --rustup-toolchain link verification failure
+  {EXIT_COMPILE_LINK_FAILURE}  Host compile-link smoke check failure (rustc, clang, clang++, or lld)
 "
     )
 }
@@ -59,6 +63,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     let mut prefix = None;
     let mut manifest_override = None;
     let mut rustup_toolchain = None;
+    let mut skip_compile_check = false;
     let mut json = false;
     let mut parser = ArgParser::new(args);
 
@@ -94,6 +99,13 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 rustup_toolchain = Some(val.to_string());
             }
             ArgToken::Flag {
+                name: "--skip-compile-check",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--skip-compile-check", inline_value)?;
+                skip_compile_check = true;
+            }
+            ArgToken::Flag {
                 name: "--json",
                 inline_value,
             } => {
@@ -113,6 +125,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         prefix,
         manifest_override,
         rustup_toolchain,
+        skip_compile_check,
         json,
     })
 }
@@ -132,6 +145,7 @@ fn main() -> ExitCode {
             prefix,
             manifest_override,
             rustup_toolchain,
+            skip_compile_check,
             json,
         }) => {
             let current_exe = env::current_exe().ok();
@@ -151,6 +165,7 @@ fn main() -> ExitCode {
                 prefix: resolved_prefix,
                 manifest_override,
                 rustup_toolchain,
+                skip_compile_check,
             });
 
             if json {
@@ -189,16 +204,37 @@ mod tests {
                 "--manifest",
                 "/opt/rustauto/MANIFEST.sha256",
                 "--rustup-toolchain=rustauto",
+                "--skip-compile-check",
                 "--json",
             ])),
             Ok(CliAction::Run {
                 prefix: Some(PathBuf::from("/opt/rustauto")),
                 manifest_override: Some(PathBuf::from("/opt/rustauto/MANIFEST.sha256")),
                 rustup_toolchain: Some("rustauto".to_string()),
+                skip_compile_check: true,
                 json: true,
             })
         );
+        assert_eq!(
+            parse_cli_args(&svec(&["--prefix", "/opt/rustauto"])),
+            Ok(CliAction::Run {
+                prefix: Some(PathBuf::from("/opt/rustauto")),
+                manifest_override: None,
+                rustup_toolchain: None,
+                skip_compile_check: false,
+                json: false,
+            })
+        );
+        assert!(parse_cli_args(&svec(&["--skip-compile-check=true"])).is_err());
         assert!(parse_cli_args(&svec(&["--unknown"])).is_err());
         assert!(parse_cli_args(&svec(&["extra"])).is_err());
+    }
+
+    #[test]
+    fn help_text_documents_skip_compile_check_and_exit_code_15() {
+        let help = help_text();
+        assert!(help.contains("--skip-compile-check"));
+        assert!(help.contains(&format!("{EXIT_COMPILE_LINK_FAILURE}")));
+        assert!(help.contains("SBOM.spdx.json"));
     }
 }

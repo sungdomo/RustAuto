@@ -316,12 +316,69 @@ fn write_executable(path: &Path, content: &str) {
 }
 
 #[cfg(unix)]
+const MOCK_ELF_COMPILER_SH: &str = r#"#!/bin/sh
+out=""
+machine='\054\000'
+prev=""
+for arg in "$@"; do
+  case "$arg" in
+    *rh850*|*g3m*|*g4mh*) machine='\044\000' ;;
+  esac
+  if [ "$prev" = "-o" ]; then
+    out="$arg"
+    prev=""
+    continue
+  fi
+  if [ "$arg" = "-o" ]; then
+    prev="-o"
+  fi
+done
+if [ -n "$out" ]; then
+  printf "\177ELF\001\001\001\000\000\000\000\000\000\000\000\000\002\000${machine}\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000" > "$out"
+fi
+exit 0
+"#;
+
+#[cfg(unix)]
+const MOCK_SBOM_SPDX_JSON: &str = r#"{
+  "SPDXID": "SPDXRef-DOCUMENT",
+  "creationInfo": {
+    "created": "2026-01-01T00:00:00Z",
+    "creators": [
+      "Tool: rustauto-package-release-0.4.0",
+      "Organization: RustAuto"
+    ],
+    "licenseListVersion": "3.24"
+  },
+  "dataLicense": "CC0-1.0",
+  "documentDescribes": ["SPDXRef-Package-RustAuto"],
+  "documentNamespace": "https://github.com/sungdomo/RustAuto/spdx/rustauto-0.4.0-linux-x86_64-1767225600",
+  "files": [],
+  "name": "rustauto-0.4.0-linux-x86_64",
+  "packages": [
+    {
+      "SPDXID": "SPDXRef-Package-RustAuto",
+      "copyrightText": "NOASSERTION",
+      "downloadLocation": "https://github.com/sungdomo/RustAuto",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0 OR MIT",
+      "licenseDeclared": "Apache-2.0 OR MIT",
+      "name": "RustAuto",
+      "versionInfo": "0.4.0"
+    }
+  ],
+  "relationships": [],
+  "spdxVersion": "SPDX-2.3"
+}
+"#;
+
+#[cfg(unix)]
 fn create_mock_toolchain_prefix(root: &Path) {
     use rustauto_targets::ValidationProfile;
     use rustauto_targets::catalog::TARGET_CATALOG;
     use rustauto_targets::self_test::{
         REQUIRED_BINARIES, REQUIRED_CLANG_MULTILIB_FILES, REQUIRED_CLANG_MULTILIBS,
-        REQUIRED_NOSTD_RLIBS,
+        REQUIRED_LIBEXEC_BINARIES, REQUIRED_NOSTD_RLIBS, REQUIRED_RUST_SRC_FILES,
     };
     use rustauto_targets::sha256::sha256_file;
 
@@ -329,6 +386,17 @@ fn create_mock_toolchain_prefix(root: &Path) {
 
     for bin in REQUIRED_BINARIES {
         let rel = format!("bin/{bin}");
+        let p = root.join(&rel);
+        let script = match *bin {
+            "rustc" | "clang" | "clang++" | "lld" => MOCK_ELF_COMPILER_SH,
+            _ => "#!/bin/sh\nexit 0\n",
+        };
+        write_executable(&p, script);
+        manifest_files.push(rel);
+    }
+
+    for libexec_bin in REQUIRED_LIBEXEC_BINARIES {
+        let rel = format!("libexec/{libexec_bin}");
         let p = root.join(&rel);
         write_executable(&p, "#!/bin/sh\nexit 0\n");
         manifest_files.push(rel);
@@ -362,6 +430,14 @@ fn create_mock_toolchain_prefix(root: &Path) {
         }
     }
 
+    for rel_src in REQUIRED_RUST_SRC_FILES {
+        let rel = format!("lib/rustlib/src/rust/library/{rel_src}");
+        let p = root.join(&rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, b"// rust-src stub\n").unwrap();
+        manifest_files.push(rel);
+    }
+
     // Stage QEMU-only default.ld for tc162 to verify the diagnostic warning.
     let tc162_ld_rel = "lib/rustlib/tricore-tc162-unknown-none-eabi/lib/default.ld";
     fs::write(
@@ -386,6 +462,10 @@ fn create_mock_toolchain_prefix(root: &Path) {
             manifest_files.push(rel);
         }
     }
+
+    let sbom_rel = "SBOM.spdx.json";
+    fs::write(root.join(sbom_rel), MOCK_SBOM_SPDX_JSON).unwrap();
+    manifest_files.push(sbom_rel.to_string());
 
     manifest_files.sort();
     let mut manifest_content = String::new();
@@ -622,6 +702,159 @@ fn rustauto_self_test_manifest_error_order_single_and_empty() {
         "stdout={}",
         String::from_utf8_lossy(&empty_out.stdout)
     );
+
+    let _ = fs::remove_dir_all(&prefix);
+}
+
+#[test]
+#[cfg(unix)]
+fn rustauto_self_test_compile_link_skip_sbom_and_ide_assets() {
+    use rustauto_targets::json::{JsonValue, parse_json};
+    use rustauto_targets::self_test::{
+        EXIT_BINARY_FAILURE, EXIT_CLANG_RUNTIME_FAILURE, EXIT_COMPILE_LINK_FAILURE,
+        EXIT_MANIFEST_FAILURE, EXIT_SYSROOT_FAILURE,
+    };
+
+    let prefix = unique_temp_dir("self_test_compile_link_and_sbom");
+    create_mock_toolchain_prefix(&prefix);
+    // Remove MANIFEST.sha256 so replacing binaries isolates exit code 15 (compile-link)
+    // from exit code 13 (manifest hash mismatch).
+    fs::remove_file(prefix.join("MANIFEST.sha256")).unwrap();
+
+    // 1. Replacing rustc with a broken executable exits 15 with remediation.
+    write_executable(
+        &prefix.join("bin/rustc"),
+        "#!/bin/sh\necho 'error: broken host libstdc++' >&2\nexit 1\n",
+    );
+    let broken_rustc = Command::new(self_test_bin())
+        .args(["--prefix", prefix.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        broken_rustc.status.code(),
+        Some(EXIT_COMPILE_LINK_FAILURE),
+        "stdout={}",
+        String::from_utf8_lossy(&broken_rustc.stdout)
+    );
+    let parsed = parse_json(&String::from_utf8_lossy(&broken_rustc.stdout)).unwrap();
+    let checks = parsed
+        .as_object()
+        .unwrap()
+        .get("checks")
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    let cl_check = checks
+        .iter()
+        .find(|c| {
+            c.as_object()
+                .and_then(|o| o.get("category"))
+                .and_then(JsonValue::as_str)
+                == Some("compile-link")
+        })
+        .unwrap()
+        .as_object()
+        .unwrap();
+    assert_eq!(
+        cl_check.get("status").and_then(JsonValue::as_str),
+        Some("fail")
+    );
+    assert_eq!(
+        cl_check.get("exit_code").and_then(JsonValue::as_i64),
+        Some(i64::from(EXIT_COMPILE_LINK_FAILURE))
+    );
+    assert!(
+        cl_check
+            .get("remediation")
+            .and_then(JsonValue::as_str)
+            .is_some()
+    );
+
+    // 2. --skip-compile-check skips compile-link and exits 0 even with broken rustc.
+    let skip_json = Command::new(self_test_bin())
+        .args([
+            "--prefix",
+            prefix.to_str().unwrap(),
+            "--skip-compile-check",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        skip_json.status.code(),
+        Some(0),
+        "stdout={}",
+        String::from_utf8_lossy(&skip_json.stdout)
+    );
+    let skip_parsed = parse_json(&String::from_utf8_lossy(&skip_json.stdout)).unwrap();
+    let skip_cl = skip_parsed
+        .as_object()
+        .unwrap()
+        .get("checks")
+        .and_then(JsonValue::as_array)
+        .unwrap()
+        .iter()
+        .find(|c| {
+            c.as_object()
+                .and_then(|o| o.get("category"))
+                .and_then(JsonValue::as_str)
+                == Some("compile-link")
+        })
+        .unwrap()
+        .as_object()
+        .unwrap();
+    assert_eq!(
+        skip_cl.get("status").and_then(JsonValue::as_str),
+        Some("skipped")
+    );
+
+    // 3. Restore rustc, break lld -> exits 15.
+    write_executable(&prefix.join("bin/rustc"), MOCK_ELF_COMPILER_SH);
+    write_executable(
+        &prefix.join("bin/lld"),
+        "#!/bin/sh\necho 'lld: host failure' >&2\nexit 1\n",
+    );
+    let broken_lld = Command::new(self_test_bin())
+        .args(["--prefix", prefix.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(broken_lld.status.code(), Some(EXIT_COMPILE_LINK_FAILURE));
+    assert!(
+        String::from_utf8_lossy(&broken_lld.stdout).contains("lld: host failure"),
+        "stdout={}",
+        String::from_utf8_lossy(&broken_lld.stdout)
+    );
+
+    // 4. Corrupt SBOM.spdx.json -> exits 13.
+    fs::write(prefix.join("SBOM.spdx.json"), "{invalid json").unwrap();
+    let bad_sbom = Command::new(self_test_bin())
+        .args(["--prefix", prefix.to_str().unwrap(), "--skip-compile-check"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_sbom.status.code(), Some(EXIT_MANIFEST_FAILURE));
+
+    // 5. Missing default.ld in Clang multilib -> exits 12.
+    fs::remove_file(prefix.join("lib/clang-runtimes/tricore/tc162/lib/default.ld")).unwrap();
+    let missing_ld = Command::new(self_test_bin())
+        .args(["--prefix", prefix.to_str().unwrap(), "--skip-compile-check"])
+        .output()
+        .unwrap();
+    assert_eq!(missing_ld.status.code(), Some(EXIT_CLANG_RUNTIME_FAILURE));
+
+    // 6. Missing rust-src file -> exits 11.
+    fs::remove_file(prefix.join("lib/rustlib/src/rust/library/core/src/lib.rs")).unwrap();
+    let missing_src = Command::new(self_test_bin())
+        .args(["--prefix", prefix.to_str().unwrap(), "--skip-compile-check"])
+        .output()
+        .unwrap();
+    assert_eq!(missing_src.status.code(), Some(EXIT_SYSROOT_FAILURE));
+
+    // 7. Missing libexec/rust-analyzer-proc-macro-srv -> exits 10.
+    fs::remove_file(prefix.join("libexec/rust-analyzer-proc-macro-srv")).unwrap();
+    let missing_libexec = Command::new(self_test_bin())
+        .args(["--prefix", prefix.to_str().unwrap(), "--skip-compile-check"])
+        .output()
+        .unwrap();
+    assert_eq!(missing_libexec.status.code(), Some(EXIT_BINARY_FAILURE));
 
     let _ = fs::remove_dir_all(&prefix);
 }

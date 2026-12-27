@@ -1,8 +1,9 @@
 use crate::ValidationProfile;
 use crate::catalog::TARGET_CATALOG;
-use crate::json::JsonValue;
+use crate::json::{JsonValue, parse_json};
 use crate::sha256::sha256_file;
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,18 +17,36 @@ pub const EXIT_SYSROOT_FAILURE: i32 = 11;
 pub const EXIT_CLANG_RUNTIME_FAILURE: i32 = 12;
 pub const EXIT_MANIFEST_FAILURE: i32 = 13;
 pub const EXIT_RUSTUP_FAILURE: i32 = 14;
+pub const EXIT_COMPILE_LINK_FAILURE: i32 = 15;
 
 pub const REQUIRED_BINARIES: &[&str] = &[
     "rustc",
     "cargo",
     "clang",
     "clang++",
+    "clangd",
     "lld",
     "llvm-profdata",
     "llvm-cov",
-    "rustauto-safety-check",
+    "rustauto-self-test",
     "rustauto-stack-analyzer",
+    "rustauto-safety-check",
     "cargo-rustauto-cov",
+    "rustauto-runner",
+    "clippy-driver",
+    "cargo-clippy",
+    "rustfmt",
+    "cargo-fmt",
+    "rust-analyzer-proc-macro-srv",
+];
+
+pub const REQUIRED_LIBEXEC_BINARIES: &[&str] = &["rust-analyzer-proc-macro-srv"];
+
+pub const REQUIRED_RUST_SRC_FILES: &[&str] = &[
+    "core/src/lib.rs",
+    "alloc/src/lib.rs",
+    "std/src/lib.rs",
+    "proc_macro/src/lib.rs",
 ];
 
 pub const REQUIRED_NOSTD_RLIBS: &[&str] = &[
@@ -45,13 +64,33 @@ pub const REQUIRED_CLANG_MULTILIBS: &[&str] = &[
     "rh850/g4mh-fxu",
 ];
 
-pub const REQUIRED_CLANG_MULTILIB_FILES: &[&str] = &["lib/crt0.o", "lib/libc.a", "lib/libm.a"];
+pub const REQUIRED_CLANG_MULTILIB_FILES: &[&str] = &[
+    "lib/crt0.o",
+    "lib/libc.a",
+    "lib/libm.a",
+    "lib/default.ld",
+    "lib/libclang_rt.builtins.a",
+    "lib/libc++.a",
+];
+
+const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
+const ELFCLASS32: u8 = 1;
+const ELFDATA2LSB: u8 = 1;
+const EV_CURRENT: u8 = 1;
+const ET_REL: u16 = 1;
+const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
+const EM_V800: u16 = 36;
+const EM_TRICORE: u16 = 44;
+
+static COMPILE_TEMP_DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelfTestOptions {
     pub prefix: PathBuf,
     pub manifest_override: Option<PathBuf>,
     pub rustup_toolchain: Option<String>,
+    pub skip_compile_check: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,9 +298,19 @@ pub fn run_self_test(options: &SelfTestOptions) -> SelfTestReport {
         options.manifest_override.as_deref(),
         &mut warnings,
     );
+    let sbom = check_sbom(&options.prefix);
     let rustup = check_rustup_link(&options.prefix, options.rustup_toolchain.as_deref());
+    let compile_link = check_compile_link(&options.prefix, options.skip_compile_check);
 
-    let checks = vec![binaries, sysroots, clang_runtimes, manifest, rustup];
+    let checks = vec![
+        binaries,
+        sysroots,
+        clang_runtimes,
+        manifest,
+        sbom,
+        rustup,
+        compile_link,
+    ];
     let exit_code = checks
         .iter()
         .filter(|c| c.status == CheckStatus::Fail)
@@ -297,6 +346,7 @@ fn is_executable_file(path: &Path) -> bool {
 
 fn check_binaries(prefix: &Path) -> CheckCategoryReport {
     let bin_dir = prefix.join("bin");
+    let libexec_dir = prefix.join("libexec");
     let mut errors = Vec::new();
     let mut checked = 0usize;
 
@@ -307,6 +357,22 @@ fn check_binaries(prefix: &Path) -> CheckCategoryReport {
             errors.push(format!("missing required binary '{}'", path.display()));
         } else if !is_executable_file(&path) {
             errors.push(format!("binary '{}' is not executable", path.display()));
+        }
+    }
+
+    for libexec_bin in REQUIRED_LIBEXEC_BINARIES {
+        checked += 1;
+        let path = libexec_dir.join(libexec_bin);
+        if !path.exists() {
+            errors.push(format!(
+                "missing required libexec binary '{}'",
+                path.display()
+            ));
+        } else if !is_executable_file(&path) {
+            errors.push(format!(
+                "libexec binary '{}' is not executable",
+                path.display()
+            ));
         }
     }
 
@@ -393,6 +459,15 @@ fn check_sysroots(prefix: &Path, warnings: &mut Vec<String>) -> CheckCategoryRep
                     ));
                 }
             }
+        }
+    }
+
+    let rust_src_root = rustlib.join("src").join("rust").join("library");
+    for rel_src in REQUIRED_RUST_SRC_FILES {
+        checked += 1;
+        let p = rust_src_root.join(rel_src);
+        if !p.is_file() {
+            errors.push(format!("missing required rust-src file '{}'", p.display()));
         }
     }
 
@@ -860,6 +935,674 @@ fn check_rustup_link(prefix: &Path, requested_name: Option<&str>) -> CheckCatego
     }
 }
 
+fn resolve_sbom_path(prefix: &Path) -> Option<PathBuf> {
+    let in_prefix = prefix.join("SBOM.spdx.json");
+    if in_prefix.is_file() {
+        return Some(in_prefix);
+    }
+    if prefix.file_name().and_then(|n| n.to_str()) == Some("toolchain")
+        && let Some(parent) = prefix.parent()
+    {
+        let in_archive = parent.join("SBOM.spdx.json");
+        if in_archive.is_file() {
+            return Some(in_archive);
+        }
+    }
+    None
+}
+
+fn validate_spdx_sbom(value: &JsonValue, path: &Path) -> Vec<String> {
+    let mut errors = Vec::new();
+    let Some(obj) = value.as_object() else {
+        errors.push(format!(
+            "SBOM '{}' root must be a JSON object",
+            path.display()
+        ));
+        return errors;
+    };
+
+    if obj.get("spdxVersion").and_then(JsonValue::as_str) != Some("SPDX-2.3") {
+        errors.push(format!(
+            "SBOM '{}' missing or invalid 'spdxVersion' (expected 'SPDX-2.3')",
+            path.display()
+        ));
+    }
+    if obj.get("dataLicense").and_then(JsonValue::as_str) != Some("CC0-1.0") {
+        errors.push(format!(
+            "SBOM '{}' missing or invalid 'dataLicense' (expected 'CC0-1.0')",
+            path.display()
+        ));
+    }
+    if obj.get("SPDXID").and_then(JsonValue::as_str) != Some("SPDXRef-DOCUMENT") {
+        errors.push(format!(
+            "SBOM '{}' missing or invalid 'SPDXID' (expected 'SPDXRef-DOCUMENT')",
+            path.display()
+        ));
+    }
+    if obj
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        errors.push(format!(
+            "SBOM '{}' missing non-empty 'name'",
+            path.display()
+        ));
+    }
+    if obj
+        .get("documentNamespace")
+        .and_then(JsonValue::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        errors.push(format!(
+            "SBOM '{}' missing non-empty 'documentNamespace'",
+            path.display()
+        ));
+    }
+    match obj.get("creationInfo").and_then(JsonValue::as_object) {
+        Some(ci) => {
+            if ci
+                .get("created")
+                .and_then(JsonValue::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                errors.push(format!(
+                    "SBOM '{}' missing 'creationInfo.created'",
+                    path.display()
+                ));
+            }
+            if ci
+                .get("creators")
+                .and_then(JsonValue::as_array)
+                .is_none_or(|arr| arr.is_empty())
+            {
+                errors.push(format!(
+                    "SBOM '{}' missing non-empty 'creationInfo.creators'",
+                    path.display()
+                ));
+            }
+        }
+        None => errors.push(format!(
+            "SBOM '{}' missing 'creationInfo' object",
+            path.display()
+        )),
+    }
+    if obj
+        .get("packages")
+        .and_then(JsonValue::as_array)
+        .is_none_or(|arr| arr.is_empty())
+    {
+        errors.push(format!(
+            "SBOM '{}' missing non-empty 'packages' array",
+            path.display()
+        ));
+    }
+
+    errors
+}
+
+fn check_sbom(prefix: &Path) -> CheckCategoryReport {
+    let Some(sbom_path) = resolve_sbom_path(prefix) else {
+        return CheckCategoryReport {
+            category: "sbom".to_string(),
+            exit_code: EXIT_MANIFEST_FAILURE,
+            status: CheckStatus::Fail,
+            checked_count: 1,
+            details: Vec::new(),
+            errors: vec![format!(
+                "missing SPDX SBOM file '{}'",
+                prefix.join("SBOM.spdx.json").display()
+            )],
+            remediation: Some(
+                "Re-extract a release archive containing SBOM.spdx.json and re-run scripts/install-toolchain.sh.".to_string(),
+            ),
+        };
+    };
+
+    let raw = match fs::read_to_string(&sbom_path) {
+        Ok(content) => content,
+        Err(err) => {
+            return CheckCategoryReport {
+                category: "sbom".to_string(),
+                exit_code: EXIT_MANIFEST_FAILURE,
+                status: CheckStatus::Fail,
+                checked_count: 1,
+                details: Vec::new(),
+                errors: vec![format!(
+                    "failed to read SBOM '{}': {err}",
+                    sbom_path.display()
+                )],
+                remediation: Some(
+                    "Verify file permissions or re-install the toolchain from an intact release archive.".to_string(),
+                ),
+            };
+        }
+    };
+
+    let errors = match parse_json(&raw) {
+        Ok(parsed) => validate_spdx_sbom(&parsed, &sbom_path),
+        Err(err) => vec![format!(
+            "invalid JSON in SBOM '{}': {err}",
+            sbom_path.display()
+        )],
+    };
+
+    let status = if errors.is_empty() {
+        CheckStatus::Pass
+    } else {
+        CheckStatus::Fail
+    };
+    let remediation = if errors.is_empty() {
+        None
+    } else {
+        Some(
+            "SBOM.spdx.json is corrupted or does not conform to SPDX 2.3; re-download the release archive or regenerate it via scripts/package-release.sh.".to_string(),
+        )
+    };
+
+    CheckCategoryReport {
+        category: "sbom".to_string(),
+        exit_code: EXIT_MANIFEST_FAILURE,
+        status,
+        checked_count: 1,
+        details: vec![format!("verified SPDX 2.3 SBOM at {}", sbom_path.display())],
+        errors,
+        remediation,
+    }
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(stem: &str) -> Result<Self, String> {
+        let seq = COMPILE_TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rustauto_self_test_{}_{}_{}",
+            std::process::id(),
+            seq,
+            stem
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).map_err(|err| {
+            format!(
+                "failed to create isolated temporary directory '{}': {err}",
+                path.display()
+            )
+        })?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn validate_elf32(path: &Path, expected_machine: u16) -> Result<(), String> {
+    let bytes = fs::read(path)
+        .map_err(|err| format!("failed to read ELF output '{}': {err}", path.display()))?;
+    if bytes.len() < 52 {
+        return Err(format!(
+            "output '{}' is too small ({} bytes) to be a valid ELF32 file",
+            path.display(),
+            bytes.len()
+        ));
+    }
+    if &bytes[0..4] != ELF_MAGIC {
+        return Err(format!(
+            "output '{}' does not start with ELF magic bytes",
+            path.display()
+        ));
+    }
+    if bytes[4] != ELFCLASS32 {
+        return Err(format!(
+            "output '{}' has unexpected ELF class {} (expected ELFCLASS32={})",
+            path.display(),
+            bytes[4],
+            ELFCLASS32
+        ));
+    }
+    if bytes[5] != ELFDATA2LSB {
+        return Err(format!(
+            "output '{}' has unexpected ELF endianness {} (expected ELFDATA2LSB={})",
+            path.display(),
+            bytes[5],
+            ELFDATA2LSB
+        ));
+    }
+    if bytes[6] != EV_CURRENT {
+        return Err(format!(
+            "output '{}' has unexpected ELF version {} (expected EV_CURRENT={})",
+            path.display(),
+            bytes[6],
+            EV_CURRENT
+        ));
+    }
+    let e_type = u16::from_le_bytes([bytes[16], bytes[17]]);
+    if e_type != ET_REL && e_type != ET_EXEC && e_type != ET_DYN {
+        return Err(format!(
+            "output '{}' has unexpected ELF e_type {e_type} (expected ET_REL/ET_EXEC/ET_DYN)",
+            path.display()
+        ));
+    }
+    let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+    if e_machine != expected_machine {
+        return Err(format!(
+            "output '{}' has unexpected ELF e_machine {e_machine} (expected {expected_machine})",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn build_tool_path_env(prefix: &Path) -> OsString {
+    let bin_dir = prefix.join("bin");
+    match std::env::var_os("PATH") {
+        Some(existing) if !existing.is_empty() => {
+            let mut combined = OsString::from(bin_dir.as_os_str());
+            combined.push(":");
+            combined.push(existing);
+            combined
+        }
+        _ => bin_dir.into_os_string(),
+    }
+}
+
+fn run_smoke_command(
+    label: &str,
+    tool_path: &Path,
+    args: &[&str],
+    work_dir: &Path,
+    path_env: &OsString,
+    out_file: &Path,
+    expected_machine: u16,
+) -> Result<(), String> {
+    let output = Command::new(tool_path)
+        .args(args)
+        .current_dir(work_dir)
+        .env("PATH", path_env)
+        .env_remove("RUSTC")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .output()
+        .map_err(|err| {
+            format!(
+                "{label}: failed to execute '{}': {err}",
+                tool_path.display()
+            )
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let first_line = stderr.lines().next().unwrap_or("").trim();
+        let status_desc = output
+            .status
+            .code()
+            .map(|c| format!("exit code {c}"))
+            .unwrap_or_else(|| "terminated by signal".to_string());
+        return if first_line.is_empty() {
+            Err(format!(
+                "{label}: '{}' failed ({status_desc})",
+                tool_path.display()
+            ))
+        } else {
+            Err(format!(
+                "{label}: '{}' failed ({status_desc}): {first_line}",
+                tool_path.display()
+            ))
+        };
+    }
+
+    validate_elf32(out_file, expected_machine).map_err(|err| format!("{label}: {err}"))
+}
+
+fn check_compile_link(prefix: &Path, skip: bool) -> CheckCategoryReport {
+    if skip {
+        return CheckCategoryReport {
+            category: "compile-link".to_string(),
+            exit_code: EXIT_COMPILE_LINK_FAILURE,
+            status: CheckStatus::Skipped,
+            checked_count: 0,
+            details: vec!["skipped via --skip-compile-check".to_string()],
+            errors: Vec::new(),
+            remediation: None,
+        };
+    }
+
+    let temp_guard = match TempDirGuard::new("compile_link") {
+        Ok(guard) => guard,
+        Err(err) => {
+            return CheckCategoryReport {
+                category: "compile-link".to_string(),
+                exit_code: EXIT_COMPILE_LINK_FAILURE,
+                status: CheckStatus::Fail,
+                checked_count: 0,
+                details: Vec::new(),
+                errors: vec![err],
+                remediation: Some(
+                    "Ensure TMPDIR is writable and has sufficient free space, then re-run rustauto-self-test.".to_string(),
+                ),
+            };
+        }
+    };
+
+    let work_dir = temp_guard.path();
+    let nostd_src = work_dir.join("nostd_smoke.rs");
+    let std_src = work_dir.join("std_smoke.rs");
+    let c11_src = work_dir.join("c11_smoke.c");
+    let cpp17_src = work_dir.join("cpp17_smoke.cpp");
+    let lld_src = work_dir.join("lld_smoke.c");
+
+    let sources: &[(&Path, &str)] = &[
+        (
+            &nostd_src,
+            "#![no_std]\n#![no_main]\n#[panic_handler]\nfn panic(_: &core::panic::PanicInfo) -> ! { loop { core::hint::spin_loop(); } }\n#[unsafe(no_mangle)]\npub extern \"C\" fn rust_main() -> u32 { 42 }\n",
+        ),
+        (
+            &std_src,
+            "fn main() {\n    let v = vec![1u32, 2, 3];\n    let sum: u32 = v.iter().sum();\n    assert_eq!(sum, 6);\n}\n",
+        ),
+        (
+            &c11_src,
+            "#include <stdint.h>\nint main(void) {\n    volatile uint32_t x = 40;\n    return (int)(x + 2);\n}\n",
+        ),
+        (
+            &cpp17_src,
+            "#include <cstdint>\nstruct Adder { uint32_t base; constexpr uint32_t add(uint32_t v) const { return base + v; } };\nint main() {\n    constexpr Adder a{40};\n    volatile uint32_t x = a.add(2);\n    return static_cast<int>(x);\n}\n",
+        ),
+        (&lld_src, "void _start(void) { for (;;) {} }\n"),
+    ];
+
+    for (path, content) in sources {
+        if let Err(err) = fs::write(path, content) {
+            return CheckCategoryReport {
+                category: "compile-link".to_string(),
+                exit_code: EXIT_COMPILE_LINK_FAILURE,
+                status: CheckStatus::Fail,
+                checked_count: 0,
+                details: Vec::new(),
+                errors: vec![format!(
+                    "failed to write smoke test source '{}': {err}",
+                    path.display()
+                )],
+                remediation: Some(
+                    "Ensure TMPDIR is writable and has sufficient free space, then re-run rustauto-self-test.".to_string(),
+                ),
+            };
+        }
+    }
+
+    let bin_dir = prefix.join("bin");
+    let rustc_bin = bin_dir.join("rustc");
+    let clang_bin = bin_dir.join("clang");
+    let clangxx_bin = bin_dir.join("clang++");
+    let lld_bin = bin_dir.join("lld");
+    let path_env = build_tool_path_env(prefix);
+
+    let prefix_str = prefix.to_string_lossy().into_owned();
+    let nostd_src_str = nostd_src.to_string_lossy().into_owned();
+    let std_src_str = std_src.to_string_lossy().into_owned();
+    let c11_src_str = c11_src.to_string_lossy().into_owned();
+    let cpp17_src_str = cpp17_src.to_string_lossy().into_owned();
+    let lld_src_str = lld_src.to_string_lossy().into_owned();
+
+    let mut errors = Vec::new();
+    let mut checked = 0usize;
+
+    let nostd_targets: &[(&str, &str, u16)] = &[
+        ("tc162", "tricore-tc162-unknown-none-eabi", EM_TRICORE),
+        ("tc18", "tricore-tc18-unknown-none-eabi", EM_TRICORE),
+        ("g3m", "rh850-g3m-unknown-none-eabi", EM_V800),
+        ("g4mh", "rh850-g4mh-unknown-none-eabi", EM_V800),
+    ];
+    for (tag, triple, machine) in nostd_targets {
+        checked += 1;
+        let out_file = work_dir.join(format!("nostd_{tag}.elf"));
+        let out_str = out_file.to_string_lossy().into_owned();
+        let args = [
+            "--sysroot",
+            prefix_str.as_str(),
+            "--target",
+            *triple,
+            "--crate-type",
+            "bin",
+            "--edition",
+            "2024",
+            "-C",
+            "opt-level=2",
+            "-C",
+            "link-arg=-Tdefault.ld",
+            "-C",
+            "link-arg=-l:start.o",
+            nostd_src_str.as_str(),
+            "-o",
+            out_str.as_str(),
+        ];
+        if let Err(err) = run_smoke_command(
+            &format!("rustc no_std ({triple})"),
+            &rustc_bin,
+            &args,
+            work_dir,
+            &path_env,
+            &out_file,
+            *machine,
+        ) {
+            errors.push(err);
+        }
+    }
+
+    let std_targets: &[(&str, &str, u16)] = &[
+        ("tc162", "tricore-tc162-unknown-rustauto-eabi", EM_TRICORE),
+        ("tc18", "tricore-tc18-unknown-rustauto-eabi", EM_TRICORE),
+        ("g3m", "rh850-g3m-unknown-rustauto-eabi", EM_V800),
+        ("g4mh", "rh850-g4mh-unknown-rustauto-eabi", EM_V800),
+    ];
+    for (tag, triple, machine) in std_targets {
+        checked += 1;
+        let out_file = work_dir.join(format!("std_{tag}.elf"));
+        let out_str = out_file.to_string_lossy().into_owned();
+        let args = [
+            "--sysroot",
+            prefix_str.as_str(),
+            "--target",
+            *triple,
+            "--crate-type",
+            "bin",
+            "--edition",
+            "2024",
+            "-C",
+            "opt-level=2",
+            std_src_str.as_str(),
+            "-o",
+            out_str.as_str(),
+        ];
+        if let Err(err) = run_smoke_command(
+            &format!("rustc std ({triple})"),
+            &rustc_bin,
+            &args,
+            work_dir,
+            &path_env,
+            &out_file,
+            *machine,
+        ) {
+            errors.push(err);
+        }
+    }
+
+    let clang_targets: &[(&str, &str, &str, u16)] = &[
+        (
+            "tc162",
+            "--target=tricore-unknown-none-eabi",
+            "-mcpu=tc37x",
+            EM_TRICORE,
+        ),
+        (
+            "tc18",
+            "--target=tricore-unknown-none-eabi",
+            "-mcpu=tc49x",
+            EM_TRICORE,
+        ),
+        (
+            "g3m",
+            "--target=rh850-unknown-none-eabi",
+            "-mcpu=rh850g3m",
+            EM_V800,
+        ),
+        (
+            "g4mh",
+            "--target=rh850-unknown-none-eabi",
+            "-mcpu=rh850g4mh",
+            EM_V800,
+        ),
+    ];
+    for (tag, target_flag, cpu_flag, machine) in clang_targets {
+        checked += 1;
+        let c_out = work_dir.join(format!("c11_{tag}.elf"));
+        let c_out_str = c_out.to_string_lossy().into_owned();
+        let c_args = [
+            *target_flag,
+            *cpu_flag,
+            "-std=c11",
+            "-O2",
+            c11_src_str.as_str(),
+            "-o",
+            c_out_str.as_str(),
+        ];
+        if let Err(err) = run_smoke_command(
+            &format!("clang C11 ({tag})"),
+            &clang_bin,
+            &c_args,
+            work_dir,
+            &path_env,
+            &c_out,
+            *machine,
+        ) {
+            errors.push(err);
+        }
+
+        checked += 1;
+        let cpp_out = work_dir.join(format!("cpp17_{tag}.elf"));
+        let cpp_out_str = cpp_out.to_string_lossy().into_owned();
+        let cpp_args = [
+            *target_flag,
+            *cpu_flag,
+            "-std=c++17",
+            "-O2",
+            cpp17_src_str.as_str(),
+            "-o",
+            cpp_out_str.as_str(),
+        ];
+        if let Err(err) = run_smoke_command(
+            &format!("clang++ C++17 ({tag})"),
+            &clangxx_bin,
+            &cpp_args,
+            work_dir,
+            &path_env,
+            &cpp_out,
+            *machine,
+        ) {
+            errors.push(err);
+        }
+    }
+
+    let lld_targets: &[(&str, &str, &str, u16)] = &[
+        (
+            "tc162",
+            "--target=tricore-unknown-none-eabi",
+            "-mcpu=tc37x",
+            EM_TRICORE,
+        ),
+        (
+            "g4mh",
+            "--target=rh850-unknown-none-eabi",
+            "-mcpu=rh850g4mh",
+            EM_V800,
+        ),
+    ];
+    for (tag, target_flag, cpu_flag, machine) in lld_targets {
+        checked += 1;
+        let obj_file = work_dir.join(format!("lld_{tag}.o"));
+        let obj_str = obj_file.to_string_lossy().into_owned();
+        let compile_args = [
+            *target_flag,
+            *cpu_flag,
+            "-ffreestanding",
+            "-fno-builtin",
+            "-c",
+            lld_src_str.as_str(),
+            "-o",
+            obj_str.as_str(),
+        ];
+        if let Err(err) = run_smoke_command(
+            &format!("clang object ({tag})"),
+            &clang_bin,
+            &compile_args,
+            work_dir,
+            &path_env,
+            &obj_file,
+            *machine,
+        ) {
+            errors.push(err);
+            continue;
+        }
+
+        let elf_file = work_dir.join(format!("lld_{tag}.elf"));
+        let elf_str = elf_file.to_string_lossy().into_owned();
+        let link_args = [
+            "-flavor",
+            "gnu",
+            "-e",
+            "_start",
+            obj_str.as_str(),
+            "-o",
+            elf_str.as_str(),
+        ];
+        if let Err(err) = run_smoke_command(
+            &format!("lld link ({tag})"),
+            &lld_bin,
+            &link_args,
+            work_dir,
+            &path_env,
+            &elf_file,
+            *machine,
+        ) {
+            errors.push(err);
+        }
+    }
+
+    let status = if errors.is_empty() {
+        CheckStatus::Pass
+    } else {
+        CheckStatus::Fail
+    };
+    let remediation = if errors.is_empty() {
+        None
+    } else {
+        Some(
+            "Verify host shared libraries (ldd <prefix>/bin/rustc <prefix>/bin/clang <prefix>/bin/lld), ensure the installed toolchain prefix matches this host architecture, or re-install from a verified release archive.".to_string(),
+        )
+    };
+
+    CheckCategoryReport {
+        category: "compile-link".to_string(),
+        exit_code: EXIT_COMPILE_LINK_FAILURE,
+        status,
+        checked_count: checked,
+        details: vec![
+            "verified rustc (no_std + std), clang (C11), clang++ (C++17), and lld across TriCore (tc162, tc18) and RH850 (g3m, g4mh)".to_string(),
+        ],
+        errors,
+        remediation,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1044,6 +1787,213 @@ mod tests {
                 empty_report.errors[0]
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn write_exec_script(path: &Path, content: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    const MOCK_ELF_COMPILER_SCRIPT: &str = r#"#!/bin/sh
+out=""
+machine='\054\000'
+prev=""
+for arg in "$@"; do
+  case "$arg" in
+    *rh850*|*g3m*|*g4mh*) machine='\044\000' ;;
+  esac
+  if [ "$prev" = "-o" ]; then
+    out="$arg"
+    prev=""
+    continue
+  fi
+  if [ "$arg" = "-o" ]; then
+    prev="-o"
+  fi
+done
+if [ -n "$out" ]; then
+  printf "\177ELF\001\001\001\000\000\000\000\000\000\000\000\000\002\000${machine}\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000" > "$out"
+fi
+exit 0
+"#;
+
+    const SAMPLE_VALID_SBOM: &str = r#"{
+  "SPDXID": "SPDXRef-DOCUMENT",
+  "creationInfo": {
+    "created": "2026-01-01T00:00:00Z",
+    "creators": [
+      "Tool: rustauto-package-release-0.4.0",
+      "Organization: RustAuto"
+    ],
+    "licenseListVersion": "3.24"
+  },
+  "dataLicense": "CC0-1.0",
+  "documentDescribes": ["SPDXRef-Package-RustAuto"],
+  "documentNamespace": "https://github.com/sungdomo/RustAuto/spdx/rustauto-0.4.0-linux-x86_64-1767225600",
+  "files": [],
+  "name": "rustauto-0.4.0-linux-x86_64",
+  "packages": [
+    {
+      "SPDXID": "SPDXRef-Package-RustAuto",
+      "copyrightText": "NOASSERTION",
+      "downloadLocation": "https://github.com/sungdomo/RustAuto",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0 OR MIT",
+      "licenseDeclared": "Apache-2.0 OR MIT",
+      "name": "RustAuto",
+      "versionInfo": "0.4.0"
+    }
+  ],
+  "relationships": [],
+  "spdxVersion": "SPDX-2.3"
+}
+"#;
+
+    #[test]
+    fn required_constants_match_release_layout() {
+        assert_eq!(REQUIRED_BINARIES.len(), 18);
+        for expected in [
+            "rustc",
+            "cargo",
+            "clang",
+            "clang++",
+            "clangd",
+            "lld",
+            "llvm-profdata",
+            "llvm-cov",
+            "rustauto-self-test",
+            "rustauto-stack-analyzer",
+            "rustauto-safety-check",
+            "cargo-rustauto-cov",
+            "rustauto-runner",
+            "clippy-driver",
+            "cargo-clippy",
+            "rustfmt",
+            "cargo-fmt",
+            "rust-analyzer-proc-macro-srv",
+        ] {
+            assert!(
+                REQUIRED_BINARIES.contains(&expected),
+                "missing binary {expected}"
+            );
+        }
+        assert_eq!(REQUIRED_LIBEXEC_BINARIES, &["rust-analyzer-proc-macro-srv"]);
+        assert_eq!(REQUIRED_RUST_SRC_FILES.len(), 4);
+        for expected in [
+            "lib/crt0.o",
+            "lib/libc.a",
+            "lib/libm.a",
+            "lib/default.ld",
+            "lib/libclang_rt.builtins.a",
+            "lib/libc++.a",
+        ] {
+            assert!(
+                REQUIRED_CLANG_MULTILIB_FILES.contains(&expected),
+                "missing multilib file {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_sbom_validates_presence_json_and_spdx_fields() {
+        let dir = unique_test_dir("sbom_validation");
+
+        let missing = check_sbom(&dir);
+        assert_eq!(missing.status, CheckStatus::Fail);
+        assert_eq!(missing.exit_code, EXIT_MANIFEST_FAILURE);
+        assert!(missing.errors[0].contains("missing SPDX SBOM"));
+
+        let sbom_path = dir.join("SBOM.spdx.json");
+        fs::write(&sbom_path, "{not-valid-json").unwrap();
+        let bad_json = check_sbom(&dir);
+        assert_eq!(bad_json.status, CheckStatus::Fail);
+        assert_eq!(bad_json.exit_code, EXIT_MANIFEST_FAILURE);
+        assert!(bad_json.errors[0].contains("invalid JSON"));
+
+        fs::write(&sbom_path, r#"{"spdxVersion": "SPDX-2.2"}"#).unwrap();
+        let bad_schema = check_sbom(&dir);
+        assert_eq!(bad_schema.status, CheckStatus::Fail);
+        assert!(bad_schema.errors.iter().any(|e| e.contains("spdxVersion")));
+        assert!(bad_schema.errors.iter().any(|e| e.contains("packages")));
+
+        fs::write(&sbom_path, SAMPLE_VALID_SBOM).unwrap();
+        let ok = check_sbom(&dir);
+        assert_eq!(ok.status, CheckStatus::Pass, "errors={:?}", ok.errors);
+        assert_eq!(ok.checked_count, 1);
+        assert!(ok.errors.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn check_compile_link_passes_skips_and_reports_exit_15_on_broken_tools() {
+        let dir = unique_test_dir("compile_link_unit");
+        let bin_dir = dir.join("bin");
+        for tool in ["rustc", "clang", "clang++", "lld"] {
+            write_exec_script(&bin_dir.join(tool), MOCK_ELF_COMPILER_SCRIPT);
+        }
+
+        let skipped = check_compile_link(&dir, true);
+        assert_eq!(skipped.status, CheckStatus::Skipped);
+        assert_eq!(skipped.exit_code, EXIT_COMPILE_LINK_FAILURE);
+        assert_eq!(skipped.checked_count, 0);
+
+        let passed = check_compile_link(&dir, false);
+        assert_eq!(
+            passed.status,
+            CheckStatus::Pass,
+            "errors={:?}",
+            passed.errors
+        );
+        assert_eq!(passed.exit_code, EXIT_COMPILE_LINK_FAILURE);
+        assert_eq!(passed.checked_count, 18);
+        assert!(passed.errors.is_empty());
+
+        // Broken lld fails with exit code 15 and remediation message.
+        write_exec_script(
+            &bin_dir.join("lld"),
+            "#!/bin/sh\necho 'lld: broken linker' >&2\nexit 1\n",
+        );
+        let lld_fail = check_compile_link(&dir, false);
+        assert_eq!(lld_fail.status, CheckStatus::Fail);
+        assert_eq!(lld_fail.exit_code, EXIT_COMPILE_LINK_FAILURE);
+        assert!(lld_fail.remediation.is_some());
+        assert!(
+            lld_fail
+                .errors
+                .iter()
+                .any(|e| e.contains("lld link") && e.contains("broken linker")),
+            "errors={:?}",
+            lld_fail.errors
+        );
+
+        // Broken rustc producing non-ELF garbage fails with exit code 15.
+        write_exec_script(&bin_dir.join("lld"), MOCK_ELF_COMPILER_SCRIPT);
+        write_exec_script(
+            &bin_dir.join("rustc"),
+            "#!/bin/sh\nout=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; prev=\"\"; continue; fi\n  if [ \"$a\" = \"-o\" ]; then prev=\"-o\"; fi\ndone\n[ -n \"$out\" ] && printf 'not-an-elf' > \"$out\"\nexit 0\n",
+        );
+        let non_elf_fail = check_compile_link(&dir, false);
+        assert_eq!(non_elf_fail.status, CheckStatus::Fail);
+        assert_eq!(non_elf_fail.exit_code, EXIT_COMPILE_LINK_FAILURE);
+        assert!(
+            non_elf_fail
+                .errors
+                .iter()
+                .any(|e| e.contains("rustc") && e.contains("too small")),
+            "errors={:?}",
+            non_elf_fail.errors
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

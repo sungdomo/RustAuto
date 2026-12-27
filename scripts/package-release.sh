@@ -24,6 +24,7 @@ if (( ${#OUT_FILES[@]} == 0 )); then
 fi
 
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "${ROOT_DIR}" log -1 --format=%ct 2>/dev/null || echo 1700000000)}"
+export SOURCE_DATE_EPOCH
 export TZ=UTC
 
 STD_TARGET_SPECS=(
@@ -196,8 +197,15 @@ Targets: ${NOSTD_TARGETS[*]}
 Std_Targets: ${STD_TARGETS[*]}
 EOF
 
+  python3 "${ROOT_DIR}/scripts/generate-sbom.py" \
+    --root "${ROOT_DIR}" \
+    --version "${VERSION}" \
+    --pkg-name "${PKG_NAME}" \
+    --source-date-epoch "${SOURCE_DATE_EPOCH}" \
+    --output "${pkg_dir}/SBOM.spdx.json"
   if (( WITH_TOOLCHAIN == 1 )); then
     cp -p "${pkg_dir}/BUILD_METADATA.txt" "${pkg_dir}/toolchain/BUILD_METADATA.txt"
+    cp -f "${pkg_dir}/SBOM.spdx.json" "${pkg_dir}/toolchain/SBOM.spdx.json"
   fi
 
   (

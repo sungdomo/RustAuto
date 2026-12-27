@@ -131,6 +131,8 @@ verify_helper_scripts "${PKG_DIR}/toolchain/scripts" "extracted toolchain"
 
 for manifest_entry in \
   "./toolchain/BUILD_METADATA.txt" \
+  "./SBOM.spdx.json" \
+  "./toolchain/SBOM.spdx.json" \
   "./toolchain/bin/rustauto-self-test" \
   "./toolchain/bin/rustauto-safety-check" \
   "./toolchain/bin/rustauto-stack-analyzer" \
@@ -285,6 +287,10 @@ bash "${PKG_DIR}/scripts/install-toolchain.sh" --verify --prefix "${INSTALL_PREF
 verify_toolchain_binaries "${INSTALL_PREFIX}/bin" "installed prefix"
 verify_toolchain_ide_assets "${INSTALL_PREFIX}" "installed prefix"
 verify_helper_scripts "${INSTALL_PREFIX}/scripts" "installed prefix"
+if [[ ! -f "${INSTALL_PREFIX}/SBOM.spdx.json" ]]; then
+  echo "ERROR: installed prefix missing ${INSTALL_PREFIX}/SBOM.spdx.json." >&2
+  exit 1
+fi
 
 echo "[test-release-tarball] Verifying staged IDE, lint, and formatting binaries..."
 "${INSTALL_PREFIX}/bin/clangd" --version >/dev/null

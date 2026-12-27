@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""Generate a deterministic SPDX 2.3 JSON SBOM for RustAuto releases."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+import tomllib
+
+LLVM_BASELINE = "llvmorg-22.1.8"
+RUST_BASELINE = "1.100.1"
+SPDX_VERSION = "SPDX-2.3"
+SPDX_DATA_LICENSE = "CC0-1.0"
+SPDX_LICENSE_LIST_VERSION = "3.24"
+DEFAULT_LICENSE = "Apache-2.0 OR MIT"
+
+
+def _sanitize_spdx_id(raw: str) -> str:
+    """Return an SPDX-2.3-compliant identifier fragment ([A-Za-z0-9.-]+)."""
+    sanitized = re.sub(r"[^A-Za-z0-9.-]+", "-", raw).strip("-")
+    return sanitized or "unknown"
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _resolve_workspace_field(
+    pkg_table: dict,
+    ws_pkg_table: dict,
+    key: str,
+    default: str,
+) -> str:
+    val = pkg_table.get(key)
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    if isinstance(val, dict) and val.get("workspace") is True:
+        ws_val = ws_pkg_table.get(key)
+        if isinstance(ws_val, str) and ws_val.strip():
+            return ws_val.strip()
+    return default
+
+
+def load_workspace_crates(root: Path) -> list[dict[str, str]]:
+    """Read workspace member crates deterministically from Cargo.toml."""
+    cargo_toml = root / "Cargo.toml"
+    data = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+    workspace = data.get("workspace", {})
+    ws_pkg = workspace.get("package", {})
+    ws_default_version = str(ws_pkg.get("version", "0.1.0"))
+    ws_default_license = str(ws_pkg.get("license", DEFAULT_LICENSE))
+
+    crates: list[dict[str, str]] = []
+    for member in sorted(workspace.get("members", [])):
+        member_toml = root / member / "Cargo.toml"
+        if not member_toml.is_file():
+            continue
+        mdata = tomllib.loads(member_toml.read_text(encoding="utf-8"))
+        pkg = mdata.get("package", {})
+        name = str(pkg.get("name") or Path(member).name)
+        version = _resolve_workspace_field(pkg, ws_pkg, "version", ws_default_version)
+        license_expr = _resolve_workspace_field(
+            pkg, ws_pkg, "license", ws_default_license
+        )
+        crates.append(
+            {
+                "name": name,
+                "version": version,
+                "license": license_expr,
+                "path": f"./{member}",
+            }
+        )
+
+    crates.sort(key=lambda c: c["name"])
+    return crates
+
+
+def load_patch_files(root: Path) -> list[dict[str, str]]:
+    """Collect sorted patches/*.patch files and their SHA-256 digests."""
+    patches_dir = root / "patches"
+    if not patches_dir.is_dir():
+        return []
+
+    patches: list[dict[str, str]] = []
+    for patch_path in sorted(patches_dir.glob("*.patch"), key=lambda p: p.name):
+        if not patch_path.is_file():
+            continue
+        patches.append(
+            {
+                "name": patch_path.name,
+                "rel_path": f"./patches/{patch_path.name}",
+                "sha256": _sha256_file(patch_path),
+            }
+        )
+    return patches
+
+
+def build_sbom_document(
+    *,
+    root: Path,
+    version: str,
+    pkg_name: str,
+    source_date_epoch: int,
+) -> dict:
+    """Build a deterministic SPDX 2.3 JSON document dictionary."""
+    created_utc = datetime.fromtimestamp(
+        source_date_epoch, tz=timezone.utc
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    doc_namespace = (
+        f"https://github.com/sungdomo/RustAuto/spdx/{pkg_name}-{source_date_epoch}"
+    )
+
+    root_spdx_id = "SPDXRef-Package-RustAuto"
+    llvm_spdx_id = "SPDXRef-Package-LLVM"
+    rust_spdx_id = "SPDXRef-Package-Rust"
+
+    packages: list[dict] = [
+        {
+            "SPDXID": root_spdx_id,
+            "name": "RustAuto",
+            "versionInfo": version,
+            "downloadLocation": "https://github.com/sungdomo/RustAuto",
+            "filesAnalyzed": False,
+            "licenseConcluded": DEFAULT_LICENSE,
+            "licenseDeclared": DEFAULT_LICENSE,
+            "copyrightText": "NOASSERTION",
+            "supplier": "Organization: RustAuto",
+        },
+        {
+            "SPDXID": llvm_spdx_id,
+            "name": "llvm-project",
+            "versionInfo": LLVM_BASELINE,
+            "downloadLocation": (
+                f"https://github.com/llvm/llvm-project/releases/tag/{LLVM_BASELINE}"
+            ),
+            "filesAnalyzed": False,
+            "licenseConcluded": "Apache-2.0 WITH LLVM-exception",
+            "licenseDeclared": "Apache-2.0 WITH LLVM-exception",
+            "copyrightText": "NOASSERTION",
+            "supplier": "Organization: LLVM Project",
+        },
+        {
+            "SPDXID": rust_spdx_id,
+            "name": "rust",
+            "versionInfo": RUST_BASELINE,
+            "downloadLocation": (
+                f"https://github.com/rust-lang/rust/releases/tag/{RUST_BASELINE}"
+            ),
+            "filesAnalyzed": False,
+            "licenseConcluded": DEFAULT_LICENSE,
+            "licenseDeclared": DEFAULT_LICENSE,
+            "copyrightText": "NOASSERTION",
+            "supplier": "Organization: The Rust Project Developers",
+        },
+    ]
+
+    relationships: list[dict[str, str]] = [
+        {
+            "spdxElementId": "SPDXRef-DOCUMENT",
+            "relationshipType": "DESCRIBES",
+            "relatedSpdxElement": root_spdx_id,
+        },
+        {
+            "spdxElementId": root_spdx_id,
+            "relationshipType": "DEPENDS_ON",
+            "relatedSpdxElement": llvm_spdx_id,
+        },
+        {
+            "spdxElementId": root_spdx_id,
+            "relationshipType": "DEPENDS_ON",
+            "relatedSpdxElement": rust_spdx_id,
+        },
+    ]
+
+    for crate in load_workspace_crates(root):
+        crate_id = f"SPDXRef-Package-Crate-{_sanitize_spdx_id(crate['name'])}"
+        packages.append(
+            {
+                "SPDXID": crate_id,
+                "name": crate["name"],
+                "versionInfo": crate["version"],
+                "downloadLocation": "NOASSERTION",
+                "filesAnalyzed": False,
+                "licenseConcluded": crate["license"],
+                "licenseDeclared": crate["license"],
+                "copyrightText": "NOASSERTION",
+                "supplier": "Organization: RustAuto",
+            }
+        )
+        relationships.append(
+            {
+                "spdxElementId": root_spdx_id,
+                "relationshipType": "CONTAINS",
+                "relatedSpdxElement": crate_id,
+            }
+        )
+
+    files: list[dict] = []
+    for patch in load_patch_files(root):
+        file_id = f"SPDXRef-File-Patch-{_sanitize_spdx_id(patch['name'])}"
+        files.append(
+            {
+                "SPDXID": file_id,
+                "fileName": patch["rel_path"],
+                "checksums": [
+                    {
+                        "algorithm": "SHA256",
+                        "checksumValue": patch["sha256"],
+                    }
+                ],
+                "licenseConcluded": DEFAULT_LICENSE,
+                "licenseInfoInFiles": ["NOASSERTION"],
+                "copyrightText": "NOASSERTION",
+            }
+        )
+        lower_name = patch["name"].lower()
+        if lower_name.startswith("llvm"):
+            target_pkg = llvm_spdx_id
+        elif lower_name.startswith("rust"):
+            target_pkg = rust_spdx_id
+        else:
+            target_pkg = root_spdx_id
+        relationships.append(
+            {
+                "spdxElementId": file_id,
+                "relationshipType": "PATCH_APPLIED",
+                "relatedSpdxElement": target_pkg,
+            }
+        )
+
+    return {
+        "spdxVersion": SPDX_VERSION,
+        "dataLicense": SPDX_DATA_LICENSE,
+        "SPDXID": "SPDXRef-DOCUMENT",
+        "name": pkg_name,
+        "documentNamespace": doc_namespace,
+        "creationInfo": {
+            "created": created_utc,
+            "creators": [
+                f"Tool: rustauto-package-release-{version}",
+                "Organization: RustAuto",
+            ],
+            "licenseListVersion": SPDX_LICENSE_LIST_VERSION,
+        },
+        "documentDescribes": [root_spdx_id],
+        "packages": packages,
+        "files": files,
+        "relationships": relationships,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Generate a deterministic SPDX 2.3 JSON SBOM for RustAuto."
+    )
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent,
+        help="RustAuto repository root containing Cargo.toml and patches/",
+    )
+    parser.add_argument(
+        "--version",
+        default="0.4.0",
+        help="RustAuto release version (default: 0.4.0)",
+    )
+    parser.add_argument(
+        "--pkg-name",
+        default="",
+        help="Release package name (default: rustauto-<version>-linux-x86_64)",
+    )
+    parser.add_argument(
+        "--source-date-epoch",
+        type=int,
+        required=True,
+        help="Deterministic UNIX epoch timestamp (SOURCE_DATE_EPOCH)",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="Destination path for SBOM.spdx.json",
+    )
+    args = parser.parse_args(argv)
+
+    pkg_name = args.pkg_name or f"rustauto-{args.version}-linux-x86_64"
+    doc = build_sbom_document(
+        root=args.root.resolve(),
+        version=args.version,
+        pkg_name=pkg_name,
+        source_date_epoch=args.source_date_epoch,
+    )
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    rendered = json.dumps(doc, indent=2, sort_keys=True) + "\n"
+    args.output.write_text(rendered, encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
