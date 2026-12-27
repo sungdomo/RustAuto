@@ -36,6 +36,9 @@ ELF32_SHDR_SIZE = 40
 ELF32_SYM_SIZE = 16
 ELF32_REL_SIZE = 8
 
+ELF32_ADDR_LIMIT = 0x1_0000_0000
+MAX_PADDR_RANGE_BYTES = 64 * 1024 * 1024  # 64 MiB
+
 # Explicit target RAM profiles: each maps a profile name to allowed (lo, hi)
 # half-open address windows [lo, hi).
 TC4D9_PSPR0_RANGE = (0x70100000, 0x70110000)
@@ -394,17 +397,43 @@ class Elf32:
             sizes[sh.name] = sizes.get(sh.name, 0) + sh.sh_size
         return sizes
 
-    def read_paddr_range(self, start: int, end: int, *, fill: int = 0xFF) -> bytes:
+    def read_paddr_range(
+        self,
+        start: int,
+        end: int,
+        *,
+        fill: int = 0xFF,
+        max_length: int = MAX_PADDR_RANGE_BYTES,
+    ) -> bytes:
         """Reconstruct contiguous bytes for physical/load address range [start, end).
 
         Overlays all PT_LOAD file payloads by ``p_paddr``; uncovered gaps are
         filled with ``fill`` (0..255, default 0xFF for erased NOR flash).
+        Enforces a 32-bit upper address limit (``0x1_0000_0000``) and a maximum
+        span of ``max_length`` bytes (default ``MAX_PADDR_RANGE_BYTES``) before
+        allocating memory.
         """
+        if isinstance(start, bool) or not isinstance(start, int) or isinstance(end, bool) or not isinstance(end, int):
+            raise ValueError(f"Address range bounds must be integers, got start={start!r}, end={end!r}")
+        if isinstance(fill, bool) or not isinstance(fill, int):
+            raise ValueError(f"Fill byte must be an integer in 0..255, got {fill!r}")
+        if isinstance(max_length, bool) or not isinstance(max_length, int) or max_length < 0:
+            raise ValueError(f"max_length must be a non-negative integer, got {max_length!r}")
         if start < 0 or end < start:
             raise ValueError(f"Invalid address range: 0x{start:08x}..0x{end:08x}")
+        if end > ELF32_ADDR_LIMIT:
+            raise ValueError(
+                f"Address range 0x{start:08x}..0x{end:08x} exceeds 32-bit address space "
+                f"(0x{ELF32_ADDR_LIMIT:08x})"
+            )
         if not (0 <= fill <= 0xFF):
             raise ValueError(f"Fill byte must be in 0..255, got {fill}")
         length = end - start
+        if length > max_length:
+            raise ValueError(
+                f"Address range 0x{start:08x}..0x{end:08x} ({length} bytes) exceeds "
+                f"maximum allowed span ({max_length} bytes)"
+            )
         buf = bytearray([fill]) * length
         for ph in self.program_headers():
             if ph.p_type != PT_LOAD or ph.p_filesz == 0:
@@ -505,7 +534,7 @@ def compute_crc(algorithm: str, data: bytes) -> tuple[int, int]:
 
 
 def _resolve_manifest_addr(elf: Elf32, spec: int | str, field_name: str) -> int:
-    if isinstance(spec, int):
+    if isinstance(spec, int) and not isinstance(spec, bool):
         return spec
     if isinstance(spec, str):
         s = spec.strip()
@@ -522,6 +551,7 @@ def patch_elf32_crcs(
     *,
     path: str | None = None,
     verify_only: bool = False,
+    max_range_bytes: int = MAX_PADDR_RANGE_BYTES,
 ) -> tuple[bytes, list[dict[str, object]]]:
     """Compute and patch (or verify) all checksum entries described by ``manifest``.
 
@@ -551,7 +581,15 @@ def patch_elf32_crcs(
 
         start_addr = _resolve_manifest_addr(elf, entry["start"], "start")  # type: ignore[arg-type]
         end_addr = _resolve_manifest_addr(elf, entry["end"], "end")  # type: ignore[arg-type]
-        fill = int(entry.get("fill", 0xFF))  # type: ignore[arg-type]
+        raw_fill = entry.get("fill", 0xFF)
+        if isinstance(raw_fill, bool):
+            raise ValueError(f"Invalid fill byte {raw_fill!r} for checksum {name!r}")
+        if isinstance(raw_fill, int):
+            fill = raw_fill
+        elif isinstance(raw_fill, str):
+            fill = int(raw_fill.strip(), 0)
+        else:
+            raise ValueError(f"Invalid fill byte {raw_fill!r} for checksum {name!r}")
         byteorder = str(entry.get("byteorder", "little")).strip().lower()
         if byteorder not in ("little", "big"):
             raise ValueError(f"Invalid byteorder {byteorder!r} for checksum {name!r}")
@@ -563,7 +601,12 @@ def patch_elf32_crcs(
         sym_addr = elf.find_symbol(symbol)
         file_off = elf.addr_to_file_offset(sym_addr, slot_bytes)
 
-        region = elf.read_paddr_range(start_addr, end_addr, fill=fill)
+        region = elf.read_paddr_range(
+            start_addr,
+            end_addr,
+            fill=fill,
+            max_length=max_range_bytes,
+        )
         if exclude_self:
             ov_lo = max(start_addr, sym_addr)
             ov_hi = min(end_addr, sym_addr + slot_bytes)
@@ -799,6 +842,7 @@ def _cmd_patch_crc(args: argparse.Namespace) -> int:
         manifest,
         path=str(elf_path),
         verify_only=args.verify,
+        max_range_bytes=args.max_range_bytes,
     )
     if not args.verify:
         out_path = Path(args.output) if args.output else elf_path
@@ -920,6 +964,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--verify",
         action="store_true",
         help="Verify existing ELF checksum slots match manifest without modifying the file",
+    )
+    p_crc.add_argument(
+        "--max-range-bytes",
+        type=_parse_int,
+        default=MAX_PADDR_RANGE_BYTES,
+        help=(
+            f"Maximum physical address span in bytes allowed per checksum range "
+            f"(default: {MAX_PADDR_RANGE_BYTES})"
+        ),
     )
     p_crc.set_defaults(func=_cmd_patch_crc)
 

@@ -1154,6 +1154,208 @@ class TestElf32CrcPatching(unittest.TestCase):
             self.assertEqual(proc_inplace.returncode, 0, msg=proc_inplace.stderr)
             self.assertEqual(elf_in.read_bytes(), patched)
 
+    def test_read_paddr_range_bounds_and_edge_cases(self) -> None:
+        top_base = 0xFFFF_FFF0
+        top_payload = b"\x11\x22\x33\x44"
+        raw_elf = build_synthetic_elf32(
+            e_entry=top_base,
+            segments=[(elf32_util.PT_LOAD, top_base, top_payload, len(top_payload))],
+        )
+        elf = elf32_util.parse_elf32_bytes(raw_elf)
+
+        # Empty 0-byte range is valid (including at the 32-bit ceiling).
+        self.assertEqual(elf.read_paddr_range(0x8000_0000, 0x8000_0000), b"")
+        self.assertEqual(elf.read_paddr_range(0x1_0000_0000, 0x1_0000_0000), b"")
+
+        # Exact 32-bit upper boundary (end == 0x1_0000_0000) succeeds when within max_length.
+        data = elf.read_paddr_range(top_base, 0x1_0000_0000, fill=0xAA)
+        self.assertEqual(len(data), 16)
+        self.assertEqual(data[:4], top_payload)
+        self.assertEqual(data[4:], b"\xaa" * 12)
+
+        # Wide 4 GiB span fails fast with ValueError without allocating gigabytes of RAM.
+        with self.assertRaisesRegex(ValueError, "exceeds maximum allowed span"):
+            elf.read_paddr_range(0x0000_0000, 0xFFFF_FFFF)
+
+        # Exceeding 32-bit address space is rejected even for small spans.
+        with self.assertRaisesRegex(ValueError, "32-bit address space"):
+            elf.read_paddr_range(0xFFFF_FFF0, 0x1_0000_0001)
+
+        # Default and custom max_length bounds are enforced.
+        with self.assertRaisesRegex(ValueError, "exceeds maximum allowed span"):
+            elf.read_paddr_range(0x8000_0000, 0x8000_0000 + elf32_util.MAX_PADDR_RANGE_BYTES + 1)
+        with self.assertRaisesRegex(ValueError, "exceeds maximum allowed span"):
+            elf.read_paddr_range(0x8000_0000, 0x8000_0000 + 17, max_length=16)
+        self.assertEqual(len(elf.read_paddr_range(top_base, top_base + 16, max_length=16)), 16)
+
+        # Negative and non-integer / boolean inputs raise ValueError.
+        for bad_args in (
+            (-1, 0),
+            (0x8000_0010, 0x8000_0000),
+            (True, 4),
+            (0, False),
+            (0.0, 4),
+        ):
+            with self.subTest(bad_args=bad_args):
+                with self.assertRaises(ValueError):
+                    elf.read_paddr_range(*bad_args)  # type: ignore[arg-type]
+
+        for bad_max in (-1, True, 16.5, "16"):
+            with self.subTest(bad_max=bad_max):
+                with self.assertRaises(ValueError):
+                    elf.read_paddr_range(top_base, top_base + 4, max_length=bad_max)  # type: ignore[arg-type]
+
+        for bad_fill in (-1, 256, True, "0xff"):
+            with self.subTest(bad_fill=bad_fill):
+                with self.assertRaises(ValueError):
+                    elf.read_paddr_range(top_base, top_base + 4, fill=bad_fill)  # type: ignore[arg-type]
+
+    def test_patch_crc_rejects_oversized_and_invalid_ranges(self) -> None:
+        import json
+
+        base = 0x8000_0000
+        payload = b"123456789" + b"\x00" * 7
+        raw_elf = build_synthetic_elf32(
+            e_entry=base,
+            segments=[(elf32_util.PT_LOAD, base, payload, len(payload))],
+            symbols=[
+                ("__RANGE_START", 0x0000_0000, 0),
+                ("__RANGE_END", 0xFFFF_FFFF, 0),
+                ("__CRC32_SLOT", base + 12, 4),
+            ],
+        )
+
+        def make_manifest(start: object, end: object, fill: object = 0xFF) -> dict[str, object]:
+            return {
+                "version": 1,
+                "checksums": [
+                    {
+                        "name": "bad_range",
+                        "symbol": "__CRC32_SLOT",
+                        "algorithm": "crc32",
+                        "start": start,
+                        "end": end,
+                        "fill": fill,
+                    }
+                ],
+            }
+
+        # Wide symbol range (0x00000000..0xFFFFFFFF) fails cleanly with ValueError.
+        with self.assertRaisesRegex(ValueError, "exceeds maximum allowed span"):
+            elf32_util.patch_elf32_crcs(
+                raw_elf,
+                make_manifest("__RANGE_START", "__RANGE_END"),
+                verify_only=True,
+            )
+
+        # Oversized literal manifest span fails cleanly with ValueError.
+        with self.assertRaisesRegex(ValueError, "exceeds maximum allowed span"):
+            elf32_util.patch_elf32_crcs(
+                raw_elf,
+                make_manifest(base, base + elf32_util.MAX_PADDR_RANGE_BYTES + 1),
+            )
+
+        # Values above 0x1_0000_0000 fail cleanly with ValueError.
+        with self.assertRaisesRegex(ValueError, "32-bit address space"):
+            elf32_util.patch_elf32_crcs(
+                raw_elf,
+                make_manifest(0xFFFF_FF00, 0x1_0000_0001),
+            )
+
+        # Negative and non-integer manifest inputs fail cleanly with ValueError.
+        for bad_start, bad_end, bad_fill in (
+            (-16, base, 0xFF),
+            ("-0x10", base, 0xFF),
+            (True, base + 4, 0xFF),
+            (base, False, 0xFF),
+            (None, base + 4, 0xFF),
+            (1.5, base + 4, 0xFF),
+            (base, base + 4, True),
+            (base, base + 4, None),
+        ):
+            with self.subTest(start=bad_start, end=bad_end, fill=bad_fill):
+                with self.assertRaises(ValueError):
+                    elf32_util.patch_elf32_crcs(
+                        raw_elf,
+                        make_manifest(bad_start, bad_end, bad_fill),
+                    )
+
+        # Explicit opt-in max_range_bytes controls allowed span size.
+        small_manifest = make_manifest(base, base + 9)
+        with self.assertRaisesRegex(ValueError, "exceeds maximum allowed span"):
+            elf32_util.patch_elf32_crcs(raw_elf, small_manifest, max_range_bytes=8)
+        patched, results = elf32_util.patch_elf32_crcs(raw_elf, small_manifest, max_range_bytes=9)
+        self.assertEqual(results[0]["crc"], 0xCBF43926)
+
+        # CLI patch-crc rejects wide symbol range with ERROR: and exit code 1 (no MemoryError).
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            elf_p = td_p / "tiny_wide.elf"
+            man_wide = td_p / "manifest_wide.json"
+            man_small = td_p / "manifest_small.json"
+            elf_p.write_bytes(raw_elf)
+            man_wide.write_text(
+                json.dumps(make_manifest("__RANGE_START", "__RANGE_END")),
+                encoding="utf-8",
+            )
+            man_small.write_text(json.dumps(small_manifest), encoding="utf-8")
+
+            proc_wide = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "elf32_util.py"),
+                    "patch-crc",
+                    str(elf_p),
+                    "--manifest",
+                    str(man_wide),
+                    "--verify",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_wide.returncode, 1)
+            self.assertIn("ERROR:", proc_wide.stderr)
+            self.assertNotIn("MemoryError", proc_wide.stderr)
+            self.assertNotIn("Traceback", proc_wide.stderr)
+
+            # CLI --max-range-bytes enforces explicit custom limits.
+            proc_tight = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "elf32_util.py"),
+                    "patch-crc",
+                    str(elf_p),
+                    "--manifest",
+                    str(man_small),
+                    "--max-range-bytes",
+                    "8",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_tight.returncode, 1)
+            self.assertIn("ERROR:", proc_tight.stderr)
+
+            proc_ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "elf32_util.py"),
+                    "patch-crc",
+                    str(elf_p),
+                    "--manifest",
+                    str(man_small),
+                    "--max-range-bytes",
+                    "9",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_ok.returncode, 0, msg=proc_ok.stderr)
+            self.assertEqual(elf_p.read_bytes(), patched)
+
 
 if __name__ == "__main__":
     unittest.main()
