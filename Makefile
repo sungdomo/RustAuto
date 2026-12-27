@@ -142,10 +142,12 @@ test-c-runtime-host: ## Build and run host C runtime allocator and RTT console t
 		-D__assert_fail=ra_assert_fail -D__errno_location=ra_errno_location \
 		-D__rustauto_crt_start=ra_crt_start \
 		-c runtime/c/src/crt_start.c -o build/c-runtime-host/crt_start.o
-	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdio_rtt_test.c build/c-runtime-host/stdio.o build/c-runtime-host/crt_start.o -lm -o build/c-runtime-host/stdio_rtt_test
+	$(HOST_CC) -O2 -Wall -Werror -pthread tests/runtime/stdio_rtt_test.c build/c-runtime-host/stdio.o build/c-runtime-host/crt_start.o -lm -o build/c-runtime-host/stdio_rtt_test
 	build/c-runtime-host/stdio_rtt_test
 	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdio_rtt_override_test.c build/c-runtime-host/stdio.o -lm -o build/c-runtime-host/stdio_rtt_override_test
 	build/c-runtime-host/stdio_rtt_override_test
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdio_rtt_write_override_test.c build/c-runtime-host/stdio.o -lm -o build/c-runtime-host/stdio_rtt_write_override_test
+	build/c-runtime-host/stdio_rtt_write_override_test
 	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-DRUSTAUTO_LOCK_TEST_HOOKS \
 		-Dmalloc=ra_malloc -Dcalloc=ra_calloc -Drealloc=ra_realloc -Dfree=ra_free \

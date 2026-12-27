@@ -7,7 +7,7 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 unsafe extern "C" {
-    fn _rustauto_putc(c: i32) -> i32;
+    fn _rustauto_write(buf: *const u8, len: usize) -> usize;
     fn _halt() -> !;
 }
 
@@ -15,10 +15,10 @@ struct RttConsole;
 
 impl Write for RttConsole {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        for &b in s.as_bytes() {
-            // SAFETY: `_rustauto_putc` is a C runtime/BSP hook that writes one byte to the console.
+        if !s.is_empty() {
+            // SAFETY: `_rustauto_write` is a C runtime/BSP hook that writes a byte slice to the console.
             unsafe {
-                _rustauto_putc(i32::from(b));
+                _rustauto_write(s.as_ptr(), s.len());
             }
         }
         Ok(())

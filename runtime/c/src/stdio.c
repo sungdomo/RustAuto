@@ -9,12 +9,22 @@ typedef struct {
   char *buf;
   size_t size;
   size_t pos;
-  int (*emit)(int);
+  size_t chunk_len;
+  size_t (*flush)(const char *, size_t);
 } OutBuf;
 
+static void out_flush(OutBuf *o) {
+  if (o->flush && o->chunk_len > 0u) {
+    o->flush(o->buf, o->chunk_len);
+    o->chunk_len = 0u;
+  }
+}
+
 static void out_ch(OutBuf *o, char ch) {
-  if (o->emit) {
-    o->emit((unsigned char)ch);
+  if (o->flush) {
+    o->buf[o->chunk_len++] = ch;
+    if (o->chunk_len == o->size)
+      out_flush(o);
   } else if (o->pos + 1u < o->size) {
     o->buf[o->pos] = ch;
   }
@@ -349,7 +359,7 @@ static int vformat_out(OutBuf *op, const char *fmt, va_list ap) {
 }
 
 int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
-  OutBuf o = {buf, size, 0u, NULL};
+  OutBuf o = {buf, size, 0u, 0u, NULL};
   int ret = vformat_out(&o, fmt, ap);
   if (size > 0u) {
     size_t term = (o.pos < size) ? o.pos : (size - 1u);
@@ -379,8 +389,11 @@ int sprintf(char *buf, const char *fmt, ...) {
 }
 
 int vprintf(const char *fmt, va_list ap) {
-  OutBuf o = {NULL, 0u, 0u, _rustauto_putc};
-  return vformat_out(&o, fmt, ap);
+  char chunk[128];
+  OutBuf o = {chunk, sizeof(chunk), 0u, 0u, _rustauto_write};
+  int ret = vformat_out(&o, fmt, ap);
+  out_flush(&o);
+  return ret;
 }
 
 int printf(const char *fmt, ...) {
@@ -418,7 +431,7 @@ SEGGER_RTT_CB _SEGGER_RTT = {
     },
 };
 
-__attribute__((weak)) int _rustauto_putc(int c) {
+static int rtt_putc_default(int c) {
   unsigned char byte = (unsigned char)(c & 0xFF);
   uint32_t irq_state = rustauto_spin_lock_irqsave(&g_rtt_lock);
 
@@ -450,15 +463,87 @@ __attribute__((weak)) int _rustauto_putc(int c) {
   return (int)byte;
 }
 
+__attribute__((weak, alias("rtt_putc_default"))) int _rustauto_putc(int c);
+
+/* Opaque volatile pointers prevent compiler optimization or LTO from folding the weak check. */
+static int (*const volatile g_rtt_putc_cur)(int) = _rustauto_putc;
+static int (*const volatile g_rtt_putc_def)(int) = rtt_putc_default;
+
+static inline int rustauto_putc_is_overridden(void) {
+  return g_rtt_putc_cur != g_rtt_putc_def;
+}
+
+__attribute__((weak)) size_t _rustauto_write(const char *buf, size_t len) {
+  if (!buf || len == 0u)
+    return 0u;
+
+  if (rustauto_putc_is_overridden()) {
+    for (size_t i = 0u; i < len; ++i) {
+      if (_rustauto_putc((unsigned char)buf[i]) == EOF)
+        return i;
+    }
+    return len;
+  }
+
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_rtt_lock);
+
+  SEGGER_RTT_BUFFER_UP *up = &_SEGGER_RTT.aUp[0];
+  uint32_t size = up->SizeOfBuffer;
+  if (size > 1u && up->pBuffer != NULL) {
+    uint32_t wr = __atomic_load_n(&up->WrOff, __ATOMIC_RELAXED);
+    uint32_t rd = __atomic_load_n(&up->RdOff, __ATOMIC_ACQUIRE);
+    if (wr >= size)
+      wr = 0u;
+    if (rd >= size)
+      rd = 0u;
+
+    uint32_t cap = size - 1u;
+    uint32_t used = (wr >= rd) ? (wr - rd) : (size - rd + wr);
+    uint32_t free_space = cap - used;
+    uint32_t n = (len < (size_t)free_space) ? (uint32_t)len : free_space;
+    /* SEGGER_RTT_MODE_NO_BLOCK_SKIP (Flags == 0): host owns RdOff, so drop
+     * excess incoming bytes rather than mutating RdOff. */
+    if (len > (size_t)n)
+      _rustauto_rtt_dropped += (uint32_t)(len - (size_t)n);
+
+    if (n > 0u) {
+      uint32_t tail = size - wr;
+      uint32_t first = (n < tail) ? n : tail;
+      memcpy(up->pBuffer + wr, buf, first);
+      uint32_t second = n - first;
+      if (second > 0u)
+        memcpy(up->pBuffer, buf + first, second);
+
+      uint32_t new_wr = wr + n;
+      if (new_wr >= size)
+        new_wr -= size;
+      __atomic_store_n(&up->WrOff, new_wr, __ATOMIC_RELEASE);
+    }
+  }
+
+  rustauto_spin_unlock_irqrestore(&g_rtt_lock, irq_state);
+  return len;
+}
+
 int putchar(int c) { return _rustauto_putc(c); }
 
 int puts(const char *s) {
   if (!s)
     return EOF;
-  while (*s != '\0') {
-    if (_rustauto_putc((unsigned char)*s) == EOF)
+  size_t len = strlen(s);
+  char tmp[128];
+  if (len < sizeof(tmp)) {
+    if (len > 0u)
+      memcpy(tmp, s, len);
+    tmp[len] = '\n';
+    if (_rustauto_write(tmp, len + 1u) < len + 1u)
       return EOF;
-    ++s;
+    return '\n';
   }
-  return _rustauto_putc('\n');
+  if (_rustauto_write(s, len) < len)
+    return EOF;
+  char nl = '\n';
+  if (_rustauto_write(&nl, 1u) < 1u)
+    return EOF;
+  return '\n';
 }

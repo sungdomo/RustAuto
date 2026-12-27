@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <pthread.h>
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -25,6 +26,7 @@ typedef struct {
 extern HostRttCb _SEGGER_RTT;
 extern volatile uint32_t _rustauto_rtt_dropped;
 extern int _rustauto_putc(int c);
+extern size_t _rustauto_write(const char *buf, size_t len);
 extern int ra_putchar(int c);
 extern int ra_puts(const char *s);
 extern int ra_printf(const char *fmt, ...);
@@ -140,10 +142,184 @@ static void test_assert_fail_emits_location(void) {
   assert(strcmp(out, "Assertion failed: x > 0, file foo.c, line 123, function check_x\n") == 0);
 }
 
+static void reset_rtt_state(uint32_t rd, uint32_t wr) {
+  HostRttUp *up = &_SEGGER_RTT.aUp[0];
+  uint32_t size = up->SizeOfBuffer;
+  for (uint32_t i = 0u; i < size; ++i)
+    up->pBuffer[i] = (char)('a' + (i % 26u));
+  up->RdOff = rd;
+  up->WrOff = wr;
+}
+
+static void check_write_parity_case(uint32_t init_rd, uint32_t init_wr, size_t write_len) {
+  char payload[4200];
+  assert(write_len <= sizeof(payload));
+  for (size_t i = 0u; i < write_len; ++i)
+    payload[i] = (char)(33 + (int)((i * 31u + init_wr) % 90u));
+
+  /* Reference run via per-byte _rustauto_putc. */
+  reset_rtt_state(init_rd, init_wr);
+  for (size_t i = 0u; i < write_len; ++i)
+    assert(_rustauto_putc((unsigned char)payload[i]) == (unsigned char)payload[i]);
+  uint32_t exp_wr = _SEGGER_RTT.aUp[0].WrOff;
+  uint32_t exp_rd = _SEGGER_RTT.aUp[0].RdOff;
+  char exp_out[2048];
+  size_t exp_got = drain_rtt(exp_out, sizeof(exp_out));
+
+  /* Batched run via _rustauto_write from identical initial state. */
+  reset_rtt_state(init_rd, init_wr);
+  size_t ret = _rustauto_write(payload, write_len);
+  assert(ret == write_len);
+  uint32_t act_wr = _SEGGER_RTT.aUp[0].WrOff;
+  uint32_t act_rd = _SEGGER_RTT.aUp[0].RdOff;
+  char act_out[2048];
+  size_t act_got = drain_rtt(act_out, sizeof(act_out));
+
+  assert(act_wr == exp_wr);
+  assert(act_rd == exp_rd);
+  assert(act_got == exp_got);
+  assert(memcmp(act_out, exp_out, act_got) == 0);
+}
+
+static void test_rustauto_write_parity_with_putc(void) {
+  const uint32_t size = _SEGGER_RTT.aUp[0].SizeOfBuffer;
+  const uint32_t cap = size - 1u;
+
+  /* NULL / zero-length writes must be no-ops. */
+  reset_rtt_state(17u, 42u);
+  assert(_rustauto_write(NULL, 16u) == 0u);
+  assert(_rustauto_write("abc", 0u) == 0u);
+  assert(_SEGGER_RTT.aUp[0].RdOff == 17u);
+  assert(_SEGGER_RTT.aUp[0].WrOff == 42u);
+
+  /* Zero-length, partial, wrap-around, exact-capacity, overflow-by-1, partial-full drop, multi-buffer overflow. */
+  check_write_parity_case(0u, 0u, 0u);
+  check_write_parity_case(0u, 0u, 1u);
+  check_write_parity_case(0u, 0u, 64u);
+  check_write_parity_case(10u, 50u, 100u);
+  check_write_parity_case(900u, 990u, 100u);
+  check_write_parity_case(0u, 0u, cap);
+  check_write_parity_case(333u, 333u, cap);
+  check_write_parity_case(0u, 0u, size);
+  check_write_parity_case(500u, 500u, size);
+  check_write_parity_case(20u, 900u, 200u);
+  check_write_parity_case(950u, 100u, 900u);
+  check_write_parity_case(1000u, 999u, 50u);
+  check_write_parity_case(0u, 0u, (size_t)size * 3u + 73u);
+  check_write_parity_case(777u, 999u, (size_t)size * 4u + 19u);
+  check_write_parity_case(0u, cap, (size_t)size * 2u);
+}
+
+static void test_vprintf_and_puts_batched(void) {
+  reset_rtt_state(0u, 0u);
+  assert(ra_puts(NULL) == EOF);
+
+  /* Long formatted string (> 128B stack chunk) exercises multiple flushes + remainder. */
+  char long_str[300];
+  for (size_t i = 0u; i < sizeof(long_str) - 1u; ++i)
+    long_str[i] = (char)('0' + (i % 10u));
+  long_str[sizeof(long_str) - 1u] = '\0';
+
+  int n = ra_printf("[%s]", long_str);
+  assert(n == (int)(sizeof(long_str) - 1u + 2u));
+
+  char out[512];
+  size_t got = drain_rtt(out, sizeof(out));
+  assert(got == (size_t)n);
+  assert(out[0] == '[');
+  assert(memcmp(out + 1, long_str, sizeof(long_str) - 1u) == 0);
+  assert(out[got - 1u] == ']');
+
+  /* Long puts (> 128B) and short puts. */
+  assert(ra_puts(long_str) == '\n');
+  got = drain_rtt(out, sizeof(out));
+  assert(got == sizeof(long_str));
+  assert(memcmp(out, long_str, sizeof(long_str) - 1u) == 0);
+  assert(out[got - 1u] == '\n');
+
+  assert(ra_puts("short") == '\n');
+  got = drain_rtt(out, sizeof(out));
+  assert(got == 6u);
+  assert(strcmp(out, "short\n") == 0);
+}
+
+#define CONC_THREADS 4u
+#define CONC_CHUNKS_PER_THREAD 15u
+#define CONC_CHUNK_LEN 16u
+#define CONC_ROUNDS 50u
+
+typedef struct {
+  unsigned int tid;
+  pthread_barrier_t *start_barrier;
+  pthread_barrier_t *end_barrier;
+} ConcArg;
+
+static void *conc_writer_thread(void *arg) {
+  ConcArg *ca = (ConcArg *)arg;
+  char chunk[CONC_CHUNK_LEN];
+  memset(chunk, (int)('A' + ca->tid), sizeof(chunk));
+
+  for (unsigned int r = 0u; r < CONC_ROUNDS; ++r) {
+    pthread_barrier_wait(ca->start_barrier);
+    for (unsigned int c = 0u; c < CONC_CHUNKS_PER_THREAD; ++c)
+      assert(_rustauto_write(chunk, sizeof(chunk)) == sizeof(chunk));
+    pthread_barrier_wait(ca->end_barrier);
+  }
+  return NULL;
+}
+
+static void test_rustauto_write_concurrent_chunk_integrity(void) {
+  pthread_barrier_t start_barrier;
+  pthread_barrier_t end_barrier;
+  assert(pthread_barrier_init(&start_barrier, NULL, CONC_THREADS + 1u) == 0);
+  assert(pthread_barrier_init(&end_barrier, NULL, CONC_THREADS + 1u) == 0);
+
+  pthread_t threads[CONC_THREADS];
+  ConcArg args[CONC_THREADS];
+  for (unsigned int t = 0u; t < CONC_THREADS; ++t) {
+    args[t].tid = t;
+    args[t].start_barrier = &start_barrier;
+    args[t].end_barrier = &end_barrier;
+    assert(pthread_create(&threads[t], NULL, conc_writer_thread, &args[t]) == 0);
+  }
+
+  const size_t expected_total = CONC_THREADS * CONC_CHUNKS_PER_THREAD * CONC_CHUNK_LEN;
+  char out[1024];
+
+  for (unsigned int r = 0u; r < CONC_ROUNDS; ++r) {
+    reset_rtt_state(0u, 0u);
+    pthread_barrier_wait(&start_barrier);
+    pthread_barrier_wait(&end_barrier);
+
+    size_t got = drain_rtt(out, sizeof(out));
+    assert(got == expected_total);
+
+    size_t counts[CONC_THREADS] = {0u};
+    for (size_t off = 0u; off < got; off += CONC_CHUNK_LEN) {
+      char tag = out[off];
+      assert(tag >= 'A' && tag < (char)('A' + CONC_THREADS));
+      for (size_t j = 1u; j < CONC_CHUNK_LEN; ++j)
+        assert(out[off + j] == tag);
+      counts[(unsigned int)(tag - 'A')] += CONC_CHUNK_LEN;
+    }
+    for (unsigned int t = 0u; t < CONC_THREADS; ++t)
+      assert(counts[t] == CONC_CHUNKS_PER_THREAD * CONC_CHUNK_LEN);
+  }
+
+  for (unsigned int t = 0u; t < CONC_THREADS; ++t)
+    assert(pthread_join(threads[t], NULL) == 0);
+
+  pthread_barrier_destroy(&start_barrier);
+  pthread_barrier_destroy(&end_barrier);
+}
+
 int main(void) {
   test_rtt_header_and_printf();
   test_rtt_nonblocking_skip_on_full();
   test_assert_fail_emits_location();
+  test_rustauto_write_parity_with_putc();
+  test_vprintf_and_puts_batched();
+  test_rustauto_write_concurrent_chunk_integrity();
   printf("stdio_rtt_test: PASS\n");
   return 0;
 }

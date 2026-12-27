@@ -75,35 +75,36 @@ __attribute__((weak)) void abort(void) { _Exit(134); }
 static void assert_puts(const char *s) {
   if (!s)
     s = "(unknown)";
-  while (*s != '\0') {
-    _rustauto_putc((unsigned char)*s);
-    ++s;
-  }
+  size_t len = 0u;
+  while (s[len] != '\0')
+    ++len;
+  if (len > 0u)
+    _rustauto_write(s, len);
 }
 
 static void assert_put_int(int v) {
   char buf[16];
+  size_t pos = sizeof(buf);
   unsigned int u;
-  int n = 0;
-  if (v < 0) {
-    _rustauto_putc('-');
+  int neg = (v < 0);
+  if (neg)
     u = (unsigned int)(-(v + 1)) + 1u;
-  } else {
+  else
     u = (unsigned int)v;
-  }
+
   if (u == 0u) {
-    _rustauto_putc('0');
-    return;
+    buf[--pos] = '0';
+  } else {
+    while (u != 0u) {
+      unsigned int q = u / 10u;
+      unsigned int r = u - q * 10u;
+      buf[--pos] = (char)('0' + (int)r);
+      u = q;
+    }
   }
-  while (u != 0u) {
-    unsigned int q = u / 10u;
-    unsigned int r = u - q * 10u;
-    buf[n++] = (char)('0' + (int)r);
-    u = q;
-  }
-  while (n > 0) {
-    _rustauto_putc((unsigned char)buf[--n]);
-  }
+  if (neg)
+    buf[--pos] = '-';
+  _rustauto_write(buf + pos, sizeof(buf) - pos);
 }
 
 void __assert_fail(const char *expr, const char *file, int line, const char *func) {
@@ -117,7 +118,7 @@ void __assert_fail(const char *expr, const char *file, int line, const char *fun
     assert_puts(", function ");
     assert_puts(func);
   }
-  _rustauto_putc('\n');
+  assert_puts("\n");
   abort();
 }
 

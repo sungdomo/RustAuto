@@ -21,6 +21,8 @@ typedef struct {
 
 extern HostRttCb _SEGGER_RTT;
 extern int ra_printf(const char *fmt, ...);
+extern int ra_puts(const char *s);
+extern size_t _rustauto_write(const char *buf, size_t len);
 
 static char g_custom_buf[128];
 static size_t g_custom_len = 0;
@@ -41,6 +43,16 @@ int main(void) {
   /* Default RTT ring buffer must remain untouched when overridden. */
   assert(_SEGGER_RTT.aUp[0].WrOff == 0u);
   assert(_SEGGER_RTT.aUp[0].RdOff == 0u);
+
+  /* ra_puts and _rustauto_write must also route through strong _rustauto_putc. */
+  assert(ra_puts(" ok") == '\n');
+  assert(_rustauto_write("batch!", 6u) == 6u);
+  assert(_rustauto_write(NULL, 4u) == 0u);
+  assert(_rustauto_write("ignored", 0u) == 0u);
+  assert(strcmp(g_custom_buf, "custom=99 ok\nbatch!") == 0);
+  assert(_SEGGER_RTT.aUp[0].WrOff == 0u);
+  assert(_SEGGER_RTT.aUp[0].RdOff == 0u);
+
   printf("stdio_rtt_override_test: PASS\n");
   return 0;
 }

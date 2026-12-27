@@ -1989,7 +1989,7 @@ new file mode 100644
 index 000000000..cb7477006
 --- /dev/null
 +++ b/library/std/src/sys/pal/rustauto/mod.rs
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,32 @@
 +use crate::ffi::c_int;
 +use crate::io as std_io;
 +
@@ -2000,6 +2000,7 @@ index 000000000..cb7477006
 +    pub fn _Exit(status: c_int) -> !;
 +    pub fn _rustauto_core_id() -> u32;
 +    pub fn _rustauto_putc(c: c_int) -> c_int;
++    pub fn _rustauto_write(buf: *const u8, len: usize) -> usize;
 +}
 +
 +// SAFETY: must be called only once during runtime initialization.
@@ -2090,8 +2091,7 @@ new file mode 100644
 index 000000000..479b9d91d
 --- /dev/null
 +++ b/library/std/src/sys/stdio/rustauto.rs
-@@ -0,0 +1,77 @@
-+use crate::ffi::c_int;
+@@ -0,0 +1,74 @@
 +use crate::io::{self, BorrowedCursor};
 +use crate::sys::pal;
 +
@@ -2125,12 +2125,11 @@ index 000000000..479b9d91d
 +
 +impl io::Write for Stdout {
 +    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-+        for &b in buf {
-+            unsafe {
-+                pal::_rustauto_putc(b as c_int);
-+            }
++        if buf.is_empty() {
++            return Ok(0);
 +        }
-+        Ok(buf.len())
++        let written = unsafe { pal::_rustauto_write(buf.as_ptr(), buf.len()) };
++        Ok(written)
 +    }
 +
 +    fn flush(&mut self) -> io::Result<()> {
@@ -2146,12 +2145,11 @@ index 000000000..479b9d91d
 +
 +impl io::Write for Stderr {
 +    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-+        for &b in buf {
-+            unsafe {
-+                pal::_rustauto_putc(b as c_int);
-+            }
++        if buf.is_empty() {
++            return Ok(0);
 +        }
-+        Ok(buf.len())
++        let written = unsafe { pal::_rustauto_write(buf.as_ptr(), buf.len()) };
++        Ok(written)
 +    }
 +
 +    fn flush(&mut self) -> io::Result<()> {

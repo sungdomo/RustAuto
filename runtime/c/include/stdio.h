@@ -41,6 +41,7 @@ int vprintf(const char *fmt, va_list ap);
 int printf(const char *fmt, ...);
 
 int _rustauto_putc(int c);
+size_t _rustauto_write(const char *buf, size_t len);
 int putchar(int c);
 int puts(const char *s);
 
