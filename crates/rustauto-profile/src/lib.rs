@@ -219,6 +219,11 @@ mod tests {
         fn rustauto_test_get_counter(idx: usize) -> u64;
         fn rustauto_test_set_bitmap(idx: usize, val: u8);
         fn rustauto_test_get_bitmap(idx: usize) -> u8;
+        fn rustauto_test_reset_lock_stats();
+        fn rustauto_test_get_lock_count() -> u64;
+        fn rustauto_test_get_locked_copy_bytes() -> u64;
+        fn rustauto_test_get_unlocked_copy_bytes() -> u64;
+        fn rustauto_test_is_prof_locked() -> u32;
     }
 
     #[test]
@@ -421,6 +426,130 @@ mod tests {
 
         for h in handles {
             h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn write_buffer_locks_once_for_mutable_segments_only() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let required = buffer_size();
+        // Synthetic host_sections.c layout:
+        // seg 0 header: 128 B, seg 1 data: 96 B, seg 2 data pad: 0 B,
+        // seg 3 cnts (mutable): 32 B, seg 4 cnts pad: 0 B,
+        // seg 5 bits (mutable): 5 B, seg 6 bits pad: 3 B,
+        // seg 7 names: 13 B, seg 8 names pad: 3 B.
+        const MUTABLE_BYTES: u64 = 32 + 5;
+        let expected_immutable_bytes = (required as u64) - MUTABLE_BYTES;
+
+        unsafe {
+            rustauto_test_reset_lock_stats();
+        }
+
+        let mut buf = vec![0u8; required];
+        let written = write_buffer(&mut buf).unwrap();
+        assert_eq!(written, required);
+
+        unsafe {
+            assert_eq!(
+                rustauto_test_get_lock_count(),
+                1,
+                "write_buffer must acquire g_profile_lock exactly once for mutable snapshot"
+            );
+            assert_eq!(
+                rustauto_test_get_locked_copy_bytes(),
+                MUTABLE_BYTES,
+                "write_buffer must copy only __llvm_prf_cnts and __llvm_prf_bits under lock"
+            );
+            assert_eq!(
+                rustauto_test_get_unlocked_copy_bytes(),
+                expected_immutable_bytes,
+                "write_buffer must copy immutable segments and padding lock-free"
+            );
+            assert_eq!(rustauto_test_is_prof_locked(), 0);
+        }
+    }
+
+    #[test]
+    fn stream_chunks_skips_lock_on_immutable_only_chunks() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let required = buffer_size();
+        // Synthetic host_sections.c mutable byte ranges:
+        // seg 3 (__llvm_prf_cnts): [224, 256)
+        // seg 5 (__llvm_prf_bits): [256, 261)
+        const CNTS_START: usize = 128 + 96;
+        const CNTS_END: usize = CNTS_START + 32;
+        const BITS_START: usize = CNTS_END;
+        const BITS_END: usize = BITS_START + 5;
+        const MUTABLE_BYTES: u64 = 32 + 5;
+        let expected_immutable_bytes = (required as u64) - MUTABLE_BYTES;
+
+        for chunk_size in [1usize, 7, 16, 32, 64, required] {
+            unsafe {
+                rustauto_test_reset_lock_stats();
+            }
+
+            let mut scratch = vec![0u8; chunk_size];
+            let mut offset = 0usize;
+            let mut prev_locks = 0u64;
+            let mut immutable_only_chunks = 0usize;
+            let mut mutable_overlapping_chunks = 0usize;
+
+            let streamed = stream_chunks(&mut scratch, |chunk| -> Result<(), ()> {
+                let start = offset;
+                let end = offset + chunk.len();
+                offset = end;
+
+                let cur_locks = unsafe { rustauto_test_get_lock_count() };
+                let delta_locks = cur_locks - prev_locks;
+                prev_locks = cur_locks;
+
+                assert_eq!(
+                    unsafe { rustauto_test_is_prof_locked() },
+                    0,
+                    "sink must never be invoked while g_profile_lock is held"
+                );
+
+                let overlaps_cnts = start < CNTS_END && end > CNTS_START;
+                let overlaps_bits = start < BITS_END && end > BITS_START;
+                if overlaps_cnts || overlaps_bits {
+                    mutable_overlapping_chunks += 1;
+                    assert!(
+                        delta_locks >= 1,
+                        "expected lock acquisition for mutable chunk [{start}, {end}) (chunk_size={chunk_size})"
+                    );
+                } else {
+                    immutable_only_chunks += 1;
+                    assert_eq!(
+                        delta_locks, 0,
+                        "immutable-only chunk [{start}, {end}) must not acquire g_profile_lock (chunk_size={chunk_size})"
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+
+            assert_eq!(streamed, required);
+            assert!(mutable_overlapping_chunks >= 1);
+            if chunk_size <= 64 {
+                assert!(
+                    immutable_only_chunks >= 1,
+                    "expected at least one immutable-only chunk for chunk_size={chunk_size}"
+                );
+            }
+
+            unsafe {
+                assert_eq!(
+                    rustauto_test_get_locked_copy_bytes(),
+                    MUTABLE_BYTES,
+                    "stream_chunks must copy only mutable bytes under lock (chunk_size={chunk_size})"
+                );
+                assert_eq!(
+                    rustauto_test_get_unlocked_copy_bytes(),
+                    expected_immutable_bytes,
+                    "stream_chunks must copy immutable bytes lock-free (chunk_size={chunk_size})"
+                );
+                assert_eq!(rustauto_test_is_prof_locked(), 0);
+            }
         }
     }
 }

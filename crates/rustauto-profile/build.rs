@@ -54,6 +54,7 @@ fn main() {
                 "-Wall",
                 "-Wextra",
                 "-Werror",
+                "-DRUSTAUTO_PROFILE_TEST_HOOKS=1",
                 "-I",
                 runtime_c.join("include").to_str().unwrap(),
                 "-I",

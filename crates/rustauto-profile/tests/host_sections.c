@@ -47,6 +47,52 @@ __asm__(
     ".set __stop___llvm_prf_names, g_prf_names_storage + 13\n"
 );
 
+static _Thread_local uint32_t g_thread_prof_lock_held = 0u;
+static uint64_t g_prof_lock_acquisitions = 0u;
+static uint64_t g_prof_locked_copy_bytes = 0u;
+static uint64_t g_prof_unlocked_copy_bytes = 0u;
+
+void rustauto_test_on_prof_lock(void) {
+  g_thread_prof_lock_held++;
+  __atomic_fetch_add(&g_prof_lock_acquisitions, 1u, __ATOMIC_RELAXED);
+}
+
+void rustauto_test_on_prof_unlock(void) {
+  if (g_thread_prof_lock_held > 0u) {
+    g_thread_prof_lock_held--;
+  }
+}
+
+void rustauto_test_on_prof_copy(size_t len) {
+  if (g_thread_prof_lock_held > 0u) {
+    __atomic_fetch_add(&g_prof_locked_copy_bytes, (uint64_t)len,
+                       __ATOMIC_RELAXED);
+  } else {
+    __atomic_fetch_add(&g_prof_unlocked_copy_bytes, (uint64_t)len,
+                       __ATOMIC_RELAXED);
+  }
+}
+
+void rustauto_test_reset_lock_stats(void) {
+  __atomic_store_n(&g_prof_lock_acquisitions, 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_prof_locked_copy_bytes, 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_prof_unlocked_copy_bytes, 0u, __ATOMIC_RELAXED);
+}
+
+uint64_t rustauto_test_get_lock_count(void) {
+  return __atomic_load_n(&g_prof_lock_acquisitions, __ATOMIC_RELAXED);
+}
+
+uint64_t rustauto_test_get_locked_copy_bytes(void) {
+  return __atomic_load_n(&g_prof_locked_copy_bytes, __ATOMIC_RELAXED);
+}
+
+uint64_t rustauto_test_get_unlocked_copy_bytes(void) {
+  return __atomic_load_n(&g_prof_unlocked_copy_bytes, __ATOMIC_RELAXED);
+}
+
+uint32_t rustauto_test_is_prof_locked(void) { return g_thread_prof_lock_held; }
+
 void rustauto_test_set_counter(size_t idx, uint64_t val) {
   if (idx < 4u) {
     __atomic_store_n(&g_prf_cnts_storage[idx], val, __ATOMIC_RELAXED);
