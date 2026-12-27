@@ -230,7 +230,7 @@ jobs:
       - name: Install Packaging Dependencies
         uses: ./.github/actions/setup-llvm-rust
         with:
-          extra-apt-packages: cmake git
+          extra-apt-packages: cmake git pigz
 
       - name: Free Runner Disk Space
         uses: ./.github/actions/free-runner-disk

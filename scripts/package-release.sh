@@ -27,6 +27,8 @@ SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "${ROOT_DIR}" log -1 --format=%
 export SOURCE_DATE_EPOCH
 export TZ=UTC
 
+PARALLEL_JOBS="$(resolve_parallel_jobs)"
+
 STD_TARGET_SPECS=(
   "tricore-tc162-unknown-rustauto-eabi:tricore/tc162"
   "tricore-tc18-unknown-rustauto-eabi:tricore/tc18"
@@ -210,12 +212,12 @@ EOF
     cp -f "${pkg_dir}/SBOM.spdx.json" "${pkg_dir}/toolchain/SBOM.spdx.json"
   fi
 
-  (
-    cd "${pkg_dir}"
-    find . -type f ! -name MANIFEST.sha256 | LC_ALL=C sort | xargs sha256sum > "${stage_root}/MANIFEST.sha256"
-    mv "${stage_root}/MANIFEST.sha256" MANIFEST.sha256
-    sha256sum -c MANIFEST.sha256 >/dev/null
-  )
+  generate_sha256_manifest "${pkg_dir}" "${pkg_dir}/MANIFEST.sha256"
+
+  local compress_cmd=(gzip -n)
+  if command -v pigz >/dev/null 2>&1; then
+    compress_cmd=(pigz -n -p "${PARALLEL_JOBS}")
+  fi
 
   mkdir -p "$(dirname "${out_path}")"
   tar --sort=name \
@@ -223,7 +225,7 @@ EOF
       --owner=0 \
       --group=0 \
       --numeric-owner \
-      -cf - -C "${stage_root}" "${PKG_NAME}" | gzip -n > "${out_path}"
+      -cf - -C "${stage_root}" "${PKG_NAME}" | "${compress_cmd[@]}" > "${out_path}"
 
   rm -rf "${stage_root}"
   trap - RETURN

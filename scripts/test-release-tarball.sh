@@ -164,11 +164,29 @@ CORRUPT_PREFIX="${CLEAN_ROOT}/corrupt-prefix"
 cp -a "${PKG_DIR}" "${CORRUPT_DIR}"
 printf '\ncorrupted-byte\n' >> "${CORRUPT_DIR}/BUILD_METADATA.txt"
 if (cd "${CLEAN_ROOT}" && bash "${CORRUPT_DIR}/scripts/install-toolchain.sh" --prefix "${CORRUPT_PREFIX}" >/dev/null 2>&1); then
-  echo "ERROR: install-toolchain.sh unexpectedly succeeded on a corrupted archive!" >&2
+  echo "ERROR: install-toolchain.sh unexpectedly succeeded on a corrupted top-level archive file!" >&2
   exit 1
 fi
 if [[ -e "${CORRUPT_PREFIX}" ]]; then
-  echo "ERROR: install-toolchain.sh created/modified ${CORRUPT_PREFIX} despite checksum failure!" >&2
+  echo "ERROR: install-toolchain.sh created/modified ${CORRUPT_PREFIX} despite top-level checksum failure!" >&2
+  exit 1
+fi
+
+CORRUPT_TC_DIR="${CLEAN_ROOT}/corrupt-tc-pkg"
+CORRUPT_TC_PARENT="${CLEAN_ROOT}/corrupt-tc-parent"
+CORRUPT_TC_PREFIX="${CORRUPT_TC_PARENT}/prefix"
+cp -a "${PKG_DIR}" "${CORRUPT_TC_DIR}"
+printf '\ncorrupted-byte\n' >> "${CORRUPT_TC_DIR}/toolchain/BUILD_METADATA.txt"
+if (cd "${CLEAN_ROOT}" && bash "${CORRUPT_TC_DIR}/scripts/install-toolchain.sh" --prefix "${CORRUPT_TC_PREFIX}" >/dev/null 2>&1); then
+  echo "ERROR: install-toolchain.sh unexpectedly succeeded on a corrupted ./toolchain/ file!" >&2
+  exit 1
+fi
+if [[ -e "${CORRUPT_TC_PREFIX}" ]]; then
+  echo "ERROR: install-toolchain.sh created/modified ${CORRUPT_TC_PREFIX} despite ./toolchain/ checksum failure!" >&2
+  exit 1
+fi
+if compgen -G "${CORRUPT_TC_PARENT}/.rustauto-stage.*" >/dev/null; then
+  echo "ERROR: install-toolchain.sh left staging directory behind in ${CORRUPT_TC_PARENT} after ./toolchain/ checksum failure!" >&2
   exit 1
 fi
 
@@ -230,11 +248,7 @@ cp -a "${PKG_DIR}" "${UPGRADE_PKG_DIR}"
 sed -i "s|^Version: .*|Version: ${UPGRADE_VERSION}|" \
   "${UPGRADE_PKG_DIR}/BUILD_METADATA.txt" \
   "${UPGRADE_PKG_DIR}/toolchain/BUILD_METADATA.txt"
-(
-  cd "${UPGRADE_PKG_DIR}"
-  find . -type f ! -name MANIFEST.sha256 | LC_ALL=C sort | xargs sha256sum > "${CLEAN_ROOT}/upgrade.MANIFEST.sha256"
-  mv -f "${CLEAN_ROOT}/upgrade.MANIFEST.sha256" MANIFEST.sha256
-)
+generate_sha256_manifest "${UPGRADE_PKG_DIR}" "${UPGRADE_PKG_DIR}/MANIFEST.sha256"
 
 (cd "${CLEAN_ROOT}" && RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${UPGRADE_PKG_DIR}/scripts/install-toolchain.sh" --link >/dev/null)
 LINKED_UPGRADE_NAME="rustauto-${UPGRADE_VERSION}"

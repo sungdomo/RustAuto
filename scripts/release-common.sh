@@ -205,6 +205,64 @@ verify_share_assets() {
   done
 }
 
+resolve_parallel_jobs() {
+  local jobs="${RUSTAUTO_JOBS:-}"
+  if [[ -z "${jobs}" ]]; then
+    if command -v nproc >/dev/null 2>&1; then
+      jobs="$(nproc 2>/dev/null || echo 1)"
+    else
+      jobs=1
+    fi
+  fi
+  if [[ ! "${jobs}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: invalid parallel job count '${jobs}' (expected positive integer)." >&2
+    return 1
+  fi
+  printf '%s\n' "${jobs}"
+}
+
+generate_sha256_manifest() {
+  local target_dir="$1"
+  local out_manifest="$2"
+  local jobs
+  jobs="$(resolve_parallel_jobs)" || return 1
+
+  local expected_count
+  expected_count="$(cd "${target_dir}" && find . -type f ! -name MANIFEST.sha256 -printf '.\n' | wc -l)"
+  if (( expected_count == 0 )); then
+    echo "ERROR: no files found to hash in ${target_dir}." >&2
+    return 1
+  fi
+
+  local tmp_manifest
+  tmp_manifest="$(mktemp)"
+  if ! (
+    cd "${target_dir}"
+    find . -type f ! -name MANIFEST.sha256 -print0 \
+      | xargs -0 -r -n 8 -P "${jobs}" sha256sum \
+      | LC_ALL=C sort -k 2
+  ) > "${tmp_manifest}"; then
+    rm -f "${tmp_manifest}"
+    return 1
+  fi
+
+  if [[ ! -s "${tmp_manifest}" ]]; then
+    echo "ERROR: generated manifest ${out_manifest} is empty." >&2
+    rm -f "${tmp_manifest}"
+    return 1
+  fi
+
+  local actual_count
+  actual_count="$(wc -l < "${tmp_manifest}")"
+  if (( actual_count != expected_count )); then
+    echo "ERROR: manifest entry count (${actual_count}) does not match staged file count (${expected_count}) in ${target_dir}." >&2
+    rm -f "${tmp_manifest}"
+    return 1
+  fi
+
+  mv -f "${tmp_manifest}" "${out_manifest}"
+}
+
 verify_toolchain_layout() {
   local toolchain_dir="$1"
   local sysroot_dir="${2:-}"

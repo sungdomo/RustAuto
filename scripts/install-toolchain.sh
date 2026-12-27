@@ -154,6 +154,78 @@ resolve_abs_path() {
   fi
 }
 
+resolve_parallel_jobs() {
+  local jobs="${RUSTAUTO_JOBS:-}"
+  if [[ -z "${jobs}" ]]; then
+    if command -v nproc >/dev/null 2>&1; then
+      jobs="$(nproc 2>/dev/null || echo 1)"
+    else
+      jobs=1
+    fi
+  fi
+  if [[ ! "${jobs}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: invalid parallel job count '${jobs}' (expected positive integer)." >&2
+    return 1
+  fi
+  printf '%s\n' "${jobs}"
+}
+
+verify_sha256_manifest_parallel() {
+  local base_dir="$1"
+  local manifest_path="$2"
+
+  if [[ ! -f "${manifest_path}" || ! -s "${manifest_path}" ]]; then
+    echo "ERROR: manifest file missing or empty: ${manifest_path}." >&2
+    return 1
+  fi
+
+  local manifest_abs
+  manifest_abs="$(resolve_abs_path "${manifest_path}")"
+
+  local jobs
+  jobs="$(resolve_parallel_jobs)" || return 1
+
+  local total_lines
+  total_lines="$(wc -l < "${manifest_abs}")"
+  if (( jobs <= 1 || total_lines <= 1 )); then
+    (cd "${base_dir}" && sha256sum -c --quiet "${manifest_abs}")
+    return $?
+  fi
+
+  local workers="${jobs}"
+  if (( workers > total_lines )); then
+    workers="${total_lines}"
+  fi
+
+  local split_dir
+  split_dir="$(mktemp -d)"
+  if ! split -n "r/${workers}" "${manifest_abs}" "${split_dir}/chunk_"; then
+    rm -rf "${split_dir}"
+    return 1
+  fi
+
+  local pids=()
+  local chunk
+  for chunk in "${split_dir}"/chunk_*; do
+    if [[ ! -s "${chunk}" ]]; then
+      continue
+    fi
+    (cd "${base_dir}" && sha256sum -c --quiet "${chunk}") &
+    pids+=("$!")
+  done
+
+  local rc=0
+  local pid
+  for pid in "${pids[@]}"; do
+    if ! wait "${pid}"; then
+      rc=1
+    fi
+  done
+
+  rm -rf "${split_dir}"
+  return "${rc}"
+}
+
 read_metadata_version() {
   local meta_file="$1"
   if [[ ! -f "${meta_file}" ]]; then
@@ -386,7 +458,7 @@ cmd_verify() {
   fi
 
   echo "[install-toolchain] Verifying installed toolchain integrity (${target_dir}/MANIFEST.sha256)..."
-  if ! (cd "${target_dir}" && sha256sum -c --quiet MANIFEST.sha256); then
+  if ! verify_sha256_manifest_parallel "${target_dir}" "${target_dir}/MANIFEST.sha256"; then
     echo "ERROR: Integrity verification FAILED for ${target_dir}." >&2
     exit 1
   fi
@@ -616,8 +688,8 @@ resolve_real_cargo() {
 }
 
 install_from_archive() {
-  if [[ ! -f "${MANIFEST_FILE}" ]]; then
-    echo "ERROR: ${MANIFEST_FILE} not found; cannot verify release archive integrity." >&2
+  if [[ ! -f "${MANIFEST_FILE}" || ! -s "${MANIFEST_FILE}" ]]; then
+    echo "ERROR: ${MANIFEST_FILE} not found or empty; cannot verify release archive integrity." >&2
     echo "Target prefix '${PREFIX}' was not modified." >&2
     exit 1
   fi
@@ -627,11 +699,32 @@ install_from_archive() {
     exit 1
   fi
 
-  echo "[install-toolchain] Verifying release archive checksums (${MANIFEST_FILE})..."
-  if ! (cd "${ROOT_DIR}" && sha256sum -c --quiet MANIFEST.sha256); then
-    echo "ERROR: Checksum verification failed against ${MANIFEST_FILE}." >&2
-    echo "Re-download or re-extract the release archive and retry. Target prefix '${PREFIX}' was not modified." >&2
-    exit 1
+  local resolved_src="${PREBUILT_DIR}"
+  if command -v realpath >/dev/null 2>&1; then
+    resolved_src="$(realpath -m "${PREBUILT_DIR}")"
+  fi
+
+  if [[ "${PREFIX}" == "${resolved_src}" ]]; then
+    echo "[install-toolchain] Verifying release archive checksums (${MANIFEST_FILE})..."
+    if ! verify_sha256_manifest_parallel "${ROOT_DIR}" "${MANIFEST_FILE}"; then
+      echo "ERROR: Checksum verification failed against ${MANIFEST_FILE}." >&2
+      echo "Re-download or re-extract the release archive and retry. Target prefix '${PREFIX}' was not modified." >&2
+      exit 1
+    fi
+  else
+    local top_manifest
+    top_manifest="$(mktemp)"
+    grep -Ev '^[0-9a-fA-F]{64}[[:space:]][[:space:]*]\./toolchain/' "${MANIFEST_FILE}" > "${top_manifest}" || true
+    if [[ -s "${top_manifest}" ]]; then
+      echo "[install-toolchain] Verifying release archive top-level checksums (${MANIFEST_FILE})..."
+      if ! verify_sha256_manifest_parallel "${ROOT_DIR}" "${top_manifest}"; then
+        rm -f "${top_manifest}"
+        echo "ERROR: Checksum verification failed against ${MANIFEST_FILE}." >&2
+        echo "Re-download or re-extract the release archive and retry. Target prefix '${PREFIX}' was not modified." >&2
+        exit 1
+      fi
+    fi
+    rm -f "${top_manifest}"
   fi
 
   if [[ ! -x "${PREBUILT_DIR}/bin/rustc" ]]; then
@@ -662,11 +755,6 @@ install_from_archive() {
     echo "ERROR: helper module ${ROOT_DIR}/scripts/elf32_util.py not found." >&2
     echo "Target prefix '${PREFIX}' was not modified." >&2
     exit 1
-  fi
-
-  local resolved_src="${PREBUILT_DIR}"
-  if command -v realpath >/dev/null 2>&1; then
-    resolved_src="$(realpath -m "${PREBUILT_DIR}")"
   fi
 
   if [[ "${PREFIX}" == "${resolved_src}" ]]; then
@@ -725,7 +813,7 @@ install_from_archive() {
       cp -pf "${ROOT_DIR}/scripts/elf32_util.py" "${STAGE_DIR}/scripts/elf32_util.py"
     fi
 
-    if [[ -f "${BUILD_METADATA_FILE}" ]]; then
+    if [[ -f "${BUILD_METADATA_FILE}" && ! -f "${STAGE_DIR}/BUILD_METADATA.txt" ]]; then
       cp -pf "${BUILD_METADATA_FILE}" "${STAGE_DIR}/BUILD_METADATA.txt"
     fi
     if [[ -f "${ROOT_DIR}/SBOM.spdx.json" && ! -f "${STAGE_DIR}/SBOM.spdx.json" ]]; then
@@ -749,7 +837,8 @@ install_from_archive() {
     sed -n 's|^\([0-9a-fA-F]\{64\}[[:space:]][[:space:]*]\)\./toolchain/|\1./|p' "${MANIFEST_FILE}" > "${stage_manifest}.tmp.$$"
     if [[ -s "${stage_manifest}.tmp.$$" ]]; then
       mv -f "${stage_manifest}.tmp.$$" "${stage_manifest}"
-      if ! (cd "${STAGE_DIR}" && sha256sum -c --quiet MANIFEST.sha256); then
+      echo "[install-toolchain] Verifying staged toolchain checksums (${stage_manifest})..."
+      if ! verify_sha256_manifest_parallel "${STAGE_DIR}" "${stage_manifest}"; then
         echo "ERROR: staged toolchain verification failed in ${STAGE_DIR}; target prefix '${PREFIX}' was not modified." >&2
         exit 1
       fi
