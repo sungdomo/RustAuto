@@ -146,6 +146,35 @@ test-c-runtime-host: ## Build and run host C runtime allocator and RTT console t
 	build/c-runtime-host/stdio_rtt_test
 	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdio_rtt_override_test.c build/c-runtime-host/stdio.o -lm -o build/c-runtime-host/stdio_rtt_override_test
 	build/c-runtime-host/stdio_rtt_override_test
+	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
+		-DRUSTAUTO_LOCK_TEST_HOOKS \
+		-Dmalloc=ra_malloc -Dcalloc=ra_calloc -Drealloc=ra_realloc -Dfree=ra_free \
+		-Dqsort=ra_qsort -Dbsearch=ra_bsearch -Dstrtol=ra_strtol -Dstrtoul=ra_strtoul \
+		-Datoi=ra_atoi -Datol=ra_atol -Dabs=ra_abs -Dlabs=ra_labs -Dllabs=ra_llabs \
+		-Ddiv=ra_div -Dldiv=ra_ldiv -Dlldiv=ra_lldiv \
+		-c runtime/c/src/stdlib.c -o build/c-runtime-host/stdlib_irqhook.o
+	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
+		-DRUSTAUTO_LOCK_TEST_HOOKS \
+		-Dvsnprintf=ra_vsnprintf -Dsnprintf=ra_snprintf -Dvsprintf=ra_vsprintf -Dsprintf=ra_sprintf \
+		-Dvprintf=ra_vprintf -Dprintf=ra_printf -Dputchar=ra_putchar -Dputs=ra_puts \
+		-c runtime/c/src/stdio.c -o build/c-runtime-host/stdio_irqhook.o
+	$(HOST_CXX) -std=c++17 -O2 -ffreestanding -fno-builtin -fno-exceptions -frtti -nostdlibinc \
+		-I runtime/c/include/c++/v1 -I runtime/c/include -I runtime/c/src -Wall -Werror \
+		-DRUSTAUTO_LOCK_TEST_HOOKS \
+		-Dmalloc=ra_malloc -Dfree=ra_free \
+		-D__cxa_guard_acquire=ra_cxa_guard_acquire -D__cxa_guard_release=ra_cxa_guard_release \
+		-D__cxa_guard_abort=ra_cxa_guard_abort \
+		-D__cxa_atexit=ra_cxa_atexit -D__cxa_finalize=ra_cxa_finalize \
+		-c runtime/c/src/cxxabi.cpp -o build/c-runtime-host/cxxabi_irqhook.o
+	$(HOST_CXX) -std=c++17 -O2 -fno-exceptions -fno-rtti -I runtime/c/src -Wall -Werror \
+		-c tests/runtime/lock_irqsave_test.cpp -o build/c-runtime-host/lock_irqsave_test.o
+	$(HOST_CC) -O2 -Wall -Werror -pthread \
+		build/c-runtime-host/lock_irqsave_test.o \
+		build/c-runtime-host/stdlib_irqhook.o \
+		build/c-runtime-host/stdio_irqhook.o \
+		build/c-runtime-host/cxxabi_irqhook.o \
+		-lm -o build/c-runtime-host/lock_irqsave_test
+	build/c-runtime-host/lock_irqsave_test
 
 test-python-host: ## Run offline Python unittest suites (ELF32, HIL helpers, QEMU trace tailing, SBOM)
 	python3 -m unittest scripts/test_elf32_util.py

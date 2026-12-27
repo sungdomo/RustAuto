@@ -400,6 +400,7 @@ _Static_assert(sizeof(SEGGER_RTT_CB) == 48u, "SEGGER_RTT_CB must be 48 bytes on 
 
 static char g_rtt_up_buf[RUSTAUTO_RTT_BUFFER_SIZE];
 static rustauto_spinlock_t g_rtt_lock = RUSTAUTO_SPINLOCK_INIT;
+volatile uint32_t _rustauto_rtt_dropped = 0u;
 
 SEGGER_RTT_CB _SEGGER_RTT = {
     {'S', 'E', 'G', 'G', 'E', 'R', ' ', 'R', 'T', 'T', 0, 0, 0, 0, 0, 0},
@@ -419,7 +420,7 @@ SEGGER_RTT_CB _SEGGER_RTT = {
 
 __attribute__((weak)) int _rustauto_putc(int c) {
   unsigned char byte = (unsigned char)(c & 0xFF);
-  rustauto_spin_lock(&g_rtt_lock);
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_rtt_lock);
 
   SEGGER_RTT_BUFFER_UP *up = &_SEGGER_RTT.aUp[0];
   uint32_t size = up->SizeOfBuffer;
@@ -435,19 +436,17 @@ __attribute__((weak)) int _rustauto_putc(int c) {
     if (next_wr >= size)
       next_wr = 0u;
 
-    /* Non-blocking drop-oldest mode: advance RdOff when full so firmware never stalls. */
+    /* SEGGER_RTT_MODE_NO_BLOCK_SKIP (Flags == 0): host owns RdOff, so drop the
+     * incoming byte when full rather than mutating RdOff. */
     if (next_wr == rd) {
-      uint32_t next_rd = rd + 1u;
-      if (next_rd >= size)
-        next_rd = 0u;
-      __atomic_store_n(&up->RdOff, next_rd, __ATOMIC_RELEASE);
+      ++_rustauto_rtt_dropped;
+    } else {
+      up->pBuffer[wr] = (char)byte;
+      __atomic_store_n(&up->WrOff, next_wr, __ATOMIC_RELEASE);
     }
-
-    up->pBuffer[wr] = (char)byte;
-    __atomic_store_n(&up->WrOff, next_wr, __ATOMIC_RELEASE);
   }
 
-  rustauto_spin_unlock(&g_rtt_lock);
+  rustauto_spin_unlock_irqrestore(&g_rtt_lock, irq_state);
   return (int)byte;
 }
 

@@ -23,17 +23,17 @@ static terminate_handler g_terminate = nullptr;
 static rustauto_spinlock_t g_term_lock = RUSTAUTO_SPINLOCK_INIT;
 
 terminate_handler set_terminate(terminate_handler handler) noexcept {
-  rustauto_spin_lock(&g_term_lock);
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_term_lock);
   terminate_handler prev = g_terminate;
   g_terminate = handler;
-  rustauto_spin_unlock(&g_term_lock);
+  rustauto_spin_unlock_irqrestore(&g_term_lock, irq_state);
   return prev;
 }
 
 terminate_handler get_terminate() noexcept {
-  rustauto_spin_lock(&g_term_lock);
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_term_lock);
   terminate_handler h = g_terminate;
-  rustauto_spin_unlock(&g_term_lock);
+  rustauto_spin_unlock_irqrestore(&g_term_lock, irq_state);
   return h;
 }
 
@@ -256,34 +256,34 @@ int __cxa_guard_acquire(uint64_t *guard) {
   if (__atomic_load_n(&flag[0], __ATOMIC_ACQUIRE) != 0u)
     return 0;
   for (;;) {
-    rustauto_spin_lock(&g_guard_lock);
+    uint32_t irq_state = rustauto_spin_lock_irqsave(&g_guard_lock);
     if (__atomic_load_n(&flag[0], __ATOMIC_ACQUIRE) != 0u) {
-      rustauto_spin_unlock(&g_guard_lock);
+      rustauto_spin_unlock_irqrestore(&g_guard_lock, irq_state);
       return 0;
     }
     if (flag[1] == 0u) {
       flag[1] = 1u;
-      rustauto_spin_unlock(&g_guard_lock);
+      rustauto_spin_unlock_irqrestore(&g_guard_lock, irq_state);
       return 1;
     }
-    rustauto_spin_unlock(&g_guard_lock);
+    rustauto_spin_unlock_irqrestore(&g_guard_lock, irq_state);
     __asm__ volatile("" ::: "memory");
   }
 }
 
 void __cxa_guard_release(uint64_t *guard) {
   uint8_t *flag = reinterpret_cast<uint8_t *>(guard);
-  rustauto_spin_lock(&g_guard_lock);
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_guard_lock);
   flag[1] = 0u;
   __atomic_store_n(&flag[0], 1u, __ATOMIC_RELEASE);
-  rustauto_spin_unlock(&g_guard_lock);
+  rustauto_spin_unlock_irqrestore(&g_guard_lock, irq_state);
 }
 
 void __cxa_guard_abort(uint64_t *guard) {
   uint8_t *flag = reinterpret_cast<uint8_t *>(guard);
-  rustauto_spin_lock(&g_guard_lock);
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_guard_lock);
   flag[1] = 0u;
-  rustauto_spin_unlock(&g_guard_lock);
+  rustauto_spin_unlock_irqrestore(&g_guard_lock, irq_state);
 }
 
 struct AtexitEntry {
@@ -300,13 +300,13 @@ static rustauto_spinlock_t g_atexit_lock = RUSTAUTO_SPINLOCK_INIT;
 int __cxa_atexit(void (*fn)(void *), void *arg, void *dso) {
   if (!fn)
     return -1;
-  rustauto_spin_lock(&g_atexit_lock);
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_atexit_lock);
   if (g_atexit_count >= kMaxAtexit) {
-    rustauto_spin_unlock(&g_atexit_lock);
+    rustauto_spin_unlock_irqrestore(&g_atexit_lock, irq_state);
     return -1;
   }
   g_atexit[g_atexit_count++] = AtexitEntry{fn, arg, dso};
-  rustauto_spin_unlock(&g_atexit_lock);
+  rustauto_spin_unlock_irqrestore(&g_atexit_lock, irq_state);
   return 0;
 }
 
@@ -314,7 +314,7 @@ void __cxa_finalize(void *dso) {
   for (;;) {
     void (*fn)(void *) = nullptr;
     void *arg = nullptr;
-    rustauto_spin_lock(&g_atexit_lock);
+    uint32_t irq_state = rustauto_spin_lock_irqsave(&g_atexit_lock);
     for (size_t i = g_atexit_count; i > 0u; --i) {
       AtexitEntry &e = g_atexit[i - 1u];
       if (e.fn && (!dso || e.dso == dso)) {
@@ -324,7 +324,7 @@ void __cxa_finalize(void *dso) {
         break;
       }
     }
-    rustauto_spin_unlock(&g_atexit_lock);
+    rustauto_spin_unlock_irqrestore(&g_atexit_lock, irq_state);
     if (!fn)
       break;
     fn(arg);

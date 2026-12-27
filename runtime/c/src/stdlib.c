@@ -284,9 +284,9 @@ static void *malloc_unlocked(size_t size) {
 void *malloc(size_t size) {
   if (size == 0u)
     return NULL;
-  rustauto_spin_lock(&g_heap_lock);
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_heap_lock);
   void *p = malloc_unlocked(size);
-  rustauto_spin_unlock(&g_heap_lock);
+  rustauto_spin_unlock_irqrestore(&g_heap_lock, irq_state);
   if (!p)
     errno = ENOMEM;
   return p;
@@ -332,9 +332,9 @@ static void free_unlocked(void *ptr) {
 void free(void *ptr) {
   if (!ptr)
     return;
-  rustauto_spin_lock(&g_heap_lock);
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_heap_lock);
   free_unlocked(ptr);
-  rustauto_spin_unlock(&g_heap_lock);
+  rustauto_spin_unlock_irqrestore(&g_heap_lock, irq_state);
 }
 
 void *realloc(void *ptr, size_t size) {
@@ -349,12 +349,12 @@ void *realloc(void *ptr, size_t size) {
     errno = ENOMEM;
     return NULL;
   }
-  rustauto_spin_lock(&g_heap_lock);
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_heap_lock);
   HeapBlock *b = payload_to_block(ptr);
   size_t sz = block_size(b);
   if (sz >= need) {
     split_block(b, need);
-    rustauto_spin_unlock(&g_heap_lock);
+    rustauto_spin_unlock_irqrestore(&g_heap_lock, irq_state);
     return ptr;
   }
   HeapBlock *n = next_block(b);
@@ -363,16 +363,16 @@ void *realloc(void *ptr, size_t size) {
     size_t combined = sz + HEAP_HDR_SIZE + block_size(n);
     b->size_flags = combined | (b->size_flags & HEAP_FLAG_PREV_FREE);
     split_block(b, need);
-    rustauto_spin_unlock(&g_heap_lock);
+    rustauto_spin_unlock_irqrestore(&g_heap_lock, irq_state);
     return ptr;
   }
   void *np = malloc_unlocked(size);
   if (!np) {
-    rustauto_spin_unlock(&g_heap_lock);
+    rustauto_spin_unlock_irqrestore(&g_heap_lock, irq_state);
     errno = ENOMEM;
     return NULL;
   }
-  rustauto_spin_unlock(&g_heap_lock);
+  rustauto_spin_unlock_irqrestore(&g_heap_lock, irq_state);
   memcpy(np, ptr, sz);
   free(ptr);
   return np;

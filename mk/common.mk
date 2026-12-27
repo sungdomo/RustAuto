@@ -6,6 +6,7 @@
 export CARGO_MAKEFLAGS :=
 
 HOST_CC ?= $(shell command -v clang 2>/dev/null || command -v cc 2>/dev/null || echo cc)
+HOST_CXX ?= $(shell command -v clang++ 2>/dev/null || command -v c++ 2>/dev/null || echo c++)
 CARGO ?= $(shell command -v cargo 2>/dev/null || echo $(HOME)/.cargo/bin/cargo)
 RUSTC ?= $(shell command -v rustc 2>/dev/null || echo $(HOME)/.cargo/bin/rustc)
 RUFF ?= ruff

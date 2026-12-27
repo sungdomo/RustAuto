@@ -3,6 +3,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#if defined(__TRICORE__)
+#include "rustauto_tricore.h"
+#elif defined(__RH850__)
+#include "rustauto_rh850.h"
+#endif
+
 extern int main(int argc, char **argv);
 extern void (*__init_array_start[])(void);
 extern void (*__init_array_end[])(void);
@@ -15,7 +21,15 @@ extern int __cxa_atexit(void (*func)(void *), void *arg, void *dso) __attribute_
 #define RUSTAUTO_MAX_CORES 8u
 static int g_errno[RUSTAUTO_MAX_CORES];
 
-__attribute__((weak)) uint32_t _rustauto_core_id(void) { return 0u; }
+__attribute__((weak)) uint32_t _rustauto_core_id(void) {
+#if defined(__TRICORE__)
+  return __tricore_mfcr(TRICORE_CSFR_CORE_ID) & 0x7u;
+#elif defined(__RH850__)
+  return __rh850_stsr(0, 2) & 0x7u;
+#else
+  return 0u;
+#endif
+}
 
 int *__errno_location(void) {
   return &g_errno[_rustauto_core_id() & (RUSTAUTO_MAX_CORES - 1u)];

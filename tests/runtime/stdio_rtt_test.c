@@ -23,6 +23,7 @@ typedef struct {
 } HostRttCb;
 
 extern HostRttCb _SEGGER_RTT;
+extern volatile uint32_t _rustauto_rtt_dropped;
 extern int _rustauto_putc(int c);
 extern int ra_putchar(int c);
 extern int ra_puts(const char *s);
@@ -88,24 +89,41 @@ static void test_rtt_header_and_printf(void) {
   assert(strcmp(out, "demo=42 hex=0x2a s=ok!\n") == 0);
 }
 
-static void test_rtt_nonblocking_drop_oldest(void) {
+static void test_rtt_nonblocking_skip_on_full(void) {
   /* Write more than the 1024-byte ring buffer without a host reader attached. */
-  const uint32_t size = _SEGGER_RTT.aUp[0].SizeOfBuffer;
-  const uint32_t total = size + 300u;
+  HostRttUp *up = &_SEGGER_RTT.aUp[0];
+  const uint32_t size = up->SizeOfBuffer;
+  const uint32_t initial_rd = up->RdOff;
+  const uint32_t initial_dropped = _rustauto_rtt_dropped;
+  const uint32_t overflow = 300u;
+  const uint32_t capacity = size - 1u;
+  const uint32_t total = capacity + overflow;
+
+  assert(up->Flags == 0u);
   for (uint32_t i = 0; i < total; ++i) {
     char ch = (char)('A' + (i % 26u));
     assert(_rustauto_putc((unsigned char)ch) == (unsigned char)ch);
   }
 
+  /* Target must never mutate host-owned RdOff and must count dropped bytes. */
+  assert(up->RdOff == initial_rd);
+  assert(_rustauto_rtt_dropped - initial_dropped == overflow);
+
   char out[2048];
   size_t got = drain_rtt(out, sizeof(out));
-  /* Ring buffer holds at most SizeOfBuffer - 1 bytes (newest bytes kept). */
-  assert(got == (size_t)(size - 1u));
-  uint32_t first_kept = total - (size - 1u);
+  /* Ring buffer holds the oldest SizeOfBuffer - 1 bytes (incoming bytes skipped). */
+  assert(got == (size_t)capacity);
   for (size_t i = 0; i < got; ++i) {
-    char expected = (char)('A' + ((first_kept + (uint32_t)i) % 26u));
+    char expected = (char)('A' + ((uint32_t)i % 26u));
     assert(out[i] == expected);
   }
+
+  /* Once the host drains the ring buffer, subsequent writes succeed cleanly. */
+  assert(_rustauto_putc('Z') == 'Z');
+  assert(_rustauto_rtt_dropped - initial_dropped == overflow);
+  got = drain_rtt(out, sizeof(out));
+  assert(got == 1u);
+  assert(out[0] == 'Z');
 }
 
 static void test_assert_fail_emits_location(void) {
@@ -124,7 +142,7 @@ static void test_assert_fail_emits_location(void) {
 
 int main(void) {
   test_rtt_header_and_printf();
-  test_rtt_nonblocking_drop_oldest();
+  test_rtt_nonblocking_skip_on_full();
   test_assert_fail_emits_location();
   printf("stdio_rtt_test: PASS\n");
   return 0;

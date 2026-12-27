@@ -11,11 +11,6 @@
 
 #include "rustauto_profile.h"
 #include "rustauto_lock.h"
-#if defined(__TRICORE__)
-#include "rustauto_tricore.h"
-#elif defined(__RH850__)
-#include "rustauto_rh850.h"
-#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -87,35 +82,12 @@ typedef struct {
 
 /* Local interrupt masking to avoid recursive spinlock deadlocks if an ISR fires
  * while a core holds g_profile_lock. */
-static inline uint32_t rustauto_prof_irq_save(void) {
-#if defined(__TRICORE__)
-  return __tricore_disable_and_save();
-#elif defined(__RH850__)
-  return __rh850_disable_and_save();
-#else
-  return 0u;
-#endif
-}
-
-static inline void rustauto_prof_irq_restore(uint32_t state) {
-#if defined(__TRICORE__)
-  __tricore_restore(state);
-#elif defined(__RH850__)
-  __rh850_restore(state);
-#else
-  (void)state;
-#endif
-}
-
 static inline uint32_t rustauto_prof_lock(void) {
-  uint32_t irq_state = rustauto_prof_irq_save();
-  rustauto_spin_lock(&g_profile_lock);
-  return irq_state;
+  return rustauto_spin_lock_irqsave(&g_profile_lock);
 }
 
 static inline void rustauto_prof_unlock(uint32_t irq_state) {
-  rustauto_spin_unlock(&g_profile_lock);
-  rustauto_prof_irq_restore(irq_state);
+  rustauto_spin_unlock_irqrestore(&g_profile_lock, irq_state);
 }
 
 #if defined(__TRICORE__) || defined(__RH850__)
