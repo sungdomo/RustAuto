@@ -25,6 +25,7 @@ TOOLCHAIN_BINARIES=(
   clang
   clang++
   clangd
+  clang-tidy
   lld
   llvm-profdata
   llvm-cov
@@ -44,6 +45,7 @@ HELPER_SCRIPTS=(
   lsl-to-ld.py
   cargo-stack-check.sh
   verify-tricore-flash-elf.py
+  clang-tidy-report.py
 )
 
 HELPER_MODULES=(

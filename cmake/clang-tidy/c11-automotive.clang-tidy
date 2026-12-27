@@ -1,0 +1,28 @@
+# RustAuto Curated Automotive Safety Preset — C11 (TriCore & RH850)
+#
+# Enables CERT C, bugprone, and Clang Static Analyzer checks while suppressing
+# host-only analyzers and stylistic checks that trigger false positives on
+# freestanding AURIX TriCore and Renesas RH850 register/BSP headers.
+#
+# See qualification/SAFETY_MANUAL.md for guideline traceability and the
+# coverage boundary with external qualified MISRA C:2012 analyzers.
+---
+Checks: >
+  -*,
+  cert-*,
+  bugprone-*,
+  clang-analyzer-*,
+  -clang-analyzer-osx.*,
+  -clang-analyzer-fuchsia.*,
+  -clang-analyzer-webkit.*,
+  -clang-analyzer-optin.osx.*,
+  -clang-analyzer-optin.mpi.*,
+  -clang-analyzer-optin.performance.GCDAntipattern,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-reserved-identifier,
+  -cert-dcl37-c,
+  -cert-dcl51-cpp
+WarningsAsErrors: '*'
+SystemHeaders: false
+FormatStyle: none
+...

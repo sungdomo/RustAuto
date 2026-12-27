@@ -64,12 +64,54 @@ indexing_slicing = "deny"
 undocumented_unsafe_blocks = "deny"
 ```
 
-Run target-aware static linting and formatting directly with the staged RustAuto toolchain (`clippy-driver`, `cargo-clippy`, `rustfmt`, `cargo-fmt`, `rust-src`, `rust-analyzer-proc-macro-srv`, and `clangd` are bundled in the release archive; see `docs/IDE_SETUP.md` for VS Code and `clangd` templates):
+Run target-aware static linting and formatting directly with the staged RustAuto toolchain (`clippy-driver`, `cargo-clippy`, `rustfmt`, `cargo-fmt`, `rust-src`, `rust-analyzer-proc-macro-srv`, `clangd`, and `clang-tidy` are bundled in the release archive; see `docs/IDE_SETUP.md` for VS Code, `clangd`, and `clang-tidy` templates):
 
 ```bash
 cargo +rustauto fmt --check
 cargo +rustauto clippy --offline --target tricore-tc18-unknown-none-eabi -- -D warnings
 ```
+
+### Automotive Safety C11 / C++17 Static Analysis (`clang-tidy`)
+
+For C11 and C++17 firmware modules (standalone CMake projects and mixed Rust + C/C++ Cargo FFI crates), RustAuto stages the LLVM 22 `clang-tidy` binary (`bin/clang-tidy`) alongside curated automotive safety presets in `cmake/clang-tidy/` (staged to `share/rustauto/clang-tidy/` in installed toolchains) and starter `.clang-tidy` files in `examples/cmake-cpp-demo/.clang-tidy` and `examples/cargo-c-ffi-demo/.clang-tidy`.
+
+- **Presets (`WarningsAsErrors: '*'`, `SystemHeaders: false`)**:
+  - `c11-automotive.clang-tidy`: C11 firmware preset enabling `cert-*`, `bugprone-*`, and `clang-analyzer-*`.
+  - `cpp17-automotive.clang-tidy`: C++17 firmware preset enabling `cert-*`, `bugprone-*`, `clang-analyzer-*`, `cppcoreguidelines-*`, and `hicpp-*`.
+- **Guideline Traceability**:
+
+| `clang-tidy` Check Family | Primary Standard / Guideline Traceability | Safety Defects Targeted |
+| :--- | :--- | :--- |
+| `cert-*` | SEI CERT C (`EXP`, `ERR`, `FLP`, `MSC`, `STR`, `DCL`) & SEI CERT C++ (`DCL`, `ERR`, `MEM`, `MSC`, `OOP`) | Unchecked error returns, floating-point loop counters, unsafe string/conversion calls, invalid exception/object semantics |
+| `bugprone-*` | SEI CERT C / C++ & AUTOSAR C++14 (`A0`, `A5`, `M5`) | Narrowing conversions, integer division truncation, macro side effects, branch clones, suspicious `memset`/`sizeof`, dangling handles, unchecked `std::optional` |
+| `clang-analyzer-*` | SEI CERT C / C++ (`EXP33-C`, `EXP34-C`, `INT33-C`, `MEM30-C`) | Path-sensitive null dereference, division by zero, uninitialized reads, stack address escape, dead stores, use-after-free |
+| `cppcoreguidelines-*` | C++ Core Guidelines & AUTOSAR C++14 (`A4`, `A7`, `A8`, `A12`, `M5`) | Uninitialized variables, narrowing conversions, slicing, special member function invariants, `noexcept` move/swap/destructor rules |
+| `hicpp-*` | High Integrity C++ v4.0 & AUTOSAR C++14 (`A4`, `A7`, `A10`, `A12`, `M6`) | Deprecated C headers, missing `switch` defaults, implicit conversions, `override` enforcement, `nullptr` usage, explicit move/copy rules |
+
+- **Freestanding TriCore / RH850 Suppressions**: To avoid false positives on bare-metal MMIO register headers, iLLD/CC-RH vendor macros, inline assembly (`dsync`/`syncm`/`mtcr`/`stsr`), and C FFI boundaries, the curated presets explicitly suppress host-only analyzers (`clang-analyzer-osx.*`, `clang-analyzer-fuchsia.*`, `clang-analyzer-webkit.*`, `clang-analyzer-optin.osx.*`, `clang-analyzer-optin.mpi.*`, `clang-analyzer-optin.performance.GCDAntipattern`) and noisy stylistic/MMIO checks (`bugprone-easily-swappable-parameters`, `bugprone-reserved-identifier`, `cert-dcl37-c`, `cert-dcl51-cpp`, `cppcoreguidelines-avoid-magic-numbers`, `cppcoreguidelines-pro-type-reinterpret-cast`, `cppcoreguidelines-pro-bounds-pointer-arithmetic`, `cppcoreguidelines-pro-bounds-array-to-pointer-decay`, `cppcoreguidelines-pro-type-vararg`, `cppcoreguidelines-avoid-c-arrays`, `cppcoreguidelines-avoid-non-const-global-variables`, `cppcoreguidelines-macro-usage`, `cppcoreguidelines-owning-memory`, `hicpp-avoid-c-arrays`, `hicpp-braces-around-statements`, `hicpp-no-array-decay`, `hicpp-no-assembler`, `hicpp-uppercase-literal-suffix`, `hicpp-vararg`).
+- **Opt-In Enforcement**: `rustauto-safety-check` intentionally remains focused on fast compiler flag validation so incremental builds pay zero AST-parsing overhead unless the user opts in via `-DRUSTAUTO_ENABLE_CLANG_TIDY=ON` or invokes `clang-tidy` directly.
+
+```bash
+# CMake firmware project (TriCore TC1.8 or RH850 G4MH) with opt-in clang-tidy + SARIF/text export
+cmake -S examples/cmake-cpp-demo -B build/cmake-tidy-tc49x \
+  -DCMAKE_TOOLCHAIN_FILE=cmake/tricore-rustauto.cmake \
+  -DRUSTAUTO_CPU=tc49x \
+  -DRUSTAUTO_ENABLE_CLANG_TIDY=ON \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build build/cmake-tidy-tc49x --target dsp_c_clang_tidy cmake_cpp_demo.elf_clang_tidy
+
+# Direct target-aware clang-tidy invocation on mixed Rust + C/C++ Cargo FFI sources
+build/toolchain/bin/clang-tidy \
+  --config-file=examples/cargo-c-ffi-demo/.clang-tidy \
+  examples/cargo-c-ffi-demo/csrc/sensor_c.c \
+  -- --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -std=c11 -ffreestanding -Iexamples/cargo-c-ffi-demo/csrc
+```
+
+- **ISO 26262-6 / MISRA C:2012 Coverage Boundary**: Upstream LLVM `clang-tidy` provides substantial overlap with SEI CERT C, SEI CERT C++, and AUTOSAR C++14 coding guidelines, **but does NOT provide full ISO 26262-6 MISRA C:2012 certification coverage on its own**. Safety projects claiming MISRA C:2012 compliance MUST pair RustAuto with an external qualified MISRA C:2012 analyzer (for example Polyspace Bug Finder/Code Prover, Perforce Helix QAC, Synopsys Coverity, LDRA TBvision, or PC-lint Plus) for rules not enforced by upstream `clang-tidy`, including:
+  - **Essential Type Model** (MISRA C:2012 Rules 10.1–10.8) and strict implicit conversion sign/width matrices;
+  - **System-Wide / Cross-Translation-Unit Rules** (Rules 8.x linkage/tentative definitions, Rule 5.x identifier uniqueness across translation units, Rule 2.x unused project-wide declarations);
+  - **Preprocessor & Macro Hygiene** (Rules 20.1–20.14 token pasting, `#undef`, conditional inclusion structure);
+  - **MISRA Directives & Formal Compliance Artifacts** (Directives 1.1, 4.1, 4.3, 4.6, 4.10, plus formal deviation records and MISRA compliance matrices).
 
 ## 3. Floating-Point (`+fpu` / `+dfpu`) & Math Policy
 

@@ -40,3 +40,18 @@ if(RUSTAUTO_ENABLE_STACK_CHECK AND COMMAND rustauto_add_stack_check)
     SARIF "${CMAKE_CURRENT_BINARY_DIR}/cmake_cpp_demo.stack.sarif"
   )
 endif()
+
+option(RUSTAUTO_ENABLE_CLANG_TIDY "Run clang-tidy automotive safety checks on C/C++ sources" OFF)
+if(RUSTAUTO_ENABLE_CLANG_TIDY AND COMMAND rustauto_add_clang_tidy)
+  set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+  rustauto_add_clang_tidy(dsp_c
+    PRESET c11
+    TEXT "${CMAKE_CURRENT_BINARY_DIR}/dsp_c.clang-tidy.txt"
+    SARIF "${CMAKE_CURRENT_BINARY_DIR}/dsp_c.clang-tidy.sarif"
+  )
+  rustauto_add_clang_tidy(cmake_cpp_demo.elf
+    PRESET cpp17
+    TEXT "${CMAKE_CURRENT_BINARY_DIR}/cmake_cpp_demo.clang-tidy.txt"
+    SARIF "${CMAKE_CURRENT_BINARY_DIR}/cmake_cpp_demo.clang-tidy.sarif"
+  )
+endif()

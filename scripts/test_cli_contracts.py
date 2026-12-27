@@ -566,6 +566,7 @@ class TestInstallToolchainLifecycle(unittest.TestCase):
         "cargo-rustauto-cov",
         "rustauto-runner",
         "clangd",
+        "clang-tidy",
         "clippy-driver",
         "cargo-clippy",
         "rustfmt",
@@ -576,6 +577,7 @@ class TestInstallToolchainLifecycle(unittest.TestCase):
         "lsl-to-ld.py",
         "cargo-stack-check.sh",
         "verify-tricore-flash-elf.py",
+        "clang-tidy-report.py",
     )
 
     def _create_mock_archive(self, archive_dir: Path, version: str) -> None:

@@ -12,12 +12,13 @@ Usage: $0 [--link-name <name>] [--skip-target-builds] <release-tarball.tar.gz>
 Clean-room smoke test for a self-contained RustAuto binary release tarball:
   1. Verifies the tarball SHA-256 digest file if <tarball>.sha256 exists.
   2. Extracts the archive into an isolated directory outside the source tree.
-  3. Verifies required binaries (rustc, cargo, clang, clang++, clangd, lld,
-     llvm-profdata, llvm-cov, rustauto-self-test, rustauto-stack-analyzer,
-     rustauto-safety-check, cargo-rustauto-cov, rustauto-runner, clippy-driver,
-     cargo-clippy, rustfmt, cargo-fmt, rust-analyzer-proc-macro-srv),
-     helper scripts (lsl-to-ld.py, cargo-stack-check.sh,
-     verify-tricore-flash-elf.py), rust-src, and all ten target sysroots
+  3. Verifies required binaries (rustc, cargo, clang, clang++, clangd,
+     clang-tidy, lld, llvm-profdata, llvm-cov, rustauto-self-test,
+     rustauto-stack-analyzer, rustauto-safety-check, cargo-rustauto-cov,
+     rustauto-runner, clippy-driver, cargo-clippy, rustfmt, cargo-fmt,
+     rust-analyzer-proc-macro-srv), helper scripts (lsl-to-ld.py,
+     cargo-stack-check.sh, verify-tricore-flash-elf.py,
+     clang-tidy-report.py), rust-src, and all ten target sysroots
      (6 no_std with HAL/profiler libs + 4 std).
   4. Verifies that corrupting a file causes install-toolchain.sh to fail
      before creating or modifying the target prefix.
@@ -138,6 +139,7 @@ for manifest_entry in \
   "./toolchain/bin/llvm-profdata" \
   "./toolchain/bin/llvm-cov" \
   "./toolchain/bin/clangd" \
+  "./toolchain/bin/clang-tidy" \
   "./toolchain/bin/clippy-driver" \
   "./toolchain/bin/cargo-clippy" \
   "./toolchain/bin/rustfmt" \
@@ -145,7 +147,8 @@ for manifest_entry in \
   "./toolchain/libexec/rust-analyzer-proc-macro-srv" \
   "./scripts/lsl-to-ld.py" \
   "./scripts/cargo-stack-check.sh" \
-  "./scripts/verify-tricore-flash-elf.py"; do
+  "./scripts/verify-tricore-flash-elf.py" \
+  "./scripts/clang-tidy-report.py"; do
   if ! grep -Fq "  ${manifest_entry}" "${PKG_DIR}/MANIFEST.sha256"; then
     echo "ERROR: MANIFEST.sha256 missing expected entry '${manifest_entry}'." >&2
     exit 1
@@ -285,6 +288,7 @@ verify_helper_scripts "${INSTALL_PREFIX}/scripts" "installed prefix"
 
 echo "[test-release-tarball] Verifying staged IDE, lint, and formatting binaries..."
 "${INSTALL_PREFIX}/bin/clangd" --version >/dev/null
+"${INSTALL_PREFIX}/bin/clang-tidy" --version >/dev/null
 "${INSTALL_PREFIX}/bin/rustfmt" --version >/dev/null
 "${INSTALL_PREFIX}/bin/clippy-driver" --version >/dev/null
 RUST_ANALYZER_INTERNALS_DO_NOT_USE=1 "${INSTALL_PREFIX}/libexec/rust-analyzer-proc-macro-srv" --version >/dev/null
@@ -309,6 +313,8 @@ echo "[test-release-tarball] Running clean-room CLI and helper script smoke chec
   "${INSTALL_PREFIX}/scripts/verify-tricore-flash-elf.py" --self-test >/dev/null
   "${PKG_DIR}/scripts/cargo-stack-check.sh" --help >/dev/null
   "${INSTALL_PREFIX}/scripts/cargo-stack-check.sh" --help >/dev/null
+  "${PKG_DIR}/scripts/clang-tidy-report.py" --self-test >/dev/null
+  "${INSTALL_PREFIX}/scripts/clang-tidy-report.py" --self-test >/dev/null
 )
 
 echo "[test-release-tarball] Running rustauto-self-test against ${INSTALL_PREFIX}..."

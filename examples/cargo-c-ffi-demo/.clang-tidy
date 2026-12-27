@@ -1,0 +1,40 @@
+# Starter RustAuto automotive safety clang-tidy configuration for mixed Rust + C11/C++17 FFI.
+# Derived from cmake/clang-tidy/cpp17-automotive.clang-tidy (clang-tidy
+# automatically scopes C++-only checks to C++ translation units).
+---
+Checks: >
+  -*,
+  cert-*,
+  bugprone-*,
+  clang-analyzer-*,
+  cppcoreguidelines-*,
+  hicpp-*,
+  -clang-analyzer-osx.*,
+  -clang-analyzer-fuchsia.*,
+  -clang-analyzer-webkit.*,
+  -clang-analyzer-optin.osx.*,
+  -clang-analyzer-optin.mpi.*,
+  -clang-analyzer-optin.performance.GCDAntipattern,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-reserved-identifier,
+  -cert-dcl37-c,
+  -cert-dcl51-cpp,
+  -cppcoreguidelines-avoid-c-arrays,
+  -cppcoreguidelines-avoid-magic-numbers,
+  -cppcoreguidelines-avoid-non-const-global-variables,
+  -cppcoreguidelines-macro-usage,
+  -cppcoreguidelines-owning-memory,
+  -cppcoreguidelines-pro-bounds-array-to-pointer-decay,
+  -cppcoreguidelines-pro-bounds-pointer-arithmetic,
+  -cppcoreguidelines-pro-type-reinterpret-cast,
+  -cppcoreguidelines-pro-type-vararg,
+  -hicpp-avoid-c-arrays,
+  -hicpp-braces-around-statements,
+  -hicpp-no-array-decay,
+  -hicpp-no-assembler,
+  -hicpp-uppercase-literal-suffix,
+  -hicpp-vararg
+WarningsAsErrors: '*'
+SystemHeaders: false
+FormatStyle: none
+...

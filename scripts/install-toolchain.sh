@@ -643,14 +643,14 @@ install_from_archive() {
     cargo llvm-profdata llvm-cov \
     rustauto-self-test rustauto-safety-check rustauto-stack-analyzer \
     cargo-rustauto-cov rustauto-runner \
-    clangd clippy-driver cargo-clippy rustfmt cargo-fmt rust-analyzer-proc-macro-srv; do
+    clangd clang-tidy clippy-driver cargo-clippy rustfmt cargo-fmt rust-analyzer-proc-macro-srv; do
     if [[ ! -x "${PREBUILT_DIR}/bin/${tool}" ]]; then
       echo "ERROR: prebuilt ${tool} not found or not executable at ${PREBUILT_DIR}/bin/${tool}." >&2
       echo "Target prefix '${PREFIX}' was not modified." >&2
       exit 1
     fi
   done
-  for helper in lsl-to-ld.py cargo-stack-check.sh verify-tricore-flash-elf.py; do
+  for helper in lsl-to-ld.py cargo-stack-check.sh verify-tricore-flash-elf.py clang-tidy-report.py; do
     if [[ ! -x "${ROOT_DIR}/scripts/${helper}" ]]; then
       echo "ERROR: helper script ${ROOT_DIR}/scripts/${helper} not found or not executable." >&2
       echo "Target prefix '${PREFIX}' was not modified." >&2
@@ -671,7 +671,7 @@ install_from_archive() {
   if [[ "${PREFIX}" == "${resolved_src}" ]]; then
     echo "[install-toolchain] Using prebuilt toolchain in place at ${PREFIX}"
     mkdir -p "${PREFIX}/scripts"
-    for helper in lsl-to-ld.py cargo-stack-check.sh verify-tricore-flash-elf.py; do
+    for helper in lsl-to-ld.py cargo-stack-check.sh verify-tricore-flash-elf.py clang-tidy-report.py; do
       if [[ ! -x "${PREFIX}/scripts/${helper}" ]]; then
         cp -pf "${ROOT_DIR}/scripts/${helper}" "${PREFIX}/scripts/${helper}"
       fi
@@ -699,7 +699,7 @@ install_from_archive() {
     cp -a "${PREBUILT_DIR}/." "${STAGE_DIR}/"
 
     mkdir -p "${STAGE_DIR}/scripts"
-    for helper in lsl-to-ld.py cargo-stack-check.sh verify-tricore-flash-elf.py; do
+    for helper in lsl-to-ld.py cargo-stack-check.sh verify-tricore-flash-elf.py clang-tidy-report.py; do
       if [[ ! -x "${STAGE_DIR}/scripts/${helper}" ]]; then
         cp -pf "${ROOT_DIR}/scripts/${helper}" "${STAGE_DIR}/scripts/${helper}"
       fi
@@ -729,13 +729,13 @@ install_from_archive() {
       rustc cargo llvm-profdata llvm-cov \
       rustauto-self-test rustauto-safety-check rustauto-stack-analyzer \
       cargo-rustauto-cov rustauto-runner \
-      clangd clippy-driver cargo-clippy rustfmt cargo-fmt rust-analyzer-proc-macro-srv; do
+      clangd clang-tidy clippy-driver cargo-clippy rustfmt cargo-fmt rust-analyzer-proc-macro-srv; do
       if [[ ! -x "${STAGE_DIR}/bin/${tool}" ]]; then
         echo "ERROR: staged binary ${STAGE_DIR}/bin/${tool} is missing or not executable; target prefix '${PREFIX}' was not modified." >&2
         exit 1
       fi
     done
-    for helper in lsl-to-ld.py cargo-stack-check.sh verify-tricore-flash-elf.py; do
+    for helper in lsl-to-ld.py cargo-stack-check.sh verify-tricore-flash-elf.py clang-tidy-report.py; do
       if [[ ! -x "${STAGE_DIR}/scripts/${helper}" ]]; then
         echo "ERROR: staged helper ${STAGE_DIR}/scripts/${helper} is missing or not executable; target prefix '${PREFIX}' was not modified." >&2
         exit 1
@@ -898,7 +898,7 @@ install_from_source_tree() {
       exit 1
     fi
   done
-  for helper in lsl-to-ld.py cargo-stack-check.sh verify-tricore-flash-elf.py; do
+  for helper in lsl-to-ld.py cargo-stack-check.sh verify-tricore-flash-elf.py clang-tidy-report.py; do
     if [[ ! -x "${ROOT_DIR}/scripts/${helper}" ]]; then
       echo "ERROR: helper script ${ROOT_DIR}/scripts/${helper} not found or not executable." >&2
       exit 1
@@ -928,11 +928,16 @@ install_from_source_tree() {
       sync_dir_incremental "${ROOT_DIR}/build/llvm-rustc/lib/clang-runtimes" "${PREFIX}/lib/clang-runtimes"
     fi
   fi
-  if [[ ! -x "${ROOT_DIR}/build/llvm-rustc/bin/clangd" ]]; then
-    echo "ERROR: ${ROOT_DIR}/build/llvm-rustc/bin/clangd not found or not executable; run 'make build-llvm' first." >&2
-    exit 1
+  for clang_tool in clangd clang-tidy; do
+    if [[ ! -x "${ROOT_DIR}/build/llvm-rustc/bin/${clang_tool}" ]]; then
+      echo "ERROR: ${ROOT_DIR}/build/llvm-rustc/bin/${clang_tool} not found or not executable; run 'make build-llvm' first." >&2
+      exit 1
+    fi
+    copy_deref_if_newer "${ROOT_DIR}/build/llvm-rustc/bin/${clang_tool}" "${PREFIX}/bin/${clang_tool}"
+  done
+  if [[ -d "${ROOT_DIR}/cmake/clang-tidy" ]]; then
+    sync_dir_incremental "${ROOT_DIR}/cmake/clang-tidy" "${PREFIX}/share/rustauto/clang-tidy"
   fi
-  copy_deref_if_newer "${ROOT_DIR}/build/llvm-rustc/bin/clangd" "${PREFIX}/bin/clangd"
   local LLVM_MC="${LLVM_MC:-${ROOT_DIR}/build/llvm-rustc/bin/llvm-mc}"
   if [[ ! -x "${LLVM_MC}" ]]; then
     echo "ERROR: ${LLVM_MC} not found; build LLVM (llvm-mc) first." >&2

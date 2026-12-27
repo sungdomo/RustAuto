@@ -13,6 +13,8 @@ When you install RustAuto via `./scripts/install-toolchain.sh --link`, the insta
 | `clippy-driver` & `cargo-clippy` | `bin/clippy-driver`, `bin/cargo-clippy` | Target-aware Rust static analysis (`cargo clippy`) |
 | `rustfmt` & `cargo-fmt` | `bin/rustfmt`, `bin/cargo-fmt` | Canonical Rust code formatting (`cargo fmt`) |
 | `clangd` | `bin/clangd` | LLVM 22 C11 / C++17 language server with TriCore and RH850 target awareness |
+| `clang-tidy` | `bin/clang-tidy` | LLVM 22 target-aware C11 / C++17 static analyzer (`cert-*`, `bugprone-*`, `clang-analyzer-*`, `cppcoreguidelines-*`, `hicpp-*`) |
+| Automotive `clang-tidy` presets | `share/rustauto/clang-tidy/` | Curated `c11-automotive.clang-tidy` and `cpp17-automotive.clang-tidy` presets with `WarningsAsErrors: '*'` |
 | `BUILD_METADATA.txt` & `MANIFEST.sha256` | Toolchain root | Release provenance metadata and offline SHA-256 integrity manifest (`--verify`) |
 
 ## 1. Install, Pin, and Manage Versioned Toolchains
@@ -59,8 +61,8 @@ Install the standard VS Code extensions:
 
 Starter workspace templates are provided directly in the bundled examples:
 - `examples/cargo-nostd-demo/.vscode/settings.json` — `#![no_std]` Rust firmware (TriCore / RH850)
-- `examples/cargo-c-ffi-demo/.vscode/settings.json` and `examples/cargo-c-ffi-demo/.clangd` — Mixed Rust + C11/C++17 FFI firmware
-- `examples/cmake-cpp-demo/.vscode/settings.json` and `examples/cmake-cpp-demo/.clangd` — Standalone C11/C++17 CMake firmware
+- `examples/cargo-c-ffi-demo/.vscode/settings.json`, `.clangd`, and `.clang-tidy` — Mixed Rust + C11/C++17 FFI firmware
+- `examples/cmake-cpp-demo/.vscode/settings.json`, `.clangd`, and `.clang-tidy` — Standalone C11/C++17 CMake firmware
 
 ### Minimal `.vscode/settings.json` for `#![no_std]` Rust Firmware
 
@@ -138,3 +140,52 @@ cargo clippy --offline --target tricore-tc18-unknown-none-eabi -- -D warnings
 # Run Clippy on RH850 G4MH
 cargo clippy --offline --target rh850-g4mh-unknown-none-eabi -- -D warnings
 ```
+
+### C11 / C++17 Static Analysis (`clang-tidy`)
+
+RustAuto ships `bin/clang-tidy` alongside curated presets (`c11-automotive.clang-tidy` and `cpp17-automotive.clang-tidy` in `cmake/clang-tidy/` and `<prefix>/share/rustauto/clang-tidy/`) and an opt-in CMake helper (`cmake/rustauto-clang-tidy.cmake`, automatically included by `cmake/tricore-rustauto.cmake` and `cmake/rh850-rustauto.cmake`).
+
+#### CMake Firmware Projects (`examples/cmake-cpp-demo`)
+
+Static analysis is off by default so incremental builds pay zero AST-parsing cost. Opt in with `-DRUSTAUTO_ENABLE_CLANG_TIDY=ON` to run `clang-tidy` against `compile_commands.json` and export both plain-text (`.clang-tidy.txt`) and SARIF 2.1.0 (`.clang-tidy.sarif`) reports:
+
+```bash
+# TriCore TC1.6.2 (tc37x) or TC1.8 (tc49x)
+cmake -S examples/cmake-cpp-demo -B examples/cmake-cpp-demo/build-tc49x \
+  -DCMAKE_TOOLCHAIN_FILE=cmake/tricore-rustauto.cmake \
+  -DRUSTAUTO_CPU=tc49x \
+  -DRUSTAUTO_ENABLE_CLANG_TIDY=ON \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build examples/cmake-cpp-demo/build-tc49x --target dsp_c_clang_tidy cmake_cpp_demo.elf_clang_tidy
+
+# RH850 G4MH
+cmake -S examples/cmake-cpp-demo -B examples/cmake-cpp-demo/build-g4mh \
+  -DCMAKE_TOOLCHAIN_FILE=cmake/rh850-rustauto.cmake \
+  -DRUSTAUTO_CPU=rh850g4mh \
+  -DRUSTAUTO_ENABLE_CLANG_TIDY=ON \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build examples/cmake-cpp-demo/build-g4mh --target dsp_c_clang_tidy cmake_cpp_demo.elf_clang_tidy
+```
+
+#### Mixed Rust + C/C++ Cargo FFI Projects (`examples/cargo-c-ffi-demo`)
+
+Run `clang-tidy` using the starter `.clang-tidy` file next to `cargo +rustauto clippy` in one CI pipeline:
+
+```bash
+# Check Rust #![no_std] code
+cargo +rustauto clippy --offline --manifest-path examples/cargo-c-ffi-demo/Cargo.toml \
+  --target tricore-tc162-unknown-none-eabi -- -D warnings
+
+# Check C11 and C++17 FFI sources with the bundled TriCore target flags
+~/.local/rustauto/bin/clang-tidy \
+  --config-file=examples/cargo-c-ffi-demo/.clang-tidy \
+  examples/cargo-c-ffi-demo/csrc/sensor_c.c \
+  -- --target=tricore-unknown-none-eabi -mcpu=tc37x -std=c11 -ffreestanding -Iexamples/cargo-c-ffi-demo/csrc
+
+~/.local/rustauto/bin/clang-tidy \
+  --config-file=examples/cargo-c-ffi-demo/.clang-tidy \
+  examples/cargo-c-ffi-demo/csrc/ctrl_cpp.cpp \
+  -- --target=tricore-unknown-none-eabi -mcpu=tc37x -std=c++17 -fno-exceptions -fno-rtti -ffreestanding -Iexamples/cargo-c-ffi-demo/csrc
+```
+
+> **Rule coverage note**: Upstream `clang-tidy` covers SEI CERT C, SEI CERT C++, and many AUTOSAR C++14 rules, but does **not** provide full ISO 26262-6 MISRA C:2012 certification coverage (such as the MISRA C:2012 essential type model, system-wide cross-TU linkage checks, or formal compliance matrices). See `qualification/SAFETY_MANUAL.md` for the detailed guideline traceability table and MISRA C:2012 coverage boundary.

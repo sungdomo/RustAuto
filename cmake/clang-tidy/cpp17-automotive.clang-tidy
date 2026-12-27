@@ -1,0 +1,46 @@
+# RustAuto Curated Automotive Safety Preset — C++17 (TriCore & RH850)
+#
+# Enables CERT C/C++, bugprone, Clang Static Analyzer, and automotive-aligned
+# C++ Core Guidelines and HICPP (AUTOSAR C++14) checks while suppressing
+# host-only analyzers and stylistic/MMIO checks that trigger false positives on
+# freestanding AURIX TriCore and Renesas RH850 register/BSP headers and C FFI.
+#
+# See qualification/SAFETY_MANUAL.md for guideline traceability and the
+# coverage boundary with external qualified MISRA C:2012 / AUTOSAR analyzers.
+---
+Checks: >
+  -*,
+  cert-*,
+  bugprone-*,
+  clang-analyzer-*,
+  cppcoreguidelines-*,
+  hicpp-*,
+  -clang-analyzer-osx.*,
+  -clang-analyzer-fuchsia.*,
+  -clang-analyzer-webkit.*,
+  -clang-analyzer-optin.osx.*,
+  -clang-analyzer-optin.mpi.*,
+  -clang-analyzer-optin.performance.GCDAntipattern,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-reserved-identifier,
+  -cert-dcl37-c,
+  -cert-dcl51-cpp,
+  -cppcoreguidelines-avoid-c-arrays,
+  -cppcoreguidelines-avoid-magic-numbers,
+  -cppcoreguidelines-avoid-non-const-global-variables,
+  -cppcoreguidelines-macro-usage,
+  -cppcoreguidelines-owning-memory,
+  -cppcoreguidelines-pro-bounds-array-to-pointer-decay,
+  -cppcoreguidelines-pro-bounds-pointer-arithmetic,
+  -cppcoreguidelines-pro-type-reinterpret-cast,
+  -cppcoreguidelines-pro-type-vararg,
+  -hicpp-avoid-c-arrays,
+  -hicpp-braces-around-statements,
+  -hicpp-no-array-decay,
+  -hicpp-no-assembler,
+  -hicpp-uppercase-literal-suffix,
+  -hicpp-vararg
+WarningsAsErrors: '*'
+SystemHeaders: false
+FormatStyle: none
+...

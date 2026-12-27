@@ -56,6 +56,10 @@ build_tarball() {
   cp "${ROOT_DIR}"/targets/*.json "${pkg_dir}/targets/"
   cp "${ROOT_DIR}"/patches/*.patch "${pkg_dir}/patches/"
   cp "${ROOT_DIR}"/cmake/*.cmake "${pkg_dir}/cmake/"
+  if [[ -d "${ROOT_DIR}/cmake/clang-tidy" ]]; then
+    mkdir -p "${pkg_dir}/cmake/clang-tidy"
+    cp "${ROOT_DIR}"/cmake/clang-tidy/*.clang-tidy "${pkg_dir}/cmake/clang-tidy/"
+  fi
   cp -a "${ROOT_DIR}/bsp/common/." "${pkg_dir}/bsp/common/"
   cp -a "${ROOT_DIR}/bsp/tricore-tc3xx/." "${pkg_dir}/bsp/tricore-tc3xx/"
   cp -a "${ROOT_DIR}/bsp/tricore-tc4xx/." "${pkg_dir}/bsp/tricore-tc4xx/"
@@ -186,7 +190,7 @@ Version: ${VERSION}
 LLVM_Baseline: llvmorg-22.1.8
 Rust_Baseline: 1.100.1
 Clang_C_CXX: Standalone C11 / C++17 (multilib.yaml: tc162, tc18, g3m, g4mh, g4mh-fxu)
-IDE_Tools: rust-src, clippy-driver, cargo-clippy, rustfmt, cargo-fmt, rust-analyzer-proc-macro-srv, clangd
+IDE_Tools: rust-src, clippy-driver, cargo-clippy, rustfmt, cargo-fmt, rust-analyzer-proc-macro-srv, clangd, clang-tidy
 Source_Date_Epoch: ${SOURCE_DATE_EPOCH}
 Targets: ${NOSTD_TARGETS[*]}
 Std_Targets: ${STD_TARGETS[*]}
