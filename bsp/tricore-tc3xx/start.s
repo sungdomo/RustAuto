@@ -118,6 +118,7 @@ _start:
 
 	.globl _halt
 _halt:
+	debug
 	j _halt
 	.size _start, . - _start
 

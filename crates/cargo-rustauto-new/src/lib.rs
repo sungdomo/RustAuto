@@ -3,6 +3,7 @@ pub mod templates;
 use rustauto_targets::catalog::{CatalogTarget, TARGET_CATALOG, lookup_target};
 use rustauto_targets::cli::{ArgParser, ArgToken};
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -342,6 +343,38 @@ pub fn resolve_target_and_cpu(
     Ok((target, cpu))
 }
 
+fn validate_no_control_chars_str(label: &str, value: &str) -> Result<(), String> {
+    if let Some(ch) = value.chars().find(|c| c.is_ascii_control()) {
+        return Err(format!(
+            "invalid {label}: contains ASCII control character (0x{:02X})",
+            ch as u32
+        ));
+    }
+    Ok(())
+}
+
+fn validate_no_control_chars_path(label: &str, path: &Path) -> Result<(), String> {
+    if let Some(&byte) = path
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .find(|b| b.is_ascii_control())
+    {
+        return Err(format!(
+            "invalid {label}: path contains ASCII control character (0x{byte:02X})"
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_resolved_assets(assets: &ResolvedAssets) -> Result<(), String> {
+    validate_no_control_chars_path("resolved prefix_dir", &assets.prefix_dir)?;
+    validate_no_control_chars_path("resolved bsp_dir", &assets.bsp_dir)?;
+    validate_no_control_chars_path("resolved cmake_dir", &assets.cmake_dir)?;
+    validate_no_control_chars_path("resolved crates_dir", &assets.crates_dir)?;
+    Ok(())
+}
+
 fn assets_from_prefix(prefix: &Path) -> Option<ResolvedAssets> {
     let share = prefix.join("share").join("rustauto");
     if share.join("bsp").is_dir() || share.join("crates").is_dir() || share.join("cmake").is_dir() {
@@ -355,12 +388,15 @@ fn assets_from_prefix(prefix: &Path) -> Option<ResolvedAssets> {
     None
 }
 
-fn assets_from_repo_root(root: &Path) -> Option<ResolvedAssets> {
+fn assets_from_repo_root<F>(root: &Path, get_env: &F) -> Option<ResolvedAssets>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
     if root.join("bsp").is_dir() && root.join("crates").join("rustauto-cc").is_dir() {
         let prefix_dir = if root.join("build").join("toolchain").is_dir() {
             root.join("build").join("toolchain")
         } else {
-            default_home_prefix()
+            default_home_prefix_with_env(get_env)
         };
         return Some(ResolvedAssets {
             prefix_dir,
@@ -372,8 +408,11 @@ fn assets_from_repo_root(root: &Path) -> Option<ResolvedAssets> {
     None
 }
 
-fn default_home_prefix() -> PathBuf {
-    env::var_os("HOME")
+fn default_home_prefix_with_env<F>(get_env: &F) -> PathBuf
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    get_env("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/usr/local"))
         .join(".local")
@@ -381,6 +420,13 @@ fn default_home_prefix() -> PathBuf {
 }
 
 pub fn discover_assets(explicit_prefix: Option<&Path>) -> ResolvedAssets {
+    discover_assets_with_env(explicit_prefix, |k| env::var_os(k))
+}
+
+fn discover_assets_with_env<F>(explicit_prefix: Option<&Path>, get_env: F) -> ResolvedAssets
+where
+    F: Fn(&str) -> Option<OsString>,
+{
     if let Some(p) = explicit_prefix {
         let abs = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         if let Some(found) = assets_from_prefix(&abs) {
@@ -396,7 +442,7 @@ pub fn discover_assets(explicit_prefix: Option<&Path>) -> ResolvedAssets {
     }
 
     for env_key in ["RUSTAUTO_PREFIX", "RUSTAUTO_TOOLCHAIN_DIR"] {
-        if let Some(val) = env::var_os(env_key)
+        if let Some(val) = get_env(env_key)
             && !val.is_empty()
         {
             let p = PathBuf::from(val);
@@ -415,14 +461,14 @@ pub fn discover_assets(explicit_prefix: Option<&Path>) -> ResolvedAssets {
         return found;
     }
 
-    let home_prefix = default_home_prefix();
+    let home_prefix = default_home_prefix_with_env(&get_env);
     if let Some(found) = assets_from_prefix(&home_prefix) {
         return found;
     }
 
     if let Ok(cwd) = env::current_dir() {
         for ancestor in cwd.ancestors() {
-            if let Some(found) = assets_from_repo_root(ancestor) {
+            if let Some(found) = assets_from_repo_root(ancestor, &get_env) {
                 return found;
             }
         }
@@ -513,6 +559,13 @@ fn copy_dir_excluding_target(
 }
 
 pub fn scaffold_project(cfg: &CliConfig) -> Result<ScaffoldSummary, String> {
+    scaffold_project_with_env(cfg, |k| env::var_os(k))
+}
+
+fn scaffold_project_with_env<F>(cfg: &CliConfig, get_env: F) -> Result<ScaffoldSummary, String>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
     let (target, cpu) = resolve_target_and_cpu(cfg)?;
 
     let package_name = match &cfg.package_name {
@@ -530,9 +583,22 @@ pub fn scaffold_project(cfg: &CliConfig) -> Result<ScaffoldSummary, String> {
             .to_string(),
     };
     validate_package_name(&package_name)?;
+    validate_no_control_chars_str("--rustup-toolchain", &cfg.rustup_toolchain)?;
+    if let Some(prefix) = cfg.prefix.as_deref() {
+        validate_no_control_chars_path("--prefix", prefix)?;
+    } else {
+        for env_key in ["RUSTAUTO_PREFIX", "RUSTAUTO_TOOLCHAIN_DIR"] {
+            if let Some(val) = get_env(env_key)
+                && !val.is_empty()
+            {
+                validate_no_control_chars_path(env_key, Path::new(&val))?;
+            }
+        }
+    }
 
     check_destination_dir(&cfg.project_dir, cfg.force)?;
-    let assets = discover_assets(cfg.prefix.as_deref());
+    let assets = discover_assets_with_env(cfg.prefix.as_deref(), get_env);
+    validate_resolved_assets(&assets)?;
 
     let rustauto_cc_dep = if cfg.template == TemplateKind::CFfi {
         if cfg.vendor_crates {
@@ -1132,6 +1198,232 @@ mod tests {
         assert!(std_cfg.contains("runner = \"rustauto-runner\""));
         assert!(!std_cfg.contains("-Tdefault.ld"));
         assert!(!std_cfg.contains("dead-reloc-in-nonalloc"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_control_characters_in_prefix_env_and_rustup_toolchain() {
+        let root = temp_dir("control_char_rejection");
+        let valid_prefix = make_mock_prefix(&root);
+
+        for (label, bad_suffix) in [
+            ("lf", "\ninert_injected_line = \"INERT_MARKER\""),
+            ("cr", "\rinert_injected_line = \"INERT_MARKER\""),
+            ("nul", "\0injected"),
+            ("esc", "\x1binjected"),
+            ("del", "\x7finjected"),
+        ] {
+            // 1. --prefix with control char fails closed and creates no project_dir
+            let dest_prefix = root.join(format!("proj_prefix_{label}"));
+            let cfg_prefix = CliConfig {
+                project_dir: dest_prefix.clone(),
+                package_name: Some("ecu_test".to_string()),
+                target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+                template: TemplateKind::CFfi,
+                board: BoardMode::Silicon,
+                cpu: None,
+                prefix: Some(PathBuf::from(format!("/tmp/rustauto-prefix{bad_suffix}"))),
+                rustup_toolchain: "rustauto".to_string(),
+                vendor_crates: false,
+                force: false,
+            };
+            let err = scaffold_project(&cfg_prefix).unwrap_err();
+            assert!(err.contains("--prefix"), "label={label}, err={err}");
+            assert!(
+                !dest_prefix.exists(),
+                "project_dir should not be created on rejected --prefix ({label})"
+            );
+
+            // 2. --rustup-toolchain with control char fails closed and creates no project_dir
+            let dest_tc = root.join(format!("proj_tc_{label}"));
+            let cfg_tc = CliConfig {
+                project_dir: dest_tc.clone(),
+                package_name: Some("ecu_test".to_string()),
+                target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+                template: TemplateKind::NoStd,
+                board: BoardMode::Qemu,
+                cpu: None,
+                prefix: Some(valid_prefix.clone()),
+                rustup_toolchain: format!("rustauto{bad_suffix}"),
+                vendor_crates: false,
+                force: false,
+            };
+            let err = scaffold_project(&cfg_tc).unwrap_err();
+            assert!(
+                err.contains("--rustup-toolchain"),
+                "label={label}, err={err}"
+            );
+            assert!(
+                !dest_tc.exists(),
+                "project_dir should not be created on rejected --rustup-toolchain ({label})"
+            );
+
+            // 3. RUSTAUTO_PREFIX env var with control char fails closed
+            let dest_env = root.join(format!("proj_env_{label}"));
+            let cfg_env = CliConfig {
+                project_dir: dest_env.clone(),
+                package_name: Some("ecu_test".to_string()),
+                target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+                template: TemplateKind::CmakeCpp,
+                board: BoardMode::Qemu,
+                cpu: None,
+                prefix: None,
+                rustup_toolchain: "rustauto".to_string(),
+                vendor_crates: false,
+                force: false,
+            };
+            let bad_env_val = OsString::from(format!("/tmp/rustauto-prefix{bad_suffix}"));
+            let err = scaffold_project_with_env(&cfg_env, |k| {
+                if k == "RUSTAUTO_PREFIX" {
+                    Some(bad_env_val.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap_err();
+            assert!(err.contains("RUSTAUTO_PREFIX"), "label={label}, err={err}");
+            assert!(
+                !dest_env.exists(),
+                "project_dir should not be created on rejected RUSTAUTO_PREFIX ({label})"
+            );
+        }
+
+        // 4. HOME env var with control char fails closed when resolved into assets
+        let dest_home = root.join("proj_home_lf");
+        let cfg_home = CliConfig {
+            project_dir: dest_home.clone(),
+            package_name: Some("ecu_test".to_string()),
+            target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+            template: TemplateKind::NoStd,
+            board: BoardMode::Qemu,
+            cpu: None,
+            prefix: None,
+            rustup_toolchain: "rustauto".to_string(),
+            vendor_crates: false,
+            force: false,
+        };
+        let err = scaffold_project_with_env(&cfg_home, |k| {
+            if k == "HOME" {
+                Some(OsString::from("/tmp/bad\nhome"))
+            } else {
+                None
+            }
+        })
+        .unwrap_err();
+        assert!(err.contains("prefix_dir"), "err={err}");
+        assert!(!dest_home.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn escape_helpers_and_comment_renderers_never_emit_raw_control_chars() {
+        let payload = "a\\b\"c\nd\re\tf\0g\x1bh\x7fi";
+
+        let escaped = templates::escape_quoted(payload);
+        assert_eq!(escaped, r#"a\\b\"c\nd\re\tf\u0000g\u001bh\u007fi"#);
+        assert!(!escaped.chars().any(|c| c.is_ascii_control()));
+
+        let rust_escaped = templates::escape_rust_string(payload);
+        assert_eq!(
+            rust_escaped,
+            r#"a\\b\"c\nd\re\tf\u{0000}g\u{001b}h\u{007f}i"#
+        );
+        assert!(!rust_escaped.chars().any(|c| c.is_ascii_control()));
+
+        let comment = templates::sanitize_comment("line1\nline2\rline3\0end");
+        assert_eq!(comment, "line1 line2 line3 end");
+        assert!(!comment.contains('\n'));
+        assert!(!comment.contains('\r'));
+        assert!(!comment.chars().any(|c| c.is_control()));
+
+        // Verify direct template renderers neutralize injected newlines in comments and strings
+        let target = lookup_target("tricore-tc162-unknown-none-eabi").unwrap();
+        let injected_prefix = PathBuf::from("/tmp/prefix\ninjected_key = \"MARKER\"\rcr_line");
+        let assets = ResolvedAssets {
+            prefix_dir: injected_prefix.clone(),
+            bsp_dir: injected_prefix.join("share/rustauto/bsp"),
+            cmake_dir: injected_prefix.join("share/rustauto/cmake"),
+            crates_dir: injected_prefix.join("share/rustauto/crates"),
+        };
+
+        let cargo_cfg = templates::render_cargo_config(target, BoardMode::Silicon, &assets);
+        assert!(!cargo_cfg.contains('\r'));
+        assert!(
+            !cargo_cfg
+                .lines()
+                .any(|line| line.trim_start().starts_with("injected_key"))
+        );
+
+        let c_ffi_build =
+            templates::render_c_ffi_build_rs(target, "tc37x", BoardMode::Silicon, &assets);
+        assert!(!c_ffi_build.contains('\r'));
+        assert!(
+            !c_ffi_build
+                .lines()
+                .any(|line| line.trim_start().starts_with("injected_key"))
+        );
+
+        let bsp_build =
+            templates::render_bsp_build_rs(target, "tc37x", BoardMode::Silicon, &assets);
+        assert!(!bsp_build.contains('\r'));
+        assert!(
+            !bsp_build
+                .lines()
+                .any(|line| line.trim_start().starts_with("injected_key"))
+        );
+
+        let cmake = templates::render_cmake_lists("ecu-demo", target, "tc37x", &assets);
+        assert!(!cmake.contains('\r'));
+        assert!(
+            !cmake
+                .lines()
+                .any(|line| line.trim_start().starts_with("injected_key"))
+        );
+
+        let settings = templates::render_vscode_settings(
+            target,
+            TemplateKind::CFfi,
+            "rustauto\nINERT_TC_MARKER\rCR",
+            &assets,
+        );
+        assert!(!settings.contains('\r'));
+        assert!(
+            !settings
+                .lines()
+                .any(|line| line.trim_start().starts_with("INERT_TC_MARKER"))
+        );
+        assert!(settings.contains(r#"rustauto\nINERT_TC_MARKER\rCR"#));
+    }
+
+    #[test]
+    fn scaffolds_valid_paths_with_spaces_and_quotes() {
+        let root = temp_dir("spaces_and_quotes");
+        let prefix = root.join("my prefix \"quoted\"");
+        let share = prefix.join("share").join("rustauto");
+        fs::create_dir_all(prefix.join("bin")).unwrap();
+        fs::create_dir_all(share.join("bsp").join("tricore-tc3xx")).unwrap();
+        fs::create_dir_all(share.join("cmake")).unwrap();
+        fs::create_dir_all(share.join("crates").join("rustauto-cc")).unwrap();
+
+        let dest = root.join("ecu_app");
+        let cfg = CliConfig {
+            project_dir: dest.clone(),
+            package_name: None,
+            target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+            template: TemplateKind::CFfi,
+            board: BoardMode::Silicon,
+            cpu: None,
+            prefix: Some(prefix),
+            rustup_toolchain: "rustauto".to_string(),
+            vendor_crates: false,
+            force: false,
+        };
+        scaffold_project(&cfg).unwrap();
+
+        let settings = fs::read_to_string(dest.join(".vscode/settings.json")).unwrap();
+        assert!(settings.contains(r#"my prefix \"quoted\""#));
 
         let _ = fs::remove_dir_all(&root);
     }

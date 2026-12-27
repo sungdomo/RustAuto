@@ -26,6 +26,16 @@
           "description": "Break on _halt",
           "text": "break _halt",
           "ignoreFailures": true
+        },
+        {
+          "description": "Break on _default_trap_handler",
+          "text": "break _default_trap_handler",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Break on _default_hv_trap_handler",
+          "text": "break _default_hv_trap_handler",
+          "ignoreFailures": true
         }
       ]
     }

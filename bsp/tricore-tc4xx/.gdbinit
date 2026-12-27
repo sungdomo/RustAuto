@@ -12,13 +12,15 @@ target remote localhost:2331
 
 break rust_main
 break _halt
+break _default_trap_handler
+break _default_hv_trap_handler
 
 define rustauto-regs
   printf "=== TriCore TC1.8 Key Registers ===\n"
-  info registers d2 a0 a1 a8 a9 a10 a11 pc psw pcxi fcx lcx
+  info registers d2 d14 d15 a0 a1 a8 a9 a10 a11 pc psw pcxi fcx lcx
 end
 document rustauto-regs
-Inspect TriCore TC1.8 return register (d2), SDA bases (a0/a1/a8/a9), stack (a10), and CSA registers.
+Inspect TriCore TC1.8 return register (d2), trap class/TIN (d14/d15), SDA bases (a0/a1/a8/a9), stack (a10), return addr (a11), and CSA registers.
 end
 
 define rustauto-mailbox

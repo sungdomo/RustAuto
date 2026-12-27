@@ -1060,12 +1060,11 @@ pub fn is_clang_safety_target(target: &str) -> bool {
     normalized.starts_with("tricore-") || normalized.starts_with("rh850-")
 }
 
-fn expand_response_file(
+fn read_response_file_checked(
     path_str: &str,
     depth: usize,
-    active_files: &mut Vec<PathBuf>,
-    out: &mut Vec<String>,
-) -> Result<(), String> {
+    active_files: &[PathBuf],
+) -> Result<(PathBuf, String), String> {
     if path_str.is_empty() {
         return Err("empty response file path '@' is not allowed".to_string());
     }
@@ -1097,6 +1096,16 @@ fn expand_response_file(
 
     let content = String::from_utf8(raw)
         .map_err(|_| format!("response file '{path_str}' contains invalid UTF-8"))?;
+    Ok((identity, content))
+}
+
+fn expand_response_file(
+    path_str: &str,
+    depth: usize,
+    active_files: &mut Vec<PathBuf>,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    let (identity, content) = read_response_file_checked(path_str, depth, active_files)?;
 
     active_files.push(identity);
     let result = (|| {
@@ -1135,6 +1144,234 @@ fn expand_rustc_args<S: AsRef<str>>(args: &[S]) -> Result<Vec<String>, String> {
         }
     }
     Ok(expanded)
+}
+
+fn tokenize_clang_response_file(path_str: &str, content: &str) -> Result<Vec<String>, String> {
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum QuoteState {
+        None,
+        Single,
+        Double,
+    }
+
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote = QuoteState::None;
+    let mut chars = content.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            QuoteState::None => {
+                if ch.is_ascii_whitespace() {
+                    if in_token {
+                        if tokens.len() >= MAX_EXPANDED_ARGS {
+                            return Err(format!(
+                                "expanded clang arguments exceed maximum limit of {MAX_EXPANDED_ARGS}"
+                            ));
+                        }
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else if ch == '\'' {
+                    quote = QuoteState::Single;
+                    in_token = true;
+                } else if ch == '"' {
+                    quote = QuoteState::Double;
+                    in_token = true;
+                } else if ch == '\\' {
+                    match chars.next() {
+                        Some('\n') => {}
+                        Some('\r') => {
+                            if chars.peek() == Some(&'\n') {
+                                chars.next();
+                            } else {
+                                current.push('\r');
+                                in_token = true;
+                            }
+                        }
+                        Some(escaped) => {
+                            current.push(escaped);
+                            in_token = true;
+                        }
+                        None => {
+                            return Err(format!(
+                                "response file '{path_str}' ends with a trailing backslash escape"
+                            ));
+                        }
+                    }
+                } else {
+                    current.push(ch);
+                    in_token = true;
+                }
+            }
+            QuoteState::Single => {
+                if ch == '\'' {
+                    quote = QuoteState::None;
+                } else if ch == '\\' {
+                    match chars.next() {
+                        Some('\n') => {}
+                        Some('\r') => {
+                            if chars.peek() == Some(&'\n') {
+                                chars.next();
+                            } else {
+                                current.push('\r');
+                            }
+                        }
+                        Some(escaped) => current.push(escaped),
+                        None => {
+                            return Err(format!(
+                                "response file '{path_str}' contains an unclosed single quote"
+                            ));
+                        }
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+            QuoteState::Double => {
+                if ch == '"' {
+                    quote = QuoteState::None;
+                } else if ch == '\\' {
+                    match chars.next() {
+                        Some('\n') => {}
+                        Some('\r') => {
+                            if chars.peek() == Some(&'\n') {
+                                chars.next();
+                            } else {
+                                current.push('\r');
+                            }
+                        }
+                        Some(escaped) => current.push(escaped),
+                        None => {
+                            return Err(format!(
+                                "response file '{path_str}' contains an unclosed double quote"
+                            ));
+                        }
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+        }
+    }
+
+    match quote {
+        QuoteState::Single => {
+            return Err(format!(
+                "response file '{path_str}' contains an unclosed single quote"
+            ));
+        }
+        QuoteState::Double => {
+            return Err(format!(
+                "response file '{path_str}' contains an unclosed double quote"
+            ));
+        }
+        QuoteState::None => {}
+    }
+
+    if in_token {
+        if tokens.len() >= MAX_EXPANDED_ARGS {
+            return Err(format!(
+                "expanded clang arguments exceed maximum limit of {MAX_EXPANDED_ARGS}"
+            ));
+        }
+        tokens.push(current);
+    }
+
+    Ok(tokens)
+}
+
+fn expand_clang_response_file(
+    path_str: &str,
+    depth: usize,
+    active_files: &mut Vec<PathBuf>,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    let (identity, content) = read_response_file_checked(path_str, depth, active_files)?;
+    let tokens = tokenize_clang_response_file(path_str, &content)?;
+    let parent_dir = Path::new(path_str).parent();
+
+    active_files.push(identity);
+    let result = (|| {
+        for token in tokens {
+            if let Some(nested_raw) = token.strip_prefix('@') {
+                if nested_raw.is_empty() {
+                    return Err("empty response file path '@' is not allowed".to_string());
+                }
+                let nested_path = if Path::new(nested_raw).is_relative() {
+                    if let Some(dir) = parent_dir {
+                        let candidate = dir.join(nested_raw);
+                        if candidate.exists() {
+                            candidate.to_string_lossy().into_owned()
+                        } else {
+                            nested_raw.to_string()
+                        }
+                    } else {
+                        nested_raw.to_string()
+                    }
+                } else {
+                    nested_raw.to_string()
+                };
+                expand_clang_response_file(&nested_path, depth + 1, active_files, out)?;
+            } else {
+                if out.len() >= MAX_EXPANDED_ARGS {
+                    return Err(format!(
+                        "expanded clang arguments exceed maximum limit of {MAX_EXPANDED_ARGS}"
+                    ));
+                }
+                out.push(token);
+            }
+        }
+        Ok(())
+    })();
+    active_files.pop();
+    result
+}
+
+fn expand_clang_args<S: AsRef<str>>(args: &[S]) -> Result<Vec<String>, String> {
+    let mut expanded = Vec::with_capacity(args.len());
+    let mut active_files = Vec::new();
+    for arg in args {
+        let arg_str = arg.as_ref();
+        if let Some(path_str) = arg_str.strip_prefix('@') {
+            expand_clang_response_file(path_str, 1, &mut active_files, &mut expanded)?;
+        } else {
+            if expanded.len() >= MAX_EXPANDED_ARGS {
+                return Err(format!(
+                    "expanded clang arguments exceed maximum limit of {MAX_EXPANDED_ARGS}"
+                ));
+            }
+            expanded.push(arg_str.to_string());
+        }
+    }
+    Ok(expanded)
+}
+
+fn is_query_only_rustc_print(spec: &str) -> bool {
+    let kind = spec.split('=').next().unwrap_or(spec);
+    matches!(
+        kind,
+        "cfg"
+            | "crate-name"
+            | "file-names"
+            | "sysroot"
+            | "target-libdir"
+            | "target-list"
+            | "target-cpus"
+            | "target-features"
+            | "target-spec-json"
+            | "all-target-specs-json"
+            | "relocation-models"
+            | "code-models"
+            | "tls-models"
+            | "calling-conventions"
+            | "split-debuginfo"
+            | "stack-protector-strategies"
+            | "deployment-target"
+            | "check-cfg"
+            | "host-tuple"
+    )
 }
 
 fn parse_rustc_bool(val: &str) -> Option<bool> {
@@ -1248,6 +1485,10 @@ pub fn validate_rustc_args_detailed<S: AsRef<str>>(
         }
     };
 
+    let mut saw_query_print = false;
+    let mut saw_non_query_print = false;
+    let mut saw_emit_flag = false;
+
     let mut i = 0;
     while i < expanded_args.len() {
         let arg = expanded_args[i].as_str();
@@ -1258,14 +1499,38 @@ pub fn validate_rustc_args_detailed<S: AsRef<str>>(
 
         if matches!(
             arg,
-            "-vV" | "-V" | "--version" | "-h" | "--help" | "--print" | "--explain"
-        ) || arg.starts_with("--print=")
-            || arg.starts_with("--explain=")
+            "-vV" | "-V" | "--version" | "-h" | "--help" | "--explain"
+        ) || arg.starts_with("--explain=")
         {
             return ValidationReport::bypassed(CompilerKind::Rustc, config.profile);
         }
 
-        if arg == "--target" {
+        if arg == "--print" {
+            if let Some(next) = expanded_args.get(i + 1) {
+                if is_query_only_rustc_print(next.as_str()) {
+                    saw_query_print = true;
+                } else {
+                    saw_non_query_print = true;
+                }
+                i += 2;
+                continue;
+            }
+            saw_non_query_print = true;
+        } else if let Some(val) = arg.strip_prefix("--print=") {
+            if is_query_only_rustc_print(val) {
+                saw_query_print = true;
+            } else {
+                saw_non_query_print = true;
+            }
+        } else if arg == "--emit" || arg == "-o" || arg == "--out-dir" {
+            saw_emit_flag = true;
+            if i + 1 < expanded_args.len() {
+                i += 2;
+                continue;
+            }
+        } else if arg.starts_with("--emit=") || arg.starts_with("--out-dir=") {
+            saw_emit_flag = true;
+        } else if arg == "--target" {
             if let Some(next) = expanded_args.get(i + 1) {
                 target = Some(next.clone());
                 i += 2;
@@ -1321,7 +1586,7 @@ pub fn validate_rustc_args_detailed<S: AsRef<str>>(
         i += 1;
     }
 
-    if is_proc_macro {
+    if (saw_query_print && !saw_non_query_print && !saw_emit_flag) || is_proc_macro {
         return ValidationReport::bypassed(CompilerKind::Rustc, config.profile);
     }
 
@@ -1458,12 +1723,65 @@ pub fn validate_rustc_args_detailed<S: AsRef<str>>(
 }
 
 fn is_cmake_probe_path(arg: &str) -> bool {
-    arg.contains("CMakeCCompilerId")
-        || arg.contains("CMakeCXXCompilerId")
-        || arg.contains("CMakeTmp")
-        || arg.contains("CMakeScratch")
-        || arg.ends_with("testCCompiler.c")
-        || arg.ends_with("testCXXCompiler.cxx")
+    if arg.starts_with('-') {
+        return false;
+    }
+    if !matches!(classify_source_ext(arg), Some("c" | "cxx")) {
+        return false;
+    }
+    let segments: Vec<&str> = arg
+        .split(['/', '\\'])
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    let Some(&file_name) = segments.last() else {
+        return false;
+    };
+    let dir_segments = &segments[..segments.len().saturating_sub(1)];
+
+    if matches!(
+        file_name,
+        "CMakeCCompilerId.c"
+            | "CMakeCXXCompilerId.cpp"
+            | "CMakeCXXCompilerId.cxx"
+            | "testCCompiler.c"
+            | "testCXXCompiler.cxx"
+    ) {
+        return true;
+    }
+
+    dir_segments
+        .iter()
+        .any(|seg| matches!(*seg, "CMakeTmp" | "CMakeScratch"))
+}
+
+fn clang_flag_takes_separate_value(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-o" | "-I"
+            | "-isystem"
+            | "-iquote"
+            | "-idirafter"
+            | "-include"
+            | "-imacros"
+            | "-D"
+            | "-U"
+            | "-L"
+            | "-l"
+            | "-MF"
+            | "-MT"
+            | "-MQ"
+            | "-MJ"
+            | "-T"
+            | "-B"
+            | "-isysroot"
+            | "--sysroot"
+            | "-Xclang"
+            | "-Xlinker"
+            | "-Xpreprocessor"
+            | "-Xassembler"
+            | "-mllvm"
+            | "-arch"
+    )
 }
 
 fn classify_source_ext(arg: &str) -> Option<&'static str> {
@@ -1488,7 +1806,7 @@ pub fn validate_clang_args_detailed<S: AsRef<str>>(
     args: &[S],
     config: &SafetyCheckConfig,
 ) -> ValidationReport {
-    let expanded_args = match expand_rustc_args(args) {
+    let expanded_args = match expand_clang_args(args) {
         Ok(v) => v,
         Err(err) => {
             return ValidationReport {
@@ -1516,20 +1834,45 @@ pub fn validate_clang_args_detailed<S: AsRef<str>>(
     let mut has_c_source = false;
     let mut has_cxx_source = false;
     let mut has_asm_source = false;
+    let mut saw_cmake_probe_source = false;
+    let mut saw_non_probe_source = false;
     let mut explicit_lang: Option<String> = None;
+
+    let mut record_positional_source = |arg: &str| match classify_source_ext(arg) {
+        Some("cxx") => {
+            has_cxx_source = true;
+            if is_cmake_probe_path(arg) {
+                saw_cmake_probe_source = true;
+            } else {
+                saw_non_probe_source = true;
+            }
+        }
+        Some("c") => {
+            has_c_source = true;
+            if is_cmake_probe_path(arg) {
+                saw_cmake_probe_source = true;
+            } else {
+                saw_non_probe_source = true;
+            }
+        }
+        Some("asm") => has_asm_source = true,
+        _ => {}
+    };
 
     let mut i = 0;
     while i < expanded_args.len() {
         let arg = expanded_args[i].as_str();
 
         if arg == "--" {
+            for positional in &expanded_args[i + 1..] {
+                record_positional_source(positional.as_str());
+            }
             break;
         }
 
         if matches!(
             arg,
             "--version"
-                | "-v"
                 | "-V"
                 | "-###"
                 | "-h"
@@ -1541,10 +1884,6 @@ pub fn validate_clang_args_detailed<S: AsRef<str>>(
         ) || arg.starts_with("-print-")
             || arg.starts_with("--print-")
         {
-            return ValidationReport::bypassed(compiler_kind, config.profile);
-        }
-
-        if is_cmake_probe_path(arg) {
             return ValidationReport::bypassed(compiler_kind, config.profile);
         }
 
@@ -1592,16 +1931,18 @@ pub fn validate_clang_args_detailed<S: AsRef<str>>(
             || matches!(arg, "-g1" | "-g2" | "-g3" | "-ggdb")
         {
             debuginfo_enabled = true;
+        } else if clang_flag_takes_separate_value(arg) {
+            i += 2;
+            continue;
         } else if !arg.starts_with('-') {
-            match classify_source_ext(arg) {
-                Some("cxx") => has_cxx_source = true,
-                Some("c") => has_c_source = true,
-                Some("asm") => has_asm_source = true,
-                _ => {}
-            }
+            record_positional_source(arg);
         }
 
         i += 1;
+    }
+
+    if saw_cmake_probe_source && !saw_non_probe_source {
+        return ValidationReport::bypassed(compiler_kind, config.profile);
     }
 
     let Some(target_val) = target.as_deref() else {
@@ -3798,5 +4139,342 @@ mod tests {
                 .and_then(JsonValue::as_str),
             Some("clang version 22.2.0")
         );
+    }
+
+    #[test]
+    fn wrapper_tokenizes_clang_response_files_with_gnu_rules() {
+        let cfg = SafetyCheckConfig::default();
+        let dir = TestTempDir::new("clang-rsp-gnu");
+
+        // Single-line whitespace-separated flags must be tokenized and fail closed on -O3 / -fexceptions.
+        let single_line = dir.write_str(
+            "flags.rsp",
+            "-c --target=tricore-tc162-unknown-none-eabi -O3 -fexceptions\n",
+        );
+        let single_line_arg = format!("@{}", single_line.display());
+        let report = validate_clang_args_detailed(
+            CompilerKind::ClangCxx,
+            &[single_line_arg.as_str(), "main.c"],
+            &cfg,
+        );
+        assert_eq!(report.outcome, ValidationOutcome::Passed);
+        assert!(!report.is_passed(), "expected validation failure");
+        assert!(
+            report.errors.iter().any(|e| e.contains("-O3")),
+            "expected -O3 error, got: {:?}",
+            report.errors
+        );
+        assert!(
+            report.errors.iter().any(|e| e.contains("-fno-exceptions")),
+            "expected -fno-exceptions error, got: {:?}",
+            report.errors
+        );
+        assert!(
+            report.errors.iter().any(|e| e.contains("-fno-rtti")),
+            "expected -fno-rtti error, got: {:?}",
+            report.errors
+        );
+
+        // Quoted paths with spaces, single quotes, and backslash escapes pass cleanly when flags are valid.
+        let valid_quoted = dir.write_str(
+            "valid.rsp",
+            "-c --target=tricore-tc162-unknown-none-eabi -O2 -fno-exceptions -fno-rtti \\\n\
+             -fstack-size-section \"-ffile-prefix-map=/my work/dir=/src\" '-DMSG=hello world' -I/opt/my\\ sdk/inc\n",
+        );
+        let valid_quoted_arg = format!("@{}", valid_quoted.display());
+        let report = validate_clang_args_detailed(
+            CompilerKind::ClangCxx,
+            &[valid_quoted_arg.as_str(), "src/main.cpp"],
+            &cfg,
+        );
+        assert!(
+            report.is_passed(),
+            "expected quoted valid @rsp to pass, errors={:?}",
+            report.errors
+        );
+
+        // Mid-line nested @file token must expand and reject disallowed flags.
+        let _nested = dir.write_str("nested.rsp", "-O3 -fexceptions\n");
+        let outer = dir.write_str(
+            "outer.rsp",
+            "-c --target=tricore-tc162-unknown-none-eabi @nested.rsp\n",
+        );
+        let outer_arg = format!("@{}", outer.display());
+        let report = validate_clang_args_detailed(
+            CompilerKind::ClangCxx,
+            &[outer_arg.as_str(), "main.cpp"],
+            &cfg,
+        );
+        assert!(!report.is_passed());
+        assert!(report.errors.iter().any(|e| e.contains("-O3")));
+
+        // Malformed / unclosed quotes and trailing backslash escapes must fail closed.
+        for (name, content, expected_substr) in [
+            (
+                "unclosed_double.rsp",
+                "-c \"--target=tricore-tc162-unknown-none-eabi",
+                "unclosed double quote",
+            ),
+            (
+                "unclosed_single.rsp",
+                "-c '--target=tricore-tc162-unknown-none-eabi",
+                "unclosed single quote",
+            ),
+            (
+                "trailing_backslash.rsp",
+                "-c --target=tricore-tc162-unknown-none-eabi\\",
+                "trailing backslash",
+            ),
+        ] {
+            let bad = dir.write_str(name, content);
+            let bad_arg = format!("@{}", bad.display());
+            let report =
+                validate_clang_args_detailed(CompilerKind::ClangC, &[bad_arg.as_str()], &cfg);
+            assert!(!report.is_passed(), "expected failure for {name}");
+            assert!(
+                report.errors.iter().any(|e| e.contains(expected_substr)),
+                "expected '{expected_substr}' for {name}, got: {:?}",
+                report.errors
+            );
+        }
+
+        // Cyclic and overly deep/large Clang @rsp files must fail closed.
+        let a_path = dir.path.join("cycle_a.rsp");
+        let b_path = dir.path.join("cycle_b.rsp");
+        fs::write(&a_path, format!("-c @{}\n", b_path.display())).unwrap();
+        fs::write(&b_path, format!("@{}\n", a_path.display())).unwrap();
+        let cycle_arg = format!("@{}", a_path.display());
+        let report =
+            validate_clang_args_detailed(CompilerKind::ClangC, &[cycle_arg.as_str()], &cfg);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("cyclic response file")),
+            "expected cyclic error, got: {:?}",
+            report.errors
+        );
+
+        let many_tokens = "-g ".repeat(MAX_EXPANDED_ARGS + 1);
+        let huge = dir.write_str("huge_clang.rsp", &many_tokens);
+        let huge_arg = format!("@{}", huge.display());
+        let report = validate_clang_args_detailed(CompilerKind::ClangC, &[huge_arg.as_str()], &cfg);
+        assert!(
+            report.errors.iter().any(|e| e.contains("maximum limit")),
+            "expected max expanded args error, got: {:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn wrapper_restricts_clang_v_and_cmake_probe_bypasses() {
+        let cfg = SafetyCheckConfig::default();
+
+        // Compiling invocations with -v or CMakeTmp in flags/non-probe combos must fail closed.
+        for bad_args in [
+            vec![
+                "-v",
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O3",
+                "-c",
+                "main.c",
+            ],
+            vec![
+                "-v",
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O3",
+                "main.c",
+            ],
+            vec![
+                "-DMARKER=CMakeTmp",
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O3",
+                "-c",
+                "main.c",
+            ],
+            vec![
+                "-D",
+                "MARKER=CMakeTmp/probe.c",
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O3",
+                "-c",
+                "main.c",
+            ],
+            vec![
+                "-I",
+                "/tmp/CMakeTmp/probe.c",
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O3",
+                "-c",
+                "main.c",
+            ],
+            vec![
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O3",
+                "-c",
+                "build/CMakeFiles/CMakeTmp/probe.c",
+                "main.c",
+            ],
+        ] {
+            let report = validate_clang_args_detailed(CompilerKind::ClangC, &bad_args, &cfg);
+            assert_eq!(
+                report.outcome,
+                ValidationOutcome::Passed,
+                "must not bypass for {bad_args:?}"
+            );
+            assert!(
+                report.errors.iter().any(|e| e.contains("-O3")),
+                "expected -O3 failure for {bad_args:?}, got: {:?}",
+                report.errors
+            );
+        }
+
+        // Bare -v probes and real CMake probe files must still bypass cleanly.
+        for bypass_args in [
+            vec!["-v"],
+            vec!["--target=tricore-tc162-unknown-none-eabi", "-v"],
+            vec![
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O3",
+                "-c",
+                "CMakeFiles/3.28/CompilerIdC/CMakeCCompilerId.c",
+            ],
+            vec![
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O3",
+                "-c",
+                "CMakeFiles/3.28/CompilerIdCXX/CMakeCXXCompilerId.cpp",
+            ],
+            vec![
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O3",
+                "-c",
+                "build/CMakeFiles/CMakeTmp/src.c",
+            ],
+            vec![
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O3",
+                "-c",
+                "build/CMakeFiles/CMakeScratch/TryCompile-abc123/test.cpp",
+            ],
+            vec![
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O3",
+                "-c",
+                "testCCompiler.c",
+            ],
+        ] {
+            let report = validate_clang_args_detailed(CompilerKind::ClangC, &bypass_args, &cfg);
+            assert_eq!(
+                report.outcome,
+                ValidationOutcome::Bypassed,
+                "expected bypass for {bypass_args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrapper_restricts_rustc_print_bypasses_to_query_only_modes() {
+        let cfg = SafetyCheckConfig::default();
+
+        // Compiling --print modes and --print combined with emit flags must fail closed.
+        for bad_args in [
+            vec![
+                "--print=native-static-libs",
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-C",
+                "panic=abort",
+                "-C",
+                "opt-level=3",
+                "--crate-type=lib",
+                "main.rs",
+            ],
+            vec![
+                "--print",
+                "native-static-libs",
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-C",
+                "panic=abort",
+                "-C",
+                "opt-level=3",
+                "--crate-type=lib",
+                "main.rs",
+            ],
+            vec![
+                "--print=link-args",
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-C",
+                "panic=abort",
+                "-C",
+                "opt-level=3",
+                "--crate-type=lib",
+                "main.rs",
+            ],
+            vec![
+                "--print=cfg",
+                "--print=native-static-libs",
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-C",
+                "panic=abort",
+                "-C",
+                "opt-level=3",
+                "main.rs",
+            ],
+            vec![
+                "--print=cfg",
+                "--emit=obj",
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-C",
+                "panic=abort",
+                "-C",
+                "opt-level=3",
+                "main.rs",
+            ],
+            vec![
+                "--print",
+                "cfg",
+                "-o",
+                "out.o",
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-C",
+                "panic=abort",
+                "-C",
+                "opt-level=3",
+                "main.rs",
+            ],
+        ] {
+            let errs = validate_rustc_args(&bad_args, &cfg).unwrap_err();
+            assert!(
+                errs.iter().any(|e| e.contains("opt-level=3")),
+                "expected opt-level=3 error for {bad_args:?}, got: {errs:?}"
+            );
+        }
+
+        // Legitimate query-only --print probes must still bypass cleanly.
+        for bypass_args in [
+            vec!["--print=cfg", "--target=tricore-tc162-unknown-none-eabi"],
+            vec!["--print", "cfg", "--target=tricore-tc162-unknown-none-eabi"],
+            vec![
+                "-",
+                "--crate-name",
+                "___",
+                "--print=file-names",
+                "--target=tricore-tc162-unknown-none-eabi",
+                "--crate-type=rlib",
+            ],
+            vec!["--print=sysroot"],
+            vec![
+                "--print=target-libdir",
+                "--target=tricore-tc162-unknown-none-eabi",
+            ],
+            vec!["--print=host-tuple"],
+            vec!["-vV"],
+        ] {
+            assert_eq!(
+                validate_rustc_args(&bypass_args, &cfg),
+                Ok(ValidationOutcome::Bypassed),
+                "expected bypass for {bypass_args:?}"
+            );
+        }
     }
 }

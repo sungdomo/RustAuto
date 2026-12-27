@@ -6,6 +6,7 @@ requiring remote pre-commit hook downloads in CI:
 - No trailing whitespace on tracked text files (excluding `patches/` and `tests/mcdc/target/`).
 - Non-empty tracked text files end with a newline (excluding `patches/` and `tests/mcdc/target/`).
 - All tracked `.yml` and `.yaml` files parse cleanly with `yaml.safe_load_all`.
+- GitHub Actions workflow and composite action `run:` blocks do not interpolate `${{ ... }}`.
 """
 
 from __future__ import annotations
@@ -29,6 +30,35 @@ WHITESPACE_EXCLUDED_PREFIXES = (
     "patches/",
     "tests/mcdc/target/",
 )
+GITHUB_ACTIONS_PREFIXES = (
+    ".github/workflows/",
+    ".github/actions/",
+)
+
+
+def check_workflow_run_expressions(rel_path: str, docs: list[object]) -> list[str]:
+    """Fail if any GitHub Actions `run:` script block contains `${{` interpolation."""
+    errors: list[str] = []
+
+    def _walk(node: object) -> None:
+        if isinstance(node, dict):
+            run_script = node.get("run")
+            if isinstance(run_script, str) and "${{" in run_script:
+                step_label = node.get("name") or node.get("id") or "<unnamed step>"
+                errors.append(
+                    f"{rel_path}: step '{step_label}' contains GitHub Actions expression "
+                    "'${{' inside 'run:' (pass values via env: instead)"
+                )
+            for value in node.values():
+                _walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    for doc in docs:
+        _walk(doc)
+
+    return errors
 
 
 def list_tracked_files(root: pathlib.Path) -> list[str]:
@@ -54,9 +84,12 @@ def check_repository(root: pathlib.Path = ROOT) -> list[str]:
 
         if rel_path.endswith((".yml", ".yaml")):
             try:
-                list(yaml.safe_load_all(raw.decode("utf-8")))
+                docs = list(yaml.safe_load_all(raw.decode("utf-8")))
             except (UnicodeDecodeError, yaml.YAMLError) as exc:
                 errors.append(f"{rel_path}: invalid YAML: {exc}")
+            else:
+                if rel_path.startswith(GITHUB_ACTIONS_PREFIXES):
+                    errors.extend(check_workflow_run_expressions(rel_path, docs))
 
         if rel_path.startswith(WHITESPACE_EXCLUDED_PREFIXES):
             continue
@@ -90,7 +123,7 @@ def main() -> int:
         print(f"File hygiene check failed with {len(errors)} issue(s).", file=sys.stderr)
         return 1
 
-    print("File hygiene checks passed (trailing whitespace, EOF newlines, YAML).")
+    print("File hygiene checks passed (trailing whitespace, EOF newlines, YAML, CI run expressions).")
     return 0
 
 

@@ -68,6 +68,7 @@ function(rustauto_init_toolchain)
   list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES
     RUSTAUTO_TOOLCHAIN_DIR
     RUSTAUTO_CPU
+    RUSTAUTO_SAFETY_CHECK
     RUSTAUTO_STACK_ANALYZER
     RUSTAUTO_CLANG_TIDY
     RUSTAUTO_RUSTC
@@ -75,4 +76,43 @@ function(rustauto_init_toolchain)
     RUSTAUTO_CBINDGEN
   )
   set(CMAKE_TRY_COMPILE_PLATFORM_VARIABLES "${CMAKE_TRY_COMPILE_PLATFORM_VARIABLES}" PARENT_SCOPE)
+endfunction()
+
+function(rustauto_resolve_safety_check out_var)
+  set(_ra_sc_source "")
+  set(_ra_sc_raw "")
+  if(DEFINED RUSTAUTO_SAFETY_CHECK)
+    set(_ra_sc_source "RUSTAUTO_SAFETY_CHECK")
+    set(_ra_sc_raw "${RUSTAUTO_SAFETY_CHECK}")
+  elseif(DEFINED ENV{RUSTAUTO_SAFETY_CHECK})
+    string(STRIP "$ENV{RUSTAUTO_SAFETY_CHECK}" _ra_env_sc_trimmed)
+    if(_ra_env_sc_trimmed STREQUAL "")
+      set(${out_var} TRUE PARENT_SCOPE)
+      return()
+    endif()
+    set(_ra_sc_source "ENV{RUSTAUTO_SAFETY_CHECK}")
+    set(_ra_sc_raw "$ENV{RUSTAUTO_SAFETY_CHECK}")
+  else()
+    set(${out_var} TRUE PARENT_SCOPE)
+    return()
+  endif()
+
+  string(STRIP "${_ra_sc_raw}" _ra_sc_trimmed)
+  string(TOLOWER "${_ra_sc_trimmed}" _ra_sc_lower)
+  if(_ra_sc_lower STREQUAL "1"
+     OR _ra_sc_lower STREQUAL "true"
+     OR _ra_sc_lower STREQUAL "on"
+     OR _ra_sc_lower STREQUAL "yes")
+    set(${out_var} TRUE PARENT_SCOPE)
+  elseif(_ra_sc_lower STREQUAL "0"
+         OR _ra_sc_lower STREQUAL "false"
+         OR _ra_sc_lower STREQUAL "off"
+         OR _ra_sc_lower STREQUAL "no")
+    set(${out_var} FALSE PARENT_SCOPE)
+  else()
+    message(FATAL_ERROR
+      "Invalid ${_ra_sc_source}='${_ra_sc_raw}'. "
+      "Expected one of: 1, true, on, yes, 0, false, off, no."
+    )
+  endif()
 endfunction()
