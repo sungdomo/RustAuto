@@ -27,6 +27,10 @@ SHT_SYMTAB = 2
 SHT_RELA = 4
 SHT_REL = 9
 
+STB_LOCAL = 0
+STB_GLOBAL = 1
+STB_WEAK = 2
+
 EM_V800 = 36
 EM_TRICORE = 44
 
@@ -273,7 +277,7 @@ class Elf32:
                 )
         return segs
 
-    def _read_symtab(self, sym_sh: SectionHeader) -> list[tuple[str, int, int]]:
+    def _read_symtab(self, sym_sh: SectionHeader) -> list[tuple[str, int, int, int]]:
         """Decode all entries in a single SHT_SYMTAB section, preserving positional indices."""
         shdrs = self.section_headers()
         if (
@@ -284,13 +288,13 @@ class Elf32:
             return []
         str_sh = shdrs[sym_sh.sh_link]
         strtab = self.data[str_sh.sh_offset : str_sh.sh_offset + str_sh.sh_size]
-        entries: list[tuple[str, int, int]] = []
+        entries: list[tuple[str, int, int, int]] = []
         sec_end = sym_sh.sh_offset + sym_sh.sh_size
         limit = min(sec_end, len(self.data))
         for pos in range(sym_sh.sh_offset, limit, sym_sh.sh_entsize):
             if pos + sym_sh.sh_entsize > limit:
                 break
-            st_name, st_value, st_size, _st_info, _st_other, _st_shndx = (
+            st_name, st_value, st_size, st_info, _st_other, _st_shndx = (
                 struct.unpack_from("<IIIBBH", self.data, pos)
             )
             name = ""
@@ -298,21 +302,21 @@ class Elf32:
                 end = strtab.find(b"\x00", st_name)
                 if end != -1:
                     name = strtab[st_name:end].decode("utf-8", errors="ignore")
-            entries.append((name, st_value, st_size))
+            entries.append((name, st_value, st_size, st_info >> 4))
         return entries
 
-    def _iter_symtab(self) -> Iterable[tuple[str, int, int]]:
+    def _iter_symtab(self) -> Iterable[tuple[str, int, int, int]]:
         for sh in self.section_headers():
             if sh.sh_type != SHT_SYMTAB:
                 continue
-            for name, st_value, st_size in self._read_symtab(sh):
+            for name, st_value, st_size, st_bind in self._read_symtab(sh):
                 if name:
-                    yield name, st_value, st_size
+                    yield name, st_value, st_size, st_bind
 
     def relocation_symbols(self) -> set[str]:
         """Return non-empty symbol names referenced by SHT_REL and SHT_RELA sections."""
         shdrs = self.section_headers()
-        symtabs: dict[int, list[tuple[str, int, int]]] = {}
+        symtabs: dict[int, list[tuple[str, int, int, int]]] = {}
         reloc_syms: set[str] = set()
         for sh in shdrs:
             if (
@@ -348,7 +352,7 @@ class Elf32:
         """Return a mapping of symbol name -> st_value from SHT_SYMTAB."""
         wanted = set(names) if names is not None else None
         syms: dict[str, int] = {}
-        for name, st_value, _st_size in self._iter_symtab():
+        for name, st_value, _st_size, _st_bind in self._iter_symtab():
             if wanted is not None and name not in wanted:
                 continue
             if predicate is not None and not predicate(name):
@@ -365,7 +369,7 @@ class Elf32:
         """Return a mapping of symbol name -> (st_value, st_size) from SHT_SYMTAB."""
         wanted = set(names) if names is not None else None
         syms: dict[str, tuple[int, int]] = {}
-        for name, st_value, st_size in self._iter_symtab():
+        for name, st_value, st_size, _st_bind in self._iter_symtab():
             if wanted is not None and name not in wanted:
                 continue
             if predicate is not None and not predicate(name):
@@ -373,9 +377,26 @@ class Elf32:
             syms[name] = (st_value, st_size)
         return syms
 
+    def symbol_bindings(
+        self,
+        names: Iterable[str] | None = None,
+        *,
+        predicate: Callable[[str], bool] | None = None,
+    ) -> dict[str, int]:
+        """Return a mapping of symbol name -> ELF32_ST_BIND(st_info) from SHT_SYMTAB."""
+        wanted = set(names) if names is not None else None
+        binds: dict[str, int] = {}
+        for name, _st_value, _st_size, st_bind in self._iter_symtab():
+            if wanted is not None and name not in wanted:
+                continue
+            if predicate is not None and not predicate(name):
+                continue
+            binds[name] = st_bind
+        return binds
+
     def find_symbol(self, sym_name: str) -> int:
         """Return st_value for ``sym_name`` or raise ``RuntimeError`` if absent."""
-        for name, st_value, _st_size in self._iter_symtab():
+        for name, st_value, _st_size, _st_bind in self._iter_symtab():
             if name == sym_name:
                 return st_value
         raise RuntimeError(f"Symbol {sym_name} not found in {self._label}")

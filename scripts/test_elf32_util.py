@@ -29,14 +29,15 @@ def build_synthetic_elf32(
     magic: bytes = elf32_util.ELF_MAGIC,
     segments: list[tuple[int, int, bytes, int]] | None = None,
     sections: list[tuple[str, int, bytes]] | None = None,
-    symbols: list[tuple[str, int, int]] | None = None,
+    symbols: list[tuple[str, int, int] | tuple[str, int, int, int]] | None = None,
     relocations: list[tuple[str, int, bytes, int]] | None = None,
 ) -> bytes:
     """Build a minimal valid (or intentionally malformed) ELF32 binary.
 
     ``segments`` entries are ``(p_type, p_paddr, payload_bytes, p_memsz)``.
     ``sections`` entries are ``(name, sh_type, content_bytes)``.
-    ``symbols`` entries are ``(name, st_value, st_size)``.
+    ``symbols`` entries are ``(name, st_value, st_size)`` or
+    ``(name, st_value, st_size, st_info)``.
     ``relocations`` entries are ``(name, sh_type, content_bytes, sh_entsize)``.
     """
     segments = list(segments or [])
@@ -86,13 +87,18 @@ def build_synthetic_elf32(
     if symbols:
         strtab = bytearray(b"\x00")
         symtab = bytearray(b"\x00" * 16)  # STN_UNDEF
-        for sym_name, st_value, st_size in symbols:
+        for sym_entry in symbols:
+            if len(sym_entry) == 4:
+                sym_name, st_value, st_size, st_info = sym_entry
+            else:
+                sym_name, st_value, st_size = sym_entry
+                st_info = 0x12
             if sym_name:
                 st_name = len(strtab)
                 strtab.extend(sym_name.encode("utf-8") + b"\x00")
             else:
                 st_name = 0
-            symtab.extend(struct.pack("<IIIBBH", st_name, st_value, st_size, 0x12, 0, 1))
+            symtab.extend(struct.pack("<IIIBBH", st_name, st_value, st_size, st_info, 0, 1))
 
         strtab_idx = len(sh_entries)
         strtab_off = cursor
@@ -995,6 +1001,136 @@ class TestElf32Util(unittest.TestCase):
             )
             with self.assertRaises(AssertionError):
                 mod.verify_flash_elf(elf_p, dis_p, obj_bad)
+
+    def test_symbol_bindings_constants_and_filters(self) -> None:
+        self.assertEqual(elf32_util.STB_LOCAL, 0)
+        self.assertEqual(elf32_util.STB_GLOBAL, 1)
+        self.assertEqual(elf32_util.STB_WEAK, 2)
+
+        raw = build_synthetic_elf32(
+            symbols=[
+                ("local_obj", 0x1000, 4, (elf32_util.STB_LOCAL << 4) | 1),
+                ("global_fn", 0x2000, 16, (elf32_util.STB_GLOBAL << 4) | 2),
+                ("_weak_handler", 0x3000, 8, (elf32_util.STB_WEAK << 4) | 0),
+                ("_weak_other", 0x3008, 8, (elf32_util.STB_WEAK << 4) | 2),
+            ]
+        )
+        elf = elf32_util.parse_elf32_bytes(raw)
+
+        self.assertEqual(
+            elf.symbol_bindings(),
+            {
+                "local_obj": elf32_util.STB_LOCAL,
+                "global_fn": elf32_util.STB_GLOBAL,
+                "_weak_handler": elf32_util.STB_WEAK,
+                "_weak_other": elf32_util.STB_WEAK,
+            },
+        )
+        self.assertEqual(
+            elf.symbol_bindings(["local_obj", "_weak_handler", "missing"]),
+            {
+                "local_obj": elf32_util.STB_LOCAL,
+                "_weak_handler": elf32_util.STB_WEAK,
+            },
+        )
+        self.assertEqual(
+            elf.symbol_bindings(predicate=lambda n: n.startswith("_weak_")),
+            {
+                "_weak_handler": elf32_util.STB_WEAK,
+                "_weak_other": elf32_util.STB_WEAK,
+            },
+        )
+        self.assertEqual(
+            elf.symbol_bindings(
+                ["_weak_handler", "global_fn"],
+                predicate=lambda n: n.startswith("_"),
+            ),
+            {"_weak_handler": elf32_util.STB_WEAK},
+        )
+
+        # ELF without SHT_SYMTAB returns empty dict
+        elf_empty = elf32_util.parse_elf32_bytes(build_synthetic_elf32())
+        self.assertEqual(elf_empty.symbol_bindings(), {})
+
+    def test_startup_parity_migration(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "test_startup_parity",
+            SCRIPTS_DIR / "test-startup-parity.py",
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        for removed_attr in (
+            "PT_LOAD",
+            "SHT_SYMTAB",
+            "SHT_REL",
+            "SHT_RELA",
+            "STB_WEAK",
+            "_cstr",
+            "parse_elf32",
+            "_in_any_range",
+        ):
+            self.assertFalse(
+                hasattr(mod, removed_attr),
+                f"Expected {removed_attr} to be removed from test-startup-parity.py",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+
+            # Invalid ELF magic must raise AssertionError (boundary conversion from ValueError)
+            bad_p = td / "bad.elf"
+            bad_p.write_bytes(b"not-an-elf")
+            with self.assertRaises(AssertionError):
+                mod._parse_elf32_checked(bad_p)
+
+            # Truncated section header table must also raise AssertionError
+            valid_raw = build_synthetic_elf32(
+                sections=[(".text", 1, b"\x00\x00\x00\x00")],
+            )
+            trunc_p = td / "trunc.elf"
+            trunc_p.write_bytes(valid_raw[:-8])
+            with self.assertRaises(AssertionError):
+                mod._parse_elf32_checked(trunc_p)
+
+            # Clear and copy table extractors work on Elf32 instances
+            clear_blob = struct.pack("<IIII", 0x70000000, 16, 0xFFFFFFFF, 0xFFFFFFFF)
+            copy_blob = struct.pack(
+                "<IIIIII", 0x80001000, 0x70000100, 32, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF
+            )
+            tables_p = td / "tables.elf"
+            tables_p.write_bytes(
+                build_synthetic_elf32(
+                    sections=[
+                        (".clear_sec", 1, clear_blob),
+                        (".copy_sec", 1, copy_blob),
+                    ],
+                )
+            )
+            parsed = mod._parse_elf32_checked(tables_p)
+            self.assertIsInstance(parsed, elf32_util.Elf32)
+            self.assertEqual(mod._extract_clear_table(parsed), {0x70000000: 16})
+            self.assertEqual(mod._extract_copy_table(parsed), {0x70000100: (0x80001000, 32)})
+
+            # Missing terminator raises AssertionError
+            bad_clear_p = td / "bad_clear.elf"
+            bad_clear_p.write_bytes(
+                build_synthetic_elf32(
+                    sections=[(".clear_sec", 1, struct.pack("<II", 0x70000000, 16))],
+                )
+            )
+            with self.assertRaises(AssertionError):
+                mod._extract_clear_table(mod._parse_elf32_checked(bad_clear_p))
+
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "test-startup-parity.py"), "--static-only"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+        self.assertIn("[startup-parity] Static contract checks + mutation self-tests PASS", proc.stdout)
 
 
 class TestElf32CrcPatching(unittest.TestCase):
