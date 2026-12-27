@@ -1,11 +1,11 @@
-# Shared toolchain discovery and validation helper for RustAuto CMake toolchain files.
+# Shared toolchain discovery, validation, and configuration helper for RustAuto CMake toolchain files.
 # Minimum supported CMake version: 3.20.
 
 include_guard()
 
 function(rustauto_init_toolchain)
   set(options "")
-  set(oneValueArgs TARGET_NAME DEFAULT_CPU)
+  set(oneValueArgs TARGET_NAME TARGET_TRIPLE DEFAULT_CPU)
   set(multiValueArgs ALLOWED_CPUS)
   cmake_parse_arguments(_ra "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
@@ -19,9 +19,9 @@ function(rustauto_init_toolchain)
       "rustauto_init_toolchain(): missing value(s) for keyword(s): ${_ra_KEYWORDS_MISSING_VALUES}"
     )
   endif()
-  if(NOT _ra_TARGET_NAME OR NOT _ra_DEFAULT_CPU OR NOT _ra_ALLOWED_CPUS)
+  if(NOT _ra_TARGET_NAME OR NOT _ra_TARGET_TRIPLE OR NOT _ra_DEFAULT_CPU OR NOT _ra_ALLOWED_CPUS)
     message(FATAL_ERROR
-      "rustauto_init_toolchain() requires TARGET_NAME, DEFAULT_CPU, and ALLOWED_CPUS"
+      "rustauto_init_toolchain() requires TARGET_NAME, TARGET_TRIPLE, DEFAULT_CPU, and ALLOWED_CPUS"
     )
   endif()
 
@@ -44,24 +44,6 @@ function(rustauto_init_toolchain)
            AND NOT IS_DIRECTORY "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../../bin/clang")
       get_filename_component(_ra_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../.." ABSOLUTE)
       set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root" FORCE)
-    elseif(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL ""
-           AND EXISTS "$ENV{HOME}/.local/rustauto/current/bin/clang"
-           AND NOT IS_DIRECTORY "$ENV{HOME}/.local/rustauto/current/bin/clang")
-      get_filename_component(_ra_root "$ENV{HOME}/.local/rustauto/current" ABSOLUTE)
-      set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root" FORCE)
-    elseif(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL ""
-           AND EXISTS "$ENV{HOME}/.local/rustauto/bin/clang"
-           AND NOT IS_DIRECTORY "$ENV{HOME}/.local/rustauto/bin/clang")
-      get_filename_component(_ra_root "$ENV{HOME}/.local/rustauto" ABSOLUTE)
-      set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root" FORCE)
-    elseif(EXISTS "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../build/toolchain/bin/clang"
-           AND NOT IS_DIRECTORY "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../build/toolchain/bin/clang")
-      get_filename_component(_ra_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../build/toolchain" ABSOLUTE)
-      set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root" FORCE)
-    elseif(EXISTS "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../toolchain/bin/clang"
-           AND NOT IS_DIRECTORY "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../toolchain/bin/clang")
-      get_filename_component(_ra_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../toolchain" ABSOLUTE)
-      set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root" FORCE)
     elseif(NOT "${_ra_home}" STREQUAL ""
            AND EXISTS "${_ra_home}/current/bin/clang"
            AND NOT IS_DIRECTORY "${_ra_home}/current/bin/clang")
@@ -71,6 +53,14 @@ function(rustauto_init_toolchain)
            AND EXISTS "${_ra_home}/bin/clang"
            AND NOT IS_DIRECTORY "${_ra_home}/bin/clang")
       get_filename_component(_ra_root "${_ra_home}" ABSOLUTE)
+      set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root" FORCE)
+    elseif(EXISTS "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../build/toolchain/bin/clang"
+           AND NOT IS_DIRECTORY "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../build/toolchain/bin/clang")
+      get_filename_component(_ra_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../build/toolchain" ABSOLUTE)
+      set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root" FORCE)
+    elseif(EXISTS "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../toolchain/bin/clang"
+           AND NOT IS_DIRECTORY "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../toolchain/bin/clang")
+      get_filename_component(_ra_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../toolchain" ABSOLUTE)
       set(RUSTAUTO_TOOLCHAIN_DIR "${_ra_root}" CACHE PATH "RustAuto toolchain root" FORCE)
     else()
       message(FATAL_ERROR
@@ -117,6 +107,58 @@ function(rustauto_init_toolchain)
     RUSTAUTO_CBINDGEN
   )
   set(CMAKE_TRY_COMPILE_PLATFORM_VARIABLES "${CMAKE_TRY_COMPILE_PLATFORM_VARIABLES}" PARENT_SCOPE)
+
+  set(_ra_bin "${RUSTAUTO_TOOLCHAIN_DIR}/bin")
+
+  set(CMAKE_C_COMPILER "${_ra_bin}/clang" PARENT_SCOPE)
+  set(CMAKE_CXX_COMPILER "${_ra_bin}/clang++" PARENT_SCOPE)
+  set(CMAKE_ASM_COMPILER "${_ra_bin}/clang" PARENT_SCOPE)
+  rustauto_resolve_safety_check(_ra_safety_check_enabled)
+  if(_ra_safety_check_enabled)
+    if(EXISTS "${_ra_bin}/rustauto-safety-check" AND NOT IS_DIRECTORY "${_ra_bin}/rustauto-safety-check")
+      set(CMAKE_C_COMPILER_LAUNCHER "${_ra_bin}/rustauto-safety-check" PARENT_SCOPE)
+      set(CMAKE_CXX_COMPILER_LAUNCHER "${_ra_bin}/rustauto-safety-check" PARENT_SCOPE)
+    endif()
+  endif()
+  set(CMAKE_AR "${_ra_bin}/llvm-ar" CACHE FILEPATH "Archiver")
+  set(CMAKE_C_ARCHIVE_CREATE "<CMAKE_AR> rcsD <TARGET> <OBJECTS>" PARENT_SCOPE)
+  set(CMAKE_CXX_ARCHIVE_CREATE "<CMAKE_AR> rcsD <TARGET> <OBJECTS>" PARENT_SCOPE)
+  set(CMAKE_C_ARCHIVE_FINISH "true" PARENT_SCOPE)
+  set(CMAKE_CXX_ARCHIVE_FINISH "true" PARENT_SCOPE)
+  set(CMAKE_OBJCOPY "${_ra_bin}/llvm-objcopy" CACHE FILEPATH "Objcopy")
+  set(CMAKE_OBJDUMP "${_ra_bin}/llvm-objdump" CACHE FILEPATH "Objdump")
+  set(CMAKE_SIZE "${_ra_bin}/llvm-size" CACHE FILEPATH "Size")
+  set(CMAKE_LINKER "${_ra_bin}/ld.lld" CACHE FILEPATH "Linker")
+
+  set(CMAKE_C_COMPILER_TARGET "${_ra_TARGET_TRIPLE}" PARENT_SCOPE)
+  set(CMAKE_CXX_COMPILER_TARGET "${_ra_TARGET_TRIPLE}" PARENT_SCOPE)
+  set(CMAKE_ASM_COMPILER_TARGET "${_ra_TARGET_TRIPLE}" PARENT_SCOPE)
+
+  set(_ra_prefix_map "")
+  if(CMAKE_SOURCE_DIR)
+    set(_ra_prefix_map " -ffile-prefix-map=${CMAKE_SOURCE_DIR}=/src")
+  endif()
+
+  set(CMAKE_C_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU} -fstack-size-section${_ra_prefix_map}" PARENT_SCOPE)
+  set(CMAKE_CXX_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU} -fno-exceptions -fno-rtti -fstack-size-section${_ra_prefix_map}" PARENT_SCOPE)
+  set(CMAKE_ASM_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}" PARENT_SCOPE)
+  set(CMAKE_EXE_LINKER_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}" PARENT_SCOPE)
+
+  set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG" CACHE STRING "Flags used by the C compiler during RELEASE builds.")
+  set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG -fno-exceptions -fno-rtti" CACHE STRING "Flags used by the CXX compiler during RELEASE builds.")
+  set(CMAKE_C_FLAGS_MINSIZEREL "-Oz -DNDEBUG" CACHE STRING "Flags used by the C compiler during MINSIZEREL builds.")
+  set(CMAKE_CXX_FLAGS_MINSIZEREL "-Oz -DNDEBUG -fno-exceptions -fno-rtti" CACHE STRING "Flags used by the CXX compiler during MINSIZEREL builds.")
+
+  set(CMAKE_FIND_ROOT_PATH "${RUSTAUTO_TOOLCHAIN_DIR}/lib/clang-runtimes")
+  set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+  set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+  set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+  set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+  set(CMAKE_FIND_ROOT_PATH "${CMAKE_FIND_ROOT_PATH}" PARENT_SCOPE)
+  set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM "${CMAKE_FIND_ROOT_PATH_MODE_PROGRAM}" PARENT_SCOPE)
+  set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY "${CMAKE_FIND_ROOT_PATH_MODE_LIBRARY}" PARENT_SCOPE)
+  set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE "${CMAKE_FIND_ROOT_PATH_MODE_INCLUDE}" PARENT_SCOPE)
+  set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE "${CMAKE_FIND_ROOT_PATH_MODE_PACKAGE}" PARENT_SCOPE)
 endfunction()
 
 function(rustauto_resolve_safety_check out_var)
