@@ -14,16 +14,17 @@ set disassemble-next-line auto
 #   target remote localhost:2331
 target remote localhost:1234
 
-# Break at entry / main and halt symbol
+# Break at entry / main, halt, and default trap handler
 break rust_main
 break _halt
+break _default_trap_handler
 
 define rustauto-regs
   printf "=== TriCore TC1.6.2 Key Registers ===\n"
-  info registers d2 a0 a1 a8 a9 a10 a11 pc psw pcxi fcx lcx
+  info registers d2 d14 d15 a0 a1 a8 a9 a10 a11 pc psw pcxi fcx lcx
 end
 document rustauto-regs
-Inspect TriCore return register (d2), SDA bases (a0/a1/a8/a9), stack (a10), return addr (a11), and CSA state.
+Inspect TriCore return register (d2), trap class/TIN (d14/d15), SDA bases (a0/a1/a8/a9), stack (a10), return addr (a11), and CSA state.
 end
 
 define rustauto-rtt
