@@ -552,6 +552,40 @@ def verify_static_contracts(root: Path) -> None:
             f"rh850_vectors.inc: missing default label {handler}:"
         )
 
+    # 3b. Verify shared RH850 startup include and all 3 RH850 startup assemblies.
+    rh_startup_inc = root / "bsp/common/rh850_startup.inc"
+    assert rh_startup_inc.is_file(), "Missing bsp/common/rh850_startup.inc"
+    rh_startup_txt = rh_startup_inc.read_text(encoding="utf-8")
+    for required in (
+        ".macro rh850_init_lockstep_regs",
+        ".macro rh850_zero_local_ram_ecc",
+        ".macro rh850_init_base_regs",
+        ".macro rh850_copy_data",
+        ".macro rh850_init_shared_ram",
+        ".macro rh850_run_init_array",
+        "mov r0, r1",
+        "mov r0, r31",
+        "ldsr r0, 18, 2",
+        "__LRAM_BEGIN",
+        "__LRAM_END",
+        "mov __STACK_BEGIN, r3",
+        "mov __gp, r4",
+        "mov __tp, r5",
+        "mov __ep, r30",
+        "__DATA_LMA",
+        "__DATA_BEGIN",
+        "__DATA_END",
+        "__SHARED_DATA_LMA",
+        "__SHARED_DATA_BEGIN",
+        "__SHARED_DATA_END",
+        "__SHARED_BSS_BEGIN",
+        "__SHARED_BSS_END",
+        "__init_array_start",
+        "__init_array_end",
+        "jarl [r6], r31",
+    ):
+        assert required in rh_startup_txt, f"bsp/common/rh850_startup.inc missing: {required}"
+
     for rel_path, _cpu, entry_sym, has_lram_ecc in RH850_STARTUPS:
         src = (root / rel_path).read_text(encoding="utf-8")
         assert '.include "bsp/common/rh850_vectors.inc"' in src, (
@@ -561,16 +595,31 @@ def verify_static_contracts(root: Path) -> None:
         assert ".globl _default_exception_handler" not in src, (
             f"{rel_path}: non-weak _default_exception_handler"
         )
-        assert "mov r0, r1" in src and "mov r0, r31" in src, (
-            f"{rel_path}: lockstep-safe GPR initialization missing"
-        )
         assert f"jarl {entry_sym}, r31" in src, f"{rel_path}: missing jarl {entry_sym}, r31"
+        if has_lram_ecc:
+            assert '.include "bsp/common/rh850_startup.inc"' in src, (
+                f"{rel_path}: must include bsp/common/rh850_startup.inc"
+            )
+            for req_macro in (
+                "rh850_init_lockstep_regs",
+                "rh850_zero_local_ram_ecc",
+                "rh850_init_base_regs",
+                "rh850_copy_data",
+                "rh850_init_shared_ram",
+            ):
+                assert req_macro in src, f"{rel_path}: missing shared startup macro {req_macro}"
+        else:
+            assert "mov r0, r1" in src and "mov r0, r31" in src, (
+                f"{rel_path}: lockstep-safe GPR initialization missing"
+            )
+            assert "__BSS_BEGIN" in src and "__BSS_END" in src, (
+                f"{rel_path}: missing RAM-HIL .bss zeroing"
+            )
+
         if rel_path == "bsp/rh850-u2x/start.s":
             for req in (
                 "stsr 0, r6, 2",
-                "mov __gp, r4",
-                "mov __tp, r5",
-                "mov __ep, r30",
+                "rh850_run_init_array",
                 "jarl _rustauto_watchdog_init, r31",
                 "jarl _rustauto_clock_init, r31",
                 "jarl _rustauto_release_secondary_cores, r31",
@@ -581,17 +630,53 @@ def verify_static_contracts(root: Path) -> None:
                 ".weak rust_main_pe3",
             ):
                 assert req in src, f"{rel_path}: missing RH850 multi-PE/CC-RH startup contract {req}"
-            assert src.index("ldsr r0, 18, 2") < src.index("stsr 0, r6, 2"), (
-                f"{rel_path}: PEID dispatch must occur after lockstep-safe register init"
+            assert (
+                src.index("rh850_init_lockstep_regs")
+                < src.index("rh850_zero_local_ram_ecc")
+                < src.index("rh850_init_base_regs")
+                < src.index("stsr 0, r6, 2")
+            ), f"{rel_path}: PEID dispatch must occur after lockstep-safe register, ECC, and base init"
+
+            pe0_block = src[src.index(".Lpe0:") : src.index(".Lpe1:")]
+            assert (
+                pe0_block.index("jarl _rustauto_watchdog_init, r31")
+                < pe0_block.index("jarl _rustauto_clock_init, r31")
+                < pe0_block.index("rh850_copy_data")
+                < pe0_block.index("rh850_init_shared_ram")
+                < pe0_block.index("rh850_run_init_array")
+                < pe0_block.index("jarl _rustauto_release_secondary_cores, r31")
+                < pe0_block.index("jarl rust_main, r31")
+            ), f"{rel_path}: .Lpe0 startup order violated"
+
+            pe_bounds = [
+                (".Lpe1:", ".Lpe2:"),
+                (".Lpe2:", ".Lpe3:"),
+                (".Lpe3:", "_halt:"),
+            ]
+            for start_lbl, end_lbl in pe_bounds:
+                block = src[src.index(start_lbl) : src.index(end_lbl)]
+                assert "rh850_copy_data" in block, (
+                    f"{rel_path}: secondary core {start_lbl} must copy local .data via rh850_copy_data"
+                )
+                assert "rh850_init_shared_ram" not in block, (
+                    f"{rel_path}: secondary core {start_lbl} must not initialize shared Cluster RAM"
+                )
+                assert "rh850_run_init_array" not in block, (
+                    f"{rel_path}: secondary core {start_lbl} must not run .init_array"
+                )
+        elif rel_path == "runtime/c/crt/rh850_crt0.s":
+            assert "rh850_run_init_array" not in src, (
+                f"{rel_path}: standalone CRT must not run .init_array in assembly "
+                "(__rustauto_crt_start iterates __init_array_start..__init_array_end)"
             )
-        if has_lram_ecc:
-            assert "__LRAM_BEGIN" in src and "__LRAM_END" in src, (
-                f"{rel_path}: missing Local RAM ECC zeroing"
-            )
-        else:
-            assert "__BSS_BEGIN" in src and "__BSS_END" in src, (
-                f"{rel_path}: missing RAM-HIL .bss zeroing"
-            )
+            assert (
+                src.index("rh850_init_lockstep_regs")
+                < src.index("rh850_zero_local_ram_ecc")
+                < src.index("rh850_init_base_regs")
+                < src.index("rh850_copy_data")
+                < src.index("rh850_init_shared_ram")
+                < src.index("jarl __rustauto_crt_start, r31")
+            ), f"{rel_path}: standalone CRT startup order violated"
 
     # 4. Verify scripts/build-c-runtime.py passes the shared assembly include directory.
     build_crt_txt = (root / "scripts/build-c-runtime.py").read_text(encoding="utf-8")
@@ -668,6 +753,30 @@ def run_self_test() -> None:
                 "bsp/tricore-tc4xx/start.s",
                 "call _rustauto_clock_init",
                 "",
+            ),
+            (
+                "drop_rh850_init_array",
+                "bsp/rh850-u2x/start.s",
+                "rh850_run_init_array",
+                "",
+            ),
+            (
+                "drop_rh850_pe1_copy_data",
+                "bsp/rh850-u2x/start.s",
+                ".Lpe1:\n\trh850_copy_data",
+                ".Lpe1:",
+            ),
+            (
+                "drop_rh850_crt0_shared_ram",
+                "runtime/c/crt/rh850_crt0.s",
+                "rh850_init_shared_ram",
+                "",
+            ),
+            (
+                "add_rh850_crt0_init_array",
+                "runtime/c/crt/rh850_crt0.s",
+                "jarl __rustauto_crt_start, r31",
+                "rh850_run_init_array\n\tjarl __rustauto_crt_start, r31",
             ),
         ]
 
@@ -972,7 +1081,7 @@ _default_exception_handler:
             assert not missing, f"{rel_path}: missing relocations {missing}"
             start_objs[rel_path] = obj
 
-        for rel_path, cpu, _entry, _ecc in RH850_STARTUPS:
+        for rel_path, cpu, _entry, has_lram_ecc in RH850_STARTUPS:
             obj = work / (rel_path.replace("/", "_") + ".o")
             _run([llvm_mc, "-triple=rh850-unknown-none-eabi", f"-mcpu={cpu}", *mc_inc, "-filetype=obj", str(ROOT / rel_path), "-o", str(obj)])
             parsed_obj = parse_elf32(obj)
@@ -980,10 +1089,37 @@ _default_exception_handler:
                 assert parsed_obj["sym_binds"].get(sym) == STB_WEAK, (
                     f"{rel_path}: expected STB_WEAK for {sym}, got {parsed_obj['sym_binds'].get(sym)}"
                 )
+            if has_lram_ecc:
+                req_relocs = [
+                    "__LRAM_BEGIN",
+                    "__LRAM_END",
+                    "__STACK_BEGIN",
+                    "__gp",
+                    "__tp",
+                    "__ep",
+                    "__DATA_LMA",
+                    "__DATA_BEGIN",
+                    "__DATA_END",
+                    "__SHARED_DATA_LMA",
+                    "__SHARED_DATA_BEGIN",
+                    "__SHARED_DATA_END",
+                    "__SHARED_BSS_BEGIN",
+                    "__SHARED_BSS_END",
+                ]
+                if rel_path == "bsp/rh850-u2x/start.s":
+                    req_relocs.extend(["__init_array_start", "__init_array_end"])
+                missing = [s for s in req_relocs if s not in parsed_obj["reloc_syms"]]
+                assert not missing, f"{rel_path}: missing relocations {missing}"
+                if rel_path == "runtime/c/crt/rh850_crt0.s":
+                    for forbidden_sym in ("__init_array_start", "__init_array_end"):
+                        assert forbidden_sym not in parsed_obj["reloc_syms"], (
+                            f"{rel_path}: standalone CRT must not reference {forbidden_sym} in assembly"
+                        )
             start_objs[rel_path] = obj
 
         # Link all 12 linker scripts with defaults and with --defsym overrides.
         checked_tc_disasm: set[str] = set()
+        checked_rh_disasm: set[str] = set()
         for idx, spec in enumerate(LINKER_SCRIPT_SPECS):
             ld_path = ROOT / spec["path"]
             start_o = start_objs[spec["start"]]
@@ -1079,8 +1215,42 @@ _default_exception_handler:
                             assert re.search(pat, dis, re.I), f"{spec['start']}: disassembly missing {label}"
                         checked_tc_disasm.add(spec["start"])
 
+                if spec["arch"] == "rh850" and mode_name == "default":
+                    if spec["start"] not in checked_rh_disasm:
+                        dis = _run([llvm_objdump, "-d", f"--mcpu={spec['cpu']}", str(elf_path)], capture=True).stdout
+                        base_pats = [
+                            ("lockstep mov r0, r1", r"\bmov\s+r0,\s*r1\b"),
+                            ("lockstep mov r0, r31", r"\bmov\s+r0,\s*r31\b"),
+                            ("stack pointer r3", r"\bmov\s+-?(?:0x[0-9a-f]+|\d+),\s*r3\b"),
+                            ("gp r4", r"\bmov\s+-?(?:0x[0-9a-f]+|\d+),\s*r4\b"),
+                        ]
+                        if spec["start"] in ("bsp/rh850-u2x/start.s", "runtime/c/crt/rh850_crt0.s"):
+                            base_pats.extend(
+                                [
+                                    ("tp r5", r"\bmov\s+-?(?:0x[0-9a-f]+|\d+),\s*r5\b"),
+                                    ("ep r30", r"\bmov\s+-?(?:0x[0-9a-f]+|\d+),\s*r30\b"),
+                                ]
+                            )
+                        if spec["start"] == "bsp/rh850-u2x/start.s":
+                            base_pats.extend(
+                                [
+                                    ("PEID read", r"\bstsr\s+0,\s*r6,\s*2\b"),
+                                    ("init_array indirect call", r"\bjarl\s+\[r6\],\s*r31\b"),
+                                ]
+                            )
+                        for label, pat in base_pats:
+                            assert re.search(pat, dis, re.I), f"{spec['start']}: disassembly missing {label}"
+                        if spec["start"] == "runtime/c/crt/rh850_crt0.s":
+                            assert not re.search(r"\bjarl\s+\[r6\],\s*r31\b", dis, re.I), (
+                                f"{spec['start']}: standalone CRT disassembly must not contain .init_array call"
+                            )
+                        checked_rh_disasm.add(spec["start"])
+
         assert len(checked_tc_disasm) == len(TRICORE_STARTUPS), (
             f"Expected to verify disassembly of all {len(TRICORE_STARTUPS)} TriCore startups, got {len(checked_tc_disasm)}"
+        )
+        assert len(checked_rh_disasm) == len(RH850_STARTUPS), (
+            f"Expected to verify disassembly of all {len(RH850_STARTUPS)} RH850 startups, got {len(checked_rh_disasm)}"
         )
 
         # Verify weak vector overrides on all 3 RH850 startups.

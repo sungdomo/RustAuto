@@ -1,0 +1,147 @@
+/* Shared Renesas RH850/U2x (G3M / G4MH) bare-metal startup primitives.
+ *
+ * Included by:
+ *   - bsp/rh850-u2x/start.s
+ *   - runtime/c/crt/rh850_crt0.s
+ */
+
+.macro rh850_init_lockstep_regs
+	/* Lockstep-safe GPR initialization BEFORE any PEID branch (U2B HW UM Table 3.259). */
+	mov r0, r1
+	mov r0, r2
+	mov r0, r3
+	mov r0, r4
+	mov r0, r5
+	mov r0, r6
+	mov r0, r7
+	mov r0, r8
+	mov r0, r9
+	mov r0, r10
+	mov r0, r11
+	mov r0, r12
+	mov r0, r13
+	mov r0, r14
+	mov r0, r15
+	mov r0, r16
+	mov r0, r17
+	mov r0, r18
+	mov r0, r19
+	mov r0, r20
+	mov r0, r21
+	mov r0, r22
+	mov r0, r23
+	mov r0, r24
+	mov r0, r25
+	mov r0, r26
+	mov r0, r27
+	mov r0, r28
+	mov r0, r29
+	mov r0, r30
+	mov r0, r31
+
+	/* Enable FPU coprocessor 0 (PSW.CU0 = bit 16) before FPU SR init. */
+	stsr 5, r6, 0
+	mov 0x00010000, r7
+	or r7, r6
+	ldsr r6, 5, 0
+	syncp
+
+	/* Lockstep-safe basic and FPU system register initialization. */
+	ldsr r0, 0, 0		/* EIPC */
+	ldsr r0, 2, 0		/* FEPC */
+	ldsr r0, 6, 0		/* FPSR */
+	ldsr r0, 7, 0		/* FPEPC */
+	ldsr r0, 8, 0		/* FPST */
+	ldsr r0, 9, 0		/* FPCC */
+	ldsr r0, 16, 0		/* CTPC */
+	ldsr r0, 28, 0		/* EIWR */
+	ldsr r0, 29, 0		/* FEWR */
+	mov _reset_vector, r6
+	ldsr r6, 3, 1		/* EBASE */
+	ldsr r0, 4, 1		/* INTBP */
+	ldsr r0, 6, 2		/* MEA */
+	ldsr r0, 8, 2		/* MEI */
+	ldsr r0, 18, 2		/* RBIP */
+	synci
+.endm
+
+.macro rh850_zero_local_ram_ecc
+	/* Zero-initialize this PE's self-mapped Local RAM (0xFDE00000) for ECC safety. */
+	mov __LRAM_BEGIN, r7
+	mov __LRAM_END, r8
+.Lecc_loop_\@:
+	cmp r8, r7
+	bnl .Lecc_done_\@
+	st.w r0, 0[r7]
+	addi 4, r7, r7
+	jr .Lecc_loop_\@
+.Lecc_done_\@:
+.endm
+
+.macro rh850_init_base_regs
+	/* Initialize stack pointer (r3) and CC-RH cstart.asm base registers (r4=gp, r5=tp, r30=ep). */
+	mov __STACK_BEGIN, r3
+	mov __gp, r4
+	mov __tp, r5
+	mov __ep, r30
+.endm
+
+.macro rh850_copy_data
+	/* Copy initialized .data/.sdata words from __DATA_LMA to __DATA_BEGIN..__DATA_END. */
+	mov __DATA_LMA, r6
+	mov __DATA_BEGIN, r7
+	mov __DATA_END, r8
+.Ldata_loop_\@:
+	cmp r8, r7
+	bnl .Ldata_done_\@
+	ld.w 0[r6], r9
+	st.w r9, 0[r7]
+	addi 4, r6, r6
+	addi 4, r7, r7
+	jr .Ldata_loop_\@
+.Ldata_done_\@:
+.endm
+
+.macro rh850_init_shared_ram
+	/* Copy shared Cluster RAM initialized data from __SHARED_DATA_LMA. */
+	mov __SHARED_DATA_LMA, r6
+	mov __SHARED_DATA_BEGIN, r7
+	mov __SHARED_DATA_END, r8
+.Lshared_data_loop_\@:
+	cmp r8, r7
+	bnl .Lshared_data_done_\@
+	ld.w 0[r6], r9
+	st.w r9, 0[r7]
+	addi 4, r6, r6
+	addi 4, r7, r7
+	jr .Lshared_data_loop_\@
+.Lshared_data_done_\@:
+
+	/* Zero shared Cluster RAM .shared_bss. */
+	mov __SHARED_BSS_BEGIN, r7
+	mov __SHARED_BSS_END, r8
+.Lshared_bss_loop_\@:
+	cmp r8, r7
+	bnl .Lshared_bss_done_\@
+	st.w r0, 0[r7]
+	addi 4, r7, r7
+	jr .Lshared_bss_loop_\@
+.Lshared_bss_done_\@:
+.endm
+
+.macro rh850_run_init_array
+	/* Invoke C/C++17/Rust static constructors in [__init_array_start, __init_array_end). */
+	mov __init_array_start, r20
+	mov __init_array_end, r21
+.Linit_array_loop_\@:
+	cmp r21, r20
+	bnl .Linit_array_done_\@
+	ld.w 0[r20], r6
+	cmp 0, r6
+	be .Linit_array_next_\@
+	jarl [r6], r31
+.Linit_array_next_\@:
+	addi 4, r20, r20
+	jr .Linit_array_loop_\@
+.Linit_array_done_\@:
+.endm
