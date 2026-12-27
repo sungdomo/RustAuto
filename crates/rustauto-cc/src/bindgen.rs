@@ -1,9 +1,12 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::Error;
+use crate::depfile;
 use crate::toolchain::Toolchain;
 
 /// Configuration and invocation helper for generating `#![no_std]` Rust FFI bindings via `bindgen`
@@ -181,6 +184,8 @@ impl<'a> Bindgen<'a> {
             args.push(pat.clone());
         }
         args.extend(self.extra_bindgen_args.iter().cloned());
+        args.push("--depfile".to_string());
+        args.push(depfile_path_for(out_path).display().to_string());
         args.push("--output".to_string());
         args.push(out_path.display().to_string());
         args.push(header.display().to_string());
@@ -200,19 +205,33 @@ impl<'a> Bindgen<'a> {
 
     /// Generate `#![no_std]` Rust FFI bindings to `out_path` using the discovered `bindgen` CLI.
     pub fn generate(&self, out_path: impl AsRef<Path>) -> Result<(), Error> {
+        let mut stdout = io::stdout().lock();
+        self.generate_with_io(out_path, &mut stdout)
+    }
+
+    pub(crate) fn generate_with_io<O: Write>(
+        &self,
+        out_path: impl AsRef<Path>,
+        stdout_out: &mut O,
+    ) -> Result<(), Error> {
         let out_path = out_path.as_ref();
         let header = self.header.as_ref().ok_or_else(|| {
             Error::InvalidConfig("rustauto_cc::Bindgen requires header(...) to be set".to_string())
         })?;
 
+        let header_display = header.display().to_string();
         if self.emit_cargo_directives {
-            println!("cargo:rerun-if-env-changed=RUSTAUTO_TOOLCHAIN_DIR");
-            println!("cargo:rerun-if-env-changed=RUSTAUTO_BINDGEN");
-            println!("cargo:rerun-if-changed={}", header.display());
+            let _ = writeln!(
+                stdout_out,
+                "cargo:rerun-if-env-changed=RUSTAUTO_TOOLCHAIN_DIR"
+            );
+            let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed=RUSTAUTO_BINDGEN");
+            let _ = writeln!(stdout_out, "cargo:rerun-if-changed={header_display}");
         }
 
         let bindgen_exe = self.resolve_bindgen_bin()?;
         let cli_args = self.cli_args(out_path)?;
+        let depfile_path = depfile_path_for(out_path);
 
         if let Some(parent) = out_path.parent()
             && !parent.as_os_str().is_empty()
@@ -221,6 +240,9 @@ impl<'a> Bindgen<'a> {
                 context: format!("creating bindgen output directory '{}'", parent.display()),
                 source,
             })?;
+        }
+        if depfile_path.exists() {
+            let _ = fs::remove_file(&depfile_path);
         }
 
         let mut cmd = Command::new(&bindgen_exe);
@@ -241,6 +263,16 @@ impl<'a> Bindgen<'a> {
                 program: bindgen_exe,
                 status_code: status.code(),
             });
+        }
+
+        if self.emit_cargo_directives {
+            let mut emitted = BTreeSet::new();
+            emitted.insert(header_display);
+            for dep in depfile::read_depfile(&depfile_path)? {
+                if emitted.insert(dep.clone()) {
+                    let _ = writeln!(stdout_out, "cargo:rerun-if-changed={dep}");
+                }
+            }
         }
 
         Ok(())
@@ -302,4 +334,10 @@ impl<'a> Bindgen<'a> {
                 .to_string(),
         })
     }
+}
+
+fn depfile_path_for(out_path: &Path) -> PathBuf {
+    let mut os = out_path.as_os_str().to_os_string();
+    os.push(".d");
+    PathBuf::from(os)
 }

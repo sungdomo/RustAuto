@@ -111,6 +111,50 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
 			-DRUSTAUTO_CPU="$$cpu" >/dev/null; \
 	done; \
+	mkdir -p "$$root/safety-tc/bin" "$$root/probe-safety"; \
+	for b in clang clang++ ld.lld rustauto-safety-check; do \
+		printf '#!/bin/sh\nexit 0\n' > "$$root/safety-tc/bin/$$b"; \
+		chmod +x "$$root/safety-tc/bin/$$b"; \
+	done; \
+	printf 'cmake_minimum_required(VERSION 3.20)\nproject(probe_safety LANGUAGES NONE)\nfile(WRITE "$${CMAKE_CURRENT_BINARY_DIR}/launchers.txt" "C=$${CMAKE_C_COMPILER_LAUNCHER}\\nCXX=$${CMAKE_CXX_COMPILER_LAUNCHER}\\n")\n' > "$$root/probe-safety/CMakeLists.txt"; \
+	for tc in tricore-rustauto.cmake rh850-rustauto.cmake; do \
+		tag="$${tc%%-*}"; \
+		env -u RUSTAUTO_SAFETY_CHECK cmake -S "$$root/probe-safety" -B "$$root/sc-default-$$tag" \
+			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" \
+			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/safety-tc" >/dev/null; \
+		grep -qx "C=$$root/safety-tc/bin/rustauto-safety-check" "$$root/sc-default-$$tag/launchers.txt"; \
+		grep -qx "CXX=$$root/safety-tc/bin/rustauto-safety-check" "$$root/sc-default-$$tag/launchers.txt"; \
+		RUSTAUTO_SAFETY_CHECK=OFF cmake -S "$$root/probe-safety" -B "$$root/sc-env-off-$$tag" \
+			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" \
+			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/safety-tc" >/dev/null; \
+		grep -qx "C=" "$$root/sc-env-off-$$tag/launchers.txt"; \
+		grep -qx "CXX=" "$$root/sc-env-off-$$tag/launchers.txt"; \
+		RUSTAUTO_SAFETY_CHECK=OFF cmake -S "$$root/probe-safety" -B "$$root/sc-cli-on-$$tag" \
+			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" \
+			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/safety-tc" \
+			-DRUSTAUTO_SAFETY_CHECK=ON >/dev/null; \
+		grep -qx "C=$$root/safety-tc/bin/rustauto-safety-check" "$$root/sc-cli-on-$$tag/launchers.txt"; \
+		grep -qx "CXX=$$root/safety-tc/bin/rustauto-safety-check" "$$root/sc-cli-on-$$tag/launchers.txt"; \
+		RUSTAUTO_SAFETY_CHECK=ON cmake -S "$$root/probe-safety" -B "$$root/sc-cli-off-$$tag" \
+			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" \
+			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/safety-tc" \
+			-DRUSTAUTO_SAFETY_CHECK=OFF >/dev/null; \
+		grep -qx "C=" "$$root/sc-cli-off-$$tag/launchers.txt"; \
+		grep -qx "CXX=" "$$root/sc-cli-off-$$tag/launchers.txt"; \
+		if RUSTAUTO_SAFETY_CHECK=maybe cmake -S "$$root/probe-safety" -B "$$root/sc-env-bad-$$tag" \
+			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" \
+			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/safety-tc" >"$$root/sc-env-bad-$$tag.log" 2>&1; then \
+			echo "ERROR: expected invalid ENV{RUSTAUTO_SAFETY_CHECK}=maybe to fail for $$tc" >&2; exit 1; \
+		fi; \
+		grep -q "maybe" "$$root/sc-env-bad-$$tag.log"; \
+		if env -u RUSTAUTO_SAFETY_CHECK cmake -S "$$root/probe-safety" -B "$$root/sc-cli-bad-$$tag" \
+			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" \
+			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/safety-tc" \
+			-DRUSTAUTO_SAFETY_CHECK=maybe >"$$root/sc-cli-bad-$$tag.log" 2>&1; then \
+			echo "ERROR: expected invalid -DRUSTAUTO_SAFETY_CHECK=maybe to fail for $$tc" >&2; exit 1; \
+		fi; \
+		grep -q "maybe" "$$root/sc-cli-bad-$$tag.log"; \
+	done; \
 	printf 'cmake_minimum_required(VERSION 3.20)\nproject(probe_stack LANGUAGES C)\ninclude("$${STACK_CHECK_MODULE}")\nadd_executable(probe_app main.c)\nif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BAD_KW")\n  rustauto_add_stack_check(probe_app MAX_STACKS 2048)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MISSING_VAL")\n  rustauto_add_stack_check(probe_app MAX_STACK)\nelse()\n  rustauto_add_stack_check(probe_app MAX_STACK 2048 MAX_CSA 16 INDIRECT_CALLS bounds.txt)\nendif()\n' > "$$root/probe-stack/CMakeLists.txt"; \
 	RUSTAUTO_STACK_ANALYZER="$$root/custom-analyzer" cmake -S "$$root/probe-stack" -B "$$root/env-inrepo" \
 		-DSTACK_CHECK_MODULE="$(CURDIR)/cmake/rustauto-stack-check.cmake" >/dev/null; \
