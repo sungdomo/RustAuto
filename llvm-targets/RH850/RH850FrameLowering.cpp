@@ -292,6 +292,16 @@ bool RH850FrameLowering::restoreCalleeSavedRegisters(
   return true;
 }
 
+static const struct {
+  MCPhysReg Reg;
+  unsigned Bit;
+} RH850List12Asc[] = {
+    {RH850::R20, 7},  {RH850::R21, 6},  {RH850::R22, 5},
+    {RH850::R23, 4},  {RH850::R24, 11}, {RH850::R25, 10},
+    {RH850::R26, 9},  {RH850::R27, 8},  {RH850::R28, 3},
+    {RH850::R29, 2},  {RH850::R30, 0},  {RH850::R31, 1},
+};
+
 static uint64_t computeRH850List12Bytes(uint32_t Mask) {
   uint64_t Count = 0;
   for (unsigned Bit = 0; Bit < 12; ++Bit) {
@@ -561,17 +571,8 @@ void RH850FrameLowering::emitPrologue(MachineFunction &MF,
                                    PrepareLocalBytes)));
       // Per RH850G4MH SW UM, PREPARE saves list12 in ascending order
       // (r20, r21, ..., r31) starting at sp_after_varargs - 4.
-      static const struct {
-        MCPhysReg Reg;
-        unsigned Bit;
-      } List12Asc[] = {
-          {RH850::R20, 7},  {RH850::R21, 6},  {RH850::R22, 5},
-          {RH850::R23, 4},  {RH850::R24, 11}, {RH850::R25, 10},
-          {RH850::R26, 9},  {RH850::R27, 8},  {RH850::R28, 3},
-          {RH850::R29, 2},  {RH850::R30, 0},  {RH850::R31, 1},
-      };
       int RelOff = -static_cast<int>(VarArgsSaveSize);
-      for (const auto &E : List12Asc) {
+      for (const auto &E : RH850List12Asc) {
         if (Mask & (1u << E.Bit)) {
           RelOff -= 4;
           emitCFI(InsertPos, DL,
@@ -627,6 +628,25 @@ void RH850FrameLowering::emitPrologue(MachineFunction &MF,
          (AfterCSR->getFlag(MachineInstr::FrameSetup) ||
           AfterCSR->isCFIInstruction() || AfterCSR->isDebugInstr()))
     ++AfterCSR;
+  if (NeedsCFI) {
+    const bool SkipCondWR =
+        IntKind != RH850IntKind::None &&
+        MF.getInfo<RH850MachineFunctionInfo>()->getFXSRSaveFI() >= 0;
+    for (const CalleeSavedInfo &Info : MFI.getCalleeSavedInfo()) {
+      if (Info.isSpilledToReg())
+        continue;
+      MCRegister Reg = Info.getReg();
+      if (SkipCondWR && RH850::WRRegClass.contains(Reg))
+        continue;
+      int DwarfReg = TRI->getDwarfRegNum(Reg, true);
+      if (DwarfReg < 0)
+        continue;
+      int64_t Offset = MFI.getObjectOffset(Info.getFrameIdx()) -
+                       static_cast<int64_t>(VarArgsSaveSize);
+      emitCFI(AfterCSR, DL,
+              MCCFIInstruction::createOffset(nullptr, DwarfReg, Offset));
+    }
+  }
   emitISRPrologueSaves(MF, MBB, AfterCSR, DL, TII, IntKind);
 }
 
@@ -667,32 +687,60 @@ void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
   };
 
   const bool UseFP = hasFP(MF);
+  const bool NeedsCFI = MF.needsFrameMoves();
+  const TargetRegisterInfo *TRI = ST.getRegisterInfo();
+  auto emitCFI = [&](MachineBasicBlock &TargetMBB,
+                     MachineBasicBlock::iterator Pos, const DebugLoc &CfiDL,
+                     MCCFIInstruction &&Inst) {
+    unsigned CFIIndex = MF.addFrameInst(std::move(Inst));
+    BuildMI(TargetMBB, Pos, CfiDL, TII->get(TargetOpcode::CFI_INSTRUCTION))
+        .addCFIIndex(CFIIndex);
+  };
+
   if (DisposeIt != MBB.end()) {
     DebugLoc DL = DisposeIt->getDebugLoc();
     MachineBasicBlock *EpMBB = emitISREpilogueRestores(
         MF, MBB, DisposeIt, TermIt, DL, TII, IntKind);
-    if (UseFP)
-      BuildMI(*EpMBB, DisposeIt, DL, TII->get(RH850::MOV16_rr), RH850::R3)
-          .addReg(RH850::R29);
     int64_t Mask = DisposeIt->getOperand(1).getImm();
     uint64_t CSRBytes = computeRH850List12Bytes(static_cast<uint32_t>(Mask));
     uint64_t LocalBytes = (StackSize > CSRBytes) ? (StackSize - CSRBytes) : 0;
     int64_t Imm5 = 0;
+    bool SeparateLocalAdj = false;
     if (LocalBytes > 0) {
-      if (LocalBytes <= 124 && (LocalBytes % 4) == 0) {
+      if (LocalBytes <= 124 && (LocalBytes % 4) == 0)
         Imm5 = static_cast<int64_t>(LocalBytes / 4);
-      } else {
-        emitRH850StackAdjustment(*EpMBB, DisposeIt, DL, TII,
-                                 static_cast<int64_t>(LocalBytes));
-      }
+      else
+        SeparateLocalAdj = true;
+    }
+    const bool FoldDisposeRet =
+        VarArgsSaveSize == 0 && IntKind == RH850IntKind::None &&
+        TermIt != EpMBB->end() && TermIt->getOpcode() == RH850::RET_LP;
+    const bool HasCFIMutation = UseFP || SeparateLocalAdj || !FoldDisposeRet;
+    bool NeedRestoreCFIState = false;
+    if (NeedsCFI && HasCFIMutation &&
+        std::next(EpMBB->getIterator()) != MF.end()) {
+      emitCFI(*EpMBB, DisposeIt, DL,
+              MCCFIInstruction::createRememberState(nullptr));
+      NeedRestoreCFIState = true;
+    }
+    if (UseFP) {
+      BuildMI(*EpMBB, DisposeIt, DL, TII->get(RH850::MOV16_rr), RH850::R3)
+          .addReg(RH850::R29);
+      if (NeedsCFI)
+        emitCFI(*EpMBB, DisposeIt, DL,
+                MCCFIInstruction::createDefCfaRegister(
+                    nullptr, TRI->getDwarfRegNum(RH850::R3, true)));
+    }
+    if (SeparateLocalAdj) {
+      emitRH850StackAdjustment(*EpMBB, DisposeIt, DL, TII,
+                               static_cast<int64_t>(LocalBytes));
+      if (NeedsCFI)
+        emitCFI(*EpMBB, DisposeIt, DL,
+                MCCFIInstruction::cfiDefCfaOffset(
+                    nullptr, static_cast<int>(VarArgsSaveSize + CSRBytes)));
     }
     DisposeIt->getOperand(0).setImm(Imm5);
-    if (VarArgsSaveSize > 0) {
-      emitRH850StackAdjustment(*EpMBB, std::next(DisposeIt), DL, TII,
-                               static_cast<int64_t>(VarArgsSaveSize));
-      emitInterruptReturn(*EpMBB);
-    } else if (IntKind == RH850IntKind::None && TermIt != EpMBB->end() &&
-               TermIt->getOpcode() == RH850::RET_LP) {
+    if (FoldDisposeRet) {
       MachineInstrBuilder RetMIB =
           BuildMI(*EpMBB, DisposeIt, DL, TII->get(RH850::DISPOSE32_RET))
               .addImm(Imm5)
@@ -702,8 +750,30 @@ void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
       EpMBB->erase(DisposeIt);
       EpMBB->erase(TermIt);
     } else {
+      MachineBasicBlock::iterator AfterDispose = std::next(DisposeIt);
+      if (NeedsCFI) {
+        emitCFI(*EpMBB, AfterDispose, DL,
+                MCCFIInstruction::cfiDefCfaOffset(
+                    nullptr, static_cast<int>(VarArgsSaveSize)));
+        for (const auto &E : RH850List12Asc) {
+          if (static_cast<uint32_t>(Mask) & (1u << E.Bit))
+            emitCFI(*EpMBB, AfterDispose, DL,
+                    MCCFIInstruction::createRestore(
+                        nullptr, TRI->getDwarfRegNum(E.Reg, true)));
+        }
+      }
+      if (VarArgsSaveSize > 0) {
+        emitRH850StackAdjustment(*EpMBB, AfterDispose, DL, TII,
+                                 static_cast<int64_t>(VarArgsSaveSize));
+        if (NeedsCFI)
+          emitCFI(*EpMBB, AfterDispose, DL,
+                  MCCFIInstruction::cfiDefCfaOffset(nullptr, 0));
+      }
       emitInterruptReturn(*EpMBB);
     }
+    if (NeedRestoreCFIState)
+      emitCFI(*EpMBB, EpMBB->end(), DL,
+              MCCFIInstruction::createRestoreState(nullptr));
     return;
   }
 
@@ -718,14 +788,57 @@ void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
   }
   MachineBasicBlock *EpMBB = emitISREpilogueRestores(
       MF, MBB, BeforeCSR, TermIt, EpDL, TII, IntKind);
-  if (UseFP)
+  SmallVector<int, 32> RestoredDwarfRegs;
+  if (NeedsCFI) {
+    const bool SkipCondWR =
+        IntKind != RH850IntKind::None &&
+        MF.getInfo<RH850MachineFunctionInfo>()->getFXSRSaveFI() >= 0;
+    for (const CalleeSavedInfo &Info : MFI.getCalleeSavedInfo()) {
+      if (Info.isSpilledToReg())
+        continue;
+      MCRegister Reg = Info.getReg();
+      if (SkipCondWR && RH850::WRRegClass.contains(Reg))
+        continue;
+      int DwarfReg = TRI->getDwarfRegNum(Reg, true);
+      if (DwarfReg < 0)
+        continue;
+      RestoredDwarfRegs.push_back(DwarfReg);
+    }
+  }
+  uint64_t TotalStack = StackSize + VarArgsSaveSize;
+  const bool HasCFIMutation =
+      !RestoredDwarfRegs.empty() || UseFP || TotalStack != 0;
+  bool NeedRestoreCFIState = false;
+  if (NeedsCFI && HasCFIMutation &&
+      std::next(EpMBB->getIterator()) != MF.end()) {
+    emitCFI(*EpMBB, TermIt, EpDL,
+            MCCFIInstruction::createRememberState(nullptr));
+    NeedRestoreCFIState = true;
+  }
+  if (NeedsCFI) {
+    for (int DwarfReg : RestoredDwarfRegs)
+      emitCFI(*EpMBB, TermIt, EpDL,
+              MCCFIInstruction::createRestore(nullptr, DwarfReg));
+  }
+  if (UseFP) {
     BuildMI(*EpMBB, TermIt, EpDL, TII->get(RH850::MOV16_rr), RH850::R3)
         .addReg(RH850::R29);
-  uint64_t TotalStack = StackSize + VarArgsSaveSize;
-  if (TotalStack != 0)
+    if (NeedsCFI)
+      emitCFI(*EpMBB, TermIt, EpDL,
+              MCCFIInstruction::createDefCfaRegister(
+                  nullptr, TRI->getDwarfRegNum(RH850::R3, true)));
+  }
+  if (TotalStack != 0) {
     emitRH850StackAdjustment(*EpMBB, TermIt, EpDL, TII,
                              static_cast<int64_t>(TotalStack));
+    if (NeedsCFI)
+      emitCFI(*EpMBB, TermIt, EpDL,
+              MCCFIInstruction::cfiDefCfaOffset(nullptr, 0));
+  }
   emitInterruptReturn(*EpMBB);
+  if (NeedRestoreCFIState)
+    emitCFI(*EpMBB, EpMBB->end(), EpDL,
+            MCCFIInstruction::createRestoreState(nullptr));
 }
 
 MachineBasicBlock::iterator RH850FrameLowering::eliminateCallFramePseudoInstr(
