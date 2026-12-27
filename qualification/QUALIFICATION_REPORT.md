@@ -35,11 +35,11 @@
 
 ## 2. Requirements Traceability Summary
 
-All **34/34** requirements tracked in [TRACEABILITY_MATRIX.md](TRACEABILITY_MATRIX.md) have automated verification gates and recorded pass evidence:
+All **35/35** requirements tracked in [TRACEABILITY_MATRIX.md](TRACEABILITY_MATRIX.md) have automated verification gates and recorded pass evidence:
 
 - **ISA, ABI, FPU, IRQ, Link, DWARF, Optimization & Safety (16)**: `REQ-ISA-01`, `REQ-ISA-02`, `REQ-ABI-01`, `REQ-ABI-02`, `REQ-FPU-01`, `REQ-FPU-02`, `REQ-IRQ-01`, `REQ-SYS-01`, `REQ-LINK-01`, `REQ-DBG-01`, `REQ-OPT-01`, `REQ-SAFE-01`, `REQ-ATOM-01`, `REQ-VAL-01`, `REQ-REL-01`, `REQ-ISA-03`.
 - **Turnkey Tooling & Standalone C11/C++17 (6)**: `REQ-TOOL-01`, `REQ-CLANG-01`, `REQ-CLANG-02`, `REQ-CLANG-03`, `REQ-CLANG-04`, `REQ-CLANG-05`.
-- **TC4D9XP Silicon, C++17 EH, SMP, RH850 CFI, Target `std`, Vendor Parity, iLLD Interop, MC/DC & Stack Analyzer (12)**: `REQ-TC-SDA`, `REQ-CXX-EH`, `REQ-SMP-01`, `REQ-RH850-CFI`, `REQ-STD-01`, `REQ-U2B-STD`, `REQ-STD-CPP`, `REQ-VEND-ABI`, `REQ-OPT-02`, `REQ-ILLD-01`, `REQ-MCDC-01`, `REQ-STACK-01`.
+- **TC4D9XP Silicon, C++17 EH, SMP, RH850/TriCore CFI, Target `std`, Vendor Parity, iLLD Interop, MC/DC & Stack Analyzer (13)**: `REQ-TC-SDA`, `REQ-CXX-EH`, `REQ-SMP-01`, `REQ-RH850-CFI`, `REQ-TRICORE-CFI`, `REQ-STD-01`, `REQ-U2B-STD`, `REQ-STD-CPP`, `REQ-VEND-ABI`, `REQ-OPT-02`, `REQ-ILLD-01`, `REQ-MCDC-01`, `REQ-STACK-01`.
 
 > **Qualification Scope Notice**: TriCore (`TC1.6.2` on QEMU `tc37x` and `TC1.8` on live **AURIX TC4D9XP** silicon) is fully executed and verified. **RH850** (`G3M`/`G3KH`/`G4MH`) is **host-verified only** pending physical RH850 debug probe hardware (`KB-001`, `KB-006`). **No target silicon qualification is claimed for RH850 in `v0.4.0`.**
 
@@ -108,6 +108,6 @@ Hardware: **Infineon AURIX TriBoard TC4X9 (`TC4D9XP`, `CPU_ID = 0x00c0c031`)** v
 | [TCL_PLAN.md](TCL_PLAN.md) | ISO 26262-8 Clause 11 TI2/TD3/TCL3 qualification strategy & verification matrix |
 | [SAFETY_MANUAL.md](SAFETY_MANUAL.md) | Mandatory safety flags, FPU/ABI contracts, C/Rust interop rules & limitations |
 | [KNOWN_BUGS.md](KNOWN_BUGS.md) | Errata, resolved defects & open hardware-pending blockers (`KB-001`–`KB-009`) |
-| [TRACEABILITY_MATRIX.md](TRACEABILITY_MATRIX.md) | Full 34-requirement traceability mapping to code and automated gates |
+| [TRACEABILITY_MATRIX.md](TRACEABILITY_MATRIX.md) | Full 35-requirement traceability mapping to code and automated gates |
 | [BENCHMARKS.md](BENCHMARKS.md) | Live TC4D9XP vs AURIX GCC 11.3.1 & RH850 G4MH size vs Renesas CC-RH V2.08.00 |
 | [ABI_INTEROP.md](ABI_INTEROP.md) | 3-way TC4D9XP vendor ABI interop & CC-RH V2.08.00 compatibility/divergence matrix |

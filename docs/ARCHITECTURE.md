@@ -9,8 +9,8 @@ RustAuto pairs an upstream-aligned `rustc` frontend (`1.100.1`) and **Clang / Cl
   C11 / C++17 Source (.c / .cpp) + multilib (libc / libm / libc++ / compiler-rt)
           │
           ▼
-    rustc 1.100.1 (6 target JSONs in targets/, 8 staged targets)  |  clang / clang++ 22 (5-ISA multilib.yaml)
-    • 4 no_std *-unknown-none-eabi (panic=abort, static) + 4 std *-unknown-rustauto-eabi (panic=unwind)
+    rustc 1.100.1 (6 target JSONs in targets/, 10 staged targets)  |  clang / clang++ 22 (5-ISA multilib.yaml)
+    • 6 no_std (4 *-unknown-none-eabi + 2 *-unknown-none-ccrh, panic=abort, static) + 4 std *-unknown-rustauto-eabi (panic=unwind)
           │
           ▼  LLVM IR / Bitcode (-flto, -flto=thin, -C linker-plugin-lto)
     LLVM 22 Optimizer & Codegen (out-of-tree targets symlinked into llvm/lib/Target/)
@@ -50,11 +50,11 @@ While assembly emission (`.s`) is supported for instruction-selection inspection
   - `tricore-tc162-unknown-none-eabi.json`, `tricore-tc18-unknown-none-eabi.json`
   - `rh850-g3m-unknown-none-eabi.json`, `rh850-g4mh-unknown-none-eabi.json`
   - `rh850-g3m-unknown-none-ccrh.json`, `rh850-g4mh-unknown-none-ccrh.json` (CC-RH interop profiles)
-- **Staged Rust Targets (`scripts/install-toolchain.sh`, 8 targets)**:
-  - `#![no_std]` + `panic=abort` (4): `tricore-tc162-unknown-none-eabi`, `tricore-tc18-unknown-none-eabi`, `rh850-g3m-unknown-none-eabi`, `rh850-g4mh-unknown-none-eabi`
+- **Staged Rust Targets (`scripts/install-toolchain.sh`, 10 targets)**:
+  - `#![no_std]` + `panic=abort` (6): `tricore-tc162-unknown-none-eabi`, `tricore-tc18-unknown-none-eabi`, `rh850-g3m-unknown-none-eabi`, `rh850-g4mh-unknown-none-eabi`, `rh850-g3m-unknown-none-ccrh`, `rh850-g4mh-unknown-none-ccrh`
   - Self-contained `std` + `panic=unwind` (4): `tricore-tc162-unknown-rustauto-eabi`, `tricore-tc18-unknown-rustauto-eabi`, `rh850-g3m-unknown-rustauto-eabi`, `rh850-g4mh-unknown-rustauto-eabi`
 
-### Offline Host Workspace & Target Crates (`Cargo.toml`, 12 directories under `crates/`)
+### Offline Host Workspace & Target Crates (`Cargo.toml`, 14 directories under `crates/`)
 
 RustAuto maintains **10 offline host workspace crates** (zero external crate dependencies) and **4 excluded target-only `#![no_std]` crates**:
 

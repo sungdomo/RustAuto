@@ -44,7 +44,13 @@ CLI_REFERENCE_DOC = ROOT / "docs" / "CLI_REFERENCE.md"
 IDE_SETUP_DOC = ROOT / "docs" / "IDE_SETUP.md"
 AGENTS_DOC = ROOT / "AGENTS.md"
 QUAL_REPORT_DOC = ROOT / "qualification" / "QUALIFICATION_REPORT.md"
+SAFETY_MANUAL_DOC = ROOT / "qualification" / "SAFETY_MANUAL.md"
 TCL_PLAN_DOC = ROOT / "qualification" / "TCL_PLAN.md"
+
+SAFETY_CHECK_BIN = (
+    ROOT / "crates" / "rustauto-targets" / "src" / "bin" / "rustauto-safety-check.rs"
+)
+RH850_FRAME_LOWERING = ROOT / "llvm-targets" / "RH850" / "RH850FrameLowering.cpp"
 
 CI_ONLY_JOBS = frozenset({"qualification-suite", "release"})
 MAKE_FLAGS_WITH_ARG = frozenset(
@@ -68,13 +74,10 @@ FORBIDDEN_NO_ABI_FLAG = re.compile(
     r"(?:does not provide any ABI-selection CLI option|only parses `-mcpu=`|implements a single[^\n.]{0,40}ELF-EABI)",
     re.IGNORECASE,
 )
-FORBIDDEN_EIGHT_TARGETS = re.compile(
-    r"(?:\b8 Rust targets\b|Supported Rust Targets \(8\))",
-    re.IGNORECASE,
-)
 MK_INCLUDE_PATTERN = re.compile(r"^include\s+(mk/\S+)\s*$", re.MULTILINE)
 BRACE_PATTERN = re.compile(r"\{([^{}]+)\}")
 BACKTICK_PATTERN = re.compile(r"`([^`]+)`")
+REQ_ID_PATTERN = re.compile(r"\bREQ-[A-Z0-9-]+\b")
 
 UPSTREAM_ONLY_PREFIXES = ("upstream/", "clang/", "rustc_target/")
 EXTRACTED_PYTHON_DRIVERS = (
@@ -95,11 +98,21 @@ def extract_markdown_section(text: str, heading: str) -> str:
     return match.group(1) if match else ""
 
 
-def load_cargo_crates(errors: list[str]) -> tuple[list[str], list[str]]:
-    """Parse Cargo.toml for all crates and workspace.members under crates/."""
+def extract_markdown_subsection(text: str, heading: str) -> str:
+    """Return content of a level-3 Markdown subsection starting at `heading`."""
+    pattern = re.compile(
+        rf"^###\s+{re.escape(heading)}\s*$(.*?)(?=^###?\s+|\Z)",
+        re.MULTILINE | re.DOTALL,
+    )
+    match = pattern.search(text)
+    return match.group(1) if match else ""
+
+
+def load_cargo_crates(errors: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """Parse Cargo.toml for all crates, workspace.members, and workspace.exclude under crates/."""
     if not CARGO_TOML.is_file():
         errors.append("Missing required file: Cargo.toml")
-        return [], []
+        return [], [], []
 
     data = tomllib.loads(CARGO_TOML.read_text(encoding="utf-8"))
     workspace = data.get("workspace", {})
@@ -129,7 +142,7 @@ def load_cargo_crates(errors: list[str]) -> tuple[list[str], list[str]]:
                     f"Cargo.toml: references crates/{crate} which does not exist on disk"
                 )
 
-    return all_crates, members
+    return all_crates, members, excluded
 
 
 def join_shell_continuations(script: str) -> str:
@@ -298,30 +311,131 @@ def load_makefile_includes(errors: list[str]) -> list[str]:
     return includes
 
 
-def load_staged_rust_targets(errors: list[str]) -> list[str]:
+def load_staged_rust_targets(
+    errors: list[str],
+) -> tuple[list[str], list[str], list[str]]:
     """Parse scripts/install-toolchain.sh for staged no_std and std Rust targets."""
     if not INSTALL_TOOLCHAIN_SH.is_file():
         errors.append("Missing required file: scripts/install-toolchain.sh")
-        return []
+        return [], [], []
     text = INSTALL_TOOLCHAIN_SH.read_text(encoding="utf-8")
-    targets: list[str] = []
+    nostd_targets: list[str] = []
+    std_targets: list[str] = []
 
     nostd_match = re.search(r"TARGETS=\((.*?)\)", text, re.DOTALL)
     if nostd_match:
-        targets.extend(
-            re.findall(r"[a-z0-9_]+-[a-z0-9_]+-unknown-none-(?:eabi|ccrh)", nostd_match.group(1))
+        nostd_targets = sorted(
+            set(
+                re.findall(
+                    r"[a-z0-9_]+-[a-z0-9_]+-unknown-none-(?:eabi|ccrh)",
+                    nostd_match.group(1),
+                )
+            )
         )
 
     std_match = re.search(r"STD_TARGETS=\((.*?)\)", text, re.DOTALL)
     if std_match:
-        targets.extend(
-            re.findall(r"[a-z0-9_]+-[a-z0-9_]+-unknown-rustauto-eabi", std_match.group(1))
+        std_targets = sorted(
+            set(
+                re.findall(
+                    r"[a-z0-9_]+-[a-z0-9_]+-unknown-rustauto-eabi",
+                    std_match.group(1),
+                )
+            )
         )
 
-    staged = sorted(set(targets))
+    staged = sorted(set(nostd_targets + std_targets))
     if not staged:
         errors.append("scripts/install-toolchain.sh: failed to parse staged Rust targets")
-    return staged
+    return staged, nostd_targets, std_targets
+
+
+def load_safety_check_contract(errors: list[str]) -> tuple[list[str], list[str]]:
+    """Parse rustauto-safety-check.rs for RUSTAUTO_* env vars and compiler launcher modes."""
+    if not SAFETY_CHECK_BIN.is_file():
+        errors.append(f"Missing required file: {SAFETY_CHECK_BIN.relative_to(ROOT)}")
+        return [], []
+
+    text = SAFETY_CHECK_BIN.read_text(encoding="utf-8")
+    env_vars: list[str] = []
+    for var in re.findall(r"\bRUSTAUTO_[A-Z0-9_]+\b", text):
+        if var not in env_vars:
+            env_vars.append(var)
+    if not env_vars:
+        errors.append(
+            f"{SAFETY_CHECK_BIN.relative_to(ROOT)}: failed to parse RUSTAUTO_* environment variables"
+        )
+
+    launcher_modes: list[str] = []
+    usage_match = re.search(r"rustauto-safety-check\s+<([^>]+)>", text)
+    if usage_match:
+        for mode in usage_match.group(1).split("|"):
+            mode = mode.strip()
+            if mode and mode not in launcher_modes:
+                launcher_modes.append(mode)
+    if not launcher_modes:
+        errors.append(
+            f"{SAFETY_CHECK_BIN.relative_to(ROOT)}: failed to parse compiler launcher modes"
+        )
+
+    return env_vars, launcher_modes
+
+
+def load_rh850_interrupt_kinds(errors: list[str]) -> list[str]:
+    """Parse llvm-targets/RH850/RH850FrameLowering.cpp for supported Clang interrupt kinds."""
+    if not RH850_FRAME_LOWERING.is_file():
+        errors.append(
+            f"Missing required file: {RH850_FRAME_LOWERING.relative_to(ROOT)}"
+        )
+        return []
+
+    text = RH850_FRAME_LOWERING.read_text(encoding="utf-8")
+    fn_match = re.search(
+        r"getRH850InterruptKind\s*\([^)]*\)\s*\{(.*?)\n\}",
+        text,
+        re.DOTALL,
+    )
+    if not fn_match:
+        errors.append(
+            f"{RH850_FRAME_LOWERING.relative_to(ROOT)}: failed to locate getRH850InterruptKind()"
+        )
+        return []
+
+    body = fn_match.group(1)
+    kinds: list[str] = []
+    if "RH850IntKind::EI" in body:
+        kinds.append("ei")
+    for kind in re.findall(r'Val\s*==\s*"([^"]+)"', body):
+        if kind not in kinds:
+            kinds.append(kind)
+    if not kinds:
+        errors.append(
+            f"{RH850_FRAME_LOWERING.relative_to(ROOT)}: failed to parse RH850 interrupt kinds"
+        )
+    return kinds
+
+
+def check_target_count_mentions(
+    errors: list[str],
+    rel: pathlib.Path,
+    text: str,
+    expected_total: int,
+) -> None:
+    """Verify every documented total Rust target count matches scripts/install-toolchain.sh."""
+    patterns = (
+        (r"\b(\d+)\s+Rust targets\b", "Rust targets"),
+        (r"Supported Rust Targets\s*\((\d+)\)", "Supported Rust Targets"),
+        (r"\b(\d+)\s+staged targets\b", "staged targets"),
+        (r"\b(\d+)\s+Rust target sysroots\b", "Rust target sysroots"),
+    )
+    for pattern, label in patterns:
+        for match in re.finditer(pattern, text, re.IGNORECASE):
+            found = int(match.group(1))
+            if found != expected_total:
+                errors.append(
+                    f"{rel}: documents {found} {label}, but scripts/install-toolchain.sh "
+                    f"stages {expected_total} Rust targets"
+                )
 
 
 def load_shipped_clis(errors: list[str]) -> list[str]:
@@ -379,7 +493,10 @@ def has_mk_reference(text: str, layout_section: str, mk_rel: str) -> bool:
     return bool(re.search(rf"[├└]──\s+{re.escape(mk_name)}\b", layout_section))
 
 
-def check_rh850_abi_doc(errors: list[str]) -> None:
+def check_rh850_abi_doc(
+    errors: list[str],
+    rh850_interrupt_kinds: list[str],
+) -> None:
     if not RH850_ABI_DOC.is_file():
         errors.append(f"Missing required file: {RH850_ABI_DOC.relative_to(ROOT)}")
         return
@@ -424,10 +541,71 @@ def check_rh850_abi_doc(errors: list[str]) -> None:
         if needle not in text:
             errors.append(f"{rel}: missing documented rule for {label} ('{needle}')")
 
+    attr_match = re.search(r"__attribute__\(\(interrupt\(([^)]+)\)\)\)", text)
+    if not attr_match:
+        errors.append(
+            f"{rel}: missing Clang __attribute__((interrupt(...))) specification"
+        )
+    else:
+        documented_kinds = set(re.findall(r'"([^"]+)"', attr_match.group(1)))
+        for kind in rh850_interrupt_kinds:
+            if kind not in documented_kinds:
+                errors.append(
+                    f"{rel}: Clang __attribute__((interrupt(...))) is missing RH850 interrupt "
+                    f'kind "{kind}" implemented in {RH850_FRAME_LOWERING.relative_to(ROOT)}'
+                )
+
+
+def check_safety_manual_doc(
+    errors: list[str],
+    safety_env_vars: list[str],
+    launcher_modes: list[str],
+) -> None:
+    if not SAFETY_MANUAL_DOC.is_file():
+        errors.append(f"Missing required file: {SAFETY_MANUAL_DOC.relative_to(ROOT)}")
+        return
+
+    text = SAFETY_MANUAL_DOC.read_text(encoding="utf-8")
+    rel = SAFETY_MANUAL_DOC.relative_to(ROOT)
+
+    enforcement_section = extract_markdown_subsection(
+        text, "Automated Build-Time Enforcement (`rustauto-safety-check`)"
+    )
+    if not enforcement_section:
+        errors.append(
+            f"{rel}: missing '### Automated Build-Time Enforcement (`rustauto-safety-check`)' subsection"
+        )
+        return
+
+    for env_var in safety_env_vars:
+        if env_var not in enforcement_section:
+            errors.append(
+                f"{rel}: 'Automated Build-Time Enforcement' is missing environment variable "
+                f"'{env_var}' defined in {SAFETY_CHECK_BIN.relative_to(ROOT)}"
+            )
+
+    for mode in launcher_modes:
+        if not re.search(
+            rf"(?<![A-Za-z0-9_+-]){re.escape(mode)}(?![A-Za-z0-9_+-])",
+            enforcement_section,
+        ):
+            errors.append(
+                f"{rel}: 'Automated Build-Time Enforcement' is missing launcher mode "
+                f"'{mode}' defined in {SAFETY_CHECK_BIN.relative_to(ROOT)}"
+            )
+
+    if "*-unknown-none-ccrh" not in enforcement_section:
+        errors.append(
+            f"{rel}: 'Automated Build-Time Enforcement' must document '*-unknown-none-ccrh' "
+            "safety target validation"
+        )
+
 
 def check_readme_doc(
     errors: list[str],
     all_crates: list[str],
+    workspace_members: list[str],
+    excluded_crates: list[str],
     target_jsons: list[str],
     mk_includes: list[str],
     staged_targets: list[str],
@@ -439,10 +617,7 @@ def check_readme_doc(
     text = README_DOC.read_text(encoding="utf-8")
     rel = README_DOC.relative_to(ROOT)
 
-    if FORBIDDEN_EIGHT_TARGETS.search(text):
-        errors.append(
-            f"{rel}: contains outdated '8 Rust targets' count (expected 10 Rust targets)"
-        )
+    check_target_count_mentions(errors, rel, text, len(staged_targets))
     if FORBIDDEN_RELOC100_REJECTION.search(text):
         errors.append(
             f"{rel}: contains outdated claim that lld rejects CC-RH .obj files or relocation 100"
@@ -502,6 +677,29 @@ def check_readme_doc(
     layout_section = extract_markdown_section(text, "Repository Layout")
     if not layout_section:
         errors.append(f"{rel}: missing '## Repository Layout' section")
+    else:
+        crate_count_match = re.search(
+            r"\((\d+)\s+host crates\s*\+\s*(\d+)\s+excluded target crates\)",
+            layout_section,
+        )
+        if not crate_count_match:
+            errors.append(
+                f"{rel}: '## Repository Layout' Cargo.toml entry must state "
+                "'(<N> host crates + <M> excluded target crates)'"
+            )
+        else:
+            doc_host = int(crate_count_match.group(1))
+            doc_excluded = int(crate_count_match.group(2))
+            if doc_host != len(workspace_members):
+                errors.append(
+                    f"{rel}: '## Repository Layout' states {doc_host} host crates, "
+                    f"but Cargo.toml defines {len(workspace_members)} workspace members"
+                )
+            if doc_excluded != len(excluded_crates):
+                errors.append(
+                    f"{rel}: '## Repository Layout' states {doc_excluded} excluded target crates, "
+                    f"but Cargo.toml defines {len(excluded_crates)} excluded crates"
+                )
 
     for crate in all_crates:
         if crate not in layout_section:
@@ -535,8 +733,14 @@ def check_readme_doc(
 
     stale_phrases = (
         ("31/31", "stale workspace unit test count"),
-        ("4 Rust sysroots", "stale 4-sysroot count (8 Rust targets are staged)"),
-        ("4-target sysroots", "stale 4-target sysroot wording (8 Rust targets are staged)"),
+        (
+            "4 Rust sysroots",
+            f"stale 4-sysroot count ({len(staged_targets)} Rust targets are staged)",
+        ),
+        (
+            "4-target sysroots",
+            f"stale 4-target sysroot wording ({len(staged_targets)} Rust targets are staged)",
+        ),
     )
     for phrase, reason in stale_phrases:
         if phrase in text:
@@ -546,9 +750,13 @@ def check_readme_doc(
 def check_architecture_doc(
     errors: list[str],
     all_crates: list[str],
+    workspace_members: list[str],
+    excluded_crates: list[str],
     target_jsons: list[str],
     mk_includes: list[str],
     staged_targets: list[str],
+    staged_nostd: list[str],
+    staged_std: list[str],
 ) -> None:
     if not ARCHITECTURE_DOC.is_file():
         errors.append(f"Missing required file: {ARCHITECTURE_DOC.relative_to(ROOT)}")
@@ -557,10 +765,87 @@ def check_architecture_doc(
     text = ARCHITECTURE_DOC.read_text(encoding="utf-8")
     rel = ARCHITECTURE_DOC.relative_to(ROOT)
 
-    if "4 target JSONs" in text:
-        errors.append(
-            f"{rel}: contains stale '4 target JSONs' wording (targets/ has {len(target_jsons)} JSON specs)"
-        )
+    check_target_count_mentions(errors, rel, text, len(staged_targets))
+
+    count_checks: tuple[tuple[str, int, str, str], ...] = (
+        (
+            r"\b(\d+)\s+target JSONs\b",
+            len(target_jsons),
+            "target JSONs",
+            "targets/",
+        ),
+        (
+            r"`targets/`,\s*(\d+)\s+files",
+            len(target_jsons),
+            "target JSON files",
+            "targets/",
+        ),
+        (
+            r"`scripts/install-toolchain\.sh`,\s*(\d+)\s+targets",
+            len(staged_targets),
+            "staged Rust targets",
+            "scripts/install-toolchain.sh",
+        ),
+        (
+            r"\b(\d+)\s+no_std\b",
+            len(staged_nostd),
+            "no_std targets",
+            "scripts/install-toolchain.sh",
+        ),
+        (
+            r"`#!\[no_std\]`\s*\+\s*`panic=abort`\s*\((\d+)\)",
+            len(staged_nostd),
+            "no_std + panic=abort targets",
+            "scripts/install-toolchain.sh",
+        ),
+        (
+            r"`std`\s*\+\s*`panic=unwind`\s*\((\d+)\)",
+            len(staged_std),
+            "std + panic=unwind targets",
+            "scripts/install-toolchain.sh",
+        ),
+        (
+            r"(\d+)\s+directories under `crates/`",
+            len(all_crates),
+            "directories under crates/",
+            "Cargo.toml",
+        ),
+        (
+            r"\b(\d+)\s+offline host workspace crates\b",
+            len(workspace_members),
+            "offline host workspace crates",
+            "Cargo.toml",
+        ),
+        (
+            r"Host Workspace Members\s*\((\d+)\)",
+            len(workspace_members),
+            "Host Workspace Members",
+            "Cargo.toml",
+        ),
+        (
+            r"\b(\d+)\s+excluded target-only\b",
+            len(excluded_crates),
+            "excluded target-only crates",
+            "Cargo.toml",
+        ),
+        (
+            r"Excluded Target Crates\s*\((\d+)\)",
+            len(excluded_crates),
+            "Excluded Target Crates",
+            "Cargo.toml",
+        ),
+    )
+    for pattern, expected, label, source in count_checks:
+        matches = list(re.finditer(pattern, text))
+        if not matches:
+            errors.append(f"{rel}: missing documented count for {label}")
+            continue
+        for match in matches:
+            found = int(match.group(1))
+            if found != expected:
+                errors.append(
+                    f"{rel}: documents {found} {label}, but {source} defines {expected}"
+                )
 
     for crate in all_crates:
         if crate not in text:
@@ -666,13 +951,22 @@ def resolve_traceability_path(raw_path: str, active_dir: pathlib.Path | None) ->
     return True
 
 
-def check_traceability_matrix_doc(errors: list[str]) -> None:
+def check_traceability_matrix_doc(
+    errors: list[str],
+    staged_targets: list[str],
+    staged_nostd: list[str],
+) -> list[str]:
     if not TRACEABILITY_DOC.is_file():
         errors.append(f"Missing required file: {TRACEABILITY_DOC.relative_to(ROOT)}")
-        return
+        return []
 
     text = TRACEABILITY_DOC.read_text(encoding="utf-8")
     rel = TRACEABILITY_DOC.relative_to(ROOT)
+
+    check_target_count_mentions(errors, rel, text, len(staged_targets))
+
+    matrix_reqs: list[str] = []
+    seen_reqs: set[str] = set()
 
     for lineno, line in enumerate(text.splitlines(), 1):
         if not line.startswith("| REQ-"):
@@ -681,8 +975,45 @@ def check_traceability_matrix_doc(errors: list[str]) -> None:
         if len(cols) < 5:
             continue
         req_id = cols[0]
+        summary_col = cols[1]
         impl_col = cols[2]
         active_dir: pathlib.Path | None = None
+
+        if req_id in seen_reqs:
+            errors.append(f"{rel}:{lineno}: duplicate requirement ID '{req_id}'")
+        else:
+            seen_reqs.add(req_id)
+            matrix_reqs.append(req_id)
+
+        if req_id == "REQ-ABI-02":
+            if re.search(
+                r"RH850\s+CC-RH\s+ABI[^\n|]*even-pair", summary_col, re.IGNORECASE
+            ):
+                errors.append(
+                    f"{rel}:{lineno} ({req_id}): mislabels ELF-EABI even-pair alignment as CC-RH ABI"
+                )
+            if "ELF-EABI" not in summary_col:
+                errors.append(
+                    f"{rel}:{lineno} ({req_id}): must explicitly label even-pair alignment as ELF-EABI"
+                )
+            if "r7:r8" not in summary_col:
+                errors.append(
+                    f"{rel}:{lineno} ({req_id}): must document CC-RH unaligned 'r7:r8' pairing"
+                )
+
+        if req_id == "REQ-SYS-01":
+            sys_match = re.search(
+                r"\b(\d+)\s+(?:`#!\[no_std\]`\s+)?target triples\b", summary_col
+            )
+            if not sys_match:
+                errors.append(
+                    f"{rel}:{lineno} ({req_id}): missing no_std target triple count"
+                )
+            elif int(sys_match.group(1)) != len(staged_nostd):
+                errors.append(
+                    f"{rel}:{lineno} ({req_id}): lists {sys_match.group(1)} target triples, "
+                    f"but scripts/install-toolchain.sh defines {len(staged_nostd)} no_std targets"
+                )
 
         for token in BACKTICK_PATTERN.findall(impl_col):
             if token == "Makefile":
@@ -707,8 +1038,18 @@ def check_traceability_matrix_doc(errors: list[str]) -> None:
                     f"'{token}' does not exist on disk"
                 )
 
+    if not matrix_reqs:
+        errors.append(f"{rel}: failed to extract any REQ-* rows")
 
-def check_qualification_report(errors: list[str]) -> None:
+    return matrix_reqs
+
+
+def check_qualification_report(
+    errors: list[str],
+    matrix_reqs: list[str],
+    staged_targets: list[str],
+    staged_nostd: list[str],
+) -> None:
     if not QUAL_REPORT_DOC.is_file():
         errors.append(f"Missing required file: {QUAL_REPORT_DOC.relative_to(ROOT)}")
         return
@@ -716,18 +1057,21 @@ def check_qualification_report(errors: list[str]) -> None:
     text = QUAL_REPORT_DOC.read_text(encoding="utf-8")
     rel = QUAL_REPORT_DOC.relative_to(ROOT)
 
-    if FORBIDDEN_EIGHT_TARGETS.search(text):
-        errors.append(
-            f"{rel}: contains outdated 8-target count (expected 10 Rust targets)"
-        )
+    check_target_count_mentions(errors, rel, text, len(staged_targets))
     if FORBIDDEN_RELOC100_REJECTION.search(text):
         errors.append(
             f"{rel}: contains outdated claim that lld rejects CC-RH relocation 100"
         )
 
     for needle, label in (
-        ("Supported Rust Targets (10)", "10 supported Rust targets header"),
-        ("`#![no_std]` + `panic=abort` (6)", "6 no_std targets count"),
+        (
+            f"Supported Rust Targets ({len(staged_targets)})",
+            f"{len(staged_targets)} supported Rust targets header",
+        ),
+        (
+            f"`#![no_std]` + `panic=abort` ({len(staged_nostd)})",
+            f"{len(staged_nostd)} no_std targets count",
+        ),
         ("rh850-g3m-unknown-none-ccrh", "RH850 G3M CC-RH target"),
         ("rh850-g4mh-unknown-none-ccrh", "RH850 G4MH CC-RH target"),
         ("-mabi=ccrh", "opt-in -mabi=ccrh parity"),
@@ -737,8 +1081,78 @@ def check_qualification_report(errors: list[str]) -> None:
         if needle not in text:
             errors.append(f"{rel}: missing {label} ('{needle}')")
 
+    expected_count = len(matrix_reqs)
+    summary_section = extract_markdown_section(
+        text, "2. Requirements Traceability Summary"
+    )
+    if not summary_section:
+        errors.append(f"{rel}: missing '## 2. Requirements Traceability Summary' section")
+    else:
+        total_match = re.search(r"\*\*(\d+)/(\d+)\*\*\s+requirements", summary_section)
+        if not total_match:
+            errors.append(
+                f"{rel}: '## 2. Requirements Traceability Summary' missing '**<N>/<N>** requirements' total"
+            )
+        else:
+            passed_cnt = int(total_match.group(1))
+            total_cnt = int(total_match.group(2))
+            if passed_cnt != expected_count or total_cnt != expected_count:
+                errors.append(
+                    f"{rel}: reports {passed_cnt}/{total_cnt} requirements, "
+                    f"but {TRACEABILITY_DOC.relative_to(ROOT)} lists {expected_count}"
+                )
 
-def check_tcl_plan(errors: list[str]) -> None:
+        report_reqs = REQ_ID_PATTERN.findall(summary_section)
+        report_set = set(report_reqs)
+        matrix_set = set(matrix_reqs)
+        if len(report_reqs) != len(report_set):
+            errors.append(
+                f"{rel}: '## 2. Requirements Traceability Summary' lists duplicate REQ-* IDs"
+            )
+        missing_reqs = sorted(matrix_set - report_set)
+        extra_reqs = sorted(report_set - matrix_set)
+        if missing_reqs:
+            errors.append(
+                f"{rel}: '## 2. Requirements Traceability Summary' is missing REQ-* ID(s) "
+                f"from {TRACEABILITY_DOC.relative_to(ROOT)}: {', '.join(missing_reqs)}"
+            )
+        if extra_reqs:
+            errors.append(
+                f"{rel}: '## 2. Requirements Traceability Summary' lists unknown REQ-* ID(s) "
+                f"not in {TRACEABILITY_DOC.relative_to(ROOT)}: {', '.join(extra_reqs)}"
+            )
+
+        bullet_sum = 0
+        for line in summary_section.splitlines():
+            bullet_match = re.match(r"^- \*\*.*\((?P<cnt>\d+)\)\*\*:(?P<rest>.*)$", line)
+            if not bullet_match:
+                continue
+            declared = int(bullet_match.group("cnt"))
+            actual = len(REQ_ID_PATTERN.findall(bullet_match.group("rest")))
+            bullet_sum += declared
+            if declared != actual:
+                errors.append(
+                    f"{rel}: category bullet declares ({declared}) requirements but lists {actual} REQ-* IDs"
+                )
+        if bullet_sum != expected_count:
+            errors.append(
+                f"{rel}: category bullet counts sum to {bullet_sum}, expected {expected_count}"
+            )
+
+    for match in re.finditer(r"\b(\d+)-requirement traceability mapping\b", text):
+        found = int(match.group(1))
+        if found != expected_count:
+            errors.append(
+                f"{rel}: Companion Qualification Artifacts states {found}-requirement "
+                f"traceability mapping, expected {expected_count}"
+            )
+
+
+def check_tcl_plan(
+    errors: list[str],
+    staged_targets: list[str],
+    staged_nostd: list[str],
+) -> None:
     if not TCL_PLAN_DOC.is_file():
         errors.append(f"Missing required file: {TCL_PLAN_DOC.relative_to(ROOT)}")
         return
@@ -746,10 +1160,7 @@ def check_tcl_plan(errors: list[str]) -> None:
     text = TCL_PLAN_DOC.read_text(encoding="utf-8")
     rel = TCL_PLAN_DOC.relative_to(ROOT)
 
-    if FORBIDDEN_EIGHT_TARGETS.search(text):
-        errors.append(
-            f"{rel}: contains outdated 8-target count (expected 10 Rust targets)"
-        )
+    check_target_count_mentions(errors, rel, text, len(staged_targets))
     if FORBIDDEN_RELOC100_REJECTION.search(text):
         errors.append(
             f"{rel}: contains outdated claim that lld rejects CC-RH relocation 100"
@@ -760,8 +1171,8 @@ def check_tcl_plan(errors: list[str]) -> None:
         )
 
     for needle, label in (
-        ("10 Rust targets", "10 Rust targets count"),
-        ("6 `#![no_std]`", "6 no_std targets count"),
+        (f"{len(staged_targets)} Rust targets", f"{len(staged_targets)} Rust targets count"),
+        (f"{len(staged_nostd)} `#![no_std]`", f"{len(staged_nostd)} no_std targets count"),
         ("rh850-*-unknown-none-ccrh", "CC-RH target family"),
         ("-mabi=ccrh", "opt-in -mabi=ccrh parity"),
         ("R_V850_PC9", "direct lld R_V850_PC9 (100) linking"),
@@ -947,23 +1358,44 @@ def main(argv: list[str] | None = None) -> int:
     parser.parse_args(argv)
 
     errors: list[str] = []
-    all_crates, workspace_members = load_cargo_crates(errors)
+    all_crates, workspace_members, excluded_crates = load_cargo_crates(errors)
     target_jsons = load_target_jsons(errors)
     mk_includes = load_makefile_includes(errors)
-    staged_targets = load_staged_rust_targets(errors)
+    staged_targets, staged_nostd, staged_std = load_staged_rust_targets(errors)
     shipped_clis = load_shipped_clis(errors)
     companion_crates = load_companion_crates(errors)
     ci_local_jobs = load_ci_local_jobs(errors)
+    safety_env_vars, launcher_modes = load_safety_check_contract(errors)
+    rh850_interrupt_kinds = load_rh850_interrupt_kinds(errors)
 
-    check_rh850_abi_doc(errors)
-    check_readme_doc(errors, all_crates, target_jsons, mk_includes, staged_targets)
-    check_architecture_doc(errors, all_crates, target_jsons, mk_includes, staged_targets)
+    check_rh850_abi_doc(errors, rh850_interrupt_kinds)
+    check_safety_manual_doc(errors, safety_env_vars, launcher_modes)
+    check_readme_doc(
+        errors,
+        all_crates,
+        workspace_members,
+        excluded_crates,
+        target_jsons,
+        mk_includes,
+        staged_targets,
+    )
+    check_architecture_doc(
+        errors,
+        all_crates,
+        workspace_members,
+        excluded_crates,
+        target_jsons,
+        mk_includes,
+        staged_targets,
+        staged_nostd,
+        staged_std,
+    )
     check_cli_and_ide_docs(errors, shipped_clis, companion_crates)
     check_roadmap_doc(errors)
     check_tricore_eabi_doc(errors)
-    check_traceability_matrix_doc(errors)
-    check_qualification_report(errors)
-    check_tcl_plan(errors)
+    matrix_reqs = check_traceability_matrix_doc(errors, staged_targets, staged_nostd)
+    check_qualification_report(errors, matrix_reqs, staged_targets, staged_nostd)
+    check_tcl_plan(errors, staged_targets, staged_nostd)
     check_agents_doc(errors, workspace_members, ci_local_jobs)
 
     if errors:

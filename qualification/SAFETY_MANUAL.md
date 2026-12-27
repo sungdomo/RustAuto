@@ -36,19 +36,27 @@ Safety-related projects **MUST**:
 
 ### Automated Build-Time Enforcement (`rustauto-safety-check`)
 
-Safety projects can enforce rules 1–5 automatically during Cargo/rustc builds by setting `RUSTC_WRAPPER`:
+Safety projects can enforce rules 1–5 automatically during Cargo/rustc builds via `RUSTC_WRAPPER` and during C11/C++17 CMake/Clang builds via `CMAKE_C_COMPILER_LAUNCHER` / `CMAKE_CXX_COMPILER_LAUNCHER` (or direct `rustauto-safety-check <rustc|clang|clang++> <compiler-args...>` invocations):
 
 ```bash
 RUSTC_WRAPPER=rustauto-safety-check cargo build --release --target tricore-tc18-unknown-none-eabi
+RUSTAUTO_ACK_HOST_ONLY_TARGET=1 RUSTC_WRAPPER=rustauto-safety-check cargo build --release --target rh850-g4mh-unknown-none-ccrh
+cmake -DCMAKE_C_COMPILER_LAUNCHER=rustauto-safety-check -DCMAKE_CXX_COMPILER_LAUNCHER=rustauto-safety-check ...
 ```
 
-- **Target scoping**: `rustauto-safety-check` validates `*-unknown-none-eabi` target invocations and passes through host build scripts (`build.rs`), proc-macros, `--print`/`-vV` probes, and `*-unknown-rustauto-eabi` `std` targets untouched.
+- **Target & launcher scoping**:
+  - `rustc` wrapper mode validates both `*-unknown-none-eabi` and `*-unknown-none-ccrh` `#![no_std]` safety targets and passes through host build scripts (`build.rs`), proc-macros, `--print`/`-vV` probes, and `*-unknown-rustauto-eabi` `std` targets untouched.
+  - `clang` and `clang++` compiler launcher mode validates `tricore-*` and `rh850-*` C/C++ compilation units (`-O0`/`-O2`/`-Oz`, `-fno-exceptions` and `-fno-rtti` for C++, `-fstack-size-section` and `-ffile-prefix-map=<src>=/src` in release builds, and `-g` in integration builds) while bypassing compiler probes, pure assembly, and link-only invocations.
 - **Profile selection (`RUSTAUTO_SAFETY_PROFILE`)**:
-  - `auto` (default): treats `-C opt-level=0` as a debug build and `-C opt-level=2` / `-C opt-level=z` / `-O` as a release build (requiring `--remap-path-prefix`, `-Z emit-stack-sizes`, and enabled overflow checks).
+  - `auto` (default): treats `-C opt-level=0` (`-O0`) as a debug build and `-C opt-level=2` / `-C opt-level=z` / `-O` (`-O2` / `-Oz`) as a release build (requiring `--remap-path-prefix` / `-ffile-prefix-map`, `-Z emit-stack-sizes` / `-fstack-size-section`, and enabled overflow checks for Rust).
   - `debug`: skips release-only reproducibility and stack-size checks for local development.
   - `integration`: requires DWARF debug info (`-g` / `-C debuginfo=...`) without blocking on release-only flags.
   - `release`: enforces all release safety flags unconditionally.
 - **Overflow opt-out (`RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS=1`)**: Permits `-C overflow-checks=no` or release builds without `-C overflow-checks=yes` only when wrapping arithmetic is explicitly documented.
+- **Host-only RH850 target acknowledgment (`RUSTAUTO_ACK_HOST_ONLY_TARGET=1`)**: Host-only RH850 targets (`rh850-*`, see `KB-001` / `KL-01`) emit a qualification-scope warning on all validated builds and hard-fail under `RUSTAUTO_SAFETY_PROFILE=release` unless `RUSTAUTO_ACK_HOST_ONLY_TARGET=1` is explicitly set to acknowledge that no physical RH850 silicon qualification is claimed.
+- **Audit manifest & cache (`RUSTAUTO_AUDIT_MANIFEST`, `RUSTAUTO_AUDIT_CACHE`)**:
+  - `RUSTAUTO_AUDIT_MANIFEST=/path/to/audit-manifest.json`: writes a JSON audit manifest recording compiler kind, target, effective profile, validated flags, active opt-outs, warnings, and errors for non-bypassed invocations.
+  - `RUSTAUTO_AUDIT_CACHE=0|1` (default: `1`): enables (`1`) or disables (`0`) audit manifest caching/deduplication across repeated invocations.
 - **Target spec parity**: Run `rustauto-safety-check --check-specs` (also gated in `make all` and `make test-safety`) to verify `targets/*.json` matches the built-in compiler target definitions in `patches/rust-1.100-rustauto.patch`.
 
 ### Automotive Safety Clippy Lint Preset & Formatting
