@@ -731,4 +731,227 @@ mod tests {
         let generated = fs::read_to_string(&out_rs).expect("read generated bindings");
         assert!(generated.contains("MOCK_OK"));
     }
+
+    #[test]
+    fn inherits_opt_level_and_emits_safety_flags_with_overrides() {
+        let tmp = TempDir::new("safety-flags");
+        let tc_root = tmp.path().join("tc");
+        let log_file = tmp.path().join("calls.log");
+        make_mock_toolchain(&tc_root, &log_file);
+
+        let tc = Toolchain::from_root(&tc_root, "tricore-tc162-unknown-none-eabi").expect("tc");
+
+        // 1. Default inherits OPT_LEVEL and CARGO_MANIFEST_DIR, emits -fstack-size-section and -ffile-prefix-map.
+        let build = tc.build();
+        let args_oz = build.compile_args_for_with_env(false, &|k| match k {
+            "OPT_LEVEL" => Some("z".to_string()),
+            "CARGO_MANIFEST_DIR" => Some("/workspace/my-ecu".to_string()),
+            _ => None,
+        });
+        assert!(args_oz.contains(&"-Oz".to_string()));
+        assert!(args_oz.contains(&"-fstack-size-section".to_string()));
+        assert!(args_oz.contains(&"-ffile-prefix-map=/workspace/my-ecu=/src".to_string()));
+
+        // 2. Falls back to -O2 when OPT_LEVEL is unset and omits -ffile-prefix-map when CARGO_MANIFEST_DIR is unset.
+        let args_fallback = build.compile_args_for_with_env(false, &|_| None);
+        assert!(args_fallback.contains(&"-O2".to_string()));
+        assert!(args_fallback.contains(&"-fstack-size-section".to_string()));
+        assert!(
+            !args_fallback
+                .iter()
+                .any(|a| a.starts_with("-ffile-prefix-map="))
+        );
+
+        // 3. Explicit .opt_level(...) overrides OPT_LEVEL; opt-out methods suppress safety flags.
+        let mut custom_build = tc.build();
+        custom_build
+            .opt_level("0")
+            .stack_size_section(false)
+            .file_prefix_map(None);
+        let args_custom = custom_build.compile_args_for_with_env(true, &|k| match k {
+            "OPT_LEVEL" => Some("z".to_string()),
+            "CARGO_MANIFEST_DIR" => Some("/workspace/my-ecu".to_string()),
+            _ => None,
+        });
+        assert!(args_custom.contains(&"-O0".to_string()));
+        assert!(!args_custom.contains(&"-Oz".to_string()));
+        assert!(!args_custom.contains(&"-fstack-size-section".to_string()));
+        assert!(
+            !args_custom
+                .iter()
+                .any(|a| a.starts_with("-ffile-prefix-map="))
+        );
+
+        // 4. Explicit .file_prefix_map(Some(...)) emits custom mapping even when CARGO_MANIFEST_DIR is unset.
+        let mut explicit_map_build = tc.build();
+        explicit_map_build.file_prefix_map(Some("/custom/root=/ecu"));
+        let args_explicit_map = explicit_map_build.compile_args_for_with_env(false, &|_| None);
+        assert!(args_explicit_map.contains(&"-ffile-prefix-map=/custom/root=/ecu".to_string()));
+
+        // 5. Explicit -ffile-prefix-map=... via .flag() suppresses automatic CARGO_MANIFEST_DIR mapping.
+        let mut manual_flag_build = tc.build();
+        manual_flag_build.flag("-ffile-prefix-map=/manual=/src");
+        let args_manual_flag = manual_flag_build.compile_args_for_with_env(false, &|k| match k {
+            "CARGO_MANIFEST_DIR" => Some("/workspace/my-ecu".to_string()),
+            _ => None,
+        });
+        let prefix_maps: Vec<&String> = args_manual_flag
+            .iter()
+            .filter(|a| a.starts_with("-ffile-prefix-map="))
+            .collect();
+        assert_eq!(
+            prefix_maps,
+            vec![&"-ffile-prefix-map=/manual=/src".to_string()]
+        );
+    }
+
+    #[test]
+    fn wraps_compiler_with_safety_check_and_supports_opt_out_and_fallback() {
+        let tmp = TempDir::new("safety-launcher");
+        let tc_root = tmp.path().join("tc");
+        let log_file = tmp.path().join("calls.log");
+        make_mock_toolchain(&tc_root, &log_file);
+
+        let tc = Toolchain::from_root(&tc_root, "tricore-tc162-unknown-none-eabi").expect("tc");
+
+        // 1. Without bin/rustauto-safety-check, default falls back to direct clang, while .safety_check(true) errors.
+        let mut required_build = tc.build();
+        required_build
+            .file("csrc/sensor.c")
+            .safety_check(true)
+            .out_dir(tmp.path().join("out_req"))
+            .emit_cargo_directives(false);
+        let mut stderr_buf = Vec::new();
+        let err = required_build
+            .compile_with_env_and_stderr("req", |_| None, &mut stderr_buf)
+            .unwrap_err();
+        assert!(err.to_string().contains("rustauto-safety-check"));
+
+        // 2. When RUSTC_WRAPPER points to rustauto-safety-check (and toolchain bin/ lacks it), wrapper is used.
+        let wrapper_log = tmp.path().join("wrapper.log");
+        let ext_wrapper = tmp.path().join("ext/rustauto-safety-check");
+        write_executable(
+            &ext_wrapper,
+            &format!(
+                "#!/bin/sh\nprintf 'WRAP %s\\n' \"$*\" >> '{}'\nexec \"$@\"\n",
+                wrapper_log.display()
+            ),
+        );
+        let mut wrapper_env_build = tc.build();
+        wrapper_env_build
+            .file("csrc/sensor.c")
+            .out_dir(tmp.path().join("out_env_wrap"))
+            .emit_cargo_directives(false);
+        stderr_buf.clear();
+        wrapper_env_build
+            .compile_with_env_and_stderr(
+                "env_wrap",
+                |k| match k {
+                    "RUSTC_WRAPPER" => Some(ext_wrapper.display().to_string()),
+                    "OPT_LEVEL" => Some("0".to_string()),
+                    "CARGO_MANIFEST_DIR" => Some("/repo/crate".to_string()),
+                    _ => None,
+                },
+                &mut stderr_buf,
+            )
+            .expect("compile via RUSTC_WRAPPER");
+        let wrap_entries = fs::read_to_string(&wrapper_log).expect("read wrapper log");
+        assert!(wrap_entries.contains("/bin/clang "));
+        assert!(wrap_entries.contains("-O0"));
+        assert!(wrap_entries.contains("-fstack-size-section"));
+        assert!(wrap_entries.contains("-ffile-prefix-map=/repo/crate=/src"));
+
+        // Non-rustauto-safety-check RUSTC_WRAPPER (e.g., sccache) must be ignored.
+        let fake_sccache = tmp.path().join("ext/sccache");
+        write_executable(&fake_sccache, "#!/bin/sh\nexit 99\n");
+        let resolved_sccache = tc
+            .build()
+            .resolve_safety_check_bin_with_env(&|k| match k {
+                "RUSTC_WRAPPER" => Some(fake_sccache.display().to_string()),
+                _ => None,
+            })
+            .expect("resolve sccache");
+        assert_eq!(resolved_sccache, None);
+
+        // 3. Install bin/rustauto-safety-check in toolchain; verify both clang and clang++ are wrapped.
+        let tc_wrapper_log = tmp.path().join("tc_wrapper.log");
+        let tc_wrapper = tc_root.join("bin/rustauto-safety-check");
+        write_executable(
+            &tc_wrapper,
+            &format!(
+                "#!/bin/sh\nprintf 'TC_WRAP %s\\n' \"$*\" >> '{}'\nexec \"$@\"\n",
+                tc_wrapper_log.display()
+            ),
+        );
+
+        let _ = fs::remove_file(&log_file);
+        let mut wrapped_build = tc.build();
+        wrapped_build
+            .file("csrc/a.c")
+            .cpp_file("csrc/b.cpp")
+            .out_dir(tmp.path().join("out_tc_wrap"))
+            .emit_cargo_directives(false);
+        stderr_buf.clear();
+        wrapped_build
+            .compile_with_env_and_stderr(
+                "tc_wrap",
+                |k| match k {
+                    "CARGO_MANIFEST_DIR" => Some("/repo/app".to_string()),
+                    _ => None,
+                },
+                &mut stderr_buf,
+            )
+            .expect("compile via toolchain rustauto-safety-check");
+
+        let tc_wrap_calls = fs::read_to_string(&tc_wrapper_log).expect("read tc wrapper log");
+        let tc_wrap_lines: Vec<&str> = tc_wrap_calls.lines().collect();
+        assert_eq!(tc_wrap_lines.len(), 2);
+        assert!(tc_wrap_lines.iter().any(|l| l.contains("/bin/clang ")));
+        assert!(tc_wrap_lines.iter().any(|l| l.contains("/bin/clang++ ")));
+        assert!(
+            tc_wrap_lines
+                .iter()
+                .all(|l| l.contains("-fstack-size-section")
+                    && l.contains("-ffile-prefix-map=/repo/app=/src"))
+        );
+
+        // 4. RUSTAUTO_SAFETY_CHECK=0 and RUSTAUTO_SAFETY_CHECK=false opt out of wrapper invocation.
+        for opt_out_val in ["0", "false"] {
+            let _ = fs::remove_file(&tc_wrapper_log);
+            let mut opt_out_build = tc.build();
+            opt_out_build
+                .file("csrc/a.c")
+                .out_dir(tmp.path().join(format!("out_optout_{opt_out_val}")))
+                .emit_cargo_directives(false);
+            stderr_buf.clear();
+            opt_out_build
+                .compile_with_env_and_stderr(
+                    "optout",
+                    |k| (k == "RUSTAUTO_SAFETY_CHECK").then(|| opt_out_val.to_string()),
+                    &mut stderr_buf,
+                )
+                .expect("compile with RUSTAUTO_SAFETY_CHECK opt-out");
+            assert!(
+                !tc_wrapper_log.exists(),
+                "rustauto-safety-check must not run when RUSTAUTO_SAFETY_CHECK={opt_out_val}"
+            );
+        }
+
+        // 5. .safety_check(false) opts out even when bin/rustauto-safety-check exists.
+        let _ = fs::remove_file(&tc_wrapper_log);
+        let mut builder_opt_out = tc.build();
+        builder_opt_out
+            .file("csrc/a.c")
+            .safety_check(false)
+            .out_dir(tmp.path().join("out_builder_optout"))
+            .emit_cargo_directives(false);
+        stderr_buf.clear();
+        builder_opt_out
+            .compile_with_env_and_stderr("builder_optout", |_| None, &mut stderr_buf)
+            .expect("compile with .safety_check(false)");
+        assert!(
+            !tc_wrapper_log.exists(),
+            "rustauto-safety-check must not run when .safety_check(false) is set"
+        );
+    }
 }

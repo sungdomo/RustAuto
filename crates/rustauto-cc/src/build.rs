@@ -39,6 +39,13 @@ struct JobOutcome {
     error: Option<Error>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FilePrefixMap {
+    Auto,
+    Custom(String),
+    Disabled,
+}
+
 /// Builder for compiling freestanding C and C++ sources and archiving them with `llvm-ar rcsD`.
 #[derive(Debug, Clone)]
 pub struct Build<'a> {
@@ -50,10 +57,13 @@ pub struct Build<'a> {
     common_flags: Vec<String>,
     c_flags: Vec<String>,
     cpp_flags: Vec<String>,
-    opt_level: String,
+    opt_level: Option<String>,
     debug: bool,
     warnings_into_errors: bool,
     thin_lto: bool,
+    stack_size_section: bool,
+    file_prefix_map: FilePrefixMap,
+    safety_check: Option<bool>,
     out_dir: Option<PathBuf>,
     emit_cargo_directives: bool,
     jobs: Option<usize>,
@@ -71,10 +81,13 @@ impl<'a> Build<'a> {
             common_flags: Vec::new(),
             c_flags: Vec::new(),
             cpp_flags: Vec::new(),
-            opt_level: "2".to_string(),
+            opt_level: None,
             debug: true,
             warnings_into_errors: true,
             thin_lto: false,
+            stack_size_section: true,
+            file_prefix_map: FilePrefixMap::Auto,
+            safety_check: None,
             out_dir: None,
             emit_cargo_directives: true,
             jobs: None,
@@ -160,9 +173,9 @@ impl<'a> Build<'a> {
         self
     }
 
-    /// Override optimization level (default: `"2"` -> `-O2`).
+    /// Override optimization level (default: Cargo's `OPT_LEVEL`, falling back to `"2"` -> `-O2`).
     pub fn opt_level(&mut self, level: impl Into<String>) -> &mut Self {
-        self.opt_level = level.into();
+        self.opt_level = Some(level.into());
         self
     }
 
@@ -181,6 +194,39 @@ impl<'a> Build<'a> {
     /// Enable or disable `-flto=thin` for cross-language ThinLTO (default: `false`).
     pub fn thin_lto(&mut self, enable: bool) -> &mut Self {
         self.thin_lto = enable;
+        self
+    }
+
+    /// Enable or disable `-fstack-size-section` for static worst-case stack budgeting (default: `true`).
+    pub fn stack_size_section(&mut self, enable: bool) -> &mut Self {
+        self.stack_size_section = enable;
+        self
+    }
+
+    /// Override or disable `-ffile-prefix-map` path remapping for reproducible builds.
+    ///
+    /// By default, `rustauto-cc` emits `-ffile-prefix-map=<CARGO_MANIFEST_DIR>=/src` when
+    /// `CARGO_MANIFEST_DIR` is set and no explicit `-ffile-prefix-map=` flag was added.
+    /// Pass `Some("<from>=<to>")` to set an explicit mapping or `None` to opt out.
+    pub fn file_prefix_map(&mut self, mapping: Option<&str>) -> &mut Self {
+        self.file_prefix_map = match mapping.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(val) => FilePrefixMap::Custom(val.to_string()),
+            None => FilePrefixMap::Disabled,
+        };
+        self
+    }
+
+    /// Explicitly enable or disable wrapping `clang`/`clang++` with `rustauto-safety-check`.
+    ///
+    /// By default (when unset), `rustauto-cc` wraps compiler invocations with
+    /// `rustauto-safety-check` when the binary is found in the toolchain `bin/` directory or
+    /// `RUSTC_WRAPPER` and `RUSTAUTO_SAFETY_CHECK` is not `"0"` or `"false"`, falling back
+    /// to direct `clang`/`clang++` invocation if the wrapper binary is absent.
+    /// Calling `.safety_check(true)` requires `rustauto-safety-check` to be present and fails
+    /// if it cannot be located. Calling `.safety_check(false)` always invokes `clang`/`clang++`
+    /// directly.
+    pub fn safety_check(&mut self, enable: bool) -> &mut Self {
+        self.safety_check = Some(enable);
         self
     }
 
@@ -207,9 +253,61 @@ impl<'a> Build<'a> {
 
     /// Return the resolved compiler flags for a C or C++ source file (excluding `-c <src> -o <obj>`).
     pub fn compile_args_for(&self, is_cpp: bool) -> Vec<String> {
+        self.compile_args_for_with_env(is_cpp, &|key| env::var(key).ok())
+    }
+
+    pub(crate) fn compile_args_for_with_env<F>(&self, is_cpp: bool, get_env: &F) -> Vec<String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let mut args = self.toolchain.target().base_clang_args();
         args.push("-ffreestanding".to_string());
-        args.push(format!("-O{}", self.opt_level));
+        let opt_level = self
+            .opt_level
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                get_env("OPT_LEVEL")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "2".to_string());
+        args.push(format!("-O{opt_level}"));
+        if self.stack_size_section {
+            args.push("-fstack-size-section".to_string());
+        }
+        match &self.file_prefix_map {
+            FilePrefixMap::Custom(val) => {
+                if val.starts_with("-ffile-prefix-map=") {
+                    args.push(val.clone());
+                } else {
+                    args.push(format!("-ffile-prefix-map={val}"));
+                }
+            }
+            FilePrefixMap::Auto => {
+                let lang_flags = if is_cpp {
+                    &self.cpp_flags
+                } else {
+                    &self.c_flags
+                };
+                let has_explicit_prefix_map = self
+                    .common_flags
+                    .iter()
+                    .chain(lang_flags.iter())
+                    .any(|f| f.starts_with("-ffile-prefix-map="));
+                if !has_explicit_prefix_map
+                    && let Some(manifest_dir) = get_env("CARGO_MANIFEST_DIR")
+                {
+                    let trimmed = manifest_dir.trim();
+                    if !trimmed.is_empty() {
+                        args.push(format!("-ffile-prefix-map={trimmed}=/src"));
+                    }
+                }
+            }
+            FilePrefixMap::Disabled => {}
+        }
         if self.debug {
             args.push("-g".to_string());
         }
@@ -239,6 +337,63 @@ impl<'a> Build<'a> {
         }
         args.extend(self.common_flags.iter().cloned());
         args
+    }
+
+    pub(crate) fn resolve_safety_check_bin_with_env<F>(
+        &self,
+        get_env: &F,
+    ) -> Result<Option<PathBuf>, Error>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if self.safety_check == Some(false) {
+            return Ok(None);
+        }
+
+        if self.safety_check.is_none()
+            && let Some(val) = get_env("RUSTAUTO_SAFETY_CHECK")
+            && matches!(val.trim().to_ascii_lowercase().as_str(), "0" | "false")
+        {
+            return Ok(None);
+        }
+
+        let tc_wrapper = self.toolchain.tool("rustauto-safety-check");
+        if tc_wrapper.is_file() {
+            return Ok(Some(tc_wrapper));
+        }
+
+        if let Some(wrapper_env) = get_env("RUSTC_WRAPPER") {
+            let trimmed = wrapper_env.trim();
+            if !trimmed.is_empty() {
+                let candidate = PathBuf::from(trimmed);
+                if is_rustauto_safety_check_path(&candidate) {
+                    if candidate.is_file() {
+                        return Ok(Some(candidate));
+                    }
+                    if candidate.components().count() == 1
+                        && let Some(path_var) = get_env("PATH")
+                    {
+                        for dir in env::split_paths(&path_var) {
+                            let resolved = dir.join(&candidate);
+                            if resolved.is_file() {
+                                return Ok(Some(resolved));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.safety_check == Some(true) {
+            return Err(Error::ToolchainNotFound {
+                details: format!(
+                    "safety_check(true) requested, but 'rustauto-safety-check' was not found in '{}' or RUSTC_WRAPPER",
+                    self.toolchain.bin_dir().display()
+                ),
+            });
+        }
+
+        Ok(None)
     }
 
     /// Compile all registered C/C++ sources, archive them into `lib<lib_name>.a` with
@@ -281,6 +436,11 @@ impl<'a> Build<'a> {
         if self.emit_cargo_directives {
             println!("cargo:rerun-if-env-changed=RUSTAUTO_TOOLCHAIN_DIR");
             println!("cargo:rerun-if-env-changed=RUSTC");
+            println!("cargo:rerun-if-env-changed=OPT_LEVEL");
+            println!("cargo:rerun-if-env-changed=RUSTC_WRAPPER");
+            println!("cargo:rerun-if-env-changed=RUSTAUTO_SAFETY_CHECK");
+            println!("cargo:rerun-if-env-changed=RUSTAUTO_SAFETY_PROFILE");
+            println!("cargo:rerun-if-env-changed=RUSTAUTO_AUDIT_MANIFEST");
             for src in &self.sources {
                 println!("cargo:rerun-if-changed={}", src.path.display());
             }
@@ -288,6 +448,8 @@ impl<'a> Build<'a> {
                 println!("cargo:rerun-if-changed={}", hdr.display());
             }
         }
+
+        let safety_check_bin = self.resolve_safety_check_bin_with_env(&get_env)?;
 
         let mut compile_jobs = Vec::with_capacity(self.sources.len());
         let mut objects = Vec::with_capacity(self.sources.len());
@@ -302,10 +464,19 @@ impl<'a> Build<'a> {
                 SourceLang::C => ("clang", false),
                 SourceLang::Cpp => ("clang++", true),
             };
+            let compiler_path = self.toolchain.tool(compiler);
+            let mut args = self.compile_args_for_with_env(is_cpp, &get_env);
+            let program = match &safety_check_bin {
+                Some(wrapper) => {
+                    args.insert(0, compiler_path.display().to_string());
+                    wrapper.clone()
+                }
+                None => compiler_path,
+            };
             compile_jobs.push(CompileJob {
                 index: idx,
-                program: self.toolchain.tool(compiler),
-                args: self.compile_args_for(is_cpp),
+                program,
+                args,
                 input: src.path.clone(),
                 output: obj_path.clone(),
             });
@@ -344,6 +515,12 @@ impl<'a> Build<'a> {
 
         Ok(archive_path)
     }
+}
+
+fn is_rustauto_safety_check_path(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem == "rustauto-safety-check")
 }
 
 pub(crate) fn resolve_worker_count(
