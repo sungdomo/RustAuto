@@ -73,8 +73,52 @@ pub fn select_bsp(target: &CatalogTarget, board: BoardMode) -> BspSelection {
     }
 }
 
-fn escape_quoted(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+pub(crate) fn escape_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_ascii_control() => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub(crate) fn escape_rust_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_ascii_control() => {
+                out.push_str(&format!("\\u{{{:04x}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub(crate) fn sanitize_comment(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 fn path_str(p: &Path) -> String {
@@ -175,7 +219,7 @@ pub fn render_cargo_config(
             "# {} board mode: links {} and startup assembled from {} via build.rs\nrustflags = [\n  \"-C\", \"link-arg=-T{}\",\n]\n",
             board.as_str(),
             bsp.linker_script,
-            path_str(&start_path),
+            sanitize_comment(&path_str(&start_path)),
             escape_quoted(&path_str(&ld_path))
         ));
     } else {
@@ -267,9 +311,9 @@ fn main() {{
     println!("cargo:rustc-link-arg={{}}", start_obj.display());
 }}
 "#,
-        prefix_bin = escape_quoted(&path_str(&prefix_bin)),
-        start_s = escape_quoted(&path_str(&start_s)),
-        bsp_common = escape_quoted(&path_str(&bsp_common)),
+        prefix_bin = escape_rust_string(&path_str(&prefix_bin)),
+        start_s = escape_rust_string(&path_str(&start_s)),
+        bsp_common = escape_rust_string(&path_str(&bsp_common)),
         llvm_target = target.llvm_target,
         cpu = cpu,
         ccrh_flag = ccrh_flag,
@@ -295,7 +339,7 @@ pub fn render_c_ffi_build_rs(
         };
         format!(
             r#"
-    // Assemble physical BSP startup ({start_s})
+    // Assemble physical BSP startup ({start_s_comment})
     let start_src = "{start_s}";
     println!("cargo:rerun-if-changed={{start_src}}");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR not set")?);
@@ -321,9 +365,10 @@ pub fn render_c_ffi_build_rs(
     }}
     println!("cargo:rustc-link-arg={{}}", start_obj.display());
 "#,
-            start_s = escape_quoted(&path_str(&start_s)),
-            prefix_bin = escape_quoted(&path_str(&prefix_bin)),
-            bsp_common = escape_quoted(&path_str(&bsp_common)),
+            start_s_comment = sanitize_comment(&path_str(&start_s)),
+            start_s = escape_rust_string(&path_str(&start_s)),
+            prefix_bin = escape_rust_string(&path_str(&prefix_bin)),
+            bsp_common = escape_rust_string(&path_str(&bsp_common)),
             llvm_target = target.llvm_target,
             cpu = cpu,
             ccrh_flag = ccrh_flag,
@@ -650,7 +695,7 @@ if(RUSTAUTO_ENABLE_STACK_CHECK AND COMMAND rustauto_add_stack_check)
   )
 endif()
 "#,
-        toolchain_file = path_str(&toolchain_file),
+        toolchain_file = sanitize_comment(&path_str(&toolchain_file)),
         cpu = cpu,
         cmake_ident = cmake_ident,
         project_name = project_name,
