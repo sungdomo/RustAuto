@@ -20,6 +20,7 @@
 
 pub mod bindgen;
 pub mod build;
+pub mod depfile;
 pub mod target;
 pub mod toolchain;
 
@@ -743,17 +744,21 @@ mod tests {
 
         // 1. Default inherits OPT_LEVEL and CARGO_MANIFEST_DIR, emits -fstack-size-section and -ffile-prefix-map.
         let build = tc.build();
-        let args_oz = build.compile_args_for_with_env(false, &|k| match k {
-            "OPT_LEVEL" => Some("z".to_string()),
-            "CARGO_MANIFEST_DIR" => Some("/workspace/my-ecu".to_string()),
-            _ => None,
-        });
+        let args_oz = build
+            .compile_args_for_with_env(false, &|k| match k {
+                "OPT_LEVEL" => Some("z".to_string()),
+                "CARGO_MANIFEST_DIR" => Some("/workspace/my-ecu".to_string()),
+                _ => None,
+            })
+            .expect("compile_args_for oz");
         assert!(args_oz.contains(&"-Oz".to_string()));
         assert!(args_oz.contains(&"-fstack-size-section".to_string()));
         assert!(args_oz.contains(&"-ffile-prefix-map=/workspace/my-ecu=/src".to_string()));
 
         // 2. Falls back to -O2 when OPT_LEVEL is unset and omits -ffile-prefix-map when CARGO_MANIFEST_DIR is unset.
-        let args_fallback = build.compile_args_for_with_env(false, &|_| None);
+        let args_fallback = build
+            .compile_args_for_with_env(false, &|_| None)
+            .expect("compile_args_for fallback");
         assert!(args_fallback.contains(&"-O2".to_string()));
         assert!(args_fallback.contains(&"-fstack-size-section".to_string()));
         assert!(
@@ -768,11 +773,13 @@ mod tests {
             .opt_level("0")
             .stack_size_section(false)
             .file_prefix_map(None);
-        let args_custom = custom_build.compile_args_for_with_env(true, &|k| match k {
-            "OPT_LEVEL" => Some("z".to_string()),
-            "CARGO_MANIFEST_DIR" => Some("/workspace/my-ecu".to_string()),
-            _ => None,
-        });
+        let args_custom = custom_build
+            .compile_args_for_with_env(true, &|k| match k {
+                "OPT_LEVEL" => Some("z".to_string()),
+                "CARGO_MANIFEST_DIR" => Some("/workspace/my-ecu".to_string()),
+                _ => None,
+            })
+            .expect("compile_args_for custom");
         assert!(args_custom.contains(&"-O0".to_string()));
         assert!(!args_custom.contains(&"-Oz".to_string()));
         assert!(!args_custom.contains(&"-fstack-size-section".to_string()));
@@ -785,16 +792,20 @@ mod tests {
         // 4. Explicit .file_prefix_map(Some(...)) emits custom mapping even when CARGO_MANIFEST_DIR is unset.
         let mut explicit_map_build = tc.build();
         explicit_map_build.file_prefix_map(Some("/custom/root=/ecu"));
-        let args_explicit_map = explicit_map_build.compile_args_for_with_env(false, &|_| None);
+        let args_explicit_map = explicit_map_build
+            .compile_args_for_with_env(false, &|_| None)
+            .expect("compile_args_for explicit_map");
         assert!(args_explicit_map.contains(&"-ffile-prefix-map=/custom/root=/ecu".to_string()));
 
         // 5. Explicit -ffile-prefix-map=... via .flag() suppresses automatic CARGO_MANIFEST_DIR mapping.
         let mut manual_flag_build = tc.build();
         manual_flag_build.flag("-ffile-prefix-map=/manual=/src");
-        let args_manual_flag = manual_flag_build.compile_args_for_with_env(false, &|k| match k {
-            "CARGO_MANIFEST_DIR" => Some("/workspace/my-ecu".to_string()),
-            _ => None,
-        });
+        let args_manual_flag = manual_flag_build
+            .compile_args_for_with_env(false, &|k| match k {
+                "CARGO_MANIFEST_DIR" => Some("/workspace/my-ecu".to_string()),
+                _ => None,
+            })
+            .expect("compile_args_for manual_flag");
         let prefix_maps: Vec<&String> = args_manual_flag
             .iter()
             .filter(|a| a.starts_with("-ffile-prefix-map="))
@@ -1033,8 +1044,12 @@ mod tests {
 
         // 1. Default build when RUSTAUTO_COV_MODE is unset produces no coverage flags.
         let default_build = tc.build();
-        let default_c = default_build.compile_args_for_with_env(false, &|_| None);
-        let default_cpp = default_build.compile_args_for_with_env(true, &|_| None);
+        let default_c = default_build
+            .compile_args_for_with_env(false, &|_| None)
+            .expect("default c args");
+        let default_cpp = default_build
+            .compile_args_for_with_env(true, &|_| None)
+            .expect("default cpp args");
         for args in [&default_c, &default_cpp] {
             assert!(args.contains(&"-O2".to_string()));
             assert!(args.contains(&"-g".to_string()));
@@ -1047,20 +1062,397 @@ mod tests {
         let mut opt_out = tc.build();
         opt_out.coverage_mode(CoverageMode::Off);
         let opt_out_c = opt_out
-            .compile_args_for_with_env(false, &|k| (k == ENV_COV_MODE).then(|| "mcdc".to_string()));
+            .compile_args_for_with_env(false, &|k| (k == ENV_COV_MODE).then(|| "mcdc".to_string()))
+            .expect("opt_out c args");
         let opt_out_cpp = opt_out
-            .compile_args_for_with_env(true, &|k| (k == ENV_COV_MODE).then(|| "mcdc".to_string()));
+            .compile_args_for_with_env(true, &|k| (k == ENV_COV_MODE).then(|| "mcdc".to_string()))
+            .expect("opt_out cpp args");
         assert_eq!(opt_out_c, default_c);
         assert_eq!(opt_out_cpp, default_cpp);
 
         // 3. Explicit CoverageMode::Mcdc enables flags even when env is unset and debug(false).
         let mut forced_mcdc = tc.build();
         forced_mcdc.debug(false).coverage_mode(CoverageMode::Mcdc);
-        let forced_c = forced_mcdc.compile_args_for_with_env(false, &|_| None);
+        let forced_c = forced_mcdc
+            .compile_args_for_with_env(false, &|_| None)
+            .expect("forced mcdc args");
         assert!(forced_c.contains(&"-fprofile-instr-generate".to_string()));
         assert!(forced_c.contains(&"-fcoverage-mapping".to_string()));
         assert!(forced_c.contains(&"-fcoverage-mcdc".to_string()));
         assert!(forced_c.contains(&"-O0".to_string()));
         assert!(forced_c.contains(&"-g".to_string()));
+    }
+
+    #[test]
+    fn depfile_parser_handles_continuations_escapes_and_deduplication() {
+        let sample = "\
+out/my\\ obj.o: csrc/driver.c include/z_reg.h \\\n\
+  include/a_base.h \\\r\n\
+  include/dir\\ with\\ spaces/regs\\#1.h include/a_base.h include/$$var.h\n\
+include/a_base.h:\n";
+        let deps = depfile::parse_depfile(sample);
+        assert_eq!(
+            deps,
+            vec![
+                "csrc/driver.c".to_string(),
+                "include/$var.h".to_string(),
+                "include/a_base.h".to_string(),
+                "include/dir with spaces/regs#1.h".to_string(),
+                "include/z_reg.h".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn build_passes_md_mf_and_emits_rerun_directives_for_transitive_headers() {
+        let tmp = TempDir::new("build-depfile");
+        let tc_root = tmp.path().join("tc");
+        let log_file = tmp.path().join("calls.log");
+        make_mock_toolchain(&tc_root, &log_file);
+
+        let mock_clang = format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf '%s\\n' \"$0 $*\" >> '{}'\n\
+             mf=''; obj=''; src=''\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 -MF) mf=\"$2\"; shift 2 ;;\n\
+                 -o) obj=\"$2\"; shift 2 ;;\n\
+                 -c) src=\"$2\"; shift 2 ;;\n\
+                 *) shift ;;\n\
+               esac\n\
+             done\n\
+             if [ -n \"$mf\" ]; then\n\
+               printf '%s: %s include/top.h \\\\\\n  include/nested/reg_defs.h \\\\\\n  include/shared\\ dir/common.h\\n' \"$obj\" \"$src\" > \"$mf\"\n\
+             fi\n",
+            log_file.display()
+        );
+        write_executable(&tc_root.join("bin/clang"), &mock_clang);
+        write_executable(&tc_root.join("bin/clang++"), &mock_clang);
+
+        let tc = Toolchain::from_root(&tc_root, "tricore-tc162-unknown-none-eabi").expect("tc");
+        let out_dir = tmp.path().join("out");
+        let mut build = tc.build();
+        build
+            .file("csrc/driver.c")
+            .cpp_file("csrc/ctrl.cpp")
+            .header("include/explicit_hint.h")
+            .out_dir(&out_dir);
+
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        build
+            .compile_with_env_and_io(
+                "dep_demo",
+                |k| (k == "NUM_JOBS").then(|| "1".to_string()),
+                &mut stdout_buf,
+                &mut stderr_buf,
+            )
+            .expect("compile with depfiles");
+
+        let calls = fs::read_to_string(&log_file).expect("read calls.log");
+        assert!(
+            calls.contains("-MD -MF "),
+            "expected -MD -MF in compiler invocations:\n{calls}"
+        );
+        assert!(
+            calls.contains("00_driver.d") && calls.contains("01_ctrl.d"),
+            "expected per-object .d paths in compiler invocations:\n{calls}"
+        );
+
+        let directives = String::from_utf8(stdout_buf).expect("utf8 stdout");
+        let rerun_lines: Vec<&str> = directives
+            .lines()
+            .filter(|l| l.starts_with("cargo:rerun-if-changed="))
+            .collect();
+        // Sources and explicit header emitted first, followed by sorted, deduplicated depfile headers.
+        assert_eq!(
+            rerun_lines,
+            vec![
+                "cargo:rerun-if-changed=csrc/driver.c",
+                "cargo:rerun-if-changed=csrc/ctrl.cpp",
+                "cargo:rerun-if-changed=include/explicit_hint.h",
+                "cargo:rerun-if-changed=include/nested/reg_defs.h",
+                "cargo:rerun-if-changed=include/shared dir/common.h",
+                "cargo:rerun-if-changed=include/top.h",
+            ]
+        );
+    }
+
+    #[test]
+    fn bindgen_passes_depfile_and_emits_rerun_directives_for_transitive_headers() {
+        let tmp = TempDir::new("bindgen-depfile");
+        let tc_root = tmp.path().join("tc");
+        let log_file = tmp.path().join("calls.log");
+        make_mock_toolchain(&tc_root, &log_file);
+
+        let tc = Toolchain::from_root(&tc_root, "tricore-tc162-unknown-none-eabi").expect("tc");
+        let mock_bg = tmp.path().join("bin/mock-bindgen");
+        let bg_log = tmp.path().join("bindgen.log");
+        write_executable(
+            &mock_bg,
+            &format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 out=''; dep=''\n\
+                 while [ $# -gt 0 ]; do\n\
+                   case \"$1\" in\n\
+                     --output) out=\"$2\"; shift 2 ;;\n\
+                     --depfile) dep=\"$2\"; shift 2 ;;\n\
+                     *) shift ;;\n\
+                   esac\n\
+                 done\n\
+                 printf 'pub const OK: i32 = 1;\\n' > \"$out\"\n\
+                 printf '%s: csrc/top.h \\\\\\n  csrc/sub/z_hw.h \\\\\\n  csrc/sub/a_types.h\\n' \"$out\" > \"$dep\"\n",
+                bg_log.display()
+            ),
+        );
+
+        let out_rs = tmp.path().join("gen/bindings.rs");
+        let mut bg = tc.bindgen();
+        bg.header("csrc/top.h").bindgen_bin(&mock_bg);
+
+        let cli_args = bg.cli_args(&out_rs).expect("cli_args");
+        assert!(cli_args.contains(&"--depfile".to_string()));
+        let dep_idx = cli_args
+            .iter()
+            .position(|a| a == "--depfile")
+            .expect("--depfile position");
+        assert_eq!(cli_args[dep_idx + 1], format!("{}.d", out_rs.display()));
+
+        let mut stdout_buf = Vec::new();
+        bg.generate_with_io(&out_rs, &mut stdout_buf)
+            .expect("bindgen generate with depfile");
+
+        let logged = fs::read_to_string(&bg_log).expect("read bindgen.log");
+        assert!(
+            logged.contains("--depfile "),
+            "expected --depfile in bindgen invocation:\n{logged}"
+        );
+
+        let directives = String::from_utf8(stdout_buf).expect("utf8 stdout");
+        let rerun_lines: Vec<&str> = directives
+            .lines()
+            .filter(|l| l.starts_with("cargo:rerun-if-changed="))
+            .collect();
+        assert_eq!(
+            rerun_lines,
+            vec![
+                "cargo:rerun-if-changed=csrc/top.h",
+                "cargo:rerun-if-changed=csrc/sub/a_types.h",
+                "cargo:rerun-if-changed=csrc/sub/z_hw.h",
+            ]
+        );
+    }
+
+    #[test]
+    fn env_parsing_rejects_invalid_cov_mode_and_safety_check_and_accepts_all_valid_booleans() {
+        // CoverageMode::from_env_value valid values
+        assert_eq!(
+            CoverageMode::from_env_value("mcdc").expect("mcdc"),
+            CoverageMode::Mcdc
+        );
+        assert_eq!(
+            CoverageMode::from_env_value(" MCDC ").expect("MCDC"),
+            CoverageMode::Mcdc
+        );
+        for off_val in [
+            "", "  ", "off", "OFF", "0", "false", "FALSE", "none", "None",
+        ] {
+            assert_eq!(
+                CoverageMode::from_env_value(off_val).expect(off_val),
+                CoverageMode::Off,
+                "expected CoverageMode::Off for '{off_val}'"
+            );
+        }
+
+        // Invalid RUSTAUTO_COV_MODE=mc-dc fails fast with Error::InvalidConfig
+        let cov_err = CoverageMode::from_env_value("mc-dc").unwrap_err();
+        assert!(
+            matches!(cov_err, Error::InvalidConfig(_)),
+            "expected Error::InvalidConfig, got {cov_err:?}"
+        );
+        assert!(cov_err.to_string().contains("RUSTAUTO_COV_MODE"));
+        assert!(cov_err.to_string().contains("mc-dc"));
+
+        let tmp = TempDir::new("env-validation");
+        let tc_root = tmp.path().join("tc");
+        let log_file = tmp.path().join("calls.log");
+        make_mock_toolchain(&tc_root, &log_file);
+        let tc_wrapper = tc_root.join("bin/rustauto-safety-check");
+        write_executable(&tc_wrapper, "#!/bin/sh\nexec \"$@\"\n");
+
+        let tc = Toolchain::from_root(&tc_root, "tricore-tc162-unknown-none-eabi").expect("tc");
+
+        // Build::compile fails fast on RUSTAUTO_COV_MODE=mc-dc
+        let mut bad_cov_build = tc.build();
+        bad_cov_build
+            .file("csrc/a.c")
+            .out_dir(tmp.path().join("out_bad_cov"))
+            .emit_cargo_directives(false);
+        let mut stderr_buf = Vec::new();
+        let err = bad_cov_build
+            .compile_with_env_and_stderr(
+                "bad_cov",
+                |k| (k == ENV_COV_MODE).then(|| "mc-dc".to_string()),
+                &mut stderr_buf,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidConfig(_)),
+            "expected Error::InvalidConfig for RUSTAUTO_COV_MODE=mc-dc, got {err:?}"
+        );
+
+        // RUSTAUTO_SAFETY_CHECK=maybe fails fast with Error::InvalidConfig
+        let err = tc
+            .build()
+            .resolve_safety_check_bin_with_env(&|k| {
+                (k == "RUSTAUTO_SAFETY_CHECK").then(|| "maybe".to_string())
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidConfig(_)),
+            "expected Error::InvalidConfig for RUSTAUTO_SAFETY_CHECK=maybe, got {err:?}"
+        );
+        assert!(err.to_string().contains("RUSTAUTO_SAFETY_CHECK"));
+        assert!(err.to_string().contains("maybe"));
+
+        // Falsy values (0, false, off, no — case-insensitive) disable the wrapper
+        for falsy in ["0", "false", "FALSE", "off", "OFF", "no", "NO"] {
+            let resolved = tc
+                .build()
+                .resolve_safety_check_bin_with_env(&|k| {
+                    (k == "RUSTAUTO_SAFETY_CHECK").then(|| falsy.to_string())
+                })
+                .expect("resolve falsy RUSTAUTO_SAFETY_CHECK");
+            assert_eq!(
+                resolved, None,
+                "expected safety wrapper disabled for RUSTAUTO_SAFETY_CHECK={falsy}"
+            );
+        }
+
+        // Truthy values (1, true, on, yes — case-insensitive) keep the wrapper enabled
+        for truthy in ["1", "true", "TRUE", "on", "ON", "yes", "YES"] {
+            let resolved = tc
+                .build()
+                .resolve_safety_check_bin_with_env(&|k| {
+                    (k == "RUSTAUTO_SAFETY_CHECK").then(|| truthy.to_string())
+                })
+                .expect("resolve truthy RUSTAUTO_SAFETY_CHECK");
+            assert_eq!(
+                resolved,
+                Some(tc_wrapper.clone()),
+                "expected safety wrapper enabled for RUSTAUTO_SAFETY_CHECK={truthy}"
+            );
+        }
+    }
+
+    #[test]
+    fn toolchain_with_cpu_updates_mcpu_and_multilib_and_rejects_incompatible_cpus() {
+        let tmp = TempDir::new("cpu-override");
+        let tc_root = tmp.path().join("tc");
+        let log_file = tmp.path().join("calls.log");
+        make_mock_toolchain(&tc_root, &log_file);
+        fs::create_dir_all(tc_root.join("lib/clang-runtimes/tricore/tc18/include"))
+            .expect("tc18 include");
+        fs::create_dir_all(tc_root.join("lib/clang-runtimes/rh850/g4mh-fxu/include"))
+            .expect("g4mh-fxu include");
+
+        // 1. TriCore TC18 target overridden to tc4dx
+        let tc_tricore = Toolchain::from_root(&tc_root, "tricore-tc18-unknown-none-eabi")
+            .expect("tricore tc")
+            .with_cpu("tc4dx")
+            .expect("with_cpu tc4dx");
+        assert_eq!(tc_tricore.target().cpu, "tc4dx");
+        assert_eq!(
+            tc_tricore.target().multilib_subdir.as_deref(),
+            Some("tricore/tc18")
+        );
+
+        let build_args = tc_tricore
+            .build()
+            .compile_args_for_with_env(false, &|_| None)
+            .expect("tricore build args");
+        let mcpu_flags: Vec<&String> = build_args
+            .iter()
+            .filter(|a| a.starts_with("-mcpu="))
+            .collect();
+        assert_eq!(mcpu_flags, vec!["-mcpu=tc4dx"]);
+
+        let bindgen_args = tc_tricore.bindgen().clang_args();
+        let bg_mcpu_flags: Vec<&String> = bindgen_args
+            .iter()
+            .filter(|a| a.starts_with("-mcpu="))
+            .collect();
+        assert_eq!(bg_mcpu_flags, vec!["-mcpu=tc4dx"]);
+        assert!(
+            tc_tricore
+                .sysroot_include_dirs()
+                .iter()
+                .any(|p| p.ends_with("lib/clang-runtimes/tricore/tc18/include"))
+        );
+
+        // 2. RH850 G4MH target overridden to rh850g4mh-fxu
+        let tc_rh850 = Toolchain::from_root(&tc_root, "rh850-g4mh-unknown-none-eabi")
+            .expect("rh850 tc")
+            .with_cpu("rh850g4mh-fxu")
+            .expect("with_cpu rh850g4mh-fxu");
+        assert_eq!(tc_rh850.target().cpu, "rh850g4mh-fxu");
+        assert_eq!(
+            tc_rh850.target().multilib_subdir.as_deref(),
+            Some("rh850/g4mh-fxu")
+        );
+
+        let rh_build_args = tc_rh850
+            .build()
+            .compile_args_for_with_env(false, &|_| None)
+            .expect("rh850 build args");
+        let rh_mcpu: Vec<&String> = rh_build_args
+            .iter()
+            .filter(|a| a.starts_with("-mcpu="))
+            .collect();
+        assert_eq!(rh_mcpu, vec!["-mcpu=rh850g4mh-fxu"]);
+
+        let rh_bg_args = tc_rh850.bindgen().clang_args();
+        let rh_bg_mcpu: Vec<&String> = rh_bg_args
+            .iter()
+            .filter(|a| a.starts_with("-mcpu="))
+            .collect();
+        assert_eq!(rh_bg_mcpu, vec!["-mcpu=rh850g4mh-fxu"]);
+        assert!(
+            tc_rh850
+                .sysroot_include_dirs()
+                .iter()
+                .any(|p| p.ends_with("lib/clang-runtimes/rh850/g4mh-fxu/include"))
+        );
+        assert!(
+            !tc_rh850
+                .sysroot_include_dirs()
+                .iter()
+                .any(|p| p.ends_with("lib/clang-runtimes/rh850/g4mh/include"))
+        );
+
+        // 3. Incompatible CPUs must be rejected with Error::InvalidConfig
+        let err = Toolchain::from_root(&tc_root, "rh850-g4mh-unknown-none-eabi")
+            .expect("rh850 tc")
+            .with_cpu("tc4dx")
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidConfig(_)),
+            "expected Error::InvalidConfig for tc4dx on RH850, got {err:?}"
+        );
+        assert!(err.to_string().contains("tc4dx"));
+
+        let err = Toolchain::from_root(&tc_root, "tricore-tc18-unknown-none-eabi")
+            .expect("tricore tc")
+            .with_cpu("rh850g4mh-fxu")
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidConfig(_)),
+            "expected Error::InvalidConfig for rh850g4mh-fxu on TriCore, got {err:?}"
+        );
+        assert!(err.to_string().contains("rh850g4mh-fxu"));
     }
 }

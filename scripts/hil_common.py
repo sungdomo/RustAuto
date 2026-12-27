@@ -4,11 +4,12 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -369,3 +370,206 @@ class WinIdeaSession:
         else:
             self.ec.reset()
             self.ec.run()
+
+
+@dataclass(frozen=True)
+class CsaFrame:
+    """Decoded TriCore Context Save Area (CSA) frame."""
+
+    addr: int
+    is_upper: bool
+    words: tuple[int, ...]
+
+    @property
+    def kind(self) -> str:
+        return "upper" if self.is_upper else "lower"
+
+    @property
+    def next_pcxi(self) -> int:
+        return self.words[0]
+
+    @property
+    def return_addr(self) -> int:
+        return self.words[3] if self.is_upper else self.words[1]
+
+
+def decode_csa_addr(pcxi: int) -> int:
+    """Decode a TriCore PCXI register value into a 32-bit CSA memory address."""
+    return (((pcxi >> 16) & 0xF) << 28) | ((pcxi & 0xFFFF) << 6)
+
+
+def walk_csa_chain(session: WinIdeaSession, pcxi: int, max_depth: int = 12) -> list[CsaFrame]:
+    """Walk a TriCore PCXI CSA linked list and return decoded 16-word frames."""
+    frames: list[CsaFrame] = []
+    cur = pcxi
+    for _ in range(max_depth):
+        if (cur & 0xFFFFF) == 0:
+            break
+        addr = decode_csa_addr(cur)
+        words = struct.unpack("<16I", session.read_memory(addr, 64))
+        frames.append(CsaFrame(addr=addr, is_upper=bool((cur >> 20) & 1), words=words))
+        cur = words[0]
+    return frames
+
+
+def parse_tc4d9_args(
+    description: str,
+    default_elf: str,
+    *,
+    default_timeout_ms: int | None = 5000,
+    include_reset_halt: bool = True,
+    reset_halt_default: bool = False,
+    include_reboot_flash: bool = False,
+    argv: Sequence[str] | None = None,
+) -> argparse.Namespace:
+    """Parse standard CLI arguments for a TC4D9XP HIL runner script."""
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--elf", default=default_elf)
+    add_winidea_args(
+        parser,
+        default_timeout_ms=default_timeout_ms,
+        include_reset_halt=include_reset_halt,
+        reset_halt_default=reset_halt_default,
+        include_reboot_flash=include_reboot_flash,
+    )
+    return parser.parse_args(argv)
+
+
+def log_elf_segments(elf: Elf32Info, halt_addr: int | None = None) -> None:
+    """Log ELF entry point, _halt symbol address, and validated RAM PT_LOAD segments."""
+    if halt_addr is None:
+        halt_addr = elf.symbols.get("_halt")
+    halt_str = hex(halt_addr) if halt_addr is not None else None
+    print(f"ELF entry=0x{elf.entry:08x} _halt={halt_str} segs={len(elf.segments)}")
+    for paddr, blob, memsz in elf.segments:
+        print(f"  PT_LOAD paddr=0x{paddr:08x} filesz={len(blob)} memsz={memsz} (RAM OK)")
+
+
+def read_mailbox_u32(
+    session: WinIdeaSession, fields: Iterable[str], addr: int = MAILBOX_ADDR
+) -> dict[str, int]:
+    """Read consecutive little-endian uint32 fields from the RAM mailbox."""
+    names = tuple(fields)
+    if not names:
+        return {}
+    raw = session.read_memory(addr, len(names) * 4)
+    return dict(zip(names, struct.unpack(f"<{len(names)}I", raw)))
+
+
+def verify_mailbox(
+    fields: Iterable[str],
+    got: Mapping[str, int],
+    expected: Mapping[str, int | None],
+    *,
+    name_width: int = 16,
+) -> list[str]:
+    """Print PASS/FAIL/INFO status for each mailbox field and return mismatched names."""
+    mismatches: list[str] = []
+    for name in fields:
+        val = got[name]
+        if name in expected:
+            exp_val = expected[name]
+            ok = val == exp_val
+            tag = "PASS" if ok else "FAIL"
+            exp_fmt = f"0x{exp_val:08x}" if isinstance(exp_val, int) else str(exp_val)
+            print(f"  {tag} {name:{name_width}s} = 0x{val:08x} (expected {exp_fmt})")
+            if not ok:
+                mismatches.append(name)
+        else:
+            print(f"  INFO {name:{name_width}s} = 0x{val:08x} ({val})")
+    return mismatches
+
+
+def run_tc4d9_mailbox_test(
+    args: argparse.Namespace,
+    *,
+    expected: Mapping[str, int | None]
+    | Callable[[Elf32Info, dict[str, int]], Mapping[str, int | None]],
+    suite_label: str,
+    fields: Sequence[str] | None = None,
+    dspr0_range: tuple[int, int] = DSPR0_RANGE_UPPER,
+    symbols: Iterable[str] = ("_start", "_halt"),
+    mailbox_zero_size: int = 64,
+    mailbox_addr: int = MAILBOX_ADDR,
+    name_width: int = 16,
+    reset_halt: bool | None = None,
+    session_verbose: bool = False,
+    fallback_run: bool = True,
+    fallback_wait_cap_ms: int | None = 500,
+    fallback_sleep_s: float = 0.3,
+    reboot_flash_message: str | None = None,
+    fail_to_stderr: bool = False,
+    fail_message: Callable[[list[str]], str] | None = None,
+    pass_message: Callable[[Elf32Info, dict[str, int], Mapping[str, int | None]], str] | None = None,
+    on_elf_parsed: Callable[[Elf32Info], None] | None = None,
+    before_halt: Callable[[WinIdeaSession, Elf32Info], None] | None = None,
+    after_halt: Callable[[WinIdeaSession, Elf32Info], None] | None = None,
+    after_upload: Callable[[WinIdeaSession, Elf32Info], None] | None = None,
+    on_post_run: Callable[[WinIdeaSession, Elf32Info, int | None], None] | None = None,
+    after_verify: Callable[[WinIdeaSession, Elf32Info, dict[str, int], list[str]], None] | None = None,
+) -> int:
+    """Run a RAM-only TC4D9XP mailbox HIL suite and return process exit code (0/1/2)."""
+    if fields is None:
+        if callable(expected):
+            raise ValueError("fields must be provided when expected is callable")
+        fields = tuple(expected.keys())
+
+    elf = parse_elf32(args.elf, check_ram=True, dspr0_range=dspr0_range, symbols=symbols)
+    halt_addr = elf.symbols.get("_halt")
+    if on_elf_parsed is not None:
+        on_elf_parsed(elf)
+    else:
+        log_elf_segments(elf, halt_addr)
+
+    try:
+        with WinIdeaSession.from_args(args, verbose=session_verbose) as session:
+            if before_halt is not None:
+                before_halt(session, elf)
+            do_reset = reset_halt if reset_halt is not None else bool(getattr(args, "reset_halt", False))
+            session.halt_cpu0(reset=do_reset)
+            if after_halt is not None:
+                after_halt(session, elf)
+
+            session.write_segments(elf.segments)
+            session.zero_mailbox(mailbox_zero_size, addr=mailbox_addr)
+            if after_upload is not None:
+                after_upload(session, elf)
+
+            session.set_entry(elf.entry)
+            run_kwargs: dict[str, Any] = {"fallback_run": fallback_run}
+            if fallback_run:
+                if fallback_wait_cap_ms is not None:
+                    run_kwargs["fallback_wait_ms"] = min(args.timeout_ms, fallback_wait_cap_ms)
+                run_kwargs["fallback_sleep_s"] = fallback_sleep_s
+            session.run_to_halt(halt_addr, args.timeout_ms, **run_kwargs)
+
+            if on_post_run is not None:
+                on_post_run(session, elf, halt_addr)
+            else:
+                print(f"POST-RUN: PC=0x{session.read_register('PC'):08x}")
+
+            got = read_mailbox_u32(session, fields, addr=mailbox_addr)
+            exp = expected(elf, got) if callable(expected) else expected
+            mismatches = verify_mailbox(fields, got, exp, name_width=name_width)
+            if after_verify is not None:
+                after_verify(session, elf, got, mismatches)
+
+            if getattr(args, "reboot_flash", False):
+                if reboot_flash_message:
+                    print(reboot_flash_message)
+                session.reboot_flash()
+
+            if mismatches:
+                msg = fail_message(mismatches) if fail_message else f"{suite_label} FAILED: mismatched fields: {mismatches}"
+                print(msg, file=sys.stderr if fail_to_stderr else sys.stdout)
+                return 1
+            msg = (
+                pass_message(elf, got, exp)
+                if pass_message
+                else f"{suite_label} PASSED: {len(exp)}/{len(exp)} assertions verified on live TC4D9XP silicon!"
+            )
+            print(msg)
+            return 0
+    except WinIdeaConnectionError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2

@@ -361,531 +361,388 @@ pub unsafe extern "C" fn __atomic_fetch_xor_8(ptr: *mut u64, val: u64, _order: i
     }
 }
 
-/// An unsigned 64-bit integer type which can be safely shared between threads
-/// and cores, with drop-in API parity to `core::sync::atomic::AtomicU64`.
-///
-/// Operations are synchronized by a 16-bucket IRQ-state-preserving hashed
-/// spinlock (`swap.w`+`dsync` on TriCore; `ldl.w`+`stc.w`+`syncm` on RH850).
-#[repr(C, align(8))]
-pub struct AtomicU64 {
-    val: UnsafeCell<u64>,
+/// Private bit-conversion helper between 64-bit atomic integer types and the
+/// `u64` representation expected by `__atomic_*_8` C ABI libcalls.
+trait Int64Bits: Copy {
+    fn to_u64_bits(self) -> u64;
+    fn from_u64_bits(bits: u64) -> Self;
 }
 
-unsafe impl Send for AtomicU64 {}
-unsafe impl Sync for AtomicU64 {}
-impl RefUnwindSafe for AtomicU64 {}
+impl Int64Bits for u64 {
+    #[inline(always)]
+    fn to_u64_bits(self) -> u64 {
+        self
+    }
 
-impl AtomicU64 {
-    /// Creates a new atomic unsigned 64-bit integer initialized to `v`.
-    #[inline]
-    pub const fn new(v: u64) -> Self {
-        Self {
-            val: UnsafeCell::new(v),
+    #[inline(always)]
+    fn from_u64_bits(bits: u64) -> Self {
+        bits
+    }
+}
+
+impl Int64Bits for i64 {
+    #[inline(always)]
+    fn to_u64_bits(self) -> u64 {
+        self as u64
+    }
+
+    #[inline(always)]
+    fn from_u64_bits(bits: u64) -> Self {
+        bits as i64
+    }
+}
+
+macro_rules! impl_atomic64 {
+    (
+        $name:ident,
+        $int_ty:ty,
+        $article_signedness:literal,
+        $signedness:literal,
+        $minmax_prefix:literal $(,)?
+    ) => {
+        #[doc = concat!(
+                    $article_signedness,
+                    " 64-bit integer type which can be safely shared between threads and cores, ",
+                    "with drop-in API parity to `core::sync::atomic::",
+                    stringify!($name),
+                    "`.",
+                )]
+        ///
+        /// Operations are synchronized by a 16-bucket IRQ-state-preserving hashed
+        /// spinlock (`swap.w`+`dsync` on TriCore; `ldl.w`+`stc.w`+`syncm` on RH850).
+        #[repr(C, align(8))]
+        pub struct $name {
+            val: UnsafeCell<$int_ty>,
         }
-    }
 
-    /// Returns a mutable reference to the underlying `u64`.
-    ///
-    /// Because this takes `&mut self`, no synchronization is required.
-    #[inline]
-    pub fn get_mut(&mut self) -> &mut u64 {
-        self.val.get_mut()
-    }
+        unsafe impl Send for $name {}
+        unsafe impl Sync for $name {}
+        impl RefUnwindSafe for $name {}
 
-    /// Consumes the atomic and returns the contained `u64` value.
-    #[inline]
-    pub const fn into_inner(self) -> u64 {
-        self.val.into_inner()
-    }
+        impl $name {
+            #[doc = concat!(
+                        "Creates a new atomic ",
+                        $signedness,
+                        " 64-bit integer initialized to `v`.",
+                    )]
+            #[inline]
+            pub const fn new(v: $int_ty) -> Self {
+                Self {
+                    val: UnsafeCell::new(v),
+                }
+            }
 
-    /// Returns a raw mutable pointer to the underlying `u64`.
-    #[inline]
-    pub const fn as_ptr(&self) -> *mut u64 {
-        self.val.get()
-    }
+            #[doc = concat!(
+                        "Returns a mutable reference to the underlying `",
+                        stringify!($int_ty),
+                        "`.",
+                    )]
+            ///
+            /// Because this takes `&mut self`, no synchronization is required.
+            #[inline]
+            pub fn get_mut(&mut self) -> &mut $int_ty {
+                self.val.get_mut()
+            }
 
-    /// Creates a new shared reference to an [`AtomicU64`] from a raw pointer.
-    ///
-    /// # Safety
-    /// - `ptr` must be non-null, properly 8-byte aligned, and valid for both
-    ///   reads and writes for the entire lifetime `'a`.
-    /// - No non-atomic accesses to the pointed-to memory may race with atomic
-    ///   operations performed through the returned reference during `'a`.
-    #[inline]
-    pub const unsafe fn from_ptr<'a>(ptr: *mut u64) -> &'a Self {
-        unsafe { &*ptr.cast::<Self>() }
-    }
+            #[doc = concat!(
+                        "Consumes the atomic and returns the contained `",
+                        stringify!($int_ty),
+                        "` value.",
+                    )]
+            #[inline]
+            pub const fn into_inner(self) -> $int_ty {
+                self.val.into_inner()
+            }
 
-    /// Loads a value from the atomic integer.
-    ///
-    /// # Panics
-    /// Panics if `order` is [`Ordering::Release`] or [`Ordering::AcqRel`].
-    #[inline]
-    pub fn load(&self, order: Ordering) -> u64 {
-        let ord = validate_load_ordering(order);
-        unsafe { __atomic_load_8(self.val.get(), ord) }
-    }
+            #[doc = concat!(
+                        "Returns a raw mutable pointer to the underlying `",
+                        stringify!($int_ty),
+                        "`.",
+                    )]
+            #[inline]
+            pub const fn as_ptr(&self) -> *mut $int_ty {
+                self.val.get()
+            }
 
-    /// Stores a value into the atomic integer.
-    ///
-    /// # Panics
-    /// Panics if `order` is [`Ordering::Acquire`] or [`Ordering::AcqRel`].
-    #[inline]
-    pub fn store(&self, val: u64, order: Ordering) {
-        let ord = validate_store_ordering(order);
-        unsafe { __atomic_store_8(self.val.get(), val, ord) }
-    }
+            #[doc = concat!(
+                        "Creates a new shared reference to an [`",
+                        stringify!($name),
+                        "`] from a raw pointer.",
+                    )]
+            ///
+            /// # Safety
+            /// - `ptr` must be non-null, properly 8-byte aligned, and valid for both
+            ///   reads and writes for the entire lifetime `'a`.
+            /// - No non-atomic accesses to the pointed-to memory may race with atomic
+            ///   operations performed through the returned reference during `'a`.
+            #[inline]
+            pub const unsafe fn from_ptr<'a>(ptr: *mut $int_ty) -> &'a Self {
+                unsafe { &*ptr.cast::<Self>() }
+            }
 
-    /// Stores a value into the atomic integer, returning the previous value.
-    #[inline]
-    pub fn swap(&self, val: u64, order: Ordering) -> u64 {
-        let ord = ordering_to_c(order);
-        unsafe { __atomic_exchange_8(self.val.get(), val, ord) }
-    }
+            /// Loads a value from the atomic integer.
+            ///
+            /// # Panics
+            /// Panics if `order` is [`Ordering::Release`] or [`Ordering::AcqRel`].
+            #[inline]
+            pub fn load(&self, order: Ordering) -> $int_ty {
+                let ord = validate_load_ordering(order);
+                unsafe {
+                    <$int_ty as Int64Bits>::from_u64_bits(__atomic_load_8(
+                        self.val.get().cast::<u64>(),
+                        ord,
+                    ))
+                }
+            }
 
-    /// Stores a value into the atomic integer if the current value is the same
-    /// as `current`.
-    ///
-    /// Returns `Ok(current)` on success or `Err(actual)` on mismatch without
-    /// inserting any hidden backoff or spin-loop hint.
-    ///
-    /// # Panics
-    /// Panics if `failure` is [`Ordering::Release`] or [`Ordering::AcqRel`].
-    #[inline]
-    pub fn compare_exchange(
-        &self,
-        mut current: u64,
-        new: u64,
-        success: Ordering,
-        failure: Ordering,
-    ) -> Result<u64, u64> {
-        let success_ord = ordering_to_c(success);
-        let failure_ord = validate_failure_ordering(failure);
-        let ok = unsafe {
-            __atomic_compare_exchange_8(
-                self.val.get(),
-                &raw mut current,
-                new,
-                success_ord,
-                failure_ord,
-            )
-        };
-        if ok { Ok(current) } else { Err(current) }
-    }
+            /// Stores a value into the atomic integer.
+            ///
+            /// # Panics
+            /// Panics if `order` is [`Ordering::Acquire`] or [`Ordering::AcqRel`].
+            #[inline]
+            pub fn store(&self, val: $int_ty, order: Ordering) {
+                let ord = validate_store_ordering(order);
+                unsafe {
+                    __atomic_store_8(
+                        self.val.get().cast::<u64>(),
+                        <$int_ty as Int64Bits>::to_u64_bits(val),
+                        ord,
+                    )
+                }
+            }
 
-    /// Stores a value into the atomic integer if the current value is the same
-    /// as `current`.
-    ///
-    /// Because this implementation uses a hashed spinlock rather than LL/SC,
-    /// spurious failures do not occur and this delegates directly to
-    /// [`AtomicU64::compare_exchange`].
-    ///
-    /// # Panics
-    /// Panics if `failure` is [`Ordering::Release`] or [`Ordering::AcqRel`].
-    #[inline]
-    pub fn compare_exchange_weak(
-        &self,
-        current: u64,
-        new: u64,
-        success: Ordering,
-        failure: Ordering,
-    ) -> Result<u64, u64> {
-        self.compare_exchange(current, new, success, failure)
-    }
+            /// Stores a value into the atomic integer, returning the previous value.
+            #[inline]
+            pub fn swap(&self, val: $int_ty, order: Ordering) -> $int_ty {
+                let ord = ordering_to_c(order);
+                unsafe {
+                    <$int_ty as Int64Bits>::from_u64_bits(__atomic_exchange_8(
+                        self.val.get().cast::<u64>(),
+                        <$int_ty as Int64Bits>::to_u64_bits(val),
+                        ord,
+                    ))
+                }
+            }
 
-    /// Adds to the current value, returning the previous value (wrapping on
-    /// overflow).
-    #[inline]
-    pub fn fetch_add(&self, val: u64, order: Ordering) -> u64 {
-        let ord = ordering_to_c(order);
-        unsafe { __atomic_fetch_add_8(self.val.get(), val, ord) }
-    }
+            /// Stores a value into the atomic integer if the current value is the same
+            /// as `current`.
+            ///
+            /// Returns `Ok(current)` on success or `Err(actual)` on mismatch without
+            /// inserting any hidden backoff or spin-loop hint.
+            ///
+            /// # Panics
+            /// Panics if `failure` is [`Ordering::Release`] or [`Ordering::AcqRel`].
+            #[inline]
+            pub fn compare_exchange(
+                &self,
+                current: $int_ty,
+                new: $int_ty,
+                success: Ordering,
+                failure: Ordering,
+            ) -> Result<$int_ty, $int_ty> {
+                let success_ord = ordering_to_c(success);
+                let failure_ord = validate_failure_ordering(failure);
+                let mut cur_bits = <$int_ty as Int64Bits>::to_u64_bits(current);
+                let ok = unsafe {
+                    __atomic_compare_exchange_8(
+                        self.val.get().cast::<u64>(),
+                        &raw mut cur_bits,
+                        <$int_ty as Int64Bits>::to_u64_bits(new),
+                        success_ord,
+                        failure_ord,
+                    )
+                };
+                let prev = <$int_ty as Int64Bits>::from_u64_bits(cur_bits);
+                if ok { Ok(prev) } else { Err(prev) }
+            }
 
-    /// Subtracts from the current value, returning the previous value (wrapping
-    /// on underflow).
-    #[inline]
-    pub fn fetch_sub(&self, val: u64, order: Ordering) -> u64 {
-        let ord = ordering_to_c(order);
-        unsafe { __atomic_fetch_sub_8(self.val.get(), val, ord) }
-    }
+            /// Stores a value into the atomic integer if the current value is the same
+            /// as `current`.
+            ///
+            /// Because this implementation uses a hashed spinlock rather than LL/SC,
+            /// spurious failures do not occur and this delegates directly to
+            #[doc = concat!("[`", stringify!($name), "::compare_exchange`].")]
+            ///
+            /// # Panics
+            /// Panics if `failure` is [`Ordering::Release`] or [`Ordering::AcqRel`].
+            #[inline]
+            pub fn compare_exchange_weak(
+                &self,
+                current: $int_ty,
+                new: $int_ty,
+                success: Ordering,
+                failure: Ordering,
+            ) -> Result<$int_ty, $int_ty> {
+                self.compare_exchange(current, new, success, failure)
+            }
 
-    /// Bitwise "and" with the current value, returning the previous value.
-    #[inline]
-    pub fn fetch_and(&self, val: u64, order: Ordering) -> u64 {
-        let ord = ordering_to_c(order);
-        unsafe { __atomic_fetch_and_8(self.val.get(), val, ord) }
-    }
+            /// Adds to the current value, returning the previous value (wrapping on
+            /// overflow).
+            #[inline]
+            pub fn fetch_add(&self, val: $int_ty, order: Ordering) -> $int_ty {
+                let ord = ordering_to_c(order);
+                unsafe {
+                    <$int_ty as Int64Bits>::from_u64_bits(__atomic_fetch_add_8(
+                        self.val.get().cast::<u64>(),
+                        <$int_ty as Int64Bits>::to_u64_bits(val),
+                        ord,
+                    ))
+                }
+            }
 
-    /// Bitwise "nand" (`!(prev & val)`) with the current value, returning the
-    /// previous value.
-    #[inline]
-    pub fn fetch_nand(&self, val: u64, order: Ordering) -> u64 {
-        let _ = ordering_to_c(order);
-        let ptr = self.val.get();
-        unsafe {
-            with_critical_section(ptr as usize, || {
-                let prev = ptr.read_volatile();
-                ptr.write_volatile(!(prev & val));
-                prev
-            })
-        }
-    }
+            /// Subtracts from the current value, returning the previous value (wrapping
+            /// on underflow).
+            #[inline]
+            pub fn fetch_sub(&self, val: $int_ty, order: Ordering) -> $int_ty {
+                let ord = ordering_to_c(order);
+                unsafe {
+                    <$int_ty as Int64Bits>::from_u64_bits(__atomic_fetch_sub_8(
+                        self.val.get().cast::<u64>(),
+                        <$int_ty as Int64Bits>::to_u64_bits(val),
+                        ord,
+                    ))
+                }
+            }
 
-    /// Bitwise "or" with the current value, returning the previous value.
-    #[inline]
-    pub fn fetch_or(&self, val: u64, order: Ordering) -> u64 {
-        let ord = ordering_to_c(order);
-        unsafe { __atomic_fetch_or_8(self.val.get(), val, ord) }
-    }
+            /// Bitwise "and" with the current value, returning the previous value.
+            #[inline]
+            pub fn fetch_and(&self, val: $int_ty, order: Ordering) -> $int_ty {
+                let ord = ordering_to_c(order);
+                unsafe {
+                    <$int_ty as Int64Bits>::from_u64_bits(__atomic_fetch_and_8(
+                        self.val.get().cast::<u64>(),
+                        <$int_ty as Int64Bits>::to_u64_bits(val),
+                        ord,
+                    ))
+                }
+            }
 
-    /// Bitwise "xor" with the current value, returning the previous value.
-    #[inline]
-    pub fn fetch_xor(&self, val: u64, order: Ordering) -> u64 {
-        let ord = ordering_to_c(order);
-        unsafe { __atomic_fetch_xor_8(self.val.get(), val, ord) }
-    }
+            /// Bitwise "nand" (`!(prev & val)`) with the current value, returning the
+            /// previous value.
+            #[inline]
+            pub fn fetch_nand(&self, val: $int_ty, order: Ordering) -> $int_ty {
+                let _ = ordering_to_c(order);
+                let ptr = self.val.get();
+                unsafe {
+                    with_critical_section(ptr as usize, || {
+                        let prev = ptr.read_volatile();
+                        ptr.write_volatile(!(prev & val));
+                        prev
+                    })
+                }
+            }
 
-    /// Stores the maximum of the current value and `val`, returning the
-    /// previous value.
-    #[inline]
-    pub fn fetch_max(&self, val: u64, order: Ordering) -> u64 {
-        let _ = ordering_to_c(order);
-        let ptr = self.val.get();
-        unsafe {
-            with_critical_section(ptr as usize, || {
-                let prev = ptr.read_volatile();
-                ptr.write_volatile(prev.max(val));
-                prev
-            })
-        }
-    }
+            /// Bitwise "or" with the current value, returning the previous value.
+            #[inline]
+            pub fn fetch_or(&self, val: $int_ty, order: Ordering) -> $int_ty {
+                let ord = ordering_to_c(order);
+                unsafe {
+                    <$int_ty as Int64Bits>::from_u64_bits(__atomic_fetch_or_8(
+                        self.val.get().cast::<u64>(),
+                        <$int_ty as Int64Bits>::to_u64_bits(val),
+                        ord,
+                    ))
+                }
+            }
 
-    /// Stores the minimum of the current value and `val`, returning the
-    /// previous value.
-    #[inline]
-    pub fn fetch_min(&self, val: u64, order: Ordering) -> u64 {
-        let _ = ordering_to_c(order);
-        let ptr = self.val.get();
-        unsafe {
-            with_critical_section(ptr as usize, || {
-                let prev = ptr.read_volatile();
-                ptr.write_volatile(prev.min(val));
-                prev
-            })
-        }
-    }
+            /// Bitwise "xor" with the current value, returning the previous value.
+            #[inline]
+            pub fn fetch_xor(&self, val: $int_ty, order: Ordering) -> $int_ty {
+                let ord = ordering_to_c(order);
+                unsafe {
+                    <$int_ty as Int64Bits>::from_u64_bits(__atomic_fetch_xor_8(
+                        self.val.get().cast::<u64>(),
+                        <$int_ty as Int64Bits>::to_u64_bits(val),
+                        ord,
+                    ))
+                }
+            }
 
-    /// Fetches the value, and applies a function to it that returns an optional
-    /// new value. Returns `Ok(previous)` if the update succeeded, or
-    /// `Err(latest)` if `f` returned `None`.
-    ///
-    /// # Panics
-    /// Panics if `fetch_order` is [`Ordering::Release`] or
-    /// [`Ordering::AcqRel`].
-    #[inline]
-    pub fn fetch_update<F>(
-        &self,
-        set_order: Ordering,
-        fetch_order: Ordering,
-        mut f: F,
-    ) -> Result<u64, u64>
-    where
-        F: FnMut(u64) -> Option<u64>,
-    {
-        let mut prev = self.load(fetch_order);
-        while let Some(next) = f(prev) {
-            match self.compare_exchange_weak(prev, next, set_order, fetch_order) {
-                Ok(x) => return Ok(x),
-                Err(next_prev) => prev = next_prev,
+            #[doc = concat!(
+                        "Stores the ",
+                        $minmax_prefix,
+                        "maximum of the current value and `val`, returning the previous value.",
+                    )]
+            #[inline]
+            pub fn fetch_max(&self, val: $int_ty, order: Ordering) -> $int_ty {
+                let _ = ordering_to_c(order);
+                let ptr = self.val.get();
+                unsafe {
+                    with_critical_section(ptr as usize, || {
+                        let prev = ptr.read_volatile();
+                        ptr.write_volatile(prev.max(val));
+                        prev
+                    })
+                }
+            }
+
+            #[doc = concat!(
+                        "Stores the ",
+                        $minmax_prefix,
+                        "minimum of the current value and `val`, returning the previous value.",
+                    )]
+            #[inline]
+            pub fn fetch_min(&self, val: $int_ty, order: Ordering) -> $int_ty {
+                let _ = ordering_to_c(order);
+                let ptr = self.val.get();
+                unsafe {
+                    with_critical_section(ptr as usize, || {
+                        let prev = ptr.read_volatile();
+                        ptr.write_volatile(prev.min(val));
+                        prev
+                    })
+                }
+            }
+
+            /// Fetches the value, and applies a function to it that returns an optional
+            /// new value. Returns `Ok(previous)` if the update succeeded, or
+            /// `Err(latest)` if `f` returned `None`.
+            ///
+            /// # Panics
+            /// Panics if `fetch_order` is [`Ordering::Release`] or
+            /// [`Ordering::AcqRel`].
+            #[inline]
+            pub fn fetch_update<F>(
+                &self,
+                set_order: Ordering,
+                fetch_order: Ordering,
+                mut f: F,
+            ) -> Result<$int_ty, $int_ty>
+            where
+                F: FnMut($int_ty) -> Option<$int_ty>,
+            {
+                let mut prev = self.load(fetch_order);
+                while let Some(next) = f(prev) {
+                    match self.compare_exchange_weak(prev, next, set_order, fetch_order) {
+                        Ok(x) => return Ok(x),
+                        Err(next_prev) => prev = next_prev,
+                    }
+                }
+                Err(prev)
             }
         }
-        Err(prev)
-    }
-}
 
-impl Default for AtomicU64 {
-    #[inline]
-    fn default() -> Self {
-        Self::new(0)
-    }
-}
-
-impl From<u64> for AtomicU64 {
-    #[inline]
-    fn from(v: u64) -> Self {
-        Self::new(v)
-    }
-}
-
-impl fmt::Debug for AtomicU64 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.load(Ordering::Relaxed), f)
-    }
-}
-
-/// A signed 64-bit integer type which can be safely shared between threads and
-/// cores, with drop-in API parity to `core::sync::atomic::AtomicI64`.
-///
-/// Operations are synchronized by a 16-bucket IRQ-state-preserving hashed
-/// spinlock (`swap.w`+`dsync` on TriCore; `ldl.w`+`stc.w`+`syncm` on RH850).
-#[repr(C, align(8))]
-pub struct AtomicI64 {
-    val: UnsafeCell<i64>,
-}
-
-unsafe impl Send for AtomicI64 {}
-unsafe impl Sync for AtomicI64 {}
-impl RefUnwindSafe for AtomicI64 {}
-
-impl AtomicI64 {
-    /// Creates a new atomic signed 64-bit integer initialized to `v`.
-    #[inline]
-    pub const fn new(v: i64) -> Self {
-        Self {
-            val: UnsafeCell::new(v),
-        }
-    }
-
-    /// Returns a mutable reference to the underlying `i64`.
-    ///
-    /// Because this takes `&mut self`, no synchronization is required.
-    #[inline]
-    pub fn get_mut(&mut self) -> &mut i64 {
-        self.val.get_mut()
-    }
-
-    /// Consumes the atomic and returns the contained `i64` value.
-    #[inline]
-    pub const fn into_inner(self) -> i64 {
-        self.val.into_inner()
-    }
-
-    /// Returns a raw mutable pointer to the underlying `i64`.
-    #[inline]
-    pub const fn as_ptr(&self) -> *mut i64 {
-        self.val.get()
-    }
-
-    /// Creates a new shared reference to an [`AtomicI64`] from a raw pointer.
-    ///
-    /// # Safety
-    /// - `ptr` must be non-null, properly 8-byte aligned, and valid for both
-    ///   reads and writes for the entire lifetime `'a`.
-    /// - No non-atomic accesses to the pointed-to memory may race with atomic
-    ///   operations performed through the returned reference during `'a`.
-    #[inline]
-    pub const unsafe fn from_ptr<'a>(ptr: *mut i64) -> &'a Self {
-        unsafe { &*ptr.cast::<Self>() }
-    }
-
-    /// Loads a value from the atomic integer.
-    ///
-    /// # Panics
-    /// Panics if `order` is [`Ordering::Release`] or [`Ordering::AcqRel`].
-    #[inline]
-    pub fn load(&self, order: Ordering) -> i64 {
-        let ord = validate_load_ordering(order);
-        unsafe { __atomic_load_8(self.val.get().cast::<u64>(), ord) as i64 }
-    }
-
-    /// Stores a value into the atomic integer.
-    ///
-    /// # Panics
-    /// Panics if `order` is [`Ordering::Acquire`] or [`Ordering::AcqRel`].
-    #[inline]
-    pub fn store(&self, val: i64, order: Ordering) {
-        let ord = validate_store_ordering(order);
-        unsafe { __atomic_store_8(self.val.get().cast::<u64>(), val as u64, ord) }
-    }
-
-    /// Stores a value into the atomic integer, returning the previous value.
-    #[inline]
-    pub fn swap(&self, val: i64, order: Ordering) -> i64 {
-        let ord = ordering_to_c(order);
-        unsafe { __atomic_exchange_8(self.val.get().cast::<u64>(), val as u64, ord) as i64 }
-    }
-
-    /// Stores a value into the atomic integer if the current value is the same
-    /// as `current`.
-    ///
-    /// Returns `Ok(current)` on success or `Err(actual)` on mismatch without
-    /// inserting any hidden backoff or spin-loop hint.
-    ///
-    /// # Panics
-    /// Panics if `failure` is [`Ordering::Release`] or [`Ordering::AcqRel`].
-    #[inline]
-    pub fn compare_exchange(
-        &self,
-        current: i64,
-        new: i64,
-        success: Ordering,
-        failure: Ordering,
-    ) -> Result<i64, i64> {
-        let success_ord = ordering_to_c(success);
-        let failure_ord = validate_failure_ordering(failure);
-        let mut cur_bits = current as u64;
-        let ok = unsafe {
-            __atomic_compare_exchange_8(
-                self.val.get().cast::<u64>(),
-                &raw mut cur_bits,
-                new as u64,
-                success_ord,
-                failure_ord,
-            )
-        };
-        if ok {
-            Ok(cur_bits as i64)
-        } else {
-            Err(cur_bits as i64)
-        }
-    }
-
-    /// Stores a value into the atomic integer if the current value is the same
-    /// as `current`.
-    ///
-    /// Because this implementation uses a hashed spinlock rather than LL/SC,
-    /// spurious failures do not occur and this delegates directly to
-    /// [`AtomicI64::compare_exchange`].
-    ///
-    /// # Panics
-    /// Panics if `failure` is [`Ordering::Release`] or [`Ordering::AcqRel`].
-    #[inline]
-    pub fn compare_exchange_weak(
-        &self,
-        current: i64,
-        new: i64,
-        success: Ordering,
-        failure: Ordering,
-    ) -> Result<i64, i64> {
-        self.compare_exchange(current, new, success, failure)
-    }
-
-    /// Adds to the current value, returning the previous value (wrapping on
-    /// overflow).
-    #[inline]
-    pub fn fetch_add(&self, val: i64, order: Ordering) -> i64 {
-        let ord = ordering_to_c(order);
-        unsafe { __atomic_fetch_add_8(self.val.get().cast::<u64>(), val as u64, ord) as i64 }
-    }
-
-    /// Subtracts from the current value, returning the previous value (wrapping
-    /// on underflow).
-    #[inline]
-    pub fn fetch_sub(&self, val: i64, order: Ordering) -> i64 {
-        let ord = ordering_to_c(order);
-        unsafe { __atomic_fetch_sub_8(self.val.get().cast::<u64>(), val as u64, ord) as i64 }
-    }
-
-    /// Bitwise "and" with the current value, returning the previous value.
-    #[inline]
-    pub fn fetch_and(&self, val: i64, order: Ordering) -> i64 {
-        let ord = ordering_to_c(order);
-        unsafe { __atomic_fetch_and_8(self.val.get().cast::<u64>(), val as u64, ord) as i64 }
-    }
-
-    /// Bitwise "nand" (`!(prev & val)`) with the current value, returning the
-    /// previous value.
-    #[inline]
-    pub fn fetch_nand(&self, val: i64, order: Ordering) -> i64 {
-        let _ = ordering_to_c(order);
-        let ptr = self.val.get();
-        unsafe {
-            with_critical_section(ptr as usize, || {
-                let prev = ptr.read_volatile();
-                ptr.write_volatile(!(prev & val));
-                prev
-            })
-        }
-    }
-
-    /// Bitwise "or" with the current value, returning the previous value.
-    #[inline]
-    pub fn fetch_or(&self, val: i64, order: Ordering) -> i64 {
-        let ord = ordering_to_c(order);
-        unsafe { __atomic_fetch_or_8(self.val.get().cast::<u64>(), val as u64, ord) as i64 }
-    }
-
-    /// Bitwise "xor" with the current value, returning the previous value.
-    #[inline]
-    pub fn fetch_xor(&self, val: i64, order: Ordering) -> i64 {
-        let ord = ordering_to_c(order);
-        unsafe { __atomic_fetch_xor_8(self.val.get().cast::<u64>(), val as u64, ord) as i64 }
-    }
-
-    /// Stores the signed maximum of the current value and `val`, returning the
-    /// previous value.
-    #[inline]
-    pub fn fetch_max(&self, val: i64, order: Ordering) -> i64 {
-        let _ = ordering_to_c(order);
-        let ptr = self.val.get();
-        unsafe {
-            with_critical_section(ptr as usize, || {
-                let prev = ptr.read_volatile();
-                ptr.write_volatile(prev.max(val));
-                prev
-            })
-        }
-    }
-
-    /// Stores the signed minimum of the current value and `val`, returning the
-    /// previous value.
-    #[inline]
-    pub fn fetch_min(&self, val: i64, order: Ordering) -> i64 {
-        let _ = ordering_to_c(order);
-        let ptr = self.val.get();
-        unsafe {
-            with_critical_section(ptr as usize, || {
-                let prev = ptr.read_volatile();
-                ptr.write_volatile(prev.min(val));
-                prev
-            })
-        }
-    }
-
-    /// Fetches the value, and applies a function to it that returns an optional
-    /// new value. Returns `Ok(previous)` if the update succeeded, or
-    /// `Err(latest)` if `f` returned `None`.
-    ///
-    /// # Panics
-    /// Panics if `fetch_order` is [`Ordering::Release`] or
-    /// [`Ordering::AcqRel`].
-    #[inline]
-    pub fn fetch_update<F>(
-        &self,
-        set_order: Ordering,
-        fetch_order: Ordering,
-        mut f: F,
-    ) -> Result<i64, i64>
-    where
-        F: FnMut(i64) -> Option<i64>,
-    {
-        let mut prev = self.load(fetch_order);
-        while let Some(next) = f(prev) {
-            match self.compare_exchange_weak(prev, next, set_order, fetch_order) {
-                Ok(x) => return Ok(x),
-                Err(next_prev) => prev = next_prev,
+        impl Default for $name {
+            #[inline]
+            fn default() -> Self {
+                Self::new(0)
             }
         }
-        Err(prev)
-    }
+
+        impl From<$int_ty> for $name {
+            #[inline]
+            fn from(v: $int_ty) -> Self {
+                Self::new(v)
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Debug::fmt(&self.load(Ordering::Relaxed), f)
+            }
+        }
+    };
 }
 
-impl Default for AtomicI64 {
-    #[inline]
-    fn default() -> Self {
-        Self::new(0)
-    }
-}
-
-impl From<i64> for AtomicI64 {
-    #[inline]
-    fn from(v: i64) -> Self {
-        Self::new(v)
-    }
-}
-
-impl fmt::Debug for AtomicI64 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.load(Ordering::Relaxed), f)
-    }
-}
+impl_atomic64!(AtomicU64, u64, "An unsigned", "unsigned", "");
+impl_atomic64!(AtomicI64, i64, "A signed", "signed", "signed ");

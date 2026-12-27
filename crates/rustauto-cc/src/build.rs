@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -9,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 use crate::Error;
+use crate::depfile;
 use crate::toolchain::Toolchain;
 
 /// Environment variable set by `cargo-rustauto-cov` to propagate coverage mode
@@ -26,11 +28,24 @@ pub enum CoverageMode {
 
 impl CoverageMode {
     /// Parse a coverage mode environment value (e.g. `RUSTAUTO_COV_MODE=mcdc`).
-    pub fn from_env_value(val: &str) -> Self {
-        if val.trim().eq_ignore_ascii_case("mcdc") {
-            Self::Mcdc
+    ///
+    /// Accepts `mcdc`, `off`, `0`, `false`, `none`, or an empty string (ASCII case-insensitive).
+    /// Returns [`Error::InvalidConfig`] for any unrecognized value.
+    pub fn from_env_value(val: &str) -> Result<Self, Error> {
+        let trimmed = val.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("0")
+            || trimmed.eq_ignore_ascii_case("false")
+            || trimmed.eq_ignore_ascii_case("none")
+        {
+            Ok(Self::Off)
+        } else if trimmed.eq_ignore_ascii_case("mcdc") {
+            Ok(Self::Mcdc)
         } else {
-            Self::Off
+            Err(Error::InvalidConfig(format!(
+                "invalid {ENV_COV_MODE} value '{val}': expected one of 'mcdc', 'off', '0', 'false', 'none', or empty"
+            )))
         }
     }
 }
@@ -54,6 +69,7 @@ struct CompileJob {
     args: Vec<String>,
     input: PathBuf,
     output: PathBuf,
+    depfile: PathBuf,
 }
 
 #[derive(Debug)]
@@ -246,7 +262,8 @@ impl<'a> Build<'a> {
     ///
     /// By default (when unset), `rustauto-cc` wraps compiler invocations with
     /// `rustauto-safety-check` when the binary is found in the toolchain `bin/` directory or
-    /// `RUSTC_WRAPPER` and `RUSTAUTO_SAFETY_CHECK` is not `"0"` or `"false"`, falling back
+    /// `RUSTC_WRAPPER` and `RUSTAUTO_SAFETY_CHECK` is not set to a falsy boolean
+    /// (`"0"`, `"false"`, `"off"`, `"no"`), falling back
     /// to direct `clang`/`clang++` invocation if the wrapper binary is absent.
     /// Calling `.safety_check(true)` requires `rustauto-safety-check` to be present and fails
     /// if it cannot be located. Calling `.safety_check(false)` always invokes `clang`/`clang++`
@@ -289,31 +306,38 @@ impl<'a> Build<'a> {
     }
 
     /// Resolve the active [`CoverageMode`] using an injected environment lookup.
-    pub(crate) fn resolve_coverage_mode_with_env<F>(&self, get_env: &F) -> CoverageMode
+    pub(crate) fn resolve_coverage_mode_with_env<F>(
+        &self,
+        get_env: &F,
+    ) -> Result<CoverageMode, Error>
     where
         F: Fn(&str) -> Option<String>,
     {
         if let Some(explicit) = self.coverage_mode {
-            return explicit;
+            return Ok(explicit);
         }
-        get_env(ENV_COV_MODE)
-            .as_deref()
-            .map(CoverageMode::from_env_value)
-            .unwrap_or(CoverageMode::Off)
+        match get_env(ENV_COV_MODE) {
+            Some(val) => CoverageMode::from_env_value(&val),
+            None => Ok(CoverageMode::Off),
+        }
     }
 
     /// Return the resolved compiler flags for a C or C++ source file (excluding `-c <src> -o <obj>`).
-    pub fn compile_args_for(&self, is_cpp: bool) -> Vec<String> {
+    pub fn compile_args_for(&self, is_cpp: bool) -> Result<Vec<String>, Error> {
         self.compile_args_for_with_env(is_cpp, &|key| env::var(key).ok())
     }
 
     /// Return the resolved compiler flags for a C or C++ source file (excluding `-c <src> -o <obj>`),
     /// using an injected environment lookup for `OPT_LEVEL`, `CARGO_MANIFEST_DIR`, and `RUSTAUTO_COV_MODE`.
-    pub(crate) fn compile_args_for_with_env<F>(&self, is_cpp: bool, get_env: &F) -> Vec<String>
+    pub(crate) fn compile_args_for_with_env<F>(
+        &self,
+        is_cpp: bool,
+        get_env: &F,
+    ) -> Result<Vec<String>, Error>
     where
         F: Fn(&str) -> Option<String>,
     {
-        let cov_mode = self.resolve_coverage_mode_with_env(get_env);
+        let cov_mode = self.resolve_coverage_mode_with_env(get_env)?;
         let mut args = self.toolchain.target().base_clang_args();
         args.push("-ffreestanding".to_string());
         match cov_mode {
@@ -401,7 +425,7 @@ impl<'a> Build<'a> {
             }
         }
         args.extend(self.common_flags.iter().cloned());
-        args
+        Ok(args)
     }
 
     pub(crate) fn resolve_safety_check_bin_with_env<F>(
@@ -417,7 +441,7 @@ impl<'a> Build<'a> {
 
         if self.safety_check.is_none()
             && let Some(val) = get_env("RUSTAUTO_SAFETY_CHECK")
-            && matches!(val.trim().to_ascii_lowercase().as_str(), "0" | "false")
+            && parse_bool_env("RUSTAUTO_SAFETY_CHECK", &val)? == Some(false)
         {
             return Ok(None);
         }
@@ -516,6 +540,7 @@ impl<'a> Build<'a> {
             source,
         })?;
 
+        let mut emitted_paths = BTreeSet::new();
         if self.emit_cargo_directives {
             let _ = writeln!(
                 stdout_out,
@@ -538,10 +563,15 @@ impl<'a> Build<'a> {
             );
             let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed={ENV_COV_MODE}");
             for src in &self.sources {
-                let _ = writeln!(stdout_out, "cargo:rerun-if-changed={}", src.path.display());
+                let p = src.path.display().to_string();
+                emitted_paths.insert(p.clone());
+                let _ = writeln!(stdout_out, "cargo:rerun-if-changed={p}");
             }
             for hdr in &self.headers {
-                let _ = writeln!(stdout_out, "cargo:rerun-if-changed={}", hdr.display());
+                let p = hdr.display().to_string();
+                if emitted_paths.insert(p.clone()) {
+                    let _ = writeln!(stdout_out, "cargo:rerun-if-changed={p}");
+                }
             }
         }
 
@@ -556,12 +586,16 @@ impl<'a> Build<'a> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("obj");
             let obj_path = out_dir.join(format!("{idx:02}_{stem}.o"));
+            let dep_path = out_dir.join(format!("{idx:02}_{stem}.d"));
+            if dep_path.exists() {
+                let _ = fs::remove_file(&dep_path);
+            }
             let (compiler, is_cpp) = match src.lang {
                 SourceLang::C => ("clang", false),
                 SourceLang::Cpp => ("clang++", true),
             };
             let compiler_path = self.toolchain.tool(compiler);
-            let mut args = self.compile_args_for_with_env(is_cpp, &get_env);
+            let mut args = self.compile_args_for_with_env(is_cpp, &get_env)?;
             let program = match &safety_check_bin {
                 Some(wrapper) => {
                     args.insert(0, compiler_path.display().to_string());
@@ -575,6 +609,7 @@ impl<'a> Build<'a> {
                 args,
                 input: src.path.clone(),
                 output: obj_path.clone(),
+                depfile: dep_path,
             });
             objects.push(obj_path);
         }
@@ -590,6 +625,20 @@ impl<'a> Build<'a> {
 
         let outcomes = execute_compile_jobs(&compile_jobs, worker_count);
         flush_outcomes(outcomes, stderr_out)?;
+
+        if self.emit_cargo_directives {
+            let mut discovered_deps = BTreeSet::new();
+            for job in &compile_jobs {
+                for dep in depfile::read_depfile(&job.depfile)? {
+                    if !emitted_paths.contains(&dep) {
+                        discovered_deps.insert(dep);
+                    }
+                }
+            }
+            for dep in discovered_deps {
+                let _ = writeln!(stdout_out, "cargo:rerun-if-changed={dep}");
+            }
+        }
 
         let archive_path = out_dir.join(format!("lib{lib_name}.a"));
         if archive_path.exists() {
@@ -614,6 +663,30 @@ impl<'a> Build<'a> {
         }
 
         Ok(archive_path)
+    }
+}
+
+fn parse_bool_env(var_name: &str, val: &str) -> Result<Option<bool>, Error> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.eq_ignore_ascii_case("1")
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("on")
+        || trimmed.eq_ignore_ascii_case("yes")
+    {
+        Ok(Some(true))
+    } else if trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        Ok(Some(false))
+    } else {
+        Err(Error::InvalidConfig(format!(
+            "invalid {var_name} value '{val}': expected one of '1', 'true', 'on', 'yes', '0', 'false', 'off', 'no'"
+        )))
     }
 }
 
@@ -686,6 +759,9 @@ fn execute_compile_jobs(jobs: &[CompileJob], worker_count: usize) -> Vec<Option<
 fn run_compile_job(job: &CompileJob) -> JobOutcome {
     let output = Command::new(&job.program)
         .args(&job.args)
+        .arg("-MD")
+        .arg("-MF")
+        .arg(&job.depfile)
         .arg("-c")
         .arg(&job.input)
         .arg("-o")

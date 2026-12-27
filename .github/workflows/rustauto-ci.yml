@@ -51,16 +51,18 @@ jobs:
 
       - name: Detect Qualification Trigger
         id: changes
+        env:
+          EVENT_BEFORE: ${{ github.event.before }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" || "${{ github.event_name }}" == "schedule" || "${{ github.ref }}" == refs/tags/v* ]]; then
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" || "${GITHUB_EVENT_NAME}" == "schedule" || "${GITHUB_REF}" == refs/tags/v* ]]; then
             echo "run_qualification=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [[ "${{ github.event_name }}" != "push" ]]; then
+          if [[ "${GITHUB_EVENT_NAME}" != "push" ]]; then
             echo "run_qualification=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          BEFORE="${{ github.event.before }}"
+          BEFORE="${EVENT_BEFORE:-}"
           if [[ -n "${BEFORE}" && "${BEFORE}" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
             DIFF_BASE="${BEFORE}"
           elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
@@ -253,8 +255,9 @@ jobs:
           else
             VERSION="0.4.0"
           fi
-          if [[ -z "${VERSION}" ]]; then
-            echo "ERROR: could not resolve non-empty RUSTAUTO_VERSION from '${GITHUB_REF_NAME}'" >&2
+          VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$'
+          if [[ -z "${VERSION}" || ! "${VERSION}" =~ ${VERSION_RE} ]]; then
+            echo "ERROR: invalid RUSTAUTO_VERSION '${VERSION}' resolved from '${GITHUB_REF_NAME:-}'" >&2
             exit 1
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
@@ -267,7 +270,7 @@ jobs:
 
       - name: Clean-Room Binary Tarball Install & Smoke Test
         run: |
-          bash scripts/test-release-tarball.sh build/release/rustauto-${{ steps.version.outputs.version }}-linux-x86_64-full.tar.gz
+          bash scripts/test-release-tarball.sh "build/release/rustauto-${RUSTAUTO_VERSION}-linux-x86_64-full.tar.gz"
 
       - name: Upload Release & Toolchain Artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -339,8 +342,9 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
-          if [[ -z "${VERSION}" ]]; then
-            echo "ERROR: could not derive release version from tag '${GITHUB_REF_NAME}'" >&2
+          VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$'
+          if [[ -z "${VERSION}" || ! "${VERSION}" =~ ${VERSION_RE} ]]; then
+            echo "ERROR: invalid release version '${VERSION}' derived from tag '${GITHUB_REF_NAME:-}'" >&2
             exit 1
           fi
           TARBALL="artifacts/release/rustauto-${VERSION}-linux-x86_64.tar.gz"

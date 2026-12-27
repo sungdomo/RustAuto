@@ -218,6 +218,8 @@ class LslModel:
 
 
 _SIZE_LITERAL_RE = re.compile(r"(0[xX][0-9a-fA-F]+|\d+)\s*([kKmMgG])?")
+_MAX_SHIFT_BITS = 64
+_MAX_INT_BITS = 256
 
 
 def _parse_single_size_literal(s: str) -> int:
@@ -370,7 +372,18 @@ def _eval_int_expr(expr: str, *, allow_size_suffix: bool = False) -> int:
             right = parse_add()
             if right < 0:
                 raise ValueError(f"Negative shift count in expression: {expr!r}")
-            left = (left << right) if op == "<<" else (left >> right)
+            if right > _MAX_SHIFT_BITS:
+                raise ValueError(
+                    f"Shift count {right} exceeds maximum {_MAX_SHIFT_BITS} in expression: {expr!r}"
+                )
+            if op == "<<":
+                if left != 0 and left.bit_length() + right > _MAX_INT_BITS:
+                    raise ValueError(
+                        f"Integer overflow in shift expression (exceeds {_MAX_INT_BITS} bits): {expr!r}"
+                    )
+                left = left << right
+            else:
+                left = left >> right
         return left
 
     def parse_add() -> int:
@@ -387,7 +400,15 @@ def _eval_int_expr(expr: str, *, allow_size_suffix: bool = False) -> int:
             op = consume()[1]
             right = parse_unary()
             if op == "*":
+                if left != 0 and right != 0 and left.bit_length() + right.bit_length() > _MAX_INT_BITS + 1:
+                    raise ValueError(
+                        f"Integer overflow in multiplication (exceeds {_MAX_INT_BITS} bits): {expr!r}"
+                    )
                 left *= right
+                if left.bit_length() > _MAX_INT_BITS:
+                    raise ValueError(
+                        f"Integer overflow in multiplication (exceeds {_MAX_INT_BITS} bits): {expr!r}"
+                    )
             else:
                 if right == 0:
                     raise ValueError(f"Division by zero in expression: {expr!r}")
@@ -422,13 +443,20 @@ def _eval_int_expr(expr: str, *, allow_size_suffix: bool = False) -> int:
         if t[0] == "NUM":
             raw = consume()[1]
             if allow_size_suffix and raw[-1] in "kKmMgG":
-                return _parse_single_size_literal(raw)
-            clean = raw.rstrip("uUlL")
-            if clean.startswith(("0x", "0X")):
-                return int(clean, 16)
-            if clean.startswith("0") and len(clean) > 1 and all(c in "01234567" for c in clean):
-                return int(clean, 8)
-            return int(clean, 10)
+                val = _parse_single_size_literal(raw)
+            else:
+                clean = raw.rstrip("uUlL")
+                if clean.startswith(("0x", "0X")):
+                    val = int(clean, 16)
+                elif clean.startswith("0") and len(clean) > 1 and all(c in "01234567" for c in clean):
+                    val = int(clean, 8)
+                else:
+                    val = int(clean, 10)
+            if val.bit_length() > _MAX_INT_BITS:
+                raise ValueError(
+                    f"Integer literal exceeds {_MAX_INT_BITS} bits in expression: {expr!r}"
+                )
+            return val
         raise ValueError(f"Unexpected token {t[1]!r} in expression: {expr!r}")
 
     result = parse_ternary()
@@ -668,10 +696,17 @@ class _MacroDef:
     params: list[str] | None = None  # None for object-like macros
 
 
+class _MacroExpansionLimitError(ValueError):
+    """Raised when macro expansion exceeds step or output-size budgets."""
+
+
 class _LslPreprocessor:
     """Line-preserving C preprocessor for TASKING LSL files."""
 
     _MAX_INCLUDE_DEPTH = 64
+    _MAX_MACRO_EXPANSIONS = 10_000
+    _MAX_EXPANDED_LINE_LEN = 65_536
+    _MAX_TOTAL_EXPANDED_CHARS = 4 * 1024 * 1024
 
     def __init__(
         self,
@@ -689,9 +724,24 @@ class _LslPreprocessor:
         self.allow_unsupported = allow_unsupported
         self.diagnostics = diagnostics
         self.macros: dict[str, _MacroDef] = {}
+        self._macro_expansions = 0
+        self._total_expanded_chars = 0
+        self._aborted = False
         if initial_defines:
             for k, v in initial_defines.items():
                 self.macros[k] = _MacroDef(name=k, body=str(v))
+
+    def _abort_macro_limit(self, file_name: str, line: int, message: str) -> None:
+        self.diagnostics.append(
+            Diagnostic(
+                severity="error",
+                file=file_name,
+                line=line,
+                code="macro-limit",
+                message=message,
+            )
+        )
+        self._aborted = True
 
     def _report_unsupported(self, file_name: str, line: int, code: str, message: str) -> None:
         severity = "warning" if self.allow_unsupported else "error"
@@ -802,11 +852,67 @@ class _LslPreprocessor:
             out_lines.append((line, "".join(buf)))
         return out_lines
 
-    def _expand_macros(self, text: str, seen: frozenset[str] = frozenset()) -> str:
+    def _consume_macro_step(self, name: str) -> None:
+        self._macro_expansions += 1
+        if self._macro_expansions > self._MAX_MACRO_EXPANSIONS:
+            raise _MacroExpansionLimitError(
+                f"Macro expansion limit ({self._MAX_MACRO_EXPANSIONS} steps) exceeded while expanding {name!r}"
+            )
+
+    def _substitute_macro_params(
+        self, name: str, body: str, param_map: dict[str, str]
+    ) -> str:
+        running_len = len(body)
+        if running_len > self._MAX_EXPANDED_LINE_LEN:
+            raise _MacroExpansionLimitError(
+                f"Expanded macro {name!r} exceeds maximum line length ({self._MAX_EXPANDED_LINE_LEN} chars)"
+            )
+
+        def _repl(m: re.Match[str]) -> str:
+            nonlocal running_len
+            tok = m.group(0)
+            rep = param_map.get(tok)
+            if rep is None:
+                return tok
+            running_len += len(rep) - len(tok)
+            if running_len > self._MAX_EXPANDED_LINE_LEN:
+                raise _MacroExpansionLimitError(
+                    f"Expanded macro {name!r} exceeds maximum line length ({self._MAX_EXPANDED_LINE_LEN} chars)"
+                )
+            return rep
+
+        return re.sub(r"\b[A-Za-z_][A-Za-z0-9_]*\b", _repl, body)
+
+    def _expand_macros(
+        self,
+        text: str,
+        seen: frozenset[str] = frozenset(),
+        *,
+        _top_level: bool = True,
+    ) -> str:
         """Expand defined macros in text while preserving string literals."""
         if not self.macros:
             return text
+        if len(text) > self._MAX_EXPANDED_LINE_LEN:
+            raise _MacroExpansionLimitError(
+                f"Macro expansion input exceeds maximum line length ({self._MAX_EXPANDED_LINE_LEN} chars)"
+            )
         out: list[str] = []
+        out_len = 0
+
+        def _append(chunk: str) -> None:
+            nonlocal out_len
+            out_len += len(chunk)
+            if out_len > self._MAX_EXPANDED_LINE_LEN:
+                raise _MacroExpansionLimitError(
+                    f"Expanded line exceeds maximum length ({self._MAX_EXPANDED_LINE_LEN} chars)"
+                )
+            if _top_level and self._total_expanded_chars + out_len > self._MAX_TOTAL_EXPANDED_CHARS:
+                raise _MacroExpansionLimitError(
+                    f"Total macro-expanded output exceeds maximum budget ({self._MAX_TOTAL_EXPANDED_CHARS} chars)"
+                )
+            out.append(chunk)
+
         i = 0
         n = len(text)
         while i < n:
@@ -822,7 +928,7 @@ class _LslPreprocessor:
                         i += 1
                         break
                     i += 1
-                out.append(text[start:i])
+                _append(text[start:i])
                 continue
             if ch.isalpha() or ch == "_":
                 start = i
@@ -832,17 +938,22 @@ class _LslPreprocessor:
                 ident = text[start:i]
                 mdef = self.macros.get(ident)
                 if mdef is None or ident in seen:
-                    out.append(ident)
+                    _append(ident)
                     continue
                 if mdef.params is None:
-                    out.append(self._expand_macros(mdef.body, seen | {ident}))
+                    self._consume_macro_step(ident)
+                    _append(
+                        self._expand_macros(
+                            mdef.body, seen | {ident}, _top_level=False
+                        )
+                    )
                     continue
                 # Function-like macro invocation: must be followed by '('
                 j = i
                 while j < n and text[j] in " \t":
                     j += 1
                 if j >= n or text[j] != "(":
-                    out.append(ident)
+                    _append(ident)
                     continue
                 # Parse arguments respecting nested parentheses and strings
                 j += 1
@@ -883,21 +994,27 @@ class _LslPreprocessor:
                         arg_buf.append(c)
                     j += 1
                 if depth != 0 or len(args) != len(mdef.params):
-                    out.append(ident)
+                    _append(ident)
                     continue
                 i = j
-                expanded_args = [self._expand_macros(a, seen) for a in args]
+                self._consume_macro_step(ident)
+                expanded_args = [
+                    self._expand_macros(a, seen, _top_level=False) for a in args
+                ]
                 param_map = dict(zip(mdef.params, expanded_args, strict=True))
-                sub = re.sub(
-                    r"\b[A-Za-z_][A-Za-z0-9_]*\b",
-                    lambda m: param_map.get(m.group(0), m.group(0)),
-                    mdef.body,
-                )
-                out.append(self._expand_macros(sub, seen | {ident}))
+                sub = self._substitute_macro_params(ident, mdef.body, param_map)
+                _append(self._expand_macros(sub, seen | {ident}, _top_level=False))
                 continue
-            out.append(ch)
+            _append(ch)
             i += 1
-        return "".join(out)
+        result = "".join(out)
+        if _top_level:
+            self._total_expanded_chars += len(result)
+            if self._total_expanded_chars > self._MAX_TOTAL_EXPANDED_CHARS:
+                raise _MacroExpansionLimitError(
+                    f"Total macro-expanded output exceeds maximum budget ({self._MAX_TOTAL_EXPANDED_CHARS} chars)"
+                )
+        return result
 
     def _eval_if_expr(self, expr: str, file_name: str, line: int) -> bool:
         """Evaluate a C preprocessor #if / #elif constant expression."""
@@ -922,7 +1039,11 @@ class _LslPreprocessor:
             return False
 
         # Step 2: expand remaining macros
-        step2 = self._expand_macros(step1)
+        try:
+            step2 = self._expand_macros(step1)
+        except _MacroExpansionLimitError as exc:
+            self._abort_macro_limit(file_name, line, str(exc))
+            return False
 
         # Reject undefined function-like calls such as foo(1) or floating-point/string literals
         if re.search(r'"|\'|\b\d+\.\d+', step2) or re.search(r"\b[A-Za-z_][A-Za-z0-9_]*\s*\(", step2):
@@ -958,6 +1079,8 @@ class _LslPreprocessor:
         base_dir: Path | None = None,
         _include_stack: tuple[Path, ...] = (),
     ) -> list[SourceLine]:
+        if self._aborted:
+            return []
         raw_lines = self._strip_comments_preserving_lines(text, file_name)
         out: list[SourceLine] = []
         # Conditional stack entries: (parent_active, branch_taken, current_active, seen_else, start_line)
@@ -975,7 +1098,11 @@ class _LslPreprocessor:
             stripped = line_text.lstrip()
             if not stripped.startswith("#"):
                 if is_active():
-                    expanded = self._expand_macros(line_text)
+                    try:
+                        expanded = self._expand_macros(line_text)
+                    except _MacroExpansionLimitError as exc:
+                        self._abort_macro_limit(file_name, line_no, str(exc))
+                        return []
                     out.append(SourceLine(expanded, file_name, line_no, base_dir))
                 continue
 
@@ -1041,6 +1168,8 @@ class _LslPreprocessor:
             if kw == "if":
                 parent_act = is_active()
                 taken = parent_act and self._eval_if_expr(rest, file_name, line_no)
+                if self._aborted:
+                    return []
                 cond_stack.append([parent_act, taken, taken, False, line_no])
                 continue
 
@@ -1072,6 +1201,8 @@ class _LslPreprocessor:
                 already_taken = bool(frame[1])
                 if parent_act and not already_taken:
                     now_taken = self._eval_if_expr(rest, file_name, line_no)
+                    if self._aborted:
+                        return []
                     frame[1] = now_taken
                     frame[2] = now_taken
                 else:
@@ -1189,7 +1320,11 @@ class _LslPreprocessor:
                 continue
 
             if kw == "include":
-                inc_spec = self._expand_macros(rest).strip()
+                try:
+                    inc_spec = self._expand_macros(rest).strip()
+                except _MacroExpansionLimitError as exc:
+                    self._abort_macro_limit(file_name, line_no, str(exc))
+                    return []
                 im = re.fullmatch(r'"([^"]+)"|<([^>]+)>', inc_spec)
                 if not im:
                     self.diagnostics.append(
@@ -1235,6 +1370,8 @@ class _LslPreprocessor:
                         _include_stack=(*_include_stack, target),
                     )
                 )
+                if self._aborted:
+                    return []
                 continue
 
             if kw == "error":
@@ -4136,6 +4273,73 @@ def run_self_test() -> int:
     assert "*/" not in header_line[2:-2], header_line
     assert "/*" not in header_line[2:-2], header_line
     assert "\nINCLUDE evil2.ld" not in sanitized_ld, sanitized_ld
+
+    # Resource-exhaustion regression checks: cap shift counts and macro expansion budgets.
+    assert _eval_int_expr("1 << 63") == (1 << 63)
+    assert _eval_int_expr("1 << 64") == (1 << 64)
+    assert _eval_int_expr("0 << 64") == 0
+    assert _eval_int_expr("(1 << 63) >> 63") == 1
+    _expect_value_error("excessive left shift in _eval_int_expr", lambda: _eval_int_expr("1 << 100000"))
+    _expect_value_error("excessive zero left shift", lambda: _eval_int_expr("0 << 65"))
+    _expect_value_error("excessive right shift", lambda: _eval_int_expr("1 >> 65"))
+    _expect_value_error("chained shift overflow", lambda: _eval_int_expr("1 << 64 << 64 << 64 << 64 << 64"))
+    _expect_value_error("excessive shift in parse_size", lambda: parse_size("1 << 100000"))
+    _expect_value_error("excessive shift in _parse_mem_ref", lambda: _parse_mem_ref("1 << 100000"))
+
+    try:
+        parse_lsl(
+            "#if (1 << 100000) > 0\n"
+            "memory PFLASH { mau = 8; size = 64k; type = rom; }\n"
+            "#endif\n",
+            source_name="shift_if.lsl",
+        )
+        raise AssertionError("Expected LslParseError for excessive left shift in #if")
+    except LslParseError as exc:
+        assert "shift_if.lsl:1: error: [unsupported-preproc]" in str(exc), str(exc)
+
+    try:
+        parse_lsl(
+            "memory PFLASH { mau = 8; size = 1 << 100000; type = rom; "
+            "map ( dest=bus:tc0:fpi_bus, dest_offset=0x80000000, size=64K ); }\n",
+            source_name="shift_size.lsl",
+        )
+        raise AssertionError("Expected LslParseError for excessive left shift in size")
+    except LslParseError as exc:
+        assert "shift_size.lsl:1: error: [syntax-error]" in str(exc), str(exc)
+
+    # Exponential object-like macro DAG (16-level doubling chain = 65,536 terms)
+    doubling_chain = "#define M0 0\n" + "".join(
+        f"#define M{k} M{k - 1}+M{k - 1}\n" for k in range(1, 17)
+    ) + "#if (M16) == 0\n#endif\n"
+    try:
+        parse_lsl(doubling_chain, source_name="macro_dag.lsl")
+        raise AssertionError("Expected LslParseError for exponential macro DAG")
+    except LslParseError as exc:
+        assert "macro_dag.lsl:18: error: [macro-limit]" in str(exc), str(exc)
+
+    # Nested function-like macro parameter amplification (4^10 terms)
+    nested_fn_macro = (
+        "#define F(x) x x x x\n"
+        "memory RAM { mau = 8; size = F(F(F(F(F(F(F(F(F(F(1)))))))))); type = ram; }\n"
+    )
+    try:
+        parse_lsl(nested_fn_macro, source_name="macro_fn.lsl")
+        raise AssertionError("Expected LslParseError for nested function-like macro bomb")
+    except LslParseError as exc:
+        assert "macro_fn.lsl:2: error: [macro-limit]" in str(exc), str(exc)
+
+    # Valid 64-bit shift and normal macros continue to pass
+    valid_macro_lsl = (
+        "#define SHIFT_SZ (1 << 16)\n"
+        "#define DOUBLE(x) ((x) + (x))\n"
+        "#if (1 << 63) > 0\n"
+        "memory RAM { mau = 8; size = DOUBLE(SHIFT_SZ); type = ram; "
+        "map ( dest=bus:tc0:fpi_bus, dest_offset=0x70000000, size=128K ); }\n"
+        "#endif\n"
+    )
+    valid_macro_model = parse_lsl(valid_macro_lsl, source_name="valid_macro.lsl")
+    assert len(valid_macro_model.memories) == 1
+    assert valid_macro_model.memories[0].size == 131072, valid_macro_model.memories[0].size
 
     if llvm_mc.is_file() and lld.is_file():
         with tempfile.TemporaryDirectory() as td:

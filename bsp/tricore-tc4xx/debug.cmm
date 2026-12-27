@@ -32,7 +32,7 @@ Data.Set D:0x70030000++0x7F %Long 0x0
 ; Load RAM-only ELF into PSPR0/DSPR0 (no PFLASH programming)
 Data.LOAD.Elf "&elf"
 
-; Set breakpoints on entry and _halt
+; Set breakpoints on entry, _halt, and default trap handlers
 IF sYmbol.EXIST(rust_main)
 (
   Break.Set rust_main /Program
@@ -40,6 +40,14 @@ IF sYmbol.EXIST(rust_main)
 IF sYmbol.EXIST(_halt)
 (
   Break.Set _halt /Program
+)
+IF sYmbol.EXIST(_default_trap_handler)
+(
+  Break.Set _default_trap_handler /Program
+)
+IF sYmbol.EXIST(_default_hv_trap_handler)
+(
+  Break.Set _default_hv_trap_handler /Program
 )
 
 ; Open source, TC1.8 registers, call stack, mailbox, and RTT console views

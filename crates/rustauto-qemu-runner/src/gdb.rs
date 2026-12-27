@@ -10,6 +10,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const HIL_MAILBOX_SIZE: usize = 64;
+/// Maximum allowed `p_memsz` for a single `PT_LOAD` segment (64 MiB).
+pub const MAX_LOAD_SEGMENT_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum allowed cumulative `p_memsz` across all `PT_LOAD` segments (64 MiB).
+pub const MAX_TOTAL_LOAD_BYTES: usize = 64 * 1024 * 1024;
 
 const MAILBOX_MAGIC_BASE: u32 = 0x5248_3835; // "RH85"
 const MAILBOX_MAGIC_EXT: u32 = 0x5248_4558; // "RHEX"
@@ -135,36 +139,77 @@ pub fn resolve_gdb_bin(explicit: Option<&str>, arch: Architecture) -> Result<Str
 }
 
 /// Extracts all non-empty `PT_LOAD` segments from an ELF32 image, zero-padding each
-/// segment up to `p_memsz`.
+/// segment up to `p_memsz`, while enforcing per-segment and cumulative size limits.
 pub fn extract_load_segments(elf_bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>, String> {
     let (_hdr, phdrs) = parse_elf32(elf_bytes)?;
-    let mut segments = Vec::new();
-    for ph in phdrs {
-        if ph.p_type != PT_LOAD || ph.p_memsz == 0 {
+    let mut validated: Vec<(u32, &[u8], usize)> = Vec::new();
+    let mut total_memsz: usize = 0;
+
+    for (idx, ph) in phdrs.iter().enumerate() {
+        if ph.p_type != PT_LOAD {
             continue;
         }
         if ph.p_memsz < ph.p_filesz {
-            return Err("PT_LOAD segment has p_memsz < p_filesz".to_string());
+            return Err(format!("PT_LOAD segment {idx} has p_memsz < p_filesz"));
+        }
+        if ph.p_memsz == 0 {
+            continue;
+        }
+        let memsz = ph.p_memsz as usize;
+        if memsz > MAX_LOAD_SEGMENT_BYTES {
+            return Err(format!(
+                "PT_LOAD segment {idx} p_memsz ({memsz} bytes) exceeds per-segment limit ({MAX_LOAD_SEGMENT_BYTES} bytes)"
+            ));
+        }
+        total_memsz = total_memsz.checked_add(memsz).ok_or_else(|| {
+            format!(
+                "PT_LOAD segment {idx} cumulative p_memsz overflow (limit {MAX_TOTAL_LOAD_BYTES} bytes)"
+            )
+        })?;
+        if total_memsz > MAX_TOTAL_LOAD_BYTES {
+            return Err(format!(
+                "PT_LOAD segment {idx} cumulative p_memsz ({total_memsz} bytes) exceeds total limit ({MAX_TOTAL_LOAD_BYTES} bytes)"
+            ));
+        }
+        let last_offset = ph.p_memsz - 1;
+        if ph.p_paddr.checked_add(last_offset).is_none() {
+            return Err(format!(
+                "PT_LOAD segment {idx} physical address wraps 32-bit space (p_paddr=0x{:08x}, p_memsz=0x{:x})",
+                ph.p_paddr, ph.p_memsz
+            ));
+        }
+        if ph.p_vaddr.checked_add(last_offset).is_none() {
+            return Err(format!(
+                "PT_LOAD segment {idx} virtual address wraps 32-bit space (p_vaddr=0x{:08x}, p_memsz=0x{:x})",
+                ph.p_vaddr, ph.p_memsz
+            ));
         }
         let off = ph.p_offset as usize;
         let filesz = ph.p_filesz as usize;
-        let memsz = ph.p_memsz as usize;
         let end = off
             .checked_add(filesz)
-            .ok_or_else(|| "PT_LOAD segment offset overflow".to_string())?;
+            .ok_or_else(|| format!("PT_LOAD segment {idx} offset overflow"))?;
         let payload = elf_bytes
             .get(off..end)
-            .ok_or_else(|| "PT_LOAD segment extends past EOF".to_string())?;
-        let mut data = Vec::with_capacity(memsz);
-        data.extend_from_slice(payload);
-        if memsz > filesz {
-            data.resize(memsz, 0);
-        }
+            .ok_or_else(|| format!("PT_LOAD segment {idx} extends past EOF"))?;
         let load_addr = if ph.p_paddr != 0 {
             ph.p_paddr
         } else {
             ph.p_vaddr
         };
+        validated.push((load_addr, payload, memsz));
+    }
+
+    let mut segments = Vec::with_capacity(validated.len());
+    for (idx, (load_addr, payload, memsz)) in validated.into_iter().enumerate() {
+        let mut data = Vec::new();
+        data.try_reserve_exact(memsz).map_err(|e| {
+            format!("failed to allocate {memsz} bytes for PT_LOAD segment {idx}: {e}")
+        })?;
+        data.extend_from_slice(payload);
+        if memsz > payload.len() {
+            data.resize(memsz, 0);
+        }
         segments.push((load_addr, data));
     }
     Ok(segments)
@@ -366,8 +411,8 @@ pub fn run_elf_gdb(
 ) -> Result<GdbRunReport, String> {
     validate_for_arch(elf_bytes, arch)?;
     let (hdr, _) = parse_elf32(elf_bytes)?;
-    let gdb_bin = resolve_gdb_bin(cfg.gdb_bin.as_deref(), arch)?;
     let segments = extract_load_segments(elf_bytes)?;
+    let gdb_bin = resolve_gdb_bin(cfg.gdb_bin.as_deref(), arch)?;
     let halt_addr = find_symbol_value_elf32(elf_bytes, &cfg.halt_symbol).unwrap_or(None);
     let mb_addr = find_symbol_value_elf32(elf_bytes, "HIL_MAILBOX").unwrap_or(None);
     let ret_reg = return_register_for_arch(arch);
@@ -653,5 +698,316 @@ mod tests {
         assert_eq!(GdbMode::parse("batch").unwrap(), GdbMode::Batch);
         assert_eq!(GdbMode::parse("INTERACTIVE").unwrap(), GdbMode::Interactive);
         assert!(GdbMode::parse("invalid").is_err());
+    }
+
+    struct TestPhdr {
+        p_type: u32,
+        p_offset: u32,
+        p_vaddr: u32,
+        p_paddr: u32,
+        p_filesz: u32,
+        p_memsz: u32,
+        p_flags: u32,
+        p_align: u32,
+    }
+
+    fn build_test_elf32(
+        e_machine: u16,
+        e_entry: u32,
+        phdrs: &[TestPhdr],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let phoff = 52u32;
+        let phentsize = 32u16;
+        let phnum = phdrs.len() as u16;
+        let mut elf = vec![0u8; 52 + phdrs.len() * 32 + payload.len()];
+        elf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        elf[4] = 1; // ELFCLASS32
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&rustauto_elf::ET_EXEC.to_le_bytes());
+        elf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
+        elf[24..28].copy_from_slice(&e_entry.to_le_bytes());
+        elf[28..32].copy_from_slice(&phoff.to_le_bytes());
+        elf[40..42].copy_from_slice(&52u16.to_le_bytes()); // e_ehsize
+        elf[42..44].copy_from_slice(&phentsize.to_le_bytes());
+        elf[44..46].copy_from_slice(&phnum.to_le_bytes());
+
+        for (idx, ph) in phdrs.iter().enumerate() {
+            let base = 52 + idx * 32;
+            elf[base..base + 4].copy_from_slice(&ph.p_type.to_le_bytes());
+            elf[base + 4..base + 8].copy_from_slice(&ph.p_offset.to_le_bytes());
+            elf[base + 8..base + 12].copy_from_slice(&ph.p_vaddr.to_le_bytes());
+            elf[base + 12..base + 16].copy_from_slice(&ph.p_paddr.to_le_bytes());
+            elf[base + 16..base + 20].copy_from_slice(&ph.p_filesz.to_le_bytes());
+            elf[base + 20..base + 24].copy_from_slice(&ph.p_memsz.to_le_bytes());
+            elf[base + 24..base + 28].copy_from_slice(&ph.p_flags.to_le_bytes());
+            elf[base + 28..base + 32].copy_from_slice(&ph.p_align.to_le_bytes());
+        }
+
+        let payload_off = 52 + phdrs.len() * 32;
+        elf[payload_off..payload_off + payload.len()].copy_from_slice(payload);
+        elf
+    }
+
+    #[test]
+    fn extract_load_segments_rejects_single_segment_above_limit() {
+        let oversized = (MAX_LOAD_SEGMENT_BYTES as u32) + 1;
+        let elf = build_test_elf32(
+            rustauto_elf::EM_TRICORE,
+            0x8000_0000,
+            &[TestPhdr {
+                p_type: PT_LOAD,
+                p_offset: 0,
+                p_vaddr: 0x8000_0000,
+                p_paddr: 0x8000_0000,
+                p_filesz: 0,
+                p_memsz: oversized,
+                p_flags: 5,
+                p_align: 4,
+            }],
+            &[],
+        );
+
+        let err = extract_load_segments(&elf).unwrap_err();
+        assert!(
+            err.contains(&oversized.to_string()),
+            "error should include offending size: {err}"
+        );
+        assert!(
+            err.contains(&MAX_LOAD_SEGMENT_BYTES.to_string()),
+            "error should include per-segment limit: {err}"
+        );
+    }
+
+    #[test]
+    fn extract_load_segments_rejects_cumulative_size_above_limit() {
+        let half_plus_one = (MAX_TOTAL_LOAD_BYTES / 2 + 4096) as u32;
+        assert!((half_plus_one as usize) <= MAX_LOAD_SEGMENT_BYTES);
+        let elf = build_test_elf32(
+            rustauto_elf::EM_V800,
+            0xFE00_0000,
+            &[
+                TestPhdr {
+                    p_type: PT_LOAD,
+                    p_offset: 0,
+                    p_vaddr: 0x1000_0000,
+                    p_paddr: 0x1000_0000,
+                    p_filesz: 0,
+                    p_memsz: half_plus_one,
+                    p_flags: 5,
+                    p_align: 4,
+                },
+                TestPhdr {
+                    p_type: PT_LOAD,
+                    p_offset: 0,
+                    p_vaddr: 0x2000_0000,
+                    p_paddr: 0x2000_0000,
+                    p_filesz: 0,
+                    p_memsz: half_plus_one,
+                    p_flags: 6,
+                    p_align: 4,
+                },
+            ],
+            &[],
+        );
+
+        let err = extract_load_segments(&elf).unwrap_err();
+        assert!(
+            err.contains("cumulative"),
+            "error should mention cumulative limit: {err}"
+        );
+        assert!(
+            err.contains(&MAX_TOTAL_LOAD_BYTES.to_string()),
+            "error should include total limit: {err}"
+        );
+    }
+
+    #[test]
+    fn extract_load_segments_rejects_zero_memsz_with_nonzero_filesz() {
+        let elf = build_test_elf32(
+            rustauto_elf::EM_TRICORE,
+            0x8000_0000,
+            &[TestPhdr {
+                p_type: PT_LOAD,
+                p_offset: 84,
+                p_vaddr: 0x8000_0000,
+                p_paddr: 0x8000_0000,
+                p_filesz: 4,
+                p_memsz: 0,
+                p_flags: 5,
+                p_align: 4,
+            }],
+            &[1, 2, 3, 4],
+        );
+
+        let err = extract_load_segments(&elf).unwrap_err();
+        assert!(
+            err.contains("p_memsz < p_filesz"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn extract_load_segments_rejects_32bit_address_wraparound() {
+        let paddr_wrap = build_test_elf32(
+            rustauto_elf::EM_TRICORE,
+            0x8000_0000,
+            &[TestPhdr {
+                p_type: PT_LOAD,
+                p_offset: 0,
+                p_vaddr: 0x8000_0000,
+                p_paddr: 0xFFFF_F000,
+                p_filesz: 0,
+                p_memsz: 0x2000,
+                p_flags: 5,
+                p_align: 4,
+            }],
+            &[],
+        );
+        let err = extract_load_segments(&paddr_wrap).unwrap_err();
+        assert!(
+            err.contains("wraps 32-bit space"),
+            "expected physical wraparound error: {err}"
+        );
+
+        let vaddr_wrap = build_test_elf32(
+            rustauto_elf::EM_V800,
+            0xFE00_0000,
+            &[TestPhdr {
+                p_type: PT_LOAD,
+                p_offset: 0,
+                p_vaddr: 0xFFFF_F000,
+                p_paddr: 0x0000_0000,
+                p_filesz: 0,
+                p_memsz: 0x2000,
+                p_flags: 5,
+                p_align: 4,
+            }],
+            &[],
+        );
+        let err = extract_load_segments(&vaddr_wrap).unwrap_err();
+        assert!(
+            err.contains("wraps 32-bit space"),
+            "expected virtual wraparound error: {err}"
+        );
+
+        // Segment ending exactly at 0xFFFF_FFFF does not wrap and is accepted.
+        let exact_end = build_test_elf32(
+            rustauto_elf::EM_V800,
+            0xFFFF_F000,
+            &[TestPhdr {
+                p_type: PT_LOAD,
+                p_offset: 0,
+                p_vaddr: 0xFFFF_F000,
+                p_paddr: 0xFFFF_F000,
+                p_filesz: 0,
+                p_memsz: 0x1000,
+                p_flags: 5,
+                p_align: 4,
+            }],
+            &[],
+        );
+        let segs = extract_load_segments(&exact_end).unwrap();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].0, 0xFFFF_F000);
+        assert_eq!(segs[0].1.len(), 0x1000);
+    }
+
+    #[test]
+    fn extract_load_segments_accepts_valid_tricore_and_rh850_images() {
+        let tricore_code = [0x00u8, 0x90, 0x00, 0x00];
+        let tricore_elf = build_test_elf32(
+            rustauto_elf::EM_TRICORE,
+            0x8000_0000,
+            &[
+                TestPhdr {
+                    p_type: PT_LOAD,
+                    p_offset: 52 + 2 * 32,
+                    p_vaddr: 0x8000_0000,
+                    p_paddr: 0x8000_0000,
+                    p_filesz: tricore_code.len() as u32,
+                    p_memsz: 16,
+                    p_flags: 5,
+                    p_align: 4,
+                },
+                TestPhdr {
+                    p_type: PT_LOAD,
+                    p_offset: 0,
+                    p_vaddr: 0x7000_0000,
+                    p_paddr: 0x7000_0000,
+                    p_filesz: 0,
+                    p_memsz: 0,
+                    p_flags: 6,
+                    p_align: 4,
+                },
+            ],
+            &tricore_code,
+        );
+        let segs = extract_load_segments(&tricore_elf).unwrap();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].0, 0x8000_0000);
+        assert_eq!(segs[0].1.len(), 16);
+        assert_eq!(&segs[0].1[..4], &tricore_code);
+        assert!(segs[0].1[4..].iter().all(|&b| b == 0));
+
+        let rh850_code = [0x7F, 0x00, 0x00, 0x00];
+        let rh850_elf = build_test_elf32(
+            rustauto_elf::EM_V800,
+            0xFE00_0000,
+            &[TestPhdr {
+                p_type: PT_LOAD,
+                p_offset: 52 + 32,
+                p_vaddr: 0xFE00_0000,
+                p_paddr: 0,
+                p_filesz: rh850_code.len() as u32,
+                p_memsz: 8,
+                p_flags: 5,
+                p_align: 4,
+            }],
+            &rh850_code,
+        );
+        let segs = extract_load_segments(&rh850_elf).unwrap();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].0, 0xFE00_0000);
+        assert_eq!(segs[0].1, vec![0x7F, 0x00, 0x00, 0x00, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn run_elf_gdb_rejects_oversized_segment_before_gdb_or_tempdir() {
+        let elf = build_test_elf32(
+            rustauto_elf::EM_TRICORE,
+            0x8000_0000,
+            &[TestPhdr {
+                p_type: PT_LOAD,
+                p_offset: 0,
+                p_vaddr: 0x8000_0000,
+                p_paddr: 0x8000_0000,
+                p_filesz: 0,
+                p_memsz: 0x0800_0000, // 128 MiB
+                p_flags: 5,
+                p_align: 4,
+            }],
+            &[],
+        );
+        let cfg = GdbConfig {
+            target: "127.0.0.1:2331".to_string(),
+            gdb_bin: Some("/nonexistent/gdb".to_string()),
+            mode: GdbMode::Batch,
+            halt_symbol: "_halt".to_string(),
+            timeout_ms: 1000,
+        };
+        let err = run_elf_gdb(
+            Path::new("oversized.elf"),
+            &elf,
+            Architecture::TriCore,
+            &cfg,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("exceeds per-segment limit"),
+            "expected segment limit error before GDB/tempdir: {err}"
+        );
     }
 }

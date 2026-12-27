@@ -1872,44 +1872,71 @@ pub struct CoverageSummary {
     pub mcdc_pct: f64,
 }
 
+fn is_report_separator_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.len() >= 3 && trimmed.bytes().all(|b| b == b'-')
+}
+
 /// Parse the `TOTAL` summary row from `llvm-cov report --show-mcdc-summary`.
 ///
 /// Standard LLVM 22 `llvm-cov report --show-mcdc-summary` columns are:
 /// `Regions | Missed | Cover | Functions | Missed | Executed | Lines | Missed | Cover | Branches | Missed | Cover | MC/DC Conditions | Missed | Cover`
 pub fn parse_llvm_cov_report(report: &str) -> Result<CoverageSummary, String> {
-    for line in report.lines() {
-        if !line.starts_with("TOTAL") {
-            continue;
-        }
-        let mut pcts: Vec<f64> = Vec::new();
-        for tok in line.split_whitespace() {
-            if let Some(num_s) = tok.strip_suffix('%') {
-                let v = parse_percentage(num_s, "llvm-cov TOTAL percentage")?;
-                pcts.push(v);
+    let has_separator = report.lines().any(is_report_separator_line);
+    let total_line = if has_separator {
+        let mut found = None;
+        for line in report.lines().rev() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if is_report_separator_line(line) {
+                break;
+            }
+            if line.split_whitespace().next() == Some("TOTAL") {
+                found = Some(line);
+                break;
             }
         }
-        if pcts.is_empty() {
-            return Err(format!("TOTAL row has no percentages:\n{report}"));
+        found
+    } else {
+        report
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .filter(|line| line.split_whitespace().next() == Some("TOTAL"))
+    };
+
+    let Some(line) = total_line else {
+        return Err(format!(
+            "could not find TOTAL summary row in llvm-cov report:\n{report}"
+        ));
+    };
+
+    let mut pcts: Vec<f64> = Vec::new();
+    for tok in line.split_whitespace() {
+        if let Some(num_s) = tok.strip_suffix('%') {
+            let v = parse_percentage(num_s, "llvm-cov TOTAL percentage")?;
+            pcts.push(v);
         }
-        let mcdc_pct = *pcts.last().unwrap();
-        let (region_pct, function_pct, line_pct, branch_pct) = if pcts.len() >= 5 {
-            (Some(pcts[0]), Some(pcts[1]), Some(pcts[2]), Some(pcts[3]))
-        } else if pcts.len() == 4 {
-            (Some(pcts[0]), Some(pcts[1]), Some(pcts[2]), None)
-        } else {
-            (None, None, None, None)
-        };
-        return Ok(CoverageSummary {
-            region_pct,
-            function_pct,
-            line_pct,
-            branch_pct,
-            mcdc_pct,
-        });
     }
-    Err(format!(
-        "could not find TOTAL summary row in llvm-cov report:\n{report}"
-    ))
+    if pcts.is_empty() {
+        return Err(format!("TOTAL row has no percentages:\n{report}"));
+    }
+    let mcdc_pct = *pcts.last().unwrap();
+    let (region_pct, function_pct, line_pct, branch_pct) = if pcts.len() >= 5 {
+        (Some(pcts[0]), Some(pcts[1]), Some(pcts[2]), Some(pcts[3]))
+    } else if pcts.len() == 4 {
+        (Some(pcts[0]), Some(pcts[1]), Some(pcts[2]), None)
+    } else {
+        (None, None, None, None)
+    };
+    Ok(CoverageSummary {
+        region_pct,
+        function_pct,
+        line_pct,
+        branch_pct,
+        mcdc_pct,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2573,14 +2600,12 @@ pub fn extract_mapped_c_cpp_files_from_report(raw_report: &str) -> Vec<String> {
     let mut files = Vec::new();
     for line in raw_report.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("Filename")
-            || trimmed.starts_with("TOTAL")
-            || trimmed.starts_with("---")
-        {
+        if trimmed.is_empty() || trimmed.starts_with("---") {
             continue;
         }
         if let Some(first_tok) = trimmed.split_whitespace().next()
+            && first_tok != "Filename"
+            && first_tok != "TOTAL"
             && is_c_cpp_source_path(first_tok)
         {
             files.push(first_tok.to_string());
@@ -3031,6 +3056,80 @@ TOTAL                               7                 0   100.00%           1   
         assert!(!verdict.passed);
         assert_eq!(verdict.failures.len(), 1);
         assert!(verdict.failures[0].contains("66.67%"));
+    }
+
+    #[test]
+    fn parse_llvm_cov_report_ignores_total_prefixed_filenames_and_uses_final_summary_row() {
+        for filename in ["TOTAL_stub.rs", "TOTAL/mod.rs", "TOTAL"] {
+            let report = format!(
+                concat!(
+                    "Filename       Regions Missed Cover Functions Missed Executed Lines Missed Cover Branches Missed Cover MC/DC Conditions Missed Cover\n",
+                    "------------------------------------------------------------------------------------------------------------------------------------\n",
+                    "{filename}  1  0  100.00%  1  0  100.00%  1  0  100.00%  2  0  100.00%  2  0  100.00%\n",
+                    "safety_core.rs 10 5   50.00%  2  0  100.00% 10  5   50.00%  4  2   50.00%  4  2   50.00%\n",
+                    "------------------------------------------------------------------------------------------------------------------------------------\n",
+                    "TOTAL          11 5   54.55%  3  0  100.00% 11  5   54.55%  6  2   66.67%  6  2   66.67%\n",
+                    "\n",
+                    "   \n",
+                ),
+                filename = filename
+            );
+            let sum = parse_llvm_cov_report(&report).unwrap();
+            assert_eq!(sum.region_pct, Some(54.55), "filename={filename}");
+            assert_eq!(sum.function_pct, Some(100.0), "filename={filename}");
+            assert_eq!(sum.line_pct, Some(54.55), "filename={filename}");
+            assert_eq!(sum.branch_pct, Some(66.67), "filename={filename}");
+            assert_eq!(sum.mcdc_pct, 66.67, "filename={filename}");
+
+            let thresholds = ThresholdConfig {
+                min_mcdc: 100.0,
+                min_branch: Some(100.0),
+                min_line: Some(100.0),
+            };
+            let verdict = evaluate_thresholds(&sum, &thresholds);
+            assert!(!verdict.passed, "filename={filename} must not bypass gates");
+            assert_eq!(verdict.failures.len(), 3, "filename={filename}");
+        }
+    }
+
+    #[test]
+    fn parse_llvm_cov_report_fails_closed_without_valid_final_total_row() {
+        // Bare `TOTAL` file row above the last separator with no final summary row.
+        let missing_after_separator = "\
+Filename       Regions Missed Cover
+-----------------------------------
+TOTAL          1  0  100.00%  1  0  100.00%  1  0  100.00%  2  0  100.00%  2  0  100.00%
+-----------------------------------
+
+";
+        assert!(parse_llvm_cov_report(missing_after_separator).is_err());
+
+        // No separator and `TOTAL` is not the last non-empty line.
+        let total_not_last = "\
+TOTAL          1  0  100.00%  1  0  100.00%  1  0  100.00%  2  0  100.00%  2  0  100.00%
+safety_core.rs 10 5   50.00%  2  0  100.00% 10  5   50.00%  4  2   50.00%  4  2   50.00%
+";
+        assert!(parse_llvm_cov_report(total_not_last).is_err());
+
+        // Single-line file starting with TOTAL prefix (not exact token).
+        let prefixed_only = "TOTAL_stub.rs  1  0  100.00%  1  0  100.00%  1  0  100.00%  2  0  100.00%  2  0  100.00%\n";
+        assert!(parse_llvm_cov_report(prefixed_only).is_err());
+    }
+
+    #[test]
+    fn extract_mapped_c_cpp_files_keeps_total_prefixed_c_sources() {
+        let report = "\
+Filename         Regions Missed Cover
+-------------------------------------
+TOTAL_driver.c        10      0 100.00%
+safety_core.rs         5      0 100.00%
+-------------------------------------
+TOTAL                 15      0 100.00%
+";
+        assert_eq!(
+            extract_mapped_c_cpp_files_from_report(report),
+            vec!["TOTAL_driver.c".to_string()]
+        );
     }
 
     #[test]

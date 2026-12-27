@@ -5,9 +5,14 @@
 #   include(rustauto-clang-tidy) # automatically included by tricore/rh850 toolchain files
 #   rustauto_add_clang_tidy(my_firmware.elf
 #     PRESET cpp17
+#     JOBS 4
 #     TEXT "${CMAKE_CURRENT_BINARY_DIR}/my_firmware.clang-tidy.txt"
 #     SARIF "${CMAKE_CURRENT_BINARY_DIR}/my_firmware.clang-tidy.sarif"
 #   )
+
+set(RUSTAUTO_CLANG_TIDY_JOBS "0" CACHE STRING
+  "Default parallel worker count for rustauto_add_clang_tidy (0 = auto, 1 = serial)"
+)
 
 if(NOT DEFINED RUSTAUTO_CLANG_TIDY OR NOT EXISTS "${RUSTAUTO_CLANG_TIDY}")
   set(_ra_tidy_hints "")
@@ -98,7 +103,7 @@ endfunction()
 
 function(rustauto_add_clang_tidy TARGET_NAME)
   set(options NO_WARNINGS_AS_ERRORS NO_POST_BUILD)
-  set(oneValueArgs PRESET CONFIG BUILD_DIR TEXT SARIF HEADER_FILTER)
+  set(oneValueArgs PRESET CONFIG BUILD_DIR TEXT SARIF HEADER_FILTER JOBS)
   set(multiValueArgs SOURCES EXTRA_ARGS)
   cmake_parse_arguments(RACT "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
@@ -115,6 +120,20 @@ function(rustauto_add_clang_tidy TARGET_NAME)
   if(RACT_PRESET AND RACT_CONFIG)
     message(FATAL_ERROR
       "rustauto_add_clang_tidy(${TARGET_NAME}): cannot specify both PRESET and CONFIG."
+    )
+  endif()
+
+  if(DEFINED RACT_JOBS)
+    set(_jobs "${RACT_JOBS}")
+  elseif(DEFINED RUSTAUTO_CLANG_TIDY_JOBS)
+    set(_jobs "${RUSTAUTO_CLANG_TIDY_JOBS}")
+  else()
+    set(_jobs "0")
+  endif()
+  if(NOT "${_jobs}" MATCHES "^[0-9]+$")
+    message(FATAL_ERROR
+      "rustauto_add_clang_tidy(${TARGET_NAME}): invalid JOBS='${_jobs}'. "
+      "Expected a non-negative integer (0 for auto, 1 for serial)."
     )
   endif()
 
@@ -175,6 +194,8 @@ function(rustauto_add_clang_tidy TARGET_NAME)
 
   set_target_properties("${TARGET_NAME}" PROPERTIES EXPORT_COMPILE_COMMANDS ON)
 
+  list(LENGTH _sources _num_sources)
+  set(_use_report_wrapper FALSE)
   if(RACT_TEXT OR RACT_SARIF)
     if(NOT RUSTAUTO_CLANG_TIDY_REPORT OR NOT EXISTS "${RUSTAUTO_CLANG_TIDY_REPORT}")
       message(FATAL_ERROR
@@ -183,11 +204,21 @@ function(rustauto_add_clang_tidy TARGET_NAME)
       )
     endif()
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(_use_report_wrapper TRUE)
+  elseif(_num_sources GREATER 1 AND RUSTAUTO_CLANG_TIDY_REPORT AND EXISTS "${RUSTAUTO_CLANG_TIDY_REPORT}")
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+      set(_use_report_wrapper TRUE)
+    endif()
+  endif()
+
+  if(_use_report_wrapper)
     set(_cmd
       "${Python3_EXECUTABLE}"
       "${RUSTAUTO_CLANG_TIDY_REPORT}"
       "--clang-tidy" "${RUSTAUTO_CLANG_TIDY}"
       "-p" "${_build_dir}"
+      "--jobs" "${_jobs}"
     )
     if(_config_file)
       list(APPEND _cmd "--config-file" "${_config_file}")
