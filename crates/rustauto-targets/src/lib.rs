@@ -1374,6 +1374,35 @@ fn expand_clang_args<S: AsRef<str>>(args: &[S]) -> Result<Vec<String>, String> {
     Ok(expanded)
 }
 
+fn rustc_flag_takes_separate_value(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-L" | "-l"
+            | "--extern"
+            | "--cfg"
+            | "--check-cfg"
+            | "--crate-name"
+            | "--sysroot"
+            | "-A"
+            | "--allow"
+            | "-W"
+            | "--warn"
+            | "--force-warn"
+            | "-D"
+            | "--deny"
+            | "-F"
+            | "--forbid"
+            | "--cap-lints"
+            | "--edition"
+            | "--error-format"
+            | "--color"
+            | "--json"
+            | "--diagnostic-width"
+            | "--remap-path-scope"
+            | "--env-set"
+    )
+}
+
 fn is_query_only_rustc_print(spec: &str) -> bool {
     let kind = spec.split('=').next().unwrap_or(spec);
     matches!(
@@ -1523,27 +1552,36 @@ pub fn validate_rustc_args_detailed<S: AsRef<str>>(
         }
     };
 
+    let mut saw_query_flag = false;
     let mut saw_query_print = false;
     let mut saw_non_query_print = false;
     let mut saw_emit_flag = false;
+    let mut saw_source_input = false;
+    let mut parse_errors: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < expanded_args.len() {
         let arg = expanded_args[i].as_str();
 
         if arg == "--" {
+            if i + 1 < expanded_args.len() {
+                saw_source_input = true;
+            }
             break;
         }
 
-        if matches!(
-            arg,
-            "-vV" | "-V" | "--version" | "-h" | "--help" | "--explain"
-        ) || arg.starts_with("--explain=")
+        if matches!(arg, "-vV" | "-V" | "--version" | "-h" | "--help")
+            || arg.starts_with("--explain=")
         {
-            return ValidationReport::bypassed(CompilerKind::Rustc, config.profile);
-        }
-
-        if arg == "--print" {
+            saw_query_flag = true;
+        } else if arg == "--explain" {
+            if i + 1 < expanded_args.len() {
+                saw_query_flag = true;
+                i += 2;
+                continue;
+            }
+            parse_errors.push(format!("option '{arg}' is missing its required value"));
+        } else if arg == "--print" {
             if let Some(next) = expanded_args.get(i + 1) {
                 if is_query_only_rustc_print(next.as_str()) {
                     saw_query_print = true;
@@ -1553,7 +1591,7 @@ pub fn validate_rustc_args_detailed<S: AsRef<str>>(
                 i += 2;
                 continue;
             }
-            saw_non_query_print = true;
+            parse_errors.push(format!("option '{arg}' is missing its required value"));
         } else if let Some(val) = arg.strip_prefix("--print=") {
             if is_query_only_rustc_print(val) {
                 saw_query_print = true;
@@ -1566,7 +1604,11 @@ pub fn validate_rustc_args_detailed<S: AsRef<str>>(
                 i += 2;
                 continue;
             }
-        } else if arg.starts_with("--emit=") || arg.starts_with("--out-dir=") {
+            parse_errors.push(format!("option '{arg}' is missing its required value"));
+        } else if arg.starts_with("--emit=")
+            || arg.starts_with("--out-dir=")
+            || (arg.starts_with("-o") && arg.len() > 2)
+        {
             saw_emit_flag = true;
         } else if arg == "--target" {
             if let Some(next) = expanded_args.get(i + 1) {
@@ -1574,6 +1616,7 @@ pub fn validate_rustc_args_detailed<S: AsRef<str>>(
                 i += 2;
                 continue;
             }
+            parse_errors.push(format!("option '{arg}' is missing its required value"));
         } else if let Some(val) = arg.strip_prefix("--target=") {
             target = Some(val.to_string());
         } else if arg == "--crate-type" {
@@ -1586,6 +1629,7 @@ pub fn validate_rustc_args_detailed<S: AsRef<str>>(
                 i += 2;
                 continue;
             }
+            parse_errors.push(format!("option '{arg}' is missing its required value"));
         } else if let Some(val) = arg.strip_prefix("--crate-type=") {
             for t in val.split(',') {
                 if !t.is_empty() {
@@ -1598,6 +1642,7 @@ pub fn validate_rustc_args_detailed<S: AsRef<str>>(
                 i += 2;
                 continue;
             }
+            parse_errors.push(format!("option '{arg}' is missing its required value"));
         } else if let Some(opt) = arg.strip_prefix("-C") {
             apply_codegen(opt);
         } else if let Some(opt) = arg.strip_prefix("--codegen=") {
@@ -1621,15 +1666,42 @@ pub fn validate_rustc_args_detailed<S: AsRef<str>>(
                 i += 2;
                 continue;
             }
+            parse_errors.push(format!("option '{arg}' is missing its required value"));
         } else if let Some(val) = arg.strip_prefix("--remap-path-prefix=") {
             remap_path_prefixes.push(val.to_string());
+        } else if rustc_flag_takes_separate_value(arg) {
+            if i + 1 < expanded_args.len() {
+                i += 2;
+                continue;
+            }
+            parse_errors.push(format!("option '{arg}' is missing its required value"));
+        } else if !arg.starts_with('-') {
+            saw_source_input = true;
         }
 
         i += 1;
     }
 
+    if !parse_errors.is_empty() {
+        return ValidationReport {
+            outcome: ValidationOutcome::Passed,
+            compiler_kind: CompilerKind::Rustc,
+            target,
+            safety_profile: config.profile,
+            effective_profile: config.profile.as_str(),
+            validated_flags: Vec::new(),
+            active_opt_outs: Vec::new(),
+            warnings: Vec::new(),
+            errors: parse_errors,
+        };
+    }
+
+    let is_standalone_query = (saw_query_flag || saw_query_print)
+        && !saw_non_query_print
+        && !saw_emit_flag
+        && !saw_source_input;
     let is_proc_macro = !crate_types.is_empty() && crate_types.iter().all(|t| t == "proc-macro");
-    if (saw_query_print && !saw_non_query_print && !saw_emit_flag) || is_proc_macro {
+    if is_standalone_query || is_proc_macro {
         return ValidationReport::bypassed(CompilerKind::Rustc, config.profile);
     }
 
@@ -1831,10 +1903,22 @@ fn clang_flag_takes_separate_value(arg: &str) -> bool {
     matches!(
         arg,
         "-o" | "-I"
+            | "-F"
             | "-isystem"
+            | "-isystem-after"
             | "-iquote"
             | "-idirafter"
+            | "-iprefix"
+            | "-iwithprefix"
+            | "-iwithprefixbefore"
+            | "-iwithsysroot"
+            | "-iframework"
+            | "-iframeworkwithsysroot"
+            | "-ivfsoverlay"
             | "-include"
+            | "--include"
+            | "-include-pch"
+            | "-include-pth"
             | "-imacros"
             | "-D"
             | "-U"
@@ -1844,8 +1928,16 @@ fn clang_flag_takes_separate_value(arg: &str) -> bool {
             | "-MT"
             | "-MQ"
             | "-MJ"
+            | "-dependency-file"
+            | "-serialize-diagnostics"
+            | "--param"
+            | "-target-cpu"
+            | "-working-directory"
+            | "-resource-dir"
             | "-T"
             | "-B"
+            | "-u"
+            | "-z"
             | "-isysroot"
             | "--sysroot"
             | "-Xclang"
@@ -1932,6 +2024,9 @@ pub fn validate_clang_args_detailed<S: AsRef<str>>(
         _ => {}
     };
 
+    let mut saw_query_flag = false;
+    let mut parse_errors: Vec<String> = Vec::new();
+
     let mut i = 0;
     while i < expanded_args.len() {
         let arg = expanded_args[i].as_str();
@@ -1945,27 +2040,18 @@ pub fn validate_clang_args_detailed<S: AsRef<str>>(
 
         if matches!(
             arg,
-            "--version"
-                | "-V"
-                | "-###"
-                | "-h"
-                | "--help"
-                | "-dumpmachine"
-                | "-dumpversion"
-                | "-E"
-                | "-dM"
+            "--version" | "-V" | "-###" | "-h" | "--help" | "-dumpmachine" | "-dumpversion" | "-E"
         ) || arg.starts_with("-print-")
             || arg.starts_with("--print-")
         {
-            return ValidationReport::bypassed(compiler_kind, config.profile);
-        }
-
-        if arg == "--target" || arg == "-target" {
+            saw_query_flag = true;
+        } else if arg == "--target" || arg == "-target" {
             if let Some(next) = expanded_args.get(i + 1) {
                 target = Some(next.clone());
                 i += 2;
                 continue;
             }
+            parse_errors.push(format!("option '{arg}' is missing its required value"));
         } else if let Some(val) = arg.strip_prefix("--target=") {
             target = Some(val.to_string());
         } else if arg == "-x" {
@@ -1974,6 +2060,7 @@ pub fn validate_clang_args_detailed<S: AsRef<str>>(
                 i += 2;
                 continue;
             }
+            parse_errors.push(format!("option '{arg}' is missing its required value"));
         } else if let Some(val) = arg.strip_prefix("-x") {
             explicit_lang = Some(val.to_ascii_lowercase());
         } else if arg == "-c" || arg == "-S" {
@@ -2005,8 +2092,11 @@ pub fn validate_clang_args_detailed<S: AsRef<str>>(
         {
             debuginfo_enabled = true;
         } else if clang_flag_takes_separate_value(arg) {
-            i += 2;
-            continue;
+            if i + 1 < expanded_args.len() {
+                i += 2;
+                continue;
+            }
+            parse_errors.push(format!("option '{arg}' is missing its required value"));
         } else if !arg.starts_with('-') {
             record_positional_source(arg);
         }
@@ -2014,7 +2104,21 @@ pub fn validate_clang_args_detailed<S: AsRef<str>>(
         i += 1;
     }
 
-    if saw_cmake_probe_source && !saw_non_probe_source {
+    if !parse_errors.is_empty() {
+        return ValidationReport {
+            outcome: ValidationOutcome::Passed,
+            compiler_kind,
+            target,
+            safety_profile: config.profile,
+            effective_profile: config.profile.as_str(),
+            validated_flags: Vec::new(),
+            active_opt_outs: Vec::new(),
+            warnings: Vec::new(),
+            errors: parse_errors,
+        };
+    }
+
+    if saw_query_flag || (saw_cmake_probe_source && !saw_non_probe_source) {
         return ValidationReport::bypassed(compiler_kind, config.profile);
     }
 
@@ -4734,5 +4838,301 @@ mod tests {
         assert!(parsed_cache.as_object().is_some());
         assert!(!lock_path.exists());
         assert!(!cache_lock_path.exists());
+    }
+
+    #[test]
+    fn wrapper_consumes_rustc_option_values_before_query_bypass_checks() {
+        let cfg = SafetyCheckConfig::default();
+
+        // Option values matching query flags must be consumed by their preceding option,
+        // never triggering ValidationOutcome::Bypassed.
+        for (flag, val) in [
+            ("-L", "-V"),
+            ("--cfg", "-h"),
+            ("-l", "--version"),
+            ("--extern", "-vV"),
+            ("--crate-name", "--help"),
+            ("--sysroot", "-V"),
+            ("-A", "-h"),
+            ("-W", "-V"),
+            ("-D", "--version"),
+            ("-F", "-h"),
+            ("--cap-lints", "-V"),
+            ("--edition", "-h"),
+            ("--error-format", "-V"),
+            ("--color", "--help"),
+            ("--json", "-V"),
+            ("--diagnostic-width", "-h"),
+            ("--check-cfg", "-V"),
+            ("--remap-path-scope", "-h"),
+        ] {
+            let args = [
+                flag,
+                val,
+                "--target",
+                "tricore-tc162-unknown-none-eabi",
+                "-C",
+                "panic=unwind",
+                "-C",
+                "opt-level=3",
+                "--crate-type",
+                "lib",
+                "lib.rs",
+            ];
+            let report = validate_rustc_args_detailed(&args, &cfg);
+            assert_eq!(
+                report.outcome,
+                ValidationOutcome::Passed,
+                "must not bypass for {flag} {val}"
+            );
+            assert!(
+                report.errors.iter().any(|e| e.contains("panic=abort")),
+                "expected panic=abort error for {flag} {val}, got: {:?}",
+                report.errors
+            );
+            assert!(
+                report.errors.iter().any(|e| e.contains("opt-level=3")),
+                "expected opt-level=3 error for {flag} {val}, got: {:?}",
+                report.errors
+            );
+        }
+
+        // Query flags combined with a safety target and compilation inputs or emit flags
+        // must NOT bypass validation.
+        for bad_args in [
+            vec![
+                "--target",
+                "tricore-tc162-unknown-none-eabi",
+                "-V",
+                "-C",
+                "panic=unwind",
+                "-C",
+                "opt-level=3",
+                "lib.rs",
+            ],
+            vec![
+                "--target=tricore-tc162-unknown-none-eabi",
+                "--help",
+                "--emit=obj",
+                "-C",
+                "opt-level=3",
+            ],
+            vec![
+                "--target=tricore-tc162-unknown-none-eabi",
+                "--explain",
+                "E0382",
+                "-C",
+                "panic=unwind",
+                "-o",
+                "out.o",
+            ],
+            vec![
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-vV",
+                "-oout.o",
+                "-C",
+                "opt-level=3",
+            ],
+        ] {
+            let report = validate_rustc_args_detailed(&bad_args, &cfg);
+            assert_eq!(
+                report.outcome,
+                ValidationOutcome::Passed,
+                "must not bypass for {bad_args:?}"
+            );
+            assert!(
+                !report.errors.is_empty(),
+                "expected validation errors for {bad_args:?}"
+            );
+        }
+
+        // Missing value on value-taking options must fail closed.
+        for missing_val_args in [
+            vec!["-L"],
+            vec!["--cfg"],
+            vec!["--explain"],
+            vec!["--target"],
+            vec!["-C"],
+            vec!["--target=tricore-tc162-unknown-none-eabi", "-L"],
+        ] {
+            let report = validate_rustc_args_detailed(&missing_val_args, &cfg);
+            assert_eq!(
+                report.outcome,
+                ValidationOutcome::Passed,
+                "missing value must fail closed for {missing_val_args:?}"
+            );
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|e| e.contains("missing its required value")),
+                "expected missing value error for {missing_val_args:?}, got: {:?}",
+                report.errors
+            );
+        }
+
+        // Response-file expansion must feed into the same option-value skipping logic.
+        let td = TestTempDir::new("rustc-rsp-option-bypass");
+        let rsp_path = td.write_str(
+            "args.rsp",
+            "-L\n-V\n--target\ntricore-tc162-unknown-none-eabi\n-C\npanic=unwind\n-C\nopt-level=3\nlib.rs\n",
+        );
+        let rsp_arg = format!("@{}", rsp_path.display());
+        let rsp_report = validate_rustc_args_detailed(&[rsp_arg.as_str()], &cfg);
+        assert_eq!(rsp_report.outcome, ValidationOutcome::Passed);
+        assert!(
+            rsp_report.errors.iter().any(|e| e.contains("opt-level=3")),
+            "expected opt-level=3 error from response file, got: {:?}",
+            rsp_report.errors
+        );
+
+        // Legitimate standalone queries and attached option forms must still bypass cleanly.
+        for bypass_args in [
+            vec!["-vV"],
+            vec!["-V"],
+            vec!["--version"],
+            vec!["-h"],
+            vec!["--help"],
+            vec!["--explain", "E0382"],
+            vec!["--explain=E0382"],
+            vec!["--print", "cfg"],
+            vec!["-L/tmp/libs", "-V"],
+        ] {
+            assert_eq!(
+                validate_rustc_args(&bypass_args, &cfg),
+                Ok(ValidationOutcome::Bypassed),
+                "expected bypass for {bypass_args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrapper_consumes_clang_option_values_before_query_bypass_checks() {
+        let cfg = SafetyCheckConfig::default();
+
+        // Option values matching query flags must be consumed by their preceding option,
+        // never triggering ValidationOutcome::Bypassed.
+        for (flag, val) in [
+            ("-F", "-E"),
+            ("--param", "-V"),
+            ("-iprefix", "--version"),
+            ("-iwithprefix", "-h"),
+            ("-iwithprefixbefore", "--help"),
+            ("-iframework", "-E"),
+            ("--include", "-V"),
+            ("-include-pch", "-E"),
+            ("-dependency-file", "-V"),
+            ("-serialize-diagnostics", "-E"),
+            ("-idirafter", "--version"),
+            ("-ivfsoverlay", "-E"),
+            ("-target-cpu", "-V"),
+            ("-working-directory", "-E"),
+            ("-resource-dir", "-V"),
+        ] {
+            let args = [
+                "--target=tricore-unknown-none-eabi",
+                flag,
+                val,
+                "-O3",
+                "-c",
+                "test.c",
+                "-o",
+                "test.o",
+            ];
+            let report = validate_clang_args_detailed(CompilerKind::ClangC, &args, &cfg);
+            assert_eq!(
+                report.outcome,
+                ValidationOutcome::Passed,
+                "must not bypass for {flag} {val}"
+            );
+            assert!(
+                report.errors.iter().any(|e| e.contains("-O3")),
+                "expected -O3 error for {flag} {val}, got: {:?}",
+                report.errors
+            );
+        }
+
+        // Bare -dM without -E still compiles in Clang and must not bypass validation.
+        let bare_dm = [
+            "--target=tricore-unknown-none-eabi",
+            "-dM",
+            "-O3",
+            "-c",
+            "test.c",
+            "-o",
+            "test.o",
+        ];
+        let dm_report = validate_clang_args_detailed(CompilerKind::ClangC, &bare_dm, &cfg);
+        assert_eq!(dm_report.outcome, ValidationOutcome::Passed);
+        assert!(
+            dm_report.errors.iter().any(|e| e.contains("-O3")),
+            "expected -O3 error for bare -dM, got: {:?}",
+            dm_report.errors
+        );
+
+        // Missing value on value-taking options must fail closed.
+        for missing_val_args in [
+            vec!["-F"],
+            vec!["--param"],
+            vec!["--target"],
+            vec!["-x"],
+            vec!["--target=tricore-unknown-none-eabi", "-include-pch"],
+            vec!["--version", "-F"],
+        ] {
+            let report =
+                validate_clang_args_detailed(CompilerKind::ClangC, &missing_val_args, &cfg);
+            assert_eq!(
+                report.outcome,
+                ValidationOutcome::Passed,
+                "missing value must fail closed for {missing_val_args:?}"
+            );
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|e| e.contains("missing its required value")),
+                "expected missing value error for {missing_val_args:?}, got: {:?}",
+                report.errors
+            );
+        }
+
+        // Response-file expansion must feed into the same option-value skipping logic.
+        let td = TestTempDir::new("clang-rsp-option-bypass");
+        let rsp_path = td.write_str(
+            "clang.rsp",
+            "--target=tricore-unknown-none-eabi -F -E -O3 -c test.c -o test.o\n",
+        );
+        let rsp_arg = format!("@{}", rsp_path.display());
+        let rsp_report =
+            validate_clang_args_detailed(CompilerKind::ClangC, &[rsp_arg.as_str()], &cfg);
+        assert_eq!(rsp_report.outcome, ValidationOutcome::Passed);
+        assert!(
+            rsp_report.errors.iter().any(|e| e.contains("-O3")),
+            "expected -O3 error from response file, got: {:?}",
+            rsp_report.errors
+        );
+
+        // Legitimate queries and attached option forms must continue to bypass cleanly.
+        for bypass_args in [
+            vec!["--version"],
+            vec!["-E", "-dM", "-x", "c", "/dev/null"],
+            vec![
+                "--target=tricore-unknown-none-eabi",
+                "-E",
+                "-dM",
+                "-x",
+                "c",
+                "/dev/null",
+            ],
+            vec!["-F/tmp/frameworks", "-E", "test.c"],
+            vec!["--param=foo=1", "--version"],
+        ] {
+            let report = validate_clang_args_detailed(CompilerKind::ClangC, &bypass_args, &cfg);
+            assert_eq!(
+                report.outcome,
+                ValidationOutcome::Bypassed,
+                "expected bypass for {bypass_args:?}"
+            );
+        }
     }
 }
