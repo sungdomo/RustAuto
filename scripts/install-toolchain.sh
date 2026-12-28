@@ -13,6 +13,60 @@ ACTION_SET=0
 ACTION_ARG=""
 STAGE_DIR=""
 
+RUSTAUTO_CLI_BINS=(
+  rustauto-self-test
+  rustauto-safety-check
+  rustauto-stack-analyzer
+  cargo-rustauto-cov
+  cargo-rustauto-new
+  rustauto-runner
+)
+
+REQUIRED_TOOLCHAIN_BINS=(
+  rustc
+  cargo
+  llvm-profdata
+  llvm-cov
+  "${RUSTAUTO_CLI_BINS[@]}"
+  clangd
+  clang-tidy
+  clippy-driver
+  cargo-clippy
+  rustfmt
+  cargo-fmt
+  rust-analyzer-proc-macro-srv
+)
+
+HELPER_SCRIPTS=(
+  lsl-to-ld.py
+  cargo-stack-check.sh
+  verify-tricore-flash-elf.py
+  clang-tidy-report.py
+)
+
+HELPER_MODULES=(
+  elf32_util.py
+)
+
+SHARE_ASSET_DIRS=(
+  bsp
+  cmake
+  qualification
+)
+
+COMPANION_CRATES=(
+  rustauto-cc
+  rustauto-bmhd
+  rustauto-profile
+)
+
+OPTIONAL_SYSROOT_RLIBS=(
+  librustauto_atomic64.rlib
+  librustauto_rh850.rlib
+  librustauto_tricore.rlib
+  libprofiler_builtins.rlib
+)
+
 usage() {
   cat <<EOF
 Usage: $0 [options]
@@ -688,6 +742,114 @@ resolve_real_cargo() {
   return 1
 }
 
+validate_toolchain_layout() {
+  local bin_dir="$1"
+  local scripts_dir="$2"
+  local mode="$3"
+  local tool helper helper_mod
+
+  for tool in "${REQUIRED_TOOLCHAIN_BINS[@]}"; do
+    if [[ ! -x "${bin_dir}/${tool}" ]]; then
+      if [[ "${mode}" == "prebuilt" ]]; then
+        if [[ "${tool}" == "rustc" ]]; then
+          echo "ERROR: prebuilt rustc not found at ${bin_dir}/rustc." >&2
+          echo "This archive does not appear to contain the binary toolchain (use the full *-full.tar.gz release archive)." >&2
+          echo "Target prefix '${PREFIX}' was not modified." >&2
+        else
+          echo "ERROR: prebuilt ${tool} not found or not executable at ${bin_dir}/${tool}." >&2
+          echo "Target prefix '${PREFIX}' was not modified." >&2
+        fi
+      else
+        echo "ERROR: staged binary ${bin_dir}/${tool} is missing or not executable; target prefix '${PREFIX}' was not modified." >&2
+      fi
+      exit 1
+    fi
+  done
+
+  for helper in "${HELPER_SCRIPTS[@]}"; do
+    if [[ ! -x "${scripts_dir}/${helper}" ]]; then
+      if [[ "${mode}" == "prebuilt" ]]; then
+        echo "ERROR: helper script ${scripts_dir}/${helper} not found or not executable." >&2
+        echo "Target prefix '${PREFIX}' was not modified." >&2
+      else
+        echo "ERROR: staged helper ${scripts_dir}/${helper} is missing or not executable; target prefix '${PREFIX}' was not modified." >&2
+      fi
+      exit 1
+    fi
+  done
+
+  for helper_mod in "${HELPER_MODULES[@]}"; do
+    if [[ ! -f "${scripts_dir}/${helper_mod}" ]]; then
+      if [[ "${mode}" == "prebuilt" ]]; then
+        echo "ERROR: helper module ${scripts_dir}/${helper_mod} not found." >&2
+        echo "Target prefix '${PREFIX}' was not modified." >&2
+      else
+        echo "ERROR: staged helper module ${scripts_dir}/${helper_mod} is missing; target prefix '${PREFIX}' was not modified." >&2
+      fi
+      exit 1
+    fi
+  done
+}
+
+stage_archive_extras() {
+  local dest_dir="$1"
+  local helper helper_mod asset_dir companion_crate
+  local share_dir="${dest_dir}/share/rustauto"
+
+  mkdir -p "${dest_dir}/scripts"
+  for helper in "${HELPER_SCRIPTS[@]}"; do
+    if [[ ! -x "${dest_dir}/scripts/${helper}" ]]; then
+      cp -pf "${ROOT_DIR}/scripts/${helper}" "${dest_dir}/scripts/${helper}"
+    fi
+  done
+  for helper_mod in "${HELPER_MODULES[@]}"; do
+    if [[ ! -f "${dest_dir}/scripts/${helper_mod}" ]]; then
+      cp -pf "${ROOT_DIR}/scripts/${helper_mod}" "${dest_dir}/scripts/${helper_mod}"
+    fi
+  done
+
+  if [[ -f "${BUILD_METADATA_FILE}" && ! -f "${dest_dir}/BUILD_METADATA.txt" ]]; then
+    cp -pf "${BUILD_METADATA_FILE}" "${dest_dir}/BUILD_METADATA.txt"
+  fi
+  if [[ -f "${ROOT_DIR}/SBOM.spdx.json" && ! -f "${dest_dir}/SBOM.spdx.json" ]]; then
+    cp -pf "${ROOT_DIR}/SBOM.spdx.json" "${dest_dir}/SBOM.spdx.json"
+  fi
+
+  mkdir -p "${share_dir}/crates"
+  for asset_dir in "${SHARE_ASSET_DIRS[@]}"; do
+    if [[ ! -d "${share_dir}/${asset_dir}" && -d "${ROOT_DIR}/${asset_dir}" ]]; then
+      cp -a "${ROOT_DIR}/${asset_dir}" "${share_dir}/${asset_dir}"
+    fi
+  done
+  for companion_crate in "${COMPANION_CRATES[@]}"; do
+    if [[ ! -d "${share_dir}/crates/${companion_crate}" && -d "${ROOT_DIR}/crates/${companion_crate}" ]]; then
+      cp -a "${ROOT_DIR}/crates/${companion_crate}" "${share_dir}/crates/${companion_crate}"
+      rm -rf "${share_dir}/crates/${companion_crate}/target"
+    fi
+  done
+}
+
+extract_toolchain_manifest() {
+  local src_manifest="$1"
+  local dst_manifest="$2"
+  local fallback_on_empty="${3:-0}"
+  local tmp_manifest="${dst_manifest}.tmp.$$"
+
+  sed -n 's|^\([0-9a-fA-F]\{64\}[[:space:]][[:space:]*]\)\./toolchain/|\1./|p' "${src_manifest}" > "${tmp_manifest}"
+  if [[ -s "${tmp_manifest}" ]]; then
+    mv -f "${tmp_manifest}" "${dst_manifest}"
+    return 0
+  fi
+
+  rm -f "${tmp_manifest}"
+  if (( fallback_on_empty == 1 )); then
+    cp -pf "${src_manifest}" "${dst_manifest}"
+    return 0
+  fi
+
+  return 1
+}
+
 install_from_archive() {
   if [[ ! -f "${MANIFEST_FILE}" || ! -s "${MANIFEST_FILE}" ]]; then
     echo "ERROR: ${MANIFEST_FILE} not found or empty; cannot verify release archive integrity." >&2
@@ -731,74 +893,12 @@ install_from_archive() {
     trap - RETURN
   fi
 
-  if [[ ! -x "${PREBUILT_DIR}/bin/rustc" ]]; then
-    echo "ERROR: prebuilt rustc not found at ${PREBUILT_DIR}/bin/rustc." >&2
-    echo "This archive does not appear to contain the binary toolchain (use the full *-full.tar.gz release archive)." >&2
-    echo "Target prefix '${PREFIX}' was not modified." >&2
-    exit 1
-  fi
-  for tool in \
-    cargo llvm-profdata llvm-cov \
-    rustauto-self-test rustauto-safety-check rustauto-stack-analyzer \
-    cargo-rustauto-cov cargo-rustauto-new rustauto-runner \
-    clangd clang-tidy clippy-driver cargo-clippy rustfmt cargo-fmt rust-analyzer-proc-macro-srv; do
-    if [[ ! -x "${PREBUILT_DIR}/bin/${tool}" ]]; then
-      echo "ERROR: prebuilt ${tool} not found or not executable at ${PREBUILT_DIR}/bin/${tool}." >&2
-      echo "Target prefix '${PREFIX}' was not modified." >&2
-      exit 1
-    fi
-  done
-  for helper in lsl-to-ld.py cargo-stack-check.sh verify-tricore-flash-elf.py clang-tidy-report.py; do
-    if [[ ! -x "${ROOT_DIR}/scripts/${helper}" ]]; then
-      echo "ERROR: helper script ${ROOT_DIR}/scripts/${helper} not found or not executable." >&2
-      echo "Target prefix '${PREFIX}' was not modified." >&2
-      exit 1
-    fi
-  done
-  if [[ ! -f "${ROOT_DIR}/scripts/elf32_util.py" ]]; then
-    echo "ERROR: helper module ${ROOT_DIR}/scripts/elf32_util.py not found." >&2
-    echo "Target prefix '${PREFIX}' was not modified." >&2
-    exit 1
-  fi
+  validate_toolchain_layout "${PREBUILT_DIR}/bin" "${ROOT_DIR}/scripts" "prebuilt"
 
   if [[ "${PREFIX}" == "${resolved_src}" ]]; then
     echo "[install-toolchain] Using prebuilt toolchain in place at ${PREFIX}"
-    mkdir -p "${PREFIX}/scripts"
-    for helper in lsl-to-ld.py cargo-stack-check.sh verify-tricore-flash-elf.py clang-tidy-report.py; do
-      if [[ ! -x "${PREFIX}/scripts/${helper}" ]]; then
-        cp -pf "${ROOT_DIR}/scripts/${helper}" "${PREFIX}/scripts/${helper}"
-      fi
-    done
-    if [[ ! -f "${PREFIX}/scripts/elf32_util.py" ]]; then
-      cp -pf "${ROOT_DIR}/scripts/elf32_util.py" "${PREFIX}/scripts/elf32_util.py"
-    fi
-    if [[ -f "${BUILD_METADATA_FILE}" && ! -f "${PREFIX}/BUILD_METADATA.txt" ]]; then
-      cp -pf "${BUILD_METADATA_FILE}" "${PREFIX}/BUILD_METADATA.txt"
-    fi
-    if [[ -f "${ROOT_DIR}/SBOM.spdx.json" && ! -f "${PREFIX}/SBOM.spdx.json" ]]; then
-      cp -pf "${ROOT_DIR}/SBOM.spdx.json" "${PREFIX}/SBOM.spdx.json"
-    fi
-    local share_dir="${PREFIX}/share/rustauto"
-    mkdir -p "${share_dir}/crates"
-    for asset_dir in bsp cmake qualification; do
-      if [[ ! -d "${share_dir}/${asset_dir}" && -d "${ROOT_DIR}/${asset_dir}" ]]; then
-        cp -a "${ROOT_DIR}/${asset_dir}" "${share_dir}/${asset_dir}"
-      fi
-    done
-    for companion_crate in rustauto-cc rustauto-bmhd rustauto-profile; do
-      if [[ ! -d "${share_dir}/crates/${companion_crate}" && -d "${ROOT_DIR}/crates/${companion_crate}" ]]; then
-        cp -a "${ROOT_DIR}/crates/${companion_crate}" "${share_dir}/crates/${companion_crate}"
-        rm -rf "${share_dir}/crates/${companion_crate}/target"
-      fi
-    done
-    local prefix_manifest="${PREFIX}/MANIFEST.sha256"
-    sed -n 's|^\([0-9a-fA-F]\{64\}[[:space:]][[:space:]*]\)\./toolchain/|\1./|p' "${MANIFEST_FILE}" > "${prefix_manifest}.tmp.$$"
-    if [[ -s "${prefix_manifest}.tmp.$$" ]]; then
-      mv -f "${prefix_manifest}.tmp.$$" "${prefix_manifest}"
-    else
-      rm -f "${prefix_manifest}.tmp.$$"
-      cp -pf "${MANIFEST_FILE}" "${prefix_manifest}"
-    fi
+    stage_archive_extras "${PREFIX}"
+    extract_toolchain_manifest "${MANIFEST_FILE}" "${PREFIX}/MANIFEST.sha256" 1
   else
     local parent_dir
     parent_dir="$(dirname "${PREFIX}")"
@@ -807,71 +907,20 @@ install_from_archive() {
     STAGE_DIR="$(mktemp -d "${parent_dir}/.rustauto-stage.XXXXXX")"
     cp -a "${PREBUILT_DIR}/." "${STAGE_DIR}/"
 
-    mkdir -p "${STAGE_DIR}/scripts"
-    for helper in lsl-to-ld.py cargo-stack-check.sh verify-tricore-flash-elf.py clang-tidy-report.py; do
-      if [[ ! -x "${STAGE_DIR}/scripts/${helper}" ]]; then
-        cp -pf "${ROOT_DIR}/scripts/${helper}" "${STAGE_DIR}/scripts/${helper}"
-      fi
-    done
-    if [[ ! -f "${STAGE_DIR}/scripts/elf32_util.py" ]]; then
-      cp -pf "${ROOT_DIR}/scripts/elf32_util.py" "${STAGE_DIR}/scripts/elf32_util.py"
-    fi
-
-    if [[ -f "${BUILD_METADATA_FILE}" && ! -f "${STAGE_DIR}/BUILD_METADATA.txt" ]]; then
-      cp -pf "${BUILD_METADATA_FILE}" "${STAGE_DIR}/BUILD_METADATA.txt"
-    fi
-    if [[ -f "${ROOT_DIR}/SBOM.spdx.json" && ! -f "${STAGE_DIR}/SBOM.spdx.json" ]]; then
-      cp -pf "${ROOT_DIR}/SBOM.spdx.json" "${STAGE_DIR}/SBOM.spdx.json"
-    fi
-    local share_dir="${STAGE_DIR}/share/rustauto"
-    mkdir -p "${share_dir}/crates"
-    for asset_dir in bsp cmake qualification; do
-      if [[ ! -d "${share_dir}/${asset_dir}" && -d "${ROOT_DIR}/${asset_dir}" ]]; then
-        cp -a "${ROOT_DIR}/${asset_dir}" "${share_dir}/${asset_dir}"
-      fi
-    done
-    for companion_crate in rustauto-cc rustauto-bmhd rustauto-profile; do
-      if [[ ! -d "${share_dir}/crates/${companion_crate}" && -d "${ROOT_DIR}/crates/${companion_crate}" ]]; then
-        cp -a "${ROOT_DIR}/crates/${companion_crate}" "${share_dir}/crates/${companion_crate}"
-        rm -rf "${share_dir}/crates/${companion_crate}/target"
-      fi
-    done
+    stage_archive_extras "${STAGE_DIR}"
 
     local stage_manifest="${STAGE_DIR}/MANIFEST.sha256"
-    sed -n 's|^\([0-9a-fA-F]\{64\}[[:space:]][[:space:]*]\)\./toolchain/|\1./|p' "${MANIFEST_FILE}" > "${stage_manifest}.tmp.$$"
-    if [[ -s "${stage_manifest}.tmp.$$" ]]; then
-      mv -f "${stage_manifest}.tmp.$$" "${stage_manifest}"
-      echo "[install-toolchain] Verifying staged toolchain checksums (${stage_manifest})..."
-      if ! verify_sha256_manifest_parallel "${STAGE_DIR}" "${stage_manifest}"; then
-        echo "ERROR: staged toolchain verification failed in ${STAGE_DIR}; target prefix '${PREFIX}' was not modified." >&2
-        exit 1
-      fi
-    else
-      rm -f "${stage_manifest}.tmp.$$"
+    if ! extract_toolchain_manifest "${MANIFEST_FILE}" "${stage_manifest}" 0; then
       echo "ERROR: ${MANIFEST_FILE} contains no ./toolchain/ checksum entries; refusing to skip staging verification." >&2
       exit 1
     fi
-
-    for tool in \
-      rustc cargo llvm-profdata llvm-cov \
-      rustauto-self-test rustauto-safety-check rustauto-stack-analyzer \
-      cargo-rustauto-cov cargo-rustauto-new rustauto-runner \
-      clangd clang-tidy clippy-driver cargo-clippy rustfmt cargo-fmt rust-analyzer-proc-macro-srv; do
-      if [[ ! -x "${STAGE_DIR}/bin/${tool}" ]]; then
-        echo "ERROR: staged binary ${STAGE_DIR}/bin/${tool} is missing or not executable; target prefix '${PREFIX}' was not modified." >&2
-        exit 1
-      fi
-    done
-    for helper in lsl-to-ld.py cargo-stack-check.sh verify-tricore-flash-elf.py clang-tidy-report.py; do
-      if [[ ! -x "${STAGE_DIR}/scripts/${helper}" ]]; then
-        echo "ERROR: staged helper ${STAGE_DIR}/scripts/${helper} is missing or not executable; target prefix '${PREFIX}' was not modified." >&2
-        exit 1
-      fi
-    done
-    if [[ ! -f "${STAGE_DIR}/scripts/elf32_util.py" ]]; then
-      echo "ERROR: staged helper module ${STAGE_DIR}/scripts/elf32_util.py is missing; target prefix '${PREFIX}' was not modified." >&2
+    echo "[install-toolchain] Verifying staged toolchain checksums (${stage_manifest})..."
+    if ! verify_sha256_manifest_parallel "${STAGE_DIR}" "${stage_manifest}"; then
+      echo "ERROR: staged toolchain verification failed in ${STAGE_DIR}; target prefix '${PREFIX}' was not modified." >&2
       exit 1
     fi
+
+    validate_toolchain_layout "${STAGE_DIR}/bin" "${STAGE_DIR}/scripts" "staged"
 
     if [[ -e "${PREFIX}" || -L "${PREFIX}" ]]; then
       local backup_root
@@ -1017,7 +1066,7 @@ install_from_source_tree() {
   if [[ ! -x "${ROOT_DIR}/target/release/rustauto-runner" && ! -x "${ROOT_DIR}/target/debug/rustauto-runner" ]]; then
     env -u RUSTC "${cargo_src}" build --offline --release --manifest-path "${ROOT_DIR}/Cargo.toml" -p rustauto-qemu-runner --bin rustauto-runner
   fi
-  for tool in rustauto-self-test rustauto-safety-check rustauto-stack-analyzer cargo-rustauto-cov cargo-rustauto-new rustauto-runner; do
+  for tool in "${RUSTAUTO_CLI_BINS[@]}"; do
     if [[ -x "${ROOT_DIR}/target/release/${tool}" ]]; then
       copy_if_newer "${ROOT_DIR}/target/release/${tool}" "${PREFIX}/bin/${tool}"
     elif [[ -x "${ROOT_DIR}/target/debug/${tool}" ]]; then
@@ -1027,18 +1076,20 @@ install_from_source_tree() {
       exit 1
     fi
   done
-  for helper in lsl-to-ld.py cargo-stack-check.sh verify-tricore-flash-elf.py clang-tidy-report.py; do
+  for helper in "${HELPER_SCRIPTS[@]}"; do
     if [[ ! -x "${ROOT_DIR}/scripts/${helper}" ]]; then
       echo "ERROR: helper script ${ROOT_DIR}/scripts/${helper} not found or not executable." >&2
       exit 1
     fi
     copy_if_newer "${ROOT_DIR}/scripts/${helper}" "${PREFIX}/scripts/${helper}"
   done
-  if [[ ! -f "${ROOT_DIR}/scripts/elf32_util.py" ]]; then
-    echo "ERROR: helper module ${ROOT_DIR}/scripts/elf32_util.py not found." >&2
-    exit 1
-  fi
-  copy_if_newer "${ROOT_DIR}/scripts/elf32_util.py" "${PREFIX}/scripts/elf32_util.py"
+  for helper_mod in "${HELPER_MODULES[@]}"; do
+    if [[ ! -f "${ROOT_DIR}/scripts/${helper_mod}" ]]; then
+      echo "ERROR: helper module ${ROOT_DIR}/scripts/${helper_mod} not found." >&2
+      exit 1
+    fi
+    copy_if_newer "${ROOT_DIR}/scripts/${helper_mod}" "${PREFIX}/scripts/${helper_mod}"
+  done
   if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/lld" ]]; then
     copy_deref_if_newer "${ROOT_DIR}/build/llvm-rustc/bin/lld" "${PREFIX}/bin/lld"
     ensure_symlink "lld" "${PREFIX}/bin/ld.lld"
@@ -1084,18 +1135,11 @@ install_from_source_tree() {
       fi
       copy_if_newer "${src_dir}/${lib}" "${dst_dir}/${lib}"
     done
-    if [[ -f "${src_dir}/librustauto_atomic64.rlib" ]]; then
-      copy_if_newer "${src_dir}/librustauto_atomic64.rlib" "${dst_dir}/librustauto_atomic64.rlib"
-    fi
-    if [[ -f "${src_dir}/librustauto_rh850.rlib" ]]; then
-      copy_if_newer "${src_dir}/librustauto_rh850.rlib" "${dst_dir}/librustauto_rh850.rlib"
-    fi
-    if [[ -f "${src_dir}/librustauto_tricore.rlib" ]]; then
-      copy_if_newer "${src_dir}/librustauto_tricore.rlib" "${dst_dir}/librustauto_tricore.rlib"
-    fi
-    if [[ -f "${src_dir}/libprofiler_builtins.rlib" ]]; then
-      copy_if_newer "${src_dir}/libprofiler_builtins.rlib" "${dst_dir}/libprofiler_builtins.rlib"
-    fi
+    for opt_lib in "${OPTIONAL_SYSROOT_RLIBS[@]}"; do
+      if [[ -f "${src_dir}/${opt_lib}" ]]; then
+        copy_if_newer "${src_dir}/${opt_lib}" "${dst_dir}/${opt_lib}"
+      fi
+    done
 
     mc_extra_flags=()
     rt_sub=""
@@ -1206,12 +1250,12 @@ install_from_source_tree() {
 
   local share_dir="${PREFIX}/share/rustauto"
   mkdir -p "${share_dir}/crates"
-  for asset_dir in bsp cmake qualification; do
+  for asset_dir in "${SHARE_ASSET_DIRS[@]}"; do
     if [[ -d "${ROOT_DIR}/${asset_dir}" ]]; then
       sync_dir_incremental "${ROOT_DIR}/${asset_dir}" "${share_dir}/${asset_dir}" 1
     fi
   done
-  for companion_crate in rustauto-cc rustauto-bmhd rustauto-profile; do
+  for companion_crate in "${COMPANION_CRATES[@]}"; do
     if [[ -d "${ROOT_DIR}/crates/${companion_crate}" ]]; then
       sync_dir_incremental "${ROOT_DIR}/crates/${companion_crate}" "${share_dir}/crates/${companion_crate}" 2
     fi
