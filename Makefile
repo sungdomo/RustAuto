@@ -186,8 +186,9 @@ test-python-host: ## Run offline Python unittest suites (ELF32, HIL helpers, QEM
 	python3 -m unittest tests/test_release_packaging.py
 	python3 -m unittest tests/test_ccrh_multilib_config.py
 
-test: test-c-runtime-host test-python-host ## Run host C runtime, Python unit, Cargo workspace, flash-ELF, CLI contract, and startup parity tests
+test: test-c-runtime-host test-python-host ## Run host C runtime, Python unit, Cargo workspace, rustauto-atomic64 host, flash-ELF, CLI contract, and startup parity tests
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) test --workspace
+	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) test --manifest-path crates/rustauto-atomic64/Cargo.toml
 	python3 scripts/verify-tricore-flash-elf.py --self-test
 	python3 scripts/test_cli_contracts.py
 	python3 scripts/test_ci_cache_stamps.py
