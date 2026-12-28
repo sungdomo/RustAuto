@@ -843,8 +843,12 @@ MatchResult TriCoreAsmParser::match4Op(SMLoc IDLoc, StringRef Mnemonic,
                     immOp(Imm));
   if (Op1.isDataReg() && Op2.isDataReg() && Op3.evalConstImm(Imm) &&
       (Mnemonic == "sh" || Mnemonic == "sha" || Mnemonic == "and" ||
-       Mnemonic == "or" || Mnemonic == "xor")) {
-    bool IsSigned = (Mnemonic == "sh" || Mnemonic == "sha");
+       Mnemonic == "or" || Mnemonic == "xor" || Mnemonic == "eq" ||
+       Mnemonic == "ne" || Mnemonic == "lt" || Mnemonic == "lt.u" ||
+       Mnemonic == "ge" || Mnemonic == "ge.u")) {
+    bool IsSigned = (Mnemonic == "sh" || Mnemonic == "sha" ||
+                     Mnemonic == "eq" || Mnemonic == "ne" ||
+                     Mnemonic == "lt" || Mnemonic == "ge");
     if (IsSigned ? !isInt<9>(Imm) : !isUInt<9>(Imm))
       return error(Op3.getStartLoc(),
                    IsSigned ? "expected 9-bit signed immediate"
@@ -855,6 +859,12 @@ MatchResult TriCoreAsmParser::match4Op(SMLoc IDLoc, StringRef Mnemonic,
                        .Case("and", TriCore::AND32_ri)
                        .Case("or", TriCore::OR32_ri)
                        .Case("xor", TriCore::XOR32_ri)
+                       .Case("eq", TriCore::EQ32_ri)
+                       .Case("ne", TriCore::NE32_ri)
+                       .Case("lt", TriCore::LT32_ri)
+                       .Case("lt.u", TriCore::LTU32_ri)
+                       .Case("ge", TriCore::GE32_ri)
+                       .Case("ge.u", TriCore::GEU32_ri)
                        .Default(0);
     return emitInst(Inst, Opc, regOp(Op1), regOp(Op2), immOp(Imm));
   }
@@ -934,6 +944,8 @@ MatchResult TriCoreAsmParser::match4Op(SMLoc IDLoc, StringRef Mnemonic,
                        .Case("ne", TriCore::NE32_rr)
                        .Case("lt", TriCore::LT32_rr)
                        .Case("lt.u", TriCore::LTU32_rr)
+                       .Case("ge", TriCore::GE32_rr)
+                       .Case("ge.u", TriCore::GEU32_rr)
                        .Default(0);
     if (!Opc && HasFPU) {
       if (HasTC18) {

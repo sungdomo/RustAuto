@@ -40,6 +40,15 @@ public:
     return false;
   }
 
+  bool SelectBool01(SDValue N, SDValue &Out) {
+    if (N.getOpcode() == TriCoreISD::SETCC ||
+        CurDAG->MaskedValueIsZero(N, APInt::getBitsSetFrom(32, 1))) {
+      Out = N;
+      return true;
+    }
+    return false;
+  }
+
   bool SelectFIAddr(SDValue Addr, SDValue &Base, SDValue &Offset,
                     bool AllowSimm16 = false) {
     auto fitsOffset = [AllowSimm16](int64_t Imm) {
@@ -876,6 +885,59 @@ public:
           cast<ConstantSDNode>(N->getOperand(0))->getZExtValue());
       SDValue LHS = N->getOperand(1);
       SDValue RHS = N->getOperand(2);
+      if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+        int64_t SImm = CN->getSExtValue();
+        uint64_t UImm = CN->getZExtValue();
+        unsigned ImmOpc = 0;
+        uint64_t ImmVal = 0;
+        switch (CC) {
+        case ISD::SETEQ:
+          if (isInt<9>(SImm)) {
+            ImmOpc = TriCore::EQ32_ri;
+            ImmVal = static_cast<uint64_t>(SImm);
+          }
+          break;
+        case ISD::SETNE:
+          if (isInt<9>(SImm)) {
+            ImmOpc = TriCore::NE32_ri;
+            ImmVal = static_cast<uint64_t>(SImm);
+          }
+          break;
+        case ISD::SETLT:
+          if (isInt<9>(SImm)) {
+            ImmOpc = TriCore::LT32_ri;
+            ImmVal = static_cast<uint64_t>(SImm);
+          }
+          break;
+        case ISD::SETGE:
+          if (isInt<9>(SImm)) {
+            ImmOpc = TriCore::GE32_ri;
+            ImmVal = static_cast<uint64_t>(SImm);
+          }
+          break;
+        case ISD::SETULT:
+          if (isUInt<9>(UImm)) {
+            ImmOpc = TriCore::LTU32_ri;
+            ImmVal = UImm;
+          }
+          break;
+        case ISD::SETUGE:
+          if (isUInt<9>(UImm)) {
+            ImmOpc = TriCore::GEU32_ri;
+            ImmVal = UImm;
+          }
+          break;
+        default:
+          break;
+        }
+        if (ImmOpc) {
+          ReplaceNode(
+              N, CurDAG->getMachineNode(
+                     ImmOpc, dl, MVT::i32, LHS,
+                     CurDAG->getTargetConstant(ImmVal, dl, MVT::i32)));
+          return;
+        }
+      }
       unsigned Opc = 0;
       switch (CC) {
       case ISD::SETEQ:
@@ -887,8 +949,14 @@ public:
       case ISD::SETLT:
         Opc = TriCore::LT32_rr;
         break;
+      case ISD::SETGE:
+        Opc = TriCore::GE32_rr;
+        break;
       case ISD::SETULT:
         Opc = TriCore::LTU32_rr;
+        break;
+      case ISD::SETUGE:
+        Opc = TriCore::GEU32_rr;
         break;
       default:
         llvm_unreachable("Unsupported TriCore SETCC condition code");

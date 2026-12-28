@@ -17,12 +17,12 @@ define i32 @f32_fcmp_oeq(float %a, float %b) {
 ; TC49X-LABEL: f32_fcmp_oeq:
 ; TC49X: cmp.f d{{[0-9]+}}, d4, d5
 ; TC49X: and d{{[0-9]+}}, d{{[0-9]+}}, 2
-; TC49X: ne d2, d{{[0-9]+}}, d{{[0-9]+}}
+; TC49X: ne d2, d{{[0-9]+}}, 0
 ; TC49X: ret
 ; TC37X-LABEL: f32_fcmp_oeq:
 ; TC37X: cmp.f d{{[0-9]+}}, d4, d5
 ; TC37X: and d{{[0-9]+}}, d{{[0-9]+}}, 2
-; TC37X: ne d2, d{{[0-9]+}}, d{{[0-9]+}}
+; TC37X: ne d2, d{{[0-9]+}}, 0
 ; TC37X: ret
 
 define i32 @f32_fcmp_olt(float %a, float %b) {
@@ -34,7 +34,7 @@ define i32 @f32_fcmp_olt(float %a, float %b) {
 ; TC49X-LABEL: f32_fcmp_olt:
 ; TC49X: cmp.f d{{[0-9]+}}, d4, d5
 ; TC49X: and d{{[0-9]+}}, d{{[0-9]+}}, 1
-; TC49X: ne d2, d{{[0-9]+}}, d{{[0-9]+}}
+; TC49X: ne d2, d{{[0-9]+}}, 0
 ; TC49X: ret
 
 define i32 @f32_fcmp_oge(float %a, float %b) {
@@ -46,7 +46,7 @@ define i32 @f32_fcmp_oge(float %a, float %b) {
 ; TC49X-LABEL: f32_fcmp_oge:
 ; TC49X: cmp.f d{{[0-9]+}}, d4, d5
 ; TC49X: and d{{[0-9]+}}, d{{[0-9]+}}, 6
-; TC49X: ne d2, d{{[0-9]+}}, d{{[0-9]+}}
+; TC49X: ne d2, d{{[0-9]+}}, 0
 ; TC49X: ret
 
 define i32 @f32_fcmp_ord(float %a, float %b) {
@@ -58,7 +58,7 @@ define i32 @f32_fcmp_ord(float %a, float %b) {
 ; TC49X-LABEL: f32_fcmp_ord:
 ; TC49X: cmp.f d{{[0-9]+}}, d4, d5
 ; TC49X: and d{{[0-9]+}}, d{{[0-9]+}}, 7
-; TC49X: ne d2, d{{[0-9]+}}, d{{[0-9]+}}
+; TC49X: ne d2, d{{[0-9]+}}, 0
 ; TC49X: ret
 
 define i32 @f32_fcmp_uno(float %a, float %b) {
@@ -70,7 +70,7 @@ define i32 @f32_fcmp_uno(float %a, float %b) {
 ; TC49X-LABEL: f32_fcmp_uno:
 ; TC49X: cmp.f d{{[0-9]+}}, d4, d5
 ; TC49X: and d{{[0-9]+}}, d{{[0-9]+}}, 8
-; TC49X: ne d2, d{{[0-9]+}}, d{{[0-9]+}}
+; TC49X: ne d2, d{{[0-9]+}}, 0
 ; TC49X: ret
 
 define i32 @f32_fcmp_ueq(float %a, float %b) {
@@ -82,7 +82,7 @@ define i32 @f32_fcmp_ueq(float %a, float %b) {
 ; TC49X-LABEL: f32_fcmp_ueq:
 ; TC49X: cmp.f d{{[0-9]+}}, d4, d5
 ; TC49X: and d{{[0-9]+}}, d{{[0-9]+}}, 10
-; TC49X: ne d2, d{{[0-9]+}}, d{{[0-9]+}}
+; TC49X: ne d2, d{{[0-9]+}}, 0
 ; TC49X: ret
 
 define i32 @f32_fcmp_une(float %a, float %b) {
@@ -94,7 +94,7 @@ define i32 @f32_fcmp_une(float %a, float %b) {
 ; TC49X-LABEL: f32_fcmp_une:
 ; TC49X: cmp.f d{{[0-9]+}}, d4, d5
 ; TC49X: and d{{[0-9]+}}, d{{[0-9]+}}, 13
-; TC49X: ne d2, d{{[0-9]+}}, d{{[0-9]+}}
+; TC49X: ne d2, d{{[0-9]+}}, 0
 ; TC49X: ret
 
 define i32 @f32_fcmp_false(float %a, float %b) {
@@ -166,7 +166,7 @@ define i32 @f64_fcmp_oeq(double %a, double %b) {
 ; TC49X-LABEL: f64_fcmp_oeq:
 ; TC49X: cmp.df d{{[0-9]+}}, e4, e6
 ; TC49X: and d{{[0-9]+}}, d{{[0-9]+}}, 2
-; TC49X: ne d2, d{{[0-9]+}}, d{{[0-9]+}}
+; TC49X: ne d2, d{{[0-9]+}}, 0
 ; TC49X: ret
 ; TC37X-LABEL: f64_fcmp_oeq:
 ; TC37X-NOT: cmp.df
@@ -182,7 +182,7 @@ define i32 @f64_fcmp_olt(double %a, double %b) {
 ; TC49X-LABEL: f64_fcmp_olt:
 ; TC49X: cmp.df d{{[0-9]+}}, e4, e6
 ; TC49X: and d{{[0-9]+}}, d{{[0-9]+}}, 1
-; TC49X: ne d2, d{{[0-9]+}}, d{{[0-9]+}}
+; TC49X: ne d2, d{{[0-9]+}}, 0
 ; TC49X: ret
 
 define i32 @f64_fcmp_oge(double %a, double %b) {
@@ -194,7 +194,7 @@ define i32 @f64_fcmp_oge(double %a, double %b) {
 ; TC49X-LABEL: f64_fcmp_oge:
 ; TC49X: cmp.df d{{[0-9]+}}, e4, e6
 ; TC49X: and d{{[0-9]+}}, d{{[0-9]+}}, 6
-; TC49X: ne d2, d{{[0-9]+}}, d{{[0-9]+}}
+; TC49X: ne d2, d{{[0-9]+}}, 0
 ; TC49X: ret
 
 define i32 @f64_fcmp_ord(double %a, double %b) {
@@ -206,7 +206,7 @@ define i32 @f64_fcmp_ord(double %a, double %b) {
 ; TC49X-LABEL: f64_fcmp_ord:
 ; TC49X: cmp.df d{{[0-9]+}}, e4, e6
 ; TC49X: and d{{[0-9]+}}, d{{[0-9]+}}, 7
-; TC49X: ne d2, d{{[0-9]+}}, d{{[0-9]+}}
+; TC49X: ne d2, d{{[0-9]+}}, 0
 ; TC49X: ret
 
 define i32 @f64_fcmp_uno(double %a, double %b) {
@@ -218,7 +218,7 @@ define i32 @f64_fcmp_uno(double %a, double %b) {
 ; TC49X-LABEL: f64_fcmp_uno:
 ; TC49X: cmp.df d{{[0-9]+}}, e4, e6
 ; TC49X: and d{{[0-9]+}}, d{{[0-9]+}}, 8
-; TC49X: ne d2, d{{[0-9]+}}, d{{[0-9]+}}
+; TC49X: ne d2, d{{[0-9]+}}, 0
 ; TC49X: ret
 
 define i32 @f64_fcmp_ueq(double %a, double %b) {
@@ -230,7 +230,7 @@ define i32 @f64_fcmp_ueq(double %a, double %b) {
 ; TC49X-LABEL: f64_fcmp_ueq:
 ; TC49X: cmp.df d{{[0-9]+}}, e4, e6
 ; TC49X: and d{{[0-9]+}}, d{{[0-9]+}}, 10
-; TC49X: ne d2, d{{[0-9]+}}, d{{[0-9]+}}
+; TC49X: ne d2, d{{[0-9]+}}, 0
 ; TC49X: ret
 
 define i32 @f64_fcmp_une(double %a, double %b) {
@@ -242,7 +242,7 @@ define i32 @f64_fcmp_une(double %a, double %b) {
 ; TC49X-LABEL: f64_fcmp_une:
 ; TC49X: cmp.df d{{[0-9]+}}, e4, e6
 ; TC49X: and d{{[0-9]+}}, d{{[0-9]+}}, 13
-; TC49X: ne d2, d{{[0-9]+}}, d{{[0-9]+}}
+; TC49X: ne d2, d{{[0-9]+}}, 0
 ; TC49X: ret
 
 define i32 @f64_fcmp_false(double %a, double %b) {

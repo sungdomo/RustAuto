@@ -1008,48 +1008,68 @@ SDValue TriCoreTargetLowering::LowerSETCC(SDValue Op, SelectionDAG &DAG) const {
   if (LHS.getValueType() == MVT::f64)
     return LowerFPSETCC(TriCoreISD::DFCMP, LHS, RHS, CC, VT, dl, DAG);
 
-  bool Invert = false;
   switch (CC) {
   case ISD::SETEQ:
   case ISD::SETNE:
   case ISD::SETLT:
   case ISD::SETULT:
+  case ISD::SETGE:
+  case ISD::SETUGE:
     break;
   case ISD::SETGT:
+    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+      int64_t Next = CN->getSExtValue() + 1;
+      if (isInt<9>(Next)) {
+        RHS = DAG.getConstant(static_cast<uint32_t>(Next), dl, MVT::i32);
+        CC = ISD::SETGE;
+        break;
+      }
+    }
     std::swap(LHS, RHS);
     CC = ISD::SETLT;
     break;
   case ISD::SETUGT:
+    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+      uint64_t Next = CN->getZExtValue() + 1;
+      if (isUInt<9>(Next)) {
+        RHS = DAG.getConstant(Next, dl, MVT::i32);
+        CC = ISD::SETUGE;
+        break;
+      }
+    }
     std::swap(LHS, RHS);
     CC = ISD::SETULT;
-    break;
-  case ISD::SETGE:
-    CC = ISD::SETLT;
-    Invert = true;
-    break;
-  case ISD::SETUGE:
-    CC = ISD::SETULT;
-    Invert = true;
     break;
   case ISD::SETLE:
+    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+      int64_t Next = CN->getSExtValue() + 1;
+      if (isInt<9>(Next)) {
+        RHS = DAG.getConstant(static_cast<uint32_t>(Next), dl, MVT::i32);
+        CC = ISD::SETLT;
+        break;
+      }
+    }
     std::swap(LHS, RHS);
-    CC = ISD::SETLT;
-    Invert = true;
+    CC = ISD::SETGE;
     break;
   case ISD::SETULE:
+    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+      uint64_t Next = CN->getZExtValue() + 1;
+      if (isUInt<9>(Next)) {
+        RHS = DAG.getConstant(Next, dl, MVT::i32);
+        CC = ISD::SETULT;
+        break;
+      }
+    }
     std::swap(LHS, RHS);
-    CC = ISD::SETULT;
-    Invert = true;
+    CC = ISD::SETUGE;
     break;
   default:
     llvm_unreachable("Unsupported SETCC condition code in TriCore");
   }
 
-  SDValue Res = DAG.getNode(TriCoreISD::SETCC, dl, VT,
-                            DAG.getConstant(CC, dl, MVT::i32), LHS, RHS);
-  if (Invert)
-    Res = DAG.getNode(ISD::XOR, dl, VT, Res, DAG.getConstant(1, dl, VT));
-  return Res;
+  return DAG.getNode(TriCoreISD::SETCC, dl, VT,
+                     DAG.getConstant(CC, dl, MVT::i32), LHS, RHS);
 }
 
 SDValue TriCoreTargetLowering::LowerFormalArguments(
