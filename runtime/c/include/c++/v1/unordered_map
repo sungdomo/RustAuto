@@ -1,0 +1,331 @@
+#ifndef _RUSTAUTO_CXX_UNORDERED_MAP
+#define _RUSTAUTO_CXX_UNORDERED_MAP
+
+#include <cstddef>
+#include <exception>
+#include <functional>
+#include <initializer_list>
+#include <new>
+#include <type_traits>
+#include <utility>
+
+namespace std {
+
+template <typename Key, typename T, typename Hash = hash<Key>, typename KeyEqual = equal_to<Key>>
+class unordered_map {
+public:
+  using key_type = Key;
+  using mapped_type = T;
+  using value_type = pair<const Key, T>;
+  using size_type = size_t;
+  using difference_type = ptrdiff_t;
+  using hasher = Hash;
+  using key_equal = KeyEqual;
+
+private:
+  struct Node {
+    value_type kv;
+    size_t hval;
+    Node *next;
+
+    template <typename... Args>
+    explicit Node(size_t hv, Args &&...args) : kv(std::forward<Args>(args)...), hval(hv), next(nullptr) {}
+  };
+
+  Node **buckets_ = nullptr;
+  size_t bucket_count_ = 0u;
+  size_t size_ = 0u;
+  Hash hasher_{};
+  KeyEqual eq_{};
+
+  void alloc_buckets(size_t count) {
+    buckets_ = static_cast<Node **>(::operator new(count * sizeof(Node *)));
+    for (size_t i = 0u; i < count; ++i)
+      buckets_[i] = nullptr;
+    bucket_count_ = count;
+  }
+
+  void ensure_capacity(size_t needed) {
+    if (bucket_count_ == 0u) {
+      size_t nb = 8u;
+      while (nb * 3u < needed * 4u)
+        nb *= 2u;
+      alloc_buckets(nb);
+      return;
+    }
+    if (needed * 4u > bucket_count_ * 3u)
+      rehash(bucket_count_ * 2u);
+  }
+
+  Node *find_node(const Key &k, size_t *out_bucket = nullptr) const {
+    if (bucket_count_ == 0u)
+      return nullptr;
+    size_t hv = hasher_(k);
+    size_t b = hv & (bucket_count_ - 1u);
+    if (out_bucket)
+      *out_bucket = b;
+    for (Node *n = buckets_[b]; n; n = n->next) {
+      if (n->hval == hv && eq_(n->kv.first, k))
+        return n;
+    }
+    return nullptr;
+  }
+
+public:
+  template <bool IsConst>
+  class iter_impl {
+    friend class unordered_map;
+    using MapPtr = conditional_t<IsConst, const unordered_map *, unordered_map *>;
+    using NodePtr = conditional_t<IsConst, const Node *, Node *>;
+    MapPtr map_ = nullptr;
+    size_t bucket_ = 0u;
+    NodePtr node_ = nullptr;
+
+    void advance_to_next_bucket() noexcept {
+      while (!node_ && map_ && bucket_ < map_->bucket_count_) {
+        node_ = map_->buckets_[bucket_];
+        if (!node_)
+          ++bucket_;
+      }
+    }
+
+  public:
+    using value_type = conditional_t<IsConst, const unordered_map::value_type, unordered_map::value_type>;
+    using difference_type = ptrdiff_t;
+    using reference = value_type &;
+    using pointer = value_type *;
+
+    iter_impl() noexcept = default;
+    iter_impl(MapPtr m, size_t b, NodePtr n) noexcept : map_(m), bucket_(b), node_(n) {
+      if (!node_)
+        advance_to_next_bucket();
+    }
+
+    template <bool B = IsConst, typename = enable_if_t<B>>
+    iter_impl(const iter_impl<false> &other) noexcept
+        : map_(other.map_), bucket_(other.bucket_), node_(other.node_) {}
+
+    reference operator*() const noexcept { return node_->kv; }
+    pointer operator->() const noexcept { return &node_->kv; }
+
+    iter_impl &operator++() noexcept {
+      if (node_) {
+        node_ = node_->next;
+        if (!node_) {
+          ++bucket_;
+          advance_to_next_bucket();
+        }
+      }
+      return *this;
+    }
+    iter_impl operator++(int) noexcept {
+      iter_impl t = *this;
+      ++(*this);
+      return t;
+    }
+
+    bool operator==(const iter_impl &rhs) const noexcept { return node_ == rhs.node_; }
+    bool operator!=(const iter_impl &rhs) const noexcept { return node_ != rhs.node_; }
+  };
+
+  using iterator = iter_impl<false>;
+  using const_iterator = iter_impl<true>;
+
+  unordered_map() = default;
+
+  unordered_map(initializer_list<value_type> init) {
+    reserve(init.size());
+    for (const auto &kv : init)
+      insert(kv);
+  }
+
+  unordered_map(const unordered_map &other) : hasher_(other.hasher_), eq_(other.eq_) {
+    reserve(other.size_);
+    for (const auto &kv : other)
+      insert(kv);
+  }
+
+  unordered_map(unordered_map &&other) noexcept
+      : buckets_(other.buckets_),
+        bucket_count_(other.bucket_count_),
+        size_(other.size_),
+        hasher_(std::move(other.hasher_)),
+        eq_(std::move(other.eq_)) {
+    other.buckets_ = nullptr;
+    other.bucket_count_ = 0u;
+    other.size_ = 0u;
+  }
+
+  ~unordered_map() {
+    clear();
+    ::operator delete(buckets_);
+  }
+
+  unordered_map &operator=(const unordered_map &other) {
+    if (this != &other) {
+      unordered_map tmp(other);
+      swap(tmp);
+    }
+    return *this;
+  }
+
+  unordered_map &operator=(unordered_map &&other) noexcept {
+    if (this != &other) {
+      clear();
+      ::operator delete(buckets_);
+      buckets_ = other.buckets_;
+      bucket_count_ = other.bucket_count_;
+      size_ = other.size_;
+      hasher_ = std::move(other.hasher_);
+      eq_ = std::move(other.eq_);
+      other.buckets_ = nullptr;
+      other.bucket_count_ = 0u;
+      other.size_ = 0u;
+    }
+    return *this;
+  }
+
+  iterator begin() noexcept { return iterator(this, 0u, nullptr); }
+  const_iterator begin() const noexcept { return const_iterator(this, 0u, nullptr); }
+  iterator end() noexcept { return iterator(this, bucket_count_, nullptr); }
+  const_iterator end() const noexcept { return const_iterator(this, bucket_count_, nullptr); }
+
+  bool empty() const noexcept { return size_ == 0u; }
+  size_t size() const noexcept { return size_; }
+  size_t bucket_count() const noexcept { return bucket_count_; }
+
+  void clear() noexcept {
+    for (size_t i = 0u; i < bucket_count_; ++i) {
+      Node *cur = buckets_[i];
+      while (cur) {
+        Node *nxt = cur->next;
+        delete cur;
+        cur = nxt;
+      }
+      buckets_[i] = nullptr;
+    }
+    size_ = 0u;
+  }
+
+  void rehash(size_t count) {
+    size_t nb = 8u;
+    while (nb < count)
+      nb *= 2u;
+    Node **new_buckets = static_cast<Node **>(::operator new(nb * sizeof(Node *)));
+    for (size_t i = 0u; i < nb; ++i)
+      new_buckets[i] = nullptr;
+    for (size_t i = 0u; i < bucket_count_; ++i) {
+      Node *cur = buckets_[i];
+      while (cur) {
+        Node *nxt = cur->next;
+        size_t b = cur->hval & (nb - 1u);
+        cur->next = new_buckets[b];
+        new_buckets[b] = cur;
+        cur = nxt;
+      }
+    }
+    ::operator delete(buckets_);
+    buckets_ = new_buckets;
+    bucket_count_ = nb;
+  }
+
+  void reserve(size_t count) {
+    if (count > 0u)
+      ensure_capacity(count);
+  }
+
+  template <typename... Args>
+  pair<iterator, bool> emplace(Args &&...args) {
+    Node *node = new Node(0u, std::forward<Args>(args)...);
+    node->hval = hasher_(node->kv.first);
+    size_t b = 0u;
+    if (Node *existing = find_node(node->kv.first, &b)) {
+      delete node;
+      return {iterator(this, b, existing), false};
+    }
+    ensure_capacity(size_ + 1u);
+    b = node->hval & (bucket_count_ - 1u);
+    node->next = buckets_[b];
+    buckets_[b] = node;
+    ++size_;
+    return {iterator(this, b, node), true};
+  }
+
+  pair<iterator, bool> insert(const value_type &val) { return emplace(val); }
+  pair<iterator, bool> insert(value_type &&val) { return emplace(std::move(val)); }
+
+  template <typename M>
+  pair<iterator, bool> insert_or_assign(const Key &k, M &&obj) {
+    size_t b = 0u;
+    if (Node *existing = find_node(k, &b)) {
+      existing->kv.second = std::forward<M>(obj);
+      return {iterator(this, b, existing), false};
+    }
+    return emplace(k, std::forward<M>(obj));
+  }
+
+  T &operator[](const Key &k) {
+    if (Node *n = find_node(k))
+      return n->kv.second;
+    return emplace(k, T()).first->second;
+  }
+
+  T &at(const Key &k) {
+    Node *n = find_node(k);
+    if (!n)
+      detail::throw_out_of_range("unordered_map::at");
+    return n->kv.second;
+  }
+
+  const T &at(const Key &k) const {
+    Node *n = find_node(k);
+    if (!n)
+      detail::throw_out_of_range("unordered_map::at");
+    return n->kv.second;
+  }
+
+  iterator find(const Key &k) {
+    size_t b = 0u;
+    Node *n = find_node(k, &b);
+    return n ? iterator(this, b, n) : end();
+  }
+
+  const_iterator find(const Key &k) const {
+    size_t b = 0u;
+    Node *n = find_node(k, &b);
+    return n ? const_iterator(this, b, n) : end();
+  }
+
+  size_t count(const Key &k) const { return find_node(k) ? 1u : 0u; }
+
+  size_t erase(const Key &k) {
+    if (bucket_count_ == 0u)
+      return 0u;
+    size_t hv = hasher_(k);
+    size_t b = hv & (bucket_count_ - 1u);
+    Node **pp = &buckets_[b];
+    while (*pp) {
+      Node *cur = *pp;
+      if (cur->hval == hv && eq_(cur->kv.first, k)) {
+        *pp = cur->next;
+        delete cur;
+        --size_;
+        return 1u;
+      }
+      pp = &cur->next;
+    }
+    return 0u;
+  }
+
+  void swap(unordered_map &other) noexcept {
+    std::swap(buckets_, other.buckets_);
+    std::swap(bucket_count_, other.bucket_count_);
+    std::swap(size_, other.size_);
+    std::swap(hasher_, other.hasher_);
+    std::swap(eq_, other.eq_);
+  }
+};
+
+} // namespace std
+
+#endif

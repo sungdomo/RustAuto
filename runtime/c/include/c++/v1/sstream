@@ -1,0 +1,343 @@
+#ifndef _RUSTAUTO_CXX_SSTREAM
+#define _RUSTAUTO_CXX_SSTREAM
+
+#include <cctype>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <string_view>
+
+namespace std {
+
+class ios_base {
+public:
+  using fmtflags = unsigned int;
+  static constexpr fmtflags dec = 0x01u;
+  static constexpr fmtflags hex = 0x02u;
+  static constexpr fmtflags oct = 0x04u;
+  static constexpr fmtflags basefield = dec | hex | oct;
+  static constexpr fmtflags boolalpha = 0x08u;
+
+  using iostate = unsigned int;
+  static constexpr iostate goodbit = 0u;
+  static constexpr iostate eofbit = 0x01u;
+  static constexpr iostate failbit = 0x02u;
+  static constexpr iostate badbit = 0x04u;
+
+protected:
+  fmtflags flags_ = dec;
+  iostate state_ = goodbit;
+
+public:
+  fmtflags flags() const noexcept { return flags_; }
+  fmtflags flags(fmtflags f) noexcept {
+    fmtflags old = flags_;
+    flags_ = f;
+    return old;
+  }
+  fmtflags setf(fmtflags f, fmtflags mask) noexcept {
+    fmtflags old = flags_;
+    flags_ = (flags_ & ~mask) | (f & mask);
+    return old;
+  }
+
+  bool good() const noexcept { return state_ == goodbit; }
+  bool eof() const noexcept { return (state_ & eofbit) != 0u; }
+  bool fail() const noexcept { return (state_ & (failbit | badbit)) != 0u; }
+  bool bad() const noexcept { return (state_ & badbit) != 0u; }
+  explicit operator bool() const noexcept { return !fail(); }
+  bool operator!() const noexcept { return fail(); }
+  void clear(iostate st = goodbit) noexcept { state_ = st; }
+  void setstate(iostate st) noexcept { state_ |= st; }
+};
+
+inline ios_base &dec(ios_base &s) noexcept { s.setf(ios_base::dec, ios_base::basefield); return s; }
+inline ios_base &hex(ios_base &s) noexcept { s.setf(ios_base::hex, ios_base::basefield); return s; }
+inline ios_base &oct(ios_base &s) noexcept { s.setf(ios_base::oct, ios_base::basefield); return s; }
+inline ios_base &boolalpha(ios_base &s) noexcept { s.setf(ios_base::boolalpha, ios_base::boolalpha); return s; }
+
+class ostringstream : public ios_base {
+  string buf_;
+
+  void write_signed(long long v) {
+    char tmp[32];
+    int n = 0;
+    if ((flags_ & hex) != 0u)
+      n = std::snprintf(tmp, sizeof(tmp), "%llx", static_cast<unsigned long long>(v));
+    else
+      n = std::snprintf(tmp, sizeof(tmp), "%lld", v);
+    if (n > 0)
+      buf_.append(tmp, static_cast<size_t>(n));
+  }
+
+  void write_unsigned(unsigned long long v) {
+    char tmp[32];
+    int n = 0;
+    if ((flags_ & hex) != 0u)
+      n = std::snprintf(tmp, sizeof(tmp), "%llx", v);
+    else
+      n = std::snprintf(tmp, sizeof(tmp), "%llu", v);
+    if (n > 0)
+      buf_.append(tmp, static_cast<size_t>(n));
+  }
+
+public:
+  ostringstream() = default;
+  explicit ostringstream(const string &s) : buf_(s) {}
+
+  string str() const { return buf_; }
+  void str(const string &s) { buf_ = s; clear(); }
+
+  ostringstream &operator<<(ios_base &(*manip)(ios_base &)) { manip(*this); return *this; }
+  ostringstream &operator<<(const char *s) { if (s) buf_.append(s); return *this; }
+  ostringstream &operator<<(const string &s) { buf_.append(s); return *this; }
+  ostringstream &operator<<(string_view sv) { buf_.append(sv); return *this; }
+  ostringstream &operator<<(char ch) { buf_.push_back(ch); return *this; }
+  ostringstream &operator<<(bool b) {
+    if ((flags_ & boolalpha) != 0u)
+      buf_.append(b ? "true" : "false");
+    else
+      buf_.push_back(b ? '1' : '0');
+    return *this;
+  }
+  ostringstream &operator<<(short v) { write_signed(v); return *this; }
+  ostringstream &operator<<(int v) { write_signed(v); return *this; }
+  ostringstream &operator<<(long v) { write_signed(v); return *this; }
+  ostringstream &operator<<(long long v) { write_signed(v); return *this; }
+  ostringstream &operator<<(unsigned short v) { write_unsigned(v); return *this; }
+  ostringstream &operator<<(unsigned int v) { write_unsigned(v); return *this; }
+  ostringstream &operator<<(unsigned long v) { write_unsigned(v); return *this; }
+  ostringstream &operator<<(unsigned long long v) { write_unsigned(v); return *this; }
+  ostringstream &operator<<(double v) {
+    char tmp[64];
+    int n = std::snprintf(tmp, sizeof(tmp), "%.6f", v);
+    if (n > 0)
+      buf_.append(tmp, static_cast<size_t>(n));
+    return *this;
+  }
+  ostringstream &operator<<(float v) { return (*this) << static_cast<double>(v); }
+  ostringstream &operator<<(const void *p) {
+    char tmp[32];
+    int n = std::snprintf(tmp, sizeof(tmp), "%p", p);
+    if (n > 0)
+      buf_.append(tmp, static_cast<size_t>(n));
+    return *this;
+  }
+};
+
+class istringstream : public ios_base {
+  string buf_;
+  size_t pos_ = 0u;
+
+  void skip_ws() noexcept {
+    while (pos_ < buf_.size() && std::isspace(static_cast<unsigned char>(buf_[pos_])))
+      ++pos_;
+  }
+
+  int current_base() const noexcept {
+    if ((flags_ & hex) != 0u)
+      return 16;
+    if ((flags_ & oct) != 0u)
+      return 8;
+    return 10;
+  }
+
+public:
+  istringstream() = default;
+  explicit istringstream(const string &s) : buf_(s), pos_(0u) {}
+
+  string str() const { return buf_; }
+  void str(const string &s) { buf_ = s; pos_ = 0u; clear(); }
+
+  istringstream &operator>>(ios_base &(*manip)(ios_base &)) { manip(*this); return *this; }
+
+  istringstream &operator>>(char &ch) {
+    skip_ws();
+    if (pos_ >= buf_.size()) {
+      setstate(eofbit | failbit);
+      return *this;
+    }
+    ch = buf_[pos_++];
+    return *this;
+  }
+
+  istringstream &operator>>(string &out) {
+    skip_ws();
+    if (pos_ >= buf_.size()) {
+      setstate(eofbit | failbit);
+      return *this;
+    }
+    out.clear();
+    while (pos_ < buf_.size() && !std::isspace(static_cast<unsigned char>(buf_[pos_])))
+      out.push_back(buf_[pos_++]);
+    return *this;
+  }
+
+  istringstream &operator>>(long long &v) {
+    skip_ws();
+    if (pos_ >= buf_.size()) {
+      setstate(eofbit | failbit);
+      return *this;
+    }
+    const char *start = buf_.c_str() + pos_;
+    char *end = nullptr;
+    long long parsed = std::strtoll(start, &end, current_base());
+    if (end == start) {
+      setstate(failbit);
+      return *this;
+    }
+    pos_ = static_cast<size_t>(end - buf_.c_str());
+    v = parsed;
+    return *this;
+  }
+
+  istringstream &operator>>(int &v) {
+    long long tmp = 0;
+    (*this) >> tmp;
+    if (!fail())
+      v = static_cast<int>(tmp);
+    return *this;
+  }
+
+  istringstream &operator>>(long &v) {
+    long long tmp = 0;
+    (*this) >> tmp;
+    if (!fail())
+      v = static_cast<long>(tmp);
+    return *this;
+  }
+
+  istringstream &operator>>(unsigned long long &v) {
+    skip_ws();
+    if (pos_ >= buf_.size()) {
+      setstate(eofbit | failbit);
+      return *this;
+    }
+    const char *start = buf_.c_str() + pos_;
+    char *end = nullptr;
+    unsigned long long parsed = std::strtoull(start, &end, current_base());
+    if (end == start) {
+      setstate(failbit);
+      return *this;
+    }
+    pos_ = static_cast<size_t>(end - buf_.c_str());
+    v = parsed;
+    return *this;
+  }
+
+  istringstream &operator>>(unsigned int &v) {
+    unsigned long long tmp = 0;
+    (*this) >> tmp;
+    if (!fail())
+      v = static_cast<unsigned int>(tmp);
+    return *this;
+  }
+
+  istringstream &operator>>(unsigned long &v) {
+    unsigned long long tmp = 0;
+    (*this) >> tmp;
+    if (!fail())
+      v = static_cast<unsigned long>(tmp);
+    return *this;
+  }
+
+  istringstream &operator>>(double &v) {
+    skip_ws();
+    if (pos_ >= buf_.size()) {
+      setstate(eofbit | failbit);
+      return *this;
+    }
+    const char *start = buf_.c_str() + pos_;
+    char *end = nullptr;
+    double parsed = std::strtod(start, &end);
+    if (end == start) {
+      setstate(failbit);
+      return *this;
+    }
+    pos_ = static_cast<size_t>(end - buf_.c_str());
+    v = parsed;
+    return *this;
+  }
+
+  istringstream &operator>>(float &v) {
+    double tmp = 0.0;
+    (*this) >> tmp;
+    if (!fail())
+      v = static_cast<float>(tmp);
+    return *this;
+  }
+
+  friend istringstream &getline(istringstream &is, string &out, char delim = '\n') {
+    out.clear();
+    if (is.pos_ >= is.buf_.size()) {
+      is.setstate(eofbit | failbit);
+      return is;
+    }
+    while (is.pos_ < is.buf_.size()) {
+      char c = is.buf_[is.pos_++];
+      if (c == delim)
+        return is;
+      out.push_back(c);
+    }
+    is.setstate(eofbit);
+    return is;
+  }
+};
+
+class stringstream : public ios_base {
+  ostringstream out_;
+  istringstream in_;
+  bool in_synced_ = false;
+
+  void sync_in() {
+    if (!in_synced_) {
+      in_.str(out_.str());
+      in_.flags(flags_);
+      in_synced_ = true;
+    }
+  }
+
+public:
+  stringstream() = default;
+  explicit stringstream(const string &s) : out_(s), in_(s), in_synced_(true) {}
+
+  string str() const { return out_.str(); }
+  void str(const string &s) {
+    out_.str(s);
+    in_.str(s);
+    in_synced_ = true;
+    clear();
+  }
+
+  template <typename T>
+  stringstream &operator<<(const T &val) {
+    out_.flags(flags_);
+    out_ << val;
+    in_synced_ = false;
+    return *this;
+  }
+
+  stringstream &operator<<(ios_base &(*manip)(ios_base &)) {
+    manip(*this);
+    out_.flags(flags_);
+    in_.flags(flags_);
+    return *this;
+  }
+
+  template <typename T>
+  stringstream &operator>>(T &val) {
+    sync_in();
+    in_.flags(flags_);
+    in_ >> val;
+    if (in_.fail())
+      setstate(failbit);
+    if (in_.eof())
+      setstate(eofbit);
+    return *this;
+  }
+};
+
+} // namespace std
+
+#endif

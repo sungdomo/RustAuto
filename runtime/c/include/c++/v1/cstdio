@@ -5,6 +5,7 @@ namespace std {
 using ::size_t; using ::va_list;
 using ::vsnprintf; using ::snprintf; using ::vsprintf; using ::sprintf;
 using ::vprintf; using ::printf;
+using ::vsscanf; using ::sscanf;
 using ::putchar; using ::puts;
 using ::FILE; using ::stdin; using ::getchar; using ::fgets;
 }

@@ -21,10 +21,17 @@ using ::fmin; using ::fminf; using ::fmax; using ::fmaxf;
 using ::fma; using ::fmaf; using ::fmod; using ::fmodf;
 using ::ldexp; using ::ldexpf; using ::frexp; using ::frexpf;
 using ::sqrt; using ::sqrtf; using ::exp; using ::expf;
-using ::log; using ::logf; using ::pow; using ::powf;
+using ::exp2; using ::exp2f;
+using ::log; using ::logf; using ::log2; using ::log2f;
+using ::log10; using ::log10f;
+using ::pow; using ::powf; using ::hypot; using ::hypotf;
+using ::modf; using ::modff;
 using ::sin; using ::sinf; using ::cos; using ::cosf;
-using ::tan; using ::tanf; using ::atan; using ::atanf;
+using ::tan; using ::tanf; using ::asin; using ::asinf;
+using ::acos; using ::acosf; using ::atan; using ::atanf;
 using ::atan2; using ::atan2f;
+using ::sinh; using ::sinhf; using ::cosh; using ::coshf;
+using ::tanh; using ::tanhf;
 inline float abs(float x) { return ::fabsf(x); }
 inline double abs(double x) { return ::fabs(x); }
 inline float fabs(float x) { return ::fabsf(x); }
@@ -41,13 +48,23 @@ inline float ldexp(float x, int exp) { return ::ldexpf(x, exp); }
 inline float frexp(float x, int *exp) { return ::frexpf(x, exp); }
 inline float sqrt(float x) { return ::sqrtf(x); }
 inline float exp(float x) { return ::expf(x); }
+inline float exp2(float x) { return ::exp2f(x); }
 inline float log(float x) { return ::logf(x); }
+inline float log2(float x) { return ::log2f(x); }
+inline float log10(float x) { return ::log10f(x); }
 inline float pow(float x, float y) { return ::powf(x, y); }
+inline float hypot(float x, float y) { return ::hypotf(x, y); }
+inline float modf(float x, float *iptr) { return ::modff(x, iptr); }
 inline float sin(float x) { return ::sinf(x); }
 inline float cos(float x) { return ::cosf(x); }
 inline float tan(float x) { return ::tanf(x); }
+inline float asin(float x) { return ::asinf(x); }
+inline float acos(float x) { return ::acosf(x); }
 inline float atan(float x) { return ::atanf(x); }
 inline float atan2(float y, float x) { return ::atan2f(y, x); }
+inline float sinh(float x) { return ::sinhf(x); }
+inline float cosh(float x) { return ::coshf(x); }
+inline float tanh(float x) { return ::tanhf(x); }
 inline bool isnan(float x) { return __builtin_isnan(x); }
 inline bool isnan(double x) { return __builtin_isnan(x); }
 inline bool isinf(float x) { return __builtin_isinf(x); }

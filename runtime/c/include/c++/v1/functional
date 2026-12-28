@@ -24,6 +24,54 @@ struct plus {
   constexpr T operator()(const T &a, const T &b) const { return a + b; }
 };
 
+template <typename T = void>
+struct equal_to {
+  constexpr bool operator()(const T &a, const T &b) const { return a == b; }
+};
+
+template <typename T>
+struct hash;
+
+namespace detail {
+inline size_t fnv1a_bytes(const unsigned char *data, size_t len) noexcept {
+  size_t h = static_cast<size_t>(2166136261u);
+  for (size_t i = 0u; i < len; ++i) {
+    h ^= static_cast<size_t>(data[i]);
+    h *= static_cast<size_t>(16777619u);
+  }
+  return h;
+}
+} // namespace detail
+
+template <typename T>
+struct hash<T *> {
+  size_t operator()(T *p) const noexcept {
+    return static_cast<size_t>(reinterpret_cast<unsigned long long>(p) * 2654435761ULL);
+  }
+};
+
+template <> struct hash<bool> { size_t operator()(bool v) const noexcept { return v ? 1u : 0u; } };
+template <> struct hash<char> { size_t operator()(char v) const noexcept { return static_cast<size_t>(static_cast<unsigned char>(v)); } };
+template <> struct hash<signed char> { size_t operator()(signed char v) const noexcept { return static_cast<size_t>(static_cast<unsigned char>(v)); } };
+template <> struct hash<unsigned char> { size_t operator()(unsigned char v) const noexcept { return static_cast<size_t>(v); } };
+template <> struct hash<short> { size_t operator()(short v) const noexcept { return static_cast<size_t>(static_cast<unsigned short>(v)); } };
+template <> struct hash<unsigned short> { size_t operator()(unsigned short v) const noexcept { return static_cast<size_t>(v); } };
+template <> struct hash<int> { size_t operator()(int v) const noexcept { return static_cast<size_t>(static_cast<unsigned int>(v) * 2654435761u); } };
+template <> struct hash<unsigned int> { size_t operator()(unsigned int v) const noexcept { return static_cast<size_t>(v * 2654435761u); } };
+template <> struct hash<long> { size_t operator()(long v) const noexcept { return static_cast<size_t>(static_cast<unsigned long>(v) * 2654435761UL); } };
+template <> struct hash<unsigned long> { size_t operator()(unsigned long v) const noexcept { return static_cast<size_t>(v * 2654435761UL); } };
+template <> struct hash<long long> {
+  size_t operator()(long long v) const noexcept {
+    unsigned long long u = static_cast<unsigned long long>(v);
+    return static_cast<size_t>((u ^ (u >> 32)) * 2654435761ULL);
+  }
+};
+template <> struct hash<unsigned long long> {
+  size_t operator()(unsigned long long u) const noexcept {
+    return static_cast<size_t>((u ^ (u >> 32)) * 2654435761ULL);
+  }
+};
+
 template <typename T>
 class reference_wrapper {
   T *ptr_;

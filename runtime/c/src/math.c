@@ -104,8 +104,495 @@ double fmax(double x, double y) {
   return (x > y) ? x : y;
 }
 
-float fmaf(float x, float y, float z) { return x * y + z; }
-double fma(double x, double y, double z) { return x * y + z; }
+/* ---------- IEEE-754 single-rounding fmaf & fma ---------- */
+
+typedef struct {
+  uint64_t hi;
+  uint64_t lo;
+} u128_t;
+
+static int u128_shr_sticky(u128_t *v, int shift) {
+  if (shift <= 0)
+    return 0;
+  if (shift >= 128) {
+    int st = (v->hi != 0ULL || v->lo != 0ULL);
+    v->hi = 0ULL;
+    v->lo = 0ULL;
+    return st;
+  }
+  if (shift >= 64) {
+    int s = shift - 64;
+    int st = (v->lo != 0ULL);
+    if (s > 0) {
+      st |= ((v->hi & ((1ULL << s) - 1ULL)) != 0ULL);
+      v->lo = v->hi >> s;
+    } else {
+      v->lo = v->hi;
+    }
+    v->hi = 0ULL;
+    return st;
+  }
+  int st = ((v->lo & ((1ULL << shift) - 1ULL)) != 0ULL);
+  v->lo = (v->lo >> shift) | (v->hi << (64 - shift));
+  v->hi >>= shift;
+  return st;
+}
+
+static void u128_shl1(u128_t *v) {
+  v->hi = (v->hi << 1) | (v->lo >> 63);
+  v->lo <<= 1;
+}
+
+static void u128_add(u128_t *a, u128_t b) {
+  uint64_t lo = a->lo + b.lo;
+  uint64_t carry = (lo < a->lo) ? 1ULL : 0ULL;
+  a->lo = lo;
+  a->hi += b.hi + carry;
+}
+
+static void u128_sub(u128_t *a, u128_t b, int borrow_in) {
+  uint64_t lo = a->lo - b.lo;
+  uint64_t borrow = (a->lo < b.lo) ? 1ULL : 0ULL;
+  if (borrow_in) {
+    if (lo == 0ULL)
+      borrow = 1ULL;
+    lo -= 1ULL;
+  }
+  a->lo = lo;
+  a->hi -= b.hi + borrow;
+}
+
+static int u128_cmp(u128_t a, u128_t b) {
+  if (a.hi != b.hi)
+    return a.hi < b.hi ? -1 : 1;
+  if (a.lo != b.lo)
+    return a.lo < b.lo ? -1 : 1;
+  return 0;
+}
+
+static float fmaf_round(uint32_t sign, int exp, u128_t v, int sticky) {
+  /* MSB of v is at bit 125 (bit 61 of v.hi). */
+  if (exp > 127)
+    return u32_to_f32(sign | 0x7F800000u);
+  if (exp < -126) {
+    int shift = -126 - exp;
+    if (shift > 25)
+      return u32_to_f32(sign);
+    sticky |= u128_shr_sticky(&v, shift);
+    uint32_t mant = (uint32_t)(v.hi >> 38);
+    uint32_t guard = (uint32_t)((v.hi >> 37) & 1ULL);
+    int st = sticky || ((v.hi & ((1ULL << 37) - 1ULL)) != 0ULL) || (v.lo != 0ULL);
+    if (guard && (st || (mant & 1u)))
+      ++mant;
+    if (mant >= 0x00800000u)
+      return u32_to_f32(sign | 0x00800000u);
+    return u32_to_f32(sign | mant);
+  }
+  uint32_t mant = (uint32_t)(v.hi >> 38);
+  uint32_t guard = (uint32_t)((v.hi >> 37) & 1ULL);
+  int st = sticky || ((v.hi & ((1ULL << 37) - 1ULL)) != 0ULL) || (v.lo != 0ULL);
+  if (guard && (st || (mant & 1u))) {
+    ++mant;
+    if (mant >= 0x01000000u) {
+      mant >>= 1;
+      ++exp;
+      if (exp > 127)
+        return u32_to_f32(sign | 0x7F800000u);
+    }
+  }
+  return u32_to_f32(sign | ((uint32_t)(exp + 127) << 23) | (mant & 0x007FFFFFu));
+}
+
+float fmaf(float x, float y, float z) {
+  uint32_t ux = f32_to_u32(x);
+  uint32_t uy = f32_to_u32(y);
+  uint32_t uz = f32_to_u32(z);
+  uint32_t sx = ux & 0x80000000u;
+  uint32_t sy = uy & 0x80000000u;
+  uint32_t sz = uz & 0x80000000u;
+  uint32_t ax = ux & 0x7FFFFFFFu;
+  uint32_t ay = uy & 0x7FFFFFFFu;
+  uint32_t az = uz & 0x7FFFFFFFu;
+  uint32_t sp = sx ^ sy;
+
+  if (ax > 0x7F800000u || ay > 0x7F800000u || az > 0x7F800000u)
+    return NAN;
+  if (ax == 0x7F800000u || ay == 0x7F800000u) {
+    if (ax == 0u || ay == 0u)
+      return NAN;
+    if (az == 0x7F800000u && sp != sz)
+      return NAN;
+    return u32_to_f32(sp | 0x7F800000u);
+  }
+  if (az == 0x7F800000u)
+    return z;
+  if (ax == 0u || ay == 0u) {
+    if (az == 0u)
+      return u32_to_f32(sp & sz);
+    return z;
+  }
+
+  int ex = (int)(ax >> 23) - 127;
+  uint32_t mx = ax & 0x007FFFFFu;
+  if (ex == -127) {
+    ex = -126;
+    while ((mx & 0x00800000u) == 0u) {
+      mx <<= 1;
+      --ex;
+    }
+  } else {
+    mx |= 0x00800000u;
+  }
+
+  int ey = (int)(ay >> 23) - 127;
+  uint32_t my = ay & 0x007FFFFFu;
+  if (ey == -127) {
+    ey = -126;
+    while ((my & 0x00800000u) == 0u) {
+      my <<= 1;
+      --ey;
+    }
+  } else {
+    my |= 0x00800000u;
+  }
+
+  uint64_t prod = (uint64_t)mx * (uint64_t)my;
+  int ep = ex + ey;
+  if (prod & (1ULL << 47)) {
+    ++ep;
+  } else {
+    prod <<= 1;
+  }
+  /* Place product MSB (bit 47) at bit 125 (bit 61 of hi). */
+  u128_t vp = {prod << 14, 0ULL};
+
+  if (az == 0u)
+    return fmaf_round(sp, ep, vp, 0);
+
+  int ez = (int)(az >> 23) - 127;
+  uint32_t mz = az & 0x007FFFFFu;
+  if (ez == -127) {
+    ez = -126;
+    while ((mz & 0x00800000u) == 0u) {
+      mz <<= 1;
+      --ez;
+    }
+  } else {
+    mz |= 0x00800000u;
+  }
+  u128_t vz = {(uint64_t)mz << 38, 0ULL};
+
+  int er;
+  int sticky = 0;
+  if (ep >= ez) {
+    er = ep;
+    sticky = u128_shr_sticky(&vz, ep - ez);
+  } else {
+    er = ez;
+    sticky = u128_shr_sticky(&vp, ez - ep);
+  }
+
+  uint32_t sr;
+  u128_t vr;
+  if (sp == sz) {
+    sr = sp;
+    vr = vp;
+    u128_add(&vr, vz);
+    if (vr.hi & (1ULL << 62)) {
+      sticky |= u128_shr_sticky(&vr, 1);
+      ++er;
+    }
+  } else {
+    int cmp = u128_cmp(vp, vz);
+    if (cmp == 0 && sticky == 0)
+      return 0.0f;
+    if (cmp > 0 || (cmp == 0 && ep < ez)) {
+      /* vp > vz (or equal truncated bits with vp having the sticky tail when ez > ep? No:
+       * if cmp == 0 and sticky != 0, whichever was NOT shifted is strictly smaller if sticky belongs to the shifted one). */
+      if (ep >= ez) {
+        /* vz was shifted and has sticky -> vp - (vz + eps) */
+        sr = sp;
+        vr = vp;
+        u128_sub(&vr, vz, sticky);
+      } else {
+        /* vp was shifted and has sticky -> (vp + eps) - vz -> impossible if cmp == 0?
+         * Wait: if ez > ep, vz has bit 61 set and vp was shifted right by >= 1, so vp < vz always! */
+        sr = sp;
+        vr = vp;
+        u128_sub(&vr, vz, 0);
+      }
+    } else {
+      /* vz > vp */
+      sr = sz;
+      vr = vz;
+      int sub_sticky = (ez > ep) ? sticky : 0;
+      u128_sub(&vr, vp, sub_sticky);
+    }
+    while ((vr.hi & (1ULL << 61)) == 0ULL) {
+      u128_shl1(&vr);
+      --er;
+    }
+  }
+  return fmaf_round(sr, er, vr, sticky);
+}
+
+typedef struct {
+  uint64_t w2;
+  uint64_t w1;
+  uint64_t w0;
+} u192_t;
+
+static void mul64x64(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo) {
+  uint64_t a_lo = a & 0xFFFFFFFFULL;
+  uint64_t a_hi = a >> 32;
+  uint64_t b_lo = b & 0xFFFFFFFFULL;
+  uint64_t b_hi = b >> 32;
+
+  uint64_t p00 = a_lo * b_lo;
+  uint64_t p01 = a_lo * b_hi;
+  uint64_t p10 = a_hi * b_lo;
+  uint64_t p11 = a_hi * b_hi;
+
+  uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);
+  *lo = (p00 & 0xFFFFFFFFULL) | (mid << 32);
+  *hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+}
+
+static int u192_shr_sticky(u192_t *v, int shift) {
+  if (shift <= 0)
+    return 0;
+  if (shift >= 192) {
+    int st = (v->w2 != 0ULL || v->w1 != 0ULL || v->w0 != 0ULL);
+    v->w2 = 0ULL;
+    v->w1 = 0ULL;
+    v->w0 = 0ULL;
+    return st;
+  }
+  int st = 0;
+  while (shift >= 64) {
+    st |= (v->w0 != 0ULL);
+    v->w0 = v->w1;
+    v->w1 = v->w2;
+    v->w2 = 0ULL;
+    shift -= 64;
+  }
+  if (shift > 0) {
+    st |= ((v->w0 & ((1ULL << shift) - 1ULL)) != 0ULL);
+    v->w0 = (v->w0 >> shift) | (v->w1 << (64 - shift));
+    v->w1 = (v->w1 >> shift) | (v->w2 << (64 - shift));
+    v->w2 >>= shift;
+  }
+  return st;
+}
+
+static void u192_shl1(u192_t *v) {
+  v->w2 = (v->w2 << 1) | (v->w1 >> 63);
+  v->w1 = (v->w1 << 1) | (v->w0 >> 63);
+  v->w0 <<= 1;
+}
+
+static void u192_add(u192_t *a, u192_t b) {
+  uint64_t s0 = a->w0 + b.w0;
+  uint64_t c0 = (s0 < a->w0) ? 1ULL : 0ULL;
+  uint64_t s1 = a->w1 + b.w1;
+  uint64_t c1 = (s1 < a->w1) ? 1ULL : 0ULL;
+  uint64_t s1c = s1 + c0;
+  if (s1c < s1)
+    c1 = 1ULL;
+  a->w0 = s0;
+  a->w1 = s1c;
+  a->w2 = a->w2 + b.w2 + c1;
+}
+
+static void u192_sub(u192_t *a, u192_t b, int borrow_in) {
+  uint64_t d0 = a->w0 - b.w0;
+  uint64_t b0 = (a->w0 < b.w0) ? 1ULL : 0ULL;
+  if (borrow_in) {
+    if (d0 == 0ULL)
+      b0 = 1ULL;
+    d0 -= 1ULL;
+  }
+  uint64_t d1 = a->w1 - b.w1;
+  uint64_t b1 = (a->w1 < b.w1) ? 1ULL : 0ULL;
+  if (b0) {
+    if (d1 == 0ULL)
+      b1 = 1ULL;
+    d1 -= 1ULL;
+  }
+  a->w0 = d0;
+  a->w1 = d1;
+  a->w2 = a->w2 - b.w2 - b1;
+}
+
+static int u192_cmp(u192_t a, u192_t b) {
+  if (a.w2 != b.w2)
+    return a.w2 < b.w2 ? -1 : 1;
+  if (a.w1 != b.w1)
+    return a.w1 < b.w1 ? -1 : 1;
+  if (a.w0 != b.w0)
+    return a.w0 < b.w0 ? -1 : 1;
+  return 0;
+}
+
+static double fma_round(uint64_t sign, int exp, u192_t v, int sticky) {
+  /* MSB of v is at bit 190 (bit 62 of v.w2). */
+  if (exp > 1023)
+    return u64_to_f64(sign | 0x7FF0000000000000ULL);
+  if (exp < -1022) {
+    int shift = -1022 - exp;
+    if (shift > 54)
+      return u64_to_f64(sign);
+    sticky |= u192_shr_sticky(&v, shift);
+    uint64_t mant = v.w2 >> 10;
+    uint64_t guard = (v.w2 >> 9) & 1ULL;
+    int st = sticky || ((v.w2 & 0x1FFULL) != 0ULL) || (v.w1 != 0ULL) || (v.w0 != 0ULL);
+    if (guard && (st || (mant & 1ULL)))
+      ++mant;
+    if (mant >= 0x0010000000000000ULL)
+      return u64_to_f64(sign | 0x0010000000000000ULL);
+    return u64_to_f64(sign | mant);
+  }
+  uint64_t mant = v.w2 >> 10;
+  uint64_t guard = (v.w2 >> 9) & 1ULL;
+  int st = sticky || ((v.w2 & 0x1FFULL) != 0ULL) || (v.w1 != 0ULL) || (v.w0 != 0ULL);
+  if (guard && (st || (mant & 1ULL))) {
+    ++mant;
+    if (mant >= 0x0020000000000000ULL) {
+      mant >>= 1;
+      ++exp;
+      if (exp > 1023)
+        return u64_to_f64(sign | 0x7FF0000000000000ULL);
+    }
+  }
+  return u64_to_f64(sign | ((uint64_t)(exp + 1023) << 52) | (mant & 0x000FFFFFFFFFFFFFULL));
+}
+
+double fma(double x, double y, double z) {
+  uint64_t ux = f64_to_u64(x);
+  uint64_t uy = f64_to_u64(y);
+  uint64_t uz = f64_to_u64(z);
+  uint64_t sx = ux & 0x8000000000000000ULL;
+  uint64_t sy = uy & 0x8000000000000000ULL;
+  uint64_t sz = uz & 0x8000000000000000ULL;
+  uint64_t ax = ux & 0x7FFFFFFFFFFFFFFFULL;
+  uint64_t ay = uy & 0x7FFFFFFFFFFFFFFFULL;
+  uint64_t az = uz & 0x7FFFFFFFFFFFFFFFULL;
+  uint64_t sp = sx ^ sy;
+
+  if (ax > 0x7FF0000000000000ULL || ay > 0x7FF0000000000000ULL || az > 0x7FF0000000000000ULL)
+    return (double)NAN;
+  if (ax == 0x7FF0000000000000ULL || ay == 0x7FF0000000000000ULL) {
+    if (ax == 0ULL || ay == 0ULL)
+      return (double)NAN;
+    if (az == 0x7FF0000000000000ULL && sp != sz)
+      return (double)NAN;
+    return u64_to_f64(sp | 0x7FF0000000000000ULL);
+  }
+  if (az == 0x7FF0000000000000ULL)
+    return z;
+  if (ax == 0ULL || ay == 0ULL) {
+    if (az == 0ULL)
+      return u64_to_f64(sp & sz);
+    return z;
+  }
+
+  int ex = (int)(ax >> 52) - 1023;
+  uint64_t mx = ax & 0x000FFFFFFFFFFFFFULL;
+  if (ex == -1023) {
+    ex = -1022;
+    while ((mx & 0x0010000000000000ULL) == 0ULL) {
+      mx <<= 1;
+      --ex;
+    }
+  } else {
+    mx |= 0x0010000000000000ULL;
+  }
+
+  int ey = (int)(ay >> 52) - 1023;
+  uint64_t my = ay & 0x000FFFFFFFFFFFFFULL;
+  if (ey == -1023) {
+    ey = -1022;
+    while ((my & 0x0010000000000000ULL) == 0ULL) {
+      my <<= 1;
+      --ey;
+    }
+  } else {
+    my |= 0x0010000000000000ULL;
+  }
+
+  uint64_t phi, plo;
+  mul64x64(mx, my, &phi, &plo);
+  /* Product has bit 105 (bit 41 of phi) or bit 104 (bit 40 of phi) set. */
+  int ep = ex + ey;
+  if (phi & (1ULL << 41)) {
+    ++ep;
+  } else {
+    phi = (phi << 1) | (plo >> 63);
+    plo <<= 1;
+  }
+  /* Shift left by 85 so bit 105 lands at bit 190 (bit 62 of w2):
+   * w2 = (phi << 21) | (plo >> 43), w1 = plo << 21, w0 = 0. */
+  u192_t vp = {(phi << 21) | (plo >> 43), plo << 21, 0ULL};
+
+  if (az == 0ULL)
+    return fma_round(sp, ep, vp, 0);
+
+  int ez = (int)(az >> 52) - 1023;
+  uint64_t mz = az & 0x000FFFFFFFFFFFFFULL;
+  if (ez == -1023) {
+    ez = -1022;
+    while ((mz & 0x0010000000000000ULL) == 0ULL) {
+      mz <<= 1;
+      --ez;
+    }
+  } else {
+    mz |= 0x0010000000000000ULL;
+  }
+  /* Shift mz left by 138 so bit 52 lands at bit 190 (bit 62 of w2). */
+  u192_t vz = {mz << 10, 0ULL, 0ULL};
+
+  int er;
+  int sticky = 0;
+  if (ep >= ez) {
+    er = ep;
+    sticky = u192_shr_sticky(&vz, ep - ez);
+  } else {
+    er = ez;
+    sticky = u192_shr_sticky(&vp, ez - ep);
+  }
+
+  uint64_t sr;
+  u192_t vr;
+  if (sp == sz) {
+    sr = sp;
+    vr = vp;
+    u192_add(&vr, vz);
+    if (vr.w2 & (1ULL << 63)) {
+      sticky |= u192_shr_sticky(&vr, 1);
+      ++er;
+    }
+  } else {
+    int cmp = u192_cmp(vp, vz);
+    if (cmp == 0 && sticky == 0)
+      return 0.0;
+    if (cmp > 0) {
+      sr = sp;
+      vr = vp;
+      int sub_sticky = (ep >= ez) ? sticky : 0;
+      u192_sub(&vr, vz, sub_sticky);
+    } else {
+      sr = sz;
+      vr = vz;
+      int sub_sticky = (ez > ep) ? sticky : 0;
+      u192_sub(&vr, vp, sub_sticky);
+    }
+    while ((vr.w2 & (1ULL << 62)) == 0ULL) {
+      u192_shl1(&vr);
+      --er;
+    }
+  }
+  return fma_round(sr, er, vr, sticky);
+}
 
 double fmod(double x, double y) {
   uint64_t ux = f64_to_u64(x);
@@ -955,4 +1442,417 @@ float atan2f(float y, float x) {
   if (y < 0.0f)
     return -pi_2;
   return copysignf(signbit(x) ? pi : 0.0f, y);
+}
+
+/* ---------- Expanded C11 math functions ---------- */
+
+double modf(double x, double *iptr) {
+  if (isnan(x)) {
+    if (iptr)
+      *iptr = x;
+    return x;
+  }
+  if (isinf(x)) {
+    if (iptr)
+      *iptr = x;
+    return copysign(0.0, x);
+  }
+  double t = trunc(x);
+  if (iptr)
+    *iptr = t;
+  double f = x - t;
+  return (f == 0.0) ? copysign(0.0, x) : f;
+}
+
+float modff(float x, float *iptr) {
+  if (isnan(x)) {
+    if (iptr)
+      *iptr = x;
+    return x;
+  }
+  if (isinf(x)) {
+    if (iptr)
+      *iptr = x;
+    return copysignf(0.0f, x);
+  }
+  float t = truncf(x);
+  if (iptr)
+    *iptr = t;
+  float f = x - t;
+  return (f == 0.0f) ? copysignf(0.0f, x) : f;
+}
+
+double hypot(double x, double y) {
+  if (isinf(x) || isinf(y))
+    return (double)INFINITY;
+  if (isnan(x) || isnan(y))
+    return (double)NAN;
+  double ax = fabs(x);
+  double ay = fabs(y);
+  if (ax < ay) {
+    double tmp = ax;
+    ax = ay;
+    ay = tmp;
+  }
+  if (ax == 0.0)
+    return 0.0;
+  int scale = 0;
+  if (ax > 0x1.0p500) {
+    ax = ldexp(ax, -600);
+    ay = ldexp(ay, -600);
+    scale = 600;
+  } else if (ax < 0x1.0p-500) {
+    ax = ldexp(ax, 600);
+    ay = ldexp(ay, 600);
+    scale = -600;
+  }
+  double r = sqrt(ax * ax + ay * ay);
+  return scale ? ldexp(r, scale) : r;
+}
+
+float hypotf(float x, float y) {
+  if (isinf(x) || isinf(y))
+    return INFINITY;
+  if (isnan(x) || isnan(y))
+    return NAN;
+  float ax = fabsf(x);
+  float ay = fabsf(y);
+  if (ax < ay) {
+    float tmp = ax;
+    ax = ay;
+    ay = tmp;
+  }
+  if (ax == 0.0f)
+    return 0.0f;
+  int scale = 0;
+  if (ax > 0x1.0p60f) {
+    ax = ldexpf(ax, -70);
+    ay = ldexpf(ay, -70);
+    scale = 70;
+  } else if (ax < 0x1.0p-60f) {
+    ax = ldexpf(ax, 70);
+    ay = ldexpf(ay, 70);
+    scale = -70;
+  }
+  float r = sqrtf(ax * ax + ay * ay);
+  return scale ? ldexpf(r, scale) : r;
+}
+
+double exp2(double x) {
+  const double ln2 = 0.69314718055994530942;
+  if (isnan(x))
+    return x;
+  if (x >= 1024.0)
+    return (double)INFINITY;
+  if (x <= -1075.0)
+    return 0.0;
+  double kf = floor(x + 0.5);
+  int k = (int)kf;
+  double r = x - kf;
+  double p = (r == 0.0) ? 1.0 : exp(r * ln2);
+  return ldexp(p, k);
+}
+
+float exp2f(float x) {
+  const float ln2 = 0.69314718f;
+  if (isnan(x))
+    return x;
+  if (x >= 128.0f)
+    return INFINITY;
+  if (x <= -150.0f)
+    return 0.0f;
+  float kf = floorf(x + 0.5f);
+  int k = (int)kf;
+  float r = x - kf;
+  float p = (r == 0.0f) ? 1.0f : expf(r * ln2);
+  return ldexpf(p, k);
+}
+
+double log2(double x) {
+  const double inv_ln2 = 1.44269504088896340736;
+  if (isnan(x) || x < 0.0)
+    return (double)NAN;
+  if (x == 0.0)
+    return -(double)INFINITY;
+  if (isinf(x))
+    return x;
+  int e = 0;
+  double m = frexp(x, &e);
+  if (m < 0.70710678118654752440) {
+    m *= 2.0;
+    --e;
+  }
+  if (m == 1.0)
+    return (double)e;
+  return log(m) * inv_ln2 + (double)e;
+}
+
+float log2f(float x) {
+  const float inv_ln2 = 1.44269504f;
+  if (isnan(x) || x < 0.0f)
+    return NAN;
+  if (x == 0.0f)
+    return -INFINITY;
+  if (isinf(x))
+    return x;
+  int e = 0;
+  float m = frexpf(x, &e);
+  if (m < 0.70710678f) {
+    m *= 2.0f;
+    --e;
+  }
+  if (m == 1.0f)
+    return (float)e;
+  return logf(m) * inv_ln2 + (float)e;
+}
+
+double log10(double x) {
+  const double log10_e = 0.43429448190325182765;
+  const double log10_2_hi = 0x1.3441350000000p-2;
+  const double log10_2_lo = 0x1.3ef3fde623e25p-31;
+  if (isnan(x) || x < 0.0)
+    return (double)NAN;
+  if (x == 0.0)
+    return -(double)INFINITY;
+  if (isinf(x))
+    return x;
+  int e = 0;
+  double m = frexp(x, &e);
+  if (m < 0.70710678118654752440) {
+    m *= 2.0;
+    --e;
+  }
+  double ef = (double)e;
+  return (log(m) * log10_e + ef * log10_2_lo) + ef * log10_2_hi;
+}
+
+float log10f(float x) {
+  const float log10_e = 0.43429448f;
+  const float log10_2 = 0.30103000f;
+  if (isnan(x) || x < 0.0f)
+    return NAN;
+  if (x == 0.0f)
+    return -INFINITY;
+  if (isinf(x))
+    return x;
+  int e = 0;
+  float m = frexpf(x, &e);
+  if (m < 0.70710678f) {
+    m *= 2.0f;
+    --e;
+  }
+  return logf(m) * log10_e + (float)e * log10_2;
+}
+
+double asin(double x) {
+  const double pi_2 = 1.57079632679489661923;
+  if (isnan(x) || fabs(x) > 1.0)
+    return (double)NAN;
+  if (x == 0.0)
+    return x;
+  double ax = fabs(x);
+  double res;
+  if (ax <= 0.5) {
+    res = atan(ax / sqrt(1.0 - ax * ax));
+  } else {
+    res = pi_2 - 2.0 * atan(sqrt((1.0 - ax) / (1.0 + ax)));
+  }
+  return copysign(res, x);
+}
+
+float asinf(float x) {
+  const float pi_2 = 1.57079633f;
+  if (isnan(x) || fabsf(x) > 1.0f)
+    return NAN;
+  if (x == 0.0f)
+    return x;
+  float ax = fabsf(x);
+  float res;
+  if (ax <= 0.5f) {
+    res = atanf(ax / sqrtf(1.0f - ax * ax));
+  } else {
+    res = pi_2 - 2.0f * atanf(sqrtf((1.0f - ax) / (1.0f + ax)));
+  }
+  return copysignf(res, x);
+}
+
+double acos(double x) {
+  const double pi = 3.14159265358979323846;
+  const double pi_2 = 1.57079632679489661923;
+  if (isnan(x) || fabs(x) > 1.0)
+    return (double)NAN;
+  if (x == 1.0)
+    return 0.0;
+  if (x == -1.0)
+    return pi;
+  if (fabs(x) <= 0.5)
+    return pi_2 - asin(x);
+  if (x > 0.5)
+    return 2.0 * atan(sqrt((1.0 - x) / (1.0 + x)));
+  return pi - 2.0 * atan(sqrt((1.0 + x) / (1.0 - x)));
+}
+
+float acosf(float x) {
+  const float pi = 3.14159265f;
+  const float pi_2 = 1.57079633f;
+  if (isnan(x) || fabsf(x) > 1.0f)
+    return NAN;
+  if (x == 1.0f)
+    return 0.0f;
+  if (x == -1.0f)
+    return pi;
+  if (fabsf(x) <= 0.5f)
+    return pi_2 - asinf(x);
+  if (x > 0.5f)
+    return 2.0f * atanf(sqrtf((1.0f - x) / (1.0f + x)));
+  return pi - 2.0f * atanf(sqrtf((1.0f + x) / (1.0f - x)));
+}
+
+static double expm1_small_d(double x) {
+  /* Accurate exp(x) - 1 for |x| <= 0.5. */
+  double p = 2.08767569878680989792e-9;     /* 1/12! */
+  p = p * x + 2.50521083854417187751e-8;    /* 1/11! */
+  p = p * x + 2.75573192239858906526e-7;    /* 1/10! */
+  p = p * x + 2.75573192239858906526e-6;    /* 1/9!  */
+  p = p * x + 2.48015873015873015873e-5;    /* 1/8!  */
+  p = p * x + 1.98412698412698412698e-4;    /* 1/7!  */
+  p = p * x + 1.38888888888888888889e-3;    /* 1/6!  */
+  p = p * x + 8.33333333333333333333e-3;    /* 1/5!  */
+  p = p * x + 4.16666666666666666667e-2;    /* 1/4!  */
+  p = p * x + 1.66666666666666666667e-1;    /* 1/3!  */
+  p = p * x + 5.00000000000000000000e-1;    /* 1/2!  */
+  return x + x * x * p;
+}
+
+static float expm1_small_f(float x) {
+  /* Accurate expf(x) - 1 for |x| <= 0.5f. */
+  float p = 1.98412698e-4f;   /* 1/7! */
+  p = p * x + 1.38888889e-3f; /* 1/6! */
+  p = p * x + 8.33333333e-3f; /* 1/5! */
+  p = p * x + 4.16666667e-2f; /* 1/4! */
+  p = p * x + 1.66666667e-1f; /* 1/3! */
+  p = p * x + 5.00000000e-1f; /* 1/2! */
+  return x + x * x * p;
+}
+
+double sinh(double x) {
+  const double ln2 = 0.69314718055994530942;
+  if (isnan(x) || isinf(x) || x == 0.0)
+    return x;
+  double ax = fabs(x);
+  double res;
+  if (ax <= 0.5) {
+    double t = expm1_small_d(ax);
+    res = 0.5 * (t + t / (t + 1.0));
+  } else if (ax < 22.0) {
+    double e = exp(ax);
+    res = 0.5 * (e - 1.0 / e);
+  } else if (ax < 709.782712893384) {
+    res = 0.5 * exp(ax);
+  } else if (ax <= 710.4758600739439) {
+    res = exp(ax - ln2);
+  } else {
+    res = (double)INFINITY;
+  }
+  return copysign(res, x);
+}
+
+float sinhf(float x) {
+  const float ln2 = 0.69314718f;
+  if (isnan(x) || isinf(x) || x == 0.0f)
+    return x;
+  float ax = fabsf(x);
+  float res;
+  if (ax <= 0.5f) {
+    float t = expm1_small_f(ax);
+    res = 0.5f * (t + t / (t + 1.0f));
+  } else if (ax < 9.0f) {
+    float e = expf(ax);
+    res = 0.5f * (e - 1.0f / e);
+  } else if (ax < 88.722839f) {
+    res = 0.5f * expf(ax);
+  } else if (ax <= 89.415986f) {
+    res = expf(ax - ln2);
+  } else {
+    res = INFINITY;
+  }
+  return copysignf(res, x);
+}
+
+double cosh(double x) {
+  const double ln2 = 0.69314718055994530942;
+  if (isnan(x))
+    return x;
+  if (isinf(x))
+    return (double)INFINITY;
+  double ax = fabs(x);
+  if (ax == 0.0)
+    return 1.0;
+  if (ax < 22.0) {
+    double e = exp(ax);
+    return 0.5 * (e + 1.0 / e);
+  }
+  if (ax < 709.782712893384)
+    return 0.5 * exp(ax);
+  if (ax <= 710.4758600739439)
+    return exp(ax - ln2);
+  return (double)INFINITY;
+}
+
+float coshf(float x) {
+  const float ln2 = 0.69314718f;
+  if (isnan(x))
+    return x;
+  if (isinf(x))
+    return INFINITY;
+  float ax = fabsf(x);
+  if (ax == 0.0f)
+    return 1.0f;
+  if (ax < 9.0f) {
+    float e = expf(ax);
+    return 0.5f * (e + 1.0f / e);
+  }
+  if (ax < 88.722839f)
+    return 0.5f * expf(ax);
+  if (ax <= 89.415986f)
+    return expf(ax - ln2);
+  return INFINITY;
+}
+
+double tanh(double x) {
+  if (isnan(x) || x == 0.0)
+    return x;
+  if (isinf(x))
+    return copysign(1.0, x);
+  double ax = fabs(x);
+  double res;
+  if (ax >= 20.0) {
+    res = 1.0;
+  } else if (ax <= 0.25) {
+    double t = expm1_small_d(2.0 * ax);
+    res = t / (t + 2.0);
+  } else {
+    double e = exp(2.0 * ax);
+    res = (e - 1.0) / (e + 1.0);
+  }
+  return copysign(res, x);
+}
+
+float tanhf(float x) {
+  if (isnan(x) || x == 0.0f)
+    return x;
+  if (isinf(x))
+    return copysignf(1.0f, x);
+  float ax = fabsf(x);
+  float res;
+  if (ax >= 10.0f) {
+    res = 1.0f;
+  } else if (ax <= 0.25f) {
+    float t = expm1_small_f(2.0f * ax);
+    res = t / (t + 2.0f);
+  } else {
+    float e = expf(2.0f * ax);
+    res = (e - 1.0f) / (e + 1.0f);
+  }
+  return copysignf(res, x);
 }

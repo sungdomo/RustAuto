@@ -597,7 +597,7 @@ def prepare_variant(
         rt_objs.append(obj)
 
     # 3. Embedded libc.a, libm.a, libclang_rt.profile.a, libunwind.a, libc++.a
-    libc_srcs = ["crt_start.c", "string.c", "stdlib.c", "stdio.c", "ctype.c"]
+    libc_srcs = ["crt_start.c", "string.c", "stdlib.c", "stdio.c", "ctype.c", "time.c", "fenv.c", "wchar.c"]
     c_objs = []
     for name in libc_srcs:
         src = os.path.join(RUNTIME_DIR, "src", name)
@@ -634,6 +634,8 @@ def prepare_variant(
 
     cxx_src = os.path.join(RUNTIME_DIR, "src", "cxxabi.cpp")
     cxx_obj = os.path.join(obj_cxx, "cxxabi.o")
+    mutex_src = os.path.join(RUNTIME_DIR, "src", "mutex.cpp")
+    mutex_obj = os.path.join(obj_cxx, "mutex.o")
     unwind_src = os.path.join(RUNTIME_DIR, "src", "unwind.cpp")
     unwind_obj = os.path.join(obj_cxx, "unwind.o")
     unwind_core_src = os.path.join(RUNTIME_DIR, "src", "unwind_core.cpp")
@@ -662,6 +664,7 @@ def prepare_variant(
     ]
     for src, obj in (
         (cxx_src, cxx_obj),
+        (mutex_src, mutex_obj),
         (unwind_src, unwind_obj),
         (unwind_core_src, unwind_core_obj),
     ):
@@ -689,7 +692,7 @@ def prepare_variant(
         (libc_lib, c_objs + [setjmp_obj, crt0_obj], ar_base_mt, "ar"),
         (libm_lib, [m_obj], ar_base_mt, "ar"),
         (libunwind_lib, [unwind_core_obj, unwind_asm_obj], ar_base_mt, "ar"),
-        (libcxx_lib, [cxx_obj, unwind_obj, unwind_core_obj, unwind_asm_obj], ar_base_mt, "ar"),
+        (libcxx_lib, [cxx_obj, mutex_obj, unwind_obj, unwind_core_obj, unwind_asm_obj], ar_base_mt, "ar"),
     ]
 
     install_files = [

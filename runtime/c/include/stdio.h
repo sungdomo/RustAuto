@@ -56,6 +56,8 @@ int vsprintf(char *buf, const char *fmt, va_list ap);
 int sprintf(char *buf, const char *fmt, ...);
 int vprintf(const char *fmt, va_list ap);
 int printf(const char *fmt, ...);
+int vsscanf(const char *str, const char *fmt, va_list ap);
+int sscanf(const char *str, const char *fmt, ...);
 
 int _rustauto_putc(int c);
 size_t _rustauto_write(const char *buf, size_t len);

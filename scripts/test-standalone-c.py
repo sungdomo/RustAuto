@@ -24,6 +24,9 @@ HOST_BUILDS = [
     (["{cxx}", "-std=c++17", "-O2", "-Wall", "-Werror", f"{SRC}/standalone_cpp_app.cpp", "-lm", "-o", "build/clang-standalone/host_cpp"]),
     (["{cxx}", "-std=c++17", "-O2", "-Wall", "-Werror", f"{SRC}/standalone_cpp_full_app.cpp", "-lm", "-o", "build/clang-standalone/host_cpp_full"]),
     (["{cxx}", "-std=c++17", "-O2", "-Wall", "-Werror", f"{SRC}/cpp_exceptions_test.cpp", "-o", "build/clang-standalone/host_cpp_exc"]),
+    (["{cc}", "-O2", "-Wall", "-Werror", f"{SRC}/standalone_c11_parity_app.c", "-lm", "-o", "build/clang-standalone/host_c11_parity"]),
+    (["{cxx}", "-std=c++17", "-fno-exceptions", "-O2", "-Wall", "-Werror", f"{SRC}/standalone_cpp17_stl_app.cpp", "-lm", "-o", "build/clang-standalone/host_cpp17_stl_noexc"]),
+    (["{cxx}", "-std=c++17", "-fexceptions", "-O2", "-Wall", "-Werror", f"{SRC}/standalone_cpp17_stl_app.cpp", "-lm", "-o", "build/clang-standalone/host_cpp17_stl_exc"]),
 ]
 
 CROSS_CASES: list[tuple[str, str, list[str], str, str, bool]] = [
@@ -48,6 +51,14 @@ CROSS_CASES: list[tuple[str, str, list[str], str, str, bool]] = [
     ("c_rh850fxu_ccrh.elf", "clang", ["--target=rh850-unknown-none-ccrh", "-mcpu=rh850g4mh-fxu", "-O2", "-g", "-Wall", "-Werror", "-lm"], f"{SRC}/standalone_c_app.c", "0x301505", False),
     ("cpp_full_rh850_ccrh.elf", "clang++", ["--target=rh850-unknown-none-ccrh", "-std=c++17", "-O2", "-g", "-Wall", "-Werror"], f"{SRC}/standalone_cpp_full_app.cpp", "0x301501", False),
     ("cpp_exc_rh850_ccrh.elf", "clang++", ["--target=rh850-unknown-none-ccrh", "-std=c++17", "-fexceptions", "-frtti", "-O2", "-g", "-Wall", "-Werror"], f"{SRC}/cpp_exceptions_test.cpp", "0x301501", True),
+    ("c11_parity_tc37.elf", "clang", ["--target=tricore-unknown-none-eabi", "-O2", "-g", "-Wall", "-Werror", "-lm"], f"{SRC}/standalone_c11_parity_app.c", "0x100000", False),
+    ("c11_parity_tc49.elf", "clang", ["--target=tricore-unknown-none-eabi", "-mcpu=tc49x", "-O2", "-g", "-Wall", "-Werror", "-lm"], f"{SRC}/standalone_c11_parity_app.c", "0x80000", False),
+    ("c11_parity_rh850.elf", "clang", ["--target=rh850-unknown-none-eabi", "-O2", "-g", "-Wall", "-Werror", "-lm"], f"{SRC}/standalone_c11_parity_app.c", "0x301501", False),
+    ("c11_parity_rh850_ccrh.elf", "clang", ["--target=rh850-unknown-none-ccrh", "-O2", "-g", "-Wall", "-Werror", "-lm"], f"{SRC}/standalone_c11_parity_app.c", "0x301501", False),
+    ("cpp17_stl_noexc_tc37.elf", "clang++", ["--target=tricore-unknown-none-eabi", "-std=c++17", "-fno-exceptions", "-O2", "-g", "-Wall", "-Werror"], f"{SRC}/standalone_cpp17_stl_app.cpp", "0x100000", False),
+    ("cpp17_stl_exc_tc37.elf", "clang++", ["--target=tricore-unknown-none-eabi", "-std=c++17", "-fexceptions", "-frtti", "-O2", "-g", "-Wall", "-Werror"], f"{SRC}/standalone_cpp17_stl_app.cpp", "0x100000", True),
+    ("cpp17_stl_noexc_rh850.elf", "clang++", ["--target=rh850-unknown-none-eabi", "-std=c++17", "-fno-exceptions", "-O2", "-g", "-Wall", "-Werror"], f"{SRC}/standalone_cpp17_stl_app.cpp", "0x301501", False),
+    ("cpp17_stl_exc_rh850.elf", "clang++", ["--target=rh850-unknown-none-eabi", "-std=c++17", "-fexceptions", "-frtti", "-O2", "-g", "-Wall", "-Werror"], f"{SRC}/standalone_cpp17_stl_app.cpp", "0x301501", True),
 ]
 
 RUNTIME_CHECKS = [
@@ -311,6 +322,9 @@ def main(argv: list[str] | None = None) -> int:
             "build/clang-standalone/cpp_full_tc37.elf=@exit:build/clang-standalone/host_cpp_full:Standalone turnkey full C++17 (RTTI+EH+setjmp+STL+math)",
             "build/clang-standalone/mc_tc37.elf=72:Standalone multi-core lock + per-core errno",
             "build/clang-standalone/cpp_exc_tc37.elf=@exit:build/clang-standalone/host_cpp_exc:Standalone C++17 exception unwinding (.eh_frame + CSA)",
+            "build/clang-standalone/c11_parity_tc37.elf=@exit:build/clang-standalone/host_c11_parity:Standalone C11 parity (FMA, math, strto*, sscanf, time/fenv/wchar)",
+            "build/clang-standalone/cpp17_stl_noexc_tc37.elf=@exit:build/clang-standalone/host_cpp17_stl_noexc:Standalone C++17 STL (-fno-exceptions)",
+            "build/clang-standalone/cpp17_stl_exc_tc37.elf=@exit:build/clang-standalone/host_cpp17_stl_exc:Standalone C++17 STL (-fexceptions)",
         ],
         cwd=ROOT,
         text=True,
