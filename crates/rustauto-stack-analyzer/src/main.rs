@@ -404,6 +404,44 @@ fn main() {
                 isr.critical_chain.join(" -> ")
             );
         }
+        for tr in &report.traps {
+            println!(
+                "  trap={} table={} class={} worst_stack={} B worst_csa={} (upper={} lower={}) chain={}",
+                tr.symbol,
+                tr.table_kind.as_str(),
+                tr.trap_class,
+                tr.worst_stack_bytes,
+                tr.worst_csa_frames,
+                tr.worst_upper_csa_frames,
+                tr.worst_lower_csa_frames,
+                tr.critical_chain.join(" -> ")
+            );
+        }
+        for c in &report.cores {
+            let fmt_b = |v: Option<u64>| match v {
+                Some(n) => n.to_string(),
+                None => "-".to_string(),
+            };
+            println!(
+                "  core={} ustack={}/{} B ({}) istack={}/{} B ({}) csa={}/{} ({}) entries=[{}] isrs=[{}] traps=[{}]",
+                c.name,
+                c.worst_ustack_bytes,
+                fmt_b(c.effective_ustack_budget_bytes),
+                if c.ustack_passed() { "pass" } else { "fail" },
+                c.worst_istack_bytes,
+                fmt_b(c.effective_istack_budget_bytes),
+                if c.istack_passed() { "pass" } else { "fail" },
+                c.worst_csa_frames,
+                fmt_b(c.effective_csa_budget_frames),
+                if c.csa_passed() { "pass" } else { "fail" },
+                c.entries.join(", "),
+                c.isrs.join(", "),
+                c.traps.join(", "),
+            );
+        }
+        for note in &report.diagnostics {
+            println!("  note: {note}");
+        }
     }
 
     let mut failed = false;
@@ -442,40 +480,81 @@ fn main() {
             failed = true;
         }
     }
-    if let Some(limit) = report.effective_max_stack_bytes {
-        for e in &report.entries {
-            if e.worst_stack_bytes > limit {
+    if !report.cores.is_empty() {
+        for c in &report.cores {
+            if let Some(limit) = c.effective_ustack_budget_bytes
+                && c.worst_ustack_bytes > limit
+            {
                 eprintln!(
-                    "stack budget exceeded for {}: {} B > {} B",
-                    e.entry, e.worst_stack_bytes, limit
+                    "USTACK budget exceeded for {}: {} B > {} B",
+                    c.name, c.worst_ustack_bytes, limit
+                );
+                failed = true;
+            }
+            if let Some(limit) = c.effective_istack_budget_bytes
+                && c.worst_istack_bytes > limit
+            {
+                eprintln!(
+                    "ISTACK budget exceeded for {}: {} B > {} B (isr={} B, trap={} B)",
+                    c.name,
+                    c.worst_istack_bytes,
+                    limit,
+                    c.worst_isr_stack_bytes,
+                    c.worst_trap_stack_bytes
+                );
+                failed = true;
+            }
+            if let Some(limit) = c.effective_csa_budget_frames
+                && c.worst_csa_frames > limit
+            {
+                eprintln!(
+                    "CSA budget exceeded for {}: {} > {} (user={}, isr={}, trap={})",
+                    c.name,
+                    c.worst_csa_frames,
+                    limit,
+                    c.worst_user_csa_frames,
+                    c.worst_isr_csa_frames,
+                    c.worst_trap_csa_frames
                 );
                 failed = true;
             }
         }
-        if !report.isrs.is_empty() && report.system_worst_stack_bytes > limit {
-            eprintln!(
-                "system stack budget exceeded (entries + ISR preemption): {} B > {} B",
-                report.system_worst_stack_bytes, limit
-            );
-            failed = true;
-        }
-    }
-    if let Some(limit) = report.effective_max_csa_frames {
-        for e in &report.entries {
-            if e.worst_csa_frames > limit {
+    } else {
+        if let Some(limit) = report.effective_max_stack_bytes {
+            for e in &report.entries {
+                if e.worst_stack_bytes > limit {
+                    eprintln!(
+                        "stack budget exceeded for {}: {} B > {} B",
+                        e.entry, e.worst_stack_bytes, limit
+                    );
+                    failed = true;
+                }
+            }
+            if !report.isrs.is_empty() && report.system_worst_stack_bytes > limit {
                 eprintln!(
-                    "CSA budget exceeded for {}: {} > {}",
-                    e.entry, e.worst_csa_frames, limit
+                    "system stack budget exceeded (entries + ISR preemption): {} B > {} B",
+                    report.system_worst_stack_bytes, limit
                 );
                 failed = true;
             }
         }
-        if !report.isrs.is_empty() && report.system_worst_csa_frames > limit {
-            eprintln!(
-                "system CSA budget exceeded (entries + ISR preemption): {} > {}",
-                report.system_worst_csa_frames, limit
-            );
-            failed = true;
+        if let Some(limit) = report.effective_max_csa_frames {
+            for e in &report.entries {
+                if e.worst_csa_frames > limit {
+                    eprintln!(
+                        "CSA budget exceeded for {}: {} > {}",
+                        e.entry, e.worst_csa_frames, limit
+                    );
+                    failed = true;
+                }
+            }
+            if !report.isrs.is_empty() && report.system_worst_csa_frames > limit {
+                eprintln!(
+                    "system CSA budget exceeded (entries + ISR preemption): {} > {}",
+                    report.system_worst_csa_frames, limit
+                );
+                failed = true;
+            }
         }
     }
     if failed {

@@ -431,3 +431,122 @@ fn cli_equals_flags_no_strict_and_double_dash_hyphen_elf() {
         "stdout={stdout}"
     );
 }
+
+#[test]
+fn cli_multicore_split_ustack_istack_and_bounded_recursion() {
+    // 1) Split USTACK0 (16 KB) / ISTACK0 (4 KB) with main=14 KB, ISR=3 KB -> exit 0
+    //    and with ISR=5 KB -> exit 1 with ISTACK budget exceeded.
+    let build_split_elf = |isr_bytes: u64| -> Vec<u8> {
+        let mut eb = ElfBuilder::new(EM_TRICORE);
+        eb.text_base = 0x8000_4000;
+        let m0 = eb.add_func("rust_main", &[0x00, 0x90]);
+        let isr0 = eb.add_func("isr_tick", &[0x00, 0x90]);
+        eb.add_stack_size(m0, 14 * 1024);
+        eb.add_stack_size(isr0, isr_bytes);
+        eb.add_abs_sym("__USTACK0_END", 0x7000_8000);
+        eb.add_abs_sym("__USTACK0", 0x7000_8000 + 16 * 1024);
+        eb.add_abs_sym("__ISTACK0_END", 0x7000_4000);
+        eb.add_abs_sym("__ISTACK0", 0x7000_4000 + 4 * 1024);
+        eb.add_abs_sym("__CSA0_BEGIN", 0x7000_0000);
+        eb.add_abs_sym("__CSA0_END", 0x7000_2000);
+
+        // .inttab_tc0 slot 2 -> J32 isr_tick
+        let inttab_addr = 0x8000_2000u32;
+        let slot_pc = inttab_addr + 2 * 32;
+        let disp = ((isr0 as i64 - slot_pc as i64) >> 1) as u32 & 0xFF_FFFF;
+        let mut inttab = vec![0u8; 3 * 32];
+        inttab[2 * 32] = 0x1D;
+        inttab[2 * 32 + 1] = ((disp >> 16) & 0xFF) as u8;
+        inttab[2 * 32 + 2] = (disp & 0xFF) as u8;
+        inttab[2 * 32 + 3] = ((disp >> 8) & 0xFF) as u8;
+        eb.add_raw_section(common::RawSection {
+            name: ".inttab_tc0".to_string(),
+            sh_type: rustauto_elf::SHT_PROGBITS,
+            sh_flags: 0x2 | rustauto_elf::SHF_EXECINSTR,
+            sh_addr: inttab_addr,
+            sh_link: 0,
+            sh_info: 0,
+            sh_entsize: 0,
+            data: inttab,
+        });
+        eb.build()
+    };
+
+    let pass_elf = temp_file_path("split_pass", "elf");
+    let fail_elf = temp_file_path("split_fail", "elf");
+    fs::write(&pass_elf, build_split_elf(3 * 1024)).unwrap();
+    fs::write(&fail_elf, build_split_elf(5 * 1024)).unwrap();
+
+    // No --entry or --isr flags needed!
+    let out_pass = Command::new(bin_path())
+        .arg(&pass_elf)
+        .arg("--strict")
+        .output()
+        .unwrap();
+    let out_fail = Command::new(bin_path())
+        .arg(&fail_elf)
+        .arg("--strict")
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&pass_elf);
+    let _ = fs::remove_file(&fail_elf);
+
+    assert_eq!(
+        out_pass.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_pass.stderr)
+    );
+    let pass_stdout = String::from_utf8_lossy(&out_pass.stdout);
+    assert!(
+        pass_stdout.contains("core=cpu0 ustack=14336/16384 B (pass) istack=3072/4096 B (pass)"),
+        "stdout={pass_stdout}"
+    );
+
+    assert_eq!(out_fail.status.code(), Some(1));
+    let fail_stderr = String::from_utf8_lossy(&out_fail.stderr);
+    assert!(
+        fail_stderr.contains("ISTACK budget exceeded for cpu0: 5120 B > 4096 B"),
+        "stderr={fail_stderr}"
+    );
+
+    // 2) Bounded recursion passes --strict via --config.
+    let mut rec_eb = ElfBuilder::new(EM_TRICORE);
+    rec_eb.text_base = 0x1000;
+    let rec_addr = rec_eb.add_func("fact", &[0x6D, 0x00, 0x00, 0x00, 0x00, 0x90]); // self call
+    rec_eb.add_stack_size(rec_addr, 32);
+    let rec_elf = temp_file_path("bounded_rec", "elf");
+    let rec_cfg = temp_file_path("bounded_rec", "json");
+    fs::write(&rec_elf, rec_eb.build()).unwrap();
+    fs::write(
+        &rec_cfg,
+        r#"{"entries":["fact"],"recursion_bounds":{"fact":4},"strict":true}"#,
+    )
+    .unwrap();
+
+    let out_rec = Command::new(bin_path())
+        .arg(&rec_elf)
+        .arg("--config")
+        .arg(&rec_cfg)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&rec_elf);
+    let _ = fs::remove_file(&rec_cfg);
+
+    assert_eq!(
+        out_rec.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_rec.stderr)
+    );
+    let rec_stdout = String::from_utf8_lossy(&out_rec.stdout);
+    assert!(
+        rec_stdout.contains("\"strict_passed\": true"),
+        "stdout={rec_stdout}"
+    );
+    assert!(
+        rec_stdout.contains("\"worst_stack_bytes\": 128"),
+        "stdout={rec_stdout}"
+    );
+}
