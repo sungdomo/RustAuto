@@ -1,4 +1,5 @@
 use rustauto_targets::Architecture;
+use std::ops::ControlFlow;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -90,6 +91,24 @@ impl Elf32Sym {
     }
 }
 
+/// Zero-allocation borrowed view of an ELF32 `.symtab` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Elf32SymRef<'a> {
+    pub name: &'a [u8],
+    pub st_name: u32,
+    pub st_value: u32,
+    pub st_size: u32,
+    pub st_info: u8,
+    pub st_other: u8,
+    pub st_shndx: u16,
+}
+
+impl Elf32SymRef<'_> {
+    pub fn st_type(&self) -> u8 {
+        self.st_info & 0x0f
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Elf32ValidationReport {
     pub arch: Architecture,
@@ -114,13 +133,17 @@ pub fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, String> {
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-pub fn read_cstr(strtab: &[u8], off: usize) -> String {
+pub fn read_cstr_bytes(strtab: &[u8], off: usize) -> &[u8] {
     if off >= strtab.len() {
-        return String::new();
+        return &[];
     }
     let tail = &strtab[off..];
     let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
-    String::from_utf8_lossy(&tail[..end]).into_owned()
+    &tail[..end]
+}
+
+pub fn read_cstr(strtab: &[u8], off: usize) -> String {
+    String::from_utf8_lossy(read_cstr_bytes(strtab, off)).into_owned()
 }
 
 pub fn parse_elf32(bytes: &[u8]) -> Result<(Elf32Header, Vec<Elf32Phdr>), String> {
@@ -317,6 +340,78 @@ pub fn parse_elf32_sections(bytes: &[u8], hdr: &Elf32Header) -> Result<Vec<Elf32
     Ok(sections)
 }
 
+/// Scan the first valid `.symtab` section in `sections` without allocating
+/// a `Vec<Elf32Sym>` or per-symbol `String`s.
+///
+/// Validates full `.strtab` and `.symtab` bounds before invoking `visitor`, so
+/// truncated tables always return an error even when `visitor` stops early.
+pub fn visit_elf32_symbols<'a, F>(
+    bytes: &'a [u8],
+    sections: &[Elf32Shdr],
+    mut visitor: F,
+) -> Result<(), String>
+where
+    F: FnMut(Elf32SymRef<'a>) -> ControlFlow<()>,
+{
+    for sh in sections {
+        if sh.sh_type != SHT_SYMTAB || sh.sh_entsize < 16 {
+            continue;
+        }
+        let link_idx = sh.sh_link as usize;
+        if link_idx >= sections.len() || sections[link_idx].sh_type != SHT_STRTAB {
+            continue;
+        }
+        let str_off = sections[link_idx].sh_offset as usize;
+        let str_sz = sections[link_idx].sh_size as usize;
+        let strtab = str_off
+            .checked_add(str_sz)
+            .and_then(|end| bytes.get(str_off..end))
+            .ok_or_else(|| "symtab strtab out of bounds".to_string())?;
+
+        let sym_off = sh.sh_offset as usize;
+        let sym_end = sym_off
+            .checked_add(sh.sh_size as usize)
+            .ok_or_else(|| "symbol table offset overflow".to_string())?;
+        if sym_end > bytes.len() {
+            return Err("symbol table out of bounds".to_string());
+        }
+        let sym_entsz = sh.sh_entsize as usize;
+        let count = (sh.sh_size / sh.sh_entsize) as usize;
+        for idx in 0..count {
+            let entry = idx
+                .checked_mul(sym_entsz)
+                .and_then(|rel| sym_off.checked_add(rel))
+                .ok_or_else(|| format!("symbol table entry {idx} offset overflow"))?;
+            let end = entry
+                .checked_add(16)
+                .ok_or_else(|| format!("symbol table entry {idx} out of bounds"))?;
+            if end > bytes.len() {
+                return Err(format!("symbol table entry {idx} out of bounds"));
+            }
+            let st_name = read_u32_le(bytes, entry)?;
+            let st_value = read_u32_le(bytes, entry + 4)?;
+            let st_size = read_u32_le(bytes, entry + 8)?;
+            let st_info = bytes[entry + 12];
+            let st_other = bytes[entry + 13];
+            let st_shndx = read_u16_le(bytes, entry + 14)?;
+            let sym = Elf32SymRef {
+                name: read_cstr_bytes(strtab, st_name as usize),
+                st_name,
+                st_value,
+                st_size,
+                st_info,
+                st_other,
+                st_shndx,
+            };
+            if visitor(sym).is_break() {
+                break;
+            }
+        }
+        break;
+    }
+    Ok(())
+}
+
 pub fn parse_elf32_symbols(bytes: &[u8], sections: &[Elf32Shdr]) -> Result<Vec<Elf32Sym>, String> {
     let mut syms = Vec::new();
     for sh in sections {
@@ -422,14 +517,53 @@ pub fn extract_text_section_from_rel_elf32(bytes: &[u8]) -> Result<Vec<u8>, Stri
         .ok_or_else(|| "no non-empty .text section found in ELF32 object".to_string())
 }
 
+/// Resolve multiple symbol names in a single zero-allocation pass over `.symtab`.
+///
+/// Preserves first-match semantics when `.symtab` contains duplicate symbol names
+/// and stops scanning as soon as all requested names have been matched.
+pub fn find_symbol_values_elf32(
+    bytes: &[u8],
+    sym_names: &[&str],
+) -> Result<Vec<Option<u32>>, String> {
+    let (hdr, _) = parse_elf32(bytes)?;
+    let sections = parse_elf32_sections(bytes, &hdr)?;
+    let mut results = vec![None; sym_names.len()];
+    let mut remaining = sym_names.len();
+
+    visit_elf32_symbols(bytes, &sections, |sym| {
+        if remaining == 0 {
+            return ControlFlow::Break(());
+        }
+        for (slot, target) in results.iter_mut().zip(sym_names.iter()) {
+            if slot.is_none() && sym.name == target.as_bytes() {
+                *slot = Some(sym.st_value);
+                remaining -= 1;
+            }
+        }
+        if remaining == 0 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })?;
+
+    Ok(results)
+}
+
 pub fn find_symbol_value_elf32(bytes: &[u8], sym_name: &str) -> Result<Option<u32>, String> {
     let (hdr, _) = parse_elf32(bytes)?;
     let sections = parse_elf32_sections(bytes, &hdr)?;
-    let syms = parse_elf32_symbols(bytes, &sections)?;
-    Ok(syms
-        .into_iter()
-        .find(|sym| sym.name == sym_name)
-        .map(|sym| sym.st_value))
+    let target = sym_name.as_bytes();
+    let mut found = None;
+    visit_elf32_symbols(bytes, &sections, |sym| {
+        if sym.name == target {
+            found = Some(sym.st_value);
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })?;
+    Ok(found)
 }
 
 pub fn build_minimal_exec_elf32(
@@ -767,5 +901,126 @@ mod tests {
 
         let mul_overflow = make_header(52, 0xFFFF, 0xFFFF);
         assert!(parse_elf32(&mul_overflow).is_err());
+    }
+
+    #[test]
+    fn read_cstr_bytes_handles_valid_unterminated_and_out_of_bounds() {
+        let strtab = b"\0alpha\0beta";
+        assert_eq!(read_cstr_bytes(strtab, 0), b"");
+        assert_eq!(read_cstr_bytes(strtab, 1), b"alpha");
+        assert_eq!(read_cstr_bytes(strtab, 7), b"beta");
+        assert_eq!(read_cstr_bytes(strtab, strtab.len()), b"");
+        assert_eq!(read_cstr_bytes(strtab, strtab.len() + 42), b"");
+    }
+
+    #[test]
+    fn find_symbol_values_elf32_batch_duplicates_and_early_stop() {
+        let mut builder = test_support::Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        let text_idx = builder.add_text(0x8000_0000, SHF_EXECINSTR, &[0x00, 0x00, 0x00, 0x3c]);
+        builder
+            .add_func_symbol("_halt", 0x8000_0010, 4, text_idx)
+            .add_func_symbol("dup_sym", 0x8000_0020, 4, text_idx)
+            .add_func_symbol("dup_sym", 0x8000_0099, 4, text_idx)
+            .add_func_symbol("HIL_MAILBOX", 0x7000_1000, 64, text_idx);
+        let elf = builder.build();
+
+        // Batch resolution preserves first-match semantics and handles duplicate queries.
+        let vals = find_symbol_values_elf32(
+            &elf,
+            &["HIL_MAILBOX", "dup_sym", "missing", "_halt", "dup_sym"],
+        )
+        .unwrap();
+        assert_eq!(
+            vals,
+            vec![
+                Some(0x7000_1000),
+                Some(0x8000_0020),
+                None,
+                Some(0x8000_0010),
+                Some(0x8000_0020),
+            ]
+        );
+        assert_eq!(
+            find_symbol_value_elf32(&elf, "dup_sym").unwrap(),
+            Some(0x8000_0020)
+        );
+        assert_eq!(
+            find_symbol_values_elf32(&elf, &[]).unwrap(),
+            Vec::<Option<u32>>::new()
+        );
+
+        // visit_elf32_symbols stops early when ControlFlow::Break(()) is returned.
+        let (hdr, _) = parse_elf32(&elf).unwrap();
+        let sections = parse_elf32_sections(&elf, &hdr).unwrap();
+        let mut visited = 0usize;
+        visit_elf32_symbols(&elf, &sections, |sym| {
+            visited += 1;
+            if sym.name == b"_halt" {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .unwrap();
+        // Index 0 is STN_UNDEF, index 1 is "_halt".
+        assert_eq!(visited, 2);
+
+        // Missing .shstrtab (e_shstrndx == 0) still resolves symbols cleanly.
+        let no_shstr = build_test_rel_elf32(Some(0));
+        assert_eq!(
+            find_symbol_values_elf32(&no_shstr, &["bar", "foo"]).unwrap(),
+            vec![Some(0x10), Some(0x0)]
+        );
+    }
+
+    #[test]
+    fn find_symbol_values_validates_bounds_before_early_return_and_handles_oob_st_name() {
+        // 1. Out-of-bounds st_name offset is treated as empty byte slice without error.
+        let mut elf = build_test_rel_elf32(None);
+        let (hdr, _) = parse_elf32(&elf).unwrap();
+        let sections = parse_elf32_sections(&elf, &hdr).unwrap();
+        let symtab = sections.iter().find(|s| s.sh_type == SHT_SYMTAB).unwrap();
+        let sym1_off = symtab.sh_offset as usize + symtab.sh_entsize as usize;
+        // Overwrite sym[1] ("foo") st_name with an out-of-bounds offset.
+        elf[sym1_off..sym1_off + 4].copy_from_slice(&0xFFFF_0000u32.to_le_bytes());
+        assert_eq!(
+            find_symbol_values_elf32(&elf, &["foo", "bar"]).unwrap(),
+            vec![None, Some(0x10)]
+        );
+
+        // 2. Truncated .symtab must fail even if the first symbol matches.
+        let mut trunc_sym = build_test_rel_elf32(None);
+        let (hdr, _) = parse_elf32(&trunc_sym).unwrap();
+        let sections = parse_elf32_sections(&trunc_sym, &hdr).unwrap();
+        let symtab_idx = sections
+            .iter()
+            .position(|s| s.sh_type == SHT_SYMTAB)
+            .unwrap();
+        let sym_shdr_off = hdr.e_shoff as usize + symtab_idx * hdr.e_shentsize as usize;
+        // Inflate sh_size past EOF while keeping the first entries valid.
+        trunc_sym[sym_shdr_off + 20..sym_shdr_off + 24]
+            .copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        let err = find_symbol_values_elf32(&trunc_sym, &["foo"]).unwrap_err();
+        assert!(err.contains("symbol table out of bounds"), "{err}");
+        let err_single = find_symbol_value_elf32(&trunc_sym, "foo").unwrap_err();
+        assert!(
+            err_single.contains("symbol table out of bounds"),
+            "{err_single}"
+        );
+
+        // 3. Truncated .strtab must fail with "symtab strtab out of bounds".
+        let mut trunc_str = build_test_rel_elf32(None);
+        let (hdr, _) = parse_elf32(&trunc_str).unwrap();
+        let sections = parse_elf32_sections(&trunc_str, &hdr).unwrap();
+        let strtab_idx = sections
+            .iter()
+            .find(|s| s.sh_type == SHT_SYMTAB)
+            .unwrap()
+            .sh_link as usize;
+        let str_shdr_off = hdr.e_shoff as usize + strtab_idx * hdr.e_shentsize as usize;
+        trunc_str[str_shdr_off + 20..str_shdr_off + 24]
+            .copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        let err_str = find_symbol_values_elf32(&trunc_str, &[]).unwrap_err();
+        assert!(err_str.contains("symtab strtab out of bounds"), "{err_str}");
     }
 }

@@ -1,5 +1,5 @@
 use crate::wait_child_with_timeout;
-use rustauto_elf::{PT_LOAD, find_symbol_value_elf32, parse_elf32, validate_for_arch};
+use rustauto_elf::{PT_LOAD, find_symbol_values_elf32, parse_elf32, validate_for_arch};
 use rustauto_targets::Architecture;
 use rustauto_targets::self_test::is_executable_file;
 use rustauto_targets::temp_fs::{PrivateTempDir, write_private_file};
@@ -554,8 +554,11 @@ pub fn run_elf_gdb(
     let (hdr, _) = parse_elf32(elf_bytes)?;
     let segments = extract_load_segments(elf_bytes)?;
     let gdb_bin = resolve_gdb_bin(cfg.gdb_bin.as_deref(), arch)?;
-    let halt_addr = find_symbol_value_elf32(elf_bytes, &cfg.halt_symbol).unwrap_or(None);
-    let mb_addr = find_symbol_value_elf32(elf_bytes, "HIL_MAILBOX").unwrap_or(None);
+    let [halt_addr, mb_addr] =
+        match find_symbol_values_elf32(elf_bytes, &[cfg.halt_symbol.as_str(), "HIL_MAILBOX"]) {
+            Ok(vals) => [vals[0], vals[1]],
+            Err(_) => [None, None],
+        };
     let ret_reg = return_register_for_arch(arch);
 
     let temp_dir = PrivateTempDir::new("rustauto-gdb")?;
