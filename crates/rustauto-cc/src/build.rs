@@ -86,6 +86,13 @@ enum FilePrefixMap {
     Disabled,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SafetyCheckResolution {
+    Enabled(PathBuf),
+    Disabled,
+    FallbackMissing { expected_path: PathBuf },
+}
+
 /// Builder for compiling freestanding C and C++ sources and archiving them with `llvm-ar rcsD`.
 #[derive(Debug, Clone)]
 pub struct Build<'a> {
@@ -260,14 +267,18 @@ impl<'a> Build<'a> {
 
     /// Explicitly enable or disable wrapping `clang`/`clang++` with `rustauto-safety-check`.
     ///
-    /// By default (when unset), `rustauto-cc` wraps compiler invocations with
-    /// `rustauto-safety-check` when the binary is found in the toolchain `bin/` directory or
-    /// `RUSTC_WRAPPER` and `RUSTAUTO_SAFETY_CHECK` is not set to a falsy boolean
-    /// (`"0"`, `"false"`, `"off"`, `"no"`), falling back
-    /// to direct `clang`/`clang++` invocation if the wrapper binary is absent.
-    /// Calling `.safety_check(true)` requires `rustauto-safety-check` to be present and fails
-    /// if it cannot be located. Calling `.safety_check(false)` always invokes `clang`/`clang++`
-    /// directly.
+    /// By default (when unset and `RUSTAUTO_SAFETY_CHECK` is unset or empty/whitespace),
+    /// `rustauto-cc` wraps compiler invocations with `rustauto-safety-check` when the binary is
+    /// found in the toolchain `bin/` directory or `RUSTC_WRAPPER`. If the wrapper binary is
+    /// absent in implicit default mode, `rustauto-cc` falls back to direct `clang`/`clang++`
+    /// invocation and emits a `cargo:warning=` diagnostic (when `emit_cargo_directives` is
+    /// enabled).
+    ///
+    /// Calling `.safety_check(true)` or setting `RUSTAUTO_SAFETY_CHECK` to a truthy boolean
+    /// (`"1"`, `"true"`, `"on"`, `"yes"`) fails closed with [`Error::ToolchainNotFound`] if
+    /// `rustauto-safety-check` cannot be located. Calling `.safety_check(false)` (which takes
+    /// precedence over `RUSTAUTO_SAFETY_CHECK`) or setting `RUSTAUTO_SAFETY_CHECK` to a falsy
+    /// boolean (`"0"`, `"false"`, `"off"`, `"no"`) silently invokes `clang`/`clang++` directly.
     pub fn safety_check(&mut self, enable: bool) -> &mut Self {
         self.safety_check = Some(enable);
         self
@@ -428,27 +439,33 @@ impl<'a> Build<'a> {
         Ok(args)
     }
 
-    pub(crate) fn resolve_safety_check_bin_with_env<F>(
+    pub(crate) fn resolve_safety_check_with_env<F>(
         &self,
         get_env: &F,
-    ) -> Result<Option<PathBuf>, Error>
+    ) -> Result<SafetyCheckResolution, Error>
     where
         F: Fn(&str) -> Option<String>,
     {
         if self.safety_check == Some(false) {
-            return Ok(None);
+            return Ok(SafetyCheckResolution::Disabled);
         }
 
-        if self.safety_check.is_none()
-            && let Some(val) = get_env("RUSTAUTO_SAFETY_CHECK")
-            && parse_bool_env("RUSTAUTO_SAFETY_CHECK", &val)? == Some(false)
-        {
-            return Ok(None);
-        }
+        let env_opt_in = if self.safety_check.is_none() {
+            match get_env("RUSTAUTO_SAFETY_CHECK") {
+                Some(val) => match parse_bool_env("RUSTAUTO_SAFETY_CHECK", &val)? {
+                    Some(false) => return Ok(SafetyCheckResolution::Disabled),
+                    Some(true) => true,
+                    None => false,
+                },
+                None => false,
+            }
+        } else {
+            false
+        };
 
         let tc_wrapper = self.toolchain.tool("rustauto-safety-check");
         if tc_wrapper.is_file() {
-            return Ok(Some(tc_wrapper));
+            return Ok(SafetyCheckResolution::Enabled(tc_wrapper));
         }
 
         if let Some(wrapper_env) = get_env("RUSTC_WRAPPER") {
@@ -457,7 +474,7 @@ impl<'a> Build<'a> {
                 let candidate = PathBuf::from(trimmed);
                 if is_rustauto_safety_check_path(&candidate) {
                     if candidate.is_file() {
-                        return Ok(Some(candidate));
+                        return Ok(SafetyCheckResolution::Enabled(candidate));
                     }
                     if candidate.components().count() == 1
                         && let Some(path_var) = get_env("PATH")
@@ -465,7 +482,7 @@ impl<'a> Build<'a> {
                         for dir in env::split_paths(&path_var) {
                             let resolved = dir.join(&candidate);
                             if resolved.is_file() {
-                                return Ok(Some(resolved));
+                                return Ok(SafetyCheckResolution::Enabled(resolved));
                             }
                         }
                     }
@@ -476,13 +493,40 @@ impl<'a> Build<'a> {
         if self.safety_check == Some(true) {
             return Err(Error::ToolchainNotFound {
                 details: format!(
-                    "safety_check(true) requested, but 'rustauto-safety-check' was not found in '{}' or RUSTC_WRAPPER",
-                    self.toolchain.bin_dir().display()
+                    "safety_check(true) requested, but 'rustauto-safety-check' was not found at '{}' or via RUSTC_WRAPPER; install 'rustauto-safety-check' or opt out with .safety_check(false) or RUSTAUTO_SAFETY_CHECK=0",
+                    tc_wrapper.display()
                 ),
             });
         }
 
-        Ok(None)
+        if env_opt_in {
+            return Err(Error::ToolchainNotFound {
+                details: format!(
+                    "RUSTAUTO_SAFETY_CHECK enabled, but 'rustauto-safety-check' was not found at '{}' or via RUSTC_WRAPPER; install 'rustauto-safety-check' or opt out with RUSTAUTO_SAFETY_CHECK=0 or .safety_check(false)",
+                    tc_wrapper.display()
+                ),
+            });
+        }
+
+        Ok(SafetyCheckResolution::FallbackMissing {
+            expected_path: tc_wrapper,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolve_safety_check_bin_with_env<F>(
+        &self,
+        get_env: &F,
+    ) -> Result<Option<PathBuf>, Error>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        match self.resolve_safety_check_with_env(get_env)? {
+            SafetyCheckResolution::Enabled(path) => Ok(Some(path)),
+            SafetyCheckResolution::Disabled | SafetyCheckResolution::FallbackMissing { .. } => {
+                Ok(None)
+            }
+        }
     }
 
     /// Compile all registered C/C++ sources, archive them into `lib<lib_name>.a` with
@@ -575,7 +619,20 @@ impl<'a> Build<'a> {
             }
         }
 
-        let safety_check_bin = self.resolve_safety_check_bin_with_env(&get_env)?;
+        let safety_check_bin = match self.resolve_safety_check_with_env(&get_env)? {
+            SafetyCheckResolution::Enabled(path) => Some(path),
+            SafetyCheckResolution::Disabled => None,
+            SafetyCheckResolution::FallbackMissing { expected_path } => {
+                if self.emit_cargo_directives {
+                    let _ = writeln!(
+                        stdout_out,
+                        "cargo:warning=rustauto-cc: '{}' not found (and RUSTC_WRAPPER is not rustauto-safety-check); invoking clang/clang++ directly without safety-check validation. Set RUSTAUTO_SAFETY_CHECK=0 or .safety_check(false) to opt out.",
+                        expected_path.display()
+                    );
+                }
+                None
+            }
+        };
 
         let mut compile_jobs = Vec::with_capacity(self.sources.len());
         let mut objects = Vec::with_capacity(self.sources.len());

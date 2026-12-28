@@ -592,13 +592,118 @@ def test_cpus_build_types_env_and_source_header(tmp: pathlib.Path) -> None:
     assert bad_cargo.returncode != 0 and "ENV{RUSTAUTO_CARGO}" in bad_cargo.stderr
 
 
+def test_safety_check_fail_closed_and_warnings(tmp: pathlib.Path) -> None:
+    """Verify CMake toolchain safety-check fail-closed on explicit opt-in, warning on default fallback,
+    and silent explicit opt-out when rustauto-safety-check is missing."""
+    tc_root = tmp / "safety-tc"
+    setup_mock_toolchain(tc_root)
+    expected_bin = str(tc_root / "bin" / "rustauto-safety-check")
+
+    proj = tmp / "safety-probe"
+    proj.mkdir(parents=True)
+    (proj / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.20)\n"
+        "project(safety_probe LANGUAGES NONE)\n"
+        'file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/launchers.txt"\n'
+        '  "C_LAUNCHER=${CMAKE_C_COMPILER_LAUNCHER}\\n"\n'
+        '  "CXX_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}\\n")\n',
+        encoding="utf-8",
+    )
+
+    def run_cmake(tag: str, tc_file: str, extra_args=None, env_overrides=None, check=True):
+        bdir = tmp / f"safety-{tag}"
+        cmd = [
+            "cmake",
+            "-S",
+            str(proj),
+            "-B",
+            str(bdir),
+            f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / tc_file}",
+            f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
+        ]
+        if extra_args:
+            cmd.extend(extra_args)
+        merged_env = os.environ.copy()
+        merged_env.pop("RUSTAUTO_SAFETY_CHECK", None)
+        if env_overrides:
+            merged_env.update(env_overrides)
+        res = subprocess.run(
+            cmd,
+            env=merged_env,
+            capture_output=True,
+            text=True,
+            check=check,
+        )
+        return res, bdir
+
+    # 1. Explicit -DRUSTAUTO_SAFETY_CHECK=ON fails closed on both TriCore and RH850.
+    for tc_file, tc_tag in (
+        ("tricore-rustauto.cmake", "tricore"),
+        ("rh850-rustauto.cmake", "rh850"),
+    ):
+        res, _ = run_cmake(
+            f"explicit-var-{tc_tag}",
+            tc_file,
+            extra_args=["-DRUSTAUTO_SAFETY_CHECK=ON"],
+            check=False,
+        )
+        assert res.returncode != 0, f"{tc_tag} -DRUSTAUTO_SAFETY_CHECK=ON should fail when binary missing"
+        assert "RUSTAUTO_SAFETY_CHECK" in res.stderr, f"missing source in stderr: {res.stderr}"
+        assert expected_bin in res.stderr, f"missing expected binary path in stderr: {res.stderr}"
+        assert "-DRUSTAUTO_SAFETY_CHECK=OFF" in res.stderr, f"missing opt-out flag in stderr: {res.stderr}"
+
+    # 2. Explicit ENV{RUSTAUTO_SAFETY_CHECK}=1 fails closed.
+    res_env, _ = run_cmake(
+        "explicit-env",
+        "tricore-rustauto.cmake",
+        env_overrides={"RUSTAUTO_SAFETY_CHECK": "1"},
+        check=False,
+    )
+    assert res_env.returncode != 0, "ENV{RUSTAUTO_SAFETY_CHECK}=1 should fail when binary missing"
+    assert "ENV{RUSTAUTO_SAFETY_CHECK}" in res_env.stderr, f"missing env source in stderr: {res_env.stderr}"
+    assert expected_bin in res_env.stderr, f"missing expected path in stderr: {res_env.stderr}"
+    assert "-DRUSTAUTO_SAFETY_CHECK=OFF" in res_env.stderr, f"missing opt-out flag in stderr: {res_env.stderr}"
+
+    # 3. Implicit default mode (unset and whitespace-only ENV) succeeds with CMake Warning.
+    for tag, env_ov in (("default-unset", None), ("default-blank-env", {"RUSTAUTO_SAFETY_CHECK": "   "})):
+        res_def, bdir_def = run_cmake(tag, "tricore-rustauto.cmake", env_overrides=env_ov)
+        assert "CMake Warning" in res_def.stderr, f"{tag} expected CMake Warning in stderr: {res_def.stderr}"
+        assert expected_bin in res_def.stderr, f"{tag} missing expected path in warning: {res_def.stderr}"
+        assert "-DRUSTAUTO_SAFETY_CHECK=OFF" in res_def.stderr, f"{tag} missing opt-out flag in warning: {res_def.stderr}"
+        launchers = (bdir_def / "launchers.txt").read_text(encoding="utf-8")
+        assert "C_LAUNCHER=\n" in launchers and "CXX_LAUNCHER=\n" in launchers, f"unexpected launcher: {launchers}"
+
+    # 4. Explicit opt-out (-DRUSTAUTO_SAFETY_CHECK=OFF, ENV=0, and -D overriding ENV=1) is silent.
+    opt_out_cases = [
+        ("optout-var", ["-DRUSTAUTO_SAFETY_CHECK=OFF"], None),
+        ("optout-env", None, {"RUSTAUTO_SAFETY_CHECK": "0"}),
+        ("optout-var-overrides-env", ["-DRUSTAUTO_SAFETY_CHECK=OFF"], {"RUSTAUTO_SAFETY_CHECK": "1"}),
+    ]
+    for tag, extra, env_ov in opt_out_cases:
+        res_off, bdir_off = run_cmake(tag, "tricore-rustauto.cmake", extra_args=extra, env_overrides=env_ov)
+        assert "CMake Warning" not in res_off.stderr, f"{tag} should not warn on opt-out: {res_off.stderr}"
+        assert "rustauto-safety-check" not in res_off.stderr, f"{tag} unexpected stderr: {res_off.stderr}"
+        launchers = (bdir_off / "launchers.txt").read_text(encoding="utf-8")
+        assert "C_LAUNCHER=\n" in launchers and "CXX_LAUNCHER=\n" in launchers, f"unexpected launcher: {launchers}"
+
+    # 5. When rustauto-safety-check is present, explicit opt-in and default succeed silently and set launchers.
+    write_exec(tc_root / "bin" / "rustauto-safety-check", '#!/bin/sh\nexec "$@"\n')
+    for tag, extra in (("present-default", None), ("present-explicit", ["-DRUSTAUTO_SAFETY_CHECK=ON"])):
+        res_ok, bdir_ok = run_cmake(tag, "tricore-rustauto.cmake", extra_args=extra)
+        assert "CMake Warning" not in res_ok.stderr, f"{tag} unexpected warning: {res_ok.stderr}"
+        launchers = (bdir_ok / "launchers.txt").read_text(encoding="utf-8")
+        assert f"C_LAUNCHER={expected_bin}\n" in launchers, f"{tag} missing C launcher: {launchers}"
+        assert f"CXX_LAUNCHER={expected_bin}\n" in launchers, f"{tag} missing CXX launcher: {launchers}"
+
+
 def main() -> int:
     triple = host_triple()
     with tempfile.TemporaryDirectory(prefix="rustauto-cmake-staticlib-") as td:
         tmp = pathlib.Path(td)
         test_real_cargo_layering_and_incremental(tmp, triple)
         test_cpus_build_types_env_and_source_header(tmp)
-    print("[cmake-staticlib] All Cargo layering, incremental, CPU, build-type, env, and SOURCE+HEADER checks passed.")
+        test_safety_check_fail_closed_and_warnings(tmp)
+    print("[cmake-staticlib] All Cargo layering, incremental, CPU, build-type, env, SOURCE+HEADER, and safety-check tests passed.")
     return 0
 
 

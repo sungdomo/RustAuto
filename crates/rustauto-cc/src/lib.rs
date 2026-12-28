@@ -1698,4 +1698,155 @@ include/a_base.h:\n";
             );
         }
     }
+
+    #[test]
+    fn missing_safety_check_fails_closed_on_explicit_opt_in_warns_on_default_and_silent_on_opt_out()
+    {
+        let tmp = TempDir::new("safety-check-fail-closed");
+        let tc_root = tmp.path().join("tc");
+        let log_file = tmp.path().join("calls.log");
+        make_mock_toolchain(&tc_root, &log_file);
+
+        let tc = Toolchain::from_root(&tc_root, "tricore-tc162-unknown-none-eabi").expect("tc");
+        let expected_bin = tc_root.join("bin/rustauto-safety-check");
+        let expected_bin_str = expected_bin.display().to_string();
+
+        // 1. Explicit env opt-in (1, true, on, yes) fails closed with ToolchainNotFound.
+        for truthy in ["1", "true", "TRUE", "on", "yes"] {
+            let mut build = tc.build();
+            build
+                .file("csrc/sensor.c")
+                .out_dir(tmp.path().join(format!("out_env_{truthy}")));
+            let mut stdout_buf = Vec::new();
+            let mut stderr_buf = Vec::new();
+            let err = build
+                .compile_with_env_and_io(
+                    "env_req",
+                    |k| (k == "RUSTAUTO_SAFETY_CHECK").then(|| truthy.to_string()),
+                    &mut stdout_buf,
+                    &mut stderr_buf,
+                )
+                .expect_err("truthy RUSTAUTO_SAFETY_CHECK must fail closed when binary is missing");
+            assert!(
+                matches!(err, Error::ToolchainNotFound { .. }),
+                "expected Error::ToolchainNotFound for RUSTAUTO_SAFETY_CHECK={truthy}, got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&expected_bin_str),
+                "error must include expected path '{expected_bin_str}': {msg}"
+            );
+            assert!(
+                msg.contains("RUSTAUTO_SAFETY_CHECK=0"),
+                "error must include opt-out hint: {msg}"
+            );
+        }
+
+        // 2. Explicit .safety_check(true) fails closed with ToolchainNotFound and actionable message.
+        {
+            let mut build = tc.build();
+            build
+                .file("csrc/sensor.c")
+                .safety_check(true)
+                .out_dir(tmp.path().join("out_builder_req"));
+            let mut stdout_buf = Vec::new();
+            let mut stderr_buf = Vec::new();
+            let err = build
+                .compile_with_env_and_io("builder_req", |_| None, &mut stdout_buf, &mut stderr_buf)
+                .expect_err(".safety_check(true) must fail closed when binary is missing");
+            assert!(matches!(err, Error::ToolchainNotFound { .. }));
+            let msg = err.to_string();
+            assert!(msg.contains(&expected_bin_str), "missing path in: {msg}");
+            assert!(
+                msg.contains(".safety_check(false)"),
+                "missing opt-out hint in: {msg}"
+            );
+        }
+
+        // 3. Implicit default mode (unset and whitespace-only RUSTAUTO_SAFETY_CHECK) warns via cargo:warning=.
+        for (tag, env_val) in [("unset", None), ("blank", Some("   "))] {
+            let mut build = tc.build();
+            build
+                .file("csrc/sensor.c")
+                .out_dir(tmp.path().join(format!("out_default_{tag}")));
+            let mut stdout_buf = Vec::new();
+            let mut stderr_buf = Vec::new();
+            build
+                .compile_with_env_and_io(
+                    "default_fallback",
+                    |k| {
+                        if k == "RUSTAUTO_SAFETY_CHECK" {
+                            env_val.map(str::to_string)
+                        } else {
+                            None
+                        }
+                    },
+                    &mut stdout_buf,
+                    &mut stderr_buf,
+                )
+                .expect("implicit default mode must fall back to direct clang");
+            let directives = String::from_utf8(stdout_buf).expect("utf8 stdout");
+            let warning_line = directives
+                .lines()
+                .find(|l| l.starts_with("cargo:warning="))
+                .unwrap_or_else(|| {
+                    panic!("expected cargo:warning= for default mode ({tag}), got:\n{directives}")
+                });
+            assert!(
+                warning_line.contains(&expected_bin_str),
+                "warning must include expected path '{expected_bin_str}': {warning_line}"
+            );
+            assert!(
+                warning_line.contains("RUSTAUTO_SAFETY_CHECK=0"),
+                "warning must include opt-out hint: {warning_line}"
+            );
+        }
+
+        // 4. Explicit opt-out via RUSTAUTO_SAFETY_CHECK=0/false/off/no emits no cargo:warning=.
+        for falsy in ["0", "false", "off", "no"] {
+            let mut build = tc.build();
+            build
+                .file("csrc/sensor.c")
+                .out_dir(tmp.path().join(format!("out_optout_{falsy}")));
+            let mut stdout_buf = Vec::new();
+            let mut stderr_buf = Vec::new();
+            build
+                .compile_with_env_and_io(
+                    "optout_env",
+                    |k| (k == "RUSTAUTO_SAFETY_CHECK").then(|| falsy.to_string()),
+                    &mut stdout_buf,
+                    &mut stderr_buf,
+                )
+                .expect("explicit env opt-out must succeed");
+            let directives = String::from_utf8(stdout_buf).expect("utf8 stdout");
+            assert!(
+                !directives.contains("cargo:warning="),
+                "explicit opt-out ({falsy}) must not emit cargo:warning=:\n{directives}"
+            );
+        }
+
+        // 5. Explicit .safety_check(false) takes precedence over truthy RUSTAUTO_SAFETY_CHECK=1 and is silent.
+        {
+            let mut build = tc.build();
+            build
+                .file("csrc/sensor.c")
+                .safety_check(false)
+                .out_dir(tmp.path().join("out_builder_optout_precedence"));
+            let mut stdout_buf = Vec::new();
+            let mut stderr_buf = Vec::new();
+            build
+                .compile_with_env_and_io(
+                    "optout_builder",
+                    |k| (k == "RUSTAUTO_SAFETY_CHECK").then(|| "1".to_string()),
+                    &mut stdout_buf,
+                    &mut stderr_buf,
+                )
+                .expect(".safety_check(false) must override RUSTAUTO_SAFETY_CHECK=1");
+            let directives = String::from_utf8(stdout_buf).expect("utf8 stdout");
+            assert!(
+                !directives.contains("cargo:warning="),
+                ".safety_check(false) must not emit cargo:warning=:\n{directives}"
+            );
+        }
+    }
 }
