@@ -386,6 +386,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref_name }}
+          VERSION: ${{ steps.release-meta.outputs.version }}
           TARBALL: ${{ steps.release-meta.outputs.tarball }}
           CHECKSUM: ${{ steps.release-meta.outputs.checksum }}
           FULL_TARBALL: ${{ steps.release-meta.outputs.full_tarball }}
@@ -395,15 +396,35 @@ jobs:
           REPRO: ${{ steps.release-meta.outputs.repro }}
         run: |
           set -euo pipefail
-          gh release create "${TAG_NAME}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --verify-tag \
-            --generate-notes \
-            --title "RustAuto ${TAG_NAME}" \
-            "${TARBALL}" \
-            "${CHECKSUM}" \
-            "${FULL_TARBALL}" \
-            "${FULL_CHECKSUM}" \
-            "${SBOM}" \
-            "${SBOM_CHECKSUM}" \
+          RELEASE_ARGS=()
+          IS_PRERELEASE="false"
+          if [[ "${VERSION}" == *-* ]]; then
+            IS_PRERELEASE="true"
+            RELEASE_ARGS+=(--prerelease)
+          fi
+          ARTIFACTS=(
+            "${TARBALL}"
+            "${CHECKSUM}"
+            "${FULL_TARBALL}"
+            "${FULL_CHECKSUM}"
+            "${SBOM}"
+            "${SBOM_CHECKSUM}"
             "${REPRO}"
+          )
+          if gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber \
+              "${ARTIFACTS[@]}"
+            gh release edit "${TAG_NAME}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --prerelease="${IS_PRERELEASE}"
+          else
+            gh release create "${TAG_NAME}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --verify-tag \
+              --generate-notes \
+              --title "RustAuto ${TAG_NAME}" \
+              "${RELEASE_ARGS[@]}" \
+              "${ARTIFACTS[@]}"
+          fi
