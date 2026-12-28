@@ -2846,6 +2846,18 @@ def MSUBF32_rrr : InstTC32<(outs DataRegs:$rd),
   let Inst{31-28} = rd;
 }
 
+// TC1.6.2 expands fneg(f32) into xor with 0x80000000 before ISel; match that
+// lowered form so contracted fsub selects msub.f directly.
+def : Pat<(fma (f32 (bitconvert (xor (i32 (bitconvert (f32 DataRegs:$rs1))),
+                                     (i32 -2147483648)))),
+               (f32 DataRegs:$rs2), (f32 DataRegs:$rs3)),
+          (MSUBF32_rrr DataRegs:$rs3, DataRegs:$rs1, DataRegs:$rs2)>;
+def : Pat<(fma (f32 DataRegs:$rs1),
+               (f32 (bitconvert (xor (i32 (bitconvert (f32 DataRegs:$rs2))),
+                                     (i32 -2147483648)))),
+               (f32 DataRegs:$rs3)),
+          (MSUBF32_rrr DataRegs:$rs3, DataRegs:$rs1, DataRegs:$rs2)>;
+
 def QSEEDF32_r : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1),
                           "qseed.f $rd, $rs1", []> {
   bits<4> rd;

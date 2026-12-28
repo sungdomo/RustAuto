@@ -802,6 +802,21 @@ bool TriCoreTargetLowering::isFPImmLegal(const APFloat &Imm, EVT VT,
   return false;
 }
 
+bool TriCoreTargetLowering::isFMAFasterThanFMulAndFAdd(
+    const MachineFunction &MF, EVT VT) const {
+  if (!VT.isSimple())
+    return false;
+
+  switch (VT.getSimpleVT().SimpleTy) {
+  case MVT::f32:
+    return Subtarget.hasFPU();
+  case MVT::f64:
+    return Subtarget.hasDFPU();
+  default:
+    return false;
+  }
+}
+
 SDValue TriCoreTargetLowering::LowerExternalSymbol(SDValue Op,
                                                    SelectionDAG &DAG) const {
   auto *N = cast<ExternalSymbolSDNode>(Op);

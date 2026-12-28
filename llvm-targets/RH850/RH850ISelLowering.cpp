@@ -615,6 +615,21 @@ bool RH850TargetLowering::isFPImmLegal(const APFloat &Imm, EVT VT,
   return false;
 }
 
+bool RH850TargetLowering::isFMAFasterThanFMulAndFAdd(const MachineFunction &MF,
+                                                     EVT VT) const {
+  if (!VT.isSimple())
+    return false;
+
+  switch (VT.getSimpleVT().SimpleTy) {
+  case MVT::f32:
+    return Subtarget.hasFPU();
+  case MVT::v4f32:
+    return Subtarget.hasSIMD();
+  default:
+    return false;
+  }
+}
+
 SDValue RH850TargetLowering::LowerExternalSymbol(SDValue Op,
                                                  SelectionDAG &DAG) const {
   auto *N = cast<ExternalSymbolSDNode>(Op);
