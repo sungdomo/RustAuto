@@ -209,12 +209,20 @@ pub fn render_cargo_toml(
     template: TemplateKind,
     target: &CatalogTarget,
     rustauto_cc_path: Option<&Path>,
+    rustauto_bmhd_path: Option<&Path>,
 ) -> String {
     let is_std = target.os == "rustauto";
     let mut out = format!(
         "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
         escape_quoted(package_name)
     );
+
+    if let Some(bmhd_path) = rustauto_bmhd_path {
+        out.push_str(&format!(
+            "\n[dependencies]\nrustauto-bmhd = {{ path = \"{}\" }}\n",
+            escape_quoted(&path_str(bmhd_path))
+        ));
+    }
 
     if template == TemplateKind::CFfi
         && let Some(cc_path) = rustauto_cc_path
@@ -501,6 +509,49 @@ fn main() -> Result<(), Box<dyn Error>> {{
     )
 }
 
+pub fn render_silicon_boot_header(target: &CatalogTarget, board: BoardMode) -> &'static str {
+    if board != BoardMode::Silicon {
+        return "";
+    }
+    match target.cpu_profile {
+        CpuProfile::Tc162 => {
+            r#"
+use rustauto_bmhd::{BMI_TC3XX_DEFAULT, Tc3xxBmhd};
+
+#[unsafe(link_section = ".bmhd_0")]
+#[used]
+static BMHD0_ORIG: Tc3xxBmhd = Tc3xxBmhd::new(BMI_TC3XX_DEFAULT, 0x8000_0000);
+
+#[unsafe(link_section = ".bmhd_0_copy")]
+#[used]
+static BMHD0_COPY: Tc3xxBmhd = Tc3xxBmhd::new(BMI_TC3XX_DEFAULT, 0x8000_0000);
+"#
+        }
+        CpuProfile::Tc18 => {
+            r#"
+use rustauto_bmhd::{BMI_TC4XX_DEFAULT, Tc4xxBmhd};
+
+#[unsafe(link_section = ".bmhd_0")]
+#[used]
+static BMHD0_ORIG: Tc4xxBmhd = Tc4xxBmhd::new_orig(BMI_TC4XX_DEFAULT, 0x8000_0000);
+
+#[unsafe(link_section = ".bmhd_0_copy")]
+#[used]
+static BMHD0_COPY: Tc4xxBmhd = Tc4xxBmhd::new_copy(BMI_TC4XX_DEFAULT, 0x8000_0000);
+"#
+        }
+        CpuProfile::G3m | CpuProfile::G4mh => {
+            r#"
+use rustauto_bmhd::Rh850OptionBytes;
+
+#[unsafe(link_section = ".opbt")]
+#[used]
+static RH850_OPBT: Rh850OptionBytes = Rh850OptionBytes::default_u2x();
+"#
+        }
+    }
+}
+
 pub fn render_nostd_main_rs() -> &'static str {
     r#"#![no_std]
 #![no_main]
@@ -529,6 +580,36 @@ pub extern "C" fn rust_main() -> u32 {
     q.wrapping_add(fp)
 }
 "#
+}
+
+pub fn render_nostd_main_rs_for(target: &CatalogTarget, board: BoardMode) -> String {
+    let base = render_nostd_main_rs();
+    let header = render_silicon_boot_header(target, board);
+    if header.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}{header}")
+    }
+}
+
+pub fn render_std_main_rs_for(target: &CatalogTarget, board: BoardMode) -> String {
+    let base = render_std_main_rs();
+    let header = render_silicon_boot_header(target, board);
+    if header.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}{header}")
+    }
+}
+
+pub fn render_c_ffi_main_rs_for(target: &CatalogTarget, board: BoardMode) -> String {
+    let base = render_c_ffi_main_rs(target);
+    let header = render_silicon_boot_header(target, board);
+    if header.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}{header}")
+    }
 }
 
 pub fn render_std_main_rs() -> &'static str {
@@ -1522,12 +1603,12 @@ pub fn render_debug_cmm(
 ; RustAuto Lauterbach TRACE32 Script — {banner} ({project_name})
 ; =============================================================================
 ; Usage:
-;   DO debug.cmm [path/to/firmware.elf] [{t32_cpu}]
+;   DO debug.cmm [path/to/firmware.elf] [{t32_cpu}] [ram|flash]
 ;
 ; Target: {triple} (board: {board})
 ; =============================================================================
 
-ENTRY &elf &cpu
+ENTRY &elf &cpu &mode
 
 IF "&elf"==""
 (
@@ -1537,12 +1618,26 @@ IF "&cpu"==""
 (
   &cpu="{t32_cpu}"
 )
+IF "&mode"==""
+(
+  &mode="ram"
+)
 
 RESet
 SYStem.CPU &cpu
 SYStem.Up
 
-Data.LOAD.Elf "&elf"
+IF STRing.LoWeR("&mode")=="flash"
+(
+  FLASH.ReProgram ALL /Erase
+  Data.LOAD.Elf "&elf"
+  FLASH.ReProgram off
+  SYStem.RESetTarget
+)
+ELSE
+(
+  Data.LOAD.Elf "&elf"
+)
 
 IF sYmbol.EXIST({entry_sym})
 (

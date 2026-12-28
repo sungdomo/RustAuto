@@ -2,7 +2,11 @@
 ; RustAuto Lauterbach TRACE32 Starter Script — Infineon AURIX TC4xx (TC1.8)
 ; =============================================================================
 ; Usage:
-;   DO bsp/tricore-tc4xx/debug.cmm <path/to/firmware.elf> [TC4D9XP]
+;   DO bsp/tricore-tc4xx/debug.cmm <path/to/firmware.elf> [TC4D9XP] [ram|flash]
+;
+; Modes:
+;   ram   (default) — RAM-only HIL load into PSPR0/DSPR0 (zero PFLASH writes)
+;   flash           — Program PFLASH00/UCB via FLASH.ReProgram and reset target
 ;
 ; Targets:
 ;   tricore-tc18-unknown-none-eabi / tricore-tc18-unknown-rustauto-eabi
@@ -11,7 +15,7 @@
 ;   DSPR0   : 0x70030000..0x70038000 (32 KiB, mailbox at 0x70030000)
 ; =============================================================================
 
-ENTRY &elf &cpu
+ENTRY &elf &cpu &mode
 
 IF "&elf"==""
 (
@@ -21,16 +25,31 @@ IF "&cpu"==""
 (
   &cpu="TC4D9XP"
 )
+IF "&mode"==""
+(
+  &mode="ram"
+)
 
 RESet
 SYStem.CPU &cpu
 SYStem.Up
 
-; Clear RAM-only HIL mailbox (128 bytes at DSPR0 0x70030000) before loading
-Data.Set D:0x70030000++0x7F %Long 0x0
+IF STRing.LoWeR("&mode")=="flash"
+(
+  ; Opt-in PFLASH programming via TRACE32 FLASH.ReProgram
+  FLASH.ReProgram ALL /Erase
+  Data.LOAD.Elf "&elf"
+  FLASH.ReProgram off
+  SYStem.RESetTarget
+)
+ELSE
+(
+  ; Clear RAM-only HIL mailbox (128 bytes at DSPR0 0x70030000) before loading
+  Data.Set D:0x70030000++0x7F %Long 0x0
 
-; Load RAM-only ELF into PSPR0/DSPR0 (no PFLASH programming)
-Data.LOAD.Elf "&elf"
+  ; Load RAM-only ELF into PSPR0/DSPR0 (no PFLASH programming)
+  Data.LOAD.Elf "&elf"
+)
 
 ; Set breakpoints on entry, _halt, and default trap handlers
 IF sYmbol.EXIST(rust_main)

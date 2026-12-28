@@ -2,7 +2,11 @@
 ; RustAuto Lauterbach TRACE32 Starter Script — Renesas RH850/U2x (G4MH)
 ; =============================================================================
 ; Usage:
-;   DO bsp/rh850-u2x/debug.cmm <path/to/firmware.elf> [R7F702544]
+;   DO bsp/rh850-u2x/debug.cmm <path/to/firmware.elf> [R7F702544] [ram|flash]
+;
+; Modes:
+;   ram   (default) — RAM-only HIL load into CLUSTER_RAM/LOCAL_RAM (zero Code Flash writes)
+;   flash           — Program Code Flash/OPBT via FLASH.ReProgram and reset target
 ;
 ; Targets:
 ;   rh850-g4mh-unknown-none-eabi / rh850-g4mh-unknown-rustauto-eabi
@@ -11,7 +15,7 @@
 ;   LOCAL_RAM   : 0xFDE00000..0xFDE10000 (HIL_MAILBOX at 0xFDE00000)
 ; =============================================================================
 
-ENTRY &elf &cpu
+ENTRY &elf &cpu &mode
 
 IF "&elf"==""
 (
@@ -21,16 +25,31 @@ IF "&cpu"==""
 (
   &cpu="R7F702544"
 )
+IF "&mode"==""
+(
+  &mode="ram"
+)
 
 RESet
 SYStem.CPU &cpu
 SYStem.Up
 
-; Clear 64-byte HIL_MAILBOX in self-mapped LOCAL_RAM (0xFDE00000) before load
-Data.Set D:0xFDE00000++0x3F %Long 0x0
+IF STRing.LoWeR("&mode")=="flash"
+(
+  ; Opt-in Code Flash programming via TRACE32 FLASH.ReProgram
+  FLASH.ReProgram ALL /Erase
+  Data.LOAD.Elf "&elf"
+  FLASH.ReProgram off
+  SYStem.RESetTarget
+)
+ELSE
+(
+  ; Clear 64-byte HIL_MAILBOX in self-mapped LOCAL_RAM (0xFDE00000) before load
+  Data.Set D:0xFDE00000++0x3F %Long 0x0
 
-; Load RAM-only ELF into CLUSTER_RAM / LOCAL_RAM (strictly zero Code Flash writes)
-Data.LOAD.Elf "&elf"
+  ; Load RAM-only ELF into CLUSTER_RAM / LOCAL_RAM (strictly zero Code Flash writes)
+  Data.LOAD.Elf "&elf"
+)
 
 ; Set breakpoints on entry, _halt, and default exception handler
 IF sYmbol.EXIST(rust_main)

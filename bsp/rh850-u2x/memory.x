@@ -9,6 +9,7 @@
 MEMORY
 {
   CFLASH       (rx)  : ORIGIN = 0x00000000, LENGTH = 6M
+  OPBT_AREA    (rx)  : ORIGIN = 0xFF320080, LENGTH = 32
   LOCAL_RAM    (rwx) : ORIGIN = 0xFDE00000, LENGTH = 64K
   PE0_LRAM     (rwx) : ORIGIN = 0xFDC00000, LENGTH = 64K
   PE1_LRAM     (rwx) : ORIGIN = 0xFDA00000, LENGTH = 64K
@@ -37,6 +38,12 @@ PROVIDE(__ep = ORIGIN(LOCAL_RAM));
 
 SECTIONS
 {
+  /* Dedicated RH850/U2x Option Byte (OPBT0..OPBT7) region in CSA */
+  .opbt : ALIGN(4)
+  {
+    KEEP(*(.opbt .option_bytes))
+  } > OPBT_AREA
+
   .vectortable 0x00000000 : ALIGN(512)
   {
     KEEP(*(.vectortable))

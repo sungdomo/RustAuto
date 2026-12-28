@@ -1,4 +1,5 @@
 pub mod external;
+pub mod flash;
 pub mod gdb;
 
 use rustauto_elf::{

@@ -1,5 +1,8 @@
 use rustauto_elf::{EM_TRICORE, EM_V800, find_symbol_value_elf32, parse_elf32, validate_for_arch};
-use rustauto_qemu_runner::external::{ExternalSimConfig, run_elf_external};
+use rustauto_qemu_runner::external::{
+    ExternalFlashConfig, ExternalSimConfig, run_elf_external, run_elf_flash_external,
+};
+use rustauto_qemu_runner::flash::{FlashValidationOptions, validate_elf_for_flash};
 use rustauto_qemu_runner::gdb::{
     GdbConfig, GdbMode, run_elf_gdb_with_stream, validate_gdb_target, validate_halt_symbol,
 };
@@ -42,6 +45,24 @@ impl RunnerBackend {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlasherBackend {
+    GdbLoad,
+    External,
+}
+
+impl FlasherBackend {
+    fn parse(raw: &str, source: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "gdb-load" => Ok(Self::GdbLoad),
+            "external" => Ok(Self::External),
+            other => Err(format!(
+                "invalid flasher '{other}' from {source} (expected gdb-load or external)"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 struct RunnerEnv<'a> {
     backend: Option<&'a str>,
@@ -50,6 +71,8 @@ struct RunnerEnv<'a> {
     gdb_target: Option<&'a str>,
     gdb_bin: Option<&'a str>,
     sim_cmd: Option<&'a str>,
+    flasher: Option<&'a str>,
+    flash_cmd: Option<&'a str>,
     machine: Option<&'a str>,
     cpu: Option<&'a str>,
     timeout_ms: Option<&'a str>,
@@ -70,12 +93,16 @@ struct RunnerConfig {
     gdb_mode: GdbMode,
     gdb_stream: bool,
     sim_cmd: Option<String>,
+    flash: bool,
+    flasher: Option<FlasherBackend>,
+    flash_cmd: Option<String>,
+    allow_confirmed_ucb: bool,
     quiet: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ParseOutcome {
-    Run(RunnerConfig),
+    Run(Box<RunnerConfig>),
     Help,
     Version,
 }
@@ -106,6 +133,14 @@ Options:
   --gdb-stream           Use GDB-MI memory reads/writes for _SEGGER_RTT console streaming in --backend gdb.
   --sim-cmd <TEMPLATE>   External simulator command template for --backend external
                          (env: RUSTAUTO_SIM_CMD). Placeholders: {{elf}}, {{cpu}}, {{halt_symbol}}, {{timeout_ms}}.
+  --flash                Opt-in Flash programming mode (default: RAM-only execution). Validates Flash
+                         address windows, AURIX BMHD CRC-32/UCB state, and RH850 Option Bytes first.
+  --flasher <FLASHER>    Flash programming backend for --flash: gdb-load or external
+                         (env: RUSTAUTO_FLASHER).
+  --flash-cmd <TEMPLATE> External vendor flasher CLI template for --flash --flasher external
+                         (env: RUSTAUTO_FLASH_CMD; e.g. AurixFlasher, MemTool, PLS UDE, rfp-cli).
+  --allow-confirmed-ucb  Allow flashing AURIX UCB blocks with CONFIRMATION_CONFIRMED (0x57B5327F).
+                         Blocked by default to prevent permanent debug lockout on physical silicon.
   -q, --quiet            Suppress target _SEGGER_RTT console output (print only the summary).
   --no-console           Alias for --quiet (also enabled via RUSTAUTO_QEMU_QUIET=1).
   -h, --help             Show this help message and exit.
@@ -118,6 +153,8 @@ Environment:
   RUSTAUTO_GDB_TARGET      Default remote GDB target (<HOST:PORT>) for --backend gdb.
   RUSTAUTO_GDB_BIN         Override GDB executable path for --backend gdb.
   RUSTAUTO_SIM_CMD         Default external simulator command template for --backend external.
+  RUSTAUTO_FLASHER         Default flasher backend (gdb-load or external) when --flash is enabled.
+  RUSTAUTO_FLASH_CMD       Default external flasher CLI template when --flash --flasher external is enabled.
   RUSTAUTO_QEMU_BIN        Override qemu-system-tricore executable path.
   RUSTAUTO_QEMU_MACHINE    Default QEMU TriCore machine model.
   RUSTAUTO_QEMU_CPU        Default QEMU TriCore CPU model.
@@ -211,6 +248,13 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
     let mut gdb_mode = GdbMode::Batch;
     let mut gdb_stream = false;
     let mut sim_cmd = non_empty_trimmed(env_vars.sim_cmd);
+    let mut flash = false;
+    let mut flasher = match env_vars.flasher.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(FlasherBackend::parse(raw, "RUSTAUTO_FLASHER")?),
+        None => None,
+    };
+    let mut flash_cmd = non_empty_trimmed(env_vars.flash_cmd);
+    let mut allow_confirmed_ucb = false;
     let mut quiet = parse_bool_env(env_vars.quiet, "RUSTAUTO_QEMU_QUIET")?;
     let mut elf_path: Option<PathBuf> = None;
 
@@ -330,6 +374,38 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
                 sim_cmd = Some(val.to_string());
             }
             ArgToken::Flag {
+                name: "--flash",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--flash", inline_value)?;
+                flash = true;
+            }
+            ArgToken::Flag {
+                name: "--flasher",
+                inline_value,
+            } => {
+                let val =
+                    parser.take_value("--flasher", inline_value, Some("<gdb-load|external>"))?;
+                flasher = Some(FlasherBackend::parse(val, "--flasher")?);
+            }
+            ArgToken::Flag {
+                name: "--flash-cmd",
+                inline_value,
+            } => {
+                let val = parser.take_value("--flash-cmd", inline_value, Some("<TEMPLATE>"))?;
+                if val.trim().is_empty() {
+                    return Err("--flash-cmd must not be empty".to_string());
+                }
+                flash_cmd = Some(val.to_string());
+            }
+            ArgToken::Flag {
+                name: "--allow-confirmed-ucb",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--allow-confirmed-ucb", inline_value)?;
+                allow_confirmed_ucb = true;
+            }
+            ArgToken::Flag {
                 name: "--cpu",
                 inline_value,
             } => {
@@ -382,7 +458,7 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
         return Err("missing required <ELF_PATH> argument (use --help for usage)".to_string());
     };
 
-    Ok(ParseOutcome::Run(RunnerConfig {
+    Ok(ParseOutcome::Run(Box::new(RunnerConfig {
         elf_path,
         backend,
         machine,
@@ -395,8 +471,12 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
         gdb_mode,
         gdb_stream,
         sim_cmd,
+        flash,
+        flasher,
+        flash_cmd,
+        allow_confirmed_ucb,
         quiet,
-    }))
+    })))
 }
 
 fn format_rh850_diagnostic(elf_path: &std::path::Path) -> String {
@@ -540,6 +620,7 @@ fn run_gdb_backend(
         capture_rtt: !cfg.quiet,
         stream_rtt: cfg.gdb_stream,
         stdin_data,
+        flash: false,
     };
 
     let report = if !cfg.quiet && cfg.gdb_stream && cfg.gdb_mode == GdbMode::Batch {
@@ -611,6 +692,96 @@ fn run_external_backend(
     run_elf_external(&cfg.elf_path, elf_bytes, arch, &ext_cfg)
 }
 
+fn run_flash_backend(
+    cfg: &RunnerConfig,
+    elf_bytes: &[u8],
+    arch: Architecture,
+) -> Result<i32, String> {
+    if cfg.backend == Some(RunnerBackend::Qemu) {
+        return Err(
+            "--flash is not supported with --backend qemu; use --flasher gdb-load with --gdb-target \
+             or --flasher external with --flash-cmd"
+                .to_string(),
+        );
+    }
+
+    let report = validate_elf_for_flash(
+        elf_bytes,
+        arch,
+        &FlashValidationOptions {
+            allow_confirmed_ucb: cfg.allow_confirmed_ucb,
+        },
+    )?;
+
+    let flasher = match cfg.flasher {
+        Some(f) => f,
+        None => match cfg.backend {
+            Some(RunnerBackend::Gdb) => FlasherBackend::GdbLoad,
+            Some(RunnerBackend::External) => FlasherBackend::External,
+            _ if cfg.flash_cmd.is_some() => FlasherBackend::External,
+            _ if cfg.gdb_target.is_some() => FlasherBackend::GdbLoad,
+            _ => {
+                return Err(
+                    "--flash requires --flasher gdb-load (with --gdb-target / RUSTAUTO_GDB_TARGET) \
+                     or --flasher external (with --flash-cmd / RUSTAUTO_FLASH_CMD)"
+                        .to_string(),
+                );
+            }
+        },
+    };
+
+    match flasher {
+        FlasherBackend::GdbLoad => {
+            let Some(target) = cfg.gdb_target.as_deref() else {
+                return Err(
+                    "--flash --flasher gdb-load requires --gdb-target <HOST:PORT> or RUSTAUTO_GDB_TARGET"
+                        .to_string(),
+                );
+            };
+            let gdb_cfg = GdbConfig {
+                target: target.to_string(),
+                gdb_bin: cfg.gdb_bin.clone(),
+                mode: cfg.gdb_mode,
+                halt_symbol: cfg.halt_symbol.clone(),
+                timeout_ms: cfg.timeout_ms,
+                capture_rtt: false,
+                stream_rtt: false,
+                stdin_data: Vec::new(),
+                flash: true,
+            };
+            let run_report =
+                run_elf_gdb_with_stream(&cfg.elf_path, elf_bytes, arch, &gdb_cfg, None)?;
+            if cfg.gdb_mode == GdbMode::Batch {
+                println!(
+                    "[rustauto-runner] {} (flash=gdb-load, target={}, entry=0x{:08x}, flash_segs={}, bmhd={}, opbt={}): verified",
+                    cfg.elf_path.display(),
+                    target,
+                    run_report.entry,
+                    report.flash_load_segments,
+                    report.bmhd_blocks_verified,
+                    report.opbt_verified,
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        FlasherBackend::External => {
+            let Some(template) = cfg.flash_cmd.as_deref() else {
+                return Err(
+                    "--flash --flasher external requires --flash-cmd <TEMPLATE> or RUSTAUTO_FLASH_CMD"
+                        .to_string(),
+                );
+            };
+            let ext_cfg = ExternalFlashConfig {
+                template: template.to_string(),
+                cpu: cfg.cpu.clone(),
+                halt_symbol: cfg.halt_symbol.clone(),
+                timeout_ms: cfg.timeout_ms,
+            };
+            run_elf_flash_external(&cfg.elf_path, elf_bytes, arch, &ext_cfg)
+        }
+    }
+}
+
 fn run(cfg: &RunnerConfig) -> Result<i32, String> {
     let elf_bytes = fs::read(&cfg.elf_path)
         .map_err(|e| format!("failed to read ELF {}: {e}", cfg.elf_path.display()))?;
@@ -630,6 +801,10 @@ fn run(cfg: &RunnerConfig) -> Result<i32, String> {
     };
 
     validate_for_arch(&elf_bytes, arch)?;
+
+    if cfg.flash {
+        return run_flash_backend(cfg, &elf_bytes, arch);
+    }
 
     let backend = match (arch, cfg.backend) {
         (Architecture::TriCore, None) => RunnerBackend::Qemu,
@@ -656,6 +831,8 @@ fn main() {
     let env_gdb_target = env::var("RUSTAUTO_GDB_TARGET").ok();
     let env_gdb_bin = env::var("RUSTAUTO_GDB_BIN").ok();
     let env_sim_cmd = env::var("RUSTAUTO_SIM_CMD").ok();
+    let env_flasher = env::var("RUSTAUTO_FLASHER").ok();
+    let env_flash_cmd = env::var("RUSTAUTO_FLASH_CMD").ok();
     let env_machine = env::var("RUSTAUTO_QEMU_MACHINE").ok();
     let env_cpu = env::var("RUSTAUTO_QEMU_CPU").ok();
     let env_timeout_ms = env::var("RUSTAUTO_QEMU_TIMEOUT_MS").ok();
@@ -668,6 +845,8 @@ fn main() {
         gdb_target: env_gdb_target.as_deref(),
         gdb_bin: env_gdb_bin.as_deref(),
         sim_cmd: env_sim_cmd.as_deref(),
+        flasher: env_flasher.as_deref(),
+        flash_cmd: env_flash_cmd.as_deref(),
         machine: env_machine.as_deref(),
         cpu: env_cpu.as_deref(),
         timeout_ms: env_timeout_ms.as_deref(),
@@ -710,7 +889,7 @@ mod tests {
         let out = parse_args_with_env(&s(&["app.elf"]), RunnerEnv::default()).unwrap();
         assert_eq!(
             out,
-            ParseOutcome::Run(RunnerConfig {
+            ParseOutcome::Run(Box::new(RunnerConfig {
                 elf_path: PathBuf::from("app.elf"),
                 backend: None,
                 machine: DEFAULT_TRICORE_MACHINE.to_string(),
@@ -723,15 +902,19 @@ mod tests {
                 gdb_mode: GdbMode::Batch,
                 gdb_stream: false,
                 sim_cmd: None,
+                flash: false,
+                flasher: None,
+                flash_cmd: None,
+                allow_confirmed_ucb: false,
                 quiet: false,
-            })
+            }))
         );
 
         let out =
             parse_args_with_env(&s(&["app.elf", "--gdb", "2345"]), RunnerEnv::default()).unwrap();
         assert_eq!(
             out,
-            ParseOutcome::Run(RunnerConfig {
+            ParseOutcome::Run(Box::new(RunnerConfig {
                 elf_path: PathBuf::from("app.elf"),
                 backend: None,
                 machine: DEFAULT_TRICORE_MACHINE.to_string(),
@@ -744,14 +927,18 @@ mod tests {
                 gdb_mode: GdbMode::Batch,
                 gdb_stream: false,
                 sim_cmd: None,
+                flash: false,
+                flasher: None,
+                flash_cmd: None,
+                allow_confirmed_ucb: false,
                 quiet: false,
-            })
+            }))
         );
 
         let out = parse_args_with_env(&s(&["--gdb", "app.elf"]), RunnerEnv::default()).unwrap();
         assert_eq!(
             out,
-            ParseOutcome::Run(RunnerConfig {
+            ParseOutcome::Run(Box::new(RunnerConfig {
                 elf_path: PathBuf::from("app.elf"),
                 backend: None,
                 machine: DEFAULT_TRICORE_MACHINE.to_string(),
@@ -764,15 +951,19 @@ mod tests {
                 gdb_mode: GdbMode::Batch,
                 gdb_stream: false,
                 sim_cmd: None,
+                flash: false,
+                flasher: None,
+                flash_cmd: None,
+                allow_confirmed_ucb: false,
                 quiet: false,
-            })
+            }))
         );
 
         let out =
             parse_args_with_env(&s(&["app.elf", "--gdb=3333"]), RunnerEnv::default()).unwrap();
         assert_eq!(
             out,
-            ParseOutcome::Run(RunnerConfig {
+            ParseOutcome::Run(Box::new(RunnerConfig {
                 elf_path: PathBuf::from("app.elf"),
                 backend: None,
                 machine: DEFAULT_TRICORE_MACHINE.to_string(),
@@ -785,15 +976,19 @@ mod tests {
                 gdb_mode: GdbMode::Batch,
                 gdb_stream: false,
                 sim_cmd: None,
+                flash: false,
+                flasher: None,
+                flash_cmd: None,
+                allow_confirmed_ucb: false,
                 quiet: false,
-            })
+            }))
         );
 
         for flag in ["-q", "--quiet", "--no-console"] {
             let out = parse_args_with_env(&s(&[flag, "app.elf"]), RunnerEnv::default()).unwrap();
             assert_eq!(
                 out,
-                ParseOutcome::Run(RunnerConfig {
+                ParseOutcome::Run(Box::new(RunnerConfig {
                     elf_path: PathBuf::from("app.elf"),
                     backend: None,
                     machine: DEFAULT_TRICORE_MACHINE.to_string(),
@@ -806,8 +1001,12 @@ mod tests {
                     gdb_mode: GdbMode::Batch,
                     gdb_stream: false,
                     sim_cmd: None,
+                    flash: false,
+                    flasher: None,
+                    flash_cmd: None,
+                    allow_confirmed_ucb: false,
                     quiet: true,
-                })
+                }))
             );
         }
     }
@@ -829,7 +1028,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            ParseOutcome::Run(RunnerConfig {
+            ParseOutcome::Run(Box::new(RunnerConfig {
                 elf_path: PathBuf::from("app.elf"),
                 backend: None,
                 machine: "tc49x_board".to_string(),
@@ -842,8 +1041,12 @@ mod tests {
                 gdb_mode: GdbMode::Batch,
                 gdb_stream: false,
                 sim_cmd: None,
+                flash: false,
+                flasher: None,
+                flash_cmd: None,
+                allow_confirmed_ucb: false,
                 quiet: true,
-            })
+            }))
         );
 
         let out = parse_args_with_env(
@@ -857,7 +1060,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            ParseOutcome::Run(RunnerConfig {
+            ParseOutcome::Run(Box::new(RunnerConfig {
                 elf_path: PathBuf::from("app.elf"),
                 backend: None,
                 machine: DEFAULT_TRICORE_MACHINE.to_string(),
@@ -870,8 +1073,12 @@ mod tests {
                 gdb_mode: GdbMode::Batch,
                 gdb_stream: false,
                 sim_cmd: None,
+                flash: false,
+                flasher: None,
+                flash_cmd: None,
+                allow_confirmed_ucb: false,
                 quiet: false,
-            })
+            }))
         );
 
         let out = parse_args_with_env(
@@ -884,7 +1091,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            ParseOutcome::Run(RunnerConfig {
+            ParseOutcome::Run(Box::new(RunnerConfig {
                 elf_path: PathBuf::from("app.elf"),
                 backend: None,
                 machine: DEFAULT_TRICORE_MACHINE.to_string(),
@@ -897,8 +1104,12 @@ mod tests {
                 gdb_mode: GdbMode::Batch,
                 gdb_stream: false,
                 sim_cmd: None,
+                flash: false,
+                flasher: None,
+                flash_cmd: None,
+                allow_confirmed_ucb: false,
                 quiet: false,
-            })
+            }))
         );
     }
 
@@ -922,7 +1133,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            ParseOutcome::Run(RunnerConfig {
+            ParseOutcome::Run(Box::new(RunnerConfig {
                 elf_path: PathBuf::from("rh850.elf"),
                 backend: Some(RunnerBackend::Gdb),
                 machine: DEFAULT_TRICORE_MACHINE.to_string(),
@@ -935,8 +1146,12 @@ mod tests {
                 gdb_mode: GdbMode::Interactive,
                 gdb_stream: true,
                 sim_cmd: None,
+                flash: false,
+                flasher: None,
+                flash_cmd: None,
+                allow_confirmed_ucb: false,
                 quiet: false,
-            })
+            }))
         );
 
         let out = parse_args_with_env(
@@ -950,7 +1165,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            ParseOutcome::Run(RunnerConfig {
+            ParseOutcome::Run(Box::new(RunnerConfig {
                 elf_path: PathBuf::from("app.elf"),
                 backend: Some(RunnerBackend::External),
                 machine: "custom_board".to_string(),
@@ -963,8 +1178,12 @@ mod tests {
                 gdb_mode: GdbMode::Batch,
                 gdb_stream: false,
                 sim_cmd: Some("tsim --cpu={cpu} {elf}".to_string()),
+                flash: false,
+                flasher: None,
+                flash_cmd: None,
+                allow_confirmed_ucb: false,
                 quiet: false,
-            })
+            }))
         );
     }
 
@@ -1051,5 +1270,67 @@ mod tests {
         assert!(msg.contains("bsp/rh850-u2x/debug.cmm"));
         assert!(msg.contains("bsp/rh850-u2x/.gdbinit"));
         assert!(msg.contains("bsp/rh850-u2x/launch.json"));
+    }
+
+    #[test]
+    fn parses_flash_flags_and_keeps_ram_only_default() {
+        // Setting RUSTAUTO_FLASHER / RUSTAUTO_FLASH_CMD alone must never enable flash mode.
+        let ParseOutcome::Run(default_cfg) = parse_args_with_env(
+            &s(&["app.elf"]),
+            RunnerEnv {
+                flasher: Some("external"),
+                flash_cmd: Some("rfp-cli -file {elf}"),
+                ..RunnerEnv::default()
+            },
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert!(!default_cfg.flash);
+        assert_eq!(default_cfg.flasher, Some(FlasherBackend::External));
+        assert_eq!(
+            default_cfg.flash_cmd.as_deref(),
+            Some("rfp-cli -file {elf}")
+        );
+        assert!(!default_cfg.allow_confirmed_ucb);
+
+        // Explicit --flash with --flasher gdb-load
+        let ParseOutcome::Run(gdb_flash) = parse_args_with_env(
+            &s(&[
+                "--backend",
+                "gdb",
+                "--flash",
+                "--flasher",
+                "gdb-load",
+                "--gdb-target",
+                "localhost:2331",
+                "--allow-confirmed-ucb",
+                "ecu.elf",
+            ]),
+            RunnerEnv::default(),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert!(gdb_flash.flash);
+        assert_eq!(gdb_flash.flasher, Some(FlasherBackend::GdbLoad));
+        assert!(gdb_flash.allow_confirmed_ucb);
+
+        // Invalid flasher rejected
+        assert!(
+            parse_args_with_env(
+                &s(&["--flash", "--flasher=bogus", "ecu.elf"]),
+                RunnerEnv::default()
+            )
+            .is_err()
+        );
+        assert!(parse_args_with_env(&s(&["--flash=1", "ecu.elf"]), RunnerEnv::default()).is_err());
+        assert!(
+            parse_args_with_env(
+                &s(&["--flash", "--flash-cmd", "   ", "ecu.elf"]),
+                RunnerEnv::default()
+            )
+            .is_err()
+        );
     }
 }

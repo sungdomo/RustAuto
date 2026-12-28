@@ -956,6 +956,24 @@ where
         None
     };
 
+    let rustauto_bmhd_dep = if board == BoardMode::Silicon && cfg.template != TemplateKind::CmakeCpp
+    {
+        if cfg.vendor_crates {
+            let src_bmhd = assets.crates_dir.join("rustauto-bmhd");
+            if !src_bmhd.join("Cargo.toml").is_file() {
+                return Err(format!(
+                    "cannot vendor rustauto-bmhd: '{}' not found (pass --prefix <dir> pointing to an installed RustAuto prefix)",
+                    src_bmhd.display()
+                ));
+            }
+            Some(PathBuf::from("vendor/rustauto-bmhd"))
+        } else {
+            Some(assets.crates_dir.join("rustauto-bmhd"))
+        }
+    } else {
+        None
+    };
+
     fs::create_dir_all(&cfg.project_dir).map_err(|e| {
         format!(
             "failed to create project directory '{}': {e}",
@@ -967,12 +985,24 @@ where
     let bsp = templates::select_bsp(target, board);
     let rust_toolchain_toml = templates::render_rust_toolchain_toml(&rustup_toolchain);
 
+    if cfg.vendor_crates && rustauto_bmhd_dep.is_some() {
+        let src_bmhd = assets.crates_dir.join("rustauto-bmhd");
+        let dst_bmhd = cfg.project_dir.join("vendor").join("rustauto-bmhd");
+        copy_dir_excluding_target(&src_bmhd, &dst_bmhd, &mut written)?;
+    }
+
     match cfg.template {
         TemplateKind::NoStd => {
             write_project_file(
                 &cfg.project_dir,
                 "Cargo.toml",
-                &templates::render_cargo_toml(&package_name, cfg.template, target, None),
+                &templates::render_cargo_toml(
+                    &package_name,
+                    cfg.template,
+                    target,
+                    None,
+                    rustauto_bmhd_dep.as_deref(),
+                ),
                 &mut written,
             )?;
             write_project_file(
@@ -998,7 +1028,7 @@ where
             write_project_file(
                 &cfg.project_dir,
                 "src/main.rs",
-                templates::render_nostd_main_rs(),
+                &templates::render_nostd_main_rs_for(target, board),
                 &mut written,
             )?;
         }
@@ -1006,7 +1036,13 @@ where
             write_project_file(
                 &cfg.project_dir,
                 "Cargo.toml",
-                &templates::render_cargo_toml(&package_name, cfg.template, target, None),
+                &templates::render_cargo_toml(
+                    &package_name,
+                    cfg.template,
+                    target,
+                    None,
+                    rustauto_bmhd_dep.as_deref(),
+                ),
                 &mut written,
             )?;
             write_project_file(
@@ -1024,7 +1060,7 @@ where
             write_project_file(
                 &cfg.project_dir,
                 "src/main.rs",
-                templates::render_std_main_rs(),
+                &templates::render_std_main_rs_for(target, board),
                 &mut written,
             )?;
         }
@@ -1042,6 +1078,7 @@ where
                     cfg.template,
                     target,
                     rustauto_cc_dep.as_deref(),
+                    rustauto_bmhd_dep.as_deref(),
                 ),
                 &mut written,
             )?;
@@ -1066,7 +1103,7 @@ where
             write_project_file(
                 &cfg.project_dir,
                 "src/main.rs",
-                templates::render_c_ffi_main_rs(target),
+                &templates::render_c_ffi_main_rs_for(target, board),
                 &mut written,
             )?;
             write_project_file(
@@ -1346,6 +1383,24 @@ mod tests {
             share
                 .join("crates")
                 .join("rustauto-cc")
+                .join("src")
+                .join("lib.rs"),
+            "// mock\n",
+        )
+        .unwrap();
+        fs::create_dir_all(share.join("crates").join("rustauto-bmhd").join("src")).unwrap();
+        fs::write(
+            share
+                .join("crates")
+                .join("rustauto-bmhd")
+                .join("Cargo.toml"),
+            "[package]\nname = \"rustauto-bmhd\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            share
+                .join("crates")
+                .join("rustauto-bmhd")
                 .join("src")
                 .join("lib.rs"),
             "// mock\n",
@@ -3381,6 +3436,150 @@ mod tests {
         );
         assert!(dest_allowed.join("Cargo.toml").is_file());
         assert!(dest_allowed.join("build.rs").is_file());
+    }
+
+    #[test]
+    fn silicon_scaffolds_wire_bmhd_and_rh850_opbt_while_qemu_and_ram_hil_omit_them() {
+        let root = temp_dir("silicon_boot_headers");
+        let prefix = make_mock_prefix(&root);
+
+        // 1. TC3xx silicon -> .bmhd_0 & .bmhd_0_copy using Tc3xxBmhd
+        let tc3_dir = root.join("tc3-silicon");
+        scaffold_project(&CliConfig {
+            project_dir: tc3_dir.clone(),
+            package_name: None,
+            target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+            template: TemplateKind::NoStd,
+            board: Some(BoardMode::Silicon),
+            cpu: None,
+            prefix: Some(prefix.clone()),
+            allow_missing_prefix: false,
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::all(),
+            vendor_crates: false,
+            force: false,
+        })
+        .unwrap();
+        let tc3_toml = fs::read_to_string(tc3_dir.join("Cargo.toml")).unwrap();
+        assert!(tc3_toml.contains("rustauto-bmhd = { path ="), "{tc3_toml}");
+        let tc3_main = fs::read_to_string(tc3_dir.join("src/main.rs")).unwrap();
+        assert!(
+            tc3_main.contains("link_section = \".bmhd_0\""),
+            "{tc3_main}"
+        );
+        assert!(
+            tc3_main.contains("link_section = \".bmhd_0_copy\""),
+            "{tc3_main}"
+        );
+        assert!(tc3_main.contains("Tc3xxBmhd::new"), "{tc3_main}");
+
+        // 2. TC4xx silicon -> .bmhd_0 & .bmhd_0_copy using Tc4xxBmhd::new_orig / new_copy
+        let tc4_dir = root.join("tc4-silicon");
+        scaffold_project(&CliConfig {
+            project_dir: tc4_dir.clone(),
+            package_name: None,
+            target: Some("tricore-tc18-unknown-none-eabi".to_string()),
+            template: TemplateKind::NoStd,
+            board: Some(BoardMode::Silicon),
+            cpu: None,
+            prefix: Some(prefix.clone()),
+            allow_missing_prefix: false,
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::all(),
+            vendor_crates: true,
+            force: false,
+        })
+        .unwrap();
+        let tc4_toml = fs::read_to_string(tc4_dir.join("Cargo.toml")).unwrap();
+        assert!(
+            tc4_toml.contains("rustauto-bmhd = { path = \"vendor/rustauto-bmhd\" }"),
+            "{tc4_toml}"
+        );
+        assert!(tc4_dir.join("vendor/rustauto-bmhd/Cargo.toml").is_file());
+        let tc4_main = fs::read_to_string(tc4_dir.join("src/main.rs")).unwrap();
+        assert!(tc4_main.contains("Tc4xxBmhd::new_orig"), "{tc4_main}");
+        assert!(tc4_main.contains("Tc4xxBmhd::new_copy"), "{tc4_main}");
+
+        // 3. RH850 silicon -> .opbt using Rh850OptionBytes::default_u2x
+        let rh_dir = root.join("rh850-silicon");
+        scaffold_project(&CliConfig {
+            project_dir: rh_dir.clone(),
+            package_name: None,
+            target: Some("rh850-g4mh-unknown-none-eabi".to_string()),
+            template: TemplateKind::NoStd,
+            board: Some(BoardMode::Silicon),
+            cpu: None,
+            prefix: Some(prefix.clone()),
+            allow_missing_prefix: false,
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::all(),
+            vendor_crates: false,
+            force: false,
+        })
+        .unwrap();
+        let rh_toml = fs::read_to_string(rh_dir.join("Cargo.toml")).unwrap();
+        assert!(rh_toml.contains("rustauto-bmhd = { path ="), "{rh_toml}");
+        let rh_main = fs::read_to_string(rh_dir.join("src/main.rs")).unwrap();
+        assert!(rh_main.contains("link_section = \".opbt\""), "{rh_main}");
+        assert!(
+            rh_main.contains("Rh850OptionBytes::default_u2x()"),
+            "{rh_main}"
+        );
+
+        // 4. QEMU & RamHil boards must NOT emit BMHD/OPBT or depend on rustauto-bmhd
+        let qemu_dir = root.join("tc3-qemu");
+        scaffold_project(&CliConfig {
+            project_dir: qemu_dir.clone(),
+            package_name: None,
+            target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+            template: TemplateKind::NoStd,
+            board: Some(BoardMode::Qemu),
+            cpu: None,
+            prefix: Some(prefix.clone()),
+            allow_missing_prefix: false,
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::all(),
+            vendor_crates: false,
+            force: false,
+        })
+        .unwrap();
+        assert!(
+            !fs::read_to_string(qemu_dir.join("Cargo.toml"))
+                .unwrap()
+                .contains("rustauto-bmhd")
+        );
+        assert!(
+            !fs::read_to_string(qemu_dir.join("src/main.rs"))
+                .unwrap()
+                .contains(".bmhd_0")
+        );
+
+        let ram_hil_dir = root.join("rh850-ram-hil");
+        scaffold_project(&CliConfig {
+            project_dir: ram_hil_dir.clone(),
+            package_name: None,
+            target: Some("rh850-g4mh-unknown-none-eabi".to_string()),
+            template: TemplateKind::NoStd,
+            board: Some(BoardMode::RamHil),
+            cpu: None,
+            prefix: Some(prefix),
+            allow_missing_prefix: false,
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::all(),
+            vendor_crates: false,
+            force: false,
+        })
+        .unwrap();
+        assert!(
+            !fs::read_to_string(ram_hil_dir.join("Cargo.toml"))
+                .unwrap()
+                .contains("rustauto-bmhd")
+        );
+        assert!(
+            !fs::read_to_string(ram_hil_dir.join("src/main.rs"))
+                .unwrap()
+                .contains(".opbt")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -54,6 +54,7 @@ pub struct GdbConfig {
     pub capture_rtt: bool,
     pub stream_rtt: bool,
     pub stdin_data: Vec<u8>,
+    pub flash: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -566,6 +567,54 @@ pub fn build_gdb_interactive_script_with_rtt(
         build_gdb_script_preamble(target, e_entry, halt_symbol, halt_addr, seg_files, None)?;
     if let Some((cb_addr, down_path, down_len)) = rtt_down {
         append_rtt_down_inject_lines(&mut lines, cb_addr, down_path, down_len);
+    }
+    let mut script = lines.join("\n");
+    script.push('\n');
+    Ok(script)
+}
+
+/// Builds a GDB batch script for Flash programming (`--flash`), using GDB `load`,
+/// `compare-sections`, and target reset commands instead of RAM-only `restore`.
+pub fn build_gdb_flash_batch_script(target: &str) -> Result<String, String> {
+    validate_gdb_target(target)?;
+    let lines = [
+        "set pagination off".to_string(),
+        "set confirm off".to_string(),
+        format!("target remote {target}"),
+        "monitor reset halt".to_string(),
+        "load".to_string(),
+        "compare-sections".to_string(),
+        "monitor reset".to_string(),
+        "detach".to_string(),
+        "quit".to_string(),
+    ];
+    let mut script = lines.join("\n");
+    script.push('\n');
+    Ok(script)
+}
+
+/// Builds a GDB interactive script for Flash programming (`--flash --gdb-mode interactive`),
+/// programming Flash with `load` and `compare-sections`, resetting to halted state, and
+/// setting a breakpoint at `halt_symbol`.
+pub fn build_gdb_flash_interactive_script(
+    target: &str,
+    halt_symbol: &str,
+    halt_addr: Option<u32>,
+) -> Result<String, String> {
+    validate_gdb_target(target)?;
+    validate_halt_symbol(halt_symbol)?;
+    let mut lines = vec![
+        "set pagination off".to_string(),
+        "set confirm off".to_string(),
+        format!("target remote {target}"),
+        "monitor reset halt".to_string(),
+        "load".to_string(),
+        "compare-sections".to_string(),
+        "monitor reset halt".to_string(),
+    ];
+    match halt_addr {
+        Some(addr) => lines.push(format!("break *0x{addr:08x}")),
+        None => lines.push(format!("break {halt_symbol}")),
     }
     let mut script = lines.join("\n");
     script.push('\n');
@@ -1120,13 +1169,23 @@ pub fn run_elf_gdb_with_stream(
     validate_halt_symbol(&cfg.halt_symbol)?;
     validate_for_arch(elf_bytes, arch)?;
     let (hdr, _) = parse_elf32(elf_bytes)?;
-    let segments = extract_load_segments(elf_bytes)?;
+    let segments = if cfg.flash {
+        Vec::new()
+    } else {
+        extract_load_segments(elf_bytes)?
+    };
     let gdb_bin = resolve_gdb_bin(cfg.gdb_bin.as_deref(), arch)?;
     let [halt_addr, mb_addr, rtt_addr] = match find_symbol_values_elf32(
         elf_bytes,
         &[cfg.halt_symbol.as_str(), "HIL_MAILBOX", SEGGER_RTT_SYMBOL],
     ) {
-        Ok(vals) => [vals[0], vals[1], vals[2]],
+        Ok(vals) => {
+            if cfg.flash {
+                [vals[0], None, None]
+            } else {
+                [vals[0], vals[1], vals[2]]
+            }
+        }
         Err(_) => [None, None, None],
     };
     let ret_reg = return_register_for_arch(arch);
@@ -1161,14 +1220,18 @@ pub fn run_elf_gdb_with_stream(
     };
 
     if cfg.mode == GdbMode::Interactive {
-        let script = build_gdb_interactive_script_with_rtt(
-            &cfg.target,
-            hdr.e_entry,
-            &cfg.halt_symbol,
-            halt_addr,
-            &seg_refs,
-            rtt_down_in,
-        )?;
+        let script = if cfg.flash {
+            build_gdb_flash_interactive_script(&cfg.target, &cfg.halt_symbol, halt_addr)?
+        } else {
+            build_gdb_interactive_script_with_rtt(
+                &cfg.target,
+                hdr.e_entry,
+                &cfg.halt_symbol,
+                halt_addr,
+                &seg_refs,
+                rtt_down_in,
+            )?
+        };
         write_private_file(&script_path, script.as_bytes())
             .map_err(|e| format!("failed to write GDB script {}: {e}", script_path.display()))?;
 
@@ -1246,24 +1309,29 @@ pub fn run_elf_gdb_with_stream(
         down_in: rtt_down_in.map(|(_, path, len)| (path, len)),
     });
 
-    let script = build_gdb_batch_script_with_rtt(
-        &cfg.target,
-        hdr.e_entry,
-        &cfg.halt_symbol,
-        halt_addr,
-        ret_reg,
-        &seg_refs,
-        mailbox_paths,
-        rtt_script_cfg,
-    )?;
+    let script = if cfg.flash {
+        build_gdb_flash_batch_script(&cfg.target)?
+    } else {
+        build_gdb_batch_script_with_rtt(
+            &cfg.target,
+            hdr.e_entry,
+            &cfg.halt_symbol,
+            halt_addr,
+            ret_reg,
+            &seg_refs,
+            mailbox_paths,
+            rtt_script_cfg,
+        )?
+    };
     write_private_file(&script_path, script.as_bytes())
         .map_err(|e| format!("failed to write GDB script {}: {e}", script_path.display()))?;
 
-    let mut child = Command::new(&gdb_bin)
-        .arg("-nx")
-        .arg("-batch")
-        .arg("-x")
-        .arg(&script_path)
+    let mut cmd = Command::new(&gdb_bin);
+    cmd.arg("-nx").arg("-batch").arg("-x").arg(&script_path);
+    if cfg.flash {
+        cmd.arg(elf_path);
+    }
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1623,6 +1691,7 @@ mod tests {
             capture_rtt: true,
             stream_rtt: false,
             stdin_data: Vec::new(),
+            flash: false,
         };
         let err = run_elf_gdb(
             Path::new("oversized.elf"),
@@ -1978,6 +2047,7 @@ for raw in sys.stdin:
             capture_rtt: true,
             stream_rtt: true,
             stdin_data: b"ping\n".to_vec(),
+            flash: false,
         };
 
         let mut streamed = Vec::new();
@@ -1992,5 +2062,35 @@ for raw in sys.stdin:
         assert_eq!(report.return_value, Some(9));
         assert_eq!(report.console_output, "echo:ping\n");
         assert_eq!(streamed, b"echo:ping\n");
+    }
+
+    #[test]
+    fn builds_flash_batch_and_interactive_scripts_with_load_and_compare_sections() {
+        let batch = build_gdb_flash_batch_script("localhost:2331").unwrap();
+        let lines: Vec<&str> = batch.lines().collect();
+        assert_eq!(lines[0], "set pagination off");
+        assert_eq!(lines[1], "set confirm off");
+        assert_eq!(lines[2], "target remote localhost:2331");
+        assert_eq!(lines[3], "monitor reset halt");
+        assert_eq!(lines[4], "load");
+        assert_eq!(lines[5], "compare-sections");
+        assert_eq!(lines[6], "monitor reset");
+        assert_eq!(lines[7], "detach");
+        assert_eq!(lines[8], "quit");
+        assert!(!batch.contains("restore "));
+
+        let interactive =
+            build_gdb_flash_interactive_script("127.0.0.1:2331", "rust_main", Some(0x8000_0100))
+                .unwrap();
+        assert!(interactive.contains("target remote 127.0.0.1:2331"));
+        assert!(interactive.contains("monitor reset halt"));
+        assert!(interactive.contains("\nload\n"));
+        assert!(interactive.contains("\ncompare-sections\n"));
+        assert!(interactive.contains("break *0x80000100"));
+        assert!(!interactive.contains("restore "));
+        assert!(!interactive.contains("\nquit\n"));
+
+        assert!(build_gdb_flash_batch_script("|/bin/sh").is_err());
+        assert!(build_gdb_flash_interactive_script("localhost:2331", "_halt\nquit", None).is_err());
     }
 }
