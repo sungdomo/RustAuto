@@ -29,6 +29,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import cli_util
+import elf32_util
 from hil_common import (
     DSPR0_RANGE_VENDOR,
     MAILBOX_ADDR as HIL_MBOX_ADDR,
@@ -296,6 +297,18 @@ def build_c_mcdc_elf(mode: str, is_hil: bool = False) -> tuple[Path, Path]:
     return elf, safety_o
 
 
+def verify_mcdc_bitmap_section(elf: Path, label: str) -> int:
+    elf_obj = elf32_util.Elf32(elf.read_bytes(), path=str(elf))
+    sizes = elf_obj.section_sizes()
+    assert "__llvm_prf_bits" in sizes, f"{label}: missing __llvm_prf_bits section in {elf}"
+    bits_size = sizes["__llvm_prf_bits"]
+    assert bits_size > 0, f"{label}: __llvm_prf_bits section is empty (0 bytes) in {elf}"
+    assert "__llvm_covfun" in sizes and sizes["__llvm_covfun"] > 0, (
+        f"{label}: missing or empty __llvm_covfun section in {elf}"
+    )
+    return bits_size
+
+
 def check_coverage(elf: Path, profraw: Path, label: str, expect_full: bool) -> float:
     profdata = profraw.with_suffix(".profdata")
     run([str(LLVM_PROFDATA), "merge", "-sparse", str(profraw), "-o", str(profdata)])
@@ -423,38 +436,8 @@ def main(argv: list[str] | None = None) -> int:
     cargo_env = os.environ.copy()
     cargo_env["CARGO_TARGET_DIR"] = str(BUILD_DIR / "cargo_target")
 
-    # 2a. Rust 1.101.0 maps `-C instrument-coverage=mcdc` to `CoverageLevel::Condition`
-    #     (0 LLVM MC/DC conditions, `-` in TOTAL row). Verify fail-closed MC/DC gating.
+    # 2a. Native LLVM 22 Rust MC/DC positive check (4 vectors) under default --min-mcdc 100.0
     rs_full_json = BUILD_DIR / "rs_full_report.json"
-    rs_fail_proc = subprocess.run(
-        [
-            str(cov_bin),
-            "--manifest-path", str(mcdc_manifest),
-            "--target", "tricore-tc162-unknown-none-eabi",
-            "--toolchain-dir", str(tc_dir),
-            "--out-dir", str(BUILD_DIR / "cargo_rs_full"),
-            "--runner", "qemu",
-            "--ignore-filename-regex", r"(rustauto-profile|tests/mcdc/src/main\.rs)",
-            "--min-mcdc", "100.0",
-            "--json-out", str(rs_full_json),
-        ],
-        cwd=ROOT, env=cargo_env, text=True, capture_output=True,
-    )
-    assert rs_fail_proc.returncode == 1, (
-        f"Rust --min-mcdc 100.0 must fail closed on '-' MC/DC, got {rs_fail_proc.returncode}\n"
-        f"STDOUT:\n{rs_fail_proc.stdout}\nSTDERR:\n{rs_fail_proc.stderr}"
-    )
-    assert "MC/DC coverage unavailable" in rs_fail_proc.stderr, (
-        f"expected fail-closed MC/DC message, got stderr:\n{rs_fail_proc.stderr}"
-    )
-    rs_full_rep = json.loads(rs_full_json.read_text(encoding="utf-8"))
-    assert rs_full_rep["passed"] is False, f"unexpected Rust MC/DC verdict: {rs_full_rep}"
-    assert rs_full_rep["coverage"]["mcdc_percent"] is None, f"must not alias branch as MC/DC: {rs_full_rep}"
-    assert rs_full_rep["coverage"]["branch_percent"] == 100.0, f"unexpected branch %: {rs_full_rep}"
-    print("[mcdc] Rust tc37x --min-mcdc 100.0 fails closed on '-' MC/DC (mcdc_percent=null) PASS")
-
-    # 2a-branch. Positive 4-vector Rust Condition/Branch coverage via --min-mcdc 0 --min-branch 100.0
-    rs_branch_json = BUILD_DIR / "rs_branch_report.json"
     run(
         [
             str(cov_bin),
@@ -464,19 +447,21 @@ def main(argv: list[str] | None = None) -> int:
             "--out-dir", str(BUILD_DIR / "cargo_rs_full"),
             "--runner", "qemu",
             "--ignore-filename-regex", r"(rustauto-profile|tests/mcdc/src/main\.rs)",
-            "--min-mcdc", "0",
-            "--min-branch", "100.0",
-            "--json-out", str(rs_branch_json),
+            "--json-out", str(rs_full_json),
         ],
         env=cargo_env,
     )
-    rs_branch_rep = json.loads(rs_branch_json.read_text(encoding="utf-8"))
-    assert rs_branch_rep["passed"] is True, f"expected branch-only pass: {rs_branch_rep}"
-    assert rs_branch_rep["coverage"]["mcdc_percent"] is None, f"must keep mcdc_percent null: {rs_branch_rep}"
-    assert rs_branch_rep["coverage"]["branch_percent"] == 100.0, f"unexpected branch %: {rs_branch_rep}"
-    print("[mcdc] Rust tc37x Cargo Condition/Branch full vectors (QEMU, --min-branch 100.0) PASS")
+    rs_full_rep = json.loads(rs_full_json.read_text(encoding="utf-8"))
+    assert rs_full_rep["passed"] is True, f"expected 100% Rust MC/DC pass: {rs_full_rep}"
+    assert rs_full_rep["coverage"]["mcdc_percent"] == 100.0, f"expected 100.0% Rust MC/DC: {rs_full_rep}"
+    assert rs_full_rep["coverage"]["branch_percent"] == 100.0, f"unexpected branch %: {rs_full_rep}"
+    tc162_bits = verify_mcdc_bitmap_section(Path(rs_full_rep["elf"]), "Rust tc162")
+    print(
+        f"[mcdc] Rust tc37x Cargo native MC/DC full vectors (QEMU, default --min-mcdc 100.0) "
+        f"PASS (MC/DC = 100.00%, __llvm_prf_bits = {tc162_bits} B)"
+    )
 
-    # 2b. Negative missing-vector Cargo Condition/Branch check (3 vectors) -> must fail (<100%)
+    # 2b. Negative missing-independence-vector Cargo MC/DC check (3 vectors) -> must fail (<100%)
     rs_part_json = BUILD_DIR / "rs_partial_report.json"
     neg_proc = subprocess.run(
         [
@@ -488,24 +473,56 @@ def main(argv: list[str] | None = None) -> int:
             "--out-dir", str(BUILD_DIR / "cargo_rs_partial"),
             "--runner", "qemu",
             "--ignore-filename-regex", r"(rustauto-profile|tests/mcdc/src/main\.rs)",
-            "--min-mcdc", "0",
-            "--min-branch", "100.0",
             "--json-out", str(rs_part_json),
         ],
         cwd=ROOT, env=cargo_env, text=True, capture_output=True,
     )
     assert neg_proc.returncode == 1, (
-        f"Rust negative branch check should fail with exit 1, got {neg_proc.returncode}\n"
+        f"Rust negative MC/DC check (3 vectors) should fail with exit 1, got {neg_proc.returncode}\n"
         f"STDOUT:\n{neg_proc.stdout}\nSTDERR:\n{neg_proc.stderr}"
     )
     rs_part_rep = json.loads(rs_part_json.read_text(encoding="utf-8"))
     assert rs_part_rep["passed"] is False, f"unexpected Rust partial verdict: {rs_part_rep}"
-    assert rs_part_rep["coverage"]["mcdc_percent"] is None, f"must keep mcdc_percent null: {rs_part_rep}"
-    assert rs_part_rep["coverage"]["branch_percent"] < 100.0, f"expected <100% branch: {rs_part_rep}"
-    print("[mcdc] Rust tc37x Cargo Condition/Branch missing vector (QEMU) PASS (detected <100%)")
+    assert rs_part_rep["coverage"]["mcdc_percent"] is not None, f"expected numeric mcdc_percent: {rs_part_rep}"
+    assert rs_part_rep["coverage"]["mcdc_percent"] < 100.0, f"expected <100% Rust MC/DC: {rs_part_rep}"
+    print(
+        f"[mcdc] Rust tc37x Cargo native MC/DC missing vector (QEMU) PASS "
+        f"(detected MC/DC = {rs_part_rep['coverage']['mcdc_percent']:.2f}% < 100%)"
+    )
+
+    # 2b-comp. Negative complement-only Cargo MC/DC check (1 vector) -> must fail (<100%)
+    rs_comp_json = BUILD_DIR / "rs_complement_report.json"
+    comp_proc = subprocess.run(
+        [
+            str(cov_bin),
+            "--manifest-path", str(mcdc_manifest),
+            "--target", "tricore-tc162-unknown-none-eabi",
+            "--no-default-features",
+            "--features", "complement-only",
+            "--toolchain-dir", str(tc_dir),
+            "--out-dir", str(BUILD_DIR / "cargo_rs_complement"),
+            "--runner", "qemu",
+            "--ignore-filename-regex", r"(rustauto-profile|tests/mcdc/src/main\.rs)",
+            "--json-out", str(rs_comp_json),
+        ],
+        cwd=ROOT, env=cargo_env, text=True, capture_output=True,
+    )
+    assert comp_proc.returncode == 1, (
+        f"Rust negative MC/DC check (complement-only) should fail with exit 1, got {comp_proc.returncode}\n"
+        f"STDOUT:\n{comp_proc.stdout}\nSTDERR:\n{comp_proc.stderr}"
+    )
+    rs_comp_rep = json.loads(rs_comp_json.read_text(encoding="utf-8"))
+    assert rs_comp_rep["passed"] is False, f"unexpected Rust complement verdict: {rs_comp_rep}"
+    assert rs_comp_rep["coverage"]["mcdc_percent"] is not None, f"expected numeric mcdc_percent: {rs_comp_rep}"
+    assert rs_comp_rep["coverage"]["mcdc_percent"] < 100.0, f"expected <100% Rust MC/DC: {rs_comp_rep}"
+    print(
+        f"[mcdc] Rust tc37x Cargo native MC/DC complement-only (QEMU) PASS "
+        f"(detected MC/DC = {rs_comp_rep['coverage']['mcdc_percent']:.2f}% < 100%)"
+    )
 
     # 2c. Multi-target Cargo MC/DC instrumented ELF builds (TC1.8 & RH850 G4MH, zero -Z flags)
     for tgt in ("tricore-tc18-unknown-none-eabi", "rh850-g4mh-unknown-none-eabi"):
+        tgt_json = BUILD_DIR / f"rs_{tgt}_report.json"
         run(
             [
                 str(cov_bin),
@@ -514,10 +531,13 @@ def main(argv: list[str] | None = None) -> int:
                 "--toolchain-dir", str(tc_dir),
                 "--out-dir", str(BUILD_DIR / f"cargo_rs_{tgt}"),
                 "--runner", "none",
+                "--json-out", str(tgt_json),
             ],
             env=cargo_env,
         )
-        print(f"[mcdc] Rust {tgt} Cargo MC/DC instrumented ELF build PASS")
+        tgt_rep = json.loads(tgt_json.read_text(encoding="utf-8"))
+        bits_sz = verify_mcdc_bitmap_section(Path(tgt_rep["elf"]), f"Rust {tgt}")
+        print(f"[mcdc] Rust {tgt} Cargo MC/DC instrumented ELF build PASS (__llvm_prf_bits = {bits_sz} B)")
 
     # 2d. Multi-profile merging (repeated --profraw) + ISO 26262-6 --audit-bundle verification
     audit_dir = BUILD_DIR / "audit_bundle_multi"

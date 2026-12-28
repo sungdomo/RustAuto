@@ -7,6 +7,7 @@ license = "Apache-2.0 OR MIT"
 [features]
 default = ["full-vectors"]
 full-vectors = []
+complement-only = []
 streaming = []
 
 [lib]

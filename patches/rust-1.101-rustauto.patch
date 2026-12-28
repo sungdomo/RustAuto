@@ -242,6 +242,413 @@ index 8083bb239..ee34aadf1 100644
          SpirV(SpirVInlineAsmRegClass::reg) => bug!("LLVM backend does not support SPIR-V"),
          Err => unreachable!(),
      }
+diff --git a/compiler/rustc_codegen_llvm/src/builder.rs b/compiler/rustc_codegen_llvm/src/builder.rs
+index c36118af3..d53dc6033 100644
+--- a/compiler/rustc_codegen_llvm/src/builder.rs
++++ b/compiler/rustc_codegen_llvm/src/builder.rs
+@@ -2220,4 +2220,31 @@ pub(crate) fn instrprof_increment(
+     ) {
+         self.call_intrinsic("llvm.instrprof.increment", &[], &[fn_name, hash, num_counters, index]);
+     }
++
++    /// Emits a call to `llvm.instrprof.mcdc.parameters`. Used by MC/DC coverage instrumentation.
++    #[instrument(level = "debug", skip(self))]
++    pub(crate) fn instrprof_mcdc_parameters(
++        &mut self,
++        fn_name: &'ll Value,
++        hash: &'ll Value,
++        bitmap_bits: &'ll Value,
++    ) {
++        self.call_intrinsic("llvm.instrprof.mcdc.parameters", &[], &[fn_name, hash, bitmap_bits]);
++    }
++
++    /// Emits a call to `llvm.instrprof.mcdc.tvbitmap.update`. Used by MC/DC coverage instrumentation.
++    #[instrument(level = "debug", skip(self))]
++    pub(crate) fn instrprof_mcdc_tvbitmap_update(
++        &mut self,
++        fn_name: &'ll Value,
++        hash: &'ll Value,
++        bitmap_idx: &'ll Value,
++        cond_bitmap_addr: &'ll Value,
++    ) {
++        self.call_intrinsic(
++            "llvm.instrprof.mcdc.tvbitmap.update",
++            &[],
++            &[fn_name, hash, bitmap_idx, cond_bitmap_addr],
++        );
++    }
+ }
+diff --git a/compiler/rustc_codegen_llvm/src/coverageinfo/ffi.rs b/compiler/rustc_codegen_llvm/src/coverageinfo/ffi.rs
+index caa36c5dd..ea146b119 100644
+--- a/compiler/rustc_codegen_llvm/src/coverageinfo/ffi.rs
++++ b/compiler/rustc_codegen_llvm/src/coverageinfo/ffi.rs
+@@ -98,3 +98,24 @@ pub(crate) struct BranchRegion {
+     pub(crate) true_counter: Counter,
+     pub(crate) false_counter: Counter,
+ }
++
++/// Must match the layout of `LLVMRustCoverageMCDCBranchRegion`.
++#[derive(Clone, Debug)]
++#[repr(C)]
++pub(crate) struct MCDCBranchRegion {
++    pub(crate) cov_span: CoverageSpan,
++    pub(crate) true_counter: Counter,
++    pub(crate) false_counter: Counter,
++    pub(crate) condition_id: i16,
++    pub(crate) false_next_id: i16,
++    pub(crate) true_next_id: i16,
++}
++
++/// Must match the layout of `LLVMRustCoverageMCDCDecisionRegion`.
++#[derive(Clone, Debug)]
++#[repr(C)]
++pub(crate) struct MCDCDecisionRegion {
++    pub(crate) cov_span: CoverageSpan,
++    pub(crate) bitmap_idx: u32,
++    pub(crate) num_conditions: u16,
++}
+diff --git a/compiler/rustc_codegen_llvm/src/coverageinfo/llvm_cov.rs b/compiler/rustc_codegen_llvm/src/coverageinfo/llvm_cov.rs
+index 92abe16eb..1677ced2d 100644
+--- a/compiler/rustc_codegen_llvm/src/coverageinfo/llvm_cov.rs
++++ b/compiler/rustc_codegen_llvm/src/coverageinfo/llvm_cov.rs
+@@ -69,14 +69,26 @@ pub(crate) struct Regions {
+     pub(crate) code_regions: Vec<ffi::CodeRegion>,
+     pub(crate) expansion_regions: Vec<ffi::ExpansionRegion>,
+     pub(crate) branch_regions: Vec<ffi::BranchRegion>,
++    pub(crate) mcdc_branch_regions: Vec<ffi::MCDCBranchRegion>,
++    pub(crate) mcdc_decision_regions: Vec<ffi::MCDCDecisionRegion>,
+ }
+ 
+ impl Regions {
+     /// Returns true if none of this structure's tables contain any regions.
+     pub(crate) fn has_no_regions(&self) -> bool {
+-        let Self { code_regions, expansion_regions, branch_regions } = self;
++        let Self {
++            code_regions,
++            expansion_regions,
++            branch_regions,
++            mcdc_branch_regions,
++            mcdc_decision_regions,
++        } = self;
+ 
+-        code_regions.is_empty() && expansion_regions.is_empty() && branch_regions.is_empty()
++        code_regions.is_empty()
++            && expansion_regions.is_empty()
++            && branch_regions.is_empty()
++            && mcdc_branch_regions.is_empty()
++            && mcdc_decision_regions.is_empty()
+     }
+ }
+ 
+@@ -85,7 +97,13 @@ pub(crate) fn write_function_mappings_to_buffer(
+     expressions: &[ffi::CounterExpression],
+     regions: &Regions,
+ ) -> Vec<u8> {
+-    let Regions { code_regions, expansion_regions, branch_regions } = regions;
++    let Regions {
++        code_regions,
++        expansion_regions,
++        branch_regions,
++        mcdc_branch_regions,
++        mcdc_decision_regions,
++    } = regions;
+ 
+     // SAFETY:
+     // - All types are FFI-compatible and have matching representations in Rust/C++.
+@@ -103,6 +121,10 @@ pub(crate) fn write_function_mappings_to_buffer(
+             expansion_regions.len(),
+             branch_regions.as_ptr(),
+             branch_regions.len(),
++            mcdc_branch_regions.as_ptr(),
++            mcdc_branch_regions.len(),
++            mcdc_decision_regions.as_ptr(),
++            mcdc_decision_regions.len(),
+             buffer,
+         )
+     })
+diff --git a/compiler/rustc_codegen_llvm/src/coverageinfo/mapgen/covfun.rs b/compiler/rustc_codegen_llvm/src/coverageinfo/mapgen/covfun.rs
+index d01ed8765..38843840b 100644
+--- a/compiler/rustc_codegen_llvm/src/coverageinfo/mapgen/covfun.rs
++++ b/compiler/rustc_codegen_llvm/src/coverageinfo/mapgen/covfun.rs
+@@ -12,8 +12,8 @@
+ use rustc_codegen_ssa::traits::{BaseTypeCodegenMethods as _, ConstCodegenMethods};
+ use rustc_index::IndexVec;
+ use rustc_middle::mir::coverage::{
+-    BasicCoverageBlock, CounterId, CovTerm, CoverageCodegenInfo, Expression, ExpressionId, Mapping,
+-    MappingKind, Op,
++    BasicCoverageBlock, ConditionInfo, CounterId, CovTerm, CoverageCodegenInfo, Expression,
++    ExpressionId, Mapping, MappingKind, Op,
+ };
+ use rustc_middle::ty::{Instance, TyCtxt};
+ use rustc_span::{SourceFile, Span};
+@@ -118,18 +118,40 @@ struct ResolvedMappings {
+ 
+     code_mappings: Vec<CodeMapping>,
+     branch_mappings: Vec<BranchMapping>,
++    mcdc_branch_mappings: Vec<MCDCBranchMapping>,
++    mcdc_decision_mappings: Vec<MCDCDecisionMapping>,
+ }
+ 
+ impl ResolvedMappings {
+     fn ensure_nonempty(self) -> Option<Self> {
+-        let ResolvedMappings { source_file: _, code_mappings, branch_mappings } = &self;
+-        if code_mappings.is_empty() && branch_mappings.is_empty() { None } else { Some(self) }
++        let ResolvedMappings {
++            source_file: _,
++            code_mappings,
++            branch_mappings,
++            mcdc_branch_mappings,
++            mcdc_decision_mappings,
++        } = &self;
++        if code_mappings.is_empty()
++            && branch_mappings.is_empty()
++            && mcdc_branch_mappings.is_empty()
++            && mcdc_decision_mappings.is_empty()
++        {
++            None
++        } else {
++            Some(self)
++        }
+     }
+ 
+     fn all_source_files(&self) -> impl Iterator<Item = &SourceFile> {
+         // FIXME(Zalathar): When expansion regions are supported, this also needs to yield
+         // any source files used by descendant expansions.
+-        let ResolvedMappings { source_file, code_mappings: _, branch_mappings: _ } = self;
++        let ResolvedMappings {
++            source_file,
++            code_mappings: _,
++            branch_mappings: _,
++            mcdc_branch_mappings: _,
++            mcdc_decision_mappings: _,
++        } = self;
+         iter::once(source_file.as_ref())
+     }
+ }
+@@ -149,6 +171,23 @@ struct BranchMapping {
+     false_counter: ffi::Counter,
+ }
+ 
++/// Resolved from [`MappingKind::McdcBranch`], and the precursor to [`ffi::MCDCBranchRegion`].
++#[derive(Debug)]
++struct MCDCBranchMapping {
++    coords: spans::Coords,
++    true_counter: ffi::Counter,
++    false_counter: ffi::Counter,
++    mcdc_params: ConditionInfo,
++}
++
++/// Resolved from [`MappingKind::McdcDecision`], and the precursor to [`ffi::MCDCDecisionRegion`].
++#[derive(Debug)]
++struct MCDCDecisionMapping {
++    coords: spans::Coords,
++    bitmap_idx: u32,
++    num_conditions: u16,
++}
++
+ fn prepare_resolved_mappings<'tcx>(
+     tcx: TyCtxt<'tcx>,
+     cg_info: &'tcx CoverageCodegenInfo,
+@@ -182,6 +221,8 @@ fn prepare_resolved_mappings<'tcx>(
+ 
+     let mut code_mappings = vec![];
+     let mut branch_mappings = vec![];
++    let mut mcdc_branch_mappings = vec![];
++    let mut mcdc_decision_mappings = vec![];
+ 
+     for &Mapping { ref kind, span } in mappings {
+         let Some(coords) = make_coords(span) else { continue };
+@@ -194,10 +235,32 @@ fn prepare_resolved_mappings<'tcx>(
+                 true_counter: counter_for_bcb(true_bcb),
+                 false_counter: counter_for_bcb(false_bcb),
+             }),
++            MappingKind::McdcBranch { true_bcb, false_bcb, mcdc_params } => {
++                mcdc_branch_mappings.push(MCDCBranchMapping {
++                    coords,
++                    true_counter: counter_for_bcb(true_bcb),
++                    false_counter: counter_for_bcb(false_bcb),
++                    mcdc_params,
++                })
++            }
++            MappingKind::McdcDecision { bitmap_idx, num_conditions } => {
++                mcdc_decision_mappings.push(MCDCDecisionMapping {
++                    coords,
++                    bitmap_idx,
++                    num_conditions,
++                })
++            }
+         }
+     }
+ 
+-    ResolvedMappings { source_file, code_mappings, branch_mappings }.ensure_nonempty()
++    ResolvedMappings {
++        source_file,
++        code_mappings,
++        branch_mappings,
++        mcdc_branch_mappings,
++        mcdc_decision_mappings,
++    }
++    .ensure_nonempty()
+ }
+ 
+ /// Populates the mapping region tables for the current function's covfun record.
+@@ -207,7 +270,13 @@ fn fill_region_tables(
+     virtual_file_mapping: &mut IndexVec<LocalFileId, u32>,
+     regions: &mut llvm_cov::Regions,
+ ) {
+-    let ResolvedMappings { source_file, code_mappings, branch_mappings } = mappings;
++    let ResolvedMappings {
++        source_file,
++        code_mappings,
++        branch_mappings,
++        mcdc_branch_mappings,
++        mcdc_decision_mappings,
++    } = mappings;
+     let Some(global_file_id) = global_file_table.get_existing_id(source_file) else {
+         debug_assert!(false, "couldn't find an existing global-file-id for {source_file:?}");
+         return;
+@@ -217,6 +286,8 @@ fn fill_region_tables(
+         code_regions,
+         expansion_regions: _, // FIXME(Zalathar): Fill out support for expansion regions
+         branch_regions,
++        mcdc_branch_regions,
++        mcdc_decision_regions,
+     } = regions;
+ 
+     // The global file IDs are stored as `u32` to make FFI easier.
+@@ -232,6 +303,29 @@ fn fill_region_tables(
+         let cov_span = coords.make_coverage_span(local_file_id);
+         branch_regions.push(ffi::BranchRegion { cov_span, true_counter, false_counter });
+     }
++
++    for &MCDCBranchMapping { coords, true_counter, false_counter, mcdc_params } in
++        mcdc_branch_mappings
++    {
++        let cov_span = coords.make_coverage_span(local_file_id);
++        mcdc_branch_regions.push(ffi::MCDCBranchRegion {
++            cov_span,
++            true_counter,
++            false_counter,
++            condition_id: mcdc_params.condition_id,
++            false_next_id: mcdc_params.false_next_id,
++            true_next_id: mcdc_params.true_next_id,
++        });
++    }
++
++    for &MCDCDecisionMapping { coords, bitmap_idx, num_conditions } in mcdc_decision_mappings {
++        let cov_span = coords.make_coverage_span(local_file_id);
++        mcdc_decision_regions.push(ffi::MCDCDecisionRegion {
++            cov_span,
++            bitmap_idx,
++            num_conditions,
++        });
++    }
+ }
+ 
+ /// Generates and emits the covfun record for this function, which
+diff --git a/compiler/rustc_codegen_llvm/src/coverageinfo/mod.rs b/compiler/rustc_codegen_llvm/src/coverageinfo/mod.rs
+index b33e6dbb3..74c4163c6 100644
+--- a/compiler/rustc_codegen_llvm/src/coverageinfo/mod.rs
++++ b/compiler/rustc_codegen_llvm/src/coverageinfo/mod.rs
+@@ -1,10 +1,12 @@
+ use std::cell::{OnceCell, RefCell};
+ use std::ffi::{CStr, CString};
+ 
++use rustc_abi::{Align, Size};
+ use rustc_codegen_ssa::traits::{
+-    ConstCodegenMethods, CoverageInfoBuilderMethods, MiscCodegenMethods,
++    BaseTypeCodegenMethods, BuilderMethods, ConstCodegenMethods, CoverageInfoBuilderMethods,
++    MiscCodegenMethods,
+ };
+-use rustc_data_structures::fx::FxIndexMap;
++use rustc_data_structures::fx::{FxHashMap, FxIndexMap};
+ use rustc_middle::mir::coverage::CoverageKind;
+ use rustc_middle::ty::Instance;
+ use tracing::{debug, instrument};
+@@ -28,12 +30,20 @@ pub(crate) struct CguCoverageContext<'ll, 'tcx> {
+     /// hash back to an entry in the binary's `__llvm_prf_names` linker section.
+     pub(crate) pgo_func_name_var_map: RefCell<FxIndexMap<Instance<'tcx>, &'ll llvm::Value>>,
+ 
++    /// Per-(LLVM function, Rust instance, decision depth) stack slot (`alloca i32`)
++    /// holding the in-flight MC/DC condition test-vector index.
++    pub(crate) mcdc_cond_bitmaps: RefCell<FxHashMap<(usize, Instance<'tcx>, u16), &'ll llvm::Value>>,
++
+     covfun_section_name: OnceCell<CString>,
+ }
+ 
+ impl<'ll, 'tcx> CguCoverageContext<'ll, 'tcx> {
+     pub(crate) fn new() -> Self {
+-        Self { pgo_func_name_var_map: Default::default(), covfun_section_name: Default::default() }
++        Self {
++            pgo_func_name_var_map: Default::default(),
++            mcdc_cond_bitmaps: Default::default(),
++            covfun_section_name: Default::default(),
++        }
+     }
+ 
+     /// Returns the list of instances considered "used" in this CGU, as
+@@ -129,6 +139,46 @@ fn add_coverage(&mut self, instance: Instance<'tcx>, kind: &CoverageKind) {
+             }
+             // If a BCB doesn't have an associated physical counter, there's nothing to codegen.
+             CoverageKind::VirtualCounter { .. } => {}
++            CoverageKind::McdcParameters { bitmap_bits } => {
++                let fn_name = bx.ensure_pgo_func_name_var(instance);
++                let hash = bx.const_u64(mir_info.function_source_hash);
++                let bitmap_bits = bx.const_u32(bitmap_bits);
++                bx.instrprof_mcdc_parameters(fn_name, hash, bitmap_bits);
++            }
++            CoverageKind::McdcTempReset { decision_depth } => {
++                let ptr = bx.ensure_mcdc_cond_bitmap(instance, decision_depth);
++                bx.store(bx.const_u32(0), ptr, Align::FOUR);
++            }
++            CoverageKind::McdcCondBitmapUpdate { decision_depth, addend } => {
++                let ptr = bx.ensure_mcdc_cond_bitmap(instance, decision_depth);
++                let cur = bx.load(bx.type_i32(), ptr, Align::FOUR);
++                let next = bx.add(cur, bx.const_u32(addend));
++                bx.store(next, ptr, Align::FOUR);
++            }
++            CoverageKind::McdcTvBitmapUpdate { decision_depth, bitmap_idx } => {
++                let ptr = bx.ensure_mcdc_cond_bitmap(instance, decision_depth);
++                let fn_name = bx.ensure_pgo_func_name_var(instance);
++                let hash = bx.const_u64(mir_info.function_source_hash);
++                let bitmap_idx = bx.const_u32(bitmap_idx);
++                bx.instrprof_mcdc_tvbitmap_update(fn_name, hash, bitmap_idx, ptr);
++            }
++        }
++    }
++}
++
++impl<'ll, 'tcx> Builder<'_, 'll, 'tcx> {
++    fn ensure_mcdc_cond_bitmap(
++        &mut self,
++        instance: Instance<'tcx>,
++        decision_depth: u16,
++    ) -> &'ll llvm::Value {
++        let llfn_key = self.llfn() as *const llvm::Value as usize;
++        let key = (llfn_key, instance, decision_depth);
++        if let Some(&ptr) = self.cx.coverage_cx().mcdc_cond_bitmaps.borrow().get(&key) {
++            return ptr;
+         }
++        let ptr = self.alloca(Size::from_bytes(4), Align::FOUR);
++        self.cx.coverage_cx().mcdc_cond_bitmaps.borrow_mut().insert(key, ptr);
++        ptr
+     }
+ }
+diff --git a/compiler/rustc_codegen_llvm/src/llvm/ffi.rs b/compiler/rustc_codegen_llvm/src/llvm/ffi.rs
+index 9c2ab218a..10a047b82 100644
+--- a/compiler/rustc_codegen_llvm/src/llvm/ffi.rs
++++ b/compiler/rustc_codegen_llvm/src/llvm/ffi.rs
+@@ -2188,6 +2188,10 @@ pub(crate) fn LLVMRustCoverageWriteFunctionMappingsToBuffer(
+         NumExpansionRegions: size_t,
+         BranchRegions: *const crate::coverageinfo::ffi::BranchRegion,
+         NumBranchRegions: size_t,
++        MCDCBranchRegions: *const crate::coverageinfo::ffi::MCDCBranchRegion,
++        NumMCDCBranchRegions: size_t,
++        MCDCDecisionRegions: *const crate::coverageinfo::ffi::MCDCDecisionRegion,
++        NumMCDCDecisionRegions: size_t,
+         BufferOut: &RustString,
+     );
+ 
 diff --git a/compiler/rustc_codegen_llvm/src/va_arg.rs b/compiler/rustc_codegen_llvm/src/va_arg.rs
 index c53091ae1..58b592eef 100644
 --- a/compiler/rustc_codegen_llvm/src/va_arg.rs
@@ -268,6 +675,85 @@ index 450b98f20..119f6f6bf 100644
  ];
  
  const REQUIRED_COMPONENTS: &[&str] =
+diff --git a/compiler/rustc_llvm/llvm-wrapper/CoverageMappingWrapper.cpp b/compiler/rustc_llvm/llvm-wrapper/CoverageMappingWrapper.cpp
+index 22e7c7a16..0a6ec1188 100644
+--- a/compiler/rustc_llvm/llvm-wrapper/CoverageMappingWrapper.cpp
++++ b/compiler/rustc_llvm/llvm-wrapper/CoverageMappingWrapper.cpp
+@@ -68,6 +68,25 @@ struct LLVMRustCoverageBranchRegion {
+   LLVMRustCounter FalseCount;
+ };
+ 
++// Must match the layout of
++// `rustc_codegen_llvm::coverageinfo::ffi::MCDCBranchRegion`.
++struct LLVMRustCoverageMCDCBranchRegion {
++  LLVMRustCoverageSpan Span;
++  LLVMRustCounter TrueCount;
++  LLVMRustCounter FalseCount;
++  int16_t ConditionID;
++  int16_t FalseNextID;
++  int16_t TrueNextID;
++};
++
++// Must match the layout of
++// `rustc_codegen_llvm::coverageinfo::ffi::MCDCDecisionRegion`.
++struct LLVMRustCoverageMCDCDecisionRegion {
++  LLVMRustCoverageSpan Span;
++  uint32_t BitmapIdx;
++  uint16_t NumConditions;
++};
++
+ // FFI equivalent of enum `llvm::coverage::CounterExpression::ExprKind`
+ // https://github.com/rust-lang/llvm-project/blob/ea6fa9c2/llvm/include/llvm/ProfileData/Coverage/CoverageMapping.h#L154
+ enum class LLVMRustCounterExprKind {
+@@ -121,6 +140,10 @@ extern "C" void LLVMRustCoverageWriteFunctionMappingsToBuffer(
+     const LLVMRustCoverageExpansionRegion *ExpansionRegions,
+     size_t NumExpansionRegions,
+     const LLVMRustCoverageBranchRegion *BranchRegions, size_t NumBranchRegions,
++    const LLVMRustCoverageMCDCBranchRegion *MCDCBranchRegions,
++    size_t NumMCDCBranchRegions,
++    const LLVMRustCoverageMCDCDecisionRegion *MCDCDecisionRegions,
++    size_t NumMCDCDecisionRegions,
+     RustStringRef BufferOut) {
+   // Convert from FFI representation to LLVM representation.
+ 
+@@ -136,7 +159,8 @@ extern "C" void LLVMRustCoverageWriteFunctionMappingsToBuffer(
+ 
+   std::vector<coverage::CounterMappingRegion> MappingRegions;
+   MappingRegions.reserve(NumCodeRegions + NumExpansionRegions +
+-                         NumBranchRegions);
++                         NumBranchRegions + NumMCDCBranchRegions +
++                         NumMCDCDecisionRegions);
+ 
+   // Code regions:
+   for (const auto &Region : ArrayRef(CodeRegions, NumCodeRegions)) {
+@@ -160,6 +184,27 @@ extern "C" void LLVMRustCoverageWriteFunctionMappingsToBuffer(
+         Region.Span.LineEnd, Region.Span.ColumnEnd));
+   }
+ 
++  // MC/DC branch regions:
++  for (const auto &Region :
++       ArrayRef(MCDCBranchRegions, NumMCDCBranchRegions)) {
++    coverage::mcdc::ConditionIDs Conds{Region.FalseNextID, Region.TrueNextID};
++    coverage::mcdc::BranchParameters Params{Region.ConditionID, Conds};
++    MappingRegions.push_back(coverage::CounterMappingRegion::makeBranchRegion(
++        fromRust(Region.TrueCount), fromRust(Region.FalseCount),
++        Region.Span.FileID, Region.Span.LineStart, Region.Span.ColumnStart,
++        Region.Span.LineEnd, Region.Span.ColumnEnd, Params));
++  }
++
++  // MC/DC decision regions:
++  for (const auto &Region :
++       ArrayRef(MCDCDecisionRegions, NumMCDCDecisionRegions)) {
++    coverage::mcdc::DecisionParameters Params{Region.BitmapIdx,
++                                              Region.NumConditions};
++    MappingRegions.push_back(coverage::CounterMappingRegion::makeDecisionRegion(
++        Params, Region.Span.FileID, Region.Span.LineStart,
++        Region.Span.ColumnStart, Region.Span.LineEnd, Region.Span.ColumnEnd));
++  }
++
+   // Write the converted expressions and mappings to a byte buffer.
+   auto CoverageMappingWriter = coverage::CoverageMappingWriter(
+       ArrayRef<unsigned>(VirtualFileMappingIDs, NumVirtualFileMappingIDs),
 diff --git a/compiler/rustc_llvm/src/lib.rs b/compiler/rustc_llvm/src/lib.rs
 index a565e1fee..1abb9dee9 100644
 --- a/compiler/rustc_llvm/src/lib.rs
@@ -293,6 +779,189 @@ index a565e1fee..1abb9dee9 100644
 +        LLVMInitializeRH850AsmParser
 +    );
  }
+diff --git a/compiler/rustc_middle/src/mir/coverage.rs b/compiler/rustc_middle/src/mir/coverage.rs
+index e48ee0068..e2fe7864c 100644
+--- a/compiler/rustc_middle/src/mir/coverage.rs
++++ b/compiler/rustc_middle/src/mir/coverage.rs
+@@ -102,6 +102,22 @@ pub enum CoverageKind {
+     /// During codegen, this might be lowered to `llvm.instrprof.increment` or
+     /// to a no-op, depending on the outcome of counter-creation.
+     VirtualCounter { bcb: BasicCoverageBlock },
++
++    /// Declares the total MC/DC test-vector bitmap size (in bits) for the
++    /// enclosing function via `llvm.instrprof.mcdc.parameters`.
++    McdcParameters { bitmap_bits: u32 },
++
++    /// Resets the per-decision MC/DC local condition bitmap accumulator to 0
++    /// at the start of evaluating a boolean decision at `decision_depth`.
++    McdcTempReset { decision_depth: u16 },
++
++    /// Adds `addend` (from LLVM `TVIdxBuilder`) to the per-decision MC/DC
++    /// local condition bitmap accumulator at `decision_depth`.
++    McdcCondBitmapUpdate { decision_depth: u16, addend: u32 },
++
++    /// Updates the global `__llvm_prf_bits` MC/DC test-vector bitmap via
++    /// `llvm.instrprof.mcdc.tvbitmap.update` when a decision terminates.
++    McdcTvBitmapUpdate { decision_depth: u16, bitmap_idx: u32 },
+ }
+ 
+ impl Debug for CoverageKind {
+@@ -112,6 +128,18 @@ fn fmt(&self, fmt: &mut Formatter<'_>) -> fmt::Result {
+             }
+             CoverageKind::BlockMarker { id } => write!(fmt, "BlockMarker({:?})", id.index()),
+             CoverageKind::VirtualCounter { bcb } => write!(fmt, "VirtualCounter({bcb:?})"),
++            CoverageKind::McdcParameters { bitmap_bits } => {
++                write!(fmt, "McdcParameters(bits={bitmap_bits})")
++            }
++            CoverageKind::McdcTempReset { decision_depth } => {
++                write!(fmt, "McdcTempReset(depth={decision_depth})")
++            }
++            CoverageKind::McdcCondBitmapUpdate { decision_depth, addend } => {
++                write!(fmt, "McdcCondBitmapUpdate(depth={decision_depth}, +{addend})")
++            }
++            CoverageKind::McdcTvBitmapUpdate { decision_depth, bitmap_idx } => {
++                write!(fmt, "McdcTvBitmapUpdate(depth={decision_depth}, bit={bitmap_idx})")
++            }
+         }
+     }
+ }
+@@ -123,7 +151,11 @@ impl CoverageKind {
+     pub fn is_removed_after_analysis(&self) -> bool {
+         match self {
+             CoverageKind::Point { .. } | CoverageKind::BlockMarker { .. } => true,
+-            CoverageKind::VirtualCounter { .. } => false,
++            CoverageKind::VirtualCounter { .. }
++            | CoverageKind::McdcParameters { .. }
++            | CoverageKind::McdcTempReset { .. }
++            | CoverageKind::McdcCondBitmapUpdate { .. }
++            | CoverageKind::McdcTvBitmapUpdate { .. } => false,
+         }
+     }
+ }
+@@ -153,6 +185,17 @@ pub struct Expression {
+     pub rhs: CovTerm,
+ }
+ 
++#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, StableHash)]
++#[derive(TyEncodable, TyDecodable)]
++pub struct ConditionInfo {
++    /// 0-based condition ID within the enclosing MC/DC decision.
++    pub condition_id: i16,
++    /// Next condition ID evaluated when this condition is `true` (`-1` if decision terminates).
++    pub true_next_id: i16,
++    /// Next condition ID evaluated when this condition is `false` (`-1` if decision terminates).
++    pub false_next_id: i16,
++}
++
+ #[derive(Clone, Debug)]
+ #[derive(TyEncodable, TyDecodable, Hash, StableHash)]
+ pub enum MappingKind {
+@@ -160,6 +203,14 @@ pub enum MappingKind {
+     Code { bcb: BasicCoverageBlock },
+     /// Associates a branch region with separate counters for true and false.
+     Branch { true_bcb: BasicCoverageBlock, false_bcb: BasicCoverageBlock },
++    /// Associates an MC/DC branch region with separate counters and condition-graph edges.
++    McdcBranch {
++        true_bcb: BasicCoverageBlock,
++        false_bcb: BasicCoverageBlock,
++        mcdc_params: ConditionInfo,
++    },
++    /// Associates an MC/DC decision region with its end bitmap bit-index and condition count.
++    McdcDecision { bitmap_idx: u32, num_conditions: u16 },
+ }
+ 
+ #[derive(Clone, Debug)]
+@@ -200,6 +251,8 @@ pub struct CoverageEarlyInfo {
+     /// data structures without having to scan the entire body first.
+     pub num_block_markers: usize,
+     pub branch_spans: Vec<BranchSpan>,
++    pub mcdc_branch_spans: Vec<MCDCBranchSpan>,
++    pub mcdc_decision_spans: Vec<MCDCDecisionSpan>,
+ }
+ 
+ #[derive(Clone, Debug)]
+@@ -210,6 +263,26 @@ pub struct BranchSpan {
+     pub false_marker: BlockMarkerId,
+ }
+ 
++#[derive(Clone, Debug)]
++#[derive(TyEncodable, TyDecodable, Hash, StableHash)]
++pub struct MCDCBranchSpan {
++    pub span: Span,
++    pub condition_info: ConditionInfo,
++    pub true_marker: BlockMarkerId,
++    pub false_marker: BlockMarkerId,
++    pub decision_id: u32,
++}
++
++#[derive(Clone, Debug)]
++#[derive(TyEncodable, TyDecodable, Hash, StableHash)]
++pub struct MCDCDecisionSpan {
++    pub span: Span,
++    pub start_marker: BlockMarkerId,
++    pub num_conditions: usize,
++    pub decision_depth: u16,
++    pub decision_id: u32,
++}
++
+ /// Contains information needed during codegen, obtained by inspecting the
+ /// function's MIR after MIR optimizations.
+ ///
+diff --git a/compiler/rustc_middle/src/mir/pretty.rs b/compiler/rustc_middle/src/mir/pretty.rs
+index c93fb42bf..23edee5c4 100644
+--- a/compiler/rustc_middle/src/mir/pretty.rs
++++ b/compiler/rustc_middle/src/mir/pretty.rs
+@@ -651,7 +651,12 @@ fn write_coverage_early_info(
+     early_info: &coverage::CoverageEarlyInfo,
+     w: &mut dyn io::Write,
+ ) -> io::Result<()> {
+-    let coverage::CoverageEarlyInfo { num_block_markers: _, branch_spans } = early_info;
++    let coverage::CoverageEarlyInfo {
++        num_block_markers: _,
++        branch_spans,
++        mcdc_branch_spans,
++        mcdc_decision_spans,
++    } = early_info;
+ 
+     // Only add an extra trailing newline if we printed at least one thing.
+     let mut did_print = false;
+@@ -664,6 +669,36 @@ fn write_coverage_early_info(
+         did_print = true;
+     }
+ 
++    for coverage::MCDCBranchSpan {
++        span,
++        condition_info,
++        true_marker,
++        false_marker,
++        decision_id,
++    } in mcdc_branch_spans
++    {
++        writeln!(
++            w,
++            "{INDENT}coverage mcdc_branch {{ decision: {decision_id}, cond: {condition_info:?}, true: {true_marker:?}, false: {false_marker:?} }} => {span:?}",
++        )?;
++        did_print = true;
++    }
++
++    for coverage::MCDCDecisionSpan {
++        span,
++        start_marker,
++        num_conditions,
++        decision_depth,
++        decision_id,
++    } in mcdc_decision_spans
++    {
++        writeln!(
++            w,
++            "{INDENT}coverage mcdc_decision {{ decision: {decision_id}, start: {start_marker:?}, conds: {num_conditions}, depth: {decision_depth} }} => {span:?}",
++        )?;
++        did_print = true;
++    }
++
+     if did_print {
+         writeln!(w)?;
+     }
 diff --git a/compiler/rustc_middle/src/ty/layout.rs b/compiler/rustc_middle/src/ty/layout.rs
 index ce1c36c54..99a36752c 100644
 --- a/compiler/rustc_middle/src/ty/layout.rs
@@ -310,6 +979,973 @@ index ce1c36c54..99a36752c 100644
          | RustInvalid
          | Swift
          | LlvmIntrinsic => false,
+diff --git a/compiler/rustc_mir_build/src/builder/coverageinfo.rs b/compiler/rustc_mir_build/src/builder/coverageinfo.rs
+index bb45cb74a..4ad9642e0 100644
+--- a/compiler/rustc_mir_build/src/builder/coverageinfo.rs
++++ b/compiler/rustc_mir_build/src/builder/coverageinfo.rs
+@@ -1,18 +1,23 @@
+ use std::assert_matches;
+ use std::collections::hash_map::Entry;
+ 
+-use rustc_data_structures::fx::FxHashMap;
++use rustc_data_structures::fx::{FxHashMap, FxHashSet};
+ use rustc_hir::HirId;
+ use rustc_middle::mir::coverage::{
+-    BlockMarkerId, BranchSpan, CoverageEarlyInfo, CoverageKind, PointKind,
++    BlockMarkerId, BranchSpan, ConditionInfo, CoverageEarlyInfo, CoverageKind, MCDCBranchSpan,
++    MCDCDecisionSpan, PointKind,
+ };
+ use rustc_middle::mir::{self, BasicBlock, SourceInfo, Statement, UnOp};
+-use rustc_middle::thir::{self, ExprId, ExprKind, Pat, Thir};
++use rustc_middle::thir::{self, ExprId, ExprKind, LogicalOp, Pat, Thir};
+ use rustc_middle::ty::TyCtxt;
++use rustc_span::Span;
+ use rustc_span::def_id::LocalDefId;
+ 
+ use crate::builder::{Builder, CFG};
+ 
++/// Maximum number of conditions in a single MC/DC decision (LLVM 22 `mcdc::ConditionID` is `i16`).
++const MAX_MCDC_CONDITIONS: usize = i16::MAX as usize;
++
+ /// Collects coverage-related information during MIR building, to eventually be
+ /// turned into a function's [`CoverageEarlyInfo`] when MIR building is complete.
+ ///
+@@ -26,6 +31,9 @@ pub(crate) struct CoverageInfoBuilder {
+ 
+     /// Present if branch coverage is enabled.
+     branch_info: Option<BranchInfo>,
++
++    /// Present if MC/DC coverage is enabled.
++    mcdc_info: Option<MCDCInfo>,
+ }
+ 
+ #[derive(Default)]
+@@ -33,6 +41,32 @@ struct BranchInfo {
+     branch_spans: Vec<BranchSpan>,
+ }
+ 
++#[derive(Default)]
++struct MCDCInfo {
++    next_decision_id: u32,
++    decision_stack: Vec<ActiveDecision>,
++    branch_spans: Vec<MCDCBranchSpan>,
++    decision_spans: Vec<MCDCDecisionSpan>,
++}
++
++struct ActiveDecision {
++    decision_id: u32,
++    decision_depth: u16,
++    decision_span: Span,
++    start_marker: BlockMarkerId,
++    num_conditions: usize,
++    leaf_conditions: FxHashMap<ExprId, ConditionInfo>,
++    internal_nodes: FxHashSet<ExprId>,
++    recorded_branches: Vec<MCDCBranchSpan>,
++    recorded_cond_ids: FxHashSet<i16>,
++}
++
++/// Token returned by [`Builder::enter_mcdc_decision`] and consumed by
++/// [`Builder::exit_mcdc_decision`] to pop a decision when its root `LogicalOp` finishes.
++pub(crate) struct McdcDecisionGuard {
++    active: bool,
++}
++
+ #[derive(Clone, Copy)]
+ struct NotInfo {
+     /// When visiting the associated expression as a branch condition, treat this
+@@ -84,6 +118,7 @@ pub(crate) fn new_if_enabled(tcx: TyCtxt<'_>, def_id: LocalDefId) -> Option<Self
+             nots: FxHashMap::default(),
+             markers: BlockMarkerGen::default(),
+             branch_info: tcx.sess.instrument_coverage_branch().then(BranchInfo::default),
++            mcdc_info: tcx.sess.instrument_coverage_mcdc().then(MCDCInfo::default),
+         })
+     }
+ 
+@@ -139,6 +174,7 @@ fn register_two_way_branch<'tcx>(
+         source_info: SourceInfo,
+         true_block: BasicBlock,
+         false_block: BasicBlock,
++        condition_expr: Option<ExprId>,
+     ) {
+         // Bail out if branch coverage is not enabled.
+         let Some(branch_info) = self.branch_info.as_mut() else { return };
+@@ -146,6 +182,25 @@ fn register_two_way_branch<'tcx>(
+         let true_marker = self.markers.inject_block_marker(cfg, source_info, true_block);
+         let false_marker = self.markers.inject_block_marker(cfg, source_info, false_block);
+ 
++        if let Some(expr_id) = condition_expr
++            && let Some(mcdc_info) = self.mcdc_info.as_mut()
++            && let Some(active) = mcdc_info.decision_stack.last_mut()
++            && let Some(&condition_info) = active.leaf_conditions.get(&expr_id)
++            && active.recorded_cond_ids.insert(condition_info.condition_id)
++        {
++            if source_info.span.ctxt() == active.decision_span.ctxt() {
++                active.decision_span = active.decision_span.to(source_info.span);
++            }
++            active.recorded_branches.push(MCDCBranchSpan {
++                span: source_info.span,
++                condition_info,
++                true_marker,
++                false_marker,
++                decision_id: active.decision_id,
++            });
++            return;
++        }
++
+         branch_info.branch_spans.push(BranchSpan {
+             span: source_info.span,
+             true_marker,
+@@ -154,30 +209,190 @@ fn register_two_way_branch<'tcx>(
+     }
+ 
+     pub(crate) fn into_done(self) -> Box<CoverageEarlyInfo> {
+-        let Self { nots: _, markers: BlockMarkerGen { num_block_markers }, branch_info } = self;
++        let Self {
++            nots: _,
++            markers: BlockMarkerGen { num_block_markers },
++            branch_info,
++            mcdc_info,
++        } = self;
+ 
+         let branch_spans =
+             branch_info.map(|branch_info| branch_info.branch_spans).unwrap_or_default();
++        let (mcdc_branch_spans, mcdc_decision_spans) = mcdc_info
++            .map(|m| (m.branch_spans, m.decision_spans))
++            .unwrap_or_default();
+ 
+         // For simplicity, always return an info struct (without Option), even
+         // if there's nothing interesting in it.
+-        Box::new(CoverageEarlyInfo { num_block_markers, branch_spans })
++        Box::new(CoverageEarlyInfo {
++            num_block_markers,
++            branch_spans,
++            mcdc_branch_spans,
++            mcdc_decision_spans,
++        })
+     }
+ 
+     pub(crate) fn as_done(&self) -> Box<CoverageEarlyInfo> {
+-        let &Self { nots: _, markers: BlockMarkerGen { num_block_markers }, ref branch_info } =
+-            self;
++        let &Self {
++            nots: _,
++            markers: BlockMarkerGen { num_block_markers },
++            ref branch_info,
++            ref mcdc_info,
++        } = self;
+ 
+         let branch_spans = branch_info
+             .as_ref()
+             .map(|branch_info| branch_info.branch_spans.as_slice())
+             .unwrap_or_default()
+             .to_owned();
++        let mcdc_branch_spans = mcdc_info
++            .as_ref()
++            .map(|m| m.branch_spans.as_slice())
++            .unwrap_or_default()
++            .to_owned();
++        let mcdc_decision_spans = mcdc_info
++            .as_ref()
++            .map(|m| m.decision_spans.as_slice())
++            .unwrap_or_default()
++            .to_owned();
+ 
+         // For simplicity, always return an info struct (without Option), even
+         // if there's nothing interesting in it.
+-        Box::new(CoverageEarlyInfo { num_block_markers, branch_spans })
++        Box::new(CoverageEarlyInfo {
++            num_block_markers,
++            branch_spans,
++            mcdc_branch_spans,
++            mcdc_decision_spans,
++        })
++    }
++}
++
++fn unwrap_coverage_expr(thir: &Thir<'_>, mut expr_id: ExprId) -> ExprId {
++    while let ExprKind::Scope { value: inner, .. } | ExprKind::ValueExpr { source: inner } =
++        thir[expr_id].kind
++    {
++        expr_id = inner;
+     }
++    expr_id
++}
++
++fn is_mcdc_logical_tree(thir: &Thir<'_>, expr_id: ExprId, in_if_cond: bool) -> bool {
++    let expr_id = unwrap_coverage_expr(thir, expr_id);
++    match thir[expr_id].kind {
++        ExprKind::LogicalOp { .. } => true,
++        ExprKind::Unary { op: UnOp::Not, arg } if in_if_cond => {
++            is_mcdc_logical_tree(thir, arg, true)
++        }
++        _ => false,
++    }
++}
++
++/// Pre-walks a THIR boolean decision tree rooted at a `LogicalOp` to assign
++/// 0-based condition IDs and compute `(true_next_id, false_next_id)` edges.
++fn analyze_mcdc_decision_tree(
++    thir: &Thir<'_>,
++    root_expr: ExprId,
++    in_if_cond: bool,
++) -> Option<(usize, FxHashMap<ExprId, ConditionInfo>, FxHashSet<ExprId>)> {
++    let mut entry_ids: FxHashMap<ExprId, i16> = FxHashMap::default();
++    let mut internal_nodes: FxHashSet<ExprId> = FxHashSet::default();
++    let mut next_id: usize = 0;
++
++    fn assign_ids(
++        thir: &Thir<'_>,
++        expr_id: ExprId,
++        in_if_cond: bool,
++        next_id: &mut usize,
++        entry_ids: &mut FxHashMap<ExprId, i16>,
++        internal_nodes: &mut FxHashSet<ExprId>,
++    ) -> Option<i16> {
++        let unwrapped = unwrap_coverage_expr(thir, expr_id);
++        match thir[unwrapped].kind {
++            ExprKind::LogicalOp { lhs, rhs, .. } => {
++                internal_nodes.insert(unwrapped);
++                let lhs_entry =
++                    assign_ids(thir, lhs, true, next_id, entry_ids, internal_nodes)?;
++                let _rhs_entry =
++                    assign_ids(thir, rhs, in_if_cond, next_id, entry_ids, internal_nodes)?;
++                entry_ids.insert(unwrapped, lhs_entry);
++                Some(lhs_entry)
++            }
++            ExprKind::Unary { op: UnOp::Not, arg }
++                if in_if_cond && is_mcdc_logical_tree(thir, arg, true) =>
++            {
++                let inner_entry =
++                    assign_ids(thir, arg, true, next_id, entry_ids, internal_nodes)?;
++                entry_ids.insert(unwrapped, inner_entry);
++                Some(inner_entry)
++            }
++            ExprKind::Let { .. } => {
++                // Degrade `if let` chains to ordinary branch coverage for now.
++                None
++            }
++            _ => {
++                if *next_id >= MAX_MCDC_CONDITIONS {
++                    return None;
++                }
++                let id = *next_id as i16;
++                *next_id += 1;
++                entry_ids.insert(unwrapped, id);
++                Some(id)
++            }
++        }
++    }
++
++    fn link_edges(
++        thir: &Thir<'_>,
++        expr_id: ExprId,
++        in_if_cond: bool,
++        true_dest: i16,
++        false_dest: i16,
++        entry_ids: &FxHashMap<ExprId, i16>,
++        leaf_conditions: &mut FxHashMap<ExprId, ConditionInfo>,
++    ) {
++        let unwrapped = unwrap_coverage_expr(thir, expr_id);
++        match thir[unwrapped].kind {
++            ExprKind::LogicalOp { op: LogicalOp::And, lhs, rhs } => {
++                let rhs_entry = entry_ids[&unwrap_coverage_expr(thir, rhs)];
++                link_edges(thir, lhs, true, rhs_entry, false_dest, entry_ids, leaf_conditions);
++                link_edges(thir, rhs, in_if_cond, true_dest, false_dest, entry_ids, leaf_conditions);
++            }
++            ExprKind::LogicalOp { op: LogicalOp::Or, lhs, rhs } => {
++                let rhs_entry = entry_ids[&unwrap_coverage_expr(thir, rhs)];
++                link_edges(thir, lhs, true, true_dest, rhs_entry, entry_ids, leaf_conditions);
++                link_edges(thir, rhs, in_if_cond, true_dest, false_dest, entry_ids, leaf_conditions);
++            }
++            ExprKind::Unary { op: UnOp::Not, arg }
++                if in_if_cond && is_mcdc_logical_tree(thir, arg, true) =>
++            {
++                link_edges(thir, arg, true, false_dest, true_dest, entry_ids, leaf_conditions);
++            }
++            _ => {
++                let id = entry_ids[&unwrapped];
++                leaf_conditions.insert(
++                    unwrapped,
++                    ConditionInfo {
++                        condition_id: id,
++                        true_next_id: true_dest,
++                        false_next_id: false_dest,
++                    },
++                );
++            }
++        }
++    }
++
++    assign_ids(thir, root_expr, in_if_cond, &mut next_id, &mut entry_ids, &mut internal_nodes)?;
++    if next_id < 2 || next_id > MAX_MCDC_CONDITIONS {
++        return None;
++    }
++
++    let mut leaf_conditions = FxHashMap::default();
++    link_edges(thir, root_expr, in_if_cond, -1, -1, &entry_ids, &mut leaf_conditions);
++    if leaf_conditions.len() != next_id {
++        return None;
++    }
++
++    Some((next_id, leaf_conditions, internal_nodes))
+ }
+ 
+ impl<'tcx> Builder<'_, 'tcx> {
+@@ -296,7 +511,13 @@ pub(crate) fn visit_coverage_standalone_condition(
+             mir::TerminatorKind::if_(mir::Operand::Copy(place), true_block, false_block),
+         );
+ 
+-        coverage_info.register_two_way_branch(&mut self.cfg, source_info, true_block, false_block);
++        coverage_info.register_two_way_branch(
++            &mut self.cfg,
++            source_info,
++            true_block,
++            false_block,
++            Some(expr_id),
++        );
+ 
+         let join_block = self.cfg.start_new_block();
+         self.cfg.goto(true_block, source_info, join_block);
+@@ -325,9 +546,98 @@ pub(crate) fn visit_coverage_branch_condition(
+             }
+         }
+ 
++        let unwrapped = unwrap_coverage_expr(self.thir, expr_id);
+         let source_info = SourceInfo { span: self.thir[expr_id].span, scope: self.source_scope };
+ 
+-        coverage_info.register_two_way_branch(&mut self.cfg, source_info, true_block, false_block);
++        coverage_info.register_two_way_branch(
++            &mut self.cfg,
++            source_info,
++            true_block,
++            false_block,
++            Some(unwrapped),
++        );
++    }
++
++    /// Enters an MC/DC decision when lowering a `LogicalOp` (`&&` or `||`) if
++    /// MC/DC coverage is enabled and `expr_id` is not already an internal node of
++    /// an active decision.
++    pub(crate) fn enter_mcdc_decision(
++        &mut self,
++        block: BasicBlock,
++        expr_id: ExprId,
++        in_if_cond: bool,
++    ) -> McdcDecisionGuard {
++        let Some(coverage_info) = self.coverage_info.as_mut() else {
++            return McdcDecisionGuard { active: false };
++        };
++        let Some(mcdc_info) = coverage_info.mcdc_info.as_mut() else {
++            return McdcDecisionGuard { active: false };
++        };
++
++        let unwrapped = unwrap_coverage_expr(self.thir, expr_id);
++        if let Some(active) = mcdc_info.decision_stack.last()
++            && active.internal_nodes.contains(&unwrapped)
++        {
++            return McdcDecisionGuard { active: false };
++        }
++
++        let Some((num_conditions, leaf_conditions, internal_nodes)) =
++            analyze_mcdc_decision_tree(self.thir, unwrapped, in_if_cond)
++        else {
++            return McdcDecisionGuard { active: false };
++        };
++
++        let decision_span = self.thir[unwrapped].span;
++        let source_info = SourceInfo { span: decision_span, scope: self.source_scope };
++        let start_marker = coverage_info.markers.inject_block_marker(&mut self.cfg, source_info, block);
++
++        let decision_id = mcdc_info.next_decision_id;
++        mcdc_info.next_decision_id += 1;
++        let decision_depth = mcdc_info.decision_stack.len() as u16;
++
++        mcdc_info.decision_stack.push(ActiveDecision {
++            decision_id,
++            decision_depth,
++            decision_span,
++            start_marker,
++            num_conditions,
++            leaf_conditions,
++            internal_nodes,
++            recorded_branches: Vec::with_capacity(num_conditions),
++            recorded_cond_ids: FxHashSet::default(),
++        });
++
++        McdcDecisionGuard { active: true }
++    }
++
++    /// Exits an MC/DC decision opened by [`Builder::enter_mcdc_decision`].
++    pub(crate) fn exit_mcdc_decision(&mut self, guard: McdcDecisionGuard) {
++        if !guard.active {
++            return;
++        }
++        let Some(coverage_info) = self.coverage_info.as_mut() else { return };
++        let Some(mcdc_info) = coverage_info.mcdc_info.as_mut() else { return };
++        let Some(active) = mcdc_info.decision_stack.pop() else { return };
++
++        if active.recorded_branches.len() == active.num_conditions {
++            mcdc_info.branch_spans.extend(active.recorded_branches);
++            mcdc_info.decision_spans.push(MCDCDecisionSpan {
++                span: active.decision_span,
++                start_marker: active.start_marker,
++                num_conditions: active.num_conditions,
++                decision_depth: active.decision_depth,
++                decision_id: active.decision_id,
++            });
++        } else if let Some(branch_info) = coverage_info.branch_info.as_mut() {
++            // Degrade incomplete decisions cleanly to ordinary branch spans.
++            for b in active.recorded_branches {
++                branch_info.branch_spans.push(BranchSpan {
++                    span: b.span,
++                    true_marker: b.true_marker,
++                    false_marker: b.false_marker,
++                });
++            }
++        }
+     }
+ 
+     /// If branch coverage is enabled, inject marker statements into `true_block`
+@@ -344,6 +654,12 @@ pub(crate) fn visit_coverage_conditional_let(
+         let Some(coverage_info) = self.coverage_info.as_mut() else { return };
+ 
+         let source_info = SourceInfo { span: pattern.span, scope: self.source_scope };
+-        coverage_info.register_two_way_branch(&mut self.cfg, source_info, true_block, false_block);
++        coverage_info.register_two_way_branch(
++            &mut self.cfg,
++            source_info,
++            true_block,
++            false_block,
++            None,
++        );
+     }
+ }
+diff --git a/compiler/rustc_mir_build/src/builder/expr/into.rs b/compiler/rustc_mir_build/src/builder/expr/into.rs
+index 86f781f35..0b0d0c779 100644
+--- a/compiler/rustc_mir_build/src/builder/expr/into.rs
++++ b/compiler/rustc_mir_build/src/builder/expr/into.rs
+@@ -156,6 +156,7 @@ pub(crate) fn expr_into_dest(
+             ExprKind::LogicalOp { op, lhs, rhs } => {
+                 let condition_scope = this.local_scope();
+                 let source_info = this.source_info(expr.span);
++                let mcdc_guard = this.enter_mcdc_decision(block, expr_id, false);
+ 
+                 // We first evaluate the left-hand side of the predicate ...
+                 let (true_block, false_block) =
+@@ -176,7 +177,7 @@ pub(crate) fn expr_into_dest(
+                 // - If the operator is `&&`, passing `lhs` leads to continuation of evaluation on `rhs`;
+                 //   failing it leads to the short-circuting path which assigns `false` to the place.
+                 // - If the operator is `||`, failing `lhs` leads to continuation of evaluation on `rhs`;
+-                //   passing it leads to the short-circuting path which assigns `true` to the place.
++                //   passing it leads to the short-circuiting path which assigns `true` to the place.
+                 let (short_circuit_block, short_circuit_value, continue_block) = match op {
+                     LogicalOp::And => (false_block, false, true_block),
+                     LogicalOp::Or => (true_block, true, false_block),
+@@ -196,6 +197,7 @@ pub(crate) fn expr_into_dest(
+                 // Instrument the lowered RHS's value for condition coverage.
+                 // (Does nothing if condition coverage is not enabled.)
+                 this.visit_coverage_standalone_condition(rhs, destination, &mut rhs_block);
++                this.exit_mcdc_decision(mcdc_guard);
+ 
+                 // Reunite the continuation path and the short-circuit path.
+                 let join_block = this.cfg.start_new_block();
+diff --git a/compiler/rustc_mir_build/src/builder/matches/mod.rs b/compiler/rustc_mir_build/src/builder/matches/mod.rs
+index 64a1fea01..54966c777 100644
+--- a/compiler/rustc_mir_build/src/builder/matches/mod.rs
++++ b/compiler/rustc_mir_build/src/builder/matches/mod.rs
+@@ -112,15 +112,18 @@ pub(crate) fn lower_if_condition(
+             ExprKind::LogicalOp { op: LogicalOp::And, lhs, rhs } => {
+                 // A condition of `lhs && rhs` is fairly straightforward.
+                 // We can just lower them in sequence, and break if either is false.
++                let mcdc_guard = this.enter_mcdc_decision(block, expr_id, true);
+                 let lhs_true_block = this.lower_if_condition(block, lhs, args).into_block();
+                 let rhs_true_block =
+                     this.lower_if_condition(lhs_true_block, rhs, args).into_block();
++                this.exit_mcdc_decision(mcdc_guard);
+                 rhs_true_block.unit()
+             }
+             ExprKind::LogicalOp { op: LogicalOp::Or, lhs, rhs } => {
+                 // A condition of `lhs || rhs` is more complicated, because we need to
+                 // short-circuit if `lhs` is *true*. So an inner condition-scope is needed.
+                 // See <https://github.com/rust-lang/rust/pull/111752>.
++                let mcdc_guard = this.enter_mcdc_decision(block, expr_id, true);
+                 let local_scope = this.local_scope();
+                 let (lhs_true_block, lhs_false_block) =
+                     this.in_if_then_scope(local_scope, expr_span, |this| {
+@@ -129,6 +132,7 @@ pub(crate) fn lower_if_condition(
+                 let rhs_true_block = this
+                     .lower_if_condition(lhs_false_block, rhs, args.let_not_permitted())
+                     .into_block();
++                this.exit_mcdc_decision(mcdc_guard);
+ 
+                 // Make the LHS-true and RHS-true arms converge to a common block.
+                 // (We can't just make LHS goto RHS, because `rhs_true_block`
+diff --git a/compiler/rustc_mir_transform/src/coverage/mappings.rs b/compiler/rustc_mir_transform/src/coverage/mappings.rs
+index 4ffc6d294..5065594bc 100644
+--- a/compiler/rustc_mir_transform/src/coverage/mappings.rs
++++ b/compiler/rustc_mir_transform/src/coverage/mappings.rs
+@@ -9,6 +9,7 @@
+ use crate::coverage::expansion::{self, ExpnTree};
+ use crate::coverage::graph::CoverageGraph;
+ use crate::coverage::hir_info::ExtractedHirInfo;
++use crate::coverage::mcdc::{self, McdcInjections};
+ use crate::coverage::spans::extract_refined_covspans;
+ 
+ /// Indicates why mapping extraction failed, for debug-logging purposes.
+@@ -21,6 +22,7 @@ pub(crate) enum MappingsError {
+ #[derive(Default)]
+ pub(crate) struct ExtractedMappings {
+     pub(crate) mappings: Vec<Mapping>,
++    pub(crate) mcdc_injections: McdcInjections,
+ }
+ 
+ /// Extracts coverage-relevant spans from MIR, and uses them to create
+@@ -38,13 +40,14 @@ pub(crate) fn extract_mappings_from_mir<'tcx>(
+     // Extract ordinary code mappings from MIR statement/terminator spans.
+     extract_refined_covspans(tcx, hir_info, graph, &expn_tree, &mut mappings);
+ 
+-    extract_branch_mappings(mir_body, hir_info, graph, &expn_tree, &mut mappings);
++    let mcdc_injections =
++        extract_branch_and_mcdc_mappings(mir_body, hir_info, graph, &expn_tree, &mut mappings);
+ 
+     if mappings.is_empty() {
+         tracing::debug!("no mappings were extracted");
+         return Err(MappingsError::NoMappings);
+     }
+-    Ok(ExtractedMappings { mappings })
++    Ok(ExtractedMappings { mappings, mcdc_injections })
+ }
+ 
+ fn resolve_block_markers(
+@@ -68,21 +71,25 @@ fn resolve_block_markers(
+     block_markers
+ }
+ 
+-fn extract_branch_mappings(
++fn extract_branch_and_mcdc_mappings(
+     mir_body: &mir::Body<'_>,
+     hir_info: &ExtractedHirInfo,
+     graph: &CoverageGraph,
+     expn_tree: &ExpnTree,
+     mappings: &mut Vec<Mapping>,
+-) {
+-    let Some(early_info) = mir_body.coverage_early_info.as_deref() else { return };
++) -> McdcInjections {
++    let Some(early_info) = mir_body.coverage_early_info.as_deref() else {
++        return McdcInjections::default();
++    };
+     let block_markers = resolve_block_markers(early_info, mir_body);
+ 
+     // For now, ignore any branch span that was introduced by
+     // expansion. This makes things like assert macros less noisy.
+-    let Some(node) = expn_tree.get(hir_info.body_span.ctxt()) else { return };
++    let Some(node) = expn_tree.get(hir_info.body_span.ctxt()) else {
++        return McdcInjections::default();
++    };
+     if node.expn_kind != ExpnKind::Root {
+-        return;
++        return McdcInjections::default();
+     }
+ 
+     mappings.extend(node.branch_spans.iter().filter_map(
+@@ -95,4 +102,6 @@ fn extract_branch_mappings(
+             Mapping { span, kind: MappingKind::Branch { true_bcb, false_bcb } }
+         },
+     ));
++
++    mcdc::extract_mcdc_mappings(early_info, &block_markers, hir_info, graph, expn_tree, mappings)
+ }
+diff --git a/compiler/rustc_mir_transform/src/coverage/mcdc.rs b/compiler/rustc_mir_transform/src/coverage/mcdc.rs
+new file mode 100644
+index 000000000..5bfd85c84
+--- /dev/null
++++ b/compiler/rustc_mir_transform/src/coverage/mcdc.rs
+@@ -0,0 +1,338 @@
++//! Native LLVM 22 MC/DC test-vector index calculation and MIR instrumentation.
++//!
++//! Implements the exact `TVIdxBuilder` algorithm from LLVM 22
++//! (`llvm/lib/ProfileData/Coverage/CoverageMapping.cpp`) so that test-vector
++//! bitmap indices emitted into `__llvm_prf_bits` match `llvm-cov` bit-for-bit.
++
++use std::collections::{BTreeMap, VecDeque};
++
++use rustc_data_structures::fx::FxHashMap;
++use rustc_index::IndexVec;
++use rustc_middle::mir::coverage::{
++    BlockMarkerId, CoverageEarlyInfo, CoverageKind, MCDCBranchSpan, Mapping, MappingKind,
++};
++use rustc_middle::mir::{self, BasicBlock, Statement, StatementKind};
++use rustc_span::ExpnKind;
++
++use crate::coverage::expansion::ExpnTree;
++use crate::coverage::graph::CoverageGraph;
++use crate::coverage::hir_info::ExtractedHirInfo;
++
++/// Maximum number of test vectors permitted per MC/DC decision (bounds `__llvm_prf_bits`
++/// to 512 bytes per decision on bare-metal MCUs while supporting complex boolean logic).
++pub(crate) const MAX_MCDC_TEST_VECTORS: usize = 4096;
++
++pub(crate) struct TvIdxResult {
++    /// For each condition ID `i`, `[false_addend, true_addend]`.
++    pub(crate) indices: Vec<[i32; 2]>,
++    /// Total number of test vectors (bitmap bits) required for this decision.
++    pub(crate) num_test_vectors: u32,
++}
++
++#[derive(Clone, Copy)]
++struct McdcNode {
++    in_count: i32,
++    width: i32,
++    next_ids: [i16; 2],
++}
++
++/// Computes LLVM 22 `TVIdxBuilder` addends and test-vector count for a decision's
++/// condition graph (`next_ids[id] = [false_next_id, true_next_id]`, `-1` for exit).
++pub(crate) fn compute_tv_indices(next_ids: &[[i16; 2]]) -> Option<TvIdxResult> {
++    let n = next_ids.len();
++    if n < 2 || n > (i16::MAX as usize) {
++        return None;
++    }
++
++    let mut nodes: Vec<McdcNode> = next_ids
++        .iter()
++        .map(|&next| McdcNode { in_count: 0, width: 0, next_ids: next })
++        .collect();
++
++    for node in next_ids {
++        for &next in node {
++            if next >= 0 {
++                let next_idx = next as usize;
++                if next_idx == 0 || next_idx >= n {
++                    return None;
++                }
++                nodes[next_idx].in_count += 1;
++            }
++        }
++    }
++
++    if nodes[0].in_count != 0 {
++        return None;
++    }
++
++    let mut indices = vec![[0i32; 2]; n];
++    let mut decisions: Vec<(i32, u32, usize, usize)> = Vec::new();
++    let mut queue = VecDeque::new();
++    nodes[0].width = 1;
++    queue.push_back(0usize);
++
++    let mut ord: u32 = 0;
++    let mut visited: usize = 0;
++
++    while let Some(id) = queue.pop_front() {
++        visited += 1;
++        let node_width = nodes[id].width;
++        if node_width <= 0 {
++            return None;
++        }
++        let edges = nodes[id].next_ids;
++        for (c, &next) in edges.iter().enumerate() {
++            if next < 0 {
++                decisions.push((-node_width, ord, id, c));
++                ord += 1;
++                continue;
++            }
++            let next_idx = next as usize;
++            indices[id][c] = nodes[next_idx].width;
++            let next_width = (nodes[next_idx].width as i64) + (node_width as i64);
++            if next_width > MAX_MCDC_TEST_VECTORS as i64 {
++                return None;
++            }
++            nodes[next_idx].width = next_width as i32;
++            nodes[next_idx].in_count -= 1;
++            if nodes[next_idx].in_count == 0 {
++                queue.push_back(next_idx);
++            }
++        }
++    }
++
++    if visited != n {
++        return None;
++    }
++
++    decisions.sort();
++
++    let mut cur_idx: i64 = 0;
++    for (neg_width, _ord, id, c) in decisions {
++        let width = (-neg_width) as i64;
++        indices[id][c] = cur_idx as i32;
++        cur_idx += width;
++        if cur_idx > MAX_MCDC_TEST_VECTORS as i64 {
++            return None;
++        }
++    }
++
++    Some(TvIdxResult { indices, num_test_vectors: cur_idx as u32 })
++}
++
++#[derive(Default)]
++pub(crate) struct McdcInjections {
++    pub(crate) total_bitmap_bits: u32,
++    pub(crate) marker_stmts: FxHashMap<BlockMarkerId, Vec<CoverageKind>>,
++}
++
++/// Extracts MC/DC decision and branch mappings from `CoverageEarlyInfo`, degrading
++/// any invalid or over-limit decision cleanly to ordinary branch mappings, and
++/// returns the MC/DC runtime statements to inject into MIR.
++pub(crate) fn extract_mcdc_mappings(
++    early_info: &CoverageEarlyInfo,
++    block_markers: &IndexVec<BlockMarkerId, Option<BasicBlock>>,
++    hir_info: &ExtractedHirInfo,
++    graph: &CoverageGraph,
++    expn_tree: &ExpnTree,
++    mappings: &mut Vec<Mapping>,
++) -> McdcInjections {
++    let mut injections = McdcInjections::default();
++
++    if early_info.mcdc_decision_spans.is_empty() {
++        return injections;
++    }
++
++    let root_ctxt = hir_info.body_span.ctxt();
++    let Some(root_node) = expn_tree.get(root_ctxt) else { return injections };
++    if root_node.expn_kind != ExpnKind::Root {
++        return injections;
++    }
++
++    let mut branches_by_decision: BTreeMap<u32, Vec<&MCDCBranchSpan>> = BTreeMap::new();
++    for branch in &early_info.mcdc_branch_spans {
++        branches_by_decision.entry(branch.decision_id).or_default().push(branch);
++    }
++
++    let degrade_branches = |branches: &[&MCDCBranchSpan], mappings: &mut Vec<Mapping>| {
++        for b in branches {
++            if b.span.ctxt() != root_ctxt {
++                continue;
++            }
++            let Some(true_bb) = block_markers[b.true_marker] else { continue };
++            let Some(false_bb) = block_markers[b.false_marker] else { continue };
++            let Some(true_bcb) = graph.bcb_from_bb(true_bb) else { continue };
++            let Some(false_bcb) = graph.bcb_from_bb(false_bb) else { continue };
++            mappings.push(Mapping {
++                span: b.span,
++                kind: MappingKind::Branch { true_bcb, false_bcb },
++            });
++        }
++    };
++
++    for decision in &early_info.mcdc_decision_spans {
++        let mut branches = branches_by_decision.remove(&decision.decision_id).unwrap_or_default();
++        branches.sort_by_key(|b| b.condition_info.condition_id);
++
++        if decision.span.ctxt() != root_ctxt
++            || block_markers[decision.start_marker].is_none()
++            || branches.len() != decision.num_conditions
++        {
++            degrade_branches(&branches, mappings);
++            continue;
++        }
++
++        let mut next_ids = Vec::with_capacity(branches.len());
++        let mut resolved = Vec::with_capacity(branches.len());
++        let mut valid = true;
++
++        for (expected_id, b) in branches.iter().enumerate() {
++            if b.condition_info.condition_id as usize != expected_id || b.span.ctxt() != root_ctxt {
++                valid = false;
++                break;
++            }
++            let (Some(true_bb), Some(false_bb)) =
++                (block_markers[b.true_marker], block_markers[b.false_marker])
++            else {
++                valid = false;
++                break;
++            };
++            let (Some(true_bcb), Some(false_bcb)) =
++                (graph.bcb_from_bb(true_bb), graph.bcb_from_bb(false_bb))
++            else {
++                valid = false;
++                break;
++            };
++            next_ids.push([b.condition_info.false_next_id, b.condition_info.true_next_id]);
++            resolved.push((*b, true_bcb, false_bcb));
++        }
++
++        if !valid {
++            degrade_branches(&branches, mappings);
++            continue;
++        }
++
++        let Some(TvIdxResult { indices, num_test_vectors }) = compute_tv_indices(&next_ids) else {
++            degrade_branches(&branches, mappings);
++            continue;
++        };
++
++        let Some(bitmap_end_bit) = injections.total_bitmap_bits.checked_add(num_test_vectors)
++        else {
++            degrade_branches(&branches, mappings);
++            continue;
++        };
++
++        let bitmap_start_bit = injections.total_bitmap_bits;
++        injections.total_bitmap_bits = bitmap_end_bit;
++
++        mappings.push(Mapping {
++            span: decision.span,
++            kind: MappingKind::McdcDecision {
++                bitmap_idx: bitmap_end_bit,
++                num_conditions: decision.num_conditions as u16,
++            },
++        });
++
++        injections
++            .marker_stmts
++            .entry(decision.start_marker)
++            .or_default()
++            .push(CoverageKind::McdcTempReset { decision_depth: decision.decision_depth });
++
++        for (id, (b, true_bcb, false_bcb)) in resolved.into_iter().enumerate() {
++            mappings.push(Mapping {
++                span: b.span,
++                kind: MappingKind::McdcBranch {
++                    true_bcb,
++                    false_bcb,
++                    mcdc_params: b.condition_info,
++                },
++            });
++
++            let true_addend = indices[id][1];
++            if true_addend != 0 {
++                injections.marker_stmts.entry(b.true_marker).or_default().push(
++                    CoverageKind::McdcCondBitmapUpdate {
++                        decision_depth: decision.decision_depth,
++                        addend: true_addend as u32,
++                    },
++                );
++            }
++            if b.condition_info.true_next_id < 0 {
++                injections.marker_stmts.entry(b.true_marker).or_default().push(
++                    CoverageKind::McdcTvBitmapUpdate {
++                        decision_depth: decision.decision_depth,
++                        bitmap_idx: bitmap_start_bit,
++                    },
++                );
++            }
++
++            let false_addend = indices[id][0];
++            if false_addend != 0 {
++                injections.marker_stmts.entry(b.false_marker).or_default().push(
++                    CoverageKind::McdcCondBitmapUpdate {
++                        decision_depth: decision.decision_depth,
++                        addend: false_addend as u32,
++                    },
++                );
++            }
++            if b.condition_info.false_next_id < 0 {
++                injections.marker_stmts.entry(b.false_marker).or_default().push(
++                    CoverageKind::McdcTvBitmapUpdate {
++                        decision_depth: decision.decision_depth,
++                        bitmap_idx: bitmap_start_bit,
++                    },
++                );
++            }
++        }
++    }
++
++    // Any orphaned MC/DC branch spans without a matching decision degrade to ordinary branches.
++    for branches in branches_by_decision.into_values() {
++        degrade_branches(&branches, mappings);
++    }
++
++    injections
++}
++
++/// Injects MC/DC coverage statements at the exact positions of their `BlockMarker`s
++/// (preserving update-before-tvbitmap-flush ordering) and emits `McdcParameters`
++/// at `mir::START_BLOCK`.
++pub(crate) fn inject_mcdc_statements(mir_body: &mut mir::Body<'_>, injections: McdcInjections) {
++    if injections.total_bitmap_bits == 0 {
++        return;
++    }
++
++    for bb_data in mir_body.basic_blocks.as_mut().iter_mut() {
++        let mut new_stmts: Option<Vec<Statement<'_>>> = None;
++        for (idx, stmt) in bb_data.statements.iter().enumerate() {
++            if let StatementKind::Coverage(CoverageKind::BlockMarker { id }) = stmt.kind
++                && let Some(kinds) = injections.marker_stmts.get(&id)
++            {
++                let out = new_stmts.get_or_insert_with(|| bb_data.statements[..idx].to_vec());
++                out.push(stmt.clone());
++                for kind in kinds {
++                    out.push(Statement::new(stmt.source_info, StatementKind::Coverage(kind.clone())));
++                }
++            } else if let Some(out) = new_stmts.as_mut() {
++                out.push(stmt.clone());
++            }
++        }
++        if let Some(out) = new_stmts {
++            bb_data.statements = out;
++        }
++    }
++
++    let start_data = &mut mir_body[mir::START_BLOCK];
++    let source_info = start_data.terminator().source_info;
++    start_data.statements.insert(
++        0,
++        Statement::new(
++            source_info,
++            StatementKind::Coverage(CoverageKind::McdcParameters {
++                bitmap_bits: injections.total_bitmap_bits,
++            }),
++        ),
++    );
++}
+diff --git a/compiler/rustc_mir_transform/src/coverage/mod.rs b/compiler/rustc_mir_transform/src/coverage/mod.rs
+index 6c5f8bfe3..8e454c2e2 100644
+--- a/compiler/rustc_mir_transform/src/coverage/mod.rs
++++ b/compiler/rustc_mir_transform/src/coverage/mod.rs
+@@ -14,6 +14,7 @@
+ mod graph;
+ mod hir_info;
+ mod mappings;
++mod mcdc;
+ pub(super) mod query;
+ mod spans;
+ #[cfg(test)]
+@@ -69,7 +70,7 @@ fn instrument_function_for_coverage<'tcx>(tcx: TyCtxt<'tcx>, mir_body: &mut mir:
+ 
+     ////////////////////////////////////////////////////
+     // Extract coverage spans and other mapping info from MIR.
+-    let ExtractedMappings { mappings } =
++    let ExtractedMappings { mappings, mcdc_injections } =
+         match mappings::extract_mappings_from_mir(tcx, mir_body, &hir_info, &graph) {
+             Ok(m) => m,
+             Err(error) => {
+@@ -86,6 +87,7 @@ fn instrument_function_for_coverage<'tcx>(tcx: TyCtxt<'tcx>, mir_body: &mut mir:
+ 
+     // Inject coverage statements into MIR.
+     inject_coverage_statements(mir_body, &graph);
++    mcdc::inject_mcdc_statements(mir_body, mcdc_injections);
+ 
+     mir_body.coverage_mir_info = Some(Box::new(CoverageMirInfo {
+         function_source_hash: hir_info.function_source_hash,
+diff --git a/compiler/rustc_mir_transform/src/coverage/query.rs b/compiler/rustc_mir_transform/src/coverage/query.rs
+index 2784e864e..75e75d4f1 100644
+--- a/compiler/rustc_mir_transform/src/coverage/query.rs
++++ b/compiler/rustc_mir_transform/src/coverage/query.rs
+@@ -120,10 +120,12 @@ fn coverage_codegen_info<'tcx>(
+             MappingKind::Code { bcb } => {
+                 bcb_needs_counter.insert(bcb);
+             }
+-            MappingKind::Branch { true_bcb, false_bcb } => {
++            MappingKind::Branch { true_bcb, false_bcb }
++            | MappingKind::McdcBranch { true_bcb, false_bcb, .. } => {
+                 bcb_needs_counter.insert(true_bcb);
+                 bcb_needs_counter.insert(false_bcb);
+             }
++            MappingKind::McdcDecision { .. } => {}
+         }
+     }
+ 
 diff --git a/compiler/rustc_public/src/abi.rs b/compiler/rustc_public/src/abi.rs
 index 70d48c378..fb63b0450 100644
 --- a/compiler/rustc_public/src/abi.rs
@@ -392,21 +2028,34 @@ index 51dd03a25..6a6abd319 100644
              ExternAbi::Swift => Abi::Swift,
          }
 diff --git a/compiler/rustc_session/src/config.rs b/compiler/rustc_session/src/config.rs
-index b3d30997a..aef4b5dcf 100644
+index b3d30997a..cfea9bb16 100644
 --- a/compiler/rustc_session/src/config.rs
 +++ b/compiler/rustc_session/src/config.rs
-@@ -172,6 +172,10 @@ pub enum InstrumentCoverage {
+@@ -172,6 +172,12 @@ pub enum InstrumentCoverage {
      No,
      /// `-C instrument-coverage` or `-C instrument-coverage=yes`
      Yes,
 +    /// `-C instrument-coverage=branch`
 +    Branch,
-+    /// `-C instrument-coverage=mcdc` or `-C instrument-coverage=condition`
++    /// `-C instrument-coverage=condition`
 +    Condition,
++    /// `-C instrument-coverage=mcdc`
++    Mcdc,
  }
  
  /// Individual flag values controlled by `-Zcoverage-options`.
-@@ -2874,6 +2878,20 @@ pub fn build_session_options(
+@@ -211,6 +217,10 @@ pub enum CoverageLevel {
+     /// instrumentation, so it might be removed in the future when MC/DC is
+     /// sufficiently complete, or if it is making MC/DC changes difficult.
+     Condition,
++    /// Modified Condition/Decision Coverage (MC/DC) instrumentation for
++    /// short-circuit boolean expressions (`&&` and `||`), emitting LLVM
++    /// decision regions, MC/DC branch regions, and test-vector bitmap updates.
++    MCDC,
+ }
+ 
+ // The different settings that the `-Z offload` flag can have.
+@@ -2874,6 +2884,25 @@ pub fn build_session_options(
      }
  
      if cg.instrument_coverage != InstrumentCoverage::No {
@@ -421,6 +2070,11 @@ index b3d30997a..aef4b5dcf 100644
 +                    unstable_opts.coverage_options.level = CoverageLevel::Condition;
 +                }
 +            }
++            InstrumentCoverage::Mcdc => {
++                if unstable_opts.coverage_options.level < CoverageLevel::MCDC {
++                    unstable_opts.coverage_options.level = CoverageLevel::MCDC;
++                }
++            }
 +            InstrumentCoverage::Yes | InstrumentCoverage::No => {}
 +        }
 +
@@ -428,30 +2082,57 @@ index b3d30997a..aef4b5dcf 100644
              early_dcx.early_fatal(
                  "option `-C instrument-coverage` is not compatible with either `-C profile-use` \
 diff --git a/compiler/rustc_session/src/options.rs b/compiler/rustc_session/src/options.rs
-index ef503a627..e7f7a44c3 100644
+index ef503a627..d548591f0 100644
 --- a/compiler/rustc_session/src/options.rs
 +++ b/compiler/rustc_session/src/options.rs
-@@ -896,7 +896,8 @@ mod desc {
+@@ -896,8 +896,9 @@ mod desc {
      pub(crate) const parse_strip: &str = "either `none`, `debuginfo`, or `symbols`";
      pub(crate) const parse_linker_flavor: &str = ::rustc_target::spec::LinkerFlavorCli::one_of();
      pub(crate) const parse_dump_mono_stats: &str = "`markdown` (default) or `json`";
 -    pub(crate) const parse_instrument_coverage: &str = parse_bool;
+-    pub(crate) const parse_coverage_options: &str = "`block` | `branch` | `condition`";
 +    pub(crate) const parse_instrument_coverage: &str =
 +        "either a boolean (`yes`, `no`, `on`, `off`, etc), `block`, `branch`, `condition`, or `mcdc`";
-     pub(crate) const parse_coverage_options: &str = "`block` | `branch` | `condition`";
++    pub(crate) const parse_coverage_options: &str = "`block` | `branch` | `condition` | `mcdc`";
      pub(crate) const parse_codegen_retag_options: &str =
          "either no value or a comma-separated list of settings: `no-precise-im`, `no-precise-pin`";
-@@ -1660,7 +1661,9 @@ pub(crate) fn parse_instrument_coverage(
+     pub(crate) const parse_instrument_mcount: &str = "either a boolean (`yes`, `no`, `on`, `off`, etc), or `fentry`, `fentry-record`, `fentry-nop-record` on supported targets";
+@@ -1660,7 +1661,10 @@ pub(crate) fn parse_instrument_coverage(
          // Parse values that have historically been accepted by stable compilers,
          // even though they're currently just aliases for boolean values.
          *slot = match v {
 -            "all" => InstrumentCoverage::Yes,
 +            "all" | "block" => InstrumentCoverage::Yes,
 +            "branch" => InstrumentCoverage::Branch,
-+            "condition" | "mcdc" => InstrumentCoverage::Condition,
++            "condition" => InstrumentCoverage::Condition,
++            "mcdc" => InstrumentCoverage::Mcdc,
              "0" => InstrumentCoverage::No,
              _ => return false,
          };
+@@ -1698,6 +1702,7 @@ pub(crate) fn parse_coverage_options(slot: &mut CoverageOptions, v: Option<&str>
+                 "block" => slot.level = CoverageLevel::Block,
+                 "branch" => slot.level = CoverageLevel::Branch,
+                 "condition" => slot.level = CoverageLevel::Condition,
++                "mcdc" => slot.level = CoverageLevel::MCDC,
+                 "discard-all-spans-in-codegen" => slot.discard_all_spans_in_codegen = true,
+                 _ => return false,
+             }
+diff --git a/compiler/rustc_session/src/session.rs b/compiler/rustc_session/src/session.rs
+index b69c26639..4e4db7f3f 100644
+--- a/compiler/rustc_session/src/session.rs
++++ b/compiler/rustc_session/src/session.rs
+@@ -718,6 +718,11 @@ pub fn instrument_coverage_condition(&self) -> bool {
+             && self.opts.unstable_opts.coverage_options.level >= CoverageLevel::Condition
+     }
+ 
++    pub fn instrument_coverage_mcdc(&self) -> bool {
++        self.instrument_coverage()
++            && self.opts.unstable_opts.coverage_options.level >= CoverageLevel::MCDC
++    }
++
+     /// Provides direct access to the `CoverageOptions` struct, so that
+     /// individual flags for debugging/testing coverage instrumetation don't
+     /// need separate accessors.
 diff --git a/compiler/rustc_span/src/symbol.rs b/compiler/rustc_span/src/symbol.rs
 index a7f8e3768..bb0dd719d 100644
 --- a/compiler/rustc_span/src/symbol.rs
