@@ -1,3 +1,9 @@
+/* GENERATED FILE -- DO NOT EDIT DIRECTLY.
+ * Template:   bsp/common/ld/tricore-illd.ld.in
+ * Parameters: bsp/common/ld/targets.json
+ * Regenerate: python3 scripts/gen-bsp-linker-scripts.py
+ */
+
 /* Infineon AURIX TC4Dx (TC1.8) iLLD / TASKING-Compatible GNU Linker Script */
 /* Exports standard iLLD/TASKING multi-core symbols alongside RustAuto SDA & coverage. */
 

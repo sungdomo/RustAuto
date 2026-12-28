@@ -1,3 +1,9 @@
+/* GENERATED FILE -- DO NOT EDIT DIRECTLY.
+ * Template:   bsp/common/ld/tricore-illd.ld.in
+ * Parameters: bsp/common/ld/targets.json
+ * Regenerate: python3 scripts/gen-bsp-linker-scripts.py
+ */
+
 /* Infineon AURIX TC3xx (TC1.6.2) iLLD / TASKING-Compatible GNU Linker Script */
 /* Exports standard iLLD/TASKING multi-core symbols alongside RustAuto SDA & coverage. */
 
@@ -201,6 +207,7 @@ SECTIONS
     PROVIDE_HIDDEN(__eh_frame_end = .);
   } > PFLASH0
 
+  /* TASKING/iLLD startup clear & copy tables */
   .clear_sec : ALIGN(4)
   {
     __clear_table = .;

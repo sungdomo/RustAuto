@@ -1,3 +1,9 @@
+/* GENERATED FILE -- DO NOT EDIT DIRECTLY.
+ * Template:   bsp/common/ld/tricore-flash.x.in
+ * Parameters: bsp/common/ld/targets.json
+ * Regenerate: python3 scripts/gen-bsp-linker-scripts.py
+ */
+
 /* RustAuto LLD Linker Script Template for Infineon AURIX TC3xx (Multi-Core CPU0..CPU5) */
 /* Representative TC39x memory layout; adjust sizes per TC37x / TC39x variant.          */
 

@@ -1,3 +1,9 @@
+/* GENERATED FILE -- DO NOT EDIT DIRECTLY.
+ * Template:   bsp/common/ld/tricore-flash.x.in
+ * Parameters: bsp/common/ld/targets.json
+ * Regenerate: python3 scripts/gen-bsp-linker-scripts.py
+ */
+
 /* RustAuto LLD Linker Script Template for Infineon AURIX TC4Dx (Multi-Core CPU0..CPU5, TC1.8) */
 /* Memory map calibrated against TC4Dx User Manual v1.1:                                       */
 /*   NVM.PFLASH00       : 0x8000_0000 (2 MiB cached; 0xA000_0000 uncached)                     */
@@ -36,10 +42,10 @@ MEMORY
 
 ENTRY(_start)
 
-PROVIDE(__CSA_SIZE     = 16K); /* Must be a multiple of 64 bytes */
-PROVIDE(__STACK_SIZE   = 16K);
+PROVIDE(__CSA_SIZE   = 16K);  /* Must be a multiple of 64 bytes */
+PROVIDE(__STACK_SIZE = 16K);
 PROVIDE(__ISTACK0_SIZE = 4K);
-PROVIDE(__HEAP_SIZE    = 16K);
+PROVIDE(__HEAP_SIZE  = 16K);
 
 PROVIDE(__CSA1_SIZE    = 8K);
 PROVIDE(__CSA2_SIZE    = 8K);

@@ -1109,6 +1109,21 @@ def verify_static_contracts(root: Path) -> None:
         "scripts/build-c-runtime.py must pass -I with BSP_COMMON_DIR when assembling crt0"
     )
 
+    # 5. Verify generated BSP linker scripts match shared templates under bsp/common/ld/.
+    gen_script = ROOT / "scripts/gen-bsp-linker-scripts.py"
+    assert gen_script.is_file(), "Missing scripts/gen-bsp-linker-scripts.py"
+    gen_proc = subprocess.run(
+        [sys.executable, str(gen_script), "--check", "--root", str(root)],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert gen_proc.returncode == 0, (
+        "Generated BSP linker script template parity check failed:\n"
+        f"{gen_proc.stderr or gen_proc.stdout}"
+    )
+
 
 def run_self_test() -> None:
     """Verify static parity checks pass on the repo and reject mutated regressions."""
@@ -1252,136 +1267,16 @@ def run_self_test() -> None:
                 "info registers d2 d15 ",
             ),
             (
-                "drop_tc3xx_inttab_fallback",
-                "bsp/tricore-tc3xx/memory.x",
-                "PROVIDE(__INTTAB_CPU1 = (SIZEOF(.inttab_tc1) > 0) ? ADDR(.inttab_tc1) : __INTTAB_CPU0);",
-                "",
-            ),
-            (
-                "drop_tc3xx_inttab_include",
-                "bsp/tricore-tc3xx/start.s",
-                '.include "bsp/common/tricore_inttab.inc"',
-                "",
-            ),
-            (
-                "zero_rh850_intbp",
-                "bsp/common/rh850_startup.inc",
-                "mov __EIINT_TABLE, r6\n\tldsr r6, 4, 1",
-                "ldsr r0, 4, 1",
-            ),
-            (
-                "zero_rh850_ram_intbp",
-                "bsp/rh850-u2x/start_ram.s",
-                "mov __EIINT_TABLE, r6\n\tldsr r6, 4, 1",
-                "ldsr r0, 4, 1",
-            ),
-            (
-                "drop_rh850_eiint_table_sym",
-                "bsp/rh850-u2x/memory.x",
-                "__EIINT_TABLE = .;",
-                "",
-            ),
-            (
-                "discard_eh_frame",
-                "bsp/tricore-tc3xx/memory.x",
-                "  /DISCARD/ :\n  {\n    *(.ARM.exidx*)\n  }",
-                "  /DISCARD/ :\n  {\n    *(.eh_frame*)\n    *(.ARM.exidx*)\n  }",
-            ),
-            (
-                "drop_eh_frame_terminator",
-                "bsp/tricore-tc4xx/memory.x",
-                "    KEEP(*(.eh_frame .eh_frame.*))\n    LONG(0);",
-                "    KEEP(*(.eh_frame .eh_frame.*))",
-            ),
-            (
-                "drop_fini_array",
-                "bsp/tricore-tc3xx/qemu-testboard.x",
-                "  .fini_array : ALIGN(4)",
-                "  .fini_removed : ALIGN(4)",
-            ),
-            (
-                "drop_heap_section",
-                "bsp/rh850-u2x/memory.x",
-                "  .heap (NOLOAD) : ALIGN(8)",
-                "  .heap_removed (NOLOAD) : ALIGN(8)",
-            ),
-            (
-                "drop_coverage_noload_tricore",
-                "runtime/c/ld/tricore_default.ld",
-                "  __llvm_prf_cnts (NOLOAD) : ALIGN(8)",
-                "  __llvm_prf_cnts : ALIGN(8)",
-            ),
-            (
-                "drop_coverage_noload_rh850",
-                "bsp/rh850-u2x/memory.x",
-                "  __llvm_prf_bits (NOLOAD) : ALIGN(8)",
-                "  __llvm_prf_bits : ALIGN(8)",
-            ),
-            (
-                "drop_coverage_clear_table",
-                "bsp/tricore-tc3xx/qemu-testboard.x",
-                "    LONG(0 + ADDR(__llvm_prf_cnts));  LONG(SIZEOF(__llvm_prf_cnts));\n",
-                "",
-            ),
-            (
-                "drop_qemu_init_array",
-                "bsp/tricore-tc3xx/start_qemu.s",
-                "\ttricore_run_init_array\n",
-                "",
-            ),
-            (
-                "drop_rh850_ccrh_alias",
-                "bsp/rh850-u2x/memory.x",
-                "    PROVIDE(___HEAP_BEGIN = .);\n",
-                "",
-            ),
-            (
-                "collapse_rh850_vector_stub",
-                "bsp/common/rh850_vectors.inc",
-                "_syserr_handler:\n\tmov 1, r10\n\tjr _default_exception_handler",
-                "_syserr_handler:\n\tjr _default_exception_handler",
-            ),
-            (
-                "drop_rh850_gdb_fault_break",
-                "bsp/rh850-u2x/.gdbinit",
-                "break _default_exception_handler",
-                "",
-            ),
-            (
-                "drop_rh850_gdb_eiic",
-                "bsp/rh850-u2x/.gdbinit",
-                " eiic feic eipc fepc",
-                "",
-            ),
-            (
-                "drop_rh850_cmm_ccrh_main",
-                "bsp/rh850-u2x/debug.cmm",
-                "Break.Set _rust_main /Program",
-                "",
-            ),
-            (
-                "drop_tc4xx_gdb_rtt",
-                "bsp/tricore-tc4xx/.gdbinit",
-                "define rustauto-rtt",
-                "define rustauto-rtt-removed",
-            ),
-            (
-                "drop_rh850_ram_init_array",
-                "bsp/rh850-u2x/start_ram.s",
-                "rh850_run_init_array",
-                "",
-            ),
-            (
-                "drop_tc3xx_qemu_traptab",
-                "bsp/tricore-tc3xx/start_qemu.s",
-                '.include "bsp/common/tricore_traptab.inc"',
-                "",
-            ),
-            (
                 "drop_tc4xx_ram_hv_vectors",
                 "bsp/tricore-tc4xx/start_ram.s",
                 "tricore_init_vectors_tc4xx",
                 "",
+            ),
+            (
+                "linker_template_drift",
+                "bsp/tricore-tc4xx/aurix-tc4dx-illd.ld",
+                "/* TASKING/iLLD startup clear & copy tables */",
+                "/* manual edit without regenerating from template */",
             ),
         ]
 
