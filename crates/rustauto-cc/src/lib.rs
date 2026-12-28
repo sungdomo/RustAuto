@@ -1523,4 +1523,179 @@ include/a_base.h:\n";
         );
         assert!(err.to_string().contains("rh850g4mh-fxu"));
     }
+
+    #[test]
+    fn discover_resolves_cpu_from_env_and_rustflags_and_propagates_multilib() {
+        let tmp = TempDir::new("discover-cpu");
+        let tc_root = tmp.path().join("tc");
+        let log_file = tmp.path().join("calls.log");
+        make_mock_toolchain(&tc_root, &log_file);
+        fs::create_dir_all(tc_root.join("lib/clang-runtimes/tricore/tc18/include"))
+            .expect("tc18 include");
+        fs::create_dir_all(tc_root.join("lib/clang-runtimes/rh850/g4mh/include"))
+            .expect("g4mh include");
+        fs::create_dir_all(tc_root.join("lib/clang-runtimes/rh850/g4mh-fxu/include"))
+            .expect("g4mh-fxu include");
+        let tc_root_str = tc_root.display().to_string();
+
+        // 1. RUSTAUTO_CPU takes precedence over CARGO_ENCODED_RUSTFLAGS and RUSTFLAGS.
+        let tc = Toolchain::discover_with_env("tricore-tc18-unknown-none-eabi", |k| match k {
+            "RUSTAUTO_TOOLCHAIN_DIR" => Some(tc_root_str.clone()),
+            "RUSTAUTO_CPU" => Some(" tc4dx ".to_string()),
+            "CARGO_ENCODED_RUSTFLAGS" => Some("-C\x1ftarget-cpu=tc49x".to_string()),
+            "RUSTFLAGS" => Some("-C target-cpu=tc39x".to_string()),
+            _ => None,
+        })
+        .expect("discover with RUSTAUTO_CPU");
+        assert_eq!(tc.target().cpu, "tc4dx");
+        assert_eq!(tc.target().multilib_subdir.as_deref(), Some("tricore/tc18"));
+
+        // Explicit Toolchain::with_cpu still overrides the discovered CPU.
+        let overridden = tc.with_cpu("tc49x").expect("explicit with_cpu");
+        assert_eq!(overridden.target().cpu, "tc49x");
+
+        // 2. Empty/whitespace RUSTAUTO_CPU falls through to CARGO_ENCODED_RUSTFLAGS (0x1f-delimited),
+        //    supporting spaces inside other tokens and last-flag-wins across all rustc forms.
+        let encoded = [
+            "-Clink-arg=/path/with spaces/link.x",
+            "-C",
+            "target-cpu=rh850g3m",
+            "-Ctarget-cpu=rh850g3kh",
+            "--codegen",
+            "target-cpu=rh850g4mh",
+            "--codegen=target-cpu=rh850g4mh-fxu",
+        ]
+        .join("\x1f");
+        let tc_fxu = Toolchain::discover_with_env("rh850-g4mh-unknown-none-eabi", |k| match k {
+            "RUSTAUTO_TOOLCHAIN_DIR" => Some(tc_root_str.clone()),
+            "RUSTAUTO_CPU" => Some("   ".to_string()),
+            "CARGO_ENCODED_RUSTFLAGS" => Some(encoded.clone()),
+            "RUSTFLAGS" => Some("-C target-cpu=rh850g3m".to_string()),
+            _ => None,
+        })
+        .expect("discover with CARGO_ENCODED_RUSTFLAGS");
+        assert_eq!(tc_fxu.target().cpu, "rh850g4mh-fxu");
+        assert_eq!(
+            tc_fxu.target().multilib_subdir.as_deref(),
+            Some("rh850/g4mh-fxu")
+        );
+
+        // Verify rh850g4mh-fxu propagates to Build, Bindgen, and sysroot_include_dirs.
+        let build_args = tc_fxu
+            .build()
+            .compile_args_for_with_env(false, &|_| None)
+            .expect("build args");
+        assert!(build_args.iter().any(|a| a == "-mcpu=rh850g4mh-fxu"));
+        let bindgen_args = tc_fxu.bindgen().clang_args();
+        assert!(bindgen_args.iter().any(|a| a == "-mcpu=rh850g4mh-fxu"));
+        assert!(
+            bindgen_args
+                .iter()
+                .any(|a| a.ends_with("lib/clang-runtimes/rh850/g4mh-fxu/include"))
+        );
+        assert!(
+            !bindgen_args
+                .iter()
+                .any(|a| a.ends_with("lib/clang-runtimes/rh850/g4mh/include"))
+        );
+
+        // 3. Non-empty CARGO_ENCODED_RUSTFLAGS without target-cpu= supersedes RUSTFLAGS
+        //    and keeps the triple default (matching Cargo semantics).
+        let tc_encoded_no_cpu =
+            Toolchain::discover_with_env("tricore-tc18-unknown-none-eabi", |k| match k {
+                "RUSTAUTO_TOOLCHAIN_DIR" => Some(tc_root_str.clone()),
+                "CARGO_ENCODED_RUSTFLAGS" => Some("-C\x1fopt-level=2".to_string()),
+                "RUSTFLAGS" => Some("-C target-cpu=tc4dx".to_string()),
+                _ => None,
+            })
+            .expect("discover with non-empty CARGO_ENCODED_RUSTFLAGS");
+        assert_eq!(tc_encoded_no_cpu.target().cpu, "tc49x");
+
+        // 4. Unset/empty/whitespace CARGO_ENCODED_RUSTFLAGS falls back to RUSTFLAGS,
+        //    with last-flag-wins across -C, -Ctarget-cpu=, --codegen, and --codegen=.
+        for empty_encoded in [None, Some(""), Some("   "), Some("\x1f\x1f")] {
+            let tc_rf =
+                Toolchain::discover_with_env("tricore-tc162-unknown-none-eabi", |k| match k {
+                    "RUSTAUTO_TOOLCHAIN_DIR" => Some(tc_root_str.clone()),
+                    "CARGO_ENCODED_RUSTFLAGS" => empty_encoded.map(ToString::to_string),
+                    "RUSTFLAGS" => Some(
+                        "-C opt-level=s -C target-cpu=tc27x --codegen target-cpu=tc37x -Ctarget-cpu=tc39x"
+                            .to_string(),
+                    ),
+                    _ => None,
+                })
+                .expect("discover with RUSTFLAGS fallback");
+            assert_eq!(tc_rf.target().cpu, "tc39x");
+        }
+
+        // 5. Whitespace-only RUSTFLAGS falls through to triple default.
+        let tc_default =
+            Toolchain::discover_with_env("tricore-tc18-unknown-none-eabi", |k| match k {
+                "RUSTAUTO_TOOLCHAIN_DIR" => Some(tc_root_str.clone()),
+                "RUSTAUTO_CPU" => Some("".to_string()),
+                "CARGO_ENCODED_RUSTFLAGS" => Some("".to_string()),
+                "RUSTFLAGS" => Some("   \t  ".to_string()),
+                _ => None,
+            })
+            .expect("discover default cpu");
+        assert_eq!(tc_default.target().cpu, "tc49x");
+
+        // 6. Unsupported or cross-architecture CPUs fail fast with Error::InvalidConfig.
+        for (target, flags) in [
+            ("tricore-tc18-unknown-none-eabi", "-C target-cpu=native"),
+            (
+                "tricore-tc18-unknown-none-eabi",
+                "-C target-cpu=rh850g4mh-fxu",
+            ),
+            ("rh850-g4mh-unknown-none-eabi", "--codegen=target-cpu=tc4dx"),
+            ("tricore-tc18-unknown-none-eabi", "-C target-cpu="),
+        ] {
+            let err = Toolchain::discover_with_env(target, |k| match k {
+                "RUSTAUTO_TOOLCHAIN_DIR" => Some(tc_root_str.clone()),
+                "RUSTFLAGS" => Some(flags.to_string()),
+                _ => None,
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidConfig(_)),
+                "expected Error::InvalidConfig for {target} with {flags}, got {err:?}"
+            );
+        }
+
+        // 7. Toolchain::from_root stays isolated from env vars and uses the triple default.
+        let tc_root_only =
+            Toolchain::from_root(&tc_root, "tricore-tc18-unknown-none-eabi").expect("from_root");
+        assert_eq!(tc_root_only.target().cpu, "tc49x");
+
+        // 8. Toolchain::from_env emits cargo:rerun-if-env-changed for CPU and rustflags env vars.
+        let mut stdout_buf = Vec::new();
+        let tc_from_env = Toolchain::from_env_with_env_and_io(
+            |k| match k {
+                "TARGET" => Some("tricore-tc18-unknown-none-eabi".to_string()),
+                "RUSTAUTO_TOOLCHAIN_DIR" => Some(tc_root_str.clone()),
+                "RUSTFLAGS" => Some("--codegen target-cpu=tc4dx".to_string()),
+                _ => None,
+            },
+            &mut stdout_buf,
+        )
+        .expect("from_env_with_env_and_io");
+        assert_eq!(tc_from_env.target().cpu, "tc4dx");
+        let directives = String::from_utf8(stdout_buf).expect("utf8 directives");
+        for var in [
+            "RUSTAUTO_TOOLCHAIN_DIR",
+            "RUSTAUTO_PREFIX",
+            "RUSTAUTO_TOOLCHAIN",
+            "RUSTC",
+            "RUSTAUTO_CPU",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "RUSTFLAGS",
+        ] {
+            assert!(
+                directives
+                    .lines()
+                    .any(|line| line == format!("cargo:rerun-if-env-changed={var}")),
+                "missing rerun directive for {var} in:\n{directives}"
+            );
+        }
+    }
 }
