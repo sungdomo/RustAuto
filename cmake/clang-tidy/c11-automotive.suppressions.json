@@ -1,0 +1,96 @@
+{
+  "schema_version": "1.0.0",
+  "preset": "c11",
+  "preset_file": "c11-automotive.clang-tidy",
+  "description": "Machine-readable ISO 26262-6 suppression manifest for the 10 globally suppressed checks in cmake/clang-tidy/c11-automotive.clang-tidy.",
+  "suppressions": [
+    {
+      "check_id": "clang-analyzer-osx.*",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "macOS/Darwin Cocoa and CoreFoundation analyzer checks are not applicable to freestanding bare-metal TriCore and RH850 automotive MCUs.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "clang-analyzer-fuchsia.*",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Fuchsia OS handle and syscall analyzer checks are not applicable to freestanding bare-metal TriCore and RH850 automotive MCUs.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "clang-analyzer-webkit.*",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "WebKit browser engine reference-counting checks are not applicable to freestanding automotive firmware.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "clang-analyzer-optin.osx.*",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Opt-in macOS/Objective-C analyzer checks are not applicable to freestanding bare-metal TriCore and RH850 targets.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "clang-analyzer-optin.mpi.*",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "HPC Message Passing Interface (MPI) checks are not applicable to single-chip automotive ECU firmware.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "clang-analyzer-optin.performance.GCDAntipattern",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Apple Grand Central Dispatch (GCD) antipattern check is host/macOS-only and not applicable to bare-metal MCUs.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "bugprone-easily-swappable-parameters",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Table 1",
+      "rationale": "Stylistic heuristic that produces high false-positive rates on fixed C ABI/AUTOSAR driver signatures with adjacent scalar register or channel arguments.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "bugprone-reserved-identifier",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Freestanding AURIX iLLD, Renesas CC-RH BSP headers, and compiler/linker startup symbols (_rustauto_core_id, __attribute__) intentionally use leading-underscore identifiers.",
+      "mapped_rules": [
+        {"standard": "SEI-CERT-C", "rule_id": "DCL37-C", "category": "Required"},
+        {"standard": "MISRA-C-2012", "rule_id": "Rule 21.1", "category": "Required"}
+      ]
+    },
+    {
+      "check_id": "cert-dcl37-c",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Alias of bugprone-reserved-identifier; suppressed to prevent false positives on vendor iLLD/CC-RH register headers and freestanding CRT/linker symbols.",
+      "mapped_rules": [
+        {"standard": "SEI-CERT-C", "rule_id": "DCL37-C", "category": "Required"},
+        {"standard": "MISRA-C-2012", "rule_id": "Rule 21.1", "category": "Required"}
+      ]
+    },
+    {
+      "check_id": "cert-dcl51-cpp",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "C++ reserved-identifier alias of bugprone-reserved-identifier; suppressed for consistency with freestanding vendor headers and startup symbols.",
+      "mapped_rules": [
+        {"standard": "SEI-CERT-CPP", "rule_id": "DCL51-CPP", "category": "Required"}
+      ]
+    }
+  ]
+}
