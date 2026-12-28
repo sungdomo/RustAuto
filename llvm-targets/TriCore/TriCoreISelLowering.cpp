@@ -735,6 +735,20 @@ SDValue TriCoreTargetLowering::LowerGlobalAddress(SDValue Op,
   const GlobalValue *GV = N->getGlobal();
   SDValue TargetSym =
       DAG.getTargetGlobalAddress(GV, dl, MVT::i32, N->getOffset());
+  if (const auto *GVA = dyn_cast<GlobalVariable>(GV)) {
+    if (GVA->hasAttribute("small-data")) {
+      StringRef Mode = GVA->getAttribute("small-data").getValueAsString();
+      if (Mode == "z")
+        return DAG.getNode(TriCoreISD::ABS18, dl, MVT::i32, TargetSym);
+      if (Mode == "s") {
+        SectionKind Kind =
+            TargetLoweringObjectFile::getKindForGlobal(GVA, getTargetMachine());
+        if (Kind.isReadOnly())
+          return DAG.getNode(TriCoreISD::SDA2, dl, MVT::i32, TargetSym);
+        return DAG.getNode(TriCoreISD::SDA, dl, MVT::i32, TargetSym);
+      }
+    }
+  }
   StringRef Sec = getEffectiveTriCoreGlobalSection(GV, getTargetMachine());
   if (!Sec.empty()) {
     if (Sec == ".zdata" || Sec == ".zbss" || Sec.starts_with(".zdata.") ||

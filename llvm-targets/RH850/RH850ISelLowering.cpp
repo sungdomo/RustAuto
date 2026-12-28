@@ -527,6 +527,13 @@ SDValue RH850TargetLowering::LowerGlobalAddress(SDValue Op,
   const GlobalValue *GV = N->getGlobal();
   SDValue TargetSym =
       DAG.getTargetGlobalAddress(GV, dl, MVT::i32, N->getOffset());
+  if (const auto *GVA = dyn_cast<GlobalVariable>(GV)) {
+    if (GVA->hasAttribute("small-data")) {
+      StringRef Mode = GVA->getAttribute("small-data").getValueAsString();
+      if (Mode == "s")
+        return DAG.getNode(RH850ISD::SDA, dl, MVT::i32, TargetSym);
+    }
+  }
   StringRef Sec = getEffectiveRH850GlobalSection(GV, getTargetMachine());
   if (!Sec.empty()) {
     if (Sec == ".sdata" || Sec == ".sbss" || Sec.starts_with(".sdata.") ||

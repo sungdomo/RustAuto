@@ -1,5 +1,5 @@
 diff --git a/clang/include/clang/Basic/Attr.td b/clang/include/clang/Basic/Attr.td
-index e98592f62..97d75a569 100644
+index e98592f62..aeff21112 100644
 --- a/clang/include/clang/Basic/Attr.td
 +++ b/clang/include/clang/Basic/Attr.td
 @@ -477,6 +477,8 @@ def TargetAnyMips : TargetArch<["mips", "mipsel", "mips64", "mips64el"]>;
@@ -42,6 +42,23 @@ index e98592f62..97d75a569 100644
  def AVRSignal : InheritableAttr, TargetSpecificAttr<TargetAVR> {
    let Spellings = [GCC<"signal">];
    let Subjects = SubjectList<[Function]>;
+@@ -3326,6 +3352,16 @@ def PragmaClangTextSection : InheritableAttr {
+   let Documentation = [InternalOnly];
+ }
+ 
++def PragmaSmallData : InheritableAttr {
++  // Internal attribute for HighTec s/z and CC-RH gp_disp* small-data pragmas.
++  let Spellings = [];
++  let Args = [EnumArgument<"Mode", "SmallDataMode", /*is_string=*/true,
++                           ["s", "z"],
++                           ["Small", "Zero"]>];
++  let Subjects = SubjectList<[GlobalVar], ErrorDiag>;
++  let Documentation = [InternalOnly];
++}
++
+ // The code model attribute only applies to LoongArch and x86-64, but for NVPTX
+ // compilations that share code with the host, we want to ignore the attribute
+ // rather than warn on it.
 diff --git a/clang/include/clang/Basic/BuiltinsRH850.td b/clang/include/clang/Basic/BuiltinsRH850.td
 new file mode 100644
 index 000000000..48e356e06
@@ -274,10 +291,10 @@ index cfd165e6f..0df549e76 100644
    SOURCE BuiltinsSPIRVCommon.td
    TARGET ClangBuiltinsSPIRVCommon)
 diff --git a/clang/include/clang/Basic/DiagnosticParseKinds.td b/clang/include/clang/Basic/DiagnosticParseKinds.td
-index 63fc4bf2e..b1466645a 100644
+index 63fc4bf2e..6d70e0da7 100644
 --- a/clang/include/clang/Basic/DiagnosticParseKinds.td
 +++ b/clang/include/clang/Basic/DiagnosticParseKinds.td
-@@ -1257,6 +1257,12 @@ def err_pragma_expected_clang_section_name : Error<
+@@ -1257,6 +1257,20 @@ def err_pragma_expected_clang_section_name : Error<
    "expected one of [bss|data|rodata|text|relro] section kind in '#pragma %0'">;
  def err_pragma_clang_section_expected_equal : Error<
    "expected '=' following '#pragma clang section %select{invalid|bss|data|rodata|text|relro}0'">;
@@ -287,6 +304,14 @@ index 63fc4bf2e..b1466645a 100644
 +  "unsupported section flag '%0' in '#pragma section'">;
 +def err_pragma_section_invalid_syntax : Error<
 +  "invalid syntax in '#pragma section'; %0">;
++def err_pragma_section_invalid_alignment : Error<
++  "requested alignment '%0' in '#pragma section' is not a power of two">;
++def err_pragma_align_invalid_value : Error<
++  "requested alignment '%0' in '#pragma align' is not a power of two">;
++def err_pragma_interrupt_unsupported_option : Error<
++  "unsupported option '%0' in '#pragma interrupt'">;
++def err_pragma_interrupt_invalid_syntax : Error<
++  "invalid syntax in '#pragma interrupt'; %0">;
  def warn_pragma_expected_section_name : Warning<
    "expected a string literal for the section name in '#pragma %0' - ignored">,
    InGroup<IgnoredPragmas>;
@@ -344,31 +369,90 @@ index b2b8dc5d4..d25676ef0 100644
  def msave_restore : Flag<["-"], "msave-restore">, Group<m_riscv_Features_Group>,
    HelpText<"Enable using library calls for save and restore">;
 diff --git a/clang/include/clang/Parse/Parser.h b/clang/include/clang/Parse/Parser.h
-index f7e7b0ec5..b8c4109e0 100644
+index f7e7b0ec5..1ca936ecb 100644
 --- a/clang/include/clang/Parse/Parser.h
 +++ b/clang/include/clang/Parse/Parser.h
-@@ -7006,6 +7006,7 @@ private:
+@@ -7006,6 +7006,11 @@ private:
    std::unique_ptr<PragmaHandler> OpenMPHandler;
    std::unique_ptr<PragmaHandler> OpenACCHandler;
    std::unique_ptr<PragmaHandler> PCSectionHandler;
 +  std::unique_ptr<PragmaHandler> AutoSectionHandler;
++  std::unique_ptr<PragmaHandler> RH850InterruptHandler;
++  std::unique_ptr<PragmaHandler> TaskingNoClearHandler;
++  std::unique_ptr<PragmaHandler> TaskingEndNoClearHandler;
++  std::unique_ptr<PragmaHandler> TaskingClearHandler;
    std::unique_ptr<PragmaHandler> MSCommentHandler;
    std::unique_ptr<PragmaHandler> MSDetectMismatchHandler;
    std::unique_ptr<PragmaHandler> FPEvalMethodHandler;
 diff --git a/clang/include/clang/Sema/Sema.h b/clang/include/clang/Sema/Sema.h
-index d68ed7c75..378ac91d6 100644
+index d68ed7c75..8bf572ac0 100644
 --- a/clang/include/clang/Sema/Sema.h
 +++ b/clang/include/clang/Sema/Sema.h
-@@ -2172,6 +2172,13 @@ public:
+@@ -1808,14 +1808,41 @@ public:
+     std::string SectionName;
+     bool Valid = false;
+     SourceLocation PragmaLocation;
++    unsigned Alignment = 0;
++    uint8_t SmallDataMode = 0; // 0 = None, 1 = Small ('s'), 2 = Zero ('z')
+   };
+ 
++  enum class PragmaAutoSectionAction { Set, Restore, Clear };
++  enum class PragmaAutoSectionScope { Single, DataKinds, AllKinds, PrefixAll };
++
+   PragmaClangSection PragmaClangBSSSection;
+   PragmaClangSection PragmaClangDataSection;
+   PragmaClangSection PragmaClangRodataSection;
+   PragmaClangSection PragmaClangRelroSection;
+   PragmaClangSection PragmaClangTextSection;
+ 
++  // Per-kind restore stacks for TASKING / HighTec / CC-RH #pragma section
++  // Indexed by: 0=BSS, 1=Data, 2=Rodata, 3=Relro, 4=Text.
++  llvm::SmallVector<PragmaClangSection, 4> PragmaSectionStacks[5];
++
++  // TASKING #pragma align <N> / restore stack.
++  unsigned PragmaTaskingAlign = 0;
++  SourceLocation PragmaTaskingAlignLoc;
++  llvm::SmallVector<std::pair<unsigned, SourceLocation>, 4>
++      PragmaTaskingAlignStack;
++
++  // TASKING #pragma noclear / endnoclear / clear state.
++  bool PragmaNoClear = false;
++  SourceLocation PragmaNoClearLoc;
++
++  // Renesas CC-RH #pragma interrupt pending function attributes.
++  struct PendingRH850InterruptInfo {
++    unsigned Kind; // RH850InterruptAttr::InterruptType
++    SourceLocation PragmaLoc;
++  };
++  llvm::DenseMap<IdentifierInfo *, PendingRH850InterruptInfo>
++      PendingRH850Interrupts;
++
+   enum PragmaMsStackAction {
+     PSK_Reset = 0x0,                   // #pragma ()
+     PSK_Set = 0x1,                     // #pragma (value)
+@@ -2172,6 +2199,26 @@ public:
                                 PragmaClangSectionKind SecKind,
                                 StringRef SecName);
  
 +  /// ActOnPragmaSection - Called on well formed \#pragma section
 +  /// (TASKING / HighTec / CC-RH MemMap.h directives).
-+  void ActOnPragmaSection(SourceLocation PragmaLoc,
-+                          PragmaClangSectionAction Action,
-+                          PragmaClangSectionKind SecKind,
-+                          StringRef SecName, bool AllKinds = false);
++  void ActOnPragmaSection(
++      SourceLocation PragmaLoc, PragmaAutoSectionAction Action,
++      PragmaClangSectionKind SecKind, StringRef SecName,
++      PragmaAutoSectionScope Scope = PragmaAutoSectionScope::Single,
++      unsigned Alignment = 0, uint8_t SmallDataMode = 0);
++
++  /// ActOnPragmaRH850Interrupt - Called on well formed CC-RH \#pragma interrupt.
++  void ActOnPragmaRH850Interrupt(IdentifierInfo *FuncName, unsigned Kind,
++                                 SourceLocation PragmaLoc,
++                                 SourceLocation NameLoc);
++
++  /// ActOnPragmaTaskingAlign - Called on TASKING \#pragma align <N>|restore|default.
++  void ActOnPragmaTaskingAlign(SourceLocation PragmaLoc, bool IsRestore,
++                               bool IsReset, unsigned AlignVal);
++
++  /// ActOnPragmaNoClear - Called on TASKING \#pragma noclear / endnoclear / clear.
++  void ActOnPragmaNoClear(SourceLocation PragmaLoc, bool Enable);
 +
    /// ActOnPragmaOptionsAlign - Called on well formed \#pragma options align.
    void ActOnPragmaOptionsAlign(PragmaOptionsAlignKind Kind,
@@ -991,7 +1075,7 @@ index 13c8f2002..4e7b9821a 100644
    llvm::Value *EmitScalarOrConstFoldImmArg(unsigned ICEArguments, unsigned Idx,
                                             const CallExpr *E);
 diff --git a/clang/lib/CodeGen/CodeGenModule.cpp b/clang/lib/CodeGen/CodeGenModule.cpp
-index 85ed38f14..26e13b775 100644
+index 85ed38f14..41c775169 100644
 --- a/clang/lib/CodeGen/CodeGenModule.cpp
 +++ b/clang/lib/CodeGen/CodeGenModule.cpp
 @@ -223,6 +223,12 @@ createTargetCodeGenInfo(CodeGenModule &CGM) {
@@ -1019,6 +1103,17 @@ index 85ed38f14..26e13b775 100644
      getModule().addModuleFlag(llvm::Module::Min, "SmallDataLimit",
                                CodeGenOpts.SmallDataLimit);
    }
+@@ -3036,6 +3045,10 @@ void CodeGenModule::setNonAliasAttributes(GlobalDecl GD,
+         GV->addAttribute("rodata-section", SA->getName());
+       if (auto *SA = D->getAttr<PragmaClangRelroSectionAttr>())
+         GV->addAttribute("relro-section", SA->getName());
++      if (auto *SD = D->getAttr<PragmaSmallDataAttr>())
++        GV->addAttribute("small-data",
++                         SD->getMode() == PragmaSmallDataAttr::Zero ? "z"
++                                                                    : "s");
+     }
+ 
+     if (auto *F = dyn_cast<llvm::Function>(GO)) {
 diff --git a/clang/lib/CodeGen/TargetBuiltins/RH850.cpp b/clang/lib/CodeGen/TargetBuiltins/RH850.cpp
 new file mode 100644
 index 000000000..e4198cac3
@@ -1868,10 +1963,24 @@ index 10a1a412e..8434ea902 100644
      return m68k::getM68kTargetCPU(Args);
  
 diff --git a/clang/lib/Parse/ParsePragma.cpp b/clang/lib/Parse/ParsePragma.cpp
-index 7e8b339f5..1341708d3 100644
+index 7e8b339f5..f64619545 100644
 --- a/clang/lib/Parse/ParsePragma.cpp
 +++ b/clang/lib/Parse/ParsePragma.cpp
-@@ -65,6 +65,16 @@ private:
+@@ -32,9 +32,12 @@ using namespace clang;
+ namespace {
+ 
+ struct PragmaAlignHandler : public PragmaHandler {
+-  explicit PragmaAlignHandler() : PragmaHandler("align") {}
++  explicit PragmaAlignHandler(Sema &S) : PragmaHandler("align"), Actions(S) {}
+   void HandlePragma(Preprocessor &PP, PragmaIntroducer Introducer,
+                     Token &FirstToken) override;
++
++private:
++  Sema &Actions;
+ };
+ 
+ struct PragmaGCCVisibilityHandler : public PragmaHandler {
+@@ -65,6 +68,42 @@ private:
    Sema &Actions;
  };
  
@@ -1885,10 +1994,45 @@ index 7e8b339f5..1341708d3 100644
 +  Sema &Actions;
 +};
 +
++struct PragmaRH850InterruptHandler : public PragmaHandler {
++  explicit PragmaRH850InterruptHandler(Sema &S)
++      : PragmaHandler("interrupt"), Actions(S) {}
++  void HandlePragma(Preprocessor &PP, PragmaIntroducer Introducer,
++                    Token &FirstToken) override;
++
++private:
++  Sema &Actions;
++};
++
++struct PragmaTaskingNoClearHandler : public PragmaHandler {
++  explicit PragmaTaskingNoClearHandler(Sema &S, StringRef Name, bool Enable)
++      : PragmaHandler(Name), Actions(S), Enable(Enable) {}
++  void HandlePragma(Preprocessor &PP, PragmaIntroducer Introducer,
++                    Token &FirstToken) override;
++
++private:
++  Sema &Actions;
++  bool Enable;
++};
++
++static bool isRustAutoTarget(const llvm::Triple &T) {
++  return T.getArch() == llvm::Triple::tricore ||
++         T.getArch() == llvm::Triple::rh850;
++}
++
  struct PragmaMSStructHandler : public PragmaHandler {
    explicit PragmaMSStructHandler() : PragmaHandler("ms_struct") {}
    void HandlePragma(Preprocessor &PP, PragmaIntroducer Introducer,
-@@ -454,6 +464,11 @@ void Parser::initializePragmaHandlers() {
+@@ -412,7 +451,7 @@ void markAsReinjectedForRelexing(llvm::MutableArrayRef<clang::Token> Toks) {
+ }  // end namespace
+ 
+ void Parser::initializePragmaHandlers() {
+-  AlignHandler = std::make_unique<PragmaAlignHandler>();
++  AlignHandler = std::make_unique<PragmaAlignHandler>(Actions);
+   PP.AddPragmaHandler(AlignHandler.get());
+ 
+   GCCVisibilityHandler = std::make_unique<PragmaGCCVisibilityHandler>();
+@@ -454,6 +493,29 @@ void Parser::initializePragmaHandlers() {
    PCSectionHandler = std::make_unique<PragmaClangSectionHandler>(Actions);
    PP.AddPragmaHandler("clang", PCSectionHandler.get());
  
@@ -1897,10 +2041,28 @@ index 7e8b339f5..1341708d3 100644
 +    PP.AddPragmaHandler(AutoSectionHandler.get());
 +  }
 +
++  if (getTargetInfo().getTriple().getArch() == llvm::Triple::rh850) {
++    RH850InterruptHandler =
++        std::make_unique<PragmaRH850InterruptHandler>(Actions);
++    PP.AddPragmaHandler(RH850InterruptHandler.get());
++  }
++
++  if (isRustAutoTarget(getTargetInfo().getTriple())) {
++    TaskingNoClearHandler = std::make_unique<PragmaTaskingNoClearHandler>(
++        Actions, "noclear", /*Enable=*/true);
++    PP.AddPragmaHandler(TaskingNoClearHandler.get());
++    TaskingEndNoClearHandler = std::make_unique<PragmaTaskingNoClearHandler>(
++        Actions, "endnoclear", /*Enable=*/false);
++    PP.AddPragmaHandler(TaskingEndNoClearHandler.get());
++    TaskingClearHandler = std::make_unique<PragmaTaskingNoClearHandler>(
++        Actions, "clear", /*Enable=*/false);
++    PP.AddPragmaHandler(TaskingClearHandler.get());
++  }
++
    if (getLangOpts().OpenCL) {
      OpenCLExtensionHandler = std::make_unique<PragmaOpenCLExtensionHandler>();
      PP.AddPragmaHandler("OPENCL", OpenCLExtensionHandler.get());
-@@ -603,6 +618,11 @@ void Parser::resetPragmaHandlers() {
+@@ -603,6 +665,31 @@ void Parser::resetPragmaHandlers() {
    PP.RemovePragmaHandler("clang", PCSectionHandler.get());
    PCSectionHandler.reset();
  
@@ -1909,13 +2071,67 @@ index 7e8b339f5..1341708d3 100644
 +    AutoSectionHandler.reset();
 +  }
 +
++  if (RH850InterruptHandler) {
++    PP.RemovePragmaHandler(RH850InterruptHandler.get());
++    RH850InterruptHandler.reset();
++  }
++
++  if (TaskingNoClearHandler) {
++    PP.RemovePragmaHandler(TaskingNoClearHandler.get());
++    TaskingNoClearHandler.reset();
++  }
++
++  if (TaskingEndNoClearHandler) {
++    PP.RemovePragmaHandler(TaskingEndNoClearHandler.get());
++    TaskingEndNoClearHandler.reset();
++  }
++
++  if (TaskingClearHandler) {
++    PP.RemovePragmaHandler(TaskingClearHandler.get());
++    TaskingClearHandler.reset();
++  }
++
    PP.RemovePragmaHandler(FloatControlHandler.get());
    FloatControlHandler.reset();
    if (getLangOpts().MicrosoftExt) {
-@@ -2345,6 +2365,213 @@ void PragmaClangSectionHandler::HandlePragma(Preprocessor &PP,
+@@ -2345,11 +2432,493 @@ void PragmaClangSectionHandler::HandlePragma(Preprocessor &PP,
    }
  }
  
++static bool parsePragmaPowerOfTwoAlign(Preprocessor &PP, const Token &Tok,
++                                       unsigned &OutAlign,
++                                       std::string &OutSpelling) {
++  OutSpelling = PP.getSpelling(Tok);
++  uint64_t Val = 0;
++  if (StringRef(OutSpelling).getAsInteger(0, Val) || Val == 0 ||
++      !llvm::isPowerOf2_64(Val) || Val > (1ULL << 28))
++    return false;
++  OutAlign = static_cast<unsigned>(Val);
++  return true;
++}
++
++static std::string lexUnquotedSectionName(Preprocessor &PP, Token &Tok) {
++  std::string Name;
++  bool First = true;
++  while (Tok.isNot(tok::eod)) {
++    if (!First && Tok.hasLeadingSpace())
++      break;
++    if (Tok.is(tok::period))
++      Name.push_back('.');
++    else if (Tok.is(tok::minus))
++      Name.push_back('-');
++    else if (Tok.getIdentifierInfo())
++      Name.append(Tok.getIdentifierInfo()->getName());
++    else if (Tok.is(tok::numeric_constant))
++      Name.append(PP.getSpelling(Tok));
++    else
++      break;
++    First = false;
++    PP.Lex(Tok);
++  }
++  return Name;
++}
++
 +// #pragma section (TASKING VX-toolset, HighTec AURIX GCC, Renesas CC-RH)
 +void PragmaAutoSectionHandler::HandlePragma(Preprocessor &PP,
 +                                            PragmaIntroducer Introducer,
@@ -1926,9 +2142,9 @@ index 7e8b339f5..1341708d3 100644
 +
 +  // Bare '#pragma section' resets all active section overrides.
 +  if (Tok.is(tok::eod)) {
-+    Actions.ActOnPragmaSection(PragmaLoc, PragmaClangSectionAction::Clear,
++    Actions.ActOnPragmaSection(PragmaLoc, Sema::PragmaAutoSectionAction::Clear,
 +                               PragmaClangSectionKind::Invalid, "",
-+                               /*AllKinds=*/true);
++                               Sema::PragmaAutoSectionScope::AllKinds);
 +    return;
 +  }
 +
@@ -1940,9 +2156,10 @@ index 7e8b339f5..1341708d3 100644
 +      return;
 +
 +    if (SecName.empty() && Tok.is(tok::eod)) {
-+      Actions.ActOnPragmaSection(PragmaLoc, PragmaClangSectionAction::Clear,
++      Actions.ActOnPragmaSection(PragmaLoc,
++                                 Sema::PragmaAutoSectionAction::Clear,
 +                                 PragmaClangSectionKind::Invalid, "",
-+                                 /*AllKinds=*/true);
++                                 Sema::PragmaAutoSectionScope::AllKinds);
 +      return;
 +    }
 +
@@ -1959,15 +2176,19 @@ index 7e8b339f5..1341708d3 100644
 +    }
 +
 +    StringRef Flags = Tok.getIdentifierInfo()->getName();
-+    bool HasX = false, HasW = false, HasB = false;
++    bool HasX = false, HasW = false, HasB = false, HasS = false, HasZ = false;
 +    for (char C : Flags) {
 +      switch (C) {
 +      case 'a':
-+      case 's':
-+      case 'z':
 +      case 'f':
 +      case 'n':
 +      case 'p':
++        break;
++      case 's':
++        HasS = true;
++        break;
++      case 'z':
++        HasZ = true;
 +        break;
 +      case 'w':
 +        HasW = true;
@@ -1994,9 +2215,23 @@ index 7e8b339f5..1341708d3 100644
 +    else if (HasW)
 +      SecKind = PragmaClangSectionKind::Data;
 +
++    uint8_t SmallDataMode = 0;
++    if (HasZ)
++      SmallDataMode = 2;
++    else if (HasS)
++      SmallDataMode = 1;
++
 +    PP.Lex(Tok); // eat flags
-+    if (Tok.is(tok::numeric_constant))
++    unsigned AlignVal = 0;
++    if (Tok.is(tok::numeric_constant)) {
++      std::string AlignSpell;
++      if (!parsePragmaPowerOfTwoAlign(PP, Tok, AlignVal, AlignSpell)) {
++        PP.Diag(Tok.getLocation(), diag::err_pragma_section_invalid_alignment)
++            << AlignSpell;
++        return;
++      }
 +      PP.Lex(Tok); // eat optional alignment
++    }
 +
 +    if (Tok.isNot(tok::eod)) {
 +      PP.Diag(Tok.getLocation(), diag::err_pragma_section_invalid_syntax)
@@ -2004,11 +2239,26 @@ index 7e8b339f5..1341708d3 100644
 +      return;
 +    }
 +
-+    Actions.ActOnPragmaSection(PragmaLoc,
-+                               SecName.empty()
-+                                   ? PragmaClangSectionAction::Clear
-+                                   : PragmaClangSectionAction::Set,
-+                               SecKind, SecName);
++    Actions.ActOnPragmaSection(
++        PragmaLoc,
++        SecName.empty() ? Sema::PragmaAutoSectionAction::Clear
++                        : Sema::PragmaAutoSectionAction::Set,
++        SecKind, SecName, Sema::PragmaAutoSectionScope::Single, AlignVal,
++        SmallDataMode);
++    return;
++  }
++
++  // CC-RH prefix-only form starting with '.': #pragma section .my_prefix
++  if (Tok.is(tok::period)) {
++    std::string Prefix = lexUnquotedSectionName(PP, Tok);
++    if (Prefix.empty() || Tok.isNot(tok::eod)) {
++      PP.Diag(Tok.getLocation(), diag::err_pragma_section_invalid_syntax)
++          << "expected section kind, section name, 'restore', or 'default'";
++      return;
++    }
++    Actions.ActOnPragmaSection(PragmaLoc, Sema::PragmaAutoSectionAction::Set,
++                               PragmaClangSectionKind::Invalid, Prefix,
++                               Sema::PragmaAutoSectionScope::PrefixAll);
 +    return;
 +  }
 +
@@ -2020,22 +2270,29 @@ index 7e8b339f5..1341708d3 100644
 +    return;
 +  }
 +
++  SourceLocation KindLoc = Tok.getLocation();
 +  StringRef KindName = KindII->getName();
 +  if (KindName == "restore" || KindName == "default") {
++    bool IsRestore = (KindName == "restore");
 +    PP.Lex(Tok);
 +    if (Tok.isNot(tok::eod)) {
 +      PP.Diag(Tok.getLocation(), diag::err_pragma_section_invalid_syntax)
 +          << "unexpected tokens after 'restore'/'default'";
 +      return;
 +    }
-+    Actions.ActOnPragmaSection(PragmaLoc, PragmaClangSectionAction::Clear,
-+                               PragmaClangSectionKind::Invalid, "",
-+                               /*AllKinds=*/true);
++    Actions.ActOnPragmaSection(
++        PragmaLoc,
++        IsRestore ? Sema::PragmaAutoSectionAction::Restore
++                  : Sema::PragmaAutoSectionAction::Clear,
++        PragmaClangSectionKind::Invalid, "",
++        Sema::PragmaAutoSectionScope::AllKinds);
 +    return;
 +  }
 +
-+  bool AllKinds = false;
++  Sema::PragmaAutoSectionScope Scope = Sema::PragmaAutoSectionScope::Single;
 +  PragmaClangSectionKind SecKind = PragmaClangSectionKind::Invalid;
++  uint8_t SmallDataMode = 0;
++
 +  if (KindName == "code" || KindName == "text")
 +    SecKind = PragmaClangSectionKind::Text;
 +  else if (KindName == "data" || KindName == "fardata" ||
@@ -2047,10 +2304,25 @@ index 7e8b339f5..1341708d3 100644
 +           KindName == "nearrom" || KindName == "const")
 +    SecKind = PragmaClangSectionKind::Rodata;
 +  else if (KindName == "all")
-+    AllKinds = true;
-+  else {
-+    PP.Diag(Tok.getLocation(), diag::err_pragma_section_unknown_kind)
-+        << KindName;
++    Scope = Sema::PragmaAutoSectionScope::AllKinds;
++  else if (KindName == "r0_disp16" || KindName == "r0_disp23" ||
++           KindName == "ep_disp16" || KindName == "ep_disp23" ||
++           KindName == "ep_disp32") {
++    Scope = Sema::PragmaAutoSectionScope::DataKinds;
++  } else if (KindName == "gp_disp16" || KindName == "gp_disp23") {
++    Scope = Sema::PragmaAutoSectionScope::DataKinds;
++    SmallDataMode = 1;
++  } else {
++    // Check for CC-RH prefix-only form: '#pragma section MY_PREFIX' (single
++    // unquoted name followed immediately by end-of-directive).
++    std::string Prefix = lexUnquotedSectionName(PP, Tok);
++    if (!Prefix.empty() && Tok.is(tok::eod)) {
++      Actions.ActOnPragmaSection(PragmaLoc, Sema::PragmaAutoSectionAction::Set,
++                                 PragmaClangSectionKind::Invalid, Prefix,
++                                 Sema::PragmaAutoSectionScope::PrefixAll);
++      return;
++    }
++    PP.Diag(KindLoc, diag::err_pragma_section_unknown_kind) << KindName;
 +    return;
 +  }
 +
@@ -2063,14 +2335,18 @@ index 7e8b339f5..1341708d3 100644
 +
 +  if (const IdentifierInfo *ArgII = Tok.getIdentifierInfo()) {
 +    if (ArgII->isStr("restore") || ArgII->isStr("default")) {
++      bool IsRestore = ArgII->isStr("restore");
 +      PP.Lex(Tok);
 +      if (Tok.isNot(tok::eod)) {
 +        PP.Diag(Tok.getLocation(), diag::err_pragma_section_invalid_syntax)
 +            << "unexpected trailing tokens";
 +        return;
 +      }
-+      Actions.ActOnPragmaSection(PragmaLoc, PragmaClangSectionAction::Clear,
-+                                 SecKind, "", AllKinds);
++      Actions.ActOnPragmaSection(
++          PragmaLoc,
++          IsRestore ? Sema::PragmaAutoSectionAction::Restore
++                    : Sema::PragmaAutoSectionAction::Clear,
++          SecKind, "", Scope);
 +      return;
 +    }
 +  }
@@ -2082,23 +2358,7 @@ index 7e8b339f5..1341708d3 100644
 +      return;
 +  } else if (Tok.is(tok::period) || Tok.getIdentifierInfo() != nullptr) {
 +    // CC-RH unquoted section name (e.g. MY_CODE or .my_code).
-+    bool First = true;
-+    while (Tok.isNot(tok::eod)) {
-+      if (!First && Tok.hasLeadingSpace())
-+        break;
-+      if (Tok.is(tok::period))
-+        SecName.push_back('.');
-+      else if (Tok.is(tok::minus))
-+        SecName.push_back('-');
-+      else if (Tok.getIdentifierInfo())
-+        SecName.append(Tok.getIdentifierInfo()->getName());
-+      else if (Tok.is(tok::numeric_constant))
-+        SecName.append(PP.getSpelling(Tok));
-+      else
-+        break;
-+      First = false;
-+      PP.Lex(Tok);
-+    }
++    SecName = lexUnquotedSectionName(PP, Tok);
 +    if (SecName.empty()) {
 +      PP.Diag(Tok.getLocation(), diag::err_pragma_section_invalid_syntax)
 +          << "expected section name";
@@ -2118,60 +2378,440 @@ index 7e8b339f5..1341708d3 100644
 +
 +  Actions.ActOnPragmaSection(
 +      PragmaLoc,
-+      SecName.empty() ? PragmaClangSectionAction::Clear
-+                      : PragmaClangSectionAction::Set,
-+      SecKind, SecName, AllKinds);
++      SecName.empty() ? Sema::PragmaAutoSectionAction::Clear
++                      : Sema::PragmaAutoSectionAction::Set,
++      SecKind, SecName, Scope, /*Alignment=*/0, SmallDataMode);
++}
++
++// Helper to lex an option identifier or hyphenated value (e.g. ei-bank, true).
++static std::string lexPragmaOptionToken(Preprocessor &PP, Token &Tok) {
++  std::string Val;
++  bool First = true;
++  while (Tok.isNot(tok::eod)) {
++    if (!First && Tok.hasLeadingSpace())
++      break;
++    if (Tok.getIdentifierInfo())
++      Val.append(Tok.getIdentifierInfo()->getName());
++    else if (Tok.is(tok::numeric_constant))
++      Val.append(PP.getSpelling(Tok));
++    else if (Tok.is(tok::minus))
++      Val.push_back('-');
++    else
++      break;
++    First = false;
++    PP.Lex(Tok);
++  }
++  return Val;
++}
++
++// #pragma interrupt func_name [(opt[, opt]...)]  (Renesas CC-RH)
++void PragmaRH850InterruptHandler::HandlePragma(Preprocessor &PP,
++                                               PragmaIntroducer Introducer,
++                                               Token &FirstToken) {
++  SourceLocation PragmaLoc = FirstToken.getLocation();
++  Token Tok;
++  PP.Lex(Tok); // eat 'interrupt'
++
++  IdentifierInfo *FuncII = Tok.getIdentifierInfo();
++  if (!FuncII) {
++    PP.Diag(Tok.getLocation(), diag::err_pragma_interrupt_invalid_syntax)
++        << "expected function name";
++    return;
++  }
++  SourceLocation NameLoc = Tok.getLocation();
++  PP.Lex(Tok); // eat function name
++
++  RH850InterruptAttr::InterruptType Kind = RH850InterruptAttr::EI;
++  bool HasFE = false, HasBank = false, HasNested = false;
++
++  if (Tok.is(tok::l_paren)) {
++    PP.Lex(Tok); // eat '('
++    if (Tok.is(tok::r_paren)) {
++      PP.Diag(Tok.getLocation(), diag::err_pragma_interrupt_invalid_syntax)
++          << "expected interrupt option";
++      return;
++    }
++
++    while (Tok.isNot(tok::eod)) {
++      SourceLocation OptLoc = Tok.getLocation();
++      std::string Key = lexPragmaOptionToken(PP, Tok);
++      if (Key.empty()) {
++        PP.Diag(OptLoc, diag::err_pragma_interrupt_invalid_syntax)
++            << "expected interrupt option";
++        return;
++      }
++
++      if (Tok.is(tok::equal)) {
++        PP.Lex(Tok); // eat '='
++        SourceLocation ValLoc = Tok.getLocation();
++        std::string Val = lexPragmaOptionToken(PP, Tok);
++        if (Val.empty()) {
++          PP.Diag(ValLoc, diag::err_pragma_interrupt_invalid_syntax)
++              << "expected option value after '='";
++          return;
++        }
++
++        if (Key == "enable") {
++          if (Val == "true")
++            HasNested = true;
++          else if (Val == "false" || Val == "manual") {
++            // Standard non-nested EI interrupt.
++          } else {
++            PP.Diag(ValLoc, diag::err_pragma_interrupt_unsupported_option)
++                << (Key + "=" + Val);
++            return;
++          }
++        } else if (Key == "using") {
++          if (Val == "bank")
++            HasBank = true;
++          else {
++            PP.Diag(ValLoc, diag::err_pragma_interrupt_unsupported_option)
++                << (Key + "=" + Val);
++            return;
++          }
++        } else if (Key == "bank") {
++          uint64_t BankNum = 0;
++          if (StringRef(Val).getAsInteger(0, BankNum)) {
++            PP.Diag(ValLoc, diag::err_pragma_interrupt_unsupported_option)
++                << (Key + "=" + Val);
++            return;
++          }
++          HasBank = true;
++        } else if (Key == "type") {
++          if (Val == "ei") {
++            // Default EI.
++          } else if (Val == "fe" || Val == "feint" || Val == "fenmi")
++            HasFE = true;
++          else if (Val == "ei-bank")
++            HasBank = true;
++          else if (Val == "ei-nested")
++            HasNested = true;
++          else {
++            PP.Diag(ValLoc, diag::err_pragma_interrupt_unsupported_option)
++                << (Key + "=" + Val);
++            return;
++          }
++        } else if (Key == "channel") {
++          uint64_t ChanNum = 0;
++          if (Val == "fe" || Val == "feint" || Val == "fenmi")
++            HasFE = true;
++          else if (StringRef(Val).getAsInteger(0, ChanNum)) {
++            PP.Diag(ValLoc, diag::err_pragma_interrupt_unsupported_option)
++                << (Key + "=" + Val);
++            return;
++          }
++        } else if (Key == "priority") {
++          uint64_t PrioNum = 0;
++          if (StringRef(Val).getAsInteger(0, PrioNum)) {
++            PP.Diag(ValLoc, diag::err_pragma_interrupt_unsupported_option)
++                << (Key + "=" + Val);
++            return;
++          }
++        } else if (Key == "fpu" || Key == "fxu" || Key == "callt") {
++          if (Val != "true" && Val != "false") {
++            PP.Diag(ValLoc, diag::err_pragma_interrupt_unsupported_option)
++                << (Key + "=" + Val);
++            return;
++          }
++        } else {
++          PP.Diag(OptLoc, diag::err_pragma_interrupt_unsupported_option)
++              << (Key + "=" + Val);
++          return;
++        }
++      } else {
++        if (Key == "fe" || Key == "feint" || Key == "fenmi")
++          HasFE = true;
++        else if (Key == "bank" || Key == "ei-bank")
++          HasBank = true;
++        else if (Key == "ei-nested")
++          HasNested = true;
++        else if (Key == "ei") {
++          // Default EI.
++        } else {
++          PP.Diag(OptLoc, diag::err_pragma_interrupt_unsupported_option) << Key;
++          return;
++        }
++      }
++
++      if (Tok.is(tok::comma)) {
++        PP.Lex(Tok); // eat ','
++        continue;
++      }
++      if (Tok.is(tok::r_paren)) {
++        PP.Lex(Tok); // eat ')'
++        break;
++      }
++      PP.Diag(Tok.getLocation(), diag::err_pragma_interrupt_invalid_syntax)
++          << "expected ',' or ')'";
++      return;
++    }
++  }
++
++  if (Tok.isNot(tok::eod)) {
++    PP.Diag(Tok.getLocation(), diag::err_pragma_interrupt_invalid_syntax)
++        << "unexpected trailing tokens";
++    return;
++  }
++
++  if (HasFE)
++    Kind = RH850InterruptAttr::FE;
++  else if (HasBank)
++    Kind = RH850InterruptAttr::EIBank;
++  else if (HasNested)
++    Kind = RH850InterruptAttr::EINested;
++
++  Actions.ActOnPragmaRH850Interrupt(FuncII, static_cast<unsigned>(Kind),
++                                    PragmaLoc, NameLoc);
++}
++
++// #pragma noclear / #pragma endnoclear / #pragma clear (TASKING VX-toolset)
++void PragmaTaskingNoClearHandler::HandlePragma(Preprocessor &PP,
++                                               PragmaIntroducer Introducer,
++                                               Token &FirstToken) {
++  SourceLocation PragmaLoc = FirstToken.getLocation();
++  Token Tok;
++  PP.Lex(Tok);
++  if (Tok.isNot(tok::eod)) {
++    PP.Diag(Tok.getLocation(), diag::warn_pragma_extra_tokens_at_eol)
++        << getName();
++    return;
++  }
++  Actions.ActOnPragmaNoClear(PragmaLoc, Enable);
 +}
 +
  // #pragma 'align' '=' {'native','natural','mac68k','power','reset'}
  // #pragma 'options 'align' '=' {'native','natural','mac68k','power','reset'}
  // #pragma 'align' '(' {'native','natural','mac68k','power','reset'} ')'
-diff --git a/clang/lib/Sema/SemaAttr.cpp b/clang/lib/Sema/SemaAttr.cpp
-index 7729c113e..30977f6b9 100644
---- a/clang/lib/Sema/SemaAttr.cpp
-+++ b/clang/lib/Sema/SemaAttr.cpp
-@@ -435,6 +435,41 @@ void Sema::ActOnPragmaClangSection(SourceLocation PragmaLoc,
-   CSec->PragmaLocation = PragmaLoc;
++// #pragma 'align' <power-of-two> | 'restore' | 'default' (TASKING TriCore/RH850)
+ static void ParseAlignPragma(Preprocessor &PP, Token &FirstTok,
+-                             bool IsOptions) {
++                             bool IsOptions, Sema *Actions = nullptr) {
+   Token Tok;
+ 
+   if (IsOptions) {
+@@ -2362,6 +2931,44 @@ static void ParseAlignPragma(Preprocessor &PP, Token &FirstTok,
+   }
+ 
+   PP.Lex(Tok);
++  if (!IsOptions && Actions &&
++      isRustAutoTarget(PP.getTargetInfo().getTriple())) {
++    if (Tok.is(tok::numeric_constant)) {
++      unsigned AlignVal = 0;
++      std::string AlignSpell;
++      if (!parsePragmaPowerOfTwoAlign(PP, Tok, AlignVal, AlignSpell)) {
++        PP.Diag(Tok.getLocation(), diag::err_pragma_align_invalid_value)
++            << AlignSpell;
++        return;
++      }
++      PP.Lex(Tok);
++      if (Tok.isNot(tok::eod)) {
++        PP.Diag(Tok.getLocation(), diag::warn_pragma_extra_tokens_at_eol)
++            << "align";
++        return;
++      }
++      Actions->ActOnPragmaTaskingAlign(FirstTok.getLocation(),
++                                       /*IsRestore=*/false, /*IsReset=*/false,
++                                       AlignVal);
++      return;
++    }
++    if (Tok.is(tok::identifier)) {
++      const IdentifierInfo *II = Tok.getIdentifierInfo();
++      if (II->isStr("restore") || II->isStr("default")) {
++        bool IsRestore = II->isStr("restore");
++        PP.Lex(Tok);
++        if (Tok.isNot(tok::eod)) {
++          PP.Diag(Tok.getLocation(), diag::warn_pragma_extra_tokens_at_eol)
++              << "align";
++          return;
++        }
++        Actions->ActOnPragmaTaskingAlign(FirstTok.getLocation(), IsRestore,
++                                         /*IsReset=*/!IsRestore, 0);
++        return;
++      }
++    }
++  }
++
+   if (PP.getLangOpts().XLPragmaPack) {
+     if (Tok.isNot(tok::l_paren)) {
+       PP.Diag(Tok.getLocation(), diag::warn_pragma_expected_lparen) << "align";
+@@ -2431,7 +3038,7 @@ static void ParseAlignPragma(Preprocessor &PP, Token &FirstTok,
+ void PragmaAlignHandler::HandlePragma(Preprocessor &PP,
+                                       PragmaIntroducer Introducer,
+                                       Token &AlignTok) {
+-  ParseAlignPragma(PP, AlignTok, /*IsOptions=*/false);
++  ParseAlignPragma(PP, AlignTok, /*IsOptions=*/false, &Actions);
  }
  
+ void PragmaOptionsHandler::HandlePragma(Preprocessor &PP,
+diff --git a/clang/lib/Sema/SemaAttr.cpp b/clang/lib/Sema/SemaAttr.cpp
+index 7729c113e..cf440bc5d 100644
+--- a/clang/lib/Sema/SemaAttr.cpp
++++ b/clang/lib/Sema/SemaAttr.cpp
+@@ -417,6 +417,8 @@ void Sema::ActOnPragmaClangSection(SourceLocation PragmaLoc,
+ 
+   if (Action == PragmaClangSectionAction::Clear) {
+     CSec->Valid = false;
++    CSec->Alignment = 0;
++    CSec->SmallDataMode = 0;
+     return;
+   }
+ 
+@@ -424,6 +426,8 @@ void Sema::ActOnPragmaClangSection(SourceLocation PragmaLoc,
+     Diag(PragmaLoc, diag::err_pragma_section_invalid_for_target)
+         << toString(std::move(E));
+     CSec->Valid = false;
++    CSec->Alignment = 0;
++    CSec->SmallDataMode = 0;
+     return;
+   }
+ 
+@@ -433,6 +437,146 @@ void Sema::ActOnPragmaClangSection(SourceLocation PragmaLoc,
+   CSec->Valid = true;
+   CSec->SectionName = std::string(SecName);
+   CSec->PragmaLocation = PragmaLoc;
++  CSec->Alignment = 0;
++  CSec->SmallDataMode = 0;
++}
++
 +void Sema::ActOnPragmaSection(SourceLocation PragmaLoc,
-+                              PragmaClangSectionAction Action,
-+                              PragmaClangSectionKind SecKind,
-+                              StringRef SecName, bool AllKinds) {
-+  if (AllKinds) {
-+    PragmaClangSection *AllSecs[] = {
-+        &PragmaClangBSSSection, &PragmaClangDataSection,
-+        &PragmaClangRodataSection, &PragmaClangRelroSection,
-+        &PragmaClangTextSection};
-+    if (Action == PragmaClangSectionAction::Clear) {
-+      for (PragmaClangSection *S : AllSecs)
-+        S->Valid = false;
++                              PragmaAutoSectionAction Action,
++                              PragmaClangSectionKind SecKind, StringRef SecName,
++                              PragmaAutoSectionScope Scope, unsigned Alignment,
++                              uint8_t SmallDataMode) {
++  PragmaClangSection *AllSecs[5] = {
++      &PragmaClangBSSSection, &PragmaClangDataSection,
++      &PragmaClangRodataSection, &PragmaClangRelroSection,
++      &PragmaClangTextSection};
++
++  auto applyToIndex = [&](unsigned Idx, StringRef Name) {
++    PragmaClangSection *S = AllSecs[Idx];
++    auto &Stack = PragmaSectionStacks[Idx];
++    if (Action == PragmaAutoSectionAction::Clear) {
++      S->Valid = false;
++      S->SectionName.clear();
++      S->Alignment = 0;
++      S->SmallDataMode = 0;
++      Stack.clear();
 +      return;
 +    }
-+    if (llvm::Error E = isValidSectionSpecifier(SecName)) {
++    if (Action == PragmaAutoSectionAction::Restore) {
++      if (!Stack.empty()) {
++        *S = Stack.pop_back_val();
++      } else {
++        S->Valid = false;
++        S->SectionName.clear();
++        S->Alignment = 0;
++        S->SmallDataMode = 0;
++      }
++      return;
++    }
++    // Action == Set: validate and push previous state before overriding.
++    if (llvm::Error E = isValidSectionSpecifier(Name)) {
 +      Diag(PragmaLoc, diag::err_pragma_section_invalid_for_target)
 +          << toString(std::move(E));
-+      for (PragmaClangSection *S : AllSecs)
-+        S->Valid = false;
 +      return;
 +    }
-+    for (PragmaClangSection *S : AllSecs) {
-+      S->Valid = true;
-+      S->SectionName = std::string(SecName);
-+      S->PragmaLocation = PragmaLoc;
-+    }
++    Stack.push_back(*S);
++    S->Valid = true;
++    S->SectionName = std::string(Name);
++    S->PragmaLocation = PragmaLoc;
++    S->Alignment = Alignment;
++    S->SmallDataMode = SmallDataMode;
++  };
++
++  if (Scope == PragmaAutoSectionScope::AllKinds) {
++    for (unsigned I = 0; I < 5; ++I)
++      applyToIndex(I, SecName);
 +    return;
 +  }
 +
-+  ActOnPragmaClangSection(PragmaLoc, Action, SecKind, SecName);
-+  if (SecKind == PragmaClangSectionKind::Rodata)
-+    ActOnPragmaClangSection(PragmaLoc, Action, PragmaClangSectionKind::Relro,
-+                            SecName);
++  if (Scope == PragmaAutoSectionScope::PrefixAll) {
++    std::string Sep = (!SecName.empty() && SecName.back() == '.') ? "" : ".";
++    applyToIndex(0, (SecName + Sep + "bss").str());
++    applyToIndex(1, (SecName + Sep + "data").str());
++    applyToIndex(2, (SecName + Sep + "const").str());
++    applyToIndex(3, (SecName + Sep + "const").str());
++    applyToIndex(4, (SecName + Sep + "text").str());
++    return;
++  }
++
++  if (Scope == PragmaAutoSectionScope::DataKinds) {
++    for (unsigned I = 0; I < 4; ++I)
++      applyToIndex(I, SecName);
++    return;
++  }
++
++  switch (SecKind) {
++  case PragmaClangSectionKind::BSS:
++    applyToIndex(0, SecName);
++    break;
++  case PragmaClangSectionKind::Data:
++    applyToIndex(1, SecName);
++    break;
++  case PragmaClangSectionKind::Rodata:
++    applyToIndex(2, SecName);
++    applyToIndex(3, SecName);
++    break;
++  case PragmaClangSectionKind::Relro:
++    applyToIndex(3, SecName);
++    break;
++  case PragmaClangSectionKind::Text:
++    applyToIndex(4, SecName);
++    break;
++  default:
++    llvm_unreachable("invalid pragma section kind");
++  }
 +}
 +
++void Sema::ActOnPragmaRH850Interrupt(IdentifierInfo *FuncName, unsigned Kind,
++                                     SourceLocation PragmaLoc,
++                                     SourceLocation NameLoc) {
++  PendingRH850Interrupts[FuncName] = {Kind, PragmaLoc};
++  if (TUScope) {
++    if (Decl *PrevDecl =
++            LookupSingleName(TUScope, FuncName, NameLoc, LookupOrdinaryName)) {
++      if (auto *FD = dyn_cast<FunctionDecl>(PrevDecl)) {
++        if (!FD->hasAttr<RH850InterruptAttr>()) {
++          FD->addAttr(RH850InterruptAttr::CreateImplicit(
++              Context,
++              static_cast<RH850InterruptAttr::InterruptType>(Kind),
++              PragmaLoc));
++        }
++      }
++    }
++  }
++}
++
++void Sema::ActOnPragmaTaskingAlign(SourceLocation PragmaLoc, bool IsRestore,
++                                   bool IsReset, unsigned AlignVal) {
++  if (IsReset) {
++    PragmaTaskingAlign = 0;
++    PragmaTaskingAlignLoc = SourceLocation();
++    PragmaTaskingAlignStack.clear();
++    return;
++  }
++  if (IsRestore) {
++    if (!PragmaTaskingAlignStack.empty()) {
++      auto Prev = PragmaTaskingAlignStack.pop_back_val();
++      PragmaTaskingAlign = Prev.first;
++      PragmaTaskingAlignLoc = Prev.second;
++    } else {
++      PragmaTaskingAlign = 0;
++      PragmaTaskingAlignLoc = SourceLocation();
++    }
++    return;
++  }
++  PragmaTaskingAlignStack.push_back({PragmaTaskingAlign, PragmaTaskingAlignLoc});
++  PragmaTaskingAlign = AlignVal;
++  PragmaTaskingAlignLoc = PragmaLoc;
++}
++
++void Sema::ActOnPragmaNoClear(SourceLocation PragmaLoc, bool Enable) {
++  PragmaNoClear = Enable;
++  PragmaNoClearLoc = Enable ? PragmaLoc : SourceLocation();
+ }
+ 
  void Sema::ActOnPragmaPack(SourceLocation PragmaLoc, PragmaMsStackAction Action,
-                            StringRef SlotLabel, Expr *Alignment) {
-   bool IsXLPragma = getLangOpts().XLPragmaPack;
 diff --git a/clang/lib/Sema/SemaChecking.cpp b/clang/lib/Sema/SemaChecking.cpp
 index 77246a5d6..b87570b3e 100644
 --- a/clang/lib/Sema/SemaChecking.cpp
@@ -2263,6 +2903,185 @@ index 77246a5d6..b87570b3e 100644
    case llvm::Triple::arm:
    case llvm::Triple::armeb:
    case llvm::Triple::thumb:
+diff --git a/clang/lib/Sema/SemaDecl.cpp b/clang/lib/Sema/SemaDecl.cpp
+index d67220a2f..95c9bd932 100644
+--- a/clang/lib/Sema/SemaDecl.cpp
++++ b/clang/lib/Sema/SemaDecl.cpp
+@@ -10642,10 +10642,48 @@ Sema::ActOnFunctionDeclarator(Scope *S, Declarator &D, DeclContext *DC,
+ 
+   // Apply an implicit SectionAttr if '#pragma clang section text' is active
+   if (PragmaClangTextSection.Valid && D.isFunctionDefinition() &&
+-      !NewFD->hasAttr<SectionAttr>())
++      !NewFD->hasAttr<SectionAttr>()) {
+     NewFD->addAttr(PragmaClangTextSectionAttr::CreateImplicit(
+         Context, PragmaClangTextSection.SectionName,
+         PragmaClangTextSection.PragmaLocation));
++    if (PragmaClangTextSection.Alignment) {
++      auto *IL = IntegerLiteral::Create(
++          Context, llvm::APInt(32, PragmaClangTextSection.Alignment),
++          Context.UnsignedIntTy, PragmaClangTextSection.PragmaLocation);
++      auto *AA = AlignedAttr::CreateImplicit(
++          Context, /*IsAlignmentExpr=*/true, IL,
++          PragmaClangTextSection.PragmaLocation, AlignedAttr::GNU_aligned);
++      AA->setCachedAlignmentValue(PragmaClangTextSection.Alignment *
++                                  Context.getCharWidth());
++      NewFD->addAttr(AA);
++    }
++  }
++
++  // Apply TASKING #pragma align <N> to function definitions.
++  if (PragmaTaskingAlign && D.isFunctionDefinition()) {
++    auto *IL = IntegerLiteral::Create(
++        Context, llvm::APInt(32, PragmaTaskingAlign), Context.UnsignedIntTy,
++        PragmaTaskingAlignLoc);
++    auto *AA = AlignedAttr::CreateImplicit(
++        Context, /*IsAlignmentExpr=*/true, IL, PragmaTaskingAlignLoc,
++        AlignedAttr::GNU_aligned);
++    AA->setCachedAlignmentValue(PragmaTaskingAlign * Context.getCharWidth());
++    NewFD->addAttr(AA);
++  }
++
++  // Apply pending Renesas CC-RH #pragma interrupt attribute.
++  if (!PendingRH850Interrupts.empty()) {
++    if (IdentifierInfo *II = NewFD->getIdentifier()) {
++      auto It = PendingRH850Interrupts.find(II);
++      if (It != PendingRH850Interrupts.end() &&
++          !NewFD->hasAttr<RH850InterruptAttr>()) {
++        NewFD->addAttr(RH850InterruptAttr::CreateImplicit(
++            Context,
++            static_cast<RH850InterruptAttr::InterruptType>(It->second.Kind),
++            It->second.PragmaLoc));
++      }
++    }
++  }
+ 
+   // Apply an implicit SectionAttr if #pragma code_seg is active.
+   if (CodeSegStack.CurrentValue && D.isFunctionDefinition() &&
+@@ -15172,10 +15210,84 @@ void Sema::FinalizeDeclaration(Decl *ThisDecl) {
+   // Apply an implicit SectionAttr if '#pragma clang section bss|data|rodata' is active
+   if (VD->hasGlobalStorage() && VD->isThisDeclarationADefinition() &&
+       !inTemplateInstantiation() && !VD->hasAttr<SectionAttr>()) {
++    auto addImplicitAlign = [&](unsigned AlignBytes, SourceLocation Loc) {
++      if (!AlignBytes)
++        return;
++      auto *IL = IntegerLiteral::Create(Context, llvm::APInt(32, AlignBytes),
++                                        Context.UnsignedIntTy, Loc);
++      auto *AA = AlignedAttr::CreateImplicit(Context, /*IsAlignmentExpr=*/true,
++                                             IL, Loc, AlignedAttr::GNU_aligned);
++      AA->setCachedAlignmentValue(AlignBytes * Context.getCharWidth());
++      VD->addAttr(AA);
++    };
++
++    auto isAPValueAllZero = [](const APValue &V, auto &&Self) -> bool {
++      switch (V.getKind()) {
++      case APValue::None:
++      case APValue::Indeterminate:
++        return true;
++      case APValue::Int:
++        return V.getInt().isZero();
++      case APValue::Float:
++        return V.getFloat().isPosZero();
++      case APValue::FixedPoint:
++        return V.getFixedPoint().getValue().isZero();
++      case APValue::LValue:
++        return V.isNullPointer();
++      case APValue::Array: {
++        for (unsigned I = 0, E = V.getArrayInitializedElts(); I < E; ++I)
++          if (!Self(V.getArrayInitializedElt(I), Self))
++            return false;
++        if (V.hasArrayFiller())
++          return Self(V.getArrayFiller(), Self);
++        return true;
++      }
++      case APValue::Struct: {
++        for (unsigned I = 0, E = V.getStructNumBases(); I < E; ++I)
++          if (!Self(V.getStructBase(I), Self))
++            return false;
++        for (unsigned I = 0, E = V.getStructNumFields(); I < E; ++I)
++          if (!Self(V.getStructField(I), Self))
++            return false;
++        return true;
++      }
++      case APValue::Union:
++        return !V.getUnionField() || Self(V.getUnionValue(), Self);
++      case APValue::Vector: {
++        for (unsigned I = 0, E = V.getVectorLength(); I < E; ++I)
++          if (!Self(V.getVectorElt(I), Self))
++            return false;
++        return true;
++      }
++      default:
++        return false;
++      }
++    };
++
++    bool IsConstData = VD->getType().isConstQualified() &&
++                       !VD->getType().isVolatileQualified();
++    bool IsZeroInit = false;
++    if (!IsConstData) {
++      const Expr *Init = VD->getInit();
++      if (!Init || isa<ImplicitValueInitExpr>(Init)) {
++        IsZeroInit = true;
++      } else if (auto *ILE = dyn_cast<InitListExpr>(Init);
++                 ILE && ILE->getNumInits() == 0) {
++        IsZeroInit = true;
++      } else if (!Init->isValueDependent()) {
++        Expr::EvalResult Result;
++        if (Init->EvaluateAsConstantExpr(Result, Context))
++          IsZeroInit = isAPValueAllZero(Result.Val, isAPValueAllZero);
++      }
++    }
++
+     if (PragmaClangBSSSection.Valid)
+       VD->addAttr(PragmaClangBSSSectionAttr::CreateImplicit(
+           Context, PragmaClangBSSSection.SectionName,
+           PragmaClangBSSSection.PragmaLocation));
++    else if (PragmaNoClear && !VD->hasInit() && !IsConstData)
++      VD->addAttr(PragmaClangBSSSectionAttr::CreateImplicit(
++          Context, ".noinit", PragmaNoClearLoc));
+     if (PragmaClangDataSection.Valid)
+       VD->addAttr(PragmaClangDataSectionAttr::CreateImplicit(
+           Context, PragmaClangDataSection.SectionName,
+@@ -15188,6 +15300,39 @@ void Sema::FinalizeDeclaration(Decl *ThisDecl) {
+       VD->addAttr(PragmaClangRelroSectionAttr::CreateImplicit(
+           Context, PragmaClangRelroSection.SectionName,
+           PragmaClangRelroSection.PragmaLocation));
++
++    const PragmaClangSection *MatchedSec = nullptr;
++    if (IsConstData && PragmaClangRodataSection.Valid)
++      MatchedSec = &PragmaClangRodataSection;
++    else if (IsZeroInit && PragmaClangBSSSection.Valid)
++      MatchedSec = &PragmaClangBSSSection;
++    else if (!IsConstData && !IsZeroInit && PragmaClangDataSection.Valid)
++      MatchedSec = &PragmaClangDataSection;
++
++    if (MatchedSec) {
++      if (MatchedSec->Alignment)
++        addImplicitAlign(MatchedSec->Alignment, MatchedSec->PragmaLocation);
++      if (MatchedSec->SmallDataMode && !VD->hasAttr<PragmaSmallDataAttr>()) {
++        auto Mode = (MatchedSec->SmallDataMode == 2)
++                        ? PragmaSmallDataAttr::Zero
++                        : PragmaSmallDataAttr::Small;
++        VD->addAttr(PragmaSmallDataAttr::CreateImplicit(
++            Context, Mode, MatchedSec->PragmaLocation));
++      }
++    }
++  }
++
++  // Apply TASKING #pragma align <N> to global/static variable definitions.
++  if (PragmaTaskingAlign && VD->hasGlobalStorage() &&
++      VD->isThisDeclarationADefinition() && !inTemplateInstantiation()) {
++    auto *IL = IntegerLiteral::Create(
++        Context, llvm::APInt(32, PragmaTaskingAlign), Context.UnsignedIntTy,
++        PragmaTaskingAlignLoc);
++    auto *AA = AlignedAttr::CreateImplicit(
++        Context, /*IsAlignmentExpr=*/true, IL, PragmaTaskingAlignLoc,
++        AlignedAttr::GNU_aligned);
++    AA->setCachedAlignmentValue(PragmaTaskingAlign * Context.getCharWidth());
++    VD->addAttr(AA);
+   }
+ 
+   if (auto *DD = dyn_cast<DecompositionDecl>(ThisDecl)) {
 diff --git a/clang/lib/Sema/SemaDeclAttr.cpp b/clang/lib/Sema/SemaDeclAttr.cpp
 index 3f0ea5c8f..8988d1694 100644
 --- a/clang/lib/Sema/SemaDeclAttr.cpp
