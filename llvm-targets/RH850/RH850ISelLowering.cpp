@@ -407,8 +407,11 @@ std::pair<unsigned, const TargetRegisterClass *>
 RH850TargetLowering::getRegForInlineAsmConstraint(
     const TargetRegisterInfo *TRI, StringRef Constraint, MVT VT) const {
   if (Constraint.size() == 1) {
-    if (Constraint[0] == 'r')
+    if (Constraint[0] == 'r') {
+      if (VT == MVT::f64 && Subtarget.hasFPU())
+        return std::make_pair(0U, &RH850::GPR64RegClass);
       return std::make_pair(0U, &RH850::GPRRegClass);
+    }
     if (Constraint[0] == 'w' && Subtarget.hasSIMD())
       return std::make_pair(0U, &RH850::WRRegClass);
   }

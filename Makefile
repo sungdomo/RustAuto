@@ -190,10 +190,14 @@ test-c-runtime-host: ## Build and run host C runtime allocator and RTT console t
 	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-Dfmod=ra_fmod -Dfmodf=ra_fmodf -Dtrunc=ra_trunc -Dtruncf=ra_truncf \
 		-Dfabs=ra_fabs -Dfabsf=ra_fabsf -Dcopysign=ra_copysign -Dcopysignf=ra_copysignf \
-		-Dldexp=ra_ldexp -Dldexpf=ra_ldexpf \
+		-Dldexp=ra_ldexp -Dldexpf=ra_ldexpf -Dfrexp=ra_frexp -Dfrexpf=ra_frexpf \
+		-Dsqrt=ra_sqrt -Dsqrtf=ra_sqrtf -Dpow=ra_pow -Dpowf=ra_powf \
+		-Dexp=ra_exp -Dexpf=ra_expf -Dlog=ra_log -Dlogf=ra_logf \
 		-c runtime/c/src/math.c -o build/c-runtime-host/math.o
 	$(HOST_CC) -O2 -Wall -Werror tests/runtime/math_fmod_test.c build/c-runtime-host/math.o -lm -o build/c-runtime-host/math_fmod_test
 	build/c-runtime-host/math_fmod_test
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/math_sqrt_powf_test.c build/c-runtime-host/math.o -lm -o build/c-runtime-host/math_sqrt_powf_test
+	build/c-runtime-host/math_sqrt_powf_test
 
 test-python-host: ## Run offline Python unittest suites (ELF32, HIL helpers, QEMU trace tailing, SBOM, release packaging, CC-RH multilib)
 	python3 -m unittest scripts/test_elf32_util.py

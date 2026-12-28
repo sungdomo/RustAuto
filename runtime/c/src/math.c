@@ -341,6 +341,23 @@ float frexpf(float x, int *exp) {
   return u32_to_f32(sign | (126u << 23) | m);
 }
 
+#if defined(__RH850__) && defined(__RH850_FPU__)
+float sqrtf(float x) {
+  if (isnan(x) || x < 0.0f)
+    return NAN;
+  float res;
+  __asm__("sqrtf.s %1, %0" : "=r"(res) : "r"(x));
+  return res;
+}
+
+double sqrt(double x) {
+  if (isnan(x) || x < 0.0)
+    return (double)NAN;
+  double res;
+  __asm__("sqrtf.d %1, %0" : "=r"(res) : "r"(x));
+  return res;
+}
+#else
 static float sqrtf_slow(float x) {
   if (isnan(x) || x < 0.0f)
     return NAN;
@@ -389,6 +406,7 @@ double sqrt(double x) {
   y = y * (1.5 - (half_x * y) * y);
   return (x * y) * scale;
 }
+#endif
 
 double exp(double x) {
   const double inv_ln2 = 1.44269504088896340736;
@@ -589,6 +607,18 @@ double pow(double x, double y) {
   return is_odd ? -res : res;
 }
 
+static inline float powf_uint(float base, unsigned int n) {
+  float acc = 1.0f;
+  while (n > 0u) {
+    if (n & 1u)
+      acc *= base;
+    n >>= 1;
+    if (n > 0u)
+      base *= base;
+  }
+  return acc;
+}
+
 static __attribute__((noinline)) float powf_slow(float x, float y) {
   if (y == 0.0f || x == 1.0f)
     return 1.0f;
@@ -620,17 +650,7 @@ static __attribute__((noinline)) float powf_slow(float x, float y) {
     if (!is_int)
       return NAN;
     if (iy > 0.0f && iy <= 32.0f) {
-      unsigned int n = (unsigned int)iy;
-      float base = x;
-      float acc = 1.0f;
-      while (n > 0u) {
-        if (n & 1u)
-          acc *= base;
-        n >>= 1;
-        if (n > 0u)
-          base *= base;
-      }
-      return acc;
+      return powf_uint(x, (unsigned int)iy);
     }
     float res = expf(y * logf(-x));
     return is_odd ? -res : res;
@@ -643,6 +663,11 @@ float powf(float x, float y) {
   uint32_t ay = f32_to_u32(y) & 0x7FFFFFFFu;
   if (__builtin_expect((bx - 0x00800000u) >= 0x7F000000u || ay >= 0x7F800000u || ay == 0u, 0))
     return powf_slow(x, y);
+  if (y > 0.0f && y <= 32.0f) {
+    unsigned int n = (unsigned int)y;
+    if ((float)n == y)
+      return powf_uint(x, n);
+  }
   return expf(y * logf(x));
 }
 
