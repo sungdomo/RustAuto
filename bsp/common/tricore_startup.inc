@@ -85,22 +85,22 @@
 	isync
 .endm
 
-.macro tricore_init_vectors_tc3xx
+.macro tricore_init_vectors_tc3xx traptab_sym=__TRAPTAB_CPU0, inttab_sym=__INTTAB_CPU0
 	/* Configure Trap Vector Table (BTV = 0xFE24) and Interrupt Vector Table (BIV = 0xFE20). */
-	movh d1, hi:__TRAPTAB_CPU0
-	addi d1, d1, lo:__TRAPTAB_CPU0
+	movh d1, hi:\traptab_sym
+	addi d1, d1, lo:\traptab_sym
 	mtcr 0xFE24, d1        /* BTV */
-	movh d1, hi:__INTTAB_CPU0
-	addi d1, d1, lo:__INTTAB_CPU0
+	movh d1, hi:\inttab_sym
+	addi d1, d1, lo:\inttab_sym
 	mtcr 0xFE20, d1        /* BIV */
 	isync
 .endm
 
-.macro tricore_init_vectors_tc4xx
+.macro tricore_init_vectors_tc4xx traptab_sym=__TRAPTAB_CPU0, inttab_sym=__INTTAB_CPU0, hvtab_sym=__HVTAB_CPU0
 	/* Configure BTV (0xFE24), BIV (0xFE20), and TC1.8 Hypervisor Vector Table (BHV = 0xB010). */
-	tricore_init_vectors_tc3xx
-	movh d1, hi:__HVTAB_CPU0
-	addi d1, d1, lo:__HVTAB_CPU0
+	tricore_init_vectors_tc3xx \traptab_sym, \inttab_sym
+	movh d1, hi:\hvtab_sym
+	addi d1, d1, lo:\hvtab_sym
 	mtcr 0xB010, d1        /* BHV */
 	isync
 .endm

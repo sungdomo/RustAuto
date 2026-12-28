@@ -1028,3 +1028,460 @@ fn main() {{
         );
     }
 }
+
+#[test]
+fn tricore_ir_module_compiles_with_deny_docs_clippy_and_passes_mmio_and_macro_tests() {
+    let root = repo_root();
+    let ir_src = fs::read_to_string(root.join("crates/rustauto-tricore/src/ir.rs"))
+        .expect("read crates/rustauto-tricore/src/ir.rs");
+    let smp_src = fs::read_to_string(root.join("crates/rustauto-tricore/src/smp.rs"))
+        .expect("read crates/rustauto-tricore/src/smp.rs");
+
+    // 1. Verify ir.rs compiles cleanly under #![no_std], #![deny(missing_docs)],
+    //    #![deny(clippy::missing_safety_doc)], and -D warnings (rustc + clippy-driver).
+    let tmp = TempDir::new("tricore_ir_check");
+    let lib_src = tmp.path.join("tricore_ir_check.rs");
+    let lib_rlib = tmp.path.join("libtricore_ir_check.rlib");
+    let lib_harness = format!(
+        "#![no_std]\n\
+         #![deny(missing_docs)]\n\
+         #![deny(clippy::missing_safety_doc)]\n\
+         //! Host compile & lint harness for `rustauto-tricore::ir`.\n\
+         /// Minimal CSFR constants.\n\
+         pub mod csfr {{ /// Interrupt Control Register.\n pub const ICR: u16 = 0xFE2C; }}\n\
+         /// Mock `mfcr`.\n\
+         /// # Safety\n\
+         /// Host mock.\n\
+         pub unsafe fn mfcr<const ADDR: u16>() -> u32 {{ 0 }}\n\
+         /// Mock `dsync`.\n\
+         pub fn dsync() {{}}\n\
+         /// Mock `isync`.\n\
+         pub fn isync() {{}}\n\
+         pub mod smp {{\n{smp_src}\n}}\n\
+         pub mod ir {{\n{ir_src}\n}}\n"
+    );
+    fs::write(&lib_src, &lib_harness).expect("write tricore_ir_check.rs");
+
+    let rustc_lib = Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--crate-name=tricore_ir_check",
+            "--crate-type=lib",
+            "-D",
+            "warnings",
+            "-o",
+        ])
+        .arg(&lib_rlib)
+        .arg(&lib_src)
+        .output()
+        .expect("run rustc on TriCore IR harness");
+    assert!(
+        rustc_lib.status.success(),
+        "TriCore IR module failed #![no_std]/missing_docs check:\n{}",
+        String::from_utf8_lossy(&rustc_lib.stderr)
+    );
+
+    if clippy_driver_available() {
+        let clippy_lib = Command::new("clippy-driver")
+            .args([
+                "--edition=2024",
+                "--crate-name=tricore_ir_check",
+                "--crate-type=lib",
+                "-D",
+                "warnings",
+                "-o",
+            ])
+            .arg(&lib_rlib)
+            .arg(&lib_src)
+            .output()
+            .expect("run clippy-driver on TriCore IR harness");
+        assert!(
+            clippy_lib.status.success(),
+            "TriCore IR module failed clippy check:\n{}",
+            String::from_utf8_lossy(&clippy_lib.stderr)
+        );
+    }
+
+    // 2. Runtime harness testing TC3xx & TC4xx SRC encoding/decoding, volatile MMIO +
+    //    dsync/isync barriers, software request -> ISR dispatch -> clear -> return, and
+    //    `tricore_interrupt!` / `tricore_inttab!` macro expansion.
+    let ir_capture = ir_src.replace("core::arch::global_asm!", "capture_global_asm!");
+    let bin_src = tmp.path.join("tricore_ir_runtime.rs");
+    let bin_exe = tmp.path.join("tricore_ir_runtime");
+    let runtime_harness = format!(
+        r#"
+use std::cell::RefCell;
+use std::sync::atomic::{{AtomicUsize, Ordering}};
+
+static DSYNC_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ISYNC_COUNT: AtomicUsize = AtomicUsize::new(0);
+static MOCK_ICR: AtomicUsize = AtomicUsize::new((1 << 15) | 10);
+
+thread_local! {{
+    static CAPTURED_ASM: RefCell<Vec<String>> = const {{ RefCell::new(Vec::new()) }};
+}}
+
+macro_rules! capture_global_asm {{
+    ($asm:expr $(, handler = sym $h:path)? $(,)?) => {{
+        const _: &str = $asm;
+    }};
+}}
+
+pub mod csfr {{
+    pub const ICR: u16 = 0xFE2C;
+}}
+
+pub unsafe fn mfcr<const ADDR: u16>() -> u32 {{
+    assert_eq!(ADDR, csfr::ICR);
+    MOCK_ICR.load(Ordering::SeqCst) as u32
+}}
+
+pub fn dsync() {{
+    DSYNC_COUNT.fetch_add(1, Ordering::SeqCst);
+}}
+
+pub fn isync() {{
+    ISYNC_COUNT.fetch_add(1, Ordering::SeqCst);
+}}
+
+pub mod smp {{
+{smp_src}
+}}
+
+pub mod ir {{
+{ir_capture}
+}}
+
+static ISR_HITS: AtomicUsize = AtomicUsize::new(0);
+static mut MOCK_SRC_STORAGE: u32 = 0;
+
+extern "C" fn test_sw_isr() {{
+    ISR_HITS.fetch_add(1, Ordering::SeqCst);
+    let src = ir::SrcReg::new(core::ptr::addr_of_mut!(MOCK_SRC_STORAGE) as usize);
+    unsafe {{ ir::tc3xx::clear_request(src) }};
+}}
+
+tricore_interrupt!(Cpu0, 10, test_sw_isr);
+tricore_interrupt!(nested, Cpu1, 20, test_sw_isr);
+tricore_inttab!(Cpu1);
+
+fn main() {{
+    // ICR helpers
+    unsafe {{
+        assert_eq!(ir::current_cpu_priority(), 10);
+        assert!(ir::interrupts_enabled());
+    }}
+
+    // TC3xx TOS mapping: Cpu0=0, Dma=1, Cpu1=2..Cpu5=6
+    assert_eq!(ir::tc3xx::Tos::from_core(smp::CoreId::Cpu0) as u8, 0);
+    assert_eq!(ir::tc3xx::Tos::from_core(smp::CoreId::Cpu1) as u8, 2);
+    assert_eq!(ir::tc3xx::Tos::from_core(smp::CoreId::Cpu5) as u8, 6);
+    assert_eq!(ir::tc3xx::gpsr_addr(0, 0), 0xF003_8990);
+    assert_eq!(ir::tc3xx::gpsr_addr(1, 3), 0xF003_8990 + 0x20 + 0x0C);
+
+    let enc3 = ir::tc3xx::encode_src(10, ir::tc3xx::Tos::Cpu1, true);
+    assert_eq!(ir::tc3xx::decode_priority(enc3), 10);
+    assert_eq!(ir::tc3xx::decode_tos(enc3), Some(ir::tc3xx::Tos::Cpu1));
+    assert!(ir::tc3xx::is_enabled_raw(enc3));
+
+    // TC4xx TOS mapping: Cpu0=0..Cpu5=5, Dma0=6, Dma1=7, CpuCs=8 + VM field
+    assert_eq!(ir::tc4xx::Tos::from_core(smp::CoreId::Cpu0) as u8, 0);
+    assert_eq!(ir::tc4xx::Tos::from_core(smp::CoreId::Cpu1) as u8, 1);
+    assert_eq!(ir::tc4xx::Tos::from_core(smp::CoreId::Cpu5) as u8, 5);
+    let enc4 = ir::tc4xx::encode_src_vm(42, ir::tc4xx::Tos::Cpu3, 2, true);
+    assert_eq!(ir::tc4xx::decode_priority(enc4), 42);
+    assert_eq!(ir::tc4xx::decode_tos(enc4), Some(ir::tc4xx::Tos::Cpu3));
+    assert_eq!(ir::tc4xx::decode_vm(enc4), 2);
+    assert!(ir::tc4xx::is_enabled_raw(enc4));
+
+    // Volatile MMIO + dsync/isync + software request -> ISR -> clear -> clean return
+    let src = ir::SrcReg::new(core::ptr::addr_of_mut!(MOCK_SRC_STORAGE) as usize);
+    DSYNC_COUNT.store(0, Ordering::SeqCst);
+    ISYNC_COUNT.store(0, Ordering::SeqCst);
+    unsafe {{
+        ir::tc3xx::init_for_core(src, smp::CoreId::Cpu1, 10);
+        assert!(!ir::tc3xx::is_enabled(src));
+        ir::tc3xx::enable(src);
+        assert!(ir::tc3xx::is_enabled(src));
+        ir::tc3xx::set_request(src);
+        // Simulate hardware latching SRR when SETR is written
+        let raw = core::ptr::read_volatile(src.as_ptr());
+        assert_ne!(raw & ir::SETR_MASK, 0);
+        core::ptr::write_volatile(src.as_mut_ptr(), (raw & !ir::SRC_WRITE_ACTION_MASK) | ir::SRR_MASK);
+        assert!(ir::tc3xx::is_pending(src));
+        // Dispatch registered ISR
+        test_sw_isr();
+        let after = core::ptr::read_volatile(src.as_ptr());
+        assert_ne!(after & ir::CLRR_MASK, 0);
+        assert_ne!(after & ir::SWSCLR_MASK, 0);
+        assert_eq!(after & ir::SETR_MASK, 0);
+        // Hardware clears SRR when CLRR is written
+        core::ptr::write_volatile(src.as_mut_ptr(), after & !(ir::SRR_MASK | ir::SRC_WRITE_ACTION_MASK));
+        assert!(!ir::tc3xx::is_pending(src));
+    }}
+    assert_eq!(ISR_HITS.load(Ordering::SeqCst), 1);
+    assert_eq!(DSYNC_COUNT.load(Ordering::SeqCst), 4);
+    assert_eq!(ISYNC_COUNT.load(Ordering::SeqCst), 4);
+
+    // TC4xx MMIO roundtrip
+    let mut tc4_src_word = 0u32;
+    let tc4_src = ir::SrcReg::new(&mut tc4_src_word as *mut u32 as usize);
+    unsafe {{
+        ir::tc4xx::init_for_vm(tc4_src, ir::tc4xx::Tos::Cpu2, 3, 15);
+        ir::tc4xx::enable(tc4_src);
+        assert!(ir::tc4xx::is_enabled(tc4_src));
+        let raw = core::ptr::read_volatile(tc4_src.as_ptr());
+        assert_eq!(ir::tc4xx::decode_priority(raw), 15);
+        assert_eq!(ir::tc4xx::decode_tos(raw), Some(ir::tc4xx::Tos::Cpu2));
+        assert_eq!(ir::tc4xx::decode_vm(raw), 3);
+        ir::tc4xx::disable(tc4_src);
+        assert!(!ir::tc4xx::is_enabled(tc4_src));
+    }}
+}}
+"#
+    );
+    fs::write(&bin_src, runtime_harness).expect("write tricore_ir_runtime.rs");
+
+    let compile = Command::new("rustc")
+        .args(["--edition=2024", "-o"])
+        .arg(&bin_exe)
+        .arg(&bin_src)
+        .output()
+        .expect("compile tricore_ir_runtime.rs");
+    assert!(
+        compile.status.success(),
+        "TriCore IR runtime test failed to compile:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let run = Command::new(&bin_exe)
+        .output()
+        .expect("execute tricore_ir_runtime");
+    assert!(
+        run.status.success(),
+        "TriCore IR runtime test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn rh850_intc_module_compiles_with_deny_docs_clippy_and_passes_mmio_and_macro_tests() {
+    let root = repo_root();
+    let intc_src = fs::read_to_string(root.join("crates/rustauto-rh850/src/intc.rs"))
+        .expect("read crates/rustauto-rh850/src/intc.rs");
+    let smp_src = fs::read_to_string(root.join("crates/rustauto-rh850/src/smp.rs"))
+        .expect("read crates/rustauto-rh850/src/smp.rs");
+
+    // 1. Verify intc.rs compiles cleanly under #![no_std], #![deny(missing_docs)],
+    //    #![deny(clippy::missing_safety_doc)], and -D warnings (rustc + clippy-driver).
+    let tmp = TempDir::new("rh850_intc_check");
+    let lib_src = tmp.path.join("rh850_intc_check.rs");
+    let lib_rlib = tmp.path.join("librh850_intc_check.rlib");
+    let lib_harness = format!(
+        "#![no_std]\n\
+         #![deny(missing_docs)]\n\
+         #![deny(clippy::missing_safety_doc)]\n\
+         //! Host compile & lint harness for `rustauto-rh850::intc`.\n\
+         /// Minimal SR constants.\n\
+         pub mod sr {{ /// Packed descriptors.\n pub mod id {{ /// PEID.\n pub const PEID: u16 = 0x0200; }} }}\n\
+         /// Mock `read_sr`.\n\
+         /// # Safety\n\
+         /// Host mock.\n\
+         pub unsafe fn read_sr<const REG: u16>() -> u32 {{ 0 }}\n\
+         /// Mock `syncm`.\n\
+         pub fn syncm() {{}}\n\
+         /// Mock `syncp`.\n\
+         pub fn syncp() {{}}\n\
+         pub mod smp {{\n{smp_src}\n}}\n\
+         pub mod intc {{\n{intc_src}\n}}\n"
+    );
+    fs::write(&lib_src, &lib_harness).expect("write rh850_intc_check.rs");
+
+    let rustc_lib = Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--crate-name=rh850_intc_check",
+            "--crate-type=lib",
+            "-D",
+            "warnings",
+            "-o",
+        ])
+        .arg(&lib_rlib)
+        .arg(&lib_src)
+        .output()
+        .expect("run rustc on RH850 INTC harness");
+    assert!(
+        rustc_lib.status.success(),
+        "RH850 INTC module failed #![no_std]/missing_docs check:\n{}",
+        String::from_utf8_lossy(&rustc_lib.stderr)
+    );
+
+    if clippy_driver_available() {
+        let clippy_lib = Command::new("clippy-driver")
+            .args([
+                "--edition=2024",
+                "--crate-name=rh850_intc_check",
+                "--crate-type=lib",
+                "-D",
+                "warnings",
+                "-o",
+            ])
+            .arg(&lib_rlib)
+            .arg(&lib_src)
+            .output()
+            .expect("run clippy-driver on RH850 INTC harness");
+        assert!(
+            clippy_lib.status.success(),
+            "RH850 INTC module failed clippy check:\n{}",
+            String::from_utf8_lossy(&clippy_lib.stderr)
+        );
+    }
+
+    // 2. Runtime harness testing INTC1/INTC2 address routing, EIC/EIBD encoding,
+    //    volatile MMIO + syncm/syncp barriers, table-reference software request ->
+    //    .eiint_table dispatch -> clear -> return, and `rh850_eiint_vector!` macro expansion.
+    let intc_capture = intc_src.replace("core::arch::global_asm!", "capture_global_asm!");
+    let bin_src = tmp.path.join("rh850_intc_runtime.rs");
+    let bin_exe = tmp.path.join("rh850_intc_runtime");
+    let runtime_harness = format!(
+        r#"
+use std::sync::atomic::{{AtomicUsize, Ordering}};
+
+static SYNCM_COUNT: AtomicUsize = AtomicUsize::new(0);
+static SYNCP_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+macro_rules! capture_global_asm {{
+    ($asm:expr , handler = sym $h:path $(,)?) => {{
+        const _: &str = $asm;
+    }};
+}}
+
+pub mod sr {{
+    pub mod id {{
+        pub const PEID: u16 = 0x0200;
+    }}
+}}
+
+pub unsafe fn read_sr<const REG: u16>() -> u32 {{
+    0
+}}
+
+pub fn syncm() {{
+    SYNCM_COUNT.fetch_add(1, Ordering::SeqCst);
+}}
+
+pub fn syncp() {{
+    SYNCP_COUNT.fetch_add(1, Ordering::SeqCst);
+}}
+
+pub mod smp {{
+{smp_src}
+}}
+
+pub mod intc {{
+{intc_capture}
+}}
+
+static EIINT_HITS: AtomicUsize = AtomicUsize::new(0);
+static mut MOCK_EIC: u16 = 0x0080; // masked after reset
+
+extern "C" fn ch32_eiint_handler() {{
+    EIINT_HITS.fetch_add(1, Ordering::SeqCst);
+    let eic_addr = core::ptr::addr_of_mut!(MOCK_EIC) as usize;
+    unsafe {{ intc::clear_pending_at(eic_addr) }};
+}}
+
+rh850_eiint_vector!(32 => ch32_eiint_handler);
+
+fn main() {{
+    // Address routing for INTC1 (0..=31) and INTC2 (32..=1023)
+    assert!(intc::is_intc1_channel(0));
+    assert!(intc::is_intc1_channel(31));
+    assert!(!intc::is_intc1_channel(32));
+    assert!(intc::is_intc2_channel(32));
+    assert!(intc::is_intc2_channel(1023));
+
+    assert_eq!(intc::eic_addr(0), 0xFFFC_0000);
+    assert_eq!(intc::eic_addr(31), 0xFFFC_003E);
+    assert_eq!(intc::eic_addr(32), 0xFFF8_0040);
+    assert_eq!(intc::eic_addr(1023), 0xFFF8_07FE);
+    assert_eq!(intc::intc1_pe_eic_addr(smp::PeId::Pe1, 5), 0xFFFC_800A);
+    assert_eq!(intc::eibd_addr(0), 0xFFFC_0100);
+    assert_eq!(intc::eibd_addr(32), 0xFFF8_2080);
+
+    // Bitfield encode/decode
+    let eic = intc::encode_eic(3, intc::VectorMode::TableReference, false);
+    assert_eq!(intc::decode_priority(eic), 3);
+    assert_eq!(intc::decode_vector_mode(eic), intc::VectorMode::TableReference);
+    assert!(!intc::is_masked_raw(eic));
+    assert!(!intc::is_pending_raw(eic));
+
+    let eibd_host = intc::encode_eibd(smp::PeId::Pe1);
+    assert_eq!(intc::decode_eibd_pe(eibd_host), Some(smp::PeId::Pe1));
+    assert_eq!(eibd_host & intc::EIBD_GM_MASK, 0);
+    let eibd_guest = intc::encode_eibd_guest(smp::PeId::Pe2, 4);
+    assert_eq!(intc::decode_eibd_pe(eibd_guest), Some(smp::PeId::Pe2));
+    assert_ne!(eibd_guest & intc::EIBD_GM_MASK, 0);
+    assert_eq!((eibd_guest & intc::EIBD_GPID_MASK) >> intc::EIBD_GPID_SHIFT, 4);
+
+    // Volatile MMIO + syncm/syncp + table-reference dispatch simulation
+    let eic_addr = core::ptr::addr_of_mut!(MOCK_EIC) as usize;
+    let mut mock_eibd = 0u32;
+    let eibd_addr = &mut mock_eibd as *mut u32 as usize;
+
+    // Mock 512-byte aligned .eiint_table[32] -> ch32_eiint_handler
+    let mut eiint_table: [Option<extern "C" fn()>; 64] = [None; 64];
+    eiint_table[32] = Some(ch32_eiint_handler);
+
+    SYNCM_COUNT.store(0, Ordering::SeqCst);
+    SYNCP_COUNT.store(0, Ordering::SeqCst);
+    unsafe {{
+        intc::disable_at(eic_addr);
+        assert!(intc::is_masked_at(eic_addr));
+        intc::bind_pe_at(eibd_addr, smp::PeId::Pe1);
+        assert_eq!(intc::decode_eibd_pe(intc::read_eibd_at(eibd_addr)), Some(smp::PeId::Pe1));
+        intc::configure_at(eic_addr, 4, intc::VectorMode::TableReference, false);
+        assert!(!intc::is_masked_at(eic_addr));
+        assert_eq!(intc::decode_vector_mode(core::ptr::read_volatile(eic_addr as *const u16)), intc::VectorMode::TableReference);
+        intc::set_pending_at(eic_addr);
+        assert!(intc::is_pending_at(eic_addr));
+
+        // Hardware table-reference dispatch when EITB=1, EIMK=0, EIRF=1
+        let raw = core::ptr::read_volatile(eic_addr as *const u16);
+        assert_eq!(intc::decode_vector_mode(raw), intc::VectorMode::TableReference);
+        assert!(!intc::is_masked_raw(raw));
+        assert!(intc::is_pending_raw(raw));
+        (eiint_table[32].expect("channel 32 registered"))();
+        assert!(!intc::is_pending_at(eic_addr));
+    }}
+    assert_eq!(EIINT_HITS.load(Ordering::SeqCst), 1);
+    assert_eq!(SYNCM_COUNT.load(Ordering::SeqCst), 5);
+    assert_eq!(SYNCP_COUNT.load(Ordering::SeqCst), 5);
+}}
+"#
+    );
+    fs::write(&bin_src, runtime_harness).expect("write rh850_intc_runtime.rs");
+
+    let compile = Command::new("rustc")
+        .args(["--edition=2024", "-o"])
+        .arg(&bin_exe)
+        .arg(&bin_src)
+        .output()
+        .expect("compile rh850_intc_runtime.rs");
+    assert!(
+        compile.status.success(),
+        "RH850 INTC runtime test failed to compile:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let run = Command::new(&bin_exe)
+        .output()
+        .expect("execute rh850_intc_runtime");
+    assert!(
+        run.status.success(),
+        "RH850 INTC runtime test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}

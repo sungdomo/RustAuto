@@ -57,7 +57,8 @@ _start:
 	ldsr r0, 29, 0		/* FEWR */
 	mov _reset_vector, r6
 	ldsr r6, 3, 1		/* EBASE */
-	ldsr r0, 4, 1		/* INTBP */
+	mov __EIINT_TABLE, r6
+	ldsr r6, 4, 1		/* INTBP */
 	synci
 
 	/* Zero-initialize .bss and .sbss only (preserve .hil_mailbox and .data). */

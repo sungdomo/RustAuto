@@ -22,7 +22,12 @@ SECTIONS
   .vectortable 0xFE000000 : ALIGN(512)
   {
     KEEP(*(.vectortable))
-    KEEP(*(.eiint_table))
+  } > CLUSTER_RAM
+
+  .eiint_table : ALIGN(512)
+  {
+    __EIINT_TABLE = .;
+    KEEP(*(.eiint_table .eiint_table.*))
   } > CLUSTER_RAM
 
   .text : ALIGN(4)

@@ -10,6 +10,7 @@
 pub mod bringup;
 pub mod clock;
 pub mod endinit;
+pub mod ir;
 pub mod smp;
 pub mod watchdog;
 

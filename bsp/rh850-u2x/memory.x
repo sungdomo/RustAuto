@@ -39,7 +39,12 @@ SECTIONS
   .vectortable 0x00000000 : ALIGN(512)
   {
     KEEP(*(.vectortable))
-    KEEP(*(.eiint_table))
+  } > CFLASH
+
+  .eiint_table : ALIGN(512)
+  {
+    __EIINT_TABLE = .;
+    KEEP(*(.eiint_table .eiint_table.*))
   } > CFLASH
 
   .text : ALIGN(4)

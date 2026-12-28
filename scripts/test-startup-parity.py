@@ -388,6 +388,26 @@ def verify_static_contracts(root: Path) -> None:
                 assert "> UCB_BMHD0_ORIG" in cleaned, (
                     f"{spec['path']}: .bmhd_0 must be placed in UCB_BMHD0_ORIG"
                 )
+                for core in range(1, 6):
+                    assert f".traptab_tc{core}" in cleaned, (
+                        f"{spec['path']}: missing per-core .traptab_tc{core} section"
+                    )
+                    assert f".inttab_tc{core}" in cleaned, (
+                        f"{spec['path']}: missing per-core .inttab_tc{core} section"
+                    )
+                    assert f"PROVIDE(__TRAPTAB_CPU{core}" in cleaned, (
+                        f"{spec['path']}: missing fallback PROVIDE(__TRAPTAB_CPU{core} ...)"
+                    )
+                    assert f"PROVIDE(__INTTAB_CPU{core}" in cleaned, (
+                        f"{spec['path']}: missing fallback PROVIDE(__INTTAB_CPU{core} ...)"
+                    )
+                    if "tc4xx" in spec["path"]:
+                        assert f".hvtab_tc{core}" in cleaned, (
+                            f"{spec['path']}: missing per-core .hvtab_tc{core} section"
+                        )
+                        assert f"PROVIDE(__HVTAB_CPU{core}" in cleaned, (
+                            f"{spec['path']}: missing fallback PROVIDE(__HVTAB_CPU{core} ...)"
+                        )
             for sym in (
                 "_SMALL_DATA_",
                 "_SMALL_DATA2_",
@@ -401,6 +421,13 @@ def verify_static_contracts(root: Path) -> None:
                 "__SBSS4_END",
             ):
                 assert sym in cleaned, f"{spec['path']}: missing required symbol {sym}"
+        elif spec["arch"] == "rh850":
+            assert re.search(r"\.eiint_table\s*:\s*ALIGN\s*\(\s*512\s*\)", cleaned), (
+                f"{spec['path']}: missing 512-byte-aligned .eiint_table section"
+            )
+            assert "__EIINT_TABLE" in cleaned, (
+                f"{spec['path']}: missing __EIINT_TABLE base symbol"
+            )
 
     # 2. Verify shared TriCore startup include and all 5 TriCore startup assemblies.
     tc_inc = root / "bsp/common/tricore_startup.inc"
@@ -452,6 +479,9 @@ def verify_static_contracts(root: Path) -> None:
             assert '.include "bsp/common/tricore_traptab.inc"' in src, (
                 f"{rel_path}: must include bsp/common/tricore_traptab.inc"
             )
+            assert '.include "bsp/common/tricore_inttab.inc"' in src, (
+                f"{rel_path}: must include bsp/common/tricore_inttab.inc"
+            )
             for req in (
                 "mfcr d15, 0xFE1C",
                 "tricore_set_isp",
@@ -494,6 +524,17 @@ def verify_static_contracts(root: Path) -> None:
                     f"{rel_path}: {start_lbl} must call _rustauto_secondary_watchdog_init "
                     f"with core ID {core_idx} before {call_main}"
                 )
+            for core in range(6):
+                if "tc4xx" in rel_path:
+                    assert (
+                        f"tricore_init_vectors_tc4xx __TRAPTAB_CPU{core}, __INTTAB_CPU{core}, __HVTAB_CPU{core}"
+                        in src
+                    ), f"{rel_path}: missing per-core TC4xx vector init for CPU{core}"
+                else:
+                    assert (
+                        f"tricore_init_vectors_tc3xx __TRAPTAB_CPU{core}, __INTTAB_CPU{core}"
+                        in src
+                    ), f"{rel_path}: missing per-core TC3xx vector init for CPU{core}"
             if "tc4xx" in rel_path:
                 assert ".set TRICORE_TC18, 1" in src, (
                     f"{rel_path}: missing .set TRICORE_TC18, 1 before tricore_traptab.inc"
@@ -508,6 +549,9 @@ def verify_static_contracts(root: Path) -> None:
         else:
             assert '.include "bsp/common/tricore_traptab.inc"' not in src, (
                 f"{rel_path}: RAM-HIL/QEMU/CRT0 startup must not include tricore_traptab.inc"
+            )
+            assert '.include "bsp/common/tricore_inttab.inc"' not in src, (
+                f"{rel_path}: RAM-HIL/QEMU/CRT0 startup must not include tricore_inttab.inc"
             )
         if has_debug_halt:
             assert re.search(r"^_halt:\s*\n\s*debug\s*\n\s*j\s+_halt\b", src, re.M), (
@@ -567,6 +611,27 @@ def verify_static_contracts(root: Path) -> None:
                 f"tricore_traptab.inc: {handler} must load class {idx} into d14, execute debug, "
                 f"and jump to {default_target}"
             )
+
+    # 2b-ii. Verify shared TriCore default weak interrupt vector table include (.inttab_tc0).
+    tc_int_inc = root / "bsp/common/tricore_inttab.inc"
+    assert tc_int_inc.is_file(), "Missing bsp/common/tricore_inttab.inc"
+    tc_int_txt = tc_int_inc.read_text(encoding="utf-8")
+    for req in (
+        '.section .inttab_tc0,"ax",@progbits',
+        ".p2align 13",
+        ".p2align 5",
+        ".weak _default_int_handler",
+        "_tricore_int_tc0_prio",
+    ):
+        assert req in tc_int_txt, f"bsp/common/tricore_inttab.inc missing: {req}"
+    assert not re.search(r"^\s*\.globl\s+_default_int_handler\b", tc_int_txt, re.M), (
+        "tricore_inttab.inc: _default_int_handler must not be .globl"
+    )
+    assert re.search(
+        r"^_default_int_handler:\s*\n\s*debug\s*\n\s*j\s+_default_int_handler\b",
+        tc_int_txt,
+        re.M,
+    ), "tricore_inttab.inc: _default_int_handler must emit debug before j _default_int_handler"
 
     # 2c. Verify TriCore debug scripts (TRACE32, VS Code launch.json, GDB .gdbinit).
     tc_debug_expectations = (
@@ -635,11 +700,27 @@ def verify_static_contracts(root: Path) -> None:
         assert re.search(rf"^{re.escape(handler)}:\s*$", rh_inc_txt, re.M), (
             f"rh850_vectors.inc: missing default label {handler}:"
         )
+    for req in (
+        '.section .eiint_table,"a",@progbits',
+        ".p2align 9",
+        ".weak _default_eiint_handler",
+        "_eiint_ch\\ch\\()_handler",
+    ):
+        assert req in rh_inc_txt, f"bsp/common/rh850_vectors.inc missing: {req}"
 
     # 3b. Verify shared RH850 startup include and all 3 RH850 startup assemblies.
     rh_startup_inc = root / "bsp/common/rh850_startup.inc"
     assert rh_startup_inc.is_file(), "Missing bsp/common/rh850_startup.inc"
     rh_startup_txt = rh_startup_inc.read_text(encoding="utf-8")
+    assert "mov __EIINT_TABLE, r6" in rh_startup_txt, (
+        "bsp/common/rh850_startup.inc must load __EIINT_TABLE into r6 for INTBP"
+    )
+    assert "ldsr r6, 4, 1" in rh_startup_txt, (
+        "bsp/common/rh850_startup.inc must write r6 to INTBP (SR4, 1)"
+    )
+    assert "ldsr r0, 4, 1" not in rh_startup_txt, (
+        "bsp/common/rh850_startup.inc must not zero INTBP (SR4, 1)"
+    )
     for required in (
         ".macro rh850_init_lockstep_regs",
         ".macro rh850_zero_local_ram_ecc",
@@ -698,6 +779,12 @@ def verify_static_contracts(root: Path) -> None:
             )
             assert "__BSS_BEGIN" in src and "__BSS_END" in src, (
                 f"{rel_path}: missing RAM-HIL .bss zeroing"
+            )
+            assert "mov __EIINT_TABLE, r6" in src and "ldsr r6, 4, 1" in src, (
+                f"{rel_path}: RAM-HIL startup must load __EIINT_TABLE into INTBP (SR4, 1)"
+            )
+            assert "ldsr r0, 4, 1" not in src, (
+                f"{rel_path}: RAM-HIL startup must not zero INTBP (SR4, 1)"
             )
 
         if rel_path == "bsp/rh850-u2x/start.s":
@@ -917,6 +1004,36 @@ def run_self_test() -> None:
                 "bsp/tricore-tc3xx/.gdbinit",
                 "info registers d2 d14 d15 ",
                 "info registers d2 d15 ",
+            ),
+            (
+                "drop_tc3xx_inttab_fallback",
+                "bsp/tricore-tc3xx/memory.x",
+                "PROVIDE(__INTTAB_CPU1 = (SIZEOF(.inttab_tc1) > 0) ? ADDR(.inttab_tc1) : __INTTAB_CPU0);",
+                "",
+            ),
+            (
+                "drop_tc3xx_inttab_include",
+                "bsp/tricore-tc3xx/start.s",
+                '.include "bsp/common/tricore_inttab.inc"',
+                "",
+            ),
+            (
+                "zero_rh850_intbp",
+                "bsp/common/rh850_startup.inc",
+                "mov __EIINT_TABLE, r6\n\tldsr r6, 4, 1",
+                "ldsr r0, 4, 1",
+            ),
+            (
+                "zero_rh850_ram_intbp",
+                "bsp/rh850-u2x/start_ram.s",
+                "mov __EIINT_TABLE, r6\n\tldsr r6, 4, 1",
+                "ldsr r0, 4, 1",
+            ),
+            (
+                "drop_rh850_eiint_table_sym",
+                "bsp/rh850-u2x/memory.x",
+                "__EIINT_TABLE = .;",
+                "",
             ),
         ]
 

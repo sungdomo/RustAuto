@@ -72,14 +72,76 @@ SECTIONS
   .traptab_tc0 (0x80000100) : ALIGN(256)
   {
     __TRAPTAB_CPU0 = .;
-    KEEP(*(.traptab_tc0 .traptab*))
+    KEEP(*(.traptab_tc0 .traptab_tc0.* .traptab))
   } > PFLASH0
+
+  .traptab_tc1 : ALIGN(256)
+  {
+    KEEP(*(.traptab_tc1 .traptab_tc1.*))
+  } > PFLASH0
+
+  .traptab_tc2 : ALIGN(256)
+  {
+    KEEP(*(.traptab_tc2 .traptab_tc2.*))
+  } > PFLASH0
+
+  .traptab_tc3 : ALIGN(256)
+  {
+    KEEP(*(.traptab_tc3 .traptab_tc3.*))
+  } > PFLASH0
+
+  .traptab_tc4 : ALIGN(256)
+  {
+    KEEP(*(.traptab_tc4 .traptab_tc4.*))
+  } > PFLASH0
+
+  .traptab_tc5 : ALIGN(256)
+  {
+    KEEP(*(.traptab_tc5 .traptab_tc5.*))
+  } > PFLASH0
+
+  PROVIDE(__TRAPTAB_CPU1 = (SIZEOF(.traptab_tc1) > 0) ? ADDR(.traptab_tc1) : __TRAPTAB_CPU0);
+  PROVIDE(__TRAPTAB_CPU2 = (SIZEOF(.traptab_tc2) > 0) ? ADDR(.traptab_tc2) : __TRAPTAB_CPU0);
+  PROVIDE(__TRAPTAB_CPU3 = (SIZEOF(.traptab_tc3) > 0) ? ADDR(.traptab_tc3) : __TRAPTAB_CPU0);
+  PROVIDE(__TRAPTAB_CPU4 = (SIZEOF(.traptab_tc4) > 0) ? ADDR(.traptab_tc4) : __TRAPTAB_CPU0);
+  PROVIDE(__TRAPTAB_CPU5 = (SIZEOF(.traptab_tc5) > 0) ? ADDR(.traptab_tc5) : __TRAPTAB_CPU0);
 
   .inttab_tc0 (0x80002000) : ALIGN(8192)
   {
     __INTTAB_CPU0 = .;
-    KEEP(*(.inttab_tc0 .inttab*))
+    KEEP(*(.inttab_tc0 .inttab_tc0.* .inttab))
   } > PFLASH0
+
+  .inttab_tc1 : ALIGN(8192)
+  {
+    KEEP(*(.inttab_tc1 .inttab_tc1.*))
+  } > PFLASH0
+
+  .inttab_tc2 : ALIGN(8192)
+  {
+    KEEP(*(.inttab_tc2 .inttab_tc2.*))
+  } > PFLASH0
+
+  .inttab_tc3 : ALIGN(8192)
+  {
+    KEEP(*(.inttab_tc3 .inttab_tc3.*))
+  } > PFLASH0
+
+  .inttab_tc4 : ALIGN(8192)
+  {
+    KEEP(*(.inttab_tc4 .inttab_tc4.*))
+  } > PFLASH0
+
+  .inttab_tc5 : ALIGN(8192)
+  {
+    KEEP(*(.inttab_tc5 .inttab_tc5.*))
+  } > PFLASH0
+
+  PROVIDE(__INTTAB_CPU1 = (SIZEOF(.inttab_tc1) > 0) ? ADDR(.inttab_tc1) : __INTTAB_CPU0);
+  PROVIDE(__INTTAB_CPU2 = (SIZEOF(.inttab_tc2) > 0) ? ADDR(.inttab_tc2) : __INTTAB_CPU0);
+  PROVIDE(__INTTAB_CPU3 = (SIZEOF(.inttab_tc3) > 0) ? ADDR(.inttab_tc3) : __INTTAB_CPU0);
+  PROVIDE(__INTTAB_CPU4 = (SIZEOF(.inttab_tc4) > 0) ? ADDR(.inttab_tc4) : __INTTAB_CPU0);
+  PROVIDE(__INTTAB_CPU5 = (SIZEOF(.inttab_tc5) > 0) ? ADDR(.inttab_tc5) : __INTTAB_CPU0);
 
   .text : ALIGN(4)
   {

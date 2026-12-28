@@ -148,3 +148,101 @@ _eiint15_handler:
 _default_exception_handler:
 	halt
 	jr _default_exception_handler
+
+	.weak _default_eiint_handler
+	.p2align 2
+_default_eiint_handler:
+	jr _default_exception_handler
+
+/* Default weak channel-indexed EIINT table (.eiint_table, CC-RH EIINTTBL equivalent).
+ *
+ * 1024 32-bit handler addresses (channels 0..=1023: INTC1 0..=31 + INTC2 32..=1023),
+ * 512-byte aligned (.p2align 9) as required by INTBP (SR4, 1) table-reference mode.
+ * Override individual channels via `rustauto_rh850::rh850_eiint_vector!` or strong
+ * `_eiint_ch<N>_handler` symbols.
+ */
+.macro _rh850_eiint_weak ch
+	.weak _eiint_ch\ch\()_handler
+.endm
+
+.macro _rh850_eiint_label ch
+_eiint_ch\ch\()_handler:
+.endm
+
+.macro _rh850_eiint_entry ch
+	.long _eiint_ch\ch\()_handler
+.endm
+
+.macro _rh850_eiint_row10 pfx, op
+	\op \pfx\()0
+	\op \pfx\()1
+	\op \pfx\()2
+	\op \pfx\()3
+	\op \pfx\()4
+	\op \pfx\()5
+	\op \pfx\()6
+	\op \pfx\()7
+	\op \pfx\()8
+	\op \pfx\()9
+.endm
+
+.macro _rh850_eiint_row100 pfx, op
+	_rh850_eiint_row10 \pfx\()0, \op
+	_rh850_eiint_row10 \pfx\()1, \op
+	_rh850_eiint_row10 \pfx\()2, \op
+	_rh850_eiint_row10 \pfx\()3, \op
+	_rh850_eiint_row10 \pfx\()4, \op
+	_rh850_eiint_row10 \pfx\()5, \op
+	_rh850_eiint_row10 \pfx\()6, \op
+	_rh850_eiint_row10 \pfx\()7, \op
+	_rh850_eiint_row10 \pfx\()8, \op
+	_rh850_eiint_row10 \pfx\()9, \op
+.endm
+
+.macro _rh850_eiint_all1024 op
+	\op 0
+	\op 1
+	\op 2
+	\op 3
+	\op 4
+	\op 5
+	\op 6
+	\op 7
+	\op 8
+	\op 9
+	_rh850_eiint_row10 1, \op
+	_rh850_eiint_row10 2, \op
+	_rh850_eiint_row10 3, \op
+	_rh850_eiint_row10 4, \op
+	_rh850_eiint_row10 5, \op
+	_rh850_eiint_row10 6, \op
+	_rh850_eiint_row10 7, \op
+	_rh850_eiint_row10 8, \op
+	_rh850_eiint_row10 9, \op
+	_rh850_eiint_row100 1, \op
+	_rh850_eiint_row100 2, \op
+	_rh850_eiint_row100 3, \op
+	_rh850_eiint_row100 4, \op
+	_rh850_eiint_row100 5, \op
+	_rh850_eiint_row100 6, \op
+	_rh850_eiint_row100 7, \op
+	_rh850_eiint_row100 8, \op
+	_rh850_eiint_row100 9, \op
+	_rh850_eiint_row10 100, \op
+	_rh850_eiint_row10 101, \op
+	\op 1020
+	\op 1021
+	\op 1022
+	\op 1023
+.endm
+
+	_rh850_eiint_all1024 _rh850_eiint_weak
+
+	.p2align 2
+	_rh850_eiint_all1024 _rh850_eiint_label
+	jr _default_eiint_handler
+
+	.section .eiint_table,"a",@progbits
+	.p2align 9
+_rh850_eiint_table:
+	_rh850_eiint_all1024 _rh850_eiint_entry
