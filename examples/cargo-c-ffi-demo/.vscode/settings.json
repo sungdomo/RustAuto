@@ -7,9 +7,10 @@
     "--offline"
   ],
   "rust-analyzer.procMacro.enable": true,
-  "clangd.path": "${env:HOME}/.local/rustauto/current/bin/clangd",
+  "clangd.path": "clangd",
   "clangd.arguments": [
     "--background-index",
-    "--query-driver=${env:HOME}/.local/rustauto/current/bin/clang*"
+    "--compile-commands-dir=${workspaceFolder}/target/rustauto",
+    "--query-driver=${env:RUSTAUTO_TOOLCHAIN_DIR}/bin/clang*,**/bin/clang*"
   ]
 }

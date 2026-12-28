@@ -472,6 +472,7 @@ fn main() -> Result<(), Box<dyn Error>> {{
         .cpp_file("csrc/native_cpp.cpp")
         .include("csrc")
         .header("csrc/native.h")
+        .export_compile_commands(true)
         .compile("native_drivers")?;
 
     match tc
@@ -1022,25 +1023,12 @@ fn panic(_info: &PanicInfo) -> ! {
 "#
 }
 
-pub fn render_clangd(target: &CatalogTarget, cpu: &str, template: TemplateKind) -> String {
-    let mut out = String::from("CompileFlags:\n");
-    if template == TemplateKind::CmakeCpp {
-        out.push_str("  CompilationDatabase: build\n");
-    }
-    out.push_str("  Add:\n");
-    out.push_str(&format!("    - --target={}\n", target.llvm_target));
-    out.push_str(&format!("    - -mcpu={cpu}\n"));
-    if target.abi == "ccrh" {
-        out.push_str("    - -mabi=ccrh\n");
-    }
-    out.push_str("    - -ffreestanding\n");
-    if template == TemplateKind::CFfi {
-        out.push_str("    - -Wall\n    - -Wextra\n");
-    }
-    out.push_str(
-        "---\nIf:\n  PathMatch: .*\\.cpp\nCompileFlags:\n  Add:\n    - -std=c++17\n    - -fno-exceptions\n    - -fno-rtti\n",
-    );
-    out
+pub fn render_clangd(_target: &CatalogTarget, _cpu: &str, template: TemplateKind) -> String {
+    let db_dir = match template {
+        TemplateKind::CmakeCpp => "build",
+        TemplateKind::CFfi | TemplateKind::NoStd | TemplateKind::Std => "target/rustauto",
+    };
+    format!("CompileFlags:\n  CompilationDatabase: {db_dir}\n")
 }
 
 pub fn render_vscode_settings(
@@ -1093,6 +1081,7 @@ pub fn render_vscode_settings(
   "clangd.path": "{clangd_path}",
   "clangd.arguments": [
     "--background-index",
+    "--compile-commands-dir=${{workspaceFolder}}/target/rustauto",
     "--query-driver={clang_glob}"
   ]
 }}
@@ -1101,9 +1090,15 @@ pub fn render_vscode_settings(
         ),
         TemplateKind::CmakeCpp => format!(
             r#"{{
+  "rust-analyzer.linkedProjects": [
+    "rust_dsp/Cargo.toml"
+  ],
   "rust-analyzer.cargo.target": "{triple}",
   "rust-analyzer.cargo.allTargets": false,
   "rust-analyzer.cargo.extraEnv": {{
+    "RUSTUP_TOOLCHAIN": "{tc}"
+  }},
+  "rust-analyzer.server.extraEnv": {{
     "RUSTUP_TOOLCHAIN": "{tc}"
   }},
   "clangd.path": "{clangd_path}",

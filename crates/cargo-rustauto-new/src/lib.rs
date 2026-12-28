@@ -1393,8 +1393,13 @@ mod tests {
         assert!(!cargo_toml.contains("../../"));
 
         let clangd = fs::read_to_string(dest_prefix.join(".clangd")).unwrap();
-        assert!(clangd.contains("--target=rh850-unknown-none-eabi"));
-        assert!(clangd.contains("-mcpu=rh850g4mh"));
+        assert!(clangd.contains("CompilationDatabase: target/rustauto"));
+        assert!(!clangd.contains("--target="));
+        assert!(!clangd.contains("-mcpu="));
+        assert!(!clangd.contains("-ffreestanding"));
+
+        let build_rs = fs::read_to_string(dest_prefix.join("build.rs")).unwrap();
+        assert!(build_rs.contains(".export_compile_commands(true)"));
 
         // 2. Vendored rustauto-cc
         let dest_vendor = root.join("motor-ctrl-vendored");
@@ -1554,9 +1559,16 @@ mod tests {
         assert!(cmake.contains("dsp-app.elf"));
 
         let clangd = fs::read_to_string(dest_cmake.join(".clangd")).unwrap();
-        assert!(clangd.contains("--target=rh850-unknown-none-ccrh"));
-        assert!(clangd.contains("-mcpu=rh850g4mh-fxu"));
-        assert!(clangd.contains("-mabi=ccrh"));
+        assert!(clangd.contains("CompilationDatabase: build"));
+        assert!(!clangd.contains("--target="));
+        assert!(!clangd.contains("-mcpu="));
+        assert!(!clangd.contains("-mabi="));
+        assert!(!clangd.contains("-ffreestanding"));
+
+        let settings = fs::read_to_string(dest_cmake.join(".vscode/settings.json")).unwrap();
+        assert!(settings.contains("\"rust-analyzer.linkedProjects\""));
+        assert!(settings.contains("\"rust_dsp/Cargo.toml\""));
+        assert!(settings.contains("\"rust-analyzer.server.extraEnv\""));
 
         let launch = fs::read_to_string(dest_cmake.join(".vscode/launch.json")).unwrap();
         assert!(launch.contains("build/dsp-app.elf"));
@@ -2751,7 +2763,8 @@ mod tests {
                         board: Some(board),
                         cpu: None,
                         prefix: Some(prefix.clone()),
-                        rustup_toolchain: "rustauto".to_string(),
+                        rustup_toolchain: Some("rustauto".to_string()),
+                        debuggers: DebuggerSelection::default(),
                         vendor_crates: false,
                         force: false,
                     };
@@ -2857,7 +2870,8 @@ mod tests {
                     board: None,
                     cpu: None,
                     prefix: Some(prefix.clone()),
-                    rustup_toolchain: "rustauto".to_string(),
+                    rustup_toolchain: Some("rustauto".to_string()),
+                    debuggers: DebuggerSelection::default(),
                     vendor_crates: false,
                     force: false,
                 };
@@ -2938,5 +2952,63 @@ mod tests {
             assert_eq!(report.outcome, rustauto_targets::ValidationOutcome::Passed);
             assert_eq!(report.effective_profile, "release");
         }
+    }
+
+    #[test]
+    fn render_clangd_and_vscode_settings_use_compilation_databases_and_link_rust_dsp() {
+        let root = temp_dir("ide_templates");
+        let prefix = make_mock_prefix(&root);
+        let assets = discover_assets(Some(&prefix));
+
+        for (triple, cpu) in [
+            ("tricore-tc162-unknown-none-eabi", "tc37x"),
+            ("tricore-tc18-unknown-none-eabi", "tc49x"),
+            ("rh850-g3m-unknown-none-eabi", "rh850g3m"),
+            ("rh850-g4mh-unknown-none-ccrh", "rh850g4mh"),
+        ] {
+            let target = lookup_target(triple).unwrap();
+
+            let cmake_clangd = templates::render_clangd(target, cpu, TemplateKind::CmakeCpp);
+            assert_eq!(
+                cmake_clangd,
+                "CompileFlags:\n  CompilationDatabase: build\n"
+            );
+            assert!(!cmake_clangd.contains("--target="));
+            assert!(!cmake_clangd.contains("-mcpu="));
+            assert!(!cmake_clangd.contains("-mabi="));
+            assert!(!cmake_clangd.contains("-ffreestanding"));
+
+            let cffi_clangd = templates::render_clangd(target, cpu, TemplateKind::CFfi);
+            assert_eq!(
+                cffi_clangd,
+                "CompileFlags:\n  CompilationDatabase: target/rustauto\n"
+            );
+            assert!(!cffi_clangd.contains("--target="));
+            assert!(!cffi_clangd.contains("-mcpu="));
+
+            let cmake_settings = templates::render_vscode_settings(
+                target,
+                TemplateKind::CmakeCpp,
+                "rustauto-0.4.0",
+                &assets,
+            );
+            assert!(cmake_settings.contains("\"rust-analyzer.linkedProjects\""));
+            assert!(cmake_settings.contains("\"rust_dsp/Cargo.toml\""));
+            assert!(cmake_settings.contains("\"rust-analyzer.server.extraEnv\""));
+            assert!(cmake_settings.contains("\"RUSTUP_TOOLCHAIN\": \"rustauto-0.4.0\""));
+            assert!(cmake_settings.contains("--compile-commands-dir=${workspaceFolder}/build"));
+
+            let cffi_settings = templates::render_vscode_settings(
+                target,
+                TemplateKind::CFfi,
+                "rustauto-0.4.0",
+                &assets,
+            );
+            assert!(
+                cffi_settings.contains("--compile-commands-dir=${workspaceFolder}/target/rustauto")
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

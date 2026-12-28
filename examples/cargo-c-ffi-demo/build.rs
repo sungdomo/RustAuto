@@ -24,6 +24,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .cpp_file("csrc/ctrl_cpp.cpp")
         .include("csrc")
         .header("csrc/mixed_native.h")
+        .export_compile_commands(true)
         .compile("mixed_native")?;
 
     match tc
