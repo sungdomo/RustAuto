@@ -20,12 +20,16 @@ Supported LSL constructs:
       checksum ...;
     }
   - section_layout <space> {
-      group [<name>] (ordered, run_addr = mem:<m>|<addr>,
-          load_addr = mem:<m>, align = <N>, size = <N>, fill [= <N>],
-          reserved, copy, nocopy) {
-        select [[attr]] "<pattern>" | ("<p1>", "<p2>", ...);
+      group [<name>] (ordered, contiguous, priority = <N>,
+          run_addr = mem:<m>|<addr>, load_addr = mem:<m>, align = <N>,
+          size = <N>, fill [= <N>], reserved, copy, nocopy) {
+        select [[attr]] "<pattern>" | ("<p1>", "<p2>", ...) [(attributes = ...)];
         checksum ...;
         group ... { ... }   // recursive nested groups
+      }
+      overlay [<name>] (run_addr = mem:<m>|<addr>, load_addr = mem:<m>,
+          align = <N>, priority = <N>) {
+        group ... { ... }
       }
     }
   - stack <name> (size|min_size = <N[K|M]>, align = <N>, mem = mem:<m>);
@@ -34,7 +38,7 @@ Supported LSL constructs:
   - checksum <name> (algorithm = crc32|crc32c|crc16|..., start = ..., end = ...);
   - entry "<sym>";
 
-Unsupported LSL constructs (e.g. contiguous, priority, unknown directives or
+Unsupported LSL constructs (e.g. compressed copytables, unknown directives or
 checksum algorithms) emit structured file:line diagnostics and fail with a
 non-zero exit code unless --allow-unsupported is specified.
 """
@@ -42,15 +46,22 @@ non-zero exit code unless --allow-unsupported is specified.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+import elf32_util  # noqa: E402
 
 
 @dataclass
@@ -99,6 +110,7 @@ class MemoryRegion:
     origin: int
     size: int
     kind: str = "ram"  # "rom" or "ram"
+    owner_core: str | None = None
 
     @property
     def flags(self) -> str:
@@ -171,6 +183,14 @@ class ChecksumDef:
 
 
 @dataclass
+class SelectRule:
+    pattern: str
+    attr_filter: str | None = None
+    source_file: str = "<input>"
+    source_line: int = 1
+
+
+@dataclass
 class SectionGroup:
     name: str
     run_mem: str | None = None
@@ -178,14 +198,31 @@ class SectionGroup:
     run_addr: int | None = None
     align: int = 4
     ordered: bool = False
+    contiguous: bool = False
+    priority: int | None = None
     reserved: bool = False
     size: int | None = None
     fill: int | None = None
     copy: bool = False
     nocopy: bool = False
-    selects: list[str] = field(default_factory=list)
+    space: str | None = None
+    selects: list[SelectRule] = field(default_factory=list)
     children: list[SectionGroup] = field(default_factory=list)
     selects_before_children: bool = True
+    source_file: str = "<input>"
+    source_line: int = 1
+
+
+@dataclass
+class OverlayBlock:
+    name: str
+    run_mem: str | None = None
+    load_mem: str | None = None
+    run_addr: int | None = None
+    align: int = 4
+    priority: int | None = None
+    space: str | None = None
+    groups: list[SectionGroup] = field(default_factory=list)
     source_file: str = "<input>"
     source_line: int = 1
 
@@ -206,6 +243,8 @@ class LslModel:
     memories: list[MemoryRegion] = field(default_factory=list)
     groups: list[SectionGroup] = field(default_factory=list)
     group_tree: list[SectionGroup] = field(default_factory=list)
+    overlays: list[OverlayBlock] = field(default_factory=list)
+    layout_items: list[SectionGroup | OverlayBlock] = field(default_factory=list)
     specials: list[SpecialBlock] = field(default_factory=list)
     architectures: list[str] = field(default_factory=list)
     processors: dict[str, str | None] = field(default_factory=dict)
@@ -1536,12 +1575,27 @@ def tokenize(
 SUPPORTED_GROUP_ATTRS = frozenset(
     {
         "ordered",
+        "contiguous",
+        "priority",
         "run_addr",
         "load_addr",
         "align",
         "size",
         "reserved",
         "fill",
+        "copy",
+        "nocopy",
+    }
+)
+
+SUPPORTED_OVERLAY_ATTRS = frozenset(
+    {
+        "ordered",
+        "contiguous",
+        "priority",
+        "run_addr",
+        "load_addr",
+        "align",
         "copy",
         "nocopy",
     }
@@ -1858,6 +1912,7 @@ class _LslParser:
         size = 0
         kind = "ram"
         origin: int | None = None
+        mapped_core: str | None = None
 
         while self._peek().kind != "EOF":
             if self._match("PUNCT", "}"):
@@ -1911,6 +1966,10 @@ class _LslParser:
                 for attr_tok, k, v in attrs:
                     if k == "dest" and v:
                         bm_dest = v
+                        if mapped_core is None:
+                            cm = re.search(r"bus:([A-Za-z_][A-Za-z0-9_]*):", v)
+                            if cm:
+                                mapped_core = cm.group(1)
                     elif k == "src_offset" and v:
                         try:
                             bm_src_off = parse_size(v)
@@ -1958,6 +2017,7 @@ class _LslParser:
                     origin=origin if origin is not None else 0,
                     size=size,
                     kind=kind,
+                    owner_core=self._active_core() or mapped_core,
                 )
             )
         elif mem_tok:
@@ -2025,7 +2085,35 @@ class _LslParser:
                 )
             )
 
-    def _parse_group(self, parent: SectionGroup | None = None) -> SectionGroup | None:
+    def _collect_bracket_filter(self) -> str | None:
+        """Consume a balanced `[...]` attribute filter and return its text."""
+        if not (self._peek().kind == "PUNCT" and self._peek().value == "["):
+            return None
+        start_tok = self._next()  # consume '['
+        depth = 1
+        parts: list[str] = []
+        while self._peek().kind != "EOF":
+            tok = self._next()
+            if tok.kind == "PUNCT" and tok.value == "[":
+                depth += 1
+                parts.append(tok.value)
+            elif tok.kind == "PUNCT" and tok.value == "]":
+                depth -= 1
+                if depth == 0:
+                    return "".join(parts).strip()
+                parts.append(tok.value)
+            else:
+                parts.append(tok.value)
+        self._report_error(
+            start_tok, "syntax-error", "Unmatched '[' in select attribute filter"
+        )
+        return "".join(parts).strip()
+
+    def _parse_group(
+        self,
+        parent: SectionGroup | None = None,
+        layout_space: str | None = None,
+    ) -> SectionGroup | None:
         grp_tok = self._next()  # consume 'group'
         if self._peek().kind == "IDENT":
             name = self._next().value
@@ -2041,6 +2129,8 @@ class _LslParser:
         load_mem: str | None = None
         align: int = 4
         ordered = False
+        contiguous = False
+        priority: int | None = None
         reserved = False
         size: int | None = None
         fill: int | None = None
@@ -2057,6 +2147,20 @@ class _LslParser:
                 continue
             if k == "ordered":
                 ordered = True
+            elif k == "contiguous":
+                contiguous = True
+            elif k == "priority":
+                if v is None:
+                    self._report_error(
+                        attr_tok,
+                        "syntax-error",
+                        f"Expected integer value for priority on group '{name}'",
+                    )
+                else:
+                    try:
+                        priority = parse_size(v)
+                    except ValueError as exc:
+                        self._report_error(attr_tok, "syntax-error", str(exc))
             elif k == "reserved":
                 reserved = True
             elif k == "copy":
@@ -2097,7 +2201,10 @@ class _LslParser:
                     self._report_error(attr_tok, "syntax-error", str(exc))
 
         # Inherit placement and attributes from parent group if nested
+        eff_space = layout_space
         if parent is not None:
+            if eff_space is None:
+                eff_space = parent.space
             if run_mem is None and run_addr is None:
                 run_mem = parent.run_mem
             if explicit_nocopy:
@@ -2126,11 +2233,14 @@ class _LslParser:
             run_addr=run_addr,
             align=align,
             ordered=ordered,
+            contiguous=contiguous,
+            priority=priority,
             reserved=reserved,
             size=size,
             fill=fill,
             copy=copy,
             nocopy=nocopy,
+            space=eff_space,
             source_file=grp_tok.file,
             source_line=grp_tok.line,
         )
@@ -2171,7 +2281,7 @@ class _LslParser:
                 if seen_first_item is None:
                     seen_first_item = "child"
                     grp.selects_before_children = False
-                child = self._parse_group(parent=grp)
+                child = self._parse_group(parent=grp, layout_space=eff_space)
                 if child is not None:
                     grp.children.append(child)
                 continue
@@ -2200,19 +2310,22 @@ class _LslParser:
         sel_tok = self._next()  # consume 'select'
 
         # Optional leading TASKING attribute filter: select [r+w] ".data*";
-        if self._peek().kind == "PUNCT" and self._peek().value == "[":
-            self._skip_balanced("[", "]")
+        leading_filter = self._collect_bracket_filter()
 
-        patterns: list[Token] = []
+        patterns: list[tuple[Token, str | None]] = []
         if self._peek().kind == "STRING":
-            patterns.append(self._next())
+            patterns.append((self._next(), leading_filter))
             # Allow optional union '|' or ',' between multiple string patterns
             while self._peek().kind == "PUNCT" and self._peek().value in ("|", ","):
                 self._next()
-                if self._peek().kind == "PUNCT" and self._peek().value == "[":
-                    self._skip_balanced("[", "]")
+                item_filter = self._collect_bracket_filter()
                 if self._peek().kind == "STRING":
-                    patterns.append(self._next())
+                    patterns.append(
+                        (
+                            self._next(),
+                            item_filter if item_filter is not None else leading_filter,
+                        )
+                    )
                 else:
                     self._report_error(
                         self._peek(),
@@ -2222,17 +2335,21 @@ class _LslParser:
                     break
         elif self._peek().kind == "PUNCT" and self._peek().value == "(":
             open_tok = self._next()
+            pending_filter: str | None = None
             while self._peek().kind != "EOF":
                 if self._match("PUNCT", ")"):
                     break
                 if self._peek().kind == "PUNCT" and self._peek().value in (",", "|"):
                     self._next()
+                    pending_filter = None
                     continue
                 if self._peek().kind == "PUNCT" and self._peek().value == "[":
-                    self._skip_balanced("[", "]")
+                    pending_filter = self._collect_bracket_filter()
                     continue
                 if self._peek().kind == "STRING":
-                    patterns.append(self._next())
+                    eff_f = pending_filter if pending_filter is not None else leading_filter
+                    patterns.append((self._next(), eff_f))
+                    pending_filter = None
                     continue
                 self._report_error(
                     self._peek(),
@@ -2253,18 +2370,34 @@ class _LslParser:
             return
 
         # Optional trailing attribute filter: select ".text*" (attributes = rx);
+        trailing_filter: str | None = None
         if self._peek().kind == "PUNCT" and self._peek().value == "(":
-            self._collect_paren_attrs()
+            sel_attrs = self._collect_paren_attrs()
+            for _atok, k, v in sel_attrs:
+                if k.lower() in ("attributes", "attribute") and v is not None:
+                    trailing_filter = v.strip().strip('"')
 
         self._match("PUNCT", ";")
 
-        for pat_tok in patterns:
+        for pat_tok, item_filter in patterns:
             try:
                 pat = _validate_select_pattern(pat_tok.value)
             except ValueError as exc:
                 self._report_error(pat_tok, "syntax-error", str(exc))
                 continue
-            grp.selects.append(pat)
+            combined_filter: str | None
+            if item_filter and trailing_filter:
+                combined_filter = f"{item_filter}+{trailing_filter}"
+            else:
+                combined_filter = item_filter or trailing_filter
+            grp.selects.append(
+                SelectRule(
+                    pattern=pat,
+                    attr_filter=combined_filter,
+                    source_file=pat_tok.file,
+                    source_line=pat_tok.line,
+                )
+            )
 
     def _parse_checksum(self, inherited_mem: str | None = None) -> None:
         cs_tok = self._next()  # consume 'checksum'
@@ -2434,9 +2567,120 @@ class _LslParser:
             grp.run_addr = None  # already transferred to first child if present
         return [*flat_children, grp]
 
+    def _parse_overlay(self, layout_space: str | None = None) -> OverlayBlock | None:
+        ov_tok = self._next()  # consume 'overlay'
+        if self._peek().kind == "IDENT":
+            name = self._next().value
+        else:
+            self._anon_group_counter += 1
+            name = f"overlay_{self._anon_group_counter}"
+
+        attrs = self._collect_paren_attrs()
+
+        run_mem: str | None = None
+        run_addr: int | None = None
+        load_mem: str | None = None
+        align = 4
+        priority: int | None = None
+
+        for attr_tok, k, v in attrs:
+            if k not in SUPPORTED_OVERLAY_ATTRS:
+                self._report_unsupported(
+                    attr_tok,
+                    "unsupported-attr",
+                    f"Unsupported overlay attribute {k!r} on overlay '{name}'",
+                )
+                continue
+            if k == "align" and v is not None:
+                try:
+                    align = parse_size(v)
+                except ValueError as exc:
+                    self._report_error(attr_tok, "syntax-error", str(exc))
+            elif k == "priority":
+                if v is None:
+                    self._report_error(
+                        attr_tok,
+                        "syntax-error",
+                        f"Expected integer value for priority on overlay '{name}'",
+                    )
+                else:
+                    try:
+                        priority = parse_size(v)
+                    except ValueError as exc:
+                        self._report_error(attr_tok, "syntax-error", str(exc))
+            elif k == "run_addr" and v is not None:
+                try:
+                    rm, ra = _parse_mem_ref(v)
+                    run_mem, run_addr = rm, ra
+                except ValueError as exc:
+                    self._report_error(attr_tok, "syntax-error", str(exc))
+            elif k == "load_addr" and v is not None:
+                try:
+                    lm, _ = _parse_mem_ref(v)
+                    load_mem = lm
+                except ValueError as exc:
+                    self._report_error(attr_tok, "syntax-error", str(exc))
+
+        if not self._match("PUNCT", "{"):
+            self._report_error(
+                self._peek(),
+                "syntax-error",
+                f"Expected '{{' to open overlay '{name}'",
+            )
+            self._skip_statement_or_block()
+            return None
+
+        ov = OverlayBlock(
+            name=name,
+            run_mem=run_mem,
+            load_mem=load_mem,
+            run_addr=run_addr,
+            align=align,
+            priority=priority,
+            space=layout_space,
+            source_file=ov_tok.file,
+            source_line=ov_tok.line,
+        )
+
+        # Synthetic parent so child groups inherit overlay run_mem / load_mem / space
+        ov_parent = SectionGroup(
+            name=name,
+            run_mem=run_mem,
+            load_mem=load_mem,
+            align=align,
+            space=layout_space,
+            source_file=ov_tok.file,
+            source_line=ov_tok.line,
+        )
+
+        while self._peek().kind != "EOF":
+            if self._match("PUNCT", "}"):
+                break
+            tok = self._peek()
+            if tok.kind == "PUNCT" and tok.value == ";":
+                self._next()
+                continue
+            if tok.kind == "IDENT" and tok.value == "include":
+                self._parse_include()
+                continue
+            if tok.kind == "IDENT" and tok.value == "group":
+                child = self._parse_group(parent=ov_parent, layout_space=layout_space)
+                if child is not None:
+                    ov.groups.extend(self._flatten_group(child))
+                continue
+            self._report_unsupported(
+                tok,
+                "unsupported-directive",
+                f"Unsupported directive {tok.value!r} inside overlay '{name}'",
+            )
+            self._skip_statement_or_block()
+
+        return ov
+
     def _parse_section_layout(self) -> None:
         self._next()  # consume 'section_layout'
-        # Consume optional space specifier (e.g. :vtc:linear, mpe:vtc:linear) and optional (...)
+        # Capture optional space specifier (e.g. :vtc:linear, :tc0:linear, mpe:tc1:linear)
+        space_parts: list[str] = []
         while self._peek().kind != "EOF" and not (
             self._peek().kind == "PUNCT" and self._peek().value == "{"
         ):
@@ -2446,7 +2690,9 @@ class _LslParser:
                 self._next()
                 return
             else:
-                self._next()
+                space_parts.append(self._next().value)
+
+        layout_space = "".join(space_parts).strip() or None
 
         if not self._match("PUNCT", "{"):
             self._report_error(
@@ -2475,13 +2721,20 @@ class _LslParser:
                 self._next()
                 continue
             if tok.kind == "IDENT" and tok.value == "group":
-                grp = self._parse_group(parent=None)
+                grp = self._parse_group(parent=None, layout_space=layout_space)
                 if grp is not None:
                     self.model.group_tree.append(grp)
+                    self.model.layout_items.append(grp)
                     self.model.groups.extend(self._flatten_group(grp))
                 continue
+            if tok.kind == "IDENT" and tok.value == "overlay":
+                ov = self._parse_overlay(layout_space=layout_space)
+                if ov is not None:
+                    self.model.overlays.append(ov)
+                    self.model.layout_items.append(ov)
+                continue
             if tok.kind == "IDENT" and tok.value in ("stack", "csa", "heap"):
-                self._parse_special()
+                self._parse_special(core_idx=_extract_core_idx(layout_space))
                 continue
             if tok.kind == "IDENT" and tok.value == "checksum":
                 self._parse_checksum()
@@ -2547,11 +2800,20 @@ class _LslParser:
                                         spaces.append(s_clean)
                                 self._match("PUNCT", ";")
                                 continue
+                            self._report_unsupported(
+                                tt,
+                                "unsupported-copytable-option",
+                                f"Unsupported copytable table option {tt.value!r}",
+                            )
                             self._skip_statement_or_block()
                         if sym_name:
                             cfg.tables.append(CopyTableEntry(symbol=sym_name, spaces=spaces))
                     continue
-                # Skip any other unknown copytable attribute cleanly
+                self._report_unsupported(
+                    tok,
+                    "unsupported-copytable-option",
+                    f"Unsupported copytable option {tok.value!r}",
+                )
                 self._next()
                 if self._match("PUNCT", "="):
                     self._collect_expr_until({",", ")"})
@@ -2673,6 +2935,7 @@ class _LslParser:
             source_line=res_tok.line,
         )
         self.model.group_tree.append(grp)
+        self.model.layout_items.append(grp)
         self.model.groups.append(grp)
 
     def _parse_section_setup(self) -> None:
@@ -3028,6 +3291,100 @@ def parse_lsl(
     return parser.model
 
 
+SHF_WRITE = 0x1
+SHF_ALLOC = 0x2
+SHF_EXECINSTR = 0x4
+
+
+@dataclass(frozen=True)
+class ElfObjectSections:
+    path: str
+    basename: str
+    sections: tuple[tuple[str, int], ...]  # (sh_name, sh_flags)
+
+
+def load_elf32_objects(object_paths: Sequence[str | Path]) -> list[ElfObjectSections]:
+    """Load allocatable ELF32 section headers from object files using elf32_util."""
+    expanded: list[Path] = []
+    for raw_p in object_paths:
+        if isinstance(raw_p, str) and "," in raw_p and not Path(raw_p).is_file():
+            for part in raw_p.split(","):
+                part = part.strip()
+                if part:
+                    expanded.append(Path(part))
+        else:
+            expanded.append(Path(raw_p))
+
+    result: list[ElfObjectSections] = []
+    for p in expanded:
+        if not p.is_file():
+            raise ValueError(f"Object file not found for --objects: {p}")
+        elf = elf32_util.Elf32(p.read_bytes(), path=str(p))
+        secs: list[tuple[str, int]] = []
+        for sh in elf.section_headers():
+            if sh.name and (sh.sh_flags & SHF_ALLOC):
+                secs.append((sh.name, sh.sh_flags))
+        result.append(
+            ElfObjectSections(
+                path=str(p),
+                basename=p.name,
+                sections=tuple(secs),
+            )
+        )
+    return result
+
+
+def _parse_attr_filter(expr: str) -> tuple[set[str], set[str]]:
+    """Parse a TASKING select attribute filter (e.g. 'rx', 'r+w', 'r-w', '+r+x-w')."""
+    s = expr.strip().lower()
+    req: set[str] = set()
+    forbid: set[str] = set()
+    negate = False
+    has_explicit_neg = False
+    for ch in s:
+        if ch in " \t+":
+            negate = False
+            continue
+        if ch in "-!":
+            negate = True
+            has_explicit_neg = True
+            continue
+        if ch in "rwx":
+            if negate:
+                forbid.add(ch)
+            else:
+                req.add(ch)
+            negate = False
+        else:
+            # Other TASKING modifiers (e.g. s, i, p, c) do not negate following flags
+            negate = False
+    if not has_explicit_neg and "r" in req:
+        if "w" not in req:
+            forbid.add("w")
+        if "x" not in req:
+            forbid.add("x")
+    return req, forbid
+
+
+def _matches_attr_filter(sh_flags: int, expr: str) -> bool:
+    """Return True if ELF32 sh_flags satisfies TASKING attribute filter expression."""
+    if not (sh_flags & SHF_ALLOC):
+        return False
+    req, forbid = _parse_attr_filter(expr)
+    flag_map = {"r": SHF_ALLOC, "w": SHF_WRITE, "x": SHF_EXECINSTR}
+    for key in req:
+        if not (sh_flags & flag_map[key]):
+            return False
+    for key in forbid:
+        if sh_flags & flag_map[key]:
+            return False
+    return True
+
+
+def _select_rule_pattern(rule: SelectRule | str) -> str:
+    return rule.pattern if isinstance(rule, SelectRule) else rule
+
+
 def _select_to_input_spec(pat: str) -> str:
     arch, obj, sec = _parse_select_parts(pat)
     if arch in (None, "*") and obj in (None, "*"):
@@ -3041,6 +3398,217 @@ def _select_to_input_spec(pat: str) -> str:
     if obj in (None, "*"):
         return f"{arch_spec}:*({sec})"
     return f"{arch_spec}:{obj}({sec})"
+
+
+def _resolve_filtered_select(
+    rule: SelectRule,
+    elf_objects: Sequence[ElfObjectSections],
+) -> list[tuple[str, str]]:
+    """Resolve an attribute-filtered SelectRule against loaded ELF32 objects.
+
+    Returns deduplicated list of (gnu_input_spec, section_name).
+    """
+    assert rule.attr_filter is not None
+    _arch_pat, obj_pat, sec_pat = _parse_select_parts(rule.pattern)
+    basename_counts: dict[str, int] = {}
+    for obj in elf_objects:
+        basename_counts[obj.basename] = basename_counts.get(obj.basename, 0) + 1
+
+    matched: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for obj in elf_objects:
+        if obj_pat not in (None, "*"):
+            assert obj_pat is not None
+            if not (
+                fnmatch.fnmatchcase(obj.basename, obj_pat)
+                or fnmatch.fnmatchcase(obj.path, obj_pat)
+            ):
+                continue
+        obj_spec = (
+            f"*{obj.basename}"
+            if basename_counts[obj.basename] == 1 and _SELECT_ATOM_RE.fullmatch(obj.basename)
+            else obj.path
+        )
+        for sec_name, sh_flags in obj.sections:
+            if not fnmatch.fnmatchcase(sec_name, sec_pat):
+                continue
+            if not _matches_attr_filter(sh_flags, rule.attr_filter):
+                continue
+            if not _SELECT_ATOM_RE.fullmatch(sec_name):
+                raise ValueError(
+                    f"Unsafe ELF section name {sec_name!r} in {obj.path!r}"
+                )
+            spec = f"{obj_spec}({sec_name})"
+            key = (spec, sec_name)
+            if key not in seen:
+                seen.add(key)
+                matched.append(key)
+    return matched
+
+
+def _normalize_space(sp: str | None) -> str | None:
+    if not sp:
+        return None
+    cleaned = sp.strip().lower()
+    if not cleaned:
+        return None
+    parts = cleaned.split(":")
+    if len(parts) == 3 and parts[0]:
+        # Strip processor prefix: mpe:tc0:linear -> :tc0:linear
+        return f":{parts[1]}:{parts[2]}"
+    if len(parts) == 2 and parts[0]:
+        return f":{parts[0]}:{parts[1]}"
+    return cleaned
+
+
+def _space_core_name(norm_sp: str | None) -> str | None:
+    if not norm_sp:
+        return None
+    parts = [p for p in norm_sp.split(":") if p]
+    return parts[0] if parts else None
+
+
+def _infer_section_owner(
+    grp: SectionGroup,
+    run_mem: str | None,
+    mem_by_name: Mapping[str, MemoryRegion],
+) -> tuple[str | None, str | None]:
+    norm_sp = _normalize_space(grp.space)
+    sp_core = _space_core_name(norm_sp)
+    if sp_core and sp_core != "vtc":
+        return norm_sp, sp_core
+
+    if run_mem and run_mem in mem_by_name:
+        mc = mem_by_name[run_mem].owner_core
+        if mc and mc.lower() != "vtc":
+            return norm_sp, mc.lower()
+
+    mem_idx = _extract_core_idx(run_mem)
+    if mem_idx is not None:
+        return norm_sp, f"tc{mem_idx}"
+
+    grp_idx = _extract_core_idx(grp.name)
+    if grp_idx is not None:
+        return norm_sp, f"tc{grp_idx}"
+
+    return norm_sp, sp_core
+
+
+def _section_matches_copytable(
+    sec_space: str | None,
+    sec_core: str | None,
+    tbl_spaces: Sequence[str],
+    *,
+    single_table: bool,
+) -> bool:
+    if not tbl_spaces:
+        return True
+    norm_tbl_spaces = {s for s in (_normalize_space(sp) for sp in tbl_spaces) if s}
+    tbl_cores = {c for c in (_space_core_name(s) for s in norm_tbl_spaces) if c}
+
+    if sec_space and sec_space in norm_tbl_spaces:
+        return True
+    if sec_core:
+        if sec_core in tbl_cores:
+            return True
+        if sec_core != "vtc" and tbl_cores and sec_core not in tbl_cores:
+            return False
+    if single_table and (sec_core is None or sec_core == "vtc"):
+        return True
+    return False
+
+
+def _flatten_for_emission(
+    grp: SectionGroup,
+    inherited_run_addr: int | None = None,
+) -> list[SectionGroup]:
+    """Flatten a SectionGroup tree for emission, respecting contiguous/ordered/priority."""
+    eff_run_addr = grp.run_addr if grp.run_addr is not None else inherited_run_addr
+    has_own_content = bool(grp.selects or grp.reserved)
+
+    if not grp.children:
+        if not has_own_content:
+            return []
+        if eff_run_addr is not None and grp.run_addr is None:
+            grp.run_addr = eff_run_addr
+        return [grp]
+
+    children = list(grp.children)
+    if grp.contiguous and not grp.ordered:
+        children = [
+            c
+            for _, c in sorted(
+                enumerate(children),
+                key=lambda item: (-(item[1].priority or 0), item[0]),
+            )
+        ]
+
+    flat_children: list[SectionGroup] = []
+    child_addr = eff_run_addr if (not has_own_content or not grp.selects_before_children) else None
+    for idx, child in enumerate(children):
+        sub = _flatten_for_emission(child, inherited_run_addr=child_addr if idx == 0 else None)
+        if sub and idx == 0:
+            child_addr = None
+        flat_children.extend(sub)
+
+    if not has_own_content:
+        return flat_children
+
+    if grp.selects_before_children:
+        if eff_run_addr is not None and grp.run_addr is None:
+            grp.run_addr = eff_run_addr
+        return [grp, *flat_children]
+
+    if flat_children:
+        grp.run_addr = None
+    return [*flat_children, grp]
+
+
+def _order_layout_items(
+    model: LslModel,
+) -> tuple[list[SectionGroup | OverlayBlock], list[SectionGroup | OverlayBlock]]:
+    """Order non-fixed layout items by descending priority while keeping contiguous groups adjacent."""
+    raw_items: list[SectionGroup | OverlayBlock] = (
+        list(model.layout_items)
+        if model.layout_items
+        else list(model.group_tree) + list(model.overlays)
+    )
+    non_fixed_units: list[tuple[int, int, int, list[SectionGroup | OverlayBlock]]] = []
+    fixed_items: list[SectionGroup | OverlayBlock] = []
+
+    for top_idx, item in enumerate(raw_items):
+        if isinstance(item, OverlayBlock):
+            if item.run_addr is not None:
+                fixed_items.append(item)
+            else:
+                non_fixed_units.append((item.priority or 0, top_idx, 0, [item]))
+            continue
+
+        flat = _flatten_for_emission(item)
+        non_fixed_sub = [g for g in flat if g.run_addr is None]
+        fixed_sub = [g for g in flat if g.run_addr is not None]
+        fixed_items.extend(fixed_sub)
+        if not non_fixed_sub:
+            continue
+
+        if item.contiguous or item.ordered:
+            if item.priority is not None:
+                unit_prio = item.priority
+            elif item.contiguous:
+                unit_prio = max((g.priority for g in non_fixed_sub if g.priority is not None), default=0)
+            else:
+                unit_prio = 0
+            non_fixed_units.append((unit_prio, top_idx, 0, list(non_fixed_sub)))
+        else:
+            for sub_idx, g in enumerate(non_fixed_sub):
+                eff_prio = g.priority if g.priority is not None else (item.priority or 0)
+                non_fixed_units.append((eff_prio, top_idx, sub_idx, [g]))
+
+    non_fixed_units.sort(key=lambda u: (-u[0], u[1], u[2]))
+    ordered_non_fixed: list[SectionGroup | OverlayBlock] = []
+    for _prio, _ti, _si, chunk in non_fixed_units:
+        ordered_non_fixed.extend(chunk)
+    return ordered_non_fixed, fixed_items
 
 
 def _find_default_mem(model: LslModel, kind: str) -> str:
@@ -3062,8 +3630,8 @@ def _is_bss_group(grp: SectionGroup, run_mem: str | None, mem_by_name: dict[str,
         return True
     is_ram = run_mem in mem_by_name and mem_by_name[run_mem].kind == "ram"
     if is_ram:
-        for pat in grp.selects:
-            pl = _select_section_part(pat).lower()
+        for rule in grp.selects:
+            pl = _select_section_part(_select_rule_pattern(rule)).lower()
             if any(
                 pl.startswith(prefix)
                 for prefix in (".bss", ".sbss", ".zbss", ".sbss3", ".sbss4")
@@ -3093,7 +3661,7 @@ def _is_rom_like_name(sec_name: str) -> bool:
 def _match_sda_role(grp: SectionGroup) -> str | None:
     """Return which SDA symbol group this section satisfies, if any."""
     cname = grp.name.lstrip(".").lower()
-    pats = [_select_section_part(p).lower() for p in grp.selects]
+    pats = [_select_section_part(_select_rule_pattern(p)).lower() for p in grp.selects]
 
     if cname in ("sdata2", "srodata", "zrodata") or any(
         p.startswith((".sdata2", ".srodata", ".zrodata")) for p in pats
@@ -3127,7 +3695,7 @@ def _match_sda_role(grp: SectionGroup) -> str | None:
 
 def _match_sda_bss_fallback(grp: SectionGroup) -> str | None:
     cname = grp.name.lstrip(".").lower()
-    pats = [_select_section_part(p).lower() for p in grp.selects]
+    pats = [_select_section_part(_select_rule_pattern(p)).lower() for p in grp.selects]
     if cname == "sbss3" or any(p.startswith(".sbss3") for p in pats):
         return "a8"
     if cname == "sbss4" or any(p.startswith(".sbss4") for p in pats):
@@ -3143,9 +3711,24 @@ _BSS_CANONICAL_ORDER = {".bss": 0, ".sbss": 1, ".zbss": 2, ".sbss3": 3, ".sbss4"
 _COPY_CANONICAL_ORDER = {".data": 0, ".sdata": 1, ".zdata": 2, ".sdata3": 3, ".sdata4": 4}
 
 
-def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
+def emit_gnu_ld(
+    model: LslModel,
+    source_name: str = "input.lsl",
+    *,
+    copytable_abi: str = "gnu",
+    objects: Sequence[str | Path] | None = None,
+) -> str:
+    if copytable_abi not in ("gnu", "tasking"):
+        raise ValueError(
+            f"Unsupported --copytable-abi {copytable_abi!r} (expected 'gnu' or 'tasking')"
+        )
+
+    elf_objects = load_elf32_objects(objects) if objects else []
+
     # Remove any previous emission-stage diagnostics to keep emit_gnu_ld idempotent
-    model.diagnostics = [d for d in model.diagnostics if d.code != "sda-fallback"]
+    model.diagnostics = [
+        d for d in model.diagnostics if d.code not in ("sda-fallback", "unsupported-select-filter")
+    ]
 
     safe_source_name = _sanitize_source_name(source_name)
     entry_sym = _validate_ident(model.entry, "entry")
@@ -3198,9 +3781,56 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
         if sec is not None:
             sda_symbols_by_sec.setdefault(sec, []).append((sym, alias))
 
-    bss_sections: list[str] = []
-    copy_sections: list[str] = []
+    bss_sections: list[tuple[str, str | None, str | None]] = []
+    bss_seen: set[str] = set()
+    copy_sections: list[tuple[str, str | None, str | None]] = []
+    copy_seen: set[str] = set()
     emitted_sda_secs: set[str] = set()
+
+    def _emit_select_lines(grp: SectionGroup, indent: str = "    ") -> None:
+        for rule in grp.selects:
+            pat = _select_rule_pattern(rule)
+            if isinstance(rule, SelectRule) and rule.attr_filter is not None:
+                if elf_objects:
+                    resolved = _resolve_filtered_select(rule, elf_objects)
+                    if not resolved:
+                        lines.append(
+                            f"{indent}/* no ELF sections matched {pat} [{rule.attr_filter}] */"
+                        )
+                    for spec, sec_part in resolved:
+                        if (
+                            ".text._start" in sec_part
+                            or "traptab" in sec_part
+                            or "inttab" in sec_part
+                            or "bmhd" in sec_part
+                        ):
+                            lines.append(f"{indent}KEEP({spec})")
+                        else:
+                            lines.append(f"{indent}{spec}")
+                    continue
+                model.diagnostics.append(
+                    Diagnostic(
+                        severity="warning",
+                        file=rule.source_file,
+                        line=rule.source_line,
+                        code="unsupported-select-filter",
+                        message=(
+                            f"Select attribute filter {rule.attr_filter!r} on {pat!r} "
+                            f"in group '{grp.name}' cannot be enforced without --objects"
+                        ),
+                        hint="pass --objects <file.o ...> to resolve select attribute filters against ELF32 section flags",
+                    )
+                )
+                safe_filter = _sanitize_source_name(rule.attr_filter)
+                lines.append(
+                    f"{indent}/* WARNING [unsupported-select-filter]: filter '{safe_filter}' requires --objects */"
+                )
+            spec = _select_to_input_spec(pat)
+            sec_part = _select_section_part(pat)
+            if ".text._start" in sec_part or "traptab" in sec_part or "inttab" in sec_part or "bmhd" in sec_part:
+                lines.append(f"{indent}KEEP({spec})")
+            else:
+                lines.append(f"{indent}{spec}")
 
     def _resolve_group_mems(grp: SectionGroup, sec_name: str) -> tuple[str | None, str | None]:
         run_mem = grp.run_mem
@@ -3247,13 +3877,7 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
             lines.append(f"    FILL(0x{grp.fill:X});")
         if grp.reserved and grp.size is not None:
             lines.append(f"    . += 0x{grp.size:X};")
-        for pat in grp.selects:
-            spec = _select_to_input_spec(pat)
-            sec_part = _select_section_part(pat)
-            if ".text._start" in sec_part or "traptab" in sec_part or "inttab" in sec_part or "bmhd" in sec_part:
-                lines.append(f"    KEEP({spec})")
-            else:
-                lines.append(f"    {spec}")
+        _emit_select_lines(grp, indent="    ")
         if sec_name in sda_symbols_by_sec and sec_name not in emitted_sda_secs:
             emitted_sda_secs.add(sec_name)
             for sym, alias in sda_symbols_by_sec[sec_name]:
@@ -3274,15 +3898,67 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
             lines[-1] += suffix
         lines.append("")
 
-        # Record for __clear_table / __copy_table
+        # Record for __clear_table / __copy_table with owning space/core
+        sec_space, sec_core = _infer_section_owner(grp, run_mem, mem_by_name)
         if is_bss:
-            if sec_name not in bss_sections:
-                bss_sections.append(sec_name)
+            if sec_name not in bss_seen:
+                bss_seen.add(sec_name)
+                bss_sections.append((sec_name, sec_space, sec_core))
         elif not grp.reserved and not grp.nocopy:
             is_ram = run_mem in mem_by_name and mem_by_name[run_mem].kind == "ram"
             if is_ram and (grp.copy or (load_mem is not None and load_mem != run_mem)):
-                if sec_name not in copy_sections:
-                    copy_sections.append(sec_name)
+                if sec_name not in copy_seen:
+                    copy_seen.add(sec_name)
+                    copy_sections.append((sec_name, sec_space, sec_core))
+
+    def _emit_overlay(ov: OverlayBlock) -> None:
+        if ov.run_mem is not None and ov.run_mem not in mem_by_name:
+            raise ValueError(
+                f"Unknown memory region in run_addr for overlay {ov.name!r}: {ov.run_mem!r}"
+            )
+        if ov.load_mem is not None and ov.load_mem not in mem_by_name:
+            raise ValueError(
+                f"Unknown memory region in load_addr for overlay {ov.name!r}: {ov.load_mem!r}"
+            )
+        if not ov.groups:
+            return
+        run_mem = ov.run_mem
+        if not run_mem and ov.run_addr is not None:
+            for m in unique_memories:
+                if m.origin <= ov.run_addr < m.origin + m.size:
+                    run_mem = m.name
+                    break
+        if not run_mem:
+            run_mem = default_ram
+        load_mem = ov.load_mem
+        if not load_mem:
+            load_mem = default_rom
+
+        addr_part = f" 0x{ov.run_addr:08X}" if ov.run_addr is not None else ""
+        lines.append(f"  OVERLAY{addr_part} :")
+        lines.append("  {")
+        emitted_ov_secs: list[tuple[str, str]] = []
+        for grp in ov.groups:
+            if not _SECTION_NAME_RE.fullmatch(grp.name):
+                raise ValueError(f"Invalid LSL overlay group name: {grp.name!r}")
+            sec_name = _sec_name(grp)
+            clean_name = re.sub(r"[^A-Za-z0-9_]", "_", sec_name.lstrip("."))
+            lines.append(f"    {sec_name}")
+            lines.append("    {")
+            _emit_select_lines(grp, indent="      ")
+            lines.append(f"      . = ALIGN({grp.align});")
+            lines.append("    }")
+            emitted_ov_secs.append((sec_name, clean_name))
+        suffix = f" > {run_mem}"
+        if load_mem and load_mem != run_mem:
+            suffix += f" AT > {load_mem}"
+        lines.append(f"  }}{suffix}")
+        for sec_name, clean_name in emitted_ov_secs:
+            lines.append(f"  PROVIDE(__load_start_{clean_name} = LOADADDR({sec_name}));")
+            lines.append(
+                f"  PROVIDE(__load_stop_{clean_name} = LOADADDR({sec_name}) + SIZEOF({sec_name}));"
+            )
+        lines.append("")
 
     # Emit vector tables declared in section_setup (before general code groups)
     for vt in model.vector_tables:
@@ -3325,10 +4001,14 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
         lines.append(f"  }} > {run_mem}")
         lines.append("")
 
+    ordered_non_fixed, fixed_items = _order_layout_items(model)
+
     emitted_specials = False
-    for grp in model.groups:
-        if grp.run_addr is None:
-            _emit_group(grp)
+    for item in ordered_non_fixed:
+        if isinstance(item, OverlayBlock):
+            _emit_overlay(item)
+        else:
+            _emit_group(item)
 
     seen_special_secs: set[str] = set()
     for sp in model.specials:
@@ -3414,9 +4094,11 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
         lines.append(f"  }} > {cs_mem}")
         lines.append("")
 
-    for grp in model.groups:
-        if grp.run_addr is not None:
-            _emit_group(grp)
+    for item in fixed_items:
+        if isinstance(item, OverlayBlock):
+            _emit_overlay(item)
+        else:
+            _emit_group(item)
 
     if not emitted_specials:
         lines.extend(
@@ -3443,60 +4125,185 @@ def emit_gnu_ld(model: LslModel, source_name: str = "input.lsl") -> str:
     # Sort BSS and copy sections with canonical iLLD ordering first, preserving order for extras
     ordered_bss = sorted(
         enumerate(bss_sections),
-        key=lambda item: (_BSS_CANONICAL_ORDER.get(item[1], 100), item[0]),
+        key=lambda item: (_BSS_CANONICAL_ORDER.get(item[1][0], 100), item[0]),
     )
     ordered_copy = sorted(
         enumerate(copy_sections),
-        key=lambda item: (_COPY_CANONICAL_ORDER.get(item[1], 100), item[0]),
+        key=lambda item: (_COPY_CANONICAL_ORDER.get(item[1][0], 100), item[0]),
     )
 
     ct_align = model.copytable.align if model.copytable is not None else 4
-    lines.extend(
-        [
-            f"  .clear_table : ALIGN({ct_align})",
-            "  {",
-            "    __clear_table = .;",
-        ]
-    )
-    for _, sec_name in ordered_bss:
+    ct_tables = model.copytable.tables if model.copytable is not None else []
+
+    if copytable_abi == "gnu":
         lines.extend(
             [
-                f"    LONG(ADDR({sec_name}));",
-                f"    LONG(SIZEOF({sec_name}));",
+                f"  .clear_table : ALIGN({ct_align})",
+                "  {",
+                "    __clear_table = .;",
             ]
         )
-    lines.extend(
-        [
-            "    LONG(-1);",
-            "    LONG(-1);",
-            f"  }} > {default_rom}",
-            "",
-            f"  .copy_table : ALIGN({ct_align})",
-            "  {",
-            "    __copy_table = .;",
-        ]
-    )
-    if model.copytable is not None:
-        for tbl in model.copytable.tables:
-            if _IDENT_RE.fullmatch(tbl.symbol):
-                lines.append(f"    PROVIDE({tbl.symbol} = __copy_table);")
-    for _, sec_name in ordered_copy:
+        for _, (sec_name, _sp, _core) in ordered_bss:
+            lines.extend(
+                [
+                    f"    LONG(ADDR({sec_name}));",
+                    f"    LONG(SIZEOF({sec_name}));",
+                ]
+            )
         lines.extend(
             [
-                f"    LONG(LOADADDR({sec_name}));",
-                f"    LONG(ADDR({sec_name}));",
-                f"    LONG(SIZEOF({sec_name}));",
+                "    LONG(-1);",
+                "    LONG(-1);",
+                f"  }} > {default_rom}",
+                "",
+                f"  .copy_table : ALIGN({ct_align})",
+                "  {",
+                "    __copy_table = .;",
             ]
         )
-    lines.extend(
-        [
-            "    LONG(-1);",
-            "    LONG(-1);",
-            "    LONG(-1);",
-            f"  }} > {default_rom}",
-            "",
-        ]
-    )
+        for _, (sec_name, _sp, _core) in ordered_copy:
+            lines.extend(
+                [
+                    f"    LONG(LOADADDR({sec_name}));",
+                    f"    LONG(ADDR({sec_name}));",
+                    f"    LONG(SIZEOF({sec_name}));",
+                ]
+            )
+        lines.extend(
+            [
+                "    LONG(-1);",
+                "    LONG(-1);",
+                "    LONG(-1);",
+                f"  }} > {default_rom}",
+                "",
+            ]
+        )
+
+        # Emit dedicated per-core copytable sections filtered by tbl.spaces
+        single_tbl = len(ct_tables) == 1
+        for tbl in ct_tables:
+            if not _IDENT_RE.fullmatch(tbl.symbol):
+                raise ValueError(f"Invalid copytable symbol identifier: {tbl.symbol!r}")
+            tbl_sec = f".copy_table_{tbl.symbol}"
+            lines.extend(
+                [
+                    f"  {tbl_sec} : ALIGN({ct_align})",
+                    "  {",
+                    f"    {tbl.symbol} = .;",
+                ]
+            )
+            for _, (sec_name, sec_sp, sec_core) in ordered_copy:
+                if _section_matches_copytable(
+                    sec_sp, sec_core, tbl.spaces, single_table=single_tbl
+                ):
+                    lines.extend(
+                        [
+                            f"    LONG(LOADADDR({sec_name}));",
+                            f"    LONG(ADDR({sec_name}));",
+                            f"    LONG(SIZEOF({sec_name}));",
+                        ]
+                    )
+            lines.extend(
+                [
+                    "    LONG(-1);",
+                    "    LONG(-1);",
+                    "    LONG(-1);",
+                    f"  }} > {default_rom}",
+                    "",
+                ]
+            )
+    else:
+        # TASKING c_init ABI: (action, dest, src, len) 4-word records terminated by action == 0
+        # action=1: copy, action=2: clear, action=0: end of table
+        if ct_tables:
+            single_tbl = len(ct_tables) == 1
+            emitted_tbl_syms: list[str] = []
+            for tbl in ct_tables:
+                if not _IDENT_RE.fullmatch(tbl.symbol):
+                    raise ValueError(f"Invalid copytable symbol identifier: {tbl.symbol!r}")
+                emitted_tbl_syms.append(tbl.symbol)
+                tbl_sec = f".copy_table_{tbl.symbol}"
+                lines.extend(
+                    [
+                        f"  {tbl_sec} : ALIGN({ct_align})",
+                        "  {",
+                        f"    {tbl.symbol} = .;",
+                    ]
+                )
+                for _, (sec_name, sec_sp, sec_core) in ordered_copy:
+                    if _section_matches_copytable(
+                        sec_sp, sec_core, tbl.spaces, single_table=single_tbl
+                    ):
+                        lines.extend(
+                            [
+                                "    LONG(1);",
+                                f"    LONG(ADDR({sec_name}));",
+                                f"    LONG(LOADADDR({sec_name}));",
+                                f"    LONG(SIZEOF({sec_name}));",
+                            ]
+                        )
+                for _, (sec_name, sec_sp, sec_core) in ordered_bss:
+                    if _section_matches_copytable(
+                        sec_sp, sec_core, tbl.spaces, single_table=single_tbl
+                    ):
+                        lines.extend(
+                            [
+                                "    LONG(2);",
+                                f"    LONG(ADDR({sec_name}));",
+                                "    LONG(0);",
+                                f"    LONG(SIZEOF({sec_name}));",
+                            ]
+                        )
+                lines.extend(
+                    [
+                        "    LONG(0);",
+                        "    LONG(0);",
+                        "    LONG(0);",
+                        "    LONG(0);",
+                        f"  }} > {default_rom}",
+                        "",
+                    ]
+                )
+            if "_lc_ub_table" not in emitted_tbl_syms and emitted_tbl_syms:
+                lines.append(f"  PROVIDE(_lc_ub_table = {emitted_tbl_syms[0]});")
+                lines.append("")
+        else:
+            lines.extend(
+                [
+                    f"  .copy_table : ALIGN({ct_align})",
+                    "  {",
+                    "    _lc_ub_table = .;",
+                    "    PROVIDE(__copy_table = _lc_ub_table);",
+                ]
+            )
+            for _, (sec_name, _sp, _core) in ordered_copy:
+                lines.extend(
+                    [
+                        "    LONG(1);",
+                        f"    LONG(ADDR({sec_name}));",
+                        f"    LONG(LOADADDR({sec_name}));",
+                        f"    LONG(SIZEOF({sec_name}));",
+                    ]
+                )
+            for _, (sec_name, _sp, _core) in ordered_bss:
+                lines.extend(
+                    [
+                        "    LONG(2);",
+                        f"    LONG(ADDR({sec_name}));",
+                        "    LONG(0);",
+                        f"    LONG(SIZEOF({sec_name}));",
+                    ]
+                )
+            lines.extend(
+                [
+                    "    LONG(0);",
+                    "    LONG(0);",
+                    "    LONG(0);",
+                    "    LONG(0);",
+                    f"  }} > {default_rom}",
+                    "",
+                ]
+            )
 
     for m in unique_memories:
         if m.kind == "rom" and 0x80000000 <= m.origin < 0xA0000000:
@@ -3625,15 +4432,19 @@ def _run_extended_self_tests() -> None:
         assert "app.lsl:1: error: [missing-include]" in msg, msg
         assert "tc39x.lsl" in msg, msg
 
-    # 2. Unsupported directives (overlay, contiguous, priority) fail by default
+    # 2. Unsupported directives/attributes/copytable options fail by default
     #    and succeed as warnings with --allow-unsupported
     unsupported_lsl = """
 memory PFLASH0 { mau = 8; size = 1M; type = rom; map ( dest_offset=0x80000000, size=1M ); }
 memory DSPR0 { mau = 8; size = 128K; type = ram; map ( dest_offset=0x70000000, size=128K ); }
-overlay ov0 { size = 256; }
+unknown_top_directive foo { size = 256; }
+section_setup :vtc:linear
+{
+    copytable (align = 4, compression = lzss, table { symbol = "_lc_ub_table_tc0"; space = :tc0:linear; });
+}
 section_layout :vtc:linear
 {
-    group .text (ordered, contiguous, priority = 1, run_addr=mem:PFLASH0, align=4)
+    group .text (ordered, mystery_attr = 1, run_addr=mem:PFLASH0, align=4)
     {
         select ".text*";
     }
@@ -3647,18 +4458,22 @@ section_layout :vtc:linear
         msg = str(exc)
         assert "unsupported-directive" in codes, exc.diagnostics
         assert "unsupported-attr" in codes, exc.diagnostics
-        assert "overlay" in msg, msg
-        assert "contiguous" in msg, msg
-        assert "priority" in msg, msg
+        assert "unsupported-copytable-option" in codes, exc.diagnostics
+        assert "unknown_top_directive" in msg, msg
+        assert "mystery_attr" in msg, msg
+        assert "compression" in msg, msg
         assert "vendor.lsl:" in msg, msg
 
     warn_model = parse_lsl(
         unsupported_lsl, source_name="vendor.lsl", allow_unsupported=True
     )
     assert all(d.severity == "warning" for d in warn_model.diagnostics)
-    assert any("overlay" in d.message for d in warn_model.diagnostics)
-    assert any("contiguous" in d.message for d in warn_model.diagnostics)
-    assert any("priority" in d.message for d in warn_model.diagnostics)
+    assert any("unknown_top_directive" in d.message for d in warn_model.diagnostics)
+    assert any("mystery_attr" in d.message for d in warn_model.diagnostics)
+    assert any(
+        d.code == "unsupported-copytable-option" and "compression" in d.message
+        for d in warn_model.diagnostics
+    )
 
     # 3. Full scenario: -I include search path, nested groups, fill = 0xAA,
     #    all small-data/zero-data startup tables, nocopy exclusion, and SDA bindings
@@ -3980,7 +4795,9 @@ section_layout :vtc:linear
         assert "DSPR1 (rwx) : ORIGIN = 0x60000000, LENGTH = 0x3C000" in ld_out, ld_out
         assert "__TRAPTAB_CPU0 = .;" in ld_out, ld_out
         assert "__INTTAB_CPU0 = .;" in ld_out, ld_out
-        assert "PROVIDE(_lc_ub_table_tc0 = __copy_table);" in ld_out, ld_out
+        assert ".copy_table__lc_ub_table_tc0 : ALIGN(4)" in ld_out, ld_out
+        assert "_lc_ub_table_tc0 = .;" in ld_out, ld_out
+        assert "unsupported-select-filter" in proc_audit.stderr, proc_audit.stderr
         assert ". += 0x3000;" in ld_out, ld_out  # -D CSA_SIZE=12K applied
         assert "__CSA0_END = .;" in ld_out, ld_out
         assert "__CSA1_END = .;" in ld_out, ld_out
@@ -4057,6 +4874,230 @@ section_layout :vtc:linear
             raise AssertionError("Expected LslParseError for unknown checksum algorithm")
         except LslParseError as exc:
             assert "bad_crc.lsl:2: error: [unsupported-checksum]" in str(exc), str(exc)
+
+    # 5. Overlays, priority descending ordering, and contiguous child group adjacency
+    ov_prio_lsl = """
+memory PFLASH0 { mau = 8; size = 1M; type = rom; map (dest_offset=0x80000000, size=1M); }
+memory DSPR0 { mau = 8; size = 128K; type = ram; map (dest_offset=0x70000000, size=128K); }
+section_layout :tc0:linear
+{
+    group .low_prio (priority = 1, run_addr=mem:DSPR0, align=4) { select ".low*"; }
+    group calib_block (contiguous, priority = 5, run_addr=mem:DSPR0, align=4)
+    {
+        group .cal_a (align=4) { select ".cal_a*"; }
+        group .cal_b (align=4) { select ".cal_b*"; }
+    }
+    group .high_prio (priority = 10, run_addr=mem:DSPR0, align=4) { select ".high*"; }
+    overlay cal_overlay (priority = 3, run_addr=mem:DSPR0, load_addr=mem:PFLASH0, align=4)
+    {
+        group .ov_page0 (align=4) { select ".ov_page0*"; }
+        group .ov_page1 (align=4) { select ".ov_page1*"; }
+    }
+}
+"""
+    ov_model = parse_lsl(ov_prio_lsl, source_name="ov_prio.lsl")
+    ov_ld = emit_gnu_ld(ov_model, "ov_prio.lsl")
+    idx_high = ov_ld.index(".high_prio : ALIGN(4)")
+    idx_cal_a = ov_ld.index(".cal_a : ALIGN(4)")
+    idx_cal_b = ov_ld.index(".cal_b : ALIGN(4)")
+    idx_ov = ov_ld.index("OVERLAY :")
+    idx_low = ov_ld.index(".low_prio : ALIGN(4)")
+    assert idx_high < idx_cal_a < idx_cal_b < idx_ov < idx_low, ov_ld
+    assert "PROVIDE(__load_start_ov_page0 = LOADADDR(.ov_page0));" in ov_ld, ov_ld
+    assert "PROVIDE(__load_stop_ov_page0 = LOADADDR(.ov_page0) + SIZEOF(.ov_page0));" in ov_ld, ov_ld
+    assert "PROVIDE(__load_start_ov_page1 = LOADADDR(.ov_page1));" in ov_ld, ov_ld
+    assert "PROVIDE(__load_stop_ov_page1 = LOADADDR(.ov_page1) + SIZEOF(.ov_page1));" in ov_ld, ov_ld
+    assert "> DSPR0 AT > PFLASH0" in ov_ld, ov_ld
+    assert "LONG(LOADADDR(.ov_page0));" not in ov_ld, ov_ld
+
+    # 6. Select attribute filters with --objects ELF32 flag resolution vs warning without --objects
+    def _build_synthetic_elf32_obj(sections: Sequence[tuple[str, int]]) -> bytes:
+        shstr = bytearray(b"\x00")
+        name_offs: list[int] = []
+        for sname, _sflags in sections:
+            name_offs.append(len(shstr))
+            shstr.extend(sname.encode("utf-8") + b"\x00")
+        shstrtab_name_off = len(shstr)
+        shstr.extend(b".shstrtab\x00")
+        e_shnum = len(sections) + 2  # null + sections + .shstrtab
+        e_shstrndx = len(sections) + 1
+        shstr_off = elf32_util.ELF32_EHDR_SIZE
+        shoff = (shstr_off + len(shstr) + 3) & ~3
+        ehdr = struct.pack(
+            "<4sBBBBB7sHHIIIIIHHHHHH",
+            elf32_util.ELF_MAGIC,
+            elf32_util.ELFCLASS32,
+            elf32_util.ELFDATA2LSB,
+            1,
+            0,
+            0,
+            b"\x00" * 7,
+            1,  # ET_REL
+            elf32_util.EM_TRICORE,
+            1,
+            0,
+            0,
+            shoff,
+            0,
+            elf32_util.ELF32_EHDR_SIZE,
+            0,
+            0,
+            elf32_util.ELF32_SHDR_SIZE,
+            e_shnum,
+            e_shstrndx,
+        )
+        pad = b"\x00" * (shoff - (shstr_off + len(shstr)))
+        shdrs = [struct.pack("<IIIIIIIIII", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)]
+        for (sname, sflags), noff in zip(sections, name_offs, strict=True):
+            shdrs.append(
+                struct.pack("<IIIIIIIIII", noff, 1, sflags, 0, 0, 4, 0, 0, 4, 0)
+            )
+        shdrs.append(
+            struct.pack(
+                "<IIIIIIIIII",
+                shstrtab_name_off,
+                3,  # SHT_STRTAB
+                0,
+                0,
+                shstr_off,
+                len(shstr),
+                0,
+                0,
+                1,
+                0,
+            )
+        )
+        return ehdr + bytes(shstr) + pad + b"".join(shdrs)
+
+    filter_lsl = """
+memory PFLASH0 { mau = 8; size = 1M; type = rom; map (dest_offset=0x80000000, size=1M); }
+memory DSPR0 { mau = 8; size = 128K; type = ram; map (dest_offset=0x70000000, size=128K); }
+section_layout :tc0:linear
+{
+    group .shared_code (run_addr=mem:PFLASH0, align=4)
+    {
+        select ".shared*" (attributes = rx);
+    }
+    group .shared_data (run_addr=mem:DSPR0, load_addr=mem:PFLASH0, align=4)
+    {
+        select [r+w] ".shared*";
+    }
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        obj_p = Path(td) / "shared.o"
+        obj_p.write_bytes(
+            _build_synthetic_elf32_obj(
+                [
+                    (".shared.rx", SHF_ALLOC | SHF_EXECINSTR),
+                    (".shared.rw", SHF_ALLOC | SHF_WRITE),
+                    (".shared.ro", SHF_ALLOC),
+                ]
+            )
+        )
+        f_model = parse_lsl(filter_lsl, source_name="filter.lsl")
+        f_ld_resolved = emit_gnu_ld(f_model, "filter.lsl", objects=[obj_p])
+        assert "INPUT_SECTION_FLAGS" not in f_ld_resolved, f_ld_resolved
+        assert not any(
+            d.code == "unsupported-select-filter" for d in f_model.diagnostics
+        ), f_model.diagnostics
+        code_blk = f_ld_resolved.split(".shared_code : ALIGN(4)")[1].split("}")[0]
+        data_blk = f_ld_resolved.split(".shared_data : ALIGN(4)")[1].split("}")[0]
+        assert "*shared.o(.shared.rx)" in code_blk, code_blk
+        assert ".shared.rw" not in code_blk, code_blk
+        assert "*shared.o(.shared.rw)" in data_blk, data_blk
+        assert ".shared.rx" not in data_blk, data_blk
+
+        # Without --objects, must emit structured unsupported-select-filter diagnostics
+        f_ld_no_obj = emit_gnu_ld(f_model, "filter.lsl")
+        filt_diags = [d for d in f_model.diagnostics if d.code == "unsupported-select-filter"]
+        assert len(filt_diags) == 2, f_model.diagnostics
+        assert "WARNING [unsupported-select-filter]" in f_ld_no_obj, f_ld_no_obj
+
+        # 7. Dual-core per-core copytables in GNU and TASKING c_init ABIs
+        dual_lsl = """
+memory PFLASH0 { mau = 8; size = 2M; type = rom; map (dest=bus:tc0:fpi_bus, dest_offset=0x80000000, size=2M); }
+memory DSPR0 { mau = 8; size = 128K; type = ram; map (dest=bus:tc0:fpi_bus, dest_offset=0x70000000, size=128K); }
+memory DSPR1 { mau = 8; size = 128K; type = ram; map (dest=bus:tc1:fpi_bus, dest_offset=0x60000000, size=128K); }
+section_setup :vtc:linear
+{
+    copytable
+    (
+        align = 4,
+        dest = linear,
+        table { symbol = "_lc_ub_table_tc0"; space = :tc0:linear; },
+        table { symbol = "_lc_ub_table_tc1"; space = :tc1:linear; }
+    );
+}
+section_layout :tc0:linear
+{
+    group .data_tc0 (run_addr=mem:DSPR0, load_addr=mem:PFLASH0, align=4) { select ".data.tc0*"; }
+    group .bss_tc0 (run_addr=mem:DSPR0, align=4) { select ".bss.tc0*"; }
+}
+section_layout :tc1:linear
+{
+    group .data_tc1 (run_addr=mem:DSPR1, load_addr=mem:PFLASH0, align=4) { select ".data.tc1*"; }
+    group .bss_tc1 (run_addr=mem:DSPR1, align=4) { select ".bss.tc1*"; }
+}
+"""
+        dual_model = parse_lsl(dual_lsl, source_name="dual.lsl")
+        dual_gnu = emit_gnu_ld(dual_model, "dual.lsl", copytable_abi="gnu")
+        tc0_gnu = dual_gnu.split(".copy_table__lc_ub_table_tc0 : ALIGN(4)")[1].split("}")[0]
+        tc1_gnu = dual_gnu.split(".copy_table__lc_ub_table_tc1 : ALIGN(4)")[1].split("}")[0]
+        assert "_lc_ub_table_tc0 = .;" in tc0_gnu, tc0_gnu
+        assert "LONG(LOADADDR(.data_tc0));" in tc0_gnu, tc0_gnu
+        assert ".data_tc1" not in tc0_gnu, tc0_gnu
+        assert "LONG(-1);" in tc0_gnu, tc0_gnu
+        assert "_lc_ub_table_tc1 = .;" in tc1_gnu, tc1_gnu
+        assert "LONG(LOADADDR(.data_tc1));" in tc1_gnu, tc1_gnu
+        assert ".data_tc0" not in tc1_gnu, tc1_gnu
+
+        dual_tsk = emit_gnu_ld(dual_model, "dual.lsl", copytable_abi="tasking")
+        tc0_tsk = dual_tsk.split(".copy_table__lc_ub_table_tc0 : ALIGN(4)")[1].split("}")[0]
+        tc1_tsk = dual_tsk.split(".copy_table__lc_ub_table_tc1 : ALIGN(4)")[1].split("}")[0]
+        assert "LONG(1);\n    LONG(ADDR(.data_tc0));\n    LONG(LOADADDR(.data_tc0));\n    LONG(SIZEOF(.data_tc0));" in tc0_tsk, tc0_tsk
+        assert "LONG(2);\n    LONG(ADDR(.bss_tc0));\n    LONG(0);\n    LONG(SIZEOF(.bss_tc0));" in tc0_tsk, tc0_tsk
+        assert "LONG(0);" in tc0_tsk, tc0_tsk
+        assert "LONG(-1);" not in tc0_tsk, tc0_tsk
+        assert ".data_tc1" not in tc0_tsk and ".bss_tc1" not in tc0_tsk, tc0_tsk
+        assert "LONG(1);\n    LONG(ADDR(.data_tc1));\n    LONG(LOADADDR(.data_tc1));\n    LONG(SIZEOF(.data_tc1));" in tc1_tsk, tc1_tsk
+        assert "LONG(2);\n    LONG(ADDR(.bss_tc1));\n    LONG(0);\n    LONG(SIZEOF(.bss_tc1));" in tc1_tsk, tc1_tsk
+        assert ".data_tc0" not in tc1_tsk and ".bss_tc0" not in tc1_tsk, tc1_tsk
+
+        # Verify CLI --copytable-abi=tasking and --objects end-to-end
+        dual_p = Path(td) / "dual.lsl"
+        dual_p.write_text(dual_lsl, encoding="utf-8")
+        proc_tsk = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--copytable-abi=tasking",
+                str(dual_p),
+            ],
+            text=True,
+            capture_output=True,
+        )
+        assert proc_tsk.returncode == 0, proc_tsk.stderr
+        assert "_lc_ub_table_tc0 = .;" in proc_tsk.stdout, proc_tsk.stdout
+        assert "_lc_ub_table_tc1 = .;" in proc_tsk.stdout, proc_tsk.stdout
+
+        filt_p = Path(td) / "filter.lsl"
+        filt_p.write_text(filter_lsl, encoding="utf-8")
+        proc_obj = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--objects",
+                str(obj_p),
+                str(filt_p),
+            ],
+            text=True,
+            capture_output=True,
+        )
+        assert proc_obj.returncode == 0, proc_obj.stderr
+        assert "*shared.o(.shared.rx)" in proc_obj.stdout, proc_obj.stdout
+        assert "*shared.o(.shared.rw)" in proc_obj.stdout, proc_obj.stdout
+        assert "unsupported-select-filter" not in proc_obj.stderr, proc_obj.stderr
 
 
 def run_self_test() -> int:
@@ -4363,6 +5404,95 @@ def run_self_test() -> int:
                 [str(lld), "-flavor", "gnu", "-T", str(ld_p), str(obj_p), "-o", str(elf_p)]
             )
             assert elf_p.is_file() and elf_p.stat().st_size > 0
+
+            # Also verify overlay + contiguous + priority + --objects + --copytable-abi=tasking
+            # + tricore_run_c_init_table link cleanly with ld.lld
+            mc_asm = Path(td) / "mc_tasking.s"
+            mc_obj = Path(td) / "mc_tasking.o"
+            mc_ld = Path(td) / "mc_tasking.ld"
+            mc_elf = Path(td) / "mc_tasking.elf"
+            mc_asm.write_text(
+                '.include "bsp/common/tricore_startup.inc"\n'
+                '.section .text._start,"ax",@progbits\n'
+                ".globl _start\n_start:\n"
+                "  tricore_run_c_init_table _lc_ub_table_tc0\n"
+                "  mov d2, 0\n  ret\n"
+                '.section .shared.rx,"ax",@progbits\n.globl sh_fn\nsh_fn:\n  ret\n'
+                '.section .shared.rw,"aw",@progbits\n.globl sh_var\nsh_var: .long 7\n'
+                '.section .ov_p0,"aw",@progbits\n.globl cal0\ncal0: .long 0x11111111\n'
+                '.section .ov_p1,"aw",@progbits\n.globl cal1\ncal1: .long 0x22222222\n'
+                '.section .data.tc0,"aw",@progbits\n.globl d0v\nd0v: .long 1\n'
+                '.section .bss.tc0,"aw",@nobits\n.globl b0v\nb0v: .space 8\n'
+                '.section .data.tc1,"aw",@progbits\n.globl d1v\nd1v: .long 2\n'
+                '.section .bss.tc1,"aw",@nobits\n.globl b1v\nb1v: .space 8\n',
+                encoding="utf-8",
+            )
+            subprocess.check_call(
+                [
+                    str(llvm_mc),
+                    "-triple=tricore-unknown-none-eabi",
+                    "-mcpu=tc49x",
+                    "-I",
+                    str(root),
+                    "-I",
+                    str(root / "bsp" / "common"),
+                    "-filetype=obj",
+                    str(mc_asm),
+                    "-o",
+                    str(mc_obj),
+                ]
+            )
+            mc_lsl = """
+entry "_start";
+memory PFLASH0 { mau = 8; size = 1M; type = rom; map (dest=bus:tc0:fpi_bus, dest_offset=0x80000000, size=1M); }
+memory DSPR0 { mau = 8; size = 128K; type = ram; map (dest=bus:tc0:fpi_bus, dest_offset=0x70000000, size=128K); }
+memory DSPR1 { mau = 8; size = 128K; type = ram; map (dest=bus:tc1:fpi_bus, dest_offset=0x60000000, size=128K); }
+section_setup :vtc:linear
+{
+    copytable (
+        align = 4,
+        dest = linear,
+        table { symbol = "_lc_ub_table_tc0"; space = :tc0:linear; },
+        table { symbol = "_lc_ub_table_tc1"; space = :tc1:linear; }
+    );
+}
+section_layout :tc0:linear
+{
+    group .text (ordered, priority = 10, run_addr=mem:PFLASH0, align=4)
+    {
+        select ".text._start";
+        select ".shared*" (attributes = rx);
+    }
+    group contig_ram (contiguous, priority = 5, run_addr=mem:DSPR0, load_addr=mem:PFLASH0, align=4)
+    {
+        group .shared_rw (align=4) { select [r+w] ".shared*"; }
+        group .data_tc0 (align=4) { select ".data.tc0*"; }
+    }
+    group .bss_tc0 (priority = 2, run_addr=mem:DSPR0, align=4) { select ".bss.tc0*"; }
+    overlay cal_ov (priority = 1, run_addr=mem:DSPR0, load_addr=mem:PFLASH0, align=4)
+    {
+        group .ov_p0 (align=4) { select ".ov_p0*"; }
+        group .ov_p1 (align=4) { select ".ov_p1*"; }
+    }
+}
+section_layout :tc1:linear
+{
+    group .data_tc1 (run_addr=mem:DSPR1, load_addr=mem:PFLASH0, align=4) { select ".data.tc1*"; }
+    group .bss_tc1 (run_addr=mem:DSPR1, align=4) { select ".bss.tc1*"; }
+}
+"""
+            mc_model = parse_lsl(mc_lsl, source_name="mc_tasking.lsl")
+            mc_ld_text = emit_gnu_ld(
+                mc_model,
+                "mc_tasking.lsl",
+                copytable_abi="tasking",
+                objects=[mc_obj],
+            )
+            mc_ld.write_text(mc_ld_text, encoding="utf-8")
+            subprocess.check_call(
+                [str(lld), "-flavor", "gnu", "-T", str(mc_ld), str(mc_obj), "-o", str(mc_elf)]
+            )
+            assert mc_elf.is_file() and mc_elf.stat().st_size > 0
             print("[lsl-to-ld] Self-test PASSED (parse + emit + ld.lld TriCore link).")
     else:
         print("[lsl-to-ld] Self-test PASSED (parse + emit; ld.lld not yet built).")
@@ -4408,6 +5538,19 @@ def main() -> int:
         help="Output path for JSON checksum manifest (auto-written beside -o when checksums exist)",
     )
     ap.add_argument(
+        "--objects",
+        action="append",
+        default=[],
+        metavar="OBJ[,OBJ...]",
+        help="Input ELF32 object file(s) (.o) used to resolve select attribute filters (repeatable or comma-separated)",
+    )
+    ap.add_argument(
+        "--copytable-abi",
+        choices=("gnu", "tasking"),
+        default="gnu",
+        help="Copytable binary ABI to emit: 'gnu' ({src,dst,len}, default) or 'tasking' (c_init {action,dest,src,len})",
+    )
+    ap.add_argument(
         "--allow-unsupported",
         action="store_true",
         help="Downgrade unsupported LSL directives/attributes from errors to warnings",
@@ -4434,7 +5577,12 @@ def main() -> int:
             allow_unsupported=args.allow_unsupported,
             defines=defines,
         )
-        out = emit_gnu_ld(model, os.path.basename(args.input))
+        out = emit_gnu_ld(
+            model,
+            os.path.basename(args.input),
+            copytable_abi=args.copytable_abi,
+            objects=args.objects,
+        )
     except LslParseError as exc:
         for diag in exc.diagnostics:
             print(diag.format(), file=sys.stderr)

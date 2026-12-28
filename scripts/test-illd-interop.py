@@ -254,6 +254,98 @@ section_layout :vtc:linear
     ])
     print("[illd-interop] Converted iLLD .lsl -> ld.lld link + symbols + post-link CRC PASS")
 
+    # 2c. Verify multi-core TASKING LSL with overlay, contiguous, priority, --objects
+    #     attribute-filtered select, and --copytable-abi=tasking + tricore_run_c_init_table
+    mc_asm = BUILD_DIR / "mc_tasking_cinit.s"
+    mc_obj = BUILD_DIR / "mc_tasking_cinit.o"
+    mc_lsl = BUILD_DIR / "mc_tasking_cinit.lsl"
+    mc_ld = BUILD_DIR / "mc_tasking_cinit.ld"
+    mc_elf = BUILD_DIR / "mc_tasking_cinit.elf"
+    mc_asm.write_text(
+        '.include "bsp/common/tricore_startup.inc"\n'
+        '.section .text._start,"ax",@progbits\n'
+        ".globl _start\n_start:\n"
+        "  tricore_run_c_init_table _lc_ub_table_tc0\n"
+        "  mov d2, 0\n  ret\n"
+        '.section .shared.rx,"ax",@progbits\n.globl mc_sh_fn\nmc_sh_fn:\n  ret\n'
+        '.section .shared.rw,"aw",@progbits\n.globl mc_sh_rw\nmc_sh_rw: .long 42\n'
+        '.section .cal_p0,"aw",@progbits\n.globl mc_cal0\nmc_cal0: .long 0x11111111\n'
+        '.section .cal_p1,"aw",@progbits\n.globl mc_cal1\nmc_cal1: .long 0x22222222\n'
+        '.section .data.tc0,"aw",@progbits\n.globl mc_d0\nmc_d0: .long 1\n'
+        '.section .bss.tc0,"aw",@nobits\n.globl mc_b0\nmc_b0: .space 8\n'
+        '.section .data.tc1,"aw",@progbits\n.globl mc_d1\nmc_d1: .long 2\n'
+        '.section .bss.tc1,"aw",@nobits\n.globl mc_b1\nmc_b1: .space 8\n',
+        encoding="utf-8",
+    )
+    run([
+        str(LLVM_MC), "-triple=tricore-unknown-none-eabi", "-mcpu=tc4dx",
+        *mc_inc, "-filetype=obj", str(mc_asm), "-o", str(mc_obj),
+    ])
+    mc_lsl.write_text(
+        """
+entry "_start";
+memory PFLASH0 { mau = 8; size = 4M; type = rom; map (dest=bus:tc0:fpi_bus, dest_offset=0x80000000, size=4M); }
+memory DSPR0 { mau = 8; size = 240K; type = ram; map (dest=bus:tc0:fpi_bus, dest_offset=0x70000000, size=240K); }
+memory DSPR1 { mau = 8; size = 240K; type = ram; map (dest=bus:tc1:fpi_bus, dest_offset=0x60000000, size=240K); }
+section_setup :vtc:linear
+{
+    copytable
+    (
+        align = 4,
+        dest = linear,
+        table { symbol = "_lc_ub_table_tc0"; space = :tc0:linear; },
+        table { symbol = "_lc_ub_table_tc1"; space = :tc1:linear; }
+    );
+}
+section_layout :tc0:linear
+{
+    group .text (ordered, priority = 10, run_addr=mem:PFLASH0, align=4)
+    {
+        select ".text._start";
+        select ".shared*" (attributes = rx);
+    }
+    group contig_tc0 (contiguous, priority = 5, run_addr=mem:DSPR0, load_addr=mem:PFLASH0, align=4)
+    {
+        group .shared_rw (align=4) { select [r+w] ".shared*"; }
+        group .data_tc0 (align=4) { select ".data.tc0*"; }
+    }
+    group .bss_tc0 (priority = 2, run_addr=mem:DSPR0, align=4) { select ".bss.tc0*"; }
+    overlay cal_ov (priority = 1, run_addr=mem:DSPR0, load_addr=mem:PFLASH0, align=4)
+    {
+        group .cal_p0 (align=4) { select ".cal_p0*"; }
+        group .cal_p1 (align=4) { select ".cal_p1*"; }
+    }
+}
+section_layout :tc1:linear
+{
+    group .data_tc1 (run_addr=mem:DSPR1, load_addr=mem:PFLASH0, align=4) { select ".data.tc1*"; }
+    group .bss_tc1 (run_addr=mem:DSPR1, align=4) { select ".bss.tc1*"; }
+}
+""",
+        encoding="utf-8",
+    )
+    run([
+        sys.executable, str(ROOT / "scripts" / "lsl-to-ld.py"),
+        "--copytable-abi=tasking",
+        "--objects", str(mc_obj),
+        "-o", str(mc_ld), str(mc_lsl),
+    ])
+    run([
+        str(LLD), "-flavor", "gnu", "-T", str(mc_ld),
+        str(mc_obj), "-o", str(mc_elf),
+    ])
+    mc_syms = run([str(LLVM_NM), str(mc_elf)]).stdout
+    for required in (
+        "_lc_ub_table_tc0",
+        "_lc_ub_table_tc1",
+        "__load_start_cal_p0",
+        "__load_stop_cal_p0",
+        "__load_start_cal_p1",
+        "__load_stop_cal_p1",
+    ):
+        assert required in mc_syms, f"Missing multi-core TASKING symbol: {required}"
+    print("[illd-interop] Multi-core TASKING overlay + filters + c_init copytables -> ld.lld PASS")
+
     # 3. Verify __TRICORE_CORE__ predefined macro values
     macro_tc3 = run([
         str(CLANG), "--target=tricore-unknown-none-eabi", "-mcpu=tc37x",
