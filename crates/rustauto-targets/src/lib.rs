@@ -2544,6 +2544,23 @@ impl AuditSidecarCache {
         }
     }
 
+    fn lookup_compiler(&self, fp: &FileFingerprint, compiler: &str) -> Option<(String, String)> {
+        let entry = self.entries.get(&fp.canonical_path)?;
+        if entry.fingerprint != *fp {
+            return None;
+        }
+        let version = entry.versions.get(compiler)?;
+        Some((entry.sha256.clone(), version.clone()))
+    }
+
+    fn lookup_binary_sha256(&self, fp: &FileFingerprint) -> Option<String> {
+        let entry = self.entries.get(&fp.canonical_path)?;
+        if entry.fingerprint != *fp {
+            return None;
+        }
+        Some(entry.sha256.clone())
+    }
+
     fn merge_from(&mut self, other: Self) {
         for (canonical_path, entry) in other.entries {
             self.entries
@@ -2563,19 +2580,37 @@ impl AuditSidecarCache {
     }
 }
 
+const AUDIT_LOCK_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+const AUDIT_LOCK_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn lock_backoff_duration(attempt: u32, jitter_seed: u64) -> std::time::Duration {
+    let base_ms = 1u64 << attempt.min(4);
+    let base_us = base_ms * 1_000;
+    let max_jitter_us = (base_us / 4).clamp(250, 2_000);
+    let mix = jitter_seed
+        .wrapping_add(u64::from(attempt).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let jitter_us = (mix ^ (mix >> 31)) % max_jitter_us;
+    std::time::Duration::from_micros(base_us + jitter_us)
+}
+
 struct AuditFileLock {
     path: PathBuf,
 }
 
 impl AuditFileLock {
     fn acquire(target_path: &Path) -> Option<Self> {
+        static JITTER_COUNTER: AtomicU64 = AtomicU64::new(0);
+
         let mut lock_os = target_path.as_os_str().to_os_string();
         lock_os.push(".lock");
         let lock_path = PathBuf::from(lock_os);
-        let stale_after = std::time::Duration::from_secs(30);
-        let max_attempts = 200u32;
+        let start = std::time::Instant::now();
+        let jitter_seed =
+            (u64::from(std::process::id()) << 32) ^ JITTER_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut attempt = 0u32;
 
-        for attempt in 0..max_attempts {
+        loop {
             match fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -2586,19 +2621,27 @@ impl AuditFileLock {
                     if let Ok(meta) = fs::metadata(&lock_path)
                         && let Ok(modified) = meta.modified()
                         && let Ok(age) = std::time::SystemTime::now().duration_since(modified)
-                        && age > stale_after
+                        && age > AUDIT_LOCK_STALE_AFTER
+                        && match fs::remove_file(&lock_path) {
+                            Ok(()) => true,
+                            Err(rm_err) => rm_err.kind() == std::io::ErrorKind::NotFound,
+                        }
+                        && start.elapsed() < AUDIT_LOCK_MAX_WAIT
                     {
-                        let _ = fs::remove_file(&lock_path);
                         continue;
                     }
-                    if attempt + 1 < max_attempts {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    let elapsed = start.elapsed();
+                    if elapsed >= AUDIT_LOCK_MAX_WAIT {
+                        return None;
                     }
+                    let sleep_dur = lock_backoff_duration(attempt, jitter_seed)
+                        .min(AUDIT_LOCK_MAX_WAIT.saturating_sub(elapsed));
+                    std::thread::sleep(sleep_dur);
+                    attempt = attempt.saturating_add(1);
                 }
                 Err(_) => return None,
             }
         }
-        None
     }
 }
 
@@ -2621,92 +2664,103 @@ fn resolve_audit_metadata(compiler: &str, cache_path: Option<&Path>) -> (String,
         return (compiler_sha256, tool_sha256, compiler_version);
     };
 
+    let compiler_path = resolve_executable_path(compiler);
+    let compiler_fp = compiler_path.as_deref().and_then(file_fingerprint);
+    let tool_path = env::current_exe().ok();
+    let tool_fp = tool_path.as_deref().and_then(file_fingerprint);
+
+    let fast_cache = AuditSidecarCache::load(cache_path);
+    if let (Some(c_fp), Some(t_fp)) = (compiler_fp.as_ref(), tool_fp.as_ref())
+        && let (Some((compiler_sha256, compiler_version)), Some(tool_sha256)) = (
+            fast_cache.lookup_compiler(c_fp, compiler),
+            fast_cache.lookup_binary_sha256(t_fp),
+        )
+    {
+        return (compiler_sha256, tool_sha256, compiler_version);
+    }
+
+    let _cache_lock = AuditFileLock::acquire(cache_path);
     let mut cache = AuditSidecarCache::load(cache_path);
     let mut dirty = false;
 
-    let (compiler_sha256, compiler_version) = match resolve_executable_path(compiler) {
-        Some(compiler_path) => match file_fingerprint(&compiler_path) {
-            Some(fp) => {
-                if let Some(entry) = cache.entries.get_mut(&fp.canonical_path)
-                    && entry.fingerprint == fp
-                {
-                    let sha = entry.sha256.clone();
-                    let version = if let Some(cached_ver) = entry.versions.get(compiler) {
-                        cached_ver.clone()
-                    } else {
-                        let live_ver = query_compiler_version(compiler);
-                        entry
-                            .versions
-                            .insert(compiler.to_string(), live_ver.clone());
-                        dirty = true;
-                        live_ver
-                    };
-                    (sha, version)
+    let (compiler_sha256, compiler_version) = match (compiler_path.as_deref(), compiler_fp) {
+        (Some(path), Some(fp)) => {
+            if let Some(entry) = cache.entries.get_mut(&fp.canonical_path)
+                && entry.fingerprint == fp
+            {
+                let sha = entry.sha256.clone();
+                let version = if let Some(cached_ver) = entry.versions.get(compiler) {
+                    cached_ver.clone()
                 } else {
-                    let live_sha = sha256::sha256_file(&compiler_path).ok();
                     let live_ver = query_compiler_version(compiler);
-                    if let Some(sha) = live_sha {
-                        let mut versions = BTreeMap::new();
-                        versions.insert(compiler.to_string(), live_ver.clone());
-                        cache.entries.insert(
-                            fp.canonical_path.clone(),
-                            CachedBinaryEntry {
-                                fingerprint: fp,
-                                sha256: sha.clone(),
-                                versions,
-                            },
-                        );
-                        dirty = true;
-                        (sha, live_ver)
-                    } else {
-                        ("unavailable".to_string(), live_ver)
-                    }
-                }
-            }
-            None => {
-                let live_sha = sha256::sha256_file(&compiler_path)
-                    .ok()
-                    .unwrap_or_else(|| "unavailable".to_string());
+                    entry
+                        .versions
+                        .insert(compiler.to_string(), live_ver.clone());
+                    dirty = true;
+                    live_ver
+                };
+                (sha, version)
+            } else {
+                let live_sha = sha256::sha256_file(path).ok();
                 let live_ver = query_compiler_version(compiler);
-                (live_sha, live_ver)
-            }
-        },
-        None => ("unavailable".to_string(), query_compiler_version(compiler)),
-    };
-
-    let tool_sha256 = match env::current_exe().ok() {
-        Some(tool_path) => match file_fingerprint(&tool_path) {
-            Some(fp) => {
-                if let Some(entry) = cache.entries.get(&fp.canonical_path)
-                    && entry.fingerprint == fp
-                {
-                    entry.sha256.clone()
-                } else if let Ok(sha) = sha256::sha256_file(&tool_path) {
+                if let Some(sha) = live_sha {
+                    let mut versions = BTreeMap::new();
+                    versions.insert(compiler.to_string(), live_ver.clone());
                     cache.entries.insert(
                         fp.canonical_path.clone(),
                         CachedBinaryEntry {
                             fingerprint: fp,
                             sha256: sha.clone(),
-                            versions: BTreeMap::new(),
+                            versions,
                         },
                     );
                     dirty = true;
-                    sha
+                    (sha, live_ver)
                 } else {
-                    "unavailable".to_string()
+                    ("unavailable".to_string(), live_ver)
                 }
             }
-            None => sha256::sha256_file(&tool_path)
+        }
+        (Some(path), None) => {
+            let live_sha = sha256::sha256_file(path)
                 .ok()
-                .unwrap_or_else(|| "unavailable".to_string()),
-        },
-        None => "unavailable".to_string(),
+                .unwrap_or_else(|| "unavailable".to_string());
+            let live_ver = query_compiler_version(compiler);
+            (live_sha, live_ver)
+        }
+        (None, _) => ("unavailable".to_string(), query_compiler_version(compiler)),
+    };
+
+    let tool_sha256 = match (tool_path.as_deref(), tool_fp) {
+        (Some(path), Some(fp)) => {
+            if let Some(sha) = cache.lookup_binary_sha256(&fp) {
+                sha
+            } else if let Ok(sha) = sha256::sha256_file(path) {
+                cache.entries.insert(
+                    fp.canonical_path.clone(),
+                    CachedBinaryEntry {
+                        fingerprint: fp,
+                        sha256: sha.clone(),
+                        versions: BTreeMap::new(),
+                    },
+                );
+                dirty = true;
+                sha
+            } else {
+                "unavailable".to_string()
+            }
+        }
+        (Some(path), None) => sha256::sha256_file(path)
+            .ok()
+            .unwrap_or_else(|| "unavailable".to_string()),
+        (None, _) => "unavailable".to_string(),
     };
 
     if dirty {
-        let _cache_lock = AuditFileLock::acquire(cache_path);
-        let latest = AuditSidecarCache::load(cache_path);
-        cache.merge_from(latest);
+        if _cache_lock.is_none() {
+            let latest = AuditSidecarCache::load(cache_path);
+            cache.merge_from(latest);
+        }
         cache.save_best_effort(cache_path);
     }
 
@@ -2855,6 +2909,12 @@ pub fn write_audit_manifest_with_cache(
         compiler_version,
     )
     .to_json_pretty();
+
+    if let Ok(existing) = fs::read(path)
+        && existing == json_text.as_bytes()
+    {
+        return Ok(());
+    }
 
     let _manifest_lock = AuditFileLock::acquire(path);
     if let Ok(existing) = fs::read(path)
@@ -5135,5 +5195,67 @@ mod tests {
                 "expected bypass for {bypass_args:?}"
             );
         }
+    }
+
+    #[test]
+    fn lock_backoff_duration_grows_exponentially_and_caps_with_jitter() {
+        let d0 = lock_backoff_duration(0, 42);
+        let d1 = lock_backoff_duration(1, 42);
+        let d2 = lock_backoff_duration(2, 42);
+        let d3 = lock_backoff_duration(3, 42);
+        let d4 = lock_backoff_duration(4, 42);
+        let d10 = lock_backoff_duration(10, 42);
+
+        assert!(d0 >= std::time::Duration::from_micros(1_000));
+        assert!(d0 < std::time::Duration::from_micros(1_250));
+        assert!(d1 >= std::time::Duration::from_micros(2_000));
+        assert!(d1 < std::time::Duration::from_micros(2_500));
+        assert!(d2 >= std::time::Duration::from_micros(4_000));
+        assert!(d2 < std::time::Duration::from_micros(5_000));
+        assert!(d3 >= std::time::Duration::from_micros(8_000));
+        assert!(d3 < std::time::Duration::from_micros(10_000));
+        assert!(d4 >= std::time::Duration::from_micros(16_000));
+        assert!(d4 < std::time::Duration::from_micros(18_000));
+        assert!(d10 >= std::time::Duration::from_micros(16_000));
+        assert!(d10 < std::time::Duration::from_micros(18_000));
+    }
+
+    #[test]
+    fn warm_manifest_write_skips_lockfile_when_bytes_match() {
+        let td = TestTempDir::new("audit-warm-lockfree");
+        let manifest_path = td.path.join("audit.json");
+        let cache_path = audit_cache_path(&manifest_path);
+        let fake_cc = td.write_str("fake-cc.sh", "#!/bin/sh\necho fake-cc 1.0\n");
+        let cc = fake_cc.to_string_lossy().into_owned();
+        let report = ValidationReport {
+            outcome: ValidationOutcome::Passed,
+            compiler_kind: CompilerKind::ClangC,
+            target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+            safety_profile: SafetyProfile::Release,
+            effective_profile: "release",
+            validated_flags: vec!["-O2".to_string()],
+            active_opt_outs: Vec::new(),
+            warnings: Vec::new(),
+            errors: Vec::new(),
+        };
+
+        write_audit_manifest_with_cache(&manifest_path, &cc, &report, true)
+            .expect("cold manifest write");
+
+        // Hold both lockfiles to prove the warm path returns immediately without locking.
+        let manifest_lock = AuditFileLock::acquire(&manifest_path).expect("acquire manifest lock");
+        let cache_lock = AuditFileLock::acquire(&cache_path).expect("acquire cache lock");
+
+        let start = std::time::Instant::now();
+        write_audit_manifest_with_cache(&manifest_path, &cc, &report, true)
+            .expect("warm manifest write");
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "warm path should not wait on held lockfiles (elapsed={:?})",
+            start.elapsed()
+        );
+
+        drop(cache_lock);
+        drop(manifest_lock);
     }
 }
