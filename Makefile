@@ -198,6 +198,7 @@ test-c-runtime-host: ## Build and run host C runtime allocator and RTT console t
 test-python-host: ## Run offline Python unittest suites (ELF32, HIL helpers, QEMU trace tailing, SBOM, release packaging, CC-RH multilib)
 	python3 -m unittest scripts/test_elf32_util.py
 	python3 -m unittest tests/test_hil_common.py
+	python3 -m unittest tests/test_hil_u2b24e.py
 	python3 -m unittest tests/validation/test_qemu_trace_tailing.py
 	python3 -m unittest tests/test_generate_sbom.py
 	python3 -m unittest tests/test_release_packaging.py

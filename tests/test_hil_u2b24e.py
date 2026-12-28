@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""Unit tests for RH850/U2B24E RAM-window validation in scripts/hil-u2b24e.py."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+HIL_SCRIPT = SCRIPTS_DIR / "hil-u2b24e.py"
+
+
+def _load_hil_u2b24e():
+    spec = importlib.util.spec_from_file_location("hil_u2b24e_under_test", HIL_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+hil_u2b24e = _load_hil_u2b24e()
+
+
+def build_u2b24e_elf32(
+    *,
+    e_entry: int = 0xFE000000,
+    load_paddr: int = 0xFDE00000,
+    symbols: dict[str, int] | None = None,
+) -> bytes:
+    """Build a minimal valid EM_V800 ELF32 image with a RAM PT_LOAD segment."""
+    if symbols is None:
+        symbols = {
+            "_start": 0xFE000000,
+            "rust_main": 0xFE000004,
+            "_halt": 0xFE000008,
+            "HIL_MAILBOX": 0xFDE00000,
+        }
+
+    code = b"\x00" * 16
+    shstr = b"\x00.text\x00.symtab\x00.strtab\x00.shstrtab\x00"
+    strtab = bytearray(b"\x00")
+    symtab = bytearray(16)  # STN_UNDEF
+    for name, val in symbols.items():
+        off = len(strtab)
+        strtab.extend(name.encode("ascii") + b"\x00")
+        symtab.extend(struct.pack("<IIIBBH", off, val, 4, (1 << 4) | 2, 0, 1))
+
+    buf = bytearray(0x100)
+    text_off = len(buf)
+    buf.extend(code)
+    sym_off = len(buf)
+    buf.extend(symtab)
+    str_off = len(buf)
+    buf.extend(strtab)
+    shstr_off = len(buf)
+    buf.extend(shstr)
+    shoff = len(buf)
+
+    def add_sh(
+        name: int,
+        ty: int,
+        flags: int,
+        addr: int,
+        off: int,
+        sz: int,
+        link: int,
+        info: int,
+        entsz: int,
+    ) -> None:
+        buf.extend(
+            struct.pack("<IIIIIIIIII", name, ty, flags, addr, off, sz, link, info, 4, entsz)
+        )
+
+    add_sh(0, 0, 0, 0, 0, 0, 0, 0, 0)
+    add_sh(1, 1, 6, load_paddr, text_off, len(code), 0, 0, 0)
+    add_sh(7, 2, 0, 0, sym_off, len(symtab), 3, 1, 16)
+    add_sh(15, 3, 0, 0, str_off, len(strtab), 0, 0, 0)
+    add_sh(23, 3, 0, 0, shstr_off, len(shstr), 0, 0, 0)
+
+    buf[0:16] = b"\x7fELF\x01\x01\x01" + b"\x00" * 9
+    struct.pack_into(
+        "<HHIIIIIHHHHHH",
+        buf,
+        16,
+        2,  # ET_EXEC
+        36,  # EM_V800
+        1,  # EV_CURRENT
+        e_entry,
+        52,  # e_phoff
+        shoff,
+        0x301501,
+        52,
+        32,
+        1,
+        40,
+        5,
+        4,
+    )
+    struct.pack_into(
+        "<IIIIIIII",
+        buf,
+        52,
+        1,  # PT_LOAD
+        text_off,
+        load_paddr,
+        load_paddr,
+        len(code),
+        len(code),
+        5,
+        0x100,
+    )
+    return bytes(buf)
+
+
+def _make_fake_isystem(mailbox_bytes: bytes):
+    ic = types.ModuleType("isystem.connect")
+
+    class FakeIConnectDebug:
+        fRealTime = 0x01
+
+    cm = mock.MagicMock(name="ConnectionMgr")
+    dc = mock.MagicMock(name="CDebugFacade")
+    dc.readMemory.return_value = mailbox_bytes
+
+    ic.IConnectDebug = FakeIConnectDebug
+    ic.ConnectionMgr = mock.MagicMock(return_value=cm)
+    ic.CDebugFacade = mock.MagicMock(return_value=dc)
+
+    pkg = types.ModuleType("isystem")
+    pkg.connect = ic
+    return pkg, ic, cm, dc
+
+
+def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(HIL_SCRIPT), *args],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+class TestHilU2b24eRamValidation(unittest.TestCase):
+    def test_validate_ram_addr_accepts_valid_windows_and_boundaries(self) -> None:
+        # Local RAM: 0xFDE00000..0xFDE10000
+        self.assertEqual(hil_u2b24e.validate_ram_addr("e_entry", 0xFDE00000, 1), 0xFDE00000)
+        self.assertEqual(hil_u2b24e.validate_ram_addr("e_entry", 0xFDE0FFFF, 1), 0xFDE0FFFF)
+        self.assertEqual(
+            hil_u2b24e.validate_ram_addr("HIL_MAILBOX", 0xFDE0FFC0, hil_u2b24e.MAILBOX_SIZE),
+            0xFDE0FFC0,
+        )
+
+        # Cluster RAM: 0xFE000000..0xFE060000
+        self.assertEqual(hil_u2b24e.validate_ram_addr("e_entry", 0xFE000000, 1), 0xFE000000)
+        self.assertEqual(hil_u2b24e.validate_ram_addr("e_entry", 0xFE05FFFF, 1), 0xFE05FFFF)
+        self.assertEqual(
+            hil_u2b24e.validate_ram_addr("HIL_MAILBOX", 0xFE05FFC0, hil_u2b24e.MAILBOX_SIZE),
+            0xFE05FFC0,
+        )
+
+    def test_validate_ram_addr_rejects_out_of_ram_and_invalid_types(self) -> None:
+        for bad_addr, size in (
+            (0x00000000, 1),  # Code Flash
+            (0x00000004, 1),  # Code Flash
+            (0xFDE10000, 1),  # Past Local RAM end
+            (0xFE060000, 1),  # Past Cluster RAM end
+            (0xFDEFFFFF, 1),  # Gap between Local and Cluster RAM
+            (0xFDE0FFE0, hil_u2b24e.MAILBOX_SIZE),  # Straddles Local RAM end
+            (0xFDE0FFC1, hil_u2b24e.MAILBOX_SIZE),  # 1 byte past Local RAM end
+            (0xFE05FFC1, hil_u2b24e.MAILBOX_SIZE),  # 1 byte past Cluster RAM end
+            (-1, 1),
+            (-0x100, hil_u2b24e.MAILBOX_SIZE),
+        ):
+            with self.subTest(bad_addr=bad_addr, size=size):
+                with self.assertRaises(ValueError) as ctx:
+                    hil_u2b24e.validate_ram_addr("HIL_MAILBOX", bad_addr, size)
+                msg = str(ctx.exception)
+                self.assertIn("0xfde00000..0xfde10000", msg)
+                self.assertIn("0xfe000000..0xfe060000", msg)
+
+        for non_int in (None, "0xfde00000", True, False, 1.5, []):
+            with self.subTest(non_int=non_int):
+                with self.assertRaises(ValueError):
+                    hil_u2b24e.validate_ram_addr("e_entry", non_int, 1)
+
+    def test_dry_run_accepts_valid_ram_elf_and_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            elf_path = Path(td) / "valid_u2b24e.elf"
+            elf_path.write_bytes(
+                build_u2b24e_elf32(
+                    e_entry=0xFE000000,
+                    load_paddr=0xFE000000,
+                    symbols={
+                        "_start": 0xFE000000,
+                        "rust_main": 0xFE000004,
+                        "_halt": 0xFE05FFFF,
+                        "HIL_MAILBOX": 0xFDE0FFC0,
+                    },
+                )
+            )
+            proc = _run_cli("--elf", str(elf_path), "--backend", "dry-run")
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            self.assertIn("DRY-RUN PASS", proc.stdout)
+
+    def test_dry_run_and_gdb_cli_reject_crafted_non_ram_symbols_without_invoking_gdb(self) -> None:
+        cases = [
+            (
+                "crafted_flash_entry_mailbox_halt",
+                0x00000000,
+                {
+                    "_start": 0xFDE00000,
+                    "rust_main": 0xFDE00004,
+                    "_halt": 0x00000004,
+                    "HIL_MAILBOX": 0x00000000,
+                },
+            ),
+            (
+                "non_ram_entry",
+                0x00000000,
+                {
+                    "_start": 0xFE000000,
+                    "rust_main": 0xFE000004,
+                    "_halt": 0xFE000008,
+                    "HIL_MAILBOX": 0xFDE00000,
+                },
+            ),
+            (
+                "non_ram_start",
+                0xFE000000,
+                {
+                    "_start": 0x00000000,
+                    "rust_main": 0xFE000004,
+                    "_halt": 0xFE000008,
+                    "HIL_MAILBOX": 0xFDE00000,
+                },
+            ),
+            (
+                "non_ram_rust_main",
+                0xFE000000,
+                {
+                    "_start": 0xFE000000,
+                    "rust_main": 0x00000010,
+                    "_halt": 0xFE000008,
+                    "HIL_MAILBOX": 0xFDE00000,
+                },
+            ),
+            (
+                "non_ram_halt",
+                0xFE000000,
+                {
+                    "_start": 0xFE000000,
+                    "rust_main": 0xFE000004,
+                    "_halt": 0x00000004,
+                    "HIL_MAILBOX": 0xFDE00000,
+                },
+            ),
+            (
+                "mailbox_straddling_local_ram_end",
+                0xFE000000,
+                {
+                    "_start": 0xFE000000,
+                    "rust_main": 0xFE000004,
+                    "_halt": 0xFE000008,
+                    "HIL_MAILBOX": 0xFDE0FFE0,
+                },
+            ),
+            (
+                "mailbox_straddling_cluster_ram_end",
+                0xFE000000,
+                {
+                    "_start": 0xFE000000,
+                    "rust_main": 0xFE000004,
+                    "_halt": 0xFE000008,
+                    "HIL_MAILBOX": 0xFE05FFC1,
+                },
+            ),
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            marker = root / "gdb_was_invoked.txt"
+            dummy_gdb = root / "dummy_gdb.sh"
+            dummy_gdb.write_text(
+                f"#!/bin/sh\necho invoked > {marker}\nexit 0\n",
+                encoding="utf-8",
+            )
+            dummy_gdb.chmod(dummy_gdb.stat().st_mode | stat.S_IXUSR)
+
+            for label, e_entry, syms in cases:
+                with self.subTest(case=label):
+                    elf_path = root / f"{label}.elf"
+                    elf_path.write_bytes(
+                        build_u2b24e_elf32(
+                            e_entry=e_entry,
+                            load_paddr=0xFDE00000,
+                            symbols=syms,
+                        )
+                    )
+
+                    dry = _run_cli("--elf", str(elf_path), "--backend", "dry-run")
+                    self.assertNotEqual(dry.returncode, 0, msg=f"{label} unexpectedly passed dry-run")
+                    self.assertNotIn("DRY-RUN PASS", dry.stdout)
+                    self.assertIn("Refusing non-RAM", dry.stderr)
+
+                    gdb_proc = _run_cli(
+                        "--elf",
+                        str(elf_path),
+                        "--backend",
+                        "gdb",
+                        "--gdb-target",
+                        "127.0.0.1:2331",
+                        "--gdb-bin",
+                        str(dummy_gdb),
+                    )
+                    self.assertNotEqual(gdb_proc.returncode, 0, msg=f"{label} unexpectedly passed gdb")
+                    self.assertIn("Refusing non-RAM", gdb_proc.stderr)
+                    self.assertFalse(marker.exists(), msg=f"dummy_gdb was invoked for {label}")
+
+    def test_build_gdb_batch_script_validates_addresses(self) -> None:
+        valid_script = hil_u2b24e.build_gdb_batch_script(
+            target="127.0.0.1:2331",
+            e_entry=0xFE000000,
+            mb_addr=0xFDE00000,
+            halt_addr=0xFE000008,
+            zero_bin_path="/tmp/zero.bin",
+            seg_files=[(0xFE000000, "/tmp/seg0.bin")],
+            out_bin_path="/tmp/out.bin",
+        )
+        self.assertIn("set $pc = 0xfe000000", valid_script)
+        self.assertIn("break *0xfe000008", valid_script)
+        self.assertIn("dump binary memory /tmp/out.bin 0xfde00000 0xfde00040", valid_script)
+
+        invalid_kwargs = [
+            {"e_entry": 0x00000000},
+            {"mb_addr": 0x00000000},
+            {"mb_addr": 0xFDE0FFE0},
+            {"halt_addr": 0x00000004},
+            {"seg_files": [(0x00000000, "/tmp/seg0.bin")]},
+            {"e_entry": -4},
+            {"mb_addr": "0xfde00000"},
+            {"halt_addr": True},
+        ]
+        for override in invalid_kwargs:
+            with self.subTest(override=override):
+                kwargs = {
+                    "target": "127.0.0.1:2331",
+                    "e_entry": 0xFE000000,
+                    "mb_addr": 0xFDE00000,
+                    "halt_addr": 0xFE000008,
+                    "zero_bin_path": "/tmp/zero.bin",
+                    "seg_files": [(0xFE000000, "/tmp/seg0.bin")],
+                    "out_bin_path": "/tmp/out.bin",
+                }
+                kwargs.update(override)
+                with self.assertRaises(ValueError):
+                    hil_u2b24e.build_gdb_batch_script(**kwargs)
+
+    def test_run_gdb_direct_call_rejects_invalid_ram_before_resolving_gdb(self) -> None:
+        valid_segs = [(0xFE000000, b"\x00" * 16, 16)]
+
+        with mock.patch.object(
+            hil_u2b24e,
+            "resolve_gdb_bin",
+            side_effect=AssertionError("resolve_gdb_bin must not be called"),
+        ):
+            for e_entry, syms, segs in (
+                (0x00000000, {"_halt": 0xFE000008, "HIL_MAILBOX": 0xFDE00000}, valid_segs),
+                (0xFE000000, {"_halt": 0x00000004, "HIL_MAILBOX": 0xFDE00000}, valid_segs),
+                (0xFE000000, {"_halt": 0xFE000008, "HIL_MAILBOX": 0xFDE0FFE0}, valid_segs),
+                (0xFE000000, {"_start": 0x00000000, "_halt": 0xFE000008}, valid_segs),
+                (0xFE000000, {"_halt": 0xFE000008, "HIL_MAILBOX": None}, valid_segs),
+                (0xFE000000, {"_halt": 0xFE000008, "HIL_MAILBOX": 0xFDE00000}, [(0x00000000, b"\x00" * 4, 4)]),
+            ):
+                with self.subTest(e_entry=e_entry, syms=syms, segs=segs):
+                    with self.assertRaises(ValueError):
+                        hil_u2b24e.run_gdb(
+                            "crafted.elf",
+                            "127.0.0.1:2331",
+                            "base",
+                            e_entry,
+                            segs,
+                            syms,
+                            gdb_bin="/nonexistent/gdb",
+                        )
+
+            # Fallback MAILBOX_ADDR must also be validated when HIL_MAILBOX is omitted
+            with mock.patch.object(hil_u2b24e, "MAILBOX_ADDR", 0xFDE0FFE0):
+                with self.assertRaises(ValueError):
+                    hil_u2b24e.run_gdb(
+                        "crafted.elf",
+                        "127.0.0.1:2331",
+                        "base",
+                        0xFE000000,
+                        valid_segs,
+                        {"_halt": 0xFE000008},
+                        gdb_bin="/nonexistent/gdb",
+                    )
+
+    def test_run_winidea_direct_call_validates_before_touching_isystem(self) -> None:
+        valid_segs = [(0xFE000000, b"\x00" * 16, 16)]
+        passing_mb = struct.pack(
+            "<11I", 0x52483835, 1, 0, 55, 1, 0, 0, 0, 0, 0x1234, 1
+        ) + (b"\x00" * 20)
+
+        # Invalid addresses must fail before importing or calling isystem.connect
+        with mock.patch.dict(sys.modules, {"isystem": None, "isystem.connect": None}):
+            for e_entry, syms, segs in (
+                (0x00000000, {"_halt": 0xFE000008, "HIL_MAILBOX": 0xFDE00000}, valid_segs),
+                (0xFE000000, {"_halt": 0x00000004, "HIL_MAILBOX": 0xFDE00000}, valid_segs),
+                (0xFE000000, {"_halt": 0xFE000008, "HIL_MAILBOX": 0xFDE0FFE0}, valid_segs),
+                (0xFE000000, {"rust_main": 0x00000000, "_halt": 0xFE000008}, valid_segs),
+                (0xFE000000, {"_halt": 0xFE000008, "HIL_MAILBOX": 0xFDE00000}, [(0x00000000, b"\x00" * 4, 4)]),
+            ):
+                with self.subTest(e_entry=e_entry, syms=syms, segs=segs):
+                    with self.assertRaises(ValueError):
+                        hil_u2b24e.run_winidea("ws.xjrf", "base", e_entry, segs, syms)
+
+            # Fallback MAILBOX_ADDR must also be validated when HIL_MAILBOX is omitted
+            with mock.patch.object(hil_u2b24e, "MAILBOX_ADDR", 0x00000000):
+                with self.assertRaises(ValueError):
+                    hil_u2b24e.run_winidea(
+                        "ws.xjrf",
+                        "base",
+                        0xFE000000,
+                        valid_segs,
+                        {"_halt": 0xFE000008},
+                    )
+
+        # Valid RAM addresses (including MAILBOX_ADDR fallback) succeed
+        pkg, ic, _cm, dc = _make_fake_isystem(passing_mb)
+        with mock.patch.dict(sys.modules, {"isystem": pkg, "isystem.connect": ic}):
+            ok = hil_u2b24e.run_winidea(
+                "ws.xjrf",
+                "base",
+                0xFE000000,
+                valid_segs,
+                {"_halt": 0xFE000008},
+            )
+        self.assertTrue(ok)
+        dc.setBP.assert_called_once_with(0xFE000008)
+        dc.writeRegister.assert_called_once_with(
+            ic.IConnectDebug.fRealTime, "PC", 0xFE000000
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
