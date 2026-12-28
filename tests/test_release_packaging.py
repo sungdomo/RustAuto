@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,14 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 RELEASE_COMMON = ROOT_DIR / "scripts" / "release-common.sh"
 PACKAGE_RELEASE = ROOT_DIR / "scripts" / "package-release.sh"
 INSTALL_TOOLCHAIN = ROOT_DIR / "scripts" / "install-toolchain.sh"
+TEST_RELEASE_TARBALL = ROOT_DIR / "scripts" / "test-release-tarball.sh"
+
+STD_TARGETS = [
+    "tricore-tc162-unknown-rustauto-eabi",
+    "tricore-tc18-unknown-rustauto-eabi",
+    "rh850-g3m-unknown-rustauto-eabi",
+    "rh850-g4mh-unknown-rustauto-eabi",
+]
 
 NOSTD_TARGETS = [
     "tricore-tc162-unknown-none-eabi",
@@ -384,10 +393,11 @@ class TestReleasePackaging(unittest.TestCase):
             self.assertTrue((prefix / "MANIFEST.sha256").is_file())
             self.assertEqual(list(root.glob(".rustauto-stage.*")), [])
 
-            # Confirm staged install ran pre-copy verification in archive root and post-copy in STAGE_DIR
+            # Confirm staged install ran pre-copy verification in archive root and PREBUILT_DIR (never in STAGE_DIR)
             log_lines = sha_log.read_text(encoding="utf-8").splitlines()
             self.assertTrue(any(f"PWD={archive}" in line for line in log_lines))
-            self.assertTrue(any(".rustauto-stage." in line for line in log_lines))
+            self.assertTrue(any(f"PWD={archive / 'toolchain'}" in line for line in log_lines))
+            self.assertFalse(any(".rustauto-stage." in line for line in log_lines))
 
             # Verify --verify passes with both 4 and 1 workers
             for jobs in ("4", "1"):
@@ -455,6 +465,36 @@ class TestReleasePackaging(unittest.TestCase):
                 self.assertEqual(sentinel.read_text(encoding="utf-8"), "unchanged")
                 self.assertEqual(list(tc_parent.glob(".rustauto-stage.*")), [])
 
+            # 3b. Corrupted ./toolchain/ fails before invoking cp -a or creating parent/stage dirs
+            corrupt_fast = root / "corrupt_fast"
+            shutil.copytree(archive, corrupt_fast)
+            with (corrupt_fast / "toolchain" / "BUILD_METADATA.txt").open("a", encoding="utf-8") as fh:
+                fh.write("\ncorrupted-fast\n")
+            cp_wrap_dir = root / "cp_wrap_bin"
+            cp_wrap_dir.mkdir()
+            cp_log = root / "cp_calls.log"
+            real_cp = shutil.which("cp")
+            assert real_cp is not None
+            _make_executable(
+                cp_wrap_dir / "cp",
+                "#!/usr/bin/env bash\n"
+                f'printf "%s\\n" "$*" >> "{cp_log}"\n'
+                f'exec "{real_cp}" "$@"\n',
+            )
+            fast_parent = root / "fast_parent"
+            fast_prefix = fast_parent / "prefix"
+            res_fast = subprocess.run(
+                ["bash", str(corrupt_fast / "scripts" / "install-toolchain.sh"), "--prefix", str(fast_prefix)],
+                env={"PATH": f"{cp_wrap_dir}:{os.environ['PATH']}", "RUSTAUTO_JOBS": "4"},
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(res_fast.returncode, 0)
+            self.assertFalse(fast_prefix.exists())
+            self.assertFalse(fast_parent.exists(), "parent dir should not be created on pre-copy checksum failure")
+            self.assertFalse(cp_log.exists(), "cp should not be invoked when ./toolchain/ checksum fails pre-copy")
+
             # 4. In-place install verifies once and rejects corruption
             inplace_ok = root / "inplace_ok"
             shutil.copytree(archive, inplace_ok)
@@ -488,6 +528,405 @@ class TestReleasePackaging(unittest.TestCase):
                 capture_output=True,
             )
             self.assertNotEqual(res_ip_bad.returncode, 0)
+
+    def test_clone_archive_dir_hardlinks_unlink_safety_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkg_dir = root / "rustauto-0.4.0-linux-x86_64"
+            _create_synthetic_archive(pkg_dir)
+
+            orig_top_sha = hashlib.sha256((pkg_dir / "BUILD_METADATA.txt").read_bytes()).hexdigest()
+            orig_tc_sha = hashlib.sha256((pkg_dir / "toolchain" / "BUILD_METADATA.txt").read_bytes()).hexdigest()
+            orig_manifest = (pkg_dir / "MANIFEST.sha256").read_bytes()
+
+            # 1. Hardlink clone shares inodes for untouched files, and unlinking before edit preserves PKG_DIR
+            clone_dir = root / "clone_pkg"
+            res = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f'source "{RELEASE_COMMON}" && clone_archive_dir "{pkg_dir}" "{clone_dir}"',
+                ],
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertEqual(
+                (pkg_dir / "toolchain" / "lib" / "libdummy_00.rlib").stat().st_ino,
+                (clone_dir / "toolchain" / "lib" / "libdummy_00.rlib").stat().st_ino,
+                "clone_archive_dir should hardlink files on the same filesystem",
+            )
+
+            # Simulate tamper and upgrade edits with unlink-before-write
+            for rel in ("BUILD_METADATA.txt", "toolchain/BUILD_METADATA.txt"):
+                target = clone_dir / rel
+                target.unlink()
+                target.write_text("Product: RustAuto Compiler Distribution\nVersion: 0.4.0-upgrade\n", encoding="utf-8")
+
+            self.assertEqual(
+                hashlib.sha256((pkg_dir / "BUILD_METADATA.txt").read_bytes()).hexdigest(),
+                orig_top_sha,
+            )
+            self.assertEqual(
+                hashlib.sha256((pkg_dir / "toolchain" / "BUILD_METADATA.txt").read_bytes()).hexdigest(),
+                orig_tc_sha,
+            )
+            self.assertEqual((pkg_dir / "MANIFEST.sha256").read_bytes(), orig_manifest)
+
+            # 2. Fallback to cp -a when cp -al fails (e.g. filesystem without hardlink support)
+            cp_wrap = root / "no_hardlink_bin"
+            cp_wrap.mkdir()
+            real_cp = shutil.which("cp")
+            assert real_cp is not None
+            _make_executable(
+                cp_wrap / "cp",
+                "#!/usr/bin/env bash\n"
+                'if [[ "${1:-}" == "-al" ]]; then exit 1; fi\n'
+                f'exec "{real_cp}" "$@"\n',
+            )
+            fallback_dir = root / "fallback_pkg"
+            fb_env = os.environ.copy()
+            fb_env["PATH"] = f"{cp_wrap}:{os.environ['PATH']}"
+            res_fb = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f'source "{RELEASE_COMMON}" && clone_archive_dir "{pkg_dir}" "{fallback_dir}"',
+                ],
+                env=fb_env,
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res_fb.returncode, 0, msg=res_fb.stderr)
+            self.assertNotEqual(
+                (pkg_dir / "toolchain" / "lib" / "libdummy_00.rlib").stat().st_ino,
+                (fallback_dir / "toolchain" / "lib" / "libdummy_00.rlib").stat().st_ino,
+                "fallback should copy distinct inodes when cp -al fails",
+            )
+
+    def test_patch_sha256_manifest_matches_full_generate_and_passes_installer(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkg_dir = root / "rustauto-0.4.0-linux-x86_64"
+            _create_synthetic_archive(pkg_dir)
+            orig_manifest = (pkg_dir / "MANIFEST.sha256").read_bytes()
+
+            upgrade_dir = root / "upgrade-pkg"
+            res_clone = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f'source "{RELEASE_COMMON}" && clone_archive_dir "{pkg_dir}" "{upgrade_dir}"',
+                ],
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res_clone.returncode, 0, msg=res_clone.stderr)
+
+            for rel in ("BUILD_METADATA.txt", "toolchain/BUILD_METADATA.txt"):
+                (upgrade_dir / rel).unlink()
+                (upgrade_dir / rel).write_text(
+                    "Product: RustAuto Compiler Distribution\nVersion: 0.4.0-upgrade\n",
+                    encoding="utf-8",
+                )
+
+            wrap_dir = root / "sha_wrap"
+            wrap_dir.mkdir()
+            sha_log = root / "patch_sha.log"
+            _make_sha256sum_logger(wrap_dir, sha_log)
+            env = os.environ.copy()
+            env["PATH"] = f"{wrap_dir}:{os.environ['PATH']}"
+
+            res_patch = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f'source "{RELEASE_COMMON}" && patch_sha256_manifest "{upgrade_dir}" '
+                    f'"{upgrade_dir}/MANIFEST.sha256" "./BUILD_METADATA.txt" "./toolchain/BUILD_METADATA.txt"',
+                ],
+                env=env,
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res_patch.returncode, 0, msg=res_patch.stderr)
+
+            # Confirm sha256sum only hashed the 2 modified metadata files
+            log_text = sha_log.read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(log_text), 1, f"expected 1 targeted sha256sum call, got {log_text}")
+            self.assertIn("./BUILD_METADATA.txt ./toolchain/BUILD_METADATA.txt", log_text[0])
+
+            # Confirm PKG_DIR/MANIFEST.sha256 was not mutated
+            self.assertEqual((pkg_dir / "MANIFEST.sha256").read_bytes(), orig_manifest)
+
+            # Confirm patched manifest matches a full generate_sha256_manifest byte-for-byte
+            full_manifest = root / "FULL_MANIFEST.sha256"
+            res_full = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f'source "{RELEASE_COMMON}" && generate_sha256_manifest "{upgrade_dir}" "{full_manifest}"',
+                ],
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res_full.returncode, 0, msg=res_full.stderr)
+            self.assertEqual(
+                (upgrade_dir / "MANIFEST.sha256").read_bytes(),
+                full_manifest.read_bytes(),
+                "patched manifest must match full generate_sha256_manifest byte-for-byte",
+            )
+
+            # Confirm patched archive passes install-toolchain.sh verification
+            upgrade_prefix = root / "upgrade_installed"
+            res_inst = subprocess.run(
+                ["bash", str(upgrade_dir / "scripts" / "install-toolchain.sh"), "--prefix", str(upgrade_prefix)],
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res_inst.returncode, 0, msg=res_inst.stderr)
+
+    def test_release_tarball_script_end_to_end_parallel_and_elf_dwarf_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkg_name = "rustauto-0.4.0-linux-x86_64"
+            pkg_dir = root / "stage" / pkg_name
+            tc_dir = pkg_dir / "toolchain"
+
+            # Populate full synthetic archive layout required by test-release-tarball.sh
+            _create_synthetic_archive(pkg_dir)
+            for extra_bin in ("clang", "clang++", "lld"):
+                _make_executable(tc_dir / "bin" / extra_bin)
+            _make_executable(tc_dir / "libexec" / "rust-analyzer-proc-macro-srv")
+
+            rust_src = tc_dir / "lib" / "rustlib" / "src" / "rust" / "library"
+            for req_src in ("core/src/lib.rs", "alloc/src/lib.rs", "std/src/lib.rs", "proc_macro/src/lib.rs"):
+                p = rust_src / req_src
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("// stub\n", encoding="utf-8")
+
+            share_dir = tc_dir / "share" / "rustauto"
+            for req_share in (
+                "bsp/common/tricore_startup.inc",
+                "bsp/common/rh850_startup.inc",
+                "bsp/tricore-tc3xx/start.s",
+                "bsp/tricore-tc3xx/memory.x",
+                "bsp/tricore-tc4xx/start.s",
+                "bsp/tricore-tc4xx/memory.x",
+                "bsp/rh850-u2x/start.s",
+                "bsp/rh850-u2x/memory.x",
+                "cmake/tricore-rustauto.cmake",
+                "cmake/rh850-rustauto.cmake",
+                "qualification/SAFETY_MANUAL.md",
+                "crates/rustauto-cc/Cargo.toml",
+                "crates/rustauto-bmhd/Cargo.toml",
+                "crates/rustauto-profile/Cargo.toml",
+            ):
+                p = share_dir / req_share
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("# stub\n", encoding="utf-8")
+
+            for tgt in NOSTD_TARGETS:
+                for base in (tc_dir / "lib" / "rustlib" / tgt / "lib", pkg_dir / "sysroot" / tgt):
+                    base.mkdir(parents=True, exist_ok=True)
+                    for lib in ("libcore.rlib", "libcompiler_builtins.rlib", "liballoc.rlib", "libprofiler_builtins.rlib"):
+                        (base / lib).write_bytes(b"rlib")
+                    hal = "librustauto_tricore.rlib" if tgt.startswith("tricore-") else "librustauto_rh850.rlib"
+                    (base / hal).write_bytes(b"hal")
+
+            for tgt in STD_TARGETS:
+                for base in (tc_dir / "lib" / "rustlib" / tgt / "lib", pkg_dir / "sysroot" / tgt):
+                    base.mkdir(parents=True, exist_ok=True)
+                    (base / "libstd-deadbeef.rlib").write_bytes(b"std")
+
+            (pkg_dir / "targets").mkdir(parents=True, exist_ok=True)
+            (pkg_dir / "patches").mkdir(parents=True, exist_ok=True)
+            (pkg_dir / "patches" / "rust-1.101-rustauto.patch").write_text("", encoding="utf-8")
+            for demo in ("cargo-nostd-demo", "cargo-std-demo", "cargo-c-ffi-demo"):
+                demo_dir = pkg_dir / "examples" / demo
+                demo_dir.mkdir(parents=True, exist_ok=True)
+                (demo_dir / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "rustauto"\n', encoding="utf-8")
+            (pkg_dir / "examples" / "cmake-cpp-demo").mkdir(parents=True, exist_ok=True)
+
+            # Regenerate MANIFEST.sha256 after adding all synthetic files
+            res_man = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f'source "{RELEASE_COMMON}" && generate_sha256_manifest "{pkg_dir}" "{pkg_dir}/MANIFEST.sha256"',
+                ],
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res_man.returncode, 0, msg=res_man.stderr)
+
+            tarball = root / f"{pkg_name}-full.tar.gz"
+            subprocess.run(["tar", "-czf", str(tarball), "-C", str(root / "stage"), pkg_name], check=True)
+
+            # Create mock host tools (rustup, cargo, readelf, llvm-dwarfdump, cmake)
+            mock_bin = root / "mock_bin"
+            mock_bin.mkdir()
+            rustup_state = root / "rustup_state.txt"
+            cargo_log = root / "cargo_calls.log"
+            readelf_log = root / "readelf_calls.log"
+            dwarf_log = root / "dwarf_calls.log"
+
+            _make_executable(
+                mock_bin / "rustup",
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f'STATE="{rustup_state}"\n'
+                'touch "${STATE}"\n'
+                'if [[ "${1:-}" == "toolchain" ]]; then\n'
+                '  case "${2:-}" in\n'
+                '    link)\n'
+                '      grep -Fxv "$3" "${STATE}" > "${STATE}.tmp" || true\n'
+                '      printf "%s\\n" "$3" >> "${STATE}.tmp"\n'
+                '      mv -f "${STATE}.tmp" "${STATE}"\n'
+                '      ;;\n'
+                '    uninstall)\n'
+                '      grep -Fxv "$3" "${STATE}" > "${STATE}.tmp" || true\n'
+                '      mv -f "${STATE}.tmp" "${STATE}"\n'
+                '      ;;\n'
+                '    list)\n'
+                '      cat "${STATE}"\n'
+                '      ;;\n'
+                '  esac\n'
+                'fi\n',
+            )
+            _make_executable(
+                mock_bin / "cargo",
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'sub="${1:-}"\n'
+                'demo="$(basename "$PWD")"\n'
+                'if [[ "${sub}" == "fmt" ]]; then exit 0; fi\n'
+                'tgt=""\n'
+                'args=("$@")\n'
+                'for ((i=0; i<${#args[@]}; i++)); do\n'
+                '  if [[ "${args[$i]}" == "--target" ]]; then tgt="${args[$((i+1))]}"; fi\n'
+                'done\n'
+                f'printf "%s %s %s %s\\n" "${{sub}}" "${{demo}}" "${{tgt}}" "${{CARGO_TARGET_DIR:-}}" >> "{cargo_log}"\n'
+                'if [[ "${sub}" == "build" ]]; then\n'
+                '  out="${CARGO_TARGET_DIR}/${tgt}/release/${demo}"\n'
+                '  mkdir -p "$(dirname "${out}")"\n'
+                '  printf "ELF:%s:%s\\n" "${demo}" "${tgt}" > "${out}"\n'
+                'fi\n',
+            )
+            _make_executable(
+                mock_bin / "readelf",
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f'printf "%s\\n" "$*" >> "{readelf_log}"\n'
+                'if [[ "${MOCK_BAD_READELF:-0}" == "1" ]]; then\n'
+                '  printf "  [ 1] .bss NOBITS d0000000 001000\\n"\n'
+                'else\n'
+                '  printf "  [ 1] .bss NOBITS 70000000 001000\\n"\n'
+                'fi\n',
+            )
+            _make_executable(
+                mock_bin / "llvm-dwarfdump",
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f'printf "%s\\n" "$*" >> "{dwarf_log}"\n'
+                'if [[ "${MOCK_BAD_DWARF:-0}" == "1" ]]; then exit 1; fi\n',
+            )
+            _make_executable(
+                mock_bin / "cmake",
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'build_dir=""\n'
+                'tc_file=""\n'
+                'args=("$@")\n'
+                'for ((i=0; i<${#args[@]}; i++)); do\n'
+                '  if [[ "${args[$i]}" == "-B" ]]; then build_dir="${args[$((i+1))]}"; fi\n'
+                '  if [[ "${args[$i]}" == -DCMAKE_TOOLCHAIN_FILE=* ]]; then tc_file="${args[$i]#-DCMAKE_TOOLCHAIN_FILE=}"; fi\n'
+                'done\n'
+                'prefix="$(dirname "$(dirname "$(dirname "$(dirname "${tc_file}")")")")"\n'
+                'mkdir -p "${build_dir}"\n'
+                'printf "RUSTAUTO_TOOLCHAIN_DIR:PATH=%s\\nRUSTAUTO_STACK_ANALYZER:FILEPATH=%s/bin/rustauto-stack-analyzer\\n" '
+                '"${prefix}" "${prefix}" > "${build_dir}/CMakeCache.txt"\n',
+            )
+
+            env = os.environ.copy()
+            env["PATH"] = f"{mock_bin}:{os.environ['PATH']}"
+            env["RUSTAUTO_JOBS"] = "4"
+            env["LLVM_DWARFDUMP"] = str(mock_bin / "llvm-dwarfdump")
+
+            res = subprocess.run(
+                ["bash", str(TEST_RELEASE_TARBALL), str(tarball)],
+                env=env,
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res.returncode, 0, msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+
+            # Verify 16 clippy + 16 build invocations with 16 distinct isolated CARGO_TARGET_DIR paths
+            cargo_lines = cargo_log.read_text(encoding="utf-8").splitlines()
+            clippy_lines = [line for line in cargo_lines if line.startswith("clippy ")]
+            build_lines = [line for line in cargo_lines if line.startswith("build ")]
+            self.assertEqual(len(clippy_lines), 16)
+            self.assertEqual(len(build_lines), 16)
+            target_dirs = {line.split()[3] for line in build_lines}
+            self.assertEqual(len(target_dirs), 16, "each (demo, target) build must use an isolated CARGO_TARGET_DIR")
+
+            # Verify readelf -S ran for both tricore-tc18-unknown-none-eabi demos and llvm-dwarfdump --verify ran 16 times
+            readelf_lines = readelf_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(readelf_lines), 2)
+            self.assertTrue(all("tricore-tc18-unknown-none-eabi" in line for line in readelf_lines))
+
+            dwarf_lines = dwarf_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(dwarf_lines), 16)
+            self.assertTrue(all(line.startswith("--verify ") for line in dwarf_lines))
+
+            # Verify exactly 3 --verify runs (upgrade version, default active after rollback, --prefix)
+            verify_lines = [
+                line for line in res.stdout.splitlines() if "Verifying installed toolchain integrity" in line
+            ]
+            self.assertEqual(len(verify_lines), 3, f"expected 3 deduplicated --verify passes, got: {verify_lines}")
+
+            # Verify readelf -S failure fails test-release-tarball.sh
+            bad_readelf_env = env.copy()
+            bad_readelf_env["MOCK_BAD_READELF"] = "1"
+            res_bad_readelf = subprocess.run(
+                ["bash", str(TEST_RELEASE_TARBALL), str(tarball)],
+                env=bad_readelf_env,
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(res_bad_readelf.returncode, 0)
+
+            # Verify llvm-dwarfdump --verify failure fails test-release-tarball.sh
+            bad_dwarf_env = env.copy()
+            bad_dwarf_env["MOCK_BAD_DWARF"] = "1"
+            res_bad_dwarf = subprocess.run(
+                ["bash", str(TEST_RELEASE_TARBALL), str(tarball)],
+                env=bad_dwarf_env,
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(res_bad_dwarf.returncode, 0)
 
 
 if __name__ == "__main__":

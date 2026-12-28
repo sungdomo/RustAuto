@@ -111,7 +111,7 @@ Builds and verifies the reproducible base release archive (`build/release/rustau
 
 ```bash
 make LLC=build/llvm-rustc/bin/llc \
-     build-safety-tools package-release package-toolchain test-package-standalone
+     build-safety-tools package-release package-toolchain
 bash scripts/test-release-tarball.sh "build/release/rustauto-${RUSTAUTO_VERSION}-linux-x86_64-full.tar.gz"
 ```
 

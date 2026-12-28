@@ -12,6 +12,8 @@ ACTION="install"
 ACTION_SET=0
 ACTION_ARG=""
 STAGE_DIR=""
+TOP_MANIFEST_TMP=""
+TC_MANIFEST_TMP=""
 
 RUSTAUTO_CLI_BINS=(
   rustauto-self-test
@@ -346,6 +348,12 @@ PREFIX="$(resolve_abs_path "${PREFIX}")"
 cleanup_stage() {
   if [[ -n "${STAGE_DIR}" && -d "${STAGE_DIR}" ]]; then
     rm -rf "${STAGE_DIR}"
+  fi
+  if [[ -n "${TOP_MANIFEST_TMP}" && -f "${TOP_MANIFEST_TMP}" ]]; then
+    rm -f "${TOP_MANIFEST_TMP}"
+  fi
+  if [[ -n "${TC_MANIFEST_TMP}" && -f "${TC_MANIFEST_TMP}" ]]; then
+    rm -f "${TC_MANIFEST_TMP}"
   fi
 }
 trap cleanup_stage EXIT
@@ -875,22 +883,18 @@ install_from_archive() {
       exit 1
     fi
   else
-    local top_manifest
-    top_manifest="$(mktemp)"
-    trap 'rm -f "${top_manifest}"' RETURN
-    grep -Ev '^[0-9a-fA-F]{64}[[:space:]][[:space:]*]\./toolchain/' "${MANIFEST_FILE}" > "${top_manifest}" || true
-    if [[ -s "${top_manifest}" ]]; then
+    TOP_MANIFEST_TMP="$(mktemp)"
+    grep -Ev '^[0-9a-fA-F]{64}[[:space:]][[:space:]*]\./toolchain/' "${MANIFEST_FILE}" > "${TOP_MANIFEST_TMP}" || true
+    if [[ -s "${TOP_MANIFEST_TMP}" ]]; then
       echo "[install-toolchain] Verifying release archive top-level checksums (${MANIFEST_FILE})..."
-      if ! verify_sha256_manifest_parallel "${ROOT_DIR}" "${top_manifest}"; then
-        rm -f "${top_manifest}"
-        trap - RETURN
+      if ! verify_sha256_manifest_parallel "${ROOT_DIR}" "${TOP_MANIFEST_TMP}"; then
         echo "ERROR: Checksum verification failed against ${MANIFEST_FILE}." >&2
         echo "Re-download or re-extract the release archive and retry. Target prefix '${PREFIX}' was not modified." >&2
         exit 1
       fi
     fi
-    rm -f "${top_manifest}"
-    trap - RETURN
+    rm -f "${TOP_MANIFEST_TMP}"
+    TOP_MANIFEST_TMP=""
   fi
 
   validate_toolchain_layout "${PREBUILT_DIR}/bin" "${ROOT_DIR}/scripts" "prebuilt"
@@ -900,6 +904,18 @@ install_from_archive() {
     stage_archive_extras "${PREFIX}"
     extract_toolchain_manifest "${MANIFEST_FILE}" "${PREFIX}/MANIFEST.sha256" 1
   else
+    TC_MANIFEST_TMP="$(mktemp)"
+    sed -n 's|^\([0-9a-fA-F]\{64\}[[:space:]][[:space:]*]\)\./toolchain/|\1./|p' "${MANIFEST_FILE}" > "${TC_MANIFEST_TMP}"
+    if [[ ! -s "${TC_MANIFEST_TMP}" ]]; then
+      echo "ERROR: ${MANIFEST_FILE} contains no ./toolchain/ checksum entries; refusing to skip toolchain verification." >&2
+      exit 1
+    fi
+    echo "[install-toolchain] Verifying release archive toolchain checksums (${MANIFEST_FILE})..."
+    if ! verify_sha256_manifest_parallel "${PREBUILT_DIR}" "${TC_MANIFEST_TMP}"; then
+      echo "ERROR: Checksum verification failed for ./toolchain/ entries in ${MANIFEST_FILE}; target prefix '${PREFIX}' was not modified." >&2
+      exit 1
+    fi
+
     local parent_dir
     parent_dir="$(dirname "${PREFIX}")"
     mkdir -p "${parent_dir}"
@@ -910,15 +926,8 @@ install_from_archive() {
     stage_archive_extras "${STAGE_DIR}"
 
     local stage_manifest="${STAGE_DIR}/MANIFEST.sha256"
-    if ! extract_toolchain_manifest "${MANIFEST_FILE}" "${stage_manifest}" 0; then
-      echo "ERROR: ${MANIFEST_FILE} contains no ./toolchain/ checksum entries; refusing to skip staging verification." >&2
-      exit 1
-    fi
-    echo "[install-toolchain] Verifying staged toolchain checksums (${stage_manifest})..."
-    if ! verify_sha256_manifest_parallel "${STAGE_DIR}" "${stage_manifest}"; then
-      echo "ERROR: staged toolchain verification failed in ${STAGE_DIR}; target prefix '${PREFIX}' was not modified." >&2
-      exit 1
-    fi
+    mv -f "${TC_MANIFEST_TMP}" "${stage_manifest}"
+    TC_MANIFEST_TMP=""
 
     validate_toolchain_layout "${STAGE_DIR}/bin" "${STAGE_DIR}/scripts" "staged"
 
