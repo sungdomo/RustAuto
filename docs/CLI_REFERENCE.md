@@ -78,7 +78,7 @@ rustauto-self-test --prefix /opt/rustauto --skip-compile-check --json
 
 ## 2. `cargo-rustauto-new`
 
-Offline project scaffolding CLI for all 10 RustAuto targets (6 `#![no_std]` + 4 `std`) and 3 board profiles (`qemu`, `silicon`, `ram-hil`). Generated projects include `.cargo/config.toml` (with `runner = "rustauto-runner"` for QEMU board mode), `rust-toolchain.toml`, `.vscode/settings.json`, and—for C/C++ templates—`.clangd` and `.clang-tidy` presets.
+Offline project scaffolding CLI for all 10 RustAuto targets (6 `#![no_std]` + 4 `std`) and 3 board profiles (`qemu`, `silicon`, `ram-hil`). Generated projects include `.cargo/config.toml` (with `runner = "rustauto-runner"` for QEMU board mode), `rust-toolchain.toml` (auto-pinned to `rustauto-<version>` when `BUILD_METADATA.txt` is present), `.vscode/settings.json`, `.vscode/tasks.json`, `.vscode/launch.json` (with `preLaunchTask` wiring), starter debugger configs (`debug.cmm`, `.gdbinit`, `debug.wsx`, `debug.xjrf`), and—for C/C++ templates—`.clangd`, `.clang-tidy`, and (for `cmake-cpp`) `CMakePresets.json`.
 
 ### Usage
 
@@ -99,7 +99,8 @@ cargo-rustauto-new <PATH> [OPTIONS]
 | `--name <NAME>` | Override Cargo package / project name (default: `<PATH>` basename) |
 | `--prefix <DIR>` | RustAuto toolchain prefix containing `share/rustauto/` |
 | `--toolchain-dir <DIR>` | Alias for `--prefix` |
-| `--rustup-toolchain <NAME>` | Rustup toolchain name written into `.vscode/settings.json` (default: `rustauto`) |
+| `--rustup-toolchain <NAME>` | Rustup toolchain name written into `rust-toolchain.toml` and `.vscode/settings.json` (default: `rustauto-<version>` from `BUILD_METADATA.txt`, or `rustauto`) |
+| `--debuggers <LIST>` | Comma-separated starter debugger configs to emit: `trace32`, `gdb`, `ude`, `winidea`, `all`, or `none` (default: `all`) |
 | `--vendor-crates` | Copy bundled companion crates (e.g., `rustauto-cc`) into `<PATH>/vendor/` |
 | `--force` | Allow scaffolding into a non-empty directory and overwriting existing files |
 | `-h`, `--help` | Print help message and exit `0` |

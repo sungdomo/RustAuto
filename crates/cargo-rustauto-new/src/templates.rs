@@ -121,6 +121,66 @@ pub(crate) fn sanitize_comment(s: &str) -> String {
         .collect()
 }
 
+pub(crate) fn escape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn render_clang_tidy() -> &'static str {
+    r#"# Starter RustAuto automotive safety clang-tidy configuration.
+# Derived from cmake/clang-tidy/cpp17-automotive.clang-tidy (clang-tidy
+# automatically scopes C++-only checks to C++ translation units).
+---
+Checks: >
+  -*,
+  cert-*,
+  bugprone-*,
+  clang-analyzer-*,
+  cppcoreguidelines-*,
+  hicpp-*,
+  -clang-analyzer-osx.*,
+  -clang-analyzer-fuchsia.*,
+  -clang-analyzer-webkit.*,
+  -clang-analyzer-optin.osx.*,
+  -clang-analyzer-optin.mpi.*,
+  -clang-analyzer-optin.performance.GCDAntipattern,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-reserved-identifier,
+  -cert-dcl37-c,
+  -cert-dcl51-cpp,
+  -cppcoreguidelines-avoid-c-arrays,
+  -cppcoreguidelines-avoid-magic-numbers,
+  -cppcoreguidelines-avoid-non-const-global-variables,
+  -cppcoreguidelines-macro-usage,
+  -cppcoreguidelines-owning-memory,
+  -cppcoreguidelines-pro-bounds-array-to-pointer-decay,
+  -cppcoreguidelines-pro-bounds-pointer-arithmetic,
+  -cppcoreguidelines-pro-type-reinterpret-cast,
+  -cppcoreguidelines-pro-type-vararg,
+  -hicpp-avoid-c-arrays,
+  -hicpp-braces-around-statements,
+  -hicpp-no-array-decay,
+  -hicpp-no-assembler,
+  -hicpp-uppercase-literal-suffix,
+  -hicpp-vararg
+WarningsAsErrors: '*'
+SystemHeaders: false
+FormatStyle: none
+...
+"#
+}
+
 fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
@@ -656,7 +716,12 @@ pub fn render_cmake_lists(
 
     format!(
         r#"cmake_minimum_required(VERSION 3.20)
-# Configure example:
+# Configure and build with CMakePresets.json:
+#   cmake --preset debug && cmake --build --preset debug
+#   cmake --preset release && cmake --build --preset release
+#   cmake --preset analyze && cmake --build --preset analyze
+#
+# Manual configure fallback:
 #   cmake -S . -B build \
 #     -DCMAKE_TOOLCHAIN_FILE="{toolchain_file}" \
 #     -DRUSTAUTO_TOOLCHAIN_DIR="{toolchain_dir}" \
@@ -704,11 +769,116 @@ if(RUSTAUTO_ENABLE_STACK_CHECK AND COMMAND rustauto_add_stack_check)
     SARIF "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.stack.sarif"
   )
 endif()
+
+option(RUSTAUTO_ENABLE_CLANG_TIDY "Run clang-tidy automotive safety checks on C/C++ sources" OFF)
+if(RUSTAUTO_ENABLE_CLANG_TIDY AND COMMAND rustauto_add_clang_tidy)
+  set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+  rustauto_add_clang_tidy(dsp_c
+    PRESET c11
+    TEXT "${{CMAKE_CURRENT_BINARY_DIR}}/dsp_c.clang-tidy.txt"
+    SARIF "${{CMAKE_CURRENT_BINARY_DIR}}/dsp_c.clang-tidy.sarif"
+  )
+  rustauto_add_clang_tidy({project_name}.elf
+    PRESET cpp17
+    TEXT "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.clang-tidy.txt"
+    SARIF "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.clang-tidy.sarif"
+  )
+endif()
 "#,
         toolchain_file = sanitize_comment(&path_str(&toolchain_file)),
         cpu = cpu,
         cmake_ident = cmake_ident,
         project_name = project_name,
+    )
+}
+
+pub fn render_cmake_presets(
+    project_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    assets: &ResolvedAssets,
+) -> String {
+    let toolchain_file_name = match target.arch {
+        Architecture::TriCore => "tricore-rustauto.cmake",
+        Architecture::Rh850 => "rh850-rustauto.cmake",
+    };
+    let toolchain_file = escape_quoted(&path_str(&assets.cmake_dir.join(toolchain_file_name)));
+    let toolchain_dir = escape_quoted(&path_str(&assets.prefix_dir));
+    let project_label = escape_quoted(project_name);
+    let cpu_escaped = escape_quoted(cpu);
+    let abi_escaped = escape_quoted(target.abi);
+
+    format!(
+        r#"{{
+  "version": 6,
+  "cmakeMinimumRequired": {{
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  }},
+  "configurePresets": [
+    {{
+      "name": "rustauto-base",
+      "hidden": true,
+      "toolchainFile": "{toolchain_file}",
+      "cacheVariables": {{
+        "RUSTAUTO_TOOLCHAIN_DIR": "{toolchain_dir}",
+        "RUSTAUTO_CPU": "{cpu_escaped}",
+        "RUSTAUTO_ABI": "{abi_escaped}",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }}
+    }},
+    {{
+      "name": "debug",
+      "displayName": "{project_label} Debug ({cpu_escaped})",
+      "description": "Debug build with symbols for GDB, TRACE32, PLS UDE, and TASKING winIDEA",
+      "inherits": "rustauto-base",
+      "binaryDir": "${{sourceDir}}/build",
+      "cacheVariables": {{
+        "CMAKE_BUILD_TYPE": "Debug"
+      }}
+    }},
+    {{
+      "name": "release",
+      "displayName": "{project_label} Release ({cpu_escaped})",
+      "description": "Optimized release firmware build",
+      "inherits": "rustauto-base",
+      "binaryDir": "${{sourceDir}}/build-release",
+      "cacheVariables": {{
+        "CMAKE_BUILD_TYPE": "Release"
+      }}
+    }},
+    {{
+      "name": "analyze",
+      "displayName": "{project_label} Analyze ({cpu_escaped})",
+      "description": "Debug build with automotive clang-tidy static analysis enabled",
+      "inherits": "rustauto-base",
+      "binaryDir": "${{sourceDir}}/build-analyze",
+      "cacheVariables": {{
+        "CMAKE_BUILD_TYPE": "Debug",
+        "RUSTAUTO_ENABLE_CLANG_TIDY": "ON"
+      }}
+    }}
+  ],
+  "buildPresets": [
+    {{
+      "name": "debug",
+      "displayName": "Build Debug ({cpu_escaped})",
+      "configurePreset": "debug"
+    }},
+    {{
+      "name": "release",
+      "displayName": "Build Release ({cpu_escaped})",
+      "configurePreset": "release"
+    }},
+    {{
+      "name": "analyze",
+      "displayName": "Build & Analyze with clang-tidy ({cpu_escaped})",
+      "configurePreset": "analyze"
+    }}
+  ]
+}}
+"#
     )
 }
 
@@ -949,6 +1119,268 @@ pub fn render_vscode_settings(
     }
 }
 
+const TASK_BUILD_DEBUG: &str = "RustAuto: Build Debug";
+const TASK_BUILD_RELEASE: &str = "RustAuto: Build Release";
+const TASK_QEMU_GDB_DEBUG: &str = "RustAuto: QEMU GDB Server (Debug)";
+const TASK_QEMU_GDB_RELEASE: &str = "RustAuto: QEMU GDB Server (Release)";
+
+pub fn render_vscode_tasks(
+    project_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    template: TemplateKind,
+    board: BoardMode,
+    assets: &ResolvedAssets,
+) -> String {
+    let bsp = select_bsp(target, board);
+    let mut tasks: Vec<String> = Vec::new();
+    let (debug_elf, release_elf) = if template == TemplateKind::CmakeCpp {
+        (
+            format!("${{workspaceFolder}}/build/{project_name}.elf"),
+            format!("${{workspaceFolder}}/build-release/{project_name}.elf"),
+        )
+    } else {
+        (
+            format!(
+                "${{workspaceFolder}}/target/{}/debug/{project_name}",
+                target.triple
+            ),
+            format!(
+                "${{workspaceFolder}}/target/{}/release/{project_name}",
+                target.triple
+            ),
+        )
+    };
+
+    match template {
+        TemplateKind::NoStd | TemplateKind::Std | TemplateKind::CFfi => {
+            tasks.push(format!(
+                r#"    {{
+      "label": "{TASK_BUILD_DEBUG}",
+      "type": "shell",
+      "command": "cargo",
+      "args": [
+        "build",
+        "--offline"
+      ],
+      "group": {{
+        "kind": "build",
+        "isDefault": true
+      }},
+      "problemMatcher": [
+        "$rustc"
+      ]
+    }}"#
+            ));
+            tasks.push(format!(
+                r#"    {{
+      "label": "{TASK_BUILD_RELEASE}",
+      "type": "shell",
+      "command": "cargo",
+      "args": [
+        "build",
+        "--offline",
+        "--release"
+      ],
+      "group": "build",
+      "problemMatcher": [
+        "$rustc"
+      ]
+    }}"#
+            ));
+            tasks.push(
+                r#"    {
+      "label": "RustAuto: Clippy",
+      "type": "shell",
+      "command": "cargo",
+      "args": [
+        "clippy",
+        "--offline"
+      ],
+      "problemMatcher": [
+        "$rustc"
+      ]
+    }"#
+                .to_string(),
+            );
+            if template == TemplateKind::CFfi {
+                let clang_tidy =
+                    escape_quoted(&path_str(&assets.prefix_dir.join("bin").join("clang-tidy")));
+                let abi_arg = if target.abi == "ccrh" {
+                    "        \"-mabi=ccrh\",\n"
+                } else {
+                    ""
+                };
+                tasks.push(format!(
+                    r#"    {{
+      "label": "RustAuto: Analyze (clang-tidy)",
+      "type": "shell",
+      "command": "{clang_tidy}",
+      "args": [
+        "csrc/native_c.c",
+        "csrc/native_cpp.cpp",
+        "--",
+        "--target={llvm_target}",
+        "-mcpu={cpu}",
+{abi_arg}        "-ffreestanding",
+        "-Icsrc"
+      ],
+      "problemMatcher": []
+    }}"#,
+                    llvm_target = target.llvm_target,
+                ));
+            }
+        }
+        TemplateKind::CmakeCpp => {
+            tasks.push(
+                r#"    {
+      "label": "RustAuto: Configure Debug",
+      "type": "shell",
+      "command": "cmake",
+      "args": [
+        "--preset",
+        "debug"
+      ],
+      "problemMatcher": []
+    }"#
+                .to_string(),
+            );
+            tasks.push(format!(
+                r#"    {{
+      "label": "{TASK_BUILD_DEBUG}",
+      "type": "shell",
+      "command": "cmake",
+      "args": [
+        "--build",
+        "--preset",
+        "debug"
+      ],
+      "dependsOn": [
+        "RustAuto: Configure Debug"
+      ],
+      "group": {{
+        "kind": "build",
+        "isDefault": true
+      }},
+      "problemMatcher": [
+        "$gcc"
+      ]
+    }}"#
+            ));
+            tasks.push(
+                r#"    {
+      "label": "RustAuto: Configure Release",
+      "type": "shell",
+      "command": "cmake",
+      "args": [
+        "--preset",
+        "release"
+      ],
+      "problemMatcher": []
+    }"#
+                .to_string(),
+            );
+            tasks.push(format!(
+                r#"    {{
+      "label": "{TASK_BUILD_RELEASE}",
+      "type": "shell",
+      "command": "cmake",
+      "args": [
+        "--build",
+        "--preset",
+        "release"
+      ],
+      "dependsOn": [
+        "RustAuto: Configure Release"
+      ],
+      "group": "build",
+      "problemMatcher": [
+        "$gcc"
+      ]
+    }}"#
+            ));
+            tasks.push(
+                r#"    {
+      "label": "RustAuto: Configure Analyze",
+      "type": "shell",
+      "command": "cmake",
+      "args": [
+        "--preset",
+        "analyze"
+      ],
+      "problemMatcher": []
+    }"#
+                .to_string(),
+            );
+            tasks.push(
+                r#"    {
+      "label": "RustAuto: Analyze (clang-tidy)",
+      "type": "shell",
+      "command": "cmake",
+      "args": [
+        "--build",
+        "--preset",
+        "analyze"
+      ],
+      "dependsOn": [
+        "RustAuto: Configure Analyze"
+      ],
+      "problemMatcher": [
+        "$gcc"
+      ]
+    }"#
+                .to_string(),
+            );
+        }
+    }
+
+    if board == BoardMode::Qemu {
+        for (label, depends_on, elf_path) in [
+            (TASK_QEMU_GDB_DEBUG, TASK_BUILD_DEBUG, debug_elf),
+            (TASK_QEMU_GDB_RELEASE, TASK_BUILD_RELEASE, release_elf),
+        ] {
+            let escaped_elf = escape_quoted(&elf_path);
+            tasks.push(format!(
+                r#"    {{
+      "label": "{label}",
+      "type": "shell",
+      "command": "rustauto-runner",
+      "args": [
+        "--cpu",
+        "{cpu}",
+        "--gdb",
+        "{port}",
+        "{escaped_elf}"
+      ],
+      "dependsOn": [
+        "{depends_on}"
+      ],
+      "isBackground": true,
+      "problemMatcher": [
+        {{
+          "owner": "rustauto-qemu",
+          "pattern": {{
+            "regexp": "^$"
+          }},
+          "background": {{
+            "activeOnStart": true,
+            "beginsPattern": "^\\[rustauto-runner\\] Starting ",
+            "endsPattern": "^\\[rustauto-runner\\] Attach with:"
+          }}
+        }}
+      ]
+    }}"#,
+                port = bsp.gdb_port,
+            ));
+        }
+    }
+
+    format!(
+        "{{\n  \"version\": \"2.0.0\",\n  \"tasks\": [\n{}\n  ]\n}}\n",
+        tasks.join(",\n")
+    )
+}
+
 pub fn render_vscode_launch(
     project_name: &str,
     target: &CatalogTarget,
@@ -971,46 +1403,28 @@ pub fn render_vscode_launch(
         Architecture::TriCore => "TriCore",
         Architecture::Rh850 => "RH850",
     };
-
-    if template == TemplateKind::CmakeCpp {
-        return format!(
-            r#"{{
-  "version": "0.2.0",
-  "configurations": [
-    {{
-      "name": "Debug {project_name} ({arch_label} {cpu} {board_label} :{port})",
-      "type": "cppdbg",
-      "request": "launch",
-      "program": "${{workspaceFolder}}/build/{project_name}.elf",
-      "cwd": "${{workspaceFolder}}",
-      "MIMode": "gdb",
-      "miDebuggerPath": "gdb-multiarch",
-      "miDebuggerServerAddress": "localhost:{port}",
-      "stopAtEntry": false,
-      "setupCommands": [
-        {{
-          "description": "Enable pretty printing",
-          "text": "-enable-pretty-printing",
-          "ignoreFailures": true
-        }},
-        {{
-          "description": "Break on {entry_sym}",
-          "text": "break {entry_sym}",
-          "ignoreFailures": true
-        }},
-        {{
-          "description": "Break on _halt",
-          "text": "break _halt",
-          "ignoreFailures": true
-        }}
-      ]
-    }}
-  ]
-}}
-"#,
-            port = bsp.gdb_port,
-        );
-    }
+    let (debug_pre_launch, release_pre_launch) = if board == BoardMode::Qemu {
+        (TASK_QEMU_GDB_DEBUG, TASK_QEMU_GDB_RELEASE)
+    } else {
+        (TASK_BUILD_DEBUG, TASK_BUILD_RELEASE)
+    };
+    let (debug_program, release_program) = if template == TemplateKind::CmakeCpp {
+        (
+            format!("${{workspaceFolder}}/build/{project_name}.elf"),
+            format!("${{workspaceFolder}}/build-release/{project_name}.elf"),
+        )
+    } else {
+        (
+            format!(
+                "${{workspaceFolder}}/target/{}/debug/{project_name}",
+                target.triple
+            ),
+            format!(
+                "${{workspaceFolder}}/target/{}/release/{project_name}",
+                target.triple
+            ),
+        )
+    };
 
     format!(
         r#"{{
@@ -1020,8 +1434,9 @@ pub fn render_vscode_launch(
       "name": "Debug {project_name} ({arch_label} {cpu} {board_label} :{port})",
       "type": "cppdbg",
       "request": "launch",
-      "program": "${{workspaceFolder}}/target/{triple}/debug/{project_name}",
+      "program": "{debug_program}",
       "cwd": "${{workspaceFolder}}",
+      "preLaunchTask": "{debug_pre_launch}",
       "MIMode": "gdb",
       "miDebuggerPath": "gdb-multiarch",
       "miDebuggerServerAddress": "localhost:{port}",
@@ -1048,13 +1463,19 @@ pub fn render_vscode_launch(
       "name": "Debug {project_name} Release ({arch_label} {cpu} {board_label} :{port})",
       "type": "cppdbg",
       "request": "launch",
-      "program": "${{workspaceFolder}}/target/{triple}/release/{project_name}",
+      "program": "{release_program}",
       "cwd": "${{workspaceFolder}}",
+      "preLaunchTask": "{release_pre_launch}",
       "MIMode": "gdb",
       "miDebuggerPath": "gdb-multiarch",
       "miDebuggerServerAddress": "localhost:{port}",
       "stopAtEntry": false,
       "setupCommands": [
+        {{
+          "description": "Enable pretty printing",
+          "text": "-enable-pretty-printing",
+          "ignoreFailures": true
+        }},
         {{
           "description": "Break on {entry_sym}",
           "text": "break {entry_sym}",
@@ -1070,7 +1491,6 @@ pub fn render_vscode_launch(
   ]
 }}
 "#,
-        triple = target.triple,
         port = bsp.gdb_port,
     )
 }
@@ -1202,9 +1622,143 @@ end
     )
 }
 
+pub fn render_pls_ude_wsx(
+    project_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    template: TemplateKind,
+    board: BoardMode,
+) -> String {
+    let default_elf = if template == TemplateKind::CmakeCpp {
+        format!("build/{project_name}.elf")
+    } else {
+        format!("target/{}/debug/{project_name}", target.triple)
+    };
+    let entry_sym = if target.os == "rustauto" || template == TemplateKind::CmakeCpp {
+        "main"
+    } else {
+        "rust_main"
+    };
+    let (arch_name, device_name, core_name, interface_hint) = match (target.cpu_profile, cpu) {
+        (CpuProfile::Tc162, "tc27x") => ("TriCore", "TC277TP", "Core0", "DAS / UAD2pro"),
+        (CpuProfile::Tc162, "tc39x") => ("TriCore", "TC397XP", "Core0", "DAS / UAD2pro"),
+        (CpuProfile::Tc162, _) => ("TriCore", "TC377TP", "Core0", "DAS / UAD2pro"),
+        (CpuProfile::Tc18, "tc49x") => ("TriCore", "TC499XE", "Core0", "DAS / UAD2next"),
+        (CpuProfile::Tc18, _) => ("TriCore", "TC4D9XP", "Core0", "DAS / UAD2next"),
+        (CpuProfile::G3m, _) => ("RH850", "R7F701587", "PE1", "UAD2pro / E2"),
+        (CpuProfile::G4mh, _) => ("RH850", "R7F702544", "PE0", "UAD2next / E2"),
+    };
+
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<!--
+  RustAuto PLS UDE Starter Workspace — {project_comment}
+  Target: {triple_comment} (cpu: {cpu_comment}, board: {board_str})
+  Open in PLS UDE, select your hardware target interface ({interface_hint}),
+  and load the compiled ELF image to debug with full DWARF symbols.
+-->
+<UDEWorkspace version="1.0">
+  <Project Name="{project_xml}" TargetTriple="{triple_xml}" BoardMode="{board_str}" />
+  <Target>
+    <Architecture>{arch_name}</Architecture>
+    <Device>{device_name}</Device>
+    <CpuProfile>{cpu_xml}</CpuProfile>
+    <Core>{core_name}</Core>
+    <Interface>{interface_hint}</Interface>
+  </Target>
+  <Program>
+    <BinaryPath>{elf_xml}</BinaryPath>
+    <LoadSymbols>true</LoadSymbols>
+    <ResetOnConnect>true</ResetOnConnect>
+  </Program>
+  <Breakpoints>
+    <Breakpoint Symbol="{entry_sym}" Enabled="true" />
+    <Breakpoint Symbol="_halt" Enabled="true" />
+  </Breakpoints>
+</UDEWorkspace>
+"#,
+        project_comment = sanitize_comment(project_name),
+        triple_comment = sanitize_comment(target.triple),
+        cpu_comment = sanitize_comment(cpu),
+        board_str = board.as_str(),
+        project_xml = escape_xml(project_name),
+        triple_xml = escape_xml(target.triple),
+        cpu_xml = escape_xml(cpu),
+        elf_xml = escape_xml(&default_elf),
+    )
+}
+
+pub fn render_winidea_xjrf(
+    project_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    template: TemplateKind,
+    board: BoardMode,
+) -> String {
+    let default_elf = if template == TemplateKind::CmakeCpp {
+        format!("build/{project_name}.elf")
+    } else {
+        format!("target/{}/debug/{project_name}", target.triple)
+    };
+    let entry_sym = if target.os == "rustauto" || template == TemplateKind::CmakeCpp {
+        "main"
+    } else {
+        "rust_main"
+    };
+    let (arch_name, device_name, core_name) = match (target.cpu_profile, cpu) {
+        (CpuProfile::Tc162, "tc27x") => ("TriCore", "TC277TP", "CPU0"),
+        (CpuProfile::Tc162, "tc39x") => ("TriCore", "TC397XP", "CPU0"),
+        (CpuProfile::Tc162, _) => ("TriCore", "TC377TP", "CPU0"),
+        (CpuProfile::Tc18, "tc49x") => ("TriCore", "TC499XE", "CPU0"),
+        (CpuProfile::Tc18, _) => ("TriCore", "TC4D9XP", "CPU0"),
+        (CpuProfile::G3m, _) => ("RH850", "R7F701587", "PE1"),
+        (CpuProfile::G4mh, _) => ("RH850", "R7F702544", "PE0"),
+    };
+
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<!--
+  RustAuto TASKING winIDEA Starter Workspace — {project_comment}
+  Target: {triple_comment} (cpu: {cpu_comment}, board: {board_str})
+  Open in TASKING winIDEA (iC7mini / BlueBox) to download and debug the ELF image.
+-->
+<Root>
+  <Options>
+    <Project Name="{project_xml}" TargetTriple="{triple_xml}" BoardMode="{board_str}" />
+    <Hardware>
+      <Emulator>iC7mini</Emulator>
+      <Architecture>{arch_name}</Architecture>
+      <Device>{device_name}</Device>
+      <SubCPU>{device_name}</SubCPU>
+      <Core>{core_name}</Core>
+      <CpuProfile>{cpu_xml}</CpuProfile>
+    </Hardware>
+    <Debug>
+      <DownloadFiles>
+        <File Path="{elf_xml}" Format="ELF" LoadCode="true" LoadSymbols="true" />
+      </DownloadFiles>
+      <Breakpoints>
+        <Breakpoint Symbol="{entry_sym}" Enabled="true" />
+        <Breakpoint Symbol="_halt" Enabled="true" />
+      </Breakpoints>
+    </Debug>
+  </Options>
+</Root>
+"#,
+        project_comment = sanitize_comment(project_name),
+        triple_comment = sanitize_comment(target.triple),
+        cpu_comment = sanitize_comment(cpu),
+        board_str = board.as_str(),
+        project_xml = escape_xml(project_name),
+        triple_xml = escape_xml(target.triple),
+        cpu_xml = escape_xml(cpu),
+        elf_xml = escape_xml(&default_elf),
+    )
+}
+
 pub fn render_gitignore(template: TemplateKind) -> &'static str {
     match template {
-        TemplateKind::CmakeCpp => "/build\n/rust_dsp/target\n",
+        TemplateKind::CmakeCpp => "/build\n/build-release\n/build-analyze\n/rust_dsp/target\n",
         TemplateKind::NoStd | TemplateKind::Std | TemplateKind::CFfi => "/target\n",
     }
 }

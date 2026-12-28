@@ -77,6 +77,116 @@ impl BoardMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DebuggerSelection {
+    pub trace32: bool,
+    pub gdb: bool,
+    pub ude: bool,
+    pub winidea: bool,
+}
+
+impl Default for DebuggerSelection {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl DebuggerSelection {
+    pub const fn all() -> Self {
+        Self {
+            trace32: true,
+            gdb: true,
+            ude: true,
+            winidea: true,
+        }
+    }
+
+    pub const fn none() -> Self {
+        Self {
+            trace32: false,
+            gdb: false,
+            ude: false,
+            winidea: false,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(
+                "invalid --debuggers value '' (expected 'all', 'none', or a comma-separated list of: trace32, gdb, ude, winidea)"
+                    .to_string(),
+            );
+        }
+        let mut selection = Self::none();
+        let mut saw_none = false;
+        let mut saw_other = false;
+
+        for token in trimmed.split(',') {
+            let item = token.trim().to_ascii_lowercase();
+            if item.is_empty() {
+                return Err(format!(
+                    "invalid --debuggers list '{raw}': empty entry (expected: all, none, trace32, gdb, ude, winidea)"
+                ));
+            }
+            match item.as_str() {
+                "all" => {
+                    selection = Self::all();
+                    saw_other = true;
+                }
+                "none" => {
+                    saw_none = true;
+                }
+                "trace32" | "t32" => {
+                    selection.trace32 = true;
+                    saw_other = true;
+                }
+                "gdb" => {
+                    selection.gdb = true;
+                    saw_other = true;
+                }
+                "ude" | "pls-ude" => {
+                    selection.ude = true;
+                    saw_other = true;
+                }
+                "winidea" => {
+                    selection.winidea = true;
+                    saw_other = true;
+                }
+                other => {
+                    return Err(format!(
+                        "unsupported debugger '{other}' in --debuggers (expected one of: all, none, trace32, gdb, ude, winidea)"
+                    ));
+                }
+            }
+        }
+
+        if saw_none && saw_other {
+            return Err(format!(
+                "invalid --debuggers list '{raw}': cannot combine 'none' with other debuggers"
+            ));
+        }
+        Ok(selection)
+    }
+
+    pub fn generated_descriptions(self) -> Vec<&'static str> {
+        let mut items = Vec::new();
+        if self.trace32 {
+            items.push("debug.cmm (TRACE32)");
+        }
+        if self.gdb {
+            items.push(".gdbinit (GDB)");
+        }
+        if self.ude {
+            items.push("debug.wsx (PLS UDE)");
+        }
+        if self.winidea {
+            items.push("debug.xjrf (TASKING winIDEA)");
+        }
+        items
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliConfig {
     pub project_dir: PathBuf,
@@ -86,7 +196,8 @@ pub struct CliConfig {
     pub board: Option<BoardMode>,
     pub cpu: Option<String>,
     pub prefix: Option<PathBuf>,
-    pub rustup_toolchain: String,
+    pub rustup_toolchain: Option<String>,
+    pub debuggers: DebuggerSelection,
     pub vendor_crates: bool,
     pub force: bool,
 }
@@ -116,6 +227,8 @@ pub struct ScaffoldSummary {
     pub board: BoardMode,
     pub prefix_dir: PathBuf,
     pub cmake_dir: PathBuf,
+    pub rustup_toolchain: String,
+    pub debuggers: DebuggerSelection,
     pub written_files: Vec<PathBuf>,
 }
 
@@ -146,7 +259,10 @@ Options:
       --name <NAME>               Override Cargo package / project name (default: <PATH> basename)
       --prefix <DIR>              RustAuto toolchain prefix containing share/rustauto/
       --toolchain-dir <DIR>       Alias for --prefix
-      --rustup-toolchain <NAME>   Rustup toolchain name for rust-toolchain.toml and VS Code settings (default: rustauto)
+      --rustup-toolchain <NAME>   Rustup toolchain name for rust-toolchain.toml and VS Code settings
+                                  (default: rustauto-<version> from BUILD_METADATA.txt, or rustauto)
+      --debuggers <LIST>          Comma-separated debugger configs to generate: trace32, gdb, ude,
+                                  winidea, all, or none (default: all)
       --vendor-crates             Copy companion crates (e.g. rustauto-cc) into project/vendor/
       --force                     Allow scaffolding into a non-empty directory / overwriting files
   -h, --help                      Print this help message
@@ -171,7 +287,8 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
     let mut board: Option<BoardMode> = None;
     let mut cpu: Option<String> = None;
     let mut prefix: Option<PathBuf> = None;
-    let mut rustup_toolchain = String::from("rustauto");
+    let mut rustup_toolchain: Option<String> = None;
+    let mut debuggers = DebuggerSelection::all();
     let mut vendor_crates = false;
     let mut force = false;
 
@@ -228,7 +345,14 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
                 inline_value,
             } => {
                 let val = parser.take_value("--rustup-toolchain", inline_value, Some("<name>"))?;
-                rustup_toolchain = val.to_string();
+                rustup_toolchain = Some(val.to_string());
+            }
+            ArgToken::Flag {
+                name: "--debuggers",
+                inline_value,
+            } => {
+                let val = parser.take_value("--debuggers", inline_value, Some("<list>"))?;
+                debuggers = DebuggerSelection::parse(val)?;
             }
             ArgToken::Flag {
                 name: "--vendor-crates",
@@ -269,6 +393,7 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
         cpu,
         prefix,
         rustup_toolchain,
+        debuggers,
         vendor_crates,
         force,
     }))
@@ -627,6 +752,36 @@ fn copy_dir_excluding_target(
     Ok(())
 }
 
+fn parse_metadata_version(content: &str) -> Option<String> {
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("Version:") {
+            let trimmed = rest.trim().trim_end_matches('\r');
+            if !trimmed.is_empty()
+                && trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+            {
+                return Some(trimmed.to_string());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+pub fn detect_rustup_toolchain(prefix_dir: &Path) -> String {
+    let metadata_path = prefix_dir.join("BUILD_METADATA.txt");
+    if let Ok(content) = fs::read_to_string(&metadata_path)
+        && let Some(version) = parse_metadata_version(&content)
+    {
+        if version.starts_with("rustauto-") {
+            return version;
+        }
+        return format!("rustauto-{version}");
+    }
+    String::from("rustauto")
+}
+
 pub fn scaffold_project(cfg: &CliConfig) -> Result<ScaffoldSummary, String> {
     scaffold_project_with_env(cfg, |k| env::var_os(k))
 }
@@ -653,7 +808,9 @@ where
             .to_string(),
     };
     validate_package_name(&package_name)?;
-    validate_no_control_chars_str("--rustup-toolchain", &cfg.rustup_toolchain)?;
+    if let Some(explicit_tc) = cfg.rustup_toolchain.as_deref() {
+        validate_no_control_chars_str("--rustup-toolchain", explicit_tc)?;
+    }
     if let Some(prefix) = cfg.prefix.as_deref() {
         validate_no_control_chars_path("--prefix", prefix)?;
     } else {
@@ -689,6 +846,12 @@ where
     let assets = discover_assets_with_env(&ctx, |k| get_env(k).and_then(|v| v.into_string().ok()));
     validate_resolved_assets(&assets)?;
 
+    let rustup_toolchain = match cfg.rustup_toolchain.as_deref() {
+        Some(explicit) => explicit.to_string(),
+        None => detect_rustup_toolchain(&assets.prefix_dir),
+    };
+    validate_no_control_chars_str("--rustup-toolchain", &rustup_toolchain)?;
+
     let rustauto_cc_dep = if cfg.template == TemplateKind::CFfi {
         if cfg.vendor_crates {
             let src_cc = assets.crates_dir.join("rustauto-cc");
@@ -715,7 +878,7 @@ where
 
     let mut written = Vec::new();
     let bsp = templates::select_bsp(target, board);
-    let rust_toolchain_toml = templates::render_rust_toolchain_toml(&cfg.rustup_toolchain);
+    let rust_toolchain_toml = templates::render_rust_toolchain_toml(&rustup_toolchain);
 
     match cfg.template {
         TemplateKind::NoStd => {
@@ -843,12 +1006,24 @@ where
                 &templates::render_clangd(target, cpu, cfg.template),
                 &mut written,
             )?;
+            write_project_file(
+                &cfg.project_dir,
+                ".clang-tidy",
+                templates::render_clang_tidy(),
+                &mut written,
+            )?;
         }
         TemplateKind::CmakeCpp => {
             write_project_file(
                 &cfg.project_dir,
                 "CMakeLists.txt",
                 &templates::render_cmake_lists(&package_name, target, cpu, &assets),
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
+                "CMakePresets.json",
+                &templates::render_cmake_presets(&package_name, target, cpu, &assets),
                 &mut written,
             )?;
             write_project_file(
@@ -899,13 +1074,25 @@ where
                 &templates::render_clangd(target, cpu, cfg.template),
                 &mut written,
             )?;
+            write_project_file(
+                &cfg.project_dir,
+                ".clang-tidy",
+                templates::render_clang_tidy(),
+                &mut written,
+            )?;
         }
     }
 
     write_project_file(
         &cfg.project_dir,
         ".vscode/settings.json",
-        &templates::render_vscode_settings(target, cfg.template, &cfg.rustup_toolchain, &assets),
+        &templates::render_vscode_settings(target, cfg.template, &rustup_toolchain, &assets),
+        &mut written,
+    )?;
+    write_project_file(
+        &cfg.project_dir,
+        ".vscode/tasks.json",
+        &templates::render_vscode_tasks(&package_name, target, cpu, cfg.template, board, &assets),
         &mut written,
     )?;
     write_project_file(
@@ -914,18 +1101,38 @@ where
         &templates::render_vscode_launch(&package_name, target, cpu, cfg.template, board),
         &mut written,
     )?;
-    write_project_file(
-        &cfg.project_dir,
-        "debug.cmm",
-        &templates::render_debug_cmm(&package_name, target, cfg.template, board),
-        &mut written,
-    )?;
-    write_project_file(
-        &cfg.project_dir,
-        ".gdbinit",
-        &templates::render_gdbinit(&package_name, target, cfg.template, board),
-        &mut written,
-    )?;
+    if cfg.debuggers.trace32 {
+        write_project_file(
+            &cfg.project_dir,
+            "debug.cmm",
+            &templates::render_debug_cmm(&package_name, target, cfg.template, board),
+            &mut written,
+        )?;
+    }
+    if cfg.debuggers.gdb {
+        write_project_file(
+            &cfg.project_dir,
+            ".gdbinit",
+            &templates::render_gdbinit(&package_name, target, cfg.template, board),
+            &mut written,
+        )?;
+    }
+    if cfg.debuggers.ude {
+        write_project_file(
+            &cfg.project_dir,
+            "debug.wsx",
+            &templates::render_pls_ude_wsx(&package_name, target, cpu, cfg.template, board),
+            &mut written,
+        )?;
+    }
+    if cfg.debuggers.winidea {
+        write_project_file(
+            &cfg.project_dir,
+            "debug.xjrf",
+            &templates::render_winidea_xjrf(&package_name, target, cpu, cfg.template, board),
+            &mut written,
+        )?;
+    }
     write_project_file(
         &cfg.project_dir,
         ".gitignore",
@@ -942,6 +1149,8 @@ where
         board,
         prefix_dir: assets.prefix_dir,
         cmake_dir: assets.cmake_dir,
+        rustup_toolchain,
+        debuggers: cfg.debuggers,
         written_files: written,
     })
 }
@@ -958,44 +1167,53 @@ fn format_shell_path(path: &Path) -> String {
 pub fn render_next_steps(summary: &ScaffoldSummary) -> String {
     let cd_path = format_shell_path(&summary.project_dir);
     let mut lines = vec!["Next steps:".to_string(), format!("  cd {cd_path}")];
+    let debugger_list = summary.debuggers.generated_descriptions();
 
     match summary.template {
         TemplateKind::NoStd | TemplateKind::Std | TemplateKind::CFfi => {
             lines.push("  cargo build".to_string());
             if summary.board == BoardMode::Qemu {
                 lines.push("  cargo run".to_string());
-            } else {
+            } else if !debugger_list.is_empty() {
                 lines.push(format!(
-                    "  # Flash or debug target/{}/debug/{} with debug.cmm (TRACE32) or .gdbinit (gdb-multiarch)",
-                    summary.target_triple, summary.package_name
+                    "  # Flash or debug target/{}/debug/{} with {}",
+                    summary.target_triple,
+                    summary.package_name,
+                    debugger_list.join(", ")
                 ));
             }
         }
         TemplateKind::CmakeCpp => {
-            let toolchain_file_name = match lookup_target(&summary.target_triple).map(|t| t.arch) {
-                Some(Architecture::Rh850) => "rh850-rustauto.cmake",
-                _ => "tricore-rustauto.cmake",
-            };
-            let toolchain_file = summary.cmake_dir.join(toolchain_file_name);
-            lines.push(format!(
-                "  cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=\"{}\" -DRUSTAUTO_TOOLCHAIN_DIR=\"{}\" -DRUSTAUTO_CPU={} -DCMAKE_BUILD_TYPE=Release",
-                toolchain_file.display(),
-                summary.prefix_dir.display(),
-                summary.cpu,
-            ));
-            lines.push("  cmake --build build".to_string());
+            lines.push("  cmake --preset debug".to_string());
+            lines.push("  cmake --build --preset debug".to_string());
+            lines.push(
+                "  # Release / clang-tidy presets: cmake --preset release && cmake --build --preset release"
+                    .to_string(),
+            );
+            lines.push(
+                "  # Static analysis: cmake --preset analyze && cmake --build --preset analyze"
+                    .to_string(),
+            );
             if summary.board == BoardMode::Qemu {
                 lines.push(format!(
                     "  rustauto-runner --cpu {} build/{}.elf",
                     summary.cpu, summary.package_name
                 ));
-            } else {
+            } else if !debugger_list.is_empty() {
                 lines.push(format!(
-                    "  # Flash or debug build/{}.elf with debug.cmm (TRACE32) or .gdbinit (gdb-multiarch)",
-                    summary.package_name
+                    "  # Flash or debug build/{}.elf with {}",
+                    summary.package_name,
+                    debugger_list.join(", ")
                 ));
             }
         }
+    }
+
+    if !debugger_list.is_empty() {
+        lines.push(format!(
+            "  # Debugger configs: {}",
+            debugger_list.join(", ")
+        ));
     }
 
     lines.join("\n")
@@ -1112,7 +1330,8 @@ mod tests {
             board: Some(BoardMode::Silicon),
             cpu: None,
             prefix: Some(prefix.clone()),
-            rustup_toolchain: "rustauto".to_string(),
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::all(),
             vendor_crates: false,
             force: false,
         };
@@ -1161,7 +1380,8 @@ mod tests {
             board: None,
             cpu: None,
             prefix: Some(prefix.clone()),
-            rustup_toolchain: "rustauto".to_string(),
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::all(),
             vendor_crates: false,
             force: false,
         };
@@ -1224,7 +1444,8 @@ mod tests {
                     board: None,
                     cpu: None,
                     prefix: Some(prefix.clone()),
-                    rustup_toolchain: "rustauto".to_string(),
+                    rustup_toolchain: Some("rustauto".to_string()),
+                    debuggers: DebuggerSelection::all(),
                     vendor_crates: false,
                     force: false,
                 };
@@ -1259,7 +1480,8 @@ mod tests {
             board: Some(BoardMode::Qemu),
             cpu: None,
             prefix: Some(prefix),
-            rustup_toolchain: "rustauto".to_string(),
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::all(),
             vendor_crates: false,
             force: false,
         };
@@ -1285,7 +1507,8 @@ mod tests {
             board: Some(BoardMode::Qemu),
             cpu: None,
             prefix: None,
-            rustup_toolchain: "rustauto".to_string(),
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::all(),
             vendor_crates: false,
             force: false,
         };
@@ -1317,7 +1540,8 @@ mod tests {
             board: Some(BoardMode::Silicon),
             cpu: Some("rh850g4mh-fxu".to_string()),
             prefix: Some(prefix.clone()),
-            rustup_toolchain: "rustauto".to_string(),
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::all(),
             vendor_crates: false,
             force: false,
         };
@@ -1347,7 +1571,8 @@ mod tests {
             board: Some(BoardMode::RamHil),
             cpu: None,
             prefix: Some(prefix.clone()),
-            rustup_toolchain: "rustauto".to_string(),
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::all(),
             vendor_crates: false,
             force: false,
         };
@@ -1367,7 +1592,8 @@ mod tests {
             board: Some(BoardMode::Qemu),
             cpu: None,
             prefix: Some(prefix),
-            rustup_toolchain: "rustauto".to_string(),
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::all(),
             vendor_crates: false,
             force: false,
         };
@@ -1402,7 +1628,8 @@ mod tests {
                 board: Some(BoardMode::Silicon),
                 cpu: None,
                 prefix: Some(PathBuf::from(format!("/tmp/rustauto-prefix{bad_suffix}"))),
-                rustup_toolchain: "rustauto".to_string(),
+                rustup_toolchain: Some("rustauto".to_string()),
+                debuggers: DebuggerSelection::all(),
                 vendor_crates: false,
                 force: false,
             };
@@ -1423,7 +1650,8 @@ mod tests {
                 board: Some(BoardMode::Qemu),
                 cpu: None,
                 prefix: Some(valid_prefix.clone()),
-                rustup_toolchain: format!("rustauto{bad_suffix}"),
+                rustup_toolchain: Some(format!("rustauto{bad_suffix}")),
+                debuggers: DebuggerSelection::all(),
                 vendor_crates: false,
                 force: false,
             };
@@ -1447,7 +1675,8 @@ mod tests {
                 board: Some(BoardMode::Qemu),
                 cpu: None,
                 prefix: None,
-                rustup_toolchain: "rustauto".to_string(),
+                rustup_toolchain: Some("rustauto".to_string()),
+                debuggers: DebuggerSelection::all(),
                 vendor_crates: false,
                 force: false,
             };
@@ -1477,7 +1706,8 @@ mod tests {
             board: Some(BoardMode::Qemu),
             cpu: None,
             prefix: None,
-            rustup_toolchain: "rustauto".to_string(),
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::all(),
             vendor_crates: false,
             force: false,
         };
@@ -1664,7 +1894,8 @@ mod tests {
             board: Some(BoardMode::Silicon),
             cpu: None,
             prefix: Some(prefix),
-            rustup_toolchain: "rustauto".to_string(),
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::all(),
             vendor_crates: false,
             force: false,
         };
@@ -1720,7 +1951,8 @@ mod tests {
                 board: None,
                 cpu: None,
                 prefix: Some(prefix.clone()),
-                rustup_toolchain: channel.to_string(),
+                rustup_toolchain: Some(channel.to_string()),
+                debuggers: DebuggerSelection::all(),
                 vendor_crates: false,
                 force: false,
             };
@@ -1757,7 +1989,8 @@ mod tests {
             board: None,
             cpu: Some("tc4dx".to_string()),
             prefix: Some(prefix),
-            rustup_toolchain: "rustauto".to_string(),
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::all(),
             vendor_crates: false,
             force: false,
         };
@@ -1784,7 +2017,8 @@ mod tests {
             board: None,
             cpu: None,
             prefix: Some(prefix.clone()),
-            rustup_toolchain: "rustauto".to_string(),
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::all(),
             vendor_crates: false,
             force: false,
         };
@@ -1823,7 +2057,8 @@ mod tests {
             board: None,
             cpu: None,
             prefix: Some(prefix.clone()),
-            rustup_toolchain: "rustauto".to_string(),
+            rustup_toolchain: None,
+            debuggers: DebuggerSelection::all(),
             vendor_crates: false,
             force: false,
         })
@@ -1832,6 +2067,10 @@ mod tests {
         assert!(tc_steps.contains(&format!("cd {}", tc_dest.display())));
         assert!(tc_steps.contains("cargo build"));
         assert!(tc_steps.contains("cargo run"));
+        assert!(tc_steps.contains("debug.cmm"));
+        assert!(tc_steps.contains(".gdbinit"));
+        assert!(tc_steps.contains("debug.wsx"));
+        assert!(tc_steps.contains("debug.xjrf"));
 
         // 2. RH850 Silicon Cargo project (no cargo run)
         let rh_dest = root.join("rh_ecu");
@@ -1843,7 +2082,8 @@ mod tests {
             board: None,
             cpu: None,
             prefix: Some(prefix.clone()),
-            rustup_toolchain: "rustauto".to_string(),
+            rustup_toolchain: None,
+            debuggers: DebuggerSelection::all(),
             vendor_crates: false,
             force: false,
         })
@@ -1852,6 +2092,8 @@ mod tests {
         assert!(rh_steps.contains("cargo build"));
         assert!(!rh_steps.contains("cargo run"));
         assert!(rh_steps.contains("debug.cmm"));
+        assert!(rh_steps.contains("debug.wsx"));
+        assert!(rh_steps.contains("debug.xjrf"));
 
         // 3. CMake C++ project
         let cm_dest = root.join("cpp_ecu");
@@ -1863,18 +2105,446 @@ mod tests {
             board: None,
             cpu: None,
             prefix: Some(prefix),
-            rustup_toolchain: "rustauto".to_string(),
+            rustup_toolchain: None,
+            debuggers: DebuggerSelection::all(),
             vendor_crates: false,
             force: false,
         })
         .unwrap();
         let cm_steps = render_next_steps(&cm_summary);
-        assert!(cm_steps.contains("cmake -S . -B build"));
-        assert!(cm_steps.contains("tricore-rustauto.cmake"));
-        assert!(cm_steps.contains("-DRUSTAUTO_TOOLCHAIN_DIR="));
-        assert!(cm_steps.contains("-DRUSTAUTO_CPU=tc49x"));
-        assert!(cm_steps.contains("cmake --build build"));
+        assert!(cm_steps.contains("cmake --preset debug"));
+        assert!(cm_steps.contains("cmake --build --preset debug"));
+        assert!(cm_steps.contains("cmake --preset release"));
+        assert!(cm_steps.contains("cmake --preset analyze"));
         assert!(cm_steps.contains("rustauto-runner --cpu tc49x build/cpp_ecu.elf"));
+        assert!(cm_steps.contains("debug.wsx"));
+        assert!(cm_steps.contains("debug.xjrf"));
+    }
+
+    #[test]
+    fn validates_json_and_prelaunch_task_wiring_across_all_templates_and_architectures() {
+        let root = temp_dir("json_and_tasks");
+        let prefix = make_mock_prefix(&root);
+
+        let cases = [
+            (
+                "tc-nostd",
+                TemplateKind::NoStd,
+                "tricore-tc162-unknown-none-eabi",
+                BoardMode::Qemu,
+            ),
+            (
+                "tc-std",
+                TemplateKind::Std,
+                "tricore-tc162-unknown-rustauto-eabi",
+                BoardMode::Qemu,
+            ),
+            (
+                "tc-cffi",
+                TemplateKind::CFfi,
+                "tricore-tc18-unknown-none-eabi",
+                BoardMode::Qemu,
+            ),
+            (
+                "tc-cmake",
+                TemplateKind::CmakeCpp,
+                "tricore-tc18-unknown-none-eabi",
+                BoardMode::Qemu,
+            ),
+            (
+                "rh-nostd",
+                TemplateKind::NoStd,
+                "rh850-g4mh-unknown-none-eabi",
+                BoardMode::Silicon,
+            ),
+            (
+                "rh-std",
+                TemplateKind::Std,
+                "rh850-g4mh-unknown-rustauto-eabi",
+                BoardMode::RamHil,
+            ),
+            (
+                "rh-cffi",
+                TemplateKind::CFfi,
+                "rh850-g3m-unknown-none-ccrh",
+                BoardMode::Silicon,
+            ),
+            (
+                "rh-cmake",
+                TemplateKind::CmakeCpp,
+                "rh850-g4mh-unknown-none-ccrh",
+                BoardMode::Silicon,
+            ),
+        ];
+
+        for (dir_name, template, target, board) in cases {
+            let dest = root.join(dir_name);
+            let cfg = CliConfig {
+                project_dir: dest.clone(),
+                package_name: Some("ecu-app".to_string()),
+                target: Some(target.to_string()),
+                template,
+                board: Some(board),
+                cpu: None,
+                prefix: Some(prefix.clone()),
+                rustup_toolchain: None,
+                debuggers: DebuggerSelection::all(),
+                vendor_crates: false,
+                force: false,
+            };
+            scaffold_project(&cfg).unwrap();
+
+            // 1. Validate .vscode/settings.json
+            let settings_raw = fs::read_to_string(dest.join(".vscode/settings.json")).unwrap();
+            let settings_json = rustauto_targets::json::parse_json(&settings_raw)
+                .unwrap_or_else(|e| panic!("invalid settings.json for {dir_name}: {e}"));
+            assert!(settings_json.as_object().is_some());
+
+            // 2. Validate .vscode/tasks.json
+            let tasks_raw = fs::read_to_string(dest.join(".vscode/tasks.json")).unwrap();
+            let tasks_json = rustauto_targets::json::parse_json(&tasks_raw)
+                .unwrap_or_else(|e| panic!("invalid tasks.json for {dir_name}: {e}"));
+            let tasks_arr = tasks_json
+                .as_object()
+                .and_then(|m| m.get("tasks"))
+                .and_then(|v| v.as_array())
+                .unwrap_or_else(|| panic!("tasks.json missing tasks array for {dir_name}"));
+            let labels: Vec<&str> = tasks_arr
+                .iter()
+                .filter_map(|t| t.as_object()?.get("label")?.as_str())
+                .collect();
+            assert!(
+                labels.contains(&"RustAuto: Build Debug"),
+                "{dir_name}: missing build debug task"
+            );
+            if board == BoardMode::Qemu {
+                assert!(
+                    labels.contains(&"RustAuto: QEMU GDB Server (Debug)"),
+                    "{dir_name}: missing QEMU GDB server task"
+                );
+                let qemu_task = tasks_arr
+                    .iter()
+                    .find(|t| {
+                        t.as_object()
+                            .and_then(|m| m.get("label"))
+                            .and_then(|v| v.as_str())
+                            == Some("RustAuto: QEMU GDB Server (Debug)")
+                    })
+                    .unwrap()
+                    .as_object()
+                    .unwrap();
+                assert_eq!(
+                    qemu_task.get("isBackground").and_then(|v| v.as_bool()),
+                    Some(true)
+                );
+                assert_eq!(
+                    qemu_task.get("command").and_then(|v| v.as_str()),
+                    Some("rustauto-runner")
+                );
+            } else {
+                assert!(
+                    !labels.contains(&"RustAuto: QEMU GDB Server (Debug)"),
+                    "{dir_name}: unexpected QEMU GDB server task for non-QEMU board"
+                );
+            }
+
+            // 3. Validate .vscode/launch.json and preLaunchTask wiring
+            let launch_raw = fs::read_to_string(dest.join(".vscode/launch.json")).unwrap();
+            let launch_json = rustauto_targets::json::parse_json(&launch_raw)
+                .unwrap_or_else(|e| panic!("invalid launch.json for {dir_name}: {e}"));
+            let configs = launch_json
+                .as_object()
+                .and_then(|m| m.get("configurations"))
+                .and_then(|v| v.as_array())
+                .unwrap_or_else(|| panic!("launch.json missing configurations for {dir_name}"));
+            assert!(
+                configs.len() >= 2,
+                "{dir_name}: expected debug + release configs"
+            );
+            for config in configs {
+                let pre_launch = config
+                    .as_object()
+                    .and_then(|m| m.get("preLaunchTask"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_else(|| panic!("{dir_name}: launch config missing preLaunchTask"));
+                assert!(
+                    labels.contains(&pre_launch),
+                    "{dir_name}: preLaunchTask '{pre_launch}' not found in tasks.json labels {labels:?}"
+                );
+            }
+
+            // 4. Validate CMakePresets.json for cmake-cpp
+            if template == TemplateKind::CmakeCpp {
+                let presets_raw = fs::read_to_string(dest.join("CMakePresets.json")).unwrap();
+                let presets_json = rustauto_targets::json::parse_json(&presets_raw)
+                    .unwrap_or_else(|e| panic!("invalid CMakePresets.json for {dir_name}: {e}"));
+                let obj = presets_json.as_object().unwrap();
+                let version = obj.get("version").and_then(|v| v.as_i64()).unwrap();
+                assert!(
+                    version <= 6,
+                    "{dir_name}: CMakePresets.json version must be <= 6, got {version}"
+                );
+                let cfg_presets = obj
+                    .get("configurePresets")
+                    .and_then(|v| v.as_array())
+                    .unwrap();
+                let cfg_names: Vec<&str> = cfg_presets
+                    .iter()
+                    .filter_map(|p| p.as_object()?.get("name")?.as_str())
+                    .collect();
+                for expected in ["debug", "release", "analyze"] {
+                    assert!(
+                        cfg_names.contains(&expected),
+                        "{dir_name}: missing configurePreset '{expected}'"
+                    );
+                }
+                let build_presets = obj.get("buildPresets").and_then(|v| v.as_array()).unwrap();
+                let build_names: Vec<&str> = build_presets
+                    .iter()
+                    .filter_map(|p| p.as_object()?.get("name")?.as_str())
+                    .collect();
+                for expected in ["debug", "release", "analyze"] {
+                    assert!(
+                        build_names.contains(&expected),
+                        "{dir_name}: missing buildPreset '{expected}'"
+                    );
+                }
+                if target.ends_with("-ccrh") {
+                    assert!(presets_raw.contains("\"RUSTAUTO_ABI\": \"ccrh\""));
+                }
+            } else {
+                assert!(!dest.join("CMakePresets.json").exists());
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scaffolds_clang_tidy_for_c_and_cpp_templates_and_cmake_integration() {
+        let root = temp_dir("clang_tidy");
+        let prefix = make_mock_prefix(&root);
+
+        for (dir_name, template, target, expect_clang_tidy) in [
+            (
+                "nostd",
+                TemplateKind::NoStd,
+                "tricore-tc162-unknown-none-eabi",
+                false,
+            ),
+            (
+                "std",
+                TemplateKind::Std,
+                "tricore-tc162-unknown-rustauto-eabi",
+                false,
+            ),
+            (
+                "cffi",
+                TemplateKind::CFfi,
+                "tricore-tc162-unknown-none-eabi",
+                true,
+            ),
+            (
+                "cmake",
+                TemplateKind::CmakeCpp,
+                "tricore-tc162-unknown-none-eabi",
+                true,
+            ),
+        ] {
+            let dest = root.join(dir_name);
+            let cfg = CliConfig {
+                project_dir: dest.clone(),
+                package_name: Some("ecu-tidy".to_string()),
+                target: Some(target.to_string()),
+                template,
+                board: None,
+                cpu: None,
+                prefix: Some(prefix.clone()),
+                rustup_toolchain: None,
+                debuggers: DebuggerSelection::all(),
+                vendor_crates: false,
+                force: false,
+            };
+            scaffold_project(&cfg).unwrap();
+            assert_eq!(dest.join(".clang-tidy").is_file(), expect_clang_tidy);
+            if expect_clang_tidy {
+                let tidy = fs::read_to_string(dest.join(".clang-tidy")).unwrap();
+                assert!(tidy.contains("WarningsAsErrors: '*'"));
+                assert!(tidy.contains("cert-*"));
+                assert!(tidy.contains("cppcoreguidelines-*"));
+                assert!(tidy.contains("hicpp-*"));
+            }
+            if template == TemplateKind::CmakeCpp {
+                let cmake = fs::read_to_string(dest.join("CMakeLists.txt")).unwrap();
+                assert!(cmake.contains("option(RUSTAUTO_ENABLE_CLANG_TIDY"));
+                assert!(cmake.contains("rustauto_add_clang_tidy(dsp_c"));
+                assert!(cmake.contains("rustauto_add_clang_tidy(ecu-tidy.elf"));
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scaffolds_pls_ude_and_winidea_and_supports_debuggers_filtering() {
+        let root = temp_dir("debuggers");
+        let prefix = make_mock_prefix(&root);
+
+        // 1. Default generates all four debugger configs with target-aware values
+        let tc_dest = root.join("tc-all");
+        scaffold_project(&CliConfig {
+            project_dir: tc_dest.clone(),
+            package_name: Some("tc-app".to_string()),
+            target: Some("tricore-tc18-unknown-none-eabi".to_string()),
+            template: TemplateKind::NoStd,
+            board: Some(BoardMode::Silicon),
+            cpu: Some("tc4dx".to_string()),
+            prefix: Some(prefix.clone()),
+            rustup_toolchain: None,
+            debuggers: DebuggerSelection::all(),
+            vendor_crates: false,
+            force: false,
+        })
+        .unwrap();
+        assert!(tc_dest.join("debug.cmm").is_file());
+        assert!(tc_dest.join(".gdbinit").is_file());
+        let wsx = fs::read_to_string(tc_dest.join("debug.wsx")).unwrap();
+        assert!(wsx.contains("<Architecture>TriCore</Architecture>"));
+        assert!(wsx.contains("<Device>TC4D9XP</Device>"));
+        assert!(wsx.contains("target/tricore-tc18-unknown-none-eabi/debug/tc-app"));
+        assert!(wsx.contains("Symbol=\"rust_main\""));
+        let xjrf = fs::read_to_string(tc_dest.join("debug.xjrf")).unwrap();
+        assert!(xjrf.contains("<Emulator>iC7mini</Emulator>"));
+        assert!(xjrf.contains("<Device>TC4D9XP</Device>"));
+        assert!(xjrf.contains("target/tricore-tc18-unknown-none-eabi/debug/tc-app"));
+
+        // 2. CLI --debuggers ude,winidea filters out trace32 and gdb
+        let CliAction::Run(mut filtered_cfg) = parse_cli_args(&svec(&[
+            "rustauto-new",
+            root.join("rh-filtered").to_str().unwrap(),
+            "--target",
+            "rh850-g4mh-unknown-none-eabi",
+            "--debuggers",
+            "ude,winidea",
+        ]))
+        .unwrap() else {
+            panic!("expected Run action");
+        };
+        filtered_cfg.prefix = Some(prefix.clone());
+        scaffold_project(&filtered_cfg).unwrap();
+        assert!(!filtered_cfg.project_dir.join("debug.cmm").exists());
+        assert!(!filtered_cfg.project_dir.join(".gdbinit").exists());
+        let rh_wsx = fs::read_to_string(filtered_cfg.project_dir.join("debug.wsx")).unwrap();
+        assert!(rh_wsx.contains("<Architecture>RH850</Architecture>"));
+        assert!(rh_wsx.contains("<Device>R7F702544</Device>"));
+        let rh_xjrf = fs::read_to_string(filtered_cfg.project_dir.join("debug.xjrf")).unwrap();
+        assert!(rh_xjrf.contains("<Architecture>RH850</Architecture>"));
+        assert!(rh_xjrf.contains("<Device>R7F702544</Device>"));
+
+        // 3. --debuggers none writes no debugger files
+        let CliAction::Run(mut none_cfg) = parse_cli_args(&svec(&[
+            root.join("no-dbg").to_str().unwrap(),
+            "--debuggers",
+            "none",
+        ]))
+        .unwrap() else {
+            panic!("expected Run action");
+        };
+        none_cfg.prefix = Some(prefix);
+        scaffold_project(&none_cfg).unwrap();
+        assert!(!none_cfg.project_dir.join("debug.cmm").exists());
+        assert!(!none_cfg.project_dir.join(".gdbinit").exists());
+        assert!(!none_cfg.project_dir.join("debug.wsx").exists());
+        assert!(!none_cfg.project_dir.join("debug.xjrf").exists());
+
+        // 4. Invalid --debuggers values are rejected
+        assert!(DebuggerSelection::parse("").is_err());
+        assert!(DebuggerSelection::parse("unknown").is_err());
+        assert!(DebuggerSelection::parse("none,gdb").is_err());
+        assert!(DebuggerSelection::parse("ude,").is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_versioned_rustup_toolchain_from_build_metadata_and_respects_override() {
+        let root = temp_dir("metadata_version");
+        let prefix = make_mock_prefix(&root);
+
+        // 1. Without BUILD_METADATA.txt -> falls back to "rustauto"
+        let dest_fallback = root.join("fallback-app");
+        let summary_fallback = scaffold_project(&CliConfig {
+            project_dir: dest_fallback.clone(),
+            package_name: None,
+            target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+            template: TemplateKind::NoStd,
+            board: None,
+            cpu: None,
+            prefix: Some(prefix.clone()),
+            rustup_toolchain: None,
+            debuggers: DebuggerSelection::all(),
+            vendor_crates: false,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(summary_fallback.rustup_toolchain, "rustauto");
+        assert_eq!(
+            fs::read_to_string(dest_fallback.join("rust-toolchain.toml")).unwrap(),
+            "[toolchain]\nchannel = \"rustauto\"\n"
+        );
+
+        // 2. With BUILD_METADATA.txt -> auto-pins to "rustauto-0.4.0"
+        fs::write(
+            prefix.join("BUILD_METADATA.txt"),
+            "Product: RustAuto Compiler Distribution\nVersion: 0.4.0\nLLVM_Baseline: llvmorg-22.1.8\n",
+        )
+        .unwrap();
+        let dest_pinned = root.join("pinned-app");
+        let summary_pinned = scaffold_project(&CliConfig {
+            project_dir: dest_pinned.clone(),
+            package_name: None,
+            target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+            template: TemplateKind::NoStd,
+            board: None,
+            cpu: None,
+            prefix: Some(prefix.clone()),
+            rustup_toolchain: None,
+            debuggers: DebuggerSelection::all(),
+            vendor_crates: false,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(summary_pinned.rustup_toolchain, "rustauto-0.4.0");
+        assert_eq!(
+            fs::read_to_string(dest_pinned.join("rust-toolchain.toml")).unwrap(),
+            "[toolchain]\nchannel = \"rustauto-0.4.0\"\n"
+        );
+        let settings = fs::read_to_string(dest_pinned.join(".vscode/settings.json")).unwrap();
+        assert!(settings.contains("\"RUSTUP_TOOLCHAIN\": \"rustauto-0.4.0\""));
+
+        // 3. Explicit --rustup-toolchain overrides BUILD_METADATA.txt
+        let dest_override = root.join("override-app");
+        let summary_override = scaffold_project(&CliConfig {
+            project_dir: dest_override.clone(),
+            package_name: None,
+            target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+            template: TemplateKind::NoStd,
+            board: None,
+            cpu: None,
+            prefix: Some(prefix),
+            rustup_toolchain: Some("rustauto-custom".to_string()),
+            debuggers: DebuggerSelection::all(),
+            vendor_crates: false,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(summary_override.rustup_toolchain, "rustauto-custom");
+        assert_eq!(
+            fs::read_to_string(dest_override.join("rust-toolchain.toml")).unwrap(),
+            "[toolchain]\nchannel = \"rustauto-custom\"\n"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
