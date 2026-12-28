@@ -40,6 +40,7 @@ pub const REQUIRED_BINARIES: &[&str] = &[
     "llvm-profdata",
     "llvm-cov",
     "rustauto-self-test",
+    "rustauto-up",
     "rustauto-stack-analyzer",
     "rustauto-safety-check",
     "cargo-rustauto-cov",
@@ -684,69 +685,40 @@ fn validate_manifest_rel_path(rel_path: &str) -> Result<PathBuf, &'static str> {
     Ok(normalized)
 }
 
-fn check_manifest(
-    prefix: &Path,
-    manifest_override: Option<&Path>,
-    warnings: &mut Vec<String>,
-) -> CheckCategoryReport {
-    let Some((manifest_path, base_dir)) = resolve_manifest_path(prefix, manifest_override) else {
-        warnings.push(format!(
-            "MANIFEST.sha256 not found under '{}'; skipping checksum verification (archive installs copy MANIFEST.sha256 automatically).",
-            prefix.display()
-        ));
-        return CheckCategoryReport {
-            category: "manifest".to_string(),
-            exit_code: EXIT_MANIFEST_FAILURE,
-            status: CheckStatus::Skipped,
-            checked_count: 0,
-            details: vec!["no MANIFEST.sha256 found".to_string()],
-            errors: Vec::new(),
-            remediation: None,
-        };
-    };
-
-    let content = match fs::read_to_string(&manifest_path) {
+/// Verify all regular-file SHA-256 entries in `manifest_path` relative to `base_dir`,
+/// returning `(checked_count, errors)`.
+pub fn verify_manifest_file_detailed(
+    base_dir: &Path,
+    manifest_path: &Path,
+) -> (usize, Vec<String>) {
+    let content = match fs::read_to_string(manifest_path) {
         Ok(c) => c,
         Err(err) => {
-            return CheckCategoryReport {
-                category: "manifest".to_string(),
-                exit_code: EXIT_MANIFEST_FAILURE,
-                status: CheckStatus::Fail,
-                checked_count: 0,
-                details: Vec::new(),
-                errors: vec![format!(
+            return (
+                0,
+                vec![format!(
                     "failed to read manifest '{}': {err}",
                     manifest_path.display()
                 )],
-                remediation: Some(
-                    "Verify the --manifest path or re-run scripts/install-toolchain.sh from an intact release archive.".to_string(),
-                ),
-            };
+            );
         }
     };
 
     let canonical_base_target = if base_dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
-        base_dir.as_path()
+        base_dir
     };
     let canonical_base_dir = match fs::canonicalize(canonical_base_target) {
         Ok(dir) => dir,
         Err(err) => {
-            return CheckCategoryReport {
-                category: "manifest".to_string(),
-                exit_code: EXIT_MANIFEST_FAILURE,
-                status: CheckStatus::Fail,
-                checked_count: 0,
-                details: Vec::new(),
-                errors: vec![format!(
+            return (
+                0,
+                vec![format!(
                     "failed to canonicalize manifest base directory '{}': {err}",
                     base_dir.display()
                 )],
-                remediation: Some(
-                    "Verify the --manifest path or re-run scripts/install-toolchain.sh from an intact release archive.".to_string(),
-                ),
-            };
+            );
         }
     };
 
@@ -805,6 +777,206 @@ fn check_manifest(
         ));
     }
 
+    (checked, errors)
+}
+
+/// Verify all regular-file SHA-256 entries in `manifest_path` relative to `base_dir`.
+///
+/// Rejects malformed lines, path traversal, symlinks, missing files, digest mismatches,
+/// and empty manifests. Returns the number of verified file entries on success.
+pub fn verify_manifest_file(base_dir: &Path, manifest_path: &Path) -> Result<usize, Vec<String>> {
+    let (checked, errors) = verify_manifest_file_detailed(base_dir, manifest_path);
+    if errors.is_empty() {
+        Ok(checked)
+    } else {
+        Err(errors)
+    }
+}
+
+/// Generate a deterministic `MANIFEST.sha256` file for all regular files under `base_dir`
+/// (excluding any top-level or nested `MANIFEST.sha256` file and skipping symlinks), sorted
+/// in byte (`LC_ALL=C`) order with `<sha256>  ./<rel_path>\n` lines.
+pub fn generate_manifest_file(base_dir: &Path, out_manifest: &Path) -> Result<usize, String> {
+    let mut rel_files: Vec<(String, PathBuf)> = Vec::new();
+    collect_regular_files_for_manifest(base_dir, base_dir, &mut rel_files)?;
+    if rel_files.is_empty() {
+        return Err(format!(
+            "no regular files found to hash in '{}'",
+            base_dir.display()
+        ));
+    }
+    rel_files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+
+    let max_workers = thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(rel_files.len());
+
+    struct HashedManifestEntry {
+        idx: usize,
+        digest: String,
+        rel: String,
+    }
+
+    let mut hashed: Vec<HashedManifestEntry> = if max_workers <= 1 {
+        let mut out = Vec::with_capacity(rel_files.len());
+        for (idx, (rel, full)) in rel_files.iter().enumerate() {
+            let digest = sha256_file_nofollow(full)
+                .map_err(|err| format!("failed to hash '{}': {err}", full.display()))?;
+            out.push(HashedManifestEntry {
+                idx,
+                digest,
+                rel: rel.clone(),
+            });
+        }
+        out
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        let worker_results: Vec<Result<Vec<HashedManifestEntry>, String>> =
+            thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(max_workers);
+                for _ in 0..max_workers {
+                    handles.push(scope.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            let Some((rel, full)) = rel_files.get(idx) else {
+                                break;
+                            };
+                            let digest = sha256_file_nofollow(full).map_err(|err| {
+                                format!("failed to hash '{}': {err}", full.display())
+                            })?;
+                            local.push(HashedManifestEntry {
+                                idx,
+                                digest,
+                                rel: rel.clone(),
+                            });
+                        }
+                        Ok(local)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("manifest generation worker panicked"))
+                    .collect()
+            });
+        let mut combined = Vec::with_capacity(rel_files.len());
+        for res in worker_results {
+            combined.extend(res?);
+        }
+        combined
+    };
+
+    hashed.sort_by_key(|entry| entry.idx);
+    let mut output = String::with_capacity(hashed.len() * 96);
+    for entry in &hashed {
+        output.push_str(&entry.digest);
+        output.push_str("  ./");
+        output.push_str(&entry.rel);
+        output.push('\n');
+    }
+
+    if let Some(parent) = out_manifest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "failed to create parent directory for '{}': {err}",
+                out_manifest.display()
+            )
+        })?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        out_manifest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("MANIFEST.sha256"),
+        std::process::id()
+    );
+    let tmp_path = out_manifest
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(tmp_name);
+    fs::write(&tmp_path, output.as_bytes()).map_err(|err| {
+        format!(
+            "failed to write temporary manifest '{}': {err}",
+            tmp_path.display()
+        )
+    })?;
+    if let Err(err) = fs::rename(&tmp_path, out_manifest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to finalize manifest '{}': {err}",
+            out_manifest.display()
+        ));
+    }
+
+    Ok(hashed.len())
+}
+
+fn collect_regular_files_for_manifest(
+    root: &Path,
+    current: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(current)
+        .map_err(|err| format!("failed to read directory '{}': {err}", current.display()))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|err| format!("failed to read entry in '{}': {err}", current.display()))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|err| format!("failed to stat '{}': {err}", path.display()))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            collect_regular_files_for_manifest(root, &path, out)?;
+        } else if ft.is_file() {
+            if path.file_name().and_then(|n| n.to_str()) == Some("MANIFEST.sha256") {
+                continue;
+            }
+            let rel = path.strip_prefix(root).map_err(|err| {
+                format!(
+                    "failed to compute relative path for '{}': {err}",
+                    path.display()
+                )
+            })?;
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push((rel_str, path));
+        }
+    }
+    Ok(())
+}
+
+fn check_manifest(
+    prefix: &Path,
+    manifest_override: Option<&Path>,
+    warnings: &mut Vec<String>,
+) -> CheckCategoryReport {
+    let Some((manifest_path, base_dir)) = resolve_manifest_path(prefix, manifest_override) else {
+        warnings.push(format!(
+            "MANIFEST.sha256 not found under '{}'; skipping checksum verification (archive installs copy MANIFEST.sha256 automatically).",
+            prefix.display()
+        ));
+        return CheckCategoryReport {
+            category: "manifest".to_string(),
+            exit_code: EXIT_MANIFEST_FAILURE,
+            status: CheckStatus::Skipped,
+            checked_count: 0,
+            details: vec!["no MANIFEST.sha256 found".to_string()],
+            errors: Vec::new(),
+            remediation: None,
+        };
+    };
+
+    let (checked, errors) = verify_manifest_file_detailed(&base_dir, &manifest_path);
     let status = if errors.is_empty() {
         CheckStatus::Pass
     } else {
@@ -2354,7 +2526,7 @@ exit 0
 
     #[test]
     fn required_constants_match_release_layout() {
-        assert_eq!(REQUIRED_BINARIES.len(), 20);
+        assert_eq!(REQUIRED_BINARIES.len(), 21);
         for expected in [
             "rustc",
             "cargo",
@@ -2366,6 +2538,7 @@ exit 0
             "llvm-profdata",
             "llvm-cov",
             "rustauto-self-test",
+            "rustauto-up",
             "rustauto-stack-analyzer",
             "rustauto-safety-check",
             "cargo-rustauto-cov",

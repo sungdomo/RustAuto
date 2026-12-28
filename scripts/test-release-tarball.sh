@@ -14,7 +14,7 @@ Clean-room smoke test for a self-contained RustAuto binary release tarball:
   2. Extracts the archive into an isolated directory outside the source tree.
   3. Verifies required binaries (rustc, cargo, clang, clang++, clangd,
      clang-tidy, lld, llvm-profdata, llvm-cov, rustauto-self-test,
-     rustauto-stack-analyzer, rustauto-safety-check, cargo-rustauto-cov,
+     rustauto-up, rustauto-stack-analyzer, rustauto-safety-check, cargo-rustauto-cov,
      rustauto-runner, clippy-driver, cargo-clippy, rustfmt, cargo-fmt,
      rust-analyzer-proc-macro-srv), helper scripts (lsl-to-ld.py,
      cargo-stack-check.sh, verify-tricore-flash-elf.py,
@@ -135,6 +135,7 @@ for manifest_entry in \
   "./SBOM.spdx.json" \
   "./toolchain/SBOM.spdx.json" \
   "./toolchain/bin/rustauto-self-test" \
+  "./toolchain/bin/rustauto-up" \
   "./toolchain/bin/rustauto-safety-check" \
   "./toolchain/bin/rustauto-stack-analyzer" \
   "./toolchain/bin/cargo-rustauto-cov" \
@@ -208,8 +209,13 @@ LINKED_VERSIONED_NAME="rustauto-${ARCHIVE_VERSION}"
 LINKED_DEFAULT_RUSTAUTO=1
 
 VER_DIR="${LIFECYCLE_HOME}/toolchains/${ARCHIVE_VERSION}"
+PERSISTENT_UP="${LIFECYCLE_HOME}/bin/rustauto-up"
 if [[ ! -f "${VER_DIR}/BUILD_METADATA.txt" || ! -f "${VER_DIR}/MANIFEST.sha256" ]]; then
   echo "ERROR: versioned install missing BUILD_METADATA.txt or MANIFEST.sha256 in ${VER_DIR}." >&2
+  exit 1
+fi
+if [[ ! -x "${VER_DIR}/bin/rustauto-up" || ! -x "${PERSISTENT_UP}" ]]; then
+  echo "ERROR: versioned install missing executable rustauto-up at ${VER_DIR}/bin/rustauto-up or ${PERSISTENT_UP}." >&2
   exit 1
 fi
 if [[ "$(readlink "${LIFECYCLE_HOME}/current")" != "toolchains/${ARCHIVE_VERSION}" ]]; then
@@ -272,21 +278,71 @@ if ! rustup toolchain list | awk '{print $1}' | grep -Fxq "rustauto-${UPGRADE_VE
   exit 1
 fi
 
-RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --rollback
-if [[ "$(readlink "${LIFECYCLE_HOME}/current")" != "toolchains/${ARCHIVE_VERSION}" ]]; then
-  echo "ERROR: --rollback did not restore current symlink to toolchains/${ARCHIVE_VERSION}." >&2
+# Remove the extracted upgrade directory before running post-delete rustauto-up checks.
+rm -rf "${UPGRADE_PKG_DIR}"
+
+echo "[test-release-tarball] Testing post-delete rustauto-up lifecycle, manifest resolution, and offline archive round-trip..."
+if ! RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up list | grep -Fq "* ${UPGRADE_VERSION} (active)"; then
+  echo "ERROR: rustauto-up list did not mark ${UPGRADE_VERSION} as active." >&2
   exit 1
 fi
-RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --verify
+RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up verify
+RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up verify "${ARCHIVE_VERSION}"
 
-RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --uninstall "${UPGRADE_VERSION}"
+# Verify project manifest resolution (rustauto.toml and rust-toolchain.toml fallback).
+PROJ_TOML_DIR="${CLEAN_ROOT}/proj-rustauto-toml/nested/src"
+mkdir -p "${PROJ_TOML_DIR}"
+printf 'version = "%s"\n' "${ARCHIVE_VERSION}" > "${CLEAN_ROOT}/proj-rustauto-toml/rustauto.toml"
+RESOLVED_RUSTC="$(cd "${PROJ_TOML_DIR}" && RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up which rustc)"
+if [[ "${RESOLVED_RUSTC}" != "${VER_DIR}/bin/rustc" ]]; then
+  echo "ERROR: rustauto-up which rustc resolved '${RESOLVED_RUSTC}', expected '${VER_DIR}/bin/rustc'." >&2
+  exit 1
+fi
+(cd "${PROJ_TOML_DIR}" && RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up run rustc --version >/dev/null)
+
+PROJ_RT_DIR="${CLEAN_ROOT}/proj-rust-toolchain/sub"
+mkdir -p "${PROJ_RT_DIR}"
+printf '[toolchain]\nchannel = "rustauto-%s"\n' "${UPGRADE_VERSION}" > "${CLEAN_ROOT}/proj-rust-toolchain/rust-toolchain.toml"
+RESOLVED_RT_RUSTC="$(cd "${PROJ_RT_DIR}" && RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up which rustc)"
+if [[ "${RESOLVED_RT_RUSTC}" != "${UPGRADE_DIR}/bin/rustc" ]]; then
+  echo "ERROR: rustauto-up rust-toolchain.toml fallback resolved '${RESOLVED_RT_RUSTC}', expected '${UPGRADE_DIR}/bin/rustc'." >&2
+  exit 1
+fi
+
+# Verify offline archive export + reinstall round-trip in an isolated RUSTAUTO_HOME.
+OFFLINE_BUNDLE="${CLEAN_ROOT}/offline-export-${ARCHIVE_VERSION}.tar.gz"
+ROUNDTRIP_HOME="${CLEAN_ROOT}/rustauto-roundtrip-home"
+RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up archive "${ARCHIVE_VERSION}" --output "${OFFLINE_BUNDLE}"
+RUSTAUTO_HOME="${ROUNDTRIP_HOME}" "${PERSISTENT_UP}" install "${OFFLINE_BUNDLE}"
+if [[ ! -f "${ROUNDTRIP_HOME}/toolchains/${ARCHIVE_VERSION}/BUILD_METADATA.txt" || ! -f "${ROUNDTRIP_HOME}/toolchains/${ARCHIVE_VERSION}/SBOM.spdx.json" ]]; then
+  echo "ERROR: offline archive round-trip did not preserve BUILD_METADATA.txt and SBOM.spdx.json." >&2
+  exit 1
+fi
+if [[ ! -x "${ROUNDTRIP_HOME}/bin/rustauto-up" ]]; then
+  echo "ERROR: offline archive round-trip did not install persistent ${ROUNDTRIP_HOME}/bin/rustauto-up." >&2
+  exit 1
+fi
+RUSTAUTO_HOME="${ROUNDTRIP_HOME}" "${ROUNDTRIP_HOME}/bin/rustauto-up" verify
+
+RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up rollback
+if [[ "$(readlink "${LIFECYCLE_HOME}/current")" != "toolchains/${ARCHIVE_VERSION}" ]]; then
+  echo "ERROR: rustauto-up rollback did not restore current symlink to toolchains/${ARCHIVE_VERSION}." >&2
+  exit 1
+fi
+RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up verify
+
+RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up uninstall "${UPGRADE_VERSION}"
 LINKED_UPGRADE_NAME=""
 if [[ -e "${UPGRADE_DIR}" ]]; then
-  echo "ERROR: --uninstall did not remove ${UPGRADE_DIR}." >&2
+  echo "ERROR: rustauto-up uninstall did not remove ${UPGRADE_DIR}." >&2
   exit 1
 fi
 if rustup toolchain list | awk '{print $1}' | grep -Fxq "rustauto-${UPGRADE_VERSION}"; then
-  echo "ERROR: --uninstall did not remove rustup link 'rustauto-${UPGRADE_VERSION}'." >&2
+  echo "ERROR: rustauto-up uninstall did not remove rustup link 'rustauto-${UPGRADE_VERSION}'." >&2
+  exit 1
+fi
+if [[ ! -x "${PERSISTENT_UP}" ]]; then
+  echo "ERROR: rustauto-up uninstall unexpectedly removed persistent ${PERSISTENT_UP}." >&2
   exit 1
 fi
 
@@ -321,6 +377,8 @@ echo "[test-release-tarball] Running clean-room CLI and helper script smoke chec
   cd "${CLEAN_ROOT}"
   "${INSTALL_PREFIX}/bin/rustauto-safety-check" --help >/dev/null
   "${INSTALL_PREFIX}/bin/rustauto-safety-check" --version >/dev/null
+  "${INSTALL_PREFIX}/bin/rustauto-up" --help >/dev/null
+  "${INSTALL_PREFIX}/bin/rustauto-up" --version >/dev/null
   "${INSTALL_PREFIX}/bin/rustauto-safety-check" --check-specs \
     --targets-dir "${PKG_DIR}/targets" \
     --patch "${PKG_DIR}/patches/rust-1.101-rustauto.patch" >/dev/null

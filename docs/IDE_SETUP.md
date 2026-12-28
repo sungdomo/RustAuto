@@ -8,6 +8,7 @@ When you install RustAuto via `./scripts/install-toolchain.sh --link`, the insta
 
 | Component | Path in Toolchain Prefix | Purpose |
 | :--- | :--- | :--- |
+| `rustauto-up` | `bin/rustauto-up` (also installed persistently at `${RUSTAUTO_HOME}/bin/rustauto-up`) | Native offline toolchain lifecycle manager (`list`, `activate`, `rollback`, `verify`, `uninstall`), project manifest runner (`which`, `run`), and offline archive manager (`install`, `archive`) |
 | `rustauto-self-test` | `bin/rustauto-self-test` | Offline toolchain integrity, sysroot, `MANIFEST.sha256`, `SBOM.spdx.json`, and compile-link health verifier |
 | `cargo-rustauto-new` | `bin/cargo-rustauto-new` | Offline project scaffolding CLI (`cargo rustauto-new`) generating `.vscode/`, `.clangd`, `.clang-tidy`, `rust-toolchain.toml`, and `.cargo/config.toml` |
 | `rustauto-runner` | `bin/rustauto-runner` | Cargo runner and QEMU / remote GDB / external simulator launcher for TriCore and RH850 ELF32 binaries |
@@ -34,31 +35,37 @@ cd rustauto-0.4.0-linux-x86_64
 ./scripts/install-toolchain.sh --link
 ```
 
-This installs side-by-side into `~/.local/rustauto/toolchains/0.4.0`, updates `~/.local/rustauto/current -> toolchains/0.4.0`, and links both `rustauto-0.4.0` and `rustauto` in `rustup`. Multiple ECU programs can install and switch qualified releases independently:
+This installs side-by-side into `~/.local/rustauto/toolchains/0.4.0`, installs the persistent manager binary at `${RUSTAUTO_HOME:-$HOME/.local/rustauto}/bin/rustauto-up`, updates `~/.local/rustauto/current -> toolchains/0.4.0`, and links both `rustauto-0.4.0` and `rustauto` in `rustup`. Add `${HOME}/.local/rustauto/bin` and `${HOME}/.local/rustauto/current/bin` to `PATH`, after which you can delete the extracted archive and manage multiple qualified releases independently with `rustauto-up`:
 
 ```bash
+export PATH="${HOME}/.local/rustauto/bin:${HOME}/.local/rustauto/current/bin:${PATH}"
+
 # List installed versions and active marker
-./scripts/install-toolchain.sh --list
+rustauto-up list
 
 # Verify installed files against MANIFEST.sha256
-./scripts/install-toolchain.sh --verify          # Active version (or pass <version>)
+rustauto-up verify          # Active version (or pass <version>)
 
 # Switch active release or roll back to the previous active release
-./scripts/install-toolchain.sh --activate 0.3.0
-./scripts/install-toolchain.sh --rollback
+rustauto-up activate 0.3.0
+rustauto-up rollback
 
 # Cleanly remove a retired release and unlink rustauto-<version>
-./scripts/install-toolchain.sh --uninstall 0.3.0
+rustauto-up uninstall 0.3.0
+
+# Export a verifiable offline bundle or install one on an air-gapped workstation
+rustauto-up archive 0.4.0 --output rustauto-0.4.0-offline.tar.gz
+rustauto-up install rustauto-0.4.0-offline.tar.gz --link
 ```
 
-Pin each repository to a qualified RustAuto release by checking in `rust-toolchain.toml` at the project root (included in `examples/cargo-nostd-demo`, `examples/cargo-std-demo`, and `examples/cargo-c-ffi-demo`):
+Pin each repository to a qualified RustAuto release by checking in `rust-toolchain.toml` (for Cargo and `rust-analyzer`, included in `examples/cargo-nostd-demo`, `examples/cargo-std-demo`, and `examples/cargo-c-ffi-demo`) and/or `rustauto.toml` (for `rustauto-up which` and `rustauto-up run`):
 
 ```toml
 [toolchain]
 channel = "rustauto-0.4.0"
 ```
 
-With `rust-toolchain.toml` present, plain `cargo build`, `cargo clippy`, `cargo fmt`, and `rust-analyzer` select the pinned `rustauto-0.4.0` release automatically without `+rustauto` overrides.
+With `rust-toolchain.toml` present, plain `cargo build`, `cargo clippy`, `cargo fmt`, and `rust-analyzer` select the pinned `rustauto-0.4.0` release automatically without `+rustauto` overrides. For C/C++ or scripted workflows, `rustauto-up which <tool>` and `rustauto-up run <tool> [args...]` walk ancestor directories for `rustauto.toml` (`version = "0.4.0"`) and fall back to `rust-toolchain.toml` (`channel = "rustauto-0.4.0"`).
 
 If you install to a custom prefix (for example `/opt/rustauto`), pass `--prefix /opt/rustauto --link rustauto` and update `clangd.path` and `--query-driver` in `.vscode/settings.json` accordingly (or point them at `${env:HOME}/.local/rustauto/current/bin/clangd`).
 

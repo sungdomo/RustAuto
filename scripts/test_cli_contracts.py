@@ -587,6 +587,7 @@ class TestInstallToolchainLifecycle(unittest.TestCase):
         "llvm-profdata",
         "llvm-cov",
         "rustauto-self-test",
+        "rustauto-up",
         "rustauto-safety-check",
         "rustauto-stack-analyzer",
         "cargo-rustauto-cov",
@@ -729,8 +730,13 @@ class TestInstallToolchainLifecycle(unittest.TestCase):
             p1 = run_installer(archive_030, "--link")
             self.assertEqual(p1.returncode, 0, msg=f"STDOUT:\n{p1.stdout}\nSTDERR:\n{p1.stderr}")
             tc_030 = fake_home / ".local" / "rustauto" / "toolchains" / "0.3.0"
+            persistent_up = fake_home / ".local" / "rustauto" / "bin" / "rustauto-up"
             self.assertTrue((tc_030 / "BUILD_METADATA.txt").is_file())
             self.assertTrue((tc_030 / "MANIFEST.sha256").is_file())
+            self.assertTrue((tc_030 / "bin" / "rustauto-up").is_file())
+            self.assertTrue(persistent_up.is_file())
+            self.assertIn(f"{fake_home}/.local/rustauto/bin", p1.stdout)
+            self.assertIn("rustauto-up list", p1.stdout)
             self.assertEqual(
                 os.readlink(fake_home / ".local" / "rustauto" / "current"),
                 "toolchains/0.3.0",

@@ -42,6 +42,7 @@ SAFETY_TOOL_BINS = (
     "target/release/rustauto-targets",
     "target/release/rustauto-safety-check",
     "target/release/rustauto-self-test",
+    "target/release/rustauto-up",
     "target/release/rustauto-stack-analyzer",
     "target/release/cargo-rustauto-cov",
     "target/release/cargo-rustauto-new",

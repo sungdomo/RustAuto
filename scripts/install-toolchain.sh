@@ -739,7 +739,7 @@ install_from_archive() {
   fi
   for tool in \
     cargo llvm-profdata llvm-cov \
-    rustauto-self-test rustauto-safety-check rustauto-stack-analyzer \
+    rustauto-self-test rustauto-up rustauto-safety-check rustauto-stack-analyzer \
     cargo-rustauto-cov cargo-rustauto-new rustauto-runner \
     clangd clang-tidy clippy-driver cargo-clippy rustfmt cargo-fmt rust-analyzer-proc-macro-srv; do
     if [[ ! -x "${PREBUILT_DIR}/bin/${tool}" ]]; then
@@ -854,7 +854,7 @@ install_from_archive() {
 
     for tool in \
       rustc cargo llvm-profdata llvm-cov \
-      rustauto-self-test rustauto-safety-check rustauto-stack-analyzer \
+      rustauto-self-test rustauto-up rustauto-safety-check rustauto-stack-analyzer \
       cargo-rustauto-cov cargo-rustauto-new rustauto-runner \
       clangd clang-tidy clippy-driver cargo-clippy rustfmt cargo-fmt rust-analyzer-proc-macro-srv; do
       if [[ ! -x "${STAGE_DIR}/bin/${tool}" ]]; then
@@ -1017,7 +1017,7 @@ install_from_source_tree() {
   if [[ ! -x "${ROOT_DIR}/target/release/rustauto-runner" && ! -x "${ROOT_DIR}/target/debug/rustauto-runner" ]]; then
     env -u RUSTC "${cargo_src}" build --offline --release --manifest-path "${ROOT_DIR}/Cargo.toml" -p rustauto-qemu-runner --bin rustauto-runner
   fi
-  for tool in rustauto-self-test rustauto-safety-check rustauto-stack-analyzer cargo-rustauto-cov cargo-rustauto-new rustauto-runner; do
+  for tool in rustauto-self-test rustauto-up rustauto-safety-check rustauto-stack-analyzer cargo-rustauto-cov cargo-rustauto-new rustauto-runner; do
     if [[ -x "${ROOT_DIR}/target/release/${tool}" ]]; then
       copy_if_newer "${ROOT_DIR}/target/release/${tool}" "${PREFIX}/bin/${tool}"
     elif [[ -x "${ROOT_DIR}/target/debug/${tool}" ]]; then
@@ -1231,6 +1231,29 @@ install_from_source_tree() {
   echo "[install-toolchain] Staged self-contained toolchain at ${PREFIX}"
 }
 
+install_persistent_manager_binary() {
+  local src_bin="${PREFIX}/bin/rustauto-up"
+  local dst_dir="${INSTALL_ROOT}/bin"
+  local dst_bin="${dst_dir}/rustauto-up"
+  if [[ ! -x "${src_bin}" ]]; then
+    return 0
+  fi
+  local src_abs
+  local dst_abs
+  src_abs="$(resolve_abs_path "${src_bin}")"
+  dst_abs="$(resolve_abs_path "${dst_bin}")"
+  if [[ "${src_abs}" == "${dst_abs}" ]]; then
+    return 0
+  fi
+  mkdir -p "${dst_dir}"
+  local tmp_bin
+  tmp_bin="$(mktemp "${dst_dir}/.rustauto-up.XXXXXX")"
+  cp -pf "${src_bin}" "${tmp_bin}"
+  chmod 0755 "${tmp_bin}"
+  mv -f "${tmp_bin}" "${dst_bin}"
+  echo "[install-toolchain] Installed persistent manager binary to ${dst_bin}"
+}
+
 if (( ARCHIVE_MODE == 1 )); then
   install_from_archive
 else
@@ -1238,6 +1261,7 @@ else
 fi
 
 if (( MANAGED_VERSIONED_INSTALL == 1 )); then
+  install_persistent_manager_binary
   activate_version "${VERSION}"
 elif (( LINK_SET == 1 )); then
   if ! command -v rustup >/dev/null 2>&1; then
@@ -1249,7 +1273,25 @@ elif (( LINK_SET == 1 )); then
 fi
 
 if (( ARCHIVE_MODE == 1 )); then
-  cat <<EOF
+  if (( MANAGED_VERSIONED_INSTALL == 1 )); then
+    cat <<EOF
+
+[install-toolchain] Setup instructions:
+  Add rustauto-up and active toolchain binaries to PATH:
+    export PATH="${INSTALL_ROOT}/bin:${INSTALL_ROOT}/current/bin:\$PATH"
+  Manage installed toolchains after deleting the extracted archive:
+    rustauto-up list
+    rustauto-up verify
+    rustauto-up activate <version>
+    rustauto-up rollback
+    rustauto-up uninstall <version>
+  Verify installation health:
+    "${PREFIX}/bin/rustauto-self-test"
+  Scaffold a starter firmware project (offline):
+    cargo rustauto-new my-ecu-app --target tricore-tc162-unknown-none-eabi
+EOF
+  else
+    cat <<EOF
 
 [install-toolchain] Setup instructions:
   Add binaries to PATH:
@@ -1259,6 +1301,7 @@ if (( ARCHIVE_MODE == 1 )); then
   Scaffold a starter firmware project (offline):
     cargo rustauto-new my-ecu-app --target tricore-tc162-unknown-none-eabi
 EOF
+  fi
   if (( MANAGED_VERSIONED_INSTALL == 1 && LINK_SET == 1 )) && [[ "${LINK_NAME}" == "rustauto" ]]; then
     cat <<EOF
   Pin this release in a Cargo project (rust-toolchain.toml):

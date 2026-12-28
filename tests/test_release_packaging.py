@@ -31,6 +31,7 @@ REQUIRED_ARCHIVE_TOOLS = [
     "llvm-profdata",
     "llvm-cov",
     "rustauto-self-test",
+    "rustauto-up",
     "rustauto-safety-check",
     "rustauto-stack-analyzer",
     "cargo-rustauto-cov",

@@ -1,11 +1,12 @@
 # RustAuto CLI & Companion Crate Reference
 
-Every self-contained RustAuto toolchain installation (`~/.local/rustauto/current` or a custom `--prefix <dir>`) ships six host developer CLIs in `<prefix>/bin/` and three companion crates in `<prefix>/share/rustauto/crates/`. All tools and examples below operate **100% offline** with zero external network dependencies.
+Every self-contained RustAuto toolchain installation (`~/.local/rustauto/current` or a custom `--prefix <dir>`) ships seven host developer CLIs in `<prefix>/bin/` (with `rustauto-up` also installed persistently at `${RUSTAUTO_HOME}/bin/rustauto-up`) and three companion crates in `<prefix>/share/rustauto/crates/`. All tools and examples below operate **100% offline** with zero external network dependencies.
 
 ## Shipped Host CLIs (`<prefix>/bin/`)
 
 | Binary | Cargo Subcommand | Purpose |
 | :--- | :--- | :--- |
+| `rustauto-up` | — | Persistent toolchain lifecycle manager (`list`, `activate`, `rollback`, `verify`, `uninstall`), project manifest runner (`which`, `run`), and offline bundle manager (`install`, `archive`) |
 | `rustauto-self-test` | — | Verify toolchain prefix binaries, sysroots, multilibs, `MANIFEST.sha256`, `SBOM.spdx.json`, and compile-link health |
 | `cargo-rustauto-new` | `cargo rustauto-new` | Offline project scaffolding for `nostd`, `std`, `c-ffi`, and `cmake-cpp` across all 10 targets and 3 board profiles |
 | `rustauto-runner` | `cargo run` (via `.cargo/config.toml`) | Execute TriCore & RH850 ELF32 images on QEMU, remote GDB, or external simulators |
@@ -13,10 +14,10 @@ Every self-contained RustAuto toolchain installation (`~/.local/rustauto/current
 | `rustauto-safety-check` | `RUSTC_WRAPPER` / compiler launcher | ISO 26262-8 compiler flag validator for `rustc`, `clang`, and `clang++` plus target-spec verification |
 | `rustauto-stack-analyzer` | — | Static worst-case stack, TriCore CSA frame, and call-graph analyzer for ELF32 binaries |
 
-Ensure `<prefix>/bin` is on `PATH` before running the commands below:
+Ensure `${RUSTAUTO_HOME}/bin` and `<prefix>/bin` are on `PATH` before running the commands below:
 
 ```bash
-export PATH="${HOME}/.local/rustauto/current/bin:${PATH}"
+export PATH="${HOME}/.local/rustauto/bin:${HOME}/.local/rustauto/current/bin:${PATH}"
 ```
 
 ---
@@ -404,6 +405,75 @@ rustauto-stack-analyzer target/tricore-tc162-unknown-none-eabi/release/my-ecu-ap
 
 # Analyze using a JSON configuration manifest and emit machine-readable JSON
 rustauto-stack-analyzer app.elf --config stack-budget.json --json
+```
+
+---
+
+## 7. `rustauto-up`
+
+Native, zero-dependency RustAuto toolchain manager installed persistently at `${RUSTAUTO_HOME}/bin/rustauto-up` (default `~/.local/rustauto/bin/rustauto-up`) and staged inside each versioned prefix at `<prefix>/bin/rustauto-up`. Operates completely offline after the extracted release archive has been deleted.
+
+### Usage
+
+```bash
+rustauto-up [--home <dir>] <command> [options]
+```
+
+### Subcommands
+
+| Subcommand | Description |
+| :--- | :--- |
+| `list` | List installed toolchains under `${RUSTAUTO_HOME}/toolchains/` and mark the active `current` version |
+| `activate <version> [--link [name]]` | Atomically swap `${RUSTAUTO_HOME}/current` to `toolchains/<version>`, record `previous`, and update `rustup` links |
+| `rollback` | Atomically restore the previously active version recorded in `${RUSTAUTO_HOME}/previous` |
+| `verify [version \| --prefix <dir>]` | Verify `MANIFEST.sha256` checksums in pure Rust (parallel SHA-256) for `<version>`, `--prefix <dir>`, or the active toolchain |
+| `uninstall <version>` | Remove `${RUSTAUTO_HOME}/toolchains/<version>`, unlink `rustauto-<version>` in `rustup`, and clear stale `current`/`previous` pointers without removing `${RUSTAUTO_HOME}/bin/rustauto-up` |
+| `which [--toolchain <ver>] <tool>` | Print the resolved path to `<tool>` in the pinned or active toolchain |
+| `run [--toolchain <ver>] <tool> [args...]` | Execute `<tool>` from the pinned or active toolchain with its `bin/` prepended to `PATH` and `RUSTAUTO_TOOLCHAIN_DIR` set |
+| `install <archive-or-dir> [--version <ver>] [--prefix <dir>] [--link [name]]` | Verify `MANIFEST.sha256` before modifying any target prefix, atomically install a `.tar.gz`/`.tgz` or extracted archive directory, and update `${RUSTAUTO_HOME}/bin/rustauto-up` |
+| `archive [version] --output <path>` | Export an installed version as a verifiable offline `.tar.gz` bundle preserving `BUILD_METADATA.txt`, `SBOM.spdx.json`, and a freshly generated `MANIFEST.sha256` |
+
+### Project Manifest Resolution (`which` and `run`)
+
+When `--toolchain <ver>` is omitted, `rustauto-up which` and `rustauto-up run` walk ancestor directories from the current working directory using the following precedence:
+
+1. `rustauto.toml`: reads `version = "<ver>"` (either top-level or under `[toolchain]`).
+2. `rust-toolchain.toml`: reads `channel = "rustauto-<ver>"` under `[toolchain]` (strips the `rustauto-` prefix).
+3. Active `${RUSTAUTO_HOME}/current` symlink fallback.
+
+### Environment Variables
+
+| Variable | Description |
+| :--- | :--- |
+| `RUSTAUTO_HOME` | Root directory for managed toolchains, `bin/rustauto-up`, `current`, and `previous` (default: `${HOME}/.local/rustauto`) |
+
+### Exit Codes
+
+| Code | Meaning |
+| :---: | :--- |
+| `0` | Command succeeded (or `--help` / `--version` displayed; `run` forwards the child exit code) |
+| `1` | Verification, filesystem, manifest, or `rustup` error |
+| `2` | Invalid command-line arguments |
+
+### Offline Examples
+
+```bash
+# Inspect and verify installed releases after deleting the release tarball
+rustauto-up list
+rustauto-up verify
+
+# Switch versions or roll back atomically
+rustauto-up activate 0.4.0
+rustauto-up rollback
+
+# Resolve or execute tools according to project rustauto.toml / rust-toolchain.toml
+rustauto-up which clang
+rustauto-up run rustc --version
+rustauto-up run --toolchain 0.4.0 rustauto-stack-analyzer app.elf --strict
+
+# Export an offline bundle and reinstall it on an air-gapped machine
+rustauto-up archive 0.4.0 --output /mnt/usb/rustauto-0.4.0-offline.tar.gz
+rustauto-up install /mnt/usb/rustauto-0.4.0-offline.tar.gz --link
 ```
 
 ---
