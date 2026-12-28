@@ -7,7 +7,7 @@ description = "Low-level Infineon TriCore TC1.6.2/TC1.8 (AURIX TC3xx/TC4xx) CSFR
 
 [features]
 default = []
-# Export `_rustauto_watchdog_init` to disable CPU0 and Safety/Security watchdogs during Flash boot.
+# Export `_rustauto_watchdog_init` and `_rustauto_secondary_watchdog_init` to disable CPU0..5 and Safety/Security watchdogs during Flash boot.
 bringup-disable-watchdog = []
 # Export `_rustauto_clock_init` to configure the default system PLL during Flash boot.
 bringup-clock-default = []

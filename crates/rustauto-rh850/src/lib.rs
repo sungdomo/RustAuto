@@ -11,11 +11,10 @@
 //! traps, bring-up helpers ([`watchdog`], [`clock`], [`smp`]), and
 //! EI/FE/banked ISR trampolines.
 
+pub mod bringup;
 pub mod clock;
 pub mod smp;
 pub mod watchdog;
-
-mod bringup;
 
 /// `PSW.ID` (bit 5): EI-level interrupt disable flag (`1` = disabled, `0` = enabled).
 pub const PSW_ID_MASK: u32 = 1 << 5;

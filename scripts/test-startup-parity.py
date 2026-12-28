@@ -457,15 +457,43 @@ def verify_static_contracts(root: Path) -> None:
                 "tricore_set_isp",
                 "tricore_run_init_array",
                 "call _rustauto_watchdog_init",
+                "call _rustauto_secondary_watchdog_init",
                 "call _rustauto_clock_init",
                 "call _rustauto_release_secondary_cores",
                 ".weak _rustauto_watchdog_init",
+                ".weak _rustauto_secondary_watchdog_init",
                 ".weak _rustauto_clock_init",
+                ".weak _rustauto_clock_init_failed",
                 ".weak _rustauto_release_secondary_cores",
                 ".weak rust_main_core1",
                 ".weak rust_main_core5",
             ):
                 assert req in src, f"{rel_path}: missing multi-core Flash startup contract {req}"
+            assert re.search(
+                r"^_rustauto_clock_init_failed:\s*\n\s*j\s+_halt\b", src, re.M
+            ), f"{rel_path}: _rustauto_clock_init_failed default weak stub must jump to _halt"
+            core_bounds = [
+                (1, ".Lcore1:", ".Lcore2:"),
+                (2, ".Lcore2:", ".Lcore3:"),
+                (3, ".Lcore3:", ".Lcore4:"),
+                (4, ".Lcore4:", ".Lcore5:"),
+                (5, ".Lcore5:", "_halt:"),
+            ]
+            for core_idx, start_lbl, end_lbl in core_bounds:
+                block = src[src.index(start_lbl) : src.index(end_lbl)]
+                mov_pat = f"mov d4, {core_idx}"
+                call_wdt = "call _rustauto_secondary_watchdog_init"
+                call_main = f"call rust_main_core{core_idx}"
+                assert mov_pat in block, (
+                    f"{rel_path}: {start_lbl} must load core ID {core_idx} into d4"
+                )
+                assert call_wdt in block, (
+                    f"{rel_path}: {start_lbl} must call _rustauto_secondary_watchdog_init"
+                )
+                assert block.index(mov_pat) < block.index(call_wdt) < block.index(call_main), (
+                    f"{rel_path}: {start_lbl} must call _rustauto_secondary_watchdog_init "
+                    f"with core ID {core_idx} before {call_main}"
+                )
             if "tc4xx" in rel_path:
                 assert ".set TRICORE_TC18, 1" in src, (
                     f"{rel_path}: missing .set TRICORE_TC18, 1 before tricore_traptab.inc"
@@ -681,11 +709,19 @@ def verify_static_contracts(root: Path) -> None:
                 "jarl _rustauto_release_secondary_cores, r31",
                 ".weak _rustauto_watchdog_init",
                 ".weak _rustauto_clock_init",
+                ".weak _rustauto_clock_init_failed",
+                ".weak __rustauto_clock_init_failed",
                 ".weak _rustauto_release_secondary_cores",
                 ".weak rust_main_pe1",
                 ".weak rust_main_pe3",
             ):
                 assert req in src, f"{rel_path}: missing RH850 multi-PE/CC-RH startup contract {req}"
+            assert re.search(
+                r"^_rustauto_clock_init_failed:\s*\n\s*jr\s+_halt\b", src, re.M
+            ), f"{rel_path}: _rustauto_clock_init_failed default weak stub must branch to _halt"
+            assert re.search(
+                r"^__rustauto_clock_init_failed:\s*\n\s*jr\s+_halt\b", src, re.M
+            ), f"{rel_path}: __rustauto_clock_init_failed default weak stub must branch to _halt"
             assert (
                 src.index("rh850_init_lockstep_regs")
                 < src.index("rh850_zero_local_ram_ecc")
@@ -808,6 +844,30 @@ def run_self_test() -> None:
                 "drop_tc4xx_clock_hook",
                 "bsp/tricore-tc4xx/start.s",
                 "call _rustauto_clock_init",
+                "",
+            ),
+            (
+                "drop_tc3xx_secondary_wdt_core1",
+                "bsp/tricore-tc3xx/start.s",
+                "mov d4, 1\n\tcall _rustauto_secondary_watchdog_init",
+                "",
+            ),
+            (
+                "drop_tc4xx_weak_secondary_wdt",
+                "bsp/tricore-tc4xx/start.s",
+                ".weak _rustauto_secondary_watchdog_init",
+                "",
+            ),
+            (
+                "drop_tc3xx_clock_fail_hook",
+                "bsp/tricore-tc3xx/start.s",
+                ".weak _rustauto_clock_init_failed",
+                "",
+            ),
+            (
+                "drop_rh850_clock_fail_hook",
+                "bsp/rh850-u2x/start.s",
+                ".weak _rustauto_clock_init_failed",
                 "",
             ),
             (
@@ -1067,6 +1127,18 @@ _default_exception_handler:
             reloc_syms = parsed_obj.relocation_symbols()
             missing = [s for s in req_relocs if s not in reloc_syms]
             assert not missing, f"{rel_path}: missing relocations {missing}"
+            if rel_path in ("bsp/tricore-tc3xx/start.s", "bsp/tricore-tc4xx/start.s"):
+                sym_binds = parsed_obj.symbol_bindings()
+                for sym in (
+                    "_rustauto_watchdog_init",
+                    "_rustauto_secondary_watchdog_init",
+                    "_rustauto_clock_init",
+                    "_rustauto_clock_init_failed",
+                    "_rustauto_release_secondary_cores",
+                ):
+                    assert sym_binds.get(sym) == elf32_util.STB_WEAK, (
+                        f"{rel_path}: expected STB_WEAK for {sym}, got {sym_binds.get(sym)}"
+                    )
             start_objs[rel_path] = obj
 
         for rel_path, cpu, _entry, has_lram_ecc in RH850_STARTUPS:
