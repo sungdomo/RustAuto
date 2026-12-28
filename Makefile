@@ -183,6 +183,12 @@ test-c-runtime-host: ## Build and run host C runtime allocator and RTT console t
 		-I runtime/c/include/c++/v1 -I runtime/c/include -Wall -Werror \
 		tests/runtime/std_function_copy_test.cpp -o build/c-runtime-host/std_function_copy_test
 	build/c-runtime-host/std_function_copy_test
+	$(HOST_CXX) -std=c++17 -O2 -fno-exceptions -fno-rtti -nostdinc++ -nostdlibinc \
+		-I runtime/c/include/c++/v1 -I runtime/c/include -Wall -Werror \
+		tests/runtime/std_sort_test.cpp -o build/c-runtime-host/std_sort_test
+	build/c-runtime-host/std_sort_test
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_qsort_test.c build/c-runtime-host/stdlib.o -o build/c-runtime-host/stdlib_qsort_test
+	build/c-runtime-host/stdlib_qsort_test
 	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_strtol_test.c build/c-runtime-host/stdlib.o -o build/c-runtime-host/stdlib_strtol_test
 	build/c-runtime-host/stdlib_strtol_test
 	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdio_fmt_edge_test.c build/c-runtime-host/stdio.o -lm -o build/c-runtime-host/stdio_fmt_edge_test

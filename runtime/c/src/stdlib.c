@@ -525,7 +525,22 @@ long strtol(const char *nptr, char **endptr, int base) {
 int atoi(const char *nptr) { return (int)strtol(nptr, NULL, 10); }
 long atol(const char *nptr) { return strtol(nptr, NULL, 10); }
 
+typedef uint32_t __attribute__((may_alias)) qsort_word32_t;
+
 static void swap_bytes(uint8_t *a, uint8_t *b, size_t size) {
+  if (a == b)
+    return;
+  if ((((uintptr_t)a | (uintptr_t)b | size) & (sizeof(uint32_t) - 1u)) == 0u) {
+    qsort_word32_t *restrict wa = (qsort_word32_t *)(void *)a;
+    qsort_word32_t *restrict wb = (qsort_word32_t *)(void *)b;
+    size_t words = size / sizeof(uint32_t);
+    for (size_t i = 0; i < words; ++i) {
+      uint32_t t = wa[i];
+      wa[i] = wb[i];
+      wb[i] = t;
+    }
+    return;
+  }
   for (size_t i = 0; i < size; ++i) {
     uint8_t t = a[i];
     a[i] = b[i];
@@ -533,20 +548,24 @@ static void swap_bytes(uint8_t *a, uint8_t *b, size_t size) {
   }
 }
 
-/* Iterative heapsort: guaranteed O(n log n) worst-case and O(1) stack depth. */
+/* Iterative Floyd bottom-up heapsort: O(n log n) worst-case, O(1) stack. */
 static void sift_down(uint8_t *base, size_t root, size_t end, size_t size,
                       int (*compar)(const void *, const void *)) {
-  for (;;) {
-    size_t child = root * 2u + 1u;
-    if (child >= end)
-      break;
+  size_t leaf = root;
+  size_t half = end / 2u;
+  while (leaf < half) {
+    size_t child = leaf * 2u + 1u;
     if (child + 1u < end &&
         compar(base + child * size, base + (child + 1u) * size) < 0)
       ++child;
-    if (compar(base + root * size, base + child * size) >= 0)
-      break;
-    swap_bytes(base + root * size, base + child * size, size);
-    root = child;
+    leaf = child;
+  }
+  while (leaf > root && compar(base + root * size, base + leaf * size) >= 0)
+    leaf = (leaf - 1u) / 2u;
+  uint8_t *root_ptr = base + root * size;
+  while (leaf > root) {
+    swap_bytes(root_ptr, base + leaf * size, size);
+    leaf = (leaf - 1u) / 2u;
   }
 }
 

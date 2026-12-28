@@ -23,9 +23,9 @@ constexpr T &&forward(remove_reference_t<T> &&x) noexcept {
 
 template <typename T>
 constexpr void swap(T &a, T &b) noexcept {
-  T tmp = move(a);
-  a = move(b);
-  b = move(tmp);
+  T tmp = std::move(a);
+  a = std::move(b);
+  b = std::move(tmp);
 }
 
 template <typename T, typename U = T>

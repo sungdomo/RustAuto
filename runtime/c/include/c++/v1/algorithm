@@ -49,39 +49,45 @@ constexpr T accumulate_simple(Iter first, Iter last, T init, Op op) {
   return init;
 }
 
+namespace detail {
+
+template <typename RandIter, typename Compare>
+constexpr void sift_down(RandIter first, ptrdiff_t root, ptrdiff_t end,
+                         Compare &comp) {
+  ptrdiff_t half = end / 2;
+  if (root >= half)
+    return;
+  auto val = std::move(first[root]);
+  ptrdiff_t hole = root;
+  while (hole < half) {
+    ptrdiff_t child = hole * 2 + 1;
+    if (child + 1 < end && comp(first[child], first[child + 1]))
+      ++child;
+    first[hole] = std::move(first[child]);
+    hole = child;
+  }
+  while (hole > root) {
+    ptrdiff_t parent = (hole - 1) / 2;
+    if (!comp(first[parent], val))
+      break;
+    first[hole] = std::move(first[parent]);
+    hole = parent;
+  }
+  first[hole] = std::move(val);
+}
+
+} // namespace detail
+
 template <typename RandIter, typename Compare>
 constexpr void sort(RandIter first, RandIter last, Compare comp) {
   ptrdiff_t n = last - first;
   if (n < 2)
     return;
-  for (ptrdiff_t i = n / 2; i > 0; --i) {
-    ptrdiff_t root = i - 1;
-    for (;;) {
-      ptrdiff_t child = root * 2 + 1;
-      if (child >= n)
-        break;
-      if (child + 1 < n && comp(first[child], first[child + 1]))
-        ++child;
-      if (!comp(first[root], first[child]))
-        break;
-      swap(first[root], first[child]);
-      root = child;
-    }
-  }
+  for (ptrdiff_t i = n / 2; i > 0; --i)
+    detail::sift_down(first, i - 1, n, comp);
   for (ptrdiff_t end = n - 1; end > 0; --end) {
     swap(first[0], first[end]);
-    ptrdiff_t root = 0;
-    for (;;) {
-      ptrdiff_t child = root * 2 + 1;
-      if (child >= end)
-        break;
-      if (child + 1 < end && comp(first[child], first[child + 1]))
-        ++child;
-      if (!comp(first[root], first[child]))
-        break;
-      swap(first[root], first[child]);
-      root = child;
-    }
+    detail::sift_down(first, 0, end, comp);
   }
 }
 
