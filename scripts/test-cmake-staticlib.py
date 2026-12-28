@@ -63,7 +63,7 @@ def setup_mock_toolchain(tc_root: pathlib.Path) -> None:
     mock_cargo = (
         "#!/bin/sh\n"
         'if [ -n "${RUSTAUTO_LOG:-}" ]; then\n'
-        '  printf "%s\\n" "$0 $* [RUSTC=${RUSTC:-} RUSTFLAGS=${RUSTFLAGS:-} ENCODED=${CARGO_ENCODED_RUSTFLAGS:-}]" >> "$RUSTAUTO_LOG"\n'
+        '  printf "%s\\n" "$0 $* [RUSTC=${RUSTC:-} RUSTC_WRAPPER=${RUSTC_WRAPPER:-} RUSTFLAGS=${RUSTFLAGS:-} ENCODED=${CARGO_ENCODED_RUSTFLAGS:-}]" >> "$RUSTAUTO_LOG"\n'
         "fi\n"
         'tgt=""; tdir=""; prof="debug"\n'
         "while [ $# -gt 0 ]; do\n"
@@ -79,6 +79,15 @@ def setup_mock_toolchain(tc_root: pathlib.Path) -> None:
         ': > "$tdir/$tgt/$prof/librust_dsp.a"\n'
     )
     write_exec(bin_dir / "cargo", mock_cargo)
+
+    mock_safety_check = (
+        "#!/bin/sh\n"
+        'if [ -n "${RUSTAUTO_LOG:-}" ]; then\n'
+        '  printf "%s\\n" "$0 $*" >> "$RUSTAUTO_LOG"\n'
+        "fi\n"
+        'exec "$@"\n'
+    )
+    write_exec(bin_dir / "rustauto-safety-check", mock_safety_check)
 
     mock_cbindgen = (
         "#!/bin/sh\n"
@@ -108,7 +117,7 @@ def test_real_cargo_layering_and_incremental(tmp: pathlib.Path, triple: str) -> 
         'if [ -n "${RUSTC_WRAP_LOG:-}" ]; then\n'
         '  printf "%s\\n" "$*" >> "$RUSTC_WRAP_LOG"\n'
         "fi\n"
-        f'exec "{real_rustc}" "$@"\n',
+        f'RUSTC_BOOTSTRAP=1 exec "{real_rustc}" "$@"\n',
     )
 
     proj = tmp / "real-proj"
@@ -225,6 +234,8 @@ def test_real_cargo_layering_and_incremental(tmp: pathlib.Path, triple: str) -> 
         assert "--cfg from_cargo_config" in log_text, f"missing config.toml flag: {log_text}"
         assert "--cfg from_helper_arg" in log_text, f"missing helper flag: {log_text}"
         assert "debuginfo=2" in log_text, f"missing debuginfo=2: {log_text}"
+        assert "-Z emit-stack-sizes" in log_text, f"missing -Z emit-stack-sizes: {log_text}"
+        assert f"--remap-path-prefix={proj}=/src" in log_text, f"missing --remap-path-prefix: {log_text}"
 
         app = bdir / "app"
         staged = bdir / "rustauto_staticlib" / "rust_inc" / "librust_inc.a"
@@ -439,17 +450,18 @@ def test_cpus_build_types_env_and_source_header(tmp: pathlib.Path) -> None:
         f"explicit target-cpu override failed: {text_ov}"
     )
 
-    # 3. Build types: C/C++ INIT flags + Cargo profile + SOURCE opt-level
+    # 3. Build types: C/C++ INIT flags + Cargo profile + SOURCE opt-level & safety parity
     build_types = [
-        ("", False, "dev", "opt-level=0"),
-        ("Debug", False, "dev", "opt-level=0"),
-        ("Release", True, "release", "opt-level=2"),
-        ("RelWithDebInfo", True, "release", "opt-level=2"),
-        ("MinSizeRel", True, "release", "opt-level=z"),
+        ("", False, "dev", "opt-level=0", "opt-level=0"),
+        ("Debug", False, "dev", "opt-level=0", "opt-level=0"),
+        ("Release", True, "release", "opt-level=2", "opt-level=2"),
+        ("RelWithDebInfo", True, "release", "opt-level=2", "opt-level=2"),
+        ("MinSizeRel", True, "release", 'opt-level="z"', "opt-level=z"),
     ]
+    safety_check_bin = str((tc_root / "bin" / "rustauto-safety-check").resolve())
     for tc in ("tricore-rustauto.cmake", "rh850-rustauto.cmake"):
         tc_tag = tc.split("-")[0]
-        for btype, expect_release, expect_prof, expect_opt in build_types:
+        for btype, expect_release, expect_prof, expect_cargo_opt, expect_src_opt in build_types:
             bt_tag = btype or "empty"
             bdir = tmp / f"bt-{tc_tag}-{bt_tag}"
             log = tmp / f"bt-{tc_tag}-{bt_tag}.log"
@@ -476,6 +488,22 @@ def test_cpus_build_types_env_and_source_header(tmp: pathlib.Path) -> None:
             log_txt = log.read_text(encoding="utf-8")
             assert ("--release" in log_txt) == expect_release, f"{tc} {bt_tag} release mismatch: {log_txt}"
             assert f'profile."{expect_prof}".debug=2' in log_txt, f"{tc} {bt_tag} debuginfo profile mismatch: {log_txt}"
+            assert f'profile."{expect_prof}".{expect_cargo_opt}' in log_txt, (
+                f"{tc} {bt_tag} missing {expect_cargo_opt}: {log_txt}"
+            )
+            assert f'profile."{expect_prof}".overflow-checks=true' in log_txt, (
+                f"{tc} {bt_tag} missing overflow-checks=true: {log_txt}"
+            )
+            assert f'profile."{expect_prof}".panic="abort"' in log_txt, (
+                f"{tc} {bt_tag} missing panic=abort: {log_txt}"
+            )
+            assert f"RUSTC_WRAPPER={safety_check_bin}" in log_txt, (
+                f"{tc} {bt_tag} missing RUSTC_WRAPPER: {log_txt}"
+            )
+            assert '"-Z","emit-stack-sizes"' in log_txt, f"{tc} {bt_tag} missing -Z emit-stack-sizes: {log_txt}"
+            assert f'"--remap-path-prefix={proj}=/src"' in log_txt, (
+                f"{tc} {bt_tag} missing --remap-path-prefix: {log_txt}"
+            )
 
             if tc_tag == "tricore":
                 bdir_s = tmp / f"bt-src-{bt_tag}"
@@ -495,9 +523,16 @@ def test_cpus_build_types_env_and_source_header(tmp: pathlib.Path) -> None:
                 run(cfg_s)
                 run(["cmake", "--build", str(bdir_s), "--target", "rust_src_rustauto_build"], env={"RUSTAUTO_LOG": str(log_s)})
                 log_s_txt = log_s.read_text(encoding="utf-8")
-                assert f"-C {expect_opt}" in log_s_txt, f"SOURCE {bt_tag} missing -C {expect_opt}: {log_s_txt}"
+                assert f"{safety_check_bin} " in log_s_txt, f"SOURCE {bt_tag} missing safety-check wrapper: {log_s_txt}"
+                assert "-C panic=abort" in log_s_txt, f"SOURCE {bt_tag} missing -C panic=abort: {log_s_txt}"
+                assert "-C overflow-checks=yes" in log_s_txt, f"SOURCE {bt_tag} missing -C overflow-checks=yes: {log_s_txt}"
+                assert f"-C {expect_src_opt}" in log_s_txt, f"SOURCE {bt_tag} missing -C {expect_src_opt}: {log_s_txt}"
+                assert "-Z emit-stack-sizes" in log_s_txt, f"SOURCE {bt_tag} missing -Z emit-stack-sizes: {log_s_txt}"
+                assert f"--remap-path-prefix={proj}=/src" in log_s_txt, (
+                    f"SOURCE {bt_tag} missing --remap-path-prefix: {log_s_txt}"
+                )
 
-    # PROFILE override on Debug build
+    # PROFILE override on Debug build preserves user profile without Debug opt-level override
     bdir_po = tmp / "profile-override"
     log_po = tmp / "profile-override.log"
     run(
@@ -514,7 +549,9 @@ def test_cpus_build_types_env_and_source_header(tmp: pathlib.Path) -> None:
         ]
     )
     run(["cmake", "--build", str(bdir_po), "--target", "rust_dsp_rustauto_build"], env={"RUSTAUTO_LOG": str(log_po)})
-    assert "--release" in log_po.read_text(encoding="utf-8"), "PROFILE release did not override Debug"
+    po_txt = log_po.read_text(encoding="utf-8")
+    assert "--release" in po_txt, "PROFILE release did not override Debug"
+    assert "opt-level=" not in po_txt, f"explicit PROFILE override should not inject opt-level: {po_txt}"
 
     # 4. ENV{RUSTAUTO_RUSTC} and ENV{RUSTAUTO_CARGO} discovery & validation
     alt_dir = tmp / "alt-tools"
@@ -592,12 +629,334 @@ def test_cpus_build_types_env_and_source_header(tmp: pathlib.Path) -> None:
     assert bad_cargo.returncode != 0 and "ENV{RUSTAUTO_CARGO}" in bad_cargo.stderr
 
 
+def test_safety_check_toggle_dedup_and_real_validator(tmp: pathlib.Path) -> None:
+    """Verify RUSTAUTO_SAFETY_CHECK toggling, duplicate flag avoidance, and real
+    rustauto-safety-check validation in SOURCE mode across Debug/Release/MinSizeRel."""
+    tc_root = tmp / "mock-tc-safety"
+    setup_mock_toolchain(tc_root)
+
+    proj = tmp / "safety-probe"
+    (proj / "crate" / "src").mkdir(parents=True)
+    (proj / "crate" / "Cargo.toml").write_text(
+        '[package]\nname = "rust_dsp"\nversion = "0.1.0"\nedition = "2024"\n'
+        '[lib]\ncrate-type = ["staticlib"]\n',
+        encoding="utf-8",
+    )
+    (proj / "crate" / "src" / "lib.rs").write_text("#![no_std]\n", encoding="utf-8")
+    (proj / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.20)\n"
+        "project(safety_probe LANGUAGES NONE)\n"
+        'if(DEFINED TEST_MODE AND TEST_MODE STREQUAL "SOURCE")\n'
+        "  rustauto_add_rust_staticlib(rust_src\n"
+        '    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/crate/src/lib.rs"\n'
+        "    CRATE_NAME rust_src\n"
+        "  )\n"
+        'elseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "SOURCE_DEDUP")\n'
+        "  rustauto_add_rust_staticlib(rust_src\n"
+        '    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/crate/src/lib.rs"\n'
+        "    CRATE_NAME rust_src\n"
+        '    RUSTFLAGS "-Z" "emit-stack-sizes" "--remap-path-prefix=/custom=/src"\n'
+        "  )\n"
+        'elseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "CARGO_DEDUP")\n'
+        "  rustauto_add_rust_staticlib(rust_dsp\n"
+        '    CRATE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/crate"\n'
+        '    RUSTFLAGS "-Zemit-stack-sizes" "--remap-path-prefix=/custom=/src"\n'
+        "  )\n"
+        "else()\n"
+        "  rustauto_add_rust_staticlib(rust_dsp\n"
+        '    CRATE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/crate"\n'
+        "  )\n"
+        "endif()\n",
+        encoding="utf-8",
+    )
+
+    safety_bin = str((tc_root / "bin" / "rustauto-safety-check").resolve())
+
+    # 1. RUSTAUTO_SAFETY_CHECK=OFF disables RUSTC_WRAPPER in Cargo mode and wrapper in SOURCE mode
+    for mode, target in (("CARGO", "rust_dsp_rustauto_build"), ("SOURCE", "rust_src_rustauto_build")):
+        for sc_val in ("ON", "OFF"):
+            bdir = tmp / f"sc-{mode.lower()}-{sc_val.lower()}"
+            log = tmp / f"sc-{mode.lower()}-{sc_val.lower()}.log"
+            cfg_cmd = [
+                "cmake",
+                "-S",
+                str(proj),
+                "-B",
+                str(bdir),
+                f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / 'tricore-rustauto.cmake'}",
+                f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
+                "-DCMAKE_BUILD_TYPE=Release",
+                f"-DRUSTAUTO_SAFETY_CHECK={sc_val}",
+            ]
+            if mode == "SOURCE":
+                cfg_cmd.append("-DTEST_MODE=SOURCE")
+            run(cfg_cmd)
+            run(["cmake", "--build", str(bdir), "--target", target], env={"RUSTAUTO_LOG": str(log)})
+            log_txt = log.read_text(encoding="utf-8")
+            if mode == "CARGO":
+                if sc_val == "ON":
+                    assert f"RUSTC_WRAPPER={safety_bin}" in log_txt, f"Cargo ON missing wrapper: {log_txt}"
+                else:
+                    assert "RUSTC_WRAPPER= " in log_txt, f"Cargo OFF should not set RUSTC_WRAPPER: {log_txt}"
+            else:
+                if sc_val == "ON":
+                    assert f"{safety_bin} " in log_txt, f"SOURCE ON missing wrapper: {log_txt}"
+                else:
+                    assert "rustauto-safety-check" not in log_txt, f"SOURCE OFF should bypass wrapper: {log_txt}"
+
+    # 2. Duplicate flag suppression in RUSTFLAGS (Cargo & SOURCE) and outer env (RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS)
+    for mode, target in (("CARGO_DEDUP", "rust_dsp_rustauto_build"), ("SOURCE_DEDUP", "rust_src_rustauto_build")):
+        bdir = tmp / f"dedup-{mode.lower()}"
+        log = tmp / f"dedup-{mode.lower()}.log"
+        run(
+            [
+                "cmake",
+                "-S",
+                str(proj),
+                "-B",
+                str(bdir),
+                f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / 'tricore-rustauto.cmake'}",
+                f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DRUSTAUTO_SAFETY_CHECK=OFF",
+                f"-DTEST_MODE={mode}",
+            ]
+        )
+        run(["cmake", "--build", str(bdir), "--target", target], env={"RUSTAUTO_LOG": str(log)})
+        log_txt = log.read_text(encoding="utf-8")
+        assert log_txt.count("emit-stack-sizes") == 1, f"{mode} duplicated emit-stack-sizes: {log_txt}"
+        assert log_txt.count("--remap-path-prefix=") == 1, f"{mode} duplicated --remap-path-prefix: {log_txt}"
+        assert "/custom=/src" in log_txt, f"{mode} dropped explicit remap-path-prefix: {log_txt}"
+
+    # Outer ENV{RUSTFLAGS} and ENV{CARGO_ENCODED_RUSTFLAGS} deduplication in Cargo mode
+    bdir_env_dedup = tmp / "dedup-cargo-env"
+    run(
+        [
+            "cmake",
+            "-S",
+            str(proj),
+            "-B",
+            str(bdir_env_dedup),
+            f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / 'tricore-rustauto.cmake'}",
+            f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
+            "-DCMAKE_BUILD_TYPE=Release",
+        ]
+    )
+    log_env_rf = tmp / "dedup-cargo-env-rf.log"
+    run(
+        ["cmake", "--build", str(bdir_env_dedup), "--target", "rust_dsp_rustauto_build"],
+        env={
+            "RUSTAUTO_LOG": str(log_env_rf),
+            "RUSTFLAGS": "-Z emit-stack-sizes --remap-path-prefix=/env=/src",
+        },
+    )
+    rf_txt = log_env_rf.read_text(encoding="utf-8")
+    assert rf_txt.count("emit-stack-sizes") == 1, f"outer RUSTFLAGS duplicated emit-stack-sizes: {rf_txt}"
+    assert rf_txt.count("--remap-path-prefix=") == 1, f"outer RUSTFLAGS duplicated --remap-path-prefix: {rf_txt}"
+
+    log_env_enc = tmp / "dedup-cargo-env-enc.log"
+    run(
+        ["cmake", "--build", str(bdir_env_dedup), "--target", "rust_dsp_rustauto_build"],
+        env={
+            "RUSTAUTO_LOG": str(log_env_enc),
+            "CARGO_ENCODED_RUSTFLAGS": "-Z\x1femit-stack-sizes\x1f--remap-path-prefix=/enc=/src",
+        },
+    )
+    enc_txt = log_env_enc.read_text(encoding="utf-8")
+    assert enc_txt.count("emit-stack-sizes") == 1, f"outer ENCODED duplicated emit-stack-sizes: {enc_txt}"
+    assert enc_txt.count("--remap-path-prefix=") == 1, f"outer ENCODED duplicated --remap-path-prefix: {enc_txt}"
+
+    # 3. Validate SOURCE mode flags with the real rustauto-safety-check binary
+    real_cargo = shutil.which("cargo")
+    assert real_cargo, "host cargo must be on PATH"
+    real_sc = REPO_ROOT / "target" / "debug" / "rustauto-safety-check"
+    if not real_sc.is_file():
+        run([real_cargo, "build", "--offline", "--bin", "rustauto-safety-check"], cwd=REPO_ROOT)
+    assert real_sc.is_file(), f"expected rustauto-safety-check binary at {real_sc}"
+
+    tc_real_sc = tmp / "mock-tc-real-sc"
+    setup_mock_toolchain(tc_real_sc)
+    shutil.copy2(real_sc, tc_real_sc / "bin" / "rustauto-safety-check")
+
+    for btype in ("Debug", "Release", "RelWithDebInfo", "MinSizeRel"):
+        bdir_rsc = tmp / f"real-sc-src-{btype.lower()}"
+        run(
+            [
+                "cmake",
+                "-S",
+                str(proj),
+                "-B",
+                str(bdir_rsc),
+                f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / 'tricore-rustauto.cmake'}",
+                f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_real_sc}",
+                f"-DCMAKE_BUILD_TYPE={btype}",
+                "-DTEST_MODE=SOURCE",
+            ]
+        )
+        run(["cmake", "--build", str(bdir_rsc), "--target", "rust_src_rustauto_build"])
+
+
+def test_cargo_header_only_ffi_edit(tmp: pathlib.Path, triple: str) -> None:
+    """Verify Cargo mode regenerates C headers on header-only FFI edits even when
+    compiled archive bytes stay unchanged, and avoids C recompilation when header
+    bytes stay identical."""
+    real_rustc = shutil.which("rustc")
+    real_cargo = shutil.which("cargo")
+    assert real_rustc and real_cargo, "host rustc and cargo must be on PATH"
+
+    rustc_wrap = tmp / "rustc-wrap-hdr.sh"
+    write_exec(
+        rustc_wrap,
+        f'#!/bin/sh\nRUSTC_BOOTSTRAP=1 exec "{real_rustc}" "$@"\n',
+    )
+
+    # Dynamic mock cbindgen that reads `// HEADER_CONST: <N>` from src/lib.rs
+    dyn_cbindgen = tmp / "dyn-cbindgen.py"
+    write_exec(
+        dyn_cbindgen,
+        "#!/usr/bin/env python3\n"
+        "import pathlib, re, sys\n"
+        "out = None\n"
+        "inp = None\n"
+        "args = sys.argv[1:]\n"
+        "i = 0\n"
+        "while i < len(args):\n"
+        "    if args[i] == '--output':\n"
+        "        out = pathlib.Path(args[i + 1])\n"
+        "        i += 2\n"
+        "    elif args[i] in ('--lang', '--config'):\n"
+        "        i += 2\n"
+        "    else:\n"
+        "        inp = pathlib.Path(args[i])\n"
+        "        i += 1\n"
+        "src = (inp / 'src' / 'lib.rs') if inp.is_dir() else inp\n"
+        "text = src.read_text(encoding='utf-8')\n"
+        "m = re.search(r'HEADER_CONST:\\s*(\\d+)', text)\n"
+        "ver = m.group(1) if m else '0'\n"
+        "out.parent.mkdir(parents=True, exist_ok=True)\n"
+        "out.write_text(\n"
+        "    f'#ifndef RUST_HDR_H\\n#define RUST_HDR_H\\n'\n"
+        "    f'#define RUST_HDR_VER {ver}\\n'\n"
+        "    f'int rust_hdr_val(void);\\n'\n"
+        "    f'#endif\\n',\n"
+        "    encoding='utf-8',\n"
+        ")\n",
+    )
+
+    proj = tmp / "hdr-proj"
+    crate_dir = proj / "rust_hdr"
+    (crate_dir / "src").mkdir(parents=True)
+    (crate_dir / "Cargo.toml").write_text(
+        '[package]\nname = "rust_hdr"\nversion = "0.1.0"\nedition = "2021"\n'
+        '[lib]\ncrate-type = ["staticlib"]\n',
+        encoding="utf-8",
+    )
+    lib_rs = crate_dir / "src" / "lib.rs"
+    lib_rs.write_text(
+        "// HEADER_CONST: 1\n"
+        "#[no_mangle]\n"
+        'pub extern "C" fn rust_hdr_val() -> i32 { 42 }\n',
+        encoding="utf-8",
+    )
+    run([real_cargo, "generate-lockfile", "--offline"], cwd=crate_dir)
+
+    (proj / "main.c").write_text(
+        '#include <stdio.h>\n'
+        '#include "rust_hdr.h"\n'
+        'int main(void) { printf("%d\\n", RUST_HDR_VER + rust_hdr_val()); return 0; }\n',
+        encoding="utf-8",
+    )
+    (proj / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.20)\n"
+        "project(hdr_proj LANGUAGES C)\n"
+        f'include("{CMAKE_DIR / "rustauto-cargo-staticlib.cmake"}")\n'
+        "rustauto_add_rust_staticlib(rust_hdr\n"
+        '  CRATE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/rust_hdr"\n'
+        f'  TARGET "{triple}"\n'
+        '  HEADER "rust_hdr.h"\n'
+        "  OFFLINE\n"
+        ")\n"
+        "add_executable(app main.c)\n"
+        "target_link_libraries(app PRIVATE rust_hdr)\n",
+        encoding="utf-8",
+    )
+
+    generators = ["Unix Makefiles"]
+    if shutil.which("ninja"):
+        generators.append("Ninja")
+
+    for gen in generators:
+        # Reset lib.rs before each generator pass
+        lib_rs.write_text(
+            "// HEADER_CONST: 1\n"
+            "#[no_mangle]\n"
+            'pub extern "C" fn rust_hdr_val() -> i32 { 42 }\n',
+            encoding="utf-8",
+        )
+        tag = gen.lower().replace(" ", "_")
+        bdir = tmp / f"hdr-build-{tag}"
+        run(
+            [
+                "cmake",
+                "-G",
+                gen,
+                "-S",
+                str(proj),
+                "-B",
+                str(bdir),
+                "-DCMAKE_BUILD_TYPE=Release",
+                f"-DRUSTAUTO_RUSTC={rustc_wrap}",
+                f"-DRUSTAUTO_CARGO={real_cargo}",
+                f"-DRUSTAUTO_CBINDGEN={dyn_cbindgen}",
+            ]
+        )
+
+        # 1. Initial build
+        run(["cmake", "--build", str(bdir)])
+        app = bdir / "app"
+        staged_arc = bdir / "rustauto_staticlib" / "rust_hdr" / "librust_hdr.a"
+        staged_hdr = bdir / "rustauto_staticlib" / "rust_hdr" / "include" / "rust_hdr.h"
+        assert staged_arc.is_file() and staged_hdr.is_file()
+        assert run([str(app)]).stdout.strip() == "43"
+
+        # 2. Unchanged rebuild does not touch header, archive, or app
+        app_mtime_1 = app.stat().st_mtime_ns
+        arc_mtime_1 = staged_arc.stat().st_mtime_ns
+        hdr_mtime_1 = staged_hdr.stat().st_mtime_ns
+        time.sleep(0.05)
+        run(["cmake", "--build", str(bdir)])
+        assert hdr_mtime_1 == staged_hdr.stat().st_mtime_ns, f"{gen}: unchanged rebuild touched staged header"
+        assert arc_mtime_1 == staged_arc.stat().st_mtime_ns, f"{gen}: unchanged rebuild touched staged archive"
+        assert app_mtime_1 == app.stat().st_mtime_ns, f"{gen}: unchanged rebuild relinked app"
+
+        # 3. Header-only edit (comment change -> identical archive bytes) updates header and rebuilds app
+        time.sleep(0.05)
+        lib_rs.write_text(
+            "// HEADER_CONST: 2\n"
+            "#[no_mangle]\n"
+            'pub extern "C" fn rust_hdr_val() -> i32 { 42 }\n',
+            encoding="utf-8",
+        )
+        run(["cmake", "--build", str(bdir)])
+        assert "#define RUST_HDR_VER 2" in staged_hdr.read_text(encoding="utf-8"), (
+            f"{gen}: header-only FFI edit did not update staged header"
+        )
+        assert staged_arc.stat().st_mtime_ns == arc_mtime_1, (
+            f"{gen}: expected archive bytes/mtime to remain unchanged on comment-only edit"
+        )
+        assert run([str(app)]).stdout.strip() == "44", (
+            f"{gen}: app did not pick up updated C header after header-only FFI edit"
+        )
+
+
 def test_safety_check_fail_closed_and_warnings(tmp: pathlib.Path) -> None:
     """Verify CMake toolchain safety-check fail-closed on explicit opt-in, warning on default fallback,
     and silent explicit opt-out when rustauto-safety-check is missing."""
     tc_root = tmp / "safety-tc"
     setup_mock_toolchain(tc_root)
-    expected_bin = str(tc_root / "bin" / "rustauto-safety-check")
+    expected_bin_path = tc_root / "bin" / "rustauto-safety-check"
+    expected_bin_path.unlink(missing_ok=True)
+    expected_bin = str(expected_bin_path)
 
     proj = tmp / "safety-probe"
     proj.mkdir(parents=True)
@@ -703,7 +1062,12 @@ def main() -> int:
         test_real_cargo_layering_and_incremental(tmp, triple)
         test_cpus_build_types_env_and_source_header(tmp)
         test_safety_check_fail_closed_and_warnings(tmp)
-    print("[cmake-staticlib] All Cargo layering, incremental, CPU, build-type, env, SOURCE+HEADER, and safety-check tests passed.")
+        test_safety_check_toggle_dedup_and_real_validator(tmp)
+        test_cargo_header_only_ffi_edit(tmp, triple)
+    print(
+        "[cmake-staticlib] All Cargo layering, incremental, CPU, build-type, env, "
+        "safety-check, SOURCE+HEADER, and header-only FFI edit checks passed."
+    )
     return 0
 
 
