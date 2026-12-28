@@ -89,11 +89,6 @@ def _resolve_expected(raw: str) -> int:
     return int(raw, 0)
 
 
-def _parse_spec(spec: str) -> tuple[str, int, str]:
-    elf, expected_raw, label = _split_spec(spec)
-    return elf, _resolve_expected(expected_raw), label
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__,

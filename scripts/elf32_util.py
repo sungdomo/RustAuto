@@ -471,25 +471,6 @@ class Elf32:
                 buf[ov_lo - start : ov_hi - start] = self.data[file_lo:file_hi]
         return bytes(buf)
 
-    def addr_to_file_offset(self, addr: int, size: int) -> int:
-        """Map an address range [addr, addr + size) in a PT_LOAD segment to its ELF file offset."""
-        if size <= 0:
-            raise ValueError(f"Patch size must be positive, got {size}")
-        for ph in self.program_headers():
-            if ph.p_type != PT_LOAD or ph.p_filesz == 0:
-                continue
-            self._validate_load_segment(ph, None)
-            if ph.p_vaddr <= addr and addr + size <= ph.p_vaddr + ph.p_filesz:
-                return ph.p_offset + (addr - ph.p_vaddr)
-        for ph in self.program_headers():
-            if ph.p_type != PT_LOAD or ph.p_filesz == 0:
-                continue
-            if ph.p_paddr <= addr and addr + size <= ph.p_paddr + ph.p_filesz:
-                return ph.p_offset + (addr - ph.p_paddr)
-        raise ValueError(
-            f"Address range 0x{addr:08x}..0x{addr + size:08x} is not backed by PT_LOAD file data in {self._label}"
-        )
-
 
 def _build_crc32_lsb_table(poly: int) -> tuple[int, ...]:
     table: list[int] = []
@@ -826,11 +807,6 @@ def read_elf32_flags(path: str | os.PathLike[str]) -> int:
 def find_symbol(path: str | os.PathLike[str], sym_name: str) -> int:
     """Return the ``st_value`` of ``sym_name`` in ``path`` or raise ``RuntimeError``."""
     return parse_elf32(path).find_symbol(sym_name)
-
-
-def read_section(path: str | os.PathLike[str], section_name: str) -> bytes:
-    """Return the raw bytes of ``section_name`` from ``path``."""
-    return parse_elf32(path).section_bytes(section_name)
 
 
 def _parse_int(value: str) -> int:
