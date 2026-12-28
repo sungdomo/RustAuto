@@ -11,6 +11,7 @@ ENTRY(_start)
 
 PROVIDE(__CSA_SIZE   = 8K);  /* Must be a multiple of 64 bytes */
 PROVIDE(__STACK_SIZE = 16K);
+PROVIDE(__HEAP_SIZE  = 16K);
 
 SECTIONS
 {
@@ -37,14 +38,52 @@ SECTIONS
     . = ALIGN(4);
   } > PFLASH0
 
+  .init_array : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__init_array_start = .);
+    KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) SORT_BY_INIT_PRIORITY(.ctors.*)))
+    KEEP(*(.init_array .ctors))
+    PROVIDE_HIDDEN(__init_array_end = .);
+  } > PFLASH0
+
+  .fini_array : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__fini_array_start = .);
+    KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*) SORT_BY_INIT_PRIORITY(.dtors.*)))
+    KEEP(*(.fini_array .dtors))
+    PROVIDE_HIDDEN(__fini_array_end = .);
+  } > PFLASH0
+
+  .gcc_except_table : ALIGN(4)
+  {
+    KEEP(*(.gcc_except_table .gcc_except_table.*))
+  } > PFLASH0
+
+  .eh_frame_hdr : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__eh_frame_hdr_start = .);
+    KEEP(*(.eh_frame_hdr))
+    PROVIDE_HIDDEN(__eh_frame_hdr_end = .);
+  } > PFLASH0
+
+  .eh_frame : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__eh_frame_start = .);
+    KEEP(*(.eh_frame .eh_frame.*))
+    LONG(0);
+    PROVIDE_HIDDEN(__eh_frame_end = .);
+  } > PFLASH0
+
   /* Linker-generated startup clear & copy tables (iLLD/TASKING tuple layout) */
   .clear_sec : ALIGN(4)
   {
     __clear_table = .;
-    LONG(0 + ADDR(.bss));   LONG(SIZEOF(.bss));
-    LONG(0 + ADDR(.sbss));  LONG(SIZEOF(.sbss));
-    LONG(0 + ADDR(.sbss3)); LONG(SIZEOF(.sbss3));
-    LONG(0 + ADDR(.sbss4)); LONG(SIZEOF(.sbss4));
+    LONG(0 + ADDR(.bss));             LONG(SIZEOF(.bss));
+    LONG(0 + ADDR(.sbss));            LONG(SIZEOF(.sbss));
+    LONG(0 + ADDR(.sbss3));           LONG(SIZEOF(.sbss3));
+    LONG(0 + ADDR(.sbss4));           LONG(SIZEOF(.sbss4));
+    LONG(0 + ADDR(__llvm_prf_cnts));  LONG(SIZEOF(__llvm_prf_cnts));
+    LONG(0 + ADDR(__llvm_prf_bits));  LONG(SIZEOF(__llvm_prf_bits));
     LONG(-1); LONG(-1);
   } > PFLASH0
 
@@ -161,6 +200,14 @@ SECTIONS
     __BSS_END = .;
   } > DSPR0
 
+  .heap (NOLOAD) : ALIGN(8)
+  {
+    __HEAP_BEGIN = .;
+    . += __HEAP_SIZE;
+    . = ALIGN(8);
+    __HEAP_END = .;
+  } > DSPR0
+
   .stack (NOLOAD) : ALIGN(8)
   {
     __STACK_END = .;
@@ -169,14 +216,14 @@ SECTIONS
     __STACK_BEGIN = .;
   } > DSPR0
 
-  __llvm_prf_cnts : ALIGN(8)
+  __llvm_prf_cnts (NOLOAD) : ALIGN(8)
   {
     PROVIDE(__start___llvm_prf_cnts = .);
     KEEP(*(__llvm_prf_cnts))
     PROVIDE(__stop___llvm_prf_cnts = .);
   } > DSPR0
 
-  __llvm_prf_bits : ALIGN(8)
+  __llvm_prf_bits (NOLOAD) : ALIGN(8)
   {
     PROVIDE(__start___llvm_prf_bits = .);
     KEEP(*(__llvm_prf_bits))
@@ -185,7 +232,6 @@ SECTIONS
 
   /DISCARD/ :
   {
-    *(.eh_frame*)
     *(.ARM.exidx*)
   }
 }

@@ -10,6 +10,7 @@ _start:
 	tricore_init_csa
 	tricore_run_copy_table
 	tricore_run_clear_table
+	tricore_run_init_array
 
 	call rust_main
 	.globl _halt

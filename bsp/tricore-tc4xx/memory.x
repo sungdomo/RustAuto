@@ -39,6 +39,7 @@ ENTRY(_start)
 PROVIDE(__CSA_SIZE     = 16K); /* Must be a multiple of 64 bytes */
 PROVIDE(__STACK_SIZE   = 16K);
 PROVIDE(__ISTACK0_SIZE = 4K);
+PROVIDE(__HEAP_SIZE    = 16K);
 
 PROVIDE(__CSA1_SIZE    = 8K);
 PROVIDE(__CSA2_SIZE    = 8K);
@@ -205,9 +206,37 @@ SECTIONS
   .init_array : ALIGN(4)
   {
     PROVIDE_HIDDEN(__init_array_start = .);
-    KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
-    KEEP(*(.init_array))
+    KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) SORT_BY_INIT_PRIORITY(.ctors.*)))
+    KEEP(*(.init_array .ctors))
     PROVIDE_HIDDEN(__init_array_end = .);
+  } > PFLASH00
+
+  .fini_array : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__fini_array_start = .);
+    KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*) SORT_BY_INIT_PRIORITY(.dtors.*)))
+    KEEP(*(.fini_array .dtors))
+    PROVIDE_HIDDEN(__fini_array_end = .);
+  } > PFLASH00
+
+  .gcc_except_table : ALIGN(4)
+  {
+    KEEP(*(.gcc_except_table .gcc_except_table.*))
+  } > PFLASH00
+
+  .eh_frame_hdr : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__eh_frame_hdr_start = .);
+    KEEP(*(.eh_frame_hdr))
+    PROVIDE_HIDDEN(__eh_frame_hdr_end = .);
+  } > PFLASH00
+
+  .eh_frame : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__eh_frame_start = .);
+    KEEP(*(.eh_frame .eh_frame.*))
+    LONG(0);
+    PROVIDE_HIDDEN(__eh_frame_end = .);
   } > PFLASH00
 
   /* Linker-generated startup clear & copy tables (iLLD/TASKING tuple layout) */
@@ -355,7 +384,7 @@ SECTIONS
     __BSS_END = .;
   } > DSPR0
 
-  /* Core 0 Hardware Context Save Area (CSA), Interrupt Stack, and User Stack */
+  /* Core 0 Hardware Context Save Area (CSA), Heap, Interrupt Stack, and User Stack */
   .csa (NOLOAD) : ALIGN(64)
   {
     __CSA0_BEGIN = .;
@@ -364,6 +393,14 @@ SECTIONS
     . = ALIGN(64);
     __CSA0_END = .;
     __CSA_END = .;
+  } > DSPR0
+
+  .heap (NOLOAD) : ALIGN(8)
+  {
+    __HEAP_BEGIN = .;
+    . += __HEAP_SIZE;
+    . = ALIGN(8);
+    __HEAP_END = .;
   } > DSPR0
 
   .istack (NOLOAD) : ALIGN(8)
@@ -507,7 +544,6 @@ SECTIONS
 
   /DISCARD/ :
   {
-    *(.eh_frame*)
     *(.ARM.exidx*)
   }
 }

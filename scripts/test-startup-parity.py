@@ -29,6 +29,28 @@ except ImportError:
     import elf32_util
 
 ROOT = Path(__file__).resolve().parent.parent
+SHT_NOBITS = 8
+
+RH850_CCRH_ALIASES = (
+    "___init_array_start",
+    "___init_array_end",
+    "___fini_array_start",
+    "___fini_array_end",
+    "___eh_frame_hdr_start",
+    "___eh_frame_hdr_end",
+    "___eh_frame_start",
+    "___eh_frame_end",
+    "___HEAP_BEGIN",
+    "___HEAP_END",
+    "___start___llvm_prf_names",
+    "___stop___llvm_prf_names",
+    "___start___llvm_prf_data",
+    "___stop___llvm_prf_data",
+    "___start___llvm_prf_cnts",
+    "___stop___llvm_prf_cnts",
+    "___start___llvm_prf_bits",
+    "___stop___llvm_prf_bits",
+)
 
 SIZE_SYMBOLS = (
     "__CSA_SIZE",
@@ -103,9 +125,9 @@ LINKER_SCRIPT_SPECS = [
         "arch": "tricore",
         "cpu": "tc37x",
         "start": "bsp/tricore-tc3xx/start.s",
-        "defaults": {"__CSA_SIZE": 8 * 1024, "__STACK_SIZE": 16 * 1024},
-        "overrides": {"__CSA_SIZE": 12 * 1024, "__STACK_SIZE": 20 * 1024},
-        "sections": {"__CSA_SIZE": ".csa", "__STACK_SIZE": ".stack"},
+        "defaults": {"__CSA_SIZE": 8 * 1024, "__STACK_SIZE": 16 * 1024, "__HEAP_SIZE": 16 * 1024},
+        "overrides": {"__CSA_SIZE": 12 * 1024, "__STACK_SIZE": 20 * 1024, "__HEAP_SIZE": 24 * 1024},
+        "sections": {"__CSA_SIZE": ".csa", "__STACK_SIZE": ".stack", "__HEAP_SIZE": ".heap"},
         "ram_only": False,
         "has_copy_table": True,
         "has_clear_table": True,
@@ -116,9 +138,9 @@ LINKER_SCRIPT_SPECS = [
         "arch": "tricore",
         "cpu": "tc37x",
         "start": "bsp/tricore-tc3xx/start_qemu.s",
-        "defaults": {"__CSA_SIZE": 8 * 1024, "__STACK_SIZE": 16 * 1024},
-        "overrides": {"__CSA_SIZE": 12 * 1024, "__STACK_SIZE": 20 * 1024},
-        "sections": {"__CSA_SIZE": ".csa", "__STACK_SIZE": ".stack"},
+        "defaults": {"__CSA_SIZE": 8 * 1024, "__STACK_SIZE": 16 * 1024, "__HEAP_SIZE": 16 * 1024},
+        "overrides": {"__CSA_SIZE": 12 * 1024, "__STACK_SIZE": 20 * 1024, "__HEAP_SIZE": 24 * 1024},
+        "sections": {"__CSA_SIZE": ".csa", "__STACK_SIZE": ".stack", "__HEAP_SIZE": ".heap"},
         "ram_only": False,
         "has_copy_table": True,
         "has_clear_table": True,
@@ -159,9 +181,9 @@ LINKER_SCRIPT_SPECS = [
         "arch": "tricore",
         "cpu": "tc4dx",
         "start": "bsp/tricore-tc4xx/start.s",
-        "defaults": {"__CSA_SIZE": 16 * 1024, "__STACK_SIZE": 16 * 1024},
-        "overrides": {"__CSA_SIZE": 20 * 1024, "__STACK_SIZE": 24 * 1024},
-        "sections": {"__CSA_SIZE": ".csa", "__STACK_SIZE": ".stack"},
+        "defaults": {"__CSA_SIZE": 16 * 1024, "__STACK_SIZE": 16 * 1024, "__HEAP_SIZE": 16 * 1024},
+        "overrides": {"__CSA_SIZE": 20 * 1024, "__STACK_SIZE": 24 * 1024, "__HEAP_SIZE": 24 * 1024},
+        "sections": {"__CSA_SIZE": ".csa", "__STACK_SIZE": ".stack", "__HEAP_SIZE": ".heap"},
         "ram_only": False,
         "has_copy_table": True,
         "has_clear_table": True,
@@ -243,10 +265,11 @@ LINKER_SCRIPT_SPECS = [
         "arch": "rh850",
         "cpu": "rh850g4mh",
         "start": "bsp/rh850-u2x/start.s",
-        "defaults": {"__STACK_SIZE": 16 * 1024},
-        "overrides": {"__STACK_SIZE": 20 * 1024},
-        "sections": {"__STACK_SIZE": ".stack"},
+        "defaults": {"__STACK_SIZE": 16 * 1024, "__HEAP_SIZE": 64 * 1024},
+        "overrides": {"__STACK_SIZE": 20 * 1024, "__HEAP_SIZE": 80 * 1024},
+        "sections": {"__STACK_SIZE": ".stack", "__HEAP_SIZE": ".heap"},
         "ram_only": False,
+        "has_ccrh_aliases": True,
     },
     {
         "path": "bsp/rh850-u2x/ram-hil-u2b.x",
@@ -279,6 +302,7 @@ LINKER_SCRIPT_SPECS = [
         "overrides": {"__STACK_SIZE": 20 * 1024, "__HEAP_SIZE": 80 * 1024},
         "sections": {"__STACK_SIZE": ".stack", "__HEAP_SIZE": ".heap"},
         "ram_only": False,
+        "has_ccrh_aliases": True,
     },
 ]
 
@@ -332,6 +356,62 @@ def verify_static_contracts(root: Path) -> None:
                 f"{spec['path']}: {sym} default mismatch: got {got}, expected {expected_bytes}"
             )
 
+        assert "__HEAP_SIZE" in spec["defaults"], (
+            f"{spec['path']}: spec must verify PROVIDE(__HEAP_SIZE = ...)"
+        )
+
+        # Unwind retention: never discard .eh_frame* and always emit unwind tables + terminator.
+        discard_m = re.search(r"/DISCARD/\s*:\s*\{([^}]*)\}", cleaned, re.S)
+        if discard_m is not None:
+            assert ".eh_frame" not in discard_m.group(1), (
+                f"{spec['path']}: /DISCARD/ must not discard .eh_frame*"
+            )
+        assert re.search(r"\.gcc_except_table\s*:\s*ALIGN\s*\(", cleaned), (
+            f"{spec['path']}: missing .gcc_except_table section"
+        )
+        eh_hdr_m = re.search(r"\.eh_frame_hdr\s*:\s*ALIGN\s*\([^)]*\)\s*\{([^}]*)\}", cleaned, re.S)
+        assert eh_hdr_m is not None, f"{spec['path']}: missing .eh_frame_hdr section"
+        for sym in ("__eh_frame_hdr_start", "__eh_frame_hdr_end"):
+            assert sym in eh_hdr_m.group(1), f"{spec['path']}: .eh_frame_hdr missing {sym}"
+
+        eh_m = re.search(r"\.eh_frame\s*:\s*ALIGN\s*\([^)]*\)\s*\{([^}]*)\}", cleaned, re.S)
+        assert eh_m is not None, f"{spec['path']}: missing .eh_frame section"
+        for sym in ("__eh_frame_start", "__eh_frame_end"):
+            assert sym in eh_m.group(1), f"{spec['path']}: .eh_frame missing {sym}"
+        assert re.search(r"LONG\s*\(\s*0\s*\)\s*;", eh_m.group(1)), (
+            f"{spec['path']}: .eh_frame missing trailing LONG(0); terminator"
+        )
+
+        # Constructor and destructor arrays.
+        init_m = re.search(r"\.init_array\s*:\s*ALIGN\s*\([^)]*\)\s*\{([^}]*)\}", cleaned, re.S)
+        assert init_m is not None, f"{spec['path']}: missing .init_array section"
+        for sym in ("__init_array_start", "__init_array_end"):
+            assert sym in init_m.group(1), f"{spec['path']}: .init_array missing {sym}"
+
+        fini_m = re.search(r"\.fini_array\s*:\s*ALIGN\s*\([^)]*\)\s*\{([^}]*)\}", cleaned, re.S)
+        assert fini_m is not None, f"{spec['path']}: missing .fini_array section"
+        for sym in ("__fini_array_start", "__fini_array_end"):
+            assert sym in fini_m.group(1), f"{spec['path']}: .fini_array missing {sym}"
+
+        # Heap section (NOLOAD) exporting __HEAP_BEGIN / __HEAP_END.
+        heap_m = re.search(
+            r"\.heap\s*\(\s*NOLOAD\s*\)\s*:\s*ALIGN\s*\([^)]*\)\s*\{([^}]*)\}", cleaned, re.S
+        )
+        assert heap_m is not None, f"{spec['path']}: missing .heap (NOLOAD) section"
+        for sym in ("__HEAP_BEGIN", "__HEAP_END", "__HEAP_SIZE"):
+            assert sym in heap_m.group(1), f"{spec['path']}: .heap missing {sym}"
+
+        # Flash/QEMU/default scripts must mark coverage RAM buffers (NOLOAD).
+        if not spec["ram_only"]:
+            for cov_sec in ("__llvm_prf_cnts", "__llvm_prf_bits"):
+                assert re.search(rf"\b{cov_sec}\s*\(\s*NOLOAD\s*\)\s*:", cleaned), (
+                    f"{spec['path']}: {cov_sec} must be marked (NOLOAD)"
+                )
+
+        if spec.get("has_ccrh_aliases"):
+            for alias in RH850_CCRH_ALIASES:
+                assert alias in cleaned, f"{spec['path']}: missing CC-RH alias {alias}"
+
         if spec["ram_only"]:
             for forbidden in ("PFLASH", "CFLASH", "0x80000000", "0x00000000"):
                 assert forbidden not in cleaned, (
@@ -341,7 +421,10 @@ def verify_static_contracts(root: Path) -> None:
         if spec["arch"] == "tricore":
             if spec.get("has_clear_table"):
                 assert "__clear_table" in cleaned, f"{spec['path']}: missing __clear_table"
-                for sec_name in (".bss", ".sbss", ".sbss3", ".sbss4"):
+                clear_secs = [".bss", ".sbss", ".sbss3", ".sbss4"]
+                if not spec["ram_only"]:
+                    clear_secs.extend(["__llvm_prf_cnts", "__llvm_prf_bits"])
+                for sec_name in clear_secs:
                     assert f"ADDR({sec_name})" in cleaned and f"SIZEOF({sec_name})" in cleaned, (
                         f"{spec['path']}: __clear_table missing {sec_name}"
                     )
@@ -553,6 +636,18 @@ def verify_static_contracts(root: Path) -> None:
             assert '.include "bsp/common/tricore_inttab.inc"' not in src, (
                 f"{rel_path}: RAM-HIL/QEMU/CRT0 startup must not include tricore_inttab.inc"
             )
+            if rel_path == "bsp/tricore-tc3xx/start_qemu.s":
+                assert "tricore_run_init_array" in src, (
+                    f"{rel_path}: missing tricore_run_init_array"
+                )
+                assert (
+                    src.index("tricore_run_clear_table")
+                    < src.index("tricore_run_init_array")
+                    < src.index("call rust_main")
+                ), (
+                    f"{rel_path}: tricore_run_init_array must run after tricore_run_clear_table "
+                    "and before rust_main"
+                )
         if has_debug_halt:
             assert re.search(r"^_halt:\s*\n\s*debug\s*\n\s*j\s+_halt\b", src, re.M), (
                 f"{rel_path}: _halt must execute debug before j _halt"
@@ -1035,6 +1130,60 @@ def run_self_test() -> None:
                 "__EIINT_TABLE = .;",
                 "",
             ),
+            (
+                "discard_eh_frame",
+                "bsp/tricore-tc3xx/memory.x",
+                "  /DISCARD/ :\n  {\n    *(.ARM.exidx*)\n  }",
+                "  /DISCARD/ :\n  {\n    *(.eh_frame*)\n    *(.ARM.exidx*)\n  }",
+            ),
+            (
+                "drop_eh_frame_terminator",
+                "bsp/tricore-tc4xx/memory.x",
+                "    KEEP(*(.eh_frame .eh_frame.*))\n    LONG(0);",
+                "    KEEP(*(.eh_frame .eh_frame.*))",
+            ),
+            (
+                "drop_fini_array",
+                "bsp/tricore-tc3xx/qemu-testboard.x",
+                "  .fini_array : ALIGN(4)",
+                "  .fini_removed : ALIGN(4)",
+            ),
+            (
+                "drop_heap_section",
+                "bsp/rh850-u2x/memory.x",
+                "  .heap (NOLOAD) : ALIGN(8)",
+                "  .heap_removed (NOLOAD) : ALIGN(8)",
+            ),
+            (
+                "drop_coverage_noload_tricore",
+                "runtime/c/ld/tricore_default.ld",
+                "  __llvm_prf_cnts (NOLOAD) : ALIGN(8)",
+                "  __llvm_prf_cnts : ALIGN(8)",
+            ),
+            (
+                "drop_coverage_noload_rh850",
+                "bsp/rh850-u2x/memory.x",
+                "  __llvm_prf_bits (NOLOAD) : ALIGN(8)",
+                "  __llvm_prf_bits : ALIGN(8)",
+            ),
+            (
+                "drop_coverage_clear_table",
+                "bsp/tricore-tc3xx/qemu-testboard.x",
+                "    LONG(0 + ADDR(__llvm_prf_cnts));  LONG(SIZEOF(__llvm_prf_cnts));\n",
+                "",
+            ),
+            (
+                "drop_qemu_init_array",
+                "bsp/tricore-tc3xx/start_qemu.s",
+                "\ttricore_run_init_array\n",
+                "",
+            ),
+            (
+                "drop_rh850_ccrh_alias",
+                "bsp/rh850-u2x/memory.x",
+                "    PROVIDE(___HEAP_BEGIN = .);\n",
+                "",
+            ),
         ]
 
         for name, rel_file, old, new in mutations:
@@ -1147,6 +1296,38 @@ pspr_hot_fn:
 \t.section .bss,"aw",@nobits
 \t.p2align 2
 \t.space 4
+\t.section .rodata,"a",@progbits
+\t.p2align 2
+\t.long __init_array_start
+\t.long __init_array_end
+\t.long __fini_array_start
+\t.long __fini_array_end
+\t.long __eh_frame_hdr_start
+\t.long __eh_frame_hdr_end
+\t.long __eh_frame_start
+\t.long __eh_frame_end
+\t.long __HEAP_BEGIN
+\t.long __HEAP_END
+\t.section .init_array,"aw",@init_array
+\t.p2align 2
+\t.long rust_main
+\t.section .fini_array,"aw",@fini_array
+\t.p2align 2
+\t.long rust_main
+\t.section .gcc_except_table,"a",@progbits
+\t.p2align 2
+\t.long 0x11223344
+\t.section .eh_frame,"a",@progbits
+\t.p2align 2
+\t.long 12
+\t.long 0
+\t.byte 1, 0, 1, 1, 0, 0, 0, 0
+\t.section __llvm_prf_cnts,"aw",@progbits
+\t.p2align 3
+\t.long 0, 0
+\t.section __llvm_prf_bits,"aw",@progbits
+\t.p2align 3
+\t.long 0, 0
 """
 
     rh_fixture_asm = """
@@ -1165,7 +1346,46 @@ __rustauto_crt_start:
 \t.section .bss,"aw",@nobits
 \t.p2align 2
 \t.space 4
+\t.section .rodata,"a",@progbits
+\t.p2align 2
+\t.long __init_array_start
+\t.long __init_array_end
+\t.long __fini_array_start
+\t.long __fini_array_end
+\t.long __eh_frame_hdr_start
+\t.long __eh_frame_hdr_end
+\t.long __eh_frame_start
+\t.long __eh_frame_end
+\t.long __HEAP_BEGIN
+\t.long __HEAP_END
+\t.section .init_array,"aw",@init_array
+\t.p2align 2
+\t.long rust_main
+\t.section .fini_array,"aw",@fini_array
+\t.p2align 2
+\t.long rust_main
+\t.section .gcc_except_table,"a",@progbits
+\t.p2align 2
+\t.long 0x11223344
+\t.section .eh_frame,"a",@progbits
+\t.p2align 2
+\t.long 12
+\t.long 0
+\t.byte 1, 0, 1, 1, 0, 0, 0, 0
+\t.section __llvm_prf_cnts,"aw",@progbits
+\t.p2align 3
+\t.long 0, 0
+\t.section __llvm_prf_bits,"aw",@progbits
+\t.p2align 3
+\t.long 0, 0
 """
+
+    rh_ccrh_refs_asm = (
+        '\t.section .rodata.ccrh,"a",@progbits\n\t.p2align 2\n'
+        + "".join(
+            f"\t.long {alias}\n\t.long {alias[1:]}\n" for alias in RH850_CCRH_ALIASES
+        )
+    )
 
     rh_override_slots_asm = """
 \t.section .text,"ax",@progbits
@@ -1213,6 +1433,11 @@ _default_exception_handler:
         rh_fix_o = work / "rh_fix.o"
         _run([llvm_mc, "-triple=rh850-unknown-none-eabi", "-mcpu=rh850g4mh", "-filetype=obj", str(rh_fix_s), "-o", str(rh_fix_o)])
 
+        rh_ccrh_s = work / "rh_ccrh_refs.s"
+        rh_ccrh_s.write_text(rh_ccrh_refs_asm, encoding="utf-8")
+        rh_ccrh_o = work / "rh_ccrh_refs.o"
+        _run([llvm_mc, "-triple=rh850-unknown-none-eabi", "-mcpu=rh850g4mh", "-filetype=obj", str(rh_ccrh_s), "-o", str(rh_ccrh_o)])
+
         rh_ovr_slots_s = work / "rh_ovr_slots.s"
         rh_ovr_slots_s.write_text(rh_override_slots_asm, encoding="utf-8")
         rh_ovr_slots_o = work / "rh_ovr_slots.o"
@@ -1241,6 +1466,8 @@ _default_exception_handler:
             ]
             if needs_copy:
                 req_relocs.append("__copy_table")
+            if rel_path == "bsp/tricore-tc3xx/start_qemu.s":
+                req_relocs.extend(["__init_array_start", "__init_array_end"])
             reloc_syms = parsed_obj.relocation_symbols()
             missing = [s for s in req_relocs if s not in reloc_syms]
             assert not missing, f"{rel_path}: missing relocations {missing}"
@@ -1310,11 +1537,15 @@ _default_exception_handler:
                 if mode_name == "override":
                     for sym, val in size_map.items():
                         cmd.append(f"--defsym={sym}={val}")
-                cmd.extend(["-T", str(ld_path), str(start_o), str(fix_o), "-o", str(elf_path)])
+                cmd.extend(["-T", str(ld_path), str(start_o), str(fix_o)])
+                if spec.get("has_ccrh_aliases"):
+                    cmd.append(str(rh_ccrh_o))
+                cmd.extend(["-o", str(elf_path)])
                 _run(cmd)
 
                 elf = _parse_elf32_checked(elf_path)
                 secs = _sections_by_name(elf)
+                syms = elf.symbols()
                 for sym, expected_sz in size_map.items():
                     sec_name = spec["sections"][sym]
                     assert sec_name in secs, f"{spec['path']} ({mode_name}): missing section {sec_name}"
@@ -1322,6 +1553,53 @@ _default_exception_handler:
                     assert got_sz == expected_sz, (
                         f"{spec['path']} ({mode_name}): {sec_name} size {got_sz} != expected {expected_sz} ({sym})"
                     )
+
+                assert secs[".heap"].sh_type == SHT_NOBITS, (
+                    f"{spec['path']} ({mode_name}): .heap must be SHT_NOBITS"
+                )
+                assert syms.get("__HEAP_BEGIN", 0) != 0, (
+                    f"{spec['path']} ({mode_name}): __HEAP_BEGIN must be non-zero"
+                )
+                assert syms["__HEAP_END"] - syms["__HEAP_BEGIN"] == size_map["__HEAP_SIZE"], (
+                    f"{spec['path']} ({mode_name}): __HEAP_END - __HEAP_BEGIN mismatch"
+                )
+
+                if mode_name == "default":
+                    for req_sec in (".init_array", ".fini_array", ".gcc_except_table", ".eh_frame"):
+                        assert req_sec in secs and secs[req_sec].sh_size > 0, (
+                            f"{spec['path']}: missing or empty {req_sec} section"
+                        )
+                    assert syms["__init_array_start"] < syms["__init_array_end"], (
+                        f"{spec['path']}: empty __init_array_start..__init_array_end range"
+                    )
+                    assert syms["__fini_array_start"] < syms["__fini_array_end"], (
+                        f"{spec['path']}: empty __fini_array_start..__fini_array_end range"
+                    )
+                    assert syms.get("__eh_frame_start", 0) != 0, (
+                        f"{spec['path']}: __eh_frame_start must be non-zero"
+                    )
+                    assert syms["__eh_frame_start"] < syms["__eh_frame_end"], (
+                        f"{spec['path']}: empty __eh_frame_start..__eh_frame_end range"
+                    )
+                    assert syms["__eh_frame_hdr_start"] <= syms["__eh_frame_hdr_end"], (
+                        f"{spec['path']}: invalid __eh_frame_hdr_start..__eh_frame_hdr_end range"
+                    )
+                    eh_bytes = elf.section_bytes(".eh_frame")
+                    assert len(eh_bytes) >= 4 and eh_bytes[-4:] == b"\x00\x00\x00\x00", (
+                        f"{spec['path']}: .eh_frame missing trailing LONG(0) terminator"
+                    )
+                    if not spec["ram_only"]:
+                        for cov_sec in ("__llvm_prf_cnts", "__llvm_prf_bits"):
+                            assert cov_sec in secs, f"{spec['path']}: missing {cov_sec}"
+                            assert secs[cov_sec].sh_type == SHT_NOBITS, (
+                                f"{spec['path']}: {cov_sec} must have type SHT_NOBITS (NOLOAD)"
+                            )
+                    if spec.get("has_ccrh_aliases"):
+                        for alias in RH850_CCRH_ALIASES:
+                            base = alias[1:]
+                            assert alias in syms and base in syms and syms[alias] == syms[base], (
+                                f"{spec['path']}: CC-RH alias {alias} != {base}"
+                            )
 
                 if spec["ram_only"]:
                     for ph in elf.program_headers():
@@ -1375,7 +1653,10 @@ _default_exception_handler:
                                 )
                     if spec.get("has_clear_table"):
                         clear_tbl = _extract_clear_table(elf)
-                        for bss_sec in (".bss", ".sbss", ".sbss3", ".sbss4"):
+                        clear_secs = [".bss", ".sbss", ".sbss3", ".sbss4"]
+                        if not spec["ram_only"]:
+                            clear_secs.extend(["__llvm_prf_cnts", "__llvm_prf_bits"])
+                        for bss_sec in clear_secs:
                             s = secs[bss_sec]
                             assert clear_tbl.get(s.sh_addr) == s.sh_size, (
                                 f"{spec['path']}: __clear_table mismatch for {bss_sec}"
