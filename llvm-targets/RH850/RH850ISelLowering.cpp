@@ -40,6 +40,52 @@ static bool CC_RH850_ByVal(unsigned ValNo, MVT ValVT, MVT LocVT,
   return true;
 }
 
+static constexpr MCPhysReg RH850ArgGPRs[] = {RH850::R6, RH850::R7, RH850::R8,
+                                             RH850::R9};
+
+static void markRemainingArgGPRsAllocated(CCState &State) {
+  for (MCPhysReg R : RH850ArgGPRs)
+    if (!State.isAllocated(R))
+      State.AllocateReg(R);
+}
+
+enum class RH850ArgPairKind { None, R6_R7, R7_R8, R8_R9 };
+
+static RH850ArgPairKind allocateRH850ArgPair(CCState &State, bool UseSuperReg) {
+  const bool IsCCRH =
+      State.getMachineFunction().getSubtarget<RH850Subtarget>().isCCRHABI();
+
+  if (!State.isAllocated(RH850::R6) && !State.isAllocated(RH850::R7)) {
+    if (UseSuperReg) {
+      State.AllocateReg(RH850::R6_R7);
+    } else {
+      State.AllocateReg(RH850::R6);
+      State.AllocateReg(RH850::R7);
+    }
+    return RH850ArgPairKind::R6_R7;
+  }
+  if (IsCCRH && !State.isAllocated(RH850::R7) &&
+      !State.isAllocated(RH850::R8)) {
+    State.AllocateReg(RH850::R7);
+    State.AllocateReg(RH850::R8);
+    return RH850ArgPairKind::R7_R8;
+  }
+  if (!State.isAllocated(RH850::R8) && !State.isAllocated(RH850::R9)) {
+    if (!IsCCRH && !State.isAllocated(RH850::R7))
+      State.AllocateReg(RH850::R7);
+    if (UseSuperReg) {
+      State.AllocateReg(RH850::R8_R9);
+    } else {
+      State.AllocateReg(RH850::R8);
+      State.AllocateReg(RH850::R9);
+    }
+    return RH850ArgPairKind::R8_R9;
+  }
+
+  markRemainingArgGPRsAllocated(State);
+  return RH850ArgPairKind::None;
+}
+
 static bool CC_RH850_Split64(unsigned ValNo, MVT ValVT, MVT LocVT,
                              CCValAssign::LocInfo LocInfo,
                              ISD::ArgFlagsTy ArgFlags, CCState &State) {
@@ -51,50 +97,35 @@ static bool CC_RH850_Split64(unsigned ValNo, MVT ValVT, MVT LocVT,
   if (!ArgFlags.isSplitEnd())
     return true;
 
-  static const MCPhysReg GprList[] = {RH850::R6, RH850::R7, RH850::R8,
-                                      RH850::R9};
-  auto MarkRemainingAllocated = [&]() {
-    for (MCPhysReg R : GprList)
-      if (!State.isAllocated(R))
-        State.AllocateReg(R);
-  };
-
-  const bool IsCCRH =
-      State.getMachineFunction().getSubtarget<RH850Subtarget>().isCCRHABI();
-
   if (Pending.size() == 2) {
-    MCRegister Reg0, Reg1;
-    if (!State.isAllocated(RH850::R6) && !State.isAllocated(RH850::R7)) {
-      Reg0 = State.AllocateReg(RH850::R6);
-      Reg1 = State.AllocateReg(RH850::R7);
-    } else if (IsCCRH && !State.isAllocated(RH850::R7) &&
-               !State.isAllocated(RH850::R8)) {
-      Reg0 = State.AllocateReg(RH850::R7);
-      Reg1 = State.AllocateReg(RH850::R8);
-    } else if (!State.isAllocated(RH850::R8) && !State.isAllocated(RH850::R9)) {
-      if (!IsCCRH && !State.isAllocated(RH850::R7))
-        State.AllocateReg(RH850::R7);
-      Reg0 = State.AllocateReg(RH850::R8);
-      Reg1 = State.AllocateReg(RH850::R9);
-    }
-    if (Reg0 && Reg1) {
-      Pending[0].convertToReg(Reg0);
-      Pending[1].convertToReg(Reg1);
-    } else {
-      MarkRemainingAllocated();
+    switch (allocateRH850ArgPair(State, /*UseSuperReg=*/false)) {
+    case RH850ArgPairKind::R6_R7:
+      Pending[0].convertToReg(RH850::R6);
+      Pending[1].convertToReg(RH850::R7);
+      break;
+    case RH850ArgPairKind::R7_R8:
+      Pending[0].convertToReg(RH850::R7);
+      Pending[1].convertToReg(RH850::R8);
+      break;
+    case RH850ArgPairKind::R8_R9:
+      Pending[0].convertToReg(RH850::R8);
+      Pending[1].convertToReg(RH850::R9);
+      break;
+    case RH850ArgPairKind::None:
       for (CCValAssign &VA : Pending)
         VA.convertToMem(State.AllocateStack(4, Align(4)));
+      break;
     }
   } else {
     bool Spilled = false;
     for (CCValAssign &VA : Pending) {
       if (!Spilled) {
-        if (MCRegister Reg = State.AllocateReg(GprList)) {
+        if (MCRegister Reg = State.AllocateReg(RH850ArgGPRs)) {
           VA.convertToReg(Reg);
           continue;
         }
         Spilled = true;
-        MarkRemainingAllocated();
+        markRemainingArgGPRsAllocated(State);
       }
       VA.convertToMem(State.AllocateStack(4, Align(4)));
     }
@@ -112,35 +143,24 @@ static bool CC_RH850_F64(unsigned ValNo, MVT ValVT, MVT LocVT,
   if (ValVT != MVT::f64)
     return false;
 
-  const bool IsCCRH =
-      State.getMachineFunction().getSubtarget<RH850Subtarget>().isCCRHABI();
-
-  MCRegister Reg;
-  if (!State.isAllocated(RH850::R6) && !State.isAllocated(RH850::R7)) {
-    Reg = State.AllocateReg(RH850::R6_R7);
-  } else if (IsCCRH && !State.isAllocated(RH850::R7) &&
-             !State.isAllocated(RH850::R8)) {
-    State.AllocateReg(RH850::R7);
-    State.AllocateReg(RH850::R8);
+  switch (allocateRH850ArgPair(State, /*UseSuperReg=*/true)) {
+  case RH850ArgPairKind::R6_R7:
+    State.addLoc(
+        CCValAssign::getReg(ValNo, ValVT, RH850::R6_R7, LocVT, LocInfo));
+    return true;
+  case RH850ArgPairKind::R7_R8:
     State.addLoc(
         CCValAssign::getCustomReg(ValNo, ValVT, RH850::R7, MVT::i32, LocInfo));
     State.addLoc(
         CCValAssign::getCustomReg(ValNo, ValVT, RH850::R8, MVT::i32, LocInfo));
     return true;
-  } else if (!State.isAllocated(RH850::R8) && !State.isAllocated(RH850::R9)) {
-    if (!IsCCRH && !State.isAllocated(RH850::R7))
-      State.AllocateReg(RH850::R7);
-    Reg = State.AllocateReg(RH850::R8_R9);
-  }
-
-  if (Reg) {
-    State.addLoc(CCValAssign::getReg(ValNo, ValVT, Reg, LocVT, LocInfo));
+  case RH850ArgPairKind::R8_R9:
+    State.addLoc(
+        CCValAssign::getReg(ValNo, ValVT, RH850::R8_R9, LocVT, LocInfo));
     return true;
+  case RH850ArgPairKind::None:
+    break;
   }
-
-  for (MCPhysReg R : {RH850::R6, RH850::R7, RH850::R8, RH850::R9})
-    if (!State.isAllocated(R))
-      State.AllocateReg(R);
 
   unsigned Offset = State.AllocateStack(8, Align(4));
   State.addLoc(CCValAssign::getMem(ValNo, ValVT, Offset, LocVT, LocInfo));
@@ -318,35 +338,25 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
     setOperationAction(ISD::SELECT_CC, MVT::f64, Custom);
     setOperationAction(ISD::BITCAST, MVT::f64, Expand);
 
-    for (unsigned Opc :
-         {ISD::FCOPYSIGN,
-          ISD::FREM,          ISD::FSIN,
-          ISD::FCOS,          ISD::FSINCOS,      ISD::FPOW,
-          ISD::FPOWI,         ISD::FLOG,         ISD::FLOG2,
-          ISD::FLOG10,        ISD::FEXP,         ISD::FEXP2,
-          ISD::FFLOOR,        ISD::FCEIL,        ISD::FTRUNC,
-          ISD::FRINT,         ISD::FNEARBYINT,   ISD::FROUND,
-          ISD::FROUNDEVEN,    ISD::FMINIMUM,     ISD::FMAXIMUM,
-          ISD::FP_TO_SINT_SAT, ISD::FP_TO_UINT_SAT, ISD::IS_FPCLASS,
-          ISD::LRINT,         ISD::LLRINT,       ISD::LROUND,
-          ISD::LLROUND,       ISD::FCANONICALIZE, ISD::FLDEXP,
-          ISD::FFREXP})
-      setOperationAction(Opc, MVT::f32, Expand);
+    static constexpr unsigned FPExpandOps[] = {
+        ISD::FCOPYSIGN,      ISD::FREM,           ISD::FSIN,
+        ISD::FCOS,           ISD::FSINCOS,        ISD::FPOW,
+        ISD::FPOWI,          ISD::FLOG,           ISD::FLOG2,
+        ISD::FLOG10,         ISD::FEXP,           ISD::FEXP2,
+        ISD::FFLOOR,         ISD::FCEIL,          ISD::FTRUNC,
+        ISD::FRINT,          ISD::FNEARBYINT,     ISD::FROUND,
+        ISD::FROUNDEVEN,     ISD::FMINIMUM,       ISD::FMAXIMUM,
+        ISD::FP_TO_SINT_SAT, ISD::FP_TO_UINT_SAT, ISD::IS_FPCLASS,
+        ISD::LRINT,          ISD::LLRINT,         ISD::LROUND,
+        ISD::LLROUND,        ISD::FCANONICALIZE,  ISD::FLDEXP,
+        ISD::FFREXP,
+    };
 
-    for (unsigned Opc :
-         {ISD::FMA,           ISD::FCOPYSIGN,
-          ISD::FREM,          ISD::FSIN,
-          ISD::FCOS,          ISD::FSINCOS,      ISD::FPOW,
-          ISD::FPOWI,         ISD::FLOG,         ISD::FLOG2,
-          ISD::FLOG10,        ISD::FEXP,         ISD::FEXP2,
-          ISD::FFLOOR,        ISD::FCEIL,        ISD::FTRUNC,
-          ISD::FRINT,         ISD::FNEARBYINT,   ISD::FROUND,
-          ISD::FROUNDEVEN,    ISD::FMINIMUM,     ISD::FMAXIMUM,
-          ISD::FP_TO_SINT_SAT, ISD::FP_TO_UINT_SAT, ISD::IS_FPCLASS,
-          ISD::LRINT,         ISD::LLRINT,       ISD::LROUND,
-          ISD::LLROUND,       ISD::FCANONICALIZE, ISD::FLDEXP,
-          ISD::FFREXP})
+    for (unsigned Opc : FPExpandOps) {
+      setOperationAction(Opc, MVT::f32, Expand);
       setOperationAction(Opc, MVT::f64, Expand);
+    }
+    setOperationAction(ISD::FMA, MVT::f64, Expand);
   }
 
   if (STI.hasSIMD()) {
@@ -1129,139 +1139,111 @@ SDValue RH850TargetLowering::LowerReturn(
   return DAG.getNode(RH850ISD::RET_GLUE, dl, MVT::Other, RetOps);
 }
 
-MachineBasicBlock *RH850TargetLowering::EmitInstrWithCustomInserter(
-    MachineInstr &MI, MachineBasicBlock *BB) const {
-  const TargetInstrInfo &TII = *Subtarget.getInstrInfo();
+static MachineBasicBlock *
+emitRH850AtomicLLSC(MachineInstr &MI, MachineBasicBlock *BB,
+                    const TargetInstrInfo &TII, unsigned LdlOpc,
+                    unsigned StcOpc, bool IsCmpSwap, uint32_t MaskImm = 0) {
   DebugLoc DL = MI.getDebugLoc();
   const BasicBlock *LLVM_BB = BB->getBasicBlock();
   MachineFunction::iterator It = ++BB->getIterator();
   MachineFunction *MF = BB->getParent();
+  MachineRegisterInfo &MRI = MF->getRegInfo();
 
-  unsigned Opc = MI.getOpcode();
-  if (Opc == RH850::ATOMIC_CMP_SWAP_W32_PSEUDO ||
-      Opc == RH850::ATOMIC_CMP_SWAP_H16_PSEUDO ||
-      Opc == RH850::ATOMIC_CMP_SWAP_B8_PSEUDO) {
-    Register OldReg = MI.getOperand(0).getReg();
-    Register PtrReg = MI.getOperand(1).getReg();
-    Register CmpReg = MI.getOperand(2).getReg();
-    Register NewReg = MI.getOperand(3).getReg();
+  Register OldReg = MI.getOperand(0).getReg();
+  Register PtrReg = MI.getOperand(1).getReg();
+  Register CmpReg = IsCmpSwap ? MI.getOperand(2).getReg() : Register();
+  Register NewReg = MI.getOperand(IsCmpSwap ? 3 : 2).getReg();
 
-    MachineRegisterInfo &MRI = MF->getRegInfo();
-    Register TmpIn = MRI.createVirtualRegister(&RH850::GPRRegClass);
-    Register StatusReg = MRI.createVirtualRegister(&RH850::GPRRegClass);
+  Register TmpIn = MRI.createVirtualRegister(&RH850::GPRRegClass);
+  Register StatusReg = MRI.createVirtualRegister(&RH850::GPRRegClass);
 
-    unsigned LdlOpc = RH850::LDL_W;
-    unsigned StcOpc = RH850::STC_W;
-    uint32_t MaskImm = 0;
-    if (Opc == RH850::ATOMIC_CMP_SWAP_H16_PSEUDO) {
-      LdlOpc = RH850::LDL_HU;
-      StcOpc = RH850::STC_H;
-      MaskImm = 0xFFFFu;
-    } else if (Opc == RH850::ATOMIC_CMP_SWAP_B8_PSEUDO) {
-      LdlOpc = RH850::LDL_BU;
-      StcOpc = RH850::STC_B;
-      MaskImm = 0xFFu;
-    }
+  Register CmpVal = CmpReg;
+  if (IsCmpSwap && MaskImm != 0) {
+    CmpVal = MRI.createVirtualRegister(&RH850::GPRRegClass);
+    BuildMI(*BB, MI, DL, TII.get(RH850::ANDI32_ri), CmpVal)
+        .addReg(CmpReg)
+        .addImm(MaskImm);
+  }
 
-    Register CmpVal = CmpReg;
-    if (MaskImm != 0) {
-      CmpVal = MRI.createVirtualRegister(&RH850::GPRRegClass);
-      BuildMI(*BB, MI, DL, TII.get(RH850::ANDI32_ri), CmpVal)
-          .addReg(CmpReg)
-          .addImm(MaskImm);
-    }
+  MachineBasicBlock *LoopMBB = MF->CreateMachineBasicBlock(LLVM_BB);
+  MachineBasicBlock *StoreMBB =
+      IsCmpSwap ? MF->CreateMachineBasicBlock(LLVM_BB) : LoopMBB;
+  MachineBasicBlock *FailMBB =
+      IsCmpSwap ? MF->CreateMachineBasicBlock(LLVM_BB) : nullptr;
+  MachineBasicBlock *ExitMBB = MF->CreateMachineBasicBlock(LLVM_BB);
 
-    MachineBasicBlock *LoopMBB = MF->CreateMachineBasicBlock(LLVM_BB);
-    MachineBasicBlock *StoreMBB = MF->CreateMachineBasicBlock(LLVM_BB);
-    MachineBasicBlock *FailMBB = MF->CreateMachineBasicBlock(LLVM_BB);
-    MachineBasicBlock *ExitMBB = MF->CreateMachineBasicBlock(LLVM_BB);
-    MF->insert(It, LoopMBB);
+  MF->insert(It, LoopMBB);
+  if (IsCmpSwap) {
     MF->insert(It, StoreMBB);
     MF->insert(It, FailMBB);
-    MF->insert(It, ExitMBB);
+  }
+  MF->insert(It, ExitMBB);
 
-    ExitMBB->splice(ExitMBB->begin(), BB,
-                    std::next(MachineBasicBlock::iterator(MI)), BB->end());
-    ExitMBB->transferSuccessorsAndUpdatePHIs(BB);
+  ExitMBB->splice(ExitMBB->begin(), BB,
+                  std::next(MachineBasicBlock::iterator(MI)), BB->end());
+  ExitMBB->transferSuccessorsAndUpdatePHIs(BB);
 
-    BB->addSuccessor(LoopMBB);
+  BB->addSuccessor(LoopMBB);
+  if (IsCmpSwap) {
     LoopMBB->addSuccessor(StoreMBB);
     LoopMBB->addSuccessor(FailMBB);
-    StoreMBB->addSuccessor(LoopMBB);
-    StoreMBB->addSuccessor(ExitMBB);
+  }
+  StoreMBB->addSuccessor(LoopMBB);
+  StoreMBB->addSuccessor(ExitMBB);
+  if (IsCmpSwap)
     FailMBB->addSuccessor(ExitMBB);
 
-    BuildMI(LoopMBB, DL, TII.get(LdlOpc), OldReg).addReg(PtrReg);
+  BuildMI(LoopMBB, DL, TII.get(LdlOpc), OldReg).addReg(PtrReg);
+  if (IsCmpSwap) {
     BuildMI(LoopMBB, DL, TII.get(RH850::CMP16_rr))
         .addReg(OldReg)
         .addReg(CmpVal);
     BuildMI(LoopMBB, DL, TII.get(RH850::BNE16)).addMBB(FailMBB);
+  }
 
-    BuildMI(StoreMBB, DL, TII.get(TargetOpcode::COPY), TmpIn).addReg(NewReg);
-    BuildMI(StoreMBB, DL, TII.get(StcOpc), StatusReg)
-        .addReg(TmpIn)
-        .addReg(PtrReg);
-    BuildMI(StoreMBB, DL, TII.get(RH850::CMP16_rr))
-        .addReg(StatusReg)
-        .addReg(RH850::R0);
-    BuildMI(StoreMBB, DL, TII.get(RH850::BEQ16)).addMBB(LoopMBB);
+  BuildMI(StoreMBB, DL, TII.get(TargetOpcode::COPY), TmpIn).addReg(NewReg);
+  BuildMI(StoreMBB, DL, TII.get(StcOpc), StatusReg)
+      .addReg(TmpIn)
+      .addReg(PtrReg);
+  BuildMI(StoreMBB, DL, TII.get(RH850::CMP16_rr))
+      .addReg(StatusReg)
+      .addReg(RH850::R0);
+  BuildMI(StoreMBB, DL, TII.get(RH850::BEQ16)).addMBB(LoopMBB);
+
+  if (IsCmpSwap) {
     BuildMI(StoreMBB, DL, TII.get(RH850::JR32)).addMBB(ExitMBB);
-
     BuildMI(FailMBB, DL, TII.get(RH850::CLL));
-
-    MI.eraseFromParent();
-    return ExitMBB;
   }
 
-  if (Opc == RH850::ATOMIC_SWAP_W32_PSEUDO ||
-      Opc == RH850::ATOMIC_SWAP_H16_PSEUDO ||
-      Opc == RH850::ATOMIC_SWAP_B8_PSEUDO) {
-    Register OldReg = MI.getOperand(0).getReg();
-    Register PtrReg = MI.getOperand(1).getReg();
-    Register NewReg = MI.getOperand(2).getReg();
+  MI.eraseFromParent();
+  return ExitMBB;
+}
 
-    MachineRegisterInfo &MRI = MF->getRegInfo();
-    Register TmpIn = MRI.createVirtualRegister(&RH850::GPRRegClass);
-    Register StatusReg = MRI.createVirtualRegister(&RH850::GPRRegClass);
+MachineBasicBlock *RH850TargetLowering::EmitInstrWithCustomInserter(
+    MachineInstr &MI, MachineBasicBlock *BB) const {
+  const TargetInstrInfo &TII = *Subtarget.getInstrInfo();
 
-    unsigned LdlOpc = RH850::LDL_W;
-    unsigned StcOpc = RH850::STC_W;
-    if (Opc == RH850::ATOMIC_SWAP_H16_PSEUDO) {
-      LdlOpc = RH850::LDL_HU;
-      StcOpc = RH850::STC_H;
-    } else if (Opc == RH850::ATOMIC_SWAP_B8_PSEUDO) {
-      LdlOpc = RH850::LDL_BU;
-      StcOpc = RH850::STC_B;
-    }
-
-    MachineBasicBlock *LoopMBB = MF->CreateMachineBasicBlock(LLVM_BB);
-    MachineBasicBlock *ExitMBB = MF->CreateMachineBasicBlock(LLVM_BB);
-    MF->insert(It, LoopMBB);
-    MF->insert(It, ExitMBB);
-
-    ExitMBB->splice(ExitMBB->begin(), BB,
-                    std::next(MachineBasicBlock::iterator(MI)), BB->end());
-    ExitMBB->transferSuccessorsAndUpdatePHIs(BB);
-
-    BB->addSuccessor(LoopMBB);
-    LoopMBB->addSuccessor(LoopMBB);
-    LoopMBB->addSuccessor(ExitMBB);
-
-    BuildMI(LoopMBB, DL, TII.get(LdlOpc), OldReg).addReg(PtrReg);
-    BuildMI(LoopMBB, DL, TII.get(TargetOpcode::COPY), TmpIn).addReg(NewReg);
-    BuildMI(LoopMBB, DL, TII.get(StcOpc), StatusReg)
-        .addReg(TmpIn)
-        .addReg(PtrReg);
-    BuildMI(LoopMBB, DL, TII.get(RH850::CMP16_rr))
-        .addReg(StatusReg)
-        .addReg(RH850::R0);
-    BuildMI(LoopMBB, DL, TII.get(RH850::BEQ16)).addMBB(LoopMBB);
-
-    MI.eraseFromParent();
-    return ExitMBB;
-  }
-
-  if (Opc == RH850::TST1_PSEUDO) {
+  switch (MI.getOpcode()) {
+  case RH850::ATOMIC_CMP_SWAP_W32_PSEUDO:
+    return emitRH850AtomicLLSC(MI, BB, TII, RH850::LDL_W, RH850::STC_W,
+                               /*IsCmpSwap=*/true);
+  case RH850::ATOMIC_CMP_SWAP_H16_PSEUDO:
+    return emitRH850AtomicLLSC(MI, BB, TII, RH850::LDL_HU, RH850::STC_H,
+                               /*IsCmpSwap=*/true, 0xFFFFu);
+  case RH850::ATOMIC_CMP_SWAP_B8_PSEUDO:
+    return emitRH850AtomicLLSC(MI, BB, TII, RH850::LDL_BU, RH850::STC_B,
+                               /*IsCmpSwap=*/true, 0xFFu);
+  case RH850::ATOMIC_SWAP_W32_PSEUDO:
+    return emitRH850AtomicLLSC(MI, BB, TII, RH850::LDL_W, RH850::STC_W,
+                               /*IsCmpSwap=*/false);
+  case RH850::ATOMIC_SWAP_H16_PSEUDO:
+    return emitRH850AtomicLLSC(MI, BB, TII, RH850::LDL_HU, RH850::STC_H,
+                               /*IsCmpSwap=*/false);
+  case RH850::ATOMIC_SWAP_B8_PSEUDO:
+    return emitRH850AtomicLLSC(MI, BB, TII, RH850::LDL_BU, RH850::STC_B,
+                               /*IsCmpSwap=*/false);
+  case RH850::TST1_PSEUDO: {
+    DebugLoc DL = MI.getDebugLoc();
     Register DstReg = MI.getOperand(0).getReg();
     Register PtrReg = MI.getOperand(1).getReg();
     int64_t BitImm = MI.getOperand(2).getImm();
@@ -1273,8 +1255,9 @@ MachineBasicBlock *RH850TargetLowering::EmitInstrWithCustomInserter(
     MI.eraseFromParent();
     return BB;
   }
-
-  llvm_unreachable("Unexpected instruction in EmitInstrWithCustomInserter");
+  default:
+    llvm_unreachable("Unexpected instruction in EmitInstrWithCustomInserter");
+  }
 }
 
 Register RH850TargetLowering::getExceptionPointerRegister(
