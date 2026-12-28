@@ -43,15 +43,17 @@ test-cargo-c-ffi: install-toolchain ## Verify Cargo mixed Rust+C+C++17 FFI demo
 	cp -f build/cargo-c-ffi/rh850-g4mh-unknown-none-eabi/release/cargo-c-ffi-demo build/validation/cargo_c_ffi.rh850.elf
 	python3 scripts/run-qemu-check.py "build/validation/cargo_c_ffi.tricore.elf=182:Cargo mixed Rust+C+C++17 FFI"
 
-package-release: build-sysroot ## Package reproducible release tarball + SHA-256
+package-release: build-sysroot ## Package reproducible release tarball + standalone SBOM + SHA-256
 	RUSTAUTO_VERSION="$(RUSTAUTO_VERSION)" bash scripts/package-release.sh \
+		--sbom-out build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.spdx.json \
 		build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.tar.gz \
 		build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.verify.tar.gz
 	cmp -s build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.tar.gz \
 		build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.verify.tar.gz
 	(cd build/release && sha256sum rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.tar.gz > rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.tar.gz.sha256)
+	(cd build/release && sha256sum rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.spdx.json > rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.spdx.json.sha256)
 	rm -f build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64.verify.tar.gz
-	@echo "Reproducible release archive verified via cmp -s and SHA-256."
+	@echo "Reproducible release archive and standalone SBOM verified via cmp -s and SHA-256."
 
 package-toolchain: build-safety-tools build-sysroot build-atomic64 build-rh850-hal build-tricore-hal build-c-runtime build/bsp/tricore_start_qemu.o build/bsp/rh850_start.o ## Package self-contained toolchain tarball + SHA-256
 	RUSTAUTO_VERSION="$(RUSTAUTO_VERSION)" bash scripts/package-release.sh --with-toolchain \

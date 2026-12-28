@@ -9,14 +9,29 @@ VERSION="${RUSTAUTO_VERSION:-0.4.0}"
 PKG_NAME="rustauto-${VERSION}-linux-x86_64"
 DEFAULT_OUT="${ROOT_DIR}/build/release/${PKG_NAME}.tar.gz"
 WITH_TOOLCHAIN=0
+SBOM_OUT=""
+SBOM_WRITTEN=0
 OUT_FILES=()
 
-for arg in "$@"; do
-  if [[ "$arg" == "--with-toolchain" ]]; then
-    WITH_TOOLCHAIN=1
-  else
-    OUT_FILES+=("$arg")
-  fi
+while (( $# > 0 )); do
+  case "$1" in
+    --with-toolchain)
+      WITH_TOOLCHAIN=1
+      shift
+      ;;
+    --sbom-out)
+      if (( $# < 2 )) || [[ -z "$2" || "$2" == --* ]]; then
+        echo "ERROR: --sbom-out requires a non-empty path argument." >&2
+        exit 1
+      fi
+      SBOM_OUT="$2"
+      shift 2
+      ;;
+    *)
+      OUT_FILES+=("$1")
+      shift
+      ;;
+  esac
 done
 
 if (( ${#OUT_FILES[@]} == 0 )); then
@@ -226,6 +241,17 @@ EOF
       --group=0 \
       --numeric-owner \
       -cf - -C "${stage_root}" "${PKG_NAME}" | "${compress_cmd[@]}" > "${out_path}"
+
+  if [[ -n "${SBOM_OUT}" ]]; then
+    if (( SBOM_WRITTEN == 0 )); then
+      mkdir -p "$(dirname "${SBOM_OUT}")"
+      cp -f "${pkg_dir}/SBOM.spdx.json" "${SBOM_OUT}"
+      SBOM_WRITTEN=1
+    elif ! cmp -s "${pkg_dir}/SBOM.spdx.json" "${SBOM_OUT}"; then
+      echo "ERROR: generated SBOM diverged across output archives (${SBOM_OUT})" >&2
+      exit 1
+    fi
+  fi
 
   rm -rf "${stage_root}"
   trap - RETURN

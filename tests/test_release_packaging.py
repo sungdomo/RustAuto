@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -284,6 +285,76 @@ class TestReleasePackaging(unittest.TestCase):
             self.assertEqual(res_gz.returncode, 0, msg=res_gz.stderr)
             self.assertEqual(gz_a.read_bytes(), gz_b.read_bytes(), "gzip -n fallback runs must be byte-identical")
             subprocess.run(["gzip", "-t", str(gz_a)], check=True)
+
+    def test_package_release_standalone_sbom_out(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_repo = root / "repo"
+            fake_repo.mkdir()
+            for name in ("targets", "patches", "cmake", "bsp", "qualification", "scripts", "crates", "Cargo.toml", "Cargo.lock"):
+                (fake_repo / name).symlink_to(ROOT_DIR / name)
+
+            for tgt in NOSTD_TARGETS:
+                tgt_dir = fake_repo / "build" / "sysroot" / tgt
+                tgt_dir.mkdir(parents=True)
+                for lib in ("libcore.rlib", "libcompiler_builtins.rlib", "liballoc.rlib"):
+                    (tgt_dir / lib).write_bytes(f"{tgt}:{lib}\n".encode() * 32)
+
+            env = os.environ.copy()
+            env["SOURCE_DATE_EPOCH"] = "1735689600"
+            env["RUSTAUTO_VERSION"] = "0.4.0"
+            env["RUSTAUTO_JOBS"] = "4"
+            env["CARGO"] = shutil.which("true") or "/bin/true"
+
+            sbom_out = root / "nested" / "release" / "rustauto-0.4.0-linux-x86_64.spdx.json"
+            out_a = root / "out_a.tar.gz"
+            out_b = root / "out_b.tar.gz"
+            res = subprocess.run(
+                [
+                    "bash",
+                    str(fake_repo / "scripts" / "package-release.sh"),
+                    "--sbom-out",
+                    str(sbom_out),
+                    str(out_a),
+                    str(out_b),
+                ],
+                env=env,
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertTrue(sbom_out.is_file(), "Standalone SBOM output file must be created")
+            self.assertEqual(out_a.read_bytes(), out_b.read_bytes())
+
+            sbom_bytes = sbom_out.read_bytes()
+            sbom_doc = json.loads(sbom_bytes.decode("utf-8"))
+            self.assertEqual(sbom_doc.get("spdxVersion"), "SPDX-2.3")
+
+            extract_dir = root / "extract"
+            extract_dir.mkdir()
+            subprocess.run(["tar", "-xzf", str(out_a), "-C", str(extract_dir)], check=True)
+            archived_sbom = extract_dir / "rustauto-0.4.0-linux-x86_64" / "SBOM.spdx.json"
+            self.assertTrue(archived_sbom.is_file())
+            self.assertEqual(
+                sbom_bytes,
+                archived_sbom.read_bytes(),
+                "Standalone SBOM must be byte-identical to archive SBOM.spdx.json",
+            )
+
+            # Passing --sbom-out without a path argument must fail fast
+            for bad_args in (
+                ["--sbom-out"],
+                ["--sbom-out", "--with-toolchain", str(root / "bad.tar.gz")],
+            ):
+                res_bad = subprocess.run(
+                    ["bash", str(fake_repo / "scripts" / "package-release.sh"), *bad_args],
+                    env=env,
+                    check=False,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertNotEqual(res_bad.returncode, 0, msg=f"Expected failure for args {bad_args}")
 
     def test_install_toolchain_single_pass_and_corruption_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as td:

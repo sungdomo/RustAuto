@@ -107,7 +107,7 @@ make LLC=build/llvm-rustc/bin/llc \
 
 ### 6. Release & Self-Contained Toolchain Packaging (`package-artifacts`)
 
-Builds and verifies the reproducible base release archive (`build/release/rustauto-0.4.0-linux-x86_64.tar.gz`) and the self-contained full toolchain archive (`build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz`), along with their `.sha256` checksum files, standalone packaging checks, and clean-room tarball smoke test:
+Builds and verifies the reproducible base release archive (`build/release/rustauto-0.4.0-linux-x86_64.tar.gz`), the standalone SPDX 2.3 SBOM (`build/release/rustauto-0.4.0-linux-x86_64.spdx.json`), and the self-contained full toolchain archive (`build/release/rustauto-0.4.0-linux-x86_64-full.tar.gz`), along with their `.sha256` checksum files (`*.tar.gz.sha256` and `build/release/rustauto-0.4.0-linux-x86_64.spdx.json.sha256`), standalone packaging checks, and clean-room tarball smoke test:
 
 ```bash
 make LLC=build/llvm-rustc/bin/llc \
