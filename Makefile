@@ -195,11 +195,12 @@ test-c-runtime-host: ## Build and run host C runtime allocator and RTT console t
 	$(HOST_CC) -O2 -Wall -Werror tests/runtime/math_fmod_test.c build/c-runtime-host/math.o -lm -o build/c-runtime-host/math_fmod_test
 	build/c-runtime-host/math_fmod_test
 
-test-python-host: ## Run offline Python unittest suites (ELF32, HIL helpers, QEMU trace tailing, SBOM, release packaging, CC-RH multilib)
+test-python-host: ## Run offline Python unittest suites (ELF32, HIL helpers, QEMU trace tailing, parallel runners, SBOM, release packaging, CC-RH multilib)
 	python3 -m unittest scripts/test_elf32_util.py
 	python3 -m unittest tests/test_hil_common.py
 	python3 -m unittest tests/test_hil_u2b24e.py
 	python3 -m unittest tests/validation/test_qemu_trace_tailing.py
+	python3 -m unittest tests/validation/test_parallel_runners.py
 	python3 -m unittest tests/test_generate_sbom.py
 	python3 -m unittest tests/test_release_packaging.py
 	python3 -m unittest tests/test_ccrh_multilib_config.py

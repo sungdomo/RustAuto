@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+from typing import TypeVar
 
 import cli_util
 
@@ -64,16 +67,170 @@ ATOMIC_FREE_ARCHIVES = (
 )
 
 
+T = TypeVar("T")
+
+
+class _TaskResult:
+    __slots__ = ("ok", "stdout", "stderr", "exit_code")
+
+    def __init__(self, ok: bool, stdout: str = "", stderr: str = "", exit_code: int = 0) -> None:
+        self.ok = ok
+        self.stdout = stdout
+        self.stderr = stderr
+        self.exit_code = exit_code
+
+
 def runtime_archive_path(tc_bin: Path, rel_path: str) -> Path:
     """Resolve a runtime archive path relative to the parent of ``TOOLCHAIN_BIN``."""
     return tc_bin.parent / rel_path
 
 
-def _run(cmd: list[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, cwd=ROOT, text=True, capture_output=capture, check=True)
+def _run_captured(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True, check=False)
+
+
+def _emit_result(res: _TaskResult) -> None:
+    if res.stdout:
+        sys.stdout.write(res.stdout)
+    if res.stderr:
+        sys.stderr.write(res.stderr)
+
+
+def _safe_invoke(worker: Callable[[T], _TaskResult], item: T) -> _TaskResult:
+    try:
+        return worker(item)
+    except OSError as exc:
+        return _TaskResult(ok=False, stderr=f"ERROR: {exc}\n", exit_code=1)
+
+
+def _run_batch(
+    items: Sequence[T],
+    worker: Callable[[T], _TaskResult],
+    jobs: int,
+) -> int:
+    if not items:
+        return 0
+    if jobs == 1 or len(items) == 1:
+        for item in items:
+            res = _safe_invoke(worker, item)
+            _emit_result(res)
+            if not res.ok:
+                return res.exit_code or 1
+        return 0
+
+    workers = min(jobs, len(items))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_safe_invoke, worker, item) for item in items]
+        for idx, fut in enumerate(futures):
+            res = fut.result()
+            _emit_result(res)
+            if not res.ok:
+                for pending in futures[idx + 1 :]:
+                    pending.cancel()
+                return res.exit_code or 1
+    return 0
+
+
+def _run_host_build(cmd_template: list[str], host_cc: str, host_cxx: str) -> _TaskResult:
+    cmd = [tok.format(cc=host_cc, cxx=host_cxx) for tok in cmd_template]
+    proc = _run_captured(cmd)
+    return _TaskResult(
+        ok=proc.returncode == 0,
+        stdout=proc.stdout,
+        stderr=proc.stderr,
+        exit_code=proc.returncode,
+    )
+
+
+def _run_cross_case(
+    case: tuple[str, str, list[str], str, str, bool],
+    tc_bin: Path,
+    llvm_dwarfdump: str,
+) -> _TaskResult:
+    name, tool, flags, src, eflags, check_eh = case
+    elf = f"build/clang-standalone/{name}"
+    stdout_parts: list[str] = []
+    stderr_parts: list[str] = []
+
+    comp = _run_captured([str(tc_bin / tool), *flags, src, "-o", elf])
+    if comp.stdout:
+        stdout_parts.append(comp.stdout)
+    if comp.stderr:
+        stderr_parts.append(comp.stderr)
+    if comp.returncode != 0:
+        return _TaskResult(False, "".join(stdout_parts), "".join(stderr_parts), comp.returncode)
+
+    hdr = _run_captured(["readelf", "-h", elf])
+    if hdr.returncode != 0:
+        if hdr.stdout:
+            stdout_parts.append(hdr.stdout)
+        if hdr.stderr:
+            stderr_parts.append(hdr.stderr)
+        return _TaskResult(False, "".join(stdout_parts), "".join(stderr_parts), hdr.returncode)
+    if eflags not in hdr.stdout:
+        stderr_parts.append(f"ERROR: expected {eflags} in {elf}\n")
+        return _TaskResult(False, "".join(stdout_parts), "".join(stderr_parts), 1)
+
+    if check_eh:
+        secs = _run_captured(["readelf", "-S", elf])
+        if secs.returncode != 0:
+            if secs.stdout:
+                stdout_parts.append(secs.stdout)
+            if secs.stderr:
+                stderr_parts.append(secs.stderr)
+            return _TaskResult(False, "".join(stdout_parts), "".join(stderr_parts), secs.returncode)
+        for sec in (".eh_frame", ".eh_frame_hdr", ".gcc_except_table"):
+            if sec not in secs.stdout:
+                stderr_parts.append(f"ERROR: missing section {sec} in {elf}\n")
+                return _TaskResult(False, "".join(stdout_parts), "".join(stderr_parts), 1)
+
+    dd = _run_captured([llvm_dwarfdump, "--verify", elf])
+    if dd.stdout:
+        stdout_parts.append(dd.stdout)
+    if dd.stderr:
+        stderr_parts.append(dd.stderr)
+    if dd.returncode != 0:
+        return _TaskResult(False, "".join(stdout_parts), "".join(stderr_parts), dd.returncode)
+
+    return _TaskResult(True, "".join(stdout_parts), "".join(stderr_parts), 0)
+
+
+def _run_runtime_check(
+    check: tuple[str, str, str],
+    tc_bin: Path,
+    llvm_objdump: str,
+) -> _TaskResult:
+    cpu, rel_archive, pat = check
+    archive = str(runtime_archive_path(tc_bin, rel_archive))
+    proc = _run_captured([llvm_objdump, "-d", f"--mcpu={cpu}", archive])
+    if proc.returncode != 0:
+        return _TaskResult(False, proc.stdout, proc.stderr, proc.returncode)
+    if re.search(pat, proc.stdout) is None:
+        return _TaskResult(False, "", f"ERROR: missing /{pat}/ in {archive}\n", 1)
+    return _TaskResult(True, "", "", 0)
+
+
+def _run_atomic_free_check(
+    rel_archive: str,
+    tc_bin: Path,
+    llvm_nm: str,
+) -> _TaskResult:
+    archive = str(runtime_archive_path(tc_bin, rel_archive))
+    proc = _run_captured([llvm_nm, "-u", archive])
+    if proc.returncode != 0:
+        return _TaskResult(False, proc.stdout, proc.stderr, proc.returncode)
+    if "__atomic_" in proc.stdout:
+        return _TaskResult(
+            False,
+            "",
+            f"ERROR: unexpected unresolved __atomic_ symbol in {archive}\n",
+            1,
+        )
+    return _TaskResult(True, "", "", 0)
 
 
 def main(argv: list[str] | None = None) -> int:
+    default_jobs = cli_util.default_jobs()
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog=(
@@ -84,7 +241,14 @@ def main(argv: list[str] | None = None) -> int:
             "HOST_CC (default: cc), HOST_CXX (default: c++)."
         ),
     )
-    parser.parse_args(argv)
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=cli_util.positive_int,
+        default=default_jobs,
+        help=f"Maximum concurrent worker threads (default: {default_jobs})",
+    )
+    args = parser.parse_args(argv)
 
     tc_bin = Path(os.environ.get("TOOLCHAIN_BIN", "build/toolchain/bin"))
     llvm_objdump = os.environ.get("LLVM_OBJDUMP", "build/llvm-rustc/bin/llvm-objdump")
@@ -108,45 +272,53 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     OUT.mkdir(parents=True, exist_ok=True)
-    for cmd in HOST_BUILDS:
-        _run([tok.format(cc=host_cc, cxx=host_cxx) for tok in cmd])
+    rc = _run_batch(HOST_BUILDS, lambda cmd: _run_host_build(cmd, host_cc, host_cxx), args.jobs)
+    if rc != 0:
+        return rc
 
-    for name, tool, flags, src, eflags, check_eh in CROSS_CASES:
-        elf = f"build/clang-standalone/{name}"
-        _run([str(tc_bin / tool), *flags, src, "-o", elf])
-        hdr = _run(["readelf", "-h", elf], capture=True).stdout
-        if eflags not in hdr:
-            print(f"ERROR: expected {eflags} in {elf}", file=sys.stderr)
-            return 1
-        if check_eh:
-            secs = _run(["readelf", "-S", elf], capture=True).stdout
-            for sec in (".eh_frame", ".eh_frame_hdr", ".gcc_except_table"):
-                if sec not in secs:
-                    print(f"ERROR: missing section {sec} in {elf}", file=sys.stderr)
-                    return 1
-        _run([llvm_dwarfdump, "--verify", elf])
+    rc = _run_batch(
+        CROSS_CASES,
+        lambda case: _run_cross_case(case, tc_bin, llvm_dwarfdump),
+        args.jobs,
+    )
+    if rc != 0:
+        return rc
 
-    for cpu, rel_archive, pat in RUNTIME_CHECKS:
-        archive = str(runtime_archive_path(tc_bin, rel_archive))
-        dis = _run([llvm_objdump, "-d", f"--mcpu={cpu}", archive], capture=True).stdout
-        if re.search(pat, dis) is None:
-            print(f"ERROR: missing /{pat}/ in {archive}", file=sys.stderr)
-            return 1
-    for rel_archive in ATOMIC_FREE_ARCHIVES:
-        archive = str(runtime_archive_path(tc_bin, rel_archive))
-        syms = _run([llvm_nm, "-u", archive], capture=True).stdout
-        if "__atomic_" in syms:
-            print(f"ERROR: unexpected unresolved __atomic_ symbol in {archive}", file=sys.stderr)
-            return 1
+    rc = _run_batch(
+        RUNTIME_CHECKS,
+        lambda check: _run_runtime_check(check, tc_bin, llvm_objdump),
+        args.jobs,
+    )
+    if rc != 0:
+        return rc
 
-    _run([
-        "python3", "scripts/run-qemu-check.py",
-        "build/clang-standalone/c_tc37.elf=@exit:build/clang-standalone/host_c:Standalone turnkey C11",
-        "build/clang-standalone/cpp_tc37.elf=@exit:build/clang-standalone/host_cpp:Standalone turnkey C++17",
-        "build/clang-standalone/cpp_full_tc37.elf=@exit:build/clang-standalone/host_cpp_full:Standalone turnkey full C++17 (RTTI+EH+setjmp+STL+math)",
-        "build/clang-standalone/mc_tc37.elf=72:Standalone multi-core lock + per-core errno",
-        "build/clang-standalone/cpp_exc_tc37.elf=@exit:build/clang-standalone/host_cpp_exc:Standalone C++17 exception unwinding (.eh_frame + CSA)",
-    ])
+    rc = _run_batch(
+        ATOMIC_FREE_ARCHIVES,
+        lambda rel: _run_atomic_free_check(rel, tc_bin, llvm_nm),
+        args.jobs,
+    )
+    if rc != 0:
+        return rc
+
+    qemu_proc = subprocess.run(
+        [
+            sys.executable,
+            "scripts/run-qemu-check.py",
+            "--jobs",
+            str(args.jobs),
+            "build/clang-standalone/c_tc37.elf=@exit:build/clang-standalone/host_c:Standalone turnkey C11",
+            "build/clang-standalone/cpp_tc37.elf=@exit:build/clang-standalone/host_cpp:Standalone turnkey C++17",
+            "build/clang-standalone/cpp_full_tc37.elf=@exit:build/clang-standalone/host_cpp_full:Standalone turnkey full C++17 (RTTI+EH+setjmp+STL+math)",
+            "build/clang-standalone/mc_tc37.elf=72:Standalone multi-core lock + per-core errno",
+            "build/clang-standalone/cpp_exc_tc37.elf=@exit:build/clang-standalone/host_cpp_exc:Standalone C++17 exception unwinding (.eh_frame + CSA)",
+        ],
+        cwd=ROOT,
+        text=True,
+        check=False,
+    )
+    if qemu_proc.returncode != 0:
+        return qemu_proc.returncode
+
     print("Standalone turnkey C11 & C++17 multilib compiler tests passed for TriCore and RH850.")
     return 0
 

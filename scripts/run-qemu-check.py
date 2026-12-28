@@ -2,7 +2,7 @@
 """Run one or more TriCore ELF32 binaries on QEMU tc37x and assert halt d2 values.
 
 Usage:
-  scripts/run-qemu-check.py [--symbol _halt] SPEC [SPEC ...]
+  scripts/run-qemu-check.py [--symbol _halt] [-j N] SPEC [SPEC ...]
 
 Each SPEC has the form:
   ELF=EXPECTED[:LABEL]
@@ -16,6 +16,7 @@ EXPECTED is either:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 from pathlib import Path
 import subprocess
@@ -24,6 +25,16 @@ import sys
 import cli_util
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+class _SpecResult:
+    __slots__ = ("ok", "stdout", "stderr", "exit_code")
+
+    def __init__(self, ok: bool, stdout: str = "", stderr: str = "", exit_code: int = 0) -> None:
+        self.ok = ok
+        self.stdout = stdout
+        self.stderr = stderr
+        self.exit_code = exit_code
 
 
 def _load_qemu_runner():
@@ -89,12 +100,53 @@ def _resolve_expected(raw: str) -> int:
     return int(raw, 0)
 
 
+def _run_single_spec(
+    runner,
+    elf: str,
+    expected_raw: str,
+    label: str,
+    symbol: str,
+) -> _SpecResult:
+    try:
+        expected = _resolve_expected(expected_raw)
+        pc = runner.find_symbol(elf, symbol)
+        got = runner.run_qemu_tricore(elf, pc)
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+        return _SpecResult(ok=False, stderr=f"ERROR: {label}: {exc}\n", exit_code=1)
+    if got != expected:
+        return _SpecResult(
+            ok=False,
+            stderr=f"ERROR: {label} mismatch: tc37x d2={got} != expected={expected}\n",
+            exit_code=1,
+        )
+    return _SpecResult(
+        ok=True,
+        stdout=f"{label} QEMU tc37x PASS: d2={got} == expected={expected}\n",
+        exit_code=0,
+    )
+
+
+def _emit_result(res: _SpecResult) -> None:
+    if res.stdout:
+        sys.stdout.write(res.stdout)
+    if res.stderr:
+        sys.stderr.write(res.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
+    default_jobs = cli_util.default_jobs()
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--symbol", default="_halt", help="Halt symbol name (default: _halt)")
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=cli_util.positive_int,
+        default=default_jobs,
+        help=f"Maximum concurrent QEMU worker threads (default: {default_jobs})",
+    )
     parser.add_argument("specs", nargs="+", metavar="ELF=EXPECTED[:LABEL]")
     args = parser.parse_args(argv)
 
@@ -117,20 +169,27 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     runner = _load_qemu_runner()
-    for elf, expected_raw, label in parsed_specs:
-        try:
-            expected = _resolve_expected(expected_raw)
-            pc = runner.find_symbol(elf, args.symbol)
-            got = runner.run_qemu_tricore(elf, pc)
-        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
-            cli_util.die(f"{label}: {exc}")
-        if got != expected:
-            print(
-                f"ERROR: {label} mismatch: tc37x d2={got} != expected={expected}",
-                file=sys.stderr,
-            )
-            return 1
-        print(f"{label} QEMU tc37x PASS: d2={got} == expected={expected}")
+    if len(parsed_specs) == 1 or args.jobs == 1:
+        for elf, expected_raw, label in parsed_specs:
+            res = _run_single_spec(runner, elf, expected_raw, label, args.symbol)
+            _emit_result(res)
+            if not res.ok:
+                return res.exit_code
+        return 0
+
+    workers = min(args.jobs, len(parsed_specs))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [
+            pool.submit(_run_single_spec, runner, elf, expected_raw, label, args.symbol)
+            for elf, expected_raw, label in parsed_specs
+        ]
+        for idx, fut in enumerate(futures):
+            res = fut.result()
+            _emit_result(res)
+            if not res.ok:
+                for pending in futures[idx + 1 :]:
+                    pending.cancel()
+                return res.exit_code
     return 0
 
 
