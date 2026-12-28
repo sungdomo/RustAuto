@@ -105,6 +105,8 @@ private:
   SDValue LowerJumpTable(SDValue Op, SelectionDAG &DAG) const;
   SDValue LowerVASTART(SDValue Op, SelectionDAG &DAG) const;
   SDValue LowerDYNAMIC_STACKALLOC(SDValue Op, SelectionDAG &DAG) const;
+  SDValue LowerFSHR(SDValue Op, SelectionDAG &DAG) const;
+  SDValue LowerShiftParts(SDValue Op, SelectionDAG &DAG) const;
   bool isEligibleForTailCallOptimization(
       TargetLowering::CallLoweringInfo &CLI, CCState &CCInfo,
       const SmallVectorImpl<CCValAssign> &ArgLocs) const;

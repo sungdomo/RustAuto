@@ -213,11 +213,14 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
 
   for (unsigned Opc :
        {ISD::UADDO,     ISD::SADDO,       ISD::USUBO,      ISD::SSUBO,
-        ISD::UADDO_CARRY, ISD::USUBO_CARRY, ISD::SHL_PARTS, ISD::SRL_PARTS,
-        ISD::SRA_PARTS, ISD::CTLZ_ZERO_UNDEF, ISD::CTTZ,   ISD::CTTZ_ZERO_UNDEF,
-        ISD::FSHR,      ISD::SMULO,       ISD::UMULO,
+        ISD::UADDO_CARRY, ISD::USUBO_CARRY, ISD::CTLZ_ZERO_UNDEF, ISD::CTTZ,
+        ISD::CTTZ_ZERO_UNDEF, ISD::SMULO, ISD::UMULO,
         ISD::FP_TO_SINT_SAT, ISD::FP_TO_UINT_SAT})
     setOperationAction(Opc, MVT::i32, Expand);
+
+  for (unsigned Opc :
+       {ISD::SHL_PARTS, ISD::SRL_PARTS, ISD::SRA_PARTS, ISD::FSHR})
+    setOperationAction(Opc, MVT::i32, Custom);
 
   setOperationAction(ISD::DYNAMIC_STACKALLOC, MVT::i32, Custom);
   setOperationAction(ISD::VASTART, MVT::Other, Custom);
@@ -658,9 +661,78 @@ SDValue TriCoreTargetLowering::LowerOperation(SDValue Op,
     return LowerVASTART(Op, DAG);
   case ISD::DYNAMIC_STACKALLOC:
     return LowerDYNAMIC_STACKALLOC(Op, DAG);
+  case ISD::FSHR:
+    return LowerFSHR(Op, DAG);
+  case ISD::SHL_PARTS:
+  case ISD::SRL_PARTS:
+  case ISD::SRA_PARTS:
+    return LowerShiftParts(Op, DAG);
   default:
     llvm_unreachable("Unhandled custom lowering operation in TriCore");
   }
+}
+
+SDValue TriCoreTargetLowering::LowerFSHR(SDValue Op, SelectionDAG &DAG) const {
+  SDLoc dl(Op);
+  MVT VT = Op.getSimpleValueType();
+  SDValue Hi = Op.getOperand(0);
+  SDValue Lo = Op.getOperand(1);
+  SDValue Amt = Op.getOperand(2);
+
+  if (auto *AmtC = dyn_cast<ConstantSDNode>(Amt)) {
+    uint32_t Pos = static_cast<uint32_t>(AmtC->getZExtValue()) & 31u;
+    if (Pos == 0)
+      return Lo;
+    return DAG.getNode(ISD::FSHL, dl, VT, Hi, Lo,
+                       DAG.getConstant(32u - Pos, dl, VT));
+  }
+
+  SDValue Zero = DAG.getConstant(0, dl, VT);
+  SDValue NegAmt = DAG.getNode(ISD::SUB, dl, VT, Zero, Amt);
+  SDValue Shifted = DAG.getNode(ISD::FSHL, dl, VT, Hi, Lo, NegAmt);
+  SDValue Amt5 =
+      DAG.getNode(ISD::AND, dl, VT, Amt, DAG.getConstant(31, dl, VT));
+  SDValue IsNonZero = DAG.getSetCC(dl, VT, Amt5, Zero, ISD::SETNE);
+  return DAG.getNode(ISD::SELECT, dl, VT, IsNonZero, Shifted, Lo);
+}
+
+SDValue TriCoreTargetLowering::LowerShiftParts(SDValue Op,
+                                               SelectionDAG &DAG) const {
+  SDLoc dl(Op);
+  SDValue Lo = Op.getOperand(0);
+  SDValue Hi = Op.getOperand(1);
+  SDValue Amt = Op.getOperand(2);
+  MVT VT = Lo.getSimpleValueType();
+  unsigned Opc = Op.getOpcode();
+
+  SDValue Zero = DAG.getConstant(0, dl, VT);
+  // TriCore SH/SHA treat bit 5 of the shift count as a negative (right) shift,
+  // so always mask to 0..31 before emitting 32-bit shift nodes.
+  SDValue Amt5 =
+      DAG.getNode(ISD::AND, dl, VT, Amt, DAG.getConstant(31, dl, VT));
+  SDValue Bit5 =
+      DAG.getNode(ISD::AND, dl, VT, Amt, DAG.getConstant(32, dl, VT));
+  SDValue IsGe32 = DAG.getSetCC(dl, VT, Bit5, Zero, ISD::SETNE);
+
+  SDValue OutLo, OutHi;
+  if (Opc == ISD::SHL_PARTS) {
+    SDValue LoLT32 = DAG.getNode(ISD::SHL, dl, VT, Lo, Amt5);
+    SDValue HiLT32 = DAG.getNode(ISD::FSHL, dl, VT, Hi, Lo, Amt5);
+    OutLo = DAG.getNode(ISD::SELECT, dl, VT, IsGe32, Zero, LoLT32);
+    OutHi = DAG.getNode(ISD::SELECT, dl, VT, IsGe32, LoLT32, HiLT32);
+  } else {
+    bool IsArith = (Opc == ISD::SRA_PARTS);
+    SDValue HiLT32 =
+        DAG.getNode(IsArith ? ISD::SRA : ISD::SRL, dl, VT, Hi, Amt5);
+    SDValue LoLT32 = DAG.getNode(ISD::FSHR, dl, VT, Hi, Lo, Amt5);
+    SDValue HiGE32 =
+        IsArith ? DAG.getNode(ISD::SRA, dl, VT, Hi, DAG.getConstant(31, dl, VT))
+                : Zero;
+    OutLo = DAG.getNode(ISD::SELECT, dl, VT, IsGe32, HiLT32, LoLT32);
+    OutHi = DAG.getNode(ISD::SELECT, dl, VT, IsGe32, HiGE32, HiLT32);
+  }
+
+  return DAG.getMergeValues({OutLo, OutHi}, dl);
 }
 
 void TriCoreTargetLowering::ReplaceNodeResults(

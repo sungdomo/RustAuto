@@ -166,7 +166,7 @@ def uimm16_timm : TImmLeaf<i32, [{ return isUInt<16>(Imm); }]>;
 
 def NEG_IMM : SDNodeXForm<imm, [{
   int64_t Val = -static_cast<int64_t>(N->getSExtValue());
-  return CurDAG->getTargetConstant(Val, SDLoc(N), MVT::i32);
+  return CurDAG->getSignedTargetConstant(Val, SDLoc(N), MVT::i32);
 }]>;
 
 def fi_base : ComplexPattern<i32, 1, "SelectFIBase", [frameindex], []>;
@@ -179,7 +179,7 @@ def HI16 : SDNodeXForm<imm, [{
 
 def LO16 : SDNodeXForm<imm, [{
   int32_t Low = static_cast<int16_t>(N->getZExtValue() & 0xFFFF);
-  return CurDAG->getTargetConstant(Low, SDLoc(N), MVT::i32);
+  return CurDAG->getSignedTargetConstant(Low, SDLoc(N), MVT::i32);
 }]>;
 
 //===----------------------------------------------------------------------===//
