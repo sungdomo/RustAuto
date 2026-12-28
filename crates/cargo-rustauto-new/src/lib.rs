@@ -1933,4 +1933,340 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    fn parse_toml_section(content: &str, header: &str) -> String {
+        let wanted = format!("[{header}]");
+        let mut in_section = false;
+        let mut out = String::new();
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                if in_section {
+                    break;
+                }
+                if trimmed == wanted {
+                    in_section = true;
+                }
+                continue;
+            }
+            if in_section {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    fn parse_toml_value(section: &str, key: &str) -> Option<String> {
+        for line in section.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=')
+                && k.trim() == key
+            {
+                return Some(v.trim().trim_matches('"').to_string());
+            }
+        }
+        None
+    }
+
+    fn parse_target_rustflags(config_toml: &str, target_triple: &str) -> Vec<String> {
+        let section = parse_toml_section(config_toml, &format!("target.{target_triple}"));
+        let Some(start) = section.find("rustflags") else {
+            return Vec::new();
+        };
+        let rest = &section[start..];
+        let Some(open) = rest.find('[') else {
+            return Vec::new();
+        };
+        let mut flags = Vec::new();
+        let mut in_str = false;
+        let mut escaped = false;
+        let mut current = String::new();
+        for ch in rest[open + 1..].chars() {
+            if in_str {
+                if escaped {
+                    current.push(ch);
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    flags.push(std::mem::take(&mut current));
+                    in_str = false;
+                } else {
+                    current.push(ch);
+                }
+            } else if ch == '"' {
+                in_str = true;
+            } else if ch == ']' {
+                break;
+            }
+        }
+        flags
+    }
+
+    fn effective_rustc_args(
+        cargo_toml: &str,
+        config_toml: &str,
+        target_triple: &str,
+        release: bool,
+    ) -> Vec<String> {
+        let mut args = vec!["--target".to_string(), target_triple.to_string()];
+        if release {
+            let profile = parse_toml_section(cargo_toml, "profile.release");
+            if let Some(opt) = parse_toml_value(&profile, "opt-level") {
+                args.push("-C".to_string());
+                args.push(format!("opt-level={opt}"));
+            }
+            if let Some(panic) = parse_toml_value(&profile, "panic") {
+                args.push("-C".to_string());
+                args.push(format!("panic={panic}"));
+            }
+            match parse_toml_value(&profile, "overflow-checks").as_deref() {
+                Some("true") => {
+                    args.push("-C".to_string());
+                    args.push("overflow-checks=yes".to_string());
+                }
+                Some("false") => {
+                    args.push("-C".to_string());
+                    args.push("overflow-checks=no".to_string());
+                }
+                _ => {}
+            }
+        } else {
+            let profile = parse_toml_section(cargo_toml, "profile.dev");
+            let opt = parse_toml_value(&profile, "opt-level").unwrap_or_else(|| "0".to_string());
+            args.push("-C".to_string());
+            args.push(format!("opt-level={opt}"));
+            if let Some(panic) = parse_toml_value(&profile, "panic") {
+                args.push("-C".to_string());
+                args.push(format!("panic={panic}"));
+            }
+            args.push("-C".to_string());
+            args.push("debug-assertions=on".to_string());
+            args.push("-C".to_string());
+            args.push("debuginfo=2".to_string());
+        }
+        args.extend(parse_target_rustflags(config_toml, target_triple));
+        args
+    }
+
+    #[test]
+    fn scaffolded_nostd_and_c_ffi_projects_pass_safety_check_release_and_debug() {
+        let root = temp_dir("safety_validation");
+        let prefix = make_mock_prefix(&root);
+
+        for target in TARGET_CATALOG.iter().filter(|t| t.os != "rustauto") {
+            let boards: &[BoardMode] = if target.arch == Architecture::TriCore {
+                &[BoardMode::Qemu, BoardMode::Silicon, BoardMode::RamHil]
+            } else {
+                &[BoardMode::Silicon, BoardMode::RamHil]
+            };
+
+            for &tmpl in &[TemplateKind::NoStd, TemplateKind::CFfi] {
+                for &board in boards {
+                    let dest = root.join(format!(
+                        "p-{}-{}-{}",
+                        tmpl.as_str(),
+                        board.as_str(),
+                        target.triple.replace('-', "_")
+                    ));
+                    let cfg = CliConfig {
+                        project_dir: dest.clone(),
+                        package_name: Some("ecu-safe".to_string()),
+                        target: Some(target.triple.to_string()),
+                        template: tmpl,
+                        board: Some(board),
+                        cpu: None,
+                        prefix: Some(prefix.clone()),
+                        rustup_toolchain: "rustauto".to_string(),
+                        vendor_crates: false,
+                        force: false,
+                    };
+                    scaffold_project(&cfg).unwrap();
+
+                    let cargo_toml = fs::read_to_string(dest.join("Cargo.toml")).unwrap();
+                    let config_toml = fs::read_to_string(dest.join(".cargo/config.toml")).unwrap();
+
+                    let release_section = parse_toml_section(&cargo_toml, "profile.release");
+                    assert_eq!(
+                        parse_toml_value(&release_section, "overflow-checks").as_deref(),
+                        Some("true"),
+                        "missing overflow-checks = true for {} {:?}",
+                        target.triple,
+                        tmpl
+                    );
+                    assert!(
+                        config_toml.contains("\"-Z\", \"emit-stack-sizes\""),
+                        "missing -Z emit-stack-sizes for {} {:?} {:?}",
+                        target.triple,
+                        tmpl,
+                        board
+                    );
+                    assert!(
+                        config_toml.contains("\"--remap-path-prefix=.=/src\""),
+                        "missing --remap-path-prefix for {} {:?} {:?}",
+                        target.triple,
+                        tmpl,
+                        board
+                    );
+
+                    let release_args =
+                        effective_rustc_args(&cargo_toml, &config_toml, target.triple, true);
+                    let auto_report = rustauto_targets::validate_rustc_args_detailed(
+                        &release_args,
+                        &rustauto_targets::SafetyCheckConfig::default(),
+                    );
+                    assert!(
+                        auto_report.errors.is_empty(),
+                        "Auto release validation failed for {} {:?} {:?}: {:?}",
+                        target.triple,
+                        tmpl,
+                        board,
+                        auto_report.errors
+                    );
+                    assert_eq!(auto_report.effective_profile, "release");
+
+                    let release_cfg = rustauto_targets::SafetyCheckConfig {
+                        profile: rustauto_targets::SafetyProfile::Release,
+                        ack_host_only_target: rustauto_targets::is_host_only_target(target.triple),
+                        ..rustauto_targets::SafetyCheckConfig::default()
+                    };
+                    let release_report =
+                        rustauto_targets::validate_rustc_args_detailed(&release_args, &release_cfg);
+                    assert!(
+                        release_report.errors.is_empty(),
+                        "Release validation failed for {} {:?} {:?}: {:?}",
+                        target.triple,
+                        tmpl,
+                        board,
+                        release_report.errors
+                    );
+
+                    let debug_args =
+                        effective_rustc_args(&cargo_toml, &config_toml, target.triple, false);
+                    let debug_report = rustauto_targets::validate_rustc_args_detailed(
+                        &debug_args,
+                        &rustauto_targets::SafetyCheckConfig::default(),
+                    );
+                    assert!(
+                        debug_report.errors.is_empty(),
+                        "Auto debug validation failed for {} {:?} {:?}: {:?}",
+                        target.triple,
+                        tmpl,
+                        board,
+                        debug_report.errors
+                    );
+                    assert_eq!(debug_report.effective_profile, "debug");
+                }
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn std_templates_do_not_add_nostd_safety_release_flags() {
+        let root = temp_dir("std_unchanged");
+        let prefix = make_mock_prefix(&root);
+
+        for target in TARGET_CATALOG.iter().filter(|t| t.os == "rustauto") {
+            for &tmpl in &[TemplateKind::Std, TemplateKind::CFfi] {
+                let dest = root.join(format!(
+                    "std-{}-{}",
+                    tmpl.as_str(),
+                    target.triple.replace('-', "_")
+                ));
+                let cfg = CliConfig {
+                    project_dir: dest.clone(),
+                    package_name: Some("std-app".to_string()),
+                    target: Some(target.triple.to_string()),
+                    template: tmpl,
+                    board: None,
+                    cpu: None,
+                    prefix: Some(prefix.clone()),
+                    rustup_toolchain: "rustauto".to_string(),
+                    vendor_crates: false,
+                    force: false,
+                };
+                scaffold_project(&cfg).unwrap();
+
+                let cargo_toml = fs::read_to_string(dest.join("Cargo.toml")).unwrap();
+                let config_toml = fs::read_to_string(dest.join(".cargo/config.toml")).unwrap();
+                assert!(!cargo_toml.contains("overflow-checks"));
+                assert!(!config_toml.contains("emit-stack-sizes"));
+                assert!(!config_toml.contains("--remap-path-prefix"));
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bundled_nostd_demos_and_cli_reference_clang_example_pass_safety_check() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+        for demo in ["examples/cargo-nostd-demo", "examples/cargo-c-ffi-demo"] {
+            let demo_dir = repo_root.join(demo);
+            let cargo_toml = fs::read_to_string(demo_dir.join("Cargo.toml")).unwrap();
+            let config_toml = fs::read_to_string(demo_dir.join(".cargo/config.toml")).unwrap();
+
+            for target in TARGET_CATALOG.iter().filter(|t| t.os != "rustauto") {
+                let release_args =
+                    effective_rustc_args(&cargo_toml, &config_toml, target.triple, true);
+                let auto_report = rustauto_targets::validate_rustc_args_detailed(
+                    &release_args,
+                    &rustauto_targets::SafetyCheckConfig::default(),
+                );
+                assert!(
+                    auto_report.errors.is_empty(),
+                    "{demo} Auto release validation failed for {}: {:?}",
+                    target.triple,
+                    auto_report.errors
+                );
+
+                let release_cfg = rustauto_targets::SafetyCheckConfig {
+                    profile: rustauto_targets::SafetyProfile::Release,
+                    ack_host_only_target: rustauto_targets::is_host_only_target(target.triple),
+                    ..rustauto_targets::SafetyCheckConfig::default()
+                };
+                let release_report =
+                    rustauto_targets::validate_rustc_args_detailed(&release_args, &release_cfg);
+                assert!(
+                    release_report.errors.is_empty(),
+                    "{demo} Release validation failed for {}: {:?}",
+                    target.triple,
+                    release_report.errors
+                );
+            }
+        }
+
+        let cli_doc = fs::read_to_string(repo_root.join("docs/CLI_REFERENCE.md")).unwrap();
+        let clang_lines: Vec<&str> = cli_doc
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("rustauto-safety-check clang "))
+            .collect();
+        assert!(
+            !clang_lines.is_empty(),
+            "expected standalone Clang example in docs/CLI_REFERENCE.md"
+        );
+        for line in clang_lines {
+            let clang_args: Vec<&str> = line.split_whitespace().skip(2).collect();
+            let report = rustauto_targets::validate_clang_args_detailed(
+                rustauto_targets::CompilerKind::ClangC,
+                &clang_args,
+                &rustauto_targets::SafetyCheckConfig::default(),
+            );
+            assert!(
+                report.errors.is_empty(),
+                "CLI_REFERENCE.md Clang example failed validation ({line}): {:?}",
+                report.errors
+            );
+            assert_eq!(report.outcome, rustauto_targets::ValidationOutcome::Passed);
+            assert_eq!(report.effective_profile, "release");
+        }
+    }
 }

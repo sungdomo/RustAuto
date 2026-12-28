@@ -337,15 +337,24 @@ rustauto-safety-check <rustc|clang|clang++> <compiler-args...>
 
 ### Offline Examples
 
+Release builds on `#![no_std]` safety targets require `overflow-checks = true` in `[profile.release]` (or `-C overflow-checks=yes`), `--remap-path-prefix`, and `-Z emit-stack-sizes`. Projects scaffolded with `cargo rustauto-new` (and the bundled `examples/cargo-nostd-demo` / `examples/cargo-c-ffi-demo` demos) preconfigure these flags in `Cargo.toml` and `.cargo/config.toml`.
+
 ```bash
-# Enforce ISO 26262-8 release safety flags during a Cargo build and emit an audit manifest
+# Enforce ISO 26262-8 release safety flags in a project preconfigured by `cargo rustauto-new`
+RUSTC_WRAPPER=rustauto-safety-check \
+RUSTAUTO_SAFETY_PROFILE=release \
+RUSTAUTO_AUDIT_MANIFEST=target/safety-audit.json \
+  cargo build --offline --release --target tricore-tc18-unknown-none-eabi
+
+# Or pass mandatory release flags explicitly via RUSTFLAGS for an unconfigured project
+RUSTFLAGS="-C overflow-checks=yes --remap-path-prefix=$(pwd)=/src -Z emit-stack-sizes" \
 RUSTC_WRAPPER=rustauto-safety-check \
 RUSTAUTO_SAFETY_PROFILE=release \
 RUSTAUTO_AUDIT_MANIFEST=target/safety-audit.json \
   cargo build --offline --release --target tricore-tc18-unknown-none-eabi
 
 # Wrap a standalone Clang invocation directly
-rustauto-safety-check clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -ffreestanding -c driver.c -o driver.o
+rustauto-safety-check clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -ffreestanding -fstack-size-section -ffile-prefix-map=$(pwd)=/src -c driver.c -o driver.o
 ```
 
 ---

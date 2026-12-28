@@ -176,7 +176,7 @@ pub fn render_cargo_toml(
             "\"z\""
         };
         out.push_str(&format!(
-            "\n[profile.dev]\npanic = \"abort\"\n\n[profile.release]\nopt-level = {opt}\npanic = \"abort\"\nlto = false\n\n[lints.clippy]\npanic = \"deny\"\nunwrap_used = \"deny\"\nexpect_used = \"deny\"\nindexing_slicing = \"deny\"\nundocumented_unsafe_blocks = \"deny\"\n"
+            "\n[profile.dev]\npanic = \"abort\"\n\n[profile.release]\nopt-level = {opt}\npanic = \"abort\"\nlto = false\noverflow-checks = true\n\n[lints.clippy]\npanic = \"deny\"\nunwrap_used = \"deny\"\nexpect_used = \"deny\"\nindexing_slicing = \"deny\"\nundocumented_unsafe_blocks = \"deny\"\n"
         ));
     }
 
@@ -224,7 +224,7 @@ pub fn render_cargo_config(
         let ld_path = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.linker_script);
         let start_path = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.start_asm);
         out.push_str(&format!(
-            "# {} board mode: links {} and startup assembled from {} via build.rs\nrustflags = [\n  \"-C\", \"link-arg=-T{}\",\n]\n",
+            "# {} board mode: links {} and startup assembled from {} via build.rs\nrustflags = [\n  \"-C\", \"link-arg=-T{}\",\n  \"-Z\", \"emit-stack-sizes\",\n  \"--remap-path-prefix=.=/src\",\n]\n",
             board.as_str(),
             bsp.linker_script,
             sanitize_comment(&path_str(&start_path)),
@@ -232,7 +232,7 @@ pub fn render_cargo_config(
         ));
     } else {
         out.push_str(
-            "rustflags = [\n  \"-C\", \"link-arg=-Tdefault.ld\",\n  \"-C\", \"link-arg=-l:start.o\",\n]\n",
+            "rustflags = [\n  \"-C\", \"link-arg=-Tdefault.ld\",\n  \"-C\", \"link-arg=-l:start.o\",\n  \"-Z\", \"emit-stack-sizes\",\n  \"--remap-path-prefix=.=/src\",\n]\n",
         );
     }
 

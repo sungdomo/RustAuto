@@ -614,6 +614,210 @@ def check_safety_manual_doc(
             "safety target validation"
         )
 
+    check_safety_release_examples(
+        errors,
+        rel,
+        enforcement_section,
+        "Automated Build-Time Enforcement",
+        require_host_only_ack=True,
+    )
+
+
+def check_safety_release_examples(
+    errors: list[str],
+    rel: pathlib.Path,
+    section: str,
+    section_label: str,
+    *,
+    require_host_only_ack: bool = False,
+) -> None:
+    """Verify documented rustauto-safety-check Cargo release examples include mandatory flags."""
+    for token, desc in (
+        ("overflow-checks = true", "release overflow-checks requirement"),
+        ("--remap-path-prefix", "path remapping requirement"),
+        ("-Z emit-stack-sizes", "stack-size emission requirement"),
+        ("cargo rustauto-new", "cargo rustauto-new preconfiguration note"),
+    ):
+        if token not in section:
+            errors.append(
+                f"{rel}: '{section_label}' is missing {desc} ('{token}')"
+            )
+
+    explicit_rustflags_cmds: list[str] = []
+    rh850_release_cmds: list[str] = []
+    for block in extract_fenced_code_blocks(section):
+        joined = join_shell_continuations(block)
+        for raw_line in joined.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if (
+                "RUSTC_WRAPPER=rustauto-safety-check" in line
+                and "cargo build" in line
+                and "--release" in line
+            ):
+                if "RUSTFLAGS=" in line:
+                    explicit_rustflags_cmds.append(line)
+                if "rh850-" in line:
+                    rh850_release_cmds.append(line)
+
+    if not explicit_rustflags_cmds:
+        errors.append(
+            f"{rel}: '{section_label}' must include an explicit RUSTFLAGS Cargo release example "
+            "for unconfigured projects"
+        )
+    else:
+        for cmd in explicit_rustflags_cmds:
+            for flag in (
+                "-C overflow-checks=yes",
+                "--remap-path-prefix=",
+                "-Z emit-stack-sizes",
+            ):
+                if flag not in cmd:
+                    errors.append(
+                        f"{rel}: '{section_label}' explicit RUSTFLAGS release example is missing "
+                        f"'{flag}': {cmd}"
+                    )
+
+    if require_host_only_ack:
+        if not rh850_release_cmds:
+            errors.append(
+                f"{rel}: '{section_label}' must include an RH850 release Cargo example"
+            )
+        for cmd in rh850_release_cmds:
+            if "RUSTAUTO_ACK_HOST_ONLY_TARGET=1" not in cmd:
+                errors.append(
+                    f"{rel}: '{section_label}' RH850 release example must include "
+                    f"'RUSTAUTO_ACK_HOST_ONLY_TARGET=1': {cmd}"
+                )
+
+
+def check_safety_check_cli_examples(errors: list[str]) -> None:
+    """Verify docs/CLI_REFERENCE.md rustauto-safety-check release Cargo and Clang examples."""
+    if not CLI_REFERENCE_DOC.is_file():
+        return
+
+    text = CLI_REFERENCE_DOC.read_text(encoding="utf-8")
+    rel = CLI_REFERENCE_DOC.relative_to(ROOT)
+
+    safety_section = extract_markdown_section(text, "5. `rustauto-safety-check`")
+    if not safety_section:
+        errors.append(
+            f"{rel}: missing '## 5. `rustauto-safety-check`' section"
+        )
+        return
+
+    offline_section = extract_markdown_subsection(safety_section, "Offline Examples")
+    if not offline_section:
+        errors.append(
+            f"{rel}: '## 5. `rustauto-safety-check`' is missing '### Offline Examples' subsection"
+        )
+        return
+
+    check_safety_release_examples(
+        errors,
+        rel,
+        offline_section,
+        "rustauto-safety-check Offline Examples",
+    )
+
+    clang_cmds: list[list[str]] = []
+    for block in extract_fenced_code_blocks(offline_section):
+        joined = join_shell_continuations(block)
+        for raw_line in joined.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                tokens = shlex.split(line, comments=True)
+            except ValueError:
+                tokens = line.split()
+            if len(tokens) >= 2 and tokens[0] == "rustauto-safety-check" and tokens[1] in ("clang", "clang++"):
+                clang_cmds.append(tokens)
+
+    if not clang_cmds:
+        errors.append(
+            f"{rel}: 'rustauto-safety-check Offline Examples' must include a standalone Clang example"
+        )
+        return
+
+    for tokens in clang_cmds:
+        compiler = tokens[1]
+        args = tokens[2:]
+        is_release = any(arg in ("-O2", "-Oz") for arg in args)
+        if is_release:
+            if "-fstack-size-section" not in args:
+                errors.append(
+                    f"{rel}: standalone {compiler} release example is missing '-fstack-size-section': "
+                    + " ".join(tokens)
+                )
+            if not any(
+                arg.startswith("-ffile-prefix-map=") and len(arg) > len("-ffile-prefix-map=")
+                for arg in args
+            ):
+                errors.append(
+                    f"{rel}: standalone {compiler} release example is missing '-ffile-prefix-map=<src>=/src': "
+                    + " ".join(tokens)
+                )
+        if compiler == "clang++":
+            for flag in ("-fno-exceptions", "-fno-rtti"):
+                if flag not in args:
+                    errors.append(
+                        f"{rel}: standalone clang++ example is missing '{flag}': "
+                        + " ".join(tokens)
+                    )
+
+
+def check_nostd_demo_safety_flags(
+    errors: list[str],
+    staged_nostd: list[str],
+) -> None:
+    """Verify bundled #![no_std] Cargo demos preconfigure mandatory release safety flags."""
+    for demo in ("cargo-nostd-demo", "cargo-c-ffi-demo"):
+        cargo_toml = EXAMPLES_DIR / demo / "Cargo.toml"
+        config_toml = EXAMPLES_DIR / demo / ".cargo" / "config.toml"
+        if not cargo_toml.is_file():
+            errors.append(f"Missing required file: {cargo_toml.relative_to(ROOT)}")
+            continue
+        if not config_toml.is_file():
+            errors.append(f"Missing required file: {config_toml.relative_to(ROOT)}")
+            continue
+
+        manifest = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+        release_profile = manifest.get("profile", {}).get("release", {})
+        if release_profile.get("overflow-checks") is not True:
+            errors.append(
+                f"{cargo_toml.relative_to(ROOT)}: [profile.release] must set 'overflow-checks = true'"
+            )
+
+        cfg = tomllib.loads(config_toml.read_text(encoding="utf-8"))
+        target_tables = cfg.get("target", {})
+        for tgt in staged_nostd:
+            rustflags = target_tables.get(tgt, {}).get("rustflags", [])
+            has_stack_sizes = any(
+                f in ("-Zemit-stack-sizes", "-Zemit_stack_sizes") for f in rustflags
+            ) or any(
+                rustflags[i] == "-Z"
+                and i + 1 < len(rustflags)
+                and rustflags[i + 1] in ("emit-stack-sizes", "emit_stack_sizes")
+                for i in range(len(rustflags))
+            )
+            has_remap = any(
+                f.startswith("--remap-path-prefix=") and len(f) > len("--remap-path-prefix=")
+                for f in rustflags
+            ) or any(
+                rustflags[i] == "--remap-path-prefix" and i + 1 < len(rustflags)
+                for i in range(len(rustflags))
+            )
+            if not has_stack_sizes:
+                errors.append(
+                    f"{config_toml.relative_to(ROOT)}: [target.{tgt}] rustflags must include '-Z emit-stack-sizes'"
+                )
+            if not has_remap:
+                errors.append(
+                    f"{config_toml.relative_to(ROOT)}: [target.{tgt}] rustflags must include '--remap-path-prefix'"
+                )
+
 
 def check_readme_doc(
     errors: list[str],
@@ -1467,6 +1671,8 @@ def main(argv: list[str] | None = None) -> int:
         staged_std,
     )
     check_cli_and_ide_docs(errors, shipped_clis, companion_crates)
+    check_safety_check_cli_examples(errors)
+    check_nostd_demo_safety_flags(errors, staged_nostd)
     check_roadmap_doc(errors)
     check_tricore_eabi_doc(errors)
     matrix_reqs = check_traceability_matrix_doc(errors, staged_targets, staged_nostd)
