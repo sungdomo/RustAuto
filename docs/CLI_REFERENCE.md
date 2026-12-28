@@ -98,8 +98,9 @@ cargo-rustauto-new <PATH> [OPTIONS]
 | `--board <MODE>` | Target board profile: `qemu`, `silicon`, or `ram-hil` (default: `qemu` for TriCore, `silicon` for RH850) |
 | `--cpu <CPU>` | Override CPU derivative (validated against target catalog) |
 | `--name <NAME>` | Override Cargo package / project name (default: `<PATH>` basename) |
-| `--prefix <DIR>` | RustAuto toolchain prefix containing `share/rustauto/` |
+| `--prefix <DIR>` | RustAuto toolchain prefix containing `share/rustauto/` (fails closed if directory does not exist) |
 | `--toolchain-dir <DIR>` | Alias for `--prefix` |
+| `--allow-missing-prefix` | Allow scaffolding even when no installed RustAuto toolchain prefix is found |
 | `--rustup-toolchain <NAME>` | Rustup toolchain name written into `rust-toolchain.toml` and `.vscode/settings.json` (default: `rustauto-<version>` from `BUILD_METADATA.txt`, or `rustauto`) |
 | `--debuggers <LIST>` | Comma-separated starter debugger configs to emit: `trace32`, `gdb`, `ude`, `winidea`, `all`, or `none` (default: `all`) |
 | `--vendor-crates` | Copy bundled companion crates (e.g., `rustauto-cc`) into `<PATH>/vendor/` |

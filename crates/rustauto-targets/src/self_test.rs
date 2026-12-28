@@ -4,8 +4,7 @@ use crate::json::{JsonValue, parse_json};
 use crate::sha256::sha256_file_nofollow;
 use crate::temp_fs::{PrivateTempDir, write_private_file};
 use crate::toolchain::{
-    ToolchainDiscoveryContext, ToolchainDiscoveryError, ToolchainSource,
-    discover_toolchain_root_with_env,
+    ToolchainDiscoveryContext, ToolchainDiscoveryError, discover_toolchain_root_with_env,
 };
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -300,12 +299,7 @@ pub fn resolve_default_prefix(
     discover_toolchain_root_with_env(
         &ctx,
         |key| std::env::var(key).ok(),
-        |path, source| {
-            matches!(
-                source,
-                ToolchainSource::CliFlag | ToolchainSource::EnvVar(_) | ToolchainSource::CurrentExe
-            ) || path.is_dir()
-        },
+        |path, _source| path.is_dir(),
     )
     .map(|resolved| resolved.root)
 }
@@ -2814,6 +2808,43 @@ exit 0
         assert_eq!(
             fs::read(&canary_path).expect("failed to read canary after child exit"),
             SENTINEL
+        );
+    }
+
+    #[test]
+    fn resolve_default_prefix_fails_closed_for_nonexistent_explicit_and_exe_paths() {
+        let base = crate::temp_fs::PrivateTempDir::new("resolve_prefix_nonexistent").unwrap();
+        let missing = base.path().join("does_not_exist");
+        let regular_file = base.path().join("not_a_dir");
+        fs::write(&regular_file, b"file").unwrap();
+
+        let err_missing = resolve_default_prefix(Some(&missing), None).unwrap_err();
+        assert!(
+            err_missing.reason.contains(&missing.display().to_string()),
+            "err={err_missing}"
+        );
+        assert!(
+            err_missing
+                .checked
+                .iter()
+                .any(|c| c.contains(&missing.display().to_string())),
+            "err={err_missing}"
+        );
+
+        let err_file = resolve_default_prefix(Some(&regular_file), None).unwrap_err();
+        assert!(
+            err_file
+                .reason
+                .contains(&regular_file.display().to_string()),
+            "err={err_file}"
+        );
+
+        // Valid existing directory is accepted
+        let valid_dir = base.path().join("existing_prefix");
+        fs::create_dir_all(&valid_dir).unwrap();
+        assert_eq!(
+            resolve_default_prefix(Some(&valid_dir), None).unwrap(),
+            valid_dir
         );
     }
 }

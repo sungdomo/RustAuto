@@ -1401,5 +1401,66 @@ fn rustauto_self_test_accepts_toolchain_dir_env_precedence_and_fails_closed() {
     );
     assert!(stderr.contains("RUSTAUTO_TOOLCHAIN_DIR"), "stderr={stderr}");
 
+    // 5. Nonexistent --prefix exits with code 1 and does not run the 7 check suites.
+    let missing_prefix = base.join("nonexistent_prefix");
+    let out_missing_flag = Command::new(self_test_bin())
+        .current_dir(&outside)
+        .env_remove("RUSTAUTO_TOOLCHAIN_DIR")
+        .env_remove("RUSTAUTO_PREFIX")
+        .env_remove("RUSTAUTO_TOOLCHAIN")
+        .env("HOME", &empty_home)
+        .args(["--prefix", missing_prefix.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_missing_flag.status.code(),
+        Some(1),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_missing_flag.stdout),
+        String::from_utf8_lossy(&out_missing_flag.stderr)
+    );
+    assert!(
+        out_missing_flag.stdout.is_empty(),
+        "must not run check suites when --prefix does not exist; stdout={}",
+        String::from_utf8_lossy(&out_missing_flag.stdout)
+    );
+    let stderr_flag = String::from_utf8_lossy(&out_missing_flag.stderr);
+    assert!(
+        stderr_flag.contains(&missing_prefix.display().to_string()),
+        "stderr={stderr_flag}"
+    );
+    assert!(stderr_flag.contains("--prefix"), "stderr={stderr_flag}");
+
+    // 6. Nonexistent RUSTAUTO_PREFIX exits with code 1 and does not run the 7 check suites.
+    let out_missing_env = Command::new(self_test_bin())
+        .current_dir(&outside)
+        .env_remove("RUSTAUTO_TOOLCHAIN_DIR")
+        .env("RUSTAUTO_PREFIX", &missing_prefix)
+        .env_remove("RUSTAUTO_TOOLCHAIN")
+        .env("HOME", &empty_home)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_missing_env.status.code(),
+        Some(1),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_missing_env.stdout),
+        String::from_utf8_lossy(&out_missing_env.stderr)
+    );
+    assert!(
+        out_missing_env.stdout.is_empty(),
+        "must not run check suites when RUSTAUTO_PREFIX does not exist; stdout={}",
+        String::from_utf8_lossy(&out_missing_env.stdout)
+    );
+    let stderr_env = String::from_utf8_lossy(&out_missing_env.stderr);
+    assert!(
+        stderr_env.contains("RUSTAUTO_PREFIX"),
+        "stderr={stderr_env}"
+    );
+    assert!(
+        stderr_env.contains(&missing_prefix.display().to_string()),
+        "stderr={stderr_env}"
+    );
+
     let _ = fs::remove_dir_all(&base);
 }

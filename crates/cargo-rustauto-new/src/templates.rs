@@ -317,6 +317,7 @@ pub fn render_bsp_build_rs(
 
     format!(
         r#"use std::env;
+use std::error::Error;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -347,14 +348,14 @@ fn locate_llvm_mc() -> PathBuf {{
     PathBuf::from("llvm-mc")
 }}
 
-fn main() {{
+fn main() -> Result<(), Box<dyn Error>> {{
     let start_src = "{start_s}";
     let bsp_common = "{bsp_common}";
     println!("cargo:rerun-if-changed={{start_src}}");
     println!("cargo:rerun-if-env-changed=LLVM_MC");
     println!("cargo:rerun-if-env-changed=RUSTAUTO_TOOLCHAIN_DIR");
 
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR not set"));
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR not set")?);
     let start_obj = out_dir.join("start_bsp.o");
 
     let llvm_mc = locate_llvm_mc();
@@ -370,13 +371,15 @@ fn main() {{
 
     let status = cmd
         .status()
-        .unwrap_or_else(|e| panic!("failed to run {{}}: {{e}}", llvm_mc.display()));
-    assert!(
-        status.success(),
-        "llvm-mc failed assembling {{start_src}} with status {{status}}"
-    );
+        .map_err(|e| format!("failed to run {{}}: {{e}}", llvm_mc.display()))?;
+    if !status.success() {{
+        return Err(
+            format!("llvm-mc failed assembling {{start_src}} with status {{status}}").into(),
+        );
+    }}
 
     println!("cargo:rustc-link-arg={{}}", start_obj.display());
+    Ok(())
 }}
 "#,
         prefix_bin = escape_rust_string(&path_str(&prefix_bin)),
