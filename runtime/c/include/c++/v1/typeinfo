@@ -2,6 +2,7 @@
 #define _RUSTAUTO_CXX_TYPEINFO
 
 #include <cstddef>
+#include <cstring>
 
 namespace std {
 
@@ -20,13 +21,7 @@ public:
       return true;
     if (!__name || !rhs.__name)
       return false;
-    const char *a = __name;
-    const char *b = rhs.__name;
-    while (*a && *a == *b) {
-      ++a;
-      ++b;
-    }
-    return *a == *b;
+    return std::strcmp(__name, rhs.__name) == 0;
   }
 
   bool operator!=(const type_info &rhs) const noexcept {
