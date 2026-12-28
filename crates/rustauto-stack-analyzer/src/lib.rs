@@ -1120,6 +1120,141 @@ impl WorstResult {
     }
 }
 
+struct SccPartition {
+    /// Maps each node ID `0..n` to its SCC index `0..sccs.len()`.
+    node_scc: Vec<usize>,
+    /// Member node IDs for each SCC, in Tarjan reverse topological order (sinks first).
+    sccs: Vec<Vec<usize>>,
+    /// Whether each SCC contains a cycle (`len > 1` or a self-loop).
+    is_cyclic: Vec<bool>,
+    /// Sorted symbol names for each cyclic SCC (for `AnalysisReport::recursive_sccs`).
+    recursive_sccs: Vec<Vec<String>>,
+}
+
+struct NodeAccum {
+    best_child_stack: u64,
+    best_child_stack_csa: u64,
+    best_child_upper_csa: u64,
+    best_child_lower_csa: u64,
+    best_callee: Option<usize>,
+    has_cycle: bool,
+    unresolved: bool,
+    has_unknown: bool,
+    has_dynamic: bool,
+}
+
+impl NodeAccum {
+    fn new(graph: &CallGraph<'_>, node_id: usize, is_tricore: bool) -> Self {
+        let (best_child_upper_csa, best_child_lower_csa) = if is_tricore {
+            let u = graph.unbound_indirect_csa[node_id];
+            let e = graph.external_edge_csa[node_id];
+            if e.0 + e.1 > u.0 + u.1 { e } else { u }
+        } else {
+            (0, 0)
+        };
+        Self {
+            best_child_stack: 0,
+            best_child_stack_csa: 0,
+            best_child_upper_csa,
+            best_child_lower_csa,
+            best_callee: None,
+            has_cycle: false,
+            unresolved: graph.has_unresolved_indirect[node_id],
+            has_unknown: graph.has_unknown_frame[node_id],
+            has_dynamic: graph.has_dynamic_stack[node_id],
+        }
+    }
+
+    fn apply_self_loop(&mut self, kind: CallEdgeKind, is_tricore: bool) {
+        let (edge_upper, edge_lower) = if is_tricore {
+            kind.tricore_csa_cost()
+        } else {
+            (0, 0)
+        };
+        self.has_cycle = true;
+        if edge_upper + edge_lower > self.best_child_upper_csa + self.best_child_lower_csa {
+            self.best_child_upper_csa = edge_upper;
+            self.best_child_lower_csa = edge_lower;
+        }
+    }
+
+    fn apply_child(
+        &mut self,
+        callee_id: usize,
+        kind: CallEdgeKind,
+        child: WorstMemo,
+        is_tricore: bool,
+        name: &str,
+    ) -> Result<(), String> {
+        let (edge_upper, edge_lower) = if is_tricore {
+            kind.tricore_csa_cost()
+        } else {
+            (0, 0)
+        };
+        self.has_cycle |= child.has_cycle;
+        self.unresolved |= child.unresolved_indirect;
+        self.has_unknown |= child.has_unknown_frame;
+        self.has_dynamic |= child.has_dynamic_stack;
+
+        let path_upper = edge_upper
+            .checked_add(child.upper_csa)
+            .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+        let path_lower = edge_lower
+            .checked_add(child.lower_csa)
+            .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+        let path_csa = path_upper
+            .checked_add(path_lower)
+            .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+
+        if path_csa > self.best_child_upper_csa + self.best_child_lower_csa {
+            self.best_child_upper_csa = path_upper;
+            self.best_child_lower_csa = path_lower;
+        }
+        if child.stack_bytes > self.best_child_stack
+            || (child.stack_bytes == self.best_child_stack && path_csa > self.best_child_stack_csa)
+        {
+            self.best_child_stack = child.stack_bytes;
+            self.best_child_stack_csa = path_csa;
+            self.best_callee = Some(callee_id);
+        }
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        graph: &CallGraph<'_>,
+        node_id: usize,
+        is_tricore: bool,
+    ) -> Result<WorstMemo, String> {
+        let name = graph.names[node_id];
+        let self_lower_csa = if is_tricore && graph.has_svlcx[node_id] {
+            1u64
+        } else {
+            0u64
+        };
+        let total_stack = graph.frame_bytes[node_id]
+            .checked_add(self.best_child_stack)
+            .ok_or_else(|| format!("stack usage overflow while analyzing '{name}'"))?;
+        let total_lower = self_lower_csa
+            .checked_add(self.best_child_lower_csa)
+            .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+        self.best_child_upper_csa
+            .checked_add(total_lower)
+            .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
+
+        Ok(WorstMemo {
+            stack_bytes: total_stack,
+            upper_csa: self.best_child_upper_csa,
+            lower_csa: total_lower,
+            best_callee: self.best_callee,
+            has_cycle: self.has_cycle,
+            unresolved_indirect: self.unresolved,
+            has_unknown_frame: self.has_unknown,
+            has_dynamic_stack: self.has_dynamic,
+        })
+    }
+}
+
 struct CallGraph<'a> {
     names: Vec<&'a str>,
     name_to_id: HashMap<&'a str, usize>,
@@ -1225,14 +1360,17 @@ impl<'a> CallGraph<'a> {
         self.names.len()
     }
 
-    fn find_sccs(&self) -> Vec<Vec<String>> {
+    fn compute_scc_partition(&self) -> SccPartition {
         let n = self.len();
         let mut index = 0usize;
         let mut indices = vec![None; n];
         let mut low = vec![0usize; n];
         let mut stack = Vec::new();
         let mut on_stack = vec![false; n];
+        let mut node_scc = vec![0usize; n];
         let mut sccs = Vec::new();
+        let mut is_cyclic = Vec::new();
+        let mut recursive_sccs = Vec::new();
         let mut frames: Vec<(usize, usize)> = Vec::new();
 
         for start in 0..n {
@@ -1266,9 +1404,11 @@ impl<'a> CallGraph<'a> {
                 } else {
                     frames.pop();
                     if low[v] == indices[v].unwrap() {
+                        let scc_id = sccs.len();
                         let mut scc_ids = Vec::new();
                         while let Some(w) = stack.pop() {
                             on_stack[w] = false;
+                            node_scc[w] = scc_id;
                             scc_ids.push(w);
                             if w == v {
                                 break;
@@ -1276,15 +1416,18 @@ impl<'a> CallGraph<'a> {
                         }
                         let is_self_loop = scc_ids.len() == 1
                             && self.adj[scc_ids[0]].iter().any(|&(w, _)| w == scc_ids[0]);
-                        if scc_ids.len() > 1 || is_self_loop {
+                        let cyclic = scc_ids.len() > 1 || is_self_loop;
+                        if cyclic {
                             scc_ids.sort_unstable();
-                            sccs.push(
+                            recursive_sccs.push(
                                 scc_ids
-                                    .into_iter()
-                                    .map(|id| self.names[id].to_string())
+                                    .iter()
+                                    .map(|&id| self.names[id].to_string())
                                     .collect(),
                             );
                         }
+                        sccs.push(scc_ids);
+                        is_cyclic.push(cyclic);
                     }
                     if let Some(&(parent, _)) = frames.last()
                         && low[v] < low[parent]
@@ -1294,17 +1437,28 @@ impl<'a> CallGraph<'a> {
                 }
             }
         }
-        sccs
+
+        SccPartition {
+            node_scc,
+            sccs,
+            is_cyclic,
+            recursive_sccs,
+        }
     }
 
-    fn compute_worst_id(
+    #[cfg(test)]
+    fn find_sccs(&self) -> Vec<Vec<String>> {
+        self.compute_scc_partition().recursive_sccs
+    }
+
+    fn compute_scc_memo(
         &self,
-        id: usize,
+        scc_id: usize,
         is_tricore: bool,
-        stack_depth: &mut [Option<usize>],
-        local_best: &mut [Option<usize>],
+        partition: &SccPartition,
         memo: &mut [Option<WorstMemo>],
-    ) -> Result<WorstMemo, String> {
+        scratch_rank: &mut Option<Vec<usize>>,
+    ) -> Result<(), String> {
         const CYCLE_MEMO: WorstMemo = WorstMemo {
             stack_bytes: 0,
             upper_csa: 0,
@@ -1316,200 +1470,258 @@ impl<'a> CallGraph<'a> {
             has_dynamic_stack: false,
         };
 
-        struct Frame {
-            id: usize,
-            depth: usize,
-            min_backedge_depth: usize,
-            next_edge: usize,
-            best_child_stack: u64,
-            best_child_stack_csa: u64,
-            best_child_upper_csa: u64,
-            best_child_lower_csa: u64,
-            best_callee: Option<usize>,
-            has_cycle: bool,
-            unresolved: bool,
-            has_unknown: bool,
-            has_dynamic: bool,
+        let scc = &partition.sccs[scc_id];
+        if !partition.is_cyclic[scc_id] {
+            let u = scc[0];
+            let mut acc = NodeAccum::new(self, u, is_tricore);
+            for &(v, kind) in &self.adj[u] {
+                let child = memo[v].unwrap();
+                acc.apply_child(v, kind, child, is_tricore, self.names[u])?;
+            }
+            memo[u] = Some(acc.finish(self, u, is_tricore)?);
+            return Ok(());
         }
 
-        impl Frame {
-            fn apply_child(
-                &mut self,
-                callee_id: usize,
-                kind: CallEdgeKind,
-                child: WorstMemo,
-                is_tricore: bool,
-                name: &str,
-            ) -> Result<(), String> {
-                let (edge_upper, edge_lower) = if is_tricore {
-                    kind.tricore_csa_cost()
+        if scc.len() == 1 {
+            let u = scc[0];
+            let mut acc = NodeAccum::new(self, u, is_tricore);
+            for &(v, kind) in &self.adj[u] {
+                if v == u {
+                    acc.apply_self_loop(kind, is_tricore);
                 } else {
-                    (0, 0)
-                };
-                self.has_cycle |= child.has_cycle;
-                self.unresolved |= child.unresolved_indirect;
-                self.has_unknown |= child.has_unknown_frame;
-                self.has_dynamic |= child.has_dynamic_stack;
-
-                let path_upper = edge_upper
-                    .checked_add(child.upper_csa)
-                    .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
-                let path_lower = edge_lower
-                    .checked_add(child.lower_csa)
-                    .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
-                let path_csa = path_upper
-                    .checked_add(path_lower)
-                    .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
-
-                if path_csa > self.best_child_upper_csa + self.best_child_lower_csa {
-                    self.best_child_upper_csa = path_upper;
-                    self.best_child_lower_csa = path_lower;
+                    let child = memo[v].unwrap();
+                    acc.apply_child(v, kind, child, is_tricore, self.names[u])?;
                 }
-                if child.stack_bytes > self.best_child_stack
-                    || (child.stack_bytes == self.best_child_stack
-                        && path_csa > self.best_child_stack_csa)
-                {
-                    self.best_child_stack = child.stack_bytes;
-                    self.best_child_stack_csa = path_csa;
-                    self.best_callee = Some(callee_id);
-                }
-                Ok(())
             }
+            let mut res = acc.finish(self, u, is_tricore)?;
+            res.has_cycle = true;
+            memo[u] = Some(res);
+            return Ok(());
         }
 
-        if let Some(cached) = memo[id] {
-            return Ok(cached);
-        }
-        if stack_depth[id].is_some() {
-            return Ok(CYCLE_MEMO);
-        }
+        // Multi-node cyclic SCC: collapse intra-SCC traversal onto a single
+        // O(|V_C| + |E_C|) acyclic pass and propagate diagnostic flags across
+        // all member nodes and cross-SCC exits.
+        let m = scc.len();
+        let rank_buf = scratch_rank.get_or_insert_with(|| vec![usize::MAX; self.len()]);
+        let mut scc_unresolved = false;
+        let mut scc_unknown = false;
+        let mut scc_dynamic = false;
+        let mut best_exit: Option<(usize, u64, u64)> = None;
 
-        let make_frame = |node_id: usize, depth: usize| -> Frame {
-            let (best_child_upper_csa, best_child_lower_csa) = if is_tricore {
-                let u = self.unbound_indirect_csa[node_id];
-                let e = self.external_edge_csa[node_id];
-                if e.0 + e.1 > u.0 + u.1 { e } else { u }
-            } else {
-                (0, 0)
-            };
-            Frame {
-                id: node_id,
-                depth,
-                min_backedge_depth: usize::MAX,
-                next_edge: 0,
-                best_child_stack: 0,
-                best_child_stack_csa: 0,
-                best_child_upper_csa,
-                best_child_lower_csa,
-                best_callee: None,
-                has_cycle: false,
-                unresolved: self.has_unresolved_indirect[node_id],
-                has_unknown: self.has_unknown_frame[node_id],
-                has_dynamic: self.has_dynamic_stack[node_id],
-            }
-        };
-
-        stack_depth[id] = Some(0);
-        let mut frames = vec![make_frame(id, 0)];
-
-        loop {
-            let frame = frames.last_mut().unwrap();
-            let node_id = frame.id;
-            if frame.next_edge < self.adj[node_id].len() {
-                let (callee_id, kind) = self.adj[node_id][frame.next_edge];
-                frame.next_edge += 1;
-
-                if callee_id == node_id {
-                    let (edge_upper, edge_lower) = if is_tricore {
+        for (local_idx, &u) in scc.iter().enumerate() {
+            rank_buf[u] = local_idx;
+            scc_unresolved |= self.has_unresolved_indirect[u];
+            scc_unknown |= self.has_unknown_frame[u];
+            scc_dynamic |= self.has_dynamic_stack[u];
+            for &(v, kind) in &self.adj[u] {
+                if partition.node_scc[v] != scc_id {
+                    let child = memo[v].unwrap();
+                    scc_unresolved |= child.unresolved_indirect;
+                    scc_unknown |= child.has_unknown_frame;
+                    scc_dynamic |= child.has_dynamic_stack;
+                    let (eu, el) = if is_tricore {
                         kind.tricore_csa_cost()
                     } else {
                         (0, 0)
                     };
-                    frame.has_cycle = true;
-                    frame.min_backedge_depth = frame.min_backedge_depth.min(frame.depth);
-                    if edge_upper + edge_lower
-                        > frame.best_child_upper_csa + frame.best_child_lower_csa
-                    {
-                        frame.best_child_upper_csa = edge_upper;
-                        frame.best_child_lower_csa = edge_lower;
+                    let path_csa = eu
+                        .saturating_add(child.upper_csa)
+                        .saturating_add(el)
+                        .saturating_add(child.lower_csa);
+                    let replace = match best_exit {
+                        None => true,
+                        Some((_, best_stack, best_csa)) => {
+                            (child.stack_bytes, path_csa) > (best_stack, best_csa)
+                        }
+                    };
+                    if replace {
+                        best_exit = Some((local_idx, child.stack_bytes, path_csa));
                     }
-                    continue;
-                }
-
-                if let Some(child) = memo[callee_id] {
-                    frame.apply_child(callee_id, kind, child, is_tricore, self.names[node_id])?;
-                } else if let Some(anc_depth) = stack_depth[callee_id] {
-                    frame.min_backedge_depth = frame.min_backedge_depth.min(anc_depth);
-                    frame.apply_child(
-                        callee_id,
-                        kind,
-                        CYCLE_MEMO,
-                        is_tricore,
-                        self.names[node_id],
-                    )?;
-                } else {
-                    let next_depth = frame.depth + 1;
-                    stack_depth[callee_id] = Some(next_depth);
-                    frames.push(make_frame(callee_id, next_depth));
-                }
-            } else {
-                let frame = frames.pop().unwrap();
-                stack_depth[frame.id] = None;
-                let name = self.names[frame.id];
-
-                let self_lower_csa = if is_tricore && self.has_svlcx[frame.id] {
-                    1u64
-                } else {
-                    0u64
-                };
-                let total_stack = self.frame_bytes[frame.id]
-                    .checked_add(frame.best_child_stack)
-                    .ok_or_else(|| format!("stack usage overflow while analyzing '{name}'"))?;
-                let total_lower = self_lower_csa
-                    .checked_add(frame.best_child_lower_csa)
-                    .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
-                frame
-                    .best_child_upper_csa
-                    .checked_add(total_lower)
-                    .ok_or_else(|| format!("CSA frame count overflow while analyzing '{name}'"))?;
-
-                let res = WorstMemo {
-                    stack_bytes: total_stack,
-                    upper_csa: frame.best_child_upper_csa,
-                    lower_csa: total_lower,
-                    best_callee: frame.best_callee,
-                    has_cycle: frame.has_cycle,
-                    unresolved_indirect: frame.unresolved,
-                    has_unknown_frame: frame.has_unknown,
-                    has_dynamic_stack: frame.has_dynamic,
-                };
-                local_best[frame.id] = frame.best_callee;
-                // Only memoize results whose subtree had no back-edge reaching
-                // this frame or any strict ancestor on the active DFS stack.
-                if frame.min_backedge_depth > frame.depth {
-                    memo[frame.id] = Some(res);
-                }
-
-                if let Some(parent) = frames.last_mut() {
-                    if frame.min_backedge_depth < frame.depth {
-                        parent.min_backedge_depth =
-                            parent.min_backedge_depth.min(frame.min_backedge_depth);
-                    }
-                    let (callee_id, kind) = self.adj[parent.id][parent.next_edge - 1];
-                    parent.apply_child(callee_id, kind, res, is_tricore, self.names[parent.id])?;
-                } else {
-                    return Ok(res);
                 }
             }
         }
+
+        // Build an acyclic evaluation order over the cyclic SCC:
+        // - If the SCC has cross-SCC exits, run an iterative DFS on the
+        //   reverse intra-SCC graph from `exit_root` and reverse its
+        //   post-order so `exit_root` is evaluated first and every member
+        //   node preserves a simple path to the best exit.
+        // - Otherwise, run an iterative forward DFS from `scc[0]` and use its
+        //   post-order directly.
+        let mut eval_order = Vec::with_capacity(m);
+        if let Some((exit_local, _, _)) = best_exit {
+            let mut rev_adj = vec![Vec::new(); m];
+            for (u_local, &u) in scc.iter().enumerate() {
+                for &(v, _) in &self.adj[u] {
+                    if v != u && partition.node_scc[v] == scc_id {
+                        let v_local = rank_buf[v];
+                        rev_adj[v_local].push(u_local);
+                    }
+                }
+            }
+            let mut visited = vec![false; m];
+            let mut dfs_stack = vec![(exit_local, 0usize)];
+            visited[exit_local] = true;
+            while let Some(&mut (cur, ref mut ei)) = dfs_stack.last_mut() {
+                if *ei < rev_adj[cur].len() {
+                    let next = rev_adj[cur][*ei];
+                    *ei += 1;
+                    if !visited[next] {
+                        visited[next] = true;
+                        dfs_stack.push((next, 0));
+                    }
+                } else {
+                    dfs_stack.pop();
+                    eval_order.push(scc[cur]);
+                }
+            }
+            eval_order.reverse();
+        } else {
+            let mut visited = vec![false; m];
+            let mut dfs_stack = vec![(0usize, 0usize)];
+            visited[0] = true;
+            while let Some(&mut (cur_local, ref mut ei)) = dfs_stack.last_mut() {
+                let u = scc[cur_local];
+                if *ei < self.adj[u].len() {
+                    let (v, _) = self.adj[u][*ei];
+                    *ei += 1;
+                    if v != u && partition.node_scc[v] == scc_id {
+                        let v_local = rank_buf[v];
+                        if !visited[v_local] {
+                            visited[v_local] = true;
+                            dfs_stack.push((v_local, 0));
+                        }
+                    }
+                } else {
+                    dfs_stack.pop();
+                    eval_order.push(u);
+                }
+            }
+        }
+
+        for (r, &u) in eval_order.iter().enumerate() {
+            rank_buf[u] = r;
+        }
+
+        let mut dp_result = Ok(());
+        for &u in &eval_order {
+            let u_rank = rank_buf[u];
+            let mut acc = NodeAccum::new(self, u, is_tricore);
+            for &(v, kind) in &self.adj[u] {
+                if v == u {
+                    acc.apply_self_loop(kind, is_tricore);
+                } else if partition.node_scc[v] != scc_id || rank_buf[v] < u_rank {
+                    let child = memo[v].unwrap();
+                    if let Err(err) = acc.apply_child(v, kind, child, is_tricore, self.names[u]) {
+                        dp_result = Err(err);
+                        break;
+                    }
+                } else if let Err(err) =
+                    acc.apply_child(v, kind, CYCLE_MEMO, is_tricore, self.names[u])
+                {
+                    dp_result = Err(err);
+                    break;
+                }
+            }
+            if dp_result.is_err() {
+                break;
+            }
+            match acc.finish(self, u, is_tricore) {
+                Ok(mut res) => {
+                    res.has_cycle = true;
+                    res.unresolved_indirect = scc_unresolved;
+                    res.has_unknown_frame = scc_unknown;
+                    res.has_dynamic_stack = scc_dynamic;
+                    memo[u] = Some(res);
+                }
+                Err(err) => {
+                    dp_result = Err(err);
+                    break;
+                }
+            }
+        }
+
+        for &u in scc {
+            rank_buf[u] = usize::MAX;
+        }
+        dp_result
     }
 
-    fn reconstruct_chain(
+    fn compute_worst_id(
         &self,
-        start: usize,
-        local_best: &[Option<usize>],
-        memo: &[Option<WorstMemo>],
-    ) -> Vec<String> {
+        id: usize,
+        is_tricore: bool,
+        partition: &SccPartition,
+        memo: &mut [Option<WorstMemo>],
+    ) -> Result<WorstMemo, String> {
+        if let Some(cached) = memo[id] {
+            return Ok(cached);
+        }
+
+        struct SccFrame {
+            scc_id: usize,
+            node_idx: usize,
+            edge_idx: usize,
+        }
+
+        let start_scc = partition.node_scc[id];
+        let mut scc_stack = vec![SccFrame {
+            scc_id: start_scc,
+            node_idx: 0,
+            edge_idx: 0,
+        }];
+        let mut scratch_rank: Option<Vec<usize>> = None;
+
+        while !scc_stack.is_empty() {
+            let mut next_child_scc = None;
+            {
+                let frame = scc_stack.last_mut().unwrap();
+                let scc_id = frame.scc_id;
+                let nodes = &partition.sccs[scc_id];
+
+                while frame.node_idx < nodes.len() {
+                    let u = nodes[frame.node_idx];
+                    let edges = &self.adj[u];
+                    while frame.edge_idx < edges.len() {
+                        let (v, _) = edges[frame.edge_idx];
+                        frame.edge_idx += 1;
+                        let callee_scc = partition.node_scc[v];
+                        if callee_scc != scc_id && memo[partition.sccs[callee_scc][0]].is_none() {
+                            next_child_scc = Some(callee_scc);
+                            break;
+                        }
+                    }
+                    if next_child_scc.is_some() {
+                        break;
+                    }
+                    frame.node_idx += 1;
+                    frame.edge_idx = 0;
+                }
+            }
+
+            if let Some(callee_scc) = next_child_scc {
+                scc_stack.push(SccFrame {
+                    scc_id: callee_scc,
+                    node_idx: 0,
+                    edge_idx: 0,
+                });
+            } else {
+                let finished_scc = scc_stack.pop().unwrap().scc_id;
+                self.compute_scc_memo(
+                    finished_scc,
+                    is_tricore,
+                    partition,
+                    memo,
+                    &mut scratch_rank,
+                )?;
+            }
+        }
+
+        Ok(memo[id].unwrap())
+    }
+
+    fn reconstruct_chain(&self, start: usize, memo: &[Option<WorstMemo>]) -> Vec<String> {
         let mut chain = Vec::new();
         let mut visited = vec![0u64; self.names.len().div_ceil(64)];
         let mut cur = Some(start);
@@ -1521,7 +1733,7 @@ impl<'a> CallGraph<'a> {
             }
             visited[word] |= bit;
             chain.push(self.names[id].to_string());
-            cur = local_best[id].or_else(|| memo[id].and_then(|m| m.best_callee));
+            cur = memo[id].and_then(|m| m.best_callee);
         }
         chain
     }
@@ -1530,8 +1742,7 @@ impl<'a> CallGraph<'a> {
         &self,
         name: &str,
         is_tricore: bool,
-        stack_depth: &mut [Option<usize>],
-        local_best: &mut [Option<usize>],
+        partition: &SccPartition,
         memo: &mut [Option<WorstMemo>],
     ) -> Result<WorstResult, String> {
         let Some(&id) = self.name_to_id.get(name) else {
@@ -1546,8 +1757,8 @@ impl<'a> CallGraph<'a> {
                 has_dynamic_stack: false,
             });
         };
-        let res = self.compute_worst_id(id, is_tricore, stack_depth, local_best, memo)?;
-        let chain = self.reconstruct_chain(id, local_best, memo);
+        let res = self.compute_worst_id(id, is_tricore, partition, memo)?;
+        let chain = self.reconstruct_chain(id, memo);
         Ok(WorstResult {
             stack_bytes: res.stack_bytes,
             upper_csa: res.upper_csa,
@@ -2259,7 +2470,8 @@ pub fn analyze_elf_with_config(
     }
 
     let graph = CallGraph::from_funcs(&funcs);
-    let recursive_sccs = graph.find_sccs();
+    let scc_partition = graph.compute_scc_partition();
+    let recursive_sccs = scc_partition.recursive_sccs.clone();
     let unresolved_indirect_callers: Vec<String> = funcs
         .values()
         .filter(|f| f.has_unresolved_indirect())
@@ -2314,18 +2526,8 @@ pub fn analyze_elf_with_config(
 
     let mut entries = Vec::new();
     let mut memo = vec![None; graph.len()];
-    let mut stack_depth = vec![None; graph.len()];
-    let mut local_best = vec![None; graph.len()];
     for root in roots {
-        stack_depth.fill(None);
-        local_best.fill(None);
-        let res = graph.compute_worst_root(
-            &root,
-            is_tricore,
-            &mut stack_depth,
-            &mut local_best,
-            &mut memo,
-        )?;
+        let res = graph.compute_worst_root(&root, is_tricore, &scc_partition, &mut memo)?;
         entries.push(EntryReport {
             entry: root,
             worst_stack_bytes: res.stack_bytes,
@@ -2344,15 +2546,7 @@ pub fn analyze_elf_with_config(
     let mut isrs = Vec::new();
     let mut levels: BTreeMap<u32, IsrLevelReport> = BTreeMap::new();
     for spec in &cfg.isrs {
-        stack_depth.fill(None);
-        local_best.fill(None);
-        let res = graph.compute_worst_root(
-            &spec.symbol,
-            is_tricore,
-            &mut stack_depth,
-            &mut local_best,
-            &mut memo,
-        )?;
+        let res = graph.compute_worst_root(&spec.symbol, is_tricore, &scc_partition, &mut memo)?;
         // Hardware entry into a TriCore ISR saves 1 upper-context CSA frame.
         let wc_upper = if is_tricore {
             res.upper_csa
@@ -3370,12 +3564,11 @@ mod tests {
             },
         );
         let graph = CallGraph::from_funcs(&funcs);
-        assert!(graph.find_sccs().is_empty());
-        let mut stack_depth = vec![None; graph.len()];
-        let mut local_best = vec![None; graph.len()];
+        let partition = graph.compute_scc_partition();
+        assert!(partition.recursive_sccs.is_empty());
         let mut memo = vec![None; graph.len()];
         let res = graph
-            .compute_worst_root("root", true, &mut stack_depth, &mut local_best, &mut memo)
+            .compute_worst_root("root", true, &partition, &mut memo)
             .unwrap();
         assert_eq!(res.stack_bytes, 112);
         assert_eq!(res.total_csa(), 3); // root upper+lower (svlcx) + mid upper
@@ -3568,10 +3761,7 @@ mod tests {
                 has_dynamic_stack: false,
             }),
         ];
-        assert_eq!(
-            graph.reconstruct_chain(0, &[None; 2], &memo),
-            vec!["a", "b"]
-        );
+        assert_eq!(graph.reconstruct_chain(0, &memo), vec!["a", "b"]);
     }
 
     #[test]
@@ -4595,19 +4785,12 @@ mod tests {
         }
 
         let graph = CallGraph::from_funcs(&funcs);
-        assert!(graph.find_sccs().is_empty());
+        let partition = graph.compute_scc_partition();
+        assert!(partition.recursive_sccs.is_empty());
 
-        let mut stack_depth = vec![None; graph.len()];
-        let mut local_best = vec![None; graph.len()];
         let mut memo = vec![None; graph.len()];
         let res = graph
-            .compute_worst_root(
-                "f_00000",
-                true,
-                &mut stack_depth,
-                &mut local_best,
-                &mut memo,
-            )
+            .compute_worst_root("f_00000", true, &partition, &mut memo)
             .unwrap();
         assert_eq!(res.stack_bytes, (DEPTH as u64) * FRAME_BYTES);
         assert_eq!(res.upper_csa, (DEPTH - 1) as u64);
@@ -4629,23 +4812,16 @@ mod tests {
                 kind: CallEdgeKind::Call,
             });
         let cyclic_graph = CallGraph::from_funcs(&funcs);
-        let sccs = cyclic_graph.find_sccs();
+        let cyclic_partition = cyclic_graph.compute_scc_partition();
+        let sccs = &cyclic_partition.recursive_sccs;
         assert_eq!(sccs.len(), 1);
         assert_eq!(sccs[0].len(), DEPTH);
         assert_eq!(sccs[0].first().map(String::as_str), Some("f_00000"));
         assert_eq!(sccs[0].last().map(String::as_str), Some("f_39999"));
 
-        let mut stack_depth = vec![None; cyclic_graph.len()];
-        let mut local_best = vec![None; cyclic_graph.len()];
         let mut memo = vec![None; cyclic_graph.len()];
         let cyclic_res = cyclic_graph
-            .compute_worst_root(
-                "f_00000",
-                true,
-                &mut stack_depth,
-                &mut local_best,
-                &mut memo,
-            )
+            .compute_worst_root("f_00000", true, &cyclic_partition, &mut memo)
             .unwrap();
         assert!(cyclic_res.has_cycle);
         assert_eq!(cyclic_res.stack_bytes, (DEPTH as u64) * FRAME_BYTES);
@@ -4846,37 +5022,30 @@ mod tests {
             funcs.insert(k, v);
         }
         let graph = CallGraph::from_funcs(&funcs);
+        let partition = graph.compute_scc_partition();
 
         // Traversal order 1: A first, then B.
-        let mut depth = vec![None; graph.len()];
-        let mut local_best = vec![None; graph.len()];
         let mut memo = vec![None; graph.len()];
         let res_a = graph
-            .compute_worst_root("A", false, &mut depth, &mut local_best, &mut memo)
+            .compute_worst_root("A", false, &partition, &mut memo)
             .unwrap();
         assert_eq!(res_a.stack_bytes, 32 + 1024);
         assert!(res_a.has_cycle);
-        depth.fill(None);
-        local_best.fill(None);
         let res_b = graph
-            .compute_worst_root("B", false, &mut depth, &mut local_best, &mut memo)
+            .compute_worst_root("B", false, &partition, &mut memo)
             .unwrap();
         assert_eq!(res_b.stack_bytes, 64 + 32 + 1024);
         assert!(res_b.has_cycle);
 
         // Traversal order 2: B first, then A.
-        let mut depth = vec![None; graph.len()];
-        let mut local_best = vec![None; graph.len()];
         let mut memo = vec![None; graph.len()];
         let res_b2 = graph
-            .compute_worst_root("B", false, &mut depth, &mut local_best, &mut memo)
+            .compute_worst_root("B", false, &partition, &mut memo)
             .unwrap();
         assert_eq!(res_b2.stack_bytes, 64 + 32 + 1024);
         assert!(res_b2.has_cycle);
-        depth.fill(None);
-        local_best.fill(None);
         let res_a2 = graph
-            .compute_worst_root("A", false, &mut depth, &mut local_best, &mut memo)
+            .compute_worst_root("A", false, &partition, &mut memo)
             .unwrap();
         assert_eq!(res_a2.stack_bytes, 32 + 1024);
         assert!(res_a2.has_cycle);
@@ -4911,5 +5080,193 @@ mod tests {
             "duplicate static symbols must not collide: {:?}",
             report.functions.keys().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn test_cyclic_24_stage_diamond_linear_time() {
+        const STAGES: usize = 24;
+        const BASE_ADDR: u32 = 0x8000_0000;
+        const FUNC_SIZE: u32 = 12;
+
+        let total_funcs = STAGES * 3 + 1;
+        let leaf_idx = STAGES * 3;
+        let addr_of = |idx: usize| BASE_ADDR + (idx as u32) * FUNC_SIZE;
+
+        let mut names = Vec::with_capacity(total_funcs);
+        for s in 0..STAGES {
+            names.push(if s == 0 {
+                "rust_main".to_string()
+            } else {
+                format!("stage_{s:02}_entry")
+            });
+            names.push(format!("stage_{s:02}_heavy"));
+            names.push(format!("stage_{s:02}_light"));
+        }
+        names.push("leaf".to_string());
+
+        let mut eb = ElfBuilder::new(EM_TRICORE);
+        for (idx, name) in names.iter().enumerate() {
+            let pc = addr_of(idx);
+            let mut code = Vec::with_capacity(FUNC_SIZE as usize);
+            code.extend_from_slice(&[0x20, 200]);
+            if idx == leaf_idx {
+                // Back-edge from leaf to rust_main closes all 73 functions into one cyclic SCC.
+                code.extend_from_slice(&encode_tricore_call32(pc + 2, addr_of(0)));
+                code.extend_from_slice(&[0x00, 0x90, 0x00, 0x90, 0x00, 0x90]);
+                eb.add_stack_size(pc, 24);
+            } else {
+                let s = idx / 3;
+                let role = idx % 3;
+                match role {
+                    0 => {
+                        let heavy = addr_of(3 * s + 1);
+                        let light = addr_of(3 * s + 2);
+                        code.extend_from_slice(&encode_tricore_call32(pc + 2, heavy));
+                        code.extend_from_slice(&encode_tricore_call32(pc + 6, light));
+                    }
+                    1 | 2 => {
+                        let next = addr_of(if s + 1 < STAGES {
+                            3 * (s + 1)
+                        } else {
+                            leaf_idx
+                        });
+                        code.extend_from_slice(&encode_tricore_call32(pc + 2, next));
+                        code.extend_from_slice(&[0x00, 0x90, 0x00, 0x90]);
+                    }
+                    _ => unreachable!(),
+                }
+                code.extend_from_slice(&[0x00, 0x90]);
+                let frame_sz = match role {
+                    0 => 8u64,
+                    1 => 40u64,
+                    2 => 16u64,
+                    _ => unreachable!(),
+                };
+                eb.add_stack_size(pc, frame_sz);
+            }
+            eb.add_text_section_func(&format!(".text.{name}"), name, pc, &code);
+        }
+
+        let buf = eb.build();
+        let cfg = AnalyzerConfig {
+            entries: vec!["rust_main".to_string()],
+            ..AnalyzerConfig::default()
+        };
+        let start = std::time::Instant::now();
+        let report = analyze_elf_with_config(&buf, &cfg).unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(report.functions.len(), total_funcs);
+        assert_eq!(report.recursive_sccs.len(), 1);
+        assert_eq!(report.recursive_sccs[0].len(), total_funcs);
+        assert!(!report.strict_passed());
+
+        let entry = &report.entries[0];
+        assert_eq!(entry.entry, "rust_main");
+        assert!(entry.has_cycle);
+        assert!(entry.worst_stack_bytes >= (STAGES as u64) * (8 + 40));
+        assert!(entry.worst_csa_frames >= (STAGES as u64) * 2);
+        assert!(!entry.critical_chain.is_empty());
+        assert_eq!(entry.critical_chain[0], "rust_main");
+        assert!(
+            elapsed.as_millis() < 500,
+            "24-stage cyclic diamond took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn test_cyclic_scc_propagates_diagnostics_and_preserves_self_loop_csa() {
+        let mk_fn = |name: &str,
+                     frame: u64,
+                     source: StackSizeSource,
+                     indirect_calls: usize,
+                     callees: &[(&str, CallEdgeKind)]|
+         -> (String, FuncInfo) {
+            let direct_calls = callees
+                .iter()
+                .map(|&(c, kind)| CallEdge {
+                    target: c.to_string(),
+                    kind,
+                })
+                .collect();
+            (
+                name.to_string(),
+                FuncInfo {
+                    name: name.to_string(),
+                    addr: 0,
+                    size: 0,
+                    frame_bytes: frame,
+                    has_stack_size: source == StackSizeSource::Section,
+                    stack_size_source: source,
+                    has_svlcx: false,
+                    direct_calls,
+                    indirect_calls,
+                    indirect_call_sites: Vec::new(),
+                    bound_indirect_callees: BTreeSet::new(),
+                },
+            )
+        };
+
+        // Cyclic SCC {a, b} with exit b -> ext_dyn (Dynamic), a has unresolved indirect call,
+        // and self-loop node `self_rec` with an Fcall self-loop (lower CSA = 1).
+        let mut funcs = BTreeMap::new();
+        for (k, v) in [
+            mk_fn(
+                "a",
+                32,
+                StackSizeSource::Unknown,
+                1,
+                &[("b", CallEdgeKind::Call)],
+            ),
+            mk_fn(
+                "b",
+                64,
+                StackSizeSource::Section,
+                0,
+                &[("a", CallEdgeKind::Call), ("ext_dyn", CallEdgeKind::Call)],
+            ),
+            mk_fn("ext_dyn", 128, StackSizeSource::Dynamic, 0, &[]),
+            mk_fn(
+                "self_rec",
+                48,
+                StackSizeSource::Section,
+                0,
+                &[("self_rec", CallEdgeKind::FastCall)],
+            ),
+        ] {
+            funcs.insert(k, v);
+        }
+
+        let graph = CallGraph::from_funcs(&funcs);
+        let partition = graph.compute_scc_partition();
+        assert_eq!(partition.recursive_sccs.len(), 2);
+
+        let mut memo = vec![None; graph.len()];
+        let res_b = graph
+            .compute_worst_root("b", true, &partition, &mut memo)
+            .unwrap();
+        assert!(res_b.has_cycle);
+        assert!(res_b.unresolved_indirect);
+        assert!(res_b.has_unknown_frame);
+        assert!(res_b.has_dynamic_stack);
+        assert_eq!(res_b.stack_bytes, 64 + 128);
+
+        let res_a = graph
+            .compute_worst_root("a", true, &partition, &mut memo)
+            .unwrap();
+        assert!(res_a.has_cycle);
+        assert!(res_a.unresolved_indirect);
+        assert!(res_a.has_unknown_frame);
+        assert!(res_a.has_dynamic_stack);
+        assert_eq!(res_a.stack_bytes, 32 + 64 + 128);
+
+        let res_self = graph
+            .compute_worst_root("self_rec", true, &partition, &mut memo)
+            .unwrap();
+        assert!(res_self.has_cycle);
+        assert_eq!(res_self.stack_bytes, 48);
+        assert_eq!(res_self.upper_csa, 0);
+        assert_eq!(res_self.lower_csa, 1);
+        assert_eq!(res_self.chain, vec!["self_rec"]);
     }
 }
