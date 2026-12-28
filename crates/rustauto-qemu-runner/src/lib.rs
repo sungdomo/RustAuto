@@ -5,122 +5,13 @@ use rustauto_elf::{
     EM_TRICORE, build_minimal_exec_elf32, find_symbol_value_elf32, validate_for_arch,
 };
 use rustauto_targets::Architecture;
-use std::collections::hash_map::RandomState;
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::hash::{BuildHasher, Hasher};
+use rustauto_targets::temp_fs::{PrivateTempDir, write_private_file};
+use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
-const MAX_TEMP_DIR_ATTEMPTS: usize = 64;
-
-pub(crate) struct PrivateTempDir {
-    path: PathBuf,
-}
-
-impl PrivateTempDir {
-    pub(crate) fn new(prefix: &str) -> Result<Self, String> {
-        Self::new_in(&std::env::temp_dir(), prefix)
-    }
-
-    fn new_in(base_dir: &Path, prefix: &str) -> Result<Self, String> {
-        let pid = std::process::id();
-        let mut builder = DirBuilder::new();
-        builder.recursive(false);
-        #[cfg(unix)]
-        builder.mode(0o700);
-
-        for _ in 0..MAX_TEMP_DIR_ATTEMPTS {
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let rand_hex = random_hex_128(pid, seq);
-            let candidate = base_dir.join(format!("{prefix}-{pid}-{seq}-{rand_hex}"));
-            match builder.create(&candidate) {
-                Ok(()) => return Ok(Self { path: candidate }),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(format!(
-                        "failed to create private temp dir {}: {e}",
-                        candidate.display()
-                    ));
-                }
-            }
-        }
-
-        Err(format!(
-            "failed to create private temp dir under {} after {MAX_TEMP_DIR_ATTEMPTS} attempts: path collisions",
-            base_dir.display()
-        ))
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for PrivateTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn random_hex_128(pid: u32, seq: u64) -> String {
-    let mut bytes = [0u8; 16];
-    let filled_from_os = fill_os_random(&mut bytes);
-    if !filled_from_os {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let mut h1 = RandomState::new().build_hasher();
-        h1.write_u32(pid);
-        h1.write_u64(seq);
-        h1.write_u128(nanos);
-        let a = h1.finish();
-
-        let mut h2 = RandomState::new().build_hasher();
-        h2.write_u64(a);
-        h2.write_u64(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        let b = h2.finish();
-
-        bytes[..8].copy_from_slice(&a.to_le_bytes());
-        bytes[8..].copy_from_slice(&b.to_le_bytes());
-    }
-
-    let mut hex = String::with_capacity(32);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
-}
-
-#[cfg(unix)]
-fn fill_os_random(buf: &mut [u8]) -> bool {
-    use std::io::Read;
-    fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(buf))
-        .is_ok()
-}
-
-#[cfg(not(unix))]
-fn fill_os_random(_buf: &mut [u8]) -> bool {
-    false
-}
-
-pub(crate) fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts.open(path)?;
-    file.write_all(contents)
-}
+use std::time::{Duration, Instant};
 
 pub(crate) fn wait_child_with_timeout(
     child: &mut Child,
@@ -981,10 +872,9 @@ GPR D00: d0006ff4 00000000 0000beef";
     fn trace_log_tailer_reads_incrementally_without_rereading_and_enforces_cap() {
         use std::io::Write;
 
-        let pid = std::process::id();
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let log_path = std::env::temp_dir().join(format!("rustauto-tailer-test-{pid}-{seq}.log"));
-        let _ = fs::remove_file(&log_path);
+        let temp_dir =
+            PrivateTempDir::new("rustauto-tailer-test").expect("failed to create temp dir");
+        let log_path = temp_dir.path().join("trace.log");
 
         let mut tailer = TraceLogTailer::new(Some(0x8000_0c6e), 1024);
         // Draining before the file exists is a safe no-op.
@@ -1458,51 +1348,6 @@ GPR D00: d0006ff4 00000000 000000ff\n";
             "build/rustc/tricore_phase6_tc162_qemu.elf",
             0x8a77_54ae,
             1200,
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_private_temp_dir_mode_0700_and_drop_cleanup() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir_path = {
-            let temp_dir = PrivateTempDir::new("rustauto-mode-test")
-                .expect("failed to create private temp dir");
-            let path = temp_dir.path().to_path_buf();
-            assert!(
-                path.is_dir(),
-                "expected temp dir to exist: {}",
-                path.display()
-            );
-
-            let dir_mode = fs::metadata(&path)
-                .expect("failed to stat temp dir")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(dir_mode, 0o700, "expected mode 0o700, got {dir_mode:o}");
-
-            let file_path = path.join("payload.bin");
-            write_private_file(&file_path, b"hello").expect("failed to create private file");
-            let file_mode = fs::metadata(&file_path)
-                .expect("failed to stat private file")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(file_mode, 0o600, "expected mode 0o600, got {file_mode:o}");
-
-            let err = write_private_file(&file_path, b"overwrite")
-                .expect_err("create_new must reject pre-existing file");
-            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
-
-            path
-        };
-
-        assert!(
-            !dir_path.exists(),
-            "expected PrivateTempDir to be removed on drop: {}",
-            dir_path.display()
         );
     }
 

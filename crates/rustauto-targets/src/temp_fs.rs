@@ -1,0 +1,309 @@
+use std::collections::hash_map::RandomState;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+pub const MAX_TEMP_DIR_ATTEMPTS: usize = 64;
+
+#[derive(Debug)]
+pub struct PrivateTempDir {
+    path: PathBuf,
+}
+
+impl PrivateTempDir {
+    pub fn new(prefix: &str) -> Result<Self, String> {
+        Self::new_in(&std::env::temp_dir(), prefix)
+    }
+
+    pub fn new_in(base_dir: &Path, prefix: &str) -> Result<Self, String> {
+        let pid = std::process::id();
+        Self::new_in_with(base_dir, || {
+            let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let rand_hex = random_hex_128(pid, seq);
+            format!("{prefix}-{pid}-{seq}-{rand_hex}")
+        })
+    }
+
+    pub fn new_with_suffix(prefix: &str, suffix: &str) -> Result<Self, String> {
+        Self::new_in_with_suffix(&std::env::temp_dir(), prefix, suffix)
+    }
+
+    pub fn new_in_with_suffix(base_dir: &Path, prefix: &str, suffix: &str) -> Result<Self, String> {
+        let pid = std::process::id();
+        Self::new_in_with(base_dir, || {
+            let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let rand_hex = random_hex_128(pid, seq);
+            format!("{prefix}_{pid}_{seq}_{rand_hex}_{suffix}")
+        })
+    }
+
+    pub fn new_in_with<F>(base_dir: &Path, mut next_name: F) -> Result<Self, String>
+    where
+        F: FnMut() -> String,
+    {
+        let mut builder = DirBuilder::new();
+        builder.recursive(false);
+        #[cfg(unix)]
+        builder.mode(0o700);
+
+        for _ in 0..MAX_TEMP_DIR_ATTEMPTS {
+            let candidate = base_dir.join(next_name());
+            match builder.create(&candidate) {
+                Ok(()) => return Ok(Self { path: candidate }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(format!(
+                        "failed to create isolated temporary directory '{}': {err}",
+                        candidate.display()
+                    ));
+                }
+            }
+        }
+
+        Err(format!(
+            "failed to create isolated temporary directory under '{}' after {MAX_TEMP_DIR_ATTEMPTS} attempts: path collisions",
+            base_dir.display()
+        ))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn random_hex_128(pid: u32, seq: u64) -> String {
+    let mut bytes = [0u8; 16];
+    let filled_from_os = fill_os_random(&mut bytes);
+    if !filled_from_os {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut h1 = RandomState::new().build_hasher();
+        h1.write_u32(pid);
+        h1.write_u64(seq);
+        h1.write_u128(nanos);
+        let a = h1.finish();
+
+        let mut h2 = RandomState::new().build_hasher();
+        h2.write_u64(a);
+        h2.write_u64(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let b = h2.finish();
+
+        bytes[..8].copy_from_slice(&a.to_le_bytes());
+        bytes[8..].copy_from_slice(&b.to_le_bytes());
+    }
+
+    let mut hex = String::with_capacity(32);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+#[cfg(unix)]
+fn fill_os_random(buf: &mut [u8]) -> bool {
+    use std::io::Read;
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(buf))
+        .is_ok()
+}
+
+#[cfg(not(unix))]
+fn fill_os_random(_buf: &mut [u8]) -> bool {
+    false
+}
+
+pub fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(path)?;
+    file.write_all(contents)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn private_temp_dir_creates_private_0700_unique_dirs_and_cleans_up_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (path_a, path_b, path_prefixed) = {
+            let guard_a = PrivateTempDir::new_with_suffix("rustauto_self_test", "unit_private_a")
+                .expect("failed to create first isolated temp dir");
+            let guard_b = PrivateTempDir::new_with_suffix("rustauto_self_test", "unit_private_b")
+                .expect("failed to create second isolated temp dir");
+            let guard_prefixed =
+                PrivateTempDir::new("rustauto-qemu").expect("failed to create prefixed temp dir");
+
+            let path_a = guard_a.path().to_path_buf();
+            let path_b = guard_b.path().to_path_buf();
+            let path_prefixed = guard_prefixed.path().to_path_buf();
+            assert_ne!(path_a, path_b, "consecutive temp dirs must be distinct");
+            assert_ne!(path_a, path_prefixed);
+            assert_ne!(path_b, path_prefixed);
+
+            for (path, expected_stem) in [(&path_a, "unit_private_a"), (&path_b, "unit_private_b")]
+            {
+                assert!(path.is_dir(), "expected dir to exist: {}", path.display());
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .expect("temp dir name must be valid UTF-8");
+                assert!(
+                    name.starts_with("rustauto_self_test_") && name.ends_with(expected_stem),
+                    "unexpected temp dir name: {name}"
+                );
+                let mode = fs::metadata(path)
+                    .expect("failed to stat temp dir")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o700, "expected mode 0o700, got {mode:o}");
+            }
+
+            assert!(
+                path_prefixed.is_dir(),
+                "expected dir to exist: {}",
+                path_prefixed.display()
+            );
+            let prefixed_name = path_prefixed
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("temp dir name must be valid UTF-8");
+            assert!(
+                prefixed_name.starts_with("rustauto-qemu-"),
+                "unexpected prefixed temp dir name: {prefixed_name}"
+            );
+            let prefixed_mode = fs::metadata(&path_prefixed)
+                .expect("failed to stat prefixed temp dir")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                prefixed_mode, 0o700,
+                "expected mode 0o700, got {prefixed_mode:o}"
+            );
+
+            (path_a, path_b, path_prefixed)
+        };
+
+        assert!(
+            !path_a.exists(),
+            "expected PrivateTempDir to remove {} on drop",
+            path_a.display()
+        );
+        assert!(
+            !path_b.exists(),
+            "expected PrivateTempDir to remove {} on drop",
+            path_b.display()
+        );
+        assert!(
+            !path_prefixed.exists(),
+            "expected PrivateTempDir to remove {} on drop",
+            path_prefixed.display()
+        );
+    }
+
+    #[test]
+    fn private_temp_dir_retries_on_collision_without_modifying_existing_dir() {
+        let base = PrivateTempDir::new_with_suffix("rustauto_self_test", "collision_base")
+            .expect("failed to create base dir");
+        let existing_dir = base.path().join("colliding_dir");
+        fs::create_dir(&existing_dir).expect("failed to pre-create colliding dir");
+        let sentinel_file = existing_dir.join("sentinel.txt");
+        fs::write(&sentinel_file, b"keep-me").expect("failed to write sentinel");
+
+        let mut attempt = 0usize;
+        let guard = PrivateTempDir::new_in_with(base.path(), || {
+            attempt += 1;
+            if attempt == 1 {
+                "colliding_dir".to_string()
+            } else {
+                "fresh_dir".to_string()
+            }
+        })
+        .expect("PrivateTempDir should retry past AlreadyExists");
+
+        assert_eq!(attempt, 2);
+        assert_eq!(guard.path(), base.path().join("fresh_dir"));
+        assert!(guard.path().is_dir());
+        assert_eq!(
+            fs::read(&sentinel_file).expect("pre-existing sentinel must remain intact"),
+            b"keep-me"
+        );
+        drop(guard);
+
+        let mut exhausted_attempts = 0usize;
+        let err = PrivateTempDir::new_in_with(base.path(), || {
+            exhausted_attempts += 1;
+            "colliding_dir".to_string()
+        })
+        .expect_err("exhausting all collision attempts must fail");
+        assert_eq!(exhausted_attempts, MAX_TEMP_DIR_ATTEMPTS);
+        assert!(
+            err.contains("path collisions"),
+            "expected collision error, got: {err}"
+        );
+        assert_eq!(
+            fs::read(&sentinel_file).expect("sentinel must remain intact after collision failure"),
+            b"keep-me"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_file_enforces_0600_and_rejects_existing_files_and_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = PrivateTempDir::new_with_suffix("rustauto_self_test", "private_file_test")
+            .expect("failed to create temp dir");
+        let file_path = dir.path().join("smoke.rs");
+        write_private_file(&file_path, b"fn main() {}\n")
+            .expect("write_private_file should create new file");
+
+        let mode = fs::metadata(&file_path)
+            .expect("failed to stat private file")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "expected mode 0o600, got {mode:o}");
+
+        let dup_err = write_private_file(&file_path, b"overwrite")
+            .expect_err("write_private_file must reject existing file");
+        assert_eq!(dup_err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&file_path).unwrap(), b"fn main() {}\n");
+
+        let canary_path = dir.path().join("canary.txt");
+        write_private_file(&canary_path, b"CANARY-UNTOUCHED\n")
+            .expect("failed to write canary file");
+        let symlink_path = dir.path().join("nostd_smoke.rs");
+        symlink(&canary_path, &symlink_path).expect("failed to create symlink");
+
+        let sym_err = write_private_file(&symlink_path, b"malicious-overwrite")
+            .expect_err("write_private_file must refuse to follow symlink");
+        assert_eq!(sym_err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read(&canary_path).unwrap(),
+            b"CANARY-UNTOUCHED\n",
+            "symlink target must not be overwritten"
+        );
+    }
+}

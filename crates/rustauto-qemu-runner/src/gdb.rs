@@ -1,7 +1,8 @@
-use crate::{PrivateTempDir, wait_child_with_timeout, write_private_file};
+use crate::wait_child_with_timeout;
 use rustauto_elf::{PT_LOAD, find_symbol_value_elf32, parse_elf32, validate_for_arch};
 use rustauto_targets::Architecture;
 use rustauto_targets::self_test::is_executable_file;
+use rustauto_targets::temp_fs::{PrivateTempDir, write_private_file};
 use std::env;
 use std::fs;
 use std::io::Read;
