@@ -381,6 +381,42 @@ rustauto-stack-analyzer <elf32> [OPTIONS]
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |
 
+### JSON Configuration Manifest (`--config <file.json>`)
+
+The JSON manifest root must be an object containing any subset of the seven supported keys below. Unknown keys and type mismatches are rejected with exit code `1`.
+
+| Key | JSON Type | Description | CLI / ELF Precedence |
+| :--- | :--- | :--- | :--- |
+| `entries` | `string[]` | Entry-point symbol names to analyze | Merged with repeatable `--entry <sym>` flags |
+| `isrs` | `{"symbol": string, "priority": u32}[]` | Interrupt service routines and numeric preemption priorities | Merged with repeatable `--isr <sym>:<prio>` flags |
+| `indirect_calls` | `{"<caller>[@offset]": string[]}` | Allowed target callees for indirect call sites (optional `@offset` in decimal or `0x` hex) | Merged with `--indirect-calls <file>` |
+| `stack_overrides` | `{"<symbol>": u64}` | Manual worst-case frame size in bytes (e.g., for hand-written assembly or dynamic `alloca`) | Config-only override; takes precedence over `.stack_sizes` and disassembly |
+| `max_stack` | `u64 \| null` | Maximum allowed stack usage in bytes | Overridden by `--max-stack`; overrides ELF `.stack` / `__STACK_BEGIN`..`__STACK_END` budget |
+| `max_csa` | `u64 \| null` | Maximum allowed TriCore CSA frames | Overridden by `--max-csa`; overrides ELF `.csa` / `__CSA_BEGIN`..`__CSA_END` budget |
+| `strict` | `boolean` | Fail on recursion, unresolved indirect calls, unknown frames, or dynamic stack allocations | Overridden by `--strict` or `--no-strict` |
+
+Example `stack-budget.json`:
+
+```json
+{
+  "entries": ["_start", "main_loop"],
+  "isrs": [
+    { "symbol": "can_rx_isr", "priority": 10 },
+    { "symbol": "timer_isr", "priority": 20 }
+  ],
+  "indirect_calls": {
+    "dispatch_cmd": ["handler_a", "handler_b"],
+    "driver_poll@0x14": ["can_poll"]
+  },
+  "stack_overrides": {
+    "asm_context_switch": 64
+  },
+  "max_stack": 2048,
+  "max_csa": 16,
+  "strict": true
+}
+```
+
 ### Exit Codes
 
 | Code | Meaning |

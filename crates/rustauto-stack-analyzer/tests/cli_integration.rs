@@ -45,6 +45,21 @@ fn test_cli_help_prints_to_stdout_and_exits_zero() {
         assert!(stdout.contains("--strict"), "stdout={stdout}");
         assert!(stdout.contains("--csv"), "stdout={stdout}");
         assert!(stdout.contains("--sarif"), "stdout={stdout}");
+        assert!(stdout.contains("Config schema"), "stdout={stdout}");
+        for key in [
+            "entries",
+            "isrs",
+            "indirect_calls",
+            "stack_overrides",
+            "max_stack",
+            "max_csa",
+            "strict",
+        ] {
+            assert!(
+                stdout.contains(key),
+                "expected config key '{key}' in --help output:\n{stdout}"
+            );
+        }
         assert!(stdout.lines().count() > 5, "expected multi-line help");
     }
 }
@@ -180,18 +195,30 @@ fn test_cli_strict_failure_names_recursive_sccs_and_unresolved_indirect_callers(
     let stderr = String::from_utf8_lossy(&out.stderr);
 
     assert!(
-        stdout.contains("recursive_scc=rec_a -> rec_b -> rec_a"),
+        stdout.contains("Recursive call cycles (1):"),
         "stdout={stdout}"
     );
     assert!(
-        stdout.contains("unresolved_indirect_caller=dispatch_fn"),
+        stdout.contains("rec_a -> rec_b -> rec_a"),
         "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("Unresolved indirect callers (1): dispatch_fn"),
+        "stdout={stdout}"
+    );
+    assert!(
+        !stdout.contains("recursive_scc="),
+        "expected plain-language label instead of raw recursive_scc=, stdout={stdout}"
     );
     assert!(
         stderr.contains("rec_a -> rec_b -> rec_a"),
         "stderr={stderr}"
     );
     assert!(stderr.contains("dispatch_fn"), "stderr={stderr}");
+    assert!(
+        stderr.contains(r#"{"indirect_calls": {"dispatch_fn": ["<callee>"]}}"#),
+        "expected JSON indirect_calls hint in stderr, got: {stderr}"
+    );
 }
 
 #[test]
@@ -253,6 +280,10 @@ fn cli_strict_rejects_unknown_and_prints_symbol() {
         stderr.contains("rust_main"),
         "expected offending symbol name in stderr, got: {stderr}"
     );
+    assert!(
+        stderr.contains(r#"{"stack_overrides": {"rust_main": 64}}"#),
+        "expected JSON stack_overrides hint in stderr, got: {stderr}"
+    );
 }
 
 #[test]
@@ -280,6 +311,10 @@ fn cli_strict_rejects_dynamic_rh850_unless_overridden() {
     assert!(
         stderr.contains("dyn_worker"),
         "expected dyn_worker in stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains(r#"{"stack_overrides": {"dyn_worker": 64}}"#),
+        "expected JSON stack_overrides hint in stderr, got: {stderr}"
     );
 
     fs::write(
@@ -548,5 +583,152 @@ fn cli_multicore_split_ustack_istack_and_bounded_recursion() {
     assert!(
         rec_stdout.contains("\"worst_stack_bytes\": 128"),
         "stdout={rec_stdout}"
+    );
+}
+
+#[test]
+fn test_cli_config_unknown_key_and_type_mismatch_diagnostics() {
+    let elf = build_tricore_elf(&[("rust_main", &[0x20, 16, 0x00, 0x90])]);
+    let elf_path = temp_file_path("cfg_diag", "elf");
+    let bad_key_path = temp_file_path("cfg_bad_key", "json");
+    let bad_type_path = temp_file_path("cfg_bad_type", "json");
+    fs::write(&elf_path, &elf).unwrap();
+    fs::write(&bad_key_path, r#"{"unknown_field": true}"#).unwrap();
+    fs::write(&bad_type_path, r#"{"max_stack": "2048"}"#).unwrap();
+
+    let out_key = Command::new(bin_path())
+        .arg(&elf_path)
+        .arg("--config")
+        .arg(&bad_key_path)
+        .output()
+        .unwrap();
+    let out_type = Command::new(bin_path())
+        .arg(&elf_path)
+        .arg("--config")
+        .arg(&bad_type_path)
+        .output()
+        .unwrap();
+
+    let _ = fs::remove_file(&elf_path);
+    let _ = fs::remove_file(&bad_key_path);
+    let _ = fs::remove_file(&bad_type_path);
+
+    assert_eq!(out_key.status.code(), Some(1));
+    let key_stderr = String::from_utf8_lossy(&out_key.stderr);
+    assert!(
+        key_stderr.contains("unknown config key 'unknown_field'"),
+        "stderr={key_stderr}"
+    );
+    for key in [
+        "entries",
+        "isrs",
+        "indirect_calls",
+        "stack_overrides",
+        "max_stack",
+        "max_csa",
+        "strict",
+    ] {
+        assert!(
+            key_stderr.contains(key),
+            "expected valid key '{key}' in stderr={key_stderr}"
+        );
+    }
+
+    assert_eq!(out_type.status.code(), Some(1));
+    let type_stderr = String::from_utf8_lossy(&out_type.stderr);
+    assert!(
+        !type_stderr.contains("unknown config key"),
+        "stderr={type_stderr}"
+    );
+    assert!(
+        type_stderr
+            .contains("config 'max_stack' must be a non-negative integer or null (got string)"),
+        "stderr={type_stderr}"
+    );
+}
+
+#[test]
+fn test_cli_formatted_summary_output_with_and_without_budgets() {
+    let elf = build_tricore_elf(&[
+        ("rust_main", &[0x20, 64, 0x00, 0x90]),
+        ("isr_low", &[0x20, 32, 0x00, 0x90]),
+    ]);
+    let elf_path = temp_file_path("summary_fmt", "elf");
+    fs::write(&elf_path, &elf).unwrap();
+
+    // No budgets configured: prints (budget: none) and omits [PASS]/[FAIL].
+    let out_none = Command::new(bin_path())
+        .arg(&elf_path)
+        .arg("--entry")
+        .arg("rust_main")
+        .arg("--isr")
+        .arg("isr_low:2")
+        .output()
+        .unwrap();
+    assert_eq!(out_none.status.code(), Some(0));
+    let stdout_none = String::from_utf8_lossy(&out_none.stdout);
+    assert!(
+        stdout_none.contains("rustauto-stack-analyzer: tricore"),
+        "stdout={stdout_none}"
+    );
+    assert!(stdout_none.contains("Summary:"), "stdout={stdout_none}");
+    assert!(
+        stdout_none.contains("System worst stack: 96 B (budget: none)"),
+        "stdout={stdout_none}"
+    );
+    assert!(
+        stdout_none.contains("System worst CSA:   1 frame (budget: none)"),
+        "stdout={stdout_none}"
+    );
+    assert!(stdout_none.contains("Entries:"), "stdout={stdout_none}");
+    assert!(stdout_none.contains("ISRs:"), "stdout={stdout_none}");
+    assert!(
+        stdout_none.contains("Issues:\n  none"),
+        "stdout={stdout_none}"
+    );
+    assert!(!stdout_none.contains("[PASS]"), "stdout={stdout_none}");
+    assert!(!stdout_none.contains("[FAIL]"), "stdout={stdout_none}");
+
+    // Budgets passing: prints [PASS].
+    let out_pass = Command::new(bin_path())
+        .arg(&elf_path)
+        .arg("--entry")
+        .arg("rust_main")
+        .arg("--isr")
+        .arg("isr_low:2")
+        .arg("--max-stack")
+        .arg("256")
+        .arg("--max-csa")
+        .arg("4")
+        .output()
+        .unwrap();
+    assert_eq!(out_pass.status.code(), Some(0));
+    let stdout_pass = String::from_utf8_lossy(&out_pass.stdout);
+    assert!(
+        stdout_pass.contains("System worst stack: 96 B / 256 B [PASS]"),
+        "stdout={stdout_pass}"
+    );
+    assert!(
+        stdout_pass.contains("System worst CSA:   1 frame / 4 frames [PASS]"),
+        "stdout={stdout_pass}"
+    );
+
+    // Budget failing: prints [FAIL] and exits 1.
+    let out_fail = Command::new(bin_path())
+        .arg(&elf_path)
+        .arg("--entry")
+        .arg("rust_main")
+        .arg("--isr")
+        .arg("isr_low:2")
+        .arg("--max-stack")
+        .arg("64")
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&elf_path);
+    assert_eq!(out_fail.status.code(), Some(1));
+    let stdout_fail = String::from_utf8_lossy(&out_fail.stdout);
+    assert!(
+        stdout_fail.contains("System worst stack: 96 B / 64 B [FAIL]"),
+        "stdout={stdout_fail}"
     );
 }

@@ -2576,6 +2576,17 @@ fn parse_isr_spec_json(item: &JsonValue, ctx: &str) -> Result<(IsrSpec, Option<V
     ))
 }
 
+fn json_type_name(v: &JsonValue) -> &'static str {
+    match v {
+        JsonValue::Null => "null",
+        JsonValue::Bool(_) => "boolean",
+        JsonValue::Number(_) => "number",
+        JsonValue::Float(_) => "float",
+        JsonValue::String(_) => "string",
+        JsonValue::Array(_) => "array",
+        JsonValue::Object(_) => "object",
+    }
+}
 /// Parse a zero-dependency JSON analyzer configuration manifest.
 pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
     let root = parse_json(input)?;
@@ -2585,8 +2596,14 @@ pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
 
     let mut cfg = AnalyzerConfig::default();
     for (k, v) in obj {
-        match (k.as_str(), v) {
-            ("entries", JsonValue::Array(arr)) => {
+        match k.as_str() {
+            "entries" => {
+                let JsonValue::Array(arr) = v else {
+                    return Err(format!(
+                        "config 'entries' must be an array of strings (got {})",
+                        json_type_name(&v)
+                    ));
+                };
                 for item in arr {
                     let JsonValue::String(s) = item else {
                         return Err("config 'entries' elements must be strings".to_string());
@@ -2594,7 +2611,13 @@ pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
                     cfg.entries.push(s);
                 }
             }
-            ("isrs", JsonValue::Array(arr)) => {
+            "isrs" => {
+                let JsonValue::Array(arr) = v else {
+                    return Err(format!(
+                        "config 'isrs' must be an array of {{\"symbol\", \"priority\"}} objects (got {})",
+                        json_type_name(&v)
+                    ));
+                };
                 for item in arr {
                     let (spec, bound_cores) = parse_isr_spec_json(&item, "config 'isrs'")?;
                     if let Some(cores) = bound_cores {
@@ -2606,7 +2629,13 @@ pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
                     cfg.isrs.push(spec);
                 }
             }
-            ("indirect_calls", JsonValue::Object(map)) => {
+            "indirect_calls" => {
+                let JsonValue::Object(map) = v else {
+                    return Err(format!(
+                        "config 'indirect_calls' must be an object mapping caller to string array (got {})",
+                        json_type_name(&v)
+                    ));
+                };
                 for (caller, callees) in map {
                     let JsonValue::Array(arr) = callees else {
                         return Err(format!(
@@ -2622,7 +2651,13 @@ pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
                     }
                 }
             }
-            ("stack_overrides", JsonValue::Object(map)) => {
+            "stack_overrides" => {
+                let JsonValue::Object(map) = v else {
+                    return Err(format!(
+                        "config 'stack_overrides' must be an object mapping symbol to non-negative integer bytes (got {})",
+                        json_type_name(&v)
+                    ));
+                };
                 for (sym, bytes) in map {
                     let Some(b) = bytes.as_u64() else {
                         return Err(format!(
@@ -2632,7 +2667,13 @@ pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
                     cfg.stack_overrides.insert(sym, b);
                 }
             }
-            ("recursion_bounds", JsonValue::Object(map)) => {
+            "recursion_bounds" => {
+                let JsonValue::Object(map) = v else {
+                    return Err(format!(
+                        "config 'recursion_bounds' must be an object mapping symbol to positive integer depth (got {})",
+                        json_type_name(&v)
+                    ));
+                };
                 for (sym, depth_val) in map {
                     let Some(d) = depth_val.as_u64() else {
                         return Err(format!(
@@ -2649,7 +2690,13 @@ pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
                     cfg.recursion_bounds.insert(sym, depth_u32);
                 }
             }
-            ("isr_cores", JsonValue::Object(map)) => {
+            "isr_cores" => {
+                let JsonValue::Object(map) = v else {
+                    return Err(format!(
+                        "config 'isr_cores' must be an object mapping ISR symbol to core id or array (got {})",
+                        json_type_name(&v)
+                    ));
+                };
                 for (sym, core_val) in map {
                     let cores = parse_core_list_json(&core_val, &format!("isr_cores['{sym}']"))?;
                     let entry = cfg.isr_cores.entry(sym).or_default();
@@ -2658,7 +2705,13 @@ pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
                     entry.dedup();
                 }
             }
-            ("cores", JsonValue::Object(map)) => {
+            "cores" => {
+                let JsonValue::Object(map) = v else {
+                    return Err(format!(
+                        "config 'cores' must be an object mapping core id to core config object (got {})",
+                        json_type_name(&v)
+                    ));
+                };
                 for (core_key, core_val) in map {
                     let core_id = parse_core_id_str(&core_key)?;
                     let JsonValue::Object(co) = core_val else {
@@ -2733,22 +2786,52 @@ pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
                     }
                 }
             }
-            ("max_stack", val @ JsonValue::Number(_)) => {
-                let Some(b) = val.as_u64() else {
-                    return Err("config 'max_stack' must be a non-negative integer".to_string());
+            "max_stack" => match v {
+                val @ JsonValue::Number(_) => {
+                    let Some(b) = val.as_u64() else {
+                        return Err("config 'max_stack' must be a non-negative integer".to_string());
+                    };
+                    cfg.max_stack = Some(b);
+                }
+                JsonValue::Null => cfg.max_stack = None,
+                other => {
+                    return Err(format!(
+                        "config 'max_stack' must be a non-negative integer or null (got {})",
+                        json_type_name(&other)
+                    ));
+                }
+            },
+            "max_csa" => match v {
+                val @ JsonValue::Number(_) => {
+                    let Some(c) = val.as_u64() else {
+                        return Err("config 'max_csa' must be a non-negative integer".to_string());
+                    };
+                    cfg.max_csa = Some(c);
+                }
+                JsonValue::Null => cfg.max_csa = None,
+                other => {
+                    return Err(format!(
+                        "config 'max_csa' must be a non-negative integer or null (got {})",
+                        json_type_name(&other)
+                    ));
+                }
+            },
+            "strict" => {
+                let JsonValue::Bool(b) = v else {
+                    return Err(format!(
+                        "config 'strict' must be a boolean (got {})",
+                        json_type_name(&v)
+                    ));
                 };
-                cfg.max_stack = Some(b);
+                cfg.strict = b;
             }
-            ("max_stack", JsonValue::Null) => cfg.max_stack = None,
-            ("max_csa", val @ JsonValue::Number(_)) => {
-                let Some(c) = val.as_u64() else {
-                    return Err("config 'max_csa' must be a non-negative integer".to_string());
-                };
-                cfg.max_csa = Some(c);
+            other => {
+                return Err(format!(
+                    "unknown config key '{other}'; valid keys are: \
+                     entries, isrs, indirect_calls, stack_overrides, recursion_bounds, isr_cores, \
+                     cores, max_stack, max_csa, strict"
+                ));
             }
-            ("max_csa", JsonValue::Null) => cfg.max_csa = None,
-            ("strict", JsonValue::Bool(b)) => cfg.strict = b,
-            (other, _) => return Err(format!("unknown or invalid config key '{other}'")),
         }
     }
     Ok(cfg)
@@ -5830,6 +5913,60 @@ mod tests {
         assert!(parse_config_json(r#"{"stack_overrides": {"fn_a": -16}}"#).is_err());
         assert!(parse_config_json(r#"{"max_stack": -64}"#).is_err());
         assert!(parse_config_json(r#"{"max_csa": -2}"#).is_err());
+    }
+
+    #[test]
+    fn test_parse_config_json_unknown_key_and_type_mismatch_errors() {
+        let err = parse_config_json(r#"{"bogus_key": 1}"#).unwrap_err();
+        assert!(err.contains("unknown config key 'bogus_key'"), "err={err}");
+        for key in [
+            "entries",
+            "isrs",
+            "indirect_calls",
+            "stack_overrides",
+            "max_stack",
+            "max_csa",
+            "strict",
+        ] {
+            assert!(err.contains(key), "expected '{key}' in err={err}");
+        }
+
+        let cases = [
+            (
+                r#"{"entries": "rust_main"}"#,
+                "entries",
+                "array",
+                "got string",
+            ),
+            (r#"{"isrs": {}}"#, "isrs", "array", "got object"),
+            (
+                r#"{"indirect_calls": []}"#,
+                "indirect_calls",
+                "object",
+                "got array",
+            ),
+            (
+                r#"{"stack_overrides": 128}"#,
+                "stack_overrides",
+                "object",
+                "got number",
+            ),
+            (
+                r#"{"max_stack": "2048"}"#,
+                "max_stack",
+                "integer",
+                "got string",
+            ),
+            (r#"{"max_csa": true}"#, "max_csa", "integer", "got boolean"),
+            (r#"{"strict": "yes"}"#, "strict", "boolean", "got string"),
+        ];
+        for (input, key, expected_type, actual_type) in cases {
+            let err = parse_config_json(input).unwrap_err();
+            assert!(!err.contains("unknown config key"), "err={err}");
+            assert!(err.contains(key), "err={err}");
+            assert!(err.contains(expected_type), "err={err}");
+            assert!(err.contains(actual_type), "err={err}");
+        }
     }
 
     fn build_synthetic_tricore_elf() -> Vec<u8> {
