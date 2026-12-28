@@ -21,14 +21,21 @@ typedef struct {
   int32_t MaxNumUpBuffers;
   int32_t MaxNumDownBuffers;
   HostRttUp aUp[1];
+  HostRttUp aDown[1];
 } HostRttCb;
 
 extern HostRttCb _SEGGER_RTT;
 extern volatile uint32_t _rustauto_rtt_dropped;
 extern int _rustauto_putc(int c);
 extern size_t _rustauto_write(const char *buf, size_t len);
+extern int _rustauto_getc(void);
+extern size_t _rustauto_read(char *buf, size_t len);
 extern int ra_putchar(int c);
 extern int ra_puts(const char *s);
+extern int ra_getchar(void);
+typedef struct _rustauto_file RaFile;
+extern RaFile *const ra_stdin;
+extern char *ra_fgets(char *buf, int size, RaFile *stream);
 extern int ra_printf(const char *fmt, ...);
 extern int ra_vprintf(const char *fmt, va_list ap);
 extern void ra_assert_fail(const char *expr, const char *file, int line, const char *func);
@@ -73,10 +80,14 @@ static int call_vprintf(const char *fmt, ...) {
 static void test_rtt_header_and_printf(void) {
   assert(memcmp(_SEGGER_RTT.acID, "SEGGER RTT\0\0\0\0\0\0", 16) == 0);
   assert(_SEGGER_RTT.MaxNumUpBuffers == 1);
-  assert(_SEGGER_RTT.MaxNumDownBuffers == 0);
+  assert(_SEGGER_RTT.MaxNumDownBuffers == 1);
   assert(_SEGGER_RTT.aUp[0].SizeOfBuffer == 1024u);
   assert(_SEGGER_RTT.aUp[0].pBuffer != NULL);
   assert(strcmp(_SEGGER_RTT.aUp[0].sName, "Terminal") == 0);
+  assert(_SEGGER_RTT.aDown[0].SizeOfBuffer == 256u);
+  assert(_SEGGER_RTT.aDown[0].pBuffer != NULL);
+  assert(strcmp(_SEGGER_RTT.aDown[0].sName, "Terminal") == 0);
+  assert(_SEGGER_RTT.aDown[0].Flags == 0u);
 
   int n1 = ra_printf("demo=%d hex=0x%x ", 42, 0x2au);
   assert(n1 == 17);
@@ -313,6 +324,87 @@ static void test_rustauto_write_concurrent_chunk_integrity(void) {
   pthread_barrier_destroy(&end_barrier);
 }
 
+static size_t feed_rtt_down(const char *src, size_t len) {
+  HostRttUp *down = &_SEGGER_RTT.aDown[0];
+  uint32_t size = down->SizeOfBuffer;
+  uint32_t wr = down->WrOff;
+  uint32_t rd = down->RdOff;
+  size_t pushed = 0u;
+  while (pushed < len) {
+    uint32_t next_wr = (wr + 1u < size) ? (wr + 1u) : 0u;
+    if (next_wr == rd)
+      break;
+    down->pBuffer[wr] = src[pushed++];
+    wr = next_wr;
+  }
+  down->WrOff = wr;
+  return pushed;
+}
+
+static void test_rtt_down_getc_read_and_fgets(void) {
+  HostRttUp *down = &_SEGGER_RTT.aDown[0];
+  const uint32_t size = down->SizeOfBuffer;
+  down->WrOff = 0u;
+  down->RdOff = 0u;
+
+  /* Empty down buffer is non-blocking and returns EOF / 0 / NULL. */
+  assert(_rustauto_getc() == EOF);
+  assert(ra_getchar() == EOF);
+  char buf[64];
+  assert(_rustauto_read(buf, sizeof(buf)) == 0u);
+  assert(_rustauto_read(NULL, 8u) == 0u);
+  assert(_rustauto_read(buf, 0u) == 0u);
+  assert(ra_fgets(buf, (int)sizeof(buf), ra_stdin) == NULL);
+
+  /* Basic getchar / _rustauto_getc. */
+  assert(feed_rtt_down("Hi!", 3u) == 3u);
+  assert(ra_getchar() == 'H');
+  assert(_rustauto_getc() == 'i');
+  assert(ra_getchar() == '!');
+  assert(ra_getchar() == EOF);
+  assert(down->RdOff == 3u);
+  assert(down->WrOff == 3u);
+
+  /* Wraparound _rustauto_read across the end of the ring buffer. */
+  down->RdOff = size - 4u;
+  down->WrOff = size - 4u;
+  const char *msg = "0123456789ABCDEF";
+  assert(feed_rtt_down(msg, 16u) == 16u);
+  assert(down->WrOff == 12u);
+  memset(buf, 0, sizeof(buf));
+  assert(_rustauto_read(buf, 10u) == 10u);
+  assert(memcmp(buf, "0123456789", 10u) == 0);
+  assert(down->RdOff == 6u);
+  assert(_rustauto_read(buf, 32u) == 6u);
+  assert(memcmp(buf, "ABCDEF", 6u) == 0);
+  assert(down->RdOff == 12u);
+  assert(_rustauto_read(buf, 4u) == 0u);
+
+  /* fgets reads lines through '\n', stops at size-1, and handles EOF. */
+  down->RdOff = 0u;
+  down->WrOff = 0u;
+  assert(feed_rtt_down("cmd1\ncmd2", 9u) == 9u);
+  assert(ra_fgets(buf, (int)sizeof(buf), ra_stdin) == buf);
+  assert(strcmp(buf, "cmd1\n") == 0);
+  assert(ra_fgets(buf, 4, ra_stdin) == buf);
+  assert(strcmp(buf, "cmd") == 0);
+  assert(ra_fgets(buf, (int)sizeof(buf), ra_stdin) == buf);
+  assert(strcmp(buf, "2") == 0);
+  assert(ra_fgets(buf, (int)sizeof(buf), ra_stdin) == NULL);
+  assert(ra_fgets(buf, 1, ra_stdin) == buf);
+  assert(buf[0] == '\0');
+  assert(ra_fgets(buf, 0, ra_stdin) == NULL);
+  assert(ra_fgets(NULL, 8, ra_stdin) == NULL);
+
+  /* Corrupted host WrOff >= size must not be mutated and returns EOF / 0. */
+  down->RdOff = 0u;
+  down->WrOff = size + 5u;
+  assert(_rustauto_getc() == EOF);
+  assert(_rustauto_read(buf, 4u) == 0u);
+  assert(down->WrOff == size + 5u);
+  down->WrOff = 0u;
+}
+
 int main(void) {
   test_rtt_header_and_printf();
   test_rtt_nonblocking_skip_on_full();
@@ -320,6 +412,7 @@ int main(void) {
   test_rustauto_write_parity_with_putc();
   test_vprintf_and_puts_batched();
   test_rustauto_write_concurrent_chunk_integrity();
+  test_rtt_down_getc_read_and_fgets();
   printf("stdio_rtt_test: PASS\n");
   return 0;
 }

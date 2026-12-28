@@ -436,23 +436,35 @@ int printf(const char *fmt, ...) {
 #if defined(__TRICORE__) || defined(__RH850__)
 #if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(SEGGER_RTT_BUFFER_UP) == 24u, "SEGGER_RTT_BUFFER_UP must be 24 bytes on 32-bit targets");
-_Static_assert(sizeof(SEGGER_RTT_CB) == 48u, "SEGGER_RTT_CB must be 48 bytes on 32-bit targets");
+_Static_assert(sizeof(SEGGER_RTT_BUFFER_DOWN) == 24u, "SEGGER_RTT_BUFFER_DOWN must be 24 bytes on 32-bit targets");
+_Static_assert(sizeof(SEGGER_RTT_CB) == 72u, "SEGGER_RTT_CB must be 72 bytes on 32-bit targets");
 #endif
 #endif
 
 static char g_rtt_up_buf[RUSTAUTO_RTT_BUFFER_SIZE];
+static char g_rtt_down_buf[RUSTAUTO_RTT_DOWN_BUFFER_SIZE];
 static rustauto_spinlock_t g_rtt_lock = RUSTAUTO_SPINLOCK_INIT;
 volatile uint32_t _rustauto_rtt_dropped = 0u;
 
 SEGGER_RTT_CB _SEGGER_RTT = {
     {'S', 'E', 'G', 'G', 'E', 'R', ' ', 'R', 'T', 'T', 0, 0, 0, 0, 0, 0},
     1,
-    0,
+    1,
     {
         {
             "Terminal",
             g_rtt_up_buf,
             (uint32_t)sizeof(g_rtt_up_buf),
+            0u,
+            0u,
+            0u,
+        },
+    },
+    {
+        {
+            "Terminal",
+            g_rtt_down_buf,
+            (uint32_t)sizeof(g_rtt_down_buf),
             0u,
             0u,
             0u,
@@ -575,4 +587,123 @@ int puts(const char *s) {
   if (_rustauto_write(&nl, 1u) < 1u)
     return EOF;
   return '\n';
+}
+
+static int rtt_getc_default(void) {
+  int result = EOF;
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_rtt_lock);
+
+  SEGGER_RTT_BUFFER_DOWN *down = &_SEGGER_RTT.aDown[0];
+  uint32_t size = down->SizeOfBuffer;
+  if (size > 1u && down->pBuffer != NULL) {
+    uint32_t wr = __atomic_load_n(&down->WrOff, __ATOMIC_ACQUIRE);
+    uint32_t rd = __atomic_load_n(&down->RdOff, __ATOMIC_RELAXED);
+    if (rd >= size)
+      rd = 0u;
+    /* Host owns WrOff; treat out-of-range WrOff or empty buffer as non-blocking EOF. */
+    if (wr < size && rd != wr) {
+      unsigned char byte = (unsigned char)down->pBuffer[rd];
+      uint32_t next_rd = rd + 1u;
+      if (next_rd >= size)
+        next_rd = 0u;
+      __atomic_store_n(&down->RdOff, next_rd, __ATOMIC_RELEASE);
+      result = (int)byte;
+    }
+  }
+
+  rustauto_spin_unlock_irqrestore(&g_rtt_lock, irq_state);
+  return result;
+}
+
+__attribute__((weak, alias("rtt_getc_default"))) int _rustauto_getc(void);
+
+/* Opaque volatile pointers prevent compiler optimization or LTO from folding the weak check. */
+static int (*const volatile g_rtt_getc_cur)(void) = _rustauto_getc;
+static int (*const volatile g_rtt_getc_def)(void) = rtt_getc_default;
+
+static inline int rustauto_getc_is_overridden(void) {
+  return g_rtt_getc_cur != g_rtt_getc_def;
+}
+
+__attribute__((weak)) size_t _rustauto_read(char *buf, size_t len) {
+  if (!buf || len == 0u)
+    return 0u;
+
+  if (rustauto_getc_is_overridden()) {
+    size_t n = 0u;
+    for (; n < len; ++n) {
+      int ch = _rustauto_getc();
+      if (ch == EOF)
+        break;
+      buf[n] = (char)(unsigned char)ch;
+    }
+    return n;
+  }
+
+  size_t read_count = 0u;
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_rtt_lock);
+
+  SEGGER_RTT_BUFFER_DOWN *down = &_SEGGER_RTT.aDown[0];
+  uint32_t size = down->SizeOfBuffer;
+  if (size > 1u && down->pBuffer != NULL) {
+    uint32_t wr = __atomic_load_n(&down->WrOff, __ATOMIC_ACQUIRE);
+    uint32_t rd = __atomic_load_n(&down->RdOff, __ATOMIC_RELAXED);
+    if (rd >= size)
+      rd = 0u;
+    if (wr < size && rd != wr) {
+      uint32_t avail = (wr >= rd) ? (wr - rd) : (size - rd + wr);
+      uint32_t n = (len < (size_t)avail) ? (uint32_t)len : avail;
+      if (n > 0u) {
+        uint32_t tail = size - rd;
+        uint32_t first = (n < tail) ? n : tail;
+        memcpy(buf, down->pBuffer + rd, first);
+        uint32_t second = n - first;
+        if (second > 0u)
+          memcpy(buf + first, down->pBuffer, second);
+
+        uint32_t new_rd = rd + n;
+        if (new_rd >= size)
+          new_rd -= size;
+        __atomic_store_n(&down->RdOff, new_rd, __ATOMIC_RELEASE);
+        read_count = (size_t)n;
+      }
+    }
+  }
+
+  rustauto_spin_unlock_irqrestore(&g_rtt_lock, irq_state);
+  return read_count;
+}
+
+struct _rustauto_file {
+  int fd;
+};
+
+static struct _rustauto_file g_stdin_file = {0};
+FILE *const stdin = &g_stdin_file;
+
+int getchar(void) { return _rustauto_getc(); }
+
+char *fgets(char *buf, int size, FILE *stream) {
+  if (!buf || size <= 0)
+    return NULL;
+  if (stream != NULL && stream != stdin)
+    return NULL;
+  if (size == 1) {
+    buf[0] = '\0';
+    return buf;
+  }
+
+  int i = 0;
+  while (i + 1 < size) {
+    int ch = _rustauto_getc();
+    if (ch == EOF)
+      break;
+    buf[i++] = (char)(unsigned char)ch;
+    if (ch == '\n')
+      break;
+  }
+  if (i == 0)
+    return NULL;
+  buf[i] = '\0';
+  return buf;
 }

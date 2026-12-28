@@ -6,5 +6,6 @@ using ::size_t; using ::va_list;
 using ::vsnprintf; using ::snprintf; using ::vsprintf; using ::sprintf;
 using ::vprintf; using ::printf;
 using ::putchar; using ::puts;
+using ::FILE; using ::stdin; using ::getchar; using ::fgets;
 }
 #endif

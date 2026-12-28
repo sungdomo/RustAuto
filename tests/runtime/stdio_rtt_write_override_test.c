@@ -17,6 +17,7 @@ typedef struct {
   int32_t MaxNumUpBuffers;
   int32_t MaxNumDownBuffers;
   HostRttUp aUp[1];
+  HostRttUp aDown[1];
 } HostRttCb;
 
 extern HostRttCb _SEGGER_RTT;
