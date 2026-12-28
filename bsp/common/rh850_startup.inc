@@ -2,6 +2,7 @@
  *
  * Included by:
  *   - bsp/rh850-u2x/start.s
+ *   - bsp/rh850-u2x/start_ram.s
  *   - runtime/c/crt/rh850_crt0.s
  */
 

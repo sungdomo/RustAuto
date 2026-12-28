@@ -9,18 +9,29 @@ MEMORY
 
 ENTRY(_start)
 
-PROVIDE(__CSA_SIZE   = 8K);  /* Must be a multiple of 64 bytes */
-PROVIDE(__STACK_SIZE = 16K);
-PROVIDE(__HEAP_SIZE  = 16K);
+PROVIDE(__CSA_SIZE     = 8K);  /* Must be a multiple of 64 bytes */
+PROVIDE(__STACK_SIZE   = 16K);
+PROVIDE(__HEAP_SIZE    = 16K);
+PROVIDE(__ISTACK0_SIZE = 4K);
 
 SECTIONS
 {
+  .traptab_tc0 : ALIGN(256)
+  {
+    __TRAPTAB_CPU0 = .;
+    KEEP(*(.traptab_tc0 .traptab*))
+  } > PFLASH0
+
+  .inttab_tc0 : ALIGN(8192)
+  {
+    __INTTAB_CPU0 = .;
+    KEEP(*(.inttab_tc0 .inttab*))
+  } > PFLASH0
+
   .text : ALIGN(4)
   {
     KEEP(*(.boot.bmhd))
     KEEP(*(.text._start))
-    KEEP(*(.inttab*))
-    KEEP(*(.traptab*))
     *(.text .text.*)
     . = ALIGN(4);
   } > PFLASH0
@@ -73,7 +84,6 @@ SECTIONS
     LONG(0);
     PROVIDE_HIDDEN(__eh_frame_end = .);
   } > PFLASH0
-
   /* Linker-generated startup clear & copy tables (iLLD/TASKING tuple layout) */
   .clear_sec : ALIGN(4)
   {
@@ -206,6 +216,14 @@ SECTIONS
     . += __HEAP_SIZE;
     . = ALIGN(8);
     __HEAP_END = .;
+  } > DSPR0
+
+  .istack (NOLOAD) : ALIGN(8)
+  {
+    __ISTACK0_END = .;
+    . += __ISTACK0_SIZE;
+    . = ALIGN(8);
+    __ISTACK0 = .;
   } > DSPR0
 
   .stack (NOLOAD) : ALIGN(8)

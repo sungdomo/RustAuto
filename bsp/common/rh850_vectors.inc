@@ -8,6 +8,8 @@
  * All 31 non-reset vector handlers and _default_exception_handler are declared
  * .weak so C, C++17, and Rust applications can override any individual slot or
  * the catch-all _default_exception_handler without editing startup assembly.
+ * Each default stub loads its unique vector slot ID (1..31, matching offsets
+ * 0x010..0x1F0) into r10 before branching to _default_exception_handler.
  */
 
 	.section .vectortable,"ax",@progbits
@@ -112,36 +114,157 @@ _reset_vector:
 
 	.p2align 2
 _syserr_handler:
+	mov 1, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _hvtrap_handler:
+	mov 2, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _fetrap_handler:
+	mov 3, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _trap0_handler:
+	mov 4, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _trap1_handler:
+	mov 5, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _rie_handler:
+	mov 6, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _fpe_handler:
+	mov 7, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _ucpop_handler:
+	mov 8, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _mip_handler:
+	mov 9, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _pie_handler:
+	mov 10, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _rfu_0b0_handler:
+	mov 11, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _mae_handler:
+	mov 12, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _rfu_0d0_handler:
+	mov 13, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _fenmi_handler:
+	mov 14, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _feint_handler:
+	mov 15, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint0_handler:
+	mov 16, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint1_handler:
+	mov 17, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint2_handler:
+	mov 18, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint3_handler:
+	mov 19, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint4_handler:
+	mov 20, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint5_handler:
+	mov 21, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint6_handler:
+	mov 22, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint7_handler:
+	mov 23, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint8_handler:
+	mov 24, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint9_handler:
+	mov 25, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint10_handler:
+	mov 26, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint11_handler:
+	mov 27, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint12_handler:
+	mov 28, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint13_handler:
+	mov 29, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint14_handler:
+	mov 30, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint15_handler:
+	mov 31, r10
 	jr _default_exception_handler
 
 	.p2align 2

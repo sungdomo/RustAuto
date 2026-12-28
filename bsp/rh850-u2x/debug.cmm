@@ -32,14 +32,22 @@ Data.Set D:0xFDE00000++0x3F %Long 0x0
 ; Load RAM-only ELF into CLUSTER_RAM / LOCAL_RAM (strictly zero Code Flash writes)
 Data.LOAD.Elf "&elf"
 
-; Set breakpoints on entry and _halt
+; Set breakpoints on entry, _halt, and default exception handler
 IF sYmbol.EXIST(rust_main)
 (
   Break.Set rust_main /Program
 )
+ELSE IF sYmbol.EXIST(_rust_main)
+(
+  Break.Set _rust_main /Program
+)
 IF sYmbol.EXIST(_halt)
 (
   Break.Set _halt /Program
+)
+IF sYmbol.EXIST(_default_exception_handler)
+(
+  Break.Set _default_exception_handler /Program
 )
 
 ; Open source, RH850 registers (r0..r31, PSW), call stack, HIL_MAILBOX, and RTT console views

@@ -2,7 +2,9 @@
  *
  * Included by:
  *   - bsp/tricore-tc3xx/start.s (emits .traptab_tc0)
+ *   - bsp/tricore-tc3xx/start_qemu.s (emits .traptab_tc0)
  *   - bsp/tricore-tc4xx/start.s (with .set TRICORE_TC18, 1; emits .traptab_tc0 and .hvtab_tc0)
+ *   - bsp/tricore-tc4xx/start_ram.s (with .set TRICORE_TC18, 1; emits .traptab_tc0 and .hvtab_tc0)
  *
  * All 8 trap class handlers and _default_trap_handler (plus the 8 TC1.8
  * hypervisor trap class handlers and _default_hv_trap_handler) are declared

@@ -30,3 +30,29 @@ end
 document rustauto-mailbox
 Dump the 128-byte TC4xx RAM-only HIL mailbox in DSPR0 (0x70030000).
 end
+
+define rustauto-rtt
+  printf "=== SEGGER RTT Console (_SEGGER_RTT) ===\n"
+  set $rtt_cb = (unsigned int *)&_SEGGER_RTT
+  set $rtt_buf = *(unsigned int *)($rtt_cb + 7)
+  set $rtt_size = *(unsigned int *)($rtt_cb + 8)
+  set $rtt_wr = *(unsigned int *)($rtt_cb + 9)
+  set $rtt_rd = *(unsigned int *)($rtt_cb + 10)
+  printf "CB=0x%08x buf=0x%08x size=%u wr=%u rd=%u\n", (unsigned int)$rtt_cb, $rtt_buf, $rtt_size, $rtt_wr, $rtt_rd
+  if $rtt_size > 0 && $rtt_wr != $rtt_rd
+    if $rtt_wr > $rtt_rd
+      printf "%.*s\n", ($rtt_wr - $rtt_rd), (const char *)($rtt_buf + $rtt_rd)
+    else
+      printf "%.*s", ($rtt_size - $rtt_rd), (const char *)($rtt_buf + $rtt_rd)
+      if $rtt_wr > 0
+        printf "%.*s", $rtt_wr, (const char *)$rtt_buf
+      end
+      printf "\n"
+    end
+  else
+    printf "(empty)\n"
+  end
+end
+document rustauto-rtt
+Inspect and dump buffered target console output from the _SEGGER_RTT ring buffer.
+end

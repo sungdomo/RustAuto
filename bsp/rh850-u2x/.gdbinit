@@ -15,13 +15,14 @@ target remote localhost:2331
 
 break rust_main
 break _halt
+break _default_exception_handler
 
 define rustauto-regs
   printf "=== RH850 Key Registers ===\n"
-  info registers r3 r4 r5 r10 r30 r31 pc psw
+  info registers r3 r4 r5 r10 r30 r31 pc psw eiic feic eipc fepc
 end
 document rustauto-regs
-Inspect RH850 stack (r3/sp), gp (r4), tp (r5), return (r10), ep (r30), lp (r31), pc, and psw.
+Inspect RH850 stack (r3/sp), gp (r4), tp (r5), return/vector ID (r10), ep (r30), lp (r31), pc, psw, and exception cause/PC registers (eiic, feic, eipc, fepc).
 end
 
 define rustauto-mailbox
