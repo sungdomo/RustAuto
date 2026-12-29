@@ -6,6 +6,29 @@
 
 static int fail(int code) { return code; }
 
+static int check_tm_eq(const struct tm *tm, int year, int mon, int mday,
+                       int hour, int min, int sec, int wday, int yday) {
+  return tm && tm->tm_year == year - 1900 && tm->tm_mon == mon &&
+         tm->tm_mday == mday && tm->tm_hour == hour && tm->tm_min == min &&
+         tm->tm_sec == sec && tm->tm_wday == wday && tm->tm_yday == yday &&
+         tm->tm_isdst == 0;
+}
+
+static struct tm make_tm(int year, int mon, int mday, int hour, int min,
+                         int sec) {
+  struct tm t;
+  t.tm_year = year - 1900;
+  t.tm_mon = mon;
+  t.tm_mday = mday;
+  t.tm_hour = hour;
+  t.tm_min = min;
+  t.tm_sec = sec;
+  t.tm_wday = -1;
+  t.tm_yday = -1;
+  t.tm_isdst = -1;
+  return t;
+}
+
 int main(void) {
   /* <time.h> */
   clock_t c0 = clock();
@@ -32,6 +55,139 @@ int main(void) {
   if (!rt || rt->tm_year != 126 || rt->tm_mon != 0 || rt->tm_mday != 15 ||
       rt->tm_hour != 12 || rt->tm_min != 30 || rt->tm_sec != 45)
     return fail(5);
+
+  /* Null pointer handling */
+  if (gmtime(NULL) != NULL || mktime(NULL) != (time_t)-1)
+    return fail(17);
+
+  /* Unix epoch 1970-01-01 00:00:00 (Thursday) */
+  t = make_tm(1970, 0, 1, 0, 0, 0);
+  epoch = mktime(&t);
+  if (epoch != (time_t)0 || !check_tm_eq(&t, 1970, 0, 1, 0, 0, 0, 4, 0))
+    return fail(18);
+  rt = gmtime(&epoch);
+  if (!check_tm_eq(rt, 1970, 0, 1, 0, 0, 0, 4, 0))
+    return fail(19);
+
+  /* Leap days: 2000-02-29 (400-year leap), 2024-02-29, 2400-02-29 */
+  t = make_tm(2000, 1, 29, 0, 0, 0);
+  epoch = mktime(&t);
+  if (epoch != (time_t)951782400LL ||
+      !check_tm_eq(&t, 2000, 1, 29, 0, 0, 0, 2, 59))
+    return fail(20);
+  epoch += 86400LL;
+  rt = gmtime(&epoch);
+  if (!check_tm_eq(rt, 2000, 2, 1, 0, 0, 0, 3, 60))
+    return fail(21);
+
+  t = make_tm(2024, 1, 29, 23, 59, 59);
+  epoch = mktime(&t);
+  if (epoch != (time_t)1709251199LL ||
+      !check_tm_eq(&t, 2024, 1, 29, 23, 59, 59, 4, 59))
+    return fail(22);
+
+  t = make_tm(2400, 1, 29, 12, 0, 0);
+  epoch = mktime(&t);
+  rt = gmtime(&epoch);
+  if (!check_tm_eq(&t, 2400, 1, 29, 12, 0, 0, 2, 59) ||
+      !check_tm_eq(rt, 2400, 1, 29, 12, 0, 0, 2, 59))
+    return fail(23);
+
+  /* Century non-leap boundaries: 1900 and 2100 (Feb 28 + 1 day == Mar 1) */
+  t = make_tm(1900, 1, 28, 0, 0, 0);
+  epoch = mktime(&t);
+  if (epoch != (time_t)-2203977600LL ||
+      !check_tm_eq(&t, 1900, 1, 28, 0, 0, 0, 3, 58))
+    return fail(24);
+  epoch += 86400LL;
+  rt = gmtime(&epoch);
+  if (!check_tm_eq(rt, 1900, 2, 1, 0, 0, 0, 4, 59))
+    return fail(25);
+
+  t = make_tm(2100, 1, 28, 0, 0, 0);
+  epoch = mktime(&t);
+  if (epoch != (time_t)4107456000LL ||
+      !check_tm_eq(&t, 2100, 1, 28, 0, 0, 0, 0, 58))
+    return fail(26);
+  epoch += 86400LL;
+  rt = gmtime(&epoch);
+  if (!check_tm_eq(rt, 2100, 2, 1, 0, 0, 0, 1, 59))
+    return fail(27);
+
+  /* Negative pre-1970 timestamps */
+  epoch = (time_t)-1LL;
+  rt = gmtime(&epoch);
+  if (!check_tm_eq(rt, 1969, 11, 31, 23, 59, 59, 3, 364))
+    return fail(28);
+  t = *rt;
+  if (mktime(&t) != (time_t)-1LL)
+    return fail(29);
+
+  epoch = (time_t)-86400LL;
+  rt = gmtime(&epoch);
+  if (!check_tm_eq(rt, 1969, 11, 31, 0, 0, 0, 3, 364))
+    return fail(30);
+
+  t = make_tm(1968, 1, 29, 6, 7, 8);
+  epoch = mktime(&t);
+  rt = gmtime(&epoch);
+  if (epoch != (time_t)-58038772LL ||
+      !check_tm_eq(&t, 1968, 1, 29, 6, 7, 8, 4, 59) ||
+      !check_tm_eq(rt, 1968, 1, 29, 6, 7, 8, 4, 59))
+    return fail(31);
+
+  /* Out-of-range tm_mon and denormalized fields */
+  t = make_tm(2026, -1, 15, 0, 0, 0);
+  epoch = mktime(&t);
+  if (!check_tm_eq(&t, 2025, 11, 15, 0, 0, 0, 1, 348))
+    return fail(32);
+
+  t = make_tm(2026, -13, 1, 0, 0, 0);
+  epoch = mktime(&t);
+  if (!check_tm_eq(&t, 2024, 11, 1, 0, 0, 0, 0, 335))
+    return fail(33);
+
+  t = make_tm(2026, 25, 1, 0, 0, 0);
+  epoch = mktime(&t);
+  if (!check_tm_eq(&t, 2028, 1, 1, 0, 0, 0, 2, 31))
+    return fail(34);
+
+  t = make_tm(2026, 12000, 1, 0, 0, 0);
+  epoch = mktime(&t);
+  if (!check_tm_eq(&t, 3026, 0, 1, 0, 0, 0, 0, 0))
+    return fail(35);
+
+  t = make_tm(2026, -12000, 1, 0, 0, 0);
+  epoch = mktime(&t);
+  if (!check_tm_eq(&t, 1026, 0, 1, 0, 0, 0, 0, 0))
+    return fail(36);
+
+  t = make_tm(2024, 1, 30, 25, 61, 61);
+  epoch = mktime(&t);
+  if (!check_tm_eq(&t, 2024, 2, 2, 2, 2, 1, 6, 61))
+    return fail(37);
+
+  /* Far-future years: 10,000 and 1,000,000 */
+  t = make_tm(10000, 5, 15, 10, 20, 30);
+  epoch = mktime(&t);
+  rt = gmtime(&epoch);
+  if (!check_tm_eq(&t, 10000, 5, 15, 10, 20, 30, 4, 166) ||
+      !check_tm_eq(rt, 10000, 5, 15, 10, 20, 30, 4, 166))
+    return fail(38);
+
+  t = make_tm(1000000, 1, 29, 0, 0, 0);
+  epoch = mktime(&t);
+  rt = gmtime(&epoch);
+  if (!check_tm_eq(&t, 1000000, 1, 29, 0, 0, 0, 2, 59) ||
+      !check_tm_eq(rt, 1000000, 1, 29, 0, 0, 0, 2, 59))
+    return fail(39);
+
+  t = make_tm(1000000, 11, 31, 23, 59, 59);
+  epoch = mktime(&t);
+  rt = gmtime(&epoch);
+  if (!check_tm_eq(&t, 1000000, 11, 31, 23, 59, 59, 0, 365) ||
+      !check_tm_eq(rt, 1000000, 11, 31, 23, 59, 59, 0, 365))
+    return fail(40);
 
   /* <fenv.h> */
   if (fegetround() != FE_TONEAREST)
