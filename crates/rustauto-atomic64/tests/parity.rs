@@ -57,7 +57,7 @@ macro_rules! define_parity_suite {
                 }
                 assert_eq!(a.load(Ordering::SeqCst), 0x0000_0005_0000_0040);
 
-                // fetch_add / fetch_sub / bitwise / fetch_max / fetch_min / fetch_update
+                // fetch_add / fetch_sub / bitwise / fetch_max / fetch_min / try_update
                 assert_eq!(
                     a.fetch_add(0x0000_0001_0000_0004, Ordering::Relaxed),
                     0x0000_0005_0000_0040
@@ -92,13 +92,13 @@ macro_rules! define_parity_suite {
                 assert_eq!(a.load(Ordering::Acquire), 42);
 
                 assert_eq!(
-                    a.fetch_update(Ordering::SeqCst, Ordering::Acquire, |v| {
+                    a.try_update(Ordering::SeqCst, Ordering::Acquire, |v| {
                         if v < 10 { Some(v + 1) } else { None }
                     }),
                     Err(42)
                 );
                 assert_eq!(
-                    a.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |v| Some(v * 2)),
+                    a.try_update(Ordering::AcqRel, Ordering::Relaxed, |v| Some(v * 2)),
                     Ok(42)
                 );
 
@@ -163,14 +163,14 @@ macro_rules! define_parity_suite {
                 assert_eq!(a.fetch_nand(0xFF, Ordering::Relaxed), 0xAA);
                 assert_eq!(a.load(Ordering::Acquire), !0xAA);
 
-                // fetch_update
+                // try_update
                 a.store(-5, Ordering::Release);
                 assert_eq!(
-                    a.fetch_update(Ordering::SeqCst, Ordering::Acquire, |_| None),
+                    a.try_update(Ordering::SeqCst, Ordering::Acquire, |_| None),
                     Err(-5)
                 );
                 assert_eq!(
-                    a.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |v| Some(v - 10)),
+                    a.try_update(Ordering::AcqRel, Ordering::Relaxed, |v| Some(v - 10)),
                     Ok(-5)
                 );
 

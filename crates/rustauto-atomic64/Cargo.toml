@@ -7,3 +7,6 @@ description = "Interrupt-disabled 64-bit atomic runtime shim (__atomic_*_8) for 
 
 [lib]
 crate-type = ["rlib"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_arch, values("tricore", "rh850"))'] }

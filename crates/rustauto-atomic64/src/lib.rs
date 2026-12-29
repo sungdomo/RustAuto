@@ -702,7 +702,7 @@ macro_rules! impl_atomic64 {
             /// Panics if `fetch_order` is [`Ordering::Release`] or
             /// [`Ordering::AcqRel`].
             #[inline]
-            pub fn fetch_update<F>(
+            pub fn try_update<F>(
                 &self,
                 set_order: Ordering,
                 fetch_order: Ordering,
@@ -719,6 +719,29 @@ macro_rules! impl_atomic64 {
                     }
                 }
                 Err(prev)
+            }
+
+            /// Fetches the value, and applies a function to it that returns an optional
+            /// new value. Returns `Ok(previous)` if the update succeeded, or
+            /// `Err(latest)` if `f` returned `None`.
+            ///
+            /// Retained for backward compatibility; delegates to
+            #[doc = concat!("[`", stringify!($name), "::try_update`].")]
+            ///
+            /// # Panics
+            /// Panics if `fetch_order` is [`Ordering::Release`] or
+            /// [`Ordering::AcqRel`].
+            #[inline]
+            pub fn fetch_update<F>(
+                &self,
+                set_order: Ordering,
+                fetch_order: Ordering,
+                f: F,
+            ) -> Result<$int_ty, $int_ty>
+            where
+                F: FnMut($int_ty) -> Option<$int_ty>,
+            {
+                self.try_update(set_order, fetch_order, f)
             }
         }
 

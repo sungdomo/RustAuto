@@ -48,7 +48,7 @@ pre-commit run --all-files
 `make lint` runs the exact checks enforced by the `lint` job in `.github/workflows/rustauto-ci.yml`:
 
 1. `make fmt-check` (`cargo fmt --all -- --check` plus the 8 standalone `Cargo.toml` manifests)
-2. `cargo clippy --workspace --all-targets -- -D warnings`
+2. `cargo clippy --workspace --all-targets -- -D warnings` and `cargo clippy --manifest-path crates/rustauto-atomic64/Cargo.toml --all-targets -- -D warnings`
 3. `ruff check --select E4,E7,E9,F scripts/ tests/`
 4. `shellcheck scripts/*.sh examples/cargo-c-ffi-demo/build-native.sh`
 5. `python3 scripts/check-hygiene.py` (trailing whitespace, EOF newlines excluding `patches/` and `tests/mcdc/target/`, and YAML validation)
