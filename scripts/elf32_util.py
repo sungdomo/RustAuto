@@ -15,6 +15,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import sys
 import zlib
@@ -281,8 +282,8 @@ class Elf32:
                 )
         return segs
 
-    def _read_symtab(self, sym_sh: SectionHeader) -> list[tuple[str, int, int, int]]:
-        """Decode all entries in a single SHT_SYMTAB section, preserving positional indices."""
+    def _read_symtab_full(self, sym_sh: SectionHeader) -> list[tuple[str, int, int, int, int]]:
+        """Decode all entries in a single SHT_SYMTAB section including st_shndx."""
         shdrs = self.section_headers()
         if (
             sym_sh.sh_type != SHT_SYMTAB
@@ -292,13 +293,13 @@ class Elf32:
             return []
         str_sh = shdrs[sym_sh.sh_link]
         strtab = self.data[str_sh.sh_offset : str_sh.sh_offset + str_sh.sh_size]
-        entries: list[tuple[str, int, int, int]] = []
+        entries: list[tuple[str, int, int, int, int]] = []
         sec_end = sym_sh.sh_offset + sym_sh.sh_size
         limit = min(sec_end, len(self.data))
         for pos in range(sym_sh.sh_offset, limit, sym_sh.sh_entsize):
             if pos + sym_sh.sh_entsize > limit:
                 break
-            st_name, st_value, st_size, st_info, _st_other, _st_shndx = (
+            st_name, st_value, st_size, st_info, _st_other, st_shndx = (
                 struct.unpack_from("<IIIBBH", self.data, pos)
             )
             name = ""
@@ -306,8 +307,39 @@ class Elf32:
                 end = strtab.find(b"\x00", st_name)
                 if end != -1:
                     name = strtab[st_name:end].decode("utf-8", errors="ignore")
-            entries.append((name, st_value, st_size, st_info >> 4))
+            entries.append((name, st_value, st_size, st_info >> 4, st_shndx))
         return entries
+
+    def _read_symtab(self, sym_sh: SectionHeader) -> list[tuple[str, int, int, int]]:
+        """Decode all entries in a single SHT_SYMTAB section, preserving positional indices."""
+        return [
+            (name, st_value, st_size, st_bind)
+            for name, st_value, st_size, st_bind, _st_shndx in self._read_symtab_full(sym_sh)
+        ]
+
+    def symbol_entries(
+        self,
+        names: Iterable[str] | None = None,
+        *,
+        predicate: Callable[[str], bool] | None = None,
+    ) -> list[tuple[str, int, int, int, str]]:
+        """Return matching SHT_SYMTAB entries as (name, st_value, st_size, st_bind, section_name)."""
+        shdrs = self.section_headers()
+        wanted = set(names) if names is not None else None
+        results: list[tuple[str, int, int, int, str]] = []
+        for sh in shdrs:
+            if sh.sh_type != SHT_SYMTAB:
+                continue
+            for name, st_value, st_size, st_bind, st_shndx in self._read_symtab_full(sh):
+                if not name:
+                    continue
+                if wanted is not None and name not in wanted:
+                    continue
+                if predicate is not None and not predicate(name):
+                    continue
+                sec_name = shdrs[st_shndx].name if 0 < st_shndx < len(shdrs) else ""
+                results.append((name, st_value, st_size, st_bind, sec_name))
+        return results
 
     def _iter_symtab(self) -> Iterable[tuple[str, int, int, int]]:
         for sh in self.section_headers():
@@ -965,6 +997,55 @@ def _cmd_check_size(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_check_symbol(args: argparse.Namespace) -> int:
+    if not args.symbol and not args.pattern:
+        raise ValueError("Specify --symbol NAME or --pattern REGEX")
+    if args.symbol and args.pattern:
+        raise ValueError("Specify only one of --symbol or --pattern")
+
+    windows = [_parse_range_arg(r) for r in (args.range or [])]
+    if args.min is None and args.max is None and not windows and not args.section:
+        raise ValueError("Specify at least one constraint (--min, --max, --range, or --section)")
+
+    elf = parse_elf32(args.elf, expected_machine=args.machine)
+    if args.symbol:
+        matches = elf.symbol_entries(names=[args.symbol])
+        query = args.symbol
+    else:
+        regex = re.compile(args.pattern)
+        matches = elf.symbol_entries(predicate=lambda n: regex.search(n) is not None)
+        query = f"/{args.pattern}/"
+
+    if not matches:
+        raise RuntimeError(f"No symbol matching {query} found in {args.elf}")
+
+    for name, addr, size, _bind, sec_name in matches:
+        end = addr + size
+        if args.section is not None and sec_name != args.section:
+            raise RuntimeError(
+                f"Symbol {name} @ 0x{addr:08x} in {args.elf} is in section "
+                f"{sec_name!r}, expected {args.section!r}"
+            )
+        if args.min is not None and addr < args.min:
+            raise RuntimeError(
+                f"Symbol {name} @ 0x{addr:08x} in {args.elf} is below minimum 0x{args.min:08x}"
+            )
+        if args.max is not None and end > args.max:
+            raise RuntimeError(
+                f"Symbol {name} [0x{addr:08x}..0x{end:08x}) in {args.elf} exceeds maximum 0x{args.max:08x}"
+            )
+        if windows and not in_ram(addr, size, windows):
+            allowed = ", ".join(f"0x{lo:08x}..0x{hi:08x}" for lo, hi in windows)
+            raise RuntimeError(
+                f"Symbol {name} [0x{addr:08x}..0x{end:08x}) in {args.elf} is outside allowed ranges: {allowed}"
+            )
+        print(
+            f"[check-symbol] OK: {name} @ 0x{addr:08x} ({size}B, section={sec_name or '<none>'}) in {args.elf}"
+        )
+
+    return 0
+
+
 def _cmd_patch_crc(args: argparse.Namespace) -> int:
     elf_path = Path(args.elf)
     manifest_path = Path(args.manifest)
@@ -1084,6 +1165,48 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Report one or more LABEL:SMALL:LARGE .text* size pairs without failing",
     )
     p_sz.set_defaults(func=_cmd_check_size)
+
+    p_sym = sub.add_parser(
+        "check-symbol",
+        help="Verify matching ELF32 symbol(s) lie within an address range and/or section",
+    )
+    p_sym.add_argument("elf", help="Path to ELF32 binary")
+    p_sym.add_argument("--symbol", default=None, help="Exact symbol name to inspect")
+    p_sym.add_argument(
+        "--pattern",
+        default=None,
+        help="Regular expression matching one or more symbol names",
+    )
+    p_sym.add_argument(
+        "--min",
+        type=_parse_int,
+        default=None,
+        help="Minimum allowed symbol address (inclusive)",
+    )
+    p_sym.add_argument(
+        "--max",
+        type=_parse_int,
+        default=None,
+        help="Maximum allowed symbol end address (exclusive)",
+    )
+    p_sym.add_argument(
+        "--range",
+        action="append",
+        metavar="LO:HI",
+        help="Allowed address window [LO, HI) in hex or decimal",
+    )
+    p_sym.add_argument(
+        "--section",
+        default=None,
+        help="Required ELF section name containing the symbol (e.g. .shared_bss)",
+    )
+    p_sym.add_argument(
+        "--machine",
+        type=_parse_int,
+        default=None,
+        help="Optional expected ELF e_machine value",
+    )
+    p_sym.set_defaults(func=_cmd_check_symbol)
 
     p_crc = sub.add_parser(
         "patch-crc",

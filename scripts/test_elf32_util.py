@@ -29,7 +29,12 @@ def build_synthetic_elf32(
     magic: bytes = elf32_util.ELF_MAGIC,
     segments: list[tuple[int, int, bytes, int]] | None = None,
     sections: list[tuple[str, int, bytes]] | None = None,
-    symbols: list[tuple[str, int, int] | tuple[str, int, int, int]] | None = None,
+    symbols: list[
+        tuple[str, int, int]
+        | tuple[str, int, int, int]
+        | tuple[str, int, int, int, int]
+    ]
+    | None = None,
     relocations: list[tuple[str, int, bytes, int]] | None = None,
 ) -> bytes:
     """Build a minimal valid (or intentionally malformed) ELF32 binary.
@@ -88,17 +93,21 @@ def build_synthetic_elf32(
         strtab = bytearray(b"\x00")
         symtab = bytearray(b"\x00" * 16)  # STN_UNDEF
         for sym_entry in symbols:
-            if len(sym_entry) == 4:
+            if len(sym_entry) == 5:
+                sym_name, st_value, st_size, st_info, st_shndx = sym_entry
+            elif len(sym_entry) == 4:
                 sym_name, st_value, st_size, st_info = sym_entry
+                st_shndx = 1
             else:
                 sym_name, st_value, st_size = sym_entry
                 st_info = 0x12
+                st_shndx = 1
             if sym_name:
                 st_name = len(strtab)
                 strtab.extend(sym_name.encode("utf-8") + b"\x00")
             else:
                 st_name = 0
-            symtab.extend(struct.pack("<IIIBBH", st_name, st_value, st_size, st_info, 0, 1))
+            symtab.extend(struct.pack("<IIIBBH", st_name, st_value, st_size, st_info, 0, st_shndx))
 
         strtab_idx = len(sh_entries)
         strtab_off = cursor
@@ -1862,6 +1871,101 @@ class TestElf32CrcPatching(unittest.TestCase):
             3.0,
             msg=f"Expected >=3x hoisted parsing speedup (per_entry={per_entry_s:.4f}s, batched={batched_s:.4f}s)",
         )
+
+
+class TestCheckSymbol(unittest.TestCase):
+    def test_rh850_atomic64_locks_in_cluster_ram_passes(self) -> None:
+        raw = build_synthetic_elf32(
+            e_machine=elf32_util.EM_V800,
+            e_entry=0x00000000,
+            sections=[
+                (".bss", 8, b""),
+                (".shared_bss", 8, b""),
+            ],
+            symbols=[
+                ("_ZN17rustauto_atomic645LOCKS17h0123456789abcdefE", 0xFE000000, 64, 0x01, 2),
+            ],
+        )
+        with tempfile.TemporaryDirectory(prefix="rustauto-check-sym-") as td:
+            elf_path = Path(td) / "rh850_ok.elf"
+            elf_path.write_bytes(raw)
+            rc = elf32_util.main(
+                [
+                    "check-symbol",
+                    str(elf_path),
+                    "--pattern",
+                    r"rustauto_atomic64.*LOCKS",
+                    "--min",
+                    "0xFE000000",
+                    "--range",
+                    "0xFE000000:0xFE060000",
+                    "--section",
+                    ".shared_bss",
+                    "--machine",
+                    str(elf32_util.EM_V800),
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+    def test_rh850_atomic64_locks_in_local_ram_fails(self) -> None:
+        raw = build_synthetic_elf32(
+            e_machine=elf32_util.EM_V800,
+            e_entry=0x00000000,
+            sections=[
+                (".bss", 8, b""),
+                (".shared_bss", 8, b""),
+            ],
+            symbols=[
+                ("_ZN17rustauto_atomic645LOCKS17h0123456789abcdefE", 0xFDE00100, 64, 0x01, 1),
+            ],
+        )
+        with tempfile.TemporaryDirectory(prefix="rustauto-check-sym-") as td:
+            elf_path = Path(td) / "rh850_bad.elf"
+            elf_path.write_bytes(raw)
+            rc_range = elf32_util.main(
+                [
+                    "check-symbol",
+                    str(elf_path),
+                    "--pattern",
+                    r"rustauto_atomic64.*LOCKS",
+                    "--min",
+                    "0xFE000000",
+                ]
+            )
+            self.assertNotEqual(rc_range, 0)
+            rc_sec = elf32_util.main(
+                [
+                    "check-symbol",
+                    str(elf_path),
+                    "--pattern",
+                    r"rustauto_atomic64.*LOCKS",
+                    "--section",
+                    ".shared_bss",
+                ]
+            )
+            self.assertNotEqual(rc_sec, 0)
+
+    def test_missing_symbol_fails(self) -> None:
+        raw = build_synthetic_elf32(
+            e_machine=elf32_util.EM_V800,
+            e_entry=0x00000000,
+            sections=[(".shared_bss", 8, b"")],
+            symbols=[("other_sym", 0xFE000000, 4, 0x11, 1)],
+        )
+        with tempfile.TemporaryDirectory(prefix="rustauto-check-sym-") as td:
+            elf_path = Path(td) / "rh850_missing.elf"
+            elf_path.write_bytes(raw)
+            rc = elf32_util.main(
+                [
+                    "check-symbol",
+                    str(elf_path),
+                    "--pattern",
+                    r"rustauto_atomic64.*LOCKS",
+                    "--min",
+                    "0xFE000000",
+                ]
+            )
+            self.assertNotEqual(rc, 0)
 
 
 if __name__ == "__main__":

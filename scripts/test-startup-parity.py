@@ -565,6 +565,13 @@ def verify_static_contracts(root: Path) -> None:
             assert "__EIINT_TABLE" in cleaned, (
                 f"{spec['path']}: missing __EIINT_TABLE base symbol"
             )
+            assert re.search(
+                r"\.shared_bss\s*\(\s*NOLOAD\s*\)\s*:\s*ALIGN\s*\(\s*4\s*\)\s*\{[^}]*"
+                r"__SHARED_BSS_BEGIN\s*=\s*\.;[^}]*\*\(\.shared_bss\s+\.shared_bss\.\*\)[^}]*"
+                r"__SHARED_BSS_END\s*=\s*\.;[^}]*\}\s*>\s*CLUSTER_RAM\b",
+                cleaned,
+                re.S,
+            ), f"{spec['path']}: missing .shared_bss (NOLOAD) section mapped to CLUSTER_RAM"
 
     # 2. Verify shared TriCore startup include and all 5 TriCore startup assemblies.
     tc_inc = root / "bsp/common/tricore_startup.inc"
@@ -1020,6 +1027,9 @@ def verify_static_contracts(root: Path) -> None:
             assert "__BSS_BEGIN" in src and "__BSS_END" in src, (
                 f"{rel_path}: missing RAM-HIL .bss zeroing"
             )
+            assert "__SHARED_BSS_BEGIN" in src and "__SHARED_BSS_END" in src, (
+                f"{rel_path}: missing RAM-HIL .shared_bss zeroing"
+            )
             assert "mov __EIINT_TABLE, r6" in src and "ldsr r6, 4, 1" in src, (
                 f"{rel_path}: RAM-HIL startup must load __EIINT_TABLE into INTBP (SR4, 1)"
             )
@@ -1109,7 +1119,17 @@ def verify_static_contracts(root: Path) -> None:
         "scripts/build-c-runtime.py must pass -I with BSP_COMMON_DIR when assembling crt0"
     )
 
-    # 5. Verify generated BSP linker scripts match shared templates under bsp/common/ld/.
+    # 5. Verify rustauto-atomic64 places LOCKS in .shared_bss on RH850.
+    atomic64_src = root / "crates/rustauto-atomic64/src/lib.rs"
+    assert atomic64_src.is_file(), "Missing crates/rustauto-atomic64/src/lib.rs"
+    atomic64_txt = atomic64_src.read_text(encoding="utf-8")
+    assert re.search(
+        r'#\[cfg_attr\(target_arch\s*=\s*"rh850",\s*unsafe\(link_section\s*=\s*"\.shared_bss"\)\)\]\s*'
+        r"static\s+LOCKS\s*:",
+        atomic64_txt,
+    ), "crates/rustauto-atomic64/src/lib.rs must place LOCKS in .shared_bss on target_arch = \"rh850\""
+
+    # 6. Verify generated BSP linker scripts match shared templates under bsp/common/ld/.
     gen_script = ROOT / "scripts/gen-bsp-linker-scripts.py"
     assert gen_script.is_file(), "Missing scripts/gen-bsp-linker-scripts.py"
     gen_proc = subprocess.run(
@@ -1131,6 +1151,7 @@ def run_self_test() -> None:
         tmp_root = Path(td)
         for rel in (
             "bsp",
+            "crates/rustauto-atomic64/src/lib.rs",
             "runtime/c/crt",
             "runtime/c/ld",
             "scripts/build-c-runtime.py",
@@ -1289,6 +1310,18 @@ def run_self_test() -> None:
                 "bsp/tricore-tc4xx/aurix-tc4dx-illd.ld",
                 "/* TASKING/iLLD startup clear & copy tables */",
                 "/* manual edit without regenerating from template */",
+            ),
+            (
+                "drop_rh850_ram_hil_shared_bss",
+                "bsp/rh850-u2x/ram-hil-u2b.x",
+                "  .shared_bss (NOLOAD) : ALIGN(4)",
+                "  .other_bss (NOLOAD) : ALIGN(4)",
+            ),
+            (
+                "drop_atomic64_rh850_shared_bss",
+                "crates/rustauto-atomic64/src/lib.rs",
+                '#[cfg_attr(target_arch = "rh850", unsafe(link_section = ".shared_bss"))]\n',
+                "",
             ),
         ]
 
@@ -1484,6 +1517,11 @@ __rustauto_crt_start:
 \t.section __llvm_prf_bits,"aw",@progbits
 \t.p2align 3
 \t.long 0, 0
+\t.section .shared_bss,"aw",@nobits
+\t.globl _shared_bss_probe
+\t.p2align 2
+_shared_bss_probe:
+\t.zero 64
 """
 
     rh_ccrh_refs_asm = (
@@ -1837,6 +1875,17 @@ _default_exception_handler:
                         checked_tc_disasm.add(spec["start"])
 
                 if spec["arch"] == "rh850" and mode_name == "default":
+                    assert ".shared_bss" in secs, f"{spec['path']}: missing .shared_bss section"
+                    assert secs[".shared_bss"].sh_type == SHT_NOBITS, (
+                        f"{spec['path']}: .shared_bss must be SHT_NOBITS"
+                    )
+                    assert syms["__SHARED_BSS_BEGIN"] < syms["__SHARED_BSS_END"], (
+                        f"{spec['path']}: empty __SHARED_BSS_BEGIN..__SHARED_BSS_END range"
+                    )
+                    probe_addr = syms["_shared_bss_probe"]
+                    assert 0xFE000000 <= probe_addr < 0xFE060000, (
+                        f"{spec['path']}: _shared_bss_probe @ 0x{probe_addr:08x} must lie in CLUSTER_RAM (>= 0xFE000000)"
+                    )
                     if spec["start"] not in checked_rh_disasm:
                         dis = _run([llvm_objdump, "-d", f"--mcpu={spec['cpu']}", str(elf_path)], capture=True).stdout
                         base_pats = [

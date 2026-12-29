@@ -263,7 +263,7 @@ test-std-cpp-interop: install-toolchain ## Verify Rust std + C++17 cross-languag
 	done
 	python3 scripts/run-qemu-check.py "build/rustc-std/std_cpp_unwind_tc162.elf=91:Rust std + C++17 cross-language unwind"
 
-test-isa-ext: test-link build-atomic64 ## Verify extended ISA (div/divu/divq/fma/sqrt + atomic64)
+test-isa-ext: test-link build-atomic64 build/bsp/rh850_start_ram.o ## Verify extended ISA (div/divu/divq/fma/sqrt + atomic64)
 	@mkdir -p build/validation
 	$(call RUSTC_NOSTD_HAL,tricore-tc162-unknown-none-eabi,rustauto_atomic64) --emit=asm -O tests/validation/val_isa_ext.rs -o build/validation/val_isa_ext.tricore.s
 	$(call RUSTC_NOSTD_HAL,tricore-tc162-unknown-none-eabi,rustauto_atomic64) -g -O -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/validation/val_isa_ext.rs -o build/validation/val_isa_ext.elf
@@ -271,11 +271,15 @@ test-isa-ext: test-link build-atomic64 ## Verify extended ISA (div/divu/divq/fma
 	! grep -qE "__(div|mod|udiv|umod)si3" build/validation/val_isa_ext.tricore.s
 	$(call RUSTC_NOSTD_HAL,rh850-g4mh-unknown-none-eabi,rustauto_atomic64) --emit=asm -O tests/validation/val_isa_ext.rs -o build/validation/val_isa_ext.rh850.s
 	$(call RUSTC_NOSTD_HAL,rh850-g4mh-unknown-none-eabi,rustauto_atomic64) -g -O -C link-arg=-Tbsp/rh850-u2x/memory.x -C link-arg=build/bsp/rh850_start.o tests/validation/val_isa_ext.rs -o build/validation/val_isa_ext.rh850.elf
+	$(call RUSTC_NOSTD_HAL,rh850-g4mh-unknown-none-eabi,rustauto_atomic64) -g -O -C link-arg=-Tbsp/rh850-u2x/ram-hil-u2b.x -C link-arg=build/bsp/rh850_start_ram.o tests/validation/val_isa_ext.rs -o build/validation/val_isa_ext.rh850_ram.elf
+	python3 scripts/elf32_util.py check-symbol build/validation/val_isa_ext.rh850.elf --pattern "rustauto_atomic64.*LOCKS" --range 0xFE000000:0xFE060000 --section .shared_bss --machine 36
+	python3 scripts/elf32_util.py check-symbol build/validation/val_isa_ext.rh850_ram.elf --pattern "rustauto_atomic64.*LOCKS" --range 0xFE000000:0xFE040000 --section .shared_bss --machine 36
+	python3 scripts/elf32_util.py check-ram build/validation/val_isa_ext.rh850_ram.elf --profile u2b24e
 	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/validation/val_isa_ext.rh850.elf > build/validation/val_isa_ext.rh850.dis
 	$(call CHECK_DISASM,build/validation/val_isa_ext.rh850.s,rh850 isa_ext.s,"divq[[:space:]]" "divqu[[:space:]]" "absf\.s" "negf\.s" "sqrtf\.s" "fmaf\.s")
 	$(call CHECK_DISASM,build/validation/val_isa_ext.rh850.dis,rh850 isa_ext.elf,"divq[[:space:]]" "divqu[[:space:]]" "absf\.s" "negf\.s" "sqrtf\.s" "fmaf\.s")
 	! grep -qE "__(div|mod|udiv|umod)si3" build/validation/val_isa_ext.rh850.s
-	$(LLVM_DWARFDUMP) --verify build/validation/val_isa_ext.elf && $(LLVM_DWARFDUMP) --verify build/validation/val_isa_ext.rh850.elf
+	$(LLVM_DWARFDUMP) --verify build/validation/val_isa_ext.elf && $(LLVM_DWARFDUMP) --verify build/validation/val_isa_ext.rh850.elf && $(LLVM_DWARFDUMP) --verify build/validation/val_isa_ext.rh850_ram.elf
 	@echo "Extended ISA (div/divu/divq/fma/sqrt/abs/neg + atomic64 shim) passed for TriCore and RH850."
 
 test-rh850-isa: install-toolchain test-link build-rh850-hal build/bsp/rh850_start.o build/bsp/rh850_start_ram.o ## Verify RH850 G3M/G4MH/FXU/SIMD ISA, HAL & thunks

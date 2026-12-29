@@ -146,6 +146,15 @@ SECTIONS
     __STACK_BEGIN = .;
   } > LOCAL_RAM
 
+  /* Shared multi-PE Cluster RAM zero-initialized section (e.g. rustauto-atomic64 LOCKS) */
+  .shared_bss (NOLOAD) : ALIGN(4)
+  {
+    __SHARED_BSS_BEGIN = .;
+    *(.shared_bss .shared_bss.*)
+    . = ALIGN(4);
+    __SHARED_BSS_END = .;
+  } > CLUSTER_RAM
+
   /DISCARD/ :
   {
     *(.ARM.exidx*)

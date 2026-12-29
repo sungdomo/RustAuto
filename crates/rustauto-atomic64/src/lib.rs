@@ -28,6 +28,13 @@
 //!   interrupts via `stsr`/`di` + `syncm`, acquires the bucket lock with
 //!   hardware-atomic `ldl.w`/`stc.w`, executes the 64-bit volatile access,
 //!   releases the lock, and restores `PSW.ID` via `syncm` + `ei`.
+//!   Because RH850 BSP scripts map default `.bss` into per-PE private
+//!   self-mapped `LOCAL_RAM` (`0xFDE0_0000`), the spinlock table is placed in
+//!   `.shared_bss` on `target_arch = "rh850"` so all cores (`PE0..PE3`)
+//!   synchronize on one shared lock table in `CLUSTER_RAM` (`0xFE00_0000`).
+//!   Custom user RH850 linker scripts must map `.shared_bss` into
+//!   `CLUSTER_RAM` (or another globally shared RAM bank) and zero-initialize
+//!   it on PE0 before releasing secondary cores.
 //! - **Host / non-target fallback**: on all other architectures (such as
 //!   `x86_64` host test runners), IRQ save/disable and restore are no-ops
 //!   because unprivileged host processes cannot mask hardware interrupts; the
@@ -54,6 +61,7 @@ use core::sync::atomic::AtomicU32;
 pub use core::sync::atomic::Ordering;
 
 const LOCK_BUCKETS: usize = 16;
+#[cfg_attr(target_arch = "rh850", unsafe(link_section = ".shared_bss"))]
 static LOCKS: [AtomicU32; LOCK_BUCKETS] = [const { AtomicU32::new(0) }; LOCK_BUCKETS];
 
 #[inline(always)]

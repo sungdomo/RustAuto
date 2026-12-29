@@ -73,6 +73,17 @@ _start:
 	jr .Lbss_loop
 .Lbss_done:
 
+	/* Zero-initialize .shared_bss in Cluster RAM (e.g. rustauto-atomic64 LOCKS). */
+	mov __SHARED_BSS_BEGIN, r7
+	mov __SHARED_BSS_END, r8
+.Lshared_bss_loop:
+	cmp r8, r7
+	bnl .Lshared_bss_done
+	st.w r0, 0[r7]
+	addi 4, r7, r7
+	jr .Lshared_bss_loop
+.Lshared_bss_done:
+
 	/* Set stack pointer (r3) and Small Data Area global pointer (r4/gp). */
 	mov __STACK_BEGIN, r3
 	mov __gp, r4
