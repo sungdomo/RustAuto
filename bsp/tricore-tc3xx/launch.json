@@ -11,10 +11,21 @@
       "miDebuggerPath": "gdb-multiarch",
       "miDebuggerServerAddress": "localhost:1234",
       "stopAtEntry": false,
+      "svdFile": "${workspaceFolder}/bsp/tricore-tc3xx/tricore-tc3xx.svd",
       "setupCommands": [
         {
           "description": "Enable pretty printing",
           "text": "-enable-pretty-printing",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Select TriCore TC1.6.2 PCXI CSA layout",
+          "text": "set $rustauto_tc18 = 0",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Load RustAuto GDB Python decoders",
+          "text": "source ${workspaceFolder}/bsp/common/rustauto_gdb.py",
           "ignoreFailures": true
         },
         {
@@ -25,6 +36,40 @@
         {
           "description": "Break on _halt",
           "text": "break _halt",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Break on _default_trap_handler",
+          "text": "break _default_trap_handler",
+          "ignoreFailures": true
+        }
+      ]
+    },
+    {
+      "name": "Crash Attach (No Reset) TriCore TC3xx (QEMU GDB tcp::1234)",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/target/tricore-tc162-unknown-none-eabi/debug/${workspaceFolderBasename}",
+      "cwd": "${workspaceFolder}",
+      "MIMode": "gdb",
+      "miDebuggerPath": "gdb-multiarch",
+      "miDebuggerServerAddress": "localhost:1234",
+      "stopAtEntry": false,
+      "svdFile": "${workspaceFolder}/bsp/tricore-tc3xx/tricore-tc3xx.svd",
+      "setupCommands": [
+        {
+          "description": "Enable pretty printing",
+          "text": "-enable-pretty-printing",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Select TriCore TC1.6.2 PCXI CSA layout",
+          "text": "set $rustauto_tc18 = 0",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Load RustAuto GDB Python decoders",
+          "text": "source ${workspaceFolder}/bsp/common/rustauto_gdb.py",
           "ignoreFailures": true
         },
         {

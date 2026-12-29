@@ -1308,6 +1308,12 @@ where
     )?;
     write_project_file(
         &cfg.project_dir,
+        ".vscode/extensions.json",
+        &templates::render_vscode_extensions(cfg.template),
+        &mut written,
+    )?;
+    write_project_file(
+        &cfg.project_dir,
         ".vscode/tasks.json",
         &templates::render_vscode_tasks(&package_name, target, cpu, cfg.template, board, &assets),
         &mut written,
@@ -1315,7 +1321,7 @@ where
     write_project_file(
         &cfg.project_dir,
         ".vscode/launch.json",
-        &templates::render_vscode_launch(&package_name, target, cpu, cfg.template, board),
+        &templates::render_vscode_launch(&package_name, target, cpu, cfg.template, board, &assets),
         &mut written,
     )?;
     if cfg.debuggers.trace32 {
@@ -1330,7 +1336,7 @@ where
         write_project_file(
             &cfg.project_dir,
             ".gdbinit",
-            &templates::render_gdbinit(&package_name, target, cfg.template, board),
+            &templates::render_gdbinit(&package_name, target, cfg.template, board, &assets),
             &mut written,
         )?;
     }
@@ -1338,7 +1344,14 @@ where
         write_project_file(
             &cfg.project_dir,
             "debug.wsx",
-            &templates::render_pls_ude_wsx(&package_name, target, cpu, cfg.template, board),
+            &templates::render_pls_ude_wsx(
+                &package_name,
+                target,
+                cpu,
+                cfg.template,
+                board,
+                &assets,
+            ),
             &mut written,
         )?;
     }
@@ -1346,7 +1359,14 @@ where
         write_project_file(
             &cfg.project_dir,
             "debug.xjrf",
-            &templates::render_winidea_xjrf(&package_name, target, cpu, cfg.template, board),
+            &templates::render_winidea_xjrf(
+                &package_name,
+                target,
+                cpu,
+                cfg.template,
+                board,
+                &assets,
+            ),
             &mut written,
         )?;
     }
@@ -2524,11 +2544,39 @@ mod tests {
             };
             scaffold_project(&cfg).unwrap();
 
-            // 1. Validate .vscode/settings.json
+            // 1. Validate .vscode/settings.json and .vscode/extensions.json
             let settings_raw = fs::read_to_string(dest.join(".vscode/settings.json")).unwrap();
             let settings_json = rustauto_targets::json::parse_json(&settings_raw)
                 .unwrap_or_else(|e| panic!("invalid settings.json for {dir_name}: {e}"));
-            assert!(settings_json.as_object().is_some());
+            let settings_obj = settings_json.as_object().unwrap();
+            let svd_setting = settings_obj
+                .get("rustauto.svdFile")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("{dir_name}: settings.json missing rustauto.svdFile"));
+            assert!(
+                svd_setting.ends_with(".svd"),
+                "{dir_name}: unexpected rustauto.svdFile '{svd_setting}'"
+            );
+
+            let ext_raw = fs::read_to_string(dest.join(".vscode/extensions.json")).unwrap();
+            let ext_json = rustauto_targets::json::parse_json(&ext_raw)
+                .unwrap_or_else(|e| panic!("invalid extensions.json for {dir_name}: {e}"));
+            let recs: Vec<&str> = ext_json
+                .as_object()
+                .and_then(|m| m.get("recommendations"))
+                .and_then(|v| v.as_array())
+                .unwrap_or_else(|| panic!("extensions.json missing recommendations for {dir_name}"))
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            assert!(
+                recs.contains(&"mcu-debug.peripheral-viewer"),
+                "{dir_name}: missing mcu-debug.peripheral-viewer in extensions.json"
+            );
+            assert!(
+                recs.contains(&"ms-vscode.cpptools"),
+                "{dir_name}: missing ms-vscode.cpptools in extensions.json"
+            );
 
             // 2. Validate .vscode/tasks.json
             let tasks_raw = fs::read_to_string(dest.join(".vscode/tasks.json")).unwrap();
@@ -2587,21 +2635,43 @@ mod tests {
                 .and_then(|m| m.get("configurations"))
                 .and_then(|v| v.as_array())
                 .unwrap_or_else(|| panic!("launch.json missing configurations for {dir_name}"));
-            assert!(
-                configs.len() >= 2,
-                "{dir_name}: expected debug + release configs"
+            assert_eq!(
+                configs.len(),
+                3,
+                "{dir_name}: expected debug + release + crash-attach configs"
             );
+            let mut saw_crash_attach = false;
             for config in configs {
-                let pre_launch = config
-                    .as_object()
-                    .and_then(|m| m.get("preLaunchTask"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_else(|| panic!("{dir_name}: launch config missing preLaunchTask"));
-                assert!(
-                    labels.contains(&pre_launch),
-                    "{dir_name}: preLaunchTask '{pre_launch}' not found in tasks.json labels {labels:?}"
+                let obj = config.as_object().unwrap();
+                assert_eq!(
+                    obj.get("svdFile").and_then(|v| v.as_str()),
+                    Some("${config:rustauto.svdFile}"),
+                    "{dir_name}: launch config missing svdFile binding"
                 );
+                let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if name.starts_with("Crash Attach (No Reset)") {
+                    saw_crash_attach = true;
+                    assert!(
+                        !obj.contains_key("preLaunchTask"),
+                        "{dir_name}: crash-attach profile must not run a preLaunchTask"
+                    );
+                } else {
+                    let pre_launch = obj
+                        .get("preLaunchTask")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_else(|| {
+                            panic!("{dir_name}: launch config missing preLaunchTask")
+                        });
+                    assert!(
+                        labels.contains(&pre_launch),
+                        "{dir_name}: preLaunchTask '{pre_launch}' not found in tasks.json labels {labels:?}"
+                    );
+                }
             }
+            assert!(
+                saw_crash_attach,
+                "{dir_name}: missing Crash Attach (No Reset) launch profile"
+            );
 
             // 4. Validate CMakePresets.json for cmake-cpp
             if template == TemplateKind::CmakeCpp {
@@ -4348,6 +4418,9 @@ printf 'MOCK_OBJ:%s\n' "${includes[*]}" > "${out_file}"
     }
     #[test]
     fn debugger_profile_and_all_renderers_cover_full_target_cpu_board_abi_matrix() {
+        let _tmp = PrivateTempDir::new("dbg_profile_matrix").unwrap();
+        let prefix = make_mock_prefix(_tmp.path());
+        let assets = discover_assets(Some(&prefix)).unwrap();
         for target in TARGET_CATALOG {
             let valid_boards: &[BoardMode] = match target.arch {
                 Architecture::TriCore => &[BoardMode::Qemu, BoardMode::Silicon, BoardMode::RamHil],
@@ -4440,16 +4513,18 @@ printf 'MOCK_OBJ:%s\n' "${includes[*]}" > "${out_file}"
                             template
                         );
 
-                        let wsx =
-                            templates::render_pls_ude_wsx("app", target, cpu, template, board);
+                        let wsx = templates::render_pls_ude_wsx(
+                            "app", target, cpu, template, board, &assets,
+                        );
                         assert!(wsx.contains(&format!("<Device>{expected_device}</Device>")));
                         assert!(wsx.contains(&format!("<Core>{expected_ude_core}</Core>")));
                         assert!(wsx.contains(&format!(
                             "<Breakpoint Symbol=\"{expected_entry}\" Enabled=\"true\" />"
                         )));
 
-                        let xjrf =
-                            templates::render_winidea_xjrf("app", target, cpu, template, board);
+                        let xjrf = templates::render_winidea_xjrf(
+                            "app", target, cpu, template, board, &assets,
+                        );
                         assert!(xjrf.contains(&format!("<Device>{expected_device}</Device>")));
                         assert!(xjrf.contains(&format!("<SubCPU>{expected_device}</SubCPU>")));
                         assert!(xjrf.contains(&format!("<Core>{expected_winidea_core}</Core>")));
@@ -4457,14 +4532,16 @@ printf 'MOCK_OBJ:%s\n' "${includes[*]}" > "${out_file}"
                             "<Breakpoint Symbol=\"{expected_entry}\" Enabled=\"true\" />"
                         )));
 
-                        let launch =
-                            templates::render_vscode_launch("app", target, cpu, template, board);
+                        let launch = templates::render_vscode_launch(
+                            "app", target, cpu, template, board, &assets,
+                        );
                         assert!(launch.contains(&format!("\"text\": \"break {expected_entry}\"")));
                         assert!(launch.contains(&format!(
                             "\"miDebuggerServerAddress\": \"localhost:{expected_port}\""
                         )));
 
-                        let gdb = templates::render_gdbinit("app", target, template, board);
+                        let gdb =
+                            templates::render_gdbinit("app", target, template, board, &assets);
                         assert!(gdb.contains(&format!("break {expected_entry}\n")));
                         assert!(gdb.contains(&format!("target remote localhost:{expected_port}")));
                     }
@@ -4920,5 +4997,176 @@ printf 'MOCK_OBJ:%s\n' "${includes[*]}" > "${out_file}"
         assert!(!tc_ok.join("debug_csplus.mtpj").exists());
         assert!(!tc_ok.join("debug_csplus.py").exists());
         assert!(!tc_ok.join("debug-e2studio.launch").exists());
+    }
+
+    #[test]
+    fn scaffolds_svd_views_gdb_trap_decoders_and_vendor_sfr_views_across_all_cpu_profiles() {
+        let _tmp = PrivateTempDir::new("svd_gdb_vendor").unwrap();
+        let root = _tmp.path();
+        let prefix = make_mock_prefix(root);
+
+        let cases = [
+            (
+                "tc162",
+                "tricore-tc162-unknown-none-eabi",
+                BoardMode::Qemu,
+                "bsp/tricore-tc3xx/tricore-tc3xx.svd",
+                &["_default_trap_handler"][..],
+                &["SCU", "WDT", "SRC", "STM0", "P00"][..],
+                "MCDS",
+                Some("set $rustauto_tc18 = 0"),
+            ),
+            (
+                "tc18",
+                "tricore-tc18-unknown-none-eabi",
+                BoardMode::RamHil,
+                "bsp/tricore-tc4xx/tricore-tc4xx.svd",
+                &["_default_trap_handler", "_default_hv_trap_handler"][..],
+                &["SCU", "WDT", "SRC", "CPU0_PROT", "P00"][..],
+                "MCDS",
+                Some("set $rustauto_tc18 = 1"),
+            ),
+            (
+                "g3m",
+                "rh850-g3m-unknown-none-eabi",
+                BoardMode::Silicon,
+                "bsp/rh850-u2x/rh850-u2x.svd",
+                &["_default_exception_handler"][..],
+                &["CKSC", "WDTA0", "INTC1", "OSTM0", "PORT0"][..],
+                "Nexus",
+                None,
+            ),
+            (
+                "g4mh",
+                "rh850-g4mh-unknown-none-eabi",
+                BoardMode::Silicon,
+                "bsp/rh850-u2x/rh850-u2x.svd",
+                &["_default_exception_handler"][..],
+                &["CKSC", "WDTA0", "INTC1", "OSTM0", "PORT0"][..],
+                "Nexus",
+                None,
+            ),
+        ];
+
+        for (tag, triple, board, svd_suffix, trap_syms, sfrs, trace_iface, tc18_line) in cases {
+            let dest = root.join(tag);
+            scaffold_project(&CliConfig {
+                project_dir: dest.clone(),
+                package_name: Some(format!("ecu-{tag}")),
+                target: Some(triple.to_string()),
+                template: TemplateKind::NoStd,
+                board: Some(board),
+                cpu: None,
+                prefix: Some(prefix.clone()),
+                allow_missing_prefix: false,
+                rustup_toolchain: Some("rustauto".to_string()),
+                debuggers: DebuggerSelection::all(),
+                vendor_crates: false,
+                force: false,
+            })
+            .unwrap();
+
+            // 1. .vscode/settings.json & launch.json SVD binding, trap breakpoints, and crash attach
+            let settings = fs::read_to_string(dest.join(".vscode/settings.json")).unwrap();
+            assert!(
+                settings.contains(svd_suffix),
+                "{tag}: settings.json missing SVD suffix {svd_suffix}:\n{settings}"
+            );
+            let launch = fs::read_to_string(dest.join(".vscode/launch.json")).unwrap();
+            assert!(launch.contains("\"svdFile\": \"${config:rustauto.svdFile}\""));
+            assert!(launch.contains("Crash Attach (No Reset)"));
+            assert!(launch.contains("bsp/common/rustauto_gdb.py"));
+            for sym in trap_syms {
+                assert!(
+                    launch.contains(&format!("break {sym}")),
+                    "{tag}: launch.json missing trap breakpoint {sym}"
+                );
+            }
+
+            // 2. .gdbinit defines rustauto-regs BEFORE python helper load (graceful fallback)
+            let gdbinit = fs::read_to_string(dest.join(".gdbinit")).unwrap();
+            let regs_pos = gdbinit
+                .find("define rustauto-regs")
+                .expect("missing rustauto-regs");
+            let py_pos = gdbinit
+                .find("bsp/common/rustauto_gdb.py")
+                .expect("missing rustauto_gdb.py");
+            assert!(
+                regs_pos < py_pos,
+                "{tag}: rustauto-regs must be defined before Python helper loading"
+            );
+            assert!(
+                gdbinit.contains("exec(compile("),
+                "{tag}: .gdbinit must load rustauto_gdb.py safely for paths with spaces"
+            );
+            for sym in trap_syms {
+                assert!(
+                    gdbinit.contains(&format!("break {sym}")),
+                    "{tag}: .gdbinit missing trap breakpoint {sym}"
+                );
+            }
+            if let Some(expected_tc18) = tc18_line {
+                assert!(
+                    gdbinit.contains(expected_tc18),
+                    "{tag}: .gdbinit missing {expected_tc18}"
+                );
+            }
+
+            // 3. PLS UDE (debug.wsx) and winIDEA (debug.xjrf) SFR, SVD, trap, and trace views
+            let wsx = fs::read_to_string(dest.join("debug.wsx")).unwrap();
+            let xjrf = fs::read_to_string(dest.join("debug.xjrf")).unwrap();
+            assert!(
+                wsx.contains("<UDEWorkspace"),
+                "{tag}: invalid debug.wsx root"
+            );
+            assert!(
+                wsx.contains("<SVDFile>"),
+                "{tag}: debug.wsx missing SVDFile"
+            );
+            assert!(xjrf.contains("<Root"), "{tag}: invalid debug.xjrf root");
+            assert!(
+                xjrf.contains("<SVDFile>"),
+                "{tag}: debug.xjrf missing SVDFile"
+            );
+            for (name, xml) in [("debug.wsx", &wsx), ("debug.xjrf", &xjrf)] {
+                assert!(
+                    xml.contains(svd_suffix),
+                    "{tag}: {name} missing SVD reference {svd_suffix}"
+                );
+                assert!(
+                    xml.contains(&format!("<Interface>{trace_iface}</Interface>")),
+                    "{tag}: {name} missing trace interface {trace_iface}"
+                );
+                for sym in trap_syms {
+                    assert!(
+                        xml.contains(&format!("Symbol=\"{sym}\"")),
+                        "{tag}: {name} missing trap breakpoint {sym}"
+                    );
+                }
+                for periph in sfrs {
+                    assert!(
+                        xml.contains(&format!("Peripheral=\"{periph}\"")),
+                        "{tag}: {name} missing SFR peripheral view {periph}"
+                    );
+                }
+            }
+
+            // 4. Lauterbach TRACE32 (debug.cmm) trap breakpoints, PER.view, and Trace.List
+            let cmm = fs::read_to_string(dest.join("debug.cmm")).unwrap();
+            assert!(
+                cmm.contains("PER.view"),
+                "{tag}: debug.cmm missing PER.view"
+            );
+            assert!(
+                cmm.contains("Trace.List"),
+                "{tag}: debug.cmm missing Trace.List"
+            );
+            for sym in trap_syms {
+                assert!(
+                    cmm.contains(&format!("Break.Set {sym} /Program")),
+                    "{tag}: debug.cmm missing trap breakpoint {sym}"
+                );
+            }
+        }
     }
 }

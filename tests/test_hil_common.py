@@ -1137,7 +1137,9 @@ class TestHardwareFlashOptIn(unittest.TestCase):
         ):
             src = (REPO_ROOT / rel).read_text(encoding="utf-8")
             self.assertIn('&mode="ram"', src, msg=f"{rel} must default to RAM-only mode")
-            self.assertIn('IF STRing.LoWeR("&mode")=="flash"', src, msg=f"{rel} must gate flash")
+            self.assertIn('&mode_lc=STRing.LoWeR("&mode")', src, msg=f"{rel} must normalize mode")
+            self.assertIn('IF "&mode_lc"=="flash"', src, msg=f"{rel} must gate flash")
+            self.assertIn("DIALOG.YESNO", src, msg=f"{rel} must confirm flash erase")
             self.assertIn("FLASH.ReProgram ALL /Erase", src, msg=f"{rel} must reprogram flash")
             self.assertIn("FLASH.ReProgram off", src, msg=f"{rel} must finalize flash")
             self.assertIn("SYStem.RESetTarget", src, msg=f"{rel} must reset target after flash")

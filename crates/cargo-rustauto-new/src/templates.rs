@@ -145,6 +145,7 @@ impl DebuggerProfile {
 
 pub struct BspSelection {
     pub bsp_subdir: &'static str,
+    pub svd_file: &'static str,
     pub start_asm: &'static str,
     pub linker_script: &'static str,
     pub t32_cpu: &'static str,
@@ -154,16 +155,17 @@ pub struct BspSelection {
 
 pub fn select_bsp(target: &CatalogTarget, cpu: &str, board: BoardMode) -> BspSelection {
     let is_std = target.os == "rustauto";
-    let bsp_subdir = match target.cpu_profile {
-        CpuProfile::Tc162 => "tricore-tc3xx",
-        CpuProfile::Tc18 => "tricore-tc4xx",
-        CpuProfile::G3m | CpuProfile::G4mh => "rh850-u2x",
+    let (bsp_subdir, svd_file) = match target.cpu_profile {
+        CpuProfile::Tc162 => ("tricore-tc3xx", "tricore-tc3xx.svd"),
+        CpuProfile::Tc18 => ("tricore-tc4xx", "tricore-tc4xx.svd"),
+        CpuProfile::G3m | CpuProfile::G4mh => ("rh850-u2x", "rh850-u2x.svd"),
     };
     let t32_cpu = resolve_cpu_debugger_device(target.cpu_profile, cpu).device_name;
 
     match board {
         BoardMode::Qemu => BspSelection {
             bsp_subdir,
+            svd_file,
             start_asm: if target.cpu_profile == CpuProfile::Tc162 {
                 "start_qemu.s"
             } else {
@@ -180,6 +182,7 @@ pub fn select_bsp(target: &CatalogTarget, cpu: &str, board: BoardMode) -> BspSel
         },
         BoardMode::Iss => BspSelection {
             bsp_subdir,
+            svd_file,
             start_asm: "start.s",
             linker_script: "memory.x",
             t32_cpu,
@@ -188,6 +191,7 @@ pub fn select_bsp(target: &CatalogTarget, cpu: &str, board: BoardMode) -> BspSel
         },
         BoardMode::Silicon => BspSelection {
             bsp_subdir,
+            svd_file,
             start_asm: "start.s",
             linker_script: "memory.x",
             t32_cpu,
@@ -212,6 +216,7 @@ pub fn select_bsp(target: &CatalogTarget, cpu: &str, board: BoardMode) -> BspSel
             };
             BspSelection {
                 bsp_subdir,
+                svd_file,
                 start_asm,
                 linker_script,
                 t32_cpu,
@@ -220,6 +225,38 @@ pub fn select_bsp(target: &CatalogTarget, cpu: &str, board: BoardMode) -> BspSel
             }
         }
     }
+}
+
+pub fn trap_breakpoints(target: &CatalogTarget) -> &'static [&'static str] {
+    match target.cpu_profile {
+        CpuProfile::Tc162 => &["_default_trap_handler"],
+        CpuProfile::Tc18 => &["_default_trap_handler", "_default_hv_trap_handler"],
+        CpuProfile::G3m | CpuProfile::G4mh => &["_default_exception_handler"],
+    }
+}
+
+pub fn sfr_peripherals(target: &CatalogTarget) -> &'static [&'static str] {
+    match target.cpu_profile {
+        CpuProfile::Tc162 => &["SCU", "WDT", "SRC", "STM0", "P00"],
+        CpuProfile::Tc18 => &["SCU", "WDT", "SRC", "CPU0_PROT", "P00"],
+        CpuProfile::G3m | CpuProfile::G4mh => &["CKSC", "WDTA0", "INTC1", "OSTM0", "PORT0"],
+    }
+}
+
+fn trace_interface(target: &CatalogTarget) -> &'static str {
+    match target.arch {
+        Architecture::TriCore => "MCDS",
+        Architecture::Rh850 => "Nexus",
+    }
+}
+
+fn resolved_svd_path(target: &CatalogTarget, assets: &ResolvedAssets) -> String {
+    let bsp = select_bsp(target, target.default_cpu, BoardMode::Silicon);
+    path_str(&assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.svd_file))
+}
+
+fn resolved_gdb_helper_path(assets: &ResolvedAssets) -> String {
+    path_str(&assets.bsp_dir.join("common").join("rustauto_gdb.py"))
 }
 
 pub(crate) fn escape_quoted(s: &str) -> String {
@@ -1789,6 +1826,7 @@ pub fn render_vscode_settings(
 ) -> String {
     let clangd_path = escape_quoted(&path_str(&assets.prefix_dir.join("bin").join("clangd")));
     let clang_glob = escape_quoted(&path_str(&assets.prefix_dir.join("bin").join("clang*")));
+    let svd_path = escape_quoted(&resolved_svd_path(target, assets));
     let tc = escape_quoted(rustup_toolchain);
 
     match template {
@@ -1807,7 +1845,8 @@ pub fn render_vscode_settings(
   "rust-analyzer.check.extraArgs": [
     "--offline"
   ],
-  "rust-analyzer.procMacro.enable": true
+  "rust-analyzer.procMacro.enable": true,
+  "rustauto.svdFile": "{svd_path}"
 }}
 "#,
             triple = target.triple,
@@ -1833,7 +1872,8 @@ pub fn render_vscode_settings(
     "--background-index",
     "--compile-commands-dir=${{workspaceFolder}}/target/rustauto",
     "--query-driver={clang_glob}"
-  ]
+  ],
+  "rustauto.svdFile": "{svd_path}"
 }}
 "#,
             triple = target.triple,
@@ -1862,13 +1902,38 @@ pub fn render_vscode_settings(
     "--background-index",
     "--compile-commands-dir=${{workspaceFolder}}/build",
     "--query-driver={clang_glob}"
-  ]
+  ],
+  "rustauto.svdFile": "{svd_path}"
 }}
 "#,
                 triple = target.triple,
             )
         }
     }
+}
+
+pub fn render_vscode_extensions(template: TemplateKind) -> String {
+    let mut recs = vec![
+        "mcu-debug.peripheral-viewer",
+        "ms-vscode.cpptools",
+        "rust-lang.rust-analyzer",
+    ];
+    match template {
+        TemplateKind::CFfi => {
+            recs.push("llvm-vs-code-extensions.vscode-clangd");
+        }
+        TemplateKind::CmakeCpp | TemplateKind::AutosarSwc => {
+            recs.push("llvm-vs-code-extensions.vscode-clangd");
+            recs.push("ms-vscode.cmake-tools");
+        }
+        TemplateKind::NoStd | TemplateKind::Std => {}
+    }
+    let items = recs
+        .iter()
+        .map(|id| format!("    \"{id}\""))
+        .collect::<Vec<_>>()
+        .join(",\n");
+    format!("{{\n  \"recommendations\": [\n{items}\n  ]\n}}\n")
 }
 
 const TASK_BUILD_DEBUG: &str = "RustAuto: Build Debug";
@@ -2198,12 +2263,61 @@ fn default_debug_elf(project_name: &str, target: &CatalogTarget, template: Templ
     }
 }
 
+fn render_launch_setup_commands(
+    target: &CatalogTarget,
+    entry_sym: Option<&str>,
+    gdb_helper_escaped: &str,
+) -> String {
+    let mut cmds = vec![(
+        "Enable pretty printing".to_string(),
+        "-enable-pretty-printing".to_string(),
+    )];
+    if target.arch == Architecture::TriCore {
+        let tc18_flag = if target.cpu_profile == CpuProfile::Tc18 {
+            1
+        } else {
+            0
+        };
+        cmds.push((
+            "Select TriCore PCXI CSA layout".to_string(),
+            format!("set $rustauto_tc18 = {tc18_flag}"),
+        ));
+    }
+    cmds.push((
+        "Load RustAuto GDB Python decoders".to_string(),
+        format!("source {gdb_helper_escaped}"),
+    ));
+    if let Some(entry) = entry_sym {
+        cmds.push((format!("Break on {entry}"), format!("break {entry}")));
+        cmds.push(("Break on _halt".to_string(), "break _halt".to_string()));
+    }
+    for sym in trap_breakpoints(target) {
+        cmds.push((format!("Break on {sym}"), format!("break {sym}")));
+    }
+
+    cmds.into_iter()
+        .map(|(desc, text)| {
+            format!(
+                r#"        {{
+          "description": "{desc}",
+          "text": "{text}",
+          "ignoreFailures": true
+        }}"#,
+                desc = escape_quoted(&desc),
+                text = escape_quoted(&text),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",\n")
+}
+
 pub fn render_vscode_launch(
     project_name: &str,
     target: &CatalogTarget,
     cpu: &str,
     template: TemplateKind,
     board: BoardMode,
+    assets: &ResolvedAssets,
 ) -> String {
     let profile = DebuggerProfile::resolve(target, cpu, template, board);
     let entry_sym = profile.entry_symbol;
@@ -2231,6 +2345,9 @@ pub fn render_vscode_launch(
             ),
         )
     };
+    let gdb_helper = resolved_gdb_helper_path(assets);
+    let launch_setup = render_launch_setup_commands(target, Some(entry_sym), &gdb_helper);
+    let attach_setup = render_launch_setup_commands(target, None, &gdb_helper);
 
     format!(
         r#"{{
@@ -2247,22 +2364,9 @@ pub fn render_vscode_launch(
       "miDebuggerPath": "gdb-multiarch",
       "miDebuggerServerAddress": "localhost:{port}",
       "stopAtEntry": false,
+      "svdFile": "${{config:rustauto.svdFile}}",
       "setupCommands": [
-        {{
-          "description": "Enable pretty printing",
-          "text": "-enable-pretty-printing",
-          "ignoreFailures": true
-        }},
-        {{
-          "description": "Break on {entry_sym}",
-          "text": "break {entry_sym}",
-          "ignoreFailures": true
-        }},
-        {{
-          "description": "Break on _halt",
-          "text": "break _halt",
-          "ignoreFailures": true
-        }}
+{launch_setup}
       ]
     }},
     {{
@@ -2276,22 +2380,24 @@ pub fn render_vscode_launch(
       "miDebuggerPath": "gdb-multiarch",
       "miDebuggerServerAddress": "localhost:{port}",
       "stopAtEntry": false,
+      "svdFile": "${{config:rustauto.svdFile}}",
       "setupCommands": [
-        {{
-          "description": "Enable pretty printing",
-          "text": "-enable-pretty-printing",
-          "ignoreFailures": true
-        }},
-        {{
-          "description": "Break on {entry_sym}",
-          "text": "break {entry_sym}",
-          "ignoreFailures": true
-        }},
-        {{
-          "description": "Break on _halt",
-          "text": "break _halt",
-          "ignoreFailures": true
-        }}
+{launch_setup}
+      ]
+    }},
+    {{
+      "name": "Crash Attach (No Reset) {project_name} ({arch_label} {cpu} {board_label} :{port})",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "{debug_program}",
+      "cwd": "${{workspaceFolder}}",
+      "MIMode": "gdb",
+      "miDebuggerPath": "gdb-multiarch",
+      "miDebuggerServerAddress": "localhost:{port}",
+      "stopAtEntry": false,
+      "svdFile": "${{config:rustauto.svdFile}}",
+      "setupCommands": [
+{attach_setup}
       ]
     }}
   ]
@@ -2312,6 +2418,12 @@ pub fn render_debug_cmm(
     let default_elf = default_debug_elf(project_name, target, template);
     let entry_sym = profile.entry_symbol;
     let banner = profile.t32_banner;
+    let trap_bp_blocks = trap_breakpoints(target)
+        .iter()
+        .map(|sym| format!("IF sYmbol.EXIST({sym})\n(\n  Break.Set {sym} /Program\n)"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let sfr_hint = sfr_peripherals(target).join(", ");
 
     format!(
         r#"; =============================================================================
@@ -2321,6 +2433,7 @@ pub fn render_debug_cmm(
 ;   DO debug.cmm [path/to/firmware.elf] [{t32_cpu}] [ram|flash]
 ;
 ; Target: {triple} (board: {board})
+; Starter SFR peripherals: {sfr_hint}
 ; =============================================================================
 
 ENTRY &elf &cpu &mode
@@ -2362,14 +2475,20 @@ IF sYmbol.EXIST(_halt)
 (
   Break.Set _halt /Program
 )
+{trap_bp_blocks}
 
+; Starter source, register, SFR peripheral, call stack, and trace views
 WinCLEAR
-WinPOS 0% 0% 60% 65%
+WinPOS 0% 0% 55% 60%
 List.auto
-WinPOS 60% 0% 40% 65%
+WinPOS 55% 0% 45% 35%
 Register.view /SpotLight
-WinPOS 0% 65% 100% 35%
+WinPOS 55% 35% 45% 25%
+PER.view
+WinPOS 0% 60% 55% 40%
 Frame.view /Locals /Caller
+WinPOS 55% 60% 45% 40%
+Trace.List
 
 ENDDO
 "#,
@@ -2385,12 +2504,37 @@ pub fn render_gdbinit(
     target: &CatalogTarget,
     template: TemplateKind,
     board: BoardMode,
+    assets: &ResolvedAssets,
 ) -> String {
     let profile = DebuggerProfile::resolve(target, target.default_cpu, template, board);
     let entry_sym = profile.entry_symbol;
-    let arch_title = profile.arch_label;
-    let reg_cmd = profile.gdb_reg_cmd;
-    let reg_doc = profile.gdb_reg_doc;
+    let arch_title = match target.cpu_profile {
+        CpuProfile::Tc162 => "TriCore TC1.6.2",
+        CpuProfile::Tc18 => "TriCore TC1.8",
+        CpuProfile::G3m | CpuProfile::G4mh => "RH850",
+    };
+    let (reg_cmd, reg_doc, tc18_init) = match target.arch {
+        Architecture::TriCore => (
+            "info registers d2 d14 d15 a0 a1 a8 a9 a10 a11 pc psw pcxi fcx lcx",
+            "Inspect TriCore return register (d2), trap class/TIN (d14/d15), SDA bases (a0/a1/a8/a9), stack (a10), return addr (a11), and CSA state.",
+            if target.cpu_profile == CpuProfile::Tc18 {
+                "set $rustauto_tc18 = 1\n"
+            } else {
+                "set $rustauto_tc18 = 0\n"
+            },
+        ),
+        Architecture::Rh850 => (
+            "info registers r3 r4 r5 r10 r30 r31 pc psw eiic feic eipc fepc",
+            "Inspect RH850 stack (r3/sp), gp (r4), tp (r5), return/vector ID (r10), ep (r30), lp (r31), pc, psw, and exception cause/PC registers (eiic, feic, eipc, fepc).",
+            "",
+        ),
+    };
+    let trap_bps = trap_breakpoints(target)
+        .iter()
+        .map(|sym| format!("break {sym}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let gdb_helper = escape_quoted(&resolved_gdb_helper_path(assets));
 
     format!(
         r#"# RustAuto GDB Init — {project_name} ({triple}, board: {board})
@@ -2398,11 +2542,12 @@ set pagination off
 set confirm off
 set print pretty on
 set disassemble-next-line auto
-
+{tc18_init}
 target remote localhost:{port}
 
 break {entry_sym}
 break _halt
+{trap_bps}
 
 define rustauto-regs
   printf "=== {arch_title} Key Registers ===\n"
@@ -2410,6 +2555,19 @@ define rustauto-regs
 end
 document rustauto-regs
 {reg_doc}
+end
+
+# Load RustAuto Python GDB decoders (rustauto-csa, rustauto-trap, rustauto-exc, rustauto-watch).
+# If gdb-multiarch is built without Python support, GDB prints a warning below while
+# rustauto-regs and the default breakpoints above remain active.
+python
+import os
+_helper = "{gdb_helper}"
+if os.path.isfile(_helper):
+    with open(_helper, "rb") as _fh:
+        exec(compile(_fh.read(), _helper, "exec"), globals())
+else:
+    print("WARNING: RustAuto GDB Python helper not found at " + _helper + " (rustauto-regs remains available)")
 end
 "#,
         triple = target.triple,
@@ -2424,6 +2582,7 @@ pub fn render_pls_ude_wsx(
     cpu: &str,
     template: TemplateKind,
     board: BoardMode,
+    assets: &ResolvedAssets,
 ) -> String {
     let profile = DebuggerProfile::resolve(target, cpu, template, board);
     let default_elf = default_debug_elf(project_name, target, template);
@@ -2432,6 +2591,18 @@ pub fn render_pls_ude_wsx(
     let device_name = profile.device_name;
     let core_name = profile.ude_core;
     let interface_hint = profile.ude_interface;
+    let trap_bps_xml = trap_breakpoints(target)
+        .iter()
+        .map(|sym| format!("    <Breakpoint Symbol=\"{sym}\" Enabled=\"true\" />"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let sfr_views_xml = sfr_peripherals(target)
+        .iter()
+        .map(|periph| format!("    <SFRView Peripheral=\"{periph}\" OpenOnStart=\"true\" />"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let svd_xml = escape_xml(&resolved_svd_path(target, assets));
+    let trace_iface = trace_interface(target);
 
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
@@ -2458,7 +2629,17 @@ pub fn render_pls_ude_wsx(
   <Breakpoints>
     <Breakpoint Symbol="{entry_sym}" Enabled="true" />
     <Breakpoint Symbol="_halt" Enabled="true" />
+{trap_bps_xml}
   </Breakpoints>
+  <Peripherals>
+    <SVDFile>{svd_xml}</SVDFile>
+{sfr_views_xml}
+  </Peripherals>
+  <Trace>
+    <Enabled>true</Enabled>
+    <Interface>{trace_iface}</Interface>
+    <OpenTraceWindow>true</OpenTraceWindow>
+  </Trace>
 </UDEWorkspace>
 "#,
         project_comment = sanitize_comment(project_name),
@@ -2478,6 +2659,7 @@ pub fn render_winidea_xjrf(
     cpu: &str,
     template: TemplateKind,
     board: BoardMode,
+    assets: &ResolvedAssets,
 ) -> String {
     let profile = DebuggerProfile::resolve(target, cpu, template, board);
     let default_elf = default_debug_elf(project_name, target, template);
@@ -2485,6 +2667,18 @@ pub fn render_winidea_xjrf(
     let arch_name = profile.arch_label;
     let device_name = profile.device_name;
     let core_name = profile.winidea_core;
+    let trap_bps_xml = trap_breakpoints(target)
+        .iter()
+        .map(|sym| format!("        <Breakpoint Symbol=\"{sym}\" Enabled=\"true\" />"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let sfr_views_xml = sfr_peripherals(target)
+        .iter()
+        .map(|periph| format!("        <SFRView Peripheral=\"{periph}\" OpenOnStart=\"true\" />"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let svd_xml = escape_xml(&resolved_svd_path(target, assets));
+    let trace_iface = trace_interface(target);
 
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
@@ -2511,7 +2705,17 @@ pub fn render_winidea_xjrf(
       <Breakpoints>
         <Breakpoint Symbol="{entry_sym}" Enabled="true" />
         <Breakpoint Symbol="_halt" Enabled="true" />
+{trap_bps_xml}
       </Breakpoints>
+      <SFRViews>
+        <SVDFile>{svd_xml}</SVDFile>
+{sfr_views_xml}
+      </SFRViews>
+      <Trace>
+        <Enabled>true</Enabled>
+        <Interface>{trace_iface}</Interface>
+        <OpenAnalyzerWindow>true</OpenAnalyzerWindow>
+      </Trace>
     </Debug>
   </Options>
 </Root>

@@ -58,3 +58,24 @@ end
 document rustauto-rtt
 Inspect and dump buffered target console output from the _SEGGER_RTT ring buffer.
 end
+
+# Load RustAuto Python GDB decoders (rustauto-csa, rustauto-trap, rustauto-exc, rustauto-watch).
+# If gdb-multiarch is built without Python support, GDB prints a warning below while
+# rustauto-regs, rustauto-mailbox, rustauto-rtt, and default breakpoints above remain active.
+python
+import os
+_candidates = [
+    "bsp/common/rustauto_gdb.py",
+    os.path.join(os.path.dirname(os.path.abspath("bsp/rh850-u2x/.gdbinit")), "..", "common", "rustauto_gdb.py"),
+    os.path.join(os.environ.get("RUSTAUTO_PREFIX", ""), "share", "rustauto", "bsp", "common", "rustauto_gdb.py"),
+]
+_loaded = False
+for _path in _candidates:
+    if _path and os.path.isfile(_path):
+        with open(_path, "rb") as _fh:
+            exec(compile(_fh.read(), _path, "exec"), globals())
+        _loaded = True
+        break
+if not _loaded:
+    print("WARNING: RustAuto GDB Python helper (bsp/common/rustauto_gdb.py) not found (rustauto-regs remains available)")
+end

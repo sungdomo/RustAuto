@@ -1,0 +1,611 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  RustAuto Clean-Room CMSIS-SVD Starter — Renesas RH850/U2x (G3M / G4MH)
+  Covers core bring-up peripherals: CKSC (clock/reset), WDTA0 (watchdog),
+  INTC1 (interrupt controller), OSTM0 (OS timer), and PORT0 (GPIO port 0).
+  Override with a full vendor SVD via .vscode/settings.json ("rustauto.svdFile").
+-->
+<device schemaVersion="1.3" xmlns:xs="http://www.w3.org/2001/XMLSchema-instance" xs:noNamespaceSchemaLocation="CMSIS-SVD.xsd">
+  <vendor>RustAuto</vendor>
+  <vendorID>RustAuto</vendorID>
+  <name>RH850_U2X</name>
+  <series>RH850_U2x</series>
+  <version>0.4.0</version>
+  <description>Clean-room bring-up CMSIS-SVD starter for Renesas RH850/U2x (G3M / G4MH)</description>
+  <addressUnitBits>8</addressUnitBits>
+  <width>32</width>
+  <size>32</size>
+  <access>read-write</access>
+  <resetValue>0x00000000</resetValue>
+  <resetMask>0xFFFFFFFF</resetMask>
+  <cpu>
+    <name>other</name>
+    <revision>r4p0</revision>
+    <endian>little</endian>
+    <mpuPresent>true</mpuPresent>
+    <fpuPresent>true</fpuPresent>
+    <nvicPrioBits>4</nvicPrioBits>
+    <vendorSystickConfig>false</vendorSystickConfig>
+  </cpu>
+  <peripherals>
+    <peripheral>
+      <name>CKSC</name>
+      <description>Clock Generator and Reset Controller</description>
+      <groupName>CLOCK</groupName>
+      <baseAddress>0xFF980000</baseAddress>
+      <addressBlock>
+        <offset>0x0</offset>
+        <size>0x9000</size>
+        <usage>registers</usage>
+      </addressBlock>
+      <registers>
+        <register>
+          <name>PLLE</name>
+          <description>PLL Enable Register</description>
+          <addressOffset>0x000</addressOffset>
+          <size>32</size>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>PLLENTRG</name>
+              <description>PLL Enable Trigger</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>PLLDISTRG</name>
+              <description>PLL Disable Trigger</description>
+              <bitOffset>1</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>PLLS</name>
+          <description>PLL Status Register</description>
+          <addressOffset>0x004</addressOffset>
+          <size>32</size>
+          <access>read-only</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>PLLCLKST</name>
+              <description>PLL Clock Stability Status</description>
+              <bitOffset>2</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>MOSCE</name>
+          <description>MainOSC Enable Register</description>
+          <addressOffset>0x8000</addressOffset>
+          <size>32</size>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>MOSCENTRG</name>
+              <description>MainOSC Enable Trigger</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MOSCDISTRG</name>
+              <description>MainOSC Disable Trigger</description>
+              <bitOffset>1</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>MOSCS</name>
+          <description>MainOSC Status Register</description>
+          <addressOffset>0x8004</addressOffset>
+          <size>32</size>
+          <access>read-only</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>MOSCS</name>
+              <description>MainOSC Oscillation Status</description>
+              <bitOffset>2</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>CKSC_CPUCLKS_CTL</name>
+          <description>CPU Clock Source Selection Control Register</description>
+          <addressOffset>0x100</addressOffset>
+          <size>32</size>
+          <resetValue>0x00000001</resetValue>
+          <fields>
+            <field>
+              <name>CPUCLKS</name>
+              <description>CPU Clock Source Select</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>2</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>RESF</name>
+          <description>Reset Factor Register</description>
+          <addressOffset>0x800</addressOffset>
+          <size>32</size>
+          <access>read-only</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>SWRESF</name>
+              <description>Software Reset Flag</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>WDTA0RF</name>
+              <description>WDTA0 Reset Flag</description>
+              <bitOffset>1</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>PORF</name>
+              <description>Power-On Reset Flag</description>
+              <bitOffset>9</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+    <peripheral>
+      <name>WDTA0</name>
+      <description>Window Watchdog Timer A0</description>
+      <groupName>WDT</groupName>
+      <baseAddress>0xFF9A0000</baseAddress>
+      <addressBlock>
+        <offset>0x0</offset>
+        <size>0x100</size>
+        <usage>registers</usage>
+      </addressBlock>
+      <registers>
+        <register>
+          <name>WDTE</name>
+          <description>WDTA0 Enable / Trigger Register</description>
+          <addressOffset>0x00</addressOffset>
+          <size>8</size>
+          <resetValue>0x0000009A</resetValue>
+          <fields>
+            <field>
+              <name>RUN</name>
+              <description>Write 0xAC to start/restart WDTA0</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>8</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>EVAC</name>
+          <description>WDTA0 Varying Activation Code Register</description>
+          <addressOffset>0x04</addressOffset>
+          <size>8</size>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>AC</name>
+              <description>Activation Code</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>8</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>REF</name>
+          <description>WDTA0 Reference Value Register</description>
+          <addressOffset>0x08</addressOffset>
+          <size>8</size>
+          <access>read-only</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>REFVAL</name>
+              <description>Reference Value</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>8</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>MD</name>
+          <description>WDTA0 Mode Register</description>
+          <addressOffset>0x0C</addressOffset>
+          <size>8</size>
+          <resetValue>0x0000007F</resetValue>
+          <fields>
+            <field>
+              <name>WS</name>
+              <description>Window-Open Period Selection</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>2</bitWidth>
+            </field>
+            <field>
+              <name>WIE</name>
+              <description>75% Interrupt Enable</description>
+              <bitOffset>3</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>OVF</name>
+              <description>Overflow Interval Selection</description>
+              <bitOffset>4</bitOffset>
+              <bitWidth>3</bitWidth>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+    <peripheral>
+      <name>INTC1</name>
+      <description>Interrupt Controller 1 (PE-Local EIINT Channels 0..31)</description>
+      <groupName>INTC</groupName>
+      <baseAddress>0xFFFC0000</baseAddress>
+      <addressBlock>
+        <offset>0x0</offset>
+        <size>0x200</size>
+        <usage>registers</usage>
+      </addressBlock>
+      <registers>
+        <register>
+          <name>EIC0</name>
+          <description>Interrupt Control Register 0</description>
+          <addressOffset>0x00</addressOffset>
+          <size>16</size>
+          <resetValue>0x0000008F</resetValue>
+          <fields>
+            <field>
+              <name>EIP</name>
+              <description>Interrupt Priority (0=highest..15=lowest)</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>4</bitWidth>
+            </field>
+            <field>
+              <name>EITB</name>
+              <description>Table Reference Method Select</description>
+              <bitOffset>6</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>EIMK</name>
+              <description>Interrupt Mask (1=masked, 0=enabled)</description>
+              <bitOffset>7</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>EIRF</name>
+              <description>Interrupt Request Flag</description>
+              <bitOffset>12</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>EIC8</name>
+          <description>Interrupt Control Register 8 (OSTM0)</description>
+          <addressOffset>0x10</addressOffset>
+          <size>16</size>
+          <resetValue>0x0000008F</resetValue>
+          <fields>
+            <field>
+              <name>EIP</name>
+              <description>Interrupt Priority</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>4</bitWidth>
+            </field>
+            <field>
+              <name>EITB</name>
+              <description>Table Reference Method Select</description>
+              <bitOffset>6</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>EIMK</name>
+              <description>Interrupt Mask</description>
+              <bitOffset>7</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>EIRF</name>
+              <description>Interrupt Request Flag</description>
+              <bitOffset>12</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>IMR0</name>
+          <description>Interrupt Mask Register 0 (Channels 0..31)</description>
+          <addressOffset>0xF0</addressOffset>
+          <size>32</size>
+          <resetValue>0xFFFFFFFF</resetValue>
+          <fields>
+            <field>
+              <name>IMR</name>
+              <description>Interrupt Mask Bits (1=masked)</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>32</bitWidth>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+    <peripheral>
+      <name>OSTM0</name>
+      <description>OS Timer Module 0</description>
+      <groupName>TIMER</groupName>
+      <baseAddress>0xFFBF0000</baseAddress>
+      <addressBlock>
+        <offset>0x0</offset>
+        <size>0x40</size>
+        <usage>registers</usage>
+      </addressBlock>
+      <registers>
+        <register>
+          <name>CMP</name>
+          <description>OSTM0 Compare Register</description>
+          <addressOffset>0x00</addressOffset>
+          <size>32</size>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>CMP</name>
+              <description>Compare Value</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>32</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>CNT</name>
+          <description>OSTM0 Counter Register</description>
+          <addressOffset>0x04</addressOffset>
+          <size>32</size>
+          <access>read-only</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>CNT</name>
+              <description>Current Counter Value</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>32</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>TE</name>
+          <description>OSTM0 Count Enable Status Register</description>
+          <addressOffset>0x10</addressOffset>
+          <size>8</size>
+          <access>read-only</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>TE</name>
+              <description>Counter Running Flag</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>TS</name>
+          <description>OSTM0 Count Start Trigger Register</description>
+          <addressOffset>0x14</addressOffset>
+          <size>8</size>
+          <access>write-only</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>TS</name>
+              <description>Start Counter Trigger</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>TT</name>
+          <description>OSTM0 Count Stop Trigger Register</description>
+          <addressOffset>0x18</addressOffset>
+          <size>8</size>
+          <access>write-only</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>TT</name>
+              <description>Stop Counter Trigger</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>CTL</name>
+          <description>OSTM0 Control Register</description>
+          <addressOffset>0x20</addressOffset>
+          <size>8</size>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>MD0</name>
+              <description>Interrupt at Start Enable</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MD1</name>
+              <description>Operating Mode (0=Interval, 1=Free-run Compare)</description>
+              <bitOffset>1</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+    <peripheral>
+      <name>PORT0</name>
+      <description>GPIO Port 0</description>
+      <groupName>GPIO</groupName>
+      <baseAddress>0xFFD90000</baseAddress>
+      <addressBlock>
+        <offset>0x0</offset>
+        <size>0x100</size>
+        <usage>registers</usage>
+      </addressBlock>
+      <registers>
+        <register>
+          <name>P0</name>
+          <description>Port 0 Output Data Register</description>
+          <addressOffset>0x00</addressOffset>
+          <size>16</size>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>P0_0</name>
+              <description>Port 0 Pin 0 Output</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>P0_1</name>
+              <description>Port 0 Pin 1 Output</description>
+              <bitOffset>1</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>P0_2</name>
+              <description>Port 0 Pin 2 Output</description>
+              <bitOffset>2</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>P0_3</name>
+              <description>Port 0 Pin 3 Output</description>
+              <bitOffset>3</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>PSR0</name>
+          <description>Port 0 Set/Reset Register</description>
+          <addressOffset>0x04</addressOffset>
+          <size>32</size>
+          <access>write-only</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>PSR0_DATA</name>
+              <description>Output Data Bits</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>16</bitWidth>
+            </field>
+            <field>
+              <name>PSR0_MASK</name>
+              <description>Write Enable Mask Bits</description>
+              <bitOffset>16</bitOffset>
+              <bitWidth>16</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>PPR0</name>
+          <description>Port 0 Pin Read Register</description>
+          <addressOffset>0x0C</addressOffset>
+          <size>16</size>
+          <access>read-only</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>PPR0_0</name>
+              <description>Port 0 Pin 0 Input Level</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>PPR0_1</name>
+              <description>Port 0 Pin 1 Input Level</description>
+              <bitOffset>1</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>PPR0_2</name>
+              <description>Port 0 Pin 2 Input Level</description>
+              <bitOffset>2</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>PPR0_3</name>
+              <description>Port 0 Pin 3 Input Level</description>
+              <bitOffset>3</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>PM0</name>
+          <description>Port 0 Mode Register (0=Output, 1=Input)</description>
+          <addressOffset>0x10</addressOffset>
+          <size>16</size>
+          <resetValue>0x0000FFFF</resetValue>
+          <fields>
+            <field>
+              <name>PM0_0</name>
+              <description>Port 0 Pin 0 Direction</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>PM0_1</name>
+              <description>Port 0 Pin 1 Direction</description>
+              <bitOffset>1</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>PM0_2</name>
+              <description>Port 0 Pin 2 Direction</description>
+              <bitOffset>2</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>PM0_3</name>
+              <description>Port 0 Pin 3 Direction</description>
+              <bitOffset>3</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>PMC0</name>
+          <description>Port 0 Mode Control Register (0=GPIO, 1=Alt)</description>
+          <addressOffset>0x14</addressOffset>
+          <size>16</size>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>PMC0_0</name>
+              <description>Port 0 Pin 0 Mode Control</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>PMC0_1</name>
+              <description>Port 0 Pin 1 Mode Control</description>
+              <bitOffset>1</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+  </peripherals>
+</device>

@@ -1,0 +1,525 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  RustAuto Clean-Room CMSIS-SVD Starter — Infineon AURIX TC4xx (TriCore TC1.8)
+  Covers core bring-up peripherals: SCU (clock/reset), WDT (CPU0/System watchdog),
+  SRC (interrupt router), CPU0_PROT (CPU0 protection), and P00 (GPIO port 00).
+  Override with a full vendor SVD via .vscode/settings.json ("rustauto.svdFile").
+-->
+<device schemaVersion="1.3" xmlns:xs="http://www.w3.org/2001/XMLSchema-instance" xs:noNamespaceSchemaLocation="CMSIS-SVD.xsd">
+  <vendor>RustAuto</vendor>
+  <vendorID>RustAuto</vendorID>
+  <name>TRICORE_TC4XX</name>
+  <series>AURIX_TC4xx</series>
+  <version>0.4.0</version>
+  <description>Clean-room bring-up CMSIS-SVD starter for Infineon AURIX TC4xx (TriCore TC1.8)</description>
+  <addressUnitBits>8</addressUnitBits>
+  <width>32</width>
+  <size>32</size>
+  <access>read-write</access>
+  <resetValue>0x00000000</resetValue>
+  <resetMask>0xFFFFFFFF</resetMask>
+  <cpu>
+    <name>other</name>
+    <revision>r1p8</revision>
+    <endian>little</endian>
+    <mpuPresent>true</mpuPresent>
+    <fpuPresent>true</fpuPresent>
+    <nvicPrioBits>8</nvicPrioBits>
+    <vendorSystickConfig>false</vendorSystickConfig>
+  </cpu>
+  <peripherals>
+    <peripheral>
+      <name>SCU</name>
+      <description>System Control Unit (Clock, PLL, and Reset Control)</description>
+      <groupName>SCU</groupName>
+      <baseAddress>0xF0024000</baseAddress>
+      <addressBlock>
+        <offset>0x0</offset>
+        <size>0x400</size>
+        <usage>registers</usage>
+      </addressBlock>
+      <registers>
+        <register>
+          <name>OSCCON</name>
+          <description>Oscillator Control Register</description>
+          <addressOffset>0x010</addressOffset>
+          <size>32</size>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>PLLLV</name>
+              <description>Oscillator Valid Low Status</description>
+              <bitOffset>1</bitOffset>
+              <bitWidth>1</bitWidth>
+              <access>read-only</access>
+            </field>
+            <field>
+              <name>MODE</name>
+              <description>Oscillator Mode</description>
+              <bitOffset>5</bitOffset>
+              <bitWidth>2</bitWidth>
+            </field>
+            <field>
+              <name>PLLHV</name>
+              <description>Oscillator Valid High Status</description>
+              <bitOffset>8</bitOffset>
+              <bitWidth>1</bitWidth>
+              <access>read-only</access>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>SYSPLLSTAT</name>
+          <description>System PLL Status Register</description>
+          <addressOffset>0x014</addressOffset>
+          <size>32</size>
+          <access>read-only</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>PWDSTAT</name>
+              <description>Power-Saving Mode Status</description>
+              <bitOffset>1</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>LOCK</name>
+              <description>System PLL Lock Status</description>
+              <bitOffset>2</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>SYSPLLCON0</name>
+          <description>System PLL Configuration 0 Register</description>
+          <addressOffset>0x018</addressOffset>
+          <size>32</size>
+          <resetValue>0x00010000</resetValue>
+          <fields>
+            <field>
+              <name>NDIV</name>
+              <description>N-Divider Value</description>
+              <bitOffset>9</bitOffset>
+              <bitWidth>7</bitWidth>
+            </field>
+            <field>
+              <name>PLLPWD</name>
+              <description>System PLL Power Saving Mode</description>
+              <bitOffset>16</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>PDIV</name>
+              <description>P-Divider Value</description>
+              <bitOffset>24</bitOffset>
+              <bitWidth>3</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>CCUCON0</name>
+          <description>Clock Control Unit Configuration Register 0</description>
+          <addressOffset>0x030</addressOffset>
+          <size>32</size>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>STMDIV</name>
+              <description>STM Divider Value</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>4</bitWidth>
+            </field>
+            <field>
+              <name>SRIDIV</name>
+              <description>SRI Divider Value</description>
+              <bitOffset>8</bitOffset>
+              <bitWidth>4</bitWidth>
+            </field>
+            <field>
+              <name>SPBDIV</name>
+              <description>SPB Divider Value</description>
+              <bitOffset>16</bitOffset>
+              <bitWidth>4</bitWidth>
+            </field>
+            <field>
+              <name>UP</name>
+              <description>Update Request</description>
+              <bitOffset>30</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>LCK</name>
+              <description>Lock Status</description>
+              <bitOffset>31</bitOffset>
+              <bitWidth>1</bitWidth>
+              <access>read-only</access>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>RSTSTAT</name>
+          <description>Reset Status Register</description>
+          <addressOffset>0x050</addressOffset>
+          <size>32</size>
+          <access>read-only</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>SW</name>
+              <description>Software Reset Status</description>
+              <bitOffset>4</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>PORST</name>
+              <description>Power-On Reset Status</description>
+              <bitOffset>16</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+    <peripheral>
+      <name>WDT</name>
+      <description>Watchdog Timer Unit (WTU: PROTSE, Security and CPU0 WDT)</description>
+      <groupName>WDT</groupName>
+      <baseAddress>0xF0032000</baseAddress>
+      <addressBlock>
+        <offset>0x0</offset>
+        <size>0x200</size>
+        <usage>registers</usage>
+      </addressBlock>
+      <registers>
+        <register>
+          <name>WTU_PROTSE</name>
+          <description>WTU Protection Safe Endinit Register</description>
+          <addressOffset>0x000</addressOffset>
+          <size>32</size>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>STATE</name>
+              <description>Protection State Field</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>3</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>WTU_WDTSEC_CON0</name>
+          <description>Security Watchdog Control Register 0</description>
+          <addressOffset>0x010</addressOffset>
+          <size>32</size>
+          <resetValue>0xFFFC000E</resetValue>
+          <fields>
+            <field>
+              <name>LCK</name>
+              <description>Lock Status Bit</description>
+              <bitOffset>1</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>PW</name>
+              <description>Password Field</description>
+              <bitOffset>2</bitOffset>
+              <bitWidth>14</bitWidth>
+            </field>
+            <field>
+              <name>REL</name>
+              <description>Reload Value</description>
+              <bitOffset>16</bitOffset>
+              <bitWidth>16</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>WTU_WDTCPU0_CON0</name>
+          <description>CPU0 Watchdog Control Register 0</description>
+          <addressOffset>0x020</addressOffset>
+          <size>32</size>
+          <resetValue>0xFFFC000E</resetValue>
+          <fields>
+            <field>
+              <name>LCK</name>
+              <description>Lock Status Bit</description>
+              <bitOffset>1</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>PW</name>
+              <description>Password Field</description>
+              <bitOffset>2</bitOffset>
+              <bitWidth>14</bitWidth>
+            </field>
+            <field>
+              <name>REL</name>
+              <description>Reload Value</description>
+              <bitOffset>16</bitOffset>
+              <bitWidth>16</bitWidth>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+    <peripheral>
+      <name>SRC</name>
+      <description>Interrupt Router Service Request Control Nodes</description>
+      <groupName>INT</groupName>
+      <baseAddress>0xF4432000</baseAddress>
+      <addressBlock>
+        <offset>0x0</offset>
+        <size>0x1000</size>
+        <usage>registers</usage>
+      </addressBlock>
+      <registers>
+        <register>
+          <name>SRC_STM0SR0</name>
+          <description>STM0 Service Request 0 Control Register</description>
+          <addressOffset>0x200</addressOffset>
+          <size>32</size>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>SRPN</name>
+              <description>Service Request Priority Number</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>8</bitWidth>
+            </field>
+            <field>
+              <name>SRE</name>
+              <description>Service Request Enable</description>
+              <bitOffset>10</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>TOS</name>
+              <description>Type of Service Control</description>
+              <bitOffset>12</bitOffset>
+              <bitWidth>4</bitWidth>
+            </field>
+            <field>
+              <name>SRR</name>
+              <description>Service Request Flag</description>
+              <bitOffset>24</bitOffset>
+              <bitWidth>1</bitWidth>
+              <access>read-only</access>
+            </field>
+            <field>
+              <name>CLRR</name>
+              <description>Request Clear Bit</description>
+              <bitOffset>25</bitOffset>
+              <bitWidth>1</bitWidth>
+              <access>write-only</access>
+            </field>
+            <field>
+              <name>SETR</name>
+              <description>Request Set Bit</description>
+              <bitOffset>26</bitOffset>
+              <bitWidth>1</bitWidth>
+              <access>write-only</access>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>SRC_GPSR00</name>
+          <description>General Purpose Service Request Group 0 Node 0</description>
+          <addressOffset>0x800</addressOffset>
+          <size>32</size>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>SRPN</name>
+              <description>Service Request Priority Number</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>8</bitWidth>
+            </field>
+            <field>
+              <name>SRE</name>
+              <description>Service Request Enable</description>
+              <bitOffset>10</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>TOS</name>
+              <description>Type of Service Control</description>
+              <bitOffset>12</bitOffset>
+              <bitWidth>4</bitWidth>
+            </field>
+            <field>
+              <name>SRR</name>
+              <description>Service Request Flag</description>
+              <bitOffset>24</bitOffset>
+              <bitWidth>1</bitWidth>
+              <access>read-only</access>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+    <peripheral>
+      <name>CPU0_PROT</name>
+      <description>CPU0 Protection Register Block</description>
+      <groupName>PROT</groupName>
+      <baseAddress>0xF8800000</baseAddress>
+      <addressBlock>
+        <offset>0x0</offset>
+        <size>0x100</size>
+        <usage>registers</usage>
+      </addressBlock>
+      <registers>
+        <register>
+          <name>PROTSE</name>
+          <description>CPU0 Protection Safe Endinit Register</description>
+          <addressOffset>0x000</addressOffset>
+          <size>32</size>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>STATE</name>
+              <description>Protection State Field</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>3</bitWidth>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+    <peripheral>
+      <name>P00</name>
+      <description>GPIO Port 00</description>
+      <groupName>GPIO</groupName>
+      <baseAddress>0xF003D000</baseAddress>
+      <addressBlock>
+        <offset>0x0</offset>
+        <size>0x100</size>
+        <usage>registers</usage>
+      </addressBlock>
+      <registers>
+        <register>
+          <name>OUT</name>
+          <description>Port 00 Output Register</description>
+          <addressOffset>0x00</addressOffset>
+          <size>32</size>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>P0</name>
+              <description>Port 00 Output Bit 0</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>P1</name>
+              <description>Port 00 Output Bit 1</description>
+              <bitOffset>1</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>P2</name>
+              <description>Port 00 Output Bit 2</description>
+              <bitOffset>2</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>P3</name>
+              <description>Port 00 Output Bit 3</description>
+              <bitOffset>3</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>OMR</name>
+          <description>Port 00 Output Modification Register</description>
+          <addressOffset>0x04</addressOffset>
+          <size>32</size>
+          <access>write-only</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>PS0</name>
+              <description>Port 00 Set Bit 0</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>PCL0</name>
+              <description>Port 00 Clear Bit 0</description>
+              <bitOffset>16</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>IOCR0</name>
+          <description>Port 00 Input/Output Control Register 0 (Pins 0..3)</description>
+          <addressOffset>0x10</addressOffset>
+          <size>32</size>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>PC0</name>
+              <description>Port Control for Pin 0</description>
+              <bitOffset>3</bitOffset>
+              <bitWidth>5</bitWidth>
+            </field>
+            <field>
+              <name>PC1</name>
+              <description>Port Control for Pin 1</description>
+              <bitOffset>11</bitOffset>
+              <bitWidth>5</bitWidth>
+            </field>
+            <field>
+              <name>PC2</name>
+              <description>Port Control for Pin 2</description>
+              <bitOffset>19</bitOffset>
+              <bitWidth>5</bitWidth>
+            </field>
+            <field>
+              <name>PC3</name>
+              <description>Port Control for Pin 3</description>
+              <bitOffset>27</bitOffset>
+              <bitWidth>5</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>IN</name>
+          <description>Port 00 Input Register</description>
+          <addressOffset>0x24</addressOffset>
+          <size>32</size>
+          <access>read-only</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>P0</name>
+              <description>Port 00 Input Bit 0</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>P1</name>
+              <description>Port 00 Input Bit 1</description>
+              <bitOffset>1</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>P2</name>
+              <description>Port 00 Input Bit 2</description>
+              <bitOffset>2</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>P3</name>
+              <description>Port 00 Input Bit 3</description>
+              <bitOffset>3</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+  </peripherals>
+</device>
