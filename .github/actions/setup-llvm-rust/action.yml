@@ -15,22 +15,34 @@ runs:
       env:
         EXTRA_APT_PACKAGES: ${{ inputs.extra-apt-packages }}
       run: |
-        sudo apt-get update
-        sudo apt-get install -y ca-certificates curl gnupg
+        apt_opts=(
+          -o Acquire::Retries=5
+          -o Acquire::http::Timeout=30
+          -o Acquire::https::Timeout=30
+        )
+        sudo apt-get "${apt_opts[@]}" update
+        sudo apt-get "${apt_opts[@]}" install -y ca-certificates curl gnupg
         llvm_key="$(mktemp)"
         trap 'rm -f "$llvm_key"' EXIT
-        curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$llvm_key"
+        curl -fsSL \
+          --retry 5 \
+          --retry-delay 5 \
+          --retry-all-errors \
+          --connect-timeout 15 \
+          --max-time 60 \
+          https://apt.llvm.org/llvm-snapshot.gpg.key \
+          -o "$llvm_key"
         echo "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  $llvm_key" | sha256sum -c -
         sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg "$llvm_key"
         rm -f "$llvm_key"
         echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
           | sudo tee /etc/apt/sources.list.d/llvm-22.list
-        sudo apt-get update
+        sudo apt-get "${apt_opts[@]}" update
         extra_pkgs=()
         if [[ -n "${EXTRA_APT_PACKAGES:-}" ]]; then
           read -r -a extra_pkgs <<< "${EXTRA_APT_PACKAGES}"
         fi
-        sudo apt-get install -y \
+        sudo apt-get "${apt_opts[@]}" install -y \
           llvm-22 llvm-22-dev llvm-22-tools lld-22 clang-22 \
           binutils python3 \
           "${extra_pkgs[@]}"

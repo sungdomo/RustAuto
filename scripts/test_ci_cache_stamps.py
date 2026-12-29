@@ -640,6 +640,28 @@ class TestCiCacheStamps(unittest.TestCase):
         cc_action = (ROOT_DIR / ".github/actions/compiler-cache/action.yml").read_text(encoding="utf-8")
         self.assertIn("'upstream/llvm-project/llvm/utils/lit'", cc_action)
 
+        setup_action = (ROOT_DIR / ".github/actions/setup-llvm-rust/action.yml").read_text(
+            encoding="utf-8"
+        )
+        for needle in (
+            "--retry ",
+            "--retry-delay ",
+            "--retry-all-errors",
+            "--connect-timeout ",
+            "--max-time ",
+            "Acquire::Retries=",
+            "Acquire::http::Timeout=",
+            "Acquire::https::Timeout=",
+            "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  $llvm_key",
+            "sha256sum -c -",
+        ):
+            self.assertIn(needle, setup_action)
+        self.assertEqual(
+            setup_action.count('sudo apt-get "${apt_opts[@]}"'),
+            4,
+            msg="All four apt-get invocations in setup-llvm-rust should pass apt_opts",
+        )
+
     def test_safety_tools_manifest_make_cache_and_action_parity(self) -> None:
         build_mk = (ROOT_DIR / "mk/build.mk").read_text(encoding="utf-8")
         common_mk = (ROOT_DIR / "mk/common.mk").read_text(encoding="utf-8")
