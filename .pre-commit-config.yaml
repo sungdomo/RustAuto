@@ -36,3 +36,11 @@ repos:
         language: system
         types: [rust]
         pass_filenames: false
+
+      - id: workflow-hygiene
+        name: python3 scripts/check-hygiene.py
+        entry: python3 scripts/check-hygiene.py
+        language: python
+        additional_dependencies: [pyyaml==6.0.2]
+        files: ^\.github/(workflows|actions)/.*\.ya?ml$
+        pass_filenames: false

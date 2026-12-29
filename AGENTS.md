@@ -51,7 +51,7 @@ pre-commit run --all-files
 2. `cargo clippy --workspace --all-targets -- -D warnings`
 3. `ruff check --select E4,E7,E9,F scripts/ tests/`
 4. `shellcheck scripts/*.sh examples/cargo-c-ffi-demo/build-native.sh`
-5. `python3 scripts/check-hygiene.py` (trailing whitespace, EOF newlines excluding `patches/` and `tests/mcdc/target/`, and YAML validation)
+5. `python3 scripts/check-hygiene.py` (trailing whitespace, EOF newlines excluding `patches/` and `tests/mcdc/target/`, YAML validation, and rejecting `${{` expressions inside GitHub Actions `run:` blocks)
 
 ### 2. Host Fast Verification (`host-fast`)
 
