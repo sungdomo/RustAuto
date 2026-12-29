@@ -407,127 +407,12 @@ static int digit_val(int c) {
   return 36;
 }
 
-unsigned long strtoul(const char *nptr, char **endptr, int base) {
-  if (base != 0 && (base < 2 || base > 36)) {
-    errno = EINVAL;
-    if (endptr)
-      *endptr = (char *)nptr;
-    return 0;
-  }
-  const char *s = nptr;
-  while (isspace((unsigned char)*s))
-    ++s;
-  int neg = 0;
-  if (*s == '-') {
-    neg = 1;
-    ++s;
-  } else if (*s == '+') {
-    ++s;
-  }
-  if (base == 0) {
-    if (*s == '0' && (s[1] == 'x' || s[1] == 'X') && digit_val((unsigned char)s[2]) < 16) {
-      base = 16;
-      s += 2;
-    } else if (*s == '0') {
-      base = 8;
-    } else {
-      base = 10;
-    }
-  } else if (base == 16 && *s == '0' && (s[1] == 'x' || s[1] == 'X') &&
-             digit_val((unsigned char)s[2]) < 16) {
-    s += 2;
-  }
-  unsigned long acc = 0;
-  int any = 0;
-  int overflow = 0;
-  unsigned long ub = (unsigned long)base;
-  unsigned long cutoff = ULONG_MAX / ub;
-  unsigned long cutlim = ULONG_MAX % ub;
-  for (;;) {
-    int d = digit_val((unsigned char)*s);
-    if (d >= base)
-      break;
-    any = 1;
-    if (acc > cutoff || (acc == cutoff && (unsigned long)d > cutlim))
-      overflow = 1;
-    else
-      acc = acc * ub + (unsigned long)d;
-    ++s;
-  }
-  if (endptr)
-    *endptr = (char *)(any ? s : nptr);
-  if (overflow) {
-    errno = ERANGE;
-    return ULONG_MAX;
-  }
-  return neg ? (0UL - acc) : acc;
-}
-
-long strtol(const char *nptr, char **endptr, int base) {
-  if (base != 0 && (base < 2 || base > 36)) {
-    errno = EINVAL;
-    if (endptr)
-      *endptr = (char *)nptr;
-    return 0;
-  }
-  const char *s = nptr;
-  while (isspace((unsigned char)*s))
-    ++s;
-  int neg = 0;
-  if (*s == '-') {
-    neg = 1;
-    ++s;
-  } else if (*s == '+') {
-    ++s;
-  }
-  if (base == 0) {
-    if (*s == '0' && (s[1] == 'x' || s[1] == 'X') && digit_val((unsigned char)s[2]) < 16) {
-      base = 16;
-      s += 2;
-    } else if (*s == '0') {
-      base = 8;
-    } else {
-      base = 10;
-    }
-  } else if (base == 16 && *s == '0' && (s[1] == 'x' || s[1] == 'X') &&
-             digit_val((unsigned char)s[2]) < 16) {
-    s += 2;
-  }
-  unsigned long ub = (unsigned long)base;
-  unsigned long limit = neg ? ((unsigned long)LONG_MAX + 1UL) : (unsigned long)LONG_MAX;
-  unsigned long cutoff = limit / ub;
-  unsigned long cutlim = limit % ub;
-  unsigned long acc = 0;
-  int any = 0;
-  int overflow = 0;
-  for (;;) {
-    int d = digit_val((unsigned char)*s);
-    if (d >= base)
-      break;
-    any = 1;
-    if (acc > cutoff || (acc == cutoff && (unsigned long)d > cutlim))
-      overflow = 1;
-    else
-      acc = acc * ub + (unsigned long)d;
-    ++s;
-  }
-  if (endptr)
-    *endptr = (char *)(any ? s : nptr);
-  if (overflow) {
-    errno = ERANGE;
-    return neg ? LONG_MIN : LONG_MAX;
-  }
-  if (neg && acc == (unsigned long)LONG_MAX + 1UL)
-    return LONG_MIN;
-  return neg ? -(long)acc : (long)acc;
-}
-
-int atoi(const char *nptr) { return (int)strtol(nptr, NULL, 10); }
-long atol(const char *nptr) { return strtol(nptr, NULL, 10); }
-long long atoll(const char *nptr) { return strtoll(nptr, NULL, 10); }
-double atof(const char *nptr) { return strtod(nptr, NULL); }
-
-unsigned long long strtoull(const char *nptr, char **endptr, int base) {
+static unsigned long long strto_ull_core(const char *nptr, char **endptr,
+                                         int base, unsigned long long pos_limit,
+                                         unsigned long long neg_limit,
+                                         int *out_neg, int *out_overflow) {
+  *out_neg = 0;
+  *out_overflow = 0;
   if (base != 0 && (base < 2 || base > 36)) {
     errno = EINVAL;
     if (endptr)
@@ -544,64 +429,10 @@ unsigned long long strtoull(const char *nptr, char **endptr, int base) {
   } else if (*s == '+') {
     ++s;
   }
+  *out_neg = neg;
   if (base == 0) {
-    if (*s == '0' && (s[1] == 'x' || s[1] == 'X') && digit_val((unsigned char)s[2]) < 16) {
-      base = 16;
-      s += 2;
-    } else if (*s == '0') {
-      base = 8;
-    } else {
-      base = 10;
-    }
-  } else if (base == 16 && *s == '0' && (s[1] == 'x' || s[1] == 'X') &&
-             digit_val((unsigned char)s[2]) < 16) {
-    s += 2;
-  }
-  unsigned long long acc = 0ULL;
-  int any = 0;
-  int overflow = 0;
-  unsigned long long ub = (unsigned long long)base;
-  unsigned long long cutoff = ULLONG_MAX / ub;
-  unsigned long long cutlim = ULLONG_MAX % ub;
-  for (;;) {
-    int d = digit_val((unsigned char)*s);
-    if (d >= base)
-      break;
-    any = 1;
-    if (acc > cutoff || (acc == cutoff && (unsigned long long)d > cutlim))
-      overflow = 1;
-    else
-      acc = acc * ub + (unsigned long long)d;
-    ++s;
-  }
-  if (endptr)
-    *endptr = (char *)(any ? s : nptr);
-  if (overflow) {
-    errno = ERANGE;
-    return ULLONG_MAX;
-  }
-  return neg ? (0ULL - acc) : acc;
-}
-
-long long strtoll(const char *nptr, char **endptr, int base) {
-  if (base != 0 && (base < 2 || base > 36)) {
-    errno = EINVAL;
-    if (endptr)
-      *endptr = (char *)nptr;
-    return 0LL;
-  }
-  const char *s = nptr;
-  while (isspace((unsigned char)*s))
-    ++s;
-  int neg = 0;
-  if (*s == '-') {
-    neg = 1;
-    ++s;
-  } else if (*s == '+') {
-    ++s;
-  }
-  if (base == 0) {
-    if (*s == '0' && (s[1] == 'x' || s[1] == 'X') && digit_val((unsigned char)s[2]) < 16) {
+    if (*s == '0' && (s[1] == 'x' || s[1] == 'X') &&
+        digit_val((unsigned char)s[2]) < 16) {
       base = 16;
       s += 2;
     } else if (*s == '0') {
@@ -614,7 +445,7 @@ long long strtoll(const char *nptr, char **endptr, int base) {
     s += 2;
   }
   unsigned long long ub = (unsigned long long)base;
-  unsigned long long limit = neg ? ((unsigned long long)LLONG_MAX + 1ULL) : (unsigned long long)LLONG_MAX;
+  unsigned long long limit = neg ? neg_limit : pos_limit;
   unsigned long long cutoff = limit / ub;
   unsigned long long cutlim = limit % ub;
   unsigned long long acc = 0ULL;
@@ -635,9 +466,63 @@ long long strtoll(const char *nptr, char **endptr, int base) {
     *endptr = (char *)(any ? s : nptr);
   if (overflow) {
     errno = ERANGE;
-    return neg ? LLONG_MIN : LLONG_MAX;
+    *out_overflow = 1;
+    return limit;
   }
-  if (neg && acc == (unsigned long long)LLONG_MAX + 1ULL)
+  return acc;
+}
+
+unsigned long strtoul(const char *nptr, char **endptr, int base) {
+  int neg = 0;
+  int overflow = 0;
+  unsigned long long acc = strto_ull_core(
+      nptr, endptr, base, (unsigned long long)ULONG_MAX,
+      (unsigned long long)ULONG_MAX, &neg, &overflow);
+  if (overflow)
+    return ULONG_MAX;
+  unsigned long val = (unsigned long)acc;
+  return neg ? (0UL - val) : val;
+}
+
+long strtol(const char *nptr, char **endptr, int base) {
+  int neg = 0;
+  int overflow = 0;
+  unsigned long long pos_limit = (unsigned long long)LONG_MAX;
+  unsigned long long neg_limit = pos_limit + 1ULL;
+  unsigned long long acc = strto_ull_core(
+      nptr, endptr, base, pos_limit, neg_limit, &neg, &overflow);
+  if (overflow)
+    return neg ? LONG_MIN : LONG_MAX;
+  if (neg && acc == neg_limit)
+    return LONG_MIN;
+  return neg ? -(long)acc : (long)acc;
+}
+
+int atoi(const char *nptr) { return (int)strtol(nptr, NULL, 10); }
+long atol(const char *nptr) { return strtol(nptr, NULL, 10); }
+long long atoll(const char *nptr) { return strtoll(nptr, NULL, 10); }
+double atof(const char *nptr) { return strtod(nptr, NULL); }
+
+unsigned long long strtoull(const char *nptr, char **endptr, int base) {
+  int neg = 0;
+  int overflow = 0;
+  unsigned long long acc = strto_ull_core(
+      nptr, endptr, base, ULLONG_MAX, ULLONG_MAX, &neg, &overflow);
+  if (overflow)
+    return ULLONG_MAX;
+  return neg ? (0ULL - acc) : acc;
+}
+
+long long strtoll(const char *nptr, char **endptr, int base) {
+  int neg = 0;
+  int overflow = 0;
+  unsigned long long pos_limit = (unsigned long long)LLONG_MAX;
+  unsigned long long neg_limit = pos_limit + 1ULL;
+  unsigned long long acc = strto_ull_core(
+      nptr, endptr, base, pos_limit, neg_limit, &neg, &overflow);
+  if (overflow)
+    return neg ? LLONG_MIN : LLONG_MAX;
+  if (neg && acc == neg_limit)
     return LLONG_MIN;
   return neg ? -(long long)acc : (long long)acc;
 }
