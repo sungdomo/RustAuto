@@ -8,12 +8,14 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 from unittest import mock
 
@@ -37,16 +39,6 @@ RH850_TARGETS = (
     "rh850-g4mh-unknown-none-eabi",
     "rh850-g3m-unknown-none-ccrh",
     "rh850-g4mh-unknown-none-ccrh",
-)
-SAFETY_TOOL_BINS = (
-    "target/release/rustauto-targets",
-    "target/release/rustauto-safety-check",
-    "target/release/rustauto-self-test",
-    "target/release/rustauto-up",
-    "target/release/rustauto-stack-analyzer",
-    "target/release/cargo-rustauto-cov",
-    "target/release/cargo-rustauto-new",
-    "target/release/rustauto-runner",
 )
 
 VALIDATE_RUSTC_TARGETS = [
@@ -127,6 +119,173 @@ def _load_module(filename: str, module_name: str):
     return mod
 
 
+CACHE_STAMPS_MOD = _load_module("cache-stamps.py", "cache_stamps")
+SAFETY_TOOL_BINS = CACHE_STAMPS_MOD.SAFETY_TOOL_BINS
+SAFETY_TOOL_CRATES = CACHE_STAMPS_MOD.SAFETY_TOOL_CRATES
+
+
+def _join_make_continuations(lines: list[str], start_idx: int) -> str:
+    """Join a Make line and any subsequent backslash-continued lines."""
+    parts: list[str] = []
+    idx = start_idx
+    while idx < len(lines):
+        line = lines[idx]
+        continued = line.rstrip().endswith("\\")
+        parts.append(line.rstrip()[:-1] if continued else line)
+        if not continued:
+            break
+        idx += 1
+    return " ".join(parts)
+
+
+def _parse_safety_tools_packages(build_mk_text: str) -> list[str]:
+    """Extract `-p <package>` arguments from the `$(STAMP_DIR)/safety-tools.stamp` recipe."""
+    lines = build_mk_text.splitlines()
+    target_idx = None
+    for idx, line in enumerate(lines):
+        if line.startswith("$(STAMP_DIR)/safety-tools.stamp:"):
+            target_idx = idx
+            break
+    if target_idx is None:
+        raise AssertionError("Could not find $(STAMP_DIR)/safety-tools.stamp target in mk/build.mk")
+
+    recipe_lines: list[str] = []
+    idx = target_idx + 1
+    while idx < len(lines):
+        line = lines[idx]
+        if line.startswith("\t"):
+            recipe_lines.append(line.lstrip("\t"))
+            idx += 1
+        elif not line.strip():
+            break
+        else:
+            break
+
+    joined = re.sub(r"\\\s*\n\s*", " ", "\n".join(recipe_lines))
+    packages = re.findall(r"(?:^|\s)-p\s+([A-Za-z0-9_-]+)", joined)
+    if not packages:
+        raise AssertionError("No -p <package> arguments found in safety-tools.stamp recipe")
+    return packages
+
+
+def _resolve_safety_tools_from_manifests(
+    root_dir: Path,
+    packages: list[str],
+) -> tuple[set[str], set[str]]:
+    """Resolve all safety-tool binary paths and transitive local path crate names via Cargo.toml."""
+    workspace_manifest = tomllib.loads((root_dir / "Cargo.toml").read_text(encoding="utf-8"))
+    members = workspace_manifest.get("workspace", {}).get("members", [])
+
+    pkg_by_name: dict[str, tuple[Path, dict]] = {}
+    pkg_by_dir: dict[Path, tuple[str, dict]] = {}
+    for member in members:
+        member_dir = (root_dir / member).resolve()
+        manifest = tomllib.loads((member_dir / "Cargo.toml").read_text(encoding="utf-8"))
+        pkg_name = manifest["package"]["name"]
+        pkg_by_name[pkg_name] = (member_dir, manifest)
+        pkg_by_dir[member_dir] = (pkg_name, manifest)
+
+    def _collect_dep_tables(manifest: dict) -> list[dict]:
+        tables: list[dict] = []
+        for section in ("dependencies", "build-dependencies"):
+            tbl = manifest.get(section)
+            if isinstance(tbl, dict):
+                tables.append(tbl)
+        target_tbl = manifest.get("target")
+        if isinstance(target_tbl, dict):
+            for cfg_tbl in target_tbl.values():
+                if not isinstance(cfg_tbl, dict):
+                    continue
+                for section in ("dependencies", "build-dependencies"):
+                    tbl = cfg_tbl.get(section)
+                    if isinstance(tbl, dict):
+                        tables.append(tbl)
+        return tables
+
+    # BFS over transitive local path dependencies (excluding dev-dependencies).
+    crates_root = (root_dir / "crates").resolve()
+    resolved_crates: set[str] = set()
+    queue = list(packages)
+    visited: set[str] = set()
+    while queue:
+        pkg_name = queue.pop(0)
+        if pkg_name in visited:
+            continue
+        visited.add(pkg_name)
+        if pkg_name not in pkg_by_name:
+            raise AssertionError(f"Package '{pkg_name}' not found in workspace Cargo.toml members")
+        pkg_dir, manifest = pkg_by_name[pkg_name]
+        rel_crate = pkg_dir.relative_to(crates_root).as_posix()
+        resolved_crates.add(rel_crate)
+
+        for dep_table in _collect_dep_tables(manifest):
+            for dep_spec in dep_table.values():
+                if isinstance(dep_spec, dict) and "path" in dep_spec:
+                    dep_dir = (pkg_dir / dep_spec["path"]).resolve()
+                    if dep_dir in pkg_by_dir:
+                        dep_pkg_name, _ = pkg_by_dir[dep_dir]
+                    else:
+                        dep_manifest = tomllib.loads(
+                            (dep_dir / "Cargo.toml").read_text(encoding="utf-8")
+                        )
+                        dep_pkg_name = dep_manifest["package"]["name"]
+                        pkg_by_name[dep_pkg_name] = (dep_dir, dep_manifest)
+                        pkg_by_dir[dep_dir] = (dep_pkg_name, dep_manifest)
+                    if dep_pkg_name not in visited:
+                        queue.append(dep_pkg_name)
+
+    # Resolve all binary targets (explicit [[bin]] + Cargo autobins) for the -p packages.
+    resolved_bins: set[str] = set()
+    for pkg_name in packages:
+        pkg_dir, manifest = pkg_by_name[pkg_name]
+        explicit_paths: set[str] = set()
+        for bin_entry in manifest.get("bin", []):
+            bin_name = bin_entry["name"]
+            resolved_bins.add(f"target/release/{bin_name}")
+            if "path" in bin_entry:
+                explicit_paths.add(Path(bin_entry["path"]).as_posix())
+            else:
+                explicit_paths.add(f"src/bin/{bin_name}.rs")
+                explicit_paths.add(f"src/bin/{bin_name}/main.rs")
+                if bin_name == pkg_name:
+                    explicit_paths.add("src/main.rs")
+
+        if manifest.get("package", {}).get("autobins", True):
+            if (pkg_dir / "src/main.rs").is_file() and "src/main.rs" not in explicit_paths:
+                resolved_bins.add(f"target/release/{pkg_name}")
+            src_bin_dir = pkg_dir / "src/bin"
+            if src_bin_dir.is_dir():
+                for rs_file in sorted(src_bin_dir.glob("*.rs")):
+                    rel = f"src/bin/{rs_file.name}"
+                    if rel not in explicit_paths:
+                        resolved_bins.add(f"target/release/{rs_file.stem}")
+                for main_rs in sorted(src_bin_dir.glob("*/main.rs")):
+                    rel = f"src/bin/{main_rs.parent.name}/main.rs"
+                    if rel not in explicit_paths:
+                        resolved_bins.add(f"target/release/{main_rs.parent.name}")
+
+    return resolved_bins, resolved_crates
+
+
+def _parse_safety_tools_srcs_crates(common_mk_text: str) -> tuple[set[str], set[str]]:
+    """Return (cargo_toml_crates, src_dir_crates) listed in SAFETY_TOOLS_SRCS in mk/common.mk."""
+    lines = common_mk_text.splitlines()
+    for idx, line in enumerate(lines):
+        if line.startswith("SAFETY_TOOLS_SRCS"):
+            definition = _join_make_continuations(lines, idx)
+            cargo_toml_crates = set(
+                re.findall(r"crates/([A-Za-z0-9_-]+)/Cargo\.toml", definition)
+            )
+            src_dir_crates = set(re.findall(r"crates/([A-Za-z0-9_-]+)/src\b", definition))
+            return cargo_toml_crates, src_dir_crates
+    raise AssertionError("Could not find SAFETY_TOOLS_SRCS definition in mk/common.mk")
+
+
+def _parse_cached_release_bins(action_yml_text: str) -> set[str]:
+    """Return all 'target/release/...' entries cached by toolchain-cache/action.yml."""
+    return set(re.findall(r"'(target/release/[A-Za-z0-9_-]+)'", action_yml_text))
+
+
 def _prepare_mock_workspace(workspace: Path) -> None:
     """Copy minimal repo build definitions and populate simulated cached artifacts."""
     shutil.copy2(ROOT_DIR / "Makefile", workspace / "Makefile")
@@ -152,12 +311,7 @@ def _prepare_mock_workspace(workspace: Path) -> None:
         "crates/rustauto-atomic64/src",
         "crates/rustauto-rh850/src",
         "crates/rustauto-tricore/src",
-        "crates/rustauto-targets",
-        "crates/rustauto-stack-analyzer",
-        "crates/cargo-rustauto-cov",
-        "crates/cargo-rustauto-new",
-        "crates/rustauto-qemu-runner",
-        "crates/rustauto-elf",
+        *(f"crates/{crate}" for crate in SAFETY_TOOL_CRATES),
         "runtime/c",
         "bsp",
     ):
@@ -382,6 +536,42 @@ class TestCiCacheStamps(unittest.TestCase):
             force_out = _run_make_dry_run(ws, ["build-rh850-hal"], extra_args=["FORCE=1"])
             self.assertEqual(force_out.count("--crate-name rustauto_rh850"), len(RH850_TARGETS))
 
+    def test_editing_rustauto_bmhd_invalidates_safety_tools_and_triggers_rebuild(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rustauto-cache-bmhd-") as td:
+            ws = Path(td)
+            _prepare_mock_workspace(ws)
+
+            subprocess.run(
+                [sys.executable, str(ws / "scripts/cache-stamps.py"), "record", "--root", str(ws)],
+                check=True,
+                capture_output=True,
+            )
+
+            old_ns = time.time_ns() - 3600 * 1_000_000_000
+            for cached in (ws / "build", ws / "target/release"):
+                _set_tree_mtime(cached, old_ns)
+
+            bmhd_src = ws / "crates/rustauto-bmhd/src/lib.rs"
+            bmhd_src.write_text(
+                bmhd_src.read_text(encoding="utf-8") + "\n// modified bmhd\n",
+                encoding="utf-8",
+            )
+
+            rest = subprocess.run(
+                [sys.executable, str(ws / "scripts/cache-stamps.py"), "restore", "--root", str(ws)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(rest.returncode, 0, msg=rest.stderr)
+            self.assertIn("invalidated: safety-tools, install-toolchain", rest.stdout)
+
+            safety_out = _run_make_dry_run(ws, ["build-safety-tools"])
+            self.assertIn("cargo build --offline --release", safety_out)
+
+            rh850_out = _run_make_dry_run(ws, ["build-rh850-hal"])
+            self.assertNotIn("--crate-name rustauto_rh850", rh850_out)
+
     def test_build_c_runtime_is_fresh_digest_fallback(self) -> None:
         mod = _load_module("build-c-runtime.py", "test_build_c_runtime_mod")
         with tempfile.TemporaryDirectory(prefix="rustauto-crt-fresh-") as td:
@@ -441,13 +631,7 @@ class TestCiCacheStamps(unittest.TestCase):
         tc_action = (ROOT_DIR / ".github/actions/toolchain-cache/action.yml").read_text(encoding="utf-8")
         for needle in (
             "'build/stamps'",
-            "'target/release/rustauto-targets'",
-            "'target/release/rustauto-safety-check'",
-            "'target/release/rustauto-self-test'",
-            "'target/release/rustauto-stack-analyzer'",
-            "'target/release/cargo-rustauto-cov'",
-            "'target/release/cargo-rustauto-new'",
-            "'target/release/rustauto-runner'",
+            *(f"'{bin_path}'" for bin_path in SAFETY_TOOL_BINS),
             "python3 scripts/cache-stamps.py record",
             "python3 scripts/cache-stamps.py restore",
         ):
@@ -455,6 +639,44 @@ class TestCiCacheStamps(unittest.TestCase):
 
         cc_action = (ROOT_DIR / ".github/actions/compiler-cache/action.yml").read_text(encoding="utf-8")
         self.assertIn("'upstream/llvm-project/llvm/utils/lit'", cc_action)
+
+    def test_safety_tools_manifest_make_cache_and_action_parity(self) -> None:
+        build_mk = (ROOT_DIR / "mk/build.mk").read_text(encoding="utf-8")
+        common_mk = (ROOT_DIR / "mk/common.mk").read_text(encoding="utf-8")
+        tc_action = (ROOT_DIR / ".github/actions/toolchain-cache/action.yml").read_text(
+            encoding="utf-8"
+        )
+
+        packages = _parse_safety_tools_packages(build_mk)
+        expected_bins, expected_crates = _resolve_safety_tools_from_manifests(ROOT_DIR, packages)
+        make_toml_crates, make_src_crates = _parse_safety_tools_srcs_crates(common_mk)
+        action_bins = _parse_cached_release_bins(tc_action)
+
+        self.assertEqual(
+            set(SAFETY_TOOL_BINS),
+            expected_bins,
+            msg="scripts/cache-stamps.py SAFETY_TOOL_BINS drifted from Cargo.toml [[bin]] targets",
+        )
+        self.assertEqual(
+            action_bins,
+            expected_bins,
+            msg=".github/actions/toolchain-cache/action.yml cached binaries drifted from Cargo.toml",
+        )
+        self.assertEqual(
+            set(SAFETY_TOOL_CRATES),
+            expected_crates,
+            msg="scripts/cache-stamps.py SAFETY_TOOL_CRATES drifted from transitive path dependencies",
+        )
+        self.assertEqual(
+            make_toml_crates,
+            expected_crates,
+            msg="mk/common.mk SAFETY_TOOLS_SRCS Cargo.toml list drifted from transitive path dependencies",
+        )
+        self.assertEqual(
+            make_src_crates,
+            expected_crates,
+            msg="mk/common.mk SAFETY_TOOLS_SRCS src dir list drifted from transitive path dependencies",
+        )
 
     def test_sha256_file_deduplicates_symlinked_clang_binaries(self) -> None:
         bcr_mod = _load_module("build-c-runtime.py", "test_bcr_symlink_mod")

@@ -73,6 +73,7 @@ SAFETY_TOOL_CRATES = (
     "cargo-rustauto-new",
     "rustauto-qemu-runner",
     "rustauto-elf",
+    "rustauto-bmhd",
 )
 
 
