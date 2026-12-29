@@ -432,39 +432,67 @@ fn rustup_unlink_toolchain(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+trait RustupClient {
+    fn is_available(&self) -> bool;
+    fn has_toolchain(&self, name: &str) -> bool;
+    fn link_toolchain(&self, name: &str, target_dir: &Path) -> Result<(), String>;
+    fn unlink_toolchain(&self, name: &str) -> Result<(), String>;
+}
+
+struct SystemRustup;
+
+impl RustupClient for SystemRustup {
+    fn is_available(&self) -> bool {
+        rustup_available()
+    }
+
+    fn has_toolchain(&self, name: &str) -> bool {
+        rustup_has_toolchain(name)
+    }
+
+    fn link_toolchain(&self, name: &str, target_dir: &Path) -> Result<(), String> {
+        rustup_link_toolchain(name, target_dir)
+    }
+
+    fn unlink_toolchain(&self, name: &str) -> Result<(), String> {
+        rustup_unlink_toolchain(name)
+    }
+}
+
 fn update_rustup_links(
     ver: &str,
     target_dir: &Path,
     explicit_link: Option<&str>,
+    rustup: &impl RustupClient,
 ) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
     if let Some(link_name) = explicit_link {
-        if !rustup_available() {
+        if !rustup.is_available() {
             return Err(format!(
                 "rustup not found on PATH; cannot link '{link_name}'"
             ));
         }
         if !ver.is_empty() && link_name == "rustauto" {
             let versioned = format!("rustauto-{ver}");
-            rustup_link_toolchain(&versioned, target_dir)?;
+            rustup.link_toolchain(&versioned, target_dir)?;
             notes.push(format!(
                 "[rustauto-up] Linked rustup toolchain '{versioned}' -> {}",
                 target_dir.display()
             ));
-            rustup_link_toolchain("rustauto", target_dir)?;
+            rustup.link_toolchain("rustauto", target_dir)?;
             notes.push(format!(
                 "[rustauto-up] Linked rustup toolchain 'rustauto' -> {}",
                 target_dir.display()
             ));
         } else {
-            rustup_link_toolchain(link_name, target_dir)?;
+            rustup.link_toolchain(link_name, target_dir)?;
             notes.push(format!(
                 "[rustauto-up] Linked rustup toolchain '{link_name}' -> {}",
                 target_dir.display()
             ));
         }
-    } else if rustup_has_toolchain("rustauto") {
-        rustup_link_toolchain("rustauto", target_dir)?;
+    } else if rustup.has_toolchain("rustauto") {
+        rustup.link_toolchain("rustauto", target_dir)?;
         notes.push(format!(
             "[rustauto-up] Updated rustup toolchain 'rustauto' -> {}",
             target_dir.display()
@@ -500,6 +528,35 @@ pub fn cmd_activate(
     version: &str,
     explicit_link: Option<&str>,
 ) -> Result<String, String> {
+    cmd_activate_with(home, version, explicit_link, &SystemRustup)
+}
+
+fn restore_activation_state(
+    home: &RustAutoHome,
+    prev_current_target: Option<&Path>,
+    prev_file_bytes: Option<&[u8]>,
+) {
+    let current_link = home.current_link();
+    if let Some(old_target) = prev_current_target {
+        let _ = atomic_symlink(old_target, &current_link);
+    } else {
+        let _ = fs::remove_file(&current_link);
+    }
+
+    let prev_file = home.previous_file();
+    if let Some(bytes) = prev_file_bytes {
+        let _ = atomic_write_bytes(&prev_file, bytes);
+    } else {
+        let _ = fs::remove_file(&prev_file);
+    }
+}
+
+fn cmd_activate_with(
+    home: &RustAutoHome,
+    version: &str,
+    explicit_link: Option<&str>,
+    rustup: &impl RustupClient,
+) -> Result<String, String> {
     validate_version(version)?;
     let target_dir = home.toolchain_dir(version);
     if !target_dir.is_dir() {
@@ -509,6 +566,17 @@ pub fn cmd_activate(
         ));
     }
 
+    if let Some(link_name) = explicit_link
+        && !rustup.is_available()
+    {
+        return Err(format!(
+            "rustup not found on PATH; cannot link '{link_name}'"
+        ));
+    }
+
+    let prev_current_target = fs::read_link(home.current_link()).ok();
+    let prev_file_bytes = fs::read(home.previous_file()).ok();
+
     if let Some(old_ver) = home.active_version()
         && old_ver != version
     {
@@ -516,14 +584,33 @@ pub fn cmd_activate(
     }
 
     let rel_target = Path::new("toolchains").join(version);
-    atomic_symlink(&rel_target, &home.current_link())?;
+    if let Err(err) = atomic_symlink(&rel_target, &home.current_link()) {
+        restore_activation_state(
+            home,
+            prev_current_target.as_deref(),
+            prev_file_bytes.as_deref(),
+        );
+        return Err(err);
+    }
+
+    let rustup_notes = match update_rustup_links(version, &target_dir, explicit_link, rustup) {
+        Ok(notes) => notes,
+        Err(err) => {
+            restore_activation_state(
+                home,
+                prev_current_target.as_deref(),
+                prev_file_bytes.as_deref(),
+            );
+            return Err(err);
+        }
+    };
 
     let mut lines = vec![format!(
         "[rustauto-up] Active RustAuto toolchain: {version} ({} -> {})",
         home.current_link().display(),
         rel_target.display()
     )];
-    lines.extend(update_rustup_links(version, &target_dir, explicit_link)?);
+    lines.extend(rustup_notes);
     Ok(format!("{}\n", lines.join("\n")))
 }
 
@@ -565,6 +652,12 @@ pub fn cmd_verify(
     version: Option<&str>,
     prefix: Option<&Path>,
 ) -> Result<String, String> {
+    if version.is_some() && prefix.is_some() {
+        return Err(
+            "cannot specify both <version> and --prefix/--toolchain-dir for 'verify'".to_string(),
+        );
+    }
+
     let target_dir = if let Some(ver) = version {
         validate_version(ver)?;
         home.toolchain_dir(ver)
@@ -624,6 +717,14 @@ pub fn cmd_verify(
 
 /// Safely uninstall a version without removing `${RUSTAUTO_HOME}/bin/rustauto-up`.
 pub fn cmd_uninstall(home: &RustAutoHome, version: &str) -> Result<String, String> {
+    cmd_uninstall_with(home, version, &SystemRustup)
+}
+
+fn cmd_uninstall_with(
+    home: &RustAutoHome,
+    version: &str,
+    rustup: &impl RustupClient,
+) -> Result<String, String> {
     validate_version(version)?;
     let target_dir = home.toolchain_dir(version);
     if !target_dir.is_dir() {
@@ -633,13 +734,31 @@ pub fn cmd_uninstall(home: &RustAutoHome, version: &str) -> Result<String, Strin
         ));
     }
 
+    let is_active = home.active_version().as_deref() == Some(version);
     let mut lines = Vec::new();
-    if home.active_version().as_deref() == Some(version) {
-        let _ = fs::remove_file(home.current_link());
-        if rustup_has_toolchain("rustauto") {
-            rustup_unlink_toolchain("rustauto")?;
-            lines.push("[rustauto-up] Unlinked rustup toolchain 'rustauto'".to_string());
+    let mut unlinked_rustauto = false;
+
+    if is_active && rustup.has_toolchain("rustauto") {
+        rustup.unlink_toolchain("rustauto")?;
+        unlinked_rustauto = true;
+        lines.push("[rustauto-up] Unlinked rustup toolchain 'rustauto'".to_string());
+    }
+
+    let versioned_name = format!("rustauto-{version}");
+    if rustup.has_toolchain(&versioned_name) {
+        if let Err(err) = rustup.unlink_toolchain(&versioned_name) {
+            if unlinked_rustauto {
+                let _ = rustup.link_toolchain("rustauto", &target_dir);
+            }
+            return Err(err);
         }
+        lines.push(format!(
+            "[rustauto-up] Unlinked rustup toolchain '{versioned_name}'"
+        ));
+    }
+
+    if is_active {
+        let _ = fs::remove_file(home.current_link());
     }
 
     let prev_file = home.previous_file();
@@ -654,14 +773,6 @@ pub fn cmd_uninstall(home: &RustAutoHome, version: &str) -> Result<String, Strin
         .map_err(|e| format!("failed to remove '{}': {e}", target_dir.display()))?;
     lines.push(format!("[rustauto-up] Removed {}", target_dir.display()));
 
-    let versioned_name = format!("rustauto-{version}");
-    if rustup_has_toolchain(&versioned_name) {
-        rustup_unlink_toolchain(&versioned_name)?;
-        lines.push(format!(
-            "[rustauto-up] Unlinked rustup toolchain '{versioned_name}'"
-        ));
-    }
-
     Ok(format!("{}\n", lines.join("\n")))
 }
 
@@ -671,7 +782,7 @@ pub enum PinSource {
     CliFlag(String),
     RustAutoManifest {
         path: PathBuf,
-        version: String,
+        version: Option<String>,
     },
     RustToolchainManifest {
         path: PathBuf,
@@ -743,12 +854,13 @@ fn parse_toml_string_value(raw: &str) -> Option<String> {
     }
 }
 
-/// Parse a `rustauto.toml` manifest file and return the pinned version string.
+/// Parse a `rustauto.toml` manifest file and return the pinned version string,
+/// or `Ok(None)` when `channel = "rustauto"` selects the active `current` symlink.
 ///
 /// Supported forms:
-/// - `[toolchain]` table with `version = "0.4.0"` or `channel = "rustauto-0.4.0"`
-/// - Top-level `version = "0.4.0"` or `toolchain = "0.4.0"`
-pub fn parse_rustauto_manifest(content: &str, path: &Path) -> Result<String, String> {
+/// - `[toolchain]` table with `version = "0.4.0"`, `channel = "rustauto-0.4.0"`, or `channel = "rustauto"`
+/// - Top-level `version = "0.4.0"`, `toolchain = "0.4.0"`, or `channel = "rustauto"`
+pub fn parse_rustauto_manifest(content: &str, path: &Path) -> Result<Option<String>, String> {
     let mut section = String::new();
     let mut found_version: Option<String> = None;
     let mut found_channel: Option<String> = None;
@@ -781,12 +893,17 @@ pub fn parse_rustauto_manifest(content: &str, path: &Path) -> Result<String, Str
     }
 
     if let Some(ver) = found_version {
-        return normalize_toolchain_version(&ver)
-            .map_err(|e| format!("invalid toolchain version in '{}': {e}", path.display()));
+        let normalized = normalize_toolchain_version(&ver)
+            .map_err(|e| format!("invalid toolchain version in '{}': {e}", path.display()))?;
+        return Ok(Some(normalized));
     }
     if let Some(chan) = found_channel {
-        return normalize_toolchain_version(&chan)
-            .map_err(|e| format!("invalid toolchain channel in '{}': {e}", path.display()));
+        if chan.trim() == "rustauto" {
+            return Ok(None);
+        }
+        let normalized = normalize_toolchain_version(&chan)
+            .map_err(|e| format!("invalid toolchain channel in '{}': {e}", path.display()))?;
+        return Ok(Some(normalized));
     }
     Err(format!(
         "manifest '{}' does not specify a toolchain version (expected [toolchain] version = \"<ver>\" or channel = \"rustauto-<ver>\")",
@@ -897,7 +1014,10 @@ pub fn resolve_toolchain_root_for_exec(
             }
             Ok(dir)
         }
-        PinSource::RustAutoManifest { path, version } => {
+        PinSource::RustAutoManifest {
+            path,
+            version: Some(version),
+        } => {
             let dir = home.toolchain_dir(&version);
             if !dir.is_dir() {
                 return Err(format!(
@@ -922,7 +1042,9 @@ pub fn resolve_toolchain_root_for_exec(
             }
             Ok(dir)
         }
-        PinSource::RustToolchainManifest { version: None, .. } | PinSource::ActiveCurrent => {
+        PinSource::RustAutoManifest { version: None, .. }
+        | PinSource::RustToolchainManifest { version: None, .. }
+        | PinSource::ActiveCurrent => {
             let current = home.current_link();
             if current.exists() || fs::symlink_metadata(&current).is_ok() {
                 fs::canonicalize(&current).map_err(|e| {
@@ -1089,6 +1211,29 @@ pub struct InstallOptions {
 /// stages into a sibling temp directory, atomically swaps into place, installs persistent
 /// `${RUSTAUTO_HOME}/bin/rustauto-up`, and activates/links the toolchain.
 pub fn cmd_install(home: &RustAutoHome, opts: &InstallOptions) -> Result<String, String> {
+    cmd_install_with(home, opts, &SystemRustup)
+}
+
+fn rollback_installed_target(target_dir: &Path, backup_dir: Option<&Path>) {
+    let _ = fs::remove_dir_all(target_dir);
+    if let Some(backup) = backup_dir {
+        let _ = fs::rename(backup, target_dir);
+    }
+}
+
+fn cmd_install_with(
+    home: &RustAutoHome,
+    opts: &InstallOptions,
+    rustup: &impl RustupClient,
+) -> Result<String, String> {
+    if let Some(link_name) = &opts.link_name
+        && !rustup.is_available()
+    {
+        return Err(format!(
+            "rustup not found on PATH; cannot link '{link_name}'"
+        ));
+    }
+
     let source_abs = make_absolute(&opts.source)?;
     if !source_abs.exists() {
         return Err(format!(
@@ -1224,21 +1369,24 @@ pub fn cmd_install(home: &RustAutoHome, opts: &InstallOptions) -> Result<String,
         msg.trim_end().to_string()
     })?;
 
-    // 4. Atomic directory swap.
+    // 4. Atomic directory swap (keep prior backup alive until activation/linking succeeds).
+    let mut backup_guard: Option<TempDirGuard> = None;
+    let mut backup_dir: Option<PathBuf> = None;
     if target_dir.exists() || fs::symlink_metadata(&target_dir).is_ok() {
-        let backup_guard = TempDirGuard::create_in(parent_dir, ".rustauto-old")?;
-        let backup_dir = backup_guard.path().join("prev");
-        fs::rename(&target_dir, &backup_dir)
+        let guard = TempDirGuard::create_in(parent_dir, ".rustauto-old")?;
+        let prev_backup = guard.path().join("prev");
+        fs::rename(&target_dir, &prev_backup)
             .map_err(|e| format!("failed to back up existing '{}': {e}", target_dir.display()))?;
         if let Err(err) = fs::rename(&stage_dir, &target_dir) {
-            let _ = fs::rename(&backup_dir, &target_dir);
+            let _ = fs::rename(&prev_backup, &target_dir);
             return Err(format!(
                 "failed to move staged toolchain into '{}': {err} (restored previous installation)",
                 target_dir.display()
             ));
         }
         stage_guard.disarm();
-        drop(backup_guard);
+        backup_dir = Some(prev_backup);
+        backup_guard = Some(guard);
     } else {
         fs::rename(&stage_dir, &target_dir).map_err(|e| {
             format!(
@@ -1254,8 +1402,15 @@ pub fn cmd_install(home: &RustAutoHome, opts: &InstallOptions) -> Result<String,
         target_dir.display()
     );
 
-    // 5. Persist rustauto-up into ${RUSTAUTO_HOME}/bin/rustauto-up for managed installs.
+    // 5. Activate/link first (rolling back target_dir on failure), then persist rustauto-up.
     if managed {
+        let act_out = match cmd_activate_with(home, &version, opts.link_name.as_deref(), rustup) {
+            Ok(o) => o,
+            Err(err) => {
+                rollback_installed_target(&target_dir, backup_dir.as_deref());
+                return Err(err);
+            }
+        };
         let staged_up = target_dir.join("bin").join("rustauto-up");
         if is_executable_file(&staged_up) {
             atomic_copy_file(&staged_up, &home.manager_bin())?;
@@ -1264,21 +1419,19 @@ pub fn cmd_install(home: &RustAutoHome, opts: &InstallOptions) -> Result<String,
                 home.manager_bin().display()
             ));
         }
-        let act_out = cmd_activate(home, &version, opts.link_name.as_deref())?;
         out.push_str(&act_out);
     } else if let Some(link_name) = &opts.link_name {
-        if !rustup_available() {
-            return Err(format!(
-                "rustup not found on PATH; cannot link '{link_name}'"
-            ));
+        if let Err(err) = rustup.link_toolchain(link_name, &target_dir) {
+            rollback_installed_target(&target_dir, backup_dir.as_deref());
+            return Err(err);
         }
-        rustup_link_toolchain(link_name, &target_dir)?;
         out.push_str(&format!(
             "[rustauto-up] Linked rustup toolchain '{link_name}' -> {}\n",
             target_dir.display()
         ));
     }
 
+    drop(backup_guard);
     Ok(out)
 }
 
@@ -1478,15 +1631,23 @@ mod tests {
         let p = Path::new("rustauto.toml");
         assert_eq!(
             parse_rustauto_manifest("[toolchain]\nversion = \"0.4.0\" # pinned\n", p).unwrap(),
-            "0.4.0"
+            Some("0.4.0".to_string())
         );
         assert_eq!(
             parse_rustauto_manifest("[toolchain]\nchannel = 'rustauto-0.3.0'\n", p).unwrap(),
-            "0.3.0"
+            Some("0.3.0".to_string())
+        );
+        assert_eq!(
+            parse_rustauto_manifest("[toolchain]\nchannel = \"rustauto\"\n", p).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_rustauto_manifest("channel = \"rustauto\"\n", p).unwrap(),
+            None
         );
         assert_eq!(
             parse_rustauto_manifest("version = \"0.5.0-beta1\"\n", p).unwrap(),
-            "0.5.0-beta1"
+            Some("0.5.0-beta1".to_string())
         );
         assert!(parse_rustauto_manifest("[other]\nfoo = \"bar\"\n", p).is_err());
 
@@ -1535,8 +1696,18 @@ mod tests {
         assert_eq!(
             resolve_project_pin(&nested, None).unwrap(),
             PinSource::RustAutoManifest {
+                path: ra_path.clone(),
+                version: Some("0.4.0".to_string()),
+            }
+        );
+
+        // channel = "rustauto" in rustauto.toml resolves to active symlink sentinel (None)
+        fs::write(&ra_path, "[toolchain]\nchannel = \"rustauto\"\n").unwrap();
+        assert_eq!(
+            resolve_project_pin(&nested, None).unwrap(),
+            PinSource::RustAutoManifest {
                 path: ra_path,
-                version: "0.4.0".to_string(),
+                version: None,
             }
         );
 
@@ -1544,6 +1715,290 @@ mod tests {
         assert_eq!(
             resolve_project_pin(&nested, Some("rustauto-0.5.0")).unwrap(),
             PinSource::CliFlag("0.5.0".to_string())
+        );
+    }
+
+    #[test]
+    fn channel_rustauto_resolves_identically_in_both_manifests() {
+        let base = TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-channel-alias").unwrap();
+        let home = RustAutoHome::from_root(base.path().join("home"));
+        let tc_040 = home.toolchain_dir("0.4.0");
+        fs::create_dir_all(tc_040.join("bin")).unwrap();
+        atomic_symlink(Path::new("toolchains/0.4.0"), &home.current_link()).unwrap();
+
+        let proj_ra = base.path().join("proj-rustauto");
+        fs::create_dir_all(&proj_ra).unwrap();
+        fs::write(
+            proj_ra.join("rustauto.toml"),
+            "[toolchain]\nchannel = \"rustauto\"\n",
+        )
+        .unwrap();
+
+        let proj_rt = base.path().join("proj-rust-toolchain");
+        fs::create_dir_all(&proj_rt).unwrap();
+        fs::write(
+            proj_rt.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"rustauto\"\n",
+        )
+        .unwrap();
+
+        let resolved_ra = resolve_toolchain_root_for_exec(&home, &proj_ra, None).unwrap();
+        let resolved_rt = resolve_toolchain_root_for_exec(&home, &proj_rt, None).unwrap();
+        let expected = fs::canonicalize(&tc_040).unwrap();
+        assert_eq!(resolved_ra, expected);
+        assert_eq!(resolved_rt, expected);
+    }
+
+    #[test]
+    fn cmd_verify_rejects_simultaneous_version_and_prefix() {
+        let base = TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-verify-excl").unwrap();
+        let home = RustAutoHome::from_root(base.path().join("home"));
+        let err = cmd_verify(&home, Some("0.4.0"), Some(base.path())).unwrap_err();
+        assert!(
+            err.contains("cannot specify both"),
+            "unexpected error: {err}"
+        );
+    }
+
+    struct MockRustup {
+        available: bool,
+        existing: Vec<String>,
+        fail_link: Option<String>,
+        fail_unlink: Option<String>,
+    }
+
+    impl RustupClient for MockRustup {
+        fn is_available(&self) -> bool {
+            self.available
+        }
+
+        fn has_toolchain(&self, name: &str) -> bool {
+            self.existing.iter().any(|item| item == name)
+        }
+
+        fn link_toolchain(&self, name: &str, _target_dir: &Path) -> Result<(), String> {
+            if self.fail_link.as_deref() == Some(name) || self.fail_link.as_deref() == Some("*") {
+                return Err(format!("mock rustup link failed for '{name}'"));
+            }
+            Ok(())
+        }
+
+        fn unlink_toolchain(&self, name: &str) -> Result<(), String> {
+            if self.fail_unlink.as_deref() == Some(name) || self.fail_unlink.as_deref() == Some("*")
+            {
+                return Err(format!("mock rustup unlink failed for '{name}'"));
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_exec(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn make_synthetic_pkg(pkg_dir: &Path, version: &str, marker: &str) {
+        let tc = pkg_dir.join("toolchain");
+        write_exec(
+            &tc.join("bin").join("rustc"),
+            &format!("#!/bin/sh\necho rustc-{version}-{marker}\n"),
+        );
+        write_exec(
+            &tc.join("bin").join("rustauto-up"),
+            &format!("#!/bin/sh\necho up-{version}-{marker}\n"),
+        );
+        let meta = format!("Product: RustAuto\nVersion: {version}\n");
+        fs::write(pkg_dir.join("BUILD_METADATA.txt"), &meta).unwrap();
+        fs::write(tc.join("BUILD_METADATA.txt"), &meta).unwrap();
+        generate_manifest_file(pkg_dir, &pkg_dir.join("MANIFEST.sha256")).unwrap();
+    }
+
+    #[test]
+    fn cmd_activate_preserves_state_when_rustup_missing_or_fails() {
+        let base = TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-act-fail").unwrap();
+        let home = RustAutoHome::from_root(base.path().join("home"));
+        fs::create_dir_all(home.toolchain_dir("0.3.0")).unwrap();
+        fs::create_dir_all(home.toolchain_dir("0.4.0")).unwrap();
+        atomic_symlink(Path::new("toolchains/0.3.0"), &home.current_link()).unwrap();
+        atomic_write_bytes(&home.previous_file(), b"0.2.0\n").unwrap();
+
+        // 1. Missing rustup fails before any mutation.
+        let missing = MockRustup {
+            available: false,
+            existing: vec![],
+            fail_link: None,
+            fail_unlink: None,
+        };
+        let err = cmd_activate_with(&home, "0.4.0", Some("rustauto"), &missing).unwrap_err();
+        assert!(err.contains("rustup not found"));
+        assert_eq!(
+            fs::read_link(home.current_link()).unwrap(),
+            PathBuf::from("toolchains/0.3.0")
+        );
+        assert_eq!(fs::read_to_string(home.previous_file()).unwrap(), "0.2.0\n");
+
+        // 2. Failing rustup link restores current and previous.
+        let failing = MockRustup {
+            available: true,
+            existing: vec![],
+            fail_link: Some("rustauto".to_string()),
+            fail_unlink: None,
+        };
+        let err = cmd_activate_with(&home, "0.4.0", Some("rustauto"), &failing).unwrap_err();
+        assert!(err.contains("mock rustup link failed"));
+        assert_eq!(
+            fs::read_link(home.current_link()).unwrap(),
+            PathBuf::from("toolchains/0.3.0")
+        );
+        assert_eq!(fs::read_to_string(home.previous_file()).unwrap(), "0.2.0\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cmd_install_link_preserves_host_state_when_rustup_missing_or_fails() {
+        let base = TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-inst-fail").unwrap();
+        let home = RustAutoHome::from_root(base.path().join("home"));
+
+        // Seed an existing 0.3.0 installation, persistent bin/rustauto-up, current, and previous.
+        fs::create_dir_all(home.toolchain_dir("0.3.0")).unwrap();
+        fs::write(home.toolchain_dir("0.3.0").join("MARKER"), "old-0.3.0").unwrap();
+        write_exec(&home.manager_bin(), "#!/bin/sh\necho old-manager\n");
+        atomic_symlink(Path::new("toolchains/0.3.0"), &home.current_link()).unwrap();
+        atomic_write_bytes(&home.previous_file(), b"0.2.0\n").unwrap();
+
+        let pkg_040 = base.path().join("pkg-0.4.0");
+        make_synthetic_pkg(&pkg_040, "0.4.0", "new");
+        let opts = InstallOptions {
+            source: pkg_040.clone(),
+            version_override: None,
+            prefix_override: None,
+            link_name: Some("rustauto".to_string()),
+        };
+
+        // 1. Missing rustup: nothing in home is touched.
+        let missing = MockRustup {
+            available: false,
+            existing: vec![],
+            fail_link: None,
+            fail_unlink: None,
+        };
+        let err = cmd_install_with(&home, &opts, &missing).unwrap_err();
+        assert!(err.contains("rustup not found"));
+        assert!(!home.toolchain_dir("0.4.0").exists());
+        assert_eq!(
+            fs::read_to_string(home.manager_bin()).unwrap(),
+            "#!/bin/sh\necho old-manager\n"
+        );
+        assert_eq!(
+            fs::read_link(home.current_link()).unwrap(),
+            PathBuf::from("toolchains/0.3.0")
+        );
+        assert_eq!(fs::read_to_string(home.previous_file()).unwrap(), "0.2.0\n");
+
+        // 2. Failing rustup link on fresh version: rolls back toolchains/0.4.0, bin/rustauto-up, current, previous.
+        let failing = MockRustup {
+            available: true,
+            existing: vec![],
+            fail_link: Some("rustauto".to_string()),
+            fail_unlink: None,
+        };
+        let err = cmd_install_with(&home, &opts, &failing).unwrap_err();
+        assert!(err.contains("mock rustup link failed"));
+        assert!(!home.toolchain_dir("0.4.0").exists());
+        assert_eq!(
+            fs::read_to_string(home.manager_bin()).unwrap(),
+            "#!/bin/sh\necho old-manager\n"
+        );
+        assert_eq!(
+            fs::read_link(home.current_link()).unwrap(),
+            PathBuf::from("toolchains/0.3.0")
+        );
+        assert_eq!(fs::read_to_string(home.previous_file()).unwrap(), "0.2.0\n");
+
+        // 3. Failing rustup link on reinstall over existing 0.3.0: restores previous 0.3.0 directory too.
+        let pkg_030_new = base.path().join("pkg-0.3.0-new");
+        make_synthetic_pkg(&pkg_030_new, "0.3.0", "replacement");
+        let reinstall_opts = InstallOptions {
+            source: pkg_030_new,
+            version_override: None,
+            prefix_override: None,
+            link_name: Some("custom".to_string()),
+        };
+        let failing_custom = MockRustup {
+            available: true,
+            existing: vec![],
+            fail_link: Some("custom".to_string()),
+            fail_unlink: None,
+        };
+        let err = cmd_install_with(&home, &reinstall_opts, &failing_custom).unwrap_err();
+        assert!(err.contains("mock rustup link failed"));
+        assert_eq!(
+            fs::read_to_string(home.toolchain_dir("0.3.0").join("MARKER")).unwrap(),
+            "old-0.3.0"
+        );
+        assert_eq!(
+            fs::read_to_string(home.manager_bin()).unwrap(),
+            "#!/bin/sh\necho old-manager\n"
+        );
+        assert_eq!(
+            fs::read_link(home.current_link()).unwrap(),
+            PathBuf::from("toolchains/0.3.0")
+        );
+        assert_eq!(fs::read_to_string(home.previous_file()).unwrap(), "0.2.0\n");
+    }
+
+    #[test]
+    fn cmd_uninstall_preserves_current_and_target_when_rustup_unlink_fails() {
+        let base = TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-uninst-fail").unwrap();
+        let home = RustAutoHome::from_root(base.path().join("home"));
+        let tc_040 = home.toolchain_dir("0.4.0");
+        fs::create_dir_all(&tc_040).unwrap();
+        fs::write(tc_040.join("SENTINEL"), "keep-me").unwrap();
+        atomic_symlink(Path::new("toolchains/0.4.0"), &home.current_link()).unwrap();
+        atomic_write_bytes(&home.previous_file(), b"0.4.0\n").unwrap();
+
+        // 1. Failing to unlink 'rustauto' leaves current, previous, and target_dir intact.
+        let fail_active = MockRustup {
+            available: true,
+            existing: vec!["rustauto".to_string(), "rustauto-0.4.0".to_string()],
+            fail_link: None,
+            fail_unlink: Some("rustauto".to_string()),
+        };
+        let err = cmd_uninstall_with(&home, "0.4.0", &fail_active).unwrap_err();
+        assert!(err.contains("mock rustup unlink failed"));
+        assert_eq!(
+            fs::read_link(home.current_link()).unwrap(),
+            PathBuf::from("toolchains/0.4.0")
+        );
+        assert_eq!(fs::read_to_string(home.previous_file()).unwrap(), "0.4.0\n");
+        assert_eq!(
+            fs::read_to_string(tc_040.join("SENTINEL")).unwrap(),
+            "keep-me"
+        );
+
+        // 2. Failing to unlink 'rustauto-0.4.0' also leaves current, previous, and target_dir intact.
+        let fail_versioned = MockRustup {
+            available: true,
+            existing: vec!["rustauto".to_string(), "rustauto-0.4.0".to_string()],
+            fail_link: None,
+            fail_unlink: Some("rustauto-0.4.0".to_string()),
+        };
+        let err = cmd_uninstall_with(&home, "0.4.0", &fail_versioned).unwrap_err();
+        assert!(err.contains("mock rustup unlink failed"));
+        assert_eq!(
+            fs::read_link(home.current_link()).unwrap(),
+            PathBuf::from("toolchains/0.4.0")
+        );
+        assert_eq!(fs::read_to_string(home.previous_file()).unwrap(), "0.4.0\n");
+        assert_eq!(
+            fs::read_to_string(tc_040.join("SENTINEL")).unwrap(),
+            "keep-me"
         );
     }
 }

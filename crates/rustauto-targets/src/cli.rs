@@ -78,6 +78,16 @@ impl<'a> ArgParser<'a> {
         Some(ArgToken::Positional(raw))
     }
 
+    /// Return whether `--` has been encountered and all remaining tokens are positional.
+    pub fn is_positional_only(&self) -> bool {
+        self.positional_only
+    }
+
+    /// Return the slice of unconsumed raw arguments remaining after the current parser position.
+    pub fn remaining(&self) -> &'a [String] {
+        &self.args[self.index..]
+    }
+
     /// Consume the value for an option flag, using its inline `=value` if present or the
     /// next raw argument otherwise.
     pub fn take_value(
@@ -280,8 +290,11 @@ mod tests {
             })
         );
         assert_eq!(p.next_token(), Some(ArgToken::Positional("-weird.elf")));
+        assert!(p.is_positional_only());
+        assert_eq!(p.remaining(), &svec(&["--help", "--"])[..]);
         assert_eq!(p.next_token(), Some(ArgToken::Positional("--help")));
         assert_eq!(p.next_token(), Some(ArgToken::Positional("--")));
+        assert!(p.remaining().is_empty());
         assert_eq!(p.next_token(), None);
     }
 

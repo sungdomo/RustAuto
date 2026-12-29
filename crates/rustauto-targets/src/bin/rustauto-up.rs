@@ -87,7 +87,7 @@ Commands:
   rollback
       Atomically restore the previously active RustAuto version.
 
-  verify [version] [--prefix <dir> | --toolchain-dir <dir>]
+  verify [version | --prefix <dir> | --toolchain-dir <dir>]
       Verify installed files against MANIFEST.sha256 using pure-Rust SHA-256.
 
   uninstall <version>
@@ -175,15 +175,86 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     }
 }
 
+fn take_non_empty_value<'a>(
+    parser: &mut ArgParser<'a>,
+    flag: &str,
+    inline_value: Option<&'a str>,
+    expected: &str,
+) -> Result<&'a str, String> {
+    let val = parser.take_value(flag, inline_value, Some(expected))?;
+    if val.trim().is_empty() {
+        return Err(format!("empty value for {flag} (expected {expected})"));
+    }
+    Ok(val)
+}
+
 fn take_home_flag<'a>(
     parser: &mut ArgParser<'a>,
     inline_value: Option<&'a str>,
 ) -> Result<PathBuf, String> {
-    let val = parser.take_value("--home", inline_value, Some("<dir>"))?;
-    if val.trim().is_empty() {
-        return Err("empty value for --home (expected <dir>)".to_string());
+    Ok(PathBuf::from(take_non_empty_value(
+        parser,
+        "--home",
+        inline_value,
+        "<dir>",
+    )?))
+}
+
+#[derive(Default)]
+struct LinkArgState {
+    requested: bool,
+    explicit: Option<String>,
+    bare_candidate_idx: Option<usize>,
+    expecting_candidate: bool,
+}
+
+impl LinkArgState {
+    fn on_other_flag(&mut self) {
+        self.expecting_candidate = false;
     }
-    Ok(PathBuf::from(val))
+
+    fn on_link_flag(&mut self, inline_value: Option<&str>) -> Result<(), String> {
+        self.requested = true;
+        if let Some(val) = inline_value {
+            if val.trim().is_empty() {
+                return Err("empty value for --link (expected <name>)".to_string());
+            }
+            self.explicit = Some(val.to_string());
+            self.bare_candidate_idx = None;
+            self.expecting_candidate = false;
+        } else {
+            self.explicit = None;
+            self.bare_candidate_idx = None;
+            self.expecting_candidate = true;
+        }
+        Ok(())
+    }
+
+    fn on_positional(&mut self, pos_idx: usize, after_double_dash: bool) {
+        if self.expecting_candidate && !after_double_dash {
+            self.bare_candidate_idx = Some(pos_idx);
+        }
+        self.expecting_candidate = false;
+    }
+
+    fn resolve(self, positionals: &mut Vec<String>) -> Result<Option<String>, String> {
+        if let Some(explicit) = self.explicit {
+            return Ok(Some(explicit));
+        }
+        if !self.requested {
+            return Ok(None);
+        }
+        if let Some(cand_idx) = self.bare_candidate_idx
+            && positionals.len() >= 2
+        {
+            let name = positionals.remove(cand_idx);
+            if name.trim().is_empty() {
+                return Err("empty value for --link (expected <name>)".to_string());
+            }
+            return Ok(Some(name));
+        }
+        Ok(Some("rustauto".to_string()))
+    }
 }
 
 fn parse_list(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction, String> {
@@ -212,63 +283,50 @@ fn parse_list(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction, S
 }
 
 fn parse_activate(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction, String> {
-    let mut version: Option<String> = None;
-    let mut link_name: Option<String> = None;
-    let mut idx = 0usize;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut link_state = LinkArgState::default();
+    let mut parser = ArgParser::new(rest);
 
-    while idx < rest.len() {
-        let arg = rest[idx].as_str();
-        if arg == "-h" || arg == "--help" {
-            return Ok(CliAction::Help);
-        }
-        if let Some(val) = arg.strip_prefix("--home=") {
-            if val.trim().is_empty() {
-                return Err("empty value for --home (expected <dir>)".to_string());
+    while let Some(tok) = parser.next_token() {
+        match tok {
+            ArgToken::Flag { name, inline_value } if ArgParser::is_help_flag(name) => {
+                ArgParser::reject_value(name, inline_value)?;
+                return Ok(CliAction::Help);
             }
-            home = Some(PathBuf::from(val));
-            idx += 1;
-            continue;
-        }
-        if arg == "--home" {
-            let Some(val) = rest.get(idx + 1) else {
-                return Err("missing value for --home (expected <dir>)".to_string());
-            };
-            home = Some(PathBuf::from(val));
-            idx += 2;
-            continue;
-        }
-        if let Some(val) = arg.strip_prefix("--link=") {
-            if val.trim().is_empty() {
-                return Err("empty value for --link (expected <name>)".to_string());
+            ArgToken::Flag {
+                name: "--home",
+                inline_value,
+            } => {
+                link_state.on_other_flag();
+                home = Some(take_home_flag(&mut parser, inline_value)?);
             }
-            link_name = Some(val.to_string());
-            idx += 1;
-            continue;
-        }
-        if arg == "--link" {
-            if let Some(next) = rest.get(idx + 1)
-                && !next.starts_with('-')
-                && version.is_some()
-            {
-                link_name = Some(next.clone());
-                idx += 2;
-            } else {
-                link_name = Some("rustauto".to_string());
-                idx += 1;
+            ArgToken::Flag {
+                name: "--link",
+                inline_value,
+            } => {
+                link_state.on_link_flag(inline_value)?;
             }
-            continue;
+            ArgToken::Flag { name, .. } => {
+                return Err(format!("unknown option '{name}' for 'activate'"));
+            }
+            ArgToken::Positional(pos) => {
+                link_state.on_positional(positionals.len(), parser.is_positional_only());
+                positionals.push(pos.to_string());
+            }
         }
-        if arg.starts_with('-') {
-            return Err(format!("unknown option '{arg}' for 'activate'"));
-        }
-        if version.is_some() {
-            return Err(format!("unexpected extra argument '{arg}' for 'activate'"));
-        }
-        version = Some(arg.to_string());
-        idx += 1;
     }
 
-    let version = version.ok_or_else(|| "missing required <version> for 'activate'".to_string())?;
+    let link_name = link_state.resolve(&mut positionals)?;
+    if positionals.is_empty() {
+        return Err("missing required <version> for 'activate'".to_string());
+    }
+    if positionals.len() > 1 {
+        return Err(format!(
+            "unexpected extra argument '{}' for 'activate'",
+            positionals[1]
+        ));
+    }
+    let version = positionals.remove(0);
     Ok(CliAction::Activate {
         home,
         version,
@@ -335,6 +393,12 @@ fn parse_verify(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction,
         }
     }
 
+    if version.is_some() && prefix.is_some() {
+        return Err(
+            "cannot specify both <version> and --prefix/--toolchain-dir for 'verify'".to_string(),
+        );
+    }
+
     Ok(CliAction::Verify {
         home,
         version,
@@ -396,7 +460,7 @@ fn parse_which(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction, 
                 name: "--toolchain",
                 inline_value,
             } => {
-                let val = parser.take_value("--toolchain", inline_value, Some("<ver>"))?;
+                let val = take_non_empty_value(&mut parser, "--toolchain", inline_value, "<ver>")?;
                 toolchain = Some(val.to_string());
             }
             ArgToken::Flag { name, .. } => {
@@ -421,160 +485,103 @@ fn parse_which(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction, 
 
 fn parse_run(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction, String> {
     let mut toolchain: Option<String> = None;
-    let mut idx = 0usize;
+    let mut parser = ArgParser::new(rest);
 
-    while idx < rest.len() {
-        let arg = rest[idx].as_str();
-        if arg == "--" {
-            idx += 1;
-            break;
-        }
-        if arg == "-h" || arg == "--help" {
-            return Ok(CliAction::Help);
-        }
-        if let Some(val) = arg.strip_prefix("--home=") {
-            if val.trim().is_empty() {
-                return Err("empty value for --home (expected <dir>)".to_string());
+    while let Some(tok) = parser.next_token() {
+        match tok {
+            ArgToken::Flag { name, inline_value } if ArgParser::is_help_flag(name) => {
+                ArgParser::reject_value(name, inline_value)?;
+                return Ok(CliAction::Help);
             }
-            home = Some(PathBuf::from(val));
-            idx += 1;
-            continue;
-        }
-        if arg == "--home" {
-            let Some(val) = rest.get(idx + 1) else {
-                return Err("missing value for --home (expected <dir>)".to_string());
-            };
-            home = Some(PathBuf::from(val));
-            idx += 2;
-            continue;
-        }
-        if let Some(val) = arg.strip_prefix("--toolchain=") {
-            if val.trim().is_empty() {
-                return Err("empty value for --toolchain (expected <ver>)".to_string());
+            ArgToken::Flag {
+                name: "--home",
+                inline_value,
+            } => {
+                home = Some(take_home_flag(&mut parser, inline_value)?);
             }
-            toolchain = Some(val.to_string());
-            idx += 1;
-            continue;
+            ArgToken::Flag {
+                name: "--toolchain",
+                inline_value,
+            } => {
+                let val = take_non_empty_value(&mut parser, "--toolchain", inline_value, "<ver>")?;
+                toolchain = Some(val.to_string());
+            }
+            ArgToken::Flag { name, .. } => {
+                return Err(format!("unknown option '{name}' for 'run'"));
+            }
+            ArgToken::Positional(pos) => {
+                return Ok(CliAction::Run {
+                    home,
+                    toolchain,
+                    tool: pos.to_string(),
+                    args: parser.remaining().to_vec(),
+                });
+            }
         }
-        if arg == "--toolchain" {
-            let Some(val) = rest.get(idx + 1) else {
-                return Err("missing value for --toolchain (expected <ver>)".to_string());
-            };
-            toolchain = Some(val.clone());
-            idx += 2;
-            continue;
-        }
-        if arg.starts_with('-') {
-            return Err(format!("unknown option '{arg}' for 'run'"));
-        }
-        break;
     }
 
-    let Some(tool) = rest.get(idx) else {
-        return Err("missing required <tool> for 'run'".to_string());
-    };
-    let tool_args = rest[idx + 1..].to_vec();
-    Ok(CliAction::Run {
-        home,
-        toolchain,
-        tool: tool.clone(),
-        args: tool_args,
-    })
+    Err("missing required <tool> for 'run'".to_string())
 }
 
 fn parse_install(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction, String> {
-    let mut source: Option<PathBuf> = None;
+    let mut positionals: Vec<String> = Vec::new();
     let mut version: Option<String> = None;
     let mut prefix: Option<PathBuf> = None;
-    let mut link_name: Option<String> = None;
-    let mut idx = 0usize;
+    let mut link_state = LinkArgState::default();
+    let mut parser = ArgParser::new(rest);
 
-    while idx < rest.len() {
-        let arg = rest[idx].as_str();
-        if arg == "-h" || arg == "--help" {
-            return Ok(CliAction::Help);
-        }
-        if let Some(val) = arg.strip_prefix("--home=") {
-            if val.trim().is_empty() {
-                return Err("empty value for --home (expected <dir>)".to_string());
+    while let Some(tok) = parser.next_token() {
+        match tok {
+            ArgToken::Flag { name, inline_value } if ArgParser::is_help_flag(name) => {
+                ArgParser::reject_value(name, inline_value)?;
+                return Ok(CliAction::Help);
             }
-            home = Some(PathBuf::from(val));
-            idx += 1;
-            continue;
-        }
-        if arg == "--home" {
-            let Some(val) = rest.get(idx + 1) else {
-                return Err("missing value for --home (expected <dir>)".to_string());
-            };
-            home = Some(PathBuf::from(val));
-            idx += 2;
-            continue;
-        }
-        if let Some(val) = arg.strip_prefix("--version=") {
-            version = Some(val.to_string());
-            idx += 1;
-            continue;
-        }
-        if arg == "--version" {
-            let Some(val) = rest.get(idx + 1) else {
-                return Err("missing value for --version (expected <ver>)".to_string());
-            };
-            version = Some(val.clone());
-            idx += 2;
-            continue;
-        }
-        if let Some(val) = arg
-            .strip_prefix("--prefix=")
-            .or_else(|| arg.strip_prefix("--toolchain-dir="))
-        {
-            if val.trim().is_empty() {
-                return Err("empty value for --prefix (expected <dir>)".to_string());
+            ArgToken::Flag {
+                name: "--home",
+                inline_value,
+            } => {
+                link_state.on_other_flag();
+                home = Some(take_home_flag(&mut parser, inline_value)?);
             }
-            prefix = Some(PathBuf::from(val));
-            idx += 1;
-            continue;
-        }
-        if arg == "--prefix" || arg == "--toolchain-dir" {
-            let Some(val) = rest.get(idx + 1) else {
-                return Err(format!("missing value for {arg} (expected <dir>)"));
-            };
-            prefix = Some(PathBuf::from(val));
-            idx += 2;
-            continue;
-        }
-        if let Some(val) = arg.strip_prefix("--link=") {
-            if val.trim().is_empty() {
-                return Err("empty value for --link (expected <name>)".to_string());
+            ArgToken::Flag {
+                name: "--version",
+                inline_value,
+            } => {
+                link_state.on_other_flag();
+                let val = take_non_empty_value(&mut parser, "--version", inline_value, "<ver>")?;
+                version = Some(val.to_string());
             }
-            link_name = Some(val.to_string());
-            idx += 1;
-            continue;
-        }
-        if arg == "--link" {
-            if let Some(next) = rest.get(idx + 1)
-                && !next.starts_with('-')
-                && source.is_some()
-            {
-                link_name = Some(next.clone());
-                idx += 2;
-            } else {
-                link_name = Some("rustauto".to_string());
-                idx += 1;
+            ArgToken::Flag { name, inline_value } if ArgParser::is_toolchain_dir_flag(name) => {
+                link_state.on_other_flag();
+                prefix = Some(parser.take_toolchain_dir(name, inline_value)?);
             }
-            continue;
+            ArgToken::Flag {
+                name: "--link",
+                inline_value,
+            } => {
+                link_state.on_link_flag(inline_value)?;
+            }
+            ArgToken::Flag { name, .. } => {
+                return Err(format!("unknown option '{name}' for 'install'"));
+            }
+            ArgToken::Positional(pos) => {
+                link_state.on_positional(positionals.len(), parser.is_positional_only());
+                positionals.push(pos.to_string());
+            }
         }
-        if arg.starts_with('-') {
-            return Err(format!("unknown option '{arg}' for 'install'"));
-        }
-        if source.is_some() {
-            return Err(format!("unexpected extra argument '{arg}' for 'install'"));
-        }
-        source = Some(PathBuf::from(arg));
-        idx += 1;
     }
 
-    let source =
-        source.ok_or_else(|| "missing required <archive-or-dir> for 'install'".to_string())?;
+    let link_name = link_state.resolve(&mut positionals)?;
+    if positionals.is_empty() {
+        return Err("missing required <archive-or-dir> for 'install'".to_string());
+    }
+    if positionals.len() > 1 {
+        return Err(format!(
+            "unexpected extra argument '{}' for 'install'",
+            positionals[1]
+        ));
+    }
+    let source = PathBuf::from(positionals.remove(0));
     Ok(CliAction::Install {
         home,
         source,
@@ -863,5 +870,186 @@ mod tests {
         assert!(parse_cli_args(&svec(&["run"])).is_err());
         assert!(parse_cli_args(&svec(&["install"])).is_err());
         assert!(parse_cli_args(&svec(&["archive", "0.4.0"])).is_err());
+    }
+
+    #[test]
+    fn link_flag_is_order_independent_for_activate_and_install() {
+        // activate permutations
+        assert_eq!(
+            parse_cli_args(&svec(&["activate", "--link", "custom", "0.4.0"])),
+            Ok(CliAction::Activate {
+                home: None,
+                version: "0.4.0".to_string(),
+                link_name: Some("custom".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&svec(&["activate", "0.4.0", "--link", "custom"])),
+            Ok(CliAction::Activate {
+                home: None,
+                version: "0.4.0".to_string(),
+                link_name: Some("custom".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&svec(&["activate", "--link", "0.4.0"])),
+            Ok(CliAction::Activate {
+                home: None,
+                version: "0.4.0".to_string(),
+                link_name: Some("rustauto".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&svec(&["activate", "--link=custom", "0.4.0"])),
+            Ok(CliAction::Activate {
+                home: None,
+                version: "0.4.0".to_string(),
+                link_name: Some("custom".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&svec(&["activate", "0.4.0", "--link=custom"])),
+            Ok(CliAction::Activate {
+                home: None,
+                version: "0.4.0".to_string(),
+                link_name: Some("custom".to_string()),
+            })
+        );
+
+        // install permutations
+        assert_eq!(
+            parse_cli_args(&svec(&["install", "--link", "custom", "bundle.tar.gz"])),
+            Ok(CliAction::Install {
+                home: None,
+                source: PathBuf::from("bundle.tar.gz"),
+                version: None,
+                prefix: None,
+                link_name: Some("custom".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&svec(&["install", "bundle.tar.gz", "--link", "custom"])),
+            Ok(CliAction::Install {
+                home: None,
+                source: PathBuf::from("bundle.tar.gz"),
+                version: None,
+                prefix: None,
+                link_name: Some("custom".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&svec(&["install", "--link", "bundle.tar.gz"])),
+            Ok(CliAction::Install {
+                home: None,
+                source: PathBuf::from("bundle.tar.gz"),
+                version: None,
+                prefix: None,
+                link_name: Some("rustauto".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&svec(&["install", "--link=custom", "bundle.tar.gz"])),
+            Ok(CliAction::Install {
+                home: None,
+                source: PathBuf::from("bundle.tar.gz"),
+                version: None,
+                prefix: None,
+                link_name: Some("custom".to_string()),
+            })
+        );
+        // Extra positional after --link <name> <target> is still rejected.
+        assert!(
+            parse_cli_args(&svec(&["activate", "--link", "custom", "0.4.0", "extra"])).is_err()
+        );
+        assert!(
+            parse_cli_args(&svec(&[
+                "install",
+                "--link",
+                "custom",
+                "bundle.tar.gz",
+                "extra"
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_empty_flag_values_and_handles_double_dash() {
+        // Empty flag values rejected across subcommands
+        assert!(parse_cli_args(&svec(&["activate", "--home", "", "0.4.0"])).is_err());
+        assert!(parse_cli_args(&svec(&["activate", "--link=", "0.4.0"])).is_err());
+        assert!(parse_cli_args(&svec(&["activate", "--link", "", "0.4.0"])).is_err());
+        assert!(parse_cli_args(&svec(&["activate", "0.4.0", "--link", ""])).is_err());
+        assert!(parse_cli_args(&svec(&["run", "--home", "", "rustc"])).is_err());
+        assert!(parse_cli_args(&svec(&["run", "--toolchain", "", "rustc"])).is_err());
+        assert!(parse_cli_args(&svec(&["run", "--toolchain=", "rustc"])).is_err());
+        assert!(parse_cli_args(&svec(&["run", "--help=1", "rustc"])).is_err());
+        assert!(parse_cli_args(&svec(&["install", "--home", "", "bundle.tar.gz"])).is_err());
+        assert!(parse_cli_args(&svec(&["install", "--version", "", "bundle.tar.gz"])).is_err());
+        assert!(parse_cli_args(&svec(&["install", "--version=", "bundle.tar.gz"])).is_err());
+        assert!(parse_cli_args(&svec(&["install", "--prefix", "", "bundle.tar.gz"])).is_err());
+        assert!(parse_cli_args(&svec(&["install", "--link=", "bundle.tar.gz"])).is_err());
+        assert!(parse_cli_args(&svec(&["install", "--link", "", "bundle.tar.gz"])).is_err());
+
+        // -- separator handling
+        assert_eq!(
+            parse_cli_args(&svec(&["activate", "--link", "--", "-0.4.0"])),
+            Ok(CliAction::Activate {
+                home: None,
+                version: "-0.4.0".to_string(),
+                link_name: Some("rustauto".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&svec(&["activate", "--link", "custom", "--", "-0.4.0"])),
+            Ok(CliAction::Activate {
+                home: None,
+                version: "-0.4.0".to_string(),
+                link_name: Some("custom".to_string()),
+            })
+        );
+        assert!(parse_cli_args(&svec(&["activate", "0.4.0", "--link", "--", "custom"])).is_err());
+        assert_eq!(
+            parse_cli_args(&svec(&["install", "--link", "--", "-bundle.tar.gz"])),
+            Ok(CliAction::Install {
+                home: None,
+                source: PathBuf::from("-bundle.tar.gz"),
+                version: None,
+                prefix: None,
+                link_name: Some("rustauto".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&svec(&[
+                "run",
+                "--toolchain",
+                "0.4.0",
+                "--",
+                "-custom-tool",
+                "--help",
+            ])),
+            Ok(CliAction::Run {
+                home: None,
+                toolchain: Some("0.4.0".to_string()),
+                tool: "-custom-tool".to_string(),
+                args: svec(&["--help"]),
+            })
+        );
+        assert!(parse_cli_args(&svec(&["run", "--"])).is_err());
+    }
+
+    #[test]
+    fn verify_rejects_simultaneous_version_and_prefix() {
+        assert!(parse_cli_args(&svec(&["verify", "0.4.0", "--prefix", "/opt/tc"])).is_err());
+        assert!(parse_cli_args(&svec(&["verify", "--prefix=/opt/tc", "0.4.0"])).is_err());
+        assert!(parse_cli_args(&svec(&["verify", "0.4.0", "--toolchain-dir", "/opt/tc"])).is_err());
+        assert_eq!(
+            parse_cli_args(&svec(&["verify", "--prefix", "/opt/tc"])),
+            Ok(CliAction::Verify {
+                home: None,
+                version: None,
+                prefix: Some(PathBuf::from("/opt/tc")),
+            })
+        );
     }
 }

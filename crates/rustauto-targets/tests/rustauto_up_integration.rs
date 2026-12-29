@@ -453,3 +453,110 @@ fn install_rejects_corrupted_archive_without_modifying_target() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn link_order_verify_exclusion_channel_alias_and_missing_rustup_preflight() {
+    let root = make_temp_dir("contracts");
+    let home = root.join("rustauto-home");
+    let mock_bin = root.join("mock-bin");
+    let rustup_state = root.join("rustup-state");
+    create_mock_rustup(&mock_bin, &rustup_state);
+
+    let archive_040 = root.join("rustauto-0.4.0-linux-x86_64");
+    create_synthetic_archive_dir(&archive_040, "0.4.0");
+    let bin = Path::new(rustauto_up_bin());
+
+    // 1. verify rejects simultaneous <version> and --prefix with exit code 2.
+    let bad_verify = Command::new(bin)
+        .args(["verify", "0.4.0", "--prefix", "/tmp/nonexistent"])
+        .env("RUSTAUTO_HOME", &home)
+        .output()
+        .expect("run verify");
+    assert_eq!(bad_verify.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad_verify.stderr).contains("cannot specify both"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad_verify.stderr)
+    );
+
+    // 2. install --link without rustup on PATH fails fast (exit code 1) and leaves home untouched.
+    let no_rustup_path = root.join("empty-path");
+    fs::create_dir_all(&no_rustup_path).expect("create empty-path");
+    let missing_rustup = Command::new(bin)
+        .args(["install", "--link", archive_040.to_str().unwrap()])
+        .env("RUSTAUTO_HOME", &home)
+        .env("PATH", &no_rustup_path)
+        .output()
+        .expect("run install without rustup");
+    assert_eq!(missing_rustup.status.code(), Some(1));
+    assert!(!home.exists());
+
+    // 3. install --link custom <archive> (flag before positional) succeeds and links 'custom'.
+    let inst = run_up(
+        bin,
+        &["install", "--link", "custom", archive_040.to_str().unwrap()],
+        &home,
+        &root,
+        Some(&mock_bin),
+        Some(&rustup_state),
+    );
+    assert!(
+        inst.status.success(),
+        "install --link custom failed: {}",
+        String::from_utf8_lossy(&inst.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(rustup_state.join("custom")).unwrap(),
+        home.join("toolchains/0.4.0").to_string_lossy()
+    );
+
+    // 4. activate --link custom2 0.4.0 (flag before positional) succeeds and links 'custom2'.
+    let act = run_up(
+        bin,
+        &["activate", "--link", "custom2", "0.4.0"],
+        &home,
+        &root,
+        Some(&mock_bin),
+        Some(&rustup_state),
+    );
+    assert!(
+        act.status.success(),
+        "activate --link custom2 failed: {}",
+        String::from_utf8_lossy(&act.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(rustup_state.join("custom2")).unwrap(),
+        home.join("toolchains/0.4.0").to_string_lossy()
+    );
+
+    // 5. rustauto.toml with channel = "rustauto" resolves via `which` to active current symlink.
+    let proj_alias = root.join("proj-alias");
+    fs::create_dir_all(&proj_alias).expect("create proj-alias");
+    fs::write(
+        proj_alias.join("rustauto.toml"),
+        "[toolchain]\nchannel = \"rustauto\"\n",
+    )
+    .expect("write rustauto.toml");
+    let which_alias = run_up(
+        bin,
+        &["which", "rustc"],
+        &home,
+        &proj_alias,
+        Some(&mock_bin),
+        Some(&rustup_state),
+    );
+    assert!(
+        which_alias.status.success(),
+        "which with channel=rustauto failed: {}",
+        String::from_utf8_lossy(&which_alias.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&which_alias.stdout).trim(),
+        fs::canonicalize(home.join("toolchains/0.4.0"))
+            .unwrap()
+            .join("bin/rustc")
+            .to_string_lossy()
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
