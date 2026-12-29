@@ -544,3 +544,405 @@ fn link_order_verify_exclusion_channel_alias_and_missing_rustup_preflight() {
             .to_string_lossy()
     );
 }
+
+fn pack_tar_gz(src_parent: &Path, dir_name: &str, out_archive: &Path) {
+    let status = Command::new("tar")
+        .args(["-czf"])
+        .arg(out_archive)
+        .arg("-C")
+        .arg(src_parent)
+        .arg(dir_name)
+        .status()
+        .expect("run tar -czf");
+    assert!(status.success(), "tar -czf failed");
+}
+
+fn has_dot_temp_entries(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    fs::read_dir(dir)
+        .expect("read dir")
+        .filter_map(|e| e.ok())
+        .any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(".rustauto-"))
+        })
+}
+
+#[test]
+fn tarball_and_directory_install_preserve_metadata_and_clean_staging() {
+    let root_guard = PrivateTempDir::new("rustauto-up-tar-dir-install").unwrap();
+    let root = root_guard.path();
+    let home = root.join("rustauto-home");
+    let bin = Path::new(rustauto_up_bin());
+
+    // Build an archive where BUILD_METADATA.txt and SBOM.spdx.json only exist at archive root
+    // (not pre-copied inside toolchain/) to verify they are preserved during both tarball and dir installs.
+    let pkg_name = "rustauto-0.4.0-linux-x86_64";
+    let pkg_dir = root.join(pkg_name);
+    create_synthetic_archive_dir(&pkg_dir, "0.4.0");
+    fs::remove_file(pkg_dir.join("toolchain/BUILD_METADATA.txt")).expect("remove tc metadata");
+    fs::remove_file(pkg_dir.join("toolchain/SBOM.spdx.json")).expect("remove tc sbom");
+    generate_manifest_file(&pkg_dir, &pkg_dir.join("MANIFEST.sha256"))
+        .expect("regenerate archive manifest");
+
+    let tarball = root.join("rustauto-0.4.0.tar.gz");
+    pack_tar_gz(root, pkg_name, &tarball);
+
+    // 1. Managed tarball install.
+    let inst_tar = run_up(
+        bin,
+        &["install", tarball.to_str().unwrap()],
+        &home,
+        root,
+        None,
+        None,
+    );
+    assert!(
+        inst_tar.status.success(),
+        "managed tarball install failed: {}",
+        String::from_utf8_lossy(&inst_tar.stderr)
+    );
+    let managed_tc = home.join("toolchains/0.4.0");
+    assert!(managed_tc.join("BUILD_METADATA.txt").is_file());
+    assert!(managed_tc.join("SBOM.spdx.json").is_file());
+    assert!(managed_tc.join("MANIFEST.sha256").is_file());
+    assert!(
+        !has_dot_temp_entries(&home.join("toolchains")),
+        "leftover temporary directories in toolchains/"
+    );
+    let ver_managed = run_up(bin, &["verify", "0.4.0"], &home, root, None, None);
+    assert!(
+        ver_managed.status.success(),
+        "verify managed tarball install failed: {}",
+        String::from_utf8_lossy(&ver_managed.stderr)
+    );
+
+    // 2. --prefix tarball install.
+    let custom_prefix = root.join("custom-prefix-parent").join("tc-0.4.0");
+    let inst_prefix = run_up(
+        bin,
+        &[
+            "install",
+            tarball.to_str().unwrap(),
+            "--prefix",
+            custom_prefix.to_str().unwrap(),
+        ],
+        &home,
+        root,
+        None,
+        None,
+    );
+    assert!(
+        inst_prefix.status.success(),
+        "--prefix tarball install failed: {}",
+        String::from_utf8_lossy(&inst_prefix.stderr)
+    );
+    assert!(custom_prefix.join("BUILD_METADATA.txt").is_file());
+    assert!(custom_prefix.join("SBOM.spdx.json").is_file());
+    assert!(
+        !has_dot_temp_entries(custom_prefix.parent().unwrap()),
+        "leftover temporary directories in prefix parent"
+    );
+    let ver_prefix = run_up(
+        bin,
+        &["verify", "--prefix", custom_prefix.to_str().unwrap()],
+        &home,
+        root,
+        None,
+        None,
+    );
+    assert!(
+        ver_prefix.status.success(),
+        "verify --prefix tarball install failed: {}",
+        String::from_utf8_lossy(&ver_prefix.stderr)
+    );
+
+    // 3. Directory install leaves source directory untouched and passes verify.
+    let dir_home = root.join("dir-home");
+    let orig_manifest = fs::read(pkg_dir.join("MANIFEST.sha256")).expect("read orig manifest");
+    let inst_dir = run_up(
+        bin,
+        &["install", pkg_dir.to_str().unwrap()],
+        &dir_home,
+        root,
+        None,
+        None,
+    );
+    assert!(
+        inst_dir.status.success(),
+        "directory install failed: {}",
+        String::from_utf8_lossy(&inst_dir.stderr)
+    );
+    assert!(
+        !pkg_dir.join("toolchain/BUILD_METADATA.txt").exists(),
+        "directory install mutated source_abs"
+    );
+    assert!(
+        !pkg_dir.join("toolchain/MANIFEST.sha256").exists(),
+        "directory install wrote MANIFEST.sha256 into source_abs"
+    );
+    assert_eq!(
+        fs::read(pkg_dir.join("MANIFEST.sha256")).expect("re-read orig manifest"),
+        orig_manifest
+    );
+    assert!(
+        dir_home
+            .join("toolchains/0.4.0/BUILD_METADATA.txt")
+            .is_file()
+    );
+    assert!(dir_home.join("toolchains/0.4.0/SBOM.spdx.json").is_file());
+    let ver_dir = run_up(bin, &["verify", "0.4.0"], &dir_home, root, None, None);
+    assert!(
+        ver_dir.status.success(),
+        "verify directory install failed: {}",
+        String::from_utf8_lossy(&ver_dir.stderr)
+    );
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn install_rejects_corrupted_tarball_without_modifying_target() {
+    let root_guard = PrivateTempDir::new("rustauto-up-corrupt-tar").unwrap();
+    let root = root_guard.path();
+    let home = root.join("rustauto-home");
+    let bin = Path::new(rustauto_up_bin());
+
+    let ok_name = "rustauto-0.4.0-ok";
+    let ok_dir = root.join(ok_name);
+    create_synthetic_archive_dir(&ok_dir, "0.4.0");
+    let ok_tar = root.join("ok.tar.gz");
+    pack_tar_gz(root, ok_name, &ok_tar);
+
+    let ok = run_up(
+        bin,
+        &["install", ok_tar.to_str().unwrap()],
+        &home,
+        root,
+        None,
+        None,
+    );
+    assert!(ok.status.success());
+
+    let sentinel = home.join("toolchains/0.4.0/SENTINEL");
+    fs::write(&sentinel, "intact-tar").expect("write sentinel");
+
+    let bad_name = "rustauto-0.4.0-bad";
+    let bad_dir = root.join(bad_name);
+    create_synthetic_archive_dir(&bad_dir, "0.4.0");
+    fs::write(bad_dir.join("toolchain/bin/rustc"), "corrupted-tar\n").expect("tamper rustc");
+    let bad_tar = root.join("bad.tar.gz");
+    pack_tar_gz(root, bad_name, &bad_tar);
+
+    let bad = run_up(
+        bin,
+        &["install", bad_tar.to_str().unwrap()],
+        &home,
+        root,
+        None,
+        None,
+    );
+    assert!(!bad.status.success());
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "intact-tar");
+    assert!(
+        !has_dot_temp_entries(&home.join("toolchains")),
+        "failed tarball install left temporary directory behind"
+    );
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn archive_readonly_parent_fallback_and_byte_identical_manifest_roundtrip() {
+    let root_guard = PrivateTempDir::new("rustauto-up-archive-roundtrip").unwrap();
+    let root = root_guard.path();
+    let home = root.join("rustauto-home");
+    let bin = Path::new(rustauto_up_bin());
+
+    let pkg_dir = root.join("rustauto-0.4.0-src");
+    create_synthetic_archive_dir(&pkg_dir, "0.4.0");
+    let inst = run_up(
+        bin,
+        &["install", pkg_dir.to_str().unwrap()],
+        &home,
+        root,
+        None,
+        None,
+    );
+    assert!(
+        inst.status.success(),
+        "initial install failed: {}",
+        String::from_utf8_lossy(&inst.stderr)
+    );
+
+    // Add an extra unindexed regular file inside the installed toolchain to verify
+    // archive manifest generation hashes files absent from source_dir/MANIFEST.sha256.
+    let installed_tc = home.join("toolchains/0.4.0");
+    fs::write(
+        installed_tc.join("EXTRA_NOTE.txt"),
+        "unindexed extra file\n",
+    )
+    .expect("write extra file");
+
+    // 1. Archive with writable toolchains/ parent (hardlink staging path).
+    let bundle1 = root.join("bundle-writable.tar.gz");
+    let arch1 = run_up(
+        bin,
+        &["archive", "0.4.0", "--output", bundle1.to_str().unwrap()],
+        &home,
+        root,
+        None,
+        None,
+    );
+    assert!(
+        arch1.status.success(),
+        "archive (writable parent) failed: {}",
+        String::from_utf8_lossy(&arch1.stderr)
+    );
+    assert!(!has_dot_temp_entries(&home.join("toolchains")));
+
+    // Verify tar archive does not emit hardlink records between root and toolchain/ metadata.
+    let tar_list = Command::new("tar")
+        .args(["-tvzf"])
+        .arg(&bundle1)
+        .output()
+        .expect("run tar -tvzf");
+    assert!(tar_list.status.success());
+    let tar_listing = String::from_utf8_lossy(&tar_list.stdout);
+    assert!(
+        !tar_listing.contains(" link to "),
+        "archive unexpectedly contains tar hardlink records:\n{tar_listing}"
+    );
+
+    // Extract bundle1 and verify its MANIFEST.sha256 is byte-identical to generate_manifest_file.
+    let extract1 = root.join("extract1");
+    fs::create_dir_all(&extract1).expect("create extract1");
+    let untar1 = Command::new("tar")
+        .args(["-xzf"])
+        .arg(&bundle1)
+        .arg("-C")
+        .arg(&extract1)
+        .status()
+        .expect("extract bundle1");
+    assert!(untar1.success());
+    let extracted_pkg1 = extract1.join("rustauto-0.4.0-offline");
+    let archive_manifest_bytes =
+        fs::read(extracted_pkg1.join("MANIFEST.sha256")).expect("read archive manifest");
+    let expected_manifest_path = root.join("expected.MANIFEST.sha256");
+    generate_manifest_file(&extracted_pkg1, &expected_manifest_path)
+        .expect("generate reference manifest");
+    let expected_manifest_bytes =
+        fs::read(&expected_manifest_path).expect("read reference manifest");
+    assert_eq!(
+        archive_manifest_bytes, expected_manifest_bytes,
+        "archive MANIFEST.sha256 is not byte-identical to generate_manifest_file"
+    );
+    assert!(
+        String::from_utf8_lossy(&archive_manifest_bytes).contains("./toolchain/EXTRA_NOTE.txt"),
+        "archive MANIFEST.sha256 missing unindexed file EXTRA_NOTE.txt"
+    );
+
+    // Reinstall bundle1 into a second home, re-archive, and confirm byte-identical MANIFEST.sha256.
+    let home2 = root.join("rustauto-home-2");
+    let reinst = run_up(
+        bin,
+        &["install", bundle1.to_str().unwrap()],
+        &home2,
+        root,
+        None,
+        None,
+    );
+    assert!(
+        reinst.status.success(),
+        "reinstall failed: {}",
+        String::from_utf8_lossy(&reinst.stderr)
+    );
+    let ver2 = run_up(bin, &["verify", "0.4.0"], &home2, root, None, None);
+    assert!(
+        ver2.status.success(),
+        "verify after reinstall failed: {}",
+        String::from_utf8_lossy(&ver2.stderr)
+    );
+    let bundle2 = root.join("bundle-roundtrip.tar.gz");
+    let arch2 = run_up(
+        bin,
+        &["archive", "0.4.0", "--output", bundle2.to_str().unwrap()],
+        &home2,
+        root,
+        None,
+        None,
+    );
+    assert!(
+        arch2.status.success(),
+        "roundtrip archive failed: {}",
+        String::from_utf8_lossy(&arch2.stderr)
+    );
+    let extract2 = root.join("extract2");
+    fs::create_dir_all(&extract2).expect("create extract2");
+    assert!(
+        Command::new("tar")
+            .args(["-xzf"])
+            .arg(&bundle2)
+            .arg("-C")
+            .arg(&extract2)
+            .status()
+            .expect("extract bundle2")
+            .success()
+    );
+    assert_eq!(
+        fs::read(extract2.join("rustauto-0.4.0-offline/MANIFEST.sha256"))
+            .expect("read roundtrip manifest"),
+        archive_manifest_bytes,
+        "roundtrip MANIFEST.sha256 drifted"
+    );
+
+    // 2. Read-only toolchains/ parent directory fallback in cmd_archive.
+    let toolchains_dir = home.join("toolchains");
+    let orig_tc_perms = fs::metadata(&toolchains_dir)
+        .expect("stat toolchains")
+        .permissions();
+    let mut ro_perms = orig_tc_perms.clone();
+    ro_perms.set_mode(0o555);
+    fs::set_permissions(&toolchains_dir, ro_perms).expect("chmod 0555 toolchains");
+
+    let bundle_ro = root.join("bundle-readonly-parent.tar.gz");
+    let arch_ro = run_up(
+        bin,
+        &["archive", "0.4.0", "--output", bundle_ro.to_str().unwrap()],
+        &home,
+        root,
+        None,
+        None,
+    );
+
+    // Always restore permissions before asserting so cleanup succeeds.
+    fs::set_permissions(&toolchains_dir, orig_tc_perms).expect("restore toolchains perms");
+
+    assert!(
+        arch_ro.status.success(),
+        "archive with read-only parent fallback failed: {}",
+        String::from_utf8_lossy(&arch_ro.stderr)
+    );
+    let extract_ro = root.join("extract-ro");
+    fs::create_dir_all(&extract_ro).expect("create extract-ro");
+    assert!(
+        Command::new("tar")
+            .args(["-xzf"])
+            .arg(&bundle_ro)
+            .arg("-C")
+            .arg(&extract_ro)
+            .status()
+            .expect("extract bundle_ro")
+            .success()
+    );
+    assert_eq!(
+        fs::read(extract_ro.join("rustauto-0.4.0-offline/MANIFEST.sha256"))
+            .expect("read ro manifest"),
+        archive_manifest_bytes
+    );
+
+    let _ = fs::remove_dir_all(root);
+}

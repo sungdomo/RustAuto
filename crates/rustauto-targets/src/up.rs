@@ -1,13 +1,15 @@
-use crate::self_test::{generate_manifest_file, is_executable_file, verify_manifest_file};
+use crate::self_test::{is_executable_file, verify_manifest_file};
+use crate::sha256::sha256_file_nofollow;
 use crate::temp_fs::PrivateTempDir;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::thread;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -415,15 +417,20 @@ fn copy_tree_preserving(
     skip_root_manifest: bool,
     is_root: bool,
 ) -> Result<(), String> {
-    copy_tree_preserving_inner(src, src, dst, dst, is_root && skip_root_manifest)
+    copy_or_link_tree_inner(src, src, dst, dst, is_root && skip_root_manifest, false)
 }
 
-fn copy_tree_preserving_inner(
+fn stage_tree_for_archive(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_or_link_tree_inner(src, src, dst, dst, true, true)
+}
+
+fn copy_or_link_tree_inner(
     src_root: &Path,
     src: &Path,
     dst_root: &Path,
     dst: &Path,
     skip_manifest: bool,
+    prefer_hardlink: bool,
 ) -> Result<(), String> {
     fs::create_dir_all(dst)
         .map_err(|e| format!("failed to create directory '{}': {e}", dst.display()))?;
@@ -464,9 +471,19 @@ fn copy_tree_preserving_inner(
                 ));
             }
         } else if ft.is_dir() {
-            copy_tree_preserving_inner(src_root, &src_path, dst_root, &dst_path, false)?;
+            copy_or_link_tree_inner(
+                src_root,
+                &src_path,
+                dst_root,
+                &dst_path,
+                false,
+                prefer_hardlink,
+            )?;
             let _ = fs::set_permissions(&dst_path, meta.permissions());
         } else if ft.is_file() {
+            if prefer_hardlink && fs::hard_link(&src_path, &dst_path).is_ok() {
+                continue;
+            }
             fs::copy(&src_path, &dst_path).map_err(|e| {
                 format!(
                     "failed to copy '{}' to '{}': {e}",
@@ -1324,6 +1341,64 @@ fn rollback_installed_target(target_dir: &Path, backup_dir: Option<&Path>) {
     }
 }
 
+fn is_cross_device_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::CrossesDevices
+}
+
+fn set_prefix_dir_mode(dir: &Path, make_world_readable: bool) -> Result<(), String> {
+    #[cfg(unix)]
+    if make_world_readable {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).map_err(|e| {
+            format!(
+                "failed to set permissions on staged directory '{}': {e}",
+                dir.display()
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = (dir, make_world_readable);
+    Ok(())
+}
+
+fn move_staged_into_target(
+    staged_dir: &Path,
+    target_dir: &Path,
+    parent_dir: &Path,
+    stage_guard: &mut Option<PrivateTempDir>,
+    make_world_readable: bool,
+) -> Result<(), String> {
+    set_prefix_dir_mode(staged_dir, make_world_readable)?;
+    match fs::rename(staged_dir, target_dir) {
+        Ok(()) => {
+            if let Some(guard) = stage_guard.take() {
+                let _ = guard.into_path();
+            }
+            Ok(())
+        }
+        Err(err) if is_cross_device_error(&err) => {
+            fs::create_dir_all(parent_dir).map_err(|e| {
+                format!("failed to create directory '{}': {e}", parent_dir.display())
+            })?;
+            let fallback_guard = PrivateTempDir::new_in(parent_dir, ".rustauto-stage")?;
+            copy_tree_preserving(staged_dir, fallback_guard.path(), false, true)?;
+            set_prefix_dir_mode(fallback_guard.path(), make_world_readable)?;
+            fs::rename(fallback_guard.path(), target_dir).map_err(|rename_err| {
+                format!(
+                    "failed to move staged toolchain into '{}': {rename_err}",
+                    target_dir.display()
+                )
+            })?;
+            let _ = fallback_guard.into_path();
+            Ok(())
+        }
+        Err(err) => Err(format!(
+            "failed to move staged toolchain into '{}': {err}",
+            target_dir.display()
+        )),
+    }
+}
+
 fn cmd_install_with(
     home: &RustAutoHome,
     opts: &InstallOptions,
@@ -1345,16 +1420,25 @@ fn cmd_install_with(
         ));
     }
 
+    let managed = opts.prefix_override.is_none();
+    let prefix_target_dir = match &opts.prefix_override {
+        Some(p) => Some(make_absolute(p)?),
+        None => None,
+    };
+    let parent_dir = match &prefix_target_dir {
+        Some(target) => target
+            .parent()
+            .ok_or_else(|| format!("invalid target directory '{}'", target.display()))?
+            .to_path_buf(),
+        None => home.toolchains_dir(),
+    };
+
     let _extract_guard: Option<PrivateTempDir>;
+    let from_tarball: bool;
     let pkg_dir = if source_abs.is_file() {
-        let extract_parent = env::temp_dir();
-        fs::create_dir_all(&extract_parent).map_err(|e| {
-            format!(
-                "failed to create directory '{}': {e}",
-                extract_parent.display()
-            )
-        })?;
-        let guard = PrivateTempDir::new_in(&extract_parent, "rustauto-up-extract")?;
+        fs::create_dir_all(&parent_dir)
+            .map_err(|e| format!("failed to create directory '{}': {e}", parent_dir.display()))?;
+        let guard = PrivateTempDir::new_in(&parent_dir, ".rustauto-extract")?;
         let extract_root = guard.path().to_path_buf();
         let tar_out = Command::new("tar")
             .arg("-xf")
@@ -1373,9 +1457,11 @@ fn cmd_install_with(
         validate_tree_symlinks(&extract_root)?;
         let root = locate_extracted_package_root(&extract_root)?;
         _extract_guard = Some(guard);
+        from_tarball = true;
         root
     } else if source_abs.is_dir() {
         _extract_guard = None;
+        from_tarball = false;
         source_abs
     } else {
         return Err(format!(
@@ -1387,24 +1473,38 @@ fn cmd_install_with(
     // Audit all symlinks in the package root before manifest verification or staging.
     validate_tree_symlinks(&pkg_dir)?;
 
-    // 1. Verify full archive MANIFEST.sha256 before modifying any destination state.
+    // 1. Check archive MANIFEST.sha256 exists (reject symlinks).
+    // For tarballs (already extracted into a private 0o700 dir on the target FS),
+    // verify once in place; for local directories, copy into private 0o700 stage_dir
+    // first and verify once there to eliminate TOCTOU while keeping single-pass hashing.
     let archive_manifest = pkg_dir.join("MANIFEST.sha256");
-    if !archive_manifest.is_file() {
-        return Err(format!(
-            "MANIFEST.sha256 not found in '{}'; refusing unverified install",
-            pkg_dir.display()
-        ));
-    }
-    verify_manifest_file(&pkg_dir, &archive_manifest).map_err(|errors| {
-        let mut msg = format!(
-            "Checksum verification failed against '{}'; target toolchain was not modified:\n",
-            archive_manifest.display()
-        );
-        for err in errors.iter().take(20) {
-            msg.push_str(&format!("  - {err}\n"));
+    match fs::symlink_metadata(&archive_manifest) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing symlinked manifest '{}'",
+                archive_manifest.display()
+            ));
         }
-        msg.trim_end().to_string()
-    })?;
+        Ok(meta) if meta.file_type().is_file() => {}
+        _ => {
+            return Err(format!(
+                "MANIFEST.sha256 not found in '{}'; refusing unverified install",
+                pkg_dir.display()
+            ));
+        }
+    }
+    if from_tarball {
+        verify_manifest_file(&pkg_dir, &archive_manifest).map_err(|errors| {
+            let mut msg = format!(
+                "Checksum verification failed against '{}'; target toolchain was not modified:\n",
+                archive_manifest.display()
+            );
+            for err in errors.iter().take(20) {
+                msg.push_str(&format!("  - {err}\n"));
+            }
+            msg.trim_end().to_string()
+        })?;
+    }
 
     let prebuilt_dir = pkg_dir.join("toolchain");
     if !prebuilt_dir.is_dir() {
@@ -1435,22 +1535,25 @@ fn cmd_install_with(
         ));
     };
 
-    let managed = opts.prefix_override.is_none();
-    let target_dir = match &opts.prefix_override {
-        Some(p) => make_absolute(p)?,
+    let target_dir = match prefix_target_dir {
+        Some(p) => p,
         None => home.toolchain_dir(&version),
     };
 
-    // 3. Stage into a sibling directory on the same filesystem for atomic swap.
-    let parent_dir = target_dir
-        .parent()
-        .ok_or_else(|| format!("invalid target directory '{}'", target_dir.display()))?;
-    fs::create_dir_all(parent_dir)
-        .map_err(|e| format!("failed to create directory '{}': {e}", parent_dir.display()))?;
-    let stage_guard = PrivateTempDir::new_in(parent_dir, ".rustauto-stage")?;
-    let stage_dir = stage_guard.path().to_path_buf();
-
-    copy_tree_preserving(&prebuilt_dir, &stage_dir, false, true)?;
+    // 3. Stage on the same filesystem for atomic swap (reusing extracted tarball dir in place).
+    // Always validate symlinks relative to prebuilt_dir itself so renaming prebuilt_dir
+    // directly into target_dir cannot let e.g. toolchain/escape -> ../BUILD_METADATA.txt escape.
+    validate_tree_symlinks(&prebuilt_dir)?;
+    let (mut stage_guard, stage_dir) = if from_tarball {
+        (None, prebuilt_dir)
+    } else {
+        fs::create_dir_all(&parent_dir)
+            .map_err(|e| format!("failed to create directory '{}': {e}", parent_dir.display()))?;
+        let guard = PrivateTempDir::new_in(&parent_dir, ".rustauto-stage")?;
+        let dir = guard.path().to_path_buf();
+        copy_tree_preserving(&prebuilt_dir, &dir, false, true)?;
+        (Some(guard), dir)
+    };
 
     // Ensure BUILD_METADATA.txt and SBOM.spdx.json are preserved in the installed toolchain.
     for meta_file in ["BUILD_METADATA.txt", "SBOM.spdx.json"] {
@@ -1500,59 +1603,79 @@ fn cmd_install_with(
     let stage_manifest = stage_dir.join("MANIFEST.sha256");
     atomic_write_bytes(&stage_manifest, stage_manifest_content.as_bytes())?;
 
-    // Verify staged toolchain integrity before swapping into target_dir.
-    verify_manifest_file(&stage_dir, &stage_manifest).map_err(|errors| {
-        let mut msg = format!(
-            "Staged toolchain verification failed in '{}'; target '{}' was not modified:\n",
-            stage_dir.display(),
-            target_dir.display()
-        );
-        for err in errors.iter().take(20) {
-            msg.push_str(&format!("  - {err}\n"));
+    if !from_tarball {
+        // Verify root-level metadata entries against the staged copies if listed in MANIFEST.sha256.
+        let raw_manifest = fs::read_to_string(&archive_manifest)
+            .map_err(|e| format!("failed to read '{}': {e}", archive_manifest.display()))?;
+        let mut root_meta_lines = String::new();
+        for line in raw_manifest.lines() {
+            let trimmed = line.trim_end();
+            if let Some((_digest, rest)) = trimmed.split_once("  ")
+                && (rest == "./BUILD_METADATA.txt" || rest == "./SBOM.spdx.json")
+            {
+                root_meta_lines.push_str(trimmed);
+                root_meta_lines.push('\n');
+            }
         }
-        msg.trim_end().to_string()
-    })?;
+        let verify_result = verify_manifest_file(&stage_dir, &stage_manifest);
+        if let Err(errors) = verify_result {
+            let mut msg = format!(
+                "Checksum verification failed against '{}'; target toolchain was not modified:\n",
+                archive_manifest.display()
+            );
+            for err in errors.iter().take(20) {
+                msg.push_str(&format!("  - {err}\n"));
+            }
+            return Err(msg.trim_end().to_string());
+        }
+        if !root_meta_lines.is_empty() {
+            let meta_tmp_guard = PrivateTempDir::new_in(&parent_dir, ".rustauto-meta-chk")?;
+            let meta_tmp = meta_tmp_guard.path().join("MANIFEST.sha256");
+            fs::write(&meta_tmp, root_meta_lines.as_bytes())
+                .map_err(|e| format!("failed to write metadata manifest check: {e}"))?;
+            verify_manifest_file(&stage_dir, &meta_tmp).map_err(|errors| {
+                let mut msg = format!(
+                    "Metadata checksum verification failed against '{}'; target toolchain was not modified:\n",
+                    archive_manifest.display()
+                );
+                for err in errors.iter().take(20) {
+                    msg.push_str(&format!("  - {err}\n"));
+                }
+                msg.trim_end().to_string()
+            })?;
+        }
+    }
 
     // 4. Atomic directory swap (keep prior backup alive until activation/linking succeeds).
-    // PrivateTempDir stages with mode 0o700; restore 0o755 for unmanaged --prefix installs
-    // so system-wide prefixes (e.g. /opt/rustauto) remain traversable by other users.
-    #[cfg(unix)]
-    if opts.prefix_override.is_some() {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o755)).map_err(|e| {
-            format!(
-                "failed to set permissions on staged directory '{}': {e}",
-                stage_dir.display()
-            )
-        })?;
-    }
     let mut backup_guard: Option<PrivateTempDir> = None;
     let mut backup_dir: Option<PathBuf> = None;
     if target_dir.exists() || fs::symlink_metadata(&target_dir).is_ok() {
-        fs::create_dir_all(parent_dir)
+        fs::create_dir_all(&parent_dir)
             .map_err(|e| format!("failed to create directory '{}': {e}", parent_dir.display()))?;
-        let guard = PrivateTempDir::new_in(parent_dir, ".rustauto-old")?;
+        let guard = PrivateTempDir::new_in(&parent_dir, ".rustauto-old")?;
         let prev_backup = guard.path().join("prev");
         fs::rename(&target_dir, &prev_backup)
             .map_err(|e| format!("failed to back up existing '{}': {e}", target_dir.display()))?;
-        if let Err(err) = fs::rename(&stage_dir, &target_dir) {
+        if let Err(err) = move_staged_into_target(
+            &stage_dir,
+            &target_dir,
+            &parent_dir,
+            &mut stage_guard,
+            !managed,
+        ) {
             let _ = fs::rename(&prev_backup, &target_dir);
-            return Err(format!(
-                "failed to move staged toolchain into '{}': {err} (restored previous installation)",
-                target_dir.display()
-            ));
+            return Err(format!("{err} (restored previous installation)"));
         }
-        let _ = stage_guard.into_path();
         backup_dir = Some(prev_backup);
         backup_guard = Some(guard);
     } else {
-        fs::rename(&stage_dir, &target_dir).map_err(|e| {
-            format!(
-                "failed to move staged toolchain into '{}': {e}",
-                target_dir.display()
-            )
-        })?;
-        let _ = stage_guard.into_path();
+        move_staged_into_target(
+            &stage_dir,
+            &target_dir,
+            &parent_dir,
+            &mut stage_guard,
+            !managed,
+        )?;
     }
 
     let mut out = format!(
@@ -1641,6 +1764,8 @@ pub fn cmd_archive(
         msg.trim_end().to_string()
     })?;
 
+    let verified_digests = load_verified_manifest_digests(&source_manifest)?;
+
     let output_abs = make_absolute(output_path)?;
     let output_parent = output_abs
         .parent()
@@ -1653,21 +1778,28 @@ pub fn cmd_archive(
     })?;
 
     let archive_parent = env::temp_dir();
-    fs::create_dir_all(&archive_parent).map_err(|e| {
-        format!(
-            "failed to create directory '{}': {e}",
-            archive_parent.display()
-        )
-    })?;
-    let stage_guard = PrivateTempDir::new_in(&archive_parent, "rustauto-up-archive")?;
+    let stage_guard = source_dir
+        .parent()
+        .and_then(|parent| PrivateTempDir::new_in(parent, ".rustauto-archive").ok())
+        .map(Ok)
+        .unwrap_or_else(|| {
+            fs::create_dir_all(&archive_parent).map_err(|e| {
+                format!(
+                    "failed to create directory '{}': {e}",
+                    archive_parent.display()
+                )
+            })?;
+            PrivateTempDir::new_in(&archive_parent, "rustauto-up-archive")
+        })?;
     let pkg_name = format!("rustauto-{resolved_ver}-offline");
     let pkg_dir = stage_guard.path().join(&pkg_name);
     let tc_dst = pkg_dir.join("toolchain");
 
     validate_tree_symlinks(&source_dir)?;
-    copy_tree_preserving(&source_dir, &tc_dst, true, true)?;
+    stage_tree_for_archive(&source_dir, &tc_dst)?;
 
     // Preserve BUILD_METADATA.txt and SBOM.spdx.json at archive root (as well as in toolchain/).
+    // Use fs::copy (not hard_link) so tar does not emit hardlink records between root and toolchain/.
     let src_meta = source_dir.join("BUILD_METADATA.txt");
     match fs::symlink_metadata(&src_meta) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -1715,7 +1847,11 @@ pub fn cmd_archive(
         }
     }
 
-    let manifest_entries = generate_manifest_file(&pkg_dir, &pkg_dir.join("MANIFEST.sha256"))?;
+    let manifest_entries = generate_archive_manifest_file(
+        &pkg_dir,
+        &pkg_dir.join("MANIFEST.sha256"),
+        &verified_digests,
+    )?;
 
     let epoch = env::var("SOURCE_DATE_EPOCH")
         .ok()
@@ -1747,6 +1883,175 @@ pub fn cmd_archive(
         "[rustauto-up] Exported offline archive for RustAuto {resolved_ver} -> {} ({manifest_entries} file(s) hashed)\n",
         output_abs.display()
     ))
+}
+
+fn normalize_manifest_rel_path(raw: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in Path::new(raw).components() {
+        match component {
+            Component::Normal(seg) => parts.push(seg.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn load_verified_manifest_digests(manifest_path: &Path) -> Result<HashMap<String, String>, String> {
+    let content = fs::read_to_string(manifest_path)
+        .map_err(|e| format!("failed to read '{}': {e}", manifest_path.display()))?;
+    let mut digests = HashMap::new();
+    for line in content.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.len() < 67 {
+            continue;
+        }
+        let (digest, rest) = trimmed.split_at(64);
+        if !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Some(path_part) = rest.strip_prefix("  ").or_else(|| rest.strip_prefix(" *")) else {
+            continue;
+        };
+        if let Some(norm) = normalize_manifest_rel_path(path_part) {
+            digests.insert(norm, digest.to_ascii_lowercase());
+        }
+    }
+    Ok(digests)
+}
+
+fn collect_regular_files_for_archive_manifest(
+    root: &Path,
+    current: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(current)
+        .map_err(|err| format!("failed to read directory '{}': {err}", current.display()))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|err| format!("failed to read entry in '{}': {err}", current.display()))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|err| format!("failed to stat '{}': {err}", path.display()))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            collect_regular_files_for_archive_manifest(root, &path, out)?;
+        } else if ft.is_file() {
+            if path.file_name().and_then(|n| n.to_str()) == Some("MANIFEST.sha256") {
+                continue;
+            }
+            let rel = path.strip_prefix(root).map_err(|err| {
+                format!(
+                    "failed to compute relative path for '{}': {err}",
+                    path.display()
+                )
+            })?;
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push((rel_str, path));
+        }
+    }
+    Ok(())
+}
+
+fn generate_archive_manifest_file(
+    pkg_dir: &Path,
+    out_manifest: &Path,
+    verified_toolchain_digests: &HashMap<String, String>,
+) -> Result<usize, String> {
+    let mut rel_files: Vec<(String, PathBuf)> = Vec::new();
+    collect_regular_files_for_archive_manifest(pkg_dir, pkg_dir, &mut rel_files)?;
+    if rel_files.is_empty() {
+        return Err(format!(
+            "no regular files found to hash in '{}'",
+            pkg_dir.display()
+        ));
+    }
+    rel_files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+
+    let mut digests: Vec<Option<String>> = Vec::with_capacity(rel_files.len());
+    let mut to_hash: Vec<(usize, &Path)> = Vec::new();
+
+    for (idx, (rel, full)) in rel_files.iter().enumerate() {
+        if let Some(tc_rel) = rel.strip_prefix("toolchain/")
+            && let Some(digest) = verified_toolchain_digests.get(tc_rel)
+        {
+            digests.push(Some(digest.clone()));
+            continue;
+        }
+        digests.push(None);
+        to_hash.push((idx, full.as_path()));
+    }
+
+    if !to_hash.is_empty() {
+        let max_workers = thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(to_hash.len());
+        if max_workers <= 1 {
+            for (idx, full) in to_hash {
+                let digest = sha256_file_nofollow(full)
+                    .map_err(|err| format!("failed to hash '{}': {err}", full.display()))?;
+                digests[idx] = Some(digest);
+            }
+        } else {
+            let next_idx = AtomicUsize::new(0);
+            let worker_results: Vec<Result<Vec<(usize, String)>, String>> =
+                thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(max_workers);
+                    for _ in 0..max_workers {
+                        handles.push(scope.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let job_idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                let Some(&(idx, full)) = to_hash.get(job_idx) else {
+                                    break;
+                                };
+                                let digest = sha256_file_nofollow(full).map_err(|err| {
+                                    format!("failed to hash '{}': {err}", full.display())
+                                })?;
+                                local.push((idx, digest));
+                            }
+                            Ok(local)
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("archive manifest worker panicked"))
+                        .collect()
+                });
+            for res in worker_results {
+                for (idx, digest) in res? {
+                    digests[idx] = Some(digest);
+                }
+            }
+        }
+    }
+
+    let mut output = String::with_capacity(rel_files.len() * 96);
+    for ((rel, _), digest) in rel_files.iter().zip(digests.iter()) {
+        output.push_str(
+            digest
+                .as_deref()
+                .expect("all archive manifest entries hashed"),
+        );
+        output.push_str("  ./");
+        output.push_str(rel);
+        output.push('\n');
+    }
+
+    atomic_write_bytes(out_manifest, output.as_bytes())?;
+    Ok(rel_files.len())
 }
 
 fn pack_deterministic_tar_gz(
@@ -1805,6 +2110,7 @@ fn pack_deterministic_tar_gz(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::self_test::generate_manifest_file;
 
     #[test]
     fn validates_version_strings() {
@@ -2502,6 +2808,44 @@ mod tests {
         assert_eq!(
             mode, 0o755,
             "expected 0o755 on --prefix dir, got 0o{mode:o}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cmd_install_tarball_rejects_toolchain_symlink_escaping_to_parent_metadata() {
+        use std::os::unix::fs::symlink;
+
+        let base = PrivateTempDir::new("rustauto-up-tb-escape").unwrap();
+        let home = RustAutoHome::from_root(base.path().join("home"));
+        let pkg_dir = base.path().join("pkg");
+        create_minimal_pkg_dir(&pkg_dir, "0.4.0");
+        write_manifest_for_regular_files(&pkg_dir);
+
+        // Inside pkg_dir, ../BUILD_METADATA.txt resolves inside pkg_dir,
+        // but after renaming pkg_dir/toolchain -> target_dir it would escape target_dir!
+        symlink(
+            "../BUILD_METADATA.txt",
+            pkg_dir.join("toolchain").join("escape_meta"),
+        )
+        .unwrap();
+
+        let archive_path = base.path().join("escape-meta.tar.gz");
+        pack_test_tar_gz(base.path(), "pkg", &archive_path);
+
+        let err = cmd_install(
+            &home,
+            &InstallOptions {
+                source: archive_path,
+                version_override: None,
+                prefix_override: None,
+                link_name: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("escapes root"),
+            "expected toolchain symlink escape rejection, got: {err}"
         );
     }
 }
