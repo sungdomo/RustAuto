@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 rustauto-bmhd = { path = "../rustauto-bmhd" }
 rustauto-elf = { path = "../rustauto-elf" }
+rustauto-image = { path = "../rustauto-image" }
 rustauto-targets = { path = "../rustauto-targets" }
 
 [dev-dependencies]

@@ -1386,4 +1386,443 @@ fn runner_flash_mode_validates_elf_and_invokes_gdb_load_and_external_flasher() {
     let logged = fs::read_to_string(&flash_args_log).unwrap();
     assert!(logged.contains("-device\ntc49x\n"), "{logged}");
     assert!(logged.contains(valid_elf.to_str().unwrap()), "{logged}");
+
+    // 5. External flasher with {hex} and {srec} generates images from validated ELF
+    //    and still blocks confirmed UCB ELFs unless --allow-confirmed-ucb is set.
+    let captured_hex = td.path().join("ext_captured.hex");
+    let captured_srec = td.path().join("ext_captured.srec");
+    let img_flasher = td.path().join("mock-img-flasher.sh");
+    write_exec_script(
+        &img_flasher,
+        &format!(
+            "#!/bin/sh\nset -eu\ncp \"$2\" \"{}\"\ncp \"$4\" \"{}\"\n",
+            captured_hex.display(),
+            captured_srec.display()
+        ),
+    );
+    let ext_img_ok = Command::new(bin)
+        .args([
+            "--flash",
+            "--flasher",
+            "external",
+            "--flash-cmd",
+            &format!("{} -hex {{hex}} -srec {{srec}}", img_flasher.display()),
+            valid_elf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ext_img_ok.status.success(),
+        "expected external flasher with {{hex}}/{{srec}} to succeed; stderr: {}",
+        String::from_utf8_lossy(&ext_img_ok.stderr)
+    );
+    let hex_text = fs::read_to_string(&captured_hex).unwrap();
+    assert!(hex_text.contains(":00000001FF"), "{hex_text}");
+    let srec_text = fs::read_to_string(&captured_srec).unwrap();
+    assert!(srec_text.starts_with("S0030000FC\n"), "{srec_text}");
+
+    let ext_locked = Command::new(bin)
+        .args([
+            "--flash",
+            "--flasher",
+            "external",
+            "--flash-cmd",
+            &format!("{} -hex {{hex}} -srec {{srec}}", img_flasher.display()),
+            locked_elf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ext_locked.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&ext_locked.stderr).contains("CONFIRMATION_CONFIRMED"),
+        "{}",
+        String::from_utf8_lossy(&ext_locked.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_gdb_defers_rtt_stdin_past_ram_and_flash_startup_on_tricore_and_rh850() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let bin = env!("CARGO_BIN_EXE_rustauto-runner");
+    let td = TempDir::new("gdb-rtt-defer-ram-flash");
+    let mock_gdb = td.path().join("mock-gdb-startup-sim.py");
+
+    // Mock GDB batch simulator that faithfully models startup .bss clearing and .data copy:
+    // - Before the first `continue` (at _start), RAM is uninitialized/stale and any stdin
+    //   written before startup is WIPED when startup executes.
+    // - Only stdin written AFTER `tbreak *<entry>` + `continue` survives into rust_main/main!
+    // - Also evaluates dynamic `aDown[0]` with MaxNumUpBuffers = 2 (aDown[0] at cb + 24 + 48).
+    write_exec_script(
+        &mock_gdb,
+        r#"#!/usr/bin/env python3
+import re, struct, sys
+
+args = sys.argv[1:]
+script_path = args[args.index("-x") + 1]
+script = open(script_path, "r", encoding="utf-8").read()
+
+# Verify dynamic aDown[0] calculation from MaxNumUpBuffers.
+if "set $rtt_down0 = " not in script or "($rtt_num_up * 24)" not in script:
+    sys.stderr.write("missing dynamic aDown[0] computation in GDB script\n")
+    sys.exit(2)
+
+# Parse script line-by-line to simulate startup (.bss zero + .data copy) on first `continue`.
+tbreak_addr = None
+startup_done = False
+down_buf = bytearray(256)
+down_wr = 0
+for line in script.splitlines():
+    s = line.strip()
+    m_tb = re.match(r"tbreak \*0x([0-9a-fA-F]+)", s)
+    if m_tb:
+        tbreak_addr = int(m_tb.group(1), 16)
+    elif s == "continue":
+        if not startup_done:
+            # Target startup runs: clears .bss (down_buf) and copies .data (_SEGGER_RTT).
+            down_buf[:] = b"\x00" * len(down_buf)
+            down_wr = 0
+            startup_done = True
+    elif s.startswith("restore ") and "binary $rtt_down_buf" in s:
+        down_file = s.split()[1]
+        payload = open(down_file, "rb").read()
+        down_buf[:len(payload)] = payload
+        down_wr = len(payload)
+
+msg = b"rx:" + bytes(down_buf[:down_wr])
+
+up_addr = 0xD0000200
+down_addr = 0xD0000600
+cb = bytearray(96)  # MaxNumUpBuffers=2 -> 24 + 2*24 + 24 = 96
+cb[0:10] = b"SEGGER RTT"
+struct.pack_into("<ii", cb, 16, 2, 1)
+struct.pack_into("<IIIIII", cb, 24, 0x80001000, up_addr, 1024, len(msg), 0, 0)
+struct.pack_into("<IIIIII", cb, 72, 0x80001000, down_addr, 256, down_wr, down_wr, 0)
+up_ram = bytearray(1024)
+up_ram[:len(msg)] = msg
+
+m_cb = re.search(r"dump binary memory (\S+) 0x[0-9a-f]+ 0x[0-9a-f]+", script)
+if m_cb:
+    open(m_cb.group(1), "wb").write(cb[:72])
+
+m_up = re.search(r"dump binary memory (\S+) \$rtt_up_buf", script)
+if m_up:
+    open(m_up.group(1), "wb").write(up_ram)
+
+print("RUSTAUTO_RET=0x00000000")
+if "RUSTAUTO_RTT_DROPPED=" in script:
+    print("RUSTAUTO_RTT_DROPPED=0")
+"#,
+    );
+
+    struct StartupCase<'a> {
+        name: &'a str,
+        machine: u16,
+        entry: u32,
+        main_addr: u32,
+        halt_addr: u32,
+        rtt_addr: u32,
+        main_sym: &'a str,
+        payload: &'a [u8],
+    }
+
+    let cases = [
+        StartupCase {
+            name: "tricore_ram.elf",
+            machine: EM_TRICORE,
+            entry: 0x7000_0000,
+            main_addr: 0x7000_0040,
+            halt_addr: 0x7000_0080,
+            rtt_addr: 0x7000_1000,
+            main_sym: "rust_main",
+            payload: b"tc-ram-in\n",
+        },
+        StartupCase {
+            name: "tricore_flash.elf",
+            machine: EM_TRICORE,
+            entry: 0x8000_0000,
+            main_addr: 0x8000_0040,
+            halt_addr: 0x8000_0080,
+            rtt_addr: 0x7000_1000,
+            main_sym: "rust_main",
+            payload: b"tc-flash-in\n",
+        },
+        StartupCase {
+            name: "rh850_ram.elf",
+            machine: EM_V800,
+            entry: 0xFE00_0000,
+            main_addr: 0xFE00_0040,
+            halt_addr: 0xFE00_0080,
+            rtt_addr: 0xFDE0_0100,
+            main_sym: "rust_main",
+            payload: b"rh-ram-in\n",
+        },
+        StartupCase {
+            name: "rh850_flash.elf",
+            machine: EM_V800,
+            entry: 0x0000_0000,
+            main_addr: 0x0000_0040,
+            halt_addr: 0x0000_0080,
+            rtt_addr: 0xFDE0_0100,
+            main_sym: "main",
+            payload: b"rh-flash-in\n",
+        },
+    ];
+
+    for case in &cases {
+        let StartupCase {
+            name,
+            machine,
+            entry,
+            main_addr,
+            halt_addr,
+            rtt_addr,
+            main_sym,
+            payload,
+        } = *case;
+        let elf_path = td.path().join(name);
+        let code = [0u8; 0x100];
+        let elf = build_exec_elf_with_symbols(
+            machine,
+            entry,
+            &code,
+            &[
+                ("_start", entry, 0x40),
+                (main_sym, main_addr, 0x40),
+                ("_halt", halt_addr, 4),
+                ("_SEGGER_RTT", rtt_addr, 96),
+                ("_rustauto_rtt_dropped", rtt_addr + 0x80, 4),
+            ],
+        );
+        fs::write(&elf_path, elf).unwrap();
+
+        let mut child = Command::new(bin)
+            .args([
+                "--backend",
+                "gdb",
+                "--gdb-target",
+                "localhost:2331",
+                "--gdb-bin",
+            ])
+            .arg(&mock_gdb)
+            .arg(&elf_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(payload).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{name} failed; stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let expected_rx = format!("rx:{}", String::from_utf8_lossy(payload));
+        assert!(
+            stdout.contains(&expected_rx),
+            "{name}: expected {expected_rx:?} in stdout, got:\n{stdout}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_gdb_stream_cli_delivers_over_4kib_warns_on_drops_and_drains_on_timeout() {
+    let bin = env!("CARGO_BIN_EXE_rustauto-runner");
+    let td = TempDir::new("gdb-stream-cli-4k");
+    let elf_path = td.path().join("tricore_stream.elf");
+    let mock_gdb = td.path().join("mock-gdb-mi-cli.py");
+
+    let code = [0u8; 16];
+    let elf = build_exec_elf_with_symbols(
+        EM_TRICORE,
+        0x8000_0000,
+        &code,
+        &[
+            ("_start", 0x8000_0000, 4),
+            ("rust_main", 0x8000_0004, 4),
+            ("_halt", 0x8000_0008, 4),
+            ("_SEGGER_RTT", 0x7000_0100, 72),
+            ("_rustauto_rtt_dropped", 0x7000_0080, 4),
+        ],
+    );
+    fs::write(&elf_path, elf).unwrap();
+
+    write_exec_script(
+        &mock_gdb,
+        r#"#!/usr/bin/env python3
+import os, struct, sys
+
+CB_ADDR = 0x70000100
+DROPPED_ADDR = 0x70000080
+UP_ADDR = 0x70000200
+UP_SZ = 1024
+MODE = os.environ.get("MOCK_MODE", "stream4k")
+
+cb = bytearray(72)
+cb[0:10] = b"SEGGER RTT"
+struct.pack_into("<ii", cb, 16, 1, 1)
+struct.pack_into("<IIIIII", cb, 24, 0x80001000, UP_ADDR, UP_SZ, 0, 0, 0)
+struct.pack_into("<IIIIII", cb, 48, 0x80001000, 0x70000600, 256, 0, 0, 0)
+up_ram = bytearray(UP_SZ)
+dropped = 7 if MODE == "dropped" else 0
+chunks = [f"L{i:02d}:".encode() + (b"x" * 700) + b"\n" for i in range(7)]  # 4935 bytes > 4 KiB
+idx = 0
+
+def rtt_write(payload):
+    global dropped
+    wr, rd = struct.unpack_from("<II", cb, 36)
+    cap = UP_SZ - 1
+    used = (wr - rd) if wr >= rd else (UP_SZ - rd + wr)
+    n = min(len(payload), cap - used)
+    if len(payload) > n:
+        dropped += len(payload) - n
+    for b in payload[:n]:
+        up_ram[wr] = b
+        wr = (wr + 1) % UP_SZ
+    struct.pack_into("<I", cb, 36, wr)
+
+if MODE == "timeout":
+    rtt_write(b"buffered-before-timeout\n")
+
+sys.stdout.write("(gdb)\n")
+sys.stdout.flush()
+
+for raw in sys.stdin:
+    cmd = raw.strip()
+    if not cmd:
+        continue
+    if cmd.startswith("-data-read-memory-bytes "):
+        parts = cmd.split()
+        addr = int(parts[1], 0)
+        length = int(parts[2], 0)
+        if addr == DROPPED_ADDR and length == 4:
+            data = struct.pack("<I", dropped)
+        elif CB_ADDR <= addr and addr + length <= CB_ADDR + len(cb):
+            off = addr - CB_ADDR
+            data = bytes(cb[off:off + length])
+        elif UP_ADDR <= addr and addr + length <= UP_ADDR + len(up_ram):
+            off = addr - UP_ADDR
+            data = bytes(up_ram[off:off + length])
+        else:
+            data = b"\x00" * length
+        sys.stdout.write(f'^done,memory=[{{begin="0x{addr:08x}",offset="0x00000000",end="0x{addr+length:08x}",contents="{data.hex()}"}}]\n(gdb)\n')
+    elif cmd.startswith("-data-write-memory-bytes "):
+        parts = cmd.split()
+        addr = int(parts[1], 0)
+        data = bytes.fromhex(parts[2])
+        if CB_ADDR <= addr and addr + len(data) <= CB_ADDR + len(cb):
+            off = addr - CB_ADDR
+            cb[off:off + len(data)] = data
+        sys.stdout.write("^done\n(gdb)\n")
+    elif cmd == "-exec-continue":
+        if MODE == "timeout":
+            sys.stdout.write("^running\n(gdb)\n")
+        elif MODE == "dropped":
+            rtt_write(b"some-output\n")
+            sys.stdout.write('^running\n(gdb)\n*stopped,reason="breakpoint-hit",frame={addr="0x80000008"}\n(gdb)\n')
+        elif idx < len(chunks):
+            rtt_write(chunks[idx])
+            idx += 1
+            sys.stdout.write("^running\n(gdb)\n")
+        else:
+            sys.stdout.write('^running\n(gdb)\n*stopped,reason="breakpoint-hit",frame={addr="0x80000008"}\n(gdb)\n')
+    elif cmd == "-exec-interrupt":
+        sys.stdout.write('^done\n(gdb)\n*stopped,reason="signal-received",signal-name="SIGINT"\n(gdb)\n')
+    elif cmd.startswith("-data-evaluate-expression"):
+        sys.stdout.write('^done,value="0x00000000"\n(gdb)\n')
+    elif cmd == "-gdb-exit":
+        sys.stdout.write("^exit\n")
+        sys.stdout.flush()
+        break
+    else:
+        sys.stdout.write("^done\n(gdb)\n")
+    sys.stdout.flush()
+"#,
+    );
+
+    // 1. > 4 KiB live streaming with 0 dropped bytes and no drop warning
+    let out = Command::new(bin)
+        .args([
+            "--backend",
+            "gdb",
+            "--gdb-stream",
+            "--gdb-poll-ms",
+            "5",
+            "--gdb-target",
+            "localhost:2331",
+            "--gdb-bin",
+        ])
+        .arg(&mock_gdb)
+        .arg(&elf_path)
+        .env("MOCK_MODE", "stream4k")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for i in 0..7 {
+        assert!(stdout.contains(&format!("L{i:02}:")), "missing L{i:02}");
+    }
+    assert!(stdout.len() > 4096);
+    assert!(
+        !stderr.contains("_rustauto_rtt_dropped"),
+        "unexpected drop warning: {stderr}"
+    );
+
+    // 2. Non-zero _rustauto_rtt_dropped emits warning on stderr
+    let drop_out = Command::new(bin)
+        .args([
+            "--backend",
+            "gdb",
+            "--gdb-stream",
+            "--gdb-target",
+            "localhost:2331",
+            "--gdb-bin",
+        ])
+        .arg(&mock_gdb)
+        .arg(&elf_path)
+        .env("MOCK_MODE", "dropped")
+        .output()
+        .unwrap();
+    assert!(drop_out.status.success());
+    let drop_stderr = String::from_utf8_lossy(&drop_out.stderr);
+    assert!(
+        drop_stderr.contains("_rustauto_rtt_dropped = 7"),
+        "expected drop warning on stderr, got:\n{drop_stderr}"
+    );
+
+    // 3. Timeout flushes buffered RTT output to stdout before exiting with error
+    let to_out = Command::new(bin)
+        .args([
+            "--backend",
+            "gdb",
+            "--gdb-stream",
+            "--timeout-ms",
+            "300",
+            "--gdb-poll-ms",
+            "1000",
+            "--gdb-target",
+            "localhost:2331",
+            "--gdb-bin",
+        ])
+        .arg(&mock_gdb)
+        .arg(&elf_path)
+        .env("MOCK_MODE", "timeout")
+        .output()
+        .unwrap();
+    assert_eq!(to_out.status.code(), Some(1));
+    let to_stdout = String::from_utf8_lossy(&to_out.stdout);
+    assert!(
+        to_stdout.contains("buffered-before-timeout\n"),
+        "expected buffered RTT output flushed to stdout on timeout, got:\n{to_stdout}"
+    );
 }

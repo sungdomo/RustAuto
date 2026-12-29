@@ -1013,6 +1013,14 @@ if(RUSTAUTO_ENABLE_STACK_CHECK AND COMMAND rustauto_add_stack_check)
   )
 endif()
 
+option(RUSTAUTO_ENABLE_FLASH_IMAGES "Generate .hex and .srec flash images via rustauto-image after linking" ON)
+if(RUSTAUTO_ENABLE_FLASH_IMAGES AND COMMAND rustauto_add_flash_images)
+  rustauto_add_flash_images({project_name}.elf
+    HEX "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.hex"
+    SREC "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.srec"
+  )
+endif()
+
 option(RUSTAUTO_ENABLE_CLANG_TIDY "Run clang-tidy automotive safety checks on C/C++ sources" OFF)
 if(RUSTAUTO_ENABLE_CLANG_TIDY AND COMMAND rustauto_add_clang_tidy)
   set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -1358,6 +1366,8 @@ pub fn render_vscode_settings(
 
 const TASK_BUILD_DEBUG: &str = "RustAuto: Build Debug";
 const TASK_BUILD_RELEASE: &str = "RustAuto: Build Release";
+const TASK_EXPORT_FLASH_DEBUG: &str = "RustAuto: Export Flash Images (Debug)";
+const TASK_EXPORT_FLASH_RELEASE: &str = "RustAuto: Export Flash Images (Release)";
 const TASK_QEMU_GDB_DEBUG: &str = "RustAuto: QEMU GDB Server (Debug)";
 const TASK_QEMU_GDB_RELEASE: &str = "RustAuto: QEMU GDB Server (Release)";
 
@@ -1569,6 +1579,61 @@ pub fn render_vscode_tasks(
                 .to_string(),
             );
         }
+    }
+
+    let (debug_out_base, release_out_base) = if template == TemplateKind::CmakeCpp {
+        (
+            format!("${{workspaceFolder}}/build/{project_name}"),
+            format!("${{workspaceFolder}}/build-release/{project_name}"),
+        )
+    } else {
+        (
+            format!(
+                "${{workspaceFolder}}/target/{}/debug/{project_name}",
+                target.triple
+            ),
+            format!(
+                "${{workspaceFolder}}/target/{}/release/{project_name}",
+                target.triple
+            ),
+        )
+    };
+
+    for (label, depends_on, elf_path, out_base) in [
+        (
+            TASK_EXPORT_FLASH_DEBUG,
+            TASK_BUILD_DEBUG,
+            debug_elf.as_str(),
+            debug_out_base.as_str(),
+        ),
+        (
+            TASK_EXPORT_FLASH_RELEASE,
+            TASK_BUILD_RELEASE,
+            release_elf.as_str(),
+            release_out_base.as_str(),
+        ),
+    ] {
+        let escaped_elf = escape_quoted(elf_path);
+        let escaped_hex = escape_quoted(&format!("{out_base}.hex"));
+        let escaped_srec = escape_quoted(&format!("{out_base}.srec"));
+        tasks.push(format!(
+            r#"    {{
+      "label": "{label}",
+      "type": "shell",
+      "command": "rustauto-image",
+      "args": [
+        "{escaped_elf}",
+        "--hex",
+        "{escaped_hex}",
+        "--srec",
+        "{escaped_srec}"
+      ],
+      "dependsOn": [
+        "{depends_on}"
+      ],
+      "problemMatcher": []
+    }}"#
+        ));
     }
 
     if board == BoardMode::Qemu {

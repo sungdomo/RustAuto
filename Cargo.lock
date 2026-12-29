@@ -37,6 +37,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustauto-image"
+version = "0.1.0"
+dependencies = [
+ "rustauto-bmhd",
+ "rustauto-elf",
+ "rustauto-targets",
+]
+
+[[package]]
 name = "rustauto-profile"
 version = "0.1.0"
 
@@ -46,6 +55,7 @@ version = "0.1.0"
 dependencies = [
  "rustauto-bmhd",
  "rustauto-elf",
+ "rustauto-image",
  "rustauto-targets",
 ]
 

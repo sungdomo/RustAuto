@@ -36,6 +36,7 @@ TOOLCHAIN_BINARIES=(
   cargo-rustauto-cov
   cargo-rustauto-new
   rustauto-runner
+  rustauto-image
   clippy-driver
   cargo-clippy
   rustfmt

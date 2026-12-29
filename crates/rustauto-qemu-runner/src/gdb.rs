@@ -1,8 +1,11 @@
 use crate::{
-    MAX_RTT_BUFFER_SIZE, RttControlBlock32, RttStreamState, SEGGER_RTT_CB_SIZE_32,
-    SEGGER_RTT_SYMBOL, wait_child_with_timeout,
+    DEFAULT_RTT_POLL_INTERVAL_MS, MAX_RTT_BUFFER_SIZE, RttControlBlock32, RttStreamState,
+    SEGGER_RTT_CB_MIN_SIZE_32, SEGGER_RTT_CB_SIZE_32, SEGGER_RTT_DESC_SIZE_32,
+    SEGGER_RTT_DROPPED_SYMBOL, SEGGER_RTT_SYMBOL, wait_child_with_timeout,
 };
-use rustauto_elf::{PT_LOAD, find_symbol_values_elf32, parse_elf32, validate_for_arch};
+use rustauto_elf::{
+    PT_LOAD, find_symbol_value_elf32, find_symbol_values_elf32, parse_elf32, validate_for_arch,
+};
 use rustauto_targets::Architecture;
 use rustauto_targets::self_test::is_executable_file;
 use rustauto_targets::temp_fs::{PrivateTempDir, write_private_file};
@@ -55,6 +58,8 @@ pub struct GdbConfig {
     pub stream_rtt: bool,
     pub stdin_data: Vec<u8>,
     pub flash: bool,
+    pub rtt_entry_symbol: Option<String>,
+    pub rtt_poll_interval_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,15 +81,18 @@ pub struct GdbRunReport {
     pub mailbox: Option<MailboxReport>,
     pub console_output: String,
     pub raw_stdout: String,
+    pub rtt_dropped: Option<u32>,
 }
 
-/// Optional `_SEGGER_RTT` file paths and symbol address interpolated into GDB scripts.
+/// Optional `_SEGGER_RTT` file paths and symbol addresses interpolated into GDB scripts.
 #[derive(Debug, Clone, Copy)]
 pub struct GdbRttScriptConfig<'a> {
     pub cb_addr: u32,
     pub cb_out: Option<&'a Path>,
     pub up_out: Option<&'a Path>,
     pub down_in: Option<(&'a Path, usize)>,
+    pub down_inject_addr: Option<u32>,
+    pub dropped_addr: Option<u32>,
 }
 
 pub fn return_register_for_arch(arch: Architecture) -> &'static str {
@@ -364,6 +372,33 @@ pub fn validate_halt_symbol(symbol: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Resolves the post-startup entry symbol address used to defer RTT stdin injection
+/// until after target `.bss` clearing and `.data` initialization complete.
+///
+/// When `override_symbol` is `Some`, only that symbol is queried; otherwise
+/// `rust_main`, `main`, `_rust_main`, and `_main` are tried in order.
+pub fn resolve_rtt_entry_symbol(
+    elf_bytes: &[u8],
+    override_symbol: Option<&str>,
+) -> Option<(String, u32)> {
+    if let Some(sym) = override_symbol.map(str::trim).filter(|s| !s.is_empty()) {
+        return find_symbol_value_elf32(elf_bytes, sym)
+            .ok()
+            .flatten()
+            .map(|addr| (sym.to_string(), addr));
+    }
+    const CANDIDATES: &[&str] = &["rust_main", "main", "_rust_main", "_main"];
+    let Ok(vals) = find_symbol_values_elf32(elf_bytes, CANDIDATES) else {
+        return None;
+    };
+    for (name, addr) in CANDIDATES.iter().zip(vals) {
+        if let Some(addr) = addr {
+            return Some(((*name).to_string(), addr));
+        }
+    }
+    None
+}
+
 fn build_gdb_script_preamble(
     target: &str,
     e_entry: u32,
@@ -409,18 +444,18 @@ fn append_rtt_down_inject_lines(
     if down_len == 0 {
         return;
     }
+    let num_up_addr = cb_addr.wrapping_add(16);
     let num_down_addr = cb_addr.wrapping_add(20);
-    let down_buf_addr = cb_addr.wrapping_add(52);
-    let down_sz_addr = cb_addr.wrapping_add(56);
-    let down_wr_addr = cb_addr.wrapping_add(60);
+    lines.push(format!("set $rtt_num_up = *(int *)0x{num_up_addr:08x}"));
     lines.push(format!("set $rtt_num_down = *(int *)0x{num_down_addr:08x}"));
-    lines.push("if $rtt_num_down >= 1".to_string());
     lines.push(format!(
-        "  set $rtt_down_buf = *(unsigned int *)0x{down_buf_addr:08x}"
+        "if $rtt_num_up >= 1 && $rtt_num_up <= {MAX_RTT_UP_BUFFERS} && $rtt_num_down >= 1"
     ));
     lines.push(format!(
-        "  set $rtt_down_sz = *(unsigned int *)0x{down_sz_addr:08x}"
+        "  set $rtt_down0 = 0x{cb_addr:08x} + 24 + ($rtt_num_up * 24)"
     ));
+    lines.push("  set $rtt_down_buf = *(unsigned int *)($rtt_down0 + 4)".to_string());
+    lines.push("  set $rtt_down_sz = *(unsigned int *)($rtt_down0 + 8)".to_string());
     lines.push(format!(
         "  if $rtt_down_buf != 0 && $rtt_down_sz > 1 && $rtt_down_sz <= {MAX_RTT_BUFFER_SIZE}"
     ));
@@ -433,12 +468,30 @@ fn append_rtt_down_inject_lines(
         "      restore {} binary $rtt_down_buf 0 $rtt_down_n",
         down_path.display()
     ));
-    lines.push(format!(
-        "      set *(unsigned int *)0x{down_wr_addr:08x} = $rtt_down_n"
-    ));
+    lines.push("      set *(unsigned int *)($rtt_down0 + 12) = $rtt_down_n".to_string());
     lines.push("    end".to_string());
     lines.push("  end".to_string());
     lines.push("end".to_string());
+}
+
+fn append_deferred_rtt_down_inject_lines(
+    lines: &mut Vec<String>,
+    e_entry: u32,
+    cb_addr: u32,
+    down_path: &Path,
+    down_len: usize,
+    inject_addr: Option<u32>,
+) {
+    if down_len == 0 {
+        return;
+    }
+    if let Some(addr) = inject_addr
+        && addr != e_entry
+    {
+        lines.push(format!("tbreak *0x{addr:08x}"));
+        lines.push("continue".to_string());
+    }
+    append_rtt_down_inject_lines(lines, cb_addr, down_path, down_len);
 }
 
 fn append_rtt_up_dump_lines(lines: &mut Vec<String>, cb_addr: u32, cb_out: &Path, up_out: &Path) {
@@ -517,7 +570,14 @@ pub fn build_gdb_batch_script_with_rtt(
     if let Some(rtt_cfg) = rtt
         && let Some((down_path, down_len)) = rtt_cfg.down_in
     {
-        append_rtt_down_inject_lines(&mut lines, rtt_cfg.cb_addr, down_path, down_len);
+        append_deferred_rtt_down_inject_lines(
+            &mut lines,
+            e_entry,
+            rtt_cfg.cb_addr,
+            down_path,
+            down_len,
+            rtt_cfg.down_inject_addr,
+        );
     }
     lines.push("continue".to_string());
     lines.push(format!(
@@ -530,10 +590,15 @@ pub fn build_gdb_batch_script_with_rtt(
             out_bin.display()
         ));
     }
-    if let Some(rtt_cfg) = rtt
-        && let (Some(cb_out), Some(up_out)) = (rtt_cfg.cb_out, rtt_cfg.up_out)
-    {
-        append_rtt_up_dump_lines(&mut lines, rtt_cfg.cb_addr, cb_out, up_out);
+    if let Some(rtt_cfg) = rtt {
+        if let (Some(cb_out), Some(up_out)) = (rtt_cfg.cb_out, rtt_cfg.up_out) {
+            append_rtt_up_dump_lines(&mut lines, rtt_cfg.cb_addr, cb_out, up_out);
+        }
+        if let Some(dropped_addr) = rtt_cfg.dropped_addr {
+            lines.push(format!(
+                "printf \"RUSTAUTO_RTT_DROPPED=%u\\n\", *(unsigned int *)0x{dropped_addr:08x}"
+            ));
+        }
     }
     lines.push("detach".to_string());
     lines.push("quit".to_string());
@@ -554,19 +619,28 @@ pub fn build_gdb_interactive_script(
 }
 
 /// Builds a GDB initialization script for interactive debugging with optional
-/// `_SEGGER_RTT.aDown[0]` stdin preloading.
+/// `_SEGGER_RTT.aDown[0]` stdin preloading (deferred past startup when `down_inject_addr` is set).
 pub fn build_gdb_interactive_script_with_rtt(
     target: &str,
     e_entry: u32,
     halt_symbol: &str,
     halt_addr: Option<u32>,
     seg_files: &[(u32, &Path)],
-    rtt_down: Option<(u32, &Path, usize)>,
+    rtt: Option<GdbRttScriptConfig<'_>>,
 ) -> Result<String, String> {
     let mut lines =
         build_gdb_script_preamble(target, e_entry, halt_symbol, halt_addr, seg_files, None)?;
-    if let Some((cb_addr, down_path, down_len)) = rtt_down {
-        append_rtt_down_inject_lines(&mut lines, cb_addr, down_path, down_len);
+    if let Some(rtt_cfg) = rtt
+        && let Some((down_path, down_len)) = rtt_cfg.down_in
+    {
+        append_deferred_rtt_down_inject_lines(
+            &mut lines,
+            e_entry,
+            rtt_cfg.cb_addr,
+            down_path,
+            down_len,
+            rtt_cfg.down_inject_addr,
+        );
     }
     let mut script = lines.join("\n");
     script.push('\n');
@@ -623,10 +697,19 @@ pub fn build_gdb_flash_interactive_script(
 
 /// Parses the last `RUSTAUTO_RET=0x<hex>` marker emitted by the GDB batch script.
 pub fn parse_gdb_return_value(stdout: &str) -> Option<u32> {
+    parse_gdb_marker_u32(stdout, "RUSTAUTO_RET=")
+}
+
+/// Parses the last `RUSTAUTO_RTT_DROPPED=<u32>` marker emitted by the GDB batch script.
+pub fn parse_gdb_rtt_dropped(stdout: &str) -> Option<u32> {
+    parse_gdb_marker_u32(stdout, "RUSTAUTO_RTT_DROPPED=")
+}
+
+fn parse_gdb_marker_u32(stdout: &str, prefix: &str) -> Option<u32> {
     let mut found = None;
     for line in stdout.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("RUSTAUTO_RET=") {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
             let token = rest.split_whitespace().next().unwrap_or("");
             let parsed = if let Some(hex) = token
                 .strip_prefix("0x")
@@ -796,6 +879,62 @@ fn parse_mi_value_u32(line: &str) -> Option<u32> {
     }
 }
 
+const MAX_RTT_UP_BUFFERS: usize = 64;
+const GDB_MI_CLEANUP_GRACE_MS: u64 = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MiStopKind {
+    HaltOrExit,
+    Interrupted,
+}
+
+fn classify_mi_stopped(line: &str) -> MiStopKind {
+    if line.contains("reason=\"breakpoint-hit\"")
+        || line.contains("reason=\"exited")
+        || line.contains("reason=\"watchpoint-trigger\"")
+        || (line.contains("reason=\"signal-received\"")
+            && (line.contains("signal-name=\"SIGSEGV\"")
+                || line.contains("signal-name=\"SIGBUS\"")
+                || line.contains("signal-name=\"SIGILL\"")
+                || line.contains("signal-name=\"SIGABRT\"")
+                || line.contains("signal-name=\"SIGFPE\"")))
+    {
+        MiStopKind::HaltOrExit
+    } else {
+        MiStopKind::Interrupted
+    }
+}
+
+fn stopped_at_addr(line: &str, expected: u32) -> bool {
+    let Some(start) = line.find("addr=\"") else {
+        return false;
+    };
+    let rest = &line[start + "addr=\"".len()..];
+    let Some(end) = rest.find('"') else {
+        return false;
+    };
+    let token = rest[..end].trim();
+    let parsed = if let Some(hex) = token
+        .strip_prefix("0x")
+        .or_else(|| token.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        token.parse::<u32>().ok()
+    };
+    parsed == Some(expected)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GdbElfSymbols {
+    entry: u32,
+    halt_addr: Option<u32>,
+    mb_addr: Option<u32>,
+    rtt_addr: Option<u32>,
+    rtt_entry_addr: Option<u32>,
+    rtt_dropped_addr: Option<u32>,
+}
+
 struct GdbMiSession {
     child: Child,
     stdin: ChildStdin,
@@ -857,12 +996,21 @@ impl GdbMiSession {
         })
     }
 
-    fn recv_line(&mut self, deadline: Instant) -> Result<Option<String>, String> {
+    fn recv_line_until(&mut self, wait_until: Instant) -> Result<Option<String>, String> {
         let now = Instant::now();
-        if now >= deadline {
-            return Err("GDB-MI timed out".to_string());
+        if now >= wait_until {
+            return match self.rx.try_recv() {
+                Ok(line) => {
+                    self.raw_stdout.push_str(&line);
+                    Ok(Some(line))
+                }
+                Err(mpsc::TryRecvError::Empty) => Ok(None),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err("GDB-MI exited unexpectedly".to_string())
+                }
+            };
         }
-        let wait = (deadline - now).min(Duration::from_millis(50));
+        let wait = (wait_until - now).min(Duration::from_millis(50));
         match self.rx.recv_timeout(wait) {
             Ok(line) => {
                 self.raw_stdout.push_str(&line);
@@ -873,6 +1021,13 @@ impl GdbMiSession {
                 Err("GDB-MI exited unexpectedly".to_string())
             }
         }
+    }
+
+    fn recv_line(&mut self, deadline: Instant) -> Result<Option<String>, String> {
+        if Instant::now() >= deadline {
+            return Err("GDB-MI timed out".to_string());
+        }
+        self.recv_line_until(deadline)
     }
 
     fn wait_prompt(&mut self, deadline: Instant) -> Result<(), String> {
@@ -938,14 +1093,41 @@ impl GdbMiSession {
         .is_ok()
     }
 
+    fn read_u32_le(&mut self, addr: u32, deadline: Instant) -> Option<u32> {
+        let bytes = self.read_memory(addr, 4, deadline)?;
+        let arr: [u8; 4] = bytes.try_into().ok()?;
+        Some(u32::from_le_bytes(arr))
+    }
+
+    fn read_rtt_cb(
+        &mut self,
+        rtt_addr: u32,
+        need_down: bool,
+        deadline: Instant,
+    ) -> Option<RttControlBlock32> {
+        let initial_len = if need_down {
+            SEGGER_RTT_CB_SIZE_32
+        } else {
+            SEGGER_RTT_CB_MIN_SIZE_32
+        };
+        let mut cb_bytes = self.read_memory(rtt_addr, initial_len, deadline)?;
+        if need_down && cb_bytes.len() >= 24 {
+            let max_up = i32::from_le_bytes(cb_bytes[16..20].try_into().ok()?);
+            let max_down = i32::from_le_bytes(cb_bytes[20..24].try_into().ok()?);
+            if max_up > 1 && (max_up as usize) <= MAX_RTT_UP_BUFFERS && max_down >= 1 {
+                let needed = 24usize
+                    .checked_add((max_up as usize + 1).checked_mul(SEGGER_RTT_DESC_SIZE_32)?)?;
+                cb_bytes = self.read_memory(rtt_addr, needed, deadline)?;
+            }
+        }
+        RttControlBlock32::parse(&cb_bytes)
+    }
+
     fn inject_rtt_down(&mut self, rtt_addr: u32, stdin_data: &[u8], deadline: Instant) {
         if stdin_data.is_empty() {
             return;
         }
-        let Some(cb_bytes) = self.read_memory(rtt_addr, SEGGER_RTT_CB_SIZE_32, deadline) else {
-            return;
-        };
-        let Some(cb) = RttControlBlock32::parse(&cb_bytes) else {
+        let Some(cb) = self.read_rtt_cb(rtt_addr, true, deadline) else {
             return;
         };
         let Some(plan) = cb.plan_down_write(stdin_data) else {
@@ -972,10 +1154,7 @@ impl GdbMiSession {
         stream_to: &mut Option<&mut dyn Write>,
         deadline: Instant,
     ) {
-        let Some(cb_bytes) = self.read_memory(rtt_addr, SEGGER_RTT_CB_SIZE_32, deadline) else {
-            return;
-        };
-        let Some(cb) = RttControlBlock32::parse(&cb_bytes) else {
+        let Some(cb) = self.read_rtt_cb(rtt_addr, false, deadline) else {
             return;
         };
         let bytes = state.drain_with(&cb, |addr, len| self.read_memory(addr, len, deadline));
@@ -992,10 +1171,59 @@ impl GdbMiSession {
         console_output.push_str(&String::from_utf8_lossy(&bytes));
     }
 
+    fn wait_for_stop(&mut self, deadline: Instant) -> Result<String, String> {
+        loop {
+            if let Some(line) = self.recv_line(deadline)?
+                && line.trim_start().starts_with("*stopped")
+            {
+                return Ok(line);
+            }
+        }
+    }
+
+    fn interrupt_for_poll(&mut self, deadline: Instant) -> Result<MiStopKind, String> {
+        self.stdin
+            .write_all(b"-exec-interrupt\n")
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("failed to write GDB-MI command '-exec-interrupt': {e}"))?;
+
+        let mut got_result = false;
+        let mut stopped_kind: Option<MiStopKind> = None;
+        loop {
+            if let Some(line) = self.recv_line(deadline)? {
+                let trimmed = line.trim();
+                if trimmed.starts_with("*stopped") {
+                    let kind = classify_mi_stopped(trimmed);
+                    if got_result {
+                        return Ok(kind);
+                    }
+                    stopped_kind = Some(kind);
+                } else if trimmed.starts_with("^done")
+                    || trimmed.starts_with("^connected")
+                    || trimmed.starts_with("^running")
+                {
+                    if let Some(kind) = stopped_kind {
+                        return Ok(kind);
+                    }
+                    got_result = true;
+                } else if trimmed.starts_with("^error") {
+                    if let Some(kind) = stopped_kind {
+                        return Ok(kind);
+                    }
+                    return Err(format!(
+                        "GDB-MI command '-exec-interrupt' failed: {trimmed}"
+                    ));
+                }
+            }
+        }
+    }
+
     fn finish(mut self, deadline: Instant) -> (String, String) {
-        let _ = self.send_cmd("-target-detach", deadline);
-        let _ = self.send_cmd("-gdb-exit", deadline);
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let exit_deadline =
+            deadline.max(Instant::now() + Duration::from_millis(GDB_MI_CLEANUP_GRACE_MS));
+        let _ = self.send_cmd("-target-detach", exit_deadline);
+        let _ = self.send_cmd("-gdb-exit", exit_deadline);
+        let remaining = exit_deadline.saturating_duration_since(Instant::now());
         let _ = wait_child_with_timeout(&mut self.child, remaining.min(Duration::from_millis(500)));
         let stderr_bytes = self
             .stderr_handle
@@ -1008,14 +1236,18 @@ impl GdbMiSession {
     }
 }
 
+struct GdbMiRunOutcome {
+    return_value: Option<u32>,
+    mailbox: Option<MailboxReport>,
+    console_output: String,
+    rtt_dropped: Option<u32>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_elf_gdb_mi(
     elf_path: &Path,
     arch: Architecture,
-    entry: u32,
-    halt_addr: Option<u32>,
-    mb_addr: Option<u32>,
-    rtt_addr: Option<u32>,
+    syms: GdbElfSymbols,
     ret_reg: &'static str,
     seg_refs: &[(u32, &Path)],
     zero_bin: Option<&Path>,
@@ -1025,14 +1257,20 @@ fn run_elf_gdb_mi(
 ) -> Result<GdbRunReport, String> {
     let deadline = Instant::now() + Duration::from_millis(cfg.timeout_ms);
     let mut mi = GdbMiSession::spawn(gdb_bin)?;
+    let poll_interval = Duration::from_millis(if cfg.rtt_poll_interval_ms == 0 {
+        DEFAULT_RTT_POLL_INTERVAL_MS
+    } else {
+        cfg.rtt_poll_interval_ms
+    });
 
-    let run_res: Result<(Option<u32>, Option<MailboxReport>, String), String> = (|| {
+    let run_res: Result<GdbMiRunOutcome, String> = (|| {
         mi.wait_prompt(deadline)?;
         mi.send_cmd("-gdb-set pagination off", deadline)?;
         mi.send_cmd("-gdb-set confirm off", deadline)?;
+        let _ = mi.send_cmd("-gdb-set mi-async on", deadline);
         mi.send_cmd(&format!("-target-select remote {}", cfg.target), deadline)?;
 
-        if let (Some(addr), Some(zpath)) = (mb_addr, zero_bin) {
+        if let (Some(addr), Some(zpath)) = (syms.mb_addr, zero_bin) {
             mi.send_cmd(
                 &format!(
                     "-interpreter-exec console \"restore {} binary 0x{addr:08x}\"",
@@ -1050,39 +1288,178 @@ fn run_elf_gdb_mi(
                 deadline,
             )?;
         }
-        mi.send_cmd(&format!("-gdb-set $pc = 0x{entry:08x}"), deadline)?;
-        match halt_addr {
+        mi.send_cmd(&format!("-gdb-set $pc = 0x{:08x}", syms.entry), deadline)?;
+        match syms.halt_addr {
             Some(addr) => mi.send_cmd(&format!("-break-insert *0x{addr:08x}"), deadline)?,
             None => mi.send_cmd(&format!("-break-insert {}", cfg.halt_symbol), deadline)?,
         };
 
-        if let Some(addr) = rtt_addr {
-            mi.inject_rtt_down(addr, &cfg.stdin_data, deadline);
-        }
-
         let mut rtt_state = RttStreamState::default();
         let mut console_output = String::new();
+        let mut already_halted = false;
 
-        mi.send_cmd("-exec-continue", deadline)?;
-        loop {
-            match mi.recv_line(deadline) {
-                Ok(Some(line)) => {
-                    if line.trim_start().starts_with("*stopped") {
-                        break;
+        if let Some(addr) = syms.rtt_addr
+            && !cfg.stdin_data.is_empty()
+        {
+            if let Some(inject_addr) = syms.rtt_entry_addr
+                && inject_addr != syms.entry
+            {
+                mi.send_cmd(&format!("-break-insert -t *0x{inject_addr:08x}"), deadline)?;
+                mi.send_cmd("-exec-continue", deadline)?;
+                match mi.wait_for_stop(deadline) {
+                    Ok(stop_line) => {
+                        if let Some(halt_addr) = syms.halt_addr
+                            && halt_addr != inject_addr
+                            && stopped_at_addr(&stop_line, halt_addr)
+                        {
+                            already_halted = true;
+                        } else {
+                            mi.inject_rtt_down(addr, &cfg.stdin_data, deadline);
+                        }
+                    }
+                    Err(e) => {
+                        let drain_deadline =
+                            Instant::now() + Duration::from_millis(GDB_MI_CLEANUP_GRACE_MS);
+                        let _ = mi.interrupt_for_poll(drain_deadline);
+                        if cfg.capture_rtt {
+                            mi.poll_rtt(
+                                addr,
+                                &mut rtt_state,
+                                &mut console_output,
+                                &mut stream_to,
+                                drain_deadline,
+                            );
+                        }
+                        let mut err_msg = format!(
+                            "GDB ({gdb_bin}) timed out or disconnected before RTT stdin injection while running {} on {}: {e}",
+                            elf_path.display(),
+                            cfg.target
+                        );
+                        if !console_output.is_empty() {
+                            err_msg.push_str("\nRTT_CONSOLE:\n");
+                            err_msg.push_str(&console_output);
+                        }
+                        return Err(err_msg);
                     }
                 }
-                Ok(None) => {}
-                Err(e) => {
-                    return Err(format!(
-                        "GDB ({gdb_bin}) timed out or disconnected while running {} on {}: {e}",
-                        elf_path.display(),
-                        cfg.target
-                    ));
-                }
+            } else {
+                mi.inject_rtt_down(addr, &cfg.stdin_data, deadline);
             }
         }
 
-        if let Some(addr) = rtt_addr
+        if !already_halted {
+            mi.send_cmd("-exec-continue", deadline)?;
+            let poll_rtt_live = syms.rtt_addr.is_some() && cfg.capture_rtt;
+            let mut next_poll = Instant::now() + poll_interval;
+            let mut timed_out = false;
+            let mut disconnect_err: Option<String> = None;
+
+            loop {
+                let wait_until = if poll_rtt_live {
+                    deadline.min(next_poll)
+                } else {
+                    deadline
+                };
+                match mi.recv_line_until(wait_until) {
+                    Ok(Some(line)) => {
+                        if line.trim_start().starts_with("*stopped") {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            timed_out = true;
+                            break;
+                        }
+                        if poll_rtt_live
+                            && now >= next_poll
+                            && let Some(addr) = syms.rtt_addr
+                        {
+                            match mi.interrupt_for_poll(deadline) {
+                                Ok(MiStopKind::HaltOrExit) => break,
+                                Ok(MiStopKind::Interrupted) => {
+                                    mi.poll_rtt(
+                                        addr,
+                                        &mut rtt_state,
+                                        &mut console_output,
+                                        &mut stream_to,
+                                        deadline,
+                                    );
+                                    if Instant::now() >= deadline {
+                                        timed_out = true;
+                                        break;
+                                    }
+                                    if let Err(e) = mi.send_cmd("-exec-continue", deadline) {
+                                        if Instant::now() >= deadline {
+                                            timed_out = true;
+                                        } else {
+                                            disconnect_err = Some(e);
+                                        }
+                                        break;
+                                    }
+                                    next_poll = Instant::now() + poll_interval;
+                                }
+                                Err(_) => {
+                                    // Async memory read fallback when stub does not require or
+                                    // accept -exec-interrupt during execution.
+                                    mi.poll_rtt(
+                                        addr,
+                                        &mut rtt_state,
+                                        &mut console_output,
+                                        &mut stream_to,
+                                        deadline,
+                                    );
+                                    next_poll = Instant::now() + poll_interval;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        disconnect_err = Some(e);
+                        break;
+                    }
+                }
+            }
+
+            if timed_out {
+                let drain_deadline =
+                    Instant::now() + Duration::from_millis(GDB_MI_CLEANUP_GRACE_MS);
+                let _ = mi.interrupt_for_poll(drain_deadline);
+                if let Some(addr) = syms.rtt_addr
+                    && cfg.capture_rtt
+                {
+                    mi.poll_rtt(
+                        addr,
+                        &mut rtt_state,
+                        &mut console_output,
+                        &mut stream_to,
+                        drain_deadline,
+                    );
+                }
+                let mut err_msg = format!(
+                    "GDB ({gdb_bin}) timed out after {}ms while running {} on {}",
+                    cfg.timeout_ms,
+                    elf_path.display(),
+                    cfg.target
+                );
+                if !console_output.is_empty() {
+                    err_msg.push_str("\nRTT_CONSOLE:\n");
+                    err_msg.push_str(&console_output);
+                }
+                return Err(err_msg);
+            }
+
+            if let Some(e) = disconnect_err {
+                return Err(format!(
+                    "GDB ({gdb_bin}) timed out or disconnected while running {} on {}: {e}",
+                    elf_path.display(),
+                    cfg.target
+                ));
+            }
+        }
+
+        if let Some(addr) = syms.rtt_addr
             && cfg.capture_rtt
         {
             mi.poll_rtt(
@@ -1094,6 +1471,18 @@ fn run_elf_gdb_mi(
             );
         }
 
+        let rtt_dropped = syms
+            .rtt_dropped_addr
+            .and_then(|addr| mi.read_u32_le(addr, deadline));
+        if let Some(dropped) = rtt_dropped
+            && dropped > 0
+        {
+            eprintln!(
+                "[rustauto-runner] warning: _rustauto_rtt_dropped = {dropped} bytes were dropped while running {}",
+                elf_path.display()
+            );
+        }
+
         let ret_resp = mi
             .send_cmd(
                 &format!("-data-evaluate-expression \"(unsigned int)${ret_reg}\""),
@@ -1102,7 +1491,7 @@ fn run_elf_gdb_mi(
             .ok();
         let return_value = ret_resp.as_deref().and_then(parse_mi_value_u32);
 
-        let mailbox = if let Some(addr) = mb_addr {
+        let mailbox = if let Some(addr) = syms.mb_addr {
             let raw_mb = mi
                 .read_memory(addr, HIL_MAILBOX_SIZE, deadline)
                 .ok_or_else(|| {
@@ -1125,20 +1514,26 @@ fn run_elf_gdb_mi(
             None
         };
 
-        Ok((return_value, mailbox, console_output))
+        Ok(GdbMiRunOutcome {
+            return_value,
+            mailbox,
+            console_output,
+            rtt_dropped,
+        })
     })();
 
     let (raw_stdout, raw_stderr) = mi.finish(deadline);
     match run_res {
-        Ok((return_value, mailbox, console_output)) => Ok(GdbRunReport {
+        Ok(outcome) => Ok(GdbRunReport {
             arch,
-            entry,
-            halt_addr,
+            entry: syms.entry,
+            halt_addr: syms.halt_addr,
             return_register: ret_reg,
-            return_value,
-            mailbox,
-            console_output,
+            return_value: outcome.return_value,
+            mailbox: outcome.mailbox,
+            console_output: outcome.console_output,
             raw_stdout,
+            rtt_dropped: outcome.rtt_dropped,
         }),
         Err(err) => Err(format!(
             "{err}\nSTDOUT:\n{raw_stdout}\nSTDERR:\n{raw_stderr}"
@@ -1167,6 +1562,9 @@ pub fn run_elf_gdb_with_stream(
 ) -> Result<GdbRunReport, String> {
     validate_gdb_target(&cfg.target)?;
     validate_halt_symbol(&cfg.halt_symbol)?;
+    if let Some(ref entry_sym) = cfg.rtt_entry_symbol {
+        validate_halt_symbol(entry_sym)?;
+    }
     validate_for_arch(elf_bytes, arch)?;
     let (hdr, _) = parse_elf32(elf_bytes)?;
     let segments = if cfg.flash {
@@ -1175,20 +1573,53 @@ pub fn run_elf_gdb_with_stream(
         extract_load_segments(elf_bytes)?
     };
     let gdb_bin = resolve_gdb_bin(cfg.gdb_bin.as_deref(), arch)?;
-    let [halt_addr, mb_addr, rtt_addr] = match find_symbol_values_elf32(
+    let [halt_addr, mb_addr, rtt_addr, rtt_dropped_addr] = match find_symbol_values_elf32(
         elf_bytes,
-        &[cfg.halt_symbol.as_str(), "HIL_MAILBOX", SEGGER_RTT_SYMBOL],
+        &[
+            cfg.halt_symbol.as_str(),
+            "HIL_MAILBOX",
+            SEGGER_RTT_SYMBOL,
+            SEGGER_RTT_DROPPED_SYMBOL,
+        ],
     ) {
         Ok(vals) => {
             if cfg.flash {
-                [vals[0], None, None]
+                [vals[0], None, None, None]
             } else {
-                [vals[0], vals[1], vals[2]]
+                [vals[0], vals[1], vals[2], vals[3]]
             }
         }
-        Err(_) => [None, None, None],
+        Err(_) => [None, None, None, None],
     };
     let ret_reg = return_register_for_arch(arch);
+
+    let rtt_entry_addr = if rtt_addr.is_some() && !cfg.stdin_data.is_empty() {
+        match resolve_rtt_entry_symbol(elf_bytes, cfg.rtt_entry_symbol.as_deref()) {
+            Some((_sym, addr)) => Some(addr),
+            None => {
+                if let Some(ref sym) = cfg.rtt_entry_symbol {
+                    eprintln!(
+                        "[rustauto-runner] warning: RTT entry symbol '{sym}' not found in {}; \
+                         falling back to pre-startup stdin injection at 0x{:08x} \
+                         (startup .bss/.data init may overwrite stdin)",
+                        elf_path.display(),
+                        hdr.e_entry
+                    );
+                } else {
+                    eprintln!(
+                        "[rustauto-runner] warning: neither 'rust_main' nor 'main' found in {}; \
+                         falling back to pre-startup stdin injection at 0x{:08x} \
+                         (startup .bss/.data init may overwrite stdin)",
+                        elf_path.display(),
+                        hdr.e_entry
+                    );
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let temp_dir = PrivateTempDir::new("rustauto-gdb")?;
     let mut seg_paths: Vec<(u32, PathBuf)> = Vec::with_capacity(segments.len());
@@ -1220,6 +1651,14 @@ pub fn run_elf_gdb_with_stream(
     };
 
     if cfg.mode == GdbMode::Interactive {
+        let interactive_rtt = rtt_down_in.map(|(cb_addr, path, len)| GdbRttScriptConfig {
+            cb_addr,
+            cb_out: None,
+            up_out: None,
+            down_in: Some((path, len)),
+            down_inject_addr: rtt_entry_addr,
+            dropped_addr: None,
+        });
         let script = if cfg.flash {
             build_gdb_flash_interactive_script(&cfg.target, &cfg.halt_symbol, halt_addr)?
         } else {
@@ -1229,7 +1668,7 @@ pub fn run_elf_gdb_with_stream(
                 &cfg.halt_symbol,
                 halt_addr,
                 &seg_refs,
-                rtt_down_in,
+                interactive_rtt,
             )?
         };
         write_private_file(&script_path, script.as_bytes())
@@ -1266,6 +1705,7 @@ pub fn run_elf_gdb_with_stream(
             mailbox: None,
             console_output: String::new(),
             raw_stdout: String::new(),
+            rtt_dropped: None,
         });
     }
 
@@ -1284,13 +1724,18 @@ pub fn run_elf_gdb_with_stream(
     };
 
     if cfg.stream_rtt && rtt_addr.is_some() {
-        return run_elf_gdb_mi(
-            elf_path,
-            arch,
-            hdr.e_entry,
+        let syms = GdbElfSymbols {
+            entry: hdr.e_entry,
             halt_addr,
             mb_addr,
             rtt_addr,
+            rtt_entry_addr,
+            rtt_dropped_addr,
+        };
+        return run_elf_gdb_mi(
+            elf_path,
+            arch,
+            syms,
             ret_reg,
             &seg_refs,
             mb_addr.map(|_| zero_bin.as_path()),
@@ -1307,6 +1752,8 @@ pub fn run_elf_gdb_with_stream(
         cb_out: cfg.capture_rtt.then_some(rtt_cb_out.as_path()),
         up_out: cfg.capture_rtt.then_some(rtt_up_out.as_path()),
         down_in: rtt_down_in.map(|(_, path, len)| (path, len)),
+        down_inject_addr: rtt_entry_addr,
+        dropped_addr: rtt_dropped_addr,
     });
 
     let script = if cfg.flash {
@@ -1405,6 +1852,19 @@ pub fn run_elf_gdb_with_stream(
     } else {
         String::new()
     };
+    let rtt_dropped = if rtt_dropped_addr.is_some() {
+        parse_gdb_rtt_dropped(&raw_stdout)
+    } else {
+        None
+    };
+    if let Some(dropped) = rtt_dropped
+        && dropped > 0
+    {
+        eprintln!(
+            "[rustauto-runner] warning: _rustauto_rtt_dropped = {dropped} bytes were dropped while running {}",
+            elf_path.display()
+        );
+    }
 
     Ok(GdbRunReport {
         arch,
@@ -1415,6 +1875,7 @@ pub fn run_elf_gdb_with_stream(
         mailbox,
         console_output,
         raw_stdout,
+        rtt_dropped,
     })
 }
 
@@ -1692,6 +2153,8 @@ mod tests {
             stream_rtt: false,
             stdin_data: Vec::new(),
             flash: false,
+            rtt_entry_symbol: None,
+            rtt_poll_interval_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
         };
         let err = run_elf_gdb(
             Path::new("oversized.elf"),
@@ -1875,36 +2338,144 @@ mod tests {
                 cb_out: Some(cb_out),
                 up_out: Some(up_out),
                 down_in: Some((down_in, 5)),
+                down_inject_addr: Some(0xFE00_0040),
+                dropped_addr: Some(0xFDE0_0150),
             }),
         )
         .unwrap();
 
-        let cont_pos = script.find("\ncontinue\n").unwrap();
+        let tbreak_pos = script.find("tbreak *0xfe000040\ncontinue\n").unwrap();
+        let num_up_pos = script.find("set $rtt_num_up = *(int *)0xfde00110").unwrap();
+        let down0_pos = script
+            .find("set $rtt_down0 = 0xfde00100 + 24 + ($rtt_num_up * 24)")
+            .unwrap();
         let down_pos = script
             .find("restore /tmp/rtt_down.bin binary $rtt_down_buf 0 $rtt_down_n")
             .unwrap();
         let wr_pos = script
-            .find("set *(unsigned int *)0xfde0013c = $rtt_down_n")
+            .find("set *(unsigned int *)($rtt_down0 + 12) = $rtt_down_n")
             .unwrap();
+        let final_cont_pos = script.rfind("\ncontinue\n").unwrap();
         let cb_dump_pos = script
             .find("dump binary memory /tmp/rtt_cb.bin 0xfde00100 0xfde00148")
             .unwrap();
         let up_dump_pos = script
             .find("dump binary memory /tmp/rtt_up.bin $rtt_up_buf ($rtt_up_buf + $rtt_up_sz)")
             .unwrap();
+        let dropped_pos = script
+            .find("printf \"RUSTAUTO_RTT_DROPPED=%u\\n\", *(unsigned int *)0xfde00150")
+            .unwrap();
 
         assert!(
-            down_pos < cont_pos,
-            "stdin must be injected before continue"
+            tbreak_pos < num_up_pos,
+            "temporary entry breakpoint + continue must precede stdin injection"
         );
         assert!(
-            wr_pos < cont_pos,
-            "aDown[0].WrOff must be updated before continue"
+            num_up_pos < down0_pos && down0_pos < down_pos && down_pos < wr_pos,
+            "aDown[0] must be computed from MaxNumUpBuffers before restore and WrOff update"
         );
-        assert!(cb_dump_pos > cont_pos, "CB must be dumped at halt");
+        assert!(
+            wr_pos < final_cont_pos,
+            "aDown[0].WrOff must be updated before resuming to halt_symbol"
+        );
+        assert!(cb_dump_pos > final_cont_pos, "CB must be dumped at halt");
         assert!(
             up_dump_pos > cb_dump_pos,
             "up buffer must be dumped after CB"
+        );
+        assert!(
+            dropped_pos > up_dump_pos,
+            "_rustauto_rtt_dropped must be printed after up buffer dump"
+        );
+
+        // Interactive script also defers stdin injection past tbreak *entry_addr.
+        let interactive = build_gdb_interactive_script_with_rtt(
+            "localhost:2331",
+            0xFE00_0000,
+            "_halt",
+            Some(0xFE00_0100),
+            &[(0xFE00_0000, seg0)],
+            Some(GdbRttScriptConfig {
+                cb_addr: 0xFDE0_0100,
+                cb_out: None,
+                up_out: None,
+                down_in: Some((down_in, 5)),
+                down_inject_addr: Some(0xFE00_0040),
+                dropped_addr: None,
+            }),
+        )
+        .unwrap();
+        let int_tbreak = interactive.find("tbreak *0xfe000040\ncontinue\n").unwrap();
+        let int_down0 = interactive
+            .find("set $rtt_down0 = 0xfde00100 + 24 + ($rtt_num_up * 24)")
+            .unwrap();
+        assert!(int_tbreak < int_down0);
+        assert_eq!(interactive.matches("\ncontinue\n").count(), 1);
+    }
+
+    #[test]
+    fn resolves_rtt_entry_symbol_preference_and_override() {
+        use rustauto_elf::test_support::{SHF_ALLOC, STB_GLOBAL, SymbolSpec};
+
+        let code = [0x00u8; 16];
+        let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_TRICORE);
+        builder
+            .entry(0x8000_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code));
+        let text_idx =
+            builder.add_text(0x8000_0000, rustauto_elf::SHF_EXECINSTR | SHF_ALLOC, &code);
+        builder
+            .add_symbol(SymbolSpec::typed(
+                "rust_main",
+                0x8000_0004,
+                4,
+                (STB_GLOBAL << 4) | 2,
+                text_idx,
+            ))
+            .add_symbol(SymbolSpec::typed(
+                "main",
+                0x8000_0008,
+                4,
+                (STB_GLOBAL << 4) | 2,
+                text_idx,
+            ))
+            .add_symbol(SymbolSpec::typed(
+                "custom_entry",
+                0x8000_000C,
+                4,
+                (STB_GLOBAL << 4) | 2,
+                text_idx,
+            ));
+        let elf = builder.build();
+
+        assert_eq!(
+            resolve_rtt_entry_symbol(&elf, None),
+            Some(("rust_main".to_string(), 0x8000_0004))
+        );
+        assert_eq!(
+            resolve_rtt_entry_symbol(&elf, Some("custom_entry")),
+            Some(("custom_entry".to_string(), 0x8000_000C))
+        );
+        assert_eq!(resolve_rtt_entry_symbol(&elf, Some("missing_sym")), None);
+
+        // ELF with only `main` falls back to `main`.
+        let mut c_builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_V800);
+        c_builder
+            .entry(0xFE00_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0xFE00_0000, &code));
+        let c_text =
+            c_builder.add_text(0xFE00_0000, rustauto_elf::SHF_EXECINSTR | SHF_ALLOC, &code);
+        c_builder.add_symbol(SymbolSpec::typed(
+            "main",
+            0xFE00_0008,
+            4,
+            (STB_GLOBAL << 4) | 2,
+            c_text,
+        ));
+        let c_elf = c_builder.build();
+        assert_eq!(
+            resolve_rtt_entry_symbol(&c_elf, None),
+            Some(("main".to_string(), 0xFE00_0008))
         );
     }
 
@@ -2048,6 +2619,8 @@ for raw in sys.stdin:
             stream_rtt: true,
             stdin_data: b"ping\n".to_vec(),
             flash: false,
+            rtt_entry_symbol: None,
+            rtt_poll_interval_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
         };
 
         let mut streamed = Vec::new();
@@ -2092,5 +2665,523 @@ for raw in sys.stdin:
 
         assert!(build_gdb_flash_batch_script("|/bin/sh").is_err());
         assert!(build_gdb_flash_interactive_script("localhost:2331", "_halt\nquit", None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_gdb_mi_defers_stdin_past_startup_and_handles_multiple_up_buffers() {
+        use rustauto_elf::test_support::{
+            Elf32Builder, ProgramHeaderSpec, SHF_ALLOC, STB_GLOBAL, SymbolSpec,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = PrivateTempDir::new("rustauto-gdb-mi-defer").unwrap();
+        let elf_path = temp_dir.path().join("flash_startup_tricore.elf");
+        let mock_gdb = temp_dir.path().join("mock-gdb-mi-defer.py");
+
+        let code = [0x00u8; 16];
+        let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_TRICORE);
+        builder
+            .entry(0x8000_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code));
+        let text_idx =
+            builder.add_text(0x8000_0000, rustauto_elf::SHF_EXECINSTR | SHF_ALLOC, &code);
+        builder
+            .add_symbol(SymbolSpec::typed(
+                "rust_main",
+                0x8000_0008,
+                4,
+                (STB_GLOBAL << 4) | 2,
+                text_idx,
+            ))
+            .add_symbol(SymbolSpec::typed(
+                "_halt",
+                0x8000_000C,
+                4,
+                (STB_GLOBAL << 4) | 2,
+                text_idx,
+            ))
+            .add_symbol(SymbolSpec::typed(
+                SEGGER_RTT_SYMBOL,
+                0x7000_0100,
+                120,
+                (STB_GLOBAL << 4) | 1,
+                text_idx,
+            ))
+            .add_symbol(SymbolSpec::typed(
+                SEGGER_RTT_DROPPED_SYMBOL,
+                0x7000_0080,
+                4,
+                (STB_GLOBAL << 4) | 1,
+                text_idx,
+            ));
+        let elf_bytes = builder.build();
+        write_private_file(&elf_path, &elf_bytes).unwrap();
+
+        // Mock GDB-MI server with MaxNumUpBuffers = 3 (aDown[0] at cb + 24 + 3*24 = cb + 96).
+        // Before startup runs (before hitting tbreak *0x80000008), RAM is zeroed (Flash .data
+        // has not been copied yet). On first -exec-continue, startup copies _SEGGER_RTT from
+        // Flash and zeroes g_rtt_down_buf (.bss), then stops at rust_main (0x80000008).
+        let mock_script = r#"#!/usr/bin/env python3
+import struct, sys
+
+CB_ADDR = 0x70000100
+DROPPED_ADDR = 0x70000080
+UP_ADDR = 0x70000200
+DOWN_ADDR = 0x70000600
+UP_SZ = 1024
+DOWN_SZ = 256
+NUM_UP = 3
+DOWN0_OFF = 24 + NUM_UP * 24  # 96
+
+# Initially RAM is zeroed (simulating Flash target before startup .data copy & .bss zeroing).
+cb = bytearray(DOWN0_OFF + 24)
+up_ram = bytearray(UP_SZ)
+down_ram = bytearray(DOWN_SZ)
+dropped = bytearray(4)
+tbreak_set = False
+started = False
+
+def read_mem(addr, length):
+    if addr == DROPPED_ADDR and length == 4:
+        return bytes(dropped)
+    if CB_ADDR <= addr and addr + length <= CB_ADDR + len(cb):
+        off = addr - CB_ADDR
+        return bytes(cb[off:off + length])
+    if UP_ADDR <= addr and addr + length <= UP_ADDR + len(up_ram):
+        off = addr - UP_ADDR
+        return bytes(up_ram[off:off + length])
+    if DOWN_ADDR <= addr and addr + length <= DOWN_ADDR + len(down_ram):
+        off = addr - DOWN_ADDR
+        return bytes(down_ram[off:off + length])
+    return b"\x00" * length
+
+def write_mem(addr, data):
+    if CB_ADDR <= addr and addr + len(data) <= CB_ADDR + len(cb):
+        off = addr - CB_ADDR
+        cb[off:off + len(data)] = data
+    elif UP_ADDR <= addr and addr + len(data) <= UP_ADDR + len(up_ram):
+        off = addr - UP_ADDR
+        up_ram[off:off + len(data)] = data
+    elif DOWN_ADDR <= addr and addr + len(data) <= DOWN_ADDR + len(down_ram):
+        off = addr - DOWN_ADDR
+        down_ram[off:off + len(data)] = data
+
+sys.stdout.write("(gdb)\n")
+sys.stdout.flush()
+
+for raw in sys.stdin:
+    cmd = raw.strip()
+    if not cmd:
+        continue
+    if cmd == "-break-insert -t *0x80000008":
+        tbreak_set = True
+        sys.stdout.write('^done,bkpt={number="2",disp="del",addr="0x80000008"}\n(gdb)\n')
+    elif cmd.startswith("-data-read-memory-bytes "):
+        parts = cmd.split()
+        addr = int(parts[1], 0)
+        length = int(parts[2], 0)
+        data = read_mem(addr, length)
+        sys.stdout.write(f'^done,memory=[{{begin="0x{addr:08x}",offset="0x00000000",end="0x{addr+length:08x}",contents="{data.hex()}"}}]\n(gdb)\n')
+    elif cmd.startswith("-data-write-memory-bytes "):
+        parts = cmd.split()
+        addr = int(parts[1], 0)
+        data = bytes.fromhex(parts[2])
+        write_mem(addr, data)
+        sys.stdout.write("^done\n(gdb)\n")
+    elif cmd == "-exec-continue":
+        if not started and tbreak_set:
+            # Startup runs: zeroes .bss (down_ram) and initializes _SEGGER_RTT (.data) with 3 up buffers.
+            started = True
+            down_ram[:] = b"\x00" * DOWN_SZ
+            cb[:] = b"\x00" * len(cb)
+            cb[0:10] = b"SEGGER RTT"
+            struct.pack_into("<ii", cb, 16, NUM_UP, 1)
+            struct.pack_into("<IIIIII", cb, 24, 0x80001000, UP_ADDR, UP_SZ, 0, 0, 0)
+            struct.pack_into("<IIIIII", cb, DOWN0_OFF, 0x80001000, DOWN_ADDR, DOWN_SZ, 0, 0, 0)
+            sys.stdout.write('^running\n(gdb)\n*stopped,reason="breakpoint-hit",disp="del",frame={addr="0x80000008"}\n(gdb)\n')
+        else:
+            # rust_main reads aDown[0] and echoes into aUp[0].
+            down_wr, down_rd = struct.unpack_from("<II", cb, DOWN0_OFF + 12)
+            echoed = b"flash-ok:" + bytes(down_ram[down_rd:down_wr])
+            struct.pack_into("<I", cb, DOWN0_OFF + 16, down_wr)
+            up_ram[0:len(echoed)] = echoed
+            struct.pack_into("<I", cb, 36, len(echoed))
+            sys.stdout.write('^running\n(gdb)\n*stopped,reason="breakpoint-hit",disp="keep",frame={addr="0x8000000c"}\n(gdb)\n')
+    elif cmd.startswith("-data-evaluate-expression"):
+        sys.stdout.write('^done,value="0x00000000"\n(gdb)\n')
+    elif cmd == "-gdb-exit":
+        sys.stdout.write("^exit\n")
+        sys.stdout.flush()
+        break
+    else:
+        sys.stdout.write("^done\n(gdb)\n")
+    sys.stdout.flush()
+"#;
+        write_private_file(&mock_gdb, mock_script.as_bytes()).unwrap();
+        let mut perms = fs::metadata(&mock_gdb).unwrap().permissions();
+        perms.set_mode(0o700);
+        fs::set_permissions(&mock_gdb, perms).unwrap();
+
+        let cfg = GdbConfig {
+            target: "localhost:2331".to_string(),
+            gdb_bin: Some(mock_gdb.display().to_string()),
+            mode: GdbMode::Batch,
+            halt_symbol: "_halt".to_string(),
+            timeout_ms: 5000,
+            capture_rtt: true,
+            stream_rtt: true,
+            stdin_data: b"hello-flash\n".to_vec(),
+            flash: false,
+            rtt_entry_symbol: None,
+            rtt_poll_interval_ms: 20,
+        };
+
+        let mut streamed = Vec::new();
+        let report = run_elf_gdb_with_stream(
+            &elf_path,
+            &elf_bytes,
+            Architecture::TriCore,
+            &cfg,
+            Some(&mut streamed),
+        )
+        .expect("deferred GDB-MI run failed");
+        assert_eq!(report.console_output, "flash-ok:hello-flash\n");
+        assert_eq!(streamed, b"flash-ok:hello-flash\n");
+        assert_eq!(report.rtt_dropped, Some(0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_gdb_mi_streams_over_4kib_with_zero_drops_and_drains_on_timeout() {
+        use rustauto_elf::test_support::{
+            Elf32Builder, ProgramHeaderSpec, SHF_ALLOC, STB_GLOBAL, SymbolSpec,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = PrivateTempDir::new("rustauto-gdb-mi-stream-4k").unwrap();
+        let elf_path = temp_dir.path().join("stream_4k_rh850.elf");
+        let mock_stream_gdb = temp_dir.path().join("mock-gdb-mi-4k.py");
+        let mock_timeout_gdb = temp_dir.path().join("mock-gdb-mi-timeout.py");
+
+        let code = [0x00u8; 16];
+        let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_V800);
+        builder
+            .entry(0xFE00_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0xFE00_0000, &code));
+        let text_idx =
+            builder.add_text(0xFE00_0000, rustauto_elf::SHF_EXECINSTR | SHF_ALLOC, &code);
+        builder
+            .add_symbol(SymbolSpec::typed(
+                "rust_main",
+                0xFE00_0004,
+                4,
+                (STB_GLOBAL << 4) | 2,
+                text_idx,
+            ))
+            .add_symbol(SymbolSpec::typed(
+                "_halt",
+                0xFE00_0008,
+                4,
+                (STB_GLOBAL << 4) | 2,
+                text_idx,
+            ))
+            .add_symbol(SymbolSpec::typed(
+                SEGGER_RTT_SYMBOL,
+                0xFDE0_0100,
+                72,
+                (STB_GLOBAL << 4) | 1,
+                text_idx,
+            ))
+            .add_symbol(SymbolSpec::typed(
+                SEGGER_RTT_DROPPED_SYMBOL,
+                0xFDE0_0080,
+                4,
+                (STB_GLOBAL << 4) | 1,
+                text_idx,
+            ));
+        let elf_bytes = builder.build();
+        write_private_file(&elf_path, &elf_bytes).unwrap();
+
+        // 1. Mock GDB-MI target emitting 8 chunks of 640 bytes (5120 bytes > 4 KiB)
+        // through a 1024-byte SEGGER_RTT_MODE_NO_BLOCK_SKIP ring buffer.
+        // Without periodic polling + RdOff advancement, bytes after 1023 would be dropped.
+        let stream_script = r#"#!/usr/bin/env python3
+import struct, sys
+
+CB_ADDR = 0xFDE00100
+DROPPED_ADDR = 0xFDE00080
+UP_ADDR = 0xFDE00200
+UP_SZ = 1024
+CHUNKS = [f"chunk-{i:02d}:".encode() + (bytes([ord("A") + i]) * 630) + b"\n" for i in range(8)]
+
+cb = bytearray(72)
+cb[0:10] = b"SEGGER RTT"
+struct.pack_into("<ii", cb, 16, 1, 1)
+struct.pack_into("<IIIIII", cb, 24, 0xFE001000, UP_ADDR, UP_SZ, 0, 0, 0)
+struct.pack_into("<IIIIII", cb, 48, 0xFE001000, 0xFDE00600, 256, 0, 0, 0)
+up_ram = bytearray(UP_SZ)
+dropped = 0
+chunk_idx = 0
+
+def rtt_write_no_block_skip(payload):
+    global dropped
+    wr, rd = struct.unpack_from("<II", cb, 36)
+    cap = UP_SZ - 1
+    used = (wr - rd) if wr >= rd else (UP_SZ - rd + wr)
+    free_space = cap - used
+    n = min(len(payload), free_space)
+    if len(payload) > n:
+        dropped += len(payload) - n
+    for b in payload[:n]:
+        up_ram[wr] = b
+        wr = (wr + 1) % UP_SZ
+    struct.pack_into("<I", cb, 36, wr)
+
+def read_mem(addr, length):
+    if addr == DROPPED_ADDR and length == 4:
+        return struct.pack("<I", dropped)
+    if CB_ADDR <= addr and addr + length <= CB_ADDR + len(cb):
+        off = addr - CB_ADDR
+        return bytes(cb[off:off + length])
+    if UP_ADDR <= addr and addr + length <= UP_ADDR + len(up_ram):
+        off = addr - UP_ADDR
+        return bytes(up_ram[off:off + length])
+    return b"\x00" * length
+
+def write_mem(addr, data):
+    if CB_ADDR <= addr and addr + len(data) <= CB_ADDR + len(cb):
+        off = addr - CB_ADDR
+        cb[off:off + len(data)] = data
+
+sys.stdout.write("(gdb)\n")
+sys.stdout.flush()
+
+for raw in sys.stdin:
+    cmd = raw.strip()
+    if not cmd:
+        continue
+    if cmd.startswith("-data-read-memory-bytes "):
+        parts = cmd.split()
+        addr = int(parts[1], 0)
+        length = int(parts[2], 0)
+        data = read_mem(addr, length)
+        sys.stdout.write(f'^done,memory=[{{begin="0x{addr:08x}",offset="0x00000000",end="0x{addr+length:08x}",contents="{data.hex()}"}}]\n(gdb)\n')
+    elif cmd.startswith("-data-write-memory-bytes "):
+        parts = cmd.split()
+        addr = int(parts[1], 0)
+        data = bytes.fromhex(parts[2])
+        write_mem(addr, data)
+        sys.stdout.write("^done\n(gdb)\n")
+    elif cmd == "-exec-continue":
+        if chunk_idx < len(CHUNKS):
+            rtt_write_no_block_skip(CHUNKS[chunk_idx])
+            chunk_idx += 1
+            # Keep running until host polls via -exec-interrupt
+            sys.stdout.write("^running\n(gdb)\n")
+        else:
+            # All chunks written; hit _halt breakpoint
+            sys.stdout.write('^running\n(gdb)\n*stopped,reason="breakpoint-hit",frame={addr="0xfe000008"}\n(gdb)\n')
+    elif cmd == "-exec-interrupt":
+        sys.stdout.write('^done\n(gdb)\n*stopped,reason="signal-received",signal-name="SIGINT"\n(gdb)\n')
+    elif cmd.startswith("-data-evaluate-expression"):
+        sys.stdout.write('^done,value="0x00000000"\n(gdb)\n')
+    elif cmd == "-gdb-exit":
+        sys.stdout.write("^exit\n")
+        sys.stdout.flush()
+        break
+    else:
+        sys.stdout.write("^done\n(gdb)\n")
+    sys.stdout.flush()
+"#;
+        write_private_file(&mock_stream_gdb, stream_script.as_bytes()).unwrap();
+        let mut perms = fs::metadata(&mock_stream_gdb).unwrap().permissions();
+        perms.set_mode(0o700);
+        fs::set_permissions(&mock_stream_gdb, perms).unwrap();
+
+        let cfg = GdbConfig {
+            target: "localhost:2331".to_string(),
+            gdb_bin: Some(mock_stream_gdb.display().to_string()),
+            mode: GdbMode::Batch,
+            halt_symbol: "_halt".to_string(),
+            timeout_ms: 5000,
+            capture_rtt: true,
+            stream_rtt: true,
+            stdin_data: Vec::new(),
+            flash: false,
+            rtt_entry_symbol: None,
+            rtt_poll_interval_ms: 5,
+        };
+
+        let mut streamed = Vec::new();
+        let report = run_elf_gdb_with_stream(
+            &elf_path,
+            &elf_bytes,
+            Architecture::Rh850,
+            &cfg,
+            Some(&mut streamed),
+        )
+        .expect("4 KiB GDB-MI streaming failed");
+
+        let mut expected = String::new();
+        for i in 0..8usize {
+            let ch = (b'A' + i as u8) as char;
+            expected.push_str(&format!("chunk-{i:02}:"));
+            for _ in 0..630 {
+                expected.push(ch);
+            }
+            expected.push('\n');
+        }
+        assert!(expected.len() > 4096);
+        assert_eq!(report.console_output.len(), expected.len());
+        assert_eq!(report.console_output, expected);
+        assert_eq!(streamed, expected.as_bytes());
+        assert_eq!(report.rtt_dropped, Some(0));
+
+        // 2. Timeout test: target buffers output and never hits _halt; timeout must interrupt
+        // and drain buffered RTT output before returning Err.
+        let timeout_script = r#"#!/usr/bin/env python3
+import struct, sys
+
+CB_ADDR = 0xFDE00100
+UP_ADDR = 0xFDE00200
+UP_SZ = 1024
+MSG = b"partial-before-timeout\n"
+
+cb = bytearray(72)
+cb[0:10] = b"SEGGER RTT"
+struct.pack_into("<ii", cb, 16, 1, 1)
+struct.pack_into("<IIIIII", cb, 24, 0xFE001000, UP_ADDR, UP_SZ, len(MSG), 0, 0)
+struct.pack_into("<IIIIII", cb, 48, 0xFE001000, 0xFDE00600, 256, 0, 0, 0)
+up_ram = bytearray(UP_SZ)
+up_ram[0:len(MSG)] = MSG
+
+def read_mem(addr, length):
+    if CB_ADDR <= addr and addr + length <= CB_ADDR + len(cb):
+        off = addr - CB_ADDR
+        return bytes(cb[off:off + length])
+    if UP_ADDR <= addr and addr + length <= UP_ADDR + len(up_ram):
+        off = addr - UP_ADDR
+        return bytes(up_ram[off:off + length])
+    return b"\x00" * length
+
+def write_mem(addr, data):
+    if CB_ADDR <= addr and addr + len(data) <= CB_ADDR + len(cb):
+        off = addr - CB_ADDR
+        cb[off:off + len(data)] = data
+
+sys.stdout.write("(gdb)\n")
+sys.stdout.flush()
+
+for raw in sys.stdin:
+    cmd = raw.strip()
+    if not cmd:
+        continue
+    if cmd.startswith("-data-read-memory-bytes "):
+        parts = cmd.split()
+        addr = int(parts[1], 0)
+        length = int(parts[2], 0)
+        data = read_mem(addr, length)
+        sys.stdout.write(f'^done,memory=[{{begin="0x{addr:08x}",offset="0x00000000",end="0x{addr+length:08x}",contents="{data.hex()}"}}]\n(gdb)\n')
+    elif cmd.startswith("-data-write-memory-bytes "):
+        parts = cmd.split()
+        addr = int(parts[1], 0)
+        data = bytes.fromhex(parts[2])
+        write_mem(addr, data)
+        sys.stdout.write("^done\n(gdb)\n")
+    elif cmd == "-exec-continue":
+        # Never stops on its own.
+        sys.stdout.write("^running\n(gdb)\n")
+    elif cmd == "-exec-interrupt":
+        sys.stdout.write('^done\n(gdb)\n*stopped,reason="signal-received",signal-name="SIGINT"\n(gdb)\n')
+    elif cmd == "-gdb-exit":
+        sys.stdout.write("^exit\n")
+        sys.stdout.flush()
+        break
+    else:
+        sys.stdout.write("^done\n(gdb)\n")
+    sys.stdout.flush()
+"#;
+        write_private_file(&mock_timeout_gdb, timeout_script.as_bytes()).unwrap();
+        let mut perms = fs::metadata(&mock_timeout_gdb).unwrap().permissions();
+        perms.set_mode(0o700);
+        fs::set_permissions(&mock_timeout_gdb, perms).unwrap();
+
+        let timeout_cfg = GdbConfig {
+            target: "localhost:2331".to_string(),
+            gdb_bin: Some(mock_timeout_gdb.display().to_string()),
+            mode: GdbMode::Batch,
+            halt_symbol: "_halt".to_string(),
+            timeout_ms: 300,
+            capture_rtt: true,
+            stream_rtt: true,
+            stdin_data: Vec::new(),
+            flash: false,
+            rtt_entry_symbol: None,
+            // Poll interval > timeout_ms so ONLY the timeout final drain can capture the bytes!
+            rtt_poll_interval_ms: 1000,
+        };
+
+        let mut timeout_streamed = Vec::new();
+        let err = run_elf_gdb_with_stream(
+            &elf_path,
+            &elf_bytes,
+            Architecture::Rh850,
+            &timeout_cfg,
+            Some(&mut timeout_streamed),
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "expected timeout error: {err}");
+        assert!(
+            err.contains("partial-before-timeout"),
+            "timeout error should contain drained RTT output: {err}"
+        );
+        assert_eq!(timeout_streamed, b"partial-before-timeout\n");
+    }
+
+    #[test]
+    fn rtt_batch_bounds_num_up_buffers() {
+        let mut lines = Vec::new();
+        append_rtt_down_inject_lines(&mut lines, 0xFDE0_0100, Path::new("/tmp/in.bin"), 4);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("$rtt_num_up <= 64") && l.contains("$rtt_num_up >= 1")),
+            "expected upper bound on $rtt_num_up: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_rtt_entry_symbol_supports_ccrh_underscore_prefixes() {
+        use rustauto_elf::test_support::{SHF_ALLOC, STB_GLOBAL, SymbolSpec};
+        use rustauto_elf::{EM_V800, ET_EXEC, SHF_EXECINSTR};
+        let code = [0x00u8; 8];
+        for sym in ["_rust_main", "_main"] {
+            let mut b = Elf32Builder::new(ET_EXEC, EM_V800);
+            b.entry(0xFE00_0000)
+                .add_phdr(ProgramHeaderSpec::load_bytes(0xFE00_0000, &code));
+            let text_idx = b.add_text(0xFE00_0000, SHF_EXECINSTR | SHF_ALLOC, &code);
+            b.add_symbol(SymbolSpec::typed(
+                sym,
+                0xFE00_0004,
+                2,
+                (STB_GLOBAL << 4) | 1,
+                text_idx,
+            ));
+            let resolved = resolve_rtt_entry_symbol(&b.build(), None);
+            assert_eq!(resolved, Some((sym.to_string(), 0xFE00_0004)));
+        }
+    }
+
+    #[test]
+    fn classify_mi_stopped_halts_on_fatal_signals_and_resumes_on_sigint() {
+        for sig in ["SIGSEGV", "SIGBUS", "SIGILL", "SIGABRT", "SIGFPE"] {
+            let line = format!("*stopped,reason=\"signal-received\",signal-name=\"{sig}\"");
+            assert_eq!(classify_mi_stopped(&line), MiStopKind::HaltOrExit, "{sig}");
+        }
+        assert_eq!(
+            classify_mi_stopped("*stopped,reason=\"signal-received\",signal-name=\"SIGINT\""),
+            MiStopKind::Interrupted
+        );
     }
 }

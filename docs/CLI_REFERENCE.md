@@ -1,6 +1,6 @@
 # RustAuto CLI & Companion Crate Reference
 
-Every self-contained RustAuto toolchain installation (`~/.local/rustauto/current` or a custom `--prefix <dir>`) ships seven host developer CLIs in `<prefix>/bin/` (with `rustauto-up` also installed persistently at `${RUSTAUTO_HOME}/bin/rustauto-up`) and three companion crates in `<prefix>/share/rustauto/crates/`. All tools and examples below operate **100% offline** with zero external network dependencies.
+Every self-contained RustAuto toolchain installation (`~/.local/rustauto/current` or a custom `--prefix <dir>`) ships eight host developer CLIs in `<prefix>/bin/` (with `rustauto-up` also installed persistently at `${RUSTAUTO_HOME}/bin/rustauto-up`) and three companion crates in `<prefix>/share/rustauto/crates/`. All tools and examples below operate **100% offline** with zero external network dependencies.
 
 ## Shipped Host CLIs (`<prefix>/bin/`)
 
@@ -9,7 +9,8 @@ Every self-contained RustAuto toolchain installation (`~/.local/rustauto/current
 | `rustauto-up` | — | Persistent toolchain lifecycle manager (`list`, `activate`, `rollback`, `verify`, `uninstall`), project manifest runner (`which`, `run`), and offline bundle manager (`install`, `archive`) |
 | `rustauto-self-test` | — | Verify toolchain prefix binaries, sysroots, multilibs, `MANIFEST.sha256`, `SBOM.spdx.json`, and compile-link health |
 | `cargo-rustauto-new` | `cargo rustauto-new` | Offline project scaffolding for `nostd`, `std`, `c-ffi`, and `cmake-cpp` across all 10 targets and 3 board profiles |
-| `rustauto-runner` | `cargo run` (via `.cargo/config.toml`) | Execute TriCore & RH850 ELF32 images on QEMU, remote GDB, or external simulators |
+| `rustauto-runner` | `cargo run` (via `.cargo/config.toml`) | Execute TriCore & RH850 ELF32 images on QEMU, remote GDB, or external simulators and flashers |
+| `rustauto-image` | — | Deterministic ECU flash image generator (Intel HEX I32HEX, Motorola S-Record S19/S28/S37, raw `.bin`) with Flash gap fill and post-link CRC-32 patching |
 | `cargo-rustauto-cov` | `cargo rustauto-cov` | ISO 26262-6 MC/DC instrumentation, `.profraw` capture/merging, threshold gating, and audit export |
 | `rustauto-safety-check` | `RUSTC_WRAPPER` / compiler launcher | ISO 26262-8 compiler flag validator for `rustc`, `clang`, and `clang++` plus target-spec verification |
 | `rustauto-stack-analyzer` | — | Static worst-case stack, TriCore CSA frame, and call-graph analyzer for ELF32 binaries |
@@ -159,10 +160,12 @@ cargo run --offline --release [-- [OPTIONS]]
 | `--gdb-bin <PATH>` | GDB executable path or name for `--backend gdb` |
 | `--gdb-mode <MODE>` | GDB execution mode: `batch` (default) or `interactive` |
 | `--gdb-stream` | Use GDB-MI memory reads/writes for `_SEGGER_RTT` console streaming in `--backend gdb` |
+| `--rtt-entry-symbol <NAME>` | Post-startup entry symbol for deferred RTT stdin injection in `--backend gdb` (default: `rust_main`, then `main`) |
+| `--gdb-poll-ms <MS>` | GDB-MI RTT polling interval in milliseconds for `--gdb-stream` (default: `50`) |
 | `--sim-cmd <TEMPLATE>` | External simulator command template for `--backend external` (placeholders: `{elf}`, `{cpu}`, `{halt_symbol}`, `{timeout_ms}`) |
 | `--flash` | Opt-in Flash programming mode (default: RAM-only execution). Validates Flash address windows, AURIX BMHD CRC-32/UCB state, and RH850 Option Bytes first |
 | `--flasher <FLASHER>` | Flash programming backend for `--flash`: `gdb-load` or `external` (env: `RUSTAUTO_FLASHER`) |
-| `--flash-cmd <TEMPLATE>` | External vendor flasher CLI template for `--flash --flasher external` (env: `RUSTAUTO_FLASH_CMD`; e.g., `AurixFlasher`, `MemTool`, `PLS UDE`, `rfp-cli`) |
+| `--flash-cmd <TEMPLATE>` | External vendor flasher CLI template for `--flash --flasher external` (env: `RUSTAUTO_FLASH_CMD`; placeholders: `{elf}`, `{hex}`, `{srec}`, `{bin}`, `{cpu}`, `{timeout_ms}`; `{hex}`/`{srec}`/`{bin}` are generated deterministically via `rustauto-image`) |
 | `--allow-confirmed-ucb` | Allow flashing AURIX UCB blocks with `CONFIRMATION_CONFIRMED` (`0x57B5327F`); blocked by default to prevent permanent debug lockout on physical silicon |
 | `-q`, `--quiet` | Suppress target `_SEGGER_RTT` console output (print only the summary) |
 | `--no-console` | Alias for `--quiet` |
@@ -178,6 +181,8 @@ cargo run --offline --release [-- [OPTIONS]]
 | `RUSTAUTO_GDB_PORT` | Override default QEMU GDB TCP port when `RUSTAUTO_GDB` is enabled |
 | `RUSTAUTO_GDB_TARGET` | Default remote GDB target (`<HOST:PORT>`) for `--backend gdb` |
 | `RUSTAUTO_GDB_BIN` | Override GDB executable path for `--backend gdb` |
+| `RUSTAUTO_RTT_ENTRY_SYMBOL` | Override post-startup entry symbol for deferred RTT stdin injection |
+| `RUSTAUTO_GDB_POLL_MS` | Override GDB-MI RTT polling interval in milliseconds |
 | `RUSTAUTO_SIM_CMD` | Default external simulator command template for `--backend external` |
 | `RUSTAUTO_FLASHER` | Default flasher backend (`gdb-load` or `external`) when `--flash` is enabled |
 | `RUSTAUTO_FLASH_CMD` | Default external flasher CLI template when `--flash --flasher external` is enabled |
@@ -208,6 +213,9 @@ rustauto-runner --flash --flasher gdb-load --gdb-target 127.0.0.1:2331 --gdb-bin
 
 # Opt-in Flash programming via an external vendor flasher CLI
 rustauto-runner --flash --flasher external --flash-cmd "AurixFlasher -elf {elf}" app.elf
+
+# Validate an ELF32 and flash an auto-generated Intel HEX image with an external flasher
+rustauto-runner --flash --flasher external --flash-cmd "aurix-flasher --cpu {cpu} --hex {hex}" app.elf
 ```
 
 ---
@@ -622,6 +630,70 @@ python3 scripts/clang-tidy-report.py \
 
 # Run the built-in offline self-test
 python3 scripts/clang-tidy-report.py --self-test
+```
+
+---
+
+## 9. `rustauto-image`
+
+Zero-dependency ECU flash image generator that parses ELF32 `PT_LOAD` program headers (via `rustauto-elf`) and emits bit-for-bit reproducible Intel HEX (`I32HEX`), Motorola S-Record (`S19`, `S28`, `S37`), and raw binary (`.bin`) images without external `objcopy` dependencies. Supports configurable record byte widths, address-range filtering, erased-flash gap filling, and post-link application CRC-32 calculation and patching.
+
+### Usage
+
+```bash
+rustauto-image <ELF_PATH> [OPTIONS]
+```
+
+### Flags
+
+| Flag | Description |
+| :--- | :--- |
+| `<ELF_PATH>` | Input ELF32 binary to convert (required) |
+| `--hex <PATH>` | Write Intel HEX (I32HEX) output to `<PATH>` |
+| `--srec <PATH>` | Write Motorola S-Record output to `<PATH>` |
+| `--bin <PATH>` | Write raw flat binary output to `<PATH>` |
+| `--srec-format <FMT>` | S-Record address width: `s19` (16-bit), `s28` (24-bit), or `s37` (32-bit, default) |
+| `--width <N>` | Data bytes per HEX/S-Record line (`1..=255` for HEX, `1..=250` for S37; default: `16`) |
+| `--range <START..END>` | Restrict output to address window (`<START>..<END>` half-open or `<START>..=<END>` inclusive; `0x` hex or decimal) |
+| `--gap-fill <START..END>` | Fill unused Flash bytes within `<START..END>` (or `<START..=END>`) with `--fill-byte` (repeatable) |
+| `--fill-byte <BYTE>` | Fill byte for `--gap-fill`, CRC gaps, and `.bin` gaps (default: `0xFF` for gap-fill/CRC, `0x00` for bare `.bin`) |
+| `--crc-range <START..END>` | Compute post-link CRC-32 over `<START..END>` (or `<START..=END>`); unpopulated bytes read as `--fill-byte` |
+| `--crc-addr <ADDR>` | Write the 4-byte CRC-32 at absolute address `<ADDR>` (requires `--crc-range`) |
+| `--crc-symbol <NAME>` | Resolve ELF symbol `<NAME>` and write the 4-byte CRC-32 at its address (requires `--crc-range`) |
+| `--crc-algo <ALGO>` | CRC-32 profile: `ieee` (default, IEEE 802.3 / Ethernet), `autosar-p4` (AUTOSAR E2E Profile 4), `castagnoli` (CRC-32C), `mpeg2`, or `bzip2` |
+| `--crc-endian <ENDIAN>` | Byte order for the 4-byte CRC-32 value: `little` (default) or `big` |
+| `--no-start-address` | Omit the Intel HEX type-05 start linear address record |
+| `--json` | Emit a deterministic JSON summary of generated artifacts, ranges, and CRC-32 value to stdout |
+| `-h`, `--help` | Print help message and exit `0` |
+| `-V`, `--version` | Print version information and exit `0` |
+
+### Exit Codes
+
+| Code | Meaning |
+| :---: | :--- |
+| `0` | Image generation succeeded (or `--help` / `--version` displayed) |
+| `1` | Input ELF, address-range, symbol-resolution, CRC, or I/O error |
+| `2` | Invalid command-line arguments |
+
+### Offline Examples
+
+```bash
+# Export deterministic Intel HEX, S37, and raw binary images from a TriCore ELF32
+rustauto-image target/tricore-tc162-unknown-none-eabi/release/my-ecu-app \
+  --hex build/my-ecu-app.hex \
+  --srec build/my-ecu-app.srec \
+  --bin build/my-ecu-app.bin
+
+# Fill a 64 KiB PFlash window with 0xFF and patch an IEEE 802.3 CRC-32 at symbol __app_crc32
+rustauto-image app.elf \
+  --range 0x80000000..0x80010000 \
+  --gap-fill 0x80000000..0x80010000 \
+  --fill-byte 0xFF \
+  --crc-range 0x80000000..0x8000FFFC \
+  --crc-symbol __app_crc32 \
+  --crc-algo ieee \
+  --hex app_signed.hex \
+  --json
 ```
 
 ---

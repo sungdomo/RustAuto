@@ -1,9 +1,10 @@
 use crate::self_test::{generate_manifest_file, is_executable_file, verify_manifest_file};
+use std::collections::VecDeque;
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -318,11 +319,158 @@ fn atomic_symlink(_target: &Path, _link_path: &Path) -> Result<(), String> {
     Err("atomic symlink swaps are only supported on Unix platforms".to_string())
 }
 
+const MAX_SYMLINK_HOPS: usize = 40;
+
+#[derive(Clone)]
+enum RelComponent {
+    Parent,
+    Normal(OsString),
+}
+
+fn push_link_target_components(
+    queue: &mut VecDeque<RelComponent>,
+    link_path: &Path,
+    link_target: &Path,
+    root: &Path,
+) -> Result<(), String> {
+    if link_target.as_os_str().is_empty() {
+        return Err(format!(
+            "refusing empty symlink target at '{}'",
+            link_path.display()
+        ));
+    }
+    let mut parsed = Vec::new();
+    for comp in link_target.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "refusing absolute symlink '{}' -> '{}' (must stay within '{}')",
+                    link_path.display(),
+                    link_target.display(),
+                    root.display()
+                ));
+            }
+            Component::CurDir => {}
+            Component::ParentDir => parsed.push(RelComponent::Parent),
+            Component::Normal(seg) => parsed.push(RelComponent::Normal(seg.to_os_string())),
+        }
+    }
+    for comp in parsed.into_iter().rev() {
+        queue.push_front(comp);
+    }
+    Ok(())
+}
+
+/// Verify that a symlink at `link_path` pointing to `link_target` stays lexically
+/// and transitively within `root` without requiring the final target to exist.
+fn validate_symlink_target_within_root(
+    root: &Path,
+    link_path: &Path,
+    link_target: &Path,
+) -> Result<(), String> {
+    let rel_link = link_path.strip_prefix(root).map_err(|_| {
+        format!(
+            "symlink '{}' is outside expected root '{}'",
+            link_path.display(),
+            root.display()
+        )
+    })?;
+    let mut stack: Vec<OsString> = Vec::new();
+    if let Some(parent) = rel_link.parent() {
+        for comp in parent.components() {
+            if let Component::Normal(seg) = comp {
+                stack.push(seg.to_os_string());
+            }
+        }
+    }
+
+    let mut queue = VecDeque::new();
+    push_link_target_components(&mut queue, link_path, link_target, root)?;
+
+    let mut hops = 0usize;
+    while let Some(comp) = queue.pop_front() {
+        match comp {
+            RelComponent::Parent => {
+                if stack.pop().is_none() {
+                    return Err(format!(
+                        "refusing symlink '{}' -> '{}' that escapes root '{}'",
+                        link_path.display(),
+                        link_target.display(),
+                        root.display()
+                    ));
+                }
+            }
+            RelComponent::Normal(seg) => {
+                stack.push(seg);
+                let mut candidate = root.to_path_buf();
+                for part in &stack {
+                    candidate.push(part);
+                }
+                if let Ok(meta) = fs::symlink_metadata(&candidate)
+                    && meta.file_type().is_symlink()
+                {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return Err(format!(
+                            "refusing symlink '{}' -> '{}': too many symlink levels (possible loop)",
+                            link_path.display(),
+                            link_target.display()
+                        ));
+                    }
+                    let next_target = fs::read_link(&candidate).map_err(|e| {
+                        format!("failed to read symlink '{}': {e}", candidate.display())
+                    })?;
+                    stack.pop();
+                    push_link_target_components(&mut queue, &candidate, &next_target, root)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Recursively walk `root` without following directory symlinks and verify that every
+/// symlink stays contained within `root`.
+fn validate_tree_symlinks(root: &Path) -> Result<(), String> {
+    validate_tree_symlinks_inner(root, root)
+}
+
+fn validate_tree_symlinks_inner(root: &Path, dir: &Path) -> Result<(), String> {
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("failed to read '{}': {e}", dir.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("failed to read entry in '{}': {e}", dir.display()))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            let link_target = fs::read_link(&path)
+                .map_err(|e| format!("failed to read symlink '{}': {e}", path.display()))?;
+            validate_symlink_target_within_root(root, &path, &link_target)?;
+        } else if ft.is_dir() {
+            validate_tree_symlinks_inner(root, &path)?;
+        }
+    }
+    Ok(())
+}
+
 fn copy_tree_preserving(
     src: &Path,
     dst: &Path,
     skip_root_manifest: bool,
     is_root: bool,
+) -> Result<(), String> {
+    copy_tree_preserving_inner(src, src, dst, dst, is_root && skip_root_manifest)
+}
+
+fn copy_tree_preserving_inner(
+    src_root: &Path,
+    src: &Path,
+    dst_root: &Path,
+    dst: &Path,
+    skip_manifest: bool,
 ) -> Result<(), String> {
     fs::create_dir_all(dst)
         .map_err(|e| format!("failed to create directory '{}': {e}", dst.display()))?;
@@ -332,7 +480,7 @@ fn copy_tree_preserving(
         let entry =
             entry.map_err(|e| format!("failed to read entry in '{}': {e}", src.display()))?;
         let name = entry.file_name();
-        if is_root && skip_root_manifest && name == "MANIFEST.sha256" {
+        if skip_manifest && name == "MANIFEST.sha256" {
             continue;
         }
         let src_path = entry.path();
@@ -345,6 +493,8 @@ fn copy_tree_preserving(
             {
                 let link_target = fs::read_link(&src_path)
                     .map_err(|e| format!("failed to read symlink '{}': {e}", src_path.display()))?;
+                validate_symlink_target_within_root(src_root, &src_path, &link_target)?;
+                validate_symlink_target_within_root(dst_root, &dst_path, &link_target)?;
                 std::os::unix::fs::symlink(&link_target, &dst_path).map_err(|e| {
                     format!(
                         "failed to create symlink '{}' -> '{}': {e}",
@@ -361,7 +511,7 @@ fn copy_tree_preserving(
                 ));
             }
         } else if ft.is_dir() {
-            copy_tree_preserving(&src_path, &dst_path, skip_root_manifest, false)?;
+            copy_tree_preserving_inner(src_root, &src_path, dst_root, &dst_path, false)?;
             let _ = fs::set_permissions(&dst_path, meta.permissions());
         } else if ft.is_file() {
             fs::copy(&src_path, &dst_path).map_err(|e| {
@@ -1261,6 +1411,7 @@ fn cmd_install_with(
                 source_abs.display()
             ));
         }
+        validate_tree_symlinks(&extract_root)?;
         let root = locate_extracted_package_root(&extract_root)?;
         _extract_guard = Some(guard);
         root
@@ -1273,6 +1424,9 @@ fn cmd_install_with(
             source_abs.display()
         ));
     };
+
+    // Audit all symlinks in the package root before manifest verification or staging.
+    validate_tree_symlinks(&pkg_dir)?;
 
     // 1. Verify full archive MANIFEST.sha256 before modifying any destination state.
     let archive_manifest = pkg_dir.join("MANIFEST.sha256");
@@ -1341,14 +1495,43 @@ fn cmd_install_with(
     for meta_file in ["BUILD_METADATA.txt", "SBOM.spdx.json"] {
         let src_meta = pkg_dir.join(meta_file);
         let dst_meta = stage_dir.join(meta_file);
-        if src_meta.is_file() && !dst_meta.is_file() {
-            fs::copy(&src_meta, &dst_meta).map_err(|e| {
-                format!(
-                    "failed to copy '{}' to '{}': {e}",
-                    src_meta.display(),
+        let dst_present = match fs::symlink_metadata(&dst_meta) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing symlink at '{}' for metadata file '{meta_file}'",
                     dst_meta.display()
-                )
-            })?;
+                ));
+            }
+            Ok(meta) if meta.file_type().is_file() => true,
+            Ok(_) => {
+                return Err(format!(
+                    "expected regular file at '{}' for metadata file '{meta_file}'",
+                    dst_meta.display()
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => {
+                return Err(format!("failed to stat '{}': {err}", dst_meta.display()));
+            }
+        };
+        if dst_present {
+            continue;
+        }
+        match fs::symlink_metadata(&src_meta) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing symlink at '{}' for metadata file '{meta_file}'",
+                    src_meta.display()
+                ));
+            }
+            Ok(meta) if meta.file_type().is_file() => {
+                atomic_copy_file(&src_meta, &dst_meta)?;
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!("failed to stat '{}': {err}", src_meta.display()));
+            }
         }
     }
 
@@ -1499,27 +1682,55 @@ pub fn cmd_archive(
     let pkg_dir = stage_guard.path().join(&pkg_name);
     let tc_dst = pkg_dir.join("toolchain");
 
+    validate_tree_symlinks(&source_dir)?;
     copy_tree_preserving(&source_dir, &tc_dst, true, true)?;
 
     // Preserve BUILD_METADATA.txt and SBOM.spdx.json at archive root (as well as in toolchain/).
     let src_meta = source_dir.join("BUILD_METADATA.txt");
-    if src_meta.is_file() {
-        fs::copy(&src_meta, pkg_dir.join("BUILD_METADATA.txt"))
-            .map_err(|e| format!("failed to copy BUILD_METADATA.txt into archive stage: {e}"))?;
-    } else {
-        let generated_meta =
-            format!("Product: RustAuto Compiler Distribution\nVersion: {resolved_ver}\n");
-        fs::write(pkg_dir.join("BUILD_METADATA.txt"), &generated_meta)
-            .map_err(|e| format!("failed to write BUILD_METADATA.txt into archive stage: {e}"))?;
-        fs::write(tc_dst.join("BUILD_METADATA.txt"), &generated_meta).map_err(|e| {
-            format!("failed to write toolchain/BUILD_METADATA.txt into archive stage: {e}")
-        })?;
+    match fs::symlink_metadata(&src_meta) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing to archive symlinked metadata file '{}'",
+                src_meta.display()
+            ));
+        }
+        Ok(meta) if meta.is_file() => {
+            atomic_copy_file(&src_meta, &pkg_dir.join("BUILD_METADATA.txt")).map_err(|e| {
+                format!("failed to copy BUILD_METADATA.txt into archive stage: {e}")
+            })?;
+        }
+        Err(err) if err.kind() != io::ErrorKind::NotFound => {
+            return Err(format!("failed to stat '{}': {err}", src_meta.display()));
+        }
+        Ok(_) | Err(_) => {
+            let generated_meta =
+                format!("Product: RustAuto Compiler Distribution\nVersion: {resolved_ver}\n");
+            fs::write(pkg_dir.join("BUILD_METADATA.txt"), &generated_meta).map_err(|e| {
+                format!("failed to write BUILD_METADATA.txt into archive stage: {e}")
+            })?;
+            fs::write(tc_dst.join("BUILD_METADATA.txt"), &generated_meta).map_err(|e| {
+                format!("failed to write toolchain/BUILD_METADATA.txt into archive stage: {e}")
+            })?;
+        }
     }
 
     let src_sbom = source_dir.join("SBOM.spdx.json");
-    if src_sbom.is_file() {
-        fs::copy(&src_sbom, pkg_dir.join("SBOM.spdx.json"))
-            .map_err(|e| format!("failed to copy SBOM.spdx.json into archive stage: {e}"))?;
+    match fs::symlink_metadata(&src_sbom) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing to archive symlinked metadata file '{}'",
+                src_sbom.display()
+            ));
+        }
+        Ok(meta) if meta.is_file() => {
+            atomic_copy_file(&src_sbom, &pkg_dir.join("SBOM.spdx.json"))
+                .map_err(|e| format!("failed to copy SBOM.spdx.json into archive stage: {e}"))?;
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!("failed to stat '{}': {err}", src_sbom.display()));
+        }
     }
 
     let manifest_entries = generate_manifest_file(&pkg_dir, &pkg_dir.join("MANIFEST.sha256"))?;
@@ -1860,6 +2071,53 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn create_minimal_pkg_dir(pkg_dir: &Path, version: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tc_dir = pkg_dir.join("toolchain");
+        let bin_dir = tc_dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(tc_dir.join("lib")).unwrap();
+
+        let rustc = bin_dir.join("rustc");
+        fs::write(&rustc, "#!/bin/sh\necho rustc\n").unwrap();
+        fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(
+            pkg_dir.join("BUILD_METADATA.txt"),
+            format!("Product: RustAuto Compiler Distribution\nVersion: {version}\n"),
+        )
+        .unwrap();
+        fs::write(
+            pkg_dir.join("SBOM.spdx.json"),
+            format!("{{\"spdxVersion\":\"SPDX-2.3\",\"name\":\"rustauto-{version}\"}}\n"),
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn write_manifest_for_regular_files(pkg_dir: &Path) {
+        generate_manifest_file(pkg_dir, &pkg_dir.join("MANIFEST.sha256")).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn pack_test_tar_gz(parent_dir: &Path, pkg_name: &str, archive_path: &Path) {
+        let out = Command::new("tar")
+            .arg("-czf")
+            .arg(archive_path)
+            .arg("-C")
+            .arg(parent_dir)
+            .arg(pkg_name)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "tar failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn cmd_install_link_preserves_host_state_when_rustup_missing_or_fails() {
         let base = TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-inst-fail").unwrap();
@@ -1999,6 +2257,242 @@ mod tests {
         assert_eq!(
             fs::read_to_string(tc_040.join("SENTINEL")).unwrap(),
             "keep-me"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cmd_install_rejects_dangling_metadata_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        for (meta_name, relative_inside) in [
+            ("BUILD_METADATA.txt", false),
+            ("SBOM.spdx.json", false),
+            ("BUILD_METADATA.txt", true),
+            ("SBOM.spdx.json", true),
+        ] {
+            let base =
+                TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-symlink-meta").unwrap();
+            let home = RustAutoHome::from_root(base.path().join("home"));
+            let canary = base.path().join(format!("canary-{meta_name}"));
+            let pkg_dir = base.path().join("pkg");
+            create_minimal_pkg_dir(&pkg_dir, "0.4.0");
+            write_manifest_for_regular_files(&pkg_dir);
+
+            let target = if relative_inside {
+                PathBuf::from(format!("dangling-{meta_name}"))
+            } else {
+                canary.clone()
+            };
+            symlink(&target, pkg_dir.join("toolchain").join(meta_name)).unwrap();
+
+            let archive_path = base.path().join("crafted.tar.gz");
+            pack_test_tar_gz(base.path(), "pkg", &archive_path);
+
+            let res = cmd_install(
+                &home,
+                &InstallOptions {
+                    source: archive_path,
+                    version_override: None,
+                    prefix_override: None,
+                    link_name: None,
+                },
+            );
+            assert!(
+                res.is_err(),
+                "expected cmd_install to reject dangling {meta_name} symlink (relative_inside={relative_inside})"
+            );
+            assert!(
+                !canary.exists() && fs::symlink_metadata(&canary).is_err(),
+                "canary '{}' must not be created",
+                canary.display()
+            );
+            let installed_tc = home.toolchain_dir("0.4.0");
+            assert!(
+                !installed_tc.exists(),
+                "toolchain dir '{}' must not be installed on failure",
+                installed_tc.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cmd_install_rejects_escaping_symlinks_in_toolchain_lib() {
+        use std::os::unix::fs::symlink;
+
+        // 1. Relative traversal escaping toolchain/lib/
+        {
+            let base =
+                TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-symlink-rel-esc").unwrap();
+            let home = RustAutoHome::from_root(base.path().join("home"));
+            let canary = base.path().join("outside-canary");
+            let pkg_dir = base.path().join("pkg");
+            create_minimal_pkg_dir(&pkg_dir, "0.4.0");
+            write_manifest_for_regular_files(&pkg_dir);
+
+            symlink(
+                "../../../outside-canary",
+                pkg_dir.join("toolchain").join("lib").join("libescape.so"),
+            )
+            .unwrap();
+            let archive_path = base.path().join("rel-escape.tar.gz");
+            pack_test_tar_gz(base.path(), "pkg", &archive_path);
+
+            let err = cmd_install(
+                &home,
+                &InstallOptions {
+                    source: archive_path,
+                    version_override: None,
+                    prefix_override: None,
+                    link_name: None,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("escapes root"),
+                "unexpected error for relative escape: {err}"
+            );
+            assert!(!canary.exists());
+        }
+
+        // 2. Absolute symlink inside toolchain/lib/
+        {
+            let base =
+                TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-symlink-abs").unwrap();
+            let home = RustAutoHome::from_root(base.path().join("home"));
+            let pkg_dir = base.path().join("pkg");
+            create_minimal_pkg_dir(&pkg_dir, "0.4.0");
+            write_manifest_for_regular_files(&pkg_dir);
+
+            symlink(
+                "/etc/passwd",
+                pkg_dir.join("toolchain").join("lib").join("libabs.so"),
+            )
+            .unwrap();
+            let archive_path = base.path().join("abs-escape.tar.gz");
+            pack_test_tar_gz(base.path(), "pkg", &archive_path);
+
+            let err = cmd_install(
+                &home,
+                &InstallOptions {
+                    source: archive_path,
+                    version_override: None,
+                    prefix_override: None,
+                    link_name: None,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("absolute symlink"),
+                "unexpected error for absolute symlink: {err}"
+            );
+        }
+
+        // 3. Chained relative symlinks escaping root
+        {
+            let base =
+                TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-symlink-chain").unwrap();
+            let home = RustAutoHome::from_root(base.path().join("home"));
+            let pkg_dir = base.path().join("pkg");
+            create_minimal_pkg_dir(&pkg_dir, "0.4.0");
+            write_manifest_for_regular_files(&pkg_dir);
+
+            let lib_dir = pkg_dir.join("toolchain").join("lib");
+            symlink("..", lib_dir.join("hop")).unwrap();
+            symlink("hop/../../outside", lib_dir.join("chain_escape")).unwrap();
+            let archive_path = base.path().join("chain-escape.tar.gz");
+            pack_test_tar_gz(base.path(), "pkg", &archive_path);
+
+            let err = cmd_install(
+                &home,
+                &InstallOptions {
+                    source: archive_path,
+                    version_override: None,
+                    prefix_override: None,
+                    link_name: None,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("escapes root"),
+                "unexpected error for chained symlink escape: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cmd_install_preserves_contained_relative_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let base = TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-symlink-valid").unwrap();
+        let home = RustAutoHome::from_root(base.path().join("home"));
+        let pkg_dir = base.path().join("pkg");
+        create_minimal_pkg_dir(&pkg_dir, "0.4.0");
+
+        let lib_dir = pkg_dir.join("toolchain").join("lib");
+        let sub_dir = lib_dir.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(lib_dir.join("libfoo.so.1"), b"elf-stub\n").unwrap();
+        write_manifest_for_regular_files(&pkg_dir);
+
+        symlink("libfoo.so.1", lib_dir.join("libfoo.so")).unwrap();
+        symlink("../libfoo.so.1", sub_dir.join("libbar.so")).unwrap();
+
+        let archive_path = base.path().join("valid-symlinks.tar.gz");
+        pack_test_tar_gz(base.path(), "pkg", &archive_path);
+
+        let res = cmd_install(
+            &home,
+            &InstallOptions {
+                source: archive_path,
+                version_override: None,
+                prefix_override: None,
+                link_name: None,
+            },
+        );
+        assert!(res.is_ok(), "expected valid install to succeed: {res:?}");
+
+        let installed = home.toolchain_dir("0.4.0");
+        assert_eq!(
+            fs::read_link(installed.join("lib").join("libfoo.so")).unwrap(),
+            PathBuf::from("libfoo.so.1")
+        );
+        assert_eq!(
+            fs::read_link(installed.join("lib").join("sub").join("libbar.so")).unwrap(),
+            PathBuf::from("../libfoo.so.1")
+        );
+        assert!(installed.join("BUILD_METADATA.txt").is_file());
+        assert!(installed.join("SBOM.spdx.json").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cmd_archive_rejects_symlinked_metadata() {
+        use std::os::unix::fs::symlink;
+
+        let base = TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-archive-sym").unwrap();
+        let outside = base.path().join("secret.txt");
+        fs::write(
+            &outside,
+            b"top-secret
+",
+        )
+        .unwrap();
+
+        let home = RustAutoHome::from_root(base.path().join("home"));
+        let src_dir = home.toolchain_dir("0.4.0");
+        fs::create_dir_all(src_dir.join("bin")).unwrap();
+        fs::write(src_dir.join("bin").join("tool"), b"#!/bin/sh\nexit 0\n").unwrap();
+        generate_manifest_file(&src_dir, &src_dir.join("MANIFEST.sha256")).unwrap();
+        symlink(&outside, src_dir.join("BUILD_METADATA.txt")).unwrap();
+
+        let out_tar = base.path().join("out.tar.gz");
+        let err = cmd_archive(&home, Some("0.4.0"), &out_tar).unwrap_err();
+        assert!(
+            err.contains("symlink") && !out_tar.exists(),
+            "expected symlink rejection without creating archive, got: {err}"
         );
     }
 }

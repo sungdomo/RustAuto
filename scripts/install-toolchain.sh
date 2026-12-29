@@ -23,6 +23,7 @@ RUSTAUTO_CLI_BINS=(
   cargo-rustauto-cov
   cargo-rustauto-new
   rustauto-runner
+  rustauto-image
 )
 
 REQUIRED_TOOLCHAIN_BINS=(
@@ -1075,6 +1076,9 @@ install_from_source_tree() {
   done
   if [[ ! -x "${ROOT_DIR}/target/release/rustauto-runner" && ! -x "${ROOT_DIR}/target/debug/rustauto-runner" ]]; then
     env -u RUSTC "${cargo_src}" build --offline --release --manifest-path "${ROOT_DIR}/Cargo.toml" -p rustauto-qemu-runner --bin rustauto-runner
+  fi
+  if [[ ! -x "${ROOT_DIR}/target/release/rustauto-image" && ! -x "${ROOT_DIR}/target/debug/rustauto-image" ]]; then
+    env -u RUSTC "${cargo_src}" build --offline --release --manifest-path "${ROOT_DIR}/Cargo.toml" -p rustauto-image --bin rustauto-image
   fi
   for tool in "${RUSTAUTO_CLI_BINS[@]}"; do
     if [[ -x "${ROOT_DIR}/target/release/${tool}" ]]; then

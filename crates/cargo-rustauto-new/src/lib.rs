@@ -4408,4 +4408,74 @@ printf 'MOCK_OBJ:%s\n' "${includes[*]}" > "${out_file}"
 
         let _ = fs::remove_dir_all(&root);
     }
+    #[test]
+    fn scaffold_templates_wire_rustauto_image_in_cmake_and_vscode_tasks() {
+        let root = temp_dir("rustauto-new-flash-image");
+        let prefix = make_mock_prefix(&root);
+
+        let cmake_dir = root.join("ecu-cmake");
+        scaffold_project(&CliConfig {
+            project_dir: cmake_dir.clone(),
+            package_name: None,
+            target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+            template: TemplateKind::CmakeCpp,
+            board: Some(BoardMode::Silicon),
+            cpu: None,
+            prefix: Some(prefix.clone()),
+            allow_missing_prefix: false,
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::none(),
+            vendor_crates: false,
+            force: false,
+        })
+        .unwrap();
+        let cmake_lists = fs::read_to_string(cmake_dir.join("CMakeLists.txt")).unwrap();
+        assert!(
+            cmake_lists.contains("option(RUSTAUTO_ENABLE_FLASH_IMAGES"),
+            "{cmake_lists}"
+        );
+        assert!(
+            cmake_lists.contains("rustauto_add_flash_images(ecu-cmake"),
+            "{cmake_lists}"
+        );
+        let cmake_tasks = fs::read_to_string(cmake_dir.join(".vscode/tasks.json")).unwrap();
+        assert!(
+            cmake_tasks.contains("RustAuto: Export Flash Images (Debug)"),
+            "{cmake_tasks}"
+        );
+        assert!(
+            cmake_tasks.contains("RustAuto: Export Flash Images (Release)"),
+            "{cmake_tasks}"
+        );
+        assert!(cmake_tasks.contains("rustauto-image"), "{cmake_tasks}");
+
+        let rust_dir = root.join("ecu-nostd");
+        scaffold_project(&CliConfig {
+            project_dir: rust_dir.clone(),
+            package_name: None,
+            target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+            template: TemplateKind::NoStd,
+            board: Some(BoardMode::Qemu),
+            cpu: None,
+            prefix: Some(prefix),
+            allow_missing_prefix: false,
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::none(),
+            vendor_crates: false,
+            force: false,
+        })
+        .unwrap();
+        let rust_tasks = fs::read_to_string(rust_dir.join(".vscode/tasks.json")).unwrap();
+        assert!(
+            rust_tasks.contains("RustAuto: Export Flash Images (Debug)"),
+            "{rust_tasks}"
+        );
+        assert!(
+            rust_tasks.contains("RustAuto: Export Flash Images (Release)"),
+            "{rust_tasks}"
+        );
+        assert!(rust_tasks.contains("rustauto-image"), "{rust_tasks}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
