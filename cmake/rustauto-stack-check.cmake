@@ -11,38 +11,20 @@
 #     SARIF "${CMAKE_CURRENT_BINARY_DIR}/my_firmware.stack.sarif"
 #   )
 
-if(NOT DEFINED RUSTAUTO_STACK_ANALYZER OR NOT EXISTS "${RUSTAUTO_STACK_ANALYZER}")
-  set(_ra_analyzer_hints "")
-  if(DEFINED ENV{RUSTAUTO_STACK_ANALYZER} AND NOT "$ENV{RUSTAUTO_STACK_ANALYZER}" STREQUAL "")
-    set(_ra_env_analyzer "$ENV{RUSTAUTO_STACK_ANALYZER}")
-    if(EXISTS "${_ra_env_analyzer}" AND NOT IS_DIRECTORY "${_ra_env_analyzer}")
-      get_filename_component(_ra_env_abs "${_ra_env_analyzer}" ABSOLUTE)
-      get_filename_component(_ra_env_dir "${_ra_env_abs}" DIRECTORY)
-      get_filename_component(_ra_env_name "${_ra_env_abs}" NAME)
-      find_program(RUSTAUTO_STACK_ANALYZER
-        NAMES "${_ra_env_name}"
-        PATHS "${_ra_env_dir}"
-        NO_DEFAULT_PATH
-      )
-    elseif(IS_DIRECTORY "${_ra_env_analyzer}")
-      list(APPEND _ra_analyzer_hints "${_ra_env_analyzer}")
-    endif()
-  endif()
-  if(NOT RUSTAUTO_STACK_ANALYZER)
-    if(DEFINED RUSTAUTO_TOOLCHAIN_DIR)
-      list(APPEND _ra_analyzer_hints "${RUSTAUTO_TOOLCHAIN_DIR}/bin")
-    endif()
-    list(APPEND _ra_analyzer_hints
-      "${CMAKE_CURRENT_LIST_DIR}/../build/toolchain/bin"
-      "${CMAKE_CURRENT_LIST_DIR}/../target/release"
-      "${CMAKE_CURRENT_LIST_DIR}/../target/debug"
-    )
-    find_program(RUSTAUTO_STACK_ANALYZER
-      NAMES rustauto-stack-analyzer
-      HINTS ${_ra_analyzer_hints}
-    )
-  endif()
-endif()
+include("${CMAKE_CURRENT_LIST_DIR}/rustauto-common.cmake")
+
+_rustauto_find_tool(_ra_stack_analyzer
+  CACHE_VAR RUSTAUTO_STACK_ANALYZER
+  EXECUTABLE rustauto-stack-analyzer
+  DOC "Path to rustauto-stack-analyzer executable"
+  OPTIONAL
+  ALLOW_PATH_FALLBACK
+  EXTRA_HINTS
+    "${CMAKE_CURRENT_LIST_DIR}/../build/toolchain/bin"
+    "${CMAKE_CURRENT_LIST_DIR}/../target/release"
+    "${CMAKE_CURRENT_LIST_DIR}/../target/debug"
+)
+unset(_ra_stack_analyzer)
 
 function(rustauto_add_stack_check TARGET_NAME)
   set(options NO_STRICT)

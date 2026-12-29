@@ -251,3 +251,128 @@ function(rustauto_resolve_safety_check out_enabled out_explicit out_source)
     )
   endif()
 endfunction()
+
+function(_rustauto_find_tool OUT_VAR)
+  set(options CHECK_DIRECT_PATHS ALLOW_PATH_FALLBACK OPTIONAL)
+  set(oneValueArgs
+    CACHE_VAR
+    EXECUTABLE
+    DOC
+    INVALID_CACHE_HINT
+    INVALID_ENV_HINT
+    INVALID_ENV_DIR_HINT
+    NOT_FOUND_MESSAGE
+  )
+  set(multiValueArgs EXTRA_HINTS)
+  cmake_parse_arguments(_rft "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
+
+  if(_rft_UNPARSED_ARGUMENTS)
+    message(FATAL_ERROR
+      "_rustauto_find_tool(): unexpected argument(s): ${_rft_UNPARSED_ARGUMENTS}"
+    )
+  endif()
+  if(_rft_KEYWORDS_MISSING_VALUES)
+    message(FATAL_ERROR
+      "_rustauto_find_tool(): missing value(s) for keyword(s): ${_rft_KEYWORDS_MISSING_VALUES}"
+    )
+  endif()
+
+  set(_rft_var "${_rft_CACHE_VAR}")
+  set(_rft_exe "${_rft_EXECUTABLE}")
+
+  if(DEFINED ${_rft_var} AND NOT "${${_rft_var}}" STREQUAL "")
+    set(_rft_val "${${_rft_var}}")
+    if(NOT EXISTS "${_rft_val}" OR IS_DIRECTORY "${_rft_val}")
+      if(NOT _rft_OPTIONAL)
+        set(_rft_msg "Invalid ${_rft_var}='${_rft_val}': file does not exist.")
+        if(_rft_INVALID_CACHE_HINT)
+          string(APPEND _rft_msg " ${_rft_INVALID_CACHE_HINT}")
+        endif()
+        message(FATAL_ERROR "${_rft_msg}")
+      endif()
+    else()
+      set("${OUT_VAR}" "${_rft_val}" PARENT_SCOPE)
+      return()
+    endif()
+  endif()
+
+  set(_rft_hints "")
+  if(DEFINED ENV{${_rft_var}} AND NOT "$ENV{${_rft_var}}" STREQUAL "")
+    set(_rft_env "$ENV{${_rft_var}}")
+    if(EXISTS "${_rft_env}" AND NOT IS_DIRECTORY "${_rft_env}")
+      get_filename_component(_rft_abs "${_rft_env}" ABSOLUTE)
+      set("${_rft_var}" "${_rft_abs}" CACHE FILEPATH "${_rft_DOC}" FORCE)
+      set("${OUT_VAR}" "${_rft_abs}" PARENT_SCOPE)
+      return()
+    elseif(IS_DIRECTORY "${_rft_env}")
+      if(_rft_CHECK_DIRECT_PATHS)
+        set(_rft_env_cand "${_rft_env}/${_rft_exe}")
+        if(EXISTS "${_rft_env_cand}" AND NOT IS_DIRECTORY "${_rft_env_cand}")
+          get_filename_component(_rft_abs "${_rft_env_cand}" ABSOLUTE)
+          set("${_rft_var}" "${_rft_abs}" CACHE FILEPATH "${_rft_DOC}" FORCE)
+          set("${OUT_VAR}" "${_rft_abs}" PARENT_SCOPE)
+          return()
+        endif()
+        if(NOT _rft_ALLOW_PATH_FALLBACK AND NOT _rft_OPTIONAL)
+          set(_rft_msg "Invalid ENV{${_rft_var}}='${_rft_env}': directory does not contain '${_rft_exe}'.")
+          if(_rft_INVALID_ENV_DIR_HINT)
+            string(APPEND _rft_msg " ${_rft_INVALID_ENV_DIR_HINT}")
+          endif()
+          message(FATAL_ERROR "${_rft_msg}")
+        endif()
+      endif()
+      list(APPEND _rft_hints "${_rft_env}")
+    elseif(NOT _rft_OPTIONAL)
+      set(_rft_msg "Invalid ENV{${_rft_var}}='${_rft_env}': path does not exist.")
+      if(_rft_INVALID_ENV_HINT)
+        string(APPEND _rft_msg " ${_rft_INVALID_ENV_HINT}")
+      endif()
+      message(FATAL_ERROR "${_rft_msg}")
+    endif()
+  endif()
+
+  if(DEFINED RUSTAUTO_TOOLCHAIN_DIR AND NOT "${RUSTAUTO_TOOLCHAIN_DIR}" STREQUAL "")
+    if(_rft_CHECK_DIRECT_PATHS)
+      set(_rft_cand "${RUSTAUTO_TOOLCHAIN_DIR}/bin/${_rft_exe}")
+      if(EXISTS "${_rft_cand}" AND NOT IS_DIRECTORY "${_rft_cand}")
+        set("${_rft_var}" "${_rft_cand}" CACHE FILEPATH "${_rft_DOC}" FORCE)
+        set("${OUT_VAR}" "${_rft_cand}" PARENT_SCOPE)
+        return()
+      endif()
+      if(NOT _rft_ALLOW_PATH_FALLBACK AND NOT _rft_OPTIONAL)
+        message(FATAL_ERROR
+          "RustAuto ${_rft_exe} not found at '${_rft_cand}'. "
+          "Ensure RUSTAUTO_TOOLCHAIN_DIR='${RUSTAUTO_TOOLCHAIN_DIR}' contains a staged RustAuto toolchain "
+          "or set -D${_rft_var}=/path/to/${_rft_exe}."
+        )
+      endif()
+    else()
+      list(APPEND _rft_hints "${RUSTAUTO_TOOLCHAIN_DIR}/bin")
+    endif()
+  endif()
+
+  if(_rft_EXTRA_HINTS)
+    list(APPEND _rft_hints ${_rft_EXTRA_HINTS})
+  endif()
+
+  if(_rft_ALLOW_PATH_FALLBACK)
+    set(_rft_found_var "_found_${_rft_exe}")
+    unset("${_rft_found_var}" CACHE)
+    find_program("${_rft_found_var}" NAMES "${_rft_exe}" HINTS ${_rft_hints})
+    set(_rft_found_val "${${_rft_found_var}}")
+    unset("${_rft_found_var}" CACHE)
+    if(_rft_found_val)
+      set("${_rft_var}" "${_rft_found_val}" CACHE FILEPATH "${_rft_DOC}" FORCE)
+      set("${OUT_VAR}" "${_rft_found_val}" PARENT_SCOPE)
+      return()
+    endif()
+  endif()
+
+  if(_rft_OPTIONAL)
+    set("${_rft_var}" "${_rft_var}-NOTFOUND" CACHE FILEPATH "${_rft_DOC}" FORCE)
+    set("${OUT_VAR}" "" PARENT_SCOPE)
+    return()
+  endif()
+
+  message(FATAL_ERROR "${_rft_NOT_FOUND_MESSAGE}")
+endfunction()

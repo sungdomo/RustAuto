@@ -14,41 +14,23 @@
 #     STRICT_DEVIATIONS
 #   )
 
+include("${CMAKE_CURRENT_LIST_DIR}/rustauto-common.cmake")
+
 set(RUSTAUTO_CLANG_TIDY_JOBS "0" CACHE STRING
   "Default parallel worker count for rustauto_add_clang_tidy (0 = auto, 1 = serial)"
 )
 
-if(NOT DEFINED RUSTAUTO_CLANG_TIDY OR NOT EXISTS "${RUSTAUTO_CLANG_TIDY}")
-  set(_ra_tidy_hints "")
-  if(DEFINED ENV{RUSTAUTO_CLANG_TIDY} AND NOT "$ENV{RUSTAUTO_CLANG_TIDY}" STREQUAL "")
-    set(_ra_env_tidy "$ENV{RUSTAUTO_CLANG_TIDY}")
-    if(EXISTS "${_ra_env_tidy}" AND NOT IS_DIRECTORY "${_ra_env_tidy}")
-      get_filename_component(_ra_env_abs "${_ra_env_tidy}" ABSOLUTE)
-      get_filename_component(_ra_env_dir "${_ra_env_abs}" DIRECTORY)
-      get_filename_component(_ra_env_name "${_ra_env_abs}" NAME)
-      find_program(RUSTAUTO_CLANG_TIDY
-        NAMES "${_ra_env_name}"
-        PATHS "${_ra_env_dir}"
-        NO_DEFAULT_PATH
-      )
-    elseif(IS_DIRECTORY "${_ra_env_tidy}")
-      list(APPEND _ra_tidy_hints "${_ra_env_tidy}")
-    endif()
-  endif()
-  if(NOT RUSTAUTO_CLANG_TIDY)
-    if(DEFINED RUSTAUTO_TOOLCHAIN_DIR)
-      list(APPEND _ra_tidy_hints "${RUSTAUTO_TOOLCHAIN_DIR}/bin")
-    endif()
-    list(APPEND _ra_tidy_hints
-      "${CMAKE_CURRENT_LIST_DIR}/../build/toolchain/bin"
-      "${CMAKE_CURRENT_LIST_DIR}/../build/llvm-rustc/bin"
-    )
-    find_program(RUSTAUTO_CLANG_TIDY
-      NAMES clang-tidy
-      HINTS ${_ra_tidy_hints}
-    )
-  endif()
-endif()
+_rustauto_find_tool(_ra_clang_tidy
+  CACHE_VAR RUSTAUTO_CLANG_TIDY
+  EXECUTABLE clang-tidy
+  DOC "Path to clang-tidy executable"
+  OPTIONAL
+  ALLOW_PATH_FALLBACK
+  EXTRA_HINTS
+    "${CMAKE_CURRENT_LIST_DIR}/../build/toolchain/bin"
+    "${CMAKE_CURRENT_LIST_DIR}/../build/llvm-rustc/bin"
+)
+unset(_ra_clang_tidy)
 
 if(NOT DEFINED RUSTAUTO_CLANG_TIDY_REPORT OR NOT EXISTS "${RUSTAUTO_CLANG_TIDY_REPORT}")
   set(_ra_report_hints "")
