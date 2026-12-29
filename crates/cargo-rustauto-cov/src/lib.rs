@@ -288,6 +288,7 @@ pub struct CliConfig {
     pub audit_bundle: Option<PathBuf>,
     pub ignore_filename_regex: Vec<String>,
     pub winidea: WinIdeaConfig,
+    target_explicit: bool,
     qemu_bin_explicit: bool,
     qemu_cpu_explicit: bool,
     mailbox_addr_explicit: bool,
@@ -322,6 +323,7 @@ impl Default for CliConfig {
             audit_bundle: None,
             ignore_filename_regex: Vec::new(),
             winidea: WinIdeaConfig::default(),
+            target_explicit: false,
             qemu_bin_explicit: false,
             qemu_cpu_explicit: false,
             mailbox_addr_explicit: false,
@@ -330,6 +332,45 @@ impl Default for CliConfig {
 }
 
 impl CliConfig {
+    /// Return whether `--target` was explicitly specified by the caller.
+    pub fn has_explicit_target(&self) -> bool {
+        self.target_explicit || self.target != DEFAULT_TARGET
+    }
+
+    /// Re-apply target profile defaults to non-explicit runner and mailbox fields.
+    pub fn apply_profile_defaults(&mut self) {
+        if let Ok(profile) = self.resolve_profile() {
+            if !self.mailbox_addr_explicit {
+                self.winidea.mailbox_addr = profile.default_mailbox_addr;
+            }
+            if !self.qemu_bin_explicit {
+                self.qemu_bin = profile.default_qemu_bin.to_string();
+            }
+            if !self.qemu_cpu_explicit {
+                self.qemu_cpu = profile.default_qemu_cpu.to_string();
+            }
+        }
+    }
+
+    /// Resolve `target` from Cargo's environment and ancestor config hierarchy
+    /// (when `--target` was not explicitly passed) and refresh profile defaults.
+    pub fn resolve_cargo_config(&mut self) {
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        self.resolve_cargo_config_with_env(&cwd, |k| env::var(k).ok());
+    }
+
+    /// Deterministic version of [`CliConfig::resolve_cargo_config`] using an
+    /// explicit working directory and environment lookup closure.
+    pub fn resolve_cargo_config_with_env<F>(&mut self, cwd: &Path, get_env: F)
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if !self.has_explicit_target() {
+            self.target = resolve_cargo_config_target_with_env(self, cwd, get_env);
+        }
+        self.apply_profile_defaults();
+    }
+
     /// Resolve the active [`TargetProfile`] for this CLI configuration.
     pub fn resolve_profile(&self) -> Result<&'static TargetProfile, String> {
         resolve_target_profile(&self.target, self.target_profile.as_deref())
@@ -431,7 +472,7 @@ pub fn usage_text() -> &'static str {
      Build Options:\n\
        --manifest-path <Cargo.toml>   Path to Cargo.toml of #![no_std] crate\n\
        --bin <name>                   Binary target to build\n\
-       --target <triple>              Target triple (default: tricore-tc162-unknown-none-eabi)\n\
+       --target <triple>              Target triple (default: CARGO_BUILD_TARGET, .cargo/config.toml, or tricore-tc162-unknown-none-eabi)\n\
        --target-profile <profile>     Target extraction profile: tc4d9xp, tc3xx, rh850-u2b24e (default: auto from --target)\n\
        --features <list>              Comma-separated Cargo features\n\
        --no-default-features          Disable default Cargo features\n\
@@ -546,6 +587,7 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
                 cfg.target = parser
                     .take_value("--target", inline_value, None)?
                     .to_string();
+                cfg.target_explicit = true;
             }
             ArgToken::Flag {
                 name: "--target-profile",
@@ -832,17 +874,7 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
         }
     }
 
-    if let Ok(profile) = cfg.resolve_profile() {
-        if !cfg.mailbox_addr_explicit {
-            cfg.winidea.mailbox_addr = profile.default_mailbox_addr;
-        }
-        if !cfg.qemu_bin_explicit {
-            cfg.qemu_bin = profile.default_qemu_bin.to_string();
-        }
-        if !cfg.qemu_cpu_explicit {
-            cfg.qemu_cpu = profile.default_qemu_cpu.to_string();
-        }
-    }
+    cfg.apply_profile_defaults();
 
     Ok(CliAction::Run(Box::new(cfg)))
 }
@@ -920,43 +952,253 @@ pub fn extract_cargo_executable_from_json(stdout: &str) -> Option<PathBuf> {
     last_exec
 }
 
-/// Parse `rustflags = [...]` under `[build]` and `[target.<triple>]` from a
-/// `.cargo/config.toml` string so invoking `cargo build` with `CARGO_ENCODED_RUSTFLAGS`
-/// does not discard project linker scripts or global flags.
-pub fn parse_target_rustflags_from_config(config_toml: &str, target: &str) -> Vec<String> {
-    let header_build = "[build]";
-    let header_plain = format!("[target.{target}]");
-    let header_quoted = format!("[target.\"{target}\"]");
-    let mut in_section = false;
-    let mut in_array = false;
-    let mut flags = Vec::new();
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Resolve the starting directory for ancestor `.cargo/config(.toml)` discovery.
+///
+/// Uses the parent directory of `--manifest-path` when provided (resolved relative
+/// to `cwd` when relative), or `cwd` otherwise.
+pub fn cargo_config_start_dir(manifest_path: Option<&Path>, cwd: &Path) -> PathBuf {
+    match manifest_path {
+        Some(mp) => {
+            let abs = if mp.is_absolute() {
+                normalize_lexical_path(mp)
+            } else {
+                normalize_lexical_path(&cwd.join(mp))
+            };
+            if abs.is_dir() {
+                abs
+            } else {
+                abs.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| normalize_lexical_path(cwd))
+            }
+        }
+        None => normalize_lexical_path(cwd),
+    }
+}
+
+/// Discover Cargo config files along `start_dir`'s ancestor chain and `$CARGO_HOME`.
+///
+/// Returns existing config file paths ordered from highest precedence (nearest
+/// directory) to lowest precedence (`$CARGO_HOME`). In each directory, `config.toml`
+/// takes precedence over legacy `config`.
+pub fn discover_cargo_config_paths<F>(start_dir: &Path, cwd: &Path, get_env: F) -> Vec<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut configs: Vec<PathBuf> = Vec::new();
+    let start = normalize_lexical_path(start_dir);
+
+    for ancestor in start.ancestors() {
+        let cargo_dir = ancestor.join(".cargo");
+        let toml_path = cargo_dir.join("config.toml");
+        let legacy_path = cargo_dir.join("config");
+        let chosen = if toml_path.is_file() {
+            Some(toml_path)
+        } else if legacy_path.is_file() {
+            Some(legacy_path)
+        } else {
+            None
+        };
+        if let Some(path) = chosen
+            && !configs
+                .iter()
+                .any(|existing| same_file_path(existing, &path))
+        {
+            configs.push(path);
+        }
+    }
+
+    let cargo_home = get_env("CARGO_HOME")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            let p = PathBuf::from(v);
+            if p.is_absolute() {
+                normalize_lexical_path(&p)
+            } else {
+                normalize_lexical_path(&cwd.join(p))
+            }
+        })
+        .or_else(|| {
+            get_env("HOME")
+                .or_else(|| get_env("USERPROFILE"))
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(|home| normalize_lexical_path(&PathBuf::from(home).join(".cargo")))
+        });
+
+    if let Some(home_dir) = cargo_home {
+        let toml_path = home_dir.join("config.toml");
+        let legacy_path = home_dir.join("config");
+        let chosen = if toml_path.is_file() {
+            Some(toml_path)
+        } else if legacy_path.is_file() {
+            Some(legacy_path)
+        } else {
+            None
+        };
+        if let Some(path) = chosen
+            && !configs
+                .iter()
+                .any(|existing| same_file_path(existing, &path))
+        {
+            configs.push(path);
+        }
+    }
+
+    configs
+}
+
+/// Strip a `# ...` TOML comment outside of single- or double-quoted strings.
+fn strip_toml_comment(raw_line: &str) -> &str {
+    let bytes = raw_line.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_double => {
+                i += 2;
+                continue;
+            }
+            b'"' if !in_single => in_double = !in_double,
+            b'\'' if !in_double => in_single = !in_single,
+            b'#' if !in_double && !in_single => return &raw_line[..i],
+            _ => {}
+        }
+        i += 1;
+    }
+    raw_line
+}
+
+fn parse_toml_section_inner(line: &str) -> Option<&str> {
+    if line.starts_with('[') && line.ends_with(']') && !line.starts_with("[[") {
+        Some(line[1..line.len() - 1].trim())
+    } else {
+        None
+    }
+}
+
+fn section_matches_target(inner: &str, target: &str) -> bool {
+    let Some(dot) = inner.find('.') else {
+        return false;
+    };
+    if inner[..dot].trim() != "target" {
+        return false;
+    }
+    let rest = inner[dot + 1..].trim();
+    if rest == target {
+        return true;
+    }
+    if let Some(unquoted) = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return unquoted == target;
+    }
+    if let Some(unquoted) = rest.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return unquoted == target;
+    }
+    false
+}
+
+/// Match `key = <value>` on a trimmed TOML line, ensuring `key` is not merely a
+/// prefix of a longer identifier such as `target-dir`.
+fn strip_toml_key_assignment<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(key)?;
+    if !rest.is_empty() && !rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '=') {
+        return None;
+    }
+    rest.trim_start().strip_prefix('=').map(str::trim_start)
+}
+
+/// Parse the first single- or double-quoted TOML string from `s`, returning the
+/// decoded string and the remaining unconsumed slice.
+fn parse_toml_string_literal(s: &str) -> Option<(String, &str)> {
+    let bytes = s.as_bytes();
+    let quote = *bytes.first()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let mut val = String::new();
+    let mut i = 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote == b'"' && b == b'\\' && i + 1 < bytes.len() {
+            i += 1;
+            val.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        if b == quote {
+            return Some((val, &s[i + 1..]));
+        }
+        val.push(b as char);
+        i += 1;
+    }
+    None
+}
+
+/// Parse `[build] target = "..."` (or the first element of `[build] target = [...]`)
+/// from a Cargo config string.
+pub fn parse_build_target_from_config(config_toml: &str) -> Option<String> {
+    let mut in_build = false;
+    let mut in_target_array = false;
 
     for raw_line in config_toml.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
+        let line = strip_toml_comment(raw_line).trim();
         if line.is_empty() {
             continue;
         }
-        if line.starts_with('[') && !in_array {
-            in_section = line == header_build || line == header_plain || line == header_quoted;
+        if !in_target_array && let Some(inner) = parse_toml_section_inner(line) {
+            in_build = inner == "build";
             continue;
         }
-        if !in_section {
+        if !in_build {
             continue;
         }
-        let scan_str = if !in_array {
-            if let Some(rest) = line.strip_prefix("rustflags") {
-                let rest = rest.trim_start();
-                if let Some(after_eq) = rest.strip_prefix('=') {
-                    let after_eq = after_eq.trim_start();
-                    if let Some(after_br) = after_eq.strip_prefix('[') {
-                        in_array = true;
-                        after_br
-                    } else {
-                        continue;
-                    }
-                } else {
-                    continue;
+
+        let scan_str = if !in_target_array {
+            let Some(after_eq) = strip_toml_key_assignment(line, "target") else {
+                continue;
+            };
+            if let Some((val, _)) = parse_toml_string_literal(after_eq) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
                 }
+                continue;
+            }
+            if let Some(after_br) = after_eq.strip_prefix('[') {
+                in_target_array = true;
+                after_br
             } else {
                 continue;
             }
@@ -964,28 +1206,123 @@ pub fn parse_target_rustflags_from_config(config_toml: &str, target: &str) -> Ve
             line
         };
 
-        let bytes = scan_str.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            match bytes[i] {
-                b']' => {
-                    in_array = false;
-                    break;
+        let mut rest = scan_str;
+        while !rest.is_empty() {
+            let trimmed = rest.trim_start();
+            if trimmed.starts_with(']') {
+                in_target_array = false;
+                break;
+            }
+            if let Some((val, after)) = parse_toml_string_literal(trimmed) {
+                let val_trimmed = val.trim();
+                if !val_trimmed.is_empty() {
+                    return Some(val_trimmed.to_string());
                 }
-                b'"' => {
-                    i += 1;
-                    let mut val = String::new();
-                    while i < bytes.len() && bytes[i] != b'"' {
-                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                            i += 1;
-                        }
-                        val.push(bytes[i] as char);
-                        i += 1;
-                    }
-                    flags.push(val);
-                    i += 1;
-                }
-                _ => i += 1,
+                rest = after;
+            } else if let Some(next_idx) = trimmed.find(['"', '\'', ']']) {
+                rest = &trimmed[next_idx..];
+            } else {
+                break;
+            }
+        }
+    }
+
+    None
+}
+
+/// Resolve the effective target triple following Cargo precedence:
+/// 1. Explicit `--target` on `cfg`
+/// 2. `CARGO_BUILD_TARGET` environment variable
+/// 3. `[build] target` from the nearest ancestor `.cargo/config.toml` or `.cargo/config`
+///    (and `$CARGO_HOME/config.toml` or `$CARGO_HOME/config`)
+/// 4. [`DEFAULT_TARGET`]
+pub fn resolve_cargo_config_target_with_env<F>(cfg: &CliConfig, cwd: &Path, get_env: F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if cfg.has_explicit_target() {
+        return cfg.target.clone();
+    }
+    if let Some(env_target) = get_env("CARGO_BUILD_TARGET")
+        && !env_target.trim().is_empty()
+    {
+        return env_target.trim().to_string();
+    }
+    let start_dir = cargo_config_start_dir(cfg.manifest_path.as_deref(), cwd);
+    for config_path in discover_cargo_config_paths(&start_dir, cwd, get_env) {
+        if let Ok(config_txt) = fs::read_to_string(&config_path)
+            && let Some(target) = parse_build_target_from_config(&config_txt)
+        {
+            return target;
+        }
+    }
+    DEFAULT_TARGET.to_string()
+}
+
+/// Convert a target triple to Cargo's `CARGO_TARGET_<UPPER_TRIPLE>_RUSTFLAGS` env var name.
+pub fn target_rustflags_env_var(target: &str) -> String {
+    let upper: String = target
+        .chars()
+        .map(|c| match c {
+            '-' | '.' => '_',
+            other => other.to_ascii_uppercase(),
+        })
+        .collect();
+    format!("CARGO_TARGET_{upper}_RUSTFLAGS")
+}
+
+/// Parse `rustflags = [...]` (or `rustflags = "..."`) under `[build]` and
+/// `[target.<triple>]` (unquoted, double-quoted, or single-quoted) from a
+/// `.cargo/config.toml` string so invoking `cargo build` with `CARGO_ENCODED_RUSTFLAGS`
+/// does not discard project linker scripts or global flags.
+pub fn parse_target_rustflags_from_config(config_toml: &str, target: &str) -> Vec<String> {
+    let mut in_section = false;
+    let mut in_array = false;
+    let mut flags = Vec::new();
+
+    for raw_line in config_toml.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !in_array && let Some(inner) = parse_toml_section_inner(line) {
+            in_section = inner == "build" || section_matches_target(inner, target);
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let scan_str = if !in_array {
+            let Some(after_eq) = strip_toml_key_assignment(line, "rustflags") else {
+                continue;
+            };
+            if let Some(after_br) = after_eq.strip_prefix('[') {
+                in_array = true;
+                after_br
+            } else if let Some((val, _)) = parse_toml_string_literal(after_eq) {
+                flags.extend(val.split_whitespace().map(str::to_string));
+                continue;
+            } else {
+                continue;
+            }
+        } else {
+            line
+        };
+
+        let mut rest = scan_str;
+        while !rest.is_empty() {
+            let trimmed = rest.trim_start();
+            if trimmed.starts_with(']') {
+                in_array = false;
+                break;
+            }
+            if let Some((val, after)) = parse_toml_string_literal(trimmed) {
+                flags.push(val);
+                rest = after;
+            } else if let Some(next_idx) = trimmed.find(['"', '\'', ']']) {
+                rest = &trimmed[next_idx..];
+            } else {
+                break;
             }
         }
     }
@@ -999,9 +1336,30 @@ pub fn parse_target_rustflags_from_config(config_toml: &str, target: &str) -> Ve
 /// (zero unstable `-Z` flags) and exports `RUSTAUTO_COV_MODE=mcdc` so `rustauto-cc`
 /// build scripts automatically instrument C and C++ translation units.
 pub fn build_cargo_mcdc_command(cfg: &CliConfig, tc: &ToolchainPaths) -> Command {
-    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    build_cargo_mcdc_command_with_env(cfg, tc, &cwd, |k| env::var(k).ok())
+}
+
+/// Deterministic version of [`build_cargo_mcdc_command`] using an explicit working
+/// directory and environment lookup closure.
+pub fn build_cargo_mcdc_command_with_env<F>(
+    cfg: &CliConfig,
+    tc: &ToolchainPaths,
+    cwd: &Path,
+    get_env: F,
+) -> Command
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let cargo = get_env("CARGO").unwrap_or_else(|| "cargo".to_string());
+    let effective_target = resolve_cargo_config_target_with_env(cfg, cwd, &get_env);
     let mut cmd = Command::new(&cargo);
-    cmd.args(["build", "--message-format=json", "--target", &cfg.target]);
+    cmd.args([
+        "build",
+        "--message-format=json",
+        "--target",
+        &effective_target,
+    ]);
     if let Some(mp) = &cfg.manifest_path {
         cmd.arg("--manifest-path").arg(mp);
     }
@@ -1018,21 +1376,27 @@ pub fn build_cargo_mcdc_command(cfg: &CliConfig, tc: &ToolchainPaths) -> Command
         cmd.arg("--release");
     }
 
-    // Preserve any `[build]` / `[target.<triple>]` rustflags defined in `.cargo/config.toml`
-    // because setting `CARGO_ENCODED_RUSTFLAGS` overrides Cargo config rustflags.
-    let project_dir = cfg
-        .manifest_path
-        .as_deref()
-        .and_then(|p| p.parent())
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let config_path = project_dir.join(".cargo").join("config.toml");
+    // Preserve any `[build]` / `[target.<triple>]` rustflags defined across the
+    // ancestor `.cargo/config(.toml)` and `$CARGO_HOME` hierarchy because setting
+    // `CARGO_ENCODED_RUSTFLAGS` overrides Cargo config rustflags.
+    let start_dir = cargo_config_start_dir(cfg.manifest_path.as_deref(), cwd);
+    let config_paths = discover_cargo_config_paths(&start_dir, cwd, &get_env);
     let mut flag_parts: Vec<String> = Vec::new();
-    if let Ok(config_txt) = fs::read_to_string(&config_path) {
-        flag_parts.extend(parse_target_rustflags_from_config(&config_txt, &cfg.target));
+    for config_path in config_paths.iter().rev() {
+        if let Ok(config_txt) = fs::read_to_string(config_path) {
+            flag_parts.extend(parse_target_rustflags_from_config(
+                &config_txt,
+                &effective_target,
+            ));
+        }
     }
-    if let Ok(encoded) = env::var("CARGO_ENCODED_RUSTFLAGS")
+    let target_env_var = target_rustflags_env_var(&effective_target);
+    if let Some(target_flags) = get_env(&target_env_var)
+        && !target_flags.trim().is_empty()
+    {
+        flag_parts.extend(target_flags.split_whitespace().map(str::to_string));
+    }
+    if let Some(encoded) = get_env("CARGO_ENCODED_RUSTFLAGS")
         && !encoded.is_empty()
     {
         for part in encoded.split('\x1f') {
@@ -1040,7 +1404,7 @@ pub fn build_cargo_mcdc_command(cfg: &CliConfig, tc: &ToolchainPaths) -> Command
                 flag_parts.push(part.to_string());
             }
         }
-    } else if let Ok(existing_flags) = env::var("RUSTFLAGS")
+    } else if let Some(existing_flags) = get_env("RUSTFLAGS")
         && !existing_flags.trim().is_empty()
     {
         flag_parts.extend(existing_flags.split_whitespace().map(str::to_string));
@@ -1055,6 +1419,7 @@ pub fn build_cargo_mcdc_command(cfg: &CliConfig, tc: &ToolchainPaths) -> Command
     ]);
     cmd.env("CARGO_ENCODED_RUSTFLAGS", flag_parts.join("\x1f"));
     cmd.env_remove("RUSTFLAGS");
+    cmd.env_remove(&target_env_var);
     // Signal MC/DC coverage mode to Cargo build scripts (e.g. `rustauto-cc`).
     cmd.env(ENV_RUSTAUTO_COV_MODE, "mcdc");
     if tc.rustc.is_file() {
@@ -5874,5 +6239,345 @@ sys.exit(1)
             detect_elf32_c_cpp_units(&elf_debug_str),
             vec!["hal/can_bus.cxx"]
         );
+    }
+
+    #[test]
+    fn parse_build_target_and_rustflags_handle_quotes_comments_and_target_dir() {
+        let cfg = r#"
+[build]
+target-dir = "target/custom" # must not match `target`
+target = "tricore-tc18-unknown-none-eabi" # inline comment
+rustflags = "-C link-arg=-Map=global.map"
+
+[target.'tricore-tc18-unknown-none-eabi']
+rustflags = [
+  "-C", "link-arg=-Ttc4dx#ram.ld", # comment after string containing '#'
+  '-C', 'link-arg=-l:start.o',
+]
+
+[target."rh850-g4mh-unknown-none-eabi"]
+rustflags = ["-C", "link-arg=-Trh850.ld"]
+"#;
+        assert_eq!(
+            parse_build_target_from_config(cfg).as_deref(),
+            Some("tricore-tc18-unknown-none-eabi")
+        );
+        assert_eq!(
+            parse_target_rustflags_from_config(cfg, "tricore-tc18-unknown-none-eabi"),
+            vec![
+                "-C",
+                "link-arg=-Map=global.map",
+                "-C",
+                "link-arg=-Ttc4dx#ram.ld",
+                "-C",
+                "link-arg=-l:start.o",
+            ]
+        );
+        assert_eq!(
+            parse_target_rustflags_from_config(cfg, "rh850-g4mh-unknown-none-eabi"),
+            vec![
+                "-C",
+                "link-arg=-Map=global.map",
+                "-C",
+                "link-arg=-Trh850.ld",
+            ]
+        );
+        assert_eq!(
+            target_rustflags_env_var("tricore-tc18-unknown-none-eabi"),
+            "CARGO_TARGET_TRICORE_TC18_UNKNOWN_NONE_EABI_RUSTFLAGS"
+        );
+    }
+
+    #[test]
+    fn cargo_config_target_precedence_and_manifest_path_ancestor_chain() {
+        let tmp = env::temp_dir().join(format!(
+            "rustauto_cov_target_precedence_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let cargo_home = tmp.join("cargo_home");
+        let standalone = tmp.join("standalone");
+        let legacy_dir = tmp.join("legacy_proj");
+        let ws_root = tmp.join("workspace");
+        let ws_member = ws_root.join("crates").join("ecu-app");
+        let local_override = ws_root.join("crates").join("local-app");
+        let unrelated_cwd = tmp.join("unrelated_cwd");
+
+        for dir in [
+            &cargo_home,
+            &standalone,
+            &legacy_dir,
+            &ws_member,
+            &local_override,
+            &unrelated_cwd,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::create_dir_all(legacy_dir.join(".cargo")).unwrap();
+        fs::create_dir_all(ws_root.join(".cargo")).unwrap();
+        fs::create_dir_all(local_override.join(".cargo")).unwrap();
+        fs::create_dir_all(unrelated_cwd.join(".cargo")).unwrap();
+
+        fs::write(
+            cargo_home.join("config.toml"),
+            "[build]\ntarget = \"rh850-g3m-unknown-none-eabi\"\n",
+        )
+        .unwrap();
+        fs::write(
+            legacy_dir.join(".cargo/config"),
+            "[build]\ntarget = \"tricore-tc18-unknown-none-eabi\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_root.join(".cargo/config.toml"),
+            "[build]\ntarget = \"tricore-tc18-unknown-none-eabi\"\n",
+        )
+        .unwrap();
+        fs::write(
+            local_override.join(".cargo/config.toml"),
+            "[build]\ntarget = \"rh850-g4mh-unknown-none-eabi\"\n",
+        )
+        .unwrap();
+        fs::write(
+            unrelated_cwd.join(".cargo/config.toml"),
+            "[build]\ntarget = \"rh850-g3m-unknown-none-ccrh\"\n",
+        )
+        .unwrap();
+        fs::write(ws_member.join("Cargo.toml"), "[package]\nname = \"ecu\"\n").unwrap();
+
+        let no_env = |_: &str| -> Option<String> { None };
+        let with_cargo_home = |k: &str| -> Option<String> {
+            (k == "CARGO_HOME").then(|| cargo_home.display().to_string())
+        };
+        let with_build_target_env = |k: &str| -> Option<String> {
+            match k {
+                "CARGO_BUILD_TARGET" => Some("rh850-g4mh-unknown-none-ccrh".to_string()),
+                "CARGO_HOME" => Some(cargo_home.display().to_string()),
+                _ => None,
+            }
+        };
+
+        // 1. DEFAULT_TARGET fallback when no config or env exists.
+        let mut cfg_default = parse_args(&[]).unwrap().unwrap();
+        cfg_default.resolve_cargo_config_with_env(&standalone, no_env);
+        assert_eq!(cfg_default.target, DEFAULT_TARGET);
+        assert_eq!(cfg_default.resolve_profile().unwrap(), &TC3XX_PROFILE);
+
+        // 2. $CARGO_HOME/config.toml fallback when no local/ancestor config exists.
+        let mut cfg_home = parse_args(&[]).unwrap().unwrap();
+        cfg_home.resolve_cargo_config_with_env(&standalone, with_cargo_home);
+        assert_eq!(cfg_home.target, "rh850-g3m-unknown-none-eabi");
+        assert_eq!(cfg_home.resolve_profile().unwrap(), &RH850_U2B24E_PROFILE);
+
+        // 3. Legacy `.cargo/config` works and beats $CARGO_HOME.
+        let mut cfg_legacy = parse_args(&[]).unwrap().unwrap();
+        cfg_legacy.resolve_cargo_config_with_env(&legacy_dir, with_cargo_home);
+        assert_eq!(cfg_legacy.target, "tricore-tc18-unknown-none-eabi");
+        assert_eq!(cfg_legacy.resolve_profile().unwrap(), &TC4D9XP_PROFILE);
+        assert_eq!(cfg_legacy.qemu_cpu, "tc49x");
+
+        // 4. Ancestor workspace `.cargo/config.toml` inherited by nested member crate.
+        let mut cfg_ws = parse_args(&[]).unwrap().unwrap();
+        cfg_ws.resolve_cargo_config_with_env(&ws_member, with_cargo_home);
+        assert_eq!(cfg_ws.target, "tricore-tc18-unknown-none-eabi");
+        assert_eq!(cfg_ws.resolve_profile().unwrap(), &TC4D9XP_PROFILE);
+
+        // 5. Local `.cargo/config.toml` beats ancestor workspace `.cargo/config.toml`.
+        let mut cfg_local = parse_args(&[]).unwrap().unwrap();
+        cfg_local.resolve_cargo_config_with_env(&local_override, with_cargo_home);
+        assert_eq!(cfg_local.target, "rh850-g4mh-unknown-none-eabi");
+        assert_eq!(cfg_local.resolve_profile().unwrap(), &RH850_U2B24E_PROFILE);
+        assert_eq!(cfg_local.winidea.mailbox_addr, RH850_U2B24E_MAILBOX_ADDR);
+
+        // 6. CARGO_BUILD_TARGET beats local `.cargo/config.toml`.
+        let mut cfg_env = parse_args(&[]).unwrap().unwrap();
+        cfg_env.resolve_cargo_config_with_env(&local_override, with_build_target_env);
+        assert_eq!(cfg_env.target, "rh850-g4mh-unknown-none-ccrh");
+
+        // 7. Explicit `--target` (even when equal to DEFAULT_TARGET) beats CARGO_BUILD_TARGET and config.
+        let mut cfg_explicit = parse_args(&svec(&["--target", DEFAULT_TARGET]))
+            .unwrap()
+            .unwrap();
+        assert!(cfg_explicit.has_explicit_target());
+        cfg_explicit.resolve_cargo_config_with_env(&local_override, with_build_target_env);
+        assert_eq!(cfg_explicit.target, DEFAULT_TARGET);
+        assert_eq!(cfg_explicit.resolve_profile().unwrap(), &TC3XX_PROFILE);
+
+        // 8. `--manifest-path` resolves relative to manifest's ancestor chain, ignoring unrelated CWD.
+        let rel_manifest = "../workspace/crates/ecu-app/Cargo.toml";
+        let mut cfg_manifest = parse_args(&svec(&["--manifest-path", rel_manifest]))
+            .unwrap()
+            .unwrap();
+        cfg_manifest.resolve_cargo_config_with_env(&unrelated_cwd, with_cargo_home);
+        assert_eq!(cfg_manifest.target, "tricore-tc18-unknown-none-eabi");
+        assert_eq!(cfg_manifest.resolve_profile().unwrap(), &TC4D9XP_PROFILE);
+
+        // 9. Explicit `--target-profile` override is preserved after config target resolution.
+        let mut cfg_profile_override = parse_args(&svec(&["--target-profile", "tc3xx"]))
+            .unwrap()
+            .unwrap();
+        cfg_profile_override.resolve_cargo_config_with_env(&ws_member, with_cargo_home);
+        assert_eq!(
+            cfg_profile_override.target,
+            "tricore-tc18-unknown-none-eabi"
+        );
+        assert_eq!(
+            cfg_profile_override.resolve_profile().unwrap(),
+            &TC3XX_PROFILE
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_cargo_mcdc_command_merges_ancestor_and_local_rustflags_and_env() {
+        let tmp = env::temp_dir().join(format!(
+            "rustauto_cov_mcdc_cmd_hierarchy_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let ws_root = tmp.join("ws");
+        let member_dir = ws_root.join("crates").join("tc18-ecu");
+        fs::create_dir_all(ws_root.join(".cargo")).unwrap();
+        fs::create_dir_all(member_dir.join(".cargo")).unwrap();
+        fs::write(member_dir.join("Cargo.toml"), "[package]\nname = \"ecu\"\n").unwrap();
+
+        fs::write(
+            ws_root.join(".cargo/config.toml"),
+            r#"
+[build]
+target = "tricore-tc18-unknown-none-eabi"
+rustflags = ["-C", "link-arg=-Map=ws.map"]
+
+[target.tricore-tc18-unknown-none-eabi]
+rustflags = ["-C", "link-arg=-Tws-tc4dx.ld"]
+"#,
+        )
+        .unwrap();
+        fs::write(
+            member_dir.join(".cargo/config.toml"),
+            r#"
+[target."tricore-tc18-unknown-none-eabi"]
+rustflags = ["-C", "link-arg=-l:member_start.o"]
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = parse_args(&svec(&[
+            "--manifest-path",
+            member_dir.join("Cargo.toml").to_str().unwrap(),
+        ]))
+        .unwrap()
+        .unwrap();
+        let tc = ToolchainPaths {
+            rustc: PathBuf::from("/nonexistent/rustc"),
+            llvm_profdata: PathBuf::from("llvm-profdata"),
+            llvm_cov: PathBuf::from("llvm-cov"),
+            llvm_nm: PathBuf::from("llvm-nm"),
+            toolchain_dir: None,
+        };
+        let env_lookup = |k: &str| -> Option<String> {
+            match k {
+                "CARGO_TARGET_TRICORE_TC18_UNKNOWN_NONE_EABI_RUSTFLAGS" => {
+                    Some("-C link-arg=--gc-sections".to_string())
+                }
+                "RUSTFLAGS" => Some("-C target-cpu=tc49x".to_string()),
+                _ => None,
+            }
+        };
+
+        cfg.resolve_cargo_config_with_env(&tmp, env_lookup);
+        assert_eq!(cfg.target, "tricore-tc18-unknown-none-eabi");
+
+        let cmd = build_cargo_mcdc_command_with_env(&cfg, &tc, &tmp, env_lookup);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--target", "tricore-tc18-unknown-none-eabi"]),
+            "expected resolved TC1.8 --target in args: {args:?}"
+        );
+
+        let envs: BTreeMap<String, String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect();
+        let encoded = envs
+            .get("CARGO_ENCODED_RUSTFLAGS")
+            .expect("CARGO_ENCODED_RUSTFLAGS set");
+        let parts: Vec<&str> = encoded.split('\x1f').collect();
+        assert_eq!(
+            parts,
+            vec![
+                "-C",
+                "link-arg=-Map=ws.map",
+                "-C",
+                "link-arg=-Tws-tc4dx.ld",
+                "-C",
+                "link-arg=-l:member_start.o",
+                "-C",
+                "link-arg=--gc-sections",
+                "-C",
+                "target-cpu=tc49x",
+                "-C",
+                "instrument-coverage=mcdc",
+                "-C",
+                "opt-level=0",
+                "-g",
+            ]
+        );
+        assert!(
+            cmd.get_envs().any(|(k, v)| k
+                == "CARGO_TARGET_TRICORE_TC18_UNKNOWN_NONE_EABI_RUSTFLAGS"
+                && v.is_none()),
+            "target-specific rustflags env var must be cleared on child command"
+        );
+        assert!(
+            !parts.iter().any(|p| p.starts_with("-Z")),
+            "must not contain -Z flags: {parts:?}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn zero_flag_rh850_config_triggers_preflight_diagnostic_and_usage_mentions_config() {
+        let tmp = env::temp_dir().join(format!(
+            "rustauto_cov_rh850_zero_flag_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join(".cargo")).unwrap();
+        fs::write(
+            tmp.join(".cargo/config.toml"),
+            "[build]\ntarget = \"rh850-g4mh-unknown-none-eabi\"\n\n[target.rh850-g4mh-unknown-none-eabi]\nrustflags = [\"-C\", \"link-arg=-Tu2b24e.ld\"]\n",
+        )
+        .unwrap();
+
+        let mut cfg = parse_args(&[]).unwrap().unwrap();
+        cfg.resolve_cargo_config_with_env(&tmp, |_| None);
+        assert_eq!(cfg.target, "rh850-g4mh-unknown-none-eabi");
+        assert_eq!(cfg.resolve_profile().unwrap(), &RH850_U2B24E_PROFILE);
+
+        let err = validate_runner_preflight(&cfg).unwrap_err();
+        assert_eq!(
+            err,
+            format_unsupported_qemu_diagnostic(
+                "rh850-g4mh-unknown-none-eabi",
+                &RH850_U2B24E_PROFILE
+            )
+        );
+
+        let usage = usage_text();
+        assert!(
+            usage.contains("CARGO_BUILD_TARGET") && usage.contains(".cargo/config.toml"),
+            "usage_text should document config-first target resolution:\n{usage}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

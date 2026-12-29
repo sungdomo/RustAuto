@@ -18,6 +18,9 @@ const TOOL_NAME: &str = "cargo-rustauto-cov";
 const USAGE_LINE: &str = "cargo-rustauto-cov [OPTIONS]";
 
 fn run(cfg: &CliConfig) -> Result<i32, String> {
+    let mut resolved_cfg = cfg.clone();
+    resolved_cfg.resolve_cargo_config();
+    let cfg = &resolved_cfg;
     validate_runner_preflight(cfg)?;
     let is_elf_build_only = cfg.elf.is_some()
         && cfg.runner == RunnerKind::None

@@ -727,3 +727,69 @@ fn prefix_alias_env_precedence_and_fail_closed_outside_repo() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn zero_flag_rh850_config_triggers_preflight_in_project_and_workspace_member() {
+    let tmp = env::temp_dir().join("rustauto_cov_cli_zero_flag_rh850_test");
+    let _ = fs::remove_dir_all(&tmp);
+    let ws_root = tmp.join("ws");
+    let member_dir = ws_root.join("crates").join("rh850-ecu");
+    let outside_dir = tmp.join("outside");
+    let empty_home = tmp.join("empty_home");
+    fs::create_dir_all(ws_root.join(".cargo")).unwrap();
+    fs::create_dir_all(&member_dir).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::create_dir_all(&empty_home).unwrap();
+
+    fs::write(
+        ws_root.join(".cargo/config.toml"),
+        "[build]\ntarget = \"rh850-g4mh-unknown-none-eabi\"\n\n[target.rh850-g4mh-unknown-none-eabi]\nrustflags = [\"-C\", \"link-arg=-Tmemory.x\"]\n",
+    )
+    .unwrap();
+    fs::write(member_dir.join("Cargo.toml"), "[package]\nname = \"ecu\"\n").unwrap();
+
+    // 1. Zero-flag invocation inside the project triggers RH850 preflight before Cargo runs.
+    let out_dir_1 = tmp.join("never_created_1");
+    let out_cwd = Command::new(bin_path())
+        .current_dir(&ws_root)
+        .env_remove("CARGO_BUILD_TARGET")
+        .env_remove("CARGO_HOME")
+        .env("HOME", &empty_home)
+        .args(["--out-dir", out_dir_1.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out_cwd.status.code(), Some(1));
+    let stderr_cwd = String::from_utf8_lossy(&out_cwd.stderr);
+    assert!(
+        stderr_cwd.contains("rh850-g4mh-unknown-none-eabi")
+            && stderr_cwd.contains("upstream QEMU does not ship an RH850 CPU emulator"),
+        "stderr={stderr_cwd}"
+    );
+    assert!(!out_dir_1.exists());
+
+    // 2. Invocation from outside directory with --manifest-path inherits ancestor workspace config.
+    let out_dir_2 = tmp.join("never_created_2");
+    let out_manifest = Command::new(bin_path())
+        .current_dir(&outside_dir)
+        .env_remove("CARGO_BUILD_TARGET")
+        .env_remove("CARGO_HOME")
+        .env("HOME", &empty_home)
+        .args([
+            "--manifest-path",
+            member_dir.join("Cargo.toml").to_str().unwrap(),
+            "--out-dir",
+            out_dir_2.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_manifest.status.code(), Some(1));
+    let stderr_manifest = String::from_utf8_lossy(&out_manifest.stderr);
+    assert!(
+        stderr_manifest.contains("rh850-g4mh-unknown-none-eabi")
+            && stderr_manifest.contains("upstream QEMU does not ship an RH850 CPU emulator"),
+        "stderr={stderr_manifest}"
+    );
+    assert!(!out_dir_2.exists());
+
+    let _ = fs::remove_dir_all(&tmp);
+}

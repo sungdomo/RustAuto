@@ -216,7 +216,7 @@ cargo-rustauto-cov [OPTIONS]
 | :--- | :--- |
 | `--manifest-path <Cargo.toml>` | Path to `Cargo.toml` of the `#![no_std]` crate |
 | `--bin <name>` | Binary target to build |
-| `--target <triple>` | Target triple (default: `tricore-tc162-unknown-none-eabi`) |
+| `--target <triple>` | Target triple (default: `CARGO_BUILD_TARGET`, `.cargo/config.toml`, or `tricore-tc162-unknown-none-eabi`) |
 | `--target-profile <profile>` | Target extraction profile: `tc4d9xp`, `tc3xx`, or `rh850-u2b24e` (default: inferred from `--target`) |
 | `--features <list>` | Comma-separated Cargo features |
 | `--no-default-features` | Disable default Cargo features |
@@ -276,6 +276,8 @@ cargo-rustauto-cov [OPTIONS]
 | `RUSTAUTO_TOOLCHAIN` | Path to staged RustAuto toolchain (used when `--toolchain-dir` is omitted) |
 | `RUSTAUTO_COV_MODE` | Set automatically to `mcdc` by `cargo-rustauto-cov` during Cargo builds so `rustauto-cc` instruments C/C++ FFI units |
 | `CARGO` | Override `cargo` executable path |
+| `CARGO_BUILD_TARGET` | Default target triple when `--target` is omitted (takes precedence over `.cargo/config.toml`) |
+| `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` | Target-specific flags merged into `CARGO_ENCODED_RUSTFLAGS` alongside ancestor Cargo config `rustflags` |
 | `RUSTFLAGS` | Extra flags appended when building the instrumented binary |
 | `HIL_PYTHON` | Python interpreter used by the winIDEA HIL extraction bridge (default: `python3`) |
 
