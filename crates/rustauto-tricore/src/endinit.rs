@@ -6,10 +6,20 @@
 //! (`SCU_WDTSCON0`). On AURIX TC4xx (TC1.8), `ENDINIT` is replaced by
 //! per-module `PROT` protection registers (`PROTSE` / `PROTCSE`).
 
+/// Error returned when a bounded `ENDINIT` state transition fails to complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndinitError {
+    /// `WDTCON0.ENDINIT` did not match the requested state within the configured
+    /// polling budget.
+    Timeout,
+}
+
 /// AURIX TC3xx SCU `ENDINIT` and Safety `ENDINIT` register-protection helpers.
 pub mod tc3xx {
+    use core::marker::PhantomData;
     use core::ptr::{read_volatile, write_volatile};
 
+    pub use super::EndinitError;
     use crate::{dsync, isync};
 
     /// Base address of the AURIX TC3xx System Control Unit (`SCU`).
@@ -31,6 +41,8 @@ pub mod tc3xx {
     pub const WDTCON0_PW_MASK: u32 = 0xFFFC;
     /// Hardware read-inversion mask for `WDTCON0.PW[7:2]` (bits `[7:2]`).
     pub const WDTCON0_PW_INVERT_MASK: u32 = 0x00FC;
+    /// Default polling budget for [`write_endinit`] state-transition readback.
+    pub const DEFAULT_TIMEOUT_LOOPS: u32 = 10_000;
 
     /// Return the MMIO address of `SCU_WDTCPU<cpu>CON0`.
     ///
@@ -99,14 +111,22 @@ pub mod tc3xx {
     }
 
     /// Execute the two-step Password Access + Modify Access sequence on `con0_addr`
-    /// to set or clear `ENDINIT`.
+    /// to set or clear `ENDINIT`, polling at most `timeout_loops` times for the
+    /// hardware state bit to match.
+    ///
+    /// Returns `Err(EndinitError::Timeout)` if `WDTCON0.ENDINIT` does not match
+    /// `endinit` within `timeout_loops` polling iterations.
     ///
     /// # Safety
     /// `con0_addr` must point to a valid TC3xx `SCU_WDT*CON0` register and the
     /// caller must hold supervisor privilege. Clearing `ENDINIT` unlocks
     /// safety-critical registers until re-locked.
     #[inline]
-    pub unsafe fn write_endinit(con0_addr: usize, endinit: bool) {
+    pub unsafe fn try_write_endinit(
+        con0_addr: usize,
+        endinit: bool,
+        timeout_loops: u32,
+    ) -> Result<(), EndinitError> {
         let ptr = con0_addr as *mut u32;
         unsafe {
             let con0 = read_volatile(ptr);
@@ -116,13 +136,35 @@ pub mod tc3xx {
             // Step 2: Modify Access (commit ENDINIT and re-lock CON0 with LCK = 1).
             write_volatile(ptr, encode_modify_access(con0, endinit));
             dsync();
-            // Read back until hardware reflects the requested ENDINIT state.
+            // Read back until hardware reflects the requested ENDINIT state or budget expires.
             let target_bit = u32::from(endinit);
+            let mut remaining = timeout_loops;
             while (read_volatile(ptr) & WDTCON0_ENDINIT_MASK) != target_bit {
+                if remaining == 0 {
+                    isync();
+                    return Err(EndinitError::Timeout);
+                }
+                remaining -= 1;
                 core::hint::spin_loop();
             }
             isync();
         }
+        Ok(())
+    }
+
+    /// Execute the two-step Password Access + Modify Access sequence on `con0_addr`
+    /// to set or clear `ENDINIT`, bounded by [`DEFAULT_TIMEOUT_LOOPS`].
+    ///
+    /// Callers that need to detect a stalled watchdog transition should use
+    /// [`try_write_endinit`] directly.
+    ///
+    /// # Safety
+    /// `con0_addr` must point to a valid TC3xx `SCU_WDT*CON0` register and the
+    /// caller must hold supervisor privilege. Clearing `ENDINIT` unlocks
+    /// safety-critical registers until re-locked.
+    #[inline]
+    pub unsafe fn write_endinit(con0_addr: usize, endinit: bool) {
+        let _ = unsafe { try_write_endinit(con0_addr, endinit, DEFAULT_TIMEOUT_LOOPS) };
     }
 
     /// Clear CPU `ENDINIT` for `cpu` (`0..=5`) to unlock CPU-protected registers.
@@ -163,37 +205,133 @@ pub mod tc3xx {
         unsafe { write_endinit(SCU_WDTSCON0, true) }
     }
 
+    /// Scoped RAII guard that clears a CPU `ENDINIT` bit on entry and re-locks
+    /// it on drop.
+    ///
+    /// Dropping this guard re-sets `ENDINIT` on normal scope exit, early
+    /// returns, and stack unwinding (`panic = "unwind"`).
+    ///
+    /// This type is `!Send` and `!Sync` so that an `ENDINIT` unlock acquired on
+    /// one core cannot be transferred to another.
+    #[must_use = "dropping the guard immediately re-locks CPU ENDINIT"]
+    pub struct CpuEndinitGuard {
+        con0_addr: usize,
+        _not_send: PhantomData<*mut ()>,
+    }
+
+    impl CpuEndinitGuard {
+        /// Clear CPU `ENDINIT` for `cpu` (`0..=5`) and return a guard that
+        /// re-locks it when dropped.
+        ///
+        /// # Panics
+        /// Panics if `cpu > MAX_CPU_INDEX` (`5`).
+        ///
+        /// # Safety
+        /// Requires TC3xx silicon and supervisor privilege. Protected registers
+        /// must be left in a consistent state before the guard is dropped.
+        #[inline]
+        pub unsafe fn unlock(cpu: u8) -> Self {
+            unsafe { Self::unlock_addr(cpu_wdtcon0_addr(cpu)) }
+        }
+
+        /// Clear `ENDINIT` at `con0_addr` and return a guard that re-locks it
+        /// when dropped.
+        ///
+        /// # Safety
+        /// `con0_addr` must point to a valid TC3xx `SCU_WDTCPUxCON0` MMIO
+        /// register and the caller must hold supervisor privilege.
+        #[inline]
+        pub unsafe fn unlock_addr(con0_addr: usize) -> Self {
+            unsafe { write_endinit(con0_addr, false) };
+            Self {
+                con0_addr,
+                _not_send: PhantomData,
+            }
+        }
+
+        /// Return the `SCU_WDTCPUxCON0` MMIO address managed by this guard.
+        #[inline(always)]
+        pub const fn con0_addr(&self) -> usize {
+            self.con0_addr
+        }
+    }
+
+    impl Drop for CpuEndinitGuard {
+        #[inline]
+        fn drop(&mut self) {
+            // SAFETY: `self.con0_addr` was validated by the caller when
+            // constructing this guard via `unlock` or `unlock_addr`.
+            unsafe { write_endinit(self.con0_addr, true) };
+        }
+    }
+
+    /// Scoped RAII guard that clears Safety `ENDINIT` (`SCU_WDTSCON0`) on entry
+    /// and re-locks it on drop.
+    ///
+    /// Dropping this guard re-sets Safety `ENDINIT` on normal scope exit, early
+    /// returns, and stack unwinding (`panic = "unwind"`).
+    ///
+    /// This type is `!Send` and `!Sync` so that a Safety `ENDINIT` unlock
+    /// acquired on one core cannot be transferred to another.
+    #[must_use = "dropping the guard immediately re-locks Safety ENDINIT"]
+    pub struct SafetyEndinitGuard {
+        _not_send: PhantomData<*mut ()>,
+    }
+
+    impl SafetyEndinitGuard {
+        /// Clear Safety `ENDINIT` (`SCU_WDTSCON0`) and return a guard that
+        /// re-locks it when dropped.
+        ///
+        /// # Safety
+        /// Requires TC3xx silicon and supervisor privilege. Safety-critical
+        /// registers must be left in a consistent state before the guard is
+        /// dropped.
+        #[inline]
+        pub unsafe fn unlock() -> Self {
+            unsafe { clear_safety_endinit() };
+            Self {
+                _not_send: PhantomData,
+            }
+        }
+    }
+
+    impl Drop for SafetyEndinitGuard {
+        #[inline]
+        fn drop(&mut self) {
+            // SAFETY: The caller upheld the TC3xx silicon and supervisor
+            // privilege requirements when calling `SafetyEndinitGuard::unlock`.
+            unsafe { set_safety_endinit() };
+        }
+    }
+
     /// Execute closure `f` with CPU `ENDINIT` cleared for `cpu`, re-locking
-    /// `ENDINIT` before returning.
+    /// `ENDINIT` when `f` returns or unwinds.
     ///
     /// # Safety
     /// Requires TC3xx silicon and supervisor privilege. `f` must not trigger an
     /// unrecoverable trap or leave protected registers in an inconsistent state.
     #[inline]
     pub unsafe fn with_cpu_endinit_unlocked<R>(cpu: u8, f: impl FnOnce() -> R) -> R {
-        unsafe { clear_cpu_endinit(cpu) };
-        let res = f();
-        unsafe { set_cpu_endinit(cpu) };
-        res
+        let _guard = unsafe { CpuEndinitGuard::unlock(cpu) };
+        f()
     }
 
     /// Execute closure `f` with Safety `ENDINIT` cleared, re-locking Safety
-    /// `ENDINIT` before returning.
+    /// `ENDINIT` when `f` returns or unwinds.
     ///
     /// # Safety
     /// Requires TC3xx silicon and supervisor privilege. `f` must not trigger an
     /// unrecoverable trap or leave safety-critical registers inconsistent.
     #[inline]
     pub unsafe fn with_safety_endinit_unlocked<R>(f: impl FnOnce() -> R) -> R {
-        unsafe { clear_safety_endinit() };
-        let res = f();
-        unsafe { set_safety_endinit() };
-        res
+        let _guard = unsafe { SafetyEndinitGuard::unlock() };
+        f()
     }
 }
 
 /// AURIX TC4xx (TC1.8) per-module `PROT` register-protection helpers.
 pub mod tc4xx {
+    use core::marker::PhantomData;
     use core::ptr::{read_volatile, write_volatile};
 
     use crate::{dsync, isync};
@@ -292,17 +430,61 @@ pub mod tc4xx {
         unsafe { set_state(prot_addr, ProtState::Run) }
     }
 
+    /// Scoped RAII guard that transitions a TC4xx `PROT` register into
+    /// [`ProtState::Config`] on entry and restores [`ProtState::Run`] on drop.
+    ///
+    /// Dropping this guard re-locks `PROT` on normal scope exit, early returns,
+    /// and stack unwinding (`panic = "unwind"`).
+    ///
+    /// This type is `!Send` and `!Sync` so that a `PROT` unlock acquired on one
+    /// core cannot be transferred to another.
+    #[must_use = "dropping the guard immediately transitions PROT back to Run"]
+    pub struct ProtConfigGuard {
+        prot_addr: usize,
+        _not_send: PhantomData<*mut ()>,
+    }
+
+    impl ProtConfigGuard {
+        /// Transition `prot_addr` into [`ProtState::Config`] and return a guard
+        /// that restores [`ProtState::Run`] when dropped.
+        ///
+        /// # Safety
+        /// `prot_addr` must point to a valid TC4xx `PROT` MMIO register and the
+        /// current master must have permission to transition its state.
+        #[inline]
+        pub unsafe fn unlock(prot_addr: usize) -> Self {
+            unsafe { unlock_config(prot_addr) };
+            Self {
+                prot_addr,
+                _not_send: PhantomData,
+            }
+        }
+
+        /// Return the `PROT` MMIO address managed by this guard.
+        #[inline(always)]
+        pub const fn prot_addr(&self) -> usize {
+            self.prot_addr
+        }
+    }
+
+    impl Drop for ProtConfigGuard {
+        #[inline]
+        fn drop(&mut self) {
+            // SAFETY: `self.prot_addr` was validated by the caller when
+            // constructing this guard via `ProtConfigGuard::unlock`.
+            unsafe { lock_run(self.prot_addr) };
+        }
+    }
+
     /// Execute closure `f` with `prot_addr` unlocked in [`ProtState::Config`],
-    /// restoring [`ProtState::Run`] before returning.
+    /// restoring [`ProtState::Run`] when `f` returns or unwinds.
     ///
     /// # Safety
     /// `prot_addr` must point to a valid TC4xx `PROT` MMIO register and the
     /// current master must have permission to transition its state.
     #[inline]
     pub unsafe fn with_prot_config<R>(prot_addr: usize, f: impl FnOnce() -> R) -> R {
-        unsafe { unlock_config(prot_addr) };
-        let res = f();
-        unsafe { lock_run(prot_addr) };
-        res
+        let _guard = unsafe { ProtConfigGuard::unlock(prot_addr) };
+        f()
     }
 }

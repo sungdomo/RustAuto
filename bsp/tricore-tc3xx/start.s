@@ -135,6 +135,12 @@ _rustauto_watchdog_init:
 _rustauto_clock_init:
 	ret
 
+	.weak _rustauto_clock_init_failed
+	.p2align 1
+	.type _rustauto_clock_init_failed,@function
+_rustauto_clock_init_failed:
+	j _halt
+
 	.weak _rustauto_release_secondary_cores
 	.p2align 1
 	.type _rustauto_release_secondary_cores,@function

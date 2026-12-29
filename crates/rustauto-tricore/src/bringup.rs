@@ -28,22 +28,35 @@ pub unsafe extern "C" fn _rustauto_watchdog_init() {
 /// Strong Flash startup hook configuring the default system PLL.
 ///
 /// Enabled via the `bringup-clock-default` (or `bringup-flash`) Cargo feature.
+/// If PLL configuration fails, invokes the weak `extern "C"` fault hook
+/// `_rustauto_clock_init_failed(error_code: u32)`, which halts in `_halt` by
+/// default unless overridden by a strong `#[unsafe(no_mangle)]` symbol.
 ///
 /// # Safety
-/// Invoked automatically by `start.s` on CPU0 after `_rustauto_watchdog_init`.
-/// Modifies system PLL and clock-distribution registers for the target AURIX
-/// family.
+/// Invoked automatically by `start.s` on CPU0 after `_rustauto_watchdog_init`
+/// and before `.data`/`.bss` initialization. Any custom
+/// `_rustauto_clock_init_failed` override must not rely on initialized static
+/// memory. Modifies system PLL and clock-distribution registers for the target
+/// AURIX family.
 #[cfg(feature = "bringup-clock-default")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _rustauto_clock_init() {
+    unsafe extern "C" {
+        fn _rustauto_clock_init_failed(error_code: u32);
+    }
+
     #[cfg(target_feature = "tc18")]
-    let _ = unsafe {
+    let result = unsafe {
         crate::clock::tc4xx::configure_sys_pll(&crate::clock::tc4xx::DEFAULT_400MHZ_FROM_25MHZ)
     };
     #[cfg(not(target_feature = "tc18"))]
-    let _ = unsafe {
+    let result = unsafe {
         crate::clock::tc3xx::configure_sys_pll(&crate::clock::tc3xx::DEFAULT_300MHZ_FROM_20MHZ)
     };
+
+    if let Err(err) = result {
+        unsafe { _rustauto_clock_init_failed(err.code()) };
+    }
 }
 
 /// Strong Flash startup hook releasing selected secondary cores into `_start`.

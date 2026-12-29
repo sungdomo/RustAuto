@@ -461,11 +461,15 @@ def verify_static_contracts(root: Path) -> None:
                 "call _rustauto_release_secondary_cores",
                 ".weak _rustauto_watchdog_init",
                 ".weak _rustauto_clock_init",
+                ".weak _rustauto_clock_init_failed",
                 ".weak _rustauto_release_secondary_cores",
                 ".weak rust_main_core1",
                 ".weak rust_main_core5",
             ):
                 assert req in src, f"{rel_path}: missing multi-core Flash startup contract {req}"
+            assert re.search(
+                r"^_rustauto_clock_init_failed:\s*\n\s*j\s+_halt\b", src, re.M
+            ), f"{rel_path}: _rustauto_clock_init_failed default stub must jump to _halt"
             if "tc4xx" in rel_path:
                 assert ".set TRICORE_TC18, 1" in src, (
                     f"{rel_path}: missing .set TRICORE_TC18, 1 before tricore_traptab.inc"
@@ -681,11 +685,17 @@ def verify_static_contracts(root: Path) -> None:
                 "jarl _rustauto_release_secondary_cores, r31",
                 ".weak _rustauto_watchdog_init",
                 ".weak _rustauto_clock_init",
+                ".weak _rustauto_clock_init_failed",
+                ".weak __rustauto_clock_init_failed",
                 ".weak _rustauto_release_secondary_cores",
                 ".weak rust_main_pe1",
                 ".weak rust_main_pe3",
             ):
                 assert req in src, f"{rel_path}: missing RH850 multi-PE/CC-RH startup contract {req}"
+            for sym in ("_rustauto_clock_init_failed", "__rustauto_clock_init_failed"):
+                assert re.search(
+                    rf"^{re.escape(sym)}:\s*\n\s*jr\s+_halt\b", src, re.M
+                ), f"{rel_path}: {sym} default stub must branch to _halt"
             assert (
                 src.index("rh850_init_lockstep_regs")
                 < src.index("rh850_zero_local_ram_ecc")
@@ -809,6 +819,18 @@ def run_self_test() -> None:
                 "bsp/tricore-tc4xx/start.s",
                 "call _rustauto_clock_init",
                 "",
+            ),
+            (
+                "drop_tc3xx_clock_fail_halt",
+                "bsp/tricore-tc3xx/start.s",
+                "_rustauto_clock_init_failed:\n\tj _halt",
+                "_rustauto_clock_init_failed:\n\tret",
+            ),
+            (
+                "drop_rh850_clock_fail_halt",
+                "bsp/rh850-u2x/start.s",
+                "_rustauto_clock_init_failed:\n\tjr _halt",
+                "_rustauto_clock_init_failed:\n\tjmp [r31]",
             ),
             (
                 "drop_rh850_init_array",

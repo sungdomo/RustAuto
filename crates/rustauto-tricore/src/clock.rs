@@ -2,14 +2,24 @@
 //! (`SCU` CCU/PLL) and AURIX TC4xx (`CLOCK` / `SYSPLL`).
 
 /// Error returned when PLL configuration or lock acquisition fails.
+#[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClockError {
     /// One or more PLL divider parameters (`p_div`, `n_div`, `k2_div`) were zero
     /// or out of hardware range.
-    InvalidDivider,
-    /// The system PLL did not assert its `LOCK` status bit within the configured
-    /// polling budget.
-    LockTimeout,
+    InvalidDivider = 1,
+    /// The system PLL or CCU update lock did not clear/assert within the
+    /// configured polling budget.
+    LockTimeout = 2,
+}
+
+impl ClockError {
+    /// Return the stable non-zero numeric error code passed to
+    /// `_rustauto_clock_init_failed`.
+    #[inline(always)]
+    pub const fn code(self) -> u32 {
+        self as u32
+    }
 }
 
 /// System PLL divider and lock-timeout configuration (`f_pll = f_osc * N / (P * K2)`).
@@ -142,19 +152,21 @@ pub mod tc3xx {
         unsafe {
             endinit::with_safety_endinit_unlocked(|| {
                 let ccu0 = SCU_CCUCON0 as *mut u32;
-                let mut wait = cfg.timeout_loops;
-                while (read_volatile(ccu0) & CCUCON0_LCK_MASK) != 0 && wait > 0 {
-                    wait -= 1;
+                let mut remaining = cfg.timeout_loops;
+                while (read_volatile(ccu0) & CCUCON0_LCK_MASK) != 0 {
+                    if remaining == 0 {
+                        return Err(ClockError::LockTimeout);
+                    }
+                    remaining -= 1;
                     core::hint::spin_loop();
                 }
                 let val =
                     (read_volatile(ccu0) & !(0x3 << 28)) | CCUCON0_CLKSEL_PLL0 | CCUCON0_UP_MASK;
                 write_volatile(ccu0, val);
                 dsync();
-            });
+                Ok(())
+            })
         }
-
-        Ok(())
     }
 }
 

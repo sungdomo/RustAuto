@@ -22,16 +22,28 @@ pub unsafe extern "C" fn _rustauto_watchdog_init() {
 /// Strong Flash startup hook configuring default RH850/U2x MainOSC/PLL clocks.
 ///
 /// Enabled via the `bringup-clock-default` (or `bringup-flash`) Cargo feature.
+/// If clock initialization fails, invokes the weak `extern "C"` fault hook
+/// `_rustauto_clock_init_failed(error_code: u32)`, which halts in `_halt` by
+/// default unless overridden by a strong `#[unsafe(no_mangle)]` symbol.
 ///
 /// # Safety
 /// Invoked automatically by `bsp/rh850-u2x/start.s` on PE0 after
-/// `_rustauto_watchdog_init`. Modifies CPG oscillator, PLL, and CPU clock
+/// `_rustauto_watchdog_init` and before `.data`/`.shared_bss` initialization.
+/// Any custom `_rustauto_clock_init_failed` override must not rely on
+/// initialized static memory. Modifies CPG oscillator, PLL, and CPU clock
 /// selection registers.
 #[cfg(feature = "bringup-clock-default")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _rustauto_clock_init() {
-    let _ =
-        unsafe { crate::clock::configure_basic_clocks(&crate::clock::ClockConfig::DEFAULT_PLL) };
+    unsafe extern "C" {
+        fn _rustauto_clock_init_failed(error_code: u32);
+    }
+
+    if let Err(err) =
+        unsafe { crate::clock::configure_basic_clocks(&crate::clock::ClockConfig::DEFAULT_PLL) }
+    {
+        unsafe { _rustauto_clock_init_failed(err.code()) };
+    }
 }
 
 /// Strong Flash startup hook releasing selected secondary PEs (`PE1..PE3`).

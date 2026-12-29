@@ -1,0 +1,1006 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .parent()
+        .expect("repo root")
+        .to_path_buf()
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("rustauto_{prefix}_{pid}_{id}"));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn has_clippy_driver() -> bool {
+    Command::new("clippy-driver")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn patch_volatile_imports(src: &str) -> String {
+    src.replace(
+        "use core::ptr::{read_volatile, write_volatile};",
+        "use crate::mock_mmio::{read_volatile, write_volatile};",
+    )
+}
+
+#[test]
+fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
+    let root = repo_root();
+    let has_clippy = has_clippy_driver();
+
+    let tc_endinit = fs::read_to_string(root.join("crates/rustauto-tricore/src/endinit.rs"))
+        .expect("read tricore endinit.rs");
+    let tc_clock = fs::read_to_string(root.join("crates/rustauto-tricore/src/clock.rs"))
+        .expect("read tricore clock.rs");
+    let tc_bringup = fs::read_to_string(root.join("crates/rustauto-tricore/src/bringup.rs"))
+        .expect("read tricore bringup.rs");
+
+    let rh_clock = fs::read_to_string(root.join("crates/rustauto-rh850/src/clock.rs"))
+        .expect("read rh850 clock.rs");
+    let rh_bringup = fs::read_to_string(root.join("crates/rustauto-rh850/src/bringup.rs"))
+        .expect("read rh850 bringup.rs");
+
+    // 1. Verify TriCore endinit + clock + bringup compile cleanly under #![no_std]
+    //    and #![deny(missing_docs)] / #![deny(clippy::missing_safety_doc)].
+    {
+        let tmp = TempDir::new("tc_guards_nostd");
+        fs::write(tmp.path.join("endinit.rs"), &tc_endinit).expect("write endinit.rs");
+        fs::write(tmp.path.join("clock.rs"), &tc_clock).expect("write clock.rs");
+        fs::write(tmp.path.join("bringup.rs"), &tc_bringup).expect("write bringup.rs");
+        let lib_rs = tmp.path.join("lib.rs");
+        fs::write(
+            &lib_rs,
+            "#![no_std]\n\
+             #![deny(missing_docs)]\n\
+             #![deny(clippy::missing_safety_doc)]\n\
+             //! Host compile harness for TriCore endinit, clock, and bringup.\n\
+             /// Mock dsync.\n\
+             #[inline(always)] pub fn dsync() {}\n\
+             /// Mock isync.\n\
+             #[inline(always)] pub fn isync() {}\n\
+             pub mod clock;\n\
+             pub mod endinit;\n\
+             mod bringup;\n",
+        )
+        .expect("write tc lib.rs");
+
+        let rlib = tmp.path.join("libtc_guards.rlib");
+        let out = Command::new("rustc")
+            .args([
+                "--edition=2024",
+                "--crate-name=tc_guards",
+                "--crate-type=lib",
+                "--cfg",
+                "feature=\"bringup-clock-default\"",
+                "--check-cfg",
+                "cfg(feature, values(\"bringup-clock-default\", \"bringup-disable-watchdog\", \"bringup-release-cpu1\", \"bringup-release-all-cores\"))",
+                "--check-cfg",
+                "cfg(target_feature, values(\"tc18\"))",
+                "-D",
+                "warnings",
+                "-o",
+            ])
+            .arg(&rlib)
+            .arg(&lib_rs)
+            .output()
+            .expect("run rustc on tc guards");
+        assert!(
+            out.status.success(),
+            "TriCore endinit/clock/bringup failed #![no_std]/missing_docs check:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        if has_clippy {
+            let clippy = Command::new("clippy-driver")
+                .args([
+                    "--edition=2024",
+                    "--crate-name=tc_guards",
+                    "--crate-type=lib",
+                    "--cfg",
+                    "feature=\"bringup-clock-default\"",
+                    "--check-cfg",
+                    "cfg(feature, values(\"bringup-clock-default\", \"bringup-disable-watchdog\", \"bringup-release-cpu1\", \"bringup-release-all-cores\"))",
+                    "--check-cfg",
+                    "cfg(target_feature, values(\"tc18\"))",
+                    "-D",
+                    "warnings",
+                    "-o",
+                ])
+                .arg(&rlib)
+                .arg(&lib_rs)
+                .output()
+                .expect("run clippy-driver on tc guards");
+            assert!(
+                clippy.status.success(),
+                "TriCore endinit/clock/bringup failed clippy check:\n{}",
+                String::from_utf8_lossy(&clippy.stderr)
+            );
+        }
+
+        // Verify CpuEndinitGuard, SafetyEndinitGuard, and ProtConfigGuard are !Send and !Sync.
+        for (guard_path, trait_name) in [
+            ("endinit::tc3xx::CpuEndinitGuard", "Send"),
+            ("endinit::tc3xx::CpuEndinitGuard", "Sync"),
+            ("endinit::tc3xx::SafetyEndinitGuard", "Send"),
+            ("endinit::tc3xx::SafetyEndinitGuard", "Sync"),
+            ("endinit::tc4xx::ProtConfigGuard", "Send"),
+            ("endinit::tc4xx::ProtConfigGuard", "Sync"),
+        ] {
+            let check_rs = tmp.path.join(format!(
+                "check_{}_{}.rs",
+                guard_path.replace("::", "_"),
+                trait_name
+            ));
+            let check_out = tmp.path.join("libcheck.rlib");
+            fs::write(
+                &check_rs,
+                format!(
+                    "#![no_std]\n\
+                     pub fn dsync() {{}}\n\
+                     pub fn isync() {{}}\n\
+                     pub mod endinit;\n\
+                     fn assert_trait<T: {trait_name}>() {{}}\n\
+                     pub fn check() {{ assert_trait::<{guard_path}>(); }}\n"
+                ),
+            )
+            .expect("write trait check");
+            let res = Command::new("rustc")
+                .args(["--edition=2024", "--crate-type=lib", "-o"])
+                .arg(&check_out)
+                .arg(&check_rs)
+                .output()
+                .expect("run rustc trait check");
+            assert!(
+                !res.status.success(),
+                "{guard_path} must NOT implement {trait_name}"
+            );
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                stderr.contains(trait_name),
+                "{guard_path} !{trait_name} check failed for unexpected reason:\n{stderr}"
+            );
+        }
+    }
+
+    // 2. Verify RH850 clock + bringup compile cleanly under #![no_std] and reject Send/Sync.
+    {
+        let tmp = TempDir::new("rh_guards_nostd");
+        fs::write(tmp.path.join("clock.rs"), &rh_clock).expect("write rh clock.rs");
+        fs::write(tmp.path.join("bringup.rs"), &rh_bringup).expect("write rh bringup.rs");
+        let lib_rs = tmp.path.join("lib.rs");
+        fs::write(
+            &lib_rs,
+            "#![no_std]\n\
+             #![deny(missing_docs)]\n\
+             #![deny(clippy::missing_safety_doc)]\n\
+             //! Host compile harness for RH850 clock and bringup.\n\
+             /// Mock syncm.\n\
+             #[inline(always)] pub fn syncm() {}\n\
+             /// Mock syncp.\n\
+             #[inline(always)] pub fn syncp() {}\n\
+             pub mod clock;\n\
+             mod bringup;\n",
+        )
+        .expect("write rh lib.rs");
+
+        let rlib = tmp.path.join("librh_guards.rlib");
+        let out = Command::new("rustc")
+            .args([
+                "--edition=2024",
+                "--crate-name=rh_guards",
+                "--crate-type=lib",
+                "--cfg",
+                "feature=\"bringup-clock-default\"",
+                "--check-cfg",
+                "cfg(feature, values(\"bringup-clock-default\", \"bringup-watchdog\", \"bringup-release-pe1\", \"bringup-release-all-pes\"))",
+                "-D",
+                "warnings",
+                "-o",
+            ])
+            .arg(&rlib)
+            .arg(&lib_rs)
+            .output()
+            .expect("run rustc on rh guards");
+        assert!(
+            out.status.success(),
+            "RH850 clock/bringup failed #![no_std]/missing_docs check:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        if has_clippy {
+            let clippy = Command::new("clippy-driver")
+                .args([
+                    "--edition=2024",
+                    "--crate-name=rh_guards",
+                    "--crate-type=lib",
+                    "--cfg",
+                    "feature=\"bringup-clock-default\"",
+                    "--check-cfg",
+                    "cfg(feature, values(\"bringup-clock-default\", \"bringup-watchdog\", \"bringup-release-pe1\", \"bringup-release-all-pes\"))",
+                    "-D",
+                    "warnings",
+                    "-o",
+                ])
+                .arg(&rlib)
+                .arg(&lib_rs)
+                .output()
+                .expect("run clippy-driver on rh guards");
+            assert!(
+                clippy.status.success(),
+                "RH850 clock/bringup failed clippy check:\n{}",
+                String::from_utf8_lossy(&clippy.stderr)
+            );
+        }
+
+        for trait_name in ["Send", "Sync"] {
+            let check_rs = tmp.path.join(format!("check_clk_{trait_name}.rs"));
+            let check_out = tmp.path.join("libcheck.rlib");
+            fs::write(
+                &check_rs,
+                format!(
+                    "#![no_std]\n\
+                     pub fn syncm() {{}}\n\
+                     pub fn syncp() {{}}\n\
+                     pub mod clock;\n\
+                     fn assert_trait<T: {trait_name}>() {{}}\n\
+                     pub fn check() {{ assert_trait::<clock::ClkWriteGuard>(); }}\n"
+                ),
+            )
+            .expect("write rh trait check");
+            let res = Command::new("rustc")
+                .args(["--edition=2024", "--crate-type=lib", "-o"])
+                .arg(&check_out)
+                .arg(&check_rs)
+                .output()
+                .expect("run rustc rh trait check");
+            assert!(
+                !res.status.success(),
+                "ClkWriteGuard must NOT implement {trait_name}"
+            );
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                stderr.contains(trait_name),
+                "ClkWriteGuard !{trait_name} check failed for unexpected reason:\n{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tricore_guards_polling_and_clock_timeout_host_runtime() {
+    let root = repo_root();
+    let tc_endinit = patch_volatile_imports(
+        &fs::read_to_string(root.join("crates/rustauto-tricore/src/endinit.rs"))
+            .expect("read tricore endinit.rs"),
+    );
+    let tc_clock = patch_volatile_imports(
+        &fs::read_to_string(root.join("crates/rustauto-tricore/src/clock.rs"))
+            .expect("read tricore clock.rs"),
+    );
+    let tc_bringup = fs::read_to_string(root.join("crates/rustauto-tricore/src/bringup.rs"))
+        .expect("read tricore bringup.rs");
+
+    let tmp = TempDir::new("tc_guards_runtime");
+    fs::write(tmp.path.join("endinit.rs"), tc_endinit).expect("write endinit.rs");
+    fs::write(tmp.path.join("clock.rs"), tc_clock).expect("write clock.rs");
+    fs::write(tmp.path.join("bringup.rs"), tc_bringup).expect("write bringup.rs");
+
+    let main_rs = tmp.path.join("main.rs");
+    let exe = tmp.path.join("tc_runtime_test");
+    fs::write(
+        &main_rs,
+        r#"
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+pub fn dsync() {}
+pub fn isync() {}
+
+mod mock_mmio {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct MockBank {
+        pub regs: BTreeMap<usize, u32>,
+        pub writes: BTreeMap<usize, Vec<u32>>,
+        pub reads: BTreeMap<usize, u32>,
+        /// If set for an address, writes are recorded but do not update the stored value.
+        pub frozen_addrs: BTreeMap<usize, u32>,
+        /// Optional countdown per address: after `n` reads, apply `new_val`.
+        pub clear_after_reads: BTreeMap<usize, (u32, u32)>,
+    }
+
+    thread_local! {
+        pub static BANK: RefCell<MockBank> = RefCell::new(MockBank::default());
+    }
+
+    pub fn reset() {
+        BANK.with(|b| *b.borrow_mut() = MockBank::default());
+    }
+
+    pub fn set(addr: usize, val: u32) {
+        BANK.with(|b| {
+            b.borrow_mut().regs.insert(addr, val);
+        });
+    }
+
+    pub fn get(addr: usize) -> u32 {
+        BANK.with(|b| *b.borrow().regs.get(&addr).unwrap_or(&0))
+    }
+
+    pub fn freeze(addr: usize, val: u32) {
+        BANK.with(|b| {
+            let mut bank = b.borrow_mut();
+            bank.regs.insert(addr, val);
+            bank.frozen_addrs.insert(addr, val);
+        });
+    }
+
+    pub fn set_transition_after_reads(addr: usize, reads_before_change: u32, new_val: u32) {
+        BANK.with(|b| {
+            b.borrow_mut()
+                .clear_after_reads
+                .insert(addr, (reads_before_change, new_val));
+        });
+    }
+
+    pub fn read_count(addr: usize) -> u32 {
+        BANK.with(|b| *b.borrow().reads.get(&addr).unwrap_or(&0))
+    }
+
+    pub fn write_count(addr: usize) -> usize {
+        BANK.with(|b| b.borrow().writes.get(&addr).map_or(0, Vec::len))
+    }
+
+    pub unsafe fn read_volatile(ptr: *const u32) -> u32 {
+        let addr = ptr as usize;
+        BANK.with(|b| {
+            let mut bank = b.borrow_mut();
+            let count = bank.reads.entry(addr).or_insert(0);
+            *count += 1;
+            let cur_count = *count;
+            if let Some(&(threshold, new_val)) = bank.clear_after_reads.get(&addr) {
+                if cur_count > threshold {
+                    bank.regs.insert(addr, new_val);
+                }
+            }
+            if let Some(&v) = bank.frozen_addrs.get(&addr) {
+                return v;
+            }
+            *bank.regs.get(&addr).unwrap_or(&0)
+        })
+    }
+
+    pub unsafe fn write_volatile(ptr: *mut u32, val: u32) {
+        let addr = ptr as usize;
+        BANK.with(|b| {
+            let mut bank = b.borrow_mut();
+            bank.writes.entry(addr).or_default().push(val);
+            if !bank.frozen_addrs.contains_key(&addr) {
+                bank.regs.insert(addr, val);
+            }
+        });
+    }
+}
+
+pub mod clock;
+pub mod endinit;
+mod bringup;
+
+use std::sync::atomic::{AtomicU32, Ordering};
+static CLOCK_FAIL_CODE: AtomicU32 = AtomicU32::new(0);
+static CLOCK_FAIL_CALLS: AtomicU32 = AtomicU32::new(0);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _rustauto_clock_init_failed(error_code: u32) {
+    CLOCK_FAIL_CODE.store(error_code, Ordering::SeqCst);
+    CLOCK_FAIL_CALLS.fetch_add(1, Ordering::SeqCst);
+}
+
+fn main() {
+    use endinit::tc3xx::{
+        self, CpuEndinitGuard, DEFAULT_TIMEOUT_LOOPS, EndinitError, SCU_WDTSCON0,
+        SafetyEndinitGuard, WDTCON0_ENDINIT_MASK, cpu_wdtcon0_addr, try_write_endinit,
+        with_cpu_endinit_unlocked, with_safety_endinit_unlocked, write_endinit,
+    };
+    use endinit::tc4xx::{
+        self, ProtConfigGuard, ProtState, SMM_PROTSE, read_state, with_prot_config,
+    };
+    use clock::tc3xx::{
+        CCUCON0_CLKSEL_PLL0, CCUCON0_LCK_MASK, CCUCON0_UP_MASK, SCU_CCUCON0, SCU_SYSPLLSTAT,
+        SYSPLLSTAT_LOCK_MASK, configure_sys_pll,
+    };
+    use clock::{ClockError, PllConfig};
+
+    // 1. CpuEndinitGuard & with_cpu_endinit_unlocked: normal return + unwinding panic.
+    let cpu0_addr = cpu_wdtcon0_addr(0);
+    mock_mmio::reset();
+    mock_mmio::set(cpu0_addr, WDTCON0_ENDINIT_MASK);
+    let val = unsafe {
+        with_cpu_endinit_unlocked(0, || {
+            assert_eq!(mock_mmio::get(cpu0_addr) & WDTCON0_ENDINIT_MASK, 0);
+            77u32
+        })
+    };
+    assert_eq!(val, 77);
+    assert_eq!(mock_mmio::get(cpu0_addr) & WDTCON0_ENDINIT_MASK, 1);
+
+    let res = std::panic::catch_unwind(|| unsafe {
+        with_cpu_endinit_unlocked(0, || {
+            assert_eq!(mock_mmio::get(cpu0_addr) & WDTCON0_ENDINIT_MASK, 0);
+            panic!("cpu endinit unwind");
+        });
+    });
+    assert!(res.is_err());
+    assert_eq!(
+        mock_mmio::get(cpu0_addr) & WDTCON0_ENDINIT_MASK,
+        1,
+        "CpuEndinitGuard must re-lock ENDINIT on panic"
+    );
+
+    // Direct CpuEndinitGuard::unlock_addr with stack mock address.
+    let mock_addr = 0x1000_0000usize;
+    mock_mmio::set(mock_addr, WDTCON0_ENDINIT_MASK);
+    let res = std::panic::catch_unwind(|| unsafe {
+        let guard = CpuEndinitGuard::unlock_addr(mock_addr);
+        assert_eq!(guard.con0_addr(), mock_addr);
+        assert_eq!(mock_mmio::get(mock_addr) & WDTCON0_ENDINIT_MASK, 0);
+        panic!("direct cpu guard unwind");
+    });
+    assert!(res.is_err());
+    assert_eq!(mock_mmio::get(mock_addr) & WDTCON0_ENDINIT_MASK, 1);
+
+    // 2. SafetyEndinitGuard & with_safety_endinit_unlocked: normal return + unwinding panic.
+    mock_mmio::reset();
+    mock_mmio::set(SCU_WDTSCON0, WDTCON0_ENDINIT_MASK);
+    let res = std::panic::catch_unwind(|| unsafe {
+        with_safety_endinit_unlocked(|| {
+            assert_eq!(mock_mmio::get(SCU_WDTSCON0) & WDTCON0_ENDINIT_MASK, 0);
+            panic!("safety endinit unwind");
+        });
+    });
+    assert!(res.is_err());
+    assert_eq!(
+        mock_mmio::get(SCU_WDTSCON0) & WDTCON0_ENDINIT_MASK,
+        1,
+        "SafetyEndinitGuard must re-lock Safety ENDINIT on panic"
+    );
+
+    let res = std::panic::catch_unwind(|| unsafe {
+        let _guard = SafetyEndinitGuard::unlock();
+        assert_eq!(mock_mmio::get(SCU_WDTSCON0) & WDTCON0_ENDINIT_MASK, 0);
+        panic!("direct safety guard unwind");
+    });
+    assert!(res.is_err());
+    assert_eq!(mock_mmio::get(SCU_WDTSCON0) & WDTCON0_ENDINIT_MASK, 1);
+
+    // 3. ProtConfigGuard & with_prot_config: normal return + unwinding panic.
+    mock_mmio::reset();
+    mock_mmio::set(SMM_PROTSE, ProtState::Run as u32);
+    let v = unsafe {
+        with_prot_config(SMM_PROTSE, || {
+            assert_eq!(read_state(SMM_PROTSE), ProtState::Config as u32);
+            123u32
+        })
+    };
+    assert_eq!(v, 123);
+    assert_eq!(unsafe { read_state(SMM_PROTSE) }, ProtState::Run as u32);
+
+    let res = std::panic::catch_unwind(|| unsafe {
+        with_prot_config(SMM_PROTSE, || {
+            assert_eq!(read_state(SMM_PROTSE), ProtState::Config as u32);
+            panic!("prot config unwind");
+        });
+    });
+    assert!(res.is_err());
+    assert_eq!(
+        unsafe { read_state(SMM_PROTSE) },
+        ProtState::Run as u32,
+        "ProtConfigGuard must restore ProtState::Run on panic"
+    );
+
+    let res = std::panic::catch_unwind(|| unsafe {
+        let guard = ProtConfigGuard::unlock(SMM_PROTSE);
+        assert_eq!(guard.prot_addr(), SMM_PROTSE);
+        assert_eq!(read_state(SMM_PROTSE), ProtState::Config as u32);
+        panic!("direct prot guard unwind");
+    });
+    assert!(res.is_err());
+    assert_eq!(unsafe { read_state(SMM_PROTSE) }, ProtState::Run as u32);
+
+    // 4. try_write_endinit returns Err(EndinitError::Timeout) when ENDINIT never matches.
+    mock_mmio::reset();
+    let stuck_addr = 0x2000_0000usize;
+    mock_mmio::freeze(stuck_addr, WDTCON0_ENDINIT_MASK); // stuck at 1
+    let timeout_res = unsafe { try_write_endinit(stuck_addr, false, 7) };
+    assert_eq!(timeout_res, Err(EndinitError::Timeout));
+    // 1 initial read of con0 + (7 + 1) polling reads = 9 reads.
+    assert_eq!(mock_mmio::read_count(stuck_addr), 9);
+
+    // write_endinit also terminates within DEFAULT_TIMEOUT_LOOPS when stuck.
+    mock_mmio::reset();
+    mock_mmio::freeze(stuck_addr, WDTCON0_ENDINIT_MASK);
+    unsafe { write_endinit(stuck_addr, false) };
+    assert_eq!(mock_mmio::read_count(stuck_addr), DEFAULT_TIMEOUT_LOOPS + 2);
+
+    // 5. tc3xx::configure_sys_pll returns Err(ClockError::LockTimeout) and skips writing
+    //    SCU_CCUCON0 when CCUCON0_LCK_MASK stays set, while re-locking Safety ENDINIT.
+    mock_mmio::reset();
+    mock_mmio::set(SCU_WDTSCON0, WDTCON0_ENDINIT_MASK);
+    mock_mmio::set(SCU_SYSPLLSTAT, SYSPLLSTAT_LOCK_MASK);
+    let initial_ccu0 = CCUCON0_LCK_MASK | 0x0000_0123;
+    mock_mmio::set(SCU_CCUCON0, initial_ccu0);
+    let cfg = PllConfig::new(2, 60, 2, 10);
+    let pll_res = unsafe { configure_sys_pll(&cfg) };
+    assert_eq!(pll_res, Err(ClockError::LockTimeout));
+    assert_eq!(
+        mock_mmio::write_count(SCU_CCUCON0),
+        0,
+        "SCU_CCUCON0 must NOT be written after CCUCON0_LCK_MASK timeout"
+    );
+    assert_eq!(mock_mmio::get(SCU_CCUCON0), initial_ccu0);
+    assert_eq!(
+        mock_mmio::get(SCU_WDTSCON0) & WDTCON0_ENDINIT_MASK,
+        1,
+        "Safety ENDINIT must be re-locked after CCUCON0_LCK_MASK timeout"
+    );
+
+    // Happy path: CCUCON0_LCK_MASK clears after 3 reads -> writes SCU_CCUCON0 and returns Ok.
+    mock_mmio::reset();
+    mock_mmio::set(SCU_WDTSCON0, WDTCON0_ENDINIT_MASK);
+    mock_mmio::set(SCU_SYSPLLSTAT, SYSPLLSTAT_LOCK_MASK);
+    mock_mmio::set(SCU_CCUCON0, CCUCON0_LCK_MASK | 0x0000_0123);
+    mock_mmio::set_transition_after_reads(SCU_CCUCON0, 3, 0x0000_0123);
+    let pll_ok = unsafe { configure_sys_pll(&cfg) };
+    assert_eq!(pll_ok, Ok(()));
+    assert_eq!(mock_mmio::write_count(SCU_CCUCON0), 1);
+    assert_eq!(
+        mock_mmio::get(SCU_CCUCON0),
+        0x0000_0123 | CCUCON0_CLKSEL_PLL0 | CCUCON0_UP_MASK
+    );
+    assert_eq!(mock_mmio::get(SCU_WDTSCON0) & WDTCON0_ENDINIT_MASK, 1);
+
+    // 6. _rustauto_clock_init invokes strong _rustauto_clock_init_failed override on error.
+    //    Use small timeout by keeping SCU_SYSPLLSTAT unlocked (0): DEFAULT_300MHZ_FROM_20MHZ
+    //    has 1_000_000 loops which takes <2ms on host.
+    mock_mmio::reset();
+    mock_mmio::set(SCU_WDTSCON0, WDTCON0_ENDINIT_MASK);
+    mock_mmio::set(SCU_SYSPLLSTAT, 0);
+    CLOCK_FAIL_CODE.store(0, Ordering::SeqCst);
+    CLOCK_FAIL_CALLS.store(0, Ordering::SeqCst);
+    unsafe { bringup::_rustauto_clock_init() };
+    assert_eq!(CLOCK_FAIL_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        CLOCK_FAIL_CODE.load(Ordering::SeqCst),
+        ClockError::LockTimeout.code()
+    );
+
+    // And does not call _rustauto_clock_init_failed on success.
+    mock_mmio::reset();
+    mock_mmio::set(SCU_WDTSCON0, WDTCON0_ENDINIT_MASK);
+    mock_mmio::set(SCU_SYSPLLSTAT, SYSPLLSTAT_LOCK_MASK);
+    mock_mmio::set(SCU_CCUCON0, 0);
+    CLOCK_FAIL_CALLS.store(0, Ordering::SeqCst);
+    unsafe { bringup::_rustauto_clock_init() };
+    assert_eq!(CLOCK_FAIL_CALLS.load(Ordering::SeqCst), 0);
+}
+"#,
+    )
+    .expect("write tc main.rs");
+
+    let compile = Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--cfg",
+            "feature=\"bringup-clock-default\"",
+            "-C",
+            "panic=unwind",
+            "-o",
+        ])
+        .arg(&exe)
+        .arg(&main_rs)
+        .output()
+        .expect("compile tc runtime test");
+    assert!(
+        compile.status.success(),
+        "failed to compile TriCore runtime test:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let run = Command::new(&exe).output().expect("run tc runtime test");
+    assert!(
+        run.status.success(),
+        "TriCore runtime test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // 7. Also verify the TC4xx (target_feature = "tc18") branch of _rustauto_clock_init.
+    let tc4_tmp = TempDir::new("tc4_guards_runtime");
+    let tc4_endinit =
+        fs::read_to_string(tmp.path.join("endinit.rs")).expect("read patched endinit");
+    let tc4_clock = fs::read_to_string(tmp.path.join("clock.rs")).expect("read patched clock");
+    let tc4_bringup = fs::read_to_string(tmp.path.join("bringup.rs"))
+        .expect("read bringup")
+        .replace("target_feature = \"tc18\"", "feature = \"mock-tc18\"");
+    fs::write(tc4_tmp.path.join("endinit.rs"), tc4_endinit).expect("write tc4 endinit.rs");
+    fs::write(tc4_tmp.path.join("clock.rs"), tc4_clock).expect("write tc4 clock.rs");
+    fs::write(tc4_tmp.path.join("bringup.rs"), tc4_bringup).expect("write tc4 bringup.rs");
+
+    let tc4_main = tc4_tmp.path.join("tc4_main.rs");
+    let tc4_exe = tc4_tmp.path.join("tc4_runtime_test");
+    fs::write(
+        &tc4_main,
+        r#"
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+pub fn dsync() {}
+pub fn isync() {}
+
+mod mock_mmio {
+    use super::*;
+
+    thread_local! {
+        pub static REGS: RefCell<BTreeMap<usize, u32>> = const { RefCell::new(BTreeMap::new()) };
+    }
+
+    pub fn reset() {
+        REGS.with(|r| r.borrow_mut().clear());
+    }
+
+    pub fn set(addr: usize, val: u32) {
+        REGS.with(|r| {
+            r.borrow_mut().insert(addr, val);
+        });
+    }
+
+    pub unsafe fn read_volatile(ptr: *const u32) -> u32 {
+        let addr = ptr as usize;
+        REGS.with(|r| *r.borrow().get(&addr).unwrap_or(&0))
+    }
+
+    pub unsafe fn write_volatile(ptr: *mut u32, val: u32) {
+        let addr = ptr as usize;
+        REGS.with(|r| {
+            r.borrow_mut().insert(addr, val);
+        });
+    }
+}
+
+pub mod clock;
+pub mod endinit;
+mod bringup;
+
+static CLOCK_FAIL_CODE: AtomicU32 = AtomicU32::new(0);
+static CLOCK_FAIL_CALLS: AtomicU32 = AtomicU32::new(0);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _rustauto_clock_init_failed(error_code: u32) {
+    CLOCK_FAIL_CODE.store(error_code, Ordering::SeqCst);
+    CLOCK_FAIL_CALLS.fetch_add(1, Ordering::SeqCst);
+}
+
+fn main() {
+    use clock::ClockError;
+    use clock::tc4xx::{CLOCK_SYSPLLSTAT, SYSPLLSTAT_LOCK_MASK};
+
+    // Unlocked PLL triggers _rustauto_clock_init_failed(LockTimeout).
+    mock_mmio::reset();
+    unsafe { bringup::_rustauto_clock_init() };
+    assert_eq!(CLOCK_FAIL_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        CLOCK_FAIL_CODE.load(Ordering::SeqCst),
+        ClockError::LockTimeout.code()
+    );
+
+    // Locked PLL succeeds without invoking _rustauto_clock_init_failed.
+    mock_mmio::reset();
+    mock_mmio::set(CLOCK_SYSPLLSTAT, SYSPLLSTAT_LOCK_MASK);
+    CLOCK_FAIL_CALLS.store(0, Ordering::SeqCst);
+    unsafe { bringup::_rustauto_clock_init() };
+    assert_eq!(CLOCK_FAIL_CALLS.load(Ordering::SeqCst), 0);
+}
+"#,
+    )
+    .expect("write tc4_main.rs");
+
+    let tc4_compile = Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--cfg",
+            "feature=\"bringup-clock-default\"",
+            "--cfg",
+            "feature=\"mock-tc18\"",
+            "-o",
+        ])
+        .arg(&tc4_exe)
+        .arg(&tc4_main)
+        .output()
+        .expect("compile tc4 runtime test");
+    assert!(
+        tc4_compile.status.success(),
+        "failed to compile TC4xx runtime test:\n{}",
+        String::from_utf8_lossy(&tc4_compile.stderr)
+    );
+
+    let tc4_run = Command::new(&tc4_exe)
+        .output()
+        .expect("run tc4 runtime test");
+    assert!(
+        tc4_run.status.success(),
+        "TC4xx runtime test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&tc4_run.stdout),
+        String::from_utf8_lossy(&tc4_run.stderr)
+    );
+}
+
+#[test]
+fn rh850_clk_guard_and_bringup_fault_hook_host_runtime() {
+    let root = repo_root();
+    let rh_clock = patch_volatile_imports(
+        &fs::read_to_string(root.join("crates/rustauto-rh850/src/clock.rs"))
+            .expect("read rh850 clock.rs"),
+    );
+    let rh_bringup = fs::read_to_string(root.join("crates/rustauto-rh850/src/bringup.rs"))
+        .expect("read rh850 bringup.rs");
+
+    let tmp = TempDir::new("rh_guards_runtime");
+    fs::write(tmp.path.join("clock.rs"), rh_clock).expect("write rh clock.rs");
+    fs::write(tmp.path.join("bringup.rs"), rh_bringup).expect("write rh bringup.rs");
+
+    let main_rs = tmp.path.join("main.rs");
+    let exe = tmp.path.join("rh_runtime_test");
+    fs::write(
+        &main_rs,
+        r#"
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+pub fn syncm() {}
+pub fn syncp() {}
+
+mod mock_mmio {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct MockBank {
+        pub regs: BTreeMap<usize, u32>,
+    }
+
+    thread_local! {
+        pub static BANK: RefCell<MockBank> = RefCell::new(MockBank::default());
+    }
+
+    pub fn reset() {
+        BANK.with(|b| *b.borrow_mut() = MockBank::default());
+    }
+
+    pub fn set(addr: usize, val: u32) {
+        BANK.with(|b| {
+            b.borrow_mut().regs.insert(addr, val);
+        });
+    }
+
+    pub fn get(addr: usize) -> u32 {
+        BANK.with(|b| *b.borrow().regs.get(&addr).unwrap_or(&0))
+    }
+
+    pub unsafe fn read_volatile(ptr: *const u32) -> u32 {
+        let addr = ptr as usize;
+        BANK.with(|b| *b.borrow().regs.get(&addr).unwrap_or(&0))
+    }
+
+    pub unsafe fn write_volatile(ptr: *mut u32, val: u32) {
+        let addr = ptr as usize;
+        BANK.with(|b| {
+            b.borrow_mut().regs.insert(addr, val);
+        });
+    }
+}
+
+pub mod clock;
+mod bringup;
+
+static CLOCK_FAIL_CODE: AtomicU32 = AtomicU32::new(0);
+static CLOCK_FAIL_CALLS: AtomicU32 = AtomicU32::new(0);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _rustauto_clock_init_failed(error_code: u32) {
+    CLOCK_FAIL_CODE.store(error_code, Ordering::SeqCst);
+    CLOCK_FAIL_CALLS.fetch_add(1, Ordering::SeqCst);
+}
+
+fn main() {
+    use clock::{
+        CKSC_CPUS, CLK_STAB_MASK, CLKKCPROT1, CLKKCPROT1_DISABLE_WRITE, CLKKCPROT1_ENABLE_WRITE,
+        CPU_CLK_SEL_PLL, ClkWriteGuard, ClockError, MOSCS, PLLS, with_clk_write_enabled,
+    };
+
+    // 1. ClkWriteGuard & with_clk_write_enabled: normal return + unwinding panic.
+    mock_mmio::reset();
+    mock_mmio::set(CLKKCPROT1, CLKKCPROT1_DISABLE_WRITE);
+    let v = unsafe {
+        with_clk_write_enabled(|| {
+            assert_eq!(mock_mmio::get(CLKKCPROT1), CLKKCPROT1_ENABLE_WRITE);
+            55u32
+        })
+    };
+    assert_eq!(v, 55);
+    assert_eq!(mock_mmio::get(CLKKCPROT1), CLKKCPROT1_DISABLE_WRITE);
+
+    let res = std::panic::catch_unwind(|| unsafe {
+        with_clk_write_enabled(|| {
+            assert_eq!(mock_mmio::get(CLKKCPROT1), CLKKCPROT1_ENABLE_WRITE);
+            panic!("clk write unwind");
+        });
+    });
+    assert!(res.is_err());
+    assert_eq!(
+        mock_mmio::get(CLKKCPROT1),
+        CLKKCPROT1_DISABLE_WRITE,
+        "ClkWriteGuard must re-lock CLKKCPROT1 on panic"
+    );
+
+    let res = std::panic::catch_unwind(|| unsafe {
+        let _guard = ClkWriteGuard::unlock();
+        assert_eq!(mock_mmio::get(CLKKCPROT1), CLKKCPROT1_ENABLE_WRITE);
+        panic!("direct clk guard unwind");
+    });
+    assert!(res.is_err());
+    assert_eq!(mock_mmio::get(CLKKCPROT1), CLKKCPROT1_DISABLE_WRITE);
+
+    // 2. _rustauto_clock_init invokes _rustauto_clock_init_failed with MoscTimeout on MOSC failure.
+    mock_mmio::reset();
+    CLOCK_FAIL_CODE.store(0, Ordering::SeqCst);
+    CLOCK_FAIL_CALLS.store(0, Ordering::SeqCst);
+    unsafe { bringup::_rustauto_clock_init() };
+    assert_eq!(CLOCK_FAIL_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        CLOCK_FAIL_CODE.load(Ordering::SeqCst),
+        ClockError::MoscTimeout.code()
+    );
+
+    // 3. _rustauto_clock_init invokes _rustauto_clock_init_failed with PllTimeout when MOSC is stable.
+    mock_mmio::reset();
+    mock_mmio::set(MOSCS, CLK_STAB_MASK);
+    CLOCK_FAIL_CODE.store(0, Ordering::SeqCst);
+    CLOCK_FAIL_CALLS.store(0, Ordering::SeqCst);
+    unsafe { bringup::_rustauto_clock_init() };
+    assert_eq!(CLOCK_FAIL_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        CLOCK_FAIL_CODE.load(Ordering::SeqCst),
+        ClockError::PllTimeout.code()
+    );
+
+    // 4. _rustauto_clock_init invokes _rustauto_clock_init_failed with ClockSwitchTimeout.
+    mock_mmio::reset();
+    mock_mmio::set(MOSCS, CLK_STAB_MASK);
+    mock_mmio::set(PLLS, CLK_STAB_MASK);
+    mock_mmio::set(CKSC_CPUS, 1); // does not match CPU_CLK_SEL_PLL (0)
+    CLOCK_FAIL_CODE.store(0, Ordering::SeqCst);
+    CLOCK_FAIL_CALLS.store(0, Ordering::SeqCst);
+    unsafe { bringup::_rustauto_clock_init() };
+    assert_eq!(CLOCK_FAIL_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        CLOCK_FAIL_CODE.load(Ordering::SeqCst),
+        ClockError::ClockSwitchTimeout.code()
+    );
+
+    // 5. _rustauto_clock_init does NOT invoke _rustauto_clock_init_failed on success.
+    mock_mmio::reset();
+    mock_mmio::set(MOSCS, CLK_STAB_MASK);
+    mock_mmio::set(PLLS, CLK_STAB_MASK);
+    mock_mmio::set(CKSC_CPUS, CPU_CLK_SEL_PLL);
+    CLOCK_FAIL_CALLS.store(0, Ordering::SeqCst);
+    unsafe { bringup::_rustauto_clock_init() };
+    assert_eq!(CLOCK_FAIL_CALLS.load(Ordering::SeqCst), 0);
+}
+"#,
+    )
+    .expect("write rh main.rs");
+
+    let compile = Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--cfg",
+            "feature=\"bringup-clock-default\"",
+            "-C",
+            "panic=unwind",
+            "-o",
+        ])
+        .arg(&exe)
+        .arg(&main_rs)
+        .output()
+        .expect("compile rh runtime test");
+    assert!(
+        compile.status.success(),
+        "failed to compile RH850 runtime test:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let run = Command::new(&exe).output().expect("run rh runtime test");
+    assert!(
+        run.status.success(),
+        "RH850 runtime test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn bsp_startups_and_bringup_wire_clock_init_failed_hook() {
+    let root = repo_root();
+
+    for rel in ["bsp/tricore-tc3xx/start.s", "bsp/tricore-tc4xx/start.s"] {
+        let src = fs::read_to_string(root.join(rel)).expect("read tricore start.s");
+        assert!(
+            src.contains(".weak _rustauto_clock_init_failed"),
+            "{rel} must declare .weak _rustauto_clock_init_failed"
+        );
+        assert!(
+            src.contains("_rustauto_clock_init_failed:\n\tj _halt"),
+            "{rel} default _rustauto_clock_init_failed stub must jump to _halt"
+        );
+    }
+
+    let rh_start = fs::read_to_string(root.join("bsp/rh850-u2x/start.s")).expect("read rh start.s");
+    assert!(
+        rh_start.contains(".weak _rustauto_clock_init_failed"),
+        "bsp/rh850-u2x/start.s must declare .weak _rustauto_clock_init_failed"
+    );
+    assert!(
+        rh_start.contains(".weak __rustauto_clock_init_failed"),
+        "bsp/rh850-u2x/start.s must declare .weak __rustauto_clock_init_failed under RH850_CCRH"
+    );
+    assert!(
+        rh_start.contains("_rustauto_clock_init_failed:\n\tjr _halt"),
+        "bsp/rh850-u2x/start.s default _rustauto_clock_init_failed stub must branch to _halt"
+    );
+    assert!(
+        rh_start.contains("__rustauto_clock_init_failed:\n\tjr _halt"),
+        "bsp/rh850-u2x/start.s default __rustauto_clock_init_failed stub must branch to _halt"
+    );
+
+    for rel in [
+        "crates/rustauto-tricore/src/bringup.rs",
+        "crates/rustauto-rh850/src/bringup.rs",
+    ] {
+        let src = fs::read_to_string(root.join(rel)).expect("read bringup.rs");
+        assert!(
+            src.contains("_rustauto_clock_init_failed"),
+            "{rel} must invoke _rustauto_clock_init_failed on error"
+        );
+        assert!(
+            !src.contains("let _ ="),
+            "{rel} must not silently discard ClockError with `let _ =`"
+        );
+    }
+}
