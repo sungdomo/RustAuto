@@ -622,6 +622,20 @@ class TestCiCacheStamps(unittest.TestCase):
             1,
             msg="Only build-compiler should run sync-upstream.sh --confirm",
         )
+        cache_idx = ci_text.index("id: compiler-cache")
+        sync_idx = ci_text.index("bash scripts/sync-upstream.sh --confirm")
+        self.assertLess(
+            cache_idx,
+            sync_idx,
+            msg="compiler-cache must run before scripts/sync-upstream.sh --confirm in build-compiler",
+        )
+        self.assertIn(
+            "- name: Sync Pinned Upstream LLVM 22.1.8 & Rust 1.101.0\n"
+            "        if: steps.compiler-cache.outputs.cache-hit != 'true'\n"
+            "        run: bash scripts/sync-upstream.sh --confirm",
+            ci_text,
+            msg="sync-upstream.sh must be gated on compiler-cache miss",
+        )
         self.assertEqual(
             ci_text.count('make -j"$(nproc)" LLC=build/llvm-rustc/bin/llc'),
             4,
@@ -638,7 +652,74 @@ class TestCiCacheStamps(unittest.TestCase):
             self.assertIn(needle, tc_action)
 
         cc_action = (ROOT_DIR / ".github/actions/compiler-cache/action.yml").read_text(encoding="utf-8")
-        self.assertIn("'upstream/llvm-project/llvm/utils/lit'", cc_action)
+        for needle in (
+            "rustauto-compiler-v8-",
+            "'scripts/sync-upstream.sh'",
+            "'upstream/llvm-project/compiler-rt/lib/builtins'",
+            "'upstream/llvm-project/llvm/utils/lit'",
+            "'upstream/rust/library'",
+        ):
+            self.assertIn(needle, cc_action)
+
+    def test_restored_downstream_caches_with_bundled_upstream_slices_trigger_zero_rebuilds(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rustauto-cache-bundled-") as td:
+            ws = Path(td)
+            _prepare_mock_workspace(ws)
+
+            rec = subprocess.run(
+                [sys.executable, str(ws / "scripts/cache-stamps.py"), "record", "--root", str(ws)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(rec.returncode, 0, msg=rec.stderr)
+
+            old_ns = time.time_ns() - 3600 * 1_000_000_000
+            for cached in (
+                ws / "build/sysroot",
+                ws / "build/c-runtime",
+                ws / "build/llvm-rustc",
+                ws / "build/stamps",
+                ws / "target/release",
+                ws / "upstream/rust/build",
+            ):
+                _set_tree_mtime(cached, old_ns)
+
+            # Simulate restored bundled upstream slices and fresh repo checkout having newer mtimes.
+            fresh_ns = time.time_ns()
+            for fresh_path in (
+                ws / "Cargo.toml",
+                ws / "Cargo.lock",
+                ws / "crates",
+                ws / "runtime",
+                ws / "bsp",
+                ws / "scripts",
+                ws / "upstream/rust/library",
+                ws / "upstream/llvm-project/compiler-rt/lib/builtins",
+            ):
+                _set_tree_mtime(fresh_path, fresh_ns)
+
+            rest = subprocess.run(
+                [sys.executable, str(ws / "scripts/cache-stamps.py"), "restore", "--root", str(ws)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(rest.returncode, 0, msg=rest.stderr)
+            self.assertNotIn("invalidated:", rest.stdout)
+
+            for label, targets in (
+                ("validate-rustc-isa", VALIDATE_RUSTC_TARGETS),
+                ("validate-clang-runtime-and-fuzz", VALIDATE_CLANG_TARGETS),
+                ("package-artifacts", PACKAGE_TARGETS),
+            ):
+                with self.subTest(job=label):
+                    out = _run_make_dry_run(ws, targets, extra_args=["-j4"])
+                    self.assertNotIn("--crate-name core", out)
+                    self.assertNotIn("--crate-name compiler_builtins", out)
+                    self.assertNotIn("--crate-name alloc", out)
+                    self.assertNotIn("scripts/build-c-runtime.py", out)
+                    self.assertNotIn("bash scripts/install-toolchain.sh", out)
 
         setup_action = (ROOT_DIR / ".github/actions/setup-llvm-rust/action.yml").read_text(
             encoding="utf-8"
