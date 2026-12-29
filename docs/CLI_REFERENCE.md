@@ -255,15 +255,17 @@ cargo-rustauto-cov [OPTIONS]
 | `--profraw <path>` | Use existing `.profraw` file instead of running target (repeatable) |
 | `--profraw-dir <dir>` | Collect all `.profraw` files in directory in lexical order (repeatable) |
 | `--reassemble-chunks <path>...` | Reassemble streamed chunk files (or directory) into `.profraw` |
-| `--runner <qemu\|winidea\|none>` | Target execution backend (default: `qemu`) |
+| `--runner <qemu\|gdb\|winidea\|none>` | Target execution backend (default: `qemu`) |
 | `--build-only` | Alias for `--runner none` (build and verify `__llvm_prf_*` ELF sections only) |
 | `--qemu-bin <path>` | QEMU binary override (default: profile-selected) |
 | `--qemu-machine <machine>` | QEMU machine model for `-M` (default: profile-selected) |
 | `--qemu-cpu <cpu>` | QEMU CPU model (default: profile-selected) |
+| `--gdb-target <host:port>` | Remote GDB server TCP address for `--runner gdb` (default: `RUSTAUTO_GDB_TARGET`) |
+| `--gdb-no-load` | Skip writing ELF `PT_LOAD` segments over GDB-RSP (for pre-flashed boards) |
 | `--halt-symbol <sym>` | Halt breakpoint symbol (default: `_halt`) |
 | `--buf-symbol <sym>` | Profile buffer symbol (default: `g_prof_buf`) |
 
-**winIDEA HIL Options**
+**winIDEA / Remote GDB Options**
 
 | Flag | Description |
 | :--- | :--- |
@@ -272,7 +274,7 @@ cargo-rustauto-cov [OPTIONS]
 | `--host <ip>` | winIDEA host (default: `127.0.0.1`) |
 | `--port <port>` | winIDEA port (default: `5315`) |
 | `--mailbox-addr <hex>` | HIL mailbox address (default: profile-selected) |
-| `--timeout-ms <ms>` | HIL execution timeout in milliseconds (default: `5000`) |
+| `--timeout-ms <ms>` | Remote GDB / HIL execution timeout in milliseconds (default: `5000`) |
 | `--no-launch` | Do not launch winIDEA if not already listening |
 | `--reboot-flash` | Reset and run target after HIL capture |
 
@@ -302,6 +304,7 @@ cargo-rustauto-cov [OPTIONS]
 | `CARGO_BUILD_TARGET` | Default target triple when `--target` is omitted (takes precedence over `.cargo/config.toml`) |
 | `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` | Target-specific flags merged into `CARGO_ENCODED_RUSTFLAGS` alongside ancestor Cargo config `rustflags` |
 | `RUSTFLAGS` | Extra flags appended when building the instrumented binary |
+| `RUSTAUTO_GDB_TARGET` | Default remote GDB server TCP address (`<host:port>`) for `--runner gdb` when `--gdb-target` is omitted |
 | `HIL_PYTHON` | Python interpreter used by the winIDEA HIL extraction bridge (default: `python3`) |
 
 ### Offline Examples
@@ -313,6 +316,13 @@ cargo rustauto-cov \
   --runner qemu \
   --min-mcdc 100.0 \
   --audit-bundle target/mcdc-audit
+
+# Capture RH850 MC/DC coverage over a remote GDB probe server (J-Link, OpenOCD, Renesas E2, TRACE32)
+cargo rustauto-cov \
+  --target rh850-g4mh-unknown-none-eabi \
+  --runner gdb \
+  --gdb-target 127.0.0.1:2331 \
+  --min-mcdc 100.0
 
 # Verify RH850 instrumentation sections offline without a simulator
 cargo rustauto-cov \

@@ -793,3 +793,189 @@ fn zero_flag_rh850_config_triggers_preflight_in_project_and_workspace_member() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn gdb_runner_end_to_end_with_mock_tcp_server_and_env_target() {
+    use cargo_rustauto_cov::encode_rsp_packet;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
+
+    fn read_pkt(r: &mut BufReader<std::net::TcpStream>) -> Option<String> {
+        loop {
+            let buf = r.fill_buf().ok()?;
+            if buf.is_empty() {
+                return None;
+            }
+            if let Some(pos) = buf.iter().position(|&b| b == b'$') {
+                r.consume(pos + 1);
+                break;
+            }
+            let len = buf.len();
+            r.consume(len);
+        }
+        let mut payload = Vec::new();
+        loop {
+            let buf = r.fill_buf().ok()?;
+            if buf.is_empty() {
+                return None;
+            }
+            if let Some(pos) = buf.iter().position(|&b| b == b'#') {
+                payload.extend_from_slice(&buf[..pos]);
+                r.consume(pos + 1);
+                break;
+            }
+            payload.extend_from_slice(buf);
+            let len = buf.len();
+            r.consume(len);
+        }
+        let mut csum = [0u8; 2];
+        r.read_exact(&mut csum).ok()?;
+        let _ = r.get_mut().write_all(b"+");
+        Some(String::from_utf8_lossy(&payload).into_owned())
+    }
+
+    fn hex_lower(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    let tmp = env::temp_dir().join(format!("rustauto_cov_cli_gdb_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Missing --gdb-target and RUSTAUTO_GDB_TARGET fails preflight before creating out-dir.
+    let never_dir = tmp.join("never_created");
+    let out_missing = Command::new(bin_path())
+        .env_remove("RUSTAUTO_GDB_TARGET")
+        .args([
+            "--target",
+            "rh850-g4mh-unknown-none-eabi",
+            "--runner",
+            "gdb",
+            "--out-dir",
+            never_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_missing.status.code(), Some(1));
+    let stderr_missing = String::from_utf8_lossy(&out_missing.stderr);
+    assert!(
+        stderr_missing.contains("--gdb-target") && stderr_missing.contains("RUSTAUTO_GDB_TARGET"),
+        "stderr={stderr_missing}"
+    );
+    assert!(!never_dir.exists());
+
+    // 2. End-to-end RH850 capture using RUSTAUTO_GDB_TARGET + mock TCP GDB server.
+    let tc_dir = create_mock_toolchain(&tmp.join("toolchain"), "100.00");
+    let halt_addr = 0xFE00_0020u32;
+    let buf_addr = 0xFDE0_0400u32;
+    let len_addr = 0xFDE0_0100u32;
+    let elf_bytes = make_minimal_elf32_with_sections_and_symbols(
+        rustauto_elf::EM_V800,
+        &[
+            "__llvm_prf_names",
+            "__llvm_prf_data",
+            "__llvm_prf_cnts",
+            "__llvm_prf_bits",
+        ],
+        &[
+            ("_halt", halt_addr),
+            ("g_prof_buf", buf_addr),
+            ("g_prof_len", len_addr),
+        ],
+    );
+    let elf_path = tmp.join("rh850_app.elf");
+    fs::write(&elf_path, &elf_bytes).unwrap();
+
+    let profraw = make_valid_profraw();
+    let srv_profraw = profraw.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut r = BufReader::new(stream);
+        let mut saw_z1 = false;
+        let mut saw_z1_remove = false;
+        let mut saw_detach = false;
+        while let Some(pkt) = read_pkt(&mut r) {
+            if pkt == format!("Z0,{halt_addr:x},2") {
+                r.get_mut().write_all(&encode_rsp_packet("E01")).unwrap();
+            } else if pkt == format!("Z1,{halt_addr:x},2") {
+                saw_z1 = true;
+                r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+            } else if pkt == "c" {
+                r.get_mut().write_all(&encode_rsp_packet("T05")).unwrap();
+            } else if pkt == format!("z1,{halt_addr:x},2") {
+                saw_z1_remove = true;
+                r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+            } else if let Some(rest) = pkt.strip_prefix('m') {
+                let (addr_hex, len_hex) = rest.split_once(',').unwrap();
+                let req_addr = u32::from_str_radix(addr_hex, 16).unwrap();
+                let req_len = usize::from_str_radix(len_hex, 16).unwrap();
+                if req_addr == len_addr && req_len == 4 {
+                    let reply = hex_lower(&(srv_profraw.len() as u32).to_le_bytes());
+                    r.get_mut().write_all(&encode_rsp_packet(&reply)).unwrap();
+                } else {
+                    let off = (req_addr - buf_addr) as usize;
+                    let reply = hex_lower(&srv_profraw[off..off + req_len]);
+                    r.get_mut().write_all(&encode_rsp_packet(&reply)).unwrap();
+                }
+            } else if pkt == "D" {
+                saw_detach = true;
+                r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+                break;
+            }
+        }
+        (saw_z1, saw_z1_remove, saw_detach)
+    });
+
+    let out_dir = tmp.join("cov_out");
+    let out = Command::new(bin_path())
+        .env("RUSTAUTO_GDB_TARGET", addr.to_string())
+        .args([
+            "--target",
+            "rh850-g4mh-unknown-none-eabi",
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--runner",
+            "gdb",
+            "--gdb-no-load",
+            "--toolchain-dir",
+            tc_dir.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let (saw_z1, saw_z1_remove, saw_detach) = srv.join().unwrap();
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(saw_z1, "expected Z1 hardware breakpoint fallback");
+    assert!(saw_z1_remove, "expected z1 breakpoint removal before D");
+    assert!(saw_detach, "expected D detach packet");
+
+    let json = parse_json(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    let obj = json.as_object().unwrap();
+    assert_eq!(obj.get("runner").and_then(JsonValue::as_str), Some("gdb"));
+    assert_eq!(obj.get("passed"), Some(&JsonValue::Bool(true)));
+
+    let _ = fs::remove_dir_all(&tmp);
+}

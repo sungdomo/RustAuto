@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -18,6 +18,7 @@ pub const DEFAULT_BUF_SYMBOL: &str = "g_prof_buf";
 pub const DEFAULT_HIL_MAILBOX_ADDR: u32 = 0x7003_0000;
 pub const RH850_U2B24E_MAILBOX_ADDR: u32 = 0xFDE0_0000;
 pub const ENV_RUSTAUTO_COV_MODE: &str = "RUSTAUTO_COV_MODE";
+pub const ENV_RUSTAUTO_GDB_TARGET: &str = "RUSTAUTO_GDB_TARGET";
 
 /// Canonical TC4D9XP RAM windows `[lo, hi)` matching `scripts/elf32_util.py`.
 pub const TC4D9_PSPR0_RANGE: (u32, u32) = (0x7010_0000, 0x7011_0000);
@@ -169,6 +170,7 @@ pub const PROF_RAW_VERSION: u64 = 10;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunnerKind {
     Qemu,
+    Gdb,
     WinIdea,
     None,
 }
@@ -177,6 +179,7 @@ impl RunnerKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Qemu => "qemu",
+            Self::Gdb => "gdb",
             Self::WinIdea => "winidea",
             Self::None => "none",
         }
@@ -277,6 +280,8 @@ pub struct CliConfig {
     pub qemu_bin: String,
     pub qemu_machine: Option<String>,
     pub qemu_cpu: String,
+    pub gdb_target: Option<String>,
+    pub gdb_no_load: bool,
     pub halt_symbol: String,
     pub buf_symbol: String,
     pub toolchain_dir: Option<PathBuf>,
@@ -312,6 +317,8 @@ impl Default for CliConfig {
             qemu_bin: String::from("qemu-system-tricore"),
             qemu_machine: None,
             qemu_cpu: String::from("tc37x"),
+            gdb_target: None,
+            gdb_no_load: false,
             halt_symbol: DEFAULT_HALT_SYMBOL.to_string(),
             buf_symbol: DEFAULT_BUF_SYMBOL.to_string(),
             toolchain_dir: None,
@@ -366,7 +373,15 @@ impl CliConfig {
         F: Fn(&str) -> Option<String>,
     {
         if !self.has_explicit_target() {
-            self.target = resolve_cargo_config_target_with_env(self, cwd, get_env);
+            self.target = resolve_cargo_config_target_with_env(self, cwd, &get_env);
+        }
+        if self.gdb_target.is_none()
+            && let Some(raw) = get_env(ENV_RUSTAUTO_GDB_TARGET)
+        {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                self.gdb_target = Some(trimmed.to_string());
+            }
         }
         self.apply_profile_defaults();
     }
@@ -389,6 +404,14 @@ impl CliConfig {
     /// Return whether this configuration requires live QEMU execution.
     pub fn requires_live_qemu(&self) -> bool {
         self.runner == RunnerKind::Qemu
+            && self.profraw.is_empty()
+            && self.profraw_dirs.is_empty()
+            && self.reassemble_chunks.is_empty()
+    }
+
+    /// Return whether this configuration requires live remote GDB server execution.
+    pub fn requires_live_gdb(&self) -> bool {
+        self.runner == RunnerKind::Gdb
             && self.profraw.is_empty()
             && self.profraw_dirs.is_empty()
             && self.reassemble_chunks.is_empty()
@@ -436,6 +459,8 @@ pub fn format_unsupported_qemu_diagnostic(target: &str, profile: &TargetProfile)
     format!(
         "target '{target}' (profile '{}') cannot run with the default QEMU backend because {arch_reason}.\n\
          Choose one of the supported alternatives instead:\n\
+         - Remote GDB server (J-Link, OpenOCD, Renesas E2, TRACE32):\n\
+             cargo-rustauto-cov --target {target} --runner gdb --gdb-target <host:port>\n\
          - Hardware-in-the-loop (winIDEA):\n\
              cargo-rustauto-cov --target {target} --runner winidea\n\
          - Offline coverage report from existing .profraw capture(s):\n\
@@ -450,12 +475,125 @@ pub fn format_unsupported_qemu_diagnostic(target: &str, profile: &TargetProfile)
     )
 }
 
+fn parse_gdb_port(port_str: &str) -> Result<u16, String> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "invalid port '{port_str}' in GDB target (expected 1..=65535)"
+        ));
+    }
+    let port = port_str
+        .parse::<u16>()
+        .map_err(|_| format!("invalid port '{port_str}' in GDB target (expected 1..=65535)"))?;
+    if port == 0 {
+        return Err("invalid port '0' in GDB target (expected 1..=65535)".to_string());
+    }
+    Ok(port)
+}
+
+fn is_valid_ipv6_addr(addr: &str) -> bool {
+    if addr.is_empty() || !addr.contains(':') {
+        return false;
+    }
+    let (host, zone) = match addr.split_once('%') {
+        Some((h, z)) => (h, Some(z)),
+        None => (addr, None),
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+    {
+        return false;
+    }
+    if let Some(z) = zone
+        && (z.is_empty()
+            || !z
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+    {
+        return false;
+    }
+    true
+}
+
+/// Validate a remote TCP GDB server address (`<host>:<port>`, `:<port>`, or
+/// `[<ipv6>]:<port>`) and return a normalized address suitable for TCP connection.
+pub fn parse_gdb_tcp_target(target: &str) -> Result<String, String> {
+    if target.is_empty() {
+        return Err("GDB target must not be empty (expected <host>:<port>)".to_string());
+    }
+    if target.starts_with('|') {
+        return Err("GDB pipe targets starting with '|' are not supported over TCP".to_string());
+    }
+    if target
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || !c.is_ascii())
+    {
+        return Err(
+            "GDB target must not contain whitespace, newlines, or control characters".to_string(),
+        );
+    }
+
+    if let Some(rest) = target.strip_prefix('[') {
+        let Some((addr, port_str)) = rest.split_once("]:") else {
+            return Err(format!(
+                "invalid IPv6 GDB target '{target}' (expected [ipv6]:<port>)"
+            ));
+        };
+        if !is_valid_ipv6_addr(addr) {
+            return Err(format!(
+                "invalid IPv6 address in GDB target '{target}' (expected [ipv6]:<port>)"
+            ));
+        }
+        let port = parse_gdb_port(port_str)?;
+        return Ok(format!("[{addr}]:{port}"));
+    }
+
+    if let Some((host, port_str)) = target.split_once(':') {
+        if port_str.contains(':') {
+            return Err(format!(
+                "invalid GDB target '{target}' (use [ipv6]:<port> for IPv6 addresses)"
+            ));
+        }
+        let port = parse_gdb_port(port_str)?;
+        if host.is_empty() {
+            return Ok(format!("127.0.0.1:{port}"));
+        }
+        if host.starts_with('-')
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return Err(format!(
+                "invalid host '{host}' in GDB target '{target}' (expected <host>:<port> or [ipv6]:<port>)"
+            ));
+        }
+        return Ok(format!("{host}:{port}"));
+    }
+
+    Err(format!(
+        "invalid GDB target '{target}' (expected <host>:<port> or [ipv6]:<port>)"
+    ))
+}
+
 /// Validate runner readiness before invoking Cargo compilation.
 ///
-/// Fails fast when live QEMU execution is requested for a target profile that
-/// upstream QEMU does not support (such as RH850) unless `--qemu-bin` is
-/// explicitly provided.
+/// Fails fast when:
+/// - Live QEMU execution is requested for a target profile that upstream QEMU
+///   does not support (such as RH850) unless `--qemu-bin` is explicitly provided.
+/// - Live remote GDB server execution is requested without a valid
+///   `--gdb-target <host:port>` (or `RUSTAUTO_GDB_TARGET`).
 pub fn validate_runner_preflight(cfg: &CliConfig) -> Result<(), String> {
+    if cfg.requires_live_gdb() {
+        let _profile = cfg.resolve_profile()?;
+        let Some(target) = cfg.gdb_target.as_deref() else {
+            return Err(
+                "--runner gdb requires --gdb-target <host:port> or RUSTAUTO_GDB_TARGET".to_string(),
+            );
+        };
+        parse_gdb_tcp_target(target)?;
+        return Ok(());
+    }
     if !cfg.requires_live_qemu() {
         return Ok(());
     }
@@ -485,21 +623,23 @@ pub fn usage_text() -> &'static str {
        --profraw <path>               Use existing .profraw file instead of running target (repeatable)\n\
        --profraw-dir <dir>            Collect all .profraw files in directory in lexical order (repeatable)\n\
        --reassemble-chunks <path>...  Reassemble chunk files (or directory) into .profraw\n\
-       --runner <qemu|winidea|none>   Target execution backend (default: qemu)\n\
+       --runner <qemu|gdb|winidea|none> Target execution backend (default: qemu)\n\
        --build-only                   Alias for --runner none (build & verify ELF sections only)\n\
        --qemu-bin <path>              QEMU binary (default: profile-selected)\n\
        --qemu-machine <machine>       QEMU machine model for -M (default: profile-selected)\n\
        --qemu-cpu <cpu>               QEMU CPU model (default: profile-selected)\n\
+       --gdb-target <host:port>       Remote GDB server address for --runner gdb (default: RUSTAUTO_GDB_TARGET)\n\
+       --gdb-no-load                  Skip writing ELF PT_LOAD segments over GDB-RSP (for pre-flashed boards)\n\
        --halt-symbol <sym>            Halt breakpoint symbol (default: _halt)\n\
        --buf-symbol <sym>             Profile buffer symbol (default: g_prof_buf)\n\
      \n\
-     winIDEA HIL Options:\n\
+     winIDEA / Remote GDB Options:\n\
        --workspace <path>             winIDEA .xjrf workspace path\n\
        --winidea <path>               winIDEA executable path\n\
        --host <ip>                    winIDEA host (default: 127.0.0.1)\n\
        --port <port>                  winIDEA port (default: 5315)\n\
        --mailbox-addr <hex>           HIL mailbox address (default: profile-selected)\n\
-       --timeout-ms <ms>              HIL execution timeout (default: 5000)\n\
+       --timeout-ms <ms>              GDB/HIL execution timeout in milliseconds (default: 5000)\n\
        --no-launch                    Do not launch winIDEA if not listening\n\
        --reboot-flash                 Reset and run target after HIL capture\n\
      \n\
@@ -668,11 +808,12 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
                 let v = parser.take_value("--runner", inline_value, None)?;
                 cfg.runner = match v {
                     "qemu" => RunnerKind::Qemu,
+                    "gdb" => RunnerKind::Gdb,
                     "winidea" => RunnerKind::WinIdea,
                     "none" => RunnerKind::None,
                     other => {
                         return Err(format!(
-                            "unknown runner '{other}' (expected qemu, winidea, or none)"
+                            "unknown runner '{other}' (expected qemu, gdb, winidea, or none)"
                         ));
                     }
                 };
@@ -711,6 +852,23 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
                     .take_value("--qemu-cpu", inline_value, None)?
                     .to_string();
                 cfg.qemu_cpu_explicit = true;
+            }
+            ArgToken::Flag {
+                name: "--gdb-target",
+                inline_value,
+            } => {
+                cfg.gdb_target = Some(
+                    parser
+                        .take_value("--gdb-target", inline_value, None)?
+                        .to_string(),
+                );
+            }
+            ArgToken::Flag {
+                name: "--gdb-no-load",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--gdb-no-load", inline_value)?;
+                cfg.gdb_no_load = true;
             }
             ArgToken::Flag {
                 name: "--halt-symbol",
@@ -1614,11 +1772,25 @@ pub fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 const MAX_RSP_SKIP_BYTES: usize = 4096;
 const MAX_RSP_PACKET_BYTES: usize = 65_536;
 const RSP_READ_BUF_CAPACITY: usize = 16 * 1024;
 const RSP_MEM_CHUNK_MAX: usize = 4096;
 const RSP_MEM_CHUNK_MIN: usize = 256;
+const RSP_MEM_WRITE_CHUNK_MAX: usize = 1024;
+const RSP_MEM_WRITE_CHUNK_MIN: usize = 64;
+const MAX_GDB_LOAD_SEGMENT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_GDB_TOTAL_LOAD_BYTES: usize = 64 * 1024 * 1024;
 
 fn parse_hex_nibble(b: u8) -> Result<u8, String> {
     match b {
@@ -1790,13 +1962,131 @@ pub fn build_qemu_command_args(
     (qemu_bin, args)
 }
 
-pub(crate) fn run_qemu_rsp_session(
+fn write_rsp_memory(
+    reader: &mut BufReader<TcpStream>,
+    base_addr: u32,
+    data: &[u8],
+) -> Result<(), String> {
+    let mut off = 0usize;
+    let mut max_chunk = RSP_MEM_WRITE_CHUNK_MAX;
+    while off < data.len() {
+        let chunk = (data.len() - off).min(max_chunk);
+        let addr = base_addr.wrapping_add(off as u32);
+        let hex = encode_hex_lower(&data[off..off + chunk]);
+        reader
+            .get_mut()
+            .write_all(&encode_rsp_packet(&format!("M{addr:x},{chunk:x}:{hex}")))
+            .map_err(|e| format!("GDB-RSP memory write failed at 0x{addr:08x}: {e}"))?;
+        let resp = recv_rsp_packet(reader)?;
+        if resp == "OK" {
+            off += chunk;
+            continue;
+        }
+        if resp.starts_with('E') && chunk > RSP_MEM_WRITE_CHUNK_MIN {
+            max_chunk = (chunk / 2).max(RSP_MEM_WRITE_CHUNK_MIN);
+            continue;
+        }
+        return Err(format!(
+            "GDB-RSP memory write error at 0x{addr:08x} ({chunk} bytes): '{resp}'"
+        ));
+    }
+    Ok(())
+}
+
+fn extract_elf32_load_segments(elf_bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>, String> {
+    let (_hdr, phdrs) = rustauto_elf::parse_elf32(elf_bytes)?;
+    let mut validated: Vec<(u32, &[u8], usize)> = Vec::new();
+    let mut total_memsz: usize = 0;
+
+    for (idx, ph) in phdrs.iter().enumerate() {
+        if ph.p_type != rustauto_elf::PT_LOAD {
+            continue;
+        }
+        if ph.p_memsz < ph.p_filesz {
+            return Err(format!(
+                "invalid PT_LOAD segment {idx}: p_filesz (0x{:x}) > p_memsz (0x{:x})",
+                ph.p_filesz, ph.p_memsz
+            ));
+        }
+        if ph.p_memsz == 0 {
+            continue;
+        }
+        let memsz = ph.p_memsz as usize;
+        if memsz > MAX_GDB_LOAD_SEGMENT_BYTES {
+            return Err(format!(
+                "PT_LOAD segment {idx} p_memsz ({memsz} bytes) exceeds per-segment limit ({MAX_GDB_LOAD_SEGMENT_BYTES} bytes)"
+            ));
+        }
+        total_memsz = total_memsz.checked_add(memsz).ok_or_else(|| {
+            format!(
+                "PT_LOAD segment {idx} cumulative p_memsz overflow (limit {MAX_GDB_TOTAL_LOAD_BYTES} bytes)"
+            )
+        })?;
+        if total_memsz > MAX_GDB_TOTAL_LOAD_BYTES {
+            return Err(format!(
+                "PT_LOAD segment {idx} cumulative p_memsz ({total_memsz} bytes) exceeds total limit ({MAX_GDB_TOTAL_LOAD_BYTES} bytes)"
+            ));
+        }
+        let last_offset = ph.p_memsz - 1;
+        if ph.p_paddr.checked_add(last_offset).is_none() {
+            return Err(format!(
+                "PT_LOAD segment {idx} physical address wraps 32-bit space (p_paddr=0x{:08x}, p_memsz=0x{:x})",
+                ph.p_paddr, ph.p_memsz
+            ));
+        }
+        if ph.p_vaddr.checked_add(last_offset).is_none() {
+            return Err(format!(
+                "PT_LOAD segment {idx} virtual address wraps 32-bit space (p_vaddr=0x{:08x}, p_memsz=0x{:x})",
+                ph.p_vaddr, ph.p_memsz
+            ));
+        }
+        let off = ph.p_offset as usize;
+        let filesz = ph.p_filesz as usize;
+        let end = off
+            .checked_add(filesz)
+            .ok_or_else(|| format!("PT_LOAD segment {idx} file offset overflow"))?;
+        let payload = elf_bytes
+            .get(off..end)
+            .ok_or_else(|| format!("PT_LOAD segment {idx} extends past EOF"))?;
+        let load_addr = if ph.p_paddr != 0 {
+            ph.p_paddr
+        } else {
+            ph.p_vaddr
+        };
+        validated.push((load_addr, payload, memsz));
+    }
+
+    let mut segments = Vec::with_capacity(validated.len());
+    for (idx, (load_addr, payload, memsz)) in validated.into_iter().enumerate() {
+        let mut data = Vec::new();
+        data.try_reserve_exact(memsz).map_err(|e| {
+            format!("failed to allocate {memsz} bytes for PT_LOAD segment {idx}: {e}")
+        })?;
+        data.extend_from_slice(payload);
+        if memsz > payload.len() {
+            data.resize(memsz, 0);
+        }
+        segments.push((load_addr, data));
+    }
+    Ok(segments)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RspSessionOptions {
+    allow_hw_breakpoint_fallback: bool,
+    detach_on_exit: bool,
+}
+
+fn run_rsp_session_with_options(
     reader: &mut BufReader<TcpStream>,
     halt_addr: u32,
     buf_addr: u32,
     len_source: QemuLenSource,
     breakpoint_kind: u8,
+    entry_addr: Option<u32>,
+    options: RspSessionOptions,
 ) -> Result<Vec<u8>, String> {
+    let mut bp_type = '0';
     reader
         .get_mut()
         .write_all(&encode_rsp_packet(&format!(
@@ -1805,14 +2095,34 @@ pub(crate) fn run_qemu_rsp_session(
         .map_err(|e| format!("GDB-RSP send breakpoint failed: {e}"))?;
     let z0_reply = recv_rsp_packet(reader)?;
     if z0_reply != "OK" {
-        return Err(format!(
-            "GDB-RSP breakpoint Z0 at 0x{halt_addr:08x} rejected: '{z0_reply}'"
-        ));
+        if options.allow_hw_breakpoint_fallback {
+            reader
+                .get_mut()
+                .write_all(&encode_rsp_packet(&format!(
+                    "Z1,{halt_addr:x},{breakpoint_kind}"
+                )))
+                .map_err(|e| format!("GDB-RSP send hardware breakpoint failed: {e}"))?;
+            let z1_reply = recv_rsp_packet(reader)?;
+            if z1_reply != "OK" {
+                return Err(format!(
+                    "GDB-RSP breakpoints Z0 ('{z0_reply}') and Z1 ('{z1_reply}') at 0x{halt_addr:08x} rejected"
+                ));
+            }
+            bp_type = '1';
+        } else {
+            return Err(format!(
+                "GDB-RSP breakpoint Z0 at 0x{halt_addr:08x} rejected: '{z0_reply}'"
+            ));
+        }
     }
 
+    let continue_pkt = match entry_addr {
+        Some(entry) => format!("c{entry:x}"),
+        None => "c".to_string(),
+    };
     reader
         .get_mut()
-        .write_all(&encode_rsp_packet("c"))
+        .write_all(&encode_rsp_packet(&continue_pkt))
         .map_err(|e| format!("GDB-RSP continue failed: {e}"))?;
     let c_reply = recv_rsp_packet(reader)?;
     if c_reply.starts_with('W') || c_reply.starts_with('X') {
@@ -1866,8 +2176,49 @@ pub(crate) fn run_qemu_rsp_session(
     };
 
     let data = read_rsp_memory(reader, buf_addr, prof_len)?;
-    let _ = reader.get_mut().write_all(&encode_rsp_packet("k"));
+    if options.detach_on_exit {
+        let _ = reader
+            .get_mut()
+            .set_read_timeout(Some(Duration::from_millis(200)));
+        if reader
+            .get_mut()
+            .write_all(&encode_rsp_packet(&format!(
+                "z{bp_type},{halt_addr:x},{breakpoint_kind}"
+            )))
+            .is_ok()
+        {
+            let _ = reader.get_mut().flush();
+            let _ = recv_rsp_packet(reader);
+        }
+        let _ = reader.get_mut().write_all(&encode_rsp_packet("D"));
+        let _ = reader.get_mut().flush();
+        let _ = recv_rsp_packet(reader);
+    } else {
+        let _ = reader.get_mut().write_all(&encode_rsp_packet("k"));
+        let _ = reader.get_mut().flush();
+    }
     Ok(data)
+}
+
+pub(crate) fn run_qemu_rsp_session(
+    reader: &mut BufReader<TcpStream>,
+    halt_addr: u32,
+    buf_addr: u32,
+    len_source: QemuLenSource,
+    breakpoint_kind: u8,
+) -> Result<Vec<u8>, String> {
+    run_rsp_session_with_options(
+        reader,
+        halt_addr,
+        buf_addr,
+        len_source,
+        breakpoint_kind,
+        None,
+        RspSessionOptions {
+            allow_hw_breakpoint_fallback: false,
+            detach_on_exit: false,
+        },
+    )
 }
 
 const QEMU_CONNECT_ATTEMPTS: usize = 60;
@@ -1991,21 +2342,14 @@ pub(crate) fn extract_profile_qemu_with_timeout(
     )
 }
 
-fn extract_profile_qemu_with_bytes_and_timeout(
+fn resolve_rsp_extraction_targets(
     elf: &Path,
     elf_bytes: &[u8],
-    out_profraw: &Path,
     cfg: &CliConfig,
+    profile: &TargetProfile,
     tc: &ToolchainPaths,
-    connect_attempts: usize,
-    poll_interval: Duration,
-) -> Result<usize, String> {
-    let profile = cfg.resolve_profile()?;
-    if !profile.upstream_qemu_supported && !cfg.has_explicit_qemu_bin(profile) {
-        return Err(format_unsupported_qemu_diagnostic(&cfg.target, profile));
-    }
-
-    let (halt_addr, buf_addr, len_source) = match profile.qemu_length_strategy {
+) -> Result<(u32, u32, QemuLenSource), String> {
+    match profile.qemu_length_strategy {
         QemuLengthStrategy::TriCoreRegD2 => {
             let addrs = lookup_symbols_with_fallback_bytes(
                 elf,
@@ -2015,11 +2359,11 @@ fn extract_profile_qemu_with_bytes_and_timeout(
                 2,
                 &tc.llvm_nm,
             )?;
-            (
+            Ok((
                 addrs[0].unwrap(),
                 addrs[1].unwrap(),
                 QemuLenSource::TriCoreRegD2,
-            )
+            ))
         }
         QemuLengthStrategy::SymbolOrMailbox { len_symbol } => {
             // Only spawn llvm-nm if halt_symbol, buf_symbol, or len_symbol is missing.
@@ -2043,9 +2387,132 @@ fn extract_profile_qemu_with_bytes_and_timeout(
                 let mbox_addr = addrs[3].unwrap_or_else(|| cfg.effective_mailbox_addr(profile));
                 QemuLenSource::Mailbox(mbox_addr)
             };
-            (addrs[0].unwrap(), addrs[1].unwrap(), len_src)
+            Ok((addrs[0].unwrap(), addrs[1].unwrap(), len_src))
         }
+    }
+}
+
+fn connect_gdb_tcp(target: &str, timeout: Duration) -> Result<TcpStream, String> {
+    let normalized = parse_gdb_tcp_target(target)?;
+    let addrs: Vec<_> = normalized
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve remote GDB target '{target}': {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!(
+            "remote GDB target '{target}' resolved to no socket addresses"
+        ));
+    }
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let err = last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "unknown connection error".to_string());
+    Err(format!(
+        "failed to connect to remote GDB server '{target}': {err}"
+    ))
+}
+
+/// Connect to a remote GDB-RSP TCP server (J-Link, OpenOCD, Renesas E2, TRACE32, etc.),
+/// optionally load ELF `PT_LOAD` segments via `M` packets, run to `_halt` with `Z0`/`Z1`
+/// breakpoint fallback, dump `g_prof_buf`, and detach cleanly with `D`.
+pub fn extract_profile_gdb(
+    elf: &Path,
+    out_profraw: &Path,
+    cfg: &CliConfig,
+    tc: &ToolchainPaths,
+) -> Result<usize, String> {
+    let elf_bytes = fs::read(elf).map_err(|e| format!("failed to read {}: {e}", elf.display()))?;
+    extract_profile_gdb_with_bytes(elf, &elf_bytes, out_profraw, cfg, tc)
+}
+
+/// Like [`extract_profile_gdb`], reusing a pre-read ELF byte slice to avoid
+/// redundant full-file reads.
+pub fn extract_profile_gdb_with_bytes(
+    elf: &Path,
+    elf_bytes: &[u8],
+    out_profraw: &Path,
+    cfg: &CliConfig,
+    tc: &ToolchainPaths,
+) -> Result<usize, String> {
+    let profile = cfg.resolve_profile()?;
+    let target = cfg.gdb_target.as_deref().ok_or_else(|| {
+        "--runner gdb requires --gdb-target <host:port> or RUSTAUTO_GDB_TARGET".to_string()
+    })?;
+    let (halt_addr, buf_addr, len_source) =
+        resolve_rsp_extraction_targets(elf, elf_bytes, cfg, profile, tc)?;
+
+    let (segments, entry_addr) = if cfg.gdb_no_load {
+        (Vec::new(), None)
+    } else {
+        let (ehdr, _phdrs) = rustauto_elf::parse_elf32(elf_bytes)?;
+        (extract_elf32_load_segments(elf_bytes)?, Some(ehdr.e_entry))
     };
+
+    let timeout = Duration::from_millis(u64::from(cfg.winidea.timeout_ms.max(1)));
+    let stream = connect_gdb_tcp(target, timeout)?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| format!("failed to set remote GDB-RSP read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| format!("failed to set remote GDB-RSP write timeout: {e}"))?;
+    stream
+        .set_nodelay(true)
+        .map_err(|e| format!("failed to enable TCP_NODELAY on remote GDB-RSP socket: {e}"))?;
+    let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, stream);
+
+    for (load_addr, seg_data) in &segments {
+        write_rsp_memory(&mut reader, *load_addr, seg_data)
+            .map_err(|e| format!("remote GDB server '{target}': {e}"))?;
+    }
+
+    let data = run_rsp_session_with_options(
+        &mut reader,
+        halt_addr,
+        buf_addr,
+        len_source,
+        profile.qemu_breakpoint_kind,
+        entry_addr,
+        RspSessionOptions {
+            allow_hw_breakpoint_fallback: true,
+            detach_on_exit: true,
+        },
+    )
+    .map_err(|e| format!("remote GDB server '{target}': {e}"))?;
+
+    if let Some(parent) = out_profraw.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    fs::write(out_profraw, &data)
+        .map_err(|e| format!("failed to write {}: {e}", out_profraw.display()))?;
+    Ok(data.len())
+}
+
+fn extract_profile_qemu_with_bytes_and_timeout(
+    elf: &Path,
+    elf_bytes: &[u8],
+    out_profraw: &Path,
+    cfg: &CliConfig,
+    tc: &ToolchainPaths,
+    connect_attempts: usize,
+    poll_interval: Duration,
+) -> Result<usize, String> {
+    let profile = cfg.resolve_profile()?;
+    if !profile.upstream_qemu_supported && !cfg.has_explicit_qemu_bin(profile) {
+        return Err(format_unsupported_qemu_diagnostic(&cfg.target, profile));
+    }
+
+    let (halt_addr, buf_addr, len_source) =
+        resolve_rsp_extraction_targets(elf, elf_bytes, cfg, profile, tc)?;
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("failed to allocate ephemeral port: {e}"))?;
@@ -4298,16 +4765,6 @@ rustflags = ["-C", "link-arg=-T../../bsp/rh850-u2x/memory.x"]
             !ack.contains(&b'+'),
             "must not send '+' ACK on excessive noise"
         );
-    }
-
-    fn encode_hex_lower(bytes: &[u8]) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(bytes.len() * 2);
-        for &b in bytes {
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-        out
     }
 
     fn parse_rsp_mem_request(pkt: &str) -> (u32, usize) {
@@ -6993,6 +7450,509 @@ printf '{{"type":"llvm.coverage.json.export","version":"2.0.1","data":[]}}\n'
         assert!(
             text_done.exists(),
             "expected text worker thread to be joined before returning error"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gdb_runner_cli_parsing_env_fallback_and_preflight_validation() {
+        // 1. CLI parsing supports --runner gdb, --gdb-target, --gdb-no-load, and '=' syntax.
+        let cfg = parse_args(&svec(&[
+            "--target",
+            "rh850-g4mh-unknown-none-eabi",
+            "--runner=gdb",
+            "--gdb-target=127.0.0.1:2331",
+            "--gdb-no-load",
+            "--timeout-ms",
+            "1500",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(cfg.runner, RunnerKind::Gdb);
+        assert_eq!(cfg.runner.as_str(), "gdb");
+        assert_eq!(cfg.gdb_target.as_deref(), Some("127.0.0.1:2331"));
+        assert!(cfg.gdb_no_load);
+        assert_eq!(cfg.winidea.timeout_ms, 1500);
+        assert!(validate_runner_preflight(&cfg).is_ok());
+
+        // --gdb-no-load rejects inline values.
+        assert!(parse_args(&svec(&["--gdb-no-load=1"])).is_err());
+
+        // Usage text documents --runner gdb, --gdb-target, and --gdb-no-load.
+        let usage = usage_text();
+        assert!(usage.contains("<qemu|gdb|winidea|none>"), "usage={usage}");
+        assert!(usage.contains("--gdb-target"), "usage={usage}");
+        assert!(usage.contains("--gdb-no-load"), "usage={usage}");
+        assert!(usage.contains("RUSTAUTO_GDB_TARGET"), "usage={usage}");
+
+        // format_unsupported_qemu_diagnostic lists --runner gdb.
+        let diag = format_unsupported_qemu_diagnostic(
+            "rh850-g4mh-unknown-none-eabi",
+            &RH850_U2B24E_PROFILE,
+        );
+        assert!(
+            diag.contains("--runner gdb --gdb-target <host:port>"),
+            "diag={diag}"
+        );
+
+        // 2. RUSTAUTO_GDB_TARGET fallback via resolve_cargo_config_with_env.
+        let mut cfg_env = parse_args(&svec(&[
+            "--target",
+            "rh850-g4mh-unknown-none-eabi",
+            "--runner",
+            "gdb",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(cfg_env.gdb_target.is_none());
+        let missing_err = validate_runner_preflight(&cfg_env).unwrap_err();
+        assert!(
+            missing_err.contains("--gdb-target") && missing_err.contains("RUSTAUTO_GDB_TARGET"),
+            "missing_err={missing_err}"
+        );
+
+        cfg_env.resolve_cargo_config_with_env(Path::new("."), |k| match k {
+            ENV_RUSTAUTO_GDB_TARGET => Some("  localhost:3333  ".to_string()),
+            _ => None,
+        });
+        assert_eq!(cfg_env.gdb_target.as_deref(), Some("localhost:3333"));
+        assert!(validate_runner_preflight(&cfg_env).is_ok());
+
+        // Explicit --gdb-target beats RUSTAUTO_GDB_TARGET.
+        let mut cfg_override = parse_args(&svec(&[
+            "--runner",
+            "gdb",
+            "--gdb-target",
+            "127.0.0.1:4444",
+        ]))
+        .unwrap()
+        .unwrap();
+        cfg_override.resolve_cargo_config_with_env(Path::new("."), |k| match k {
+            ENV_RUSTAUTO_GDB_TARGET => Some("localhost:3333".to_string()),
+            _ => None,
+        });
+        assert_eq!(cfg_override.gdb_target.as_deref(), Some("127.0.0.1:4444"));
+
+        // 3. Valid and invalid TCP target validation.
+        assert_eq!(
+            parse_gdb_tcp_target("127.0.0.1:2331").unwrap(),
+            "127.0.0.1:2331"
+        );
+        assert_eq!(parse_gdb_tcp_target(":2331").unwrap(), "127.0.0.1:2331");
+        assert_eq!(parse_gdb_tcp_target("[::1]:2331").unwrap(), "[::1]:2331");
+        for bad in [
+            "",
+            "|openocd",
+            "127.0.0.1",
+            "127.0.0.1:0",
+            "127.0.0.1:99999",
+            "127.0.0.1:abc",
+            "127.0.0.1:2331\nquit",
+            "127.0.0.1 :2331",
+            "-badhost:2331",
+            "[::1:2331",
+            "a:b:2331",
+        ] {
+            let mut bad_cfg = parse_args(&svec(&["--runner", "gdb", "--gdb-target", bad]))
+                .unwrap()
+                .unwrap();
+            bad_cfg.gdb_target = Some(bad.to_string());
+            assert!(
+                validate_runner_preflight(&bad_cfg).is_err(),
+                "expected invalid target '{bad}' to fail preflight"
+            );
+        }
+
+        // Offline --profraw skips live GDB target requirement.
+        let offline_gdb = parse_args(&svec(&[
+            "--target",
+            "rh850-g4mh-unknown-none-eabi",
+            "--runner",
+            "gdb",
+            "--profraw",
+            "capture.profraw",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(validate_runner_preflight(&offline_gdb).is_ok());
+    }
+
+    #[test]
+    fn extract_profile_gdb_tricore_loads_segments_reads_d2_and_detaches() {
+        let tmp = env::temp_dir().join(format!("rustauto_cov_gdb_tricore_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let halt_addr = 0x7010_0008u32;
+        let buf_addr = 0x7001_0000u32;
+        let elf_bytes = build_elf32_with_load_and_symbols(
+            rustauto_elf::EM_TRICORE,
+            0x7010_0000,
+            &[(0x7010_0000, 16, 16), (0x7001_0000, 8, 32)],
+            &[
+                ("_halt", halt_addr, rustauto_elf::STT_FUNC),
+                ("g_prof_buf", buf_addr, 1),
+            ],
+            &[],
+        );
+        let elf_path = tmp.join("tc3xx_app.elf");
+        fs::write(&elf_path, &elf_bytes).unwrap();
+        let out_profraw = tmp.join("out/tc3xx.profraw");
+
+        let payload: Vec<u8> = (0..192u32).map(|i| (i * 7 + 3) as u8).collect();
+        let server_payload = payload.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut r = BufReader::new(stream);
+            let mut seen_cmds = Vec::new();
+            let mut writes: Vec<(u32, Vec<u8>)> = Vec::new();
+            while let Ok(pkt) = recv_rsp_packet(&mut r) {
+                seen_cmds.push(pkt.clone());
+                if let Some(rest) = pkt.strip_prefix('M') {
+                    let (meta, hex_data) = rest.split_once(':').unwrap();
+                    let (addr_hex, len_hex) = meta.split_once(',').unwrap();
+                    let w_addr = u32::from_str_radix(addr_hex, 16).unwrap();
+                    let w_len = usize::from_str_radix(len_hex, 16).unwrap();
+                    let bytes = decode_hex(hex_data).unwrap();
+                    assert_eq!(bytes.len(), w_len);
+                    writes.push((w_addr, bytes));
+                    r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+                } else if pkt == format!("Z0,{halt_addr:x},2") {
+                    r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+                } else if pkt == format!("c{:x}", 0x7010_0000u32) {
+                    r.get_mut().write_all(&encode_rsp_packet("T05")).unwrap();
+                } else if pkt == format!("z0,{halt_addr:x},2") {
+                    r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+                } else if pkt == "g" {
+                    // TriCore d0 (4B), d1 (4B), d2 (4B = payload.len()), d3 (4B)
+                    let mut regs = [0u8; 16];
+                    regs[8..12].copy_from_slice(&(server_payload.len() as u32).to_le_bytes());
+                    r.get_mut()
+                        .write_all(&encode_rsp_packet(&encode_hex_lower(&regs)))
+                        .unwrap();
+                } else if pkt.starts_with('m') {
+                    let (req_addr, req_len) = parse_rsp_mem_request(&pkt);
+                    let off = (req_addr - buf_addr) as usize;
+                    let reply = encode_hex_lower(&server_payload[off..off + req_len]);
+                    r.get_mut().write_all(&encode_rsp_packet(&reply)).unwrap();
+                } else if pkt == "D" {
+                    r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+                    break;
+                } else {
+                    panic!("unexpected RSP packet: {pkt}");
+                }
+            }
+            (seen_cmds, writes)
+        });
+
+        let cfg = parse_args(&svec(&[
+            "--target",
+            "tricore-tc162-unknown-none-eabi",
+            "--runner",
+            "gdb",
+            "--gdb-target",
+            &addr.to_string(),
+            "--timeout-ms",
+            "2000",
+        ]))
+        .unwrap()
+        .unwrap();
+        let tc = ToolchainPaths {
+            rustc: PathBuf::from("rustc"),
+            llvm_profdata: PathBuf::from("llvm-profdata"),
+            llvm_cov: PathBuf::from("llvm-cov"),
+            llvm_nm: PathBuf::from("llvm-nm"),
+            toolchain_dir: None,
+        };
+
+        let n =
+            extract_profile_gdb_with_bytes(&elf_path, &elf_bytes, &out_profraw, &cfg, &tc).unwrap();
+        let (seen_cmds, writes) = server.join().unwrap();
+
+        assert_eq!(n, payload.len());
+        assert_eq!(fs::read(&out_profraw).unwrap(), payload);
+        assert_eq!(writes.len(), 2, "expected 2 PT_LOAD segment writes");
+        assert_eq!(writes[0].0, 0x7010_0000);
+        assert_eq!(writes[0].1.len(), 16);
+        assert_eq!(writes[1].0, 0x7001_0000);
+        assert_eq!(writes[1].1.len(), 32);
+        assert!(
+            writes[1].1[8..32].iter().all(|&b| b == 0),
+            "expected .bss tail zero-padded in M write"
+        );
+        assert!(
+            seen_cmds
+                .iter()
+                .any(|c| c == &format!("c{:x}", 0x7010_0000u32)),
+            "expected c<e_entry> packet when loading segments: {seen_cmds:?}"
+        );
+        assert!(seen_cmds.len() >= 2, "expected z0 before D: {seen_cmds:?}");
+        assert_eq!(
+            seen_cmds[seen_cmds.len() - 2],
+            format!("z0,{halt_addr:x},2"),
+            "expected z0 breakpoint removal immediately before D: {seen_cmds:?}"
+        );
+        assert!(
+            seen_cmds.last().map(String::as_str) == Some("D"),
+            "expected 'D' detach packet at end of remote GDB session: {seen_cmds:?}"
+        );
+        assert!(
+            !seen_cmds.iter().any(|c| c == "k"),
+            "remote GDB session must not kill external GDB server with 'k': {seen_cmds:?}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extract_profile_gdb_rh850_g_prof_len_no_load_z1_fallback_and_mailbox() {
+        let tmp = env::temp_dir().join(format!("rustauto_cov_gdb_rh850_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let tc = ToolchainPaths {
+            rustc: PathBuf::from("rustc"),
+            llvm_profdata: PathBuf::from("llvm-profdata"),
+            llvm_cov: PathBuf::from("llvm-cov"),
+            llvm_nm: PathBuf::from("llvm-nm"),
+            toolchain_dir: None,
+        };
+
+        // Case A: RH850 with g_prof_len, --gdb-no-load, Z0 rejected -> Z1 fallback, D detach.
+        let halt_addr = 0xFE00_0020u32;
+        let buf_addr = 0xFDE0_0400u32;
+        let len_addr = 0xFDE0_0100u32;
+        let elf_len = build_elf32_with_load_and_symbols(
+            rustauto_elf::EM_V800,
+            0xFE00_0000,
+            &[(0xFE00_0000, 16, 16)],
+            &[
+                ("_halt", halt_addr, rustauto_elf::STT_FUNC),
+                ("g_prof_buf", buf_addr, 1),
+                ("g_prof_len", len_addr, 1),
+            ],
+            &[],
+        );
+        let elf_len_path = tmp.join("rh850_len.elf");
+        fs::write(&elf_len_path, &elf_len).unwrap();
+        let out_a = tmp.join("rh850_len.profraw");
+
+        let payload_a: Vec<u8> = (0..256u32).map(|i| (i ^ 0x5A) as u8).collect();
+        let srv_payload_a = payload_a.clone();
+        let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+
+        let srv_a = thread::spawn(move || {
+            let (stream, _) = listener_a.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut r = BufReader::new(stream);
+            let mut seen = Vec::new();
+            while let Ok(pkt) = recv_rsp_packet(&mut r) {
+                seen.push(pkt.clone());
+                if pkt == format!("Z0,{halt_addr:x},2") {
+                    // Simulate probe rejecting software breakpoint on flash.
+                    r.get_mut().write_all(&encode_rsp_packet("E01")).unwrap();
+                } else if pkt == format!("Z1,{halt_addr:x},2") {
+                    r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+                } else if pkt == "c" {
+                    r.get_mut().write_all(&encode_rsp_packet("T05")).unwrap();
+                } else if pkt == format!("z1,{halt_addr:x},2") {
+                    r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+                } else if pkt.starts_with('m') {
+                    let (req_addr, req_len) = parse_rsp_mem_request(&pkt);
+                    if req_addr == len_addr && req_len == 4 {
+                        let reply = encode_hex_lower(&(srv_payload_a.len() as u32).to_le_bytes());
+                        r.get_mut().write_all(&encode_rsp_packet(&reply)).unwrap();
+                    } else {
+                        let off = (req_addr - buf_addr) as usize;
+                        let reply = encode_hex_lower(&srv_payload_a[off..off + req_len]);
+                        r.get_mut().write_all(&encode_rsp_packet(&reply)).unwrap();
+                    }
+                } else if pkt == "D" {
+                    r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+                    break;
+                } else {
+                    panic!("unexpected RSP packet in case A: {pkt}");
+                }
+            }
+            seen
+        });
+
+        let cfg_a = parse_args(&svec(&[
+            "--target",
+            "rh850-g4mh-unknown-none-eabi",
+            "--runner",
+            "gdb",
+            "--gdb-target",
+            &addr_a.to_string(),
+            "--gdb-no-load",
+            "--timeout-ms",
+            "2000",
+        ]))
+        .unwrap()
+        .unwrap();
+
+        let n_a =
+            extract_profile_gdb_with_bytes(&elf_len_path, &elf_len, &out_a, &cfg_a, &tc).unwrap();
+        let seen_a = srv_a.join().unwrap();
+
+        assert_eq!(n_a, payload_a.len());
+        assert_eq!(fs::read(&out_a).unwrap(), payload_a);
+        assert!(
+            !seen_a.iter().any(|c| c.starts_with('M')),
+            "--gdb-no-load must skip M segment writes: {seen_a:?}"
+        );
+        assert!(
+            seen_a.iter().any(|c| c == &format!("Z1,{halt_addr:x},2")),
+            "expected Z1 hardware breakpoint fallback: {seen_a:?}"
+        );
+        assert!(
+            seen_a.iter().any(|c| c == "c"),
+            "expected bare 'c' packet with --gdb-no-load: {seen_a:?}"
+        );
+        assert_eq!(
+            seen_a[seen_a.len() - 2],
+            format!("z1,{halt_addr:x},2"),
+            "expected z1 breakpoint removal immediately before D: {seen_a:?}"
+        );
+        assert_eq!(seen_a.last().map(String::as_str), Some("D"));
+
+        // Case B: RH850 without g_prof_len falls back to HIL_MAILBOX.
+        let mbox_addr = RH850_U2B24E_MAILBOX_ADDR;
+        let elf_mb = build_elf32_with_load_and_symbols(
+            rustauto_elf::EM_V800,
+            0xFE00_0000,
+            &[(0xFE00_0000, 16, 16)],
+            &[
+                ("_halt", halt_addr, rustauto_elf::STT_FUNC),
+                ("g_prof_buf", buf_addr, 1),
+            ],
+            &[],
+        );
+        let elf_mb_path = tmp.join("rh850_mb.elf");
+        fs::write(&elf_mb_path, &elf_mb).unwrap();
+        let out_b = tmp.join("rh850_mb.profraw");
+
+        let payload_b: Vec<u8> = (0..160u32).map(|i| (i * 11 + 5) as u8).collect();
+        let srv_payload_b = payload_b.clone();
+        let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+
+        let srv_b = thread::spawn(move || {
+            let (stream, _) = listener_b.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut r = BufReader::new(stream);
+            let mut seen = Vec::new();
+            while let Ok(pkt) = recv_rsp_packet(&mut r) {
+                seen.push(pkt.clone());
+                if pkt == format!("Z0,{halt_addr:x},2") {
+                    r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+                } else if pkt == "c" {
+                    r.get_mut().write_all(&encode_rsp_packet("S05")).unwrap();
+                } else if pkt == format!("z0,{halt_addr:x},2") {
+                    r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+                } else if pkt.starts_with('m') {
+                    let (req_addr, req_len) = parse_rsp_mem_request(&pkt);
+                    if req_addr == mbox_addr && req_len == 16 {
+                        let mut mb = Vec::with_capacity(16);
+                        mb.extend_from_slice(&WINIDEA_MAILBOX_MAGIC.to_le_bytes());
+                        mb.extend_from_slice(&(srv_payload_b.len() as u32).to_le_bytes());
+                        mb.extend_from_slice(&0u32.to_le_bytes());
+                        mb.extend_from_slice(&1u32.to_le_bytes());
+                        r.get_mut()
+                            .write_all(&encode_rsp_packet(&encode_hex_lower(&mb)))
+                            .unwrap();
+                    } else {
+                        let off = (req_addr - buf_addr) as usize;
+                        let reply = encode_hex_lower(&srv_payload_b[off..off + req_len]);
+                        r.get_mut().write_all(&encode_rsp_packet(&reply)).unwrap();
+                    }
+                } else if pkt == "D" {
+                    r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+                    break;
+                } else {
+                    panic!("unexpected RSP packet in case B: {pkt}");
+                }
+            }
+            seen
+        });
+
+        let cfg_b = parse_args(&svec(&[
+            "--target",
+            "rh850-g4mh-unknown-none-eabi",
+            "--runner",
+            "gdb",
+            "--gdb-target",
+            &addr_b.to_string(),
+            "--gdb-no-load",
+            "--timeout-ms",
+            "2000",
+        ]))
+        .unwrap()
+        .unwrap();
+
+        let n_b =
+            extract_profile_gdb_with_bytes(&elf_mb_path, &elf_mb, &out_b, &cfg_b, &tc).unwrap();
+        let seen_b = srv_b.join().unwrap();
+
+        assert_eq!(n_b, payload_b.len());
+        assert_eq!(fs::read(&out_b).unwrap(), payload_b);
+        assert!(
+            seen_b
+                .iter()
+                .any(|c| c == &format!("m{:x},10", RH850_U2B24E_MAILBOX_ADDR)),
+            "expected RH850 mailbox read: {seen_b:?}"
+        );
+        assert_eq!(
+            seen_b[seen_b.len() - 2],
+            format!("z0,{halt_addr:x},2"),
+            "expected z0 breakpoint removal immediately before D: {seen_b:?}"
+        );
+        assert_eq!(seen_b.last().map(String::as_str), Some("D"));
+
+        // Case C: Enforces configured --timeout-ms on stalled TCP read.
+        let listener_c = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_c = listener_c.local_addr().unwrap();
+        let srv_c = thread::spawn(move || {
+            let (_stream, _) = listener_c.accept().unwrap();
+            // Hold connection open without replying so client read times out.
+            thread::sleep(Duration::from_millis(400));
+        });
+        let cfg_c = parse_args(&svec(&[
+            "--target",
+            "rh850-g4mh-unknown-none-eabi",
+            "--runner",
+            "gdb",
+            "--gdb-target",
+            &addr_c.to_string(),
+            "--gdb-no-load",
+            "--timeout-ms",
+            "100",
+        ]))
+        .unwrap()
+        .unwrap();
+        let start = std::time::Instant::now();
+        let err_c = extract_profile_gdb_with_bytes(&elf_len_path, &elf_len, &out_a, &cfg_c, &tc)
+            .unwrap_err();
+        let elapsed = start.elapsed();
+        srv_c.join().unwrap();
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "expected timeout in ~100ms, took {elapsed:?}"
+        );
+        assert!(
+            err_c.contains(&addr_c.to_string()),
+            "expected remote target in timeout error: {err_c}"
         );
 
         let _ = fs::remove_dir_all(&tmp);

@@ -1,10 +1,10 @@
 use cargo_rustauto_cov::{
     AuditManifest, CliAction, CliConfig, CoverageReport, ReportFormat, RunnerKind,
     ThresholdVerdict, build_cargo_mcdc, collect_profraw_inputs, discover_toolchain,
-    evaluate_thresholds, extract_profile_qemu_with_bytes, extract_profile_winidea_with_bytes,
-    generate_coverage_exports, inspect_c_cpp_instrumentation, list_elf32_sections, parse_cli_args,
-    reassemble_chunks, render_audit_manifest_json, render_json_report,
-    run_llvm_coverage_pipeline_multi, usage_text, validate_runner_preflight,
+    evaluate_thresholds, extract_profile_gdb_with_bytes, extract_profile_qemu_with_bytes,
+    extract_profile_winidea_with_bytes, generate_coverage_exports, inspect_c_cpp_instrumentation,
+    list_elf32_sections, parse_cli_args, reassemble_chunks, render_audit_manifest_json,
+    render_json_report, run_llvm_coverage_pipeline_multi, usage_text, validate_runner_preflight,
 };
 use rustauto_targets::cli::{
     EXIT_ERROR, EXIT_OK, EXIT_USAGE, print_arg_error, print_help, print_version,
@@ -109,7 +109,7 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
         .ok_or_else(|| "internal error: toolchain not initialized".to_string())?;
 
     // 3. Obtain `.profraw` input(s) via explicit `--profraw`/`--profraw-dir`,
-    //    chunk reassembly, QEMU GDB-RSP, or winIDEA HIL.
+    //    chunk reassembly, QEMU GDB-RSP, remote GDB server, or winIDEA HIL.
     let mut profraw_inputs: Vec<PathBuf> = Vec::new();
     if !cfg.profraw.is_empty() || !cfg.profraw_dirs.is_empty() {
         profraw_inputs = collect_profraw_inputs(&cfg.profraw, &cfg.profraw_dirs)?;
@@ -128,6 +128,9 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
         match cfg.runner {
             RunnerKind::Qemu => {
                 extract_profile_qemu_with_bytes(&elf, &bytes, &out_p, cfg, tc)?;
+            }
+            RunnerKind::Gdb => {
+                extract_profile_gdb_with_bytes(&elf, &bytes, &out_p, cfg, tc)?;
             }
             RunnerKind::WinIdea => {
                 extract_profile_winidea_with_bytes(&elf, &bytes, &out_p, cfg, tc)?;
