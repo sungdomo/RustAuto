@@ -69,9 +69,34 @@ MULTICORE_SYMBOLS = (
 
 BMHD_ID = 0xB359
 BMHD_CONFIRMATION_CODES = (0x43211234, 0x57B5327F)
+CONFIRMATION_UNLOCKED = 0x43211234
+CONFIRMATION_CONFIRMED = 0x57B5327F
+SWAP_MARKERS = (0x00000055, 0x000000AA)
 EF_TRICORE_TC18 = 0x80000
 EF_TRICORE_TC162 = 0x100000
 SHF_ALLOC = 0x2
+
+TC3XX_UCB_SECTION_ADDRS = {
+    ".ucb_pflash_orig": 0xAF402000,
+    ".ucb_dflash_orig": 0xAF402200,
+    ".ucb_dbg_orig": 0xAF402400,
+    ".ucb_swap_orig": 0xAF402E00,
+    ".ucb_pflash_copy": 0xAF403000,
+    ".ucb_dflash_copy": 0xAF403200,
+    ".ucb_dbg_copy": 0xAF403400,
+    ".ucb_swap_copy": 0xAF403E00,
+}
+
+TC4XX_UCB_SECTION_ADDRS = {
+    ".ucb_swap_orig": 0xAE402000,
+    ".ucb_swap_copy": 0xAE402800,
+    ".ucb_pflash_orig": 0xAE405800,
+    ".ucb_pflash_copy": 0xAE406000,
+    ".ucb_dflash_orig": 0xAE406800,
+    ".ucb_dflash_copy": 0xAE407000,
+    ".ucb_dbg_orig": 0xAE407800,
+    ".ucb_dbg_copy": 0xAE408000,
+}
 
 
 def _parse_elf32_checked(data: bytes, *, path: Path | None = None) -> elf32_util.Elf32:
@@ -166,12 +191,72 @@ def verify_bmhd_section(elf: elf32_util.Elf32, bmhd_sec: elf32_util.SectionHeade
     )
 
 
+def verify_ucb_block_section(elf: elf32_util.Elf32, sec: elf32_util.SectionHeader) -> None:
+    """Verify UCB_SWAP, UCB_PFLASH, UCB_DFLASH, or UCB_DBG section placement, CRC32, and lockout safety."""
+    is_tc4xx = elf.e_flags == EF_TRICORE_TC18
+    addr_map = TC4XX_UCB_SECTION_ADDRS if is_tc4xx else TC3XX_UCB_SECTION_ADDRS
+    expected_addr = addr_map[sec.name]
+    assert sec.sh_addr == expected_addr, (
+        f"{sec.name} placed at 0x{sec.sh_addr:08x}, expected silicon address 0x{expected_addr:08x}"
+    )
+    blob = elf.section_bytes(sec.name)
+    assert len(blob) == 512, f"{sec.name} must be 512 bytes, got {len(blob)}"
+
+    pw = struct.unpack_from("<8I", blob, 0x100)
+    pw_nonzero = any(w != 0 for w in pw)
+    sal = struct.unpack_from("<I", blob, 0x120)[0] if is_tc4xx else 0
+    if is_tc4xx:
+        assert sal == expected_addr, (
+            f"TC4xx {sec.name} SAL (0x{sal:08x}) != section address (0x{expected_addr:08x})"
+        )
+
+    crc, crc_n, confirmation = struct.unpack_from("<III", blob, 0x1E8)
+    assert confirmation in BMHD_CONFIRMATION_CODES, (
+        f"{sec.name} invalid confirmation code: 0x{confirmation:08x}"
+    )
+    if confirmation == CONFIRMATION_CONFIRMED:
+        assert pw_nonzero, f"{sec.name} is CONFIRMED with an all-zero password (permanent lockout risk)"
+
+    if sec.name.startswith(".ucb_swap_"):
+        entries_raw = struct.unpack_from("<64I", blob, 0x000)
+        crc_words = (sal, *entries_raw, *pw)
+        markerl, markerh, confl, confh = entries_raw[0:4]
+        assert markerl in SWAP_MARKERS, f"{sec.name} invalid entry 0 markerl: 0x{markerl:08x}"
+        assert markerh == expected_addr, (
+            f"{sec.name} entry 0 markerh (0x{markerh:08x}) != 0x{expected_addr:08x}"
+        )
+        assert confl in BMHD_CONFIRMATION_CODES, f"{sec.name} entry 0 invalid confirmationl: 0x{confl:08x}"
+        assert confh == expected_addr + 8, (
+            f"{sec.name} entry 0 confirmationh (0x{confh:08x}) != 0x{expected_addr + 8:08x}"
+        )
+    elif sec.name.startswith(".ucb_pflash_"):
+        procon = struct.unpack_from("<8I", blob, 0x000)
+        crc_words = (sal, *procon, *pw)
+    elif sec.name.startswith(".ucb_dflash_"):
+        procond, proconhsmcfg = struct.unpack_from("<2I", blob, 0x000)
+        crc_words = (sal, procond, proconhsmcfg, *pw)
+    elif sec.name.startswith(".ucb_dbg_"):
+        (procondbg,) = struct.unpack_from("<I", blob, 0x000)
+        if (procondbg & 1) != 0:
+            assert pw_nonzero, f"{sec.name} enables OCDSDIS debug lock with an all-zero password"
+        crc_words = (sal, procondbg, *pw)
+    else:
+        raise AssertionError(f"Unsupported UCB section: {sec.name}")
+
+    expected_crc = zlib.crc32(struct.pack(f"<{len(crc_words)}I", *crc_words)) & 0xFFFFFFFF
+    expected_inv = (~expected_crc) & 0xFFFFFFFF
+    assert crc == expected_crc, f"{sec.name} CRC32 mismatch: got 0x{crc:08x}, expected 0x{expected_crc:08x}"
+    assert crc_n == expected_inv, (
+        f"{sec.name} inverted CRC32 mismatch: got 0x{crc_n:08x}, expected 0x{expected_inv:08x}"
+    )
+
+
 def verify_monotonic_pflash_sections(shdrs: list[elf32_util.SectionHeader]) -> None:
     """Verify allocated PFLASH sections have monotonically non-decreasing addresses and .traptab_tc0 < .inttab_tc0."""
     pflash_secs = [
         sh
         for sh in shdrs
-        if sh.name and (sh.sh_flags & SHF_ALLOC) and (0x80000000 <= sh.sh_addr < 0x80400000)
+        if sh.name and (sh.sh_flags & SHF_ALLOC) and (0x80000000 <= sh.sh_addr < 0x81000000)
     ]
     prev_name = ""
     prev_addr = -1
@@ -237,6 +322,11 @@ def verify_flash_elf(
         verify_bmhd_section(elf, secs[".bmhd_0"])
     elif require_bmhd:
         raise AssertionError("Missing required non-empty .bmhd_0 section in UCB memory")
+
+    ucb_map = TC4XX_UCB_SECTION_ADDRS if is_tc4xx else TC3XX_UCB_SECTION_ADDRS
+    for ucb_name in ucb_map:
+        if ucb_name in secs and secs[ucb_name].sh_size > 0:
+            verify_ucb_block_section(elf, secs[ucb_name])
 
     # 2. Verify required sections exist, are non-empty, 4-byte aligned, and placed in expected regions.
     for name in COPY_SECTIONS + CLEAR_SECTIONS + (".clear_sec", ".copy_sec", ".csa"):
@@ -841,6 +931,72 @@ def run_self_test() -> None:
             pass
         else:
             raise AssertionError("Self-test failed to reject tampered LSL CRC slot")
+
+        # 4. Extended UCB_SWAP / UCB_PFLASH / UCB_DFLASH / UCB_DBG verification
+        for is_tc4xx in (False, True):
+            addr_map = TC4XX_UCB_SECTION_ADDRS if is_tc4xx else TC3XX_UCB_SECTION_ADDRS
+            for sec_name, ucb_addr in addr_map.items():
+                blob = bytearray(512)
+                sal = ucb_addr if is_tc4xx else 0
+                pw = (1, 2, 3, 4, 5, 6, 7, 8)
+                struct.pack_into("<8I", blob, 0x100, *pw)
+                if is_tc4xx:
+                    struct.pack_into("<I", blob, 0x120, sal)
+                if sec_name.startswith(".ucb_swap_"):
+                    struct.pack_into("<4I", blob, 0x000, 0x55, ucb_addr, CONFIRMATION_UNLOCKED, ucb_addr + 8)
+                    crc_words = (sal, *struct.unpack_from("<64I", blob, 0x000), *pw)
+                elif sec_name.startswith(".ucb_pflash_"):
+                    crc_words = (sal, *struct.unpack_from("<8I", blob, 0x000), *pw)
+                elif sec_name.startswith(".ucb_dflash_"):
+                    crc_words = (sal, *struct.unpack_from("<2I", blob, 0x000), *pw)
+                else:
+                    crc_words = (sal, *struct.unpack_from("<1I", blob, 0x000), *pw)
+                crc = zlib.crc32(struct.pack(f"<{len(crc_words)}I", *crc_words)) & 0xFFFFFFFF
+                struct.pack_into("<III", blob, 0x1E8, crc, (~crc) & 0xFFFFFFFF, CONFIRMATION_UNLOCKED)
+
+                # Build minimal single-section ELF to test verify_ucb_block_section directly
+                shstrtab = b"\0" + sec_name.encode() + b"\0.shstrtab\0"
+                off_blob = 52
+                off_str = off_blob + 512
+                off_shdr = off_str + len(shstrtab)
+                ehdr = struct.pack(
+                    "<16sHHIIIIIHHHHHH",
+                    b"\x7fELF\x01\x01\x01" + b"\x00" * 9,
+                    2,
+                    44,
+                    1,
+                    0x80000000,
+                    0,
+                    off_shdr,
+                    EF_TRICORE_TC18 if is_tc4xx else EF_TRICORE_TC162,
+                    52,
+                    32,
+                    0,
+                    40,
+                    3,
+                    2,
+                )
+                shdrs = b"".join(
+                    [
+                        struct.pack("<IIIIIIIIII", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                        struct.pack("<IIIIIIIIII", 1, 1, SHF_ALLOC, ucb_addr, off_blob, 512, 0, 0, 4, 0),
+                        struct.pack("<IIIIIIIIII", 1 + len(sec_name) + 1, 3, 0, 0, off_str, len(shstrtab), 0, 0, 1, 0),
+                    ]
+                )
+                ucb_elf = _parse_elf32_checked(ehdr + bytes(blob) + shstrtab + shdrs)
+                sec_hdr = ucb_elf.section_headers()[1]
+                verify_ucb_block_section(ucb_elf, sec_hdr)
+
+                # Corrupt CRC and ensure rejection
+                bad_blob = bytearray(blob)
+                bad_blob[0x1E8] ^= 1
+                bad_elf = _parse_elf32_checked(ehdr + bytes(bad_blob) + shstrtab + shdrs)
+                try:
+                    verify_ucb_block_section(bad_elf, bad_elf.section_headers()[1])
+                except AssertionError:
+                    pass
+                else:
+                    raise AssertionError(f"Self-test failed to reject corrupted CRC for {sec_name}")
 
     print("verify-tricore-flash-elf.py --self-test PASS")
 

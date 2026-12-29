@@ -9,6 +9,7 @@
 MEMORY
 {
   CFLASH       (rx)  : ORIGIN = 0x00000000, LENGTH = 6M
+  DFLASH       (rx)  : ORIGIN = 0xFF200000, LENGTH = 192K
   OPBT_AREA    (rx)  : ORIGIN = 0xFF320080, LENGTH = 32
   LOCAL_RAM    (rwx) : ORIGIN = 0xFDE00000, LENGTH = 64K
   PE0_LRAM     (rwx) : ORIGIN = 0xFDC00000, LENGTH = 64K
@@ -43,6 +44,12 @@ SECTIONS
   {
     KEEP(*(.opbt .option_bytes))
   } > OPBT_AREA
+
+  /* Data Flash / EEPROM emulation region */
+  .dflash : ALIGN(4)
+  {
+    KEEP(*(.dflash .dflash.*))
+  } > DFLASH
 
   .vectortable 0x00000000 : ALIGN(512)
   {
@@ -153,6 +160,16 @@ SECTIONS
     . = ALIGN(4);
     __TDATA_END = .;
   } > LOCAL_RAM
+
+  /* RAM-resident code (e.g. FACI Flash P/E routines) executed from LOCAL_RAM */
+  .ram_code : ALIGN(4)
+  {
+    __RAM_CODE_BEGIN = .;
+    *(.ram_code .ram_code.*)
+    . = ALIGN(4);
+    __RAM_CODE_END = .;
+  } > LOCAL_RAM AT > CFLASH
+  __RAM_CODE_LMA = LOADADDR(.ram_code);
 
   .data : ALIGN(4)
   {

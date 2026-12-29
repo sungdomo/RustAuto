@@ -10,8 +10,23 @@
       "memory_groups": [
         [
           ["PFLASH0", "(rx)", "0x80000000", "3M"],
+          ["PFLASH1", "(rx)", "0x80300000", "3M"],
+          ["PFLASH2", "(rx)", "0x80600000", "3M"],
+          ["PFLASH3", "(rx)", "0x80900000", "3M"],
+          ["PFLASH4", "(rx)", "0x80C00000", "3M"],
+          ["PFLASH5", "(rx)", "0x80F00000", "1M"],
+          ["DFLASH0", "(rx)", "0xAF000000", "1M"],
+          ["DFLASH1", "(rx)", "0xAFC00000", "128K"],
           ["UCB_BMHD0_ORIG", "(rx)", "0xAF400000", "512"],
-          ["UCB_BMHD0_COPY", "(rx)", "0xAF401000", "512"]
+          ["UCB_BMHD0_COPY", "(rx)", "0xAF401000", "512"],
+          ["UCB_PFLASH_ORIG", "(rx)", "0xAF402000", "512"],
+          ["UCB_DFLASH_ORIG", "(rx)", "0xAF402200", "512"],
+          ["UCB_DBG_ORIG", "(rx)", "0xAF402400", "512"],
+          ["UCB_SWAP_ORIG", "(rx)", "0xAF402E00", "512"],
+          ["UCB_PFLASH_COPY", "(rx)", "0xAF403000", "512"],
+          ["UCB_DFLASH_COPY", "(rx)", "0xAF403200", "512"],
+          ["UCB_DBG_COPY", "(rx)", "0xAF403400", "512"],
+          ["UCB_SWAP_COPY", "(rx)", "0xAF403E00", "512"]
         ],
         [
           ["PSPR0", "(rwx)", "0x70100000", "64K"],
@@ -58,8 +73,21 @@
       "memory_groups": [
         [
           ["PFLASH0", "(rx)", "0x80000000", "4M"],
+          ["PFLASH1", "(rx)", "0x80400000", "4M"],
+          ["PFLASH2", "(rx)", "0x80800000", "4M"],
+          ["PFLASH3", "(rx)", "0x80C00000", "4M"],
+          ["DFLASH0", "(rx)", "0xAE000000", "1M"],
+          ["DFLASH1", "(rx)", "0xAE800000", "128K"],
+          ["UCB_SWAP_ORIG", "(rx)", "0xAE402000", "2K"],
+          ["UCB_SWAP_COPY", "(rx)", "0xAE402800", "2K"],
           ["UCB_BMHD0_ORIG", "(rx)", "0xAE404800", "2K"],
-          ["UCB_BMHD0_COPY", "(rx)", "0xAE405000", "2K"]
+          ["UCB_BMHD0_COPY", "(rx)", "0xAE405000", "2K"],
+          ["UCB_PFLASH_ORIG", "(rx)", "0xAE405800", "2K"],
+          ["UCB_PFLASH_COPY", "(rx)", "0xAE406000", "2K"],
+          ["UCB_DFLASH_ORIG", "(rx)", "0xAE406800", "2K"],
+          ["UCB_DFLASH_COPY", "(rx)", "0xAE407000", "2K"],
+          ["UCB_DBG_ORIG", "(rx)", "0xAE407800", "2K"],
+          ["UCB_DBG_COPY", "(rx)", "0xAE408000", "2K"]
         ],
         [
           ["PSPR0", "(rwx)", "0x70100000", "64K"],
@@ -106,8 +134,23 @@
       "memory_groups": [
         [
           ["PFLASH0", "(rx)", "0x80000000", "3M"],
+          ["PFLASH1", "(rx)", "0x80300000", "3M"],
+          ["PFLASH2", "(rx)", "0x80600000", "3M"],
+          ["PFLASH3", "(rx)", "0x80900000", "3M"],
+          ["PFLASH4", "(rx)", "0x80C00000", "3M"],
+          ["PFLASH5", "(rx)", "0x80F00000", "1M"],
+          ["DFLASH0", "(rx)", "0xAF000000", "1M"],
+          ["DFLASH1", "(rx)", "0xAFC00000", "128K"],
           ["UCB_BMHD0_ORIG", "(rx)", "0xAF400000", "512"],
-          ["UCB_BMHD0_COPY", "(rx)", "0xAF401000", "512"]
+          ["UCB_BMHD0_COPY", "(rx)", "0xAF401000", "512"],
+          ["UCB_PFLASH_ORIG", "(rx)", "0xAF402000", "512"],
+          ["UCB_DFLASH_ORIG", "(rx)", "0xAF402200", "512"],
+          ["UCB_DBG_ORIG", "(rx)", "0xAF402400", "512"],
+          ["UCB_SWAP_ORIG", "(rx)", "0xAF402E00", "512"],
+          ["UCB_PFLASH_COPY", "(rx)", "0xAF403000", "512"],
+          ["UCB_DFLASH_COPY", "(rx)", "0xAF403200", "512"],
+          ["UCB_DBG_COPY", "(rx)", "0xAF403400", "512"],
+          ["UCB_SWAP_COPY", "(rx)", "0xAF403E00", "512"]
         ],
         [
           ["DSPR0", "(rwx)", "0x70000000", "240K"],
@@ -161,8 +204,23 @@
       "memory_groups": [
         [
           ["PFLASH00", "(rx)", "0x80000000", "2M"],
+          ["PFLASH01", "(rx)", "0x80200000", "2M"],
+          ["PFLASH10", "(rx)", "0x80400000", "2M"],
+          ["PFLASH11", "(rx)", "0x80600000", "2M"],
+          ["PFLASH20", "(rx)", "0x80800000", "2M"],
+          ["PFLASH21", "(rx)", "0x80A00000", "2M"],
+          ["DFLASH0", "(rx)", "0xAE000000", "1M"],
+          ["DFLASH1", "(rx)", "0xAE800000", "128K"],
+          ["UCB_SWAP_ORIG", "(rx)", "0xAE402000", "2K"],
+          ["UCB_SWAP_COPY", "(rx)", "0xAE402800", "2K"],
           ["UCB_BMHD0_ORIG", "(rx)", "0xAE404800", "2K"],
-          ["UCB_BMHD0_COPY", "(rx)", "0xAE405000", "2K"]
+          ["UCB_BMHD0_COPY", "(rx)", "0xAE405000", "2K"],
+          ["UCB_PFLASH_ORIG", "(rx)", "0xAE405800", "2K"],
+          ["UCB_PFLASH_COPY", "(rx)", "0xAE406000", "2K"],
+          ["UCB_DFLASH_ORIG", "(rx)", "0xAE406800", "2K"],
+          ["UCB_DFLASH_COPY", "(rx)", "0xAE407000", "2K"],
+          ["UCB_DBG_ORIG", "(rx)", "0xAE407800", "2K"],
+          ["UCB_DBG_COPY", "(rx)", "0xAE408000", "2K"]
         ],
         [
           ["DSPR0", "(rwx)", "0x70000000", "240K"],

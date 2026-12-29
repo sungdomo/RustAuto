@@ -33,10 +33,24 @@
 //! ```
 
 pub mod rh850;
+pub mod ucb;
 
 pub use rh850::{
-    OPBT_DEFAULT_WORDS, OPBT0_DEFAULT, OPBT0_OCD_ENABLE_BIT, RH850_OPBT_ORIGIN, RH850_OPBT_SECTION,
-    RH850_OPBT_SIZE, RH850_OPBT_WORD_COUNT, Rh850OptionBytes,
+    ClockStartup, DualMapMode, LockstepMode, OPBT_DEFAULT_WORDS, OPBT0_DEFAULT,
+    OPBT0_OCD_ENABLE_BIT, RH850_OPBT_ORIGIN, RH850_OPBT_SECTION, RH850_OPBT_SIZE,
+    RH850_OPBT_WORD_COUNT, Rh850Bank, Rh850OptionBytes, Rh850OptionBytesBuilder, SecurityId,
+    WatchdogAutoStart,
+};
+pub use ucb::{
+    PROCON_RPRO_BIT, PROCOND_DFLASH0_WPRO_BIT, PROCOND_DFLASH1_WPRO_BIT, PROCONDBG_OCDSDIS_BIT,
+    SWAP_MARKER_BANK_A, SWAP_MARKER_BANK_B, SwapBank, SwapMarkerEntry, TC3XX_UCB_DBG_COPY,
+    TC3XX_UCB_DBG_ORIG, TC3XX_UCB_DFLASH_COPY, TC3XX_UCB_DFLASH_ORIG, TC3XX_UCB_PFLASH_COPY,
+    TC3XX_UCB_PFLASH_ORIG, TC3XX_UCB_SWAP_COPY, TC3XX_UCB_SWAP_ORIG, TC4XX_UCB_DBG_COPY,
+    TC4XX_UCB_DBG_ORIG, TC4XX_UCB_DFLASH_COPY, TC4XX_UCB_DFLASH_ORIG, TC4XX_UCB_PFLASH_COPY,
+    TC4XX_UCB_PFLASH_ORIG, TC4XX_UCB_SWAP_COPY, TC4XX_UCB_SWAP_ORIG, Tc3xxUcbDbg, Tc3xxUcbDflash,
+    Tc3xxUcbPflash, Tc3xxUcbSwap, Tc4xxUcbDbg, Tc4xxUcbDflash, Tc4xxUcbPflash, Tc4xxUcbSwap,
+    UCB_SIZE, UCB_SWAP_ENTRY_COUNT, UcbConfirmation, crc32_u32_words, crc32_with_inverse,
+    is_password_nonzero,
 };
 
 /// Magic Boot Mode Header identifier (`0xB359`) required by AURIX BootROM.
@@ -482,5 +496,169 @@ mod tests {
         let mut bad_conf = Tc4xxBmhd::new_orig(BMI_TC4XX_DEFAULT, 0x8000_0000);
         bad_conf.confirmation = 0xDEAD_BEEF;
         assert!(!bad_conf.verify());
+    }
+
+    #[test]
+    fn tc3xx_and_tc4xx_ucb_swap_layout_crc_and_confirmation_guards() {
+        assert_eq!(size_of::<Tc3xxUcbSwap>(), UCB_SIZE);
+        assert_eq!(offset_of!(Tc3xxUcbSwap, entries), 0x000);
+        assert_eq!(offset_of!(Tc3xxUcbSwap, pw), 0x100);
+        assert_eq!(offset_of!(Tc3xxUcbSwap, crc), 0x1E8);
+        assert_eq!(offset_of!(Tc3xxUcbSwap, crc_n), 0x1EC);
+        assert_eq!(offset_of!(Tc3xxUcbSwap, confirmation), 0x1F0);
+
+        assert_eq!(size_of::<Tc4xxUcbSwap>(), UCB_SIZE);
+        assert_eq!(offset_of!(Tc4xxUcbSwap, entries), 0x000);
+        assert_eq!(offset_of!(Tc4xxUcbSwap, pw), 0x100);
+        assert_eq!(offset_of!(Tc4xxUcbSwap, sal), 0x120);
+        assert_eq!(offset_of!(Tc4xxUcbSwap, crc), 0x1E8);
+        assert_eq!(offset_of!(Tc4xxUcbSwap, crc_n), 0x1EC);
+        assert_eq!(offset_of!(Tc4xxUcbSwap, confirmation), 0x1F0);
+
+        const TC3_ORIG: Tc3xxUcbSwap = Tc3xxUcbSwap::new_orig(SwapBank::BankA);
+        const TC3_COPY: Tc3xxUcbSwap = Tc3xxUcbSwap::new_copy(SwapBank::BankB);
+        assert!(TC3_ORIG.verify(TC3XX_UCB_SWAP_ORIG));
+        assert!(TC3_ORIG.verify_dev_safe(TC3XX_UCB_SWAP_ORIG));
+        assert!(!TC3_ORIG.verify(TC3XX_UCB_SWAP_COPY));
+        assert!(TC3_COPY.verify(TC3XX_UCB_SWAP_COPY));
+        assert_eq!(TC3_ORIG.entries[0].markerl, SWAP_MARKER_BANK_A);
+        assert_eq!(TC3_ORIG.entries[0].markerh, TC3XX_UCB_SWAP_ORIG);
+        assert_eq!(TC3_ORIG.entries[0].confirmationh, TC3XX_UCB_SWAP_ORIG + 8);
+        assert_eq!(TC3_COPY.entries[0].markerl, SWAP_MARKER_BANK_B);
+        assert_eq!(TC3_ORIG.crc ^ TC3_ORIG.crc_n, 0xFFFF_FFFF);
+
+        let raw = TC3_ORIG.to_bytes();
+        assert_eq!(
+            u32::from_le_bytes([raw[0x1E8], raw[0x1E9], raw[0x1EA], raw[0x1EB]]),
+            TC3_ORIG.crc
+        );
+        assert_eq!(
+            u32::from_le_bytes([raw[0x1F0], raw[0x1F1], raw[0x1F2], raw[0x1F3]]),
+            CONFIRMATION_UNLOCKED
+        );
+
+        let pw = [1, 2, 3, 4, 5, 6, 7, 8];
+        let tc3_prod = Tc3xxUcbSwap::new_orig(SwapBank::BankB)
+            .with_password(pw)
+            .confirm_production();
+        assert!(tc3_prod.verify(TC3XX_UCB_SWAP_ORIG));
+        assert!(!tc3_prod.verify_dev_safe(TC3XX_UCB_SWAP_ORIG));
+        assert_eq!(tc3_prod.confirmation, CONFIRMATION_CONFIRMED);
+        assert_eq!(tc3_prod.entries[0].confirmationl, CONFIRMATION_CONFIRMED);
+
+        // Tampered confirmation without password must be rejected.
+        let mut bad = TC3_ORIG;
+        bad.confirmation = CONFIRMATION_CONFIRMED;
+        assert!(!bad.verify(TC3XX_UCB_SWAP_ORIG));
+
+        const TC4_ORIG: Tc4xxUcbSwap = Tc4xxUcbSwap::new_orig(SwapBank::BankA);
+        const TC4_COPY: Tc4xxUcbSwap = Tc4xxUcbSwap::new_copy(SwapBank::BankA);
+        assert!(TC4_ORIG.verify());
+        assert!(TC4_ORIG.verify_dev_safe());
+        assert!(TC4_COPY.verify());
+        assert_ne!(TC4_ORIG.crc, TC4_COPY.crc);
+        assert_eq!(TC4_ORIG.sal, TC4XX_UCB_SWAP_ORIG);
+        assert_eq!(TC4_COPY.sal, TC4XX_UCB_SWAP_COPY);
+    }
+
+    #[test]
+    fn tc3xx_and_tc4xx_ucb_pflash_dflash_and_dbg_layouts_and_guards() {
+        assert_eq!(size_of::<Tc3xxUcbPflash>(), UCB_SIZE);
+        assert_eq!(offset_of!(Tc3xxUcbPflash, proconp), 0x000);
+        assert_eq!(offset_of!(Tc3xxUcbPflash, proconotp), 0x018);
+        assert_eq!(offset_of!(Tc3xxUcbPflash, proconwop), 0x01C);
+        assert_eq!(offset_of!(Tc3xxUcbPflash, pw), 0x100);
+        assert_eq!(offset_of!(Tc3xxUcbPflash, crc), 0x1E8);
+        assert_eq!(offset_of!(Tc3xxUcbPflash, confirmation), 0x1F0);
+
+        assert_eq!(size_of::<Tc4xxUcbPflash>(), UCB_SIZE);
+        assert_eq!(offset_of!(Tc4xxUcbPflash, sal), 0x120);
+        assert_eq!(offset_of!(Tc4xxUcbPflash, confirmation), 0x1F0);
+
+        assert_eq!(size_of::<Tc3xxUcbDflash>(), UCB_SIZE);
+        assert_eq!(offset_of!(Tc3xxUcbDflash, procond), 0x000);
+        assert_eq!(offset_of!(Tc3xxUcbDflash, proconhsmcfg), 0x004);
+        assert_eq!(offset_of!(Tc3xxUcbDflash, pw), 0x100);
+        assert_eq!(offset_of!(Tc3xxUcbDflash, confirmation), 0x1F0);
+
+        assert_eq!(size_of::<Tc4xxUcbDflash>(), UCB_SIZE);
+        assert_eq!(offset_of!(Tc4xxUcbDflash, sal), 0x120);
+
+        assert_eq!(size_of::<Tc3xxUcbDbg>(), UCB_SIZE);
+        assert_eq!(offset_of!(Tc3xxUcbDbg, procondbg), 0x000);
+        assert_eq!(offset_of!(Tc3xxUcbDbg, pw), 0x100);
+        assert_eq!(offset_of!(Tc3xxUcbDbg, confirmation), 0x1F0);
+
+        assert_eq!(size_of::<Tc4xxUcbDbg>(), UCB_SIZE);
+        assert_eq!(offset_of!(Tc4xxUcbDbg, sal), 0x120);
+
+        let pw = [0xA5A5_0001, 2, 3, 4, 5, 6, 7, 8];
+
+        // UCB_PFLASH defaults unlocked & dev-safe.
+        const PF3: Tc3xxUcbPflash = Tc3xxUcbPflash::new_unlocked();
+        assert!(PF3.verify());
+        assert!(PF3.verify_dev_safe());
+        let pf3_prod = PF3
+            .with_bank_write_protect(0, 0x0000_000F)
+            .with_password(pw)
+            .confirm_production();
+        assert!(pf3_prod.verify());
+        assert!(!pf3_prod.verify_dev_safe());
+
+        const PF4: Tc4xxUcbPflash = Tc4xxUcbPflash::new_orig();
+        assert!(PF4.verify());
+        assert!(PF4.verify_dev_safe());
+        let pf4_copy = Tc4xxUcbPflash::new_copy()
+            .with_bank_write_protect(1, 0x00FF)
+            .with_password(pw)
+            .confirm_production();
+        assert!(pf4_copy.verify());
+        assert!(!pf4_copy.verify_dev_safe());
+
+        // UCB_DFLASH defaults unlocked & dev-safe.
+        const DF3: Tc3xxUcbDflash = Tc3xxUcbDflash::new_unlocked();
+        assert!(DF3.verify());
+        assert!(DF3.verify_dev_safe());
+        let df3_prod = DF3
+            .with_procond(PROCOND_DFLASH0_WPRO_BIT)
+            .with_password(pw)
+            .confirm_production();
+        assert!(df3_prod.verify());
+        assert!(!df3_prod.verify_dev_safe());
+
+        const DF4: Tc4xxUcbDflash = Tc4xxUcbDflash::new_orig();
+        assert!(DF4.verify_dev_safe());
+
+        // UCB_DBG defaults unlocked with OCD enabled; locking requires password.
+        const DBG3: Tc3xxUcbDbg = Tc3xxUcbDbg::new_unlocked();
+        assert!(DBG3.verify());
+        assert!(DBG3.verify_dev_safe());
+        assert!(!DBG3.is_debug_locked());
+
+        let dbg3_locked = DBG3.with_debug_lock_and_password(pw).confirm_production();
+        assert!(dbg3_locked.verify());
+        assert!(!dbg3_locked.verify_dev_safe());
+        assert!(dbg3_locked.is_debug_locked());
+
+        // Manually setting OCDSDIS without a password must fail verification.
+        let mut bad_dbg = Tc4xxUcbDbg::new_orig();
+        bad_dbg.procondbg = PROCONDBG_OCDSDIS_BIT;
+        assert!(!bad_dbg.verify());
+
+        let (crc, crc_n) = crc32_with_inverse(b"123456789");
+        assert_eq!(crc, 0xCBF4_3926);
+        assert_eq!(crc_n, !0xCBF4_3926);
+    }
+
+    #[test]
+    #[should_panic(expected = "all-zero password")]
+    fn ucb_dbg_rejects_zero_password_lock() {
+        let _ = Tc3xxUcbDbg::new_unlocked().with_debug_lock_and_password([0u32; 8]);
+    }
+
+    #[test]
+    #[should_panic(expected = "all-zero password")]
+    fn ucb_swap_rejects_confirm_without_password() {
+        let _ = Tc4xxUcbSwap::new_orig(SwapBank::BankB).confirm_production();
     }
 }

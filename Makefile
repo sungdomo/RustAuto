@@ -297,6 +297,7 @@ test: test-c-runtime-host test-python-host ## Run host C runtime, Python unit, C
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) test --workspace
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) test --manifest-path crates/rustauto-atomic64/Cargo.toml
 	python3 scripts/verify-tricore-flash-elf.py --self-test
+	python3 scripts/verify-rh850-flash-elf.py --self-test
 	python3 scripts/test_cli_contracts.py
 	python3 scripts/test_ci_cache_stamps.py
 	python3 scripts/test-startup-parity.py --static-only

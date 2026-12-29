@@ -14,30 +14,45 @@
 
 MEMORY
 {
-  PFLASH00       (rx)  : ORIGIN = 0x80000000, LENGTH = 2M
-  UCB_BMHD0_ORIG (rx)  : ORIGIN = 0xAE404800, LENGTH = 2K
-  UCB_BMHD0_COPY (rx)  : ORIGIN = 0xAE405000, LENGTH = 2K
+  PFLASH00         (rx)  : ORIGIN = 0x80000000, LENGTH = 2M
+  PFLASH01         (rx)  : ORIGIN = 0x80200000, LENGTH = 2M
+  PFLASH10         (rx)  : ORIGIN = 0x80400000, LENGTH = 2M
+  PFLASH11         (rx)  : ORIGIN = 0x80600000, LENGTH = 2M
+  PFLASH20         (rx)  : ORIGIN = 0x80800000, LENGTH = 2M
+  PFLASH21         (rx)  : ORIGIN = 0x80A00000, LENGTH = 2M
+  DFLASH0          (rx)  : ORIGIN = 0xAE000000, LENGTH = 1M
+  DFLASH1          (rx)  : ORIGIN = 0xAE800000, LENGTH = 128K
+  UCB_SWAP_ORIG    (rx)  : ORIGIN = 0xAE402000, LENGTH = 2K
+  UCB_SWAP_COPY    (rx)  : ORIGIN = 0xAE402800, LENGTH = 2K
+  UCB_BMHD0_ORIG   (rx)  : ORIGIN = 0xAE404800, LENGTH = 2K
+  UCB_BMHD0_COPY   (rx)  : ORIGIN = 0xAE405000, LENGTH = 2K
+  UCB_PFLASH_ORIG  (rx)  : ORIGIN = 0xAE405800, LENGTH = 2K
+  UCB_PFLASH_COPY  (rx)  : ORIGIN = 0xAE406000, LENGTH = 2K
+  UCB_DFLASH_ORIG  (rx)  : ORIGIN = 0xAE406800, LENGTH = 2K
+  UCB_DFLASH_COPY  (rx)  : ORIGIN = 0xAE407000, LENGTH = 2K
+  UCB_DBG_ORIG     (rx)  : ORIGIN = 0xAE407800, LENGTH = 2K
+  UCB_DBG_COPY     (rx)  : ORIGIN = 0xAE408000, LENGTH = 2K
 
-  DSPR0          (rwx) : ORIGIN = 0x70000000, LENGTH = 240K
-  DSPR1          (rwx) : ORIGIN = 0x60000000, LENGTH = 240K
-  DSPR2          (rwx) : ORIGIN = 0x50000000, LENGTH = 240K
-  DSPR3          (rwx) : ORIGIN = 0x40000000, LENGTH = 240K
-  DSPR4          (rwx) : ORIGIN = 0x30000000, LENGTH = 240K
-  DSPR5          (rwx) : ORIGIN = 0x20000000, LENGTH = 240K
+  DSPR0            (rwx) : ORIGIN = 0x70000000, LENGTH = 240K
+  DSPR1            (rwx) : ORIGIN = 0x60000000, LENGTH = 240K
+  DSPR2            (rwx) : ORIGIN = 0x50000000, LENGTH = 240K
+  DSPR3            (rwx) : ORIGIN = 0x40000000, LENGTH = 240K
+  DSPR4            (rwx) : ORIGIN = 0x30000000, LENGTH = 240K
+  DSPR5            (rwx) : ORIGIN = 0x20000000, LENGTH = 240K
 
-  PSPR0          (rwx) : ORIGIN = 0x70100000, LENGTH = 64K
-  PSPR1          (rwx) : ORIGIN = 0x60100000, LENGTH = 64K
-  PSPR2          (rwx) : ORIGIN = 0x50100000, LENGTH = 64K
-  PSPR3          (rwx) : ORIGIN = 0x40100000, LENGTH = 64K
-  PSPR4          (rwx) : ORIGIN = 0x30100000, LENGTH = 64K
-  PSPR5          (rwx) : ORIGIN = 0x20100000, LENGTH = 64K
+  PSPR0            (rwx) : ORIGIN = 0x70100000, LENGTH = 64K
+  PSPR1            (rwx) : ORIGIN = 0x60100000, LENGTH = 64K
+  PSPR2            (rwx) : ORIGIN = 0x50100000, LENGTH = 64K
+  PSPR3            (rwx) : ORIGIN = 0x40100000, LENGTH = 64K
+  PSPR4            (rwx) : ORIGIN = 0x30100000, LENGTH = 64K
+  PSPR5            (rwx) : ORIGIN = 0x20100000, LENGTH = 64K
 
-  DLMU0          (rwx) : ORIGIN = 0x90000000, LENGTH = 512K
-  DLMU1          (rwx) : ORIGIN = 0x90080000, LENGTH = 512K
-  DLMU2          (rwx) : ORIGIN = 0x90100000, LENGTH = 512K
-  DLMU3          (rwx) : ORIGIN = 0x90180000, LENGTH = 512K
-  DLMU4          (rwx) : ORIGIN = 0x90200000, LENGTH = 512K
-  DLMU5          (rwx) : ORIGIN = 0x90280000, LENGTH = 512K
+  DLMU0            (rwx) : ORIGIN = 0x90000000, LENGTH = 512K
+  DLMU1            (rwx) : ORIGIN = 0x90080000, LENGTH = 512K
+  DLMU2            (rwx) : ORIGIN = 0x90100000, LENGTH = 512K
+  DLMU3            (rwx) : ORIGIN = 0x90180000, LENGTH = 512K
+  DLMU4            (rwx) : ORIGIN = 0x90200000, LENGTH = 512K
+  DLMU5            (rwx) : ORIGIN = 0x90280000, LENGTH = 512K
 }
 
 ENTRY(_start)
@@ -77,6 +92,56 @@ SECTIONS
   {
     KEEP(*(.bmhd_0_copy))
   } > UCB_BMHD0_COPY
+
+  .ucb_swap_orig : ALIGN(4)
+  {
+    KEEP(*(.ucb_swap_orig))
+  } > UCB_SWAP_ORIG
+
+  .ucb_swap_copy : ALIGN(4)
+  {
+    KEEP(*(.ucb_swap_copy))
+  } > UCB_SWAP_COPY
+
+  .ucb_pflash_orig : ALIGN(4)
+  {
+    KEEP(*(.ucb_pflash_orig))
+  } > UCB_PFLASH_ORIG
+
+  .ucb_pflash_copy : ALIGN(4)
+  {
+    KEEP(*(.ucb_pflash_copy))
+  } > UCB_PFLASH_COPY
+
+  .ucb_dflash_orig : ALIGN(4)
+  {
+    KEEP(*(.ucb_dflash_orig))
+  } > UCB_DFLASH_ORIG
+
+  .ucb_dflash_copy : ALIGN(4)
+  {
+    KEEP(*(.ucb_dflash_copy))
+  } > UCB_DFLASH_COPY
+
+  .ucb_dbg_orig : ALIGN(4)
+  {
+    KEEP(*(.ucb_dbg_orig))
+  } > UCB_DBG_ORIG
+
+  .ucb_dbg_copy : ALIGN(4)
+  {
+    KEEP(*(.ucb_dbg_copy))
+  } > UCB_DBG_COPY
+
+  .dflash0 : ALIGN(8)
+  {
+    KEEP(*(.dflash0 .dflash0.*))
+  } > DFLASH0
+
+  .dflash1 : ALIGN(8)
+  {
+    KEEP(*(.dflash1 .dflash1.*))
+  } > DFLASH1
 
   .traptab_tc0 : ALIGN(256)
   {

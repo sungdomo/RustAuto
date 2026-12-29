@@ -13,6 +13,7 @@
 
 pub mod bringup;
 pub mod clock;
+pub mod flash;
 pub mod intc;
 pub mod smp;
 pub mod watchdog;

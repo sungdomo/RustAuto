@@ -43,6 +43,56 @@ SECTIONS
     KEEP(*(.bmhd_0_copy))
   } > UCB_BMHD0_COPY
 
+  .ucb_swap_orig : ALIGN(4)
+  {
+    KEEP(*(.ucb_swap_orig))
+  } > UCB_SWAP_ORIG
+
+  .ucb_swap_copy : ALIGN(4)
+  {
+    KEEP(*(.ucb_swap_copy))
+  } > UCB_SWAP_COPY
+
+  .ucb_pflash_orig : ALIGN(4)
+  {
+    KEEP(*(.ucb_pflash_orig))
+  } > UCB_PFLASH_ORIG
+
+  .ucb_pflash_copy : ALIGN(4)
+  {
+    KEEP(*(.ucb_pflash_copy))
+  } > UCB_PFLASH_COPY
+
+  .ucb_dflash_orig : ALIGN(4)
+  {
+    KEEP(*(.ucb_dflash_orig))
+  } > UCB_DFLASH_ORIG
+
+  .ucb_dflash_copy : ALIGN(4)
+  {
+    KEEP(*(.ucb_dflash_copy))
+  } > UCB_DFLASH_COPY
+
+  .ucb_dbg_orig : ALIGN(4)
+  {
+    KEEP(*(.ucb_dbg_orig))
+  } > UCB_DBG_ORIG
+
+  .ucb_dbg_copy : ALIGN(4)
+  {
+    KEEP(*(.ucb_dbg_copy))
+  } > UCB_DBG_COPY
+
+  .dflash0 : ALIGN(8)
+  {
+    KEEP(*(.dflash0 .dflash0.*))
+  } > DFLASH0
+
+  .dflash1 : ALIGN(8)
+  {
+    KEEP(*(.dflash1 .dflash1.*))
+  } > DFLASH1
+
   .traptab_tc0 : ALIGN(256)
   {
     __TRAPTAB_CPU0 = .;

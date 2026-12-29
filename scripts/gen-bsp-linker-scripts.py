@@ -28,11 +28,44 @@ _BLOCK_RE = re.compile(r"^\{\{@block\s+([A-Za-z0-9_]+)\}\}\n(.*?)\n\{\{@endblock
 _PLACEHOLDER_RE = re.compile(r"\{\{([^{}]+)\}\}")
 
 
+def _parse_length(length: str) -> int:
+    s = length.strip().upper()
+    if s.endswith("M"):
+        return int(s[:-1], 0) * 1024 * 1024
+    if s.endswith("K"):
+        return int(s[:-1], 0) * 1024
+    return int(s, 0)
+
+
+def _validate_memory_regions(output_name: str, groups: list[list[list[str]]]) -> None:
+    spans: list[tuple[int, int, str]] = []
+    seen: set[str] = set()
+    for group in groups:
+        for name, _attrs, origin_s, length_s in group:
+            if name in seen:
+                raise ValueError(f"{output_name}: duplicate MEMORY region {name!r}")
+            seen.add(name)
+            start = int(origin_s, 0)
+            size = _parse_length(length_s)
+            if size <= 0:
+                raise ValueError(f"{output_name}: MEMORY region {name!r} has non-positive length {length_s!r}")
+            spans.append((start, start + size, name))
+    spans.sort()
+    for i in range(1, len(spans)):
+        prev_start, prev_end, prev_name = spans[i - 1]
+        cur_start, _cur_end, cur_name = spans[i]
+        if cur_start < prev_end:
+            raise ValueError(
+                f"{output_name}: MEMORY regions {prev_name} (0x{prev_start:08x}..0x{prev_end:08x}) "
+                f"and {cur_name} (0x{cur_start:08x}..) overlap"
+            )
+
+
 def _format_memory_regions(groups: list[list[list[str]]]) -> str:
     rendered_groups: list[str] = []
     for group in groups:
         lines = [
-            f"  {name:<14} {attrs:<5} : ORIGIN = {origin}, LENGTH = {length}"
+            f"  {name:<16} {attrs:<5} : ORIGIN = {origin}, LENGTH = {length}"
             for name, attrs, origin, length in group
         ]
         rendered_groups.append("\n".join(lines))
@@ -104,6 +137,7 @@ def render_target(root: Path, target: dict[str, object]) -> str:
     variables["HEADER_COMMENTS"] = "\n".join(header_comments)
 
     if "memory_groups" in target:
+        _validate_memory_regions(str(target["output"]), target["memory_groups"])
         variables["MEMORY_REGIONS"] = _format_memory_regions(target["memory_groups"])
 
     rendered = _expand_conditionals(template_text, flags)
