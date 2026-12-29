@@ -13,7 +13,11 @@
 
 pub mod bringup;
 pub mod clock;
+pub mod gpio;
 pub mod intc;
+pub mod ostm;
+pub mod rlin3;
+pub mod rscfd;
 pub mod smp;
 pub mod watchdog;
 

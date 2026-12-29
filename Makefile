@@ -41,6 +41,7 @@ STANDALONE_CARGO_MANIFESTS := \
 	crates/rustauto-tricore/Cargo.toml \
 	examples/cargo-c-ffi-demo/Cargo.toml \
 	examples/cargo-nostd-demo/Cargo.toml \
+	examples/cargo-peripheral-demo/Cargo.toml \
 	examples/cargo-std-demo/Cargo.toml \
 	examples/cmake-cpp-demo/rust_dsp/Cargo.toml \
 	tests/mcdc/Cargo.toml

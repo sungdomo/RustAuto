@@ -19,6 +19,12 @@ bringup-release-all-pes = []
 bringup-flash = ["bringup-watchdog", "bringup-clock-default"]
 # Convenience feature enabling Flash bring-up plus releasing all secondary PEs (PE1..PE3).
 bringup-flash-smp = ["bringup-flash", "bringup-release-all-pes"]
+# Opt-in embedded-hal 1.0 and embedded-hal-nb 1.0 trait implementations over native peripheral drivers.
+embedded-hal = ["dep:embedded-hal", "dep:embedded-hal-nb"]
+
+[dependencies]
+embedded-hal = { version = "1.0", optional = true }
+embedded-hal-nb = { version = "1.0", optional = true }
 
 [lib]
 crate-type = ["rlib"]

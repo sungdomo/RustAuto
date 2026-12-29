@@ -1,0 +1,10 @@
+{
+  "rust-analyzer.cargo.target": "tricore-tc162-unknown-none-eabi",
+  "rust-analyzer.cargo.allTargets": false,
+  "rust-analyzer.check.command": "clippy",
+  "rust-analyzer.check.allTargets": false,
+  "rust-analyzer.check.extraArgs": [
+    "--offline"
+  ],
+  "rust-analyzer.procMacro.enable": true
+}
