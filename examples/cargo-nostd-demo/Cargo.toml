@@ -10,6 +10,7 @@ panic = "abort"
 opt-level = "z"
 panic = "abort"
 lto = false
+overflow-checks = true
 
 [lints.clippy]
 panic = "deny"

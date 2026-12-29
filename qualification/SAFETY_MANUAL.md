@@ -36,11 +36,20 @@ Safety-related projects **MUST**:
 
 ### Automated Build-Time Enforcement (`rustauto-safety-check`)
 
-Safety projects can enforce rules 1–5 automatically during Cargo/rustc builds via `RUSTC_WRAPPER` and during C11/C++17 CMake/Clang builds via `CMAKE_C_COMPILER_LAUNCHER` / `CMAKE_CXX_COMPILER_LAUNCHER` (or direct `rustauto-safety-check <rustc|clang|clang++> <compiler-args...>` invocations):
+Safety projects can enforce rules 1–5 automatically during Cargo/rustc builds via `RUSTC_WRAPPER` and during C11/C++17 CMake/Clang builds via `CMAKE_C_COMPILER_LAUNCHER` / `CMAKE_CXX_COMPILER_LAUNCHER` (or direct `rustauto-safety-check <rustc|clang|clang++> <compiler-args...>` invocations). Release builds on `#![no_std]` safety targets require `overflow-checks = true` in `[profile.release]` (or `-C overflow-checks=yes`), `--remap-path-prefix`, and `-Z emit-stack-sizes`—preconfigured by `cargo rustauto-new` in `Cargo.toml` and `.cargo/config.toml` (or supplied explicitly via `RUSTFLAGS` for unconfigured projects):
 
 ```bash
+# Preconfigured project (e.g. scaffolded with `cargo rustauto-new`):
 RUSTC_WRAPPER=rustauto-safety-check cargo build --release --target tricore-tc18-unknown-none-eabi
 RUSTAUTO_ACK_HOST_ONLY_TARGET=1 RUSTC_WRAPPER=rustauto-safety-check cargo build --release --target rh850-g4mh-unknown-none-ccrh
+
+# Unconfigured project (explicit release safety flags via RUSTFLAGS):
+RUSTFLAGS="-C overflow-checks=yes --remap-path-prefix=$(pwd)=/src -Z emit-stack-sizes" \
+RUSTC_WRAPPER=rustauto-safety-check cargo build --release --target tricore-tc18-unknown-none-eabi
+RUSTAUTO_ACK_HOST_ONLY_TARGET=1 \
+RUSTFLAGS="-C overflow-checks=yes --remap-path-prefix=$(pwd)=/src -Z emit-stack-sizes" \
+RUSTC_WRAPPER=rustauto-safety-check cargo build --release --target rh850-g4mh-unknown-none-ccrh
+
 cmake -DCMAKE_C_COMPILER_LAUNCHER=rustauto-safety-check -DCMAKE_CXX_COMPILER_LAUNCHER=rustauto-safety-check ...
 ```
 
