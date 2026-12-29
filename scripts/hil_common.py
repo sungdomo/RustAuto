@@ -33,12 +33,15 @@ DSPR0_RANGE_VENDOR: tuple[int, int] = elf32_util.TC4D9_DSPR0_VENDOR_RANGE
 # Extended Rust std (ram-hil-std.x) DSPR0 window.
 DSPR0_RANGE_STD: tuple[int, int] = elf32_util.TC4D9_DSPR0_STD_RANGE
 
-# TC4D9XP Program Flash (cached 0x8000_0000 and uncached 0xA000_0000) & UCB windows.
+# TC4D9XP Program Flash (cached 0x8000_0000 and uncached 0xA000_0000) & DMU UCB BMHD windows.
 TC4D9_PFLASH_RANGES: tuple[tuple[int, int], ...] = (
     (0x80000000, 0x81400000),
     (0xA0000000, 0xA1400000),
 )
-TC4D9_UCB_RANGE: tuple[int, int] = (0xAE400000, 0xAE480000)
+TC4D9_BMHD_UCB_RANGE: tuple[int, int] = (0xAE404800, 0xAE406000)
+TC4D9_UCB_BMHD0_ORIG = 0xAE404800
+TC4D9_UCB_BMHD0_COPY = 0xAE405000
+BMHD_SIZE = 512
 BMHD_MAGIC = 0xB359
 CONFIRMATION_UNLOCKED = 0x43211234
 CONFIRMATION_CONFIRMED = 0x57B5327F
@@ -85,7 +88,6 @@ def validate_tc4d9_flash_elf(
     if not elf.segments:
         raise RuntimeError("Refusing to flash ELF with no PT_LOAD segments")
 
-    flash_ranges = (*TC4D9_PFLASH_RANGES, TC4D9_UCB_RANGE)
     has_pflash = False
     for paddr, blob, _memsz in elf.segments:
         if not blob:
@@ -93,40 +95,63 @@ def validate_tc4d9_flash_elf(
         if _in_ranges(paddr, len(blob), TC4D9_PFLASH_RANGES):
             has_pflash = True
             continue
-        if _in_ranges(paddr, len(blob), (TC4D9_UCB_RANGE,)):
-            if len(blob) < 32:
+        if _in_ranges(paddr, len(blob), (TC4D9_BMHD_UCB_RANGE,)):
+            if paddr % BMHD_SIZE != 0:
                 raise RuntimeError(
-                    f"UCB segment at 0x{paddr:08x} is too short ({len(blob)}B < 32B)"
+                    f"TC4xx BMHD segment at 0x{paddr:08x} is not {BMHD_SIZE}-byte aligned"
                 )
-            _bmi, bmhdid, _stad, crcbmhd, crcbmhd_n = struct.unpack_from("<HHIII", blob, 0)
+            if len(blob) != BMHD_SIZE:
+                raise RuntimeError(
+                    f"TC4xx BMHD segment at 0x{paddr:08x} must be exactly {BMHD_SIZE}B "
+                    f"(got {len(blob)}B)"
+                )
+            sal, _bmi, bmhdid, stad, crcbmhd, crcbmhd_n = struct.unpack_from("<IHHIII", blob, 0)
+            if sal != paddr:
+                raise RuntimeError(
+                    f"Invalid TC4xx BMHD SAL at 0x{paddr:08x}: got 0x{sal:08x}, "
+                    f"expected 0x{paddr:08x}"
+                )
             if bmhdid != BMHD_MAGIC:
                 raise RuntimeError(
                     f"Invalid AURIX BMHDID at 0x{paddr:08x}: got 0x{bmhdid:04x}, "
                     f"expected 0x{BMHD_MAGIC:04x}"
                 )
-            expected_crc = zlib.crc32(blob[:8]) & 0xFFFFFFFF
+            if not _in_ranges(stad, 1, TC4D9_PFLASH_RANGES):
+                raise RuntimeError(
+                    f"Invalid TC4xx BMHD STAD at 0x{paddr:08x}: 0x{stad:08x} is outside "
+                    "TC4D9XP PFLASH"
+                )
+            if stad != elf.entry:
+                alias_hint = (
+                    " (cached 0x80000000 vs uncached 0xA0000000 PFLASH alias mismatch)"
+                    if (stad ^ elf.entry) == 0x20000000
+                    else ""
+                )
+                raise RuntimeError(
+                    f"Invalid TC4xx BMHD STAD at 0x{paddr:08x}: 0x{stad:08x} does not match "
+                    f"ELF entry 0x{elf.entry:08x}{alias_hint}"
+                )
+            expected_crc = zlib.crc32(blob[:12]) & 0xFFFFFFFF
             if crcbmhd != expected_crc or crcbmhd_n != ((~expected_crc) & 0xFFFFFFFF):
                 raise RuntimeError(
                     f"Invalid AURIX BMHD CRC-32 at 0x{paddr:08x}: "
                     f"got 0x{crcbmhd:08x}/0x{crcbmhd_n:08x}, expected 0x{expected_crc:08x}"
                 )
-            if len(blob) >= 0x1F4:
-                (confirmation,) = struct.unpack_from("<I", blob, 0x1F0)
-                if confirmation == CONFIRMATION_CONFIRMED and not allow_confirmed_ucb:
-                    raise RuntimeError(
-                        f"Refusing to program CONFIRMATION_CONFIRMED (0x{CONFIRMATION_CONFIRMED:08x}) "
-                        f"UCB at 0x{paddr:08x} without --allow-confirmed-ucb"
-                    )
-                if confirmation not in (CONFIRMATION_UNLOCKED, CONFIRMATION_CONFIRMED):
-                    raise RuntimeError(
-                        f"Invalid AURIX UCB confirmation code 0x{confirmation:08x} at 0x{paddr:08x}"
-                    )
+            (confirmation,) = struct.unpack_from("<I", blob, 0x1F0)
+            if confirmation == CONFIRMATION_CONFIRMED and not allow_confirmed_ucb:
+                raise RuntimeError(
+                    f"Refusing to program CONFIRMATION_CONFIRMED (0x{CONFIRMATION_CONFIRMED:08x}) "
+                    f"UCB at 0x{paddr:08x} without --allow-confirmed-ucb"
+                )
+            if confirmation not in (CONFIRMATION_UNLOCKED, CONFIRMATION_CONFIRMED):
+                raise RuntimeError(
+                    f"Invalid AURIX UCB confirmation code 0x{confirmation:08x} at 0x{paddr:08x}"
+                )
             continue
-        if not _in_ranges(paddr, len(blob), flash_ranges):
-            raise RuntimeError(
-                f"PT_LOAD segment 0x{paddr:08x}..0x{paddr + len(blob):08x} is outside "
-                "TC4D9XP PFLASH/UCB windows; refusing to flash"
-            )
+        raise RuntimeError(
+            f"PT_LOAD segment 0x{paddr:08x}..0x{paddr + len(blob):08x} is outside "
+            "TC4D9XP PFLASH/BMHD UCB windows; refusing to flash"
+        )
 
     if not has_pflash:
         raise RuntimeError(

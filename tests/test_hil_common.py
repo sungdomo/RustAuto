@@ -811,18 +811,36 @@ class TestRefactoredScriptsHygiene(unittest.TestCase):
 
 def _make_bmhd_blob(
     *,
+    sal: int = hil_common.TC4D9_UCB_BMHD0_ORIG,
+    bmi: int = 0x000F,
     bmhdid: int = hil_common.BMHD_MAGIC,
     stad: int = 0x80000000,
     corrupt_crc: bool = False,
     confirmation: int = hil_common.CONFIRMATION_UNLOCKED,
 ) -> bytes:
-    buf = bytearray(512)
-    struct.pack_into("<HHI", buf, 0, 0x00FE, bmhdid, stad)
-    crc = zlib.crc32(bytes(buf[:8])) & 0xFFFFFFFF
+    buf = bytearray(hil_common.BMHD_SIZE)
+    struct.pack_into("<IHHI", buf, 0, sal, bmi, bmhdid, stad)
+    crc = zlib.crc32(bytes(buf[:12])) & 0xFFFFFFFF
     if corrupt_crc:
         crc ^= 0x1
-    struct.pack_into("<II", buf, 8, crc, (~crc) & 0xFFFFFFFF)
+    struct.pack_into("<II", buf, 12, crc, (~crc) & 0xFFFFFFFF)
     struct.pack_into("<I", buf, 0x1F0, confirmation)
+    return bytes(buf)
+
+
+def _make_tc3xx_bmhd_blob(
+    *,
+    size: int = 512,
+    bmhdid: int = hil_common.BMHD_MAGIC,
+    stad: int = 0x80000000,
+    confirmation: int = hil_common.CONFIRMATION_UNLOCKED,
+) -> bytes:
+    buf = bytearray(size)
+    struct.pack_into("<HHI", buf, 0, 0x000F, bmhdid, stad)
+    crc = zlib.crc32(bytes(buf[:8])) & 0xFFFFFFFF
+    struct.pack_into("<II", buf, 8, crc, (~crc) & 0xFFFFFFFF)
+    if size >= 0x1F4:
+        struct.pack_into("<I", buf, 0x1F0, confirmation)
     return bytes(buf)
 
 
@@ -849,14 +867,23 @@ class TestHardwareFlashOptIn(unittest.TestCase):
         self.assertTrue(flash_args.allow_confirmed_ucb)
 
         with tempfile.TemporaryDirectory() as td:
-            # Valid PFLASH + unlocked BMHD passes
+            # Valid PFLASH + unlocked TC4xx BMHD0_ORIG + BMHD0_COPY passes
             good_elf = Path(td) / "good_flash.elf"
             good_elf.write_bytes(
                 build_elf32(
                     entry=0x80000000,
                     segments=[
                         (0x80000000, b"\x00\x00\x00\x00" * 4, 16),
-                        (0xAE400000, _make_bmhd_blob(), 512),
+                        (
+                            hil_common.TC4D9_UCB_BMHD0_ORIG,
+                            _make_bmhd_blob(sal=hil_common.TC4D9_UCB_BMHD0_ORIG),
+                            512,
+                        ),
+                        (
+                            hil_common.TC4D9_UCB_BMHD0_COPY,
+                            _make_bmhd_blob(sal=hil_common.TC4D9_UCB_BMHD0_COPY, stad=0x80000000),
+                            512,
+                        ),
                     ],
                     symbols=[("_start", 0x80000000, 16), ("_halt", 0x80000010, 4)],
                 )
@@ -881,7 +908,11 @@ class TestHardwareFlashOptIn(unittest.TestCase):
                     entry=0x80000000,
                     segments=[
                         (0x80000000, b"\x00" * 16, 16),
-                        (0xAE400000, _make_bmhd_blob(corrupt_crc=True), 512),
+                        (
+                            hil_common.TC4D9_UCB_BMHD0_ORIG,
+                            _make_bmhd_blob(corrupt_crc=True),
+                            512,
+                        ),
                     ],
                 )
             )
@@ -898,7 +929,7 @@ class TestHardwareFlashOptIn(unittest.TestCase):
                     segments=[
                         (0x80000000, b"\x00" * 16, 16),
                         (
-                            0xAE400000,
+                            hil_common.TC4D9_UCB_BMHD0_ORIG,
                             _make_bmhd_blob(confirmation=hil_common.CONFIRMATION_CONFIRMED),
                             512,
                         ),
@@ -909,6 +940,100 @@ class TestHardwareFlashOptIn(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 hil_common.validate_tc4d9_flash_elf(conf_info, allow_confirmed_ucb=False)
             hil_common.validate_tc4d9_flash_elf(conf_info, allow_confirmed_ucb=True)
+
+    def test_tc4d9_flash_rejects_short_tc3xx_wrong_sal_bad_stad_and_non_bmhd_ucb(self) -> None:
+        cases = [
+            (
+                "short_32b_tc3xx_at_bmhd0_orig",
+                [(hil_common.TC4D9_UCB_BMHD0_ORIG, _make_tc3xx_bmhd_blob(size=32), 32)],
+            ),
+            (
+                "short_32b_tc4xx_at_bmhd0_orig",
+                [(hil_common.TC4D9_UCB_BMHD0_ORIG, _make_bmhd_blob()[:32], 32)],
+            ),
+            (
+                "oversized_1024b_at_bmhd0_orig",
+                [(hil_common.TC4D9_UCB_BMHD0_ORIG, _make_bmhd_blob() + b"\x00" * 512, 1024)],
+            ),
+            (
+                "tc3xx_512b_header_at_bmhd0_orig",
+                [(hil_common.TC4D9_UCB_BMHD0_ORIG, _make_tc3xx_bmhd_blob(size=512), 512)],
+            ),
+            (
+                "non_bmhd_ucb_0xae400000",
+                [(0xAE400000, _make_bmhd_blob(sal=0xAE400000), 512)],
+            ),
+            (
+                "unaligned_bmhd_addr",
+                [(0xAE404804, _make_bmhd_blob(sal=0xAE404804), 512)],
+            ),
+            (
+                "partial_overlap_ucb_window",
+                [(0xAE404700, b"\x00" * 512, 512)],
+            ),
+            (
+                "wrong_sal",
+                [
+                    (
+                        hil_common.TC4D9_UCB_BMHD0_ORIG,
+                        _make_bmhd_blob(sal=hil_common.TC4D9_UCB_BMHD0_COPY),
+                        512,
+                    )
+                ],
+            ),
+            (
+                "stad_in_ram",
+                [(hil_common.TC4D9_UCB_BMHD0_ORIG, _make_bmhd_blob(stad=0x70100000), 512)],
+            ),
+            (
+                "stad_at_pflash_end",
+                [(hil_common.TC4D9_UCB_BMHD0_ORIG, _make_bmhd_blob(stad=0x81400000), 512)],
+            ),
+            (
+                "stad_pflash_alias_mismatch",
+                [(hil_common.TC4D9_UCB_BMHD0_ORIG, _make_bmhd_blob(stad=0xA0000000), 512)],
+            ),
+            (
+                "stad_entry_offset_mismatch",
+                [(hil_common.TC4D9_UCB_BMHD0_ORIG, _make_bmhd_blob(stad=0x80000100), 512)],
+            ),
+            (
+                "unknown_confirmation",
+                [(hil_common.TC4D9_UCB_BMHD0_ORIG, _make_bmhd_blob(confirmation=0xDEADBEEF), 512)],
+            ),
+            (
+                "second_bmhd_confirmed_rejected",
+                [
+                    (
+                        hil_common.TC4D9_UCB_BMHD0_ORIG,
+                        _make_bmhd_blob(sal=hil_common.TC4D9_UCB_BMHD0_ORIG),
+                        512,
+                    ),
+                    (
+                        hil_common.TC4D9_UCB_BMHD0_COPY,
+                        _make_bmhd_blob(
+                            sal=hil_common.TC4D9_UCB_BMHD0_COPY,
+                            confirmation=hil_common.CONFIRMATION_CONFIRMED,
+                        ),
+                        512,
+                    ),
+                ],
+            ),
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            for name, ucb_segments in cases:
+                with self.subTest(case=name):
+                    elf_path = Path(td) / f"{name}.elf"
+                    elf_path.write_bytes(
+                        build_elf32(
+                            entry=0x80000000,
+                            segments=[(0x80000000, b"\x00" * 16, 16), *ucb_segments],
+                        )
+                    )
+                    info = hil_common.parse_elf32(elf_path, check_ram=False)
+                    with self.assertRaises(RuntimeError):
+                        hil_common.validate_tc4d9_flash_elf(info, allow_confirmed_ucb=False)
 
     def test_run_tc4d9_mailbox_test_flash_mode_uses_loader_not_ram_upload(self) -> None:
         pkg, ic, _cmgr, _sess, ec, dc = make_fake_ic()
@@ -923,7 +1048,7 @@ class TestHardwareFlashOptIn(unittest.TestCase):
                     entry=0x80000000,
                     segments=[
                         (0x80000000, b"\x00" * 16, 16),
-                        (0xAE400000, _make_bmhd_blob(), 512),
+                        (hil_common.TC4D9_UCB_BMHD0_ORIG, _make_bmhd_blob(), 512),
                     ],
                     symbols=[("_start", 0x80000000, 16), ("_halt", 0x80000010, 4)],
                 )
