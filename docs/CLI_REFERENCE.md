@@ -159,6 +159,8 @@ cargo run --offline --release [-- [OPTIONS]]
 | `--gdb-bin <PATH>` | GDB executable path or name for `--backend gdb` |
 | `--gdb-mode <MODE>` | GDB execution mode: `batch` (default) or `interactive` |
 | `--gdb-stream` | Use GDB-MI memory reads/writes for `_SEGGER_RTT` console streaming in `--backend gdb` |
+| `--rtt-entry-symbol <NAME>` | Post-startup entry symbol for deferred RTT stdin injection in `--backend gdb` (default: `rust_main`, then `main`) |
+| `--gdb-poll-ms <MS>` | GDB-MI RTT polling interval in milliseconds for `--gdb-stream` (default: `50`) |
 | `--sim-cmd <TEMPLATE>` | External simulator command template for `--backend external` (placeholders: `{elf}`, `{cpu}`, `{halt_symbol}`, `{timeout_ms}`) |
 | `--flash` | Opt-in Flash programming mode (default: RAM-only execution). Validates Flash address windows, AURIX BMHD CRC-32/UCB state, and RH850 Option Bytes first |
 | `--flasher <FLASHER>` | Flash programming backend for `--flash`: `gdb-load` or `external` (env: `RUSTAUTO_FLASHER`) |
@@ -178,6 +180,8 @@ cargo run --offline --release [-- [OPTIONS]]
 | `RUSTAUTO_GDB_PORT` | Override default QEMU GDB TCP port when `RUSTAUTO_GDB` is enabled |
 | `RUSTAUTO_GDB_TARGET` | Default remote GDB target (`<HOST:PORT>`) for `--backend gdb` |
 | `RUSTAUTO_GDB_BIN` | Override GDB executable path for `--backend gdb` |
+| `RUSTAUTO_RTT_ENTRY_SYMBOL` | Override post-startup entry symbol for deferred RTT stdin injection |
+| `RUSTAUTO_GDB_POLL_MS` | Override GDB-MI RTT polling interval in milliseconds |
 | `RUSTAUTO_SIM_CMD` | Default external simulator command template for `--backend external` |
 | `RUSTAUTO_FLASHER` | Default flasher backend (`gdb-load` or `external`) when `--flash` is enabled |
 | `RUSTAUTO_FLASH_CMD` | Default external flasher CLI template when `--flash --flasher external` is enabled |

@@ -7,8 +7,8 @@ use rustauto_qemu_runner::gdb::{
     GdbConfig, GdbMode, run_elf_gdb_with_stream, validate_gdb_target, validate_halt_symbol,
 };
 use rustauto_qemu_runner::{
-    DEFAULT_GDB_PORT, DEFAULT_TRICORE_CPU, DEFAULT_TRICORE_MACHINE, SEGGER_RTT_SYMBOL,
-    run_tricore_elf_for_machine_with_rtt, run_tricore_elf_gdb_for_machine,
+    DEFAULT_GDB_PORT, DEFAULT_RTT_POLL_INTERVAL_MS, DEFAULT_TRICORE_CPU, DEFAULT_TRICORE_MACHINE,
+    SEGGER_RTT_SYMBOL, run_tricore_elf_for_machine_with_rtt, run_tricore_elf_gdb_for_machine,
 };
 use rustauto_targets::Architecture;
 use rustauto_targets::cli::{
@@ -70,6 +70,8 @@ struct RunnerEnv<'a> {
     gdb_port: Option<&'a str>,
     gdb_target: Option<&'a str>,
     gdb_bin: Option<&'a str>,
+    rtt_entry_symbol: Option<&'a str>,
+    gdb_poll_ms: Option<&'a str>,
     sim_cmd: Option<&'a str>,
     flasher: Option<&'a str>,
     flash_cmd: Option<&'a str>,
@@ -92,6 +94,8 @@ struct RunnerConfig {
     gdb_bin: Option<String>,
     gdb_mode: GdbMode,
     gdb_stream: bool,
+    rtt_entry_symbol: Option<String>,
+    gdb_poll_ms: u64,
     sim_cmd: Option<String>,
     flash: bool,
     flasher: Option<FlasherBackend>,
@@ -131,6 +135,10 @@ Options:
   --gdb-bin <PATH>       GDB executable path or name for --backend gdb (env: RUSTAUTO_GDB_BIN).
   --gdb-mode <MODE>      GDB execution mode: batch (default) or interactive.
   --gdb-stream           Use GDB-MI memory reads/writes for _SEGGER_RTT console streaming in --backend gdb.
+  --rtt-entry-symbol <S> Post-startup entry symbol for deferred RTT stdin injection in --backend gdb
+                         (default: rust_main, then main; env: RUSTAUTO_RTT_ENTRY_SYMBOL).
+  --gdb-poll-ms <MS>     GDB-MI RTT polling interval in milliseconds for --gdb-stream
+                         (default: {DEFAULT_RTT_POLL_INTERVAL_MS}, or RUSTAUTO_GDB_POLL_MS).
   --sim-cmd <TEMPLATE>   External simulator command template for --backend external
                          (env: RUSTAUTO_SIM_CMD). Placeholders: {{elf}}, {{cpu}}, {{halt_symbol}}, {{timeout_ms}}.
   --flash                Opt-in Flash programming mode (default: RAM-only execution). Validates Flash
@@ -152,6 +160,8 @@ Environment:
   RUSTAUTO_GDB_PORT        Override default QEMU GDB TCP port when RUSTAUTO_GDB is enabled.
   RUSTAUTO_GDB_TARGET      Default remote GDB target (<HOST:PORT>) for --backend gdb.
   RUSTAUTO_GDB_BIN         Override GDB executable path for --backend gdb.
+  RUSTAUTO_RTT_ENTRY_SYMBOL Override post-startup entry symbol for deferred RTT stdin injection.
+  RUSTAUTO_GDB_POLL_MS     Override GDB-MI RTT polling interval in milliseconds.
   RUSTAUTO_SIM_CMD         Default external simulator command template for --backend external.
   RUSTAUTO_FLASHER         Default flasher backend (gdb-load or external) when --flash is enabled.
   RUSTAUTO_FLASH_CMD       Default external flasher CLI template when --flash --flasher external is enabled.
@@ -247,6 +257,34 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
     let mut gdb_bin = non_empty_trimmed(env_vars.gdb_bin);
     let mut gdb_mode = GdbMode::Batch;
     let mut gdb_stream = false;
+    let mut rtt_entry_symbol = match env_vars
+        .rtt_entry_symbol
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            validate_halt_symbol(raw)
+                .map_err(|e| format!("invalid RUSTAUTO_RTT_ENTRY_SYMBOL: {e}"))?;
+            Some(raw.to_string())
+        }
+        None => None,
+    };
+    let mut gdb_poll_ms = match env_vars
+        .gdb_poll_ms
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let parsed = raw.parse::<u64>().map_err(|_| {
+                format!("invalid RUSTAUTO_GDB_POLL_MS '{raw}' (expected positive integer)")
+            })?;
+            if parsed == 0 {
+                return Err("RUSTAUTO_GDB_POLL_MS must be greater than 0".to_string());
+            }
+            parsed
+        }
+        None => DEFAULT_RTT_POLL_INTERVAL_MS,
+    };
     let mut sim_cmd = non_empty_trimmed(env_vars.sim_cmd);
     let mut flash = false;
     let mut flasher = match env_vars.flasher.map(str::trim).filter(|s| !s.is_empty()) {
@@ -364,6 +402,28 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
                 gdb_stream = true;
             }
             ArgToken::Flag {
+                name: "--rtt-entry-symbol",
+                inline_value,
+            } => {
+                let val =
+                    parser.take_value("--rtt-entry-symbol", inline_value, Some("<SYMBOL>"))?;
+                validate_halt_symbol(val)
+                    .map_err(|e| format!("invalid --rtt-entry-symbol: {e}"))?;
+                rtt_entry_symbol = Some(val.to_string());
+            }
+            ArgToken::Flag {
+                name: "--gdb-poll-ms",
+                inline_value,
+            } => {
+                let val = parser.take_value("--gdb-poll-ms", inline_value, Some("<MS>"))?;
+                gdb_poll_ms = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --gdb-poll-ms '{val}' (expected integer > 0)"))?;
+                if gdb_poll_ms == 0 {
+                    return Err("--gdb-poll-ms must be greater than 0".to_string());
+                }
+            }
+            ArgToken::Flag {
                 name: "--sim-cmd",
                 inline_value,
             } => {
@@ -470,6 +530,8 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
         gdb_bin,
         gdb_mode,
         gdb_stream,
+        rtt_entry_symbol,
+        gdb_poll_ms,
         sim_cmd,
         flash,
         flasher,
@@ -621,6 +683,8 @@ fn run_gdb_backend(
         stream_rtt: cfg.gdb_stream,
         stdin_data,
         flash: false,
+        rtt_entry_symbol: cfg.rtt_entry_symbol.clone(),
+        rtt_poll_interval_ms: cfg.gdb_poll_ms,
     };
 
     let report = if !cfg.quiet && cfg.gdb_stream && cfg.gdb_mode == GdbMode::Batch {
@@ -748,6 +812,8 @@ fn run_flash_backend(
                 stream_rtt: false,
                 stdin_data: Vec::new(),
                 flash: true,
+                rtt_entry_symbol: None,
+                rtt_poll_interval_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
             };
             let run_report =
                 run_elf_gdb_with_stream(&cfg.elf_path, elf_bytes, arch, &gdb_cfg, None)?;
@@ -830,6 +896,8 @@ fn main() {
     let env_gdb_port = env::var("RUSTAUTO_GDB_PORT").ok();
     let env_gdb_target = env::var("RUSTAUTO_GDB_TARGET").ok();
     let env_gdb_bin = env::var("RUSTAUTO_GDB_BIN").ok();
+    let env_rtt_entry_symbol = env::var("RUSTAUTO_RTT_ENTRY_SYMBOL").ok();
+    let env_gdb_poll_ms = env::var("RUSTAUTO_GDB_POLL_MS").ok();
     let env_sim_cmd = env::var("RUSTAUTO_SIM_CMD").ok();
     let env_flasher = env::var("RUSTAUTO_FLASHER").ok();
     let env_flash_cmd = env::var("RUSTAUTO_FLASH_CMD").ok();
@@ -844,6 +912,8 @@ fn main() {
         gdb_port: env_gdb_port.as_deref(),
         gdb_target: env_gdb_target.as_deref(),
         gdb_bin: env_gdb_bin.as_deref(),
+        rtt_entry_symbol: env_rtt_entry_symbol.as_deref(),
+        gdb_poll_ms: env_gdb_poll_ms.as_deref(),
         sim_cmd: env_sim_cmd.as_deref(),
         flasher: env_flasher.as_deref(),
         flash_cmd: env_flash_cmd.as_deref(),
@@ -901,6 +971,8 @@ mod tests {
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
                 gdb_stream: false,
+                rtt_entry_symbol: None,
+                gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
                 sim_cmd: None,
                 flash: false,
                 flasher: None,
@@ -926,6 +998,8 @@ mod tests {
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
                 gdb_stream: false,
+                rtt_entry_symbol: None,
+                gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
                 sim_cmd: None,
                 flash: false,
                 flasher: None,
@@ -950,6 +1024,8 @@ mod tests {
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
                 gdb_stream: false,
+                rtt_entry_symbol: None,
+                gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
                 sim_cmd: None,
                 flash: false,
                 flasher: None,
@@ -975,6 +1051,8 @@ mod tests {
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
                 gdb_stream: false,
+                rtt_entry_symbol: None,
+                gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
                 sim_cmd: None,
                 flash: false,
                 flasher: None,
@@ -1000,6 +1078,8 @@ mod tests {
                     gdb_bin: None,
                     gdb_mode: GdbMode::Batch,
                     gdb_stream: false,
+                    rtt_entry_symbol: None,
+                    gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
                     sim_cmd: None,
                     flash: false,
                     flasher: None,
@@ -1040,6 +1120,8 @@ mod tests {
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
                 gdb_stream: false,
+                rtt_entry_symbol: None,
+                gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
                 sim_cmd: None,
                 flash: false,
                 flasher: None,
@@ -1072,6 +1154,8 @@ mod tests {
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
                 gdb_stream: false,
+                rtt_entry_symbol: None,
+                gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
                 sim_cmd: None,
                 flash: false,
                 flasher: None,
@@ -1103,6 +1187,8 @@ mod tests {
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
                 gdb_stream: false,
+                rtt_entry_symbol: None,
+                gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
                 sim_cmd: None,
                 flash: false,
                 flasher: None,
@@ -1145,6 +1231,8 @@ mod tests {
                 gdb_bin: Some("/usr/bin/gdb-multiarch".to_string()),
                 gdb_mode: GdbMode::Interactive,
                 gdb_stream: true,
+                rtt_entry_symbol: None,
+                gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
                 sim_cmd: None,
                 flash: false,
                 flasher: None,
@@ -1177,6 +1265,8 @@ mod tests {
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
                 gdb_stream: false,
+                rtt_entry_symbol: None,
+                gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
                 sim_cmd: Some("tsim --cpu={cpu} {elf}".to_string()),
                 flash: false,
                 flasher: None,
@@ -1329,6 +1419,64 @@ mod tests {
             parse_args_with_env(
                 &s(&["--flash", "--flash-cmd", "   ", "ecu.elf"]),
                 RunnerEnv::default()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_rtt_entry_symbol_and_gdb_poll_ms_flags_and_env() {
+        let ParseOutcome::Run(cfg) = parse_args_with_env(
+            &s(&[
+                "--backend",
+                "gdb",
+                "--gdb-stream",
+                "--rtt-entry-symbol",
+                "app_main",
+                "--gdb-poll-ms",
+                "25",
+                "ecu.elf",
+            ]),
+            RunnerEnv::default(),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.rtt_entry_symbol.as_deref(), Some("app_main"));
+        assert_eq!(cfg.gdb_poll_ms, 25);
+
+        let ParseOutcome::Run(env_cfg) = parse_args_with_env(
+            &s(&["ecu.elf"]),
+            RunnerEnv {
+                rtt_entry_symbol: Some("custom_entry"),
+                gdb_poll_ms: Some("15"),
+                ..RunnerEnv::default()
+            },
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(env_cfg.rtt_entry_symbol.as_deref(), Some("custom_entry"));
+        assert_eq!(env_cfg.gdb_poll_ms, 15);
+
+        assert!(
+            parse_args_with_env(
+                &s(&["--rtt-entry-symbol", "bad\nquit", "ecu.elf"]),
+                RunnerEnv::default()
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_with_env(&s(&["--gdb-poll-ms", "0", "ecu.elf"]), RunnerEnv::default())
+                .is_err()
+        );
+        assert!(
+            parse_args_with_env(
+                &s(&["ecu.elf"]),
+                RunnerEnv {
+                    gdb_poll_ms: Some("0"),
+                    ..RunnerEnv::default()
+                }
             )
             .is_err()
         );
