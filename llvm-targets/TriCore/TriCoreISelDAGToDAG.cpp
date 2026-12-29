@@ -738,7 +738,9 @@ public:
           ReplaceNode(
               N, CurDAG->getMachineNode(
                      ImmOpc, dl, MVT::Other,
-                     {LHS, CurDAG->getTargetConstant(ImmVal, dl, MVT::i32),
+                     {LHS,
+                      CurDAG->getTargetConstant(static_cast<uint32_t>(ImmVal),
+                                                dl, MVT::i32),
                       Dest, Chain}));
           return;
         }

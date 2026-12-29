@@ -216,7 +216,8 @@ public:
       if (isInt<5>(Imm))
         return CurDAG->getMachineNode(
             RH850::CMP16_ri, dl, MVT::Glue, LHS,
-            CurDAG->getTargetConstant(Imm, dl, MVT::i32));
+            CurDAG->getTargetConstant(static_cast<uint32_t>(Imm), dl,
+                                      MVT::i32));
     }
     return CurDAG->getMachineNode(RH850::CMP16_rr, dl, MVT::Glue, LHS, RHS);
   }

@@ -728,18 +728,47 @@ SDValue RH850TargetLowering::LowerJumpTable(SDValue Op,
 }
 
 static ISD::CondCode normalizeRH850CC(ISD::CondCode CC, SDValue &LHS,
-                                       SDValue &RHS) {
+                                       SDValue &RHS, const SDLoc &dl,
+                                       SelectionDAG &DAG) {
   switch (CC) {
   case ISD::SETGT:
+    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+      int64_t Next = CN->getSExtValue() + 1;
+      if (isInt<5>(Next)) {
+        RHS = DAG.getConstant(static_cast<uint32_t>(Next), dl, MVT::i32);
+        return ISD::SETGE;
+      }
+    }
     std::swap(LHS, RHS);
     return ISD::SETLT;
   case ISD::SETLE:
+    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+      int64_t Next = CN->getSExtValue() + 1;
+      if (isInt<5>(Next)) {
+        RHS = DAG.getConstant(static_cast<uint32_t>(Next), dl, MVT::i32);
+        return ISD::SETLT;
+      }
+    }
     std::swap(LHS, RHS);
     return ISD::SETGE;
   case ISD::SETUGT:
+    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+      uint64_t Next = CN->getZExtValue() + 1;
+      if (isUInt<4>(Next)) {
+        RHS = DAG.getConstant(Next, dl, MVT::i32);
+        return ISD::SETUGE;
+      }
+    }
     std::swap(LHS, RHS);
     return ISD::SETULT;
   case ISD::SETULE:
+    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+      uint64_t Next = CN->getZExtValue() + 1;
+      if (isUInt<4>(Next)) {
+        RHS = DAG.getConstant(Next, dl, MVT::i32);
+        return ISD::SETULT;
+      }
+    }
     std::swap(LHS, RHS);
     return ISD::SETUGE;
   default:
@@ -764,7 +793,7 @@ SDValue RH850TargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
                        DAG.getConstant(CC, dl, MVT::i32), LHS, RHS, Dest);
   }
 
-  CC = normalizeRH850CC(CC, LHS, RHS);
+  CC = normalizeRH850CC(CC, LHS, RHS, dl, DAG);
   return DAG.getNode(RH850ISD::BR_CC, dl, MVT::Other, Chain,
                      DAG.getConstant(CC, dl, MVT::i32), LHS, RHS, Dest);
 }
@@ -785,7 +814,7 @@ SDValue RH850TargetLowering::LowerSETCC(SDValue Op, SelectionDAG &DAG) const {
                        DAG.getConstant(CC, dl, MVT::i32), LHS, RHS);
   }
 
-  CC = normalizeRH850CC(CC, LHS, RHS);
+  CC = normalizeRH850CC(CC, LHS, RHS, dl, DAG);
   return DAG.getNode(RH850ISD::SETCC, dl, VT,
                      DAG.getConstant(CC, dl, MVT::i32), LHS, RHS);
 }
@@ -809,7 +838,7 @@ SDValue RH850TargetLowering::LowerSELECT_CC(SDValue Op,
                        DAG.getConstant(CC, dl, MVT::i32));
   }
 
-  CC = normalizeRH850CC(CC, LHS, RHS);
+  CC = normalizeRH850CC(CC, LHS, RHS, dl, DAG);
   return DAG.getNode(RH850ISD::SELECT_CC, dl, VT, LHS, RHS, TVal, FVal,
                      DAG.getConstant(CC, dl, MVT::i32));
 }

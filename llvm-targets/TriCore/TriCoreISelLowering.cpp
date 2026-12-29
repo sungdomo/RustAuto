@@ -1074,18 +1074,50 @@ SDValue TriCoreTargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
 
   switch (CC) {
   case ISD::SETGT:
+    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+      int64_t Next = CN->getSExtValue() + 1;
+      if (isInt<4>(Next)) {
+        RHS = DAG.getConstant(static_cast<uint32_t>(Next), dl, MVT::i32);
+        CC = ISD::SETGE;
+        break;
+      }
+    }
     CC = ISD::SETLT;
     std::swap(LHS, RHS);
     break;
   case ISD::SETLE:
+    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+      int64_t Next = CN->getSExtValue() + 1;
+      if (isInt<4>(Next)) {
+        RHS = DAG.getConstant(static_cast<uint32_t>(Next), dl, MVT::i32);
+        CC = ISD::SETLT;
+        break;
+      }
+    }
     CC = ISD::SETGE;
     std::swap(LHS, RHS);
     break;
   case ISD::SETUGT:
+    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+      uint64_t Next = CN->getZExtValue() + 1;
+      if (isUInt<4>(Next)) {
+        RHS = DAG.getConstant(Next, dl, MVT::i32);
+        CC = ISD::SETUGE;
+        break;
+      }
+    }
     CC = ISD::SETULT;
     std::swap(LHS, RHS);
     break;
   case ISD::SETULE:
+    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+      uint64_t Next = CN->getZExtValue() + 1;
+      if (isUInt<4>(Next)) {
+        RHS = DAG.getConstant(Next, dl, MVT::i32);
+        CC = ISD::SETULT;
+        break;
+      }
+    }
     CC = ISD::SETUGE;
     std::swap(LHS, RHS);
     break;
