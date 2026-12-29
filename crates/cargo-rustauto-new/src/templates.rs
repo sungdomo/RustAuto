@@ -3,6 +3,145 @@ use rustauto_targets::catalog::CatalogTarget;
 use rustauto_targets::{Architecture, CpuProfile};
 use std::path::Path;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuDebuggerDevice {
+    pub arch_label: &'static str,
+    pub device_name: &'static str,
+    pub ude_core: &'static str,
+    pub winidea_core: &'static str,
+    pub ude_interface: &'static str,
+    pub t32_banner: &'static str,
+}
+
+pub fn resolve_cpu_debugger_device(cpu_profile: CpuProfile, cpu: &str) -> CpuDebuggerDevice {
+    match (cpu_profile, cpu) {
+        (CpuProfile::Tc162, "tc27x") => CpuDebuggerDevice {
+            arch_label: "TriCore",
+            device_name: "TC277TP",
+            ude_core: "Core0",
+            winidea_core: "CPU0",
+            ude_interface: "DAS / UAD2pro",
+            t32_banner: "Infineon AURIX TC3xx (TC1.6.2)",
+        },
+        (CpuProfile::Tc162, "tc39x") => CpuDebuggerDevice {
+            arch_label: "TriCore",
+            device_name: "TC397XP",
+            ude_core: "Core0",
+            winidea_core: "CPU0",
+            ude_interface: "DAS / UAD2pro",
+            t32_banner: "Infineon AURIX TC3xx (TC1.6.2)",
+        },
+        (CpuProfile::Tc162, _) => CpuDebuggerDevice {
+            arch_label: "TriCore",
+            device_name: "TC377TP",
+            ude_core: "Core0",
+            winidea_core: "CPU0",
+            ude_interface: "DAS / UAD2pro",
+            t32_banner: "Infineon AURIX TC3xx (TC1.6.2)",
+        },
+        (CpuProfile::Tc18, "tc49x") => CpuDebuggerDevice {
+            arch_label: "TriCore",
+            device_name: "TC499XE",
+            ude_core: "Core0",
+            winidea_core: "CPU0",
+            ude_interface: "DAS / UAD2next",
+            t32_banner: "Infineon AURIX TC4xx (TC1.8)",
+        },
+        (CpuProfile::Tc18, _) => CpuDebuggerDevice {
+            arch_label: "TriCore",
+            device_name: "TC4D9XP",
+            ude_core: "Core0",
+            winidea_core: "CPU0",
+            ude_interface: "DAS / UAD2next",
+            t32_banner: "Infineon AURIX TC4xx (TC1.8)",
+        },
+        (CpuProfile::G3m, _) => CpuDebuggerDevice {
+            arch_label: "RH850",
+            device_name: "R7F701587",
+            ude_core: "PE1",
+            winidea_core: "PE1",
+            ude_interface: "UAD2pro / E2",
+            t32_banner: "Renesas RH850/G3M",
+        },
+        (CpuProfile::G4mh, _) => CpuDebuggerDevice {
+            arch_label: "RH850",
+            device_name: "R7F702544",
+            ude_core: "PE0",
+            winidea_core: "PE0",
+            ude_interface: "UAD2next / E2",
+            t32_banner: "Renesas RH850/U2x (G4MH)",
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DebuggerProfile {
+    pub arch_label: &'static str,
+    pub device_name: &'static str,
+    pub ude_core: &'static str,
+    pub winidea_core: &'static str,
+    pub ude_interface: &'static str,
+    pub t32_banner: &'static str,
+    pub t32_default_mode: &'static str,
+    pub entry_symbol: &'static str,
+    pub gdb_port: u16,
+    pub board_label: &'static str,
+    pub gdb_reg_cmd: &'static str,
+    pub gdb_reg_doc: &'static str,
+}
+
+impl DebuggerProfile {
+    pub fn resolve(
+        target: &CatalogTarget,
+        cpu: &str,
+        template: TemplateKind,
+        board: BoardMode,
+    ) -> Self {
+        let device = resolve_cpu_debugger_device(target.cpu_profile, cpu);
+        let bsp = select_bsp(target, cpu, board);
+        let entry_symbol = if target.os == "rustauto" || template == TemplateKind::CmakeCpp {
+            "main"
+        } else if target.abi == "ccrh" {
+            "_rust_main"
+        } else {
+            "rust_main"
+        };
+        let t32_default_mode = match board {
+            BoardMode::Silicon => "flash",
+            BoardMode::Qemu | BoardMode::RamHil => "ram",
+        };
+        let board_label = match board {
+            BoardMode::Qemu => "QEMU",
+            BoardMode::Silicon => "Silicon Probe",
+            BoardMode::RamHil => "RAM-HIL Probe",
+        };
+        let (gdb_reg_cmd, gdb_reg_doc) = match target.arch {
+            Architecture::TriCore => (
+                "info registers d2 a0 a1 a8 a9 a10 a11 pc psw pcxi fcx lcx",
+                "Inspect TriCore return register (d2), SDA bases (a0/a1/a8/a9), stack (a10), return addr (a11), and CSA state.",
+            ),
+            Architecture::Rh850 => (
+                "info registers r3 r4 r5 r10 r30 r31 pc psw",
+                "Inspect RH850 stack (r3/sp), gp (r4), tp (r5), return (r10), ep (r30), lp (r31), pc, and psw.",
+            ),
+        };
+        Self {
+            arch_label: device.arch_label,
+            device_name: device.device_name,
+            ude_core: device.ude_core,
+            winidea_core: device.winidea_core,
+            ude_interface: device.ude_interface,
+            t32_banner: device.t32_banner,
+            t32_default_mode,
+            entry_symbol,
+            gdb_port: bsp.gdb_port,
+            board_label,
+            gdb_reg_cmd,
+            gdb_reg_doc,
+        }
+    }
+}
+
 pub struct BspSelection {
     pub bsp_subdir: &'static str,
     pub start_asm: &'static str,
@@ -12,13 +151,14 @@ pub struct BspSelection {
     pub needs_custom_link: bool,
 }
 
-pub fn select_bsp(target: &CatalogTarget, board: BoardMode) -> BspSelection {
+pub fn select_bsp(target: &CatalogTarget, cpu: &str, board: BoardMode) -> BspSelection {
     let is_std = target.os == "rustauto";
-    let (bsp_subdir, t32_cpu) = match target.cpu_profile {
-        CpuProfile::Tc162 => ("tricore-tc3xx", "TC377TP"),
-        CpuProfile::Tc18 => ("tricore-tc4xx", "TC4D9XP"),
-        CpuProfile::G3m | CpuProfile::G4mh => ("rh850-u2x", "R7F702544"),
+    let bsp_subdir = match target.cpu_profile {
+        CpuProfile::Tc162 => "tricore-tc3xx",
+        CpuProfile::Tc18 => "tricore-tc4xx",
+        CpuProfile::G3m | CpuProfile::G4mh => "rh850-u2x",
     };
+    let t32_cpu = resolve_cpu_debugger_device(target.cpu_profile, cpu).device_name;
 
     match board {
         BoardMode::Qemu => BspSelection {
@@ -264,7 +404,7 @@ pub fn render_cargo_config(
     board: BoardMode,
     assets: &ResolvedAssets,
 ) -> String {
-    let bsp = select_bsp(target, board);
+    let bsp = select_bsp(target, cpu, board);
     let is_std = target.os == "rustauto";
     let mut out = format!(
         "[build]\ntarget = \"{}\"\n\n[target.{}]\n",
@@ -332,7 +472,7 @@ fn render_bsp_assembly_snippets(
     board: BoardMode,
     assets: &ResolvedAssets,
 ) -> BspAssemblySnippets {
-    let bsp = select_bsp(target, board);
+    let bsp = select_bsp(target, cpu, board);
     let start_s = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.start_asm);
     let bsp_root = resolve_bsp_root(&assets.bsp_dir).unwrap_or(Path::new("."));
     let bsp_common = assets.bsp_dir.join("common");
@@ -456,7 +596,7 @@ pub fn render_c_ffi_build_rs(
     board: BoardMode,
     assets: &ResolvedAssets,
 ) -> String {
-    let bsp = select_bsp(target, board);
+    let bsp = select_bsp(target, cpu, board);
     let is_std = target.os == "rustauto";
     let (command_import, locate_fn_section, bsp_assembly) = if !is_std && bsp.needs_custom_link {
         let start_s = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.start_asm);
@@ -1229,7 +1369,7 @@ pub fn render_vscode_tasks(
     board: BoardMode,
     assets: &ResolvedAssets,
 ) -> String {
-    let bsp = select_bsp(target, board);
+    let bsp = select_bsp(target, cpu, board);
     let mut tasks: Vec<String> = Vec::new();
     let (debug_elf, release_elf) = if template == TemplateKind::CmakeCpp {
         (
@@ -1478,6 +1618,14 @@ pub fn render_vscode_tasks(
     )
 }
 
+fn default_debug_elf(project_name: &str, target: &CatalogTarget, template: TemplateKind) -> String {
+    if template == TemplateKind::CmakeCpp {
+        format!("build/{project_name}.elf")
+    } else {
+        format!("target/{}/debug/{project_name}", target.triple)
+    }
+}
+
 pub fn render_vscode_launch(
     project_name: &str,
     target: &CatalogTarget,
@@ -1485,21 +1633,10 @@ pub fn render_vscode_launch(
     template: TemplateKind,
     board: BoardMode,
 ) -> String {
-    let bsp = select_bsp(target, board);
-    let entry_sym = if target.os == "rustauto" || template == TemplateKind::CmakeCpp {
-        "main"
-    } else {
-        "rust_main"
-    };
-    let board_label = match board {
-        BoardMode::Qemu => "QEMU",
-        BoardMode::Silicon => "Silicon Probe",
-        BoardMode::RamHil => "RAM-HIL Probe",
-    };
-    let arch_label = match target.arch {
-        Architecture::TriCore => "TriCore",
-        Architecture::Rh850 => "RH850",
-    };
+    let profile = DebuggerProfile::resolve(target, cpu, template, board);
+    let entry_sym = profile.entry_symbol;
+    let board_label = profile.board_label;
+    let arch_label = profile.arch_label;
     let (debug_pre_launch, release_pre_launch) = if board == BoardMode::Qemu {
         (TASK_QEMU_GDB_DEBUG, TASK_QEMU_GDB_RELEASE)
     } else {
@@ -1588,33 +1725,21 @@ pub fn render_vscode_launch(
   ]
 }}
 "#,
-        port = bsp.gdb_port,
+        port = profile.gdb_port,
     )
 }
 
 pub fn render_debug_cmm(
     project_name: &str,
     target: &CatalogTarget,
+    cpu: &str,
     template: TemplateKind,
     board: BoardMode,
 ) -> String {
-    let bsp = select_bsp(target, board);
-    let default_elf = if template == TemplateKind::CmakeCpp {
-        format!("build/{project_name}.elf")
-    } else {
-        format!("target/{}/debug/{project_name}", target.triple)
-    };
-    let entry_sym = if target.os == "rustauto" || template == TemplateKind::CmakeCpp {
-        "main"
-    } else {
-        "rust_main"
-    };
-    let banner = match target.cpu_profile {
-        CpuProfile::Tc162 => "Infineon AURIX TC3xx (TC1.6.2)",
-        CpuProfile::Tc18 => "Infineon AURIX TC4xx (TC1.8)",
-        CpuProfile::G3m => "Renesas RH850/G3M",
-        CpuProfile::G4mh => "Renesas RH850/U2x (G4MH)",
-    };
+    let profile = DebuggerProfile::resolve(target, cpu, template, board);
+    let default_elf = default_debug_elf(project_name, target, template);
+    let entry_sym = profile.entry_symbol;
+    let banner = profile.t32_banner;
 
     format!(
         r#"; =============================================================================
@@ -1638,7 +1763,7 @@ IF "&cpu"==""
 )
 IF "&mode"==""
 (
-  &mode="ram"
+  &mode="{t32_mode}"
 )
 
 RESet
@@ -1676,7 +1801,8 @@ Frame.view /Locals /Caller
 
 ENDDO
 "#,
-        t32_cpu = bsp.t32_cpu,
+        t32_cpu = profile.device_name,
+        t32_mode = profile.t32_default_mode,
         triple = target.triple,
         board = board.as_str(),
     )
@@ -1688,24 +1814,11 @@ pub fn render_gdbinit(
     template: TemplateKind,
     board: BoardMode,
 ) -> String {
-    let bsp = select_bsp(target, board);
-    let entry_sym = if target.os == "rustauto" || template == TemplateKind::CmakeCpp {
-        "main"
-    } else {
-        "rust_main"
-    };
-    let (arch_title, reg_cmd, reg_doc) = match target.arch {
-        Architecture::TriCore => (
-            "TriCore",
-            "info registers d2 a0 a1 a8 a9 a10 a11 pc psw pcxi fcx lcx",
-            "Inspect TriCore return register (d2), SDA bases (a0/a1/a8/a9), stack (a10), return addr (a11), and CSA state.",
-        ),
-        Architecture::Rh850 => (
-            "RH850",
-            "info registers r3 r4 r5 r10 r30 r31 pc psw",
-            "Inspect RH850 stack (r3/sp), gp (r4), tp (r5), return (r10), ep (r30), lp (r31), pc, and psw.",
-        ),
-    };
+    let profile = DebuggerProfile::resolve(target, target.default_cpu, template, board);
+    let entry_sym = profile.entry_symbol;
+    let arch_title = profile.arch_label;
+    let reg_cmd = profile.gdb_reg_cmd;
+    let reg_doc = profile.gdb_reg_doc;
 
     format!(
         r#"# RustAuto GDB Init — {project_name} ({triple}, board: {board})
@@ -1729,7 +1842,7 @@ end
 "#,
         triple = target.triple,
         board = board.as_str(),
-        port = bsp.gdb_port,
+        port = profile.gdb_port,
     )
 }
 
@@ -1740,25 +1853,13 @@ pub fn render_pls_ude_wsx(
     template: TemplateKind,
     board: BoardMode,
 ) -> String {
-    let default_elf = if template == TemplateKind::CmakeCpp {
-        format!("build/{project_name}.elf")
-    } else {
-        format!("target/{}/debug/{project_name}", target.triple)
-    };
-    let entry_sym = if target.os == "rustauto" || template == TemplateKind::CmakeCpp {
-        "main"
-    } else {
-        "rust_main"
-    };
-    let (arch_name, device_name, core_name, interface_hint) = match (target.cpu_profile, cpu) {
-        (CpuProfile::Tc162, "tc27x") => ("TriCore", "TC277TP", "Core0", "DAS / UAD2pro"),
-        (CpuProfile::Tc162, "tc39x") => ("TriCore", "TC397XP", "Core0", "DAS / UAD2pro"),
-        (CpuProfile::Tc162, _) => ("TriCore", "TC377TP", "Core0", "DAS / UAD2pro"),
-        (CpuProfile::Tc18, "tc49x") => ("TriCore", "TC499XE", "Core0", "DAS / UAD2next"),
-        (CpuProfile::Tc18, _) => ("TriCore", "TC4D9XP", "Core0", "DAS / UAD2next"),
-        (CpuProfile::G3m, _) => ("RH850", "R7F701587", "PE1", "UAD2pro / E2"),
-        (CpuProfile::G4mh, _) => ("RH850", "R7F702544", "PE0", "UAD2next / E2"),
-    };
+    let profile = DebuggerProfile::resolve(target, cpu, template, board);
+    let default_elf = default_debug_elf(project_name, target, template);
+    let entry_sym = profile.entry_symbol;
+    let arch_name = profile.arch_label;
+    let device_name = profile.device_name;
+    let core_name = profile.ude_core;
+    let interface_hint = profile.ude_interface;
 
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
@@ -1806,25 +1907,12 @@ pub fn render_winidea_xjrf(
     template: TemplateKind,
     board: BoardMode,
 ) -> String {
-    let default_elf = if template == TemplateKind::CmakeCpp {
-        format!("build/{project_name}.elf")
-    } else {
-        format!("target/{}/debug/{project_name}", target.triple)
-    };
-    let entry_sym = if target.os == "rustauto" || template == TemplateKind::CmakeCpp {
-        "main"
-    } else {
-        "rust_main"
-    };
-    let (arch_name, device_name, core_name) = match (target.cpu_profile, cpu) {
-        (CpuProfile::Tc162, "tc27x") => ("TriCore", "TC277TP", "CPU0"),
-        (CpuProfile::Tc162, "tc39x") => ("TriCore", "TC397XP", "CPU0"),
-        (CpuProfile::Tc162, _) => ("TriCore", "TC377TP", "CPU0"),
-        (CpuProfile::Tc18, "tc49x") => ("TriCore", "TC499XE", "CPU0"),
-        (CpuProfile::Tc18, _) => ("TriCore", "TC4D9XP", "CPU0"),
-        (CpuProfile::G3m, _) => ("RH850", "R7F701587", "PE1"),
-        (CpuProfile::G4mh, _) => ("RH850", "R7F702544", "PE0"),
-    };
+    let profile = DebuggerProfile::resolve(target, cpu, template, board);
+    let default_elf = default_debug_elf(project_name, target, template);
+    let entry_sym = profile.entry_symbol;
+    let arch_name = profile.arch_label;
+    let device_name = profile.device_name;
+    let core_name = profile.winidea_core;
 
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>

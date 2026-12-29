@@ -953,7 +953,7 @@ where
     })?;
 
     let mut written = Vec::new();
-    let bsp = templates::select_bsp(target, board);
+    let bsp = templates::select_bsp(target, cpu, board);
     let rust_toolchain_toml = templates::render_rust_toolchain_toml(&rustup_toolchain);
 
     if cfg.vendor_crates && rustauto_bmhd_dep.is_some() {
@@ -1200,7 +1200,7 @@ where
         write_project_file(
             &cfg.project_dir,
             "debug.cmm",
-            &templates::render_debug_cmm(&package_name, target, cfg.template, board),
+            &templates::render_debug_cmm(&package_name, target, cpu, cfg.template, board),
             &mut written,
         )?;
     }
@@ -4186,6 +4186,224 @@ printf 'MOCK_OBJ:%s\n' "${includes[*]}" > "${out_file}"
                 start_pos < trap_pos,
                 "{name}: .text._start must precede .traptab_tc0 in memory.x"
             );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn debugger_profile_and_all_renderers_cover_full_target_cpu_board_abi_matrix() {
+        for target in TARGET_CATALOG {
+            let valid_boards: &[BoardMode] = match target.arch {
+                Architecture::TriCore => &[BoardMode::Qemu, BoardMode::Silicon, BoardMode::RamHil],
+                Architecture::Rh850 => &[BoardMode::Silicon, BoardMode::RamHil],
+            };
+            let valid_templates: &[TemplateKind] = if target.os == "rustauto" {
+                &[
+                    TemplateKind::Std,
+                    TemplateKind::CFfi,
+                    TemplateKind::CmakeCpp,
+                ]
+            } else {
+                &[
+                    TemplateKind::NoStd,
+                    TemplateKind::CFfi,
+                    TemplateKind::CmakeCpp,
+                ]
+            };
+
+            for &cpu in target.allowed_cpus {
+                let (expected_device, expected_ude_core, expected_winidea_core) = match cpu {
+                    "tc27x" => ("TC277TP", "Core0", "CPU0"),
+                    "tc37x" => ("TC377TP", "Core0", "CPU0"),
+                    "tc39x" => ("TC397XP", "Core0", "CPU0"),
+                    "tc49x" => ("TC499XE", "Core0", "CPU0"),
+                    "tc4dx" => ("TC4D9XP", "Core0", "CPU0"),
+                    "rh850g3m" | "rh850g3kh" => ("R7F701587", "PE1", "PE1"),
+                    "rh850g4mh" | "rh850g4mh-fxu" => ("R7F702544", "PE0", "PE0"),
+                    other => panic!("unexpected catalog CPU '{other}' for {}", target.triple),
+                };
+
+                for &board in valid_boards {
+                    let expected_mode = match board {
+                        BoardMode::Silicon => "flash",
+                        BoardMode::Qemu | BoardMode::RamHil => "ram",
+                    };
+                    let expected_port = if board == BoardMode::Qemu { 1234 } else { 2331 };
+
+                    let bsp = templates::select_bsp(target, cpu, board);
+                    assert_eq!(
+                        bsp.t32_cpu, expected_device,
+                        "select_bsp t32_cpu mismatch for {} / {} / {:?}",
+                        target.triple, cpu, board
+                    );
+                    assert_eq!(bsp.gdb_port, expected_port);
+
+                    for &template in valid_templates {
+                        let expected_entry =
+                            if target.os == "rustauto" || template == TemplateKind::CmakeCpp {
+                                "main"
+                            } else if target.abi == "ccrh" {
+                                "_rust_main"
+                            } else {
+                                "rust_main"
+                            };
+
+                        let profile =
+                            templates::DebuggerProfile::resolve(target, cpu, template, board);
+                        assert_eq!(profile.device_name, expected_device);
+                        assert_eq!(profile.ude_core, expected_ude_core);
+                        assert_eq!(profile.winidea_core, expected_winidea_core);
+                        assert_eq!(profile.t32_default_mode, expected_mode);
+                        assert_eq!(profile.entry_symbol, expected_entry);
+                        assert_eq!(profile.gdb_port, expected_port);
+
+                        let cmm = templates::render_debug_cmm("app", target, cpu, template, board);
+                        assert!(
+                            cmm.contains("ENTRY &elf &cpu &mode"),
+                            "missing ENTRY override in debug.cmm for {} / {}",
+                            target.triple,
+                            cpu
+                        );
+                        assert!(
+                            cmm.contains(&format!("&cpu=\"{expected_device}\"")),
+                            "wrong &cpu in debug.cmm for {} / {}: {cmm}",
+                            target.triple,
+                            cpu
+                        );
+                        assert!(
+                            cmm.contains(&format!("&mode=\"{expected_mode}\"")),
+                            "wrong &mode in debug.cmm for {} / {:?}: {cmm}",
+                            target.triple,
+                            board
+                        );
+                        assert!(
+                            cmm.contains(&format!("IF sYmbol.EXIST({expected_entry})"))
+                                && cmm.contains(&format!("Break.Set {expected_entry} /Program")),
+                            "wrong entry breakpoint in debug.cmm for {} / {:?}: {cmm}",
+                            target.triple,
+                            template
+                        );
+
+                        let wsx =
+                            templates::render_pls_ude_wsx("app", target, cpu, template, board);
+                        assert!(wsx.contains(&format!("<Device>{expected_device}</Device>")));
+                        assert!(wsx.contains(&format!("<Core>{expected_ude_core}</Core>")));
+                        assert!(wsx.contains(&format!(
+                            "<Breakpoint Symbol=\"{expected_entry}\" Enabled=\"true\" />"
+                        )));
+
+                        let xjrf =
+                            templates::render_winidea_xjrf("app", target, cpu, template, board);
+                        assert!(xjrf.contains(&format!("<Device>{expected_device}</Device>")));
+                        assert!(xjrf.contains(&format!("<SubCPU>{expected_device}</SubCPU>")));
+                        assert!(xjrf.contains(&format!("<Core>{expected_winidea_core}</Core>")));
+                        assert!(xjrf.contains(&format!(
+                            "<Breakpoint Symbol=\"{expected_entry}\" Enabled=\"true\" />"
+                        )));
+
+                        let launch =
+                            templates::render_vscode_launch("app", target, cpu, template, board);
+                        assert!(launch.contains(&format!("\"text\": \"break {expected_entry}\"")));
+                        assert!(launch.contains(&format!(
+                            "\"miDebuggerServerAddress\": \"localhost:{expected_port}\""
+                        )));
+
+                        let gdb = templates::render_gdbinit("app", target, template, board);
+                        assert!(gdb.contains(&format!("break {expected_entry}\n")));
+                        assert!(gdb.contains(&format!("target remote localhost:{expected_port}")));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scaffolds_tc39x_silicon_and_rh850_ccrh_end_to_end_debugger_configs() {
+        let root = temp_dir("debugger_metadata_e2e");
+        let prefix = make_mock_prefix(&root);
+
+        // Scenario 1: TriCore TC39x silicon Flash project
+        let tc39x_dir = root.join("tc39x-ecu");
+        scaffold_project(&CliConfig {
+            project_dir: tc39x_dir.clone(),
+            package_name: None,
+            target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+            template: TemplateKind::NoStd,
+            board: Some(BoardMode::Silicon),
+            cpu: Some("tc39x".to_string()),
+            prefix: Some(prefix.clone()),
+            allow_missing_prefix: false,
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::all(),
+            vendor_crates: false,
+            force: false,
+        })
+        .unwrap();
+
+        let tc_cmm = fs::read_to_string(tc39x_dir.join("debug.cmm")).unwrap();
+        assert!(tc_cmm.contains("&cpu=\"TC397XP\""));
+        assert!(tc_cmm.contains("&mode=\"flash\""));
+        assert!(tc_cmm.contains("FLASH.ReProgram ALL /Erase"));
+        assert!(tc_cmm.contains("Break.Set rust_main /Program"));
+
+        let tc_wsx = fs::read_to_string(tc39x_dir.join("debug.wsx")).unwrap();
+        assert!(tc_wsx.contains("<Device>TC397XP</Device>"));
+        assert!(tc_wsx.contains("Symbol=\"rust_main\""));
+
+        let tc_xjrf = fs::read_to_string(tc39x_dir.join("debug.xjrf")).unwrap();
+        assert!(tc_xjrf.contains("<Device>TC397XP</Device>"));
+        assert!(tc_xjrf.contains("Symbol=\"rust_main\""));
+
+        // Scenario 2: RH850 G3M and G4MH CC-RH projects across all five debuggers
+        for (dir_name, triple, expected_device) in [
+            ("rh850-g3m-ccrh", "rh850-g3m-unknown-none-ccrh", "R7F701587"),
+            (
+                "rh850-g4mh-ccrh",
+                "rh850-g4mh-unknown-none-ccrh",
+                "R7F702544",
+            ),
+        ] {
+            let dest = root.join(dir_name);
+            scaffold_project(&CliConfig {
+                project_dir: dest.clone(),
+                package_name: None,
+                target: Some(triple.to_string()),
+                template: TemplateKind::NoStd,
+                board: None,
+                cpu: None,
+                prefix: Some(prefix.clone()),
+                allow_missing_prefix: false,
+                rustup_toolchain: Some("rustauto".to_string()),
+                debuggers: DebuggerSelection::all(),
+                vendor_crates: false,
+                force: false,
+            })
+            .unwrap();
+
+            let launch = fs::read_to_string(dest.join(".vscode/launch.json")).unwrap();
+            assert!(launch.contains("\"text\": \"break _rust_main\""));
+            assert!(!launch.contains("\"text\": \"break rust_main\""));
+
+            let cmm = fs::read_to_string(dest.join("debug.cmm")).unwrap();
+            assert!(cmm.contains(&format!("&cpu=\"{expected_device}\"")));
+            assert!(cmm.contains("&mode=\"flash\""));
+            assert!(cmm.contains("IF sYmbol.EXIST(_rust_main)"));
+            assert!(cmm.contains("Break.Set _rust_main /Program"));
+            assert!(!cmm.contains("Break.Set rust_main /Program"));
+
+            let gdb = fs::read_to_string(dest.join(".gdbinit")).unwrap();
+            assert!(gdb.contains("break _rust_main\n"));
+            assert!(!gdb.contains("break rust_main\n"));
+
+            let wsx = fs::read_to_string(dest.join("debug.wsx")).unwrap();
+            assert!(wsx.contains(&format!("<Device>{expected_device}</Device>")));
+            assert!(wsx.contains("Symbol=\"_rust_main\""));
+            assert!(!wsx.contains("Symbol=\"rust_main\""));
+
+            let xjrf = fs::read_to_string(dest.join("debug.xjrf")).unwrap();
+            assert!(xjrf.contains(&format!("<Device>{expected_device}</Device>")));
+            assert!(xjrf.contains("Symbol=\"_rust_main\""));
+            assert!(!xjrf.contains("Symbol=\"rust_main\""));
         }
 
         let _ = fs::remove_dir_all(&root);
