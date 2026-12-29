@@ -2850,9 +2850,21 @@ pub fn validate_profraw_files(files: &[PathBuf]) -> Result<Vec<ProfRawHeaderInfo
     }
     let mut infos = Vec::with_capacity(files.len());
     for path in files {
-        let bytes = fs::read(path)
+        let mut file = fs::File::open(path)
             .map_err(|e| format!("failed to read .profraw '{}': {e}", path.display()))?;
-        let info = validate_profraw_v10_header(&bytes)
+        let mut header = [0u8; 128];
+        let mut read_len = 0usize;
+        while read_len < header.len() {
+            match file.read(&mut header[read_len..]) {
+                Ok(0) => break,
+                Ok(n) => read_len += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(format!("failed to read .profraw '{}': {e}", path.display()));
+                }
+            }
+        }
+        let info = validate_profraw_v10_header(&header[..read_len])
             .map_err(|e| format!("invalid .profraw '{}': {e}", path.display()))?;
         infos.push(info);
     }
@@ -2980,12 +2992,23 @@ pub fn generate_coverage_exports(
     fs::create_dir_all(artifact_dir)
         .map_err(|e| format!("failed to create {}: {e}", artifact_dir.display()))?;
 
-    let mut artifacts = GeneratedArtifacts::default();
-    let mut cached_llvm_json: Option<String> = None;
-
+    let mut want_html = false;
+    let mut want_lcov = false;
+    let mut want_llvm_json = false;
+    let mut want_cobertura = false;
     for &fmt in formats {
         match fmt {
-            ReportFormat::Html => {
+            ReportFormat::Html => want_html = true,
+            ReportFormat::Lcov => want_lcov = true,
+            ReportFormat::LlvmJson => want_llvm_json = true,
+            ReportFormat::Cobertura => want_cobertura = true,
+        }
+    }
+    let want_text = want_llvm_json || want_cobertura;
+
+    let (html_res, lcov_res, text_res) = thread::scope(|scope| {
+        let html_handle = want_html.then(|| {
+            scope.spawn(move || -> Result<PathBuf, String> {
                 let html_dir = artifact_dir.join("html");
                 fs::create_dir_all(&html_dir)
                     .map_err(|e| format!("failed to create {}: {e}", html_dir.display()))?;
@@ -3009,48 +3032,75 @@ pub fn generate_coverage_exports(
                         String::from_utf8_lossy(&out.stderr)
                     ));
                 }
-                artifacts.html = Some(html_dir.join("index.html"));
-            }
-            ReportFormat::Lcov => {
+                Ok(html_dir.join("index.html"))
+            })
+        });
+
+        let lcov_handle = want_lcov.then(|| {
+            scope.spawn(move || -> Result<PathBuf, String> {
                 let lcov_text =
                     run_llvm_cov_export(elf, profdata, "lcov", ignore_filename_regex, tc)?;
                 let lcov_path = artifact_dir.join("coverage.info");
                 fs::write(&lcov_path, lcov_text)
                     .map_err(|e| format!("failed to write {}: {e}", lcov_path.display()))?;
-                artifacts.lcov = Some(lcov_path);
-            }
-            ReportFormat::LlvmJson => {
-                if cached_llvm_json.is_none() {
-                    cached_llvm_json = Some(run_llvm_cov_export(
-                        elf,
-                        profdata,
-                        "text",
-                        ignore_filename_regex,
-                        tc,
-                    )?);
-                }
-                let json_path = artifact_dir.join("coverage.llvm.json");
-                fs::write(&json_path, cached_llvm_json.as_deref().unwrap())
-                    .map_err(|e| format!("failed to write {}: {e}", json_path.display()))?;
-                artifacts.llvm_json = Some(json_path);
-            }
-            ReportFormat::Cobertura => {
-                if cached_llvm_json.is_none() {
-                    cached_llvm_json = Some(run_llvm_cov_export(
-                        elf,
-                        profdata,
-                        "text",
-                        ignore_filename_regex,
-                        tc,
-                    )?);
-                }
-                let xml = llvm_json_to_cobertura_xml(cached_llvm_json.as_deref().unwrap())?;
-                let xml_path = artifact_dir.join("cobertura.xml");
-                fs::write(&xml_path, xml)
-                    .map_err(|e| format!("failed to write {}: {e}", xml_path.display()))?;
-                artifacts.cobertura = Some(xml_path);
-            }
-        }
+                Ok(lcov_path)
+            })
+        });
+
+        let text_handle = want_text.then(|| {
+            scope.spawn(
+                move || -> Result<(Option<PathBuf>, Option<PathBuf>), String> {
+                    let llvm_json =
+                        run_llvm_cov_export(elf, profdata, "text", ignore_filename_regex, tc)?;
+                    let llvm_json_path = if want_llvm_json {
+                        let json_path = artifact_dir.join("coverage.llvm.json");
+                        fs::write(&json_path, &llvm_json)
+                            .map_err(|e| format!("failed to write {}: {e}", json_path.display()))?;
+                        Some(json_path)
+                    } else {
+                        None
+                    };
+                    let cobertura_path = if want_cobertura {
+                        let xml = llvm_json_to_cobertura_xml(&llvm_json)?;
+                        let xml_path = artifact_dir.join("cobertura.xml");
+                        fs::write(&xml_path, xml)
+                            .map_err(|e| format!("failed to write {}: {e}", xml_path.display()))?;
+                        Some(xml_path)
+                    } else {
+                        None
+                    };
+                    Ok((llvm_json_path, cobertura_path))
+                },
+            )
+        });
+
+        let html_res = html_handle.map(|h| {
+            h.join()
+                .unwrap_or_else(|_| Err("llvm-cov html export thread panicked".to_string()))
+        });
+        let lcov_res = lcov_handle.map(|h| {
+            h.join()
+                .unwrap_or_else(|_| Err("llvm-cov lcov export thread panicked".to_string()))
+        });
+        let text_res = text_handle.map(|h| {
+            h.join()
+                .unwrap_or_else(|_| Err("llvm-cov text export thread panicked".to_string()))
+        });
+
+        (html_res, lcov_res, text_res)
+    });
+
+    let mut artifacts = GeneratedArtifacts::default();
+    if let Some(res) = html_res {
+        artifacts.html = Some(res?);
+    }
+    if let Some(res) = lcov_res {
+        artifacts.lcov = Some(res?);
+    }
+    if let Some(res) = text_res {
+        let (llvm_json, cobertura) = res?;
+        artifacts.llvm_json = llvm_json;
+        artifacts.cobertura = cobertura;
     }
 
     Ok(artifacts)
@@ -6640,6 +6690,309 @@ rustflags = ["-C", "link-arg=-l:member_start.o"]
         assert!(
             !err.contains(".local/rustauto/current"),
             "must not fall back to ~/.local/rustauto when RUSTAUTO_HOME is set: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validate_profraw_files_reads_bounded_header_for_large_short_and_corrupt_files() {
+        let tmp = env::temp_dir().join(format!(
+            "rustauto_cov_profraw_header_read_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Multi-megabyte valid .profraw validates via 128-byte header read.
+        let mut large_payload = vec![0xA5u8; 2 * 1024 * 1024];
+        let valid_header = make_valid_profraw_v10_bytes();
+        large_payload[..128].copy_from_slice(&valid_header[..128]);
+        let p_large = tmp.join("large_valid.profraw");
+        fs::write(&p_large, &large_payload).unwrap();
+        let infos = validate_profraw_files(std::slice::from_ref(&p_large)).unwrap();
+        assert_eq!(
+            infos,
+            vec![ProfRawHeaderInfo {
+                magic: PROF_RAW_MAGIC_32,
+                version: PROF_RAW_VERSION,
+                num_data: 1,
+                num_counters: 4,
+                num_bitmap_bytes: 2,
+                names_size: 16,
+            }]
+        );
+
+        // 2. Files shorter than 128 bytes (empty and partial) still reach header validation.
+        let p_empty = tmp.join("empty.profraw");
+        fs::write(&p_empty, b"").unwrap();
+        let err_empty = validate_profraw_files(&[p_empty]).unwrap_err();
+        assert!(
+            err_empty.contains("profraw payload too small (0 bytes"),
+            "unexpected error for empty profraw: {err_empty}"
+        );
+
+        let p_short = tmp.join("short.profraw");
+        fs::write(&p_short, &valid_header[..64]).unwrap();
+        let err_short = validate_profraw_files(&[p_short]).unwrap_err();
+        assert!(
+            err_short.contains("profraw payload too small (64 bytes"),
+            "unexpected error for short profraw: {err_short}"
+        );
+
+        // 3. Corrupt headers (bad magic and bad version) are rejected.
+        let p_bad_magic = tmp.join("bad_magic.profraw");
+        fs::write(&p_bad_magic, vec![0xFFu8; 256]).unwrap();
+        let err_magic = validate_profraw_files(&[p_bad_magic]).unwrap_err();
+        assert!(
+            err_magic.contains("invalid LLVM Raw Profile magic"),
+            "unexpected error for bad magic: {err_magic}"
+        );
+
+        let mut bad_ver = valid_header.clone();
+        bad_ver[8..16].copy_from_slice(&99u64.to_le_bytes());
+        let p_bad_ver = tmp.join("bad_version.profraw");
+        fs::write(&p_bad_ver, &bad_ver).unwrap();
+        let err_ver = validate_profraw_files(&[p_bad_ver]).unwrap_err();
+        assert!(
+            err_ver.contains("unsupported LLVM Raw Profile version"),
+            "unexpected error for bad version: {err_ver}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generate_coverage_exports_runs_concurrently_with_single_text_export_and_deterministic_errors()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = env::temp_dir().join(format!(
+            "rustauto_cov_concurrent_exports_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let write_script = |name: &str, body: &str| -> PathBuf {
+            let p = tmp.join(name);
+            fs::write(&p, body).unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        let elf = tmp.join("app.elf");
+        let profdata = tmp.join("coverage.profdata");
+        fs::write(&elf, b"ELF").unwrap();
+        fs::write(&profdata, b"PROFDATA").unwrap();
+
+        // 1. Barrier-synchronized mock proves html, lcov, and text execute concurrently
+        //    and that ReportFormat::ALL (and duplicates) invoke `export --format=text` once.
+        for (case_name, formats) in [
+            ("all", ReportFormat::ALL.to_vec()),
+            (
+                "dedup",
+                vec![
+                    ReportFormat::Cobertura,
+                    ReportFormat::Html,
+                    ReportFormat::Lcov,
+                    ReportFormat::LlvmJson,
+                    ReportFormat::Html,
+                    ReportFormat::Cobertura,
+                ],
+            ),
+        ] {
+            let case_dir = tmp.join(case_name);
+            let barrier_dir = case_dir.join("barrier");
+            let log_dir = case_dir.join("invocations");
+            let out_dir = case_dir.join("artifacts");
+            fs::create_dir_all(&barrier_dir).unwrap();
+            fs::create_dir_all(&log_dir).unwrap();
+
+            let script_body = format!(
+                r#"#!/bin/sh
+set -eu
+BARRIER="{barrier}"
+LOGDIR="{logdir}"
+subcmd="$1"
+shift
+tag=""
+outdir=""
+case "$subcmd" in
+  show)
+    tag="html"
+    for a in "$@"; do
+      case "$a" in
+        --output-dir=*) outdir="${{a#--output-dir=}}" ;;
+      esac
+    done
+    ;;
+  export)
+    for a in "$@"; do
+      case "$a" in
+        --format=*) tag="${{a#--format=}}" ;;
+      esac
+    done
+    ;;
+  *)
+    echo "unexpected subcmd: $subcmd" >&2
+    exit 1
+    ;;
+esac
+
+: > "$LOGDIR/${{tag}}_$$"
+: > "$BARRIER/started_${{tag}}"
+
+# Wait until all 3 independent exports have started concurrently.
+i=0
+while [ $i -lt 250 ]; do
+  if [ -f "$BARRIER/started_html" ] && [ -f "$BARRIER/started_lcov" ] && [ -f "$BARRIER/started_text" ]; then
+    break
+  fi
+  sleep 0.02
+  i=$((i + 1))
+done
+if [ ! -f "$BARRIER/started_html" ] || [ ! -f "$BARRIER/started_lcov" ] || [ ! -f "$BARRIER/started_text" ]; then
+  echo "exports did not run concurrently (tag=$tag)" >&2
+  exit 1
+fi
+
+case "$tag" in
+  html)
+    mkdir -p "$outdir"
+    printf '<html><body>MC/DC</body></html>\n' > "$outdir/index.html"
+    ;;
+  lcov)
+    printf 'SF:src/lib.rs\nDA:1,1\nend_of_record\n'
+    ;;
+  text)
+    printf '{{"type":"llvm.coverage.json.export","version":"2.0.1","data":[{{"files":[{{"filename":"src/lib.rs","segments":[[1,1,1,true,true,false]],"branches":[],"summary":{{"lines":{{"count":1,"covered":1,"percent":100.0}},"branches":{{"count":0,"covered":0,"notcovered":0,"percent":0.0}}}}}}],"totals":{{"lines":{{"count":1,"covered":1,"percent":100.0}},"branches":{{"count":0,"covered":0,"notcovered":0,"percent":0.0}}}}}}]}}\n'
+    ;;
+esac
+"#,
+                barrier = barrier_dir.display(),
+                logdir = log_dir.display(),
+            );
+            let mock_cov = write_script(&format!("mock_cov_{case_name}.sh"), &script_body);
+            let tc = ToolchainPaths {
+                rustc: PathBuf::from("rustc"),
+                llvm_profdata: PathBuf::from("llvm-profdata"),
+                llvm_cov: mock_cov,
+                llvm_nm: PathBuf::from("llvm-nm"),
+                toolchain_dir: None,
+            };
+
+            let artifacts =
+                generate_coverage_exports(&elf, &profdata, &out_dir, &formats, &[], &tc).unwrap();
+            assert_eq!(artifacts.html, Some(out_dir.join("html/index.html")));
+            assert_eq!(artifacts.lcov, Some(out_dir.join("coverage.info")));
+            assert_eq!(
+                artifacts.llvm_json,
+                Some(out_dir.join("coverage.llvm.json"))
+            );
+            assert_eq!(artifacts.cobertura, Some(out_dir.join("cobertura.xml")));
+            assert!(
+                fs::read_to_string(artifacts.html.as_ref().unwrap())
+                    .unwrap()
+                    .contains("MC/DC")
+            );
+            assert!(
+                fs::read_to_string(artifacts.lcov.as_ref().unwrap())
+                    .unwrap()
+                    .contains("end_of_record")
+            );
+            assert!(
+                fs::read_to_string(artifacts.llvm_json.as_ref().unwrap())
+                    .unwrap()
+                    .contains("llvm.coverage.json.export")
+            );
+            assert!(
+                fs::read_to_string(artifacts.cobertura.as_ref().unwrap())
+                    .unwrap()
+                    .contains("<coverage")
+            );
+
+            let mut html_calls = 0usize;
+            let mut lcov_calls = 0usize;
+            let mut text_calls = 0usize;
+            for entry in fs::read_dir(&log_dir).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                if name.starts_with("html_") {
+                    html_calls += 1;
+                } else if name.starts_with("lcov_") {
+                    lcov_calls += 1;
+                } else if name.starts_with("text_") {
+                    text_calls += 1;
+                }
+            }
+            assert_eq!(html_calls, 1, "case={case_name}");
+            assert_eq!(lcov_calls, 1, "case={case_name}");
+            assert_eq!(text_calls, 1, "case={case_name}");
+        }
+
+        // 2. Deterministic error order (Html before Lcov) and all threads joined before return.
+        let err_dir = tmp.join("err_case");
+        fs::create_dir_all(&err_dir).unwrap();
+        let text_done = err_dir.join("text_done");
+        let err_script = write_script(
+            "mock_cov_err.sh",
+            &format!(
+                r#"#!/bin/sh
+set -eu
+subcmd="$1"
+shift
+if [ "$subcmd" = "show" ]; then
+  sleep 0.05
+  echo "html boom" >&2
+  exit 1
+fi
+fmt=""
+for a in "$@"; do
+  case "$a" in
+    --format=*) fmt="${{a#--format=}}" ;;
+  esac
+done
+if [ "$fmt" = "lcov" ]; then
+  echo "lcov boom" >&2
+  exit 1
+fi
+sleep 0.08
+: > "{text_done}"
+printf '{{"type":"llvm.coverage.json.export","version":"2.0.1","data":[]}}\n'
+"#,
+                text_done = text_done.display(),
+            ),
+        );
+        let tc_err = ToolchainPaths {
+            rustc: PathBuf::from("rustc"),
+            llvm_profdata: PathBuf::from("llvm-profdata"),
+            llvm_cov: err_script,
+            llvm_nm: PathBuf::from("llvm-nm"),
+            toolchain_dir: None,
+        };
+        let err = generate_coverage_exports(
+            &elf,
+            &profdata,
+            &err_dir.join("out"),
+            &[
+                ReportFormat::Lcov,
+                ReportFormat::LlvmJson,
+                ReportFormat::Html,
+            ],
+            &[],
+            &tc_err,
+        )
+        .unwrap_err();
+        assert!(
+            err.starts_with("llvm-cov show --format=html failed:\n"),
+            "expected deterministic Html error first, got: {err}"
+        );
+        assert!(
+            text_done.exists(),
+            "expected text worker thread to be joined before returning error"
         );
 
         let _ = fs::remove_dir_all(&tmp);
