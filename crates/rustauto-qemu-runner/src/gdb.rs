@@ -1,7 +1,8 @@
-use crate::{PrivateTempDir, wait_child_with_timeout, write_private_file};
-use rustauto_elf::{PT_LOAD, find_symbol_value_elf32, parse_elf32, validate_for_arch};
+use crate::wait_child_with_timeout;
+use rustauto_elf::{PT_LOAD, find_symbol_values_elf32, parse_elf32, validate_for_arch};
 use rustauto_targets::Architecture;
 use rustauto_targets::self_test::is_executable_file;
+use rustauto_targets::temp_fs::{PrivateTempDir, write_private_file};
 use std::env;
 use std::fs;
 use std::io::Read;
@@ -553,8 +554,11 @@ pub fn run_elf_gdb(
     let (hdr, _) = parse_elf32(elf_bytes)?;
     let segments = extract_load_segments(elf_bytes)?;
     let gdb_bin = resolve_gdb_bin(cfg.gdb_bin.as_deref(), arch)?;
-    let halt_addr = find_symbol_value_elf32(elf_bytes, &cfg.halt_symbol).unwrap_or(None);
-    let mb_addr = find_symbol_value_elf32(elf_bytes, "HIL_MAILBOX").unwrap_or(None);
+    let [halt_addr, mb_addr] =
+        match find_symbol_values_elf32(elf_bytes, &[cfg.halt_symbol.as_str(), "HIL_MAILBOX"]) {
+            Ok(vals) => [vals[0], vals[1]],
+            Err(_) => [None, None],
+        };
     let ret_reg = return_register_for_arch(arch);
 
     let temp_dir = PrivateTempDir::new("rustauto-gdb")?;
@@ -729,6 +733,7 @@ pub fn run_elf_gdb(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustauto_elf::test_support::{Elf32Builder, ProgramHeaderSpec, SegmentPayload};
 
     #[test]
     fn builds_batch_script_with_segments_and_mailbox() {
@@ -824,75 +829,18 @@ mod tests {
         assert!(GdbMode::parse("invalid").is_err());
     }
 
-    struct TestPhdr {
-        p_type: u32,
-        p_offset: u32,
-        p_vaddr: u32,
-        p_paddr: u32,
-        p_filesz: u32,
-        p_memsz: u32,
-        p_flags: u32,
-        p_align: u32,
-    }
-
-    fn build_test_elf32(
-        e_machine: u16,
-        e_entry: u32,
-        phdrs: &[TestPhdr],
-        payload: &[u8],
-    ) -> Vec<u8> {
-        let phoff = 52u32;
-        let phentsize = 32u16;
-        let phnum = phdrs.len() as u16;
-        let mut elf = vec![0u8; 52 + phdrs.len() * 32 + payload.len()];
-        elf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
-        elf[4] = 1; // ELFCLASS32
-        elf[5] = 1; // ELFDATA2LSB
-        elf[6] = 1; // EV_CURRENT
-        elf[16..18].copy_from_slice(&rustauto_elf::ET_EXEC.to_le_bytes());
-        elf[18..20].copy_from_slice(&e_machine.to_le_bytes());
-        elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
-        elf[24..28].copy_from_slice(&e_entry.to_le_bytes());
-        elf[28..32].copy_from_slice(&phoff.to_le_bytes());
-        elf[40..42].copy_from_slice(&52u16.to_le_bytes()); // e_ehsize
-        elf[42..44].copy_from_slice(&phentsize.to_le_bytes());
-        elf[44..46].copy_from_slice(&phnum.to_le_bytes());
-
-        for (idx, ph) in phdrs.iter().enumerate() {
-            let base = 52 + idx * 32;
-            elf[base..base + 4].copy_from_slice(&ph.p_type.to_le_bytes());
-            elf[base + 4..base + 8].copy_from_slice(&ph.p_offset.to_le_bytes());
-            elf[base + 8..base + 12].copy_from_slice(&ph.p_vaddr.to_le_bytes());
-            elf[base + 12..base + 16].copy_from_slice(&ph.p_paddr.to_le_bytes());
-            elf[base + 16..base + 20].copy_from_slice(&ph.p_filesz.to_le_bytes());
-            elf[base + 20..base + 24].copy_from_slice(&ph.p_memsz.to_le_bytes());
-            elf[base + 24..base + 28].copy_from_slice(&ph.p_flags.to_le_bytes());
-            elf[base + 28..base + 32].copy_from_slice(&ph.p_align.to_le_bytes());
-        }
-
-        let payload_off = 52 + phdrs.len() * 32;
-        elf[payload_off..payload_off + payload.len()].copy_from_slice(payload);
-        elf
-    }
-
     #[test]
     fn extract_load_segments_rejects_single_segment_above_limit() {
         let oversized = (MAX_LOAD_SEGMENT_BYTES as u32) + 1;
-        let elf = build_test_elf32(
-            rustauto_elf::EM_TRICORE,
+        let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_TRICORE);
+        builder.entry(0x8000_0000).add_phdr(ProgramHeaderSpec::raw(
+            PT_LOAD,
+            0,
             0x8000_0000,
-            &[TestPhdr {
-                p_type: PT_LOAD,
-                p_offset: 0,
-                p_vaddr: 0x8000_0000,
-                p_paddr: 0x8000_0000,
-                p_filesz: 0,
-                p_memsz: oversized,
-                p_flags: 5,
-                p_align: 4,
-            }],
-            &[],
-        );
+            0,
+            oversized,
+        ));
+        let elf = builder.build();
 
         let err = extract_load_segments(&elf).unwrap_err();
         assert!(
@@ -909,33 +857,21 @@ mod tests {
     fn extract_load_segments_rejects_cumulative_size_above_limit() {
         let half_plus_one = (MAX_TOTAL_LOAD_BYTES / 2 + 4096) as u32;
         assert!((half_plus_one as usize) <= MAX_LOAD_SEGMENT_BYTES);
-        let elf = build_test_elf32(
-            rustauto_elf::EM_V800,
-            0xFE00_0000,
-            &[
-                TestPhdr {
-                    p_type: PT_LOAD,
-                    p_offset: 0,
-                    p_vaddr: 0x1000_0000,
-                    p_paddr: 0x1000_0000,
-                    p_filesz: 0,
-                    p_memsz: half_plus_one,
-                    p_flags: 5,
-                    p_align: 4,
-                },
-                TestPhdr {
-                    p_type: PT_LOAD,
-                    p_offset: 0,
-                    p_vaddr: 0x2000_0000,
-                    p_paddr: 0x2000_0000,
-                    p_filesz: 0,
-                    p_memsz: half_plus_one,
-                    p_flags: 6,
-                    p_align: 4,
-                },
-            ],
-            &[],
-        );
+        let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_V800);
+        builder
+            .entry(0xFE00_0000)
+            .add_phdr(ProgramHeaderSpec::raw(
+                PT_LOAD,
+                0,
+                0x1000_0000,
+                0,
+                half_plus_one,
+            ))
+            .add_phdr(ProgramHeaderSpec {
+                p_flags: 6,
+                ..ProgramHeaderSpec::raw(PT_LOAD, 0, 0x2000_0000, 0, half_plus_one)
+            });
+        let elf = builder.build();
 
         let err = extract_load_segments(&elf).unwrap_err();
         assert!(
@@ -950,21 +886,12 @@ mod tests {
 
     #[test]
     fn extract_load_segments_rejects_zero_memsz_with_nonzero_filesz() {
-        let elf = build_test_elf32(
-            rustauto_elf::EM_TRICORE,
-            0x8000_0000,
-            &[TestPhdr {
-                p_type: PT_LOAD,
-                p_offset: 84,
-                p_vaddr: 0x8000_0000,
-                p_paddr: 0x8000_0000,
-                p_filesz: 4,
-                p_memsz: 0,
-                p_flags: 5,
-                p_align: 4,
-            }],
-            &[1, 2, 3, 4],
-        );
+        let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_TRICORE);
+        builder.entry(0x8000_0000).add_phdr(ProgramHeaderSpec {
+            payload: SegmentPayload::Bytes(vec![1, 2, 3, 4]),
+            ..ProgramHeaderSpec::raw(PT_LOAD, 84, 0x8000_0000, 4, 0)
+        });
+        let elf = builder.build();
 
         let err = extract_load_segments(&elf).unwrap_err();
         assert!(
@@ -975,42 +902,28 @@ mod tests {
 
     #[test]
     fn extract_load_segments_rejects_32bit_address_wraparound() {
-        let paddr_wrap = build_test_elf32(
-            rustauto_elf::EM_TRICORE,
-            0x8000_0000,
-            &[TestPhdr {
-                p_type: PT_LOAD,
-                p_offset: 0,
+        let mut paddr_builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_TRICORE);
+        paddr_builder
+            .entry(0x8000_0000)
+            .add_phdr(ProgramHeaderSpec {
                 p_vaddr: 0x8000_0000,
-                p_paddr: 0xFFFF_F000,
-                p_filesz: 0,
-                p_memsz: 0x2000,
-                p_flags: 5,
-                p_align: 4,
-            }],
-            &[],
-        );
+                ..ProgramHeaderSpec::raw(PT_LOAD, 0, 0xFFFF_F000, 0, 0x2000)
+            });
+        let paddr_wrap = paddr_builder.build();
         let err = extract_load_segments(&paddr_wrap).unwrap_err();
         assert!(
             err.contains("wraps 32-bit space"),
             "expected physical wraparound error: {err}"
         );
 
-        let vaddr_wrap = build_test_elf32(
-            rustauto_elf::EM_V800,
-            0xFE00_0000,
-            &[TestPhdr {
-                p_type: PT_LOAD,
-                p_offset: 0,
+        let mut vaddr_builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_V800);
+        vaddr_builder
+            .entry(0xFE00_0000)
+            .add_phdr(ProgramHeaderSpec {
                 p_vaddr: 0xFFFF_F000,
-                p_paddr: 0x0000_0000,
-                p_filesz: 0,
-                p_memsz: 0x2000,
-                p_flags: 5,
-                p_align: 4,
-            }],
-            &[],
-        );
+                ..ProgramHeaderSpec::raw(PT_LOAD, 0, 0x0000_0000, 0, 0x2000)
+            });
+        let vaddr_wrap = vaddr_builder.build();
         let err = extract_load_segments(&vaddr_wrap).unwrap_err();
         assert!(
             err.contains("wraps 32-bit space"),
@@ -1018,21 +931,11 @@ mod tests {
         );
 
         // Segment ending exactly at 0xFFFF_FFFF does not wrap and is accepted.
-        let exact_end = build_test_elf32(
-            rustauto_elf::EM_V800,
-            0xFFFF_F000,
-            &[TestPhdr {
-                p_type: PT_LOAD,
-                p_offset: 0,
-                p_vaddr: 0xFFFF_F000,
-                p_paddr: 0xFFFF_F000,
-                p_filesz: 0,
-                p_memsz: 0x1000,
-                p_flags: 5,
-                p_align: 4,
-            }],
-            &[],
-        );
+        let mut exact_builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_V800);
+        exact_builder
+            .entry(0xFFFF_F000)
+            .add_phdr(ProgramHeaderSpec::raw(PT_LOAD, 0, 0xFFFF_F000, 0, 0x1000));
+        let exact_end = exact_builder.build();
         let segs = extract_load_segments(&exact_end).unwrap();
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].0, 0xFFFF_F000);
@@ -1042,33 +945,20 @@ mod tests {
     #[test]
     fn extract_load_segments_accepts_valid_tricore_and_rh850_images() {
         let tricore_code = [0x00u8, 0x90, 0x00, 0x00];
-        let tricore_elf = build_test_elf32(
-            rustauto_elf::EM_TRICORE,
-            0x8000_0000,
-            &[
-                TestPhdr {
-                    p_type: PT_LOAD,
-                    p_offset: 52 + 2 * 32,
-                    p_vaddr: 0x8000_0000,
-                    p_paddr: 0x8000_0000,
-                    p_filesz: tricore_code.len() as u32,
-                    p_memsz: 16,
-                    p_flags: 5,
-                    p_align: 4,
-                },
-                TestPhdr {
-                    p_type: PT_LOAD,
-                    p_offset: 0,
-                    p_vaddr: 0x7000_0000,
-                    p_paddr: 0x7000_0000,
-                    p_filesz: 0,
-                    p_memsz: 0,
-                    p_flags: 6,
-                    p_align: 4,
-                },
-            ],
-            &tricore_code,
-        );
+        let mut tricore_builder =
+            Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_TRICORE);
+        tricore_builder
+            .entry(0x8000_0000)
+            .add_phdr(ProgramHeaderSpec {
+                p_memsz: 16,
+                p_align: 4,
+                ..ProgramHeaderSpec::load_bytes(0x8000_0000, &tricore_code)
+            })
+            .add_phdr(ProgramHeaderSpec {
+                p_flags: 6,
+                ..ProgramHeaderSpec::raw(PT_LOAD, 0, 0x7000_0000, 0, 0)
+            });
+        let tricore_elf = tricore_builder.build();
         let segs = extract_load_segments(&tricore_elf).unwrap();
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].0, 0x8000_0000);
@@ -1077,21 +967,16 @@ mod tests {
         assert!(segs[0].1[4..].iter().all(|&b| b == 0));
 
         let rh850_code = [0x7F, 0x00, 0x00, 0x00];
-        let rh850_elf = build_test_elf32(
-            rustauto_elf::EM_V800,
-            0xFE00_0000,
-            &[TestPhdr {
-                p_type: PT_LOAD,
-                p_offset: 52 + 32,
-                p_vaddr: 0xFE00_0000,
+        let mut rh850_builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_V800);
+        rh850_builder
+            .entry(0xFE00_0000)
+            .add_phdr(ProgramHeaderSpec {
                 p_paddr: 0,
-                p_filesz: rh850_code.len() as u32,
                 p_memsz: 8,
-                p_flags: 5,
                 p_align: 4,
-            }],
-            &rh850_code,
-        );
+                ..ProgramHeaderSpec::load_bytes(0xFE00_0000, &rh850_code)
+            });
+        let rh850_elf = rh850_builder.build();
         let segs = extract_load_segments(&rh850_elf).unwrap();
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].0, 0xFE00_0000);
@@ -1100,21 +985,15 @@ mod tests {
 
     #[test]
     fn run_elf_gdb_rejects_oversized_segment_before_gdb_or_tempdir() {
-        let elf = build_test_elf32(
-            rustauto_elf::EM_TRICORE,
+        let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_TRICORE);
+        builder.entry(0x8000_0000).add_phdr(ProgramHeaderSpec::raw(
+            PT_LOAD,
+            0,
             0x8000_0000,
-            &[TestPhdr {
-                p_type: PT_LOAD,
-                p_offset: 0,
-                p_vaddr: 0x8000_0000,
-                p_paddr: 0x8000_0000,
-                p_filesz: 0,
-                p_memsz: 0x0800_0000, // 128 MiB
-                p_flags: 5,
-                p_align: 4,
-            }],
-            &[],
-        );
+            0,
+            0x0800_0000, // 128 MiB
+        ));
+        let elf = builder.build();
         let cfg = GdbConfig {
             target: "127.0.0.1:2331".to_string(),
             gdb_bin: Some("/nonexistent/gdb".to_string()),

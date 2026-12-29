@@ -1109,27 +1109,94 @@ pub fn list_elf32_sections(bytes: &[u8]) -> Result<Vec<String>, String> {
     Ok(sections.into_iter().map(|sh| sh.name).collect())
 }
 
-pub fn lookup_symbol_with_fallback(elf: &Path, sym: &str, llvm_nm: &Path) -> Result<u32, String> {
-    let bytes = fs::read(elf).map_err(|e| format!("failed to read {}: {e}", elf.display()))?;
-    if let Ok(addr) = find_elf32_symbol(&bytes, sym) {
-        return Ok(addr);
-    }
-    let out = Command::new(llvm_nm)
-        .arg(elf)
-        .output()
-        .map_err(|e| format!("symbol '{sym}' not in ELF32 symtab and llvm-nm failed: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("llvm-nm failed for {}", elf.display()));
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
+fn parse_llvm_nm_symbols(
+    stdout: &str,
+    syms: &[&str],
+    results: &mut [Option<u32>],
+) -> Result<(), String> {
     for line in stdout.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 3 && parts[2] == sym {
-            return u32::from_str_radix(parts[0], 16)
-                .map_err(|e| format!("invalid address '{}' for {sym}: {e}", parts[0]));
+        if parts.len() >= 3 {
+            for (slot, &sym) in results.iter_mut().zip(syms.iter()) {
+                if slot.is_none() && parts[2] == sym {
+                    let addr = u32::from_str_radix(parts[0], 16)
+                        .map_err(|e| format!("invalid address '{}' for {sym}: {e}", parts[0]))?;
+                    *slot = Some(addr);
+                }
+            }
         }
     }
-    Err(format!("symbol '{sym}' not found in {}", elf.display()))
+    Ok(())
+}
+
+/// Resolve multiple symbols from an in-memory ELF32 buffer first, spawning
+/// `llvm-nm` at most once if any of the first `fallback_trigger_count` symbols
+/// are missing from `.symtab`.
+///
+/// The first `required_count` symbols are mandatory; missing required symbols
+/// (or an `llvm-nm` failure while any required symbol is still unresolved)
+/// return `Err`. Symbols beyond `required_count` are optional and remain `None`
+/// if unresolved or if `llvm-nm` fails.
+fn lookup_symbols_with_fallback_bytes(
+    elf: &Path,
+    elf_bytes: &[u8],
+    syms: &[&str],
+    required_count: usize,
+    fallback_trigger_count: usize,
+    llvm_nm: &Path,
+) -> Result<Vec<Option<u32>>, String> {
+    let mut results = rustauto_elf::find_symbol_values_elf32(elf_bytes, syms)
+        .unwrap_or_else(|_| vec![None; syms.len()]);
+
+    let need_fallback = results
+        .iter()
+        .take(fallback_trigger_count.min(results.len()))
+        .any(Option::is_none);
+
+    if need_fallback {
+        let first_missing_required = results
+            .iter()
+            .take(required_count.min(results.len()))
+            .zip(syms.iter())
+            .find_map(|(slot, &sym)| slot.is_none().then_some(sym));
+
+        match Command::new(llvm_nm).arg(elf).output() {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                parse_llvm_nm_symbols(&stdout, syms, &mut results)?;
+            }
+            Ok(_) => {
+                if first_missing_required.is_some() {
+                    return Err(format!("llvm-nm failed for {}", elf.display()));
+                }
+            }
+            Err(e) => {
+                if let Some(sym) = first_missing_required {
+                    return Err(format!(
+                        "symbol '{sym}' not in ELF32 symtab and llvm-nm failed: {e}"
+                    ));
+                }
+            }
+        }
+    }
+
+    for (slot, &sym) in results
+        .iter()
+        .take(required_count.min(results.len()))
+        .zip(syms.iter())
+    {
+        if slot.is_none() {
+            return Err(format!("symbol '{sym}' not found in {}", elf.display()));
+        }
+    }
+
+    Ok(results)
+}
+
+pub fn lookup_symbol_with_fallback(elf: &Path, sym: &str, llvm_nm: &Path) -> Result<u32, String> {
+    let bytes = fs::read(elf).map_err(|e| format!("failed to read {}: {e}", elf.display()))?;
+    let addrs = lookup_symbols_with_fallback_bytes(elf, &bytes, &[sym], 1, 1, llvm_nm)?;
+    addrs[0].ok_or_else(|| format!("symbol '{sym}' not found in {}", elf.display()))
 }
 
 /// Encode a GDB-RSP packet `$<payload>#<xx>`.
@@ -1515,6 +1582,26 @@ pub fn extract_profile_qemu(
     )
 }
 
+/// Like [`extract_profile_qemu`], reusing a pre-read ELF byte slice to avoid
+/// redundant full-file reads.
+pub fn extract_profile_qemu_with_bytes(
+    elf: &Path,
+    elf_bytes: &[u8],
+    out_profraw: &Path,
+    cfg: &CliConfig,
+    tc: &ToolchainPaths,
+) -> Result<usize, String> {
+    extract_profile_qemu_with_bytes_and_timeout(
+        elf,
+        elf_bytes,
+        out_profraw,
+        cfg,
+        tc,
+        QEMU_CONNECT_ATTEMPTS,
+        QEMU_CONNECT_POLL_INTERVAL,
+    )
+}
+
 pub(crate) fn extract_profile_qemu_with_timeout(
     elf: &Path,
     out_profraw: &Path,
@@ -1527,20 +1614,71 @@ pub(crate) fn extract_profile_qemu_with_timeout(
     if !profile.upstream_qemu_supported && !cfg.has_explicit_qemu_bin(profile) {
         return Err(format_unsupported_qemu_diagnostic(&cfg.target, profile));
     }
+    let elf_bytes = fs::read(elf).map_err(|e| format!("failed to read {}: {e}", elf.display()))?;
+    extract_profile_qemu_with_bytes_and_timeout(
+        elf,
+        &elf_bytes,
+        out_profraw,
+        cfg,
+        tc,
+        connect_attempts,
+        poll_interval,
+    )
+}
 
-    let halt_addr = lookup_symbol_with_fallback(elf, &cfg.halt_symbol, &tc.llvm_nm)?;
-    let buf_addr = lookup_symbol_with_fallback(elf, &cfg.buf_symbol, &tc.llvm_nm)?;
+fn extract_profile_qemu_with_bytes_and_timeout(
+    elf: &Path,
+    elf_bytes: &[u8],
+    out_profraw: &Path,
+    cfg: &CliConfig,
+    tc: &ToolchainPaths,
+    connect_attempts: usize,
+    poll_interval: Duration,
+) -> Result<usize, String> {
+    let profile = cfg.resolve_profile()?;
+    if !profile.upstream_qemu_supported && !cfg.has_explicit_qemu_bin(profile) {
+        return Err(format_unsupported_qemu_diagnostic(&cfg.target, profile));
+    }
 
-    let len_source = match profile.qemu_length_strategy {
-        QemuLengthStrategy::TriCoreRegD2 => QemuLenSource::TriCoreRegD2,
+    let (halt_addr, buf_addr, len_source) = match profile.qemu_length_strategy {
+        QemuLengthStrategy::TriCoreRegD2 => {
+            let addrs = lookup_symbols_with_fallback_bytes(
+                elf,
+                elf_bytes,
+                &[cfg.halt_symbol.as_str(), cfg.buf_symbol.as_str()],
+                2,
+                2,
+                &tc.llvm_nm,
+            )?;
+            (
+                addrs[0].unwrap(),
+                addrs[1].unwrap(),
+                QemuLenSource::TriCoreRegD2,
+            )
+        }
         QemuLengthStrategy::SymbolOrMailbox { len_symbol } => {
-            if let Ok(len_addr) = lookup_symbol_with_fallback(elf, len_symbol, &tc.llvm_nm) {
+            // Only spawn llvm-nm if halt_symbol, buf_symbol, or len_symbol is missing.
+            // If len_symbol is already present in .symtab, HIL_MAILBOX is not needed.
+            let addrs = lookup_symbols_with_fallback_bytes(
+                elf,
+                elf_bytes,
+                &[
+                    cfg.halt_symbol.as_str(),
+                    cfg.buf_symbol.as_str(),
+                    len_symbol,
+                    "HIL_MAILBOX",
+                ],
+                2,
+                3,
+                &tc.llvm_nm,
+            )?;
+            let len_src = if let Some(len_addr) = addrs[2] {
                 QemuLenSource::SymbolU32(len_addr)
             } else {
-                let mbox_addr = lookup_symbol_with_fallback(elf, "HIL_MAILBOX", &tc.llvm_nm)
-                    .unwrap_or_else(|_| cfg.effective_mailbox_addr(profile));
+                let mbox_addr = addrs[3].unwrap_or_else(|| cfg.effective_mailbox_addr(profile));
                 QemuLenSource::Mailbox(mbox_addr)
-            }
+            };
+            (addrs[0].unwrap(), addrs[1].unwrap(), len_src)
         }
     };
 
@@ -1937,14 +2075,43 @@ pub fn extract_profile_winidea_with_python(
     python_bin: &str,
     extra_env: &[(&str, &str)],
 ) -> Result<usize, String> {
+    let _ = cfg.resolve_profile()?;
+    let elf_bytes = fs::read(elf).map_err(|e| format!("failed to read {}: {e}", elf.display()))?;
+    extract_profile_winidea_with_python_bytes(
+        elf,
+        &elf_bytes,
+        out_profraw,
+        cfg,
+        tc,
+        python_bin,
+        extra_env,
+    )
+}
+
+fn extract_profile_winidea_with_python_bytes(
+    elf: &Path,
+    elf_bytes: &[u8],
+    out_profraw: &Path,
+    cfg: &CliConfig,
+    tc: &ToolchainPaths,
+    python_bin: &str,
+    extra_env: &[(&str, &str)],
+) -> Result<usize, String> {
     let profile = cfg.resolve_profile()?;
     let mailbox_addr = cfg.effective_mailbox_addr(profile);
 
-    let elf_bytes = fs::read(elf).map_err(|e| format!("failed to read {}: {e}", elf.display()))?;
-    validate_winidea_elf32_image_for_profile(&elf_bytes, profile)?;
+    validate_winidea_elf32_image_for_profile(elf_bytes, profile)?;
 
-    let halt_addr = lookup_symbol_with_fallback(elf, &cfg.halt_symbol, &tc.llvm_nm)?;
-    let buf_addr = lookup_symbol_with_fallback(elf, &cfg.buf_symbol, &tc.llvm_nm)?;
+    let addrs = lookup_symbols_with_fallback_bytes(
+        elf,
+        elf_bytes,
+        &[cfg.halt_symbol.as_str(), cfg.buf_symbol.as_str()],
+        2,
+        2,
+        &tc.llvm_nm,
+    )?;
+    let halt_addr = addrs[0].unwrap();
+    let buf_addr = addrs[1].unwrap();
     validate_winidea_addresses_for_profile(halt_addr, buf_addr, mailbox_addr, profile)?;
 
     let ram_windows_arg = format_ram_windows_arg(profile.ram_windows);
@@ -1995,6 +2162,19 @@ pub fn extract_profile_winidea(
 ) -> Result<usize, String> {
     let python = env::var("HIL_PYTHON").unwrap_or_else(|_| "python3".to_string());
     extract_profile_winidea_with_python(elf, out_profraw, cfg, tc, &python, &[])
+}
+
+/// Like [`extract_profile_winidea`], reusing a pre-read ELF byte slice to avoid
+/// redundant full-file reads.
+pub fn extract_profile_winidea_with_bytes(
+    elf: &Path,
+    elf_bytes: &[u8],
+    out_profraw: &Path,
+    cfg: &CliConfig,
+    tc: &ToolchainPaths,
+) -> Result<usize, String> {
+    let python = env::var("HIL_PYTHON").unwrap_or_else(|_| "python3".to_string());
+    extract_profile_winidea_with_python_bytes(elf, elf_bytes, out_profraw, cfg, tc, &python, &[])
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2814,27 +2994,23 @@ fn is_c_cpp_source_path(name: &str) -> bool {
         })
 }
 
-/// Inspect an ELF32 binary for C/C++ translation units via `.symtab` `STT_FILE`
-/// symbols and (when absent) `.debug_str` filename strings.
-pub fn detect_elf32_c_cpp_units(bytes: &[u8]) -> Vec<String> {
-    let Ok((hdr, _)) = rustauto_elf::parse_elf32(bytes) else {
-        return Vec::new();
-    };
-    let Ok(sections) = rustauto_elf::parse_elf32_sections(bytes, &hdr) else {
-        return Vec::new();
-    };
-
+fn detect_elf32_c_cpp_units_from_sections(
+    bytes: &[u8],
+    sections: &[rustauto_elf::Elf32Shdr],
+) -> Vec<String> {
     let mut units = Vec::new();
-    if let Ok(syms) = rustauto_elf::parse_elf32_symbols(bytes, &sections) {
-        for sym in syms {
-            if sym.st_type() == STT_FILE && is_c_cpp_source_path(&sym.name) {
-                units.push(sym.name);
+    let _ = rustauto_elf::visit_elf32_symbols(bytes, sections, |sym| {
+        if sym.st_type() == STT_FILE {
+            let name = String::from_utf8_lossy(sym.name);
+            if is_c_cpp_source_path(&name) {
+                units.push(name.into_owned());
             }
         }
-    }
+        std::ops::ControlFlow::Continue(())
+    });
 
     if units.is_empty() {
-        for sh in &sections {
+        for sh in sections {
             if sh.name != ".debug_str" || sh.sh_size == 0 {
                 continue;
             }
@@ -2856,6 +3032,18 @@ pub fn detect_elf32_c_cpp_units(bytes: &[u8]) -> Vec<String> {
     units.sort();
     units.dedup();
     units
+}
+
+/// Inspect an ELF32 binary for C/C++ translation units via `.symtab` `STT_FILE`
+/// symbols and (when absent) `.debug_str` filename strings.
+pub fn detect_elf32_c_cpp_units(bytes: &[u8]) -> Vec<String> {
+    let Ok((hdr, _)) = rustauto_elf::parse_elf32(bytes) else {
+        return Vec::new();
+    };
+    let Ok(sections) = rustauto_elf::parse_elf32_sections(bytes, &hdr) else {
+        return Vec::new();
+    };
+    detect_elf32_c_cpp_units_from_sections(bytes, &sections)
 }
 
 /// Extract C/C++ source filenames that have coverage rows in an `llvm-cov report` table.
@@ -2908,18 +3096,22 @@ pub fn inspect_c_cpp_instrumentation(
     raw_report: Option<&str>,
     mode: &str,
 ) -> CCppInstrumentationStatus {
-    let c_cpp_units_detected = detect_elf32_c_cpp_units(elf_bytes);
+    let sections = rustauto_elf::parse_elf32(elf_bytes)
+        .ok()
+        .and_then(|(hdr, _)| rustauto_elf::parse_elf32_sections(elf_bytes, &hdr).ok());
+
+    let c_cpp_units_detected = sections
+        .as_deref()
+        .map(|secs| detect_elf32_c_cpp_units_from_sections(elf_bytes, secs))
+        .unwrap_or_default();
     let c_cpp_mapped_files = raw_report
         .map(extract_mapped_c_cpp_files_from_report)
         .unwrap_or_default();
 
-    let has_covmap_section = rustauto_elf::parse_elf32(elf_bytes)
-        .ok()
-        .and_then(|(hdr, _)| rustauto_elf::parse_elf32_sections(elf_bytes, &hdr).ok())
-        .is_some_and(|secs| {
-            secs.iter()
-                .any(|sh| sh.name == "__llvm_covmap" && sh.sh_size > 0)
-        });
+    let has_covmap_section = sections.as_deref().is_some_and(|secs| {
+        secs.iter()
+            .any(|sh| sh.name == "__llvm_covmap" && sh.sh_size > 0)
+    });
 
     let missing_c_cpp_coverage = !c_cpp_units_detected.is_empty()
         && (!has_covmap_section || (raw_report.is_some() && c_cpp_mapped_files.is_empty()));
@@ -5544,5 +5736,143 @@ sys.exit(1)
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lookup_symbols_with_fallback_spawns_llvm_nm_at_most_once() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = env::temp_dir().join(format!("rustauto_cov_batch_nm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let elf_bytes = build_elf32_with_load_and_symbols(
+            rustauto_elf::EM_TRICORE,
+            0x7010_0000,
+            &[(0x7010_0000, 16, 16)],
+            &[
+                ("_halt", 0x7010_0000, rustauto_elf::STT_FUNC),
+                ("g_prof_buf", 0x7010_0100, 1),
+            ],
+            &[],
+        );
+        let elf_path = tmp.join("test.elf");
+        fs::write(&elf_path, &elf_bytes).unwrap();
+
+        let counter_path = tmp.join("nm_calls.txt");
+        let fake_nm = tmp.join("fake-llvm-nm.sh");
+        let nm_script = format!(
+            "#!/bin/sh\necho x >> '{}'\nprintf '70100200 D g_prof_len\\n70100300 D HIL_MAILBOX\\n70100400 T extra_sym\\n'\n",
+            counter_path.display()
+        );
+        fs::write(&fake_nm, nm_script).unwrap();
+        let mut perms = fs::metadata(&fake_nm).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_nm, perms).unwrap();
+
+        // 1. All needed symbols present in .symtab -> 0 llvm-nm invocations.
+        let hit = lookup_symbols_with_fallback_bytes(
+            &elf_path,
+            &elf_bytes,
+            &["_halt", "g_prof_buf"],
+            2,
+            2,
+            &fake_nm,
+        )
+        .unwrap();
+        assert_eq!(hit, vec![Some(0x7010_0000), Some(0x7010_0100)]);
+        assert!(
+            !counter_path.exists(),
+            "llvm-nm must not be spawned when all symbols are in .symtab"
+        );
+
+        // 2. Multiple missing symbols -> llvm-nm spawned exactly ONCE.
+        let mixed = lookup_symbols_with_fallback_bytes(
+            &elf_path,
+            &elf_bytes,
+            &["_halt", "extra_sym", "g_prof_len", "HIL_MAILBOX"],
+            2,
+            3,
+            &fake_nm,
+        )
+        .unwrap();
+        assert_eq!(
+            mixed,
+            vec![
+                Some(0x7010_0000),
+                Some(0x7010_0400),
+                Some(0x7010_0200),
+                Some(0x7010_0300),
+            ]
+        );
+        let calls = fs::read_to_string(&counter_path).unwrap().lines().count();
+        assert_eq!(calls, 1, "expected exactly 1 llvm-nm invocation");
+
+        // 3. Optional symbol missing + failing llvm-nm -> required symbols still succeed.
+        let failing_nm = tmp.join("failing-llvm-nm.sh");
+        fs::write(&failing_nm, "#!/bin/sh\nexit 1\n").unwrap();
+        let mut perms2 = fs::metadata(&failing_nm).unwrap().permissions();
+        perms2.set_mode(0o755);
+        fs::set_permissions(&failing_nm, perms2).unwrap();
+
+        let opt_miss = lookup_symbols_with_fallback_bytes(
+            &elf_path,
+            &elf_bytes,
+            &["_halt", "g_prof_buf", "g_prof_len", "HIL_MAILBOX"],
+            2,
+            3,
+            &failing_nm,
+        )
+        .unwrap();
+        assert_eq!(
+            opt_miss,
+            vec![Some(0x7010_0000), Some(0x7010_0100), None, None]
+        );
+
+        // 4. Required symbol missing + failing llvm-nm -> returns Err.
+        let req_miss = lookup_symbols_with_fallback_bytes(
+            &elf_path,
+            &elf_bytes,
+            &["_halt", "missing_req"],
+            2,
+            2,
+            &failing_nm,
+        );
+        assert!(req_miss.is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detect_elf32_c_cpp_units_scans_stt_file_and_debug_str_fallback() {
+        let elf_with_stt_file = build_elf32_with_load_and_symbols(
+            rustauto_elf::EM_TRICORE,
+            0x7010_0000,
+            &[(0x7010_0000, 16, 16)],
+            &[
+                ("not_a_file.c", 0x7010_0000, rustauto_elf::STT_FUNC),
+                ("driver.c", 0, STT_FILE),
+                ("driver.c", 0, STT_FILE),
+                ("controller.cpp", 0, STT_FILE),
+                ("lib.rs", 0, STT_FILE),
+            ],
+            &[],
+        );
+        assert_eq!(
+            detect_elf32_c_cpp_units(&elf_with_stt_file),
+            vec!["controller.cpp", "driver.c"]
+        );
+
+        // When no STT_FILE C/C++ symbols exist, falls back to .debug_str.
+        let elf_debug_str = build_elf32_with_load_and_symbols(
+            rustauto_elf::EM_TRICORE,
+            0x7010_0000,
+            &[(0x7010_0000, 16, 16)],
+            &[("main.rs", 0, STT_FILE)],
+            &[(".debug_str", b"main.rs\0hal/can_bus.cxx\0-O2\0")],
+        );
+        assert_eq!(
+            detect_elf32_c_cpp_units(&elf_debug_str),
+            vec!["hal/can_bus.cxx"]
+        );
     }
 }

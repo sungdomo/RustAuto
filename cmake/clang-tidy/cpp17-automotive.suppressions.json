@@ -1,0 +1,227 @@
+{
+  "schema_version": "1.0.0",
+  "preset": "cpp17",
+  "preset_file": "cpp17-automotive.clang-tidy",
+  "description": "Machine-readable ISO 26262-6 suppression manifest for the 25 globally suppressed checks in cmake/clang-tidy/cpp17-automotive.clang-tidy.",
+  "suppressions": [
+    {
+      "check_id": "clang-analyzer-osx.*",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "macOS/Darwin Cocoa and CoreFoundation analyzer checks are not applicable to freestanding bare-metal TriCore and RH850 automotive MCUs.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "clang-analyzer-fuchsia.*",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Fuchsia OS handle and syscall analyzer checks are not applicable to freestanding bare-metal TriCore and RH850 automotive MCUs.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "clang-analyzer-webkit.*",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "WebKit browser engine reference-counting checks are not applicable to freestanding automotive firmware.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "clang-analyzer-optin.osx.*",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Opt-in macOS/Objective-C analyzer checks are not applicable to freestanding bare-metal TriCore and RH850 targets.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "clang-analyzer-optin.mpi.*",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "HPC Message Passing Interface (MPI) checks are not applicable to single-chip automotive ECU firmware.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "clang-analyzer-optin.performance.GCDAntipattern",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Apple Grand Central Dispatch (GCD) antipattern check is host/macOS-only and not applicable to bare-metal MCUs.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "bugprone-easily-swappable-parameters",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Table 1",
+      "rationale": "Stylistic heuristic that produces high false-positive rates on fixed C/C++ driver and AUTOSAR FFI signatures with adjacent scalar parameters.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "bugprone-reserved-identifier",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Freestanding AURIX iLLD, Renesas CC-RH BSP headers, and startup/linker symbols intentionally use leading-underscore identifiers.",
+      "mapped_rules": [
+        {"standard": "SEI-CERT-C", "rule_id": "DCL37-C", "category": "Required"},
+        {"standard": "SEI-CERT-CPP", "rule_id": "DCL51-CPP", "category": "Required"},
+        {"standard": "MISRA-C-2012", "rule_id": "Rule 21.1", "category": "Required"}
+      ]
+    },
+    {
+      "check_id": "cert-dcl37-c",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Alias of bugprone-reserved-identifier; suppressed to avoid false positives on vendor iLLD/CC-RH headers and freestanding CRT symbols.",
+      "mapped_rules": [
+        {"standard": "SEI-CERT-C", "rule_id": "DCL37-C", "category": "Required"},
+        {"standard": "MISRA-C-2012", "rule_id": "Rule 21.1", "category": "Required"}
+      ]
+    },
+    {
+      "check_id": "cert-dcl51-cpp",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Alias of bugprone-reserved-identifier for C++; suppressed for vendor register headers and freestanding runtime symbols.",
+      "mapped_rules": [
+        {"standard": "SEI-CERT-CPP", "rule_id": "DCL51-CPP", "category": "Required"}
+      ]
+    },
+    {
+      "check_id": "cppcoreguidelines-avoid-c-arrays",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "C-style fixed arrays are required at C/Rust FFI boundaries, linker-placed DMA buffers, and vendor register struct layouts.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "cppcoreguidelines-avoid-magic-numbers",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Table 1",
+      "rationale": "Stylistic check producing excessive noise on hardware bitmasks, register addresses, CRC polynomials, and DSP filter coefficients.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "cppcoreguidelines-avoid-non-const-global-variables",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Bare-metal ECU firmware relies on statically allocated mutable state in .sdata/.sbss, ISR shared flags, and memory-mapped peripheral descriptors without heap allocation.",
+      "mapped_rules": [
+        {"standard": "AUTOSAR-CPP14", "rule_id": "A7-1-1", "category": "Required"}
+      ]
+    },
+    {
+      "check_id": "cppcoreguidelines-macro-usage",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Vendor BSP/iLLD headers, ISR attribute wrappers, and conditional compilation guards require preprocessor macros in freestanding C++17 firmware.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "cppcoreguidelines-owning-memory",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Requires GSL gsl::owner<T> annotations not bundled in freestanding automotive C++17 toolchains; resource leaks are checked by clang-analyzer-cplusplus.NewDeleteLeaks.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "cppcoreguidelines-pro-bounds-array-to-pointer-decay",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Array-to-pointer decay occurs at C11/Rust FFI boundaries and string literal diagnostics in freestanding firmware without std::span (C++20).",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "cppcoreguidelines-pro-bounds-pointer-arithmetic",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Low-level DMA ring buffers, flash programming routines, and MMIO register arrays require controlled pointer arithmetic on bare-metal MCUs.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "cppcoreguidelines-pro-type-reinterpret-cast",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Memory-mapped I/O (MMIO) peripheral base address binding requires converting integer physical addresses to volatile register pointers.",
+      "mapped_rules": [
+        {"standard": "AUTOSAR-CPP14", "rule_id": "A5-2-4", "category": "Required"}
+      ]
+    },
+    {
+      "check_id": "cppcoreguidelines-pro-type-vararg",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Interoperability with freestanding C stdio/RTT diagnostic formatting helpers (snprintf/printf) requires calling C variadic functions.",
+      "mapped_rules": [
+        {"standard": "SEI-CERT-CPP", "rule_id": "DCL50-CPP", "category": "Required"}
+      ]
+    },
+    {
+      "check_id": "hicpp-avoid-c-arrays",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Alias of cppcoreguidelines-avoid-c-arrays; suppressed for C/Rust FFI interfaces and hardware-aligned static buffers.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "hicpp-braces-around-statements",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Table 1",
+      "rationale": "Formatting/style rule enforced via project formatting conventions rather than static defect analysis to avoid noisy diffs in vendor/example C++ sources.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "hicpp-no-array-decay",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Alias of cppcoreguidelines-pro-bounds-array-to-pointer-decay; suppressed for C11/Rust FFI boundaries in C++17 (pre-std::span).",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "hicpp-no-assembler",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Freestanding TriCore (dsync/isync/mtcr/disable/enable) and RH850 (syncm/syncp/di/ei/stsr/ldsr) hardware control requires encapsulated inline assembly.",
+      "mapped_rules": [
+        {"standard": "AUTOSAR-CPP14", "rule_id": "A7-4-1", "category": "Required"}
+      ]
+    },
+    {
+      "check_id": "hicpp-uppercase-literal-suffix",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Table 1",
+      "rationale": "Stylistic literal-casing rule (e.g., 1.5f vs 1.5F, 0u vs 0U) suppressed to avoid false positives on standard automotive C/C++ constants and vendor headers.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "hicpp-vararg",
+      "scope": "global_preset",
+      "targets": ["tricore-tc162", "tricore-tc18", "rh850-g3m", "rh850-g4mh"],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Alias of cppcoreguidelines-pro-type-vararg; suppressed for freestanding C stdio/RTT diagnostic logging calls.",
+      "mapped_rules": [
+        {"standard": "SEI-CERT-CPP", "rule_id": "DCL50-CPP", "category": "Required"}
+      ]
+    }
+  ]
+}

@@ -84,6 +84,7 @@ build_tarball() {
   if [[ -d "${ROOT_DIR}/cmake/clang-tidy" ]]; then
     mkdir -p "${pkg_dir}/cmake/clang-tidy"
     cp "${ROOT_DIR}"/cmake/clang-tidy/*.clang-tidy "${pkg_dir}/cmake/clang-tidy/"
+    cp "${ROOT_DIR}"/cmake/clang-tidy/*.json "${pkg_dir}/cmake/clang-tidy/"
   fi
   cp -a "${ROOT_DIR}/bsp/common/." "${pkg_dir}/bsp/common/"
   cp -a "${ROOT_DIR}/bsp/tricore-tc3xx/." "${pkg_dir}/bsp/tricore-tc3xx/"

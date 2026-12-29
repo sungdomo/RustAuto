@@ -97,7 +97,14 @@ For C11 and C++17 firmware modules (standalone CMake projects and mixed Rust + C
 | `cppcoreguidelines-*` | C++ Core Guidelines & AUTOSAR C++14 (`A4`, `A7`, `A8`, `A12`, `M5`) | Uninitialized variables, narrowing conversions, slicing, special member function invariants, `noexcept` move/swap/destructor rules |
 | `hicpp-*` | High Integrity C++ v4.0 & AUTOSAR C++14 (`A4`, `A7`, `A10`, `A12`, `M6`) | Deprecated C headers, missing `switch` defaults, implicit conversions, `override` enforcement, `nullptr` usage, explicit move/copy rules |
 
-- **Freestanding TriCore / RH850 Suppressions**: To avoid false positives on bare-metal MMIO register headers, iLLD/CC-RH vendor macros, inline assembly (`dsync`/`syncm`/`mtcr`/`stsr`), and C FFI boundaries, the curated presets explicitly suppress host-only analyzers (`clang-analyzer-osx.*`, `clang-analyzer-fuchsia.*`, `clang-analyzer-webkit.*`, `clang-analyzer-optin.osx.*`, `clang-analyzer-optin.mpi.*`, `clang-analyzer-optin.performance.GCDAntipattern`) and noisy stylistic/MMIO checks (`bugprone-easily-swappable-parameters`, `bugprone-reserved-identifier`, `cert-dcl37-c`, `cert-dcl51-cpp`, `cppcoreguidelines-avoid-magic-numbers`, `cppcoreguidelines-pro-type-reinterpret-cast`, `cppcoreguidelines-pro-bounds-pointer-arithmetic`, `cppcoreguidelines-pro-bounds-array-to-pointer-decay`, `cppcoreguidelines-pro-type-vararg`, `cppcoreguidelines-avoid-c-arrays`, `cppcoreguidelines-avoid-non-const-global-variables`, `cppcoreguidelines-macro-usage`, `cppcoreguidelines-owning-memory`, `hicpp-avoid-c-arrays`, `hicpp-braces-around-statements`, `hicpp-no-array-decay`, `hicpp-no-assembler`, `hicpp-uppercase-literal-suffix`, `hicpp-vararg`).
+- **Freestanding TriCore / RH850 Suppressions (Machine-Readable Manifests)**: To avoid false positives on bare-metal MMIO register headers, iLLD/CC-RH vendor macros, inline assembly (`dsync`/`syncm`/`mtcr`/`stsr`), and C FFI boundaries, the curated presets explicitly suppress host-only analyzers (`clang-analyzer-osx.*`, `clang-analyzer-fuchsia.*`, `clang-analyzer-webkit.*`, `clang-analyzer-optin.osx.*`, `clang-analyzer-optin.mpi.*`, `clang-analyzer-optin.performance.GCDAntipattern`) and noisy stylistic/MMIO checks (`bugprone-easily-swappable-parameters`, `bugprone-reserved-identifier`, `cert-dcl37-c`, `cert-dcl51-cpp`, `cppcoreguidelines-avoid-magic-numbers`, `cppcoreguidelines-pro-type-reinterpret-cast`, `cppcoreguidelines-pro-bounds-pointer-arithmetic`, `cppcoreguidelines-pro-bounds-array-to-pointer-decay`, `cppcoreguidelines-pro-type-vararg`, `cppcoreguidelines-avoid-c-arrays`, `cppcoreguidelines-avoid-non-const-global-variables`, `cppcoreguidelines-macro-usage`, `cppcoreguidelines-owning-memory`, `hicpp-avoid-c-arrays`, `hicpp-braces-around-statements`, `hicpp-no-array-decay`, `hicpp-no-assembler`, `hicpp-uppercase-literal-suffix`, `hicpp-vararg`). Every global suppression is tracked with target scope, ISO 26262-6 rationale, and mapped standard rules in machine-readable manifests alongside the presets:
+  - `cmake/clang-tidy/c11-automotive.suppressions.json` (10 globally suppressed checks)
+  - `cmake/clang-tidy/cpp17-automotive.suppressions.json` (25 globally suppressed checks)
+- **ISO 26262-6 Compliance Artifacts & `NOLINT` Auditing (`scripts/clang-tidy-report.py`)**:
+  - **Rule-Taxonomy Catalog (`cmake/clang-tidy/rule-taxonomies.json`)**: Versioned catalog mapping active `clang-tidy` checks to `SEI-CERT-C`, `SEI-CERT-CPP`, `AUTOSAR-CPP14`, and partial `MISRA-C-2012` rule IDs with `Mandatory`, `Required`, or `Advisory` categories.
+  - **Enriched SARIF 2.1.0 (`--sarif` / CMake `SARIF`)**: Populates `runs[].taxonomies`, `tool.driver.supportedTaxonomies`, per-rule `relationships`, and `results[].suppressions` (`kind: "inSource"`) for inline `NOLINT`, `NOLINTNEXTLINE`, and `NOLINTBEGIN`/`NOLINTEND` directives.
+  - **Compliance Matrix (`--compliance-matrix`, `--compliance-matrix-md`, `--compliance-matrix-csv` / CMake `COMPLIANCE_MATRIX`, `COMPLIANCE_MATRIX_MD`, `COMPLIANCE_MATRIX_CSV`)**: Emits per-rule and per-standard `pass`, `fail`, `suppressed`, and `external_analyzer_required` counts in JSON, Markdown, and CSV.
+  - **Deviation Register & Strict CI Enforcement (`--deviation-register`, `--strict-deviations` / CMake `DEVIATION_REGISTER`, `STRICT_DEVIATIONS`)**: Merges preset suppression manifests with scanned inline `NOLINT*` directives; when `--strict-deviations` (or CMake `STRICT_DEVIATIONS`) is enabled, any inline `NOLINT`, `NOLINTNEXTLINE`, or `NOLINTBEGIN` lacking a trailing rationale comment causes a non-zero exit code.
 - **Opt-In Enforcement**: `rustauto-safety-check` intentionally remains focused on fast compiler flag validation so incremental builds pay zero AST-parsing overhead unless the user opts in via `-DRUSTAUTO_ENABLE_CLANG_TIDY=ON` or invokes `clang-tidy` directly.
 
 ```bash
@@ -109,6 +116,17 @@ cmake -S examples/cmake-cpp-demo -B build/cmake-tidy-tc49x \
   -DCMAKE_BUILD_TYPE=Release
 cmake --build build/cmake-tidy-tc49x --target dsp_c_clang_tidy cmake_cpp_demo.elf_clang_tidy
 
+# Standalone ISO 26262-6 compliance pack export (SARIF + compliance matrix + deviation register + strict NOLINT audit)
+python3 scripts/clang-tidy-report.py \
+  --clang-tidy build/toolchain/bin/clang-tidy \
+  --config-file cmake/clang-tidy/cpp17-automotive.clang-tidy \
+  --sarif build/audit/firmware.sarif \
+  --compliance-matrix build/audit/compliance-matrix.json \
+  --compliance-matrix-md build/audit/compliance-matrix.md \
+  --deviation-register build/audit/deviation-register.json \
+  --strict-deviations \
+  examples/cmake-cpp-demo/src/main.cpp
+
 # Direct target-aware clang-tidy invocation on mixed Rust + C/C++ Cargo FFI sources
 build/toolchain/bin/clang-tidy \
   --config-file=examples/cargo-c-ffi-demo/.clang-tidy \
@@ -116,11 +134,11 @@ build/toolchain/bin/clang-tidy \
   -- --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -std=c11 -ffreestanding -Iexamples/cargo-c-ffi-demo/csrc
 ```
 
-- **ISO 26262-6 / MISRA C:2012 Coverage Boundary**: Upstream LLVM `clang-tidy` provides substantial overlap with SEI CERT C, SEI CERT C++, and AUTOSAR C++14 coding guidelines, **but does NOT provide full ISO 26262-6 MISRA C:2012 certification coverage on its own**. Safety projects claiming MISRA C:2012 compliance MUST pair RustAuto with an external qualified MISRA C:2012 analyzer (for example Polyspace Bug Finder/Code Prover, Perforce Helix QAC, Synopsys Coverity, LDRA TBvision, or PC-lint Plus) for rules not enforced by upstream `clang-tidy`, including:
+- **ISO 26262-6 / MISRA C:2012 Coverage Boundary**: Upstream LLVM `clang-tidy` provides substantial overlap with SEI CERT C, SEI CERT C++, and AUTOSAR C++14 coding guidelines, **but does NOT provide full ISO 26262-6 MISRA C:2012 certification coverage on its own**. Both this Safety Manual and the generated compliance matrix explicitly mark uncovered MISRA C:2012 rules as `external_analyzer_required` (never `pass`). Safety projects claiming MISRA C:2012 compliance MUST pair RustAuto's compliance artifacts with an external qualified MISRA C:2012 analyzer (for example Polyspace Bug Finder/Code Prover, Perforce Helix QAC, Synopsys Coverity, LDRA TBvision, or PC-lint Plus) for rules not enforced by upstream `clang-tidy`, including:
   - **Essential Type Model** (MISRA C:2012 Rules 10.1–10.8) and strict implicit conversion sign/width matrices;
   - **System-Wide / Cross-Translation-Unit Rules** (Rules 8.x linkage/tentative definitions, Rule 5.x identifier uniqueness across translation units, Rule 2.x unused project-wide declarations);
   - **Preprocessor & Macro Hygiene** (Rules 20.1–20.14 token pasting, `#undef`, conditional inclusion structure);
-  - **MISRA Directives & Formal Compliance Artifacts** (Directives 1.1, 4.1, 4.3, 4.6, 4.10, plus formal deviation records and MISRA compliance matrices).
+  - **MISRA Directives & Formal Certification Evidence** (Directives 1.1, 4.1, 4.3, 4.6, 4.10, plus tool-qualified MISRA C:2012 compliance matrices and signed deviation approvals).
 
 ## 3. Floating-Point (`+fpu` / `+dfpu`) & Math Policy
 

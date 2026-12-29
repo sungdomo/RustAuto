@@ -1,0 +1,754 @@
+{
+  "schema_version": "1.0.0",
+  "description": "RustAuto clang-tidy rule-to-standard taxonomy catalog for ISO 26262-6 static analysis compliance reporting (SEI CERT C, SEI CERT C++, AUTOSAR C++14, and partial MISRA C:2012). Uncovered MISRA C:2012 rules are explicitly marked external_analyzer_required.",
+  "taxonomies": [
+    {
+      "name": "SEI-CERT-C",
+      "fullName": "SEI CERT C Coding Standard (2016 Edition)",
+      "version": "2016",
+      "organization": "Carnegie Mellon University SEI",
+      "informationUri": "https://wiki.sei.cmu.edu/confluence/display/c/SEI+CERT+C+Coding+Standard",
+      "taxa": [
+        {
+          "id": "DCL37-C",
+          "name": "Do not declare or define a reserved identifier",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["cert-dcl37-c", "bugprone-reserved-identifier"],
+          "notes": "Globally suppressed in freestanding TriCore/RH850 presets for vendor iLLD/CC-RH register headers; see preset suppression manifest."
+        },
+        {
+          "id": "ERR33-C",
+          "name": "Detect and handle standard library errors",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["cert-err33-c"]
+        },
+        {
+          "id": "ERR34-C",
+          "name": "Detect errors when converting a string to a number",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["cert-err34-c"]
+        },
+        {
+          "id": "EXP33-C",
+          "name": "Do not read uninitialized memory",
+          "category": "Mandatory",
+          "coverage": "enforced",
+          "clang_tidy_checks": [
+            "clang-analyzer-core.uninitialized.Assign",
+            "clang-analyzer-core.uninitialized.Branch",
+            "clang-analyzer-core.uninitialized.UndefReturn",
+            "clang-analyzer-core.UndefinedBinaryOperatorResult"
+          ]
+        },
+        {
+          "id": "EXP34-C",
+          "name": "Do not dereference null pointers",
+          "category": "Mandatory",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["clang-analyzer-core.NullDereference"]
+        },
+        {
+          "id": "FLP30-C",
+          "name": "Do not use floating-point variables as loop counters",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["cert-flp30-c"]
+        },
+        {
+          "id": "INT31-C",
+          "name": "Ensure that integer conversions do not result in lost or misinterpreted data",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": [
+            "bugprone-narrowing-conversions",
+            "bugprone-integer-division",
+            "cppcoreguidelines-narrowing-conversions"
+          ]
+        },
+        {
+          "id": "INT33-C",
+          "name": "Ensure that division and remainder operations do not result in divide-by-zero errors",
+          "category": "Mandatory",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["clang-analyzer-core.DivideZero"]
+        },
+        {
+          "id": "MEM30-C",
+          "name": "Do not access freed memory",
+          "category": "Mandatory",
+          "coverage": "enforced",
+          "clang_tidy_checks": [
+            "clang-analyzer-unix.Malloc",
+            "clang-analyzer-core.StackAddressEscape"
+          ]
+        },
+        {
+          "id": "MSC30-C",
+          "name": "Do not use the rand() function for generating pseudorandom numbers",
+          "category": "Advisory",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["cert-msc30-c", "cert-msc50-cpp"]
+        },
+        {
+          "id": "PRE01-C",
+          "name": "Use parentheses within macros around parameter names",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["bugprone-macro-parentheses"]
+        },
+        {
+          "id": "STR34-C",
+          "name": "Cast characters to unsigned char before converting to larger integer sizes",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["cert-str34-c", "bugprone-signed-char-misuse"]
+        }
+      ]
+    },
+    {
+      "name": "SEI-CERT-CPP",
+      "fullName": "SEI CERT C++ Coding Standard (2016 Edition)",
+      "version": "2016",
+      "organization": "Carnegie Mellon University SEI",
+      "informationUri": "https://wiki.sei.cmu.edu/confluence/pages/viewpage.action?pageId=88046682",
+      "taxa": [
+        {
+          "id": "DCL50-CPP",
+          "name": "Do not define a C-style variadic function",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["cert-dcl50-cpp", "cppcoreguidelines-pro-type-vararg", "hicpp-vararg"]
+        },
+        {
+          "id": "DCL51-CPP",
+          "name": "Do not declare or define a reserved identifier",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["cert-dcl51-cpp", "bugprone-reserved-identifier"],
+          "notes": "Globally suppressed in freestanding TriCore/RH850 presets for vendor headers; see preset suppression manifest."
+        },
+        {
+          "id": "DCL58-CPP",
+          "name": "Do not modify the standard namespaces",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["cert-dcl58-cpp"]
+        },
+        {
+          "id": "DCL59-CPP",
+          "name": "Do not define an unnamed namespace in a header file",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["cert-dcl59-cpp"]
+        },
+        {
+          "id": "ERR58-CPP",
+          "name": "Handle all exceptions thrown before main() begins executing",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["cert-err58-cpp"]
+        },
+        {
+          "id": "ERR60-CPP",
+          "name": "Exception objects must be nothrow copy constructible",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["cert-err60-cpp"]
+        },
+        {
+          "id": "EXP53-CPP",
+          "name": "Do not read uninitialized memory",
+          "category": "Mandatory",
+          "coverage": "enforced",
+          "clang_tidy_checks": [
+            "cppcoreguidelines-init-variables",
+            "cppcoreguidelines-pro-type-member-init",
+            "clang-analyzer-core.uninitialized.Assign"
+          ]
+        },
+        {
+          "id": "MEM51-CPP",
+          "name": "Properly deallocate dynamically allocated resources",
+          "category": "Mandatory",
+          "coverage": "enforced",
+          "clang_tidy_checks": [
+            "clang-analyzer-cplusplus.NewDelete",
+            "clang-analyzer-cplusplus.NewDeleteLeaks",
+            "hicpp-no-malloc"
+          ]
+        },
+        {
+          "id": "MEM57-CPP",
+          "name": "Avoid using default operator new for over-aligned types",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["cert-mem57-cpp"]
+        },
+        {
+          "id": "MSC51-CPP",
+          "name": "Ensure your random number generator is properly seeded",
+          "category": "Advisory",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["cert-msc51-cpp"]
+        },
+        {
+          "id": "OOP57-CPP",
+          "name": "Prefer special member functions and overloaded operators to C Standard Library functions",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["cert-oop57-cpp", "bugprone-suspicious-memset-usage"]
+        },
+        {
+          "id": "OOP58-CPP",
+          "name": "Copy operations must not mutate the source object",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["cert-oop58-cpp"]
+        }
+      ]
+    },
+    {
+      "name": "AUTOSAR-CPP14",
+      "fullName": "AUTOSAR Guidelines for the Use of the C++14 Language in Critical and Safety-Related Systems",
+      "version": "R19-03",
+      "organization": "AUTOSAR",
+      "informationUri": "https://www.autosar.org/standards/adaptive-platform/",
+      "taxa": [
+        {
+          "id": "A0-1-1",
+          "name": "A project shall not contain instances of non-volatile variables being given values that are not subsequently used",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["clang-analyzer-deadcode.DeadStores", "bugprone-branch-clone"]
+        },
+        {
+          "id": "A4-7-1",
+          "name": "An integer expression shall not lead to data loss",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": [
+            "bugprone-narrowing-conversions",
+            "cppcoreguidelines-narrowing-conversions",
+            "bugprone-integer-division"
+          ]
+        },
+        {
+          "id": "A5-2-2",
+          "name": "Traditional C-style casts shall not be used",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["cppcoreguidelines-pro-type-cstyle-cast"]
+        },
+        {
+          "id": "A5-2-3",
+          "name": "A cast shall not remove any const or volatile qualification from the type of a pointer or reference",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["cppcoreguidelines-pro-type-const-cast"]
+        },
+        {
+          "id": "A5-2-4",
+          "name": "reinterpret_cast shall not be used",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["cppcoreguidelines-pro-type-reinterpret-cast"],
+          "notes": "Globally suppressed in cpp17-automotive preset for bare-metal MMIO register access; see preset suppression manifest."
+        },
+        {
+          "id": "A7-1-1",
+          "name": "Constexpr or const specifiers shall be used for immutable data declaration",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["cppcoreguidelines-avoid-non-const-global-variables"]
+        },
+        {
+          "id": "A7-4-1",
+          "name": "The asm declaration shall not be used",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["hicpp-no-assembler"],
+          "notes": "Globally suppressed in cpp17-automotive preset for bare-metal TriCore/RH850 synchronization and CPU control instructions."
+        },
+        {
+          "id": "A8-5-0",
+          "name": "All memory shall be initialized before it is read",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": [
+            "cppcoreguidelines-init-variables",
+            "cppcoreguidelines-pro-type-member-init"
+          ]
+        },
+        {
+          "id": "A10-3-1",
+          "name": "Virtual function declaration shall contain exactly one of virtual, override, or final",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["hicpp-use-override"]
+        },
+        {
+          "id": "A12-0-1",
+          "name": "If a class declares a copy or move operation, or a destructor, all should be declared",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": [
+            "cppcoreguidelines-special-member-functions",
+            "hicpp-special-member-functions"
+          ]
+        },
+        {
+          "id": "A12-8-3",
+          "name": "Moved-from object shall not be read-accessed",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["bugprone-use-after-move"]
+        },
+        {
+          "id": "A12-8-6",
+          "name": "Copy and move constructors and copy assignment and move assignment operators shall be declared protected or deleted in base class",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["cppcoreguidelines-slicing"]
+        },
+        {
+          "id": "A18-0-1",
+          "name": "The C library facilities shall only be accessed through C++ library headers",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["hicpp-deprecated-headers"]
+        },
+        {
+          "id": "M4-10-2",
+          "name": "Literal zero (0) shall not be used as the null-pointer-constant",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["hicpp-use-nullptr"]
+        },
+        {
+          "id": "M5-0-21",
+          "name": "Bitwise operators shall only be applied to operands of unsigned underlying type",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["hicpp-signed-bitwise"]
+        },
+        {
+          "id": "M6-4-3",
+          "name": "A switch statement shall be a well-formed switch statement",
+          "category": "Required",
+          "coverage": "enforced",
+          "clang_tidy_checks": ["hicpp-multiway-paths-covered"]
+        }
+      ]
+    },
+    {
+      "name": "MISRA-C-2012",
+      "fullName": "MISRA C:2012 Guidelines for the Use of the C Language in Critical Systems (Partial Coverage)",
+      "version": "2012-AMD1",
+      "organization": "MISRA",
+      "informationUri": "https://misra.org.uk/",
+      "taxa": [
+        {
+          "id": "Rule 1.3",
+          "name": "There shall be no occurrence of undefined or critical unspecified behaviour",
+          "category": "Required",
+          "coverage": "partial",
+          "clang_tidy_checks": [
+            "clang-analyzer-core.NullDereference",
+            "clang-analyzer-core.DivideZero",
+            "clang-analyzer-core.uninitialized.Assign",
+            "clang-analyzer-core.StackAddressEscape"
+          ],
+          "notes": "Partial static-analysis overlap via Clang Static Analyzer; full compliance requires an external qualified MISRA C:2012 analyzer."
+        },
+        {
+          "id": "Rule 2.1",
+          "name": "A project shall not contain unreachable code",
+          "category": "Required",
+          "coverage": "external_analyzer_required",
+          "clang_tidy_checks": [],
+          "notes": "Project-wide / cross-translation-unit reachability requires an external qualified MISRA C:2012 analyzer."
+        },
+        {
+          "id": "Rule 2.2",
+          "name": "There shall be no dead code",
+          "category": "Required",
+          "coverage": "partial",
+          "clang_tidy_checks": ["clang-analyzer-deadcode.DeadStores"],
+          "notes": "Intra-procedural dead stores only; full project-wide dead-code verification requires an external qualified MISRA C:2012 analyzer."
+        },
+        {
+          "id": "Rule 5.1",
+          "name": "External identifiers shall be distinct",
+          "category": "Required",
+          "coverage": "external_analyzer_required",
+          "clang_tidy_checks": [],
+          "notes": "Cross-translation-unit identifier uniqueness requires an external qualified MISRA C:2012 analyzer."
+        },
+        {
+          "id": "Rule 8.5",
+          "name": "An external object or function shall be declared once in one and only one file",
+          "category": "Required",
+          "coverage": "external_analyzer_required",
+          "clang_tidy_checks": [],
+          "notes": "Cross-translation-unit linkage verification requires an external qualified MISRA C:2012 analyzer."
+        },
+        {
+          "id": "Rule 8.6",
+          "name": "An identifier with external linkage shall have exactly one external definition",
+          "category": "Required",
+          "coverage": "external_analyzer_required",
+          "clang_tidy_checks": [],
+          "notes": "System-wide external linkage verification requires an external qualified MISRA C:2012 analyzer."
+        },
+        {
+          "id": "Rule 9.1",
+          "name": "The value of an object with automatic storage duration shall not be read before it has been set",
+          "category": "Mandatory",
+          "coverage": "partial",
+          "clang_tidy_checks": [
+            "clang-analyzer-core.uninitialized.Assign",
+            "clang-analyzer-core.uninitialized.Branch",
+            "clang-analyzer-core.uninitialized.UndefReturn"
+          ],
+          "notes": "Partial path-sensitive coverage via Clang Static Analyzer; pair with an external qualified MISRA C:2012 analyzer for full Mandatory Rule 9.1 evidence."
+        },
+        {
+          "id": "Rule 10.1",
+          "name": "Operands shall not be of an inappropriate essential type",
+          "category": "Required",
+          "coverage": "external_analyzer_required",
+          "clang_tidy_checks": [],
+          "notes": "MISRA C:2012 Essential Type Model is not implemented in upstream clang-tidy; requires an external qualified MISRA C:2012 analyzer."
+        },
+        {
+          "id": "Rule 10.3",
+          "name": "The value of an expression shall not be assigned to an object with a narrower essential type or of a different essential type category",
+          "category": "Required",
+          "coverage": "external_analyzer_required",
+          "clang_tidy_checks": [],
+          "notes": "MISRA C:2012 Essential Type Model (Rules 10.1-10.8) is not implemented in upstream clang-tidy; requires an external qualified MISRA C:2012 analyzer."
+        },
+        {
+          "id": "Rule 10.4",
+          "name": "Both operands of an operator in which the usual arithmetic conversions are performed shall have the same essential type category",
+          "category": "Required",
+          "coverage": "external_analyzer_required",
+          "clang_tidy_checks": [],
+          "notes": "MISRA C:2012 Essential Type Model (Rules 10.1-10.8) is not implemented in upstream clang-tidy; requires an external qualified MISRA C:2012 analyzer."
+        },
+        {
+          "id": "Rule 10.8",
+          "name": "The value of a composite expression shall not be cast to a different essential type category or a wider essential type",
+          "category": "Required",
+          "coverage": "external_analyzer_required",
+          "clang_tidy_checks": [],
+          "notes": "MISRA C:2012 Essential Type Model (Rules 10.1-10.8) is not implemented in upstream clang-tidy; requires an external qualified MISRA C:2012 analyzer."
+        },
+        {
+          "id": "Rule 14.1",
+          "name": "A loop counter shall not have essentially floating type",
+          "category": "Required",
+          "coverage": "partial",
+          "clang_tidy_checks": ["cert-flp30-c"],
+          "notes": "Partial overlap via cert-flp30-c; full Essential Type Model verification requires an external qualified MISRA C:2012 analyzer."
+        },
+        {
+          "id": "Rule 16.4",
+          "name": "Every switch statement shall have a default label",
+          "category": "Required",
+          "coverage": "partial",
+          "clang_tidy_checks": ["hicpp-multiway-paths-covered"],
+          "notes": "Partial overlap in C++17 preset via hicpp-multiway-paths-covered; C11 verification requires an external qualified MISRA C:2012 analyzer."
+        },
+        {
+          "id": "Rule 17.7",
+          "name": "The value returned by a function having non-void return type shall be used",
+          "category": "Required",
+          "coverage": "partial",
+          "clang_tidy_checks": ["cert-err33-c"],
+          "notes": "Covers standard library error-returning functions via cert-err33-c; project-wide return-value checking requires an external qualified MISRA C:2012 analyzer."
+        },
+        {
+          "id": "Rule 20.5",
+          "name": "#undef should not be used",
+          "category": "Advisory",
+          "coverage": "external_analyzer_required",
+          "clang_tidy_checks": [],
+          "notes": "MISRA C:2012 Preprocessor hygiene rules (20.1-20.14) require an external qualified MISRA C:2012 analyzer."
+        },
+        {
+          "id": "Rule 20.7",
+          "name": "Expressions resulting from the expansion of macro parameters shall be enclosed in parentheses",
+          "category": "Required",
+          "coverage": "partial",
+          "clang_tidy_checks": ["bugprone-macro-parentheses"],
+          "notes": "Partial overlap via bugprone-macro-parentheses; full preprocessor rule set (20.1-20.14) requires an external qualified MISRA C:2012 analyzer."
+        },
+        {
+          "id": "Rule 20.10",
+          "name": "The # and ## preprocessor operators should not be used",
+          "category": "Advisory",
+          "coverage": "external_analyzer_required",
+          "clang_tidy_checks": [],
+          "notes": "MISRA C:2012 Preprocessor rules (20.1-20.14) require an external qualified MISRA C:2012 analyzer."
+        },
+        {
+          "id": "Rule 21.1",
+          "name": "#define and #undef shall not be used on a reserved identifier or reserved macro name",
+          "category": "Required",
+          "coverage": "partial",
+          "clang_tidy_checks": ["cert-dcl37-c", "bugprone-reserved-identifier"],
+          "notes": "Suppressed in freestanding TriCore/RH850 presets for vendor headers; full preprocessor verification requires an external qualified MISRA C:2012 analyzer."
+        },
+        {
+          "id": "Dir 1.1",
+          "name": "Any implementation-defined behaviour on which the output of the program depends shall be documented and understood",
+          "category": "Required",
+          "coverage": "external_analyzer_required",
+          "clang_tidy_checks": [],
+          "notes": "MISRA C:2012 Directive requiring human review and external qualified compliance tooling."
+        },
+        {
+          "id": "Dir 4.1",
+          "name": "Run-time failures shall be minimized",
+          "category": "Required",
+          "coverage": "external_analyzer_required",
+          "clang_tidy_checks": [],
+          "notes": "MISRA C:2012 Directive requiring static + dynamic verification and an external qualified analyzer."
+        },
+        {
+          "id": "Dir 4.3",
+          "name": "Assembly language shall be encapsulated and isolated",
+          "category": "Required",
+          "coverage": "external_analyzer_required",
+          "clang_tidy_checks": [],
+          "notes": "MISRA C:2012 Directive requiring architectural review and an external qualified analyzer."
+        },
+        {
+          "id": "Dir 4.6",
+          "name": "typedefs that indicate size and signedness should be used in place of the basic numerical types",
+          "category": "Advisory",
+          "coverage": "external_analyzer_required",
+          "clang_tidy_checks": [],
+          "notes": "MISRA C:2012 Directive requiring an external qualified MISRA C:2012 analyzer."
+        },
+        {
+          "id": "Dir 4.10",
+          "name": "Precautions shall be taken in order to prevent the contents of a header file being included more than once",
+          "category": "Required",
+          "coverage": "external_analyzer_required",
+          "clang_tidy_checks": [],
+          "notes": "MISRA C:2012 Directive requiring an external qualified MISRA C:2012 analyzer."
+        }
+      ]
+    }
+  ],
+  "checks": {
+    "bugprone-branch-clone": [
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "A0-1-1", "kinds": ["relevant"]}
+    ],
+    "bugprone-integer-division": [
+      {"taxonomy": "SEI-CERT-C", "rule_id": "INT31-C", "kinds": ["relevant"]},
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "A4-7-1", "kinds": ["relevant"]}
+    ],
+    "bugprone-macro-parentheses": [
+      {"taxonomy": "SEI-CERT-C", "rule_id": "PRE01-C", "kinds": ["superset"]},
+      {"taxonomy": "MISRA-C-2012", "rule_id": "Rule 20.7", "kinds": ["relevant"]}
+    ],
+    "bugprone-narrowing-conversions": [
+      {"taxonomy": "SEI-CERT-C", "rule_id": "INT31-C", "kinds": ["relevant"]},
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "A4-7-1", "kinds": ["superset"]}
+    ],
+    "bugprone-reserved-identifier": [
+      {"taxonomy": "SEI-CERT-C", "rule_id": "DCL37-C", "kinds": ["superset"]},
+      {"taxonomy": "SEI-CERT-CPP", "rule_id": "DCL51-CPP", "kinds": ["superset"]},
+      {"taxonomy": "MISRA-C-2012", "rule_id": "Rule 21.1", "kinds": ["relevant"]}
+    ],
+    "bugprone-signed-char-misuse": [
+      {"taxonomy": "SEI-CERT-C", "rule_id": "STR34-C", "kinds": ["relevant"]}
+    ],
+    "bugprone-suspicious-memset-usage": [
+      {"taxonomy": "SEI-CERT-CPP", "rule_id": "OOP57-CPP", "kinds": ["relevant"]}
+    ],
+    "bugprone-use-after-move": [
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "A12-8-3", "kinds": ["superset"]}
+    ],
+    "cert-dcl37-c": [
+      {"taxonomy": "SEI-CERT-C", "rule_id": "DCL37-C", "kinds": ["superset"]},
+      {"taxonomy": "MISRA-C-2012", "rule_id": "Rule 21.1", "kinds": ["relevant"]}
+    ],
+    "cert-dcl50-cpp": [
+      {"taxonomy": "SEI-CERT-CPP", "rule_id": "DCL50-CPP", "kinds": ["superset"]}
+    ],
+    "cert-dcl51-cpp": [
+      {"taxonomy": "SEI-CERT-CPP", "rule_id": "DCL51-CPP", "kinds": ["superset"]}
+    ],
+    "cert-dcl58-cpp": [
+      {"taxonomy": "SEI-CERT-CPP", "rule_id": "DCL58-CPP", "kinds": ["superset"]}
+    ],
+    "cert-dcl59-cpp": [
+      {"taxonomy": "SEI-CERT-CPP", "rule_id": "DCL59-CPP", "kinds": ["superset"]}
+    ],
+    "cert-err33-c": [
+      {"taxonomy": "SEI-CERT-C", "rule_id": "ERR33-C", "kinds": ["superset"]},
+      {"taxonomy": "MISRA-C-2012", "rule_id": "Rule 17.7", "kinds": ["relevant"]}
+    ],
+    "cert-err34-c": [
+      {"taxonomy": "SEI-CERT-C", "rule_id": "ERR34-C", "kinds": ["superset"]}
+    ],
+    "cert-err58-cpp": [
+      {"taxonomy": "SEI-CERT-CPP", "rule_id": "ERR58-CPP", "kinds": ["superset"]}
+    ],
+    "cert-err60-cpp": [
+      {"taxonomy": "SEI-CERT-CPP", "rule_id": "ERR60-CPP", "kinds": ["superset"]}
+    ],
+    "cert-flp30-c": [
+      {"taxonomy": "SEI-CERT-C", "rule_id": "FLP30-C", "kinds": ["superset"]},
+      {"taxonomy": "MISRA-C-2012", "rule_id": "Rule 14.1", "kinds": ["relevant"]}
+    ],
+    "cert-mem57-cpp": [
+      {"taxonomy": "SEI-CERT-CPP", "rule_id": "MEM57-CPP", "kinds": ["superset"]}
+    ],
+    "cert-msc30-c": [
+      {"taxonomy": "SEI-CERT-C", "rule_id": "MSC30-C", "kinds": ["superset"]}
+    ],
+    "cert-msc50-cpp": [
+      {"taxonomy": "SEI-CERT-C", "rule_id": "MSC30-C", "kinds": ["relevant"]}
+    ],
+    "cert-msc51-cpp": [
+      {"taxonomy": "SEI-CERT-CPP", "rule_id": "MSC51-CPP", "kinds": ["superset"]}
+    ],
+    "cert-oop57-cpp": [
+      {"taxonomy": "SEI-CERT-CPP", "rule_id": "OOP57-CPP", "kinds": ["superset"]}
+    ],
+    "cert-oop58-cpp": [
+      {"taxonomy": "SEI-CERT-CPP", "rule_id": "OOP58-CPP", "kinds": ["superset"]}
+    ],
+    "cert-str34-c": [
+      {"taxonomy": "SEI-CERT-C", "rule_id": "STR34-C", "kinds": ["superset"]}
+    ],
+    "clang-analyzer-core.DivideZero": [
+      {"taxonomy": "SEI-CERT-C", "rule_id": "INT33-C", "kinds": ["superset"]},
+      {"taxonomy": "MISRA-C-2012", "rule_id": "Rule 1.3", "kinds": ["relevant"]}
+    ],
+    "clang-analyzer-core.NullDereference": [
+      {"taxonomy": "SEI-CERT-C", "rule_id": "EXP34-C", "kinds": ["superset"]},
+      {"taxonomy": "MISRA-C-2012", "rule_id": "Rule 1.3", "kinds": ["relevant"]}
+    ],
+    "clang-analyzer-core.StackAddressEscape": [
+      {"taxonomy": "SEI-CERT-C", "rule_id": "MEM30-C", "kinds": ["relevant"]},
+      {"taxonomy": "MISRA-C-2012", "rule_id": "Rule 1.3", "kinds": ["relevant"]}
+    ],
+    "clang-analyzer-core.UndefinedBinaryOperatorResult": [
+      {"taxonomy": "SEI-CERT-C", "rule_id": "EXP33-C", "kinds": ["relevant"]}
+    ],
+    "clang-analyzer-core.uninitialized.Assign": [
+      {"taxonomy": "SEI-CERT-C", "rule_id": "EXP33-C", "kinds": ["superset"]},
+      {"taxonomy": "SEI-CERT-CPP", "rule_id": "EXP53-CPP", "kinds": ["superset"]},
+      {"taxonomy": "MISRA-C-2012", "rule_id": "Rule 9.1", "kinds": ["relevant"]},
+      {"taxonomy": "MISRA-C-2012", "rule_id": "Rule 1.3", "kinds": ["relevant"]}
+    ],
+    "clang-analyzer-core.uninitialized.Branch": [
+      {"taxonomy": "SEI-CERT-C", "rule_id": "EXP33-C", "kinds": ["superset"]},
+      {"taxonomy": "MISRA-C-2012", "rule_id": "Rule 9.1", "kinds": ["relevant"]}
+    ],
+    "clang-analyzer-core.uninitialized.UndefReturn": [
+      {"taxonomy": "SEI-CERT-C", "rule_id": "EXP33-C", "kinds": ["superset"]},
+      {"taxonomy": "MISRA-C-2012", "rule_id": "Rule 9.1", "kinds": ["relevant"]}
+    ],
+    "clang-analyzer-cplusplus.NewDelete": [
+      {"taxonomy": "SEI-CERT-CPP", "rule_id": "MEM51-CPP", "kinds": ["superset"]}
+    ],
+    "clang-analyzer-cplusplus.NewDeleteLeaks": [
+      {"taxonomy": "SEI-CERT-CPP", "rule_id": "MEM51-CPP", "kinds": ["superset"]}
+    ],
+    "clang-analyzer-deadcode.DeadStores": [
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "A0-1-1", "kinds": ["relevant"]},
+      {"taxonomy": "MISRA-C-2012", "rule_id": "Rule 2.2", "kinds": ["relevant"]}
+    ],
+    "clang-analyzer-unix.Malloc": [
+      {"taxonomy": "SEI-CERT-C", "rule_id": "MEM30-C", "kinds": ["superset"]}
+    ],
+    "cppcoreguidelines-avoid-non-const-global-variables": [
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "A7-1-1", "kinds": ["relevant"]}
+    ],
+    "cppcoreguidelines-init-variables": [
+      {"taxonomy": "SEI-CERT-CPP", "rule_id": "EXP53-CPP", "kinds": ["superset"]},
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "A8-5-0", "kinds": ["superset"]}
+    ],
+    "cppcoreguidelines-narrowing-conversions": [
+      {"taxonomy": "SEI-CERT-C", "rule_id": "INT31-C", "kinds": ["relevant"]},
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "A4-7-1", "kinds": ["superset"]}
+    ],
+    "cppcoreguidelines-pro-type-const-cast": [
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "A5-2-3", "kinds": ["superset"]}
+    ],
+    "cppcoreguidelines-pro-type-cstyle-cast": [
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "A5-2-2", "kinds": ["superset"]}
+    ],
+    "cppcoreguidelines-pro-type-member-init": [
+      {"taxonomy": "SEI-CERT-CPP", "rule_id": "EXP53-CPP", "kinds": ["superset"]},
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "A8-5-0", "kinds": ["superset"]}
+    ],
+    "cppcoreguidelines-pro-type-reinterpret-cast": [
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "A5-2-4", "kinds": ["superset"]}
+    ],
+    "cppcoreguidelines-pro-type-vararg": [
+      {"taxonomy": "SEI-CERT-CPP", "rule_id": "DCL50-CPP", "kinds": ["superset"]}
+    ],
+    "cppcoreguidelines-slicing": [
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "A12-8-6", "kinds": ["relevant"]}
+    ],
+    "cppcoreguidelines-special-member-functions": [
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "A12-0-1", "kinds": ["superset"]}
+    ],
+    "hicpp-deprecated-headers": [
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "A18-0-1", "kinds": ["superset"]}
+    ],
+    "hicpp-multiway-paths-covered": [
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "M6-4-3", "kinds": ["relevant"]},
+      {"taxonomy": "MISRA-C-2012", "rule_id": "Rule 16.4", "kinds": ["relevant"]}
+    ],
+    "hicpp-no-assembler": [
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "A7-4-1", "kinds": ["superset"]}
+    ],
+    "hicpp-no-malloc": [
+      {"taxonomy": "SEI-CERT-CPP", "rule_id": "MEM51-CPP", "kinds": ["relevant"]}
+    ],
+    "hicpp-signed-bitwise": [
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "M5-0-21", "kinds": ["superset"]}
+    ],
+    "hicpp-special-member-functions": [
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "A12-0-1", "kinds": ["superset"]}
+    ],
+    "hicpp-use-nullptr": [
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "M4-10-2", "kinds": ["superset"]}
+    ],
+    "hicpp-use-override": [
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "A10-3-1", "kinds": ["superset"]}
+    ],
+    "hicpp-vararg": [
+      {"taxonomy": "SEI-CERT-CPP", "rule_id": "DCL50-CPP", "kinds": ["superset"]}
+    ]
+  },
+  "family_fallbacks": {
+    "cert-": [
+      {"taxonomy": "SEI-CERT-C", "rule_id": "ERR33-C", "kinds": ["relevant"]}
+    ],
+    "bugprone-": [
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "A4-7-1", "kinds": ["relevant"]}
+    ],
+    "clang-analyzer-": [
+      {"taxonomy": "MISRA-C-2012", "rule_id": "Rule 1.3", "kinds": ["relevant"]}
+    ],
+    "cppcoreguidelines-": [
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "A8-5-0", "kinds": ["relevant"]}
+    ],
+    "hicpp-": [
+      {"taxonomy": "AUTOSAR-CPP14", "rule_id": "A12-0-1", "kinds": ["relevant"]}
+    ]
+  }
+}

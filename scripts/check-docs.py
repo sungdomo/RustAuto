@@ -457,10 +457,15 @@ def load_shipped_clis(errors: list[str]) -> list[str]:
     if not INSTALL_TOOLCHAIN_SH.is_file():
         errors.append("Missing required file: scripts/install-toolchain.sh")
         return []
-    text = join_shell_continuations(INSTALL_TOOLCHAIN_SH.read_text(encoding="utf-8"))
+    text = INSTALL_TOOLCHAIN_SH.read_text(encoding="utf-8")
     clis: set[str] = set()
-    for match in re.finditer(r"\bfor\s+tool\s+in\s+([^;]+);\s*do\b", text):
-        for token in match.group(1).split():
+    for array_name in ("RUSTAUTO_CLI_BINS", "REQUIRED_TOOLCHAIN_BINS"):
+        array_match = re.search(rf"\b{array_name}=\((.*?)\)", text, re.DOTALL)
+        if not array_match:
+            continue
+        body = re.sub(r"#.*", "", array_match.group(1))
+        for token in body.split():
+            token = token.strip("\"'")
             if re.fullmatch(r"(?:cargo-)?rustauto-[a-z0-9-]+", token):
                 clis.add(token)
     shipped = sorted(clis)
@@ -474,10 +479,13 @@ def load_companion_crates(errors: list[str]) -> list[str]:
     if not INSTALL_TOOLCHAIN_SH.is_file():
         errors.append("Missing required file: scripts/install-toolchain.sh")
         return []
-    text = join_shell_continuations(INSTALL_TOOLCHAIN_SH.read_text(encoding="utf-8"))
+    text = INSTALL_TOOLCHAIN_SH.read_text(encoding="utf-8")
     crates: set[str] = set()
-    for match in re.finditer(r"\bfor\s+companion_crate\s+in\s+([^;]+);\s*do\b", text):
-        for token in match.group(1).split():
+    crates_match = re.search(r"\bCOMPANION_CRATES=\((.*?)\)", text, re.DOTALL)
+    if crates_match:
+        body = re.sub(r"#.*", "", crates_match.group(1))
+        for token in body.split():
+            token = token.strip("\"'")
             if re.fullmatch(r"[a-z0-9-]+", token):
                 crates.add(token)
     companion = sorted(crates)

@@ -397,123 +397,17 @@ fn make_minimal_elf32_with_sections_and_symbols(
     sections: &[&str],
     symbols: &[(&str, u32)],
 ) -> Vec<u8> {
-    let mut shstrtab = vec![0u8];
-    let mut sec_name_offs = Vec::new();
-    for name in sections {
-        sec_name_offs.push(shstrtab.len() as u32);
-        shstrtab.extend_from_slice(name.as_bytes());
-        shstrtab.push(0);
-    }
-    let shstrtab_name_off = shstrtab.len() as u32;
-    shstrtab.extend_from_slice(b".shstrtab\0");
-    let strtab_name_off = shstrtab.len() as u32;
-    shstrtab.extend_from_slice(b".strtab\0");
-    let symtab_name_off = shstrtab.len() as u32;
-    shstrtab.extend_from_slice(b".symtab\0");
+    use rustauto_elf::test_support::{Elf32Builder, SectionSpec};
 
-    let mut strtab = vec![0u8];
-    let mut symtab = vec![0u8; 16]; // STN_UNDEF
+    let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, e_machine);
+    builder.with_symtab();
+    for &name in sections {
+        builder.add_section(SectionSpec::progbits(name, &[]));
+    }
     for &(name, value) in symbols {
-        let name_off = strtab.len() as u32;
-        strtab.extend_from_slice(name.as_bytes());
-        strtab.push(0);
-        symtab.extend_from_slice(&name_off.to_le_bytes());
-        symtab.extend_from_slice(&value.to_le_bytes());
-        symtab.extend_from_slice(&4u32.to_le_bytes()); // st_size
-        symtab.push(0x12); // STB_GLOBAL | STT_FUNC
-        symtab.push(0);
-        symtab.extend_from_slice(&1u16.to_le_bytes()); // st_shndx
+        builder.add_func_symbol(name, value, 4, 1);
     }
-
-    let mut buf = vec![0u8; 52]; // ELF32 header
-    buf[0..4].copy_from_slice(b"\x7fELF");
-    buf[4] = 1; // ELFCLASS32
-    buf[5] = 1; // ELFDATA2LSB
-    buf[6] = 1; // EV_CURRENT
-    buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-    buf[18..20].copy_from_slice(&e_machine.to_le_bytes());
-    buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
-    buf[40..42].copy_from_slice(&52u16.to_le_bytes()); // e_ehsize
-    buf[46..48].copy_from_slice(&40u16.to_le_bytes()); // e_shentsize
-
-    let shstrtab_off = buf.len() as u32;
-    buf.extend_from_slice(&shstrtab);
-    let strtab_off = buf.len() as u32;
-    buf.extend_from_slice(&strtab);
-    while !buf.len().is_multiple_of(4) {
-        buf.push(0);
-    }
-    let symtab_off = buf.len() as u32;
-    buf.extend_from_slice(&symtab);
-    while !buf.len().is_multiple_of(4) {
-        buf.push(0);
-    }
-
-    let shoff = buf.len() as u32;
-    // Section 0: SHT_NULL
-    // Sections 1..=sections.len(): requested profile sections
-    // Section shstrtab_idx: .shstrtab
-    // Section strtab_idx: .strtab
-    // Section symtab_idx: .symtab
-    let shstrtab_idx = (1 + sections.len()) as u16;
-    let strtab_idx = shstrtab_idx + 1;
-    let shnum = strtab_idx + 2;
-
-    let push_shdr = |out: &mut Vec<u8>,
-                     sh_name: u32,
-                     sh_type: u32,
-                     sh_offset: u32,
-                     sh_size: u32,
-                     sh_link: u32,
-                     sh_entsize: u32| {
-        out.extend_from_slice(&sh_name.to_le_bytes());
-        out.extend_from_slice(&sh_type.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes()); // sh_flags
-        out.extend_from_slice(&0u32.to_le_bytes()); // sh_addr
-        out.extend_from_slice(&sh_offset.to_le_bytes());
-        out.extend_from_slice(&sh_size.to_le_bytes());
-        out.extend_from_slice(&sh_link.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes()); // sh_info
-        out.extend_from_slice(&1u32.to_le_bytes()); // sh_addralign
-        out.extend_from_slice(&sh_entsize.to_le_bytes());
-    };
-
-    push_shdr(&mut buf, 0, 0, 0, 0, 0, 0);
-    for name_off in sec_name_offs {
-        push_shdr(&mut buf, name_off, 1, 52, 0, 0, 0);
-    }
-    push_shdr(
-        &mut buf,
-        shstrtab_name_off,
-        3,
-        shstrtab_off,
-        shstrtab.len() as u32,
-        0,
-        0,
-    );
-    push_shdr(
-        &mut buf,
-        strtab_name_off,
-        3,
-        strtab_off,
-        strtab.len() as u32,
-        0,
-        0,
-    );
-    push_shdr(
-        &mut buf,
-        symtab_name_off,
-        2,
-        symtab_off,
-        symtab.len() as u32,
-        strtab_idx as u32,
-        16,
-    );
-
-    buf[32..36].copy_from_slice(&shoff.to_le_bytes());
-    buf[48..50].copy_from_slice(&shnum.to_le_bytes());
-    buf[50..52].copy_from_slice(&shstrtab_idx.to_le_bytes());
-    buf
+    builder.build()
 }
 
 #[test]
