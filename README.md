@@ -241,7 +241,7 @@ RustAuto/
 │   ├── rustauto-qemu-runner/   # Live qemu-system-tricore TC37x execution harness
 │   ├── rustauto-stack-analyzer/# Static worst-case stack, CSA & call-graph analyzer
 │   ├── rustauto-profile/       # Safe no_std LLVM Raw Profile v10 MC/DC buffer & streaming API
-│   ├── rustauto-bmhd/          # Zero-dep no_std AURIX TC3xx/TC4xx UCB BMHD CRC32 generator
+│   ├── rustauto-bmhd/          # Zero-dep no_std AURIX TC3xx/TC4xx UCB BMHD CRC32 & RH850/U2x Option Bytes (`Rh850OptionBytes`) generator
 │   ├── cargo-rustauto-cov/     # Zero-dep Cargo MC/DC instrumentation & reporting CLI
 │   ├── cargo-rustauto-new/     # Zero-dep offline project scaffolding CLI for TriCore & RH850
 │   ├── rustauto-cc/            # Build-script crate for C/C++ compilation, llvm-ar & bindgen FFI
@@ -285,7 +285,7 @@ RustAuto/
 | Category | Document | Description |
 | :--- | :--- | :--- |
 | Architecture | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Compiler pipeline, direct ELF32/DWARF emission & LLD design |
-| CLI Reference | [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) | Shipped host CLIs (`rustauto-self-test`, `cargo-rustauto-new`, `rustauto-runner`, `cargo-rustauto-cov`, `rustauto-safety-check`, `rustauto-stack-analyzer`) & companion crates (`rustauto-cc`) |
+| CLI Reference | [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) | Shipped host CLIs (`rustauto-up`, `rustauto-self-test`, `cargo-rustauto-new`, `rustauto-runner`, `cargo-rustauto-cov`, `rustauto-safety-check`, `rustauto-stack-analyzer`), `scripts/clang-tidy-report.py`, & companion crates (`rustauto-cc`, `rustauto-bmhd`, `rustauto-profile`) |
 | IDE & Linting | [docs/IDE_SETUP.md](docs/IDE_SETUP.md) | VS Code (`rust-analyzer`, `clangd`), `rust-src`, formatting & automotive safety Clippy presets |
 | Roadmap | [docs/ROADMAP.md](docs/ROADMAP.md) | Engineering milestones and qualification roadmap |
 | TriCore ABI | [docs/abi/TRICORE_EABI.md](docs/abi/TRICORE_EABI.md) | Split register file, CSA, EABI, DWARF & atomics |

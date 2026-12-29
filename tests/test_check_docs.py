@@ -56,21 +56,21 @@ class TestCheckDocs(unittest.TestCase):
                     continue
                 (tmp_root / child.name).symlink_to(child)
 
-            # Mirror the top-level directory containing the mutated file
-            if len(rel_path.parts) == 1:
-                mutated_path = tmp_root / rel_path
-                mutated_path.write_text(mutated_text, encoding="utf-8")
-            else:
-                top_dir = tmp_root / rel_path.parts[0]
-                top_dir.mkdir(parents=True, exist_ok=True)
-                orig_top = ROOT / rel_path.parts[0]
-                for sub in orig_top.iterdir():
-                    if sub.name == rel_path.parts[1]:
+            # Mirror every ancestor directory along rel_path so sibling files remain visible
+            cur_tmp = tmp_root
+            cur_orig = ROOT
+            for part in rel_path.parts[:-1]:
+                cur_tmp = cur_tmp / part
+                cur_orig = cur_orig / part
+                cur_tmp.mkdir(parents=True, exist_ok=True)
+                next_idx = len(cur_tmp.relative_to(tmp_root).parts)
+                skip_name = rel_path.parts[next_idx]
+                for sub in cur_orig.iterdir():
+                    if sub.name == skip_name:
                         continue
-                    (top_dir / sub.name).symlink_to(sub)
-                mutated_path = tmp_root / rel_path
-                mutated_path.parent.mkdir(parents=True, exist_ok=True)
-                mutated_path.write_text(mutated_text, encoding="utf-8")
+                    (cur_tmp / sub.name).symlink_to(sub)
+            mutated_path = tmp_root / rel_path
+            mutated_path.write_text(mutated_text, encoding="utf-8")
 
             stdout = io.StringIO()
             stderr = io.StringIO()
@@ -186,6 +186,74 @@ class TestCheckDocs(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn("README.md", err)
         self.assertIn("-DRUSTAUTO_ABI=ccrh", err)
+
+    def test_qemu_runner_contract_loader_extracts_flash_flags_and_env_vars(self) -> None:
+        errors: list[str] = []
+        flags, env_vars = self.mod.load_qemu_runner_contract(errors)
+        self.assertEqual(errors, [])
+        for flag in ("--flash", "--flasher", "--flash-cmd", "--allow-confirmed-ucb"):
+            self.assertIn(flag, flags)
+        for var in ("RUSTAUTO_FLASHER", "RUSTAUTO_FLASH_CMD", "RUSTAUTO_QEMU_BIN"):
+            self.assertIn(var, env_vars)
+
+    def test_stack_analyzer_contract_loader_extracts_all_ten_config_keys(self) -> None:
+        errors: list[str] = []
+        flags, config_keys, help_body = self.mod.load_stack_analyzer_contract(errors)
+        self.assertEqual(errors, [])
+        self.assertIn("--config", flags)
+        self.assertIn("--strict", flags)
+        self.assertEqual(
+            config_keys,
+            [
+                "entries",
+                "isrs",
+                "indirect_calls",
+                "stack_overrides",
+                "recursion_bounds",
+                "isr_cores",
+                "cores",
+                "max_stack",
+                "max_csa",
+                "strict",
+            ],
+        )
+        self.assertIn("recursion_bounds", help_body)
+
+    def test_negative_missing_flash_flag_in_cli_reference_fails(self) -> None:
+        rc, err = self._run_main_with_override(
+            "CLI_REFERENCE_DOC",
+            lambda s: s.replace("--allow-confirmed-ucb", "--removed-ucb-flag"),
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn("CLI_REFERENCE.md", err)
+        self.assertIn("--allow-confirmed-ucb", err)
+
+    def test_negative_missing_flash_env_var_in_cli_reference_fails(self) -> None:
+        rc, err = self._run_main_with_override(
+            "CLI_REFERENCE_DOC",
+            lambda s: s.replace("RUSTAUTO_FLASHER", "RUSTAUTO_REMOVED_ENV"),
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn("CLI_REFERENCE.md", err)
+        self.assertIn("RUSTAUTO_FLASHER", err)
+
+    def test_negative_missing_stack_config_key_in_cli_reference_fails(self) -> None:
+        rc, err = self._run_main_with_override(
+            "CLI_REFERENCE_DOC",
+            lambda s: s.replace("recursion_bounds", "removed_config_key"),
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn("CLI_REFERENCE.md", err)
+        self.assertIn("recursion_bounds", err)
+
+    def test_negative_missing_stack_config_key_in_help_text_fails(self) -> None:
+        rc, err = self._run_main_with_override(
+            "STACK_ANALYZER_MAIN_RS",
+            lambda s: s.replace("isr_cores", "removed_help_key", 1),
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn("rustauto-stack-analyzer/src/main.rs", err)
+        self.assertIn("isr_cores", err)
 
 
 if __name__ == "__main__":

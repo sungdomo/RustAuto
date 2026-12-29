@@ -70,13 +70,20 @@ Exit codes:
   2  Invalid command-line arguments
 
 Config schema (--config <file.json>):
-  entries          string[]                            Entry-point symbols (merged with --entry)
-  isrs             [{\"symbol\": str, \"priority\": u32}]  ISRs for preemption nesting (merged with --isr)
-  indirect_calls   {\"caller[@offset]\": string[]}       Indirect-call target bounds (merged with --indirect-calls)
-  stack_overrides  {\"symbol\": u64}                     Manual frame-size overrides in bytes
-  max_stack        u64 | null                          Max stack budget in bytes (overridden by --max-stack)
-  max_csa          u64 | null                          Max TriCore CSA frames (overridden by --max-csa)
-  strict           bool                                Enable strict mode (overridden by --strict/--no-strict)
+  entries          string[]                                     Entry-point symbols (merged with --entry)
+  isrs             [{\"symbol\": str, \"priority\": u32,            ISRs for preemption nesting (merged with --isr);
+                    \"core\"?: u8|[u8], \"cores\"?: u8|[u8]}]       optional per-ISR core binding(s)
+  indirect_calls   {\"caller[@offset]\": string[]}                Indirect-call target bounds (merged with --indirect-calls)
+  stack_overrides  {\"symbol\": u64}                              Manual frame-size overrides in bytes
+  recursion_bounds {\"symbol\": u32}                              Positive recursion depth bounds (>= 1) for bounded cycles
+  isr_cores        {\"symbol\": u8 | u8[]}                        Bind ISR symbols to specific core IDs
+  cores            {\"<id>\": {\"entries\"?, \"isrs\"?,                Per-core entries, ISRs, and independent ustack/istack/CSA
+                    \"ustack_budget_bytes\"|\"max_ustack\"?,        budgets (override per-core ELF budgets)
+                    \"istack_budget_bytes\"|\"max_istack\"?,
+                    \"csa_budget_frames\"|\"max_csa\"?}}
+  max_stack        u64 | null                                   Max stack budget in bytes (overridden by --max-stack)
+  max_csa          u64 | null                                   Max TriCore CSA frames (overridden by --max-csa)
+  strict           bool                                         Enable strict mode (overridden by --strict/--no-strict)
 "
 }
 
@@ -779,6 +786,9 @@ mod tests {
             "isrs",
             "indirect_calls",
             "stack_overrides",
+            "recursion_bounds",
+            "isr_cores",
+            "cores",
             "max_stack",
             "max_csa",
             "strict",

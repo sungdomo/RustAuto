@@ -29,6 +29,9 @@ Verifies:
 - Public build options (Toolchain::with_cpu() in crates/rustauto-cc/src/toolchain.rs and
   RUSTAUTO_ABI in cmake/rustauto-common.cmake) remain documented in docs/CLI_REFERENCE.md and
   README.md.
+- CLI flags and env vars in crates/rustauto-qemu-runner/src/main.rs, CLI flags and JSON config
+  keys in crates/rustauto-stack-analyzer/src/{lib,main}.rs, and scripts/clang-tidy-report.py
+  stay in parity with docs/CLI_REFERENCE.md and rustauto-stack-analyzer help_text().
 """
 
 from __future__ import annotations
@@ -71,6 +74,10 @@ TCL_PLAN_DOC = ROOT / "qualification" / "TCL_PLAN.md"
 SAFETY_CHECK_BIN = (
     ROOT / "crates" / "rustauto-targets" / "src" / "bin" / "rustauto-safety-check.rs"
 )
+QEMU_RUNNER_MAIN_RS = ROOT / "crates" / "rustauto-qemu-runner" / "src" / "main.rs"
+STACK_ANALYZER_LIB_RS = ROOT / "crates" / "rustauto-stack-analyzer" / "src" / "lib.rs"
+STACK_ANALYZER_MAIN_RS = ROOT / "crates" / "rustauto-stack-analyzer" / "src" / "main.rs"
+CLANG_TIDY_REPORT_PY = ROOT / "scripts" / "clang-tidy-report.py"
 RH850_FRAME_LOWERING = ROOT / "llvm-targets" / "RH850" / "RH850FrameLowering.cpp"
 
 CI_ONLY_JOBS = frozenset({"qualification-suite", "release"})
@@ -570,6 +577,157 @@ def load_cmake_rustauto_abi_present(errors: list[str]) -> bool:
         return False
     text = CMAKE_COMMON.read_text(encoding="utf-8")
     return bool(re.search(r"\bset\s*\(\s*RUSTAUTO_ABI\b", text))
+
+
+def _extract_arg_token_flags(fn_body: str) -> list[str]:
+    """Extract CLI flag names handled by ArgToken::Flag match arms in a Rust parser function."""
+    flags: list[str] = []
+    seen: set[str] = set()
+
+    def add(flag: str) -> None:
+        if flag not in seen:
+            seen.add(flag)
+            flags.append(flag)
+
+    if "ArgParser::is_help_flag" in fn_body:
+        add("-h")
+        add("--help")
+    if "ArgParser::is_version_flag" in fn_body:
+        add("-V")
+        add("--version")
+
+    for match in re.finditer(r"ArgToken::Flag\s*\{([^}]*)\}", fn_body, re.DOTALL):
+        pattern_body = match.group(1)
+        for flag in re.findall(r'"(-{1,2}[A-Za-z0-9][A-Za-z0-9-]*)"', pattern_body):
+            add(flag)
+    return flags
+
+
+def load_qemu_runner_contract(errors: list[str]) -> tuple[list[str], list[str]]:
+    """Parse crates/rustauto-qemu-runner/src/main.rs for CLI flags and RUSTAUTO_* env vars."""
+    if not QEMU_RUNNER_MAIN_RS.is_file():
+        errors.append(f"Missing required file: {QEMU_RUNNER_MAIN_RS.relative_to(ROOT)}")
+        return [], []
+
+    rel = QEMU_RUNNER_MAIN_RS.relative_to(ROOT)
+    text = QEMU_RUNNER_MAIN_RS.read_text(encoding="utf-8")
+
+    fn_match = re.search(
+        r"^fn\s+parse_args_with_env\s*\(.*?\n\}",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    if not fn_match:
+        errors.append(f"{rel}: failed to locate fn parse_args_with_env()")
+        flags: list[str] = []
+    else:
+        flags = _extract_arg_token_flags(fn_match.group(0))
+        if not flags:
+            errors.append(f"{rel}: failed to parse CLI flags from parse_args_with_env()")
+
+    env_vars: list[str] = []
+    seen_env: set[str] = set()
+    for var in re.findall(r'env::var\(\s*"(RUSTAUTO_[A-Z0-9_]+)"\s*\)', text):
+        if var not in seen_env:
+            seen_env.add(var)
+            env_vars.append(var)
+
+    help_match = re.search(
+        r"^fn\s+print_help\s*\(\)\s*\{.*?\n\}",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    if help_match:
+        env_sec = re.search(r"Environment:(.*)", help_match.group(0), re.DOTALL)
+        if env_sec:
+            for var in re.findall(r"\b(RUSTAUTO_[A-Z0-9_]+)\b", env_sec.group(1)):
+                if var not in seen_env:
+                    seen_env.add(var)
+                    env_vars.append(var)
+
+    if not env_vars:
+        errors.append(f"{rel}: failed to parse RUSTAUTO_* environment variables")
+
+    return flags, env_vars
+
+
+def load_stack_analyzer_contract(
+    errors: list[str],
+) -> tuple[list[str], list[str], str]:
+    """Parse rustauto-stack-analyzer CLI flags, top-level JSON config keys, and help_text()."""
+    flags: list[str] = []
+    config_keys: list[str] = []
+    help_body = ""
+
+    if not STACK_ANALYZER_LIB_RS.is_file():
+        errors.append(
+            f"Missing required file: {STACK_ANALYZER_LIB_RS.relative_to(ROOT)}"
+        )
+    else:
+        lib_rel = STACK_ANALYZER_LIB_RS.relative_to(ROOT)
+        lib_text = STACK_ANALYZER_LIB_RS.read_text(encoding="utf-8")
+        fn_match = re.search(
+            r"^pub\s+fn\s+parse_config_json\s*\(.*?\n\}",
+            lib_text,
+            re.MULTILINE | re.DOTALL,
+        )
+        if not fn_match:
+            errors.append(f"{lib_rel}: failed to locate pub fn parse_config_json()")
+        else:
+            fn_body = fn_match.group(0)
+            match_hdr = re.search(
+                r"^(?P<indent>[ \t]*)match\s+k\.as_str\(\)\s*\{",
+                fn_body,
+                re.MULTILINE,
+            )
+            if not match_hdr:
+                errors.append(
+                    f"{lib_rel}: failed to locate 'match k.as_str()' in parse_config_json()"
+                )
+            else:
+                arm_indent = match_hdr.group("indent") + "    "
+                arm_re = re.compile(rf'^{re.escape(arm_indent)}"([a-z0-9_]+)"\s*=>')
+                for line in fn_body[match_hdr.end() :].splitlines():
+                    arm_match = arm_re.match(line)
+                    if arm_match and arm_match.group(1) not in config_keys:
+                        config_keys.append(arm_match.group(1))
+                if not config_keys:
+                    errors.append(
+                        f"{lib_rel}: failed to parse top-level JSON config keys from parse_config_json()"
+                    )
+
+    if not STACK_ANALYZER_MAIN_RS.is_file():
+        errors.append(
+            f"Missing required file: {STACK_ANALYZER_MAIN_RS.relative_to(ROOT)}"
+        )
+    else:
+        main_rel = STACK_ANALYZER_MAIN_RS.relative_to(ROOT)
+        main_text = STACK_ANALYZER_MAIN_RS.read_text(encoding="utf-8")
+        cli_match = re.search(
+            r"^fn\s+parse_cli_args\s*\(.*?\n\}",
+            main_text,
+            re.MULTILINE | re.DOTALL,
+        )
+        if not cli_match:
+            errors.append(f"{main_rel}: failed to locate fn parse_cli_args()")
+        else:
+            flags = _extract_arg_token_flags(cli_match.group(0))
+            if not flags:
+                errors.append(
+                    f"{main_rel}: failed to parse CLI flags from parse_cli_args()"
+                )
+
+        help_match = re.search(
+            r"^fn\s+help_text\s*\(\)\s*->\s*&'static\s+str\s*\{.*?\n\}",
+            main_text,
+            re.MULTILINE | re.DOTALL,
+        )
+        if not help_match:
+            errors.append(f"{main_rel}: failed to locate fn help_text()")
+        else:
+            help_body = help_match.group(0)
+
+    return flags, config_keys, help_body
 
 
 def check_multilib_docs(errors: list[str], multilib_profiles: list[str]) -> None:
@@ -1895,6 +2053,89 @@ def check_cli_and_ide_docs(
 
 
 
+def check_cli_parity(
+    errors: list[str],
+    qemu_runner_flags: list[str],
+    qemu_runner_env_vars: list[str],
+    stack_analyzer_flags: list[str],
+    stack_analyzer_config_keys: list[str],
+    stack_analyzer_help_text: str,
+) -> None:
+    """Verify source CLI flags, env vars, and config schemas match docs/CLI_REFERENCE.md and help_text()."""
+    if stack_analyzer_help_text:
+        main_rel = STACK_ANALYZER_MAIN_RS.relative_to(ROOT)
+        lib_rel = STACK_ANALYZER_LIB_RS.relative_to(ROOT)
+        for key in stack_analyzer_config_keys:
+            if not re.search(
+                rf"(?<![A-Za-z0-9_]){re.escape(key)}(?![A-Za-z0-9_])",
+                stack_analyzer_help_text,
+            ):
+                errors.append(
+                    f"{main_rel}: help_text() is missing config key '{key}' "
+                    f"accepted by parse_config_json() in {lib_rel}"
+                )
+
+    if not CLI_REFERENCE_DOC.is_file():
+        return
+
+    text = CLI_REFERENCE_DOC.read_text(encoding="utf-8")
+    rel = CLI_REFERENCE_DOC.relative_to(ROOT)
+
+    runner_section = extract_markdown_section(text, "3. `rustauto-runner`")
+    if not runner_section:
+        errors.append(f"{rel}: missing '## 3. `rustauto-runner`' section")
+    else:
+        runner_src = QEMU_RUNNER_MAIN_RS.relative_to(ROOT)
+        for flag in qemu_runner_flags:
+            if not re.search(
+                rf"(?<![A-Za-z0-9_-]){re.escape(flag)}(?![A-Za-z0-9_-])",
+                runner_section,
+            ):
+                errors.append(
+                    f"{rel}: '## 3. `rustauto-runner`' is missing CLI flag '{flag}' "
+                    f"defined in {runner_src}"
+                )
+        for env_var in qemu_runner_env_vars:
+            if not re.search(
+                rf"(?<![A-Za-z0-9_]){re.escape(env_var)}(?![A-Za-z0-9_])",
+                runner_section,
+            ):
+                errors.append(
+                    f"{rel}: '## 3. `rustauto-runner`' is missing environment variable '{env_var}' "
+                    f"defined in {runner_src}"
+                )
+
+    stack_section = extract_markdown_section(text, "6. `rustauto-stack-analyzer`")
+    if not stack_section:
+        errors.append(f"{rel}: missing '## 6. `rustauto-stack-analyzer`' section")
+    else:
+        stack_main_src = STACK_ANALYZER_MAIN_RS.relative_to(ROOT)
+        stack_lib_src = STACK_ANALYZER_LIB_RS.relative_to(ROOT)
+        for flag in stack_analyzer_flags:
+            if not re.search(
+                rf"(?<![A-Za-z0-9_-]){re.escape(flag)}(?![A-Za-z0-9_-])",
+                stack_section,
+            ):
+                errors.append(
+                    f"{rel}: '## 6. `rustauto-stack-analyzer`' is missing CLI flag '{flag}' "
+                    f"defined in {stack_main_src}"
+                )
+        for key in stack_analyzer_config_keys:
+            if not re.search(
+                rf"(?<![A-Za-z0-9_]){re.escape(key)}(?![A-Za-z0-9_])",
+                stack_section,
+            ):
+                errors.append(
+                    f"{rel}: '## 6. `rustauto-stack-analyzer`' is missing JSON config key '{key}' "
+                    f"accepted by parse_config_json() in {stack_lib_src}"
+                )
+
+    if CLANG_TIDY_REPORT_PY.is_file() and "scripts/clang-tidy-report.py" not in text:
+        errors.append(
+            f"{rel}: missing documentation for 'scripts/clang-tidy-report.py'"
+        )
+
+
 def check_ide_setup_and_vscode_templates(errors: list[str]) -> None:
     if not IDE_SETUP_DOC.is_file():
         errors.append(f"Missing required file: {IDE_SETUP_DOC.relative_to(ROOT)}")
@@ -1974,6 +2215,12 @@ def main(argv: list[str] | None = None) -> int:
     tc4d9_o2_speedups = load_tc4d9_o2_speedups(errors)
     with_cpu_in_source = load_toolchain_with_cpu_present(errors)
     rustauto_abi_in_source = load_cmake_rustauto_abi_present(errors)
+    qemu_runner_flags, qemu_runner_env_vars = load_qemu_runner_contract(errors)
+    (
+        stack_analyzer_flags,
+        stack_analyzer_config_keys,
+        stack_analyzer_help_text,
+    ) = load_stack_analyzer_contract(errors)
 
     check_rh850_abi_doc(errors, rh850_interrupt_kinds)
     check_safety_manual_doc(
@@ -2009,6 +2256,14 @@ def main(argv: list[str] | None = None) -> int:
         shipped_clis,
         companion_crates,
         with_cpu_in_source,
+    )
+    check_cli_parity(
+        errors,
+        qemu_runner_flags,
+        qemu_runner_env_vars,
+        stack_analyzer_flags,
+        stack_analyzer_config_keys,
+        stack_analyzer_help_text,
     )
     check_safety_check_cli_examples(errors)
     check_nostd_demo_safety_flags(errors, staged_nostd)

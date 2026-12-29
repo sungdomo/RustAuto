@@ -74,8 +74,12 @@ Automated tests in `qualification/ABI_INTEROP.md` verify **4/4** native CC-RH pa
 - **Atomics (`max-atomic-width = 32`)**:
   - Lowered to Load-Linked / Store-Conditional (`ldl.w` / `stc.w`) retry loops.
   - Memory ordering barriers emit `syncm` (memory sync) and `syncp` (pipeline sync).
-- **Interrupt Attributes & Native Rust Interrupt ABIs**:
+- **Interrupt Attributes, Vendor Pragmas & Native Rust Interrupt ABIs**:
   - Clang C/C++: `__attribute__((interrupt("ei"|"fe"|"ei-bank"|"ei-nested")))` attaches LLVM `"interrupt"` (`"ei"`, `"fe"`, `"ei-bank"`, or `"ei-nested"`), saving only clobbered registers via `CSR_RH850_ISR_SaveList` / `CSR_RH850_ISR_BANK_SaveList` (plus `EIPC`/`EIPSW` bracketed by `ei`/`di` for `"ei-nested"`) and returning directly via `eiret`, `feret`, or `resbank` + `eiret`.
+  - Clang Vendor Pragmas (verified in `tests/lit/Clang/pragma-interrupt-ccrh.c`, `tests/lit/Clang/pragma-section.c`, and `tests/lit/Clang/pragma-align-noclear.c`):
+    - **Renesas CC-RH `#pragma interrupt`**: `#pragma interrupt <fn>[(options)]` supports bare EI handlers, `channel=<N>`, `enable=true|false` (nested EI with `EIPC`/`EIPSW` save/restore and `ei`/`di`), `fe` (FE-level `feret`), `using=bank` (register-banked `resbank` + `eiret`), and `fpu=true` (`FPSR` preservation via `stsr 6`/`ldsr 6`).
+    - **Renesas CC-RH `#pragma section`**: `#pragma section text|const|data|bss <name>`, addressing-mode sections (`r0_disp16`, `r0_disp23`, `gp_disp16`, `gp_disp23`, `ep_disp16`, `ep_disp23`, `ep_disp32`), prefix-only `#pragma section <PREFIX>` (emitting `<PREFIX>.text`/`.const`/`.data`/`.bss`), and `#pragma section [kind] default`.
+    - **TASKING & HighTec compatibility**: Clang also accepts TASKING (`#pragma section code|farrom|fardata|farbss`, `restore`, `#pragma align`, `#pragma noclear`/`#pragma endnoclear`/`#pragma clear`) and HighTec (`#pragma section "<name>" <flags> [align]`) MemMap.h pragmas on RH850 targets.
   - Rust (`rustc`): `extern "rh850-interrupt-ei"`, `extern "rh850-interrupt-fe"`, and `extern "rh850-interrupt-ei-bank"` lower to the same LLVM `"interrupt"` attributes without a `jarl` trampoline or unconditional 18-GPR spill. Interrupt functions must accept zero arguments, return `()` or `!`, and cannot be called directly from normal Rust code.
 - **G3M / G3KH vs. G4MH**:
   - **G3M / G3KH**: Single-issue (or limited superscalar), optional single-precision FPU (`+fpu`).

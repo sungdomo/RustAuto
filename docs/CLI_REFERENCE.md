@@ -160,6 +160,10 @@ cargo run --offline --release [-- [OPTIONS]]
 | `--gdb-mode <MODE>` | GDB execution mode: `batch` (default) or `interactive` |
 | `--gdb-stream` | Use GDB-MI memory reads/writes for `_SEGGER_RTT` console streaming in `--backend gdb` |
 | `--sim-cmd <TEMPLATE>` | External simulator command template for `--backend external` (placeholders: `{elf}`, `{cpu}`, `{halt_symbol}`, `{timeout_ms}`) |
+| `--flash` | Opt-in Flash programming mode (default: RAM-only execution). Validates Flash address windows, AURIX BMHD CRC-32/UCB state, and RH850 Option Bytes first |
+| `--flasher <FLASHER>` | Flash programming backend for `--flash`: `gdb-load` or `external` (env: `RUSTAUTO_FLASHER`) |
+| `--flash-cmd <TEMPLATE>` | External vendor flasher CLI template for `--flash --flasher external` (env: `RUSTAUTO_FLASH_CMD`; e.g., `AurixFlasher`, `MemTool`, `PLS UDE`, `rfp-cli`) |
+| `--allow-confirmed-ucb` | Allow flashing AURIX UCB blocks with `CONFIRMATION_CONFIRMED` (`0x57B5327F`); blocked by default to prevent permanent debug lockout on physical silicon |
 | `-q`, `--quiet` | Suppress target `_SEGGER_RTT` console output (print only the summary) |
 | `--no-console` | Alias for `--quiet` |
 | `-h`, `--help` | Print help message and exit `0` |
@@ -175,6 +179,8 @@ cargo run --offline --release [-- [OPTIONS]]
 | `RUSTAUTO_GDB_TARGET` | Default remote GDB target (`<HOST:PORT>`) for `--backend gdb` |
 | `RUSTAUTO_GDB_BIN` | Override GDB executable path for `--backend gdb` |
 | `RUSTAUTO_SIM_CMD` | Default external simulator command template for `--backend external` |
+| `RUSTAUTO_FLASHER` | Default flasher backend (`gdb-load` or `external`) when `--flash` is enabled |
+| `RUSTAUTO_FLASH_CMD` | Default external flasher CLI template when `--flash --flasher external` is enabled |
 | `RUSTAUTO_QEMU_BIN` | Override `qemu-system-tricore` executable path |
 | `RUSTAUTO_QEMU_MACHINE` | Default QEMU TriCore machine model |
 | `RUSTAUTO_QEMU_CPU` | Default QEMU TriCore CPU model |
@@ -196,6 +202,12 @@ rustauto-runner --backend gdb --gdb-target 127.0.0.1:2331 --gdb-bin gdb-multiarc
 
 # Run an ELF through an external simulator template
 rustauto-runner --backend external --sim-cmd "my-sim --cpu {cpu} --elf {elf} --timeout {timeout_ms}" app.elf
+
+# Opt-in Flash programming via GDB load after pre-flash BMHD/Option Bytes safety validation
+rustauto-runner --flash --flasher gdb-load --gdb-target 127.0.0.1:2331 --gdb-bin gdb-multiarch app.elf
+
+# Opt-in Flash programming via an external vendor flasher CLI
+rustauto-runner --flash --flasher external --flash-cmd "AurixFlasher -elf {elf}" app.elf
 ```
 
 ---
@@ -397,17 +409,20 @@ rustauto-stack-analyzer <elf32> [OPTIONS]
 
 ### JSON Configuration Manifest (`--config <file.json>`)
 
-The JSON manifest root must be an object containing any subset of the seven supported keys below. Unknown keys and type mismatches are rejected with exit code `1`.
+The JSON manifest root must be an object containing any subset of the ten supported top-level keys below. Unknown keys and type mismatches are rejected with exit code `1`.
 
 | Key | JSON Type | Description | CLI / ELF Precedence |
 | :--- | :--- | :--- | :--- |
 | `entries` | `string[]` | Entry-point symbol names to analyze | Merged with repeatable `--entry <sym>` flags |
-| `isrs` | `{"symbol": string, "priority": u32}[]` | Interrupt service routines and numeric preemption priorities | Merged with repeatable `--isr <sym>:<prio>` flags |
+| `isrs` | `{"symbol": string, "priority": u32, "core"?: u8 \| u8[], "cores"?: u8 \| u8[]}[]` | Interrupt service routines, numeric preemption priorities, and optional per-ISR `core`/`cores` bindings | Merged with repeatable `--isr <sym>:<prio>` flags; per-ISR `core`/`cores` merged into `isr_cores` |
 | `indirect_calls` | `{"<caller>[@offset]": string[]}` | Allowed target callees for indirect call sites (optional `@offset` in decimal or `0x` hex) | Merged with `--indirect-calls <file>` |
 | `stack_overrides` | `{"<symbol>": u64}` | Manual worst-case frame size in bytes (e.g., for hand-written assembly or dynamic `alloca`) | Config-only override; takes precedence over `.stack_sizes` and disassembly |
+| `recursion_bounds` | `{"<symbol>": u32}` | Positive maximum recursion depth (`>= 1`) for bounded recursive call cycles (self or mutual recursion) | Config-only; allows bounded cycles to produce deterministic stack/CSA totals and pass `--strict` |
+| `isr_cores` | `{"<isr_symbol>": u8 \| u8[]}` | Bind ISR symbols to one or more core IDs (`0..=255` or `"cpu0"`/`"core0"`/`"pe0"`-style names) to tighten multi-core attribution | Config-only; merged with per-ISR `core`/`cores` and `cores.<id>.isrs` |
+| `cores` | `{"<core_id>": { "entries"?: string[], "isrs"?: IsrSpec[], "ustack_budget_bytes" \| "max_ustack"?: u64 \| null, "istack_budget_bytes" \| "max_istack"?: u64 \| null, "csa_budget_frames" \| "max_csa"?: u64 \| null }}` | Multi-core per-core entry points, core-local ISRs, and independent user-stack, interrupt-stack, and TriCore CSA budgets | Config-only; overrides per-core ELF budgets for each configured core |
 | `max_stack` | `u64 \| null` | Maximum allowed stack usage in bytes | Overridden by `--max-stack`; overrides ELF `.stack` / `__STACK_BEGIN`..`__STACK_END` budget |
 | `max_csa` | `u64 \| null` | Maximum allowed TriCore CSA frames | Overridden by `--max-csa`; overrides ELF `.csa` / `__CSA_BEGIN`..`__CSA_END` budget |
-| `strict` | `boolean` | Fail on recursion, unresolved indirect calls, unknown frames, or dynamic stack allocations | Overridden by `--strict` or `--no-strict` |
+| `strict` | `boolean` | Fail on unbounded recursion, unresolved indirect calls, unknown frames, or dynamic stack allocations | Overridden by `--strict` or `--no-strict` |
 
 Example `stack-budget.json`:
 
@@ -415,8 +430,8 @@ Example `stack-budget.json`:
 {
   "entries": ["_start", "main_loop"],
   "isrs": [
-    { "symbol": "can_rx_isr", "priority": 10 },
-    { "symbol": "timer_isr", "priority": 20 }
+    { "symbol": "can_rx_isr", "priority": 10, "core": 0 },
+    { "symbol": "timer_isr", "priority": 20, "cores": [0, 1] }
   ],
   "indirect_calls": {
     "dispatch_cmd": ["handler_a", "handler_b"],
@@ -424,6 +439,26 @@ Example `stack-budget.json`:
   },
   "stack_overrides": {
     "asm_context_switch": 64
+  },
+  "recursion_bounds": {
+    "tree_walk": 4
+  },
+  "isr_cores": {
+    "dma_done_isr": [1]
+  },
+  "cores": {
+    "0": {
+      "entries": ["core0_main"],
+      "ustack_budget_bytes": 2048,
+      "istack_budget_bytes": 1024,
+      "csa_budget_frames": 16
+    },
+    "1": {
+      "entries": ["core1_main"],
+      "isrs": [{ "symbol": "core1_tick_isr", "priority": 5 }],
+      "max_ustack": 1536,
+      "max_csa": 12
+    }
   },
   "max_stack": 2048,
   "max_csa": 16,
@@ -528,6 +563,69 @@ rustauto-up install /mnt/usb/rustauto-0.4.0-offline.tar.gz --link
 
 ---
 
+## 8. `scripts/clang-tidy-report.py`
+
+Zero-dependency Python 3 wrapper around `clang-tidy` (also invoked automatically by `cmake/rustauto-clang-tidy.cmake`) that runs parallel per-file analysis with deterministic output ordering and exports plain-text diagnostics, SARIF 2.1.0, ISO 26262-6 compliance matrices (JSON, Markdown, CSV), and combined preset + inline `NOLINT` deviation registers.
+
+### Usage
+
+```bash
+python3 scripts/clang-tidy-report.py [OPTIONS] <source>...
+python3 scripts/clang-tidy-report.py --self-test
+```
+
+### Flags
+
+| Flag | Description |
+| :--- | :--- |
+| `--clang-tidy <path>` | Path to `clang-tidy` executable (default: `clang-tidy`) |
+| `-p`, `--build-dir <dir>` | Path to build directory containing `compile_commands.json` |
+| `--config-file <path>` | Path to `.clang-tidy` configuration file |
+| `--header-filter <regex>` | Regex matching headers to report diagnostics from |
+| `--warnings-as-errors <val>` | Value forwarded to `clang-tidy --warnings-as-errors=<val>` |
+| `-j`, `--jobs <N>` | Number of parallel `clang-tidy` workers (`0` = auto CPU count, `1` = serial; automatically falls back to serial when `--fix`/`--export-fixes` is passed via `--extra-arg`) |
+| `--text <path>` | Write merged plain-text diagnostic report to `<path>` |
+| `--sarif <path>` | Write SARIF 2.1.0 JSON report to `<path>` |
+| `--taxonomy <path>` | Path to `rule-taxonomies.json` catalog (auto-discovered by default) |
+| `--suppressions <path>` | Path to preset suppressions JSON manifest (auto-discovered from `--config-file` by default) |
+| `--compliance-matrix <path>` | Write ISO 26262-6 compliance matrix JSON report to `<path>` |
+| `--compliance-matrix-md <path>` | Write ISO 26262-6 compliance matrix Markdown report to `<path>` |
+| `--compliance-matrix-csv <path>` | Write ISO 26262-6 compliance matrix CSV report to `<path>` |
+| `--deviation-register <path>` | Write combined preset + inline `NOLINT` deviation register JSON to `<path>` |
+| `--strict-deviations` | Fail with exit code `1` if any inline `NOLINT` directive lacks a rationale comment |
+| `--extra-arg <arg>` | Additional argument forwarded directly to `clang-tidy` (repeatable) |
+| `--compiler-arg <arg>` | Additional compiler flag forwarded to `clang-tidy` after `--` (repeatable) |
+| `--self-test` | Run the built-in offline unit self-test and exit |
+
+### Exit Codes
+
+| Code | Meaning |
+| :---: | :--- |
+| `0` | All `clang-tidy` invocations and `--strict-deviations` checks passed |
+| `1` | `clang-tidy` execution error or `--strict-deviations` violation (or non-zero `clang-tidy` exit code forwarded in input order) |
+| `2` | Invalid command-line arguments or no source files provided |
+
+### Offline Examples
+
+```bash
+# Run clang-tidy in parallel and export SARIF, compliance matrix, and deviation register
+python3 scripts/clang-tidy-report.py \
+  --clang-tidy build/toolchain/bin/clang-tidy \
+  -p build/cmake-cpp-demo \
+  --config-file examples/cmake-cpp-demo/.clang-tidy \
+  --sarif build/tidy-report.sarif \
+  --compliance-matrix build/compliance-matrix.json \
+  --compliance-matrix-md build/compliance-matrix.md \
+  --deviation-register build/deviation-register.json \
+  --strict-deviations \
+  examples/cmake-cpp-demo/src/main.cpp
+
+# Run the built-in offline self-test
+python3 scripts/clang-tidy-report.py --self-test
+```
+
+---
+
 ## Companion Crates (`<prefix>/share/rustauto/crates/`)
 
 Every installed toolchain ships three zero-dependency companion crates under `<prefix>/share/rustauto/crates/` for offline path or vendored use (`cargo rustauto-new --vendor-crates`).
@@ -611,9 +709,12 @@ tc.build()
   - `RUSTC_WRAPPER`: fallback search path for `rustauto-safety-check` if not beside `clang`.
   - `RUSTAUTO_COV_MODE`: set to `mcdc` (automatically propagated by `cargo-rustauto-cov`) to enable `-fprofile-instr-generate -fcoverage-mapping -fcoverage-mcdc -O0 -g` unless overridden with `.coverage_mode(...)`.
 
-### `rustauto-bmhd` — Compile-Time AURIX UCB BMHD Generator
+### `rustauto-bmhd` — Compile-Time AURIX UCB BMHD & RH850 Option Bytes Generator
 
-Zero-dependency `#![no_std]` crate (`share/rustauto/crates/rustauto-bmhd`) providing `#[repr(C)]` 512-byte Boot Mode Header structs (`Tc3xxBmhd` for AURIX TC3xx / TC1.6.2 and `Tc4xxBmhd` for AURIX TC4xx / TC1.8) whose IEEE 802.3 CRC-32 (`crcbmhd` and `crcbmhd_n`) are computed at compile time via `const fn`.
+Zero-dependency `#![no_std]` crate (`share/rustauto/crates/rustauto-bmhd`) providing:
+
+- **Infineon AURIX**: `#[repr(C)]` 512-byte Boot Mode Header structs (`Tc3xxBmhd` for AURIX TC3xx / TC1.6.2 and `Tc4xxBmhd` for AURIX TC4xx / TC1.8) whose IEEE 802.3 CRC-32 (`crcbmhd` and `crcbmhd_n`) are computed at compile time via `const fn`.
+- **Renesas RH850/U2x**: `#[repr(C)]` 32-byte Option Byte (`OPBT0`..`OPBT7`) struct `Rh850OptionBytes` (`rustauto_bmhd::rh850::Rh850OptionBytes`) mapped to `.opbt` at `0xFF32_0080` in the Configuration Setting Area (`OPBT_AREA` in `bsp/rh850-u2x/memory.x`), with `const fn` constructors (`default_u2x()`, `from_words()`, `with_opbt0()`) and compile-time/pre-flash On-Chip Debug (OCD) safety verification (`is_ocd_enabled()`, `verify()`).
 
 ### `rustauto-profile` — Bare-Metal LLVM Raw Profile v10 MC/DC Runtime API
 
