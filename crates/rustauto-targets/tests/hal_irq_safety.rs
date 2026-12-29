@@ -1282,6 +1282,8 @@ fn rh850_intc_module_compiles_with_deny_docs_clippy_and_passes_mmio_and_macro_te
             "--edition=2024",
             "--crate-name=rh850_intc_check",
             "--crate-type=lib",
+            "--check-cfg",
+            "cfg(target_arch, values(\"rh850\"))",
             "-D",
             "warnings",
             "-o",
@@ -1302,6 +1304,8 @@ fn rh850_intc_module_compiles_with_deny_docs_clippy_and_passes_mmio_and_macro_te
                 "--edition=2024",
                 "--crate-name=rh850_intc_check",
                 "--crate-type=lib",
+                "--check-cfg",
+                "cfg(target_arch, values(\"rh850\"))",
                 "-D",
                 "warnings",
                 "-o",
@@ -1437,13 +1441,96 @@ fn main() {{
     assert_eq!(EIINT_HITS.load(Ordering::SeqCst), 1);
     assert_eq!(SYNCM_COUNT.load(Ordering::SeqCst), 5);
     assert_eq!(SYNCP_COUNT.load(Ordering::SeqCst), 5);
+
+    // Byte-safe EICn control updates must preserve EIRF (bit 12) and EICT (bit 15) in the high byte.
+    let mut mock_eic_preserved: u16 = intc::EIC_EICT_MASK | intc::EIC_EIRF_MASK | intc::EIC_EIMK_MASK | 0x0007;
+    let preserved_addr = &mut mock_eic_preserved as *mut u16 as usize;
+    unsafe {{
+        intc::enable_at(preserved_addr);
+        assert!(!intc::is_masked_at(preserved_addr));
+        assert!(intc::is_pending_at(preserved_addr));
+        assert_ne!(core::ptr::read_volatile(preserved_addr as *const u16) & intc::EIC_EICT_MASK, 0);
+
+        intc::disable_at(preserved_addr);
+        assert!(intc::is_masked_at(preserved_addr));
+        assert!(intc::is_pending_at(preserved_addr));
+
+        intc::set_priority_at(preserved_addr, 3);
+        assert_eq!(intc::decode_priority(core::ptr::read_volatile(preserved_addr as *const u16)), 3);
+        assert!(intc::is_pending_at(preserved_addr));
+
+        intc::set_vector_mode_at(preserved_addr, intc::VectorMode::TableReference);
+        assert_eq!(
+            intc::decode_vector_mode(core::ptr::read_volatile(preserved_addr as *const u16)),
+            intc::VectorMode::TableReference
+        );
+        assert!(intc::is_pending_at(preserved_addr));
+
+        intc::set_vector_mode_at(preserved_addr, intc::VectorMode::Direct);
+        assert_eq!(
+            intc::decode_vector_mode(core::ptr::read_volatile(preserved_addr as *const u16)),
+            intc::VectorMode::Direct
+        );
+        assert!(intc::is_pending_at(preserved_addr));
+    }}
+
+    // Typed EicReg handle constructors and methods
+    assert_eq!(intc::EicReg::from_channel(0).addr(), intc::eic_addr(0));
+    assert_eq!(intc::EicReg::from_channel(32).addr(), intc::eic_addr(32));
+    assert_eq!(
+        intc::EicReg::for_pe_channel(smp::PeId::Pe1, 5).addr(),
+        intc::intc1_pe_eic_addr(smp::PeId::Pe1, 5)
+    );
+    assert!(std::panic::catch_unwind(|| intc::EicReg::new(0xFFFC_0001)).is_err());
+
+    let mut mock_handle_eic: u16 = intc::EIC_EICT_MASK | intc::EIC_EIRF_MASK;
+    let eic_handle = intc::EicReg::new(&mut mock_handle_eic as *mut u16 as usize);
+    unsafe {{
+        eic_handle.init(6, intc::VectorMode::TableReference);
+        assert!(!eic_handle.is_enabled());
+        assert!(!eic_handle.is_pending());
+        let raw = core::ptr::read_volatile(eic_handle.as_ptr());
+        assert_eq!(intc::decode_priority(raw), 6);
+        assert_eq!(intc::decode_vector_mode(raw), intc::VectorMode::TableReference);
+        assert_ne!(raw & intc::EIC_EICT_MASK, 0);
+
+        eic_handle.set_request();
+        assert!(eic_handle.is_pending());
+
+        eic_handle.enable();
+        assert!(eic_handle.is_enabled());
+        assert!(eic_handle.is_pending());
+
+        eic_handle.set_priority(2);
+        assert_eq!(intc::decode_priority(core::ptr::read_volatile(eic_handle.as_ptr())), 2);
+        assert!(eic_handle.is_pending());
+
+        eic_handle.set_vector_mode(intc::VectorMode::Direct);
+        assert_eq!(
+            intc::decode_vector_mode(core::ptr::read_volatile(eic_handle.as_ptr())),
+            intc::VectorMode::Direct
+        );
+        assert!(eic_handle.is_pending());
+
+        eic_handle.disable();
+        assert!(!eic_handle.is_enabled());
+        assert!(eic_handle.is_pending());
+
+        eic_handle.clear_request();
+        assert!(!eic_handle.is_pending());
+    }}
 }}
 "#
     );
     fs::write(&bin_src, runtime_harness).expect("write rh850_intc_runtime.rs");
 
     let compile = Command::new("rustc")
-        .args(["--edition=2024", "-o"])
+        .args([
+            "--edition=2024",
+            "--check-cfg",
+            "cfg(target_arch, values(\"rh850\"))",
+            "-o",
+        ])
         .arg(&bin_exe)
         .arg(&bin_src)
         .output()
@@ -1462,5 +1549,225 @@ fn main() {{
         "RH850 INTC runtime test failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
+    );
+
+    // 3. Verify asynchronously latched EIRF (set in the high byte between read and write)
+    //    is never clobbered by enable_at, disable_at, set_priority_at, or set_vector_mode_at.
+    let intc_mock = intc_capture.replace(
+        "use core::ptr::{read_volatile, write_volatile};",
+        "use crate::mock_eic_mmio::{read_volatile, write_volatile};",
+    );
+    let async_src = tmp.path().join("rh850_intc_async_eirf.rs");
+    let async_exe = tmp.path().join("rh850_intc_async_eirf");
+    let async_harness = format!(
+        r#"
+use std::cell::RefCell;
+
+macro_rules! capture_global_asm {{
+    ($asm:expr , handler = sym $h:path $(,)?) => {{
+        const _: &str = $asm;
+    }};
+}}
+
+pub mod sr {{
+    pub mod id {{
+        pub const PEID: u16 = 0x0200;
+    }}
+}}
+
+pub unsafe fn read_sr<const REG: u16>() -> u32 {{ 0 }}
+pub fn syncm() {{}}
+pub fn syncp() {{}}
+
+mod mock_eic_mmio {{
+    use super::*;
+
+    pub struct MockEic {{
+        pub bytes: [u8; 2],
+        pub latch_eirf_on_read: bool,
+        pub hi_byte_writes: usize,
+        pub u16_writes: usize,
+    }}
+
+    thread_local! {{
+        pub static STATE: RefCell<MockEic> = const {{
+            RefCell::new(MockEic {{
+                bytes: [0, 0],
+                latch_eirf_on_read: false,
+                hi_byte_writes: 0,
+                u16_writes: 0,
+            }})
+        }};
+    }}
+
+    pub const BASE_ADDR: usize = 0x1000;
+
+    pub fn reset(initial: u16, latch_eirf_on_read: bool) {{
+        STATE.with(|s| {{
+            let mut st = s.borrow_mut();
+            st.bytes = initial.to_le_bytes();
+            st.latch_eirf_on_read = latch_eirf_on_read;
+            st.hi_byte_writes = 0;
+            st.u16_writes = 0;
+        }});
+    }}
+
+    pub fn current_u16() -> u16 {{
+        STATE.with(|s| u16::from_le_bytes(s.borrow().bytes))
+    }}
+
+    pub fn hi_byte_writes() -> usize {{
+        STATE.with(|s| s.borrow().hi_byte_writes)
+    }}
+
+    pub fn u16_writes() -> usize {{
+        STATE.with(|s| s.borrow().u16_writes)
+    }}
+
+    pub trait MmioVal: Copy {{
+        fn read_from(addr: usize) -> Self;
+        fn write_to(addr: usize, val: Self);
+    }}
+
+    impl MmioVal for u8 {{
+        fn read_from(addr: usize) -> Self {{
+            STATE.with(|s| {{
+                let mut st = s.borrow_mut();
+                let off = addr - BASE_ADDR;
+                let val = st.bytes[off];
+                if st.latch_eirf_on_read {{
+                    // Simulate hardware asynchronously setting EIRF (bit 12 = hi byte bit 4)
+                    // right after the CPU reads the register and before it writes back.
+                    st.bytes[1] |= 1 << 4;
+                }}
+                val
+            }})
+        }}
+
+        fn write_to(addr: usize, val: Self) {{
+            STATE.with(|s| {{
+                let mut st = s.borrow_mut();
+                let off = addr - BASE_ADDR;
+                if off == 1 {{
+                    st.hi_byte_writes += 1;
+                }}
+                st.bytes[off] = val;
+            }})
+        }}
+    }}
+
+    impl MmioVal for u16 {{
+        fn read_from(addr: usize) -> Self {{
+            assert_eq!(addr, BASE_ADDR);
+            STATE.with(|s| {{
+                let mut st = s.borrow_mut();
+                let val = u16::from_le_bytes(st.bytes);
+                if st.latch_eirf_on_read {{
+                    st.bytes[1] |= 1 << 4;
+                }}
+                val
+            }})
+        }}
+
+        fn write_to(addr: usize, val: Self) {{
+            assert_eq!(addr, BASE_ADDR);
+            STATE.with(|s| {{
+                let mut st = s.borrow_mut();
+                st.u16_writes += 1;
+                st.bytes = val.to_le_bytes();
+            }})
+        }}
+    }}
+
+    impl MmioVal for u32 {{
+        fn read_from(_addr: usize) -> Self {{ 0 }}
+        fn write_to(_addr: usize, _val: Self) {{}}
+    }}
+
+    pub unsafe fn read_volatile<T: MmioVal>(ptr: *const T) -> T {{
+        T::read_from(ptr as usize)
+    }}
+
+    pub unsafe fn write_volatile<T: MmioVal>(ptr: *mut T, val: T) {{
+        T::write_to(ptr as usize, val);
+    }}
+}}
+
+pub mod smp {{
+{smp_src}
+}}
+
+pub mod intc {{
+{intc_mock}
+}}
+
+fn main() {{
+    let addr = mock_eic_mmio::BASE_ADDR;
+
+    // 1. enable_at must preserve asynchronously latched EIRF and never write the high byte.
+    mock_eic_mmio::reset(intc::EIC_EIMK_MASK | 0x0005, true);
+    unsafe {{ intc::enable_at(addr) }};
+    let v = mock_eic_mmio::current_u16();
+    assert!(!intc::is_masked_raw(v));
+    assert!(intc::is_pending_raw(v), "enable_at clobbered asynchronously set EIRF");
+    assert_eq!(mock_eic_mmio::hi_byte_writes(), 0);
+    assert_eq!(mock_eic_mmio::u16_writes(), 0);
+
+    // 2. disable_at must preserve asynchronously latched EIRF and never write the high byte.
+    mock_eic_mmio::reset(0x0005, true);
+    unsafe {{ intc::disable_at(addr) }};
+    let v = mock_eic_mmio::current_u16();
+    assert!(intc::is_masked_raw(v));
+    assert!(intc::is_pending_raw(v), "disable_at clobbered asynchronously set EIRF");
+    assert_eq!(mock_eic_mmio::hi_byte_writes(), 0);
+    assert_eq!(mock_eic_mmio::u16_writes(), 0);
+
+    // 3. set_priority_at must preserve asynchronously latched EIRF and never write the high byte.
+    mock_eic_mmio::reset(0x0005, true);
+    unsafe {{ intc::set_priority_at(addr, 9) }};
+    let v = mock_eic_mmio::current_u16();
+    assert_eq!(intc::decode_priority(v), 9);
+    assert!(intc::is_pending_raw(v), "set_priority_at clobbered asynchronously set EIRF");
+    assert_eq!(mock_eic_mmio::hi_byte_writes(), 0);
+    assert_eq!(mock_eic_mmio::u16_writes(), 0);
+
+    // 4. set_vector_mode_at must preserve asynchronously latched EIRF and never write the high byte.
+    mock_eic_mmio::reset(0x0005, true);
+    unsafe {{ intc::set_vector_mode_at(addr, intc::VectorMode::TableReference) }};
+    let v = mock_eic_mmio::current_u16();
+    assert_eq!(intc::decode_vector_mode(v), intc::VectorMode::TableReference);
+    assert!(intc::is_pending_raw(v), "set_vector_mode_at clobbered asynchronously set EIRF");
+    assert_eq!(mock_eic_mmio::hi_byte_writes(), 0);
+    assert_eq!(mock_eic_mmio::u16_writes(), 0);
+}}
+"#
+    );
+    fs::write(&async_src, async_harness).expect("write rh850_intc_async_eirf.rs");
+
+    let async_compile = Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--check-cfg",
+            "cfg(target_arch, values(\"rh850\"))",
+            "-o",
+        ])
+        .arg(&async_exe)
+        .arg(&async_src)
+        .output()
+        .expect("compile rh850_intc_async_eirf.rs");
+    assert!(
+        async_compile.status.success(),
+        "RH850 async EIRF test failed to compile:\n{}",
+        String::from_utf8_lossy(&async_compile.stderr)
+    );
+
+    let async_run = Command::new(&async_exe)
+        .output()
+        .expect("execute rh850_intc_async_eirf");
+    assert!(
+        async_run.status.success(),
+        "RH850 async EIRF test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&async_run.stdout),
+        String::from_utf8_lossy(&async_run.stderr)
     );
 }

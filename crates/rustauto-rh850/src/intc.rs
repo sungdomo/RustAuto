@@ -65,6 +65,171 @@ pub const EIBD_GPID_MASK: u32 = 0x7 << EIBD_GPID_SHIFT;
 /// `EIBD.GM` (bit `15`): Guest Mode Binding (`0` = Host, `1` = Guest).
 pub const EIBD_GM_MASK: u32 = 1 << 15;
 
+/// Handle to a 16-bit RH850 Interrupt Control (`EICn`) MMIO register.
+///
+/// Mirrors TriCore's `SrcReg` handle idiom while using
+/// byte-safe low-byte accesses for control updates and atomic `set1`/`clr1`
+/// instructions on RH850 targets for `EIRF` so asynchronously latched requests
+/// are never clobbered.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EicReg {
+    addr: usize,
+}
+
+impl EicReg {
+    /// Construct a new [`EicReg`] handle for the 2-byte-aligned MMIO address `addr`.
+    ///
+    /// # Panics
+    /// Panics if `addr` is not 2-byte aligned.
+    #[inline(always)]
+    pub const fn new(addr: usize) -> Self {
+        assert!(
+            addr.is_multiple_of(2),
+            "EIC register address must be 2-byte aligned"
+        );
+        Self { addr }
+    }
+
+    /// Construct an [`EicReg`] handle for `EIC<channel>` (`0..=1023`, self-view
+    /// for `INTC1` channels `0..=31` and shared `INTC2` for `32..=1023`).
+    ///
+    /// # Panics
+    /// Panics if `channel > 1023`.
+    #[inline(always)]
+    pub const fn from_channel(channel: u16) -> Self {
+        Self::new(eic_addr(channel))
+    }
+
+    /// Construct an [`EicReg`] handle for a specific PE's global `INTC1`
+    /// `EIC<channel>` register (`0..=31`).
+    ///
+    /// # Panics
+    /// Panics if `channel > 31`.
+    #[inline(always)]
+    pub const fn for_pe_channel(pe: PeId, channel: u16) -> Self {
+        Self::new(intc1_pe_eic_addr(pe, channel))
+    }
+
+    /// Return the raw MMIO byte address of this `EICn` register.
+    #[inline(always)]
+    pub const fn addr(self) -> usize {
+        self.addr
+    }
+
+    /// Return a mutable pointer to this 16-bit `EICn` register.
+    #[inline(always)]
+    pub const fn as_mut_ptr(self) -> *mut u16 {
+        self.addr as *mut u16
+    }
+
+    /// Return a const pointer to this 16-bit `EICn` register.
+    #[inline(always)]
+    pub const fn as_ptr(self) -> *const u16 {
+        self.addr as *const u16
+    }
+
+    /// Initialize this `EICn` register with `priority` (`0..=15`) and `mode`
+    /// (`EITB`), leaving the channel disabled/masked (`EIMK = 1`), preserving
+    /// `EICT`, and clearing any stale `EIRF` request flag.
+    ///
+    /// # Panics
+    /// Panics if `priority > 15`.
+    ///
+    /// # Safety
+    /// `self` must reference a valid RH850 `EICn` MMIO register and requires
+    /// supervisor privilege.
+    #[inline]
+    pub unsafe fn init(self, priority: u8, mode: VectorMode) {
+        unsafe { configure_at(self.addr, priority, mode, true) };
+    }
+
+    /// Unmask (enable) this interrupt channel (`EIMK = 0`) using a byte-safe
+    /// low-byte access that leaves `EIRF` in the high byte untouched.
+    ///
+    /// # Safety
+    /// `self` must reference a valid RH850 `EICn` MMIO register and the
+    /// corresponding vector entry must be configured before unmasking.
+    #[inline]
+    pub unsafe fn enable(self) {
+        unsafe { enable_at(self.addr) };
+    }
+
+    /// Mask (disable) this interrupt channel (`EIMK = 1`) using a byte-safe
+    /// low-byte access that leaves `EIRF` in the high byte untouched.
+    ///
+    /// # Safety
+    /// `self` must reference a valid RH850 `EICn` MMIO register.
+    #[inline]
+    pub unsafe fn disable(self) {
+        unsafe { disable_at(self.addr) };
+    }
+
+    /// Return `true` if this interrupt channel is currently enabled/unmasked
+    /// (`EIMK == 0`).
+    ///
+    /// # Safety
+    /// `self` must reference a valid RH850 `EICn` MMIO register.
+    #[inline]
+    pub unsafe fn is_enabled(self) -> bool {
+        !unsafe { is_masked_at(self.addr) }
+    }
+
+    /// Set the pending interrupt request flag (`EIRF = 1`) to trigger a
+    /// software EIINT request.
+    ///
+    /// # Safety
+    /// `self` must reference a valid RH850 `EICn` MMIO register; if unmasked
+    /// and EI interrupts are enabled, the registered handler may execute
+    /// immediately.
+    #[inline]
+    pub unsafe fn set_request(self) {
+        unsafe { set_pending_at(self.addr) };
+    }
+
+    /// Clear the pending interrupt request flag (`EIRF = 0`).
+    ///
+    /// # Safety
+    /// `self` must reference a valid RH850 `EICn` MMIO register.
+    #[inline]
+    pub unsafe fn clear_request(self) {
+        unsafe { clear_pending_at(self.addr) };
+    }
+
+    /// Return `true` if this interrupt channel currently has a pending request
+    /// (`EIRF == 1`).
+    ///
+    /// # Safety
+    /// `self` must reference a valid RH850 `EICn` MMIO register.
+    #[inline]
+    pub unsafe fn is_pending(self) -> bool {
+        unsafe { is_pending_at(self.addr) }
+    }
+
+    /// Update `EIP` (`0..=15`) using a byte-safe low-byte access that leaves
+    /// `EIRF` in the high byte untouched.
+    ///
+    /// # Panics
+    /// Panics if `priority > 15`.
+    ///
+    /// # Safety
+    /// `self` must reference a valid RH850 `EICn` MMIO register.
+    #[inline]
+    pub unsafe fn set_priority(self, priority: u8) {
+        unsafe { set_priority_at(self.addr, priority) };
+    }
+
+    /// Update `EITB` (vector dispatch mode) using a byte-safe low-byte access
+    /// that leaves `EIRF` in the high byte untouched.
+    ///
+    /// # Safety
+    /// `self` must reference a valid RH850 `EICn` MMIO register.
+    #[inline]
+    pub unsafe fn set_vector_mode(self, mode: VectorMode) {
+        unsafe { set_vector_mode_at(self.addr, mode) };
+    }
+}
+
 /// RH850 EIINT vector dispatch method (`EIC.EITB`).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,7 +390,9 @@ pub unsafe fn configure_at(addr: usize, priority: u8, mode: VectorMode, masked: 
     syncp();
 }
 
-/// Update `EIP` (`0..=15`) in the 16-bit `EIC` register at `addr`.
+/// Update `EIP` (`0..=15`) in the low byte of the `EIC` register at `addr`
+/// using an 8-bit volatile access so bit 12 (`EIRF`) in the high byte stays
+/// untouched.
 ///
 /// # Safety
 /// `addr` must point to a valid, 2-byte-aligned RH850 `EICn` MMIO register.
@@ -235,27 +402,29 @@ pub unsafe fn set_priority_at(addr: usize, priority: u8) {
         priority <= MAX_PRIORITY,
         "RH850 EIP priority must be in 0..=15"
     );
-    let ptr = addr as *mut u16;
+    let ptr = addr as *mut u8;
     unsafe {
         let cur = read_volatile(ptr);
-        write_volatile(ptr, (cur & !EIC_EIP_MASK) | (priority as u16));
+        write_volatile(ptr, (cur & !(EIC_EIP_MASK as u8)) | priority);
     }
     syncm();
     syncp();
 }
 
-/// Update `EITB` (vector dispatch mode) in the 16-bit `EIC` register at `addr`.
+/// Update `EITB` (vector dispatch mode) in the low byte of the `EIC` register
+/// at `addr` using an 8-bit volatile access so bit 12 (`EIRF`) in the high
+/// byte stays untouched.
 ///
 /// # Safety
 /// `addr` must point to a valid, 2-byte-aligned RH850 `EICn` MMIO register.
 #[inline]
 pub unsafe fn set_vector_mode_at(addr: usize, mode: VectorMode) {
-    let ptr = addr as *mut u16;
+    let ptr = addr as *mut u8;
     unsafe {
         let cur = read_volatile(ptr);
         let next = match mode {
-            VectorMode::Direct => cur & !EIC_EITB_MASK,
-            VectorMode::TableReference => cur | EIC_EITB_MASK,
+            VectorMode::Direct => cur & !(EIC_EITB_MASK as u8),
+            VectorMode::TableReference => cur | (EIC_EITB_MASK as u8),
         };
         write_volatile(ptr, next);
     }
@@ -263,32 +432,36 @@ pub unsafe fn set_vector_mode_at(addr: usize, mode: VectorMode) {
     syncp();
 }
 
-/// Unmask (enable) the interrupt at `EIC` register `addr` (`EIMK = 0`).
+/// Unmask (enable) the interrupt at `EIC` register `addr` (`EIMK = 0`) using
+/// an 8-bit volatile access to the low byte so bit 12 (`EIRF`) in the high
+/// byte stays untouched.
 ///
 /// # Safety
 /// `addr` must point to a valid, 2-byte-aligned RH850 `EICn` MMIO register and
 /// the corresponding vector entry must be configured before unmasking.
 #[inline]
 pub unsafe fn enable_at(addr: usize) {
-    let ptr = addr as *mut u16;
+    let ptr = addr as *mut u8;
     unsafe {
         let cur = read_volatile(ptr);
-        write_volatile(ptr, cur & !EIC_EIMK_MASK);
+        write_volatile(ptr, cur & !(EIC_EIMK_MASK as u8));
     }
     syncm();
     syncp();
 }
 
-/// Mask (disable) the interrupt at `EIC` register `addr` (`EIMK = 1`).
+/// Mask (disable) the interrupt at `EIC` register `addr` (`EIMK = 1`) using
+/// an 8-bit volatile access to the low byte so bit 12 (`EIRF`) in the high
+/// byte stays untouched.
 ///
 /// # Safety
 /// `addr` must point to a valid, 2-byte-aligned RH850 `EICn` MMIO register.
 #[inline]
 pub unsafe fn disable_at(addr: usize) {
-    let ptr = addr as *mut u16;
+    let ptr = addr as *mut u8;
     unsafe {
         let cur = read_volatile(ptr);
-        write_volatile(ptr, cur | EIC_EIMK_MASK);
+        write_volatile(ptr, cur | (EIC_EIMK_MASK as u8));
     }
     syncm();
     syncp();
@@ -303,8 +476,11 @@ pub unsafe fn is_masked_at(addr: usize) -> bool {
     is_masked_raw(unsafe { read_volatile(addr as *const u16) })
 }
 
-/// Set the pending interrupt request flag (`EIRF = 1`) at `EIC` register `addr`
-/// to trigger a software EIINT request.
+/// Set the pending interrupt request flag (`EIRF = 1`, bit 12 / high-byte bit 4)
+/// at `EIC` register `addr` to trigger a software EIINT request.
+///
+/// Uses the atomic RH850 `set1` bit-manipulation instruction on RH850 targets
+/// and an explicit high-byte volatile update on host unit tests.
 ///
 /// # Safety
 /// `addr` must point to a valid, 2-byte-aligned RH850 `EICn` MMIO register; if
@@ -312,25 +488,47 @@ pub unsafe fn is_masked_at(addr: usize) -> bool {
 /// immediately.
 #[inline]
 pub unsafe fn set_pending_at(addr: usize) {
-    let ptr = addr as *mut u16;
+    #[cfg(target_arch = "rh850")]
     unsafe {
-        let cur = read_volatile(ptr);
-        write_volatile(ptr, cur | EIC_EIRF_MASK);
+        core::arch::asm!(
+            "set1 4, 1[{addr}]",
+            addr = in(reg) addr,
+            options(nostack),
+        );
+    }
+    #[cfg(not(target_arch = "rh850"))]
+    unsafe {
+        let hi_ptr = (addr + 1) as *mut u8;
+        let cur = read_volatile(hi_ptr);
+        write_volatile(hi_ptr, cur | ((EIC_EIRF_MASK >> 8) as u8));
     }
     syncm();
     syncp();
 }
 
-/// Clear the pending interrupt request flag (`EIRF = 0`) at `EIC` register `addr`.
+/// Clear the pending interrupt request flag (`EIRF = 0`, bit 12 / high-byte bit 4)
+/// at `EIC` register `addr`.
+///
+/// Uses the atomic RH850 `clr1` bit-manipulation instruction on RH850 targets
+/// and an explicit high-byte volatile update on host unit tests.
 ///
 /// # Safety
 /// `addr` must point to a valid, 2-byte-aligned RH850 `EICn` MMIO register.
 #[inline]
 pub unsafe fn clear_pending_at(addr: usize) {
-    let ptr = addr as *mut u16;
+    #[cfg(target_arch = "rh850")]
     unsafe {
-        let cur = read_volatile(ptr);
-        write_volatile(ptr, cur & !EIC_EIRF_MASK);
+        core::arch::asm!(
+            "clr1 4, 1[{addr}]",
+            addr = in(reg) addr,
+            options(nostack),
+        );
+    }
+    #[cfg(not(target_arch = "rh850"))]
+    unsafe {
+        let hi_ptr = (addr + 1) as *mut u8;
+        let cur = read_volatile(hi_ptr);
+        write_volatile(hi_ptr, cur & !((EIC_EIRF_MASK >> 8) as u8));
     }
     syncm();
     syncp();

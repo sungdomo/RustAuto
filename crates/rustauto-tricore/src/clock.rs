@@ -78,13 +78,35 @@ impl FlashWaitConfig {
         }
     }
 
-    /// Validate that wait-state fields fit within hardware bitfields.
+    /// Validate that wait-state fields fit within AURIX TC3xx `DMU_HF_PWAIT`
+    /// hardware bitfields (`pflash_wait_states <= 63`, `pflash_ecc_wait_states <= 7`).
     #[inline(always)]
-    pub const fn validate(&self) -> Result<(), ClockError> {
+    pub const fn validate_tc3xx(&self) -> Result<(), ClockError> {
         if self.pflash_wait_states > 63 || self.pflash_ecc_wait_states > 7 {
             return Err(ClockError::InvalidDivider);
         }
         Ok(())
+    }
+
+    /// Validate that wait-state fields fit within AURIX TC4xx `FLASH0_FCON`
+    /// hardware bitfields (`pflash_wait_states <= 15`, `pflash_ecc_wait_states <= 3`).
+    #[inline(always)]
+    pub const fn validate_tc4xx(&self) -> Result<(), ClockError> {
+        if self.pflash_wait_states > 15 || self.pflash_ecc_wait_states > 3 {
+            return Err(ClockError::InvalidDivider);
+        }
+        Ok(())
+    }
+
+    /// Validate that wait-state fields fit within TC3xx hardware bitfields
+    /// (alias for [`FlashWaitConfig::validate_tc3xx`]).
+    ///
+    /// For AURIX TC4xx targets, call [`FlashWaitConfig::validate_tc4xx`] to
+    /// enforce the narrower `WSPFLASH` (`0..=15`) and `WSECPF` (`0..=3`)
+    /// bitfield limits.
+    #[inline(always)]
+    pub const fn validate(&self) -> Result<(), ClockError> {
+        self.validate_tc3xx()
     }
 
     /// Encode AURIX TC3xx `DMU_HF_PWAIT` (`RFLASH` in `[5:0]`, `RPF` in `[10:8]`).
@@ -882,6 +904,8 @@ pub mod tc4xx {
     /// TC4xx silicon and supervisor privilege.
     #[inline]
     pub unsafe fn configure_sys_pll(cfg: &PllConfig) -> Result<(), ClockError> {
+        cfg.validate()?;
+        cfg.flash_wait.validate_tc4xx()?;
         unsafe {
             configure_sys_pll_with(&REGS, cfg, cfg.flash_wait.encode_flash0_fcon(), |f| {
                 prot::with_prot_config(SMM_PROTSE, f)
@@ -993,6 +1017,37 @@ mod tests {
             PllConfig::new(2, 60, 2, 10)
                 .with_bus_dividers(bad_fsi)
                 .validate(),
+            Err(ClockError::InvalidDivider)
+        );
+    }
+
+    #[test]
+    fn flash_wait_config_family_aware_validation() {
+        assert_eq!(FlashWaitConfig::TC3XX_300MHZ.validate_tc3xx(), Ok(()));
+        assert_eq!(FlashWaitConfig::new(63, 7).validate_tc3xx(), Ok(()));
+        assert_eq!(
+            FlashWaitConfig::new(64, 7).validate_tc3xx(),
+            Err(ClockError::InvalidDivider)
+        );
+        assert_eq!(
+            FlashWaitConfig::new(63, 8).validate_tc3xx(),
+            Err(ClockError::InvalidDivider)
+        );
+
+        assert_eq!(FlashWaitConfig::TC4XX_400MHZ.validate_tc4xx(), Ok(()));
+        assert_eq!(FlashWaitConfig::new(15, 3).validate_tc4xx(), Ok(()));
+        assert_eq!(
+            FlashWaitConfig::new(16, 0).validate_tc4xx(),
+            Err(ClockError::InvalidDivider)
+        );
+        assert_eq!(
+            FlashWaitConfig::new(15, 4).validate_tc4xx(),
+            Err(ClockError::InvalidDivider)
+        );
+        // Values valid on TC3xx that would silently truncate on TC4xx must be rejected.
+        assert_eq!(FlashWaitConfig::new(16, 4).validate_tc3xx(), Ok(()));
+        assert_eq!(
+            FlashWaitConfig::new(16, 4).validate_tc4xx(),
             Err(ClockError::InvalidDivider)
         );
     }

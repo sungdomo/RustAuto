@@ -415,7 +415,8 @@ fn main() {
         with_cpu_endinit_unlocked, with_safety_endinit_unlocked, write_endinit,
     };
     use endinit::tc4xx::{
-        self, ProtConfigGuard, ProtState, SMM_PROTSE, read_state, with_prot_config,
+        self, ProtConfigGuard, ProtError, ProtState, SMM_PROTSE, read_state, try_set_state,
+        with_prot_config,
     };
     use clock::tc3xx::{
         CCUCON0_CLKSEL_PLL0, CCUCON0_LCK_MASK, CCUCON0_UP_MASK, PERPLLSTAT_LOCK_MASK, SCU_CCUCON0,
@@ -534,6 +535,73 @@ fn main() {
     mock_mmio::freeze(stuck_addr, WDTCON0_ENDINIT_MASK);
     unsafe { write_endinit(stuck_addr, false) };
     assert_eq!(mock_mmio::read_count(stuck_addr), DEFAULT_TIMEOUT_LOOPS + 2);
+
+    // 4b. Fallible guard constructors return Ok on valid transition and Err when frozen.
+    mock_mmio::reset();
+    mock_mmio::set(mock_addr, WDTCON0_ENDINIT_MASK);
+    {
+        let guard = unsafe { CpuEndinitGuard::try_unlock_addr(mock_addr) }
+            .expect("CpuEndinitGuard::try_unlock_addr should succeed on writable mock");
+        assert_eq!(guard.con0_addr(), mock_addr);
+        assert_eq!(mock_mmio::get(mock_addr) & WDTCON0_ENDINIT_MASK, 0);
+    }
+    assert_eq!(mock_mmio::get(mock_addr) & WDTCON0_ENDINIT_MASK, 1);
+
+    mock_mmio::reset();
+    mock_mmio::freeze(stuck_addr, WDTCON0_ENDINIT_MASK);
+    assert!(matches!(
+        unsafe { CpuEndinitGuard::try_unlock_addr(stuck_addr) },
+        Err(EndinitError::Timeout)
+    ));
+    // Guard was not constructed on Err, so Drop must NOT perform an extra lock write pair.
+    assert_eq!(mock_mmio::write_count(stuck_addr), 2);
+
+    mock_mmio::reset();
+    mock_mmio::set(SCU_WDTSCON0, WDTCON0_ENDINIT_MASK);
+    {
+        let guard = unsafe { SafetyEndinitGuard::try_unlock() }
+            .expect("SafetyEndinitGuard::try_unlock should succeed on writable mock");
+        assert_eq!(guard.con0_addr(), SCU_WDTSCON0);
+        assert_eq!(mock_mmio::get(SCU_WDTSCON0) & WDTCON0_ENDINIT_MASK, 0);
+    }
+    assert_eq!(mock_mmio::get(SCU_WDTSCON0) & WDTCON0_ENDINIT_MASK, 1);
+
+    mock_mmio::reset();
+    mock_mmio::freeze(SCU_WDTSCON0, WDTCON0_ENDINIT_MASK);
+    assert!(matches!(
+        unsafe { SafetyEndinitGuard::try_unlock() },
+        Err(EndinitError::Timeout)
+    ));
+    assert_eq!(mock_mmio::write_count(SCU_WDTSCON0), 2);
+
+    mock_mmio::reset();
+    mock_mmio::set(SMM_PROTSE, ProtState::Run as u32);
+    {
+        let guard = unsafe { ProtConfigGuard::try_unlock(SMM_PROTSE) }
+            .expect("ProtConfigGuard::try_unlock should succeed on writable mock");
+        assert_eq!(guard.prot_addr(), SMM_PROTSE);
+        assert_eq!(unsafe { read_state(SMM_PROTSE) }, ProtState::Config as u32);
+    }
+    assert_eq!(unsafe { read_state(SMM_PROTSE) }, ProtState::Run as u32);
+
+    mock_mmio::reset();
+    mock_mmio::freeze(SMM_PROTSE, ProtState::RunLock as u32);
+    assert_eq!(
+        unsafe { try_set_state(SMM_PROTSE, ProtState::Config) },
+        Err(ProtError::StateTransitionDenied {
+            requested: ProtState::Config,
+            observed: ProtState::RunLock as u32,
+        })
+    );
+    assert!(matches!(
+        unsafe { ProtConfigGuard::try_unlock(SMM_PROTSE) },
+        Err(ProtError::StateTransitionDenied {
+            requested: ProtState::Config,
+            observed,
+        }) if observed == ProtState::RunLock as u32
+    ));
+    // 1 write from try_set_state + 1 write from try_unlock; no Drop lock write on Err.
+    assert_eq!(mock_mmio::write_count(SMM_PROTSE), 2);
 
     // 5. tc3xx::configure_sys_pll returns Err(ClockError::CcuBusyTimeout) and skips writing
     //    SCU_CCUCON0 when CCUCON0_LCK_MASK stays set, while keeping Safety ENDINIT locked.
@@ -718,6 +786,21 @@ fn main() {
     CLOCK_FAIL_CALLS.store(0, Ordering::SeqCst);
     unsafe { bringup::_rustauto_clock_init() };
     assert_eq!(CLOCK_FAIL_CALLS.load(Ordering::SeqCst), 0);
+
+    // TC4xx configure_sys_pll rejects TC4xx-out-of-range FlashWaitConfig before writing FLASH0_FCON.
+    mock_mmio::reset();
+    let bad_pflash = clock::tc4xx::DEFAULT_400MHZ_FROM_25MHZ
+        .with_flash_wait(clock::FlashWaitConfig::new(16, 2));
+    assert_eq!(
+        unsafe { clock::tc4xx::configure_sys_pll(&bad_pflash) },
+        Err(ClockError::InvalidDivider)
+    );
+    let bad_ecc = clock::tc4xx::DEFAULT_400MHZ_FROM_25MHZ
+        .with_flash_wait(clock::FlashWaitConfig::new(7, 4));
+    assert_eq!(
+        unsafe { clock::tc4xx::configure_sys_pll(&bad_ecc) },
+        Err(ClockError::InvalidDivider)
+    );
 }
 "#,
     )

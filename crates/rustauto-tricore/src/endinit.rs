@@ -14,6 +14,8 @@ pub enum EndinitError {
     Timeout,
 }
 
+pub use tc4xx::ProtError;
+
 /// AURIX TC3xx SCU `ENDINIT` and Safety `ENDINIT` register-protection helpers.
 pub mod tc3xx {
     use core::marker::PhantomData;
@@ -223,6 +225,11 @@ pub mod tc3xx {
         /// Clear CPU `ENDINIT` for `cpu` (`0..=5`) and return a guard that
         /// re-locks it when dropped.
         ///
+        /// # Warning
+        /// This infallible helper silently ignores [`EndinitError::Timeout`] if
+        /// hardware fails to clear `ENDINIT` within [`DEFAULT_TIMEOUT_LOOPS`].
+        /// Prefer [`CpuEndinitGuard::try_unlock`] to detect stalled unlocks.
+        ///
         /// # Panics
         /// Panics if `cpu > MAX_CPU_INDEX` (`5`).
         ///
@@ -234,8 +241,28 @@ pub mod tc3xx {
             unsafe { Self::unlock_addr(cpu_wdtcon0_addr(cpu)) }
         }
 
+        /// Clear CPU `ENDINIT` for `cpu` (`0..=5`) and return a guard that
+        /// re-locks it when dropped, returning `Err(EndinitError::Timeout)` if
+        /// `WDTCON0.ENDINIT` does not clear within [`DEFAULT_TIMEOUT_LOOPS`].
+        ///
+        /// # Panics
+        /// Panics if `cpu > MAX_CPU_INDEX` (`5`).
+        ///
+        /// # Safety
+        /// Requires TC3xx silicon and supervisor privilege. Protected registers
+        /// must be left in a consistent state before the guard is dropped.
+        #[inline]
+        pub unsafe fn try_unlock(cpu: u8) -> Result<Self, EndinitError> {
+            unsafe { Self::try_unlock_addr(cpu_wdtcon0_addr(cpu)) }
+        }
+
         /// Clear `ENDINIT` at `con0_addr` and return a guard that re-locks it
         /// when dropped.
+        ///
+        /// # Warning
+        /// This infallible helper silently ignores [`EndinitError::Timeout`] if
+        /// hardware fails to clear `ENDINIT` within [`DEFAULT_TIMEOUT_LOOPS`].
+        /// Prefer [`CpuEndinitGuard::try_unlock_addr`] to detect stalled unlocks.
         ///
         /// # Safety
         /// `con0_addr` must point to a valid TC3xx `SCU_WDTCPUxCON0` MMIO
@@ -249,6 +276,22 @@ pub mod tc3xx {
             }
         }
 
+        /// Clear `ENDINIT` at `con0_addr` and return a guard that re-locks it
+        /// when dropped, returning `Err(EndinitError::Timeout)` if
+        /// `WDTCON0.ENDINIT` does not clear within [`DEFAULT_TIMEOUT_LOOPS`].
+        ///
+        /// # Safety
+        /// `con0_addr` must point to a valid TC3xx `SCU_WDTCPUxCON0` MMIO
+        /// register and the caller must hold supervisor privilege.
+        #[inline]
+        pub unsafe fn try_unlock_addr(con0_addr: usize) -> Result<Self, EndinitError> {
+            unsafe { try_write_endinit(con0_addr, false, DEFAULT_TIMEOUT_LOOPS)? };
+            Ok(Self {
+                con0_addr,
+                _not_send: PhantomData,
+            })
+        }
+
         /// Return the `SCU_WDTCPUxCON0` MMIO address managed by this guard.
         #[inline(always)]
         pub const fn con0_addr(&self) -> usize {
@@ -260,7 +303,8 @@ pub mod tc3xx {
         #[inline]
         fn drop(&mut self) {
             // SAFETY: `self.con0_addr` was validated by the caller when
-            // constructing this guard via `unlock` or `unlock_addr`.
+            // constructing this guard via `unlock`, `unlock_addr`, `try_unlock`,
+            // or `try_unlock_addr`.
             unsafe { write_endinit(self.con0_addr, true) };
         }
     }
@@ -275,12 +319,19 @@ pub mod tc3xx {
     /// acquired on one core cannot be transferred to another.
     #[must_use = "dropping the guard immediately re-locks Safety ENDINIT"]
     pub struct SafetyEndinitGuard {
+        con0_addr: usize,
         _not_send: PhantomData<*mut ()>,
     }
 
     impl SafetyEndinitGuard {
         /// Clear Safety `ENDINIT` (`SCU_WDTSCON0`) and return a guard that
         /// re-locks it when dropped.
+        ///
+        /// # Warning
+        /// This infallible helper silently ignores [`EndinitError::Timeout`] if
+        /// hardware fails to clear Safety `ENDINIT` within
+        /// [`DEFAULT_TIMEOUT_LOOPS`]. Prefer [`SafetyEndinitGuard::try_unlock`]
+        /// to detect stalled unlocks.
         ///
         /// # Safety
         /// Requires TC3xx silicon and supervisor privilege. Safety-critical
@@ -290,22 +341,64 @@ pub mod tc3xx {
         pub unsafe fn unlock() -> Self {
             unsafe { clear_safety_endinit() };
             Self {
+                con0_addr: SCU_WDTSCON0,
                 _not_send: PhantomData,
             }
+        }
+
+        /// Clear Safety `ENDINIT` (`SCU_WDTSCON0`) and return a guard that
+        /// re-locks it when dropped, returning `Err(EndinitError::Timeout)` if
+        /// `SCU_WDTSCON0.ENDINIT` does not clear within
+        /// [`DEFAULT_TIMEOUT_LOOPS`].
+        ///
+        /// # Safety
+        /// Requires TC3xx silicon and supervisor privilege. Safety-critical
+        /// registers must be left in a consistent state before the guard is
+        /// dropped.
+        #[inline]
+        pub unsafe fn try_unlock() -> Result<Self, EndinitError> {
+            unsafe { Self::try_unlock_addr(SCU_WDTSCON0) }
+        }
+
+        /// Clear Safety `ENDINIT` at `con0_addr` and return a guard that
+        /// re-locks it when dropped, returning `Err(EndinitError::Timeout)` if
+        /// `WDTCON0.ENDINIT` does not clear within [`DEFAULT_TIMEOUT_LOOPS`].
+        ///
+        /// # Safety
+        /// `con0_addr` must point to a valid TC3xx `SCU_WDTSCON0` MMIO register
+        /// and the caller must hold supervisor privilege.
+        #[inline]
+        pub unsafe fn try_unlock_addr(con0_addr: usize) -> Result<Self, EndinitError> {
+            unsafe { try_write_endinit(con0_addr, false, DEFAULT_TIMEOUT_LOOPS)? };
+            Ok(Self {
+                con0_addr,
+                _not_send: PhantomData,
+            })
+        }
+
+        /// Return the `SCU_WDTSCON0` MMIO address managed by this guard.
+        #[inline(always)]
+        pub const fn con0_addr(&self) -> usize {
+            self.con0_addr
         }
     }
 
     impl Drop for SafetyEndinitGuard {
         #[inline]
         fn drop(&mut self) {
-            // SAFETY: The caller upheld the TC3xx silicon and supervisor
-            // privilege requirements when calling `SafetyEndinitGuard::unlock`.
-            unsafe { set_safety_endinit() };
+            // SAFETY: `self.con0_addr` was validated by the caller when
+            // constructing this guard via `unlock`, `try_unlock`, or
+            // `try_unlock_addr`.
+            unsafe { write_endinit(self.con0_addr, true) };
         }
     }
 
     /// Execute closure `f` with CPU `ENDINIT` cleared for `cpu`, re-locking
     /// `ENDINIT` when `f` returns or unwinds.
+    ///
+    /// # Warning
+    /// Silently ignores [`EndinitError::Timeout`] on unlock. Callers that need
+    /// to handle unlock timeouts should use [`CpuEndinitGuard::try_unlock`].
     ///
     /// # Safety
     /// Requires TC3xx silicon and supervisor privilege. `f` must not trigger an
@@ -318,6 +411,10 @@ pub mod tc3xx {
 
     /// Execute closure `f` with Safety `ENDINIT` cleared, re-locking Safety
     /// `ENDINIT` when `f` returns or unwinds.
+    ///
+    /// # Warning
+    /// Silently ignores [`EndinitError::Timeout`] on unlock. Callers that need
+    /// to handle unlock timeouts should use [`SafetyEndinitGuard::try_unlock`].
     ///
     /// # Safety
     /// Requires TC3xx silicon and supervisor privilege. `f` must not trigger an
@@ -370,6 +467,20 @@ pub mod tc4xx {
         RunLock = 0b110,
     }
 
+    /// Error returned when a TC4xx `PROT` state transition is rejected or does
+    /// not take effect on read-back (for example, when `PROT.STATE` is
+    /// [`ProtState::RunLock`] or the current bus master lacks APU permission).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ProtError {
+        /// `PROT.STATE` read-back did not match the requested target state.
+        StateTransitionDenied {
+            /// Target `PROT.STATE` requested by the caller.
+            requested: ProtState,
+            /// Raw `PROT.STATE[2:0]` value observed on read-back.
+            observed: u32,
+        },
+    }
+
     /// Return the MMIO address of `CPU<cpu>_PROTSE` (`cpu` in `0..=5`).
     ///
     /// # Panics
@@ -397,6 +508,12 @@ pub mod tc4xx {
 
     /// Request a `PROT` state transition on `prot_addr` by writing `STATE | SWEN`.
     ///
+    /// # Warning
+    /// This helper does not verify `PROT.STATE` on read-back; denied
+    /// transitions (for example under [`ProtState::RunLock`] or APU
+    /// restrictions) fail silently. Prefer [`try_set_state`] to verify that the
+    /// transition succeeded.
+    ///
     /// # Safety
     /// `prot_addr` must point to a valid TC4xx `PROT` MMIO register and the
     /// current bus master must be permitted by the module's APU/owner rules.
@@ -409,8 +526,36 @@ pub mod tc4xx {
         }
     }
 
+    /// Request a `PROT` state transition on `prot_addr` by writing `STATE | SWEN`
+    /// and verify via `PROT.STATE` read-back that hardware entered `state`.
+    ///
+    /// Returns `Err(ProtError::StateTransitionDenied { requested, observed })`
+    /// if `PROT.STATE` does not match `state` after the write and barriers.
+    ///
+    /// # Safety
+    /// `prot_addr` must point to a valid TC4xx `PROT` MMIO register and the
+    /// current bus master must be permitted by the module's APU/owner rules.
+    #[inline]
+    pub unsafe fn try_set_state(prot_addr: usize, state: ProtState) -> Result<(), ProtError> {
+        unsafe {
+            set_state(prot_addr, state);
+            let observed = read_state(prot_addr);
+            if observed != state as u32 {
+                return Err(ProtError::StateTransitionDenied {
+                    requested: state,
+                    observed,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Transition a TC4xx `PROT` register into [`ProtState::Config`] to unlock
     /// protected module configuration registers.
+    ///
+    /// # Warning
+    /// Does not verify `PROT.STATE` on read-back. Prefer [`try_unlock_config`]
+    /// or [`ProtConfigGuard::try_unlock`] to detect denied transitions.
     ///
     /// # Safety
     /// `prot_addr` must point to a valid TC4xx `PROT` MMIO register. The caller
@@ -420,14 +565,40 @@ pub mod tc4xx {
         unsafe { set_state(prot_addr, ProtState::Config) }
     }
 
+    /// Transition a TC4xx `PROT` register into [`ProtState::Config`] and verify
+    /// via `PROT.STATE` read-back that the transition succeeded.
+    ///
+    /// # Safety
+    /// `prot_addr` must point to a valid TC4xx `PROT` MMIO register. The caller
+    /// should re-lock via [`lock_run`] or [`try_lock_run`] after completing
+    /// configuration writes.
+    #[inline]
+    pub unsafe fn try_unlock_config(prot_addr: usize) -> Result<(), ProtError> {
+        unsafe { try_set_state(prot_addr, ProtState::Config) }
+    }
+
     /// Transition a TC4xx `PROT` register into [`ProtState::Run`] to lock
     /// protected module configuration registers.
+    ///
+    /// # Warning
+    /// Does not verify `PROT.STATE` on read-back. Prefer [`try_lock_run`] when
+    /// verification of the lock transition is required.
     ///
     /// # Safety
     /// `prot_addr` must point to a valid TC4xx `PROT` MMIO register.
     #[inline]
     pub unsafe fn lock_run(prot_addr: usize) {
         unsafe { set_state(prot_addr, ProtState::Run) }
+    }
+
+    /// Transition a TC4xx `PROT` register into [`ProtState::Run`] and verify
+    /// via `PROT.STATE` read-back that the transition succeeded.
+    ///
+    /// # Safety
+    /// `prot_addr` must point to a valid TC4xx `PROT` MMIO register.
+    #[inline]
+    pub unsafe fn try_lock_run(prot_addr: usize) -> Result<(), ProtError> {
+        unsafe { try_set_state(prot_addr, ProtState::Run) }
     }
 
     /// Scoped RAII guard that transitions a TC4xx `PROT` register into
@@ -448,6 +619,12 @@ pub mod tc4xx {
         /// Transition `prot_addr` into [`ProtState::Config`] and return a guard
         /// that restores [`ProtState::Run`] when dropped.
         ///
+        /// # Warning
+        /// This infallible helper does not verify `PROT.STATE` on read-back;
+        /// denied transitions (for example under [`ProtState::RunLock`] or APU
+        /// restrictions) fail silently. Prefer [`ProtConfigGuard::try_unlock`]
+        /// to detect denied unlocks.
+        ///
         /// # Safety
         /// `prot_addr` must point to a valid TC4xx `PROT` MMIO register and the
         /// current master must have permission to transition its state.
@@ -458,6 +635,35 @@ pub mod tc4xx {
                 prot_addr,
                 _not_send: PhantomData,
             }
+        }
+
+        /// Transition `prot_addr` into [`ProtState::Config`], verify via
+        /// `PROT.STATE` read-back that the transition succeeded, and return a
+        /// guard that restores [`ProtState::Run`] when dropped.
+        ///
+        /// Returns `Err(ProtError::StateTransitionDenied { .. })` without
+        /// constructing a guard if hardware refuses the transition.
+        ///
+        /// # Safety
+        /// `prot_addr` must point to a valid TC4xx `PROT` MMIO register and the
+        /// current master must have permission to transition its state.
+        #[inline]
+        pub unsafe fn try_unlock(prot_addr: usize) -> Result<Self, ProtError> {
+            unsafe { try_unlock_config(prot_addr)? };
+            Ok(Self {
+                prot_addr,
+                _not_send: PhantomData,
+            })
+        }
+
+        /// Alias for [`ProtConfigGuard::try_unlock`] matching the
+        /// `try_unlock_addr` naming convention of [`super::tc3xx::CpuEndinitGuard`].
+        ///
+        /// # Safety
+        /// Same requirements as [`ProtConfigGuard::try_unlock`].
+        #[inline]
+        pub unsafe fn try_unlock_addr(prot_addr: usize) -> Result<Self, ProtError> {
+            unsafe { Self::try_unlock(prot_addr) }
         }
 
         /// Return the `PROT` MMIO address managed by this guard.
@@ -471,13 +677,18 @@ pub mod tc4xx {
         #[inline]
         fn drop(&mut self) {
             // SAFETY: `self.prot_addr` was validated by the caller when
-            // constructing this guard via `ProtConfigGuard::unlock`.
+            // constructing this guard via `ProtConfigGuard::unlock`,
+            // `try_unlock`, or `try_unlock_addr`.
             unsafe { lock_run(self.prot_addr) };
         }
     }
 
     /// Execute closure `f` with `prot_addr` unlocked in [`ProtState::Config`],
     /// restoring [`ProtState::Run`] when `f` returns or unwinds.
+    ///
+    /// # Warning
+    /// Does not verify `PROT.STATE` on read-back. Callers that need to detect
+    /// denied transitions should use [`ProtConfigGuard::try_unlock`].
     ///
     /// # Safety
     /// `prot_addr` must point to a valid TC4xx `PROT` MMIO register and the
