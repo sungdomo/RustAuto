@@ -47,11 +47,57 @@ impl GdbMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GdbProbe {
+    #[default]
+    OpenOcd,
+    JLink,
+    Generic,
+}
+
+impl GdbProbe {
+    pub fn parse(raw: &str, source: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "openocd" => Ok(Self::OpenOcd),
+            "jlink" => Ok(Self::JLink),
+            "generic" => Ok(Self::Generic),
+            other => Err(format!(
+                "invalid GDB probe '{other}' from {source} (expected openocd, jlink, or generic)"
+            )),
+        }
+    }
+
+    fn pre_load_reset_cmd(self) -> Option<&'static str> {
+        match self {
+            Self::OpenOcd => Some("monitor reset halt"),
+            Self::JLink => Some("monitor reset"),
+            Self::Generic => None,
+        }
+    }
+
+    fn post_load_batch_reset_cmd(self) -> Option<&'static str> {
+        match self {
+            Self::OpenOcd => Some("monitor reset"),
+            Self::JLink => Some("monitor reset"),
+            Self::Generic => None,
+        }
+    }
+
+    fn post_load_interactive_reset_cmd(self) -> Option<&'static str> {
+        match self {
+            Self::OpenOcd => Some("monitor reset halt"),
+            Self::JLink => Some("monitor reset"),
+            Self::Generic => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GdbConfig {
     pub target: String,
     pub gdb_bin: Option<String>,
     pub mode: GdbMode,
+    pub probe: GdbProbe,
     pub halt_symbol: String,
     pub timeout_ms: u64,
     pub capture_rtt: bool,
@@ -82,6 +128,7 @@ pub struct GdbRunReport {
     pub console_output: String,
     pub raw_stdout: String,
     pub rtt_dropped: Option<u32>,
+    pub flash_verified_sections: usize,
 }
 
 /// Optional `_SEGGER_RTT` file paths and symbol addresses interpolated into GDB scripts.
@@ -648,32 +695,37 @@ pub fn build_gdb_interactive_script_with_rtt(
 }
 
 /// Builds a GDB batch script for Flash programming (`--flash`), using GDB `load`,
-/// `compare-sections`, and target reset commands instead of RAM-only `restore`.
-pub fn build_gdb_flash_batch_script(target: &str) -> Result<String, String> {
+/// `compare-sections`, and probe-specific target reset commands instead of RAM-only `restore`.
+pub fn build_gdb_flash_batch_script(target: &str, probe: GdbProbe) -> Result<String, String> {
     validate_gdb_target(target)?;
-    let lines = [
+    let mut lines = vec![
         "set pagination off".to_string(),
         "set confirm off".to_string(),
         format!("target remote {target}"),
-        "monitor reset halt".to_string(),
-        "load".to_string(),
-        "compare-sections".to_string(),
-        "monitor reset".to_string(),
-        "detach".to_string(),
-        "quit".to_string(),
     ];
+    if let Some(cmd) = probe.pre_load_reset_cmd() {
+        lines.push(cmd.to_string());
+    }
+    lines.push("load".to_string());
+    lines.push("compare-sections".to_string());
+    if let Some(cmd) = probe.post_load_batch_reset_cmd() {
+        lines.push(cmd.to_string());
+    }
+    lines.push("detach".to_string());
+    lines.push("quit".to_string());
     let mut script = lines.join("\n");
     script.push('\n');
     Ok(script)
 }
 
 /// Builds a GDB interactive script for Flash programming (`--flash --gdb-mode interactive`),
-/// programming Flash with `load` and `compare-sections`, resetting to halted state, and
-/// setting a breakpoint at `halt_symbol`.
+/// programming Flash with `load` and `compare-sections`, resetting to halted state using
+/// probe-specific reset commands, and setting a breakpoint at `halt_symbol`.
 pub fn build_gdb_flash_interactive_script(
     target: &str,
     halt_symbol: &str,
     halt_addr: Option<u32>,
+    probe: GdbProbe,
 ) -> Result<String, String> {
     validate_gdb_target(target)?;
     validate_halt_symbol(halt_symbol)?;
@@ -681,11 +733,15 @@ pub fn build_gdb_flash_interactive_script(
         "set pagination off".to_string(),
         "set confirm off".to_string(),
         format!("target remote {target}"),
-        "monitor reset halt".to_string(),
-        "load".to_string(),
-        "compare-sections".to_string(),
-        "monitor reset halt".to_string(),
     ];
+    if let Some(cmd) = probe.pre_load_reset_cmd() {
+        lines.push(cmd.to_string());
+    }
+    lines.push("load".to_string());
+    lines.push("compare-sections".to_string());
+    if let Some(cmd) = probe.post_load_interactive_reset_cmd() {
+        lines.push(cmd.to_string());
+    }
     match halt_addr {
         Some(addr) => lines.push(format!("break *0x{addr:08x}")),
         None => lines.push(format!("break {halt_symbol}")),
@@ -693,6 +749,75 @@ pub fn build_gdb_flash_interactive_script(
     let mut script = lines.join("\n");
     script.push('\n');
     Ok(script)
+}
+
+/// Parses GDB `load` and `compare-sections` output from a batch flash run and returns the
+/// number of verified (`matched.`) sections.
+///
+/// Fails if any line reports `MIS-MATCHED!`, a load/flash `Error` or `failed` diagnostic,
+/// or if `compare-sections` reports zero matched sections.
+pub fn verify_gdb_flash_output(raw_stdout: &str, raw_stderr: &str) -> Result<usize, String> {
+    let mut mismatch_lines = Vec::new();
+    let mut error_lines = Vec::new();
+    let mut matched_sections = 0usize;
+
+    for line in raw_stdout.lines().chain(raw_stderr.lines()) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains("MIS-MATCHED!") {
+            mismatch_lines.push(trimmed);
+            continue;
+        }
+        if trimmed.ends_with("matched.") {
+            matched_sections += 1;
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("reading symbols from")
+            || lower.starts_with("loading section")
+            || lower.starts_with("start address")
+            || lower.starts_with("transfer rate")
+            || lower.starts_with("warning:")
+        {
+            continue;
+        }
+        if lower.contains("error erasing")
+            || lower.contains("error writing")
+            || lower.contains("error flashing")
+            || lower.contains("load failed")
+            || lower.contains("failed to")
+            || lower.contains("memory access error")
+            || lower.contains("cannot access memory")
+            || lower.contains("error:")
+        {
+            error_lines.push(trimmed);
+        }
+    }
+
+    if !mismatch_lines.is_empty() {
+        return Err(format!(
+            "GDB compare-sections detected flash verification mismatch:\n{}",
+            mismatch_lines.join("\n")
+        ));
+    }
+
+    if !error_lines.is_empty() {
+        return Err(format!(
+            "GDB flash programming reported errors:\n{}",
+            error_lines.join("\n")
+        ));
+    }
+
+    if matched_sections == 0 {
+        return Err(
+            "GDB compare-sections reported 0 matched sections; flash verification could not be confirmed"
+                .to_string(),
+        );
+    }
+
+    Ok(matched_sections)
 }
 
 /// Parses the last `RUSTAUTO_RET=0x<hex>` marker emitted by the GDB batch script.
@@ -1534,6 +1659,7 @@ fn run_elf_gdb_mi(
             console_output: outcome.console_output,
             raw_stdout,
             rtt_dropped: outcome.rtt_dropped,
+            flash_verified_sections: 0,
         }),
         Err(err) => Err(format!(
             "{err}\nSTDOUT:\n{raw_stdout}\nSTDERR:\n{raw_stderr}"
@@ -1660,7 +1786,7 @@ pub fn run_elf_gdb_with_stream(
             dropped_addr: None,
         });
         let script = if cfg.flash {
-            build_gdb_flash_interactive_script(&cfg.target, &cfg.halt_symbol, halt_addr)?
+            build_gdb_flash_interactive_script(&cfg.target, &cfg.halt_symbol, halt_addr, cfg.probe)?
         } else {
             build_gdb_interactive_script_with_rtt(
                 &cfg.target,
@@ -1706,6 +1832,7 @@ pub fn run_elf_gdb_with_stream(
             console_output: String::new(),
             raw_stdout: String::new(),
             rtt_dropped: None,
+            flash_verified_sections: 0,
         });
     }
 
@@ -1757,7 +1884,7 @@ pub fn run_elf_gdb_with_stream(
     });
 
     let script = if cfg.flash {
-        build_gdb_flash_batch_script(&cfg.target)?
+        build_gdb_flash_batch_script(&cfg.target, cfg.probe)?
     } else {
         build_gdb_batch_script_with_rtt(
             &cfg.target,
@@ -1829,6 +1956,13 @@ pub fn run_elf_gdb_with_stream(
         ));
     }
 
+    let flash_verified_sections = if cfg.flash {
+        verify_gdb_flash_output(&raw_stdout, &raw_stderr)
+            .map_err(|e| format!("{e}\n(target: {}, elf: {})", cfg.target, elf_path.display()))?
+    } else {
+        0
+    };
+
     let return_value = parse_gdb_return_value(&raw_stdout);
     let mailbox = if mb_addr.is_some() && out_bin.is_file() {
         let raw_mb = fs::read(&out_bin)
@@ -1876,6 +2010,7 @@ pub fn run_elf_gdb_with_stream(
         console_output,
         raw_stdout,
         rtt_dropped,
+        flash_verified_sections,
     })
 }
 
@@ -2147,6 +2282,7 @@ mod tests {
             target: "127.0.0.1:2331".to_string(),
             gdb_bin: Some("/nonexistent/gdb".to_string()),
             mode: GdbMode::Batch,
+            probe: GdbProbe::OpenOcd,
             halt_symbol: "_halt".to_string(),
             timeout_ms: 1000,
             capture_rtt: true,
@@ -2613,6 +2749,7 @@ for raw in sys.stdin:
             target: "localhost:2331".to_string(),
             gdb_bin: Some(mock_gdb.display().to_string()),
             mode: GdbMode::Batch,
+            probe: GdbProbe::OpenOcd,
             halt_symbol: "_halt".to_string(),
             timeout_ms: 5000,
             capture_rtt: true,
@@ -2638,9 +2775,11 @@ for raw in sys.stdin:
     }
 
     #[test]
-    fn builds_flash_batch_and_interactive_scripts_with_load_and_compare_sections() {
-        let batch = build_gdb_flash_batch_script("localhost:2331").unwrap();
-        let lines: Vec<&str> = batch.lines().collect();
+    fn builds_flash_batch_and_interactive_scripts_for_all_probe_profiles() {
+        // OpenOCD profile (default)
+        let openocd_batch =
+            build_gdb_flash_batch_script("localhost:2331", GdbProbe::OpenOcd).unwrap();
+        let lines: Vec<&str> = openocd_batch.lines().collect();
         assert_eq!(lines[0], "set pagination off");
         assert_eq!(lines[1], "set confirm off");
         assert_eq!(lines[2], "target remote localhost:2331");
@@ -2650,21 +2789,171 @@ for raw in sys.stdin:
         assert_eq!(lines[6], "monitor reset");
         assert_eq!(lines[7], "detach");
         assert_eq!(lines[8], "quit");
-        assert!(!batch.contains("restore "));
+        assert!(!openocd_batch.contains("restore "));
 
-        let interactive =
-            build_gdb_flash_interactive_script("127.0.0.1:2331", "rust_main", Some(0x8000_0100))
+        let openocd_interactive = build_gdb_flash_interactive_script(
+            "127.0.0.1:2331",
+            "rust_main",
+            Some(0x8000_0100),
+            GdbProbe::OpenOcd,
+        )
+        .unwrap();
+        let ilines: Vec<&str> = openocd_interactive.lines().collect();
+        assert_eq!(ilines[2], "target remote 127.0.0.1:2331");
+        assert_eq!(ilines[3], "monitor reset halt");
+        assert_eq!(ilines[4], "load");
+        assert_eq!(ilines[5], "compare-sections");
+        assert_eq!(ilines[6], "monitor reset halt");
+        assert_eq!(ilines[7], "break *0x80000100");
+        assert!(!openocd_interactive.contains("restore "));
+        assert!(!openocd_interactive.contains("\nquit\n"));
+
+        // SEGGER J-Link profile
+        let jlink_batch = build_gdb_flash_batch_script("localhost:2331", GdbProbe::JLink).unwrap();
+        let jlines: Vec<&str> = jlink_batch.lines().collect();
+        assert_eq!(jlines[2], "target remote localhost:2331");
+        assert_eq!(jlines[3], "monitor reset");
+        assert_eq!(jlines[4], "load");
+        assert_eq!(jlines[5], "compare-sections");
+        assert_eq!(jlines[6], "monitor reset");
+        assert_eq!(jlines[7], "detach");
+        assert_eq!(jlines[8], "quit");
+        assert!(!jlink_batch.contains("monitor reset halt"));
+
+        let jlink_interactive =
+            build_gdb_flash_interactive_script("localhost:2331", "_halt", None, GdbProbe::JLink)
                 .unwrap();
-        assert!(interactive.contains("target remote 127.0.0.1:2331"));
-        assert!(interactive.contains("monitor reset halt"));
-        assert!(interactive.contains("\nload\n"));
-        assert!(interactive.contains("\ncompare-sections\n"));
-        assert!(interactive.contains("break *0x80000100"));
-        assert!(!interactive.contains("restore "));
-        assert!(!interactive.contains("\nquit\n"));
+        let jilines: Vec<&str> = jlink_interactive.lines().collect();
+        assert_eq!(jilines[3], "monitor reset");
+        assert_eq!(jilines[4], "load");
+        assert_eq!(jilines[5], "compare-sections");
+        assert_eq!(jilines[6], "monitor reset");
+        assert_eq!(jilines[7], "break _halt");
+        assert!(!jlink_interactive.contains("monitor reset halt"));
 
-        assert!(build_gdb_flash_batch_script("|/bin/sh").is_err());
-        assert!(build_gdb_flash_interactive_script("localhost:2331", "_halt\nquit", None).is_err());
+        // Generic GDB-RSP profile (no vendor-specific monitor reset commands)
+        let generic_batch =
+            build_gdb_flash_batch_script("localhost:3333", GdbProbe::Generic).unwrap();
+        let glines: Vec<&str> = generic_batch.lines().collect();
+        assert_eq!(glines[2], "target remote localhost:3333");
+        assert_eq!(glines[3], "load");
+        assert_eq!(glines[4], "compare-sections");
+        assert_eq!(glines[5], "detach");
+        assert_eq!(glines[6], "quit");
+        assert!(!generic_batch.contains("monitor reset"));
+
+        let generic_interactive = build_gdb_flash_interactive_script(
+            "localhost:3333",
+            "rust_main",
+            Some(0x8000_0000),
+            GdbProbe::Generic,
+        )
+        .unwrap();
+        let gilines: Vec<&str> = generic_interactive.lines().collect();
+        assert_eq!(gilines[2], "target remote localhost:3333");
+        assert_eq!(gilines[3], "load");
+        assert_eq!(gilines[4], "compare-sections");
+        assert_eq!(gilines[5], "break *0x80000000");
+        assert!(!generic_interactive.contains("monitor reset"));
+
+        // Injection rejection
+        assert!(build_gdb_flash_batch_script("|/bin/sh", GdbProbe::OpenOcd).is_err());
+        assert!(
+            build_gdb_flash_interactive_script(
+                "localhost:2331",
+                "_halt\nquit",
+                None,
+                GdbProbe::OpenOcd
+            )
+            .is_err()
+        );
+
+        // Probe parser
+        assert_eq!(
+            GdbProbe::parse("openocd", "--gdb-probe").unwrap(),
+            GdbProbe::OpenOcd
+        );
+        assert_eq!(
+            GdbProbe::parse("JLink", "--gdb-probe").unwrap(),
+            GdbProbe::JLink
+        );
+        assert_eq!(
+            GdbProbe::parse("generic", "--gdb-probe").unwrap(),
+            GdbProbe::Generic
+        );
+        assert!(GdbProbe::parse("unknown-probe", "--gdb-probe").is_err());
+    }
+
+    #[test]
+    fn verify_gdb_flash_output_detects_mismatches_load_errors_and_empty_sections() {
+        // Clean output succeeds with exact section count
+        let clean_stdout = "\
+Loading section .text, size 0x1234 lma 0x80000000\n\
+Loading section .rodata, size 0x200 lma 0x80001234\n\
+Start address 0x80000000, load size 5172\n\
+Transfer rate: 40 KB/sec, 2586 bytes/write.\n\
+Section .text, range 0x80000000 -- 0x80001234: matched.\n\
+Section .rodata, range 0x80001234 -- 0x80001434: matched.\n";
+        assert_eq!(verify_gdb_flash_output(clean_stdout, "").unwrap(), 2);
+
+        // MIS-MATCHED! fails and includes failing section line
+        let mismatch_stdout = "\
+Section .text, range 0x80000000 -- 0x80001234: matched.\n\
+Section .rodata, range 0x80001234 -- 0x80001434: MIS-MATCHED!\n\
+warning: One or more sections of the target image does not match\n";
+        let err = verify_gdb_flash_output(mismatch_stdout, "").unwrap_err();
+        assert!(err.contains("MIS-MATCHED!"), "{err}");
+        assert!(err.contains(".rodata"), "{err}");
+
+        // Partial load error on stdout fails even if another section matched
+        let load_err_stdout = "\
+Loading section .text, size 0x100 lma 0x80000000\n\
+Error erasing flash with vFlashErase packet\n\
+Load failed\n\
+Section .text, range 0x80000000 -- 0x80000100: matched.\n";
+        let err = verify_gdb_flash_output(load_err_stdout, "").unwrap_err();
+        assert!(err.contains("Error erasing flash"), "{err}");
+        assert!(err.contains("Load failed"), "{err}");
+
+        // Error on stderr fails
+        let err = verify_gdb_flash_output(
+            "Section .text, range 0x80000000 -- 0x80000100: matched.\n",
+            "Memory access error while loading section .rodata.\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("Memory access error"), "{err}");
+
+        // Empty compare-sections output fails
+        let empty_compare = "\
+Loading section .text, size 0x100 lma 0x80000000\n\
+Start address 0x80000000, load size 256\n";
+        let err = verify_gdb_flash_output(empty_compare, "").unwrap_err();
+        assert!(err.contains("0 matched sections"), "{err}");
+        assert!(verify_gdb_flash_output("", "").is_err());
+
+        // Benign ELF/section names containing "Error" must not trigger false positives
+        let benign_error_names = "\
+Reading symbols from ErrorTest.elf...\n\
+Loading section .text.ErrorHandler, size 0x100 lma 0x80000000\n\
+Start address 0x80000000, load size 256\n\
+Transfer rate: 40 KB/sec, 256 bytes/write.\n\
+warning: ErrorTest.elf debug info stripped\n\
+Section .text.ErrorHandler, range 0x80000000 -- 0x80000100: matched.\n";
+        assert_eq!(verify_gdb_flash_output(benign_error_names, "").unwrap(), 1);
+
+        // Specific real failure patterns are still rejected
+        for line in [
+            "Error writing flash at 0x80000000",
+            "Error flashing device",
+            "Failed to erase sector 0",
+            "Cannot access memory at address 0x80000000",
+            "Error: target not halted",
+        ] {
+            let stdout =
+                format!("{line}\nSection .text, range 0x80000000 -- 0x80000100: matched.\n");
+            let err = verify_gdb_flash_output(&stdout, "").unwrap_err();
+            assert!(err.contains(line), "expected '{line}' in '{err}'");
+        }
     }
 
     #[cfg(unix)]
@@ -2827,6 +3116,7 @@ for raw in sys.stdin:
             target: "localhost:2331".to_string(),
             gdb_bin: Some(mock_gdb.display().to_string()),
             mode: GdbMode::Batch,
+            probe: GdbProbe::OpenOcd,
             halt_symbol: "_halt".to_string(),
             timeout_ms: 5000,
             capture_rtt: true,
@@ -3003,6 +3293,7 @@ for raw in sys.stdin:
             target: "localhost:2331".to_string(),
             gdb_bin: Some(mock_stream_gdb.display().to_string()),
             mode: GdbMode::Batch,
+            probe: GdbProbe::OpenOcd,
             halt_symbol: "_halt".to_string(),
             timeout_ms: 5000,
             capture_rtt: true,
@@ -3111,6 +3402,7 @@ for raw in sys.stdin:
             target: "localhost:2331".to_string(),
             gdb_bin: Some(mock_timeout_gdb.display().to_string()),
             mode: GdbMode::Batch,
+            probe: GdbProbe::OpenOcd,
             halt_symbol: "_halt".to_string(),
             timeout_ms: 300,
             capture_rtt: true,

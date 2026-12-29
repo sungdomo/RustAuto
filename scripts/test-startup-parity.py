@@ -921,6 +921,15 @@ def verify_static_contracts(root: Path) -> None:
             assert re.search(rf"^\s*break\s+{re.escape(sym)}\b", gdb_txt, re.M), (
                 f"{bsp_dir}/.gdbinit: missing automatic breakpoint for {sym}"
             )
+        assert 'ELSE IF "&mode_lc"=="ram"' in cmm_txt, (
+            f"{bsp_dir}/debug.cmm: must explicitly branch on ram mode"
+        )
+        assert "PRINT %ERROR" in cmm_txt and "ENDDO FALSE()" in cmm_txt, (
+            f"{bsp_dir}/debug.cmm: must abort with an error on unrecognized mode"
+        )
+        assert "DIALOG.YESNO" in cmm_txt and "UCB" in cmm_txt, (
+            f"{bsp_dir}/debug.cmm: must guard FLASH.ReProgram with a UCB confirmation prompt"
+        )
         regs_match = re.search(
             r"^define\s+rustauto-regs\b(.*?)^end\b", gdb_txt, re.M | re.S
         )
@@ -946,6 +955,15 @@ def verify_static_contracts(root: Path) -> None:
     )
     assert "sYmbol.EXIST(_rust_main)" in rh_cmm_txt and "Break.Set _rust_main /Program" in rh_cmm_txt, (
         "bsp/rh850-u2x/debug.cmm: missing RH850_CCRH _rust_main entry breakpoint fallback"
+    )
+    assert 'ELSE IF "&mode_lc"=="ram"' in rh_cmm_txt, (
+        "bsp/rh850-u2x/debug.cmm: must explicitly branch on ram mode"
+    )
+    assert "PRINT %ERROR" in rh_cmm_txt and "ENDDO FALSE()" in rh_cmm_txt, (
+        "bsp/rh850-u2x/debug.cmm: must abort with an error on unrecognized mode"
+    )
+    assert "DIALOG.YESNO" in rh_cmm_txt and "Code Flash" in rh_cmm_txt, (
+        "bsp/rh850-u2x/debug.cmm: must guard FLASH.ReProgram with a Code Flash confirmation prompt"
     )
     rh_launch_cfg = json.loads((rh_bsp / "launch.json").read_text(encoding="utf-8"))
     rh_setup_texts = [

@@ -16,6 +16,7 @@
 ; =============================================================================
 
 ENTRY &elf &cpu &mode
+LOCAL &mode_lc &confirm
 
 IF "&elf"==""
 (
@@ -30,25 +31,46 @@ IF "&mode"==""
   &mode="ram"
 )
 
+&mode_lc=STRing.LoWeR("&mode")
+IF "&mode_lc"!="ram"&&"&mode_lc"!="flash"
+(
+  PRINT %ERROR "Invalid mode '&mode' (expected 'ram' or 'flash')"
+  ENDDO FALSE()
+)
+
 RESet
 SYStem.CPU &cpu
 SYStem.Up
 
-IF STRing.LoWeR("&mode")=="flash"
+IF "&mode_lc"=="flash"
 (
+  ; Guard PFLASH00/UCB erase against accidental lockout (CONFIRMATION_CONFIRMED 0x57B5327F)
+  DIALOG.YESNO "Erase and program PFLASH00 for '&elf'? Confirm UCB/BMHD blocks are unlocked (not CONFIRMATION_CONFIRMED 0x57B5327F) before continuing."
+  ENTRY &confirm
+  IF !&confirm
+  (
+    PRINT %ERROR "PFLASH programming aborted by user."
+    ENDDO FALSE()
+  )
+
   ; Opt-in PFLASH programming via TRACE32 FLASH.ReProgram
   FLASH.ReProgram ALL /Erase
   Data.LOAD.Elf "&elf"
   FLASH.ReProgram off
   SYStem.RESetTarget
 )
-ELSE
+ELSE IF "&mode_lc"=="ram"
 (
   ; Clear RAM-only HIL mailbox (128 bytes at DSPR0 0x70030000) before loading
   Data.Set D:0x70030000++0x7F %Long 0x0
 
   ; Load RAM-only ELF into PSPR0/DSPR0 (no PFLASH programming)
   Data.LOAD.Elf "&elf"
+)
+ELSE
+(
+  PRINT %ERROR "Invalid mode '&mode' (expected 'ram' or 'flash')"
+  ENDDO FALSE()
 )
 
 ; Set breakpoints on entry, _halt, and default trap handlers

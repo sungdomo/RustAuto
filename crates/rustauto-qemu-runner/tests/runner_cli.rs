@@ -1247,6 +1247,8 @@ fn runner_flash_mode_validates_elf_and_invokes_gdb_load_and_external_flasher() {
                shift\n\
              done\n\
              cp \"$script\" \"{}\"\n\
+             echo 'Loading section .text, size 0x4 lma 0x80000000'\n\
+             echo 'Section .text, range 0x80000000 -- 0x80000004: matched.'\n\
              exit 0\n",
             captured_script.display()
         ),
@@ -1271,10 +1273,71 @@ fn runner_flash_mode_validates_elf_and_invokes_gdb_load_and_external_flasher() {
         "expected gdb flash to succeed; stderr: {}",
         String::from_utf8_lossy(&ok.stderr)
     );
+    let ok_stdout = String::from_utf8_lossy(&ok.stdout);
+    assert!(ok_stdout.contains(": verified"), "{ok_stdout}");
     let script = fs::read_to_string(&captured_script).unwrap();
+    assert!(script.contains("monitor reset halt"), "{script}");
     assert!(script.contains("\nload\n"), "{script}");
     assert!(script.contains("\ncompare-sections\n"), "{script}");
     assert!(!script.contains("restore "), "{script}");
+
+    // 1b. --gdb-probe jlink emits J-Link compatible monitor reset (no 'monitor reset halt')
+    let jlink_ok = Command::new(bin)
+        .args([
+            "--backend",
+            "gdb",
+            "--flash",
+            "--gdb-probe",
+            "jlink",
+            "--gdb-target",
+            "localhost:2331",
+            "--gdb-bin",
+            mock_gdb.to_str().unwrap(),
+            valid_elf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        jlink_ok.status.success(),
+        "expected jlink gdb flash to succeed; stderr: {}",
+        String::from_utf8_lossy(&jlink_ok.stderr)
+    );
+    let jlink_script = fs::read_to_string(&captured_script).unwrap();
+    assert!(jlink_script.contains("\nmonitor reset\n"), "{jlink_script}");
+    assert!(
+        !jlink_script.contains("monitor reset halt"),
+        "{jlink_script}"
+    );
+
+    // 1c. compare-sections MIS-MATCHED! returns non-zero and does NOT print ': verified'
+    let mock_gdb_mismatch = td.path().join("mock-gdb-mismatch.sh");
+    write_exec_script(
+        &mock_gdb_mismatch,
+        "#!/bin/sh\n\
+         echo 'Section .text, range 0x80000000 -- 0x80000004: MIS-MATCHED!'\n\
+         exit 0\n",
+    );
+    let mismatch_res = Command::new(bin)
+        .args([
+            "--backend",
+            "gdb",
+            "--flash",
+            "--gdb-target",
+            "localhost:2331",
+            "--gdb-bin",
+            mock_gdb_mismatch.to_str().unwrap(),
+            valid_elf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(mismatch_res.status.code(), Some(1));
+    let mismatch_stdout = String::from_utf8_lossy(&mismatch_res.stdout);
+    let mismatch_stderr = String::from_utf8_lossy(&mismatch_res.stderr);
+    assert!(!mismatch_stdout.contains(": verified"), "{mismatch_stdout}");
+    assert!(
+        mismatch_stderr.contains("MIS-MATCHED!"),
+        "{mismatch_stderr}"
+    );
 
     // 2. RAM-only ELF is rejected before spawning GDB
     let ram_res = Command::new(bin)

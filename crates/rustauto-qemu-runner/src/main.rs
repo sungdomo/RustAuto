@@ -4,7 +4,8 @@ use rustauto_qemu_runner::external::{
 };
 use rustauto_qemu_runner::flash::{FlashValidationOptions, validate_elf_for_flash};
 use rustauto_qemu_runner::gdb::{
-    GdbConfig, GdbMode, run_elf_gdb_with_stream, validate_gdb_target, validate_halt_symbol,
+    GdbConfig, GdbMode, GdbProbe, run_elf_gdb_with_stream, validate_gdb_target,
+    validate_halt_symbol,
 };
 use rustauto_qemu_runner::{
     DEFAULT_GDB_PORT, DEFAULT_RTT_POLL_INTERVAL_MS, DEFAULT_TRICORE_CPU, DEFAULT_TRICORE_MACHINE,
@@ -23,6 +24,7 @@ use std::process;
 const TOOL_NAME: &str = "rustauto-runner";
 const USAGE_LINE: &str = "rustauto-runner [OPTIONS] <ELF_PATH>";
 const DEFAULT_TIMEOUT_MS: u64 = 5000;
+const DEFAULT_FLASH_TIMEOUT_MS: u64 = 60_000;
 const DEFAULT_HALT_SYMBOL: &str = "_halt";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +74,7 @@ struct RunnerEnv<'a> {
     gdb_bin: Option<&'a str>,
     rtt_entry_symbol: Option<&'a str>,
     gdb_poll_ms: Option<&'a str>,
+    gdb_probe: Option<&'a str>,
     sim_cmd: Option<&'a str>,
     flasher: Option<&'a str>,
     flash_cmd: Option<&'a str>,
@@ -93,6 +96,7 @@ struct RunnerConfig {
     gdb_target: Option<String>,
     gdb_bin: Option<String>,
     gdb_mode: GdbMode,
+    gdb_probe: GdbProbe,
     gdb_stream: bool,
     rtt_entry_symbol: Option<String>,
     gdb_poll_ms: u64,
@@ -126,7 +130,8 @@ Options:
                          or RUSTAUTO_QEMU_MACHINE).
   --cpu <CPU>            Target/QEMU CPU model (default: {DEFAULT_TRICORE_CPU}, or RUSTAUTO_QEMU_CPU).
   --timeout-ms <MS>      Batch run timeout in milliseconds (default: {DEFAULT_TIMEOUT_MS},
-                         or RUSTAUTO_QEMU_TIMEOUT_MS). Ignored in interactive GDB modes.
+                         or {DEFAULT_FLASH_TIMEOUT_MS} when --flash is enabled, or RUSTAUTO_QEMU_TIMEOUT_MS).
+                         Ignored in interactive GDB modes.
   --symbol <NAME>        Halt symbol name to inspect/break at (default: {DEFAULT_HALT_SYMBOL}).
   --gdb [PORT]           Start QEMU paused for remote GDB attachment (-gdb tcp::<PORT> -S).
                          Defaults to port {DEFAULT_GDB_PORT} when PORT is omitted.
@@ -134,6 +139,8 @@ Options:
   --gdb-target <H:P>     Remote GDB server address for --backend gdb (env: RUSTAUTO_GDB_TARGET).
   --gdb-bin <PATH>       GDB executable path or name for --backend gdb (env: RUSTAUTO_GDB_BIN).
   --gdb-mode <MODE>      GDB execution mode: batch (default) or interactive.
+  --gdb-probe <PROBE>    GDB server probe profile for --flash reset commands: openocd (default),
+                         jlink, or generic (env: RUSTAUTO_GDB_PROBE).
   --gdb-stream           Use GDB-MI memory reads/writes for _SEGGER_RTT console streaming in --backend gdb.
   --rtt-entry-symbol <S> Post-startup entry symbol for deferred RTT stdin injection in --backend gdb
                          (default: rust_main, then main; env: RUSTAUTO_RTT_ENTRY_SYMBOL).
@@ -163,6 +170,7 @@ Environment:
   RUSTAUTO_GDB_BIN         Override GDB executable path for --backend gdb.
   RUSTAUTO_RTT_ENTRY_SYMBOL Override post-startup entry symbol for deferred RTT stdin injection.
   RUSTAUTO_GDB_POLL_MS     Override GDB-MI RTT polling interval in milliseconds.
+  RUSTAUTO_GDB_PROBE       Default GDB probe profile for --flash (openocd, jlink, or generic).
   RUSTAUTO_SIM_CMD         Default external simulator command template for --backend external.
   RUSTAUTO_FLASHER         Default flasher backend (gdb-load or external) when --flash is enabled.
   RUSTAUTO_FLASH_CMD       Default external flasher CLI template when --flash --flasher external is enabled.
@@ -234,7 +242,8 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
         non_empty_trimmed(env_vars.machine).unwrap_or_else(|| DEFAULT_TRICORE_MACHINE.to_string());
     let mut cpu =
         non_empty_trimmed(env_vars.cpu).unwrap_or_else(|| DEFAULT_TRICORE_CPU.to_string());
-    let mut timeout_ms = match env_vars.timeout_ms.map(str::trim).filter(|s| !s.is_empty()) {
+    let mut explicit_timeout_ms = match env_vars.timeout_ms.map(str::trim).filter(|s| !s.is_empty())
+    {
         Some(raw) => {
             let parsed = raw.parse::<u64>().map_err(|_| {
                 format!("invalid RUSTAUTO_QEMU_TIMEOUT_MS '{raw}' (expected positive integer)")
@@ -242,9 +251,9 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
             if parsed == 0 {
                 return Err("RUSTAUTO_QEMU_TIMEOUT_MS must be greater than 0".to_string());
             }
-            parsed
+            Some(parsed)
         }
-        None => DEFAULT_TIMEOUT_MS,
+        None => None,
     };
     let mut halt_symbol = DEFAULT_HALT_SYMBOL.to_string();
     let mut gdb_port = parse_gdb_env(env_vars.gdb, env_vars.gdb_port)?;
@@ -257,6 +266,10 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
     };
     let mut gdb_bin = non_empty_trimmed(env_vars.gdb_bin);
     let mut gdb_mode = GdbMode::Batch;
+    let mut gdb_probe = match env_vars.gdb_probe.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => GdbProbe::parse(raw, "RUSTAUTO_GDB_PROBE")?,
+        None => GdbProbe::OpenOcd,
+    };
     let mut gdb_stream = false;
     let mut rtt_entry_symbol = match env_vars
         .rtt_entry_symbol
@@ -396,6 +409,17 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
                 gdb_mode = GdbMode::parse(val)?;
             }
             ArgToken::Flag {
+                name: "--gdb-probe",
+                inline_value,
+            } => {
+                let val = parser.take_value(
+                    "--gdb-probe",
+                    inline_value,
+                    Some("<openocd|jlink|generic>"),
+                )?;
+                gdb_probe = GdbProbe::parse(val, "--gdb-probe")?;
+            }
+            ArgToken::Flag {
                 name: "--gdb-stream",
                 inline_value,
             } => {
@@ -481,12 +505,13 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
                 inline_value,
             } => {
                 let val = parser.take_value("--timeout-ms", inline_value, Some("<MS>"))?;
-                timeout_ms = val
+                let parsed = val
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --timeout-ms '{val}' (expected integer > 0)"))?;
-                if timeout_ms == 0 {
+                if parsed == 0 {
                     return Err("--timeout-ms must be greater than 0".to_string());
                 }
+                explicit_timeout_ms = Some(parsed);
             }
             ArgToken::Flag {
                 name: "--symbol",
@@ -519,6 +544,12 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
         return Err("missing required <ELF_PATH> argument (use --help for usage)".to_string());
     };
 
+    let timeout_ms = explicit_timeout_ms.unwrap_or(if flash {
+        DEFAULT_FLASH_TIMEOUT_MS
+    } else {
+        DEFAULT_TIMEOUT_MS
+    });
+
     Ok(ParseOutcome::Run(Box::new(RunnerConfig {
         elf_path,
         backend,
@@ -530,6 +561,7 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
         gdb_target,
         gdb_bin,
         gdb_mode,
+        gdb_probe,
         gdb_stream,
         rtt_entry_symbol,
         gdb_poll_ms,
@@ -678,6 +710,7 @@ fn run_gdb_backend(
         target: target.to_string(),
         gdb_bin: cfg.gdb_bin.clone(),
         mode: cfg.gdb_mode,
+        probe: cfg.gdb_probe,
         halt_symbol: cfg.halt_symbol.clone(),
         timeout_ms: cfg.timeout_ms,
         capture_rtt: !cfg.quiet,
@@ -807,6 +840,7 @@ fn run_flash_backend(
                 target: target.to_string(),
                 gdb_bin: cfg.gdb_bin.clone(),
                 mode: cfg.gdb_mode,
+                probe: cfg.gdb_probe,
                 halt_symbol: cfg.halt_symbol.clone(),
                 timeout_ms: cfg.timeout_ms,
                 capture_rtt: false,
@@ -819,6 +853,13 @@ fn run_flash_backend(
             let run_report =
                 run_elf_gdb_with_stream(&cfg.elf_path, elf_bytes, arch, &gdb_cfg, None)?;
             if cfg.gdb_mode == GdbMode::Batch {
+                if run_report.flash_verified_sections == 0 {
+                    return Err(format!(
+                        "GDB flash verification confirmed 0 sections for {} on {}",
+                        cfg.elf_path.display(),
+                        target
+                    ));
+                }
                 println!(
                     "[rustauto-runner] {} (flash=gdb-load, target={}, entry=0x{:08x}, flash_segs={}, bmhd={}, opbt={}): verified",
                     cfg.elf_path.display(),
@@ -899,6 +940,7 @@ fn main() {
     let env_gdb_bin = env::var("RUSTAUTO_GDB_BIN").ok();
     let env_rtt_entry_symbol = env::var("RUSTAUTO_RTT_ENTRY_SYMBOL").ok();
     let env_gdb_poll_ms = env::var("RUSTAUTO_GDB_POLL_MS").ok();
+    let env_gdb_probe = env::var("RUSTAUTO_GDB_PROBE").ok();
     let env_sim_cmd = env::var("RUSTAUTO_SIM_CMD").ok();
     let env_flasher = env::var("RUSTAUTO_FLASHER").ok();
     let env_flash_cmd = env::var("RUSTAUTO_FLASH_CMD").ok();
@@ -915,6 +957,7 @@ fn main() {
         gdb_bin: env_gdb_bin.as_deref(),
         rtt_entry_symbol: env_rtt_entry_symbol.as_deref(),
         gdb_poll_ms: env_gdb_poll_ms.as_deref(),
+        gdb_probe: env_gdb_probe.as_deref(),
         sim_cmd: env_sim_cmd.as_deref(),
         flasher: env_flasher.as_deref(),
         flash_cmd: env_flash_cmd.as_deref(),
@@ -971,6 +1014,7 @@ mod tests {
                 gdb_target: None,
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
+                gdb_probe: GdbProbe::OpenOcd,
                 gdb_stream: false,
                 rtt_entry_symbol: None,
                 gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
@@ -998,6 +1042,7 @@ mod tests {
                 gdb_target: None,
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
+                gdb_probe: GdbProbe::OpenOcd,
                 gdb_stream: false,
                 rtt_entry_symbol: None,
                 gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
@@ -1024,6 +1069,7 @@ mod tests {
                 gdb_target: None,
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
+                gdb_probe: GdbProbe::OpenOcd,
                 gdb_stream: false,
                 rtt_entry_symbol: None,
                 gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
@@ -1051,6 +1097,7 @@ mod tests {
                 gdb_target: None,
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
+                gdb_probe: GdbProbe::OpenOcd,
                 gdb_stream: false,
                 rtt_entry_symbol: None,
                 gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
@@ -1078,6 +1125,7 @@ mod tests {
                     gdb_target: None,
                     gdb_bin: None,
                     gdb_mode: GdbMode::Batch,
+                    gdb_probe: GdbProbe::OpenOcd,
                     gdb_stream: false,
                     rtt_entry_symbol: None,
                     gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
@@ -1120,6 +1168,7 @@ mod tests {
                 gdb_target: None,
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
+                gdb_probe: GdbProbe::OpenOcd,
                 gdb_stream: false,
                 rtt_entry_symbol: None,
                 gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
@@ -1154,6 +1203,7 @@ mod tests {
                 gdb_target: None,
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
+                gdb_probe: GdbProbe::OpenOcd,
                 gdb_stream: false,
                 rtt_entry_symbol: None,
                 gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
@@ -1187,6 +1237,7 @@ mod tests {
                 gdb_target: None,
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
+                gdb_probe: GdbProbe::OpenOcd,
                 gdb_stream: false,
                 rtt_entry_symbol: None,
                 gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
@@ -1231,6 +1282,7 @@ mod tests {
                 gdb_target: Some("localhost:2331".to_string()),
                 gdb_bin: Some("/usr/bin/gdb-multiarch".to_string()),
                 gdb_mode: GdbMode::Interactive,
+                gdb_probe: GdbProbe::OpenOcd,
                 gdb_stream: true,
                 rtt_entry_symbol: None,
                 gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
@@ -1265,6 +1317,7 @@ mod tests {
                 gdb_target: None,
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
+                gdb_probe: GdbProbe::OpenOcd,
                 gdb_stream: false,
                 rtt_entry_symbol: None,
                 gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
@@ -1478,6 +1531,111 @@ mod tests {
                     gdb_poll_ms: Some("0"),
                     ..RunnerEnv::default()
                 }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn flash_defaults_to_60s_timeout_and_respects_explicit_override() {
+        // Non-flash runs keep the 5000 ms default timeout
+        let ParseOutcome::Run(non_flash) =
+            parse_args_with_env(&s(&["app.elf"]), RunnerEnv::default()).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(non_flash.timeout_ms, DEFAULT_TIMEOUT_MS);
+
+        // --flash defaults to 60000 ms when no explicit timeout is given
+        let ParseOutcome::Run(flash_default) =
+            parse_args_with_env(&s(&["--flash", "ecu.elf"]), RunnerEnv::default()).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(flash_default.timeout_ms, DEFAULT_FLASH_TIMEOUT_MS);
+        assert_eq!(flash_default.timeout_ms, 60_000);
+
+        // Explicit --timeout-ms overrides the flash default regardless of flag order
+        let ParseOutcome::Run(flash_override_after) = parse_args_with_env(
+            &s(&["--flash", "--timeout-ms", "15000", "ecu.elf"]),
+            RunnerEnv::default(),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(flash_override_after.timeout_ms, 15_000);
+
+        let ParseOutcome::Run(flash_override_before) = parse_args_with_env(
+            &s(&["--timeout-ms", "90000", "--flash", "ecu.elf"]),
+            RunnerEnv::default(),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(flash_override_before.timeout_ms, 90_000);
+
+        // Explicit env timeout also overrides the flash default
+        let ParseOutcome::Run(flash_env_override) = parse_args_with_env(
+            &s(&["--flash", "ecu.elf"]),
+            RunnerEnv {
+                timeout_ms: Some("45000"),
+                ..RunnerEnv::default()
+            },
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(flash_env_override.timeout_ms, 45_000);
+    }
+
+    #[test]
+    fn parses_gdb_probe_flag_and_env_var() {
+        // Default is OpenOCD
+        let ParseOutcome::Run(default_cfg) =
+            parse_args_with_env(&s(&["app.elf"]), RunnerEnv::default()).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(default_cfg.gdb_probe, GdbProbe::OpenOcd);
+
+        // Env var RUSTAUTO_GDB_PROBE sets default
+        let ParseOutcome::Run(env_cfg) = parse_args_with_env(
+            &s(&["--flash", "ecu.elf"]),
+            RunnerEnv {
+                gdb_probe: Some("jlink"),
+                ..RunnerEnv::default()
+            },
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(env_cfg.gdb_probe, GdbProbe::JLink);
+
+        // CLI --gdb-probe overrides env var
+        let ParseOutcome::Run(cli_cfg) = parse_args_with_env(
+            &s(&["--flash", "--gdb-probe", "generic", "ecu.elf"]),
+            RunnerEnv {
+                gdb_probe: Some("jlink"),
+                ..RunnerEnv::default()
+            },
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(cli_cfg.gdb_probe, GdbProbe::Generic);
+
+        // Invalid probe rejected from CLI and env
+        assert!(
+            parse_args_with_env(&s(&["--gdb-probe=bogus", "ecu.elf"]), RunnerEnv::default())
+                .is_err()
+        );
+        assert!(
+            parse_args_with_env(
+                &s(&["ecu.elf"]),
+                RunnerEnv {
+                    gdb_probe: Some("bogus"),
+                    ..RunnerEnv::default()
+                },
             )
             .is_err()
         );
