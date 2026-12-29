@@ -365,6 +365,15 @@ build/c-runtime-host/cpp17_stl_exc: build/c-runtime-host/cpp17_stl_exc.o build/c
 		build/c-runtime-host/mutex.o build/c-runtime-host/crt_start.o \
 		build/c-runtime-host/stdio.o -lm -o $@
 
+build/c-runtime-host/autosar_headers_test.o: $(wildcard tests/runtime/autosar_headers_test.c) $(wildcard runtime/c/include/autosar/*.h) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -std=c11 -O2 -ffreestanding -nostdlibinc -isystem runtime/c/include/autosar \
+		-Wall -Werror -c tests/runtime/autosar_headers_test.c -o $@
+
+build/c-runtime-host/autosar_headers_test: build/c-runtime-host/autosar_headers_test.o $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror build/c-runtime-host/autosar_headers_test.o -o $@
+
 C_RUNTIME_HOST_TESTS := \
 	stdlib_alloc_overflow_test \
 	stdlib_realloc_concurrency_test \
@@ -383,7 +392,8 @@ C_RUNTIME_HOST_TESTS := \
 	stdlib_expanded_test \
 	c11_headers_test \
 	cpp17_stl_noexc \
-	cpp17_stl_exc
+	cpp17_stl_exc \
+	autosar_headers_test
 
 C_RUNTIME_HOST_TEST_TARGETS := $(addprefix test-c-runtime-host-,$(C_RUNTIME_HOST_TESTS))
 .PHONY: $(C_RUNTIME_HOST_TEST_TARGETS)
@@ -391,7 +401,14 @@ C_RUNTIME_HOST_TEST_TARGETS := $(addprefix test-c-runtime-host-,$(C_RUNTIME_HOST
 $(C_RUNTIME_HOST_TEST_TARGETS): test-c-runtime-host-%: build/c-runtime-host/%
 	$<
 
-test-c-runtime-host: $(C_RUNTIME_HOST_TEST_TARGETS) ## Build and run host C runtime allocator and RTT console tests
+.PHONY: test-c-runtime-host-autosar-optin
+test-c-runtime-host-autosar-optin:
+	if $(HOST_CC) -std=c11 -ffreestanding -nostdlibinc -I runtime/c/include -fsyntax-only \
+		tests/runtime/autosar_headers_test.c >/dev/null 2>&1; then \
+		echo "ERROR: AUTOSAR headers must remain opt-in and excluded from default include/" >&2; exit 1; \
+	fi
+
+test-c-runtime-host: $(C_RUNTIME_HOST_TEST_TARGETS) test-c-runtime-host-autosar-optin ## Build and run host C runtime allocator and RTT console tests
 
 PYTHON_HOST_TEST_SUITES := \
 	scripts/test_elf32_util.py \
@@ -404,7 +421,8 @@ PYTHON_HOST_TEST_SUITES := \
 	tests/test_ccrh_multilib_config.py \
 	tests/test_check_docs.py \
 	tests/test_gen_bsp_linker_scripts.py \
-	tests/test_clang_tidy_report.py
+	tests/test_clang_tidy_report.py \
+	tests/test_autosar_headers.py
 
 PYTHON_HOST_TEST_TARGETS := $(addprefix test-python-host-,$(PYTHON_HOST_TEST_SUITES))
 .PHONY: $(PYTHON_HOST_TEST_TARGETS)

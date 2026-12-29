@@ -18,6 +18,7 @@ pub enum TemplateKind {
     Std,
     CFfi,
     CmakeCpp,
+    AutosarSwc,
 }
 
 impl TemplateKind {
@@ -27,8 +28,9 @@ impl TemplateKind {
             "std" => Ok(Self::Std),
             "c-ffi" => Ok(Self::CFfi),
             "cmake-cpp" => Ok(Self::CmakeCpp),
+            "autosar-swc" => Ok(Self::AutosarSwc),
             other => Err(format!(
-                "unsupported template '{other}' (expected one of: nostd, std, c-ffi, cmake-cpp)"
+                "unsupported template '{other}' (expected one of: nostd, std, c-ffi, cmake-cpp, autosar-swc)"
             )),
         }
     }
@@ -39,14 +41,21 @@ impl TemplateKind {
             Self::Std => "std",
             Self::CFfi => "c-ffi",
             Self::CmakeCpp => "cmake-cpp",
+            Self::AutosarSwc => "autosar-swc",
         }
     }
 
     pub fn default_target(self) -> &'static str {
         match self {
             Self::Std => "tricore-tc162-unknown-rustauto-eabi",
-            Self::NoStd | Self::CFfi | Self::CmakeCpp => "tricore-tc162-unknown-none-eabi",
+            Self::NoStd | Self::CFfi | Self::CmakeCpp | Self::AutosarSwc => {
+                "tricore-tc162-unknown-none-eabi"
+            }
         }
+    }
+
+    pub fn is_cmake(self) -> bool {
+        matches!(self, Self::CmakeCpp | Self::AutosarSwc)
     }
 }
 
@@ -255,7 +264,7 @@ Arguments:
 Options:
   -t, --target <TRIPLE>           Target triple (default: tricore-tc162-unknown-none-eabi,
                                   or tricore-tc162-unknown-rustauto-eabi for --template std)
-      --template <KIND>           Starter template: nostd, std, c-ffi, cmake-cpp (default: nostd)
+      --template <KIND>           Starter template: nostd, std, c-ffi, cmake-cpp, autosar-swc (default: nostd)
       --board <MODE>              Target board profile: qemu, silicon, ram-hil (default: qemu for TriCore, silicon for RH850)
       --cpu <CPU>                 Override CPU derivative (validated against target catalog)
       --name <NAME>               Override Cargo package / project name (default: <PATH> basename)
@@ -927,8 +936,7 @@ where
         None
     };
 
-    let rustauto_bmhd_dep = if board == BoardMode::Silicon && cfg.template != TemplateKind::CmakeCpp
-    {
+    let rustauto_bmhd_dep = if board == BoardMode::Silicon && !cfg.template.is_cmake() {
         if cfg.vendor_crates {
             let src_bmhd = assets.crates_dir.join("rustauto-bmhd");
             if !src_bmhd.join("Cargo.toml").is_file() {
@@ -1176,6 +1184,86 @@ where
                 &mut written,
             )?;
         }
+        TemplateKind::AutosarSwc => {
+            write_project_file(
+                &cfg.project_dir,
+                "CMakeLists.txt",
+                &templates::render_autosar_cmake_lists(&package_name, target, cpu, &assets),
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
+                "CMakePresets.json",
+                &templates::render_autosar_cmake_presets(&package_name, target, cpu, &assets),
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
+                "include/Compiler_Cfg.h",
+                templates::render_autosar_compiler_cfg_h(),
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
+                "include/MemMap.h",
+                templates::render_autosar_memmap_h(),
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
+                "include/bsw_stub.h",
+                templates::render_autosar_bsw_stub_h(),
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
+                "src/bsw_stub.c",
+                templates::render_autosar_bsw_stub_c(),
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
+                "src/main.c",
+                templates::render_autosar_main_c(),
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
+                "rust_swc/Cargo.toml",
+                templates::render_rust_swc_cargo_toml(),
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
+                "rust_swc/rust-toolchain.toml",
+                &rust_toolchain_toml,
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
+                "rust_swc/cbindgen.toml",
+                &templates::render_rust_swc_cbindgen_toml(&package_name),
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
+                "rust_swc/src/lib.rs",
+                templates::render_rust_swc_lib_rs(),
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
+                ".clangd",
+                &templates::render_clangd(target, cpu, cfg.template),
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
+                ".clang-tidy",
+                templates::render_clang_tidy(),
+                &mut written,
+            )?;
+        }
     }
 
     write_project_file(
@@ -1278,7 +1366,7 @@ pub fn render_next_steps(summary: &ScaffoldSummary) -> String {
                 ));
             }
         }
-        TemplateKind::CmakeCpp => {
+        TemplateKind::CmakeCpp | TemplateKind::AutosarSwc => {
             lines.push("  cmake --preset debug".to_string());
             lines.push("  cmake --build --preset debug".to_string());
             lines.push(
@@ -4483,5 +4571,124 @@ printf 'MOCK_OBJ:%s\n' "${includes[*]}" > "${out_file}"
             "{rust_tasks}"
         );
         assert!(rust_tasks.contains("rustauto-image"), "{rust_tasks}");
+    }
+
+    #[test]
+    fn test_scaffold_autosar_swc_tricore_and_rh850() {
+        let _tmp = PrivateTempDir::new("autosar_swc").unwrap();
+        let root = _tmp.path();
+        let prefix = make_mock_prefix(root);
+
+        assert_eq!(
+            TemplateKind::parse("autosar-swc").unwrap(),
+            TemplateKind::AutosarSwc
+        );
+        assert_eq!(TemplateKind::AutosarSwc.as_str(), "autosar-swc");
+        assert!(TemplateKind::AutosarSwc.is_cmake());
+
+        // 1. TriCore AUTOSAR SW-C scaffold
+        let tc_dir = root.join("ecu-tc37");
+        let tc_summary = scaffold_project(&CliConfig {
+            project_dir: tc_dir.clone(),
+            package_name: None,
+            target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+            template: TemplateKind::AutosarSwc,
+            board: None,
+            cpu: None,
+            prefix: Some(prefix.clone()),
+            allow_missing_prefix: false,
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::all(),
+            vendor_crates: false,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(tc_summary.template, TemplateKind::AutosarSwc);
+        assert_eq!(tc_summary.board, BoardMode::Qemu);
+
+        for rel in [
+            "CMakeLists.txt",
+            "CMakePresets.json",
+            "include/Compiler_Cfg.h",
+            "include/MemMap.h",
+            "include/bsw_stub.h",
+            "src/bsw_stub.c",
+            "src/main.c",
+            "rust_swc/Cargo.toml",
+            "rust_swc/rust-toolchain.toml",
+            "rust_swc/cbindgen.toml",
+            "rust_swc/src/lib.rs",
+            ".clangd",
+            ".clang-tidy",
+            ".vscode/settings.json",
+            ".vscode/tasks.json",
+            ".vscode/launch.json",
+            ".gitignore",
+        ] {
+            assert!(
+                tc_dir.join(rel).is_file(),
+                "missing expected autosar-swc file '{rel}'"
+            );
+        }
+
+        let presets = fs::read_to_string(tc_dir.join("CMakePresets.json")).unwrap();
+        assert!(
+            presets.contains("\"RUSTAUTO_ENABLE_AUTOSAR_HEADERS\": \"ON\""),
+            "{presets}"
+        );
+        assert!(presets.contains("tricore-rustauto.cmake"), "{presets}");
+
+        let memmap = fs::read_to_string(tc_dir.join("include/MemMap.h")).unwrap();
+        assert!(
+            memmap.contains("#pragma section code \".text.bsw_code\""),
+            "{memmap}"
+        );
+        assert!(
+            memmap.contains("#pragma section text .text.bsw_code"),
+            "{memmap}"
+        );
+
+        let bsw_c = fs::read_to_string(tc_dir.join("src/bsw_stub.c")).unwrap();
+        assert!(bsw_c.contains("#define BSW_START_SEC_CODE"), "{bsw_c}");
+        assert!(bsw_c.contains("#include \"MemMap.h\""), "{bsw_c}");
+
+        let vscode = fs::read_to_string(tc_dir.join(".vscode/settings.json")).unwrap();
+        assert!(vscode.contains("rust_swc/Cargo.toml"), "{vscode}");
+
+        let gitignore = fs::read_to_string(tc_dir.join(".gitignore")).unwrap();
+        assert!(gitignore.contains("/rust_swc/target"), "{gitignore}");
+
+        // 2. RH850 CC-RH AUTOSAR SW-C scaffold
+        let rh_dir = root.join("ecu-rh850");
+        let rh_summary = scaffold_project(&CliConfig {
+            project_dir: rh_dir.clone(),
+            package_name: None,
+            target: Some("rh850-g4mh-unknown-none-ccrh".to_string()),
+            template: TemplateKind::AutosarSwc,
+            board: Some(BoardMode::Silicon),
+            cpu: None,
+            prefix: Some(prefix),
+            allow_missing_prefix: false,
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::none(),
+            vendor_crates: false,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(rh_summary.template, TemplateKind::AutosarSwc);
+        assert_eq!(rh_summary.board, BoardMode::Silicon);
+
+        let rh_presets = fs::read_to_string(rh_dir.join("CMakePresets.json")).unwrap();
+        assert!(rh_presets.contains("rh850-rustauto.cmake"), "{rh_presets}");
+        assert!(
+            rh_presets.contains("\"RUSTAUTO_ABI\": \"ccrh\""),
+            "{rh_presets}"
+        );
+        assert!(
+            rh_presets.contains("\"RUSTAUTO_ENABLE_AUTOSAR_HEADERS\": \"ON\""),
+            "{rh_presets}"
+        );
+        // Must not generate top-level Cargo.toml or rustauto-bmhd for CMake template
+        assert!(!rh_dir.join("Cargo.toml").exists());
     }
 }

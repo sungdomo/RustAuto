@@ -1273,9 +1273,496 @@ fn panic(_info: &PanicInfo) -> ! {
 "#
 }
 
+pub fn render_autosar_cmake_lists(
+    project_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    assets: &ResolvedAssets,
+) -> String {
+    let cmake_ident = sanitize_cmake_ident(project_name);
+    let toolchain_file_name = match target.arch {
+        Architecture::TriCore => "tricore-rustauto.cmake",
+        Architecture::Rh850 => "rh850-rustauto.cmake",
+    };
+    let toolchain_file = assets.cmake_dir.join(toolchain_file_name);
+    let toolchain_dir = sanitize_comment(&path_str(&assets.prefix_dir));
+
+    format!(
+        r#"cmake_minimum_required(VERSION 3.20)
+# Configure and build with CMakePresets.json (enables opt-in AUTOSAR Classic headers):
+#   cmake --preset debug && cmake --build --preset debug
+#   cmake --preset release && cmake --build --preset release
+#   cmake --preset analyze && cmake --build --preset analyze
+#
+# Manual configure fallback:
+#   cmake -S . -B build \
+#     -DCMAKE_TOOLCHAIN_FILE="{toolchain_file}" \
+#     -DRUSTAUTO_TOOLCHAIN_DIR="{toolchain_dir}" \
+#     -DRUSTAUTO_CPU={cpu} \
+#     -DRUSTAUTO_ENABLE_AUTOSAR_HEADERS=ON \
+#     -DCMAKE_BUILD_TYPE=Release
+project({cmake_ident} LANGUAGES C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+add_library(bsw_stub STATIC src/bsw_stub.c)
+target_include_directories(bsw_stub PUBLIC include)
+target_compile_options(bsw_stub PRIVATE -Wall -Werror -g)
+
+add_executable({project_name}.elf src/main.c)
+target_link_libraries({project_name}.elf PRIVATE bsw_stub)
+target_compile_options({project_name}.elf PRIVATE -Wall -Werror -g)
+
+option(RUSTAUTO_ENABLE_RUST_STATICLIB "Build and link the #![no_std] Rust SW-C staticlib into {project_name}.elf" OFF)
+option(RUSTAUTO_ENABLE_THIN_LTO "Enable cross-language ThinLTO between C BSW and Rust SW-C staticlib" OFF)
+if(RUSTAUTO_ENABLE_RUST_STATICLIB AND COMMAND rustauto_add_rust_staticlib)
+  set(_rust_swc_extra_args "")
+  if(RUSTAUTO_ENABLE_THIN_LTO)
+    list(APPEND _rust_swc_extra_args THIN_LTO)
+    target_compile_options(bsw_stub PRIVATE -flto=thin)
+  endif()
+  rustauto_add_rust_staticlib(rust_swc
+    CRATE_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_swc"
+    HEADER "rust_swc.h"
+    CBINDGEN_CONFIG "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_swc/cbindgen.toml"
+    OFFLINE
+    ${{_rust_swc_extra_args}}
+  )
+  target_link_libraries({project_name}.elf PRIVATE rust_swc)
+  target_compile_definitions({project_name}.elf PRIVATE RUSTAUTO_WITH_RUST_SWC=1)
+endif()
+
+option(RUSTAUTO_ENABLE_STACK_CHECK "Run rustauto-stack-analyzer --strict after linking" OFF)
+if(RUSTAUTO_ENABLE_STACK_CHECK AND COMMAND rustauto_add_stack_check)
+  rustauto_add_stack_check({project_name}.elf
+    CSV "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.stack.csv"
+    SARIF "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.stack.sarif"
+  )
+endif()
+
+option(RUSTAUTO_ENABLE_CLANG_TIDY "Run clang-tidy automotive safety checks on C BSW sources" OFF)
+if(RUSTAUTO_ENABLE_CLANG_TIDY AND COMMAND rustauto_add_clang_tidy)
+  set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+  rustauto_add_clang_tidy(bsw_stub
+    PRESET c11
+    TEXT "${{CMAKE_CURRENT_BINARY_DIR}}/bsw_stub.clang-tidy.txt"
+    SARIF "${{CMAKE_CURRENT_BINARY_DIR}}/bsw_stub.clang-tidy.sarif"
+  )
+  rustauto_add_clang_tidy({project_name}.elf
+    PRESET c11
+    TEXT "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.clang-tidy.txt"
+    SARIF "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.clang-tidy.sarif"
+  )
+endif()
+"#,
+        toolchain_file = sanitize_comment(&path_str(&toolchain_file)),
+        cpu = cpu,
+        cmake_ident = cmake_ident,
+        project_name = project_name,
+    )
+}
+
+pub fn render_autosar_cmake_presets(
+    project_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    assets: &ResolvedAssets,
+) -> String {
+    let toolchain_file_name = match target.arch {
+        Architecture::TriCore => "tricore-rustauto.cmake",
+        Architecture::Rh850 => "rh850-rustauto.cmake",
+    };
+    let toolchain_file = escape_quoted(&path_str(&assets.cmake_dir.join(toolchain_file_name)));
+    let toolchain_dir = escape_quoted(&path_str(&assets.prefix_dir));
+    let project_label = escape_quoted(project_name);
+    let cpu_escaped = escape_quoted(cpu);
+    let abi_escaped = escape_quoted(target.abi);
+
+    format!(
+        r#"{{
+  "version": 6,
+  "cmakeMinimumRequired": {{
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  }},
+  "configurePresets": [
+    {{
+      "name": "rustauto-base",
+      "hidden": true,
+      "toolchainFile": "{toolchain_file}",
+      "cacheVariables": {{
+        "RUSTAUTO_TOOLCHAIN_DIR": "{toolchain_dir}",
+        "RUSTAUTO_CPU": "{cpu_escaped}",
+        "RUSTAUTO_ABI": "{abi_escaped}",
+        "RUSTAUTO_ENABLE_AUTOSAR_HEADERS": "ON",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }}
+    }},
+    {{
+      "name": "debug",
+      "displayName": "{project_label} Debug ({cpu_escaped})",
+      "description": "AUTOSAR Classic Debug build with symbols for GDB, TRACE32, PLS UDE, and TASKING winIDEA",
+      "inherits": "rustauto-base",
+      "binaryDir": "${{sourceDir}}/build",
+      "cacheVariables": {{
+        "CMAKE_BUILD_TYPE": "Debug"
+      }}
+    }},
+    {{
+      "name": "release",
+      "displayName": "{project_label} Release ({cpu_escaped})",
+      "description": "Optimized AUTOSAR Classic release firmware build",
+      "inherits": "rustauto-base",
+      "binaryDir": "${{sourceDir}}/build-release",
+      "cacheVariables": {{
+        "CMAKE_BUILD_TYPE": "Release"
+      }}
+    }},
+    {{
+      "name": "analyze",
+      "displayName": "{project_label} Analyze ({cpu_escaped})",
+      "description": "Debug build with automotive clang-tidy static analysis enabled",
+      "inherits": "rustauto-base",
+      "binaryDir": "${{sourceDir}}/build-analyze",
+      "cacheVariables": {{
+        "CMAKE_BUILD_TYPE": "Debug",
+        "RUSTAUTO_ENABLE_CLANG_TIDY": "ON"
+      }}
+    }}
+  ],
+  "buildPresets": [
+    {{
+      "name": "debug",
+      "displayName": "Build Debug ({cpu_escaped})",
+      "configurePreset": "debug"
+    }},
+    {{
+      "name": "release",
+      "displayName": "Build Release ({cpu_escaped})",
+      "configurePreset": "release"
+    }},
+    {{
+      "name": "analyze",
+      "displayName": "Build & Analyze with clang-tidy ({cpu_escaped})",
+      "configurePreset": "analyze"
+    }}
+  ]
+}}
+"#
+    )
+}
+
+pub fn render_autosar_compiler_cfg_h() -> &'static str {
+    r#"#ifndef COMPILER_CFG_H
+#define COMPILER_CFG_H
+
+/* Project-local AUTOSAR Classic 4.x Compiler_Cfg.h overrides. */
+
+#define APPL_CODE
+#define APPL_CONST
+#define APPL_DATA
+
+#define BSW_CODE
+#define BSW_CONST
+#define BSW_VAR_INIT
+#define BSW_VAR_CLEARED
+#define BSW_VAR_NO_INIT
+#define BSW_APPL_DATA
+#define BSW_APPL_CONST
+
+#define SWC_CODE
+#define SWC_CONST
+#define SWC_VAR_INIT
+#define SWC_VAR_CLEARED
+#define SWC_VAR_NO_INIT
+#define SWC_APPL_DATA
+#define SWC_APPL_CONST
+
+#define RTE_CODE
+#define RTE_APPL_CODE
+#define RTE_APPL_DATA
+#define RTE_APPL_CONST
+
+#endif /* COMPILER_CFG_H */
+"#
+}
+
+pub fn render_autosar_memmap_h() -> &'static str {
+    r#"/*
+ * Project-local AUTOSAR Classic 4.x MemMap.h (intentionally has NO include guard).
+ * Maps SW-C and BSW memory sections onto RustAuto #pragma section primitives
+ * (TASKING on TriCore, CC-RH on RH850).
+ */
+
+#define MEMMAP_ERROR
+
+#if defined(BSW_START_SEC_CODE)
+#undef BSW_START_SEC_CODE
+#undef MEMMAP_ERROR
+#if defined(__TRICORE__)
+#pragma section code ".text.bsw_code"
+#elif defined(__RH850__)
+#pragma section text .text.bsw_code
+#endif
+
+#elif defined(BSW_STOP_SEC_CODE)
+#undef BSW_STOP_SEC_CODE
+#undef MEMMAP_ERROR
+#if defined(__TRICORE__)
+#pragma section code restore
+#elif defined(__RH850__)
+#pragma section text default
+#endif
+
+#elif defined(BSW_START_SEC_CONST_32)
+#undef BSW_START_SEC_CONST_32
+#undef MEMMAP_ERROR
+#if defined(__TRICORE__)
+#pragma section farrom ".rodata.bsw_const"
+#elif defined(__RH850__)
+#pragma section const ".rodata.bsw_const"
+#endif
+
+#elif defined(BSW_STOP_SEC_CONST_32)
+#undef BSW_STOP_SEC_CONST_32
+#undef MEMMAP_ERROR
+#if defined(__TRICORE__)
+#pragma section restore
+#elif defined(__RH850__)
+#pragma section default
+#endif
+
+#elif defined(BSW_START_SEC_VAR_INIT_32)
+#undef BSW_START_SEC_VAR_INIT_32
+#undef MEMMAP_ERROR
+#if defined(__TRICORE__)
+#pragma section fardata ".data.bsw_data"
+#elif defined(__RH850__)
+#pragma section data .data.bsw_data
+#endif
+
+#elif defined(BSW_STOP_SEC_VAR_INIT_32)
+#undef BSW_STOP_SEC_VAR_INIT_32
+#undef MEMMAP_ERROR
+#if defined(__TRICORE__)
+#pragma section restore
+#elif defined(__RH850__)
+#pragma section default
+#endif
+
+#elif defined(BSW_START_SEC_VAR_CLEARED_32)
+#undef BSW_START_SEC_VAR_CLEARED_32
+#undef MEMMAP_ERROR
+#if defined(__TRICORE__)
+#pragma section farbss ".bss.bsw_bss"
+#elif defined(__RH850__)
+#pragma section bss .bss.bsw_bss
+#endif
+
+#elif defined(BSW_STOP_SEC_VAR_CLEARED_32)
+#undef BSW_STOP_SEC_VAR_CLEARED_32
+#undef MEMMAP_ERROR
+#if defined(__TRICORE__)
+#pragma section restore
+#elif defined(__RH850__)
+#pragma section default
+#endif
+
+#elif defined(SWC_START_SEC_CODE)
+#undef SWC_START_SEC_CODE
+#undef MEMMAP_ERROR
+#if defined(__TRICORE__)
+#pragma section code ".text.swc_code"
+#elif defined(__RH850__)
+#pragma section text .text.swc_code
+#endif
+
+#elif defined(SWC_STOP_SEC_CODE)
+#undef SWC_STOP_SEC_CODE
+#undef MEMMAP_ERROR
+#if defined(__TRICORE__)
+#pragma section code restore
+#elif defined(__RH850__)
+#pragma section text default
+#endif
+#endif
+
+#ifdef MEMMAP_ERROR
+#error "MemMap.h: unknown or missing AUTOSAR memory section macro"
+#endif
+"#
+}
+
+pub fn render_autosar_bsw_stub_h() -> &'static str {
+    r#"#ifndef RUSTAUTO_BSW_STUB_H
+#define RUSTAUTO_BSW_STUB_H
+
+#include <Std_Types.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+FUNC(Std_ReturnType, BSW_CODE) Bsw_Init(void);
+FUNC(Std_ReturnType, BSW_CODE) Bsw_ReadSensor(
+    P2VAR(uint32, AUTOMATIC, BSW_APPL_DATA) out_value);
+FUNC(Std_ReturnType, BSW_CODE) Bsw_ReportActuator(uint32 command);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* RUSTAUTO_BSW_STUB_H */
+"#
+}
+
+pub fn render_autosar_bsw_stub_c() -> &'static str {
+    r#"#include "bsw_stub.h"
+
+#define BSW_START_SEC_CONST_32
+#include "MemMap.h"
+STATIC CONST(uint32, BSW_CONST) k_bsw_sensor_bias = 12U;
+#define BSW_STOP_SEC_CONST_32
+#include "MemMap.h"
+
+#define BSW_START_SEC_VAR_INIT_32
+#include "MemMap.h"
+STATIC VAR(uint32, BSW_VAR_INIT) g_bsw_sensor_raw = 30U;
+#define BSW_STOP_SEC_VAR_INIT_32
+#include "MemMap.h"
+
+#define BSW_START_SEC_VAR_CLEARED_32
+#include "MemMap.h"
+STATIC VAR(uint32, BSW_VAR_CLEARED) g_bsw_last_command = 0U;
+#define BSW_STOP_SEC_VAR_CLEARED_32
+#include "MemMap.h"
+
+#define BSW_START_SEC_CODE
+#include "MemMap.h"
+FUNC(Std_ReturnType, BSW_CODE) Bsw_Init(void) {
+  g_bsw_last_command = 0U;
+  return E_OK;
+}
+
+FUNC(Std_ReturnType, BSW_CODE) Bsw_ReadSensor(
+    P2VAR(uint32, AUTOMATIC, BSW_APPL_DATA) out_value) {
+  if (out_value == NULL_PTR) {
+    return E_NOT_OK;
+  }
+  *out_value = g_bsw_sensor_raw + k_bsw_sensor_bias;
+  return E_OK;
+}
+
+FUNC(Std_ReturnType, BSW_CODE) Bsw_ReportActuator(uint32 command) {
+  g_bsw_last_command = command;
+  return E_OK;
+}
+#define BSW_STOP_SEC_CODE
+#include "MemMap.h"
+"#
+}
+
+pub fn render_autosar_main_c() -> &'static str {
+    r#"#include "bsw_stub.h"
+#ifdef RUSTAUTO_WITH_RUST_SWC
+#include "rust_swc.h"
+#endif
+
+#define SWC_START_SEC_CODE
+#include "MemMap.h"
+STATIC FUNC(uint32, SWC_CODE) swc_run_cycle(uint32 sensor_val) {
+#ifdef RUSTAUTO_WITH_RUST_SWC
+  return rust_swc_step(sensor_val, 3U);
+#else
+  return (sensor_val * 2U) + 3U;
+#endif
+}
+#define SWC_STOP_SEC_CODE
+#include "MemMap.h"
+
+int main(void) {
+  VAR(uint32, AUTOMATIC) sensor_val = 0U;
+  VAR(uint32, AUTOMATIC) cmd = 0U;
+
+  if (Bsw_Init() != E_OK) {
+    return 1;
+  }
+  if (Bsw_ReadSensor(&sensor_val) != E_OK) {
+    return 2;
+  }
+  cmd = swc_run_cycle(sensor_val);
+  if (Bsw_ReportActuator(cmd) != E_OK) {
+    return 3;
+  }
+  return (int)(cmd % 120U);
+}
+"#
+}
+
+pub fn render_rust_swc_cargo_toml() -> &'static str {
+    r#"[package]
+name = "rust_swc"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["staticlib"]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+lto = false
+overflow-checks = true
+
+[lints.clippy]
+panic = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+undocumented_unsafe_blocks = "deny"
+"#
+}
+
+pub fn render_rust_swc_cbindgen_toml(project_name: &str) -> String {
+    format!(
+        r#"language = "C"
+cpp_compat = true
+include_guard = "RUSTAUTO_RUST_SWC_H"
+pragma_once = false
+autogen_warning = "/* Generated by cbindgen from {project_name}/rust_swc — do not edit manually. */"
+style = "both"
+"#
+    )
+}
+
+pub fn render_rust_swc_lib_rs() -> &'static str {
+    r#"#![no_std]
+
+use core::panic::PanicInfo;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_swc_step(sensor_val: u32, offset: u32) -> u32 {
+    sensor_val.wrapping_mul(2).wrapping_add(offset)
+}
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+"#
+}
+
 pub fn render_clangd(_target: &CatalogTarget, _cpu: &str, template: TemplateKind) -> String {
     let db_dir = match template {
-        TemplateKind::CmakeCpp => "build",
+        TemplateKind::CmakeCpp | TemplateKind::AutosarSwc => "build",
         TemplateKind::CFfi | TemplateKind::NoStd | TemplateKind::Std => "target/rustauto",
     };
     format!("CompileFlags:\n  CompilationDatabase: {db_dir}\n")
@@ -1338,10 +1825,16 @@ pub fn render_vscode_settings(
 "#,
             triple = target.triple,
         ),
-        TemplateKind::CmakeCpp => format!(
-            r#"{{
+        TemplateKind::CmakeCpp | TemplateKind::AutosarSwc => {
+            let linked_crate = if template == TemplateKind::AutosarSwc {
+                "rust_swc/Cargo.toml"
+            } else {
+                "rust_dsp/Cargo.toml"
+            };
+            format!(
+                r#"{{
   "rust-analyzer.linkedProjects": [
-    "rust_dsp/Cargo.toml"
+    "{linked_crate}"
   ],
   "rust-analyzer.cargo.target": "{triple}",
   "rust-analyzer.cargo.allTargets": false,
@@ -1359,8 +1852,9 @@ pub fn render_vscode_settings(
   ]
 }}
 "#,
-            triple = target.triple,
-        ),
+                triple = target.triple,
+            )
+        }
     }
 }
 
@@ -1381,7 +1875,7 @@ pub fn render_vscode_tasks(
 ) -> String {
     let bsp = select_bsp(target, cpu, board);
     let mut tasks: Vec<String> = Vec::new();
-    let (debug_elf, release_elf) = if template == TemplateKind::CmakeCpp {
+    let (debug_elf, release_elf) = if template.is_cmake() {
         (
             format!("${{workspaceFolder}}/build/{project_name}.elf"),
             format!("${{workspaceFolder}}/build-release/{project_name}.elf"),
@@ -1478,7 +1972,7 @@ pub fn render_vscode_tasks(
                 ));
             }
         }
-        TemplateKind::CmakeCpp => {
+        TemplateKind::CmakeCpp | TemplateKind::AutosarSwc => {
             tasks.push(
                 r#"    {
       "label": "RustAuto: Configure Debug",
@@ -1707,7 +2201,7 @@ pub fn render_vscode_launch(
     } else {
         (TASK_BUILD_DEBUG, TASK_BUILD_RELEASE)
     };
-    let (debug_program, release_program) = if template == TemplateKind::CmakeCpp {
+    let (debug_program, release_program) = if template.is_cmake() {
         (
             format!("${{workspaceFolder}}/build/{project_name}.elf"),
             format!("${{workspaceFolder}}/build-release/{project_name}.elf"),
@@ -2023,6 +2517,7 @@ pub fn render_winidea_xjrf(
 pub fn render_gitignore(template: TemplateKind) -> &'static str {
     match template {
         TemplateKind::CmakeCpp => "/build\n/build-release\n/build-analyze\n/rust_dsp/target\n",
+        TemplateKind::AutosarSwc => "/build\n/build-release\n/build-analyze\n/rust_swc/target\n",
         TemplateKind::NoStd | TemplateKind::Std | TemplateKind::CFfi => "/target\n",
     }
 }

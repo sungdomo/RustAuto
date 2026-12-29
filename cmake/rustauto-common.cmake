@@ -113,11 +113,18 @@ function(rustauto_init_toolchain)
     )
   endif()
 
+  option(
+    RUSTAUTO_ENABLE_AUTOSAR_HEADERS
+    "Add opt-in RustAuto AUTOSAR Classic headers (include/autosar) to C/C++ compiler include paths"
+    OFF
+  )
+
   list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES
     RUSTAUTO_TOOLCHAIN_DIR
     RUSTAUTO_CPU
     RUSTAUTO_SAFETY_CHECK
     RUSTAUTO_ABI
+    RUSTAUTO_ENABLE_AUTOSAR_HEADERS
     RUSTAUTO_STACK_ANALYZER
     RUSTAUTO_IMAGE
     RUSTAUTO_CLANG_TIDY
@@ -184,8 +191,23 @@ function(rustauto_init_toolchain)
     set(_ra_prefix_map " \"-ffile-prefix-map=${CMAKE_SOURCE_DIR}=/src\"")
   endif()
 
-  set(CMAKE_C_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag} -fstack-size-section${_ra_prefix_map}" PARENT_SCOPE)
-  set(CMAKE_CXX_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag} -fno-exceptions -fno-rtti -fstack-size-section${_ra_prefix_map}" PARENT_SCOPE)
+  set(_ra_autosar_flag "")
+  if(RUSTAUTO_ENABLE_AUTOSAR_HEADERS)
+    rustauto_resolve_multilib_dir(
+      _ra_multilib_dir
+      TARGET_NAME "${_ra_TARGET_NAME}"
+      CPU "${RUSTAUTO_CPU}"
+      ABI "${RUSTAUTO_ABI}"
+    )
+    set(_ra_autosar_inc "${RUSTAUTO_TOOLCHAIN_DIR}/lib/clang-runtimes/${_ra_multilib_dir}/include/autosar")
+    set(_ra_autosar_flag " -isystem \"${_ra_autosar_inc}\"")
+    set(RUSTAUTO_AUTOSAR_INCLUDE_DIR "${_ra_autosar_inc}" PARENT_SCOPE)
+  else()
+    set(RUSTAUTO_AUTOSAR_INCLUDE_DIR "" PARENT_SCOPE)
+  endif()
+
+  set(CMAKE_C_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag} -fstack-size-section${_ra_prefix_map}${_ra_autosar_flag}" PARENT_SCOPE)
+  set(CMAKE_CXX_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag} -fno-exceptions -fno-rtti -fstack-size-section${_ra_prefix_map}${_ra_autosar_flag}" PARENT_SCOPE)
   set(CMAKE_ASM_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag}" PARENT_SCOPE)
   set(CMAKE_EXE_LINKER_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag}" PARENT_SCOPE)
 
@@ -521,4 +543,38 @@ function(rustauto_add_flash_images TARGET_NAME)
     COMMENT "Generating flash images for ${TARGET_NAME}"
     VERBATIM
   )
+endfunction()
+
+function(rustauto_resolve_multilib_dir out_dir)
+  set(oneValueArgs TARGET_NAME CPU ABI)
+  cmake_parse_arguments(_ramd "" "${oneValueArgs}" "" ${ARGN})
+
+  if("${_ramd_TARGET_NAME}" STREQUAL "TriCore")
+    if("${_ramd_CPU}" STREQUAL "tc27x" OR "${_ramd_CPU}" STREQUAL "tc37x" OR "${_ramd_CPU}" STREQUAL "tc39x")
+      set(_dir "tricore/tc162")
+    elseif("${_ramd_CPU}" STREQUAL "tc49x" OR "${_ramd_CPU}" STREQUAL "tc4dx")
+      set(_dir "tricore/tc18")
+    else()
+      message(FATAL_ERROR "Unsupported TriCore CPU '${_ramd_CPU}' for multilib resolution.")
+    endif()
+  elseif("${_ramd_TARGET_NAME}" STREQUAL "RH850")
+    if("${_ramd_CPU}" STREQUAL "rh850g3m" OR "${_ramd_CPU}" STREQUAL "rh850g3kh")
+      set(_base "rh850/g3m")
+    elseif("${_ramd_CPU}" STREQUAL "rh850g4mh")
+      set(_base "rh850/g4mh")
+    elseif("${_ramd_CPU}" STREQUAL "rh850g4mh-fxu")
+      set(_base "rh850/g4mh-fxu")
+    else()
+      message(FATAL_ERROR "Unsupported RH850 CPU '${_ramd_CPU}' for multilib resolution.")
+    endif()
+    if("${_ramd_ABI}" STREQUAL "ccrh")
+      set(_dir "${_base}-ccrh")
+    else()
+      set(_dir "${_base}")
+    endif()
+  else()
+    message(FATAL_ERROR "Unsupported target '${_ramd_TARGET_NAME}' for multilib resolution.")
+  endif()
+
+  set(${out_dir} "${_dir}" PARENT_SCOPE)
 endfunction()

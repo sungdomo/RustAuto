@@ -8,7 +8,7 @@ Every self-contained RustAuto toolchain installation (`~/.local/rustauto/current
 | :--- | :--- | :--- |
 | `rustauto-up` | — | Persistent toolchain lifecycle manager (`list`, `activate`, `rollback`, `verify`, `uninstall`), project manifest runner (`which`, `run`), and offline bundle manager (`install`, `archive`) |
 | `rustauto-self-test` | — | Verify toolchain prefix binaries, sysroots, multilibs, `MANIFEST.sha256`, `SBOM.spdx.json`, and compile-link health |
-| `cargo-rustauto-new` | `cargo rustauto-new` | Offline project scaffolding for `nostd`, `std`, `c-ffi`, and `cmake-cpp` across all 10 targets and 3 board profiles |
+| `cargo-rustauto-new` | `cargo rustauto-new` | Offline project scaffolding for `nostd`, `std`, `c-ffi`, `cmake-cpp`, and `autosar-swc` across all 10 targets and 3 board profiles |
 | `rustauto-runner` | `cargo run` (via `.cargo/config.toml`) | Execute TriCore & RH850 ELF32 images on QEMU, remote GDB, or external simulators and flashers |
 | `rustauto-image` | — | Deterministic ECU flash image generator (Intel HEX I32HEX, Motorola S-Record S19/S28/S37, raw `.bin`) with Flash gap fill and post-link CRC-32 patching |
 | `cargo-rustauto-cov` | `cargo rustauto-cov` | ISO 26262-6 MC/DC instrumentation, `.profraw` capture/merging, threshold gating, and audit export |
@@ -95,7 +95,7 @@ cargo-rustauto-new <PATH> [OPTIONS]
 | :--- | :--- |
 | `<PATH>` | Destination directory for the new project (required) |
 | `-t`, `--target <TRIPLE>` | Target triple (default: `tricore-tc162-unknown-none-eabi`, or `tricore-tc162-unknown-rustauto-eabi` for `--template std`) |
-| `--template <KIND>` | Starter template: `nostd` (default), `std`, `c-ffi`, or `cmake-cpp` |
+| `--template <KIND>` | Starter template: `nostd` (default), `std`, `c-ffi`, `cmake-cpp`, or `autosar-swc` (enables `-DRUSTAUTO_ENABLE_AUTOSAR_HEADERS=ON` in `CMakePresets.json`) |
 | `--board <MODE>` | Target board profile: `qemu`, `silicon`, or `ram-hil` (default: `qemu` for TriCore, `silicon` for RH850) |
 | `--cpu <CPU>` | Override CPU derivative (validated against target catalog) |
 | `--name <NAME>` | Override Cargo package / project name (default: `<PATH>` basename) |

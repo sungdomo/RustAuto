@@ -142,6 +142,35 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 		grep -q "^CXXFLAGS=-mcpu=$$cpu -mabi=ccrh -fno-exceptions -fno-rtti -fstack-size-section" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
 		grep -qx "ASMFLAGS=-mcpu=$$cpu -mabi=ccrh" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
 		grep -qx "LDFLAGS=-mcpu=$$cpu -mabi=ccrh" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
+		! grep -q "include/autosar" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
+	done; \
+	for spec in \
+		"tricore-rustauto.cmake:tc37x:eabi:tricore/tc162" \
+		"tricore-rustauto.cmake:tc49x:eabi:tricore/tc18" \
+		"rh850-rustauto.cmake:rh850g3m:eabi:rh850/g3m" \
+		"rh850-rustauto.cmake:rh850g4mh:eabi:rh850/g4mh" \
+		"rh850-rustauto.cmake:rh850g4mh-fxu:eabi:rh850/g4mh-fxu" \
+		"rh850-rustauto.cmake:rh850g3m:ccrh:rh850/g3m-ccrh" \
+		"rh850-rustauto.cmake:rh850g4mh:ccrh:rh850/g4mh-ccrh" \
+		"rh850-rustauto.cmake:rh850g4mh-fxu:ccrh:rh850/g4mh-fxu-ccrh"; do \
+		old_ifs="$$IFS"; IFS=:; set -- $$spec; IFS="$$old_ifs"; \
+		tc="$$1"; cpu="$$2"; abi="$$3"; mdir="$$4"; \
+		cmake -S "$$root/probe-none" -B "$$root/autosar-off-$$cpu-$$abi" \
+			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" \
+			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
+			-DRUSTAUTO_CPU="$$cpu" \
+			-DRUSTAUTO_ABI="$$abi" \
+			-DRUSTAUTO_ENABLE_AUTOSAR_HEADERS=OFF >/dev/null; \
+		! grep -q "include/autosar" "$$root/autosar-off-$$cpu-$$abi/tc_vars.txt"; \
+		cmake -S "$$root/probe-none" -B "$$root/autosar-on-$$cpu-$$abi" \
+			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" \
+			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
+			-DRUSTAUTO_CPU="$$cpu" \
+			-DRUSTAUTO_ABI="$$abi" \
+			-DRUSTAUTO_ENABLE_AUTOSAR_HEADERS=ON >/dev/null; \
+		grep -q "RUSTAUTO_ENABLE_AUTOSAR_HEADERS" "$$root/autosar-on-$$cpu-$$abi/tc_vars.txt"; \
+		grep -q "^CFLAGS=.*-isystem \"$$root/mock-tc/lib/clang-runtimes/$$mdir/include/autosar\"" "$$root/autosar-on-$$cpu-$$abi/tc_vars.txt"; \
+		grep -q "^CXXFLAGS=.*-isystem \"$$root/mock-tc/lib/clang-runtimes/$$mdir/include/autosar\"" "$$root/autosar-on-$$cpu-$$abi/tc_vars.txt"; \
 	done; \
 	mkdir -p "$$root/safety-tc/bin" "$$root/probe-safety"; \
 	for b in clang clang++ ld.lld rustauto-safety-check; do \
