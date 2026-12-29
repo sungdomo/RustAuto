@@ -921,7 +921,15 @@ fn collect_regular_files_for_manifest(
         if ft.is_dir() {
             collect_regular_files_for_manifest(root, &path, out)?;
         } else if ft.is_file() {
-            if path.file_name().and_then(|n| n.to_str()) == Some("MANIFEST.sha256") {
+            if matches!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some(
+                    "MANIFEST.sha256"
+                        | "MANIFEST.sha256.sig"
+                        | "MANIFEST.archive.sha256"
+                        | "MANIFEST.archive.sha256.sig"
+                )
+            ) {
                 continue;
             }
             let rel = path.strip_prefix(root).map_err(|err| {

@@ -461,7 +461,7 @@ rustauto-stack-analyzer app.elf --config stack-budget.json --json
 
 ## 7. `rustauto-up`
 
-Native, zero-dependency RustAuto toolchain manager installed persistently at `${RUSTAUTO_HOME}/bin/rustauto-up` (default `~/.local/rustauto/bin/rustauto-up`) and staged inside each versioned prefix at `<prefix>/bin/rustauto-up`. Operates completely offline after the extracted release archive has been deleted.
+Native, zero-dependency RustAuto toolchain manager installed persistently at `${RUSTAUTO_HOME}/bin/rustauto-up` (default `~/.local/rustauto/bin/rustauto-up` on Unix or `%LOCALAPPDATA%\rustauto\bin\rustauto-up.exe` on Windows) and staged inside each versioned prefix at `<prefix>/bin/rustauto-up`. Supports Ed25519 cryptographic signature verification, remote HTTPS mirror downloads through corporate proxies, native Windows/Linux/macOS hosts (with in-process `.tar.gz` extraction), and air-gapped offline operation.
 
 ### Usage
 
@@ -474,41 +474,75 @@ rustauto-up [--home <dir>] <command> [options]
 | Subcommand | Description |
 | :--- | :--- |
 | `list` | List installed toolchains under `${RUSTAUTO_HOME}/toolchains/` and mark the active `current` version |
-| `activate <version> [--link [name]]` | Atomically swap `${RUSTAUTO_HOME}/current` to `toolchains/<version>`, record `previous`, and update `rustup` links |
+| `activate <version> [--link [name]]` | Atomically switch `${RUSTAUTO_HOME}/current` (Unix symlink, Windows directory junction, or active-version pointer file) to `toolchains/<version>`, record `previous`, and update `rustup` links |
 | `rollback` | Atomically restore the previously active version recorded in `${RUSTAUTO_HOME}/previous` |
-| `verify [version \| --prefix <dir>]` | Verify `MANIFEST.sha256` checksums in pure Rust (parallel SHA-256) for `<version>`, `--prefix <dir>`, or the active toolchain |
+| `verify [version \| --prefix <dir>] [--public-key <path-or-hex>] [--allow-unsigned]` | Verify the detached Ed25519 signature (`MANIFEST.sha256.sig`) against trusted public keys and verify all SHA-256 file checksums in pure Rust before reporting pass |
 | `uninstall <version>` | Remove `${RUSTAUTO_HOME}/toolchains/<version>`, unlink `rustauto-<version>` in `rustup`, and clear stale `current`/`previous` pointers without removing `${RUSTAUTO_HOME}/bin/rustauto-up` |
 | `which [--toolchain <ver>] <tool>` | Print the resolved path to `<tool>` in the pinned or active toolchain |
 | `run [--toolchain <ver>] <tool> [args...]` | Execute `<tool>` from the pinned or active toolchain with its `bin/` prepended to `PATH` and `RUSTAUTO_TOOLCHAIN_DIR` set |
-| `install <archive-or-dir> [--version <ver>] [--prefix <dir>] [--link [name]]` | Verify `MANIFEST.sha256` before modifying any target prefix, atomically install a `.tar.gz`/`.tgz` or extracted archive directory, and update `${RUSTAUTO_HOME}/bin/rustauto-up` |
-| `archive [version] --output <path>` | Export an installed version as a verifiable offline `.tar.gz` bundle preserving `BUILD_METADATA.txt`, `SBOM.spdx.json`, and a freshly generated `MANIFEST.sha256` |
+| `install [archive-or-dir-or-url] [--version <ver>] [--prefix <dir>] [--link [name]] [--mirror <https-url>] [--ca-cert <pem>] [--target <host>] [--public-key <path-or-hex>] [--allow-unsigned]` | Verify the detached Ed25519 signature (`MANIFEST.sha256.sig`) and all `MANIFEST.sha256` checksums before modifying any target directory, extract archives in-process (no Unix `tar` required), and atomically install from a local archive/directory or an HTTPS mirror configured in `rustauto.toml`. `--allow-unsigned` emits a warning and is permitted only for local development builds |
+| `archive [version] --output <path> [--signing-key <path>]` | Export an installed version as a deterministic offline `.tar.gz` bundle preserving `BUILD_METADATA.txt`, `SBOM.spdx.json`, and a freshly generated `MANIFEST.sha256` (optionally signed with `--signing-key`) |
+| `auth <login\|status\|logout> [--mirror <https-url>] [--token <tok> \| --token-stdin]` | Store, inspect, or remove HTTPS mirror bearer tokens in `${RUSTAUTO_HOME}/credentials.toml` (mode `0600` on Unix). Credentials are never written into `rustauto.toml` or logged to stdout/stderr |
+| `sign --key <path> [--key-id <id>] <input> --output <sig>` | Create a deterministic detached Ed25519 signature for `<input>` (supports raw 32-byte seed, 64-char hex, base64, or PKCS#8 PEM keys) |
 
-### Project Manifest Resolution (`which` and `run`)
+### Project Manifest Resolution & `rustauto.toml` Mirror Fields
 
 When `--toolchain <ver>` is omitted, `rustauto-up which` and `rustauto-up run` walk ancestor directories from the current working directory using the following precedence:
 
-1. `rustauto.toml`: reads `version = "<ver>"` (either top-level or under `[toolchain]`).
+1. `rustauto.toml`: reads `version = "<ver>"` or `channel = "rustauto-<ver>"` (either top-level or under `[toolchain]`).
 2. `rust-toolchain.toml`: reads `channel = "rustauto-<ver>"` under `[toolchain]` (strips the `rustauto-` prefix).
-3. Active `${RUSTAUTO_HOME}/current` symlink fallback.
+3. Active `${RUSTAUTO_HOME}/current` pointer fallback.
+
+When `rustauto-up install` is invoked with no positional source argument, it reads `rustauto.toml` from the current or ancestor directories to resolve the pinned version, HTTPS mirror URL, optional corporate CA bundle, and optional custom trust root public key(s):
+
+```toml
+[toolchain]
+version = "0.4.0"
+
+[mirror]
+url = "https://artifacts.corp.example/rustauto"
+ca_cert = "/etc/ssl/certs/corp-root-ca.pem"
+
+[trust]
+public_key = "/etc/rustauto/enterprise-release.pub"
+# Or multiple keys for seamless key rotation:
+# public_keys = ["/etc/rustauto/key-2025.pub", "/etc/rustauto/key-2026.pub"]
+```
 
 ### Environment Variables
 
 | Variable | Description |
 | :--- | :--- |
-| `RUSTAUTO_HOME` | Root directory for managed toolchains, `bin/rustauto-up`, `current`, and `previous` (default: `${HOME}/.local/rustauto`) |
+| `RUSTAUTO_HOME` | Root directory for managed toolchains, `bin/rustauto-up`, `trusted-keys/`, `credentials.toml`, `current`, and `previous` (default: `${HOME}/.local/rustauto` on Unix; `%LOCALAPPDATA%\rustauto` or `%USERPROFILE%\.local\rustauto` on Windows) |
+| `HOME`, `LOCALAPPDATA`, `USERPROFILE` | Platform home fallbacks used by `RustAutoHome::resolve` when `RUSTAUTO_HOME` and `--home` are unset |
+| `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` | Standard proxy and bypass settings honored for all HTTPS mirror downloads (lowercase `https_proxy`, `http_proxy`, `no_proxy` are also supported) |
+| `RUSTAUTO_CA_CERT`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE` | Custom corporate CA certificate bundle path for HTTPS mirrors (precedence: `--ca-cert` > `rustauto.toml` `[mirror] ca_cert` > `RUSTAUTO_CA_CERT` > `SSL_CERT_FILE` > `CURL_CA_BUNDLE`) |
+| `RUSTAUTO_MIRROR_URL` | Fallback HTTPS mirror base URL when neither `--mirror` nor `rustauto.toml` `[mirror] url` is set |
+| `RUSTAUTO_MIRROR_TOKEN`, `RUSTAUTO_AUTH_TOKEN` | Bearer token for authenticated HTTPS mirrors (takes precedence over `${RUSTAUTO_HOME}/credentials.toml`; passed via stdin config and never logged) |
+| `RUSTAUTO_PUBLIC_KEY` | Additional trusted Ed25519 public key (file path, PEM, 64-char hex, or base64) appended to the built-in release key ring |
+| `RUSTAUTO_HOST_TARGET` | Override host target slug used for mirror archive selection (e.g., `linux-x86_64`, `windows-x86_64`, `macos-aarch64`) |
 
 ### Exit Codes
 
 | Code | Meaning |
 | :---: | :--- |
 | `0` | Command succeeded (or `--help` / `--version` displayed; `run` forwards the child exit code) |
-| `1` | Verification, filesystem, manifest, or `rustup` error |
+| `1` | Signature verification, SHA-256 integrity, HTTPS download, filesystem, manifest, or `rustup` error |
 | `2` | Invalid command-line arguments |
 
-### Offline Examples
+### Examples
 
 ```bash
-# Inspect and verify installed releases after deleting the release tarball
+# Authenticate against a private enterprise HTTPS mirror (token read from stdin, stored in 0600 credentials.toml)
+printf '%s' "$CORP_ARTIFACT_TOKEN" | rustauto-up auth login --mirror https://artifacts.corp.example/rustauto --token-stdin
+rustauto-up auth status
+
+# Install the pinned toolchain defined in rustauto.toml through a corporate proxy and custom CA
+HTTPS_PROXY=http://proxy.corp.example:8080 \
+RUSTAUTO_CA_CERT=/etc/ssl/certs/corp-root-ca.pem \
+  rustauto-up install
+
+# Inspect and cryptographically verify installed releases (Ed25519 + SHA-256)
 rustauto-up list
 rustauto-up verify
 
@@ -521,9 +555,9 @@ rustauto-up which clang
 rustauto-up run rustc --version
 rustauto-up run --toolchain 0.4.0 rustauto-stack-analyzer app.elf --strict
 
-# Export an offline bundle and reinstall it on an air-gapped machine
-rustauto-up archive 0.4.0 --output /mnt/usb/rustauto-0.4.0-offline.tar.gz
-rustauto-up install /mnt/usb/rustauto-0.4.0-offline.tar.gz --link
+# Export a signed offline bundle and reinstall it on an air-gapped machine
+rustauto-up archive 0.4.0 --signing-key /secure/release.key --output /mnt/usb/rustauto-0.4.0-offline.tar.gz
+rustauto-up install /mnt/usb/rustauto-0.4.0-offline.tar.gz --public-key /etc/rustauto/release.pub --link
 ```
 
 ---

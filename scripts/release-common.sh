@@ -230,7 +230,7 @@ generate_sha256_manifest() {
   jobs="$(resolve_parallel_jobs)" || return 1
 
   local expected_count
-  expected_count="$(cd "${target_dir}" && find . -type f ! -name MANIFEST.sha256 -printf '.\n' | wc -l)"
+  expected_count="$(cd "${target_dir}" && find . -type f ! -name MANIFEST.sha256 ! -name MANIFEST.sha256.sig -printf '.\n' | wc -l)"
   if (( expected_count == 0 )); then
     echo "ERROR: no files found to hash in ${target_dir}." >&2
     return 1
@@ -240,7 +240,7 @@ generate_sha256_manifest() {
   tmp_manifest="$(mktemp)"
   if ! (
     cd "${target_dir}"
-    find . -type f ! -name MANIFEST.sha256 -print0 \
+    find . -type f ! -name MANIFEST.sha256 ! -name MANIFEST.sha256.sig -print0 \
       | xargs -0 -r -n 8 -P "${jobs}" sha256sum \
       | LC_ALL=C sort -k 2
   ) > "${tmp_manifest}"; then

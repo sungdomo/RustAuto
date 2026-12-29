@@ -6,11 +6,18 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 source "${ROOT_DIR}/scripts/release-common.sh"
 
 VERSION="${RUSTAUTO_VERSION:-0.4.0}"
-PKG_NAME="rustauto-${VERSION}-linux-x86_64"
+HOST_TARGET="${RUSTAUTO_HOST_TARGET:-linux-x86_64}"
+PKG_NAME="rustauto-${VERSION}-${HOST_TARGET}"
 DEFAULT_OUT="${ROOT_DIR}/build/release/${PKG_NAME}.tar.gz"
 WITH_TOOLCHAIN=0
 SBOM_OUT=""
 SBOM_WRITTEN=0
+INDEX_OUT="${RUSTAUTO_RELEASE_INDEX_OUT:-}"
+INDEX_WRITTEN=0
+SIGNING_KEY="${RUSTAUTO_SIGNING_KEY:-}"
+SIGN_HOOK="${RUSTAUTO_SIGN_HOOK:-}"
+SIGNING_KEY_ID="${RUSTAUTO_SIGNING_KEY_ID:-}"
+ALLOW_UNSIGNED="${RUSTAUTO_ALLOW_UNSIGNED:-0}"
 OUT_FILES=()
 
 while (( $# > 0 )); do
@@ -27,6 +34,42 @@ while (( $# > 0 )); do
       SBOM_OUT="$2"
       shift 2
       ;;
+    --signing-key)
+      if (( $# < 2 )) || [[ -z "$2" || "$2" == --* ]]; then
+        echo "ERROR: --signing-key requires a non-empty key file path." >&2
+        exit 1
+      fi
+      SIGNING_KEY="$2"
+      shift 2
+      ;;
+    --sign-hook)
+      if (( $# < 2 )) || [[ -z "$2" || "$2" == --* ]]; then
+        echo "ERROR: --sign-hook requires a non-empty executable path or command." >&2
+        exit 1
+      fi
+      SIGN_HOOK="$2"
+      shift 2
+      ;;
+    --key-id)
+      if (( $# < 2 )) || [[ -z "$2" || "$2" == --* ]]; then
+        echo "ERROR: --key-id requires a non-empty identifier." >&2
+        exit 1
+      fi
+      SIGNING_KEY_ID="$2"
+      shift 2
+      ;;
+    --index-out)
+      if (( $# < 2 )) || [[ -z "$2" || "$2" == --* ]]; then
+        echo "ERROR: --index-out requires a non-empty output path." >&2
+        exit 1
+      fi
+      INDEX_OUT="$2"
+      shift 2
+      ;;
+    --allow-unsigned)
+      ALLOW_UNSIGNED=1
+      shift
+      ;;
     *)
       OUT_FILES+=("$1")
       shift
@@ -36,6 +79,21 @@ done
 
 if (( ${#OUT_FILES[@]} == 0 )); then
   OUT_FILES=("${DEFAULT_OUT}")
+fi
+
+if [[ -n "${SIGNING_KEY}" && -n "${SIGN_HOOK}" ]]; then
+  echo "ERROR: specify either --signing-key (RUSTAUTO_SIGNING_KEY) or --sign-hook (RUSTAUTO_SIGN_HOOK), not both." >&2
+  exit 1
+fi
+
+if [[ -n "${SIGNING_KEY}" && ! -f "${SIGNING_KEY}" ]]; then
+  echo "ERROR: signing key file not found: ${SIGNING_KEY}" >&2
+  exit 1
+fi
+
+if [[ -z "${SIGNING_KEY}" && -z "${SIGN_HOOK}" && "${ALLOW_UNSIGNED}" != "1" ]]; then
+  echo "ERROR: no Ed25519 signing key or HSM hook configured. Pass --signing-key <path> (RUSTAUTO_SIGNING_KEY), --sign-hook <cmd> (RUSTAUTO_SIGN_HOOK), or --allow-unsigned for unsigned local dev builds." >&2
+  exit 1
 fi
 
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "${ROOT_DIR}" log -1 --format=%ct 2>/dev/null || echo 1700000000)}"
@@ -241,6 +299,8 @@ EOF
 
   generate_sha256_manifest "${pkg_dir}" "${pkg_dir}/MANIFEST.sha256"
 
+  sign_manifest_file "${pkg_dir}/MANIFEST.sha256" "${pkg_dir}/MANIFEST.sha256.sig"
+
   local compress_cmd=(gzip -n)
   if [[ "${RUSTAUTO_USE_PIGZ:-0}" == "1" ]] && command -v pigz >/dev/null 2>&1; then
     compress_cmd=(pigz -n -p "${PARALLEL_JOBS}")
@@ -265,8 +325,69 @@ EOF
     fi
   fi
 
+  if [[ -n "${INDEX_OUT}" && INDEX_WRITTEN -eq 0 ]]; then
+    write_release_index "${out_path}" "${INDEX_OUT}"
+    INDEX_WRITTEN=1
+  fi
+
   rm -rf "${stage_root}"
   ACTIVE_STAGE_ROOT=""
+}
+
+sign_manifest_file() {
+  local manifest_path="$1"
+  local sig_path="$2"
+
+  if [[ -n "${SIGN_HOOK}" ]]; then
+    echo "[package-release] Signing MANIFEST.sha256 via external hook..."
+    RUSTAUTO_SIGN_INPUT="${manifest_path}" \
+      RUSTAUTO_SIGN_OUTPUT="${sig_path}" \
+      RUSTAUTO_SIGNING_KEY_ID="${SIGNING_KEY_ID}" \
+      "${SIGN_HOOK}" "${manifest_path}" "${sig_path}"
+    if [[ ! -s "${sig_path}" ]]; then
+      echo "ERROR: external signing hook did not produce a non-empty signature at ${sig_path}." >&2
+      exit 1
+    fi
+  elif [[ -n "${SIGNING_KEY}" ]]; then
+    local sign_args=(sign --key "${SIGNING_KEY}" "${manifest_path}" --output "${sig_path}")
+    if [[ -n "${SIGNING_KEY_ID}" ]]; then
+      sign_args+=(--key-id "${SIGNING_KEY_ID}")
+    fi
+    "${CARGO_BIN}" run --offline --quiet --manifest-path "${ROOT_DIR}/Cargo.toml" \
+      -p rustauto-targets --bin rustauto-up -- "${sign_args[@]}" >/dev/null
+    if [[ ! -s "${sig_path}" ]]; then
+      echo "ERROR: Ed25519 signing failed to produce ${sig_path}." >&2
+      exit 1
+    fi
+  else
+    echo "[package-release] WARNING: packaging unsigned archive (--allow-unsigned); do not publish to production mirrors." >&2
+  fi
+}
+
+write_release_index() {
+  local archive_path="$1"
+  local index_path="$2"
+  local archive_name archive_sha
+  archive_name="$(basename "${archive_path}")"
+  archive_sha="$(sha256sum "${archive_path}" | awk '{print $1}')"
+
+  mkdir -p "$(dirname "${index_path}")"
+  cat > "${index_path}" <<EOF
+{
+  "version": "${VERSION}",
+  "source_date_epoch": ${SOURCE_DATE_EPOCH},
+  "targets": {
+    "${HOST_TARGET}": {
+      "archive": "${archive_name}",
+      "sha256": "${archive_sha}",
+      "manifest": "MANIFEST.sha256",
+      "signature": "MANIFEST.sha256.sig",
+      "sbom": "SBOM.spdx.json"
+    }
+  }
+}
+EOF
+  echo "[package-release] Wrote release index entry to ${index_path}"
 }
 
 CARGO_BIN="${CARGO:-}"

@@ -1,6 +1,9 @@
+pub mod archive;
 pub mod catalog;
 pub mod cli;
+pub mod ed25519;
 pub mod json;
+pub mod mirror;
 pub mod self_test;
 pub mod sha256;
 pub mod temp_fs;

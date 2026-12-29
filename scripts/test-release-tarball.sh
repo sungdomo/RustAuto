@@ -292,13 +292,18 @@ RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh"
 # Remove the extracted upgrade directory before running post-delete rustauto-up checks.
 rm -rf "${UPGRADE_PKG_DIR}"
 
+RUSTAUTO_VERIFY_FLAGS=()
+if [[ ! -f "${PKG_DIR}/MANIFEST.sha256.sig" ]]; then
+  RUSTAUTO_VERIFY_FLAGS+=("--allow-unsigned")
+fi
+
 echo "[test-release-tarball] Testing post-delete rustauto-up lifecycle, manifest resolution, and offline archive round-trip..."
 if ! RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up list | grep -Fq "* ${UPGRADE_VERSION} (active)"; then
   echo "ERROR: rustauto-up list did not mark ${UPGRADE_VERSION} as active." >&2
   exit 1
 fi
-RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up verify
-RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up verify "${ARCHIVE_VERSION}"
+RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up verify --allow-unsigned
+RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up verify "${RUSTAUTO_VERIFY_FLAGS[@]}" "${ARCHIVE_VERSION}"
 
 # Verify project manifest resolution (rustauto.toml and rust-toolchain.toml fallback).
 PROJ_TOML_DIR="${CLEAN_ROOT}/proj-rustauto-toml/nested/src"
@@ -324,7 +329,7 @@ fi
 OFFLINE_BUNDLE="${CLEAN_ROOT}/offline-export-${ARCHIVE_VERSION}.tar.gz"
 ROUNDTRIP_HOME="${CLEAN_ROOT}/rustauto-roundtrip-home"
 RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up archive "${ARCHIVE_VERSION}" --output "${OFFLINE_BUNDLE}"
-RUSTAUTO_HOME="${ROUNDTRIP_HOME}" "${PERSISTENT_UP}" install "${OFFLINE_BUNDLE}"
+RUSTAUTO_HOME="${ROUNDTRIP_HOME}" "${PERSISTENT_UP}" install --allow-unsigned "${OFFLINE_BUNDLE}"
 if [[ ! -f "${ROUNDTRIP_HOME}/toolchains/${ARCHIVE_VERSION}/BUILD_METADATA.txt" || ! -f "${ROUNDTRIP_HOME}/toolchains/${ARCHIVE_VERSION}/SBOM.spdx.json" ]]; then
   echo "ERROR: offline archive round-trip did not preserve BUILD_METADATA.txt and SBOM.spdx.json." >&2
   exit 1
@@ -333,14 +338,14 @@ if [[ ! -x "${ROUNDTRIP_HOME}/bin/rustauto-up" ]]; then
   echo "ERROR: offline archive round-trip did not install persistent ${ROUNDTRIP_HOME}/bin/rustauto-up." >&2
   exit 1
 fi
-RUSTAUTO_HOME="${ROUNDTRIP_HOME}" "${ROUNDTRIP_HOME}/bin/rustauto-up" verify
+RUSTAUTO_HOME="${ROUNDTRIP_HOME}" "${ROUNDTRIP_HOME}/bin/rustauto-up" verify --allow-unsigned
 
 RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up rollback
 if [[ "$(readlink "${LIFECYCLE_HOME}/current")" != "toolchains/${ARCHIVE_VERSION}" ]]; then
   echo "ERROR: rustauto-up rollback did not restore current symlink to toolchains/${ARCHIVE_VERSION}." >&2
   exit 1
 fi
-RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up verify
+RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up verify "${RUSTAUTO_VERIFY_FLAGS[@]}"
 
 RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up uninstall "${UPGRADE_VERSION}"
 LINKED_UPGRADE_NAME=""

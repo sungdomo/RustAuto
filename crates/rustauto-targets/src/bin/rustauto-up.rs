@@ -2,11 +2,14 @@ use rustauto_targets::cli::{
     ArgParser, ArgToken, EXIT_ERROR, EXIT_OK, EXIT_USAGE, print_arg_error, print_help,
     print_version,
 };
+use rustauto_targets::mirror::ENV_MIRROR_URL;
 use rustauto_targets::up::{
-    InstallOptions, RustAutoHome, cmd_activate, cmd_archive, cmd_install, cmd_list, cmd_rollback,
-    cmd_run, cmd_uninstall, cmd_verify, resolve_tool_path,
+    AuthAction, InstallOptions, RustAutoHome, VerifyOptions, cmd_activate,
+    cmd_archive_with_signing, cmd_auth, cmd_install, cmd_list, cmd_rollback, cmd_run, cmd_sign,
+    cmd_uninstall, cmd_verify_with_options, find_project_rustauto_manifest, resolve_tool_path,
 };
 use std::env;
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -32,6 +35,8 @@ enum CliAction {
         home: Option<PathBuf>,
         version: Option<String>,
         prefix: Option<PathBuf>,
+        public_keys: Vec<String>,
+        allow_unsigned: bool,
     },
     Uninstall {
         home: Option<PathBuf>,
@@ -50,15 +55,46 @@ enum CliAction {
     },
     Install {
         home: Option<PathBuf>,
-        source: PathBuf,
+        source: Option<String>,
         version: Option<String>,
         prefix: Option<PathBuf>,
         link_name: Option<String>,
+        mirror: Option<String>,
+        ca_cert: Option<PathBuf>,
+        target: Option<String>,
+        public_keys: Vec<String>,
+        allow_unsigned: bool,
     },
     Archive {
         home: Option<PathBuf>,
         version: Option<String>,
         output: PathBuf,
+        signing_key: Option<PathBuf>,
+    },
+    Auth {
+        home: Option<PathBuf>,
+        action: AuthCliAction,
+    },
+    Sign {
+        key: PathBuf,
+        input: PathBuf,
+        output: PathBuf,
+        key_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AuthCliAction {
+    Login {
+        mirror_url: Option<String>,
+        token: Option<String>,
+        token_stdin: bool,
+    },
+    Status {
+        mirror_url: Option<String>,
+    },
+    Logout {
+        mirror_url: Option<String>,
     },
 }
 
@@ -68,11 +104,13 @@ fn help_text() -> String {
 Usage:
   {USAGE_LINE}
 
-Offline RustAuto toolchain lifecycle manager, project manifest dispatcher, and
-air-gapped bundle archiver operating on ${{RUSTAUTO_HOME:-~/.local/rustauto}}.
+RustAuto toolchain lifecycle manager, Ed25519 release verifier, HTTPS mirror
+installer, project manifest dispatcher, and air-gapped bundle archiver operating
+on ${{RUSTAUTO_HOME:-~/.local/rustauto}} (or %LOCALAPPDATA%\\rustauto on Windows).
 
 Global Options:
-  --home <dir>            Override RUSTAUTO_HOME (default: $RUSTAUTO_HOME or ~/.local/rustauto)
+  --home <dir>            Override RUSTAUTO_HOME (default: $RUSTAUTO_HOME, ~/.local/rustauto,
+                          %LOCALAPPDATA%\\rustauto, or %USERPROFILE%\\.local\\rustauto)
   -h, --help              Print this help message and exit 0
   -V, --version           Print version information and exit 0
 
@@ -81,14 +119,16 @@ Commands:
       List installed RustAuto versions and mark the active release.
 
   activate <version> [--link [name]]
-      Atomically switch the active 'current' symlink to <version>, record the
+      Atomically switch the active 'current' pointer to <version>, record the
       previous version, and update rustup links.
 
   rollback
       Atomically restore the previously active RustAuto version.
 
   verify [version] [--prefix <dir> | --toolchain-dir <dir>]
-      Verify installed files against MANIFEST.sha256 using pure-Rust SHA-256.
+         [--public-key <path-or-hex>] [--allow-unsigned]
+      Verify the detached Ed25519 signature (MANIFEST.sha256.sig) and SHA-256
+      file checksums in pure Rust.
 
   uninstall <version>
       Remove <version> and unlink its rustup entry while keeping rustauto-up
@@ -102,13 +142,23 @@ Commands:
       Execute <tool> from the resolved toolchain with <toolchain>/bin prepended
       to PATH and RUSTAUTO_TOOLCHAIN_DIR set.
 
-  install <archive-or-dir> [--version <ver>] [--prefix <dir>] [--link [name]]
-      Verify MANIFEST.sha256 and atomically install an offline release tarball
-      or extracted directory.
+  install [archive-or-dir-or-url] [--version <ver>] [--prefix <dir>]
+          [--link [name]] [--mirror <https-url>] [--ca-cert <pem>]
+          [--target <host>] [--public-key <path-or-hex>] [--allow-unsigned]
+      Verify Ed25519 signature and MANIFEST.sha256 before modifying any target
+      directory, extract in-process, and atomically install from a local archive,
+      directory, or HTTPS mirror configured in rustauto.toml.
 
-  archive [version] --output <path>
+  archive [version] --output <path> [--signing-key <path>]
       Verify an installed toolchain and export a deterministic offline .tar.gz
       bundle preserving BUILD_METADATA.txt and SBOM.spdx.json.
+
+  auth <login|status|logout> [--mirror <https-url>] [--token <tok> | --token-stdin]
+      Manage HTTPS mirror authentication tokens in ${{RUSTAUTO_HOME}}/credentials.toml
+      (never written to rustauto.toml or printed to stdout/stderr).
+
+  sign --key <path> [--key-id <id>] <input> --output <sig>
+      Create a deterministic detached Ed25519 signature for <input>.
 "
     )
 }
@@ -170,6 +220,8 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         "run" => parse_run(home, rest),
         "install" => parse_install(home, rest),
         "archive" => parse_archive(home, rest),
+        "auth" => parse_auth(home, rest),
+        "sign" => parse_sign(rest),
         "help" => Ok(CliAction::Help),
         other => Err(format!("unknown subcommand '{other}'")),
     }
@@ -306,6 +358,8 @@ fn parse_rollback(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliActio
 fn parse_verify(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction, String> {
     let mut version: Option<String> = None;
     let mut prefix: Option<PathBuf> = None;
+    let mut public_keys: Vec<String> = Vec::new();
+    let mut allow_unsigned = false;
     let mut parser = ArgParser::new(rest);
 
     while let Some(tok) = parser.next_token() {
@@ -323,6 +377,23 @@ fn parse_verify(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction,
             ArgToken::Flag { name, inline_value } if ArgParser::is_toolchain_dir_flag(name) => {
                 prefix = Some(parser.take_toolchain_dir(name, inline_value)?);
             }
+            ArgToken::Flag {
+                name: "--public-key",
+                inline_value,
+            } => {
+                let val = parser.take_value("--public-key", inline_value, Some("<path-or-hex>"))?;
+                if val.trim().is_empty() {
+                    return Err("empty value for --public-key (expected <path-or-hex>)".to_string());
+                }
+                public_keys.push(val.to_string());
+            }
+            ArgToken::Flag {
+                name: "--allow-unsigned",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--allow-unsigned", inline_value)?;
+                allow_unsigned = true;
+            }
             ArgToken::Flag { name, .. } => {
                 return Err(format!("unknown option '{name}' for 'verify'"));
             }
@@ -339,6 +410,8 @@ fn parse_verify(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction,
         home,
         version,
         prefix,
+        public_keys,
+        allow_unsigned,
     })
 }
 
@@ -483,10 +556,15 @@ fn parse_run(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction, St
 }
 
 fn parse_install(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction, String> {
-    let mut source: Option<PathBuf> = None;
+    let mut source: Option<String> = None;
     let mut version: Option<String> = None;
     let mut prefix: Option<PathBuf> = None;
     let mut link_name: Option<String> = None;
+    let mut mirror: Option<String> = None;
+    let mut ca_cert: Option<PathBuf> = None;
+    let mut target: Option<String> = None;
+    let mut public_keys: Vec<String> = Vec::new();
+    let mut allow_unsigned = false;
     let mut idx = 0usize;
 
     while idx < rest.len() {
@@ -542,6 +620,75 @@ fn parse_install(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction
             idx += 2;
             continue;
         }
+        if let Some(val) = arg.strip_prefix("--mirror=") {
+            if val.trim().is_empty() {
+                return Err("empty value for --mirror (expected <https-url>)".to_string());
+            }
+            mirror = Some(val.to_string());
+            idx += 1;
+            continue;
+        }
+        if arg == "--mirror" {
+            let Some(val) = rest.get(idx + 1) else {
+                return Err("missing value for --mirror (expected <https-url>)".to_string());
+            };
+            mirror = Some(val.clone());
+            idx += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--ca-cert=") {
+            if val.trim().is_empty() {
+                return Err("empty value for --ca-cert (expected <pem>)".to_string());
+            }
+            ca_cert = Some(PathBuf::from(val));
+            idx += 1;
+            continue;
+        }
+        if arg == "--ca-cert" {
+            let Some(val) = rest.get(idx + 1) else {
+                return Err("missing value for --ca-cert (expected <pem>)".to_string());
+            };
+            ca_cert = Some(PathBuf::from(val));
+            idx += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--target=") {
+            if val.trim().is_empty() {
+                return Err("empty value for --target (expected <host>)".to_string());
+            }
+            target = Some(val.to_string());
+            idx += 1;
+            continue;
+        }
+        if arg == "--target" {
+            let Some(val) = rest.get(idx + 1) else {
+                return Err("missing value for --target (expected <host>)".to_string());
+            };
+            target = Some(val.clone());
+            idx += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--public-key=") {
+            if val.trim().is_empty() {
+                return Err("empty value for --public-key (expected <path-or-hex>)".to_string());
+            }
+            public_keys.push(val.to_string());
+            idx += 1;
+            continue;
+        }
+        if arg == "--public-key" {
+            let Some(val) = rest.get(idx + 1) else {
+                return Err("missing value for --public-key (expected <path-or-hex>)".to_string());
+            };
+            public_keys.push(val.clone());
+            idx += 2;
+            continue;
+        }
+        if arg == "--allow-unsigned" {
+            allow_unsigned = true;
+            idx += 1;
+            continue;
+        }
         if let Some(val) = arg.strip_prefix("--link=") {
             if val.trim().is_empty() {
                 return Err("empty value for --link (expected <name>)".to_string());
@@ -569,24 +716,28 @@ fn parse_install(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction
         if source.is_some() {
             return Err(format!("unexpected extra argument '{arg}' for 'install'"));
         }
-        source = Some(PathBuf::from(arg));
+        source = Some(arg.to_string());
         idx += 1;
     }
 
-    let source =
-        source.ok_or_else(|| "missing required <archive-or-dir> for 'install'".to_string())?;
     Ok(CliAction::Install {
         home,
         source,
         version,
         prefix,
         link_name,
+        mirror,
+        ca_cert,
+        target,
+        public_keys,
+        allow_unsigned,
     })
 }
 
 fn parse_archive(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction, String> {
     let mut version: Option<String> = None;
     let mut output: Option<PathBuf> = None;
+    let mut signing_key: Option<PathBuf> = None;
     let mut parser = ArgParser::new(rest);
 
     while let Some(tok) = parser.next_token() {
@@ -611,6 +762,16 @@ fn parse_archive(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction
                 }
                 output = Some(PathBuf::from(val));
             }
+            ArgToken::Flag {
+                name: "--signing-key",
+                inline_value,
+            } => {
+                let val = parser.take_value("--signing-key", inline_value, Some("<path>"))?;
+                if val.trim().is_empty() {
+                    return Err("empty value for --signing-key (expected <path>)".to_string());
+                }
+                signing_key = Some(PathBuf::from(val));
+            }
             ArgToken::Flag { name, .. } => {
                 return Err(format!("unknown option '{name}' for 'archive'"));
             }
@@ -629,6 +790,159 @@ fn parse_archive(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction
         home,
         version,
         output,
+        signing_key,
+    })
+}
+
+fn parse_auth(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction, String> {
+    let Some(first) = rest.first().map(String::as_str) else {
+        return Err(
+            "missing subcommand for 'auth' (expected login, status, or logout)".to_string(),
+        );
+    };
+    if first == "-h" || first == "--help" {
+        return Ok(CliAction::Help);
+    }
+
+    let mut mirror_url: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut token_stdin = false;
+    let mut parser = ArgParser::new(&rest[1..]);
+
+    while let Some(tok) = parser.next_token() {
+        match tok {
+            ArgToken::Flag { name, inline_value } if ArgParser::is_help_flag(name) => {
+                ArgParser::reject_value(name, inline_value)?;
+                return Ok(CliAction::Help);
+            }
+            ArgToken::Flag {
+                name: "--home",
+                inline_value,
+            } => {
+                home = Some(take_home_flag(&mut parser, inline_value)?);
+            }
+            ArgToken::Flag {
+                name: "--mirror",
+                inline_value,
+            } => {
+                let val = parser.take_value("--mirror", inline_value, Some("<https-url>"))?;
+                mirror_url = Some(val.to_string());
+            }
+            ArgToken::Flag {
+                name: "--token",
+                inline_value,
+            } => {
+                let val = parser.take_value("--token", inline_value, Some("<token>"))?;
+                token = Some(val.to_string());
+            }
+            ArgToken::Flag {
+                name: "--token-stdin",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--token-stdin", inline_value)?;
+                token_stdin = true;
+            }
+            ArgToken::Flag { name, .. } => {
+                return Err(format!("unknown option '{name}' for 'auth {first}'"));
+            }
+            ArgToken::Positional(pos) => {
+                if mirror_url.is_none() {
+                    mirror_url = Some(pos.to_string());
+                } else {
+                    return Err(format!(
+                        "unexpected extra argument '{pos}' for 'auth {first}'"
+                    ));
+                }
+            }
+        }
+    }
+
+    let action = match first {
+        "login" => AuthCliAction::Login {
+            mirror_url,
+            token,
+            token_stdin,
+        },
+        "status" => {
+            if token.is_some() || token_stdin {
+                return Err(
+                    "'--token' / '--token-stdin' are only valid for 'auth login'".to_string(),
+                );
+            }
+            AuthCliAction::Status { mirror_url }
+        }
+        "logout" => {
+            if token.is_some() || token_stdin {
+                return Err(
+                    "'--token' / '--token-stdin' are only valid for 'auth login'".to_string(),
+                );
+            }
+            AuthCliAction::Logout { mirror_url }
+        }
+        other => {
+            return Err(format!(
+                "unknown 'auth' subcommand '{other}' (expected login, status, or logout)"
+            ));
+        }
+    };
+
+    Ok(CliAction::Auth { home, action })
+}
+
+fn parse_sign(rest: &[String]) -> Result<CliAction, String> {
+    let mut key: Option<PathBuf> = None;
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut key_id: Option<String> = None;
+    let mut parser = ArgParser::new(rest);
+
+    while let Some(tok) = parser.next_token() {
+        match tok {
+            ArgToken::Flag { name, inline_value } if ArgParser::is_help_flag(name) => {
+                ArgParser::reject_value(name, inline_value)?;
+                return Ok(CliAction::Help);
+            }
+            ArgToken::Flag {
+                name: flag @ ("--key" | "--signing-key"),
+                inline_value,
+            } => {
+                let val = parser.take_value(flag, inline_value, Some("<path>"))?;
+                key = Some(PathBuf::from(val));
+            }
+            ArgToken::Flag {
+                name: "--output" | "-o",
+                inline_value,
+            } => {
+                let val = parser.take_value("--output", inline_value, Some("<path>"))?;
+                output = Some(PathBuf::from(val));
+            }
+            ArgToken::Flag {
+                name: "--key-id",
+                inline_value,
+            } => {
+                let val = parser.take_value("--key-id", inline_value, Some("<id>"))?;
+                key_id = Some(val.to_string());
+            }
+            ArgToken::Flag { name, .. } => {
+                return Err(format!("unknown option '{name}' for 'sign'"));
+            }
+            ArgToken::Positional(pos) => {
+                if input.is_some() {
+                    return Err(format!("unexpected extra argument '{pos}' for 'sign'"));
+                }
+                input = Some(PathBuf::from(pos));
+            }
+        }
+    }
+
+    let key = key.ok_or_else(|| "missing required --key <path> for 'sign'".to_string())?;
+    let input = input.ok_or_else(|| "missing required <input> file for 'sign'".to_string())?;
+    let output = output.ok_or_else(|| "missing required --output <sig> for 'sign'".to_string())?;
+    Ok(CliAction::Sign {
+        key,
+        input,
+        output,
+        key_id,
     })
 }
 
@@ -664,8 +978,19 @@ fn main() -> ExitCode {
             home,
             version,
             prefix,
+            public_keys,
+            allow_unsigned,
         } => run_home_cmd(home.as_deref(), |h| {
-            cmd_verify(&h, version.as_deref(), prefix.as_deref())
+            cmd_verify_with_options(
+                &h,
+                &VerifyOptions {
+                    version,
+                    prefix,
+                    public_keys,
+                    allow_unsigned,
+                    start_dir: env::current_dir().ok(),
+                },
+            )
         }),
         CliAction::Uninstall { home, version } => {
             run_home_cmd(home.as_deref(), |h| cmd_uninstall(&h, &version))
@@ -714,6 +1039,11 @@ fn main() -> ExitCode {
             version,
             prefix,
             link_name,
+            mirror,
+            ca_cert,
+            target,
+            public_keys,
+            allow_unsigned,
         } => run_home_cmd(home.as_deref(), |h| {
             cmd_install(
                 &h,
@@ -722,6 +1052,12 @@ fn main() -> ExitCode {
                     version_override: version,
                     prefix_override: prefix,
                     link_name,
+                    mirror_override: mirror,
+                    ca_cert_override: ca_cert,
+                    target_override: target,
+                    public_keys,
+                    allow_unsigned,
+                    start_dir: env::current_dir().ok(),
                 },
             )
         }),
@@ -729,10 +1065,76 @@ fn main() -> ExitCode {
             home,
             version,
             output,
+            signing_key,
         } => run_home_cmd(home.as_deref(), |h| {
-            cmd_archive(&h, version.as_deref(), &output)
+            cmd_archive_with_signing(&h, version.as_deref(), &output, signing_key.as_deref())
         }),
+        CliAction::Auth { home, action } => run_home_cmd(home.as_deref(), |h| {
+            let resolved = match action {
+                AuthCliAction::Login {
+                    mirror_url,
+                    token,
+                    token_stdin,
+                } => {
+                    let resolved_mirror = resolve_auth_mirror_url(mirror_url)?;
+                    let resolved_token = if let Some(t) = token {
+                        t
+                    } else if token_stdin {
+                        let mut buf = String::new();
+                        io::stdin()
+                            .read_to_string(&mut buf)
+                            .map_err(|e| format!("failed to read token from stdin: {e}"))?;
+                        buf
+                    } else {
+                        return Err(
+                            "missing authentication token for 'auth login'; pass --token-stdin or --token <token>"
+                                .to_string(),
+                        );
+                    };
+                    AuthAction::Login {
+                        mirror_url: resolved_mirror,
+                        token: resolved_token,
+                    }
+                }
+                AuthCliAction::Status { mirror_url } => AuthAction::Status { mirror_url },
+                AuthCliAction::Logout { mirror_url } => AuthAction::Logout { mirror_url },
+            };
+            cmd_auth(&h, &resolved)
+        }),
+        CliAction::Sign {
+            key,
+            input,
+            output,
+            key_id,
+        } => match cmd_sign(&key, &input, &output, key_id.as_deref()) {
+            Ok(out) => {
+                print!("{out}");
+                ExitCode::from(EXIT_OK as u8)
+            }
+            Err(err) => {
+                eprintln!("{TOOL_NAME}: error: {err}");
+                ExitCode::from(EXIT_ERROR as u8)
+            }
+        },
     }
+}
+
+fn resolve_auth_mirror_url(explicit: Option<String>) -> Result<String, String> {
+    if let Some(url) = explicit {
+        return Ok(url);
+    }
+    if let Ok(cwd) = env::current_dir()
+        && let Some((_, manifest)) = find_project_rustauto_manifest(&cwd)?
+        && let Some(url) = manifest.mirror_url
+    {
+        return Ok(url);
+    }
+    if let Ok(url) = env::var(ENV_MIRROR_URL)
+        && !url.trim().is_empty()
+    {
+        return Ok(url);
+    }
+    Err("missing mirror URL for 'auth login'; pass --mirror <https-url> or configure [mirror] url in rustauto.toml".to_string())
 }
 
 fn run_home_cmd<F>(home_override: Option<&std::path::Path>, f: F) -> ExitCode
@@ -795,6 +1197,8 @@ mod tests {
                 home: None,
                 version: Some("0.4.0".to_string()),
                 prefix: None,
+                public_keys: Vec::new(),
+                allow_unsigned: false,
             })
         );
         assert_eq!(
@@ -833,10 +1237,30 @@ mod tests {
             parse_cli_args(&svec(&["install", "bundle.tar.gz", "--link"])),
             Ok(CliAction::Install {
                 home: None,
-                source: PathBuf::from("bundle.tar.gz"),
+                source: Some("bundle.tar.gz".to_string()),
                 version: None,
                 prefix: None,
                 link_name: Some("rustauto".to_string()),
+                mirror: None,
+                ca_cert: None,
+                target: None,
+                public_keys: Vec::new(),
+                allow_unsigned: false,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&svec(&["install"])),
+            Ok(CliAction::Install {
+                home: None,
+                source: None,
+                version: None,
+                prefix: None,
+                link_name: None,
+                mirror: None,
+                ca_cert: None,
+                target: None,
+                public_keys: Vec::new(),
+                allow_unsigned: false,
             })
         );
         assert_eq!(
@@ -850,6 +1274,24 @@ mod tests {
                 home: None,
                 version: Some("0.4.0".to_string()),
                 output: PathBuf::from("rustauto-0.4.0-offline.tar.gz"),
+                signing_key: None,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&svec(&[
+                "auth",
+                "login",
+                "--mirror",
+                "https://mirror.example.com",
+                "--token-stdin",
+            ])),
+            Ok(CliAction::Auth {
+                home: None,
+                action: AuthCliAction::Login {
+                    mirror_url: Some("https://mirror.example.com".to_string()),
+                    token: None,
+                    token_stdin: true,
+                },
             })
         );
     }
@@ -861,7 +1303,8 @@ mod tests {
         assert!(parse_cli_args(&svec(&["uninstall"])).is_err());
         assert!(parse_cli_args(&svec(&["which"])).is_err());
         assert!(parse_cli_args(&svec(&["run"])).is_err());
-        assert!(parse_cli_args(&svec(&["install"])).is_err());
         assert!(parse_cli_args(&svec(&["archive", "0.4.0"])).is_err());
+        assert!(parse_cli_args(&svec(&["auth"])).is_err());
+        assert!(parse_cli_args(&svec(&["auth", "bogus"])).is_err());
     }
 }
