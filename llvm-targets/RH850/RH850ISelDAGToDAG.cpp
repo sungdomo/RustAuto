@@ -122,6 +122,84 @@ static void mapRH850FloatCC(ISD::CondCode CC, unsigned &FCond,
 class RH850DAGToDAGISel : public SelectionDAGISel {
   const RH850Subtarget *Subtarget = nullptr;
 
+  unsigned selectSignedDivOpcode(bool IsSigned) const {
+    return Subtarget->hasFixedDiv()
+               ? (IsSigned ? RH850::DIV32_rr : RH850::DIVU32_rr)
+               : (IsSigned ? RH850::DIVQ32_rr : RH850::DIVQU32_rr);
+  }
+
+  bool matchFrameIndexAdd(SDValue Addr, unsigned AlignMask, bool Is23Bit,
+                          SDValue &Base, SDValue &Offset) {
+    if (Addr.getOpcode() != ISD::ADD)
+      return false;
+    SDLoc dl(Addr);
+    auto fits = [&](int64_t Imm) {
+      return (Imm & AlignMask) == 0 &&
+             (Is23Bit ? isInt<23>(Imm) : isInt<16>(Imm));
+    };
+    for (unsigned Idx = 0; Idx < 2; ++Idx) {
+      auto *FIN = dyn_cast<FrameIndexSDNode>(Addr.getOperand(Idx));
+      auto *CN = dyn_cast<ConstantSDNode>(Addr.getOperand(1 - Idx));
+      if (!FIN || !CN)
+        continue;
+      int64_t Imm = CN->getSExtValue();
+      if (!fits(Imm))
+        continue;
+      Base = CurDAG->getTargetFrameIndex(FIN->getIndex(), MVT::i32);
+      Offset = CurDAG->getTargetConstant(Imm, dl, MVT::i32);
+      return true;
+    }
+    return false;
+  }
+
+  SDNode *trySelectAlignedSimdMemOp(const SDLoc &dl, LSBaseSDNode *MN, EVT VT,
+                                    SDValue StoreVal, SDValue &Base,
+                                    int64_t &Off) {
+    SDValue Ptr = MN->getBasePtr();
+    Base = Ptr;
+    Off = 0;
+    if (Ptr.getOpcode() == ISD::ADD) {
+      if (auto *CN = dyn_cast<ConstantSDNode>(Ptr.getOperand(1))) {
+        int64_t CandOff = CN->getSExtValue();
+        if (isInt<16>(CandOff) && isInt<16>(CandOff + 12) &&
+            (CandOff & 3) == 0) {
+          Base = Ptr.getOperand(0);
+          Off = CandOff;
+        }
+      }
+    }
+    MachineMemOperand *MMO = MN->getMemOperand();
+    if (isStackVecAccess(Base, MMO) || MN->getAlign() < Align(16) ||
+        !isInt<16>(Off) || (Off & 15) != 0)
+      return nullptr;
+
+    SDValue OffImm = CurDAG->getTargetConstant(Off, dl, MVT::i32);
+    SDValue Chain = MN->getChain();
+    SDNode *Res =
+        StoreVal ? CurDAG->getMachineNode(RH850::STV_QW, dl, MVT::Other,
+                                          {StoreVal, Base, OffImm, Chain})
+                 : CurDAG->getMachineNode(RH850::LDV_QW, dl, VT, MVT::Other,
+                                          Base, OffImm, Chain);
+    CurDAG->setNodeMemRefs(cast<MachineSDNode>(Res), {MMO});
+    return Res;
+  }
+
+  SDNode *emitFloatCmp(const SDLoc &dl, ISD::CondCode CC, SDValue LHS,
+                       SDValue RHS, bool &BranchOnZ, bool EmitTrfsr = true) {
+    unsigned FCond = 0;
+    mapRH850FloatCC(CC, FCond, BranchOnZ);
+
+    SDValue FCondImm = CurDAG->getTargetConstant(FCond, dl, MVT::i32);
+    unsigned CmpOpc = (LHS.getValueType() == MVT::f64) ? RH850::CMPF_D32
+                                                       : RH850::CMPF_S32;
+    SDNode *Cmp =
+        CurDAG->getMachineNode(CmpOpc, dl, MVT::Glue, FCondImm, LHS, RHS);
+    if (EmitTrfsr)
+      return CurDAG->getMachineNode(RH850::TRFSR32, dl, MVT::Glue,
+                                    SDValue(Cmp, 0));
+    return Cmp;
+  }
+
 public:
   RH850DAGToDAGISel() = delete;
   RH850DAGToDAGISel(RH850TargetMachine &TM, CodeGenOptLevel OptLevel)
@@ -234,37 +312,12 @@ public:
   bool SelectFIAddrImpl(SDValue Addr, SDValue &Base, SDValue &Offset,
                         unsigned AlignMask, bool Is23Bit) {
     SDLoc dl(Addr);
-    auto fits = [&](int64_t Imm) {
-      return (Imm & AlignMask) == 0 && (Is23Bit ? isInt<23>(Imm) : isInt<16>(Imm));
-    };
     if (auto *FIN = dyn_cast<FrameIndexSDNode>(Addr)) {
       Base = CurDAG->getTargetFrameIndex(FIN->getIndex(), MVT::i32);
       Offset = CurDAG->getTargetConstant(0, dl, MVT::i32);
       return true;
     }
-    if (Addr.getOpcode() == ISD::ADD) {
-      if (auto *FIN = dyn_cast<FrameIndexSDNode>(Addr.getOperand(0))) {
-        if (auto *CN = dyn_cast<ConstantSDNode>(Addr.getOperand(1))) {
-          int64_t Imm = CN->getSExtValue();
-          if (fits(Imm)) {
-            Base = CurDAG->getTargetFrameIndex(FIN->getIndex(), MVT::i32);
-            Offset = CurDAG->getTargetConstant(Imm, dl, MVT::i32);
-            return true;
-          }
-        }
-      }
-      if (auto *FIN = dyn_cast<FrameIndexSDNode>(Addr.getOperand(1))) {
-        if (auto *CN = dyn_cast<ConstantSDNode>(Addr.getOperand(0))) {
-          int64_t Imm = CN->getSExtValue();
-          if (fits(Imm)) {
-            Base = CurDAG->getTargetFrameIndex(FIN->getIndex(), MVT::i32);
-            Offset = CurDAG->getTargetConstant(Imm, dl, MVT::i32);
-            return true;
-          }
-        }
-      }
-    }
-    return false;
+    return matchFrameIndexAdd(Addr, AlignMask, Is23Bit, Base, Offset);
   }
 
   bool SelectFIAddr(SDValue Addr, SDValue &Base, SDValue &Offset) {
@@ -365,10 +418,7 @@ public:
           (N->getOpcode() == ISD::SDIV || N->getOpcode() == ISD::SREM);
       bool IsRem =
           (N->getOpcode() == ISD::SREM || N->getOpcode() == ISD::UREM);
-      unsigned Opc =
-          Subtarget->hasFixedDiv()
-              ? (IsSigned ? RH850::DIV32_rr : RH850::DIVU32_rr)
-              : (IsSigned ? RH850::DIVQ32_rr : RH850::DIVQU32_rr);
+      unsigned Opc = selectSignedDivOpcode(IsSigned);
       SDNode *Div = CurDAG->getMachineNode(
           Opc, dl, MVT::i32, MVT::i32, N->getOperand(1), N->getOperand(0));
       ReplaceUses(SDValue(N, 0), SDValue(Div, IsRem ? 1 : 0));
@@ -378,10 +428,7 @@ public:
     case ISD::SDIVREM:
     case ISD::UDIVREM: {
       bool IsSigned = (N->getOpcode() == ISD::SDIVREM);
-      unsigned Opc =
-          Subtarget->hasFixedDiv()
-              ? (IsSigned ? RH850::DIV32_rr : RH850::DIVU32_rr)
-              : (IsSigned ? RH850::DIVQ32_rr : RH850::DIVQU32_rr);
+      unsigned Opc = selectSignedDivOpcode(IsSigned);
       ReplaceNode(N, CurDAG->getMachineNode(Opc, dl, MVT::i32, MVT::i32,
                                             N->getOperand(1),
                                             N->getOperand(0)));
@@ -602,35 +649,18 @@ public:
         }
       }
       if (Subtarget->hasSIMD() && (VT == MVT::v4f32 || VT == MVT::v4i32)) {
-        auto *LD = cast<LoadSDNode>(N);
-        SDValue Chain = LD->getChain();
-        SDValue Ptr = LD->getBasePtr();
-        SDValue Base = Ptr;
+        SDValue Base;
         int64_t Off = 0;
-        if (Ptr.getOpcode() == ISD::ADD) {
-          if (auto *CN = dyn_cast<ConstantSDNode>(Ptr.getOperand(1))) {
-            int64_t CandOff = CN->getSExtValue();
-            if (isInt<16>(CandOff) && isInt<16>(CandOff + 12) &&
-                (CandOff & 3) == 0) {
-              Base = Ptr.getOperand(0);
-              Off = CandOff;
-            }
-          }
-        }
-        MachineMemOperand *MMO = LD->getMemOperand();
-        if (!isStackVecAccess(Base, MMO) && LD->getAlign() >= Align(16) &&
-            isInt<16>(Off) && (Off & 15) == 0) {
-          SDNode *Res = CurDAG->getMachineNode(
-              RH850::LDV_QW, dl, VT, MVT::Other, Base,
-              CurDAG->getTargetConstant(Off, dl, MVT::i32), Chain);
-          CurDAG->setNodeMemRefs(cast<MachineSDNode>(Res), {MMO});
+        if (SDNode *Res =
+                trySelectAlignedSimdMemOp(dl, LD, VT, SDValue(), Base, Off)) {
           ReplaceNode(N, Res);
           return;
         }
+        MachineMemOperand *MMO = LD->getMemOperand();
         SDNode *L0 = CurDAG->getMachineNode(
             RH850::LDV_W, dl, VT, MVT::Other,
             {CurDAG->getTargetConstant(1, dl, MVT::i32), Base,
-             CurDAG->getTargetConstant(Off, dl, MVT::i32), Chain});
+             CurDAG->getTargetConstant(Off, dl, MVT::i32), LD->getChain()});
         CurDAG->setNodeMemRefs(cast<MachineSDNode>(L0), {MMO});
         SDValue Val(L0, 0), CurChain(L0, 1);
         for (unsigned Lane = 1; Lane < 4; ++Lane) {
@@ -684,32 +714,16 @@ public:
       }
       EVT VT = ST->getValue().getValueType();
       if (Subtarget->hasSIMD() && (VT == MVT::v4f32 || VT == MVT::v4i32)) {
-        SDValue Chain = ST->getChain();
         SDValue Val = ST->getValue();
-        SDValue Ptr = ST->getBasePtr();
-        SDValue Base = Ptr;
+        SDValue Base;
         int64_t Off = 0;
-        if (Ptr.getOpcode() == ISD::ADD) {
-          if (auto *CN = dyn_cast<ConstantSDNode>(Ptr.getOperand(1))) {
-            int64_t CandOff = CN->getSExtValue();
-            if (isInt<16>(CandOff) && isInt<16>(CandOff + 12) &&
-                (CandOff & 3) == 0) {
-              Base = Ptr.getOperand(0);
-              Off = CandOff;
-            }
-          }
-        }
-        MachineMemOperand *MMO = ST->getMemOperand();
-        if (!isStackVecAccess(Base, MMO) && ST->getAlign() >= Align(16) &&
-            isInt<16>(Off) && (Off & 15) == 0) {
-          SDNode *Res = CurDAG->getMachineNode(
-              RH850::STV_QW, dl, MVT::Other,
-              {Val, Base, CurDAG->getTargetConstant(Off, dl, MVT::i32), Chain});
-          CurDAG->setNodeMemRefs(cast<MachineSDNode>(Res), {MMO});
+        if (SDNode *Res =
+                trySelectAlignedSimdMemOp(dl, ST, VT, Val, Base, Off)) {
           ReplaceNode(N, Res);
           return;
         }
-        SDValue CurChain = Chain;
+        MachineMemOperand *MMO = ST->getMemOperand();
+        SDValue CurChain = ST->getChain();
         for (unsigned Lane = 0; Lane < 4; ++Lane) {
           SDNode *Sn = CurDAG->getMachineNode(
               RH850::STV_W, dl, MVT::Other,
@@ -821,20 +835,11 @@ public:
       SDValue RHS = N->getOperand(3);
       SDValue Dest = N->getOperand(4);
 
-      unsigned FCond = 0;
       bool BranchOnZ = true;
-      mapRH850FloatCC(CC, FCond, BranchOnZ);
-
-      SDValue FCondImm = CurDAG->getTargetConstant(FCond, dl, MVT::i32);
-      unsigned CmpOpc = (LHS.getValueType() == MVT::f64) ? RH850::CMPF_D32
-                                                         : RH850::CMPF_S32;
-      SDNode *Cmp = CurDAG->getMachineNode(CmpOpc, dl, MVT::Glue,
-                                           FCondImm, LHS, RHS);
-      SDNode *Trfsr = CurDAG->getMachineNode(RH850::TRFSR32, dl, MVT::Glue,
-                                             SDValue(Cmp, 0));
+      SDNode *Flag = emitFloatCmp(dl, CC, LHS, RHS, BranchOnZ);
       unsigned BrOpc = BranchOnZ ? RH850::BEQ16 : RH850::BNE16;
       ReplaceNode(N, CurDAG->getMachineNode(BrOpc, dl, MVT::Other,
-                                            {Dest, Chain, SDValue(Trfsr, 0)}));
+                                            {Dest, Chain, SDValue(Flag, 0)}));
       return;
     }
     case RH850ISD::FSETCC: {
@@ -843,21 +848,12 @@ public:
       SDValue LHS = N->getOperand(1);
       SDValue RHS = N->getOperand(2);
 
-      unsigned FCond = 0;
       bool BranchOnZ = true;
-      mapRH850FloatCC(CC, FCond, BranchOnZ);
-
-      SDValue FCondImm = CurDAG->getTargetConstant(FCond, dl, MVT::i32);
-      unsigned CmpOpc = (LHS.getValueType() == MVT::f64) ? RH850::CMPF_D32
-                                                         : RH850::CMPF_S32;
-      SDNode *Cmp = CurDAG->getMachineNode(CmpOpc, dl, MVT::Glue,
-                                           FCondImm, LHS, RHS);
-      SDNode *Trfsr = CurDAG->getMachineNode(RH850::TRFSR32, dl, MVT::Glue,
-                                             SDValue(Cmp, 0));
+      SDNode *Flag = emitFloatCmp(dl, CC, LHS, RHS, BranchOnZ);
       unsigned SetfCC = BranchOnZ ? 0x2 : 0xA;
       SDValue CCImm = CurDAG->getTargetConstant(SetfCC, dl, MVT::i32);
       ReplaceNode(N, CurDAG->getMachineNode(RH850::SETF32, dl, MVT::i32,
-                                            CCImm, SDValue(Trfsr, 0)));
+                                            CCImm, SDValue(Flag, 0)));
       return;
     }
     case RH850ISD::FSELECT_CC: {
@@ -869,17 +865,12 @@ public:
       auto CC = static_cast<ISD::CondCode>(
           cast<ConstantSDNode>(N->getOperand(4))->getZExtValue());
 
-      unsigned FCond = 0;
       bool BranchOnZ = true;
-      mapRH850FloatCC(CC, FCond, BranchOnZ);
+      SDNode *Cmp =
+          emitFloatCmp(dl, CC, LHS, RHS, BranchOnZ, /*EmitTrfsr=*/false);
       if (!BranchOnZ)
         std::swap(TVal, FVal);
 
-      SDValue FCondImm = CurDAG->getTargetConstant(FCond, dl, MVT::i32);
-      unsigned CmpOpc = (LHS.getValueType() == MVT::f64) ? RH850::CMPF_D32
-                                                         : RH850::CMPF_S32;
-      SDNode *Cmp =
-          CurDAG->getMachineNode(CmpOpc, dl, MVT::Glue, FCondImm, LHS, RHS);
       SDValue FCBit0 = CurDAG->getTargetConstant(0, dl, MVT::i32);
       unsigned CmovOpc =
           (VT == MVT::f64) ? RH850::CMOVF_D32 : RH850::CMOVF_S32;
