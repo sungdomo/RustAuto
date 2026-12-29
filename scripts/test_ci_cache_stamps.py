@@ -47,6 +47,7 @@ SAFETY_TOOL_BINS = (
     "target/release/cargo-rustauto-cov",
     "target/release/cargo-rustauto-new",
     "target/release/rustauto-runner",
+    "target/release/rustauto-image",
 )
 
 VALIDATE_RUSTC_TARGETS = [
@@ -157,6 +158,7 @@ def _prepare_mock_workspace(workspace: Path) -> None:
         "crates/cargo-rustauto-cov",
         "crates/cargo-rustauto-new",
         "crates/rustauto-qemu-runner",
+        "crates/rustauto-image",
         "crates/rustauto-elf",
         "runtime/c",
         "bsp",
@@ -448,6 +450,7 @@ class TestCiCacheStamps(unittest.TestCase):
             "'target/release/cargo-rustauto-cov'",
             "'target/release/cargo-rustauto-new'",
             "'target/release/rustauto-runner'",
+            "'target/release/rustauto-image'",
             "python3 scripts/cache-stamps.py record",
             "python3 scripts/cache-stamps.py restore",
         ):

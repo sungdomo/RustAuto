@@ -42,6 +42,14 @@ if(RUSTAUTO_ENABLE_STACK_CHECK AND COMMAND rustauto_add_stack_check)
   )
 endif()
 
+option(RUSTAUTO_ENABLE_FLASH_IMAGES "Generate .hex and .srec flash images via rustauto-image after linking" OFF)
+if(RUSTAUTO_ENABLE_FLASH_IMAGES AND COMMAND rustauto_add_flash_images)
+  rustauto_add_flash_images(cmake_cpp_demo.elf
+    HEX "${CMAKE_CURRENT_BINARY_DIR}/cmake_cpp_demo.hex"
+    SREC "${CMAKE_CURRENT_BINARY_DIR}/cmake_cpp_demo.srec"
+  )
+endif()
+
 option(RUSTAUTO_ENABLE_CLANG_TIDY "Run clang-tidy automotive safety checks on C/C++ sources" OFF)
 if(RUSTAUTO_ENABLE_CLANG_TIDY AND COMMAND rustauto_add_clang_tidy)
   rustauto_add_clang_tidy(dsp_c

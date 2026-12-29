@@ -1386,6 +1386,58 @@ fn runner_flash_mode_validates_elf_and_invokes_gdb_load_and_external_flasher() {
     let logged = fs::read_to_string(&flash_args_log).unwrap();
     assert!(logged.contains("-device\ntc49x\n"), "{logged}");
     assert!(logged.contains(valid_elf.to_str().unwrap()), "{logged}");
+
+    // 5. External flasher with {hex} and {srec} generates images from validated ELF
+    //    and still blocks confirmed UCB ELFs unless --allow-confirmed-ucb is set.
+    let captured_hex = td.path().join("ext_captured.hex");
+    let captured_srec = td.path().join("ext_captured.srec");
+    let img_flasher = td.path().join("mock-img-flasher.sh");
+    write_exec_script(
+        &img_flasher,
+        &format!(
+            "#!/bin/sh\nset -eu\ncp \"$2\" \"{}\"\ncp \"$4\" \"{}\"\n",
+            captured_hex.display(),
+            captured_srec.display()
+        ),
+    );
+    let ext_img_ok = Command::new(bin)
+        .args([
+            "--flash",
+            "--flasher",
+            "external",
+            "--flash-cmd",
+            &format!("{} -hex {{hex}} -srec {{srec}}", img_flasher.display()),
+            valid_elf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ext_img_ok.status.success(),
+        "expected external flasher with {{hex}}/{{srec}} to succeed; stderr: {}",
+        String::from_utf8_lossy(&ext_img_ok.stderr)
+    );
+    let hex_text = fs::read_to_string(&captured_hex).unwrap();
+    assert!(hex_text.contains(":00000001FF"), "{hex_text}");
+    let srec_text = fs::read_to_string(&captured_srec).unwrap();
+    assert!(srec_text.starts_with("S0030000FC\n"), "{srec_text}");
+
+    let ext_locked = Command::new(bin)
+        .args([
+            "--flash",
+            "--flasher",
+            "external",
+            "--flash-cmd",
+            &format!("{} -hex {{hex}} -srec {{srec}}", img_flasher.display()),
+            locked_elf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ext_locked.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&ext_locked.stderr).contains("CONFIRMATION_CONFIRMED"),
+        "{}",
+        String::from_utf8_lossy(&ext_locked.stderr)
+    );
 }
 
 #[cfg(unix)]

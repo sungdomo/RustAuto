@@ -141,6 +141,7 @@ for manifest_entry in \
   "./toolchain/bin/cargo-rustauto-cov" \
   "./toolchain/bin/cargo-rustauto-new" \
   "./toolchain/bin/rustauto-runner" \
+  "./toolchain/bin/rustauto-image" \
   "./toolchain/bin/llvm-profdata" \
   "./toolchain/bin/llvm-cov" \
   "./toolchain/bin/clangd" \
@@ -399,6 +400,8 @@ echo "[test-release-tarball] Running clean-room CLI and helper script smoke chec
   "${INSTALL_PREFIX}/bin/cargo-rustauto-cov" --version >/dev/null
   "${INSTALL_PREFIX}/bin/cargo-rustauto-new" --help >/dev/null
   "${INSTALL_PREFIX}/bin/cargo-rustauto-new" --version >/dev/null
+  "${INSTALL_PREFIX}/bin/rustauto-image" --help >/dev/null
+  "${INSTALL_PREFIX}/bin/rustauto-image" --version >/dev/null
   "${INSTALL_PREFIX}/bin/llvm-profdata" --version >/dev/null
   "${INSTALL_PREFIX}/bin/llvm-cov" --version >/dev/null
   "${PKG_DIR}/scripts/lsl-to-ld.py" --self-test >/dev/null

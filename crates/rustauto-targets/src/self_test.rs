@@ -40,6 +40,7 @@ pub const REQUIRED_BINARIES: &[&str] = &[
     "cargo-rustauto-cov",
     "cargo-rustauto-new",
     "rustauto-runner",
+    "rustauto-image",
     "clippy-driver",
     "cargo-clippy",
     "rustfmt",
@@ -2409,7 +2410,7 @@ exit 0
 
     #[test]
     fn required_constants_match_release_layout() {
-        assert_eq!(REQUIRED_BINARIES.len(), 21);
+        assert_eq!(REQUIRED_BINARIES.len(), 22);
         for expected in [
             "rustc",
             "cargo",
@@ -2427,6 +2428,7 @@ exit 0
             "cargo-rustauto-cov",
             "cargo-rustauto-new",
             "rustauto-runner",
+            "rustauto-image",
             "clippy-driver",
             "cargo-clippy",
             "rustfmt",

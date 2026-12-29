@@ -1,0 +1,17 @@
+[package]
+name = "rustauto-image"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustauto-bmhd = { path = "../rustauto-bmhd" }
+rustauto-elf = { path = "../rustauto-elf" }
+rustauto-targets = { path = "../rustauto-targets" }
+
+[dev-dependencies]
+rustauto-elf = { path = "../rustauto-elf", features = ["test-support"] }
+
+[[bin]]
+name = "rustauto-image"
+path = "src/main.rs"

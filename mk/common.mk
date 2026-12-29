@@ -79,8 +79,9 @@ SAFETY_TOOLS_SRCS := Cargo.toml Cargo.lock \
 	crates/cargo-rustauto-cov/Cargo.toml \
 	crates/cargo-rustauto-new/Cargo.toml \
 	crates/rustauto-qemu-runner/Cargo.toml \
+	crates/rustauto-image/Cargo.toml \
 	crates/rustauto-elf/Cargo.toml \
-	$(shell find crates/rustauto-targets/src crates/rustauto-stack-analyzer/src crates/cargo-rustauto-cov/src crates/cargo-rustauto-new/src crates/rustauto-qemu-runner/src crates/rustauto-elf/src -type f 2>/dev/null)
+	$(shell find crates/rustauto-targets/src crates/rustauto-stack-analyzer/src crates/cargo-rustauto-cov/src crates/cargo-rustauto-new/src crates/rustauto-qemu-runner/src crates/rustauto-image/src crates/rustauto-elf/src -type f 2>/dev/null)
 
 SYSROOT_CORE_RLIBS := $(foreach t,$(SYSROOT_TARGETS),build/sysroot/$(t)/libcore.rlib)
 SYSROOT_CB_RLIBS := $(foreach t,$(SYSROOT_TARGETS),build/sysroot/$(t)/libcompiler_builtins.rlib)

@@ -147,6 +147,7 @@ Options:
                          (env: RUSTAUTO_FLASHER).
   --flash-cmd <TEMPLATE> External vendor flasher CLI template for --flash --flasher external
                          (env: RUSTAUTO_FLASH_CMD; e.g. AurixFlasher, MemTool, PLS UDE, rfp-cli).
+                         Placeholders: {{elf}}, {{hex}}, {{srec}}, {{bin}}, {{cpu}}, {{halt_symbol}}, {{timeout_ms}}.
   --allow-confirmed-ucb  Allow flashing AURIX UCB blocks with CONFIRMATION_CONFIRMED (0x57B5327F).
                          Blocked by default to prevent permanent debug lockout on physical silicon.
   -q, --quiet            Suppress target _SEGGER_RTT console output (print only the summary).

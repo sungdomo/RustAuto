@@ -11,6 +11,7 @@ members = [
     "crates/cargo-rustauto-cov",
     "crates/cargo-rustauto-new",
     "crates/rustauto-cc",
+    "crates/rustauto-image",
 ]
 exclude = ["upstream", "crates/rustauto-atomic64", "crates/rustauto-rh850", "crates/rustauto-tricore", "crates/rustauto-profiler-builtins", "examples", "tests/mcdc"]
 

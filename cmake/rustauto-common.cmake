@@ -119,6 +119,7 @@ function(rustauto_init_toolchain)
     RUSTAUTO_SAFETY_CHECK
     RUSTAUTO_ABI
     RUSTAUTO_STACK_ANALYZER
+    RUSTAUTO_IMAGE
     RUSTAUTO_CLANG_TIDY
     RUSTAUTO_RUSTC
     RUSTAUTO_CARGO
@@ -375,4 +376,149 @@ function(_rustauto_find_tool OUT_VAR)
   endif()
 
   message(FATAL_ERROR "${_rft_NOT_FOUND_MESSAGE}")
+endfunction()
+
+# Post-link ECU flash image generation helper (.hex, .srec, .bin) via rustauto-image.
+#
+# Usage:
+#   rustauto_add_flash_images(my_firmware.elf
+#     HEX "${CMAKE_CURRENT_BINARY_DIR}/my_firmware.hex"
+#     SREC "${CMAKE_CURRENT_BINARY_DIR}/my_firmware.srec"
+#     BIN "${CMAKE_CURRENT_BINARY_DIR}/my_firmware.bin"
+#     GAP_FILL "0x80000000..0x80010000"
+#     FILL_BYTE 0xFF
+#     CRC_RANGE "0x80000000..0x8000FFFC"
+#     CRC_ADDR 0x8000FFFC
+#     CRC_ALGO ieee
+#   )
+#
+# If none of HEX, SREC, or BIN are specified, defaults to generating
+# <target_dir>/<target_base>.hex and <target_dir>/<target_base>.srec.
+function(rustauto_add_flash_images TARGET_NAME)
+  set(options NO_START_ADDRESS)
+  set(oneValueArgs
+    HEX SREC BIN SREC_FORMAT WIDTH RANGE FILL_BYTE
+    CRC_RANGE CRC_ADDR CRC_SYMBOL CRC_ALGO CRC_ENDIAN
+  )
+  set(multiValueArgs GAP_FILL EXTRA_ARGS)
+  cmake_parse_arguments(RAFI "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
+
+  if(RAFI_UNPARSED_ARGUMENTS)
+    message(FATAL_ERROR
+      "rustauto_add_flash_images(${TARGET_NAME}): unexpected or unrecognized argument(s): ${RAFI_UNPARSED_ARGUMENTS}"
+    )
+  endif()
+  if(RAFI_KEYWORDS_MISSING_VALUES)
+    message(FATAL_ERROR
+      "rustauto_add_flash_images(${TARGET_NAME}): missing value(s) for keyword(s): ${RAFI_KEYWORDS_MISSING_VALUES}"
+    )
+  endif()
+
+  if(NOT DEFINED RUSTAUTO_IMAGE OR NOT EXISTS "${RUSTAUTO_IMAGE}")
+    set(_ra_image_hints "")
+    if(DEFINED ENV{RUSTAUTO_IMAGE} AND NOT "$ENV{RUSTAUTO_IMAGE}" STREQUAL "")
+      set(_ra_env_image "$ENV{RUSTAUTO_IMAGE}")
+      if(EXISTS "${_ra_env_image}" AND NOT IS_DIRECTORY "${_ra_env_image}")
+        get_filename_component(_ra_env_abs "${_ra_env_image}" ABSOLUTE)
+        get_filename_component(_ra_env_dir "${_ra_env_abs}" DIRECTORY)
+        get_filename_component(_ra_env_name "${_ra_env_abs}" NAME)
+        find_program(RUSTAUTO_IMAGE
+          NAMES "${_ra_env_name}"
+          PATHS "${_ra_env_dir}"
+          NO_DEFAULT_PATH
+        )
+      elseif(IS_DIRECTORY "${_ra_env_image}")
+        list(APPEND _ra_image_hints "${_ra_env_image}")
+      endif()
+    endif()
+    if(NOT RUSTAUTO_IMAGE)
+      if(DEFINED RUSTAUTO_TOOLCHAIN_DIR)
+        list(APPEND _ra_image_hints "${RUSTAUTO_TOOLCHAIN_DIR}/bin")
+      endif()
+      list(APPEND _ra_image_hints
+        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../build/toolchain/bin"
+        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../target/release"
+        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../target/debug"
+      )
+      find_program(RUSTAUTO_IMAGE
+        NAMES rustauto-image
+        HINTS ${_ra_image_hints}
+      )
+    endif()
+  endif()
+
+  if(NOT RUSTAUTO_IMAGE)
+    message(FATAL_ERROR
+      "rustauto-image not found. Build it with 'cargo build --release -p rustauto-image' "
+      "or set -DRUSTAUTO_IMAGE=/path/to/rustauto-image."
+    )
+  endif()
+
+  set(_hex "${RAFI_HEX}")
+  set(_srec "${RAFI_SREC}")
+  set(_bin "${RAFI_BIN}")
+  if(NOT _hex AND NOT _srec AND NOT _bin)
+    set(_hex "$<TARGET_FILE_DIR:${TARGET_NAME}>/$<TARGET_FILE_BASE_NAME:${TARGET_NAME}>.hex")
+    set(_srec "$<TARGET_FILE_DIR:${TARGET_NAME}>/$<TARGET_FILE_BASE_NAME:${TARGET_NAME}>.srec")
+  endif()
+
+  set(_cmd "${RUSTAUTO_IMAGE}" "$<TARGET_FILE:${TARGET_NAME}>")
+  if(_hex)
+    list(APPEND _cmd "--hex" "${_hex}")
+  endif()
+  if(_srec)
+    list(APPEND _cmd "--srec" "${_srec}")
+  endif()
+  if(_bin)
+    list(APPEND _cmd "--bin" "${_bin}")
+  endif()
+  if(RAFI_SREC_FORMAT)
+    list(APPEND _cmd "--srec-format" "${RAFI_SREC_FORMAT}")
+  endif()
+  if(RAFI_WIDTH)
+    list(APPEND _cmd "--width" "${RAFI_WIDTH}")
+  endif()
+  if(RAFI_RANGE)
+    list(APPEND _cmd "--range" "${RAFI_RANGE}")
+  endif()
+  foreach(_gap IN LISTS RAFI_GAP_FILL)
+    list(APPEND _cmd "--gap-fill" "${_gap}")
+  endforeach()
+  if(DEFINED RAFI_FILL_BYTE AND NOT "${RAFI_FILL_BYTE}" STREQUAL "")
+    list(APPEND _cmd "--fill-byte" "${RAFI_FILL_BYTE}")
+  endif()
+  if(RAFI_CRC_RANGE)
+    list(APPEND _cmd "--crc-range" "${RAFI_CRC_RANGE}")
+  endif()
+  if(RAFI_CRC_ADDR)
+    list(APPEND _cmd "--crc-addr" "${RAFI_CRC_ADDR}")
+  endif()
+  if(RAFI_CRC_SYMBOL)
+    list(APPEND _cmd "--crc-symbol" "${RAFI_CRC_SYMBOL}")
+  endif()
+  if(RAFI_CRC_ALGO)
+    list(APPEND _cmd "--crc-algo" "${RAFI_CRC_ALGO}")
+  endif()
+  if(RAFI_CRC_ENDIAN)
+    list(APPEND _cmd "--crc-endian" "${RAFI_CRC_ENDIAN}")
+  endif()
+  if(RAFI_NO_START_ADDRESS)
+    list(APPEND _cmd "--no-start-address")
+  endif()
+  if(RAFI_EXTRA_ARGS)
+    list(APPEND _cmd ${RAFI_EXTRA_ARGS})
+  endif()
+
+  add_custom_command(TARGET "${TARGET_NAME}" POST_BUILD
+    COMMAND ${_cmd}
+    COMMENT "Generating flash images for $<TARGET_FILE_NAME:${TARGET_NAME}>"
+    VERBATIM
+  )
+
+  add_custom_target("${TARGET_NAME}_flash_images"
+    COMMAND ${_cmd}
+    DEPENDS "${TARGET_NAME}"
+    COMMENT "Generating flash images for ${TARGET_NAME}"
+    VERBATIM
+  )
 endfunction()

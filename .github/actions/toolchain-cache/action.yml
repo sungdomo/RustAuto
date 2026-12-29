@@ -39,7 +39,8 @@ runs:
             'target/release/rustauto-stack-analyzer' \
             'target/release/cargo-rustauto-cov' \
             'target/release/cargo-rustauto-new' \
-            'target/release/rustauto-runner'
+            'target/release/rustauto-runner' \
+            'target/release/rustauto-image'
           echo "EOF"
         } >> "$GITHUB_OUTPUT"
 

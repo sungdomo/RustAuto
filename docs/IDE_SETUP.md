@@ -11,7 +11,8 @@ When you install RustAuto via `./scripts/install-toolchain.sh --link`, the insta
 | `rustauto-up` | `bin/rustauto-up` (also installed persistently at `${RUSTAUTO_HOME}/bin/rustauto-up`) | Native offline toolchain lifecycle manager (`list`, `activate`, `rollback`, `verify`, `uninstall`), project manifest runner (`which`, `run`), and offline archive manager (`install`, `archive`) |
 | `rustauto-self-test` | `bin/rustauto-self-test` | Offline toolchain integrity, sysroot, `MANIFEST.sha256`, `SBOM.spdx.json`, and compile-link health verifier |
 | `cargo-rustauto-new` | `bin/cargo-rustauto-new` | Offline project scaffolding CLI (`cargo rustauto-new`) generating `.vscode/`, `.clangd`, `.clang-tidy`, `rust-toolchain.toml`, and `.cargo/config.toml` |
-| `rustauto-runner` | `bin/rustauto-runner` | Cargo runner and QEMU / remote GDB / external simulator launcher for TriCore and RH850 ELF32 binaries |
+| `rustauto-runner` | `bin/rustauto-runner` | Cargo runner and QEMU / remote GDB / external simulator & flasher launcher for TriCore and RH850 ELF32 binaries |
+| `rustauto-image` | `bin/rustauto-image` | Deterministic ECU flash image generator (Intel HEX, Motorola S-Record, raw `.bin`) with Flash gap fill and post-link CRC-32 patching |
 | `cargo-rustauto-cov` | `bin/cargo-rustauto-cov` | ISO 26262-6 MC/DC instrumentation, `.profraw` capture/merging, threshold gating, and audit export CLI |
 | `rustauto-safety-check` | `bin/rustauto-safety-check` | ISO 26262-8 compiler flag validator (`RUSTC_WRAPPER`, CMake compiler launcher, and automatic `rustauto-cc` wrapper) |
 | `rustauto-stack-analyzer` | `bin/rustauto-stack-analyzer` | Static worst-case stack, TriCore CSA frame, and call-graph analyzer for ELF32 binaries |
