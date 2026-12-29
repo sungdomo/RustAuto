@@ -87,6 +87,30 @@ class LslParseError(ValueError):
         super().__init__(msg)
 
 
+def _build_unsupported_diagnostic(
+    file_name: str,
+    line: int,
+    code: str,
+    message: str,
+    *,
+    allow_unsupported: bool,
+) -> Diagnostic:
+    severity = "warning" if allow_unsupported else "error"
+    hint = (
+        None
+        if allow_unsupported
+        else "re-run with --allow-unsupported to downgrade unsupported LSL constructs to warnings"
+    )
+    return Diagnostic(
+        severity=severity,
+        file=file_name,
+        line=line,
+        code=code,
+        message=message,
+        hint=hint,
+    )
+
+
 @dataclass(frozen=True)
 class SourceLine:
     text: str
@@ -783,20 +807,13 @@ class _LslPreprocessor:
         self._aborted = True
 
     def _report_unsupported(self, file_name: str, line: int, code: str, message: str) -> None:
-        severity = "warning" if self.allow_unsupported else "error"
-        hint = (
-            None
-            if self.allow_unsupported
-            else "re-run with --allow-unsupported to downgrade unsupported LSL constructs to warnings"
-        )
         self.diagnostics.append(
-            Diagnostic(
-                severity=severity,
-                file=file_name,
-                line=line,
-                code=code,
-                message=message,
-                hint=hint,
+            _build_unsupported_diagnostic(
+                file_name,
+                line,
+                code,
+                message,
+                allow_unsupported=self.allow_unsupported,
             )
         )
 
@@ -1652,20 +1669,13 @@ class _LslParser:
         return None
 
     def _report_unsupported(self, tok: Token, code: str, message: str) -> None:
-        severity = "warning" if self.allow_unsupported else "error"
-        hint = (
-            None
-            if self.allow_unsupported
-            else "re-run with --allow-unsupported to downgrade unsupported LSL constructs to warnings"
-        )
         self.diagnostics.append(
-            Diagnostic(
-                severity=severity,
-                file=tok.file,
-                line=tok.line,
-                code=code,
-                message=message,
-                hint=hint,
+            _build_unsupported_diagnostic(
+                tok.file,
+                tok.line,
+                code,
+                message,
+                allow_unsupported=self.allow_unsupported,
             )
         )
 
@@ -2514,39 +2524,6 @@ class _LslParser:
             )
         )
 
-    def _flatten_group(self, grp: SectionGroup, inherited_run_addr: int | None = None) -> list[SectionGroup]:
-        eff_run_addr = grp.run_addr if grp.run_addr is not None else inherited_run_addr
-        has_own_content = bool(grp.selects or grp.reserved)
-
-        if not grp.children:
-            if not has_own_content:
-                return []
-            if eff_run_addr is not None and grp.run_addr is None:
-                grp.run_addr = eff_run_addr
-            return [grp]
-
-        # Flatten children recursively
-        flat_children: list[SectionGroup] = []
-        child_addr = eff_run_addr if (not has_own_content or not grp.selects_before_children) else None
-        for idx, child in enumerate(grp.children):
-            sub = self._flatten_group(child, inherited_run_addr=child_addr if idx == 0 else None)
-            if sub and idx == 0:
-                child_addr = None
-            flat_children.extend(sub)
-
-        if not has_own_content:
-            return flat_children
-
-        if grp.selects_before_children:
-            if eff_run_addr is not None and grp.run_addr is None:
-                grp.run_addr = eff_run_addr
-            return [grp, *flat_children]
-
-        # Children appeared before parent's own selects (e.g. inner_vectors then .text*)
-        if flat_children:
-            grp.run_addr = None  # already transferred to first child if present
-        return [*flat_children, grp]
-
     def _parse_overlay(self, layout_space: str | None = None) -> OverlayBlock | None:
         ov_tok = self._next()  # consume 'overlay'
         if self._peek().kind == "IDENT":
@@ -2646,7 +2623,7 @@ class _LslParser:
             if tok.kind == "IDENT" and tok.value == "group":
                 child = self._parse_group(parent=ov_parent, layout_space=layout_space)
                 if child is not None:
-                    ov.groups.extend(self._flatten_group(child))
+                    ov.groups.extend(_flatten_section_group(child))
                 continue
             self._report_unsupported(
                 tok,
@@ -2705,7 +2682,7 @@ class _LslParser:
                 if grp is not None:
                     self.model.group_tree.append(grp)
                     self.model.layout_items.append(grp)
-                    self.model.groups.extend(self._flatten_group(grp))
+                    self.model.groups.extend(_flatten_section_group(grp))
                 continue
             if tok.kind == "IDENT" and tok.value == "overlay":
                 ov = self._parse_overlay(layout_space=layout_space)
@@ -3024,21 +3001,26 @@ class _LslParser:
                 continue
             self._skip_statement_or_block()
 
-    def _parse_architecture(self) -> None:
-        self._next()  # consume 'architecture'
-        arch_name = self._next().value if self._peek().kind == "IDENT" else "<anon>"
-        self.model.architectures.append(arch_name)
+    def _consume_scoped_block_header(self, block_desc: str) -> bool:
         while self._peek().kind != "EOF" and not (
             self._peek().kind == "PUNCT" and self._peek().value == "{"
         ):
             if self._peek().kind == "PUNCT" and self._peek().value == ";":
                 self._next()
-                return
+                return False
             self._next()
         if not self._match("PUNCT", "{"):
             self._report_error(
-                self._peek(), "syntax-error", f"Expected '{{' to open architecture '{arch_name}'"
+                self._peek(), "syntax-error", f"Expected '{{' to open {block_desc}"
             )
+            return False
+        return True
+
+    def _parse_architecture(self) -> None:
+        self._next()  # consume 'architecture'
+        arch_name = self._next().value if self._peek().kind == "IDENT" else "<anon>"
+        self.model.architectures.append(arch_name)
+        if not self._consume_scoped_block_header(f"architecture '{arch_name}'"):
             return
         self.parse_scope(stop_at_brace=True, allow_arch_items=True)
 
@@ -3046,17 +3028,7 @@ class _LslParser:
         self._next()  # consume 'processor'
         proc_name = self._next().value if self._peek().kind == "IDENT" else "<anon>"
         self.model.processors.setdefault(proc_name, None)
-        while self._peek().kind != "EOF" and not (
-            self._peek().kind == "PUNCT" and self._peek().value == "{"
-        ):
-            if self._peek().kind == "PUNCT" and self._peek().value == ";":
-                self._next()
-                return
-            self._next()
-        if not self._match("PUNCT", "{"):
-            self._report_error(
-                self._peek(), "syntax-error", f"Expected '{{' to open processor '{proc_name}'"
-            )
+        if not self._consume_scoped_block_header(f"processor '{proc_name}'"):
             return
         self.parse_scope(stop_at_brace=True, processor_name=proc_name, allow_arch_items=True)
 
@@ -3065,17 +3037,7 @@ class _LslParser:
         core_name = self._next().value if self._peek().kind == "IDENT" else f"core{len(self.model.cores)}"
         core_def = CoreDef(name=core_name)
         self.model.cores.append(core_def)
-        while self._peek().kind != "EOF" and not (
-            self._peek().kind == "PUNCT" and self._peek().value == "{"
-        ):
-            if self._peek().kind == "PUNCT" and self._peek().value == ";":
-                self._next()
-                return
-            self._next()
-        if not self._match("PUNCT", "{"):
-            self._report_error(
-                self._peek(), "syntax-error", f"Expected '{{' to open core '{core_name}'"
-            )
+        if not self._consume_scoped_block_header(f"core '{core_name}'"):
             return
         self._core_stack.append(core_name)
         try:
@@ -3086,17 +3048,7 @@ class _LslParser:
     def _parse_derivative(self) -> None:
         self._next()  # consume 'derivative'
         # Skip derivative name and optional ': base_derivative' / 'extends base' until '{'
-        while self._peek().kind != "EOF" and not (
-            self._peek().kind == "PUNCT" and self._peek().value == "{"
-        ):
-            if self._peek().kind == "PUNCT" and self._peek().value == ";":
-                self._next()
-                return
-            self._next()
-        if not self._match("PUNCT", "{"):
-            self._report_error(
-                self._peek(), "syntax-error", "Expected '{' to open derivative block"
-            )
+        if not self._consume_scoped_block_header("derivative block"):
             return
         self.parse_scope(stop_at_brace=True, allow_arch_items=True)
 
@@ -3498,11 +3450,13 @@ def _section_matches_copytable(
     return False
 
 
-def _flatten_for_emission(
+def _flatten_section_group(
     grp: SectionGroup,
     inherited_run_addr: int | None = None,
+    *,
+    sort_by_priority: bool = False,
 ) -> list[SectionGroup]:
-    """Flatten a SectionGroup tree for emission, respecting contiguous/ordered/priority."""
+    """Flatten a SectionGroup tree, optionally sorting contiguous children by priority."""
     eff_run_addr = grp.run_addr if grp.run_addr is not None else inherited_run_addr
     has_own_content = bool(grp.selects or grp.reserved)
 
@@ -3514,7 +3468,7 @@ def _flatten_for_emission(
         return [grp]
 
     children = list(grp.children)
-    if grp.contiguous and not grp.ordered:
+    if sort_by_priority and grp.contiguous and not grp.ordered:
         children = [
             c
             for _, c in sorted(
@@ -3526,7 +3480,11 @@ def _flatten_for_emission(
     flat_children: list[SectionGroup] = []
     child_addr = eff_run_addr if (not has_own_content or not grp.selects_before_children) else None
     for idx, child in enumerate(children):
-        sub = _flatten_for_emission(child, inherited_run_addr=child_addr if idx == 0 else None)
+        sub = _flatten_section_group(
+            child,
+            inherited_run_addr=child_addr if idx == 0 else None,
+            sort_by_priority=sort_by_priority,
+        )
         if sub and idx == 0:
             child_addr = None
         flat_children.extend(sub)
@@ -3539,9 +3497,80 @@ def _flatten_for_emission(
             grp.run_addr = eff_run_addr
         return [grp, *flat_children]
 
+    # Children appeared before parent's own selects (e.g. inner_vectors then .text*)
     if flat_children:
-        grp.run_addr = None
+        grp.run_addr = None  # already transferred to first child if present
     return [*flat_children, grp]
+
+
+def _emit_copytable_block(
+    lines: list[str],
+    *,
+    section_name: str,
+    symbol_lines: Sequence[str],
+    ct_align: int,
+    default_rom: str,
+    copytable_abi: str,
+    copy_secs: Sequence[str],
+    bss_secs: Sequence[str] = (),
+) -> None:
+    """Emit a GNU or TASKING copytable output section with records and terminator."""
+    lines.extend(
+        [
+            f"  {section_name} : ALIGN({ct_align})",
+            "  {",
+            *symbol_lines,
+        ]
+    )
+    if copytable_abi == "gnu":
+        for sec_name in copy_secs:
+            lines.extend(
+                [
+                    f"    LONG(LOADADDR({sec_name}));",
+                    f"    LONG(ADDR({sec_name}));",
+                    f"    LONG(SIZEOF({sec_name}));",
+                ]
+            )
+        lines.extend(
+            [
+                "    LONG(-1);",
+                "    LONG(-1);",
+                "    LONG(-1);",
+            ]
+        )
+    else:
+        for sec_name in copy_secs:
+            lines.extend(
+                [
+                    "    LONG(1);",
+                    f"    LONG(ADDR({sec_name}));",
+                    f"    LONG(LOADADDR({sec_name}));",
+                    f"    LONG(SIZEOF({sec_name}));",
+                ]
+            )
+        for sec_name in bss_secs:
+            lines.extend(
+                [
+                    "    LONG(2);",
+                    f"    LONG(ADDR({sec_name}));",
+                    "    LONG(0);",
+                    f"    LONG(SIZEOF({sec_name}));",
+                ]
+            )
+        lines.extend(
+            [
+                "    LONG(0);",
+                "    LONG(0);",
+                "    LONG(0);",
+                "    LONG(0);",
+            ]
+        )
+    lines.extend(
+        [
+            f"  }} > {default_rom}",
+            "",
+        ]
+    )
 
 
 def _order_layout_items(
@@ -3564,7 +3593,7 @@ def _order_layout_items(
                 non_fixed_units.append((item.priority or 0, top_idx, 0, [item]))
             continue
 
-        flat = _flatten_for_emission(item)
+        flat = _flatten_section_group(item, sort_by_priority=True)
         non_fixed_sub = [g for g in flat if g.run_addr is None]
         fixed_sub = [g for g in flat if g.run_addr is not None]
         fixed_items.extend(fixed_sub)
@@ -4150,27 +4179,16 @@ def emit_gnu_ld(
                 "    LONG(-1);",
                 f"  }} > {default_rom}",
                 "",
-                f"  .copy_table : ALIGN({ct_align})",
-                "  {",
-                "    __copy_table = .;",
             ]
         )
-        for _, (sec_name, _sp, _core) in ordered_copy:
-            lines.extend(
-                [
-                    f"    LONG(LOADADDR({sec_name}));",
-                    f"    LONG(ADDR({sec_name}));",
-                    f"    LONG(SIZEOF({sec_name}));",
-                ]
-            )
-        lines.extend(
-            [
-                "    LONG(-1);",
-                "    LONG(-1);",
-                "    LONG(-1);",
-                f"  }} > {default_rom}",
-                "",
-            ]
+        _emit_copytable_block(
+            lines,
+            section_name=".copy_table",
+            symbol_lines=("    __copy_table = .;",),
+            ct_align=ct_align,
+            default_rom=default_rom,
+            copytable_abi=copytable_abi,
+            copy_secs=[sec_name for _, (sec_name, _sp, _core) in ordered_copy],
         )
 
         # Emit dedicated per-core copytable sections filtered by tbl.spaces
@@ -4178,33 +4196,21 @@ def emit_gnu_ld(
         for tbl in ct_tables:
             if not _IDENT_RE.fullmatch(tbl.symbol):
                 raise ValueError(f"Invalid copytable symbol identifier: {tbl.symbol!r}")
-            tbl_sec = f".copy_table_{tbl.symbol}"
-            lines.extend(
-                [
-                    f"  {tbl_sec} : ALIGN({ct_align})",
-                    "  {",
-                    f"    {tbl.symbol} = .;",
-                ]
-            )
-            for _, (sec_name, sec_sp, sec_core) in ordered_copy:
+            matched_copy = [
+                sec_name
+                for _, (sec_name, sec_sp, sec_core) in ordered_copy
                 if _section_matches_copytable(
                     sec_sp, sec_core, tbl.spaces, single_table=single_tbl
-                ):
-                    lines.extend(
-                        [
-                            f"    LONG(LOADADDR({sec_name}));",
-                            f"    LONG(ADDR({sec_name}));",
-                            f"    LONG(SIZEOF({sec_name}));",
-                        ]
-                    )
-            lines.extend(
-                [
-                    "    LONG(-1);",
-                    "    LONG(-1);",
-                    "    LONG(-1);",
-                    f"  }} > {default_rom}",
-                    "",
-                ]
+                )
+            ]
+            _emit_copytable_block(
+                lines,
+                section_name=f".copy_table_{tbl.symbol}",
+                symbol_lines=(f"    {tbl.symbol} = .;",),
+                ct_align=ct_align,
+                default_rom=default_rom,
+                copytable_abi=copytable_abi,
+                copy_secs=matched_copy,
             )
     else:
         # TASKING c_init ABI: (action, dest, src, len) 4-word records terminated by action == 0
@@ -4216,87 +4222,46 @@ def emit_gnu_ld(
                 if not _IDENT_RE.fullmatch(tbl.symbol):
                     raise ValueError(f"Invalid copytable symbol identifier: {tbl.symbol!r}")
                 emitted_tbl_syms.append(tbl.symbol)
-                tbl_sec = f".copy_table_{tbl.symbol}"
-                lines.extend(
-                    [
-                        f"  {tbl_sec} : ALIGN({ct_align})",
-                        "  {",
-                        f"    {tbl.symbol} = .;",
-                    ]
-                )
-                for _, (sec_name, sec_sp, sec_core) in ordered_copy:
+                matched_copy = [
+                    sec_name
+                    for _, (sec_name, sec_sp, sec_core) in ordered_copy
                     if _section_matches_copytable(
                         sec_sp, sec_core, tbl.spaces, single_table=single_tbl
-                    ):
-                        lines.extend(
-                            [
-                                "    LONG(1);",
-                                f"    LONG(ADDR({sec_name}));",
-                                f"    LONG(LOADADDR({sec_name}));",
-                                f"    LONG(SIZEOF({sec_name}));",
-                            ]
-                        )
-                for _, (sec_name, sec_sp, sec_core) in ordered_bss:
+                    )
+                ]
+                matched_bss = [
+                    sec_name
+                    for _, (sec_name, sec_sp, sec_core) in ordered_bss
                     if _section_matches_copytable(
                         sec_sp, sec_core, tbl.spaces, single_table=single_tbl
-                    ):
-                        lines.extend(
-                            [
-                                "    LONG(2);",
-                                f"    LONG(ADDR({sec_name}));",
-                                "    LONG(0);",
-                                f"    LONG(SIZEOF({sec_name}));",
-                            ]
-                        )
-                lines.extend(
-                    [
-                        "    LONG(0);",
-                        "    LONG(0);",
-                        "    LONG(0);",
-                        "    LONG(0);",
-                        f"  }} > {default_rom}",
-                        "",
-                    ]
+                    )
+                ]
+                _emit_copytable_block(
+                    lines,
+                    section_name=f".copy_table_{tbl.symbol}",
+                    symbol_lines=(f"    {tbl.symbol} = .;",),
+                    ct_align=ct_align,
+                    default_rom=default_rom,
+                    copytable_abi=copytable_abi,
+                    copy_secs=matched_copy,
+                    bss_secs=matched_bss,
                 )
             if "_lc_ub_table" not in emitted_tbl_syms and emitted_tbl_syms:
                 lines.append(f"  PROVIDE(_lc_ub_table = {emitted_tbl_syms[0]});")
                 lines.append("")
         else:
-            lines.extend(
-                [
-                    f"  .copy_table : ALIGN({ct_align})",
-                    "  {",
+            _emit_copytable_block(
+                lines,
+                section_name=".copy_table",
+                symbol_lines=(
                     "    _lc_ub_table = .;",
                     "    PROVIDE(__copy_table = _lc_ub_table);",
-                ]
-            )
-            for _, (sec_name, _sp, _core) in ordered_copy:
-                lines.extend(
-                    [
-                        "    LONG(1);",
-                        f"    LONG(ADDR({sec_name}));",
-                        f"    LONG(LOADADDR({sec_name}));",
-                        f"    LONG(SIZEOF({sec_name}));",
-                    ]
-                )
-            for _, (sec_name, _sp, _core) in ordered_bss:
-                lines.extend(
-                    [
-                        "    LONG(2);",
-                        f"    LONG(ADDR({sec_name}));",
-                        "    LONG(0);",
-                        f"    LONG(SIZEOF({sec_name}));",
-                    ]
-                )
-            lines.extend(
-                [
-                    "    LONG(0);",
-                    "    LONG(0);",
-                    "    LONG(0);",
-                    "    LONG(0);",
-                    f"  }} > {default_rom}",
-                    "",
-                ]
+                ),
+                ct_align=ct_align,
+                default_rom=default_rom,
+                copytable_abi=copytable_abi,
+                copy_secs=[sec_name for _, (sec_name, _sp, _core) in ordered_copy],
+                bss_secs=[sec_name for _, (sec_name, _sp, _core) in ordered_bss],
             )
 
     for m in unique_memories:
