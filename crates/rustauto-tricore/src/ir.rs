@@ -106,17 +106,123 @@ pub unsafe fn interrupts_enabled() -> bool {
     (unsafe { read_icr() } & ICR_IE_MASK) != 0
 }
 
-/// AURIX TC3xx (`TC1.6.2`) Interrupt Router (`IR` / `SRC`) APIs.
-///
-/// Register addresses and bitfields match the Infineon AURIX TC3xx User's
-/// Manual Part 1, Chapter 16 (Interrupt Router).
-pub mod tc3xx {
+mod src_ops {
     use core::ptr::{read_volatile, write_volatile};
 
     use super::{
         CLRR_MASK, IOVCLR_MASK, SETR_MASK, SRC_WRITE_ACTION_MASK, SRE_MASK, SRPN_MASK, SRR_MASK,
         SWSCLR_MASK, SrcReg,
     };
+    use crate::{dsync, isync};
+
+    #[inline(always)]
+    unsafe fn rmw_src(src: SrcReg, clear_bits: u32, set_bits: u32) {
+        let ptr = src.as_mut_ptr();
+        unsafe {
+            let cur = read_volatile(ptr) & !(SRC_WRITE_ACTION_MASK | clear_bits);
+            write_volatile(ptr, cur | set_bits);
+        }
+        dsync();
+        isync();
+    }
+
+    /// Decode `SRPN` (`0..=255`) from a raw TriCore `SRC` register value.
+    #[inline(always)]
+    pub const fn decode_priority(raw: u32) -> u8 {
+        (raw & SRPN_MASK) as u8
+    }
+
+    /// Return `true` if `SRE` is set in a raw `SRC` register value.
+    #[inline(always)]
+    pub const fn is_enabled_raw(raw: u32) -> bool {
+        (raw & SRE_MASK) != 0
+    }
+
+    /// Return `true` if `SRR` (pending flag) is set in a raw `SRC` register value.
+    #[inline(always)]
+    pub const fn is_pending_raw(raw: u32) -> bool {
+        (raw & SRR_MASK) != 0
+    }
+
+    /// Enable service request generation (`SRE = 1`) on `src`.
+    ///
+    /// # Safety
+    /// `src` must reference a configured TriCore `SRC` register whose target vector
+    /// slot is populated in the target core's `BIV` table.
+    #[inline]
+    pub unsafe fn enable(src: SrcReg) {
+        unsafe { rmw_src(src, 0, SRE_MASK) };
+    }
+
+    /// Disable service request generation (`SRE = 0`) on `src`.
+    ///
+    /// # Safety
+    /// `src` must reference a valid TriCore `SRC` register.
+    #[inline]
+    pub unsafe fn disable(src: SrcReg) {
+        unsafe { rmw_src(src, SRE_MASK, 0) };
+    }
+
+    /// Trigger a software service request (`SETR = 1`) on `src`.
+    ///
+    /// # Safety
+    /// `src` must reference a valid TriCore `SRC` register; if `SRE = 1` and global
+    /// interrupts are enabled on the target core, the registered ISR may execute
+    /// immediately.
+    #[inline]
+    pub unsafe fn set_request(src: SrcReg) {
+        unsafe { rmw_src(src, 0, SETR_MASK) };
+    }
+
+    /// Clear a pending service request (`CLRR = 1`, `SWSCLR = 1`) on `src`.
+    ///
+    /// # Safety
+    /// `src` must reference a valid TriCore `SRC` register.
+    #[inline]
+    pub unsafe fn clear_request(src: SrcReg) {
+        unsafe { rmw_src(src, 0, CLRR_MASK | SWSCLR_MASK) };
+    }
+
+    /// Clear the interrupt trigger overflow flag (`IOVCLR = 1`) on `src`.
+    ///
+    /// # Safety
+    /// `src` must reference a valid TriCore `SRC` register.
+    #[inline]
+    pub unsafe fn clear_overflow(src: SrcReg) {
+        unsafe { rmw_src(src, 0, IOVCLR_MASK) };
+    }
+
+    /// Return `true` if `src` currently has a pending service request (`SRR == 1`).
+    ///
+    /// # Safety
+    /// `src` must reference a valid TriCore `SRC` register.
+    #[inline]
+    pub unsafe fn is_pending(src: SrcReg) -> bool {
+        is_pending_raw(unsafe { read_volatile(src.as_ptr()) })
+    }
+
+    /// Return `true` if `src` is currently enabled (`SRE == 1`).
+    ///
+    /// # Safety
+    /// `src` must reference a valid TriCore `SRC` register.
+    #[inline]
+    pub unsafe fn is_enabled(src: SrcReg) -> bool {
+        is_enabled_raw(unsafe { read_volatile(src.as_ptr()) })
+    }
+}
+
+/// AURIX TC3xx (`TC1.6.2`) Interrupt Router (`IR` / `SRC`) APIs.
+///
+/// Register addresses and bitfields match the Infineon AURIX TC3xx User's
+/// Manual Part 1, Chapter 16 (Interrupt Router).
+pub mod tc3xx {
+    use core::ptr::write_volatile;
+
+    pub use super::src_ops::{
+        clear_overflow, clear_request, decode_priority, disable, enable, is_enabled,
+        is_enabled_raw, is_pending, is_pending_raw, set_request,
+    };
+    use super::{CLRR_MASK, IOVCLR_MASK, SRE_MASK, SWSCLR_MASK, SrcReg};
     use crate::smp::CoreId;
     use crate::{dsync, isync};
 
@@ -216,28 +322,10 @@ pub mod tc3xx {
         val
     }
 
-    /// Decode `SRPN` (`0..=255`) from a raw TC3xx `SRC` register value.
-    #[inline(always)]
-    pub const fn decode_priority(raw: u32) -> u8 {
-        (raw & SRPN_MASK) as u8
-    }
-
     /// Decode `TOS` from a raw TC3xx `SRC` register value.
     #[inline(always)]
     pub const fn decode_tos(raw: u32) -> Option<Tos> {
         Tos::from_bits(((raw & TOS_MASK) >> TOS_SHIFT) as u8)
-    }
-
-    /// Return `true` if `SRE` is set in a raw `SRC` register value.
-    #[inline(always)]
-    pub const fn is_enabled_raw(raw: u32) -> bool {
-        (raw & SRE_MASK) != 0
-    }
-
-    /// Return `true` if `SRR` (pending flag) is set in a raw `SRC` register value.
-    #[inline(always)]
-    pub const fn is_pending_raw(raw: u32) -> bool {
-        (raw & SRR_MASK) != 0
     }
 
     /// Initialize a TC3xx `SRC` node with `tos` and `priority`, leaving `SRE = 0`
@@ -264,102 +352,6 @@ pub mod tc3xx {
     pub unsafe fn init_for_core(src: SrcReg, core: CoreId, priority: u8) {
         unsafe { init(src, Tos::from_core(core), priority) };
     }
-
-    /// Enable service request generation (`SRE = 1`) on `src`.
-    ///
-    /// # Safety
-    /// `src` must reference a configured TC3xx `SRC` register whose target vector
-    /// slot is populated in the target core's `BIV` table.
-    #[inline]
-    pub unsafe fn enable(src: SrcReg) {
-        let ptr = src.as_mut_ptr();
-        unsafe {
-            let cur = read_volatile(ptr) & !SRC_WRITE_ACTION_MASK;
-            write_volatile(ptr, cur | SRE_MASK);
-        }
-        dsync();
-        isync();
-    }
-
-    /// Disable service request generation (`SRE = 0`) on `src`.
-    ///
-    /// # Safety
-    /// `src` must reference a valid TC3xx `SRC` register.
-    #[inline]
-    pub unsafe fn disable(src: SrcReg) {
-        let ptr = src.as_mut_ptr();
-        unsafe {
-            let cur = read_volatile(ptr) & !SRC_WRITE_ACTION_MASK;
-            write_volatile(ptr, cur & !SRE_MASK);
-        }
-        dsync();
-        isync();
-    }
-
-    /// Trigger a software service request (`SETR = 1`) on `src`.
-    ///
-    /// # Safety
-    /// `src` must reference a valid TC3xx `SRC` register; if `SRE = 1` and global
-    /// interrupts are enabled on the target core, the registered ISR may execute
-    /// immediately.
-    #[inline]
-    pub unsafe fn set_request(src: SrcReg) {
-        let ptr = src.as_mut_ptr();
-        unsafe {
-            let cur = read_volatile(ptr) & !SRC_WRITE_ACTION_MASK;
-            write_volatile(ptr, cur | SETR_MASK);
-        }
-        dsync();
-        isync();
-    }
-
-    /// Clear a pending service request (`CLRR = 1`, `SWSCLR = 1`) on `src`.
-    ///
-    /// # Safety
-    /// `src` must reference a valid TC3xx `SRC` register.
-    #[inline]
-    pub unsafe fn clear_request(src: SrcReg) {
-        let ptr = src.as_mut_ptr();
-        unsafe {
-            let cur = read_volatile(ptr) & !SRC_WRITE_ACTION_MASK;
-            write_volatile(ptr, cur | CLRR_MASK | SWSCLR_MASK);
-        }
-        dsync();
-        isync();
-    }
-
-    /// Clear the interrupt trigger overflow flag (`IOVCLR = 1`) on `src`.
-    ///
-    /// # Safety
-    /// `src` must reference a valid TC3xx `SRC` register.
-    #[inline]
-    pub unsafe fn clear_overflow(src: SrcReg) {
-        let ptr = src.as_mut_ptr();
-        unsafe {
-            let cur = read_volatile(ptr) & !SRC_WRITE_ACTION_MASK;
-            write_volatile(ptr, cur | IOVCLR_MASK);
-        }
-        dsync();
-        isync();
-    }
-
-    /// Return `true` if `src` currently has a pending service request (`SRR == 1`).
-    ///
-    /// # Safety
-    /// `src` must reference a valid TC3xx `SRC` register.
-    #[inline]
-    pub unsafe fn is_pending(src: SrcReg) -> bool {
-        is_pending_raw(unsafe { read_volatile(src.as_ptr()) })
-    }
-
-    /// Return `true` if `src` is currently enabled (`SRE == 1`).
-    ///
-    /// # Safety
-    /// `src` must reference a valid TC3xx `SRC` register.
-    #[inline]
-    pub unsafe fn is_enabled(src: SrcReg) -> bool {
-        is_enabled_raw(unsafe { read_volatile(src.as_ptr()) })
-    }
 }
 
 /// AURIX TC4xx (`TC1.8`) Interrupt Router (`INT` / `SRC`) APIs.
@@ -367,12 +359,13 @@ pub mod tc3xx {
 /// Register addresses and bitfields match the Infineon AURIX TC4Dx User's
 /// Manual (4-bit `TOS` in bits `[15:12]` and 3-bit `VM` in bits `[18:16]`).
 pub mod tc4xx {
-    use core::ptr::{read_volatile, write_volatile};
+    use core::ptr::write_volatile;
 
-    use super::{
-        CLRR_MASK, IOVCLR_MASK, SETR_MASK, SRC_WRITE_ACTION_MASK, SRE_MASK, SRPN_MASK, SRR_MASK,
-        SWSCLR_MASK, SrcReg,
+    pub use super::src_ops::{
+        clear_overflow, clear_request, decode_priority, disable, enable, is_enabled,
+        is_enabled_raw, is_pending, is_pending_raw, set_request,
     };
+    use super::{CLRR_MASK, IOVCLR_MASK, SRE_MASK, SWSCLR_MASK, SrcReg};
     use crate::smp::CoreId;
     use crate::{dsync, isync};
 
@@ -467,12 +460,6 @@ pub mod tc4xx {
         val
     }
 
-    /// Decode `SRPN` (`0..=255`) from a raw TC4xx `SRC` register value.
-    #[inline(always)]
-    pub const fn decode_priority(raw: u32) -> u8 {
-        (raw & SRPN_MASK) as u8
-    }
-
     /// Decode `TOS` from a raw TC4xx `SRC` register value.
     #[inline(always)]
     pub const fn decode_tos(raw: u32) -> Option<Tos> {
@@ -483,18 +470,6 @@ pub mod tc4xx {
     #[inline(always)]
     pub const fn decode_vm(raw: u32) -> u8 {
         ((raw & VM_MASK) >> VM_SHIFT) as u8
-    }
-
-    /// Return `true` if `SRE` is set in a raw `SRC` register value.
-    #[inline(always)]
-    pub const fn is_enabled_raw(raw: u32) -> bool {
-        (raw & SRE_MASK) != 0
-    }
-
-    /// Return `true` if `SRR` (pending flag) is set in a raw `SRC` register value.
-    #[inline(always)]
-    pub const fn is_pending_raw(raw: u32) -> bool {
-        (raw & SRR_MASK) != 0
     }
 
     /// Initialize a TC4xx `SRC` node with `tos` and `priority` (targeting `VM0`),
@@ -529,102 +504,6 @@ pub mod tc4xx {
         }
         dsync();
         isync();
-    }
-
-    /// Enable service request generation (`SRE = 1`) on `src`.
-    ///
-    /// # Safety
-    /// `src` must reference a configured TC4xx `SRC` register whose target vector
-    /// slot is populated in the target core's `BIV` table.
-    #[inline]
-    pub unsafe fn enable(src: SrcReg) {
-        let ptr = src.as_mut_ptr();
-        unsafe {
-            let cur = read_volatile(ptr) & !SRC_WRITE_ACTION_MASK;
-            write_volatile(ptr, cur | SRE_MASK);
-        }
-        dsync();
-        isync();
-    }
-
-    /// Disable service request generation (`SRE = 0`) on `src`.
-    ///
-    /// # Safety
-    /// `src` must reference a valid TC4xx `SRC` register.
-    #[inline]
-    pub unsafe fn disable(src: SrcReg) {
-        let ptr = src.as_mut_ptr();
-        unsafe {
-            let cur = read_volatile(ptr) & !SRC_WRITE_ACTION_MASK;
-            write_volatile(ptr, cur & !SRE_MASK);
-        }
-        dsync();
-        isync();
-    }
-
-    /// Trigger a software service request (`SETR = 1`) on `src`.
-    ///
-    /// # Safety
-    /// `src` must reference a valid TC4xx `SRC` register; if `SRE = 1` and global
-    /// interrupts are enabled on the target core, the registered ISR may execute
-    /// immediately.
-    #[inline]
-    pub unsafe fn set_request(src: SrcReg) {
-        let ptr = src.as_mut_ptr();
-        unsafe {
-            let cur = read_volatile(ptr) & !SRC_WRITE_ACTION_MASK;
-            write_volatile(ptr, cur | SETR_MASK);
-        }
-        dsync();
-        isync();
-    }
-
-    /// Clear a pending service request (`CLRR = 1`, `SWSCLR = 1`) on `src`.
-    ///
-    /// # Safety
-    /// `src` must reference a valid TC4xx `SRC` register.
-    #[inline]
-    pub unsafe fn clear_request(src: SrcReg) {
-        let ptr = src.as_mut_ptr();
-        unsafe {
-            let cur = read_volatile(ptr) & !SRC_WRITE_ACTION_MASK;
-            write_volatile(ptr, cur | CLRR_MASK | SWSCLR_MASK);
-        }
-        dsync();
-        isync();
-    }
-
-    /// Clear the interrupt trigger overflow flag (`IOVCLR = 1`) on `src`.
-    ///
-    /// # Safety
-    /// `src` must reference a valid TC4xx `SRC` register.
-    #[inline]
-    pub unsafe fn clear_overflow(src: SrcReg) {
-        let ptr = src.as_mut_ptr();
-        unsafe {
-            let cur = read_volatile(ptr) & !SRC_WRITE_ACTION_MASK;
-            write_volatile(ptr, cur | IOVCLR_MASK);
-        }
-        dsync();
-        isync();
-    }
-
-    /// Return `true` if `src` currently has a pending service request (`SRR == 1`).
-    ///
-    /// # Safety
-    /// `src` must reference a valid TC4xx `SRC` register.
-    #[inline]
-    pub unsafe fn is_pending(src: SrcReg) -> bool {
-        is_pending_raw(unsafe { read_volatile(src.as_ptr()) })
-    }
-
-    /// Return `true` if `src` is currently enabled (`SRE == 1`).
-    ///
-    /// # Safety
-    /// `src` must reference a valid TC4xx `SRC` register.
-    #[inline]
-    pub unsafe fn is_enabled(src: SrcReg) -> bool {
-        is_enabled_raw(unsafe { read_volatile(src.as_ptr()) })
     }
 }
 
