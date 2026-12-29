@@ -120,8 +120,8 @@ cd rustauto-0.4.0-linux-x86_64
 ./scripts/install-toolchain.sh --link                  # Installs atomically to ~/.local/rustauto/toolchains/0.4.0 and links 'rustauto-0.4.0' + 'rustauto'
 # ./scripts/install-toolchain.sh --prefix /opt/rustauto --link
 
-# Add the active toolchain binaries to PATH and run offline health checks:
-export PATH="${HOME}/.local/rustauto/current/bin:${PATH}"
+# Add persistent rustauto-up and active toolchain binaries to PATH and run offline health checks:
+export PATH="${HOME}/.local/rustauto/bin:${HOME}/.local/rustauto/current/bin:${PATH}"
 rustauto-self-test --rustup-toolchain rustauto
 
 # Scaffold a turnkey #![no_std] TriCore project (includes rust-toolchain.toml, .cargo/config.toml with runner = "rustauto-runner", and VS Code settings):
@@ -129,15 +129,17 @@ cargo rustauto-new my-ecu-app --target tricore-tc162-unknown-none-eabi
 cd my-ecu-app
 cargo run --offline --release                          # Builds and executes the ELF on QEMU via rustauto-runner
 
-# Manage multiple qualified releases side by side (offline):
-./scripts/install-toolchain.sh --list                  # Show installed versions and active marker
-./scripts/install-toolchain.sh --verify                # Verify installed files against MANIFEST.sha256
-./scripts/install-toolchain.sh --activate 0.4.0        # Atomically switch active 'current' symlink & 'rustauto' link
-./scripts/install-toolchain.sh --rollback              # Restore the previously active release
-./scripts/install-toolchain.sh --uninstall 0.4.0       # Remove version directory and unlink 'rustauto-0.4.0'
+# Manage multiple qualified releases side by side after deleting the extracted archive (offline):
+rustauto-up list                                       # Show installed versions and active marker
+rustauto-up verify                                     # Verify installed files against MANIFEST.sha256
+rustauto-up activate 0.4.0                             # Atomically switch active 'current' symlink & 'rustauto' link
+rustauto-up rollback                                   # Restore the previously active release
+rustauto-up uninstall 0.4.0                            # Remove version directory and unlink 'rustauto-0.4.0'
+rustauto-up archive 0.4.0 --output rustauto-0.4.0.tar.gz # Export verifiable offline bundle (preserves BUILD_METADATA.txt & SBOM.spdx.json)
+rustauto-up install rustauto-0.4.0.tar.gz --link       # Verify & install offline bundle into RUSTAUTO_HOME
 ```
 
-See [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) for all six shipped CLIs (`rustauto-self-test`, `cargo-rustauto-new`, `rustauto-runner`, `cargo-rustauto-cov`, `rustauto-safety-check`, `rustauto-stack-analyzer`) and companion crates (`rustauto-cc`, `rustauto-bmhd`, `rustauto-profile`).
+See [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) for all seven shipped CLIs (`rustauto-up`, `rustauto-self-test`, `cargo-rustauto-new`, `rustauto-runner`, `cargo-rustauto-cov`, `rustauto-safety-check`, `rustauto-stack-analyzer`) and companion crates (`rustauto-cc`, `rustauto-bmhd`, `rustauto-profile`).
 
 ### 1. Host Verification (Offline)
 

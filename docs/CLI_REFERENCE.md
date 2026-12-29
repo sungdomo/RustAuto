@@ -1,11 +1,12 @@
 # RustAuto CLI & Companion Crate Reference
 
-Every self-contained RustAuto toolchain installation (`~/.local/rustauto/current` or a custom `--prefix <dir>`) ships six host developer CLIs in `<prefix>/bin/` and three companion crates in `<prefix>/share/rustauto/crates/`. All tools and examples below operate **100% offline** with zero external network dependencies.
+Every self-contained RustAuto toolchain installation (`~/.local/rustauto/current` or a custom `--prefix <dir>`) ships seven host developer CLIs in `<prefix>/bin/` (with `rustauto-up` also installed persistently at `${RUSTAUTO_HOME}/bin/rustauto-up`) and three companion crates in `<prefix>/share/rustauto/crates/`. All tools and examples below operate **100% offline** with zero external network dependencies.
 
 ## Shipped Host CLIs (`<prefix>/bin/`)
 
 | Binary | Cargo Subcommand | Purpose |
 | :--- | :--- | :--- |
+| `rustauto-up` | — | Persistent toolchain lifecycle manager (`list`, `activate`, `rollback`, `verify`, `uninstall`), project manifest runner (`which`, `run`), and offline bundle manager (`install`, `archive`) |
 | `rustauto-self-test` | — | Verify toolchain prefix binaries, sysroots, multilibs, `MANIFEST.sha256`, `SBOM.spdx.json`, and compile-link health |
 | `cargo-rustauto-new` | `cargo rustauto-new` | Offline project scaffolding for `nostd`, `std`, `c-ffi`, and `cmake-cpp` across all 10 targets and 3 board profiles |
 | `rustauto-runner` | `cargo run` (via `.cargo/config.toml`) | Execute TriCore & RH850 ELF32 images on QEMU, remote GDB, or external simulators |
@@ -13,10 +14,10 @@ Every self-contained RustAuto toolchain installation (`~/.local/rustauto/current
 | `rustauto-safety-check` | `RUSTC_WRAPPER` / compiler launcher | ISO 26262-8 compiler flag validator for `rustc`, `clang`, and `clang++` plus target-spec verification |
 | `rustauto-stack-analyzer` | — | Static worst-case stack, TriCore CSA frame, and call-graph analyzer for ELF32 binaries |
 
-Ensure `<prefix>/bin` is on `PATH` before running the commands below:
+Ensure `${RUSTAUTO_HOME}/bin` and `<prefix>/bin` are on `PATH` before running the commands below:
 
 ```bash
-export PATH="${HOME}/.local/rustauto/current/bin:${PATH}"
+export PATH="${HOME}/.local/rustauto/bin:${HOME}/.local/rustauto/current/bin:${PATH}"
 ```
 
 ---
@@ -78,7 +79,7 @@ rustauto-self-test --prefix /opt/rustauto --skip-compile-check --json
 
 ## 2. `cargo-rustauto-new`
 
-Offline project scaffolding CLI for all 10 RustAuto targets (6 `#![no_std]` + 4 `std`) and 3 board profiles (`qemu`, `silicon`, `ram-hil`). Generated projects include `.cargo/config.toml` (with `runner = "rustauto-runner"` for QEMU board mode), `rust-toolchain.toml`, `.vscode/settings.json`, and—for C/C++ templates—`.clangd` and `.clang-tidy` presets.
+Offline project scaffolding CLI for all 10 RustAuto targets (6 `#![no_std]` + 4 `std`) and 3 board profiles (`qemu`, `silicon`, `ram-hil`). Generated projects include `.cargo/config.toml` (with `runner = "rustauto-runner"` for QEMU board mode), `rust-toolchain.toml` (auto-pinned to `rustauto-<version>` when `BUILD_METADATA.txt` is present), `.vscode/settings.json`, `.vscode/tasks.json`, `.vscode/launch.json` (with `preLaunchTask` wiring), starter debugger configs (`debug.cmm`, `.gdbinit`, `debug.wsx`, `debug.xjrf`), and—for C/C++ templates—`.clangd`, `.clang-tidy`, and (for `cmake-cpp`) `CMakePresets.json`.
 
 ### Usage
 
@@ -97,9 +98,11 @@ cargo-rustauto-new <PATH> [OPTIONS]
 | `--board <MODE>` | Target board profile: `qemu`, `silicon`, or `ram-hil` (default: `qemu` for TriCore, `silicon` for RH850) |
 | `--cpu <CPU>` | Override CPU derivative (validated against target catalog) |
 | `--name <NAME>` | Override Cargo package / project name (default: `<PATH>` basename) |
-| `--prefix <DIR>` | RustAuto toolchain prefix containing `share/rustauto/` |
+| `--prefix <DIR>` | RustAuto toolchain prefix containing `share/rustauto/` (fails closed if directory does not exist) |
 | `--toolchain-dir <DIR>` | Alias for `--prefix` |
-| `--rustup-toolchain <NAME>` | Rustup toolchain name written into `.vscode/settings.json` (default: `rustauto`) |
+| `--allow-missing-prefix` | Allow scaffolding even when no installed RustAuto toolchain prefix is found |
+| `--rustup-toolchain <NAME>` | Rustup toolchain name written into `rust-toolchain.toml` and `.vscode/settings.json` (default: `rustauto-<version>` from `BUILD_METADATA.txt`, or `rustauto`) |
+| `--debuggers <LIST>` | Comma-separated starter debugger configs to emit: `trace32`, `gdb`, `ude`, `winidea`, `all`, or `none` (default: `all`) |
 | `--vendor-crates` | Copy bundled companion crates (e.g., `rustauto-cc`) into `<PATH>/vendor/` |
 | `--force` | Allow scaffolding into a non-empty directory and overwriting existing files |
 | `-h`, `--help` | Print help message and exit `0` |
@@ -155,8 +158,9 @@ cargo run --offline --release [-- [OPTIONS]]
 | `--gdb-target <H:P>` | Remote GDB server address for `--backend gdb` |
 | `--gdb-bin <PATH>` | GDB executable path or name for `--backend gdb` |
 | `--gdb-mode <MODE>` | GDB execution mode: `batch` (default) or `interactive` |
+| `--gdb-stream` | Use GDB-MI memory reads/writes for `_SEGGER_RTT` console streaming in `--backend gdb` |
 | `--sim-cmd <TEMPLATE>` | External simulator command template for `--backend external` (placeholders: `{elf}`, `{cpu}`, `{halt_symbol}`, `{timeout_ms}`) |
-| `-q`, `--quiet` | Suppress streaming target `_SEGGER_RTT` console output (print only the `d2` summary) |
+| `-q`, `--quiet` | Suppress target `_SEGGER_RTT` console output (print only the summary) |
 | `--no-console` | Alias for `--quiet` |
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |
@@ -337,15 +341,24 @@ rustauto-safety-check <rustc|clang|clang++> <compiler-args...>
 
 ### Offline Examples
 
+Release builds on `#![no_std]` safety targets require `overflow-checks = true` in `[profile.release]` (or `-C overflow-checks=yes`), `--remap-path-prefix`, and `-Z emit-stack-sizes`. Projects scaffolded with `cargo rustauto-new` (and the bundled `examples/cargo-nostd-demo` / `examples/cargo-c-ffi-demo` demos) preconfigure these flags in `Cargo.toml` and `.cargo/config.toml`.
+
 ```bash
-# Enforce ISO 26262-8 release safety flags during a Cargo build and emit an audit manifest
+# Enforce ISO 26262-8 release safety flags in a project preconfigured by `cargo rustauto-new`
+RUSTC_WRAPPER=rustauto-safety-check \
+RUSTAUTO_SAFETY_PROFILE=release \
+RUSTAUTO_AUDIT_MANIFEST=target/safety-audit.json \
+  cargo build --offline --release --target tricore-tc18-unknown-none-eabi
+
+# Or pass mandatory release flags explicitly via RUSTFLAGS for an unconfigured project
+RUSTFLAGS="-C overflow-checks=yes --remap-path-prefix=$(pwd)=/src -Z emit-stack-sizes" \
 RUSTC_WRAPPER=rustauto-safety-check \
 RUSTAUTO_SAFETY_PROFILE=release \
 RUSTAUTO_AUDIT_MANIFEST=target/safety-audit.json \
   cargo build --offline --release --target tricore-tc18-unknown-none-eabi
 
 # Wrap a standalone Clang invocation directly
-rustauto-safety-check clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -ffreestanding -c driver.c -o driver.o
+rustauto-safety-check clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -ffreestanding -fstack-size-section -ffile-prefix-map=$(pwd)=/src -c driver.c -o driver.o
 ```
 
 ---
@@ -380,6 +393,42 @@ rustauto-stack-analyzer <elf32> [OPTIONS]
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |
 
+### JSON Configuration Manifest (`--config <file.json>`)
+
+The JSON manifest root must be an object containing any subset of the seven supported keys below. Unknown keys and type mismatches are rejected with exit code `1`.
+
+| Key | JSON Type | Description | CLI / ELF Precedence |
+| :--- | :--- | :--- | :--- |
+| `entries` | `string[]` | Entry-point symbol names to analyze | Merged with repeatable `--entry <sym>` flags |
+| `isrs` | `{"symbol": string, "priority": u32}[]` | Interrupt service routines and numeric preemption priorities | Merged with repeatable `--isr <sym>:<prio>` flags |
+| `indirect_calls` | `{"<caller>[@offset]": string[]}` | Allowed target callees for indirect call sites (optional `@offset` in decimal or `0x` hex) | Merged with `--indirect-calls <file>` |
+| `stack_overrides` | `{"<symbol>": u64}` | Manual worst-case frame size in bytes (e.g., for hand-written assembly or dynamic `alloca`) | Config-only override; takes precedence over `.stack_sizes` and disassembly |
+| `max_stack` | `u64 \| null` | Maximum allowed stack usage in bytes | Overridden by `--max-stack`; overrides ELF `.stack` / `__STACK_BEGIN`..`__STACK_END` budget |
+| `max_csa` | `u64 \| null` | Maximum allowed TriCore CSA frames | Overridden by `--max-csa`; overrides ELF `.csa` / `__CSA_BEGIN`..`__CSA_END` budget |
+| `strict` | `boolean` | Fail on recursion, unresolved indirect calls, unknown frames, or dynamic stack allocations | Overridden by `--strict` or `--no-strict` |
+
+Example `stack-budget.json`:
+
+```json
+{
+  "entries": ["_start", "main_loop"],
+  "isrs": [
+    { "symbol": "can_rx_isr", "priority": 10 },
+    { "symbol": "timer_isr", "priority": 20 }
+  ],
+  "indirect_calls": {
+    "dispatch_cmd": ["handler_a", "handler_b"],
+    "driver_poll@0x14": ["can_poll"]
+  },
+  "stack_overrides": {
+    "asm_context_switch": 64
+  },
+  "max_stack": 2048,
+  "max_csa": 16,
+  "strict": true
+}
+```
+
 ### Exit Codes
 
 | Code | Meaning |
@@ -404,6 +453,75 @@ rustauto-stack-analyzer target/tricore-tc162-unknown-none-eabi/release/my-ecu-ap
 
 # Analyze using a JSON configuration manifest and emit machine-readable JSON
 rustauto-stack-analyzer app.elf --config stack-budget.json --json
+```
+
+---
+
+## 7. `rustauto-up`
+
+Native, zero-dependency RustAuto toolchain manager installed persistently at `${RUSTAUTO_HOME}/bin/rustauto-up` (default `~/.local/rustauto/bin/rustauto-up`) and staged inside each versioned prefix at `<prefix>/bin/rustauto-up`. Operates completely offline after the extracted release archive has been deleted.
+
+### Usage
+
+```bash
+rustauto-up [--home <dir>] <command> [options]
+```
+
+### Subcommands
+
+| Subcommand | Description |
+| :--- | :--- |
+| `list` | List installed toolchains under `${RUSTAUTO_HOME}/toolchains/` and mark the active `current` version |
+| `activate <version> [--link [name]]` | Atomically swap `${RUSTAUTO_HOME}/current` to `toolchains/<version>`, record `previous`, and update `rustup` links |
+| `rollback` | Atomically restore the previously active version recorded in `${RUSTAUTO_HOME}/previous` |
+| `verify [version \| --prefix <dir>]` | Verify `MANIFEST.sha256` checksums in pure Rust (parallel SHA-256) for `<version>`, `--prefix <dir>`, or the active toolchain |
+| `uninstall <version>` | Remove `${RUSTAUTO_HOME}/toolchains/<version>`, unlink `rustauto-<version>` in `rustup`, and clear stale `current`/`previous` pointers without removing `${RUSTAUTO_HOME}/bin/rustauto-up` |
+| `which [--toolchain <ver>] <tool>` | Print the resolved path to `<tool>` in the pinned or active toolchain |
+| `run [--toolchain <ver>] <tool> [args...]` | Execute `<tool>` from the pinned or active toolchain with its `bin/` prepended to `PATH` and `RUSTAUTO_TOOLCHAIN_DIR` set |
+| `install <archive-or-dir> [--version <ver>] [--prefix <dir>] [--link [name]]` | Verify `MANIFEST.sha256` before modifying any target prefix, atomically install a `.tar.gz`/`.tgz` or extracted archive directory, and update `${RUSTAUTO_HOME}/bin/rustauto-up` |
+| `archive [version] --output <path>` | Export an installed version as a verifiable offline `.tar.gz` bundle preserving `BUILD_METADATA.txt`, `SBOM.spdx.json`, and a freshly generated `MANIFEST.sha256` |
+
+### Project Manifest Resolution (`which` and `run`)
+
+When `--toolchain <ver>` is omitted, `rustauto-up which` and `rustauto-up run` walk ancestor directories from the current working directory using the following precedence:
+
+1. `rustauto.toml`: reads `version = "<ver>"` (either top-level or under `[toolchain]`).
+2. `rust-toolchain.toml`: reads `channel = "rustauto-<ver>"` under `[toolchain]` (strips the `rustauto-` prefix).
+3. Active `${RUSTAUTO_HOME}/current` symlink fallback.
+
+### Environment Variables
+
+| Variable | Description |
+| :--- | :--- |
+| `RUSTAUTO_HOME` | Root directory for managed toolchains, `bin/rustauto-up`, `current`, and `previous` (default: `${HOME}/.local/rustauto`) |
+
+### Exit Codes
+
+| Code | Meaning |
+| :---: | :--- |
+| `0` | Command succeeded (or `--help` / `--version` displayed; `run` forwards the child exit code) |
+| `1` | Verification, filesystem, manifest, or `rustup` error |
+| `2` | Invalid command-line arguments |
+
+### Offline Examples
+
+```bash
+# Inspect and verify installed releases after deleting the release tarball
+rustauto-up list
+rustauto-up verify
+
+# Switch versions or roll back atomically
+rustauto-up activate 0.4.0
+rustauto-up rollback
+
+# Resolve or execute tools according to project rustauto.toml / rust-toolchain.toml
+rustauto-up which clang
+rustauto-up run rustc --version
+rustauto-up run --toolchain 0.4.0 rustauto-stack-analyzer app.elf --strict
+
+# Export an offline bundle and reinstall it on an air-gapped machine
+rustauto-up archive 0.4.0 --output /mnt/usb/rustauto-0.4.0-offline.tar.gz
+rustauto-up install /mnt/usb/rustauto-0.4.0-offline.tar.gz --link
 ```
 
 ---

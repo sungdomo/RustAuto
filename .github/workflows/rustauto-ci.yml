@@ -267,7 +267,7 @@ jobs:
       - name: Package Base Release & Self-Contained Toolchain Archives
         run: |
           make -j"$(nproc)" LLC=build/llvm-rustc/bin/llc \
-               build-safety-tools package-release package-toolchain test-package-standalone
+               build-safety-tools package-release package-toolchain
 
       - name: Clean-Room Binary Tarball Install & Smoke Test
         run: |

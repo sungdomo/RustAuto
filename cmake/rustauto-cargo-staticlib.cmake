@@ -20,6 +20,8 @@
 
 include_guard()
 
+include("${CMAKE_CURRENT_LIST_DIR}/rustauto-common.cmake")
+
 set(_RUSTAUTO_CARGO_BUILD_SCRIPT "${CMAKE_CURRENT_LIST_DIR}/rustauto-cargo-build.cmake")
 
 function(rustauto_resolve_rust_target OUT_VAR)
@@ -103,170 +105,112 @@ function(rustauto_resolve_rust_target OUT_VAR)
   set("${OUT_VAR}" "${_triple}" PARENT_SCOPE)
 endfunction()
 
-function(_rustauto_find_rustc OUT_VAR)
-  if(DEFINED RUSTAUTO_RUSTC AND NOT "${RUSTAUTO_RUSTC}" STREQUAL "")
-    if(NOT EXISTS "${RUSTAUTO_RUSTC}" OR IS_DIRECTORY "${RUSTAUTO_RUSTC}")
-      message(FATAL_ERROR
-        "Invalid RUSTAUTO_RUSTC='${RUSTAUTO_RUSTC}': file does not exist. "
-        "Point -DRUSTAUTO_RUSTC to the RustAuto toolchain's rustc binary."
-      )
-    endif()
-    set("${OUT_VAR}" "${RUSTAUTO_RUSTC}" PARENT_SCOPE)
-    return()
-  endif()
+function(_rustauto_find_tool OUT_VAR)
+  set(options CHECK_DIRECT_PATHS ALLOW_PATH_FALLBACK)
+  set(oneValueArgs
+    CACHE_VAR
+    EXECUTABLE
+    DOC
+    INVALID_CACHE_HINT
+    INVALID_ENV_HINT
+    INVALID_ENV_DIR_HINT
+    NOT_FOUND_MESSAGE
+  )
+  cmake_parse_arguments(_rft "${options}" "${oneValueArgs}" "" ${ARGN})
 
-  if(DEFINED ENV{RUSTAUTO_RUSTC} AND NOT "$ENV{RUSTAUTO_RUSTC}" STREQUAL "")
-    set(_env_rustc "$ENV{RUSTAUTO_RUSTC}")
-    if(EXISTS "${_env_rustc}" AND NOT IS_DIRECTORY "${_env_rustc}")
-      get_filename_component(_env_abs "${_env_rustc}" ABSOLUTE)
-      set(RUSTAUTO_RUSTC "${_env_abs}" CACHE FILEPATH "RustAuto rustc compiler")
-      set("${OUT_VAR}" "${_env_abs}" PARENT_SCOPE)
-      return()
-    elseif(IS_DIRECTORY "${_env_rustc}")
-      set(_env_cand "${_env_rustc}/rustc")
-      if(EXISTS "${_env_cand}" AND NOT IS_DIRECTORY "${_env_cand}")
-        get_filename_component(_env_abs "${_env_cand}" ABSOLUTE)
-        set(RUSTAUTO_RUSTC "${_env_abs}" CACHE FILEPATH "RustAuto rustc compiler")
-        set("${OUT_VAR}" "${_env_abs}" PARENT_SCOPE)
-        return()
-      endif()
-      message(FATAL_ERROR
-        "Invalid ENV{RUSTAUTO_RUSTC}='${_env_rustc}': directory does not contain 'rustc'. "
-        "Point RUSTAUTO_RUSTC to the RustAuto toolchain's rustc binary or bin directory."
-      )
-    else()
-      message(FATAL_ERROR
-        "Invalid ENV{RUSTAUTO_RUSTC}='${_env_rustc}': path does not exist. "
-        "Point RUSTAUTO_RUSTC or -DRUSTAUTO_RUSTC to the RustAuto toolchain's rustc binary."
-      )
-    endif()
-  endif()
-
-  if(DEFINED RUSTAUTO_TOOLCHAIN_DIR AND NOT "${RUSTAUTO_TOOLCHAIN_DIR}" STREQUAL "")
-    set(_cand "${RUSTAUTO_TOOLCHAIN_DIR}/bin/rustc")
-    if(EXISTS "${_cand}" AND NOT IS_DIRECTORY "${_cand}")
-      set(RUSTAUTO_RUSTC "${_cand}" CACHE FILEPATH "RustAuto rustc compiler")
-      set("${OUT_VAR}" "${_cand}" PARENT_SCOPE)
-      return()
-    endif()
+  if(_rft_UNPARSED_ARGUMENTS)
     message(FATAL_ERROR
-      "RustAuto rustc not found at '${_cand}'. "
-      "Ensure RUSTAUTO_TOOLCHAIN_DIR='${RUSTAUTO_TOOLCHAIN_DIR}' contains a staged RustAuto toolchain "
-      "or set -DRUSTAUTO_RUSTC=/path/to/rustc."
+      "_rustauto_find_tool(): unexpected argument(s): ${_rft_UNPARSED_ARGUMENTS}"
+    )
+  endif()
+  if(_rft_KEYWORDS_MISSING_VALUES)
+    message(FATAL_ERROR
+      "_rustauto_find_tool(): missing value(s) for keyword(s): ${_rft_KEYWORDS_MISSING_VALUES}"
     )
   endif()
 
-  message(FATAL_ERROR
-    "Could not locate RustAuto rustc: RUSTAUTO_TOOLCHAIN_DIR is not set and RUSTAUTO_RUSTC was not provided. "
-    "Set -DRUSTAUTO_TOOLCHAIN_DIR=/path/to/toolchain or -DRUSTAUTO_RUSTC=/path/to/rustc (or export RUSTAUTO_RUSTC)."
-  )
-endfunction()
+  set(_rft_var "${_rft_CACHE_VAR}")
+  set(_rft_exe "${_rft_EXECUTABLE}")
 
-function(_rustauto_find_cargo OUT_VAR)
-  if(DEFINED RUSTAUTO_CARGO AND NOT "${RUSTAUTO_CARGO}" STREQUAL "")
-    if(NOT EXISTS "${RUSTAUTO_CARGO}" OR IS_DIRECTORY "${RUSTAUTO_CARGO}")
-      message(FATAL_ERROR
-        "Invalid RUSTAUTO_CARGO='${RUSTAUTO_CARGO}': file does not exist."
-      )
+  if(DEFINED ${_rft_var} AND NOT "${${_rft_var}}" STREQUAL "")
+    set(_rft_val "${${_rft_var}}")
+    if(NOT EXISTS "${_rft_val}" OR IS_DIRECTORY "${_rft_val}")
+      set(_rft_msg "Invalid ${_rft_var}='${_rft_val}': file does not exist.")
+      if(_rft_INVALID_CACHE_HINT)
+        string(APPEND _rft_msg " ${_rft_INVALID_CACHE_HINT}")
+      endif()
+      message(FATAL_ERROR "${_rft_msg}")
     endif()
-    set("${OUT_VAR}" "${RUSTAUTO_CARGO}" PARENT_SCOPE)
+    set("${OUT_VAR}" "${_rft_val}" PARENT_SCOPE)
     return()
   endif()
 
-  set(_hints "")
-  if(DEFINED ENV{RUSTAUTO_CARGO} AND NOT "$ENV{RUSTAUTO_CARGO}" STREQUAL "")
-    set(_env_cargo "$ENV{RUSTAUTO_CARGO}")
-    if(EXISTS "${_env_cargo}" AND NOT IS_DIRECTORY "${_env_cargo}")
-      get_filename_component(_env_abs "${_env_cargo}" ABSOLUTE)
-      set(RUSTAUTO_CARGO "${_env_abs}" CACHE FILEPATH "RustAuto cargo driver")
-      set("${OUT_VAR}" "${_env_abs}" PARENT_SCOPE)
+  set(_rft_hints "")
+  if(DEFINED ENV{${_rft_var}} AND NOT "$ENV{${_rft_var}}" STREQUAL "")
+    set(_rft_env "$ENV{${_rft_var}}")
+    if(EXISTS "${_rft_env}" AND NOT IS_DIRECTORY "${_rft_env}")
+      get_filename_component(_rft_abs "${_rft_env}" ABSOLUTE)
+      set("${_rft_var}" "${_rft_abs}" CACHE FILEPATH "${_rft_DOC}")
+      set("${OUT_VAR}" "${_rft_abs}" PARENT_SCOPE)
       return()
-    elseif(IS_DIRECTORY "${_env_cargo}")
-      set(_env_cand "${_env_cargo}/cargo")
-      if(EXISTS "${_env_cand}" AND NOT IS_DIRECTORY "${_env_cand}")
-        get_filename_component(_env_abs "${_env_cand}" ABSOLUTE)
-        set(RUSTAUTO_CARGO "${_env_abs}" CACHE FILEPATH "RustAuto cargo driver")
-        set("${OUT_VAR}" "${_env_abs}" PARENT_SCOPE)
+    elseif(IS_DIRECTORY "${_rft_env}")
+      if(_rft_CHECK_DIRECT_PATHS)
+        set(_rft_env_cand "${_rft_env}/${_rft_exe}")
+        if(EXISTS "${_rft_env_cand}" AND NOT IS_DIRECTORY "${_rft_env_cand}")
+          get_filename_component(_rft_abs "${_rft_env_cand}" ABSOLUTE)
+          set("${_rft_var}" "${_rft_abs}" CACHE FILEPATH "${_rft_DOC}")
+          set("${OUT_VAR}" "${_rft_abs}" PARENT_SCOPE)
+          return()
+        endif()
+        if(NOT _rft_ALLOW_PATH_FALLBACK)
+          set(_rft_msg "Invalid ENV{${_rft_var}}='${_rft_env}': directory does not contain '${_rft_exe}'.")
+          if(_rft_INVALID_ENV_DIR_HINT)
+            string(APPEND _rft_msg " ${_rft_INVALID_ENV_DIR_HINT}")
+          endif()
+          message(FATAL_ERROR "${_rft_msg}")
+        endif()
+      endif()
+      list(APPEND _rft_hints "${_rft_env}")
+    else()
+      set(_rft_msg "Invalid ENV{${_rft_var}}='${_rft_env}': path does not exist.")
+      if(_rft_INVALID_ENV_HINT)
+        string(APPEND _rft_msg " ${_rft_INVALID_ENV_HINT}")
+      endif()
+      message(FATAL_ERROR "${_rft_msg}")
+    endif()
+  endif()
+
+  if(DEFINED RUSTAUTO_TOOLCHAIN_DIR AND NOT "${RUSTAUTO_TOOLCHAIN_DIR}" STREQUAL "")
+    if(_rft_CHECK_DIRECT_PATHS)
+      set(_rft_cand "${RUSTAUTO_TOOLCHAIN_DIR}/bin/${_rft_exe}")
+      if(EXISTS "${_rft_cand}" AND NOT IS_DIRECTORY "${_rft_cand}")
+        set("${_rft_var}" "${_rft_cand}" CACHE FILEPATH "${_rft_DOC}")
+        set("${OUT_VAR}" "${_rft_cand}" PARENT_SCOPE)
         return()
       endif()
-      list(APPEND _hints "${_env_cargo}")
+      if(NOT _rft_ALLOW_PATH_FALLBACK)
+        message(FATAL_ERROR
+          "RustAuto ${_rft_exe} not found at '${_rft_cand}'. "
+          "Ensure RUSTAUTO_TOOLCHAIN_DIR='${RUSTAUTO_TOOLCHAIN_DIR}' contains a staged RustAuto toolchain "
+          "or set -D${_rft_var}=/path/to/${_rft_exe}."
+        )
+      endif()
     else()
-      message(FATAL_ERROR
-        "Invalid ENV{RUSTAUTO_CARGO}='${_env_cargo}': path does not exist. "
-        "Install cargo or set -DRUSTAUTO_CARGO=/path/to/cargo."
-      )
+      list(APPEND _rft_hints "${RUSTAUTO_TOOLCHAIN_DIR}/bin")
     endif()
   endif()
 
-  if(DEFINED RUSTAUTO_TOOLCHAIN_DIR AND NOT "${RUSTAUTO_TOOLCHAIN_DIR}" STREQUAL "")
-    set(_cand "${RUSTAUTO_TOOLCHAIN_DIR}/bin/cargo")
-    if(EXISTS "${_cand}" AND NOT IS_DIRECTORY "${_cand}")
-      set(RUSTAUTO_CARGO "${_cand}" CACHE FILEPATH "RustAuto cargo driver")
-      set("${OUT_VAR}" "${_cand}" PARENT_SCOPE)
+  if(_rft_ALLOW_PATH_FALLBACK)
+    set(_rft_found_var "_found_${_rft_exe}")
+    find_program("${_rft_found_var}" NAMES "${_rft_exe}" HINTS ${_rft_hints})
+    if(${_rft_found_var})
+      set("${_rft_var}" "${${_rft_found_var}}" CACHE FILEPATH "${_rft_DOC}")
+      set("${OUT_VAR}" "${${_rft_found_var}}" PARENT_SCOPE)
       return()
     endif()
   endif()
 
-  find_program(_found_cargo NAMES cargo HINTS ${_hints})
-  if(_found_cargo)
-    set(RUSTAUTO_CARGO "${_found_cargo}" CACHE FILEPATH "RustAuto cargo driver")
-    set("${OUT_VAR}" "${_found_cargo}" PARENT_SCOPE)
-    return()
-  endif()
-
-  message(FATAL_ERROR
-    "cargo not found. Install cargo or set -DRUSTAUTO_CARGO=/path/to/cargo (or export RUSTAUTO_CARGO)."
-  )
-endfunction()
-
-function(_rustauto_find_cbindgen OUT_VAR)
-  if(DEFINED RUSTAUTO_CBINDGEN AND NOT "${RUSTAUTO_CBINDGEN}" STREQUAL "")
-    if(NOT EXISTS "${RUSTAUTO_CBINDGEN}" OR IS_DIRECTORY "${RUSTAUTO_CBINDGEN}")
-      message(FATAL_ERROR
-        "Invalid RUSTAUTO_CBINDGEN='${RUSTAUTO_CBINDGEN}': file does not exist. "
-        "Install cbindgen ('cargo install cbindgen') or set -DRUSTAUTO_CBINDGEN=/path/to/cbindgen."
-      )
-    endif()
-    set("${OUT_VAR}" "${RUSTAUTO_CBINDGEN}" PARENT_SCOPE)
-    return()
-  endif()
-
-  set(_hints "")
-  if(DEFINED ENV{RUSTAUTO_CBINDGEN} AND NOT "$ENV{RUSTAUTO_CBINDGEN}" STREQUAL "")
-    set(_env_cb "$ENV{RUSTAUTO_CBINDGEN}")
-    if(EXISTS "${_env_cb}" AND NOT IS_DIRECTORY "${_env_cb}")
-      get_filename_component(_env_abs "${_env_cb}" ABSOLUTE)
-      set(RUSTAUTO_CBINDGEN "${_env_abs}" CACHE FILEPATH "cbindgen header generator")
-      set("${OUT_VAR}" "${_env_abs}" PARENT_SCOPE)
-      return()
-    elseif(IS_DIRECTORY "${_env_cb}")
-      list(APPEND _hints "${_env_cb}")
-    else()
-      message(FATAL_ERROR
-        "Invalid ENV{RUSTAUTO_CBINDGEN}='${_env_cb}': path does not exist. "
-        "Install cbindgen or set -DRUSTAUTO_CBINDGEN=/path/to/cbindgen."
-      )
-    endif()
-  endif()
-
-  if(DEFINED RUSTAUTO_TOOLCHAIN_DIR AND NOT "${RUSTAUTO_TOOLCHAIN_DIR}" STREQUAL "")
-    list(APPEND _hints "${RUSTAUTO_TOOLCHAIN_DIR}/bin")
-  endif()
-
-  find_program(_found_cbindgen
-    NAMES cbindgen
-    HINTS ${_hints}
-  )
-  if(NOT _found_cbindgen)
-    message(FATAL_ERROR
-      "cbindgen not found, but HEADER generation was requested in rustauto_add_rust_staticlib(). "
-      "Install cbindgen ('cargo install cbindgen') or set -DRUSTAUTO_CBINDGEN=/path/to/cbindgen "
-      "(or export RUSTAUTO_CBINDGEN)."
-    )
-  endif()
-
-  set(RUSTAUTO_CBINDGEN "${_found_cbindgen}" CACHE FILEPATH "cbindgen header generator")
-  set("${OUT_VAR}" "${_found_cbindgen}" PARENT_SCOPE)
+  message(FATAL_ERROR "${_rft_NOT_FOUND_MESSAGE}")
 endfunction()
 
 function(rustauto_add_rust_staticlib TARGET_NAME)
@@ -362,7 +306,16 @@ function(rustauto_add_rust_staticlib TARGET_NAME)
     endif()
   endif()
 
-  _rustauto_find_rustc(_ra_rustc)
+  _rustauto_find_tool(_ra_rustc
+    CACHE_VAR RUSTAUTO_RUSTC
+    EXECUTABLE rustc
+    DOC "RustAuto rustc compiler"
+    CHECK_DIRECT_PATHS
+    INVALID_CACHE_HINT "Point -DRUSTAUTO_RUSTC to the RustAuto toolchain's rustc binary."
+    INVALID_ENV_HINT "Point RUSTAUTO_RUSTC or -DRUSTAUTO_RUSTC to the RustAuto toolchain's rustc binary."
+    INVALID_ENV_DIR_HINT "Point RUSTAUTO_RUSTC to the RustAuto toolchain's rustc binary or bin directory."
+    NOT_FOUND_MESSAGE "Could not locate RustAuto rustc: RUSTAUTO_TOOLCHAIN_DIR is not set and RUSTAUTO_RUSTC was not provided. Set -DRUSTAUTO_TOOLCHAIN_DIR=/path/to/toolchain or -DRUSTAUTO_RUSTC=/path/to/rustc (or export RUSTAUTO_RUSTC)."
+  )
 
   if(RARS_CRATE_NAME)
     set(_crate_name "${RARS_CRATE_NAME}")
@@ -384,16 +337,60 @@ function(rustauto_add_rust_staticlib TARGET_NAME)
   file(MAKE_DIRECTORY "${_out_dir}")
   file(MAKE_DIRECTORY "${_include_dir}")
 
+  rustauto_resolve_safety_check(
+    _ra_safety_check_enabled
+    _ra_safety_check_explicit
+    _ra_safety_check_source
+  )
+  set(_ra_safety_check "")
+  if(_ra_safety_check_enabled
+     AND DEFINED RUSTAUTO_TOOLCHAIN_DIR
+     AND NOT "${RUSTAUTO_TOOLCHAIN_DIR}" STREQUAL "")
+    set(_ra_safety_check_cand "${RUSTAUTO_TOOLCHAIN_DIR}/bin/rustauto-safety-check")
+    if(EXISTS "${_ra_safety_check_cand}" AND NOT IS_DIRECTORY "${_ra_safety_check_cand}")
+      set(_ra_safety_check "${_ra_safety_check_cand}")
+    elseif(_ra_safety_check_explicit)
+      message(FATAL_ERROR
+        "Safety-check enforcement was explicitly enabled via ${_ra_safety_check_source}, "
+        "but required launcher binary '${_ra_safety_check_cand}' was not found. "
+        "Install 'rustauto-safety-check' into '${RUSTAUTO_TOOLCHAIN_DIR}/bin' or pass "
+        "-DRUSTAUTO_SAFETY_CHECK=OFF (or RUSTAUTO_SAFETY_CHECK=0) to opt out."
+      )
+    endif()
+  endif()
+
   set(_has_explicit_target_cpu FALSE)
+  set(_has_explicit_emit_stack_sizes FALSE)
+  set(_has_explicit_remap_path_prefix FALSE)
+  set(_prev_flag "")
   foreach(_flag IN LISTS RARS_RUSTFLAGS)
     if(_flag MATCHES "(^|[[:space:]]|-C)target-cpu=")
       set(_has_explicit_target_cpu TRUE)
     endif()
+    if(_flag MATCHES "(^|[ \t\r\n])-Z[ \t\r\n]*emit(-|_)stack(-|_)sizes($|[ \t\r\n])"
+       OR (_prev_flag STREQUAL "-Z" AND _flag MATCHES "^emit(-|_)stack(-|_)sizes$"))
+      set(_has_explicit_emit_stack_sizes TRUE)
+    endif()
+    if(_flag MATCHES "(^|[ \t\r\n])--remap-path-prefix(=|$|[ \t\r\n])")
+      set(_has_explicit_remap_path_prefix TRUE)
+    endif()
+    set(_prev_flag "${_flag}")
   endforeach()
 
   set(_ra_target_cpu "")
   if(DEFINED RUSTAUTO_CPU AND NOT "${RUSTAUTO_CPU}" STREQUAL "" AND NOT _has_explicit_target_cpu)
     set(_ra_target_cpu "${RUSTAUTO_CPU}")
+  endif()
+
+  if(NOT _has_explicit_emit_stack_sizes)
+    set(_ra_emit_stack_sizes "ON")
+  else()
+    set(_ra_emit_stack_sizes "OFF")
+  endif()
+
+  set(_ra_remap_path_prefix "")
+  if(CMAKE_SOURCE_DIR AND NOT _has_explicit_remap_path_prefix)
+    set(_ra_remap_path_prefix "${CMAKE_SOURCE_DIR}=/src")
   endif()
 
   set(_helper_rustflags "")
@@ -404,11 +401,54 @@ function(rustauto_add_rust_staticlib TARGET_NAME)
     list(APPEND _helper_rustflags ${RARS_RUSTFLAGS})
   endif()
 
+  set(_ra_cbindgen "")
+  set(_header_path "")
+  set(_cb_cfg "")
+  if(RARS_HEADER)
+    _rustauto_find_tool(_ra_cbindgen
+      CACHE_VAR RUSTAUTO_CBINDGEN
+      EXECUTABLE cbindgen
+      DOC "cbindgen header generator"
+      ALLOW_PATH_FALLBACK
+      INVALID_CACHE_HINT "Install cbindgen ('cargo install cbindgen') or set -DRUSTAUTO_CBINDGEN=/path/to/cbindgen."
+      INVALID_ENV_HINT "Install cbindgen or set -DRUSTAUTO_CBINDGEN=/path/to/cbindgen."
+      NOT_FOUND_MESSAGE "cbindgen not found, but HEADER generation was requested in rustauto_add_rust_staticlib(). Install cbindgen ('cargo install cbindgen') or set -DRUSTAUTO_CBINDGEN=/path/to/cbindgen (or export RUSTAUTO_CBINDGEN)."
+    )
+
+    if(IS_ABSOLUTE "${RARS_HEADER}")
+      set(_header_path "${RARS_HEADER}")
+      get_filename_component(_header_dir "${_header_path}" DIRECTORY)
+      file(MAKE_DIRECTORY "${_header_dir}")
+      set(_include_dir "${_header_dir}")
+    else()
+      set(_header_path "${_include_dir}/${RARS_HEADER}")
+      get_filename_component(_header_parent "${_header_path}" DIRECTORY)
+      file(MAKE_DIRECTORY "${_header_parent}")
+    endif()
+
+    if(RARS_CBINDGEN_CONFIG)
+      get_filename_component(_cb_cfg "${RARS_CBINDGEN_CONFIG}" ABSOLUTE)
+      if(NOT EXISTS "${_cb_cfg}")
+        message(FATAL_ERROR
+          "rustauto_add_rust_staticlib(${TARGET_NAME}): CBINDGEN_CONFIG not found at '${_cb_cfg}'."
+        )
+      endif()
+    endif()
+  endif()
+
   set(_build_depends ${RARS_DEPENDS})
   string(TOUPPER "${CMAKE_BUILD_TYPE}" _build_type_upper)
 
   if(_has_cargo)
-    _rustauto_find_cargo(_ra_cargo)
+    _rustauto_find_tool(_ra_cargo
+      CACHE_VAR RUSTAUTO_CARGO
+      EXECUTABLE cargo
+      DOC "RustAuto cargo driver"
+      CHECK_DIRECT_PATHS
+      ALLOW_PATH_FALLBACK
+      INVALID_ENV_HINT "Install cargo or set -DRUSTAUTO_CARGO=/path/to/cargo."
+      NOT_FOUND_MESSAGE "cargo not found. Install cargo or set -DRUSTAUTO_CARGO=/path/to/cargo (or export RUSTAUTO_CARGO)."
+    )
 
     if(RARS_MANIFEST_PATH)
       get_filename_component(_manifest "${RARS_MANIFEST_PATH}" ABSOLUTE)
@@ -424,12 +464,26 @@ function(rustauto_add_rust_staticlib TARGET_NAME)
       )
     endif()
 
+    set(_ra_opt_level "")
+    set(_ra_overflow_checks "")
+    set(_ra_panic "")
     if(RARS_PROFILE)
       set(_profile "${RARS_PROFILE}")
     elseif("${_build_type_upper}" STREQUAL "" OR "${_build_type_upper}" STREQUAL "DEBUG")
       set(_profile "dev")
+      set(_ra_opt_level "0")
+      set(_ra_overflow_checks "true")
+      set(_ra_panic "abort")
+    elseif("${_build_type_upper}" STREQUAL "MINSIZEREL")
+      set(_profile "release")
+      set(_ra_opt_level "z")
+      set(_ra_overflow_checks "true")
+      set(_ra_panic "abort")
     else()
       set(_profile "release")
+      set(_ra_opt_level "2")
+      set(_ra_overflow_checks "true")
+      set(_ra_panic "abort")
     endif()
 
     if("${_profile}" STREQUAL "dev" OR "${_profile}" STREQUAL "debug")
@@ -462,31 +516,54 @@ function(rustauto_add_rust_staticlib TARGET_NAME)
     string(JOIN ";" _rustflags_arg ${_helper_rustflags})
     string(JOIN ";" _cargo_args_arg ${RARS_CARGO_ARGS})
 
+    set(_cargo_byproducts "${_archive_path}")
+    set(_cargo_cbindgen_args "")
+    if(RARS_HEADER)
+      set(_temp_header_path "${_out_dir}/cbindgen.tmp.h")
+      list(APPEND _cargo_byproducts "${_header_path}")
+      if(NOT "${_cb_cfg}" STREQUAL "")
+        list(APPEND _build_depends "${_cb_cfg}")
+      endif()
+      list(APPEND _cargo_cbindgen_args
+        "-DRA_CBINDGEN=${_ra_cbindgen}"
+        "-DRA_CBINDGEN_CONFIG=${_cb_cfg}"
+        "-DRA_CBINDGEN_INPUT=${_crate_dir}"
+        "-DRA_TEMP_HEADER=${_temp_header_path}"
+        "-DRA_STAGED_HEADER=${_header_path}"
+      )
+    endif()
+
     add_custom_target("${TARGET_NAME}_rustauto_cargo"
       COMMAND "${CMAKE_COMMAND}"
         "-DRA_CARGO=${_ra_cargo}"
         "-DRA_RUSTC=${_ra_rustc}"
+        "-DRA_SAFETY_CHECK=${_ra_safety_check}"
         "-DRA_MANIFEST=${_manifest}"
         "-DRA_TARGET=${_rust_triple}"
         "-DRA_TARGET_DIR=${_cargo_target_dir}"
         "-DRA_WORKING_DIR=${_crate_dir}"
         "-DRA_PROFILE=${_profile}"
         "-DRA_PROFILE_NAME=${_cargo_profile_name}"
+        "-DRA_OPT_LEVEL=${_ra_opt_level}"
+        "-DRA_OVERFLOW_CHECKS=${_ra_overflow_checks}"
+        "-DRA_PANIC=${_ra_panic}"
         "-DRA_DEBUGINFO=${_ra_debuginfo}"
         "-DRA_OFFLINE=${_ra_offline}"
         "-DRA_TARGET_CPU=${_ra_target_cpu}"
+        "-DRA_EMIT_STACK_SIZES=${_ra_emit_stack_sizes}"
+        "-DRA_REMAP_PATH_PREFIX=${_ra_remap_path_prefix}"
         "-DRA_RUSTFLAGS=${_rustflags_arg}"
         "-DRA_CARGO_ARGS=${_cargo_args_arg}"
         "-DRA_CARGO_ARCHIVE=${_cargo_archive_path}"
         "-DRA_STAGED_ARCHIVE=${_archive_path}"
+        ${_cargo_cbindgen_args}
         -P "${_RUSTAUTO_CARGO_BUILD_SCRIPT}"
       DEPENDS ${_build_depends}
-      BYPRODUCTS "${_archive_path}"
+      BYPRODUCTS ${_cargo_byproducts}
       WORKING_DIRECTORY "${_crate_dir}"
       COMMENT "Building Rust staticlib ${TARGET_NAME} (${_rust_triple})"
       VERBATIM
     )
-    set(_header_base_depends "${_archive_path}" "${_manifest}" ${_build_depends})
     set(_target_outputs "")
   else()
     get_filename_component(_source_abs "${RARS_SOURCE}" ABSOLUTE)
@@ -500,13 +577,18 @@ function(rustauto_add_rust_staticlib TARGET_NAME)
     set(_archive_path "${_out_dir}/lib${_crate_name}.a")
     list(APPEND _build_depends "${_source_abs}")
 
-    set(_rustc_cmd
+    set(_rustc_cmd "")
+    if(NOT "${_ra_safety_check}" STREQUAL "")
+      list(APPEND _rustc_cmd "${_ra_safety_check}")
+    endif()
+    list(APPEND _rustc_cmd
       "${_ra_rustc}"
       "--target" "${_rust_triple}"
       "--edition" "2024"
       "--crate-name" "${_crate_name}"
       "--crate-type" "staticlib"
       "-C" "panic=abort"
+      "-C" "overflow-checks=yes"
     )
     if(RARS_PROFILE)
       if("${RARS_PROFILE}" STREQUAL "dev" OR "${RARS_PROFILE}" STREQUAL "debug")
@@ -527,6 +609,12 @@ function(rustauto_add_rust_staticlib TARGET_NAME)
     if(NOT "${_ra_target_cpu}" STREQUAL "")
       list(APPEND _rustc_cmd "-C" "target-cpu=${_ra_target_cpu}")
     endif()
+    if(_ra_emit_stack_sizes)
+      list(APPEND _rustc_cmd "-Z" "emit-stack-sizes")
+    endif()
+    if(NOT "${_ra_remap_path_prefix}" STREQUAL "")
+      list(APPEND _rustc_cmd "--remap-path-prefix=${_ra_remap_path_prefix}")
+    endif()
     if(_helper_rustflags)
       list(APPEND _rustc_cmd ${_helper_rustflags})
     endif()
@@ -540,52 +628,27 @@ function(rustauto_add_rust_staticlib TARGET_NAME)
       COMMENT "Compiling Rust staticlib ${TARGET_NAME} (${_rust_triple})"
       VERBATIM
     )
-    set(_header_base_depends ${_build_depends})
     set(_target_outputs "${_archive_path}")
-  endif()
 
-  if(RARS_HEADER)
-    _rustauto_find_cbindgen(_ra_cbindgen)
-
-    if(IS_ABSOLUTE "${RARS_HEADER}")
-      set(_header_path "${RARS_HEADER}")
-      get_filename_component(_header_dir "${_header_path}" DIRECTORY)
-      file(MAKE_DIRECTORY "${_header_dir}")
-      set(_include_dir "${_header_dir}")
-    else()
-      set(_header_path "${_include_dir}/${RARS_HEADER}")
-      get_filename_component(_header_parent "${_header_path}" DIRECTORY)
-      file(MAKE_DIRECTORY "${_header_parent}")
-    endif()
-
-    set(_cbindgen_cmd "${_ra_cbindgen}" "--lang" "c")
-    set(_header_depends ${_header_base_depends})
-    if(RARS_CBINDGEN_CONFIG)
-      get_filename_component(_cb_cfg "${RARS_CBINDGEN_CONFIG}" ABSOLUTE)
-      if(NOT EXISTS "${_cb_cfg}")
-        message(FATAL_ERROR
-          "rustauto_add_rust_staticlib(${TARGET_NAME}): CBINDGEN_CONFIG not found at '${_cb_cfg}'."
-        )
+    if(RARS_HEADER)
+      set(_cbindgen_cmd "${_ra_cbindgen}" "--lang" "c")
+      set(_header_depends ${_build_depends})
+      if(NOT "${_cb_cfg}" STREQUAL "")
+        list(APPEND _cbindgen_cmd "--config" "${_cb_cfg}")
+        list(APPEND _header_depends "${_cb_cfg}")
       endif()
-      list(APPEND _cbindgen_cmd "--config" "${_cb_cfg}")
-      list(APPEND _header_depends "${_cb_cfg}")
-    endif()
-    if(_has_cargo)
-      set(_cbindgen_input "${_crate_dir}")
-    else()
-      set(_cbindgen_input "${_source_abs}")
-    endif()
-    list(APPEND _cbindgen_cmd "--output" "${_header_path}" "${_cbindgen_input}")
+      list(APPEND _cbindgen_cmd "--output" "${_header_path}" "${_source_abs}")
 
-    add_custom_command(
-      OUTPUT "${_header_path}"
-      COMMAND ${_cbindgen_cmd}
-      DEPENDS ${_header_depends}
-      WORKING_DIRECTORY "${_crate_dir}"
-      COMMENT "Generating C header ${RARS_HEADER} for ${TARGET_NAME} via cbindgen"
-      VERBATIM
-    )
-    list(APPEND _target_outputs "${_header_path}")
+      add_custom_command(
+        OUTPUT "${_header_path}"
+        COMMAND ${_cbindgen_cmd}
+        DEPENDS ${_header_depends}
+        WORKING_DIRECTORY "${_crate_dir}"
+        COMMENT "Generating C header ${RARS_HEADER} for ${TARGET_NAME} via cbindgen"
+        VERBATIM
+      )
+      list(APPEND _target_outputs "${_header_path}")
+    endif()
   endif()
 
   add_custom_target("${TARGET_NAME}_rustauto_build"

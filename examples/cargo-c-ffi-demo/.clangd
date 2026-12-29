@@ -1,15 +1,2 @@
 CompileFlags:
-  Add:
-    - --target=tricore-unknown-none-eabi
-    - -mcpu=tc37x
-    - -ffreestanding
-    - -Wall
-    - -Wextra
----
-If:
-  PathMatch: .*\.cpp
-CompileFlags:
-  Add:
-    - -std=c++17
-    - -fno-exceptions
-    - -fno-rtti
+  CompilationDatabase: target/rustauto

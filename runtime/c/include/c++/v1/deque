@@ -1,0 +1,263 @@
+#ifndef _RUSTAUTO_CXX_DEQUE
+#define _RUSTAUTO_CXX_DEQUE
+
+#include <cstddef>
+#include <exception>
+#include <initializer_list>
+#include <new>
+#include <type_traits>
+#include <utility>
+
+namespace std {
+
+template <typename T>
+class deque {
+  T *buf_ = nullptr;
+  size_t cap_ = 0u;
+  size_t head_ = 0u;
+  size_t size_ = 0u;
+
+  size_t phys_idx(size_t logical) const noexcept {
+    return (head_ + logical) % cap_;
+  }
+
+  void reallocate(size_t new_cap) {
+    T *nb = static_cast<T *>(::operator new(new_cap * sizeof(T)));
+    size_t i = 0u;
+#ifdef __cpp_exceptions
+    try {
+#endif
+      for (; i < size_; ++i)
+        ::new (static_cast<void *>(nb + i)) T(std::move(buf_[phys_idx(i)]));
+#ifdef __cpp_exceptions
+    } catch (...) {
+      for (size_t j = i; j > 0u; --j) {
+        if constexpr (!is_trivially_destructible_v<T>)
+          nb[j - 1u].~T();
+      }
+      ::operator delete(nb);
+      throw;
+    }
+#endif
+    for (size_t j = 0u; j < size_; ++j) {
+      if constexpr (!is_trivially_destructible_v<T>)
+        buf_[phys_idx(j)].~T();
+    }
+    ::operator delete(buf_);
+    buf_ = nb;
+    cap_ = new_cap;
+    head_ = 0u;
+  }
+
+  void ensure_space() {
+    if (size_ < cap_)
+      return;
+    reallocate(cap_ ? cap_ * 2u : 8u);
+  }
+
+public:
+  using value_type = T;
+  using size_type = size_t;
+  using difference_type = ptrdiff_t;
+  using reference = T &;
+  using const_reference = const T &;
+
+  template <bool IsConst>
+  class iter_impl {
+    using Owner = conditional_t<IsConst, const deque, deque>;
+    Owner *owner_ = nullptr;
+    size_t idx_ = 0u;
+
+  public:
+    using value_type = T;
+    using difference_type = ptrdiff_t;
+    using reference = conditional_t<IsConst, const T &, T &>;
+    using pointer = conditional_t<IsConst, const T *, T *>;
+
+    iter_impl() noexcept = default;
+    iter_impl(Owner *o, size_t i) noexcept : owner_(o), idx_(i) {}
+
+    reference operator*() const noexcept { return (*owner_)[idx_]; }
+    pointer operator->() const noexcept { return &(*owner_)[idx_]; }
+    iter_impl &operator++() noexcept { ++idx_; return *this; }
+    iter_impl operator++(int) noexcept { iter_impl t = *this; ++idx_; return t; }
+    iter_impl &operator--() noexcept { --idx_; return *this; }
+    iter_impl operator--(int) noexcept { iter_impl t = *this; --idx_; return t; }
+    iter_impl &operator+=(ptrdiff_t n) noexcept { idx_ = static_cast<size_t>(static_cast<ptrdiff_t>(idx_) + n); return *this; }
+    iter_impl &operator-=(ptrdiff_t n) noexcept { idx_ = static_cast<size_t>(static_cast<ptrdiff_t>(idx_) - n); return *this; }
+    iter_impl operator+(ptrdiff_t n) const noexcept { iter_impl t = *this; t += n; return t; }
+    iter_impl operator-(ptrdiff_t n) const noexcept { iter_impl t = *this; t -= n; return t; }
+    ptrdiff_t operator-(const iter_impl &rhs) const noexcept {
+      return static_cast<ptrdiff_t>(idx_) - static_cast<ptrdiff_t>(rhs.idx_);
+    }
+    reference operator[](ptrdiff_t n) const noexcept { return (*owner_)[static_cast<size_t>(static_cast<ptrdiff_t>(idx_) + n)]; }
+    bool operator==(const iter_impl &rhs) const noexcept { return idx_ == rhs.idx_ && owner_ == rhs.owner_; }
+    bool operator!=(const iter_impl &rhs) const noexcept { return !(*this == rhs); }
+    bool operator<(const iter_impl &rhs) const noexcept { return idx_ < rhs.idx_; }
+  };
+
+  using iterator = iter_impl<false>;
+  using const_iterator = iter_impl<true>;
+
+  deque() noexcept = default;
+
+  deque(initializer_list<T> init) {
+    for (const T &v : init)
+      push_back(v);
+  }
+
+  deque(const deque &other) {
+    for (size_t i = 0u; i < other.size_; ++i)
+      push_back(other[i]);
+  }
+
+  deque(deque &&other) noexcept
+      : buf_(other.buf_), cap_(other.cap_), head_(other.head_), size_(other.size_) {
+    other.buf_ = nullptr;
+    other.cap_ = 0u;
+    other.head_ = 0u;
+    other.size_ = 0u;
+  }
+
+  ~deque() {
+    clear();
+    ::operator delete(buf_);
+  }
+
+  deque &operator=(const deque &other) {
+    if (this != &other) {
+      deque tmp(other);
+      swap(tmp);
+    }
+    return *this;
+  }
+
+  deque &operator=(deque &&other) noexcept {
+    if (this != &other) {
+      clear();
+      ::operator delete(buf_);
+      buf_ = other.buf_;
+      cap_ = other.cap_;
+      head_ = other.head_;
+      size_ = other.size_;
+      other.buf_ = nullptr;
+      other.cap_ = 0u;
+      other.head_ = 0u;
+      other.size_ = 0u;
+    }
+    return *this;
+  }
+
+  T &operator[](size_t i) noexcept { return buf_[phys_idx(i)]; }
+  const T &operator[](size_t i) const noexcept { return buf_[phys_idx(i)]; }
+
+  T &at(size_t i) {
+    if (i >= size_)
+      detail::throw_out_of_range("deque::at");
+    return (*this)[i];
+  }
+  const T &at(size_t i) const {
+    if (i >= size_)
+      detail::throw_out_of_range("deque::at");
+    return (*this)[i];
+  }
+
+  T &front() noexcept { return (*this)[0u]; }
+  const T &front() const noexcept { return (*this)[0u]; }
+  T &back() noexcept { return (*this)[size_ - 1u]; }
+  const T &back() const noexcept { return (*this)[size_ - 1u]; }
+
+  bool empty() const noexcept { return size_ == 0u; }
+  size_t size() const noexcept { return size_; }
+
+  iterator begin() noexcept { return iterator(this, 0u); }
+  const_iterator begin() const noexcept { return const_iterator(this, 0u); }
+  iterator end() noexcept { return iterator(this, size_); }
+  const_iterator end() const noexcept { return const_iterator(this, size_); }
+
+  void clear() noexcept {
+    for (size_t i = 0u; i < size_; ++i) {
+      if constexpr (!is_trivially_destructible_v<T>)
+        buf_[phys_idx(i)].~T();
+    }
+    head_ = 0u;
+    size_ = 0u;
+  }
+
+  void push_back(const T &val) {
+    T copy(val);
+    ensure_space();
+    ::new (static_cast<void *>(buf_ + phys_idx(size_))) T(std::move(copy));
+    ++size_;
+  }
+
+  void push_back(T &&val) {
+    T moved(std::move(val));
+    ensure_space();
+    ::new (static_cast<void *>(buf_ + phys_idx(size_))) T(std::move(moved));
+    ++size_;
+  }
+
+  template <typename... Args>
+  T &emplace_back(Args &&...args) {
+    ensure_space();
+    size_t idx = phys_idx(size_);
+    T *slot = ::new (static_cast<void *>(buf_ + idx)) T(std::forward<Args>(args)...);
+    ++size_;
+    return *slot;
+  }
+
+  void push_front(const T &val) {
+    T copy(val);
+    ensure_space();
+    head_ = (head_ == 0u) ? (cap_ - 1u) : (head_ - 1u);
+    ::new (static_cast<void *>(buf_ + head_)) T(std::move(copy));
+    ++size_;
+  }
+
+  void push_front(T &&val) {
+    T moved(std::move(val));
+    ensure_space();
+    head_ = (head_ == 0u) ? (cap_ - 1u) : (head_ - 1u);
+    ::new (static_cast<void *>(buf_ + head_)) T(std::move(moved));
+    ++size_;
+  }
+
+  template <typename... Args>
+  T &emplace_front(Args &&...args) {
+    ensure_space();
+    size_t new_head = (head_ == 0u) ? (cap_ - 1u) : (head_ - 1u);
+    T *slot = ::new (static_cast<void *>(buf_ + new_head)) T(std::forward<Args>(args)...);
+    head_ = new_head;
+    ++size_;
+    return *slot;
+  }
+
+  void pop_back() noexcept {
+    if (size_ > 0u) {
+      --size_;
+      if constexpr (!is_trivially_destructible_v<T>)
+        buf_[phys_idx(size_)].~T();
+    }
+  }
+
+  void pop_front() noexcept {
+    if (size_ > 0u) {
+      if constexpr (!is_trivially_destructible_v<T>)
+        buf_[head_].~T();
+      head_ = (head_ + 1u) % cap_;
+      --size_;
+    }
+  }
+
+  void swap(deque &other) noexcept {
+    std::swap(buf_, other.buf_);
+    std::swap(cap_, other.cap_);
+    std::swap(head_, other.head_);
+    std::swap(size_, other.size_);
+  }
+};
+
+} // namespace std
+
+#endif

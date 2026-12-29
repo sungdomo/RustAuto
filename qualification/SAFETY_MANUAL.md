@@ -36,11 +36,20 @@ Safety-related projects **MUST**:
 
 ### Automated Build-Time Enforcement (`rustauto-safety-check`)
 
-Safety projects can enforce rules 1–5 automatically during Cargo/rustc builds via `RUSTC_WRAPPER` and during C11/C++17 CMake/Clang builds via `CMAKE_C_COMPILER_LAUNCHER` / `CMAKE_CXX_COMPILER_LAUNCHER` (or direct `rustauto-safety-check <rustc|clang|clang++> <compiler-args...>` invocations):
+Safety projects can enforce rules 1–5 automatically during Cargo/rustc builds via `RUSTC_WRAPPER` and during C11/C++17 CMake/Clang builds via `CMAKE_C_COMPILER_LAUNCHER` / `CMAKE_CXX_COMPILER_LAUNCHER` (or direct `rustauto-safety-check <rustc|clang|clang++> <compiler-args...>` invocations). Release builds on `#![no_std]` safety targets require `overflow-checks = true` in `[profile.release]` (or `-C overflow-checks=yes`), `--remap-path-prefix`, and `-Z emit-stack-sizes`—preconfigured by `cargo rustauto-new` in `Cargo.toml` and `.cargo/config.toml` (or supplied explicitly via `RUSTFLAGS` for unconfigured projects):
 
 ```bash
+# Preconfigured project (e.g. scaffolded with `cargo rustauto-new`):
 RUSTC_WRAPPER=rustauto-safety-check cargo build --release --target tricore-tc18-unknown-none-eabi
 RUSTAUTO_ACK_HOST_ONLY_TARGET=1 RUSTC_WRAPPER=rustauto-safety-check cargo build --release --target rh850-g4mh-unknown-none-ccrh
+
+# Unconfigured project (explicit release safety flags via RUSTFLAGS):
+RUSTFLAGS="-C overflow-checks=yes --remap-path-prefix=$(pwd)=/src -Z emit-stack-sizes" \
+RUSTC_WRAPPER=rustauto-safety-check cargo build --release --target tricore-tc18-unknown-none-eabi
+RUSTAUTO_ACK_HOST_ONLY_TARGET=1 \
+RUSTFLAGS="-C overflow-checks=yes --remap-path-prefix=$(pwd)=/src -Z emit-stack-sizes" \
+RUSTC_WRAPPER=rustauto-safety-check cargo build --release --target rh850-g4mh-unknown-none-ccrh
+
 cmake -DCMAKE_C_COMPILER_LAUNCHER=rustauto-safety-check -DCMAKE_CXX_COMPILER_LAUNCHER=rustauto-safety-check ...
 ```
 
@@ -97,7 +106,14 @@ For C11 and C++17 firmware modules (standalone CMake projects and mixed Rust + C
 | `cppcoreguidelines-*` | C++ Core Guidelines & AUTOSAR C++14 (`A4`, `A7`, `A8`, `A12`, `M5`) | Uninitialized variables, narrowing conversions, slicing, special member function invariants, `noexcept` move/swap/destructor rules |
 | `hicpp-*` | High Integrity C++ v4.0 & AUTOSAR C++14 (`A4`, `A7`, `A10`, `A12`, `M6`) | Deprecated C headers, missing `switch` defaults, implicit conversions, `override` enforcement, `nullptr` usage, explicit move/copy rules |
 
-- **Freestanding TriCore / RH850 Suppressions**: To avoid false positives on bare-metal MMIO register headers, iLLD/CC-RH vendor macros, inline assembly (`dsync`/`syncm`/`mtcr`/`stsr`), and C FFI boundaries, the curated presets explicitly suppress host-only analyzers (`clang-analyzer-osx.*`, `clang-analyzer-fuchsia.*`, `clang-analyzer-webkit.*`, `clang-analyzer-optin.osx.*`, `clang-analyzer-optin.mpi.*`, `clang-analyzer-optin.performance.GCDAntipattern`) and noisy stylistic/MMIO checks (`bugprone-easily-swappable-parameters`, `bugprone-reserved-identifier`, `cert-dcl37-c`, `cert-dcl51-cpp`, `cppcoreguidelines-avoid-magic-numbers`, `cppcoreguidelines-pro-type-reinterpret-cast`, `cppcoreguidelines-pro-bounds-pointer-arithmetic`, `cppcoreguidelines-pro-bounds-array-to-pointer-decay`, `cppcoreguidelines-pro-type-vararg`, `cppcoreguidelines-avoid-c-arrays`, `cppcoreguidelines-avoid-non-const-global-variables`, `cppcoreguidelines-macro-usage`, `cppcoreguidelines-owning-memory`, `hicpp-avoid-c-arrays`, `hicpp-braces-around-statements`, `hicpp-no-array-decay`, `hicpp-no-assembler`, `hicpp-uppercase-literal-suffix`, `hicpp-vararg`).
+- **Freestanding TriCore / RH850 Suppressions (Machine-Readable Manifests)**: To avoid false positives on bare-metal MMIO register headers, iLLD/CC-RH vendor macros, inline assembly (`dsync`/`syncm`/`mtcr`/`stsr`), and C FFI boundaries, the curated presets explicitly suppress host-only analyzers (`clang-analyzer-osx.*`, `clang-analyzer-fuchsia.*`, `clang-analyzer-webkit.*`, `clang-analyzer-optin.osx.*`, `clang-analyzer-optin.mpi.*`, `clang-analyzer-optin.performance.GCDAntipattern`) and noisy stylistic/MMIO checks (`bugprone-easily-swappable-parameters`, `bugprone-reserved-identifier`, `cert-dcl37-c`, `cert-dcl51-cpp`, `cppcoreguidelines-avoid-magic-numbers`, `cppcoreguidelines-pro-type-reinterpret-cast`, `cppcoreguidelines-pro-bounds-pointer-arithmetic`, `cppcoreguidelines-pro-bounds-array-to-pointer-decay`, `cppcoreguidelines-pro-type-vararg`, `cppcoreguidelines-avoid-c-arrays`, `cppcoreguidelines-avoid-non-const-global-variables`, `cppcoreguidelines-macro-usage`, `cppcoreguidelines-owning-memory`, `hicpp-avoid-c-arrays`, `hicpp-braces-around-statements`, `hicpp-no-array-decay`, `hicpp-no-assembler`, `hicpp-uppercase-literal-suffix`, `hicpp-vararg`). Every global suppression is tracked with target scope, ISO 26262-6 rationale, and mapped standard rules in machine-readable manifests alongside the presets:
+  - `cmake/clang-tidy/c11-automotive.suppressions.json` (10 globally suppressed checks)
+  - `cmake/clang-tidy/cpp17-automotive.suppressions.json` (25 globally suppressed checks)
+- **ISO 26262-6 Compliance Artifacts & `NOLINT` Auditing (`scripts/clang-tidy-report.py`)**:
+  - **Rule-Taxonomy Catalog (`cmake/clang-tidy/rule-taxonomies.json`)**: Versioned catalog mapping active `clang-tidy` checks to `SEI-CERT-C`, `SEI-CERT-CPP`, `AUTOSAR-CPP14`, and partial `MISRA-C-2012` rule IDs with `Mandatory`, `Required`, or `Advisory` categories.
+  - **Enriched SARIF 2.1.0 (`--sarif` / CMake `SARIF`)**: Populates `runs[].taxonomies`, `tool.driver.supportedTaxonomies`, per-rule `relationships`, and `results[].suppressions` (`kind: "inSource"`) for inline `NOLINT`, `NOLINTNEXTLINE`, and `NOLINTBEGIN`/`NOLINTEND` directives.
+  - **Compliance Matrix (`--compliance-matrix`, `--compliance-matrix-md`, `--compliance-matrix-csv` / CMake `COMPLIANCE_MATRIX`, `COMPLIANCE_MATRIX_MD`, `COMPLIANCE_MATRIX_CSV`)**: Emits per-rule and per-standard `pass`, `fail`, `suppressed`, and `external_analyzer_required` counts in JSON, Markdown, and CSV.
+  - **Deviation Register & Strict CI Enforcement (`--deviation-register`, `--strict-deviations` / CMake `DEVIATION_REGISTER`, `STRICT_DEVIATIONS`)**: Merges preset suppression manifests with scanned inline `NOLINT*` directives; when `--strict-deviations` (or CMake `STRICT_DEVIATIONS`) is enabled, any inline `NOLINT`, `NOLINTNEXTLINE`, or `NOLINTBEGIN` lacking a trailing rationale comment causes a non-zero exit code.
 - **Opt-In Enforcement**: `rustauto-safety-check` intentionally remains focused on fast compiler flag validation so incremental builds pay zero AST-parsing overhead unless the user opts in via `-DRUSTAUTO_ENABLE_CLANG_TIDY=ON` or invokes `clang-tidy` directly.
 
 ```bash
@@ -109,6 +125,17 @@ cmake -S examples/cmake-cpp-demo -B build/cmake-tidy-tc49x \
   -DCMAKE_BUILD_TYPE=Release
 cmake --build build/cmake-tidy-tc49x --target dsp_c_clang_tidy cmake_cpp_demo.elf_clang_tidy
 
+# Standalone ISO 26262-6 compliance pack export (SARIF + compliance matrix + deviation register + strict NOLINT audit)
+python3 scripts/clang-tidy-report.py \
+  --clang-tidy build/toolchain/bin/clang-tidy \
+  --config-file cmake/clang-tidy/cpp17-automotive.clang-tidy \
+  --sarif build/audit/firmware.sarif \
+  --compliance-matrix build/audit/compliance-matrix.json \
+  --compliance-matrix-md build/audit/compliance-matrix.md \
+  --deviation-register build/audit/deviation-register.json \
+  --strict-deviations \
+  examples/cmake-cpp-demo/src/main.cpp
+
 # Direct target-aware clang-tidy invocation on mixed Rust + C/C++ Cargo FFI sources
 build/toolchain/bin/clang-tidy \
   --config-file=examples/cargo-c-ffi-demo/.clang-tidy \
@@ -116,11 +143,11 @@ build/toolchain/bin/clang-tidy \
   -- --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -std=c11 -ffreestanding -Iexamples/cargo-c-ffi-demo/csrc
 ```
 
-- **ISO 26262-6 / MISRA C:2012 Coverage Boundary**: Upstream LLVM `clang-tidy` provides substantial overlap with SEI CERT C, SEI CERT C++, and AUTOSAR C++14 coding guidelines, **but does NOT provide full ISO 26262-6 MISRA C:2012 certification coverage on its own**. Safety projects claiming MISRA C:2012 compliance MUST pair RustAuto with an external qualified MISRA C:2012 analyzer (for example Polyspace Bug Finder/Code Prover, Perforce Helix QAC, Synopsys Coverity, LDRA TBvision, or PC-lint Plus) for rules not enforced by upstream `clang-tidy`, including:
+- **ISO 26262-6 / MISRA C:2012 Coverage Boundary**: Upstream LLVM `clang-tidy` provides substantial overlap with SEI CERT C, SEI CERT C++, and AUTOSAR C++14 coding guidelines, **but does NOT provide full ISO 26262-6 MISRA C:2012 certification coverage on its own**. Both this Safety Manual and the generated compliance matrix explicitly mark uncovered MISRA C:2012 rules as `external_analyzer_required` (never `pass`). Safety projects claiming MISRA C:2012 compliance MUST pair RustAuto's compliance artifacts with an external qualified MISRA C:2012 analyzer (for example Polyspace Bug Finder/Code Prover, Perforce Helix QAC, Synopsys Coverity, LDRA TBvision, or PC-lint Plus) for rules not enforced by upstream `clang-tidy`, including:
   - **Essential Type Model** (MISRA C:2012 Rules 10.1–10.8) and strict implicit conversion sign/width matrices;
   - **System-Wide / Cross-Translation-Unit Rules** (Rules 8.x linkage/tentative definitions, Rule 5.x identifier uniqueness across translation units, Rule 2.x unused project-wide declarations);
   - **Preprocessor & Macro Hygiene** (Rules 20.1–20.14 token pasting, `#undef`, conditional inclusion structure);
-  - **MISRA Directives & Formal Compliance Artifacts** (Directives 1.1, 4.1, 4.3, 4.6, 4.10, plus formal deviation records and MISRA compliance matrices).
+  - **MISRA Directives & Formal Certification Evidence** (Directives 1.1, 4.1, 4.3, 4.6, 4.10, plus tool-qualified MISRA C:2012 compliance matrices and signed deviation approvals).
 
 ## 3. Floating-Point (`+fpu` / `+dfpu`) & Math Policy
 
@@ -205,8 +232,12 @@ Verified on physical **Infineon AURIX TriBoard TC4X9 (`TC4D9XP`, `CPU_ID = 0x00c
   - TriCore: `tricore/tc162` (`tc27x`, `tc37x`, `tc39x`, soft `f64`) and `tricore/tc18` (`tc49x`, `tc4dx`, hardware IEEE 754-2019 `f64` DFPU + `+hv`).
   - RH850: `rh850/g3m` (`rh850g3m`, `rh850g3kh`, zero G4MH-only instructions), `rh850/g4mh` (`rh850g4mh`), and `rh850/g4mh-fxu` (`rh850g4mh-fxu`).
 - **Multi-Core Synchronization in `runtime/c`**:
-  - `malloc`/`calloc`/`realloc`/`free`, `std::set_terminate`/`std::get_terminate`, `__cxa_guard_acquire`/`release`/`abort`, and `__cxa_atexit`/`__cxa_finalize` are serialized with acquire/release spinlocks (`runtime/c/src/rustauto_lock.h`) lowering to native `swap.w` + `dsync` (TriCore) and `ldl.w`/`stc.w` + `syncm` (RH850).
-  - `errno` is indexed per core (8 slots) via the weak overridable hook `uint32_t _rustauto_core_id(void)` (default returns `0`). Multi-core applications MUST override `_rustauto_core_id()` to return the hardware core index (`0..7`).
+  - `malloc`/`calloc`/`realloc`/`free`, `rand`/`srand`, `std::mutex`/`std::recursive_mutex`, `std::set_terminate`/`std::get_terminate`, `__cxa_guard_acquire`/`release`/`abort`, and `__cxa_atexit`/`__cxa_finalize` are serialized with acquire/release spinlocks (`runtime/c/src/rustauto_lock.h`) lowering to native `swap.w` + `dsync` (TriCore) and `ldl.w`/`stc.w` + `syncm` (RH850).
+  - `errno` and default `<fenv.h>` state are indexed per core (8 slots) via the weak overridable hook `uint32_t _rustauto_core_id(void)` (default returns `0` on host, hardware `CORE_ID`/`PEID` on TriCore/RH850). Multi-core or guest applications SHOULD override `_rustauto_core_id()` when hardware core ID registers are unavailable.
+- **Expanded C11 & C++17 Standard Library Surface & Weak Platform Hooks**:
+  - **C11 `libm.a` (`<math.h>`, `<cmath>`)**: Provides IEEE-754 single-rounding `fma`/`fmaf` alongside `asin`/`acos`, `sinh`/`cosh`/`tanh`, `log10`/`log2`/`exp2`, `hypot`, `modf`, and their `float` variants, compiled with `-ffunction-sections`/`-fdata-sections` so unreferenced functions add zero flash overhead.
+  - **C11 `libc.a` (`<stdlib.h>`, `<stdio.h>`, `<time.h>`, `<fenv.h>`, `<wchar.h>`)**: Provides 64-bit integer and floating-point conversions (`strtoll`, `strtoull`, `strtod`, `strtof`), spinlock-protected `rand`/`srand`, `sscanf`/`vsscanf`, and bare-metal `<time.h>`, `<fenv.h>`, and `<wchar.h>`. Platform firmware integrating hardware timers or FPU control registers may override the weak hooks `_rustauto_clock()`, `_rustauto_timespec_get()`, `_rustauto_fegetround()`, `_rustauto_fesetround()`, `_rustauto_fetestexcept()`, `_rustauto_feclearexcept()`, and `_rustauto_feraiseexcept()`.
+  - **C++17 `libc++.a` & STL Headers**: In addition to freestanding utilities, `runtime/c/include/c++/v1/` provides `<atomic>` (lock-free for `<= 32`-bit types per `max_atomic_width = 32`, spinlock-backed for `> 32`-bit types to avoid unresolved `__atomic_*_8` libcalls), `<ratio>`, `<chrono>`, `<charconv>`, `<mutex>`, `<vector>`, `<string>`, `<deque>`, `<list>`, `<map>`, `<set>`, `<unordered_map>`, and `<sstream>`, supporting both `-fno-exceptions` (recommended for ASIL firmware) and `-fexceptions`. RTOS integrations may override the weak C-linkage hooks `_rustauto_mutex_lock()`, `_rustauto_mutex_trylock()`, and `_rustauto_mutex_unlock()` (`runtime/c/src/mutex.cpp`) to substitute OS blocking primitives for the default IRQ-safe spinlocks. Full POSIX `<locale>`, `<filesystem>`, and host `<iostream>` file streams remain out of scope for bare-metal firmware.
 - **Interrupt Attributes & Non-Local Jumps**:
   - Clang hardware ISR ABI attributes: `__attribute__((interrupt("isr"|"trap"|"hv")))` on TriCore and `__attribute__((interrupt("ei"|"fe"|"ei-bank"|"ei-nested")))` on RH850 (matching `GCC<"interrupt">` in `patches/llvm-22-rustauto.patch`, with automatic `FPSR`, `PSW.CU1`-guarded G4MH-FXU `FXSR`/`WR0..WR31`, and nested `EIPC`/`EIPSW` context preservation per §5).
   - Native Rust hardware ISR ABIs (`rustc` 1.101.0): `extern "tricore-interrupt"`, `extern "tricore-interrupt-trap"`, and `extern "tricore-interrupt-hv"` on TriCore (`svlcx` / `rslcx` + `rfe`, or `rfh` when `+hv` is enabled; falls back to `rfe` when `+hv` is disabled), and `extern "rh850-interrupt-ei"`, `extern "rh850-interrupt-fe"`, and `extern "rh850-interrupt-ei-bank"` on RH850 (minimal clobbered-register saves + `eiret`, `feret`, or `resbank` + `eiret`). Interrupt handlers must take zero arguments, return `()` or `!`, and cannot be called directly from normal Rust code.

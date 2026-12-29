@@ -30,6 +30,7 @@ TOOLCHAIN_BINARIES=(
   llvm-profdata
   llvm-cov
   rustauto-self-test
+  rustauto-up
   rustauto-stack-analyzer
   rustauto-safety-check
   cargo-rustauto-cov
@@ -262,6 +263,104 @@ generate_sha256_manifest() {
   fi
 
   mv -f "${tmp_manifest}" "${out_manifest}"
+}
+
+clone_archive_dir() {
+  local src_dir="$1"
+  local dst_dir="$2"
+
+  rm -rf "${dst_dir}"
+  if ! cp -al "${src_dir}" "${dst_dir}" 2>/dev/null; then
+    rm -rf "${dst_dir}"
+    cp -a "${src_dir}" "${dst_dir}"
+  fi
+}
+
+patch_sha256_manifest() {
+  local target_dir="$1"
+  local manifest_path="$2"
+  shift 2
+
+  if [[ ! -f "${manifest_path}" || ! -s "${manifest_path}" ]]; then
+    echo "ERROR: manifest file missing or empty: ${manifest_path}." >&2
+    return 1
+  fi
+  if (( $# == 0 )); then
+    echo "ERROR: patch_sha256_manifest requires at least one relative file path." >&2
+    return 1
+  fi
+
+  local orig_count
+  orig_count="$(wc -l < "${manifest_path}")"
+
+  local tmp_updates tmp_manifest
+  tmp_updates="$(mktemp)"
+  tmp_manifest="$(mktemp)"
+
+  local rel_path normalized
+  local normalized_paths=()
+  for rel_path in "$@"; do
+    normalized="./${rel_path#./}"
+    if [[ ! -f "${target_dir}/${normalized}" ]]; then
+      echo "ERROR: file to patch in manifest not found: ${target_dir}/${normalized}." >&2
+      rm -f "${tmp_updates}" "${tmp_manifest}"
+      return 1
+    fi
+    normalized_paths+=("${normalized}")
+  done
+
+  if ! (cd "${target_dir}" && sha256sum "${normalized_paths[@]}") > "${tmp_updates}"; then
+    rm -f "${tmp_updates}" "${tmp_manifest}"
+    return 1
+  fi
+
+  if ! awk -v updates_file="${tmp_updates}" '
+    BEGIN {
+      while ((getline line < updates_file) > 0) {
+        idx = index(line, "  ")
+        if (idx > 0) {
+          key = substr(line, idx + 2)
+          repl[key] = line
+          seen[key] = 0
+        }
+      }
+      close(updates_file)
+    }
+    {
+      idx = index($0, "  ")
+      if (idx > 0) {
+        key = substr($0, idx + 2)
+        if (key in repl) {
+          print repl[key]
+          seen[key] = 1
+          next
+        }
+      }
+      print $0
+    }
+    END {
+      for (k in repl) {
+        if (!seen[k]) {
+          printf "ERROR: manifest entry not found for %s\n", k > "/dev/stderr"
+          exit 1
+        }
+      }
+    }
+  ' "${manifest_path}" > "${tmp_manifest}"; then
+    rm -f "${tmp_updates}" "${tmp_manifest}"
+    return 1
+  fi
+
+  local new_count
+  new_count="$(wc -l < "${tmp_manifest}")"
+  if (( new_count != orig_count )); then
+    echo "ERROR: patched manifest line count (${new_count}) does not match original (${orig_count})." >&2
+    rm -f "${tmp_updates}" "${tmp_manifest}"
+    return 1
+  fi
+
+  rm -f "${tmp_updates}" "${manifest_path}"
+  mv -f "${tmp_manifest}" "${manifest_path}"
 }
 
 verify_toolchain_layout() {

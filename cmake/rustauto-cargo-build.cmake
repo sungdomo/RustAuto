@@ -30,6 +30,9 @@ if(NOT DEFINED RA_STAGED_ARCHIVE OR "${RA_STAGED_ARCHIVE}" STREQUAL "")
 endif()
 
 set(ENV{RUSTC} "${RA_RUSTC}")
+if(DEFINED RA_SAFETY_CHECK AND NOT "${RA_SAFETY_CHECK}" STREQUAL "")
+  set(ENV{RUSTC_WRAPPER} "${RA_SAFETY_CHECK}")
+endif()
 
 set(_cmd
   "${RA_CARGO}" "build"
@@ -60,6 +63,22 @@ if(RA_DEBUGINFO)
   list(APPEND _cmd "--config" "profile.\"${_profile_name}\".debug=2")
 endif()
 
+if(DEFINED RA_OPT_LEVEL AND NOT "${RA_OPT_LEVEL}" STREQUAL "")
+  if("${RA_OPT_LEVEL}" MATCHES "^[0-9]+$")
+    list(APPEND _cmd "--config" "profile.\"${_profile_name}\".opt-level=${RA_OPT_LEVEL}")
+  else()
+    list(APPEND _cmd "--config" "profile.\"${_profile_name}\".opt-level=\"${RA_OPT_LEVEL}\"")
+  endif()
+endif()
+
+if(DEFINED RA_OVERFLOW_CHECKS AND NOT "${RA_OVERFLOW_CHECKS}" STREQUAL "")
+  list(APPEND _cmd "--config" "profile.\"${_profile_name}\".overflow-checks=${RA_OVERFLOW_CHECKS}")
+endif()
+
+if(DEFINED RA_PANIC AND NOT "${RA_PANIC}" STREQUAL "")
+  list(APPEND _cmd "--config" "profile.\"${_profile_name}\".panic=\"${RA_PANIC}\"")
+endif()
+
 set(_has_encoded_env FALSE)
 if(DEFINED ENV{CARGO_ENCODED_RUSTFLAGS} AND NOT "$ENV{CARGO_ENCODED_RUSTFLAGS}" STREQUAL "")
   set(_has_encoded_env TRUE)
@@ -72,19 +91,39 @@ endif()
 
 string(ASCII 31 _us)
 set(_outer_has_target_cpu FALSE)
+set(_outer_has_emit_stack_sizes FALSE)
+set(_outer_has_remap_path_prefix FALSE)
 if(_has_encoded_env)
   if("$ENV{CARGO_ENCODED_RUSTFLAGS}" MATCHES "(^|${_us}|-C)target-cpu=")
     set(_outer_has_target_cpu TRUE)
   endif()
+  if("$ENV{CARGO_ENCODED_RUSTFLAGS}" MATCHES "(^|${_us})-Z(${_us}|[ \t\r\n]*)emit(-|_)stack(-|_)sizes($|${_us})")
+    set(_outer_has_emit_stack_sizes TRUE)
+  endif()
+  if("$ENV{CARGO_ENCODED_RUSTFLAGS}" MATCHES "(^|${_us})--remap-path-prefix(=|$|${_us})")
+    set(_outer_has_remap_path_prefix TRUE)
+  endif()
 elseif(_has_rustflags_env)
-  if("$ENV{RUSTFLAGS}" MATCHES "(^|[[:space:]]|-C)target-cpu=")
+  if("$ENV{RUSTFLAGS}" MATCHES "(^|[ \t\r\n]|-C)target-cpu=")
     set(_outer_has_target_cpu TRUE)
+  endif()
+  if("$ENV{RUSTFLAGS}" MATCHES "(^|[ \t\r\n])-Z[ \t\r\n]*emit(-|_)stack(-|_)sizes($|[ \t\r\n])")
+    set(_outer_has_emit_stack_sizes TRUE)
+  endif()
+  if("$ENV{RUSTFLAGS}" MATCHES "(^|[ \t\r\n])--remap-path-prefix(=|$|[ \t\r\n])")
+    set(_outer_has_remap_path_prefix TRUE)
   endif()
 endif()
 
 set(_helper_flags "")
 if(DEFINED RA_TARGET_CPU AND NOT "${RA_TARGET_CPU}" STREQUAL "" AND NOT _outer_has_target_cpu)
   list(APPEND _helper_flags "-C" "target-cpu=${RA_TARGET_CPU}")
+endif()
+if(RA_EMIT_STACK_SIZES AND NOT _outer_has_emit_stack_sizes)
+  list(APPEND _helper_flags "-Z" "emit-stack-sizes")
+endif()
+if(DEFINED RA_REMAP_PATH_PREFIX AND NOT "${RA_REMAP_PATH_PREFIX}" STREQUAL "" AND NOT _outer_has_remap_path_prefix)
+  list(APPEND _helper_flags "--remap-path-prefix=${RA_REMAP_PATH_PREFIX}")
 endif()
 if(DEFINED RA_RUSTFLAGS AND NOT "${RA_RUSTFLAGS}" STREQUAL "")
   list(APPEND _helper_flags ${RA_RUSTFLAGS})
@@ -138,4 +177,45 @@ if(NOT _copy_rc EQUAL 0)
   message(FATAL_ERROR
     "Failed to stage Rust staticlib archive '${RA_CARGO_ARCHIVE}' to '${RA_STAGED_ARCHIVE}' (exit code ${_copy_rc})"
   )
+endif()
+
+if(DEFINED RA_CBINDGEN AND NOT "${RA_CBINDGEN}" STREQUAL "")
+  if(NOT DEFINED RA_CBINDGEN_INPUT OR "${RA_CBINDGEN_INPUT}" STREQUAL "")
+    message(FATAL_ERROR "rustauto-cargo-build.cmake: RA_CBINDGEN_INPUT is required when RA_CBINDGEN is set.")
+  endif()
+  if(NOT DEFINED RA_TEMP_HEADER OR "${RA_TEMP_HEADER}" STREQUAL "")
+    message(FATAL_ERROR "rustauto-cargo-build.cmake: RA_TEMP_HEADER is required when RA_CBINDGEN is set.")
+  endif()
+  if(NOT DEFINED RA_STAGED_HEADER OR "${RA_STAGED_HEADER}" STREQUAL "")
+    message(FATAL_ERROR "rustauto-cargo-build.cmake: RA_STAGED_HEADER is required when RA_CBINDGEN is set.")
+  endif()
+
+  set(_cb_cmd "${RA_CBINDGEN}" "--lang" "c")
+  if(DEFINED RA_CBINDGEN_CONFIG AND NOT "${RA_CBINDGEN_CONFIG}" STREQUAL "")
+    list(APPEND _cb_cmd "--config" "${RA_CBINDGEN_CONFIG}")
+  endif()
+  get_filename_component(_temp_hdr_dir "${RA_TEMP_HEADER}" DIRECTORY)
+  file(MAKE_DIRECTORY "${_temp_hdr_dir}")
+  list(APPEND _cb_cmd "--output" "${RA_TEMP_HEADER}" "${RA_CBINDGEN_INPUT}")
+
+  execute_process(
+    COMMAND ${_cb_cmd}
+    WORKING_DIRECTORY "${RA_WORKING_DIR}"
+    RESULT_VARIABLE _cb_rc
+  )
+  if(NOT _cb_rc EQUAL 0)
+    message(FATAL_ERROR "cbindgen failed with exit code ${_cb_rc}")
+  endif()
+
+  get_filename_component(_staged_hdr_dir "${RA_STAGED_HEADER}" DIRECTORY)
+  file(MAKE_DIRECTORY "${_staged_hdr_dir}")
+  execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${RA_TEMP_HEADER}" "${RA_STAGED_HEADER}"
+    RESULT_VARIABLE _hdr_copy_rc
+  )
+  if(NOT _hdr_copy_rc EQUAL 0)
+    message(FATAL_ERROR
+      "Failed to stage generated C header '${RA_TEMP_HEADER}' to '${RA_STAGED_HEADER}' (exit code ${_hdr_copy_rc})"
+    )
+  endif()
 endif()

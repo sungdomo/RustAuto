@@ -12,4 +12,8 @@ path = "src/bin/rustauto-safety-check.rs"
 name = "rustauto-self-test"
 path = "src/bin/rustauto-self-test.rs"
 
+[[bin]]
+name = "rustauto-up"
+path = "src/bin/rustauto-up.rs"
+
 [dependencies]

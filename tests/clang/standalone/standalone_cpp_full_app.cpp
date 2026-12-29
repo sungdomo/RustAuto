@@ -68,6 +68,8 @@ int main() {
     h = (h * 31u) + 17u;
   if (typeid(*bp) != typeid(Other))
     h = (h * 31u) + 23u;
+  if (typeid(Derived) == typeid(Derived) && !(typeid(Base) == typeid(Derived)))
+    h = (h * 31u) + 29u;
   Derived *dp = dynamic_cast<Derived *>(bp);
   if (dp)
     h = (h * 31u) + dp->score();
@@ -96,10 +98,52 @@ int main() {
   auto up = std::make_unique<Derived>(5u, 7u, 11u);
   h = (h * 31u) + up->score() + up->mix();
 
-  std::string_view sv = "RustAuto-CPP17-Full";
+  constexpr std::string_view kSv = "RustAuto-CPP17-Full";
+  static_assert(kSv.compare("RustAuto-CPP17-Full") == 0);
+  static_assert(kSv.compare("RustAuto-CPP17-Fulz") < 0);
+  static_assert(kSv.find('C') == 9u);
+  static_assert(kSv.find("CPP17") == 9u);
+  static_assert(kSv.find("") == 0u);
+  static_assert(kSv.find("", kSv.size()) == kSv.size());
+  static_assert(kSv.find("missing") == std::string_view::npos);
+
+  volatile size_t sv_len = kSv.size();
+  std::string_view sv(kSv.data(), sv_len);
   auto pos = sv.find("CPP17");
   if (pos != std::string_view::npos)
     h = (h * 31u) + static_cast<uint32_t>(pos) + static_cast<uint32_t>(sv.substr(pos, 5u).size());
+  if (sv.find('F') == 15u && sv.find('F', 16u) == std::string_view::npos)
+    h = (h * 31u) + 41u;
+  int cmp_lt = sv.compare("RustAuto-CPP17-Fulz");
+  int cmp_gt = sv.compare("RustAuto-CPP17-Fula");
+  if (sv.compare(kSv) == 0 && cmp_lt < 0 && cmp_gt > 0)
+    h = (h * 31u) + 43u;
+
+  static const char kNulHaystack[] = {'a', 'b', '\0', 'c', 'd', '\0', 'e', 'f'};
+  static const char kNulNeedle[] = {'\0', 'c', 'd', '\0', 'e'};
+  volatile size_t nul_hlen = sizeof(kNulHaystack);
+  volatile size_t nul_nlen = sizeof(kNulNeedle);
+  std::string_view nul_h(kNulHaystack, nul_hlen);
+  std::string_view nul_n(kNulNeedle, nul_nlen);
+  if (nul_h.find('\0') == 2u && nul_h.find('\0', 3u) == 5u &&
+      nul_h.find(nul_n) == 2u && nul_h.compare(std::string_view("ab\0cd\0ef", 8u)) == 0 &&
+      nul_h.compare(std::string_view("ab\0cd\0eg", 8u)) < 0)
+    h = (h * 31u) + 47u;
+
+  char rep_h[96];
+  char rep_n[17];
+  for (size_t i = 0u; i < 95u; ++i)
+    rep_h[i] = 'a';
+  rep_h[95] = 'b';
+  for (size_t i = 0u; i < 16u; ++i)
+    rep_n[i] = 'a';
+  rep_n[16] = 'b';
+  volatile size_t rep_hlen = sizeof(rep_h);
+  volatile size_t rep_nlen = sizeof(rep_n);
+  std::string_view rep_hv(rep_h, rep_hlen);
+  std::string_view rep_nv(rep_n, rep_nlen);
+  if (rep_hv.find(rep_nv) == 79u)
+    h = (h * 31u) + 53u;
 
   std::array<int32_t, 8> nums{};
   std::iota(std::begin(nums), std::end(nums), 1);

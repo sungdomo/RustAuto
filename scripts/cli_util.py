@@ -8,6 +8,7 @@ actionable recovery hints instead of raw Python tracebacks.
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Sequence
 from dataclasses import dataclass
 import os
@@ -15,6 +16,22 @@ from pathlib import Path
 import shutil
 import sys
 from typing import NoReturn
+
+
+def default_jobs(cap: int = 8) -> int:
+    """Return a bounded default worker count for parallel subprocess pools."""
+    return min(cap, os.cpu_count() or 4)
+
+
+def positive_int(value: str) -> int:
+    """Argparse type validator accepting strictly positive integers (>= 1)."""
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid positive integer: {value!r}") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive integer (>= 1), got {parsed}")
+    return parsed
 
 
 @dataclass(frozen=True)

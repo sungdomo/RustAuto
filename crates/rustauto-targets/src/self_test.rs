@@ -2,23 +2,17 @@ use crate::ValidationProfile;
 use crate::catalog::TARGET_CATALOG;
 use crate::json::{JsonValue, parse_json};
 use crate::sha256::sha256_file_nofollow;
+use crate::temp_fs::{PrivateTempDir, write_private_file};
 use crate::toolchain::{
-    ToolchainDiscoveryContext, ToolchainDiscoveryError, ToolchainSource,
-    discover_toolchain_root_with_env,
+    ToolchainDiscoveryContext, ToolchainDiscoveryError, discover_toolchain_root_with_env,
 };
 use std::collections::BTreeMap;
-use std::collections::hash_map::RandomState;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Write};
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Documented exit codes per failure category (matching `ferrocene-self-test` style).
 pub const EXIT_SELF_TEST_OK: i32 = 0;
@@ -40,6 +34,7 @@ pub const REQUIRED_BINARIES: &[&str] = &[
     "llvm-profdata",
     "llvm-cov",
     "rustauto-self-test",
+    "rustauto-up",
     "rustauto-stack-analyzer",
     "rustauto-safety-check",
     "cargo-rustauto-cov",
@@ -94,9 +89,6 @@ const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const EM_V800: u16 = 36;
 const EM_TRICORE: u16 = 44;
-
-static COMPILE_TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
-const MAX_TEMP_DIR_ATTEMPTS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelfTestOptions {
@@ -307,12 +299,7 @@ pub fn resolve_default_prefix(
     discover_toolchain_root_with_env(
         &ctx,
         |key| std::env::var(key).ok(),
-        |path, source| {
-            matches!(
-                source,
-                ToolchainSource::CliFlag | ToolchainSource::EnvVar(_) | ToolchainSource::CurrentExe
-            ) || path.is_dir()
-        },
+        |path, _source| path.is_dir(),
     )
     .map(|resolved| resolved.root)
 }
@@ -684,69 +671,40 @@ fn validate_manifest_rel_path(rel_path: &str) -> Result<PathBuf, &'static str> {
     Ok(normalized)
 }
 
-fn check_manifest(
-    prefix: &Path,
-    manifest_override: Option<&Path>,
-    warnings: &mut Vec<String>,
-) -> CheckCategoryReport {
-    let Some((manifest_path, base_dir)) = resolve_manifest_path(prefix, manifest_override) else {
-        warnings.push(format!(
-            "MANIFEST.sha256 not found under '{}'; skipping checksum verification (archive installs copy MANIFEST.sha256 automatically).",
-            prefix.display()
-        ));
-        return CheckCategoryReport {
-            category: "manifest".to_string(),
-            exit_code: EXIT_MANIFEST_FAILURE,
-            status: CheckStatus::Skipped,
-            checked_count: 0,
-            details: vec!["no MANIFEST.sha256 found".to_string()],
-            errors: Vec::new(),
-            remediation: None,
-        };
-    };
-
-    let content = match fs::read_to_string(&manifest_path) {
+/// Verify all regular-file SHA-256 entries in `manifest_path` relative to `base_dir`,
+/// returning `(checked_count, errors)`.
+pub fn verify_manifest_file_detailed(
+    base_dir: &Path,
+    manifest_path: &Path,
+) -> (usize, Vec<String>) {
+    let content = match fs::read_to_string(manifest_path) {
         Ok(c) => c,
         Err(err) => {
-            return CheckCategoryReport {
-                category: "manifest".to_string(),
-                exit_code: EXIT_MANIFEST_FAILURE,
-                status: CheckStatus::Fail,
-                checked_count: 0,
-                details: Vec::new(),
-                errors: vec![format!(
+            return (
+                0,
+                vec![format!(
                     "failed to read manifest '{}': {err}",
                     manifest_path.display()
                 )],
-                remediation: Some(
-                    "Verify the --manifest path or re-run scripts/install-toolchain.sh from an intact release archive.".to_string(),
-                ),
-            };
+            );
         }
     };
 
     let canonical_base_target = if base_dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
-        base_dir.as_path()
+        base_dir
     };
     let canonical_base_dir = match fs::canonicalize(canonical_base_target) {
         Ok(dir) => dir,
         Err(err) => {
-            return CheckCategoryReport {
-                category: "manifest".to_string(),
-                exit_code: EXIT_MANIFEST_FAILURE,
-                status: CheckStatus::Fail,
-                checked_count: 0,
-                details: Vec::new(),
-                errors: vec![format!(
+            return (
+                0,
+                vec![format!(
                     "failed to canonicalize manifest base directory '{}': {err}",
                     base_dir.display()
                 )],
-                remediation: Some(
-                    "Verify the --manifest path or re-run scripts/install-toolchain.sh from an intact release archive.".to_string(),
-                ),
-            };
+            );
         }
     };
 
@@ -805,6 +763,206 @@ fn check_manifest(
         ));
     }
 
+    (checked, errors)
+}
+
+/// Verify all regular-file SHA-256 entries in `manifest_path` relative to `base_dir`.
+///
+/// Rejects malformed lines, path traversal, symlinks, missing files, digest mismatches,
+/// and empty manifests. Returns the number of verified file entries on success.
+pub fn verify_manifest_file(base_dir: &Path, manifest_path: &Path) -> Result<usize, Vec<String>> {
+    let (checked, errors) = verify_manifest_file_detailed(base_dir, manifest_path);
+    if errors.is_empty() {
+        Ok(checked)
+    } else {
+        Err(errors)
+    }
+}
+
+/// Generate a deterministic `MANIFEST.sha256` file for all regular files under `base_dir`
+/// (excluding any top-level or nested `MANIFEST.sha256` file and skipping symlinks), sorted
+/// in byte (`LC_ALL=C`) order with `<sha256>  ./<rel_path>\n` lines.
+pub fn generate_manifest_file(base_dir: &Path, out_manifest: &Path) -> Result<usize, String> {
+    let mut rel_files: Vec<(String, PathBuf)> = Vec::new();
+    collect_regular_files_for_manifest(base_dir, base_dir, &mut rel_files)?;
+    if rel_files.is_empty() {
+        return Err(format!(
+            "no regular files found to hash in '{}'",
+            base_dir.display()
+        ));
+    }
+    rel_files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+
+    let max_workers = thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(rel_files.len());
+
+    struct HashedManifestEntry {
+        idx: usize,
+        digest: String,
+        rel: String,
+    }
+
+    let mut hashed: Vec<HashedManifestEntry> = if max_workers <= 1 {
+        let mut out = Vec::with_capacity(rel_files.len());
+        for (idx, (rel, full)) in rel_files.iter().enumerate() {
+            let digest = sha256_file_nofollow(full)
+                .map_err(|err| format!("failed to hash '{}': {err}", full.display()))?;
+            out.push(HashedManifestEntry {
+                idx,
+                digest,
+                rel: rel.clone(),
+            });
+        }
+        out
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        let worker_results: Vec<Result<Vec<HashedManifestEntry>, String>> =
+            thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(max_workers);
+                for _ in 0..max_workers {
+                    handles.push(scope.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            let Some((rel, full)) = rel_files.get(idx) else {
+                                break;
+                            };
+                            let digest = sha256_file_nofollow(full).map_err(|err| {
+                                format!("failed to hash '{}': {err}", full.display())
+                            })?;
+                            local.push(HashedManifestEntry {
+                                idx,
+                                digest,
+                                rel: rel.clone(),
+                            });
+                        }
+                        Ok(local)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("manifest generation worker panicked"))
+                    .collect()
+            });
+        let mut combined = Vec::with_capacity(rel_files.len());
+        for res in worker_results {
+            combined.extend(res?);
+        }
+        combined
+    };
+
+    hashed.sort_by_key(|entry| entry.idx);
+    let mut output = String::with_capacity(hashed.len() * 96);
+    for entry in &hashed {
+        output.push_str(&entry.digest);
+        output.push_str("  ./");
+        output.push_str(&entry.rel);
+        output.push('\n');
+    }
+
+    if let Some(parent) = out_manifest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "failed to create parent directory for '{}': {err}",
+                out_manifest.display()
+            )
+        })?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        out_manifest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("MANIFEST.sha256"),
+        std::process::id()
+    );
+    let tmp_path = out_manifest
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(tmp_name);
+    fs::write(&tmp_path, output.as_bytes()).map_err(|err| {
+        format!(
+            "failed to write temporary manifest '{}': {err}",
+            tmp_path.display()
+        )
+    })?;
+    if let Err(err) = fs::rename(&tmp_path, out_manifest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to finalize manifest '{}': {err}",
+            out_manifest.display()
+        ));
+    }
+
+    Ok(hashed.len())
+}
+
+fn collect_regular_files_for_manifest(
+    root: &Path,
+    current: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(current)
+        .map_err(|err| format!("failed to read directory '{}': {err}", current.display()))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|err| format!("failed to read entry in '{}': {err}", current.display()))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|err| format!("failed to stat '{}': {err}", path.display()))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            collect_regular_files_for_manifest(root, &path, out)?;
+        } else if ft.is_file() {
+            if path.file_name().and_then(|n| n.to_str()) == Some("MANIFEST.sha256") {
+                continue;
+            }
+            let rel = path.strip_prefix(root).map_err(|err| {
+                format!(
+                    "failed to compute relative path for '{}': {err}",
+                    path.display()
+                )
+            })?;
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push((rel_str, path));
+        }
+    }
+    Ok(())
+}
+
+fn check_manifest(
+    prefix: &Path,
+    manifest_override: Option<&Path>,
+    warnings: &mut Vec<String>,
+) -> CheckCategoryReport {
+    let Some((manifest_path, base_dir)) = resolve_manifest_path(prefix, manifest_override) else {
+        warnings.push(format!(
+            "MANIFEST.sha256 not found under '{}'; skipping checksum verification (archive installs copy MANIFEST.sha256 automatically).",
+            prefix.display()
+        ));
+        return CheckCategoryReport {
+            category: "manifest".to_string(),
+            exit_code: EXIT_MANIFEST_FAILURE,
+            status: CheckStatus::Skipped,
+            checked_count: 0,
+            details: vec!["no MANIFEST.sha256 found".to_string()],
+            errors: Vec::new(),
+            remediation: None,
+        };
+    };
+
+    let (checked, errors) = verify_manifest_file_detailed(&base_dir, &manifest_path);
     let status = if errors.is_empty() {
         CheckStatus::Pass
     } else {
@@ -1282,117 +1440,6 @@ fn check_sbom(prefix: &Path) -> CheckCategoryReport {
     }
 }
 
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(stem: &str) -> Result<Self, String> {
-        Self::new_in(&std::env::temp_dir(), stem)
-    }
-
-    fn new_in(base_dir: &Path, stem: &str) -> Result<Self, String> {
-        let pid = std::process::id();
-        Self::new_in_with(base_dir, || {
-            let seq = COMPILE_TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-            let rand_hex = random_hex_128(pid, seq);
-            format!("rustauto_self_test_{pid}_{seq}_{rand_hex}_{stem}")
-        })
-    }
-
-    fn new_in_with<F>(base_dir: &Path, mut next_name: F) -> Result<Self, String>
-    where
-        F: FnMut() -> String,
-    {
-        let mut builder = DirBuilder::new();
-        builder.recursive(false);
-        #[cfg(unix)]
-        builder.mode(0o700);
-
-        for _ in 0..MAX_TEMP_DIR_ATTEMPTS {
-            let candidate = base_dir.join(next_name());
-            match builder.create(&candidate) {
-                Ok(()) => return Ok(Self { path: candidate }),
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(err) => {
-                    return Err(format!(
-                        "failed to create isolated temporary directory '{}': {err}",
-                        candidate.display()
-                    ));
-                }
-            }
-        }
-
-        Err(format!(
-            "failed to create isolated temporary directory under '{}' after {MAX_TEMP_DIR_ATTEMPTS} attempts: path collisions",
-            base_dir.display()
-        ))
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn random_hex_128(pid: u32, seq: u64) -> String {
-    let mut bytes = [0u8; 16];
-    let filled_from_os = fill_os_random(&mut bytes);
-    if !filled_from_os {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let mut h1 = RandomState::new().build_hasher();
-        h1.write_u32(pid);
-        h1.write_u64(seq);
-        h1.write_u128(nanos);
-        let a = h1.finish();
-
-        let mut h2 = RandomState::new().build_hasher();
-        h2.write_u64(a);
-        h2.write_u64(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        let b = h2.finish();
-
-        bytes[..8].copy_from_slice(&a.to_le_bytes());
-        bytes[8..].copy_from_slice(&b.to_le_bytes());
-    }
-
-    let mut hex = String::with_capacity(32);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
-}
-
-#[cfg(unix)]
-fn fill_os_random(buf: &mut [u8]) -> bool {
-    use std::io::Read;
-    fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(buf))
-        .is_ok()
-}
-
-#[cfg(not(unix))]
-fn fill_os_random(_buf: &mut [u8]) -> bool {
-    false
-}
-
-fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts.open(path)?;
-    file.write_all(contents)
-}
-
 fn validate_elf32(path: &Path, expected_machine: u16) -> Result<(), String> {
     let bytes = fs::read(path)
         .map_err(|err| format!("failed to read ELF output '{}': {err}", path.display()))?;
@@ -1834,7 +1881,7 @@ fn check_compile_link_with_workers(
         };
     }
 
-    let temp_guard = match TempDirGuard::new("compile_link") {
+    let temp_guard = match PrivateTempDir::new_with_suffix("rustauto_self_test", "compile_link") {
         Ok(guard) => guard,
         Err(err) => {
             return CheckCategoryReport {
@@ -2354,7 +2401,7 @@ exit 0
 
     #[test]
     fn required_constants_match_release_layout() {
-        assert_eq!(REQUIRED_BINARIES.len(), 20);
+        assert_eq!(REQUIRED_BINARIES.len(), 21);
         for expected in [
             "rustc",
             "cargo",
@@ -2366,6 +2413,7 @@ exit 0
             "llvm-profdata",
             "llvm-cov",
             "rustauto-self-test",
+            "rustauto-up",
             "rustauto-stack-analyzer",
             "rustauto-safety-check",
             "cargo-rustauto-cov",
@@ -2687,139 +2735,6 @@ exit 0
 
     #[cfg(unix)]
     #[test]
-    fn temp_dir_guard_creates_private_0700_unique_dirs_and_cleans_up_on_drop() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let (path_a, path_b) = {
-            let guard_a = TempDirGuard::new("unit_private_a")
-                .expect("failed to create first isolated temp dir");
-            let guard_b = TempDirGuard::new("unit_private_b")
-                .expect("failed to create second isolated temp dir");
-
-            let path_a = guard_a.path().to_path_buf();
-            let path_b = guard_b.path().to_path_buf();
-            assert_ne!(path_a, path_b, "consecutive temp dirs must be distinct");
-
-            for (path, expected_stem) in [(&path_a, "unit_private_a"), (&path_b, "unit_private_b")]
-            {
-                assert!(path.is_dir(), "expected dir to exist: {}", path.display());
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .expect("temp dir name must be valid UTF-8");
-                assert!(
-                    name.starts_with("rustauto_self_test_") && name.ends_with(expected_stem),
-                    "unexpected temp dir name: {name}"
-                );
-                let mode = fs::metadata(path)
-                    .expect("failed to stat temp dir")
-                    .permissions()
-                    .mode()
-                    & 0o777;
-                assert_eq!(mode, 0o700, "expected mode 0o700, got {mode:o}");
-            }
-
-            (path_a, path_b)
-        };
-
-        assert!(
-            !path_a.exists(),
-            "expected TempDirGuard to remove {} on drop",
-            path_a.display()
-        );
-        assert!(
-            !path_b.exists(),
-            "expected TempDirGuard to remove {} on drop",
-            path_b.display()
-        );
-    }
-
-    #[test]
-    fn temp_dir_guard_retries_on_collision_without_modifying_existing_dir() {
-        let base = TempDirGuard::new("collision_base").expect("failed to create base dir");
-        let existing_dir = base.path().join("colliding_dir");
-        fs::create_dir(&existing_dir).expect("failed to pre-create colliding dir");
-        let sentinel_file = existing_dir.join("sentinel.txt");
-        fs::write(&sentinel_file, b"keep-me").expect("failed to write sentinel");
-
-        let mut attempt = 0usize;
-        let guard = TempDirGuard::new_in_with(base.path(), || {
-            attempt += 1;
-            if attempt == 1 {
-                "colliding_dir".to_string()
-            } else {
-                "fresh_dir".to_string()
-            }
-        })
-        .expect("TempDirGuard should retry past AlreadyExists");
-
-        assert_eq!(attempt, 2);
-        assert_eq!(guard.path(), base.path().join("fresh_dir"));
-        assert!(guard.path().is_dir());
-        assert_eq!(
-            fs::read(&sentinel_file).expect("pre-existing sentinel must remain intact"),
-            b"keep-me"
-        );
-        drop(guard);
-
-        let mut exhausted_attempts = 0usize;
-        let err = TempDirGuard::new_in_with(base.path(), || {
-            exhausted_attempts += 1;
-            "colliding_dir".to_string()
-        })
-        .err()
-        .expect("exhausting all collision attempts must fail");
-        assert_eq!(exhausted_attempts, MAX_TEMP_DIR_ATTEMPTS);
-        assert!(
-            err.contains("path collisions"),
-            "expected collision error, got: {err}"
-        );
-        assert_eq!(
-            fs::read(&sentinel_file).expect("sentinel must remain intact after collision failure"),
-            b"keep-me"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn write_private_file_enforces_0600_and_rejects_existing_files_and_symlinks() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-
-        let dir = TempDirGuard::new("private_file_test").expect("failed to create temp dir");
-        let file_path = dir.path().join("smoke.rs");
-        write_private_file(&file_path, b"fn main() {}\n")
-            .expect("write_private_file should create new file");
-
-        let mode = fs::metadata(&file_path)
-            .expect("failed to stat private file")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600, "expected mode 0o600, got {mode:o}");
-
-        let dup_err = write_private_file(&file_path, b"overwrite")
-            .expect_err("write_private_file must reject existing file");
-        assert_eq!(dup_err.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(fs::read(&file_path).unwrap(), b"fn main() {}\n");
-
-        let canary_path = dir.path().join("canary.txt");
-        write_private_file(&canary_path, b"CANARY-UNTOUCHED\n")
-            .expect("failed to write canary file");
-        let symlink_path = dir.path().join("nostd_smoke.rs");
-        symlink(&canary_path, &symlink_path).expect("failed to create symlink");
-
-        let sym_err = write_private_file(&symlink_path, b"malicious-overwrite")
-            .expect_err("write_private_file must refuse to follow symlink");
-        assert_eq!(sym_err.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(
-            fs::read(&canary_path).unwrap(),
-            b"CANARY-UNTOUCHED\n",
-            "symlink target must not be overwritten"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn check_compile_link_does_not_overwrite_symlink_in_predicted_dir() {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -2852,7 +2767,7 @@ exit 0
                 "canary file was overwritten through pre-planted symlink"
             );
 
-            // Restore write permission so parent TempDirGuard can clean up scratch_tmp.
+            // Restore write permission so parent PrivateTempDir can clean up scratch_tmp.
             let mut rw_perms = fs::metadata(&predicted_dir).unwrap().permissions();
             rw_perms.set_mode(0o700);
             fs::set_permissions(&predicted_dir, rw_perms).unwrap();
@@ -2860,11 +2775,14 @@ exit 0
         }
 
         let scratch_tmp =
-            TempDirGuard::new("symlink_scratch_tmp").expect("failed to create scratch TMPDIR");
+            PrivateTempDir::new_with_suffix("rustauto_self_test", "symlink_scratch_tmp")
+                .expect("failed to create scratch TMPDIR");
         let canary_dir =
-            TempDirGuard::new("symlink_canary_dir").expect("failed to create canary dir");
+            PrivateTempDir::new_with_suffix("rustauto_self_test", "symlink_canary_dir")
+                .expect("failed to create canary dir");
         let empty_prefix =
-            TempDirGuard::new("symlink_empty_prefix").expect("failed to create empty prefix");
+            PrivateTempDir::new_with_suffix("rustauto_self_test", "symlink_empty_prefix")
+                .expect("failed to create empty prefix");
         let canary_path = canary_dir.path().join("canary.txt");
         write_private_file(&canary_path, SENTINEL).expect("failed to write canary file");
 
@@ -2890,6 +2808,43 @@ exit 0
         assert_eq!(
             fs::read(&canary_path).expect("failed to read canary after child exit"),
             SENTINEL
+        );
+    }
+
+    #[test]
+    fn resolve_default_prefix_fails_closed_for_nonexistent_explicit_and_exe_paths() {
+        let base = crate::temp_fs::PrivateTempDir::new("resolve_prefix_nonexistent").unwrap();
+        let missing = base.path().join("does_not_exist");
+        let regular_file = base.path().join("not_a_dir");
+        fs::write(&regular_file, b"file").unwrap();
+
+        let err_missing = resolve_default_prefix(Some(&missing), None).unwrap_err();
+        assert!(
+            err_missing.reason.contains(&missing.display().to_string()),
+            "err={err_missing}"
+        );
+        assert!(
+            err_missing
+                .checked
+                .iter()
+                .any(|c| c.contains(&missing.display().to_string())),
+            "err={err_missing}"
+        );
+
+        let err_file = resolve_default_prefix(Some(&regular_file), None).unwrap_err();
+        assert!(
+            err_file
+                .reason
+                .contains(&regular_file.display().to_string()),
+            "err={err_file}"
+        );
+
+        // Valid existing directory is accepted
+        let valid_dir = base.path().join("existing_prefix");
+        fs::create_dir_all(&valid_dir).unwrap();
+        assert_eq!(
+            resolve_default_prefix(Some(&valid_dir), None).unwrap(),
+            valid_dir
         );
     }
 }

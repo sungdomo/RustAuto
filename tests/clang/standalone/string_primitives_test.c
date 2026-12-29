@@ -10,6 +10,16 @@ static void *(*volatile fn_memset)(void *, int, size_t) = memset;
 static int (*volatile fn_memcmp)(const void *, const void *, size_t) = memcmp;
 static void *(*volatile fn_memchr)(const void *, int, size_t) = memchr;
 static size_t (*volatile fn_strlen)(const char *) = strlen;
+static size_t (*volatile fn_strnlen)(const char *, size_t) = strnlen;
+static int (*volatile fn_strcmp)(const char *, const char *) = strcmp;
+static int (*volatile fn_strncmp)(const char *, const char *, size_t) = strncmp;
+static char *(*volatile fn_strcpy)(char *, const char *) = strcpy;
+static char *(*volatile fn_strncpy)(char *, const char *, size_t) = strncpy;
+static char *(*volatile fn_strcat)(char *, const char *) = strcat;
+static char *(*volatile fn_strncat)(char *, const char *, size_t) = strncat;
+static char *(*volatile fn_strchr)(const char *, int) = strchr;
+static char *(*volatile fn_strrchr)(const char *, int) = strrchr;
+static char *(*volatile fn_strstr)(const char *, const char *) = strstr;
 
 enum {
   GUARD = 16,
@@ -347,6 +357,376 @@ static int test_strlen(void) {
   return 0;
 }
 
+static int test_strnlen(void) {
+  static const size_t lengths[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 129};
+  const size_t nlengths = sizeof(lengths) / sizeof(lengths[0]);
+
+  for (size_t off = 0; off < 4; ++off) {
+    char *s = (char *)(g_buf_a + GUARD + off);
+    for (size_t li = 0; li < nlengths; ++li) {
+      size_t len = lengths[li];
+      for (size_t i = 0; i < len; ++i)
+        s[i] = (char)((i & 1u) ? 0x80u + (i % 127u) : 0x01u + (i % 126u));
+      s[len] = '\0';
+      s[len + 1] = (char)0x7f;
+
+      if (fn_strnlen(s, 0) != 0)
+        return 70;
+      if (fn_strnlen(s, len) != len)
+        return 71;
+      if (fn_strnlen(s, len + 1) != len)
+        return 72;
+      if (fn_strnlen(s, len + 16) != len)
+        return 73;
+      if (len > 0 && fn_strnlen(s, len - 1) != len - 1)
+        return 74;
+      if (len > 5 && fn_strnlen(s, 5) != 5)
+        return 75;
+    }
+  }
+  return 0;
+}
+
+static int test_strcmp_strncmp(void) {
+  static const size_t lengths[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33};
+  const size_t nlengths = sizeof(lengths) / sizeof(lengths[0]);
+
+  for (size_t aoff = 0; aoff < 4; ++aoff) {
+    for (size_t boff = 0; boff < 4; ++boff) {
+      char *sa = (char *)(g_buf_a + GUARD + aoff);
+      char *sb = (char *)(g_buf_b + GUARD + boff);
+
+      for (size_t li = 0; li < nlengths; ++li) {
+        size_t len = lengths[li];
+        for (size_t i = 0; i < len; ++i) {
+          uint8_t v = (uint8_t)((i & 1u) ? (0x80u + (i % 127u)) : (0x01u + (i % 126u)));
+          sa[i] = (char)v;
+          sb[i] = (char)v;
+        }
+        sa[len] = '\0';
+        sb[len] = '\0';
+        /* Differing sentinel bytes strictly after NUL must be ignored. */
+        sa[len + 1] = (char)0x01;
+        sb[len + 1] = (char)0xff;
+
+        if (fn_strcmp(sa, sb) != 0)
+          return 80;
+        if (fn_strncmp(sa, sb, 0) != 0)
+          return 81;
+        if (fn_strncmp(sa, sb, len) != 0)
+          return 82;
+        if (fn_strncmp(sa, sb, len + 8) != 0)
+          return 83;
+      }
+
+      /* Mismatch at every position including high-bit unsigned ordering and NUL vs non-NUL */
+      for (size_t len = 1; len <= 17; ++len) {
+        for (size_t pos = 0; pos < len; ++pos) {
+          for (size_t i = 0; i < len; ++i) {
+            sa[i] = 'm';
+            sb[i] = 'm';
+          }
+          sa[len] = '\0';
+          sb[len] = '\0';
+
+          sa[pos] = (char)0x7f;
+          sb[pos] = (char)0x80;
+          if (fn_strcmp(sa, sb) >= 0)
+            return 84;
+          if (fn_strncmp(sa, sb, pos) != 0)
+            return 85;
+          if (fn_strncmp(sa, sb, pos + 1) >= 0)
+            return 86;
+          if (fn_strncmp(sa, sb, len + 4) >= 0)
+            return 87;
+
+          sa[pos] = (char)0x80;
+          sb[pos] = (char)0x7f;
+          if (fn_strcmp(sa, sb) <= 0)
+            return 88;
+          if (fn_strncmp(sa, sb, pos + 1) <= 0)
+            return 89;
+
+          /* Prefix vs longer string (NUL < non-NUL) */
+          sa[pos] = '\0';
+          sb[pos] = (char)0x01;
+          if (fn_strcmp(sa, sb) >= 0)
+            return 90;
+          if (fn_strncmp(sa, sb, pos) != 0)
+            return 91;
+          if (fn_strncmp(sa, sb, pos + 1) >= 0)
+            return 92;
+          if (fn_strcmp(sb, sa) <= 0)
+            return 93;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+static int test_strcpy_strncpy(void) {
+  static const size_t lengths[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 129};
+  const size_t nlengths = sizeof(lengths) / sizeof(lengths[0]);
+
+  for (size_t doff = 0; doff < 4; ++doff) {
+    for (size_t soff = 0; soff < 4; ++soff) {
+      for (size_t li = 0; li < nlengths; ++li) {
+        size_t len = lengths[li];
+        fill_pattern(g_buf_a, BUF_SZ, 0xa5u);
+        fill_pattern(g_buf_b, BUF_SZ, 0x3cu);
+        char *dst = (char *)(g_buf_a + GUARD + doff);
+        char *src = (char *)(g_buf_b + GUARD + soff);
+
+        for (size_t i = 0; i < len; ++i)
+          src[i] = (char)((i & 1u) ? (0x80u + (i % 127u)) : (0x01u + (i % 126u)));
+        src[len] = '\0';
+
+        for (size_t i = 0; i < BUF_SZ; ++i)
+          g_ref[i] = g_buf_a[i];
+        for (size_t i = 0; i <= len; ++i)
+          g_ref[GUARD + doff + i] = (uint8_t)src[i];
+
+        if (fn_strcpy(dst, src) != dst)
+          return 100;
+        if (!check_bytes(g_buf_a, g_ref, BUF_SZ))
+          return 101;
+
+        /* strncpy: n == 0, n < len, n == len, n > len (zero-padded tail) */
+        size_t ncases[4] = {0, len > 0 ? len - 1 : 0, len, len + 11};
+        for (size_t ci = 0; ci < 4; ++ci) {
+          size_t n = ncases[ci];
+          fill_pattern(g_buf_a, BUF_SZ, 0x5au);
+          for (size_t i = 0; i < BUF_SZ; ++i)
+            g_ref[i] = g_buf_a[i];
+          size_t copy_n = len < n ? len : n;
+          for (size_t i = 0; i < copy_n; ++i)
+            g_ref[GUARD + doff + i] = (uint8_t)src[i];
+          for (size_t i = copy_n; i < n; ++i)
+            g_ref[GUARD + doff + i] = 0x00u;
+
+          if (fn_strncpy(dst, src, n) != dst)
+            return 102;
+          if (!check_bytes(g_buf_a, g_ref, BUF_SZ))
+            return 103;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+static int test_strcat_strncat(void) {
+  static const size_t dst_lens[] = {0, 1, 3, 4, 7, 16};
+  static const size_t src_lens[] = {0, 1, 2, 3, 4, 5, 9, 17};
+  const size_t ndst = sizeof(dst_lens) / sizeof(dst_lens[0]);
+  const size_t nsrc = sizeof(src_lens) / sizeof(src_lens[0]);
+
+  for (size_t doff = 0; doff < 4; ++doff) {
+    for (size_t soff = 0; soff < 4; ++soff) {
+      for (size_t di = 0; di < ndst; ++di) {
+        for (size_t si = 0; si < nsrc; ++si) {
+          size_t dlen = dst_lens[di];
+          size_t slen = src_lens[si];
+          fill_pattern(g_buf_a, BUF_SZ, 0xc3u);
+          fill_pattern(g_buf_b, BUF_SZ, 0x69u);
+          char *dst = (char *)(g_buf_a + GUARD + doff);
+          char *src = (char *)(g_buf_b + GUARD + soff);
+
+          for (size_t i = 0; i < dlen; ++i)
+            dst[i] = (char)('A' + (i % 26u));
+          dst[dlen] = '\0';
+          for (size_t i = 0; i < slen; ++i)
+            src[i] = (char)(0x80u + (i % 64u));
+          src[slen] = '\0';
+
+          for (size_t i = 0; i < BUF_SZ; ++i)
+            g_ref[i] = g_buf_a[i];
+          for (size_t i = 0; i <= slen; ++i)
+            g_ref[GUARD + doff + dlen + i] = (uint8_t)src[i];
+
+          if (fn_strcat(dst, src) != dst)
+            return 110;
+          if (!check_bytes(g_buf_a, g_ref, BUF_SZ))
+            return 111;
+
+          /* strncat with n == 0, n < slen, n == slen, n > slen */
+          size_t ncases[4] = {0, slen > 0 ? slen - 1 : 0, slen, slen + 7};
+          for (size_t ci = 0; ci < 4; ++ci) {
+            size_t n = ncases[ci];
+            fill_pattern(g_buf_a, BUF_SZ, 0x3cu);
+            for (size_t i = 0; i < dlen; ++i)
+              dst[i] = (char)('a' + (i % 26u));
+            dst[dlen] = '\0';
+
+            for (size_t i = 0; i < BUF_SZ; ++i)
+              g_ref[i] = g_buf_a[i];
+            size_t app = slen < n ? slen : n;
+            for (size_t i = 0; i < app; ++i)
+              g_ref[GUARD + doff + dlen + i] = (uint8_t)src[i];
+            g_ref[GUARD + doff + dlen + app] = 0x00u;
+
+            if (fn_strncat(dst, src, n) != dst)
+              return 112;
+            if (!check_bytes(g_buf_a, g_ref, BUF_SZ))
+              return 113;
+          }
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+static int test_strchr_strrchr(void) {
+  static const int targets[] = {0x00, 0x01, 0x41, 0x7f, 0x80, 0xfe, 0xff, 0x100, -1};
+  const size_t ntargets = sizeof(targets) / sizeof(targets[0]);
+
+  for (size_t off = 0; off < 4; ++off) {
+    char *s = (char *)(g_buf_a + GUARD + off);
+    for (size_t ti = 0; ti < ntargets; ++ti) {
+      int tc = targets[ti];
+      uint8_t tb = (uint8_t)tc;
+      uint8_t fill = (tb == 0x55u) ? 0x56u : 0x55u;
+
+      for (size_t len = 0; len <= 24; ++len) {
+        for (size_t i = 0; i < len; ++i)
+          s[i] = (char)fill;
+        s[len] = '\0';
+        /* Target byte right after NUL must NOT be matched when tb != 0. */
+        s[len + 1] = (char)tb;
+        s[len + 2] = (char)tb;
+
+        if (tb == 0u) {
+          if (fn_strchr(s, tc) != s + len)
+            return 120;
+          if (fn_strrchr(s, tc) != s + len)
+            return 121;
+        } else {
+          if (fn_strchr(s, tc) != NULL)
+            return 122;
+          if (fn_strrchr(s, tc) != NULL)
+            return 123;
+
+          for (size_t pos = 0; pos < len; ++pos) {
+            for (size_t i = 0; i < len; ++i)
+              s[i] = (char)fill;
+            s[pos] = (char)tb;
+            s[len] = '\0';
+            if (fn_strchr(s, tc) != s + pos)
+              return 124;
+            if (fn_strrchr(s, tc) != s + pos)
+              return 125;
+
+            /* Multiple occurrences: strchr returns first, strrchr returns last. */
+            if (pos + 1 < len) {
+              s[len - 1] = (char)tb;
+              if (fn_strchr(s, tc) != s + pos)
+                return 126;
+              if (fn_strrchr(s, tc) != s + len - 1)
+                return 127;
+            }
+          }
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+static int test_strstr(void) {
+  for (size_t hoff = 0; hoff < 4; ++hoff) {
+    char *h = (char *)(g_buf_a + GUARD + hoff);
+    char *n = (char *)(g_buf_b + GUARD + (hoff ^ 1u));
+
+    /* Empty needle returns haystack */
+    h[0] = 'a';
+    h[1] = '\0';
+    n[0] = '\0';
+    if (fn_strstr(h, n) != h)
+      return 130;
+    h[0] = '\0';
+    if (fn_strstr(h, n) != h)
+      return 131;
+
+    /* Single-character needle */
+    for (size_t i = 0; i < 20; ++i)
+      h[i] = (char)('a' + (i % 10u));
+    h[20] = '\0';
+    n[0] = 'j';
+    n[1] = '\0';
+    if (fn_strstr(h, n) != h + 9)
+      return 132;
+    n[0] = 'z';
+    if (fn_strstr(h, n) != NULL)
+      return 133;
+
+    /* Needle longer than haystack */
+    h[0] = 'a';
+    h[1] = 'b';
+    h[2] = '\0';
+    n[0] = 'a';
+    n[1] = 'b';
+    n[2] = 'c';
+    n[3] = '\0';
+    if (fn_strstr(h, n) != NULL)
+      return 134;
+
+    /* High-bit bytes in haystack and needle */
+    for (size_t i = 0; i < 32; ++i)
+      h[i] = (char)(0x80u + (i % 16u));
+    h[32] = '\0';
+    n[0] = (char)0x8au;
+    n[1] = (char)0x8bu;
+    n[2] = (char)0x8cu;
+    n[3] = '\0';
+    if (fn_strstr(h, n) != h + 10)
+      return 135;
+
+    /* Repeating-prefix needle: "aaa...aab" in "aaa...aaab" (periodic & non-periodic) */
+    for (size_t i = 0; i < 200; ++i)
+      h[i] = 'a';
+    h[200] = 'b';
+    h[201] = '\0';
+    for (size_t i = 0; i < 31; ++i)
+      n[i] = 'a';
+    n[31] = 'b';
+    n[32] = '\0';
+    if (fn_strstr(h, n) != h + 169)
+      return 136;
+
+    /* Repeating-prefix needle absent */
+    h[200] = 'a';
+    if (fn_strstr(h, n) != NULL)
+      return 137;
+
+    /* Periodic needle: "abababac" in "ababababababac" */
+    const char *ph = "ababababababac";
+    const char *pn = "abababac";
+    fn_strcpy(h, ph);
+    fn_strcpy(n, pn);
+    if (fn_strstr(h, n) != h + 6)
+      return 138;
+
+    /* Match at start, middle, and exact end */
+    const char *mh = "0123456789abcdef";
+    fn_strcpy(h, mh);
+    fn_strcpy(n, "0123");
+    if (fn_strstr(h, n) != h)
+      return 139;
+    fn_strcpy(n, "789a");
+    if (fn_strstr(h, n) != h + 7)
+      return 140;
+    fn_strcpy(n, "cdef");
+    if (fn_strstr(h, n) != h + 12)
+      return 141;
+    fn_strcpy(n, "cdefg");
+    if (fn_strstr(h, n) != NULL)
+      return 142;
+  }
+  return 0;
+}
+
 int main(void) {
   int rc = 0;
   if ((rc = test_memcpy()) != 0)
@@ -360,6 +740,18 @@ int main(void) {
   if ((rc = test_memchr()) != 0)
     return rc;
   if ((rc = test_strlen()) != 0)
+    return rc;
+  if ((rc = test_strnlen()) != 0)
+    return rc;
+  if ((rc = test_strcmp_strncmp()) != 0)
+    return rc;
+  if ((rc = test_strcpy_strncpy()) != 0)
+    return rc;
+  if ((rc = test_strcat_strncat()) != 0)
+    return rc;
+  if ((rc = test_strchr_strrchr()) != 0)
+    return rc;
+  if ((rc = test_strstr()) != 0)
     return rc;
   return 0;
 }

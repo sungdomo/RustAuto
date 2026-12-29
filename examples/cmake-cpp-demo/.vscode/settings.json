@@ -1,8 +1,13 @@
 {
-  "clangd.path": "${env:HOME}/.local/rustauto/current/bin/clangd",
+  "rust-analyzer.linkedProjects": [
+    "rust_dsp/Cargo.toml"
+  ],
+  "rust-analyzer.cargo.target": "tricore-tc162-unknown-none-eabi",
+  "rust-analyzer.cargo.allTargets": false,
+  "clangd.path": "clangd",
   "clangd.arguments": [
     "--background-index",
     "--compile-commands-dir=${workspaceFolder}/build",
-    "--query-driver=${env:HOME}/.local/rustauto/current/bin/clang*"
+    "--query-driver=${env:RUSTAUTO_TOOLCHAIN_DIR}/bin/clang*,**/bin/clang*"
   ]
 }

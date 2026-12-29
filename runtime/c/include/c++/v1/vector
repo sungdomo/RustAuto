@@ -1,0 +1,371 @@
+#ifndef _RUSTAUTO_CXX_VECTOR
+#define _RUSTAUTO_CXX_VECTOR
+
+#include <cstddef>
+#include <exception>
+#include <initializer_list>
+#include <iterator>
+#include <new>
+#include <type_traits>
+#include <utility>
+
+namespace std {
+
+template <typename T>
+class vector {
+  T *data_ = nullptr;
+  size_t size_ = 0u;
+  size_t cap_ = 0u;
+
+  static T *alloc_raw(size_t n) {
+    if (n == 0u)
+      return nullptr;
+    return static_cast<T *>(::operator new(n * sizeof(T)));
+  }
+
+  static void free_raw(T *p) noexcept {
+    ::operator delete(p);
+  }
+
+  void destroy_range(T *first, T *last) noexcept {
+    if constexpr (!is_trivially_destructible_v<T>) {
+      for (T *p = last; p != first;) {
+        --p;
+        p->~T();
+      }
+    }
+  }
+
+  void reallocate(size_t new_cap) {
+    T *new_data = alloc_raw(new_cap);
+    size_t i = 0u;
+#ifdef __cpp_exceptions
+    try {
+#endif
+      for (; i < size_; ++i)
+        ::new (static_cast<void *>(new_data + i)) T(std::move(data_[i]));
+#ifdef __cpp_exceptions
+    } catch (...) {
+      destroy_range(new_data, new_data + i);
+      free_raw(new_data);
+      throw;
+    }
+#endif
+    destroy_range(data_, data_ + size_);
+    free_raw(data_);
+    data_ = new_data;
+    cap_ = new_cap;
+  }
+
+  void grow_for(size_t needed) {
+    if (needed <= cap_)
+      return;
+    size_t new_cap = cap_ ? cap_ * 2u : 4u;
+    if (new_cap < needed)
+      new_cap = needed;
+    reallocate(new_cap);
+  }
+
+public:
+  using value_type = T;
+  using size_type = size_t;
+  using difference_type = ptrdiff_t;
+  using reference = T &;
+  using const_reference = const T &;
+  using pointer = T *;
+  using const_pointer = const T *;
+  using iterator = T *;
+  using const_iterator = const T *;
+
+  vector() noexcept = default;
+
+  explicit vector(size_t count) {
+    if (count > 0u) {
+      data_ = alloc_raw(count);
+      cap_ = count;
+      for (size_t i = 0u; i < count; ++i) {
+        ::new (static_cast<void *>(data_ + i)) T();
+        ++size_;
+      }
+    }
+  }
+
+  vector(size_t count, const T &val) {
+    if (count > 0u) {
+      data_ = alloc_raw(count);
+      cap_ = count;
+      for (size_t i = 0u; i < count; ++i) {
+        ::new (static_cast<void *>(data_ + i)) T(val);
+        ++size_;
+      }
+    }
+  }
+
+  vector(initializer_list<T> init) {
+    reserve(init.size());
+    for (const T &v : init)
+      push_back(v);
+  }
+
+  template <typename InputIt, typename = enable_if_t<!is_integral_v<InputIt>>>
+  vector(InputIt first, InputIt last) {
+    for (; first != last; ++first)
+      push_back(*first);
+  }
+
+  vector(const vector &other) {
+    if (other.size_ > 0u) {
+      data_ = alloc_raw(other.size_);
+      cap_ = other.size_;
+      for (size_t i = 0u; i < other.size_; ++i) {
+        ::new (static_cast<void *>(data_ + i)) T(other.data_[i]);
+        ++size_;
+      }
+    }
+  }
+
+  vector(vector &&other) noexcept
+      : data_(other.data_), size_(other.size_), cap_(other.cap_) {
+    other.data_ = nullptr;
+    other.size_ = 0u;
+    other.cap_ = 0u;
+  }
+
+  ~vector() {
+    destroy_range(data_, data_ + size_);
+    free_raw(data_);
+  }
+
+  vector &operator=(const vector &other) {
+    if (this != &other) {
+      vector tmp(other);
+      swap(tmp);
+    }
+    return *this;
+  }
+
+  vector &operator=(vector &&other) noexcept {
+    if (this != &other) {
+      destroy_range(data_, data_ + size_);
+      free_raw(data_);
+      data_ = other.data_;
+      size_ = other.size_;
+      cap_ = other.cap_;
+      other.data_ = nullptr;
+      other.size_ = 0u;
+      other.cap_ = 0u;
+    }
+    return *this;
+  }
+
+  vector &operator=(initializer_list<T> init) {
+    vector tmp(init);
+    swap(tmp);
+    return *this;
+  }
+
+  void assign(size_t count, const T &val) {
+    clear();
+    reserve(count);
+    for (size_t i = 0u; i < count; ++i)
+      push_back(val);
+  }
+
+  T &at(size_t pos) {
+    if (pos >= size_)
+      detail::throw_out_of_range("vector::at");
+    return data_[pos];
+  }
+
+  const T &at(size_t pos) const {
+    if (pos >= size_)
+      detail::throw_out_of_range("vector::at");
+    return data_[pos];
+  }
+
+  T &operator[](size_t pos) noexcept { return data_[pos]; }
+  const T &operator[](size_t pos) const noexcept { return data_[pos]; }
+  T &front() noexcept { return data_[0]; }
+  const T &front() const noexcept { return data_[0]; }
+  T &back() noexcept { return data_[size_ - 1u]; }
+  const T &back() const noexcept { return data_[size_ - 1u]; }
+  T *data() noexcept { return data_; }
+  const T *data() const noexcept { return data_; }
+
+  iterator begin() noexcept { return data_; }
+  const_iterator begin() const noexcept { return data_; }
+  const_iterator cbegin() const noexcept { return data_; }
+  iterator end() noexcept { return data_ + size_; }
+  const_iterator end() const noexcept { return data_ + size_; }
+  const_iterator cend() const noexcept { return data_ + size_; }
+  reverse_iterator<iterator> rbegin() noexcept { return reverse_iterator<iterator>(end()); }
+  reverse_iterator<const_iterator> rbegin() const noexcept { return reverse_iterator<const_iterator>(end()); }
+  reverse_iterator<iterator> rend() noexcept { return reverse_iterator<iterator>(begin()); }
+  reverse_iterator<const_iterator> rend() const noexcept { return reverse_iterator<const_iterator>(begin()); }
+
+  bool empty() const noexcept { return size_ == 0u; }
+  size_t size() const noexcept { return size_; }
+  size_t capacity() const noexcept { return cap_; }
+  size_t max_size() const noexcept { return static_cast<size_t>(-1) / sizeof(T); }
+
+  void reserve(size_t new_cap) {
+    if (new_cap > cap_)
+      reallocate(new_cap);
+  }
+
+  void shrink_to_fit() {
+    if (size_ < cap_)
+      reallocate(size_);
+  }
+
+  void clear() noexcept {
+    destroy_range(data_, data_ + size_);
+    size_ = 0u;
+  }
+
+  void push_back(const T &val) {
+    if (size_ == cap_) {
+      T copy(val);
+      grow_for(size_ + 1u);
+      ::new (static_cast<void *>(data_ + size_)) T(std::move(copy));
+    } else {
+      ::new (static_cast<void *>(data_ + size_)) T(val);
+    }
+    ++size_;
+  }
+
+  void push_back(T &&val) {
+    if (size_ == cap_) {
+      T moved(std::move(val));
+      grow_for(size_ + 1u);
+      ::new (static_cast<void *>(data_ + size_)) T(std::move(moved));
+    } else {
+      ::new (static_cast<void *>(data_ + size_)) T(std::move(val));
+    }
+    ++size_;
+  }
+
+  template <typename... Args>
+  T &emplace_back(Args &&...args) {
+    if (size_ == cap_)
+      grow_for(size_ + 1u);
+    T *slot = ::new (static_cast<void *>(data_ + size_)) T(std::forward<Args>(args)...);
+    ++size_;
+    return *slot;
+  }
+
+  void pop_back() noexcept {
+    if (size_ > 0u) {
+      --size_;
+      if constexpr (!is_trivially_destructible_v<T>)
+        data_[size_].~T();
+    }
+  }
+
+  iterator insert(const_iterator pos, const T &val) {
+    size_t idx = static_cast<size_t>(pos - data_);
+    T copy(val);
+    return emplace(data_ + idx, std::move(copy));
+  }
+
+  iterator insert(const_iterator pos, T &&val) {
+    size_t idx = static_cast<size_t>(pos - data_);
+    return emplace(data_ + idx, std::move(val));
+  }
+
+  template <typename... Args>
+  iterator emplace(const_iterator pos, Args &&...args) {
+    size_t idx = static_cast<size_t>(pos - data_);
+    if (idx == size_) {
+      emplace_back(std::forward<Args>(args)...);
+      return data_ + idx;
+    }
+    T val(std::forward<Args>(args)...);
+    grow_for(size_ + 1u);
+    ::new (static_cast<void *>(data_ + size_)) T(std::move(data_[size_ - 1u]));
+    for (size_t i = size_ - 1u; i > idx; --i)
+      data_[i] = std::move(data_[i - 1u]);
+    data_[idx] = std::move(val);
+    ++size_;
+    return data_ + idx;
+  }
+
+  iterator erase(const_iterator pos) {
+    size_t idx = static_cast<size_t>(pos - data_);
+    for (size_t i = idx; i + 1u < size_; ++i)
+      data_[i] = std::move(data_[i + 1u]);
+    pop_back();
+    return data_ + idx;
+  }
+
+  iterator erase(const_iterator first, const_iterator last) {
+    size_t idx = static_cast<size_t>(first - data_);
+    size_t count = static_cast<size_t>(last - first);
+    if (count == 0u)
+      return data_ + idx;
+    for (size_t i = idx; i + count < size_; ++i)
+      data_[i] = std::move(data_[i + count]);
+    destroy_range(data_ + (size_ - count), data_ + size_);
+    size_ -= count;
+    return data_ + idx;
+  }
+
+  void resize(size_t count) {
+    if (count < size_) {
+      destroy_range(data_ + count, data_ + size_);
+      size_ = count;
+    } else if (count > size_) {
+      reserve(count);
+      while (size_ < count) {
+        ::new (static_cast<void *>(data_ + size_)) T();
+        ++size_;
+      }
+    }
+  }
+
+  void resize(size_t count, const T &val) {
+    if (count < size_) {
+      destroy_range(data_ + count, data_ + size_);
+      size_ = count;
+    } else if (count > size_) {
+      reserve(count);
+      while (size_ < count) {
+        ::new (static_cast<void *>(data_ + size_)) T(val);
+        ++size_;
+      }
+    }
+  }
+
+  void swap(vector &other) noexcept {
+    std::swap(data_, other.data_);
+    std::swap(size_, other.size_);
+    std::swap(cap_, other.cap_);
+  }
+
+  friend bool operator==(const vector &a, const vector &b) {
+    if (a.size_ != b.size_)
+      return false;
+    for (size_t i = 0u; i < a.size_; ++i) {
+      if (!(a.data_[i] == b.data_[i]))
+        return false;
+    }
+    return true;
+  }
+
+  friend bool operator!=(const vector &a, const vector &b) { return !(a == b); }
+
+  friend bool operator<(const vector &a, const vector &b) {
+    size_t n = a.size_ < b.size_ ? a.size_ : b.size_;
+    for (size_t i = 0u; i < n; ++i) {
+      if (a.data_[i] < b.data_[i])
+        return true;
+      if (b.data_[i] < a.data_[i])
+        return false;
+    }
+    return a.size_ < b.size_;
+  }
+};
+
+} // namespace std
+
+#endif

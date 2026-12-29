@@ -34,8 +34,17 @@ lldiv_t lldiv(long long numer, long long denom);
 
 int atoi(const char *nptr);
 long atol(const char *nptr);
+long long atoll(const char *nptr);
+double atof(const char *nptr);
 long strtol(const char *nptr, char **endptr, int base);
 unsigned long strtoul(const char *nptr, char **endptr, int base);
+long long strtoll(const char *nptr, char **endptr, int base);
+unsigned long long strtoull(const char *nptr, char **endptr, int base);
+double strtod(const char *nptr, char **endptr);
+float strtof(const char *nptr, char **endptr);
+
+int rand(void);
+void srand(unsigned int seed);
 
 void qsort(void *base, size_t nmemb, size_t size,
            int (*compar)(const void *, const void *));

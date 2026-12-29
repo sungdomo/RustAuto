@@ -5,6 +5,7 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 add_library(dsp_c STATIC src/dsp_c.c)
 target_include_directories(dsp_c PUBLIC src)
@@ -43,7 +44,6 @@ endif()
 
 option(RUSTAUTO_ENABLE_CLANG_TIDY "Run clang-tidy automotive safety checks on C/C++ sources" OFF)
 if(RUSTAUTO_ENABLE_CLANG_TIDY AND COMMAND rustauto_add_clang_tidy)
-  set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
   rustauto_add_clang_tidy(dsp_c
     PRESET c11
     TEXT "${CMAKE_CURRENT_BINARY_DIR}/dsp_c.clang-tidy.txt"

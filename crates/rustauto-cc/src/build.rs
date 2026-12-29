@@ -6,7 +6,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 
 use crate::Error;
@@ -16,6 +16,15 @@ use crate::toolchain::Toolchain;
 /// Environment variable set by `cargo-rustauto-cov` to propagate coverage mode
 /// into Cargo build scripts without requiring per-crate `build.rs` edits.
 pub const ENV_COV_MODE: &str = "RUSTAUTO_COV_MODE";
+
+/// Environment variable to enable or configure Clang JSON Compilation Database
+/// (`compile_commands.json`) export from `rustauto-cc`.
+///
+/// Accepts boolean values (`1`/`true`/`on`/`yes` to enable at the default target
+/// path, `0`/`false`/`off`/`no` to disable) or a file/directory path.
+pub const ENV_EXPORT_COMPILE_COMMANDS: &str = "RUSTAUTO_EXPORT_COMPILE_COMMANDS";
+
+static COMPILE_DB_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Source-based LLVM coverage instrumentation mode for freestanding C/C++ builds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +76,8 @@ struct CompileJob {
     index: usize,
     program: PathBuf,
     args: Vec<String>,
+    compiler: PathBuf,
+    compile_args: Vec<String>,
     input: PathBuf,
     output: PathBuf,
     depfile: PathBuf,
@@ -84,6 +95,21 @@ enum FilePrefixMap {
     Auto,
     Custom(String),
     Disabled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SafetyCheckResolution {
+    Enabled(PathBuf),
+    Disabled,
+    FallbackMissing { expected_path: PathBuf },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CompileCommandsExport {
+    Auto,
+    Disabled,
+    DefaultPath,
+    CustomPath(PathBuf),
 }
 
 /// Builder for compiling freestanding C and C++ sources and archiving them with `llvm-ar rcsD`.
@@ -108,6 +134,7 @@ pub struct Build<'a> {
     emit_cargo_directives: bool,
     jobs: Option<usize>,
     coverage_mode: Option<CoverageMode>,
+    compile_commands: CompileCommandsExport,
 }
 
 impl<'a> Build<'a> {
@@ -133,6 +160,7 @@ impl<'a> Build<'a> {
             emit_cargo_directives: true,
             jobs: None,
             coverage_mode: None,
+            compile_commands: CompileCommandsExport::Auto,
         }
     }
 
@@ -260,14 +288,18 @@ impl<'a> Build<'a> {
 
     /// Explicitly enable or disable wrapping `clang`/`clang++` with `rustauto-safety-check`.
     ///
-    /// By default (when unset), `rustauto-cc` wraps compiler invocations with
-    /// `rustauto-safety-check` when the binary is found in the toolchain `bin/` directory or
-    /// `RUSTC_WRAPPER` and `RUSTAUTO_SAFETY_CHECK` is not set to a falsy boolean
-    /// (`"0"`, `"false"`, `"off"`, `"no"`), falling back
-    /// to direct `clang`/`clang++` invocation if the wrapper binary is absent.
-    /// Calling `.safety_check(true)` requires `rustauto-safety-check` to be present and fails
-    /// if it cannot be located. Calling `.safety_check(false)` always invokes `clang`/`clang++`
-    /// directly.
+    /// By default (when unset and `RUSTAUTO_SAFETY_CHECK` is unset or empty/whitespace),
+    /// `rustauto-cc` wraps compiler invocations with `rustauto-safety-check` when the binary is
+    /// found in the toolchain `bin/` directory or `RUSTC_WRAPPER`. If the wrapper binary is
+    /// absent in implicit default mode, `rustauto-cc` falls back to direct `clang`/`clang++`
+    /// invocation and emits a `cargo:warning=` diagnostic (when `emit_cargo_directives` is
+    /// enabled).
+    ///
+    /// Calling `.safety_check(true)` or setting `RUSTAUTO_SAFETY_CHECK` to a truthy boolean
+    /// (`"1"`, `"true"`, `"on"`, `"yes"`) fails closed with [`Error::ToolchainNotFound`] if
+    /// `rustauto-safety-check` cannot be located. Calling `.safety_check(false)` (which takes
+    /// precedence over `RUSTAUTO_SAFETY_CHECK`) or setting `RUSTAUTO_SAFETY_CHECK` to a falsy
+    /// boolean (`"0"`, `"false"`, `"off"`, `"no"`) silently invokes `clang`/`clang++` directly.
     pub fn safety_check(&mut self, enable: bool) -> &mut Self {
         self.safety_check = Some(enable);
         self
@@ -303,6 +335,118 @@ impl<'a> Build<'a> {
     pub fn coverage_mode(&mut self, mode: CoverageMode) -> &mut Self {
         self.coverage_mode = Some(mode);
         self
+    }
+
+    /// Enable or disable exporting a Clang JSON Compilation Database (`compile_commands.json`).
+    ///
+    /// By default (when unset), compilation database export is disabled unless
+    /// `RUSTAUTO_EXPORT_COMPILE_COMMANDS` is set in the environment, so `cargo package`,
+    /// `cargo publish`, and hermetic CI builds never write outside `OUT_DIR`.
+    /// Passing `true` writes `compile_commands.json` atomically to
+    /// `<CARGO_TARGET_DIR>/rustauto/compile_commands.json` (or
+    /// `<CARGO_MANIFEST_DIR>/target/rustauto/compile_commands.json`).
+    /// Passing `false` disables export even if `RUSTAUTO_EXPORT_COMPILE_COMMANDS` is set.
+    pub fn export_compile_commands(&mut self, enable: bool) -> &mut Self {
+        self.compile_commands = if enable {
+            CompileCommandsExport::DefaultPath
+        } else {
+            CompileCommandsExport::Disabled
+        };
+        self
+    }
+
+    /// Export a Clang JSON Compilation Database (`compile_commands.json`) to an explicit
+    /// file path or directory (if `path` does not end in `.json`, `compile_commands.json`
+    /// is appended).
+    pub fn compile_commands_path(&mut self, path: impl Into<PathBuf>) -> &mut Self {
+        self.compile_commands = CompileCommandsExport::CustomPath(path.into());
+        self
+    }
+
+    pub(crate) fn resolve_compile_commands_path_with_env<F>(
+        &self,
+        out_dir: &Path,
+        get_env: &F,
+    ) -> Result<Option<PathBuf>, Error>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let manifest_dir = get_env("CARGO_MANIFEST_DIR")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let default_path = || -> PathBuf {
+            if let Some(target_dir) = get_env("CARGO_TARGET_DIR")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                PathBuf::from(target_dir)
+                    .join("rustauto")
+                    .join("compile_commands.json")
+            } else if let Some(ref manifest) = manifest_dir {
+                manifest
+                    .join("target")
+                    .join("rustauto")
+                    .join("compile_commands.json")
+            } else {
+                out_dir.join("compile_commands.json")
+            }
+        };
+
+        let normalize_custom = |raw: PathBuf| -> Result<PathBuf, Error> {
+            if raw.as_os_str().is_empty() {
+                return Err(Error::InvalidConfig(
+                    "compile_commands_path must not be empty".to_string(),
+                ));
+            }
+            let resolved = if raw.is_relative() {
+                match &manifest_dir {
+                    Some(manifest) => manifest.join(&raw),
+                    None => raw,
+                }
+            } else {
+                raw
+            };
+            let is_json_file = resolved
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+            if is_json_file {
+                Ok(resolved)
+            } else {
+                Ok(resolved.join("compile_commands.json"))
+            }
+        };
+
+        match &self.compile_commands {
+            CompileCommandsExport::Disabled => Ok(None),
+            CompileCommandsExport::DefaultPath => Ok(Some(default_path())),
+            CompileCommandsExport::CustomPath(path) => Ok(Some(normalize_custom(path.clone())?)),
+            CompileCommandsExport::Auto => {
+                let Some(raw) = get_env(ENV_EXPORT_COMPILE_COMMANDS) else {
+                    return Ok(None);
+                };
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Ok(None);
+                }
+                if trimmed.eq_ignore_ascii_case("1")
+                    || trimmed.eq_ignore_ascii_case("true")
+                    || trimmed.eq_ignore_ascii_case("on")
+                    || trimmed.eq_ignore_ascii_case("yes")
+                {
+                    Ok(Some(default_path()))
+                } else if trimmed.eq_ignore_ascii_case("0")
+                    || trimmed.eq_ignore_ascii_case("false")
+                    || trimmed.eq_ignore_ascii_case("off")
+                    || trimmed.eq_ignore_ascii_case("no")
+                {
+                    Ok(None)
+                } else {
+                    Ok(Some(normalize_custom(PathBuf::from(trimmed))?))
+                }
+            }
+        }
     }
 
     /// Resolve the active [`CoverageMode`] using an injected environment lookup.
@@ -428,27 +572,33 @@ impl<'a> Build<'a> {
         Ok(args)
     }
 
-    pub(crate) fn resolve_safety_check_bin_with_env<F>(
+    pub(crate) fn resolve_safety_check_with_env<F>(
         &self,
         get_env: &F,
-    ) -> Result<Option<PathBuf>, Error>
+    ) -> Result<SafetyCheckResolution, Error>
     where
         F: Fn(&str) -> Option<String>,
     {
         if self.safety_check == Some(false) {
-            return Ok(None);
+            return Ok(SafetyCheckResolution::Disabled);
         }
 
-        if self.safety_check.is_none()
-            && let Some(val) = get_env("RUSTAUTO_SAFETY_CHECK")
-            && parse_bool_env("RUSTAUTO_SAFETY_CHECK", &val)? == Some(false)
-        {
-            return Ok(None);
-        }
+        let env_opt_in = if self.safety_check.is_none() {
+            match get_env("RUSTAUTO_SAFETY_CHECK") {
+                Some(val) => match parse_bool_env("RUSTAUTO_SAFETY_CHECK", &val)? {
+                    Some(false) => return Ok(SafetyCheckResolution::Disabled),
+                    Some(true) => true,
+                    None => false,
+                },
+                None => false,
+            }
+        } else {
+            false
+        };
 
         let tc_wrapper = self.toolchain.tool("rustauto-safety-check");
         if tc_wrapper.is_file() {
-            return Ok(Some(tc_wrapper));
+            return Ok(SafetyCheckResolution::Enabled(tc_wrapper));
         }
 
         if let Some(wrapper_env) = get_env("RUSTC_WRAPPER") {
@@ -457,7 +607,7 @@ impl<'a> Build<'a> {
                 let candidate = PathBuf::from(trimmed);
                 if is_rustauto_safety_check_path(&candidate) {
                     if candidate.is_file() {
-                        return Ok(Some(candidate));
+                        return Ok(SafetyCheckResolution::Enabled(candidate));
                     }
                     if candidate.components().count() == 1
                         && let Some(path_var) = get_env("PATH")
@@ -465,7 +615,7 @@ impl<'a> Build<'a> {
                         for dir in env::split_paths(&path_var) {
                             let resolved = dir.join(&candidate);
                             if resolved.is_file() {
-                                return Ok(Some(resolved));
+                                return Ok(SafetyCheckResolution::Enabled(resolved));
                             }
                         }
                     }
@@ -476,13 +626,40 @@ impl<'a> Build<'a> {
         if self.safety_check == Some(true) {
             return Err(Error::ToolchainNotFound {
                 details: format!(
-                    "safety_check(true) requested, but 'rustauto-safety-check' was not found in '{}' or RUSTC_WRAPPER",
-                    self.toolchain.bin_dir().display()
+                    "safety_check(true) requested, but 'rustauto-safety-check' was not found at '{}' or via RUSTC_WRAPPER; install 'rustauto-safety-check' or opt out with .safety_check(false) or RUSTAUTO_SAFETY_CHECK=0",
+                    tc_wrapper.display()
                 ),
             });
         }
 
-        Ok(None)
+        if env_opt_in {
+            return Err(Error::ToolchainNotFound {
+                details: format!(
+                    "RUSTAUTO_SAFETY_CHECK enabled, but 'rustauto-safety-check' was not found at '{}' or via RUSTC_WRAPPER; install 'rustauto-safety-check' or opt out with RUSTAUTO_SAFETY_CHECK=0 or .safety_check(false)",
+                    tc_wrapper.display()
+                ),
+            });
+        }
+
+        Ok(SafetyCheckResolution::FallbackMissing {
+            expected_path: tc_wrapper,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolve_safety_check_bin_with_env<F>(
+        &self,
+        get_env: &F,
+    ) -> Result<Option<PathBuf>, Error>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        match self.resolve_safety_check_with_env(get_env)? {
+            SafetyCheckResolution::Enabled(path) => Ok(Some(path)),
+            SafetyCheckResolution::Disabled | SafetyCheckResolution::FallbackMissing { .. } => {
+                Ok(None)
+            }
+        }
     }
 
     /// Compile all registered C/C++ sources, archive them into `lib<lib_name>.a` with
@@ -562,6 +739,10 @@ impl<'a> Build<'a> {
                 "cargo:rerun-if-env-changed=RUSTAUTO_AUDIT_MANIFEST"
             );
             let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed={ENV_COV_MODE}");
+            let _ = writeln!(
+                stdout_out,
+                "cargo:rerun-if-env-changed={ENV_EXPORT_COMPILE_COMMANDS}"
+            );
             for src in &self.sources {
                 let p = src.path.display().to_string();
                 emitted_paths.insert(p.clone());
@@ -575,7 +756,20 @@ impl<'a> Build<'a> {
             }
         }
 
-        let safety_check_bin = self.resolve_safety_check_bin_with_env(&get_env)?;
+        let safety_check_bin = match self.resolve_safety_check_with_env(&get_env)? {
+            SafetyCheckResolution::Enabled(path) => Some(path),
+            SafetyCheckResolution::Disabled => None,
+            SafetyCheckResolution::FallbackMissing { expected_path } => {
+                if self.emit_cargo_directives {
+                    let _ = writeln!(
+                        stdout_out,
+                        "cargo:warning=rustauto-cc: '{}' not found (and RUSTC_WRAPPER is not rustauto-safety-check); invoking clang/clang++ directly without safety-check validation. Set RUSTAUTO_SAFETY_CHECK=0 or .safety_check(false) to opt out.",
+                        expected_path.display()
+                    );
+                }
+                None
+            }
+        };
 
         let mut compile_jobs = Vec::with_capacity(self.sources.len());
         let mut objects = Vec::with_capacity(self.sources.len());
@@ -595,23 +789,39 @@ impl<'a> Build<'a> {
                 SourceLang::Cpp => ("clang++", true),
             };
             let compiler_path = self.toolchain.tool(compiler);
-            let mut args = self.compile_args_for_with_env(is_cpp, &get_env)?;
-            let program = match &safety_check_bin {
+            let compile_args = self.compile_args_for_with_env(is_cpp, &get_env)?;
+            let (program, args) = match &safety_check_bin {
                 Some(wrapper) => {
-                    args.insert(0, compiler_path.display().to_string());
-                    wrapper.clone()
+                    let mut wrapped_args = Vec::with_capacity(compile_args.len() + 1);
+                    wrapped_args.push(compiler_path.display().to_string());
+                    wrapped_args.extend(compile_args.iter().cloned());
+                    (wrapper.clone(), wrapped_args)
                 }
-                None => compiler_path,
+                None => (compiler_path.clone(), compile_args.clone()),
             };
             compile_jobs.push(CompileJob {
                 index: idx,
                 program,
                 args,
+                compiler: compiler_path,
+                compile_args,
                 input: src.path.clone(),
                 output: obj_path.clone(),
                 depfile: dep_path,
             });
             objects.push(obj_path);
+        }
+
+        if let Some(compile_db_path) =
+            self.resolve_compile_commands_path_with_env(&out_dir, &get_env)?
+        {
+            let working_dir = get_env("CARGO_MANIFEST_DIR")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            write_compile_commands_atomic(&compile_db_path, &working_dir, &compile_jobs)?;
         }
 
         let num_jobs_env = get_env("NUM_JOBS");
@@ -839,4 +1049,129 @@ fn run_tool(program: &Path, args: &[String], tail: &[String]) -> Result<(), Erro
     }
 
     Ok(())
+}
+
+fn write_compile_commands_atomic(
+    dest_path: &Path,
+    working_dir: &Path,
+    jobs: &[CompileJob],
+) -> Result<(), Error> {
+    let parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|source| Error::Io {
+        context: format!(
+            "creating compilation database directory '{}'",
+            parent.display()
+        ),
+        source,
+    })?;
+
+    let json = render_compile_commands_json(working_dir, jobs);
+    let seq = COMPILE_DB_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("compile_commands.json");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    if let Err(source) = fs::write(&tmp_path, json.as_bytes()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Error::Io {
+            context: format!(
+                "writing temporary compilation database '{}'",
+                tmp_path.display()
+            ),
+            source,
+        });
+    }
+
+    if let Err(source) = fs::rename(&tmp_path, dest_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Error::Io {
+            context: format!(
+                "atomically moving compilation database to '{}'",
+                dest_path.display()
+            ),
+            source,
+        });
+    }
+
+    Ok(())
+}
+
+fn render_compile_commands_json(working_dir: &Path, jobs: &[CompileJob]) -> String {
+    let dir_str = working_dir.display().to_string();
+    let mut out = String::from("[\n");
+    for (idx, job) in jobs.iter().enumerate() {
+        let file_path = if job.input.is_relative() {
+            working_dir.join(&job.input)
+        } else {
+            job.input.clone()
+        };
+        let file_str = file_path.display().to_string();
+        let output_str = job.output.display().to_string();
+
+        out.push_str("  {\n");
+        out.push_str("    \"directory\": ");
+        push_json_string(&mut out, &dir_str);
+        out.push_str(",\n");
+        out.push_str("    \"arguments\": [\n");
+
+        let total_args = 1 + job.compile_args.len() + 4;
+        let mut arg_idx = 0usize;
+        let mut push_arg = |arg: &str| {
+            out.push_str("      ");
+            push_json_string(&mut out, arg);
+            arg_idx += 1;
+            if arg_idx < total_args {
+                out.push(',');
+            }
+            out.push('\n');
+        };
+
+        let compiler_str = job.compiler.display().to_string();
+        push_arg(&compiler_str);
+        for flag in &job.compile_args {
+            push_arg(flag);
+        }
+        push_arg("-c");
+        push_arg(&file_str);
+        push_arg("-o");
+        push_arg(&output_str);
+
+        out.push_str("    ],\n");
+        out.push_str("    \"file\": ");
+        push_json_string(&mut out, &file_str);
+        out.push_str(",\n");
+        out.push_str("    \"output\": ");
+        push_json_string(&mut out, &output_str);
+        out.push('\n');
+        out.push_str("  }");
+        if idx + 1 < jobs.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("]\n");
+    out
+}
+
+fn push_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }

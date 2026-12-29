@@ -7,12 +7,11 @@
 //! CSFR addresses verified against Infineon TriCore TC1.8 Architecture Manual
 //! Volume 1, Section 15, Table 31 (V1.0.0, 2024-02-14).
 
+pub mod bringup;
 pub mod clock;
 pub mod endinit;
 pub mod smp;
 pub mod watchdog;
-
-mod bringup;
 
 /// Named Core Special Function Register (CSFR) offsets for `mfcr` / `mtcr` / `mfdcr` / `mtdcr`.
 pub mod csfr {

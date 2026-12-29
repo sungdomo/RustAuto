@@ -1,10 +1,10 @@
 use cargo_rustauto_cov::{
     AuditManifest, CliAction, CliConfig, CoverageReport, ReportFormat, RunnerKind,
     ThresholdVerdict, build_cargo_mcdc, collect_profraw_inputs, discover_toolchain,
-    evaluate_thresholds, extract_profile_qemu, extract_profile_winidea, generate_coverage_exports,
-    inspect_c_cpp_instrumentation, list_elf32_sections, parse_cli_args, reassemble_chunks,
-    render_audit_manifest_json, render_json_report, run_llvm_coverage_pipeline_multi, usage_text,
-    validate_runner_preflight,
+    evaluate_thresholds, extract_profile_qemu_with_bytes, extract_profile_winidea_with_bytes,
+    generate_coverage_exports, inspect_c_cpp_instrumentation, list_elf32_sections, parse_cli_args,
+    reassemble_chunks, render_audit_manifest_json, render_json_report,
+    run_llvm_coverage_pipeline_multi, usage_text, validate_runner_preflight,
 };
 use rustauto_targets::cli::{
     EXIT_ERROR, EXIT_OK, EXIT_USAGE, print_arg_error, print_help, print_version,
@@ -118,17 +118,20 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
         profraw_inputs.sort();
         profraw_inputs.dedup();
     }
+    let mut elf_bytes: Option<Vec<u8>> = None;
     if profraw_inputs.is_empty() {
         let out_p = cfg.out_dir.join("coverage.profraw");
+        let bytes = fs::read(&elf).map_err(|e| format!("failed to read {}: {e}", elf.display()))?;
         match cfg.runner {
             RunnerKind::Qemu => {
-                extract_profile_qemu(&elf, &out_p, cfg, tc)?;
+                extract_profile_qemu_with_bytes(&elf, &bytes, &out_p, cfg, tc)?;
             }
             RunnerKind::WinIdea => {
-                extract_profile_winidea(&elf, &out_p, cfg, tc)?;
+                extract_profile_winidea_with_bytes(&elf, &bytes, &out_p, cfg, tc)?;
             }
             RunnerKind::None => unreachable!(),
         }
+        elf_bytes = Some(bytes);
         profraw_inputs.push(out_p);
     }
 
@@ -167,9 +170,15 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
     } else {
         "mcdc"
     };
-    let elf_bytes = fs::read(&elf).unwrap_or_default();
+    let elf_slice: &[u8] = match &elf_bytes {
+        Some(bytes) => bytes.as_slice(),
+        None => {
+            elf_bytes = fs::read(&elf).ok();
+            elf_bytes.as_deref().unwrap_or(&[])
+        }
+    };
     let c_cpp_instrumentation =
-        inspect_c_cpp_instrumentation(&elf_bytes, Some(&raw_report), c_cpp_mode);
+        inspect_c_cpp_instrumentation(elf_slice, Some(&raw_report), c_cpp_mode);
     if let Some(warning) = &c_cpp_instrumentation.warning {
         eprintln!("[cargo-rustauto-cov] WARNING: {warning}");
     }

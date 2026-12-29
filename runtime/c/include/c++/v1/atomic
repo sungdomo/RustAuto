@@ -1,0 +1,356 @@
+#ifndef _RUSTAUTO_CXX_ATOMIC
+#define _RUSTAUTO_CXX_ATOMIC
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <type_traits>
+
+namespace std {
+
+enum class memory_order : int {
+  relaxed = __ATOMIC_RELAXED,
+  consume = __ATOMIC_CONSUME,
+  acquire = __ATOMIC_ACQUIRE,
+  release = __ATOMIC_RELEASE,
+  acq_rel = __ATOMIC_ACQ_REL,
+  seq_cst = __ATOMIC_SEQ_CST,
+};
+
+inline constexpr memory_order memory_order_relaxed = memory_order::relaxed;
+inline constexpr memory_order memory_order_consume = memory_order::consume;
+inline constexpr memory_order memory_order_acquire = memory_order::acquire;
+inline constexpr memory_order memory_order_release = memory_order::release;
+inline constexpr memory_order memory_order_acq_rel = memory_order::acq_rel;
+inline constexpr memory_order memory_order_seq_cst = memory_order::seq_cst;
+
+inline void atomic_thread_fence(memory_order order) noexcept {
+  __atomic_thread_fence(static_cast<int>(order));
+}
+
+inline void atomic_signal_fence(memory_order order) noexcept {
+  __atomic_signal_fence(static_cast<int>(order));
+}
+
+#define ATOMIC_FLAG_INIT {false}
+
+class atomic_flag {
+  bool flag_ = false;
+
+public:
+  constexpr atomic_flag() noexcept = default;
+  constexpr atomic_flag(bool init) noexcept : flag_(init) {}
+  atomic_flag(const atomic_flag &) = delete;
+  atomic_flag &operator=(const atomic_flag &) = delete;
+
+  bool test_and_set(memory_order order = memory_order::seq_cst) noexcept {
+    return __atomic_test_and_set(&flag_, static_cast<int>(order));
+  }
+
+  void clear(memory_order order = memory_order::seq_cst) noexcept {
+    __atomic_clear(&flag_, static_cast<int>(order));
+  }
+};
+
+namespace detail {
+
+/* Respect RustAuto's 32-bit native atomic limit (max_atomic_width = 32). */
+template <typename T>
+inline constexpr bool is_native_lock_free_v =
+    (sizeof(T) == 1u || sizeof(T) == 2u || sizeof(T) == 4u) &&
+    (alignof(T) >= sizeof(T));
+
+inline int load_order(memory_order order) noexcept {
+  if (order == memory_order::release)
+    return __ATOMIC_RELAXED;
+  if (order == memory_order::acq_rel)
+    return __ATOMIC_ACQUIRE;
+  return static_cast<int>(order);
+}
+
+inline int store_order(memory_order order) noexcept {
+  if (order == memory_order::acquire || order == memory_order::consume)
+    return __ATOMIC_RELAXED;
+  if (order == memory_order::acq_rel)
+    return __ATOMIC_RELEASE;
+  return static_cast<int>(order);
+}
+
+inline int fail_order(memory_order order) noexcept {
+  if (order == memory_order::acq_rel)
+    return __ATOMIC_ACQUIRE;
+  if (order == memory_order::release)
+    return __ATOMIC_RELAXED;
+  return static_cast<int>(order);
+}
+
+template <typename T, bool NativeLockFree = is_native_lock_free_v<T>>
+class atomic_storage {
+  alignas(T) T val_{};
+
+public:
+  static constexpr bool is_always_lock_free = true;
+
+  constexpr atomic_storage() noexcept = default;
+  constexpr atomic_storage(T desired) noexcept : val_(desired) {}
+
+  bool is_lock_free() const noexcept { return true; }
+
+  void store(T desired, memory_order order = memory_order::seq_cst) noexcept {
+    __atomic_store(&val_, &desired, store_order(order));
+  }
+
+  T load(memory_order order = memory_order::seq_cst) const noexcept {
+    T out{};
+    __atomic_load(&val_, &out, load_order(order));
+    return out;
+  }
+
+  T exchange(T desired, memory_order order = memory_order::seq_cst) noexcept {
+    T out{};
+    __atomic_exchange(&val_, &desired, &out, static_cast<int>(order));
+    return out;
+  }
+
+  bool compare_exchange_weak(T &expected, T desired, memory_order success,
+                             memory_order failure) noexcept {
+    return __atomic_compare_exchange(&val_, &expected, &desired, true,
+                                     static_cast<int>(success),
+                                     fail_order(failure));
+  }
+
+  bool compare_exchange_strong(T &expected, T desired, memory_order success,
+                               memory_order failure) noexcept {
+    return __atomic_compare_exchange(&val_, &expected, &desired, false,
+                                     static_cast<int>(success),
+                                     fail_order(failure));
+  }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T fetch_add(T arg, memory_order order = memory_order::seq_cst) noexcept {
+    return __atomic_fetch_add(&val_, arg, static_cast<int>(order));
+  }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T fetch_sub(T arg, memory_order order = memory_order::seq_cst) noexcept {
+    return __atomic_fetch_sub(&val_, arg, static_cast<int>(order));
+  }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T fetch_and(T arg, memory_order order = memory_order::seq_cst) noexcept {
+    return __atomic_fetch_and(&val_, arg, static_cast<int>(order));
+  }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T fetch_or(T arg, memory_order order = memory_order::seq_cst) noexcept {
+    return __atomic_fetch_or(&val_, arg, static_cast<int>(order));
+  }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T fetch_xor(T arg, memory_order order = memory_order::seq_cst) noexcept {
+    return __atomic_fetch_xor(&val_, arg, static_cast<int>(order));
+  }
+};
+
+/* Lock-based fallback for > 32-bit types (avoids unresolved __atomic_*_8 libcalls). */
+template <typename T>
+class atomic_storage<T, false> {
+  mutable uint32_t lock_ = 0u;
+  T val_{};
+
+  void acquire() const noexcept {
+    while (__atomic_exchange_n(&lock_, 1u, __ATOMIC_ACQUIRE) != 0u) {
+      __asm__ volatile("" ::: "memory");
+    }
+  }
+
+  void release() const noexcept {
+    __atomic_store_n(&lock_, 0u, __ATOMIC_RELEASE);
+  }
+
+public:
+  static constexpr bool is_always_lock_free = false;
+
+  constexpr atomic_storage() noexcept = default;
+  constexpr atomic_storage(T desired) noexcept : lock_(0u), val_(desired) {}
+
+  bool is_lock_free() const noexcept { return false; }
+
+  void store(T desired, memory_order = memory_order::seq_cst) noexcept {
+    acquire();
+    val_ = desired;
+    release();
+  }
+
+  T load(memory_order = memory_order::seq_cst) const noexcept {
+    acquire();
+    T out = val_;
+    release();
+    return out;
+  }
+
+  T exchange(T desired, memory_order = memory_order::seq_cst) noexcept {
+    acquire();
+    T out = val_;
+    val_ = desired;
+    release();
+    return out;
+  }
+
+  bool compare_exchange_weak(T &expected, T desired, memory_order, memory_order) noexcept {
+    return compare_exchange_strong(expected, desired, memory_order::seq_cst,
+                                   memory_order::seq_cst);
+  }
+
+  bool compare_exchange_strong(T &expected, T desired, memory_order, memory_order) noexcept {
+    acquire();
+    bool eq = (std::memcmp(&val_, &expected, sizeof(T)) == 0);
+    if (eq)
+      val_ = desired;
+    else
+      expected = val_;
+    release();
+    return eq;
+  }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T fetch_add(T arg, memory_order = memory_order::seq_cst) noexcept {
+    acquire();
+    T old = val_;
+    val_ = static_cast<T>(old + arg);
+    release();
+    return old;
+  }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T fetch_sub(T arg, memory_order = memory_order::seq_cst) noexcept {
+    acquire();
+    T old = val_;
+    val_ = static_cast<T>(old - arg);
+    release();
+    return old;
+  }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T fetch_and(T arg, memory_order = memory_order::seq_cst) noexcept {
+    acquire();
+    T old = val_;
+    val_ = static_cast<T>(old & arg);
+    release();
+    return old;
+  }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T fetch_or(T arg, memory_order = memory_order::seq_cst) noexcept {
+    acquire();
+    T old = val_;
+    val_ = static_cast<T>(old | arg);
+    release();
+    return old;
+  }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T fetch_xor(T arg, memory_order = memory_order::seq_cst) noexcept {
+    acquire();
+    T old = val_;
+    val_ = static_cast<T>(old ^ arg);
+    release();
+    return old;
+  }
+};
+
+} // namespace detail
+
+template <typename T>
+class atomic : public detail::atomic_storage<T> {
+  static_assert(is_trivially_copyable_v<T>, "std::atomic<T> requires trivially copyable T");
+  using Base = detail::atomic_storage<T>;
+
+public:
+  using value_type = T;
+  using Base::is_always_lock_free;
+  using Base::is_lock_free;
+  using Base::store;
+  using Base::load;
+  using Base::exchange;
+  using Base::compare_exchange_weak;
+  using Base::compare_exchange_strong;
+
+  constexpr atomic() noexcept = default;
+  constexpr atomic(T desired) noexcept : Base(desired) {}
+  atomic(const atomic &) = delete;
+  atomic &operator=(const atomic &) = delete;
+
+  T operator=(T desired) noexcept {
+    store(desired);
+    return desired;
+  }
+
+  operator T() const noexcept { return load(); }
+
+  bool compare_exchange_weak(T &expected, T desired,
+                             memory_order order = memory_order::seq_cst) noexcept {
+    return Base::compare_exchange_weak(expected, desired, order, order);
+  }
+
+  bool compare_exchange_strong(T &expected, T desired,
+                               memory_order order = memory_order::seq_cst) noexcept {
+    return Base::compare_exchange_strong(expected, desired, order, order);
+  }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T operator++() noexcept { return static_cast<T>(this->fetch_add(T(1)) + T(1)); }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T operator++(int) noexcept { return this->fetch_add(T(1)); }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T operator--() noexcept { return static_cast<T>(this->fetch_sub(T(1)) - T(1)); }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T operator--(int) noexcept { return this->fetch_sub(T(1)); }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T operator+=(T arg) noexcept { return static_cast<T>(this->fetch_add(arg) + arg); }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T operator-=(T arg) noexcept { return static_cast<T>(this->fetch_sub(arg) - arg); }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T operator&=(T arg) noexcept { return static_cast<T>(this->fetch_and(arg) & arg); }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T operator|=(T arg) noexcept { return static_cast<T>(this->fetch_or(arg) | arg); }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T operator^=(T arg) noexcept { return static_cast<T>(this->fetch_xor(arg) ^ arg); }
+};
+
+using atomic_bool = atomic<bool>;
+using atomic_char = atomic<char>;
+using atomic_schar = atomic<signed char>;
+using atomic_uchar = atomic<unsigned char>;
+using atomic_short = atomic<short>;
+using atomic_ushort = atomic<unsigned short>;
+using atomic_int = atomic<int>;
+using atomic_uint = atomic<unsigned int>;
+using atomic_long = atomic<long>;
+using atomic_ulong = atomic<unsigned long>;
+using atomic_llong = atomic<long long>;
+using atomic_ullong = atomic<unsigned long long>;
+using atomic_int8_t = atomic<int8_t>;
+using atomic_uint8_t = atomic<uint8_t>;
+using atomic_int16_t = atomic<int16_t>;
+using atomic_uint16_t = atomic<uint16_t>;
+using atomic_int32_t = atomic<int32_t>;
+using atomic_uint32_t = atomic<uint32_t>;
+using atomic_int64_t = atomic<int64_t>;
+using atomic_uint64_t = atomic<uint64_t>;
+using atomic_size_t = atomic<size_t>;
+using atomic_ptrdiff_t = atomic<ptrdiff_t>;
+using atomic_intptr_t = atomic<intptr_t>;
+using atomic_uintptr_t = atomic<uintptr_t>;
+
+} // namespace std
+
+#endif

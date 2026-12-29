@@ -269,7 +269,7 @@ def run_one(
         # 1. Host reference (full 32-bit CRC printed in hex)
         host_bin = os.path.join(td, f"fuzz_{idx:04d}.host")
         subprocess.check_call(
-            [host_cc, "-std=c11", "-O2", "-Wall", "-Werror", "-Wno-unused-function", src_path, host_drv, "-o", host_bin],
+            [host_cc, "-std=c11", "-O2", "-Wall", "-Werror", "-Wno-unused-function", "-Wno-self-assign", src_path, host_drv, "-o", host_bin],
             stderr=subprocess.PIPE,
         )
         expected = int(subprocess.check_output([host_bin], text=True).strip(), 16)

@@ -29,7 +29,7 @@ use std::io;
 use std::path::PathBuf;
 
 pub use bindgen::Bindgen;
-pub use build::{Build, CoverageMode, ENV_COV_MODE};
+pub use build::{Build, CoverageMode, ENV_COV_MODE, ENV_EXPORT_COMPILE_COMMANDS};
 pub use target::TargetConfig;
 pub use toolchain::Toolchain;
 
@@ -1522,5 +1522,703 @@ include/a_base.h:\n";
             "expected Error::InvalidConfig for rh850g4mh-fxu on TriCore, got {err:?}"
         );
         assert!(err.to_string().contains("rh850g4mh-fxu"));
+    }
+
+    #[test]
+    fn discover_resolves_cpu_from_env_and_rustflags_and_propagates_multilib() {
+        let tmp = TempDir::new("discover-cpu");
+        let tc_root = tmp.path().join("tc");
+        let log_file = tmp.path().join("calls.log");
+        make_mock_toolchain(&tc_root, &log_file);
+        fs::create_dir_all(tc_root.join("lib/clang-runtimes/tricore/tc18/include"))
+            .expect("tc18 include");
+        fs::create_dir_all(tc_root.join("lib/clang-runtimes/rh850/g4mh/include"))
+            .expect("g4mh include");
+        fs::create_dir_all(tc_root.join("lib/clang-runtimes/rh850/g4mh-fxu/include"))
+            .expect("g4mh-fxu include");
+        let tc_root_str = tc_root.display().to_string();
+
+        // 1. RUSTAUTO_CPU takes precedence over CARGO_ENCODED_RUSTFLAGS and RUSTFLAGS.
+        let tc = Toolchain::discover_with_env("tricore-tc18-unknown-none-eabi", |k| match k {
+            "RUSTAUTO_TOOLCHAIN_DIR" => Some(tc_root_str.clone()),
+            "RUSTAUTO_CPU" => Some(" tc4dx ".to_string()),
+            "CARGO_ENCODED_RUSTFLAGS" => Some("-C\x1ftarget-cpu=tc49x".to_string()),
+            "RUSTFLAGS" => Some("-C target-cpu=tc39x".to_string()),
+            _ => None,
+        })
+        .expect("discover with RUSTAUTO_CPU");
+        assert_eq!(tc.target().cpu, "tc4dx");
+        assert_eq!(tc.target().multilib_subdir.as_deref(), Some("tricore/tc18"));
+
+        // Explicit Toolchain::with_cpu still overrides the discovered CPU.
+        let overridden = tc.with_cpu("tc49x").expect("explicit with_cpu");
+        assert_eq!(overridden.target().cpu, "tc49x");
+
+        // 2. Empty/whitespace RUSTAUTO_CPU falls through to CARGO_ENCODED_RUSTFLAGS (0x1f-delimited),
+        //    supporting spaces inside other tokens and last-flag-wins across all rustc forms.
+        let encoded = [
+            "-Clink-arg=/path/with spaces/link.x",
+            "-C",
+            "target-cpu=rh850g3m",
+            "-Ctarget-cpu=rh850g3kh",
+            "--codegen",
+            "target-cpu=rh850g4mh",
+            "--codegen=target-cpu=rh850g4mh-fxu",
+        ]
+        .join("\x1f");
+        let tc_fxu = Toolchain::discover_with_env("rh850-g4mh-unknown-none-eabi", |k| match k {
+            "RUSTAUTO_TOOLCHAIN_DIR" => Some(tc_root_str.clone()),
+            "RUSTAUTO_CPU" => Some("   ".to_string()),
+            "CARGO_ENCODED_RUSTFLAGS" => Some(encoded.clone()),
+            "RUSTFLAGS" => Some("-C target-cpu=rh850g3m".to_string()),
+            _ => None,
+        })
+        .expect("discover with CARGO_ENCODED_RUSTFLAGS");
+        assert_eq!(tc_fxu.target().cpu, "rh850g4mh-fxu");
+        assert_eq!(
+            tc_fxu.target().multilib_subdir.as_deref(),
+            Some("rh850/g4mh-fxu")
+        );
+
+        // Verify rh850g4mh-fxu propagates to Build, Bindgen, and sysroot_include_dirs.
+        let build_args = tc_fxu
+            .build()
+            .compile_args_for_with_env(false, &|_| None)
+            .expect("build args");
+        assert!(build_args.iter().any(|a| a == "-mcpu=rh850g4mh-fxu"));
+        let bindgen_args = tc_fxu.bindgen().clang_args();
+        assert!(bindgen_args.iter().any(|a| a == "-mcpu=rh850g4mh-fxu"));
+        assert!(
+            bindgen_args
+                .iter()
+                .any(|a| a.ends_with("lib/clang-runtimes/rh850/g4mh-fxu/include"))
+        );
+        assert!(
+            !bindgen_args
+                .iter()
+                .any(|a| a.ends_with("lib/clang-runtimes/rh850/g4mh/include"))
+        );
+
+        // 3. Non-empty CARGO_ENCODED_RUSTFLAGS without target-cpu= supersedes RUSTFLAGS
+        //    and keeps the triple default (matching Cargo semantics).
+        let tc_encoded_no_cpu =
+            Toolchain::discover_with_env("tricore-tc18-unknown-none-eabi", |k| match k {
+                "RUSTAUTO_TOOLCHAIN_DIR" => Some(tc_root_str.clone()),
+                "CARGO_ENCODED_RUSTFLAGS" => Some("-C\x1fopt-level=2".to_string()),
+                "RUSTFLAGS" => Some("-C target-cpu=tc4dx".to_string()),
+                _ => None,
+            })
+            .expect("discover with non-empty CARGO_ENCODED_RUSTFLAGS");
+        assert_eq!(tc_encoded_no_cpu.target().cpu, "tc49x");
+
+        // 4. Unset/empty/whitespace CARGO_ENCODED_RUSTFLAGS falls back to RUSTFLAGS,
+        //    with last-flag-wins across -C, -Ctarget-cpu=, --codegen, and --codegen=.
+        for empty_encoded in [None, Some(""), Some("   "), Some("\x1f\x1f")] {
+            let tc_rf =
+                Toolchain::discover_with_env("tricore-tc162-unknown-none-eabi", |k| match k {
+                    "RUSTAUTO_TOOLCHAIN_DIR" => Some(tc_root_str.clone()),
+                    "CARGO_ENCODED_RUSTFLAGS" => empty_encoded.map(ToString::to_string),
+                    "RUSTFLAGS" => Some(
+                        "-C opt-level=s -C target-cpu=tc27x --codegen target-cpu=tc37x -Ctarget-cpu=tc39x"
+                            .to_string(),
+                    ),
+                    _ => None,
+                })
+                .expect("discover with RUSTFLAGS fallback");
+            assert_eq!(tc_rf.target().cpu, "tc39x");
+        }
+
+        // 5. Whitespace-only RUSTFLAGS falls through to triple default.
+        let tc_default =
+            Toolchain::discover_with_env("tricore-tc18-unknown-none-eabi", |k| match k {
+                "RUSTAUTO_TOOLCHAIN_DIR" => Some(tc_root_str.clone()),
+                "RUSTAUTO_CPU" => Some("".to_string()),
+                "CARGO_ENCODED_RUSTFLAGS" => Some("".to_string()),
+                "RUSTFLAGS" => Some("   \t  ".to_string()),
+                _ => None,
+            })
+            .expect("discover default cpu");
+        assert_eq!(tc_default.target().cpu, "tc49x");
+
+        // 6. Unsupported or cross-architecture CPUs fail fast with Error::InvalidConfig.
+        for (target, flags) in [
+            ("tricore-tc18-unknown-none-eabi", "-C target-cpu=native"),
+            (
+                "tricore-tc18-unknown-none-eabi",
+                "-C target-cpu=rh850g4mh-fxu",
+            ),
+            ("rh850-g4mh-unknown-none-eabi", "--codegen=target-cpu=tc4dx"),
+            ("tricore-tc18-unknown-none-eabi", "-C target-cpu="),
+        ] {
+            let err = Toolchain::discover_with_env(target, |k| match k {
+                "RUSTAUTO_TOOLCHAIN_DIR" => Some(tc_root_str.clone()),
+                "RUSTFLAGS" => Some(flags.to_string()),
+                _ => None,
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidConfig(_)),
+                "expected Error::InvalidConfig for {target} with {flags}, got {err:?}"
+            );
+        }
+
+        // 7. Toolchain::from_root stays isolated from env vars and uses the triple default.
+        let tc_root_only =
+            Toolchain::from_root(&tc_root, "tricore-tc18-unknown-none-eabi").expect("from_root");
+        assert_eq!(tc_root_only.target().cpu, "tc49x");
+
+        // 8. Toolchain::from_env emits cargo:rerun-if-env-changed for CPU and rustflags env vars.
+        let mut stdout_buf = Vec::new();
+        let tc_from_env = Toolchain::from_env_with_env_and_io(
+            |k| match k {
+                "TARGET" => Some("tricore-tc18-unknown-none-eabi".to_string()),
+                "RUSTAUTO_TOOLCHAIN_DIR" => Some(tc_root_str.clone()),
+                "RUSTFLAGS" => Some("--codegen target-cpu=tc4dx".to_string()),
+                _ => None,
+            },
+            &mut stdout_buf,
+        )
+        .expect("from_env_with_env_and_io");
+        assert_eq!(tc_from_env.target().cpu, "tc4dx");
+        let directives = String::from_utf8(stdout_buf).expect("utf8 directives");
+        for var in [
+            "RUSTAUTO_TOOLCHAIN_DIR",
+            "RUSTAUTO_PREFIX",
+            "RUSTAUTO_TOOLCHAIN",
+            "RUSTC",
+            "RUSTAUTO_CPU",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "RUSTFLAGS",
+        ] {
+            assert!(
+                directives
+                    .lines()
+                    .any(|line| line == format!("cargo:rerun-if-env-changed={var}")),
+                "missing rerun directive for {var} in:\n{directives}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_safety_check_fails_closed_on_explicit_opt_in_warns_on_default_and_silent_on_opt_out()
+    {
+        let tmp = TempDir::new("safety-check-fail-closed");
+        let tc_root = tmp.path().join("tc");
+        let log_file = tmp.path().join("calls.log");
+        make_mock_toolchain(&tc_root, &log_file);
+
+        let tc = Toolchain::from_root(&tc_root, "tricore-tc162-unknown-none-eabi").expect("tc");
+        let expected_bin = tc_root.join("bin/rustauto-safety-check");
+        let expected_bin_str = expected_bin.display().to_string();
+
+        // 1. Explicit env opt-in (1, true, on, yes) fails closed with ToolchainNotFound.
+        for truthy in ["1", "true", "TRUE", "on", "yes"] {
+            let mut build = tc.build();
+            build
+                .file("csrc/sensor.c")
+                .out_dir(tmp.path().join(format!("out_env_{truthy}")));
+            let mut stdout_buf = Vec::new();
+            let mut stderr_buf = Vec::new();
+            let err = build
+                .compile_with_env_and_io(
+                    "env_req",
+                    |k| (k == "RUSTAUTO_SAFETY_CHECK").then(|| truthy.to_string()),
+                    &mut stdout_buf,
+                    &mut stderr_buf,
+                )
+                .expect_err("truthy RUSTAUTO_SAFETY_CHECK must fail closed when binary is missing");
+            assert!(
+                matches!(err, Error::ToolchainNotFound { .. }),
+                "expected Error::ToolchainNotFound for RUSTAUTO_SAFETY_CHECK={truthy}, got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&expected_bin_str),
+                "error must include expected path '{expected_bin_str}': {msg}"
+            );
+            assert!(
+                msg.contains("RUSTAUTO_SAFETY_CHECK=0"),
+                "error must include opt-out hint: {msg}"
+            );
+        }
+
+        // 2. Explicit .safety_check(true) fails closed with ToolchainNotFound and actionable message.
+        {
+            let mut build = tc.build();
+            build
+                .file("csrc/sensor.c")
+                .safety_check(true)
+                .out_dir(tmp.path().join("out_builder_req"));
+            let mut stdout_buf = Vec::new();
+            let mut stderr_buf = Vec::new();
+            let err = build
+                .compile_with_env_and_io("builder_req", |_| None, &mut stdout_buf, &mut stderr_buf)
+                .expect_err(".safety_check(true) must fail closed when binary is missing");
+            assert!(matches!(err, Error::ToolchainNotFound { .. }));
+            let msg = err.to_string();
+            assert!(msg.contains(&expected_bin_str), "missing path in: {msg}");
+            assert!(
+                msg.contains(".safety_check(false)"),
+                "missing opt-out hint in: {msg}"
+            );
+        }
+
+        // 3. Implicit default mode (unset and whitespace-only RUSTAUTO_SAFETY_CHECK) warns via cargo:warning=.
+        for (tag, env_val) in [("unset", None), ("blank", Some("   "))] {
+            let mut build = tc.build();
+            build
+                .file("csrc/sensor.c")
+                .out_dir(tmp.path().join(format!("out_default_{tag}")));
+            let mut stdout_buf = Vec::new();
+            let mut stderr_buf = Vec::new();
+            build
+                .compile_with_env_and_io(
+                    "default_fallback",
+                    |k| {
+                        if k == "RUSTAUTO_SAFETY_CHECK" {
+                            env_val.map(str::to_string)
+                        } else {
+                            None
+                        }
+                    },
+                    &mut stdout_buf,
+                    &mut stderr_buf,
+                )
+                .expect("implicit default mode must fall back to direct clang");
+            let directives = String::from_utf8(stdout_buf).expect("utf8 stdout");
+            let warning_line = directives
+                .lines()
+                .find(|l| l.starts_with("cargo:warning="))
+                .unwrap_or_else(|| {
+                    panic!("expected cargo:warning= for default mode ({tag}), got:\n{directives}")
+                });
+            assert!(
+                warning_line.contains(&expected_bin_str),
+                "warning must include expected path '{expected_bin_str}': {warning_line}"
+            );
+            assert!(
+                warning_line.contains("RUSTAUTO_SAFETY_CHECK=0"),
+                "warning must include opt-out hint: {warning_line}"
+            );
+        }
+
+        // 4. Explicit opt-out via RUSTAUTO_SAFETY_CHECK=0/false/off/no emits no cargo:warning=.
+        for falsy in ["0", "false", "off", "no"] {
+            let mut build = tc.build();
+            build
+                .file("csrc/sensor.c")
+                .out_dir(tmp.path().join(format!("out_optout_{falsy}")));
+            let mut stdout_buf = Vec::new();
+            let mut stderr_buf = Vec::new();
+            build
+                .compile_with_env_and_io(
+                    "optout_env",
+                    |k| (k == "RUSTAUTO_SAFETY_CHECK").then(|| falsy.to_string()),
+                    &mut stdout_buf,
+                    &mut stderr_buf,
+                )
+                .expect("explicit env opt-out must succeed");
+            let directives = String::from_utf8(stdout_buf).expect("utf8 stdout");
+            assert!(
+                !directives.contains("cargo:warning="),
+                "explicit opt-out ({falsy}) must not emit cargo:warning=:\n{directives}"
+            );
+        }
+
+        // 5. Explicit .safety_check(false) takes precedence over truthy RUSTAUTO_SAFETY_CHECK=1 and is silent.
+        {
+            let mut build = tc.build();
+            build
+                .file("csrc/sensor.c")
+                .safety_check(false)
+                .out_dir(tmp.path().join("out_builder_optout_precedence"));
+            let mut stdout_buf = Vec::new();
+            let mut stderr_buf = Vec::new();
+            build
+                .compile_with_env_and_io(
+                    "optout_builder",
+                    |k| (k == "RUSTAUTO_SAFETY_CHECK").then(|| "1".to_string()),
+                    &mut stdout_buf,
+                    &mut stderr_buf,
+                )
+                .expect(".safety_check(false) must override RUSTAUTO_SAFETY_CHECK=1");
+            let directives = String::from_utf8(stdout_buf).expect("utf8 stdout");
+            assert!(
+                !directives.contains("cargo:warning="),
+                ".safety_check(false) must not emit cargo:warning=:\n{directives}"
+            );
+        }
+    }
+
+    #[test]
+    fn compile_commands_export_is_disabled_by_default() {
+        let tmp = TempDir::new("compile-db-disabled");
+        let tc_root = tmp.path().join("tc");
+        let log_file = tmp.path().join("calls.log");
+        make_mock_toolchain(&tc_root, &log_file);
+
+        let tc = Toolchain::from_root(&tc_root, "tricore-tc162-unknown-none-eabi").expect("tc");
+        let manifest_dir = tmp.path().join("crate_root");
+        let out_dir = tmp.path().join("out");
+        fs::create_dir_all(&manifest_dir).expect("create manifest dir");
+
+        let mut build = tc.build();
+        build
+            .file("csrc/sensor_c.c")
+            .cpp_file("csrc/ctrl_cpp.cpp")
+            .out_dir(&out_dir);
+
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        build
+            .compile_with_env_and_io(
+                "disabled_db",
+                |k| match k {
+                    "CARGO_MANIFEST_DIR" => Some(manifest_dir.display().to_string()),
+                    "NUM_JOBS" => Some("1".to_string()),
+                    _ => None,
+                },
+                &mut stdout_buf,
+                &mut stderr_buf,
+            )
+            .expect("compile without compile_commands");
+
+        assert!(
+            !manifest_dir
+                .join("target/rustauto/compile_commands.json")
+                .exists(),
+            "must not write compile_commands.json outside OUT_DIR by default"
+        );
+        assert!(
+            !out_dir.join("compile_commands.json").exists(),
+            "must not write compile_commands.json in OUT_DIR when disabled"
+        );
+
+        let directives = String::from_utf8(stdout_buf).expect("utf8 directives");
+        assert!(
+            directives.contains(&format!(
+                "cargo:rerun-if-env-changed={ENV_EXPORT_COMPILE_COMMANDS}\n"
+            )),
+            "must emit cargo:rerun-if-env-changed={ENV_EXPORT_COMPILE_COMMANDS}, got:\n{directives}"
+        );
+    }
+
+    /// Minimal JSON parser for verifying `compile_commands.json` schema without external crates.
+    fn parse_compile_db_entries(json: &str) -> Vec<(String, Vec<String>, String, String)> {
+        fn skip_ws(bytes: &[u8], i: &mut usize) {
+            while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\n' | b'\r' | b'\t') {
+                *i += 1;
+            }
+        }
+        fn parse_str(bytes: &[u8], i: &mut usize) -> String {
+            skip_ws(bytes, i);
+            assert_eq!(bytes[*i], b'"', "expected '\"' at offset {}", *i);
+            *i += 1;
+            let mut s = String::new();
+            while *i < bytes.len() {
+                let b = bytes[*i];
+                *i += 1;
+                if b == b'"' {
+                    return s;
+                }
+                if b == b'\\' {
+                    let esc = bytes[*i];
+                    *i += 1;
+                    match esc {
+                        b'"' => s.push('"'),
+                        b'\\' => s.push('\\'),
+                        b'n' => s.push('\n'),
+                        b'r' => s.push('\r'),
+                        b't' => s.push('\t'),
+                        b'b' => s.push('\x08'),
+                        b'f' => s.push('\x0c'),
+                        b'u' => {
+                            let hex = std::str::from_utf8(&bytes[*i..*i + 4]).unwrap();
+                            let code = u32::from_str_radix(hex, 16).unwrap();
+                            s.push(char::from_u32(code).unwrap());
+                            *i += 4;
+                        }
+                        other => panic!("unexpected escape \\{}", other as char),
+                    }
+                } else {
+                    s.push(b as char);
+                }
+            }
+            panic!("unterminated JSON string");
+        }
+        fn expect(bytes: &[u8], i: &mut usize, ch: u8) {
+            skip_ws(bytes, i);
+            assert_eq!(bytes[*i], ch, "expected '{}' at offset {}", ch as char, *i);
+            *i += 1;
+        }
+
+        let bytes = json.as_bytes();
+        let mut i = 0;
+        let mut entries = Vec::new();
+        expect(bytes, &mut i, b'[');
+        loop {
+            skip_ws(bytes, &mut i);
+            if bytes[i] == b']' {
+                i += 1;
+                break;
+            }
+            expect(bytes, &mut i, b'{');
+            let mut directory = None;
+            let mut arguments = None;
+            let mut file = None;
+            let mut output = None;
+            loop {
+                let key = parse_str(bytes, &mut i);
+                expect(bytes, &mut i, b':');
+                match key.as_str() {
+                    "directory" => directory = Some(parse_str(bytes, &mut i)),
+                    "file" => file = Some(parse_str(bytes, &mut i)),
+                    "output" => output = Some(parse_str(bytes, &mut i)),
+                    "arguments" => {
+                        expect(bytes, &mut i, b'[');
+                        let mut args = Vec::new();
+                        loop {
+                            skip_ws(bytes, &mut i);
+                            if bytes[i] == b']' {
+                                i += 1;
+                                break;
+                            }
+                            args.push(parse_str(bytes, &mut i));
+                            skip_ws(bytes, &mut i);
+                            if bytes[i] == b',' {
+                                i += 1;
+                            }
+                        }
+                        arguments = Some(args);
+                    }
+                    other => panic!("unexpected key '{other}' in compile_commands.json"),
+                }
+                skip_ws(bytes, &mut i);
+                if bytes[i] == b',' {
+                    i += 1;
+                } else {
+                    expect(bytes, &mut i, b'}');
+                    break;
+                }
+            }
+            entries.push((
+                directory.expect("directory"),
+                arguments.expect("arguments"),
+                file.expect("file"),
+                output.expect("output"),
+            ));
+            skip_ws(bytes, &mut i);
+            if bytes[i] == b',' {
+                i += 1;
+            }
+        }
+        skip_ws(bytes, &mut i);
+        assert_eq!(i, bytes.len(), "trailing bytes after JSON array");
+        entries
+    }
+
+    #[test]
+    fn compile_commands_export_matches_compile_args_across_tricore_and_rh850_ccrh() {
+        let tmp = TempDir::new("compile-db-targets");
+        let tc_root = tmp.path().join("tc");
+        let log_file = tmp.path().join("calls.log");
+        make_mock_toolchain(&tc_root, &log_file);
+
+        // Install a safety-check wrapper to verify compile_commands.json omits the wrapper prefix.
+        let tc_wrapper = tc_root.join("bin/rustauto-safety-check");
+        write_executable(&tc_wrapper, "#!/bin/sh\nexec \"$@\"\n");
+
+        for (target_triple, label) in [
+            ("tricore-tc162-unknown-none-eabi", "tc37x"),
+            ("rh850-g4mh-unknown-none-ccrh", "g4mh_ccrh"),
+        ] {
+            let tc = Toolchain::from_root(&tc_root, target_triple).expect("tc");
+            let manifest_dir = tmp.path().join(format!("manifest_{label}"));
+            let out_dir = tmp.path().join(format!("out_{label}"));
+            fs::create_dir_all(&manifest_dir).expect("create manifest dir");
+
+            let mut build = tc.build();
+            build
+                .file("csrc/sensor_c.c")
+                .cpp_file("csrc/ctrl_cpp.cpp")
+                .include("csrc")
+                .define("ECU_REV", Some("2"))
+                .out_dir(&out_dir)
+                .export_compile_commands(true)
+                .emit_cargo_directives(false);
+
+            let env_fn = |k: &str| match k {
+                "CARGO_MANIFEST_DIR" => Some(manifest_dir.display().to_string()),
+                "OPT_LEVEL" => Some("2".to_string()),
+                "NUM_JOBS" => Some("1".to_string()),
+                _ => None,
+            };
+
+            let expected_c_args = build
+                .compile_args_for_with_env(false, &env_fn)
+                .expect("expected c args");
+            let expected_cpp_args = build
+                .compile_args_for_with_env(true, &env_fn)
+                .expect("expected cpp args");
+
+            let mut stderr_buf = Vec::new();
+            build
+                .compile_with_env_and_stderr("mixed_native", env_fn, &mut stderr_buf)
+                .expect("compile with compile_commands");
+
+            let db_dir = manifest_dir.join("target/rustauto");
+            let db_path = db_dir.join("compile_commands.json");
+            assert!(
+                db_path.is_file(),
+                "expected compile_commands.json at {}",
+                db_path.display()
+            );
+
+            // Atomic rename must leave no temporary files behind.
+            let leftover_tmps: Vec<_> = fs::read_dir(&db_dir)
+                .expect("read db_dir")
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+                .collect();
+            assert!(
+                leftover_tmps.is_empty(),
+                "unexpected temp files in db_dir: {leftover_tmps:?}"
+            );
+
+            let raw_json = fs::read_to_string(&db_path).expect("read compile_commands.json");
+            let entries = parse_compile_db_entries(&raw_json);
+            assert_eq!(entries.len(), 2, "expected 2 entries (C and C++)");
+
+            // Entry 0: C file
+            let (dir0, args0, file0, out0) = &entries[0];
+            assert_eq!(dir0, &manifest_dir.display().to_string());
+            assert_eq!(
+                file0,
+                &manifest_dir.join("csrc/sensor_c.c").display().to_string()
+            );
+            assert_eq!(out0, &out_dir.join("00_sensor_c.o").display().to_string());
+            assert_eq!(args0[0], tc_root.join("bin/clang").display().to_string());
+            assert!(
+                !args0[0].contains("rustauto-safety-check"),
+                "compile_commands.json must omit rustauto-safety-check wrapper"
+            );
+            let mut full_expected_c = vec![tc_root.join("bin/clang").display().to_string()];
+            full_expected_c.extend(expected_c_args);
+            full_expected_c.extend([
+                "-c".to_string(),
+                file0.clone(),
+                "-o".to_string(),
+                out0.clone(),
+            ]);
+            assert_eq!(args0, &full_expected_c);
+
+            // Entry 1: C++ file
+            let (dir1, args1, file1, out1) = &entries[1];
+            assert_eq!(dir1, &manifest_dir.display().to_string());
+            assert_eq!(
+                file1,
+                &manifest_dir.join("csrc/ctrl_cpp.cpp").display().to_string()
+            );
+            assert_eq!(out1, &out_dir.join("01_ctrl_cpp.o").display().to_string());
+            assert_eq!(args1[0], tc_root.join("bin/clang++").display().to_string());
+            let mut full_expected_cpp = vec![tc_root.join("bin/clang++").display().to_string()];
+            full_expected_cpp.extend(expected_cpp_args);
+            full_expected_cpp.extend([
+                "-c".to_string(),
+                file1.clone(),
+                "-o".to_string(),
+                out1.clone(),
+            ]);
+            assert_eq!(args1, &full_expected_cpp);
+        }
+    }
+
+    #[test]
+    fn compile_commands_export_supports_env_var_and_custom_paths() {
+        let tmp = TempDir::new("compile-db-env");
+        let tc_root = tmp.path().join("tc");
+        let log_file = tmp.path().join("calls.log");
+        make_mock_toolchain(&tc_root, &log_file);
+
+        let tc = Toolchain::from_root(&tc_root, "tricore-tc18-unknown-none-eabi").expect("tc");
+        let target_dir = tmp.path().join("custom_target");
+        let out_dir = tmp.path().join("out");
+
+        // 1. RUSTAUTO_EXPORT_COMPILE_COMMANDS=1 respects CARGO_TARGET_DIR.
+        let mut build = tc.build();
+        build
+            .file("csrc/a.c")
+            .out_dir(&out_dir)
+            .emit_cargo_directives(false);
+        let mut stderr_buf = Vec::new();
+        build
+            .compile_with_env_and_stderr(
+                "env_enabled",
+                |k| match k {
+                    ENV_EXPORT_COMPILE_COMMANDS => Some("1".to_string()),
+                    "CARGO_TARGET_DIR" => Some(target_dir.display().to_string()),
+                    _ => None,
+                },
+                &mut stderr_buf,
+            )
+            .expect("compile with env=1");
+        assert!(target_dir.join("rustauto/compile_commands.json").is_file());
+
+        // 2. RUSTAUTO_EXPORT_COMPILE_COMMANDS=0 stays disabled.
+        let target_dir_off = tmp.path().join("target_off");
+        build
+            .compile_with_env_and_stderr(
+                "env_disabled",
+                |k| match k {
+                    ENV_EXPORT_COMPILE_COMMANDS => Some("0".to_string()),
+                    "CARGO_TARGET_DIR" => Some(target_dir_off.display().to_string()),
+                    _ => None,
+                },
+                &mut stderr_buf,
+            )
+            .expect("compile with env=0");
+        assert!(
+            !target_dir_off
+                .join("rustauto/compile_commands.json")
+                .exists()
+        );
+
+        // 3. Explicit .export_compile_commands(false) overrides RUSTAUTO_EXPORT_COMPILE_COMMANDS=1.
+        let target_dir_override = tmp.path().join("target_override");
+        let mut opt_out = tc.build();
+        opt_out
+            .file("csrc/a.c")
+            .out_dir(&out_dir)
+            .export_compile_commands(false)
+            .emit_cargo_directives(false);
+        opt_out
+            .compile_with_env_and_stderr(
+                "opt_out",
+                |k| match k {
+                    ENV_EXPORT_COMPILE_COMMANDS => Some("1".to_string()),
+                    "CARGO_TARGET_DIR" => Some(target_dir_override.display().to_string()),
+                    _ => None,
+                },
+                &mut stderr_buf,
+            )
+            .expect("compile with explicit opt-out");
+        assert!(
+            !target_dir_override
+                .join("rustauto/compile_commands.json")
+                .exists()
+        );
+
+        // 4. Explicit .compile_commands_path(dir) appends compile_commands.json.
+        let custom_dir = tmp.path().join("ide_db");
+        let mut custom = tc.build();
+        custom
+            .file("csrc/a.c")
+            .out_dir(&out_dir)
+            .compile_commands_path(&custom_dir)
+            .emit_cargo_directives(false);
+        custom
+            .compile_with_env_and_stderr("custom_dir", |_| None, &mut stderr_buf)
+            .expect("compile with custom dir");
+        assert!(custom_dir.join("compile_commands.json").is_file());
     }
 }

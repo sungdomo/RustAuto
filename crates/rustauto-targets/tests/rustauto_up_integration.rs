@@ -1,0 +1,455 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rustauto_targets::self_test::generate_manifest_file;
+
+fn rustauto_up_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_rustauto-up")
+}
+
+fn make_temp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "rustauto-up-integ-{tag}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn write_executable(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dir");
+    }
+    fs::write(path, content).expect("write executable");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+}
+
+fn create_mock_rustup(bin_dir: &Path, state_dir: &Path) {
+    fs::create_dir_all(bin_dir).expect("create mock bin dir");
+    fs::create_dir_all(state_dir).expect("create mock state dir");
+    let script = r#"#!/bin/sh
+set -eu
+state="${MOCK_RUSTUP_STATE:?}"
+if [ "${1:-}" = "--version" ]; then
+  echo "rustup 1.27.0 (mock)"
+  exit 0
+fi
+if [ "$1" = "toolchain" ] && [ "$2" = "link" ]; then
+  printf '%s' "$4" > "${state}/$3"
+elif [ "$1" = "toolchain" ] && [ "$2" = "uninstall" ]; then
+  rm -f "${state}/$3"
+elif [ "$1" = "toolchain" ] && [ "$2" = "list" ]; then
+  for f in "${state}"/*; do
+    [ -e "$f" ] || continue
+    basename "$f"
+  done | sort
+else
+  echo "unexpected rustup args: $*" >&2
+  exit 2
+fi
+"#;
+    write_executable(&bin_dir.join("rustup"), script);
+}
+
+fn create_synthetic_archive_dir(archive_dir: &Path, version: &str) {
+    let tc_dir = archive_dir.join("toolchain");
+    let bin_dir = tc_dir.join("bin");
+    fs::create_dir_all(&bin_dir).expect("create bin dir");
+    fs::create_dir_all(tc_dir.join("lib")).expect("create lib dir");
+
+    write_executable(
+        &bin_dir.join("rustc"),
+        &format!("#!/bin/sh\necho \"rustc {version} $*\"\n"),
+    );
+    write_executable(
+        &bin_dir.join("cargo"),
+        &format!("#!/bin/sh\necho \"cargo {version} $*\"\n"),
+    );
+    // Copy the real rustauto-up binary so persistent installation & post-delete execution work.
+    let dst_up = bin_dir.join("rustauto-up");
+    fs::copy(rustauto_up_bin(), &dst_up).expect("copy rustauto-up binary");
+    fs::set_permissions(&dst_up, fs::Permissions::from_mode(0o755)).expect("chmod rustauto-up");
+
+    fs::write(
+        tc_dir
+            .join("lib")
+            .join(format!("librustc_driver-{version}.so")),
+        format!("driver-{version}\n"),
+    )
+    .expect("write dummy driver");
+
+    let metadata = format!(
+        "Product: RustAuto Compiler Distribution\nVersion: {version}\nRust_Baseline: 1.101.0\n"
+    );
+    fs::write(archive_dir.join("BUILD_METADATA.txt"), &metadata).expect("write top metadata");
+    fs::write(tc_dir.join("BUILD_METADATA.txt"), &metadata).expect("write tc metadata");
+
+    let sbom = format!("{{\"spdxVersion\":\"SPDX-2.3\",\"name\":\"rustauto-{version}\"}}\n");
+    fs::write(archive_dir.join("SBOM.spdx.json"), &sbom).expect("write top sbom");
+    fs::write(tc_dir.join("SBOM.spdx.json"), &sbom).expect("write tc sbom");
+
+    generate_manifest_file(archive_dir, &archive_dir.join("MANIFEST.sha256"))
+        .expect("generate archive MANIFEST.sha256");
+}
+
+fn run_up(
+    bin: &Path,
+    args: &[&str],
+    home: &Path,
+    cwd: &Path,
+    extra_path: Option<&Path>,
+    rustup_state: Option<&Path>,
+) -> Output {
+    let mut cmd = Command::new(bin);
+    cmd.args(args).current_dir(cwd).env("RUSTAUTO_HOME", home);
+    if let Some(p) = extra_path {
+        let cur_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+        cmd.env("PATH", format!("{}:{cur_path}", p.display()));
+    }
+    if let Some(state) = rustup_state {
+        cmd.env("MOCK_RUSTUP_STATE", state);
+    }
+    cmd.output().expect("spawn rustauto-up")
+}
+
+#[test]
+fn cli_help_version_and_invalid_usage() {
+    let out = Command::new(rustauto_up_bin())
+        .arg("--help")
+        .output()
+        .expect("run --help");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("rustauto-up [--home <dir>] <command>"));
+    for sub in [
+        "list",
+        "activate",
+        "rollback",
+        "verify",
+        "uninstall",
+        "which",
+        "run",
+        "install",
+        "archive",
+    ] {
+        assert!(stdout.contains(sub), "help missing subcommand {sub}");
+    }
+
+    let ver = Command::new(rustauto_up_bin())
+        .arg("--version")
+        .output()
+        .expect("run --version");
+    assert!(ver.status.success());
+    assert!(String::from_utf8_lossy(&ver.stdout).starts_with("rustauto-up "));
+
+    let bad = Command::new(rustauto_up_bin())
+        .arg("--unknown-flag")
+        .output()
+        .expect("run --unknown-flag");
+    assert!(!bad.status.success());
+}
+
+#[test]
+fn post_delete_lifecycle_manifests_and_offline_roundtrip() {
+    let root = make_temp_dir("lifecycle");
+    let home = root.join("rustauto-home");
+    let mock_bin = root.join("mock-bin");
+    let rustup_state = root.join("rustup-state");
+    create_mock_rustup(&mock_bin, &rustup_state);
+
+    let archive_030 = root.join("rustauto-0.3.0-linux-x86_64");
+    let archive_040 = root.join("rustauto-0.4.0-linux-x86_64");
+    create_synthetic_archive_dir(&archive_030, "0.3.0");
+    create_synthetic_archive_dir(&archive_040, "0.4.0");
+
+    // 1. Install 0.3.0 and 0.4.0 with --link, then delete both source archives.
+    let bin = Path::new(rustauto_up_bin());
+    let p1 = run_up(
+        bin,
+        &["install", archive_030.to_str().unwrap(), "--link"],
+        &home,
+        &root,
+        Some(&mock_bin),
+        Some(&rustup_state),
+    );
+    assert!(
+        p1.status.success(),
+        "install 0.3.0 failed: {}",
+        String::from_utf8_lossy(&p1.stderr)
+    );
+
+    let p2 = run_up(
+        bin,
+        &["install", archive_040.to_str().unwrap(), "--link"],
+        &home,
+        &root,
+        Some(&mock_bin),
+        Some(&rustup_state),
+    );
+    assert!(
+        p2.status.success(),
+        "install 0.4.0 failed: {}",
+        String::from_utf8_lossy(&p2.stderr)
+    );
+
+    // Delete the extracted archives to simulate post-delete usage.
+    fs::remove_dir_all(&archive_030).expect("delete archive 0.3.0");
+    fs::remove_dir_all(&archive_040).expect("delete archive 0.4.0");
+
+    // Persistent binary must exist at ${RUSTAUTO_HOME}/bin/rustauto-up.
+    let persistent_up = home.join("bin").join("rustauto-up");
+    assert!(persistent_up.is_file());
+
+    // 2. Lifecycle via persistent binary: list, verify, rollback, activate.
+    let lst = run_up(
+        &persistent_up,
+        &["list"],
+        &home,
+        &root,
+        Some(&mock_bin),
+        Some(&rustup_state),
+    );
+    assert!(lst.status.success());
+    let lst_out = String::from_utf8_lossy(&lst.stdout);
+    assert!(lst_out.contains("* 0.4.0 (active)"));
+    assert!(lst_out.contains("  0.3.0"));
+
+    let ver_ok = run_up(
+        &persistent_up,
+        &["verify"],
+        &home,
+        &root,
+        Some(&mock_bin),
+        Some(&rustup_state),
+    );
+    assert!(
+        ver_ok.status.success(),
+        "verify failed: {}",
+        String::from_utf8_lossy(&ver_ok.stderr)
+    );
+
+    // 3. Project manifest resolution: rustauto.toml and rust-toolchain.toml fallback.
+    let proj_toml = root.join("proj-toml");
+    let proj_toml_sub = proj_toml.join("crates").join("ecu");
+    fs::create_dir_all(&proj_toml_sub).expect("create proj-toml subdir");
+    fs::write(proj_toml.join("rustauto.toml"), "version = \"0.3.0\"\n")
+        .expect("write rustauto.toml");
+
+    let which_toml = run_up(
+        &persistent_up,
+        &["which", "rustc"],
+        &home,
+        &proj_toml_sub,
+        Some(&mock_bin),
+        Some(&rustup_state),
+    );
+    assert!(which_toml.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&which_toml.stdout).trim(),
+        home.join("toolchains/0.3.0/bin/rustc").to_string_lossy()
+    );
+
+    let run_toml = run_up(
+        &persistent_up,
+        &["run", "rustc", "--version", "-C", "opt-level=2"],
+        &home,
+        &proj_toml_sub,
+        Some(&mock_bin),
+        Some(&rustup_state),
+    );
+    assert!(run_toml.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run_toml.stdout).trim(),
+        "rustc 0.3.0 --version -C opt-level=2"
+    );
+
+    // Explicit --toolchain overrides rustauto.toml.
+    let run_override = run_up(
+        &persistent_up,
+        &["run", "--toolchain", "0.4.0", "rustc", "--version"],
+        &home,
+        &proj_toml_sub,
+        Some(&mock_bin),
+        Some(&rustup_state),
+    );
+    assert!(run_override.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run_override.stdout).trim(),
+        "rustc 0.4.0 --version"
+    );
+
+    // rust-toolchain.toml fallback.
+    let proj_rt = root.join("proj-rt");
+    let proj_rt_sub = proj_rt.join("src");
+    fs::create_dir_all(&proj_rt_sub).expect("create proj-rt subdir");
+    fs::write(
+        proj_rt.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"rustauto-0.3.0\"\n",
+    )
+    .expect("write rust-toolchain.toml");
+
+    let which_rt = run_up(
+        &persistent_up,
+        &["which", "cargo"],
+        &home,
+        &proj_rt_sub,
+        Some(&mock_bin),
+        Some(&rustup_state),
+    );
+    assert!(which_rt.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&which_rt.stdout).trim(),
+        home.join("toolchains/0.3.0/bin/cargo").to_string_lossy()
+    );
+
+    // 4. Offline archive export + reinstall round-trip in isolated RUSTAUTO_HOME.
+    let bundle_path = root.join("exported-0.4.0.tar.gz");
+    let arch = run_up(
+        &persistent_up,
+        &[
+            "archive",
+            "0.4.0",
+            "--output",
+            bundle_path.to_str().unwrap(),
+        ],
+        &home,
+        &root,
+        Some(&mock_bin),
+        Some(&rustup_state),
+    );
+    assert!(
+        arch.status.success(),
+        "archive failed: {}",
+        String::from_utf8_lossy(&arch.stderr)
+    );
+    assert!(bundle_path.is_file());
+
+    let airgapped_home = root.join("airgapped-home");
+    let reinst = run_up(
+        &persistent_up,
+        &["install", bundle_path.to_str().unwrap()],
+        &airgapped_home,
+        &root,
+        None,
+        None,
+    );
+    assert!(
+        reinst.status.success(),
+        "offline reinstall failed: {}",
+        String::from_utf8_lossy(&reinst.stderr)
+    );
+    let ag_tc = airgapped_home.join("toolchains").join("0.4.0");
+    assert!(ag_tc.join("BUILD_METADATA.txt").is_file());
+    assert!(ag_tc.join("SBOM.spdx.json").is_file());
+    assert!(ag_tc.join("MANIFEST.sha256").is_file());
+    assert!(airgapped_home.join("bin").join("rustauto-up").is_file());
+
+    let ag_verify = run_up(
+        &airgapped_home.join("bin").join("rustauto-up"),
+        &["verify"],
+        &airgapped_home,
+        &root,
+        None,
+        None,
+    );
+    assert!(
+        ag_verify.status.success(),
+        "airgapped verify failed: {}",
+        String::from_utf8_lossy(&ag_verify.stderr)
+    );
+
+    // 5. Rollback, activate, and uninstall (persistent binary survives uninstalling active).
+    let rb = run_up(
+        &persistent_up,
+        &["rollback"],
+        &home,
+        &root,
+        Some(&mock_bin),
+        Some(&rustup_state),
+    );
+    assert!(rb.status.success());
+    assert_eq!(
+        fs::read_link(home.join("current")).unwrap(),
+        PathBuf::from("toolchains/0.3.0")
+    );
+    assert_eq!(
+        fs::read_to_string(rustup_state.join("rustauto")).unwrap(),
+        home.join("toolchains/0.3.0").to_string_lossy()
+    );
+
+    let act = run_up(
+        &persistent_up,
+        &["activate", "0.4.0"],
+        &home,
+        &root,
+        Some(&mock_bin),
+        Some(&rustup_state),
+    );
+    assert!(act.status.success());
+    assert_eq!(
+        fs::read_link(home.join("current")).unwrap(),
+        PathBuf::from("toolchains/0.4.0")
+    );
+
+    let un_active = run_up(
+        &persistent_up,
+        &["uninstall", "0.4.0"],
+        &home,
+        &root,
+        Some(&mock_bin),
+        Some(&rustup_state),
+    );
+    assert!(un_active.status.success());
+    assert!(!home.join("toolchains/0.4.0").exists());
+    assert!(!rustup_state.join("rustauto-0.4.0").exists());
+    assert!(persistent_up.is_file());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn install_rejects_corrupted_archive_without_modifying_target() {
+    let root = make_temp_dir("corrupt");
+    let home = root.join("rustauto-home");
+    let archive_ok = root.join("rustauto-0.4.0-ok");
+    create_synthetic_archive_dir(&archive_ok, "0.4.0");
+
+    let bin = Path::new(rustauto_up_bin());
+    let ok = run_up(
+        bin,
+        &["install", archive_ok.to_str().unwrap()],
+        &home,
+        &root,
+        None,
+        None,
+    );
+    assert!(ok.status.success());
+
+    let sentinel = home.join("toolchains/0.4.0/SENTINEL");
+    fs::write(&sentinel, "intact").expect("write sentinel");
+
+    // Tamper with a file inside a copy of the archive without updating MANIFEST.sha256.
+    let archive_bad = root.join("rustauto-0.4.0-bad");
+    create_synthetic_archive_dir(&archive_bad, "0.4.0");
+    fs::write(archive_bad.join("toolchain/bin/rustc"), "corrupted\n").expect("tamper rustc");
+
+    let bad = run_up(
+        bin,
+        &["install", archive_bad.to_str().unwrap()],
+        &home,
+        &root,
+        None,
+        None,
+    );
+    assert!(!bad.status.success());
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "intact");
+
+    let _ = fs::remove_dir_all(&root);
+}

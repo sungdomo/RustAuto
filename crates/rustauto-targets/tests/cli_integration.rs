@@ -1208,6 +1208,120 @@ fn rustauto_safety_check_concurrent_invocations_preserve_valid_json() {
 
 #[test]
 #[cfg(unix)]
+fn rustauto_safety_check_cold_cache_concurrency_probes_version_once() {
+    use rustauto_targets::audit_cache_path;
+    use rustauto_targets::json::{JsonValue, parse_json};
+    use rustauto_targets::sha256::sha256_file;
+    use std::sync::{Arc, Barrier};
+
+    let dir = unique_temp_dir("safety_check_cold_cache_single_probe");
+    let fake_clang = dir.join("clang");
+    let version_log = dir.join("version_probes.log");
+    write_executable(
+        &fake_clang,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  sleep 0.05\n  printf 'probe\\n' >> '{}'\n  echo 'clang version 22.1.8'\n  exit 0\nfi\nexit 0\n",
+            version_log.display()
+        ),
+    );
+    let expected_sha = sha256_file(&fake_clang).unwrap();
+    let manifest = dir.join("shared_audit.json");
+    let cache_path = audit_cache_path(&manifest);
+
+    let workers = 16usize;
+    let barrier = Arc::new(Barrier::new(workers));
+    let mut handles = Vec::with_capacity(workers);
+    for idx in 0..workers {
+        let compiler = fake_clang.to_str().unwrap().to_string();
+        let manifest_path = manifest.clone();
+        let start_barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            start_barrier.wait();
+            let src = format!("unit_{idx}.c");
+            let out = Command::new(safety_check_bin())
+                .env("RUSTAUTO_SAFETY_PROFILE", "release")
+                .env("RUSTAUTO_AUDIT_MANIFEST", &manifest_path)
+                .env_remove("RUSTAUTO_AUDIT_CACHE")
+                .args([
+                    compiler.as_str(),
+                    "--target=tricore-unknown-none-eabi",
+                    "-mcpu=tc49x",
+                    "-O2",
+                    "-fstack-size-section",
+                    "-ffile-prefix-map=/work=/src",
+                    "-c",
+                    src.as_str(),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "worker {idx} failed: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.stderr.is_empty(),
+                "worker {idx} unexpected stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }));
+    }
+
+    for handle in handles {
+        handle.join().expect("worker thread panicked");
+    }
+
+    let probe_lines: Vec<String> = fs::read_to_string(&version_log)
+        .expect("version probe log must exist")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        probe_lines.len(),
+        1,
+        "expected --version to run once across {workers} concurrent cold-cache workers, got {}",
+        probe_lines.len()
+    );
+
+    let manifest_json = parse_json(&fs::read_to_string(&manifest).unwrap())
+        .expect("shared manifest must be valid JSON");
+    let manifest_obj = manifest_json.as_object().unwrap();
+    assert_eq!(
+        manifest_obj.get("verdict").and_then(JsonValue::as_str),
+        Some("pass")
+    );
+    assert_eq!(
+        manifest_obj
+            .get("compiler_sha256")
+            .and_then(JsonValue::as_str),
+        Some(expected_sha.as_str())
+    );
+    assert_eq!(
+        manifest_obj
+            .get("compiler_version")
+            .and_then(JsonValue::as_str),
+        Some("clang version 22.1.8")
+    );
+
+    let cache_json = parse_json(&fs::read_to_string(&cache_path).unwrap())
+        .expect("shared sidecar cache must be valid JSON");
+    assert_eq!(
+        cache_json
+            .as_object()
+            .unwrap()
+            .get("schema_version")
+            .and_then(JsonValue::as_str),
+        Some("1")
+    );
+    assert!(!dir.join("shared_audit.json.lock").exists());
+    assert!(!dir.join("shared_audit.json.cache.json.lock").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[cfg(unix)]
 fn rustauto_self_test_accepts_toolchain_dir_env_precedence_and_fails_closed() {
     let base = unique_temp_dir("self_test_discovery");
     let valid_prefix = base.join("valid_tc");
@@ -1286,6 +1400,67 @@ fn rustauto_self_test_accepts_toolchain_dir_env_precedence_and_fails_closed() {
         "stderr={stderr}"
     );
     assert!(stderr.contains("RUSTAUTO_TOOLCHAIN_DIR"), "stderr={stderr}");
+
+    // 5. Nonexistent --prefix exits with code 1 and does not run the 7 check suites.
+    let missing_prefix = base.join("nonexistent_prefix");
+    let out_missing_flag = Command::new(self_test_bin())
+        .current_dir(&outside)
+        .env_remove("RUSTAUTO_TOOLCHAIN_DIR")
+        .env_remove("RUSTAUTO_PREFIX")
+        .env_remove("RUSTAUTO_TOOLCHAIN")
+        .env("HOME", &empty_home)
+        .args(["--prefix", missing_prefix.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_missing_flag.status.code(),
+        Some(1),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_missing_flag.stdout),
+        String::from_utf8_lossy(&out_missing_flag.stderr)
+    );
+    assert!(
+        out_missing_flag.stdout.is_empty(),
+        "must not run check suites when --prefix does not exist; stdout={}",
+        String::from_utf8_lossy(&out_missing_flag.stdout)
+    );
+    let stderr_flag = String::from_utf8_lossy(&out_missing_flag.stderr);
+    assert!(
+        stderr_flag.contains(&missing_prefix.display().to_string()),
+        "stderr={stderr_flag}"
+    );
+    assert!(stderr_flag.contains("--prefix"), "stderr={stderr_flag}");
+
+    // 6. Nonexistent RUSTAUTO_PREFIX exits with code 1 and does not run the 7 check suites.
+    let out_missing_env = Command::new(self_test_bin())
+        .current_dir(&outside)
+        .env_remove("RUSTAUTO_TOOLCHAIN_DIR")
+        .env("RUSTAUTO_PREFIX", &missing_prefix)
+        .env_remove("RUSTAUTO_TOOLCHAIN")
+        .env("HOME", &empty_home)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_missing_env.status.code(),
+        Some(1),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_missing_env.stdout),
+        String::from_utf8_lossy(&out_missing_env.stderr)
+    );
+    assert!(
+        out_missing_env.stdout.is_empty(),
+        "must not run check suites when RUSTAUTO_PREFIX does not exist; stdout={}",
+        String::from_utf8_lossy(&out_missing_env.stdout)
+    );
+    let stderr_env = String::from_utf8_lossy(&out_missing_env.stderr);
+    assert!(
+        stderr_env.contains("RUSTAUTO_PREFIX"),
+        "stderr={stderr_env}"
+    );
+    assert!(
+        stderr_env.contains(&missing_prefix.display().to_string()),
+        "stderr={stderr_env}"
+    );
 
     let _ = fs::remove_dir_all(&base);
 }

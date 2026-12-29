@@ -8,6 +8,7 @@ When you install RustAuto via `./scripts/install-toolchain.sh --link`, the insta
 
 | Component | Path in Toolchain Prefix | Purpose |
 | :--- | :--- | :--- |
+| `rustauto-up` | `bin/rustauto-up` (also installed persistently at `${RUSTAUTO_HOME}/bin/rustauto-up`) | Native offline toolchain lifecycle manager (`list`, `activate`, `rollback`, `verify`, `uninstall`), project manifest runner (`which`, `run`), and offline archive manager (`install`, `archive`) |
 | `rustauto-self-test` | `bin/rustauto-self-test` | Offline toolchain integrity, sysroot, `MANIFEST.sha256`, `SBOM.spdx.json`, and compile-link health verifier |
 | `cargo-rustauto-new` | `bin/cargo-rustauto-new` | Offline project scaffolding CLI (`cargo rustauto-new`) generating `.vscode/`, `.clangd`, `.clang-tidy`, `rust-toolchain.toml`, and `.cargo/config.toml` |
 | `rustauto-runner` | `bin/rustauto-runner` | Cargo runner and QEMU / remote GDB / external simulator launcher for TriCore and RH850 ELF32 binaries |
@@ -34,33 +35,39 @@ cd rustauto-0.4.0-linux-x86_64
 ./scripts/install-toolchain.sh --link
 ```
 
-This installs side-by-side into `~/.local/rustauto/toolchains/0.4.0`, updates `~/.local/rustauto/current -> toolchains/0.4.0`, and links both `rustauto-0.4.0` and `rustauto` in `rustup`. Multiple ECU programs can install and switch qualified releases independently:
+This installs side-by-side into `~/.local/rustauto/toolchains/0.4.0`, installs the persistent manager binary at `${RUSTAUTO_HOME:-$HOME/.local/rustauto}/bin/rustauto-up`, updates `~/.local/rustauto/current -> toolchains/0.4.0`, and links both `rustauto-0.4.0` and `rustauto` in `rustup`. Add `${HOME}/.local/rustauto/bin` and `${HOME}/.local/rustauto/current/bin` to `PATH`, after which you can delete the extracted archive and manage multiple qualified releases independently with `rustauto-up`:
 
 ```bash
+export PATH="${HOME}/.local/rustauto/bin:${HOME}/.local/rustauto/current/bin:${PATH}"
+
 # List installed versions and active marker
-./scripts/install-toolchain.sh --list
+rustauto-up list
 
 # Verify installed files against MANIFEST.sha256
-./scripts/install-toolchain.sh --verify          # Active version (or pass <version>)
+rustauto-up verify          # Active version (or pass <version>)
 
 # Switch active release or roll back to the previous active release
-./scripts/install-toolchain.sh --activate 0.3.0
-./scripts/install-toolchain.sh --rollback
+rustauto-up activate 0.3.0
+rustauto-up rollback
 
 # Cleanly remove a retired release and unlink rustauto-<version>
-./scripts/install-toolchain.sh --uninstall 0.3.0
+rustauto-up uninstall 0.3.0
+
+# Export a verifiable offline bundle or install one on an air-gapped workstation
+rustauto-up archive 0.4.0 --output rustauto-0.4.0-offline.tar.gz
+rustauto-up install rustauto-0.4.0-offline.tar.gz --link
 ```
 
-Pin each repository to a qualified RustAuto release by checking in `rust-toolchain.toml` at the project root (included in `examples/cargo-nostd-demo`, `examples/cargo-std-demo`, and `examples/cargo-c-ffi-demo`):
+Pin each repository to a qualified RustAuto release by checking in `rust-toolchain.toml` (for Cargo and `rust-analyzer`, included in `examples/cargo-nostd-demo`, `examples/cargo-std-demo`, and `examples/cargo-c-ffi-demo`) and/or `rustauto.toml` (for `rustauto-up which` and `rustauto-up run`):
 
 ```toml
 [toolchain]
 channel = "rustauto-0.4.0"
 ```
 
-With `rust-toolchain.toml` present, plain `cargo build`, `cargo clippy`, `cargo fmt`, and `rust-analyzer` select the pinned `rustauto-0.4.0` release automatically without `+rustauto` overrides.
+With `rust-toolchain.toml` present, plain `cargo build`, `cargo clippy`, `cargo fmt`, and `rust-analyzer` select the pinned `rustauto-0.4.0` release automatically without `+rustauto` overrides. For C/C++ or scripted workflows, `rustauto-up which <tool>` and `rustauto-up run <tool> [args...]` walk ancestor directories for `rustauto.toml` (`version = "0.4.0"`) and fall back to `rust-toolchain.toml` (`channel = "rustauto-0.4.0"`).
 
-If you install to a custom prefix (for example `/opt/rustauto`), pass `--prefix /opt/rustauto --link rustauto` and update `clangd.path` and `--query-driver` in `.vscode/settings.json` accordingly (or point them at `${env:HOME}/.local/rustauto/current/bin/clangd`).
+If you install to a custom prefix (for example `/opt/rustauto`), pass `--prefix /opt/rustauto --link rustauto`, add `/opt/rustauto/bin` to `PATH`, or export `RUSTAUTO_TOOLCHAIN_DIR=/opt/rustauto`. Example `.vscode/settings.json` files resolve `clangd` from `PATH` and query drivers via `${env:RUSTAUTO_TOOLCHAIN_DIR}/bin/clang*`.
 
 ## 2. VS Code Setup (`rust-analyzer` + `clangd`)
 
@@ -106,28 +113,19 @@ Key notes:
 
 ## 3. `clangd` Setup for C11 / C++17 Firmware
 
-For CMake projects (`examples/cmake-cpp-demo`), generate `compile_commands.json` using one of the bundled toolchain files in `cmake/`:
+For CMake projects (`examples/cmake-cpp-demo`), `CMakeLists.txt` enables `CMAKE_EXPORT_COMPILE_COMMANDS ON` unconditionally so configuring with any bundled toolchain file in `cmake/` generates `build/compile_commands.json` automatically:
 
 ```bash
 cmake -S examples/cmake-cpp-demo -B examples/cmake-cpp-demo/build \
-  -DCMAKE_TOOLCHAIN_FILE=cmake/tricore-rustauto.cmake \
-  -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+  -DCMAKE_TOOLCHAIN_FILE=cmake/tricore-rustauto.cmake
 ```
 
-For standalone C/C++ files or Cargo `build.rs` C/C++ FFI sources without a CMake build directory (`examples/cargo-c-ffi-demo/csrc`), place a `.clangd` file in the project root:
+For Cargo `build.rs` C/C++ FFI projects (`examples/cargo-c-ffi-demo`), `rustauto-cc` exports `target/rustauto/compile_commands.json` when `.export_compile_commands(true)` is enabled on `Build` (or when `RUSTAUTO_EXPORT_COMPILE_COMMANDS=1` is set in the environment). Point `.clangd` at that directory so `clangd` always uses the exact target, CPU, ABI, include, and define flags from `build.rs`:
 
 ```yaml
 CompileFlags:
-  Add:
-    - --target=tricore-unknown-none-eabi
-    - -mcpu=tc37x
-    - -ffreestanding
+  CompilationDatabase: target/rustauto
 ```
-
-Switch `--target=` and `-mcpu=` for other targets:
-- TriCore TC1.8 (TC4xx): `--target=tricore-unknown-none-eabi`, `-mcpu=tc49x`
-- RH850 G3M/G3KH: `--target=rh850-unknown-none-eabi`, `-mcpu=rh850g3m`
-- RH850 G4MH: `--target=rh850-unknown-none-eabi`, `-mcpu=rh850g4mh`
 
 ## 4. Automotive Safety Lints & Formatting
 

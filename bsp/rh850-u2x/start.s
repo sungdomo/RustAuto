@@ -107,6 +107,12 @@ __rustauto_watchdog_init:
 __rustauto_clock_init:
 	jmp [r31]
 
+	.weak __rustauto_clock_init_failed
+	.p2align 2
+	.type __rustauto_clock_init_failed,@function
+__rustauto_clock_init_failed:
+	jr _halt
+
 	.weak __rustauto_release_secondary_cores
 	.p2align 2
 	.type __rustauto_release_secondary_cores,@function
@@ -124,6 +130,12 @@ _rustauto_watchdog_init:
 	.type _rustauto_clock_init,@function
 _rustauto_clock_init:
 	jmp [r31]
+
+	.weak _rustauto_clock_init_failed
+	.p2align 2
+	.type _rustauto_clock_init_failed,@function
+_rustauto_clock_init_failed:
+	jr _halt
 
 	.weak _rustauto_release_secondary_cores
 	.p2align 2

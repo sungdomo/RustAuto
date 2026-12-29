@@ -1,0 +1,203 @@
+#ifndef _RUSTAUTO_CXX_CHARCONV
+#define _RUSTAUTO_CXX_CHARCONV
+
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <type_traits>
+
+namespace std {
+
+enum class errc : int {
+  invalid_argument = EINVAL,
+  result_out_of_range = ERANGE,
+  value_too_large = 75,
+};
+
+enum class chars_format : unsigned {
+  scientific = 1u,
+  fixed = 2u,
+  hex = 4u,
+  general = scientific | fixed,
+};
+
+struct to_chars_result {
+  char *ptr;
+  errc ec;
+};
+
+struct from_chars_result {
+  const char *ptr;
+  errc ec;
+};
+
+namespace detail {
+
+inline int charconv_digit(char ch) noexcept {
+  if (ch >= '0' && ch <= '9')
+    return ch - '0';
+  if (ch >= 'a' && ch <= 'z')
+    return ch - 'a' + 10;
+  if (ch >= 'A' && ch <= 'Z')
+    return ch - 'A' + 10;
+  return 36;
+}
+
+template <typename U>
+inline to_chars_result to_chars_uint(char *first, char *last, U val, int base) noexcept {
+  static constexpr char kDigits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+  if (base < 2 || base > 36)
+    return {last, errc::invalid_argument};
+  char tmp[68];
+  size_t n = 0u;
+  U ub = static_cast<U>(base);
+  if (val == 0u) {
+    tmp[n++] = '0';
+  } else {
+    while (val != 0u) {
+      U q = val / ub;
+      U r = val - q * ub;
+      tmp[n++] = kDigits[static_cast<size_t>(r)];
+      val = q;
+    }
+  }
+  if (static_cast<size_t>(last - first) < n)
+    return {last, errc::value_too_large};
+  for (size_t i = 0u; i < n; ++i)
+    first[i] = tmp[n - 1u - i];
+  return {first + n, errc{}};
+}
+
+} // namespace detail
+
+template <typename T, typename = enable_if_t<is_integral_v<T> && !is_same_v<T, bool>>>
+inline to_chars_result to_chars(char *first, char *last, T value, int base = 10) noexcept {
+  if (base < 2 || base > 36)
+    return {last, errc::invalid_argument};
+  using U = make_unsigned_t<T>;
+  if constexpr (is_signed_v<T>) {
+    if (value < 0) {
+      if (first >= last)
+        return {last, errc::value_too_large};
+      *first++ = '-';
+      U mag = static_cast<U>(0) - static_cast<U>(value);
+      return detail::to_chars_uint(first, last, mag, base);
+    }
+  }
+  return detail::to_chars_uint(first, last, static_cast<U>(value), base);
+}
+
+inline to_chars_result to_chars(char *first, char *last, double value,
+                                chars_format = chars_format::general) noexcept {
+  if (first >= last)
+    return {last, errc::value_too_large};
+  char buf[64];
+  int n = std::snprintf(buf, sizeof(buf), "%.6f", value);
+  if (n < 0 || static_cast<size_t>(n) >= sizeof(buf) ||
+      static_cast<size_t>(last - first) < static_cast<size_t>(n))
+    return {last, errc::value_too_large};
+  for (int i = 0; i < n; ++i)
+    first[i] = buf[i];
+  return {first + n, errc{}};
+}
+
+inline to_chars_result to_chars(char *first, char *last, float value,
+                                chars_format fmt = chars_format::general) noexcept {
+  return to_chars(first, last, static_cast<double>(value), fmt);
+}
+
+template <typename T, typename = enable_if_t<is_integral_v<T> && !is_same_v<T, bool>>>
+inline from_chars_result from_chars(const char *first, const char *last, T &value,
+                                    int base = 10) noexcept {
+  if (base < 2 || base > 36 || first >= last)
+    return {first, errc::invalid_argument};
+  const char *p = first;
+  bool neg = false;
+  if constexpr (is_signed_v<T>) {
+    if (*p == '-') {
+      neg = true;
+      ++p;
+    }
+  }
+  using U = make_unsigned_t<T>;
+  U ub = static_cast<U>(base);
+  U limit = numeric_limits<U>::max();
+  if constexpr (is_signed_v<T>) {
+    limit = neg ? (static_cast<U>(numeric_limits<T>::max()) + static_cast<U>(1))
+                : static_cast<U>(numeric_limits<T>::max());
+  }
+  U cutoff = limit / ub;
+  U cutlim = limit % ub;
+  U acc = 0u;
+  bool any = false;
+  bool overflow = false;
+  while (p < last) {
+    int d = detail::charconv_digit(*p);
+    if (d >= base)
+      break;
+    any = true;
+    if (acc > cutoff || (acc == cutoff && static_cast<U>(d) > cutlim))
+      overflow = true;
+    else
+      acc = static_cast<U>(acc * ub + static_cast<U>(d));
+    ++p;
+  }
+  if (!any)
+    return {first, errc::invalid_argument};
+  if (overflow)
+    return {p, errc::result_out_of_range};
+  if constexpr (is_signed_v<T>) {
+    if (neg)
+      value = static_cast<T>(static_cast<U>(0) - acc);
+    else
+      value = static_cast<T>(acc);
+  } else {
+    value = static_cast<T>(acc);
+  }
+  return {p, errc{}};
+}
+
+inline from_chars_result from_chars(const char *first, const char *last, double &value,
+                                    chars_format = chars_format::general) noexcept {
+  if (first >= last)
+    return {first, errc::invalid_argument};
+  /* Copy bounded slice to null-terminated scratch buffer for strtod. */
+  char buf[128];
+  size_t len = static_cast<size_t>(last - first);
+  if (len >= sizeof(buf))
+    len = sizeof(buf) - 1u;
+  for (size_t i = 0u; i < len; ++i)
+    buf[i] = first[i];
+  buf[len] = '\0';
+  if (buf[0] == ' ' || buf[0] == '\t' || buf[0] == '\n' || buf[0] == '+')
+    return {first, errc::invalid_argument};
+  int saved_errno = errno;
+  errno = 0;
+  char *end = nullptr;
+  double parsed = std::strtod(buf, &end);
+  int err = errno;
+  errno = saved_errno;
+  if (end == buf)
+    return {first, errc::invalid_argument};
+  const char *out_ptr = first + (end - buf);
+  if (err == ERANGE)
+    return {out_ptr, errc::result_out_of_range};
+  value = parsed;
+  return {out_ptr, errc{}};
+}
+
+inline from_chars_result from_chars(const char *first, const char *last, float &value,
+                                    chars_format fmt = chars_format::general) noexcept {
+  double d = 0.0;
+  from_chars_result res = from_chars(first, last, d, fmt);
+  if (res.ec == errc{})
+    value = static_cast<float>(d);
+  return res;
+}
+
+} // namespace std
+
+#endif

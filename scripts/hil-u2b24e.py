@@ -21,6 +21,71 @@ MAILBOX_SIZE = 64
 DEFAULT_GDB_TIMEOUT_S = 30
 LOCAL_RAM_RANGE = elf32_util.U2B24E_LOCAL_RAM_RANGE
 CLUSTER_RAM_RANGE = elf32_util.U2B24E_CLUSTER_RAM_RANGE
+REQUIRED_SYMBOLS = ("_start", "_halt", "rust_main", "HIL_MAILBOX")
+
+
+def _allowed_u2b24e_ram_text() -> str:
+    windows = elf32_util.resolve_ram_ranges("u2b24e")
+    return ", ".join(f"0x{lo:08x}..0x{hi:08x}" for lo, hi in windows)
+
+
+def validate_ram_addr(label: str, addr: int, size: int = 1) -> int:
+    """Validate that [addr, addr + size) lies wholly within an allowed U2B24E RAM window."""
+    if isinstance(addr, bool) or not isinstance(addr, int) or addr < 0:
+        raise ValueError(
+            f"Invalid U2B24E RAM address for {label}: {addr!r} "
+            f"(expected non-negative integer within {_allowed_u2b24e_ram_text()})"
+        )
+    if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+        raise ValueError(
+            f"Invalid U2B24E RAM span size for {label}: {size!r} (expected positive integer)"
+        )
+    if not elf32_util.in_ram(addr, size, "u2b24e"):
+        allowed = _allowed_u2b24e_ram_text()
+        if size == 1:
+            raise ValueError(
+                f"Refusing non-RAM {label} address 0x{addr:08x} "
+                f"(allowed U2B24E RAM: {allowed})"
+            )
+        raise ValueError(
+            f"Refusing non-RAM {label} range 0x{addr:08x}..0x{addr + size:08x} "
+            f"({size} bytes; allowed U2B24E RAM: {allowed})"
+        )
+    return addr
+
+
+def validate_u2b24e_ram_addresses(
+    e_entry: int,
+    syms,
+    *,
+    require_all_symbols: bool = True,
+) -> tuple[int, int]:
+    """Validate e_entry, required code symbols, and the full HIL_MAILBOX span against U2B24E RAM."""
+    validate_ram_addr("e_entry", e_entry, 1)
+
+    if require_all_symbols:
+        for req in REQUIRED_SYMBOLS:
+            if req not in syms:
+                raise ValueError(f"Missing required symbol in ELF: {req}")
+        validate_ram_addr("_start", syms["_start"], 1)
+        validate_ram_addr("rust_main", syms["rust_main"], 1)
+        halt_addr = validate_ram_addr("_halt", syms["_halt"], 1)
+        mb_addr = validate_ram_addr("HIL_MAILBOX", syms["HIL_MAILBOX"], MAILBOX_SIZE)
+        return mb_addr, halt_addr
+
+    if "_halt" not in syms:
+        raise ValueError("Missing required symbol in ELF: _halt")
+    if "_start" in syms:
+        validate_ram_addr("_start", syms["_start"], 1)
+    if "rust_main" in syms:
+        validate_ram_addr("rust_main", syms["rust_main"], 1)
+    halt_addr = validate_ram_addr("_halt", syms["_halt"], 1)
+    mb_addr = validate_ram_addr(
+        "HIL_MAILBOX",
+        syms.get("HIL_MAILBOX", MAILBOX_ADDR),
+        MAILBOX_SIZE,
+    )
+    return mb_addr, halt_addr
 
 
 def parse_elf(path: str):
@@ -76,6 +141,12 @@ def decode_mailbox(mode: str, raw: bytes) -> bool:
 
 
 def run_winidea(workspace: str, mode: str, e_entry: int, segs, syms):
+    mb_addr, halt_addr = validate_u2b24e_ram_addresses(
+        e_entry, syms, require_all_symbols=False
+    )
+    for paddr, payload, memsz in segs:
+        validate_ram_addr("PT_LOAD segment", paddr, max(len(payload), memsz, 1))
+
     import isystem.connect as ic  # type: ignore
 
     cm = ic.ConnectionMgr()
@@ -83,8 +154,7 @@ def run_winidea(workspace: str, mode: str, e_entry: int, segs, syms):
     dc = ic.CDebugFacade(cm)
     dc.resetAndStop()
 
-    mb_addr = syms.get("HIL_MAILBOX", MAILBOX_ADDR)
-    dc.writeMemory(ic.IConnectDebug.fRealTime, 0, mb_addr, 64, [0] * 64)
+    dc.writeMemory(ic.IConnectDebug.fRealTime, 0, mb_addr, MAILBOX_SIZE, [0] * MAILBOX_SIZE)
 
     for paddr, payload, memsz in segs:
         dc.writeMemory(ic.IConnectDebug.fRealTime, 0, paddr, len(payload), list(payload))
@@ -92,13 +162,12 @@ def run_winidea(workspace: str, mode: str, e_entry: int, segs, syms):
             pad = memsz - len(payload)
             dc.writeMemory(ic.IConnectDebug.fRealTime, 0, paddr + len(payload), pad, [0] * pad)
 
-    halt_addr = syms["_halt"]
     dc.setBP(halt_addr)
     dc.writeRegister(ic.IConnectDebug.fRealTime, "PC", e_entry)
     dc.runUntilFunction("_halt")
     dc.deleteBP(halt_addr)
 
-    raw = bytes(dc.readMemory(ic.IConnectDebug.fRealTime, 0, mb_addr, 64))
+    raw = bytes(dc.readMemory(ic.IConnectDebug.fRealTime, 0, mb_addr, MAILBOX_SIZE))
     return decode_mailbox(mode, raw)
 
 
@@ -201,6 +270,11 @@ def build_gdb_batch_script(
     out_bin_path: str,
 ) -> str:
     validate_gdb_target(target)
+    validate_ram_addr("e_entry", e_entry, 1)
+    validate_ram_addr("HIL_MAILBOX", mb_addr, MAILBOX_SIZE)
+    validate_ram_addr("_halt", halt_addr, 1)
+    for paddr, _seg_path in seg_files:
+        validate_ram_addr("PT_LOAD segment", paddr, 1)
     lines = [
         "set pagination off",
         "set confirm off",
@@ -237,9 +311,12 @@ def run_gdb(
         validate_gdb_target(target)
     except ValueError as exc:
         raise SystemExit(f"[hil-u2b24e] Invalid --gdb-target: {exc}") from exc
+    mb_addr, halt_addr = validate_u2b24e_ram_addresses(
+        e_entry, syms, require_all_symbols=False
+    )
+    for paddr, payload, memsz in segs:
+        validate_ram_addr("PT_LOAD segment", paddr, max(len(payload), memsz, 1))
     gdb = resolve_gdb_bin(gdb_bin)
-    mb_addr = syms.get("HIL_MAILBOX", MAILBOX_ADDR)
-    halt_addr = syms["_halt"]
 
     with tempfile.TemporaryDirectory(prefix="rustauto-hil-gdb-") as tmpdir:
         zero_bin = os.path.join(tmpdir, "mailbox_zero.bin")
@@ -345,10 +422,14 @@ def main():
         f"entry=0x{e_entry:08x} e_flags=0x{e_flags:08x} ram_segs={len(segs)} "
         f"bytes={total_bytes}"
     )
-    for req in ("_start", "_halt", "rust_main", "HIL_MAILBOX"):
+    for req in REQUIRED_SYMBOLS:
         if req not in syms:
             raise SystemExit(f"Missing required symbol in ELF: {req}")
         print(f"  sym {req:12s} = 0x{syms[req]:08x}")
+    try:
+        validate_u2b24e_ram_addresses(e_entry, syms, require_all_symbols=True)
+    except ValueError as exc:
+        raise SystemExit(f"[hil-u2b24e] {exc}") from exc
     for paddr, payload, memsz in segs:
         print(f"  PT_LOAD 0x{paddr:08x} filesz=0x{len(payload):x} memsz=0x{memsz:x} [RAM OK]")
 

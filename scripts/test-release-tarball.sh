@@ -14,7 +14,7 @@ Clean-room smoke test for a self-contained RustAuto binary release tarball:
   2. Extracts the archive into an isolated directory outside the source tree.
   3. Verifies required binaries (rustc, cargo, clang, clang++, clangd,
      clang-tidy, lld, llvm-profdata, llvm-cov, rustauto-self-test,
-     rustauto-stack-analyzer, rustauto-safety-check, cargo-rustauto-cov,
+     rustauto-up, rustauto-stack-analyzer, rustauto-safety-check, cargo-rustauto-cov,
      rustauto-runner, clippy-driver, cargo-clippy, rustfmt, cargo-fmt,
      rust-analyzer-proc-macro-srv), helper scripts (lsl-to-ld.py,
      cargo-stack-check.sh, verify-tricore-flash-elf.py,
@@ -135,6 +135,7 @@ for manifest_entry in \
   "./SBOM.spdx.json" \
   "./toolchain/SBOM.spdx.json" \
   "./toolchain/bin/rustauto-self-test" \
+  "./toolchain/bin/rustauto-up" \
   "./toolchain/bin/rustauto-safety-check" \
   "./toolchain/bin/rustauto-stack-analyzer" \
   "./toolchain/bin/cargo-rustauto-cov" \
@@ -160,10 +161,14 @@ for manifest_entry in \
 done
 
 echo "[test-release-tarball] Testing checksum failure rejection before modifying prefix..."
+ORIG_TOP_META_HASH="$(sha256sum "${PKG_DIR}/BUILD_METADATA.txt" | awk '{print $1}')"
+ORIG_TC_META_HASH="$(sha256sum "${PKG_DIR}/toolchain/BUILD_METADATA.txt" | awk '{print $1}')"
+
 CORRUPT_DIR="${CLEAN_ROOT}/corrupt-pkg"
 CORRUPT_PREFIX="${CLEAN_ROOT}/corrupt-prefix"
-cp -a "${PKG_DIR}" "${CORRUPT_DIR}"
-printf '\ncorrupted-byte\n' >> "${CORRUPT_DIR}/BUILD_METADATA.txt"
+clone_archive_dir "${PKG_DIR}" "${CORRUPT_DIR}"
+rm -f "${CORRUPT_DIR}/BUILD_METADATA.txt"
+{ cat "${PKG_DIR}/BUILD_METADATA.txt"; printf '\ncorrupted-byte\n'; } > "${CORRUPT_DIR}/BUILD_METADATA.txt"
 if (cd "${CLEAN_ROOT}" && bash "${CORRUPT_DIR}/scripts/install-toolchain.sh" --prefix "${CORRUPT_PREFIX}" >/dev/null 2>&1); then
   echo "ERROR: install-toolchain.sh unexpectedly succeeded on a corrupted top-level archive file!" >&2
   exit 1
@@ -176,8 +181,9 @@ fi
 CORRUPT_TC_DIR="${CLEAN_ROOT}/corrupt-tc-pkg"
 CORRUPT_TC_PARENT="${CLEAN_ROOT}/corrupt-tc-parent"
 CORRUPT_TC_PREFIX="${CORRUPT_TC_PARENT}/prefix"
-cp -a "${PKG_DIR}" "${CORRUPT_TC_DIR}"
-printf '\ncorrupted-byte\n' >> "${CORRUPT_TC_DIR}/toolchain/BUILD_METADATA.txt"
+clone_archive_dir "${PKG_DIR}" "${CORRUPT_TC_DIR}"
+rm -f "${CORRUPT_TC_DIR}/toolchain/BUILD_METADATA.txt"
+{ cat "${PKG_DIR}/toolchain/BUILD_METADATA.txt"; printf '\ncorrupted-byte\n'; } > "${CORRUPT_TC_DIR}/toolchain/BUILD_METADATA.txt"
 if (cd "${CLEAN_ROOT}" && bash "${CORRUPT_TC_DIR}/scripts/install-toolchain.sh" --prefix "${CORRUPT_TC_PREFIX}" >/dev/null 2>&1); then
   echo "ERROR: install-toolchain.sh unexpectedly succeeded on a corrupted ./toolchain/ file!" >&2
   exit 1
@@ -208,8 +214,13 @@ LINKED_VERSIONED_NAME="rustauto-${ARCHIVE_VERSION}"
 LINKED_DEFAULT_RUSTAUTO=1
 
 VER_DIR="${LIFECYCLE_HOME}/toolchains/${ARCHIVE_VERSION}"
+PERSISTENT_UP="${LIFECYCLE_HOME}/bin/rustauto-up"
 if [[ ! -f "${VER_DIR}/BUILD_METADATA.txt" || ! -f "${VER_DIR}/MANIFEST.sha256" ]]; then
   echo "ERROR: versioned install missing BUILD_METADATA.txt or MANIFEST.sha256 in ${VER_DIR}." >&2
+  exit 1
+fi
+if [[ ! -x "${VER_DIR}/bin/rustauto-up" || ! -x "${PERSISTENT_UP}" ]]; then
+  echo "ERROR: versioned install missing executable rustauto-up at ${VER_DIR}/bin/rustauto-up or ${PERSISTENT_UP}." >&2
   exit 1
 fi
 if [[ "$(readlink "${LIFECYCLE_HOME}/current")" != "toolchains/${ARCHIVE_VERSION}" ]]; then
@@ -225,8 +236,6 @@ if ! rustup toolchain list | awk '{print $1}' | grep -Fxq "rustauto"; then
   exit 1
 fi
 
-RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --verify
-RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --verify "${ARCHIVE_VERSION}"
 if ! RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --list | grep -Fq "* ${ARCHIVE_VERSION} (active)"; then
   echo "ERROR: --list did not mark ${ARCHIVE_VERSION} as active." >&2
   exit 1
@@ -240,16 +249,23 @@ if [[ -e "${VER_DIR}/lib/librustc_driver-stale-test.so" || -e "${VER_DIR}/lib/ru
   echo "ERROR: atomic re-install left stale librustc_driver*.so or *.rlib files in ${VER_DIR}." >&2
   exit 1
 fi
-RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --verify
 
 # Synthesize a second versioned archive to test side-by-side upgrade, rollback, and uninstall.
 UPGRADE_VERSION="${ARCHIVE_VERSION}-upgrade"
 UPGRADE_PKG_DIR="${CLEAN_ROOT}/upgrade-pkg"
-cp -a "${PKG_DIR}" "${UPGRADE_PKG_DIR}"
-sed -i "s|^Version: .*|Version: ${UPGRADE_VERSION}|" \
-  "${UPGRADE_PKG_DIR}/BUILD_METADATA.txt" \
-  "${UPGRADE_PKG_DIR}/toolchain/BUILD_METADATA.txt"
-generate_sha256_manifest "${UPGRADE_PKG_DIR}" "${UPGRADE_PKG_DIR}/MANIFEST.sha256"
+clone_archive_dir "${PKG_DIR}" "${UPGRADE_PKG_DIR}"
+for meta_rel in "BUILD_METADATA.txt" "toolchain/BUILD_METADATA.txt"; do
+  rm -f "${UPGRADE_PKG_DIR}/${meta_rel}"
+  sed "s|^Version: .*|Version: ${UPGRADE_VERSION}|" "${PKG_DIR}/${meta_rel}" > "${UPGRADE_PKG_DIR}/${meta_rel}"
+done
+patch_sha256_manifest "${UPGRADE_PKG_DIR}" "${UPGRADE_PKG_DIR}/MANIFEST.sha256" \
+  "./BUILD_METADATA.txt" "./toolchain/BUILD_METADATA.txt"
+
+if [[ "$(sha256sum "${PKG_DIR}/BUILD_METADATA.txt" | awk '{print $1}')" != "${ORIG_TOP_META_HASH}" ]] || \
+   [[ "$(sha256sum "${PKG_DIR}/toolchain/BUILD_METADATA.txt" | awk '{print $1}')" != "${ORIG_TC_META_HASH}" ]]; then
+  echo "ERROR: hardlink clone edits mutated ${PKG_DIR} metadata files!" >&2
+  exit 1
+fi
 
 (cd "${CLEAN_ROOT}" && RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${UPGRADE_PKG_DIR}/scripts/install-toolchain.sh" --link >/dev/null)
 LINKED_UPGRADE_NAME="rustauto-${UPGRADE_VERSION}"
@@ -271,22 +287,73 @@ if ! rustup toolchain list | awk '{print $1}' | grep -Fxq "rustauto-${UPGRADE_VE
   echo "ERROR: rustup missing upgraded versioned link 'rustauto-${UPGRADE_VERSION}'." >&2
   exit 1
 fi
+RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --verify "${UPGRADE_VERSION}"
 
-RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --rollback
-if [[ "$(readlink "${LIFECYCLE_HOME}/current")" != "toolchains/${ARCHIVE_VERSION}" ]]; then
-  echo "ERROR: --rollback did not restore current symlink to toolchains/${ARCHIVE_VERSION}." >&2
+# Remove the extracted upgrade directory before running post-delete rustauto-up checks.
+rm -rf "${UPGRADE_PKG_DIR}"
+
+echo "[test-release-tarball] Testing post-delete rustauto-up lifecycle, manifest resolution, and offline archive round-trip..."
+if ! RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up list | grep -Fq "* ${UPGRADE_VERSION} (active)"; then
+  echo "ERROR: rustauto-up list did not mark ${UPGRADE_VERSION} as active." >&2
   exit 1
 fi
-RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --verify
+RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up verify
+RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up verify "${ARCHIVE_VERSION}"
 
-RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --uninstall "${UPGRADE_VERSION}"
+# Verify project manifest resolution (rustauto.toml and rust-toolchain.toml fallback).
+PROJ_TOML_DIR="${CLEAN_ROOT}/proj-rustauto-toml/nested/src"
+mkdir -p "${PROJ_TOML_DIR}"
+printf 'version = "%s"\n' "${ARCHIVE_VERSION}" > "${CLEAN_ROOT}/proj-rustauto-toml/rustauto.toml"
+RESOLVED_RUSTC="$(cd "${PROJ_TOML_DIR}" && RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up which rustc)"
+if [[ "${RESOLVED_RUSTC}" != "${VER_DIR}/bin/rustc" ]]; then
+  echo "ERROR: rustauto-up which rustc resolved '${RESOLVED_RUSTC}', expected '${VER_DIR}/bin/rustc'." >&2
+  exit 1
+fi
+(cd "${PROJ_TOML_DIR}" && RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up run rustc --version >/dev/null)
+
+PROJ_RT_DIR="${CLEAN_ROOT}/proj-rust-toolchain/sub"
+mkdir -p "${PROJ_RT_DIR}"
+printf '[toolchain]\nchannel = "rustauto-%s"\n' "${UPGRADE_VERSION}" > "${CLEAN_ROOT}/proj-rust-toolchain/rust-toolchain.toml"
+RESOLVED_RT_RUSTC="$(cd "${PROJ_RT_DIR}" && RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up which rustc)"
+if [[ "${RESOLVED_RT_RUSTC}" != "${UPGRADE_DIR}/bin/rustc" ]]; then
+  echo "ERROR: rustauto-up rust-toolchain.toml fallback resolved '${RESOLVED_RT_RUSTC}', expected '${UPGRADE_DIR}/bin/rustc'." >&2
+  exit 1
+fi
+
+# Verify offline archive export + reinstall round-trip in an isolated RUSTAUTO_HOME.
+OFFLINE_BUNDLE="${CLEAN_ROOT}/offline-export-${ARCHIVE_VERSION}.tar.gz"
+ROUNDTRIP_HOME="${CLEAN_ROOT}/rustauto-roundtrip-home"
+RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up archive "${ARCHIVE_VERSION}" --output "${OFFLINE_BUNDLE}"
+RUSTAUTO_HOME="${ROUNDTRIP_HOME}" "${PERSISTENT_UP}" install "${OFFLINE_BUNDLE}"
+if [[ ! -f "${ROUNDTRIP_HOME}/toolchains/${ARCHIVE_VERSION}/BUILD_METADATA.txt" || ! -f "${ROUNDTRIP_HOME}/toolchains/${ARCHIVE_VERSION}/SBOM.spdx.json" ]]; then
+  echo "ERROR: offline archive round-trip did not preserve BUILD_METADATA.txt and SBOM.spdx.json." >&2
+  exit 1
+fi
+if [[ ! -x "${ROUNDTRIP_HOME}/bin/rustauto-up" ]]; then
+  echo "ERROR: offline archive round-trip did not install persistent ${ROUNDTRIP_HOME}/bin/rustauto-up." >&2
+  exit 1
+fi
+RUSTAUTO_HOME="${ROUNDTRIP_HOME}" "${ROUNDTRIP_HOME}/bin/rustauto-up" verify
+
+RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up rollback
+if [[ "$(readlink "${LIFECYCLE_HOME}/current")" != "toolchains/${ARCHIVE_VERSION}" ]]; then
+  echo "ERROR: rustauto-up rollback did not restore current symlink to toolchains/${ARCHIVE_VERSION}." >&2
+  exit 1
+fi
+RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up verify
+
+RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up uninstall "${UPGRADE_VERSION}"
 LINKED_UPGRADE_NAME=""
 if [[ -e "${UPGRADE_DIR}" ]]; then
-  echo "ERROR: --uninstall did not remove ${UPGRADE_DIR}." >&2
+  echo "ERROR: rustauto-up uninstall did not remove ${UPGRADE_DIR}." >&2
   exit 1
 fi
 if rustup toolchain list | awk '{print $1}' | grep -Fxq "rustauto-${UPGRADE_VERSION}"; then
-  echo "ERROR: --uninstall did not remove rustup link 'rustauto-${UPGRADE_VERSION}'." >&2
+  echo "ERROR: rustauto-up uninstall did not remove rustup link 'rustauto-${UPGRADE_VERSION}'." >&2
+  exit 1
+fi
+if [[ ! -x "${PERSISTENT_UP}" ]]; then
+  echo "ERROR: rustauto-up uninstall unexpectedly removed persistent ${PERSISTENT_UP}." >&2
   exit 1
 fi
 
@@ -321,6 +388,8 @@ echo "[test-release-tarball] Running clean-room CLI and helper script smoke chec
   cd "${CLEAN_ROOT}"
   "${INSTALL_PREFIX}/bin/rustauto-safety-check" --help >/dev/null
   "${INSTALL_PREFIX}/bin/rustauto-safety-check" --version >/dev/null
+  "${INSTALL_PREFIX}/bin/rustauto-up" --help >/dev/null
+  "${INSTALL_PREFIX}/bin/rustauto-up" --version >/dev/null
   "${INSTALL_PREFIX}/bin/rustauto-safety-check" --check-specs \
     --targets-dir "${PKG_DIR}/targets" \
     --patch "${PKG_DIR}/patches/rust-1.101-rustauto.patch" >/dev/null
@@ -359,36 +428,119 @@ check_cargo_example_fmt() {
   )
 }
 
-build_cargo_example() {
+resolve_llvm_dwarfdump() {
+  if [[ -n "${LLVM_DWARFDUMP:-}" ]]; then
+    if [[ -x "${LLVM_DWARFDUMP}" ]] || command -v "${LLVM_DWARFDUMP}" >/dev/null 2>&1; then
+      printf '%s\n' "${LLVM_DWARFDUMP}"
+      return 0
+    fi
+    echo "ERROR: LLVM_DWARFDUMP='${LLVM_DWARFDUMP}' is not executable or on PATH." >&2
+    return 1
+  fi
+  local candidate
+  for candidate in \
+    "${INSTALL_PREFIX}/bin/llvm-dwarfdump" \
+    "llvm-dwarfdump-22" \
+    "llvm-dwarfdump"; do
+    if [[ -x "${candidate}" ]] || command -v "${candidate}" >/dev/null 2>&1; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+  done
+  echo "ERROR: llvm-dwarfdump (or llvm-dwarfdump-22) not found on PATH; cannot verify ELF DWARF sections." >&2
+  return 1
+}
+
+run_cargo_example_target() {
   local example_name="$1"
   local target_subdir="$2"
-  shift 2
-  local tgt
+  local tgt="$3"
+  local target_dir="${TARGET_OUT}/${target_subdir}/${tgt}"
+  local elf="${target_dir}/${tgt}/release/${example_name}"
 
-  check_cargo_example_fmt "${example_name}"
+  (
+    cd "${PKG_DIR}/examples/${example_name}"
+    env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR -u RUSTUP_TOOLCHAIN \
+      CARGO_TARGET_DIR="${target_dir}" \
+      cargo clippy --offline --release --target "${tgt}" -- -D warnings
+    env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR -u RUSTUP_TOOLCHAIN \
+      CARGO_TARGET_DIR="${target_dir}" \
+      cargo build --offline --release --target "${tgt}"
+  )
+  test -s "${elf}"
 
-  for tgt in "$@"; do
-    echo "  [${example_name}] clippy + build (${tgt}, via rust-toolchain.toml)"
-    (
-      cd "${PKG_DIR}/examples/${example_name}"
-      env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR -u RUSTUP_TOOLCHAIN \
-        CARGO_TARGET_DIR="${TARGET_OUT}/${target_subdir}" \
-        cargo clippy --offline --release --target "${tgt}" -- -D warnings
-      env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR -u RUSTUP_TOOLCHAIN \
-        CARGO_TARGET_DIR="${TARGET_OUT}/${target_subdir}" \
-        cargo build --offline --release --target "${tgt}"
-    )
-    test -s "${TARGET_OUT}/${target_subdir}/${tgt}/release/${example_name}"
-  done
+  if [[ "${tgt}" == "tricore-tc18-unknown-none-eabi" ]]; then
+    local sections
+    sections="$(readelf -S "${elf}")"
+    if ! grep -q " 7000" <<< "${sections}" || grep -q " d000" <<< "${sections}"; then
+      echo "ERROR: unexpected section address layout in ${elf} for ${tgt} (expected 0x7000* DSPR0, no 0xd000*)." >&2
+      return 1
+    fi
+  fi
+
+  "${LLVM_DWARFDUMP_BIN}" --verify "${elf}"
 }
 
 if (( SKIP_TARGET_BUILDS == 0 )); then
-  echo "[test-release-tarball] Building bundled Cargo examples with plain cargo (rust-toolchain.toml, no +rustauto override)..."
-  TARGET_OUT="${CLEAN_ROOT}/cargo-target"
+  if ! command -v readelf >/dev/null 2>&1; then
+    echo "ERROR: readelf not found on PATH; cannot verify ELF sections." >&2
+    exit 1
+  fi
+  LLVM_DWARFDUMP_BIN="$(resolve_llvm_dwarfdump)"
+  BUILD_PARALLEL_JOBS="$(resolve_parallel_jobs)"
 
-  build_cargo_example "cargo-nostd-demo" "nostd" "${NOSTD_TARGETS[@]}"
-  build_cargo_example "cargo-std-demo" "std" "${STD_TARGETS[@]}"
-  build_cargo_example "cargo-c-ffi-demo" "c-ffi" "${NOSTD_TARGETS[@]}"
+  echo "[test-release-tarball] Building bundled Cargo examples with plain cargo (rust-toolchain.toml, ${BUILD_PARALLEL_JOBS} parallel jobs)..."
+  TARGET_OUT="${CLEAN_ROOT}/cargo-target"
+  BUILD_LOG_DIR="${CLEAN_ROOT}/cargo-build-logs"
+  mkdir -p "${BUILD_LOG_DIR}"
+
+  check_cargo_example_fmt "cargo-nostd-demo"
+  check_cargo_example_fmt "cargo-std-demo"
+  check_cargo_example_fmt "cargo-c-ffi-demo"
+
+  CARGO_BUILD_SPECS=()
+  for tgt in "${NOSTD_TARGETS[@]}"; do
+    CARGO_BUILD_SPECS+=("cargo-nostd-demo:nostd:${tgt}")
+  done
+  for tgt in "${STD_TARGETS[@]}"; do
+    CARGO_BUILD_SPECS+=("cargo-std-demo:std:${tgt}")
+  done
+  for tgt in "${NOSTD_TARGETS[@]}"; do
+    CARGO_BUILD_SPECS+=("cargo-c-ffi-demo:c-ffi:${tgt}")
+  done
+
+  for spec in "${CARGO_BUILD_SPECS[@]}"; do
+    IFS=':' read -r example_name target_subdir tgt <<< "${spec}"
+    while (( $(jobs -pr | wc -l) >= BUILD_PARALLEL_JOBS )); do
+      wait -n 2>/dev/null || true
+    done
+    log_file="${BUILD_LOG_DIR}/${target_subdir}_${tgt}.log"
+    (
+      rc=0
+      run_cargo_example_target "${example_name}" "${target_subdir}" "${tgt}" > "${log_file}" 2>&1 || rc=$?
+      printf '%s\n' "${rc}" > "${log_file}.rc"
+      exit "${rc}"
+    ) &
+  done
+  wait || true
+
+  build_failed=0
+  for spec in "${CARGO_BUILD_SPECS[@]}"; do
+    IFS=':' read -r example_name target_subdir tgt <<< "${spec}"
+    log_file="${BUILD_LOG_DIR}/${target_subdir}_${tgt}.log"
+    rc="$(cat "${log_file}.rc" 2>/dev/null || echo 1)"
+    if (( rc == 0 )); then
+      echo "  [${example_name}] clippy + build + ELF/DWARF verify PASSED (${tgt})"
+    else
+      echo "ERROR: [${example_name}] clippy/build/verify FAILED for ${tgt} (exit ${rc}):" >&2
+      cat "${log_file}" >&2
+      build_failed=1
+    fi
+  done
+  if (( build_failed != 0 )); then
+    echo "ERROR: one or more bundled Cargo example builds failed." >&2
+    exit 1
+  fi
 
   echo "[test-release-tarball] Configuring examples/cmake-cpp-demo from installed prefix with -DRUSTAUTO_ENABLE_STACK_CHECK=ON..."
   CMAKE_DEMO_BUILD="${CLEAN_ROOT}/cmake-cpp-demo-build"

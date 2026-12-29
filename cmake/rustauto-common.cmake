@@ -131,11 +131,30 @@ function(rustauto_init_toolchain)
   set(CMAKE_C_COMPILER "${_ra_bin}/clang" PARENT_SCOPE)
   set(CMAKE_CXX_COMPILER "${_ra_bin}/clang++" PARENT_SCOPE)
   set(CMAKE_ASM_COMPILER "${_ra_bin}/clang" PARENT_SCOPE)
-  rustauto_resolve_safety_check(_ra_safety_check_enabled)
+  rustauto_resolve_safety_check(
+    _ra_safety_check_enabled
+    _ra_safety_check_explicit
+    _ra_safety_check_source
+  )
   if(_ra_safety_check_enabled)
-    if(EXISTS "${_ra_bin}/rustauto-safety-check" AND NOT IS_DIRECTORY "${_ra_bin}/rustauto-safety-check")
-      set(CMAKE_C_COMPILER_LAUNCHER "${_ra_bin}/rustauto-safety-check" PARENT_SCOPE)
-      set(CMAKE_CXX_COMPILER_LAUNCHER "${_ra_bin}/rustauto-safety-check" PARENT_SCOPE)
+    set(_ra_safety_check_bin "${_ra_bin}/rustauto-safety-check")
+    if(EXISTS "${_ra_safety_check_bin}" AND NOT IS_DIRECTORY "${_ra_safety_check_bin}")
+      set(CMAKE_C_COMPILER_LAUNCHER "${_ra_safety_check_bin}" PARENT_SCOPE)
+      set(CMAKE_CXX_COMPILER_LAUNCHER "${_ra_safety_check_bin}" PARENT_SCOPE)
+    elseif(_ra_safety_check_explicit)
+      message(FATAL_ERROR
+        "Safety-check enforcement was explicitly enabled via ${_ra_safety_check_source}, "
+        "but required launcher binary '${_ra_safety_check_bin}' was not found. "
+        "Install 'rustauto-safety-check' into '${_ra_bin}' or pass "
+        "-DRUSTAUTO_SAFETY_CHECK=OFF (or RUSTAUTO_SAFETY_CHECK=0) to opt out."
+      )
+    else()
+      message(WARNING
+        "RustAuto safety-check launcher '${_ra_safety_check_bin}' was not found; "
+        "continuing without compiler-launcher safety enforcement. "
+        "Install 'rustauto-safety-check' into '${_ra_bin}' or pass "
+        "-DRUSTAUTO_SAFETY_CHECK=OFF (or RUSTAUTO_SAFETY_CHECK=0) to silence this warning."
+      )
     endif()
   endif()
   set(CMAKE_AR "${_ra_bin}/llvm-ar" CACHE FILEPATH "Archiver")
@@ -186,7 +205,7 @@ function(rustauto_init_toolchain)
   set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE "${CMAKE_FIND_ROOT_PATH_MODE_PACKAGE}" PARENT_SCOPE)
 endfunction()
 
-function(rustauto_resolve_safety_check out_var)
+function(rustauto_resolve_safety_check out_enabled out_explicit out_source)
   set(_ra_sc_source "")
   set(_ra_sc_raw "")
   if(DEFINED RUSTAUTO_SAFETY_CHECK)
@@ -195,13 +214,17 @@ function(rustauto_resolve_safety_check out_var)
   elseif(DEFINED ENV{RUSTAUTO_SAFETY_CHECK})
     string(STRIP "$ENV{RUSTAUTO_SAFETY_CHECK}" _ra_env_sc_trimmed)
     if(_ra_env_sc_trimmed STREQUAL "")
-      set(${out_var} TRUE PARENT_SCOPE)
+      set(${out_enabled} TRUE PARENT_SCOPE)
+      set(${out_explicit} FALSE PARENT_SCOPE)
+      set(${out_source} "default" PARENT_SCOPE)
       return()
     endif()
     set(_ra_sc_source "ENV{RUSTAUTO_SAFETY_CHECK}")
     set(_ra_sc_raw "$ENV{RUSTAUTO_SAFETY_CHECK}")
   else()
-    set(${out_var} TRUE PARENT_SCOPE)
+    set(${out_enabled} TRUE PARENT_SCOPE)
+    set(${out_explicit} FALSE PARENT_SCOPE)
+    set(${out_source} "default" PARENT_SCOPE)
     return()
   endif()
 
@@ -211,12 +234,16 @@ function(rustauto_resolve_safety_check out_var)
      OR _ra_sc_lower STREQUAL "true"
      OR _ra_sc_lower STREQUAL "on"
      OR _ra_sc_lower STREQUAL "yes")
-    set(${out_var} TRUE PARENT_SCOPE)
+    set(${out_enabled} TRUE PARENT_SCOPE)
+    set(${out_explicit} TRUE PARENT_SCOPE)
+    set(${out_source} "${_ra_sc_source}" PARENT_SCOPE)
   elseif(_ra_sc_lower STREQUAL "0"
          OR _ra_sc_lower STREQUAL "false"
          OR _ra_sc_lower STREQUAL "off"
          OR _ra_sc_lower STREQUAL "no")
-    set(${out_var} FALSE PARENT_SCOPE)
+    set(${out_enabled} FALSE PARENT_SCOPE)
+    set(${out_explicit} FALSE PARENT_SCOPE)
+    set(${out_source} "${_ra_sc_source}" PARENT_SCOPE)
   else()
     message(FATAL_ERROR
       "Invalid ${_ra_sc_source}='${_ra_sc_raw}'. "

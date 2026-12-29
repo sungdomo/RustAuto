@@ -1516,23 +1516,6 @@ def tokenize_lines(
     return tokens
 
 
-def tokenize(
-    text: str,
-    file_name: str = "<input>",
-    base_dir: Path | None = None,
-    diagnostics: list[Diagnostic] | None = None,
-) -> list[Token]:
-    pp = _LslPreprocessor(
-        root_base_dir=base_dir,
-        include_dirs=(),
-        allow_unsupported=False,
-        diagnostics=diagnostics if diagnostics is not None else [],
-    )
-    stripped = pp._strip_comments_preserving_lines(text, file_name)
-    lines = [SourceLine(lt, file_name, ln, base_dir) for ln, lt in stripped]
-    return tokenize_lines(lines, diagnostics=diagnostics)
-
-
 SUPPORTED_GROUP_ATTRS = frozenset(
     {
         "ordered",
@@ -1595,9 +1578,6 @@ class _LslParser:
 
     def _active_core_idx(self) -> str | None:
         return _extract_core_idx(self._active_core())
-
-    def _is_within_allowed(self, path: Path) -> bool:
-        return any(path.is_relative_to(allowed) for allowed in self.allowed_roots)
 
     def _peek(self, offset: int = 0) -> Token:
         idx = self.pos + offset

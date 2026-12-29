@@ -8,6 +8,10 @@
 #     JOBS 4
 #     TEXT "${CMAKE_CURRENT_BINARY_DIR}/my_firmware.clang-tidy.txt"
 #     SARIF "${CMAKE_CURRENT_BINARY_DIR}/my_firmware.clang-tidy.sarif"
+#     COMPLIANCE_MATRIX "${CMAKE_CURRENT_BINARY_DIR}/my_firmware.compliance.json"
+#     COMPLIANCE_MATRIX_MD "${CMAKE_CURRENT_BINARY_DIR}/my_firmware.compliance.md"
+#     DEVIATION_REGISTER "${CMAKE_CURRENT_BINARY_DIR}/my_firmware.deviations.json"
+#     STRICT_DEVIATIONS
 #   )
 
 set(RUSTAUTO_CLANG_TIDY_JOBS "0" CACHE STRING
@@ -102,8 +106,12 @@ function(_rustauto_resolve_clang_tidy_preset PRESET_NAME OUT_VAR)
 endfunction()
 
 function(rustauto_add_clang_tidy TARGET_NAME)
-  set(options NO_WARNINGS_AS_ERRORS NO_POST_BUILD)
-  set(oneValueArgs PRESET CONFIG BUILD_DIR TEXT SARIF HEADER_FILTER JOBS)
+  set(options NO_WARNINGS_AS_ERRORS NO_POST_BUILD STRICT_DEVIATIONS)
+  set(oneValueArgs
+    PRESET CONFIG BUILD_DIR TEXT SARIF HEADER_FILTER JOBS
+    COMPLIANCE_MATRIX COMPLIANCE_MATRIX_MD COMPLIANCE_MATRIX_CSV
+    DEVIATION_REGISTER TAXONOMY SUPPRESSIONS
+  )
   set(multiValueArgs SOURCES EXTRA_ARGS)
   cmake_parse_arguments(RACT "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
@@ -196,10 +204,10 @@ function(rustauto_add_clang_tidy TARGET_NAME)
 
   list(LENGTH _sources _num_sources)
   set(_use_report_wrapper FALSE)
-  if(RACT_TEXT OR RACT_SARIF)
+  if(RACT_TEXT OR RACT_SARIF OR RACT_COMPLIANCE_MATRIX OR RACT_COMPLIANCE_MATRIX_MD OR RACT_COMPLIANCE_MATRIX_CSV OR RACT_DEVIATION_REGISTER OR RACT_STRICT_DEVIATIONS OR RACT_TAXONOMY OR RACT_SUPPRESSIONS)
     if(NOT RUSTAUTO_CLANG_TIDY_REPORT OR NOT EXISTS "${RUSTAUTO_CLANG_TIDY_REPORT}")
       message(FATAL_ERROR
-        "rustauto_add_clang_tidy(${TARGET_NAME}): clang-tidy-report.py is required for TEXT/SARIF export "
+        "rustauto_add_clang_tidy(${TARGET_NAME}): clang-tidy-report.py is required for TEXT/SARIF/compliance export "
         "but was not found in '${RUSTAUTO_TOOLCHAIN_DIR}/scripts' or '${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../scripts'."
       )
     endif()
@@ -236,6 +244,27 @@ function(rustauto_add_clang_tidy TARGET_NAME)
     endif()
     if(RACT_SARIF)
       list(APPEND _cmd "--sarif" "${RACT_SARIF}")
+    endif()
+    if(RACT_TAXONOMY)
+      list(APPEND _cmd "--taxonomy" "${RACT_TAXONOMY}")
+    endif()
+    if(RACT_SUPPRESSIONS)
+      list(APPEND _cmd "--suppressions" "${RACT_SUPPRESSIONS}")
+    endif()
+    if(RACT_COMPLIANCE_MATRIX)
+      list(APPEND _cmd "--compliance-matrix" "${RACT_COMPLIANCE_MATRIX}")
+    endif()
+    if(RACT_COMPLIANCE_MATRIX_MD)
+      list(APPEND _cmd "--compliance-matrix-md" "${RACT_COMPLIANCE_MATRIX_MD}")
+    endif()
+    if(RACT_COMPLIANCE_MATRIX_CSV)
+      list(APPEND _cmd "--compliance-matrix-csv" "${RACT_COMPLIANCE_MATRIX_CSV}")
+    endif()
+    if(RACT_DEVIATION_REGISTER)
+      list(APPEND _cmd "--deviation-register" "${RACT_DEVIATION_REGISTER}")
+    endif()
+    if(RACT_STRICT_DEVIATIONS)
+      list(APPEND _cmd "--strict-deviations")
     endif()
     foreach(_arg IN LISTS RACT_EXTRA_ARGS)
       list(APPEND _cmd "--extra-arg=${_arg}")

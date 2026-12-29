@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -14,6 +15,7 @@ const TOOLCHAIN_ENV_VARS: &[&str] = &[
     "RUSTAUTO_PREFIX",
     "RUSTAUTO_TOOLCHAIN",
 ];
+const CPU_ENV_VARS: &[&str] = &["RUSTAUTO_CPU", "CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS"];
 
 /// Discovered RustAuto toolchain installation and active target configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,28 +28,55 @@ pub struct Toolchain {
 impl Toolchain {
     /// Discover the RustAuto toolchain and active Cargo `TARGET` from standard build-script
     /// environment variables (`TARGET`, `RUSTAUTO_TOOLCHAIN_DIR`, `RUSTAUTO_PREFIX`,
-    /// `RUSTAUTO_TOOLCHAIN`, `RUSTC`).
+    /// `RUSTAUTO_TOOLCHAIN`, `RUSTC`, `RUSTAUTO_CPU`, `CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS`).
+    ///
+    /// Target CPU override resolution order (falling back to the target triple default):
+    /// 1. `RUSTAUTO_CPU` (when set and non-empty)
+    /// 2. `CARGO_ENCODED_RUSTFLAGS` (`0x1f`-delimited; last `-C target-cpu=...`, `-Ctarget-cpu=...`,
+    ///    `--codegen target-cpu=...`, or `--codegen=target-cpu=...` wins)
+    /// 3. `RUSTFLAGS` (whitespace-delimited; used when `CARGO_ENCODED_RUSTFLAGS` is unset or empty)
     ///
     /// Emits `cargo:rerun-if-env-changed` for `RUSTAUTO_TOOLCHAIN_DIR`, `RUSTAUTO_PREFIX`,
-    /// `RUSTAUTO_TOOLCHAIN`, and `RUSTC`.
+    /// `RUSTAUTO_TOOLCHAIN`, `RUSTC`, `RUSTAUTO_CPU`, `CARGO_ENCODED_RUSTFLAGS`, and `RUSTFLAGS`.
     pub fn from_env() -> Result<Self, Error> {
+        let mut stdout = io::stdout().lock();
+        Self::from_env_with_env_and_io(|key| env::var(key).ok(), &mut stdout)
+    }
+
+    pub(crate) fn from_env_with_env_and_io<F, O: Write>(
+        get_env: F,
+        stdout_out: &mut O,
+    ) -> Result<Self, Error>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         for var in TOOLCHAIN_ENV_VARS {
-            println!("cargo:rerun-if-env-changed={var}");
+            let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed={var}");
         }
-        println!("cargo:rerun-if-env-changed=RUSTC");
-        let target = env::var("TARGET").map_err(|_| Error::MissingEnvVar("TARGET"))?;
-        Self::discover(&target)
+        let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed=RUSTC");
+        for var in CPU_ENV_VARS {
+            let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed={var}");
+        }
+        let target = get_env("TARGET").ok_or(Error::MissingEnvVar("TARGET"))?;
+        Self::discover_with_env(&target, get_env)
     }
 
     /// Discover the RustAuto toolchain for an explicit Rust target triple or target JSON path.
     ///
-    /// Search order (never silently falls back to host system compilers):
+    /// Toolchain search order (never silently falls back to host system compilers):
     /// 1. `RUSTAUTO_TOOLCHAIN_DIR` -> `<dir>/bin`
     /// 2. `RUSTAUTO_PREFIX` -> `<dir>/bin`
     /// 3. `RUSTAUTO_TOOLCHAIN` -> `<dir>/bin`
     /// 4. `RUSTC` parent directory (when `clang` sits beside `rustc`)
     /// 5. `<RUSTC> --print sysroot` -> `<sysroot>/bin`
     /// 6. `~/.local/rustauto/current` (then `~/.local/rustauto`) -> `<dir>/bin`
+    ///
+    /// Target CPU override resolution order (validated via [`TargetConfig::with_cpu`], falling
+    /// back to the target triple default):
+    /// 1. `RUSTAUTO_CPU` (when set and non-empty)
+    /// 2. `CARGO_ENCODED_RUSTFLAGS` (`0x1f`-delimited; last `-C target-cpu=...`, `-Ctarget-cpu=...`,
+    ///    `--codegen target-cpu=...`, or `--codegen=target-cpu=...` wins)
+    /// 3. `RUSTFLAGS` (whitespace-delimited; used when `CARGO_ENCODED_RUSTFLAGS` is unset or empty)
     pub fn discover(target: &str) -> Result<Self, Error> {
         Self::discover_with_env(target, |key| env::var(key).ok())
     }
@@ -69,7 +98,10 @@ impl Toolchain {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let target_cfg = TargetConfig::from_target(target)?;
+        let mut target_cfg = TargetConfig::from_target(target)?;
+        if let Some(cpu) = resolve_cpu_override(&get_env) {
+            target_cfg = target_cfg.with_cpu(&cpu)?;
+        }
 
         for &env_var in TOOLCHAIN_ENV_VARS {
             if let Some(tc_dir) = get_env(env_var) {
@@ -231,6 +263,53 @@ impl Toolchain {
     pub fn bindgen(&self) -> Bindgen<'_> {
         Bindgen::new(self)
     }
+}
+
+fn resolve_cpu_override<F>(get_env: &F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(cpu) = get_env("RUSTAUTO_CPU") {
+        let trimmed = cpu.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    if let Some(encoded) = get_env("CARGO_ENCODED_RUSTFLAGS")
+        && encoded.split('\x1f').any(|tok| !tok.trim().is_empty())
+    {
+        return parse_target_cpu_from_flags(encoded.split('\x1f'));
+    }
+
+    if let Some(rustflags) = get_env("RUSTFLAGS") {
+        let trimmed = rustflags.trim();
+        if !trimmed.is_empty() {
+            return parse_target_cpu_from_flags(trimmed.split_whitespace());
+        }
+    }
+
+    None
+}
+
+fn parse_target_cpu_from_flags<'a>(mut tokens: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut last_cpu: Option<String> = None;
+    while let Some(tok) = tokens.next() {
+        let codegen_arg = if tok == "-C" || tok == "--codegen" {
+            tokens.next()
+        } else if let Some(rest) = tok.strip_prefix("-C") {
+            Some(rest)
+        } else {
+            tok.strip_prefix("--codegen=")
+        };
+
+        if let Some(arg) = codegen_arg
+            && let Some(cpu) = arg.strip_prefix("target-cpu=")
+        {
+            last_cpu = Some(cpu.trim().to_string());
+        }
+    }
+    last_cpu
 }
 
 fn validate_bin_dir(bin_dir: &Path) -> Result<(), Error> {

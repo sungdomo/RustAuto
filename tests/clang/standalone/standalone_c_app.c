@@ -17,6 +17,31 @@ static int cmp_i32(const void *a, const void *b) {
   return (x > y) - (x < y);
 }
 
+static int cmp_i32_unaligned(const void *a, const void *b) {
+  int32_t x = 0;
+  int32_t y = 0;
+  memcpy(&x, a, sizeof(x));
+  memcpy(&y, b, sizeof(y));
+  return (x > y) - (x < y);
+}
+
+static int cmp_pack5(const void *a, const void *b) {
+  return memcmp(a, b, 5u);
+}
+
+typedef struct {
+  int32_t key;
+  uint32_t payload[15];
+} Record64;
+
+_Static_assert(sizeof(Record64) == 64u, "Record64 must be 64 bytes");
+
+static int cmp_rec64(const void *a, const void *b) {
+  int32_t x = ((const Record64 *)a)->key;
+  int32_t y = ((const Record64 *)b)->key;
+  return (x > y) - (x < y);
+}
+
 static uint32_t hash_bytes(uint32_t h, const void *data, size_t n) {
   const uint8_t *p = (const uint8_t *)data;
   for (size_t i = 0; i < n; ++i)
@@ -72,6 +97,86 @@ int main(void) {
   for (int i = 0; i < 6; ++i)
     h = (h * 37u) ^ (uint32_t)(arr[i] + 1000);
   free(arr);
+
+  /* Empty and single-element qsort */
+  int32_t single[1] = {77};
+  qsort(single, 0u, sizeof(int32_t), cmp_i32);
+  qsort(single, 1u, sizeof(int32_t), cmp_i32);
+  if (single[0] != 77)
+    return 4;
+  h = (h * 31u) ^ (uint32_t)single[0];
+
+  /* Duplicates and all-equal qsort */
+  int32_t dup[8] = {5, 1, 5, 3, 1, 5, 3, 1};
+  qsort(dup, 8u, sizeof(int32_t), cmp_i32);
+  for (size_t i = 0; i < 8u; ++i) {
+    if (i > 0u && dup[i - 1u] > dup[i])
+      return 5;
+    h = (h * 31u) ^ (uint32_t)(dup[i] + 10);
+  }
+  int32_t eq[5] = {7, 7, 7, 7, 7};
+  qsort(eq, 5u, sizeof(int32_t), cmp_i32);
+  for (size_t i = 0; i < 5u; ++i) {
+    if (eq[i] != 7)
+      return 6;
+    h = (h * 31u) ^ (uint32_t)eq[i];
+  }
+
+  /* Reverse-sorted qsort */
+  int32_t rev[12];
+  for (size_t i = 0; i < 12u; ++i)
+    rev[i] = (int32_t)(12u - i);
+  qsort(rev, 12u, sizeof(int32_t), cmp_i32);
+  for (size_t i = 0; i < 12u; ++i) {
+    if (rev[i] != (int32_t)(i + 1u))
+      return 7;
+    h = (h * 31u) ^ (uint32_t)rev[i];
+  }
+
+  /* Unaligned pointer (offset +1) and non-word-multiple (5-byte) qsort */
+  uint8_t raw[1u + 6u * sizeof(int32_t)];
+  const int32_t uvals[6] = {19, -4, 33, 0, -20, 7};
+  for (size_t i = 0; i < 6u; ++i)
+    memcpy(raw + 1u + i * sizeof(int32_t), &uvals[i], sizeof(int32_t));
+  qsort(raw + 1u, 6u, sizeof(int32_t), cmp_i32_unaligned);
+  int32_t prev_u = 0;
+  for (size_t i = 0; i < 6u; ++i) {
+    int32_t cur_u = 0;
+    memcpy(&cur_u, raw + 1u + i * sizeof(int32_t), sizeof(int32_t));
+    if (i > 0u && prev_u > cur_u)
+      return 8;
+    prev_u = cur_u;
+    h = (h * 31u) ^ (uint32_t)(cur_u + 100);
+  }
+  uint8_t pack5[6][5] = {
+      {5, 1, 2, 3, 4}, {1, 9, 8, 7, 6}, {4, 2, 3, 4, 5},
+      {2, 6, 5, 4, 3}, {6, 0, 1, 2, 3}, {3, 4, 5, 6, 7},
+  };
+  qsort(pack5, 6u, 5u, cmp_pack5);
+  for (size_t i = 0; i < 6u; ++i) {
+    if (pack5[i][0] != (uint8_t)(i + 1u))
+      return 9;
+    h = hash_bytes(h, pack5[i], 5u);
+  }
+
+  /* 64-byte struct array qsort */
+  Record64 recs[12];
+  const int32_t rec_keys[12] = {9, -3, 42, 0, 17, -11, 5, 88, 1, 23, -1, 14};
+  for (size_t i = 0; i < 12u; ++i) {
+    recs[i].key = rec_keys[i];
+    for (size_t j = 0; j < 15u; ++j)
+      recs[i].payload[j] = (uint32_t)(rec_keys[i] * 17 + (int32_t)j);
+  }
+  qsort(recs, 12u, sizeof(Record64), cmp_rec64);
+  for (size_t i = 0; i < 12u; ++i) {
+    if (i > 0u && recs[i - 1u].key > recs[i].key)
+      return 10;
+    for (size_t j = 0; j < 15u; ++j) {
+      if (recs[i].payload[j] != (uint32_t)(recs[i].key * 17 + (int32_t)j))
+        return 11;
+    }
+    h = (h * 31u) ^ (uint32_t)(recs[i].key + 100);
+  }
 
   uint32_t *z = (uint32_t *)calloc(4u, sizeof(uint32_t));
   if (!z)
