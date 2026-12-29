@@ -6,39 +6,61 @@
 	bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil \
 	test-illd-interop test-illd-interop-hil test-mcdc test-mcdc-hil
 
-define BUILD_CARGO_DEMO
-	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+CARGO_NOSTD_DEMO_SRCS := $(if $(wildcard examples/cargo-nostd-demo),$(shell find examples/cargo-nostd-demo crates/rustauto-cc -type f 2>/dev/null))
+CARGO_STD_DEMO_SRCS := $(if $(wildcard examples/cargo-std-demo),$(shell find examples/cargo-std-demo -type f 2>/dev/null))
+CARGO_C_FFI_DEMO_SRCS := $(if $(wildcard examples/cargo-c-ffi-demo),$(shell find examples/cargo-c-ffi-demo crates/rustauto-cc -type f 2>/dev/null))
+
+CARGO_EXAMPLE_ELFS := $(foreach t,$(SYSROOT_TARGETS),build/cargo-example/$(t)/release/cargo-nostd-demo)
+CARGO_STD_EXAMPLE_ELFS := $(foreach t,$(STD_SYSROOT_TARGETS),build/cargo-std-example/$(t)/release/cargo-std-demo)
+CARGO_C_FFI_ELFS := $(foreach t,$(SYSROOT_TARGETS),build/cargo-c-ffi/$(t)/release/cargo-c-ffi-demo)
+
+define BUILD_CARGO_DEMO_TARGET
+	@mkdir -p $(@D)
+	@set -e; t="$(2)"; \
+	case "$$t" in \
+		tricore-tc162-*) mach="Siemens Tricore"; ef="0x100000" ;; \
+		tricore-tc18-*) mach="Siemens Tricore"; ef="0x80000" ;; \
+		rh850-g3m-*) mach="Renesas V850 (using RH850 ABI)"; ef="0x101501" ;; \
+		rh850-g4mh-*) mach="Renesas V850 (using RH850 ABI)"; ef="0x301501" ;; \
+		*) echo "ERROR: unknown Cargo demo target $$t" >&2; exit 1 ;; \
+	esac; \
+	tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	mkdir -p "$$tmp/examples" "$$tmp/crates"; \
 	cp -a examples/$(1) "$$tmp/examples/$(1)"; \
 	cp -a crates/rustauto-cc "$$tmp/crates/rustauto-cc"; \
-	for spec in $(2); do \
-		t="$${spec%%:*}"; rest="$${spec#*:}"; mach="$${rest%%:*}"; ef="$${rest#*:}"; \
-		(cd "$$tmp/examples/$(1)" && env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR \
-			PATH="$(CURDIR)/$(TOOLCHAIN_BIN):$(PATH)" \
-			CARGO_TARGET_DIR="$(CURDIR)/build/$(3)" \
-			"$(CURDIR)/$(TOOLCHAIN_BIN)/cargo" build --offline --release --target "$$t"); \
-		elf="build/$(3)/$$t/release/$(1)"; \
-		readelf -h "$$elf" | grep -q "$$mach" && readelf -h "$$elf" | grep -q "$$ef"; \
-		$(4) \
-		$(LLVM_DWARFDUMP) --verify "$$elf"; \
-	done
+	target_dir="$(CURDIR)/build/$(3)/.target/$$t"; \
+	(cd "$$tmp/examples/$(1)" && env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR \
+		PATH="$(CURDIR)/$(TOOLCHAIN_BIN):$(PATH)" \
+		CARGO_TARGET_DIR="$$target_dir" \
+		"$(CURDIR)/$(TOOLCHAIN_BIN)/cargo" build --offline --release --target "$$t"); \
+	elf="$$target_dir/$$t/release/$(1)"; \
+	readelf -h "$$elf" | grep -q "$$mach" && readelf -h "$$elf" | grep -q "$$ef"; \
+	$(4) \
+	$(LLVM_DWARFDUMP) --verify "$$elf"; \
+	cp -f "$$elf" "$@"
 endef
 
-test-cargo-example: install-toolchain ## Verify turnkey standalone Cargo #![no_std] demo
-	@mkdir -p build/validation build/cargo-example
-	$(call BUILD_CARGO_DEMO,cargo-nostd-demo,$(TARGET_SPECS),cargo-example,if [ "$$t" = "tricore-tc18-unknown-none-eabi" ]; then readelf -S "$$elf" | grep -q " 7000" && ! readelf -S "$$elf" | grep -q " d000"; fi;)
+$(CARGO_EXAMPLE_ELFS): build/cargo-example/%/release/cargo-nostd-demo: $(STAMP_DIR)/install-toolchain.stamp $(CARGO_NOSTD_DEMO_SRCS) $(FORCE_PREREQ)
+	$(call BUILD_CARGO_DEMO_TARGET,cargo-nostd-demo,$*,cargo-example,if [ "$$t" = "tricore-tc18-unknown-none-eabi" ]; then readelf -S "$$elf" | grep -q " 7000" && ! readelf -S "$$elf" | grep -q " d000"; fi;)
+
+$(CARGO_STD_EXAMPLE_ELFS): build/cargo-std-example/%/release/cargo-std-demo: $(STAMP_DIR)/install-toolchain.stamp $(CARGO_STD_DEMO_SRCS) $(FORCE_PREREQ)
+	$(call BUILD_CARGO_DEMO_TARGET,cargo-std-demo,$*,cargo-std-example,readelf -S "$$elf" | grep -q "\.eh_frame" && readelf -S "$$elf" | grep -q "\.gcc_except_table";)
+
+$(CARGO_C_FFI_ELFS): build/cargo-c-ffi/%/release/cargo-c-ffi-demo: $(STAMP_DIR)/install-toolchain.stamp $(CARGO_C_FFI_DEMO_SRCS) $(FORCE_PREREQ)
+	$(call BUILD_CARGO_DEMO_TARGET,cargo-c-ffi-demo,$*,cargo-c-ffi,if [ "$$t" = "tricore-tc18-unknown-none-eabi" ]; then readelf -S "$$elf" | grep -q " 7000" && ! readelf -S "$$elf" | grep -q " d000"; fi;)
+
+test-cargo-example: install-toolchain $(CARGO_EXAMPLE_ELFS) ## Verify turnkey standalone Cargo #![no_std] demo
+	@mkdir -p build/validation
 	cp -f build/cargo-example/tricore-tc162-unknown-none-eabi/release/cargo-nostd-demo build/validation/cargo_nostd_demo.tricore.elf
 	cp -f build/cargo-example/rh850-g4mh-unknown-none-eabi/release/cargo-nostd-demo build/validation/cargo_nostd_demo.rh850.elf
 	@echo "Turnkey standalone Cargo #![no_std] builds passed for all 6 TriCore and RH850 targets."
 
-test-cargo-std-example: install-toolchain ## Verify turnkey Cargo std+unwind demo
-	@mkdir -p build/rustc-std build/cargo-std-example
-	$(call BUILD_CARGO_DEMO,cargo-std-demo,$(STD_TARGET_SPECS),cargo-std-example,readelf -S "$$elf" | grep -q "\.eh_frame" && readelf -S "$$elf" | grep -q "\.gcc_except_table";)
+test-cargo-std-example: install-toolchain $(CARGO_STD_EXAMPLE_ELFS) ## Verify turnkey Cargo std+unwind demo
+	@mkdir -p build/rustc-std
 	python3 scripts/run-qemu-check.py "build/cargo-std-example/tricore-tc162-unknown-rustauto-eabi/release/cargo-std-demo=66:Turnkey Cargo std+unwind"
 
-test-cargo-c-ffi: install-toolchain ## Verify Cargo mixed Rust+C+C++17 FFI demo
-	@mkdir -p build/validation build/cargo-c-ffi
-	$(call BUILD_CARGO_DEMO,cargo-c-ffi-demo,$(TARGET_SPECS),cargo-c-ffi,if [ "$$t" = "tricore-tc18-unknown-none-eabi" ]; then readelf -S "$$elf" | grep -q " 7000" && ! readelf -S "$$elf" | grep -q " d000"; fi;)
+test-cargo-c-ffi: install-toolchain $(CARGO_C_FFI_ELFS) ## Verify Cargo mixed Rust+C+C++17 FFI demo
+	@mkdir -p build/validation
 	cp -f build/cargo-c-ffi/tricore-tc162-unknown-none-eabi/release/cargo-c-ffi-demo build/validation/cargo_c_ffi.tricore.elf
 	cp -f build/cargo-c-ffi/rh850-g4mh-unknown-none-eabi/release/cargo-c-ffi-demo build/validation/cargo_c_ffi.rh850.elf
 	python3 scripts/run-qemu-check.py "build/validation/cargo_c_ffi.tricore.elf=182:Cargo mixed Rust+C+C++17 FFI"

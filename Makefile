@@ -124,8 +124,10 @@ check-patches: ## Verify upstream LLVM/Rust patch integrity and sync
 	done
 	@echo "Patch integrity and upstream sync checks passed."
 
-test-c-runtime-host: ## Build and run host C runtime allocator and RTT console tests
-	@mkdir -p build/c-runtime-host
+C_RUNTIME_HOST_HDRS := $(shell find runtime/c/include runtime/c/src -maxdepth 3 -type f \( -name '*.h' -o -name '*.hpp' -o -not -name '*.*' \) 2>/dev/null)
+
+build/c-runtime-host/stdlib.o: runtime/c/src/stdlib.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-Dmalloc=ra_malloc -Dcalloc=ra_calloc -Drealloc=ra_realloc -Dfree=ra_free \
 		-Dqsort=ra_qsort -Dbsearch=ra_bsearch -Dstrtol=ra_strtol -Dstrtoul=ra_strtoul \
@@ -133,11 +135,10 @@ test-c-runtime-host: ## Build and run host C runtime allocator and RTT console t
 		-Drand=ra_rand -Dsrand=ra_srand -Datoll=ra_atoll -Datof=ra_atof \
 		-Datoi=ra_atoi -Datol=ra_atol -Dabs=ra_abs -Dlabs=ra_labs -Dllabs=ra_llabs \
 		-Ddiv=ra_div -Dldiv=ra_ldiv -Dlldiv=ra_lldiv \
-		-c runtime/c/src/stdlib.c -o build/c-runtime-host/stdlib.o
-	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_alloc_overflow_test.c build/c-runtime-host/stdlib.o -o build/c-runtime-host/stdlib_alloc_overflow_test
-	build/c-runtime-host/stdlib_alloc_overflow_test
-	$(HOST_CC) -O2 -Wall -Werror -pthread tests/runtime/stdlib_realloc_concurrency_test.c build/c-runtime-host/stdlib.o -o build/c-runtime-host/stdlib_realloc_concurrency_test
-	build/c-runtime-host/stdlib_realloc_concurrency_test
+		-c runtime/c/src/stdlib.c -o $@
+
+build/c-runtime-host/stdio.o: runtime/c/src/stdio.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-Dvsnprintf=ra_vsnprintf -Dsnprintf=ra_snprintf -Dvsprintf=ra_vsprintf -Dsprintf=ra_sprintf \
 		-Dvprintf=ra_vprintf -Dprintf=ra_printf -Dvfprintf=ra_vfprintf -Dfprintf=ra_fprintf \
@@ -145,27 +146,18 @@ test-c-runtime-host: ## Build and run host C runtime allocator and RTT console t
 		-Dfwrite=ra_fwrite -Dfread=ra_fread -Dfflush=ra_fflush \
 		-Dgetchar=ra_getchar -Dfgets=ra_fgets -Dstdin=ra_stdin -Dstdout=ra_stdout -Dstderr=ra_stderr \
 		-Dvsscanf=ra_vsscanf -Dsscanf=ra_sscanf \
-		-c runtime/c/src/stdio.c -o build/c-runtime-host/stdio.o
+		-c runtime/c/src/stdio.c -o $@
+
+build/c-runtime-host/crt_start.o: runtime/c/src/crt_start.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-Dabort=ra_abort -Dexit=ra_exit -D_Exit=ra__Exit -Datexit=ra_atexit \
 		-D__assert_fail=ra_assert_fail -D__errno_location=ra_errno_location \
 		-D__rustauto_crt_start=ra_crt_start \
-		-c runtime/c/src/crt_start.c -o build/c-runtime-host/crt_start.o
-	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
-		-DRUSTAUTO_LOCK_TEST_HOOKS \
-		-Dvsnprintf=ra_vsnprintf -Dsnprintf=ra_snprintf -Dvsprintf=ra_vsprintf -Dsprintf=ra_sprintf \
-		-Dvprintf=ra_vprintf -Dprintf=ra_printf -Dvfprintf=ra_vfprintf -Dfprintf=ra_fprintf \
-		-Dputchar=ra_putchar -Dputs=ra_puts -Dfputc=ra_fputc -Dfputs=ra_fputs \
-		-Dfwrite=ra_fwrite -Dfread=ra_fread -Dfflush=ra_fflush \
-		-Dgetchar=ra_getchar -Dfgets=ra_fgets -Dstdin=ra_stdin -Dstdout=ra_stdout -Dstderr=ra_stderr \
-		-Dvsscanf=ra_vsscanf -Dsscanf=ra_sscanf \
-		-c runtime/c/src/stdio.c -o build/c-runtime-host/stdio_irqhook.o
-	$(HOST_CC) -O2 -Wall -Werror -pthread tests/runtime/stdio_rtt_test.c build/c-runtime-host/stdio_irqhook.o build/c-runtime-host/crt_start.o -lm -o build/c-runtime-host/stdio_rtt_test
-	build/c-runtime-host/stdio_rtt_test
-	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdio_rtt_override_test.c build/c-runtime-host/stdio.o -lm -o build/c-runtime-host/stdio_rtt_override_test
-	build/c-runtime-host/stdio_rtt_override_test
-	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdio_rtt_write_override_test.c build/c-runtime-host/stdio.o -lm -o build/c-runtime-host/stdio_rtt_write_override_test
-	build/c-runtime-host/stdio_rtt_write_override_test
+		-c runtime/c/src/crt_start.c -o $@
+
+build/c-runtime-host/stdlib_irqhook.o: runtime/c/src/stdlib.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-DRUSTAUTO_LOCK_TEST_HOOKS \
 		-Dmalloc=ra_malloc -Dcalloc=ra_calloc -Drealloc=ra_realloc -Dfree=ra_free \
@@ -174,7 +166,22 @@ test-c-runtime-host: ## Build and run host C runtime allocator and RTT console t
 		-Drand=ra_rand -Dsrand=ra_srand -Datoll=ra_atoll -Datof=ra_atof \
 		-Datoi=ra_atoi -Datol=ra_atol -Dabs=ra_abs -Dlabs=ra_labs -Dllabs=ra_llabs \
 		-Ddiv=ra_div -Dldiv=ra_ldiv -Dlldiv=ra_lldiv \
-		-c runtime/c/src/stdlib.c -o build/c-runtime-host/stdlib_irqhook.o
+		-c runtime/c/src/stdlib.c -o $@
+
+build/c-runtime-host/stdio_irqhook.o: runtime/c/src/stdio.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
+		-DRUSTAUTO_LOCK_TEST_HOOKS \
+		-Dvsnprintf=ra_vsnprintf -Dsnprintf=ra_snprintf -Dvsprintf=ra_vsprintf -Dsprintf=ra_sprintf \
+		-Dvprintf=ra_vprintf -Dprintf=ra_printf -Dvfprintf=ra_vfprintf -Dfprintf=ra_fprintf \
+		-Dputchar=ra_putchar -Dputs=ra_puts -Dfputc=ra_fputc -Dfputs=ra_fputs \
+		-Dfwrite=ra_fwrite -Dfread=ra_fread -Dfflush=ra_fflush \
+		-Dgetchar=ra_getchar -Dfgets=ra_fgets -Dstdin=ra_stdin -Dstdout=ra_stdout -Dstderr=ra_stderr \
+		-Dvsscanf=ra_vsscanf -Dsscanf=ra_sscanf \
+		-c runtime/c/src/stdio.c -o $@
+
+build/c-runtime-host/cxxabi_irqhook.o: runtime/c/src/cxxabi.cpp $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
 	$(HOST_CXX) -std=c++17 -O2 -ffreestanding -fno-builtin -fno-exceptions -frtti -nostdlibinc \
 		-I runtime/c/include/c++/v1 -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-DRUSTAUTO_LOCK_TEST_HOOKS \
@@ -182,30 +189,10 @@ test-c-runtime-host: ## Build and run host C runtime allocator and RTT console t
 		-D__cxa_guard_acquire=ra_cxa_guard_acquire -D__cxa_guard_release=ra_cxa_guard_release \
 		-D__cxa_guard_abort=ra_cxa_guard_abort \
 		-D__cxa_atexit=ra_cxa_atexit -D__cxa_finalize=ra_cxa_finalize \
-		-c runtime/c/src/cxxabi.cpp -o build/c-runtime-host/cxxabi_irqhook.o
-	$(HOST_CXX) -std=c++17 -O2 -fno-exceptions -fno-rtti -I runtime/c/src -Wall -Werror \
-		-c tests/runtime/lock_irqsave_test.cpp -o build/c-runtime-host/lock_irqsave_test.o
-	$(HOST_CC) -O2 -Wall -Werror -pthread \
-		build/c-runtime-host/lock_irqsave_test.o \
-		build/c-runtime-host/stdlib_irqhook.o \
-		build/c-runtime-host/stdio_irqhook.o \
-		build/c-runtime-host/cxxabi_irqhook.o \
-		-lm -o build/c-runtime-host/lock_irqsave_test
-	build/c-runtime-host/lock_irqsave_test
-	$(HOST_CXX) -std=c++17 -O2 -fno-exceptions -fno-rtti -nostdinc++ -nostdlibinc \
-		-I runtime/c/include/c++/v1 -I runtime/c/include -Wall -Werror \
-		tests/runtime/std_function_copy_test.cpp -o build/c-runtime-host/std_function_copy_test
-	build/c-runtime-host/std_function_copy_test
-	$(HOST_CXX) -std=c++17 -O2 -fno-exceptions -fno-rtti -nostdinc++ -nostdlibinc \
-		-I runtime/c/include/c++/v1 -I runtime/c/include -Wall -Werror \
-		tests/runtime/std_sort_test.cpp -o build/c-runtime-host/std_sort_test
-	build/c-runtime-host/std_sort_test
-	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_qsort_test.c build/c-runtime-host/stdlib.o -o build/c-runtime-host/stdlib_qsort_test
-	build/c-runtime-host/stdlib_qsort_test
-	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_strtol_test.c build/c-runtime-host/stdlib.o -o build/c-runtime-host/stdlib_strtol_test
-	build/c-runtime-host/stdlib_strtol_test
-	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdio_fmt_edge_test.c build/c-runtime-host/stdio.o -lm -o build/c-runtime-host/stdio_fmt_edge_test
-	build/c-runtime-host/stdio_fmt_edge_test
+		-c runtime/c/src/cxxabi.cpp -o $@
+
+build/c-runtime-host/math.o: runtime/c/src/math.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-Dfmod=ra_fmod -Dfmodf=ra_fmodf -Dtrunc=ra_trunc -Dtruncf=ra_truncf \
 		-Dfabs=ra_fabs -Dfabsf=ra_fabsf -Dcopysign=ra_copysign -Dcopysignf=ra_copysignf \
@@ -223,32 +210,116 @@ test-c-runtime-host: ## Build and run host C runtime allocator and RTT console t
 		-Datan=ra_atan -Datanf=ra_atanf -Datan2=ra_atan2 -Datan2f=ra_atan2f \
 		-Dsinh=ra_sinh -Dsinhf=ra_sinhf -Dcosh=ra_cosh -Dcoshf=ra_coshf \
 		-Dtanh=ra_tanh -Dtanhf=ra_tanhf \
-		-c runtime/c/src/math.c -o build/c-runtime-host/math.o
-	$(HOST_CC) -O2 -Wall -Werror tests/runtime/math_fmod_test.c build/c-runtime-host/math.o -lm -o build/c-runtime-host/math_fmod_test
-	build/c-runtime-host/math_fmod_test
-	$(HOST_CC) -O2 -Wall -Werror tests/runtime/math_sqrt_powf_test.c build/c-runtime-host/math.o -lm -o build/c-runtime-host/math_sqrt_powf_test
-	build/c-runtime-host/math_sqrt_powf_test
-	$(HOST_CC) -O2 -Wall -Werror tests/runtime/math_expanded_test.c build/c-runtime-host/math.o -lm -o build/c-runtime-host/math_expanded_test
-	build/c-runtime-host/math_expanded_test
-	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_expanded_test.c build/c-runtime-host/stdlib.o build/c-runtime-host/stdio.o -lm -o build/c-runtime-host/stdlib_expanded_test
-	build/c-runtime-host/stdlib_expanded_test
+		-c runtime/c/src/math.c -o $@
+
+build/c-runtime-host/time.o: runtime/c/src/time.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-Dclock=ra_clock -Dtime=ra_time -Ddifftime=ra_difftime -Dtimespec_get=ra_timespec_get \
 		-Dmktime=ra_mktime -Dgmtime=ra_gmtime \
-		-c runtime/c/src/time.c -o build/c-runtime-host/time.o
+		-c runtime/c/src/time.c -o $@
+
+build/c-runtime-host/fenv.o: runtime/c/src/fenv.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-Dfeclearexcept=ra_feclearexcept -Dfegetexceptflag=ra_fegetexceptflag \
 		-Dferaiseexcept=ra_feraiseexcept -Dfesetexceptflag=ra_fesetexceptflag \
 		-Dfetestexcept=ra_fetestexcept -Dfegetround=ra_fegetround -Dfesetround=ra_fesetround \
 		-Dfegetenv=ra_fegetenv -Dfeholdexcept=ra_feholdexcept -Dfesetenv=ra_fesetenv \
 		-Dfeupdateenv=ra_feupdateenv \
-		-c runtime/c/src/fenv.c -o build/c-runtime-host/fenv.o
+		-c runtime/c/src/fenv.c -o $@
+
+build/c-runtime-host/wchar.o: runtime/c/src/wchar.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-Dwcslen=ra_wcslen -Dwcscpy=ra_wcscpy -Dwcsncpy=ra_wcsncpy -Dwcscmp=ra_wcscmp \
 		-Dwcsncmp=ra_wcsncmp -Dwcschr=ra_wcschr -Dwcsrchr=ra_wcsrchr \
 		-Dwmemcpy=ra_wmemcpy -Dwmemmove=ra_wmemmove -Dwmemset=ra_wmemset \
 		-Dwmemcmp=ra_wmemcmp -Dwmemchr=ra_wmemchr \
-		-c runtime/c/src/wchar.c -o build/c-runtime-host/wchar.o
+		-c runtime/c/src/wchar.c -o $@
+
+build/c-runtime-host/mutex.o: runtime/c/src/mutex.cpp $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CXX) -std=c++17 -O2 -ffreestanding -fno-builtin -fno-exceptions -frtti -nostdlibinc \
+		-I runtime/c/include/c++/v1 -I runtime/c/include -I runtime/c/src -Wall -Werror \
+		-c runtime/c/src/mutex.cpp -o $@
+
+build/c-runtime-host/stdlib_alloc_overflow_test: build/c-runtime-host/stdlib.o $(wildcard tests/runtime/stdlib_alloc_overflow_test.c) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_alloc_overflow_test.c build/c-runtime-host/stdlib.o -o $@
+
+build/c-runtime-host/stdlib_realloc_concurrency_test: build/c-runtime-host/stdlib.o $(wildcard tests/runtime/stdlib_realloc_concurrency_test.c) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror -pthread tests/runtime/stdlib_realloc_concurrency_test.c build/c-runtime-host/stdlib.o -o $@
+
+build/c-runtime-host/stdio_rtt_test: build/c-runtime-host/stdio_irqhook.o build/c-runtime-host/crt_start.o $(wildcard tests/runtime/stdio_rtt_test.c) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror -pthread tests/runtime/stdio_rtt_test.c build/c-runtime-host/stdio_irqhook.o build/c-runtime-host/crt_start.o -lm -o $@
+
+build/c-runtime-host/stdio_rtt_override_test: build/c-runtime-host/stdio.o $(wildcard tests/runtime/stdio_rtt_override_test.c) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdio_rtt_override_test.c build/c-runtime-host/stdio.o -lm -o $@
+
+build/c-runtime-host/stdio_rtt_write_override_test: build/c-runtime-host/stdio.o $(wildcard tests/runtime/stdio_rtt_write_override_test.c) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdio_rtt_write_override_test.c build/c-runtime-host/stdio.o -lm -o $@
+
+build/c-runtime-host/lock_irqsave_test.o: $(wildcard tests/runtime/lock_irqsave_test.cpp) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CXX) -std=c++17 -O2 -fno-exceptions -fno-rtti -I runtime/c/src -Wall -Werror \
+		-c tests/runtime/lock_irqsave_test.cpp -o $@
+
+build/c-runtime-host/lock_irqsave_test: build/c-runtime-host/lock_irqsave_test.o build/c-runtime-host/stdlib_irqhook.o build/c-runtime-host/stdio_irqhook.o build/c-runtime-host/cxxabi_irqhook.o $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror -pthread \
+		build/c-runtime-host/lock_irqsave_test.o \
+		build/c-runtime-host/stdlib_irqhook.o \
+		build/c-runtime-host/stdio_irqhook.o \
+		build/c-runtime-host/cxxabi_irqhook.o \
+		-lm -o $@
+
+build/c-runtime-host/std_function_copy_test: $(wildcard tests/runtime/std_function_copy_test.cpp) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CXX) -std=c++17 -O2 -fno-exceptions -fno-rtti -nostdinc++ -nostdlibinc \
+		-I runtime/c/include/c++/v1 -I runtime/c/include -Wall -Werror \
+		tests/runtime/std_function_copy_test.cpp -o $@
+
+build/c-runtime-host/std_sort_test: $(wildcard tests/runtime/std_sort_test.cpp) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CXX) -std=c++17 -O2 -fno-exceptions -fno-rtti -nostdinc++ -nostdlibinc \
+		-I runtime/c/include/c++/v1 -I runtime/c/include -Wall -Werror \
+		tests/runtime/std_sort_test.cpp -o $@
+
+build/c-runtime-host/stdlib_qsort_test: build/c-runtime-host/stdlib.o $(wildcard tests/runtime/stdlib_qsort_test.c) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_qsort_test.c build/c-runtime-host/stdlib.o -o $@
+
+build/c-runtime-host/stdlib_strtol_test: build/c-runtime-host/stdlib.o $(wildcard tests/runtime/stdlib_strtol_test.c) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_strtol_test.c build/c-runtime-host/stdlib.o -o $@
+
+build/c-runtime-host/stdio_fmt_edge_test: build/c-runtime-host/stdio.o $(wildcard tests/runtime/stdio_fmt_edge_test.c) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdio_fmt_edge_test.c build/c-runtime-host/stdio.o -lm -o $@
+
+build/c-runtime-host/math_fmod_test: build/c-runtime-host/math.o $(wildcard tests/runtime/math_fmod_test.c) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/math_fmod_test.c build/c-runtime-host/math.o -lm -o $@
+
+build/c-runtime-host/math_sqrt_powf_test: build/c-runtime-host/math.o $(wildcard tests/runtime/math_sqrt_powf_test.c) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/math_sqrt_powf_test.c build/c-runtime-host/math.o -lm -o $@
+
+build/c-runtime-host/math_expanded_test: build/c-runtime-host/math.o $(wildcard tests/runtime/math_expanded_test.c) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/math_expanded_test.c build/c-runtime-host/math.o -lm -o $@
+
+build/c-runtime-host/stdlib_expanded_test: build/c-runtime-host/stdlib.o build/c-runtime-host/stdio.o $(wildcard tests/runtime/stdlib_expanded_test.c) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_expanded_test.c build/c-runtime-host/stdlib.o build/c-runtime-host/stdio.o -lm -o $@
+
+build/c-runtime-host/c11_headers_test.o: $(wildcard tests/runtime/c11_headers_test.c) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-Dclock=ra_clock -Dtime=ra_time -Ddifftime=ra_difftime -Dtimespec_get=ra_timespec_get \
 		-Dmktime=ra_mktime -Dgmtime=ra_gmtime \
@@ -261,41 +332,86 @@ test-c-runtime-host: ## Build and run host C runtime allocator and RTT console t
 		-Dwcsncmp=ra_wcsncmp -Dwcschr=ra_wcschr -Dwcsrchr=ra_wcsrchr \
 		-Dwmemcpy=ra_wmemcpy -Dwmemmove=ra_wmemmove -Dwmemset=ra_wmemset \
 		-Dwmemcmp=ra_wmemcmp -Dwmemchr=ra_wmemchr \
-		-c tests/runtime/c11_headers_test.c -o build/c-runtime-host/c11_headers_test.o
+		-c tests/runtime/c11_headers_test.c -o $@
+
+build/c-runtime-host/c11_headers_test: build/c-runtime-host/c11_headers_test.o build/c-runtime-host/time.o build/c-runtime-host/fenv.o build/c-runtime-host/wchar.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o $(FORCE_PREREQ)
+	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -Wall -Werror build/c-runtime-host/c11_headers_test.o \
 		build/c-runtime-host/time.o build/c-runtime-host/fenv.o \
 		build/c-runtime-host/wchar.o build/c-runtime-host/crt_start.o \
-		build/c-runtime-host/stdio.o -lm -o build/c-runtime-host/c11_headers_test
-	build/c-runtime-host/c11_headers_test
-	$(HOST_CXX) -std=c++17 -O2 -ffreestanding -fno-builtin -fno-exceptions -frtti -nostdlibinc \
-		-I runtime/c/include/c++/v1 -I runtime/c/include -I runtime/c/src -Wall -Werror \
-		-c runtime/c/src/mutex.cpp -o build/c-runtime-host/mutex.o
+		build/c-runtime-host/stdio.o -lm -o $@
+
+build/c-runtime-host/cpp17_stl_noexc.o: $(wildcard tests/runtime/cpp17_stl_test.cpp) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
 	$(HOST_CXX) -std=c++17 -O2 -fno-exceptions -fno-rtti -nostdinc++ -nostdlibinc \
 		-I runtime/c/include/c++/v1 -I runtime/c/include -Wall -Werror \
-		-c tests/runtime/cpp17_stl_test.cpp -o build/c-runtime-host/cpp17_stl_noexc.o
+		-c tests/runtime/cpp17_stl_test.cpp -o $@
+
+build/c-runtime-host/cpp17_stl_noexc: build/c-runtime-host/cpp17_stl_noexc.o build/c-runtime-host/mutex.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o $(FORCE_PREREQ)
+	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -Wall -Werror build/c-runtime-host/cpp17_stl_noexc.o \
 		build/c-runtime-host/mutex.o build/c-runtime-host/crt_start.o \
-		build/c-runtime-host/stdio.o -lm -o build/c-runtime-host/cpp17_stl_noexc
-	build/c-runtime-host/cpp17_stl_noexc
+		build/c-runtime-host/stdio.o -lm -o $@
+
+build/c-runtime-host/cpp17_stl_exc.o: $(wildcard tests/runtime/cpp17_stl_test.cpp) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
 	$(HOST_CXX) -std=c++17 -O2 -fexceptions -frtti -nostdinc++ -nostdlibinc \
 		-I runtime/c/include/c++/v1 -I runtime/c/include -Wall -Werror \
-		-c tests/runtime/cpp17_stl_test.cpp -o build/c-runtime-host/cpp17_stl_exc.o
+		-c tests/runtime/cpp17_stl_test.cpp -o $@
+
+build/c-runtime-host/cpp17_stl_exc: build/c-runtime-host/cpp17_stl_exc.o build/c-runtime-host/mutex.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o $(FORCE_PREREQ)
+	@mkdir -p $(@D)
 	$(HOST_CXX) -O2 -Wall -Werror build/c-runtime-host/cpp17_stl_exc.o \
 		build/c-runtime-host/mutex.o build/c-runtime-host/crt_start.o \
-		build/c-runtime-host/stdio.o -lm -o build/c-runtime-host/cpp17_stl_exc
-	build/c-runtime-host/cpp17_stl_exc
+		build/c-runtime-host/stdio.o -lm -o $@
 
-test-python-host: ## Run offline Python unittest suites (ELF32, HIL helpers, QEMU trace tailing, parallel runners, SBOM, release packaging, CC-RH multilib, BSP linker scripts)
-	python3 -m unittest scripts/test_elf32_util.py
-	python3 -m unittest tests/test_hil_common.py
-	python3 -m unittest tests/test_hil_u2b24e.py
-	python3 -m unittest tests/validation/test_qemu_trace_tailing.py
-	python3 -m unittest tests/validation/test_parallel_runners.py
-	python3 -m unittest tests/test_generate_sbom.py
-	python3 -m unittest tests/test_release_packaging.py
-	python3 -m unittest tests/test_ccrh_multilib_config.py
-	python3 -m unittest tests/test_check_docs.py
-	python3 -m unittest tests/test_gen_bsp_linker_scripts.py
+C_RUNTIME_HOST_TESTS := \
+	stdlib_alloc_overflow_test \
+	stdlib_realloc_concurrency_test \
+	stdio_rtt_test \
+	stdio_rtt_override_test \
+	stdio_rtt_write_override_test \
+	lock_irqsave_test \
+	std_function_copy_test \
+	std_sort_test \
+	stdlib_qsort_test \
+	stdlib_strtol_test \
+	stdio_fmt_edge_test \
+	math_fmod_test \
+	math_sqrt_powf_test \
+	math_expanded_test \
+	stdlib_expanded_test \
+	c11_headers_test \
+	cpp17_stl_noexc \
+	cpp17_stl_exc
+
+C_RUNTIME_HOST_TEST_TARGETS := $(addprefix test-c-runtime-host-,$(C_RUNTIME_HOST_TESTS))
+.PHONY: $(C_RUNTIME_HOST_TEST_TARGETS)
+
+$(C_RUNTIME_HOST_TEST_TARGETS): test-c-runtime-host-%: build/c-runtime-host/%
+	$<
+
+test-c-runtime-host: $(C_RUNTIME_HOST_TEST_TARGETS) ## Build and run host C runtime allocator and RTT console tests
+
+PYTHON_HOST_TEST_SUITES := \
+	scripts/test_elf32_util.py \
+	tests/test_hil_common.py \
+	tests/test_hil_u2b24e.py \
+	tests/validation/test_qemu_trace_tailing.py \
+	tests/validation/test_parallel_runners.py \
+	tests/test_generate_sbom.py \
+	tests/test_release_packaging.py \
+	tests/test_ccrh_multilib_config.py \
+	tests/test_check_docs.py \
+	tests/test_gen_bsp_linker_scripts.py
+
+PYTHON_HOST_TEST_TARGETS := $(addprefix test-python-host-,$(PYTHON_HOST_TEST_SUITES))
+.PHONY: $(PYTHON_HOST_TEST_TARGETS)
+
+$(PYTHON_HOST_TEST_TARGETS): test-python-host-%:
+	python3 -m unittest $*
+
+test-python-host: $(PYTHON_HOST_TEST_TARGETS) ## Run offline Python unittest suites (ELF32, HIL helpers, QEMU trace tailing, parallel runners, SBOM, release packaging, CC-RH multilib, BSP linker scripts)
 
 test: test-c-runtime-host test-python-host ## Run host C runtime, Python unit, Cargo workspace, rustauto-atomic64 host, flash-ELF, CLI contract, and startup parity tests
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) test --workspace

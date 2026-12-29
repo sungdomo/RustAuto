@@ -4,24 +4,42 @@
 	test-opt-levels test-opt-size test-safety test-validation test-std test-std-cpp-interop \
 	test-isa-ext test-rh850-isa test-tricore-isa
 
-verify-tblgen: ## Run llvm-tblgen checks for TriCore and RH850
+TBLGEN_OUTPUT_NAMES := $(patsubst -gen-%,%,$(TBLGEN_MODES)) disasm
+TBLGEN_TRICORE_INCS := $(foreach m,$(TBLGEN_OUTPUT_NAMES),build/tblgen/TriCore/TriCoreGen$(m).inc)
+TBLGEN_RH850_INCS := $(foreach m,$(TBLGEN_OUTPUT_NAMES),build/tblgen/RH850/RH850Gen$(m).inc)
+TBLGEN_ALL_INCS := $(TBLGEN_TRICORE_INCS) $(TBLGEN_RH850_INCS)
+TBLGEN_INTRINSICS_STAMP := build/tblgen/inc/.intrinsics.stamp
+TBLGEN_TRICORE_SRCS := $(wildcard llvm-targets/TriCore/*.td)
+TBLGEN_RH850_SRCS := $(wildcard llvm-targets/RH850/*.td)
+
+$(TBLGEN_INTRINSICS_STAMP): $(wildcard patches/llvm-22-rustauto.patch $(LLVM_INC)/llvm/IR/Intrinsics.td) $(FORCE_PREREQ)
 	@rm -rf build/tblgen/inc
 	@mkdir -p build/tblgen/TriCore build/tblgen/RH850 build/tblgen/inc/llvm/include/llvm/IR
 	@cp $(LLVM_INC)/llvm/IR/Intrinsics.td build/tblgen/inc/llvm/include/llvm/IR/Intrinsics.td
 	@git apply --directory=build/tblgen/inc \
 		--include='*llvm/include/llvm/IR/Intrinsics*.td' \
 		patches/llvm-22-rustauto.patch
-	@set -e; for mode in $(TBLGEN_MODES) -gen-disassembler; do \
-		out_name=$$(echo "$$mode" | sed 's/^-gen-//; s/^disassembler$$/disasm/'); \
-		for pair in TriCore:TriCore RH850:RH850; do \
-			dir="$${pair%%:*}"; pfx="$${pair#*:}"; \
-			echo "[llvm-tblgen $$dir] $$mode"; \
-			$(LLVM_TBLGEN) $$mode -I llvm-targets/$$dir \
-				-I build/tblgen/inc/llvm/include -I $(LLVM_INC) \
-				llvm-targets/$$dir/$$pfx.td -o build/tblgen/$$dir/$${pfx}Gen$${out_name}.inc; \
-			test -s build/tblgen/$$dir/$${pfx}Gen$${out_name}.inc; \
-		done; \
-	done
+	@touch $@
+
+$(TBLGEN_TRICORE_INCS): build/tblgen/TriCore/TriCoreGen%.inc: $(TBLGEN_INTRINSICS_STAMP) $(TBLGEN_TRICORE_SRCS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	@set -e; mode="-gen-$(if $(filter disasm,$*),disassembler,$*)"; \
+	echo "[llvm-tblgen TriCore] $$mode"; \
+	$(LLVM_TBLGEN) $$mode -I llvm-targets/TriCore \
+		-I build/tblgen/inc/llvm/include -I $(LLVM_INC) \
+		llvm-targets/TriCore/TriCore.td -o $@; \
+	test -s $@
+
+$(TBLGEN_RH850_INCS): build/tblgen/RH850/RH850Gen%.inc: $(TBLGEN_INTRINSICS_STAMP) $(TBLGEN_RH850_SRCS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	@set -e; mode="-gen-$(if $(filter disasm,$*),disassembler,$*)"; \
+	echo "[llvm-tblgen RH850] $$mode"; \
+	$(LLVM_TBLGEN) $$mode -I llvm-targets/RH850 \
+		-I build/tblgen/inc/llvm/include -I $(LLVM_INC) \
+		llvm-targets/RH850/RH850.td -o $@; \
+	test -s $@
+
+verify-tblgen: $(TBLGEN_ALL_INCS) ## Run llvm-tblgen checks for TriCore and RH850
 	@echo "TableGen verification passed for TriCore and RH850."
 
 test-codegen: ## Verify LLVM IR & Rust codegen via llc
@@ -131,18 +149,22 @@ test-fpu: test-link ## Verify FPU/DFPU codegen and execution
 	$(LLVM_DWARFDUMP) --verify build/rustc/tricore_fpu_exec.elf
 	@echo "Hardware FPU (+fpu) and interrupt tests passed for TriCore and RH850."
 
-test-opt-levels: build-sysroot ## Verify -O0/-O2/-Oz optimization matrix across all 6 targets
-	@mkdir -p build/rustc/opt_matrix
-	@set -e; for spec in $(TARGET_SPECS); do \
-		tgt="$${spec%%:*}"; rest="$${spec#*:}"; expected="$${rest%%:*}"; \
-		for opt in 0 2 z; do \
-			echo "[opt-matrix] $$tgt -C opt-level=$$opt"; \
-			$(RUSTC_STAGE1) --target $$tgt --edition 2024 --emit=obj -C opt-level=$$opt --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib tests/rustc/fpu_smoke.rs -o build/rustc/opt_matrix/fpu_$$tgt-O$$opt.o; \
-			readelf -h build/rustc/opt_matrix/fpu_$$tgt-O$$opt.o | grep -q "$$expected"; \
-			$(RUSTC_STAGE1) --target $$tgt --edition 2024 --emit=obj -C opt-level=$$opt --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/opt_matrix/core_$$tgt-O$$opt.o; \
-			readelf -h build/rustc/opt_matrix/core_$$tgt-O$$opt.o | grep -q "$$expected"; \
-		done; \
-	done
+OPT_MATRIX_LEVELS := 0 2 z
+OPT_MATRIX_STAMPS := $(foreach t,$(SYSROOT_TARGETS),$(foreach o,$(OPT_MATRIX_LEVELS),build/rustc/opt_matrix/.opt_$(t)-O$(o).stamp))
+
+define OPT_MATRIX_RULE
+build/rustc/opt_matrix/.opt_$(1)-O$(2).stamp: build/sysroot/$(1)/libcore.rlib build/sysroot/$(1)/libcompiler_builtins.rlib $$(RUSTC_STAGE1) $$(wildcard tests/rustc/fpu_smoke.rs tests/rustc/nostd_core_smoke.rs) $$(FORCE_PREREQ)
+	@mkdir -p $$(@D)
+	@echo "[opt-matrix] $(1) -C opt-level=$(2)"
+	$$(RUSTC_STAGE1) --target $(1) --edition 2024 --emit=obj -C opt-level=$(2) --extern core=build/sysroot/$(1)/libcore.rlib --extern compiler_builtins=build/sysroot/$(1)/libcompiler_builtins.rlib tests/rustc/fpu_smoke.rs -o build/rustc/opt_matrix/fpu_$(1)-O$(2).o
+	$$(call CHECK_ELF_MACHINE,$(1),build/rustc/opt_matrix/fpu_$(1)-O$(2).o)
+	$$(RUSTC_STAGE1) --target $(1) --edition 2024 --emit=obj -C opt-level=$(2) --extern core=build/sysroot/$(1)/libcore.rlib --extern compiler_builtins=build/sysroot/$(1)/libcompiler_builtins.rlib tests/rustc/nostd_core_smoke.rs -o build/rustc/opt_matrix/core_$(1)-O$(2).o
+	$$(call CHECK_ELF_MACHINE,$(1),build/rustc/opt_matrix/core_$(1)-O$(2).o)
+	@touch $$@
+endef
+$(foreach t,$(SYSROOT_TARGETS),$(foreach o,$(OPT_MATRIX_LEVELS),$(eval $(call OPT_MATRIX_RULE,$(t),$(o)))))
+
+test-opt-levels: build-sysroot $(OPT_MATRIX_STAMPS) ## Verify -O0/-O2/-Oz optimization matrix across all 6 targets
 	@echo "Optimization matrix (-O0, -O2, -Oz) passed across all 6 targets."
 
 test-opt-size: test-link test-fpu ## Verify code-size compression (-Oz) & scheduler output
@@ -187,14 +209,26 @@ test-safety: check-specs test-link ## Verify safety gates (.stack_sizes, repro, 
 	done
 	@echo "Safety gates (.stack_sizes, bit-identical reproducibility, DWARF line info) passed."
 
-test-validation: test-link ## Verify native atomics, semantics matrix, CoreMark, and SHA-256 repro
-	@mkdir -p build/validation
+VAL_SEM_SHA256S := $(foreach t,$(SYSROOT_TARGETS),$(foreach o,0 2 z,build/validation/val_sem_$(t)_O$(o).sha256))
+VAL_COREMARK_O2_OBJS := $(foreach t,$(SYSROOT_TARGETS),build/validation/val_coremark_$(t)_O2.o)
+VAL_COREMARK_OZ_OBJS := $(foreach t,$(SYSROOT_TARGETS),build/validation/val_coremark_$(t)_Oz.o)
+VAL_COREMARK_OBJS := $(VAL_COREMARK_O2_OBJS) $(VAL_COREMARK_OZ_OBJS)
+VAL_SEM_ELFS := $(foreach o,0 2 z,build/validation/val_core_semantics_O$(o).elf)
+VAL_COREMARK_ELFS := $(foreach o,2 z,build/validation/val_coremark_O$(o).elf)
+
+build/validation/.val_atomics_tricore.stamp: build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib $(STAGE1_RUST_LLD) build/bsp/tricore_start_qemu.o $(RUSTC_STAGE1) $(wildcard tests/validation/val_atomics.rs bsp/tricore-tc3xx/qemu-testboard.x) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
 	$(call RUSTC_NOSTD,tricore-tc162-unknown-none-eabi) --emit=asm -O tests/validation/val_atomics.rs -o build/validation/val_atomics.tricore.s
 	$(call RUSTC_NOSTD,tricore-tc162-unknown-none-eabi) --emit=obj -O tests/validation/val_atomics.rs -o build/validation/val_atomics.tricore.o
 	$(call RUSTC_NOSTD,tricore-tc162-unknown-none-eabi) -g -O -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/validation/val_atomics.rs -o build/validation/val_atomics.elf
 	$(call CHECK_DISASM,build/validation/val_atomics.tricore.s,tricore atomics,"cmpswap\.w" "swap\.w" "dsync")
 	! grep -qE "__(atomic|sync)_" build/validation/val_atomics.tricore.s
 	printf "\tswap.w [a4]0, d2\n\tcmpswap.w [a4]0, e2\n" | $(LLVM_MC) -triple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj - -o build/validation/tricore_atomic_mc.o
+	$(LLVM_DWARFDUMP) --verify build/validation/val_atomics.elf
+	@touch $@
+
+build/validation/.val_atomics_rh850.stamp: build/sysroot/rh850-g4mh-unknown-none-eabi/libcore.rlib build/sysroot/rh850-g4mh-unknown-none-eabi/libcompiler_builtins.rlib $(STAGE1_RUST_LLD) build/bsp/rh850_start.o $(RUSTC_STAGE1) $(wildcard tests/validation/val_atomics.rs bsp/rh850-u2x/memory.x) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
 	$(call RUSTC_NOSTD,rh850-g4mh-unknown-none-eabi) --emit=asm -O tests/validation/val_atomics.rs -o build/validation/val_atomics.rh850.s
 	$(call RUSTC_NOSTD,rh850-g4mh-unknown-none-eabi) --emit=obj -O tests/validation/val_atomics.rs -o build/validation/val_atomics.rh850.o
 	$(call RUSTC_NOSTD,rh850-g4mh-unknown-none-eabi) -g -O -C link-arg=-Tbsp/rh850-u2x/memory.x -C link-arg=build/bsp/rh850_start.o tests/validation/val_atomics.rs -o build/validation/val_atomics.rh850.elf
@@ -202,28 +236,44 @@ test-validation: test-link ## Verify native atomics, semantics matrix, CoreMark,
 	! grep -qE "__(atomic|sync)_" build/validation/val_atomics.rh850.s
 	$(LLVM_OBJDUMP) -d --mcpu=rh850g4mh build/validation/val_atomics.rh850.elf > build/validation/val_atomics.rh850.dis
 	$(call CHECK_DISASM,build/validation/val_atomics.rh850.dis,rh850 atomics elf,"ldl\.w" "stc\.w")
-	$(LLVM_DWARFDUMP) --verify build/validation/val_atomics.elf && $(LLVM_DWARFDUMP) --verify build/validation/val_atomics.rh850.elf
-	@rm -f build/validation/reproducibility.sha256
-	@set -e; for tgt in $(SYSROOT_TARGETS); do \
-		for opt in 0 2 z; do \
-			echo "[validation-semantics] $$tgt -C opt-level=$$opt"; \
-			for s in a b; do \
-				$(RUSTC_STAGE1) --target $$tgt --edition 2024 --emit=obj -C opt-level=$$opt --remap-path-prefix=$$(pwd)=/src --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib tests/validation/val_core_semantics.rs -o build/validation/val_sem_$${tgt}_O$${opt}_$$s.o; \
-			done; \
-			cmp -s build/validation/val_sem_$${tgt}_O$${opt}_a.o build/validation/val_sem_$${tgt}_O$${opt}_b.o; \
-			(cd build/validation && sha256sum "val_sem_$${tgt}_O$${opt}_a.o" >> reproducibility.sha256); \
-		done; \
-		$(RUSTC_STAGE1) --target $$tgt --edition 2024 --emit=obj -C opt-level=2 --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib tests/validation/val_coremark_bench.rs -o build/validation/val_coremark_$${tgt}_O2.o; \
-		$(RUSTC_STAGE1) --target $$tgt --edition 2024 --emit=obj -C opt-level=z --extern core=build/sysroot/$$tgt/libcore.rlib --extern compiler_builtins=build/sysroot/$$tgt/libcompiler_builtins.rlib tests/validation/val_coremark_bench.rs -o build/validation/val_coremark_$${tgt}_Oz.o; \
-	done
-	@set -e; for opt in 0 2 z; do \
-		$(call RUSTC_NOSTD,tricore-tc162-unknown-none-eabi) -g -C opt-level=$$opt -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/validation/val_core_semantics.rs -o build/validation/val_core_semantics_O$${opt}.elf; \
-		$(LLVM_DWARFDUMP) --verify build/validation/val_core_semantics_O$${opt}.elf; \
-	done
+	$(LLVM_DWARFDUMP) --verify build/validation/val_atomics.rh850.elf
+	@touch $@
+
+define VAL_SEM_REPRO_RULE
+build/validation/val_sem_$(1)_O$(2).sha256: build/sysroot/$(1)/libcore.rlib build/sysroot/$(1)/libcompiler_builtins.rlib $$(RUSTC_STAGE1) $$(wildcard tests/validation/val_core_semantics.rs) $$(FORCE_PREREQ)
+	@mkdir -p $$(@D)
+	@echo "[validation-semantics] $(1) -C opt-level=$(2)"
+	$$(RUSTC_STAGE1) --target $(1) --edition 2024 --emit=obj -C opt-level=$(2) --remap-path-prefix=$$$$(pwd)=/src --extern core=build/sysroot/$(1)/libcore.rlib --extern compiler_builtins=build/sysroot/$(1)/libcompiler_builtins.rlib tests/validation/val_core_semantics.rs -o build/validation/val_sem_$(1)_O$(2)_a.o
+	$$(RUSTC_STAGE1) --target $(1) --edition 2024 --emit=obj -C opt-level=$(2) --remap-path-prefix=$$$$(pwd)=/src --extern core=build/sysroot/$(1)/libcore.rlib --extern compiler_builtins=build/sysroot/$(1)/libcompiler_builtins.rlib tests/validation/val_core_semantics.rs -o build/validation/val_sem_$(1)_O$(2)_b.o
+	cmp -s build/validation/val_sem_$(1)_O$(2)_a.o build/validation/val_sem_$(1)_O$(2)_b.o
+	(cd build/validation && sha256sum "val_sem_$(1)_O$(2)_a.o" > "val_sem_$(1)_O$(2).sha256")
+endef
+$(foreach t,$(SYSROOT_TARGETS),$(foreach o,0 2 z,$(eval $(call VAL_SEM_REPRO_RULE,$(t),$(o)))))
+
+build/validation/reproducibility.sha256: $(VAL_SEM_SHA256S)
+	@mkdir -p $(@D)
+	cat $(VAL_SEM_SHA256S) > $@
+
+$(VAL_COREMARK_O2_OBJS): build/validation/val_coremark_%_O2.o: build/sysroot/%/libcore.rlib build/sysroot/%/libcompiler_builtins.rlib $(RUSTC_STAGE1) $(wildcard tests/validation/val_coremark_bench.rs) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(RUSTC_STAGE1) --target $* --edition 2024 --emit=obj -C opt-level=2 --extern core=build/sysroot/$*/libcore.rlib --extern compiler_builtins=build/sysroot/$*/libcompiler_builtins.rlib tests/validation/val_coremark_bench.rs -o $@
+
+$(VAL_COREMARK_OZ_OBJS): build/validation/val_coremark_%_Oz.o: build/sysroot/%/libcore.rlib build/sysroot/%/libcompiler_builtins.rlib $(RUSTC_STAGE1) $(wildcard tests/validation/val_coremark_bench.rs) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(RUSTC_STAGE1) --target $* --edition 2024 --emit=obj -C opt-level=z --extern core=build/sysroot/$*/libcore.rlib --extern compiler_builtins=build/sysroot/$*/libcompiler_builtins.rlib tests/validation/val_coremark_bench.rs -o $@
+
+$(VAL_SEM_ELFS): build/validation/val_core_semantics_O%.elf: build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib $(STAGE1_RUST_LLD) build/bsp/tricore_start_qemu.o $(RUSTC_STAGE1) $(wildcard tests/validation/val_core_semantics.rs bsp/tricore-tc3xx/qemu-testboard.x) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(call RUSTC_NOSTD,tricore-tc162-unknown-none-eabi) -g -C opt-level=$* -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/validation/val_core_semantics.rs -o $@
+	$(LLVM_DWARFDUMP) --verify $@
+
+$(VAL_COREMARK_ELFS): build/validation/val_coremark_O%.elf: build/sysroot/tricore-tc162-unknown-none-eabi/libcore.rlib build/sysroot/tricore-tc162-unknown-none-eabi/libcompiler_builtins.rlib $(STAGE1_RUST_LLD) build/bsp/tricore_start_qemu.o $(RUSTC_STAGE1) $(wildcard tests/validation/val_coremark_bench.rs bsp/tricore-tc3xx/qemu-testboard.x) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(call RUSTC_NOSTD,tricore-tc162-unknown-none-eabi) -g -C opt-level=$* -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/validation/val_coremark_bench.rs -o $@
+
+test-validation: test-link build/validation/.val_atomics_tricore.stamp build/validation/.val_atomics_rh850.stamp build/validation/reproducibility.sha256 $(VAL_COREMARK_OBJS) $(VAL_SEM_ELFS) $(VAL_COREMARK_ELFS) ## Verify native atomics, semantics matrix, CoreMark, and SHA-256 repro
 	python3 scripts/elf32_util.py check-size --label coremark-flash \
 		$(foreach t,$(SYSROOT_TARGETS),--report $(t):build/validation/val_coremark_$(t)_Oz.o:build/validation/val_coremark_$(t)_O2.o)
-	$(call RUSTC_NOSTD,tricore-tc162-unknown-none-eabi) -g -C opt-level=2 -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/validation/val_coremark_bench.rs -o build/validation/val_coremark_O2.elf
-	$(call RUSTC_NOSTD,tricore-tc162-unknown-none-eabi) -g -C opt-level=z -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o tests/validation/val_coremark_bench.rs -o build/validation/val_coremark_Oz.elf
 	@echo "Validation suite (native atomics, core semantics matrix, CoreMark kernel, SHA-256 repro) passed."
 
 test-std: install-toolchain ## Verify Rust std + panic=unwind across all 4 targets

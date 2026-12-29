@@ -83,7 +83,7 @@ jobs:
           extra-apt-packages: gdb-multiarch qemu-system-misc cmake
 
       - name: Run Offline Host Verification
-        run: make all
+        run: make -j"$(nproc)" all
 
   build-compiler:
     name: Build LLVM 22, Stage-1 Rustc, Sysroot & C Runtime

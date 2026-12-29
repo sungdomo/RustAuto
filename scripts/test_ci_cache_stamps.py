@@ -636,6 +636,11 @@ class TestCiCacheStamps(unittest.TestCase):
             ci_text,
             msg="sync-upstream.sh must be gated on compiler-cache miss",
         )
+        self.assertIn(
+            'run: make -j"$(nproc)" all',
+            ci_text,
+            msg="host-fast should invoke parallel make -j\"$(nproc)\" all",
+        )
         self.assertEqual(
             ci_text.count('make -j"$(nproc)" LLC=build/llvm-rustc/bin/llc'),
             4,
@@ -968,6 +973,202 @@ class TestCiCacheStamps(unittest.TestCase):
                     self.assertEqual(ar_mock.call_count, 0)
                 repopulated = json.loads(digests_path.read_text(encoding="utf-8"))
                 self.assertEqual(repopulated, initial_digests)
+
+    def test_parallel_make_target_decomposition(self) -> None:
+        proc = subprocess.run(
+            ["make", "-p", "-n", "help"],
+            cwd=ROOT_DIR,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+        prereqs: dict[str, list[str]] = {}
+        for line in proc.stdout.splitlines():
+            if not line or line.startswith(("#", "\t", " ")) or ":=" in line or "::=" in line:
+                continue
+            if ":" not in line:
+                continue
+            lhs, rhs = line.split(":", 1)
+            if rhs.startswith("="):
+                continue
+            target = lhs.strip()
+            if not target or " " in target or target.startswith("."):
+                continue
+            deps = [tok for tok in rhs.split("|", 1)[0].split() if tok]
+            prereqs.setdefault(target, []).extend(deps)
+
+        # 1. verify-tblgen: 16 .inc targets depending on single intrinsics stamp
+        tblgen_deps = prereqs.get("verify-tblgen", [])
+        expected_tblgen_modes = (
+            "register-info",
+            "callingconv",
+            "instr-info",
+            "subtarget",
+            "asm-writer",
+            "emitter",
+            "dag-isel",
+            "disasm",
+        )
+        expected_tblgen = [
+            f"build/tblgen/{arch}/{arch}Gen{mode}.inc"
+            for arch in ("TriCore", "RH850")
+            for mode in expected_tblgen_modes
+        ]
+        for inc in expected_tblgen:
+            self.assertIn(inc, tblgen_deps)
+            self.assertIn("build/tblgen/inc/.intrinsics.stamp", prereqs.get(inc, []))
+
+        # 2. test-opt-levels: 18 per-(target, opt) stamp targets
+        opt_deps = prereqs.get("test-opt-levels", [])
+        for tgt in SYSROOT_TARGETS:
+            for opt in ("0", "2", "z"):
+                self.assertIn(f"build/rustc/opt_matrix/.opt_{tgt}-O{opt}.stamp", opt_deps)
+
+        # 3. test-validation: atomics, repro sha256 (18 fragments), 12 CoreMark objs, 5 ELFs
+        val_deps = prereqs.get("test-validation", [])
+        self.assertIn("build/validation/.val_atomics_tricore.stamp", val_deps)
+        self.assertIn("build/validation/.val_atomics_rh850.stamp", val_deps)
+        self.assertIn("build/validation/reproducibility.sha256", val_deps)
+        repro_deps = prereqs.get("build/validation/reproducibility.sha256", [])
+        expected_repro_fragments = [
+            f"build/validation/val_sem_{tgt}_O{opt}.sha256"
+            for tgt in SYSROOT_TARGETS
+            for opt in ("0", "2", "z")
+        ]
+        self.assertEqual(repro_deps, expected_repro_fragments)
+        for tgt in SYSROOT_TARGETS:
+            self.assertIn(f"build/validation/val_coremark_{tgt}_O2.o", val_deps)
+            self.assertIn(f"build/validation/val_coremark_{tgt}_Oz.o", val_deps)
+        for opt in ("0", "2", "z"):
+            self.assertIn(f"build/validation/val_core_semantics_O{opt}.elf", val_deps)
+        for opt in ("2", "z"):
+            self.assertIn(f"build/validation/val_coremark_O{opt}.elf", val_deps)
+
+        # 4. Cargo demos: 16 independent per-target ELFs with isolated CARGO_TARGET_DIR
+        std_targets = (
+            "tricore-tc162-unknown-rustauto-eabi",
+            "tricore-tc18-unknown-rustauto-eabi",
+            "rh850-g3m-unknown-rustauto-eabi",
+            "rh850-g4mh-unknown-rustauto-eabi",
+        )
+        for tgt in SYSROOT_TARGETS:
+            self.assertIn(
+                f"build/cargo-example/{tgt}/release/cargo-nostd-demo",
+                prereqs.get("test-cargo-example", []),
+            )
+            self.assertIn(
+                f"build/cargo-c-ffi/{tgt}/release/cargo-c-ffi-demo",
+                prereqs.get("test-cargo-c-ffi", []),
+            )
+        for tgt in std_targets:
+            self.assertIn(
+                f"build/cargo-std-example/{tgt}/release/cargo-std-demo",
+                prereqs.get("test-cargo-std-example", []),
+            )
+
+        # 5. test-cmake-example: 6 per-(cpu, abi) ELFs + host_demo, using -j1
+        cmake_deps = prereqs.get("test-cmake-example", [])
+        self.assertIn("build/cmake-demo/host_demo", cmake_deps)
+        for bdir in ("tc37x", "tc49x", "rh850g3m", "rh850g4mh", "rh850g3m-ccrh", "rh850g4mh-ccrh"):
+            self.assertIn(f"build/cmake-demo/{bdir}/cmake_cpp_demo.elf", cmake_deps)
+
+        # 6. test-c-runtime-host: 18 per-test targets backed by 11 object targets
+        crt_deps = prereqs.get("test-c-runtime-host", [])
+        self.assertGreaterEqual(len(crt_deps), 18)
+        for obj in (
+            "stdlib.o",
+            "stdio.o",
+            "crt_start.o",
+            "stdlib_irqhook.o",
+            "stdio_irqhook.o",
+            "cxxabi_irqhook.o",
+            "math.o",
+            "time.o",
+            "fenv.o",
+            "wchar.o",
+            "mutex.o",
+        ):
+            self.assertIn(f"build/c-runtime-host/{obj}", prereqs)
+
+        # 7. test-python-host: 10 per-suite Make prerequisites
+        py_deps = prereqs.get("test-python-host", [])
+        self.assertGreaterEqual(len(py_deps), 10)
+        for dep in py_deps:
+            self.assertTrue(dep.startswith("test-python-host-"))
+
+        # Verify dry-run commands for Cargo target-dir isolation and CMake -j1
+        with tempfile.TemporaryDirectory(prefix="rustauto-dryrun-decomp-") as td:
+            ws = Path(td)
+            _prepare_mock_workspace(ws)
+            cargo_out = _run_make_dry_run(
+                ws,
+                ["test-cargo-example", "test-cargo-std-example", "test-cargo-c-ffi"],
+                extra_args=["-j4"],
+            )
+            self.assertIn(".target/$t", cargo_out)
+            cmake_out = _run_make_dry_run(ws, ["test-cmake-example"], extra_args=["-j4"])
+            self.assertIn("cmake --build build/cmake-demo/tc37x -j1", cmake_out)
+            self.assertNotIn("cmake --build build/cmake-demo/tc37x -j$", cmake_out)
+
+    def test_reproducibility_sha256_parallel_matches_serial(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rustauto-repro-par-") as td:
+            ws = Path(td)
+            _prepare_mock_workspace(ws)
+            fake_rustc = ws / "fake-rustc.sh"
+            _write_file(
+                fake_rustc,
+                (
+                    "#!/bin/sh\n"
+                    "out=''\n"
+                    "tgt=''\n"
+                    "opt=''\n"
+                    "while [ $# -gt 0 ]; do\n"
+                    "  case \"$1\" in\n"
+                    "    --target) tgt=\"$2\"; shift 2 ;;\n"
+                    "    -C) opt=\"$2\"; shift 2 ;;\n"
+                    "    -o) out=\"$2\"; shift 2 ;;\n"
+                    "    *) shift ;;\n"
+                    "  esac\n"
+                    "done\n"
+                    "printf '%s:%s\\n' \"$tgt\" \"$opt\" > \"$out\"\n"
+                ).encode("utf-8"),
+                executable=True,
+            )
+            old_ns = time.time_ns() - 3600 * 1_000_000_000
+            _set_tree_mtime(fake_rustc, old_ns)
+
+            outputs = {}
+            for jobs in (1, 4):
+                val_dir = ws / "build/validation"
+                if val_dir.exists():
+                    shutil.rmtree(val_dir)
+                proc = subprocess.run(
+                    [
+                        "make",
+                        f"-j{jobs}",
+                        f"RUSTC_STAGE1={fake_rustc}",
+                        "build/validation/reproducibility.sha256",
+                    ],
+                    cwd=ws,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                outputs[jobs] = (val_dir / "reproducibility.sha256").read_text(encoding="utf-8")
+
+            self.assertEqual(outputs[4], outputs[1])
+            lines = outputs[4].splitlines()
+            self.assertEqual(len(lines), 18)
+            expected_names = [
+                f"val_sem_{tgt}_O{opt}_a.o"
+                for tgt in SYSROOT_TARGETS
+                for opt in ("0", "2", "z")
+            ]
+            actual_names = [line.split()[-1] for line in lines]
+            self.assertEqual(actual_names, expected_names)
 
 
 if __name__ == "__main__":

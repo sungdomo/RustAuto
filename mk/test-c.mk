@@ -399,28 +399,38 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 	fi; \
 	echo "[cmake-validation] All CMake toolchain, staticlib, stack-check, and clang-tidy validation tests passed."
 
-test-cmake-example: install-toolchain test-cmake-validation ## Verify CMake cross-compilation example
+CMAKE_DEMO_SRCS := $(if $(wildcard examples/cmake-cpp-demo),$(shell find examples/cmake-cpp-demo/src examples/cmake-cpp-demo/CMakeLists.txt -type f 2>/dev/null))
+CMAKE_DEMO_SPECS := \
+	tc37x:tricore-rustauto.cmake:tc37x:eabi:0x100000 \
+	tc49x:tricore-rustauto.cmake:tc49x:eabi:0x80000 \
+	rh850g3m:rh850-rustauto.cmake:rh850g3m:eabi:0x101501 \
+	rh850g4mh:rh850-rustauto.cmake:rh850g4mh:eabi:0x301501 \
+	rh850g3m-ccrh:rh850-rustauto.cmake:rh850g3m:ccrh:0x101501 \
+	rh850g4mh-ccrh:rh850-rustauto.cmake:rh850g4mh:ccrh:0x301501
+
+CMAKE_DEMO_ELFS := $(foreach s,$(CMAKE_DEMO_SPECS),build/cmake-demo/$(firstword $(subst :, ,$(s)))/cmake_cpp_demo.elf)
+
+build/cmake-demo/host_dsp_c.o: $(wildcard examples/cmake-cpp-demo/src/dsp_c.c) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror -c examples/cmake-cpp-demo/src/dsp_c.c -o $@
+
+build/cmake-demo/host_demo: build/cmake-demo/host_dsp_c.o $(wildcard examples/cmake-cpp-demo/src/main.cpp) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CXX) -std=c++17 -O2 -Wall -Werror build/cmake-demo/host_dsp_c.o examples/cmake-cpp-demo/src/main.cpp -lm -o $@
+
+define CMAKE_DEMO_RULE
+build/cmake-demo/$(1)/cmake_cpp_demo.elf: $$(STAMP_DIR)/install-toolchain.stamp $$(CMAKE_DEMO_SRCS) $$(wildcard cmake/$(2)) $$(FORCE_PREREQ)
+	@rm -rf build/cmake-demo/$(1)
 	@mkdir -p build/cmake-demo
-	$(HOST_CC) -O2 -Wall -Werror -c examples/cmake-cpp-demo/src/dsp_c.c -o build/cmake-demo/host_dsp_c.o
-	$(HOST_CXX) -std=c++17 -O2 -Wall -Werror build/cmake-demo/host_dsp_c.o examples/cmake-cpp-demo/src/main.cpp -lm -o build/cmake-demo/host_demo
-	@set -e; \
-	for spec in \
-		"tricore-rustauto.cmake:tc37x:eabi:0x100000" \
-		"tricore-rustauto.cmake:tc49x:eabi:0x80000" \
-		"rh850-rustauto.cmake:rh850g3m:eabi:0x101501" \
-		"rh850-rustauto.cmake:rh850g4mh:eabi:0x301501" \
-		"rh850-rustauto.cmake:rh850g3m:ccrh:0x101501" \
-		"rh850-rustauto.cmake:rh850g4mh:ccrh:0x301501"; do \
-		old_ifs="$$IFS"; IFS=:; set -- $$spec; IFS="$$old_ifs"; \
-		tc="$$1"; cpu="$$2"; abi="$$3"; ef="$$4"; \
-		if [ "$$abi" = "eabi" ]; then bdir="build/cmake-demo/$$cpu"; else bdir="build/cmake-demo/$$cpu-$$abi"; fi; \
-		rm -rf "$$bdir"; \
-		cmake -S examples/cmake-cpp-demo -B "$$bdir" -DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" -DRUSTAUTO_CPU="$$cpu" -DRUSTAUTO_ABI="$$abi" -DCMAKE_BUILD_TYPE=Release >/dev/null; \
-		cmake --build "$$bdir" -j$$(nproc) >/dev/null; \
-		readelf -h "$$bdir/cmake_cpp_demo.elf" | grep -q "$$ef"; \
-		$(LLVM_DWARFDUMP) --verify "$$bdir/cmake_cpp_demo.elf"; \
-		echo "[cmake-demo] $$cpu ($$abi, $$ef) built + DWARF OK"; \
-	done
+	cmake -S examples/cmake-cpp-demo -B build/cmake-demo/$(1) -DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$(2)" -DRUSTAUTO_CPU="$(3)" -DRUSTAUTO_ABI="$(4)" -DCMAKE_BUILD_TYPE=Release >/dev/null
+	cmake --build build/cmake-demo/$(1) -j1 >/dev/null
+	readelf -h $$@ | grep -q "$(5)"
+	$$(LLVM_DWARFDUMP) --verify $$@
+	@echo "[cmake-demo] $(3) ($(4), $(5)) built + DWARF OK"
+endef
+$(foreach s,$(CMAKE_DEMO_SPECS),$(eval $(call CMAKE_DEMO_RULE,$(word 1,$(subst :, ,$(s))),$(word 2,$(subst :, ,$(s))),$(word 3,$(subst :, ,$(s))),$(word 4,$(subst :, ,$(s))),$(word 5,$(subst :, ,$(s))))))
+
+test-cmake-example: install-toolchain test-cmake-validation build/cmake-demo/host_demo $(CMAKE_DEMO_ELFS) ## Verify CMake cross-compilation example
 	python3 scripts/run-qemu-check.py "build/cmake-demo/tc37x/cmake_cpp_demo.elf=@exit:build/cmake-demo/host_demo:CMake demo"
 
 test-lto: test-link install-toolchain build/bsp/tricore_start_qemu.o build/bsp/rh850_start.o ## Verify Full LTO, ThinLTO, and cross-lang ThinLTO
