@@ -20,17 +20,20 @@ typedef struct {
   HostRttUp aDown[1];
 } HostRttCb;
 
+typedef struct _rustauto_file RaFile;
 extern HostRttCb _SEGGER_RTT;
+extern RaFile *const ra_stdin;
 extern int ra_printf(const char *fmt, ...);
 extern int ra_puts(const char *s);
 extern int ra_getchar(void);
+extern char *ra_fgets(char *buf, int size, RaFile *stream);
 extern size_t _rustauto_write(const char *buf, size_t len);
 extern size_t _rustauto_read(char *buf, size_t len);
 
 static char g_custom_buf[128];
 static size_t g_custom_len = 0;
 
-static const char g_custom_in[] = "XYZ";
+static const char *g_custom_in = "XYZ";
 static size_t g_custom_in_pos = 0;
 
 /* Strong user override must replace weak RTT _rustauto_putc cleanly. */
@@ -73,6 +76,26 @@ int main(void) {
   assert(memcmp(in_buf, "YZ", 2u) == 0);
   assert(ra_getchar() == EOF);
   assert(_SEGGER_RTT.aDown[0].RdOff == 0u);
+
+  /* ra_fgets must also route through strong _rustauto_getc without touching aDown[0]. */
+  _SEGGER_RTT.aDown[0].pBuffer[0] = 'R';
+  _SEGGER_RTT.aDown[0].pBuffer[1] = 'T';
+  _SEGGER_RTT.aDown[0].pBuffer[2] = '\n';
+  _SEGGER_RTT.aDown[0].RdOff = 0u;
+  _SEGGER_RTT.aDown[0].WrOff = 3u;
+
+  g_custom_in = "line1\nline2tail";
+  g_custom_in_pos = 0u;
+  char line_buf[16] = {0};
+  assert(ra_fgets(line_buf, (int)sizeof(line_buf), ra_stdin) == line_buf);
+  assert(strcmp(line_buf, "line1\n") == 0);
+  assert(ra_fgets(line_buf, 6, ra_stdin) == line_buf);
+  assert(strcmp(line_buf, "line2") == 0);
+  assert(ra_fgets(line_buf, (int)sizeof(line_buf), ra_stdin) == line_buf);
+  assert(strcmp(line_buf, "tail") == 0);
+  assert(ra_fgets(line_buf, (int)sizeof(line_buf), ra_stdin) == NULL);
+  assert(_SEGGER_RTT.aDown[0].RdOff == 0u);
+  assert(_SEGGER_RTT.aDown[0].WrOff == 3u);
 
   printf("stdio_rtt_override_test: PASS\n");
   return 0;

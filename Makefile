@@ -151,7 +151,16 @@ test-c-runtime-host: ## Build and run host C runtime allocator and RTT console t
 		-D__assert_fail=ra_assert_fail -D__errno_location=ra_errno_location \
 		-D__rustauto_crt_start=ra_crt_start \
 		-c runtime/c/src/crt_start.c -o build/c-runtime-host/crt_start.o
-	$(HOST_CC) -O2 -Wall -Werror -pthread tests/runtime/stdio_rtt_test.c build/c-runtime-host/stdio.o build/c-runtime-host/crt_start.o -lm -o build/c-runtime-host/stdio_rtt_test
+	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
+		-DRUSTAUTO_LOCK_TEST_HOOKS \
+		-Dvsnprintf=ra_vsnprintf -Dsnprintf=ra_snprintf -Dvsprintf=ra_vsprintf -Dsprintf=ra_sprintf \
+		-Dvprintf=ra_vprintf -Dprintf=ra_printf -Dvfprintf=ra_vfprintf -Dfprintf=ra_fprintf \
+		-Dputchar=ra_putchar -Dputs=ra_puts -Dfputc=ra_fputc -Dfputs=ra_fputs \
+		-Dfwrite=ra_fwrite -Dfread=ra_fread -Dfflush=ra_fflush \
+		-Dgetchar=ra_getchar -Dfgets=ra_fgets -Dstdin=ra_stdin -Dstdout=ra_stdout -Dstderr=ra_stderr \
+		-Dvsscanf=ra_vsscanf -Dsscanf=ra_sscanf \
+		-c runtime/c/src/stdio.c -o build/c-runtime-host/stdio_irqhook.o
+	$(HOST_CC) -O2 -Wall -Werror -pthread tests/runtime/stdio_rtt_test.c build/c-runtime-host/stdio_irqhook.o build/c-runtime-host/crt_start.o -lm -o build/c-runtime-host/stdio_rtt_test
 	build/c-runtime-host/stdio_rtt_test
 	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdio_rtt_override_test.c build/c-runtime-host/stdio.o -lm -o build/c-runtime-host/stdio_rtt_override_test
 	build/c-runtime-host/stdio_rtt_override_test
@@ -166,15 +175,6 @@ test-c-runtime-host: ## Build and run host C runtime allocator and RTT console t
 		-Datoi=ra_atoi -Datol=ra_atol -Dabs=ra_abs -Dlabs=ra_labs -Dllabs=ra_llabs \
 		-Ddiv=ra_div -Dldiv=ra_ldiv -Dlldiv=ra_lldiv \
 		-c runtime/c/src/stdlib.c -o build/c-runtime-host/stdlib_irqhook.o
-	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
-		-DRUSTAUTO_LOCK_TEST_HOOKS \
-		-Dvsnprintf=ra_vsnprintf -Dsnprintf=ra_snprintf -Dvsprintf=ra_vsprintf -Dsprintf=ra_sprintf \
-		-Dvprintf=ra_vprintf -Dprintf=ra_printf -Dvfprintf=ra_vfprintf -Dfprintf=ra_fprintf \
-		-Dputchar=ra_putchar -Dputs=ra_puts -Dfputc=ra_fputc -Dfputs=ra_fputs \
-		-Dfwrite=ra_fwrite -Dfread=ra_fread -Dfflush=ra_fflush \
-		-Dgetchar=ra_getchar -Dfgets=ra_fgets -Dstdin=ra_stdin -Dstdout=ra_stdout -Dstderr=ra_stderr \
-		-Dvsscanf=ra_vsscanf -Dsscanf=ra_sscanf \
-		-c runtime/c/src/stdio.c -o build/c-runtime-host/stdio_irqhook.o
 	$(HOST_CXX) -std=c++17 -O2 -ffreestanding -fno-builtin -fno-exceptions -frtti -nostdlibinc \
 		-I runtime/c/include/c++/v1 -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-DRUSTAUTO_LOCK_TEST_HOOKS \

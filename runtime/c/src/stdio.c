@@ -1315,7 +1315,8 @@ _Static_assert(sizeof(SEGGER_RTT_CB) == 72u, "SEGGER_RTT_CB must be 72 bytes on 
 
 static char g_rtt_up_buf[RUSTAUTO_RTT_BUFFER_SIZE];
 static char g_rtt_down_buf[RUSTAUTO_RTT_DOWN_BUFFER_SIZE];
-static rustauto_spinlock_t g_rtt_lock = RUSTAUTO_SPINLOCK_INIT;
+static rustauto_spinlock_t g_rtt_up_lock = RUSTAUTO_SPINLOCK_INIT;
+static rustauto_spinlock_t g_rtt_down_lock = RUSTAUTO_SPINLOCK_INIT;
 volatile uint32_t _rustauto_rtt_dropped = 0u;
 
 SEGGER_RTT_CB _SEGGER_RTT = {
@@ -1346,7 +1347,7 @@ SEGGER_RTT_CB _SEGGER_RTT = {
 
 static int rtt_putc_default(int c) {
   unsigned char byte = (unsigned char)(c & 0xFF);
-  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_rtt_lock);
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_rtt_up_lock);
 
   SEGGER_RTT_BUFFER_UP *up = &_SEGGER_RTT.aUp[0];
   uint32_t size = up->SizeOfBuffer;
@@ -1372,7 +1373,7 @@ static int rtt_putc_default(int c) {
     }
   }
 
-  rustauto_spin_unlock_irqrestore(&g_rtt_lock, irq_state);
+  rustauto_spin_unlock_irqrestore(&g_rtt_up_lock, irq_state);
   return (int)byte;
 }
 
@@ -1398,7 +1399,7 @@ __attribute__((weak)) size_t _rustauto_write(const char *buf, size_t len) {
     return len;
   }
 
-  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_rtt_lock);
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_rtt_up_lock);
 
   SEGGER_RTT_BUFFER_UP *up = &_SEGGER_RTT.aUp[0];
   uint32_t size = up->SizeOfBuffer;
@@ -1434,7 +1435,7 @@ __attribute__((weak)) size_t _rustauto_write(const char *buf, size_t len) {
     }
   }
 
-  rustauto_spin_unlock_irqrestore(&g_rtt_lock, irq_state);
+  rustauto_spin_unlock_irqrestore(&g_rtt_up_lock, irq_state);
   return len;
 }
 
@@ -1463,7 +1464,7 @@ int puts(const char *s) {
 
 static int rtt_getc_default(void) {
   int result = EOF;
-  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_rtt_lock);
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_rtt_down_lock);
 
   SEGGER_RTT_BUFFER_DOWN *down = &_SEGGER_RTT.aDown[0];
   uint32_t size = down->SizeOfBuffer;
@@ -1483,7 +1484,7 @@ static int rtt_getc_default(void) {
     }
   }
 
-  rustauto_spin_unlock_irqrestore(&g_rtt_lock, irq_state);
+  rustauto_spin_unlock_irqrestore(&g_rtt_down_lock, irq_state);
   return result;
 }
 
@@ -1513,7 +1514,7 @@ __attribute__((weak)) size_t _rustauto_read(char *buf, size_t len) {
   }
 
   size_t read_count = 0u;
-  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_rtt_lock);
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_rtt_down_lock);
 
   SEGGER_RTT_BUFFER_DOWN *down = &_SEGGER_RTT.aDown[0];
   uint32_t size = down->SizeOfBuffer;
@@ -1542,7 +1543,7 @@ __attribute__((weak)) size_t _rustauto_read(char *buf, size_t len) {
     }
   }
 
-  rustauto_spin_unlock_irqrestore(&g_rtt_lock, irq_state);
+  rustauto_spin_unlock_irqrestore(&g_rtt_down_lock, irq_state);
   return read_count;
 }
 
@@ -1612,17 +1613,66 @@ char *fgets(char *buf, int size, FILE *stream) {
     return buf;
   }
 
-  int i = 0;
-  while (i + 1 < size) {
-    int ch = _rustauto_getc();
-    if (ch == EOF)
-      break;
-    buf[i++] = (char)(unsigned char)ch;
-    if (ch == '\n')
-      break;
+  if (rustauto_getc_is_overridden()) {
+    int i = 0;
+    while (i + 1 < size) {
+      int ch = _rustauto_getc();
+      if (ch == EOF)
+        break;
+      buf[i++] = (char)(unsigned char)ch;
+      if (ch == '\n')
+        break;
+    }
+    if (i == 0)
+      return NULL;
+    buf[i] = '\0';
+    return buf;
   }
-  if (i == 0)
+
+  uint32_t max_bytes = (uint32_t)(size - 1);
+  uint32_t copied = 0u;
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_rtt_down_lock);
+
+  SEGGER_RTT_BUFFER_DOWN *down = &_SEGGER_RTT.aDown[0];
+  uint32_t buf_size = down->SizeOfBuffer;
+  if (buf_size > 1u && down->pBuffer != NULL) {
+    uint32_t wr = __atomic_load_n(&down->WrOff, __ATOMIC_ACQUIRE);
+    uint32_t rd = __atomic_load_n(&down->RdOff, __ATOMIC_RELAXED);
+    if (rd >= buf_size)
+      rd = 0u;
+    if (wr < buf_size && rd != wr) {
+      uint32_t avail = (wr >= rd) ? (wr - rd) : (buf_size - rd + wr);
+      uint32_t limit = (max_bytes < avail) ? max_bytes : avail;
+      uint32_t tail = buf_size - rd;
+      uint32_t first = (limit < tail) ? limit : tail;
+      const char *seg1 = down->pBuffer + rd;
+      const char *nl = (const char *)memchr(seg1, '\n', first);
+      if (nl != NULL) {
+        copied = (uint32_t)(nl - seg1) + 1u;
+        memcpy(buf, seg1, copied);
+      } else {
+        memcpy(buf, seg1, first);
+        copied = first;
+        uint32_t rem = limit - first;
+        if (rem > 0u) {
+          const char *seg2 = down->pBuffer;
+          nl = (const char *)memchr(seg2, '\n', rem);
+          uint32_t second = (nl != NULL) ? ((uint32_t)(nl - seg2) + 1u) : rem;
+          memcpy(buf + first, seg2, second);
+          copied += second;
+        }
+      }
+
+      uint32_t new_rd = rd + copied;
+      if (new_rd >= buf_size)
+        new_rd -= buf_size;
+      __atomic_store_n(&down->RdOff, new_rd, __ATOMIC_RELEASE);
+    }
+  }
+
+  rustauto_spin_unlock_irqrestore(&g_rtt_down_lock, irq_state);
+  if (copied == 0u)
     return NULL;
-  buf[i] = '\0';
+  buf[copied] = '\0';
   return buf;
 }

@@ -58,6 +58,19 @@ void (*__fini_array_end[1])(void) = {0};
 static jmp_buf g_abort_jmp;
 static int g_abort_called = 0;
 
+static volatile uint32_t g_irq_save_count = 0u;
+static volatile uint32_t g_irq_restore_count = 0u;
+
+uint32_t rustauto_test_irq_disable_save(void) {
+  __atomic_fetch_add(&g_irq_save_count, 1u, __ATOMIC_RELAXED);
+  return 1u;
+}
+
+void rustauto_test_irq_restore(uint32_t state) {
+  (void)state;
+  __atomic_fetch_add(&g_irq_restore_count, 1u, __ATOMIC_RELAXED);
+}
+
 void ra_abort(void) {
   g_abort_called = 1;
   longjmp(g_abort_jmp, 1);
@@ -503,6 +516,186 @@ static void test_standard_streams_io(void) {
   assert(ra_fread(rbuf, SIZE_MAX, 2u, ra_stdin) == 0u);
 }
 
+static void test_fgets_wraparound_and_lock_count(void) {
+  HostRttUp *down = &_SEGGER_RTT.aDown[0];
+  const uint32_t size = down->SizeOfBuffer;
+  char buf[300];
+
+  /* 1. Wraparound line with newline in the second segment (split across wrap). */
+  down->RdOff = size - 5u;
+  down->WrOff = size - 5u;
+  const char *wrapped = "ABCDE12345\nTAIL";
+  assert(feed_rtt_down(wrapped, strlen(wrapped)) == strlen(wrapped));
+  assert(down->WrOff == strlen(wrapped) - 5u);
+
+  uint32_t s0 = __atomic_load_n(&g_irq_save_count, __ATOMIC_RELAXED);
+  uint32_t r0 = __atomic_load_n(&g_irq_restore_count, __ATOMIC_RELAXED);
+  assert(ra_fgets(buf, (int)sizeof(buf), ra_stdin) == buf);
+  uint32_t s1 = __atomic_load_n(&g_irq_save_count, __ATOMIC_RELAXED);
+  uint32_t r1 = __atomic_load_n(&g_irq_restore_count, __ATOMIC_RELAXED);
+  assert(strcmp(buf, "ABCDE12345\n") == 0);
+  assert(down->RdOff == 6u);
+  assert(s1 - s0 == 1u);
+  assert(r1 - r0 == 1u);
+
+  /* Remaining "TAIL" without newline. */
+  s0 = __atomic_load_n(&g_irq_save_count, __ATOMIC_RELAXED);
+  r0 = __atomic_load_n(&g_irq_restore_count, __ATOMIC_RELAXED);
+  assert(ra_fgets(buf, (int)sizeof(buf), ra_stdin) == buf);
+  s1 = __atomic_load_n(&g_irq_save_count, __ATOMIC_RELAXED);
+  r1 = __atomic_load_n(&g_irq_restore_count, __ATOMIC_RELAXED);
+  assert(strcmp(buf, "TAIL") == 0);
+  assert(down->RdOff == down->WrOff);
+  assert(s1 - s0 == 1u);
+  assert(r1 - r0 == 1u);
+
+  /* 2. Newline at exact wrap boundary (first byte of segment 2, index 0). */
+  down->RdOff = size - 4u;
+  down->WrOff = size - 4u;
+  assert(feed_rtt_down("WXYZ\nNEXT", 9u) == 9u);
+  assert(ra_fgets(buf, (int)sizeof(buf), ra_stdin) == buf);
+  assert(strcmp(buf, "WXYZ\n") == 0);
+  assert(down->RdOff == 1u);
+  assert(ra_fgets(buf, (int)sizeof(buf), ra_stdin) == buf);
+  assert(strcmp(buf, "NEXT") == 0);
+  assert(down->RdOff == 5u);
+
+  /* 3. Newline at exact end of segment 1 (index size - 1). */
+  down->RdOff = size - 4u;
+  down->WrOff = size - 4u;
+  assert(feed_rtt_down("123\nAFTER", 9u) == 9u);
+  assert(ra_fgets(buf, (int)sizeof(buf), ra_stdin) == buf);
+  assert(strcmp(buf, "123\n") == 0);
+  assert(down->RdOff == 0u);
+  assert(ra_fgets(buf, (int)sizeof(buf), ra_stdin) == buf);
+  assert(strcmp(buf, "AFTER") == 0);
+  assert(down->RdOff == 5u);
+
+  /* 4. Wraparound truncation at size - 1 before newline. */
+  down->RdOff = size - 3u;
+  down->WrOff = size - 3u;
+  assert(feed_rtt_down("abcdefghi\n", 10u) == 10u);
+  assert(ra_fgets(buf, 6, ra_stdin) == buf);
+  assert(strcmp(buf, "abcde") == 0);
+  assert(down->RdOff == 2u);
+  assert(ra_fgets(buf, (int)sizeof(buf), ra_stdin) == buf);
+  assert(strcmp(buf, "fghi\n") == 0);
+  assert(down->RdOff == 7u);
+
+  /* 5. Long wraparound line (200 bytes) still uses exactly 1 lock cycle. */
+  down->RdOff = size - 77u;
+  down->WrOff = size - 77u;
+  char long_line[201];
+  for (size_t i = 0u; i < 199u; ++i)
+    long_line[i] = (char)('a' + (i % 26u));
+  long_line[199] = '\n';
+  long_line[200] = '\0';
+  assert(feed_rtt_down(long_line, 200u) == 200u);
+  s0 = __atomic_load_n(&g_irq_save_count, __ATOMIC_RELAXED);
+  r0 = __atomic_load_n(&g_irq_restore_count, __ATOMIC_RELAXED);
+  assert(ra_fgets(buf, (int)sizeof(buf), ra_stdin) == buf);
+  s1 = __atomic_load_n(&g_irq_save_count, __ATOMIC_RELAXED);
+  r1 = __atomic_load_n(&g_irq_restore_count, __ATOMIC_RELAXED);
+  assert(strcmp(buf, long_line) == 0);
+  assert(s1 - s0 == 1u);
+  assert(r1 - r0 == 1u);
+
+  /* 6. Embedded NUL bytes before '\n' are preserved. */
+  down->RdOff = size - 2u;
+  down->WrOff = size - 2u;
+  const char nul_data[8] = {'A', '\0', 'B', '\0', 'C', '\n', 'D', 'E'};
+  assert(feed_rtt_down(nul_data, sizeof(nul_data)) == sizeof(nul_data));
+  memset(buf, 0x55, sizeof(buf));
+  assert(ra_fgets(buf, (int)sizeof(buf), ra_stdin) == buf);
+  assert(memcmp(buf, nul_data, 6u) == 0);
+  assert(buf[6] == '\0');
+  assert(ra_fgets(buf, (int)sizeof(buf), ra_stdin) == buf);
+  assert(strcmp(buf, "DE") == 0);
+
+  /* 7. Invalid arguments / size == 1 perform 0 lock cycles; corrupted WrOff returns NULL. */
+  s0 = __atomic_load_n(&g_irq_save_count, __ATOMIC_RELAXED);
+  r0 = __atomic_load_n(&g_irq_restore_count, __ATOMIC_RELAXED);
+  assert(ra_fgets(NULL, 16, ra_stdin) == NULL);
+  assert(ra_fgets(buf, 0, ra_stdin) == NULL);
+  assert(ra_fgets(buf, -5, ra_stdin) == NULL);
+  assert(ra_fgets(buf, 16, ra_stdout) == NULL);
+  assert(ra_fgets(buf, 16, ra_stderr) == NULL);
+  assert(ra_fgets(buf, 1, ra_stdin) == buf);
+  assert(buf[0] == '\0');
+  assert(__atomic_load_n(&g_irq_save_count, __ATOMIC_RELAXED) == s0);
+  assert(__atomic_load_n(&g_irq_restore_count, __ATOMIC_RELAXED) == r0);
+
+  down->RdOff = 0u;
+  down->WrOff = size + 3u;
+  assert(ra_fgets(buf, (int)sizeof(buf), ra_stdin) == NULL);
+  assert(down->WrOff == size + 3u);
+  assert(down->RdOff == 0u);
+  down->WrOff = 0u;
+}
+
+typedef struct {
+  volatile uint32_t stop;
+  volatile uint32_t tx_calls;
+} TxRxConcState;
+
+static void *tx_background_writer(void *arg) {
+  TxRxConcState *st = (TxRxConcState *)arg;
+  char msg[64];
+  memset(msg, 'T', sizeof(msg));
+  while (__atomic_load_n(&st->stop, __ATOMIC_ACQUIRE) == 0u) {
+    assert(_rustauto_write(msg, sizeof(msg)) == sizeof(msg));
+    __atomic_fetch_add(&st->tx_calls, 1u, __ATOMIC_RELAXED);
+  }
+  return NULL;
+}
+
+static void test_concurrent_tx_rx_execution(void) {
+  HostRttUp *down = &_SEGGER_RTT.aDown[0];
+  const uint32_t size = down->SizeOfBuffer;
+  reset_rtt_state(0u, 0u);
+  down->RdOff = 0u;
+  down->WrOff = 0u;
+
+  TxRxConcState st = {0u, 0u};
+  pthread_t tx_thread;
+  assert(pthread_create(&tx_thread, NULL, tx_background_writer, &st) == 0);
+
+  /* Wait until TX thread is actively writing. */
+  while (__atomic_load_n(&st.tx_calls, __ATOMIC_RELAXED) == 0u) {
+  }
+
+  char expected[129];
+  char got[160];
+  for (uint32_t round = 0u; round < 300u; ++round) {
+    uint32_t start_off = (round * 37u) % size;
+    down->RdOff = start_off;
+    down->WrOff = start_off;
+
+    size_t len = 32u + (round % 96u);
+    for (size_t i = 0u; i + 1u < len; ++i)
+      expected[i] = (char)('A' + ((round + i) % 26u));
+    expected[len - 1u] = '\n';
+    expected[len] = '\0';
+
+    assert(feed_rtt_down(expected, len) == len);
+    assert(ra_fgets(got, (int)sizeof(got), ra_stdin) == got);
+    assert(strcmp(got, expected) == 0);
+    assert(down->RdOff == down->WrOff);
+
+    /* Also exercise _rustauto_read and _rustauto_getc under TX load. */
+    assert(feed_rtt_down("RX12", 4u) == 4u);
+    assert(_rustauto_read(got, 3u) == 3u);
+    assert(memcmp(got, "RX1", 3u) == 0);
+    assert(_rustauto_getc() == '2');
+    assert(_rustauto_getc() == EOF);
+  }
+
+  __atomic_store_n(&st.stop, 1u, __ATOMIC_RELEASE);
+  assert(pthread_join(tx_thread, NULL) == 0);
+  assert(__atomic_load_n(&st.tx_calls, __ATOMIC_RELAXED) > 0u);
+  reset_rtt_state(0u, 0u);
+}
+
 int main(void) {
   test_rtt_header_and_printf();
   test_rtt_nonblocking_skip_on_full();
@@ -512,6 +705,8 @@ int main(void) {
   test_rustauto_write_concurrent_chunk_integrity();
   test_rtt_down_getc_read_and_fgets();
   test_standard_streams_io();
+  test_fgets_wraparound_and_lock_count();
+  test_concurrent_tx_rx_execution();
   printf("stdio_rtt_test: PASS\n");
   return 0;
 }
