@@ -107,7 +107,43 @@ int main(void) {
   feraiseexcept(FE_INEXACT);
   if ((fetestexcept(FE_INEXACT) & FE_INEXACT) == 0)
     return 6;
-  fesetenv(&env);
+  if (fesetround(FE_DOWNWARD) != 0 || fegetround() != FE_DOWNWARD)
+    return 6;
+  if (fesetround(FE_UPWARD) != 0 || fegetround() != FE_UPWARD)
+    return 6;
+  if (fesetround(FE_TOWARDZERO) != 0 || fegetround() != FE_TOWARDZERO)
+    return 6;
+#if defined(__RH850__) && defined(__RH850_FPU__)
+  /* Verify hardware FPU rounding mode affects arithmetic results on RH850. */
+  volatile float fe_a = 1.0f;
+  volatile float fe_b = 3.0f;
+  volatile float fe_neg_a = -1.0f;
+  if (fesetround(FE_DOWNWARD) != 0 || fegetround() != FE_DOWNWARD)
+    return 6;
+  volatile float q_down = fe_a / fe_b;
+  if (fesetround(FE_UPWARD) != 0 || fegetround() != FE_UPWARD)
+    return 6;
+  volatile float q_up = fe_a / fe_b;
+  if (!(q_down < q_up))
+    return 6;
+  if (fesetround(FE_TOWARDZERO) != 0 || fegetround() != FE_TOWARDZERO)
+    return 6;
+  volatile float q_neg_tz = fe_neg_a / fe_b;
+  if (fesetround(FE_DOWNWARD) != 0)
+    return 6;
+  volatile float q_neg_dn = fe_neg_a / fe_b;
+  if (!(q_neg_dn < q_neg_tz))
+    return 6;
+  /* Verify real hardware FPU fault (division by zero) appears in fetestexcept. */
+  feclearexcept(FE_ALL_EXCEPT);
+  volatile float fe_zero = 0.0f;
+  volatile float fe_inf = fe_a / fe_zero;
+  (void)fe_inf;
+  if ((fetestexcept(FE_DIVBYZERO) & FE_DIVBYZERO) == 0)
+    return 6;
+#endif
+  if (fesetenv(&env) != 0)
+    return 6;
 
   wchar_t wbuf[8];
   wmemset(wbuf, (wchar_t)'X', 4u);

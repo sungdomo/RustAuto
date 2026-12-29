@@ -192,14 +192,32 @@ int main(void) {
   /* <fenv.h> */
   if (fegetround() != FE_TONEAREST)
     return fail(6);
+  if (fesetround(FE_DOWNWARD) != 0 || fegetround() != FE_DOWNWARD)
+    return fail(17);
+  if (fesetround(FE_UPWARD) != 0 || fegetround() != FE_UPWARD)
+    return fail(18);
   if (fesetround(FE_TOWARDZERO) != 0 || fegetround() != FE_TOWARDZERO)
     return fail(7);
-  if (fesetround(999) == 0)
+  if (fesetround(999) == 0 || fegetround() != FE_TOWARDZERO)
     return fail(8);
   feclearexcept((int)FE_ALL_EXCEPT);
   feraiseexcept((int)(FE_INVALID | FE_OVERFLOW));
   if (fetestexcept((int)FE_ALL_EXCEPT) != (int)(FE_INVALID | FE_OVERFLOW))
     return fail(9);
+  fexcept_t saved_flags = 0u;
+  if (fegetexceptflag(&saved_flags, (int)FE_ALL_EXCEPT) != 0 ||
+      saved_flags != (fexcept_t)(FE_INVALID | FE_OVERFLOW))
+    return fail(19);
+  feclearexcept((int)FE_INVALID);
+  if (fetestexcept((int)FE_ALL_EXCEPT) != (int)FE_OVERFLOW)
+    return fail(20);
+  feraiseexcept((int)(FE_DIVBYZERO | FE_UNDERFLOW | FE_INEXACT));
+  if (fetestexcept((int)FE_ALL_EXCEPT) !=
+      (int)(FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW | FE_INEXACT))
+    return fail(21);
+  if (fesetexceptflag(&saved_flags, (int)FE_ALL_EXCEPT) != 0 ||
+      fetestexcept((int)FE_ALL_EXCEPT) != (int)(FE_INVALID | FE_OVERFLOW))
+    return fail(22);
   fenv_t saved;
   if (feholdexcept(&saved) != 0 || fetestexcept((int)FE_ALL_EXCEPT) != 0)
     return fail(10);
@@ -207,6 +225,37 @@ int main(void) {
     return fail(11);
   if (feupdateenv(&saved) != 0 || fegetround() != FE_TOWARDZERO)
     return fail(12);
+#if defined(__RH850__) && defined(__RH850_FPU__)
+  {
+    volatile float a = 1.0f;
+    volatile float b = 3.0f;
+    volatile float neg_a = -1.0f;
+    if (fesetround(FE_DOWNWARD) != 0)
+      return fail(23);
+    volatile float q_down = a / b;
+    if (fesetround(FE_UPWARD) != 0)
+      return fail(24);
+    volatile float q_up = a / b;
+    if (!(q_down < q_up))
+      return fail(25);
+    if (fesetround(FE_TOWARDZERO) != 0)
+      return fail(26);
+    volatile float q_neg_tz = neg_a / b;
+    if (fesetround(FE_DOWNWARD) != 0)
+      return fail(27);
+    volatile float q_neg_dn = neg_a / b;
+    if (!(q_neg_dn < q_neg_tz))
+      return fail(28);
+    feclearexcept((int)FE_ALL_EXCEPT);
+    volatile float zero = 0.0f;
+    volatile float inf = a / zero;
+    (void)inf;
+    if ((fetestexcept((int)FE_DIVBYZERO) & (int)FE_DIVBYZERO) == 0)
+      return fail(29);
+  }
+#endif
+  if (fesetenv(FE_DFL_ENV) != 0)
+    return fail(30);
 
   /* <wchar.h> */
   wchar_t wbuf[16];
