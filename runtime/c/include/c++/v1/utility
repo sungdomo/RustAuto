@@ -35,6 +35,10 @@ constexpr T exchange(T &obj, U &&new_val) {
   return old;
 }
 
+namespace detail {
+struct pair_key_args_tag {};
+} // namespace detail
+
 template <typename T1, typename T2>
 struct pair {
   using first_type = T1;
@@ -45,6 +49,9 @@ struct pair {
   constexpr pair(const T1 &a, const T2 &b) : first(a), second(b) {}
   template <typename U1, typename U2>
   constexpr pair(U1 &&a, U2 &&b) : first(std::forward<U1>(a)), second(std::forward<U2>(b)) {}
+  template <typename KArg, typename... VArgs>
+  constexpr pair(detail::pair_key_args_tag, KArg &&k, VArgs &&...vargs)
+      : first(std::forward<KArg>(k)), second(std::forward<VArgs>(vargs)...) {}
   template <typename U1, typename U2>
   constexpr pair(const pair<U1, U2> &other) : first(other.first), second(other.second) {}
   template <typename U1, typename U2>

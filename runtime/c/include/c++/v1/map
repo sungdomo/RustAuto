@@ -6,6 +6,7 @@
 #include <exception>
 #include <functional>
 #include <initializer_list>
+#include <type_traits>
 #include <utility>
 
 namespace std {
@@ -27,6 +28,30 @@ private:
 public:
   using iterator = typename tree_type::iterator;
   using const_iterator = typename tree_type::const_iterator;
+
+private:
+  template <typename U>
+  struct is_key_pair : false_type {};
+  template <typename K, typename V>
+  struct is_key_pair<pair<K, V>> : is_same<remove_cv_t<K>, Key> {};
+
+  template <typename K, typename V, enable_if_t<is_same_v<remove_cvref_t<K>, Key>, int> = 0>
+  pair<iterator, bool> emplace_dispatch(int, K &&k, V &&v) {
+    return tree_.emplace_with_key(k, detail::pair_key_args_tag{}, std::forward<K>(k),
+                                  std::forward<V>(v));
+  }
+
+  template <typename P, enable_if_t<is_key_pair<remove_cvref_t<P>>::value, int> = 0>
+  pair<iterator, bool> emplace_dispatch(int, P &&p) {
+    return tree_.emplace_with_key(p.first, std::forward<P>(p));
+  }
+
+  template <typename... Args>
+  pair<iterator, bool> emplace_dispatch(long, Args &&...args) {
+    return tree_.emplace(std::forward<Args>(args)...);
+  }
+
+public:
 
   map() = default;
 
@@ -54,28 +79,44 @@ public:
 
   template <typename... Args>
   pair<iterator, bool> emplace(Args &&...args) {
-    return tree_.emplace(std::forward<Args>(args)...);
+    return emplace_dispatch(0, std::forward<Args>(args)...);
   }
 
-  pair<iterator, bool> insert(const value_type &val) { return emplace(val); }
-  pair<iterator, bool> insert(value_type &&val) { return emplace(std::move(val)); }
+  template <typename... Args>
+  pair<iterator, bool> try_emplace(const Key &k, Args &&...args) {
+    return tree_.emplace_with_key(k, detail::pair_key_args_tag{}, k,
+                                  std::forward<Args>(args)...);
+  }
+
+  template <typename... Args>
+  pair<iterator, bool> try_emplace(Key &&k, Args &&...args) {
+    return tree_.emplace_with_key(k, detail::pair_key_args_tag{}, std::move(k),
+                                  std::forward<Args>(args)...);
+  }
+
+  pair<iterator, bool> insert(const value_type &val) { return try_emplace(val.first, val.second); }
+  pair<iterator, bool> insert(value_type &&val) {
+    return try_emplace(val.first, std::move(val.second));
+  }
 
   template <typename M>
   pair<iterator, bool> insert_or_assign(const Key &k, M &&obj) {
-    iterator existing = tree_.find(k);
-    if (existing != tree_.end()) {
-      existing->second = std::forward<M>(obj);
-      return {existing, false};
-    }
-    return emplace(k, std::forward<M>(obj));
+    auto res = try_emplace(k, std::forward<M>(obj));
+    if (!res.second)
+      res.first->second = std::forward<M>(obj);
+    return res;
   }
 
-  T &operator[](const Key &k) {
-    iterator it = tree_.find(k);
-    if (it != tree_.end())
-      return it->second;
-    return emplace(k, T()).first->second;
+  template <typename M>
+  pair<iterator, bool> insert_or_assign(Key &&k, M &&obj) {
+    auto res = try_emplace(std::move(k), std::forward<M>(obj));
+    if (!res.second)
+      res.first->second = std::forward<M>(obj);
+    return res;
   }
+
+  T &operator[](const Key &k) { return try_emplace(k).first->second; }
+  T &operator[](Key &&k) { return try_emplace(std::move(k)).first->second; }
 
   T &at(const Key &k) {
     iterator it = tree_.find(k);

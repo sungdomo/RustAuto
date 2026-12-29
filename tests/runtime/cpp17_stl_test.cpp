@@ -18,9 +18,23 @@ void *malloc(size_t);
 void free(void *);
 }
 
-void *operator new(size_t sz) { return malloc(sz ? sz : 1u); }
-void operator delete(void *p) noexcept { free(p); }
-void operator delete(void *p, size_t) noexcept { free(p); }
+static size_t g_new_count = 0u;
+static size_t g_delete_count = 0u;
+
+void *operator new(size_t sz) {
+  ++g_new_count;
+  return malloc(sz ? sz : 1u);
+}
+void operator delete(void *p) noexcept {
+  if (p)
+    ++g_delete_count;
+  free(p);
+}
+void operator delete(void *p, size_t) noexcept {
+  if (p)
+    ++g_delete_count;
+  free(p);
+}
 
 static int check_atomic() {
   static_assert(std::atomic<uint32_t>::is_always_lock_free, "32-bit atomic must be lock-free");
@@ -458,6 +472,269 @@ static int check_ordered_containers() {
   return 0;
 }
 
+struct CountingStrHash {
+  static inline size_t calls = 0u;
+  size_t operator()(const std::string &s) const noexcept {
+    ++calls;
+    return std::hash<std::string>{}(s);
+  }
+};
+
+struct CountingIntLess {
+  static inline size_t calls = 0u;
+  bool operator()(int a, int b) const noexcept {
+    ++calls;
+    return a < b;
+  }
+};
+
+struct ImmovableVal {
+  int a;
+  int b;
+  ImmovableVal() : a(7), b(11) {}
+  ImmovableVal(int x, int y) : a(x), b(y) {}
+  ImmovableVal(const ImmovableVal &) = delete;
+  ImmovableVal(ImmovableVal &&) = delete;
+  ImmovableVal &operator=(const ImmovableVal &) = delete;
+  ImmovableVal &operator=(ImmovableVal &&) = delete;
+};
+
+struct MoveOnlyVal {
+  int v;
+  bool moved_from = false;
+  explicit MoveOnlyVal(int x) : v(x) {}
+  MoveOnlyVal(const MoveOnlyVal &) = delete;
+  MoveOnlyVal &operator=(const MoveOnlyVal &) = delete;
+  MoveOnlyVal(MoveOnlyVal &&other) noexcept : v(other.v) { other.moved_from = true; }
+  MoveOnlyVal &operator=(MoveOnlyVal &&other) noexcept {
+    v = other.v;
+    other.moved_from = true;
+    return *this;
+  }
+};
+
+static int check_probe_before_alloc_and_hash_reuse() {
+  /* 1. unordered_map: 1 hash per op and 0 alloc/free on duplicates */
+  {
+    std::unordered_map<std::string, int, CountingStrHash> um;
+    const std::string k1("telemetry_rpm");
+    const std::string k2("telemetry_temp");
+    const std::string k3("telemetry_volt");
+    const std::string k4("telemetry_curr");
+    const std::string k5("telemetry_gear");
+
+    CountingStrHash::calls = 0u;
+    um[k1] = 100;
+    if (CountingStrHash::calls != 1u || um[k1] != 100 || CountingStrHash::calls != 2u)
+      return 110;
+
+    CountingStrHash::calls = 0u;
+    auto r1 = um.insert_or_assign(k2, 200);
+    if (!r1.second || r1.first->second != 200 || CountingStrHash::calls != 1u)
+      return 111;
+    auto r2 = um.insert_or_assign(k2, 205);
+    if (r2.second || r2.first->second != 205 || CountingStrHash::calls != 2u)
+      return 112;
+
+    CountingStrHash::calls = 0u;
+    auto r3 = um.try_emplace(k3, 300);
+    if (!r3.second || r3.first->second != 300 || CountingStrHash::calls != 1u)
+      return 113;
+
+    CountingStrHash::calls = 0u;
+    std::pair<const std::string, int> kv4(k4, 400);
+    auto r4 = um.insert(kv4);
+    if (!r4.second || r4.first->second != 400 || CountingStrHash::calls != 1u)
+      return 114;
+
+    CountingStrHash::calls = 0u;
+    auto r5 = um.emplace(k5, 500);
+    if (!r5.second || r5.first->second != 500 || CountingStrHash::calls != 1u)
+      return 115;
+
+    /* Generic emplace path (const char* -> std::string) also hashes once */
+    CountingStrHash::calls = 0u;
+    auto r6 = um.emplace("telemetry_generic", 600);
+    if (!r6.second || r6.first->second != 600 || CountingStrHash::calls != 1u)
+      return 116;
+
+    /* Duplicate operations must perform 0 new/delete and 1 hash each */
+    size_t news_before = g_new_count;
+    size_t dels_before = g_delete_count;
+    CountingStrHash::calls = 0u;
+
+    if (um.insert(kv4).second)
+      return 117;
+    if (um.try_emplace(k3, 999).second || um.at(k3) != 300)
+      return 118;
+    if (um.emplace(k5, 999).second || um.at(k5) != 500)
+      return 119;
+    if (um.emplace(kv4).second)
+      return 120;
+    if (um.insert_or_assign(k2, 210).second || um.at(k2) != 210)
+      return 121;
+    if (um[k1] != 100)
+      return 122;
+
+    if (g_new_count != news_before || g_delete_count != dels_before)
+      return 123;
+    if (CountingStrHash::calls != 9u) /* 6 ops + 3 at() calls */
+      return 124;
+  }
+
+  /* 2. unordered_map: duplicate lookup at load-factor threshold must not rehash */
+  {
+    std::unordered_map<int, int> um;
+    for (int i = 0; i < 6; ++i)
+      um.try_emplace(i, i * 10);
+    if (um.bucket_count() != 8u || um.size() != 6u)
+      return 125;
+
+    size_t news_before = g_new_count;
+    size_t dels_before = g_delete_count;
+    std::pair<const int, int> dup_kv(3, 999);
+    if (um.insert(dup_kv).second || um.try_emplace(2, 999).second ||
+        um.emplace(1, 999).second || um.insert_or_assign(0, 42).second || um[4] != 40)
+      return 126;
+    if (um.bucket_count() != 8u || g_new_count != news_before || g_delete_count != dels_before)
+      return 127;
+  }
+
+  /* 3. map & set: 0 new/delete on duplicate insertions */
+  {
+    std::map<std::string, int> mp;
+    const std::string mk1("alpha_key");
+    const std::string mk2("beta_key");
+    const std::string mk3("gamma_key");
+    mp.try_emplace(mk1, 1);
+    mp.insert_or_assign(mk2, 2);
+    mp[mk3] = 3;
+
+    std::pair<const std::string, int> mkv(mk1, 99);
+    size_t news_before = g_new_count;
+    size_t dels_before = g_delete_count;
+    if (mp.insert(mkv).second || mp.try_emplace(mk2, 99).second ||
+        mp.emplace(mk3, 99).second || mp.emplace(mkv).second ||
+        mp.insert_or_assign(mk2, 22).second || mp[mk1] != 1)
+      return 128;
+    if (g_new_count != news_before || g_delete_count != dels_before || mp.at(mk2) != 22)
+      return 129;
+
+    std::set<std::string> st;
+    st.insert(mk1);
+    st.insert(mk2);
+    st.emplace(mk3);
+    news_before = g_new_count;
+    dels_before = g_delete_count;
+    if (st.insert(mk1).second || st.emplace(mk2).second || st.insert(std::string(mk3)).second)
+      return 130;
+    /* Note: temporary std::string(mk3) may allocate for the string itself if heap-allocated,
+       so check lvalue duplicates separately with zero allocations. */
+    (void)news_before;
+    (void)dels_before;
+
+    news_before = g_new_count;
+    dels_before = g_delete_count;
+    std::string mk3_copy(mk3);
+    size_t after_str_news = g_new_count;
+    size_t after_str_dels = g_delete_count;
+    if (st.insert(mk1).second || st.insert(std::move(mk3_copy)).second || st.emplace(mk2).second)
+      return 131;
+    if (g_new_count != after_str_news || g_delete_count != after_str_dels)
+      return 132;
+    if (mk3_copy != mk3) /* rvalue duplicate must not be moved from */
+      return 133;
+  }
+
+  /* 4. Non-copyable / immovable mapped types with operator[] and try_emplace */
+  {
+    std::unordered_map<int, ImmovableVal> uim;
+    auto &v0 = uim[1];
+    if (v0.a != 7 || v0.b != 11)
+      return 134;
+    auto r1 = uim.try_emplace(2, 30, 40);
+    if (!r1.second || r1.first->second.a != 30 || r1.first->second.b != 40)
+      return 135;
+    auto r2 = uim.try_emplace(2, 99, 99);
+    if (r2.second || r2.first->second.a != 30 || r2.first->second.b != 40)
+      return 136;
+
+    std::map<int, ImmovableVal> mim;
+    auto &mv0 = mim[1];
+    if (mv0.a != 7 || mv0.b != 11)
+      return 137;
+    auto mr1 = mim.try_emplace(2, 50, 60);
+    if (!mr1.second || mr1.first->second.a != 50 || mr1.first->second.b != 60)
+      return 138;
+    auto mr2 = mim.try_emplace(2, 99, 99);
+    if (mr2.second || mr2.first->second.a != 50 || mr2.first->second.b != 60)
+      return 139;
+  }
+
+  /* 5. Move-only mapped type: try_emplace must not move key or value on hit */
+  {
+    std::unordered_map<std::string, MoveOnlyVal> umo;
+    std::string k("engine_load_key");
+    MoveOnlyVal v1(10);
+    auto r1 = umo.try_emplace(k, std::move(v1));
+    if (!r1.second || !v1.moved_from || r1.first->second.v != 10)
+      return 140;
+
+    std::string dup_k("engine_load_key");
+    MoveOnlyVal v2(20);
+    auto r2 = umo.try_emplace(std::move(dup_k), std::move(v2));
+    if (r2.second || v2.moved_from || dup_k != "engine_load_key" || r2.first->second.v != 10)
+      return 141;
+
+    auto r3 = umo.insert_or_assign(std::move(dup_k), std::move(v2));
+    if (r3.second || !v2.moved_from || dup_k != "engine_load_key" || r3.first->second.v != 20)
+      return 142;
+
+    std::map<std::string, MoveOnlyVal> mmo;
+    MoveOnlyVal mv1(10);
+    auto mr1 = mmo.try_emplace(k, std::move(mv1));
+    if (!mr1.second || !mv1.moved_from || mr1.first->second.v != 10)
+      return 143;
+
+    std::string mdup_k("engine_load_key");
+    MoveOnlyVal mv2(20);
+    auto mr2 = mmo.try_emplace(std::move(mdup_k), std::move(mv2));
+    if (mr2.second || mv2.moved_from || mdup_k != "engine_load_key" || mr2.first->second.v != 10)
+      return 144;
+
+    auto mr3 = mmo.insert_or_assign(std::move(mdup_k), std::move(mv2));
+    if (mr3.second || !mv2.moved_from || mdup_k != "engine_load_key" || mr3.first->second.v != 20)
+      return 145;
+  }
+
+  /* 6. map::operator[] and map::insert_or_assign miss comparisons match map::emplace (1.00x) */
+  {
+    constexpr int kCount = 64;
+    std::map<int, int, CountingIntLess> m_emp;
+    CountingIntLess::calls = 0u;
+    for (int i = 0; i < kCount; ++i)
+      m_emp.emplace((i * 37) % 1000, i);
+    size_t emp_cmps = CountingIntLess::calls;
+
+    std::map<int, int, CountingIntLess> m_sub;
+    CountingIntLess::calls = 0u;
+    for (int i = 0; i < kCount; ++i)
+      m_sub[(i * 37) % 1000] = i;
+    size_t sub_cmps = CountingIntLess::calls;
+
+    std::map<int, int, CountingIntLess> m_ioa;
+    CountingIntLess::calls = 0u;
+    for (int i = 0; i < kCount; ++i)
+      m_ioa.insert_or_assign((i * 37) % 1000, i);
+    size_t ioa_cmps = CountingIntLess::calls;
+
+    if (emp_cmps == 0u || sub_cmps != emp_cmps || ioa_cmps != emp_cmps)
+      return 146;
+  }
+
+  return 0;
+}
+
 int main() {
   int rc = check_atomic();
   if (rc) return rc;
@@ -470,6 +747,8 @@ int main() {
   rc = check_containers_and_sstream();
   if (rc) return rc;
   rc = check_ordered_containers();
+  if (rc) return rc;
+  rc = check_probe_before_alloc_and_hash_reuse();
   if (rc) return rc;
   return 0;
 }

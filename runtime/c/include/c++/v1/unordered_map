@@ -57,10 +57,19 @@ private:
       rehash(bucket_count_ * 2u);
   }
 
-  Node *find_node(const Key &k, size_t *out_bucket = nullptr) const {
+  struct NodeGuard {
+    Node *node;
+    ~NodeGuard() { delete node; }
+  };
+
+  template <typename U>
+  struct is_key_pair : false_type {};
+  template <typename K, typename V>
+  struct is_key_pair<pair<K, V>> : is_same<remove_cv_t<K>, Key> {};
+
+  Node *find_node_with_hash(const Key &k, size_t hv, size_t *out_bucket = nullptr) const {
     if (bucket_count_ == 0u)
       return nullptr;
-    size_t hv = hasher_(k);
     size_t b = hv & (bucket_count_ - 1u);
     if (out_bucket)
       *out_bucket = b;
@@ -69,6 +78,12 @@ private:
         return n;
     }
     return nullptr;
+  }
+
+  Node *find_node(const Key &k, size_t *out_bucket = nullptr) const {
+    if (bucket_count_ == 0u)
+      return nullptr;
+    return find_node_with_hash(k, hasher_(k), out_bucket);
   }
 
 public:
@@ -234,41 +249,103 @@ public:
       ensure_capacity(count);
   }
 
-  template <typename... Args>
-  pair<iterator, bool> emplace(Args &&...args) {
-    Node *node = new Node(0u, std::forward<Args>(args)...);
-    node->hval = hasher_(node->kv.first);
-    size_t b = 0u;
-    if (Node *existing = find_node(node->kv.first, &b)) {
-      delete node;
-      return {iterator(this, b, existing), false};
-    }
-    ensure_capacity(size_ + 1u);
-    b = node->hval & (bucket_count_ - 1u);
+private:
+  pair<iterator, bool> link_node(Node *node) noexcept {
+    size_t b = node->hval & (bucket_count_ - 1u);
     node->next = buckets_[b];
     buckets_[b] = node;
     ++size_;
     return {iterator(this, b, node), true};
   }
 
-  pair<iterator, bool> insert(const value_type &val) { return emplace(val); }
-  pair<iterator, bool> insert(value_type &&val) { return emplace(std::move(val)); }
-
-  template <typename M>
-  pair<iterator, bool> insert_or_assign(const Key &k, M &&obj) {
+  template <typename K, typename... Args>
+  pair<iterator, bool> try_emplace_impl(K &&k, Args &&...args) {
+    size_t hv = hasher_(k);
     size_t b = 0u;
-    if (Node *existing = find_node(k, &b)) {
+    if (Node *existing = find_node_with_hash(k, hv, &b))
+      return {iterator(this, b, existing), false};
+    ensure_capacity(size_ + 1u);
+    Node *node = new Node(hv, detail::pair_key_args_tag{}, std::forward<K>(k),
+                          std::forward<Args>(args)...);
+    return link_node(node);
+  }
+
+  template <typename K, typename M>
+  pair<iterator, bool> insert_or_assign_impl(K &&k, M &&obj) {
+    size_t hv = hasher_(k);
+    size_t b = 0u;
+    if (Node *existing = find_node_with_hash(k, hv, &b)) {
       existing->kv.second = std::forward<M>(obj);
       return {iterator(this, b, existing), false};
     }
-    return emplace(k, std::forward<M>(obj));
+    ensure_capacity(size_ + 1u);
+    Node *node = new Node(hv, detail::pair_key_args_tag{}, std::forward<K>(k),
+                          std::forward<M>(obj));
+    return link_node(node);
   }
 
-  T &operator[](const Key &k) {
-    if (Node *n = find_node(k))
-      return n->kv.second;
-    return emplace(k, T()).first->second;
+  template <typename K, typename V, enable_if_t<is_same_v<remove_cvref_t<K>, Key>, int> = 0>
+  pair<iterator, bool> emplace_dispatch(int, K &&k, V &&v) {
+    return try_emplace_impl(std::forward<K>(k), std::forward<V>(v));
   }
+
+  template <typename P, enable_if_t<is_key_pair<remove_cvref_t<P>>::value, int> = 0>
+  pair<iterator, bool> emplace_dispatch(int, P &&p) {
+    size_t hv = hasher_(p.first);
+    size_t b = 0u;
+    if (Node *existing = find_node_with_hash(p.first, hv, &b))
+      return {iterator(this, b, existing), false};
+    ensure_capacity(size_ + 1u);
+    Node *node = new Node(hv, std::forward<P>(p));
+    return link_node(node);
+  }
+
+  template <typename... Args>
+  pair<iterator, bool> emplace_dispatch(long, Args &&...args) {
+    Node *node = new Node(0u, std::forward<Args>(args)...);
+    NodeGuard guard{node};
+    node->hval = hasher_(node->kv.first);
+    size_t b = 0u;
+    if (Node *existing = find_node_with_hash(node->kv.first, node->hval, &b))
+      return {iterator(this, b, existing), false};
+    ensure_capacity(size_ + 1u);
+    guard.node = nullptr;
+    return link_node(node);
+  }
+
+public:
+  template <typename... Args>
+  pair<iterator, bool> emplace(Args &&...args) {
+    return emplace_dispatch(0, std::forward<Args>(args)...);
+  }
+
+  template <typename... Args>
+  pair<iterator, bool> try_emplace(const Key &k, Args &&...args) {
+    return try_emplace_impl(k, std::forward<Args>(args)...);
+  }
+
+  template <typename... Args>
+  pair<iterator, bool> try_emplace(Key &&k, Args &&...args) {
+    return try_emplace_impl(std::move(k), std::forward<Args>(args)...);
+  }
+
+  pair<iterator, bool> insert(const value_type &val) { return try_emplace(val.first, val.second); }
+  pair<iterator, bool> insert(value_type &&val) {
+    return try_emplace(val.first, std::move(val.second));
+  }
+
+  template <typename M>
+  pair<iterator, bool> insert_or_assign(const Key &k, M &&obj) {
+    return insert_or_assign_impl(k, std::forward<M>(obj));
+  }
+
+  template <typename M>
+  pair<iterator, bool> insert_or_assign(Key &&k, M &&obj) {
+    return insert_or_assign_impl(std::move(k), std::forward<M>(obj));
+  }
+
+  T &operator[](const Key &k) { return try_emplace(k).first->second; }
+  T &operator[](Key &&k) { return try_emplace(std::move(k)).first->second; }
 
   T &at(const Key &k) {
     Node *n = find_node(k);

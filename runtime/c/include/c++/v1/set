@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <functional>
 #include <initializer_list>
+#include <type_traits>
 #include <utility>
 
 namespace std {
@@ -25,6 +26,21 @@ private:
 public:
   using const_iterator = typename tree_type::const_iterator;
   using iterator = const_iterator;
+
+private:
+  template <typename K, enable_if_t<is_same_v<remove_cvref_t<K>, Key>, int> = 0>
+  pair<iterator, bool> emplace_dispatch(int, K &&k) {
+    auto res = tree_.emplace_with_key(k, std::forward<K>(k));
+    return {const_iterator(res.first), res.second};
+  }
+
+  template <typename... Args>
+  pair<iterator, bool> emplace_dispatch(long, Args &&...args) {
+    auto res = tree_.emplace(std::forward<Args>(args)...);
+    return {const_iterator(res.first), res.second};
+  }
+
+public:
 
   set() = default;
 
@@ -50,12 +66,18 @@ public:
 
   template <typename... Args>
   pair<iterator, bool> emplace(Args &&...args) {
-    auto res = tree_.emplace(std::forward<Args>(args)...);
+    return emplace_dispatch(0, std::forward<Args>(args)...);
+  }
+
+  pair<iterator, bool> insert(const Key &val) {
+    auto res = tree_.emplace_with_key(val, val);
     return {const_iterator(res.first), res.second};
   }
 
-  pair<iterator, bool> insert(const Key &val) { return emplace(val); }
-  pair<iterator, bool> insert(Key &&val) { return emplace(std::move(val)); }
+  pair<iterator, bool> insert(Key &&val) {
+    auto res = tree_.emplace_with_key(val, std::move(val));
+    return {const_iterator(res.first), res.second};
+  }
 
   iterator find(const Key &k) const { return tree_.find(k); }
   size_t count(const Key &k) const { return tree_.count(k); }

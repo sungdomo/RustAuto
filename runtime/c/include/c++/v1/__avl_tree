@@ -151,6 +151,33 @@ class avl_tree {
     delete n;
   }
 
+  struct NodeGuard {
+    Node *node;
+    ~NodeGuard() { delete node; }
+  };
+
+  struct InsertionSlot {
+    Node *existing;
+    Node *parent;
+    Node **slot;
+  };
+
+  InsertionSlot find_insertion_slot(const Key &k) {
+    Node *parent = nullptr;
+    Node **slot = &root_;
+    while (*slot) {
+      parent = *slot;
+      if (comp_(k, KeyOfValue{}(parent->val))) {
+        slot = &parent->left;
+      } else if (comp_(KeyOfValue{}(parent->val), k)) {
+        slot = &parent->right;
+      } else {
+        return {parent, nullptr, nullptr};
+      }
+    }
+    return {nullptr, parent, slot};
+  }
+
   Node *find_node(const Key &k) const {
     Node *cur = root_;
     while (cur) {
@@ -245,7 +272,7 @@ public:
 
   avl_tree(const avl_tree &other) : comp_(other.comp_) {
     for (const auto &v : other)
-      emplace(v);
+      emplace_with_key(KeyOfValue{}(v), v);
   }
 
   avl_tree(avl_tree &&other) noexcept
@@ -291,27 +318,35 @@ public:
   }
 
   template <typename... Args>
+  pair<iterator, bool> emplace_with_key(const Key &k, Args &&...args) {
+    InsertionSlot pos = find_insertion_slot(k);
+    if (pos.existing)
+      return {iterator(pos.existing, root_), false};
+    Node *node = new Node(std::forward<Args>(args)...);
+    return {attach_node(node, pos.parent, pos.slot), true};
+  }
+
+  template <typename... Args>
   pair<iterator, bool> emplace(Args &&...args) {
     Node *node = new Node(std::forward<Args>(args)...);
-    Node *parent = nullptr;
-    Node **slot = &root_;
-    while (*slot) {
-      parent = *slot;
-      if (comp_(KeyOfValue{}(node->val), KeyOfValue{}(parent->val))) {
-        slot = &parent->left;
-      } else if (comp_(KeyOfValue{}(parent->val), KeyOfValue{}(node->val))) {
-        slot = &parent->right;
-      } else {
-        delete node;
-        return {iterator(parent, root_), false};
-      }
-    }
+    NodeGuard guard{node};
+    InsertionSlot pos = find_insertion_slot(KeyOfValue{}(node->val));
+    if (pos.existing)
+      return {iterator(pos.existing, root_), false};
+    guard.node = nullptr;
+    return {attach_node(node, pos.parent, pos.slot), true};
+  }
+
+private:
+  iterator attach_node(Node *node, Node *parent, Node **slot) noexcept {
     node->parent = parent;
     *slot = node;
     ++size_;
     rebalance(parent);
-    return {iterator(node, root_), true};
+    return iterator(node, root_);
   }
+
+public:
 
   iterator find(const Key &k) { return iterator(find_node(k), root_); }
   const_iterator find(const Key &k) const { return const_iterator(find_node(k), root_); }
