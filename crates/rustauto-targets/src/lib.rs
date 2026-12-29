@@ -1968,6 +1968,20 @@ fn classify_source_ext(arg: &str) -> Option<&'static str> {
     }
 }
 
+fn parse_explicit_lang(val: &str) -> Option<String> {
+    let lower = val.to_ascii_lowercase();
+    if lower == "none" { None } else { Some(lower) }
+}
+
+fn classify_explicit_lang(lang: &str) -> Option<&'static str> {
+    match lang {
+        "c++" | "c++-header" | "c++-cpp-output" => Some("cxx"),
+        "c" | "c-header" | "cpp-output" => Some("c"),
+        "assembler" | "assembler-with-cpp" => Some("asm"),
+        _ => None,
+    }
+}
+
 pub fn validate_clang_args_detailed<S: AsRef<str>>(
     compiler_kind: CompilerKind,
     args: &[S],
@@ -2003,27 +2017,36 @@ pub fn validate_clang_args_detailed<S: AsRef<str>>(
     let mut has_asm_source = false;
     let mut saw_cmake_probe_source = false;
     let mut saw_non_probe_source = false;
-    let mut explicit_lang: Option<String> = None;
+    let mut active_lang: Option<String> = None;
 
-    let mut record_positional_source = |arg: &str| match classify_source_ext(arg) {
-        Some("cxx") => {
-            has_cxx_source = true;
-            if is_cmake_probe_path(arg) {
-                saw_cmake_probe_source = true;
-            } else {
-                saw_non_probe_source = true;
+    let mut record_positional_source = |arg: &str, current_lang: Option<&str>| {
+        let effective_lang = match current_lang {
+            Some(lang) => classify_explicit_lang(lang),
+            None => match classify_source_ext(arg) {
+                Some("c") if compiler_kind == CompilerKind::ClangCxx => Some("cxx"),
+                other => other,
+            },
+        };
+        match effective_lang {
+            Some("cxx") => {
+                has_cxx_source = true;
+                if is_cmake_probe_path(arg) {
+                    saw_cmake_probe_source = true;
+                } else {
+                    saw_non_probe_source = true;
+                }
             }
-        }
-        Some("c") => {
-            has_c_source = true;
-            if is_cmake_probe_path(arg) {
-                saw_cmake_probe_source = true;
-            } else {
-                saw_non_probe_source = true;
+            Some("c") => {
+                has_c_source = true;
+                if is_cmake_probe_path(arg) {
+                    saw_cmake_probe_source = true;
+                } else {
+                    saw_non_probe_source = true;
+                }
             }
+            Some("asm") => has_asm_source = true,
+            _ => {}
         }
-        Some("asm") => has_asm_source = true,
-        _ => {}
     };
 
     let mut saw_query_flag = false;
@@ -2035,7 +2058,7 @@ pub fn validate_clang_args_detailed<S: AsRef<str>>(
 
         if arg == "--" {
             for positional in &expanded_args[i + 1..] {
-                record_positional_source(positional.as_str());
+                record_positional_source(positional.as_str(), active_lang.as_deref());
             }
             break;
         }
@@ -2058,13 +2081,13 @@ pub fn validate_clang_args_detailed<S: AsRef<str>>(
             target = Some(val.to_string());
         } else if arg == "-x" {
             if let Some(next) = expanded_args.get(i + 1) {
-                explicit_lang = Some(next.to_ascii_lowercase());
+                active_lang = parse_explicit_lang(next);
                 i += 2;
                 continue;
             }
             parse_errors.push(format!("option '{arg}' is missing its required value"));
         } else if let Some(val) = arg.strip_prefix("-x") {
-            explicit_lang = Some(val.to_ascii_lowercase());
+            active_lang = parse_explicit_lang(val);
         } else if arg == "-c" || arg == "-S" {
             has_compile_flag = true;
         } else if arg == "-O" || (arg.starts_with("-O") && arg.len() >= 3 && !arg.starts_with("-o"))
@@ -2099,8 +2122,8 @@ pub fn validate_clang_args_detailed<S: AsRef<str>>(
                 continue;
             }
             parse_errors.push(format!("option '{arg}' is missing its required value"));
-        } else if !arg.starts_with('-') {
-            record_positional_source(arg);
+        } else if arg == "-" || !arg.starts_with('-') {
+            record_positional_source(arg, active_lang.as_deref());
         }
 
         i += 1;
@@ -2133,26 +2156,14 @@ pub fn validate_clang_args_detailed<S: AsRef<str>>(
     }
 
     // Bypass pure link-only invocations and pure assembly compilations.
-    let lang_is_asm = matches!(
-        explicit_lang.as_deref(),
-        Some("assembler" | "assembler-with-cpp")
-    );
-    let lang_is_c_or_cxx = matches!(
-        explicit_lang.as_deref(),
-        Some("c" | "c++" | "c-header" | "c++-header")
-    );
-    if lang_is_asm || (has_asm_source && !has_c_source && !has_cxx_source && !lang_is_c_or_cxx) {
+    if has_asm_source && !has_c_source && !has_cxx_source {
         return ValidationReport::bypassed(compiler_kind, config.profile);
     }
-    if !has_compile_flag && !has_c_source && !has_cxx_source && !lang_is_c_or_cxx {
+    if !has_compile_flag && !has_c_source && !has_cxx_source {
         return ValidationReport::bypassed(compiler_kind, config.profile);
     }
 
-    let is_cxx = match explicit_lang.as_deref() {
-        Some("c++" | "c++-header") => true,
-        Some("c" | "c-header") => false,
-        _ => compiler_kind == CompilerKind::ClangCxx || has_cxx_source,
-    };
+    let is_cxx = has_cxx_source || (compiler_kind == CompilerKind::ClangCxx && !has_c_source);
 
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
@@ -5258,5 +5269,181 @@ mod tests {
 
         drop(cache_lock);
         drop(manifest_lock);
+    }
+
+    #[test]
+    fn wrapper_tracks_clang_x_language_positionally_per_input() {
+        let cfg = SafetyCheckConfig::default();
+
+        // Trailing -x assembler (or -x assembler-with-cpp) after a C file must NOT bypass validation.
+        for bad_c_args in [
+            vec![
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O3",
+                "-c",
+                "safety.c",
+                "-x",
+                "assembler",
+            ],
+            vec![
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O3",
+                "-c",
+                "safety.c",
+                "-xassembler",
+            ],
+            vec![
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O3",
+                "-c",
+                "safety.c",
+                "-x",
+                "assembler-with-cpp",
+                "startup.S",
+            ],
+            // Mixed assembly followed by -x none resets to extension detection for safety.c.
+            vec![
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O3",
+                "-c",
+                "-x",
+                "assembler",
+                "startup.s",
+                "-x",
+                "none",
+                "safety.c",
+            ],
+            // Standard input '-' following -x c must be validated.
+            vec![
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O3",
+                "-x",
+                "c",
+                "-",
+            ],
+            // '--' ends option parsing while preserving active_lang for trailing filenames.
+            vec![
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O3",
+                "-c",
+                "-x",
+                "c",
+                "--",
+                "-unusual-input.txt",
+            ],
+        ] {
+            let report = validate_clang_args_detailed(CompilerKind::ClangC, &bad_c_args, &cfg);
+            assert_eq!(
+                report.outcome,
+                ValidationOutcome::Passed,
+                "must not bypass for {bad_c_args:?}"
+            );
+            assert!(
+                report.errors.iter().any(|e| e.contains("-O3")),
+                "expected -O3 error for {bad_c_args:?}, got: {:?}",
+                report.errors
+            );
+        }
+
+        // Trailing -x c after safety.cpp must NOT disable C++ -fno-exceptions / -fno-rtti checks.
+        for bad_cxx_args in [
+            vec![
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O2",
+                "-fstack-size-section",
+                "-ffile-prefix-map=/work=/src",
+                "-c",
+                "safety.cpp",
+                "-x",
+                "c",
+            ],
+            vec![
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O2",
+                "-fstack-size-section",
+                "-ffile-prefix-map=/work=/src",
+                "-c",
+                "-x",
+                "c++",
+                "-",
+            ],
+        ] {
+            let report = validate_clang_args_detailed(CompilerKind::ClangC, &bad_cxx_args, &cfg);
+            assert_eq!(
+                report.outcome,
+                ValidationOutcome::Passed,
+                "must not bypass for {bad_cxx_args:?}"
+            );
+            assert!(
+                report.errors.iter().any(|e| e.contains("-fno-exceptions")),
+                "expected -fno-exceptions error for {bad_cxx_args:?}, got: {:?}",
+                report.errors
+            );
+            assert!(
+                report.errors.iter().any(|e| e.contains("-fno-rtti")),
+                "expected -fno-rtti error for {bad_cxx_args:?}, got: {:?}",
+                report.errors
+            );
+        }
+
+        // Explicit -x c with clang++ on a C file does not require C++ flags.
+        let clangxx_as_c = [
+            "--target=tricore-tc162-unknown-none-eabi",
+            "-O2",
+            "-fstack-size-section",
+            "-ffile-prefix-map=/work=/src",
+            "-c",
+            "-x",
+            "c",
+            "safety.c",
+        ];
+        let report = validate_clang_args_detailed(CompilerKind::ClangCxx, &clangxx_as_c, &cfg);
+        assert!(
+            report.is_passed(),
+            "clang++ -x c safety.c should pass without C++ flags, errors={:?}",
+            report.errors
+        );
+
+        // Pure assembly invocations must continue to bypass cleanly.
+        for pure_asm_args in [
+            vec![
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O3",
+                "-c",
+                "-x",
+                "assembler",
+                "startup.s",
+            ],
+            vec![
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O3",
+                "-c",
+                "-x",
+                "assembler-with-cpp",
+                "startup.S",
+            ],
+            vec![
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O3",
+                "-c",
+                "startup.s",
+            ],
+            vec![
+                "--target=tricore-tc162-unknown-none-eabi",
+                "-O3",
+                "-c",
+                "-x",
+                "assembler",
+                "--",
+                "startup.s",
+            ],
+        ] {
+            let report = validate_clang_args_detailed(CompilerKind::ClangC, &pure_asm_args, &cfg);
+            assert_eq!(
+                report.outcome,
+                ValidationOutcome::Bypassed,
+                "expected pure assembly bypass for {pure_asm_args:?}"
+            );
+        }
     }
 }
