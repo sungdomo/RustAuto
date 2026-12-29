@@ -1,12 +1,11 @@
 #ifndef _RUSTAUTO_CXX_MAP
 #define _RUSTAUTO_CXX_MAP
 
+#include <__avl_tree>
 #include <cstddef>
 #include <exception>
 #include <functional>
 #include <initializer_list>
-#include <new>
-#include <type_traits>
 #include <utility>
 
 namespace std {
@@ -22,191 +21,12 @@ public:
   using key_compare = Compare;
 
 private:
-  struct Node {
-    value_type kv;
-    Node *parent = nullptr;
-    Node *left = nullptr;
-    Node *right = nullptr;
-    int height = 1;
-
-    template <typename... Args>
-    explicit Node(Args &&...args) : kv(std::forward<Args>(args)...) {}
-  };
-
-  Node *root_ = nullptr;
-  size_t size_ = 0u;
-  Compare comp_{};
-
-  static int node_height(const Node *n) noexcept { return n ? n->height : 0; }
-
-  static void update_height(Node *n) noexcept {
-    int lh = node_height(n->left);
-    int rh = node_height(n->right);
-    n->height = (lh > rh ? lh : rh) + 1;
-  }
-
-  static int balance_factor(const Node *n) noexcept {
-    return n ? (node_height(n->left) - node_height(n->right)) : 0;
-  }
-
-  void rotate_left(Node *x) noexcept {
-    Node *y = x->right;
-    x->right = y->left;
-    if (y->left)
-      y->left->parent = x;
-    y->parent = x->parent;
-    if (!x->parent)
-      root_ = y;
-    else if (x == x->parent->left)
-      x->parent->left = y;
-    else
-      x->parent->right = y;
-    y->left = x;
-    x->parent = y;
-    update_height(x);
-    update_height(y);
-  }
-
-  void rotate_right(Node *y) noexcept {
-    Node *x = y->left;
-    y->left = x->right;
-    if (x->right)
-      x->right->parent = y;
-    x->parent = y->parent;
-    if (!y->parent)
-      root_ = x;
-    else if (y == y->parent->left)
-      y->parent->left = x;
-    else
-      y->parent->right = x;
-    x->right = y;
-    y->parent = x;
-    update_height(y);
-    update_height(x);
-  }
-
-  void rebalance(Node *n) noexcept {
-    while (n) {
-      update_height(n);
-      int bf = balance_factor(n);
-      if (bf > 1) {
-        if (balance_factor(n->left) < 0)
-          rotate_left(n->left);
-        rotate_right(n);
-      } else if (bf < -1) {
-        if (balance_factor(n->right) > 0)
-          rotate_right(n->right);
-        rotate_left(n);
-      }
-      n = n->parent;
-    }
-  }
-
-  static Node *min_node(Node *n) noexcept {
-    while (n && n->left)
-      n = n->left;
-    return n;
-  }
-
-  static Node *max_node(Node *n) noexcept {
-    while (n && n->right)
-      n = n->right;
-    return n;
-  }
-
-  static Node *next_node(Node *n) noexcept {
-    if (!n)
-      return nullptr;
-    if (n->right)
-      return min_node(n->right);
-    Node *p = n->parent;
-    while (p && n == p->right) {
-      n = p;
-      p = p->parent;
-    }
-    return p;
-  }
-
-  static Node *prev_node(Node *n, Node *root) noexcept {
-    if (!n)
-      return max_node(root);
-    if (n->left)
-      return max_node(n->left);
-    Node *p = n->parent;
-    while (p && n == p->left) {
-      n = p;
-      p = p->parent;
-    }
-    return p;
-  }
-
-  void destroy_tree(Node *n) noexcept {
-    if (!n)
-      return;
-    destroy_tree(n->left);
-    destroy_tree(n->right);
-    delete n;
-  }
-
-  Node *find_node(const Key &k) const {
-    Node *cur = root_;
-    while (cur) {
-      if (comp_(k, cur->kv.first))
-        cur = cur->left;
-      else if (comp_(cur->kv.first, k))
-        cur = cur->right;
-      else
-        return cur;
-    }
-    return nullptr;
-  }
+  using tree_type = detail::avl_tree<Key, value_type, detail::avl_select_first, Compare>;
+  tree_type tree_{};
 
 public:
-  template <bool IsConst>
-  class iter_impl {
-    friend class map;
-    using NodePtr = conditional_t<IsConst, const Node *, Node *>;
-    NodePtr cur_ = nullptr;
-    NodePtr root_ = nullptr;
-
-  public:
-    using value_type = conditional_t<IsConst, const map::value_type, map::value_type>;
-    using difference_type = ptrdiff_t;
-    using reference = value_type &;
-    using pointer = value_type *;
-
-    iter_impl() noexcept = default;
-    iter_impl(NodePtr c, NodePtr r) noexcept : cur_(c), root_(r) {}
-
-    template <bool B = IsConst, typename = enable_if_t<B>>
-    iter_impl(const iter_impl<false> &other) noexcept : cur_(other.cur_), root_(other.root_) {}
-
-    reference operator*() const noexcept { return cur_->kv; }
-    pointer operator->() const noexcept { return &cur_->kv; }
-    iter_impl &operator++() noexcept {
-      cur_ = next_node(const_cast<Node *>(cur_));
-      return *this;
-    }
-    iter_impl operator++(int) noexcept {
-      iter_impl t = *this;
-      ++(*this);
-      return t;
-    }
-    iter_impl &operator--() noexcept {
-      cur_ = prev_node(const_cast<Node *>(cur_), const_cast<Node *>(root_));
-      return *this;
-    }
-    iter_impl operator--(int) noexcept {
-      iter_impl t = *this;
-      --(*this);
-      return t;
-    }
-    bool operator==(const iter_impl &rhs) const noexcept { return cur_ == rhs.cur_; }
-    bool operator!=(const iter_impl &rhs) const noexcept { return cur_ != rhs.cur_; }
-  };
-
-  using iterator = iter_impl<false>;
-  using const_iterator = iter_impl<true>;
+  using iterator = typename tree_type::iterator;
+  using const_iterator = typename tree_type::const_iterator;
 
   map() = default;
 
@@ -215,74 +35,26 @@ public:
       insert(kv);
   }
 
-  map(const map &other) : comp_(other.comp_) {
-    for (const auto &kv : other)
-      insert(kv);
-  }
+  map(const map &other) = default;
+  map(map &&other) noexcept = default;
+  ~map() = default;
 
-  map(map &&other) noexcept
-      : root_(other.root_), size_(other.size_), comp_(std::move(other.comp_)) {
-    other.root_ = nullptr;
-    other.size_ = 0u;
-  }
+  map &operator=(const map &other) = default;
+  map &operator=(map &&other) noexcept = default;
 
-  ~map() { clear(); }
+  iterator begin() noexcept { return tree_.begin(); }
+  const_iterator begin() const noexcept { return tree_.begin(); }
+  iterator end() noexcept { return tree_.end(); }
+  const_iterator end() const noexcept { return tree_.end(); }
 
-  map &operator=(const map &other) {
-    if (this != &other) {
-      map tmp(other);
-      swap(tmp);
-    }
-    return *this;
-  }
+  bool empty() const noexcept { return tree_.empty(); }
+  size_t size() const noexcept { return tree_.size(); }
 
-  map &operator=(map &&other) noexcept {
-    if (this != &other) {
-      clear();
-      root_ = other.root_;
-      size_ = other.size_;
-      comp_ = std::move(other.comp_);
-      other.root_ = nullptr;
-      other.size_ = 0u;
-    }
-    return *this;
-  }
-
-  iterator begin() noexcept { return iterator(min_node(root_), root_); }
-  const_iterator begin() const noexcept { return const_iterator(min_node(root_), root_); }
-  iterator end() noexcept { return iterator(nullptr, root_); }
-  const_iterator end() const noexcept { return const_iterator(nullptr, root_); }
-
-  bool empty() const noexcept { return size_ == 0u; }
-  size_t size() const noexcept { return size_; }
-
-  void clear() noexcept {
-    destroy_tree(root_);
-    root_ = nullptr;
-    size_ = 0u;
-  }
+  void clear() noexcept { tree_.clear(); }
 
   template <typename... Args>
   pair<iterator, bool> emplace(Args &&...args) {
-    Node *node = new Node(std::forward<Args>(args)...);
-    Node *parent = nullptr;
-    Node **slot = &root_;
-    while (*slot) {
-      parent = *slot;
-      if (comp_(node->kv.first, parent->kv.first)) {
-        slot = &parent->left;
-      } else if (comp_(parent->kv.first, node->kv.first)) {
-        slot = &parent->right;
-      } else {
-        delete node;
-        return {iterator(parent, root_), false};
-      }
-    }
-    node->parent = parent;
-    *slot = node;
-    ++size_;
-    rebalance(parent);
-    return {iterator(node, root_), true};
+    return tree_.emplace(std::forward<Args>(args)...);
   }
 
   pair<iterator, bool> insert(const value_type &val) { return emplace(val); }
@@ -290,124 +62,46 @@ public:
 
   template <typename M>
   pair<iterator, bool> insert_or_assign(const Key &k, M &&obj) {
-    Node *existing = find_node(k);
-    if (existing) {
-      existing->kv.second = std::forward<M>(obj);
-      return {iterator(existing, root_), false};
+    iterator existing = tree_.find(k);
+    if (existing != tree_.end()) {
+      existing->second = std::forward<M>(obj);
+      return {existing, false};
     }
     return emplace(k, std::forward<M>(obj));
   }
 
   T &operator[](const Key &k) {
-    Node *n = find_node(k);
-    if (n)
-      return n->kv.second;
+    iterator it = tree_.find(k);
+    if (it != tree_.end())
+      return it->second;
     return emplace(k, T()).first->second;
   }
 
   T &at(const Key &k) {
-    Node *n = find_node(k);
-    if (!n)
+    iterator it = tree_.find(k);
+    if (it == tree_.end())
       detail::throw_out_of_range("map::at");
-    return n->kv.second;
+    return it->second;
   }
 
   const T &at(const Key &k) const {
-    Node *n = find_node(k);
-    if (!n)
+    const_iterator it = tree_.find(k);
+    if (it == tree_.end())
       detail::throw_out_of_range("map::at");
-    return n->kv.second;
+    return it->second;
   }
 
-  iterator find(const Key &k) { return iterator(find_node(k), root_); }
-  const_iterator find(const Key &k) const { return const_iterator(find_node(k), root_); }
-  size_t count(const Key &k) const { return find_node(k) ? 1u : 0u; }
+  iterator find(const Key &k) { return tree_.find(k); }
+  const_iterator find(const Key &k) const { return tree_.find(k); }
+  size_t count(const Key &k) const { return tree_.count(k); }
 
-  iterator lower_bound(const Key &k) {
-    Node *cur = root_;
-    Node *res = nullptr;
-    while (cur) {
-      if (!comp_(cur->kv.first, k)) {
-        res = cur;
-        cur = cur->left;
-      } else {
-        cur = cur->right;
-      }
-    }
-    return iterator(res, root_);
-  }
+  iterator lower_bound(const Key &k) { return tree_.lower_bound(k); }
+  iterator upper_bound(const Key &k) { return tree_.upper_bound(k); }
 
-  iterator upper_bound(const Key &k) {
-    Node *cur = root_;
-    Node *res = nullptr;
-    while (cur) {
-      if (comp_(k, cur->kv.first)) {
-        res = cur;
-        cur = cur->left;
-      } else {
-        cur = cur->right;
-      }
-    }
-    return iterator(res, root_);
-  }
+  iterator erase(const_iterator pos) { return tree_.erase(pos); }
+  size_t erase(const Key &k) { return tree_.erase(k); }
 
-  iterator erase(const_iterator pos) {
-    Node *z = const_cast<Node *>(pos.cur_);
-    if (!z)
-      return end();
-    Node *nxt = next_node(z);
-    Node *rebal_start = nullptr;
-
-    auto transplant = [this](Node *u, Node *v) {
-      if (!u->parent)
-        root_ = v;
-      else if (u == u->parent->left)
-        u->parent->left = v;
-      else
-        u->parent->right = v;
-      if (v)
-        v->parent = u->parent;
-    };
-
-    if (!z->left) {
-      rebal_start = z->parent;
-      transplant(z, z->right);
-    } else if (!z->right) {
-      rebal_start = z->parent;
-      transplant(z, z->left);
-    } else {
-      Node *y = min_node(z->right);
-      if (y->parent != z) {
-        rebal_start = y->parent;
-        transplant(y, y->right);
-        y->right = z->right;
-        y->right->parent = y;
-      } else {
-        rebal_start = y;
-      }
-      transplant(z, y);
-      y->left = z->left;
-      y->left->parent = y;
-    }
-    delete z;
-    --size_;
-    rebalance(rebal_start);
-    return iterator(nxt, root_);
-  }
-
-  size_t erase(const Key &k) {
-    Node *n = find_node(k);
-    if (!n)
-      return 0u;
-    erase(const_iterator(n, root_));
-    return 1u;
-  }
-
-  void swap(map &other) noexcept {
-    std::swap(root_, other.root_);
-    std::swap(size_, other.size_);
-    std::swap(comp_, other.comp_);
-  }
+  void swap(map &other) noexcept { tree_.swap(other.tree_); }
 };
 
 } // namespace std

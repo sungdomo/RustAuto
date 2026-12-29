@@ -212,6 +212,252 @@ static int check_containers_and_sstream() {
   return 0;
 }
 
+static int check_ordered_containers() {
+  /* std::set: insertions, rotations, duplicates, bounds, bidirectional iter, copy/move, erase */
+  std::set<int> s;
+  if (!s.empty() || s.size() != 0u || s.begin() != s.end())
+    return 60;
+
+  const int keys[] = {50, 20, 80, 10, 30, 70, 90, 25, 35, 65, 75, 85, 95, 5, 15};
+  for (int k : keys) {
+    auto res = s.insert(k);
+    if (!res.second || *res.first != k)
+      return 61;
+  }
+  if (s.size() != 15u)
+    return 62;
+
+  /* Duplicate insertion via insert(lvalue), insert(rvalue), and emplace */
+  int dup = 30;
+  auto dup1 = s.insert(dup);
+  auto dup2 = s.insert(70);
+  auto dup3 = s.emplace(50);
+  if (dup1.second || *dup1.first != 30 || dup2.second || *dup2.first != 70 ||
+      dup3.second || *dup3.first != 50 || s.size() != 15u)
+    return 63;
+
+  /* Forward and reverse bidirectional iteration */
+  const int expected[] = {5, 10, 15, 20, 25, 30, 35, 50, 65, 70, 75, 80, 85, 90, 95};
+  size_t idx = 0u;
+  for (auto it = s.begin(); it != s.end(); ++it, ++idx) {
+    if (*it != expected[idx])
+      return 64;
+  }
+  if (idx != 15u)
+    return 65;
+
+  {
+    auto it = s.end();
+    size_t ridx = 15u;
+    while (it != s.begin()) {
+      --it;
+      --ridx;
+      if (*it != expected[ridx])
+        return 66;
+    }
+    if (ridx != 0u)
+      return 67;
+    /* Post-increment and post-decrement */
+    auto p = s.begin();
+    auto p0 = p++;
+    if (*p0 != 5 || *p != 10)
+      return 68;
+    auto p1 = p--;
+    if (*p1 != 10 || *p != 5)
+      return 69;
+  }
+
+  /* lower_bound, upper_bound, find, count */
+  if (*s.lower_bound(30) != 30 || *s.upper_bound(30) != 35 ||
+      *s.lower_bound(31) != 35 || *s.upper_bound(31) != 35 ||
+      *s.lower_bound(1) != 5 || s.lower_bound(100) != s.end() ||
+      s.upper_bound(95) != s.end() || s.find(75) == s.end() ||
+      *s.find(75) != 75 || s.find(42) != s.end() || s.count(42) != 0u)
+    return 70;
+
+  /* Copy and move semantics + swap */
+  std::set<int> s_copy(s);
+  if (s_copy.size() != 15u || *s_copy.begin() != 5)
+    return 71;
+  std::set<int> s_assigned;
+  s_assigned.insert(999);
+  s_assigned = s_copy;
+  if (s_assigned.size() != 15u || s_assigned.count(999) != 0u)
+    return 72;
+
+  std::set<int> s_moved(std::move(s_copy));
+  if (s_moved.size() != 15u || !s_copy.empty())
+    return 73;
+  std::set<int> s_move_assigned;
+  s_move_assigned.insert(123);
+  s_move_assigned = std::move(s_moved);
+  if (s_move_assigned.size() != 15u || !s_moved.empty())
+    return 74;
+
+  std::set<int> s_other = {1, 2};
+  s_move_assigned.swap(s_other);
+  if (s_move_assigned.size() != 2u || s_other.size() != 15u)
+    return 75;
+
+  /* Erase across leaf (5), one-child, two-child (20, 50, 80), missing key, and iterator erase */
+  if (s.erase(42) != 0u || s.erase(s.end()) != s.end())
+    return 76;
+  if (s.erase(5) != 1u || s.count(5) != 0u) /* leaf */
+    return 77;
+  auto next_it = s.erase(s.find(50)); /* two-child node with deeper successor 65 */
+  if (next_it == s.end() || *next_it != 65 || s.count(50) != 0u)
+    return 78;
+  next_it = s.erase(s.find(20)); /* two-child node */
+  if (next_it == s.end() || *next_it != 25 || s.count(20) != 0u)
+    return 79;
+  next_it = s.erase(s.find(80)); /* two-child node */
+  if (next_it == s.end() || *next_it != 85 || s.count(80) != 0u)
+    return 80;
+  /* Erase remaining elements one by one from begin() */
+  int prev = -1;
+  while (!s.empty()) {
+    int cur = *s.begin();
+    if (cur <= prev)
+      return 81;
+    prev = cur;
+    s.erase(s.begin());
+  }
+  if (!s.empty() || s.begin() != s.end())
+    return 82;
+
+  /* Custom comparator */
+  std::set<int, std::greater<int>> desc = {1, 4, 2, 3};
+  auto dit = desc.begin();
+  if (*dit++ != 4 || *dit++ != 3 || *dit++ != 2 || *dit++ != 1 || dit != desc.end())
+    return 83;
+
+  /* std::map: insertion, duplicates, insert_or_assign, operator[], at, bounds, iter, copy/move, erase */
+  std::map<int, int> m = {{50, 500}, {20, 200}, {80, 800}};
+  if (m.size() != 3u || m.at(20) != 200)
+    return 84;
+
+  const int mkeys[] = {10, 30, 70, 90, 25, 35, 65, 75};
+  for (int k : mkeys) {
+    auto r = m.emplace(k, k * 10);
+    if (!r.second || r.first->first != k || r.first->second != k * 10)
+      return 85;
+  }
+
+  /* Duplicate insert must not overwrite value */
+  auto mdup = m.insert({30, 9999});
+  if (mdup.second || mdup.first->second != 300)
+    return 86;
+
+  /* insert_or_assign: update existing and insert new */
+  auto ioa1 = m.insert_or_assign(30, 333);
+  auto ioa2 = m.insert_or_assign(40, 400);
+  if (ioa1.second || ioa1.first->second != 333 || !ioa2.second || ioa2.first->second != 400)
+    return 87;
+
+  /* operator[] and const/non-const at() */
+  m[40] = 444;
+  if (m[40] != 444 || m[99] != 0 || m.at(99) != 0)
+    return 88;
+  m.at(99) = 990;
+  const std::map<int, int> &cm = m;
+  if (cm.at(99) != 990 || cm.find(99) == cm.end() || cm.find(99)->second != 990)
+    return 89;
+
+#ifdef __cpp_exceptions
+  bool map_at_caught = false;
+  try {
+    (void)m.at(12345);
+  } catch (const std::out_of_range &) {
+    map_at_caught = true;
+  }
+  if (!map_at_caught)
+    return 90;
+
+  bool cmap_at_caught = false;
+  try {
+    (void)cm.at(12345);
+  } catch (const std::out_of_range &) {
+    cmap_at_caught = true;
+  }
+  if (!cmap_at_caught)
+    return 91;
+#endif
+
+  /* lower_bound, upper_bound, iterator -> const_iterator conversion, bidirectional iteration */
+  if (m.lower_bound(30)->first != 30 || m.upper_bound(30)->first != 35 ||
+      m.lower_bound(32)->first != 35 || m.upper_bound(99) != m.end())
+    return 92;
+
+  std::map<int, int>::iterator mit = m.find(30);
+  mit->second = 300;
+  std::map<int, int>::const_iterator cmit = mit;
+  if (cmit->first != 30 || cmit->second != 300)
+    return 93;
+
+  {
+    int last_k = -1;
+    size_t cnt = 0u;
+    for (auto it = cm.begin(); it != cm.end(); ++it) {
+      if (it->first <= last_k)
+        return 94;
+      last_k = it->first;
+      ++cnt;
+    }
+    if (cnt != m.size())
+      return 95;
+    auto rit = cm.end();
+    int next_k = 10000;
+    size_t rcnt = 0u;
+    while (rit != cm.begin()) {
+      --rit;
+      if (rit->first >= next_k)
+        return 96;
+      next_k = rit->first;
+      ++rcnt;
+    }
+    if (rcnt != m.size())
+      return 97;
+  }
+
+  /* Copy, move, swap */
+  std::map<int, int> m_copy(m);
+  if (m_copy.size() != m.size() || m_copy.at(50) != 500)
+    return 98;
+  std::map<int, int> m_moved(std::move(m_copy));
+  if (m_moved.size() != m.size() || !m_copy.empty())
+    return 99;
+  std::map<int, int> m_assign;
+  m_assign = m_moved;
+  if (m_assign.size() != m.size())
+    return 100;
+  std::map<int, int> m_move_assign;
+  m_move_assign = std::move(m_moved);
+  if (m_move_assign.size() != m.size() || !m_moved.empty())
+    return 101;
+  m_assign.swap(m_moved);
+  if (!m_assign.empty() || m_moved.size() != m.size())
+    return 102;
+
+  /* Erase leaf (10), two-child (50, 20, 80), and remaining nodes */
+  if (m.erase(12345) != 0u || m.erase(10) != 1u)
+    return 103;
+  auto mnext = m.erase(m.find(50));
+  if (mnext == m.end() || mnext->first != 65 || m.count(50) != 0u)
+    return 104;
+  mnext = m.erase(m.find(20));
+  if (mnext == m.end() || mnext->first != 25)
+    return 105;
+  mnext = m.erase(m.find(80));
+  if (mnext == m.end() || mnext->first != 90)
+    return 106;
+  while (!m.empty())
+    m.erase(m.begin());
+  if (!m.empty() || m.size() != 0u)
+    return 107;
+
+  return 0;
+}
+
 int main() {
   int rc = check_atomic();
   if (rc) return rc;
@@ -222,6 +468,8 @@ int main() {
   rc = check_mutex();
   if (rc) return rc;
   rc = check_containers_and_sstream();
+  if (rc) return rc;
+  rc = check_ordered_containers();
   if (rc) return rc;
   return 0;
 }
