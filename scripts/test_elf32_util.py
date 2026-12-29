@@ -321,6 +321,123 @@ class TestElf32Util(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             elf.find_symbol("missing_symbol")
 
+    def test_read_elf32_section_headers_only_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            # Large payloads should not be read by read_elf32_section_headers
+            payload = b"\x55" * (256 * 1024)
+            raw = build_synthetic_elf32(
+                e_machine=elf32_util.EM_TRICORE,
+                sections=[
+                    (".text.big", 1, payload),
+                    (".rodata.msg", 1, b"hello\x00"),
+                    (".debug_info", 1, payload),
+                ],
+            )
+            elf_p = td_path / "big.o"
+            elf_p.write_bytes(raw)
+
+            expected = elf32_util.parse_elf32(elf_p).section_headers()
+            bytes_read = 0
+            real_path_open = Path.open
+
+            class _CountingReader:
+                def __init__(self, f) -> None:
+                    self._f = f
+
+                def read(self, size: int = -1) -> bytes:
+                    nonlocal bytes_read
+                    data = self._f.read(size)
+                    bytes_read += len(data)
+                    return data
+
+                def seek(self, offset: int, whence: int = 0) -> int:
+                    return self._f.seek(offset, whence)
+
+                def tell(self) -> int:
+                    return self._f.tell()
+
+                def __enter__(self):
+                    self._f.__enter__()
+                    return self
+
+                def __exit__(self, *args):
+                    return self._f.__exit__(*args)
+
+            def _tracked_open(path_self: Path, mode: str = "r", *args, **kwargs):
+                f = real_path_open(path_self, mode, *args, **kwargs)
+                if path_self == elf_p and "b" in mode:
+                    return _CountingReader(f)
+                return f
+
+            Path.open = _tracked_open  # type: ignore[method-assign]
+            try:
+                actual = elf32_util.read_elf32_section_headers(
+                    elf_p, expected_machine=elf32_util.EM_TRICORE
+                )
+            finally:
+                Path.open = real_path_open  # type: ignore[method-assign]
+
+            self.assertEqual(actual, expected)
+            self.assertLess(bytes_read, 4096)
+            self.assertGreater(len(raw), 512 * 1024)
+
+            # e_shnum == 0 returns []
+            empty_p = td_path / "empty.o"
+            empty_p.write_bytes(build_synthetic_elf32())
+            self.assertEqual(elf32_util.read_elf32_section_headers(empty_p), [])
+
+            # Missing/out-of-range .shstrtab yields empty section names safely
+            no_shstr = bytearray(raw)
+            struct.pack_into("<H", no_shstr, 50, 0)  # e_shstrndx = 0
+            no_shstr_p = td_path / "no_shstr.o"
+            no_shstr_p.write_bytes(bytes(no_shstr))
+            self.assertEqual(
+                elf32_util.read_elf32_section_headers(no_shstr_p),
+                elf32_util.parse_elf32(no_shstr_p).section_headers(),
+            )
+            self.assertTrue(
+                all(sh.name == "" for sh in elf32_util.read_elf32_section_headers(no_shstr_p))
+            )
+
+            # Validation errors match Elf32.__init__ and Elf32.section_headers
+            short_p = td_path / "short.o"
+            short_p.write_bytes(b"short")
+            with self.assertRaises(ValueError):
+                elf32_util.read_elf32_section_headers(short_p)
+
+            bad_magic_p = td_path / "bad_magic.o"
+            bad_magic_p.write_bytes(build_synthetic_elf32(magic=b"NOPE"))
+            with self.assertRaises(ValueError):
+                elf32_util.read_elf32_section_headers(bad_magic_p)
+
+            elf64_p = td_path / "elf64.o"
+            elf64_p.write_bytes(build_synthetic_elf32(ei_class=2))
+            with self.assertRaises(ValueError):
+                elf32_util.read_elf32_section_headers(elf64_p)
+
+            be_p = td_path / "be.o"
+            be_p.write_bytes(build_synthetic_elf32(ei_data=2))
+            with self.assertRaises(ValueError):
+                elf32_util.read_elf32_section_headers(be_p)
+
+            with self.assertRaises(ValueError):
+                elf32_util.read_elf32_section_headers(
+                    elf_p, expected_machine=elf32_util.EM_V800
+                )
+
+            bad_shent_raw = bytearray(raw)
+            struct.pack_into("<H", bad_shent_raw, 46, 20)  # e_shentsize < 40
+            bad_shent_p = td_path / "bad_shent.o"
+            bad_shent_p.write_bytes(bytes(bad_shent_raw))
+            with self.assertRaisesRegex(ValueError, "invalid e_shentsize=20"):
+                elf32_util.read_elf32_section_headers(bad_shent_p)
+
+            trunc_shdr_p = td_path / "trunc_shdr.o"
+            trunc_shdr_p.write_bytes(raw[:-10])
+            with self.assertRaisesRegex(ValueError, "truncated section header table at index 4"):
+                elf32_util.read_elf32_section_headers(trunc_shdr_p)
+
     def test_cli_check_ram(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ok_path = Path(td) / "ok.elf"

@@ -222,6 +222,95 @@ class Elf32:
         self._shdrs = shdrs
         return list(shdrs)
 
+    @classmethod
+    def read_section_headers(
+        cls,
+        path: str | os.PathLike[str],
+        *,
+        expected_machine: int | None = None,
+    ) -> list[SectionHeader]:
+        """Read ELF32 section headers and names from ``path`` without loading section payloads."""
+        p = Path(path)
+        label = str(p)
+        with p.open("rb") as f:
+            ehdr = f.read(ELF32_EHDR_SIZE)
+            if len(ehdr) < ELF32_EHDR_SIZE or ehdr[:4] != ELF_MAGIC:
+                raise ValueError(f"{label} is not an ELF file")
+            if ehdr[4] != ELFCLASS32 or ehdr[5] != ELFDATA2LSB:
+                raise ValueError(f"{label} is not ELF32 little-endian")
+
+            (
+                _e_type,
+                e_machine,
+                _e_version,
+                _e_entry,
+                _e_phoff,
+                e_shoff,
+                _e_flags,
+                _e_ehsize,
+                _e_phentsize,
+                _e_phnum,
+                e_shentsize,
+                e_shnum,
+                e_shstrndx,
+            ) = struct.unpack_from("<HHIIIIIHHHHHH", ehdr, 16)
+
+            if expected_machine is not None and e_machine != expected_machine:
+                raise ValueError(
+                    f"{label}: unexpected e_machine={e_machine} (expected {expected_machine})"
+                )
+            if e_shnum == 0 or e_shoff == 0:
+                return []
+            if e_shentsize < ELF32_SHDR_SIZE:
+                raise ValueError(f"{label}: invalid e_shentsize={e_shentsize}")
+
+            f.seek(0, os.SEEK_END)
+            file_size = f.tell()
+            table_span = (e_shnum - 1) * e_shentsize + ELF32_SHDR_SIZE
+            if e_shoff + table_span > file_size:
+                if e_shoff + ELF32_SHDR_SIZE > file_size:
+                    bad_idx = 0
+                else:
+                    bad_idx = (file_size - ELF32_SHDR_SIZE - e_shoff) // e_shentsize + 1
+                raise ValueError(
+                    f"{label}: truncated section header table at index {bad_idx}"
+                )
+
+            f.seek(e_shoff)
+            shdr_buf = f.read(table_span)
+            if len(shdr_buf) < table_span:
+                if len(shdr_buf) < ELF32_SHDR_SIZE:
+                    bad_idx = 0
+                else:
+                    bad_idx = (len(shdr_buf) - ELF32_SHDR_SIZE) // e_shentsize + 1
+                raise ValueError(
+                    f"{label}: truncated section header table at index {bad_idx}"
+                )
+
+            raw_shdrs: list[tuple[int, ...]] = [
+                struct.unpack_from("<IIIIIIIIII", shdr_buf, i * e_shentsize)
+                for i in range(e_shnum)
+            ]
+
+            shstrtab = b""
+            if 0 < e_shstrndx < e_shnum:
+                shstr = raw_shdrs[e_shstrndx]
+                sh_off, sh_sz = shstr[4], shstr[5]
+                if sh_sz > 0 and sh_off < file_size:
+                    f.seek(sh_off)
+                    shstrtab = f.read(min(sh_sz, file_size - sh_off))
+
+        shdrs: list[SectionHeader] = []
+        for fields in raw_shdrs:
+            sh_name = fields[0]
+            name = ""
+            if sh_name < len(shstrtab):
+                end = shstrtab.find(b"\x00", sh_name)
+                if end != -1:
+                    name = shstrtab[sh_name:end].decode("utf-8", errors="ignore")
+            shdrs.append(SectionHeader(name, *fields))
+        return shdrs
+
     def _validate_load_segment(
         self,
         ph: ProgramHeader,
@@ -829,6 +918,15 @@ def parse_elf32(
     """Read and parse an ELF32 little-endian binary from ``path``."""
     p = Path(path)
     return Elf32(p.read_bytes(), path=str(p), expected_machine=expected_machine)
+
+
+def read_elf32_section_headers(
+    path: str | os.PathLike[str],
+    *,
+    expected_machine: int | None = None,
+) -> list[SectionHeader]:
+    """Read ELF32 section headers and names from ``path`` without loading section payloads."""
+    return Elf32.read_section_headers(path, expected_machine=expected_machine)
 
 
 def read_elf32_flags(path: str | os.PathLike[str]) -> int:

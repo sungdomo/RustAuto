@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import functools
 import json
 import os
 import re
@@ -54,7 +55,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -3251,9 +3252,8 @@ def load_elf32_objects(object_paths: Sequence[str | Path]) -> list[ElfObjectSect
     for p in expanded:
         if not p.is_file():
             raise ValueError(f"Object file not found for --objects: {p}")
-        elf = elf32_util.Elf32(p.read_bytes(), path=str(p))
         secs: list[tuple[str, int]] = []
-        for sh in elf.section_headers():
+        for sh in elf32_util.read_elf32_section_headers(p):
             if sh.name and (sh.sh_flags & SHF_ALLOC):
                 secs.append((sh.name, sh.sh_flags))
         result.append(
@@ -3298,19 +3298,123 @@ def _parse_attr_filter(expr: str) -> tuple[set[str], set[str]]:
     return req, forbid
 
 
+_ATTR_FLAG_MAP: dict[str, int] = {
+    "r": SHF_ALLOC,
+    "w": SHF_WRITE,
+    "x": SHF_EXECINSTR,
+}
+_ATTR_MASK_BITS = SHF_WRITE | SHF_ALLOC | SHF_EXECINSTR
+_ALLOC_FLAG_BUCKETS: tuple[int, ...] = (
+    SHF_ALLOC,
+    SHF_ALLOC | SHF_WRITE,
+    SHF_ALLOC | SHF_EXECINSTR,
+    SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR,
+)
+
+
+@functools.lru_cache(maxsize=256)
+def _compile_attr_filter(expr: str) -> tuple[int, int]:
+    """Compile a TASKING select attribute filter into ``(req_mask, forbid_mask)``."""
+    req, forbid = _parse_attr_filter(expr)
+    req_mask = SHF_ALLOC
+    for key in req:
+        req_mask |= _ATTR_FLAG_MAP[key]
+    forbid_mask = 0
+    for key in forbid:
+        forbid_mask |= _ATTR_FLAG_MAP[key]
+    return req_mask, forbid_mask
+
+
 def _matches_attr_filter(sh_flags: int, expr: str) -> bool:
     """Return True if ELF32 sh_flags satisfies TASKING attribute filter expression."""
-    if not (sh_flags & SHF_ALLOC):
-        return False
-    req, forbid = _parse_attr_filter(expr)
-    flag_map = {"r": SHF_ALLOC, "w": SHF_WRITE, "x": SHF_EXECINSTR}
-    for key in req:
-        if not (sh_flags & flag_map[key]):
-            return False
-    for key in forbid:
-        if sh_flags & flag_map[key]:
-            return False
-    return True
+    req_mask, forbid_mask = _compile_attr_filter(expr)
+    return (sh_flags & req_mask) == req_mask and (sh_flags & forbid_mask) == 0
+
+
+@functools.lru_cache(maxsize=1024)
+def _compile_fnmatch(pat: str) -> Callable[[str], object]:
+    """Compile a glob pattern once using fnmatch.translate semantics."""
+    return re.compile(fnmatch.translate(pat)).match
+
+
+def _is_literal_glob(pat: str) -> bool:
+    """Return True when ``pat`` contains no fnmatch wildcard metacharacters."""
+    return "*" not in pat and "?" not in pat and "[" not in pat
+
+
+class _ElfObjectIndex:
+    """Pre-indexed ELF32 object metadata and flag-bucketed sections for fast filter resolution."""
+
+    __slots__ = (
+        "basename_counts",
+        "obj_paths",
+        "obj_basenames",
+        "obj_specs",
+        "by_bucket",
+        "by_bucket_literal",
+        "obj_buckets",
+        "_obj_pat_cache",
+        "_resolve_cache",
+    )
+
+    def __init__(self, elf_objects: Sequence[ElfObjectSections]) -> None:
+        basename_counts: dict[str, int] = {}
+        for obj in elf_objects:
+            basename_counts[obj.basename] = basename_counts.get(obj.basename, 0) + 1
+        self.basename_counts = basename_counts
+
+        obj_paths: list[str] = []
+        obj_basenames: list[str] = []
+        obj_specs: list[str] = []
+        by_bucket: dict[int, list[tuple[int, int, str]]] = {b: [] for b in _ALLOC_FLAG_BUCKETS}
+        by_bucket_literal: dict[int, dict[str, list[tuple[int, int]]]] = {
+            b: {} for b in _ALLOC_FLAG_BUCKETS
+        }
+        obj_buckets: list[dict[int, list[tuple[int, str]]]] = []
+
+        for obj_idx, obj in enumerate(elf_objects):
+            obj_paths.append(obj.path)
+            obj_basenames.append(obj.basename)
+            obj_spec = (
+                f"*{obj.basename}"
+                if basename_counts[obj.basename] == 1 and _SELECT_ATOM_RE.fullmatch(obj.basename)
+                else obj.path
+            )
+            obj_specs.append(obj_spec)
+
+            per_obj: dict[int, list[tuple[int, str]]] = {}
+            for sec_idx, (sec_name, sh_flags) in enumerate(obj.sections):
+                if not (sh_flags & SHF_ALLOC):
+                    continue
+                bucket = sh_flags & _ATTR_MASK_BITS
+                by_bucket[bucket].append((obj_idx, sec_idx, sec_name))
+                by_bucket_literal[bucket].setdefault(sec_name, []).append((obj_idx, sec_idx))
+                per_obj.setdefault(bucket, []).append((sec_idx, sec_name))
+            obj_buckets.append(per_obj)
+
+        self.obj_paths = tuple(obj_paths)
+        self.obj_basenames = tuple(obj_basenames)
+        self.obj_specs = tuple(obj_specs)
+        self.by_bucket = by_bucket
+        self.by_bucket_literal = by_bucket_literal
+        self.obj_buckets = obj_buckets
+        self._obj_pat_cache: dict[str, tuple[tuple[int, ...], frozenset[int]]] = {}
+        self._resolve_cache: dict[tuple[str | None, str, int, int], tuple[tuple[str, str], ...]] = {}
+
+    def match_objects(self, obj_pat: str) -> tuple[tuple[int, ...], frozenset[int]]:
+        cached = self._obj_pat_cache.get(obj_pat)
+        if cached is not None:
+            return cached
+        obj_match = _compile_fnmatch(obj_pat)
+        indices = tuple(
+            i
+            for i in range(len(self.obj_paths))
+            if obj_match(self.obj_basenames[i]) is not None
+            or obj_match(self.obj_paths[i]) is not None
+        )
+        res = (indices, frozenset(indices))
+        self._obj_pat_cache[obj_pat] = res
+        return res
 
 
 def _select_rule_pattern(rule: SelectRule | str) -> str:
@@ -3335,6 +3439,8 @@ def _select_to_input_spec(pat: str) -> str:
 def _resolve_filtered_select(
     rule: SelectRule,
     elf_objects: Sequence[ElfObjectSections],
+    *,
+    index: _ElfObjectIndex | None = None,
 ) -> list[tuple[str, str]]:
     """Resolve an attribute-filtered SelectRule against loaded ELF32 objects.
 
@@ -3342,39 +3448,86 @@ def _resolve_filtered_select(
     """
     assert rule.attr_filter is not None
     _arch_pat, obj_pat, sec_pat = _parse_select_parts(rule.pattern)
-    basename_counts: dict[str, int] = {}
-    for obj in elf_objects:
-        basename_counts[obj.basename] = basename_counts.get(obj.basename, 0) + 1
+    req_mask, forbid_mask = _compile_attr_filter(rule.attr_filter)
+    norm_obj_pat = None if obj_pat in (None, "*") else obj_pat
+    cache_key = (norm_obj_pat, sec_pat, req_mask, forbid_mask)
+
+    idx = index if index is not None else _ElfObjectIndex(elf_objects)
+    cached = idx._resolve_cache.get(cache_key)
+    if cached is not None:
+        return list(cached)
+
+    matching_buckets = [
+        b for b in _ALLOC_FLAG_BUCKETS if (b & req_mask) == req_mask and (b & forbid_mask) == 0
+    ]
+    if not matching_buckets:
+        idx._resolve_cache[cache_key] = ()
+        return []
+
+    hits: list[tuple[int, int, str]] = []
+    needs_sort = len(matching_buckets) > 1
+
+    if norm_obj_pat is None:
+        if _is_literal_glob(sec_pat):
+            for b in matching_buckets:
+                locs = idx.by_bucket_literal[b].get(sec_pat)
+                if locs:
+                    for obj_idx, sec_idx in locs:
+                        hits.append((obj_idx, sec_idx, sec_pat))
+        elif sec_pat == "*":
+            for b in matching_buckets:
+                hits.extend(idx.by_bucket[b])
+        else:
+            sec_match = _compile_fnmatch(sec_pat)
+            needs_sort = True
+            for b in matching_buckets:
+                for sec_name, locs in idx.by_bucket_literal[b].items():
+                    if sec_match(sec_name) is not None:
+                        for obj_idx, sec_idx in locs:
+                            hits.append((obj_idx, sec_idx, sec_name))
+    else:
+        matched_objs, matched_obj_set = idx.match_objects(norm_obj_pat)
+        if not matched_objs:
+            idx._resolve_cache[cache_key] = ()
+            return []
+        if _is_literal_glob(sec_pat):
+            for b in matching_buckets:
+                locs = idx.by_bucket_literal[b].get(sec_pat)
+                if locs:
+                    for obj_idx, sec_idx in locs:
+                        if obj_idx in matched_obj_set:
+                            hits.append((obj_idx, sec_idx, sec_pat))
+        else:
+            sec_match = None if sec_pat == "*" else _compile_fnmatch(sec_pat)
+            for obj_idx in matched_objs:
+                per_obj = idx.obj_buckets[obj_idx]
+                for b in matching_buckets:
+                    entries = per_obj.get(b)
+                    if not entries:
+                        continue
+                    for sec_idx, sec_name in entries:
+                        if sec_match is None or sec_match(sec_name) is not None:
+                            hits.append((obj_idx, sec_idx, sec_name))
+
+    if needs_sort and len(hits) > 1:
+        hits.sort()
 
     matched: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
-    for obj in elf_objects:
-        if obj_pat not in (None, "*"):
-            assert obj_pat is not None
-            if not (
-                fnmatch.fnmatchcase(obj.basename, obj_pat)
-                or fnmatch.fnmatchcase(obj.path, obj_pat)
-            ):
-                continue
-        obj_spec = (
-            f"*{obj.basename}"
-            if basename_counts[obj.basename] == 1 and _SELECT_ATOM_RE.fullmatch(obj.basename)
-            else obj.path
-        )
-        for sec_name, sh_flags in obj.sections:
-            if not fnmatch.fnmatchcase(sec_name, sec_pat):
-                continue
-            if not _matches_attr_filter(sh_flags, rule.attr_filter):
-                continue
-            if not _SELECT_ATOM_RE.fullmatch(sec_name):
-                raise ValueError(
-                    f"Unsafe ELF section name {sec_name!r} in {obj.path!r}"
-                )
-            spec = f"{obj_spec}({sec_name})"
-            key = (spec, sec_name)
-            if key not in seen:
-                seen.add(key)
-                matched.append(key)
+    obj_specs = idx.obj_specs
+    obj_paths = idx.obj_paths
+    for obj_idx, _sec_idx, sec_name in hits:
+        if not _SELECT_ATOM_RE.fullmatch(sec_name):
+            raise ValueError(
+                f"Unsafe ELF section name {sec_name!r} in {obj_paths[obj_idx]!r}"
+            )
+        spec = f"{obj_specs[obj_idx]}({sec_name})"
+        key = (spec, sec_name)
+        if key not in seen:
+            seen.add(key)
+            matched.append(key)
+
+    idx._resolve_cache[cache_key] = tuple(matched)
     return matched
 
 
@@ -3426,17 +3579,25 @@ def _infer_section_owner(
     return norm_sp, sp_core
 
 
+def _normalize_copytable_spaces(tbl_spaces: Sequence[str]) -> tuple[set[str], set[str]]:
+    norm_tbl_spaces = {s for s in (_normalize_space(sp) for sp in tbl_spaces) if s}
+    tbl_cores = {c for c in (_space_core_name(s) for s in norm_tbl_spaces) if c}
+    return norm_tbl_spaces, tbl_cores
+
+
 def _section_matches_copytable(
     sec_space: str | None,
     sec_core: str | None,
     tbl_spaces: Sequence[str],
     *,
     single_table: bool,
+    norm_tbl_spaces: set[str] | frozenset[str] | None = None,
+    tbl_cores: set[str] | frozenset[str] | None = None,
 ) -> bool:
     if not tbl_spaces:
         return True
-    norm_tbl_spaces = {s for s in (_normalize_space(sp) for sp in tbl_spaces) if s}
-    tbl_cores = {c for c in (_space_core_name(s) for s in norm_tbl_spaces) if c}
+    if norm_tbl_spaces is None or tbl_cores is None:
+        norm_tbl_spaces, tbl_cores = _normalize_copytable_spaces(tbl_spaces)
 
     if sec_space and sec_space in norm_tbl_spaces:
         return True
@@ -3733,6 +3894,7 @@ def emit_gnu_ld(
         )
 
     elf_objects = load_elf32_objects(objects) if objects else []
+    elf_index = _ElfObjectIndex(elf_objects) if elf_objects else None
 
     # Remove any previous emission-stage diagnostics to keep emit_gnu_ld idempotent
     model.diagnostics = [
@@ -3801,7 +3963,7 @@ def emit_gnu_ld(
             pat = _select_rule_pattern(rule)
             if isinstance(rule, SelectRule) and rule.attr_filter is not None:
                 if elf_objects:
-                    resolved = _resolve_filtered_select(rule, elf_objects)
+                    resolved = _resolve_filtered_select(rule, elf_objects, index=elf_index)
                     if not resolved:
                         lines.append(
                             f"{indent}/* no ELF sections matched {pat} [{rule.attr_filter}] */"
@@ -4196,11 +4358,17 @@ def emit_gnu_ld(
         for tbl in ct_tables:
             if not _IDENT_RE.fullmatch(tbl.symbol):
                 raise ValueError(f"Invalid copytable symbol identifier: {tbl.symbol!r}")
+            norm_tbl_spaces, tbl_cores = _normalize_copytable_spaces(tbl.spaces)
             matched_copy = [
                 sec_name
                 for _, (sec_name, sec_sp, sec_core) in ordered_copy
                 if _section_matches_copytable(
-                    sec_sp, sec_core, tbl.spaces, single_table=single_tbl
+                    sec_sp,
+                    sec_core,
+                    tbl.spaces,
+                    single_table=single_tbl,
+                    norm_tbl_spaces=norm_tbl_spaces,
+                    tbl_cores=tbl_cores,
                 )
             ]
             _emit_copytable_block(
@@ -4222,18 +4390,29 @@ def emit_gnu_ld(
                 if not _IDENT_RE.fullmatch(tbl.symbol):
                     raise ValueError(f"Invalid copytable symbol identifier: {tbl.symbol!r}")
                 emitted_tbl_syms.append(tbl.symbol)
+                norm_tbl_spaces, tbl_cores = _normalize_copytable_spaces(tbl.spaces)
                 matched_copy = [
                     sec_name
                     for _, (sec_name, sec_sp, sec_core) in ordered_copy
                     if _section_matches_copytable(
-                        sec_sp, sec_core, tbl.spaces, single_table=single_tbl
+                        sec_sp,
+                        sec_core,
+                        tbl.spaces,
+                        single_table=single_tbl,
+                        norm_tbl_spaces=norm_tbl_spaces,
+                        tbl_cores=tbl_cores,
                     )
                 ]
                 matched_bss = [
                     sec_name
                     for _, (sec_name, sec_sp, sec_core) in ordered_bss
                     if _section_matches_copytable(
-                        sec_sp, sec_core, tbl.spaces, single_table=single_tbl
+                        sec_sp,
+                        sec_core,
+                        tbl.spaces,
+                        single_table=single_tbl,
+                        norm_tbl_spaces=norm_tbl_spaces,
+                        tbl_cores=tbl_cores,
                     )
                 ]
                 _emit_copytable_block(
@@ -5060,6 +5239,109 @@ section_layout :tc1:linear
         assert "*shared.o(.shared.rx)" in proc_obj.stdout, proc_obj.stdout
         assert "*shared.o(.shared.rw)" in proc_obj.stdout, proc_obj.stdout
         assert "unsupported-select-filter" not in proc_obj.stderr, proc_obj.stderr
+
+        # 8. Regression checks for bitmask filters, multi-bucket ordering, duplicate basenames,
+        # literal vs glob lookups, and matched vs unmatched unsafe section names.
+        assert _matches_attr_filter(SHF_ALLOC | SHF_EXECINSTR, "rx")
+        assert not _matches_attr_filter(SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR, "rx")
+        assert _matches_attr_filter(SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR, "w")
+        assert _matches_attr_filter(SHF_ALLOC | SHF_WRITE, "w")
+        assert not _matches_attr_filter(SHF_ALLOC, "w")
+        assert not _matches_attr_filter(SHF_ALLOC, "-r")
+        assert not _matches_attr_filter(SHF_WRITE | SHF_EXECINSTR, "rx")
+
+        dup_a = Path(td) / "dir_a"
+        dup_b = Path(td) / "dir_b"
+        dup_a.mkdir()
+        dup_b.mkdir()
+        dup_obj_a = dup_a / "dup.o"
+        dup_obj_b = dup_b / "dup.o"
+        # Interleave sections across flag buckets (SHF_ALLOC|SHF_WRITE vs SHF_ALLOC|SHF_WRITE|SHF_EXECINSTR)
+        # and include an unmatched unsafe section name that must not break unrelated rules.
+        dup_obj_a.write_bytes(
+            _build_synthetic_elf32_obj(
+                [
+                    (".mb.1_rwx", SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR),
+                    (".mb.2_rw", SHF_ALLOC | SHF_WRITE),
+                    (".mb.3_rwx", SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR),
+                    (".exact.lit", SHF_ALLOC),
+                    (".unmatched bad name", SHF_ALLOC),
+                ]
+            )
+        )
+        dup_obj_b.write_bytes(
+            _build_synthetic_elf32_obj(
+                [
+                    (".mb.4_rw", SHF_ALLOC | SHF_WRITE),
+                    (".mb.5_rwx", SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR),
+                    (".exact.lit", SHF_ALLOC),
+                ]
+            )
+        )
+        mb_lsl = """
+memory PFLASH0 { mau = 8; size = 1M; type = rom; map (dest=bus:tc0:fpi_bus, dest_offset=0x80000000, size=1M); }
+memory DSPR0 { mau = 8; size = 128K; type = ram; map (dest=bus:tc0:fpi_bus, dest_offset=0x70000000, size=128K); }
+section_layout :tc0:linear
+{
+    group .mb_out (run_addr=mem:DSPR0, load_addr=mem:PFLASH0, align=4)
+    {
+        select ".mb.*" (attributes = w);
+    }
+    group .lit_out (run_addr=mem:PFLASH0, align=4)
+    {
+        select ".exact.lit" (attributes = r);
+    }
+    group .obj_filtered (run_addr=mem:DSPR0, load_addr=mem:PFLASH0, align=4)
+    {
+        select "*dir_b*dup.o:.mb.*" (attributes = w);
+    }
+}
+"""
+        mb_model = parse_lsl(mb_lsl, source_name="mb.lsl")
+        mb_ld = emit_gnu_ld(mb_model, "mb.lsl", objects=[dup_obj_a, dup_obj_b])
+        mb_blk = mb_ld.split(".mb_out : ALIGN(4)")[1].split("}")[0]
+        # Duplicate basenames must emit full paths, and multi-bucket order must preserve (obj, sec) order.
+        expected_mb_order = [
+            f"{dup_obj_a}(.mb.1_rwx)",
+            f"{dup_obj_a}(.mb.2_rw)",
+            f"{dup_obj_a}(.mb.3_rwx)",
+            f"{dup_obj_b}(.mb.4_rw)",
+            f"{dup_obj_b}(.mb.5_rwx)",
+        ]
+        positions = [mb_blk.index(item) for item in expected_mb_order]
+        assert positions == sorted(positions), (expected_mb_order, mb_blk)
+        assert "*dup.o(" not in mb_ld, mb_ld
+
+        lit_blk = mb_ld.split(".lit_out : ALIGN(4)")[1].split("}")[0]
+        assert f"{dup_obj_a}(.exact.lit)" in lit_blk, lit_blk
+        assert f"{dup_obj_b}(.exact.lit)" in lit_blk, lit_blk
+        assert lit_blk.index(f"{dup_obj_a}(.exact.lit)") < lit_blk.index(
+            f"{dup_obj_b}(.exact.lit)"
+        ), lit_blk
+
+        obj_blk = mb_ld.split(".obj_filtered : ALIGN(4)")[1].split("}")[0]
+        assert f"{dup_obj_b}(.mb.4_rw)" in obj_blk, obj_blk
+        assert f"{dup_obj_b}(.mb.5_rwx)" in obj_blk, obj_blk
+        assert str(dup_obj_a) not in obj_blk, obj_blk
+
+        # Matching the unsafe section name must still raise ValueError.
+        unsafe_lsl = """
+memory PFLASH0 { mau = 8; size = 1M; type = rom; map (dest=bus:tc0:fpi_bus, dest_offset=0x80000000, size=1M); }
+section_layout :tc0:linear
+{
+    group .bad_out (run_addr=mem:PFLASH0, align=4)
+    {
+        select ".unmatched*" (attributes = r);
+    }
+}
+"""
+        unsafe_model = parse_lsl(unsafe_lsl, source_name="unsafe.lsl")
+        try:
+            emit_gnu_ld(unsafe_model, "unsafe.lsl", objects=[dup_obj_a])
+        except ValueError as exc:
+            assert "Unsafe ELF section name" in str(exc), str(exc)
+        else:
+            raise AssertionError("Expected ValueError for matched unsafe ELF section name")
 
 
 def run_self_test() -> int:
