@@ -1,35 +1,9 @@
 use rustauto_elf::test_support::{Elf32Builder, ProgramHeaderSpec};
 use rustauto_elf::{EM_TRICORE, EM_V800, ET_EXEC, SHF_EXECINSTR, build_minimal_exec_elf32};
+use rustauto_targets::temp_fs::PrivateTempDir;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let pid = std::process::id();
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rustauto-runner-it-{tag}-{pid}-{seq}"));
-        fs::create_dir_all(&path).expect("failed to create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 /// Builds a minimal TriCore ET_EXEC ELF32 at 0x8000_0000 with a `.symtab` containing `_halt`.
 fn build_tricore_exec_with_halt(halt_addr: u32) -> Vec<u8> {
@@ -69,7 +43,7 @@ fn runner_help_and_version_exit_zero() {
 #[test]
 fn runner_reports_actionable_diagnostic_for_rh850_elf() {
     let bin = env!("CARGO_BIN_EXE_rustauto-runner");
-    let td = TempDir::new("rh850");
+    let td = PrivateTempDir::new("rustauto-runner-it-rh850").expect("failed to create temp dir");
     let elf_path = td.path().join("rh850_app.elf");
     let elf = build_minimal_exec_elf32(EM_V800, 0, 0xFE00_0000, 0xFE00_0000, &[0x00, 0x00]);
     fs::write(&elf_path, elf).unwrap();
@@ -87,7 +61,7 @@ fn runner_reports_actionable_diagnostic_for_rh850_elf() {
 #[test]
 fn runner_standard_mode_executes_tricore_elf_and_prints_d2() {
     let bin = env!("CARGO_BIN_EXE_rustauto-runner");
-    let td = TempDir::new("std-run");
+    let td = PrivateTempDir::new("rustauto-runner-it-std-run").expect("failed to create temp dir");
     let elf_path = td.path().join("demo.elf");
     let mock_qemu = td.path().join("mock-qemu.sh");
 
@@ -136,7 +110,7 @@ EOF\n\
 #[test]
 fn runner_gdb_mode_passes_gdb_stub_flags_via_cli_and_env() {
     let bin = env!("CARGO_BIN_EXE_rustauto-runner");
-    let td = TempDir::new("gdb-run");
+    let td = PrivateTempDir::new("rustauto-runner-it-gdb-run").expect("failed to create temp dir");
     let elf_path = td.path().join("demo.elf");
     let mock_qemu = td.path().join("mock-qemu-gdb.sh");
     let args_out = td.path().join("recorded-args.txt");
@@ -211,7 +185,8 @@ fn build_exec_elf_with_symbols(
 #[test]
 fn runner_rh850_diagnostic_explains_gdb_external_and_env_defaults() {
     let bin = env!("CARGO_BIN_EXE_rustauto-runner");
-    let td = TempDir::new("rh850-diag");
+    let td =
+        PrivateTempDir::new("rustauto-runner-it-rh850-diag").expect("failed to create temp dir");
     let elf_path = td.path().join("rh850_app.elf");
     let elf = build_minimal_exec_elf32(EM_V800, 0, 0xFE00_0000, 0xFE00_0000, &[0x00, 0x00]);
     fs::write(&elf_path, elf).unwrap();
@@ -238,7 +213,8 @@ fn runner_rh850_diagnostic_explains_gdb_external_and_env_defaults() {
 #[test]
 fn runner_rejects_invalid_backend_and_missing_backend_params() {
     let bin = env!("CARGO_BIN_EXE_rustauto-runner");
-    let td = TempDir::new("bad-backend");
+    let td =
+        PrivateTempDir::new("rustauto-runner-it-bad-backend").expect("failed to create temp dir");
     let elf_path = td.path().join("rh850.elf");
     fs::write(
         &elf_path,
@@ -284,7 +260,8 @@ fn runner_rejects_invalid_backend_and_missing_backend_params() {
 #[test]
 fn runner_gdb_backend_executes_rh850_and_tricore_batch_with_mailbox_and_ret() {
     let bin = env!("CARGO_BIN_EXE_rustauto-runner");
-    let td = TempDir::new("gdb-backend");
+    let td =
+        PrivateTempDir::new("rustauto-runner-it-gdb-backend").expect("failed to create temp dir");
     let rh850_elf = td.path().join("rh850_hil.elf");
     let tricore_elf = td.path().join("tricore_app.elf");
     let mock_gdb = td.path().join("mock-gdb.sh");
@@ -421,7 +398,8 @@ fn runner_gdb_backend_executes_rh850_and_tricore_batch_with_mailbox_and_ret() {
 #[test]
 fn runner_gdb_backend_interactive_mode_and_timeout() {
     let bin = env!("CARGO_BIN_EXE_rustauto-runner");
-    let td = TempDir::new("gdb-int-timeout");
+    let td = PrivateTempDir::new("rustauto-runner-it-gdb-int-timeout")
+        .expect("failed to create temp dir");
     let rh850_elf = td.path().join("rh850.elf");
     let mock_interactive = td.path().join("mock-gdb-interactive.sh");
     let mock_slow = td.path().join("mock-gdb-slow.sh");
@@ -498,7 +476,8 @@ fn runner_gdb_backend_interactive_mode_and_timeout() {
 #[test]
 fn runner_external_backend_expands_tokens_propagates_exit_codes_and_enforces_timeout() {
     let bin = env!("CARGO_BIN_EXE_rustauto-runner");
-    let td = TempDir::new("external-sim");
+    let td =
+        PrivateTempDir::new("rustauto-runner-it-external-sim").expect("failed to create temp dir");
     // Filename with spaces and shell metacharacters to verify zero shell interpretation.
     let rh850_elf = td.path().join("my rh850; echo pwned.elf");
     let tricore_elf = td.path().join("tc49x.elf");
@@ -623,7 +602,8 @@ fn runner_external_backend_expands_tokens_propagates_exit_codes_and_enforces_tim
 #[test]
 fn runner_qemu_machine_and_cpu_flags_forward_to_qemu() {
     let bin = env!("CARGO_BIN_EXE_rustauto-runner");
-    let td = TempDir::new("qemu-machine");
+    let td =
+        PrivateTempDir::new("rustauto-runner-it-qemu-machine").expect("failed to create temp dir");
     let elf_path = td.path().join("tc49x.elf");
     let mock_qemu = td.path().join("mock-qemu-args.sh");
     let args_out = td.path().join("qemu-args.txt");
@@ -727,7 +707,7 @@ EOF\n\
 #[test]
 fn runner_streams_rtt_console_before_summary_and_honors_quiet() {
     let bin = env!("CARGO_BIN_EXE_rustauto-runner");
-    let td = TempDir::new("rtt-cli");
+    let td = PrivateTempDir::new("rustauto-runner-it-rtt-cli").expect("failed to create temp dir");
     let elf_path = td.path().join("std_demo.elf");
     let mock_qemu = td.path().join("mock-qemu-rtt.py");
 
@@ -837,7 +817,8 @@ else:
 #[test]
 fn runner_gdb_rejects_injected_targets_and_symbols_before_spawning_gdb() {
     let bin = env!("CARGO_BIN_EXE_rustauto-runner");
-    let td = TempDir::new("gdb-inject");
+    let td =
+        PrivateTempDir::new("rustauto-runner-it-gdb-inject").expect("failed to create temp dir");
     let rh850_elf = td.path().join("minimal_rh850.elf");
     let canary_gdb = td.path().join("canary-gdb.sh");
     let canary_file = td.path().join("gdb-was-invoked.txt");
@@ -1025,7 +1006,8 @@ fn runner_gdb_backend_bidirectional_rtt_batch_quiet_and_echo() {
     use std::process::Stdio;
 
     let bin = env!("CARGO_BIN_EXE_rustauto-runner");
-    let td = TempDir::new("gdb-rtt-cli");
+    let td =
+        PrivateTempDir::new("rustauto-runner-it-gdb-rtt-cli").expect("failed to create temp dir");
     let rh850_elf = td.path().join("rh850_rtt.elf");
     let tricore_elf = td.path().join("tricore_rtt.elf");
     let mock_gdb = td.path().join("mock-gdb-rtt.py");
@@ -1200,7 +1182,8 @@ fn runner_flash_mode_validates_elf_and_invokes_gdb_load_and_external_flasher() {
     use rustauto_elf::test_support::{SHF_ALLOC, SectionSpec};
 
     let bin = env!("CARGO_BIN_EXE_rustauto-runner");
-    let td = TempDir::new("flash-cli");
+    let td =
+        PrivateTempDir::new("rustauto-runner-it-flash-cli").expect("failed to create temp dir");
 
     let build_tc4_flash = |confirmation: u32| {
         let bmhd = Tc4xxBmhd::with_confirmation(
@@ -1447,7 +1430,7 @@ fn runner_gdb_defers_rtt_stdin_past_ram_and_flash_startup_on_tricore_and_rh850()
     use std::process::Stdio;
 
     let bin = env!("CARGO_BIN_EXE_rustauto-runner");
-    let td = TempDir::new("gdb-rtt-defer-ram-flash");
+    let td = PrivateTempDir::new("gdb-rtt-defer-ram-flash").unwrap();
     let mock_gdb = td.path().join("mock-gdb-startup-sim.py");
 
     // Mock GDB batch simulator that faithfully models startup .bss clearing and .data copy:
@@ -1633,7 +1616,7 @@ if "RUSTAUTO_RTT_DROPPED=" in script:
 #[test]
 fn runner_gdb_stream_cli_delivers_over_4kib_warns_on_drops_and_drains_on_timeout() {
     let bin = env!("CARGO_BIN_EXE_rustauto-runner");
-    let td = TempDir::new("gdb-stream-cli-4k");
+    let td = PrivateTempDir::new("gdb-stream-cli-4k").unwrap();
     let elf_path = td.path().join("tricore_stream.elf");
     let mock_gdb = td.path().join("mock-gdb-mi-cli.py");
 

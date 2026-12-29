@@ -1,7 +1,7 @@
+use rustauto_targets::temp_fs::PrivateTempDir;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -12,28 +12,6 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("rustauto_{prefix}_{pid}_{id}"));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
 #[test]
 fn tricore_clock_and_watchdog_unit_tests_pass_on_host() {
     let root = repo_root();
@@ -42,9 +20,9 @@ fn tricore_clock_and_watchdog_unit_tests_pass_on_host() {
     let watchdog_path = root.join("crates/rustauto-tricore/src/watchdog.rs");
     let bringup_path = root.join("crates/rustauto-tricore/src/bringup.rs");
 
-    let tmp = TempDir::new("tricore_bringup_unit");
-    let harness_src = tmp.path.join("harness.rs");
-    let harness_bin = tmp.path.join("harness_bin");
+    let tmp = PrivateTempDir::new("rustauto_tricore_bringup_unit").expect("create temp dir");
+    let harness_src = tmp.path().join("harness.rs");
+    let harness_bin = tmp.path().join("harness_bin");
 
     let code = format!(
         r#"
@@ -187,9 +165,9 @@ fn rh850_clock_error_hook_and_status_tracking_pass_on_host() {
     let watchdog_path = root.join("crates/rustauto-rh850/src/watchdog.rs");
     let bringup_path = root.join("crates/rustauto-rh850/src/bringup.rs");
 
-    let tmp = TempDir::new("rh850_bringup_unit");
-    let harness_src = tmp.path.join("harness.rs");
-    let harness_bin = tmp.path.join("harness_bin");
+    let tmp = PrivateTempDir::new("rustauto_rh850_bringup_unit").expect("create temp dir");
+    let harness_src = tmp.path().join("harness.rs");
+    let harness_bin = tmp.path().join("harness_bin");
 
     let code = format!(
         r#"
@@ -308,11 +286,11 @@ mod bringup_tests {{
 #[test]
 fn tricore_and_rh850_bringup_features_compile_nostd_without_warnings() {
     let root = repo_root();
-    let tmp = TempDir::new("bringup_nostd");
+    let tmp = PrivateTempDir::new("rustauto_bringup_nostd").expect("create temp dir");
 
     // Verify TriCore bringup compiles under #![no_std] with all bringup-* features enabled.
-    let tc_src = tmp.path.join("tc_nostd.rs");
-    let tc_out = tmp.path.join("libtc_nostd.rlib");
+    let tc_src = tmp.path().join("tc_nostd.rs");
+    let tc_out = tmp.path().join("libtc_nostd.rlib");
     let tc_code = format!(
         r#"
 #![no_std]
@@ -402,8 +380,8 @@ pub mod bringup;
     }
 
     // Verify RH850 bringup compiles under #![no_std] with and without bringup-* features.
-    let rh_src = tmp.path.join("rh_nostd.rs");
-    let rh_out = tmp.path.join("librh_nostd.rlib");
+    let rh_src = tmp.path().join("rh_nostd.rs");
+    let rh_out = tmp.path().join("librh_nostd.rlib");
     let rh_code = format!(
         r#"
 #![no_std]

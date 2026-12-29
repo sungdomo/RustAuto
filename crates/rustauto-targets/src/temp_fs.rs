@@ -13,7 +13,7 @@ pub const MAX_TEMP_DIR_ATTEMPTS: usize = 64;
 
 #[derive(Debug)]
 pub struct PrivateTempDir {
-    path: PathBuf,
+    path: Option<PathBuf>,
 }
 
 impl PrivateTempDir {
@@ -55,7 +55,11 @@ impl PrivateTempDir {
         for _ in 0..MAX_TEMP_DIR_ATTEMPTS {
             let candidate = base_dir.join(next_name());
             match builder.create(&candidate) {
-                Ok(()) => return Ok(Self { path: candidate }),
+                Ok(()) => {
+                    return Ok(Self {
+                        path: Some(candidate),
+                    });
+                }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(err) => {
                     return Err(format!(
@@ -73,13 +77,21 @@ impl PrivateTempDir {
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        self.path
+            .as_deref()
+            .expect("PrivateTempDir path already taken")
+    }
+
+    pub fn into_path(mut self) -> PathBuf {
+        self.path.take().expect("PrivateTempDir path already taken")
     }
 }
 
 impl Drop for PrivateTempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_dir_all(path);
+        }
     }
 }
 
@@ -305,5 +317,28 @@ mod tests {
             b"CANARY-UNTOUCHED\n",
             "symlink target must not be overwritten"
         );
+    }
+
+    #[test]
+    fn private_temp_dir_into_path_preserves_directory_after_drop() {
+        let preserved = {
+            let guard = PrivateTempDir::new_with_suffix("rustauto_self_test", "into_path")
+                .expect("failed to create temp dir");
+            let sentinel = guard.path().join("sentinel.txt");
+            fs::write(&sentinel, b"persisted").expect("failed to write sentinel");
+            guard.into_path()
+        };
+
+        assert!(
+            preserved.is_dir(),
+            "expected directory to persist after into_path: {}",
+            preserved.display()
+        );
+        assert_eq!(
+            fs::read(preserved.join("sentinel.txt")).expect("sentinel should still exist"),
+            b"persisted"
+        );
+
+        fs::remove_dir_all(&preserved).expect("cleanup preserved directory");
     }
 }

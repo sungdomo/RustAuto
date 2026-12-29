@@ -277,22 +277,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
-
-    fn unique_temp_dir(label: &str) -> PathBuf {
-        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!(
-            "rustauto_toolchain_test_{}_{}_{}",
-            std::process::id(),
-            id,
-            label
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::temp_fs::PrivateTempDir;
 
     fn make_tc_root(dir: &Path) -> PathBuf {
         fs::create_dir_all(dir.join("bin")).unwrap();
@@ -301,20 +286,21 @@ mod tests {
 
     #[test]
     fn enforces_strict_precedence_order() {
-        let base = unique_temp_dir("precedence");
-        let explicit = make_tc_root(&base.join("explicit"));
-        let env_dir = make_tc_root(&base.join("env_dir"));
-        let env_prefix = make_tc_root(&base.join("env_prefix"));
-        let env_tc = make_tc_root(&base.join("env_tc"));
-        let exe_prefix = make_tc_root(&base.join("exe_prefix"));
+        let base =
+            PrivateTempDir::new_with_suffix("rustauto_toolchain_test", "precedence").unwrap();
+        let explicit = make_tc_root(&base.path().join("explicit"));
+        let env_dir = make_tc_root(&base.path().join("env_dir"));
+        let env_prefix = make_tc_root(&base.path().join("env_prefix"));
+        let env_tc = make_tc_root(&base.path().join("env_tc"));
+        let exe_prefix = make_tc_root(&base.path().join("exe_prefix"));
         let exe_path = exe_prefix.join("bin").join("rustauto-self-test");
         fs::write(&exe_path, "").unwrap();
 
-        let home = base.join("home");
+        let home = base.path().join("home");
         let home_current = make_tc_root(&home.join(".local/rustauto/current"));
         let home_default = make_tc_root(&home.join(".local/rustauto"));
 
-        let repo = base.join("repo");
+        let repo = base.path().join("repo");
         fs::create_dir_all(repo.join("targets")).unwrap();
         fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
         let nested_cwd = repo.join("crates/demo");
@@ -402,7 +388,7 @@ mod tests {
         assert_eq!(resolved.source, ToolchainSource::CurrentExe);
 
         // 6a. ~/.local/rustauto/current beats ~/.local/rustauto.
-        let non_bin_exe = base.join("target/debug/tool");
+        let non_bin_exe = base.path().join("target/debug/tool");
         let ctx_home = ToolchainDiscoveryContext {
             explicit: None,
             current_exe: Some(&non_bin_exe),
@@ -430,22 +416,21 @@ mod tests {
                 .unwrap();
         assert_eq!(resolved.root, repo_tc);
         assert_eq!(resolved.source, ToolchainSource::RepoBuildToolchain);
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn fails_closed_with_checked_locations_when_missing_or_invalid() {
-        let base = unique_temp_dir("fail_closed");
-        let home = base.join("empty_home");
-        let outside = base.join("outside");
+        let base =
+            PrivateTempDir::new_with_suffix("rustauto_toolchain_test", "fail_closed").unwrap();
+        let home = base.path().join("empty_home");
+        let outside = base.path().join("outside");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&outside).unwrap();
 
         // Missing everywhere lists checked locations and remediation.
         let ctx = ToolchainDiscoveryContext {
             explicit: None,
-            current_exe: Some(&base.join("target/debug/cargo-rustauto-cov")),
+            current_exe: Some(&base.path().join("target/debug/cargo-rustauto-cov")),
             current_dir: Some(&outside),
             home_dir: Some(&home),
         };
@@ -463,8 +448,8 @@ mod tests {
         assert!(msg.contains(ENV_TOOLCHAIN), "{msg}");
 
         // Invalid explicit path fails closed even when valid env var exists.
-        let valid_env = make_tc_root(&base.join("valid_env"));
-        let bad_explicit = base.join("does_not_exist");
+        let valid_env = make_tc_root(&base.path().join("valid_env"));
+        let bad_explicit = base.path().join("does_not_exist");
         let ctx_bad = ToolchainDiscoveryContext {
             explicit: Some(&bad_explicit),
             current_exe: None,
@@ -500,13 +485,12 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains(ENV_TOOLCHAIN_DIR));
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn resolves_rustauto_home_current_and_root_without_home_fallback() {
-        let base = unique_temp_dir("rustauto_home");
+        let base_guard = PrivateTempDir::new("rustauto_home").unwrap();
+        let base = base_guard.path();
         let conflicting_home = base.join("home");
         let _home_current = make_tc_root(&conflicting_home.join(".local/rustauto/current"));
         let _home_default = make_tc_root(&conflicting_home.join(".local/rustauto"));
@@ -636,7 +620,5 @@ mod tests {
             conflicting_home.join(".local/rustauto/current")
         );
         assert_eq!(resolved.source, ToolchainSource::HomeCurrent);
-
-        let _ = fs::remove_dir_all(&base);
     }
 }

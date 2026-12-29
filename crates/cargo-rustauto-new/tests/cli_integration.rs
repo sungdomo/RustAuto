@@ -1,22 +1,6 @@
+use rustauto_targets::temp_fs::PrivateTempDir;
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-fn unique_temp_dir(tag: &str) -> PathBuf {
-    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "cargo_rustauto_new_cli_test_{}_{}_{}",
-        std::process::id(),
-        id,
-        tag
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 fn new_bin() -> &'static str {
     env!("CARGO_BIN_EXE_cargo-rustauto-new")
@@ -24,7 +8,9 @@ fn new_bin() -> &'static str {
 
 #[test]
 fn cli_fails_closed_on_missing_prefix_and_allows_explicit_opt_in() {
-    let base = unique_temp_dir("fail_closed_cli");
+    let base_guard =
+        PrivateTempDir::new_with_suffix("cargo_rustauto_new_cli_test", "fail_closed_cli").unwrap();
+    let base = base_guard.path();
     let empty_home = base.join("empty_home");
     let outside = base.join("outside");
     fs::create_dir_all(&empty_home).unwrap();
@@ -123,6 +109,4 @@ fn cli_fails_closed_on_missing_prefix_and_allows_explicit_opt_in() {
     );
     assert!(dest_opt_in.join("Cargo.toml").is_file());
     assert!(dest_opt_in.join("build.rs").is_file());
-
-    let _ = fs::remove_dir_all(&base);
 }

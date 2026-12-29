@@ -2,25 +2,12 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustauto_targets::self_test::generate_manifest_file;
+use rustauto_targets::temp_fs::PrivateTempDir;
 
 fn rustauto_up_bin() -> &'static str {
     env!("CARGO_BIN_EXE_rustauto-up")
-}
-
-fn make_temp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "rustauto-up-integ-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&dir).expect("create temp dir");
-    dir
 }
 
 fn write_executable(path: &Path, content: &str) {
@@ -158,7 +145,8 @@ fn cli_help_version_and_invalid_usage() {
 
 #[test]
 fn post_delete_lifecycle_manifests_and_offline_roundtrip() {
-    let root = make_temp_dir("lifecycle");
+    let _root_guard = PrivateTempDir::new("rustauto-up-integ-lifecycle").expect("create temp dir");
+    let root = _root_guard.path().to_path_buf();
     let home = root.join("rustauto-home");
     let mock_bin = root.join("mock-bin");
     let rustup_state = root.join("rustup-state");
@@ -410,13 +398,12 @@ fn post_delete_lifecycle_manifests_and_offline_roundtrip() {
     assert!(!home.join("toolchains/0.4.0").exists());
     assert!(!rustup_state.join("rustauto-0.4.0").exists());
     assert!(persistent_up.is_file());
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn install_rejects_corrupted_archive_without_modifying_target() {
-    let root = make_temp_dir("corrupt");
+    let _root_guard = PrivateTempDir::new("rustauto-up-integ-corrupt").expect("create temp dir");
+    let root = _root_guard.path().to_path_buf();
     let home = root.join("rustauto-home");
     let archive_ok = root.join("rustauto-0.4.0-ok");
     create_synthetic_archive_dir(&archive_ok, "0.4.0");
@@ -450,13 +437,12 @@ fn install_rejects_corrupted_archive_without_modifying_target() {
     );
     assert!(!bad.status.success());
     assert_eq!(fs::read_to_string(&sentinel).unwrap(), "intact");
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn link_order_verify_exclusion_channel_alias_and_missing_rustup_preflight() {
-    let root = make_temp_dir("contracts");
+    let root_guard = PrivateTempDir::new("rustauto-up-contracts").unwrap();
+    let root = root_guard.path();
     let home = root.join("rustauto-home");
     let mock_bin = root.join("mock-bin");
     let rustup_state = root.join("rustup-state");
@@ -496,7 +482,7 @@ fn link_order_verify_exclusion_channel_alias_and_missing_rustup_preflight() {
         bin,
         &["install", "--link", "custom", archive_040.to_str().unwrap()],
         &home,
-        &root,
+        root,
         Some(&mock_bin),
         Some(&rustup_state),
     );
@@ -515,7 +501,7 @@ fn link_order_verify_exclusion_channel_alias_and_missing_rustup_preflight() {
         bin,
         &["activate", "--link", "custom2", "0.4.0"],
         &home,
-        &root,
+        root,
         Some(&mock_bin),
         Some(&rustup_state),
     );
@@ -557,6 +543,4 @@ fn link_order_verify_exclusion_channel_alias_and_missing_rustup_preflight() {
             .join("bin/rustc")
             .to_string_lossy()
     );
-
-    let _ = fs::remove_dir_all(&root);
 }

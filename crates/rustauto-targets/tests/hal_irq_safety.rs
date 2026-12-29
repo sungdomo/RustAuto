@@ -1,7 +1,7 @@
+use rustauto_targets::temp_fs::PrivateTempDir;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -10,28 +10,6 @@ fn repo_root() -> PathBuf {
         .parent()
         .expect("repo root")
         .to_path_buf()
-}
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("rustauto_{prefix}_{pid}_{id}"));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
 }
 
 /// Extract the body of a Rust function definition starting from `fn <name>` up to its matching `}`.
@@ -233,8 +211,8 @@ fn atomic64_asm_blocks_omit_nomem_and_compile_on_host() {
         "rustauto-atomic64 must not pass `nomem` to any IRQ/barrier asm! block"
     );
 
-    let tmp = TempDir::new("atomic64_build");
-    let out = tmp.path.join("librustauto_atomic64.rlib");
+    let tmp = PrivateTempDir::new("rustauto_atomic64_build").expect("create temp dir");
+    let out = tmp.path().join("librustauto_atomic64.rlib");
     let output = Command::new("rustc")
         .args(["--edition=2024", "--crate-type=lib", "-O", "-D", "warnings"])
         .arg(&path)
@@ -251,9 +229,9 @@ fn atomic64_asm_blocks_omit_nomem_and_compile_on_host() {
 
 #[test]
 fn llvm_ir_emits_memory_clobbers_and_preserves_loads_and_spin_waits_at_opt() {
-    let tmp = TempDir::new("llvm_ir_clobbers");
-    let src_path = tmp.path.join("clobber_proof.rs");
-    let ll_path = tmp.path.join("clobber_proof.ll");
+    let tmp = PrivateTempDir::new("rustauto_llvm_ir_clobbers").expect("create temp dir");
+    let src_path = tmp.path().join("clobber_proof.rs");
+    let ll_path = tmp.path().join("clobber_proof.ll");
 
     let proof_src = r#"
 #![no_std]
@@ -411,11 +389,12 @@ fn tricore_and_rh850_critical_section_compile_nostd_deny_docs_and_reject_send() 
     for (arch, path) in crates {
         let src = fs::read_to_string(&path).expect("read HAL lib.rs");
         let section = extract_critical_section_section(&src);
-        let tmp = TempDir::new(&format!("cs_check_{arch}"));
+        let tmp =
+            PrivateTempDir::new(&format!("rustauto_cs_check_{arch}")).expect("create temp dir");
 
         // 1. Verify #![no_std] + #![deny(missing_docs)] + #![deny(clippy::missing_safety_doc)]
-        let lib_path = tmp.path.join("lib.rs");
-        let rlib_path = tmp.path.join("libcs.rlib");
+        let lib_path = tmp.path().join("lib.rs");
+        let rlib_path = tmp.path().join("libcs.rlib");
         let harness = format!(
             "#![no_std]\n\
              #![deny(missing_docs)]\n\
@@ -477,8 +456,8 @@ fn tricore_and_rh850_critical_section_compile_nostd_deny_docs_and_reject_send() 
         }
 
         // 2. Verify CriticalSection is !Send.
-        let not_send_path = tmp.path.join("not_send.rs");
-        let not_send_out = tmp.path.join("libnot_send.rlib");
+        let not_send_path = tmp.path().join("not_send.rs");
+        let not_send_out = tmp.path().join("libnot_send.rlib");
         let not_send_src = format!(
             "#![no_std]\n\
              pub unsafe fn disable_and_save() -> u32 {{ 0 }}\n\
@@ -517,9 +496,9 @@ fn tricore_and_rh850_raii_guards_restore_on_normal_early_return_nested_and_unwin
     let tc_section = extract_critical_section_section(&tc_src);
     let rh_section = extract_critical_section_section(&rh_src);
 
-    let tmp = TempDir::new("raii_runtime");
-    let bin_src = tmp.path.join("raii_test.rs");
-    let bin_exe = tmp.path.join("raii_test");
+    let tmp = PrivateTempDir::new("rustauto_raii_runtime").expect("create temp dir");
+    let bin_src = tmp.path().join("raii_test.rs");
+    let bin_exe = tmp.path().join("raii_test");
 
     let runner = format!(
         r#"
@@ -794,9 +773,9 @@ fn rh850_isr_macros_compile_with_deny_docs_and_expand_expected_trampolines() {
     let macros_section = extract_rh850_isr_macros_section(&src);
 
     // 1. Verify macro definitions compile cleanly under #![no_std] + #![deny(missing_docs)] + -D warnings.
-    let tmp = TempDir::new("rh850_isr_macros");
-    let lib_src = tmp.path.join("isr_macros_lib.rs");
-    let lib_rlib = tmp.path.join("libisr_macros.rlib");
+    let tmp = PrivateTempDir::new("rustauto_rh850_isr_macros").expect("create temp dir");
+    let lib_src = tmp.path().join("isr_macros_lib.rs");
+    let lib_rlib = tmp.path().join("libisr_macros.rlib");
     let lib_harness = format!(
         "#![no_std]\n\
          #![deny(missing_docs)]\n\
@@ -855,7 +834,7 @@ fn rh850_isr_macros_compile_with_deny_docs_and_expand_expected_trampolines() {
         .replace("#[unsafe(no_mangle)]\n", "")
         .replace("target_feature = \"fpu\"", "feature = \"mock_fpu\"");
 
-    let expand_src = tmp.path.join("isr_expand_test.rs");
+    let expand_src = tmp.path().join("isr_expand_test.rs");
     let expand_harness = format!(
         r#"
 use std::cell::RefCell;
@@ -1005,7 +984,7 @@ fn main() {{
         ("with_fpu", vec!["--cfg", "feature=\"mock_fpu\""]),
         ("without_fpu", vec![]),
     ] {
-        let exe = tmp.path.join(format!("isr_expand_{label}"));
+        let exe = tmp.path().join(format!("isr_expand_{label}"));
         let mut cmd = Command::new("rustc");
         cmd.args(["--edition=2024", "-o"]).arg(&exe);
         cmd.args(&extra_args);
@@ -1039,9 +1018,9 @@ fn tricore_ir_module_compiles_with_deny_docs_clippy_and_passes_mmio_and_macro_te
 
     // 1. Verify ir.rs compiles cleanly under #![no_std], #![deny(missing_docs)],
     //    #![deny(clippy::missing_safety_doc)], and -D warnings (rustc + clippy-driver).
-    let tmp = TempDir::new("tricore_ir_check");
-    let lib_src = tmp.path.join("tricore_ir_check.rs");
-    let lib_rlib = tmp.path.join("libtricore_ir_check.rlib");
+    let tmp = PrivateTempDir::new("rustauto_tricore_ir_check").expect("create temp dir");
+    let lib_src = tmp.path().join("tricore_ir_check.rs");
+    let lib_rlib = tmp.path().join("libtricore_ir_check.rlib");
     let lib_harness = format!(
         "#![no_std]\n\
          #![deny(missing_docs)]\n\
@@ -1106,8 +1085,8 @@ fn tricore_ir_module_compiles_with_deny_docs_clippy_and_passes_mmio_and_macro_te
     //    dsync/isync barriers, software request -> ISR dispatch -> clear -> return, and
     //    `tricore_interrupt!` / `tricore_inttab!` macro expansion.
     let ir_capture = ir_src.replace("core::arch::global_asm!", "capture_global_asm!");
-    let bin_src = tmp.path.join("tricore_ir_runtime.rs");
-    let bin_exe = tmp.path.join("tricore_ir_runtime");
+    let bin_src = tmp.path().join("tricore_ir_runtime.rs");
+    let bin_exe = tmp.path().join("tricore_ir_runtime");
     let runtime_harness = format!(
         r#"
 use std::cell::RefCell;
@@ -1275,9 +1254,9 @@ fn rh850_intc_module_compiles_with_deny_docs_clippy_and_passes_mmio_and_macro_te
 
     // 1. Verify intc.rs compiles cleanly under #![no_std], #![deny(missing_docs)],
     //    #![deny(clippy::missing_safety_doc)], and -D warnings (rustc + clippy-driver).
-    let tmp = TempDir::new("rh850_intc_check");
-    let lib_src = tmp.path.join("rh850_intc_check.rs");
-    let lib_rlib = tmp.path.join("librh850_intc_check.rlib");
+    let tmp = PrivateTempDir::new("rustauto_rh850_intc_check").expect("create temp dir");
+    let lib_src = tmp.path().join("rh850_intc_check.rs");
+    let lib_rlib = tmp.path().join("librh850_intc_check.rlib");
     let lib_harness = format!(
         "#![no_std]\n\
          #![deny(missing_docs)]\n\
@@ -1342,8 +1321,8 @@ fn rh850_intc_module_compiles_with_deny_docs_clippy_and_passes_mmio_and_macro_te
     //    volatile MMIO + syncm/syncp barriers, table-reference software request ->
     //    .eiint_table dispatch -> clear -> return, and `rh850_eiint_vector!` macro expansion.
     let intc_capture = intc_src.replace("core::arch::global_asm!", "capture_global_asm!");
-    let bin_src = tmp.path.join("rh850_intc_runtime.rs");
-    let bin_exe = tmp.path.join("rh850_intc_runtime");
+    let bin_src = tmp.path().join("rh850_intc_runtime.rs");
+    let bin_exe = tmp.path().join("rh850_intc_runtime");
     let runtime_harness = format!(
         r#"
 use std::sync::atomic::{{AtomicUsize, Ordering}};

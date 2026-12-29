@@ -1,12 +1,10 @@
+use rustauto_targets::temp_fs::PrivateTempDir;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
-
-static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
 fn targets_bin() -> &'static str {
     env!("CARGO_BIN_EXE_rustauto-targets")
@@ -26,19 +24,6 @@ fn repo_root() -> PathBuf {
         .join("..")
         .canonicalize()
         .unwrap()
-}
-
-fn unique_temp_dir(stem: &str) -> PathBuf {
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "rustauto_targets_cli_test_{}_{}_{}",
-        std::process::id(),
-        id,
-        stem
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 #[test]
@@ -80,15 +65,17 @@ fn rustauto_targets_help_and_version_stdout_exit_zero() {
 fn rustauto_targets_equals_root_and_invalid_args() {
     let root = repo_root();
     let root_arg = format!("--root={}", root.display());
-    let outside = unique_temp_dir("targets_equals_root");
+    let outside_guard =
+        PrivateTempDir::new_with_suffix("rustauto_targets_cli_test", "targets_equals_root")
+            .unwrap();
+    let outside = outside_guard.path();
 
     // Passing --root=<path> works even when cwd is outside the repository.
     let out = Command::new(targets_bin())
-        .current_dir(&outside)
+        .current_dir(outside)
         .args(["check", &root_arg])
         .output()
         .unwrap();
-    let _ = fs::remove_dir_all(&outside);
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -130,7 +117,9 @@ fn run_command_retry_etxtbsy(cmd: &mut Command) -> Output {
 
 #[test]
 fn relocated_rustauto_targets_discovers_repo_root_at_runtime() {
-    let bin_dir = unique_temp_dir("relocated_bin");
+    let bin_dir_guard =
+        PrivateTempDir::new_with_suffix("rustauto_targets_cli_test", "relocated_bin").unwrap();
+    let bin_dir = bin_dir_guard.path();
     let relocated_bin = bin_dir.join(
         Path::new(targets_bin())
             .file_name()
@@ -162,10 +151,9 @@ fn relocated_rustauto_targets_discovers_repo_root_at_runtime() {
     // Run relocated binary from outside any repo checkout -> clear error, exit 1.
     let out_outside = run_command_retry_etxtbsy(
         Command::new(&relocated_bin)
-            .current_dir(&bin_dir)
+            .current_dir(bin_dir)
             .arg("check"),
     );
-    let _ = fs::remove_dir_all(&bin_dir);
     assert_eq!(out_outside.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out_outside.stderr);
     assert!(
@@ -485,7 +473,9 @@ fn rustauto_self_test_clean_prefix_json_and_failure_codes() {
         EXIT_RUSTUP_FAILURE, EXIT_SYSROOT_FAILURE,
     };
 
-    let prefix = unique_temp_dir("self_test_clean");
+    let prefix_guard =
+        PrivateTempDir::new_with_suffix("rustauto_targets_cli_test", "self_test_clean").unwrap();
+    let prefix = prefix_guard.path().to_path_buf();
     create_mock_toolchain_prefix(&prefix);
 
     // 1. Clean prefix passes with exit 0 and emits QEMU-only tc162 warning.
@@ -578,8 +568,6 @@ fn rustauto_self_test_clean_prefix_json_and_failure_codes() {
         .output()
         .unwrap();
     assert_eq!(bin_out.status.code(), Some(EXIT_BINARY_FAILURE));
-
-    let _ = fs::remove_dir_all(&prefix);
 }
 
 #[test]
@@ -589,7 +577,10 @@ fn rustauto_self_test_manifest_error_order_single_and_empty() {
     use rustauto_targets::self_test::EXIT_MANIFEST_FAILURE;
     use rustauto_targets::sha256::sha256_file;
 
-    let prefix = unique_temp_dir("self_test_manifest_cases");
+    let prefix_guard =
+        PrivateTempDir::new_with_suffix("rustauto_targets_cli_test", "self_test_manifest_cases")
+            .unwrap();
+    let prefix = prefix_guard.path().to_path_buf();
     create_mock_toolchain_prefix(&prefix);
 
     // 1. Interleaved malformed, missing, and mismatched entries preserve manifest line order in JSON.
@@ -702,8 +693,6 @@ fn rustauto_self_test_manifest_error_order_single_and_empty() {
         "stdout={}",
         String::from_utf8_lossy(&empty_out.stdout)
     );
-
-    let _ = fs::remove_dir_all(&prefix);
 }
 
 #[test]
@@ -715,7 +704,12 @@ fn rustauto_self_test_compile_link_skip_sbom_and_ide_assets() {
         EXIT_MANIFEST_FAILURE, EXIT_SYSROOT_FAILURE,
     };
 
-    let prefix = unique_temp_dir("self_test_compile_link_and_sbom");
+    let prefix_guard = PrivateTempDir::new_with_suffix(
+        "rustauto_targets_cli_test",
+        "self_test_compile_link_and_sbom",
+    )
+    .unwrap();
+    let prefix = prefix_guard.path().to_path_buf();
     create_mock_toolchain_prefix(&prefix);
     // Remove MANIFEST.sha256 so replacing binaries isolates exit code 15 (compile-link)
     // from exit code 13 (manifest hash mismatch).
@@ -855,8 +849,6 @@ fn rustauto_self_test_compile_link_skip_sbom_and_ide_assets() {
         .output()
         .unwrap();
     assert_eq!(missing_libexec.status.code(), Some(EXIT_BINARY_FAILURE));
-
-    let _ = fs::remove_dir_all(&prefix);
 }
 
 #[test]
@@ -864,7 +856,9 @@ fn rustauto_self_test_compile_link_skip_sbom_and_ide_assets() {
 fn rustauto_safety_check_cli_emits_audit_manifest_and_enforces_clang_and_rh850() {
     use rustauto_targets::json::{JsonValue, parse_json};
 
-    let dir = unique_temp_dir("safety_check_audit");
+    let dir_guard =
+        PrivateTempDir::new_with_suffix("rustauto_targets_cli_test", "safety_check_audit").unwrap();
+    let dir = dir_guard.path().to_path_buf();
     let fake_clangxx = dir.join("clang++");
     write_executable(
         &fake_clangxx,
@@ -940,8 +934,6 @@ fn rustauto_safety_check_cli_emits_audit_manifest_and_enforces_clang_and_rh850()
             .and_then(JsonValue::as_str),
         Some("fail")
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -949,7 +941,10 @@ fn rustauto_safety_check_cli_emits_audit_manifest_and_enforces_clang_and_rh850()
 fn rustauto_safety_check_sidecar_cache_skips_version_probes_and_honors_opt_out() {
     use rustauto_targets::audit_cache_path;
 
-    let dir = unique_temp_dir("safety_check_cache_hit");
+    let dir_guard =
+        PrivateTempDir::new_with_suffix("rustauto_targets_cli_test", "safety_check_cache_hit")
+            .unwrap();
+    let dir = dir_guard.path().to_path_buf();
     let probe_log = dir.join("probes.log");
     let fake_clang = dir.join("clang");
     write_executable(
@@ -1027,8 +1022,6 @@ fn rustauto_safety_check_sidecar_cache_skips_version_probes_and_honors_opt_out()
         fs::read(&uncached_manifest).unwrap(),
         "cached and uncached manifests must be byte-for-byte identical"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1037,7 +1030,12 @@ fn rustauto_safety_check_invalidates_sidecar_cache_on_compiler_replacement() {
     use rustauto_targets::json::{JsonValue, parse_json};
     use rustauto_targets::sha256::sha256_file;
 
-    let dir = unique_temp_dir("safety_check_cache_invalidate");
+    let dir_guard = PrivateTempDir::new_with_suffix(
+        "rustauto_targets_cli_test",
+        "safety_check_cache_invalidate",
+    )
+    .unwrap();
+    let dir = dir_guard.path().to_path_buf();
     let fake_clang = dir.join("clang");
     write_executable(
         &fake_clang,
@@ -1117,8 +1115,6 @@ fn rustauto_safety_check_invalidates_sidecar_cache_on_compiler_replacement() {
             .and_then(JsonValue::as_str),
         Some("clang version 22.9.0")
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1128,7 +1124,12 @@ fn rustauto_safety_check_concurrent_invocations_preserve_valid_json() {
     use rustauto_targets::json::{JsonValue, parse_json};
     use rustauto_targets::sha256::sha256_file;
 
-    let dir = unique_temp_dir("safety_check_cache_concurrency");
+    let dir_guard = PrivateTempDir::new_with_suffix(
+        "rustauto_targets_cli_test",
+        "safety_check_cache_concurrency",
+    )
+    .unwrap();
+    let dir = dir_guard.path().to_path_buf();
     let fake_clang = dir.join("clang");
     write_executable(
         &fake_clang,
@@ -1202,8 +1203,6 @@ fn rustauto_safety_check_concurrent_invocations_preserve_valid_json() {
             .and_then(JsonValue::as_str),
         Some("1")
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1214,7 +1213,12 @@ fn rustauto_safety_check_cold_cache_concurrency_probes_version_once() {
     use rustauto_targets::sha256::sha256_file;
     use std::sync::{Arc, Barrier};
 
-    let dir = unique_temp_dir("safety_check_cold_cache_single_probe");
+    let dir_guard = PrivateTempDir::new_with_suffix(
+        "rustauto_targets_cli_test",
+        "safety_check_cold_cache_single_probe",
+    )
+    .unwrap();
+    let dir = dir_guard.path().to_path_buf();
     let fake_clang = dir.join("clang");
     let version_log = dir.join("version_probes.log");
     write_executable(
@@ -1316,14 +1320,15 @@ fn rustauto_safety_check_cold_cache_concurrency_probes_version_once() {
     );
     assert!(!dir.join("shared_audit.json.lock").exists());
     assert!(!dir.join("shared_audit.json.cache.json.lock").exists());
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 #[cfg(unix)]
 fn rustauto_self_test_accepts_toolchain_dir_env_precedence_and_fails_closed() {
-    let base = unique_temp_dir("self_test_discovery");
+    let base_guard =
+        PrivateTempDir::new_with_suffix("rustauto_targets_cli_test", "self_test_discovery")
+            .unwrap();
+    let base = base_guard.path().to_path_buf();
     let valid_prefix = base.join("valid_tc");
     create_mock_toolchain_prefix(&valid_prefix);
     let broken_prefix = base.join("broken_tc");
@@ -1461,6 +1466,4 @@ fn rustauto_self_test_accepts_toolchain_dir_env_precedence_and_fails_closed() {
         stderr_env.contains(&missing_prefix.display().to_string()),
         "stderr={stderr_env}"
     );
-
-    let _ = fs::remove_dir_all(&base);
 }

@@ -1,4 +1,5 @@
 use crate::self_test::{generate_manifest_file, is_executable_file, verify_manifest_file};
+use crate::temp_fs::PrivateTempDir;
 use std::collections::VecDeque;
 use std::env;
 use std::ffi::OsString;
@@ -176,54 +177,6 @@ fn make_absolute(path: &Path) -> Result<PathBuf, String> {
 fn next_temp_suffix() -> String {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("{}.{}", std::process::id(), seq)
-}
-
-struct TempDirGuard {
-    path: Option<PathBuf>,
-}
-
-impl TempDirGuard {
-    fn create_in(parent: &Path, prefix: &str) -> Result<Self, String> {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
-        for _ in 0..64 {
-            let candidate = parent.join(format!("{prefix}.{}", next_temp_suffix()));
-            match fs::create_dir(&candidate) {
-                Ok(()) => {
-                    return Ok(Self {
-                        path: Some(candidate),
-                    });
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(err) => {
-                    return Err(format!(
-                        "failed to create temporary directory '{}': {err}",
-                        candidate.display()
-                    ));
-                }
-            }
-        }
-        Err(format!(
-            "failed to allocate unique temporary directory in '{}'",
-            parent.display()
-        ))
-    }
-
-    fn path(&self) -> &Path {
-        self.path.as_deref().expect("TempDirGuard already disarmed")
-    }
-
-    fn disarm(&mut self) -> PathBuf {
-        self.path.take().expect("TempDirGuard already disarmed")
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_dir_all(path);
-        }
-    }
 }
 
 fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
@@ -1392,10 +1345,16 @@ fn cmd_install_with(
         ));
     }
 
-    let _extract_guard: Option<TempDirGuard>;
+    let _extract_guard: Option<PrivateTempDir>;
     let pkg_dir = if source_abs.is_file() {
         let extract_parent = env::temp_dir();
-        let guard = TempDirGuard::create_in(&extract_parent, "rustauto-up-extract")?;
+        fs::create_dir_all(&extract_parent).map_err(|e| {
+            format!(
+                "failed to create directory '{}': {e}",
+                extract_parent.display()
+            )
+        })?;
+        let guard = PrivateTempDir::new_in(&extract_parent, "rustauto-up-extract")?;
         let extract_root = guard.path().to_path_buf();
         let tar_out = Command::new("tar")
             .arg("-xf")
@@ -1486,7 +1445,9 @@ fn cmd_install_with(
     let parent_dir = target_dir
         .parent()
         .ok_or_else(|| format!("invalid target directory '{}'", target_dir.display()))?;
-    let mut stage_guard = TempDirGuard::create_in(parent_dir, ".rustauto-stage")?;
+    fs::create_dir_all(parent_dir)
+        .map_err(|e| format!("failed to create directory '{}': {e}", parent_dir.display()))?;
+    let stage_guard = PrivateTempDir::new_in(parent_dir, ".rustauto-stage")?;
     let stage_dir = stage_guard.path().to_path_buf();
 
     copy_tree_preserving(&prebuilt_dir, &stage_dir, false, true)?;
@@ -1553,10 +1514,24 @@ fn cmd_install_with(
     })?;
 
     // 4. Atomic directory swap (keep prior backup alive until activation/linking succeeds).
-    let mut backup_guard: Option<TempDirGuard> = None;
+    // PrivateTempDir stages with mode 0o700; restore 0o755 for unmanaged --prefix installs
+    // so system-wide prefixes (e.g. /opt/rustauto) remain traversable by other users.
+    #[cfg(unix)]
+    if opts.prefix_override.is_some() {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o755)).map_err(|e| {
+            format!(
+                "failed to set permissions on staged directory '{}': {e}",
+                stage_dir.display()
+            )
+        })?;
+    }
+    let mut backup_guard: Option<PrivateTempDir> = None;
     let mut backup_dir: Option<PathBuf> = None;
     if target_dir.exists() || fs::symlink_metadata(&target_dir).is_ok() {
-        let guard = TempDirGuard::create_in(parent_dir, ".rustauto-old")?;
+        fs::create_dir_all(parent_dir)
+            .map_err(|e| format!("failed to create directory '{}': {e}", parent_dir.display()))?;
+        let guard = PrivateTempDir::new_in(parent_dir, ".rustauto-old")?;
         let prev_backup = guard.path().join("prev");
         fs::rename(&target_dir, &prev_backup)
             .map_err(|e| format!("failed to back up existing '{}': {e}", target_dir.display()))?;
@@ -1567,7 +1542,7 @@ fn cmd_install_with(
                 target_dir.display()
             ));
         }
-        stage_guard.disarm();
+        let _ = stage_guard.into_path();
         backup_dir = Some(prev_backup);
         backup_guard = Some(guard);
     } else {
@@ -1577,7 +1552,7 @@ fn cmd_install_with(
                 target_dir.display()
             )
         })?;
-        stage_guard.disarm();
+        let _ = stage_guard.into_path();
     }
 
     let mut out = format!(
@@ -1677,7 +1652,14 @@ pub fn cmd_archive(
         )
     })?;
 
-    let stage_guard = TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-archive")?;
+    let archive_parent = env::temp_dir();
+    fs::create_dir_all(&archive_parent).map_err(|e| {
+        format!(
+            "failed to create directory '{}': {e}",
+            archive_parent.display()
+        )
+    })?;
+    let stage_guard = PrivateTempDir::new_in(&archive_parent, "rustauto-up-archive")?;
     let pkg_name = format!("rustauto-{resolved_ver}-offline");
     let pkg_dir = stage_guard.path().join(&pkg_name);
     let tc_dst = pkg_dir.join("toolchain");
@@ -1880,7 +1862,9 @@ mod tests {
 
     #[test]
     fn resolves_project_pin_walking_ancestors() {
-        let base = TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-pin-test").unwrap();
+        let temp_parent = env::temp_dir();
+        fs::create_dir_all(&temp_parent).unwrap();
+        let base = PrivateTempDir::new_in(&temp_parent, "rustauto-up-pin-test").unwrap();
         let nested = base.path().join("ecu").join("app").join("src");
         fs::create_dir_all(&nested).unwrap();
 
@@ -1931,7 +1915,7 @@ mod tests {
 
     #[test]
     fn channel_rustauto_resolves_identically_in_both_manifests() {
-        let base = TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-channel-alias").unwrap();
+        let base = PrivateTempDir::new("rustauto-up-channel-alias").unwrap();
         let home = RustAutoHome::from_root(base.path().join("home"));
         let tc_040 = home.toolchain_dir("0.4.0");
         fs::create_dir_all(tc_040.join("bin")).unwrap();
@@ -1962,7 +1946,7 @@ mod tests {
 
     #[test]
     fn cmd_verify_rejects_simultaneous_version_and_prefix() {
-        let base = TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-verify-excl").unwrap();
+        let base = PrivateTempDir::new("rustauto-up-verify-excl").unwrap();
         let home = RustAutoHome::from_root(base.path().join("home"));
         let err = cmd_verify(&home, Some("0.4.0"), Some(base.path())).unwrap_err();
         assert!(
@@ -2032,7 +2016,7 @@ mod tests {
 
     #[test]
     fn cmd_activate_preserves_state_when_rustup_missing_or_fails() {
-        let base = TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-act-fail").unwrap();
+        let base = PrivateTempDir::new("rustauto-up-act-fail").unwrap();
         let home = RustAutoHome::from_root(base.path().join("home"));
         fs::create_dir_all(home.toolchain_dir("0.3.0")).unwrap();
         fs::create_dir_all(home.toolchain_dir("0.4.0")).unwrap();
@@ -2120,7 +2104,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cmd_install_link_preserves_host_state_when_rustup_missing_or_fails() {
-        let base = TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-inst-fail").unwrap();
+        let base = PrivateTempDir::new("rustauto-up-inst-fail").unwrap();
         let home = RustAutoHome::from_root(base.path().join("home"));
 
         // Seed an existing 0.3.0 installation, persistent bin/rustauto-up, current, and previous.
@@ -2213,7 +2197,7 @@ mod tests {
 
     #[test]
     fn cmd_uninstall_preserves_current_and_target_when_rustup_unlink_fails() {
-        let base = TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-uninst-fail").unwrap();
+        let base = PrivateTempDir::new("rustauto-up-uninst-fail").unwrap();
         let home = RustAutoHome::from_root(base.path().join("home"));
         let tc_040 = home.toolchain_dir("0.4.0");
         fs::create_dir_all(&tc_040).unwrap();
@@ -2271,8 +2255,7 @@ mod tests {
             ("BUILD_METADATA.txt", true),
             ("SBOM.spdx.json", true),
         ] {
-            let base =
-                TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-symlink-meta").unwrap();
+            let base = PrivateTempDir::new("rustauto-up-symlink-meta").unwrap();
             let home = RustAutoHome::from_root(base.path().join("home"));
             let canary = base.path().join(format!("canary-{meta_name}"));
             let pkg_dir = base.path().join("pkg");
@@ -2323,8 +2306,7 @@ mod tests {
 
         // 1. Relative traversal escaping toolchain/lib/
         {
-            let base =
-                TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-symlink-rel-esc").unwrap();
+            let base = PrivateTempDir::new("rustauto-up-symlink-rel-esc").unwrap();
             let home = RustAutoHome::from_root(base.path().join("home"));
             let canary = base.path().join("outside-canary");
             let pkg_dir = base.path().join("pkg");
@@ -2358,8 +2340,7 @@ mod tests {
 
         // 2. Absolute symlink inside toolchain/lib/
         {
-            let base =
-                TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-symlink-abs").unwrap();
+            let base = PrivateTempDir::new("rustauto-up-symlink-abs").unwrap();
             let home = RustAutoHome::from_root(base.path().join("home"));
             let pkg_dir = base.path().join("pkg");
             create_minimal_pkg_dir(&pkg_dir, "0.4.0");
@@ -2391,8 +2372,7 @@ mod tests {
 
         // 3. Chained relative symlinks escaping root
         {
-            let base =
-                TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-symlink-chain").unwrap();
+            let base = PrivateTempDir::new("rustauto-up-symlink-chain").unwrap();
             let home = RustAutoHome::from_root(base.path().join("home"));
             let pkg_dir = base.path().join("pkg");
             create_minimal_pkg_dir(&pkg_dir, "0.4.0");
@@ -2426,7 +2406,7 @@ mod tests {
     fn cmd_install_preserves_contained_relative_symlinks() {
         use std::os::unix::fs::symlink;
 
-        let base = TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-symlink-valid").unwrap();
+        let base = PrivateTempDir::new("rustauto-up-symlink-valid").unwrap();
         let home = RustAutoHome::from_root(base.path().join("home"));
         let pkg_dir = base.path().join("pkg");
         create_minimal_pkg_dir(&pkg_dir, "0.4.0");
@@ -2472,7 +2452,7 @@ mod tests {
     fn cmd_archive_rejects_symlinked_metadata() {
         use std::os::unix::fs::symlink;
 
-        let base = TempDirGuard::create_in(&env::temp_dir(), "rustauto-up-archive-sym").unwrap();
+        let base = PrivateTempDir::new("rustauto-up-archive-sym").unwrap();
         let outside = base.path().join("secret.txt");
         fs::write(
             &outside,
@@ -2493,6 +2473,35 @@ mod tests {
         assert!(
             err.contains("symlink") && !out_tar.exists(),
             "expected symlink rejection without creating archive, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cmd_install_prefix_sets_0755_directory_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = PrivateTempDir::new("rustauto-up-prefix-mode").unwrap();
+        let home = RustAutoHome::from_root(base.path().join("home"));
+        let pkg_dir = base.path().join("pkg");
+        create_minimal_pkg_dir(&pkg_dir, "0.4.0");
+        write_manifest_for_regular_files(&pkg_dir);
+
+        let prefix = base.path().join("opt_rustauto");
+        let res = cmd_install(
+            &home,
+            &InstallOptions {
+                source: pkg_dir,
+                version_override: None,
+                prefix_override: Some(prefix.clone()),
+                link_name: None,
+            },
+        );
+        assert!(res.is_ok(), "prefix install failed: {res:?}");
+        let mode = fs::metadata(&prefix).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o755,
+            "expected 0o755 on --prefix dir, got 0o{mode:o}"
         );
     }
 }

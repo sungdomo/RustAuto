@@ -2963,43 +2963,19 @@ pub fn write_audit_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_fs::PrivateTempDir;
     use catalog::{
         TARGET_CATALOG, check_repo_parity, check_rustc_patch_str, check_safety_manual_str,
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct TestTempDir {
-        path: PathBuf,
+    fn write_temp_bytes(dir: &PrivateTempDir, name: &str, bytes: &[u8]) -> PathBuf {
+        let file_path = dir.path().join(name);
+        fs::write(&file_path, bytes).expect("write temp file");
+        file_path
     }
 
-    impl TestTempDir {
-        fn new(label: &str) -> Self {
-            static COUNTER: AtomicUsize = AtomicUsize::new(0);
-            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = env::temp_dir().join(format!(
-                "rustauto-targets-test-{}-{}-{id}",
-                std::process::id(),
-                label
-            ));
-            fs::create_dir_all(&path).expect("create test temp dir");
-            Self { path }
-        }
-
-        fn write_bytes(&self, name: &str, bytes: &[u8]) -> PathBuf {
-            let file_path = self.path.join(name);
-            fs::write(&file_path, bytes).expect("write temp file");
-            file_path
-        }
-
-        fn write_str(&self, name: &str, content: &str) -> PathBuf {
-            self.write_bytes(name, content.as_bytes())
-        }
-    }
-
-    impl Drop for TestTempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
+    fn write_temp_str(dir: &PrivateTempDir, name: &str, content: &str) -> PathBuf {
+        write_temp_bytes(dir, name, content.as_bytes())
     }
 
     fn repo_root() -> PathBuf {
@@ -3725,10 +3701,12 @@ mod tests {
     #[test]
     fn wrapper_expands_response_files_and_preserves_order() {
         let cfg = SafetyCheckConfig::default();
-        let dir = TestTempDir::new("rsp-basic");
+        let dir =
+            PrivateTempDir::new("rustauto-targets-test-rsp-basic").expect("create test temp dir");
 
         // Disallowed flags inside @file override earlier valid CLI flags (last-flag-wins).
-        let bad_rsp = dir.write_str(
+        let bad_rsp = write_temp_str(
+            &dir,
             "bad.rsp",
             "-C\npanic=unwind\n-C\nopt-level=3\n-C\noverflow-checks=no\n",
         );
@@ -3749,7 +3727,8 @@ mod tests {
         assert!(errs.iter().any(|e| e.contains("overflow-checks=no")));
 
         // --target provided inside a response file must still trigger validation.
-        let target_rsp = dir.write_str(
+        let target_rsp = write_temp_str(
+            &dir,
             "target.rsp",
             "--target\nrh850-g3m-unknown-none-ccrh\n-C\nopt_level=3\n",
         );
@@ -3759,11 +3738,13 @@ mod tests {
         assert!(errs.iter().any(|e| e.contains("opt-level=3")));
 
         // Nested response files with valid flags pass and preserve last-flag-wins.
-        let inner_rsp = dir.write_str(
+        let inner_rsp = write_temp_str(
+            &dir,
             "inner.rsp",
             "-C\npanic=abort\n-C\nopt_level=2\n-C\noverflow_checks=yes\n",
         );
-        let outer_rsp = dir.write_str(
+        let outer_rsp = write_temp_str(
+            &dir,
             "outer.rsp",
             &format!(
                 "--target=rh850-g4mh-unknown-none-ccrh\n-C\npanic=unwind\n@{}\n--remap-path-prefix=/a=/src\n-Z\nemit_stack_sizes\n",
@@ -3780,10 +3761,11 @@ mod tests {
     #[test]
     fn wrapper_fails_closed_on_invalid_cyclic_or_deep_response_files() {
         let cfg = SafetyCheckConfig::default();
-        let dir = TestTempDir::new("rsp-errors");
+        let dir =
+            PrivateTempDir::new("rustauto-targets-test-rsp-errors").expect("create test temp dir");
 
         // Missing response file.
-        let missing = dir.path.join("does-not-exist.rsp");
+        let missing = dir.path().join("does-not-exist.rsp");
         let missing_arg = format!("@{}", missing.display());
         let errs = validate_rustc_args(&[missing_arg.as_str()], &cfg).unwrap_err();
         assert!(
@@ -3800,7 +3782,7 @@ mod tests {
         );
 
         // Invalid UTF-8 response file.
-        let bad_utf8 = dir.write_bytes("bad-utf8.rsp", &[0xff, 0xfe, 0x00]);
+        let bad_utf8 = write_temp_bytes(&dir, "bad-utf8.rsp", &[0xff, 0xfe, 0x00]);
         let bad_utf8_arg = format!("@{}", bad_utf8.display());
         let errs = validate_rustc_args(&[bad_utf8_arg.as_str()], &cfg).unwrap_err();
         assert!(
@@ -3809,8 +3791,8 @@ mod tests {
         );
 
         // Cyclic response file (a.rsp -> b.rsp -> a.rsp).
-        let a_path = dir.path.join("a.rsp");
-        let b_path = dir.path.join("b.rsp");
+        let a_path = dir.path().join("a.rsp");
+        let b_path = dir.path().join("b.rsp");
         fs::write(&a_path, format!("@{}\n", b_path.display())).expect("write a.rsp");
         fs::write(&b_path, format!("@{}\n", a_path.display())).expect("write b.rsp");
         let a_arg = format!("@{}", a_path.display());
@@ -3821,9 +3803,10 @@ mod tests {
         );
 
         // Deeply nested response files exceeding MAX_RESPONSE_FILE_DEPTH.
-        let mut prev = dir.write_str("depth_leaf.rsp", "-C\npanic=abort\n");
+        let mut prev = write_temp_str(&dir, "depth_leaf.rsp", "-C\npanic=abort\n");
         for idx in 0..=MAX_RESPONSE_FILE_DEPTH {
-            prev = dir.write_str(
+            prev = write_temp_str(
+                &dir,
                 &format!("depth_{idx}.rsp"),
                 &format!("@{}\n", prev.display()),
             );
@@ -3837,7 +3820,7 @@ mod tests {
 
         // Exceeding MAX_EXPANDED_ARGS.
         let many_lines = "-g\n".repeat(MAX_EXPANDED_ARGS + 1);
-        let huge_rsp = dir.write_str("huge.rsp", &many_lines);
+        let huge_rsp = write_temp_str(&dir, "huge.rsp", &many_lines);
         let huge_arg = format!("@{}", huge_rsp.display());
         let errs = validate_rustc_args(&[huge_arg.as_str()], &cfg).unwrap_err();
         assert!(
@@ -4134,8 +4117,9 @@ mod tests {
 
     #[test]
     fn audit_manifest_writes_deterministic_iso26262_json() {
-        let dir = TestTempDir::new("audit-manifest");
-        let manifest_path = dir.path.join("nested").join("audit.json");
+        let dir = PrivateTempDir::new("rustauto-targets-test-audit-manifest")
+            .expect("create test temp dir");
+        let manifest_path = dir.path().join("nested").join("audit.json");
         let args = [
             "--target",
             "rh850-g4mh-unknown-none-ccrh",
@@ -4227,9 +4211,10 @@ mod tests {
     fn audit_sidecar_cache_reuses_digests_skips_version_probes_and_matches_uncached_bytes() {
         use std::os::unix::fs::MetadataExt;
 
-        let dir = TestTempDir::new("audit-cache-hit");
-        let probe_log = dir.path.join("version_probes.log");
-        let stub_clang = dir.path.join("clang");
+        let dir = PrivateTempDir::new("rustauto-targets-test-audit-cache-hit")
+            .expect("create test temp dir");
+        let probe_log = dir.path().join("version_probes.log");
+        let stub_clang = dir.path().join("clang");
         write_test_script(
             &stub_clang,
             &format!(
@@ -4258,8 +4243,8 @@ mod tests {
         assert!(pass_report.is_passed());
         assert!(!fail_report.is_passed());
 
-        let cached_manifest = dir.path.join("cached_audit.json");
-        let uncached_manifest = dir.path.join("uncached_audit.json");
+        let cached_manifest = dir.path().join("cached_audit.json");
+        let uncached_manifest = dir.path().join("uncached_audit.json");
         let cache_file = audit_cache_path(&cached_manifest);
 
         // First cached write populates the sidecar cache and probes --version once.
@@ -4325,8 +4310,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn audit_sidecar_cache_recovers_from_corrupt_json_and_unwritable_cache_path() {
-        let dir = TestTempDir::new("audit-cache-fallback");
-        let stub_clang = dir.path.join("clang");
+        let dir = PrivateTempDir::new("rustauto-targets-test-audit-cache-fallback")
+            .expect("create test temp dir");
+        let stub_clang = dir.path().join("clang");
         write_test_script(
             &stub_clang,
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'clang version 22.1.8'; exit 0; fi\nexit 0\n",
@@ -4351,7 +4337,7 @@ mod tests {
         );
 
         // 1. Corrupt/partial sidecar JSON is ignored and replaced cleanly.
-        let manifest_a = dir.path.join("corrupt_test.json");
+        let manifest_a = dir.path().join("corrupt_test.json");
         let cache_a = audit_cache_path(&manifest_a);
         fs::write(&cache_a, "{ truncated json").unwrap();
         write_audit_manifest_with_cache(&manifest_a, compiler, &report, true)
@@ -4372,7 +4358,7 @@ mod tests {
         );
 
         // 2. Unwritable sidecar destination (e.g. blocked by a directory) falls back without failing.
-        let manifest_b = dir.path.join("unwritable_cache.json");
+        let manifest_b = dir.path().join("unwritable_cache.json");
         let cache_b = audit_cache_path(&manifest_b);
         fs::create_dir_all(&cache_b).unwrap();
         write_audit_manifest_with_cache(&manifest_b, compiler, &report, true)
@@ -4386,8 +4372,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn audit_sidecar_cache_invalidates_when_compiler_binary_is_modified() {
-        let dir = TestTempDir::new("audit-cache-invalidation");
-        let stub_clang = dir.path.join("clang");
+        let dir = PrivateTempDir::new("rustauto-targets-test-audit-cache-invalidation")
+            .expect("create test temp dir");
+        let stub_clang = dir.path().join("clang");
         write_test_script(
             &stub_clang,
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'clang version 22.1.8'; exit 0; fi\nexit 0\n",
@@ -4410,7 +4397,7 @@ mod tests {
                 ..SafetyCheckConfig::default()
             },
         );
-        let manifest = dir.path.join("audit.json");
+        let manifest = dir.path().join("audit.json");
 
         write_audit_manifest_with_cache(&manifest, compiler, &report, true).unwrap();
         let sha_v1 = sha256::sha256_file(&stub_clang).unwrap();
@@ -4431,7 +4418,7 @@ mod tests {
         );
 
         // Replace the stub compiler binary with a new version and different length/content.
-        let stub_v2_tmp = dir.path.join("clang.v2");
+        let stub_v2_tmp = dir.path().join("clang.v2");
         write_test_script(
             &stub_v2_tmp,
             "#!/bin/sh\n# upgraded toolchain binary\nif [ \"$1\" = \"--version\" ]; then echo 'clang version 22.2.0'; exit 0; fi\nexit 0\n",
@@ -4461,10 +4448,12 @@ mod tests {
     #[test]
     fn wrapper_tokenizes_clang_response_files_with_gnu_rules() {
         let cfg = SafetyCheckConfig::default();
-        let dir = TestTempDir::new("clang-rsp-gnu");
+        let dir = PrivateTempDir::new("rustauto-targets-test-clang-rsp-gnu")
+            .expect("create test temp dir");
 
         // Single-line whitespace-separated flags must be tokenized and fail closed on -O3 / -fexceptions.
-        let single_line = dir.write_str(
+        let single_line = write_temp_str(
+            &dir,
             "flags.rsp",
             "-c --target=tricore-tc162-unknown-none-eabi -O3 -fexceptions\n",
         );
@@ -4493,7 +4482,8 @@ mod tests {
         );
 
         // Quoted paths with spaces, single quotes, and backslash escapes pass cleanly when flags are valid.
-        let valid_quoted = dir.write_str(
+        let valid_quoted = write_temp_str(
+            &dir,
             "valid.rsp",
             "-c --target=tricore-tc162-unknown-none-eabi -O2 -fno-exceptions -fno-rtti \\\n\
              -fstack-size-section \"-ffile-prefix-map=/my work/dir=/src\" '-DMSG=hello world' -I/opt/my\\ sdk/inc\n",
@@ -4511,8 +4501,9 @@ mod tests {
         );
 
         // Mid-line nested @file token must expand and reject disallowed flags.
-        let _nested = dir.write_str("nested.rsp", "-O3 -fexceptions\n");
-        let outer = dir.write_str(
+        let _nested = write_temp_str(&dir, "nested.rsp", "-O3 -fexceptions\n");
+        let outer = write_temp_str(
+            &dir,
             "outer.rsp",
             "-c --target=tricore-tc162-unknown-none-eabi @nested.rsp\n",
         );
@@ -4543,7 +4534,7 @@ mod tests {
                 "trailing backslash",
             ),
         ] {
-            let bad = dir.write_str(name, content);
+            let bad = write_temp_str(&dir, name, content);
             let bad_arg = format!("@{}", bad.display());
             let report =
                 validate_clang_args_detailed(CompilerKind::ClangC, &[bad_arg.as_str()], &cfg);
@@ -4556,8 +4547,8 @@ mod tests {
         }
 
         // Cyclic and overly deep/large Clang @rsp files must fail closed.
-        let a_path = dir.path.join("cycle_a.rsp");
-        let b_path = dir.path.join("cycle_b.rsp");
+        let a_path = dir.path().join("cycle_a.rsp");
+        let b_path = dir.path().join("cycle_b.rsp");
         fs::write(&a_path, format!("-c @{}\n", b_path.display())).unwrap();
         fs::write(&b_path, format!("@{}\n", a_path.display())).unwrap();
         let cycle_arg = format!("@{}", a_path.display());
@@ -4573,7 +4564,7 @@ mod tests {
         );
 
         let many_tokens = "-g ".repeat(MAX_EXPANDED_ARGS + 1);
-        let huge = dir.write_str("huge_clang.rsp", &many_tokens);
+        let huge = write_temp_str(&dir, "huge_clang.rsp", &many_tokens);
         let huge_arg = format!("@{}", huge.display());
         let report = validate_clang_args_detailed(CompilerKind::ClangC, &[huge_arg.as_str()], &cfg);
         assert!(
@@ -4871,12 +4862,13 @@ mod tests {
 
     #[test]
     fn write_audit_manifest_with_cache_handles_concurrent_writers() {
-        let td = TestTempDir::new("audit-concurrent");
-        let manifest_path = td.path.join("audit.json");
+        let td = PrivateTempDir::new("rustauto-targets-test-audit-concurrent")
+            .expect("create test temp dir");
+        let manifest_path = td.path().join("audit.json");
         let cache_path = audit_cache_path(&manifest_path);
-        let lock_path = td.path.join("audit.json.lock");
-        let cache_lock_path = td.path.join("audit.json.cache.json.lock");
-        let fake_cc = td.write_str("fake-cc.sh", "#!/bin/sh\necho fake-cc 1.0\n");
+        let lock_path = td.path().join("audit.json.lock");
+        let cache_lock_path = td.path().join("audit.json.cache.json.lock");
+        let fake_cc = write_temp_str(&td, "fake-cc.sh", "#!/bin/sh\necho fake-cc 1.0\n");
 
         let handles: Vec<_> = (0..6)
             .map(|i| {
@@ -5045,8 +5037,10 @@ mod tests {
         }
 
         // Response-file expansion must feed into the same option-value skipping logic.
-        let td = TestTempDir::new("rustc-rsp-option-bypass");
-        let rsp_path = td.write_str(
+        let td = PrivateTempDir::new("rustauto-targets-test-rustc-rsp-option-bypass")
+            .expect("create test temp dir");
+        let rsp_path = write_temp_str(
+            &td,
             "args.rsp",
             "-L\n-V\n--target\ntricore-tc162-unknown-none-eabi\n-C\npanic=unwind\n-C\nopt-level=3\nlib.rs\n",
         );
@@ -5170,8 +5164,10 @@ mod tests {
         }
 
         // Response-file expansion must feed into the same option-value skipping logic.
-        let td = TestTempDir::new("clang-rsp-option-bypass");
-        let rsp_path = td.write_str(
+        let td = PrivateTempDir::new("rustauto-targets-test-clang-rsp-option-bypass")
+            .expect("create test temp dir");
+        let rsp_path = write_temp_str(
+            &td,
             "clang.rsp",
             "--target=tricore-unknown-none-eabi -F -E -O3 -c test.c -o test.o\n",
         );
@@ -5234,10 +5230,11 @@ mod tests {
 
     #[test]
     fn warm_manifest_write_skips_lockfile_when_bytes_match() {
-        let td = TestTempDir::new("audit-warm-lockfree");
-        let manifest_path = td.path.join("audit.json");
+        let td = PrivateTempDir::new("rustauto-targets-test-audit-warm-lockfree")
+            .expect("create test temp dir");
+        let manifest_path = td.path().join("audit.json");
         let cache_path = audit_cache_path(&manifest_path);
-        let fake_cc = td.write_str("fake-cc.sh", "#!/bin/sh\necho fake-cc 1.0\n");
+        let fake_cc = write_temp_str(&td, "fake-cc.sh", "#!/bin/sh\necho fake-cc 1.0\n");
         let cc = fake_cc.to_string_lossy().into_owned();
         let report = ValidationReport {
             outcome: ValidationOutcome::Passed,

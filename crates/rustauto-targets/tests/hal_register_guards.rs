@@ -1,7 +1,7 @@
+use rustauto_targets::temp_fs::PrivateTempDir;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -10,28 +10,6 @@ fn repo_root() -> PathBuf {
         .parent()
         .expect("repo root")
         .to_path_buf()
-}
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("rustauto_{prefix}_{pid}_{id}"));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
 }
 
 fn has_clippy_driver() -> bool {
@@ -68,11 +46,11 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
     // 1. Verify TriCore endinit + clock + bringup compile cleanly under #![no_std]
     //    and #![deny(missing_docs)] / #![deny(clippy::missing_safety_doc)].
     {
-        let tmp = TempDir::new("tc_guards_nostd");
-        fs::write(tmp.path.join("endinit.rs"), &tc_endinit).expect("write endinit.rs");
-        fs::write(tmp.path.join("clock.rs"), &tc_clock).expect("write clock.rs");
-        fs::write(tmp.path.join("bringup.rs"), &tc_bringup).expect("write bringup.rs");
-        let lib_rs = tmp.path.join("lib.rs");
+        let tmp = PrivateTempDir::new("rustauto_tc_guards_nostd").expect("create temp dir");
+        fs::write(tmp.path().join("endinit.rs"), &tc_endinit).expect("write endinit.rs");
+        fs::write(tmp.path().join("clock.rs"), &tc_clock).expect("write clock.rs");
+        fs::write(tmp.path().join("bringup.rs"), &tc_bringup).expect("write bringup.rs");
+        let lib_rs = tmp.path().join("lib.rs");
         fs::write(
             &lib_rs,
             "#![no_std]\n\
@@ -89,7 +67,7 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
         )
         .expect("write tc lib.rs");
 
-        let rlib = tmp.path.join("libtc_guards.rlib");
+        let rlib = tmp.path().join("libtc_guards.rlib");
         let out = Command::new("rustc")
             .args([
                 "--edition=2024",
@@ -155,12 +133,12 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
             ("endinit::tc4xx::ProtConfigGuard", "Send"),
             ("endinit::tc4xx::ProtConfigGuard", "Sync"),
         ] {
-            let check_rs = tmp.path.join(format!(
+            let check_rs = tmp.path().join(format!(
                 "check_{}_{}.rs",
                 guard_path.replace("::", "_"),
                 trait_name
             ));
-            let check_out = tmp.path.join("libcheck.rlib");
+            let check_out = tmp.path().join("libcheck.rlib");
             fs::write(
                 &check_rs,
                 format!(
@@ -193,10 +171,10 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
 
     // 2. Verify RH850 clock + bringup compile cleanly under #![no_std] and reject Send/Sync.
     {
-        let tmp = TempDir::new("rh_guards_nostd");
-        fs::write(tmp.path.join("clock.rs"), &rh_clock).expect("write rh clock.rs");
-        fs::write(tmp.path.join("bringup.rs"), &rh_bringup).expect("write rh bringup.rs");
-        let lib_rs = tmp.path.join("lib.rs");
+        let tmp = PrivateTempDir::new("rustauto_rh_guards_nostd").expect("create temp dir");
+        fs::write(tmp.path().join("clock.rs"), &rh_clock).expect("write rh clock.rs");
+        fs::write(tmp.path().join("bringup.rs"), &rh_bringup).expect("write rh bringup.rs");
+        let lib_rs = tmp.path().join("lib.rs");
         fs::write(
             &lib_rs,
             "#![no_std]\n\
@@ -212,7 +190,7 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
         )
         .expect("write rh lib.rs");
 
-        let rlib = tmp.path.join("librh_guards.rlib");
+        let rlib = tmp.path().join("librh_guards.rlib");
         let out = Command::new("rustc")
             .args([
                 "--edition=2024",
@@ -266,8 +244,8 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
         }
 
         for trait_name in ["Send", "Sync"] {
-            let check_rs = tmp.path.join(format!("check_clk_{trait_name}.rs"));
-            let check_out = tmp.path.join("libcheck.rlib");
+            let check_rs = tmp.path().join(format!("check_clk_{trait_name}.rs"));
+            let check_out = tmp.path().join("libcheck.rlib");
             fs::write(
                 &check_rs,
                 format!(
@@ -313,13 +291,13 @@ fn tricore_guards_polling_and_clock_timeout_host_runtime() {
     let tc_bringup = fs::read_to_string(root.join("crates/rustauto-tricore/src/bringup.rs"))
         .expect("read tricore bringup.rs");
 
-    let tmp = TempDir::new("tc_guards_runtime");
-    fs::write(tmp.path.join("endinit.rs"), tc_endinit).expect("write endinit.rs");
-    fs::write(tmp.path.join("clock.rs"), tc_clock).expect("write clock.rs");
-    fs::write(tmp.path.join("bringup.rs"), tc_bringup).expect("write bringup.rs");
+    let tmp = PrivateTempDir::new("rustauto_tc_guards_runtime").expect("create temp dir");
+    fs::write(tmp.path().join("endinit.rs"), tc_endinit).expect("write endinit.rs");
+    fs::write(tmp.path().join("clock.rs"), tc_clock).expect("write clock.rs");
+    fs::write(tmp.path().join("bringup.rs"), tc_bringup).expect("write bringup.rs");
 
-    let main_rs = tmp.path.join("main.rs");
-    let exe = tmp.path.join("tc_runtime_test");
+    let main_rs = tmp.path().join("main.rs");
+    let exe = tmp.path().join("tc_runtime_test");
     fs::write(
         &main_rs,
         r#"
@@ -651,19 +629,19 @@ fn main() {
     );
 
     // 7. Also verify the TC4xx (target_feature = "tc18") branch of _rustauto_clock_init.
-    let tc4_tmp = TempDir::new("tc4_guards_runtime");
+    let tc4_tmp = PrivateTempDir::new("rustauto_tc4_guards_runtime").expect("create temp dir");
     let tc4_endinit =
-        fs::read_to_string(tmp.path.join("endinit.rs")).expect("read patched endinit");
-    let tc4_clock = fs::read_to_string(tmp.path.join("clock.rs")).expect("read patched clock");
-    let tc4_bringup = fs::read_to_string(tmp.path.join("bringup.rs"))
+        fs::read_to_string(tmp.path().join("endinit.rs")).expect("read patched endinit");
+    let tc4_clock = fs::read_to_string(tmp.path().join("clock.rs")).expect("read patched clock");
+    let tc4_bringup = fs::read_to_string(tmp.path().join("bringup.rs"))
         .expect("read bringup")
         .replace("target_feature = \"tc18\"", "feature = \"mock-tc18\"");
-    fs::write(tc4_tmp.path.join("endinit.rs"), tc4_endinit).expect("write tc4 endinit.rs");
-    fs::write(tc4_tmp.path.join("clock.rs"), tc4_clock).expect("write tc4 clock.rs");
-    fs::write(tc4_tmp.path.join("bringup.rs"), tc4_bringup).expect("write tc4 bringup.rs");
+    fs::write(tc4_tmp.path().join("endinit.rs"), tc4_endinit).expect("write tc4 endinit.rs");
+    fs::write(tc4_tmp.path().join("clock.rs"), tc4_clock).expect("write tc4 clock.rs");
+    fs::write(tc4_tmp.path().join("bringup.rs"), tc4_bringup).expect("write tc4 bringup.rs");
 
-    let tc4_main = tc4_tmp.path.join("tc4_main.rs");
-    let tc4_exe = tc4_tmp.path.join("tc4_runtime_test");
+    let tc4_main = tc4_tmp.path().join("tc4_main.rs");
+    let tc4_exe = tc4_tmp.path().join("tc4_runtime_test");
     fs::write(
         &tc4_main,
         r#"
@@ -785,12 +763,12 @@ fn rh850_clk_guard_and_bringup_fault_hook_host_runtime() {
     let rh_bringup = fs::read_to_string(root.join("crates/rustauto-rh850/src/bringup.rs"))
         .expect("read rh850 bringup.rs");
 
-    let tmp = TempDir::new("rh_guards_runtime");
-    fs::write(tmp.path.join("clock.rs"), rh_clock).expect("write rh clock.rs");
-    fs::write(tmp.path.join("bringup.rs"), rh_bringup).expect("write rh bringup.rs");
+    let tmp = PrivateTempDir::new("rustauto_rh_guards_runtime").expect("create temp dir");
+    fs::write(tmp.path().join("clock.rs"), rh_clock).expect("write rh clock.rs");
+    fs::write(tmp.path().join("bringup.rs"), rh_bringup).expect("write rh bringup.rs");
 
-    let main_rs = tmp.path.join("main.rs");
-    let exe = tmp.path.join("rh_runtime_test");
+    let main_rs = tmp.path().join("main.rs");
+    let exe = tmp.path().join("rh_runtime_test");
     fs::write(
         &main_rs,
         r#"

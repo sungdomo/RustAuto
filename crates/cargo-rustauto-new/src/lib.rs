@@ -1317,22 +1317,7 @@ pub fn render_next_steps(summary: &ScaffoldSummary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!(
-            "cargo_rustauto_new_test_{}_{}_{}",
-            std::process::id(),
-            id,
-            tag
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use rustauto_targets::temp_fs::PrivateTempDir;
 
     fn make_mock_prefix(root: &Path) -> PathBuf {
         let prefix = root.join("prefix");
@@ -1431,7 +1416,9 @@ mod tests {
 
     #[test]
     fn scaffolds_tc3xx_silicon_nostd_project_without_qemu_defaults() {
-        let root = temp_dir("tc3xx_silicon");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "tc3xx_silicon").unwrap();
+        let root = root_guard.path().to_path_buf();
         let prefix = make_mock_prefix(&root);
         let dest = root.join("my-ecu");
 
@@ -1475,13 +1462,13 @@ mod tests {
 
         let gdb = fs::read_to_string(dest.join(".gdbinit")).unwrap();
         assert!(gdb.contains("localhost:2331"));
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn scaffolds_rh850_c_ffi_with_prefix_and_vendor_crates() {
-        let root = temp_dir("rh850_c_ffi");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "rh850_c_ffi").unwrap();
+        let root = root_guard.path().to_path_buf();
         let prefix = make_mock_prefix(&root);
 
         // 1. Prefix-resolved rustauto-cc
@@ -1529,13 +1516,13 @@ mod tests {
         assert!(vendor_toml.contains("path = \"vendor/rustauto-cc\""));
         assert!(!vendor_toml.contains("../../"));
         assert!(dest_vendor.join("vendor/rustauto-cc/Cargo.toml").is_file());
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn scaffolds_all_ten_targets_and_four_templates_with_zero_parent_relative_paths() {
-        let root = temp_dir("matrix_all");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "matrix_all").unwrap();
+        let root = root_guard.path().to_path_buf();
         let prefix = make_mock_prefix(&root);
 
         for target in TARGET_CATALOG {
@@ -1582,13 +1569,13 @@ mod tests {
                 }
             }
         }
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn refuses_non_empty_directory_without_force_and_allows_with_force() {
-        let root = temp_dir("force_guard");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "force_guard").unwrap();
+        let root = root_guard.path().to_path_buf();
         let prefix = make_mock_prefix(&root);
         let dest = root.join("existing-ecu");
         fs::create_dir_all(&dest).unwrap();
@@ -1615,13 +1602,13 @@ mod tests {
         cfg.force = true;
         scaffold_project(&cfg).unwrap();
         assert!(dest.join("Cargo.toml").is_file());
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn rejects_mismatched_template_and_target_or_invalid_cpu() {
-        let root = temp_dir("validation");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "validation").unwrap();
+        let root = root_guard.path().to_path_buf();
         let cfg = CliConfig {
             project_dir: root.join("bad-std"),
             package_name: None,
@@ -1645,13 +1632,13 @@ mod tests {
             ..cfg
         };
         assert!(resolve_target_and_cpu(&cfg_bad_cpu).is_err());
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn scaffolds_cmake_cpp_and_ram_hil_and_ccrh_configs() {
-        let root = temp_dir("cmake_ram_ccrh");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "cmake_ram_ccrh").unwrap();
+        let root = root_guard.path().to_path_buf();
         let prefix = make_mock_prefix(&root);
 
         // 1. cmake-cpp for RH850 G4MH CC-RH with explicit --cpu rh850g4mh-fxu
@@ -1736,13 +1723,14 @@ mod tests {
         assert!(std_cfg.contains("runner = \"rustauto-runner --cpu tc37x\""));
         assert!(!std_cfg.contains("-Tdefault.ld"));
         assert!(!std_cfg.contains("dead-reloc-in-nonalloc"));
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn rejects_control_characters_in_prefix_env_and_rustup_toolchain() {
-        let root = temp_dir("control_char_rejection");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "control_char_rejection")
+                .unwrap();
+        let root = root_guard.path().to_path_buf();
         let valid_prefix = make_mock_prefix(&root);
 
         for (label, bad_suffix) in [
@@ -1894,7 +1882,9 @@ mod tests {
 
     #[test]
     fn discover_assets_prefers_current_prefix_over_legacy_home() {
-        let root = temp_dir("discover_current");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "discover_current").unwrap();
+        let root = root_guard.path().to_path_buf();
         let fake_home = root.join("home");
         let legacy_root = fake_home.join(".local").join("rustauto");
         let current_root = legacy_root.join("current");
@@ -1964,8 +1954,6 @@ mod tests {
             )),
             "err={err}"
         );
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2051,7 +2039,10 @@ mod tests {
 
     #[test]
     fn scaffolds_valid_paths_with_spaces_and_quotes() {
-        let root = temp_dir("spaces_and_quotes");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "spaces_and_quotes")
+                .unwrap();
+        let root = root_guard.path().to_path_buf();
         let prefix = root.join("my prefix \"quoted\"");
         let share = prefix.join("share").join("rustauto");
         fs::create_dir_all(prefix.join("bin")).unwrap();
@@ -2082,7 +2073,10 @@ mod tests {
 
     #[test]
     fn scaffolds_rust_toolchain_toml_for_all_templates() {
-        let root = temp_dir("rust_toolchain_toml");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "rust_toolchain_toml")
+                .unwrap();
+        let root = root_guard.path().to_path_buf();
         let prefix = make_mock_prefix(&root);
 
         let cases = [
@@ -2139,13 +2133,13 @@ mod tests {
                 format!("[toolchain]\nchannel = \"{channel}\"\n")
             );
         }
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn renders_cpu_flag_in_tricore_qemu_runner_and_respects_cpu_override() {
-        let root = temp_dir("tricore_qemu_cpu");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "tricore_qemu_cpu").unwrap();
+        let root = root_guard.path().to_path_buf();
         let prefix = make_mock_prefix(&root);
         let assets = discover_assets(Some(&prefix)).unwrap();
 
@@ -2176,13 +2170,13 @@ mod tests {
         assert_eq!(summary.cpu, "tc4dx");
         let written_cfg = fs::read_to_string(dest.join(".cargo/config.toml")).unwrap();
         assert!(written_cfg.contains("runner = \"rustauto-runner --cpu tc4dx\""));
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn rh850_defaults_to_silicon_omits_runner_and_rejects_qemu() {
-        let root = temp_dir("rh850_board");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "rh850_board").unwrap();
+        let root = root_guard.path().to_path_buf();
         let prefix = make_mock_prefix(&root);
 
         let dest_ok = root.join("rh850-default");
@@ -2216,13 +2210,13 @@ mod tests {
         assert!(err.contains("RH850"), "err={err}");
         assert!(err.contains("silicon"), "err={err}");
         assert!(err.contains("ram-hil"), "err={err}");
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn renders_template_appropriate_next_steps() {
-        let root = temp_dir("next_steps");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "next_steps").unwrap();
+        let root = root_guard.path().to_path_buf();
         let prefix = make_mock_prefix(&root);
 
         // 1. TriCore QEMU Cargo project
@@ -2304,7 +2298,9 @@ mod tests {
 
     #[test]
     fn validates_json_and_prelaunch_task_wiring_across_all_templates_and_architectures() {
-        let root = temp_dir("json_and_tasks");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "json_and_tasks").unwrap();
+        let root = root_guard.path().to_path_buf();
         let prefix = make_mock_prefix(&root);
 
         let cases = [
@@ -2498,13 +2494,13 @@ mod tests {
                 assert!(!dest.join("CMakePresets.json").exists());
             }
         }
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn scaffolds_clang_tidy_for_c_and_cpp_templates_and_cmake_integration() {
-        let root = temp_dir("clang_tidy");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "clang_tidy").unwrap();
+        let root = root_guard.path().to_path_buf();
         let prefix = make_mock_prefix(&root);
 
         for (dir_name, template, target, expect_clang_tidy) in [
@@ -2564,13 +2560,13 @@ mod tests {
                 assert!(cmake.contains("rustauto_add_clang_tidy(ecu-tidy.elf"));
             }
         }
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn scaffolds_pls_ude_and_winidea_and_supports_debuggers_filtering() {
-        let root = temp_dir("debuggers");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "debuggers").unwrap();
+        let root = root_guard.path().to_path_buf();
         let prefix = make_mock_prefix(&root);
 
         // 1. Default generates all four debugger configs with target-aware values
@@ -2646,13 +2642,13 @@ mod tests {
         assert!(DebuggerSelection::parse("unknown").is_err());
         assert!(DebuggerSelection::parse("none,gdb").is_err());
         assert!(DebuggerSelection::parse("ude,").is_err());
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn detects_versioned_rustup_toolchain_from_build_metadata_and_respects_override() {
-        let root = temp_dir("metadata_version");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "metadata_version").unwrap();
+        let root = root_guard.path().to_path_buf();
         let prefix = make_mock_prefix(&root);
 
         // 1. Without BUILD_METADATA.txt -> falls back to "rustauto"
@@ -2730,13 +2726,13 @@ mod tests {
             fs::read_to_string(dest_override.join("rust-toolchain.toml")).unwrap(),
             "[toolchain]\nchannel = \"rustauto-custom\"\n"
         );
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn discover_assets_follows_shared_toolchain_precedence() {
-        let root = temp_dir("asset_precedence");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "asset_precedence").unwrap();
+        let root = root_guard.path().to_path_buf();
         let env_dir = make_mock_prefix(&root.join("env_dir"));
         let env_prefix = make_mock_prefix(&root.join("env_prefix"));
         let env_tc = make_mock_prefix(&root.join("env_tc"));
@@ -2790,8 +2786,6 @@ mod tests {
         fs::remove_dir_all(&home_current).unwrap();
         let a5 = discover_assets_with_env(&ctx, |_| None).unwrap();
         assert_eq!(a5.prefix_dir, fs::canonicalize(&home_default).unwrap());
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     fn parse_toml_section(content: &str, header: &str) -> String {
@@ -2915,7 +2909,10 @@ mod tests {
 
     #[test]
     fn scaffolded_nostd_and_c_ffi_projects_pass_safety_check_release_and_debug() {
-        let root = temp_dir("safety_validation");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "safety_validation")
+                .unwrap();
+        let root = root_guard.path().to_path_buf();
         let prefix = make_mock_prefix(&root);
 
         for target in TARGET_CATALOG.iter().filter(|t| t.os != "rustauto") {
@@ -3025,13 +3022,13 @@ mod tests {
                 }
             }
         }
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn std_templates_do_not_add_nostd_safety_release_flags() {
-        let root = temp_dir("std_unchanged");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "std_unchanged").unwrap();
+        let root = root_guard.path().to_path_buf();
         let prefix = make_mock_prefix(&root);
 
         for target in TARGET_CATALOG.iter().filter(|t| t.os == "rustauto") {
@@ -3064,8 +3061,6 @@ mod tests {
                 assert!(!config_toml.contains("--remap-path-prefix"));
             }
         }
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3136,7 +3131,9 @@ mod tests {
 
     #[test]
     fn render_clangd_and_vscode_settings_use_compilation_databases_and_link_rust_dsp() {
-        let root = temp_dir("ide_templates");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "ide_templates").unwrap();
+        let root = root_guard.path().to_path_buf();
         let prefix = make_mock_prefix(&root);
         let assets = discover_assets(Some(&prefix)).unwrap();
 
@@ -3188,13 +3185,14 @@ mod tests {
                 cffi_settings.contains("--compile-commands-dir=${workspaceFolder}/target/rustauto")
             );
         }
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn generated_bsp_build_rs_uses_result_and_passes_clippy_lints() {
-        let root = temp_dir("bsp_build_rs_clippy");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "bsp_build_rs_clippy")
+                .unwrap();
+        let root = root_guard.path().to_path_buf();
         let prefix = make_mock_prefix(&root);
 
         let cases = [
@@ -3305,13 +3303,14 @@ mod tests {
                 );
             }
         }
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn fails_closed_on_missing_prefix_and_supports_allow_missing_prefix() {
-        let root = temp_dir("fail_closed_prefix");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "fail_closed_prefix")
+                .unwrap();
+        let root = root_guard.path().to_path_buf();
         let missing_prefix = root.join("does_not_exist");
         let empty_home = root.join("empty_home");
         let outside = root.join("outside");
@@ -3439,7 +3438,10 @@ mod tests {
 
     #[test]
     fn silicon_scaffolds_wire_bmhd_and_rh850_opbt_while_qemu_and_ram_hil_omit_them() {
-        let root = temp_dir("silicon_boot_headers");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "silicon_boot_headers")
+                .unwrap();
+        let root = root_guard.path().to_path_buf();
         let prefix = make_mock_prefix(&root);
 
         // 1. TC3xx silicon -> .bmhd_0 & .bmhd_0_copy using Tc3xxBmhd
@@ -3579,14 +3581,15 @@ mod tests {
                 .unwrap()
                 .contains(".opbt")
         );
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn bsp_and_c_ffi_build_rs_pass_parent_and_common_include_paths_and_share_llvm_mc_discovery() {
-        let root = temp_dir("bsp_include_paths");
-        let prefix = make_mock_prefix(&root);
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "bsp_include_paths")
+                .unwrap();
+        let root = root_guard.path();
+        let prefix = make_mock_prefix(root);
         let expected_bsp_root = prefix.join("share").join("rustauto");
         let expected_bsp_common = expected_bsp_root.join("bsp").join("common");
         let expected_prefix_bin = prefix.join("bin");
@@ -3770,8 +3773,6 @@ mod tests {
                 "unexpected unused Command import in {name}/build.rs"
             );
         }
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3827,8 +3828,11 @@ mod tests {
 
     #[test]
     fn generated_c_ffi_build_rs_passes_clippy_lints() {
-        let root = temp_dir("c_ffi_build_rs_clippy");
-        let prefix = make_mock_prefix(&root);
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "c_ffi_build_rs_clippy")
+                .unwrap();
+        let root = root_guard.path();
+        let prefix = make_mock_prefix(root);
         let repo_root =
             fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
         let rustauto_cc_path = repo_root.join("crates/rustauto-cc");
@@ -3899,8 +3903,6 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
@@ -3908,7 +3910,10 @@ mod tests {
     fn generated_bsp_build_rs_resolves_real_bsp_includes_and_discovers_llvm_mc() {
         use std::os::unix::fs::PermissionsExt;
 
-        let root = temp_dir("bsp_build_rs_exec");
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "bsp_build_rs_exec")
+                .unwrap();
+        let root = root_guard.path();
         let repo_root =
             fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
         let assets = ResolvedAssets {
@@ -4102,14 +4107,15 @@ printf 'MOCK_OBJ:%s\n' "${includes[*]}" > "${out_file}"
                 );
             }
         }
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn silicon_tricore_scaffolds_align_bmhd_stad_with_pflash_start_origin() {
-        let root = temp_dir("silicon_stad_origin");
-        let prefix = make_mock_prefix(&root);
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "silicon_stad_origin")
+                .unwrap();
+        let root = root_guard.path();
+        let prefix = make_mock_prefix(root);
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -4187,8 +4193,6 @@ printf 'MOCK_OBJ:%s\n' "${includes[*]}" > "${out_file}"
                 "{name}: .text._start must precede .traptab_tc0 in memory.x"
             );
         }
-
-        let _ = fs::remove_dir_all(&root);
     }
     #[test]
     fn debugger_profile_and_all_renderers_cover_full_target_cpu_board_abi_matrix() {
@@ -4319,8 +4323,11 @@ printf 'MOCK_OBJ:%s\n' "${includes[*]}" > "${out_file}"
 
     #[test]
     fn scaffolds_tc39x_silicon_and_rh850_ccrh_end_to_end_debugger_configs() {
-        let root = temp_dir("debugger_metadata_e2e");
-        let prefix = make_mock_prefix(&root);
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "debugger_metadata_e2e")
+                .unwrap();
+        let root = root_guard.path();
+        let prefix = make_mock_prefix(root);
 
         // Scenario 1: TriCore TC39x silicon Flash project
         let tc39x_dir = root.join("tc39x-ecu");
@@ -4405,13 +4412,14 @@ printf 'MOCK_OBJ:%s\n' "${includes[*]}" > "${out_file}"
             assert!(xjrf.contains("Symbol=\"_rust_main\""));
             assert!(!xjrf.contains("Symbol=\"rust_main\""));
         }
-
-        let _ = fs::remove_dir_all(&root);
     }
     #[test]
     fn scaffold_templates_wire_rustauto_image_in_cmake_and_vscode_tasks() {
-        let root = temp_dir("rustauto-new-flash-image");
-        let prefix = make_mock_prefix(&root);
+        let root_guard =
+            PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "rustauto-new-flash-image")
+                .unwrap();
+        let root = root_guard.path();
+        let prefix = make_mock_prefix(root);
 
         let cmake_dir = root.join("ecu-cmake");
         scaffold_project(&CliConfig {
@@ -4475,7 +4483,5 @@ printf 'MOCK_OBJ:%s\n' "${includes[*]}" > "${out_file}"
             "{rust_tasks}"
         );
         assert!(rust_tasks.contains("rustauto-image"), "{rust_tasks}");
-
-        let _ = fs::remove_dir_all(&root);
     }
 }

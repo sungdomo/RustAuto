@@ -189,26 +189,11 @@ pub fn discover_repo_root(start_dir: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_fs::PrivateTempDir;
     use std::fs;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
     fn svec(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
-    }
-
-    fn unique_temp_dir(prefix: &str) -> PathBuf {
-        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rustauto_cli_test_{}_{}_{}",
-            std::process::id(),
-            id,
-            prefix
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     #[test]
@@ -320,14 +305,19 @@ mod tests {
 
     #[test]
     fn discover_repo_root_walks_up_and_errors_outside_repo() {
-        let base = unique_temp_dir("repo_root");
-        let nested = base.join("crates").join("rustauto-targets").join("src");
+        let base = PrivateTempDir::new_with_suffix("rustauto_cli_test", "repo_root").unwrap();
+        let nested = base
+            .path()
+            .join("crates")
+            .join("rustauto-targets")
+            .join("src");
         fs::create_dir_all(&nested).unwrap();
-        fs::create_dir_all(base.join("targets")).unwrap();
-        fs::write(base.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::create_dir_all(base.path().join("targets")).unwrap();
+        fs::write(base.path().join("Cargo.toml"), "[workspace]\n").unwrap();
         // Nested Cargo.toml without targets/ should not falsely match.
         fs::write(
-            base.join("crates")
+            base.path()
+                .join("crates")
                 .join("rustauto-targets")
                 .join("Cargo.toml"),
             "[package]\n",
@@ -335,17 +325,14 @@ mod tests {
         .unwrap();
 
         let found = discover_repo_root(&nested).unwrap();
-        assert_eq!(found, base);
+        assert_eq!(found, base.path());
 
-        let outside = unique_temp_dir("outside_repo");
-        let err = discover_repo_root(&outside).unwrap_err();
+        let outside = PrivateTempDir::new_with_suffix("rustauto_cli_test", "outside_repo").unwrap();
+        let err = discover_repo_root(outside.path()).unwrap_err();
         assert!(
             err.contains("could not locate RustAuto repository root"),
             "err={err}"
         );
-
-        let _ = fs::remove_dir_all(&base);
-        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]
