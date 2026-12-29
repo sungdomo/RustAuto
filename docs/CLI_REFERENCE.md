@@ -96,14 +96,14 @@ cargo-rustauto-new <PATH> [OPTIONS]
 | `<PATH>` | Destination directory for the new project (required) |
 | `-t`, `--target <TRIPLE>` | Target triple (default: `tricore-tc162-unknown-none-eabi`, or `tricore-tc162-unknown-rustauto-eabi` for `--template std`) |
 | `--template <KIND>` | Starter template: `nostd` (default), `std`, `c-ffi`, `cmake-cpp`, or `autosar-swc` (enables `-DRUSTAUTO_ENABLE_AUTOSAR_HEADERS=ON` in `CMakePresets.json`) |
-| `--board <MODE>` | Target board profile: `qemu`, `silicon`, or `ram-hil` (default: `qemu` for TriCore, `silicon` for RH850) |
+| `--board <MODE>` | Target board profile: `qemu`, `iss` (RH850-only Renesas ISS), `silicon`, or `ram-hil` (default: `qemu` for TriCore, `silicon` for RH850) |
 | `--cpu <CPU>` | Override CPU derivative (validated against target catalog) |
 | `--name <NAME>` | Override Cargo package / project name (default: `<PATH>` basename) |
 | `--prefix <DIR>` | RustAuto toolchain prefix containing `share/rustauto/` (fails closed if directory does not exist) |
 | `--toolchain-dir <DIR>` | Alias for `--prefix` |
 | `--allow-missing-prefix` | Allow scaffolding even when no installed RustAuto toolchain prefix is found |
 | `--rustup-toolchain <NAME>` | Rustup toolchain name written into `rust-toolchain.toml` and `.vscode/settings.json` (default: `rustauto-<version>` from `BUILD_METADATA.txt`, or `rustauto`) |
-| `--debuggers <LIST>` | Comma-separated starter debugger configs to emit: `trace32`, `gdb`, `ude`, `winidea`, `all`, or `none` (default: `all`) |
+| `--debuggers <LIST>` | Comma-separated starter debugger configs to emit: `trace32`, `gdb`, `ude`, `winidea`, `csplus`, `e2studio`, `all`, or `none` (default: `all`) |
 | `--vendor-crates` | Copy bundled companion crates (e.g., `rustauto-cc`) into `<PATH>/vendor/` |
 | `--force` | Allow scaffolding into a non-empty directory and overwriting existing files |
 | `-h`, `--help` | Print help message and exit `0` |
@@ -150,7 +150,7 @@ cargo run --offline --release [-- [OPTIONS]]
 
 | Flag | Description |
 | :--- | :--- |
-| `--backend <BACKEND>` | Execution backend: `qemu`, `gdb`, or `external` (default: `qemu` for TriCore, required for RH850) |
+| `--backend <BACKEND>` | Execution backend: `qemu`, `gdb`, `external`, `renesas-iss` (alias `iss`), or `e2-gdb` (alias `e2`) (default: `qemu` for TriCore, required for RH850) |
 | `--machine <NAME>` | QEMU TriCore machine model (default: `tricore_testboard`) |
 | `--cpu <CPU>` | Target/QEMU CPU model (default: `tc37x`) |
 | `--timeout-ms <MS>` | Batch run timeout in milliseconds (default: `5000`; ignored in interactive GDB modes) |
@@ -188,6 +188,9 @@ cargo run --offline --release [-- [OPTIONS]]
 | `RUSTAUTO_SIM_CMD` | Default external simulator command template for `--backend external` |
 | `RUSTAUTO_FLASHER` | Default flasher backend (`gdb-load` or `external`) when `--flash` is enabled |
 | `RUSTAUTO_FLASH_CMD` | Default external flasher CLI template when `--flash --flasher external` is enabled |
+| `RUSTAUTO_RENESAS_ISS_BIN` | Override Renesas ISS executable path for `--backend renesas-iss` |
+| `RUSTAUTO_E2_SERVER_BIN` | Override `e2-server-gdb` executable path for `--backend e2-gdb` |
+| `RUSTAUTO_E2_GDB_TARGET` | Default remote E2 GDB server address (`<HOST:PORT>`) for `--backend e2-gdb` |
 | `RUSTAUTO_QEMU_BIN` | Override `qemu-system-tricore` executable path |
 | `RUSTAUTO_QEMU_MACHINE` | Default QEMU TriCore machine model |
 | `RUSTAUTO_QEMU_CPU` | Default QEMU TriCore CPU model |

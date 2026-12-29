@@ -299,6 +299,7 @@ def _prepare_mock_workspace(workspace: Path) -> None:
         "install-toolchain.sh",
         "cache-stamps.py",
         "lsl-to-ld.py",
+        "rlink-to-ld.py",
         "cargo-stack-check.sh",
         "verify-tricore-flash-elf.py",
         "clang-tidy-report.py",

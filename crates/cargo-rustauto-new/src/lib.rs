@@ -62,6 +62,7 @@ impl TemplateKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoardMode {
     Qemu,
+    Iss,
     Silicon,
     RamHil,
 }
@@ -70,10 +71,11 @@ impl BoardMode {
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw {
             "qemu" => Ok(Self::Qemu),
+            "iss" => Ok(Self::Iss),
             "silicon" => Ok(Self::Silicon),
             "ram-hil" => Ok(Self::RamHil),
             other => Err(format!(
-                "unsupported board mode '{other}' (expected one of: qemu, silicon, ram-hil)"
+                "unsupported board mode '{other}' (expected one of: qemu, iss, silicon, ram-hil)"
             )),
         }
     }
@@ -81,6 +83,7 @@ impl BoardMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Qemu => "qemu",
+            Self::Iss => "iss",
             Self::Silicon => "silicon",
             Self::RamHil => "ram-hil",
         }
@@ -93,6 +96,8 @@ pub struct DebuggerSelection {
     pub gdb: bool,
     pub ude: bool,
     pub winidea: bool,
+    pub csplus: bool,
+    pub e2studio: bool,
 }
 
 impl Default for DebuggerSelection {
@@ -108,6 +113,8 @@ impl DebuggerSelection {
             gdb: true,
             ude: true,
             winidea: true,
+            csplus: true,
+            e2studio: true,
         }
     }
 
@@ -117,6 +124,8 @@ impl DebuggerSelection {
             gdb: false,
             ude: false,
             winidea: false,
+            csplus: false,
+            e2studio: false,
         }
     }
 
@@ -124,7 +133,7 @@ impl DebuggerSelection {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(
-                "invalid --debuggers value '' (expected 'all', 'none', or a comma-separated list of: trace32, gdb, ude, winidea)"
+                "invalid --debuggers value '' (expected 'all', 'none', or a comma-separated list of: trace32, gdb, ude, winidea, csplus, e2studio)"
                     .to_string(),
             );
         }
@@ -136,7 +145,7 @@ impl DebuggerSelection {
             let item = token.trim().to_ascii_lowercase();
             if item.is_empty() {
                 return Err(format!(
-                    "invalid --debuggers list '{raw}': empty entry (expected: all, none, trace32, gdb, ude, winidea)"
+                    "invalid --debuggers list '{raw}': empty entry (expected: all, none, trace32, gdb, ude, winidea, csplus, e2studio)"
                 ));
             }
             match item.as_str() {
@@ -163,9 +172,17 @@ impl DebuggerSelection {
                     selection.winidea = true;
                     saw_other = true;
                 }
+                "csplus" | "cs+" => {
+                    selection.csplus = true;
+                    saw_other = true;
+                }
+                "e2studio" | "e2-studio" | "e2" => {
+                    selection.e2studio = true;
+                    saw_other = true;
+                }
                 other => {
                     return Err(format!(
-                        "unsupported debugger '{other}' in --debuggers (expected one of: all, none, trace32, gdb, ude, winidea)"
+                        "unsupported debugger '{other}' in --debuggers (expected one of: all, none, trace32, gdb, ude, winidea, csplus, e2studio)"
                     ));
                 }
             }
@@ -180,6 +197,10 @@ impl DebuggerSelection {
     }
 
     pub fn generated_descriptions(self) -> Vec<&'static str> {
+        self.generated_descriptions_for(Architecture::TriCore)
+    }
+
+    pub fn generated_descriptions_for(self, arch: Architecture) -> Vec<&'static str> {
         let mut items = Vec::new();
         if self.trace32 {
             items.push("debug.cmm (TRACE32)");
@@ -192,6 +213,14 @@ impl DebuggerSelection {
         }
         if self.winidea {
             items.push("debug.xjrf (TASKING winIDEA)");
+        }
+        if arch == Architecture::Rh850 {
+            if self.csplus {
+                items.push("debug_csplus.mtpj + debug_csplus.py (Renesas CS+)");
+            }
+            if self.e2studio {
+                items.push("debug-e2studio.launch (Renesas e2 studio)");
+            }
         }
         items
     }
@@ -265,7 +294,8 @@ Options:
   -t, --target <TRIPLE>           Target triple (default: tricore-tc162-unknown-none-eabi,
                                   or tricore-tc162-unknown-rustauto-eabi for --template std)
       --template <KIND>           Starter template: nostd, std, c-ffi, cmake-cpp, autosar-swc (default: nostd)
-      --board <MODE>              Target board profile: qemu, silicon, ram-hil (default: qemu for TriCore, silicon for RH850)
+      --board <MODE>              Target board profile: qemu, iss, silicon, ram-hil
+                                  (default: qemu for TriCore, silicon for RH850; iss is RH850-only)
       --cpu <CPU>                 Override CPU derivative (validated against target catalog)
       --name <NAME>               Override Cargo package / project name (default: <PATH> basename)
       --prefix <DIR>              RustAuto toolchain prefix containing share/rustauto/
@@ -274,7 +304,7 @@ Options:
       --rustup-toolchain <NAME>   Rustup toolchain name for rust-toolchain.toml and VS Code settings
                                   (default: rustauto-<version> from BUILD_METADATA.txt, or rustauto)
       --debuggers <LIST>          Comma-separated debugger configs to generate: trace32, gdb, ude,
-                                  winidea, all, or none (default: all)
+                                  winidea, csplus, e2studio, all, or none (default: all)
       --vendor-crates             Copy companion crates (e.g. rustauto-cc) into project/vendor/
       --force                     Allow scaffolding into a non-empty directory / overwriting files
   -h, --help                      Print this help message
@@ -533,7 +563,11 @@ pub fn resolve_board(
         (Architecture::TriCore, None) => Ok(BoardMode::Qemu),
         (Architecture::Rh850, None) => Ok(BoardMode::Silicon),
         (Architecture::Rh850, Some(BoardMode::Qemu)) => Err(format!(
-            "board mode 'qemu' is not supported for RH850 target '{}' (QEMU does not support RH850; use '--board silicon' or '--board ram-hil')",
+            "board mode 'qemu' is not supported for RH850 target '{}' (QEMU does not support RH850; use '--board iss', '--board silicon', or '--board ram-hil')",
+            target.triple
+        )),
+        (Architecture::TriCore, Some(BoardMode::Iss)) => Err(format!(
+            "board mode 'iss' is only supported for RH850 targets, not TriCore target '{}' (use '--board qemu', '--board silicon', or '--board ram-hil')",
             target.triple
         )),
         (_, Some(mode)) => Ok(mode),
@@ -1316,6 +1350,28 @@ where
             &mut written,
         )?;
     }
+    if target.arch == Architecture::Rh850 && cfg.debuggers.csplus {
+        write_project_file(
+            &cfg.project_dir,
+            "debug_csplus.mtpj",
+            &templates::render_csplus_mtpj(&package_name, target, cpu, cfg.template, board),
+            &mut written,
+        )?;
+        write_project_file(
+            &cfg.project_dir,
+            "debug_csplus.py",
+            &templates::render_csplus_debug_py(&package_name, target, cpu, cfg.template, board),
+            &mut written,
+        )?;
+    }
+    if target.arch == Architecture::Rh850 && cfg.debuggers.e2studio {
+        write_project_file(
+            &cfg.project_dir,
+            "debug-e2studio.launch",
+            &templates::render_e2studio_launch(&package_name, target, cpu, cfg.template, board),
+            &mut written,
+        )?;
+    }
     write_project_file(
         &cfg.project_dir,
         ".gitignore",
@@ -1350,12 +1406,15 @@ fn format_shell_path(path: &Path) -> String {
 pub fn render_next_steps(summary: &ScaffoldSummary) -> String {
     let cd_path = format_shell_path(&summary.project_dir);
     let mut lines = vec!["Next steps:".to_string(), format!("  cd {cd_path}")];
-    let debugger_list = summary.debuggers.generated_descriptions();
+    let arch = lookup_target(&summary.target_triple)
+        .map(|t| t.arch)
+        .unwrap_or(Architecture::TriCore);
+    let debugger_list = summary.debuggers.generated_descriptions_for(arch);
 
     match summary.template {
         TemplateKind::NoStd | TemplateKind::Std | TemplateKind::CFfi => {
             lines.push("  cargo build".to_string());
-            if summary.board == BoardMode::Qemu {
+            if matches!(summary.board, BoardMode::Qemu | BoardMode::Iss) {
                 lines.push("  cargo run".to_string());
             } else if !debugger_list.is_empty() {
                 lines.push(format!(
@@ -1380,6 +1439,11 @@ pub fn render_next_steps(summary: &ScaffoldSummary) -> String {
             if summary.board == BoardMode::Qemu {
                 lines.push(format!(
                     "  rustauto-runner --cpu {} build/{}.elf",
+                    summary.cpu, summary.package_name
+                ));
+            } else if summary.board == BoardMode::Iss {
+                lines.push(format!(
+                    "  rustauto-runner --backend renesas-iss --cpu {} build/{}.elf",
                     summary.cpu, summary.package_name
                 ));
             } else if !debugger_list.is_empty() {
@@ -4318,7 +4382,7 @@ printf 'MOCK_OBJ:%s\n' "${includes[*]}" > "${out_file}"
                 for &board in valid_boards {
                     let expected_mode = match board {
                         BoardMode::Silicon => "flash",
-                        BoardMode::Qemu | BoardMode::RamHil => "ram",
+                        BoardMode::Qemu | BoardMode::Iss | BoardMode::RamHil => "ram",
                     };
                     let expected_port = if board == BoardMode::Qemu { 1234 } else { 2331 };
 
@@ -4690,5 +4754,171 @@ printf 'MOCK_OBJ:%s\n' "${includes[*]}" > "${out_file}"
         );
         // Must not generate top-level Cargo.toml or rustauto-bmhd for CMake template
         assert!(!rh_dir.join("Cargo.toml").exists());
+    }
+
+    #[test]
+    fn scaffolds_rh850_iss_with_csplus_and_e2studio_templates_and_runner() {
+        let _tmp = PrivateTempDir::new("rh850_iss_csplus_e2studio").unwrap();
+        let root = _tmp.path();
+        let prefix = make_mock_prefix(root);
+
+        // 1. CLI parsing + scaffolding for RH850 --board iss --debuggers csplus,e2studio
+        let dest = root.join("rh850-iss-app");
+        let CliAction::Run(mut cfg) = parse_cli_args(&svec(&[
+            "rustauto-new",
+            dest.to_str().unwrap(),
+            "--target",
+            "rh850-g4mh-unknown-none-eabi",
+            "--board",
+            "iss",
+            "--debuggers",
+            "csplus,e2studio",
+        ]))
+        .unwrap() else {
+            panic!("expected Run action");
+        };
+        cfg.prefix = Some(prefix.clone());
+        let summary = scaffold_project(&cfg).unwrap();
+        assert_eq!(summary.board, BoardMode::Iss);
+        assert!(summary.debuggers.csplus);
+        assert!(summary.debuggers.e2studio);
+        assert!(!summary.debuggers.trace32);
+        assert!(!summary.debuggers.gdb);
+
+        // Cargo runner wired for Renesas ISS
+        let cargo_cfg = fs::read_to_string(dest.join(".cargo/config.toml")).unwrap();
+        assert!(
+            cargo_cfg
+                .contains("runner = \"rustauto-runner --backend renesas-iss --cpu rh850g4mh\""),
+            "{cargo_cfg}"
+        );
+
+        // CS+ project + Python debug script
+        assert!(!dest.join("debug.cmm").exists());
+        assert!(!dest.join(".gdbinit").exists());
+        let mtpj = fs::read_to_string(dest.join("debug_csplus.mtpj")).unwrap();
+        assert!(mtpj.contains("<Device>R7F702544</Device>"), "{mtpj}");
+        assert!(
+            mtpj.contains("<DebugTool>RH850 Simulator (ISS)</DebugTool>"),
+            "{mtpj}"
+        );
+        assert!(mtpj.contains("Symbol=\"rust_main\""), "{mtpj}");
+        assert!(mtpj.contains("Symbol=\"_halt\""), "{mtpj}");
+
+        let csplus_py = fs::read_to_string(dest.join("debug_csplus.py")).unwrap();
+        assert!(
+            csplus_py.contains("DEVICE_ID = \"R7F702544\""),
+            "{csplus_py}"
+        );
+        assert!(
+            csplus_py.contains("DEBUG_TOOL = \"Simulator\""),
+            "{csplus_py}"
+        );
+        assert!(
+            csplus_py.contains("ENTRY_SYMBOL = \"rust_main\""),
+            "{csplus_py}"
+        );
+        assert!(csplus_py.contains("HALT_SYMBOL = \"_halt\""), "{csplus_py}");
+
+        // e2 studio launch configuration
+        let launch = fs::read_to_string(dest.join("debug-e2studio.launch")).unwrap();
+        assert!(launch.contains("value=\"R7F702544\""), "{launch}");
+        assert!(launch.contains("value=\"SIMULATOR\""), "{launch}");
+        assert!(launch.contains("value=\"rust_main\""), "{launch}");
+        assert!(launch.contains("break _halt"), "{launch}");
+
+        // Next steps include `cargo run` and CS+/e2 studio descriptions
+        let next = render_next_steps(&summary);
+        assert!(next.contains("cargo run"), "{next}");
+        assert!(next.contains("debug_csplus.mtpj"), "{next}");
+        assert!(next.contains("debug-e2studio.launch"), "{next}");
+
+        // 2. RH850 std template uses `main` entry symbol and G3M uses R7F701587
+        let std_dest = root.join("rh850-std-iss");
+        scaffold_project(&CliConfig {
+            project_dir: std_dest.clone(),
+            package_name: None,
+            target: Some("rh850-g4mh-unknown-rustauto-eabi".to_string()),
+            template: TemplateKind::Std,
+            board: Some(BoardMode::Iss),
+            cpu: None,
+            prefix: Some(prefix.clone()),
+            allow_missing_prefix: false,
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::parse("cs+,e2").unwrap(),
+            vendor_crates: false,
+            force: false,
+        })
+        .unwrap();
+        let std_launch = fs::read_to_string(std_dest.join("debug-e2studio.launch")).unwrap();
+        assert!(std_launch.contains("value=\"main\""), "{std_launch}");
+        assert!(std_launch.contains("break _halt"), "{std_launch}");
+
+        let g3m_dest = root.join("rh850-g3m-silicon");
+        scaffold_project(&CliConfig {
+            project_dir: g3m_dest.clone(),
+            package_name: None,
+            target: Some("rh850-g3m-unknown-none-eabi".to_string()),
+            template: TemplateKind::NoStd,
+            board: Some(BoardMode::Silicon),
+            cpu: None,
+            prefix: Some(prefix.clone()),
+            allow_missing_prefix: false,
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::parse("csplus,e2studio").unwrap(),
+            vendor_crates: false,
+            force: false,
+        })
+        .unwrap();
+        let g3m_mtpj = fs::read_to_string(g3m_dest.join("debug_csplus.mtpj")).unwrap();
+        assert!(
+            g3m_mtpj.contains("<Device>R7F701587</Device>"),
+            "{g3m_mtpj}"
+        );
+        assert!(
+            g3m_mtpj.contains("<DebugTool>RH850 E2 Emulator</DebugTool>"),
+            "{g3m_mtpj}"
+        );
+
+        // 3. TriCore rejects --board iss and does not emit Renesas CS+/e2 studio files
+        let tc_iss_err = scaffold_project(&CliConfig {
+            project_dir: root.join("tc-iss-fail"),
+            package_name: None,
+            target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+            template: TemplateKind::NoStd,
+            board: Some(BoardMode::Iss),
+            cpu: None,
+            prefix: Some(prefix.clone()),
+            allow_missing_prefix: false,
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::all(),
+            vendor_crates: false,
+            force: false,
+        })
+        .unwrap_err();
+        assert!(
+            tc_iss_err.contains("only supported for RH850"),
+            "{tc_iss_err}"
+        );
+
+        let tc_ok = root.join("tc-all-dbg");
+        scaffold_project(&CliConfig {
+            project_dir: tc_ok.clone(),
+            package_name: None,
+            target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+            template: TemplateKind::NoStd,
+            board: None,
+            cpu: None,
+            prefix: Some(prefix),
+            allow_missing_prefix: false,
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::all(),
+            vendor_crates: false,
+            force: false,
+        })
+        .unwrap();
+        assert!(!tc_ok.join("debug_csplus.mtpj").exists());
+        assert!(!tc_ok.join("debug_csplus.py").exists());
+        assert!(!tc_ok.join("debug-e2studio.launch").exists());
     }
 }

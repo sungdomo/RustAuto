@@ -2,11 +2,17 @@ use crate::wait_child_with_timeout;
 use rustauto_elf::validate_for_arch;
 use rustauto_image::{BinOptions, FlashImage, IhexOptions, SrecOptions};
 use rustauto_targets::Architecture;
+use rustauto_targets::self_test::is_executable_file;
 use rustauto_targets::temp_fs::PrivateTempDir;
+use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
+
+pub const RENESAS_ISS_CANDIDATES: &[&str] = &["csplus-iss", "rh850-iss"];
+pub const E2_GDB_SERVER_CANDIDATES: &[&str] = &["e2-server-gdb", "e2-server-gdb.exe"];
+pub const DEFAULT_E2_GDB_PORT: u16 = 61234;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalSimConfig {
@@ -240,7 +246,7 @@ pub fn expand_flash_command(
     )
 }
 
-fn spawn_external_argv(argv: &[String], timeout_ms: u64, kind: &str) -> Result<i32, String> {
+pub fn spawn_external_argv(argv: &[String], timeout_ms: u64, kind: &str) -> Result<i32, String> {
     let program = &argv[0];
     let args = &argv[1..];
 
@@ -348,6 +354,147 @@ pub fn run_elf_flash_external(
         cfg.timeout_ms,
     )?;
     spawn_external_argv(&argv, cfg.timeout_ms, "external flasher")
+}
+
+/// Rejects ASCII control characters in runner arguments or executable paths.
+pub fn reject_control_chars(label: &str, value: &str) -> Result<(), String> {
+    if let Some(ch) = value.chars().find(|c| c.is_ascii_control()) {
+        return Err(format!(
+            "invalid {label}: contains ASCII control character (0x{:02X})",
+            ch as u32
+        ));
+    }
+    Ok(())
+}
+
+/// Maps an RH850 CPU profile string to the corresponding Renesas device ID.
+pub fn rh850_device_for_cpu(cpu: &str) -> &'static str {
+    let lower = cpu.trim().to_ascii_lowercase();
+    if lower.contains("g3m") || lower.contains("1587") {
+        "R7F701587"
+    } else {
+        "R7F702544"
+    }
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Resolves a vendor executable from an explicit override or `PATH`, returning actionable
+/// setup guidance when absent.
+pub fn resolve_vendor_bin(
+    explicit: Option<&str>,
+    candidates: &[&str],
+    env_var_name: &str,
+    setup_hint: &str,
+) -> Result<String, String> {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        reject_control_chars(env_var_name, raw)?;
+        let path = Path::new(raw);
+        if is_executable_file(path) {
+            return Ok(raw.to_string());
+        }
+        if !raw.contains(std::path::MAIN_SEPARATOR)
+            && let Some(found) = find_in_path(raw)
+        {
+            return Ok(found.display().to_string());
+        }
+        return Err(format!(
+            "configured executable '{raw}' from {env_var_name} not found or not executable. {setup_hint}"
+        ));
+    }
+
+    for candidate in candidates {
+        if let Some(found) = find_in_path(candidate) {
+            return Ok(found.display().to_string());
+        }
+    }
+
+    Err(format!(
+        "no vendor executable found on PATH (tried {}). Set {env_var_name} or install the tool. {setup_hint}",
+        candidates.join(", ")
+    ))
+}
+
+/// Constructs an explicit argument vector for the Renesas ISS preset without shell evaluation.
+pub fn build_renesas_iss_argv(
+    bin: &str,
+    elf_path: &Path,
+    cpu: &str,
+    halt_symbol: &str,
+    timeout_ms: u64,
+) -> Result<Vec<String>, String> {
+    let elf_str = elf_path.display().to_string();
+    reject_control_chars("Renesas ISS binary", bin)?;
+    reject_control_chars("ELF path", &elf_str)?;
+    reject_control_chars("CPU", cpu)?;
+    reject_control_chars("halt symbol", halt_symbol)?;
+    let device = rh850_device_for_cpu(cpu);
+    Ok(vec![
+        bin.to_string(),
+        "--cpu".to_string(),
+        cpu.to_string(),
+        "--device".to_string(),
+        device.to_string(),
+        "--halt-symbol".to_string(),
+        halt_symbol.to_string(),
+        "--timeout-ms".to_string(),
+        timeout_ms.to_string(),
+        elf_str,
+    ])
+}
+
+/// Constructs an explicit argument vector for the Renesas E2 GDB server (`e2-server-gdb`)
+/// without shell evaluation.
+pub fn build_e2_server_argv(bin: &str, cpu: &str, port: u16) -> Result<Vec<String>, String> {
+    reject_control_chars("E2 GDB server binary", bin)?;
+    reject_control_chars("CPU", cpu)?;
+    if port == 0 {
+        return Err("E2 GDB server port must be in 1..=65535".to_string());
+    }
+    let device = rh850_device_for_cpu(cpu);
+    Ok(vec![
+        bin.to_string(),
+        "-g".to_string(),
+        "E2".to_string(),
+        "-t".to_string(),
+        device.to_string(),
+        "-p".to_string(),
+        port.to_string(),
+    ])
+}
+
+/// Validates an RH850 ELF32 image and launches the Renesas ISS preset without shell interpolation.
+pub fn run_elf_renesas_iss(
+    elf_path: &Path,
+    elf_bytes: &[u8],
+    cpu: &str,
+    halt_symbol: &str,
+    timeout_ms: u64,
+    explicit_bin: Option<&str>,
+    sim_cmd_override: Option<&str>,
+) -> Result<i32, String> {
+    validate_for_arch(elf_bytes, Architecture::Rh850)?;
+    let argv = if let Some(template) = sim_cmd_override {
+        expand_sim_command(template, elf_path, cpu, halt_symbol, timeout_ms)?
+    } else {
+        let bin = resolve_vendor_bin(
+            explicit_bin,
+            RENESAS_ISS_CANDIDATES,
+            "RUSTAUTO_RENESAS_ISS_BIN",
+            "Install Renesas CS+ for CC (with RH850 ISS), set RUSTAUTO_RENESAS_ISS_BIN=/path/to/iss, or pass --sim-cmd.",
+        )?;
+        build_renesas_iss_argv(&bin, elf_path, cpu, halt_symbol, timeout_ms)?
+    };
+    spawn_external_argv(&argv, timeout_ms, "Renesas ISS")
 }
 
 #[cfg(test)]
@@ -528,5 +675,176 @@ mod tests {
             run_elf_flash_external(&rh_path, &rh_elf, Architecture::Rh850, &rh_cfg).unwrap();
         assert_eq!(rh_exit, 0);
         assert_eq!(fs::read(&captured_bin).unwrap(), [0x00, 0x00]);
+    }
+
+    #[test]
+    fn builds_renesas_iss_and_e2_server_argv_without_shell_interpolation() {
+        let hostile_elf = Path::new("/tmp/rh850; $(rm -rf /)/app.elf");
+        let iss_argv = build_renesas_iss_argv(
+            "/opt/renesas/csplus-iss",
+            hostile_elf,
+            "rh850g4mh",
+            "_halt",
+            8000,
+        )
+        .unwrap();
+        assert_eq!(
+            iss_argv,
+            vec![
+                "/opt/renesas/csplus-iss",
+                "--cpu",
+                "rh850g4mh",
+                "--device",
+                "R7F702544",
+                "--halt-symbol",
+                "_halt",
+                "--timeout-ms",
+                "8000",
+                "/tmp/rh850; $(rm -rf /)/app.elf",
+            ]
+        );
+
+        let e2_argv =
+            build_e2_server_argv("/opt/renesas/e2-server-gdb", "rh850g3m", 61234).unwrap();
+        assert_eq!(
+            e2_argv,
+            vec![
+                "/opt/renesas/e2-server-gdb",
+                "-g",
+                "E2",
+                "-t",
+                "R7F701587",
+                "-p",
+                "61234",
+            ]
+        );
+
+        // Control characters are rejected
+        assert!(
+            build_renesas_iss_argv(
+                "/opt/iss\nrm",
+                Path::new("app.elf"),
+                "rh850g4mh",
+                "_halt",
+                5000,
+            )
+            .is_err()
+        );
+        assert!(
+            build_renesas_iss_argv(
+                "/opt/iss",
+                Path::new("app.elf"),
+                "rh850g4mh",
+                "_halt\r\nquit",
+                5000,
+            )
+            .is_err()
+        );
+        assert!(build_e2_server_argv("/opt/e2", "rh850g4mh\x00", 61234).is_err());
+        assert!(build_e2_server_argv("/opt/e2", "rh850g4mh", 0).is_err());
+
+        // Missing vendor binary returns clear setup guidance
+        let missing = resolve_vendor_bin(
+            Some("/nonexistent/renesas-iss-99999"),
+            RENESAS_ISS_CANDIDATES,
+            "RUSTAUTO_RENESAS_ISS_BIN",
+            "Install Renesas CS+ for CC.",
+        )
+        .unwrap_err();
+        assert!(missing.contains("RUSTAUTO_RENESAS_ISS_BIN"), "{missing}");
+        assert!(missing.contains("Install Renesas CS+"), "{missing}");
+        assert!(
+            !RENESAS_ISS_CANDIDATES
+                .iter()
+                .any(|c| c.starts_with("CubeSuite")),
+            "CubeSuite GUI executables must not be auto-detected with GNU flags"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_elf_renesas_iss_validates_rh850_elf_and_invokes_mock_without_shell() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn minimal_elf32(e_machine: u16) -> Vec<u8> {
+            let mut buf = vec![0u8; 52 + 32];
+            buf[0..4].copy_from_slice(b"\x7fELF");
+            buf[4] = 1; // ELFCLASS32
+            buf[5] = 1; // ELFDATA2LSB
+            buf[6] = 1; // EV_CURRENT
+            buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+            buf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+            buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+            buf[28..32].copy_from_slice(&52u32.to_le_bytes()); // e_phoff
+            buf[40..42].copy_from_slice(&52u16.to_le_bytes()); // e_ehsize
+            buf[42..44].copy_from_slice(&32u16.to_le_bytes()); // e_phentsize
+            buf[44..46].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+            // PT_LOAD program header
+            buf[52..56].copy_from_slice(&1u32.to_le_bytes()); // p_type = PT_LOAD
+            buf[68..72].copy_from_slice(&4u32.to_le_bytes()); // p_filesz
+            buf[72..76].copy_from_slice(&4u32.to_le_bytes()); // p_memsz
+            buf
+        }
+
+        let td = PrivateTempDir::new("rustauto-iss-test").unwrap();
+        let dir = td.path();
+
+        let args_log = dir.join("argv.log");
+        let mock_bin = dir.join("mock-csplus-iss");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nexit 0\n",
+            args_log.display()
+        );
+        fs::write(&mock_bin, script).unwrap();
+        let mut perms = fs::metadata(&mock_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_bin, perms).unwrap();
+
+        let rh850_elf = minimal_elf32(36); // EM_V800
+        let elf_path = dir.join("demo; $(echo pwn).elf");
+        fs::write(&elf_path, &rh850_elf).unwrap();
+
+        let code = run_elf_renesas_iss(
+            &elf_path,
+            &rh850_elf,
+            "rh850g4mh",
+            "_halt",
+            5000,
+            Some(mock_bin.to_str().unwrap()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let recorded = fs::read_to_string(&args_log).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "--cpu",
+                "rh850g4mh",
+                "--device",
+                "R7F702544",
+                "--halt-symbol",
+                "_halt",
+                "--timeout-ms",
+                "5000",
+                elf_path.to_str().unwrap(),
+            ]
+        );
+
+        // Rejects non-RH850 ELF32 (TriCore EM_TRICORE = 44)
+        let tricore_elf = minimal_elf32(44);
+        assert!(
+            run_elf_renesas_iss(
+                &elf_path,
+                &tricore_elf,
+                "rh850g4mh",
+                "_halt",
+                5000,
+                Some(mock_bin.to_str().unwrap()),
+                None,
+            )
+            .is_err()
+        );
     }
 }

@@ -1,6 +1,8 @@
 use rustauto_elf::{EM_TRICORE, EM_V800, find_symbol_value_elf32, parse_elf32, validate_for_arch};
 use rustauto_qemu_runner::external::{
-    ExternalFlashConfig, ExternalSimConfig, run_elf_external, run_elf_flash_external,
+    DEFAULT_E2_GDB_PORT, E2_GDB_SERVER_CANDIDATES, ExternalFlashConfig, ExternalSimConfig,
+    build_e2_server_argv, resolve_vendor_bin, run_elf_external, run_elf_flash_external,
+    run_elf_renesas_iss,
 };
 use rustauto_qemu_runner::flash::{FlashValidationOptions, validate_elf_for_flash};
 use rustauto_qemu_runner::gdb::{
@@ -32,6 +34,8 @@ enum RunnerBackend {
     Qemu,
     Gdb,
     External,
+    RenesasIss,
+    E2Gdb,
 }
 
 impl RunnerBackend {
@@ -40,8 +44,10 @@ impl RunnerBackend {
             "qemu" => Ok(Self::Qemu),
             "gdb" => Ok(Self::Gdb),
             "external" => Ok(Self::External),
+            "renesas-iss" | "iss" => Ok(Self::RenesasIss),
+            "e2-gdb" | "e2" => Ok(Self::E2Gdb),
             other => Err(format!(
-                "invalid backend '{other}' from {source} (expected qemu, gdb, or external)"
+                "invalid backend '{other}' from {source} (expected qemu, gdb, external, renesas-iss, or e2-gdb)"
             )),
         }
     }
@@ -124,7 +130,7 @@ Usage: rustauto-runner [OPTIONS] <ELF_PATH>
 RustAuto Cargo runner and QEMU/GDB/external simulator launcher for TriCore and RH850 ELF32 images.
 
 Options:
-  --backend <BACKEND>    Execution backend: qemu, gdb, or external
+  --backend <BACKEND>    Execution backend: qemu, gdb, external, renesas-iss, or e2-gdb
                          (env: RUSTAUTO_RUNNER_BACKEND; default: qemu for TriCore, required for RH850).
   --machine <NAME>       QEMU TriCore machine model (default: {DEFAULT_TRICORE_MACHINE},
                          or RUSTAUTO_QEMU_MACHINE).
@@ -163,7 +169,10 @@ Options:
   -V, --version          Show version information and exit.
 
 Environment:
-  RUSTAUTO_RUNNER_BACKEND  Default execution backend (qemu, gdb, or external).
+  RUSTAUTO_RUNNER_BACKEND  Default execution backend (qemu, gdb, external, renesas-iss, or e2-gdb).
+  RUSTAUTO_RENESAS_ISS_BIN Override Renesas CS+ / ISS executable path for --backend renesas-iss.
+  RUSTAUTO_E2_SERVER_BIN   Override Renesas e2-server-gdb executable path for --backend e2-gdb.
+  RUSTAUTO_E2_GDB_TARGET   Default remote GDB target (<HOST:PORT>) for --backend e2-gdb.
   RUSTAUTO_GDB             Set to 1/true/yes (port {DEFAULT_GDB_PORT}) or a TCP port number for QEMU GDB stub.
   RUSTAUTO_GDB_PORT        Override default QEMU GDB TCP port when RUSTAUTO_GDB is enabled.
   RUSTAUTO_GDB_TARGET      Default remote GDB target (<HOST:PORT>) for --backend gdb.
@@ -351,8 +360,11 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
                 name: "--backend",
                 inline_value,
             } => {
-                let val =
-                    parser.take_value("--backend", inline_value, Some("<qemu|gdb|external>"))?;
+                let val = parser.take_value(
+                    "--backend",
+                    inline_value,
+                    Some("<qemu|gdb|external|renesas-iss|e2-gdb>"),
+                )?;
                 backend = Some(RunnerBackend::parse(val, "--backend")?);
             }
             ArgToken::Flag {
@@ -578,7 +590,13 @@ fn format_rh850_diagnostic(elf_path: &std::path::Path) -> String {
     let elf = elf_path.display();
     format!(
         "RH850 ELF32 ({elf}) cannot be executed with the QEMU backend because upstream QEMU does not ship an RH850 CPU emulator.\n\
-         Select a GDB probe or external simulator backend instead:\n\
+         Select a Renesas ISS / E2 preset, GDB probe, or external simulator backend instead:\n\
+         - Renesas ISS simulator preset:\n\
+             rustauto-runner --backend renesas-iss --cpu rh850g4mh {elf}\n\
+             (set RUSTAUTO_RENESAS_ISS_BIN=/path/to/csplus-iss if not on PATH)\n\
+         - Renesas E2 GDB server preset:\n\
+             rustauto-runner --backend e2-gdb --gdb-target localhost:61234 {elf}\n\
+             (or set RUSTAUTO_E2_SERVER_BIN=/path/to/e2-server-gdb / RUSTAUTO_E2_GDB_TARGET=localhost:61234)\n\
          - GDB-RSP probe or Renesas ISS GDB server:\n\
              rustauto-runner --backend gdb --gdb-target localhost:2331 {elf}\n\
              (or set RUSTAUTO_RUNNER_BACKEND=gdb RUSTAUTO_GDB_TARGET=localhost:2331 [RUSTAUTO_GDB_BIN=gdb-multiarch])\n\
@@ -701,6 +719,16 @@ fn run_gdb_backend(
             "--backend gdb requires --gdb-target <HOST:PORT> or RUSTAUTO_GDB_TARGET".to_string(),
         );
     };
+    run_gdb_backend_for_target(cfg, elf_bytes, arch, target, "gdb")
+}
+
+fn run_gdb_backend_for_target(
+    cfg: &RunnerConfig,
+    elf_bytes: &[u8],
+    arch: Architecture,
+    target: &str,
+    backend_label: &str,
+) -> Result<i32, String> {
     let stdin_data = if cfg.gdb_mode == GdbMode::Batch {
         read_piped_stdin_for_rtt(elf_bytes)
     } else {
@@ -759,8 +787,9 @@ fn run_gdb_backend(
             details.join(", ")
         };
         println!(
-            "[rustauto-runner] {} (backend=gdb, target={}, entry=0x{:08x}, {}): {}",
+            "[rustauto-runner] {} (backend={}, target={}, entry=0x{:08x}, {}): {}",
             cfg.elf_path.display(),
+            backend_label,
             target,
             report.entry,
             halt_desc,
@@ -769,6 +798,126 @@ fn run_gdb_backend(
     }
 
     Ok(EXIT_OK)
+}
+
+fn run_renesas_iss_backend(
+    cfg: &RunnerConfig,
+    elf_bytes: &[u8],
+    entry: u32,
+) -> Result<i32, String> {
+    let explicit_bin = env::var("RUSTAUTO_RENESAS_ISS_BIN").ok();
+    let halt_addr = find_symbol_value_elf32(elf_bytes, &cfg.halt_symbol).unwrap_or_default();
+    let code = run_elf_renesas_iss(
+        &cfg.elf_path,
+        elf_bytes,
+        &cfg.cpu,
+        &cfg.halt_symbol,
+        cfg.timeout_ms,
+        explicit_bin.as_deref(),
+        cfg.sim_cmd.as_deref(),
+    )?;
+    let halt_desc = match halt_addr {
+        Some(addr) => format!("{}=0x{addr:08x}", cfg.halt_symbol),
+        None => format!("{} (unresolved)", cfg.halt_symbol),
+    };
+    println!(
+        "[rustauto-runner] {} (backend=renesas-iss, cpu={}, entry=0x{:08x}, {}): exit={}",
+        cfg.elf_path.display(),
+        cfg.cpu,
+        entry,
+        halt_desc,
+        code,
+    );
+    Ok(code)
+}
+
+fn run_e2_gdb_backend(cfg: &RunnerConfig, elf_bytes: &[u8]) -> Result<i32, String> {
+    validate_for_arch(elf_bytes, Architecture::Rh850)?;
+
+    let env_e2_target = env::var("RUSTAUTO_E2_GDB_TARGET").ok();
+    let explicit_target = cfg.gdb_target.as_deref().or_else(|| {
+        env_e2_target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
+
+    if let Some(target) = explicit_target {
+        validate_gdb_target(target).map_err(|e| format!("invalid E2 GDB target: {e}"))?;
+        return run_gdb_backend_for_target(cfg, elf_bytes, Architecture::Rh850, target, "e2-gdb");
+    }
+
+    let explicit_server = env::var("RUSTAUTO_E2_SERVER_BIN").ok();
+    let server_bin = resolve_vendor_bin(
+        explicit_server.as_deref(),
+        E2_GDB_SERVER_CANDIDATES,
+        "RUSTAUTO_E2_SERVER_BIN",
+        "Install Renesas e2 studio (with E2 GDB Server `e2-server-gdb`), set RUSTAUTO_E2_SERVER_BIN, or start e2-server-gdb and pass --gdb-target localhost:61234.",
+    )?;
+    let port = cfg.gdb_port.unwrap_or(DEFAULT_E2_GDB_PORT);
+    let server_argv = build_e2_server_argv(&server_bin, &cfg.cpu, port)?;
+
+    let mut server_child = process::Command::new(&server_argv[0])
+        .args(&server_argv[1..])
+        .stdin(process::Stdio::null())
+        .stdout(process::Stdio::null())
+        .stderr(process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn E2 GDB server '{}': {e}", server_argv[0]))?;
+
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut ready = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut early_status = None;
+    while std::time::Instant::now() < deadline {
+        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(50)).is_ok()
+        {
+            ready = true;
+            break;
+        }
+        if let Some(status) = server_child
+            .try_wait()
+            .map_err(|e| format!("failed to poll E2 GDB server '{}': {e}", server_argv[0]))?
+        {
+            early_status = Some(status);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    if !ready {
+        if early_status.is_none() {
+            let _ = server_child.kill();
+            let _ = server_child.wait();
+        }
+        let mut stderr_buf = String::new();
+        if let Some(mut stderr) = server_child.stderr.take() {
+            use std::io::Read;
+            let _ = stderr.read_to_string(&mut stderr_buf);
+        }
+        let stderr_trimmed = stderr_buf.trim();
+        let detail = if stderr_trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("\nSTDERR:\n{stderr_trimmed}")
+        };
+        if let Some(status) = early_status {
+            return Err(format!(
+                "E2 GDB server '{}' exited early ({status}) before listening on 127.0.0.1:{port}{detail}",
+                server_argv[0]
+            ));
+        }
+        return Err(format!(
+            "timed out after 5s waiting for E2 GDB server '{}' to listen on 127.0.0.1:{port}{detail}",
+            server_argv[0]
+        ));
+    }
+
+    let target = format!("localhost:{port}");
+    let res = run_gdb_backend_for_target(cfg, elf_bytes, Architecture::Rh850, &target, "e2-gdb");
+    let _ = server_child.kill();
+    let _ = server_child.wait();
+    res
 }
 
 fn run_external_backend(
@@ -814,7 +963,7 @@ fn run_flash_backend(
     let flasher = match cfg.flasher {
         Some(f) => f,
         None => match cfg.backend {
-            Some(RunnerBackend::Gdb) => FlasherBackend::GdbLoad,
+            Some(RunnerBackend::Gdb | RunnerBackend::E2Gdb) => FlasherBackend::GdbLoad,
             Some(RunnerBackend::External) => FlasherBackend::External,
             _ if cfg.flash_cmd.is_some() => FlasherBackend::External,
             _ if cfg.gdb_target.is_some() => FlasherBackend::GdbLoad,
@@ -916,9 +1065,17 @@ fn run(cfg: &RunnerConfig) -> Result<i32, String> {
 
     let backend = match (arch, cfg.backend) {
         (Architecture::TriCore, None) => RunnerBackend::Qemu,
+        (Architecture::TriCore, Some(RunnerBackend::RenesasIss | RunnerBackend::E2Gdb)) => {
+            return Err(
+                "backends 'renesas-iss' and 'e2-gdb' are only supported for RH850 ELF32 images (use --backend qemu, gdb, or external for TriCore)"
+                    .to_string(),
+            );
+        }
         (Architecture::TriCore, Some(b)) => b,
         (Architecture::Rh850, Some(RunnerBackend::Gdb)) => RunnerBackend::Gdb,
         (Architecture::Rh850, Some(RunnerBackend::External)) => RunnerBackend::External,
+        (Architecture::Rh850, Some(RunnerBackend::RenesasIss)) => RunnerBackend::RenesasIss,
+        (Architecture::Rh850, Some(RunnerBackend::E2Gdb)) => RunnerBackend::E2Gdb,
         (Architecture::Rh850, None | Some(RunnerBackend::Qemu)) => {
             return Err(format_rh850_diagnostic(&cfg.elf_path));
         }
@@ -928,6 +1085,8 @@ fn run(cfg: &RunnerConfig) -> Result<i32, String> {
         RunnerBackend::Qemu => run_qemu_backend(cfg, &elf_bytes, hdr.e_entry),
         RunnerBackend::Gdb => run_gdb_backend(cfg, &elf_bytes, arch),
         RunnerBackend::External => run_external_backend(cfg, &elf_bytes, arch),
+        RunnerBackend::RenesasIss => run_renesas_iss_backend(cfg, &elf_bytes, hdr.e_entry),
+        RunnerBackend::E2Gdb => run_e2_gdb_backend(cfg, &elf_bytes),
     }
 }
 
@@ -1639,5 +1798,64 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn parses_renesas_iss_and_e2_gdb_presets_and_diagnostic_mentions_them() {
+        let ParseOutcome::Run(iss_cfg) = parse_args_with_env(
+            &s(&[
+                "--backend",
+                "renesas-iss",
+                "--cpu",
+                "rh850g4mh",
+                "rh850.elf",
+            ]),
+            RunnerEnv::default(),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(iss_cfg.backend, Some(RunnerBackend::RenesasIss));
+        assert_eq!(iss_cfg.cpu, "rh850g4mh");
+
+        let ParseOutcome::Run(e2_cfg) = parse_args_with_env(
+            &s(&["--backend", "e2-gdb", "rh850.elf"]),
+            RunnerEnv::default(),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(e2_cfg.backend, Some(RunnerBackend::E2Gdb));
+
+        // Aliases via env var also work
+        let ParseOutcome::Run(env_iss) = parse_args_with_env(
+            &s(&["rh850.elf"]),
+            RunnerEnv {
+                backend: Some("iss"),
+                ..RunnerEnv::default()
+            },
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(env_iss.backend, Some(RunnerBackend::RenesasIss));
+
+        let ParseOutcome::Run(env_e2) = parse_args_with_env(
+            &s(&["rh850.elf"]),
+            RunnerEnv {
+                backend: Some("e2"),
+                ..RunnerEnv::default()
+            },
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(env_e2.backend, Some(RunnerBackend::E2Gdb));
+
+        let msg = format_rh850_diagnostic(std::path::Path::new("target/app.elf"));
+        assert!(msg.contains("--backend renesas-iss"), "{msg}");
+        assert!(msg.contains("--backend e2-gdb"), "{msg}");
+        assert!(msg.contains("RUSTAUTO_RENESAS_ISS_BIN"), "{msg}");
+        assert!(msg.contains("RUSTAUTO_E2_SERVER_BIN"), "{msg}");
     }
 }

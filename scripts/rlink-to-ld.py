@@ -1,0 +1,1314 @@
+#!/usr/bin/env python3
+"""Translate Renesas CC-RH rlink .sub command files and options into
+LLD-compatible GNU linker scripts (.ld) for Renesas RH850/U2x.
+
+Supported CC-RH rlink constructs:
+  - .sub command files (';' and '#' line comments, quoted arguments, '\\' continuations)
+  - -start=<sec1>,<sec2>,.../<hex_addr>[,...]  (section placement by address)
+  - -rom=<rom_sec>=<ram_sec>[,...]             (ROM-to-RAM copy section mapping)
+  - -entry=<symbol>                            (ELF entry symbol, default: _start)
+  - -cpu=<preset | REGION=LO-HI,...>           (RH850 derivative or memory range spec)
+  - -output=<path>                             (recorded as metadata comment in .sub)
+
+Emits LLD-compatible .ld scripts matching bsp/rh850-u2x/memory.x conventions:
+  - MEMORY regions: CFLASH, OPBT_AREA, LOCAL_RAM, PE0_LRAM..PE3_LRAM,
+    CLUSTER_RAM, CLUSTER1_RAM
+  - Symbols: __STACK_SIZE, __HEAP_SIZE, __LRAM_BEGIN/__LRAM_END,
+    __CRAM_BEGIN/__CRAM_END, __gp, __tp, __ep
+  - Sections: .opbt, .vectortable, .eiint_table, .text, .rodata,
+    .init_array/.fini_array/.gcc_except_table/.eh_frame*, .tdata, .data,
+    .bss, .stack, .shared_data, .shared_bss, .heap, and custom -start sections.
+
+Unsupported rlink directives emit structured file:line diagnostics and fail with
+a non-zero exit code unless --allow-unsupported is specified.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections.abc import Sequence
+from pathlib import Path
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+import elf32_util  # noqa: E402
+
+_HEX_RE = re.compile(r"^(?:0[xX])?([0-9A-Fa-f]+)$")
+_IDENT_RE = re.compile(r"^[A-Za-z_.$][A-Za-z0-9_.$*?-]*$")
+_SYM_RE = re.compile(r"^[A-Za-z_.$][A-Za-z0-9_.$]*$")
+_SEC_ALIGN_RE = re.compile(r"^([A-Za-z0-9_.$*?-]+)(?:\(([0-9]+)\))?$")
+
+# Default RH850/U2B memory regions matching bsp/rh850-u2x/memory.x
+DEFAULT_U2B_REGIONS: tuple[tuple[str, str, int, int], ...] = (
+    ("CFLASH", "rx", 0x00000000, 6 * 1024 * 1024),
+    ("OPBT_AREA", "rx", 0xFF320080, 32),
+    ("LOCAL_RAM", "rwx", 0xFDE00000, 64 * 1024),
+    ("PE0_LRAM", "rwx", 0xFDC00000, 64 * 1024),
+    ("PE1_LRAM", "rwx", 0xFDA00000, 64 * 1024),
+    ("PE2_LRAM", "rwx", 0xFD800000, 64 * 1024),
+    ("PE3_LRAM", "rwx", 0xFD600000, 64 * 1024),
+    ("CLUSTER_RAM", "rwx", 0xFE000000, 384 * 1024),
+    ("CLUSTER1_RAM", "rwx", 0xFE100000, 384 * 1024),
+)
+
+# Preset overrides for RH850 derivatives (CFLASH size, CLUSTER_RAM size)
+CPU_PRESETS: dict[str, tuple[int, int]] = {
+    "u2b6": (6 * 1024 * 1024, 384 * 1024),
+    "u2b10": (10 * 1024 * 1024, 512 * 1024),
+    "u2b24": (24 * 1024 * 1024, 512 * 1024),
+    "r7f702544": (24 * 1024 * 1024, 512 * 1024),
+    "r7f701587": (4 * 1024 * 1024, 256 * 1024),
+    "g4mh": (6 * 1024 * 1024, 384 * 1024),
+    "g3m": (4 * 1024 * 1024, 256 * 1024),
+    "rh850": (6 * 1024 * 1024, 384 * 1024),
+}
+
+# Canonical mapping from CC-RH section names (lowercased) to RustAuto LLD section roles
+CCRH_SECTION_ROLE: dict[str, str] = {
+    "reset": "vectortable",
+    ".vectortable": "vectortable",
+    "eiinttbl": "eiint_table",
+    "eiinttbl*": "eiint_table",
+    ".eiint_table": "eiint_table",
+    ".opbt": "opbt",
+    "opbt": "opbt",
+    ".option_bytes": "opbt",
+    ".text": "text",
+    ".text.*": "text",
+    ".textf": "text",
+    ".const": "rodata",
+    ".constf": "rodata",
+    ".rodata": "rodata",
+    ".rodata.*": "rodata",
+    ".data": "data",
+    ".data.r": "data",
+    ".sdata": "data",
+    ".sdata.r": "data",
+    ".bss": "bss",
+    ".sbss": "bss",
+    ".tdata": "tdata",
+    ".stack": "stack",
+    ".shared_data": "shared_data",
+    ".shared_data.r": "shared_data",
+    ".shared_bss": "shared_bss",
+    ".heap": "heap",
+}
+
+
+class Diagnostic:
+    """Structured file:line diagnostic matching scripts/lsl-to-ld.py."""
+
+    __slots__ = ("severity", "file", "line", "code", "message", "hint")
+
+    def __init__(
+        self,
+        severity: str,
+        file: str,
+        line: int,
+        code: str,
+        message: str,
+        hint: str | None = None,
+    ) -> None:
+        self.severity = severity
+        self.file = file
+        self.line = line
+        self.code = code
+        self.message = message
+        self.hint = hint
+
+    def format(self) -> str:
+        out = f"{self.file}:{self.line}: {self.severity}: [{self.code}] {self.message}"
+        if self.hint:
+            out += f"\n  hint: {self.hint}"
+        return out
+
+
+class RlinkParseError(ValueError):
+    """Raised when rlink input contains errors or unsupported directives."""
+
+    def __init__(self, diagnostics: list[Diagnostic]) -> None:
+        self.diagnostics = list(diagnostics)
+        msg = "\n".join(d.format() for d in self.diagnostics)
+        super().__init__(msg)
+
+
+class MemoryRegion:
+    """LD MEMORY region descriptor."""
+
+    __slots__ = ("name", "flags", "origin", "length")
+
+    def __init__(self, name: str, flags: str, origin: int, length: int) -> None:
+        self.name = name
+        self.flags = flags
+        self.origin = origin
+        self.length = length
+
+    def contains(self, addr: int) -> bool:
+        return self.origin <= addr < (self.origin + self.length)
+
+
+class StartPlacement:
+    """Parsed section entry from a -start=... directive."""
+
+    __slots__ = ("section", "address", "align", "file", "line")
+
+    def __init__(
+        self,
+        section: str,
+        address: int,
+        align: int | None,
+        file: str,
+        line: int,
+    ) -> None:
+        self.section = section
+        self.address = address
+        self.align = align
+        self.file = file
+        self.line = line
+
+
+class RomMapping:
+    """Parsed -rom=<rom_sec>=<ram_sec> mapping."""
+
+    __slots__ = ("rom_section", "ram_section", "file", "line")
+
+    def __init__(self, rom_section: str, ram_section: str, file: str, line: int) -> None:
+        self.rom_section = rom_section
+        self.ram_section = ram_section
+        self.file = file
+        self.line = line
+
+
+class RlinkModel:
+    """Intermediate representation of parsed CC-RH rlink directives."""
+
+    __slots__ = (
+        "regions",
+        "placements",
+        "rom_mappings",
+        "entry",
+        "cpu_spec",
+        "output_hint",
+        "diagnostics",
+    )
+
+    def __init__(self) -> None:
+        self.regions: list[MemoryRegion] = [
+            MemoryRegion(name, flags, origin, length)
+            for name, flags, origin, length in DEFAULT_U2B_REGIONS
+        ]
+        self.placements: list[StartPlacement] = []
+        self.rom_mappings: list[RomMapping] = []
+        self.entry: str = "_start"
+        self.cpu_spec: str | None = None
+        self.output_hint: str | None = None
+        self.diagnostics: list[Diagnostic] = []
+
+    def region_by_name(self, name: str) -> MemoryRegion | None:
+        for reg in self.regions:
+            if reg.name == name:
+                return reg
+        return None
+
+    def region_for_address(self, addr: int) -> MemoryRegion | None:
+        for reg in self.regions:
+            if reg.contains(addr):
+                return reg
+        return None
+
+
+def _has_control_chars(text: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+
+
+def _strip_comment(line: str) -> str:
+    """Strip ';' or '#' comments outside single/double quotes."""
+    in_single = False
+    in_double = False
+    out: list[str] = []
+    for ch in line:
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            out.append(ch)
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+            out.append(ch)
+        elif ch in (";", "#") and not in_single and not in_double:
+            break
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _parse_hex_addr(raw: str) -> int | None:
+    m = _HEX_RE.fullmatch(raw.strip())
+    if not m:
+        return None
+    val = int(m.group(1), 16)
+    if val < 0 or val >= elf32_util.ELF32_ADDR_LIMIT:
+        return None
+    return val
+
+
+def _format_size(size: int) -> str:
+    if size >= 1024 * 1024 and size % (1024 * 1024) == 0:
+        return f"{size // (1024 * 1024)}M"
+    if size >= 1024 and size % 1024 == 0:
+        return f"{size // 1024}K"
+    return str(size)
+
+
+def _apply_start_spec(
+    model: RlinkModel,
+    spec: str,
+    source: str,
+    line: int,
+    errors: list[Diagnostic],
+) -> None:
+    if not spec.strip():
+        errors.append(
+            Diagnostic("error", source, line, "RLINK_EMPTY_START", "-start option requires a section/address list")
+        )
+        return
+
+    pending_sections: list[tuple[str, int | None]] = []
+    for raw_item in spec.split(","):
+        item = raw_item.strip()
+        if not item:
+            errors.append(
+                Diagnostic("error", source, line, "RLINK_BAD_START", f"empty entry in -start={spec!r}")
+            )
+            return
+        if "/" in item:
+            sec_part, addr_part = item.rsplit("/", 1)
+            sec_part = sec_part.strip()
+            addr = _parse_hex_addr(addr_part)
+            if addr is None:
+                errors.append(
+                    Diagnostic(
+                        "error",
+                        source,
+                        line,
+                        "RLINK_BAD_ADDRESS",
+                        f"invalid hex address {addr_part!r} in -start item {item!r}",
+                        hint="Use a 32-bit hexadecimal address such as 00000000 or 0xFDE00000.",
+                    )
+                )
+                return
+            if sec_part:
+                parsed = _parse_section_token(sec_part, source, line, errors)
+                if parsed is None:
+                    return
+                pending_sections.append(parsed)
+            if not pending_sections:
+                errors.append(
+                    Diagnostic(
+                        "error",
+                        source,
+                        line,
+                        "RLINK_BAD_START",
+                        f"address {addr_part!r} has no preceding section name in -start",
+                    )
+                )
+                return
+            for sec_name, align in pending_sections:
+                model.placements.append(StartPlacement(sec_name, addr, align, source, line))
+            pending_sections.clear()
+        else:
+            parsed = _parse_section_token(item, source, line, errors)
+            if parsed is None:
+                return
+            pending_sections.append(parsed)
+
+    if pending_sections:
+        names = ", ".join(name for name, _ in pending_sections)
+        errors.append(
+            Diagnostic(
+                "error",
+                source,
+                line,
+                "RLINK_MISSING_ADDRESS",
+                f"section(s) {names} in -start missing '/<hex_address>' suffix",
+                hint="Terminate each -start group with '/<hex_address>', e.g. RESET,EIINTTBL/00000000.",
+            )
+        )
+
+
+def _parse_section_token(
+    raw: str,
+    source: str,
+    line: int,
+    errors: list[Diagnostic],
+) -> tuple[str, int | None] | None:
+    if _has_control_chars(raw):
+        errors.append(
+            Diagnostic(
+                "error",
+                source,
+                line,
+                "RLINK_CONTROL_CHAR",
+                f"section name {raw!r} contains ASCII control characters",
+            )
+        )
+        return None
+    m = _SEC_ALIGN_RE.fullmatch(raw)
+    if not m:
+        errors.append(
+            Diagnostic(
+                "error",
+                source,
+                line,
+                "RLINK_BAD_SECTION",
+                f"invalid section name {raw!r} in -start",
+            )
+        )
+        return None
+    sec_name = m.group(1)
+    align = int(m.group(2)) if m.group(2) is not None else None
+    if align is not None and (align == 0 or (align & (align - 1)) != 0):
+        errors.append(
+            Diagnostic(
+                "error",
+                source,
+                line,
+                "RLINK_BAD_ALIGN",
+                f"section alignment {align} for {sec_name!r} must be a power of two",
+            )
+        )
+        return None
+    return (sec_name, align)
+
+
+def _apply_rom_spec(
+    model: RlinkModel,
+    spec: str,
+    source: str,
+    line: int,
+    errors: list[Diagnostic],
+) -> None:
+    if not spec.strip():
+        errors.append(
+            Diagnostic("error", source, line, "RLINK_EMPTY_ROM", "-rom option requires '<rom_sec>=<ram_sec>'")
+        )
+        return
+    for raw_pair in spec.split(","):
+        pair = raw_pair.strip()
+        if "=" not in pair:
+            errors.append(
+                Diagnostic(
+                    "error",
+                    source,
+                    line,
+                    "RLINK_BAD_ROM",
+                    f"invalid -rom mapping {pair!r} (expected '<rom_section>=<ram_section>')",
+                )
+            )
+            return
+        rom_sec, ram_sec = (p.strip() for p in pair.split("=", 1))
+        if not rom_sec or not ram_sec or not _IDENT_RE.fullmatch(rom_sec) or not _IDENT_RE.fullmatch(ram_sec):
+            errors.append(
+                Diagnostic(
+                    "error",
+                    source,
+                    line,
+                    "RLINK_BAD_ROM",
+                    f"invalid section names in -rom={pair!r}",
+                )
+            )
+            return
+        model.rom_mappings.append(RomMapping(rom_sec, ram_sec, source, line))
+
+
+def _apply_entry_spec(
+    model: RlinkModel,
+    sym: str,
+    source: str,
+    line: int,
+    errors: list[Diagnostic],
+) -> None:
+    sym = sym.strip()
+    if not sym or _has_control_chars(sym) or not _SYM_RE.fullmatch(sym):
+        errors.append(
+            Diagnostic(
+                "error",
+                source,
+                line,
+                "RLINK_BAD_ENTRY",
+                f"invalid entry symbol {sym!r} in -entry",
+            )
+        )
+        return
+    model.entry = sym
+
+
+def _apply_cpu_spec(
+    model: RlinkModel,
+    spec: str,
+    source: str,
+    line: int,
+    errors: list[Diagnostic],
+) -> None:
+    spec = spec.strip()
+    if not spec or _has_control_chars(spec):
+        errors.append(
+            Diagnostic("error", source, line, "RLINK_BAD_CPU", f"invalid -cpu specification {spec!r}")
+        )
+        return
+
+    model.cpu_spec = spec
+    key = spec.lower()
+    if key in CPU_PRESETS:
+        cflash_len, cram_len = CPU_PRESETS[key]
+        for reg in model.regions:
+            if reg.name == "CFLASH":
+                reg.length = cflash_len
+            elif reg.name in ("CLUSTER_RAM", "CLUSTER1_RAM"):
+                reg.length = cram_len
+        return
+
+    # Support CC-RH memory range syntax: -cpu=ROM=00000000-005FFFFF,RAM=FDE00000-FDE0FFFF
+    if "=" in spec and "-" in spec:
+        for raw_entry in spec.split(","):
+            entry = raw_entry.strip()
+            if "=" not in entry:
+                errors.append(
+                    Diagnostic(
+                        "error",
+                        source,
+                        line,
+                        "RLINK_BAD_CPU",
+                        f"invalid -cpu memory entry {entry!r} (expected '<KIND>=<LO>-<HI>')",
+                    )
+                )
+                return
+            kind, span = (p.strip() for p in entry.split("=", 1))
+            if "-" not in span:
+                errors.append(
+                    Diagnostic(
+                        "error",
+                        source,
+                        line,
+                        "RLINK_BAD_CPU",
+                        f"invalid -cpu memory range {span!r} (expected '<LO>-<HI>')",
+                    )
+                )
+                return
+            lo_s, hi_s = (p.strip() for p in span.split("-", 1))
+            lo = _parse_hex_addr(lo_s)
+            hi = _parse_hex_addr(hi_s)
+            if lo is None or hi is None or hi < lo:
+                errors.append(
+                    Diagnostic(
+                        "error",
+                        source,
+                        line,
+                        "RLINK_BAD_CPU",
+                        f"invalid address bounds in -cpu range {entry!r}",
+                    )
+                )
+                return
+            length = (hi - lo) + 1
+            kind_upper = kind.upper()
+            if kind_upper in ("ROM", "CFLASH", "PFLASH"):
+                reg = model.region_by_name("CFLASH")
+                if reg is not None:
+                    reg.origin = lo
+                    reg.length = length
+            elif kind_upper in ("RAM", "LOCAL_RAM", "LRAM") and lo == 0xFDE00000:
+                reg = model.region_by_name("LOCAL_RAM")
+                if reg is not None:
+                    reg.origin = lo
+                    reg.length = length
+            elif kind_upper in ("CRAM", "CLUSTER_RAM") or (kind_upper == "RAM" and lo == 0xFE000000):
+                reg = model.region_by_name("CLUSTER_RAM")
+                if reg is not None:
+                    reg.origin = lo
+                    reg.length = length
+            elif kind_upper == "RAM":
+                reg = model.region_by_name("LOCAL_RAM")
+                if reg is not None:
+                    reg.origin = lo
+                    reg.length = length
+            elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", kind_upper):
+                existing = model.region_by_name(kind_upper)
+                if existing is not None:
+                    existing.origin = lo
+                    existing.length = length
+                else:
+                    model.regions.append(MemoryRegion(kind_upper, "rwx", lo, length))
+            else:
+                errors.append(
+                    Diagnostic("error", source, line, "RLINK_BAD_CPU", f"invalid region name {kind!r} in -cpu")
+                )
+                return
+        return
+
+    errors.append(
+        Diagnostic(
+            "error",
+            source,
+            line,
+            "RLINK_UNSUPPORTED_CPU",
+            f"unrecognized -cpu specification {spec!r}",
+            hint=f"Use a preset ({', '.join(sorted(CPU_PRESETS))}) or memory ranges like ROM=00000000-005FFFFF,RAM=FDE00000-FDE0FFFF.",
+        )
+    )
+
+
+def _apply_output_spec(
+    model: RlinkModel,
+    val: str,
+    source: str,
+    line: int,
+    errors: list[Diagnostic],
+) -> None:
+    val = val.strip()
+    if not val or _has_control_chars(val):
+        errors.append(
+            Diagnostic("error", source, line, "RLINK_BAD_OUTPUT", f"invalid -output path {val!r}")
+        )
+        return
+    model.output_hint = val
+
+
+def _handle_option_token(
+    model: RlinkModel,
+    opt_name: str,
+    opt_val: str | None,
+    source: str,
+    line: int,
+    allow_unsupported: bool,
+    errors: list[Diagnostic],
+) -> None:
+    key = opt_name.lower()
+    if key == "-start":
+        if opt_val is None:
+            errors.append(Diagnostic("error", source, line, "RLINK_MISSING_VALUE", "-start requires a value"))
+            return
+        _apply_start_spec(model, opt_val, source, line, errors)
+    elif key == "-rom":
+        if opt_val is None:
+            errors.append(Diagnostic("error", source, line, "RLINK_MISSING_VALUE", "-rom requires a value"))
+            return
+        _apply_rom_spec(model, opt_val, source, line, errors)
+    elif key == "-entry":
+        if opt_val is None:
+            errors.append(Diagnostic("error", source, line, "RLINK_MISSING_VALUE", "-entry requires a symbol"))
+            return
+        _apply_entry_spec(model, opt_val, source, line, errors)
+    elif key == "-cpu":
+        if opt_val is None:
+            errors.append(Diagnostic("error", source, line, "RLINK_MISSING_VALUE", "-cpu requires a value"))
+            return
+        _apply_cpu_spec(model, opt_val, source, line, errors)
+    elif key == "-output":
+        if opt_val is None:
+            errors.append(Diagnostic("error", source, line, "RLINK_MISSING_VALUE", "-output requires a path"))
+            return
+        _apply_output_spec(model, opt_val, source, line, errors)
+    else:
+        severity = "warning" if allow_unsupported else "error"
+        diag = Diagnostic(
+            severity,
+            source,
+            line,
+            "RLINK_UNSUPPORTED_DIRECTIVE",
+            f"unsupported rlink directive {opt_name!r}",
+            hint="Supported directives: -start, -rom, -entry, -cpu, -output (or pass --allow-unsupported).",
+        )
+        if allow_unsupported:
+            model.diagnostics.append(diag)
+        else:
+            errors.append(diag)
+
+
+def parse_rlink_sub(
+    text: str,
+    *,
+    source_name: str = "<input>",
+    allow_unsupported: bool = False,
+    model: RlinkModel | None = None,
+) -> RlinkModel:
+    """Parse a Renesas CC-RH rlink .sub command file into an RlinkModel."""
+    if model is None:
+        model = RlinkModel()
+    errors: list[Diagnostic] = []
+
+    raw_lines = text.splitlines()
+    logical_lines: list[tuple[int, str]] = []
+    idx = 0
+    while idx < len(raw_lines):
+        start_line = idx + 1
+        chunk = _strip_comment(raw_lines[idx]).strip()
+        while chunk.endswith("\\") and (idx + 1) < len(raw_lines):
+            idx += 1
+            chunk = chunk[:-1].rstrip() + " " + _strip_comment(raw_lines[idx]).strip()
+        if chunk:
+            logical_lines.append((start_line, chunk))
+        idx += 1
+
+    for line_no, line_text in logical_lines:
+        try:
+            tokens = shlex.split(line_text)
+        except ValueError as exc:
+            errors.append(
+                Diagnostic("error", source_name, line_no, "RLINK_SYNTAX", f"malformed quoting: {exc}")
+            )
+            continue
+
+        t_idx = 0
+        while t_idx < len(tokens):
+            tok = tokens[t_idx]
+            if not tok.startswith("-"):
+                severity = "warning" if allow_unsupported else "error"
+                diag = Diagnostic(
+                    severity,
+                    source_name,
+                    line_no,
+                    "RLINK_UNSUPPORTED_DIRECTIVE",
+                    f"unsupported positional token {tok!r} in rlink subcommand file",
+                    hint="Use rlink options (-start, -rom, -entry, -cpu, -output) or pass --allow-unsupported.",
+                )
+                if allow_unsupported:
+                    model.diagnostics.append(diag)
+                else:
+                    errors.append(diag)
+                t_idx += 1
+                continue
+
+            if "=" in tok:
+                opt_name, opt_val = tok.split("=", 1)
+                _handle_option_token(
+                    model, opt_name, opt_val, source_name, line_no, allow_unsupported, errors
+                )
+                t_idx += 1
+            else:
+                opt_name = tok
+                key = opt_name.lower()
+                if key in ("-start", "-rom", "-entry", "-cpu", "-output") and (t_idx + 1) < len(tokens):
+                    opt_val = tokens[t_idx + 1]
+                    _handle_option_token(
+                        model, opt_name, opt_val, source_name, line_no, allow_unsupported, errors
+                    )
+                    t_idx += 2
+                else:
+                    _handle_option_token(
+                        model, opt_name, None, source_name, line_no, allow_unsupported, errors
+                    )
+                    t_idx += 1
+
+    if errors:
+        raise RlinkParseError(errors)
+    return model
+
+
+def _role_for_section(sec_name: str) -> str | None:
+    return CCRH_SECTION_ROLE.get(sec_name.lower())
+
+
+def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
+    """Emit an LLD-compatible GNU linker script (.ld) from an RlinkModel."""
+    # Determine explicit start addresses by canonical role and collect custom sections
+    role_addr: dict[str, int] = {}
+    ram_role_addr: dict[str, int] = {}
+    role_align: dict[str, int] = {}
+    custom_placements: list[StartPlacement] = []
+
+    rom_ram_targets: dict[str, str] = {}
+    rom_sources: dict[str, str] = {}
+    for mapping in model.rom_mappings:
+        rom_ram_targets[mapping.ram_section.lower()] = mapping.rom_section
+        rom_sources[mapping.rom_section.lower()] = mapping.ram_section
+
+    for pl in model.placements:
+        role = _role_for_section(pl.section)
+        if role is not None:
+            if role not in role_addr:
+                role_addr[role] = pl.address
+            if pl.align is not None and role not in role_align:
+                role_align[role] = pl.align
+            if role in ("data", "bss", "stack"):
+                is_ram_target = pl.section.lower() in rom_ram_targets
+                pl_reg = model.region_for_address(pl.address)
+                if is_ram_target or (pl_reg is not None and "w" in pl_reg.flags):
+                    if role not in ram_role_addr:
+                        ram_role_addr[role] = pl.address
+        else:
+            custom_placements.append(pl)
+
+    def _addr_expr(role: str, default_addr: int | None = None) -> str:
+        addr = role_addr.get(role, default_addr)
+        if addr is None:
+            return ""
+        return f" 0x{addr:08X}"
+
+    def _align_val(role: str, default_align: int) -> int:
+        return role_align.get(role, default_align)
+
+    def _ram_region_for(role: str, default_region: str) -> str:
+        addr = ram_role_addr.get(role)
+        if addr is not None:
+            reg = model.region_for_address(addr)
+            if reg is not None and "w" in reg.flags:
+                return reg.name
+        return default_region
+
+    data_region = _ram_region_for("data", "LOCAL_RAM")
+    bss_region = _ram_region_for("bss", "LOCAL_RAM")
+    stack_region = _ram_region_for("stack", "LOCAL_RAM")
+
+    lines: list[str] = [
+        f"/* Auto-generated by scripts/rlink-to-ld.py from {source_name} */",
+        "/* LLD-compatible RH850/U2x linker script following bsp/rh850-u2x/memory.x conventions. */",
+    ]
+    if model.cpu_spec:
+        lines.append(f"/* Source CC-RH -cpu: {model.cpu_spec} */")
+    if model.output_hint:
+        lines.append(f"/* Source CC-RH -output: {model.output_hint} */")
+    if model.rom_mappings:
+        pairs = ", ".join(f"{m.rom_section}={m.ram_section}" for m in model.rom_mappings)
+        lines.append(f"/* Source CC-RH -rom: {pairs} */")
+
+    lines.append("")
+    lines.append("MEMORY")
+    lines.append("{")
+    for reg in model.regions:
+        lines.append(
+            f"  {reg.name:<12} ({reg.flags:<3}) : ORIGIN = 0x{reg.origin:08X}, LENGTH = {_format_size(reg.length)}"
+        )
+    lines.append("}")
+    lines.append("")
+    lines.append(f"ENTRY({model.entry})")
+    lines.append("")
+    lines.append("PROVIDE(__STACK_SIZE = 16K);")
+    lines.append("PROVIDE(__HEAP_SIZE  = 64K);")
+    lines.append("__LRAM_BEGIN = ORIGIN(LOCAL_RAM);")
+    lines.append("__LRAM_END   = ORIGIN(LOCAL_RAM) + LENGTH(LOCAL_RAM);")
+    lines.append("__CRAM_BEGIN = ORIGIN(CLUSTER_RAM);")
+    lines.append("__CRAM_END   = ORIGIN(CLUSTER_RAM) + LENGTH(CLUSTER_RAM);")
+    lines.append("")
+    lines.append("/* Renesas CC-RH cstart.asm register base symbols:")
+    lines.append(" *   r4 (__gp): Small Data Area global pointer")
+    lines.append(" *   r5 (__tp): Text / read-only constant base pointer")
+    lines.append(" *   r30 (__ep): Element pointer for short-offset tiny data (.tdata) */")
+    lines.append("PROVIDE(__gp = ORIGIN(LOCAL_RAM) + 0x8000);")
+    lines.append("PROVIDE(__tp = ORIGIN(CFLASH));")
+    lines.append("PROVIDE(__ep = ORIGIN(LOCAL_RAM));")
+    lines.append("")
+    lines.append("SECTIONS")
+    lines.append("{")
+
+    # .opbt
+    lines.extend(
+        [
+            f"  .opbt : ALIGN({_align_val('opbt', 4)})",
+            "  {",
+            "    KEEP(*(.opbt .option_bytes OPBT))",
+            "  } > OPBT_AREA",
+            "",
+        ]
+    )
+
+    # .vectortable
+    vt_addr = _addr_expr("vectortable", 0x00000000)
+    lines.extend(
+        [
+            f"  .vectortable{vt_addr} : ALIGN({_align_val('vectortable', 512)})",
+            "  {",
+            "    KEEP(*(.vectortable RESET RESET.*))",
+            "  } > CFLASH",
+            "",
+        ]
+    )
+
+    # .eiint_table
+    eiint_addr = ""
+    if "eiint_table" in role_addr and role_addr["eiint_table"] != role_addr.get("vectortable", 0x00000000):
+        eiint_addr = f" 0x{role_addr['eiint_table']:08X}"
+    lines.extend(
+        [
+            f"  .eiint_table{eiint_addr} : ALIGN({_align_val('eiint_table', 512)})",
+            "  {",
+            "    __EIINT_TABLE = .;",
+            "    KEEP(*(.eiint_table .eiint_table.* EIINTTBL EIINTTBL.*))",
+            "  } > CFLASH",
+            "",
+        ]
+    )
+
+    # .text
+    text_addr = ""
+    if "text" in role_addr and role_addr["text"] > role_addr.get("vectortable", 0x00000000):
+        text_addr = f" 0x{role_addr['text']:08X}"
+    lines.extend(
+        [
+            f"  .text{text_addr} : ALIGN({_align_val('text', 4)})",
+            "  {",
+            "    KEEP(*(.text._start))",
+            "    *(.text .text.* .textf .textf.*)",
+            "  } > CFLASH",
+            "",
+        ]
+    )
+
+    # .rodata
+    rodata_addr = ""
+    if (
+        "rodata" in role_addr
+        and role_addr["rodata"] != role_addr.get("text")
+        and role_addr["rodata"] > role_addr.get("vectortable", 0x00000000)
+    ):
+        rodata_addr = f" 0x{role_addr['rodata']:08X}"
+    lines.extend(
+        [
+            f"  .rodata{rodata_addr} : ALIGN({_align_val('rodata', 4)})",
+            "  {",
+            "    *(.rodata .rodata.* .const .const.* .constf .constf.*)",
+            "  } > CFLASH",
+            "",
+        ]
+    )
+
+    # C++/runtime unwind & constructor tables (matching bsp/rh850-u2x/memory.x)
+    lines.extend(
+        [
+            "  .init_array : ALIGN(4)",
+            "  {",
+            "    PROVIDE_HIDDEN(__init_array_start = .);",
+            "    PROVIDE_HIDDEN(___init_array_start = .);",
+            "    KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) SORT_BY_INIT_PRIORITY(.ctors.*)))",
+            "    KEEP(*(.init_array .ctors))",
+            "    PROVIDE_HIDDEN(__init_array_end = .);",
+            "    PROVIDE_HIDDEN(___init_array_end = .);",
+            "  } > CFLASH",
+            "",
+            "  .fini_array : ALIGN(4)",
+            "  {",
+            "    PROVIDE_HIDDEN(__fini_array_start = .);",
+            "    PROVIDE_HIDDEN(___fini_array_start = .);",
+            "    KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*) SORT_BY_INIT_PRIORITY(.dtors.*)))",
+            "    KEEP(*(.fini_array .dtors))",
+            "    PROVIDE_HIDDEN(__fini_array_end = .);",
+            "    PROVIDE_HIDDEN(___fini_array_end = .);",
+            "  } > CFLASH",
+            "",
+            "  .gcc_except_table : ALIGN(4)",
+            "  {",
+            "    KEEP(*(.gcc_except_table .gcc_except_table.*))",
+            "  } > CFLASH",
+            "",
+            "  .eh_frame_hdr : ALIGN(4)",
+            "  {",
+            "    PROVIDE_HIDDEN(__eh_frame_hdr_start = .);",
+            "    PROVIDE_HIDDEN(___eh_frame_hdr_start = .);",
+            "    KEEP(*(.eh_frame_hdr))",
+            "    PROVIDE_HIDDEN(__eh_frame_hdr_end = .);",
+            "    PROVIDE_HIDDEN(___eh_frame_hdr_end = .);",
+            "  } > CFLASH",
+            "",
+            "  .eh_frame : ALIGN(4)",
+            "  {",
+            "    PROVIDE_HIDDEN(__eh_frame_start = .);",
+            "    PROVIDE_HIDDEN(___eh_frame_start = .);",
+            "    KEEP(*(.eh_frame .eh_frame.*))",
+            "    LONG(0);",
+            "    PROVIDE_HIDDEN(__eh_frame_end = .);",
+            "    PROVIDE_HIDDEN(___eh_frame_end = .);",
+            "  } > CFLASH",
+            "",
+        ]
+    )
+
+    # .tdata
+    lines.extend(
+        [
+            f"  .tdata (NOLOAD) : ALIGN({_align_val('tdata', 4)})",
+            "  {",
+            "    __TDATA_BEGIN = .;",
+            "    *(.tdata .tdata.*)",
+            "    . = ALIGN(4);",
+            "    __TDATA_END = .;",
+            "  } > LOCAL_RAM",
+            "",
+        ]
+    )
+
+    # .data (VMA in RAM, LMA in CFLASH)
+    lines.extend(
+        [
+            f"  .data : ALIGN({_align_val('data', 4)})",
+            "  {",
+            "    __DATA_BEGIN = .;",
+            "    *(.data .data.* .data.R)",
+            "    *(.sdata .sdata.* .sdata.R)",
+            "    . = ALIGN(4);",
+            "    __DATA_END = .;",
+            f"  }} > {data_region} AT > CFLASH",
+            "  __DATA_LMA = LOADADDR(.data);",
+            "",
+        ]
+    )
+
+    # .bss
+    lines.extend(
+        [
+            f"  .bss (NOLOAD) : ALIGN({_align_val('bss', 4)})",
+            "  {",
+            "    __BSS_BEGIN = .;",
+            "    *(.bss .bss.*)",
+            "    *(.sbss .sbss.*)",
+            "    *(COMMON)",
+            "    . = ALIGN(4);",
+            "    __BSS_END = .;",
+            f"  }} > {bss_region}",
+            "",
+        ]
+    )
+
+    # .stack
+    lines.extend(
+        [
+            f"  .stack (NOLOAD) : ALIGN({_align_val('stack', 8)})",
+            "  {",
+            "    __STACK_END = .;",
+            "    PROVIDE(___STACK_END = .);",
+            "    . += __STACK_SIZE;",
+            "    . = ALIGN(8);",
+            "    __STACK_BEGIN = .;",
+            "    PROVIDE(___STACK_BEGIN = .);",
+            f"  }} > {stack_region}",
+            "",
+        ]
+    )
+
+    # .shared_data / .shared_bss / .heap
+    lines.extend(
+        [
+            "  /* Shared multi-PE Cluster RAM sections */",
+            f"  .shared_data : ALIGN({_align_val('shared_data', 4)})",
+            "  {",
+            "    __SHARED_DATA_BEGIN = .;",
+            "    *(.shared_data .shared_data.*)",
+            "    . = ALIGN(4);",
+            "    __SHARED_DATA_END = .;",
+            "  } > CLUSTER_RAM AT > CFLASH",
+            "  __SHARED_DATA_LMA = LOADADDR(.shared_data);",
+            "",
+            f"  .shared_bss (NOLOAD) : ALIGN({_align_val('shared_bss', 4)})",
+            "  {",
+            "    __SHARED_BSS_BEGIN = .;",
+            "    *(.shared_bss .shared_bss.*)",
+            "    . = ALIGN(4);",
+            "    __SHARED_BSS_END = .;",
+            "  } > CLUSTER_RAM",
+            "",
+            f"  .heap (NOLOAD) : ALIGN({_align_val('heap', 8)})",
+            "  {",
+            "    __HEAP_BEGIN = .;",
+            "    PROVIDE(___HEAP_BEGIN = .);",
+            "    . += __HEAP_SIZE;",
+            "    . = ALIGN(8);",
+            "    __HEAP_END = .;",
+            "    PROVIDE(___HEAP_END = .);",
+            "  } > CLUSTER_RAM",
+            "",
+        ]
+    )
+
+    # Custom user sections from -start
+    custom_ram_target_keys = {
+        pl.section.lower() for pl in custom_placements if pl.section.lower() in rom_ram_targets
+    }
+    seen_custom: set[str] = set()
+    for pl in custom_placements:
+        sec_key = pl.section.lower()
+        if sec_key in seen_custom:
+            continue
+        seen_custom.add(sec_key)
+        if sec_key in rom_sources and rom_sources[sec_key].lower() in custom_ram_target_keys:
+            continue
+        out_name = pl.section.rstrip("*")
+        if not out_name.startswith("."):
+            out_name = f".{out_name}"
+        align = pl.align if pl.align is not None else 4
+        reg = model.region_for_address(pl.address)
+        is_rom_mapped = sec_key in rom_ram_targets
+        if is_rom_mapped:
+            keep_lines = [
+                f"    KEEP(*({rom_ram_targets[sec_key]}))",
+                f"    KEEP(*({pl.section}))",
+            ]
+        elif sec_key in rom_sources:
+            keep_lines = [
+                f"    KEEP(*({pl.section}))",
+                f"    KEEP(*({rom_sources[sec_key]}))",
+            ]
+        else:
+            keep_lines = [f"    KEEP(*({pl.section}))"]
+
+        if reg is not None and is_rom_mapped:
+            lines.extend(
+                [
+                    f"  {out_name} 0x{pl.address:08X} : ALIGN({align})",
+                    "  {",
+                    *keep_lines,
+                    f"  }} > {reg.name} AT > CFLASH",
+                    "",
+                ]
+            )
+        elif reg is not None:
+            lines.extend(
+                [
+                    f"  {out_name} 0x{pl.address:08X} : ALIGN({align})",
+                    "  {",
+                    *keep_lines,
+                    f"  }} > {reg.name}",
+                    "",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    f"  {out_name} 0x{pl.address:08X} : ALIGN({align})",
+                    "  {",
+                    *keep_lines,
+                    "  }",
+                    "",
+                ]
+            )
+
+    lines.extend(
+        [
+            "  /DISCARD/ :",
+            "  {",
+            "    *(.ARM.exidx*)",
+            "  }",
+            "}",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _find_lld() -> Path | None:
+    repo_root = Path(__file__).resolve().parent.parent
+    candidates = [
+        repo_root / "build" / "llvm-rustc" / "bin" / "ld.lld",
+        repo_root / "build" / "toolchain" / "bin" / "ld.lld",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    which_lld = shutil.which("ld.lld")
+    if which_lld:
+        return Path(which_lld)
+    # Check rustup's bundled gcc-ld/ld.lld
+    rustup_root = Path("/opt/rustup/toolchains")
+    if rustup_root.is_dir():
+        for p in rustup_root.glob("*/lib/rustlib/*/bin/gcc-ld/ld.lld"):
+            if p.is_file():
+                return p
+    return None
+
+
+def run_self_test() -> int:
+    sample_sub = """
+; Sample Renesas CC-RH rlink subcommand file for RH850/U2B
+-cpu=u2b6
+-entry=_start
+-start=RESET,EIINTTBL/00000000,.text,.const,.data/00004000,.data.R,.sdata.R,.bss,.sbss,.stack/FDE00000
+-rom=.data=.data.R,.sdata=.sdata.R
+-output=app.abs
+"""
+    model = parse_rlink_sub(sample_sub, source_name="sample.sub")
+    ld_text = emit_gnu_ld(model, "sample.sub")
+    for required in (
+        "CFLASH",
+        "OPBT_AREA",
+        "LOCAL_RAM",
+        "CLUSTER_RAM",
+        "PROVIDE(__gp = ORIGIN(LOCAL_RAM) + 0x8000);",
+        "PROVIDE(__tp = ORIGIN(CFLASH));",
+        "PROVIDE(__ep = ORIGIN(LOCAL_RAM));",
+        ".vectortable 0x00000000",
+        ".eiint_table",
+        ".text 0x00004000",
+        "AT > CFLASH",
+    ):
+        assert required in ld_text, f"missing expected output fragment: {required}"
+
+    # Verify unsupported directive fails fast with file:line diagnostic
+    bad_sub = "-start=RESET/00000000\n-form=stype\n"
+    try:
+        parse_rlink_sub(bad_sub, source_name="bad.sub")
+        raise AssertionError("expected RlinkParseError for unsupported -form directive")
+    except RlinkParseError as exc:
+        assert "bad.sub:2: error: [RLINK_UNSUPPORTED_DIRECTIVE]" in str(exc), str(exc)
+
+    # Verify --allow-unsupported downgrades to warning
+    warn_model = parse_rlink_sub(bad_sub, source_name="bad.sub", allow_unsupported=True)
+    assert len(warn_model.diagnostics) == 1
+    assert warn_model.diagnostics[0].severity == "warning"
+    assert warn_model.diagnostics[0].line == 2
+
+    # Optional ld.lld link check when clang + ld.lld are available
+    lld = _find_lld()
+    clang = shutil.which("clang")
+    if lld and clang:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            ld_path = td_path / "out.ld"
+            c_path = td_path / "probe.c"
+            o_path = td_path / "probe.o"
+            elf_path = td_path / "probe.elf"
+            ld_path.write_text(ld_text, encoding="utf-8")
+            c_path.write_text(
+                '__attribute__((section(".vectortable"), used)) const unsigned int vt[4] = {1,2,3,4};\n'
+                '__attribute__((section(".eiint_table"), used)) const unsigned int et[4] = {0};\n'
+                "int g_data = 42;\n"
+                "int g_bss;\n"
+                '__attribute__((section(".text._start"))) void _start(void) { g_bss = g_data; }\n',
+                encoding="utf-8",
+            )
+            cc_proc = subprocess.run(
+                [clang, "--target=i686-unknown-none-elf", "-ffreestanding", "-c", str(c_path), "-o", str(o_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if cc_proc.returncode == 0:
+                lld_cmd = [str(lld)]
+                if lld.name == "lld":
+                    lld_cmd.extend(["-flavor", "gnu"])
+                lld_cmd.extend(["-T", str(ld_path), str(o_path), "-o", str(elf_path)])
+                subprocess.check_call(lld_cmd)
+                parsed = elf32_util.Elf32(elf_path.read_bytes(), path=str(elf_path))
+                assert parsed.e_entry >= 0x00004000, f"unexpected entry 0x{parsed.e_entry:08x}"
+                print("[rlink-to-ld] Self-test PASSED (parse + emit + ld.lld link).")
+                return 0
+
+    print("[rlink-to-ld] Self-test PASSED (parse + emit).")
+    return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="Translate Renesas CC-RH rlink .sub files and options to LLD GNU .ld"
+    )
+    ap.add_argument("input", nargs="?", help="Input CC-RH rlink .sub command file")
+    ap.add_argument(
+        "-o",
+        "-output",
+        "--output",
+        dest="output",
+        help="Output GNU .ld file (default: stdout)",
+    )
+    ap.add_argument(
+        "-start",
+        "--start",
+        action="append",
+        default=[],
+        metavar="SPEC",
+        help="CC-RH rlink -start section placement spec (repeatable)",
+    )
+    ap.add_argument(
+        "-rom",
+        "--rom",
+        action="append",
+        default=[],
+        metavar="ROM=RAM",
+        help="CC-RH rlink -rom section copy mapping (repeatable)",
+    )
+    ap.add_argument(
+        "-entry",
+        "--entry",
+        default=None,
+        metavar="SYMBOL",
+        help="Entry point symbol name (default: _start)",
+    )
+    ap.add_argument(
+        "-cpu",
+        "--cpu",
+        default=None,
+        metavar="SPEC",
+        help="RH850 derivative preset (u2b6, u2b10, u2b24, g4mh, g3m) or ROM=LO-HI,RAM=LO-HI",
+    )
+    ap.add_argument(
+        "--allow-unsupported",
+        action="store_true",
+        help="Downgrade unsupported rlink directives from errors to warnings",
+    )
+    ap.add_argument("--self-test", action="store_true", help="Run built-in self-test")
+    return ap
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+
+    if not args.input and not args.start and not args.rom and not args.cpu and not args.entry:
+        ap.error("input .sub path or rlink option (-start/-rom/-cpu/-entry) is required unless --self-test is given")
+
+    model = RlinkModel()
+    source_label = "<cli>"
+
+    try:
+        if args.input:
+            in_path = Path(args.input)
+            if not in_path.is_file():
+                print(f"error: input file not found: {args.input}", file=sys.stderr)
+                return 1
+            src = in_path.read_text(encoding="utf-8")
+            source_label = os.path.basename(args.input)
+            parse_rlink_sub(
+                src,
+                source_name=args.input,
+                allow_unsupported=args.allow_unsupported,
+                model=model,
+            )
+
+        # Apply explicit CLI overrides
+        cli_errors: list[Diagnostic] = []
+        if args.cpu is not None:
+            _apply_cpu_spec(model, args.cpu, "<cli>", 1, cli_errors)
+        if args.entry is not None:
+            _apply_entry_spec(model, args.entry, "<cli>", 1, cli_errors)
+        for spec in args.start:
+            _apply_start_spec(model, spec, "<cli>", 1, cli_errors)
+        for spec in args.rom:
+            _apply_rom_spec(model, spec, "<cli>", 1, cli_errors)
+        if cli_errors:
+            raise RlinkParseError(cli_errors)
+
+        out = emit_gnu_ld(model, source_label)
+    except RlinkParseError as exc:
+        for diag in exc.diagnostics:
+            print(diag.format(), file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    for diag in model.diagnostics:
+        print(diag.format(), file=sys.stderr)
+
+    if args.output:
+        Path(args.output).write_text(out, encoding="utf-8")
+    else:
+        sys.stdout.write(out)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

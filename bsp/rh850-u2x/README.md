@@ -13,6 +13,41 @@ When linking Rust static libraries (`lib*.a`) inside **Renesas CS+** or **e² st
 | `.bss`, `.sbss` | Zero-initialized globals | `.bss`, `.sbss` |
 | `.stack` | Core PE stack (`r3`/`sp`) | `.stack` (Self-mapped Local RAM `0xFDE00000`, 64 KB) |
 
+### Automated `rlink` to LLD Translation (`scripts/rlink-to-ld.py`)
+
+Convert an existing Renesas CC-RH `rlink` `.sub` command file or `-start` / `-rom` layout directly into an LLD-compatible `.ld` script following `bsp/rh850-u2x/memory.x` conventions:
+
+```bash
+python3 scripts/rlink-to-ld.py project.sub -o memory_generated.ld
+python3 scripts/rlink-to-ld.py \
+  -cpu=u2b6 -entry=_start \
+  -start=RESET,EIINTTBL/00000000,.text,.const,.data/00004000,.data.R,.sdata.R,.bss,.sbss,.stack/FDE00000 \
+  -rom=.data=.data.R,.sdata=.sdata.R \
+  -o memory_generated.ld
+```
+
+Supported CC-RH directives: `-start`, `-rom`, `-entry`, `-cpu`, and `-output`. Unsupported directives fail fast with structured `file:line` diagnostics unless `--allow-unsupported` is passed.
+
+## Scaffolding CS+ / e² studio Projects & ISS / E2 Runner Presets
+
+Scaffold a new RH850 project with Renesas ISS runner wiring and starter CS+ and e² studio debug configurations:
+
+```bash
+cargo rustauto-new my-rh850-app \
+  --target rh850-g4mh-unknown-none-eabi \
+  --board iss \
+  --debuggers csplus,e2studio
+```
+
+- **CS+ starter files**: `debug_csplus.mtpj` (project XML pre-populated with device ID `R7F702544` for G4MH / `R7F701587` for G3M, ELF download path, and `rust_main`/`main` + `_halt` breakpoints) and `debug_csplus.py` (CS+ Python debug script).
+- **e² studio starter file**: `debug-e2studio.launch` (Renesas GDB Hardware Debugging launch configuration for ISS or E2).
+- **Cargo runner wiring**: `--board iss` writes `runner = "rustauto-runner --backend renesas-iss --cpu <cpu>"` to `.cargo/config.toml` so `cargo run` launches Renesas ISS automatically when installed.
+- **Built-in `rustauto-runner` presets**:
+  - `--backend renesas-iss`: validates the RH850 ELF32 image and invokes the local Renesas CS+ / ISS executable (override path via `RUSTAUTO_RENESAS_ISS_BIN`).
+  - `--backend e2-gdb`: validates the RH850 ELF32 image and connects to Renesas E2 GDB Server (`e2-server-gdb`, override via `RUSTAUTO_E2_SERVER_BIN` or connect to an existing server via `--gdb-target localhost:61234` / `RUSTAUTO_E2_GDB_TARGET`).
+
+> **Note**: Proprietary Renesas binaries are not bundled with RustAuto. Live Renesas ISS execution (`KB-001`) and interactive CS+/e² studio DWARF unwinding (`KB-006`) qualification remain open in `qualification/KNOWN_BUGS.md` pending live vendor-tool runs across `-O0`, `-O2`, and `-Oz`.
+
 ## RH850/U2B Startup & Hardware Notes
 - **Memory map (`RH850/U2B HW UM` Table 4.1)**: `CFLASH` at `0x00000000` (6 MB default; 10 MB U2B10 / 24 MB U2B24), self-mapped `LOCAL_RAM` at `0xFDE00000` (64 KB), `CLUSTER_RAM` at `0xFE000000` (Cluster 0; 384 KB U2B6 / 512 KB+ U2B10/U2B24).
 - **Lockstep & ECC (`U2B HW UM` §3.10.11 Table 3.259)**: `start.s` initializes `r1`–`r31`, enables FPU (`PSW.CU0`), clears basic + FPU system registers, zeroes `LOCAL_RAM` before setting `sp`, and invokes weak `_rustauto_watchdog_init`, `_rustauto_clock_init`, and `_rustauto_release_secondary_cores` bring-up hooks (wired automatically when enabling opt-in `rustauto-rh850` `bringup-*` Cargo features).

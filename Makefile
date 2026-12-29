@@ -438,7 +438,8 @@ PYTHON_HOST_TEST_SUITES := \
 	tests/test_check_docs.py \
 	tests/test_gen_bsp_linker_scripts.py \
 	tests/test_clang_tidy_report.py \
-	tests/test_autosar_headers.py
+	tests/test_autosar_headers.py \
+	tests/test_rlink_to_ld.py
 
 PYTHON_HOST_TEST_TARGETS := $(addprefix test-python-host-,$(PYTHON_HOST_TEST_SUITES))
 .PHONY: $(PYTHON_HOST_TEST_TARGETS)

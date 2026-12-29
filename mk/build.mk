@@ -111,6 +111,7 @@ build-safety-tools: $(STAMP_DIR)/safety-tools.stamp ## Build release host safety
 INSTALL_TOOLCHAIN_ASSETS := \
 	scripts/install-toolchain.sh \
 	scripts/lsl-to-ld.py \
+	scripts/rlink-to-ld.py \
 	scripts/cargo-stack-check.sh \
 	scripts/verify-tricore-flash-elf.py \
 	scripts/clang-tidy-report.py \
