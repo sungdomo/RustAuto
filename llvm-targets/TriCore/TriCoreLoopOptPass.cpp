@@ -7,8 +7,10 @@
 // Conservative post-RA pass targeting single-block counted inner loops:
 //   Pass A: Promote indexed/pointer-IV loads and stores to 16-bit post-inc
 //           forms (`ld.*/st.* [aN+]`), eliminating address materialization.
-//   Pass B: Lower dead induction variables with constant trip count N
-//           (1 <= N <= 32768) to TriCore hardware `loop aN, MBB` (aN = N - 1).
+//   Pass B: Lower dead induction variables to TriCore hardware `loop aN, MBB`
+//           for both full 32-bit constant trip counts and runtime-counted
+//           unit-step down-counting / up-counting loops (with optional small
+//           constant offsets fitting simm16).
 //
 //===----------------------------------------------------------------------===//
 
@@ -121,6 +123,7 @@ findReachingConst(MachineBasicBlock &StartBB,
                           MachineBasicBlock::iterator Before)
       -> std::pair<bool, std::optional<int64_t>> {
     Register Cur = Reg;
+    int64_t Addend = 0;
     unsigned Steps = 0;
     auto It = Before;
     while (It != BB.begin() && Steps < 16) {
@@ -133,19 +136,42 @@ findReachingConst(MachineBasicBlock &StartBB,
       if (It->getNumOperands() >= 2 && It->getOperand(0).isReg() &&
           It->getOperand(0).getReg() == Cur) {
         if ((Opc == TriCore::MOV32_ri || Opc == TriCore::MOV16_ri) &&
-            It->getOperand(1).isImm())
-          return {true, It->getOperand(1).getImm()};
+            It->getOperand(1).isImm()) {
+          uint32_t Val = static_cast<uint32_t>(It->getOperand(1).getImm()) +
+                         static_cast<uint32_t>(Addend);
+          return {true, static_cast<int32_t>(Val)};
+        }
+        if (Opc == TriCore::MOVH32_ri && It->getOperand(1).isImm()) {
+          uint32_t Hi =
+              (static_cast<uint32_t>(It->getOperand(1).getImm()) & 0xFFFFu)
+              << 16;
+          uint32_t Val = Hi + static_cast<uint32_t>(Addend);
+          return {true, static_cast<int32_t>(Val)};
+        }
         if (Opc == TriCore::MOV16_rr && It->getOperand(1).isReg()) {
+          Cur = It->getOperand(1).getReg();
+          ++Steps;
+          continue;
+        }
+        if ((Opc == TriCore::ADDI32_ri || Opc == TriCore::ADD16_ri) &&
+            It->getNumOperands() >= 3 && It->getOperand(1).isReg() &&
+            It->getOperand(2).isImm()) {
+          Addend += It->getOperand(2).getImm();
           Cur = It->getOperand(1).getReg();
           ++Steps;
           continue;
         }
       }
       if (Opc == TriCore::MOV16_d15_u8 && Cur == TriCore::D15 &&
-          It->getOperand(0).isImm())
-        return {true, It->getOperand(0).getImm()};
+          It->getOperand(0).isImm()) {
+        uint32_t Val = static_cast<uint32_t>(It->getOperand(0).getImm()) +
+                       static_cast<uint32_t>(Addend);
+        return {true, static_cast<int32_t>(Val)};
+      }
       return {true, std::nullopt};
     }
+    if (Cur != Reg || Addend != 0)
+      return {true, std::nullopt};
     return {false, std::nullopt};
   };
 
@@ -270,21 +296,91 @@ static bool isRegOnlyUsedBy(const MachineBasicBlock &MBB, Register Reg,
   return true;
 }
 
+static bool isUsedOrDefInRange(MachineBasicBlock::const_iterator Begin,
+                               MachineBasicBlock::const_iterator End,
+                               Register Reg, const TargetRegisterInfo *TRI) {
+  for (auto It = Begin; It != End; ++It) {
+    if (It->isDebugInstr())
+      continue;
+    if (It->readsRegister(Reg, TRI) || It->modifiesRegister(Reg, TRI))
+      return true;
+  }
+  return false;
+}
+
+static bool isModifiedInRange(MachineBasicBlock::const_iterator Begin,
+                              MachineBasicBlock::const_iterator End,
+                              Register Reg, const TargetRegisterInfo *TRI) {
+  for (auto It = Begin; It != End; ++It) {
+    if (!It->isDebugInstr() && It->modifiesRegister(Reg, TRI))
+      return true;
+  }
+  return false;
+}
+
 static void emitInitLoopReg(MachineBasicBlock &Preheader,
                             MachineBasicBlock::iterator InsertPos,
                             const DebugLoc &DL, const TriCoreInstrInfo *TII,
-                            Register AReg, int64_t Val) {
-  if (Val >= 0 && Val <= 15) {
+                            Register AReg, uint32_t Val) {
+  if (Val <= 15) {
     BuildMI(Preheader, InsertPos, DL, TII->get(TriCore::MOV_A16_ri), AReg)
         .addImm(Val);
     return;
   }
-  BuildMI(Preheader, InsertPos, DL, TII->get(TriCore::MOV_A16_ri), AReg)
-      .addImm(0);
-  unsigned LeaOpc = isInt<10>(Val) ? TriCore::LEA32 : TriCore::LEA32_bol;
+  int32_t SVal = static_cast<int32_t>(Val);
+  if (isInt<16>(SVal)) {
+    BuildMI(Preheader, InsertPos, DL, TII->get(TriCore::MOV_A16_ri), AReg)
+        .addImm(0);
+    if (isInt<4>(SVal)) {
+      BuildMI(Preheader, InsertPos, DL, TII->get(TriCore::ADD_A16_ri), AReg)
+          .addReg(AReg)
+          .addImm(SVal);
+    } else {
+      unsigned LeaOpc = isInt<10>(SVal) ? TriCore::LEA32 : TriCore::LEA32_bol;
+      BuildMI(Preheader, InsertPos, DL, TII->get(LeaOpc), AReg)
+          .addReg(AReg)
+          .addImm(SVal);
+    }
+    return;
+  }
+  int32_t Hi = static_cast<int16_t>(((Val + 0x8000u) >> 16) & 0xFFFFu);
+  int32_t Lo = static_cast<int16_t>(Val & 0xFFFFu);
+  BuildMI(Preheader, InsertPos, DL, TII->get(TriCore::MOVH_A32_ri), AReg)
+      .addImm(Hi);
+  if (Lo != 0) {
+    if (isInt<4>(Lo)) {
+      BuildMI(Preheader, InsertPos, DL, TII->get(TriCore::ADD_A16_ri), AReg)
+          .addReg(AReg)
+          .addImm(Lo);
+    } else {
+      unsigned LeaOpc = isInt<10>(Lo) ? TriCore::LEA32 : TriCore::LEA32_bol;
+      BuildMI(Preheader, InsertPos, DL, TII->get(LeaOpc), AReg)
+          .addReg(AReg)
+          .addImm(Lo);
+    }
+  }
+}
+
+static void emitInitLoopRegFromDataReg(MachineBasicBlock &Preheader,
+                                       MachineBasicBlock::iterator InsertPos,
+                                       const DebugLoc &DL,
+                                       const TriCoreInstrInfo *TII,
+                                       Register AReg, Register SrcReg,
+                                       int64_t Adj) {
+  BuildMI(Preheader, InsertPos, DL, TII->get(TriCore::MOV_A16_rd), AReg)
+      .addReg(SrcReg);
+  if (Adj == 0)
+    return;
+  if (isInt<4>(Adj)) {
+    BuildMI(Preheader, InsertPos, DL, TII->get(TriCore::ADD_A16_ri), AReg)
+        .addReg(AReg)
+        .addImm(Adj);
+    return;
+  }
+  unsigned LeaOpc = isInt<10>(Adj) ? TriCore::LEA32 : TriCore::LEA32_bol;
   BuildMI(Preheader, InsertPos, DL, TII->get(LeaOpc), AReg)
       .addReg(AReg)
-      .addImm(Val);
+      .addImm(Adj);
 }
 
 static void emitInitPtrReg(MachineBasicBlock &Preheader,
@@ -330,6 +426,8 @@ public:
 
 private:
   Register pickFreeAddrReg(MachineFunction &MF, const MachineBasicBlock &MBB,
+                           const MachineBasicBlock &Preheader,
+                           MachineBasicBlock::const_iterator PreInsert,
                            const LivePhysRegs &LiveOut,
                            const LivePhysRegs &LivePreSuccs,
                            const SmallSet<Register, 4> &Claimed,
@@ -348,6 +446,8 @@ private:
       if (Claimed.count(R))
         continue;
       if (LiveOut.contains(R) || LivePreSuccs.contains(R))
+        continue;
+      if (isUsedOrDefInRange(PreInsert, Preheader.end(), R, TRI))
         continue;
       if (isUsedOrDefInMBB(MBB, R, TRI))
         continue;
@@ -605,11 +705,13 @@ private:
     for (const Cand &C : Cands) {
       // Check BaseReg isn't overwritten in Preheader before PreInsert? It's
       // already computed relative to PreInsert, so always valid there.
-      Register PtrReg =
-          pickFreeAddrReg(MF, MBB, LiveOut, LivePreSuccs, Claimed, TRI);
+      Register PtrReg = pickFreeAddrReg(MF, MBB, Preheader, PreInsert, LiveOut,
+                                        LivePreSuccs, Claimed, TRI);
       if (!PtrReg)
         break;
       Claimed.insert(PtrReg);
+      if (!MBB.isLiveIn(PtrReg))
+        MBB.addLiveIn(PtrReg);
 
       emitInitPtrReg(Preheader, PreInsert, PreDL, TII, PtrReg, C.BaseReg,
                      C.BaseIsAddr, C.InitByteOff);
@@ -732,11 +834,13 @@ private:
       if (SrcAModified)
         continue;
 
-      Register PtrReg =
-          pickFreeAddrReg(MF, MBB, LiveOut, LivePreSuccs, Claimed, TRI);
+      Register PtrReg = pickFreeAddrReg(MF, MBB, Preheader, PreInsert, LiveOut,
+                                        LivePreSuccs, Claimed, TRI);
       if (!PtrReg)
         continue;
       Claimed.insert(PtrReg);
+      if (!MBB.isLiveIn(PtrReg))
+        MBB.addLiveIn(PtrReg);
 
       BuildMI(Preheader, PreInsert, PreDL, TII->get(TriCore::MOV_AA16), PtrReg)
           .addReg(SrcA);
@@ -786,28 +890,69 @@ private:
       return false;
 
     auto InitOpt = findReachingConst(Preheader, PreInsert, LatchIV, TRI);
-    if (!InitOpt)
-      return false;
     std::optional<int64_t> EndOpt = BoundImm;
     if (!EndOpt && BoundReg)
       EndOpt = findReachingConst(Preheader, PreInsert, BoundReg, TRI);
-    if (!EndOpt)
-      return false;
 
-    int64_t Diff = *EndOpt - *InitOpt;
-    if (Diff == 0 || (Diff % Step) != 0)
-      return false;
-    int64_t Trips = Diff / Step;
-    if (Trips < 1 || Trips > 32768)
-      return false;
+    std::optional<uint32_t> ConstLoopInit;
+    Register RuntimeSrcReg;
+    int64_t RuntimeAdj = 0;
 
-    Register LoopReg =
-        pickFreeAddrReg(MF, MBB, LiveOut, LivePreSuccs, Claimed, TRI);
+    if (InitOpt && EndOpt) {
+      if (Step == 1 || Step == -1) {
+        uint32_t UInit = static_cast<uint32_t>(*InitOpt);
+        uint32_t UEnd = static_cast<uint32_t>(*EndOpt);
+        uint32_t Trips = (Step == 1) ? (UEnd - UInit) : (UInit - UEnd);
+        ConstLoopInit = Trips - 1;
+      } else {
+        int64_t Diff = *EndOpt - *InitOpt;
+        if (Diff == 0 || (Diff % Step) != 0)
+          return false;
+        int64_t Trips = Diff / Step;
+        if (Trips < 1 || Trips > 0x100000000LL)
+          return false;
+        ConstLoopInit = static_cast<uint32_t>(Trips - 1);
+      }
+    } else if (!InitOpt && EndOpt && Step == -1) {
+      // Runtime down-counting loop: LatchIV decrements by 1 until == *EndOpt.
+      // Hardware loop counter = (LatchIV - *EndOpt - 1) mod 2^32.
+      RuntimeSrcReg = LatchIV;
+      RuntimeAdj = -(*EndOpt + 1);
+    } else if (InitOpt && !EndOpt && BoundReg && Step == 1) {
+      // Runtime up-counting loop: LatchIV starts at *InitOpt and increments
+      // by 1 until == BoundReg (loop-invariant).
+      // Hardware loop counter = (BoundReg - *InitOpt - 1) mod 2^32.
+      RuntimeSrcReg = BoundReg;
+      RuntimeAdj = -(*InitOpt + 1);
+    } else {
+      return false;
+    }
+
+    if (RuntimeSrcReg) {
+      if (!TriCore::DataRegsRegClass.contains(RuntimeSrcReg))
+        return false;
+      if (!isInt<16>(RuntimeAdj))
+        return false;
+      if (isModifiedInRange(PreInsert, Preheader.end(), RuntimeSrcReg, TRI))
+        return false;
+    }
+
+    Register LoopReg = pickFreeAddrReg(MF, MBB, Preheader, PreInsert, LiveOut,
+                                       LivePreSuccs, Claimed, TRI);
     if (!LoopReg)
       return false;
     Claimed.insert(LoopReg);
 
-    emitInitLoopReg(Preheader, PreInsert, PreDL, TII, LoopReg, Trips - 1);
+    if (ConstLoopInit) {
+      emitInitLoopReg(Preheader, PreInsert, PreDL, TII, LoopReg,
+                      *ConstLoopInit);
+    } else {
+      emitInitLoopRegFromDataReg(Preheader, PreInsert, PreDL, TII, LoopReg,
+                                 RuntimeSrcReg, RuntimeAdj);
+    }
+
+    if (!MBB.isLiveIn(LoopReg))
+      MBB.addLiveIn(LoopReg);
 
     DebugLoc LatchDL = LatchMI->getDebugLoc();
     IncMI->eraseFromParent();
@@ -821,11 +966,31 @@ private:
       auto maybePruneConstDef = [&](Register R) {
         if (!R || isUsedOrDefInMBB(MBB, R, TRI) || LiveOut.contains(R))
           return;
-        if (MachineInstr *Def = findDefInPreheader(Preheader, PreInsert, R, TRI)) {
+        if (MachineInstr *Def =
+                findDefInPreheader(Preheader, PreInsert, R, TRI)) {
+          if (isReadAfterInBB(Def, Preheader, R, TRI))
+            return;
           unsigned Opc = Def->getOpcode();
-          if ((Opc == TriCore::MOV32_ri || Opc == TriCore::MOV16_ri) &&
-              !isReadAfterInBB(Def, Preheader, R, TRI))
+          if (Opc == TriCore::MOV32_ri || Opc == TriCore::MOV16_ri ||
+              Opc == TriCore::MOV16_d15_u8 || Opc == TriCore::MOVH32_ri) {
             Def->eraseFromParent();
+          } else if ((Opc == TriCore::ADDI32_ri || Opc == TriCore::ADD16_ri) &&
+                     Def->getNumOperands() >= 3 &&
+                     Def->getOperand(0).isReg() &&
+                     Def->getOperand(0).getReg() == R &&
+                     Def->getOperand(1).isReg() && Def->getOperand(2).isImm()) {
+            Register Src = Def->getOperand(1).getReg();
+            auto NextIt = std::next(Def->getIterator());
+            Def->eraseFromParent();
+            if (Src == R) {
+              if (MachineInstr *HiDef =
+                      findDefInPreheader(Preheader, NextIt, R, TRI)) {
+                if (HiDef->getOpcode() == TriCore::MOVH32_ri &&
+                    !isReadAfterInBB(HiDef, Preheader, R, TRI))
+                  HiDef->eraseFromParent();
+              }
+            }
+          }
         }
       };
       maybePruneConstDef(LatchIV);
