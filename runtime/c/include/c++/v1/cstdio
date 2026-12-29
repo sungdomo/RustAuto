@@ -4,9 +4,11 @@
 namespace std {
 using ::size_t; using ::va_list;
 using ::vsnprintf; using ::snprintf; using ::vsprintf; using ::sprintf;
-using ::vprintf; using ::printf;
+using ::vprintf; using ::printf; using ::vfprintf; using ::fprintf;
 using ::vsscanf; using ::sscanf;
-using ::putchar; using ::puts;
-using ::FILE; using ::stdin; using ::getchar; using ::fgets;
+using ::putchar; using ::puts; using ::fputc; using ::fputs;
+using ::fwrite; using ::fread; using ::fflush;
+using ::FILE; using ::stdin; using ::stdout; using ::stderr;
+using ::getchar; using ::fgets;
 }
 #endif

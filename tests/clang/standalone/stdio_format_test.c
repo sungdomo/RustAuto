@@ -197,6 +197,70 @@ static int test_snprintf_truncation(void) {
   return 0;
 }
 
+static int test_octal_alt_dynamic_and_lengths(void) {
+  if (!check_fmt("0", "%o", 0u))
+    return 100;
+  if (!check_fmt("0", "%#o", 0u))
+    return 101;
+  if (!check_fmt("010", "%#o", 8u))
+    return 102;
+  if (!check_fmt("77", "%o", 63u))
+    return 103;
+  if (!check_fmt("0", "%#x", 0u))
+    return 104;
+  if (!check_fmt("0x2a", "%#x", 0x2au))
+    return 105;
+  if (!check_fmt("0X2A", "%#X", 0x2au))
+    return 106;
+  if (!check_fmt("3.", "%#.0f", 3.0))
+    return 107;
+  if (!check_fmt("   42", "%*d", 5, 42))
+    return 108;
+  if (!check_fmt("42   ", "%*d", -5, 42))
+    return 109;
+  if (!check_fmt("abc", "%.*s", 3, "abcdef"))
+    return 110;
+  if (!check_fmt("1.500000", "%.*f", -1, 1.5))
+    return 111;
+  if (!check_fmt("-1", "%hhd", 0x1FF))
+    return 112;
+  if (!check_fmt("255", "%hhu", 0x1FFu))
+    return 113;
+  if (!check_fmt("1", "%hd", 0x10001))
+    return 114;
+  if (!check_fmt("-1234567890123", "%jd", (intmax_t)-1234567890123LL))
+    return 115;
+  if (!check_fmt("-42", "%td", (ptrdiff_t)-42))
+    return 116;
+  return 0;
+}
+
+static int test_extended_float_specifiers(void) {
+  if (!check_fmt("0.000000e+00", "%e", 0.0))
+    return 120;
+  if (!check_fmt("1.23E+03", "%.2E", 1234.5))
+    return 121;
+  if (!check_fmt("1.23e-04", "%.2e", 0.0001234))
+    return 122;
+  if (!check_fmt("123.456", "%g", 123.456))
+    return 123;
+  if (!check_fmt("1.23457e+06", "%g", 1234567.0))
+    return 124;
+  if (!check_fmt("1E-05", "%G", 0.00001))
+    return 125;
+  if (!check_fmt("0.00000", "%#g", 0.0))
+    return 126;
+  if (!check_fmt("0x0p+0", "%a", 0.0))
+    return 127;
+  if (!check_fmt("0x1.8p+0", "%a", 1.5))
+    return 128;
+  if (!check_fmt("0X1.48P+3", "%A", 10.25))
+    return 129;
+  if (!check_fmt("77|1.2e+01|0.25|0x1p+1|99", "%o|%.1e|%g|%a|%d", 63u, 12.0, 0.25, 2.0, 99))
+    return 130;
+  return 0;
+}
+
 int main(void) {
   int rc = 0;
   if ((rc = test_unsigned_decimal()) != 0)
@@ -210,6 +274,10 @@ int main(void) {
   if ((rc = test_float_formatting()) != 0)
     return rc;
   if ((rc = test_snprintf_truncation()) != 0)
+    return rc;
+  if ((rc = test_octal_alt_dynamic_and_lengths()) != 0)
+    return rc;
+  if ((rc = test_extended_float_specifiers()) != 0)
     return rc;
   return 0;
 }

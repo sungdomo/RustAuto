@@ -140,8 +140,10 @@ test-c-runtime-host: ## Build and run host C runtime allocator and RTT console t
 	build/c-runtime-host/stdlib_realloc_concurrency_test
 	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-Dvsnprintf=ra_vsnprintf -Dsnprintf=ra_snprintf -Dvsprintf=ra_vsprintf -Dsprintf=ra_sprintf \
-		-Dvprintf=ra_vprintf -Dprintf=ra_printf -Dputchar=ra_putchar -Dputs=ra_puts \
-		-Dgetchar=ra_getchar -Dfgets=ra_fgets -Dstdin=ra_stdin \
+		-Dvprintf=ra_vprintf -Dprintf=ra_printf -Dvfprintf=ra_vfprintf -Dfprintf=ra_fprintf \
+		-Dputchar=ra_putchar -Dputs=ra_puts -Dfputc=ra_fputc -Dfputs=ra_fputs \
+		-Dfwrite=ra_fwrite -Dfread=ra_fread -Dfflush=ra_fflush \
+		-Dgetchar=ra_getchar -Dfgets=ra_fgets -Dstdin=ra_stdin -Dstdout=ra_stdout -Dstderr=ra_stderr \
 		-Dvsscanf=ra_vsscanf -Dsscanf=ra_sscanf \
 		-c runtime/c/src/stdio.c -o build/c-runtime-host/stdio.o
 	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
@@ -167,8 +169,10 @@ test-c-runtime-host: ## Build and run host C runtime allocator and RTT console t
 	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-DRUSTAUTO_LOCK_TEST_HOOKS \
 		-Dvsnprintf=ra_vsnprintf -Dsnprintf=ra_snprintf -Dvsprintf=ra_vsprintf -Dsprintf=ra_sprintf \
-		-Dvprintf=ra_vprintf -Dprintf=ra_printf -Dputchar=ra_putchar -Dputs=ra_puts \
-		-Dgetchar=ra_getchar -Dfgets=ra_fgets -Dstdin=ra_stdin \
+		-Dvprintf=ra_vprintf -Dprintf=ra_printf -Dvfprintf=ra_vfprintf -Dfprintf=ra_fprintf \
+		-Dputchar=ra_putchar -Dputs=ra_puts -Dfputc=ra_fputc -Dfputs=ra_fputs \
+		-Dfwrite=ra_fwrite -Dfread=ra_fread -Dfflush=ra_fflush \
+		-Dgetchar=ra_getchar -Dfgets=ra_fgets -Dstdin=ra_stdin -Dstdout=ra_stdout -Dstderr=ra_stderr \
 		-Dvsscanf=ra_vsscanf -Dsscanf=ra_sscanf \
 		-c runtime/c/src/stdio.c -o build/c-runtime-host/stdio_irqhook.o
 	$(HOST_CXX) -std=c++17 -O2 -ffreestanding -fno-builtin -fno-exceptions -frtti -nostdlibinc \

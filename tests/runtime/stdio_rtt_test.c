@@ -35,9 +35,18 @@ extern int ra_puts(const char *s);
 extern int ra_getchar(void);
 typedef struct _rustauto_file RaFile;
 extern RaFile *const ra_stdin;
+extern RaFile *const ra_stdout;
+extern RaFile *const ra_stderr;
 extern char *ra_fgets(char *buf, int size, RaFile *stream);
 extern int ra_printf(const char *fmt, ...);
 extern int ra_vprintf(const char *fmt, va_list ap);
+extern int ra_fprintf(RaFile *stream, const char *fmt, ...);
+extern int ra_vfprintf(RaFile *stream, const char *fmt, va_list ap);
+extern int ra_fputc(int c, RaFile *stream);
+extern int ra_fputs(const char *s, RaFile *stream);
+extern size_t ra_fwrite(const void *ptr, size_t size, size_t nmemb, RaFile *stream);
+extern size_t ra_fread(void *ptr, size_t size, size_t nmemb, RaFile *stream);
+extern int ra_fflush(RaFile *stream);
 extern void ra_assert_fail(const char *expr, const char *file, int line, const char *func);
 
 /* Minimal linker symbols referenced by crt_start.c when compiled on host. */
@@ -405,6 +414,95 @@ static void test_rtt_down_getc_read_and_fgets(void) {
   down->WrOff = 0u;
 }
 
+static int call_vfprintf(RaFile *stream, const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  int ret = ra_vfprintf(stream, fmt, ap);
+  va_end(ap);
+  return ret;
+}
+
+static void test_standard_streams_io(void) {
+  reset_rtt_state(0u, 0u);
+  HostRttUp *down = &_SEGGER_RTT.aDown[0];
+  down->RdOff = 0u;
+  down->WrOff = 0u;
+
+  /* Standard stream pointers are distinct and non-NULL. */
+  assert(ra_stdin != NULL && ra_stdout != NULL && ra_stderr != NULL);
+  assert(ra_stdin != ra_stdout && ra_stdin != ra_stderr && ra_stdout != ra_stderr);
+
+  /* fprintf / vfprintf on stdout and stderr. */
+  assert(ra_fprintf(ra_stdout, "out=%d ", 7) == 6);
+  assert(ra_fprintf(ra_stderr, "err=%s ", "warn") == 9);
+  assert(call_vfprintf(ra_stdout, "v=%#x ", 0x1au) == 7);
+  assert(call_vfprintf(ra_stderr, "e=%.1e", 25.0) == 9);
+
+  char out[512];
+  size_t got = drain_rtt(out, sizeof(out));
+  assert(got == 31u);
+  assert(strcmp(out, "out=7 err=warn v=0x1a e=2.5e+01") == 0);
+
+  /* fputs (no trailing newline) and fputc on stdout and stderr. */
+  assert(ra_fputs("alpha", ra_stdout) == 0);
+  assert(ra_fputc(':', ra_stdout) == ':');
+  assert(ra_fputs("beta", ra_stderr) == 0);
+  assert(ra_fputc('!', ra_stderr) == '!');
+  assert(ra_fputs("", ra_stdout) == 0);
+  got = drain_rtt(out, sizeof(out));
+  assert(got == 11u);
+  assert(strcmp(out, "alpha:beta!") == 0);
+
+  /* fwrite on stdout and stderr (single-byte and multi-byte items). */
+  const char wdata[] = "ABCDEFGH";
+  assert(ra_fwrite(wdata, 1u, 4u, ra_stdout) == 4u);
+  assert(ra_fwrite(wdata + 4, 2u, 2u, ra_stderr) == 2u);
+  got = drain_rtt(out, sizeof(out));
+  assert(got == 8u);
+  assert(strcmp(out, "ABCDEFGH") == 0);
+
+  /* fread on stdin via RTT down buffer (complete items and partial item truncation). */
+  assert(feed_rtt_down("1234567", 7u) == 7u);
+  char rbuf[16];
+  memset(rbuf, 0, sizeof(rbuf));
+  assert(ra_fread(rbuf, 2u, 2u, ra_stdin) == 2u);
+  assert(memcmp(rbuf, "1234", 4u) == 0);
+  assert(ra_fread(rbuf, 2u, 4u, ra_stdin) == 1u); /* 3 bytes left -> 1 complete 2-byte item */
+  assert(memcmp(rbuf, "56", 2u) == 0);
+  assert(ra_fread(rbuf, 1u, 4u, ra_stdin) == 0u); /* 3rd byte was consumed by _rustauto_read */
+
+  /* fflush succeeds for NULL, stdout, stderr, and fails for stdin. */
+  assert(ra_fflush(NULL) == 0);
+  assert(ra_fflush(ra_stdout) == 0);
+  assert(ra_fflush(ra_stderr) == 0);
+  assert(ra_fflush(ra_stdin) == EOF);
+
+  /* Invalid streams and NULL/zero arguments return EOF or 0. */
+  assert(ra_fprintf(NULL, "nope") == EOF);
+  assert(ra_fprintf(ra_stdin, "nope") == EOF);
+  assert(ra_fprintf(ra_stdout, NULL) == EOF);
+  assert(call_vfprintf(NULL, "nope") == EOF);
+  assert(call_vfprintf(ra_stdin, "nope") == EOF);
+  assert(ra_fputc('x', NULL) == EOF);
+  assert(ra_fputc('x', ra_stdin) == EOF);
+  assert(ra_fputs(NULL, ra_stdout) == EOF);
+  assert(ra_fputs("x", NULL) == EOF);
+  assert(ra_fputs("x", ra_stdin) == EOF);
+  assert(ra_fwrite(NULL, 1u, 4u, ra_stdout) == 0u);
+  assert(ra_fwrite(wdata, 0u, 4u, ra_stdout) == 0u);
+  assert(ra_fwrite(wdata, 1u, 0u, ra_stdout) == 0u);
+  assert(ra_fwrite(wdata, 1u, 4u, NULL) == 0u);
+  assert(ra_fwrite(wdata, 1u, 4u, ra_stdin) == 0u);
+  assert(ra_fwrite(wdata, SIZE_MAX, 2u, ra_stdout) == 0u);
+  assert(ra_fread(NULL, 1u, 4u, ra_stdin) == 0u);
+  assert(ra_fread(rbuf, 0u, 4u, ra_stdin) == 0u);
+  assert(ra_fread(rbuf, 1u, 0u, ra_stdin) == 0u);
+  assert(ra_fread(rbuf, 1u, 4u, NULL) == 0u);
+  assert(ra_fread(rbuf, 1u, 4u, ra_stdout) == 0u);
+  assert(ra_fread(rbuf, 1u, 4u, ra_stderr) == 0u);
+  assert(ra_fread(rbuf, SIZE_MAX, 2u, ra_stdin) == 0u);
+}
+
 int main(void) {
   test_rtt_header_and_printf();
   test_rtt_nonblocking_skip_on_full();
@@ -413,6 +511,7 @@ int main(void) {
   test_vprintf_and_puts_batched();
   test_rustauto_write_concurrent_chunk_integrity();
   test_rtt_down_getc_read_and_fgets();
+  test_standard_streams_io();
   printf("stdio_rtt_test: PASS\n");
   return 0;
 }

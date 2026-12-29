@@ -49,6 +49,8 @@ extern SEGGER_RTT_CB _SEGGER_RTT;
 
 typedef struct _rustauto_file FILE;
 extern FILE *const stdin;
+extern FILE *const stdout;
+extern FILE *const stderr;
 
 int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap);
 int snprintf(char *buf, size_t size, const char *fmt, ...);
@@ -56,6 +58,8 @@ int vsprintf(char *buf, const char *fmt, va_list ap);
 int sprintf(char *buf, const char *fmt, ...);
 int vprintf(const char *fmt, va_list ap);
 int printf(const char *fmt, ...);
+int vfprintf(FILE *stream, const char *fmt, va_list ap);
+int fprintf(FILE *stream, const char *fmt, ...);
 int vsscanf(const char *str, const char *fmt, va_list ap);
 int sscanf(const char *str, const char *fmt, ...);
 
@@ -65,6 +69,11 @@ int _rustauto_getc(void);
 size_t _rustauto_read(char *buf, size_t len);
 int putchar(int c);
 int puts(const char *s);
+int fputc(int c, FILE *stream);
+int fputs(const char *s, FILE *stream);
+size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream);
+size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream);
+int fflush(FILE *stream);
 int getchar(void);
 char *fgets(char *buf, int size, FILE *stream);
 
