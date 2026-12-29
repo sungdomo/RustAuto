@@ -501,7 +501,12 @@ rustauto-cc = { path = "vendor/rustauto-cc" }
 
 ```rust
 fn main() {
-    let tc = rustauto_cc::Toolchain::from_env().expect("discover RustAuto toolchain");
+    let tc = rustauto_cc::Toolchain::from_env()
+        .expect("discover RustAuto toolchain")
+        // Optional: override default target CPU (valid TriCore: tc27x, tc37x, tc39x, tc49x, tc4dx;
+        // valid RH850: rh850g3m, rh850g3kh, rh850g4mh, rh850g4mh-fxu)
+        .with_cpu("tc4dx")
+        .expect("select target CPU");
 
     tc.build()
         .file("csrc/sensor_c.c")
@@ -547,6 +552,7 @@ tc.build()
 
 #### Key `Build` Methods & Environment Variables
 
+- **`Toolchain` methods**: `Toolchain::from_env()`, `Toolchain::with_cpu()` (validates architecture CPU overrides such as `"tc4dx"` or `"rh850g4mh-fxu"` and updates the resolved multilib subdir), `.root_dir()`, `.bin_dir()`, `.target()`, `.build()`, `.bindgen()`.
 - **Builder methods**: `.file()`, `.files()`, `.cpp_file()`, `.cpp_files()`, `.header()`, `.include()`, `.define()`, `.flag()`, `.c_flag()`, `.cpp_flag()`, `.opt_level()`, `.debug()`, `.warnings_into_errors()`, `.thin_lto()`, `.stack_size_section()`, `.file_prefix_map()`, `.safety_check()`, `.coverage_mode(CoverageMode::Off | CoverageMode::Mcdc)`, `.jobs()`, `.out_dir()`, `.emit_cargo_directives()`, `.compile()`.
 - **Environment variables**:
   - `TARGET`, `OUT_DIR`, `OPT_LEVEL`, `NUM_JOBS`, `CARGO_MANIFEST_DIR`: standard Cargo build-script variables.

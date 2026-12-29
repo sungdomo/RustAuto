@@ -15,7 +15,7 @@ Under ISO 26262-8 Clause 11.4.2:
    - Execute an automated **Compiler Validation Suite** covering:
      - Rust core language semantics (`core`, pattern matching, ownership/borrowing drops, panics-as-aborts, arithmetic overflow behavior, FPU/soft-float, atomics, `volatile` MMIO).
      - ABI & FFI boundary conformance against board-vendor C compilers (**Infineon AURIX GCC 11.3.1** live 3-way TC4D9XP `10/10 PASS`, **Renesas CC-RH V2.08.00** 6/6 compat + 4/4 opt-in `-mabi=ccrh` parity + direct `lld` `R_V850_PC9` (`100`) linking — see `qualification/ABI_INTEROP.md`) via `scripts/test-vendor-abi.py` and `rustauto-abi-harness`.
-     - All supported optimization levels (`-O0`, `-O2`, `-Oz`), 10 Rust targets (6 `#![no_std]`: 4 `*-unknown-none-eabi` + 2 `rh850-*-unknown-none-ccrh`, plus 4 `std` `*-unknown-rustauto-eabi`), and 5 C11/C++17 multilib profiles (`tc162`, `tc18`, `g3m`, `g4mh`, `g4mh-fxu`).
+     - All supported optimization levels (`-O0`, `-O2`, `-Oz`), 10 Rust targets (6 `#![no_std]`: 4 `*-unknown-none-eabi` + 2 `rh850-*-unknown-none-ccrh`, plus 4 `std` `*-unknown-rustauto-eabi`), and 8 C11/C++17 multilib profiles (`tricore/tc162`, `tricore/tc18`, `rh850/g3m`, `rh850/g4mh`, `rh850/g4mh-fxu`, `rh850/g3m-ccrh`, `rh850/g4mh-ccrh`, `rh850/g4mh-fxu-ccrh`).
      - Linker & ELF relocation integrity (`rustauto-elf` + `rust-lld` + vendor linkers).
 2. **Mitigation & Safety Manual**:
    - Pin an LTS `rustc` + LLVM 22 release branch (no tracking moving upstream nightly in qualified builds).

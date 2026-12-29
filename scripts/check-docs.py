@@ -18,11 +18,23 @@ Verifies:
 - docs/IDE_SETUP.md and examples/*/.vscode/settings.json avoid stale ~/.local/rustauto/bin/
   paths, nonexistent cmake/*.cmake filenames, cargo +rustauto commands, and RUSTUP_TOOLCHAIN
   overrides.
+- Multilib counts and profile names across README.md, docs/ARCHITECTURE.md, AGENTS.md,
+  qualification/QUALIFICATION_REPORT.md, qualification/SAFETY_MANUAL.md, and
+  qualification/TCL_PLAN.md match MULTILIBS in scripts/build-c-runtime.py (parsed via AST).
+- qualification/SAFETY_MANUAL.md reflects current Rust target counts with no stale four-target
+  claims.
+- TC4D9XP -O2 Clang and rustc speedup ratios in docs/ROADMAP.md, README.md,
+  qualification/SAFETY_MANUAL.md, and qualification/TRACEABILITY_MATRIX.md match cycle counts
+  in qualification/BENCHMARKS.md.
+- Public build options (Toolchain::with_cpu() in crates/rustauto-cc/src/toolchain.rs and
+  RUSTAUTO_ABI in cmake/rustauto-common.cmake) remain documented in docs/CLI_REFERENCE.md and
+  README.md.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import pathlib
 import re
@@ -36,13 +48,17 @@ MAKEFILE = ROOT / "Makefile"
 TARGETS_DIR = ROOT / "targets"
 CRATES_DIR = ROOT / "crates"
 INSTALL_TOOLCHAIN_SH = ROOT / "scripts" / "install-toolchain.sh"
+BUILD_C_RUNTIME_PY = ROOT / "scripts" / "build-c-runtime.py"
 CI_WORKFLOW = ROOT / ".github" / "workflows" / "rustauto-ci.yml"
+RUSTAUTO_CC_TOOLCHAIN_RS = ROOT / "crates" / "rustauto-cc" / "src" / "toolchain.rs"
+CMAKE_COMMON = ROOT / "cmake" / "rustauto-common.cmake"
 
 RH850_ABI_DOC = ROOT / "docs" / "abi" / "RH850_ABI.md"
 TRICORE_EABI_DOC = ROOT / "docs" / "abi" / "TRICORE_EABI.md"
 ARCHITECTURE_DOC = ROOT / "docs" / "ARCHITECTURE.md"
 ROADMAP_DOC = ROOT / "docs" / "ROADMAP.md"
 TRACEABILITY_DOC = ROOT / "qualification" / "TRACEABILITY_MATRIX.md"
+BENCHMARKS_DOC = ROOT / "qualification" / "BENCHMARKS.md"
 README_DOC = ROOT / "README.md"
 CLI_REFERENCE_DOC = ROOT / "docs" / "CLI_REFERENCE.md"
 IDE_SETUP_DOC = ROOT / "docs" / "IDE_SETUP.md"
@@ -81,6 +97,10 @@ FORBIDDEN_NO_ABI_FLAG = re.compile(
 )
 FORBIDDEN_EIGHT_TARGETS = re.compile(
     r"(?:\b8 Rust targets\b|Supported Rust Targets \(8\))",
+    re.IGNORECASE,
+)
+FORBIDDEN_FOUR_TARGETS = re.compile(
+    r"\ball\s+(?:four|4)\s+targets\b",
     re.IGNORECASE,
 )
 STALE_RUSTAUTO_BIN_PATH = re.compile(
@@ -429,6 +449,257 @@ def load_rh850_interrupt_kinds(errors: list[str]) -> list[str]:
     return kinds
 
 
+def load_multilib_profiles(errors: list[str]) -> list[str]:
+    """Parse MULTILIBS from scripts/build-c-runtime.py using ast.parse (never executes build code)."""
+    if not BUILD_C_RUNTIME_PY.is_file():
+        errors.append(f"Missing required file: {BUILD_C_RUNTIME_PY.relative_to(ROOT)}")
+        return []
+
+    source = BUILD_C_RUNTIME_PY.read_text(encoding="utf-8")
+    try:
+        tree = ast.parse(source, filename=str(BUILD_C_RUNTIME_PY))
+    except SyntaxError as exc:
+        errors.append(
+            f"{BUILD_C_RUNTIME_PY.relative_to(ROOT)}: failed to parse AST ({exc})"
+        )
+        return []
+
+    multilibs_node: ast.AST | None = None
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name) and target.id == "MULTILIBS":
+                    multilibs_node = stmt.value
+                    break
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.target.id == "MULTILIBS"
+        ):
+            multilibs_node = stmt.value
+        if multilibs_node is not None:
+            break
+
+    if not isinstance(multilibs_node, ast.List):
+        errors.append(
+            f"{BUILD_C_RUNTIME_PY.relative_to(ROOT)}: failed to locate top-level MULTILIBS list"
+        )
+        return []
+
+    profiles: list[str] = []
+    for elem in multilibs_node.elts:
+        if not isinstance(elem, ast.Dict):
+            continue
+        for key, val in zip(elem.keys, elem.values):
+            if (
+                isinstance(key, ast.Constant)
+                and key.value == "dir"
+                and isinstance(val, ast.Constant)
+                and isinstance(val.value, str)
+            ):
+                profiles.append(val.value)
+                break
+
+    if not profiles:
+        errors.append(
+            f"{BUILD_C_RUNTIME_PY.relative_to(ROOT)}: failed to extract any multilib 'dir' entries from MULTILIBS"
+        )
+    return profiles
+
+
+def load_tc4d9_o2_speedups(errors: list[str]) -> tuple[str, str] | None:
+    """Parse TC4D9XP -O2 cycle counts from qualification/BENCHMARKS.md and compute Clang/rustc speedups."""
+    if not BENCHMARKS_DOC.is_file():
+        errors.append(f"Missing required file: {BENCHMARKS_DOC.relative_to(ROOT)}")
+        return None
+
+    text = BENCHMARKS_DOC.read_text(encoding="utf-8")
+    rel = BENCHMARKS_DOC.relative_to(ROOT)
+    tc_section_match = re.search(
+        r"^##\s+1\.\s+TriCore\b.*?(?=^##\s+|\Z)",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    tc_section = tc_section_match.group(0) if tc_section_match else ""
+    cycles: dict[str, int] = {}
+
+    for line in tc_section.splitlines():
+        if not line.startswith("|"):
+            continue
+        cols = [col.strip() for col in line.strip("|").split("|")]
+        if len(cols) < 8:
+            continue
+        label = cols[0].strip("*` ").strip()
+        if label in ("AURIX GCC -O2", "RustAuto Clang -O2", "RustAuto rustc -O2"):
+            raw_total = cols[7].replace("*", "").replace("`", "").replace(",", "").strip()
+            if raw_total.isdigit():
+                cycles[label] = int(raw_total)
+
+    missing = [
+        k
+        for k in ("AURIX GCC -O2", "RustAuto Clang -O2", "RustAuto rustc -O2")
+        if k not in cycles or cycles[k] <= 0
+    ]
+    if missing:
+        errors.append(
+            f"{rel}: failed to parse TC4D9XP -O2 Total (cyc) for: {', '.join(missing)}"
+        )
+        return None
+
+    gcc_cyc = cycles["AURIX GCC -O2"]
+    clang_ratio = f"{gcc_cyc / cycles['RustAuto Clang -O2']:.2f}"
+    rustc_ratio = f"{gcc_cyc / cycles['RustAuto rustc -O2']:.2f}"
+    return clang_ratio, rustc_ratio
+
+
+def load_toolchain_with_cpu_present(errors: list[str]) -> bool:
+    """Return True if crates/rustauto-cc/src/toolchain.rs defines pub fn with_cpu."""
+    if not RUSTAUTO_CC_TOOLCHAIN_RS.is_file():
+        errors.append(
+            f"Missing required file: {RUSTAUTO_CC_TOOLCHAIN_RS.relative_to(ROOT)}"
+        )
+        return False
+    text = RUSTAUTO_CC_TOOLCHAIN_RS.read_text(encoding="utf-8")
+    return bool(re.search(r"\bpub\s+fn\s+with_cpu\s*\(", text))
+
+
+def load_cmake_rustauto_abi_present(errors: list[str]) -> bool:
+    """Return True if cmake/rustauto-common.cmake exposes RUSTAUTO_ABI."""
+    if not CMAKE_COMMON.is_file():
+        errors.append(f"Missing required file: {CMAKE_COMMON.relative_to(ROOT)}")
+        return False
+    text = CMAKE_COMMON.read_text(encoding="utf-8")
+    return bool(re.search(r"\bset\s*\(\s*RUSTAUTO_ABI\b", text))
+
+
+def check_multilib_docs(errors: list[str], multilib_profiles: list[str]) -> None:
+    """Verify multilib counts and profile names across all six user and qualification documents."""
+    if not multilib_profiles:
+        return
+
+    expected_count = len(multilib_profiles)
+    count_patterns = (
+        (
+            r"(?<![A-Za-z0-9+])(\d+)\s+(?:(?:C/C\+\+|C11\s*/\s*C\+\+17)\s+)?multilib(?:s|\s+profiles|\s+runtimes)\b",
+            "multilib count",
+        ),
+        (
+            r"(?<![A-Za-z0-9+])(\d+)-(?:ISA|profile|variant)\s+`?multilib\.yaml`?\b",
+            "multilib.yaml variant count",
+        ),
+        (
+            r"Multilib\s+Profiles\s*\(\s*(\d+)\b",
+            "Multilib Profiles count",
+        ),
+    )
+
+    multilib_docs = (
+        README_DOC,
+        ARCHITECTURE_DOC,
+        AGENTS_DOC,
+        QUAL_REPORT_DOC,
+        SAFETY_MANUAL_DOC,
+        TCL_PLAN_DOC,
+    )
+
+    for doc_path in multilib_docs:
+        rel = doc_path.relative_to(ROOT)
+        if not doc_path.is_file():
+            errors.append(f"Missing required file: {rel}")
+            continue
+        text = doc_path.read_text(encoding="utf-8")
+
+        found_any_count = False
+        for pattern, label in count_patterns:
+            for match in re.finditer(pattern, text, re.IGNORECASE):
+                found_any_count = True
+                found = int(match.group(1))
+                if found != expected_count:
+                    errors.append(
+                        f"{rel}: documents {found} ({label}), but scripts/build-c-runtime.py "
+                        f"defines {expected_count} multilib profiles"
+                    )
+
+        if not found_any_count:
+            errors.append(
+                f"{rel}: missing documented multilib count (expected {expected_count} from "
+                "scripts/build-c-runtime.py)"
+            )
+
+        for profile in multilib_profiles:
+            if profile not in text:
+                errors.append(
+                    f"{rel}: missing multilib profile '{profile}' from scripts/build-c-runtime.py"
+                )
+
+
+def check_benchmark_speedups(
+    errors: list[str],
+    speedups: tuple[str, str] | None,
+) -> None:
+    """Verify TC4D9XP -O2 Clang and rustc speedup ratios match qualification/BENCHMARKS.md."""
+    if speedups is None:
+        return
+
+    expected_clang, expected_rustc = speedups
+
+    if ROADMAP_DOC.is_file():
+        rel = ROADMAP_DOC.relative_to(ROOT)
+        text = ROADMAP_DOC.read_text(encoding="utf-8")
+        roadmap_match = re.search(
+            r"Clang/rustc\s+`-O2`\s+(\d+\.\d+)[×x]/(\d+\.\d+)[×x]",
+            text,
+        )
+        if not roadmap_match:
+            errors.append(
+                f"{rel}: missing TC4D9XP Clang/rustc -O2 speedup ratios "
+                f"(expected {expected_clang}×/{expected_rustc}× from qualification/BENCHMARKS.md)"
+            )
+        else:
+            found_clang, found_rustc = roadmap_match.group(1), roadmap_match.group(2)
+            if found_clang != expected_clang or found_rustc != expected_rustc:
+                errors.append(
+                    f"{rel}: reports TC4D9XP Clang/rustc -O2 speedup {found_clang}×/{found_rustc}×, "
+                    f"but qualification/BENCHMARKS.md computes {expected_clang}×/{expected_rustc}×"
+                )
+
+    for doc_path in (README_DOC, SAFETY_MANUAL_DOC, TRACEABILITY_DOC):
+        if not doc_path.is_file():
+            continue
+        rel = doc_path.relative_to(ROOT)
+        text = doc_path.read_text(encoding="utf-8")
+
+        clang_match = re.search(
+            r"Clang\s+`-O2`[^\n|]{0,80}?(\d+\.\d+)[×x]",
+            text,
+        )
+        if not clang_match:
+            errors.append(
+                f"{rel}: missing TC4D9XP Clang -O2 speedup ratio "
+                f"(expected {expected_clang}× from qualification/BENCHMARKS.md)"
+            )
+        elif clang_match.group(1) != expected_clang:
+            errors.append(
+                f"{rel}: reports TC4D9XP Clang -O2 speedup {clang_match.group(1)}×, "
+                f"but qualification/BENCHMARKS.md computes {expected_clang}×"
+            )
+
+        rustc_match = re.search(
+            r"`?rustc\s+-O2`?[^\n|]{0,80}?(\d+\.\d+)[×x]",
+            text,
+        )
+        if not rustc_match:
+            errors.append(
+                f"{rel}: missing TC4D9XP rustc -O2 speedup ratio "
+                f"(expected {expected_rustc}× from qualification/BENCHMARKS.md)"
+            )
+        elif rustc_match.group(1) != expected_rustc:
+            errors.append(
+                f"{rel}: reports TC4D9XP rustc -O2 speedup {rustc_match.group(1)}×, "
+                f"but qualification/BENCHMARKS.md computes {expected_rustc}×"
+            )
+
+
 def check_target_count_mentions(
     errors: list[str],
     rel: pathlib.Path,
@@ -582,6 +853,8 @@ def check_safety_manual_doc(
     errors: list[str],
     safety_env_vars: list[str],
     launcher_modes: list[str],
+    staged_targets: list[str],
+    staged_nostd: list[str],
 ) -> None:
     if not SAFETY_MANUAL_DOC.is_file():
         errors.append(f"Missing required file: {SAFETY_MANUAL_DOC.relative_to(ROOT)}")
@@ -589,6 +862,34 @@ def check_safety_manual_doc(
 
     text = SAFETY_MANUAL_DOC.read_text(encoding="utf-8")
     rel = SAFETY_MANUAL_DOC.relative_to(ROOT)
+
+    check_target_count_mentions(errors, rel, text, len(staged_targets))
+
+    four_match = FORBIDDEN_FOUR_TARGETS.search(text)
+    if four_match:
+        errors.append(
+            f"{rel}: contains stale target scope phrase '{four_match.group(0)}' "
+            f"(expected {len(staged_nostd)} #![no_std] targets / {len(staged_targets)} total Rust targets)"
+        )
+
+    nostd_count_patterns = (
+        (r"zero-overhead safety baseline,\s*(\d+)\s+targets", "no_std baseline target count"),
+        (r"\b(\d+)\s+`#!\[no_std\]`\s+targets\b", "no_std targets count"),
+    )
+    for pattern, label in nostd_count_patterns:
+        for match in re.finditer(pattern, text):
+            found = int(match.group(1))
+            if found != len(staged_nostd):
+                errors.append(
+                    f"{rel}: documents {found} ({label}), but scripts/install-toolchain.sh "
+                    f"stages {len(staged_nostd)} no_std targets"
+                )
+
+    for target in staged_targets:
+        if target not in text:
+            errors.append(
+                f"{rel}: missing staged Rust target '{target}' from scripts/install-toolchain.sh"
+            )
 
     enforcement_section = extract_markdown_subsection(
         text, "Automated Build-Time Enforcement (`rustauto-safety-check`)"
@@ -631,6 +932,7 @@ def check_readme_doc(
     target_jsons: list[str],
     mk_includes: list[str],
     staged_targets: list[str],
+    rustauto_abi_in_source: bool,
 ) -> None:
     if not README_DOC.is_file():
         errors.append(f"Missing required file: {README_DOC.relative_to(ROOT)}")
@@ -647,6 +949,12 @@ def check_readme_doc(
 
     if "-mabi=ccrh" not in text:
         errors.append(f"{rel}: missing '-mabi=ccrh' documentation")
+
+    if rustauto_abi_in_source and "-DRUSTAUTO_ABI=ccrh" not in text:
+        errors.append(
+            f"{rel}: missing '-DRUSTAUTO_ABI=ccrh' documentation for RUSTAUTO_ABI "
+            f"defined in {CMAKE_COMMON.relative_to(ROOT)}"
+        )
 
     targets_section = extract_markdown_section(text, "Supported Targets")
     if not targets_section:
@@ -1353,6 +1661,7 @@ def check_cli_and_ide_docs(
     errors: list[str],
     shipped_clis: list[str],
     companion_crates: list[str],
+    with_cpu_in_source: bool,
 ) -> None:
     """Verify every shipped CLI and companion crate is documented in CLI_REFERENCE.md and IDE_SETUP.md."""
     for doc_path in (CLI_REFERENCE_DOC, IDE_SETUP_DOC):
@@ -1372,6 +1681,12 @@ def check_cli_and_ide_docs(
                 errors.append(
                     f"{rel}: missing documentation for bundled companion crate '{crate}' "
                     "from scripts/install-toolchain.sh"
+                )
+        if doc_path == CLI_REFERENCE_DOC and with_cpu_in_source:
+            if not re.search(r"\bwith_cpu\s*\(", text):
+                errors.append(
+                    f"{rel}: missing documentation for 'Toolchain::with_cpu()' "
+                    f"defined in {RUSTAUTO_CC_TOOLCHAIN_RS.relative_to(ROOT)}"
                 )
 
 
@@ -1451,9 +1766,19 @@ def main(argv: list[str] | None = None) -> int:
     ci_local_jobs = load_ci_local_jobs(errors)
     safety_env_vars, launcher_modes = load_safety_check_contract(errors)
     rh850_interrupt_kinds = load_rh850_interrupt_kinds(errors)
+    multilib_profiles = load_multilib_profiles(errors)
+    tc4d9_o2_speedups = load_tc4d9_o2_speedups(errors)
+    with_cpu_in_source = load_toolchain_with_cpu_present(errors)
+    rustauto_abi_in_source = load_cmake_rustauto_abi_present(errors)
 
     check_rh850_abi_doc(errors, rh850_interrupt_kinds)
-    check_safety_manual_doc(errors, safety_env_vars, launcher_modes)
+    check_safety_manual_doc(
+        errors,
+        safety_env_vars,
+        launcher_modes,
+        staged_targets,
+        staged_nostd,
+    )
     check_readme_doc(
         errors,
         all_crates,
@@ -1462,6 +1787,7 @@ def main(argv: list[str] | None = None) -> int:
         target_jsons,
         mk_includes,
         staged_targets,
+        rustauto_abi_in_source,
     )
     check_architecture_doc(
         errors,
@@ -1474,13 +1800,20 @@ def main(argv: list[str] | None = None) -> int:
         staged_nostd,
         staged_std,
     )
-    check_cli_and_ide_docs(errors, shipped_clis, companion_crates)
+    check_cli_and_ide_docs(
+        errors,
+        shipped_clis,
+        companion_crates,
+        with_cpu_in_source,
+    )
     check_roadmap_doc(errors)
     check_tricore_eabi_doc(errors)
     matrix_reqs = check_traceability_matrix_doc(errors, staged_targets, staged_nostd)
     check_qualification_report(errors, matrix_reqs, staged_targets, staged_nostd)
     check_tcl_plan(errors, staged_targets, staged_nostd)
     check_agents_doc(errors, workspace_members, ci_local_jobs)
+    check_multilib_docs(errors, multilib_profiles)
+    check_benchmark_speedups(errors, tc4d9_o2_speedups)
     check_ide_setup_and_vscode_templates(errors)
 
     if errors:

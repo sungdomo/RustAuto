@@ -69,7 +69,7 @@ make test
 
 ### 3. Shared Sysroot, C/C++ Runtime & Staged Toolchain (`build-compiler`)
 
-Builds out-of-tree LLVM 22 and stage-1 `rustc` (if not already built), then builds the 6 `#![no_std]` bare-metal Rust sysroots (plus 4 `std` targets when built), 64-bit atomic shim, RH850/TriCore HALs, 5 C11/C++17 multilib runtimes, safety CLIs, and stages the self-contained toolchain under `build/toolchain`:
+Builds out-of-tree LLVM 22 and stage-1 `rustc` (if not already built), then builds the 6 `#![no_std]` bare-metal Rust sysroots (plus 4 `std` targets when built), 64-bit atomic shim, RH850/TriCore HALs, 8 C11/C++17 multilib runtimes (`tricore/tc162`, `tricore/tc18`, `rh850/g3m`, `rh850/g4mh`, `rh850/g4mh-fxu`, `rh850/g3m-ccrh`, `rh850/g4mh-ccrh`, `rh850/g4mh-fxu-ccrh`), safety CLIs, and stages the self-contained toolchain under `build/toolchain`:
 
 ```bash
 make build-llvm

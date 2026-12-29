@@ -60,9 +60,14 @@ Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream
 | :--- | :--- | :--- | :---: | :--- |
 | `tricore/tc162` | `tricore-unknown-none-eabi` | `tc27x`, `tc37x` (default), `tc39x` | `0x100000` | Single-precision FPU, soft `f64`, 64-CSA `crt0`/`setjmp` |
 | `tricore/tc18` | `tricore-unknown-none-eabi` | `tc49x`, `tc4dx` | `0x80000` | Hardware IEEE 754-2019 `f64` DFPU (`add.df`/`mul.df`) + `+hv` |
-| `rh850/g3m` | `rh850-unknown-none-eabi` | `rh850g3m`, `rh850g3kh` | `0x101501` | G3M/G3KH-safe runtime (zero G4MH-only instructions) |
-| `rh850/g4mh` | `rh850-unknown-none-eabi` | `rh850g4mh` (default) | `0x301501` | G4MH `f32`/`f64` FPU + `+hv` |
-| `rh850/g4mh-fxu` | `rh850-unknown-none-eabi` | `rh850g4mh-fxu` | `0x301505` | G4MH + 128-bit FXU FP-SIMD (`+simd`) |
+| `rh850/g3m` | `rh850-unknown-none-eabi` | `rh850g3m`, `rh850g3kh` | `0x101501` | G3M/G3KH-safe ELF-EABI runtime (zero G4MH-only instructions) |
+| `rh850/g4mh` | `rh850-unknown-none-eabi` | `rh850g4mh` (default) | `0x301501` | G4MH `f32`/`f64` FPU + `+hv` (ELF-EABI) |
+| `rh850/g4mh-fxu` | `rh850-unknown-none-eabi` | `rh850g4mh-fxu` | `0x301505` | G4MH + 128-bit FXU FP-SIMD (`+simd`, ELF-EABI) |
+| `rh850/g3m-ccrh` | `rh850-unknown-none-ccrh` | `rh850g3m`, `rh850g3kh` | `0x101501` | G3M/G3KH native CC-RH ABI (`-mabi=ccrh` / `-DRUSTAUTO_ABI=ccrh`) |
+| `rh850/g4mh-ccrh` | `rh850-unknown-none-ccrh` | `rh850g4mh` (default) | `0x301501` | G4MH `f32`/`f64` FPU + `+hv`, native CC-RH ABI (`-mabi=ccrh` / `-DRUSTAUTO_ABI=ccrh`) |
+| `rh850/g4mh-fxu-ccrh` | `rh850-unknown-none-ccrh` | `rh850g4mh-fxu` | `0x301505` | G4MH + 128-bit FXU FP-SIMD (`+simd`), native CC-RH ABI (`-mabi=ccrh` / `-DRUSTAUTO_ABI=ccrh`) |
+
+In CMake projects using `cmake/rh850-rustauto.cmake`, pass `-DRUSTAUTO_ABI=ccrh` (default: `eabi`) to select the native Renesas CC-RH ABI and isolated `*-ccrh` multilibs.
 
 ## Verification & Silicon Status
 
@@ -105,7 +110,7 @@ Each multilib directory ships ISA-specific `libclang_rt.builtins.a` (76 upstream
 | Full / Thin / Cross-Lang LTO | **PASS** | C11, C++17 (`-flto`/`-flto=thin`), and Rust+C (`-C linker-plugin-lto`) on QEMU `tc37x` + RH850 |
 | Turnkey CMake & Cargo FFI | **PASS** | CMake toolchain files (`tc37x`/`tc49x`/`g3m`/`g4mh`) + mixed Rust+C+C++17 Cargo demo |
 | Target `std` & `panic=unwind` (`KB-005`) | **PASS (TC4D9XP + QEMU `tc37x`)** | Live **AURIX TC4D9XP** silicon (`10/10 PASS`, TC1.8 `PCXI.UL` bit-20 fix) + all 4 `*-unknown-rustauto-eabi` ELF/DWARF clean + QEMU `tc37x` `d2=85 == host=85` + Cargo `std` demo (`d2=66`) + mixed Rust/C++17 unwind (`d2=91`) |
-| Packaging & Reproducibility | **PASS** | Turnkey toolchain (`rustc`, `clang`/`clang++`, `lld`, 5 multilibs, 10 Rust targets), SHA-256 release archive |
+| Packaging & Reproducibility | **PASS** | Turnkey toolchain (`rustc`, `clang`/`clang++`, `lld`, 8 multilibs, 10 Rust targets), SHA-256 release archive |
 
 ## Quickstart
 
@@ -169,8 +174,8 @@ make bootstrap-compiler   # Runs make build-llvm (build/llvm-rustc) followed by 
 ### 4. Toolchain Staging & Verification
 
 ```bash
-make install-toolchain    # Stage rustc + clang/clang++ + lld + 10 Rust target sysroots (6 no_std + 4 std) + 5 C/C++ multilibs
-make test-standalone-c    # Standalone C11/C++17 (RTTI, setjmp, multi-core errno/locks, all 5 multilibs)
+make install-toolchain    # Stage rustc + clang/clang++ + lld + 10 Rust target sysroots (6 no_std + 4 std) + 8 C/C++ multilibs
+make test-standalone-c    # Standalone C11/C++17 (RTTI, setjmp, multi-core errno/locks, all 8 multilibs)
 make test-std             # Target std & panic=unwind across all 4 *-unknown-rustauto-eabi targets + QEMU tc37x
 make test-std-cpp-interop # Mixed Rust std panic=unwind + C++17 throw/catch & RAII cleanup on QEMU tc37x
 make test-cmake-example   # Build examples/cmake-cpp-demo via cmake/*.cmake & run tc37x on QEMU

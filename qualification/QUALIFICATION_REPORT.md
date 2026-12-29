@@ -24,12 +24,15 @@
     - `tricore-tc18-unknown-rustauto-eabi` (`tc49x`, `e_flags = 0x80000`)
     - `rh850-g3m-unknown-rustauto-eabi` (`rh850g3m`, `e_flags = 0x101501`)
     - `rh850-g4mh-unknown-rustauto-eabi` (`rh850g4mh`, `e_flags = 0x301501`)
-- **Standalone C11 / C++17 Multilib Profiles (5, `lib/clang-runtimes/multilib.yaml`)**:
+- **Standalone C11 / C++17 Multilib Profiles (8, `lib/clang-runtimes/multilib.yaml`)**:
   - `tricore/tc162` (`tc27x`, `tc37x`, `tc39x`, `0x100000`)
   - `tricore/tc18` (`tc49x`, `tc4dx`, `0x80000`, IEEE 754-2019 `f64` DFPU + `+hv`)
-  - `rh850/g3m` (`rh850g3m`, `rh850g3kh`, `0x101501`)
-  - `rh850/g4mh` (`rh850g4mh`, `0x301501`)
-  - `rh850/g4mh-fxu` (`rh850g4mh-fxu`, `0x301505`, 128-bit FXU FP-SIMD)
+  - `rh850/g3m` (`rh850g3m`, `rh850g3kh`, `0x101501`, ELF-EABI)
+  - `rh850/g4mh` (`rh850g4mh`, `0x301501`, ELF-EABI)
+  - `rh850/g4mh-fxu` (`rh850g4mh-fxu`, `0x301505`, 128-bit FXU FP-SIMD, ELF-EABI)
+  - `rh850/g3m-ccrh` (`rh850g3m`, `rh850g3kh`, `0x101501`, native CC-RH ABI `-mabi=ccrh`)
+  - `rh850/g4mh-ccrh` (`rh850g4mh`, `0x301501`, native CC-RH ABI `-mabi=ccrh`)
+  - `rh850/g4mh-fxu-ccrh` (`rh850g4mh-fxu`, `0x301505`, 128-bit FXU FP-SIMD, native CC-RH ABI `-mabi=ccrh`)
 
 ---
 

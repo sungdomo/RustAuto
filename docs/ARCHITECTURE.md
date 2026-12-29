@@ -9,7 +9,7 @@ RustAuto pairs an upstream-aligned `rustc` frontend (`1.101.0`) and **Clang / Cl
   C11 / C++17 Source (.c / .cpp) + multilib (libc / libm / libc++ / compiler-rt)
           │
           ▼
-    rustc 1.101.0 (6 target JSONs in targets/, 10 staged targets)  |  clang / clang++ 22 (5-ISA multilib.yaml)
+    rustc 1.101.0 (6 target JSONs in targets/, 10 staged targets)  |  clang / clang++ 22 (8-profile multilib.yaml)
     • 6 no_std (4 *-unknown-none-eabi + 2 *-unknown-none-ccrh, panic=abort, static) + 4 std *-unknown-rustauto-eabi (panic=unwind)
           │
           ▼  LLVM IR / Bitcode (-flto, -flto=thin, -C linker-plugin-lto)
@@ -53,6 +53,10 @@ While assembly emission (`.s`) is supported for instruction-selection inspection
 - **Staged Rust Targets (`scripts/install-toolchain.sh`, 10 targets)**:
   - `#![no_std]` + `panic=abort` (6): `tricore-tc162-unknown-none-eabi`, `tricore-tc18-unknown-none-eabi`, `rh850-g3m-unknown-none-eabi`, `rh850-g4mh-unknown-none-eabi`, `rh850-g3m-unknown-none-ccrh`, `rh850-g4mh-unknown-none-ccrh`
   - Self-contained `std` + `panic=unwind` (4): `tricore-tc162-unknown-rustauto-eabi`, `tricore-tc18-unknown-rustauto-eabi`, `rh850-g3m-unknown-rustauto-eabi`, `rh850-g4mh-unknown-rustauto-eabi`
+- **Standalone C11 / C++17 Multilib Profiles (8, `scripts/build-c-runtime.py`)**:
+  - TriCore (2): `tricore/tc162`, `tricore/tc18`
+  - RH850 ELF-EABI (3): `rh850/g3m`, `rh850/g4mh`, `rh850/g4mh-fxu`
+  - RH850 CC-RH (3): `rh850/g3m-ccrh`, `rh850/g4mh-ccrh`, `rh850/g4mh-fxu-ccrh`
 
 ### Offline Host Workspace & Target Crates (`Cargo.toml`, 14 directories under `crates/`)
 

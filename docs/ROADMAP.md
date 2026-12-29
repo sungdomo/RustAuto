@@ -31,7 +31,7 @@
 ---
 
 ## Phase 3 — Commercial Optimization & Safety Hardening (Months 9–15)
-- [x] Validate optimization matrix (`-O0`, `-O2`, `-Oz`), TriCore 16-bit compressed ISA (`add`/`sub`/`and`/`or`/`xor`/`ld.w`/`st.w`), and RH850 `prepare`/`dispose` + `sld.w`/`sst.w` + short `mov`/`add` encoding; [x] benchmarked CoreMark-style & vendor baselines on live TC4D9XP vs **AURIX GCC 11.3.1** (Clang/rustc `-O2` 1.55×/1.51× faster) and RH850 G4MH code size vs **Renesas CC-RH V2.08.00** (`qualification/BENCHMARKS.md`); [ ] collect RH850 hardware cycle counts (`KB-003`).
+- [x] Validate optimization matrix (`-O0`, `-O2`, `-Oz`), TriCore 16-bit compressed ISA (`add`/`sub`/`and`/`or`/`xor`/`ld.w`/`st.w`), and RH850 `prepare`/`dispose` + `sld.w`/`sst.w` + short `mov`/`add` encoding; [x] benchmarked CoreMark-style & vendor baselines on live TC4D9XP vs **AURIX GCC 11.3.1** (Clang/rustc `-O2` 1.62×/1.58× faster) and RH850 G4MH code size vs **Renesas CC-RH V2.08.00** (`qualification/BENCHMARKS.md`); [ ] collect RH850 hardware cycle counts (`KB-003`).
 - [x] Dual-issue scheduling model (`SchedMachineModel`: `TC18Model` for TriCore TC1.8 and `RH850G4MHModel` for RH850 G4MH).
 - [x] Hardware single-precision FPU (`+fpu`) and interrupt instructions (`disable`/`enable`/`rfe`, `di`/`ei`/`eiret`), stack depth analysis (`-Z emit-stack-sizes`), and bit-identical reproducible build verification (`make test-safety`).
 

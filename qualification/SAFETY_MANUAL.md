@@ -143,7 +143,7 @@ build/toolchain/bin/clang-tidy \
 ## 3. Floating-Point (`+fpu` / `+dfpu`) & Math Policy
 
 - **`f32` (Hardware Single-Precision FPU)**:
-  - Enabled on all four targets (`+fpu`).
+  - Enabled on all 6 `#![no_std]` targets (and all 10 staged Rust targets total) (`+fpu`).
   - **TriCore**: Generates `add.f`, `sub.f`, `mul.f`, `div.f`, `madd.f`, `cmp.f`, `ftoiz`, `itof`, `utof`, `ftouz`. All `f32 as i32` / `f32 as u32` casts use round-toward-zero (`ftoiz`/`ftouz`); NaN and ordered/unordered IEEE-754 comparisons map all 16 SelectionDAG condition codes via the 4-bit `cmp.f` status mask (`LT=1, EQ=2, GT=4, UNORD=8`). Hardware integer `div`/`div.u` are also enabled for 32-bit `sdiv`/`srem`/`udiv`/`urem`.
   - **RH850**: Generates `addf.s`, `subf.s`, `mulf.s`, `divf.s`, `fmaf.s`, `absf.s`, `negf.s`, `sqrtf.s`, `trncf.sw`, `cvtf.ws`, `trncf.suw`, `cvtf.uws`, and `cmpf.s` + `trfsr` (routing FPSR CC0 through `PSW.Z` for branches and `setf`). Hardware integer `divq`/`divqu` are enabled for 32-bit `sdiv`/`srem`/`udiv`/`urem`.
 - **`f64` (Double-Precision FPU on RH850 & TriCore TC1.8; Soft-Float on TC1.6.2)**:
@@ -219,9 +219,10 @@ Verified on physical **Infineon AURIX TriBoard TC4X9 (`TC4D9XP`, `CPU_ID = 0x00c
 
 ## 7. Standalone C11 / C++17 Toolchain & Runtime
 
-- **Multilib Selection (`lib/clang-runtimes/multilib.yaml`)**: Clang `BareMetal` resolves runtime libraries and headers automatically from `--target=` and `-mcpu=`:
-  - TriCore: `tricore/tc162` (`tc27x`, `tc37x`, `tc39x`, soft `f64`) and `tricore/tc18` (`tc49x`, `tc4dx`, hardware IEEE 754-2019 `f64` DFPU + `+hv`).
-  - RH850: `rh850/g3m` (`rh850g3m`, `rh850g3kh`, zero G4MH-only instructions), `rh850/g4mh` (`rh850g4mh`), and `rh850/g4mh-fxu` (`rh850g4mh-fxu`).
+- **Multilib Selection (`lib/clang-runtimes/multilib.yaml`, 8 multilib profiles)**: Clang `BareMetal` resolves runtime libraries and headers automatically from `--target=`, `-mcpu=`, and `-mabi=`:
+  - TriCore (2): `tricore/tc162` (`tc27x`, `tc37x`, `tc39x`, soft `f64`) and `tricore/tc18` (`tc49x`, `tc4dx`, hardware IEEE 754-2019 `f64` DFPU + `+hv`).
+  - RH850 ELF-EABI (3): `rh850/g3m` (`rh850g3m`, `rh850g3kh`, zero G4MH-only instructions), `rh850/g4mh` (`rh850g4mh`), and `rh850/g4mh-fxu` (`rh850g4mh-fxu`).
+  - RH850 CC-RH (`-mabi=ccrh` / `--target=rh850-unknown-none-ccrh`, 3): `rh850/g3m-ccrh` (`rh850g3m`, `rh850g3kh`), `rh850/g4mh-ccrh` (`rh850g4mh`), and `rh850/g4mh-fxu-ccrh` (`rh850g4mh-fxu`).
 - **Multi-Core Synchronization in `runtime/c`**:
   - `malloc`/`calloc`/`realloc`/`free`, `std::set_terminate`/`std::get_terminate`, `__cxa_guard_acquire`/`release`/`abort`, and `__cxa_atexit`/`__cxa_finalize` are serialized with acquire/release spinlocks (`runtime/c/src/rustauto_lock.h`) lowering to native `swap.w` + `dsync` (TriCore) and `ldl.w`/`stc.w` + `syncm` (RH850).
   - `errno` is indexed per core (8 slots) via the weak overridable hook `uint32_t _rustauto_core_id(void)` (default returns `0`). Multi-core applications MUST override `_rustauto_core_id()` to return the hardware core index (`0..7`).
