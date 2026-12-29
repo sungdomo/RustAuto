@@ -59,6 +59,14 @@ CROSS_CASES: list[tuple[str, str, list[str], str, str, bool]] = [
     ("cpp17_stl_exc_tc37.elf", "clang++", ["--target=tricore-unknown-none-eabi", "-std=c++17", "-fexceptions", "-frtti", "-O2", "-g", "-Wall", "-Werror"], f"{SRC}/standalone_cpp17_stl_app.cpp", "0x100000", True),
     ("cpp17_stl_noexc_rh850.elf", "clang++", ["--target=rh850-unknown-none-eabi", "-std=c++17", "-fno-exceptions", "-O2", "-g", "-Wall", "-Werror"], f"{SRC}/standalone_cpp17_stl_app.cpp", "0x301501", False),
     ("cpp17_stl_exc_rh850.elf", "clang++", ["--target=rh850-unknown-none-eabi", "-std=c++17", "-fexceptions", "-frtti", "-O2", "-g", "-Wall", "-Werror"], f"{SRC}/standalone_cpp17_stl_app.cpp", "0x301501", True),
+    ("ssp_trap_tc37.elf", "clang", ["--target=tricore-unknown-none-eabi", "-fstack-protector-strong", "-O2", "-g", "-Wall", "-Werror"], f"{SRC}/stack_protector_trap.c", "0x100000", False),
+    ("ssp_trap_tc49.elf", "clang", ["--target=tricore-unknown-none-eabi", "-mcpu=tc49x", "-fstack-protector-strong", "-O2", "-g", "-Wall", "-Werror"], f"{SRC}/stack_protector_trap.c", "0x80000", False),
+    ("ssp_trap_rh850.elf", "clang", ["--target=rh850-unknown-none-eabi", "-fstack-protector-strong", "-O2", "-g", "-Wall", "-Werror"], f"{SRC}/stack_protector_trap.c", "0x301501", False),
+    ("ssp_trap_rh850_ccrh.elf", "clang", ["--target=rh850-unknown-none-ccrh", "-fstack-protector-strong", "-O2", "-g", "-Wall", "-Werror"], f"{SRC}/stack_protector_trap.c", "0x301501", False),
+    ("ssp_override_tc37.elf", "clang", ["--target=tricore-unknown-none-eabi", "-fstack-protector-strong", "-O2", "-g", "-Wall", "-Werror"], f"{SRC}/stack_protector_override.c", "0x100000", False),
+    ("ssp_override_tc49.elf", "clang", ["--target=tricore-unknown-none-eabi", "-mcpu=tc49x", "-fstack-protector-strong", "-O2", "-g", "-Wall", "-Werror"], f"{SRC}/stack_protector_override.c", "0x80000", False),
+    ("ssp_override_rh850.elf", "clang", ["--target=rh850-unknown-none-eabi", "-fstack-protector-strong", "-O2", "-g", "-Wall", "-Werror"], f"{SRC}/stack_protector_override.c", "0x301501", False),
+    ("ssp_override_rh850_ccrh.elf", "clang", ["--target=rh850-unknown-none-ccrh", "-fstack-protector-strong", "-O2", "-g", "-Wall", "-Werror"], f"{SRC}/stack_protector_override.c", "0x301501", False),
 ]
 
 RUNTIME_CHECKS = [
@@ -326,6 +334,8 @@ def main(argv: list[str] | None = None) -> int:
             "build/clang-standalone/c11_parity_tc37.elf=@exit:build/clang-standalone/host_c11_parity:Standalone C11 parity (FMA, math, strto*, sscanf, time/fenv/wchar)",
             "build/clang-standalone/cpp17_stl_noexc_tc37.elf=@exit:build/clang-standalone/host_cpp17_stl_noexc:Standalone C++17 STL (-fno-exceptions)",
             "build/clang-standalone/cpp17_stl_exc_tc37.elf=@exit:build/clang-standalone/host_cpp17_stl_exc:Standalone C++17 STL (-fexceptions)",
+            "build/clang-standalone/ssp_trap_tc37.elf=134:Standalone C11 stack-protector overflow trap (__stack_chk_fail -> abort)",
+            "build/clang-standalone/ssp_override_tc37.elf=77:Standalone C11 stack-protector strong __stack_chk_fail override",
         ],
         cwd=ROOT,
         env=utc_env,

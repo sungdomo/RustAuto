@@ -68,6 +68,22 @@ cmake -DCMAKE_C_COMPILER_LAUNCHER=rustauto-safety-check -DCMAKE_CXX_COMPILER_LAU
   - `RUSTAUTO_AUDIT_CACHE=0|1` (default: `1`): enables (`1`) or disables (`0`) audit manifest caching/deduplication across repeated invocations.
 - **Target spec parity**: Run `rustauto-safety-check --check-specs` (also gated in `make all` and `make test-safety`) to verify `targets/*.json` matches the built-in compiler target definitions in `patches/rust-1.101-rustauto.patch`.
 
+### Opt-In Runtime Stack-Smashing Protection (Stack Canaries)
+
+Static worst-case stack budgeting (`-Z emit-stack-sizes` / `-fstack-size-section`) can be complemented with opt-in global-canary stack-smashing protection on both TriCore and RH850 without ABI changes or overhead on unprotected builds:
+
+- **Compiler flags (opt-in, recorded in `RUSTAUTO_AUDIT_MANIFEST`)**:
+  - **Rust (`#![no_std]` safety targets under `rustauto-safety-check`)**: `-Z stack-protector=basic`, `-Z stack-protector=strong`, `-Z stack-protector=all`, or `-Z stack-protector=none` (default: disabled). Invalid values (such as bare `-Z stack-protector` or unrecognized modes) are rejected by `rustauto-safety-check`. Active modes (`basic`, `strong`, `all`) are recorded in `validated_flags` inside `RUSTAUTO_AUDIT_MANIFEST`.
+  - **C11 / C++17 (`clang` / `clang++` under `rustauto-safety-check`)**: `-fstack-protector`, `-fstack-protector-strong`, `-fstack-protector-all`, or `-fno-stack-protector` (default: disabled). Active modes are recorded in `validated_flags` inside `RUSTAUTO_AUDIT_MANIFEST`; `-fno-stack-protector` clears any earlier flag.
+- **Standard ELF symbols & weak runtime defaults (`runtime/c/src/stack_protector.c`)**:
+  - Protected functions load a 32-bit canary from the global symbol `__stack_chk_guard`, store it in the stack-protector slot on entry, compare it against `__stack_chk_guard` before returning, and branch to `__stack_chk_fail` on mismatch.
+  - RustAuto's freestanding `libc.a` (built with `-fno-stack-protector` on `stack_protector.c` and `crt_start.c`) provides a weak non-zero terminator canary (`__stack_chk_guard = 0x000A0DFFu`) and a weak `noreturn` `__stack_chk_fail` handler that delegates to `abort()` (`_Exit(134)`).
+- **Weak BSP overrides & `#![no_std]` symbol requirements**:
+  - Bare-metal `#![no_std]` Rust binaries that do not link `libc.a` **MUST** provide strong `#[unsafe(no_mangle)]` definitions of `__stack_chk_guard` and `__stack_chk_fail` (or link `libc.a` / a vendor AUTOSAR runtime supplying those standard ELF symbols).
+  - Projects linking `libc.a` may override `__stack_chk_fail` and/or `__stack_chk_guard` with custom strong definitions (for example, to latch an SMU/ECM safety fault or enter a safe state) without linker duplicate-symbol errors.
+- **Boot-time canary initialization guidance**:
+  - Early startup code (`runtime/c/crt/`, reset handlers, and any BSP routine that initializes `__stack_chk_guard` from a boot-time entropy source or reset seed) **MUST** be compiled with `-fno-stack-protector` (or `#![no_std]` unprotected assembly/C) and **MUST** write `__stack_chk_guard` before calling any stack-protected function; mutating `__stack_chk_guard` while a protected stack frame is active will trigger `__stack_chk_fail` on return.
+
 ### Automotive Safety Clippy Lint Preset & Formatting
 
 Safety-related `#![no_std]` firmware crates SHOULD enable the following `[lints.clippy]` preset in `Cargo.toml` (also bundled in `examples/cargo-nostd-demo/Cargo.toml` and `examples/cargo-c-ffi-demo/Cargo.toml`) to prohibit implicit panics, unchecked indexing, and undocumented `unsafe` blocks before code review:

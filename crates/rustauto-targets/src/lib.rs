@@ -1487,6 +1487,7 @@ pub fn validate_rustc_args_detailed<S: AsRef<str>>(
     let mut target_cpu: Option<String> = None;
     let mut remap_path_prefixes: Vec<String> = Vec::new();
     let mut emit_stack_sizes = false;
+    let mut stack_protector: Option<&'static str> = None;
     let mut disallowed_z_flags: Vec<String> = Vec::new();
 
     let mut apply_codegen = |opt: &str| {
@@ -1549,6 +1550,14 @@ pub fn validate_rustc_args_detailed<S: AsRef<str>>(
                 Some(v) => parse_rustc_bool(v).unwrap_or(false),
                 None => true,
             };
+        } else if normalized_key == "stack-protector" {
+            match val {
+                Some("basic") => stack_protector = Some("basic"),
+                Some("strong") => stack_protector = Some("strong"),
+                Some("all") => stack_protector = Some("all"),
+                Some("none") => stack_protector = None,
+                _ => disallowed_z_flags.push(opt.to_string()),
+            }
         } else {
             disallowed_z_flags.push(opt.to_string());
         }
@@ -1722,7 +1731,7 @@ pub fn validate_rustc_args_detailed<S: AsRef<str>>(
 
     for z_flag in &disallowed_z_flags {
         errors.push(format!(
-            "unqualified unstable flag '-Z {z_flag}' is disallowed for safety target '{target_val}'; only '-Z emit-stack-sizes' is permitted (see qualification/SAFETY_MANUAL.md Section 2)"
+            "unqualified unstable flag '-Z {z_flag}' is disallowed for safety target '{target_val}'; only '-Z emit-stack-sizes' and '-Z stack-protector=basic|strong|all|none' are permitted (see qualification/SAFETY_MANUAL.md Section 2)"
         ));
     }
 
@@ -1831,6 +1840,9 @@ pub fn validate_rustc_args_detailed<S: AsRef<str>>(
     }
     if emit_stack_sizes {
         validated_flags.push("-Z emit-stack-sizes".to_string());
+    }
+    if let Some(mode) = stack_protector {
+        validated_flags.push(format!("-Z stack-protector={mode}"));
     }
 
     if config.profile == SafetyProfile::Integration && !debuginfo_enabled {
@@ -2009,6 +2021,7 @@ pub fn validate_clang_args_detailed<S: AsRef<str>>(
     let mut no_exceptions: Option<bool> = None;
     let mut no_rtti: Option<bool> = None;
     let mut stack_size_section = false;
+    let mut stack_protector: Option<&'static str> = None;
     let mut file_prefix_maps: Vec<String> = Vec::new();
     let mut debuginfo_enabled = false;
     let mut has_compile_flag = false;
@@ -2105,6 +2118,14 @@ pub fn validate_clang_args_detailed<S: AsRef<str>>(
             stack_size_section = true;
         } else if arg == "-fno-stack-size-section" {
             stack_size_section = false;
+        } else if arg == "-fstack-protector" {
+            stack_protector = Some("-fstack-protector");
+        } else if arg == "-fstack-protector-strong" {
+            stack_protector = Some("-fstack-protector-strong");
+        } else if arg == "-fstack-protector-all" {
+            stack_protector = Some("-fstack-protector-all");
+        } else if arg == "-fno-stack-protector" {
+            stack_protector = None;
         } else if let Some(val) = arg.strip_prefix("-ffile-prefix-map=") {
             if !val.is_empty() {
                 file_prefix_maps.push(arg.to_string());
@@ -2228,6 +2249,9 @@ pub fn validate_clang_args_detailed<S: AsRef<str>>(
     }
     if stack_size_section {
         validated_flags.push("-fstack-size-section".to_string());
+    }
+    if let Some(ssp_flag) = stack_protector {
+        validated_flags.push(ssp_flag.to_string());
     }
     for fpm in &file_prefix_maps {
         validated_flags.push(fpm.clone());
@@ -5442,5 +5466,202 @@ mod tests {
                 "expected pure assembly bypass for {pure_asm_args:?}"
             );
         }
+    }
+
+    #[test]
+    fn rustc_safety_check_allowlists_valid_stack_protector_and_rejects_invalid() {
+        let cfg = SafetyCheckConfig::default();
+        for mode in ["basic", "strong", "all"] {
+            let z_val = format!("stack-protector={mode}");
+            let args = [
+                "--target",
+                "tricore-tc18-unknown-none-eabi",
+                "-C",
+                "panic=abort",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "overflow-checks=yes",
+                "--remap-path-prefix=/work=/src",
+                "-Z",
+                "emit-stack-sizes",
+                "-Z",
+                z_val.as_str(),
+                "src/lib.rs",
+            ];
+            let report = validate_rustc_args_detailed(&args, &cfg);
+            assert!(
+                report.errors.is_empty(),
+                "expected -Z {z_val} to pass, got: {:?}",
+                report.errors
+            );
+            assert!(
+                report
+                    .validated_flags
+                    .contains(&format!("-Z stack-protector={mode}")),
+                "expected active -Z stack-protector={mode} in validated_flags: {:?}",
+                report.validated_flags
+            );
+        }
+
+        // -Z stack-protector=none is accepted and clears any earlier active mode.
+        let none_args = [
+            "--target",
+            "tricore-tc18-unknown-none-eabi",
+            "-C",
+            "panic=abort",
+            "-C",
+            "opt-level=0",
+            "-Zstack-protector=strong",
+            "-Zstack_protector=none",
+            "src/lib.rs",
+        ];
+        let none_report = validate_rustc_args_detailed(&none_args, &cfg);
+        assert!(
+            none_report.errors.is_empty(),
+            "expected -Z stack-protector=none to pass, got: {:?}",
+            none_report.errors
+        );
+        assert!(
+            !none_report
+                .validated_flags
+                .iter()
+                .any(|f| f.starts_with("-Z stack-protector=")),
+            "expected inactive stack-protector not to be recorded: {:?}",
+            none_report.validated_flags
+        );
+
+        // Invalid or bare -Z stack-protector values are rejected.
+        for bad in [
+            "stack-protector",
+            "stack-protector=invalid",
+            "stack-protector=",
+        ] {
+            let bad_args = [
+                "--target",
+                "tricore-tc18-unknown-none-eabi",
+                "-C",
+                "panic=abort",
+                "-C",
+                "opt-level=0",
+                "-Z",
+                bad,
+                "src/lib.rs",
+            ];
+            let bad_report = validate_rustc_args_detailed(&bad_args, &cfg);
+            assert!(
+                bad_report
+                    .errors
+                    .iter()
+                    .any(|e| e.contains("unqualified unstable flag")
+                        && e.contains("stack-protector")),
+                "expected invalid -Z {bad} to be rejected, got: {:?}",
+                bad_report.errors
+            );
+        }
+
+        // Audit manifest records active -Z stack-protector=strong.
+        let td = PrivateTempDir::new("audit-ssp-rustc").expect("create test temp dir");
+        let manifest_path = td.path().join("audit.json");
+        let fake_rustc = write_temp_str(&td, "fake-rustc.sh", "#!/bin/sh\necho fake-rustc 1.0\n");
+        let rustc = fake_rustc.to_string_lossy().into_owned();
+        let strong_args = [
+            "--target",
+            "tricore-tc18-unknown-none-eabi",
+            "-C",
+            "panic=abort",
+            "-C",
+            "opt-level=2",
+            "-C",
+            "overflow-checks=yes",
+            "--remap-path-prefix=/work=/src",
+            "-Z",
+            "emit-stack-sizes",
+            "-Z",
+            "stack-protector=strong",
+            "src/lib.rs",
+        ];
+        let strong_report = validate_rustc_args_detailed(&strong_args, &cfg);
+        write_audit_manifest_with_cache(&manifest_path, &rustc, &strong_report, false)
+            .expect("write audit manifest");
+        let json = fs::read_to_string(&manifest_path).expect("read audit manifest");
+        assert!(
+            json.contains("\"-Z stack-protector=strong\""),
+            "expected -Z stack-protector=strong in audit manifest JSON:\n{json}"
+        );
+    }
+
+    #[test]
+    fn clang_safety_check_tracks_stack_protector_modes() {
+        let cfg = SafetyCheckConfig::default();
+        for flag in [
+            "-fstack-protector",
+            "-fstack-protector-strong",
+            "-fstack-protector-all",
+        ] {
+            let args = [
+                "--target=tricore-unknown-none-eabi",
+                "-O2",
+                "-fstack-size-section",
+                "-ffile-prefix-map=/work=/src",
+                flag,
+                "-c",
+                "main.c",
+            ];
+            let report = validate_clang_args_detailed(CompilerKind::ClangC, &args, &cfg);
+            assert!(
+                report.errors.is_empty(),
+                "expected {flag} to pass, got: {:?}",
+                report.errors
+            );
+            assert!(
+                report.validated_flags.contains(&flag.to_string()),
+                "expected {flag} in validated_flags: {:?}",
+                report.validated_flags
+            );
+        }
+
+        // Last flag wins: -fno-stack-protector clears an earlier -fstack-protector-strong.
+        let disabled_args = [
+            "--target=rh850-unknown-none-eabi",
+            "-O0",
+            "-fstack-protector-strong",
+            "-fno-stack-protector",
+            "-c",
+            "startup.c",
+        ];
+        let disabled_report =
+            validate_clang_args_detailed(CompilerKind::ClangC, &disabled_args, &cfg);
+        assert!(
+            disabled_report.errors.is_empty(),
+            "expected -fno-stack-protector to pass, got: {:?}",
+            disabled_report.errors
+        );
+        assert!(
+            !disabled_report
+                .validated_flags
+                .iter()
+                .any(|f| f.contains("stack-protector")),
+            "expected -fno-stack-protector to omit active flag: {:?}",
+            disabled_report.validated_flags
+        );
+
+        // Re-enabling after -fno-stack-protector records the active mode.
+        let reenabled_args = [
+            "--target=tricore-unknown-none-eabi",
+            "-O0",
+            "-fno-stack-protector",
+            "-fstack-protector-strong",
+            "-c",
+            "app.c",
+        ];
+        let reenabled_report =
+            validate_clang_args_detailed(CompilerKind::ClangC, &reenabled_args, &cfg);
+        assert!(reenabled_report.errors.is_empty());
+        assert!(
+            reenabled_report
+                .validated_flags
+                .contains(&"-fstack-protector-strong".to_string())
+        );
     }
 }

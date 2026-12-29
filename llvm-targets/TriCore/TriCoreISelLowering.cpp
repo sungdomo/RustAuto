@@ -1240,6 +1240,10 @@ bool TriCoreTargetLowering::isEligibleForTailCallOptimization(
   if (CallerF.hasFnAttribute("interrupt"))
     return false;
 
+  // Do not bypass stack-protector epilogue canary checks via sibling tail calls.
+  if (MF.getFrameInfo().hasStackProtectorIndex())
+    return false;
+
   // Exclude variadic callers, variadic callees, and calling conv mismatches.
   if (CLI.IsVarArg || CallerF.isVarArg())
     return false;

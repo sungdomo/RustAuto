@@ -76,6 +76,11 @@ bool RH850TargetObjectFile::isGlobalInSmallSection(
       GVA->hasCommonLinkage())
     return false;
 
+  // Keep __stack_chk_guard out of small-data sections so weak runtime defaults
+  // and BSP overrides always use full 32-bit absolute addressing.
+  if (GVA->getName() == "__stack_chk_guard")
+    return false;
+
   Type *Ty = GVA->getValueType();
   if (!Ty->isSized())
     return false;

@@ -365,6 +365,20 @@ build/c-runtime-host/cpp17_stl_exc: build/c-runtime-host/cpp17_stl_exc.o build/c
 		build/c-runtime-host/mutex.o build/c-runtime-host/crt_start.o \
 		build/c-runtime-host/stdio.o -lm -o $@
 
+build/c-runtime-host/stack_protector.o: $(wildcard runtime/c/src/stack_protector.c) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -fno-stack-protector -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
+		-D__stack_chk_guard=ra_stack_chk_guard -D__stack_chk_fail=ra_stack_chk_fail -Dabort=ra_abort \
+		-c runtime/c/src/stack_protector.c -o $@
+
+build/c-runtime-host/stack_protector_test: $(wildcard tests/runtime/stack_protector_test.c) build/c-runtime-host/stack_protector.o $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stack_protector_test.c build/c-runtime-host/stack_protector.o -o $@
+
+build/c-runtime-host/stack_protector_override_test: $(wildcard tests/runtime/stack_protector_override_test.c) build/c-runtime-host/stack_protector.o $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stack_protector_override_test.c build/c-runtime-host/stack_protector.o -o $@
+
 build/c-runtime-host/autosar_headers_test.o: $(wildcard tests/runtime/autosar_headers_test.c) $(wildcard runtime/c/include/autosar/*.h) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	$(HOST_CC) -std=c11 -O2 -ffreestanding -nostdlibinc -isystem runtime/c/include/autosar \
@@ -393,7 +407,9 @@ C_RUNTIME_HOST_TESTS := \
 	c11_headers_test \
 	cpp17_stl_noexc \
 	cpp17_stl_exc \
-	autosar_headers_test
+	autosar_headers_test \
+	stack_protector_test \
+	stack_protector_override_test
 
 C_RUNTIME_HOST_TEST_TARGETS := $(addprefix test-c-runtime-host-,$(C_RUNTIME_HOST_TESTS))
 .PHONY: $(C_RUNTIME_HOST_TEST_TARGETS)

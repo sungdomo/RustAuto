@@ -597,12 +597,24 @@ def prepare_variant(
         rt_objs.append(obj)
 
     # 3. Embedded libc.a, libm.a, libclang_rt.profile.a, libunwind.a, libc++.a
-    libc_srcs = ["crt_start.c", "string.c", "stdlib.c", "stdio.c", "ctype.c", "time.c", "fenv.c", "wchar.c"]
+    libc_srcs = [
+        "crt_start.c",
+        "stack_protector.c",
+        "string.c",
+        "stdlib.c",
+        "stdio.c",
+        "ctype.c",
+        "time.c",
+        "fenv.c",
+        "wchar.c",
+    ]
+    no_ssp_srcs = {"crt_start.c", "stack_protector.c"}
     c_objs = []
     for name in libc_srcs:
         src = os.path.join(RUNTIME_DIR, "src", name)
         obj = os.path.join(obj_c, name[:-2] + ".o")
-        cmd = [CLANG] + common_c_flags + ["-Wall", "-Werror", "-c", src]
+        extra_flags = ["-fno-stack-protector"] if name in no_ssp_srcs else []
+        cmd = [CLANG] + common_c_flags + extra_flags + ["-Wall", "-Werror", "-c", src]
         compile_jobs.append(
             make_compile_job(cmd, obj, max(clang_c_base_mt, mtime_ns(src)), "clang_c", src)
         )

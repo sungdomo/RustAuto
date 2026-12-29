@@ -60,6 +60,8 @@ public:
     return true;
   }
 
+  bool useLoadStackGuardNode(const Module &) const override { return false; }
+
   AtomicExpansionKind
   shouldExpandAtomicRMWInIR(AtomicRMWInst *RMW) const override;
 
