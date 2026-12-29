@@ -403,7 +403,8 @@ PYTHON_HOST_TEST_SUITES := \
 	tests/test_release_packaging.py \
 	tests/test_ccrh_multilib_config.py \
 	tests/test_check_docs.py \
-	tests/test_gen_bsp_linker_scripts.py
+	tests/test_gen_bsp_linker_scripts.py \
+	tests/test_clang_tidy_report.py
 
 PYTHON_HOST_TEST_TARGETS := $(addprefix test-python-host-,$(PYTHON_HOST_TEST_SUITES))
 .PHONY: $(PYTHON_HOST_TEST_TARGETS)

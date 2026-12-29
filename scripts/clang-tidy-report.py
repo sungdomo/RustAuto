@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -35,6 +36,19 @@ NOLINT_RE = re.compile(
 )
 
 SERIAL_FALLBACK_FLAGS = frozenset({"fix", "fix-errors", "fix-notes", "export-fixes"})
+
+LIST_CHECKS_FORWARD_FLAGS = frozenset({"checks", "config", "config-file", "load"})
+
+INCLUDE_RE = re.compile(r'^\s*#\s*include\s*(?P<delim>["<])(?P<path>[^">]+)[">]')
+
+SYSTEM_HEADER_PREFIXES = (
+    "/usr/include",
+    "/usr/local/include",
+    "/usr/lib",
+    "/lib",
+    "/Library/Developer",
+    "/System/Library",
+)
 
 MISRA_BOUNDARY_NOTICE = (
     "Upstream LLVM clang-tidy provides partial overlap with MISRA C:2012 only. "
@@ -135,6 +149,8 @@ def _build_command(args: argparse.Namespace, sources: list[str]) -> list[str]:
         cmd.extend(["-p", args.build_dir])
     if args.config_file:
         cmd.append(f"--config-file={args.config_file}")
+    if getattr(args, "checks", None):
+        cmd.append(f"--checks={args.checks}")
     if args.header_filter is not None:
         cmd.append(f"--header-filter={args.header_filter}")
     if args.warnings_as_errors is not None:
@@ -145,6 +161,140 @@ def _build_command(args: argparse.Namespace, sources: list[str]) -> list[str]:
         cmd.append("--")
         cmd.extend(args.compiler_arg)
     return cmd
+
+
+def _extract_list_checks_extra_args(extra_args: list[str]) -> list[str]:
+    """Extract configuration-affecting flags from extra_arg for --list-checks."""
+    forwarded: list[str] = []
+    i = 0
+    while i < len(extra_args):
+        arg = extra_args[i]
+        if arg.startswith("--"):
+            body = arg[2:]
+        elif arg.startswith("-"):
+            body = arg[1:]
+        else:
+            i += 1
+            continue
+        if "=" in body:
+            flag_name = body.split("=", 1)[0]
+            if flag_name in LIST_CHECKS_FORWARD_FLAGS:
+                forwarded.append(arg)
+            i += 1
+        else:
+            if body in LIST_CHECKS_FORWARD_FLAGS:
+                forwarded.append(arg)
+                if i + 1 < len(extra_args):
+                    forwarded.append(extra_args[i + 1])
+                    i += 2
+                    continue
+            i += 1
+    return forwarded
+
+
+def _has_explicit_config_override(args: argparse.Namespace) -> bool:
+    if args.config_file:
+        return True
+    for arg in args.extra_arg:
+        body = arg[2:] if arg.startswith("--") else (arg[1:] if arg.startswith("-") else "")
+        flag_name = body.split("=", 1)[0]
+        if flag_name in {"config", "config-file"}:
+            return True
+    return False
+
+
+def _build_list_checks_command(
+    args: argparse.Namespace,
+    sample_source: str | None = None,
+) -> list[str]:
+    cmd = [args.clang_tidy]
+    if args.build_dir:
+        cmd.extend(["-p", args.build_dir])
+    if args.config_file:
+        cmd.append(f"--config-file={args.config_file}")
+    if getattr(args, "checks", None):
+        cmd.append(f"--checks={args.checks}")
+    cmd.extend(_extract_list_checks_extra_args(args.extra_arg))
+    cmd.append("--list-checks")
+    if sample_source is not None:
+        cmd.append(sample_source)
+        if not args.build_dir:
+            cmd.append("--")
+            cmd.extend(args.compiler_arg)
+    return cmd
+
+
+def parse_list_checks_output(output: str) -> set[str]:
+    """Parse `clang-tidy --list-checks` stdout into a set of enabled check names."""
+    enabled: set[str] = set()
+    in_section = False
+    for raw_line in output.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped.lower().startswith("enabled checks:"):
+            in_section = True
+            continue
+        if in_section:
+            enabled.add(stripped)
+    return enabled
+
+
+def query_enabled_checks(
+    args: argparse.Namespace,
+    sources: list[str],
+) -> set[str]:
+    """Query `clang-tidy --list-checks` once per unique active configuration.
+
+    When multiple distinct configurations exist (e.g. sources in different directories
+    without an explicit --config-file), returns the intersection of enabled checks so
+    compliance reporting fails closed for any check not enabled across all sources.
+    """
+    extra_cfg = tuple(_extract_list_checks_extra_args(args.extra_arg))
+    explicit_cfg = _has_explicit_config_override(args)
+    checks_opt = getattr(args, "checks", None)
+
+    unique_queries: list[tuple[tuple[object, ...], str | None]] = []
+    seen_keys: set[tuple[object, ...]] = set()
+    if explicit_cfg or not sources:
+        key = (args.clang_tidy, args.build_dir, args.config_file, checks_opt, extra_cfg, None)
+        seen_keys.add(key)
+        unique_queries.append((key, None))
+    else:
+        for src in sources:
+            src_dir = str(Path(src).resolve().parent)
+            key = (args.clang_tidy, args.build_dir, args.config_file, checks_opt, extra_cfg, src_dir)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                unique_queries.append((key, src))
+
+    enabled_intersection: set[str] | None = None
+    for _key, sample_source in unique_queries:
+        cmd = _build_list_checks_command(args, sample_source=sample_source)
+        proc = _run_subprocess(cmd)
+        combined = f"{proc.stdout}\n{proc.stderr}"
+        if proc.returncode != 0:
+            if "no checks enabled" in combined.lower():
+                current_enabled: set[str] = set()
+            else:
+                detail = (proc.stderr or proc.stdout).strip()
+                raise RuntimeError(
+                    f"clang-tidy --list-checks failed (exit {proc.returncode}): {detail}"
+                )
+        else:
+            if "enabled checks:" not in proc.stdout.lower():
+                detail = (proc.stderr or proc.stdout).strip()
+                raise RuntimeError(
+                    f"unexpected output from clang-tidy --list-checks (missing 'Enabled checks:' header): {detail}"
+                )
+            current_enabled = parse_list_checks_output(proc.stdout)
+
+        if enabled_intersection is None:
+            enabled_intersection = current_enabled
+        else:
+            enabled_intersection &= current_enabled
+
+    return enabled_intersection if enabled_intersection is not None else set()
 
 
 def _run_subprocess(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -180,14 +330,37 @@ def discover_suppressions_path(config_file: str | None = None) -> Path | None:
     return None
 
 
+def _load_json_dict(path: Path, label: str) -> dict[str, object]:
+    """Read and validate a JSON object file, raising descriptive errors on failure."""
+    if not path.is_file():
+        raise FileNotFoundError(f"{label} not found: {path}")
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"Failed to read {label} '{path}': {exc}") from exc
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Failed to parse {label} '{path}': {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid {label} '{path}': expected a JSON object")
+    return data
+
+
 def load_taxonomy_catalog(
     path: str | Path | None = None,
     config_file: str | None = None,
 ) -> dict[str, object]:
-    """Load the versioned rule-taxonomy JSON catalog."""
-    resolved: Path | None = Path(path) if path else discover_taxonomy_path(config_file)
+    """Load the versioned rule-taxonomy JSON catalog.
+
+    Raises FileNotFoundError or ValueError when an explicit path is missing or invalid.
+    Falls back to an empty schema only when path is omitted and auto-discovery finds nothing.
+    """
+    if path is not None:
+        return _load_json_dict(Path(path), "taxonomy catalog")
+    resolved = discover_taxonomy_path(config_file)
     if resolved is not None and resolved.is_file():
-        return json.loads(resolved.read_text(encoding="utf-8"))
+        return _load_json_dict(resolved, "taxonomy catalog")
     return {
         "schema_version": "1.0.0",
         "taxonomies": [],
@@ -200,10 +373,16 @@ def load_suppression_manifest(
     path: str | Path | None = None,
     config_file: str | None = None,
 ) -> dict[str, object]:
-    """Load a preset suppression manifest JSON if present."""
-    resolved: Path | None = Path(path) if path else discover_suppressions_path(config_file)
+    """Load a preset suppression manifest JSON if present.
+
+    Raises FileNotFoundError or ValueError when an explicit path is missing or invalid.
+    Falls back to an empty schema only when path is omitted and auto-discovery finds nothing.
+    """
+    if path is not None:
+        return _load_json_dict(Path(path), "suppression manifest")
+    resolved = discover_suppressions_path(config_file)
     if resolved is not None and resolved.is_file():
-        return json.loads(resolved.read_text(encoding="utf-8"))
+        return _load_json_dict(resolved, "suppression manifest")
     return {
         "schema_version": "1.0.0",
         "preset": None,
@@ -370,18 +549,359 @@ def scan_nolint_text(source_text: str, file_label: str) -> list[dict[str, object
     return entries
 
 
-def scan_nolint_sources(files: list[str | Path]) -> list[dict[str, object]]:
-    """Scan existing source files in deterministic order for inline NOLINT directives."""
+def _extract_include_dirs(
+    flags: list[str],
+    base_dir: Path | None = None,
+) -> tuple[list[Path], list[Path]]:
+    """Extract (project_include_dirs, system_include_dirs) from compiler flags."""
+    project_dirs: list[Path] = []
+    system_dirs: list[Path] = []
+
+    def _resolve_dir(raw: str) -> Path:
+        p = Path(raw)
+        if not p.is_absolute() and base_dir is not None:
+            p = base_dir / p
+        return p.resolve()
+
+    i = 0
+    while i < len(flags):
+        flag = flags[i]
+        if flag in ("-I", "-iquote") and i + 1 < len(flags):
+            project_dirs.append(_resolve_dir(flags[i + 1]))
+            i += 2
+            continue
+        if flag.startswith("-I") and len(flag) > 2:
+            project_dirs.append(_resolve_dir(flag[2:]))
+            i += 1
+            continue
+        if flag.startswith("-iquote") and len(flag) > 7:
+            project_dirs.append(_resolve_dir(flag[7:]))
+            i += 1
+            continue
+        if flag in ("-isystem", "-idirafter") and i + 1 < len(flags):
+            system_dirs.append(_resolve_dir(flags[i + 1]))
+            i += 2
+            continue
+        if flag.startswith("-isystem") and len(flag) > 8:
+            system_dirs.append(_resolve_dir(flag[8:]))
+            i += 1
+            continue
+        i += 1
+    return project_dirs, system_dirs
+
+
+def _is_system_header(header_path: Path, system_dirs: list[Path]) -> bool:
+    resolved = header_path.resolve()
+    resolved_str = str(resolved)
+    for prefix in SYSTEM_HEADER_PREFIXES:
+        if resolved_str == prefix or resolved_str.startswith(prefix + "/"):
+            return True
+    for sys_dir in system_dirs:
+        try:
+            resolved.relative_to(sys_dir)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def _config_requests_system_headers(
+    config_file: str | None = None,
+    extra_args: list[str] | None = None,
+) -> bool:
+    """Return True if --system-headers is passed or SystemHeaders: true is set in config."""
+    for arg in extra_args or []:
+        if arg in ("--system-headers", "-system-headers", "--system-headers=true", "-system-headers=true"):
+            return True
+    if config_file:
+        cfg_path = Path(config_file)
+        if cfg_path.is_file():
+            try:
+                for line in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if re.match(r"^\s*SystemHeaders\s*:\s*true\b", line, re.IGNORECASE):
+                        return True
+            except OSError:
+                pass
+    return False
+
+
+def _load_compile_commands_index(build_dir: str | None) -> dict[Path, tuple[Path, list[str]]]:
+    """Load compile_commands.json mapped by resolved source path -> (directory, argv)."""
+    if not build_dir:
+        return {}
+    db_path = Path(build_dir) / "compile_commands.json"
+    if not db_path.is_file():
+        return {}
+    try:
+        entries = json.loads(db_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(entries, list):
+        return {}
+
+    index: dict[Path, tuple[Path, list[str]]] = {}
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        raw_dir = item.get("directory")
+        raw_file = item.get("file")
+        if not isinstance(raw_dir, str) or not isinstance(raw_file, str):
+            continue
+        base_dir = Path(raw_dir)
+        file_path = Path(raw_file)
+        if not file_path.is_absolute():
+            file_path = base_dir / file_path
+        argv: list[str] = []
+        if isinstance(item.get("arguments"), list):
+            argv = [str(a) for a in item["arguments"]]
+        elif isinstance(item.get("command"), str):
+            try:
+                argv = shlex.split(item["command"])
+            except ValueError:
+                argv = []
+        if argv:
+            index[file_path.resolve()] = (base_dir, argv)
+    return index
+
+
+def _parse_make_deps(dep_output: str, base_dir: Path) -> list[Path]:
+    """Parse compiler -MM/-M Makefile dependency output into resolved file paths."""
+    unwrapped = dep_output.replace("\\\r\n", " ").replace("\\\n", " ")
+    colon_idx = unwrapped.find(":")
+    if colon_idx == -1:
+        return []
+    rhs = unwrapped[colon_idx + 1 :]
+    tokens: list[str] = []
+    cur: list[str] = []
+    i = 0
+    while i < len(rhs):
+        ch = rhs[i]
+        if ch == "\\" and i + 1 < len(rhs) and rhs[i + 1] in (" ", "\t", "#", "$"):
+            cur.append(rhs[i + 1])
+            i += 2
+            continue
+        if ch.isspace():
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    if cur:
+        tokens.append("".join(cur))
+
+    paths: list[Path] = []
+    for tok in tokens:
+        p = Path(tok)
+        if not p.is_absolute():
+            p = base_dir / p
+        if p.is_file():
+            paths.append(p.resolve())
+    return paths
+
+
+def _discover_headers_via_compiler(
+    source_path: Path,
+    base_dir: Path,
+    compile_argv: list[str],
+    include_system_headers: bool,
+) -> list[Path]:
+    """Run compiler -MM/-M to discover included headers for a translation unit."""
+    if not compile_argv:
+        return []
+    filtered: list[str] = [compile_argv[0]]
+    skip_next = False
+    for tok in compile_argv[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in ("-o", "-MF", "-MT", "-MQ"):
+            skip_next = True
+            continue
+        if tok in ("-c", "-MD", "-MMD", "-MP", "-M", "-MM") or tok.startswith(("-o", "-MF", "-MT", "-MQ")):
+            continue
+        filtered.append(tok)
+    filtered.append("-M" if include_system_headers else "-MM")
+    try:
+        proc = subprocess.run(
+            filtered,
+            cwd=str(base_dir),
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    resolved_src = source_path.resolve()
+    return [p for p in _parse_make_deps(proc.stdout, base_dir) if p != resolved_src]
+
+
+def _discover_headers_via_includes(
+    start_file: Path,
+    project_dirs: list[Path],
+    system_dirs: list[Path],
+    include_system_headers: bool,
+) -> list[Path]:
+    """Recursively discover included headers by scanning #include directives."""
+    discovered: list[Path] = []
+    visited: set[Path] = {start_file.resolve()}
+    queue: list[Path] = [start_file.resolve()]
+
+    while queue:
+        current = queue.pop(0)
+        try:
+            text = current.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            match = INCLUDE_RE.match(line)
+            if not match:
+                continue
+            delim = match.group("delim")
+            inc_rel = match.group("path").strip()
+            if not inc_rel:
+                continue
+
+            search_dirs: list[Path] = []
+            if delim == '"':
+                search_dirs.append(current.parent)
+            search_dirs.extend(project_dirs)
+            if include_system_headers:
+                search_dirs.extend(system_dirs)
+
+            found: Path | None = None
+            inc_path = Path(inc_rel)
+            if inc_path.is_absolute():
+                if inc_path.is_file():
+                    found = inc_path.resolve()
+            else:
+                for sdir in search_dirs:
+                    cand = sdir / inc_rel
+                    if cand.is_file():
+                        found = cand.resolve()
+                        break
+
+            if found is None or found in visited:
+                continue
+            if not include_system_headers and _is_system_header(found, system_dirs):
+                continue
+            visited.add(found)
+            discovered.append(found)
+            queue.append(found)
+
+    return discovered
+
+
+def discover_project_headers(
+    sources: list[str | Path],
+    *,
+    build_dir: str | None = None,
+    compiler_args: list[str] | None = None,
+    header_filter: str | None = None,
+    include_system_headers: bool = False,
+) -> list[str]:
+    """Discover project headers referenced by sources via compiler deps or #include scanning."""
+    compile_index = _load_compile_commands_index(build_dir)
+    cli_project_dirs, cli_system_dirs = _extract_include_dirs(list(compiler_args or []))
+
+    header_regex: re.Pattern[str] | None = None
+    if header_filter:
+        try:
+            header_regex = re.compile(header_filter)
+        except re.error as exc:
+            raise ValueError(f"Invalid --header-filter regex {header_filter!r}: {exc}") from exc
+
+    source_resolved: set[Path] = set()
+    for raw_src in sources:
+        p = Path(raw_src)
+        if p.is_file():
+            source_resolved.add(p.resolve())
+
+    discovered_ordered: list[str] = []
+    seen_headers: set[Path] = set()
+
+    for raw_src in sources:
+        src_path = Path(raw_src)
+        if not src_path.is_file():
+            continue
+        resolved_src = src_path.resolve()
+        proj_dirs = list(cli_project_dirs)
+        sys_dirs = list(cli_system_dirs)
+        candidates: list[Path] = []
+
+        if resolved_src in compile_index:
+            base_dir, argv = compile_index[resolved_src]
+            db_proj_dirs, db_sys_dirs = _extract_include_dirs(argv[1:], base_dir=base_dir)
+            proj_dirs.extend(db_proj_dirs)
+            sys_dirs.extend(db_sys_dirs)
+            candidates.extend(
+                _discover_headers_via_compiler(
+                    resolved_src,
+                    base_dir,
+                    argv,
+                    include_system_headers=include_system_headers,
+                )
+            )
+
+        candidates.extend(
+            _discover_headers_via_includes(
+                resolved_src,
+                proj_dirs,
+                sys_dirs,
+                include_system_headers=include_system_headers,
+            )
+        )
+
+        for hdr in candidates:
+            if hdr in seen_headers or hdr in source_resolved:
+                continue
+            if not include_system_headers and _is_system_header(hdr, sys_dirs):
+                continue
+            hdr_str = str(hdr)
+            if header_regex is not None and not header_regex.search(hdr_str):
+                continue
+            seen_headers.add(hdr)
+            discovered_ordered.append(hdr_str)
+
+    return discovered_ordered
+
+
+def scan_nolint_sources(
+    files: list[str | Path],
+    *,
+    build_dir: str | None = None,
+    compiler_args: list[str] | None = None,
+    header_filter: str | None = None,
+    include_system_headers: bool = False,
+    discover_headers: bool = True,
+) -> list[dict[str, object]]:
+    """Scan existing source files and referenced project headers for inline NOLINT directives."""
+    scan_list: list[str | Path] = list(files)
+    if discover_headers:
+        discovered_headers = discover_project_headers(
+            scan_list,
+            build_dir=build_dir,
+            compiler_args=compiler_args,
+            header_filter=header_filter,
+            include_system_headers=include_system_headers,
+        )
+        scan_list.extend(discovered_headers)
+
     all_entries: list[dict[str, object]] = []
     seen_files: set[str] = set()
-    for raw_file in files:
-        file_str = str(raw_file)
-        if file_str in seen_files:
-            continue
-        seen_files.add(file_str)
-        path = Path(file_str)
+    for raw_file in scan_list:
+        path = Path(str(raw_file))
         if not path.is_file():
             continue
+        dedup_key = str(path.resolve())
+        if dedup_key in seen_files:
+            continue
+        seen_files.add(dedup_key)
+        file_str = str(raw_file)
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -583,6 +1103,14 @@ def _check_matches_pattern(check_id: str, pattern: str) -> bool:
     return fnmatch.fnmatchcase(check_id, pattern)
 
 
+def _has_parse_or_tool_error(records: list[dict[str, object]]) -> bool:
+    """Return True if parsed diagnostics include a clang compiler/parse error."""
+    for rec in records:
+        if str(rec.get("level", "")) == "error" and str(rec.get("rule_id", "")).startswith("clang-diagnostic"):
+            return True
+    return False
+
+
 def build_compliance_matrix(
     records: list[dict[str, object]],
     taxonomy_catalog: dict[str, object],
@@ -590,6 +1118,8 @@ def build_compliance_matrix(
     nolint_entries: list[dict[str, object]] | None = None,
     config_file: str | None = None,
     sources: list[str] | None = None,
+    enabled_checks: set[str] | frozenset[str] | None = None,
+    analysis_error: bool = False,
 ) -> dict[str, object]:
     """Build a per-rule ISO 26262-6 compliance matrix across all cataloged standards."""
     manifest = suppression_manifest or {}
@@ -597,6 +1127,8 @@ def build_compliance_matrix(
     if not isinstance(preset_suppressions, list):
         preset_suppressions = []
     nolint_list = list(nolint_entries) if nolint_entries else []
+    active_checks = set(enabled_checks) if enabled_checks is not None else set()
+    effective_analysis_error = bool(analysis_error or _has_parse_or_tool_error(records))
 
     diag_counts_by_check: dict[str, int] = {}
     for rec in records:
@@ -614,8 +1146,11 @@ def build_compliance_matrix(
     overall_summary = {
         "total_rules": 0,
         "pass": 0,
+        "partially_checked": 0,
         "fail": 0,
         "suppressed": 0,
+        "not_checked": 0,
+        "analysis_error": 0,
         "external_analyzer_required": 0,
     }
 
@@ -628,8 +1163,11 @@ def build_compliance_matrix(
             std_counts = {
                 "total_rules": 0,
                 "pass": 0,
+                "partially_checked": 0,
                 "fail": 0,
                 "suppressed": 0,
+                "not_checked": 0,
+                "analysis_error": 0,
                 "external_analyzer_required": 0,
             }
             raw_taxa = tax.get("taxa", [])
@@ -648,9 +1186,11 @@ def build_compliance_matrix(
 
                     if coverage == "external_analyzer_required" or not mapped_checks:
                         status = "external_analyzer_required"
+                        enabled_mapped: list[str] = []
                         diag_count = 0
                         supp_count = 0
                     else:
+                        enabled_mapped = [c for c in mapped_checks if c in active_checks]
                         diag_count = sum(diag_counts_by_check.get(c, 0) for c in mapped_checks)
                         preset_hits = sum(
                             1
@@ -661,15 +1201,23 @@ def build_compliance_matrix(
                         for entry in nolint_list:
                             entry_checks = entry.get("checks", [])
                             if isinstance(entry_checks, list) and any(
-                                str(ec) != "*" and any(_check_matches_pattern(c, str(ec)) for c in mapped_checks)
+                                any(_check_matches_pattern(c, str(ec)) for c in mapped_checks)
                                 for ec in entry_checks
                             ):
                                 inline_hits += 1
-                        supp_count = preset_hits + inline_hits
+                        supp_count = preset_hits + (inline_hits if enabled_mapped else 0)
                         if diag_count > 0:
                             status = "fail"
-                        elif supp_count > 0:
+                        elif effective_analysis_error:
+                            status = "analysis_error"
+                        elif preset_hits > 0:
                             status = "suppressed"
+                        elif not enabled_mapped:
+                            status = "not_checked"
+                        elif inline_hits > 0:
+                            status = "suppressed"
+                        elif len(enabled_mapped) < len(mapped_checks):
+                            status = "partially_checked"
                         else:
                             status = "pass"
 
@@ -681,6 +1229,7 @@ def build_compliance_matrix(
                         "coverage": coverage,
                         "status": status,
                         "mapped_checks": mapped_checks,
+                        "enabled_checks": enabled_mapped,
                         "diagnostic_count": diag_count,
                         "suppression_count": supp_count,
                         "notes": notes,
@@ -699,6 +1248,8 @@ def build_compliance_matrix(
         "config_file": config_file,
         "preset": manifest.get("preset"),
         "sources": list(sources) if sources else [],
+        "analysis_error": effective_analysis_error,
+        "enabled_checks_count": len(active_checks),
         "misra_c_2012_boundary_notice": MISRA_BOUNDARY_NOTICE,
         "summary": overall_summary,
         "standards": standards_summary,
@@ -717,8 +1268,8 @@ def format_compliance_matrix_markdown(matrix: dict[str, object]) -> str:
         "",
         "## Standard Summary",
         "",
-        "| Standard | Total Rules | Pass | Fail | Suppressed | External Analyzer Required |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: |",
+        "| Standard | Total Rules | Pass | Partially Checked | Fail | Suppressed | Not Checked | Analysis Error | External Analyzer Required |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     standards = matrix.get("standards", {})
     if isinstance(standards, dict):
@@ -726,16 +1277,19 @@ def format_compliance_matrix_markdown(matrix: dict[str, object]) -> str:
             if not isinstance(counts, dict):
                 continue
             lines.append(
-                f"| `{std_name}` | {counts['total_rules']} | {counts['pass']} | "
-                f"{counts['fail']} | {counts['suppressed']} | {counts['external_analyzer_required']} |"
+                f"| `{std_name}` | {counts.get('total_rules', 0)} | {counts.get('pass', 0)} | "
+                f"{counts.get('partially_checked', 0)} | {counts.get('fail', 0)} | "
+                f"{counts.get('suppressed', 0)} | {counts.get('not_checked', 0)} | "
+                f"{counts.get('analysis_error', 0)} | {counts.get('external_analyzer_required', 0)} |"
             )
 
     summary = matrix.get("summary", {})
     if isinstance(summary, dict):
         lines.append(
             f"| **Total** | **{summary.get('total_rules', 0)}** | **{summary.get('pass', 0)}** | "
-            f"**{summary.get('fail', 0)}** | **{summary.get('suppressed', 0)}** | "
-            f"**{summary.get('external_analyzer_required', 0)}** |"
+            f"**{summary.get('partially_checked', 0)}** | **{summary.get('fail', 0)}** | "
+            f"**{summary.get('suppressed', 0)}** | **{summary.get('not_checked', 0)}** | "
+            f"**{summary.get('analysis_error', 0)}** | **{summary.get('external_analyzer_required', 0)}** |"
         )
 
     lines.extend(
@@ -776,6 +1330,7 @@ def format_compliance_matrix_csv(matrix: dict[str, object]) -> str:
             "diagnostic_count",
             "suppression_count",
             "mapped_checks",
+            "enabled_checks",
             "notes",
         ]
     )
@@ -795,6 +1350,7 @@ def format_compliance_matrix_csv(matrix: dict[str, object]) -> str:
                     row["diagnostic_count"],
                     row["suppression_count"],
                     ";".join(str(c) for c in row.get("mapped_checks", [])),
+                    ";".join(str(c) for c in row.get("enabled_checks", [])),
                     row["notes"],
                 ]
             )
@@ -886,6 +1442,20 @@ log_path = os.environ.get("FAKE_TIDY_LOG")
 if log_path:
     with open(log_path, "a", encoding="utf-8") as fh:
         fh.write(" ".join(args) + "\\n")
+
+if "--list-checks" in args:
+    checks_env = os.environ.get(
+        "FAKE_TIDY_CHECKS",
+        "bugprone-narrowing-conversions,cert-err33-c,cert-err58-cpp",
+    )
+    checks = [c.strip() for c in checks_env.split(",") if c.strip()]
+    if not checks:
+        print("No checks enabled.", file=sys.stderr)
+        sys.exit(1)
+    print("Enabled checks:")
+    for chk in checks:
+        print(f"    {chk}")
+    sys.exit(0)
 
 sources = [a for a in args if a.endswith((".c", ".cpp"))]
 delays = {"first.cpp": 0.12, "second.cpp": 0.05, "third.cpp": 0.0}
@@ -1273,6 +1843,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--clang-tidy", default="clang-tidy", help="Path to clang-tidy executable.")
     parser.add_argument("-p", "--build-dir", dest="build_dir", help="Path to build directory with compile_commands.json.")
     parser.add_argument("--config-file", help="Path to .clang-tidy configuration file.")
+    parser.add_argument("--checks", help="Check filter expression forwarded to clang-tidy --checks=...")
     parser.add_argument("--header-filter", help="Regex matching headers to report diagnostics from.")
     parser.add_argument("--warnings-as-errors", help="Value passed to clang-tidy --warnings-as-errors=...")
     parser.add_argument(
@@ -1338,6 +1909,29 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: no source files provided to clang-tidy-report.py.", file=sys.stderr)
         return 2
 
+    needs_compliance = any(
+        (
+            args.sarif,
+            args.compliance_matrix,
+            args.compliance_matrix_md,
+            args.compliance_matrix_csv,
+            args.deviation_register,
+            args.strict_deviations,
+        )
+    )
+    needs_matrix = bool(args.compliance_matrix or args.compliance_matrix_md or args.compliance_matrix_csv)
+
+    catalog: dict[str, object] | None = None
+    suppression_manifest: dict[str, object] | None = None
+    try:
+        if args.taxonomy is not None or needs_compliance:
+            catalog = load_taxonomy_catalog(args.taxonomy, args.config_file)
+        if args.suppressions is not None or needs_compliance:
+            suppression_manifest = load_suppression_manifest(args.suppressions, args.config_file)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
     effective_jobs = resolve_worker_count(args.jobs)
     use_parallel = (
         effective_jobs > 1
@@ -1375,28 +1969,35 @@ def main(argv: list[str] | None = None) -> int:
         text_path.parent.mkdir(parents=True, exist_ok=True)
         text_path.write_text(combined, encoding="utf-8")
 
-    needs_compliance = any(
-        (
-            args.sarif,
-            args.compliance_matrix,
-            args.compliance_matrix_md,
-            args.compliance_matrix_csv,
-            args.deviation_register,
-            args.strict_deviations,
-        )
-    )
+    first_nonzero_rc = 0
+    for proc in results:
+        if proc.returncode != 0:
+            first_nonzero_rc = proc.returncode
+            break
 
     missing_rationale_entries: list[dict[str, object]] = []
-    if needs_compliance:
+    if needs_compliance and (first_nonzero_rc == 0 or args.sarif):
+        assert catalog is not None and suppression_manifest is not None
         records = parse_diagnostics(combined)
-        catalog = load_taxonomy_catalog(args.taxonomy, args.config_file)
-        suppression_manifest = load_suppression_manifest(args.suppressions, args.config_file)
+        include_system_headers = _config_requests_system_headers(args.config_file, args.extra_arg)
         scan_files: list[str] = list(args.sources)
         for rec in records:
             rec_file = str(rec["file"])
             if rec_file not in scan_files:
                 scan_files.append(rec_file)
-        nolint_entries = scan_nolint_sources(scan_files)
+        try:
+            nolint_entries = scan_nolint_sources(
+                scan_files,
+                build_dir=args.build_dir,
+                compiler_args=args.compiler_arg,
+                header_filter=args.header_filter,
+                include_system_headers=include_system_headers,
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            if first_nonzero_rc == 0:
+                return 2
+            nolint_entries = []
         missing_rationale_entries = [e for e in nolint_entries if not e.get("has_rationale")]
 
         if args.sarif:
@@ -1409,7 +2010,23 @@ def main(argv: list[str] | None = None) -> int:
             sarif_path.parent.mkdir(parents=True, exist_ok=True)
             sarif_path.write_text(json.dumps(sarif_doc, indent=2) + "\n", encoding="utf-8")
 
-        if args.compliance_matrix or args.compliance_matrix_md or args.compliance_matrix_csv:
+    if first_nonzero_rc != 0:
+        if needs_matrix or args.deviation_register:
+            print(
+                f"ERROR: clang-tidy exited with status {first_nonzero_rc}; "
+                "refusing to write compliance matrix or deviation register artifacts.",
+                file=sys.stderr,
+            )
+        return first_nonzero_rc
+
+    if needs_compliance:
+        assert catalog is not None and suppression_manifest is not None
+        if needs_matrix:
+            try:
+                enabled_checks = query_enabled_checks(args, args.sources)
+            except (OSError, RuntimeError) as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 1
             matrix = build_compliance_matrix(
                 records,
                 catalog,
@@ -1417,6 +2034,7 @@ def main(argv: list[str] | None = None) -> int:
                 nolint_entries=nolint_entries,
                 config_file=args.config_file,
                 sources=args.sources,
+                enabled_checks=enabled_checks,
             )
             if args.compliance_matrix:
                 mat_path = Path(args.compliance_matrix)
@@ -1451,13 +2069,8 @@ def main(argv: list[str] | None = None) -> int:
                 "lacks a rationale comment (--strict-deviations).",
                 file=sys.stderr,
             )
-
-    for proc in results:
-        if proc.returncode != 0:
-            return proc.returncode
-
-    if args.strict_deviations and missing_rationale_entries:
         return 1
+
     return 0
 
 

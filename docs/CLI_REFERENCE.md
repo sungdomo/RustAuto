@@ -589,6 +589,7 @@ python3 scripts/clang-tidy-report.py --self-test
 | `--clang-tidy <path>` | Path to `clang-tidy` executable (default: `clang-tidy`) |
 | `-p`, `--build-dir <dir>` | Path to build directory containing `compile_commands.json` |
 | `--config-file <path>` | Path to `.clang-tidy` configuration file |
+| `--checks <filter>` | Check filter expression forwarded to `clang-tidy --checks=<filter>` |
 | `--header-filter <regex>` | Regex matching headers to report diagnostics from |
 | `--warnings-as-errors <val>` | Value forwarded to `clang-tidy --warnings-as-errors=<val>` |
 | `-j`, `--jobs <N>` | Number of parallel `clang-tidy` workers (`0` = auto CPU count, `1` = serial; automatically falls back to serial when `--fix`/`--export-fixes` is passed via `--extra-arg`) |
