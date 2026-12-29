@@ -23,7 +23,12 @@ SECTIONS
   .vectortable 0x00000000 : ALIGN(512)
   {
     KEEP(*(.vectortable))
-    KEEP(*(.eiint_table))
+  } > CFLASH
+
+  .eiint_table : ALIGN(512)
+  {
+    __EIINT_TABLE = .;
+    KEEP(*(.eiint_table .eiint_table.*))
   } > CFLASH
 
   .text : ALIGN(4)
@@ -99,7 +104,7 @@ SECTIONS
     PROVIDE(___stop___llvm_prf_data = .);
   } > CFLASH
 
-  __llvm_prf_cnts : ALIGN(8)
+  __llvm_prf_cnts (NOLOAD) : ALIGN(8)
   {
     PROVIDE(__start___llvm_prf_cnts = .);
     PROVIDE(___start___llvm_prf_cnts = .);
@@ -108,7 +113,7 @@ SECTIONS
     PROVIDE(___stop___llvm_prf_cnts = .);
   } > LOCAL_RAM
 
-  __llvm_prf_bits : ALIGN(8)
+  __llvm_prf_bits (NOLOAD) : ALIGN(8)
   {
     PROVIDE(__start___llvm_prf_bits = .);
     PROVIDE(___start___llvm_prf_bits = .);

@@ -2,6 +2,7 @@
  *
  * Included by:
  *   - bsp/rh850-u2x/start.s
+ *   - bsp/rh850-u2x/start_ram.s
  *   - runtime/c/crt/rh850_crt0.s
  */
 
@@ -58,7 +59,8 @@
 	ldsr r0, 29, 0		/* FEWR */
 	mov _reset_vector, r6
 	ldsr r6, 3, 1		/* EBASE */
-	ldsr r0, 4, 1		/* INTBP */
+	mov __EIINT_TABLE, r6
+	ldsr r6, 4, 1		/* INTBP */
 	ldsr r0, 6, 2		/* MEA */
 	ldsr r0, 8, 2		/* MEI */
 	ldsr r0, 18, 2		/* RBIP */

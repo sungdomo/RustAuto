@@ -1,3 +1,9 @@
+/* GENERATED FILE -- DO NOT EDIT DIRECTLY.
+ * Template:   bsp/common/ld/rh850-ram-hil.x.in
+ * Parameters: bsp/common/ld/targets.json
+ * Regenerate: python3 scripts/gen-bsp-linker-scripts.py
+ */
+
 /* RustAuto RAM-only HIL Linker Script for Renesas RH850/U2B24E (PE0 self view)
  * STRICTLY NO CODE FLASH / DATA FLASH OUTPUT: every PT_LOAD segment lives inside
  * CLUSTER_RAM (0xFE000000..0xFE040000) or LOCAL_RAM (0xFDE00000..0xFDE10000).
@@ -22,7 +28,12 @@ SECTIONS
   .vectortable 0xFE000000 : ALIGN(512)
   {
     KEEP(*(.vectortable))
-    KEEP(*(.eiint_table))
+  } > CLUSTER_RAM
+
+  .eiint_table : ALIGN(512)
+  {
+    __EIINT_TABLE = .;
+    KEEP(*(.eiint_table .eiint_table.*))
   } > CLUSTER_RAM
 
   .text : ALIGN(4)

@@ -26,6 +26,11 @@
           "description": "Break on _halt",
           "text": "break _halt",
           "ignoreFailures": true
+        },
+        {
+          "description": "Break on _default_exception_handler",
+          "text": "break _default_exception_handler",
+          "ignoreFailures": true
         }
       ]
     }

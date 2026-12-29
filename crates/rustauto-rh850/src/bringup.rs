@@ -1,7 +1,95 @@
-//! Opt-in Flash startup hook exports wired via Cargo features.
+//! Opt-in Flash startup hook exports and status inspection helpers wired via
+//! Cargo features.
 //!
 //! Each hook overrides the corresponding `.weak` no-op stub in
 //! `bsp/rh850-u2x/start.s` only when its Cargo feature is explicitly enabled.
+
+use core::sync::atomic::{AtomicU8, Ordering};
+
+use crate::clock::ClockError;
+
+/// Recorded outcome of the opt-in Flash startup clock initialization hook
+/// (`_rustauto_clock_init`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockInitStatus {
+    /// `_rustauto_clock_init` has not executed (or `bringup-clock-default` is disabled).
+    NotRun = 0,
+    /// MainOSC/PLL clock configuration succeeded.
+    Ok = 1,
+    /// `MOSCS.MOSCSTAB` did not assert within `timeout_loops`.
+    MoscTimeout = 2,
+    /// `PLLS.PLLSTAB` did not assert within `timeout_loops`.
+    PllTimeout = 3,
+    /// `CKSC_CPUS` did not reflect the requested clock source within `timeout_loops`.
+    ClockSwitchTimeout = 4,
+}
+
+impl ClockInitStatus {
+    /// Convert a [`ClockError`] into its corresponding [`ClockInitStatus`].
+    #[inline(always)]
+    pub const fn from_error(err: ClockError) -> Self {
+        match err {
+            ClockError::MoscTimeout => Self::MoscTimeout,
+            ClockError::PllTimeout => Self::PllTimeout,
+            ClockError::ClockSwitchTimeout => Self::ClockSwitchTimeout,
+        }
+    }
+
+    /// Decode a raw status byte stored in [`CLOCK_INIT_STATUS`].
+    #[inline(always)]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::NotRun,
+            1 => Self::Ok,
+            2 => Self::MoscTimeout,
+            3 => Self::PllTimeout,
+            4 => Self::ClockSwitchTimeout,
+            _ => Self::NotRun,
+        }
+    }
+
+    /// Return the non-zero numeric error code passed to `_rustauto_clock_init_failed`.
+    #[inline(always)]
+    pub const fn as_code(self) -> u32 {
+        self as u8 as u32
+    }
+}
+
+static CLOCK_INIT_STATUS: AtomicU8 = AtomicU8::new(ClockInitStatus::NotRun as u8);
+
+/// Return the recorded outcome of [`_rustauto_clock_init`] (read-only).
+///
+/// Startup error hooks (`_rustauto_clock_init_failed`) and application code can
+/// inspect this status instead of silently continuing on the internal
+/// oscillator.
+#[inline(always)]
+pub fn clock_init_status() -> ClockInitStatus {
+    ClockInitStatus::from_raw(CLOCK_INIT_STATUS.load(Ordering::Acquire))
+}
+
+/// Record the outcome of clock initialization and invoke `on_failure` with the
+/// non-zero status code when `result` is `Err`.
+#[cfg(any(feature = "bringup-clock-default", test))]
+pub(crate) fn record_clock_init_result(
+    result: Result<(), ClockError>,
+    on_failure: unsafe extern "C" fn(u32),
+) -> ClockInitStatus {
+    match result {
+        Ok(()) => {
+            CLOCK_INIT_STATUS.store(ClockInitStatus::Ok as u8, Ordering::Release);
+            ClockInitStatus::Ok
+        }
+        Err(err) => {
+            let status = ClockInitStatus::from_error(err);
+            CLOCK_INIT_STATUS.store(status as u8, Ordering::Release);
+            unsafe {
+                on_failure(status.as_code());
+            }
+            status
+        }
+    }
+}
 
 /// Strong Flash startup hook servicing `WDTA0` during early boot.
 ///
@@ -22,6 +110,9 @@ pub unsafe extern "C" fn _rustauto_watchdog_init() {
 /// Strong Flash startup hook configuring default RH850/U2x MainOSC/PLL clocks.
 ///
 /// Enabled via the `bringup-clock-default` (or `bringup-flash`) Cargo feature.
+/// Records the initialization status in [`clock_init_status`] and invokes the
+/// overridable weak `_rustauto_clock_init_failed(error_code)` hook on error
+/// instead of silently continuing on the internal oscillator.
 ///
 /// # Safety
 /// Invoked automatically by `bsp/rh850-u2x/start.s` on PE0 after
@@ -30,8 +121,13 @@ pub unsafe extern "C" fn _rustauto_watchdog_init() {
 #[cfg(feature = "bringup-clock-default")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _rustauto_clock_init() {
-    let _ =
+    unsafe extern "C" {
+        fn _rustauto_clock_init_failed(error_code: u32);
+    }
+
+    let res =
         unsafe { crate::clock::configure_basic_clocks(&crate::clock::ClockConfig::DEFAULT_PLL) };
+    record_clock_init_result(res, _rustauto_clock_init_failed);
 }
 
 /// Strong Flash startup hook releasing selected secondary PEs (`PE1..PE3`).

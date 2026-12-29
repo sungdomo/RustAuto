@@ -4,6 +4,22 @@
 //! servicing APIs directly without enabling the opt-in
 //! `bringup-disable-watchdog` Cargo feature.
 
+/// Clamp a raw secondary-core identifier to the valid AURIX secondary-core
+/// range (`1..=5`).
+///
+/// Guarantees that secondary-core watchdog helpers never panic on an
+/// out-of-range index and never target `CPU0`.
+#[inline(always)]
+pub const fn clamp_secondary_core_id(core_id: u32) -> u8 {
+    if core_id < 1 {
+        1
+    } else if core_id > 5 {
+        5
+    } else {
+        core_id as u8
+    }
+}
+
 /// AURIX TC3xx SCU CPU and Safety Watchdog helpers.
 pub mod tc3xx {
     use core::ptr::{read_volatile, write_volatile};
@@ -253,5 +269,50 @@ pub mod tc4xx {
     #[inline]
     pub unsafe fn service_security_watchdog(reload: u16) {
         unsafe { service_watchdog(WTU_WDTSEC_CON0, reload) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_secondary_core_id_clamps_to_1_through_5() {
+        assert_eq!(clamp_secondary_core_id(0), 1);
+        assert_eq!(clamp_secondary_core_id(1), 1);
+        assert_eq!(clamp_secondary_core_id(2), 2);
+        assert_eq!(clamp_secondary_core_id(3), 3);
+        assert_eq!(clamp_secondary_core_id(4), 4);
+        assert_eq!(clamp_secondary_core_id(5), 5);
+        assert_eq!(clamp_secondary_core_id(6), 5);
+        assert_eq!(clamp_secondary_core_id(u32::MAX), 5);
+    }
+
+    #[test]
+    fn tc3xx_and_tc4xx_secondary_cpu_wdt_addresses() {
+        for core_id in 1u32..=5 {
+            let cpu = clamp_secondary_core_id(core_id);
+            assert_eq!(
+                tc3xx::cpu_wdtcon1_addr(cpu),
+                tc3xx::SCU_WDTCPU0CON1 + (cpu as usize) * 0x0C
+            );
+            assert_eq!(
+                tc4xx::cpu_wdtcon0_addr(cpu),
+                tc4xx::WTU_WDTCPU0_CON0 + (cpu as usize) * tc4xx::WTU_WDTCPU_STRIDE
+            );
+            assert_eq!(
+                tc4xx::cpu_wdtcon1_addr(cpu),
+                tc4xx::WTU_WDTCPU0_CON1 + (cpu as usize) * tc4xx::WTU_WDTCPU_STRIDE
+            );
+        }
+        // Clamped out-of-range inputs map to valid CPU1/CPU5 addresses without panicking.
+        assert_eq!(
+            tc3xx::cpu_wdtcon1_addr(clamp_secondary_core_id(0)),
+            tc3xx::cpu_wdtcon1_addr(1)
+        );
+        assert_eq!(
+            tc4xx::cpu_wdtcon1_addr(clamp_secondary_core_id(99)),
+            tc4xx::cpu_wdtcon1_addr(5)
+        );
     }
 }

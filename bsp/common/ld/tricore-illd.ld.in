@@ -1,0 +1,543 @@
+{{HEADER_COMMENTS}}
+
+OUTPUT_FORMAT("elf32-tricore")
+OUTPUT_ARCH(tricore)
+ENTRY(_start)
+
+PROVIDE(__CSA0_SIZE    = 8K);  /* Must be a multiple of 64 bytes */
+PROVIDE(__USTACK0_SIZE = 16K);
+PROVIDE(__ISTACK0_SIZE = 4K);
+PROVIDE(__HEAP_SIZE    = 16K);
+
+PROVIDE(__CSA1_SIZE    = 8K);
+PROVIDE(__CSA2_SIZE    = 8K);
+PROVIDE(__CSA3_SIZE    = 8K);
+PROVIDE(__CSA4_SIZE    = 8K);
+PROVIDE(__CSA5_SIZE    = 8K);
+
+PROVIDE(__USTACK1_SIZE = 8K);
+PROVIDE(__USTACK2_SIZE = 8K);
+PROVIDE(__USTACK3_SIZE = 8K);
+PROVIDE(__USTACK4_SIZE = 8K);
+PROVIDE(__USTACK5_SIZE = 8K);
+
+PROVIDE(__ISTACK1_SIZE = 4K);
+PROVIDE(__ISTACK2_SIZE = 4K);
+PROVIDE(__ISTACK3_SIZE = 4K);
+PROVIDE(__ISTACK4_SIZE = 4K);
+PROVIDE(__ISTACK5_SIZE = 4K);
+
+MEMORY
+{
+{{MEMORY_REGIONS}}
+}
+
+SECTIONS
+{
+  {{BMHD_COMMENT}}
+  .bmhd_0 : ALIGN(4)
+  {
+    KEEP(*(.bmhd_0 .boot.bmhd))
+  } > UCB_BMHD0_ORIG
+
+  .bmhd_0_copy : ALIGN(4)
+  {
+    KEEP(*(.bmhd_0_copy))
+  } > UCB_BMHD0_COPY
+
+{{@if has_traptab_comment}}
+  /* Strictly monotonic {{FLASH_REGION}} placement: .traptab_tc0..5 before .inttab_tc0..5 */
+{{@endif}}
+  .traptab_tc0 (0x80000100) : ALIGN(256)
+  {
+    __TRAPTAB_CPU0 = .;
+    KEEP(*(.traptab_tc0 .traptab_tc0.* .traptab))
+  } > {{FLASH_REGION}}
+
+  .traptab_tc1 : ALIGN(256)
+  {
+    KEEP(*(.traptab_tc1 .traptab_tc1.*))
+  } > {{FLASH_REGION}}
+
+  .traptab_tc2 : ALIGN(256)
+  {
+    KEEP(*(.traptab_tc2 .traptab_tc2.*))
+  } > {{FLASH_REGION}}
+
+  .traptab_tc3 : ALIGN(256)
+  {
+    KEEP(*(.traptab_tc3 .traptab_tc3.*))
+  } > {{FLASH_REGION}}
+
+  .traptab_tc4 : ALIGN(256)
+  {
+    KEEP(*(.traptab_tc4 .traptab_tc4.*))
+  } > {{FLASH_REGION}}
+
+  .traptab_tc5 : ALIGN(256)
+  {
+    KEEP(*(.traptab_tc5 .traptab_tc5.*))
+  } > {{FLASH_REGION}}
+
+  PROVIDE(__TRAPTAB_CPU1 = (SIZEOF(.traptab_tc1) > 0) ? ADDR(.traptab_tc1) : __TRAPTAB_CPU0);
+  PROVIDE(__TRAPTAB_CPU2 = (SIZEOF(.traptab_tc2) > 0) ? ADDR(.traptab_tc2) : __TRAPTAB_CPU0);
+  PROVIDE(__TRAPTAB_CPU3 = (SIZEOF(.traptab_tc3) > 0) ? ADDR(.traptab_tc3) : __TRAPTAB_CPU0);
+  PROVIDE(__TRAPTAB_CPU4 = (SIZEOF(.traptab_tc4) > 0) ? ADDR(.traptab_tc4) : __TRAPTAB_CPU0);
+  PROVIDE(__TRAPTAB_CPU5 = (SIZEOF(.traptab_tc5) > 0) ? ADDR(.traptab_tc5) : __TRAPTAB_CPU0);
+
+  .inttab_tc0 (0x80002000) : ALIGN(8192)
+  {
+    __INTTAB_CPU0 = .;
+    KEEP(*(.inttab_tc0 .inttab_tc0.* .inttab))
+  } > {{FLASH_REGION}}
+
+  .inttab_tc1 : ALIGN(8192)
+  {
+    KEEP(*(.inttab_tc1 .inttab_tc1.*))
+  } > {{FLASH_REGION}}
+
+  .inttab_tc2 : ALIGN(8192)
+  {
+    KEEP(*(.inttab_tc2 .inttab_tc2.*))
+  } > {{FLASH_REGION}}
+
+  .inttab_tc3 : ALIGN(8192)
+  {
+    KEEP(*(.inttab_tc3 .inttab_tc3.*))
+  } > {{FLASH_REGION}}
+
+  .inttab_tc4 : ALIGN(8192)
+  {
+    KEEP(*(.inttab_tc4 .inttab_tc4.*))
+  } > {{FLASH_REGION}}
+
+  .inttab_tc5 : ALIGN(8192)
+  {
+    KEEP(*(.inttab_tc5 .inttab_tc5.*))
+  } > {{FLASH_REGION}}
+
+  PROVIDE(__INTTAB_CPU1 = (SIZEOF(.inttab_tc1) > 0) ? ADDR(.inttab_tc1) : __INTTAB_CPU0);
+  PROVIDE(__INTTAB_CPU2 = (SIZEOF(.inttab_tc2) > 0) ? ADDR(.inttab_tc2) : __INTTAB_CPU0);
+  PROVIDE(__INTTAB_CPU3 = (SIZEOF(.inttab_tc3) > 0) ? ADDR(.inttab_tc3) : __INTTAB_CPU0);
+  PROVIDE(__INTTAB_CPU4 = (SIZEOF(.inttab_tc4) > 0) ? ADDR(.inttab_tc4) : __INTTAB_CPU0);
+  PROVIDE(__INTTAB_CPU5 = (SIZEOF(.inttab_tc5) > 0) ? ADDR(.inttab_tc5) : __INTTAB_CPU0);
+{{@if has_hvtab}}
+
+  .hvtab_tc0 : ALIGN(256)
+  {
+    __HVTAB_CPU0 = .;
+    KEEP(*(.hvtab_tc0 .hvtab_tc0.* .hvtab))
+  } > {{FLASH_REGION}}
+
+  .hvtab_tc1 : ALIGN(256)
+  {
+    KEEP(*(.hvtab_tc1 .hvtab_tc1.*))
+  } > {{FLASH_REGION}}
+
+  .hvtab_tc2 : ALIGN(256)
+  {
+    KEEP(*(.hvtab_tc2 .hvtab_tc2.*))
+  } > {{FLASH_REGION}}
+
+  .hvtab_tc3 : ALIGN(256)
+  {
+    KEEP(*(.hvtab_tc3 .hvtab_tc3.*))
+  } > {{FLASH_REGION}}
+
+  .hvtab_tc4 : ALIGN(256)
+  {
+    KEEP(*(.hvtab_tc4 .hvtab_tc4.*))
+  } > {{FLASH_REGION}}
+
+  .hvtab_tc5 : ALIGN(256)
+  {
+    KEEP(*(.hvtab_tc5 .hvtab_tc5.*))
+  } > {{FLASH_REGION}}
+
+  PROVIDE(__HVTAB_CPU1 = (SIZEOF(.hvtab_tc1) > 0) ? ADDR(.hvtab_tc1) : __HVTAB_CPU0);
+  PROVIDE(__HVTAB_CPU2 = (SIZEOF(.hvtab_tc2) > 0) ? ADDR(.hvtab_tc2) : __HVTAB_CPU0);
+  PROVIDE(__HVTAB_CPU3 = (SIZEOF(.hvtab_tc3) > 0) ? ADDR(.hvtab_tc3) : __HVTAB_CPU0);
+  PROVIDE(__HVTAB_CPU4 = (SIZEOF(.hvtab_tc4) > 0) ? ADDR(.hvtab_tc4) : __HVTAB_CPU0);
+  PROVIDE(__HVTAB_CPU5 = (SIZEOF(.hvtab_tc5) > 0) ? ADDR(.hvtab_tc5) : __HVTAB_CPU0);
+{{@endif}}
+
+  .text : ALIGN(4)
+  {
+    KEEP(*(.text._start))
+    *(.text .text.*)
+    . = ALIGN(4);
+  } > {{FLASH_REGION}}
+
+  .rodata : ALIGN(4)
+  {
+    *(.rodata .rodata.*)
+    . = ALIGN(4);
+  } > {{FLASH_REGION}}
+
+  .sdata2 : ALIGN(4)
+  {
+    _SMALL_DATA2_ = .;
+    __A1_MEM = .;
+    _A1_DATA_ = .;
+    *(.sdata2 .sdata2.* .srodata .srodata.* .zrodata .zrodata.*)
+    . = ALIGN(4);
+  } > {{FLASH_REGION}}
+
+  .init_array : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__init_array_start = .);
+    KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
+    KEEP(*(.init_array))
+    PROVIDE_HIDDEN(__init_array_end = .);
+  } > {{FLASH_REGION}}
+
+  .fini_array : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__fini_array_start = .);
+    KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*)))
+    KEEP(*(.fini_array))
+    PROVIDE_HIDDEN(__fini_array_end = .);
+  } > {{FLASH_REGION}}
+
+  .gcc_except_table : ALIGN(4)
+  {
+    KEEP(*(.gcc_except_table .gcc_except_table.*))
+  } > {{FLASH_REGION}}
+
+  .eh_frame_hdr : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__eh_frame_hdr_start = .);
+    KEEP(*(.eh_frame_hdr))
+    PROVIDE_HIDDEN(__eh_frame_hdr_end = .);
+  } > {{FLASH_REGION}}
+
+  .eh_frame : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__eh_frame_start = .);
+    KEEP(*(.eh_frame .eh_frame.*))
+    LONG(0);
+    PROVIDE_HIDDEN(__eh_frame_end = .);
+  } > {{FLASH_REGION}}
+
+  /* TASKING/iLLD startup clear & copy tables */
+  .clear_sec : ALIGN(4)
+  {
+    __clear_table = .;
+    LONG(0 + ADDR(.bss));             LONG(SIZEOF(.bss));
+    LONG(0 + ADDR(.sbss));            LONG(SIZEOF(.sbss));
+    LONG(0 + ADDR(.sbss3));           LONG(SIZEOF(.sbss3));
+    LONG(0 + ADDR(.sbss4));           LONG(SIZEOF(.sbss4));
+    LONG(0 + ADDR(.zbss));            LONG(SIZEOF(.zbss));
+    LONG(0 + ADDR(__llvm_prf_cnts));  LONG(SIZEOF(__llvm_prf_cnts));
+    LONG(0 + ADDR(__llvm_prf_bits));  LONG(SIZEOF(__llvm_prf_bits));
+    LONG(-1); LONG(-1);
+  } > {{FLASH_REGION}}
+
+  .copy_sec : ALIGN(4)
+  {
+    __copy_table = .;
+    LONG(LOADADDR(.pspr_code));       LONG(0 + ADDR(.pspr_code));       LONG(SIZEOF(.pspr_code));
+    LONG(LOADADDR(.data));            LONG(0 + ADDR(.data));            LONG(SIZEOF(.data));
+    LONG(LOADADDR(.sdata));           LONG(0 + ADDR(.sdata));           LONG(SIZEOF(.sdata));
+    LONG(LOADADDR(.sdata3));          LONG(0 + ADDR(.sdata3));          LONG(SIZEOF(.sdata3));
+    LONG(LOADADDR(.sdata4));          LONG(0 + ADDR(.sdata4));          LONG(SIZEOF(.sdata4));
+    LONG(LOADADDR(.zdata));           LONG(0 + ADDR(.zdata));           LONG(SIZEOF(.zdata));
+    LONG(LOADADDR(__llvm_prf_data));  LONG(0 + ADDR(__llvm_prf_data));  LONG(SIZEOF(__llvm_prf_data));
+    LONG(-1); LONG(-1); LONG(-1);
+  } > {{FLASH_REGION}}
+
+  .pspr_code : ALIGN(4)
+  {
+    __PSPR_BEGIN = .;
+    *(.pspr .pspr.*)
+    . = ALIGN(4);
+    __PSPR_END = .;
+  } > PSPR0 AT > {{FLASH_REGION}}
+  __PSPR_LMA = LOADADDR(.pspr_code);
+
+  __llvm_prf_names : ALIGN(8)
+  {
+    PROVIDE(__start___llvm_prf_names = .);
+    KEEP(*(__llvm_prf_names))
+    PROVIDE(__stop___llvm_prf_names = .);
+  } > {{FLASH_REGION}}
+
+  .zdata : ALIGN(4)
+  {
+    *(.zdata .zdata.*)
+    . = ALIGN(4);
+  } > DSPR0 AT > {{FLASH_REGION}}
+
+  .zbss (NOLOAD) : ALIGN(4)
+  {
+    *(.zbss .zbss.*)
+    . = ALIGN(4);
+  } > DSPR0
+
+  __llvm_prf_data : ALIGN(8)
+  {
+    PROVIDE(__start___llvm_prf_data = .);
+    KEEP(*(__llvm_prf_data))
+    . = ALIGN(4);
+    PROVIDE(__stop___llvm_prf_data = .);
+  } > DSPR0 AT > {{FLASH_REGION}}
+
+  __llvm_prf_cnts (NOLOAD) : ALIGN(8)
+  {
+    PROVIDE(__start___llvm_prf_cnts = .);
+    KEEP(*(__llvm_prf_cnts))
+    . = ALIGN(4);
+    PROVIDE(__stop___llvm_prf_cnts = .);
+  } > DSPR0
+
+  __llvm_prf_bits (NOLOAD) : ALIGN(8)
+  {
+    PROVIDE(__start___llvm_prf_bits = .);
+    KEEP(*(__llvm_prf_bits))
+    . = ALIGN(4);
+    PROVIDE(__stop___llvm_prf_bits = .);
+  } > DSPR0
+
+  .sdata : ALIGN(4)
+  {
+    __SDATA_BEGIN = .;
+    _SMALL_DATA_ = .;
+    __A0_MEM = .;
+    _A0_DATA_ = .;
+    *(.sdata .sdata.*)
+    . = ALIGN(4);
+    __SDATA_END = .;
+  } > DSPR0 AT > {{FLASH_REGION}}
+
+  .sbss (NOLOAD) : ALIGN(4)
+  {
+    __SBSS_BEGIN = .;
+    *(.sbss .sbss.*)
+    . = ALIGN(4);
+    __SBSS_END = .;
+  } > DSPR0
+
+  .sdata3 : ALIGN(4)
+  {
+    __SDATA3_BEGIN = .;
+    _SMALL_DATA3_ = .;
+    __A8_MEM = .;
+    _A8_DATA_ = .;
+    *(.sdata3 .sdata3.* .a8data .a8data.*)
+    . = ALIGN(4);
+    __SDATA3_END = .;
+  } > DSPR0 AT > {{FLASH_REGION}}
+
+  .sbss3 (NOLOAD) : ALIGN(4)
+  {
+    __SBSS3_BEGIN = .;
+    *(.sbss3 .sbss3.*)
+    . = ALIGN(4);
+    __SBSS3_END = .;
+  } > DSPR0
+
+  .sdata4 : ALIGN(4)
+  {
+    __SDATA4_BEGIN = .;
+    _SMALL_DATA4_ = .;
+    __A9_MEM = .;
+    _A9_DATA_ = .;
+    *(.sdata4 .sdata4.* .a9data .a9data.*)
+    . = ALIGN(4);
+    __SDATA4_END = .;
+  } > DSPR0 AT > {{FLASH_REGION}}
+
+  .sbss4 (NOLOAD) : ALIGN(4)
+  {
+    __SBSS4_BEGIN = .;
+    *(.sbss4 .sbss4.*)
+    . = ALIGN(4);
+    __SBSS4_END = .;
+  } > DSPR0
+
+  .data : ALIGN(4)
+  {
+    __DATA_BEGIN = .;
+    *(.data .data.*)
+    . = ALIGN(4);
+    __DATA_END = .;
+  } > DSPR0 AT > {{FLASH_REGION}}
+  __DATA_LMA = LOADADDR(.data);
+
+  .bss (NOLOAD) : ALIGN(4)
+  {
+    __BSS_BEGIN = .;
+    *(.bss .bss.*)
+    *(COMMON)
+    . = ALIGN(4);
+    __BSS_END = .;
+  } > DSPR0
+
+  .csa (NOLOAD) : ALIGN(64)
+  {
+    __CSA0 = .;
+    __CSA0_BEGIN = .;
+    __CSA_BEGIN = .;
+    . += __CSA0_SIZE;
+    . = ALIGN(64);
+    __CSA0_END = .;
+    __CSA_END = .;
+  } > DSPR0
+
+  .heap (NOLOAD) : ALIGN(8)
+  {
+    __HEAP_BEGIN = .;
+    . += __HEAP_SIZE;
+    . = ALIGN(8);
+    __HEAP_END = .;
+  } > DSPR0
+
+  .istack (NOLOAD) : ALIGN(8)
+  {
+    __ISTACK0_END = .;
+    . += __ISTACK0_SIZE;
+    . = ALIGN(8);
+    __ISTACK0 = .;
+  } > DSPR0
+
+  .ustack (NOLOAD) : ALIGN(8)
+  {
+    __USTACK0_END = .;
+    __STACK_END = .;
+    . += __USTACK0_SIZE;
+    . = ALIGN(8);
+    __USTACK0 = .;
+    __STACK_BEGIN = .;
+  } > DSPR0
+
+  /* Secondary Cores (CPU1..CPU5) per-core CSA, Interrupt Stack, and User Stack */
+  .csa_tc1 (NOLOAD) : ALIGN(64)
+  {
+    __CSA1 = .;
+    __CSA1_BEGIN = .;
+    . += __CSA1_SIZE;
+    . = ALIGN(64);
+    __CSA1_END = .;
+  } > DSPR1
+
+  .istack_tc1 (NOLOAD) : ALIGN(8)
+  {
+    __ISTACK1_END = .;
+    . += __ISTACK1_SIZE;
+    . = ALIGN(8);
+    __ISTACK1 = .;
+  } > DSPR1
+
+  .ustack_tc1 (NOLOAD) : ALIGN(8)
+  {
+    __USTACK1_END = .;
+    . += __USTACK1_SIZE;
+    . = ALIGN(8);
+    __USTACK1 = .;
+  } > DSPR1
+
+  .csa_tc2 (NOLOAD) : ALIGN(64)
+  {
+    __CSA2 = .;
+    __CSA2_BEGIN = .;
+    . += __CSA2_SIZE;
+    . = ALIGN(64);
+    __CSA2_END = .;
+  } > DSPR2
+
+  .istack_tc2 (NOLOAD) : ALIGN(8)
+  {
+    __ISTACK2_END = .;
+    . += __ISTACK2_SIZE;
+    . = ALIGN(8);
+    __ISTACK2 = .;
+  } > DSPR2
+
+  .ustack_tc2 (NOLOAD) : ALIGN(8)
+  {
+    __USTACK2_END = .;
+    . += __USTACK2_SIZE;
+    . = ALIGN(8);
+    __USTACK2 = .;
+  } > DSPR2
+
+  .csa_tc3 (NOLOAD) : ALIGN(64)
+  {
+    __CSA3 = .;
+    __CSA3_BEGIN = .;
+    . += __CSA3_SIZE;
+    . = ALIGN(64);
+    __CSA3_END = .;
+  } > DSPR3
+
+  .istack_tc3 (NOLOAD) : ALIGN(8)
+  {
+    __ISTACK3_END = .;
+    . += __ISTACK3_SIZE;
+    . = ALIGN(8);
+    __ISTACK3 = .;
+  } > DSPR3
+
+  .ustack_tc3 (NOLOAD) : ALIGN(8)
+  {
+    __USTACK3_END = .;
+    . += __USTACK3_SIZE;
+    . = ALIGN(8);
+    __USTACK3 = .;
+  } > DSPR3
+
+  .csa_tc4 (NOLOAD) : ALIGN(64)
+  {
+    __CSA4 = .;
+    __CSA4_BEGIN = .;
+    . += __CSA4_SIZE;
+    . = ALIGN(64);
+    __CSA4_END = .;
+  } > DSPR4
+
+  .istack_tc4 (NOLOAD) : ALIGN(8)
+  {
+    __ISTACK4_END = .;
+    . += __ISTACK4_SIZE;
+    . = ALIGN(8);
+    __ISTACK4 = .;
+  } > DSPR4
+
+  .ustack_tc4 (NOLOAD) : ALIGN(8)
+  {
+    __USTACK4_END = .;
+    . += __USTACK4_SIZE;
+    . = ALIGN(8);
+    __USTACK4 = .;
+  } > DSPR4
+
+  .csa_tc5 (NOLOAD) : ALIGN(64)
+  {
+    __CSA5 = .;
+    __CSA5_BEGIN = .;
+    . += __CSA5_SIZE;
+    . = ALIGN(64);
+    __CSA5_END = .;
+  } > DSPR5
+
+  .istack_tc5 (NOLOAD) : ALIGN(8)
+  {
+    __ISTACK5_END = .;
+    . += __ISTACK5_SIZE;
+    . = ALIGN(8);
+    __ISTACK5 = .;
+  } > DSPR5
+
+  .ustack_tc5 (NOLOAD) : ALIGN(8)
+  {
+    __USTACK5_END = .;
+    . += __USTACK5_SIZE;
+    . = ALIGN(8);
+    __USTACK5 = .;
+  } > DSPR5
+
+  /DISCARD/ :
+  {
+    *(.ARM.exidx*)
+  }
+}

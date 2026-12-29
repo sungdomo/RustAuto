@@ -1,0 +1,246 @@
+#ifndef _RUSTAUTO_CXX_LIST
+#define _RUSTAUTO_CXX_LIST
+
+#include <cstddef>
+#include <initializer_list>
+#include <new>
+#include <type_traits>
+#include <utility>
+
+namespace std {
+
+template <typename T>
+class list {
+  struct NodeBase {
+    NodeBase *prev;
+    NodeBase *next;
+  };
+
+  struct Node : NodeBase {
+    T val;
+    template <typename... Args>
+    explicit Node(Args &&...args) : val(std::forward<Args>(args)...) {}
+  };
+
+  NodeBase sentinel_;
+  size_t size_ = 0u;
+
+  void init_sentinel() noexcept {
+    sentinel_.prev = &sentinel_;
+    sentinel_.next = &sentinel_;
+    size_ = 0u;
+  }
+
+  void link_before(NodeBase *pos, NodeBase *node) noexcept {
+    node->prev = pos->prev;
+    node->next = pos;
+    pos->prev->next = node;
+    pos->prev = node;
+    ++size_;
+  }
+
+  void unlink(NodeBase *node) noexcept {
+    node->prev->next = node->next;
+    node->next->prev = node->prev;
+    --size_;
+  }
+
+public:
+  using value_type = T;
+  using size_type = size_t;
+  using difference_type = ptrdiff_t;
+  using reference = T &;
+  using const_reference = const T &;
+
+  template <bool IsConst>
+  class iter_impl {
+    friend class list;
+    using NodePtr = conditional_t<IsConst, const NodeBase *, NodeBase *>;
+    NodePtr cur_ = nullptr;
+
+  public:
+    using value_type = T;
+    using difference_type = ptrdiff_t;
+    using reference = conditional_t<IsConst, const T &, T &>;
+    using pointer = conditional_t<IsConst, const T *, T *>;
+
+    iter_impl() noexcept = default;
+    explicit iter_impl(NodePtr p) noexcept : cur_(p) {}
+
+    template <bool B = IsConst, typename = enable_if_t<B>>
+    iter_impl(const iter_impl<false> &other) noexcept : cur_(other.cur_) {}
+
+    reference operator*() const noexcept {
+      return static_cast<conditional_t<IsConst, const Node *, Node *>>(cur_)->val;
+    }
+    pointer operator->() const noexcept { return &(**this); }
+    iter_impl &operator++() noexcept { cur_ = cur_->next; return *this; }
+    iter_impl operator++(int) noexcept { iter_impl t = *this; cur_ = cur_->next; return t; }
+    iter_impl &operator--() noexcept { cur_ = cur_->prev; return *this; }
+    iter_impl operator--(int) noexcept { iter_impl t = *this; cur_ = cur_->prev; return t; }
+    bool operator==(const iter_impl &rhs) const noexcept { return cur_ == rhs.cur_; }
+    bool operator!=(const iter_impl &rhs) const noexcept { return cur_ != rhs.cur_; }
+  };
+
+  using iterator = iter_impl<false>;
+  using const_iterator = iter_impl<true>;
+
+  list() noexcept { init_sentinel(); }
+
+  list(initializer_list<T> init) {
+    init_sentinel();
+    for (const T &v : init)
+      push_back(v);
+  }
+
+  list(const list &other) {
+    init_sentinel();
+    for (const T &v : other)
+      push_back(v);
+  }
+
+  list(list &&other) noexcept {
+    init_sentinel();
+    swap(other);
+  }
+
+  ~list() { clear(); }
+
+  list &operator=(const list &other) {
+    if (this != &other) {
+      list tmp(other);
+      swap(tmp);
+    }
+    return *this;
+  }
+
+  list &operator=(list &&other) noexcept {
+    if (this != &other) {
+      clear();
+      swap(other);
+    }
+    return *this;
+  }
+
+  T &front() noexcept { return static_cast<Node *>(sentinel_.next)->val; }
+  const T &front() const noexcept { return static_cast<const Node *>(sentinel_.next)->val; }
+  T &back() noexcept { return static_cast<Node *>(sentinel_.prev)->val; }
+  const T &back() const noexcept { return static_cast<const Node *>(sentinel_.prev)->val; }
+
+  iterator begin() noexcept { return iterator(sentinel_.next); }
+  const_iterator begin() const noexcept { return const_iterator(sentinel_.next); }
+  iterator end() noexcept { return iterator(&sentinel_); }
+  const_iterator end() const noexcept { return const_iterator(&sentinel_); }
+
+  bool empty() const noexcept { return size_ == 0u; }
+  size_t size() const noexcept { return size_; }
+
+  void clear() noexcept {
+    NodeBase *cur = sentinel_.next;
+    while (cur != &sentinel_) {
+      NodeBase *nxt = cur->next;
+      delete static_cast<Node *>(cur);
+      cur = nxt;
+    }
+    init_sentinel();
+  }
+
+  template <typename... Args>
+  T &emplace_back(Args &&...args) {
+    Node *n = new Node(std::forward<Args>(args)...);
+    link_before(&sentinel_, n);
+    return n->val;
+  }
+
+  template <typename... Args>
+  T &emplace_front(Args &&...args) {
+    Node *n = new Node(std::forward<Args>(args)...);
+    link_before(sentinel_.next, n);
+    return n->val;
+  }
+
+  void push_back(const T &val) { emplace_back(val); }
+  void push_back(T &&val) { emplace_back(std::move(val)); }
+  void push_front(const T &val) { emplace_front(val); }
+  void push_front(T &&val) { emplace_front(std::move(val)); }
+
+  void pop_back() noexcept {
+    if (size_ > 0u) {
+      NodeBase *n = sentinel_.prev;
+      unlink(n);
+      delete static_cast<Node *>(n);
+    }
+  }
+
+  void pop_front() noexcept {
+    if (size_ > 0u) {
+      NodeBase *n = sentinel_.next;
+      unlink(n);
+      delete static_cast<Node *>(n);
+    }
+  }
+
+  template <typename... Args>
+  iterator emplace(const_iterator pos, Args &&...args) {
+    Node *n = new Node(std::forward<Args>(args)...);
+    link_before(const_cast<NodeBase *>(pos.cur_), n);
+    return iterator(n);
+  }
+
+  iterator insert(const_iterator pos, const T &val) { return emplace(pos, val); }
+  iterator insert(const_iterator pos, T &&val) { return emplace(pos, std::move(val)); }
+
+  iterator erase(const_iterator pos) noexcept {
+    NodeBase *n = const_cast<NodeBase *>(pos.cur_);
+    NodeBase *nxt = n->next;
+    unlink(n);
+    delete static_cast<Node *>(n);
+    return iterator(nxt);
+  }
+
+  void remove(const T &val) {
+    for (iterator it = begin(); it != end();) {
+      if (*it == val)
+        it = erase(it);
+      else
+        ++it;
+    }
+  }
+
+  template <typename Pred>
+  void remove_if(Pred pred) {
+    for (iterator it = begin(); it != end();) {
+      if (pred(*it))
+        it = erase(it);
+      else
+        ++it;
+    }
+  }
+
+  void swap(list &other) noexcept {
+    if (this == &other)
+      return;
+    bool a_empty = empty();
+    bool b_empty = other.empty();
+    std::swap(sentinel_, other.sentinel_);
+    std::swap(size_, other.size_);
+    if (b_empty) {
+      sentinel_.prev = &sentinel_;
+      sentinel_.next = &sentinel_;
+    } else {
+      sentinel_.next->prev = &sentinel_;
+      sentinel_.prev->next = &sentinel_;
+    }
+    if (a_empty) {
+      other.sentinel_.prev = &other.sentinel_;
+      other.sentinel_.next = &other.sentinel_;
+    } else {
+      other.sentinel_.next->prev = &other.sentinel_;
+      other.sentinel_.prev->next = &other.sentinel_;
+    }
+  }
+};
+
+} // namespace std
+
+#endif

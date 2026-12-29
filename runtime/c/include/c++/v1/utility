@@ -23,29 +23,57 @@ constexpr T &&forward(remove_reference_t<T> &&x) noexcept {
 
 template <typename T>
 constexpr void swap(T &a, T &b) noexcept {
-  T tmp = move(a);
-  a = move(b);
-  b = move(tmp);
+  T tmp = std::move(a);
+  a = std::move(b);
+  b = std::move(tmp);
 }
 
 template <typename T, typename U = T>
 constexpr T exchange(T &obj, U &&new_val) {
-  T old = move(obj);
-  obj = forward<U>(new_val);
+  T old = std::move(obj);
+  obj = std::forward<U>(new_val);
   return old;
 }
 
 template <typename T1, typename T2>
 struct pair {
+  using first_type = T1;
+  using second_type = T2;
   T1 first;
   T2 second;
   constexpr pair() = default;
   constexpr pair(const T1 &a, const T2 &b) : first(a), second(b) {}
+  template <typename U1, typename U2>
+  constexpr pair(U1 &&a, U2 &&b) : first(std::forward<U1>(a)), second(std::forward<U2>(b)) {}
+  template <typename U1, typename U2>
+  constexpr pair(const pair<U1, U2> &other) : first(other.first), second(other.second) {}
+  template <typename U1, typename U2>
+  constexpr pair(pair<U1, U2> &&other)
+      : first(std::move(other.first)), second(std::move(other.second)) {}
+  pair(const pair &) = default;
+  pair(pair &&) = default;
+  pair &operator=(const pair &) = default;
+  pair &operator=(pair &&) = default;
 };
 
 template <typename T1, typename T2>
-constexpr pair<T1, T2> make_pair(T1 a, T2 b) {
-  return pair<T1, T2>(move(a), move(b));
+constexpr bool operator==(const pair<T1, T2> &a, const pair<T1, T2> &b) {
+  return a.first == b.first && a.second == b.second;
+}
+
+template <typename T1, typename T2>
+constexpr bool operator!=(const pair<T1, T2> &a, const pair<T1, T2> &b) {
+  return !(a == b);
+}
+
+template <typename T1, typename T2>
+constexpr bool operator<(const pair<T1, T2> &a, const pair<T1, T2> &b) {
+  return a.first < b.first || (!(b.first < a.first) && a.second < b.second);
+}
+
+template <typename T1, typename T2>
+constexpr pair<remove_cvref_t<T1>, remove_cvref_t<T2>> make_pair(T1 &&a, T2 &&b) {
+  return pair<remove_cvref_t<T1>, remove_cvref_t<T2>>(std::forward<T1>(a), std::forward<T2>(b));
 }
 
 template <typename T, T... Ints>

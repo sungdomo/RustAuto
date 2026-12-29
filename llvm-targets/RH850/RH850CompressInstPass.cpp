@@ -138,6 +138,115 @@ static void emitInitLoopCount(MachineBasicBlock &Preheader,
   }
 }
 
+static constexpr uint64_t MaxLoop32BodyBytes = 65520;
+
+static uint64_t computeLoopBodyBytes(const MachineBasicBlock &MBB,
+                                     const RH850InstrInfo *TII) {
+  uint64_t Bytes = 0;
+  for (const MachineInstr &MI : MBB)
+    Bytes += TII->getInstSizeInBytes(MI);
+  return Bytes;
+}
+
+static bool matchSelfAddImm(const MachineInstr &MI, Register &Reg,
+                            int64_t &Step) {
+  unsigned Opc = MI.getOpcode();
+  if ((Opc != RH850::ADD16_ri && Opc != RH850::ADDI32_ri) ||
+      !MI.getOperand(0).isReg() || !MI.getOperand(1).isReg() ||
+      MI.getOperand(0).getReg() != MI.getOperand(1).getReg() ||
+      !MI.getOperand(2).isImm())
+    return false;
+  Register R = MI.getOperand(0).getReg();
+  int64_t S = MI.getOperand(2).getImm();
+  if (!R || S == 0)
+    return false;
+  Reg = R;
+  Step = S;
+  return true;
+}
+
+static bool extractLoopCompareBound(const MachineInstr &CmpMI, Register CntReg,
+                                    Register &EndReg,
+                                    std::optional<int64_t> &EndImm) {
+  EndReg = Register();
+  EndImm = std::nullopt;
+  unsigned Opc = CmpMI.getOpcode();
+  if (Opc == RH850::CMP16_rr) {
+    Register L = CmpMI.getOperand(0).getReg();
+    Register R = CmpMI.getOperand(1).getReg();
+    if (L == CntReg)
+      EndReg = R;
+    else if (R == CntReg)
+      EndReg = L;
+    else
+      return false;
+    return true;
+  }
+  if (Opc == RH850::CMP16_ri && CmpMI.getOperand(0).getReg() == CntReg &&
+      CmpMI.getOperand(1).isImm()) {
+    EndImm = CmpMI.getOperand(1).getImm();
+    return true;
+  }
+  return false;
+}
+
+static std::optional<int64_t>
+computeStaticTripCount(MachineBasicBlock &Preheader,
+                       MachineBasicBlock::iterator PreInsert, Register CntReg,
+                       Register EndReg, std::optional<int64_t> EndOpt,
+                       int64_t Step, const TargetRegisterInfo *TRI) {
+  auto InitOpt = findReachingConst(Preheader, PreInsert, CntReg, TRI);
+  if (!EndOpt && EndReg)
+    EndOpt = findReachingConst(Preheader, PreInsert, EndReg, TRI);
+  if (!InitOpt || !EndOpt)
+    return std::nullopt;
+  int64_t Diff = *EndOpt - *InitOpt;
+  if (Diff == 0 || (Diff % Step) != 0)
+    return std::nullopt;
+  int64_t Trips = Diff / Step;
+  if (Trips < 1 || Trips > 65535)
+    return std::nullopt;
+  return Trips;
+}
+
+static bool isRegDeadOnOtherPreheaderSuccs(const MachineBasicBlock &Preheader,
+                                           const MachineBasicBlock &Header,
+                                           Register Reg,
+                                           const TargetRegisterInfo *TRI) {
+  LivePhysRegs LivePreSuccs(*TRI);
+  for (const MachineBasicBlock *Succ : Preheader.successors()) {
+    if (Succ != &Header)
+      LivePreSuccs.addLiveInsNoPristines(*Succ);
+  }
+  return !LivePreSuccs.contains(Reg);
+}
+
+static bool tryEmitLoop32(MachineBasicBlock &LoopBB, MachineInstr &InsertBefore,
+                          const DebugLoc &DL, const RH850InstrInfo *TII,
+                          Register CntReg) {
+  if (computeLoopBodyBytes(LoopBB, TII) > MaxLoop32BodyBytes)
+    return false;
+  BuildMI(LoopBB, InsertBefore, DL, TII->get(RH850::LOOP32), CntReg)
+      .addReg(CntReg)
+      .addMBB(&LoopBB);
+  return true;
+}
+
+static bool tryEmitTopTestedLoop32(MachineBasicBlock &Preheader,
+                                   MachineBasicBlock::iterator PreInsert,
+                                   MachineBasicBlock &LoopBB,
+                                   MachineInstr &InsertBefore,
+                                   const RH850InstrInfo *TII, Register CntReg,
+                                   int64_t Trips) {
+  if (computeLoopBodyBytes(LoopBB, TII) > MaxLoop32BodyBytes)
+    return false;
+  DebugLoc PreDL =
+      (PreInsert != Preheader.end()) ? PreInsert->getDebugLoc() : DebugLoc();
+  emitInitLoopCount(Preheader, PreInsert, PreDL, TII, CntReg, Trips);
+  DebugLoc LatchDL = InsertBefore.getDebugLoc();
+  return tryEmitLoop32(LoopBB, InsertBefore, LatchDL, TII, CntReg);
+}
+
 class RH850CompressInstPass : public MachineFunctionPass {
 public:
   static char ID;
@@ -271,14 +380,6 @@ private:
     return Changed;
   }
 
-  static uint64_t computeLoopBodyBytes(const MachineBasicBlock &MBB,
-                                       const RH850InstrInfo *TII) {
-    uint64_t Bytes = 0;
-    for (const MachineInstr &MI : MBB)
-      Bytes += TII->getInstSizeInBytes(MI);
-    return Bytes;
-  }
-
   bool tryLowerToLoop32(MachineBasicBlock &MBB, const RH850InstrInfo *TII,
                         const TargetRegisterInfo *TRI) const {
     if (MBB.pred_size() != 2 || MBB.succ_size() != 2)
@@ -358,13 +459,9 @@ private:
         int64_t Step = 0;
         for (int I = static_cast<int>(BInsts.size()) - 2; I >= 0; --I) {
           MachineInstr *Cand = BInsts[I];
-          if ((Cand->getOpcode() == RH850::ADD16_ri ||
-               Cand->getOpcode() == RH850::ADDI32_ri) &&
-              Cand->getOperand(0).isReg() && Cand->getOperand(1).isReg() &&
-              Cand->getOperand(0).getReg() == Cand->getOperand(1).getReg() &&
-              Cand->getOperand(2).isImm()) {
-            Register R = Cand->getOperand(0).getReg();
-            int64_t S = Cand->getOperand(2).getImm();
+          Register R;
+          int64_t S = 0;
+          if (matchSelfAddImm(*Cand, R, S)) {
             bool TouchedAfter = false;
             for (size_t J = static_cast<size_t>(I) + 1;
                  J + 1 < BInsts.size(); ++J) {
@@ -374,7 +471,7 @@ private:
                 break;
               }
             }
-            if (!TouchedAfter && R && S != 0) {
+            if (!TouchedAfter) {
               IncIdx = I;
               IncMI = Cand;
               CntReg = R;
@@ -388,22 +485,8 @@ private:
 
         Register EndReg;
         std::optional<int64_t> EndOpt;
-        if (CmpMI->getOpcode() == RH850::CMP16_rr) {
-          Register L = CmpMI->getOperand(0).getReg();
-          Register R = CmpMI->getOperand(1).getReg();
-          if (L == CntReg)
-            EndReg = R;
-          else if (R == CntReg)
-            EndReg = L;
-          else
-            return false;
-        } else if (CmpMI->getOpcode() == RH850::CMP16_ri &&
-                   CmpMI->getOperand(0).getReg() == CntReg &&
-                   CmpMI->getOperand(1).isImm()) {
-          EndOpt = CmpMI->getOperand(1).getImm();
-        } else {
+        if (!extractLoopCompareBound(*CmpMI, CntReg, EndReg, EndOpt))
           return false;
-        }
 
         if (EndDef) {
           if (!EndReg)
@@ -448,39 +531,20 @@ private:
         }
 
         MachineBasicBlock::iterator PreInsert = PH->getFirstTerminator();
-        auto InitOpt = findReachingConst(*PH, PreInsert, CntReg, TRI);
-        if (!EndOpt && EndReg)
-          EndOpt = findReachingConst(*PH, PreInsert, EndReg, TRI);
-        if (!InitOpt || !EndOpt)
-          return false;
-        int64_t Diff = *EndOpt - *InitOpt;
-        if (Diff == 0 || (Diff % Step) != 0)
-          return false;
-        int64_t Trips = Diff / Step;
-        if (Trips < 1 || Trips > 65535)
+        auto TripsOpt = computeStaticTripCount(*PH, PreInsert, CntReg, EndReg,
+                                               EndOpt, Step, TRI);
+        if (!TripsOpt)
           return false;
 
-        LivePhysRegs LivePreSuccs(*TRI);
-        for (MachineBasicBlock *Succ : PH->successors()) {
-          if (Succ != &MBB)
-            LivePreSuccs.addLiveInsNoPristines(*Succ);
-        }
-        if (LivePreSuccs.contains(CntReg))
+        if (!isRegDeadOnOtherPreheaderSuccs(*PH, MBB, CntReg, TRI))
           return false;
 
-        if (computeLoopBodyBytes(*Body, TII) > 65520)
+        if (!tryEmitTopTestedLoop32(*PH, PreInsert, *Body, *BrMI, TII, CntReg,
+                                    *TripsOpt))
           return false;
-
-        DebugLoc PreDL =
-            (PreInsert != PH->end()) ? PreInsert->getDebugLoc() : DebugLoc();
-        emitInitLoopCount(*PH, PreInsert, PreDL, TII, CntReg, Trips);
-
-        DebugLoc LatchDL = BrMI->getDebugLoc();
-        BuildMI(*Body, *BrMI, LatchDL, TII->get(RH850::LOOP32), CntReg)
-            .addReg(CntReg)
-            .addMBB(Body);
         if (std::next(Body->getIterator()) != ExitBB->getIterator())
-          BuildMI(*Body, *BrMI, LatchDL, TII->get(RH850::BR16)).addMBB(ExitBB);
+          BuildMI(*Body, *BrMI, BrMI->getDebugLoc(), TII->get(RH850::BR16))
+              .addMBB(ExitBB);
 
         CmpMI->eraseFromParent();
         BeqMI->eraseFromParent();
@@ -557,13 +621,10 @@ private:
         }
       }
       if (DecMI) {
-        if (computeLoopBodyBytes(MBB, TII) > 65520)
-          return false;
         Register CntReg = DecMI->getOperand(0).getReg();
         DebugLoc DL = Last->getDebugLoc();
-        BuildMI(MBB, *Last, DL, TII->get(RH850::LOOP32), CntReg)
-            .addReg(CntReg)
-            .addMBB(&MBB);
+        if (!tryEmitLoop32(MBB, *Last, DL, TII, CntReg))
+          return false;
         if (CmpMI)
           CmpMI->eraseFromParent();
         DecMI->eraseFromParent();
@@ -584,34 +645,13 @@ private:
       MachineInstr *IncMI = Insts[Insts.size() - 2];
       Register CntReg;
       int64_t Step = 0;
-      if ((IncMI->getOpcode() == RH850::ADD16_ri ||
-           IncMI->getOpcode() == RH850::ADDI32_ri) &&
-          IncMI->getOperand(0).isReg() && IncMI->getOperand(1).isReg() &&
-          IncMI->getOperand(0).getReg() == IncMI->getOperand(1).getReg() &&
-          IncMI->getOperand(2).isImm()) {
-        CntReg = IncMI->getOperand(0).getReg();
-        Step = IncMI->getOperand(2).getImm();
-      }
-      if (!CntReg || Step == 0 || LiveOut.contains(CntReg))
+      if (!matchSelfAddImm(*IncMI, CntReg, Step) || LiveOut.contains(CntReg))
         return false;
 
       Register EndReg;
       std::optional<int64_t> EndImmOpt;
-      if (Insts[0]->getOpcode() == RH850::CMP16_rr) {
-        Register CmpL = Insts[0]->getOperand(0).getReg();
-        Register CmpR = Insts[0]->getOperand(1).getReg();
-        if (CmpL == CntReg)
-          EndReg = CmpR;
-        else if (CmpR == CntReg)
-          EndReg = CmpL;
-        else
-          return false;
-      } else {
-        if (Insts[0]->getOperand(0).getReg() != CntReg ||
-            !Insts[0]->getOperand(1).isImm())
-          return false;
-        EndImmOpt = Insts[0]->getOperand(1).getImm();
-      }
+      if (!extractLoopCompareBound(*Insts[0], CntReg, EndReg, EndImmOpt))
+        return false;
 
       // Ensure CntReg is unused in body and EndReg is invariant.
       for (size_t I = 2; I + 2 < Insts.size(); ++I) {
@@ -625,40 +665,19 @@ private:
       }
 
       MachineBasicBlock::iterator PreInsert = Preheader->getFirstTerminator();
-      auto InitOpt = findReachingConst(*Preheader, PreInsert, CntReg, TRI);
-      auto EndOpt = EndImmOpt
-                        ? EndImmOpt
-                        : findReachingConst(*Preheader, PreInsert, EndReg, TRI);
-      if (!InitOpt || !EndOpt)
-        return false;
-      int64_t Diff = *EndOpt - *InitOpt;
-      if (Diff == 0 || (Diff % Step) != 0)
-        return false;
-      int64_t Trips = Diff / Step;
-      if (Trips < 1 || Trips > 65535)
+      auto TripsOpt = computeStaticTripCount(*Preheader, PreInsert, CntReg,
+                                             EndReg, EndImmOpt, Step, TRI);
+      if (!TripsOpt)
         return false;
 
       // Only safe if Preheader has a single edge to MBB or CntReg is dead on
       // alternate Preheader successors.
-      LivePhysRegs LivePreSuccs(*TRI);
-      for (MachineBasicBlock *Succ : Preheader->successors()) {
-        if (Succ != &MBB)
-          LivePreSuccs.addLiveInsNoPristines(*Succ);
-      }
-      if (LivePreSuccs.contains(CntReg))
+      if (!isRegDeadOnOtherPreheaderSuccs(*Preheader, MBB, CntReg, TRI))
         return false;
 
-      if (computeLoopBodyBytes(MBB, TII) > 65520)
+      if (!tryEmitTopTestedLoop32(*Preheader, PreInsert, MBB, *Last, TII,
+                                  CntReg, *TripsOpt))
         return false;
-
-      DebugLoc PreDL =
-          (PreInsert != Preheader->end()) ? PreInsert->getDebugLoc() : DebugLoc();
-      emitInitLoopCount(*Preheader, PreInsert, PreDL, TII, CntReg, Trips);
-
-      DebugLoc LatchDL = Last->getDebugLoc();
-      BuildMI(MBB, *Last, LatchDL, TII->get(RH850::LOOP32), CntReg)
-          .addReg(CntReg)
-          .addMBB(&MBB);
       Insts[0]->eraseFromParent();
       Insts[1]->eraseFromParent();
       IncMI->eraseFromParent();

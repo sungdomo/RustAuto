@@ -44,6 +44,7 @@ version = "0.1.0"
 name = "rustauto-qemu-runner"
 version = "0.1.0"
 dependencies = [
+ "rustauto-bmhd",
  "rustauto-elf",
  "rustauto-targets",
 ]

@@ -85,22 +85,22 @@
 	isync
 .endm
 
-.macro tricore_init_vectors_tc3xx
+.macro tricore_init_vectors_tc3xx traptab_sym=__TRAPTAB_CPU0, inttab_sym=__INTTAB_CPU0
 	/* Configure Trap Vector Table (BTV = 0xFE24) and Interrupt Vector Table (BIV = 0xFE20). */
-	movh d1, hi:__TRAPTAB_CPU0
-	addi d1, d1, lo:__TRAPTAB_CPU0
+	movh d1, hi:\traptab_sym
+	addi d1, d1, lo:\traptab_sym
 	mtcr 0xFE24, d1        /* BTV */
-	movh d1, hi:__INTTAB_CPU0
-	addi d1, d1, lo:__INTTAB_CPU0
+	movh d1, hi:\inttab_sym
+	addi d1, d1, lo:\inttab_sym
 	mtcr 0xFE20, d1        /* BIV */
 	isync
 .endm
 
-.macro tricore_init_vectors_tc4xx
+.macro tricore_init_vectors_tc4xx traptab_sym=__TRAPTAB_CPU0, inttab_sym=__INTTAB_CPU0, hvtab_sym=__HVTAB_CPU0
 	/* Configure BTV (0xFE24), BIV (0xFE20), and TC1.8 Hypervisor Vector Table (BHV = 0xB010). */
-	tricore_init_vectors_tc3xx
-	movh d1, hi:__HVTAB_CPU0
-	addi d1, d1, lo:__HVTAB_CPU0
+	tricore_init_vectors_tc3xx \traptab_sym, \inttab_sym
+	movh d1, hi:\hvtab_sym
+	addi d1, d1, lo:\hvtab_sym
 	mtcr 0xB010, d1        /* BHV */
 	isync
 .endm
@@ -154,6 +154,51 @@
 	addi d3, d3, 8
 	j .Lclear_entry_\@
 .Lclear_done_\@:
+	isync
+.endm
+
+.macro tricore_run_c_init_table table_sym=_lc_ub_table
+	/* Walk TASKING c_init table: {action, dst, src, len} terminated by action == 0.
+	 *   action == 0: end of table
+	 *   action == 1: copy len bytes from src (LMA) to dst (VMA)
+	 *   action == 2: clear len bytes at dst (VMA) to 0
+	 */
+	movh d3, hi:\table_sym
+	addi d3, d3, lo:\table_sym
+	mov d8, 1
+	mov d9, 2
+.Lcinit_entry_\@:
+	mov.a a3, d3
+	ld.w d4, [a3]0          /* action */
+	jeq d4, 0, .Lcinit_done_\@
+	ld.w d5, [a3]4          /* dst (VMA) */
+	ld.w d6, [a3]8          /* src (LMA) */
+	ld.w d7, [a3]12         /* len (bytes, 4-byte aligned) */
+	add d7, d5, d7          /* dst_end = dst + len */
+	jeq d4, d8, .Lcinit_copy_\@
+	jeq d4, d9, .Lcinit_clear_\@
+	j .Lcinit_next_\@
+.Lcinit_copy_\@:
+	jge.u d5, d7, .Lcinit_next_\@
+	mov.a a2, d6
+	ld.w d0, [a2]0
+	mov.a a2, d5
+	st.w [a2]0, d0
+	addi d6, d6, 4
+	addi d5, d5, 4
+	j .Lcinit_copy_\@
+.Lcinit_clear_\@:
+	mov d0, 0
+.Lcinit_clear_word_\@:
+	jge.u d5, d7, .Lcinit_next_\@
+	mov.a a2, d5
+	st.w [a2]0, d0
+	addi d5, d5, 4
+	j .Lcinit_clear_word_\@
+.Lcinit_next_\@:
+	addi d3, d3, 16
+	j .Lcinit_entry_\@
+.Lcinit_done_\@:
 	isync
 .endm
 

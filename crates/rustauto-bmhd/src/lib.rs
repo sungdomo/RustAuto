@@ -3,16 +3,21 @@
 
 //! Zero-dependency `#![no_std]` compile-time Boot Mode Header (BMHD) generator
 //! for Infineon AURIX TC3xx (TC1.6.2) and AURIX TC4xx (TC1.8) User Configuration
-//! Blocks (UCB).
+//! Blocks (UCB), plus compile-time Option Byte (`OPBT`) generation for Renesas
+//! RH850/U2x (G4MH) devices.
 //!
 //! Both [`Tc3xxBmhd`] and [`Tc4xxBmhd`] are `#[repr(C)]` 512-byte (`0x200`) UCB
 //! images whose IEEE 802.3 CRC-32 (`crcbmhd`) and bitwise-inverted confirmation
 //! (`crcbmhd_n = !crcbmhd`) fields are computed at compile time via `const fn`.
+//! [`Rh850OptionBytes`] is a `#[repr(C)]` 32-byte (`0x20`) RH850/U2x Option Byte
+//! block mapped to `.opbt`.
 //!
 //! # Example
 //!
 //! ```no_run
-//! use rustauto_bmhd::{Tc3xxBmhd, Tc4xxBmhd, BMI_TC3XX_DEFAULT, BMI_TC4XX_DEFAULT};
+//! use rustauto_bmhd::{
+//!     Rh850OptionBytes, Tc3xxBmhd, Tc4xxBmhd, BMI_TC3XX_DEFAULT, BMI_TC4XX_DEFAULT,
+//! };
 //!
 //! #[unsafe(link_section = ".bmhd_0")]
 //! #[used]
@@ -21,7 +26,18 @@
 //! #[unsafe(link_section = ".bmhd_0")]
 //! #[used]
 //! static BMHD0_TC4XX: Tc4xxBmhd = Tc4xxBmhd::new_orig(BMI_TC4XX_DEFAULT, 0x8000_0000);
+//!
+//! #[unsafe(link_section = ".opbt")]
+//! #[used]
+//! static RH850_OPBT: Rh850OptionBytes = Rh850OptionBytes::default_u2x();
 //! ```
+
+pub mod rh850;
+
+pub use rh850::{
+    OPBT_DEFAULT_WORDS, OPBT0_DEFAULT, OPBT0_OCD_ENABLE_BIT, RH850_OPBT_ORIGIN, RH850_OPBT_SECTION,
+    RH850_OPBT_SIZE, RH850_OPBT_WORD_COUNT, Rh850OptionBytes,
+};
 
 /// Magic Boot Mode Header identifier (`0xB359`) required by AURIX BootROM.
 pub const BMHD_ID: u16 = 0xB359;

@@ -10,12 +10,31 @@ MEMORY
 
 ENTRY(_start)
 
-PROVIDE(__CSA_SIZE   = 8K);  /* Must be a multiple of 64 bytes */
-PROVIDE(__HEAP_SIZE  = 4K);
-PROVIDE(__STACK_SIZE = 4K);
+PROVIDE(__CSA_SIZE     = 8K);  /* Must be a multiple of 64 bytes */
+PROVIDE(__HEAP_SIZE    = 4K);
+PROVIDE(__STACK_SIZE   = 4K);
+PROVIDE(__ISTACK0_SIZE = 2K);
 
 SECTIONS
 {
+  .inttab_tc0 : ALIGN(8192)
+  {
+    __INTTAB_CPU0 = .;
+    KEEP(*(.inttab_tc0 .inttab*))
+  } > PSPR0
+
+  .traptab_tc0 : ALIGN(256)
+  {
+    __TRAPTAB_CPU0 = .;
+    KEEP(*(.traptab_tc0 .traptab*))
+  } > PSPR0
+
+  .hvtab_tc0 : ALIGN(256)
+  {
+    __HVTAB_CPU0 = .;
+    KEEP(*(.hvtab_tc0 .hvtab*))
+  } > PSPR0
+
   .text : ALIGN(4)
   {
     KEEP(*(.text._start))
@@ -211,6 +230,14 @@ SECTIONS
     . += __CSA_SIZE;
     . = ALIGN(64);
     __CSA_END = .;
+  } > DSPR0
+
+  .istack (NOLOAD) : ALIGN(8)
+  {
+    __ISTACK0_END = .;
+    . += __ISTACK0_SIZE;
+    . = ALIGN(8);
+    __ISTACK0 = .;
   } > DSPR0
 
   .stack (NOLOAD) : ALIGN(8)

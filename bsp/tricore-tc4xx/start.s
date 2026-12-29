@@ -2,6 +2,7 @@
 	.set TRICORE_TC18, 1
 	.include "bsp/common/tricore_startup.inc"
 	.include "bsp/common/tricore_traptab.inc"
+	.include "bsp/common/tricore_inttab.inc"
 
 	.section .text._start,"ax",@progbits
 	.globl _start
@@ -25,7 +26,7 @@ _start:
 	tricore_init_core_regs
 	tricore_init_csa
 	tricore_set_isp __ISTACK0
-	tricore_init_vectors_tc4xx
+	tricore_init_vectors_tc4xx __TRAPTAB_CPU0, __INTTAB_CPU0, __HVTAB_CPU0
 
 	/* Opt-in watchdog policy hook (weak no-op by default for safety compliance). */
 	call _rustauto_watchdog_init
@@ -54,7 +55,9 @@ _start:
 	addi d2, d2, lo:__CSA1_END
 	tricore_init_csa_from_regs
 	tricore_set_isp __ISTACK1
-	tricore_init_vectors_tc4xx
+	tricore_init_vectors_tc4xx __TRAPTAB_CPU1, __INTTAB_CPU1, __HVTAB_CPU1
+	mov d4, 1
+	call _rustauto_secondary_watchdog_init
 	call rust_main_core1
 	j _halt
 
@@ -69,7 +72,9 @@ _start:
 	addi d2, d2, lo:__CSA2_END
 	tricore_init_csa_from_regs
 	tricore_set_isp __ISTACK2
-	tricore_init_vectors_tc4xx
+	tricore_init_vectors_tc4xx __TRAPTAB_CPU2, __INTTAB_CPU2, __HVTAB_CPU2
+	mov d4, 2
+	call _rustauto_secondary_watchdog_init
 	call rust_main_core2
 	j _halt
 
@@ -84,7 +89,9 @@ _start:
 	addi d2, d2, lo:__CSA3_END
 	tricore_init_csa_from_regs
 	tricore_set_isp __ISTACK3
-	tricore_init_vectors_tc4xx
+	tricore_init_vectors_tc4xx __TRAPTAB_CPU3, __INTTAB_CPU3, __HVTAB_CPU3
+	mov d4, 3
+	call _rustauto_secondary_watchdog_init
 	call rust_main_core3
 	j _halt
 
@@ -99,7 +106,9 @@ _start:
 	addi d2, d2, lo:__CSA4_END
 	tricore_init_csa_from_regs
 	tricore_set_isp __ISTACK4
-	tricore_init_vectors_tc4xx
+	tricore_init_vectors_tc4xx __TRAPTAB_CPU4, __INTTAB_CPU4, __HVTAB_CPU4
+	mov d4, 4
+	call _rustauto_secondary_watchdog_init
 	call rust_main_core4
 	j _halt
 
@@ -114,7 +123,9 @@ _start:
 	addi d2, d2, lo:__CSA5_END
 	tricore_init_csa_from_regs
 	tricore_set_isp __ISTACK5
-	tricore_init_vectors_tc4xx
+	tricore_init_vectors_tc4xx __TRAPTAB_CPU5, __INTTAB_CPU5, __HVTAB_CPU5
+	mov d4, 5
+	call _rustauto_secondary_watchdog_init
 	call rust_main_core5
 
 	.globl _halt
@@ -130,11 +141,23 @@ _halt:
 _rustauto_watchdog_init:
 	ret
 
+	.weak _rustauto_secondary_watchdog_init
+	.p2align 1
+	.type _rustauto_secondary_watchdog_init,@function
+_rustauto_secondary_watchdog_init:
+	ret
+
 	.weak _rustauto_clock_init
 	.p2align 1
 	.type _rustauto_clock_init,@function
 _rustauto_clock_init:
 	ret
+
+	.weak _rustauto_clock_init_failed
+	.p2align 1
+	.type _rustauto_clock_init_failed,@function
+_rustauto_clock_init_failed:
+	j _halt
 
 	.weak _rustauto_release_secondary_cores
 	.p2align 1

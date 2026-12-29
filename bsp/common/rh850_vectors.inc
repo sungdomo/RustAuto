@@ -8,6 +8,8 @@
  * All 31 non-reset vector handlers and _default_exception_handler are declared
  * .weak so C, C++17, and Rust applications can override any individual slot or
  * the catch-all _default_exception_handler without editing startup assembly.
+ * Each default stub loads its unique vector slot ID (1..31, matching offsets
+ * 0x010..0x1F0) into r10 before branching to _default_exception_handler.
  */
 
 	.section .vectortable,"ax",@progbits
@@ -112,39 +114,258 @@ _reset_vector:
 
 	.p2align 2
 _syserr_handler:
+	mov 1, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _hvtrap_handler:
+	mov 2, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _fetrap_handler:
+	mov 3, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _trap0_handler:
+	mov 4, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _trap1_handler:
+	mov 5, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _rie_handler:
+	mov 6, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _fpe_handler:
+	mov 7, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _ucpop_handler:
+	mov 8, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _mip_handler:
+	mov 9, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _pie_handler:
+	mov 10, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _rfu_0b0_handler:
+	mov 11, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _mae_handler:
+	mov 12, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _rfu_0d0_handler:
+	mov 13, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _fenmi_handler:
+	mov 14, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _feint_handler:
+	mov 15, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint0_handler:
+	mov 16, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint1_handler:
+	mov 17, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint2_handler:
+	mov 18, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint3_handler:
+	mov 19, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint4_handler:
+	mov 20, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint5_handler:
+	mov 21, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint6_handler:
+	mov 22, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint7_handler:
+	mov 23, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint8_handler:
+	mov 24, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint9_handler:
+	mov 25, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint10_handler:
+	mov 26, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint11_handler:
+	mov 27, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint12_handler:
+	mov 28, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint13_handler:
+	mov 29, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint14_handler:
+	mov 30, r10
+	jr _default_exception_handler
+
+	.p2align 2
 _eiint15_handler:
+	mov 31, r10
 	jr _default_exception_handler
 
 	.p2align 2
 _default_exception_handler:
 	halt
 	jr _default_exception_handler
+
+	.weak _default_eiint_handler
+	.p2align 2
+_default_eiint_handler:
+	jr _default_exception_handler
+
+/* Default weak channel-indexed EIINT table (.eiint_table, CC-RH EIINTTBL equivalent).
+ *
+ * 1024 32-bit handler addresses (channels 0..=1023: INTC1 0..=31 + INTC2 32..=1023),
+ * 512-byte aligned (.p2align 9) as required by INTBP (SR4, 1) table-reference mode.
+ * Override individual channels via `rustauto_rh850::rh850_eiint_vector!` or strong
+ * `_eiint_ch<N>_handler` symbols.
+ */
+.macro _rh850_eiint_weak ch
+	.weak _eiint_ch\ch\()_handler
+.endm
+
+.macro _rh850_eiint_label ch
+_eiint_ch\ch\()_handler:
+.endm
+
+.macro _rh850_eiint_entry ch
+	.long _eiint_ch\ch\()_handler
+.endm
+
+.macro _rh850_eiint_row10 pfx, op
+	\op \pfx\()0
+	\op \pfx\()1
+	\op \pfx\()2
+	\op \pfx\()3
+	\op \pfx\()4
+	\op \pfx\()5
+	\op \pfx\()6
+	\op \pfx\()7
+	\op \pfx\()8
+	\op \pfx\()9
+.endm
+
+.macro _rh850_eiint_row100 pfx, op
+	_rh850_eiint_row10 \pfx\()0, \op
+	_rh850_eiint_row10 \pfx\()1, \op
+	_rh850_eiint_row10 \pfx\()2, \op
+	_rh850_eiint_row10 \pfx\()3, \op
+	_rh850_eiint_row10 \pfx\()4, \op
+	_rh850_eiint_row10 \pfx\()5, \op
+	_rh850_eiint_row10 \pfx\()6, \op
+	_rh850_eiint_row10 \pfx\()7, \op
+	_rh850_eiint_row10 \pfx\()8, \op
+	_rh850_eiint_row10 \pfx\()9, \op
+.endm
+
+.macro _rh850_eiint_all1024 op
+	\op 0
+	\op 1
+	\op 2
+	\op 3
+	\op 4
+	\op 5
+	\op 6
+	\op 7
+	\op 8
+	\op 9
+	_rh850_eiint_row10 1, \op
+	_rh850_eiint_row10 2, \op
+	_rh850_eiint_row10 3, \op
+	_rh850_eiint_row10 4, \op
+	_rh850_eiint_row10 5, \op
+	_rh850_eiint_row10 6, \op
+	_rh850_eiint_row10 7, \op
+	_rh850_eiint_row10 8, \op
+	_rh850_eiint_row10 9, \op
+	_rh850_eiint_row100 1, \op
+	_rh850_eiint_row100 2, \op
+	_rh850_eiint_row100 3, \op
+	_rh850_eiint_row100 4, \op
+	_rh850_eiint_row100 5, \op
+	_rh850_eiint_row100 6, \op
+	_rh850_eiint_row100 7, \op
+	_rh850_eiint_row100 8, \op
+	_rh850_eiint_row100 9, \op
+	_rh850_eiint_row10 100, \op
+	_rh850_eiint_row10 101, \op
+	\op 1020
+	\op 1021
+	\op 1022
+	\op 1023
+.endm
+
+	_rh850_eiint_all1024 _rh850_eiint_weak
+
+	.p2align 2
+	_rh850_eiint_all1024 _rh850_eiint_label
+	jr _default_eiint_handler
+
+	.section .eiint_table,"a",@progbits
+	.p2align 9
+_rh850_eiint_table:
+	_rh850_eiint_all1024 _rh850_eiint_entry

@@ -158,8 +158,9 @@ cargo run --offline --release [-- [OPTIONS]]
 | `--gdb-target <H:P>` | Remote GDB server address for `--backend gdb` |
 | `--gdb-bin <PATH>` | GDB executable path or name for `--backend gdb` |
 | `--gdb-mode <MODE>` | GDB execution mode: `batch` (default) or `interactive` |
+| `--gdb-stream` | Use GDB-MI memory reads/writes for `_SEGGER_RTT` console streaming in `--backend gdb` |
 | `--sim-cmd <TEMPLATE>` | External simulator command template for `--backend external` (placeholders: `{elf}`, `{cpu}`, `{halt_symbol}`, `{timeout_ms}`) |
-| `-q`, `--quiet` | Suppress streaming target `_SEGGER_RTT` console output (print only the `d2` summary) |
+| `-q`, `--quiet` | Suppress target `_SEGGER_RTT` console output (print only the summary) |
 | `--no-console` | Alias for `--quiet` |
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |

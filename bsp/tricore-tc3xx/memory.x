@@ -1,3 +1,9 @@
+/* GENERATED FILE -- DO NOT EDIT DIRECTLY.
+ * Template:   bsp/common/ld/tricore-flash.x.in
+ * Parameters: bsp/common/ld/targets.json
+ * Regenerate: python3 scripts/gen-bsp-linker-scripts.py
+ */
+
 /* RustAuto LLD Linker Script Template for Infineon AURIX TC3xx (Multi-Core CPU0..CPU5) */
 /* Representative TC39x memory layout; adjust sizes per TC37x / TC39x variant.          */
 
@@ -34,6 +40,7 @@ ENTRY(_start)
 PROVIDE(__CSA_SIZE   = 8K);  /* Must be a multiple of 64 bytes */
 PROVIDE(__STACK_SIZE = 16K);
 PROVIDE(__ISTACK0_SIZE = 4K);
+PROVIDE(__HEAP_SIZE  = 16K);
 
 PROVIDE(__CSA1_SIZE    = 8K);
 PROVIDE(__CSA2_SIZE    = 8K);
@@ -69,14 +76,76 @@ SECTIONS
   .traptab_tc0 : ALIGN(256)
   {
     __TRAPTAB_CPU0 = .;
-    KEEP(*(.traptab_tc0 .traptab*))
+    KEEP(*(.traptab_tc0 .traptab_tc0.* .traptab))
   } > PFLASH0
+
+  .traptab_tc1 : ALIGN(256)
+  {
+    KEEP(*(.traptab_tc1 .traptab_tc1.*))
+  } > PFLASH0
+
+  .traptab_tc2 : ALIGN(256)
+  {
+    KEEP(*(.traptab_tc2 .traptab_tc2.*))
+  } > PFLASH0
+
+  .traptab_tc3 : ALIGN(256)
+  {
+    KEEP(*(.traptab_tc3 .traptab_tc3.*))
+  } > PFLASH0
+
+  .traptab_tc4 : ALIGN(256)
+  {
+    KEEP(*(.traptab_tc4 .traptab_tc4.*))
+  } > PFLASH0
+
+  .traptab_tc5 : ALIGN(256)
+  {
+    KEEP(*(.traptab_tc5 .traptab_tc5.*))
+  } > PFLASH0
+
+  PROVIDE(__TRAPTAB_CPU1 = (SIZEOF(.traptab_tc1) > 0) ? ADDR(.traptab_tc1) : __TRAPTAB_CPU0);
+  PROVIDE(__TRAPTAB_CPU2 = (SIZEOF(.traptab_tc2) > 0) ? ADDR(.traptab_tc2) : __TRAPTAB_CPU0);
+  PROVIDE(__TRAPTAB_CPU3 = (SIZEOF(.traptab_tc3) > 0) ? ADDR(.traptab_tc3) : __TRAPTAB_CPU0);
+  PROVIDE(__TRAPTAB_CPU4 = (SIZEOF(.traptab_tc4) > 0) ? ADDR(.traptab_tc4) : __TRAPTAB_CPU0);
+  PROVIDE(__TRAPTAB_CPU5 = (SIZEOF(.traptab_tc5) > 0) ? ADDR(.traptab_tc5) : __TRAPTAB_CPU0);
 
   .inttab_tc0 : ALIGN(8192)
   {
     __INTTAB_CPU0 = .;
-    KEEP(*(.inttab_tc0 .inttab*))
+    KEEP(*(.inttab_tc0 .inttab_tc0.* .inttab))
   } > PFLASH0
+
+  .inttab_tc1 : ALIGN(8192)
+  {
+    KEEP(*(.inttab_tc1 .inttab_tc1.*))
+  } > PFLASH0
+
+  .inttab_tc2 : ALIGN(8192)
+  {
+    KEEP(*(.inttab_tc2 .inttab_tc2.*))
+  } > PFLASH0
+
+  .inttab_tc3 : ALIGN(8192)
+  {
+    KEEP(*(.inttab_tc3 .inttab_tc3.*))
+  } > PFLASH0
+
+  .inttab_tc4 : ALIGN(8192)
+  {
+    KEEP(*(.inttab_tc4 .inttab_tc4.*))
+  } > PFLASH0
+
+  .inttab_tc5 : ALIGN(8192)
+  {
+    KEEP(*(.inttab_tc5 .inttab_tc5.*))
+  } > PFLASH0
+
+  PROVIDE(__INTTAB_CPU1 = (SIZEOF(.inttab_tc1) > 0) ? ADDR(.inttab_tc1) : __INTTAB_CPU0);
+  PROVIDE(__INTTAB_CPU2 = (SIZEOF(.inttab_tc2) > 0) ? ADDR(.inttab_tc2) : __INTTAB_CPU0);
+  PROVIDE(__INTTAB_CPU3 = (SIZEOF(.inttab_tc3) > 0) ? ADDR(.inttab_tc3) : __INTTAB_CPU0);
+  PROVIDE(__INTTAB_CPU4 = (SIZEOF(.inttab_tc4) > 0) ? ADDR(.inttab_tc4) : __INTTAB_CPU0);
+  PROVIDE(__INTTAB_CPU5 = (SIZEOF(.inttab_tc5) > 0) ? ADDR(.inttab_tc5) : __INTTAB_CPU0);
 
   .text : ALIGN(4)
   {
@@ -101,9 +170,37 @@ SECTIONS
   .init_array : ALIGN(4)
   {
     PROVIDE_HIDDEN(__init_array_start = .);
-    KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
-    KEEP(*(.init_array))
+    KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) SORT_BY_INIT_PRIORITY(.ctors.*)))
+    KEEP(*(.init_array .ctors))
     PROVIDE_HIDDEN(__init_array_end = .);
+  } > PFLASH0
+
+  .fini_array : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__fini_array_start = .);
+    KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*) SORT_BY_INIT_PRIORITY(.dtors.*)))
+    KEEP(*(.fini_array .dtors))
+    PROVIDE_HIDDEN(__fini_array_end = .);
+  } > PFLASH0
+
+  .gcc_except_table : ALIGN(4)
+  {
+    KEEP(*(.gcc_except_table .gcc_except_table.*))
+  } > PFLASH0
+
+  .eh_frame_hdr : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__eh_frame_hdr_start = .);
+    KEEP(*(.eh_frame_hdr))
+    PROVIDE_HIDDEN(__eh_frame_hdr_end = .);
+  } > PFLASH0
+
+  .eh_frame : ALIGN(4)
+  {
+    PROVIDE_HIDDEN(__eh_frame_start = .);
+    KEEP(*(.eh_frame .eh_frame.*))
+    LONG(0);
+    PROVIDE_HIDDEN(__eh_frame_end = .);
   } > PFLASH0
 
   /* Linker-generated startup clear & copy tables (iLLD/TASKING tuple layout) */
@@ -251,7 +348,7 @@ SECTIONS
     __BSS_END = .;
   } > DSPR0
 
-  /* Core 0 Hardware Context Save Area (CSA), Interrupt Stack, and User Stack */
+  /* Core 0 Hardware Context Save Area (CSA), Heap, Interrupt Stack, and User Stack */
   .csa (NOLOAD) : ALIGN(64)
   {
     __CSA0_BEGIN = .;
@@ -260,6 +357,14 @@ SECTIONS
     . = ALIGN(64);
     __CSA0_END = .;
     __CSA_END = .;
+  } > DSPR0
+
+  .heap (NOLOAD) : ALIGN(8)
+  {
+    __HEAP_BEGIN = .;
+    . += __HEAP_SIZE;
+    . = ALIGN(8);
+    __HEAP_END = .;
   } > DSPR0
 
   .istack (NOLOAD) : ALIGN(8)
@@ -403,7 +508,6 @@ SECTIONS
 
   /DISCARD/ :
   {
-    *(.eh_frame*)
     *(.ARM.exidx*)
   }
 }

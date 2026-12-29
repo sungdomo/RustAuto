@@ -13,11 +13,23 @@ pub struct ExternalSimConfig {
     pub timeout_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalFlashConfig {
+    pub template: String,
+    pub cpu: String,
+    pub halt_symbol: String,
+    pub timeout_ms: u64,
+}
+
 /// Splits a command template into an explicit argument vector without invoking a shell.
 ///
 /// Supports whitespace separation, single quotes (`'...'`), double quotes (`"..."`),
 /// and backslash escapes outside single quotes.
 pub fn split_command_template(template: &str) -> Result<Vec<String>, String> {
+    split_command_template_labeled(template, "--sim-cmd / RUSTAUTO_SIM_CMD")
+}
+
+fn split_command_template_labeled(template: &str, label: &str) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut token_started = false;
@@ -40,9 +52,7 @@ pub fn split_command_template(template: &str) -> Result<Vec<String>, String> {
                 '"' => in_double = false,
                 '\\' => {
                     let Some(escaped) = chars.next() else {
-                        return Err(
-                            "trailing escape in --sim-cmd / RUSTAUTO_SIM_CMD template".to_string()
-                        );
+                        return Err(format!("trailing escape in {label} template"));
                     };
                     match escaped {
                         '"' | '\\' => current.push(escaped),
@@ -68,9 +78,7 @@ pub fn split_command_template(template: &str) -> Result<Vec<String>, String> {
             }
             '\\' => {
                 let Some(escaped) = chars.next() else {
-                    return Err(
-                        "trailing escape in --sim-cmd / RUSTAUTO_SIM_CMD template".to_string()
-                    );
+                    return Err(format!("trailing escape in {label} template"));
                 };
                 current.push(escaped);
                 token_started = true;
@@ -89,13 +97,13 @@ pub fn split_command_template(template: &str) -> Result<Vec<String>, String> {
     }
 
     if in_single || in_double {
-        return Err("unterminated quote in --sim-cmd / RUSTAUTO_SIM_CMD template".to_string());
+        return Err(format!("unterminated quote in {label} template"));
     }
     if token_started {
         tokens.push(current);
     }
     if tokens.is_empty() {
-        return Err("--sim-cmd / RUSTAUTO_SIM_CMD template must not be empty".to_string());
+        return Err(format!("{label} template must not be empty"));
     }
 
     Ok(tokens)
@@ -152,6 +160,48 @@ pub fn expand_sim_command(
         .collect())
 }
 
+/// Tokenizes a `--flash-cmd` / `RUSTAUTO_FLASH_CMD` template and safely substitutes
+/// `{elf}`, `{cpu}`, `{halt_symbol}`, and `{timeout_ms}` without shell evaluation.
+pub fn expand_flash_command(
+    template: &str,
+    elf_path: &Path,
+    cpu: &str,
+    halt_symbol: &str,
+    timeout_ms: u64,
+) -> Result<Vec<String>, String> {
+    let raw_tokens = split_command_template_labeled(template, "--flash-cmd / RUSTAUTO_FLASH_CMD")?;
+    let elf_str = elf_path.display().to_string();
+    let timeout_str = timeout_ms.to_string();
+    Ok(raw_tokens
+        .into_iter()
+        .map(|tok| expand_token(&tok, &elf_str, cpu, halt_symbol, &timeout_str))
+        .collect())
+}
+
+fn spawn_external_argv(argv: &[String], timeout_ms: u64, kind: &str) -> Result<i32, String> {
+    let program = &argv[0];
+    let args = &argv[1..];
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| format!("failed to spawn {kind} '{program}': {e}"))?;
+
+    let exit_status = wait_child_with_timeout(&mut child, Duration::from_millis(timeout_ms))
+        .map_err(|e| format!("failed while waiting for {kind} '{program}': {e}"))?;
+
+    let Some(status) = exit_status else {
+        return Err(format!("{kind} '{program}' timed out after {timeout_ms}ms"));
+    };
+
+    status
+        .code()
+        .ok_or_else(|| format!("{kind} '{program}' terminated by signal ({status})"))
+}
+
 /// Validates an ELF32 binary and runs the configured external simulator command
 /// directly with timeout enforcement, returning the simulator's exit code.
 pub fn run_elf_external(
@@ -168,31 +218,26 @@ pub fn run_elf_external(
         &cfg.halt_symbol,
         cfg.timeout_ms,
     )?;
+    spawn_external_argv(&argv, cfg.timeout_ms, "external simulator")
+}
 
-    let program = &argv[0];
-    let args = &argv[1..];
-
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|e| format!("failed to spawn external simulator '{program}': {e}"))?;
-
-    let exit_status = wait_child_with_timeout(&mut child, Duration::from_millis(cfg.timeout_ms))
-        .map_err(|e| format!("failed while waiting for external simulator '{program}': {e}"))?;
-
-    let Some(status) = exit_status else {
-        return Err(format!(
-            "external simulator '{program}' timed out after {}ms",
-            cfg.timeout_ms
-        ));
-    };
-
-    status
-        .code()
-        .ok_or_else(|| format!("external simulator '{program}' terminated by signal ({status})"))
+/// Validates an ELF32 binary and invokes the configured external vendor flasher CLI
+/// (e.g. AurixFlasher, MemTool, PLS UDE, or Renesas `rfp-cli`) directly without a shell.
+pub fn run_elf_flash_external(
+    elf_path: &Path,
+    elf_bytes: &[u8],
+    arch: Architecture,
+    cfg: &ExternalFlashConfig,
+) -> Result<i32, String> {
+    validate_for_arch(elf_bytes, arch)?;
+    let argv = expand_flash_command(
+        &cfg.template,
+        elf_path,
+        &cfg.cpu,
+        &cfg.halt_symbol,
+        cfg.timeout_ms,
+    )?;
+    spawn_external_argv(&argv, cfg.timeout_ms, "external flasher")
 }
 
 #[cfg(test)]
@@ -244,5 +289,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(argv, vec!["my sim", "--fmt={unknown}", "--elf=app.elf"]);
+    }
+
+    #[test]
+    fn expands_flash_command_for_vendor_cli_flashers_without_shell() {
+        let elf = Path::new("/tmp/ecu firmware; $(touch /tmp/pwn).elf");
+        let aurix = expand_flash_command(
+            "AURIXFlasher -hex \"{elf}\" -device {cpu} -timeout {timeout_ms}",
+            elf,
+            "tc37x",
+            "_halt",
+            15000,
+        )
+        .unwrap();
+        assert_eq!(
+            aurix,
+            vec![
+                "AURIXFlasher",
+                "-hex",
+                "/tmp/ecu firmware; $(touch /tmp/pwn).elf",
+                "-device",
+                "tc37x",
+                "-timeout",
+                "15000",
+            ]
+        );
+
+        let rfp = expand_flash_command(
+            "rfp-cli -device {cpu} -tool e2 -file {elf} -a",
+            Path::new("build/app.elf"),
+            "rh850g4mh",
+            "_halt",
+            10000,
+        )
+        .unwrap();
+        assert_eq!(
+            rfp,
+            vec![
+                "rfp-cli",
+                "-device",
+                "rh850g4mh",
+                "-tool",
+                "e2",
+                "-file",
+                "build/app.elf",
+                "-a",
+            ]
+        );
+
+        let err =
+            expand_flash_command("   ", Path::new("app.elf"), "tc37x", "_halt", 5000).unwrap_err();
+        assert!(err.contains("--flash-cmd"), "{err}");
     }
 }

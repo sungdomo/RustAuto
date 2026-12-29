@@ -1,3 +1,9 @@
+/* GENERATED FILE -- DO NOT EDIT DIRECTLY.
+ * Template:   bsp/common/ld/tricore-illd.ld.in
+ * Parameters: bsp/common/ld/targets.json
+ * Regenerate: python3 scripts/gen-bsp-linker-scripts.py
+ */
+
 /* Infineon AURIX TC4Dx (TC1.8) iLLD / TASKING-Compatible GNU Linker Script */
 /* Exports standard iLLD/TASKING multi-core symbols alongside RustAuto SDA & coverage. */
 
@@ -69,24 +75,117 @@ SECTIONS
     KEEP(*(.bmhd_0_copy))
   } > UCB_BMHD0_COPY
 
-  /* Strictly monotonic PFLASH0 placement: .traptab_tc0 before .inttab_tc0 */
+  /* Strictly monotonic PFLASH0 placement: .traptab_tc0..5 before .inttab_tc0..5 */
   .traptab_tc0 (0x80000100) : ALIGN(256)
   {
     __TRAPTAB_CPU0 = .;
-    KEEP(*(.traptab_tc0 .traptab*))
+    KEEP(*(.traptab_tc0 .traptab_tc0.* .traptab))
   } > PFLASH0
+
+  .traptab_tc1 : ALIGN(256)
+  {
+    KEEP(*(.traptab_tc1 .traptab_tc1.*))
+  } > PFLASH0
+
+  .traptab_tc2 : ALIGN(256)
+  {
+    KEEP(*(.traptab_tc2 .traptab_tc2.*))
+  } > PFLASH0
+
+  .traptab_tc3 : ALIGN(256)
+  {
+    KEEP(*(.traptab_tc3 .traptab_tc3.*))
+  } > PFLASH0
+
+  .traptab_tc4 : ALIGN(256)
+  {
+    KEEP(*(.traptab_tc4 .traptab_tc4.*))
+  } > PFLASH0
+
+  .traptab_tc5 : ALIGN(256)
+  {
+    KEEP(*(.traptab_tc5 .traptab_tc5.*))
+  } > PFLASH0
+
+  PROVIDE(__TRAPTAB_CPU1 = (SIZEOF(.traptab_tc1) > 0) ? ADDR(.traptab_tc1) : __TRAPTAB_CPU0);
+  PROVIDE(__TRAPTAB_CPU2 = (SIZEOF(.traptab_tc2) > 0) ? ADDR(.traptab_tc2) : __TRAPTAB_CPU0);
+  PROVIDE(__TRAPTAB_CPU3 = (SIZEOF(.traptab_tc3) > 0) ? ADDR(.traptab_tc3) : __TRAPTAB_CPU0);
+  PROVIDE(__TRAPTAB_CPU4 = (SIZEOF(.traptab_tc4) > 0) ? ADDR(.traptab_tc4) : __TRAPTAB_CPU0);
+  PROVIDE(__TRAPTAB_CPU5 = (SIZEOF(.traptab_tc5) > 0) ? ADDR(.traptab_tc5) : __TRAPTAB_CPU0);
 
   .inttab_tc0 (0x80002000) : ALIGN(8192)
   {
     __INTTAB_CPU0 = .;
-    KEEP(*(.inttab_tc0 .inttab*))
+    KEEP(*(.inttab_tc0 .inttab_tc0.* .inttab))
   } > PFLASH0
+
+  .inttab_tc1 : ALIGN(8192)
+  {
+    KEEP(*(.inttab_tc1 .inttab_tc1.*))
+  } > PFLASH0
+
+  .inttab_tc2 : ALIGN(8192)
+  {
+    KEEP(*(.inttab_tc2 .inttab_tc2.*))
+  } > PFLASH0
+
+  .inttab_tc3 : ALIGN(8192)
+  {
+    KEEP(*(.inttab_tc3 .inttab_tc3.*))
+  } > PFLASH0
+
+  .inttab_tc4 : ALIGN(8192)
+  {
+    KEEP(*(.inttab_tc4 .inttab_tc4.*))
+  } > PFLASH0
+
+  .inttab_tc5 : ALIGN(8192)
+  {
+    KEEP(*(.inttab_tc5 .inttab_tc5.*))
+  } > PFLASH0
+
+  PROVIDE(__INTTAB_CPU1 = (SIZEOF(.inttab_tc1) > 0) ? ADDR(.inttab_tc1) : __INTTAB_CPU0);
+  PROVIDE(__INTTAB_CPU2 = (SIZEOF(.inttab_tc2) > 0) ? ADDR(.inttab_tc2) : __INTTAB_CPU0);
+  PROVIDE(__INTTAB_CPU3 = (SIZEOF(.inttab_tc3) > 0) ? ADDR(.inttab_tc3) : __INTTAB_CPU0);
+  PROVIDE(__INTTAB_CPU4 = (SIZEOF(.inttab_tc4) > 0) ? ADDR(.inttab_tc4) : __INTTAB_CPU0);
+  PROVIDE(__INTTAB_CPU5 = (SIZEOF(.inttab_tc5) > 0) ? ADDR(.inttab_tc5) : __INTTAB_CPU0);
 
   .hvtab_tc0 : ALIGN(256)
   {
     __HVTAB_CPU0 = .;
-    KEEP(*(.hvtab_tc0 .hvtab*))
+    KEEP(*(.hvtab_tc0 .hvtab_tc0.* .hvtab))
   } > PFLASH0
+
+  .hvtab_tc1 : ALIGN(256)
+  {
+    KEEP(*(.hvtab_tc1 .hvtab_tc1.*))
+  } > PFLASH0
+
+  .hvtab_tc2 : ALIGN(256)
+  {
+    KEEP(*(.hvtab_tc2 .hvtab_tc2.*))
+  } > PFLASH0
+
+  .hvtab_tc3 : ALIGN(256)
+  {
+    KEEP(*(.hvtab_tc3 .hvtab_tc3.*))
+  } > PFLASH0
+
+  .hvtab_tc4 : ALIGN(256)
+  {
+    KEEP(*(.hvtab_tc4 .hvtab_tc4.*))
+  } > PFLASH0
+
+  .hvtab_tc5 : ALIGN(256)
+  {
+    KEEP(*(.hvtab_tc5 .hvtab_tc5.*))
+  } > PFLASH0
+
+  PROVIDE(__HVTAB_CPU1 = (SIZEOF(.hvtab_tc1) > 0) ? ADDR(.hvtab_tc1) : __HVTAB_CPU0);
+  PROVIDE(__HVTAB_CPU2 = (SIZEOF(.hvtab_tc2) > 0) ? ADDR(.hvtab_tc2) : __HVTAB_CPU0);
+  PROVIDE(__HVTAB_CPU3 = (SIZEOF(.hvtab_tc3) > 0) ? ADDR(.hvtab_tc3) : __HVTAB_CPU0);
+  PROVIDE(__HVTAB_CPU4 = (SIZEOF(.hvtab_tc4) > 0) ? ADDR(.hvtab_tc4) : __HVTAB_CPU0);
+  PROVIDE(__HVTAB_CPU5 = (SIZEOF(.hvtab_tc5) > 0) ? ADDR(.hvtab_tc5) : __HVTAB_CPU0);
 
   .text : ALIGN(4)
   {

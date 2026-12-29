@@ -79,11 +79,13 @@ SECTIONS
   .clear_sec : ALIGN(4)
   {
     __clear_table = .;
-    LONG(0 + ADDR(.bss));   LONG(SIZEOF(.bss));
-    LONG(0 + ADDR(.sbss));  LONG(SIZEOF(.sbss));
-    LONG(0 + ADDR(.zbss));  LONG(SIZEOF(.zbss));
-    LONG(0 + ADDR(.sbss3)); LONG(SIZEOF(.sbss3));
-    LONG(0 + ADDR(.sbss4)); LONG(SIZEOF(.sbss4));
+    LONG(0 + ADDR(.bss));             LONG(SIZEOF(.bss));
+    LONG(0 + ADDR(.sbss));            LONG(SIZEOF(.sbss));
+    LONG(0 + ADDR(.zbss));            LONG(SIZEOF(.zbss));
+    LONG(0 + ADDR(.sbss3));           LONG(SIZEOF(.sbss3));
+    LONG(0 + ADDR(.sbss4));           LONG(SIZEOF(.sbss4));
+    LONG(0 + ADDR(__llvm_prf_cnts));  LONG(SIZEOF(__llvm_prf_cnts));
+    LONG(0 + ADDR(__llvm_prf_bits));  LONG(SIZEOF(__llvm_prf_bits));
     LONG(-1); LONG(-1);
   } > PFLASH0
 
@@ -148,14 +150,14 @@ SECTIONS
     PROVIDE(__stop___llvm_prf_data = .);
   } > PFLASH0
 
-  __llvm_prf_cnts : ALIGN(8)
+  __llvm_prf_cnts (NOLOAD) : ALIGN(8)
   {
     PROVIDE(__start___llvm_prf_cnts = .);
     KEEP(*(__llvm_prf_cnts))
     PROVIDE(__stop___llvm_prf_cnts = .);
   } > DSPR0
 
-  __llvm_prf_bits : ALIGN(8)
+  __llvm_prf_bits (NOLOAD) : ALIGN(8)
   {
     PROVIDE(__start___llvm_prf_bits = .);
     KEEP(*(__llvm_prf_bits))

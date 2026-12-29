@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib.util
 import io
 from pathlib import Path
 import struct
@@ -14,6 +15,7 @@ import tempfile
 import types
 import unittest
 from unittest import mock
+import zlib
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -31,6 +33,7 @@ def build_elf32(
     sections: list[tuple[str, int]] | None = None,
     ei_class: int = 1,
     ei_data: int = 1,
+    e_machine: int = 44,
 ) -> bytes:
     """Build a minimal valid ELF32 image with optional PT_LOAD segments, symbols, and sections."""
     segments = segments or []
@@ -177,7 +180,7 @@ def build_elf32(
     ehdr = e_ident + struct.pack(
         "<HHIIIIIHHHHHH",
         2,  # ET_EXEC
-        44,  # EM_TRICORE
+        e_machine,
         1,  # EV_CURRENT
         entry,
         phoff,
@@ -804,6 +807,215 @@ class TestRefactoredScriptsHygiene(unittest.TestCase):
             self.assertIn("walk_csa_chain(", src, msg=f"{name} must call shared walk_csa_chain")
             for pat in forbidden:
                 self.assertNotIn(pat, src, msg=f"{name} still contains local CSA logic {pat}")
+
+
+def _make_bmhd_blob(
+    *,
+    bmhdid: int = hil_common.BMHD_MAGIC,
+    stad: int = 0x80000000,
+    corrupt_crc: bool = False,
+    confirmation: int = hil_common.CONFIRMATION_UNLOCKED,
+) -> bytes:
+    buf = bytearray(512)
+    struct.pack_into("<HHI", buf, 0, 0x00FE, bmhdid, stad)
+    crc = zlib.crc32(bytes(buf[:8])) & 0xFFFFFFFF
+    if corrupt_crc:
+        crc ^= 0x1
+    struct.pack_into("<II", buf, 8, crc, (~crc) & 0xFFFFFFFF)
+    struct.pack_into("<I", buf, 0x1F0, confirmation)
+    return bytes(buf)
+
+
+def _load_hil_u2b24e():
+    spec = importlib.util.spec_from_file_location(
+        "hil_u2b24e_mod", SCRIPTS_DIR / "hil-u2b24e.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestHardwareFlashOptIn(unittest.TestCase):
+    def test_tc4d9_flash_defaults_off_and_validates_bmhd_and_ucb_lock(self) -> None:
+        args = hil_common.parse_tc4d9_args("flash-default", "/tmp/fw.elf", argv=[])
+        self.assertFalse(args.flash)
+        self.assertFalse(args.allow_confirmed_ucb)
+
+        flash_args = hil_common.parse_tc4d9_args(
+            "flash-optin", "/tmp/fw.elf", argv=["--flash", "--allow-confirmed-ucb"]
+        )
+        self.assertTrue(flash_args.flash)
+        self.assertTrue(flash_args.allow_confirmed_ucb)
+
+        with tempfile.TemporaryDirectory() as td:
+            # Valid PFLASH + unlocked BMHD passes
+            good_elf = Path(td) / "good_flash.elf"
+            good_elf.write_bytes(
+                build_elf32(
+                    entry=0x80000000,
+                    segments=[
+                        (0x80000000, b"\x00\x00\x00\x00" * 4, 16),
+                        (0xAE400000, _make_bmhd_blob(), 512),
+                    ],
+                    symbols=[("_start", 0x80000000, 16), ("_halt", 0x80000010, 4)],
+                )
+            )
+            info = hil_common.parse_elf32(good_elf, check_ram=False)
+            hil_common.validate_tc4d9_flash_elf(info)
+
+            # RAM-only ELF rejected in Flash mode
+            ram_elf = Path(td) / "ram_only.elf"
+            ram_elf.write_bytes(
+                build_elf32(entry=0x70100000, segments=[(0x70100000, b"\x01\x02\x03\x04", 4)])
+            )
+            with self.assertRaises(RuntimeError):
+                hil_common.validate_tc4d9_flash_elf(
+                    hil_common.parse_elf32(ram_elf, check_ram=False)
+                )
+
+            # Corrupt BMHD CRC rejected
+            bad_crc = Path(td) / "bad_crc.elf"
+            bad_crc.write_bytes(
+                build_elf32(
+                    entry=0x80000000,
+                    segments=[
+                        (0x80000000, b"\x00" * 16, 16),
+                        (0xAE400000, _make_bmhd_blob(corrupt_crc=True), 512),
+                    ],
+                )
+            )
+            with self.assertRaises(RuntimeError):
+                hil_common.validate_tc4d9_flash_elf(
+                    hil_common.parse_elf32(bad_crc, check_ram=False)
+                )
+
+            # Confirmed UCB rejected unless allow_confirmed_ucb=True
+            confirmed = Path(td) / "confirmed_ucb.elf"
+            confirmed.write_bytes(
+                build_elf32(
+                    entry=0x80000000,
+                    segments=[
+                        (0x80000000, b"\x00" * 16, 16),
+                        (
+                            0xAE400000,
+                            _make_bmhd_blob(confirmation=hil_common.CONFIRMATION_CONFIRMED),
+                            512,
+                        ),
+                    ],
+                )
+            )
+            conf_info = hil_common.parse_elf32(confirmed, check_ram=False)
+            with self.assertRaises(RuntimeError):
+                hil_common.validate_tc4d9_flash_elf(conf_info, allow_confirmed_ucb=False)
+            hil_common.validate_tc4d9_flash_elf(conf_info, allow_confirmed_ucb=True)
+
+    def test_run_tc4d9_mailbox_test_flash_mode_uses_loader_not_ram_upload(self) -> None:
+        pkg, ic, _cmgr, _sess, ec, dc = make_fake_ic()
+        loader = mock.MagicMock(name="CLoaderController")
+        ic.CLoaderController = mock.MagicMock(return_value=loader)
+        dc.readMemory.return_value = struct.pack("<2I", 0x52555354, 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            flash_elf = Path(td) / "flash.elf"
+            flash_elf.write_bytes(
+                build_elf32(
+                    entry=0x80000000,
+                    segments=[
+                        (0x80000000, b"\x00" * 16, 16),
+                        (0xAE400000, _make_bmhd_blob(), 512),
+                    ],
+                    symbols=[("_start", 0x80000000, 16), ("_halt", 0x80000010, 4)],
+                )
+            )
+            args = hil_common.parse_tc4d9_args("flash", str(flash_elf), argv=["--flash"])
+            with (
+                mock.patch.dict(sys.modules, {"isystem": pkg, "isystem.connect": ic}),
+                mock.patch.object(hil_common, "port_open", return_value=True),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc = hil_common.run_tc4d9_mailbox_test(
+                    args,
+                    expected={"magic": 0x52555354, "ok": 1},
+                    suite_label="FLASH HIL",
+                )
+
+        self.assertEqual(rc, 0)
+        loader.downloadFile.assert_called_once_with(hil_common.to_wine_path(flash_elf))
+        ec.reset.assert_called()
+        # Only zero_mailbox wrote memory; no RAM write_segments occurred
+        self.assertEqual(dc.writeMemory.call_count, 1)
+        self.assertEqual(dc.writeMemory.call_args.args[2], hil_common.MAILBOX_ADDR)
+
+    def test_hil_u2b24e_flash_validation_and_gdb_script(self) -> None:
+        mod = _load_hil_u2b24e()
+        with tempfile.TemporaryDirectory() as td:
+            # Valid CFLASH + valid OPBT (OCD enabled)
+            opbt_ok = struct.pack("<8I", 0xFFFFFFFF, *([0xFFFFFFFF] * 7))
+            good_elf = Path(td) / "u2b24e_flash.elf"
+            good_elf.write_bytes(
+                build_elf32(
+                    entry=0x00000000,
+                    e_machine=36,
+                    segments=[
+                        (0x00000000, b"\x00" * 32, 32),
+                        (0xFF320080, opbt_ok, 32),
+                    ],
+                    symbols=[("_start", 0x00000000, 16)],
+                )
+            )
+            entry, _flags, segs, _syms = mod.parse_flash_elf(str(good_elf))
+            self.assertEqual(entry, 0x00000000)
+            self.assertEqual(len(segs), 2)
+
+            # RAM-only ELF rejected in flash mode
+            ram_elf = Path(td) / "u2b24e_ram.elf"
+            ram_elf.write_bytes(
+                build_elf32(
+                    entry=0xFDE00000,
+                    e_machine=36,
+                    segments=[(0xFDE00000, b"\x01\x02\x03\x04", 4)],
+                )
+            )
+            with self.assertRaises(RuntimeError):
+                mod.parse_flash_elf(str(ram_elf))
+
+            # OCD-disabled OPBT rejected
+            opbt_locked = struct.pack("<8I", 0x7FFFFFFF, *([0xFFFFFFFF] * 7))
+            locked_elf = Path(td) / "u2b24e_locked.elf"
+            locked_elf.write_bytes(
+                build_elf32(
+                    entry=0x00000000,
+                    e_machine=36,
+                    segments=[
+                        (0x00000000, b"\x00" * 32, 32),
+                        (0xFF320080, opbt_locked, 32),
+                    ],
+                )
+            )
+            with self.assertRaises(RuntimeError):
+                mod.parse_flash_elf(str(locked_elf))
+
+        # GDB Flash script uses load + compare-sections and never restore
+        script = mod.build_gdb_flash_batch_script("localhost:2331", 0xFDE00000, None)
+        self.assertIn("monitor reset halt", script)
+        self.assertIn("\nload\n", script)
+        self.assertIn("\ncompare-sections\n", script)
+        self.assertIn("\nmonitor reset\n", script)
+        self.assertNotIn("restore ", script)
+
+    def test_bsp_trace32_scripts_default_ram_and_support_opt_in_flash(self) -> None:
+        for rel in (
+            "bsp/tricore-tc3xx/debug.cmm",
+            "bsp/tricore-tc4xx/debug.cmm",
+            "bsp/rh850-u2x/debug.cmm",
+        ):
+            src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn('&mode="ram"', src, msg=f"{rel} must default to RAM-only mode")
+            self.assertIn('IF STRing.LoWeR("&mode")=="flash"', src, msg=f"{rel} must gate flash")
+            self.assertIn("FLASH.ReProgram ALL /Erase", src, msg=f"{rel} must reprogram flash")
+            self.assertIn("FLASH.ReProgram off", src, msg=f"{rel} must finalize flash")
+            self.assertIn("SYStem.RESetTarget", src, msg=f"{rel} must reset target after flash")
 
 
 if __name__ == "__main__":

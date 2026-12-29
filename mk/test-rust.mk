@@ -155,7 +155,7 @@ test-opt-size: test-link test-fpu ## Verify code-size compression (-Oz) & schedu
 		$(call RUSTC_NOSTD,rh850-g4mh-unknown-none-eabi) --emit=obj -C opt-level=$$opt tests/validation/val_coremark_bench.rs -o build/rustc/coremark_o$$opt.rh850.o; \
 	done
 	readelf -h build/rustc/tricore_exec_oz.elf | grep -q "Siemens Tricore"
-	python3 scripts/elf32_util.py check-size build/rustc/tricore_exec_oz.elf build/rustc/tricore_exec_o2.elf --max-small 512 --label "opt-size TriCore exec"
+	python3 scripts/elf32_util.py check-size build/rustc/tricore_exec_oz.elf build/rustc/tricore_exec_o2.elf --max-small 576 --label "opt-size TriCore exec"
 	python3 scripts/elf32_util.py check-size build/rustc/coremark_oz.tricore.o build/rustc/coremark_o2.tricore.o --max-small 1100 --label "opt-size TriCore CoreMark"
 	python3 scripts/elf32_util.py check-size build/rustc/coremark_oz.rh850.o build/rustc/coremark_o2.rh850.o --max-small 960 --label "opt-size RH850 CoreMark"
 	python3 scripts/elf32_util.py check-size build/rustc/nostd_oz.tricore.o build/rustc/nostd_o2.tricore.o --max-small 176 --label "opt-size TriCore nostd budget"

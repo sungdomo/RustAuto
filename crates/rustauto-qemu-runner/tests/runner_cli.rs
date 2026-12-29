@@ -1017,3 +1017,373 @@ fn runner_invalid_flag_uses_shared_print_arg_error_and_exits_two() {
         "expected help hint, got:\n{stderr}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn runner_gdb_backend_bidirectional_rtt_batch_quiet_and_echo() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let bin = env!("CARGO_BIN_EXE_rustauto-runner");
+    let td = TempDir::new("gdb-rtt-cli");
+    let rh850_elf = td.path().join("rh850_rtt.elf");
+    let tricore_elf = td.path().join("tricore_rtt.elf");
+    let mock_gdb = td.path().join("mock-gdb-rtt.py");
+
+    fs::write(
+        &rh850_elf,
+        build_exec_elf_with_symbols(
+            EM_V800,
+            0xFE00_0000,
+            &[0x00, 0x00, 0x00, 0x00, 0x80, 0x07],
+            &[
+                ("_start", 0xFE00_0000, 4),
+                ("_halt", 0xFE00_0004, 2),
+                ("_SEGGER_RTT", 0xFDE0_0100, 72),
+            ],
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        &tricore_elf,
+        build_exec_elf_with_symbols(
+            EM_TRICORE,
+            0x8000_0000,
+            &[0x00, 0x00, 0x82, 0x52, 0x3c, 0x00],
+            &[
+                ("_start", 0x8000_0000, 4),
+                ("_halt", 0x8000_0004, 2),
+                ("_SEGGER_RTT", 0xD000_0100, 72),
+            ],
+        ),
+    )
+    .unwrap();
+
+    // Mock GDB that parses the generated batch script, reads any restored RTT down
+    // buffer file, echoes it back through aUp[0], and dumps CB + up-buffer files.
+    write_exec_script(
+        &mock_gdb,
+        r#"#!/usr/bin/env python3
+import re, struct, sys
+
+args = sys.argv[1:]
+script_path = args[args.index("-x") + 1]
+script = open(script_path, "r", encoding="utf-8").read()
+
+down_data = b""
+m_down = re.search(r"restore\s+(\S+)\s+binary\s+\$rtt_down_buf", script)
+if m_down:
+    down_data = open(m_down.group(1), "rb").read()
+
+msg = b"hello from firmware\n"
+if down_data:
+    msg += b"stdin=" + down_data
+
+up_addr = 0xD0000200
+down_addr = 0xD0000600
+cb = bytearray(72)
+cb[0:10] = b"SEGGER RTT"
+struct.pack_into("<ii", cb, 16, 1, 1)
+struct.pack_into("<IIIIII", cb, 24, 0x80001000, up_addr, 1024, len(msg), 0, 0)
+struct.pack_into("<IIIIII", cb, 48, 0x80001000, down_addr, 256, len(down_data), len(down_data), 0)
+up_ram = bytearray(1024)
+up_ram[0:len(msg)] = msg
+
+m_cb = re.search(r"dump binary memory (\S+) 0x[0-9a-f]+ 0x[0-9a-f]+", script)
+if m_cb:
+    open(m_cb.group(1), "wb").write(cb)
+
+m_up = re.search(r"dump binary memory (\S+) \$rtt_up_buf", script)
+if m_up:
+    open(m_up.group(1), "wb").write(up_ram)
+
+print("RUSTAUTO_RET=0x0000002a")
+"#,
+    );
+
+    // 1. RH850 ELF with piped stdin echoed back through RTT up buffer before summary
+    let mut child = Command::new(bin)
+        .args([
+            "--backend",
+            "gdb",
+            "--gdb-target",
+            "localhost:2331",
+            "--gdb-bin",
+        ])
+        .arg(&mock_gdb)
+        .arg(&rh850_elf)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"cmd42\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let hello_pos = stdout
+        .find("hello from firmware\nstdin=cmd42\n")
+        .unwrap_or_else(|| panic!("missing RTT echo in stdout:\n{stdout}"));
+    let summary_pos = stdout
+        .find("[rustauto-runner]")
+        .unwrap_or_else(|| panic!("missing summary in stdout:\n{stdout}"));
+    assert!(
+        hello_pos < summary_pos,
+        "console must precede summary:\n{stdout}"
+    );
+    assert!(stdout.contains("r10 = 42 (0x0000002a)"), "{stdout}");
+
+    // 2. TriCore ELF over --backend gdb captures console output and d2
+    let tc_out = Command::new(bin)
+        .args([
+            "--backend",
+            "gdb",
+            "--gdb-target",
+            "localhost:2331",
+            "--gdb-bin",
+        ])
+        .arg(&mock_gdb)
+        .arg(&tricore_elf)
+        .output()
+        .unwrap();
+    assert!(
+        tc_out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&tc_out.stderr)
+    );
+    let tc_stdout = String::from_utf8_lossy(&tc_out.stdout);
+    assert!(tc_stdout.contains("hello from firmware\n"), "{tc_stdout}");
+    assert!(tc_stdout.contains("d2 = 42 (0x0000002a)"), "{tc_stdout}");
+
+    // 3. --quiet suppresses RTT console output in --backend gdb
+    let quiet_out = Command::new(bin)
+        .args([
+            "--backend",
+            "gdb",
+            "--gdb-target",
+            "localhost:2331",
+            "--gdb-bin",
+        ])
+        .arg(&mock_gdb)
+        .arg("--quiet")
+        .arg(&rh850_elf)
+        .output()
+        .unwrap();
+    assert!(
+        quiet_out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&quiet_out.stderr)
+    );
+    let quiet_stdout = String::from_utf8_lossy(&quiet_out.stdout);
+    assert!(
+        !quiet_stdout.contains("hello from firmware"),
+        "{quiet_stdout}"
+    );
+    assert!(
+        quiet_stdout.contains("r10 = 42 (0x0000002a)"),
+        "{quiet_stdout}"
+    );
+    assert_eq!(quiet_stdout.lines().count(), 1, "{quiet_stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_flash_mode_validates_elf_and_invokes_gdb_load_and_external_flasher() {
+    use rustauto_bmhd::{
+        BMI_TC4XX_DEFAULT, CONFIRMATION_CONFIRMED, TC4XX_UCB_BMHD0_ORIG, Tc4xxBmhd,
+    };
+    use rustauto_elf::test_support::{SHF_ALLOC, SectionSpec};
+
+    let bin = env!("CARGO_BIN_EXE_rustauto-runner");
+    let td = TempDir::new("flash-cli");
+
+    let build_tc4_flash = |confirmation: u32| {
+        let bmhd = Tc4xxBmhd::with_confirmation(
+            TC4XX_UCB_BMHD0_ORIG,
+            BMI_TC4XX_DEFAULT,
+            0x8000_0000,
+            confirmation,
+        );
+        let raw = bmhd.to_bytes();
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        b.entry(0x8000_0000)
+            .flags(0x0008_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(
+                0x8000_0000,
+                &[0x00, 0x00, 0x00, 0x3c],
+            ))
+            .add_phdr(ProgramHeaderSpec::load_bytes(TC4XX_UCB_BMHD0_ORIG, &raw));
+        b.add_text_section(
+            ".text",
+            0x8000_0000,
+            SHF_ALLOC | SHF_EXECINSTR,
+            &[0x00, 0x00, 0x00, 0x3c],
+        );
+        let mut sec = SectionSpec::progbits(".bmhd_0", &raw);
+        sec.sh_addr = TC4XX_UCB_BMHD0_ORIG;
+        sec.sh_flags = SHF_ALLOC;
+        b.add_section(sec);
+        b.build()
+    };
+
+    let valid_elf = td.path().join("tc4_flash.elf");
+    fs::write(
+        &valid_elf,
+        build_tc4_flash(rustauto_bmhd::CONFIRMATION_UNLOCKED),
+    )
+    .unwrap();
+
+    let locked_elf = td.path().join("tc4_locked.elf");
+    fs::write(&locked_elf, build_tc4_flash(CONFIRMATION_CONFIRMED)).unwrap();
+
+    let ram_elf = td.path().join("tc4_ram.elf");
+    fs::write(
+        &ram_elf,
+        build_minimal_exec_elf32(EM_TRICORE, 0x0008_0000, 0x7010_0000, 0x7010_0000, &[0, 0]),
+    )
+    .unwrap();
+
+    let captured_script = td.path().join("captured_flash.gdb");
+    let mock_gdb = td.path().join("mock-gdb-flash.sh");
+    write_exec_script(
+        &mock_gdb,
+        &format!(
+            "#!/bin/sh\n\
+             script=\"\"\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               if [ \"$1\" = \"-x\" ]; then\n\
+                 script=\"$2\"\n\
+                 shift 2\n\
+                 continue\n\
+               fi\n\
+               shift\n\
+             done\n\
+             cp \"$script\" \"{}\"\n\
+             exit 0\n",
+            captured_script.display()
+        ),
+    );
+
+    // 1. Valid Flash ELF with --backend gdb --flash emits load + compare-sections, no restore
+    let ok = Command::new(bin)
+        .args([
+            "--backend",
+            "gdb",
+            "--flash",
+            "--gdb-target",
+            "localhost:2331",
+            "--gdb-bin",
+            mock_gdb.to_str().unwrap(),
+            valid_elf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "expected gdb flash to succeed; stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let script = fs::read_to_string(&captured_script).unwrap();
+    assert!(script.contains("\nload\n"), "{script}");
+    assert!(script.contains("\ncompare-sections\n"), "{script}");
+    assert!(!script.contains("restore "), "{script}");
+
+    // 2. RAM-only ELF is rejected before spawning GDB
+    let ram_res = Command::new(bin)
+        .args([
+            "--backend",
+            "gdb",
+            "--flash",
+            "--gdb-target",
+            "localhost:2331",
+            "--gdb-bin",
+            "/nonexistent/should-not-run",
+            ram_elf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ram_res.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&ram_res.stderr).contains("RAM-only"),
+        "{}",
+        String::from_utf8_lossy(&ram_res.stderr)
+    );
+
+    // 3. Confirmed UCB blocked by default, allowed with --allow-confirmed-ucb
+    let locked_res = Command::new(bin)
+        .args([
+            "--backend",
+            "gdb",
+            "--flash",
+            "--gdb-target",
+            "localhost:2331",
+            "--gdb-bin",
+            "/nonexistent/should-not-run",
+            locked_elf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(locked_res.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&locked_res.stderr).contains("CONFIRMATION_CONFIRMED"),
+        "{}",
+        String::from_utf8_lossy(&locked_res.stderr)
+    );
+
+    let override_res = Command::new(bin)
+        .args([
+            "--backend",
+            "gdb",
+            "--flash",
+            "--allow-confirmed-ucb",
+            "--gdb-target",
+            "localhost:2331",
+            "--gdb-bin",
+            mock_gdb.to_str().unwrap(),
+            locked_elf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        override_res.status.success(),
+        "expected --allow-confirmed-ucb to succeed; stderr: {}",
+        String::from_utf8_lossy(&override_res.stderr)
+    );
+
+    // 4. External flasher template (--flash --flasher external --flash-cmd)
+    let flash_args_log = td.path().join("flash_args.txt");
+    let mock_flasher = td.path().join("mock-flasher.sh");
+    write_exec_script(
+        &mock_flasher,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nexit 0\n",
+            flash_args_log.display()
+        ),
+    );
+    let ext_res = Command::new(bin)
+        .args([
+            "--flash",
+            "--flasher",
+            "external",
+            "--cpu",
+            "tc49x",
+            "--flash-cmd",
+            &format!("{} -device {{cpu}} -file {{elf}}", mock_flasher.display()),
+            valid_elf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ext_res.status.success(),
+        "expected external flasher to succeed; stderr: {}",
+        String::from_utf8_lossy(&ext_res.stderr)
+    );
+    let logged = fs::read_to_string(&flash_args_log).unwrap();
+    assert!(logged.contains("-device\ntc49x\n"), "{logged}");
+    assert!(logged.contains(valid_elf.to_str().unwrap()), "{logged}");
+}

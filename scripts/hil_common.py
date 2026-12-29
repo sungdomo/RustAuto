@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from typing import Any
+import zlib
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
@@ -34,6 +35,16 @@ DSPR0_RANGE_VENDOR: tuple[int, int] = elf32_util.TC4D9_DSPR0_VENDOR_RANGE
 DSPR0_RANGE_STD: tuple[int, int] = elf32_util.TC4D9_DSPR0_STD_RANGE
 # Default alias matching baseline ram-hil.x profile.
 DSPR0_RANGE: tuple[int, int] = DSPR0_RANGE_UPPER
+
+# TC4D9XP Program Flash (cached 0x8000_0000 and uncached 0xA000_0000) & UCB windows.
+TC4D9_PFLASH_RANGES: tuple[tuple[int, int], ...] = (
+    (0x80000000, 0x81400000),
+    (0xA0000000, 0xA1400000),
+)
+TC4D9_UCB_RANGE: tuple[int, int] = (0xAE400000, 0xAE480000)
+BMHD_MAGIC = 0xB359
+CONFIRMATION_UNLOCKED = 0x43211234
+CONFIRMATION_CONFIRMED = 0x57B5327F
 
 
 class WinIdeaConnectionError(RuntimeError):
@@ -59,6 +70,71 @@ def in_ram(
 ) -> bool:
     """Return True iff [addr, addr + size) lies strictly inside PSPR0 or DSPR0."""
     return elf32_util.in_ram(addr, size, (pspr0_range, dspr0_range))
+
+
+def _in_ranges(addr: int, size: int, ranges: Sequence[tuple[int, int]]) -> bool:
+    if size < 0:
+        return False
+    end = addr + size
+    return any(lo <= addr and end <= hi for lo, hi in ranges)
+
+
+def validate_tc4d9_flash_elf(
+    elf: Elf32Info,
+    *,
+    allow_confirmed_ucb: bool = False,
+) -> None:
+    """Validate that an ELF is safe to program into TC4D9XP PFLASH/UCB."""
+    if not elf.segments:
+        raise RuntimeError("Refusing to flash ELF with no PT_LOAD segments")
+
+    flash_ranges = (*TC4D9_PFLASH_RANGES, TC4D9_UCB_RANGE)
+    has_pflash = False
+    for paddr, blob, _memsz in elf.segments:
+        if not blob:
+            continue
+        if _in_ranges(paddr, len(blob), TC4D9_PFLASH_RANGES):
+            has_pflash = True
+            continue
+        if _in_ranges(paddr, len(blob), (TC4D9_UCB_RANGE,)):
+            if len(blob) < 32:
+                raise RuntimeError(
+                    f"UCB segment at 0x{paddr:08x} is too short ({len(blob)}B < 32B)"
+                )
+            _bmi, bmhdid, _stad, crcbmhd, crcbmhd_n = struct.unpack_from("<HHIII", blob, 0)
+            if bmhdid != BMHD_MAGIC:
+                raise RuntimeError(
+                    f"Invalid AURIX BMHDID at 0x{paddr:08x}: got 0x{bmhdid:04x}, "
+                    f"expected 0x{BMHD_MAGIC:04x}"
+                )
+            expected_crc = zlib.crc32(blob[:8]) & 0xFFFFFFFF
+            if crcbmhd != expected_crc or crcbmhd_n != ((~expected_crc) & 0xFFFFFFFF):
+                raise RuntimeError(
+                    f"Invalid AURIX BMHD CRC-32 at 0x{paddr:08x}: "
+                    f"got 0x{crcbmhd:08x}/0x{crcbmhd_n:08x}, expected 0x{expected_crc:08x}"
+                )
+            if len(blob) >= 0x1F4:
+                (confirmation,) = struct.unpack_from("<I", blob, 0x1F0)
+                if confirmation == CONFIRMATION_CONFIRMED and not allow_confirmed_ucb:
+                    raise RuntimeError(
+                        f"Refusing to program CONFIRMATION_CONFIRMED (0x{CONFIRMATION_CONFIRMED:08x}) "
+                        f"UCB at 0x{paddr:08x} without --allow-confirmed-ucb"
+                    )
+                if confirmation not in (CONFIRMATION_UNLOCKED, CONFIRMATION_CONFIRMED):
+                    raise RuntimeError(
+                        f"Invalid AURIX UCB confirmation code 0x{confirmation:08x} at 0x{paddr:08x}"
+                    )
+            continue
+        if not _in_ranges(paddr, len(blob), flash_ranges):
+            raise RuntimeError(
+                f"PT_LOAD segment 0x{paddr:08x}..0x{paddr + len(blob):08x} is outside "
+                "TC4D9XP PFLASH/UCB windows; refusing to flash"
+            )
+
+    if not has_pflash:
+        raise RuntimeError(
+            "ELF contains no PT_LOAD segments in TC4D9XP PFLASH; refusing to flash RAM-only image"
+        )
 
 
 def parse_elf32(
@@ -124,6 +200,18 @@ def add_winidea_args(
         )
     if include_reboot_flash:
         parser.add_argument("--reboot-flash", action="store_true")
+    parser.add_argument(
+        "--flash",
+        action="store_true",
+        default=False,
+        help="Opt-in: program target PFLASH instead of RAM-only upload (default: RAM-only)",
+    )
+    parser.add_argument(
+        "--allow-confirmed-ucb",
+        action="store_true",
+        default=False,
+        help="Allow programming CONFIRMATION_CONFIRMED (0x57B5327F) UCBs when --flash is set",
+    )
     if default_timeout_ms is not None:
         parser.add_argument("--timeout-ms", type=int, default=default_timeout_ms)
 
@@ -371,6 +459,19 @@ class WinIdeaSession:
             self.ec.reset()
             self.ec.run()
 
+    def program_flash(self, elf_path: str | Path) -> None:
+        """Opt-in: program an ELF image into target PFLASH via winIDEA loader."""
+        win_elf = to_wine_path(elf_path)
+        if hasattr(self.ic, "CLoaderController"):
+            loader = self.ic.CLoaderController(self.cmgr)
+            if hasattr(loader, "downloadFile"):
+                loader.downloadFile(win_elf)
+                return
+            loader.download()
+            return
+        dbg = self.ic.CDebugFacade(self.cmgr)
+        dbg.download()
+
 
 @dataclass(frozen=True)
 class CsaFrame:
@@ -435,14 +536,20 @@ def parse_tc4d9_args(
     return parser.parse_args(argv)
 
 
-def log_elf_segments(elf: Elf32Info, halt_addr: int | None = None) -> None:
-    """Log ELF entry point, _halt symbol address, and validated RAM PT_LOAD segments."""
+def log_elf_segments(
+    elf: Elf32Info,
+    halt_addr: int | None = None,
+    *,
+    flash: bool = False,
+) -> None:
+    """Log ELF entry point, _halt symbol address, and validated PT_LOAD segments."""
     if halt_addr is None:
         halt_addr = elf.symbols.get("_halt")
     halt_str = hex(halt_addr) if halt_addr is not None else None
+    tag = "FLASH OK" if flash else "RAM OK"
     print(f"ELF entry=0x{elf.entry:08x} _halt={halt_str} segs={len(elf.segments)}")
     for paddr, blob, memsz in elf.segments:
-        print(f"  PT_LOAD paddr=0x{paddr:08x} filesz={len(blob)} memsz={memsz} (RAM OK)")
+        print(f"  PT_LOAD paddr=0x{paddr:08x} filesz={len(blob)} memsz={memsz} ({tag})")
 
 
 def read_mailbox_u32(
@@ -514,12 +621,21 @@ def run_tc4d9_mailbox_test(
             raise ValueError("fields must be provided when expected is callable")
         fields = tuple(expected.keys())
 
-    elf = parse_elf32(args.elf, check_ram=True, dspr0_range=dspr0_range, symbols=symbols)
+    flash_mode = bool(getattr(args, "flash", False))
+    allow_confirmed_ucb = bool(getattr(args, "allow_confirmed_ucb", False))
+    elf = parse_elf32(
+        args.elf,
+        check_ram=not flash_mode,
+        dspr0_range=dspr0_range,
+        symbols=symbols,
+    )
+    if flash_mode:
+        validate_tc4d9_flash_elf(elf, allow_confirmed_ucb=allow_confirmed_ucb)
     halt_addr = elf.symbols.get("_halt")
     if on_elf_parsed is not None:
         on_elf_parsed(elf)
     else:
-        log_elf_segments(elf, halt_addr)
+        log_elf_segments(elf, halt_addr, flash=flash_mode)
 
     try:
         with WinIdeaSession.from_args(args, verbose=session_verbose) as session:
@@ -530,12 +646,17 @@ def run_tc4d9_mailbox_test(
             if after_halt is not None:
                 after_halt(session, elf)
 
-            session.write_segments(elf.segments)
+            if flash_mode:
+                session.program_flash(args.elf)
+                session.halt_cpu0(reset=True)
+            else:
+                session.write_segments(elf.segments)
             session.zero_mailbox(mailbox_zero_size, addr=mailbox_addr)
             if after_upload is not None:
                 after_upload(session, elf)
 
-            session.set_entry(elf.entry)
+            if not flash_mode:
+                session.set_entry(elf.entry)
             run_kwargs: dict[str, Any] = {"fallback_run": fallback_run}
             if fallback_run:
                 if fallback_wait_cap_ms is not None:

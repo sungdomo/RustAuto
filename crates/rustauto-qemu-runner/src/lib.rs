@@ -1,4 +1,5 @@
 pub mod external;
+pub mod flash;
 pub mod gdb;
 
 use rustauto_elf::{
@@ -44,8 +45,10 @@ pub const DEFAULT_TRICORE_MACHINE: &str = "tricore_testboard";
 pub const DEFAULT_GDB_PORT: u16 = 1234;
 pub const SEGGER_RTT_SYMBOL: &str = "_SEGGER_RTT";
 const SEGGER_RTT_MAGIC: &[u8; 10] = b"SEGGER RTT";
-const SEGGER_RTT_CB_SIZE_32: usize = 48;
-const MAX_RTT_BUFFER_SIZE: u32 = 64 * 1024;
+pub(crate) const SEGGER_RTT_CB_MIN_SIZE_32: usize = 48;
+pub(crate) const SEGGER_RTT_CB_SIZE_32: usize = 72;
+pub(crate) const SEGGER_RTT_DESC_SIZE_32: usize = 24;
+pub(crate) const MAX_RTT_BUFFER_SIZE: u32 = 64 * 1024;
 const MAX_QMP_EVENT_LINES: usize = 64;
 const MAX_TRACE_LOG_BYTES: u64 = 32 * 1024 * 1024;
 const TRACE_READ_CHUNK_BYTES: usize = 64 * 1024;
@@ -150,19 +153,60 @@ pub struct QemuTraceResult {
     pub console_output: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RttBufferDescriptor32 {
+    pub(crate) p_buffer: u32,
+    pub(crate) size: u32,
+    pub(crate) wr_off: u32,
+    pub(crate) rd_off: u32,
+    pub(crate) flags: u32,
+}
+
+impl RttBufferDescriptor32 {
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < SEGGER_RTT_DESC_SIZE_32 {
+            return None;
+        }
+        let p_buffer = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+        let size = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+        let wr_off = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+        let rd_off = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+        let flags = u32::from_le_bytes(bytes[20..24].try_into().ok()?);
+        if p_buffer == 0 || size <= 1 || size > MAX_RTT_BUFFER_SIZE {
+            return None;
+        }
+        if wr_off >= size || rd_off >= size {
+            return None;
+        }
+        p_buffer.checked_add(size - 1)?;
+        Some(Self {
+            p_buffer,
+            size,
+            wr_off,
+            rd_off,
+            flags,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RttControlBlock32 {
-    max_num_up_buffers: i32,
-    max_num_down_buffers: i32,
-    up_p_buffer: u32,
-    up_size: u32,
-    up_wr_off: u32,
-    up_rd_off: u32,
+pub(crate) struct RttDownWritePlan {
+    pub(crate) chunks: Vec<(u32, Vec<u8>)>,
+    pub(crate) new_wr_off: u32,
+    pub(crate) written: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RttControlBlock32 {
+    pub(crate) max_num_up_buffers: i32,
+    pub(crate) max_num_down_buffers: i32,
+    pub(crate) up: RttBufferDescriptor32,
+    pub(crate) down: Option<RttBufferDescriptor32>,
 }
 
 impl RttControlBlock32 {
-    fn parse(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < SEGGER_RTT_CB_SIZE_32 {
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < SEGGER_RTT_CB_MIN_SIZE_32 {
             return None;
         }
         if &bytes[..SEGGER_RTT_MAGIC.len()] != SEGGER_RTT_MAGIC {
@@ -173,51 +217,112 @@ impl RttControlBlock32 {
         if max_num_up_buffers < 1 || max_num_down_buffers < 0 {
             return None;
         }
-        let up_p_buffer = u32::from_le_bytes(bytes[28..32].try_into().ok()?);
-        let up_size = u32::from_le_bytes(bytes[32..36].try_into().ok()?);
-        let up_wr_off = u32::from_le_bytes(bytes[36..40].try_into().ok()?);
-        let up_rd_off = u32::from_le_bytes(bytes[40..44].try_into().ok()?);
-        if up_p_buffer == 0 || up_size <= 1 || up_size > MAX_RTT_BUFFER_SIZE {
-            return None;
-        }
-        if up_wr_off >= up_size || up_rd_off >= up_size {
-            return None;
-        }
+        let up = RttBufferDescriptor32::parse(&bytes[24..48])?;
+
+        let down = if max_num_down_buffers >= 1 {
+            let down0_off = 24usize
+                .checked_add((max_num_up_buffers as usize).checked_mul(SEGGER_RTT_DESC_SIZE_32)?)?;
+            let down0_end = down0_off.checked_add(SEGGER_RTT_DESC_SIZE_32)?;
+            if bytes.len() >= down0_end {
+                Some(RttBufferDescriptor32::parse(&bytes[down0_off..down0_end])?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         Some(Self {
             max_num_up_buffers,
             max_num_down_buffers,
-            up_p_buffer,
-            up_size,
-            up_wr_off,
-            up_rd_off,
+            up,
+            down,
+        })
+    }
+
+    pub(crate) fn up_rd_off_addr(&self, cb_addr: u32) -> Option<u32> {
+        cb_addr.checked_add(24 + 16)
+    }
+
+    pub(crate) fn down_wr_off_addr(&self, cb_addr: u32) -> Option<u32> {
+        if self.max_num_down_buffers < 1 {
+            return None;
+        }
+        let up_bytes = u32::try_from(self.max_num_up_buffers)
+            .ok()?
+            .checked_mul(SEGGER_RTT_DESC_SIZE_32 as u32)?;
+        cb_addr
+            .checked_add(24)?
+            .checked_add(up_bytes)?
+            .checked_add(12)
+    }
+
+    pub(crate) fn plan_down_write(&self, input: &[u8]) -> Option<RttDownWritePlan> {
+        let down = self.down?;
+        let cap = down.size - 1;
+        let used = if down.wr_off >= down.rd_off {
+            down.wr_off - down.rd_off
+        } else {
+            down.size - down.rd_off + down.wr_off
+        };
+        let free_space = cap.saturating_sub(used);
+        let n = input.len().min(free_space as usize);
+        if n == 0 {
+            return Some(RttDownWritePlan {
+                chunks: Vec::new(),
+                new_wr_off: down.wr_off,
+                written: 0,
+            });
+        }
+        let tail = (down.size - down.wr_off) as usize;
+        let first = n.min(tail);
+        let mut chunks = Vec::with_capacity(2);
+        let first_addr = down.p_buffer.checked_add(down.wr_off)?;
+        chunks.push((first_addr, input[..first].to_vec()));
+        let second = n - first;
+        if second > 0 {
+            chunks.push((down.p_buffer, input[first..n].to_vec()));
+        }
+        let mut new_wr_off = down.wr_off + n as u32;
+        if new_wr_off >= down.size {
+            new_wr_off -= down.size;
+        }
+        Some(RttDownWritePlan {
+            chunks,
+            new_wr_off,
+            written: n,
         })
     }
 }
 
 #[derive(Default)]
-struct RttStreamState {
+pub(crate) struct RttStreamState {
     host_rd_off: Option<u32>,
     last_target_rd_off: Option<u32>,
 }
 
 impl RttStreamState {
-    fn drain_with<F>(&mut self, cb: &RttControlBlock32, mut read_mem: F) -> Vec<u8>
+    pub(crate) fn host_rd_off(&self) -> Option<u32> {
+        self.host_rd_off
+    }
+
+    pub(crate) fn drain_with<F>(&mut self, cb: &RttControlBlock32, mut read_mem: F) -> Vec<u8>
     where
         F: FnMut(u32, usize) -> Option<Vec<u8>>,
     {
-        if self.host_rd_off.is_none() || self.last_target_rd_off != Some(cb.up_rd_off) {
-            self.host_rd_off = Some(cb.up_rd_off);
-            self.last_target_rd_off = Some(cb.up_rd_off);
+        if self.host_rd_off.is_none() || self.last_target_rd_off != Some(cb.up.rd_off) {
+            self.host_rd_off = Some(cb.up.rd_off);
+            self.last_target_rd_off = Some(cb.up.rd_off);
         }
-        let rd = self.host_rd_off.unwrap_or(cb.up_rd_off);
-        let wr = cb.up_wr_off;
+        let rd = self.host_rd_off.unwrap_or(cb.up.rd_off);
+        let wr = cb.up.wr_off;
         if rd == wr {
             return Vec::new();
         }
 
         let mut out = Vec::new();
         if wr > rd {
-            let Some(start) = cb.up_p_buffer.checked_add(rd) else {
+            let Some(start) = cb.up.p_buffer.checked_add(rd) else {
                 return Vec::new();
             };
             let len = (wr - rd) as usize;
@@ -226,16 +331,16 @@ impl RttStreamState {
             };
             out.extend_from_slice(&chunk);
         } else {
-            let Some(tail_start) = cb.up_p_buffer.checked_add(rd) else {
+            let Some(tail_start) = cb.up.p_buffer.checked_add(rd) else {
                 return Vec::new();
             };
-            let tail_len = (cb.up_size - rd) as usize;
+            let tail_len = (cb.up.size - rd) as usize;
             let Some(tail) = read_mem(tail_start, tail_len) else {
                 return Vec::new();
             };
             out.extend_from_slice(&tail);
             if wr > 0 {
-                let Some(head) = read_mem(cb.up_p_buffer, wr as usize) else {
+                let Some(head) = read_mem(cb.up.p_buffer, wr as usize) else {
                     return Vec::new();
                 };
                 out.extend_from_slice(&head);
@@ -337,7 +442,7 @@ fn poll_rtt_console(
     console_output: &mut String,
     stream_to: &mut Option<&mut dyn Write>,
 ) {
-    let Some(cb_bytes) = qmp.read_phys_mem(rtt_addr, SEGGER_RTT_CB_SIZE_32) else {
+    let Some(cb_bytes) = qmp.read_phys_mem(rtt_addr, SEGGER_RTT_CB_MIN_SIZE_32) else {
         return;
     };
     let Some(cb) = RttControlBlock32::parse(&cb_bytes) else {
@@ -1481,8 +1586,8 @@ GPR D00: d0006ff4 00000000 000000ff\n";
         assert!(err.contains("e_machine mismatch"), "{err}");
     }
 
-    fn encode_rtt_cb(p_buf: u32, size: u32, wr: u32, rd: u32) -> [u8; SEGGER_RTT_CB_SIZE_32] {
-        let mut cb = [0u8; SEGGER_RTT_CB_SIZE_32];
+    fn encode_rtt_cb(p_buf: u32, size: u32, wr: u32, rd: u32) -> [u8; SEGGER_RTT_CB_MIN_SIZE_32] {
+        let mut cb = [0u8; SEGGER_RTT_CB_MIN_SIZE_32];
         cb[..10].copy_from_slice(SEGGER_RTT_MAGIC);
         cb[16..20].copy_from_slice(&1i32.to_le_bytes());
         cb[20..24].copy_from_slice(&0i32.to_le_bytes());
@@ -1493,6 +1598,68 @@ GPR D00: d0006ff4 00000000 000000ff\n";
         cb[40..44].copy_from_slice(&rd.to_le_bytes());
         cb[44..48].copy_from_slice(&0u32.to_le_bytes());
         cb
+    }
+
+    fn encode_rtt_cb_bidir(
+        up: (u32, u32, u32, u32),
+        down: (u32, u32, u32, u32),
+    ) -> [u8; SEGGER_RTT_CB_SIZE_32] {
+        let mut cb = [0u8; SEGGER_RTT_CB_SIZE_32];
+        cb[..10].copy_from_slice(SEGGER_RTT_MAGIC);
+        cb[16..20].copy_from_slice(&1i32.to_le_bytes());
+        cb[20..24].copy_from_slice(&1i32.to_le_bytes());
+        // aUp[0]
+        cb[24..28].copy_from_slice(&0x8000_1000u32.to_le_bytes());
+        cb[28..32].copy_from_slice(&up.0.to_le_bytes());
+        cb[32..36].copy_from_slice(&up.1.to_le_bytes());
+        cb[36..40].copy_from_slice(&up.2.to_le_bytes());
+        cb[40..44].copy_from_slice(&up.3.to_le_bytes());
+        cb[44..48].copy_from_slice(&0u32.to_le_bytes());
+        // aDown[0]
+        cb[48..52].copy_from_slice(&0x8000_1000u32.to_le_bytes());
+        cb[52..56].copy_from_slice(&down.0.to_le_bytes());
+        cb[56..60].copy_from_slice(&down.1.to_le_bytes());
+        cb[60..64].copy_from_slice(&down.2.to_le_bytes());
+        cb[64..68].copy_from_slice(&down.3.to_le_bytes());
+        cb[68..72].copy_from_slice(&0u32.to_le_bytes());
+        cb
+    }
+
+    #[test]
+    fn rtt_control_block_parses_down_buffer_and_plans_writes() {
+        let valid = encode_rtt_cb_bidir((0xD000_2000, 1024, 0, 0), (0xD000_3000, 16, 12, 4));
+        let cb = RttControlBlock32::parse(&valid).expect("valid 72B CB should parse");
+        assert_eq!(cb.max_num_up_buffers, 1);
+        assert_eq!(cb.max_num_down_buffers, 1);
+        let down = cb.down.expect("down descriptor should be parsed");
+        assert_eq!(down.p_buffer, 0xD000_3000);
+        assert_eq!(down.size, 16);
+        assert_eq!(down.wr_off, 12);
+        assert_eq!(down.rd_off, 4);
+        assert_eq!(cb.up_rd_off_addr(0xD000_0100), Some(0xD000_0128));
+        assert_eq!(cb.down_wr_off_addr(0xD000_0100), Some(0xD000_013C));
+
+        // Free space: cap=15, used=8 => free=7. Writing 10 bytes clamps to 7 and wraps around.
+        let plan = cb.plan_down_write(b"0123456789").unwrap();
+        assert_eq!(plan.written, 7);
+        assert_eq!(plan.new_wr_off, 3);
+        assert_eq!(
+            plan.chunks,
+            vec![
+                (0xD000_300C, b"0123".to_vec()),
+                (0xD000_3000, b"456".to_vec())
+            ]
+        );
+
+        // Invalid down descriptor bounds must be rejected.
+        let bad_down_wr = encode_rtt_cb_bidir((0xD000_2000, 1024, 0, 0), (0xD000_3000, 16, 16, 0));
+        assert!(RttControlBlock32::parse(&bad_down_wr).is_none());
+
+        let bad_down_ptr = encode_rtt_cb_bidir((0xD000_2000, 1024, 0, 0), (0, 16, 0, 0));
+        assert!(RttControlBlock32::parse(&bad_down_ptr).is_none());
+
+        let bad_down_sz = encode_rtt_cb_bidir((0xD000_2000, 1024, 0, 0), (0xD000_3000, 1, 0, 0));
+        assert!(RttControlBlock32::parse(&bad_down_sz).is_none());
     }
 
     #[test]

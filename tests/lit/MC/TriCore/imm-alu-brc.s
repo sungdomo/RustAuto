@@ -11,6 +11,14 @@ imm_alu_brc_test:
 	and d2, d4, 7
 	or d2, d4, 15
 	xor d2, d4, 31
+	ge d2, d4, d5
+	ge.u d2, d4, d5
+	eq d2, d4, -256
+	ne d2, d4, 255
+	lt d2, d4, -17
+	lt.u d2, d4, 511
+	ge d2, d4, 42
+	ge.u d2, d4, 300
 	jeq d4, 0, target
 	jne d4, 5, target
 	jlt d4, -3, target
@@ -28,6 +36,14 @@ target:
 # CHECK: and d2, d4, 7
 # CHECK: or d2, d4, 15
 # CHECK: xor d2, d4, 31
+# CHECK: ge d2, d4, d5
+# CHECK: ge.u d2, d4, d5
+# CHECK: eq d2, d4, -256
+# CHECK: ne d2, d4, 255
+# CHECK: lt d2, d4, -17
+# CHECK: lt.u d2, d4, 511
+# CHECK: ge d2, d4, 42
+# CHECK: ge.u d2, d4, 300
 # CHECK: jeq d4, 0,
 # CHECK: jne d4, 5,
 # CHECK: jlt d4, -3,

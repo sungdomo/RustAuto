@@ -45,6 +45,12 @@ def SDT_TriCoreDFCmp : SDTypeProfile<1, 2, [SDTCisVT<0, i32>,
                                             SDTCisVT<2, f64>]>;
 def TriCoreDFCmp : SDNode<"TriCoreISD::DFCMP", SDT_TriCoreDFCmp>;
 
+def SDT_TriCoreSetCC : SDTypeProfile<1, 3, [SDTCisVT<0, i32>,
+                                            SDTCisVT<1, i32>,
+                                            SDTCisVT<2, i32>,
+                                            SDTCisVT<3, i32>]>;
+def TriCoreSetCC : SDNode<"TriCoreISD::SETCC", SDT_TriCoreSetCC>;
+
 def SDT_TriCoreHiLo : SDTypeProfile<1, 1, [SDTCisVT<0, i32>, SDTCisVT<1, i32>]>;
 def TriCoreHi : SDNode<"TriCoreISD::HI", SDT_TriCoreHiLo>;
 def TriCoreLo : SDNode<"TriCoreISD::LO", SDT_TriCoreHiLo>;
@@ -166,10 +172,12 @@ def uimm16_timm : TImmLeaf<i32, [{ return isUInt<16>(Imm); }]>;
 
 def NEG_IMM : SDNodeXForm<imm, [{
   int64_t Val = -static_cast<int64_t>(N->getSExtValue());
-  return CurDAG->getTargetConstant(Val, SDLoc(N), MVT::i32);
+  return CurDAG->getSignedTargetConstant(Val, SDLoc(N), MVT::i32);
 }]>;
 
 def fi_base : ComplexPattern<i32, 1, "SelectFIBase", [frameindex], []>;
+def seteq_cc : ImmLeaf<i32, [{ return Imm == ISD::SETEQ; }]>;
+def bool01_cond : ComplexPattern<i32, 1, "SelectBool01", [], []>;
 
 def HI16 : SDNodeXForm<imm, [{
   uint32_t Val = static_cast<uint32_t>(N->getZExtValue());
@@ -179,7 +187,7 @@ def HI16 : SDNodeXForm<imm, [{
 
 def LO16 : SDNodeXForm<imm, [{
   int32_t Low = static_cast<int16_t>(N->getZExtValue() & 0xFFFF);
-  return CurDAG->getTargetConstant(Low, SDLoc(N), MVT::i32);
+  return CurDAG->getSignedTargetConstant(Low, SDLoc(N), MVT::i32);
 }]>;
 
 //===----------------------------------------------------------------------===//
@@ -1297,6 +1305,66 @@ def LTU32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
   let Inst{27-20} = 0x13;
   let Inst{31-28} = rd;
 }
+
+def GE32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
+                       "ge $rd, $rs1, $rs2", []> {
+  bits<4> rd;
+  bits<4> rs1;
+  bits<4> rs2;
+  let Inst{7-0}   = 0x0B;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = rs2;
+  let Inst{19-16} = 0x0;
+  let Inst{27-20} = 0x14;
+  let Inst{31-28} = rd;
+}
+
+def GEU32_rr : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, DataRegs:$rs2),
+                        "ge.u $rd, $rs1, $rs2", []> {
+  bits<4> rd;
+  bits<4> rs1;
+  bits<4> rs2;
+  let Inst{7-0}   = 0x0B;
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = rs2;
+  let Inst{19-16} = 0x0;
+  let Inst{27-20} = 0x15;
+  let Inst{31-28} = rd;
+}
+
+// 32-bit Immediate RC-format Integer Compares (op1 = 0x8B)
+class InstTC32_RC8B_Simm<bits<7> op2, string mnemonic>
+    : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, simm9:$imm9),
+               !strconcat(mnemonic, " $rd, $rs1, $imm9"), []> {
+  bits<4> rd;
+  bits<4> rs1;
+  bits<9> imm9;
+  let Inst{7-0}   = 0x8B;
+  let Inst{11-8}  = rs1;
+  let Inst{20-12} = imm9;
+  let Inst{27-21} = op2;
+  let Inst{31-28} = rd;
+}
+
+class InstTC32_RC8B_Uimm<bits<7> op2, string mnemonic>
+    : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1, uimm9:$imm9),
+               !strconcat(mnemonic, " $rd, $rs1, $imm9"), []> {
+  bits<4> rd;
+  bits<4> rs1;
+  bits<9> imm9;
+  let Inst{7-0}   = 0x8B;
+  let Inst{11-8}  = rs1;
+  let Inst{20-12} = imm9;
+  let Inst{27-21} = op2;
+  let Inst{31-28} = rd;
+}
+
+def EQ32_ri  : InstTC32_RC8B_Simm<0x10, "eq">;
+def NE32_ri  : InstTC32_RC8B_Simm<0x11, "ne">;
+def LT32_ri  : InstTC32_RC8B_Simm<0x12, "lt">;
+def LTU32_ri : InstTC32_RC8B_Uimm<0x13, "lt.u">;
+def GE32_ri  : InstTC32_RC8B_Simm<0x14, "ge">;
+def GEU32_ri : InstTC32_RC8B_Uimm<0x15, "ge.u">;
 } // hasSideEffects = 0
 
 def SEL32_rrr : InstTC32<(outs DataRegs:$rd),
@@ -2191,6 +2259,18 @@ def CADDN32_rrr : InstTC32_RRR2B<0x1, "caddn">;
 def CSUB32_rrr  : InstTC32_RRR2B<0x2, "csub">;
 def CSUBN32_rrr : InstTC32_RRR2B<0x3, "csubn">;
 def SELN32_rrr  : InstTC32_RRR2B<0x5, "seln">;
+} // hasSideEffects = 0
+
+let AddedComplexity = 2 in {
+def : Pat<(select (TriCoreSetCC seteq_cc, DataRegs:$cond, (i32 0)),
+                  (i32 DataRegs:$tval), (i32 DataRegs:$fval)),
+          (SELN32_rrr DataRegs:$cond, DataRegs:$tval, DataRegs:$fval)>;
+def : Pat<(select (xor bool01_cond:$cond, (i32 1)),
+                  (i32 DataRegs:$tval), (i32 DataRegs:$fval)),
+          (SELN32_rrr bool01_cond:$cond, DataRegs:$tval, DataRegs:$fval)>;
+}
+
+let hasSideEffects = 0 in {
 
 // 64-bit widening multiply & MAC (RR2 op1=0x73, RRR2 op1=0x03/0x23)
 def MUL64_rr : InstTC32<(outs ExtRegs:$ed), (ins DataRegs:$rs1, DataRegs:$rs2),
@@ -2846,6 +2926,18 @@ def MSUBF32_rrr : InstTC32<(outs DataRegs:$rd),
   let Inst{31-28} = rd;
 }
 
+// TC1.6.2 expands fneg(f32) into xor with 0x80000000 before ISel; match that
+// lowered form so contracted fsub selects msub.f directly.
+def : Pat<(fma (f32 (bitconvert (xor (i32 (bitconvert (f32 DataRegs:$rs1))),
+                                     (i32 -2147483648)))),
+               (f32 DataRegs:$rs2), (f32 DataRegs:$rs3)),
+          (MSUBF32_rrr DataRegs:$rs3, DataRegs:$rs1, DataRegs:$rs2)>;
+def : Pat<(fma (f32 DataRegs:$rs1),
+               (f32 (bitconvert (xor (i32 (bitconvert (f32 DataRegs:$rs2))),
+                                     (i32 -2147483648)))),
+               (f32 DataRegs:$rs3)),
+          (MSUBF32_rrr DataRegs:$rs3, DataRegs:$rs1, DataRegs:$rs2)>;
+
 def QSEEDF32_r : InstTC32<(outs DataRegs:$rd), (ins DataRegs:$rs1),
                           "qseed.f $rd, $rs1", []> {
   bits<4> rd;
@@ -3086,6 +3178,14 @@ def : Pat<(store (f32 DataRegs:$val), DataRegs:$ptr),
 def : Pat<(f32 (select (i32 DataRegs:$cond), (f32 DataRegs:$tval),
                        (f32 DataRegs:$fval))),
           (SEL32_rrr DataRegs:$cond, DataRegs:$tval, DataRegs:$fval)>;
+let AddedComplexity = 2 in {
+def : Pat<(f32 (select (TriCoreSetCC seteq_cc, DataRegs:$cond, (i32 0)),
+                       (f32 DataRegs:$tval), (f32 DataRegs:$fval))),
+          (SELN32_rrr DataRegs:$cond, DataRegs:$tval, DataRegs:$fval)>;
+def : Pat<(f32 (select (xor bool01_cond:$cond, (i32 1)),
+                       (f32 DataRegs:$tval), (f32 DataRegs:$fval))),
+          (SELN32_rrr bool01_cond:$cond, DataRegs:$tval, DataRegs:$fval)>;
+}
 
 } // Predicates = [HasFPU]
 

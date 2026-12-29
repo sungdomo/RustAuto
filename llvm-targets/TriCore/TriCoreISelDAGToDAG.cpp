@@ -40,6 +40,15 @@ public:
     return false;
   }
 
+  bool SelectBool01(SDValue N, SDValue &Out) {
+    if (N.getOpcode() == TriCoreISD::SETCC ||
+        CurDAG->MaskedValueIsZero(N, APInt::getBitsSetFrom(32, 1))) {
+      Out = N;
+      return true;
+    }
+    return false;
+  }
+
   bool SelectFIAddr(SDValue Addr, SDValue &Base, SDValue &Offset,
                     bool AllowSimm16 = false) {
     auto fitsOffset = [AllowSimm16](int64_t Imm) {
@@ -76,7 +85,17 @@ public:
     return false;
   }
 
+private:
   enum class StaticAddrKind { None, ABS18, SDA0, SDA1, SDA8, SDA9, HiLo };
+
+  struct StaticMemOpcodes {
+    unsigned Abs;
+    unsigned Sda0;
+    unsigned Sda1;
+    unsigned Sda8;
+    unsigned Sda9;
+    unsigned Lo;
+  };
 
   bool matchStaticAddr(SDValue Addr, StaticAddrKind &Kind,
                        SDValue &TargetSym) const {
@@ -125,6 +144,48 @@ public:
     }
   }
 
+  SDNode *materializeStaticAddr(const SDLoc &dl, StaticAddrKind Kind,
+                                SDValue TargetSym) {
+    if (Kind == StaticAddrKind::HiLo) {
+      SDNode *Hi = CurDAG->getMachineNode(TriCore::MOVH_A32_sym, dl, MVT::i32,
+                                          {TargetSym});
+      return CurDAG->getMachineNode(TriCore::LEA32_bol_lo, dl, MVT::i32,
+                                    {SDValue(Hi, 0), TargetSym});
+    }
+    unsigned LeaOpc = (Kind == StaticAddrKind::SDA0)   ? TriCore::LEA32_sda
+                      : (Kind == StaticAddrKind::SDA1) ? TriCore::LEA32_sda_a1
+                      : (Kind == StaticAddrKind::SDA8) ? TriCore::LEA32_sda_a8
+                                                       : TriCore::LEA32_sda_a9;
+    return CurDAG->getMachineNode(LeaOpc, dl, MVT::i32, {TargetSym});
+  }
+
+  void emitStaticMemOp(SDNode *N, const SDLoc &dl, StaticAddrKind Kind,
+                       SDValue TargetSym, SDValue Val, SDValue Chain,
+                       MachineMemOperand *MMO, SDVTList VTs,
+                       const StaticMemOpcodes &Opcodes) {
+    SmallVector<SDValue, 4> Ops;
+    unsigned Opc = 0;
+    if (Kind == StaticAddrKind::HiLo) {
+      SDNode *Hi = CurDAG->getMachineNode(TriCore::MOVH_A32_sym, dl, MVT::i32,
+                                          {TargetSym});
+      Ops.push_back(SDValue(Hi, 0));
+      Opc = Opcodes.Lo;
+    } else {
+      Opc = (Kind == StaticAddrKind::ABS18)  ? Opcodes.Abs
+            : (Kind == StaticAddrKind::SDA0) ? Opcodes.Sda0
+            : (Kind == StaticAddrKind::SDA1) ? Opcodes.Sda1
+            : (Kind == StaticAddrKind::SDA8) ? Opcodes.Sda8
+                                             : Opcodes.Sda9;
+    }
+    Ops.push_back(TargetSym);
+    if (Val)
+      Ops.push_back(Val);
+    Ops.push_back(Chain);
+    MachineSDNode *Res = CurDAG->getMachineNode(Opc, dl, VTs, Ops);
+    CurDAG->setNodeMemRefs(Res, {MMO});
+    ReplaceNode(N, Res);
+  }
+
   bool trySelectStaticLoad(SDNode *N, SDValue BasePtr, SDValue Chain,
                            MachineMemOperand *MMO, EVT VT, EVT MemVT,
                            ISD::LoadExtType Ext) {
@@ -142,19 +203,7 @@ public:
         Res = CurDAG->getMachineNode(TriCore::LD32_d_abs, dl, MVT::f64,
                                      MVT::Other, {TargetSym, Chain});
       } else {
-        SDNode *AddrNode = nullptr;
-        if (Kind == StaticAddrKind::HiLo) {
-          SDNode *Hi = CurDAG->getMachineNode(TriCore::MOVH_A32_sym, dl,
-                                              MVT::i32, {TargetSym});
-          AddrNode = CurDAG->getMachineNode(TriCore::LEA32_bol_lo, dl, MVT::i32,
-                                            {SDValue(Hi, 0), TargetSym});
-        } else {
-          unsigned LeaOpc = (Kind == StaticAddrKind::SDA0)   ? TriCore::LEA32_sda
-                            : (Kind == StaticAddrKind::SDA1) ? TriCore::LEA32_sda_a1
-                            : (Kind == StaticAddrKind::SDA8) ? TriCore::LEA32_sda_a8
-                                                             : TriCore::LEA32_sda_a9;
-          AddrNode = CurDAG->getMachineNode(LeaOpc, dl, MVT::i32, {TargetSym});
-        }
+        SDNode *AddrNode = materializeStaticAddr(dl, Kind, TargetSym);
         SDValue Zero = CurDAG->getTargetConstant(0, dl, MVT::i32);
         Res = CurDAG->getMachineNode(TriCore::LD32_d, dl, MVT::f64, MVT::Other,
                                      {SDValue(AddrNode, 0), Zero, Chain});
@@ -178,45 +227,26 @@ public:
     else
       return false;
 
-    static constexpr unsigned AbsLoadOpc[5] = {
-        TriCore::LD32_w_abs, TriCore::LD32_b_abs, TriCore::LD32_bu_abs,
-        TriCore::LD32_h_abs, TriCore::LD32_hu_abs};
-    static constexpr unsigned Sda0LoadOpc[5] = {
-        TriCore::LD32_w_bol_sda, TriCore::LD32_b_bol_sda,
-        TriCore::LD32_bu_bol_sda, TriCore::LD32_h_bol_sda,
-        TriCore::LD32_hu_bol_sda};
-    static constexpr unsigned Sda1LoadOpc[5] = {
-        TriCore::LD32_w_bol_sda_a1, TriCore::LD32_b_bol_sda_a1,
-        TriCore::LD32_bu_bol_sda_a1, TriCore::LD32_h_bol_sda_a1,
-        TriCore::LD32_hu_bol_sda_a1};
-    static constexpr unsigned Sda8LoadOpc[5] = {
-        TriCore::LD32_w_bol_sda_a8, TriCore::LD32_b_bol_sda_a8,
-        TriCore::LD32_bu_bol_sda_a8, TriCore::LD32_h_bol_sda_a8,
-        TriCore::LD32_hu_bol_sda_a8};
-    static constexpr unsigned Sda9LoadOpc[5] = {
-        TriCore::LD32_w_bol_sda_a9, TriCore::LD32_b_bol_sda_a9,
-        TriCore::LD32_bu_bol_sda_a9, TriCore::LD32_h_bol_sda_a9,
-        TriCore::LD32_hu_bol_sda_a9};
-    static constexpr unsigned LoLoadOpc[5] = {
-        TriCore::LD32_w_bol_lo, TriCore::LD32_b_bol_lo, TriCore::LD32_bu_bol_lo,
-        TriCore::LD32_h_bol_lo, TriCore::LD32_hu_bol_lo};
+    static constexpr StaticMemOpcodes LoadOpcTable[5] = {
+        {TriCore::LD32_w_abs, TriCore::LD32_w_bol_sda,
+         TriCore::LD32_w_bol_sda_a1, TriCore::LD32_w_bol_sda_a8,
+         TriCore::LD32_w_bol_sda_a9, TriCore::LD32_w_bol_lo},
+        {TriCore::LD32_b_abs, TriCore::LD32_b_bol_sda,
+         TriCore::LD32_b_bol_sda_a1, TriCore::LD32_b_bol_sda_a8,
+         TriCore::LD32_b_bol_sda_a9, TriCore::LD32_b_bol_lo},
+        {TriCore::LD32_bu_abs, TriCore::LD32_bu_bol_sda,
+         TriCore::LD32_bu_bol_sda_a1, TriCore::LD32_bu_bol_sda_a8,
+         TriCore::LD32_bu_bol_sda_a9, TriCore::LD32_bu_bol_lo},
+        {TriCore::LD32_h_abs, TriCore::LD32_h_bol_sda,
+         TriCore::LD32_h_bol_sda_a1, TriCore::LD32_h_bol_sda_a8,
+         TriCore::LD32_h_bol_sda_a9, TriCore::LD32_h_bol_lo},
+        {TriCore::LD32_hu_abs, TriCore::LD32_hu_bol_sda,
+         TriCore::LD32_hu_bol_sda_a1, TriCore::LD32_hu_bol_sda_a8,
+         TriCore::LD32_hu_bol_sda_a9, TriCore::LD32_hu_bol_lo},
+    };
 
-    MachineSDNode *Res = nullptr;
-    if (Kind == StaticAddrKind::HiLo) {
-      SDNode *Hi = CurDAG->getMachineNode(TriCore::MOVH_A32_sym, dl, MVT::i32,
-                                          {TargetSym});
-      Res = CurDAG->getMachineNode(LoLoadOpc[WidthIdx], dl, VT, MVT::Other,
-                                   {SDValue(Hi, 0), TargetSym, Chain});
-    } else {
-      unsigned Opc = (Kind == StaticAddrKind::ABS18)  ? AbsLoadOpc[WidthIdx]
-                     : (Kind == StaticAddrKind::SDA0) ? Sda0LoadOpc[WidthIdx]
-                     : (Kind == StaticAddrKind::SDA1) ? Sda1LoadOpc[WidthIdx]
-                     : (Kind == StaticAddrKind::SDA8) ? Sda8LoadOpc[WidthIdx]
-                                                      : Sda9LoadOpc[WidthIdx];
-      Res = CurDAG->getMachineNode(Opc, dl, VT, MVT::Other, {TargetSym, Chain});
-    }
-    CurDAG->setNodeMemRefs(Res, {MMO});
-    ReplaceNode(N, Res);
+    emitStaticMemOp(N, dl, Kind, TargetSym, SDValue(), Chain, MMO,
+                    CurDAG->getVTList(VT, MVT::Other), LoadOpcTable[WidthIdx]);
     return true;
   }
 
@@ -236,19 +266,7 @@ public:
         Res = CurDAG->getMachineNode(TriCore::ST32_d_abs, dl, MVT::Other,
                                      {TargetSym, Val, Chain});
       } else {
-        SDNode *AddrNode = nullptr;
-        if (Kind == StaticAddrKind::HiLo) {
-          SDNode *Hi = CurDAG->getMachineNode(TriCore::MOVH_A32_sym, dl,
-                                              MVT::i32, {TargetSym});
-          AddrNode = CurDAG->getMachineNode(TriCore::LEA32_bol_lo, dl, MVT::i32,
-                                            {SDValue(Hi, 0), TargetSym});
-        } else {
-          unsigned LeaOpc = (Kind == StaticAddrKind::SDA0)   ? TriCore::LEA32_sda
-                            : (Kind == StaticAddrKind::SDA1) ? TriCore::LEA32_sda_a1
-                            : (Kind == StaticAddrKind::SDA8) ? TriCore::LEA32_sda_a8
-                                                             : TriCore::LEA32_sda_a9;
-          AddrNode = CurDAG->getMachineNode(LeaOpc, dl, MVT::i32, {TargetSym});
-        }
+        SDNode *AddrNode = materializeStaticAddr(dl, Kind, TargetSym);
         SDValue Zero = CurDAG->getTargetConstant(0, dl, MVT::i32);
         Res = CurDAG->getMachineNode(TriCore::ST32_d, dl, MVT::Other,
                                      {SDValue(AddrNode, 0), Zero, Val, Chain});
@@ -269,42 +287,82 @@ public:
     else
       return false;
 
-    static constexpr unsigned AbsStoreOpc[3] = {
-        TriCore::ST32_w_abs, TriCore::ST32_b_abs, TriCore::ST32_h_abs};
-    static constexpr unsigned Sda0StoreOpc[3] = {
-        TriCore::ST32_w_bol_sda, TriCore::ST32_b_bol_sda,
-        TriCore::ST32_h_bol_sda};
-    static constexpr unsigned Sda1StoreOpc[3] = {
-        TriCore::ST32_w_bol_sda_a1, TriCore::ST32_b_bol_sda_a1,
-        TriCore::ST32_h_bol_sda_a1};
-    static constexpr unsigned Sda8StoreOpc[3] = {
-        TriCore::ST32_w_bol_sda_a8, TriCore::ST32_b_bol_sda_a8,
-        TriCore::ST32_h_bol_sda_a8};
-    static constexpr unsigned Sda9StoreOpc[3] = {
-        TriCore::ST32_w_bol_sda_a9, TriCore::ST32_b_bol_sda_a9,
-        TriCore::ST32_h_bol_sda_a9};
-    static constexpr unsigned LoStoreOpc[3] = {
-        TriCore::ST32_w_bol_lo, TriCore::ST32_b_bol_lo, TriCore::ST32_h_bol_lo};
+    static constexpr StaticMemOpcodes StoreOpcTable[3] = {
+        {TriCore::ST32_w_abs, TriCore::ST32_w_bol_sda,
+         TriCore::ST32_w_bol_sda_a1, TriCore::ST32_w_bol_sda_a8,
+         TriCore::ST32_w_bol_sda_a9, TriCore::ST32_w_bol_lo},
+        {TriCore::ST32_b_abs, TriCore::ST32_b_bol_sda,
+         TriCore::ST32_b_bol_sda_a1, TriCore::ST32_b_bol_sda_a8,
+         TriCore::ST32_b_bol_sda_a9, TriCore::ST32_b_bol_lo},
+        {TriCore::ST32_h_abs, TriCore::ST32_h_bol_sda,
+         TriCore::ST32_h_bol_sda_a1, TriCore::ST32_h_bol_sda_a8,
+         TriCore::ST32_h_bol_sda_a9, TriCore::ST32_h_bol_lo},
+    };
 
-    MachineSDNode *Res = nullptr;
-    if (Kind == StaticAddrKind::HiLo) {
-      SDNode *Hi = CurDAG->getMachineNode(TriCore::MOVH_A32_sym, dl, MVT::i32,
-                                          {TargetSym});
-      Res = CurDAG->getMachineNode(LoStoreOpc[WidthIdx], dl, MVT::Other,
-                                   {SDValue(Hi, 0), TargetSym, Val, Chain});
-    } else {
-      unsigned Opc = (Kind == StaticAddrKind::ABS18)  ? AbsStoreOpc[WidthIdx]
-                     : (Kind == StaticAddrKind::SDA0) ? Sda0StoreOpc[WidthIdx]
-                     : (Kind == StaticAddrKind::SDA1) ? Sda1StoreOpc[WidthIdx]
-                     : (Kind == StaticAddrKind::SDA8) ? Sda8StoreOpc[WidthIdx]
-                                                      : Sda9StoreOpc[WidthIdx];
-      Res = CurDAG->getMachineNode(Opc, dl, MVT::Other, {TargetSym, Val, Chain});
-    }
-    CurDAG->setNodeMemRefs(Res, {MMO});
-    ReplaceNode(N, Res);
+    emitStaticMemOp(N, dl, Kind, TargetSym, Val, Chain, MMO,
+                    CurDAG->getVTList(MVT::Other), StoreOpcTable[WidthIdx]);
     return true;
   }
 
+  SDNode *emitImm32(const SDLoc &dl, EVT VT, uint32_t Bits) {
+    int32_t SBits = static_cast<int32_t>(Bits);
+    if (isInt<4>(SBits))
+      return CurDAG->getMachineNode(
+          TriCore::MOV16_ri, dl, VT,
+          CurDAG->getTargetConstant(SBits, dl, MVT::i32));
+    if (isInt<16>(SBits))
+      return CurDAG->getMachineNode(
+          TriCore::MOV32_ri, dl, VT,
+          CurDAG->getTargetConstant(SBits, dl, MVT::i32));
+    uint32_t Hi = ((Bits + 0x8000u) >> 16) & 0xFFFFu;
+    int32_t Lo = static_cast<int16_t>(Bits & 0xFFFFu);
+    if (Lo == 0)
+      return CurDAG->getMachineNode(
+          TriCore::MOVH32_ri, dl, VT,
+          CurDAG->getTargetConstant(Hi, dl, MVT::i32));
+    SDNode *MovH = CurDAG->getMachineNode(
+        TriCore::MOVH32_ri, dl, MVT::i32,
+        CurDAG->getTargetConstant(Hi, dl, MVT::i32));
+    return CurDAG->getMachineNode(
+        TriCore::ADDI32_ri, dl, VT, SDValue(MovH, 0),
+        CurDAG->getTargetConstant(Lo, dl, MVT::i32));
+  }
+
+  SDNode *buildExtRegPair(const SDLoc &dl, EVT VT, SDValue Lo, SDValue Hi) {
+    return CurDAG->getMachineNode(
+        TargetOpcode::REG_SEQUENCE, dl, VT,
+        {CurDAG->getTargetConstant(TriCore::ExtRegsRegClassID, dl, MVT::i32),
+         Lo, CurDAG->getTargetConstant(TriCore::subreg_even, dl, MVT::i32), Hi,
+         CurDAG->getTargetConstant(TriCore::subreg_odd, dl, MVT::i32)});
+  }
+
+  SDNode *extractExtSubReg(const SDLoc &dl, SDValue Pair, unsigned SubReg) {
+    return CurDAG->getMachineNode(
+        TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
+        {Pair, CurDAG->getTargetConstant(SubReg, dl, MVT::i32)});
+  }
+
+  void replaceWithExtPairSubRegs(SDNode *N, const SDLoc &dl, SDValue Pair) {
+    SDNode *Lo = extractExtSubReg(dl, Pair, TriCore::subreg_even);
+    SDNode *Hi = extractExtSubReg(dl, Pair, TriCore::subreg_odd);
+    ReplaceUses(SDValue(N, 0), SDValue(Lo, 0));
+    ReplaceUses(SDValue(N, 1), SDValue(Hi, 0));
+    CurDAG->RemoveDeadNode(N);
+  }
+
+  void emitMac64(SDNode *HiNode, SDNode *LoNode, const SDLoc &dl, unsigned Opc,
+                 SDValue AccLo, SDValue AccHi, SDValue MulLHS, SDValue MulRHS) {
+    SDNode *AccPair = buildExtRegPair(dl, MVT::Untyped, AccLo, AccHi);
+    SDNode *Mac = CurDAG->getMachineNode(Opc, dl, MVT::Untyped,
+                                         {SDValue(AccPair, 0), MulLHS, MulRHS});
+    SDNode *ResLo = extractExtSubReg(dl, SDValue(Mac, 0), TriCore::subreg_even);
+    SDNode *ResHi = extractExtSubReg(dl, SDValue(Mac, 0), TriCore::subreg_odd);
+    ReplaceUses(SDValue(LoNode, 0), SDValue(ResLo, 0));
+    ReplaceUses(SDValue(HiNode, 0), SDValue(ResHi, 0));
+    CurDAG->RemoveDeadNode(HiNode);
+  }
+
+public:
   void Select(SDNode *N) override {
     if (N->isMachineOpcode()) {
       N->setNodeId(-1);
@@ -325,74 +383,19 @@ public:
     }
     case ISD::ConstantFP: {
       auto *CFP = cast<ConstantFPSDNode>(N);
-      auto emitImm32 = [&](uint32_t Bits) -> SDNode * {
-        int32_t SBits = static_cast<int32_t>(Bits);
-        if (isInt<4>(SBits))
-          return CurDAG->getMachineNode(
-              TriCore::MOV16_ri, dl, MVT::i32,
-              CurDAG->getTargetConstant(SBits, dl, MVT::i32));
-        if (isInt<16>(SBits))
-          return CurDAG->getMachineNode(
-              TriCore::MOV32_ri, dl, MVT::i32,
-              CurDAG->getTargetConstant(SBits, dl, MVT::i32));
-        uint32_t Hi = ((Bits + 0x8000u) >> 16) & 0xFFFFu;
-        int32_t Lo = static_cast<int16_t>(Bits & 0xFFFFu);
-        if (Lo == 0)
-          return CurDAG->getMachineNode(
-              TriCore::MOVH32_ri, dl, MVT::i32,
-              CurDAG->getTargetConstant(Hi, dl, MVT::i32));
-        SDNode *MovH = CurDAG->getMachineNode(
-            TriCore::MOVH32_ri, dl, MVT::i32,
-            CurDAG->getTargetConstant(Hi, dl, MVT::i32));
-        return CurDAG->getMachineNode(
-            TriCore::ADDI32_ri, dl, MVT::i32, SDValue(MovH, 0),
-            CurDAG->getTargetConstant(Lo, dl, MVT::i32));
-      };
       if (N->getValueType(0) == MVT::f64) {
         uint64_t Bits64 = CFP->getValueAPF().bitcastToAPInt().getZExtValue();
-        SDNode *LoNode = emitImm32(static_cast<uint32_t>(Bits64 & 0xFFFFFFFFu));
-        SDNode *HiNode = emitImm32(static_cast<uint32_t>(Bits64 >> 32));
-        ReplaceNode(N, CurDAG->getMachineNode(
-                           TargetOpcode::REG_SEQUENCE, dl, MVT::f64,
-                           {CurDAG->getTargetConstant(TriCore::ExtRegsRegClassID,
-                                                      dl, MVT::i32),
-                            SDValue(LoNode, 0),
-                            CurDAG->getTargetConstant(TriCore::subreg_even, dl,
-                                                      MVT::i32),
-                            SDValue(HiNode, 0),
-                            CurDAG->getTargetConstant(TriCore::subreg_odd, dl,
-                                                      MVT::i32)}));
+        SDNode *LoNode = emitImm32(dl, MVT::i32,
+                                   static_cast<uint32_t>(Bits64 & 0xFFFFFFFFu));
+        SDNode *HiNode =
+            emitImm32(dl, MVT::i32, static_cast<uint32_t>(Bits64 >> 32));
+        ReplaceNode(N, buildExtRegPair(dl, MVT::f64, SDValue(LoNode, 0),
+                                       SDValue(HiNode, 0)));
         return;
       }
       uint32_t Bits = static_cast<uint32_t>(
           CFP->getValueAPF().bitcastToAPInt().getZExtValue());
-      int32_t SBits = static_cast<int32_t>(Bits);
-      if (isInt<4>(SBits)) {
-        ReplaceNode(N, CurDAG->getMachineNode(
-                           TriCore::MOV16_ri, dl, MVT::f32,
-                           CurDAG->getTargetConstant(SBits, dl, MVT::i32)));
-        return;
-      }
-      if (isInt<16>(SBits)) {
-        ReplaceNode(N, CurDAG->getMachineNode(
-                           TriCore::MOV32_ri, dl, MVT::f32,
-                           CurDAG->getTargetConstant(SBits, dl, MVT::i32)));
-        return;
-      }
-      uint32_t Hi = ((Bits + 0x8000u) >> 16) & 0xFFFFu;
-      int32_t Lo = static_cast<int16_t>(Bits & 0xFFFFu);
-      if (Lo == 0) {
-        ReplaceNode(N, CurDAG->getMachineNode(
-                           TriCore::MOVH32_ri, dl, MVT::f32,
-                           CurDAG->getTargetConstant(Hi, dl, MVT::i32)));
-        return;
-      }
-      SDNode *MovH = CurDAG->getMachineNode(
-          TriCore::MOVH32_ri, dl, MVT::i32,
-          CurDAG->getTargetConstant(Hi, dl, MVT::i32));
-      ReplaceNode(N, CurDAG->getMachineNode(
-                         TriCore::ADDI32_ri, dl, MVT::f32, SDValue(MovH, 0),
-                         CurDAG->getTargetConstant(Lo, dl, MVT::i32)));
+      ReplaceNode(N, emitImm32(dl, MVT::f32, Bits));
       return;
     }
     case ISD::SDIVREM:
@@ -401,17 +404,7 @@ public:
                                                       : TriCore::DIVU32_rr;
       SDNode *Div = CurDAG->getMachineNode(Opc, dl, MVT::Untyped,
                                            N->getOperand(0), N->getOperand(1));
-      SDNode *Quot = CurDAG->getMachineNode(
-          TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
-          {SDValue(Div, 0),
-           CurDAG->getTargetConstant(TriCore::subreg_even, dl, MVT::i32)});
-      SDNode *Rem = CurDAG->getMachineNode(
-          TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
-          {SDValue(Div, 0),
-           CurDAG->getTargetConstant(TriCore::subreg_odd, dl, MVT::i32)});
-      ReplaceUses(SDValue(N, 0), SDValue(Quot, 0));
-      ReplaceUses(SDValue(N, 1), SDValue(Rem, 0));
-      CurDAG->RemoveDeadNode(N);
+      replaceWithExtPairSubRegs(N, dl, SDValue(Div, 0));
       return;
     }
     case ISD::SMUL_LOHI:
@@ -420,17 +413,7 @@ public:
                                                         : TriCore::MULU64_rr;
       SDNode *Mul = CurDAG->getMachineNode(Opc, dl, MVT::Untyped,
                                            N->getOperand(0), N->getOperand(1));
-      SDNode *Lo = CurDAG->getMachineNode(
-          TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
-          {SDValue(Mul, 0),
-           CurDAG->getTargetConstant(TriCore::subreg_even, dl, MVT::i32)});
-      SDNode *Hi = CurDAG->getMachineNode(
-          TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
-          {SDValue(Mul, 0),
-           CurDAG->getTargetConstant(TriCore::subreg_odd, dl, MVT::i32)});
-      ReplaceUses(SDValue(N, 0), SDValue(Lo, 0));
-      ReplaceUses(SDValue(N, 1), SDValue(Hi, 0));
-      CurDAG->RemoveDeadNode(N);
+      replaceWithExtPairSubRegs(N, dl, SDValue(Mul, 0));
       return;
     }
     case ISD::MULHS:
@@ -439,10 +422,7 @@ public:
                                                     : TriCore::MULU64_rr;
       SDNode *Mul = CurDAG->getMachineNode(Opc, dl, MVT::Untyped,
                                            N->getOperand(0), N->getOperand(1));
-      SDNode *Hi = CurDAG->getMachineNode(
-          TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
-          {SDValue(Mul, 0),
-           CurDAG->getTargetConstant(TriCore::subreg_odd, dl, MVT::i32)});
+      SDNode *Hi = extractExtSubReg(dl, SDValue(Mul, 0), TriCore::subreg_odd);
       ReplaceUses(SDValue(N, 0), SDValue(Hi, 0));
       CurDAG->RemoveDeadNode(N);
       return;
@@ -483,34 +463,9 @@ public:
               bool IsSigned = (Mul->getOpcode() == ISD::SMUL_LOHI);
               SDValue AccLo = LoOps[1 - i];
               SDValue AccHi = HiOps[1 - j];
-              SDNode *AccPair = CurDAG->getMachineNode(
-                  TargetOpcode::REG_SEQUENCE, dl, MVT::Untyped,
-                  {CurDAG->getTargetConstant(TriCore::ExtRegsRegClassID, dl,
-                                             MVT::i32),
-                   AccLo,
-                   CurDAG->getTargetConstant(TriCore::subreg_even, dl,
-                                             MVT::i32),
-                   AccHi,
-                   CurDAG->getTargetConstant(TriCore::subreg_odd, dl,
-                                             MVT::i32)});
-              SDNode *Mac = CurDAG->getMachineNode(
-                  IsSigned ? TriCore::MADD64_rrr : TriCore::MADDU64_rrr, dl,
-                  MVT::Untyped,
-                  {SDValue(AccPair, 0), Mul->getOperand(0),
-                   Mul->getOperand(1)});
-              SDNode *ResLo = CurDAG->getMachineNode(
-                  TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
-                  {SDValue(Mac, 0),
-                   CurDAG->getTargetConstant(TriCore::subreg_even, dl,
-                                             MVT::i32)});
-              SDNode *ResHi = CurDAG->getMachineNode(
-                  TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
-                  {SDValue(Mac, 0),
-                   CurDAG->getTargetConstant(TriCore::subreg_odd, dl,
-                                             MVT::i32)});
-              ReplaceUses(SDValue(Addc, 0), SDValue(ResLo, 0));
-              ReplaceUses(SDValue(N, 0), SDValue(ResHi, 0));
-              CurDAG->RemoveDeadNode(N);
+              emitMac64(N, Addc, dl,
+                        IsSigned ? TriCore::MADD64_rrr : TriCore::MADDU64_rrr,
+                        AccLo, AccHi, Mul->getOperand(0), Mul->getOperand(1));
               return;
             }
           }
@@ -538,34 +493,9 @@ public:
               bool IsSigned = (Mul->getOpcode() == ISD::SMUL_LOHI);
               SDValue AccLo = Subc->getOperand(0);
               SDValue AccHi = N->getOperand(0);
-              SDNode *AccPair = CurDAG->getMachineNode(
-                  TargetOpcode::REG_SEQUENCE, dl, MVT::Untyped,
-                  {CurDAG->getTargetConstant(TriCore::ExtRegsRegClassID, dl,
-                                             MVT::i32),
-                   AccLo,
-                   CurDAG->getTargetConstant(TriCore::subreg_even, dl,
-                                             MVT::i32),
-                   AccHi,
-                   CurDAG->getTargetConstant(TriCore::subreg_odd, dl,
-                                             MVT::i32)});
-              SDNode *Mac = CurDAG->getMachineNode(
-                  IsSigned ? TriCore::MSUB64_rrr : TriCore::MSUBU64_rrr, dl,
-                  MVT::Untyped,
-                  {SDValue(AccPair, 0), Mul->getOperand(0),
-                   Mul->getOperand(1)});
-              SDNode *ResLo = CurDAG->getMachineNode(
-                  TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
-                  {SDValue(Mac, 0),
-                   CurDAG->getTargetConstant(TriCore::subreg_even, dl,
-                                             MVT::i32)});
-              SDNode *ResHi = CurDAG->getMachineNode(
-                  TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
-                  {SDValue(Mac, 0),
-                   CurDAG->getTargetConstant(TriCore::subreg_odd, dl,
-                                             MVT::i32)});
-              ReplaceUses(SDValue(Subc, 0), SDValue(ResLo, 0));
-              ReplaceUses(SDValue(N, 0), SDValue(ResHi, 0));
-              CurDAG->RemoveDeadNode(N);
+              emitMac64(N, Subc, dl,
+                        IsSigned ? TriCore::MSUB64_rrr : TriCore::MSUBU64_rrr,
+                        AccLo, AccHi, Mul->getOperand(0), Mul->getOperand(1));
               return;
             }
           }
@@ -598,60 +528,29 @@ public:
       default:
         llvm_unreachable("Unexpected 64-bit div/rem opcode");
       }
-      SDNode *LHS = CurDAG->getMachineNode(
-          TargetOpcode::REG_SEQUENCE, dl, MVT::Untyped,
-          {CurDAG->getTargetConstant(TriCore::ExtRegsRegClassID, dl, MVT::i32),
-           N->getOperand(0),
-           CurDAG->getTargetConstant(TriCore::subreg_even, dl, MVT::i32),
-           N->getOperand(1),
-           CurDAG->getTargetConstant(TriCore::subreg_odd, dl, MVT::i32)});
-      SDNode *RHS = CurDAG->getMachineNode(
-          TargetOpcode::REG_SEQUENCE, dl, MVT::Untyped,
-          {CurDAG->getTargetConstant(TriCore::ExtRegsRegClassID, dl, MVT::i32),
-           N->getOperand(2),
-           CurDAG->getTargetConstant(TriCore::subreg_even, dl, MVT::i32),
-           N->getOperand(3),
-           CurDAG->getTargetConstant(TriCore::subreg_odd, dl, MVT::i32)});
+      SDNode *LHS =
+          buildExtRegPair(dl, MVT::Untyped, N->getOperand(0), N->getOperand(1));
+      SDNode *RHS =
+          buildExtRegPair(dl, MVT::Untyped, N->getOperand(2), N->getOperand(3));
       SDNode *Div = CurDAG->getMachineNode(Opc, dl, MVT::Untyped,
                                            SDValue(LHS, 0), SDValue(RHS, 0));
-      SDNode *Lo = CurDAG->getMachineNode(
-          TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
-          {SDValue(Div, 0),
-           CurDAG->getTargetConstant(TriCore::subreg_even, dl, MVT::i32)});
-      SDNode *Hi = CurDAG->getMachineNode(
-          TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
-          {SDValue(Div, 0),
-           CurDAG->getTargetConstant(TriCore::subreg_odd, dl, MVT::i32)});
-      ReplaceUses(SDValue(N, 0), SDValue(Lo, 0));
-      ReplaceUses(SDValue(N, 1), SDValue(Hi, 0));
-      CurDAG->RemoveDeadNode(N);
+      replaceWithExtPairSubRegs(N, dl, SDValue(Div, 0));
       return;
     }
     case TriCoreISD::BUILD_PAIR64: {
-      SDNode *Pair = CurDAG->getMachineNode(
-          TargetOpcode::REG_SEQUENCE, dl, MVT::Untyped,
-          {CurDAG->getTargetConstant(TriCore::ExtRegsRegClassID, dl, MVT::i32),
-           N->getOperand(0),
-           CurDAG->getTargetConstant(TriCore::subreg_even, dl, MVT::i32),
-           N->getOperand(1),
-           CurDAG->getTargetConstant(TriCore::subreg_odd, dl, MVT::i32)});
+      SDNode *Pair =
+          buildExtRegPair(dl, MVT::Untyped, N->getOperand(0), N->getOperand(1));
       ReplaceNode(N, Pair);
       return;
     }
     case TriCoreISD::SPLIT_PAIR64: {
       SDValue Src = N->getOperand(0);
       if (!SDValue(N, 0).use_empty()) {
-        SDNode *Lo = CurDAG->getMachineNode(
-            TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
-            {Src, CurDAG->getTargetConstant(TriCore::subreg_even, dl,
-                                            MVT::i32)});
+        SDNode *Lo = extractExtSubReg(dl, Src, TriCore::subreg_even);
         ReplaceUses(SDValue(N, 0), SDValue(Lo, 0));
       }
       if (!SDValue(N, 1).use_empty()) {
-        SDNode *Hi = CurDAG->getMachineNode(
-            TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
-            {Src, CurDAG->getTargetConstant(TriCore::subreg_odd, dl,
-                                            MVT::i32)});
+        SDNode *Hi = extractExtSubReg(dl, Src, TriCore::subreg_odd);
         ReplaceUses(SDValue(N, 1), SDValue(Hi, 0));
       }
       CurDAG->RemoveDeadNode(N);
@@ -876,6 +775,59 @@ public:
           cast<ConstantSDNode>(N->getOperand(0))->getZExtValue());
       SDValue LHS = N->getOperand(1);
       SDValue RHS = N->getOperand(2);
+      if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+        int64_t SImm = CN->getSExtValue();
+        uint64_t UImm = CN->getZExtValue();
+        unsigned ImmOpc = 0;
+        uint64_t ImmVal = 0;
+        switch (CC) {
+        case ISD::SETEQ:
+          if (isInt<9>(SImm)) {
+            ImmOpc = TriCore::EQ32_ri;
+            ImmVal = static_cast<uint64_t>(SImm);
+          }
+          break;
+        case ISD::SETNE:
+          if (isInt<9>(SImm)) {
+            ImmOpc = TriCore::NE32_ri;
+            ImmVal = static_cast<uint64_t>(SImm);
+          }
+          break;
+        case ISD::SETLT:
+          if (isInt<9>(SImm)) {
+            ImmOpc = TriCore::LT32_ri;
+            ImmVal = static_cast<uint64_t>(SImm);
+          }
+          break;
+        case ISD::SETGE:
+          if (isInt<9>(SImm)) {
+            ImmOpc = TriCore::GE32_ri;
+            ImmVal = static_cast<uint64_t>(SImm);
+          }
+          break;
+        case ISD::SETULT:
+          if (isUInt<9>(UImm)) {
+            ImmOpc = TriCore::LTU32_ri;
+            ImmVal = UImm;
+          }
+          break;
+        case ISD::SETUGE:
+          if (isUInt<9>(UImm)) {
+            ImmOpc = TriCore::GEU32_ri;
+            ImmVal = UImm;
+          }
+          break;
+        default:
+          break;
+        }
+        if (ImmOpc) {
+          ReplaceNode(
+              N, CurDAG->getMachineNode(
+                     ImmOpc, dl, MVT::i32, LHS,
+                     CurDAG->getTargetConstant(ImmVal, dl, MVT::i32)));
+          return;
+        }
+      }
       unsigned Opc = 0;
       switch (CC) {
       case ISD::SETEQ:
@@ -887,8 +839,14 @@ public:
       case ISD::SETLT:
         Opc = TriCore::LT32_rr;
         break;
+      case ISD::SETGE:
+        Opc = TriCore::GE32_rr;
+        break;
       case ISD::SETULT:
         Opc = TriCore::LTU32_rr;
+        break;
+      case ISD::SETUGE:
+        Opc = TriCore::GEU32_rr;
         break;
       default:
         llvm_unreachable("Unsupported TriCore SETCC condition code");

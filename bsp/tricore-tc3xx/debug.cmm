@@ -2,7 +2,11 @@
 ; RustAuto Lauterbach TRACE32 Starter Script — Infineon AURIX TC3xx (TC1.6.2)
 ; =============================================================================
 ; Usage:
-;   DO bsp/tricore-tc3xx/debug.cmm <path/to/firmware.elf> [TC377TP]
+;   DO bsp/tricore-tc3xx/debug.cmm <path/to/firmware.elf> [TC377TP] [ram|flash]
+;
+; Modes:
+;   ram   (default) — Load ELF into RAM/symbols without touching PFLASH
+;   flash           — Program PFLASH/UCB via FLASH.ReProgram and reset target
 ;
 ; Targets:
 ;   tricore-tc162-unknown-none-eabi / tricore-tc162-unknown-rustauto-eabi
@@ -11,7 +15,7 @@
 ;   DSPR0   : 0x70000000   PSPR0 : 0x70100000
 ; =============================================================================
 
-ENTRY &elf &cpu
+ENTRY &elf &cpu &mode
 
 IF "&elf"==""
 (
@@ -21,13 +25,28 @@ IF "&cpu"==""
 (
   &cpu="TC377TP"
 )
+IF "&mode"==""
+(
+  &mode="ram"
+)
 
 RESet
 SYStem.CPU &cpu
 SYStem.Up
 
-; Load ELF symbols and program sections (for flash programming, use FLASH.ReProgram)
-Data.LOAD.Elf "&elf"
+IF STRing.LoWeR("&mode")=="flash"
+(
+  ; Opt-in PFLASH programming via TRACE32 FLASH.ReProgram
+  FLASH.ReProgram ALL /Erase
+  Data.LOAD.Elf "&elf"
+  FLASH.ReProgram off
+  SYStem.RESetTarget
+)
+ELSE
+(
+  ; Default RAM-only load (zero PFLASH writes)
+  Data.LOAD.Elf "&elf"
+)
 
 ; Verify startup contract breakpoints
 Break.Set rust_main /Program

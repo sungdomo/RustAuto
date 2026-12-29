@@ -1,4 +1,5 @@
 	.include "bsp/common/rh850_vectors.inc"
+	.include "bsp/common/rh850_startup.inc"
 
 	.section .text._start,"ax",@progbits
 	.globl _start
@@ -57,7 +58,8 @@ _start:
 	ldsr r0, 29, 0		/* FEWR */
 	mov _reset_vector, r6
 	ldsr r6, 3, 1		/* EBASE */
-	ldsr r0, 4, 1		/* INTBP */
+	mov __EIINT_TABLE, r6
+	ldsr r6, 4, 1		/* INTBP */
 	synci
 
 	/* Zero-initialize .bss and .sbss only (preserve .hil_mailbox and .data). */
@@ -74,6 +76,8 @@ _start:
 	/* Set stack pointer (r3) and Small Data Area global pointer (r4/gp). */
 	mov __STACK_BEGIN, r3
 	mov __gp, r4
+
+	rh850_run_init_array
 
 	jarl rust_main, r31
 	.globl _halt

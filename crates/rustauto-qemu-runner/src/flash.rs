@@ -1,0 +1,680 @@
+use rustauto_bmhd::{
+    BMHD_ID, BMHD_SIZE, CONFIRMATION_CONFIRMED, CONFIRMATION_UNLOCKED, RH850_OPBT_ORIGIN,
+    RH850_OPBT_SECTION, RH850_OPBT_SIZE, Rh850OptionBytes, ieee802_3_crc32,
+};
+use rustauto_elf::{
+    ET_EXEC, PT_LOAD, SHT_PROGBITS, parse_elf32, parse_elf32_sections, read_u16_le, read_u32_le,
+    validate_for_arch,
+};
+use rustauto_targets::Architecture;
+
+/// ELF `e_flags` marker for Infineon AURIX TC4xx (TC1.8).
+pub const EF_TRICORE_TC18: u32 = 0x0008_0000;
+/// ELF `e_flags` marker for Infineon AURIX TC3xx (TC1.6.2).
+pub const EF_TRICORE_TC162: u32 = 0x0010_0000;
+
+/// Half-open `[start, end)` address windows for Flash and boot configuration regions.
+const TRICORE_PFLASH_CACHED: (u32, u32) = (0x8000_0000, 0x8100_0000);
+const TRICORE_PFLASH_UNCACHED: (u32, u32) = (0xA000_0000, 0xA100_0000);
+const TRICORE_TC3XX_UCB: (u32, u32) = (0xAF40_0000, 0xAF40_6000);
+const TRICORE_TC4XX_UCB: (u32, u32) = (0xAE40_0000, 0xAE40_8000);
+
+const RH850_CFLASH: (u32, u32) = (0x0000_0000, 0x0180_0000);
+const RH850_OPBT_WINDOW: (u32, u32) = (0xFF32_0000, 0xFF32_0400);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlashValidationOptions {
+    /// Explicitly allow programming AURIX UCB blocks with `CONFIRMATION_CONFIRMED` (`0x57B5_327F`).
+    /// Disabled by default to prevent accidental permanent UCB/debug lockout on physical silicon.
+    pub allow_confirmed_ucb: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlashValidationReport {
+    pub arch: Architecture,
+    pub entry: u32,
+    pub flash_load_segments: usize,
+    pub bmhd_blocks_verified: usize,
+    pub confirmed_ucb_present: bool,
+    pub opbt_verified: bool,
+}
+
+fn range_in_window(start: u32, len: u32, window: (u32, u32)) -> bool {
+    if len == 0 {
+        return start >= window.0 && start <= window.1;
+    }
+    let Some(last) = start.checked_add(len - 1) else {
+        return false;
+    };
+    start >= window.0 && last < window.1
+}
+
+fn addr_in_window(addr: u32, window: (u32, u32)) -> bool {
+    addr >= window.0 && addr < window.1
+}
+
+fn is_tricore_pflash(start: u32, len: u32) -> bool {
+    range_in_window(start, len, TRICORE_PFLASH_CACHED)
+        || range_in_window(start, len, TRICORE_PFLASH_UNCACHED)
+}
+
+fn is_tricore_ucb(start: u32, len: u32) -> bool {
+    range_in_window(start, len, TRICORE_TC3XX_UCB) || range_in_window(start, len, TRICORE_TC4XX_UCB)
+}
+
+fn is_rh850_cflash(start: u32, len: u32) -> bool {
+    range_in_window(start, len, RH850_CFLASH)
+}
+
+fn is_rh850_opbt(start: u32, len: u32) -> bool {
+    range_in_window(start, len, RH850_OPBT_WINDOW)
+}
+
+fn validate_tricore_bmhd_blob(
+    label: &str,
+    addr: u32,
+    blob: &[u8],
+    e_flags: u32,
+    opts: &FlashValidationOptions,
+) -> Result<bool, String> {
+    if blob.len() < BMHD_SIZE {
+        return Err(format!(
+            "AURIX BMHD {label} at 0x{addr:08x} is too small ({} bytes, expected at least {BMHD_SIZE} bytes)",
+            blob.len()
+        ));
+    }
+
+    let in_tc3xx = range_in_window(addr, BMHD_SIZE as u32, TRICORE_TC3XX_UCB);
+    let in_tc4xx = range_in_window(addr, BMHD_SIZE as u32, TRICORE_TC4XX_UCB);
+    if !in_tc3xx && !in_tc4xx {
+        return Err(format!(
+            "AURIX BMHD {label} at 0x{addr:08x} is outside valid UCB space \
+             (expected TC3xx 0x{:08x}..0x{:08x} or TC4xx 0x{:08x}..0x{:08x})",
+            TRICORE_TC3XX_UCB.0, TRICORE_TC3XX_UCB.1, TRICORE_TC4XX_UCB.0, TRICORE_TC4XX_UCB.1
+        ));
+    }
+
+    if in_tc3xx && e_flags == EF_TRICORE_TC18 {
+        return Err(format!(
+            "AURIX BMHD {label} at 0x{addr:08x} targets TC3xx UCB space, but ELF e_flags=0x{e_flags:08x} indicates TC4xx (TC1.8)"
+        ));
+    }
+    if in_tc4xx && e_flags == EF_TRICORE_TC162 {
+        return Err(format!(
+            "AURIX BMHD {label} at 0x{addr:08x} targets TC4xx DMU UCB space, but ELF e_flags=0x{e_flags:08x} indicates TC3xx (TC1.6.2)"
+        ));
+    }
+
+    let (bmhdid, stad, crcbmhd, crcbmhd_n, expected_crc) = if in_tc4xx {
+        let sal = read_u32_le(blob, 0)?;
+        if sal != addr {
+            return Err(format!(
+                "TC4xx BMHD {label} SAL field 0x{sal:08x} does not match section/segment address 0x{addr:08x}"
+            ));
+        }
+        let bmhdid = read_u16_le(blob, 6)?;
+        let stad = read_u32_le(blob, 8)?;
+        let crcbmhd = read_u32_le(blob, 12)?;
+        let crcbmhd_n = read_u32_le(blob, 16)?;
+        let expected_crc = ieee802_3_crc32(&blob[0..12]);
+        (bmhdid, stad, crcbmhd, crcbmhd_n, expected_crc)
+    } else {
+        let bmhdid = read_u16_le(blob, 2)?;
+        let stad = read_u32_le(blob, 4)?;
+        let crcbmhd = read_u32_le(blob, 8)?;
+        let crcbmhd_n = read_u32_le(blob, 12)?;
+        let expected_crc = ieee802_3_crc32(&blob[0..8]);
+        (bmhdid, stad, crcbmhd, crcbmhd_n, expected_crc)
+    };
+
+    if bmhdid != BMHD_ID {
+        return Err(format!(
+            "AURIX BMHD {label} at 0x{addr:08x} has invalid BMHDID 0x{bmhdid:04x} (expected 0x{BMHD_ID:04x})"
+        ));
+    }
+    if crcbmhd != expected_crc {
+        return Err(format!(
+            "AURIX BMHD {label} at 0x{addr:08x} has invalid IEEE 802.3 CRC-32 0x{crcbmhd:08x} (expected 0x{expected_crc:08x})"
+        ));
+    }
+    if crcbmhd_n != !expected_crc {
+        return Err(format!(
+            "AURIX BMHD {label} at 0x{addr:08x} has invalid inverted CRC-32 0x{crcbmhd_n:08x} (expected 0x{:08x})",
+            !expected_crc
+        ));
+    }
+    if !addr_in_window(stad, TRICORE_PFLASH_CACHED)
+        && !addr_in_window(stad, TRICORE_PFLASH_UNCACHED)
+    {
+        return Err(format!(
+            "AURIX BMHD {label} at 0x{addr:08x} has start address STAD=0x{stad:08x} outside PFLASH"
+        ));
+    }
+
+    let confirmation = read_u32_le(blob, 0x1F0)?;
+    match confirmation {
+        CONFIRMATION_UNLOCKED => Ok(false),
+        CONFIRMATION_CONFIRMED => {
+            if !opts.allow_confirmed_ucb {
+                return Err(format!(
+                    "refusing to flash AURIX BMHD {label} at 0x{addr:08x} with CONFIRMATION_CONFIRMED \
+                     (0x{CONFIRMATION_CONFIRMED:08x}): confirmed UCB writes can permanently lock debug access \
+                     on physical silicon. Use CONFIRMATION_UNLOCKED (0x{CONFIRMATION_UNLOCKED:08x}) or pass --allow-confirmed-ucb."
+                ));
+            }
+            Ok(true)
+        }
+        other => Err(format!(
+            "AURIX BMHD {label} at 0x{addr:08x} has invalid UCB confirmation word 0x{other:08x} \
+             (expected UNLOCKED 0x{CONFIRMATION_UNLOCKED:08x} or CONFIRMED 0x{CONFIRMATION_CONFIRMED:08x})"
+        )),
+    }
+}
+
+fn validate_rh850_opbt_blob(label: &str, addr: u32, blob: &[u8]) -> Result<(), String> {
+    if addr != RH850_OPBT_ORIGIN {
+        return Err(format!(
+            "RH850 Option Byte {label} at 0x{addr:08x} is not mapped at expected OPBT origin 0x{RH850_OPBT_ORIGIN:08x}"
+        ));
+    }
+    if blob.len() < RH850_OPBT_SIZE {
+        return Err(format!(
+            "RH850 Option Byte {label} at 0x{addr:08x} is too small ({} bytes, expected at least {RH850_OPBT_SIZE} bytes)",
+            blob.len()
+        ));
+    }
+    let mut raw = [0u8; RH850_OPBT_SIZE];
+    raw.copy_from_slice(&blob[..RH850_OPBT_SIZE]);
+    let opbt = Rh850OptionBytes::from_bytes(&raw);
+    if !opbt.is_ocd_enabled() {
+        return Err(format!(
+            "refusing to flash RH850 Option Byte {label} at 0x{addr:08x} (OPBT0=0x{:08x}): \
+             On-Chip Debug (OCD) enable bit is cleared, which can lock debug access",
+            opbt.opbt0()
+        ));
+    }
+    if !opbt.verify() {
+        return Err(format!(
+            "RH850 Option Byte {label} at 0x{addr:08x} failed validation (OPBT0=0x{:08x})",
+            opbt.opbt0()
+        ));
+    }
+    Ok(())
+}
+
+/// Performs pre-flash safety validation on an ELF32 binary before any Flash erase or write runs.
+///
+/// Checks:
+/// 1. ELF32 header/architecture validity and `ET_EXEC` type.
+/// 2. All non-empty `PT_LOAD` (`p_filesz > 0`) segments lie inside valid target Flash or
+///    boot-configuration (UCB / OPBT) windows, rejecting RAM-only ELFs.
+/// 3. At least one `PT_LOAD` segment and `e_entry` target executable program Flash.
+/// 4. For TriCore: verifies AURIX BMHD magic (`0xB359`), IEEE 802.3 CRC-32, inverted CRC-32,
+///    `STAD` in PFLASH, `SAL` (TC4xx), and blocks `CONFIRMATION_CONFIRMED` unless
+///    `opts.allow_confirmed_ucb` is set.
+/// 5. For RH850: verifies presence and validity of RH850 Option Bytes (`.opbt` at `0xFF32_0080`).
+pub fn validate_elf_for_flash(
+    elf_bytes: &[u8],
+    arch: Architecture,
+    opts: &FlashValidationOptions,
+) -> Result<FlashValidationReport, String> {
+    validate_for_arch(elf_bytes, arch)?;
+    let (hdr, phdrs) = parse_elf32(elf_bytes)?;
+    if hdr.e_type != ET_EXEC {
+        return Err(format!(
+            "pre-flash validation requires ET_EXEC ELF32 image, got e_type={}",
+            hdr.e_type
+        ));
+    }
+
+    let mut flash_load_segments = 0usize;
+    let mut has_program_flash = false;
+    let mut ucb_segments: Vec<(u32, &[u8])> = Vec::new();
+    let mut opbt_segments: Vec<(u32, &[u8])> = Vec::new();
+
+    for (idx, ph) in phdrs.iter().enumerate() {
+        if ph.p_type != PT_LOAD || ph.p_filesz == 0 {
+            continue;
+        }
+        let load_addr = if ph.p_paddr != 0 {
+            ph.p_paddr
+        } else {
+            ph.p_vaddr
+        };
+        let off = ph.p_offset as usize;
+        let filesz = ph.p_filesz as usize;
+        let payload = off
+            .checked_add(filesz)
+            .and_then(|end| elf_bytes.get(off..end))
+            .ok_or_else(|| format!("PT_LOAD segment {idx} extends past EOF"))?;
+
+        match arch {
+            Architecture::TriCore => {
+                if is_tricore_pflash(load_addr, ph.p_filesz) {
+                    has_program_flash = true;
+                    flash_load_segments += 1;
+                } else if is_tricore_ucb(load_addr, ph.p_filesz) {
+                    flash_load_segments += 1;
+                    ucb_segments.push((load_addr, payload));
+                } else {
+                    return Err(format!(
+                        "refusing to flash TriCore ELF: PT_LOAD segment {idx} at 0x{load_addr:08x} \
+                         (filesz=0x{:x}) is outside AURIX PFLASH/UCB windows (appears to be a RAM-only ELF)",
+                        ph.p_filesz
+                    ));
+                }
+            }
+            Architecture::Rh850 => {
+                if is_rh850_cflash(load_addr, ph.p_filesz) {
+                    has_program_flash = true;
+                    flash_load_segments += 1;
+                } else if is_rh850_opbt(load_addr, ph.p_filesz) {
+                    flash_load_segments += 1;
+                    opbt_segments.push((load_addr, payload));
+                } else {
+                    return Err(format!(
+                        "refusing to flash RH850 ELF: PT_LOAD segment {idx} at 0x{load_addr:08x} \
+                         (filesz=0x{:x}) is outside RH850 CFLASH/OPBT windows (appears to be a RAM-only ELF)",
+                        ph.p_filesz
+                    ));
+                }
+            }
+        }
+    }
+
+    if !has_program_flash {
+        return Err(match arch {
+            Architecture::TriCore => {
+                "refusing to flash TriCore ELF: no PT_LOAD segment targets AURIX PFLASH (0x80000000 / 0xA0000000)".to_string()
+            }
+            Architecture::Rh850 => {
+                "refusing to flash RH850 ELF: no PT_LOAD segment targets RH850 Code Flash (0x00000000..0x01800000)".to_string()
+            }
+        });
+    }
+
+    let entry_ok = match arch {
+        Architecture::TriCore => {
+            addr_in_window(hdr.e_entry, TRICORE_PFLASH_CACHED)
+                || addr_in_window(hdr.e_entry, TRICORE_PFLASH_UNCACHED)
+        }
+        Architecture::Rh850 => addr_in_window(hdr.e_entry, RH850_CFLASH),
+    };
+    if !entry_ok {
+        return Err(format!(
+            "refusing to flash {:?} ELF: entry point 0x{:08x} is outside executable Flash window",
+            arch, hdr.e_entry
+        ));
+    }
+
+    let sections = parse_elf32_sections(elf_bytes, &hdr).ok();
+
+    let mut bmhd_blocks_verified = 0usize;
+    let mut confirmed_ucb_present = false;
+    let mut opbt_verified = false;
+
+    match arch {
+        Architecture::TriCore => {
+            let mut checked_sections = false;
+            if let Some(ref secs) = sections {
+                for sh in secs {
+                    let is_bmhd_name = sh.name == ".bmhd_0"
+                        || sh.name == ".bmhd_0_copy"
+                        || sh.name.starts_with(".bmhd");
+                    let is_ucb_progbits = sh.sh_type == SHT_PROGBITS
+                        && sh.sh_size > 0
+                        && is_tricore_ucb(sh.sh_addr, sh.sh_size);
+                    if !is_bmhd_name && !is_ucb_progbits {
+                        continue;
+                    }
+                    let off = sh.sh_offset as usize;
+                    let sz = sh.sh_size as usize;
+                    let blob = off
+                        .checked_add(sz)
+                        .and_then(|end| elf_bytes.get(off..end))
+                        .ok_or_else(|| format!("BMHD section '{}' extends past EOF", sh.name))?;
+                    let confirmed =
+                        validate_tricore_bmhd_blob(&sh.name, sh.sh_addr, blob, hdr.e_flags, opts)?;
+                    confirmed_ucb_present |= confirmed;
+                    bmhd_blocks_verified += 1;
+                    checked_sections = true;
+                }
+            }
+
+            if !checked_sections {
+                for (addr, payload) in &ucb_segments {
+                    let confirmed = validate_tricore_bmhd_blob(
+                        "PT_LOAD(UCB)",
+                        *addr,
+                        payload,
+                        hdr.e_flags,
+                        opts,
+                    )?;
+                    confirmed_ucb_present |= confirmed;
+                    bmhd_blocks_verified += 1;
+                }
+            }
+
+            if bmhd_blocks_verified == 0 {
+                return Err(
+                    "refusing to flash TriCore ELF: missing AURIX BMHD section (.bmhd_0) in UCB space \
+                     (link a valid Tc3xxBmhd or Tc4xxBmhd via rustauto-bmhd)"
+                        .to_string(),
+                );
+            }
+        }
+        Architecture::Rh850 => {
+            let mut checked_sections = false;
+            if let Some(ref secs) = sections {
+                for sh in secs {
+                    let is_opbt_name = sh.name == RH850_OPBT_SECTION || sh.name == ".option_bytes";
+                    let is_opbt_progbits = sh.sh_type == SHT_PROGBITS
+                        && sh.sh_size > 0
+                        && is_rh850_opbt(sh.sh_addr, sh.sh_size);
+                    if !is_opbt_name && !is_opbt_progbits {
+                        continue;
+                    }
+                    let off = sh.sh_offset as usize;
+                    let sz = sh.sh_size as usize;
+                    let blob = off
+                        .checked_add(sz)
+                        .and_then(|end| elf_bytes.get(off..end))
+                        .ok_or_else(|| {
+                            format!("Option Byte section '{}' extends past EOF", sh.name)
+                        })?;
+                    validate_rh850_opbt_blob(&sh.name, sh.sh_addr, blob)?;
+                    opbt_verified = true;
+                    checked_sections = true;
+                }
+            }
+
+            if !checked_sections {
+                for (addr, payload) in &opbt_segments {
+                    validate_rh850_opbt_blob("PT_LOAD(OPBT)", *addr, payload)?;
+                    opbt_verified = true;
+                }
+            }
+
+            if !opbt_verified {
+                return Err(format!(
+                    "refusing to flash RH850 ELF: missing RH850 Option Byte ({RH850_OPBT_SECTION}) section \
+                     at 0x{RH850_OPBT_ORIGIN:08x} (link Rh850OptionBytes via rustauto-bmhd)"
+                ));
+            }
+        }
+    }
+
+    Ok(FlashValidationReport {
+        arch,
+        entry: hdr.e_entry,
+        flash_load_segments,
+        bmhd_blocks_verified,
+        confirmed_ucb_present,
+        opbt_verified,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustauto_bmhd::{
+        BMI_TC3XX_DEFAULT, BMI_TC4XX_DEFAULT, OPBT0_DEFAULT, OPBT0_OCD_ENABLE_BIT,
+        TC3XX_UCB_BMHD0_COPY, TC3XX_UCB_BMHD0_ORIG, TC4XX_UCB_BMHD0_COPY, TC4XX_UCB_BMHD0_ORIG,
+        Tc3xxBmhd, Tc4xxBmhd,
+    };
+    use rustauto_elf::test_support::{Elf32Builder, ProgramHeaderSpec, SHF_ALLOC, SectionSpec};
+    use rustauto_elf::{EM_TRICORE, EM_V800, SHF_EXECINSTR};
+
+    fn progbits_at(name: &str, addr: u32, data: &[u8]) -> SectionSpec {
+        let mut s = SectionSpec::progbits(name, data);
+        s.sh_addr = addr;
+        s.sh_flags = SHF_ALLOC;
+        s
+    }
+
+    fn build_tc3xx_flash_elf(bmhd_orig: &Tc3xxBmhd, bmhd_copy: Option<&Tc3xxBmhd>) -> Vec<u8> {
+        let orig_bytes = bmhd_orig.to_bytes();
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        b.entry(0x8000_0000)
+            .flags(EF_TRICORE_TC162)
+            .add_phdr(ProgramHeaderSpec::load_bytes(
+                0x8000_0000,
+                &[0x00, 0x00, 0x00, 0x3c],
+            ))
+            .add_phdr(ProgramHeaderSpec::load_bytes(
+                TC3XX_UCB_BMHD0_ORIG,
+                &orig_bytes,
+            ));
+        b.add_text_section(
+            ".text",
+            0x8000_0000,
+            SHF_ALLOC | SHF_EXECINSTR,
+            &[0x00, 0x00, 0x00, 0x3c],
+        );
+        b.add_section(progbits_at(".bmhd_0", TC3XX_UCB_BMHD0_ORIG, &orig_bytes));
+        if let Some(copy) = bmhd_copy {
+            let copy_bytes = copy.to_bytes();
+            b.add_phdr(ProgramHeaderSpec::load_bytes(
+                TC3XX_UCB_BMHD0_COPY,
+                &copy_bytes,
+            ));
+            b.add_section(progbits_at(
+                ".bmhd_0_copy",
+                TC3XX_UCB_BMHD0_COPY,
+                &copy_bytes,
+            ));
+        }
+        b.build()
+    }
+
+    fn build_tc4xx_flash_elf(bmhd_orig: &Tc4xxBmhd, bmhd_copy: Option<&Tc4xxBmhd>) -> Vec<u8> {
+        let orig_bytes = bmhd_orig.to_bytes();
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        b.entry(0x8000_0000)
+            .flags(EF_TRICORE_TC18)
+            .add_phdr(ProgramHeaderSpec::load_bytes(
+                0x8000_0000,
+                &[0x00, 0x00, 0x00, 0x3c],
+            ))
+            .add_phdr(ProgramHeaderSpec::load_bytes(
+                TC4XX_UCB_BMHD0_ORIG,
+                &orig_bytes,
+            ));
+        b.add_text_section(
+            ".text",
+            0x8000_0000,
+            SHF_ALLOC | SHF_EXECINSTR,
+            &[0x00, 0x00, 0x00, 0x3c],
+        );
+        b.add_section(progbits_at(".bmhd_0", TC4XX_UCB_BMHD0_ORIG, &orig_bytes));
+        if let Some(copy) = bmhd_copy {
+            let copy_bytes = copy.to_bytes();
+            b.add_phdr(ProgramHeaderSpec::load_bytes(
+                TC4XX_UCB_BMHD0_COPY,
+                &copy_bytes,
+            ));
+            b.add_section(progbits_at(
+                ".bmhd_0_copy",
+                TC4XX_UCB_BMHD0_COPY,
+                &copy_bytes,
+            ));
+        }
+        b.build()
+    }
+
+    fn build_rh850_flash_elf(opbt: Option<&Rh850OptionBytes>) -> Vec<u8> {
+        let mut b = Elf32Builder::new(ET_EXEC, EM_V800);
+        b.entry(0x0000_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x0000_0000, &[0x00, 0x00]));
+        b.add_text_section(
+            ".text",
+            0x0000_0000,
+            SHF_ALLOC | SHF_EXECINSTR,
+            &[0x00, 0x00],
+        );
+        if let Some(ob) = opbt {
+            let raw = ob.to_bytes();
+            b.add_phdr(ProgramHeaderSpec::load_bytes(RH850_OPBT_ORIGIN, &raw));
+            b.add_section(progbits_at(RH850_OPBT_SECTION, RH850_OPBT_ORIGIN, &raw));
+        }
+        b.build()
+    }
+
+    #[test]
+    fn accepts_valid_tc3xx_and_tc4xx_flash_elfs() {
+        let tc3_orig = Tc3xxBmhd::new(BMI_TC3XX_DEFAULT, 0x8000_0000);
+        let tc3_copy = Tc3xxBmhd::new(BMI_TC3XX_DEFAULT, 0x8000_0000);
+        let tc3_elf = build_tc3xx_flash_elf(&tc3_orig, Some(&tc3_copy));
+        let report = validate_elf_for_flash(
+            &tc3_elf,
+            Architecture::TriCore,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.bmhd_blocks_verified, 2);
+        assert!(!report.confirmed_ucb_present);
+        assert_eq!(report.flash_load_segments, 3);
+
+        let tc4_orig = Tc4xxBmhd::new_orig(BMI_TC4XX_DEFAULT, 0x8000_0000);
+        let tc4_copy = Tc4xxBmhd::new_copy(BMI_TC4XX_DEFAULT, 0x8000_0000);
+        let tc4_elf = build_tc4xx_flash_elf(&tc4_orig, Some(&tc4_copy));
+        let report4 = validate_elf_for_flash(
+            &tc4_elf,
+            Architecture::TriCore,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report4.bmhd_blocks_verified, 2);
+        assert!(!report4.confirmed_ucb_present);
+    }
+
+    #[test]
+    fn rejects_ram_only_elfs_for_both_architectures() {
+        let mut tc_ram = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        tc_ram
+            .entry(0x7010_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x7010_0000, &[0x00, 0x00]));
+        let err = validate_elf_for_flash(
+            &tc_ram.build(),
+            Architecture::TriCore,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("RAM-only"), "{err}");
+
+        let mut rh_ram = Elf32Builder::new(ET_EXEC, EM_V800);
+        rh_ram
+            .entry(0xFE00_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0xFE00_0000, &[0x00, 0x00]));
+        let err = validate_elf_for_flash(
+            &rh_ram.build(),
+            Architecture::Rh850,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("RAM-only"), "{err}");
+    }
+
+    #[test]
+    fn rejects_missing_or_corrupted_bmhd_and_blocks_confirmed_ucb_unless_overridden() {
+        // Missing BMHD
+        let mut no_bmhd = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        no_bmhd
+            .entry(0x8000_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &[0x00, 0x00]));
+        let err = validate_elf_for_flash(
+            &no_bmhd.build(),
+            Architecture::TriCore,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("missing AURIX BMHD"), "{err}");
+
+        // Corrupted CRC
+        let mut bad_crc = Tc3xxBmhd::new(BMI_TC3XX_DEFAULT, 0x8000_0000);
+        bad_crc.crcbmhd ^= 1;
+        let bad_crc_elf = build_tc3xx_flash_elf(&bad_crc, None);
+        let err = validate_elf_for_flash(
+            &bad_crc_elf,
+            Architecture::TriCore,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("CRC-32"), "{err}");
+
+        // Corrupted BMHDID
+        let mut bad_id = Tc4xxBmhd::new_orig(BMI_TC4XX_DEFAULT, 0x8000_0000);
+        bad_id.bmhdid = 0x1234;
+        let bad_id_elf = build_tc4xx_flash_elf(&bad_id, None);
+        let err = validate_elf_for_flash(
+            &bad_id_elf,
+            Architecture::TriCore,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("BMHDID"), "{err}");
+
+        // CONFIRMATION_CONFIRMED blocked by default, allowed with override
+        let confirmed = Tc4xxBmhd::with_confirmation(
+            TC4XX_UCB_BMHD0_ORIG,
+            BMI_TC4XX_DEFAULT,
+            0x8000_0000,
+            CONFIRMATION_CONFIRMED,
+        );
+        let confirmed_elf = build_tc4xx_flash_elf(&confirmed, None);
+        let err = validate_elf_for_flash(
+            &confirmed_elf,
+            Architecture::TriCore,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("CONFIRMATION_CONFIRMED"), "{err}");
+        assert!(err.contains("--allow-confirmed-ucb"), "{err}");
+
+        let ok_report = validate_elf_for_flash(
+            &confirmed_elf,
+            Architecture::TriCore,
+            &FlashValidationOptions {
+                allow_confirmed_ucb: true,
+            },
+        )
+        .unwrap();
+        assert!(ok_report.confirmed_ucb_present);
+        assert_eq!(ok_report.bmhd_blocks_verified, 1);
+    }
+
+    #[test]
+    fn validates_rh850_flash_elf_and_option_bytes() {
+        let valid_opbt = Rh850OptionBytes::default_u2x();
+        let valid_elf = build_rh850_flash_elf(Some(&valid_opbt));
+        let report = validate_elf_for_flash(
+            &valid_elf,
+            Architecture::Rh850,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap();
+        assert!(report.opbt_verified);
+        assert_eq!(report.flash_load_segments, 2);
+
+        // Missing OPBT
+        let missing_elf = build_rh850_flash_elf(None);
+        let err = validate_elf_for_flash(
+            &missing_elf,
+            Architecture::Rh850,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("missing RH850 Option Byte"), "{err}");
+
+        // OCD-locked OPBT
+        let locked_opbt = Rh850OptionBytes::with_opbt0(OPBT0_DEFAULT & !OPBT0_OCD_ENABLE_BIT);
+        let locked_elf = build_rh850_flash_elf(Some(&locked_opbt));
+        let err = validate_elf_for_flash(
+            &locked_elf,
+            Architecture::Rh850,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("OCD"), "{err}");
+    }
+}

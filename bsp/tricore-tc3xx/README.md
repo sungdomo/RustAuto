@@ -39,7 +39,7 @@ rustc --target tricore-tc162-unknown-none-eabi --edition 2024 -O \
 Select `--target=tricore-unknown-none-eabi -mcpu=tc37x` (also matches `tc27x` and `tc39x`), which resolves automatically via `lib/clang-runtimes/multilib.yaml` to `tricore/tc162/` (`e_flags = 0x100000`, single-precision FPU, soft `f64`, 64-CSA `crt0.o`, spinlock-protected `libc.a`/`libc++.a`).
 
 ## Debugger Verification Checklist (ADS / UDE / TRACE32 / winIDEA)
-1. Confirm `BMHD` (Boot Mode Header) placement if flashing physical AURIX silicon.
+1. Projects scaffolded with `cargo-rustauto-new --board silicon` automatically link `rustauto-bmhd` (`Tc3xxBmhd`) into `.bmhd_0` and `.bmhd_0_copy`. Run `rustauto-runner --flash` (with `--flasher gdb-load` or `--flasher external --flash-cmd ...`) to validate PFLASH ranges, BMHD CRC-32, and unlocked UCB confirmation before programming physical AURIX silicon.
 2. Verify `FCX` / `LCX` CSA initialization matches `__CSA_BEGIN`..`__CSA_END` and `A0`/`A1`/`A8`/`A9` match `_SMALL_DATA*`.
 3. Verify DWARF register mapping (`0..15`=`d0..d15`, `16..31`=`a0..a15`) and call-stack unwinding across hardware CSA links.
-4. Starter debugger configurations shipped in this directory: `debug.cmm` (Lauterbach TRACE32), `.gdbinit` (`gdb-multiarch` for QEMU/probe), and `launch.json` (VS Code).
+4. Starter debugger configurations shipped in this directory: `debug.cmm` (Lauterbach TRACE32; pass `flash` as the 3rd argument for `FLASH.ReProgram`), `.gdbinit` (`gdb-multiarch` for QEMU/probe), and `launch.json` (VS Code).
