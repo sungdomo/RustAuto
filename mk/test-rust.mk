@@ -29,7 +29,7 @@ test-codegen: ## Verify LLVM IR & Rust codegen via llc
 	@$(LLC) --version | grep -q "tricore" && $(LLC) --version | grep -q "rh850"
 	@mkdir -p build/codegen
 	@set -e; \
-	for f in tricore_smoke tricore_phase1b; do \
+	for f in tricore_smoke tricore_phase1b tricore_bitfield_insert_extr; do \
 		$(LLC) -mtriple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=asm tests/codegen/$$f.ll -o build/codegen/$$f.s; \
 		$(LLC) -mtriple=tricore-unknown-none-eabi -mcpu=tc37x -filetype=obj tests/codegen/$$f.ll -o build/codegen/$$f.o; \
 		readelf -h build/codegen/$$f.o | grep -q "Siemens Tricore"; \

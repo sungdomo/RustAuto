@@ -362,6 +362,106 @@ private:
     CurDAG->RemoveDeadNode(HiNode);
   }
 
+  SDNode *trySelectInsert(SDNode *N, const SDLoc &dl) {
+    if (N->getValueType(0) != MVT::i32)
+      return nullptr;
+    for (unsigned Side = 0; Side < 2; ++Side) {
+      SDValue MaybeAnd = N->getOperand(Side);
+      SDValue InsertPart = N->getOperand(1 - Side);
+      if (MaybeAnd.getOpcode() != ISD::AND)
+        continue;
+      auto *KeepCN = dyn_cast<ConstantSDNode>(MaybeAnd.getOperand(1));
+      if (!KeepCN)
+        continue;
+      uint32_t KeepMask = static_cast<uint32_t>(KeepCN->getZExtValue());
+      uint32_t FieldMask = ~KeepMask;
+      if (FieldMask == 0 || FieldMask == 0xFFFFFFFFu ||
+          !isShiftedMask_32(FieldMask))
+        continue;
+
+      unsigned Pos = llvm::countr_zero(FieldMask);
+      unsigned Width = llvm::popcount(FieldMask);
+      if (Pos > 31 || Width < 1 || Width > 31 || Pos + Width > 32)
+        continue;
+
+      SDValue SrcVal;
+      if (Pos == 0) {
+        if (InsertPart.getOpcode() == ISD::AND) {
+          if (auto *MaskCN =
+                  dyn_cast<ConstantSDNode>(InsertPart.getOperand(1))) {
+            if (static_cast<uint32_t>(MaskCN->getZExtValue()) == FieldMask)
+              SrcVal = InsertPart.getOperand(0);
+          }
+        }
+      } else {
+        if (InsertPart.getOpcode() == ISD::AND) {
+          SDValue ShlNode = InsertPart.getOperand(0);
+          if (auto *MaskCN =
+                  dyn_cast<ConstantSDNode>(InsertPart.getOperand(1))) {
+            if (static_cast<uint32_t>(MaskCN->getZExtValue()) == FieldMask &&
+                ShlNode.getOpcode() == ISD::SHL) {
+              if (auto *ShCN = dyn_cast<ConstantSDNode>(ShlNode.getOperand(1)))
+                if (ShCN->getZExtValue() == Pos)
+                  SrcVal = ShlNode.getOperand(0);
+            }
+          }
+        } else if (InsertPart.getOpcode() == ISD::SHL) {
+          if (auto *ShCN = dyn_cast<ConstantSDNode>(InsertPart.getOperand(1))) {
+            if (ShCN->getZExtValue() == Pos) {
+              SDValue ShOp = InsertPart.getOperand(0);
+              if (ShOp.getOpcode() == ISD::AND) {
+                if (auto *LowCN = dyn_cast<ConstantSDNode>(ShOp.getOperand(1)))
+                  if (static_cast<uint32_t>(LowCN->getZExtValue()) ==
+                      (FieldMask >> Pos))
+                    SrcVal = ShOp.getOperand(0);
+              }
+              if (!SrcVal && Pos + Width == 32)
+                SrcVal = ShOp;
+            }
+          }
+        }
+      }
+      if (!SrcVal)
+        continue;
+
+      return CurDAG->getMachineNode(
+          TriCore::INSERT32_rri, dl, MVT::i32,
+          {MaybeAnd.getOperand(0), SrcVal,
+           CurDAG->getTargetConstant(Pos, dl, MVT::i32),
+           CurDAG->getTargetConstant(Width, dl, MVT::i32)});
+    }
+    return nullptr;
+  }
+
+  SDNode *trySelectSignedExtract(SDNode *N, const SDLoc &dl) {
+    if (N->getValueType(0) != MVT::i32)
+      return nullptr;
+    auto *SraCN = dyn_cast<ConstantSDNode>(N->getOperand(1));
+    if (!SraCN)
+      return nullptr;
+    SDValue ShlNode = N->getOperand(0);
+    if (ShlNode.getOpcode() != ISD::SHL)
+      return nullptr;
+    auto *ShlCN = dyn_cast<ConstantSDNode>(ShlNode.getOperand(1));
+    if (!ShlCN)
+      return nullptr;
+
+    uint64_t ShlAmt = ShlCN->getZExtValue();
+    uint64_t SraAmt = SraCN->getZExtValue();
+    if (ShlAmt == 0 || SraAmt < ShlAmt || SraAmt > 31)
+      return nullptr;
+
+    uint64_t Width = 32 - SraAmt;
+    uint64_t Pos = SraAmt - ShlAmt;
+    if (Pos > 31 || Width < 1 || Width > 31 || Pos + Width > 32)
+      return nullptr;
+
+    return CurDAG->getMachineNode(
+        TriCore::EXTR32_ri, dl, MVT::i32, ShlNode.getOperand(0),
+        CurDAG->getTargetConstant(Pos, dl, MVT::i32),
+        CurDAG->getTargetConstant(Width, dl, MVT::i32));
+  }
+
 public:
   void Select(SDNode *N) override {
     if (N->isMachineOpcode()) {
@@ -679,6 +779,20 @@ public:
             }
           }
         }
+      }
+      break;
+    }
+    case ISD::OR: {
+      if (SDNode *Ins = trySelectInsert(N, dl)) {
+        ReplaceNode(N, Ins);
+        return;
+      }
+      break;
+    }
+    case ISD::SRA: {
+      if (SDNode *Extr = trySelectSignedExtract(N, dl)) {
+        ReplaceNode(N, Extr);
+        return;
       }
       break;
     }
