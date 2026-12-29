@@ -8,10 +8,14 @@
 //! Volume 1, Section 15, Table 31 (V1.0.0, 2024-02-14).
 
 pub mod bringup;
+pub mod cache;
 pub mod clock;
 pub mod endinit;
 pub mod ir;
+pub mod mpu;
+pub mod mtu;
 pub mod smp;
+pub mod smu;
 pub mod watchdog;
 
 /// Named Core Special Function Register (CSFR) offsets for `mfcr` / `mtcr` / `mfdcr` / `mtdcr`.
@@ -23,8 +27,10 @@ pub mod csfr {
     pub const PSW: u16 = 0xFE04;
     /// Program Counter (`0xFE08`).
     pub const PC: u16 = 0xFE08;
-    /// Core Configuration Register (`0xFE14`).
+    /// Core Configuration Register (`0xFE14`, TC1.8 name for `SYSCON`).
     pub const CORECON: u16 = 0xFE14;
+    /// System Configuration Register (`0xFE14`, TC1.6.2 alias of `CORECON`).
+    pub const SYSCON: u16 = 0xFE14;
     /// CPU Identification Register (`0xFE18`).
     pub const CPU_ID: u16 = 0xFE18;
     /// Core Identification Register (`0xFE1C`).
@@ -49,6 +55,162 @@ pub mod csfr {
     pub const CCON: u16 = 0xFE68;
     /// Temporal Protection / Timer Control Register (`0xFE6C`).
     pub const TCCON: u16 = 0xFE6C;
+
+    // Cache control registers (TC1.6.2 / TC1.8)
+    /// Data Memory Control Register 2 (`0x9000`, read-only cache/scratchpad sizes).
+    pub const DCON2: u16 = 0x9000;
+    /// Data Memory Control Register 1 (`0x9008`).
+    pub const DCON1: u16 = 0x9008;
+    /// Data Memory Control Register 0 (`0x9040`, `DCBYP` in bit 1).
+    pub const DCON0: u16 = 0x9040;
+    /// Program Memory Control Register 1 (`0x9204`, `PCINV` in bit 0, `PBINV` in bit 1).
+    pub const PCON1: u16 = 0x9204;
+    /// Program Memory Control Register 2 (`0x9208`, read-only cache/scratchpad sizes).
+    pub const PCON2: u16 = 0x9208;
+    /// Program Memory Control Register 0 (`0x920C`, `PCBYP` in bit 1).
+    pub const PCON0: u16 = 0x920C;
+
+    // Memory Protection Unit (MPU) Data Protection Range registers (DPR0..DPR17)
+    /// Data Protection Range 0 Lower Bound (`0xC000`).
+    pub const DPR0_L: u16 = 0xC000;
+    /// Data Protection Range 0 Upper Bound (`0xC004`).
+    pub const DPR0_U: u16 = 0xC004;
+    /// Data Protection Range 1 Lower Bound (`0xC008`).
+    pub const DPR1_L: u16 = 0xC008;
+    /// Data Protection Range 1 Upper Bound (`0xC00C`).
+    pub const DPR1_U: u16 = 0xC00C;
+    /// Data Protection Range 2 Lower Bound (`0xC010`).
+    pub const DPR2_L: u16 = 0xC010;
+    /// Data Protection Range 2 Upper Bound (`0xC014`).
+    pub const DPR2_U: u16 = 0xC014;
+    /// Data Protection Range 3 Lower Bound (`0xC018`).
+    pub const DPR3_L: u16 = 0xC018;
+    /// Data Protection Range 3 Upper Bound (`0xC01C`).
+    pub const DPR3_U: u16 = 0xC01C;
+    /// Data Protection Range 4 Lower Bound (`0xC020`).
+    pub const DPR4_L: u16 = 0xC020;
+    /// Data Protection Range 4 Upper Bound (`0xC024`).
+    pub const DPR4_U: u16 = 0xC024;
+    /// Data Protection Range 5 Lower Bound (`0xC028`).
+    pub const DPR5_L: u16 = 0xC028;
+    /// Data Protection Range 5 Upper Bound (`0xC02C`).
+    pub const DPR5_U: u16 = 0xC02C;
+    /// Data Protection Range 6 Lower Bound (`0xC030`).
+    pub const DPR6_L: u16 = 0xC030;
+    /// Data Protection Range 6 Upper Bound (`0xC034`).
+    pub const DPR6_U: u16 = 0xC034;
+    /// Data Protection Range 7 Lower Bound (`0xC038`).
+    pub const DPR7_L: u16 = 0xC038;
+    /// Data Protection Range 7 Upper Bound (`0xC03C`).
+    pub const DPR7_U: u16 = 0xC03C;
+    /// Data Protection Range 8 Lower Bound (`0xC040`).
+    pub const DPR8_L: u16 = 0xC040;
+    /// Data Protection Range 8 Upper Bound (`0xC044`).
+    pub const DPR8_U: u16 = 0xC044;
+    /// Data Protection Range 9 Lower Bound (`0xC048`).
+    pub const DPR9_L: u16 = 0xC048;
+    /// Data Protection Range 9 Upper Bound (`0xC04C`).
+    pub const DPR9_U: u16 = 0xC04C;
+    /// Data Protection Range 10 Lower Bound (`0xC050`).
+    pub const DPR10_L: u16 = 0xC050;
+    /// Data Protection Range 10 Upper Bound (`0xC054`).
+    pub const DPR10_U: u16 = 0xC054;
+    /// Data Protection Range 11 Lower Bound (`0xC058`).
+    pub const DPR11_L: u16 = 0xC058;
+    /// Data Protection Range 11 Upper Bound (`0xC05C`).
+    pub const DPR11_U: u16 = 0xC05C;
+    /// Data Protection Range 12 Lower Bound (`0xC060`).
+    pub const DPR12_L: u16 = 0xC060;
+    /// Data Protection Range 12 Upper Bound (`0xC064`).
+    pub const DPR12_U: u16 = 0xC064;
+    /// Data Protection Range 13 Lower Bound (`0xC068`).
+    pub const DPR13_L: u16 = 0xC068;
+    /// Data Protection Range 13 Upper Bound (`0xC06C`).
+    pub const DPR13_U: u16 = 0xC06C;
+    /// Data Protection Range 14 Lower Bound (`0xC070`).
+    pub const DPR14_L: u16 = 0xC070;
+    /// Data Protection Range 14 Upper Bound (`0xC074`).
+    pub const DPR14_U: u16 = 0xC074;
+    /// Data Protection Range 15 Lower Bound (`0xC078`).
+    pub const DPR15_L: u16 = 0xC078;
+    /// Data Protection Range 15 Upper Bound (`0xC07C`).
+    pub const DPR15_U: u16 = 0xC07C;
+    /// Data Protection Range 16 Lower Bound (`0xC080`).
+    pub const DPR16_L: u16 = 0xC080;
+    /// Data Protection Range 16 Upper Bound (`0xC084`).
+    pub const DPR16_U: u16 = 0xC084;
+    /// Data Protection Range 17 Lower Bound (`0xC088`).
+    pub const DPR17_L: u16 = 0xC088;
+    /// Data Protection Range 17 Upper Bound (`0xC08C`).
+    pub const DPR17_U: u16 = 0xC08C;
+
+    // Memory Protection Unit (MPU) Code Protection Range registers (CPR0..CPR9)
+    /// Code Protection Range 0 Lower Bound (`0xD000`).
+    pub const CPR0_L: u16 = 0xD000;
+    /// Code Protection Range 0 Upper Bound (`0xD004`).
+    pub const CPR0_U: u16 = 0xD004;
+    /// Code Protection Range 1 Lower Bound (`0xD008`).
+    pub const CPR1_L: u16 = 0xD008;
+    /// Code Protection Range 1 Upper Bound (`0xD00C`).
+    pub const CPR1_U: u16 = 0xD00C;
+    /// Code Protection Range 2 Lower Bound (`0xD010`).
+    pub const CPR2_L: u16 = 0xD010;
+    /// Code Protection Range 2 Upper Bound (`0xD014`).
+    pub const CPR2_U: u16 = 0xD014;
+    /// Code Protection Range 3 Lower Bound (`0xD018`).
+    pub const CPR3_L: u16 = 0xD018;
+    /// Code Protection Range 3 Upper Bound (`0xD01C`).
+    pub const CPR3_U: u16 = 0xD01C;
+    /// Code Protection Range 4 Lower Bound (`0xD020`).
+    pub const CPR4_L: u16 = 0xD020;
+    /// Code Protection Range 4 Upper Bound (`0xD024`).
+    pub const CPR4_U: u16 = 0xD024;
+    /// Code Protection Range 5 Lower Bound (`0xD028`).
+    pub const CPR5_L: u16 = 0xD028;
+    /// Code Protection Range 5 Upper Bound (`0xD02C`).
+    pub const CPR5_U: u16 = 0xD02C;
+    /// Code Protection Range 6 Lower Bound (`0xD030`).
+    pub const CPR6_L: u16 = 0xD030;
+    /// Code Protection Range 6 Upper Bound (`0xD034`).
+    pub const CPR6_U: u16 = 0xD034;
+    /// Code Protection Range 7 Lower Bound (`0xD038`).
+    pub const CPR7_L: u16 = 0xD038;
+    /// Code Protection Range 7 Upper Bound (`0xD03C`).
+    pub const CPR7_U: u16 = 0xD03C;
+    /// Code Protection Range 8 Lower Bound (`0xD040`).
+    pub const CPR8_L: u16 = 0xD040;
+    /// Code Protection Range 8 Upper Bound (`0xD044`).
+    pub const CPR8_U: u16 = 0xD044;
+    /// Code Protection Range 9 Lower Bound (`0xD048`).
+    pub const CPR9_L: u16 = 0xD048;
+    /// Code Protection Range 9 Upper Bound (`0xD04C`).
+    pub const CPR9_U: u16 = 0xD04C;
+
+    // Memory Protection Unit (MPU) Protection Set Enable registers (Sets 0..3)
+    /// Code Protection Execute Enable Register Set 0 (`0xE000`).
+    pub const CPXE_0: u16 = 0xE000;
+    /// Code Protection Execute Enable Register Set 1 (`0xE004`).
+    pub const CPXE_1: u16 = 0xE004;
+    /// Code Protection Execute Enable Register Set 2 (`0xE008`).
+    pub const CPXE_2: u16 = 0xE008;
+    /// Code Protection Execute Enable Register Set 3 (`0xE00C`).
+    pub const CPXE_3: u16 = 0xE00C;
+    /// Data Protection Read Enable Register Set 0 (`0xE010`).
+    pub const DPRE_0: u16 = 0xE010;
+    /// Data Protection Read Enable Register Set 1 (`0xE014`).
+    pub const DPRE_1: u16 = 0xE014;
+    /// Data Protection Read Enable Register Set 2 (`0xE018`).
+    pub const DPRE_2: u16 = 0xE018;
+    /// Data Protection Read Enable Register Set 3 (`0xE01C`).
+    pub const DPRE_3: u16 = 0xE01C;
+    /// Data Protection Write Enable Register Set 0 (`0xE020`).
+    pub const DPWE_0: u16 = 0xE020;
+    /// Data Protection Write Enable Register Set 1 (`0xE024`).
+    pub const DPWE_1: u16 = 0xE024;
+    /// Data Protection Write Enable Register Set 2 (`0xE028`).
+    pub const DPWE_2: u16 = 0xE028;
+    /// Data Protection Write Enable Register Set 3 (`0xE02C`).
+    pub const DPWE_3: u16 = 0xE02C;
 
     // Performance counters
     /// Counter Control Register (`0xFC00`).

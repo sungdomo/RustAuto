@@ -105,6 +105,15 @@
 	isync
 .endm
 
+.macro tricore_early_safety_bringup
+	/* Opt-in early SRAM ECC, MBIST, and cache bring-up hooks (weak no-ops by default).
+	 * Must run before copy/clear tables and any C/Rust stack or heap reads in SRAM.
+	 */
+	call _rustauto_sram_ecc_init
+	call _rustauto_mbist_init
+	call _rustauto_cache_init
+.endm
+
 .macro tricore_run_copy_table
 	/* Walk linker-generated __copy_table: {src, dst, len}, terminated by -1. */
 	movh d3, hi:__copy_table

@@ -701,10 +701,15 @@ def verify_static_contracts(root: Path) -> None:
                 "tricore_run_init_array",
                 "call _rustauto_watchdog_init",
                 "call _rustauto_secondary_watchdog_init",
+                "tricore_early_safety_bringup",
                 "call _rustauto_clock_init",
                 "call _rustauto_release_secondary_cores",
                 ".weak _rustauto_watchdog_init",
                 ".weak _rustauto_secondary_watchdog_init",
+                ".weak _rustauto_sram_ecc_init",
+                ".weak _rustauto_mbist_init",
+                ".weak _rustauto_cache_init",
+                ".weak _rustauto_safety_bringup_failed",
                 ".weak _rustauto_clock_init",
                 ".weak _rustauto_clock_init_failed",
                 ".weak _rustauto_release_secondary_cores",
@@ -715,9 +720,13 @@ def verify_static_contracts(root: Path) -> None:
             assert re.search(
                 r"^_rustauto_clock_init_failed:\s*\n\s*j\s+_halt\b", src, re.M
             ), f"{rel_path}: _rustauto_clock_init_failed default weak stub must jump to _halt"
+            assert re.search(
+                r"^_rustauto_safety_bringup_failed:\s*\n\s*j\s+_halt\b", src, re.M
+            ), f"{rel_path}: _rustauto_safety_bringup_failed default weak stub must jump to _halt"
             core0_block = src[src.index(".Lcore0:") : src.index(".Lcore1:")]
             assert (
                 core0_block.index("call _rustauto_watchdog_init")
+                < core0_block.index("tricore_early_safety_bringup")
                 < core0_block.index("call _rustauto_clock_init")
                 < core0_block.index("tricore_run_copy_table")
                 < core0_block.index("tricore_run_clear_table")
@@ -1146,11 +1155,17 @@ def verify_static_contracts(root: Path) -> None:
                 "rh850_run_init_array",
                 "jarl _rustauto_watchdog_init, r31",
                 "jarl _rustauto_clock_init, r31",
+                "rh850_zero_cluster_ram_ecc",
+                "jarl _rustauto_safety_init, r31",
                 "jarl _rustauto_release_secondary_cores, r31",
                 ".weak _rustauto_watchdog_init",
                 ".weak _rustauto_clock_init",
                 ".weak _rustauto_clock_init_failed",
                 ".weak __rustauto_clock_init_failed",
+                ".weak _rustauto_safety_init",
+                ".weak __rustauto_safety_init",
+                ".weak _rustauto_safety_init_failed",
+                ".weak __rustauto_safety_init_failed",
                 ".weak _rustauto_release_secondary_cores",
                 ".weak rust_main_pe1",
                 ".weak rust_main_pe3",
@@ -1162,6 +1177,12 @@ def verify_static_contracts(root: Path) -> None:
             assert re.search(
                 r"^__rustauto_clock_init_failed:\s*\n\s*jr\s+_halt\b", src, re.M
             ), f"{rel_path}: __rustauto_clock_init_failed default weak stub must branch to _halt"
+            assert re.search(
+                r"^_rustauto_safety_init_failed:\s*\n\s*jr\s+_halt\b", src, re.M
+            ), f"{rel_path}: _rustauto_safety_init_failed default weak stub must branch to _halt"
+            assert re.search(
+                r"^__rustauto_safety_init_failed:\s*\n\s*jr\s+_halt\b", src, re.M
+            ), f"{rel_path}: __rustauto_safety_init_failed default weak stub must branch to _halt"
             assert (
                 src.index("rh850_init_lockstep_regs")
                 < src.index("rh850_zero_local_ram_ecc")
@@ -1172,9 +1193,11 @@ def verify_static_contracts(root: Path) -> None:
             pe0_block = src[src.index(".Lpe0:") : src.index(".Lpe1:")]
             assert (
                 pe0_block.index("jarl _rustauto_watchdog_init, r31")
+                < pe0_block.index("rh850_zero_cluster_ram_ecc")
                 < pe0_block.index("jarl _rustauto_clock_init, r31")
                 < pe0_block.index("rh850_copy_data")
                 < pe0_block.index("rh850_init_shared_ram")
+                < pe0_block.index("jarl _rustauto_safety_init, r31")
                 < pe0_block.index("rh850_run_init_array")
                 < pe0_block.index("jarl _rustauto_release_secondary_cores, r31")
                 < pe0_block.index("jarl rust_main, r31")

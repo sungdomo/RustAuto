@@ -13,7 +13,9 @@
 
 pub mod bringup;
 pub mod clock;
+pub mod ecm;
 pub mod intc;
+pub mod mpu;
 pub mod smp;
 pub mod watchdog;
 
@@ -127,6 +129,40 @@ pub mod sr {
     /// PMU timestamp counter control register (`SR2, 11`).
     pub const TSCTRL: (u8, u8) = (2, 11);
 
+    // G4MH Memory Protection Unit (MPU) system registers (SelID 5)
+    /// Memory Protection Mode Register (`SR0, 5`).
+    pub const MPM: (u8, u8) = (0, 5);
+    /// Memory Protection Region Control / Enable Mask Register (`SR1, 5`).
+    pub const MPRC: (u8, u8) = (1, 5);
+    /// Memory Protection Configuration Register (`SR2, 5`).
+    pub const MPCFG: (u8, u8) = (2, 5);
+    /// Memory Protection Index Register (`SR16, 5`, selects active MPU channel `0..=31`).
+    pub const MPIDX: (u8, u8) = (16, 5);
+    /// Memory Protection Bank Register (`SR17, 5`).
+    pub const MPBK: (u8, u8) = (17, 5);
+    /// Memory Protection Area Lower Address Register indexed by `MPIDX` (`SR20, 5`).
+    pub const MPLAN: (u8, u8) = (20, 5);
+    /// Memory Protection Area Upper Address Register indexed by `MPIDX` (`SR21, 5`).
+    pub const MPUAN: (u8, u8) = (21, 5);
+    /// Memory Protection Area Attribute Register indexed by `MPIDX` (`SR22, 5`).
+    pub const MPATN: (u8, u8) = (22, 5);
+    /// Memory Protection ID Register 0 (`SR24, 5`).
+    pub const MPID0: (u8, u8) = (24, 5);
+    /// Memory Protection ID Register 1 (`SR25, 5`).
+    pub const MPID1: (u8, u8) = (25, 5);
+    /// Memory Protection ID Register 2 (`SR26, 5`).
+    pub const MPID2: (u8, u8) = (26, 5);
+    /// Memory Protection ID Register 3 (`SR27, 5`).
+    pub const MPID3: (u8, u8) = (27, 5);
+    /// Memory Protection ID Register 4 (`SR28, 5`).
+    pub const MPID4: (u8, u8) = (28, 5);
+    /// Memory Protection ID Register 5 (`SR29, 5`).
+    pub const MPID5: (u8, u8) = (29, 5);
+    /// Memory Protection ID Register 6 (`SR30, 5`).
+    pub const MPID6: (u8, u8) = (30, 5);
+    /// Memory Protection ID Register 7 (`SR31, 5`).
+    pub const MPID7: (u8, u8) = (31, 5);
+
     /// Packed `u16` system register descriptors (`(selID << 8) | regID`) for
     /// single-argument [`read_sr`](crate::read_sr) and [`write_sr`](crate::write_sr).
     pub mod id {
@@ -217,6 +253,39 @@ pub mod sr {
         pub const TSCOUNTH: u16 = pack_sr(super::TSCOUNTH);
         /// Packed descriptor for [`super::TSCTRL`].
         pub const TSCTRL: u16 = pack_sr(super::TSCTRL);
+
+        /// Packed descriptor for [`super::MPM`].
+        pub const MPM: u16 = pack_sr(super::MPM);
+        /// Packed descriptor for [`super::MPRC`].
+        pub const MPRC: u16 = pack_sr(super::MPRC);
+        /// Packed descriptor for [`super::MPCFG`].
+        pub const MPCFG: u16 = pack_sr(super::MPCFG);
+        /// Packed descriptor for [`super::MPIDX`].
+        pub const MPIDX: u16 = pack_sr(super::MPIDX);
+        /// Packed descriptor for [`super::MPBK`].
+        pub const MPBK: u16 = pack_sr(super::MPBK);
+        /// Packed descriptor for [`super::MPLAN`].
+        pub const MPLAN: u16 = pack_sr(super::MPLAN);
+        /// Packed descriptor for [`super::MPUAN`].
+        pub const MPUAN: u16 = pack_sr(super::MPUAN);
+        /// Packed descriptor for [`super::MPATN`].
+        pub const MPATN: u16 = pack_sr(super::MPATN);
+        /// Packed descriptor for [`super::MPID0`].
+        pub const MPID0: u16 = pack_sr(super::MPID0);
+        /// Packed descriptor for [`super::MPID1`].
+        pub const MPID1: u16 = pack_sr(super::MPID1);
+        /// Packed descriptor for [`super::MPID2`].
+        pub const MPID2: u16 = pack_sr(super::MPID2);
+        /// Packed descriptor for [`super::MPID3`].
+        pub const MPID3: u16 = pack_sr(super::MPID3);
+        /// Packed descriptor for [`super::MPID4`].
+        pub const MPID4: u16 = pack_sr(super::MPID4);
+        /// Packed descriptor for [`super::MPID5`].
+        pub const MPID5: u16 = pack_sr(super::MPID5);
+        /// Packed descriptor for [`super::MPID6`].
+        pub const MPID6: u16 = pack_sr(super::MPID6);
+        /// Packed descriptor for [`super::MPID7`].
+        pub const MPID7: u16 = pack_sr(super::MPID7);
     }
 }
 

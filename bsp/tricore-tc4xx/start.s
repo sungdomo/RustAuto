@@ -31,6 +31,9 @@ _start:
 	/* Opt-in watchdog policy hook (weak no-op by default for safety compliance). */
 	call _rustauto_watchdog_init
 
+	/* Opt-in early SRAM ECC, MBIST, and cache bring-up hooks (weak no-ops by default). */
+	tricore_early_safety_bringup
+
 	/* Opt-in clock/PLL initialization hook (weak no-op by default). */
 	call _rustauto_clock_init
 
@@ -157,6 +160,30 @@ _rustauto_clock_init:
 	.p2align 1
 	.type _rustauto_clock_init_failed,@function
 _rustauto_clock_init_failed:
+	j _halt
+
+	.weak _rustauto_sram_ecc_init
+	.p2align 1
+	.type _rustauto_sram_ecc_init,@function
+_rustauto_sram_ecc_init:
+	ret
+
+	.weak _rustauto_mbist_init
+	.p2align 1
+	.type _rustauto_mbist_init,@function
+_rustauto_mbist_init:
+	ret
+
+	.weak _rustauto_cache_init
+	.p2align 1
+	.type _rustauto_cache_init,@function
+_rustauto_cache_init:
+	ret
+
+	.weak _rustauto_safety_bringup_failed
+	.p2align 1
+	.type _rustauto_safety_bringup_failed,@function
+_rustauto_safety_bringup_failed:
 	j _halt
 
 	.weak _rustauto_release_secondary_cores

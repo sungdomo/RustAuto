@@ -32,6 +32,8 @@ _start:
 	jarl _rustauto_watchdog_init, r31
 .endif
 
+	rh850_zero_cluster_ram_ecc
+
 	/* Opt-in clock/PLL initialization hook (weak no-op by default). */
 .ifdef RH850_CCRH
 	jarl __rustauto_clock_init, r31
@@ -41,6 +43,14 @@ _start:
 
 	rh850_copy_data
 	rh850_init_shared_ram
+
+	/* Opt-in safety bring-up hook (ECM/MPU, weak no-op by default). */
+.ifdef RH850_CCRH
+	jarl __rustauto_safety_init, r31
+.else
+	jarl _rustauto_safety_init, r31
+.endif
+
 	rh850_run_init_array
 
 	/* Opt-in secondary-PE release hook (weak no-op by default). */
@@ -113,6 +123,18 @@ __rustauto_clock_init:
 __rustauto_clock_init_failed:
 	jr _halt
 
+	.weak __rustauto_safety_init
+	.p2align 2
+	.type __rustauto_safety_init,@function
+__rustauto_safety_init:
+	jmp [r31]
+
+	.weak __rustauto_safety_init_failed
+	.p2align 2
+	.type __rustauto_safety_init_failed,@function
+__rustauto_safety_init_failed:
+	jr _halt
+
 	.weak __rustauto_release_secondary_cores
 	.p2align 2
 	.type __rustauto_release_secondary_cores,@function
@@ -135,6 +157,18 @@ _rustauto_clock_init:
 	.p2align 2
 	.type _rustauto_clock_init_failed,@function
 _rustauto_clock_init_failed:
+	jr _halt
+
+	.weak _rustauto_safety_init
+	.p2align 2
+	.type _rustauto_safety_init,@function
+_rustauto_safety_init:
+	jmp [r31]
+
+	.weak _rustauto_safety_init_failed
+	.p2align 2
+	.type _rustauto_safety_init_failed,@function
+_rustauto_safety_init_failed:
 	jr _halt
 
 	.weak _rustauto_release_secondary_cores

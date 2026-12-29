@@ -5,9 +5,10 @@
 //! `bsp/tricore-tc3xx/start.s` and `bsp/tricore-tc4xx/start.s` only when its
 //! Cargo feature is explicitly enabled.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use crate::clock::ClockError;
+use crate::mtu::MtuError;
 
 /// Upper 24-bit magic prefix distinguishing a recorded boot status word from
 /// arbitrary uninitialized `.noinit` RAM contents at cold reset.
@@ -79,6 +80,110 @@ const fn decode_clock_init_status(word: u32) -> ClockInitStatus {
         return ClockInitStatus::NotRun;
     }
     ClockInitStatus::from_raw((word & 0xFF) as u8)
+}
+
+/// Recorded outcome of an opt-in early safety bring-up hook
+/// (`_rustauto_sram_ecc_init`, `_rustauto_mbist_init`, or `_rustauto_cache_init`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SafetyInitStatus {
+    /// The bring-up hook has not executed (or its Cargo feature is disabled).
+    NotRun = 0,
+    /// The bring-up step completed successfully.
+    Ok = 1,
+    /// Invalid hardware index or configuration parameter was supplied.
+    InvalidConfig = 2,
+    /// Hardware MTU clock enable or MBIST/ECC operation timed out.
+    Timeout = 3,
+    /// Hardware MBIST or SRAM ECC initialization reported a memory fault.
+    FaultDetected = 4,
+}
+
+impl SafetyInitStatus {
+    /// Convert an [`MtuError`] into its corresponding [`SafetyInitStatus`].
+    #[inline(always)]
+    pub const fn from_mtu_error(err: MtuError) -> Self {
+        match err {
+            MtuError::InvalidSshIndex => Self::InvalidConfig,
+            MtuError::ClockEnableTimeout | MtuError::MbistTimeout => Self::Timeout,
+            MtuError::MbistFault(_) => Self::FaultDetected,
+        }
+    }
+
+    /// Decode a raw status byte stored in a safety bring-up atomic status cell.
+    #[inline(always)]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::NotRun,
+            1 => Self::Ok,
+            2 => Self::InvalidConfig,
+            3 => Self::Timeout,
+            4 => Self::FaultDetected,
+            _ => Self::NotRun,
+        }
+    }
+
+    /// Return the numeric status code passed to `_rustauto_safety_bringup_failed`.
+    #[inline(always)]
+    pub const fn as_code(self) -> u32 {
+        self as u8 as u32
+    }
+}
+
+#[unsafe(link_section = ".noinit")]
+static SRAM_ECC_INIT_STATUS: AtomicU8 = AtomicU8::new(SafetyInitStatus::NotRun as u8);
+#[unsafe(link_section = ".noinit")]
+static MBIST_INIT_STATUS: AtomicU8 = AtomicU8::new(SafetyInitStatus::NotRun as u8);
+#[unsafe(link_section = ".noinit")]
+static CACHE_INIT_STATUS: AtomicU8 = AtomicU8::new(SafetyInitStatus::NotRun as u8);
+
+/// Return the recorded outcome of `_rustauto_sram_ecc_init`.
+#[inline(always)]
+pub fn sram_ecc_init_status() -> SafetyInitStatus {
+    SafetyInitStatus::from_raw(SRAM_ECC_INIT_STATUS.load(Ordering::Acquire))
+}
+
+/// Return the recorded outcome of `_rustauto_mbist_init`.
+#[inline(always)]
+pub fn mbist_init_status() -> SafetyInitStatus {
+    SafetyInitStatus::from_raw(MBIST_INIT_STATUS.load(Ordering::Acquire))
+}
+
+/// Return the recorded outcome of `_rustauto_cache_init`.
+#[inline(always)]
+pub fn cache_init_status() -> SafetyInitStatus {
+    SafetyInitStatus::from_raw(CACHE_INIT_STATUS.load(Ordering::Acquire))
+}
+
+/// Record the outcome of an MTU-backed safety bring-up step into `cell` and
+/// invoke `on_failure` with the non-zero status code when `result` is `Err`.
+#[cfg(any(feature = "bringup-sram-ecc", feature = "bringup-mbist"))]
+pub(crate) fn record_mtu_init_result(
+    cell: &AtomicU8,
+    result: Result<(), MtuError>,
+    on_failure: unsafe extern "C" fn(u32),
+) -> SafetyInitStatus {
+    match result {
+        Ok(()) => {
+            cell.store(SafetyInitStatus::Ok as u8, Ordering::Release);
+            SafetyInitStatus::Ok
+        }
+        Err(err) => {
+            let status = SafetyInitStatus::from_mtu_error(err);
+            cell.store(status as u8, Ordering::Release);
+            unsafe {
+                on_failure(status.as_code());
+            }
+            status
+        }
+    }
+}
+
+/// Record the outcome of cache initialization into [`CACHE_INIT_STATUS`].
+#[cfg(feature = "bringup-cache-default")]
+pub(crate) fn record_cache_init_ok() -> SafetyInitStatus {
+    CACHE_INIT_STATUS.store(SafetyInitStatus::Ok as u8, Ordering::Release);
+    SafetyInitStatus::Ok
 }
 
 /// Return the recorded outcome of `_rustauto_clock_init` (read-only).
@@ -254,4 +359,108 @@ pub unsafe extern "C" fn _rustauto_release_secondary_cores() {
     unsafe {
         crate::smp::tc3xx::release_secondary_cores(CORE_MASK, entry_addr);
     }
+}
+
+/// Strong Flash startup hook initializing CPU0 `PSPR0` and `DLMU0` SRAM ECC
+/// via the hardware MTU.
+///
+/// Enabled via the `bringup-sram-ecc` (or `bringup-safety`) Cargo feature.
+/// Records the outcome in [`sram_ecc_init_status`] and invokes
+/// `_rustauto_safety_bringup_failed(error_code)` on error.
+///
+/// # Safety
+/// Invoked automatically by `start.s` on CPU0 after `_rustauto_watchdog_init`
+/// and before copy/clear tables populate SRAM. Destroys prior contents of
+/// `PSPR0` and `DLMU0`.
+#[cfg(feature = "bringup-sram-ecc")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _rustauto_sram_ecc_init() {
+    unsafe extern "C" {
+        fn _rustauto_safety_bringup_failed(error_code: u32);
+    }
+
+    #[cfg(target_feature = "tc18")]
+    let res = unsafe { crate::mtu::tc4xx::init_core0_srams_ecc(crate::mtu::DEFAULT_TIMEOUT_LOOPS) };
+    #[cfg(not(target_feature = "tc18"))]
+    let res = unsafe { crate::mtu::tc3xx::init_core0_srams_ecc(crate::mtu::DEFAULT_TIMEOUT_LOOPS) };
+    record_mtu_init_result(&SRAM_ECC_INIT_STATUS, res, _rustauto_safety_bringup_failed);
+}
+
+/// Strong Flash startup hook executing MBIST on CPU0 `PSPR0` and `DLMU0` via
+/// the hardware MTU.
+///
+/// Enabled via the `bringup-mbist` Cargo feature. Records the outcome in
+/// [`mbist_init_status`] and invokes `_rustauto_safety_bringup_failed(error_code)`
+/// on timeout or fault.
+///
+/// # Safety
+/// Invoked automatically by `start.s` on CPU0 after `_rustauto_sram_ecc_init`
+/// and before copy/clear tables populate SRAM. Destructive MBIST overwrites
+/// `PSPR0` and `DLMU0`.
+#[cfg(feature = "bringup-mbist")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _rustauto_mbist_init() {
+    unsafe extern "C" {
+        fn _rustauto_safety_bringup_failed(error_code: u32);
+    }
+
+    #[cfg(target_feature = "tc18")]
+    let res = unsafe {
+        crate::mtu::tc4xx::enable_mtu_clock(crate::mtu::DEFAULT_TIMEOUT_LOOPS).and_then(|()| {
+            crate::mtu::tc4xx::run_mbist(
+                crate::mtu::tc4xx::ssh::CPU0_PSPR,
+                1,
+                0,
+                crate::mtu::DEFAULT_TIMEOUT_LOOPS,
+            )
+            .and_then(|_| {
+                crate::mtu::tc4xx::run_mbist(
+                    crate::mtu::tc4xx::ssh::CPU0_DLMU,
+                    1,
+                    0,
+                    crate::mtu::DEFAULT_TIMEOUT_LOOPS,
+                )
+            })
+            .map(|_| ())
+        })
+    };
+    #[cfg(not(target_feature = "tc18"))]
+    let res = unsafe {
+        crate::mtu::tc3xx::enable_mtu_clock(crate::mtu::DEFAULT_TIMEOUT_LOOPS).and_then(|()| {
+            crate::mtu::tc3xx::run_mbist(
+                crate::mtu::tc3xx::ssh::CPU0_PSPR,
+                1,
+                0,
+                crate::mtu::DEFAULT_TIMEOUT_LOOPS,
+            )
+            .and_then(|_| {
+                crate::mtu::tc3xx::run_mbist(
+                    crate::mtu::tc3xx::ssh::CPU0_DLMU,
+                    1,
+                    0,
+                    crate::mtu::DEFAULT_TIMEOUT_LOOPS,
+                )
+            })
+            .map(|_| ())
+        })
+    };
+    record_mtu_init_result(&MBIST_INIT_STATUS, res, _rustauto_safety_bringup_failed);
+}
+
+/// Strong Flash startup hook enabling TriCore Program and Data Caches
+/// (`PCON0`/`DCON0`).
+///
+/// Enabled via the `bringup-cache-default` (or `bringup-safety`) Cargo feature.
+/// Records [`SafetyInitStatus::Ok`] in [`cache_init_status`].
+///
+/// # Safety
+/// Invoked automatically by `start.s` on CPU0 after early SRAM ECC/MBIST hooks
+/// and before copy/clear tables run.
+#[cfg(feature = "bringup-cache-default")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _rustauto_cache_init() {
+    unsafe {
+        crate::cache::configure(&crate::cache::CacheConfig::DEFAULT_ENABLED);
+    }
+    record_cache_init_ok();
 }

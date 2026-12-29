@@ -19,6 +19,12 @@ bringup-release-all-pes = []
 bringup-flash = ["bringup-watchdog", "bringup-clock-default"]
 # Convenience feature enabling Flash bring-up plus releasing all secondary PEs (PE1..PE3).
 bringup-flash-smp = ["bringup-flash", "bringup-release-all-pes"]
+# Export `_rustauto_safety_init` to clear stale ECM error-pin state and verify ECM readiness on PE0 boot.
+bringup-ecm-default = []
+# Enable default MPU bring-up initialization inside `_rustauto_safety_init` on PE0 boot.
+bringup-mpu-default = []
+# Convenience feature enabling RH850/U2x safety bring-up (ECM initialization).
+bringup-safety = ["bringup-ecm-default"]
 
 [lib]
 crate-type = ["rlib"]

@@ -80,6 +80,22 @@
 .Lecc_done_\@:
 .endm
 
+.macro rh850_zero_cluster_ram_ecc
+	/* Zero-initialize shared Cluster RAM (__CRAM_BEGIN..__CRAM_END) on PE0 for ECC safety
+	 * before .shared_data copy, heap use, and secondary PE release.
+	 */
+	mov __CRAM_BEGIN, r7
+	mov __CRAM_END, r8
+.Lcram_ecc_loop_\@:
+	cmp r8, r7
+	bnl .Lcram_ecc_done_\@
+	st.w r0, 0[r7]
+	addi 4, r7, r7
+	jr .Lcram_ecc_loop_\@
+.Lcram_ecc_done_\@:
+	syncm
+.endm
+
 .macro rh850_init_base_regs
 	/* Initialize stack pointer (r3) and CC-RH cstart.asm base registers (r4=gp, r5=tp, r30=ep). */
 	mov __STACK_BEGIN, r3

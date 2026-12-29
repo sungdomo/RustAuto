@@ -35,6 +35,8 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
         .expect("read tricore endinit.rs");
     let tc_clock = fs::read_to_string(root.join("crates/rustauto-tricore/src/clock.rs"))
         .expect("read tricore clock.rs");
+    let tc_mtu = fs::read_to_string(root.join("crates/rustauto-tricore/src/mtu.rs"))
+        .expect("read tricore mtu.rs");
     let tc_bringup = fs::read_to_string(root.join("crates/rustauto-tricore/src/bringup.rs"))
         .expect("read tricore bringup.rs");
 
@@ -49,6 +51,7 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
         let tmp = PrivateTempDir::new("rustauto_tc_guards_nostd").expect("create temp dir");
         fs::write(tmp.path().join("endinit.rs"), &tc_endinit).expect("write endinit.rs");
         fs::write(tmp.path().join("clock.rs"), &tc_clock).expect("write clock.rs");
+        fs::write(tmp.path().join("mtu.rs"), &tc_mtu).expect("write mtu.rs");
         fs::write(tmp.path().join("bringup.rs"), &tc_bringup).expect("write bringup.rs");
         let lib_rs = tmp.path().join("lib.rs");
         fs::write(
@@ -56,13 +59,14 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
             "#![no_std]\n\
              #![deny(missing_docs)]\n\
              #![deny(clippy::missing_safety_doc)]\n\
-             //! Host compile harness for TriCore endinit, clock, and bringup.\n\
+             //! Host compile harness for TriCore endinit, clock, mtu, and bringup.\n\
              /// Mock dsync.\n\
              #[inline(always)] pub fn dsync() {}\n\
              /// Mock isync.\n\
              #[inline(always)] pub fn isync() {}\n\
              pub mod clock;\n\
              pub mod endinit;\n\
+             pub mod mtu;\n\
              pub mod bringup;\n",
         )
         .expect("write tc lib.rs");
@@ -78,7 +82,7 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
                 "--check-cfg",
                 "cfg(test)",
                 "--check-cfg",
-                "cfg(feature, values(\"bringup-clock-default\", \"bringup-disable-watchdog\", \"bringup-release-cpu1\", \"bringup-release-all-cores\"))",
+                "cfg(feature, values(\"bringup-clock-default\", \"bringup-disable-watchdog\", \"bringup-release-cpu1\", \"bringup-release-all-cores\", \"bringup-sram-ecc\", \"bringup-mbist\", \"bringup-cache-default\"))",
                 "--check-cfg",
                 "cfg(target_feature, values(\"tc18\"))",
                 "-D",
@@ -106,7 +110,7 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
                     "--check-cfg",
                     "cfg(test)",
                     "--check-cfg",
-                    "cfg(feature, values(\"bringup-clock-default\", \"bringup-disable-watchdog\", \"bringup-release-cpu1\", \"bringup-release-all-cores\"))",
+                    "cfg(feature, values(\"bringup-clock-default\", \"bringup-disable-watchdog\", \"bringup-release-cpu1\", \"bringup-release-all-cores\", \"bringup-sram-ecc\", \"bringup-mbist\", \"bringup-cache-default\"))",
                     "--check-cfg",
                     "cfg(target_feature, values(\"tc18\"))",
                     "-D",
@@ -201,7 +205,7 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
                 "--check-cfg",
                 "cfg(test)",
                 "--check-cfg",
-                "cfg(feature, values(\"bringup-clock-default\", \"bringup-watchdog\", \"bringup-release-pe1\", \"bringup-release-all-pes\"))",
+                "cfg(feature, values(\"bringup-clock-default\", \"bringup-watchdog\", \"bringup-release-pe1\", \"bringup-release-all-pes\", \"bringup-ecm-default\", \"bringup-mpu-default\"))",
                 "-D",
                 "warnings",
                 "-o",
@@ -227,7 +231,7 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
                     "--check-cfg",
                     "cfg(test)",
                     "--check-cfg",
-                    "cfg(feature, values(\"bringup-clock-default\", \"bringup-watchdog\", \"bringup-release-pe1\", \"bringup-release-all-pes\"))",
+                    "cfg(feature, values(\"bringup-clock-default\", \"bringup-watchdog\", \"bringup-release-pe1\", \"bringup-release-all-pes\", \"bringup-ecm-default\", \"bringup-mpu-default\"))",
                     "-D",
                     "warnings",
                     "-o",
@@ -306,6 +310,15 @@ use std::collections::BTreeMap;
 
 pub fn dsync() {}
 pub fn isync() {}
+pub mod mtu {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum MtuError {
+        InvalidSshIndex,
+        ClockEnableTimeout,
+        MbistTimeout,
+        MbistFault(u16),
+    }
+}
 
 mod mock_mmio {
     use super::*;
@@ -719,6 +732,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 pub fn dsync() {}
 pub fn isync() {}
+pub mod mtu {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum MtuError {
+        InvalidSshIndex,
+        ClockEnableTimeout,
+        MbistTimeout,
+        MbistFault(u16),
+    }
+}
 
 mod mock_mmio {
     use super::*;

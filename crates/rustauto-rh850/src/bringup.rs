@@ -4,7 +4,7 @@
 //! Each hook overrides the corresponding `.weak` no-op stub in
 //! `bsp/rh850-u2x/start.s` only when its Cargo feature is explicitly enabled.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use crate::clock::ClockError;
 
@@ -79,6 +79,75 @@ const fn decode_clock_init_status(word: u32) -> ClockInitStatus {
         return ClockInitStatus::NotRun;
     }
     ClockInitStatus::from_raw((word & 0xFF) as u8)
+}
+
+/// Recorded outcome of the opt-in RH850/U2x safety bring-up hook
+/// (`_rustauto_safety_init`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SafetyInitStatus {
+    /// The safety bring-up step has not executed (or its Cargo feature is disabled).
+    NotRun = 0,
+    /// The safety bring-up step completed successfully.
+    Ok = 1,
+    /// Invalid MPU or ECM configuration parameter was encountered.
+    InvalidConfig = 2,
+    /// The external ECM error pin remained asserted after clearing.
+    ErrorPinActive = 3,
+}
+
+impl SafetyInitStatus {
+    /// Decode a raw status byte stored in a safety bring-up atomic status cell.
+    #[inline(always)]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::NotRun,
+            1 => Self::Ok,
+            2 => Self::InvalidConfig,
+            3 => Self::ErrorPinActive,
+            _ => Self::NotRun,
+        }
+    }
+
+    /// Return the numeric status code passed to `_rustauto_safety_init_failed`.
+    #[inline(always)]
+    pub const fn as_code(self) -> u32 {
+        self as u8 as u32
+    }
+}
+
+#[unsafe(link_section = ".shared_noinit")]
+static ECM_INIT_STATUS: AtomicU8 = AtomicU8::new(SafetyInitStatus::NotRun as u8);
+#[unsafe(link_section = ".shared_noinit")]
+static MPU_INIT_STATUS: AtomicU8 = AtomicU8::new(SafetyInitStatus::NotRun as u8);
+
+/// Return the recorded outcome of ECM initialization during `_rustauto_safety_init`.
+#[inline(always)]
+pub fn ecm_init_status() -> SafetyInitStatus {
+    SafetyInitStatus::from_raw(ECM_INIT_STATUS.load(Ordering::Acquire))
+}
+
+/// Return the recorded outcome of MPU initialization during `_rustauto_safety_init`.
+#[inline(always)]
+pub fn mpu_init_status() -> SafetyInitStatus {
+    SafetyInitStatus::from_raw(MPU_INIT_STATUS.load(Ordering::Acquire))
+}
+
+/// Record the outcome of an RH850 safety bring-up step into `cell` and invoke
+/// `on_failure` when `status` is neither `NotRun` nor `Ok`.
+#[cfg(any(feature = "bringup-ecm-default", feature = "bringup-mpu-default"))]
+pub(crate) fn record_safety_init_status(
+    cell: &AtomicU8,
+    status: SafetyInitStatus,
+    on_failure: unsafe extern "C" fn(u32),
+) -> SafetyInitStatus {
+    cell.store(status as u8, Ordering::Release);
+    if status != SafetyInitStatus::Ok && status != SafetyInitStatus::NotRun {
+        unsafe {
+            on_failure(status.as_code());
+        }
+    }
+    status
 }
 
 /// Return the recorded outcome of `_rustauto_clock_init` (read-only).
@@ -204,5 +273,48 @@ pub unsafe extern "C" fn _rustauto_release_secondary_cores() {
 
     unsafe {
         crate::smp::release_secondary_pes(PE_MASK);
+    }
+}
+
+/// Strong Flash startup hook performing opt-in ECM and/or MPU bring-up on PE0.
+///
+/// Enabled via `bringup-ecm-default`, `bringup-mpu-default`, or `bringup-safety`.
+/// Records outcomes in [`ecm_init_status`] and [`mpu_init_status`] and invokes
+/// `_rustauto_safety_init_failed(error_code)` on error.
+///
+/// # Safety
+/// Invoked automatically by `bsp/rh850-u2x/start.s` on PE0 after Cluster RAM
+/// ECC zeroing and shared RAM initialization, and before `.init_array` and
+/// secondary PE release.
+#[cfg(any(feature = "bringup-ecm-default", feature = "bringup-mpu-default"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _rustauto_safety_init() {
+    unsafe extern "C" {
+        fn _rustauto_safety_init_failed(error_code: u32);
+    }
+
+    #[cfg(feature = "bringup-ecm-default")]
+    {
+        unsafe {
+            crate::ecm::clear_error_pin();
+        }
+        let status = if unsafe { crate::ecm::is_error_pin_active() } {
+            SafetyInitStatus::ErrorPinActive
+        } else {
+            SafetyInitStatus::Ok
+        };
+        record_safety_init_status(&ECM_INIT_STATUS, status, _rustauto_safety_init_failed);
+    }
+
+    #[cfg(feature = "bringup-mpu-default")]
+    {
+        unsafe {
+            crate::mpu::enable(false);
+        }
+        record_safety_init_status(
+            &MPU_INIT_STATUS,
+            SafetyInitStatus::Ok,
+            _rustauto_safety_init_failed,
+        );
     }
 }

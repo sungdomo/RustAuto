@@ -19,6 +19,14 @@ bringup-release-all-cores = []
 bringup-flash = ["bringup-disable-watchdog", "bringup-clock-default"]
 # Convenience feature enabling Flash bring-up plus releasing all secondary cores (CPU1..CPU5).
 bringup-flash-smp = ["bringup-flash", "bringup-release-all-cores"]
+# Export `_rustauto_sram_ecc_init` to initialize CPU0 PSPR/DLMU SRAM ECC via MTU during early boot.
+bringup-sram-ecc = []
+# Export `_rustauto_mbist_init` to run CPU0 SRAM MBIST via MTU during early boot.
+bringup-mbist = []
+# Export `_rustauto_cache_init` to enable Program and Data Caches (`PCON0`/`DCON0`) during early boot.
+bringup-cache-default = []
+# Convenience feature enabling early SRAM ECC and default cache bring-up.
+bringup-safety = ["bringup-sram-ecc", "bringup-cache-default"]
 
 [lib]
 crate-type = ["rlib"]

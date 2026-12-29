@@ -18,6 +18,7 @@ fn tricore_clock_and_watchdog_unit_tests_pass_on_host() {
     let clock_path = root.join("crates/rustauto-tricore/src/clock.rs");
     let endinit_path = root.join("crates/rustauto-tricore/src/endinit.rs");
     let watchdog_path = root.join("crates/rustauto-tricore/src/watchdog.rs");
+    let mtu_path = root.join("crates/rustauto-tricore/src/mtu.rs");
     let bringup_path = root.join("crates/rustauto-tricore/src/bringup.rs");
 
     let tmp = PrivateTempDir::new("rustauto_tricore_bringup_unit").expect("create temp dir");
@@ -43,6 +44,9 @@ pub mod clock;
 
 #[path = {watchdog:?}]
 pub mod watchdog;
+
+#[path = {mtu:?}]
+pub mod mtu;
 
 #[path = {bringup:?}]
 pub mod bringup;
@@ -130,6 +134,7 @@ mod bringup_tests {{
         endinit = endinit_path.display().to_string(),
         clock = clock_path.display().to_string(),
         watchdog = watchdog_path.display().to_string(),
+        mtu = mtu_path.display().to_string(),
         bringup = bringup_path.display().to_string(),
     );
     fs::write(&harness_src, code).expect("write TriCore harness");
@@ -315,6 +320,9 @@ pub mod watchdog;
 #[path = {smp:?}]
 pub mod smp;
 
+#[path = {mtu:?}]
+pub mod mtu;
+
 #[path = {bringup:?}]
 pub mod bringup;
 "#,
@@ -332,6 +340,10 @@ pub mod bringup;
             .to_string(),
         smp = root
             .join("crates/rustauto-tricore/src/smp.rs")
+            .display()
+            .to_string(),
+        mtu = root
+            .join("crates/rustauto-tricore/src/mtu.rs")
             .display()
             .to_string(),
         bringup = root
@@ -361,7 +373,7 @@ pub mod bringup;
             "--check-cfg",
             "cfg(test)",
             "--check-cfg",
-            r#"cfg(feature, values("bringup-disable-watchdog", "bringup-clock-default", "bringup-release-cpu1", "bringup-release-all-cores"))"#,
+            r#"cfg(feature, values("bringup-disable-watchdog", "bringup-clock-default", "bringup-release-cpu1", "bringup-release-all-cores", "bringup-sram-ecc", "bringup-mbist", "bringup-cache-default"))"#,
             "--check-cfg",
             r#"cfg(target_feature, values("tc18"))"#,
         ]);
@@ -462,7 +474,7 @@ pub mod bringup;
             "--check-cfg",
             "cfg(test)",
             "--check-cfg",
-            r#"cfg(feature, values("bringup-watchdog", "bringup-clock-default", "bringup-release-pe1", "bringup-release-all-pes"))"#,
+            r#"cfg(feature, values("bringup-watchdog", "bringup-clock-default", "bringup-release-pe1", "bringup-release-all-pes", "bringup-ecm-default", "bringup-mpu-default"))"#,
         ]);
         cmd.args(&extra_cfgs);
         let out = cmd
