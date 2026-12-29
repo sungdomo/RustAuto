@@ -234,6 +234,14 @@ SECTIONS
     __BSS_END = .;
   } > DSPR0
 
+  .noinit (NOLOAD) : ALIGN(4)
+  {
+    __NOINIT_BEGIN = .;
+    *(.noinit .noinit.*)
+    . = ALIGN(4);
+    __NOINIT_END = .;
+  } > DSPR0
+
   .heap (NOLOAD) : ALIGN(8)
   {
     __HEAP_BEGIN = .;

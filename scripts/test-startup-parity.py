@@ -423,6 +423,17 @@ def verify_static_contracts(root: Path) -> None:
         for sym in ("__fini_array_start", "__fini_array_end"):
             assert sym in fini_m.group(1), f"{spec['path']}: .fini_array missing {sym}"
 
+        # Uninitialized persistent .noinit (NOLOAD) section (for TASKING #pragma noclear & boot status).
+        noinit_m = re.search(
+            r"\.noinit\s*\(\s*NOLOAD\s*\)\s*:\s*ALIGN\s*\([^)]*\)\s*\{([^}]*)\}\s*>\s*([A-Za-z0-9_]+)",
+            cleaned,
+            re.S,
+        )
+        assert noinit_m is not None, f"{spec['path']}: missing .noinit (NOLOAD) section"
+        assert "*(.noinit .noinit.*)" in noinit_m.group(1), (
+            f"{spec['path']}: .noinit must collect *(.noinit .noinit.*)"
+        )
+
         # Heap section (NOLOAD) exporting __HEAP_BEGIN / __HEAP_END.
         heap_m = re.search(
             r"\.heap\s*\(\s*NOLOAD\s*\)\s*:\s*ALIGN\s*\([^)]*\)\s*\{([^}]*)\}", cleaned, re.S
@@ -460,6 +471,9 @@ def verify_static_contracts(root: Path) -> None:
                     )
                 assert "ADDR(.mailbox)" not in cleaned, (
                     f"{spec['path']}: __clear_table must not clear .mailbox"
+                )
+                assert "ADDR(.noinit)" not in cleaned, (
+                    f"{spec['path']}: __clear_table must not clear .noinit"
                 )
             if spec.get("has_copy_table"):
                 assert "__copy_table" in cleaned, f"{spec['path']}: missing __copy_table"
@@ -598,6 +612,35 @@ def verify_static_contracts(root: Path) -> None:
                 cleaned,
                 re.S,
             ), f"{spec['path']}: missing .shared_bss (NOLOAD) section mapped to CLUSTER_RAM"
+            assert noinit_m.group(2) == "CLUSTER_RAM", (
+                f"{spec['path']}: RH850 .noinit must be placed in CLUSTER_RAM, not {noinit_m.group(2)}"
+            )
+            shared_noinit_m = re.search(
+                r"\.shared_noinit\s*\(\s*NOLOAD\s*\)\s*:\s*ALIGN\s*\([^)]*\)\s*\{([^}]*)\}\s*>\s*([A-Za-z0-9_]+)",
+                cleaned,
+                re.S,
+            )
+            assert shared_noinit_m is not None, (
+                f"{spec['path']}: missing .shared_noinit (NOLOAD) section"
+            )
+            assert "*(.shared_noinit .shared_noinit.*)" in shared_noinit_m.group(1), (
+                f"{spec['path']}: .shared_noinit must collect *(.shared_noinit .shared_noinit.*)"
+            )
+            assert shared_noinit_m.group(2) == "CLUSTER_RAM", (
+                f"{spec['path']}: RH850 .shared_noinit must be placed in CLUSTER_RAM, not {shared_noinit_m.group(2)}"
+            )
+            shared_bss_m = re.search(
+                r"\.shared_bss\s*\(\s*NOLOAD\s*\)\s*:\s*ALIGN\s*\([^)]*\)\s*\{([^}]*)\}",
+                cleaned,
+                re.S,
+            )
+            if shared_bss_m is not None:
+                assert ".noinit" not in shared_bss_m.group(1), (
+                    f"{spec['path']}: .shared_bss must not include .noinit"
+                )
+                assert ".shared_noinit" not in shared_bss_m.group(1), (
+                    f"{spec['path']}: .shared_bss must not include .shared_noinit"
+                )
 
     # 2. Verify shared TriCore startup include and all 5 TriCore startup assemblies.
     tc_inc = root / "bsp/common/tricore_startup.inc"
@@ -672,6 +715,16 @@ def verify_static_contracts(root: Path) -> None:
             assert re.search(
                 r"^_rustauto_clock_init_failed:\s*\n\s*j\s+_halt\b", src, re.M
             ), f"{rel_path}: _rustauto_clock_init_failed default weak stub must jump to _halt"
+            core0_block = src[src.index(".Lcore0:") : src.index(".Lcore1:")]
+            assert (
+                core0_block.index("call _rustauto_watchdog_init")
+                < core0_block.index("call _rustauto_clock_init")
+                < core0_block.index("tricore_run_copy_table")
+                < core0_block.index("tricore_run_clear_table")
+                < core0_block.index("tricore_run_init_array")
+                < core0_block.index("call _rustauto_release_secondary_cores")
+                < core0_block.index("call rust_main")
+            ), f"{rel_path}: .Lcore0 startup order violated"
             core_bounds = [
                 (1, ".Lcore1:", ".Lcore2:"),
                 (2, ".Lcore2:", ".Lcore3:"),
@@ -1349,6 +1402,24 @@ def run_self_test() -> None:
                 '#[cfg_attr(target_arch = "rh850", unsafe(link_section = ".shared_bss"))]\n',
                 "",
             ),
+            (
+                "leak_noinit_into_clear_table",
+                "bsp/tricore-tc3xx/memory.x",
+                "LONG(0 + ADDR(.bss));   LONG(SIZEOF(.bss));",
+                "LONG(0 + ADDR(.bss));   LONG(SIZEOF(.bss));\n    LONG(0 + ADDR(.noinit)); LONG(SIZEOF(.noinit));",
+            ),
+            (
+                "rh850_noinit_in_local_ram",
+                "bsp/rh850-u2x/memory.x",
+                "  .noinit (NOLOAD) : ALIGN(4)\n  {\n    __NOINIT_BEGIN = .;\n    *(.noinit .noinit.*)\n    . = ALIGN(4);\n    __NOINIT_END = .;\n  } > CLUSTER_RAM",
+                "  .noinit (NOLOAD) : ALIGN(4)\n  {\n    __NOINIT_BEGIN = .;\n    *(.noinit .noinit.*)\n    . = ALIGN(4);\n    __NOINIT_END = .;\n  } > LOCAL_RAM",
+            ),
+            (
+                "drop_rh850_shared_noinit",
+                "bsp/rh850-u2x/memory.x",
+                "  .shared_noinit (NOLOAD) : ALIGN(4)\n  {\n    __SHARED_NOINIT_BEGIN = .;\n    *(.shared_noinit .shared_noinit.*)\n    . = ALIGN(4);\n    __SHARED_NOINIT_END = .;\n  } > CLUSTER_RAM",
+                "",
+            ),
         ]
 
         for name, rel_file, old, new in mutations:
@@ -1461,6 +1532,11 @@ pspr_hot_fn:
 \t.section .bss,"aw",@nobits
 \t.p2align 2
 \t.space 4
+\t.section .noinit,"aw",@nobits
+\t.p2align 2
+\t.globl noclear_probe
+noclear_probe:
+\t.space 4
 \t.section .rodata,"a",@progbits
 \t.p2align 2
 \t.long __init_array_start
@@ -1510,6 +1586,16 @@ __rustauto_crt_start:
 \t.long 0x12345678
 \t.section .bss,"aw",@nobits
 \t.p2align 2
+\t.space 4
+\t.section .noinit,"aw",@nobits
+\t.p2align 2
+\t.globl rh850_noinit_probe
+rh850_noinit_probe:
+\t.space 4
+\t.section .shared_noinit,"aw",@nobits
+\t.p2align 2
+\t.globl rh850_shared_noinit_probe
+rh850_shared_noinit_probe:
 \t.space 4
 \t.section .rodata,"a",@progbits
 \t.p2align 2
@@ -1869,6 +1955,17 @@ _default_exception_handler:
                             assert secs[".mailbox"].sh_addr not in clear_tbl, (
                                 f"{spec['path']}: .mailbox must not be cleared by __clear_table"
                             )
+                        assert ".noinit" in secs, f"{spec['path']}: missing .noinit section"
+                        noinit_sec = secs[".noinit"]
+                        assert noinit_sec.sh_type == SHT_NOBITS, (
+                            f"{spec['path']}: .noinit must have type SHT_NOBITS (NOLOAD)"
+                        )
+                        noinit_end = noinit_sec.sh_addr + noinit_sec.sh_size
+                        for clr_dst, clr_len in clear_tbl.items():
+                            assert not (clr_dst < noinit_end and noinit_sec.sh_addr < clr_dst + clr_len), (
+                                f"{spec['path']}: .noinit (0x{noinit_sec.sh_addr:08x}+{noinit_sec.sh_size}) "
+                                f"must not be cleared by __clear_table entry (0x{clr_dst:08x}+{clr_len})"
+                            )
                     if spec.get("has_copy_table"):
                         copy_tbl = _extract_copy_table(elf)
                         expected_copy = [".data", ".sdata", ".sdata3", ".sdata4"]
@@ -1922,6 +2019,21 @@ _default_exception_handler:
                     assert 0xFE000000 <= probe_addr < 0xFE060000, (
                         f"{spec['path']}: _shared_bss_probe @ 0x{probe_addr:08x} must lie in CLUSTER_RAM (>= 0xFE000000)"
                     )
+                    for noinit_name in (".noinit", ".shared_noinit"):
+                        assert noinit_name in secs, f"{spec['path']}: missing {noinit_name} section"
+                        nsec = secs[noinit_name]
+                        assert nsec.sh_type == SHT_NOBITS, (
+                            f"{spec['path']}: {noinit_name} must have type SHT_NOBITS (NOLOAD)"
+                        )
+                        assert 0xFE000000 <= nsec.sh_addr < 0xFE060000, (
+                            f"{spec['path']}: {noinit_name} (0x{nsec.sh_addr:08x}) must be in CLUSTER_RAM"
+                        )
+                        if "__SHARED_BSS_BEGIN" in syms and "__SHARED_BSS_END" in syms:
+                            sb_beg = syms["__SHARED_BSS_BEGIN"]
+                            sb_end = syms["__SHARED_BSS_END"]
+                            assert not (sb_beg < nsec.sh_addr + nsec.sh_size and nsec.sh_addr < sb_end), (
+                                f"{spec['path']}: {noinit_name} overlaps __SHARED_BSS_BEGIN..__SHARED_BSS_END"
+                            )
                     if spec["start"] not in checked_rh_disasm:
                         dis = _run([llvm_objdump, "-d", f"--mcpu={spec['cpu']}", str(elf_path)], capture=True).stdout
                         base_pats = [

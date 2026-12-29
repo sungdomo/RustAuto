@@ -353,6 +353,19 @@ def verify_flash_elf(
         got_len = clear_by_dst[s.sh_addr]
         assert got_len == s.sh_size, f"__clear_table len mismatch for {name}: got {got_len}, expected {s.sh_size}"
 
+    if ".noinit" in secs:
+        noinit = secs[".noinit"]
+        assert noinit.sh_type == 8, f".noinit must be SHT_NOBITS (NOLOAD), got sh_type={noinit.sh_type}"
+        assert 0x70000000 <= noinit.sh_addr < 0x7003C000, (
+            f".noinit VMA out of DSPR0: 0x{noinit.sh_addr:08x}"
+        )
+        noinit_end = noinit.sh_addr + noinit.sh_size
+        for dst, length in clear_entries:
+            assert not (dst < noinit_end and noinit.sh_addr < dst + length), (
+                f".noinit (0x{noinit.sh_addr:08x}+{noinit.sh_size}) must not be cleared by "
+                f"__clear_table entry (0x{dst:08x}+{length})"
+            )
+
     # 6. Verify multi-core startup symbols.
     missing_mc = [sym for sym in MULTICORE_SYMBOLS if sym not in syms]
     if missing_mc:
@@ -487,7 +500,8 @@ def _build_synthetic_elf(
     sbss4_vma = sdata4_vma + 0x0004
     data_vma = sbss4_vma + 0x0004
     bss_vma = data_vma + 0x0004
-    prf_data_vma = bss_vma + 0x0004
+    noinit_vma = bss_vma + 0x0004
+    prf_data_vma = noinit_vma + 0x0004
     prf_cnts_vma = prf_data_vma + 0x0008
     prf_bits_vma = prf_cnts_vma + 0x0008
     csa_vma = dspr + 0x0080
@@ -501,6 +515,8 @@ def _build_synthetic_elf(
         (sbss3_vma, 4),
         (sbss4_vma, 4),
     ]
+    if corrupt == "noinit_in_clear_table":
+        clear_entries.append((noinit_vma, 4))
     if illd and corrupt != "missing_prf_clear":
         clear_entries.append((prf_cnts_vma, 8))
         clear_entries.append((prf_bits_vma, 8))
@@ -613,6 +629,7 @@ def _build_synthetic_elf(
         (".sbss4", 8, 3, sbss4_vma, 0, 4, 0, 0, 4, 0),
         (".data", 1, 3, data_vma, data_off, 4, 0, 0, 4, 0),
         (".bss", 8, 3, bss_vma, 0, 4, 0, 0, 4, 0),
+        (".noinit", 8, 3, noinit_vma, 0, 4, 0, 0, 4, 0),
         (".csa", 8, 3, csa_vma, 0, csa_size, 0, 0, 64, 0),
     ]
     if illd:
@@ -770,6 +787,7 @@ def run_self_test() -> None:
             "missing_bhv",
             "missing_multicore_sym",
             "empty_traptab",
+            "noinit_in_clear_table",
         )
         for mode in tc4_modes:
             bad_elf, bad_dis = _build_synthetic_elf(corrupt=mode, is_tc4xx=True, illd=False)

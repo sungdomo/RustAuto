@@ -211,6 +211,14 @@ SECTIONS
   } > DSPR0_DATA
   __ALL_BSS_BEGIN = __SBSS_BEGIN;
 
+  .noinit (NOLOAD) : ALIGN(4)
+  {
+    __NOINIT_BEGIN = .;
+    *(.noinit .noinit.*)
+    . = ALIGN(4);
+    __NOINIT_END = .;
+  } > DSPR0_DATA
+
   /* Hardware Context Save Area (CSA): strictly 64-byte aligned */
   .csa (NOLOAD) : ALIGN(64)
   {

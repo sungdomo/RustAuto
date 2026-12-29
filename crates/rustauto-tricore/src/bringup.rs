@@ -5,9 +5,14 @@
 //! `bsp/tricore-tc3xx/start.s` and `bsp/tricore-tc4xx/start.s` only when its
 //! Cargo feature is explicitly enabled.
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::clock::ClockError;
+
+/// Upper 24-bit magic prefix distinguishing a recorded boot status word from
+/// arbitrary uninitialized `.noinit` RAM contents at cold reset.
+const CLOCK_INIT_MAGIC_MASK: u32 = 0xFFFF_FF00;
+const CLOCK_INIT_MAGIC: u32 = 0x5241_4300;
 
 /// Recorded outcome of the opt-in Flash startup clock initialization hook
 /// (`_rustauto_clock_init`).
@@ -37,7 +42,7 @@ impl ClockInitStatus {
         }
     }
 
-    /// Decode a raw status byte stored in [`CLOCK_INIT_STATUS`].
+    /// Decode a raw status discriminant byte.
     #[inline(always)]
     pub const fn from_raw(raw: u8) -> Self {
         match raw {
@@ -57,15 +62,55 @@ impl ClockInitStatus {
     }
 }
 
-static CLOCK_INIT_STATUS: AtomicU8 = AtomicU8::new(ClockInitStatus::NotRun as u8);
+/// Placed in `.noinit` so startup `__clear_table` zeroing preserves the status
+/// written by `_rustauto_clock_init` before `.bss` clearing runs.
+#[unsafe(link_section = ".noinit")]
+static CLOCK_INIT_STATUS: AtomicU32 = AtomicU32::new(0);
 
-/// Return the recorded outcome of [`_rustauto_clock_init`] (read-only).
+#[cfg(any(feature = "bringup-clock-default", test))]
+#[inline(always)]
+const fn encode_clock_init_status(status: ClockInitStatus) -> u32 {
+    CLOCK_INIT_MAGIC | (status as u8 as u32)
+}
+
+#[inline(always)]
+const fn decode_clock_init_status(word: u32) -> ClockInitStatus {
+    if (word & CLOCK_INIT_MAGIC_MASK) != CLOCK_INIT_MAGIC {
+        return ClockInitStatus::NotRun;
+    }
+    ClockInitStatus::from_raw((word & 0xFF) as u8)
+}
+
+/// Return the recorded outcome of `_rustauto_clock_init` (read-only).
 ///
 /// Startup error hooks (`_rustauto_clock_init_failed`) and application code can
 /// inspect this status instead of silently continuing on the backup oscillator.
+/// Uninitialized cold-boot memory without the magic prefix decodes as
+/// [`ClockInitStatus::NotRun`].
 #[inline(always)]
 pub fn clock_init_status() -> ClockInitStatus {
-    ClockInitStatus::from_raw(CLOCK_INIT_STATUS.load(Ordering::Acquire))
+    decode_clock_init_status(CLOCK_INIT_STATUS.load(Ordering::Acquire))
+}
+
+/// Reset `CLOCK_INIT_STATUS` to the magic-tagged [`ClockInitStatus::NotRun`]
+/// value before running PLL configuration so stale warm-reset values cannot
+/// mislead callers.
+#[cfg(any(feature = "bringup-clock-default", test))]
+pub(crate) fn reset_clock_init_status() {
+    CLOCK_INIT_STATUS.store(
+        encode_clock_init_status(ClockInitStatus::NotRun),
+        Ordering::Release,
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn store_raw_clock_init_word_for_test(word: u32) {
+    CLOCK_INIT_STATUS.store(word, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn load_raw_clock_init_word_for_test() -> u32 {
+    CLOCK_INIT_STATUS.load(Ordering::Acquire)
 }
 
 /// Record the outcome of clock initialization and invoke `on_failure` with the
@@ -77,12 +122,15 @@ pub(crate) fn record_clock_init_result(
 ) -> ClockInitStatus {
     match result {
         Ok(()) => {
-            CLOCK_INIT_STATUS.store(ClockInitStatus::Ok as u8, Ordering::Release);
+            CLOCK_INIT_STATUS.store(
+                encode_clock_init_status(ClockInitStatus::Ok),
+                Ordering::Release,
+            );
             ClockInitStatus::Ok
         }
         Err(err) => {
             let status = ClockInitStatus::from_error(err);
-            CLOCK_INIT_STATUS.store(status as u8, Ordering::Release);
+            CLOCK_INIT_STATUS.store(encode_clock_init_status(status), Ordering::Release);
             unsafe {
                 on_failure(status.as_code());
             }
@@ -158,6 +206,8 @@ pub unsafe extern "C" fn _rustauto_clock_init() {
     unsafe extern "C" {
         fn _rustauto_clock_init_failed(error_code: u32);
     }
+
+    reset_clock_init_status();
 
     #[cfg(target_feature = "tc18")]
     let res = unsafe {

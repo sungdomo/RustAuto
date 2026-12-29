@@ -73,7 +73,10 @@ pub mod bringup;
 mod bringup_tests {{
     use core::sync::atomic::{{AtomicU32, Ordering}};
 
-    use crate::bringup::{{ClockInitStatus, clock_init_status, record_clock_init_result}};
+    use crate::bringup::{{
+        ClockInitStatus, clock_init_status, load_raw_clock_init_word_for_test,
+        record_clock_init_result, reset_clock_init_status, store_raw_clock_init_word_for_test,
+    }};
     use crate::clock::ClockError;
 
     static LAST_ERR_CODE: AtomicU32 = AtomicU32::new(0);
@@ -88,12 +91,31 @@ mod bringup_tests {{
     fn tricore_clock_error_hook_and_status_tracking() {{
         assert_eq!(clock_init_status(), ClockInitStatus::NotRun);
 
+        // Arbitrary uninitialized cold-boot .noinit RAM contents must decode as NotRun.
+        for garbage in [
+            0x0000_0000,
+            0xFFFF_FFFF,
+            0xDEAD_BEEF,
+            0x0000_0001,
+            0x1234_5601,
+            0x5241_43FF,
+        ] {{
+            store_raw_clock_init_word_for_test(garbage);
+            assert_eq!(clock_init_status(), ClockInitStatus::NotRun);
+        }}
+
         LAST_ERR_CODE.store(0, Ordering::SeqCst);
         FAIL_CALLS.store(0, Ordering::SeqCst);
         let ok_status = record_clock_init_result(Ok(()), mock_clock_failed);
         assert_eq!(ok_status, ClockInitStatus::Ok);
         assert_eq!(clock_init_status(), ClockInitStatus::Ok);
+        assert_eq!(load_raw_clock_init_word_for_test() & 0xFFFF_FF00, 0x5241_4300);
         assert_eq!(FAIL_CALLS.load(Ordering::SeqCst), 0);
+
+        // Warm-reset pre-PLL reset clears stale Ok back to tagged NotRun.
+        reset_clock_init_status();
+        assert_eq!(clock_init_status(), ClockInitStatus::NotRun);
+        assert_eq!(load_raw_clock_init_word_for_test(), 0x5241_4300);
 
         let inv_status =
             record_clock_init_result(Err(ClockError::InvalidDivider), mock_clock_failed);
@@ -193,7 +215,10 @@ pub mod bringup;
 mod bringup_tests {{
     use core::sync::atomic::{{AtomicU32, Ordering}};
 
-    use crate::bringup::{{ClockInitStatus, clock_init_status, record_clock_init_result}};
+    use crate::bringup::{{
+        ClockInitStatus, clock_init_status, load_raw_clock_init_word_for_test,
+        record_clock_init_result, reset_clock_init_status, store_raw_clock_init_word_for_test,
+    }};
     use crate::clock::ClockError;
 
     static LAST_ERR_CODE: AtomicU32 = AtomicU32::new(0);
@@ -208,10 +233,29 @@ mod bringup_tests {{
     fn rh850_clock_error_hook_and_status_tracking() {{
         assert_eq!(clock_init_status(), ClockInitStatus::NotRun);
 
+        // Arbitrary uninitialized cold-boot .shared_noinit RAM contents must decode as NotRun.
+        for garbage in [
+            0x0000_0000,
+            0xFFFF_FFFF,
+            0xDEAD_BEEF,
+            0x0000_0001,
+            0x1234_5601,
+            0x5241_43FF,
+        ] {{
+            store_raw_clock_init_word_for_test(garbage);
+            assert_eq!(clock_init_status(), ClockInitStatus::NotRun);
+        }}
+
         let ok_status = record_clock_init_result(Ok(()), mock_clock_failed);
         assert_eq!(ok_status, ClockInitStatus::Ok);
         assert_eq!(clock_init_status(), ClockInitStatus::Ok);
+        assert_eq!(load_raw_clock_init_word_for_test() & 0xFFFF_FF00, 0x5241_4300);
         assert_eq!(FAIL_CALLS.load(Ordering::SeqCst), 0);
+
+        // Warm-reset pre-PLL reset clears stale Ok back to tagged NotRun.
+        reset_clock_init_status();
+        assert_eq!(clock_init_status(), ClockInitStatus::NotRun);
+        assert_eq!(load_raw_clock_init_word_for_test(), 0x5241_4300);
 
         for (err, expected, calls) in [
             (ClockError::MoscTimeout, ClockInitStatus::MoscTimeout, 1),
@@ -455,4 +499,51 @@ pub mod bringup;
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn clock_init_status_uses_noinit_sections_and_resets_before_pll() {
+    let root = repo_root();
+
+    let tc_bringup =
+        fs::read_to_string(root.join("crates/rustauto-tricore/src/bringup.rs")).expect("read tc");
+    assert!(
+        tc_bringup.contains(r#"#[unsafe(link_section = ".noinit")]"#),
+        "TriCore CLOCK_INIT_STATUS must be placed in .noinit"
+    );
+    let tc_fn = tc_bringup
+        .split("pub unsafe extern \"C\" fn _rustauto_clock_init()")
+        .nth(1)
+        .expect("TriCore _rustauto_clock_init");
+    let tc_reset_pos = tc_fn
+        .find("reset_clock_init_status();")
+        .expect("TriCore _rustauto_clock_init must call reset_clock_init_status()");
+    let tc_pll_pos = tc_fn
+        .find("configure_sys_pll")
+        .expect("TriCore _rustauto_clock_init must call configure_sys_pll");
+    assert!(
+        tc_reset_pos < tc_pll_pos,
+        "TriCore _rustauto_clock_init must reset status before configuring PLL"
+    );
+
+    let rh_bringup =
+        fs::read_to_string(root.join("crates/rustauto-rh850/src/bringup.rs")).expect("read rh");
+    assert!(
+        rh_bringup.contains(r#"#[unsafe(link_section = ".shared_noinit")]"#),
+        "RH850 CLOCK_INIT_STATUS must be placed in .shared_noinit"
+    );
+    let rh_fn = rh_bringup
+        .split("pub unsafe extern \"C\" fn _rustauto_clock_init()")
+        .nth(1)
+        .expect("RH850 _rustauto_clock_init");
+    let rh_reset_pos = rh_fn
+        .find("reset_clock_init_status();")
+        .expect("RH850 _rustauto_clock_init must call reset_clock_init_status()");
+    let rh_pll_pos = rh_fn
+        .find("configure_basic_clocks")
+        .expect("RH850 _rustauto_clock_init must call configure_basic_clocks");
+    assert!(
+        rh_reset_pos < rh_pll_pos,
+        "RH850 _rustauto_clock_init must reset status before configuring PLL"
+    );
 }

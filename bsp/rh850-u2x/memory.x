@@ -202,6 +202,22 @@ SECTIONS
     __SHARED_BSS_END = .;
   } > CLUSTER_RAM
 
+  .noinit (NOLOAD) : ALIGN(4)
+  {
+    __NOINIT_BEGIN = .;
+    *(.noinit .noinit.*)
+    . = ALIGN(4);
+    __NOINIT_END = .;
+  } > CLUSTER_RAM
+
+  .shared_noinit (NOLOAD) : ALIGN(4)
+  {
+    __SHARED_NOINIT_BEGIN = .;
+    *(.shared_noinit .shared_noinit.*)
+    . = ALIGN(4);
+    __SHARED_NOINIT_END = .;
+  } > CLUSTER_RAM
+
   .heap (NOLOAD) : ALIGN(8)
   {
     __HEAP_BEGIN = .;

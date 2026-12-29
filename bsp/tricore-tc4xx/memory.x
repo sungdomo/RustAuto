@@ -396,6 +396,14 @@ SECTIONS
     __BSS_END = .;
   } > DSPR0
 
+  .noinit (NOLOAD) : ALIGN(4)
+  {
+    __NOINIT_BEGIN = .;
+    *(.noinit .noinit.*)
+    . = ALIGN(4);
+    __NOINIT_END = .;
+  } > DSPR0
+
   /* Core 0 Hardware Context Save Area (CSA), Heap, Interrupt Stack, and User Stack */
   .csa (NOLOAD) : ALIGN(64)
   {
