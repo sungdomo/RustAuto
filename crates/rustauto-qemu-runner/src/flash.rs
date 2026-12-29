@@ -3,10 +3,14 @@ use rustauto_bmhd::{
     RH850_OPBT_SECTION, RH850_OPBT_SIZE, Rh850OptionBytes, ieee802_3_crc32,
 };
 use rustauto_elf::{
-    ET_EXEC, PT_LOAD, SHT_PROGBITS, parse_elf32, parse_elf32_sections, read_u16_le, read_u32_le,
-    validate_for_arch,
+    ET_EXEC, Elf32Shdr, PT_LOAD, SHT_PROGBITS, parse_elf32, parse_elf32_sections, read_u16_le,
+    read_u32_le, validate_for_arch,
 };
 use rustauto_targets::Architecture;
+use std::collections::BTreeSet;
+
+/// ELF section header flag indicating the section occupies memory during execution/loading.
+const SHF_ALLOC: u32 = 0x2;
 
 /// ELF `e_flags` marker for Infineon AURIX TC4xx (TC1.8).
 pub const EF_TRICORE_TC18: u32 = 0x0008_0000;
@@ -78,6 +82,38 @@ fn tricore_pflash_offset(addr: u32) -> Option<(u32, &'static str)> {
     } else {
         None
     }
+}
+
+struct LoadSegment<'a> {
+    load_addr: u32,
+    p_offset: u32,
+    p_filesz: u32,
+    payload: &'a [u8],
+}
+
+fn section_covered_by_segment(sh: &Elf32Shdr, seg: &LoadSegment<'_>) -> bool {
+    if sh.sh_type != SHT_PROGBITS || (sh.sh_flags & SHF_ALLOC) == 0 || sh.sh_size == 0 {
+        return false;
+    }
+    let Some(sh_file_end) = sh.sh_offset.checked_add(sh.sh_size) else {
+        return false;
+    };
+    let Some(seg_file_end) = seg.p_offset.checked_add(seg.p_filesz) else {
+        return false;
+    };
+    if sh.sh_offset < seg.p_offset || sh_file_end > seg_file_end {
+        return false;
+    }
+    let Some(sh_addr_end) = sh.sh_addr.checked_add(sh.sh_size) else {
+        return false;
+    };
+    let Some(seg_addr_end) = seg.load_addr.checked_add(seg.p_filesz) else {
+        return false;
+    };
+    if sh.sh_addr < seg.load_addr || sh_addr_end > seg_addr_end {
+        return false;
+    }
+    (sh.sh_offset - seg.p_offset) == (sh.sh_addr - seg.load_addr)
 }
 
 fn validate_tricore_bmhd_blob(
@@ -263,8 +299,8 @@ pub fn validate_elf_for_flash(
 
     let mut flash_load_segments = 0usize;
     let mut has_program_flash = false;
-    let mut ucb_segments: Vec<(u32, &[u8])> = Vec::new();
-    let mut opbt_segments: Vec<(u32, &[u8])> = Vec::new();
+    let mut ucb_segments: Vec<LoadSegment<'_>> = Vec::new();
+    let mut opbt_segments: Vec<LoadSegment<'_>> = Vec::new();
 
     for (idx, ph) in phdrs.iter().enumerate() {
         if ph.p_type != PT_LOAD || ph.p_filesz == 0 {
@@ -289,7 +325,12 @@ pub fn validate_elf_for_flash(
                     flash_load_segments += 1;
                 } else if is_tricore_ucb(load_addr, ph.p_filesz) {
                     flash_load_segments += 1;
-                    ucb_segments.push((load_addr, payload));
+                    ucb_segments.push(LoadSegment {
+                        load_addr,
+                        p_offset: ph.p_offset,
+                        p_filesz: ph.p_filesz,
+                        payload,
+                    });
                 } else {
                     return Err(format!(
                         "refusing to flash TriCore ELF: PT_LOAD segment {idx} at 0x{load_addr:08x} \
@@ -304,7 +345,12 @@ pub fn validate_elf_for_flash(
                     flash_load_segments += 1;
                 } else if is_rh850_opbt(load_addr, ph.p_filesz) {
                     flash_load_segments += 1;
-                    opbt_segments.push((load_addr, payload));
+                    opbt_segments.push(LoadSegment {
+                        load_addr,
+                        p_offset: ph.p_offset,
+                        p_filesz: ph.p_filesz,
+                        payload,
+                    });
                 } else {
                     return Err(format!(
                         "refusing to flash RH850 ELF: PT_LOAD segment {idx} at 0x{load_addr:08x} \
@@ -349,16 +395,35 @@ pub fn validate_elf_for_flash(
 
     match arch {
         Architecture::TriCore => {
-            let mut checked_sections = false;
+            let mut verified_bmhd_addrs: BTreeSet<u32> = BTreeSet::new();
+            for seg in &ucb_segments {
+                if sections.is_none() && seg.payload.len() > BMHD_SIZE {
+                    return Err(format!(
+                        "refusing to flash stripped TriCore ELF: PT_LOAD(UCB) segment at \
+                         0x{:08x} is {} bytes (> {BMHD_SIZE}B BMHD size); trailing bytes \
+                         cannot be verified without section headers",
+                        seg.load_addr,
+                        seg.payload.len()
+                    ));
+                }
+                let confirmed = validate_tricore_bmhd_blob(
+                    "PT_LOAD(UCB)",
+                    seg.load_addr,
+                    seg.payload,
+                    hdr.e_flags,
+                    hdr.e_entry,
+                    opts,
+                )?;
+                confirmed_ucb_present |= confirmed;
+                verified_bmhd_addrs.insert(seg.load_addr);
+            }
+
             if let Some(ref secs) = sections {
                 for sh in secs {
-                    let is_bmhd_name = sh.name == ".bmhd_0"
-                        || sh.name == ".bmhd_0_copy"
-                        || sh.name.starts_with(".bmhd");
-                    let is_ucb_progbits = sh.sh_type == SHT_PROGBITS
-                        && sh.sh_size > 0
-                        && is_tricore_ucb(sh.sh_addr, sh.sh_size);
-                    if !is_bmhd_name && !is_ucb_progbits {
+                    if !ucb_segments
+                        .iter()
+                        .any(|seg| section_covered_by_segment(sh, seg))
+                    {
                         continue;
                     }
                     let off = sh.sh_offset as usize;
@@ -376,27 +441,13 @@ pub fn validate_elf_for_flash(
                         opts,
                     )?;
                     confirmed_ucb_present |= confirmed;
-                    bmhd_blocks_verified += 1;
-                    checked_sections = true;
+                    verified_bmhd_addrs.insert(sh.sh_addr);
                 }
             }
 
-            if !checked_sections {
-                for (addr, payload) in &ucb_segments {
-                    let confirmed = validate_tricore_bmhd_blob(
-                        "PT_LOAD(UCB)",
-                        *addr,
-                        payload,
-                        hdr.e_flags,
-                        hdr.e_entry,
-                        opts,
-                    )?;
-                    confirmed_ucb_present |= confirmed;
-                    bmhd_blocks_verified += 1;
-                }
-            }
+            bmhd_blocks_verified = verified_bmhd_addrs.len();
 
-            if bmhd_blocks_verified == 0 {
+            if ucb_segments.is_empty() || bmhd_blocks_verified == 0 {
                 return Err(
                     "refusing to flash TriCore ELF: missing AURIX BMHD section (.bmhd_0) in UCB space \
                      (link a valid Tc3xxBmhd or Tc4xxBmhd via rustauto-bmhd)"
@@ -405,14 +456,17 @@ pub fn validate_elf_for_flash(
             }
         }
         Architecture::Rh850 => {
-            let mut checked_sections = false;
+            for seg in &opbt_segments {
+                validate_rh850_opbt_blob("PT_LOAD(OPBT)", seg.load_addr, seg.payload)?;
+                opbt_verified = true;
+            }
+
             if let Some(ref secs) = sections {
                 for sh in secs {
-                    let is_opbt_name = sh.name == RH850_OPBT_SECTION || sh.name == ".option_bytes";
-                    let is_opbt_progbits = sh.sh_type == SHT_PROGBITS
-                        && sh.sh_size > 0
-                        && is_rh850_opbt(sh.sh_addr, sh.sh_size);
-                    if !is_opbt_name && !is_opbt_progbits {
+                    if !opbt_segments
+                        .iter()
+                        .any(|seg| section_covered_by_segment(sh, seg))
+                    {
                         continue;
                     }
                     let off = sh.sh_offset as usize;
@@ -425,18 +479,10 @@ pub fn validate_elf_for_flash(
                         })?;
                     validate_rh850_opbt_blob(&sh.name, sh.sh_addr, blob)?;
                     opbt_verified = true;
-                    checked_sections = true;
                 }
             }
 
-            if !checked_sections {
-                for (addr, payload) in &opbt_segments {
-                    validate_rh850_opbt_blob("PT_LOAD(OPBT)", *addr, payload)?;
-                    opbt_verified = true;
-                }
-            }
-
-            if !opbt_verified {
+            if opbt_segments.is_empty() || !opbt_verified {
                 return Err(format!(
                     "refusing to flash RH850 ELF: missing RH850 Option Byte ({RH850_OPBT_SECTION}) section \
                      at 0x{RH850_OPBT_ORIGIN:08x} (link Rh850OptionBytes via rustauto-bmhd)"
@@ -463,7 +509,7 @@ mod tests {
         TC3XX_UCB_BMHD0_COPY, TC3XX_UCB_BMHD0_ORIG, TC4XX_UCB_BMHD0_COPY, TC4XX_UCB_BMHD0_ORIG,
         Tc3xxBmhd, Tc4xxBmhd,
     };
-    use rustauto_elf::test_support::{Elf32Builder, ProgramHeaderSpec, SHF_ALLOC, SectionSpec};
+    use rustauto_elf::test_support::{Elf32Builder, ProgramHeaderSpec, SectionSpec};
     use rustauto_elf::{EM_TRICORE, EM_V800, SHF_EXECINSTR};
 
     fn progbits_at(name: &str, addr: u32, data: &[u8]) -> SectionSpec {
@@ -696,7 +742,10 @@ mod tests {
             &FlashValidationOptions::default(),
         )
         .unwrap_err();
-        assert!(err.contains(".bmhd_0_copy"), "{err}");
+        assert!(
+            err.contains(".bmhd_0_copy") || err.contains("0xae405000"),
+            "{err}"
+        );
         assert!(err.contains("STAD=0x80000200"), "{err}");
         assert!(err.contains("e_entry=0x80000000"), "{err}");
 
@@ -840,5 +889,261 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("OCD"), "{err}");
+    }
+
+    #[test]
+    fn rejects_unsafe_tricore_pt_load_even_with_benign_non_alloc_bmhd_section() {
+        let benign = Tc3xxBmhd::new(BMI_TC3XX_DEFAULT, 0x8000_0000).to_bytes();
+
+        // 1. CONFIRMATION_CONFIRMED in PT_LOAD paired with benign non-SHF_ALLOC .bmhd_0
+        let confirmed =
+            Tc3xxBmhd::with_confirmation(BMI_TC3XX_DEFAULT, 0x8000_0000, CONFIRMATION_CONFIRMED)
+                .to_bytes();
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        b.entry(0x8000_0000)
+            .flags(EF_TRICORE_TC162)
+            .add_phdr(ProgramHeaderSpec::load_bytes(
+                0x8000_0000,
+                &[0x00, 0x00, 0x00, 0x3c],
+            ))
+            .add_phdr(ProgramHeaderSpec::load_bytes(
+                TC3XX_UCB_BMHD0_ORIG,
+                &confirmed,
+            ));
+        let mut decoy = SectionSpec::progbits(".bmhd_0", &benign);
+        decoy.sh_addr = TC3XX_UCB_BMHD0_ORIG;
+        decoy.sh_flags = 0; // non-SHF_ALLOC
+        b.add_section(decoy);
+        let err = validate_elf_for_flash(
+            &b.build(),
+            Architecture::TriCore,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("CONFIRMATION_CONFIRMED"), "{err}");
+
+        // 2. Corrupted CRC in PT_LOAD paired with benign non-SHF_ALLOC .bmhd_0
+        let mut bad_crc = Tc3xxBmhd::new(BMI_TC3XX_DEFAULT, 0x8000_0000);
+        bad_crc.crcbmhd ^= 1;
+        let bad_crc_bytes = bad_crc.to_bytes();
+        let mut b2 = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        b2.entry(0x8000_0000)
+            .flags(EF_TRICORE_TC162)
+            .add_phdr(ProgramHeaderSpec::load_bytes(
+                0x8000_0000,
+                &[0x00, 0x00, 0x00, 0x3c],
+            ))
+            .add_phdr(ProgramHeaderSpec::load_bytes(
+                TC3XX_UCB_BMHD0_ORIG,
+                &bad_crc_bytes,
+            ));
+        let mut decoy2 = SectionSpec::progbits(".bmhd_0", &benign);
+        decoy2.sh_addr = TC3XX_UCB_BMHD0_ORIG;
+        decoy2.sh_flags = 0;
+        b2.add_section(decoy2);
+        let err = validate_elf_for_flash(
+            &b2.build(),
+            Architecture::TriCore,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("CRC-32"), "{err}");
+    }
+
+    #[test]
+    fn rejects_unsafe_rh850_pt_load_even_with_benign_non_alloc_opbt_section() {
+        let benign = Rh850OptionBytes::default_u2x().to_bytes();
+        let locked = Rh850OptionBytes::with_opbt0(OPBT0_DEFAULT & !OPBT0_OCD_ENABLE_BIT).to_bytes();
+
+        let mut b = Elf32Builder::new(ET_EXEC, EM_V800);
+        b.entry(0x0000_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x0000_0000, &[0x00, 0x00]))
+            .add_phdr(ProgramHeaderSpec::load_bytes(RH850_OPBT_ORIGIN, &locked));
+        let mut decoy = SectionSpec::progbits(RH850_OPBT_SECTION, &benign);
+        decoy.sh_addr = RH850_OPBT_ORIGIN;
+        decoy.sh_flags = 0; // non-SHF_ALLOC
+        b.add_section(decoy);
+
+        let err = validate_elf_for_flash(
+            &b.build(),
+            Architecture::Rh850,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("OCD"), "{err}");
+    }
+
+    #[test]
+    fn rejects_decoy_sections_without_ucb_or_opbt_pt_load_segments() {
+        let benign_bmhd = Tc3xxBmhd::new(BMI_TC3XX_DEFAULT, 0x8000_0000).to_bytes();
+        for flags in [0u32, SHF_ALLOC] {
+            let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+            b.entry(0x8000_0000)
+                .flags(EF_TRICORE_TC162)
+                .add_phdr(ProgramHeaderSpec::load_bytes(
+                    0x8000_0000,
+                    &[0x00, 0x00, 0x00, 0x3c],
+                ));
+            let mut decoy = SectionSpec::progbits(".bmhd_0", &benign_bmhd);
+            decoy.sh_addr = TC3XX_UCB_BMHD0_ORIG;
+            decoy.sh_flags = flags;
+            b.add_section(decoy);
+
+            let err = validate_elf_for_flash(
+                &b.build(),
+                Architecture::TriCore,
+                &FlashValidationOptions::default(),
+            )
+            .unwrap_err();
+            assert!(err.contains("missing AURIX BMHD"), "{err}");
+        }
+
+        let benign_opbt = Rh850OptionBytes::default_u2x().to_bytes();
+        for flags in [0u32, SHF_ALLOC] {
+            let mut b = Elf32Builder::new(ET_EXEC, EM_V800);
+            b.entry(0x0000_0000)
+                .add_phdr(ProgramHeaderSpec::load_bytes(0x0000_0000, &[0x00, 0x00]));
+            let mut decoy = SectionSpec::progbits(RH850_OPBT_SECTION, &benign_opbt);
+            decoy.sh_addr = RH850_OPBT_ORIGIN;
+            decoy.sh_flags = flags;
+            b.add_section(decoy);
+
+            let err = validate_elf_for_flash(
+                &b.build(),
+                Architecture::Rh850,
+                &FlashValidationOptions::default(),
+            )
+            .unwrap_err();
+            assert!(err.contains("missing RH850 Option Byte"), "{err}");
+        }
+    }
+
+    #[test]
+    fn validates_stripped_elfs_and_multi_block_ucb_pt_load_segments() {
+        // Stripped TriCore ELF (no section headers)
+        let tc3_orig = Tc3xxBmhd::new(BMI_TC3XX_DEFAULT, 0x8000_0000).to_bytes();
+        let mut stripped_tc = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        stripped_tc
+            .entry(0x8000_0000)
+            .flags(EF_TRICORE_TC162)
+            .add_phdr(ProgramHeaderSpec::load_bytes(
+                0x8000_0000,
+                &[0x00, 0x00, 0x00, 0x3c],
+            ))
+            .add_phdr(ProgramHeaderSpec::load_bytes(
+                TC3XX_UCB_BMHD0_ORIG,
+                &tc3_orig,
+            ));
+        let report = validate_elf_for_flash(
+            &stripped_tc.build(),
+            Architecture::TriCore,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.bmhd_blocks_verified, 1);
+
+        // Stripped RH850 ELF (no section headers)
+        let valid_opbt = Rh850OptionBytes::default_u2x().to_bytes();
+        let mut stripped_rh = Elf32Builder::new(ET_EXEC, EM_V800);
+        stripped_rh
+            .entry(0x0000_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x0000_0000, &[0x00, 0x00]))
+            .add_phdr(ProgramHeaderSpec::load_bytes(
+                RH850_OPBT_ORIGIN,
+                &valid_opbt,
+            ));
+        let rh_report = validate_elf_for_flash(
+            &stripped_rh.build(),
+            Architecture::Rh850,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap();
+        assert!(rh_report.opbt_verified);
+
+        // Multi-block UCB PT_LOAD segment covering both .bmhd_0 (0xAF40_0000) and .bmhd_0_copy (0xAF40_1000)
+        let copy_offset = (TC3XX_UCB_BMHD0_COPY - TC3XX_UCB_BMHD0_ORIG) as usize;
+        let build_merged_ucb = |copy_bmhd: &[u8; BMHD_SIZE]| -> Vec<u8> {
+            let mut merged = vec![0u8; copy_offset + BMHD_SIZE];
+            merged[0..BMHD_SIZE].copy_from_slice(&tc3_orig);
+            merged[copy_offset..copy_offset + BMHD_SIZE].copy_from_slice(copy_bmhd);
+
+            let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+            b.entry(0x8000_0000)
+                .flags(EF_TRICORE_TC162)
+                .add_phdr(ProgramHeaderSpec::load_bytes(
+                    0x8000_0000,
+                    &[0x00, 0x00, 0x00, 0x3c],
+                ))
+                .add_phdr(ProgramHeaderSpec::load_bytes(TC3XX_UCB_BMHD0_ORIG, &merged));
+            let base_elf = b.build();
+            let (_, phdrs) = parse_elf32(&base_elf).unwrap();
+            let ucb_p_offset = phdrs[1].p_offset;
+
+            let mut sec_orig = progbits_at(".bmhd_0", TC3XX_UCB_BMHD0_ORIG, &[]);
+            sec_orig.sh_offset_override = Some(ucb_p_offset);
+            sec_orig.sh_size_override = Some(BMHD_SIZE as u32);
+            let mut sec_copy = progbits_at(".bmhd_0_copy", TC3XX_UCB_BMHD0_COPY, &[]);
+            sec_copy.sh_offset_override = Some(ucb_p_offset + copy_offset as u32);
+            sec_copy.sh_size_override = Some(BMHD_SIZE as u32);
+            b.add_section(sec_orig).add_section(sec_copy);
+            b.build()
+        };
+
+        let valid_copy = Tc3xxBmhd::new(BMI_TC3XX_DEFAULT, 0x8000_0000).to_bytes();
+        let merged_ok = validate_elf_for_flash(
+            &build_merged_ucb(&valid_copy),
+            Architecture::TriCore,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(merged_ok.bmhd_blocks_verified, 2);
+        assert!(!merged_ok.confirmed_ucb_present);
+
+        // Confirmed .bmhd_0_copy inside the merged PT_LOAD must be rejected
+        let confirmed_copy =
+            Tc3xxBmhd::with_confirmation(BMI_TC3XX_DEFAULT, 0x8000_0000, CONFIRMATION_CONFIRMED)
+                .to_bytes();
+        let err = validate_elf_for_flash(
+            &build_merged_ucb(&confirmed_copy),
+            Architecture::TriCore,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("CONFIRMATION_CONFIRMED"), "{err}");
+    }
+
+    #[test]
+    fn rejects_stripped_oversized_ucb_pt_load_segment() {
+        let tc3_orig = Tc3xxBmhd::new(BMI_TC3XX_DEFAULT, 0x8000_0000).to_bytes();
+        let confirmed_tail =
+            Tc3xxBmhd::with_confirmation(BMI_TC3XX_DEFAULT, 0x8000_0000, CONFIRMATION_CONFIRMED)
+                .to_bytes();
+        let mut oversized = vec![0u8; BMHD_SIZE * 2];
+        oversized[..BMHD_SIZE].copy_from_slice(&tc3_orig);
+        oversized[BMHD_SIZE..].copy_from_slice(&confirmed_tail);
+
+        let mut stripped = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        stripped
+            .entry(0x8000_0000)
+            .flags(EF_TRICORE_TC162)
+            .add_phdr(ProgramHeaderSpec::load_bytes(
+                0x8000_0000,
+                &[0x00, 0x00, 0x00, 0x3c],
+            ))
+            .add_phdr(ProgramHeaderSpec::load_bytes(
+                TC3XX_UCB_BMHD0_ORIG,
+                &oversized,
+            ));
+
+        let err = validate_elf_for_flash(
+            &stripped.build(),
+            Architecture::TriCore,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("cannot be verified without section headers"),
+            "{err}"
+        );
     }
 }
