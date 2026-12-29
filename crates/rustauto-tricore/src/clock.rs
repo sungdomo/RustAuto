@@ -12,6 +12,10 @@
 //!    stabilization delays between steps to avoid current-inrush brownout
 //!    resets.
 
+use core::ptr::{read_volatile, write_volatile};
+
+use crate::dsync;
+
 /// Maximum number of descending `K2` ramp steps (`k2_initial` up to `8` down
 /// to `1` yields at most `7` steps).
 pub const MAX_K2_STEPS: usize = 7;
@@ -452,14 +456,200 @@ fn spin_delay(loops: u32) {
     }
 }
 
+const SYSPLLSTAT_LOCK_MASK: u32 = 1 << 2;
+const SYSPLLSTAT_K2RDY_MASK: u32 = 1 << 5;
+const PERPLLSTAT_LOCK_MASK: u32 = 1 << 2;
+const CCUCON_CLKSEL_PLL0: u32 = 1 << 28;
+const CCUCON_UP_MASK: u32 = 1 << 30;
+const CCUCON_LCK_MASK: u32 = 1 << 31;
+
+struct PllRegs {
+    flash_wait: usize,
+    syspllstat: usize,
+    syspllcon0: usize,
+    syspllcon1: usize,
+    perpllstat: usize,
+    perpllcon0: usize,
+    perpllcon1: usize,
+    ccucon0: usize,
+    ccucon1: usize,
+    ccucon2: usize,
+    ccucon3: usize,
+    ccucon4: usize,
+    ccucon5: usize,
+}
+
+#[inline(always)]
+unsafe fn is_status_bit_set(reg_addr: usize, mask: u32) -> bool {
+    (unsafe { read_volatile(reg_addr as *const u32) } & mask) != 0
+}
+
+#[inline]
+unsafe fn wait_ccu_unlocked_at(reg_addr: usize, timeout_loops: u32) -> Result<(), ClockError> {
+    let mut wait = timeout_loops;
+    while (unsafe { read_volatile(reg_addr as *const u32) } & CCUCON_LCK_MASK) != 0 {
+        if wait == 0 {
+            return Err(ClockError::CcuBusyTimeout);
+        }
+        wait -= 1;
+        core::hint::spin_loop();
+    }
+    Ok(())
+}
+
+#[inline]
+unsafe fn write_ccu_reg_with(
+    reg_addr: usize,
+    val: u32,
+    timeout_loops: u32,
+    with_unlocked: impl Fn(&mut dyn FnMut()),
+) -> Result<(), ClockError> {
+    unsafe { wait_ccu_unlocked_at(reg_addr, timeout_loops)? };
+    with_unlocked(&mut || unsafe {
+        write_volatile(reg_addr as *mut u32, val);
+        dsync();
+    });
+    Ok(())
+}
+
+#[inline]
+unsafe fn configure_sys_pll_with(
+    regs: &PllRegs,
+    cfg: &PllConfig,
+    flash_wait_word: u32,
+    with_unlocked: impl Fn(&mut dyn FnMut()),
+) -> Result<(), ClockError> {
+    cfg.validate()?;
+
+    // 1. Program PFLASH wait states before raising frequency.
+    with_unlocked(&mut || unsafe {
+        write_volatile(regs.flash_wait as *mut u32, flash_wait_word);
+        dsync();
+    });
+
+    // 2. Program CCUCON1..5 and CCUCON0 bus dividers while still on backup clock.
+    let div = &cfg.bus_dividers;
+    unsafe {
+        write_ccu_reg_with(
+            regs.ccucon1,
+            div.ccucon1 & !CCUCON_LCK_MASK,
+            cfg.timeout_loops,
+            &with_unlocked,
+        )?;
+        write_ccu_reg_with(
+            regs.ccucon2,
+            div.ccucon2 & !CCUCON_LCK_MASK,
+            cfg.timeout_loops,
+            &with_unlocked,
+        )?;
+        write_ccu_reg_with(
+            regs.ccucon3,
+            div.ccucon3 & !CCUCON_LCK_MASK,
+            cfg.timeout_loops,
+            &with_unlocked,
+        )?;
+        write_ccu_reg_with(
+            regs.ccucon4,
+            div.ccucon4 & !CCUCON_LCK_MASK,
+            cfg.timeout_loops,
+            &with_unlocked,
+        )?;
+        write_ccu_reg_with(
+            regs.ccucon5,
+            (div.ccucon5 & !(CCUCON_LCK_MASK | CCUCON_UP_MASK)) | CCUCON_UP_MASK,
+            cfg.timeout_loops,
+            &with_unlocked,
+        )?;
+        wait_ccu_unlocked_at(regs.ccucon0, cfg.timeout_loops)?;
+    }
+    with_unlocked(&mut || unsafe {
+        let ccu0 = regs.ccucon0 as *mut u32;
+        let clksel = read_volatile(ccu0) & (0x3 << 28);
+        write_volatile(
+            ccu0,
+            div.encode_ccucon0_dividers() | clksel | CCUCON_UP_MASK,
+        );
+        dsync();
+    });
+
+    // 3. Configure System PLL at safe initial K2DIV and optional Peripheral PLL.
+    let initial_k2 = cfg.effective_initial_k2();
+    with_unlocked(&mut || unsafe {
+        write_volatile(regs.syspllcon0 as *mut u32, cfg.encode_syspllcon0());
+        write_volatile(
+            regs.syspllcon1 as *mut u32,
+            PllConfig::encode_syspllcon1_for_k2(initial_k2),
+        );
+        if let Some(per) = cfg.per_pll {
+            write_volatile(regs.perpllcon0 as *mut u32, per.encode_perpllcon0());
+            write_volatile(regs.perpllcon1 as *mut u32, per.encode_perpllcon1());
+        }
+        dsync();
+    });
+
+    // 4. Wait for System PLL (and Peripheral PLL, if enabled) lock.
+    let mut remaining = cfg.timeout_loops;
+    while !unsafe { is_status_bit_set(regs.syspllstat, SYSPLLSTAT_LOCK_MASK) } {
+        if remaining == 0 {
+            return Err(ClockError::LockTimeout);
+        }
+        remaining -= 1;
+        core::hint::spin_loop();
+    }
+
+    if cfg.per_pll.is_some() {
+        let mut per_rem = cfg.timeout_loops;
+        while !unsafe { is_status_bit_set(regs.perpllstat, PERPLLSTAT_LOCK_MASK) } {
+            if per_rem == 0 {
+                return Err(ClockError::LockTimeout);
+            }
+            per_rem -= 1;
+            core::hint::spin_loop();
+        }
+    }
+
+    // 5. Switch CCUCON0.CLKSEL to f_PLL0 at the safe initial K2DIV.
+    unsafe { wait_ccu_unlocked_at(regs.ccucon0, cfg.timeout_loops)? };
+    with_unlocked(&mut || unsafe {
+        let ccu0 = regs.ccucon0 as *mut u32;
+        let val = div.encode_ccucon0_dividers() | CCUCON_CLKSEL_PLL0 | CCUCON_UP_MASK;
+        write_volatile(ccu0, val);
+        dsync();
+    });
+
+    // 6. Step K2DIV down to target with K2RDY wait and stabilization delay.
+    let (steps, step_count) = cfg.k2_ramp_steps();
+    let mut idx = 0usize;
+    while idx < step_count {
+        let mut k2_rem = cfg.timeout_loops;
+        while !unsafe { is_status_bit_set(regs.syspllstat, SYSPLLSTAT_K2RDY_MASK) } {
+            if k2_rem == 0 {
+                return Err(ClockError::LockTimeout);
+            }
+            k2_rem -= 1;
+            core::hint::spin_loop();
+        }
+        let step_k2 = steps[idx];
+        with_unlocked(&mut || unsafe {
+            write_volatile(
+                regs.syspllcon1 as *mut u32,
+                PllConfig::encode_syspllcon1_for_k2(step_k2),
+            );
+            dsync();
+        });
+        spin_delay(cfg.k2_step_delay_loops);
+        idx += 1;
+    }
+
+    Ok(())
+}
+
 /// AURIX TC3xx SCU Clock Control Unit (`CCU`) and System PLL helpers.
 pub mod tc3xx {
-    use core::ptr::{read_volatile, write_volatile};
-
     use super::{
-        BusDividerConfig, ClockError, FlashWaitConfig, PerPllConfig, PllConfig, spin_delay,
+        BusDividerConfig, ClockError, FlashWaitConfig, PerPllConfig, PllConfig, PllRegs,
+        configure_sys_pll_with, is_status_bit_set,
     };
-    use crate::dsync;
     use crate::endinit::tc3xx::{self as endinit, SCU_BASE};
 
     /// DMU Host Flash Program Wait-Cycle Control Register (`DMU_HF_PWAIT`, `0xF804_004C`).
@@ -504,6 +694,22 @@ pub mod tc3xx {
     /// `SCU_CCUCON0.LCK` busy-lock bit mask (bit 31).
     pub const CCUCON0_LCK_MASK: u32 = 1 << 31;
 
+    const REGS: PllRegs = PllRegs {
+        flash_wait: DMU_HF_PWAIT,
+        syspllstat: SCU_SYSPLLSTAT,
+        syspllcon0: SCU_SYSPLLCON0,
+        syspllcon1: SCU_SYSPLLCON1,
+        perpllstat: SCU_PERPLLSTAT,
+        perpllcon0: SCU_PERPLLCON0,
+        perpllcon1: SCU_PERPLLCON1,
+        ccucon0: SCU_CCUCON0,
+        ccucon1: SCU_CCUCON1,
+        ccucon2: SCU_CCUCON2,
+        ccucon3: SCU_CCUCON3,
+        ccucon4: SCU_CCUCON4,
+        ccucon5: SCU_CCUCON5,
+    };
+
     /// Default TC3xx system PLL configuration targeting 300 MHz from a 20 MHz
     /// crystal (`P=2, N=60, K2=2`), locking at `K2=6` (100 MHz) and stepping
     /// down `6 -> 5 -> 4 -> 3 -> 2` with PFLASH wait states, Peripheral PLL,
@@ -520,7 +726,7 @@ pub mod tc3xx {
     /// Requires TC3xx silicon with valid access to `SCU_SYSPLLSTAT`.
     #[inline(always)]
     pub unsafe fn is_sys_pll_locked() -> bool {
-        (unsafe { read_volatile(SCU_SYSPLLSTAT as *const u32) } & SYSPLLSTAT_LOCK_MASK) != 0
+        unsafe { is_status_bit_set(REGS.syspllstat, SYSPLLSTAT_LOCK_MASK) }
     }
 
     /// Return `true` if `SCU_SYSPLLSTAT.K2RDY` is currently asserted.
@@ -529,7 +735,7 @@ pub mod tc3xx {
     /// Requires TC3xx silicon with valid access to `SCU_SYSPLLSTAT`.
     #[inline(always)]
     pub unsafe fn is_k2_ready() -> bool {
-        (unsafe { read_volatile(SCU_SYSPLLSTAT as *const u32) } & SYSPLLSTAT_K2RDY_MASK) != 0
+        unsafe { is_status_bit_set(REGS.syspllstat, SYSPLLSTAT_K2RDY_MASK) }
     }
 
     /// Return `true` if `SCU_PERPLLSTAT.LOCK` is currently asserted.
@@ -538,36 +744,7 @@ pub mod tc3xx {
     /// Requires TC3xx silicon with valid access to `SCU_PERPLLSTAT`.
     #[inline(always)]
     pub unsafe fn is_per_pll_locked() -> bool {
-        (unsafe { read_volatile(SCU_PERPLLSTAT as *const u32) } & PERPLLSTAT_LOCK_MASK) != 0
-    }
-
-    #[inline]
-    unsafe fn wait_ccu_unlocked(reg_addr: usize, timeout_loops: u32) -> Result<(), ClockError> {
-        let mut wait = timeout_loops;
-        while (unsafe { read_volatile(reg_addr as *const u32) } & CCUCON0_LCK_MASK) != 0 {
-            if wait == 0 {
-                return Err(ClockError::CcuBusyTimeout);
-            }
-            wait -= 1;
-            core::hint::spin_loop();
-        }
-        Ok(())
-    }
-
-    #[inline]
-    unsafe fn write_ccu_reg(
-        reg_addr: usize,
-        val: u32,
-        timeout_loops: u32,
-    ) -> Result<(), ClockError> {
-        unsafe { wait_ccu_unlocked(reg_addr, timeout_loops)? };
-        unsafe {
-            endinit::with_safety_endinit_unlocked(|| {
-                write_volatile(reg_addr as *mut u32, val);
-                dsync();
-            });
-        }
-        Ok(())
+        unsafe { is_status_bit_set(REGS.perpllstat, PERPLLSTAT_LOCK_MASK) }
     }
 
     /// Configure the TC3xx System PLL, PFLASH wait states (`DMU_HF_PWAIT`),
@@ -581,146 +758,20 @@ pub mod tc3xx {
     /// supervisor privilege.
     #[inline]
     pub unsafe fn configure_sys_pll(cfg: &PllConfig) -> Result<(), ClockError> {
-        cfg.validate()?;
-
-        // 1. Program PFLASH wait states before raising frequency.
         unsafe {
-            endinit::with_safety_endinit_unlocked(|| {
-                write_volatile(
-                    DMU_HF_PWAIT as *mut u32,
-                    cfg.flash_wait.encode_dmu_hf_pwait(),
-                );
-                dsync();
-            });
+            configure_sys_pll_with(&REGS, cfg, cfg.flash_wait.encode_dmu_hf_pwait(), |f| {
+                endinit::with_safety_endinit_unlocked(f)
+            })
         }
-
-        // 2. Program CCUCON1..5 and CCUCON0 bus dividers while still on backup clock.
-        let div = &cfg.bus_dividers;
-        unsafe {
-            write_ccu_reg(
-                SCU_CCUCON1,
-                div.ccucon1 & !CCUCON0_LCK_MASK,
-                cfg.timeout_loops,
-            )?;
-            write_ccu_reg(
-                SCU_CCUCON2,
-                div.ccucon2 & !CCUCON0_LCK_MASK,
-                cfg.timeout_loops,
-            )?;
-            write_ccu_reg(
-                SCU_CCUCON3,
-                div.ccucon3 & !CCUCON0_LCK_MASK,
-                cfg.timeout_loops,
-            )?;
-            write_ccu_reg(
-                SCU_CCUCON4,
-                div.ccucon4 & !CCUCON0_LCK_MASK,
-                cfg.timeout_loops,
-            )?;
-            write_ccu_reg(
-                SCU_CCUCON5,
-                (div.ccucon5 & !(CCUCON0_LCK_MASK | CCUCON0_UP_MASK)) | CCUCON0_UP_MASK,
-                cfg.timeout_loops,
-            )?;
-            wait_ccu_unlocked(SCU_CCUCON0, cfg.timeout_loops)?;
-            endinit::with_safety_endinit_unlocked(|| {
-                let ccu0 = SCU_CCUCON0 as *mut u32;
-                let clksel = read_volatile(ccu0) & (0x3 << 28);
-                write_volatile(
-                    ccu0,
-                    div.encode_ccucon0_dividers() | clksel | CCUCON0_UP_MASK,
-                );
-                dsync();
-            });
-        }
-
-        // 3. Configure System PLL at safe initial K2DIV and optional Peripheral PLL.
-        let initial_k2 = cfg.effective_initial_k2();
-        unsafe {
-            endinit::with_safety_endinit_unlocked(|| {
-                write_volatile(SCU_SYSPLLCON0 as *mut u32, cfg.encode_syspllcon0());
-                write_volatile(
-                    SCU_SYSPLLCON1 as *mut u32,
-                    PllConfig::encode_syspllcon1_for_k2(initial_k2),
-                );
-                if let Some(per) = cfg.per_pll {
-                    write_volatile(SCU_PERPLLCON0 as *mut u32, per.encode_perpllcon0());
-                    write_volatile(SCU_PERPLLCON1 as *mut u32, per.encode_perpllcon1());
-                }
-                dsync();
-            });
-        }
-
-        // 4. Wait for System PLL (and Peripheral PLL, if enabled) lock.
-        let mut remaining = cfg.timeout_loops;
-        while !unsafe { is_sys_pll_locked() } {
-            if remaining == 0 {
-                return Err(ClockError::LockTimeout);
-            }
-            remaining -= 1;
-            core::hint::spin_loop();
-        }
-
-        if cfg.per_pll.is_some() {
-            let mut per_rem = cfg.timeout_loops;
-            while !unsafe { is_per_pll_locked() } {
-                if per_rem == 0 {
-                    return Err(ClockError::LockTimeout);
-                }
-                per_rem -= 1;
-                core::hint::spin_loop();
-            }
-        }
-
-        // 5. Switch SCU_CCUCON0.CLKSEL to f_PLL0 at the safe initial K2DIV.
-        unsafe {
-            wait_ccu_unlocked(SCU_CCUCON0, cfg.timeout_loops)?;
-            endinit::with_safety_endinit_unlocked(|| {
-                let ccu0 = SCU_CCUCON0 as *mut u32;
-                let val = div.encode_ccucon0_dividers() | CCUCON0_CLKSEL_PLL0 | CCUCON0_UP_MASK;
-                write_volatile(ccu0, val);
-                dsync();
-            });
-        }
-
-        // 6. Step K2DIV down to target with K2RDY wait and stabilization delay.
-        let (steps, step_count) = cfg.k2_ramp_steps();
-        let mut idx = 0usize;
-        while idx < step_count {
-            let mut k2_rem = cfg.timeout_loops;
-            while !unsafe { is_k2_ready() } {
-                if k2_rem == 0 {
-                    return Err(ClockError::LockTimeout);
-                }
-                k2_rem -= 1;
-                core::hint::spin_loop();
-            }
-            let step_k2 = steps[idx];
-            unsafe {
-                endinit::with_safety_endinit_unlocked(|| {
-                    write_volatile(
-                        SCU_SYSPLLCON1 as *mut u32,
-                        PllConfig::encode_syspllcon1_for_k2(step_k2),
-                    );
-                    dsync();
-                });
-            }
-            spin_delay(cfg.k2_step_delay_loops);
-            idx += 1;
-        }
-
-        Ok(())
     }
 }
 
 /// AURIX TC4xx (TC1.8) `CLOCK` / System PLL helpers.
 pub mod tc4xx {
-    use core::ptr::{read_volatile, write_volatile};
-
     use super::{
-        BusDividerConfig, ClockError, FlashWaitConfig, PerPllConfig, PllConfig, spin_delay,
+        BusDividerConfig, ClockError, FlashWaitConfig, PerPllConfig, PllConfig, PllRegs,
+        configure_sys_pll_with, is_status_bit_set,
     };
-    use crate::dsync;
     use crate::endinit::tc4xx::{self as prot, SMM_PROTSE};
 
     /// Flash Configuration Register (`FLASH0_FCON`, `0xF800_2014`) for PFLASH wait states.
@@ -767,6 +818,22 @@ pub mod tc4xx {
     /// `CLOCK_CCUCON.LCK` busy-lock bit mask (bit 31).
     pub const CCUCON_LCK_MASK: u32 = 1 << 31;
 
+    const REGS: PllRegs = PllRegs {
+        flash_wait: FLASH0_FCON,
+        syspllstat: CLOCK_SYSPLLSTAT,
+        syspllcon0: CLOCK_SYSPLLCON0,
+        syspllcon1: CLOCK_SYSPLLCON1,
+        perpllstat: CLOCK_PERPLLSTAT,
+        perpllcon0: CLOCK_PERPLLCON0,
+        perpllcon1: CLOCK_PERPLLCON1,
+        ccucon0: CLOCK_CCUCON,
+        ccucon1: CLOCK_CCUCON1,
+        ccucon2: CLOCK_CCUCON2,
+        ccucon3: CLOCK_CCUCON3,
+        ccucon4: CLOCK_CCUCON4,
+        ccucon5: CLOCK_CCUCON5,
+    };
+
     /// Default TC4xx system PLL configuration targeting 400 MHz from a 25 MHz
     /// crystal (`P=1, N=32, K2=2`), locking at `K2=8` (100 MHz) and stepping
     /// down `8 -> 7 -> 6 -> 5 -> 4 -> 3 -> 2` with PFLASH wait states,
@@ -783,7 +850,7 @@ pub mod tc4xx {
     /// Requires TC4xx silicon with valid access to `CLOCK_SYSPLLSTAT`.
     #[inline(always)]
     pub unsafe fn is_sys_pll_locked() -> bool {
-        (unsafe { read_volatile(CLOCK_SYSPLLSTAT as *const u32) } & SYSPLLSTAT_LOCK_MASK) != 0
+        unsafe { is_status_bit_set(REGS.syspllstat, SYSPLLSTAT_LOCK_MASK) }
     }
 
     /// Return `true` if `CLOCK_SYSPLLSTAT.K2RDY` is currently asserted.
@@ -792,7 +859,7 @@ pub mod tc4xx {
     /// Requires TC4xx silicon with valid access to `CLOCK_SYSPLLSTAT`.
     #[inline(always)]
     pub unsafe fn is_k2_ready() -> bool {
-        (unsafe { read_volatile(CLOCK_SYSPLLSTAT as *const u32) } & SYSPLLSTAT_K2RDY_MASK) != 0
+        unsafe { is_status_bit_set(REGS.syspllstat, SYSPLLSTAT_K2RDY_MASK) }
     }
 
     /// Return `true` if `CLOCK_PERPLLSTAT.LOCK` is currently asserted.
@@ -801,36 +868,7 @@ pub mod tc4xx {
     /// Requires TC4xx silicon with valid access to `CLOCK_PERPLLSTAT`.
     #[inline(always)]
     pub unsafe fn is_per_pll_locked() -> bool {
-        (unsafe { read_volatile(CLOCK_PERPLLSTAT as *const u32) } & PERPLLSTAT_LOCK_MASK) != 0
-    }
-
-    #[inline]
-    unsafe fn wait_ccu_unlocked(reg_addr: usize, timeout_loops: u32) -> Result<(), ClockError> {
-        let mut wait = timeout_loops;
-        while (unsafe { read_volatile(reg_addr as *const u32) } & CCUCON_LCK_MASK) != 0 {
-            if wait == 0 {
-                return Err(ClockError::CcuBusyTimeout);
-            }
-            wait -= 1;
-            core::hint::spin_loop();
-        }
-        Ok(())
-    }
-
-    #[inline]
-    unsafe fn write_ccu_reg(
-        reg_addr: usize,
-        val: u32,
-        timeout_loops: u32,
-    ) -> Result<(), ClockError> {
-        unsafe { wait_ccu_unlocked(reg_addr, timeout_loops)? };
-        unsafe {
-            prot::with_prot_config(SMM_PROTSE, || {
-                write_volatile(reg_addr as *mut u32, val);
-                dsync();
-            });
-        }
-        Ok(())
+        unsafe { is_status_bit_set(REGS.perpllstat, PERPLLSTAT_LOCK_MASK) }
     }
 
     /// Configure the TC4xx System PLL, PFLASH wait states (`FLASH0_FCON`),
@@ -844,129 +882,11 @@ pub mod tc4xx {
     /// TC4xx silicon and supervisor privilege.
     #[inline]
     pub unsafe fn configure_sys_pll(cfg: &PllConfig) -> Result<(), ClockError> {
-        cfg.validate()?;
-
-        // 1. Program PFLASH wait states before raising frequency.
         unsafe {
-            prot::with_prot_config(SMM_PROTSE, || {
-                write_volatile(FLASH0_FCON as *mut u32, cfg.flash_wait.encode_flash0_fcon());
-                dsync();
-            });
+            configure_sys_pll_with(&REGS, cfg, cfg.flash_wait.encode_flash0_fcon(), |f| {
+                prot::with_prot_config(SMM_PROTSE, f)
+            })
         }
-
-        // 2. Program CLOCK_CCUCON1..5 and CLOCK_CCUCON bus dividers while on backup clock.
-        let div = &cfg.bus_dividers;
-        unsafe {
-            write_ccu_reg(
-                CLOCK_CCUCON1,
-                div.ccucon1 & !CCUCON_LCK_MASK,
-                cfg.timeout_loops,
-            )?;
-            write_ccu_reg(
-                CLOCK_CCUCON2,
-                div.ccucon2 & !CCUCON_LCK_MASK,
-                cfg.timeout_loops,
-            )?;
-            write_ccu_reg(
-                CLOCK_CCUCON3,
-                div.ccucon3 & !CCUCON_LCK_MASK,
-                cfg.timeout_loops,
-            )?;
-            write_ccu_reg(
-                CLOCK_CCUCON4,
-                div.ccucon4 & !CCUCON_LCK_MASK,
-                cfg.timeout_loops,
-            )?;
-            write_ccu_reg(
-                CLOCK_CCUCON5,
-                (div.ccucon5 & !(CCUCON_LCK_MASK | CCUCON_UP_MASK)) | CCUCON_UP_MASK,
-                cfg.timeout_loops,
-            )?;
-            wait_ccu_unlocked(CLOCK_CCUCON, cfg.timeout_loops)?;
-            prot::with_prot_config(SMM_PROTSE, || {
-                let ccu = CLOCK_CCUCON as *mut u32;
-                let clksel = read_volatile(ccu) & (0x3 << 28);
-                write_volatile(ccu, div.encode_ccucon0_dividers() | clksel | CCUCON_UP_MASK);
-                dsync();
-            });
-        }
-
-        // 3. Configure System PLL at safe initial K2DIV and optional Peripheral PLL.
-        let initial_k2 = cfg.effective_initial_k2();
-        unsafe {
-            prot::with_prot_config(SMM_PROTSE, || {
-                write_volatile(CLOCK_SYSPLLCON0 as *mut u32, cfg.encode_syspllcon0());
-                write_volatile(
-                    CLOCK_SYSPLLCON1 as *mut u32,
-                    PllConfig::encode_syspllcon1_for_k2(initial_k2),
-                );
-                if let Some(per) = cfg.per_pll {
-                    write_volatile(CLOCK_PERPLLCON0 as *mut u32, per.encode_perpllcon0());
-                    write_volatile(CLOCK_PERPLLCON1 as *mut u32, per.encode_perpllcon1());
-                }
-                dsync();
-            });
-        }
-
-        // 4. Wait for System PLL (and Peripheral PLL, if enabled) lock.
-        let mut remaining = cfg.timeout_loops;
-        while !unsafe { is_sys_pll_locked() } {
-            if remaining == 0 {
-                return Err(ClockError::LockTimeout);
-            }
-            remaining -= 1;
-            core::hint::spin_loop();
-        }
-
-        if cfg.per_pll.is_some() {
-            let mut per_rem = cfg.timeout_loops;
-            while !unsafe { is_per_pll_locked() } {
-                if per_rem == 0 {
-                    return Err(ClockError::LockTimeout);
-                }
-                per_rem -= 1;
-                core::hint::spin_loop();
-            }
-        }
-
-        // 5. Switch CLOCK_CCUCON.CLKSEL to f_PLL0 at the safe initial K2DIV.
-        unsafe {
-            wait_ccu_unlocked(CLOCK_CCUCON, cfg.timeout_loops)?;
-            prot::with_prot_config(SMM_PROTSE, || {
-                let ccu = CLOCK_CCUCON as *mut u32;
-                let val = div.encode_ccucon0_dividers() | CCUCON_CLKSEL_PLL0 | CCUCON_UP_MASK;
-                write_volatile(ccu, val);
-                dsync();
-            });
-        }
-
-        // 6. Step K2DIV down to target with K2RDY wait and stabilization delay.
-        let (steps, step_count) = cfg.k2_ramp_steps();
-        let mut idx = 0usize;
-        while idx < step_count {
-            let mut k2_rem = cfg.timeout_loops;
-            while !unsafe { is_k2_ready() } {
-                if k2_rem == 0 {
-                    return Err(ClockError::LockTimeout);
-                }
-                k2_rem -= 1;
-                core::hint::spin_loop();
-            }
-            let step_k2 = steps[idx];
-            unsafe {
-                prot::with_prot_config(SMM_PROTSE, || {
-                    write_volatile(
-                        CLOCK_SYSPLLCON1 as *mut u32,
-                        PllConfig::encode_syspllcon1_for_k2(step_k2),
-                    );
-                    dsync();
-                });
-            }
-            spin_delay(cfg.k2_step_delay_loops);
-            idx += 1;
-        }
-
-        Ok(())
     }
 }
 
