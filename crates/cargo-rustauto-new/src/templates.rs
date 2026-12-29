@@ -307,14 +307,34 @@ pub fn render_cargo_config(
     out
 }
 
-pub fn render_bsp_build_rs(
+pub(crate) fn resolve_bsp_root(bsp_dir: &Path) -> Result<&Path, String> {
+    if bsp_dir.as_os_str().is_empty() {
+        return Err("invalid resolved bsp_dir: path is empty".to_string());
+    }
+    match bsp_dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => Ok(parent),
+        Some(_) => Ok(Path::new(".")),
+        None => Err(format!(
+            "invalid resolved bsp_dir '{}': cannot determine parent directory",
+            bsp_dir.display()
+        )),
+    }
+}
+
+struct BspAssemblySnippets {
+    locate_fn: String,
+    assemble_block: String,
+}
+
+fn render_bsp_assembly_snippets(
     target: &CatalogTarget,
     cpu: &str,
     board: BoardMode,
     assets: &ResolvedAssets,
-) -> String {
+) -> BspAssemblySnippets {
     let bsp = select_bsp(target, board);
     let start_s = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.start_asm);
+    let bsp_root = resolve_bsp_root(&assets.bsp_dir).unwrap_or(Path::new("."));
     let bsp_common = assets.bsp_dir.join("common");
     let prefix_bin = assets.prefix_dir.join("bin");
     let ccrh_flag = if target.abi == "ccrh" {
@@ -323,19 +343,16 @@ pub fn render_bsp_build_rs(
         ""
     };
 
-    format!(
-        r#"use std::env;
-use std::error::Error;
-use std::path::PathBuf;
-use std::process::Command;
-
-fn locate_llvm_mc() -> PathBuf {{
+    let locate_fn = format!(
+        r#"fn locate_llvm_mc() -> PathBuf {{
     if let Ok(explicit) = env::var("LLVM_MC")
         && !explicit.is_empty()
     {{
         return PathBuf::from(explicit);
     }}
-    if let Ok(tc_dir) = env::var("RUSTAUTO_TOOLCHAIN_DIR") {{
+    if let Ok(tc_dir) = env::var("RUSTAUTO_TOOLCHAIN_DIR")
+        && !tc_dir.is_empty()
+    {{
         let candidate = PathBuf::from(tc_dir).join("bin").join("llvm-mc");
         if candidate.is_file() {{
             return candidate;
@@ -354,12 +371,16 @@ fn locate_llvm_mc() -> PathBuf {{
         return staged;
     }}
     PathBuf::from("llvm-mc")
-}}
+}}"#,
+        prefix_bin = escape_rust_string(&path_str(&prefix_bin)),
+    );
 
-fn main() -> Result<(), Box<dyn Error>> {{
-    let start_src = "{start_s}";
+    let assemble_block = format!(
+        r#"    let start_src = "{start_s}";
+    let bsp_root = "{bsp_root}";
     let bsp_common = "{bsp_common}";
     println!("cargo:rerun-if-changed={{start_src}}");
+    println!("cargo:rerun-if-changed={{bsp_common}}");
     println!("cargo:rerun-if-env-changed=LLVM_MC");
     println!("cargo:rerun-if-env-changed=RUSTAUTO_TOOLCHAIN_DIR");
 
@@ -370,6 +391,8 @@ fn main() -> Result<(), Box<dyn Error>> {{
     let mut cmd = Command::new(&llvm_mc);
     cmd.arg("-triple={llvm_target}")
         .arg("-mcpu={cpu}")
+        .arg("-I")
+        .arg(bsp_root)
         .arg("-I")
         .arg(bsp_common);
 {ccrh_flag}    cmd.arg("-filetype=obj")
@@ -386,16 +409,44 @@ fn main() -> Result<(), Box<dyn Error>> {{
         );
     }}
 
-    println!("cargo:rustc-link-arg={{}}", start_obj.display());
-    Ok(())
-}}
-"#,
-        prefix_bin = escape_rust_string(&path_str(&prefix_bin)),
+    println!("cargo:rustc-link-arg={{}}", start_obj.display());"#,
         start_s = escape_rust_string(&path_str(&start_s)),
+        bsp_root = escape_rust_string(&path_str(bsp_root)),
         bsp_common = escape_rust_string(&path_str(&bsp_common)),
         llvm_target = target.llvm_target,
         cpu = cpu,
         ccrh_flag = ccrh_flag,
+    );
+
+    BspAssemblySnippets {
+        locate_fn,
+        assemble_block,
+    }
+}
+
+pub fn render_bsp_build_rs(
+    target: &CatalogTarget,
+    cpu: &str,
+    board: BoardMode,
+    assets: &ResolvedAssets,
+) -> String {
+    let snippets = render_bsp_assembly_snippets(target, cpu, board, assets);
+
+    format!(
+        r#"use std::env;
+use std::error::Error;
+use std::path::PathBuf;
+use std::process::Command;
+
+{locate_fn}
+
+fn main() -> Result<(), Box<dyn Error>> {{
+{assemble_block}
+    Ok(())
+}}
+"#,
+        locate_fn = snippets.locate_fn,
+        assemble_block = snippets.assemble_block,
     )
 }
 
@@ -407,53 +458,20 @@ pub fn render_c_ffi_build_rs(
 ) -> String {
     let bsp = select_bsp(target, board);
     let is_std = target.os == "rustauto";
-    let bsp_assembly = if !is_std && bsp.needs_custom_link {
+    let (command_import, locate_fn_section, bsp_assembly) = if !is_std && bsp.needs_custom_link {
         let start_s = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.start_asm);
-        let bsp_common = assets.bsp_dir.join("common");
-        let prefix_bin = assets.prefix_dir.join("bin");
-        let ccrh_flag = if target.abi == "ccrh" {
-            "    cmd.arg(\"-defsym=RH850_CCRH=1\");\n"
-        } else {
-            ""
-        };
-        format!(
-            r#"
-    // Assemble physical BSP startup ({start_s_comment})
-    let start_src = "{start_s}";
-    println!("cargo:rerun-if-changed={{start_src}}");
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR not set")?);
-    let start_obj = out_dir.join("start_bsp.o");
-    let llvm_mc = env::var_os("LLVM_MC")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {{
-            let staged = PathBuf::from("{prefix_bin}").join("llvm-mc");
-            if staged.is_file() {{ staged }} else {{ PathBuf::from("llvm-mc") }}
-        }});
-    let mut cmd = std::process::Command::new(&llvm_mc);
-    cmd.arg("-triple={llvm_target}")
-        .arg("-mcpu={cpu}")
-        .arg("-I")
-        .arg("{bsp_common}");
-{ccrh_flag}    cmd.arg("-filetype=obj")
-        .arg(start_src)
-        .arg("-o")
-        .arg(&start_obj);
-    let status = cmd.status()?;
-    if !status.success() {{
-        return Err(format!("llvm-mc failed assembling {{start_src}}").into());
-    }}
-    println!("cargo:rustc-link-arg={{}}", start_obj.display());
-"#,
-            start_s_comment = sanitize_comment(&path_str(&start_s)),
-            start_s = escape_rust_string(&path_str(&start_s)),
-            prefix_bin = escape_rust_string(&path_str(&prefix_bin)),
-            bsp_common = escape_rust_string(&path_str(&bsp_common)),
-            llvm_target = target.llvm_target,
-            cpu = cpu,
-            ccrh_flag = ccrh_flag,
+        let snippets = render_bsp_assembly_snippets(target, cpu, board, assets);
+        (
+            "use std::process::Command;\n",
+            format!("\n{}\n", snippets.locate_fn),
+            format!(
+                "\n    // Assemble physical BSP startup ({})\n{}\n",
+                sanitize_comment(&path_str(&start_s)),
+                snippets.assemble_block
+            ),
         )
     } else {
-        String::new()
+        ("", String::new(), String::new())
     };
 
     format!(
@@ -461,7 +479,7 @@ pub fn render_c_ffi_build_rs(
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
-
+{command_import}
 const FALLBACK_BINDINGS: &str = r#"#[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct SensorSample {{
@@ -474,7 +492,7 @@ unsafe extern "C" {{
     pub fn cpp_pid_eval(e0: i32, e1: i32) -> i32;
 }}
 "#;
-
+{locate_fn_section}
 fn main() -> Result<(), Box<dyn Error>> {{
     let tc = rustauto_cc::Toolchain::from_env()?;
 

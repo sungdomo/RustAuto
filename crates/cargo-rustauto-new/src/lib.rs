@@ -509,6 +509,8 @@ fn validate_no_control_chars_path(label: &str, path: &Path) -> Result<(), String
 pub fn validate_resolved_assets(assets: &ResolvedAssets) -> Result<(), String> {
     validate_no_control_chars_path("resolved prefix_dir", &assets.prefix_dir)?;
     validate_no_control_chars_path("resolved bsp_dir", &assets.bsp_dir)?;
+    let bsp_root = templates::resolve_bsp_root(&assets.bsp_dir)?;
+    validate_no_control_chars_path("resolved bsp_root", bsp_root)?;
     validate_no_control_chars_path("resolved cmake_dir", &assets.cmake_dir)?;
     validate_no_control_chars_path("resolved crates_dir", &assets.crates_dir)?;
     Ok(())
@@ -3580,6 +3582,529 @@ mod tests {
                 .unwrap()
                 .contains(".opbt")
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bsp_and_c_ffi_build_rs_pass_parent_and_common_include_paths_and_share_llvm_mc_discovery() {
+        let root = temp_dir("bsp_include_paths");
+        let prefix = make_mock_prefix(&root);
+        let expected_bsp_root = prefix.join("share").join("rustauto");
+        let expected_bsp_common = expected_bsp_root.join("bsp").join("common");
+        let expected_prefix_bin = prefix.join("bin");
+
+        let cases = [
+            (
+                "rh850-default-silicon",
+                "rh850-g4mh-unknown-none-eabi",
+                None,
+                "bsp/rh850-u2x/start.s",
+                false,
+            ),
+            (
+                "rh850-ccrh-silicon",
+                "rh850-g4mh-unknown-none-ccrh",
+                Some(BoardMode::Silicon),
+                "bsp/rh850-u2x/start.s",
+                true,
+            ),
+            (
+                "rh850-ram-hil",
+                "rh850-g4mh-unknown-none-eabi",
+                Some(BoardMode::RamHil),
+                "bsp/rh850-u2x/start_ram.s",
+                false,
+            ),
+            (
+                "tc3-silicon",
+                "tricore-tc162-unknown-none-eabi",
+                Some(BoardMode::Silicon),
+                "bsp/tricore-tc3xx/start.s",
+                false,
+            ),
+            (
+                "tc4-silicon",
+                "tricore-tc18-unknown-none-eabi",
+                Some(BoardMode::Silicon),
+                "bsp/tricore-tc4xx/start.s",
+                false,
+            ),
+            (
+                "tc4-ram-hil",
+                "tricore-tc18-unknown-none-eabi",
+                Some(BoardMode::RamHil),
+                "bsp/tricore-tc4xx/start_ram.s",
+                false,
+            ),
+        ];
+
+        for &template in &[TemplateKind::NoStd, TemplateKind::CFfi] {
+            for (name, triple, board, expected_start_rel, expect_ccrh) in cases {
+                let dest = root.join(format!("{}-{name}", template.as_str()));
+                let cfg = CliConfig {
+                    project_dir: dest.clone(),
+                    package_name: None,
+                    target: Some(triple.to_string()),
+                    template,
+                    board,
+                    cpu: None,
+                    prefix: Some(prefix.clone()),
+                    allow_missing_prefix: false,
+                    rustup_toolchain: Some("rustauto".to_string()),
+                    debuggers: DebuggerSelection::none(),
+                    vendor_crates: false,
+                    force: false,
+                };
+                scaffold_project(&cfg).unwrap();
+
+                let build_rs = fs::read_to_string(dest.join("build.rs")).unwrap();
+                assert!(
+                    build_rs.contains(expected_start_rel),
+                    "missing {expected_start_rel} in {} {name} build.rs:\n{build_rs}",
+                    template.as_str()
+                );
+                assert!(
+                    build_rs.contains(&format!(
+                        "let bsp_root = \"{}\";",
+                        templates::escape_rust_string(&expected_bsp_root.to_string_lossy())
+                    )),
+                    "missing bsp_root binding in {} {name} build.rs:\n{build_rs}",
+                    template.as_str()
+                );
+                assert!(
+                    build_rs.contains(&format!(
+                        "let bsp_common = \"{}\";",
+                        templates::escape_rust_string(&expected_bsp_common.to_string_lossy())
+                    )),
+                    "missing bsp_common binding in {} {name} build.rs:\n{build_rs}",
+                    template.as_str()
+                );
+                assert!(
+                    build_rs.contains(
+                        ".arg(\"-I\")\n        .arg(bsp_root)\n        .arg(\"-I\")\n        .arg(bsp_common);"
+                    ),
+                    "missing both -I flags in {} {name} build.rs:\n{build_rs}",
+                    template.as_str()
+                );
+                assert!(
+                    build_rs.contains("println!(\"cargo:rerun-if-changed={start_src}\");"),
+                    "missing start_src rerun-if-changed in {} {name} build.rs",
+                    template.as_str()
+                );
+                assert!(
+                    build_rs.contains("println!(\"cargo:rerun-if-changed={bsp_common}\");"),
+                    "missing bsp_common rerun-if-changed in {} {name} build.rs",
+                    template.as_str()
+                );
+                assert!(
+                    build_rs.contains("println!(\"cargo:rerun-if-env-changed=LLVM_MC\");"),
+                    "missing LLVM_MC rerun-if-env-changed in {} {name} build.rs",
+                    template.as_str()
+                );
+                assert!(
+                    build_rs.contains(
+                        "println!(\"cargo:rerun-if-env-changed=RUSTAUTO_TOOLCHAIN_DIR\");"
+                    ),
+                    "missing RUSTAUTO_TOOLCHAIN_DIR rerun-if-env-changed in {} {name} build.rs",
+                    template.as_str()
+                );
+                assert!(
+                    build_rs.contains("fn locate_llvm_mc() -> PathBuf"),
+                    "missing shared locate_llvm_mc helper in {} {name} build.rs",
+                    template.as_str()
+                );
+                assert!(
+                    build_rs.contains("env::var(\"LLVM_MC\")")
+                        && build_rs.contains("env::var(\"RUSTAUTO_TOOLCHAIN_DIR\")")
+                        && build_rs.contains("env::var(\"RUSTC\")")
+                        && build_rs.contains(&templates::escape_rust_string(
+                            &expected_prefix_bin.to_string_lossy()
+                        ))
+                        && build_rs.contains("PathBuf::from(\"llvm-mc\")"),
+                    "incomplete llvm-mc discovery chain in {} {name} build.rs:\n{build_rs}",
+                    template.as_str()
+                );
+                assert_eq!(
+                    build_rs.contains("-defsym=RH850_CCRH=1"),
+                    expect_ccrh,
+                    "unexpected RH850_CCRH flag state in {} {name} build.rs",
+                    template.as_str()
+                );
+            }
+        }
+
+        // c-ffi for QEMU and std targets should omit BSP assembly helper & Command import
+        for (name, triple, board) in [
+            (
+                "cffi-tc3-qemu",
+                "tricore-tc162-unknown-none-eabi",
+                BoardMode::Qemu,
+            ),
+            (
+                "cffi-tc3-std",
+                "tricore-tc162-unknown-rustauto-eabi",
+                BoardMode::Silicon,
+            ),
+        ] {
+            let dest = root.join(name);
+            scaffold_project(&CliConfig {
+                project_dir: dest.clone(),
+                package_name: None,
+                target: Some(triple.to_string()),
+                template: TemplateKind::CFfi,
+                board: Some(board),
+                cpu: None,
+                prefix: Some(prefix.clone()),
+                allow_missing_prefix: false,
+                rustup_toolchain: Some("rustauto".to_string()),
+                debuggers: DebuggerSelection::none(),
+                vendor_crates: false,
+                force: false,
+            })
+            .unwrap();
+            let build_rs = fs::read_to_string(dest.join("build.rs")).unwrap();
+            assert!(
+                !build_rs.contains("fn locate_llvm_mc"),
+                "unexpected locate_llvm_mc in {name}/build.rs"
+            );
+            assert!(
+                !build_rs.contains("use std::process::Command;"),
+                "unexpected unused Command import in {name}/build.rs"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_resolved_assets_handles_bsp_root_edge_cases() {
+        let base = ResolvedAssets {
+            prefix_dir: PathBuf::from("/opt/rustauto"),
+            bsp_dir: PathBuf::from("bsp"),
+            cmake_dir: PathBuf::from("/opt/rustauto/share/rustauto/cmake"),
+            crates_dir: PathBuf::from("/opt/rustauto/share/rustauto/crates"),
+        };
+
+        // Single-component relative bsp_dir ("bsp") has empty parent "" -> falls back cleanly to "."
+        validate_resolved_assets(&base).unwrap();
+        let target = lookup_target("rh850-g4mh-unknown-none-eabi").unwrap();
+        let build_rs =
+            templates::render_bsp_build_rs(target, target.default_cpu, BoardMode::Silicon, &base);
+        assert!(build_rs.contains("let bsp_root = \".\";"), "{build_rs}");
+        assert!(
+            build_rs.contains("let bsp_common = \"bsp/common\";"),
+            "{build_rs}"
+        );
+
+        // Empty bsp_dir fails with a clear error
+        let empty_bsp = ResolvedAssets {
+            bsp_dir: PathBuf::new(),
+            ..base.clone()
+        };
+        let err_empty = validate_resolved_assets(&empty_bsp).unwrap_err();
+        assert!(
+            err_empty.contains("bsp_dir") && err_empty.contains("empty"),
+            "err={err_empty}"
+        );
+
+        // Root path "/" has no parent directory -> fails with a clear error
+        let root_bsp = ResolvedAssets {
+            bsp_dir: PathBuf::from("/"),
+            ..base.clone()
+        };
+        let err_root = validate_resolved_assets(&root_bsp).unwrap_err();
+        assert!(
+            err_root.contains("bsp_dir") && err_root.contains("parent"),
+            "err={err_root}"
+        );
+
+        // Control character in bsp_root is rejected
+        let ctrl_bsp = ResolvedAssets {
+            bsp_dir: PathBuf::from("/tmp/bad\nroot/bsp"),
+            ..base
+        };
+        let err_ctrl = validate_resolved_assets(&ctrl_bsp).unwrap_err();
+        assert!(err_ctrl.contains("control character"), "err={err_ctrl}");
+    }
+
+    #[test]
+    fn generated_c_ffi_build_rs_passes_clippy_lints() {
+        let root = temp_dir("c_ffi_build_rs_clippy");
+        let prefix = make_mock_prefix(&root);
+        let repo_root =
+            fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+        let rustauto_cc_path = repo_root.join("crates/rustauto-cc");
+
+        let clippy_available = std::process::Command::new("cargo")
+            .args(["clippy", "--version"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+
+        for (name, triple, board) in [
+            (
+                "cffi-rh850-silicon",
+                "rh850-g4mh-unknown-none-eabi",
+                BoardMode::Silicon,
+            ),
+            (
+                "cffi-tc3-qemu",
+                "tricore-tc162-unknown-none-eabi",
+                BoardMode::Qemu,
+            ),
+        ] {
+            let dest = root.join(name);
+            scaffold_project(&CliConfig {
+                project_dir: dest.clone(),
+                package_name: None,
+                target: Some(triple.to_string()),
+                template: TemplateKind::CFfi,
+                board: Some(board),
+                cpu: None,
+                prefix: Some(prefix.clone()),
+                allow_missing_prefix: false,
+                rustup_toolchain: Some("rustauto".to_string()),
+                debuggers: DebuggerSelection::none(),
+                vendor_crates: false,
+                force: false,
+            })
+            .unwrap();
+
+            let build_rs = fs::read_to_string(dest.join("build.rs")).unwrap();
+            let check_dir = root.join(format!("check_{name}"));
+            fs::create_dir_all(check_dir.join("src")).unwrap();
+            fs::write(
+                check_dir.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"check_{}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nrustauto-cc = {{ path = \"{}\" }}\n\n[lints.clippy]\npanic = \"deny\"\nunwrap_used = \"deny\"\nexpect_used = \"deny\"\nindexing_slicing = \"deny\"\nundocumented_unsafe_blocks = \"deny\"\n",
+                    name.replace('-', "_"),
+                    templates::escape_quoted(&rustauto_cc_path.to_string_lossy())
+                ),
+            )
+            .unwrap();
+            fs::write(check_dir.join("src/main.rs"), &build_rs).unwrap();
+
+            let args: &[&str] = if clippy_available {
+                &["clippy", "--offline", "--", "-D", "warnings"]
+            } else {
+                &["check", "--offline"]
+            };
+            let out = std::process::Command::new("cargo")
+                .current_dir(&check_dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "cargo {} failed for {name}/build.rs:\nstdout:\n{}\nstderr:\n{}",
+                args[0],
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_bsp_build_rs_resolves_real_bsp_includes_and_discovers_llvm_mc() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("bsp_build_rs_exec");
+        let repo_root =
+            fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+        let assets = ResolvedAssets {
+            prefix_dir: root.join("unused_prefix"),
+            bsp_dir: repo_root.join("bsp"),
+            cmake_dir: repo_root.join("cmake"),
+            crates_dir: repo_root.join("crates"),
+        };
+
+        // Create a mock llvm-mc that verifies every `.include "..."` in the startup
+        // assembly file resolves under one of the `-I` directories passed on its CLI.
+        let mock_tc = root.join("mock_tc");
+        let mock_tc_bin = mock_tc.join("bin");
+        fs::create_dir_all(&mock_tc_bin).unwrap();
+        let mock_script = r#"#!/usr/bin/env bash
+set -euo pipefail
+includes=()
+out_file=""
+src_file=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -I)
+      includes+=("$2")
+      shift 2
+      ;;
+    -o)
+      out_file="$2"
+      shift 2
+      ;;
+    -*)
+      shift
+      ;;
+    *)
+      src_file="$1"
+      shift
+      ;;
+  esac
+done
+if [[ -z "${src_file}" || -z "${out_file}" ]]; then
+  echo "missing src or out" >&2
+  exit 2
+fi
+while IFS= read -r line; do
+  if [[ "$line" =~ \.include[[:space:]]+\"([^\"]+)\" ]]; then
+    inc="${BASH_REMATCH[1]}"
+    found=0
+    for dir in "${includes[@]}"; do
+      if [[ -f "${dir}/${inc}" ]]; then
+        found=1
+        break
+      fi
+    done
+    if [[ "$found" -ne 1 ]]; then
+      echo "unresolved .include \"${inc}\" from ${src_file} (search paths: ${includes[*]})" >&2
+      exit 3
+    fi
+  fi
+done < "${src_file}"
+printf 'MOCK_OBJ:%s\n' "${includes[*]}" > "${out_file}"
+"#;
+        let mock_tc_llvm_mc = mock_tc_bin.join("llvm-mc");
+        fs::write(&mock_tc_llvm_mc, mock_script).unwrap();
+        fs::set_permissions(&mock_tc_llvm_mc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Also place a mock llvm-mc next to a fake rustc to verify RUSTC-parent discovery.
+        let mock_rustc_bin = root.join("mock_rustc_bin");
+        fs::create_dir_all(&mock_rustc_bin).unwrap();
+        let mock_rustc = mock_rustc_bin.join("rustc");
+        fs::write(&mock_rustc, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+        fs::set_permissions(&mock_rustc, fs::Permissions::from_mode(0o755)).unwrap();
+        let mock_rustc_llvm_mc = mock_rustc_bin.join("llvm-mc");
+        fs::write(&mock_rustc_llvm_mc, mock_script).unwrap();
+        fs::set_permissions(&mock_rustc_llvm_mc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let real_llvm_mc = [
+            repo_root.join("build/toolchain/bin/llvm-mc"),
+            repo_root.join("build/llvm-rustc/bin/llvm-mc"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
+
+        let cases = [
+            (
+                "rh850_silicon",
+                "rh850-g4mh-unknown-none-eabi",
+                BoardMode::Silicon,
+            ),
+            (
+                "rh850_ram_hil",
+                "rh850-g4mh-unknown-none-eabi",
+                BoardMode::RamHil,
+            ),
+            (
+                "tc3_silicon",
+                "tricore-tc162-unknown-none-eabi",
+                BoardMode::Silicon,
+            ),
+            (
+                "tc4_silicon",
+                "tricore-tc18-unknown-none-eabi",
+                BoardMode::Silicon,
+            ),
+            (
+                "tc4_ram_hil",
+                "tricore-tc18-unknown-none-eabi",
+                BoardMode::RamHil,
+            ),
+        ];
+
+        for (name, triple, board) in cases {
+            let target = lookup_target(triple).unwrap();
+            let build_rs =
+                templates::render_bsp_build_rs(target, target.default_cpu, board, &assets);
+            let src_path = root.join(format!("{name}_build.rs"));
+            let bin_path = root.join(format!("{name}_build"));
+            fs::write(&src_path, &build_rs).unwrap();
+
+            let compile = std::process::Command::new("rustc")
+                .args(["--edition=2024", "-o"])
+                .arg(&bin_path)
+                .arg(&src_path)
+                .output()
+                .unwrap();
+            assert!(
+                compile.status.success(),
+                "rustc failed for {name}:\n{}",
+                String::from_utf8_lossy(&compile.stderr)
+            );
+
+            // 1. Run via RUSTAUTO_TOOLCHAIN_DIR discovery
+            let out_dir_tc = root.join(format!("out_tc_{name}"));
+            fs::create_dir_all(&out_dir_tc).unwrap();
+            let run_tc = std::process::Command::new(&bin_path)
+                .env_remove("LLVM_MC")
+                .env_remove("RUSTC")
+                .env("RUSTAUTO_TOOLCHAIN_DIR", &mock_tc)
+                .env("OUT_DIR", &out_dir_tc)
+                .output()
+                .unwrap();
+            assert!(
+                run_tc.status.success(),
+                "build.rs failed via RUSTAUTO_TOOLCHAIN_DIR for {name}:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&run_tc.stdout),
+                String::from_utf8_lossy(&run_tc.stderr)
+            );
+            let obj_tc = fs::read_to_string(out_dir_tc.join("start_bsp.o")).unwrap();
+            assert!(
+                obj_tc.contains(&repo_root.to_string_lossy().into_owned()),
+                "expected bsp_root in mock llvm-mc args for {name}: {obj_tc}"
+            );
+            assert!(
+                obj_tc.contains(&repo_root.join("bsp/common").to_string_lossy().into_owned()),
+                "expected bsp_common in mock llvm-mc args for {name}: {obj_tc}"
+            );
+
+            // 2. Run via RUSTC-parent discovery
+            let out_dir_rustc = root.join(format!("out_rustc_{name}"));
+            fs::create_dir_all(&out_dir_rustc).unwrap();
+            let run_rustc = std::process::Command::new(&bin_path)
+                .env_remove("LLVM_MC")
+                .env_remove("RUSTAUTO_TOOLCHAIN_DIR")
+                .env("RUSTC", &mock_rustc)
+                .env("OUT_DIR", &out_dir_rustc)
+                .output()
+                .unwrap();
+            assert!(
+                run_rustc.status.success(),
+                "build.rs failed via RUSTC-parent for {name}:\nstderr:\n{}",
+                String::from_utf8_lossy(&run_rustc.stderr)
+            );
+
+            // 3. When a staged RustAuto llvm-mc is present, verify real startup assembly
+            if let Some(ref llvm_mc) = real_llvm_mc {
+                let out_dir_real = root.join(format!("out_real_{name}"));
+                fs::create_dir_all(&out_dir_real).unwrap();
+                let run_real = std::process::Command::new(&bin_path)
+                    .env("LLVM_MC", llvm_mc)
+                    .env("OUT_DIR", &out_dir_real)
+                    .output()
+                    .unwrap();
+                assert!(
+                    run_real.status.success(),
+                    "real llvm-mc assembly failed for {name}:\nstderr:\n{}",
+                    String::from_utf8_lossy(&run_real.stderr)
+                );
+                assert!(
+                    fs::metadata(out_dir_real.join("start_bsp.o"))
+                        .unwrap()
+                        .len()
+                        > 0
+                );
+            }
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
