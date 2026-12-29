@@ -28,7 +28,8 @@ pub struct Toolchain {
 impl Toolchain {
     /// Discover the RustAuto toolchain and active Cargo `TARGET` from standard build-script
     /// environment variables (`TARGET`, `RUSTAUTO_TOOLCHAIN_DIR`, `RUSTAUTO_PREFIX`,
-    /// `RUSTAUTO_TOOLCHAIN`, `RUSTC`, `RUSTAUTO_CPU`, `CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS`).
+    /// `RUSTAUTO_TOOLCHAIN`, `RUSTAUTO_HOME`, `RUSTC`, `RUSTAUTO_CPU`,
+    /// `CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS`).
     ///
     /// Target CPU override resolution order (falling back to the target triple default):
     /// 1. `RUSTAUTO_CPU` (when set and non-empty)
@@ -37,7 +38,8 @@ impl Toolchain {
     /// 3. `RUSTFLAGS` (whitespace-delimited; used when `CARGO_ENCODED_RUSTFLAGS` is unset or empty)
     ///
     /// Emits `cargo:rerun-if-env-changed` for `RUSTAUTO_TOOLCHAIN_DIR`, `RUSTAUTO_PREFIX`,
-    /// `RUSTAUTO_TOOLCHAIN`, `RUSTC`, `RUSTAUTO_CPU`, `CARGO_ENCODED_RUSTFLAGS`, and `RUSTFLAGS`.
+    /// `RUSTAUTO_TOOLCHAIN`, `RUSTAUTO_HOME`, `RUSTC`, `RUSTAUTO_CPU`,
+    /// `CARGO_ENCODED_RUSTFLAGS`, and `RUSTFLAGS`.
     pub fn from_env() -> Result<Self, Error> {
         let mut stdout = io::stdout().lock();
         Self::from_env_with_env_and_io(|key| env::var(key).ok(), &mut stdout)
@@ -53,6 +55,7 @@ impl Toolchain {
         for var in TOOLCHAIN_ENV_VARS {
             let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed={var}");
         }
+        let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed=RUSTAUTO_HOME");
         let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed=RUSTC");
         for var in CPU_ENV_VARS {
             let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed={var}");
@@ -69,7 +72,9 @@ impl Toolchain {
     /// 3. `RUSTAUTO_TOOLCHAIN` -> `<dir>/bin`
     /// 4. `RUSTC` parent directory (when `clang` sits beside `rustc`)
     /// 5. `<RUSTC> --print sysroot` -> `<sysroot>/bin`
-    /// 6. `~/.local/rustauto/current` (then `~/.local/rustauto`) -> `<dir>/bin`
+    /// 6. `${RUSTAUTO_HOME}/current` (then `${RUSTAUTO_HOME}`) -> `<dir>/bin` when `RUSTAUTO_HOME`
+    ///    is set and non-empty (without falling back to `~/.local/rustauto`); otherwise
+    ///    `~/.local/rustauto/current` (then `~/.local/rustauto`) -> `<dir>/bin`
     ///
     /// Target CPU override resolution order (validated via [`TargetConfig::with_cpu`], falling
     /// back to the target triple default):
@@ -157,31 +162,34 @@ impl Toolchain {
             }
         }
 
-        if let Some(home) = get_env("HOME") {
-            let trimmed = home.trim();
-            if !trimmed.is_empty() {
-                let home_dir = PathBuf::from(trimmed);
-                for candidate in [
-                    home_dir.join(".local").join("rustauto").join("current"),
-                    home_dir.join(".local").join("rustauto"),
-                ] {
-                    let bin_dir = candidate.join("bin");
-                    if bin_dir.join("clang").is_file() {
-                        validate_bin_dir(&bin_dir)?;
-                        return Ok(Self {
-                            root_dir: candidate,
-                            bin_dir,
-                            target: target_cfg,
-                        });
-                    }
+        let managed_home = get_env("RUSTAUTO_HOME")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                get_env("HOME")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(|home| PathBuf::from(home).join(".local").join("rustauto"))
+            });
+        if let Some(home_root) = managed_home {
+            for candidate in [home_root.join("current"), home_root] {
+                let bin_dir = candidate.join("bin");
+                if bin_dir.join("clang").is_file() {
+                    validate_bin_dir(&bin_dir)?;
+                    return Ok(Self {
+                        root_dir: candidate,
+                        bin_dir,
+                        target: target_cfg,
+                    });
                 }
             }
         }
 
         Err(Error::ToolchainNotFound {
-            details: "could not locate RustAuto toolchain bin/ directory via RUSTAUTO_TOOLCHAIN_DIR, RUSTAUTO_PREFIX, RUSTAUTO_TOOLCHAIN, RUSTC sysroot, or ~/.local/rustauto/current; \
+            details: "could not locate RustAuto toolchain bin/ directory via RUSTAUTO_TOOLCHAIN_DIR, RUSTAUTO_PREFIX, RUSTAUTO_TOOLCHAIN, RUSTC sysroot, RUSTAUTO_HOME, or ~/.local/rustauto/current; \
                       refusing to fall back to host system compilers. \
-                      Set RUSTAUTO_TOOLCHAIN_DIR=/path/to/toolchain (or RUSTAUTO_PREFIX / RUSTAUTO_TOOLCHAIN) or invoke Cargo with the RustAuto toolchain (e.g. 'cargo +rustauto')."
+                      Set RUSTAUTO_TOOLCHAIN_DIR=/path/to/toolchain (or RUSTAUTO_PREFIX / RUSTAUTO_TOOLCHAIN / RUSTAUTO_HOME) or invoke Cargo with the RustAuto toolchain (e.g. 'cargo +rustauto')."
                 .to_string(),
         })
     }

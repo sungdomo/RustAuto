@@ -391,6 +391,81 @@ mod tests {
     }
 
     #[test]
+    fn discovers_toolchain_via_rustauto_home_without_home_fallback() {
+        let tmp = TempDir::new("discover-rustauto-home");
+        let log_file = tmp.path().join("calls.log");
+
+        let conflicting_home = tmp.path().join("home");
+        let home_current = conflicting_home.join(".local/rustauto/current");
+        make_mock_toolchain(&home_current, &log_file);
+
+        let custom_home = tmp.path().join("custom_rustauto_home");
+        let custom_current = custom_home.join("current");
+        make_mock_toolchain(&custom_current, &log_file);
+        make_mock_toolchain(&custom_home, &log_file);
+
+        // 1. RUSTAUTO_HOME/current wins over RUSTAUTO_HOME root and conflicting HOME.
+        let resolved =
+            Toolchain::discover_with_env("tricore-tc162-unknown-none-eabi", |k| match k {
+                "RUSTAUTO_HOME" => Some(format!("  {}  ", custom_home.display())),
+                "HOME" => Some(conflicting_home.display().to_string()),
+                _ => None,
+            })
+            .expect("RUSTAUTO_HOME/current");
+        assert_eq!(resolved.root_dir(), custom_current);
+
+        // 2. Explicit toolchain env vars still take precedence over RUSTAUTO_HOME.
+        let explicit_tc = tmp.path().join("explicit_tc");
+        make_mock_toolchain(&explicit_tc, &log_file);
+        let resolved =
+            Toolchain::discover_with_env("tricore-tc162-unknown-none-eabi", |k| match k {
+                "RUSTAUTO_TOOLCHAIN" => Some(explicit_tc.display().to_string()),
+                "RUSTAUTO_HOME" => Some(custom_home.display().to_string()),
+                "HOME" => Some(conflicting_home.display().to_string()),
+                _ => None,
+            })
+            .expect("RUSTAUTO_TOOLCHAIN over RUSTAUTO_HOME");
+        assert_eq!(resolved.root_dir(), explicit_tc);
+
+        // 3. Removing RUSTAUTO_HOME/current falls back to RUSTAUTO_HOME root (not HOME).
+        fs::remove_dir_all(&custom_current).unwrap();
+        let resolved =
+            Toolchain::discover_with_env("tricore-tc162-unknown-none-eabi", |k| match k {
+                "RUSTAUTO_HOME" => Some(custom_home.display().to_string()),
+                "HOME" => Some(conflicting_home.display().to_string()),
+                _ => None,
+            })
+            .expect("RUSTAUTO_HOME root");
+        assert_eq!(resolved.root_dir(), custom_home);
+
+        // 4. Empty/missing RUSTAUTO_HOME does NOT fall back to ~/.local/rustauto and mentions RUSTAUTO_HOME.
+        let empty_custom = tmp.path().join("empty_custom_home");
+        fs::create_dir_all(&empty_custom).unwrap();
+        let err = Toolchain::discover_with_env("tricore-tc162-unknown-none-eabi", |k| match k {
+            "RUSTAUTO_HOME" => Some(empty_custom.display().to_string()),
+            "HOME" => Some(conflicting_home.display().to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("RUSTAUTO_HOME"),
+            "error missing RUSTAUTO_HOME: {msg}"
+        );
+        assert!(msg.contains("refusing to fall back"), "error={msg}");
+
+        // 5. Blank/whitespace RUSTAUTO_HOME is ignored and falls back to HOME/.local/rustauto/current.
+        let resolved =
+            Toolchain::discover_with_env("tricore-tc162-unknown-none-eabi", |k| match k {
+                "RUSTAUTO_HOME" => Some("   ".to_string()),
+                "HOME" => Some(conflicting_home.display().to_string()),
+                _ => None,
+            })
+            .expect("blank RUSTAUTO_HOME falls back to HOME");
+        assert_eq!(resolved.root_dir(), home_current);
+    }
+
+    #[test]
     fn build_invokes_clang_clangxx_and_llvm_ar_with_expected_flags() {
         let tmp = TempDir::new("build");
         let tc_root = tmp.path().join("tc");
@@ -1070,6 +1145,10 @@ mod tests {
 
         let directives = String::from_utf8(stdout_buf).expect("utf8 cargo directives");
         assert!(
+            directives.contains("cargo:rerun-if-env-changed=RUSTAUTO_HOME\n"),
+            "missing rerun-if-env-changed=RUSTAUTO_HOME in:\n{directives}"
+        );
+        assert!(
             directives.contains("cargo:rerun-if-env-changed=RUSTAUTO_COV_MODE\n"),
             "missing rerun-if-env-changed=RUSTAUTO_COV_MODE in:\n{directives}"
         );
@@ -1301,6 +1380,10 @@ include/a_base.h:\n";
         );
 
         let directives = String::from_utf8(stdout_buf).expect("utf8 stdout");
+        assert!(
+            directives.contains("cargo:rerun-if-env-changed=RUSTAUTO_HOME\n"),
+            "missing rerun-if-env-changed=RUSTAUTO_HOME in:\n{directives}"
+        );
         let rerun_lines: Vec<&str> = directives
             .lines()
             .filter(|l| l.starts_with("cargo:rerun-if-changed="))
@@ -1685,6 +1768,7 @@ include/a_base.h:\n";
             "RUSTAUTO_TOOLCHAIN_DIR",
             "RUSTAUTO_PREFIX",
             "RUSTAUTO_TOOLCHAIN",
+            "RUSTAUTO_HOME",
             "RUSTC",
             "RUSTAUTO_CPU",
             "CARGO_ENCODED_RUSTFLAGS",

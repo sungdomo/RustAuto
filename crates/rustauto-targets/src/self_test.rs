@@ -274,8 +274,8 @@ impl SelfTestReport {
 
 /// Infer default toolchain prefix using the shared RustAuto toolchain discovery order:
 /// `RUSTAUTO_TOOLCHAIN_DIR`, `RUSTAUTO_PREFIX`, `RUSTAUTO_TOOLCHAIN`, `current_exe` parent
-/// (`<prefix>/bin/rustauto-self-test`), `~/.local/rustauto/current`, `~/.local/rustauto`,
-/// and `<repo_root>/build/toolchain`.
+/// (`<prefix>/bin/rustauto-self-test`), `${RUSTAUTO_HOME:-~/.local/rustauto}/current`,
+/// `${RUSTAUTO_HOME:-~/.local/rustauto}`, and `<repo_root>/build/toolchain`.
 pub fn detect_default_prefix(current_exe: Option<&Path>) -> Option<PathBuf> {
     resolve_default_prefix(None, current_exe).ok()
 }
@@ -296,12 +296,20 @@ pub fn resolve_default_prefix(
         current_dir: current_dir.as_deref(),
         home_dir: home_dir.as_deref(),
     };
-    discover_toolchain_root_with_env(
-        &ctx,
-        |key| std::env::var(key).ok(),
-        |path, _source| path.is_dir(),
-    )
-    .map(|resolved| resolved.root)
+    resolve_default_prefix_with_env(&ctx, |key| std::env::var(key).ok())
+}
+
+/// Deterministic helper backing [`resolve_default_prefix`] that delegates directly to
+/// [`discover_toolchain_root_with_env`].
+pub fn resolve_default_prefix_with_env<F>(
+    ctx: &ToolchainDiscoveryContext<'_>,
+    get_env: F,
+) -> Result<PathBuf, ToolchainDiscoveryError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    discover_toolchain_root_with_env(ctx, get_env, |path, _source| path.is_dir())
+        .map(|resolved| resolved.root)
 }
 
 pub fn run_self_test(options: &SelfTestOptions) -> SelfTestReport {
@@ -2845,6 +2853,60 @@ exit 0
         assert_eq!(
             resolve_default_prefix(Some(&valid_dir), None).unwrap(),
             valid_dir
+        );
+    }
+
+    #[test]
+    fn resolve_default_prefix_uses_rustauto_home_without_falling_back_to_home() {
+        let base = crate::temp_fs::PrivateTempDir::new("resolve_prefix_rustauto_home").unwrap();
+        let conflicting_home = base.path().join("home");
+        fs::create_dir_all(conflicting_home.join(".local/rustauto/current")).unwrap();
+
+        let custom_home = base.path().join("custom_rustauto_home");
+        let custom_current = custom_home.join("current");
+        fs::create_dir_all(&custom_current).unwrap();
+
+        let outside = base.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+
+        let ctx = ToolchainDiscoveryContext {
+            explicit: None,
+            current_exe: None,
+            current_dir: Some(&outside),
+            home_dir: Some(&conflicting_home),
+        };
+
+        // 1. Resolves ${RUSTAUTO_HOME}/current over conflicting HOME.
+        let resolved = resolve_default_prefix_with_env(&ctx, |k| match k {
+            "RUSTAUTO_HOME" => Some(custom_home.display().to_string()),
+            "HOME" => Some(conflicting_home.display().to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(resolved, custom_current);
+
+        // 2. Falls back to ${RUSTAUTO_HOME} root when current is absent.
+        fs::remove_dir_all(&custom_current).unwrap();
+        let resolved = resolve_default_prefix_with_env(&ctx, |k| match k {
+            "RUSTAUTO_HOME" => Some(custom_home.display().to_string()),
+            "HOME" => Some(conflicting_home.display().to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(resolved, custom_home);
+
+        // 3. Nonexistent RUSTAUTO_HOME fails closed rather than falling back to HOME/.local/rustauto.
+        let missing_home = base.path().join("missing_rustauto_home");
+        let err = resolve_default_prefix_with_env(&ctx, |k| match k {
+            "RUSTAUTO_HOME" => Some(missing_home.display().to_string()),
+            "HOME" => Some(conflicting_home.display().to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            !err.checked.iter().any(|c| c.contains(".local/rustauto")),
+            "must not fall back to ~/.local/rustauto when RUSTAUTO_HOME is set: {:?}",
+            err.checked
         );
     }
 }

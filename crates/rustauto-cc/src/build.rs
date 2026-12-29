@@ -723,6 +723,7 @@ impl<'a> Build<'a> {
                 stdout_out,
                 "cargo:rerun-if-env-changed=RUSTAUTO_TOOLCHAIN_DIR"
             );
+            let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed=RUSTAUTO_HOME");
             let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed=RUSTC");
             let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed=OPT_LEVEL");
             let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed=RUSTC_WRAPPER");

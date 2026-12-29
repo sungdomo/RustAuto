@@ -621,54 +621,36 @@ where
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    let tc_ctx = if rustauto_home.is_some() {
-        ToolchainDiscoveryContext {
-            home_dir: None,
-            ..*ctx
-        }
-    } else {
-        *ctx
-    };
-    let tc_env = |key: &str| {
-        if rustauto_home.is_some() && key == "HOME" {
-            None
-        } else {
-            get_env(key)
-        }
-    };
-    let mut err =
-        match discover_toolchain_root_with_env(&tc_ctx, tc_env, |path, source| match source {
-            ToolchainSource::CliFlag | ToolchainSource::EnvVar(_) => path.is_dir(),
-            ToolchainSource::RepoBuildToolchain => {
-                has_prefix_assets(path) || is_toolchain_root(path)
+    let err = match discover_toolchain_root_with_env(ctx, &get_env, |path, source| match source {
+        ToolchainSource::CliFlag | ToolchainSource::EnvVar(_) => path.is_dir(),
+        ToolchainSource::RepoBuildToolchain => has_prefix_assets(path) || is_toolchain_root(path),
+        ToolchainSource::CurrentExe
+        | ToolchainSource::HomeCurrent
+        | ToolchainSource::HomeDefault => has_prefix_assets(path),
+    }) {
+        Ok(resolved) => {
+            let abs = fs::canonicalize(&resolved.root).unwrap_or(resolved.root);
+            if let Some(found) = assets_from_prefix(&abs) {
+                return Ok(found);
             }
-            ToolchainSource::CurrentExe
-            | ToolchainSource::HomeCurrent
-            | ToolchainSource::HomeDefault => has_prefix_assets(path),
-        }) {
-            Ok(resolved) => {
-                let abs = fs::canonicalize(&resolved.root).unwrap_or(resolved.root);
-                if let Some(found) = assets_from_prefix(&abs) {
-                    return Ok(found);
-                }
-                if resolved.source == ToolchainSource::RepoBuildToolchain
-                    && let Some(cwd) = ctx.current_dir
-                    && let Ok(repo_root) = discover_repo_root(cwd)
-                    && let Some(found) =
-                        assets_from_repo_root(&repo_root, rustauto_home.as_deref(), ctx.home_dir)
-                {
-                    return Ok(found);
-                }
-                let share = abs.join("share").join("rustauto");
-                return Ok(ResolvedAssets {
-                    prefix_dir: abs,
-                    bsp_dir: share.join("bsp"),
-                    cmake_dir: share.join("cmake"),
-                    crates_dir: share.join("crates"),
-                });
+            if resolved.source == ToolchainSource::RepoBuildToolchain
+                && let Some(cwd) = ctx.current_dir
+                && let Ok(repo_root) = discover_repo_root(cwd)
+                && let Some(found) =
+                    assets_from_repo_root(&repo_root, rustauto_home.as_deref(), ctx.home_dir)
+            {
+                return Ok(found);
             }
-            Err(err) => err,
-        };
+            let share = abs.join("share").join("rustauto");
+            return Ok(ResolvedAssets {
+                prefix_dir: abs,
+                bsp_dir: share.join("bsp"),
+                cmake_dir: share.join("cmake"),
+                crates_dir: share.join("crates"),
+            });
+        }
+        Err(err) => err,
+    };
 
     // Fail closed when an explicit CLI flag or toolchain environment variable was provided
     // but did not resolve to an existing directory.
@@ -684,19 +666,6 @@ where
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     let effective_home = ctx.home_dir.or(env_home.as_deref());
-
-    if let Some(ref rh) = rustauto_home {
-        let rh_cur = rh.join("current");
-        err.checked
-            .push(format!("RUSTAUTO_HOME={}", rh_cur.display()));
-        if let Some(found) = assets_from_prefix(&rh_cur) {
-            return Ok(found);
-        }
-        err.checked.push(format!("RUSTAUTO_HOME={}", rh.display()));
-        if let Some(found) = assets_from_prefix(rh) {
-            return Ok(found);
-        }
-    }
 
     if let Some(cwd) = ctx.current_dir
         && let Ok(repo_root) = discover_repo_root(cwd)
@@ -1946,6 +1915,34 @@ mod tests {
             discover_assets_with(None, &[], None, Some(&custom_home), Some(&fake_home), None)
                 .unwrap();
         assert_eq!(found_custom.prefix_dir, custom_current);
+
+        // Removing RUSTAUTO_HOME/current falls back to RUSTAUTO_HOME root (not conflicting HOME)
+        fs::remove_dir_all(&custom_current).unwrap();
+        let found_custom_root =
+            discover_assets_with(None, &[], None, Some(&custom_home), Some(&fake_home), None)
+                .unwrap();
+        assert_eq!(found_custom_root.prefix_dir, custom_home);
+
+        // When RUSTAUTO_HOME has no assets, discovery must NOT fall back to conflicting HOME/.local/rustauto
+        let empty_custom_home = root.join("empty_custom_home");
+        fs::create_dir_all(&empty_custom_home).unwrap();
+        let err_custom = discover_assets_with(
+            None,
+            &[],
+            None,
+            Some(&empty_custom_home),
+            Some(&fake_home),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            !err_custom
+                .checked
+                .iter()
+                .any(|c| c.contains(".local/rustauto")),
+            "must not fall back to ~/.local/rustauto when RUSTAUTO_HOME is set: {:?}",
+            err_custom.checked
+        );
 
         // Removing current falls back to legacy ~/.local/rustauto
         fs::remove_dir_all(&current_root).unwrap();

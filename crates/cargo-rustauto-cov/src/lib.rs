@@ -6580,4 +6580,68 @@ rustflags = ["-C", "link-arg=-l:member_start.o"]
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn discover_toolchain_uses_rustauto_home_without_home_fallback() {
+        let tmp =
+            env::temp_dir().join(format!("rustauto_cov_rustauto_home_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let conflicting_home = tmp.join("home");
+        fs::create_dir_all(conflicting_home.join(".local/rustauto/current/bin")).unwrap();
+
+        let custom_home = tmp.join("custom_rustauto_home");
+        let custom_current = custom_home.join("current");
+        fs::create_dir_all(custom_current.join("bin")).unwrap();
+        fs::create_dir_all(custom_home.join("bin")).unwrap();
+
+        let outside = tmp.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+
+        let ctx = rustauto_targets::toolchain::ToolchainDiscoveryContext {
+            explicit: None,
+            current_exe: None,
+            current_dir: Some(&outside),
+            home_dir: Some(&conflicting_home),
+        };
+
+        // 1. Resolves ${RUSTAUTO_HOME}/current over conflicting HOME.
+        let paths = discover_toolchain_with_env(&ctx, |k| match k {
+            "RUSTAUTO_HOME" => Some(custom_home.display().to_string()),
+            "HOME" => Some(conflicting_home.display().to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            paths.toolchain_dir.as_deref(),
+            Some(custom_current.as_path())
+        );
+        assert_eq!(paths.rustc, custom_current.join("bin/rustc"));
+
+        // 2. Falls back to ${RUSTAUTO_HOME} root when current is absent.
+        fs::remove_dir_all(&custom_current).unwrap();
+        let paths = discover_toolchain_with_env(&ctx, |k| match k {
+            "RUSTAUTO_HOME" => Some(custom_home.display().to_string()),
+            "HOME" => Some(conflicting_home.display().to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(paths.toolchain_dir.as_deref(), Some(custom_home.as_path()));
+
+        // 3. Empty RUSTAUTO_HOME fails rather than falling back to conflicting HOME.
+        let empty_custom = tmp.join("empty_custom_home");
+        fs::create_dir_all(&empty_custom).unwrap();
+        let err = discover_toolchain_with_env(&ctx, |k| match k {
+            "RUSTAUTO_HOME" => Some(empty_custom.display().to_string()),
+            "HOME" => Some(conflicting_home.display().to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            !err.contains(".local/rustauto/current"),
+            "must not fall back to ~/.local/rustauto when RUSTAUTO_HOME is set: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

@@ -225,6 +225,7 @@ impl<'a> Bindgen<'a> {
                 stdout_out,
                 "cargo:rerun-if-env-changed=RUSTAUTO_TOOLCHAIN_DIR"
             );
+            let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed=RUSTAUTO_HOME");
             let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed=RUSTAUTO_BINDGEN");
             let _ = writeln!(stdout_out, "cargo:rerun-if-changed={header_display}");
         }

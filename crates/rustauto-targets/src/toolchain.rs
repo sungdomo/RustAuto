@@ -13,6 +13,9 @@ pub const ENV_PREFIX: &str = "RUSTAUTO_PREFIX";
 /// Tertiary environment variable alias for specifying the RustAuto toolchain root.
 pub const ENV_TOOLCHAIN: &str = "RUSTAUTO_TOOLCHAIN";
 
+/// Environment variable specifying the managed RustAuto home root (`${RUSTAUTO_HOME:-~/.local/rustauto}`).
+pub const ENV_RUSTAUTO_HOME: &str = "RUSTAUTO_HOME";
+
 /// Ordered environment variables consulted during RustAuto toolchain discovery.
 pub const TOOLCHAIN_ENV_VARS: &[&str] = &[ENV_TOOLCHAIN_DIR, ENV_PREFIX, ENV_TOOLCHAIN];
 
@@ -33,8 +36,8 @@ impl ToolchainSource {
             Self::CliFlag => "CLI flag (--toolchain-dir / --prefix)".to_string(),
             Self::EnvVar(var) => format!("environment variable {var}"),
             Self::CurrentExe => "current executable parent prefix".to_string(),
-            Self::HomeCurrent => "~/.local/rustauto/current".to_string(),
-            Self::HomeDefault => "~/.local/rustauto".to_string(),
+            Self::HomeCurrent => "${RUSTAUTO_HOME:-~/.local/rustauto}/current".to_string(),
+            Self::HomeDefault => "${RUSTAUTO_HOME:-~/.local/rustauto}".to_string(),
             Self::RepoBuildToolchain => "<repo_root>/build/toolchain".to_string(),
         }
     }
@@ -71,7 +74,7 @@ impl fmt::Display for ToolchainDiscoveryError {
         }
         write!(
             f,
-            ". Pass --toolchain-dir <dir> (or --prefix <dir>) or set {ENV_TOOLCHAIN_DIR}, {ENV_PREFIX}, or {ENV_TOOLCHAIN}."
+            ". Pass --toolchain-dir <dir> (or --prefix <dir>) or set {ENV_TOOLCHAIN_DIR}, {ENV_PREFIX}, {ENV_TOOLCHAIN}, or {ENV_RUSTAUTO_HOME}."
         )
     }
 }
@@ -122,7 +125,9 @@ where
 /// 3. `RUSTAUTO_PREFIX`
 /// 4. `RUSTAUTO_TOOLCHAIN`
 /// 5. `current_exe()` parent prefix (`<prefix>/bin/<exe>`)
-/// 6. `~/.local/rustauto/current`, then `~/.local/rustauto`
+/// 6. `${RUSTAUTO_HOME}/current`, then `${RUSTAUTO_HOME}` when `RUSTAUTO_HOME` is set and
+///    non-empty (without falling back to `~/.local/rustauto`); otherwise
+///    `~/.local/rustauto/current`, then `~/.local/rustauto`
 /// 7. `<repo_root>/build/toolchain` via [`discover_repo_root`]
 ///
 /// Explicit CLI flags and configured environment variables fail closed if they do not
@@ -201,15 +206,34 @@ where
         }
     }
 
-    // 6. ~/.local/rustauto/current, then ~/.local/rustauto.
-    let env_home = get_env("HOME")
+    // 6. ${RUSTAUTO_HOME}/current then ${RUSTAUTO_HOME} when RUSTAUTO_HOME is set and non-empty
+    //    (suppressing ~/.local/rustauto fallback); otherwise ~/.local/rustauto/current then
+    //    ~/.local/rustauto.
+    let rustauto_home = get_env(ENV_RUSTAUTO_HOME)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    let home = ctx.home_dir.or(env_home.as_deref());
-    if let Some(home_dir) = home {
-        let home_current = home_dir.join(".local").join("rustauto").join("current");
-        checked.push(home_current.display().to_string());
+    let (managed_home, from_rustauto_home) = if let Some(rh) = rustauto_home {
+        (Some(rh), true)
+    } else {
+        let env_home = get_env("HOME")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        (
+            ctx.home_dir
+                .or(env_home.as_deref())
+                .map(|home_dir| home_dir.join(".local").join("rustauto")),
+            false,
+        )
+    };
+    if let Some(home_root) = managed_home {
+        let home_current = home_root.join("current");
+        if from_rustauto_home {
+            checked.push(format!("{ENV_RUSTAUTO_HOME}={}", home_current.display()));
+        } else {
+            checked.push(home_current.display().to_string());
+        }
         if is_valid(&home_current, ToolchainSource::HomeCurrent) {
             return Ok(ResolvedToolchain {
                 root: home_current,
@@ -217,11 +241,14 @@ where
             });
         }
 
-        let home_default = home_dir.join(".local").join("rustauto");
-        checked.push(home_default.display().to_string());
-        if is_valid(&home_default, ToolchainSource::HomeDefault) {
+        if from_rustauto_home {
+            checked.push(format!("{ENV_RUSTAUTO_HOME}={}", home_root.display()));
+        } else {
+            checked.push(home_root.display().to_string());
+        }
+        if is_valid(&home_root, ToolchainSource::HomeDefault) {
             return Ok(ResolvedToolchain {
-                root: home_default,
+                root: home_root,
                 source: ToolchainSource::HomeDefault,
             });
         }
@@ -473,6 +500,142 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains(ENV_TOOLCHAIN_DIR));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolves_rustauto_home_current_and_root_without_home_fallback() {
+        let base = unique_temp_dir("rustauto_home");
+        let conflicting_home = base.join("home");
+        let _home_current = make_tc_root(&conflicting_home.join(".local/rustauto/current"));
+        let _home_default = make_tc_root(&conflicting_home.join(".local/rustauto"));
+
+        let custom_home = base.join("custom_rustauto_home");
+        let custom_current = make_tc_root(&custom_home.join("current"));
+        let custom_root = make_tc_root(&custom_home);
+
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join("targets")).unwrap();
+        fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let repo_tc = make_tc_root(&repo.join("build/toolchain"));
+
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+
+        let ctx_with_repo = ToolchainDiscoveryContext {
+            explicit: None,
+            current_exe: None,
+            current_dir: Some(&repo),
+            home_dir: Some(&conflicting_home),
+        };
+
+        // 1. RUSTAUTO_HOME/current wins over RUSTAUTO_HOME root, HOME, and <repo>/build/toolchain.
+        let resolved = discover_toolchain_root_with_env(
+            &ctx_with_repo,
+            |k| match k {
+                ENV_RUSTAUTO_HOME => Some(format!("  {}  ", custom_home.display())),
+                "HOME" => Some(conflicting_home.display().to_string()),
+                _ => None,
+            },
+            |p, _| is_toolchain_root(p),
+        )
+        .unwrap();
+        assert_eq!(resolved.root, custom_current);
+        assert_eq!(resolved.source, ToolchainSource::HomeCurrent);
+
+        // 2. Explicit toolchain env vars still take precedence over RUSTAUTO_HOME.
+        let explicit_env = make_tc_root(&base.join("explicit_env"));
+        let resolved = discover_toolchain_root_with_env(
+            &ctx_with_repo,
+            |k| match k {
+                ENV_TOOLCHAIN => Some(explicit_env.display().to_string()),
+                ENV_RUSTAUTO_HOME => Some(custom_home.display().to_string()),
+                "HOME" => Some(conflicting_home.display().to_string()),
+                _ => None,
+            },
+            |p, _| is_toolchain_root(p),
+        )
+        .unwrap();
+        assert_eq!(resolved.root, explicit_env);
+        assert_eq!(resolved.source, ToolchainSource::EnvVar(ENV_TOOLCHAIN));
+
+        // 3. Removing RUSTAUTO_HOME/current falls back to RUSTAUTO_HOME root (still not HOME).
+        fs::remove_dir_all(&custom_current).unwrap();
+        let resolved = discover_toolchain_root_with_env(
+            &ctx_with_repo,
+            |k| match k {
+                ENV_RUSTAUTO_HOME => Some(custom_home.display().to_string()),
+                "HOME" => Some(conflicting_home.display().to_string()),
+                _ => None,
+            },
+            |p, _| is_toolchain_root(p),
+        )
+        .unwrap();
+        assert_eq!(resolved.root, custom_root);
+        assert_eq!(resolved.source, ToolchainSource::HomeDefault);
+
+        // 4. When RUSTAUTO_HOME is set to a missing/empty dir, do NOT fall back to ~/.local/rustauto.
+        let empty_custom_home = base.join("empty_custom_home");
+        fs::create_dir_all(&empty_custom_home).unwrap();
+        let ctx_outside = ToolchainDiscoveryContext {
+            explicit: None,
+            current_exe: None,
+            current_dir: Some(&outside),
+            home_dir: Some(&conflicting_home),
+        };
+        let err = discover_toolchain_root_with_env(
+            &ctx_outside,
+            |k| match k {
+                ENV_RUSTAUTO_HOME => Some(empty_custom_home.display().to_string()),
+                "HOME" => Some(conflicting_home.display().to_string()),
+                _ => None,
+            },
+            |p, _| is_toolchain_root(p),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(ENV_RUSTAUTO_HOME), "{msg}");
+        assert!(
+            msg.contains(&empty_custom_home.join("current").display().to_string()),
+            "{msg}"
+        );
+        assert!(
+            !err.checked.iter().any(|c| c.contains(".local/rustauto")),
+            "must not check ~/.local/rustauto when RUSTAUTO_HOME is set: {:?}",
+            err.checked
+        );
+
+        // 5. With repo present and empty RUSTAUTO_HOME dir, falls through to repo build/toolchain (not HOME).
+        let resolved = discover_toolchain_root_with_env(
+            &ctx_with_repo,
+            |k| match k {
+                ENV_RUSTAUTO_HOME => Some(empty_custom_home.display().to_string()),
+                "HOME" => Some(conflicting_home.display().to_string()),
+                _ => None,
+            },
+            |p, _| is_toolchain_root(p),
+        )
+        .unwrap();
+        assert_eq!(resolved.root, repo_tc);
+        assert_eq!(resolved.source, ToolchainSource::RepoBuildToolchain);
+
+        // 6. Blank/whitespace RUSTAUTO_HOME is ignored and falls back to HOME/.local/rustauto/current.
+        let resolved = discover_toolchain_root_with_env(
+            &ctx_outside,
+            |k| match k {
+                ENV_RUSTAUTO_HOME => Some("   ".to_string()),
+                "HOME" => Some(conflicting_home.display().to_string()),
+                _ => None,
+            },
+            |p, _| is_toolchain_root(p),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.root,
+            conflicting_home.join(".local/rustauto/current")
+        );
+        assert_eq!(resolved.source, ToolchainSource::HomeCurrent);
 
         let _ = fs::remove_dir_all(&base);
     }
