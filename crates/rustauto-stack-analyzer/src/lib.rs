@@ -1998,6 +1998,24 @@ impl<'a> CallGraph<'a> {
             });
         };
 
+        if let Some(cached) = scratch.memo[start_id] {
+            let chain = self
+                .reconstruct_chain_ids(start_id, scratch)
+                .into_iter()
+                .map(|id| self.names[id].to_string())
+                .collect();
+            return Ok(WorstResult {
+                stack_bytes: cached.stack_bytes,
+                upper_csa: cached.upper_csa,
+                lower_csa: cached.lower_csa,
+                chain,
+                has_cycle: cached.has_cycle,
+                unresolved_indirect: cached.unresolved_indirect,
+                has_unknown_frame: cached.has_unknown_frame,
+                has_dynamic_stack: cached.has_dynamic_stack,
+            });
+        }
+
         struct BoundedFrame {
             id: usize,
             depth: usize,
@@ -2012,7 +2030,6 @@ impl<'a> CallGraph<'a> {
             unresolved: bool,
             has_unknown: bool,
             has_dynamic: bool,
-            touched_bounded: bool,
         }
 
         let make_frame = |node_id: usize, depth: usize| -> BoundedFrame {
@@ -2037,7 +2054,6 @@ impl<'a> CallGraph<'a> {
                 unresolved: self.has_unresolved_indirect[node_id],
                 has_unknown: self.has_unknown_frame[node_id],
                 has_dynamic: self.has_dynamic_stack[node_id],
-                touched_bounded: rec_ctx.in_bounded_scc[node_id],
             }
         };
 
@@ -2082,161 +2098,187 @@ impl<'a> CallGraph<'a> {
             Ok(())
         };
 
-        let mut active_count = vec![0u32; self.len()];
-        let mut active_depth = vec![None::<usize>; self.len()];
-        active_count[start_id] = 1;
-        active_depth[start_id] = Some(0);
+        scratch.active_count[start_id] = 1;
+        scratch.active_depth[start_id] = Some(0);
         let mut frames = vec![make_frame(start_id, 0)];
 
-        loop {
-            let frame = frames.last_mut().unwrap();
-            let node_id = frame.id;
-            if frame.next_edge < self.adj[node_id].len() {
-                let (callee_id, kind) = self.adj[node_id][frame.next_edge];
-                frame.next_edge += 1;
+        let result: Result<WorstResult, String> = (|| {
+            loop {
+                let frame = frames.last_mut().unwrap();
+                let node_id = frame.id;
+                if frame.next_edge < self.adj[node_id].len() {
+                    let (callee_id, kind) = self.adj[node_id][frame.next_edge];
+                    frame.next_edge += 1;
 
-                if rec_ctx.in_bounded_scc[callee_id] {
-                    if let Some(limit) = rec_ctx.bounds[callee_id]
-                        && active_count[callee_id] >= limit
-                    {
+                    if rec_ctx.in_bounded_scc[callee_id] {
+                        if scc_partition.node_scc[node_id] != scc_partition.node_scc[callee_id]
+                            && let Some(cached) = scratch.memo[callee_id]
+                        {
+                            let cached_chain = self.reconstruct_chain_ids(callee_id, scratch);
+                            apply_child(frame, kind, cached, cached_chain, self.names[node_id])?;
+                            continue;
+                        }
+                        if let Some(limit) = rec_ctx.bounds[callee_id]
+                            && scratch.active_count[callee_id] >= limit
+                        {
+                            continue;
+                        }
+                        let next_depth = frame.depth + 1;
+                        scratch.active_count[callee_id] += 1;
+                        if scratch.active_depth[callee_id].is_none() {
+                            scratch.active_depth[callee_id] = Some(next_depth);
+                        }
+                        frames.push(make_frame(callee_id, next_depth));
                         continue;
                     }
-                    let next_depth = frame.depth + 1;
-                    active_count[callee_id] += 1;
-                    if active_depth[callee_id].is_none() {
-                        active_depth[callee_id] = Some(next_depth);
-                    }
-                    frames.push(make_frame(callee_id, next_depth));
-                    continue;
-                }
 
-                if callee_id == node_id {
-                    let (edge_upper, edge_lower) = if is_tricore {
-                        kind.tricore_csa_cost()
+                    if callee_id == node_id {
+                        let (edge_upper, edge_lower) = if is_tricore {
+                            kind.tricore_csa_cost()
+                        } else {
+                            (0, 0)
+                        };
+                        frame.has_cycle = true;
+                        frame.min_backedge_depth = frame.min_backedge_depth.min(frame.depth);
+                        if edge_upper + edge_lower
+                            > frame.best_child_upper_csa + frame.best_child_lower_csa
+                        {
+                            frame.best_child_upper_csa = edge_upper;
+                            frame.best_child_lower_csa = edge_lower;
+                        }
+                        continue;
+                    }
+
+                    if let Some(cached) = scratch.memo[callee_id] {
+                        let cached_chain = self.reconstruct_chain_ids(callee_id, scratch);
+                        apply_child(frame, kind, cached, cached_chain, self.names[node_id])?;
+                    } else if let Some(anc_depth) = scratch.active_depth[callee_id] {
+                        frame.min_backedge_depth = frame.min_backedge_depth.min(anc_depth);
+                        const CYCLE_MEMO: WorstMemo = WorstMemo {
+                            stack_bytes: 0,
+                            upper_csa: 0,
+                            lower_csa: 0,
+                            best_callee: None,
+                            has_cycle: true,
+                            unresolved_indirect: false,
+                            has_unknown_frame: false,
+                            has_dynamic_stack: false,
+                        };
+                        apply_child(frame, kind, CYCLE_MEMO, Vec::new(), self.names[node_id])?;
                     } else {
-                        (0, 0)
-                    };
-                    frame.has_cycle = true;
-                    frame.min_backedge_depth = frame.min_backedge_depth.min(frame.depth);
-                    if edge_upper + edge_lower
-                        > frame.best_child_upper_csa + frame.best_child_lower_csa
-                    {
-                        frame.best_child_upper_csa = edge_upper;
-                        frame.best_child_lower_csa = edge_lower;
+                        let next_depth = frame.depth + 1;
+                        scratch.active_count[callee_id] += 1;
+                        scratch.active_depth[callee_id] = Some(next_depth);
+                        frames.push(make_frame(callee_id, next_depth));
                     }
-                    continue;
-                }
-
-                if let Some(cached) = scratch.memo[callee_id] {
-                    let cached_chain = self.reconstruct_chain_ids(callee_id, &scratch.memo);
-                    apply_child(frame, kind, cached, cached_chain, self.names[node_id])?;
-                } else if let Some(anc_depth) = active_depth[callee_id] {
-                    frame.min_backedge_depth = frame.min_backedge_depth.min(anc_depth);
-                    const CYCLE_MEMO: WorstMemo = WorstMemo {
-                        stack_bytes: 0,
-                        upper_csa: 0,
-                        lower_csa: 0,
-                        best_callee: None,
-                        has_cycle: true,
-                        unresolved_indirect: false,
-                        has_unknown_frame: false,
-                        has_dynamic_stack: false,
-                    };
-                    apply_child(frame, kind, CYCLE_MEMO, Vec::new(), self.names[node_id])?;
                 } else {
-                    let next_depth = frame.depth + 1;
-                    active_count[callee_id] += 1;
-                    active_depth[callee_id] = Some(next_depth);
-                    frames.push(make_frame(callee_id, next_depth));
-                }
-            } else {
-                let frame = frames.pop().unwrap();
-                active_count[frame.id] -= 1;
-                if active_count[frame.id] == 0 {
-                    active_depth[frame.id] = None;
-                }
-                let node_name = self.names[frame.id];
-
-                let self_lower_csa = if is_tricore && self.has_svlcx[frame.id] {
-                    1u64
-                } else {
-                    0u64
-                };
-                let total_stack = self.frame_bytes[frame.id]
-                    .checked_add(frame.best_child_stack)
-                    .ok_or_else(|| format!("stack usage overflow while analyzing '{node_name}'"))?;
-                let total_lower = self_lower_csa
-                    .checked_add(frame.best_child_lower_csa)
-                    .ok_or_else(|| {
-                        format!("CSA frame count overflow while analyzing '{node_name}'")
-                    })?;
-                frame
-                    .best_child_upper_csa
-                    .checked_add(total_lower)
-                    .ok_or_else(|| {
-                        format!("CSA frame count overflow while analyzing '{node_name}'")
-                    })?;
-
-                let best_callee = frame.best_child_chain.first().copied();
-                let res = WorstMemo {
-                    stack_bytes: total_stack,
-                    upper_csa: frame.best_child_upper_csa,
-                    lower_csa: total_lower,
-                    best_callee,
-                    has_cycle: frame.has_cycle,
-                    unresolved_indirect: frame.unresolved,
-                    has_unknown_frame: frame.has_unknown,
-                    has_dynamic_stack: frame.has_dynamic,
-                };
-                if !frame.touched_bounded && frame.min_backedge_depth > frame.depth {
-                    scratch.memo[frame.id] = Some(res);
-                }
-
-                let mut full_chain = Vec::with_capacity(1 + frame.best_child_chain.len());
-                full_chain.push(frame.id);
-                full_chain.extend_from_slice(&frame.best_child_chain);
-
-                if let Some(parent) = frames.last_mut() {
-                    parent.touched_bounded |= frame.touched_bounded;
-                    if frame.min_backedge_depth < frame.depth {
-                        parent.min_backedge_depth =
-                            parent.min_backedge_depth.min(frame.min_backedge_depth);
+                    let frame = frames.pop().unwrap();
+                    scratch.active_count[frame.id] -= 1;
+                    if scratch.active_count[frame.id] == 0 {
+                        scratch.active_depth[frame.id] = None;
                     }
-                    let (_, kind) = self.adj[parent.id][parent.next_edge - 1];
-                    apply_child(parent, kind, res, full_chain, self.names[parent.id])?;
-                } else {
-                    let chain = full_chain
-                        .into_iter()
-                        .map(|id| self.names[id].to_string())
-                        .collect();
-                    return Ok(WorstResult {
-                        stack_bytes: res.stack_bytes,
-                        upper_csa: res.upper_csa,
-                        lower_csa: res.lower_csa,
-                        chain,
-                        has_cycle: res.has_cycle,
-                        unresolved_indirect: res.unresolved_indirect,
-                        has_unknown_frame: res.has_unknown_frame,
-                        has_dynamic_stack: res.has_dynamic_stack,
-                    });
+                    let node_name = self.names[frame.id];
+
+                    let self_lower_csa = if is_tricore && self.has_svlcx[frame.id] {
+                        1u64
+                    } else {
+                        0u64
+                    };
+                    let total_stack = self.frame_bytes[frame.id]
+                        .checked_add(frame.best_child_stack)
+                        .ok_or_else(|| {
+                            format!("stack usage overflow while analyzing '{node_name}'")
+                        })?;
+                    let total_lower = self_lower_csa
+                        .checked_add(frame.best_child_lower_csa)
+                        .ok_or_else(|| {
+                            format!("CSA frame count overflow while analyzing '{node_name}'")
+                        })?;
+                    frame
+                        .best_child_upper_csa
+                        .checked_add(total_lower)
+                        .ok_or_else(|| {
+                            format!("CSA frame count overflow while analyzing '{node_name}'")
+                        })?;
+
+                    let best_callee = frame.best_child_chain.first().copied();
+                    let res = WorstMemo {
+                        stack_bytes: total_stack,
+                        upper_csa: frame.best_child_upper_csa,
+                        lower_csa: total_lower,
+                        best_callee,
+                        has_cycle: frame.has_cycle,
+                        unresolved_indirect: frame.unresolved,
+                        has_unknown_frame: frame.has_unknown,
+                        has_dynamic_stack: frame.has_dynamic,
+                    };
+
+                    let mut full_chain = Vec::with_capacity(1 + frame.best_child_chain.len());
+                    full_chain.push(frame.id);
+                    full_chain.extend_from_slice(&frame.best_child_chain);
+
+                    if frame.min_backedge_depth > frame.depth {
+                        if !rec_ctx.in_bounded_scc[frame.id] {
+                            scratch.memo[frame.id] = Some(res);
+                        } else if frames.last().is_none_or(|parent| {
+                            scc_partition.node_scc[parent.id] != scc_partition.node_scc[frame.id]
+                        }) {
+                            scratch.memo[frame.id] = Some(res);
+                            scratch.bounded_entry_chains[frame.id] = Some(full_chain.clone());
+                        }
+                    }
+
+                    if let Some(parent) = frames.last_mut() {
+                        if frame.min_backedge_depth < frame.depth {
+                            parent.min_backedge_depth =
+                                parent.min_backedge_depth.min(frame.min_backedge_depth);
+                        }
+                        let (_, kind) = self.adj[parent.id][parent.next_edge - 1];
+                        apply_child(parent, kind, res, full_chain, self.names[parent.id])?;
+                    } else {
+                        let chain = full_chain
+                            .into_iter()
+                            .map(|id| self.names[id].to_string())
+                            .collect();
+                        return Ok(WorstResult {
+                            stack_bytes: res.stack_bytes,
+                            upper_csa: res.upper_csa,
+                            lower_csa: res.lower_csa,
+                            chain,
+                            has_cycle: res.has_cycle,
+                            unresolved_indirect: res.unresolved_indirect,
+                            has_unknown_frame: res.has_unknown_frame,
+                            has_dynamic_stack: res.has_dynamic_stack,
+                        });
+                    }
                 }
+            }
+        })();
+
+        if result.is_err() {
+            for f in &frames {
+                scratch.active_count[f.id] = 0;
+                scratch.active_depth[f.id] = None;
             }
         }
+        result
     }
 
-    fn reconstruct_chain_ids(&self, start: usize, memo: &[Option<WorstMemo>]) -> Vec<usize> {
+    fn reconstruct_chain_ids(&self, start: usize, scratch: &mut WorstScratch) -> Vec<usize> {
         let mut chain = Vec::new();
-        let mut visited = vec![0u64; self.names.len().div_ceil(64)];
+        let visit_stamp = scratch.next_visit_gen();
         let mut cur = Some(start);
         while let Some(id) = cur {
-            let word = id / 64;
-            let bit = 1u64 << (id % 64);
-            if (visited[word] & bit) != 0 {
+            if let Some(entry_chain) = &scratch.bounded_entry_chains[id] {
+                chain.extend_from_slice(entry_chain);
                 break;
             }
-            visited[word] |= bit;
+            if scratch.visit_gen[id] == visit_stamp {
+                break;
+            }
+            scratch.visit_gen[id] = visit_stamp;
             chain.push(id);
-            cur = memo[id].and_then(|m| m.best_callee);
+            cur = scratch.memo[id].and_then(|m| m.best_callee);
         }
         chain
     }
@@ -2271,13 +2313,32 @@ impl RecursionBoundsCtx {
 
 struct WorstScratch {
     memo: Vec<Option<WorstMemo>>,
+    bounded_entry_chains: Vec<Option<Vec<usize>>>,
+    active_count: Vec<u32>,
+    active_depth: Vec<Option<usize>>,
+    visit_gen: Vec<u32>,
+    current_gen: u32,
 }
 
 impl WorstScratch {
     fn new(len: usize) -> Self {
         Self {
             memo: vec![None; len],
+            bounded_entry_chains: vec![None; len],
+            active_count: vec![0; len],
+            active_depth: vec![None; len],
+            visit_gen: vec![0; len],
+            current_gen: 0,
         }
+    }
+
+    fn next_visit_gen(&mut self) -> u32 {
+        self.current_gen = self.current_gen.wrapping_add(1);
+        if self.current_gen == 0 {
+            self.visit_gen.fill(0);
+            self.current_gen = 1;
+        }
+        self.current_gen
     }
 }
 
@@ -7665,5 +7726,352 @@ mod tests {
         assert!(matches!(parsed_sarif, JsonValue::Object(_)));
         assert!(sarif1.contains("RUSTAUTO-STACK-009"));
         assert!(sarif1.contains("RUSTAUTO-STACK-011"));
+    }
+
+    #[test]
+    fn test_bounded_recursion_diamond_dag_linear_time_and_exact_chain() {
+        const DEPTH: usize = 22;
+        const BASE_ADDR: u32 = 0x8000_0000;
+        const FUNC_SIZE: u32 = 12;
+
+        // 1 (rust_main) + 22 * 2 (l{d}_a, l{d}_b) + 1 (rec_leaf) = 46 functions
+        let total_funcs = 1 + DEPTH * 2 + 1;
+        let leaf_idx = total_funcs - 1;
+        let addr_of = |idx: usize| BASE_ADDR + (idx as u32) * FUNC_SIZE;
+
+        let mut names = Vec::with_capacity(total_funcs);
+        names.push("rust_main".to_string());
+        for d in 0..DEPTH {
+            names.push(format!("l{d:02}_a"));
+            names.push(format!("l{d:02}_b"));
+        }
+        names.push("rec_leaf".to_string());
+
+        let mut eb = ElfBuilder::new(EM_TRICORE);
+        for (idx, name) in names.iter().enumerate() {
+            let pc = addr_of(idx);
+            let mut code = Vec::with_capacity(FUNC_SIZE as usize);
+            if idx == 0 {
+                // rust_main -> l00_a, l00_b ; ret
+                code.extend_from_slice(&encode_tricore_call32(pc, addr_of(1)));
+                code.extend_from_slice(&encode_tricore_call32(pc + 4, addr_of(2)));
+                code.extend_from_slice(&[0x00, 0x90, 0x00, 0x90]);
+                eb.add_stack_size(pc, 16);
+            } else if idx == leaf_idx {
+                // rec_leaf -> rec_leaf ; ret
+                code.extend_from_slice(&encode_tricore_call32(pc, addr_of(leaf_idx)));
+                code.extend_from_slice(&[0x00, 0x90, 0x00, 0x90, 0x00, 0x90, 0x00, 0x90]);
+                eb.add_stack_size(pc, 40);
+            } else {
+                let d = (idx - 1) / 2;
+                let is_a = (idx - 1) % 2 == 0;
+                if d + 1 < DEPTH {
+                    let next_a = addr_of(1 + (d + 1) * 2);
+                    let next_b = addr_of(1 + (d + 1) * 2 + 1);
+                    code.extend_from_slice(&encode_tricore_call32(pc, next_a));
+                    code.extend_from_slice(&encode_tricore_call32(pc + 4, next_b));
+                    code.extend_from_slice(&[0x00, 0x90, 0x00, 0x90]);
+                } else {
+                    code.extend_from_slice(&encode_tricore_call32(pc, addr_of(leaf_idx)));
+                    code.extend_from_slice(&[0x00, 0x90, 0x00, 0x90, 0x00, 0x90, 0x00, 0x90]);
+                }
+                eb.add_stack_size(pc, if is_a { 32 } else { 16 });
+            }
+            eb.add_text_section_func(&format!(".text.{name}"), name, pc, &code);
+        }
+
+        let elf = eb.build();
+        let mut recursion_bounds = BTreeMap::new();
+        recursion_bounds.insert("rec_leaf".to_string(), 4);
+        let cfg = AnalyzerConfig {
+            entries: vec!["rust_main".to_string()],
+            recursion_bounds,
+            strict: true,
+            ..AnalyzerConfig::default()
+        };
+
+        let start = std::time::Instant::now();
+        let report = analyze_elf_with_config(&elf, &cfg).unwrap();
+        let elapsed = start.elapsed();
+
+        assert!(report.strict_passed());
+        assert!(report.recursive_sccs.is_empty());
+        assert_eq!(report.entries.len(), 1);
+        let entry = &report.entries[0];
+        assert!(!entry.has_cycle);
+        assert_eq!(entry.worst_stack_bytes, 16 + (DEPTH as u64) * 32 + 4 * 40);
+        // 1 (rust_main->l00_a) + (DEPTH-1) (between levels) + 1 (l21_a->rec_leaf) + 3 (self-calls)
+        assert_eq!(entry.worst_csa_frames, (DEPTH as u64) + 1 + 3);
+
+        let mut expected_chain = Vec::with_capacity(1 + DEPTH + 4);
+        expected_chain.push("rust_main".to_string());
+        for d in 0..DEPTH {
+            expected_chain.push(format!("l{d:02}_a"));
+        }
+        for _ in 0..4 {
+            expected_chain.push("rec_leaf".to_string());
+        }
+        assert_eq!(entry.critical_chain, expected_chain);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "bounded 22-stage diamond DAG should run in linear time, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn test_bounded_mutual_recursion_multiple_entries_no_cache_poisoning() {
+        let mut eb = ElfBuilder::new(EM_TRICORE);
+        eb.text_base = 0x1000;
+        // entry_a (0x1000, 6B): call ping (0x100C) ; ret
+        let mut entry_a_code = encode_tricore_rel24(0x6D, 0x1000, 0x100C).to_vec();
+        entry_a_code.extend_from_slice(&[0x00, 0x90]);
+        let entry_a_addr = eb.add_func("entry_a", &entry_a_code);
+
+        // entry_b (0x1006, 6B): call pong (0x1012) ; ret
+        let mut entry_b_code = encode_tricore_rel24(0x6D, 0x1006, 0x1012).to_vec();
+        entry_b_code.extend_from_slice(&[0x00, 0x90]);
+        let entry_b_addr = eb.add_func("entry_b", &entry_b_code);
+
+        // ping (0x100C, 6B): call pong (0x1012) ; ret
+        let mut ping_code = encode_tricore_rel24(0x6D, 0x100C, 0x1012).to_vec();
+        ping_code.extend_from_slice(&[0x00, 0x90]);
+        let ping_addr = eb.add_func("ping", &ping_code);
+
+        // pong (0x1012, 6B): call ping (0x100C) ; ret
+        let mut pong_code = encode_tricore_rel24(0x6D, 0x1012, 0x100C).to_vec();
+        pong_code.extend_from_slice(&[0x00, 0x90]);
+        let pong_addr = eb.add_func("pong", &pong_code);
+
+        eb.add_stack_size(entry_a_addr, 16);
+        eb.add_stack_size(entry_b_addr, 12);
+        eb.add_stack_size(ping_addr, 40);
+        eb.add_stack_size(pong_addr, 24);
+        let elf = eb.build();
+
+        let mut recursion_bounds = BTreeMap::new();
+        recursion_bounds.insert("ping".to_string(), 2);
+        let cfg = AnalyzerConfig {
+            entries: vec![
+                "entry_a".to_string(),
+                "entry_b".to_string(),
+                "ping".to_string(),
+                "pong".to_string(),
+            ],
+            recursion_bounds,
+            strict: true,
+            ..AnalyzerConfig::default()
+        };
+        let report = analyze_elf_with_config(&elf, &cfg).unwrap();
+        assert!(report.strict_passed());
+        assert!(report.recursive_sccs.is_empty());
+
+        // entry_a -> ping -> pong -> ping -> pong
+        assert_eq!(report.entries[0].entry, "entry_a");
+        assert_eq!(report.entries[0].worst_stack_bytes, 16 + 2 * (40 + 24));
+        assert_eq!(report.entries[0].worst_csa_frames, 4);
+        assert_eq!(
+            report.entries[0].critical_chain,
+            vec!["entry_a", "ping", "pong", "ping", "pong"]
+        );
+
+        // entry_b -> pong -> ping -> pong -> ping -> pong (pong must not be poisoned by entry_a)
+        assert_eq!(report.entries[1].entry, "entry_b");
+        assert_eq!(report.entries[1].worst_stack_bytes, 12 + 3 * 24 + 2 * 40);
+        assert_eq!(report.entries[1].worst_csa_frames, 5);
+        assert_eq!(
+            report.entries[1].critical_chain,
+            vec!["entry_b", "pong", "ping", "pong", "ping", "pong"]
+        );
+
+        // Direct cached root hits for ping and pong
+        assert_eq!(report.entries[2].entry, "ping");
+        assert_eq!(report.entries[2].worst_stack_bytes, 2 * (40 + 24));
+        assert_eq!(report.entries[2].worst_csa_frames, 3);
+        assert_eq!(
+            report.entries[2].critical_chain,
+            vec!["ping", "pong", "ping", "pong"]
+        );
+
+        assert_eq!(report.entries[3].entry, "pong");
+        assert_eq!(report.entries[3].worst_stack_bytes, 3 * 24 + 2 * 40);
+        assert_eq!(report.entries[3].worst_csa_frames, 4);
+        assert_eq!(
+            report.entries[3].critical_chain,
+            vec!["pong", "ping", "pong", "ping", "pong"]
+        );
+    }
+
+    #[test]
+    fn test_chained_bounded_sccs_preserve_exact_costs_and_chains() {
+        const BASE_ADDR: u32 = 0x8000_0000;
+        const FUNC_SIZE: u32 = 12;
+        let addr_of = |idx: usize| BASE_ADDR + (idx as u32) * FUNC_SIZE;
+
+        // 0: root_a -> d1_hi, d1_lo
+        // 1: root_b -> d1_hi (hits cached DAG node above both SCCs)
+        // 2: root_c -> scc1 (hits cached first bounded SCC directly)
+        // 3: d1_hi -> scc1
+        // 4: d1_lo -> scc1
+        // 5: scc1 -> scc1, mid (bounded: 3)
+        // 6: mid -> d2_hi, d2_lo
+        // 7: d2_hi -> scc2
+        // 8: d2_lo -> scc2
+        // 9: scc2 -> scc2, leaf (bounded: 2)
+        // 10: leaf -> ret
+        let names = [
+            "root_a", "root_b", "root_c", "d1_hi", "d1_lo", "scc1", "mid", "d2_hi", "d2_lo",
+            "scc2", "leaf",
+        ];
+        let stacks = [16u64, 20, 8, 32, 12, 40, 24, 28, 10, 36, 14];
+        let edges: &[&[usize]] = &[
+            &[3, 4],
+            &[3],
+            &[5],
+            &[5],
+            &[5],
+            &[5, 6],
+            &[7, 8],
+            &[9],
+            &[9],
+            &[9, 10],
+            &[],
+        ];
+
+        let mut eb = ElfBuilder::new(EM_TRICORE);
+        for (idx, name) in names.iter().enumerate() {
+            let pc = addr_of(idx);
+            let mut code = Vec::with_capacity(FUNC_SIZE as usize);
+            let mut off = 0u32;
+            for &callee in edges[idx] {
+                code.extend_from_slice(&encode_tricore_call32(pc + off, addr_of(callee)));
+                off += 4;
+            }
+            while code.len() < FUNC_SIZE as usize {
+                code.extend_from_slice(&[0x00, 0x90]);
+            }
+            eb.add_stack_size(pc, stacks[idx]);
+            eb.add_text_section_func(&format!(".text.{name}"), name, pc, &code);
+        }
+
+        let elf = eb.build();
+        let mut recursion_bounds = BTreeMap::new();
+        recursion_bounds.insert("scc1".to_string(), 3);
+        recursion_bounds.insert("scc2".to_string(), 2);
+        let cfg = AnalyzerConfig {
+            entries: vec![
+                "root_a".to_string(),
+                "root_b".to_string(),
+                "root_c".to_string(),
+            ],
+            recursion_bounds,
+            strict: true,
+            ..AnalyzerConfig::default()
+        };
+
+        let report = analyze_elf_with_config(&elf, &cfg).unwrap();
+        assert!(report.strict_passed());
+        assert!(report.recursive_sccs.is_empty());
+
+        // scc2 (2x36) + leaf (14) = 86; CSA: scc2->scc2 (1) + scc2->leaf (1) = 2
+        // mid (24) + d2_hi (28) + 86 = 138; CSA: +2 = 4
+        // scc1 (3x40) + 138 = 258; CSA: 2 (self) + 1 (scc1->mid) + 4 = 7
+        // d1_hi (32) + 258 = 290; CSA: +1 = 8
+        let scc1_stack = 3 * 40 + 24 + 28 + 2 * 36 + 14;
+        let scc1_csa = 2 + 1 + 1 + 1 + 1 + 1;
+        assert_eq!(report.entries[0].worst_stack_bytes, 16 + 32 + scc1_stack);
+        assert_eq!(report.entries[0].worst_csa_frames, 2 + scc1_csa);
+        assert_eq!(
+            report.entries[0].critical_chain,
+            vec![
+                "root_a", "d1_hi", "scc1", "scc1", "scc1", "mid", "d2_hi", "scc2", "scc2", "leaf"
+            ]
+        );
+
+        assert_eq!(report.entries[1].worst_stack_bytes, 20 + 32 + scc1_stack);
+        assert_eq!(report.entries[1].worst_csa_frames, 2 + scc1_csa);
+        assert_eq!(
+            report.entries[1].critical_chain,
+            vec![
+                "root_b", "d1_hi", "scc1", "scc1", "scc1", "mid", "d2_hi", "scc2", "scc2", "leaf"
+            ]
+        );
+
+        assert_eq!(report.entries[2].worst_stack_bytes, 8 + scc1_stack);
+        assert_eq!(report.entries[2].worst_csa_frames, 1 + scc1_csa);
+        assert_eq!(
+            report.entries[2].critical_chain,
+            vec![
+                "root_c", "scc1", "scc1", "scc1", "mid", "d2_hi", "scc2", "scc2", "leaf"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_bounded_overflow_error_leaves_scratch_clean_for_subsequent_roots() {
+        let make_func = |name: &str, frame_bytes: u64, callee: &str| FuncInfo {
+            name: name.to_string(),
+            addr: 0,
+            size: 4,
+            frame_bytes,
+            has_stack_size: true,
+            stack_size_source: StackSizeSource::Section,
+            has_svlcx: false,
+            direct_calls: BTreeSet::from([CallEdge {
+                target: callee.to_string(),
+                kind: CallEdgeKind::Call,
+            }]),
+            indirect_calls: 0,
+            indirect_call_sites: Vec::new(),
+            bound_indirect_callees: BTreeSet::new(),
+        };
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(
+            "bad_root".to_string(),
+            make_func("bad_root", 16, "overflow_rec"),
+        );
+        funcs.insert(
+            "overflow_rec".to_string(),
+            make_func("overflow_rec", u64::MAX - 8, "overflow_rec"),
+        );
+        funcs.insert("ok_root".to_string(), make_func("ok_root", 24, "ok_rec"));
+        funcs.insert("ok_rec".to_string(), make_func("ok_rec", 32, "ok_rec"));
+
+        let graph = CallGraph::from_funcs(&funcs);
+        let mut bounds = BTreeMap::new();
+        bounds.insert("overflow_rec".to_string(), 2);
+        bounds.insert("ok_rec".to_string(), 3);
+        let (scc_partition, in_bounded_scc) = graph.compute_scc_partition_with_bounds(&bounds);
+        let rec_ctx = RecursionBoundsCtx::build(&graph, &bounds, in_bounded_scc);
+        let mut memo = vec![None; graph.len()];
+        let mut scratch = WorstScratch::new(graph.len());
+
+        let err = graph
+            .compute_worst_root_bounded(
+                "bad_root",
+                true,
+                &scc_partition,
+                &mut memo,
+                &rec_ctx,
+                &mut scratch,
+            )
+            .unwrap_err();
+        assert!(err.contains("stack usage overflow"));
+        assert!(scratch.active_count.iter().all(|&c| c == 0));
+        assert!(scratch.active_depth.iter().all(Option::is_none));
+
+        let ok = graph
+            .compute_worst_root_bounded(
+                "ok_root",
+                true,
+                &scc_partition,
+                &mut memo,
+                &rec_ctx,
+                &mut scratch,
+            )
+            .unwrap();
+        assert_eq!(ok.stack_bytes, 24 + 3 * 32);
+        assert_eq!(ok.total_csa(), 3);
+        assert_eq!(ok.chain, vec!["ok_root", "ok_rec", "ok_rec", "ok_rec"]);
     }
 }
