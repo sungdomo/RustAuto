@@ -73,6 +73,13 @@ SECTIONS
     KEEP(*(.bmhd_0_copy))
   } > UCB_BMHD0_COPY
 
+  /* Reset entry at PFLASH origin (0x8000_0000) to match default BMHD STAD. */
+  .text._start ORIGIN(PFLASH0) : ALIGN(4)
+  {
+    KEEP(*(.text._start))
+    . = ALIGN(4);
+  } > PFLASH0
+
   .traptab_tc0 : ALIGN(256)
   {
     __TRAPTAB_CPU0 = .;
@@ -149,7 +156,6 @@ SECTIONS
 
   .text : ALIGN(4)
   {
-    KEEP(*(.text._start))
     *(.text .text.*)
     . = ALIGN(4);
   } > PFLASH0

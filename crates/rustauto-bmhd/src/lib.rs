@@ -14,6 +14,10 @@
 //!
 //! # Example
 //!
+//! The `STAD` start address passed to [`Tc3xxBmhd`] / [`Tc4xxBmhd`] must match
+//! the linked ELF entry point (`_start`, placed at `0x8000_0000` by the default
+//! TriCore Flash linker scripts):
+//!
 //! ```no_run
 //! use rustauto_bmhd::{
 //!     Rh850OptionBytes, Tc3xxBmhd, Tc4xxBmhd, BMI_TC3XX_DEFAULT, BMI_TC4XX_DEFAULT,
@@ -116,7 +120,8 @@ pub struct Tc3xxBmhd {
     pub bmi: u16,
     /// Boot Mode Header ID (`0x002`, must be [`BMHD_ID`] = `0xB359`).
     pub bmhdid: u16,
-    /// User code start address (`0x004`, e.g., `0x8000_0000` or `0xA000_0000`).
+    /// User code start address (`0x004`, e.g., `0x8000_0000` or `0xA000_0000`);
+    /// must match the linked ELF entry point (`_start`).
     pub stad: u32,
     /// IEEE 802.3 CRC-32 of `[bmi, bmhdid, stad]` (`0x008`).
     pub crcbmhd: u32,
@@ -241,7 +246,8 @@ pub struct Tc4xxBmhd {
     pub bmi: u16,
     /// Boot Mode Header ID (`0x006`, must be [`BMHD_ID`] = `0xB359`).
     pub bmhdid: u16,
-    /// User code start address (`0x008`, e.g., `0x8000_0000` or `0xA000_0000`).
+    /// User code start address (`0x008`, e.g., `0x8000_0000` or `0xA000_0000`);
+    /// must match the linked ELF entry point (`_start`).
     pub stad: u32,
     /// IEEE 802.3 CRC-32 of `[sal, bmi, bmhdid, stad]` (`0x00C`).
     pub crcbmhd: u32,

@@ -4105,4 +4105,89 @@ printf 'MOCK_OBJ:%s\n' "${includes[*]}" > "${out_file}"
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn silicon_tricore_scaffolds_align_bmhd_stad_with_pflash_start_origin() {
+        let root = temp_dir("silicon_stad_origin");
+        let prefix = make_mock_prefix(&root);
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+
+        // Populate fake prefix with the real generated TC3xx and TC4xx Flash linker scripts.
+        let bsp_share = prefix.join("share/rustauto/bsp");
+        fs::copy(
+            repo_root.join("bsp/tricore-tc3xx/memory.x"),
+            bsp_share.join("tricore-tc3xx/memory.x"),
+        )
+        .unwrap();
+        fs::copy(
+            repo_root.join("bsp/tricore-tc4xx/memory.x"),
+            bsp_share.join("tricore-tc4xx/memory.x"),
+        )
+        .unwrap();
+
+        for (name, target, bsp_subdir, flash_region) in [
+            (
+                "tc3-silicon",
+                "tricore-tc162-unknown-none-eabi",
+                "tricore-tc3xx",
+                "PFLASH0",
+            ),
+            (
+                "tc4-silicon",
+                "tricore-tc18-unknown-none-eabi",
+                "tricore-tc4xx",
+                "PFLASH00",
+            ),
+        ] {
+            let proj_dir = root.join(name);
+            scaffold_project(&CliConfig {
+                project_dir: proj_dir.clone(),
+                package_name: None,
+                target: Some(target.to_string()),
+                template: TemplateKind::NoStd,
+                board: Some(BoardMode::Silicon),
+                cpu: None,
+                prefix: Some(prefix.clone()),
+                allow_missing_prefix: false,
+                rustup_toolchain: Some("rustauto".to_string()),
+                debuggers: DebuggerSelection::none(),
+                vendor_crates: false,
+                force: false,
+            })
+            .unwrap();
+
+            let main_rs = fs::read_to_string(proj_dir.join("src/main.rs")).unwrap();
+            assert!(
+                main_rs.contains("0x8000_0000"),
+                "{name}: expected STAD = 0x8000_0000 in main.rs"
+            );
+
+            let cargo_cfg = fs::read_to_string(proj_dir.join(".cargo/config.toml")).unwrap();
+            let expected_ld_suffix = format!("bsp/{bsp_subdir}/memory.x");
+            assert!(
+                cargo_cfg.contains(&expected_ld_suffix),
+                "{name}: .cargo/config.toml missing {expected_ld_suffix}:\n{cargo_cfg}"
+            );
+
+            let memory_x = fs::read_to_string(bsp_share.join(bsp_subdir).join("memory.x")).unwrap();
+            let start_marker = format!(".text._start ORIGIN({flash_region}) : ALIGN(4)");
+            let start_pos = memory_x
+                .find(&start_marker)
+                .unwrap_or_else(|| panic!("{name}: missing `{start_marker}` in memory.x"));
+            let trap_pos = memory_x
+                .find(".traptab_tc0 : ALIGN(256)")
+                .unwrap_or_else(|| panic!("{name}: missing `.traptab_tc0` in memory.x"));
+            assert!(
+                start_pos < trap_pos,
+                "{name}: .text._start must precede .traptab_tc0 in memory.x"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

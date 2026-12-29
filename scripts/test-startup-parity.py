@@ -488,6 +488,32 @@ def verify_static_contracts(root: Path) -> None:
                 "bsp/tricore-tc3xx/memory.x",
                 "bsp/tricore-tc4xx/memory.x",
             ):
+                if spec["path"] in (
+                    "bsp/tricore-tc3xx/memory.x",
+                    "bsp/tricore-tc4xx/memory.x",
+                ):
+                    start_m = re.search(
+                        r"\.text\._start\s+ORIGIN\s*\(\s*PFLASH0?0\s*\)\s*:\s*ALIGN\s*\(\s*4\s*\)\s*\{([^}]*)\}",
+                        cleaned,
+                        re.S,
+                    )
+                    assert start_m is not None, (
+                        f"{spec['path']}: missing .text._start ORIGIN(PFLASH...) section"
+                    )
+                    assert "KEEP(*(.text._start))" in start_m.group(1), (
+                        f"{spec['path']}: .text._start must KEEP(*(.text._start))"
+                    )
+                    start_pos = start_m.start()
+                    trap_pos = cleaned.find(".traptab_tc0")
+                    int_pos = cleaned.find(".inttab_tc0")
+                    assert 0 <= start_pos < trap_pos < int_pos, (
+                        f"{spec['path']}: .text._start must precede .traptab_tc0 and .inttab_tc0"
+                    )
+                    if "tc4xx" in spec["path"]:
+                        hv_pos = cleaned.find(".hvtab_tc0")
+                        assert int_pos < hv_pos, (
+                            f"{spec['path']}: .inttab_tc0 must precede .hvtab_tc0"
+                        )
                 for region in (
                     "UCB_BMHD0_ORIG",
                     "DSPR1",
@@ -1793,6 +1819,16 @@ _default_exception_handler:
                         assert syms["__TRAPTAB_CPU0"] != syms["_start"], (
                             f"{spec['path']}: __TRAPTAB_CPU0 must not alias _start"
                         )
+                        if spec["path"] in (
+                            "bsp/tricore-tc3xx/memory.x",
+                            "bsp/tricore-tc4xx/memory.x",
+                        ):
+                            assert syms["_start"] == 0x80000000, (
+                                f"{spec['path']}: _start (0x{syms['_start']:08x}) must map to PFLASH origin 0x80000000"
+                            )
+                            assert elf.e_entry == 0x80000000, (
+                                f"{spec['path']}: e_entry (0x{elf.e_entry:08x}) must map to PFLASH origin 0x80000000"
+                            )
                         trap_addrs = {h: syms[h] for h in TRICORE_TRAP_HANDLERS}
                         assert len(set(trap_addrs.values())) == len(TRICORE_TRAP_HANDLERS), (
                             f"{spec['path']}: standard trap class stubs must have unique addresses: {trap_addrs}"

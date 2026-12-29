@@ -70,11 +70,22 @@ fn is_rh850_opbt(start: u32, len: u32) -> bool {
     range_in_window(start, len, RH850_OPBT_WINDOW)
 }
 
+fn tricore_pflash_offset(addr: u32) -> Option<(u32, &'static str)> {
+    if addr_in_window(addr, TRICORE_PFLASH_CACHED) {
+        Some((addr - TRICORE_PFLASH_CACHED.0, "cached"))
+    } else if addr_in_window(addr, TRICORE_PFLASH_UNCACHED) {
+        Some((addr - TRICORE_PFLASH_UNCACHED.0, "uncached"))
+    } else {
+        None
+    }
+}
+
 fn validate_tricore_bmhd_blob(
     label: &str,
     addr: u32,
     blob: &[u8],
     e_flags: u32,
+    e_entry: u32,
     opts: &FlashValidationOptions,
 ) -> Result<bool, String> {
     if blob.len() < BMHD_SIZE {
@@ -143,11 +154,34 @@ fn validate_tricore_bmhd_blob(
             !expected_crc
         ));
     }
-    if !addr_in_window(stad, TRICORE_PFLASH_CACHED)
-        && !addr_in_window(stad, TRICORE_PFLASH_UNCACHED)
-    {
+    let Some((stad_off, stad_alias)) = tricore_pflash_offset(stad) else {
         return Err(format!(
-            "AURIX BMHD {label} at 0x{addr:08x} has start address STAD=0x{stad:08x} outside PFLASH"
+            "AURIX BMHD {label} at 0x{addr:08x} has start address STAD=0x{stad:08x} outside PFLASH \
+             (expected cached 0x{:08x}..0x{:08x} or uncached 0x{:08x}..0x{:08x})",
+            TRICORE_PFLASH_CACHED.0,
+            TRICORE_PFLASH_CACHED.1,
+            TRICORE_PFLASH_UNCACHED.0,
+            TRICORE_PFLASH_UNCACHED.1
+        ));
+    };
+    if stad != e_entry {
+        if let Some((entry_off, entry_alias)) = tricore_pflash_offset(e_entry) {
+            if stad_off == entry_off {
+                return Err(format!(
+                    "AURIX BMHD {label} at 0x{addr:08x} has start address STAD=0x{stad:08x} ({stad_alias} PFLASH), \
+                     which uses a different PFLASH alias than ELF e_entry=0x{e_entry:08x} ({entry_alias} PFLASH, \
+                     same offset +0x{stad_off:x}): update STAD or the linker script PFLASH origin so STAD matches e_entry (_start)"
+                ));
+            }
+            return Err(format!(
+                "AURIX BMHD {label} at 0x{addr:08x} has start address STAD=0x{stad:08x} ({stad_alias} PFLASH), \
+                 which does not match ELF e_entry=0x{e_entry:08x} ({entry_alias} PFLASH): \
+                 update BMHD STAD to 0x{e_entry:08x} or place _start at 0x{stad:08x} in memory.x"
+            ));
+        }
+        return Err(format!(
+            "AURIX BMHD {label} at 0x{addr:08x} has start address STAD=0x{stad:08x} ({stad_alias} PFLASH), \
+             which does not match ELF e_entry=0x{e_entry:08x}"
         ));
     }
 
@@ -210,8 +244,8 @@ fn validate_rh850_opbt_blob(label: &str, addr: u32, blob: &[u8]) -> Result<(), S
 ///    boot-configuration (UCB / OPBT) windows, rejecting RAM-only ELFs.
 /// 3. At least one `PT_LOAD` segment and `e_entry` target executable program Flash.
 /// 4. For TriCore: verifies AURIX BMHD magic (`0xB359`), IEEE 802.3 CRC-32, inverted CRC-32,
-///    `STAD` in PFLASH, `SAL` (TC4xx), and blocks `CONFIRMATION_CONFIRMED` unless
-///    `opts.allow_confirmed_ucb` is set.
+///    `STAD` in PFLASH (cached `0x8000_0000` or uncached `0xA000_0000`) matching `e_entry`, `SAL`
+///    (TC4xx), and blocks `CONFIRMATION_CONFIRMED` unless `opts.allow_confirmed_ucb` is set.
 /// 5. For RH850: verifies presence and validity of RH850 Option Bytes (`.opbt` at `0xFF32_0080`).
 pub fn validate_elf_for_flash(
     elf_bytes: &[u8],
@@ -333,8 +367,14 @@ pub fn validate_elf_for_flash(
                         .checked_add(sz)
                         .and_then(|end| elf_bytes.get(off..end))
                         .ok_or_else(|| format!("BMHD section '{}' extends past EOF", sh.name))?;
-                    let confirmed =
-                        validate_tricore_bmhd_blob(&sh.name, sh.sh_addr, blob, hdr.e_flags, opts)?;
+                    let confirmed = validate_tricore_bmhd_blob(
+                        &sh.name,
+                        sh.sh_addr,
+                        blob,
+                        hdr.e_flags,
+                        hdr.e_entry,
+                        opts,
+                    )?;
                     confirmed_ucb_present |= confirmed;
                     bmhd_blocks_verified += 1;
                     checked_sections = true;
@@ -348,6 +388,7 @@ pub fn validate_elf_for_flash(
                         *addr,
                         payload,
                         hdr.e_flags,
+                        hdr.e_entry,
                         opts,
                     )?;
                     confirmed_ucb_present |= confirmed;
@@ -432,13 +473,17 @@ mod tests {
         s
     }
 
-    fn build_tc3xx_flash_elf(bmhd_orig: &Tc3xxBmhd, bmhd_copy: Option<&Tc3xxBmhd>) -> Vec<u8> {
+    fn build_tc3xx_flash_elf_at(
+        entry: u32,
+        bmhd_orig: &Tc3xxBmhd,
+        bmhd_copy: Option<&Tc3xxBmhd>,
+    ) -> Vec<u8> {
         let orig_bytes = bmhd_orig.to_bytes();
         let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
-        b.entry(0x8000_0000)
+        b.entry(entry)
             .flags(EF_TRICORE_TC162)
             .add_phdr(ProgramHeaderSpec::load_bytes(
-                0x8000_0000,
+                entry,
                 &[0x00, 0x00, 0x00, 0x3c],
             ))
             .add_phdr(ProgramHeaderSpec::load_bytes(
@@ -446,8 +491,8 @@ mod tests {
                 &orig_bytes,
             ));
         b.add_text_section(
-            ".text",
-            0x8000_0000,
+            ".text._start",
+            entry,
             SHF_ALLOC | SHF_EXECINSTR,
             &[0x00, 0x00, 0x00, 0x3c],
         );
@@ -467,13 +512,21 @@ mod tests {
         b.build()
     }
 
-    fn build_tc4xx_flash_elf(bmhd_orig: &Tc4xxBmhd, bmhd_copy: Option<&Tc4xxBmhd>) -> Vec<u8> {
+    fn build_tc3xx_flash_elf(bmhd_orig: &Tc3xxBmhd, bmhd_copy: Option<&Tc3xxBmhd>) -> Vec<u8> {
+        build_tc3xx_flash_elf_at(0x8000_0000, bmhd_orig, bmhd_copy)
+    }
+
+    fn build_tc4xx_flash_elf_at(
+        entry: u32,
+        bmhd_orig: &Tc4xxBmhd,
+        bmhd_copy: Option<&Tc4xxBmhd>,
+    ) -> Vec<u8> {
         let orig_bytes = bmhd_orig.to_bytes();
         let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
-        b.entry(0x8000_0000)
+        b.entry(entry)
             .flags(EF_TRICORE_TC18)
             .add_phdr(ProgramHeaderSpec::load_bytes(
-                0x8000_0000,
+                entry,
                 &[0x00, 0x00, 0x00, 0x3c],
             ))
             .add_phdr(ProgramHeaderSpec::load_bytes(
@@ -481,8 +534,8 @@ mod tests {
                 &orig_bytes,
             ));
         b.add_text_section(
-            ".text",
-            0x8000_0000,
+            ".text._start",
+            entry,
             SHF_ALLOC | SHF_EXECINSTR,
             &[0x00, 0x00, 0x00, 0x3c],
         );
@@ -500,6 +553,10 @@ mod tests {
             ));
         }
         b.build()
+    }
+
+    fn build_tc4xx_flash_elf(bmhd_orig: &Tc4xxBmhd, bmhd_copy: Option<&Tc4xxBmhd>) -> Vec<u8> {
+        build_tc4xx_flash_elf_at(0x8000_0000, bmhd_orig, bmhd_copy)
     }
 
     fn build_rh850_flash_elf(opbt: Option<&Rh850OptionBytes>) -> Vec<u8> {
@@ -546,6 +603,113 @@ mod tests {
         .unwrap();
         assert_eq!(report4.bmhd_blocks_verified, 2);
         assert!(!report4.confirmed_ucb_present);
+    }
+
+    #[test]
+    fn accepts_matching_uncached_pflash_alias_for_tc3xx_and_tc4xx() {
+        let tc3_orig = Tc3xxBmhd::new(BMI_TC3XX_DEFAULT, 0xA000_0000);
+        let tc3_copy = Tc3xxBmhd::new(BMI_TC3XX_DEFAULT, 0xA000_0000);
+        let tc3_elf = build_tc3xx_flash_elf_at(0xA000_0000, &tc3_orig, Some(&tc3_copy));
+        let report3 = validate_elf_for_flash(
+            &tc3_elf,
+            Architecture::TriCore,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report3.entry, 0xA000_0000);
+        assert_eq!(report3.bmhd_blocks_verified, 2);
+
+        let tc4_orig = Tc4xxBmhd::new_orig(BMI_TC4XX_DEFAULT, 0xA000_0000);
+        let tc4_copy = Tc4xxBmhd::new_copy(BMI_TC4XX_DEFAULT, 0xA000_0000);
+        let tc4_elf = build_tc4xx_flash_elf_at(0xA000_0000, &tc4_orig, Some(&tc4_copy));
+        let report4 = validate_elf_for_flash(
+            &tc4_elf,
+            Architecture::TriCore,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report4.entry, 0xA000_0000);
+        assert_eq!(report4.bmhd_blocks_verified, 2);
+    }
+
+    #[test]
+    fn rejects_mismatched_stad_against_elf_entry_and_pflash_aliases() {
+        // 1. STAD=0x8000_0000 while e_entry (_start) was pushed past trap/int tables to 0x8000_4000
+        let tc3_bmhd = Tc3xxBmhd::new(BMI_TC3XX_DEFAULT, 0x8000_0000);
+        let tc3_relocated = build_tc3xx_flash_elf_at(0x8000_4000, &tc3_bmhd, None);
+        let err = validate_elf_for_flash(
+            &tc3_relocated,
+            Architecture::TriCore,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("STAD=0x80000000"), "{err}");
+        assert!(err.contains("e_entry=0x80004000"), "{err}");
+        assert!(err.contains("cached PFLASH"), "{err}");
+
+        // 2. TC4xx STAD pointing at .traptab_tc0 (0x8000_0100) while e_entry is 0x8000_0000
+        let tc4_traptab = Tc4xxBmhd::new_orig(BMI_TC4XX_DEFAULT, 0x8000_0100);
+        let tc4_elf = build_tc4xx_flash_elf_at(0x8000_0000, &tc4_traptab, None);
+        let err = validate_elf_for_flash(
+            &tc4_elf,
+            Architecture::TriCore,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("STAD=0x80000100"), "{err}");
+        assert!(err.contains("e_entry=0x80000000"), "{err}");
+
+        // 3. Cached vs uncached PFLASH alias mismatch (0xA000_0000 vs 0x8000_0000)
+        let tc4_uncached = Tc4xxBmhd::new_orig(BMI_TC4XX_DEFAULT, 0xA000_0000);
+        let tc4_alias_mismatch = build_tc4xx_flash_elf_at(0x8000_0000, &tc4_uncached, None);
+        let err = validate_elf_for_flash(
+            &tc4_alias_mismatch,
+            Architecture::TriCore,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("different PFLASH alias"), "{err}");
+        assert!(err.contains("STAD=0xa0000000 (uncached PFLASH)"), "{err}");
+        assert!(err.contains("e_entry=0x80000000 (cached PFLASH"), "{err}");
+
+        // 4. Reverse alias mismatch: cached STAD vs uncached e_entry
+        let tc3_cached = Tc3xxBmhd::new(BMI_TC3XX_DEFAULT, 0x8000_0000);
+        let tc3_alias_mismatch = build_tc3xx_flash_elf_at(0xA000_0000, &tc3_cached, None);
+        let err = validate_elf_for_flash(
+            &tc3_alias_mismatch,
+            Architecture::TriCore,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("different PFLASH alias"), "{err}");
+        assert!(err.contains("STAD=0x80000000 (cached PFLASH)"), "{err}");
+        assert!(err.contains("e_entry=0xa0000000 (uncached PFLASH"), "{err}");
+
+        // 5. BMHD0_ORIG matches e_entry, but BMHD0_COPY has mismatched STAD
+        let tc4_good_orig = Tc4xxBmhd::new_orig(BMI_TC4XX_DEFAULT, 0x8000_0000);
+        let tc4_bad_copy = Tc4xxBmhd::new_copy(BMI_TC4XX_DEFAULT, 0x8000_0200);
+        let tc4_copy_mismatch =
+            build_tc4xx_flash_elf_at(0x8000_0000, &tc4_good_orig, Some(&tc4_bad_copy));
+        let err = validate_elf_for_flash(
+            &tc4_copy_mismatch,
+            Architecture::TriCore,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains(".bmhd_0_copy"), "{err}");
+        assert!(err.contains("STAD=0x80000200"), "{err}");
+        assert!(err.contains("e_entry=0x80000000"), "{err}");
+
+        // 6. STAD outside PFLASH (DSPR0 address)
+        let tc3_bad_stad = Tc3xxBmhd::new(BMI_TC3XX_DEFAULT, 0x7000_0000);
+        let tc3_bad_stad_elf = build_tc3xx_flash_elf_at(0x8000_0000, &tc3_bad_stad, None);
+        let err = validate_elf_for_flash(
+            &tc3_bad_stad_elf,
+            Architecture::TriCore,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("outside PFLASH"), "{err}");
     }
 
     #[test]
