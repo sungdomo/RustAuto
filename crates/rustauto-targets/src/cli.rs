@@ -78,6 +78,18 @@ impl<'a> ArgParser<'a> {
         Some(ArgToken::Positional(raw))
     }
 
+    /// Return the next raw argument without advancing the parser cursor.
+    pub fn peek(&self) -> Option<&'a str> {
+        self.args.get(self.index).map(String::as_str)
+    }
+
+    /// Consume and return all remaining raw arguments verbatim.
+    pub fn take_rest(&mut self) -> &'a [String] {
+        let rest = &self.args[self.index..];
+        self.index = self.args.len();
+        rest
+    }
+
     /// Consume the value for an option flag, using its inline `=value` if present or the
     /// next raw argument otherwise.
     pub fn take_value(
@@ -385,5 +397,35 @@ mod tests {
             pe.take_toolchain_dir("--toolchain-dir", Some("")),
             Err("empty value for --toolchain-dir (expected <dir>)".to_string())
         );
+    }
+
+    #[test]
+    fn peek_and_take_rest_work_before_and_after_double_dash() {
+        let args = svec(&["--flag", "value", "--", "-tool", "--help"]);
+        let mut p = ArgParser::new(&args);
+
+        assert_eq!(p.peek(), Some("--flag"));
+        assert_eq!(
+            p.next_token(),
+            Some(ArgToken::Flag {
+                name: "--flag",
+                inline_value: None,
+            })
+        );
+        assert_eq!(p.peek(), Some("value"));
+        assert_eq!(p.take_value("--flag", None, None), Ok("value"));
+        assert_eq!(p.peek(), Some("--"));
+
+        let mut before_dd = p.clone();
+        assert_eq!(before_dd.take_rest(), &svec(&["--", "-tool", "--help"])[..]);
+        assert_eq!(before_dd.peek(), None);
+        assert_eq!(before_dd.next_token(), None);
+        assert!(before_dd.take_rest().is_empty());
+
+        assert_eq!(p.next_token(), Some(ArgToken::Positional("-tool")));
+        assert_eq!(p.peek(), Some("--help"));
+        assert_eq!(p.take_rest(), &svec(&["--help"])[..]);
+        assert_eq!(p.peek(), None);
+        assert_eq!(p.next_token(), None);
     }
 }

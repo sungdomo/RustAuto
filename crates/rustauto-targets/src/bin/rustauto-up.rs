@@ -186,6 +186,30 @@ fn take_home_flag<'a>(
     Ok(PathBuf::from(val))
 }
 
+fn take_link_flag<'a>(
+    parser: &mut ArgParser<'a>,
+    inline_value: Option<&'a str>,
+    allow_separate_value: bool,
+) -> Result<String, String> {
+    if let Some(val) = inline_value {
+        if val.trim().is_empty() {
+            return Err("empty value for --link (expected <name>)".to_string());
+        }
+        return Ok(val.to_string());
+    }
+    if allow_separate_value
+        && let Some(next) = parser.peek()
+        && !next.starts_with('-')
+    {
+        let val = parser.take_value("--link", None, Some("<name>"))?;
+        if val.trim().is_empty() {
+            return Err("empty value for --link (expected <name>)".to_string());
+        }
+        return Ok(val.to_string());
+    }
+    Ok("rustauto".to_string())
+}
+
 fn parse_list(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction, String> {
     let mut parser = ArgParser::new(rest);
     while let Some(tok) = parser.next_token() {
@@ -214,58 +238,40 @@ fn parse_list(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction, S
 fn parse_activate(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction, String> {
     let mut version: Option<String> = None;
     let mut link_name: Option<String> = None;
-    let mut idx = 0usize;
+    let mut parser = ArgParser::new(rest);
 
-    while idx < rest.len() {
-        let arg = rest[idx].as_str();
-        if arg == "-h" || arg == "--help" {
-            return Ok(CliAction::Help);
-        }
-        if let Some(val) = arg.strip_prefix("--home=") {
-            if val.trim().is_empty() {
-                return Err("empty value for --home (expected <dir>)".to_string());
+    while let Some(tok) = parser.next_token() {
+        match tok {
+            ArgToken::Flag { name, inline_value } if ArgParser::is_help_flag(name) => {
+                ArgParser::reject_value(name, inline_value)?;
+                return Ok(CliAction::Help);
             }
-            home = Some(PathBuf::from(val));
-            idx += 1;
-            continue;
-        }
-        if arg == "--home" {
-            let Some(val) = rest.get(idx + 1) else {
-                return Err("missing value for --home (expected <dir>)".to_string());
-            };
-            home = Some(PathBuf::from(val));
-            idx += 2;
-            continue;
-        }
-        if let Some(val) = arg.strip_prefix("--link=") {
-            if val.trim().is_empty() {
-                return Err("empty value for --link (expected <name>)".to_string());
+            ArgToken::Flag {
+                name: "--home",
+                inline_value,
+            } => {
+                home = Some(take_home_flag(&mut parser, inline_value)?);
             }
-            link_name = Some(val.to_string());
-            idx += 1;
-            continue;
-        }
-        if arg == "--link" {
-            if let Some(next) = rest.get(idx + 1)
-                && !next.starts_with('-')
-                && version.is_some()
-            {
-                link_name = Some(next.clone());
-                idx += 2;
-            } else {
-                link_name = Some("rustauto".to_string());
-                idx += 1;
+            ArgToken::Flag {
+                name: "--link",
+                inline_value,
+            } => {
+                link_name = Some(take_link_flag(
+                    &mut parser,
+                    inline_value,
+                    version.is_some(),
+                )?);
             }
-            continue;
+            ArgToken::Flag { name, .. } => {
+                return Err(format!("unknown option '{name}' for 'activate'"));
+            }
+            ArgToken::Positional(pos) => {
+                if version.is_some() {
+                    return Err(format!("unexpected extra argument '{pos}' for 'activate'"));
+                }
+                version = Some(pos.to_string());
+            }
         }
-        if arg.starts_with('-') {
-            return Err(format!("unknown option '{arg}' for 'activate'"));
-        }
-        if version.is_some() {
-            return Err(format!("unexpected extra argument '{arg}' for 'activate'"));
-        }
-        version = Some(arg.to_string());
-        idx += 1;
     }
 
     let version = version.ok_or_else(|| "missing required <version> for 'activate'".to_string())?;
@@ -421,65 +427,46 @@ fn parse_which(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction, 
 
 fn parse_run(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction, String> {
     let mut toolchain: Option<String> = None;
-    let mut idx = 0usize;
+    let mut parser = ArgParser::new(rest);
 
-    while idx < rest.len() {
-        let arg = rest[idx].as_str();
-        if arg == "--" {
-            idx += 1;
-            break;
-        }
-        if arg == "-h" || arg == "--help" {
-            return Ok(CliAction::Help);
-        }
-        if let Some(val) = arg.strip_prefix("--home=") {
-            if val.trim().is_empty() {
-                return Err("empty value for --home (expected <dir>)".to_string());
+    while let Some(tok) = parser.next_token() {
+        match tok {
+            ArgToken::Flag { name, inline_value } if ArgParser::is_help_flag(name) => {
+                ArgParser::reject_value(name, inline_value)?;
+                return Ok(CliAction::Help);
             }
-            home = Some(PathBuf::from(val));
-            idx += 1;
-            continue;
-        }
-        if arg == "--home" {
-            let Some(val) = rest.get(idx + 1) else {
-                return Err("missing value for --home (expected <dir>)".to_string());
-            };
-            home = Some(PathBuf::from(val));
-            idx += 2;
-            continue;
-        }
-        if let Some(val) = arg.strip_prefix("--toolchain=") {
-            if val.trim().is_empty() {
-                return Err("empty value for --toolchain (expected <ver>)".to_string());
+            ArgToken::Flag {
+                name: "--home",
+                inline_value,
+            } => {
+                home = Some(take_home_flag(&mut parser, inline_value)?);
             }
-            toolchain = Some(val.to_string());
-            idx += 1;
-            continue;
+            ArgToken::Flag {
+                name: "--toolchain",
+                inline_value,
+            } => {
+                let val = parser.take_value("--toolchain", inline_value, Some("<ver>"))?;
+                if val.trim().is_empty() {
+                    return Err("empty value for --toolchain (expected <ver>)".to_string());
+                }
+                toolchain = Some(val.to_string());
+            }
+            ArgToken::Flag { name, .. } => {
+                return Err(format!("unknown option '{name}' for 'run'"));
+            }
+            ArgToken::Positional(tool) => {
+                let args = parser.take_rest().to_vec();
+                return Ok(CliAction::Run {
+                    home,
+                    toolchain,
+                    tool: tool.to_string(),
+                    args,
+                });
+            }
         }
-        if arg == "--toolchain" {
-            let Some(val) = rest.get(idx + 1) else {
-                return Err("missing value for --toolchain (expected <ver>)".to_string());
-            };
-            toolchain = Some(val.clone());
-            idx += 2;
-            continue;
-        }
-        if arg.starts_with('-') {
-            return Err(format!("unknown option '{arg}' for 'run'"));
-        }
-        break;
     }
 
-    let Some(tool) = rest.get(idx) else {
-        return Err("missing required <tool> for 'run'".to_string());
-    };
-    let tool_args = rest[idx + 1..].to_vec();
-    Ok(CliAction::Run {
-        home,
-        toolchain,
-        tool: tool.clone(),
-        args: tool_args,
-    })
+    Err("missing required <tool> for 'run'".to_string())
 }
 
 fn parse_install(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction, String> {
@@ -487,90 +474,46 @@ fn parse_install(mut home: Option<PathBuf>, rest: &[String]) -> Result<CliAction
     let mut version: Option<String> = None;
     let mut prefix: Option<PathBuf> = None;
     let mut link_name: Option<String> = None;
-    let mut idx = 0usize;
+    let mut parser = ArgParser::new(rest);
 
-    while idx < rest.len() {
-        let arg = rest[idx].as_str();
-        if arg == "-h" || arg == "--help" {
-            return Ok(CliAction::Help);
-        }
-        if let Some(val) = arg.strip_prefix("--home=") {
-            if val.trim().is_empty() {
-                return Err("empty value for --home (expected <dir>)".to_string());
+    while let Some(tok) = parser.next_token() {
+        match tok {
+            ArgToken::Flag { name, inline_value } if ArgParser::is_help_flag(name) => {
+                ArgParser::reject_value(name, inline_value)?;
+                return Ok(CliAction::Help);
             }
-            home = Some(PathBuf::from(val));
-            idx += 1;
-            continue;
-        }
-        if arg == "--home" {
-            let Some(val) = rest.get(idx + 1) else {
-                return Err("missing value for --home (expected <dir>)".to_string());
-            };
-            home = Some(PathBuf::from(val));
-            idx += 2;
-            continue;
-        }
-        if let Some(val) = arg.strip_prefix("--version=") {
-            version = Some(val.to_string());
-            idx += 1;
-            continue;
-        }
-        if arg == "--version" {
-            let Some(val) = rest.get(idx + 1) else {
-                return Err("missing value for --version (expected <ver>)".to_string());
-            };
-            version = Some(val.clone());
-            idx += 2;
-            continue;
-        }
-        if let Some(val) = arg
-            .strip_prefix("--prefix=")
-            .or_else(|| arg.strip_prefix("--toolchain-dir="))
-        {
-            if val.trim().is_empty() {
-                return Err("empty value for --prefix (expected <dir>)".to_string());
+            ArgToken::Flag {
+                name: "--home",
+                inline_value,
+            } => {
+                home = Some(take_home_flag(&mut parser, inline_value)?);
             }
-            prefix = Some(PathBuf::from(val));
-            idx += 1;
-            continue;
-        }
-        if arg == "--prefix" || arg == "--toolchain-dir" {
-            let Some(val) = rest.get(idx + 1) else {
-                return Err(format!("missing value for {arg} (expected <dir>)"));
-            };
-            prefix = Some(PathBuf::from(val));
-            idx += 2;
-            continue;
-        }
-        if let Some(val) = arg.strip_prefix("--link=") {
-            if val.trim().is_empty() {
-                return Err("empty value for --link (expected <name>)".to_string());
+            ArgToken::Flag {
+                name: "--version",
+                inline_value,
+            } => {
+                let val = parser.take_value("--version", inline_value, Some("<ver>"))?;
+                version = Some(val.to_string());
             }
-            link_name = Some(val.to_string());
-            idx += 1;
-            continue;
-        }
-        if arg == "--link" {
-            if let Some(next) = rest.get(idx + 1)
-                && !next.starts_with('-')
-                && source.is_some()
-            {
-                link_name = Some(next.clone());
-                idx += 2;
-            } else {
-                link_name = Some("rustauto".to_string());
-                idx += 1;
+            ArgToken::Flag { name, inline_value } if ArgParser::is_toolchain_dir_flag(name) => {
+                prefix = Some(parser.take_toolchain_dir(name, inline_value)?);
             }
-            continue;
+            ArgToken::Flag {
+                name: "--link",
+                inline_value,
+            } => {
+                link_name = Some(take_link_flag(&mut parser, inline_value, source.is_some())?);
+            }
+            ArgToken::Flag { name, .. } => {
+                return Err(format!("unknown option '{name}' for 'install'"));
+            }
+            ArgToken::Positional(pos) => {
+                if source.is_some() {
+                    return Err(format!("unexpected extra argument '{pos}' for 'install'"));
+                }
+                source = Some(PathBuf::from(pos));
+            }
         }
-        if arg.starts_with('-') {
-            return Err(format!("unknown option '{arg}' for 'install'"));
-        }
-        if source.is_some() {
-            return Err(format!("unexpected extra argument '{arg}' for 'install'"));
-        }
-        source = Some(PathBuf::from(arg));
-        idx += 1;
     }
 
     let source =
@@ -863,5 +806,146 @@ mod tests {
         assert!(parse_cli_args(&svec(&["run"])).is_err());
         assert!(parse_cli_args(&svec(&["install"])).is_err());
         assert!(parse_cli_args(&svec(&["archive", "0.4.0"])).is_err());
+    }
+
+    #[test]
+    fn parses_link_flag_before_and_after_positionals() {
+        assert_eq!(
+            parse_cli_args(&svec(&["activate", "--link", "0.3.0"])),
+            Ok(CliAction::Activate {
+                home: None,
+                version: "0.3.0".to_string(),
+                link_name: Some("rustauto".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&svec(&["activate", "0.3.0", "--link", "custom"])),
+            Ok(CliAction::Activate {
+                home: None,
+                version: "0.3.0".to_string(),
+                link_name: Some("custom".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&svec(&["activate", "--link=custom", "0.3.0"])),
+            Ok(CliAction::Activate {
+                home: None,
+                version: "0.3.0".to_string(),
+                link_name: Some("custom".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&svec(&["activate", "0.3.0", "--link", "--home", "/tmp/ra"])),
+            Ok(CliAction::Activate {
+                home: Some(PathBuf::from("/tmp/ra")),
+                version: "0.3.0".to_string(),
+                link_name: Some("rustauto".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&svec(&["install", "--link", "bundle.tar.gz"])),
+            Ok(CliAction::Install {
+                home: None,
+                source: PathBuf::from("bundle.tar.gz"),
+                version: None,
+                prefix: None,
+                link_name: Some("rustauto".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&svec(&[
+                "install",
+                "bundle.tar.gz",
+                "--link",
+                "custom",
+                "--toolchain-dir",
+                "/opt/ra",
+                "--version",
+                "0.4.0",
+            ])),
+            Ok(CliAction::Install {
+                home: None,
+                source: PathBuf::from("bundle.tar.gz"),
+                version: Some("0.4.0".to_string()),
+                prefix: Some(PathBuf::from("/opt/ra")),
+                link_name: Some("custom".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&svec(&["install", "--link=custom", "bundle.tar.gz"])),
+            Ok(CliAction::Install {
+                home: None,
+                source: PathBuf::from("bundle.tar.gz"),
+                version: None,
+                prefix: None,
+                link_name: Some("custom".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn parses_run_flag_passthrough_and_double_dash() {
+        assert_eq!(
+            parse_cli_args(&svec(&["run", "--", "-tool", "--help"])),
+            Ok(CliAction::Run {
+                home: None,
+                toolchain: None,
+                tool: "-tool".to_string(),
+                args: svec(&["--help"]),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&svec(&["run", "cargo", "--help", "--", "--version"])),
+            Ok(CliAction::Run {
+                home: None,
+                toolchain: None,
+                tool: "cargo".to_string(),
+                args: svec(&["--help", "--", "--version"]),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&svec(&[
+                "run",
+                "--home=/tmp/ra",
+                "--toolchain=0.3.0",
+                "--",
+                "-tool",
+                "--flag",
+            ])),
+            Ok(CliAction::Run {
+                home: Some(PathBuf::from("/tmp/ra")),
+                toolchain: Some("0.3.0".to_string()),
+                tool: "-tool".to_string(),
+                args: svec(&["--flag"]),
+            })
+        );
+        assert!(parse_cli_args(&svec(&["run", "--"])).is_err());
+    }
+
+    #[test]
+    fn rejects_empty_flag_values_and_help_values() {
+        assert!(parse_cli_args(&svec(&["activate", "0.3.0", "--home", ""])).is_err());
+        assert!(parse_cli_args(&svec(&["activate", "0.3.0", "--home="])).is_err());
+        assert!(parse_cli_args(&svec(&["activate", "0.3.0", "--link="])).is_err());
+        assert!(parse_cli_args(&svec(&["activate", "0.3.0", "--link", ""])).is_err());
+        assert!(parse_cli_args(&svec(&["activate", "--help=1"])).is_err());
+
+        assert!(parse_cli_args(&svec(&["run", "--home", "", "cargo"])).is_err());
+        assert!(parse_cli_args(&svec(&["run", "--home=", "cargo"])).is_err());
+        assert!(parse_cli_args(&svec(&["run", "--toolchain", "", "cargo"])).is_err());
+        assert!(parse_cli_args(&svec(&["run", "--toolchain=", "cargo"])).is_err());
+        assert!(parse_cli_args(&svec(&["run", "--help=1"])).is_err());
+
+        assert!(parse_cli_args(&svec(&["install", "bundle.tar.gz", "--home", ""])).is_err());
+        assert!(parse_cli_args(&svec(&["install", "bundle.tar.gz", "--home="])).is_err());
+        assert!(parse_cli_args(&svec(&["install", "bundle.tar.gz", "--prefix", ""])).is_err());
+        assert!(parse_cli_args(&svec(&["install", "bundle.tar.gz", "--prefix="])).is_err());
+        assert!(
+            parse_cli_args(&svec(&["install", "bundle.tar.gz", "--toolchain-dir", ""])).is_err()
+        );
+        assert!(parse_cli_args(&svec(&["install", "bundle.tar.gz", "--toolchain-dir="])).is_err());
+        assert!(parse_cli_args(&svec(&["install", "bundle.tar.gz", "--link="])).is_err());
+        assert!(parse_cli_args(&svec(&["install", "bundle.tar.gz", "--link", ""])).is_err());
+        assert!(parse_cli_args(&svec(&["install", "--help=1"])).is_err());
     }
 }
