@@ -4945,7 +4945,7 @@ section_layout :tc0:linear
         )
         pad = b"\x00" * (shoff - (shstr_off + len(shstr)))
         shdrs = [struct.pack("<IIIIIIIIII", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)]
-        for (sname, sflags), noff in zip(sections, name_offs, strict=True):
+        for (_sname, sflags), noff in zip(sections, name_offs, strict=True):
             shdrs.append(
                 struct.pack("<IIIIIIIIII", noff, 1, sflags, 0, 0, 4, 0, 0, 4, 0)
             )

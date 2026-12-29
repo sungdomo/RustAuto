@@ -512,7 +512,7 @@ class TestCiCacheStamps(unittest.TestCase):
 
             # Compute serial reference manifest digests using raw relative paths.
             expected_groups: dict[str, dict] = {}
-            for spec in cs_mod._group_specs(ws):
+            for spec in cs_mod._group_specs():
                 repo_files = cs_mod._collect_files(ws, spec["repo_inputs"])
                 if spec.get("include_std_rlibs"):
                     repo_files = sorted(set(repo_files) | set(cs_mod._collect_std_sysroot_rlibs(ws)))

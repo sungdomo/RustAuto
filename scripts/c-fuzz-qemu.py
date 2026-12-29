@@ -222,7 +222,7 @@ def gen_program(seed: int) -> str:
         f"  Big24 b = make_big24(sp, p, 0x{rng.getrandbits(32):08x}u);",
         "  for (int i = 0; i < 6; ++i) h = fnv_mix(h, b.d[i]);",
     ])
-    for hi, fname in enumerate(helper_names):
+    for _hi, fname in enumerate(helper_names):
         s_a = rng.getrandbits(32)
         s_b = rng.getrandbits(32)
         s_c = rng.getrandbits(64)
@@ -436,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
 
         dt = time.monotonic() - t0
         if failures:
-            for idx, seed, err in sorted(failures)[:10]:
+            for _idx, _seed, err in sorted(failures)[:10]:
                 print(f"[FAIL] {err}", file=sys.stderr)
             print(
                 f"C differential fuzzer FAILED: {len(failures)}/{args.count} failed "

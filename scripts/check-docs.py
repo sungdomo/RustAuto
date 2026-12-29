@@ -95,10 +95,6 @@ FORBIDDEN_NO_ABI_FLAG = re.compile(
     r"(?:does not provide any ABI-selection CLI option|only parses `-mcpu=`|implements a single[^\n.]{0,40}ELF-EABI)",
     re.IGNORECASE,
 )
-FORBIDDEN_EIGHT_TARGETS = re.compile(
-    r"(?:\b8 Rust targets\b|Supported Rust Targets \(8\))",
-    re.IGNORECASE,
-)
 FORBIDDEN_FOUR_TARGETS = re.compile(
     r"\ball\s+(?:four|4)\s+targets\b",
     re.IGNORECASE,

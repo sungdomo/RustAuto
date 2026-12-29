@@ -32,8 +32,6 @@ DSPR0_RANGE_UPPER: tuple[int, int] = elf32_util.TC4D9_DSPR0_UPPER_RANGE
 DSPR0_RANGE_VENDOR: tuple[int, int] = elf32_util.TC4D9_DSPR0_VENDOR_RANGE
 # Extended Rust std (ram-hil-std.x) DSPR0 window.
 DSPR0_RANGE_STD: tuple[int, int] = elf32_util.TC4D9_DSPR0_STD_RANGE
-# Default alias matching baseline ram-hil.x profile.
-DSPR0_RANGE: tuple[int, int] = DSPR0_RANGE_UPPER
 
 # TC4D9XP Program Flash (cached 0x8000_0000 and uncached 0xA000_0000) & UCB windows.
 TC4D9_PFLASH_RANGES: tuple[tuple[int, int], ...] = (

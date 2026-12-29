@@ -431,7 +431,7 @@ def sync_headers(dst_include: str, force: bool = False) -> int:
     src_include = os.path.join(RUNTIME_DIR, "include")
     src_files: dict[str, str] = {}
     src_dirs: set[str] = {""}
-    for dirpath, dirnames, filenames in os.walk(src_include):
+    for dirpath, _dirnames, filenames in os.walk(src_include):
         rel_dir = os.path.relpath(dirpath, src_include)
         if rel_dir == ".":
             rel_dir = ""
@@ -441,7 +441,7 @@ def sync_headers(dst_include: str, force: bool = False) -> int:
             src_files[rel_file] = os.path.join(dirpath, name)
 
     if os.path.isdir(dst_include):
-        for dirpath, dirnames, filenames in os.walk(dst_include, topdown=False):
+        for dirpath, _dirnames, filenames in os.walk(dst_include, topdown=False):
             rel_dir = os.path.relpath(dirpath, dst_include)
             if rel_dir == ".":
                 rel_dir = ""

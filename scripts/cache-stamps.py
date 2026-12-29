@@ -192,7 +192,7 @@ def _max_mtime_ns(files: list[Path]) -> int:
     return latest
 
 
-def _group_specs(root: Path) -> list[dict]:
+def _group_specs() -> list[dict]:
     """Return ordered dependency groups matching mk/common.mk and mk/build.mk."""
     safety_inputs: list[tuple[str, bool]] = [
         ("Cargo.toml", False),
@@ -362,7 +362,7 @@ def record_manifest(root: Path, *, workers: int | None = None) -> Path:
     file_cache: dict[Path, str] = {}
     groups_data: dict[str, dict] = {}
 
-    collected_groups = _collect_group_files(root, _group_specs(root))
+    collected_groups = _collect_group_files(root, _group_specs())
     all_paths: list[Path] = []
     for _spec, repo_files, upstream_files in collected_groups:
         all_paths.extend(repo_files)
@@ -420,7 +420,7 @@ def restore_timestamps(
     mismatched: list[str] = []
 
     # Collect group files once and compute a base timestamp >= now and >= all tracked input mtimes.
-    collected_groups = _collect_group_files(root, _group_specs(root))
+    collected_groups = _collect_group_files(root, _group_specs())
     max_input_ns = time.time_ns()
     all_paths: list[Path] = []
     for spec, repo_files, upstream_files in collected_groups:
