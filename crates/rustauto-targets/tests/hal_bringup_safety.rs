@@ -1,0 +1,458 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .parent()
+        .expect("repo root")
+        .to_path_buf()
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("rustauto_{prefix}_{pid}_{id}"));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn tricore_clock_and_watchdog_unit_tests_pass_on_host() {
+    let root = repo_root();
+    let clock_path = root.join("crates/rustauto-tricore/src/clock.rs");
+    let endinit_path = root.join("crates/rustauto-tricore/src/endinit.rs");
+    let watchdog_path = root.join("crates/rustauto-tricore/src/watchdog.rs");
+    let bringup_path = root.join("crates/rustauto-tricore/src/bringup.rs");
+
+    let tmp = TempDir::new("tricore_bringup_unit");
+    let harness_src = tmp.path.join("harness.rs");
+    let harness_bin = tmp.path.join("harness_bin");
+
+    let code = format!(
+        r#"
+#![deny(missing_docs)]
+//! Host test harness for rustauto-tricore clock, watchdog, and bringup modules.
+
+/// Host stub for TriCore `dsync`.
+pub fn dsync() {{}}
+
+/// Host stub for TriCore `isync`.
+pub fn isync() {{}}
+
+#[path = {endinit:?}]
+pub mod endinit;
+
+#[path = {clock:?}]
+pub mod clock;
+
+#[path = {watchdog:?}]
+pub mod watchdog;
+
+#[path = {bringup:?}]
+pub mod bringup;
+
+#[cfg(test)]
+mod bringup_tests {{
+    use core::sync::atomic::{{AtomicU32, Ordering}};
+
+    use crate::bringup::{{ClockInitStatus, clock_init_status, record_clock_init_result}};
+    use crate::clock::ClockError;
+
+    static LAST_ERR_CODE: AtomicU32 = AtomicU32::new(0);
+    static FAIL_CALLS: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "C" fn mock_clock_failed(code: u32) {{
+        LAST_ERR_CODE.store(code, Ordering::SeqCst);
+        FAIL_CALLS.fetch_add(1, Ordering::SeqCst);
+    }}
+
+    #[test]
+    fn tricore_clock_error_hook_and_status_tracking() {{
+        assert_eq!(clock_init_status(), ClockInitStatus::NotRun);
+
+        LAST_ERR_CODE.store(0, Ordering::SeqCst);
+        FAIL_CALLS.store(0, Ordering::SeqCst);
+        let ok_status = record_clock_init_result(Ok(()), mock_clock_failed);
+        assert_eq!(ok_status, ClockInitStatus::Ok);
+        assert_eq!(clock_init_status(), ClockInitStatus::Ok);
+        assert_eq!(FAIL_CALLS.load(Ordering::SeqCst), 0);
+
+        let inv_status =
+            record_clock_init_result(Err(ClockError::InvalidDivider), mock_clock_failed);
+        assert_eq!(inv_status, ClockInitStatus::InvalidDivider);
+        assert_eq!(clock_init_status(), ClockInitStatus::InvalidDivider);
+        assert_eq!(
+            LAST_ERR_CODE.load(Ordering::SeqCst),
+            ClockInitStatus::InvalidDivider.as_code()
+        );
+        assert_eq!(FAIL_CALLS.load(Ordering::SeqCst), 1);
+
+        let lock_status =
+            record_clock_init_result(Err(ClockError::LockTimeout), mock_clock_failed);
+        assert_eq!(lock_status, ClockInitStatus::LockTimeout);
+        assert_eq!(clock_init_status(), ClockInitStatus::LockTimeout);
+        assert_eq!(
+            LAST_ERR_CODE.load(Ordering::SeqCst),
+            ClockInitStatus::LockTimeout.as_code()
+        );
+        assert_eq!(FAIL_CALLS.load(Ordering::SeqCst), 2);
+
+        let busy_status =
+            record_clock_init_result(Err(ClockError::CcuBusyTimeout), mock_clock_failed);
+        assert_eq!(busy_status, ClockInitStatus::CcuBusyTimeout);
+        assert_eq!(clock_init_status(), ClockInitStatus::CcuBusyTimeout);
+        assert_eq!(
+            LAST_ERR_CODE.load(Ordering::SeqCst),
+            ClockInitStatus::CcuBusyTimeout.as_code()
+        );
+        assert_eq!(FAIL_CALLS.load(Ordering::SeqCst), 3);
+    }}
+}}
+"#,
+        endinit = endinit_path.display().to_string(),
+        clock = clock_path.display().to_string(),
+        watchdog = watchdog_path.display().to_string(),
+        bringup = bringup_path.display().to_string(),
+    );
+    fs::write(&harness_src, code).expect("write TriCore harness");
+
+    let compile = Command::new("rustc")
+        .args(["--edition=2024", "--test", "-D", "warnings"])
+        .arg(&harness_src)
+        .arg("-o")
+        .arg(&harness_bin)
+        .output()
+        .expect("compile TriCore bringup harness");
+    assert!(
+        compile.status.success(),
+        "TriCore bringup unit test compilation failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let run = Command::new(&harness_bin)
+        .output()
+        .expect("run TriCore bringup unit tests");
+    assert!(
+        run.status.success(),
+        "TriCore bringup unit tests failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn rh850_clock_error_hook_and_status_tracking_pass_on_host() {
+    let root = repo_root();
+    let clock_path = root.join("crates/rustauto-rh850/src/clock.rs");
+    let watchdog_path = root.join("crates/rustauto-rh850/src/watchdog.rs");
+    let bringup_path = root.join("crates/rustauto-rh850/src/bringup.rs");
+
+    let tmp = TempDir::new("rh850_bringup_unit");
+    let harness_src = tmp.path.join("harness.rs");
+    let harness_bin = tmp.path.join("harness_bin");
+
+    let code = format!(
+        r#"
+#![deny(missing_docs)]
+//! Host test harness for rustauto-rh850 clock and bringup modules.
+
+/// Host stub for RH850 `syncm`.
+pub fn syncm() {{}}
+
+/// Host stub for RH850 `syncp`.
+pub fn syncp() {{}}
+
+#[path = {clock:?}]
+pub mod clock;
+
+#[path = {watchdog:?}]
+pub mod watchdog;
+
+#[path = {bringup:?}]
+pub mod bringup;
+
+#[cfg(test)]
+mod bringup_tests {{
+    use core::sync::atomic::{{AtomicU32, Ordering}};
+
+    use crate::bringup::{{ClockInitStatus, clock_init_status, record_clock_init_result}};
+    use crate::clock::ClockError;
+
+    static LAST_ERR_CODE: AtomicU32 = AtomicU32::new(0);
+    static FAIL_CALLS: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "C" fn mock_clock_failed(code: u32) {{
+        LAST_ERR_CODE.store(code, Ordering::SeqCst);
+        FAIL_CALLS.fetch_add(1, Ordering::SeqCst);
+    }}
+
+    #[test]
+    fn rh850_clock_error_hook_and_status_tracking() {{
+        assert_eq!(clock_init_status(), ClockInitStatus::NotRun);
+
+        let ok_status = record_clock_init_result(Ok(()), mock_clock_failed);
+        assert_eq!(ok_status, ClockInitStatus::Ok);
+        assert_eq!(clock_init_status(), ClockInitStatus::Ok);
+        assert_eq!(FAIL_CALLS.load(Ordering::SeqCst), 0);
+
+        for (err, expected, calls) in [
+            (ClockError::MoscTimeout, ClockInitStatus::MoscTimeout, 1),
+            (ClockError::PllTimeout, ClockInitStatus::PllTimeout, 2),
+            (
+                ClockError::ClockSwitchTimeout,
+                ClockInitStatus::ClockSwitchTimeout,
+                3,
+            ),
+        ] {{
+            let status = record_clock_init_result(Err(err), mock_clock_failed);
+            assert_eq!(status, expected);
+            assert_eq!(clock_init_status(), expected);
+            assert_eq!(LAST_ERR_CODE.load(Ordering::SeqCst), expected.as_code());
+            assert_eq!(FAIL_CALLS.load(Ordering::SeqCst), calls);
+        }}
+    }}
+}}
+"#,
+        clock = clock_path.display().to_string(),
+        watchdog = watchdog_path.display().to_string(),
+        bringup = bringup_path.display().to_string(),
+    );
+    fs::write(&harness_src, code).expect("write RH850 harness");
+
+    let compile = Command::new("rustc")
+        .args(["--edition=2024", "--test", "-D", "warnings"])
+        .arg(&harness_src)
+        .arg("-o")
+        .arg(&harness_bin)
+        .output()
+        .expect("compile RH850 bringup harness");
+    assert!(
+        compile.status.success(),
+        "RH850 bringup unit test compilation failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let run = Command::new(&harness_bin)
+        .output()
+        .expect("run RH850 bringup unit tests");
+    assert!(
+        run.status.success(),
+        "RH850 bringup unit tests failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn tricore_and_rh850_bringup_features_compile_nostd_without_warnings() {
+    let root = repo_root();
+    let tmp = TempDir::new("bringup_nostd");
+
+    // Verify TriCore bringup compiles under #![no_std] with all bringup-* features enabled.
+    let tc_src = tmp.path.join("tc_nostd.rs");
+    let tc_out = tmp.path.join("libtc_nostd.rlib");
+    let tc_code = format!(
+        r#"
+#![no_std]
+#![deny(missing_docs)]
+//! TriCore bring-up no_std compile check.
+
+/// Stub dsync.
+pub fn dsync() {{}}
+
+/// Stub isync.
+pub fn isync() {{}}
+
+#[path = {endinit:?}]
+pub mod endinit;
+
+#[path = {clock:?}]
+pub mod clock;
+
+#[path = {watchdog:?}]
+pub mod watchdog;
+
+#[path = {smp:?}]
+pub mod smp;
+
+#[path = {bringup:?}]
+pub mod bringup;
+"#,
+        endinit = root
+            .join("crates/rustauto-tricore/src/endinit.rs")
+            .display()
+            .to_string(),
+        clock = root
+            .join("crates/rustauto-tricore/src/clock.rs")
+            .display()
+            .to_string(),
+        watchdog = root
+            .join("crates/rustauto-tricore/src/watchdog.rs")
+            .display()
+            .to_string(),
+        smp = root
+            .join("crates/rustauto-tricore/src/smp.rs")
+            .display()
+            .to_string(),
+        bringup = root
+            .join("crates/rustauto-tricore/src/bringup.rs")
+            .display()
+            .to_string(),
+    );
+    fs::write(&tc_src, tc_code).expect("write TriCore no_std check");
+
+    for extra_cfgs in [
+        vec![],
+        vec![
+            "--cfg",
+            r#"feature="bringup-disable-watchdog""#,
+            "--cfg",
+            r#"feature="bringup-clock-default""#,
+            "--cfg",
+            r#"feature="bringup-release-all-cores""#,
+        ],
+    ] {
+        let mut cmd = Command::new("rustc");
+        cmd.args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "-D",
+            "warnings",
+            "--check-cfg",
+            "cfg(test)",
+            "--check-cfg",
+            r#"cfg(feature, values("bringup-disable-watchdog", "bringup-clock-default", "bringup-release-cpu1", "bringup-release-all-cores"))"#,
+            "--check-cfg",
+            r#"cfg(target_feature, values("tc18"))"#,
+        ]);
+        cmd.args(&extra_cfgs);
+        let out = cmd
+            .arg(&tc_src)
+            .arg("-o")
+            .arg(&tc_out)
+            .output()
+            .expect("compile TriCore no_std");
+        assert!(
+            out.status.success(),
+            "TriCore no_std compile failed ({extra_cfgs:?}):\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Verify RH850 bringup compiles under #![no_std] with and without bringup-* features.
+    let rh_src = tmp.path.join("rh_nostd.rs");
+    let rh_out = tmp.path.join("librh_nostd.rlib");
+    let rh_code = format!(
+        r#"
+#![no_std]
+#![deny(missing_docs)]
+//! RH850 bring-up no_std compile check.
+
+/// Stub syncm.
+pub fn syncm() {{}}
+
+/// Stub syncp.
+pub fn syncp() {{}}
+
+/// Stub system register IDs.
+pub mod sr {{
+    /// Packed IDs.
+    pub mod id {{
+        /// PEID descriptor.
+        pub const PEID: u16 = 0x0200;
+    }}
+}}
+
+/// Stub read_sr.
+///
+/// # Safety
+/// Stub for host compilation.
+pub unsafe fn read_sr<const REG: u16>() -> u32 {{
+    0
+}}
+
+#[path = {clock:?}]
+pub mod clock;
+
+#[path = {watchdog:?}]
+pub mod watchdog;
+
+#[path = {smp:?}]
+pub mod smp;
+
+#[path = {bringup:?}]
+pub mod bringup;
+"#,
+        clock = root
+            .join("crates/rustauto-rh850/src/clock.rs")
+            .display()
+            .to_string(),
+        watchdog = root
+            .join("crates/rustauto-rh850/src/watchdog.rs")
+            .display()
+            .to_string(),
+        smp = root
+            .join("crates/rustauto-rh850/src/smp.rs")
+            .display()
+            .to_string(),
+        bringup = root
+            .join("crates/rustauto-rh850/src/bringup.rs")
+            .display()
+            .to_string(),
+    );
+    fs::write(&rh_src, rh_code).expect("write RH850 no_std check");
+
+    for extra_cfgs in [
+        vec![],
+        vec![
+            "--cfg",
+            r#"feature="bringup-watchdog""#,
+            "--cfg",
+            r#"feature="bringup-clock-default""#,
+            "--cfg",
+            r#"feature="bringup-release-all-pes""#,
+        ],
+    ] {
+        let mut cmd = Command::new("rustc");
+        cmd.args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "-D",
+            "warnings",
+            "--check-cfg",
+            "cfg(test)",
+            "--check-cfg",
+            r#"cfg(feature, values("bringup-watchdog", "bringup-clock-default", "bringup-release-pe1", "bringup-release-all-pes"))"#,
+        ]);
+        cmd.args(&extra_cfgs);
+        let out = cmd
+            .arg(&rh_src)
+            .arg("-o")
+            .arg(&rh_out)
+            .output()
+            .expect("compile RH850 no_std");
+        assert!(
+            out.status.success(),
+            "RH850 no_std compile failed ({extra_cfgs:?}):\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

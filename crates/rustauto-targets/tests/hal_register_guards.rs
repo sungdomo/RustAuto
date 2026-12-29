@@ -85,7 +85,7 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
              #[inline(always)] pub fn isync() {}\n\
              pub mod clock;\n\
              pub mod endinit;\n\
-             mod bringup;\n",
+             pub mod bringup;\n",
         )
         .expect("write tc lib.rs");
 
@@ -97,6 +97,8 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
                 "--crate-type=lib",
                 "--cfg",
                 "feature=\"bringup-clock-default\"",
+                "--check-cfg",
+                "cfg(test)",
                 "--check-cfg",
                 "cfg(feature, values(\"bringup-clock-default\", \"bringup-disable-watchdog\", \"bringup-release-cpu1\", \"bringup-release-all-cores\"))",
                 "--check-cfg",
@@ -123,6 +125,8 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
                     "--crate-type=lib",
                     "--cfg",
                     "feature=\"bringup-clock-default\"",
+                    "--check-cfg",
+                    "cfg(test)",
                     "--check-cfg",
                     "cfg(feature, values(\"bringup-clock-default\", \"bringup-disable-watchdog\", \"bringup-release-cpu1\", \"bringup-release-all-cores\"))",
                     "--check-cfg",
@@ -204,7 +208,7 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
              /// Mock syncp.\n\
              #[inline(always)] pub fn syncp() {}\n\
              pub mod clock;\n\
-             mod bringup;\n",
+             pub mod bringup;\n",
         )
         .expect("write rh lib.rs");
 
@@ -216,6 +220,8 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
                 "--crate-type=lib",
                 "--cfg",
                 "feature=\"bringup-clock-default\"",
+                "--check-cfg",
+                "cfg(test)",
                 "--check-cfg",
                 "cfg(feature, values(\"bringup-clock-default\", \"bringup-watchdog\", \"bringup-release-pe1\", \"bringup-release-all-pes\"))",
                 "-D",
@@ -240,6 +246,8 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
                     "--crate-type=lib",
                     "--cfg",
                     "feature=\"bringup-clock-default\"",
+                    "--check-cfg",
+                    "cfg(test)",
                     "--check-cfg",
                     "cfg(feature, values(\"bringup-clock-default\", \"bringup-watchdog\", \"bringup-release-pe1\", \"bringup-release-all-pes\"))",
                     "-D",
@@ -432,8 +440,9 @@ fn main() {
         self, ProtConfigGuard, ProtState, SMM_PROTSE, read_state, with_prot_config,
     };
     use clock::tc3xx::{
-        CCUCON0_CLKSEL_PLL0, CCUCON0_LCK_MASK, CCUCON0_UP_MASK, SCU_CCUCON0, SCU_SYSPLLSTAT,
-        SYSPLLSTAT_LOCK_MASK, configure_sys_pll,
+        CCUCON0_CLKSEL_PLL0, CCUCON0_LCK_MASK, CCUCON0_UP_MASK, PERPLLSTAT_LOCK_MASK, SCU_CCUCON0,
+        SCU_PERPLLSTAT, SCU_SYSPLLSTAT, SYSPLLSTAT_K2RDY_MASK, SYSPLLSTAT_LOCK_MASK,
+        configure_sys_pll,
     };
     use clock::{ClockError, PllConfig};
 
@@ -548,16 +557,16 @@ fn main() {
     unsafe { write_endinit(stuck_addr, false) };
     assert_eq!(mock_mmio::read_count(stuck_addr), DEFAULT_TIMEOUT_LOOPS + 2);
 
-    // 5. tc3xx::configure_sys_pll returns Err(ClockError::LockTimeout) and skips writing
-    //    SCU_CCUCON0 when CCUCON0_LCK_MASK stays set, while re-locking Safety ENDINIT.
+    // 5. tc3xx::configure_sys_pll returns Err(ClockError::CcuBusyTimeout) and skips writing
+    //    SCU_CCUCON0 when CCUCON0_LCK_MASK stays set, while keeping Safety ENDINIT locked.
     mock_mmio::reset();
     mock_mmio::set(SCU_WDTSCON0, WDTCON0_ENDINIT_MASK);
-    mock_mmio::set(SCU_SYSPLLSTAT, SYSPLLSTAT_LOCK_MASK);
+    mock_mmio::set(SCU_SYSPLLSTAT, SYSPLLSTAT_LOCK_MASK | SYSPLLSTAT_K2RDY_MASK);
     let initial_ccu0 = CCUCON0_LCK_MASK | 0x0000_0123;
     mock_mmio::set(SCU_CCUCON0, initial_ccu0);
-    let cfg = PllConfig::new(2, 60, 2, 10);
+    let cfg = PllConfig::new(2, 60, 2, 10).with_k2_ramp(2, 0);
     let pll_res = unsafe { configure_sys_pll(&cfg) };
-    assert_eq!(pll_res, Err(ClockError::LockTimeout));
+    assert_eq!(pll_res, Err(ClockError::CcuBusyTimeout));
     assert_eq!(
         mock_mmio::write_count(SCU_CCUCON0),
         0,
@@ -573,15 +582,15 @@ fn main() {
     // Happy path: CCUCON0_LCK_MASK clears after 3 reads -> writes SCU_CCUCON0 and returns Ok.
     mock_mmio::reset();
     mock_mmio::set(SCU_WDTSCON0, WDTCON0_ENDINIT_MASK);
-    mock_mmio::set(SCU_SYSPLLSTAT, SYSPLLSTAT_LOCK_MASK);
+    mock_mmio::set(SCU_SYSPLLSTAT, SYSPLLSTAT_LOCK_MASK | SYSPLLSTAT_K2RDY_MASK);
     mock_mmio::set(SCU_CCUCON0, CCUCON0_LCK_MASK | 0x0000_0123);
     mock_mmio::set_transition_after_reads(SCU_CCUCON0, 3, 0x0000_0123);
     let pll_ok = unsafe { configure_sys_pll(&cfg) };
     assert_eq!(pll_ok, Ok(()));
-    assert_eq!(mock_mmio::write_count(SCU_CCUCON0), 1);
+    assert_eq!(mock_mmio::write_count(SCU_CCUCON0), 2);
     assert_eq!(
         mock_mmio::get(SCU_CCUCON0),
-        0x0000_0123 | CCUCON0_CLKSEL_PLL0 | CCUCON0_UP_MASK
+        cfg.bus_dividers.encode_ccucon0_dividers() | CCUCON0_CLKSEL_PLL0 | CCUCON0_UP_MASK
     );
     assert_eq!(mock_mmio::get(SCU_WDTSCON0) & WDTCON0_ENDINIT_MASK, 1);
 
@@ -603,7 +612,8 @@ fn main() {
     // And does not call _rustauto_clock_init_failed on success.
     mock_mmio::reset();
     mock_mmio::set(SCU_WDTSCON0, WDTCON0_ENDINIT_MASK);
-    mock_mmio::set(SCU_SYSPLLSTAT, SYSPLLSTAT_LOCK_MASK);
+    mock_mmio::set(SCU_SYSPLLSTAT, SYSPLLSTAT_LOCK_MASK | SYSPLLSTAT_K2RDY_MASK);
+    mock_mmio::set(SCU_PERPLLSTAT, PERPLLSTAT_LOCK_MASK);
     mock_mmio::set(SCU_CCUCON0, 0);
     CLOCK_FAIL_CALLS.store(0, Ordering::SeqCst);
     unsafe { bringup::_rustauto_clock_init() };
@@ -709,7 +719,10 @@ pub extern "C" fn _rustauto_clock_init_failed(error_code: u32) {
 
 fn main() {
     use clock::ClockError;
-    use clock::tc4xx::{CLOCK_SYSPLLSTAT, SYSPLLSTAT_LOCK_MASK};
+    use clock::tc4xx::{
+        CLOCK_PERPLLSTAT, CLOCK_SYSPLLSTAT, PERPLLSTAT_LOCK_MASK, SYSPLLSTAT_K2RDY_MASK,
+        SYSPLLSTAT_LOCK_MASK,
+    };
 
     // Unlocked PLL triggers _rustauto_clock_init_failed(LockTimeout).
     mock_mmio::reset();
@@ -722,7 +735,8 @@ fn main() {
 
     // Locked PLL succeeds without invoking _rustauto_clock_init_failed.
     mock_mmio::reset();
-    mock_mmio::set(CLOCK_SYSPLLSTAT, SYSPLLSTAT_LOCK_MASK);
+    mock_mmio::set(CLOCK_SYSPLLSTAT, SYSPLLSTAT_LOCK_MASK | SYSPLLSTAT_K2RDY_MASK);
+    mock_mmio::set(CLOCK_PERPLLSTAT, PERPLLSTAT_LOCK_MASK);
     CLOCK_FAIL_CALLS.store(0, Ordering::SeqCst);
     unsafe { bringup::_rustauto_clock_init() };
     assert_eq!(CLOCK_FAIL_CALLS.load(Ordering::SeqCst), 0);

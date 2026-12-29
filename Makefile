@@ -128,6 +128,8 @@ test-c-runtime-host: ## Build and run host C runtime allocator and RTT console t
 	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-Dmalloc=ra_malloc -Dcalloc=ra_calloc -Drealloc=ra_realloc -Dfree=ra_free \
 		-Dqsort=ra_qsort -Dbsearch=ra_bsearch -Dstrtol=ra_strtol -Dstrtoul=ra_strtoul \
+		-Dstrtoll=ra_strtoll -Dstrtoull=ra_strtoull -Dstrtod=ra_strtod -Dstrtof=ra_strtof \
+		-Drand=ra_rand -Dsrand=ra_srand -Datoll=ra_atoll -Datof=ra_atof \
 		-Datoi=ra_atoi -Datol=ra_atol -Dabs=ra_abs -Dlabs=ra_labs -Dllabs=ra_llabs \
 		-Ddiv=ra_div -Dldiv=ra_ldiv -Dlldiv=ra_lldiv \
 		-c runtime/c/src/stdlib.c -o build/c-runtime-host/stdlib.o
@@ -138,6 +140,8 @@ test-c-runtime-host: ## Build and run host C runtime allocator and RTT console t
 	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-Dvsnprintf=ra_vsnprintf -Dsnprintf=ra_snprintf -Dvsprintf=ra_vsprintf -Dsprintf=ra_sprintf \
 		-Dvprintf=ra_vprintf -Dprintf=ra_printf -Dputchar=ra_putchar -Dputs=ra_puts \
+		-Dgetchar=ra_getchar -Dfgets=ra_fgets -Dstdin=ra_stdin \
+		-Dvsscanf=ra_vsscanf -Dsscanf=ra_sscanf \
 		-c runtime/c/src/stdio.c -o build/c-runtime-host/stdio.o
 	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-Dabort=ra_abort -Dexit=ra_exit -D_Exit=ra__Exit -Datexit=ra_atexit \
@@ -154,6 +158,8 @@ test-c-runtime-host: ## Build and run host C runtime allocator and RTT console t
 		-DRUSTAUTO_LOCK_TEST_HOOKS \
 		-Dmalloc=ra_malloc -Dcalloc=ra_calloc -Drealloc=ra_realloc -Dfree=ra_free \
 		-Dqsort=ra_qsort -Dbsearch=ra_bsearch -Dstrtol=ra_strtol -Dstrtoul=ra_strtoul \
+		-Dstrtoll=ra_strtoll -Dstrtoull=ra_strtoull -Dstrtod=ra_strtod -Dstrtof=ra_strtof \
+		-Drand=ra_rand -Dsrand=ra_srand -Datoll=ra_atoll -Datof=ra_atof \
 		-Datoi=ra_atoi -Datol=ra_atol -Dabs=ra_abs -Dlabs=ra_labs -Dllabs=ra_llabs \
 		-Ddiv=ra_div -Dldiv=ra_ldiv -Dlldiv=ra_lldiv \
 		-c runtime/c/src/stdlib.c -o build/c-runtime-host/stdlib_irqhook.o
@@ -161,6 +167,8 @@ test-c-runtime-host: ## Build and run host C runtime allocator and RTT console t
 		-DRUSTAUTO_LOCK_TEST_HOOKS \
 		-Dvsnprintf=ra_vsnprintf -Dsnprintf=ra_snprintf -Dvsprintf=ra_vsprintf -Dsprintf=ra_sprintf \
 		-Dvprintf=ra_vprintf -Dprintf=ra_printf -Dputchar=ra_putchar -Dputs=ra_puts \
+		-Dgetchar=ra_getchar -Dfgets=ra_fgets -Dstdin=ra_stdin \
+		-Dvsscanf=ra_vsscanf -Dsscanf=ra_sscanf \
 		-c runtime/c/src/stdio.c -o build/c-runtime-host/stdio_irqhook.o
 	$(HOST_CXX) -std=c++17 -O2 -ffreestanding -fno-builtin -fno-exceptions -frtti -nostdlibinc \
 		-I runtime/c/include/c++/v1 -I runtime/c/include -I runtime/c/src -Wall -Werror \
@@ -183,6 +191,12 @@ test-c-runtime-host: ## Build and run host C runtime allocator and RTT console t
 		-I runtime/c/include/c++/v1 -I runtime/c/include -Wall -Werror \
 		tests/runtime/std_function_copy_test.cpp -o build/c-runtime-host/std_function_copy_test
 	build/c-runtime-host/std_function_copy_test
+	$(HOST_CXX) -std=c++17 -O2 -fno-exceptions -fno-rtti -nostdinc++ -nostdlibinc \
+		-I runtime/c/include/c++/v1 -I runtime/c/include -Wall -Werror \
+		tests/runtime/std_sort_test.cpp -o build/c-runtime-host/std_sort_test
+	build/c-runtime-host/std_sort_test
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_qsort_test.c build/c-runtime-host/stdlib.o -o build/c-runtime-host/stdlib_qsort_test
+	build/c-runtime-host/stdlib_qsort_test
 	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_strtol_test.c build/c-runtime-host/stdlib.o -o build/c-runtime-host/stdlib_strtol_test
 	build/c-runtime-host/stdlib_strtol_test
 	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdio_fmt_edge_test.c build/c-runtime-host/stdio.o -lm -o build/c-runtime-host/stdio_fmt_edge_test
@@ -190,10 +204,79 @@ test-c-runtime-host: ## Build and run host C runtime allocator and RTT console t
 	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-Dfmod=ra_fmod -Dfmodf=ra_fmodf -Dtrunc=ra_trunc -Dtruncf=ra_truncf \
 		-Dfabs=ra_fabs -Dfabsf=ra_fabsf -Dcopysign=ra_copysign -Dcopysignf=ra_copysignf \
-		-Dldexp=ra_ldexp -Dldexpf=ra_ldexpf \
+		-Dldexp=ra_ldexp -Dldexpf=ra_ldexpf -Dfrexp=ra_frexp -Dfrexpf=ra_frexpf \
+		-Dfloor=ra_floor -Dfloorf=ra_floorf -Dceil=ra_ceil -Dceilf=ra_ceilf \
+		-Dround=ra_round -Droundf=ra_roundf -Dfmin=ra_fmin -Dfminf=ra_fminf \
+		-Dfmax=ra_fmax -Dfmaxf=ra_fmaxf -Dfma=ra_fma -Dfmaf=ra_fmaf \
+		-Dsqrt=ra_sqrt -Dsqrtf=ra_sqrtf -Dexp=ra_exp -Dexpf=ra_expf \
+		-Dexp2=ra_exp2 -Dexp2f=ra_exp2f -Dlog=ra_log -Dlogf=ra_logf \
+		-Dlog2=ra_log2 -Dlog2f=ra_log2f -Dlog10=ra_log10 -Dlog10f=ra_log10f \
+		-Dpow=ra_pow -Dpowf=ra_powf -Dhypot=ra_hypot -Dhypotf=ra_hypotf \
+		-Dmodf=ra_modf -Dmodff=ra_modff -Dsin=ra_sin -Dsinf=ra_sinf \
+		-Dcos=ra_cos -Dcosf=ra_cosf -Dtan=ra_tan -Dtanf=ra_tanf \
+		-Dasin=ra_asin -Dasinf=ra_asinf -Dacos=ra_acos -Dacosf=ra_acosf \
+		-Datan=ra_atan -Datanf=ra_atanf -Datan2=ra_atan2 -Datan2f=ra_atan2f \
+		-Dsinh=ra_sinh -Dsinhf=ra_sinhf -Dcosh=ra_cosh -Dcoshf=ra_coshf \
+		-Dtanh=ra_tanh -Dtanhf=ra_tanhf \
 		-c runtime/c/src/math.c -o build/c-runtime-host/math.o
 	$(HOST_CC) -O2 -Wall -Werror tests/runtime/math_fmod_test.c build/c-runtime-host/math.o -lm -o build/c-runtime-host/math_fmod_test
 	build/c-runtime-host/math_fmod_test
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/math_expanded_test.c build/c-runtime-host/math.o -lm -o build/c-runtime-host/math_expanded_test
+	build/c-runtime-host/math_expanded_test
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_expanded_test.c build/c-runtime-host/stdlib.o build/c-runtime-host/stdio.o -lm -o build/c-runtime-host/stdlib_expanded_test
+	build/c-runtime-host/stdlib_expanded_test
+	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
+		-Dclock=ra_clock -Dtime=ra_time -Ddifftime=ra_difftime -Dtimespec_get=ra_timespec_get \
+		-Dmktime=ra_mktime -Dgmtime=ra_gmtime \
+		-c runtime/c/src/time.c -o build/c-runtime-host/time.o
+	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
+		-Dfeclearexcept=ra_feclearexcept -Dfegetexceptflag=ra_fegetexceptflag \
+		-Dferaiseexcept=ra_feraiseexcept -Dfesetexceptflag=ra_fesetexceptflag \
+		-Dfetestexcept=ra_fetestexcept -Dfegetround=ra_fegetround -Dfesetround=ra_fesetround \
+		-Dfegetenv=ra_fegetenv -Dfeholdexcept=ra_feholdexcept -Dfesetenv=ra_fesetenv \
+		-Dfeupdateenv=ra_feupdateenv \
+		-c runtime/c/src/fenv.c -o build/c-runtime-host/fenv.o
+	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
+		-Dwcslen=ra_wcslen -Dwcscpy=ra_wcscpy -Dwcsncpy=ra_wcsncpy -Dwcscmp=ra_wcscmp \
+		-Dwcsncmp=ra_wcsncmp -Dwcschr=ra_wcschr -Dwcsrchr=ra_wcsrchr \
+		-Dwmemcpy=ra_wmemcpy -Dwmemmove=ra_wmemmove -Dwmemset=ra_wmemset \
+		-Dwmemcmp=ra_wmemcmp -Dwmemchr=ra_wmemchr \
+		-c runtime/c/src/wchar.c -o build/c-runtime-host/wchar.o
+	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
+		-Dclock=ra_clock -Dtime=ra_time -Ddifftime=ra_difftime -Dtimespec_get=ra_timespec_get \
+		-Dmktime=ra_mktime -Dgmtime=ra_gmtime \
+		-Dfeclearexcept=ra_feclearexcept -Dfegetexceptflag=ra_fegetexceptflag \
+		-Dferaiseexcept=ra_feraiseexcept -Dfesetexceptflag=ra_fesetexceptflag \
+		-Dfetestexcept=ra_fetestexcept -Dfegetround=ra_fegetround -Dfesetround=ra_fesetround \
+		-Dfegetenv=ra_fegetenv -Dfeholdexcept=ra_feholdexcept -Dfesetenv=ra_fesetenv \
+		-Dfeupdateenv=ra_feupdateenv \
+		-Dwcslen=ra_wcslen -Dwcscpy=ra_wcscpy -Dwcsncpy=ra_wcsncpy -Dwcscmp=ra_wcscmp \
+		-Dwcsncmp=ra_wcsncmp -Dwcschr=ra_wcschr -Dwcsrchr=ra_wcsrchr \
+		-Dwmemcpy=ra_wmemcpy -Dwmemmove=ra_wmemmove -Dwmemset=ra_wmemset \
+		-Dwmemcmp=ra_wmemcmp -Dwmemchr=ra_wmemchr \
+		-c tests/runtime/c11_headers_test.c -o build/c-runtime-host/c11_headers_test.o
+	$(HOST_CC) -O2 -Wall -Werror build/c-runtime-host/c11_headers_test.o \
+		build/c-runtime-host/time.o build/c-runtime-host/fenv.o \
+		build/c-runtime-host/wchar.o build/c-runtime-host/crt_start.o \
+		build/c-runtime-host/stdio.o -lm -o build/c-runtime-host/c11_headers_test
+	build/c-runtime-host/c11_headers_test
+	$(HOST_CXX) -std=c++17 -O2 -ffreestanding -fno-builtin -fno-exceptions -frtti -nostdlibinc \
+		-I runtime/c/include/c++/v1 -I runtime/c/include -I runtime/c/src -Wall -Werror \
+		-c runtime/c/src/mutex.cpp -o build/c-runtime-host/mutex.o
+	$(HOST_CXX) -std=c++17 -O2 -fno-exceptions -fno-rtti -nostdinc++ -nostdlibinc \
+		-I runtime/c/include/c++/v1 -I runtime/c/include -Wall -Werror \
+		-c tests/runtime/cpp17_stl_test.cpp -o build/c-runtime-host/cpp17_stl_noexc.o
+	$(HOST_CC) -O2 -Wall -Werror build/c-runtime-host/cpp17_stl_noexc.o \
+		build/c-runtime-host/mutex.o build/c-runtime-host/crt_start.o \
+		build/c-runtime-host/stdio.o -lm -o build/c-runtime-host/cpp17_stl_noexc
+	build/c-runtime-host/cpp17_stl_noexc
+	$(HOST_CXX) -std=c++17 -O2 -fexceptions -frtti -nostdinc++ -nostdlibinc \
+		-I runtime/c/include/c++/v1 -I runtime/c/include -Wall -Werror \
+		-c tests/runtime/cpp17_stl_test.cpp -o build/c-runtime-host/cpp17_stl_exc.o
+	$(HOST_CXX) -O2 -Wall -Werror build/c-runtime-host/cpp17_stl_exc.o \
+		build/c-runtime-host/mutex.o build/c-runtime-host/crt_start.o \
+		build/c-runtime-host/stdio.o -lm -o build/c-runtime-host/cpp17_stl_exc
+	build/c-runtime-host/cpp17_stl_exc
 
 test-python-host: ## Run offline Python unittest suites (ELF32, HIL helpers, QEMU trace tailing, parallel runners, SBOM, release packaging, CC-RH multilib)
 	python3 -m unittest scripts/test_elf32_util.py

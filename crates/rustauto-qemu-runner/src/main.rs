@@ -1,10 +1,10 @@
 use rustauto_elf::{EM_TRICORE, EM_V800, find_symbol_value_elf32, parse_elf32, validate_for_arch};
 use rustauto_qemu_runner::external::{ExternalSimConfig, run_elf_external};
 use rustauto_qemu_runner::gdb::{
-    GdbConfig, GdbMode, run_elf_gdb, validate_gdb_target, validate_halt_symbol,
+    GdbConfig, GdbMode, run_elf_gdb_with_stream, validate_gdb_target, validate_halt_symbol,
 };
 use rustauto_qemu_runner::{
-    DEFAULT_GDB_PORT, DEFAULT_TRICORE_CPU, DEFAULT_TRICORE_MACHINE,
+    DEFAULT_GDB_PORT, DEFAULT_TRICORE_CPU, DEFAULT_TRICORE_MACHINE, SEGGER_RTT_SYMBOL,
     run_tricore_elf_for_machine_with_rtt, run_tricore_elf_gdb_for_machine,
 };
 use rustauto_targets::Architecture;
@@ -13,7 +13,7 @@ use rustauto_targets::cli::{
 };
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process;
 
@@ -68,6 +68,7 @@ struct RunnerConfig {
     gdb_target: Option<String>,
     gdb_bin: Option<String>,
     gdb_mode: GdbMode,
+    gdb_stream: bool,
     sim_cmd: Option<String>,
     quiet: bool,
 }
@@ -102,9 +103,10 @@ Options:
   --gdb-target <H:P>     Remote GDB server address for --backend gdb (env: RUSTAUTO_GDB_TARGET).
   --gdb-bin <PATH>       GDB executable path or name for --backend gdb (env: RUSTAUTO_GDB_BIN).
   --gdb-mode <MODE>      GDB execution mode: batch (default) or interactive.
+  --gdb-stream           Use GDB-MI memory reads/writes for _SEGGER_RTT console streaming in --backend gdb.
   --sim-cmd <TEMPLATE>   External simulator command template for --backend external
                          (env: RUSTAUTO_SIM_CMD). Placeholders: {{elf}}, {{cpu}}, {{halt_symbol}}, {{timeout_ms}}.
-  -q, --quiet            Suppress streaming target _SEGGER_RTT console output (print only the d2 summary).
+  -q, --quiet            Suppress target _SEGGER_RTT console output (print only the summary).
   --no-console           Alias for --quiet (also enabled via RUSTAUTO_QEMU_QUIET=1).
   -h, --help             Show this help message and exit.
   -V, --version          Show version information and exit.
@@ -207,6 +209,7 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
     };
     let mut gdb_bin = non_empty_trimmed(env_vars.gdb_bin);
     let mut gdb_mode = GdbMode::Batch;
+    let mut gdb_stream = false;
     let mut sim_cmd = non_empty_trimmed(env_vars.sim_cmd);
     let mut quiet = parse_bool_env(env_vars.quiet, "RUSTAUTO_QEMU_QUIET")?;
     let mut elf_path: Option<PathBuf> = None;
@@ -310,6 +313,13 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
                 gdb_mode = GdbMode::parse(val)?;
             }
             ArgToken::Flag {
+                name: "--gdb-stream",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--gdb-stream", inline_value)?;
+                gdb_stream = true;
+            }
+            ArgToken::Flag {
                 name: "--sim-cmd",
                 inline_value,
             } => {
@@ -383,6 +393,7 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
         gdb_target,
         gdb_bin,
         gdb_mode,
+        gdb_stream,
         sim_cmd,
         quiet,
     }))
@@ -489,6 +500,22 @@ fn run_qemu_backend(cfg: &RunnerConfig, elf_bytes: &[u8], entry: u32) -> Result<
     }
 }
 
+fn read_piped_stdin_for_rtt(elf_bytes: &[u8]) -> Vec<u8> {
+    if find_symbol_value_elf32(elf_bytes, SEGGER_RTT_SYMBOL)
+        .unwrap_or(None)
+        .is_none()
+    {
+        return Vec::new();
+    }
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    let _ = stdin.take(64 * 1024).read_to_end(&mut buf);
+    buf
+}
+
 fn run_gdb_backend(
     cfg: &RunnerConfig,
     elf_bytes: &[u8],
@@ -499,17 +526,40 @@ fn run_gdb_backend(
             "--backend gdb requires --gdb-target <HOST:PORT> or RUSTAUTO_GDB_TARGET".to_string(),
         );
     };
+    let stdin_data = if cfg.gdb_mode == GdbMode::Batch {
+        read_piped_stdin_for_rtt(elf_bytes)
+    } else {
+        Vec::new()
+    };
     let gdb_cfg = GdbConfig {
         target: target.to_string(),
         gdb_bin: cfg.gdb_bin.clone(),
         mode: cfg.gdb_mode,
         halt_symbol: cfg.halt_symbol.clone(),
         timeout_ms: cfg.timeout_ms,
+        capture_rtt: !cfg.quiet,
+        stream_rtt: cfg.gdb_stream,
+        stdin_data,
     };
 
-    let report = run_elf_gdb(&cfg.elf_path, elf_bytes, arch, &gdb_cfg)?;
+    let report = if !cfg.quiet && cfg.gdb_stream && cfg.gdb_mode == GdbMode::Batch {
+        let mut stdout = io::stdout();
+        run_elf_gdb_with_stream(&cfg.elf_path, elf_bytes, arch, &gdb_cfg, Some(&mut stdout))?
+    } else {
+        run_elf_gdb_with_stream(&cfg.elf_path, elf_bytes, arch, &gdb_cfg, None)?
+    };
 
     if cfg.gdb_mode == GdbMode::Batch {
+        if !cfg.quiet && !report.console_output.is_empty() {
+            if !cfg.gdb_stream {
+                let mut stdout = io::stdout();
+                let _ = stdout.write_all(report.console_output.as_bytes());
+                let _ = stdout.flush();
+            }
+            if !report.console_output.ends_with('\n') {
+                println!();
+            }
+        }
         let halt_desc = match report.halt_addr {
             Some(addr) => format!("{}=0x{addr:08x}", cfg.halt_symbol),
             None => format!("{} (unresolved)", cfg.halt_symbol),
@@ -671,6 +721,7 @@ mod tests {
                 gdb_target: None,
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
+                gdb_stream: false,
                 sim_cmd: None,
                 quiet: false,
             })
@@ -691,6 +742,7 @@ mod tests {
                 gdb_target: None,
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
+                gdb_stream: false,
                 sim_cmd: None,
                 quiet: false,
             })
@@ -710,6 +762,7 @@ mod tests {
                 gdb_target: None,
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
+                gdb_stream: false,
                 sim_cmd: None,
                 quiet: false,
             })
@@ -730,6 +783,7 @@ mod tests {
                 gdb_target: None,
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
+                gdb_stream: false,
                 sim_cmd: None,
                 quiet: false,
             })
@@ -750,6 +804,7 @@ mod tests {
                     gdb_target: None,
                     gdb_bin: None,
                     gdb_mode: GdbMode::Batch,
+                    gdb_stream: false,
                     sim_cmd: None,
                     quiet: true,
                 })
@@ -785,6 +840,7 @@ mod tests {
                 gdb_target: None,
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
+                gdb_stream: false,
                 sim_cmd: None,
                 quiet: true,
             })
@@ -812,6 +868,7 @@ mod tests {
                 gdb_target: None,
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
+                gdb_stream: false,
                 sim_cmd: None,
                 quiet: false,
             })
@@ -838,6 +895,7 @@ mod tests {
                 gdb_target: None,
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
+                gdb_stream: false,
                 sim_cmd: None,
                 quiet: false,
             })
@@ -856,6 +914,7 @@ mod tests {
                 "/usr/bin/gdb-multiarch",
                 "--gdb-mode",
                 "interactive",
+                "--gdb-stream",
                 "rh850.elf",
             ]),
             RunnerEnv::default(),
@@ -874,6 +933,7 @@ mod tests {
                 gdb_target: Some("localhost:2331".to_string()),
                 gdb_bin: Some("/usr/bin/gdb-multiarch".to_string()),
                 gdb_mode: GdbMode::Interactive,
+                gdb_stream: true,
                 sim_cmd: None,
                 quiet: false,
             })
@@ -901,6 +961,7 @@ mod tests {
                 gdb_target: None,
                 gdb_bin: None,
                 gdb_mode: GdbMode::Batch,
+                gdb_stream: false,
                 sim_cmd: Some("tsim --cpu={cpu} {elf}".to_string()),
                 quiet: false,
             })

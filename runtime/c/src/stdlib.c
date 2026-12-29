@@ -524,8 +524,433 @@ long strtol(const char *nptr, char **endptr, int base) {
 
 int atoi(const char *nptr) { return (int)strtol(nptr, NULL, 10); }
 long atol(const char *nptr) { return strtol(nptr, NULL, 10); }
+long long atoll(const char *nptr) { return strtoll(nptr, NULL, 10); }
+double atof(const char *nptr) { return strtod(nptr, NULL); }
+
+unsigned long long strtoull(const char *nptr, char **endptr, int base) {
+  if (base != 0 && (base < 2 || base > 36)) {
+    errno = EINVAL;
+    if (endptr)
+      *endptr = (char *)nptr;
+    return 0ULL;
+  }
+  const char *s = nptr;
+  while (isspace((unsigned char)*s))
+    ++s;
+  int neg = 0;
+  if (*s == '-') {
+    neg = 1;
+    ++s;
+  } else if (*s == '+') {
+    ++s;
+  }
+  if (base == 0) {
+    if (*s == '0' && (s[1] == 'x' || s[1] == 'X') && digit_val((unsigned char)s[2]) < 16) {
+      base = 16;
+      s += 2;
+    } else if (*s == '0') {
+      base = 8;
+    } else {
+      base = 10;
+    }
+  } else if (base == 16 && *s == '0' && (s[1] == 'x' || s[1] == 'X') &&
+             digit_val((unsigned char)s[2]) < 16) {
+    s += 2;
+  }
+  unsigned long long acc = 0ULL;
+  int any = 0;
+  int overflow = 0;
+  unsigned long long ub = (unsigned long long)base;
+  unsigned long long cutoff = ULLONG_MAX / ub;
+  unsigned long long cutlim = ULLONG_MAX % ub;
+  for (;;) {
+    int d = digit_val((unsigned char)*s);
+    if (d >= base)
+      break;
+    any = 1;
+    if (acc > cutoff || (acc == cutoff && (unsigned long long)d > cutlim))
+      overflow = 1;
+    else
+      acc = acc * ub + (unsigned long long)d;
+    ++s;
+  }
+  if (endptr)
+    *endptr = (char *)(any ? s : nptr);
+  if (overflow) {
+    errno = ERANGE;
+    return ULLONG_MAX;
+  }
+  return neg ? (0ULL - acc) : acc;
+}
+
+long long strtoll(const char *nptr, char **endptr, int base) {
+  if (base != 0 && (base < 2 || base > 36)) {
+    errno = EINVAL;
+    if (endptr)
+      *endptr = (char *)nptr;
+    return 0LL;
+  }
+  const char *s = nptr;
+  while (isspace((unsigned char)*s))
+    ++s;
+  int neg = 0;
+  if (*s == '-') {
+    neg = 1;
+    ++s;
+  } else if (*s == '+') {
+    ++s;
+  }
+  if (base == 0) {
+    if (*s == '0' && (s[1] == 'x' || s[1] == 'X') && digit_val((unsigned char)s[2]) < 16) {
+      base = 16;
+      s += 2;
+    } else if (*s == '0') {
+      base = 8;
+    } else {
+      base = 10;
+    }
+  } else if (base == 16 && *s == '0' && (s[1] == 'x' || s[1] == 'X') &&
+             digit_val((unsigned char)s[2]) < 16) {
+    s += 2;
+  }
+  unsigned long long ub = (unsigned long long)base;
+  unsigned long long limit = neg ? ((unsigned long long)LLONG_MAX + 1ULL) : (unsigned long long)LLONG_MAX;
+  unsigned long long cutoff = limit / ub;
+  unsigned long long cutlim = limit % ub;
+  unsigned long long acc = 0ULL;
+  int any = 0;
+  int overflow = 0;
+  for (;;) {
+    int d = digit_val((unsigned char)*s);
+    if (d >= base)
+      break;
+    any = 1;
+    if (acc > cutoff || (acc == cutoff && (unsigned long long)d > cutlim))
+      overflow = 1;
+    else
+      acc = acc * ub + (unsigned long long)d;
+    ++s;
+  }
+  if (endptr)
+    *endptr = (char *)(any ? s : nptr);
+  if (overflow) {
+    errno = ERANGE;
+    return neg ? LLONG_MIN : LLONG_MAX;
+  }
+  if (neg && acc == (unsigned long long)LLONG_MAX + 1ULL)
+    return LLONG_MIN;
+  return neg ? -(long long)acc : (long long)acc;
+}
+
+static int ci_prefix_match(const char *s, const char *lit) {
+  while (*lit != '\0') {
+    int c = (unsigned char)*s;
+    if (c >= 'A' && c <= 'Z')
+      c += 'a' - 'A';
+    if (c != *lit)
+      return 0;
+    ++s;
+    ++lit;
+  }
+  return 1;
+}
+
+static double scale_pow2_d(double v, int e2) {
+  while (e2 > 0) {
+    int step = e2 > 1022 ? 1022 : e2;
+    uint64_t bits = (uint64_t)(step + 1023) << 52;
+    double mul;
+    memcpy(&mul, &bits, sizeof(mul));
+    v *= mul;
+    e2 -= step;
+  }
+  while (e2 < 0) {
+    int step = e2 < -1022 ? -1022 : e2;
+    uint64_t bits = (uint64_t)(step + 1023) << 52;
+    double mul;
+    memcpy(&mul, &bits, sizeof(mul));
+    v *= mul;
+    e2 -= step;
+  }
+  return v;
+}
+
+static double scale_pow10_d(double v, int e10) {
+  static const double pow10_small[23] = {
+      1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+      1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+      1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+  };
+  if (e10 == 0 || v == 0.0)
+    return v;
+  if (e10 > 0) {
+    if (e10 <= 22)
+      return v * pow10_small[e10];
+    while (e10 >= 256) { v *= 1e256; e10 -= 256; }
+    if (e10 >= 128) { v *= 1e128; e10 -= 128; }
+    if (e10 >= 64)  { v *= 1e64;  e10 -= 64; }
+    if (e10 >= 32)  { v *= 1e32;  e10 -= 32; }
+    if (e10 >= 16)  { v *= 1e16;  e10 -= 16; }
+    if (e10 > 0)    { v *= pow10_small[e10]; }
+    return v;
+  }
+  int ne = -e10;
+  if (ne <= 22)
+    return v / pow10_small[ne];
+  while (ne >= 256) { v /= 1e256; ne -= 256; }
+  if (ne >= 128) { v /= 1e128; ne -= 128; }
+  if (ne >= 64)  { v /= 1e64;  ne -= 64; }
+  if (ne >= 32)  { v /= 1e32;  ne -= 32; }
+  if (ne >= 16)  { v /= 1e16;  ne -= 16; }
+  if (ne > 0)    { v /= pow10_small[ne]; }
+  return v;
+}
+
+double strtod(const char *nptr, char **endptr) {
+  const char *s = nptr;
+  while (isspace((unsigned char)*s))
+    ++s;
+  int neg = 0;
+  if (*s == '-') {
+    neg = 1;
+    ++s;
+  } else if (*s == '+') {
+    ++s;
+  }
+
+  /* Special values: inf / infinity / nan / nan(...) */
+  if (ci_prefix_match(s, "infinity")) {
+    if (endptr)
+      *endptr = (char *)(s + 8);
+    return neg ? -__builtin_huge_val() : __builtin_huge_val();
+  }
+  if (ci_prefix_match(s, "inf")) {
+    if (endptr)
+      *endptr = (char *)(s + 3);
+    return neg ? -__builtin_huge_val() : __builtin_huge_val();
+  }
+  if (ci_prefix_match(s, "nan")) {
+    s += 3;
+    if (*s == '(') {
+      const char *p = s + 1;
+      while (isalnum((unsigned char)*p) || *p == '_')
+        ++p;
+      if (*p == ')')
+        s = p + 1;
+    }
+    if (endptr)
+      *endptr = (char *)s;
+    double nanv = (double)__builtin_nanf("");
+    return neg ? -nanv : nanv;
+  }
+
+  /* Hexadecimal floating-point: 0x[h...][.h...][p[+-]d...] */
+  if (*s == '0' && (s[1] == 'x' || s[1] == 'X')) {
+    const char *hs = s + 2;
+    const char *p = hs;
+    uint64_t mant = 0ULL;
+    int sig_bits = 0;
+    int frac_bits = 0;
+    int any_hex = 0;
+    int saw_dot = 0;
+    int extra_bits = 0;
+    for (;;) {
+      if (*p == '.' && !saw_dot) {
+        saw_dot = 1;
+        ++p;
+        continue;
+      }
+      int d = digit_val((unsigned char)*p);
+      if (d >= 16)
+        break;
+      any_hex = 1;
+      if (mant == 0ULL && d == 0) {
+        if (saw_dot)
+          frac_bits += 4;
+      } else if (sig_bits < 60) {
+        mant = (mant << 4) | (uint64_t)d;
+        sig_bits += 4;
+        if (saw_dot)
+          frac_bits += 4;
+      } else {
+        if (!saw_dot)
+          extra_bits += 4;
+        if (d != 0)
+          mant |= 1ULL;
+      }
+      ++p;
+    }
+    if (any_hex) {
+      int exp2 = extra_bits - frac_bits;
+      if (*p == 'p' || *p == 'P') {
+        const char *ep = p + 1;
+        int eneg = 0;
+        if (*ep == '-') { eneg = 1; ++ep; }
+        else if (*ep == '+') { ++ep; }
+        if (isdigit((unsigned char)*ep)) {
+          int e = 0;
+          while (isdigit((unsigned char)*ep)) {
+            if (e < 100000)
+              e = e * 10 + (*ep - '0');
+            ++ep;
+          }
+          exp2 += eneg ? -e : e;
+          p = ep;
+        }
+      }
+      if (endptr)
+        *endptr = (char *)p;
+      if (mant == 0ULL)
+        return neg ? -0.0 : 0.0;
+      double val = scale_pow2_d((double)mant, exp2);
+      if (__builtin_isinf(val)) {
+        errno = ERANGE;
+        val = __builtin_huge_val();
+      } else if (val == 0.0) {
+        errno = ERANGE;
+      }
+      return neg ? -val : val;
+    }
+  }
+
+  /* Decimal floating-point */
+  uint64_t mant = 0ULL;
+  int sig_digits = 0;
+  int exp10 = 0;
+  int any = 0;
+  int saw_dot = 0;
+  int nonzero_dropped = 0;
+  for (;;) {
+    if (*s == '.' && !saw_dot) {
+      saw_dot = 1;
+      ++s;
+      continue;
+    }
+    if (*s < '0' || *s > '9')
+      break;
+    any = 1;
+    int d = *s - '0';
+    if (mant == 0ULL && d == 0) {
+      if (saw_dot)
+        --exp10;
+    } else if (sig_digits < 19) {
+      mant = mant * 10ULL + (uint64_t)d;
+      ++sig_digits;
+      if (saw_dot)
+        --exp10;
+    } else {
+      if (!saw_dot)
+        ++exp10;
+      if (d != 0)
+        nonzero_dropped = 1;
+    }
+    ++s;
+  }
+
+  if (!any) {
+    if (endptr)
+      *endptr = (char *)nptr;
+    return 0.0;
+  }
+
+  if (*s == 'e' || *s == 'E') {
+    const char *ep = s + 1;
+    int eneg = 0;
+    if (*ep == '-') { eneg = 1; ++ep; }
+    else if (*ep == '+') { ++ep; }
+    if (isdigit((unsigned char)*ep)) {
+      int e = 0;
+      while (isdigit((unsigned char)*ep)) {
+        if (e < 100000)
+          e = e * 10 + (*ep - '0');
+        ++ep;
+      }
+      exp10 += eneg ? -e : e;
+      s = ep;
+    }
+  }
+
+  if (endptr)
+    *endptr = (char *)s;
+
+  if (mant == 0ULL)
+    return neg ? -0.0 : 0.0;
+
+  (void)nonzero_dropped;
+  if (exp10 > 350) {
+    errno = ERANGE;
+    return neg ? -__builtin_huge_val() : __builtin_huge_val();
+  }
+  if (exp10 < -350) {
+    errno = ERANGE;
+    return neg ? -0.0 : 0.0;
+  }
+
+  double val = scale_pow10_d((double)mant, exp10);
+  if (__builtin_isinf(val)) {
+    errno = ERANGE;
+    val = __builtin_huge_val();
+  } else if (val == 0.0) {
+    errno = ERANGE;
+  }
+  return neg ? -val : val;
+}
+
+float strtof(const char *nptr, char **endptr) {
+  int saved_errno = errno;
+  errno = 0;
+  double d = strtod(nptr, endptr);
+  if (errno == ERANGE) {
+    if (d == 0.0)
+      return (float)d;
+    return __builtin_signbit(d) ? -__builtin_huge_valf() : __builtin_huge_valf();
+  }
+  float f = (float)d;
+  if (__builtin_isinf(f) && !__builtin_isinf(d)) {
+    errno = ERANGE;
+    return __builtin_signbit(d) ? -__builtin_huge_valf() : __builtin_huge_valf();
+  }
+  if (f == 0.0f && d != 0.0) {
+    errno = ERANGE;
+    return f;
+  }
+  errno = saved_errno;
+  return f;
+}
+
+static uint64_t g_rand_state = 1ULL;
+static rustauto_spinlock_t g_rand_lock = RUSTAUTO_SPINLOCK_INIT;
+
+void srand(unsigned int seed) {
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_rand_lock);
+  g_rand_state = (uint64_t)seed - 1ULL;
+  rustauto_spin_unlock_irqrestore(&g_rand_lock, irq_state);
+}
+
+int rand(void) {
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_rand_lock);
+  g_rand_state = 6364136223846793005ULL * g_rand_state + 1ULL;
+  int r = (int)((g_rand_state >> 33) & 0x7FFFFFFFULL);
+  rustauto_spin_unlock_irqrestore(&g_rand_lock, irq_state);
+  return r;
+}
+
+typedef uint32_t __attribute__((may_alias)) qsort_word32_t;
 
 static void swap_bytes(uint8_t *a, uint8_t *b, size_t size) {
+  if (a == b)
+    return;
+  if ((((uintptr_t)a | (uintptr_t)b | size) & (sizeof(uint32_t) - 1u)) == 0u) {
+    qsort_word32_t *restrict wa = (qsort_word32_t *)(void *)a;
+    qsort_word32_t *restrict wb = (qsort_word32_t *)(void *)b;
+    size_t words = size / sizeof(uint32_t);
+    for (size_t i = 0; i < words; ++i) {
+      uint32_t t = wa[i];
+      wa[i] = wb[i];
+      wb[i] = t;
+    }
+    return;
+  }
   for (size_t i = 0; i < size; ++i) {
     uint8_t t = a[i];
     a[i] = b[i];
@@ -533,20 +958,24 @@ static void swap_bytes(uint8_t *a, uint8_t *b, size_t size) {
   }
 }
 
-/* Iterative heapsort: guaranteed O(n log n) worst-case and O(1) stack depth. */
+/* Iterative Floyd bottom-up heapsort: O(n log n) worst-case, O(1) stack. */
 static void sift_down(uint8_t *base, size_t root, size_t end, size_t size,
                       int (*compar)(const void *, const void *)) {
-  for (;;) {
-    size_t child = root * 2u + 1u;
-    if (child >= end)
-      break;
+  size_t leaf = root;
+  size_t half = end / 2u;
+  while (leaf < half) {
+    size_t child = leaf * 2u + 1u;
     if (child + 1u < end &&
         compar(base + child * size, base + (child + 1u) * size) < 0)
       ++child;
-    if (compar(base + root * size, base + child * size) >= 0)
-      break;
-    swap_bytes(base + root * size, base + child * size, size);
-    root = child;
+    leaf = child;
+  }
+  while (leaf > root && compar(base + root * size, base + leaf * size) >= 0)
+    leaf = (leaf - 1u) / 2u;
+  uint8_t *root_ptr = base + root * size;
+  while (leaf > root) {
+    swap_bytes(root_ptr, base + leaf * size, size);
+    leaf = (leaf - 1u) / 2u;
   }
 }
 

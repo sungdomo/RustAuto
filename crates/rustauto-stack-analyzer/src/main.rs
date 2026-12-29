@@ -1,12 +1,14 @@
 use rustauto_stack_analyzer::{
-    AnalyzerConfig, IsrSpec, analyze_elf_with_config, parse_config_json, parse_indirect_bounds,
-    render_csv, render_dot, render_json, render_sarif,
+    AnalysisReport, AnalyzerConfig, IsrSpec, analyze_elf_with_config, parse_config_json,
+    parse_indirect_bounds, render_csv, render_dot, render_json, render_sarif,
 };
 use rustauto_targets::cli::{
     ArgParser, ArgToken, EXIT_ERROR, EXIT_OK, EXIT_USAGE, print_arg_error, print_help,
     print_version,
 };
+use rustauto_targets::json::escape_json_string;
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::process;
 
@@ -66,6 +68,15 @@ Exit codes:
   0  Analysis passed (or --help / --version displayed)
   1  File, config, symbol validation, strict, or budget error
   2  Invalid command-line arguments
+
+Config schema (--config <file.json>):
+  entries          string[]                            Entry-point symbols (merged with --entry)
+  isrs             [{\"symbol\": str, \"priority\": u32}]  ISRs for preemption nesting (merged with --isr)
+  indirect_calls   {\"caller[@offset]\": string[]}       Indirect-call target bounds (merged with --indirect-calls)
+  stack_overrides  {\"symbol\": u64}                     Manual frame-size overrides in bytes
+  max_stack        u64 | null                          Max stack budget in bytes (overridden by --max-stack)
+  max_csa          u64 | null                          Max TriCore CSA frames (overridden by --max-csa)
+  strict           bool                                Enable strict mode (overridden by --strict/--no-strict)
 "
 }
 
@@ -266,6 +277,252 @@ fn format_scc_chain(scc: &[String]) -> String {
     }
 }
 
+fn format_frames(n: u64) -> String {
+    if n == 1 {
+        "1 frame".to_string()
+    } else {
+        format!("{n} frames")
+    }
+}
+
+fn format_budget_status(used: u64, limit: Option<u64>, unit_fn: fn(u64) -> String) -> String {
+    match limit {
+        Some(max) => {
+            let status = if used <= max { "PASS" } else { "FAIL" };
+            format!("{} / {} [{status}]", unit_fn(used), unit_fn(max))
+        }
+        None => format!("{} (budget: none)", unit_fn(used)),
+    }
+}
+
+fn format_bytes(n: u64) -> String {
+    format!("{n} B")
+}
+
+fn collect_issue_flags(
+    has_cycle: bool,
+    unresolved_indirect: bool,
+    has_unknown_frame: bool,
+    has_dynamic_stack: bool,
+) -> Vec<&'static str> {
+    let mut flags = Vec::new();
+    if has_cycle {
+        flags.push("recursive cycle");
+    }
+    if unresolved_indirect {
+        flags.push("unresolved indirect");
+    }
+    if has_unknown_frame {
+        flags.push("unknown frame");
+    }
+    if has_dynamic_stack {
+        flags.push("dynamic stack");
+    }
+    flags
+}
+
+fn format_human_report(report: &AnalysisReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "rustauto-stack-analyzer: {} ({} functions)",
+        report.arch,
+        report.functions.len()
+    );
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Summary:");
+    let _ = writeln!(
+        out,
+        "  System worst stack: {}",
+        format_budget_status(
+            report.system_worst_stack_bytes,
+            report.effective_max_stack_bytes,
+            format_bytes,
+        )
+    );
+    let _ = writeln!(
+        out,
+        "  System worst CSA:   {}",
+        format_budget_status(
+            report.system_worst_csa_frames,
+            report.effective_max_csa_frames,
+            format_frames,
+        )
+    );
+
+    let has_any_budget =
+        report.effective_max_stack_bytes.is_some() || report.effective_max_csa_frames.is_some();
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Entries:");
+    if report.entries.is_empty() {
+        let _ = writeln!(out, "  none");
+    } else {
+        for e in &report.entries {
+            let status = if has_any_budget {
+                if report.entry_budget_passed(e) {
+                    " [PASS]"
+                } else {
+                    " [FAIL]"
+                }
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "  {}: {} B, {} CSA (upper {}, lower {}){status}",
+                e.entry,
+                e.worst_stack_bytes,
+                e.worst_csa_frames,
+                e.worst_upper_csa_frames,
+                e.worst_lower_csa_frames
+            );
+            let flags = collect_issue_flags(
+                e.has_cycle,
+                e.unresolved_indirect,
+                e.has_unknown_frame,
+                e.has_dynamic_stack,
+            );
+            if !flags.is_empty() {
+                let _ = writeln!(out, "    flags: {}", flags.join(", "));
+            }
+            if !e.critical_chain.is_empty() {
+                let _ = writeln!(out, "    chain: {}", e.critical_chain.join(" -> "));
+            }
+        }
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "ISRs:");
+    if report.isrs.is_empty() {
+        let _ = writeln!(out, "  none");
+    } else {
+        for isr in &report.isrs {
+            let _ = writeln!(
+                out,
+                "  {} (prio {}): {} B, {} CSA (upper {}, lower {})",
+                isr.symbol,
+                isr.priority,
+                isr.worst_stack_bytes,
+                isr.worst_csa_frames,
+                isr.worst_upper_csa_frames,
+                isr.worst_lower_csa_frames
+            );
+            let flags = collect_issue_flags(
+                isr.has_cycle,
+                isr.unresolved_indirect,
+                isr.has_unknown_frame,
+                isr.has_dynamic_stack,
+            );
+            if !flags.is_empty() {
+                let _ = writeln!(out, "    flags: {}", flags.join(", "));
+            }
+            if !isr.critical_chain.is_empty() {
+                let _ = writeln!(out, "    chain: {}", isr.critical_chain.join(" -> "));
+            }
+        }
+    }
+
+    if !report.traps.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Traps:");
+        for tr in &report.traps {
+            let _ = writeln!(
+                out,
+                "  trap={} table={} class={} worst_stack={} B worst_csa={} (upper={} lower={}) chain={}",
+                tr.symbol,
+                tr.table_kind.as_str(),
+                tr.trap_class,
+                tr.worst_stack_bytes,
+                tr.worst_csa_frames,
+                tr.worst_upper_csa_frames,
+                tr.worst_lower_csa_frames,
+                tr.critical_chain.join(" -> ")
+            );
+        }
+    }
+
+    if !report.cores.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Cores:");
+        let fmt_b = |v: Option<u64>| match v {
+            Some(n) => n.to_string(),
+            None => "-".to_string(),
+        };
+        for c in &report.cores {
+            let _ = writeln!(
+                out,
+                "  core={} ustack={}/{} B ({}) istack={}/{} B ({}) csa={}/{} ({}) entries=[{}] isrs=[{}] traps=[{}]",
+                c.name,
+                c.worst_ustack_bytes,
+                fmt_b(c.effective_ustack_budget_bytes),
+                if c.ustack_passed() { "pass" } else { "fail" },
+                c.worst_istack_bytes,
+                fmt_b(c.effective_istack_budget_bytes),
+                if c.istack_passed() { "pass" } else { "fail" },
+                c.worst_csa_frames,
+                fmt_b(c.effective_csa_budget_frames),
+                if c.csa_passed() { "pass" } else { "fail" },
+                c.entries.join(", "),
+                c.isrs.join(", "),
+                c.traps.join(", "),
+            );
+        }
+    }
+
+    if !report.diagnostics.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Diagnostics:");
+        for note in &report.diagnostics {
+            let _ = writeln!(out, "  note: {note}");
+        }
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Issues:");
+    if report.strict_passed() {
+        let _ = writeln!(out, "  none");
+    } else {
+        if !report.recursive_sccs.is_empty() {
+            let _ = writeln!(
+                out,
+                "  Recursive call cycles ({}):",
+                report.recursive_sccs.len()
+            );
+            for scc in &report.recursive_sccs {
+                let _ = writeln!(out, "    - {}", format_scc_chain(scc));
+            }
+        }
+        if !report.unresolved_indirect_callers.is_empty() {
+            let _ = writeln!(
+                out,
+                "  Unresolved indirect callers ({}): {}",
+                report.unresolved_indirect_callers.len(),
+                report.unresolved_indirect_callers.join(", ")
+            );
+        }
+        if !report.unknown_frame_functions.is_empty() {
+            let _ = writeln!(
+                out,
+                "  Unknown frame functions ({}): {}",
+                report.unknown_frame_functions.len(),
+                report.unknown_frame_functions.join(", ")
+            );
+        }
+        if !report.dynamic_stack_functions.is_empty() {
+            let _ = writeln!(
+                out,
+                "  Dynamic stack functions ({}): {}",
+                report.dynamic_stack_functions.len(),
+                report.dynamic_stack_functions.join(", ")
+            );
+        }
+    }
+
+    out
+}
+
 fn main() {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     let cli = match parse_cli_args(&raw_args) {
@@ -357,53 +614,7 @@ fn main() {
     if cli.as_json {
         print!("{}", render_json(&report));
     } else {
-        println!(
-            "rustauto-stack-analyzer: arch={} functions={} recursive_sccs={} \
-             unresolved_indirect={} unknown_frames={} dynamic_stack={} \
-             system_worst_stack={} B system_worst_csa={}",
-            report.arch,
-            report.functions.len(),
-            report.recursive_sccs.len(),
-            report.unresolved_indirect_callers.len(),
-            report.unknown_frame_functions.len(),
-            report.dynamic_stack_functions.len(),
-            report.system_worst_stack_bytes,
-            report.system_worst_csa_frames
-        );
-        for scc in &report.recursive_sccs {
-            println!("  recursive_scc={}", format_scc_chain(scc));
-        }
-        for caller in &report.unresolved_indirect_callers {
-            println!("  unresolved_indirect_caller={caller}");
-        }
-        for e in &report.entries {
-            println!(
-                "  entry={} worst_stack={} B worst_csa={} (upper={} lower={}) cycle={} \
-                 unresolved_indirect={} unknown={} dynamic={} chain={}",
-                e.entry,
-                e.worst_stack_bytes,
-                e.worst_csa_frames,
-                e.worst_upper_csa_frames,
-                e.worst_lower_csa_frames,
-                e.has_cycle,
-                e.unresolved_indirect,
-                e.has_unknown_frame,
-                e.has_dynamic_stack,
-                e.critical_chain.join(" -> ")
-            );
-        }
-        for isr in &report.isrs {
-            println!(
-                "  isr={} prio={} worst_stack={} B worst_csa={} (upper={} lower={}) chain={}",
-                isr.symbol,
-                isr.priority,
-                isr.worst_stack_bytes,
-                isr.worst_csa_frames,
-                isr.worst_upper_csa_frames,
-                isr.worst_lower_csa_frames,
-                isr.critical_chain.join(" -> ")
-            );
-        }
+        print!("{}", format_human_report(&report));
     }
 
     let mut failed = false;
@@ -416,13 +627,21 @@ fn main() {
                     .iter()
                     .map(|scc| format_scc_chain(scc))
                     .collect();
-                eprintln!("  recursive SCCs ({}): {}", chains.len(), chains.join("; "));
+                eprintln!(
+                    "  recursive call cycles ({}): {}",
+                    chains.len(),
+                    chains.join("; ")
+                );
             }
             if !report.unresolved_indirect_callers.is_empty() {
                 eprintln!(
                     "  unresolved indirect callers ({}): {}",
                     report.unresolved_indirect_callers.len(),
                     report.unresolved_indirect_callers.join(", ")
+                );
+                let example_caller = escape_json_string(&report.unresolved_indirect_callers[0]);
+                eprintln!(
+                    "  hint: bound indirect targets in --config JSON, e.g.:\n    {{\"indirect_calls\": {{{example_caller}: [\"<callee>\"]}}}}"
                 );
             }
             failed = true;
@@ -432,6 +651,10 @@ fn main() {
                 "strict check failed: unknown stack frame size in reachable functions (add stack_overrides): {}",
                 report.unknown_frame_functions.join(", ")
             );
+            let example_sym = escape_json_string(&report.unknown_frame_functions[0]);
+            eprintln!(
+                "  hint: add manual frame sizes in --config JSON, e.g.:\n    {{\"stack_overrides\": {{{example_sym}: 64}}}}"
+            );
             failed = true;
         }
         if !report.dynamic_stack_functions.is_empty() {
@@ -439,43 +662,88 @@ fn main() {
                 "strict check failed: dynamic stack allocation in reachable functions (add stack_overrides): {}",
                 report.dynamic_stack_functions.join(", ")
             );
-            failed = true;
-        }
-    }
-    if let Some(limit) = report.effective_max_stack_bytes {
-        for e in &report.entries {
-            if e.worst_stack_bytes > limit {
-                eprintln!(
-                    "stack budget exceeded for {}: {} B > {} B",
-                    e.entry, e.worst_stack_bytes, limit
-                );
-                failed = true;
-            }
-        }
-        if !report.isrs.is_empty() && report.system_worst_stack_bytes > limit {
+            let example_sym = escape_json_string(&report.dynamic_stack_functions[0]);
             eprintln!(
-                "system stack budget exceeded (entries + ISR preemption): {} B > {} B",
-                report.system_worst_stack_bytes, limit
+                "  hint: add manual frame sizes in --config JSON, e.g.:\n    {{\"stack_overrides\": {{{example_sym}: 64}}}}"
             );
             failed = true;
         }
     }
-    if let Some(limit) = report.effective_max_csa_frames {
-        for e in &report.entries {
-            if e.worst_csa_frames > limit {
+    if !report.cores.is_empty() {
+        for c in &report.cores {
+            if let Some(limit) = c.effective_ustack_budget_bytes
+                && c.worst_ustack_bytes > limit
+            {
                 eprintln!(
-                    "CSA budget exceeded for {}: {} > {}",
-                    e.entry, e.worst_csa_frames, limit
+                    "USTACK budget exceeded for {}: {} B > {} B",
+                    c.name, c.worst_ustack_bytes, limit
+                );
+                failed = true;
+            }
+            if let Some(limit) = c.effective_istack_budget_bytes
+                && c.worst_istack_bytes > limit
+            {
+                eprintln!(
+                    "ISTACK budget exceeded for {}: {} B > {} B (isr={} B, trap={} B)",
+                    c.name,
+                    c.worst_istack_bytes,
+                    limit,
+                    c.worst_isr_stack_bytes,
+                    c.worst_trap_stack_bytes
+                );
+                failed = true;
+            }
+            if let Some(limit) = c.effective_csa_budget_frames
+                && c.worst_csa_frames > limit
+            {
+                eprintln!(
+                    "CSA budget exceeded for {}: {} > {} (user={}, isr={}, trap={})",
+                    c.name,
+                    c.worst_csa_frames,
+                    limit,
+                    c.worst_user_csa_frames,
+                    c.worst_isr_csa_frames,
+                    c.worst_trap_csa_frames
                 );
                 failed = true;
             }
         }
-        if !report.isrs.is_empty() && report.system_worst_csa_frames > limit {
-            eprintln!(
-                "system CSA budget exceeded (entries + ISR preemption): {} > {}",
-                report.system_worst_csa_frames, limit
-            );
-            failed = true;
+    } else {
+        if let Some(limit) = report.effective_max_stack_bytes {
+            for e in &report.entries {
+                if e.worst_stack_bytes > limit {
+                    eprintln!(
+                        "stack budget exceeded for {}: {} B > {} B",
+                        e.entry, e.worst_stack_bytes, limit
+                    );
+                    failed = true;
+                }
+            }
+            if !report.isrs.is_empty() && report.system_worst_stack_bytes > limit {
+                eprintln!(
+                    "system stack budget exceeded (entries + ISR preemption): {} B > {} B",
+                    report.system_worst_stack_bytes, limit
+                );
+                failed = true;
+            }
+        }
+        if let Some(limit) = report.effective_max_csa_frames {
+            for e in &report.entries {
+                if e.worst_csa_frames > limit {
+                    eprintln!(
+                        "CSA budget exceeded for {}: {} > {}",
+                        e.entry, e.worst_csa_frames, limit
+                    );
+                    failed = true;
+                }
+            }
+            if !report.isrs.is_empty() && report.system_worst_csa_frames > limit {
+                eprintln!(
+                    "system CSA budget exceeded (entries + ISR preemption): {} > {}",
+                    report.system_worst_csa_frames, limit
+                );
+                failed = true;
+            }
         }
     }
     if failed {
@@ -505,6 +773,21 @@ mod tests {
         assert!(help_text().contains("--strict"));
         assert!(help_text().contains("--no-strict"));
         assert!(help_text().contains("--version"));
+        assert!(help_text().contains("Config schema"));
+        for key in [
+            "entries",
+            "isrs",
+            "indirect_calls",
+            "stack_overrides",
+            "max_stack",
+            "max_csa",
+            "strict",
+        ] {
+            assert!(
+                help_text().contains(key),
+                "expected config key '{key}' in help_text"
+            );
+        }
     }
 
     #[test]
@@ -638,5 +921,97 @@ mod tests {
             format_scc_chain(&s(&["alpha", "beta"])),
             "alpha -> beta -> alpha"
         );
+    }
+
+    #[test]
+    fn test_format_human_report_budgets_and_no_budgets() {
+        use rustauto_stack_analyzer::{EntryReport, IsrReport};
+        use std::collections::BTreeMap;
+
+        let mut report = AnalysisReport {
+            arch: "tricore".to_string(),
+            e_machine: 44,
+            functions: BTreeMap::new(),
+            recursive_sccs: Vec::new(),
+            unresolved_indirect_callers: Vec::new(),
+            unknown_frame_functions: Vec::new(),
+            dynamic_stack_functions: Vec::new(),
+            traps: Vec::new(),
+            cores: Vec::new(),
+            diagnostics: Vec::new(),
+            entries: vec![EntryReport {
+                entry: "rust_main".to_string(),
+                worst_stack_bytes: 128,
+                worst_csa_frames: 2,
+                worst_upper_csa_frames: 2,
+                worst_lower_csa_frames: 0,
+                critical_chain: vec!["rust_main".to_string(), "helper".to_string()],
+                has_cycle: false,
+                unresolved_indirect: false,
+                has_unknown_frame: false,
+                has_dynamic_stack: false,
+            }],
+            isrs: vec![IsrReport {
+                symbol: "isr_fast".to_string(),
+                priority: 10,
+                worst_stack_bytes: 32,
+                worst_csa_frames: 1,
+                worst_upper_csa_frames: 1,
+                worst_lower_csa_frames: 0,
+                critical_chain: vec!["isr_fast".to_string()],
+                has_cycle: false,
+                unresolved_indirect: false,
+                has_unknown_frame: false,
+                has_dynamic_stack: false,
+            }],
+            isr_preemption_levels: Vec::new(),
+            system_worst_stack_bytes: 160,
+            system_worst_csa_frames: 3,
+            elf_stack_budget_bytes: None,
+            elf_csa_budget_frames: None,
+            effective_max_stack_bytes: None,
+            effective_max_csa_frames: None,
+        };
+
+        // No budgets configured: prints (budget: none) and omits PASS/FAIL.
+        let no_budget_out = format_human_report(&report);
+        assert!(no_budget_out.contains("rustauto-stack-analyzer: tricore"));
+        assert!(no_budget_out.contains("Summary:"));
+        assert!(no_budget_out.contains("System worst stack: 160 B (budget: none)"));
+        assert!(no_budget_out.contains("System worst CSA:   3 frames (budget: none)"));
+        assert!(no_budget_out.contains("Entries:"));
+        assert!(no_budget_out.contains("ISRs:"));
+        assert!(no_budget_out.contains("Issues:\n  none"));
+        assert!(!no_budget_out.contains("[PASS]"));
+        assert!(!no_budget_out.contains("[FAIL]"));
+
+        // Passing budgets: prints [PASS].
+        report.effective_max_stack_bytes = Some(256);
+        report.effective_max_csa_frames = Some(8);
+        let pass_out = format_human_report(&report);
+        assert!(pass_out.contains("System worst stack: 160 B / 256 B [PASS]"));
+        assert!(pass_out.contains("System worst CSA:   3 frames / 8 frames [PASS]"));
+        assert!(pass_out.contains("rust_main: 128 B, 2 CSA (upper 2, lower 0) [PASS]"));
+        assert!(pass_out.contains("isr_fast (prio 10): 32 B, 1 CSA (upper 1, lower 0)"));
+
+        // Failing stack budget + issues: prints [FAIL] and plain-language issues.
+        report.effective_max_stack_bytes = Some(64);
+        report
+            .recursive_sccs
+            .push(vec!["a".to_string(), "b".to_string()]);
+        report
+            .unresolved_indirect_callers
+            .push("dispatch".to_string());
+        report.unknown_frame_functions.push("ext_asm".to_string());
+        report.dynamic_stack_functions.push("dyn_fn".to_string());
+        let fail_out = format_human_report(&report);
+        assert!(fail_out.contains("System worst stack: 160 B / 64 B [FAIL]"));
+        assert!(fail_out.contains("rust_main: 128 B, 2 CSA (upper 2, lower 0) [FAIL]"));
+        assert!(fail_out.contains("Recursive call cycles (1):"));
+        assert!(fail_out.contains("a -> b -> a"));
+        assert!(fail_out.contains("Unresolved indirect callers (1): dispatch"));
+        assert!(fail_out.contains("Unknown frame functions (1): ext_asm"));
+        assert!(fail_out.contains("Dynamic stack functions (1): dyn_fn"));
+        assert!(!fail_out.contains("recursive_scc"));
     }
 }

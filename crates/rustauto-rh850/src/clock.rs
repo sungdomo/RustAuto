@@ -45,11 +45,11 @@ pub const CPU_CLK_SEL_IOSC: u32 = 0x0000_0001;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClockError {
     /// `MOSCS.MOSCSTAB` did not assert within `timeout_loops`.
-    MoscTimeout = 1,
+    MoscTimeout = 2,
     /// `PLLS.PLLSTAB` did not assert within `timeout_loops`.
-    PllTimeout = 2,
+    PllTimeout = 3,
     /// `CKSC_CPUS` did not reflect the requested `cpu_clk_sel` within `timeout_loops`.
-    ClockSwitchTimeout = 3,
+    ClockSwitchTimeout = 4,
 }
 
 impl ClockError {

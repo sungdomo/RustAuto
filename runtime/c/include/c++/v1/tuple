@@ -14,7 +14,7 @@ struct tuple_leaf {
   T val;
   constexpr tuple_leaf() = default;
   template <typename U>
-  constexpr explicit tuple_leaf(U &&v) : val(forward<U>(v)) {}
+  constexpr explicit tuple_leaf(U &&v) : val(std::forward<U>(v)) {}
 };
 
 template <typename Indices, typename... Ts>
@@ -25,7 +25,7 @@ struct tuple_impl<index_sequence<Is...>, Ts...> : tuple_leaf<Is, Ts>... {
   constexpr tuple_impl() = default;
   template <typename... Us>
   constexpr explicit tuple_impl(Us &&...vs)
-      : tuple_leaf<Is, Ts>(forward<Us>(vs))... {}
+      : tuple_leaf<Is, Ts>(std::forward<Us>(vs))... {}
 };
 
 } // namespace detail
@@ -36,7 +36,7 @@ struct tuple : detail::tuple_impl<make_index_sequence<sizeof...(Ts)>, Ts...> {
   constexpr tuple() = default;
   constexpr explicit tuple(const Ts &...vs) : base(vs...) {}
   template <typename... Us, typename = enable_if_t<sizeof...(Us) == sizeof...(Ts)>>
-  constexpr tuple(Us &&...vs) : base(forward<Us>(vs)...) {}
+  constexpr tuple(Us &&...vs) : base(std::forward<Us>(vs)...) {}
 };
 
 template <typename T>
@@ -76,7 +76,7 @@ constexpr const tuple_element_t<I, tuple<Ts...>> &get(const tuple<Ts...> &t) noe
 
 template <typename... Ts>
 constexpr tuple<remove_cvref_t<Ts>...> make_tuple(Ts &&...vs) {
-  return tuple<remove_cvref_t<Ts>...>(forward<Ts>(vs)...);
+  return tuple<remove_cvref_t<Ts>...>(std::forward<Ts>(vs)...);
 }
 
 template <typename... Ts>

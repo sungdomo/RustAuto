@@ -1,6 +1,8 @@
 #ifndef _RUSTAUTO_CXX_EXCEPTION
 #define _RUSTAUTO_CXX_EXCEPTION
 
+#include <cstdlib>
+
 namespace std {
 
 class exception {
@@ -9,6 +11,67 @@ public:
   virtual ~exception() noexcept;
   virtual const char *what() const noexcept;
 };
+
+class logic_error : public exception {
+  const char *msg_;
+
+public:
+  explicit logic_error(const char *msg) noexcept : msg_(msg ? msg : "std::logic_error") {}
+  const char *what() const noexcept override { return msg_; }
+};
+
+class out_of_range : public logic_error {
+public:
+  explicit out_of_range(const char *msg) noexcept : logic_error(msg ? msg : "std::out_of_range") {}
+};
+
+class invalid_argument : public logic_error {
+public:
+  explicit invalid_argument(const char *msg) noexcept
+      : logic_error(msg ? msg : "std::invalid_argument") {}
+};
+
+class length_error : public logic_error {
+public:
+  explicit length_error(const char *msg) noexcept : logic_error(msg ? msg : "std::length_error") {}
+};
+
+class runtime_error : public exception {
+  const char *msg_;
+
+public:
+  explicit runtime_error(const char *msg) noexcept : msg_(msg ? msg : "std::runtime_error") {}
+  const char *what() const noexcept override { return msg_; }
+};
+
+namespace detail {
+[[noreturn]] inline void throw_out_of_range(const char *msg) {
+#ifdef __cpp_exceptions
+  throw out_of_range(msg);
+#else
+  (void)msg;
+  std::abort();
+#endif
+}
+
+[[noreturn]] inline void throw_invalid_argument(const char *msg) {
+#ifdef __cpp_exceptions
+  throw invalid_argument(msg);
+#else
+  (void)msg;
+  std::abort();
+#endif
+}
+
+[[noreturn]] inline void throw_length_error(const char *msg) {
+#ifdef __cpp_exceptions
+  throw length_error(msg);
+#else
+  (void)msg;
+  std::abort();
+#endif
+}
+} // namespace detail
 
 using terminate_handler = void (*)();
 terminate_handler set_terminate(terminate_handler handler) noexcept;

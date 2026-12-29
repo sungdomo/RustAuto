@@ -11,11 +11,10 @@
 //! traps, bring-up helpers ([`watchdog`], [`clock`], [`smp`]), and
 //! EI/FE/banked ISR trampolines.
 
+pub mod bringup;
 pub mod clock;
 pub mod smp;
 pub mod watchdog;
-
-mod bringup;
 
 /// `PSW.ID` (bit 5): EI-level interrupt disable flag (`1` = disabled, `0` = enabled).
 pub const PSW_ID_MASK: u32 = 1 << 5;
@@ -1101,54 +1100,14 @@ pub fn satsub(a: i32, b: i32) -> i32 {
 macro_rules! rh850_ei_isr {
     ($vis:vis $isr:ident => $handler:path) => {
         const _: extern "C" fn() = $handler;
-        #[cfg(target_feature = "fpu")]
-        #[unsafe(naked)]
-        #[unsafe(no_mangle)]
-        $vis unsafe extern "C" fn $isr() {
-            core::arch::naked_asm!(
-                "pushsp r1-r2",
-                "pushsp r6-r19",
-                "pushsp r30-r31",
-                "addi -8, r3, r3",
-                "stsr 5, r1, 0",
-                "shr 16, r1",
-                "andi 1, r1, r1",
-                "st.w r1, 4[r3]",
-                "bz 8f",
-                "stsr 6, r1, 0",
-                "st.w r1, 0[r3]",
-                "8:",
-                "jarl {handler}, r31",
-                "ld.w 4[r3], r1",
-                "cmp r0, r1",
-                "bz 9f",
-                "ld.w 0[r3], r1",
-                "ldsr r1, 6, 0",
-                "9:",
-                "addi 8, r3, r3",
-                "popsp r30-r31",
-                "popsp r6-r19",
-                "popsp r1-r2",
-                "eiret",
-                handler = sym $handler,
-            );
-        }
-        #[cfg(not(target_feature = "fpu"))]
-        #[unsafe(naked)]
-        #[unsafe(no_mangle)]
-        $vis unsafe extern "C" fn $isr() {
-            core::arch::naked_asm!(
-                "pushsp r1-r2",
-                "pushsp r6-r19",
-                "pushsp r30-r31",
-                "jarl {handler}, r31",
-                "popsp r30-r31",
-                "popsp r6-r19",
-                "popsp r1-r2",
-                "eiret",
-                handler = sym $handler,
-            );
-        }
+        $crate::__rh850_isr_with_fpsr!(
+            __rh850_isr_trampoline_impl,
+            $vis $isr => $handler,
+            prologue: ["pushsp r1-r2", "pushsp r6-r19", "pushsp r30-r31"],
+            pre_call: [],
+            post_call: [],
+            epilogue: ["popsp r30-r31", "popsp r6-r19", "popsp r1-r2", "eiret"]
+        );
     };
 }
 
@@ -1187,54 +1146,14 @@ macro_rules! rh850_ei_isr {
 macro_rules! rh850_fe_isr {
     ($vis:vis $isr:ident => $handler:path) => {
         const _: extern "C" fn() = $handler;
-        #[cfg(target_feature = "fpu")]
-        #[unsafe(naked)]
-        #[unsafe(no_mangle)]
-        $vis unsafe extern "C" fn $isr() {
-            core::arch::naked_asm!(
-                "pushsp r1-r2",
-                "pushsp r6-r19",
-                "pushsp r30-r31",
-                "addi -8, r3, r3",
-                "stsr 5, r1, 0",
-                "shr 16, r1",
-                "andi 1, r1, r1",
-                "st.w r1, 4[r3]",
-                "bz 8f",
-                "stsr 6, r1, 0",
-                "st.w r1, 0[r3]",
-                "8:",
-                "jarl {handler}, r31",
-                "ld.w 4[r3], r1",
-                "cmp r0, r1",
-                "bz 9f",
-                "ld.w 0[r3], r1",
-                "ldsr r1, 6, 0",
-                "9:",
-                "addi 8, r3, r3",
-                "popsp r30-r31",
-                "popsp r6-r19",
-                "popsp r1-r2",
-                "feret",
-                handler = sym $handler,
-            );
-        }
-        #[cfg(not(target_feature = "fpu"))]
-        #[unsafe(naked)]
-        #[unsafe(no_mangle)]
-        $vis unsafe extern "C" fn $isr() {
-            core::arch::naked_asm!(
-                "pushsp r1-r2",
-                "pushsp r6-r19",
-                "pushsp r30-r31",
-                "jarl {handler}, r31",
-                "popsp r30-r31",
-                "popsp r6-r19",
-                "popsp r1-r2",
-                "feret",
-                handler = sym $handler,
-            );
-        }
+        $crate::__rh850_isr_with_fpsr!(
+            __rh850_isr_trampoline_impl,
+            $vis $isr => $handler,
+            prologue: ["pushsp r1-r2", "pushsp r6-r19", "pushsp r30-r31"],
+            pre_call: [],
+            post_call: [],
+            epilogue: ["popsp r30-r31", "popsp r6-r19", "popsp r1-r2", "feret"]
+        );
     };
 }
 
@@ -1275,44 +1194,14 @@ macro_rules! rh850_fe_isr {
 macro_rules! rh850_banked_isr {
     ($vis:vis $isr:ident => $handler:path) => {
         const _: extern "C" fn() = $handler;
-        #[cfg(target_feature = "fpu")]
-        #[unsafe(naked)]
-        #[unsafe(no_mangle)]
-        $vis unsafe extern "C" fn $isr() {
-            core::arch::naked_asm!(
-                "addi -8, r3, r3",
-                "stsr 5, r1, 0",
-                "shr 16, r1",
-                "andi 1, r1, r1",
-                "st.w r1, 4[r3]",
-                "bz 8f",
-                "stsr 6, r1, 0",
-                "st.w r1, 0[r3]",
-                "8:",
-                "jarl {handler}, r31",
-                "ld.w 4[r3], r1",
-                "cmp r0, r1",
-                "bz 9f",
-                "ld.w 0[r3], r1",
-                "ldsr r1, 6, 0",
-                "9:",
-                "addi 8, r3, r3",
-                "resbank",
-                "eiret",
-                handler = sym $handler,
-            );
-        }
-        #[cfg(not(target_feature = "fpu"))]
-        #[unsafe(naked)]
-        #[unsafe(no_mangle)]
-        $vis unsafe extern "C" fn $isr() {
-            core::arch::naked_asm!(
-                "jarl {handler}, r31",
-                "resbank",
-                "eiret",
-                handler = sym $handler,
-            );
-        }
+        $crate::__rh850_isr_with_fpsr!(
+            __rh850_isr_trampoline_impl,
+            $vis $isr => $handler,
+            prologue: [],
+            pre_call: [],
+            post_call: [],
+            epilogue: ["resbank", "eiret"]
+        );
     };
 }
 
@@ -1345,14 +1234,35 @@ macro_rules! rh850_banked_isr {
 macro_rules! rh850_ei_nested_isr {
     ($vis:vis $isr:ident => $handler:path) => {
         const _: extern "C" fn() = $handler;
+        $crate::__rh850_isr_with_fpsr!(
+            __rh850_isr_trampoline_impl,
+            $vis $isr => $handler,
+            prologue: ["pushsp r1-r2", "pushsp r6-r19", "pushsp r30-r31"],
+            pre_call: [
+                "stsr 0, r6, 0",
+                "stsr 1, r7, 0",
+                "pushsp r6-r7",
+                "ei"
+            ],
+            post_call: [
+                "di",
+                "popsp r6-r7",
+                "ldsr r7, 1, 0",
+                "ldsr r6, 0, 0"
+            ],
+            epilogue: ["popsp r30-r31", "popsp r6-r19", "popsp r1-r2", "eiret"]
+        );
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __rh850_isr_with_fpsr {
+    ($impl_macro:ident, $($args:tt)*) => {
         #[cfg(target_feature = "fpu")]
-        #[unsafe(naked)]
-        #[unsafe(no_mangle)]
-        $vis unsafe extern "C" fn $isr() {
-            core::arch::naked_asm!(
-                "pushsp r1-r2",
-                "pushsp r6-r19",
-                "pushsp r30-r31",
+        $crate::$impl_macro!(
+            $($args)*,
+            fpsr_save: [
                 "addi -8, r3, r3",
                 "stsr 5, r1, 0",
                 "shr 16, r1",
@@ -1361,51 +1271,50 @@ macro_rules! rh850_ei_nested_isr {
                 "bz 8f",
                 "stsr 6, r1, 0",
                 "st.w r1, 0[r3]",
-                "8:",
-                "stsr 0, r6, 0",
-                "stsr 1, r7, 0",
-                "pushsp r6-r7",
-                "ei",
-                "jarl {handler}, r31",
-                "di",
-                "popsp r6-r7",
-                "ldsr r7, 1, 0",
-                "ldsr r6, 0, 0",
+                "8:"
+            ],
+            fpsr_restore: [
                 "ld.w 4[r3], r1",
                 "cmp r0, r1",
                 "bz 9f",
                 "ld.w 0[r3], r1",
                 "ldsr r1, 6, 0",
                 "9:",
-                "addi 8, r3, r3",
-                "popsp r30-r31",
-                "popsp r6-r19",
-                "popsp r1-r2",
-                "eiret",
-                handler = sym $handler,
-            );
-        }
+                "addi 8, r3, r3"
+            ]
+        );
         #[cfg(not(target_feature = "fpu"))]
+        $crate::$impl_macro!(
+            $($args)*,
+            fpsr_save: [],
+            fpsr_restore: []
+        );
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __rh850_isr_trampoline_impl {
+    (
+        $vis:vis $isr:ident => $handler:path,
+        prologue: [$($prologue:literal),* $(,)?],
+        pre_call: [$($pre_call:literal),* $(,)?],
+        post_call: [$($post_call:literal),* $(,)?],
+        epilogue: [$($epilogue:literal),* $(,)?],
+        fpsr_save: [$($fpsr_save:literal),* $(,)?],
+        fpsr_restore: [$($fpsr_restore:literal),* $(,)?]
+    ) => {
         #[unsafe(naked)]
         #[unsafe(no_mangle)]
         $vis unsafe extern "C" fn $isr() {
             core::arch::naked_asm!(
-                "pushsp r1-r2",
-                "pushsp r6-r19",
-                "pushsp r30-r31",
-                "stsr 0, r6, 0",
-                "stsr 1, r7, 0",
-                "pushsp r6-r7",
-                "ei",
+                $($prologue,)*
+                $($fpsr_save,)*
+                $($pre_call,)*
                 "jarl {handler}, r31",
-                "di",
-                "popsp r6-r7",
-                "ldsr r7, 1, 0",
-                "ldsr r6, 0, 0",
-                "popsp r30-r31",
-                "popsp r6-r19",
-                "popsp r1-r2",
-                "eiret",
+                $($post_call,)*
+                $($fpsr_restore,)*
+                $($epilogue,)*
                 handler = sym $handler,
             );
         }
@@ -1745,35 +1654,6 @@ macro_rules! __rh850_ei_fxu_isr_impl {
 macro_rules! rh850_ei_fxu_isr {
     ($vis:vis $isr:ident => $handler:path) => {
         const _: extern "C" fn() = $handler;
-        #[cfg(target_feature = "fpu")]
-        $crate::__rh850_ei_fxu_isr_impl!(
-            $vis $isr => $handler,
-            fpsr_save: [
-                "addi -8, r3, r3",
-                "stsr 5, r1, 0",
-                "shr 16, r1",
-                "andi 1, r1, r1",
-                "st.w r1, 4[r3]",
-                "bz 8f",
-                "stsr 6, r1, 0",
-                "st.w r1, 0[r3]",
-                "8:"
-            ],
-            fpsr_restore: [
-                "ld.w 4[r3], r1",
-                "cmp r0, r1",
-                "bz 9f",
-                "ld.w 0[r3], r1",
-                "ldsr r1, 6, 0",
-                "9:",
-                "addi 8, r3, r3"
-            ]
-        );
-        #[cfg(not(target_feature = "fpu"))]
-        $crate::__rh850_ei_fxu_isr_impl!(
-            $vis $isr => $handler,
-            fpsr_save: [],
-            fpsr_restore: []
-        );
+        $crate::__rh850_isr_with_fpsr!(__rh850_ei_fxu_isr_impl, $vis $isr => $handler);
     };
 }

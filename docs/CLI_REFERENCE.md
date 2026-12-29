@@ -79,7 +79,7 @@ rustauto-self-test --prefix /opt/rustauto --skip-compile-check --json
 
 ## 2. `cargo-rustauto-new`
 
-Offline project scaffolding CLI for all 10 RustAuto targets (6 `#![no_std]` + 4 `std`) and 3 board profiles (`qemu`, `silicon`, `ram-hil`). Generated projects include `.cargo/config.toml` (with `runner = "rustauto-runner"` for QEMU board mode), `rust-toolchain.toml`, `.vscode/settings.json`, and—for C/C++ templates—`.clangd` and `.clang-tidy` presets.
+Offline project scaffolding CLI for all 10 RustAuto targets (6 `#![no_std]` + 4 `std`) and 3 board profiles (`qemu`, `silicon`, `ram-hil`). Generated projects include `.cargo/config.toml` (with `runner = "rustauto-runner"` for QEMU board mode), `rust-toolchain.toml` (auto-pinned to `rustauto-<version>` when `BUILD_METADATA.txt` is present), `.vscode/settings.json`, `.vscode/tasks.json`, `.vscode/launch.json` (with `preLaunchTask` wiring), starter debugger configs (`debug.cmm`, `.gdbinit`, `debug.wsx`, `debug.xjrf`), and—for C/C++ templates—`.clangd`, `.clang-tidy`, and (for `cmake-cpp`) `CMakePresets.json`.
 
 ### Usage
 
@@ -98,9 +98,11 @@ cargo-rustauto-new <PATH> [OPTIONS]
 | `--board <MODE>` | Target board profile: `qemu`, `silicon`, or `ram-hil` (default: `qemu` for TriCore, `silicon` for RH850) |
 | `--cpu <CPU>` | Override CPU derivative (validated against target catalog) |
 | `--name <NAME>` | Override Cargo package / project name (default: `<PATH>` basename) |
-| `--prefix <DIR>` | RustAuto toolchain prefix containing `share/rustauto/` |
+| `--prefix <DIR>` | RustAuto toolchain prefix containing `share/rustauto/` (fails closed if directory does not exist) |
 | `--toolchain-dir <DIR>` | Alias for `--prefix` |
-| `--rustup-toolchain <NAME>` | Rustup toolchain name written into `.vscode/settings.json` (default: `rustauto`) |
+| `--allow-missing-prefix` | Allow scaffolding even when no installed RustAuto toolchain prefix is found |
+| `--rustup-toolchain <NAME>` | Rustup toolchain name written into `rust-toolchain.toml` and `.vscode/settings.json` (default: `rustauto-<version>` from `BUILD_METADATA.txt`, or `rustauto`) |
+| `--debuggers <LIST>` | Comma-separated starter debugger configs to emit: `trace32`, `gdb`, `ude`, `winidea`, `all`, or `none` (default: `all`) |
 | `--vendor-crates` | Copy bundled companion crates (e.g., `rustauto-cc`) into `<PATH>/vendor/` |
 | `--force` | Allow scaffolding into a non-empty directory and overwriting existing files |
 | `-h`, `--help` | Print help message and exit `0` |
@@ -156,8 +158,9 @@ cargo run --offline --release [-- [OPTIONS]]
 | `--gdb-target <H:P>` | Remote GDB server address for `--backend gdb` |
 | `--gdb-bin <PATH>` | GDB executable path or name for `--backend gdb` |
 | `--gdb-mode <MODE>` | GDB execution mode: `batch` (default) or `interactive` |
+| `--gdb-stream` | Use GDB-MI memory reads/writes for `_SEGGER_RTT` console streaming in `--backend gdb` |
 | `--sim-cmd <TEMPLATE>` | External simulator command template for `--backend external` (placeholders: `{elf}`, `{cpu}`, `{halt_symbol}`, `{timeout_ms}`) |
-| `-q`, `--quiet` | Suppress streaming target `_SEGGER_RTT` console output (print only the `d2` summary) |
+| `-q`, `--quiet` | Suppress target `_SEGGER_RTT` console output (print only the summary) |
 | `--no-console` | Alias for `--quiet` |
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |
@@ -338,15 +341,24 @@ rustauto-safety-check <rustc|clang|clang++> <compiler-args...>
 
 ### Offline Examples
 
+Release builds on `#![no_std]` safety targets require `overflow-checks = true` in `[profile.release]` (or `-C overflow-checks=yes`), `--remap-path-prefix`, and `-Z emit-stack-sizes`. Projects scaffolded with `cargo rustauto-new` (and the bundled `examples/cargo-nostd-demo` / `examples/cargo-c-ffi-demo` demos) preconfigure these flags in `Cargo.toml` and `.cargo/config.toml`.
+
 ```bash
-# Enforce ISO 26262-8 release safety flags during a Cargo build and emit an audit manifest
+# Enforce ISO 26262-8 release safety flags in a project preconfigured by `cargo rustauto-new`
+RUSTC_WRAPPER=rustauto-safety-check \
+RUSTAUTO_SAFETY_PROFILE=release \
+RUSTAUTO_AUDIT_MANIFEST=target/safety-audit.json \
+  cargo build --offline --release --target tricore-tc18-unknown-none-eabi
+
+# Or pass mandatory release flags explicitly via RUSTFLAGS for an unconfigured project
+RUSTFLAGS="-C overflow-checks=yes --remap-path-prefix=$(pwd)=/src -Z emit-stack-sizes" \
 RUSTC_WRAPPER=rustauto-safety-check \
 RUSTAUTO_SAFETY_PROFILE=release \
 RUSTAUTO_AUDIT_MANIFEST=target/safety-audit.json \
   cargo build --offline --release --target tricore-tc18-unknown-none-eabi
 
 # Wrap a standalone Clang invocation directly
-rustauto-safety-check clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -ffreestanding -c driver.c -o driver.o
+rustauto-safety-check clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -ffreestanding -fstack-size-section -ffile-prefix-map=$(pwd)=/src -c driver.c -o driver.o
 ```
 
 ---
@@ -380,6 +392,42 @@ rustauto-stack-analyzer <elf32> [OPTIONS]
 | `--json` | Emit machine-readable JSON report to stdout |
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |
+
+### JSON Configuration Manifest (`--config <file.json>`)
+
+The JSON manifest root must be an object containing any subset of the seven supported keys below. Unknown keys and type mismatches are rejected with exit code `1`.
+
+| Key | JSON Type | Description | CLI / ELF Precedence |
+| :--- | :--- | :--- | :--- |
+| `entries` | `string[]` | Entry-point symbol names to analyze | Merged with repeatable `--entry <sym>` flags |
+| `isrs` | `{"symbol": string, "priority": u32}[]` | Interrupt service routines and numeric preemption priorities | Merged with repeatable `--isr <sym>:<prio>` flags |
+| `indirect_calls` | `{"<caller>[@offset]": string[]}` | Allowed target callees for indirect call sites (optional `@offset` in decimal or `0x` hex) | Merged with `--indirect-calls <file>` |
+| `stack_overrides` | `{"<symbol>": u64}` | Manual worst-case frame size in bytes (e.g., for hand-written assembly or dynamic `alloca`) | Config-only override; takes precedence over `.stack_sizes` and disassembly |
+| `max_stack` | `u64 \| null` | Maximum allowed stack usage in bytes | Overridden by `--max-stack`; overrides ELF `.stack` / `__STACK_BEGIN`..`__STACK_END` budget |
+| `max_csa` | `u64 \| null` | Maximum allowed TriCore CSA frames | Overridden by `--max-csa`; overrides ELF `.csa` / `__CSA_BEGIN`..`__CSA_END` budget |
+| `strict` | `boolean` | Fail on recursion, unresolved indirect calls, unknown frames, or dynamic stack allocations | Overridden by `--strict` or `--no-strict` |
+
+Example `stack-budget.json`:
+
+```json
+{
+  "entries": ["_start", "main_loop"],
+  "isrs": [
+    { "symbol": "can_rx_isr", "priority": 10 },
+    { "symbol": "timer_isr", "priority": 20 }
+  ],
+  "indirect_calls": {
+    "dispatch_cmd": ["handler_a", "handler_b"],
+    "driver_poll@0x14": ["can_poll"]
+  },
+  "stack_overrides": {
+    "asm_context_switch": 64
+  },
+  "max_stack": 2048,
+  "max_csa": 16,
+  "strict": true
+}
+```
 
 ### Exit Codes
 

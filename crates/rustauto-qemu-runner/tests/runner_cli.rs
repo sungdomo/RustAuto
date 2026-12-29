@@ -1017,3 +1017,176 @@ fn runner_invalid_flag_uses_shared_print_arg_error_and_exits_two() {
         "expected help hint, got:\n{stderr}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn runner_gdb_backend_bidirectional_rtt_batch_quiet_and_echo() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let bin = env!("CARGO_BIN_EXE_rustauto-runner");
+    let td = TempDir::new("gdb-rtt-cli");
+    let rh850_elf = td.path().join("rh850_rtt.elf");
+    let tricore_elf = td.path().join("tricore_rtt.elf");
+    let mock_gdb = td.path().join("mock-gdb-rtt.py");
+
+    fs::write(
+        &rh850_elf,
+        build_exec_elf_with_symbols(
+            EM_V800,
+            0xFE00_0000,
+            &[0x00, 0x00, 0x00, 0x00, 0x80, 0x07],
+            &[
+                ("_start", 0xFE00_0000, 4),
+                ("_halt", 0xFE00_0004, 2),
+                ("_SEGGER_RTT", 0xFDE0_0100, 72),
+            ],
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        &tricore_elf,
+        build_exec_elf_with_symbols(
+            EM_TRICORE,
+            0x8000_0000,
+            &[0x00, 0x00, 0x82, 0x52, 0x3c, 0x00],
+            &[
+                ("_start", 0x8000_0000, 4),
+                ("_halt", 0x8000_0004, 2),
+                ("_SEGGER_RTT", 0xD000_0100, 72),
+            ],
+        ),
+    )
+    .unwrap();
+
+    // Mock GDB that parses the generated batch script, reads any restored RTT down
+    // buffer file, echoes it back through aUp[0], and dumps CB + up-buffer files.
+    write_exec_script(
+        &mock_gdb,
+        r#"#!/usr/bin/env python3
+import re, struct, sys
+
+args = sys.argv[1:]
+script_path = args[args.index("-x") + 1]
+script = open(script_path, "r", encoding="utf-8").read()
+
+down_data = b""
+m_down = re.search(r"restore\s+(\S+)\s+binary\s+\$rtt_down_buf", script)
+if m_down:
+    down_data = open(m_down.group(1), "rb").read()
+
+msg = b"hello from firmware\n"
+if down_data:
+    msg += b"stdin=" + down_data
+
+up_addr = 0xD0000200
+down_addr = 0xD0000600
+cb = bytearray(72)
+cb[0:10] = b"SEGGER RTT"
+struct.pack_into("<ii", cb, 16, 1, 1)
+struct.pack_into("<IIIIII", cb, 24, 0x80001000, up_addr, 1024, len(msg), 0, 0)
+struct.pack_into("<IIIIII", cb, 48, 0x80001000, down_addr, 256, len(down_data), len(down_data), 0)
+up_ram = bytearray(1024)
+up_ram[0:len(msg)] = msg
+
+m_cb = re.search(r"dump binary memory (\S+) 0x[0-9a-f]+ 0x[0-9a-f]+", script)
+if m_cb:
+    open(m_cb.group(1), "wb").write(cb)
+
+m_up = re.search(r"dump binary memory (\S+) \$rtt_up_buf", script)
+if m_up:
+    open(m_up.group(1), "wb").write(up_ram)
+
+print("RUSTAUTO_RET=0x0000002a")
+"#,
+    );
+
+    // 1. RH850 ELF with piped stdin echoed back through RTT up buffer before summary
+    let mut child = Command::new(bin)
+        .args([
+            "--backend",
+            "gdb",
+            "--gdb-target",
+            "localhost:2331",
+            "--gdb-bin",
+        ])
+        .arg(&mock_gdb)
+        .arg(&rh850_elf)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"cmd42\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let hello_pos = stdout
+        .find("hello from firmware\nstdin=cmd42\n")
+        .unwrap_or_else(|| panic!("missing RTT echo in stdout:\n{stdout}"));
+    let summary_pos = stdout
+        .find("[rustauto-runner]")
+        .unwrap_or_else(|| panic!("missing summary in stdout:\n{stdout}"));
+    assert!(
+        hello_pos < summary_pos,
+        "console must precede summary:\n{stdout}"
+    );
+    assert!(stdout.contains("r10 = 42 (0x0000002a)"), "{stdout}");
+
+    // 2. TriCore ELF over --backend gdb captures console output and d2
+    let tc_out = Command::new(bin)
+        .args([
+            "--backend",
+            "gdb",
+            "--gdb-target",
+            "localhost:2331",
+            "--gdb-bin",
+        ])
+        .arg(&mock_gdb)
+        .arg(&tricore_elf)
+        .output()
+        .unwrap();
+    assert!(
+        tc_out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&tc_out.stderr)
+    );
+    let tc_stdout = String::from_utf8_lossy(&tc_out.stdout);
+    assert!(tc_stdout.contains("hello from firmware\n"), "{tc_stdout}");
+    assert!(tc_stdout.contains("d2 = 42 (0x0000002a)"), "{tc_stdout}");
+
+    // 3. --quiet suppresses RTT console output in --backend gdb
+    let quiet_out = Command::new(bin)
+        .args([
+            "--backend",
+            "gdb",
+            "--gdb-target",
+            "localhost:2331",
+            "--gdb-bin",
+        ])
+        .arg(&mock_gdb)
+        .arg("--quiet")
+        .arg(&rh850_elf)
+        .output()
+        .unwrap();
+    assert!(
+        quiet_out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&quiet_out.stderr)
+    );
+    let quiet_stdout = String::from_utf8_lossy(&quiet_out.stdout);
+    assert!(
+        !quiet_stdout.contains("hello from firmware"),
+        "{quiet_stdout}"
+    );
+    assert!(
+        quiet_stdout.contains("r10 = 42 (0x0000002a)"),
+        "{quiet_stdout}"
+    );
+    assert_eq!(quiet_stdout.lines().count(), 1, "{quiet_stdout}");
+}

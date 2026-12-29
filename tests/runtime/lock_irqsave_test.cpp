@@ -23,6 +23,7 @@ extern void *ra_malloc(size_t size);
 extern void *ra_realloc(void *ptr, size_t size);
 extern void ra_free(void *ptr);
 extern int _rustauto_putc(int c);
+extern int _rustauto_getc(void);
 extern int ra_cxa_guard_acquire(uint64_t *guard);
 extern void ra_cxa_guard_release(uint64_t *guard);
 extern void ra_cxa_guard_abort(uint64_t *guard);
@@ -155,12 +156,13 @@ static void verify_runtime_locks_with_irq_state(uint32_t initial_irq) {
   assert(g_save_count - s0 == g_restore_count - r0);
   assert(__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) == initial_irq);
 
-  /* 2. g_rtt_lock: _rustauto_putc */
+  /* 2. g_rtt_lock: _rustauto_putc and _rustauto_getc */
   s0 = g_save_count;
   r0 = g_restore_count;
   assert(_rustauto_putc('X') == 'X');
-  assert(g_save_count == s0 + 1u);
-  assert(g_restore_count == r0 + 1u);
+  assert(_rustauto_getc() == EOF);
+  assert(g_save_count == s0 + 2u);
+  assert(g_restore_count == r0 + 2u);
   assert(__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) == initial_irq);
 
   /* 3. g_term_lock: std::set_terminate / std::get_terminate */

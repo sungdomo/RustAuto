@@ -17,15 +17,21 @@ typedef struct {
   int32_t MaxNumUpBuffers;
   int32_t MaxNumDownBuffers;
   HostRttUp aUp[1];
+  HostRttUp aDown[1];
 } HostRttCb;
 
 extern HostRttCb _SEGGER_RTT;
 extern int ra_printf(const char *fmt, ...);
 extern int ra_puts(const char *s);
+extern int ra_getchar(void);
 extern size_t _rustauto_write(const char *buf, size_t len);
+extern size_t _rustauto_read(char *buf, size_t len);
 
 static char g_custom_buf[128];
 static size_t g_custom_len = 0;
+
+static const char g_custom_in[] = "XYZ";
+static size_t g_custom_in_pos = 0;
 
 /* Strong user override must replace weak RTT _rustauto_putc cleanly. */
 int _rustauto_putc(int c) {
@@ -34,6 +40,13 @@ int _rustauto_putc(int c) {
     g_custom_buf[g_custom_len] = '\0';
   }
   return c & 0xFF;
+}
+
+/* Strong user override must replace weak RTT _rustauto_getc cleanly. */
+int _rustauto_getc(void) {
+  if (g_custom_in[g_custom_in_pos] == '\0')
+    return EOF;
+  return (unsigned char)g_custom_in[g_custom_in_pos++];
 }
 
 int main(void) {
@@ -52,6 +65,14 @@ int main(void) {
   assert(strcmp(g_custom_buf, "custom=99 ok\nbatch!") == 0);
   assert(_SEGGER_RTT.aUp[0].WrOff == 0u);
   assert(_SEGGER_RTT.aUp[0].RdOff == 0u);
+
+  /* ra_getchar and _rustauto_read must route through strong _rustauto_getc. */
+  assert(ra_getchar() == 'X');
+  char in_buf[8] = {0};
+  assert(_rustauto_read(in_buf, sizeof(in_buf)) == 2u);
+  assert(memcmp(in_buf, "YZ", 2u) == 0);
+  assert(ra_getchar() == EOF);
+  assert(_SEGGER_RTT.aDown[0].RdOff == 0u);
 
   printf("stdio_rtt_override_test: PASS\n");
   return 0;

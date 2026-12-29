@@ -55,6 +55,8 @@ _start:
 	tricore_init_csa_from_regs
 	tricore_set_isp __ISTACK1
 	tricore_init_vectors_tc4xx
+	mov d4, 1
+	call _rustauto_secondary_watchdog_init
 	call rust_main_core1
 	j _halt
 
@@ -70,6 +72,8 @@ _start:
 	tricore_init_csa_from_regs
 	tricore_set_isp __ISTACK2
 	tricore_init_vectors_tc4xx
+	mov d4, 2
+	call _rustauto_secondary_watchdog_init
 	call rust_main_core2
 	j _halt
 
@@ -85,6 +89,8 @@ _start:
 	tricore_init_csa_from_regs
 	tricore_set_isp __ISTACK3
 	tricore_init_vectors_tc4xx
+	mov d4, 3
+	call _rustauto_secondary_watchdog_init
 	call rust_main_core3
 	j _halt
 
@@ -100,6 +106,8 @@ _start:
 	tricore_init_csa_from_regs
 	tricore_set_isp __ISTACK4
 	tricore_init_vectors_tc4xx
+	mov d4, 4
+	call _rustauto_secondary_watchdog_init
 	call rust_main_core4
 	j _halt
 
@@ -115,6 +123,8 @@ _start:
 	tricore_init_csa_from_regs
 	tricore_set_isp __ISTACK5
 	tricore_init_vectors_tc4xx
+	mov d4, 5
+	call _rustauto_secondary_watchdog_init
 	call rust_main_core5
 
 	.globl _halt
@@ -128,6 +138,12 @@ _halt:
 	.p2align 1
 	.type _rustauto_watchdog_init,@function
 _rustauto_watchdog_init:
+	ret
+
+	.weak _rustauto_secondary_watchdog_init
+	.p2align 1
+	.type _rustauto_secondary_watchdog_init,@function
+_rustauto_secondary_watchdog_init:
 	ret
 
 	.weak _rustauto_clock_init

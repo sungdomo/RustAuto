@@ -132,12 +132,102 @@ pub struct IsrLevelReport {
     pub worst_isr: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorTableKind {
+    Trap,
+    Interrupt,
+    HypervisorTrap,
+}
+
+impl VectorTableKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Trap => "trap",
+            Self::Interrupt => "interrupt",
+            Self::HypervisorTrap => "hv_trap",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrapReport {
+    pub symbol: String,
+    pub table_kind: VectorTableKind,
+    pub trap_class: u32,
+    pub worst_stack_bytes: u64,
+    pub worst_csa_frames: u64,
+    pub worst_upper_csa_frames: u64,
+    pub worst_lower_csa_frames: u64,
+    pub critical_chain: Vec<String>,
+    pub has_cycle: bool,
+    pub unresolved_indirect: bool,
+    pub has_unknown_frame: bool,
+    pub has_dynamic_stack: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CoreConfig {
+    pub entries: Vec<String>,
+    pub isrs: Vec<IsrSpec>,
+    pub ustack_budget_bytes: Option<u64>,
+    pub istack_budget_bytes: Option<u64>,
+    pub csa_budget_frames: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreReport {
+    pub core_id: u8,
+    pub name: String,
+    pub entries: Vec<String>,
+    pub isrs: Vec<String>,
+    pub traps: Vec<String>,
+    pub isr_preemption_levels: Vec<IsrLevelReport>,
+    pub worst_ustack_bytes: u64,
+    pub worst_istack_bytes: u64,
+    pub worst_isr_stack_bytes: u64,
+    pub worst_trap_stack_bytes: u64,
+    pub worst_user_csa_frames: u64,
+    pub worst_isr_csa_frames: u64,
+    pub worst_trap_csa_frames: u64,
+    pub worst_csa_frames: u64,
+    pub elf_ustack_budget_bytes: Option<u64>,
+    pub elf_istack_budget_bytes: Option<u64>,
+    pub elf_csa_budget_frames: Option<u64>,
+    pub effective_ustack_budget_bytes: Option<u64>,
+    pub effective_istack_budget_bytes: Option<u64>,
+    pub effective_csa_budget_frames: Option<u64>,
+}
+
+impl CoreReport {
+    pub fn ustack_passed(&self) -> bool {
+        self.effective_ustack_budget_bytes
+            .is_none_or(|limit| self.worst_ustack_bytes <= limit)
+    }
+
+    pub fn istack_passed(&self) -> bool {
+        self.effective_istack_budget_bytes
+            .is_none_or(|limit| self.worst_istack_bytes <= limit)
+    }
+
+    pub fn csa_passed(&self) -> bool {
+        self.effective_csa_budget_frames
+            .is_none_or(|limit| self.worst_csa_frames <= limit)
+    }
+
+    pub fn budget_passed(&self) -> bool {
+        self.ustack_passed() && self.istack_passed() && self.csa_passed()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AnalyzerConfig {
     pub entries: Vec<String>,
     pub isrs: Vec<IsrSpec>,
     pub indirect_calls: BTreeMap<String, BTreeSet<String>>,
     pub stack_overrides: BTreeMap<String, u64>,
+    pub recursion_bounds: BTreeMap<String, u32>,
+    pub isr_cores: BTreeMap<String, Vec<u8>>,
+    pub cores: BTreeMap<u8, CoreConfig>,
     pub max_stack: Option<u64>,
     pub max_csa: Option<u64>,
     pub strict: bool,
@@ -169,6 +259,9 @@ pub struct AnalysisReport {
     pub entries: Vec<EntryReport>,
     pub isrs: Vec<IsrReport>,
     pub isr_preemption_levels: Vec<IsrLevelReport>,
+    pub traps: Vec<TrapReport>,
+    pub cores: Vec<CoreReport>,
+    pub diagnostics: Vec<String>,
     pub system_worst_stack_bytes: u64,
     pub system_worst_csa_frames: u64,
     pub elf_stack_budget_bytes: Option<u64>,
@@ -196,6 +289,9 @@ impl AnalysisReport {
     }
 
     pub fn budget_passed(&self) -> bool {
+        if !self.cores.is_empty() {
+            return self.cores.iter().all(CoreReport::budget_passed);
+        }
         let entries_ok = self.entries.iter().all(|e| self.entry_budget_passed(e));
         let sys_stack_ok = self
             .effective_max_stack_bytes
@@ -370,6 +466,31 @@ fn validate_config_symbols(
     for sym in cfg.stack_overrides.keys() {
         if !funcs.contains_key(sym) {
             missing.push((sym.clone(), "stack_overrides".to_string()));
+        }
+    }
+    for sym in cfg.recursion_bounds.keys() {
+        if !funcs.contains_key(sym) {
+            missing.push((sym.clone(), "recursion_bounds".to_string()));
+        }
+    }
+    for sym in cfg.isr_cores.keys() {
+        if !funcs.contains_key(sym) {
+            missing.push((sym.clone(), "isr_cores".to_string()));
+        }
+    }
+    for (&core_id, core_cfg) in &cfg.cores {
+        for entry in &core_cfg.entries {
+            if !funcs.contains_key(entry) {
+                missing.push((entry.clone(), format!("cores.cpu{core_id}.entries")));
+            }
+        }
+        for isr in &core_cfg.isrs {
+            if !funcs.contains_key(&isr.symbol) {
+                missing.push((
+                    isr.symbol.clone(),
+                    format!("cores.cpu{core_id}.isrs (priority {})", isr.priority),
+                ));
+            }
         }
     }
 
@@ -636,17 +757,26 @@ pub fn decode_tricore_calls_with_rodata(
                         clear_caller_saved(&mut dreg, &mut areg);
                     }
                 }
-                0xED => {
-                    // CALLA32 — 24-bit absolute segmented target (upper CSA)
+                0xED | 0x9D => {
+                    // CALLA32 (0xED -> Call) / JA32 (0x9D -> TailJump) — 24-bit absolute segmented target
                     let d24 = (u32::from(b1) << 16) | (u32::from(b3) << 8) | u32::from(b2);
                     let target = ((d24 >> 20) << 28) | ((d24 & 0xF_FFFF) << 1);
-                    if let Some(name) = addr_to_func.get(&target) {
+                    let is_call = b0 == 0xED;
+                    if (is_call || target < base_addr || target >= func_end)
+                        && let Some(name) = addr_to_func.get(&target)
+                    {
                         direct_out.insert(CallEdge {
                             target: name.clone(),
-                            kind: CallEdgeKind::Call,
+                            kind: if is_call {
+                                CallEdgeKind::Call
+                            } else {
+                                CallEdgeKind::TailJump
+                            },
                         });
                     }
-                    clear_caller_saved(&mut dreg, &mut areg);
+                    if is_call {
+                        clear_caller_saved(&mut dreg, &mut areg);
+                    }
                 }
                 0x2D => {
                     // CALLI (op2 = 0x00 or 0x01) — indirect call (upper CSA)
@@ -1360,8 +1490,72 @@ impl<'a> CallGraph<'a> {
         self.names.len()
     }
 
+    #[cfg(test)]
     fn compute_scc_partition(&self) -> SccPartition {
+        self.compute_scc_partition_with_bounds(&BTreeMap::new()).0
+    }
+
+    fn is_scc_fully_bounded(&self, scc_ids: &[usize], bounds: &[Option<u32>]) -> bool {
+        if !scc_ids.iter().any(|&id| bounds[id].is_some()) {
+            return false;
+        }
+        let scc_set: BTreeSet<usize> = scc_ids.iter().copied().collect();
+        let unbounded: Vec<usize> = scc_ids
+            .iter()
+            .copied()
+            .filter(|&id| bounds[id].is_none())
+            .collect();
+        if unbounded.is_empty() {
+            return true;
+        }
+        let mut in_deg: HashMap<usize, usize> = unbounded.iter().map(|&id| (id, 0usize)).collect();
+        let mut sub_adj: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &u in &unbounded {
+            for &(v, _) in &self.adj[u] {
+                if scc_set.contains(&v) && bounds[v].is_none() {
+                    if v == u {
+                        return false;
+                    }
+                    sub_adj.entry(u).or_default().push(v);
+                    if let Some(d) = in_deg.get_mut(&v) {
+                        *d += 1;
+                    }
+                }
+            }
+        }
+        let mut queue: Vec<usize> = in_deg
+            .iter()
+            .filter_map(|(&u, &d)| (d == 0).then_some(u))
+            .collect();
+        let mut visited = 0usize;
+        while let Some(u) = queue.pop() {
+            visited += 1;
+            if let Some(neighbors) = sub_adj.get(&u) {
+                for &v in neighbors {
+                    if let Some(d) = in_deg.get_mut(&v) {
+                        *d -= 1;
+                        if *d == 0 {
+                            queue.push(v);
+                        }
+                    }
+                }
+            }
+        }
+        visited == unbounded.len()
+    }
+
+    fn compute_scc_partition_with_bounds(
+        &self,
+        recursion_bounds: &BTreeMap<String, u32>,
+    ) -> (SccPartition, Vec<bool>) {
         let n = self.len();
+        let mut bounds = vec![None; n];
+        for (sym, &limit) in recursion_bounds {
+            if let Some(&id) = self.name_to_id.get(sym.as_str()) {
+                bounds[id] = Some(limit);
+            }
+        }
+        let mut in_bounded_scc = vec![false; n];
         let mut index = 0usize;
         let mut indices = vec![None; n];
         let mut low = vec![0usize; n];
@@ -1419,12 +1613,18 @@ impl<'a> CallGraph<'a> {
                         let cyclic = scc_ids.len() > 1 || is_self_loop;
                         if cyclic {
                             scc_ids.sort_unstable();
-                            recursive_sccs.push(
-                                scc_ids
-                                    .iter()
-                                    .map(|&id| self.names[id].to_string())
-                                    .collect(),
-                            );
+                            if self.is_scc_fully_bounded(&scc_ids, &bounds) {
+                                for &id in &scc_ids {
+                                    in_bounded_scc[id] = true;
+                                }
+                            } else {
+                                recursive_sccs.push(
+                                    scc_ids
+                                        .iter()
+                                        .map(|&id| self.names[id].to_string())
+                                        .collect(),
+                                );
+                            }
                         }
                         sccs.push(scc_ids);
                         is_cyclic.push(cyclic);
@@ -1437,13 +1637,15 @@ impl<'a> CallGraph<'a> {
                 }
             }
         }
-
-        SccPartition {
-            node_scc,
-            sccs,
-            is_cyclic,
-            recursive_sccs,
-        }
+        (
+            SccPartition {
+                node_scc,
+                sccs,
+                is_cyclic,
+                recursive_sccs,
+            },
+            in_bounded_scc,
+        )
     }
 
     #[cfg(test)]
@@ -1770,6 +1972,313 @@ impl<'a> CallGraph<'a> {
             has_dynamic_stack: res.has_dynamic_stack,
         })
     }
+
+    fn compute_worst_root_bounded(
+        &self,
+        name: &str,
+        is_tricore: bool,
+        scc_partition: &SccPartition,
+        memo: &mut [Option<WorstMemo>],
+        rec_ctx: &RecursionBoundsCtx,
+        scratch: &mut WorstScratch,
+    ) -> Result<WorstResult, String> {
+        if !rec_ctx.has_any_bounded {
+            return self.compute_worst_root(name, is_tricore, scc_partition, memo);
+        }
+        let Some(&start_id) = self.name_to_id.get(name) else {
+            return Ok(WorstResult {
+                stack_bytes: 0,
+                upper_csa: 0,
+                lower_csa: 0,
+                chain: vec![name.to_string()],
+                has_cycle: false,
+                unresolved_indirect: false,
+                has_unknown_frame: false,
+                has_dynamic_stack: false,
+            });
+        };
+
+        struct BoundedFrame {
+            id: usize,
+            depth: usize,
+            min_backedge_depth: usize,
+            next_edge: usize,
+            best_child_stack: u64,
+            best_child_stack_csa: u64,
+            best_child_upper_csa: u64,
+            best_child_lower_csa: u64,
+            best_child_chain: Vec<usize>,
+            has_cycle: bool,
+            unresolved: bool,
+            has_unknown: bool,
+            has_dynamic: bool,
+            touched_bounded: bool,
+        }
+
+        let make_frame = |node_id: usize, depth: usize| -> BoundedFrame {
+            let (best_child_upper_csa, best_child_lower_csa) = if is_tricore {
+                let u = self.unbound_indirect_csa[node_id];
+                let e = self.external_edge_csa[node_id];
+                if e.0 + e.1 > u.0 + u.1 { e } else { u }
+            } else {
+                (0, 0)
+            };
+            BoundedFrame {
+                id: node_id,
+                depth,
+                min_backedge_depth: usize::MAX,
+                next_edge: 0,
+                best_child_stack: 0,
+                best_child_stack_csa: 0,
+                best_child_upper_csa,
+                best_child_lower_csa,
+                best_child_chain: Vec::new(),
+                has_cycle: false,
+                unresolved: self.has_unresolved_indirect[node_id],
+                has_unknown: self.has_unknown_frame[node_id],
+                has_dynamic: self.has_dynamic_stack[node_id],
+                touched_bounded: rec_ctx.in_bounded_scc[node_id],
+            }
+        };
+
+        let apply_child = |parent: &mut BoundedFrame,
+                           kind: CallEdgeKind,
+                           child: WorstMemo,
+                           child_chain: Vec<usize>,
+                           parent_name: &str|
+         -> Result<(), String> {
+            let (edge_upper, edge_lower) = if is_tricore {
+                kind.tricore_csa_cost()
+            } else {
+                (0, 0)
+            };
+            parent.has_cycle |= child.has_cycle;
+            parent.unresolved |= child.unresolved_indirect;
+            parent.has_unknown |= child.has_unknown_frame;
+            parent.has_dynamic |= child.has_dynamic_stack;
+
+            let path_upper = edge_upper.checked_add(child.upper_csa).ok_or_else(|| {
+                format!("CSA frame count overflow while analyzing '{parent_name}'")
+            })?;
+            let path_lower = edge_lower.checked_add(child.lower_csa).ok_or_else(|| {
+                format!("CSA frame count overflow while analyzing '{parent_name}'")
+            })?;
+            let path_csa = path_upper.checked_add(path_lower).ok_or_else(|| {
+                format!("CSA frame count overflow while analyzing '{parent_name}'")
+            })?;
+
+            if path_csa > parent.best_child_upper_csa + parent.best_child_lower_csa {
+                parent.best_child_upper_csa = path_upper;
+                parent.best_child_lower_csa = path_lower;
+            }
+            if child.stack_bytes > parent.best_child_stack
+                || (child.stack_bytes == parent.best_child_stack
+                    && path_csa > parent.best_child_stack_csa)
+            {
+                parent.best_child_stack = child.stack_bytes;
+                parent.best_child_stack_csa = path_csa;
+                parent.best_child_chain = child_chain;
+            }
+            Ok(())
+        };
+
+        let mut active_count = vec![0u32; self.len()];
+        let mut active_depth = vec![None::<usize>; self.len()];
+        active_count[start_id] = 1;
+        active_depth[start_id] = Some(0);
+        let mut frames = vec![make_frame(start_id, 0)];
+
+        loop {
+            let frame = frames.last_mut().unwrap();
+            let node_id = frame.id;
+            if frame.next_edge < self.adj[node_id].len() {
+                let (callee_id, kind) = self.adj[node_id][frame.next_edge];
+                frame.next_edge += 1;
+
+                if rec_ctx.in_bounded_scc[callee_id] {
+                    if let Some(limit) = rec_ctx.bounds[callee_id]
+                        && active_count[callee_id] >= limit
+                    {
+                        continue;
+                    }
+                    let next_depth = frame.depth + 1;
+                    active_count[callee_id] += 1;
+                    if active_depth[callee_id].is_none() {
+                        active_depth[callee_id] = Some(next_depth);
+                    }
+                    frames.push(make_frame(callee_id, next_depth));
+                    continue;
+                }
+
+                if callee_id == node_id {
+                    let (edge_upper, edge_lower) = if is_tricore {
+                        kind.tricore_csa_cost()
+                    } else {
+                        (0, 0)
+                    };
+                    frame.has_cycle = true;
+                    frame.min_backedge_depth = frame.min_backedge_depth.min(frame.depth);
+                    if edge_upper + edge_lower
+                        > frame.best_child_upper_csa + frame.best_child_lower_csa
+                    {
+                        frame.best_child_upper_csa = edge_upper;
+                        frame.best_child_lower_csa = edge_lower;
+                    }
+                    continue;
+                }
+
+                if let Some(cached) = scratch.memo[callee_id] {
+                    let cached_chain = self.reconstruct_chain_ids(callee_id, &scratch.memo);
+                    apply_child(frame, kind, cached, cached_chain, self.names[node_id])?;
+                } else if let Some(anc_depth) = active_depth[callee_id] {
+                    frame.min_backedge_depth = frame.min_backedge_depth.min(anc_depth);
+                    const CYCLE_MEMO: WorstMemo = WorstMemo {
+                        stack_bytes: 0,
+                        upper_csa: 0,
+                        lower_csa: 0,
+                        best_callee: None,
+                        has_cycle: true,
+                        unresolved_indirect: false,
+                        has_unknown_frame: false,
+                        has_dynamic_stack: false,
+                    };
+                    apply_child(frame, kind, CYCLE_MEMO, Vec::new(), self.names[node_id])?;
+                } else {
+                    let next_depth = frame.depth + 1;
+                    active_count[callee_id] += 1;
+                    active_depth[callee_id] = Some(next_depth);
+                    frames.push(make_frame(callee_id, next_depth));
+                }
+            } else {
+                let frame = frames.pop().unwrap();
+                active_count[frame.id] -= 1;
+                if active_count[frame.id] == 0 {
+                    active_depth[frame.id] = None;
+                }
+                let node_name = self.names[frame.id];
+
+                let self_lower_csa = if is_tricore && self.has_svlcx[frame.id] {
+                    1u64
+                } else {
+                    0u64
+                };
+                let total_stack = self.frame_bytes[frame.id]
+                    .checked_add(frame.best_child_stack)
+                    .ok_or_else(|| format!("stack usage overflow while analyzing '{node_name}'"))?;
+                let total_lower = self_lower_csa
+                    .checked_add(frame.best_child_lower_csa)
+                    .ok_or_else(|| {
+                        format!("CSA frame count overflow while analyzing '{node_name}'")
+                    })?;
+                frame
+                    .best_child_upper_csa
+                    .checked_add(total_lower)
+                    .ok_or_else(|| {
+                        format!("CSA frame count overflow while analyzing '{node_name}'")
+                    })?;
+
+                let best_callee = frame.best_child_chain.first().copied();
+                let res = WorstMemo {
+                    stack_bytes: total_stack,
+                    upper_csa: frame.best_child_upper_csa,
+                    lower_csa: total_lower,
+                    best_callee,
+                    has_cycle: frame.has_cycle,
+                    unresolved_indirect: frame.unresolved,
+                    has_unknown_frame: frame.has_unknown,
+                    has_dynamic_stack: frame.has_dynamic,
+                };
+                if !frame.touched_bounded && frame.min_backedge_depth > frame.depth {
+                    scratch.memo[frame.id] = Some(res);
+                }
+
+                let mut full_chain = Vec::with_capacity(1 + frame.best_child_chain.len());
+                full_chain.push(frame.id);
+                full_chain.extend_from_slice(&frame.best_child_chain);
+
+                if let Some(parent) = frames.last_mut() {
+                    parent.touched_bounded |= frame.touched_bounded;
+                    if frame.min_backedge_depth < frame.depth {
+                        parent.min_backedge_depth =
+                            parent.min_backedge_depth.min(frame.min_backedge_depth);
+                    }
+                    let (_, kind) = self.adj[parent.id][parent.next_edge - 1];
+                    apply_child(parent, kind, res, full_chain, self.names[parent.id])?;
+                } else {
+                    let chain = full_chain
+                        .into_iter()
+                        .map(|id| self.names[id].to_string())
+                        .collect();
+                    return Ok(WorstResult {
+                        stack_bytes: res.stack_bytes,
+                        upper_csa: res.upper_csa,
+                        lower_csa: res.lower_csa,
+                        chain,
+                        has_cycle: res.has_cycle,
+                        unresolved_indirect: res.unresolved_indirect,
+                        has_unknown_frame: res.has_unknown_frame,
+                        has_dynamic_stack: res.has_dynamic_stack,
+                    });
+                }
+            }
+        }
+    }
+
+    fn reconstruct_chain_ids(&self, start: usize, memo: &[Option<WorstMemo>]) -> Vec<usize> {
+        let mut chain = Vec::new();
+        let mut visited = vec![0u64; self.names.len().div_ceil(64)];
+        let mut cur = Some(start);
+        while let Some(id) = cur {
+            let word = id / 64;
+            let bit = 1u64 << (id % 64);
+            if (visited[word] & bit) != 0 {
+                break;
+            }
+            visited[word] |= bit;
+            chain.push(id);
+            cur = memo[id].and_then(|m| m.best_callee);
+        }
+        chain
+    }
+}
+
+struct RecursionBoundsCtx {
+    bounds: Vec<Option<u32>>,
+    in_bounded_scc: Vec<bool>,
+    has_any_bounded: bool,
+}
+
+impl RecursionBoundsCtx {
+    fn build(
+        graph: &CallGraph<'_>,
+        recursion_bounds: &BTreeMap<String, u32>,
+        in_bounded_scc: Vec<bool>,
+    ) -> Self {
+        let mut bounds = vec![None; graph.len()];
+        for (sym, &limit) in recursion_bounds {
+            if let Some(&id) = graph.name_to_id.get(sym.as_str()) {
+                bounds[id] = Some(limit);
+            }
+        }
+        let has_any_bounded = in_bounded_scc.iter().any(|&b| b);
+        Self {
+            bounds,
+            in_bounded_scc,
+            has_any_bounded,
+        }
+    }
+}
+
+struct WorstScratch {
+    memo: Vec<Option<WorstMemo>>,
+}
+
+impl WorstScratch {
+    fn new(len: usize) -> Self {
+        Self {
+            memo: vec![None; len],
+        }
+    }
 }
 
 fn collect_reachable(roots: &[String], funcs: &BTreeMap<String, FuncInfo>) -> BTreeSet<String> {
@@ -1976,6 +2485,108 @@ pub fn estimate_rh850_frame_bytes(code: &[u8]) -> Option<u64> {
     if found { Some(frame) } else { None }
 }
 
+fn parse_core_id_str(s: &str) -> Result<u8, String> {
+    let trimmed = s.trim().to_ascii_lowercase();
+    let num_str = trimmed
+        .strip_prefix("cpu")
+        .or_else(|| trimmed.strip_prefix("tc"))
+        .unwrap_or(&trimmed);
+    let id: u8 = num_str
+        .parse()
+        .map_err(|_| format!("invalid core identifier '{s}': expected 0..=5 or 'cpu0'..'cpu5'"))?;
+    if id > 5 {
+        return Err(format!(
+            "core identifier '{s}' out of range: AURIX supports cores 0..=5"
+        ));
+    }
+    Ok(id)
+}
+
+fn parse_core_id_json(v: &JsonValue, ctx: &str) -> Result<u8, String> {
+    match v {
+        JsonValue::Number(_) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| format!("{ctx} must be a core id 0..=5 or 'cpu0'..'cpu5'"))?;
+            if n > 5 {
+                return Err(format!("{ctx} core id {n} out of range (expected 0..=5)"));
+            }
+            Ok(n as u8)
+        }
+        JsonValue::String(s) => parse_core_id_str(s),
+        _ => Err(format!("{ctx} must be a core id 0..=5 or 'cpu0'..'cpu5'")),
+    }
+}
+
+fn parse_core_list_json(v: &JsonValue, ctx: &str) -> Result<Vec<u8>, String> {
+    let mut set = BTreeSet::new();
+    match v {
+        JsonValue::Array(arr) => {
+            if arr.is_empty() {
+                return Err(format!("{ctx} core list cannot be empty"));
+            }
+            for item in arr {
+                set.insert(parse_core_id_json(item, ctx)?);
+            }
+        }
+        other => {
+            set.insert(parse_core_id_json(other, ctx)?);
+        }
+    }
+    Ok(set.into_iter().collect())
+}
+
+fn parse_isr_spec_json(item: &JsonValue, ctx: &str) -> Result<(IsrSpec, Option<Vec<u8>>), String> {
+    let JsonValue::Object(o) = item else {
+        return Err(format!("{ctx} elements must be objects"));
+    };
+    let Some(JsonValue::String(symbol)) = o.get("symbol") else {
+        return Err(format!("{ctx} entry missing string 'symbol'"));
+    };
+    let Some(priority) = o.get("priority").and_then(JsonValue::as_u64) else {
+        return Err(format!(
+            "ISR '{symbol}' missing unsigned integer 'priority'"
+        ));
+    };
+    let prio_u32 =
+        u32::try_from(priority).map_err(|_| format!("ISR '{symbol}' priority overflows u32"))?;
+    let mut bound_cores: Option<Vec<u8>> = None;
+    if let Some(c_val) = o.get("core") {
+        bound_cores = Some(parse_core_list_json(
+            c_val,
+            &format!("ISR '{symbol}' core"),
+        )?);
+    }
+    if let Some(cs_val) = o.get("cores") {
+        let mut parsed = parse_core_list_json(cs_val, &format!("ISR '{symbol}' cores"))?;
+        if let Some(existing) = &mut bound_cores {
+            existing.append(&mut parsed);
+            existing.sort_unstable();
+            existing.dedup();
+        } else {
+            bound_cores = Some(parsed);
+        }
+    }
+    Ok((
+        IsrSpec {
+            symbol: symbol.clone(),
+            priority: prio_u32,
+        },
+        bound_cores,
+    ))
+}
+
+fn json_type_name(v: &JsonValue) -> &'static str {
+    match v {
+        JsonValue::Null => "null",
+        JsonValue::Bool(_) => "boolean",
+        JsonValue::Number(_) => "number",
+        JsonValue::Float(_) => "float",
+        JsonValue::String(_) => "string",
+        JsonValue::Array(_) => "array",
+        JsonValue::Object(_) => "object",
+    }
+}
 /// Parse a zero-dependency JSON analyzer configuration manifest.
 pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
     let root = parse_json(input)?;
@@ -1985,8 +2596,14 @@ pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
 
     let mut cfg = AnalyzerConfig::default();
     for (k, v) in obj {
-        match (k.as_str(), v) {
-            ("entries", JsonValue::Array(arr)) => {
+        match k.as_str() {
+            "entries" => {
+                let JsonValue::Array(arr) = v else {
+                    return Err(format!(
+                        "config 'entries' must be an array of strings (got {})",
+                        json_type_name(&v)
+                    ));
+                };
                 for item in arr {
                     let JsonValue::String(s) = item else {
                         return Err("config 'entries' elements must be strings".to_string());
@@ -1994,28 +2611,31 @@ pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
                     cfg.entries.push(s);
                 }
             }
-            ("isrs", JsonValue::Array(arr)) => {
+            "isrs" => {
+                let JsonValue::Array(arr) = v else {
+                    return Err(format!(
+                        "config 'isrs' must be an array of {{\"symbol\", \"priority\"}} objects (got {})",
+                        json_type_name(&v)
+                    ));
+                };
                 for item in arr {
-                    let JsonValue::Object(o) = item else {
-                        return Err("config 'isrs' elements must be objects".to_string());
-                    };
-                    let Some(JsonValue::String(symbol)) = o.get("symbol") else {
-                        return Err("ISR entry missing string 'symbol'".to_string());
-                    };
-                    let Some(priority) = o.get("priority").and_then(JsonValue::as_u64) else {
-                        return Err(format!(
-                            "ISR '{symbol}' missing unsigned integer 'priority'"
-                        ));
-                    };
-                    let prio_u32 = u32::try_from(priority)
-                        .map_err(|_| format!("ISR '{symbol}' priority overflows u32"))?;
-                    cfg.isrs.push(IsrSpec {
-                        symbol: symbol.clone(),
-                        priority: prio_u32,
-                    });
+                    let (spec, bound_cores) = parse_isr_spec_json(&item, "config 'isrs'")?;
+                    if let Some(cores) = bound_cores {
+                        let entry = cfg.isr_cores.entry(spec.symbol.clone()).or_default();
+                        entry.extend(cores);
+                        entry.sort_unstable();
+                        entry.dedup();
+                    }
+                    cfg.isrs.push(spec);
                 }
             }
-            ("indirect_calls", JsonValue::Object(map)) => {
+            "indirect_calls" => {
+                let JsonValue::Object(map) = v else {
+                    return Err(format!(
+                        "config 'indirect_calls' must be an object mapping caller to string array (got {})",
+                        json_type_name(&v)
+                    ));
+                };
                 for (caller, callees) in map {
                     let JsonValue::Array(arr) = callees else {
                         return Err(format!(
@@ -2031,7 +2651,13 @@ pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
                     }
                 }
             }
-            ("stack_overrides", JsonValue::Object(map)) => {
+            "stack_overrides" => {
+                let JsonValue::Object(map) = v else {
+                    return Err(format!(
+                        "config 'stack_overrides' must be an object mapping symbol to non-negative integer bytes (got {})",
+                        json_type_name(&v)
+                    ));
+                };
                 for (sym, bytes) in map {
                     let Some(b) = bytes.as_u64() else {
                         return Err(format!(
@@ -2041,22 +2667,171 @@ pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
                     cfg.stack_overrides.insert(sym, b);
                 }
             }
-            ("max_stack", val @ JsonValue::Number(_)) => {
-                let Some(b) = val.as_u64() else {
-                    return Err("config 'max_stack' must be a non-negative integer".to_string());
+            "recursion_bounds" => {
+                let JsonValue::Object(map) = v else {
+                    return Err(format!(
+                        "config 'recursion_bounds' must be an object mapping symbol to positive integer depth (got {})",
+                        json_type_name(&v)
+                    ));
                 };
-                cfg.max_stack = Some(b);
+                for (sym, depth_val) in map {
+                    let Some(d) = depth_val.as_u64() else {
+                        return Err(format!(
+                            "recursion_bounds['{sym}'] must be a positive integer (>= 1)"
+                        ));
+                    };
+                    if d == 0 {
+                        return Err(format!(
+                            "recursion_bounds['{sym}'] must be at least 1 (got 0)"
+                        ));
+                    }
+                    let depth_u32 = u32::try_from(d)
+                        .map_err(|_| format!("recursion_bounds['{sym}'] overflows u32"))?;
+                    cfg.recursion_bounds.insert(sym, depth_u32);
+                }
             }
-            ("max_stack", JsonValue::Null) => cfg.max_stack = None,
-            ("max_csa", val @ JsonValue::Number(_)) => {
-                let Some(c) = val.as_u64() else {
-                    return Err("config 'max_csa' must be a non-negative integer".to_string());
+            "isr_cores" => {
+                let JsonValue::Object(map) = v else {
+                    return Err(format!(
+                        "config 'isr_cores' must be an object mapping ISR symbol to core id or array (got {})",
+                        json_type_name(&v)
+                    ));
                 };
-                cfg.max_csa = Some(c);
+                for (sym, core_val) in map {
+                    let cores = parse_core_list_json(&core_val, &format!("isr_cores['{sym}']"))?;
+                    let entry = cfg.isr_cores.entry(sym).or_default();
+                    entry.extend(cores);
+                    entry.sort_unstable();
+                    entry.dedup();
+                }
             }
-            ("max_csa", JsonValue::Null) => cfg.max_csa = None,
-            ("strict", JsonValue::Bool(b)) => cfg.strict = b,
-            (other, _) => return Err(format!("unknown or invalid config key '{other}'")),
+            "cores" => {
+                let JsonValue::Object(map) = v else {
+                    return Err(format!(
+                        "config 'cores' must be an object mapping core id to core config object (got {})",
+                        json_type_name(&v)
+                    ));
+                };
+                for (core_key, core_val) in map {
+                    let core_id = parse_core_id_str(&core_key)?;
+                    let JsonValue::Object(co) = core_val else {
+                        return Err(format!("cores['{core_key}'] must be a JSON object"));
+                    };
+                    let core_cfg = cfg.cores.entry(core_id).or_default();
+                    for (ck, cv) in co {
+                        match (ck.as_str(), cv) {
+                            ("entries", JsonValue::Array(arr)) => {
+                                for item in arr {
+                                    let JsonValue::String(s) = item else {
+                                        return Err(format!(
+                                            "cores['{core_key}'].entries elements must be strings"
+                                        ));
+                                    };
+                                    core_cfg.entries.push(s);
+                                }
+                            }
+                            ("isrs", JsonValue::Array(arr)) => {
+                                for item in arr {
+                                    let (spec, _) = parse_isr_spec_json(
+                                        &item,
+                                        &format!("cores['{core_key}'].isrs"),
+                                    )?;
+                                    let entry =
+                                        cfg.isr_cores.entry(spec.symbol.clone()).or_default();
+                                    entry.push(core_id);
+                                    entry.sort_unstable();
+                                    entry.dedup();
+                                    core_cfg.isrs.push(spec);
+                                }
+                            }
+                            ("ustack_budget_bytes" | "max_ustack", val @ JsonValue::Number(_)) => {
+                                let Some(b) = val.as_u64() else {
+                                    return Err(format!(
+                                        "cores['{core_key}'].{ck} must be a non-negative integer"
+                                    ));
+                                };
+                                core_cfg.ustack_budget_bytes = Some(b);
+                            }
+                            ("ustack_budget_bytes" | "max_ustack", JsonValue::Null) => {
+                                core_cfg.ustack_budget_bytes = None;
+                            }
+                            ("istack_budget_bytes" | "max_istack", val @ JsonValue::Number(_)) => {
+                                let Some(b) = val.as_u64() else {
+                                    return Err(format!(
+                                        "cores['{core_key}'].{ck} must be a non-negative integer"
+                                    ));
+                                };
+                                core_cfg.istack_budget_bytes = Some(b);
+                            }
+                            ("istack_budget_bytes" | "max_istack", JsonValue::Null) => {
+                                core_cfg.istack_budget_bytes = None;
+                            }
+                            ("csa_budget_frames" | "max_csa", val @ JsonValue::Number(_)) => {
+                                let Some(c) = val.as_u64() else {
+                                    return Err(format!(
+                                        "cores['{core_key}'].{ck} must be a non-negative integer"
+                                    ));
+                                };
+                                core_cfg.csa_budget_frames = Some(c);
+                            }
+                            ("csa_budget_frames" | "max_csa", JsonValue::Null) => {
+                                core_cfg.csa_budget_frames = None;
+                            }
+                            (other, _) => {
+                                return Err(format!(
+                                    "unknown or invalid key '{other}' in cores['{core_key}']"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            "max_stack" => match v {
+                val @ JsonValue::Number(_) => {
+                    let Some(b) = val.as_u64() else {
+                        return Err("config 'max_stack' must be a non-negative integer".to_string());
+                    };
+                    cfg.max_stack = Some(b);
+                }
+                JsonValue::Null => cfg.max_stack = None,
+                other => {
+                    return Err(format!(
+                        "config 'max_stack' must be a non-negative integer or null (got {})",
+                        json_type_name(&other)
+                    ));
+                }
+            },
+            "max_csa" => match v {
+                val @ JsonValue::Number(_) => {
+                    let Some(c) = val.as_u64() else {
+                        return Err("config 'max_csa' must be a non-negative integer".to_string());
+                    };
+                    cfg.max_csa = Some(c);
+                }
+                JsonValue::Null => cfg.max_csa = None,
+                other => {
+                    return Err(format!(
+                        "config 'max_csa' must be a non-negative integer or null (got {})",
+                        json_type_name(&other)
+                    ));
+                }
+            },
+            "strict" => {
+                let JsonValue::Bool(b) = v else {
+                    return Err(format!(
+                        "config 'strict' must be a boolean (got {})",
+                        json_type_name(&v)
+                    ));
+                };
+                cfg.strict = b;
+            }
+            other => {
+                return Err(format!(
+                    "unknown config key '{other}'; valid keys are: \
+                     entries, isrs, indirect_calls, stack_overrides, recursion_bounds, isr_cores, \
+                     cores, max_stack, max_csa, strict"
+                ));
+            }
         }
     }
     Ok(cfg)
@@ -2136,6 +2911,312 @@ fn extract_elf_budgets(
     (stack_budget, csa_budget)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CoreElfBudgets {
+    ustack_budget_bytes: Option<u64>,
+    istack_budget_bytes: Option<u64>,
+    csa_budget_frames: Option<u64>,
+    has_split_stack_hint: bool,
+}
+
+fn extract_tricore_core_budgets(
+    sections: &[Elf32Shdr],
+    syms: &[Elf32Sym],
+) -> BTreeMap<u8, CoreElfBudgets> {
+    let sym_addr =
+        |name: &str| -> Option<u32> { syms.iter().find(|s| s.name == name).map(|s| s.st_value) };
+    let sec_size = |names: &[&str]| -> Option<u64> {
+        for &name in names {
+            if let Some(sh) = sections.iter().find(|s| s.name == name && s.sh_size > 0) {
+                return Some(u64::from(sh.sh_size));
+            }
+        }
+        None
+    };
+
+    let mut out = BTreeMap::new();
+    for core_id in 0u8..=5 {
+        let ustack_sec = if core_id == 0 {
+            sec_size(&[".ustack_tc0", ".ustack0", ".ustack"])
+        } else {
+            let s1 = format!(".ustack_tc{core_id}");
+            let s2 = format!(".ustack{core_id}");
+            sec_size(&[&s1, &s2])
+        };
+        let ustack_sym = {
+            let end_sym = format!("__USTACK{core_id}_END");
+            let base_sym = format!("__USTACK{core_id}");
+            let size_sym = format!("__USTACK{core_id}_SIZE");
+            match (sym_addr(&end_sym), sym_addr(&base_sym)) {
+                (Some(a), Some(b)) => {
+                    let diff = u64::from(a.abs_diff(b));
+                    (diff > 0).then_some(diff)
+                }
+                _ => sym_addr(&size_sym).and_then(|sz| (sz > 0).then_some(u64::from(sz))),
+            }
+        };
+        let ustack_budget_bytes = ustack_sec.or(ustack_sym);
+
+        let istack_sec = if core_id == 0 {
+            sec_size(&[".istack_tc0", ".istack0", ".istack"])
+        } else {
+            let s1 = format!(".istack_tc{core_id}");
+            let s2 = format!(".istack{core_id}");
+            sec_size(&[&s1, &s2])
+        };
+        let istack_sym = {
+            let end_sym = format!("__ISTACK{core_id}_END");
+            let base_sym = format!("__ISTACK{core_id}");
+            let size_sym = format!("__ISTACK{core_id}_SIZE");
+            match (sym_addr(&end_sym), sym_addr(&base_sym)) {
+                (Some(a), Some(b)) => {
+                    let diff = u64::from(a.abs_diff(b));
+                    (diff > 0).then_some(diff)
+                }
+                _ => sym_addr(&size_sym).and_then(|sz| (sz > 0).then_some(u64::from(sz))),
+            }
+        };
+        let istack_budget_bytes = istack_sec.or(istack_sym);
+
+        let csa_sec_named = if core_id == 0 {
+            sec_size(&[".csa_tc0", ".csa0"])
+        } else {
+            let s1 = format!(".csa_tc{core_id}");
+            let s2 = format!(".csa{core_id}");
+            sec_size(&[&s1, &s2])
+        };
+        let csa_sec_fallback = if core_id == 0 {
+            sec_size(&[".csa"])
+        } else {
+            None
+        };
+        let csa_sym_named = {
+            let begin_sym = format!("__CSA{core_id}_BEGIN");
+            let alt_begin = format!("__CSA{core_id}");
+            let end_sym = format!("__CSA{core_id}_END");
+            let size_sym = format!("__CSA{core_id}_SIZE");
+            match (
+                sym_addr(&begin_sym).or_else(|| sym_addr(&alt_begin)),
+                sym_addr(&end_sym),
+            ) {
+                (Some(a), Some(b)) => {
+                    let frames = u64::from(a.abs_diff(b)) / 64;
+                    (frames > 0).then_some(frames)
+                }
+                _ => sym_addr(&size_sym).and_then(|sz| {
+                    let frames = u64::from(sz) / 64;
+                    (frames > 0).then_some(frames)
+                }),
+            }
+        };
+        let csa_sym_fallback = if core_id == 0 {
+            match (sym_addr("__CSA_BEGIN"), sym_addr("__CSA_END")) {
+                (Some(a), Some(b)) => {
+                    let frames = u64::from(a.abs_diff(b)) / 64;
+                    (frames > 0).then_some(frames)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let csa_budget_frames = csa_sec_named
+            .map(|sz| sz / 64)
+            .filter(|&f| f > 0)
+            .or(csa_sym_named)
+            .or_else(|| csa_sec_fallback.map(|sz| sz / 64).filter(|&f| f > 0))
+            .or(csa_sym_fallback);
+
+        let has_split_stack_hint = ustack_budget_bytes.is_some()
+            || istack_budget_bytes.is_some()
+            || (core_id > 0 && csa_budget_frames.is_some())
+            || csa_sec_named.is_some()
+            || csa_sym_named.is_some();
+
+        if ustack_budget_bytes.is_some()
+            || istack_budget_bytes.is_some()
+            || csa_budget_frames.is_some()
+        {
+            out.insert(
+                core_id,
+                CoreElfBudgets {
+                    ustack_budget_bytes,
+                    istack_budget_bytes,
+                    csa_budget_frames,
+                    has_split_stack_hint,
+                },
+            );
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct DiscoveredVector {
+    table_kind: VectorTableKind,
+    section_name: String,
+    table_core: Option<u8>,
+    slot_index: u32,
+    symbol: String,
+    extra_upper_csa: u64,
+    extra_lower_csa: u64,
+}
+
+fn parse_vector_section_kind(name: &str) -> Option<(VectorTableKind, Option<u8>)> {
+    let parse_suffix = |rest: &str| -> Option<Option<u8>> {
+        if rest.is_empty() {
+            return Some(None);
+        }
+        let digits = rest
+            .strip_prefix("_tc")
+            .or_else(|| rest.strip_prefix("_cpu"))
+            .or_else(|| rest.strip_prefix('.'))?;
+        let core_id: u8 = digits.parse().ok()?;
+        (core_id <= 5).then_some(Some(core_id))
+    };
+
+    if let Some(rest) = name.strip_prefix(".traptab") {
+        return parse_suffix(rest).map(|c| (VectorTableKind::Trap, c));
+    }
+    if let Some(rest) = name.strip_prefix(".inttab") {
+        return parse_suffix(rest).map(|c| (VectorTableKind::Interrupt, c));
+    }
+    if let Some(rest) = name.strip_prefix(".hvtab") {
+        return parse_suffix(rest).map(|c| (VectorTableKind::HypervisorTrap, c));
+    }
+    None
+}
+
+fn decode_tricore_vector_slot(
+    slot: &[u8],
+    slot_addr: u32,
+    addr_to_func: &BTreeMap<u32, String>,
+    addr_to_exec_sym: &BTreeMap<u32, String>,
+) -> Option<(String, u64, u64)> {
+    let mut off = 0usize;
+    let mut slot_has_svlcx = false;
+    while off < slot.len() {
+        let b0 = slot[off];
+        let pc = slot_addr.wrapping_add(off as u32);
+        if (b0 & 1) == 0 {
+            if off + 2 > slot.len() {
+                break;
+            }
+            let hw = u16::from_le_bytes([slot[off], slot[off + 1]]);
+            if b0 == 0x3C {
+                // J16: j disp8
+                let disp = sext(((hw >> 8) as u32) & 0xFF, 8) << 1;
+                let target = (pc as i64 + disp) as u32;
+                if let Some(name) = addr_to_func
+                    .get(&target)
+                    .or_else(|| addr_to_exec_sym.get(&target))
+                {
+                    return Some((name.clone(), 0, u64::from(slot_has_svlcx)));
+                }
+            } else if hw == 0x9000 || hw == 0x00A0 {
+                // ret (0x9000) or debug (0x00A0)
+                break;
+            }
+            off += 2;
+        } else {
+            if off + 4 > slot.len() {
+                break;
+            }
+            let b1 = slot[off + 1];
+            let b2 = slot[off + 2];
+            let b3 = slot[off + 3];
+            let insn = u32::from_le_bytes([b0, b1, b2, b3]);
+            match b0 {
+                0x1D | 0x6D | 0x61 => {
+                    // J32 (0x1D), CALL32 (0x6D), FCALL32 (0x61)
+                    let d24 = (u32::from(b1) << 16) | (u32::from(b3) << 8) | u32::from(b2);
+                    let disp = sext(d24, 24) << 1;
+                    let target = (pc as i64 + disp) as u32;
+                    if let Some(name) = addr_to_func
+                        .get(&target)
+                        .or_else(|| addr_to_exec_sym.get(&target))
+                    {
+                        let extra_upper = u64::from(b0 == 0x6D);
+                        let extra_lower = u64::from(slot_has_svlcx) + u64::from(b0 == 0x61);
+                        return Some((name.clone(), extra_upper, extra_lower));
+                    }
+                }
+                0x9D | 0xED | 0xE1 => {
+                    // JA32 (0x9D), CALLA32 (0xED), FCALLA32 (0xE1)
+                    let d24 = (u32::from(b1) << 16) | (u32::from(b3) << 8) | u32::from(b2);
+                    let target = ((d24 >> 20) << 28) | ((d24 & 0xF_FFFF) << 1);
+                    if let Some(name) = addr_to_func
+                        .get(&target)
+                        .or_else(|| addr_to_exec_sym.get(&target))
+                    {
+                        let extra_upper = u64::from(b0 == 0xED);
+                        let extra_lower = u64::from(slot_has_svlcx) + u64::from(b0 == 0xE1);
+                        return Some((name.clone(), extra_upper, extra_lower));
+                    }
+                }
+                0x0D => {
+                    let op2 = (insn >> 22) & 0x3F;
+                    if op2 == 0x08 {
+                        // SVLCX
+                        slot_has_svlcx = true;
+                    } else if op2 == 0x00 || op2 == 0x07 {
+                        // ret / rfe
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            off += 4;
+        }
+    }
+    None
+}
+
+fn discover_tricore_vectors(
+    bytes: &[u8],
+    sections: &[Elf32Shdr],
+    addr_to_func: &BTreeMap<u32, String>,
+    addr_to_exec_sym: &BTreeMap<u32, String>,
+) -> Vec<DiscoveredVector> {
+    let mut out = Vec::new();
+    for sh in sections {
+        if sh.sh_type != SHT_PROGBITS || sh.sh_size < 32 {
+            continue;
+        }
+        let Some((table_kind, table_core)) = parse_vector_section_kind(&sh.name) else {
+            continue;
+        };
+        let Ok(data) = section_slice(bytes, sh.sh_offset, sh.sh_size, "truncated vector section")
+        else {
+            continue;
+        };
+        let max_slots = match table_kind {
+            VectorTableKind::Trap | VectorTableKind::HypervisorTrap => 8usize,
+            VectorTableKind::Interrupt => 256usize,
+        };
+        let slot_count = (data.len() / 32).min(max_slots);
+        for slot_idx in 0..slot_count {
+            let slot_off = slot_idx * 32;
+            let slot = &data[slot_off..slot_off + 32];
+            let slot_addr = sh.sh_addr.wrapping_add(slot_off as u32);
+            if let Some((symbol, extra_upper_csa, extra_lower_csa)) =
+                decode_tricore_vector_slot(slot, slot_addr, addr_to_func, addr_to_exec_sym)
+            {
+                out.push(DiscoveredVector {
+                    table_kind,
+                    section_name: sh.name.clone(),
+                    table_core,
+                    slot_index: slot_idx as u32,
+                    symbol,
+                    extra_upper_csa,
+                    extra_lower_csa,
+                });
+            }
+        }
+    }
+    out
+}
+
 fn dot_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -2173,8 +3254,24 @@ pub fn analyze_elf_with_config(
     let mut funcs: BTreeMap<String, FuncInfo> = BTreeMap::new();
     let mut func_shndx: HashMap<String, usize> = HashMap::new();
     let mut addr_to_func: BTreeMap<u32, String> = BTreeMap::new();
+    let mut addr_to_exec_sym: BTreeMap<u32, String> = BTreeMap::new();
     let mut sec_off_to_func: HashMap<(usize, u32), String> = HashMap::new();
     for sym in &syms {
+        if !sym.name.is_empty()
+            && sym.st_shndx != 0
+            && sym.st_shndx < 0xFF00
+            && let Some(sec) = sections.get(sym.st_shndx as usize)
+            && (sec.sh_flags & SHF_EXECINSTR) != 0
+        {
+            let abs_addr = if e_type == ET_REL {
+                sec.sh_addr.wrapping_add(sym.st_value)
+            } else {
+                sym.st_value
+            };
+            addr_to_exec_sym
+                .entry(abs_addr)
+                .or_insert_with(|| sym.name.clone());
+        }
         if sym.st_type() == STT_FUNC
             && !sym.name.is_empty()
             && sym.st_shndx != 0
@@ -2470,39 +3567,220 @@ pub fn analyze_elf_with_config(
     }
 
     let graph = CallGraph::from_funcs(&funcs);
-    let scc_partition = graph.compute_scc_partition();
+    let (scc_partition, in_bounded_scc) =
+        graph.compute_scc_partition_with_bounds(&cfg.recursion_bounds);
     let recursive_sccs = scc_partition.recursive_sccs.clone();
+    let rec_ctx = RecursionBoundsCtx::build(&graph, &cfg.recursion_bounds, in_bounded_scc);
     let unresolved_indirect_callers: Vec<String> = funcs
         .values()
         .filter(|f| f.has_unresolved_indirect())
         .map(|f| f.name.clone())
         .collect();
 
-    let mut roots: Vec<String> = cfg.entries.clone();
-    if roots.is_empty() {
-        for cand in ["_start", "main", "rust_main"] {
-            if funcs.contains_key(cand) {
-                roots.push(cand.to_string());
+    // Auto-discover TriCore vector tables (.traptab_tc*, .inttab_tc*, .hvtab_tc*)
+    // and per-core memory pools (USTACK/ISTACK/CSA for CPU0..CPU5).
+    let core_elf_budgets = if is_tricore {
+        extract_tricore_core_budgets(&sections, &syms)
+    } else {
+        BTreeMap::new()
+    };
+    let discovered_vectors = if is_tricore {
+        discover_tricore_vectors(bytes, &sections, &addr_to_func, &addr_to_exec_sym)
+    } else {
+        Vec::new()
+    };
+
+    // Determine whether multi-core / split-stack TriCore mode is active.
+    let has_secondary_main = (1u8..=5).any(|c| funcs.contains_key(&format!("rust_main_core{c}")));
+    let has_split_budget_hint = core_elf_budgets.values().any(|b| b.has_split_stack_hint);
+    let is_tricore_multicore_mode = is_tricore
+        && (has_split_budget_hint
+            || has_secondary_main
+            || !cfg.cores.is_empty()
+            || !cfg.isr_cores.is_empty());
+
+    // Build effective ISR list (explicit cfg.isrs + cfg.cores[*].isrs + discovered .inttab*).
+    struct EffectiveIsr {
+        symbol: String,
+        priority: u32,
+        extra_upper_csa: u64,
+        extra_lower_csa: u64,
+        discovered_table_core: Option<u8>,
+        discovered_section: Option<String>,
+    }
+    let mut effective_isrs: Vec<EffectiveIsr> = Vec::new();
+    let mut isr_index_by_sym: HashMap<String, usize> = HashMap::new();
+    for spec in &cfg.isrs {
+        if let Some(&idx) = isr_index_by_sym.get(&spec.symbol) {
+            effective_isrs[idx].priority = spec.priority;
+        } else {
+            isr_index_by_sym.insert(spec.symbol.clone(), effective_isrs.len());
+            effective_isrs.push(EffectiveIsr {
+                symbol: spec.symbol.clone(),
+                priority: spec.priority,
+                extra_upper_csa: 0,
+                extra_lower_csa: 0,
+                discovered_table_core: None,
+                discovered_section: None,
+            });
+        }
+    }
+    for core_cfg in cfg.cores.values() {
+        for spec in &core_cfg.isrs {
+            if let Some(&idx) = isr_index_by_sym.get(&spec.symbol) {
+                effective_isrs[idx].priority = spec.priority;
+            } else {
+                isr_index_by_sym.insert(spec.symbol.clone(), effective_isrs.len());
+                effective_isrs.push(EffectiveIsr {
+                    symbol: spec.symbol.clone(),
+                    priority: spec.priority,
+                    extra_upper_csa: 0,
+                    extra_lower_csa: 0,
+                    discovered_table_core: None,
+                    discovered_section: None,
+                });
             }
         }
-        for fi in funcs.values() {
-            if fi.has_svlcx
-                && !roots.contains(&fi.name)
-                && !cfg.isrs.iter().any(|isr| isr.symbol == fi.name)
+    }
+    let mut discovered_traps: Vec<DiscoveredVector> = Vec::new();
+    let mut seen_trap_keys: BTreeSet<(String, u32, String)> = BTreeSet::new();
+    for vec_entry in discovered_vectors {
+        match vec_entry.table_kind {
+            VectorTableKind::Interrupt => {
+                if let Some(&idx) = isr_index_by_sym.get(&vec_entry.symbol) {
+                    effective_isrs[idx].extra_upper_csa = effective_isrs[idx]
+                        .extra_upper_csa
+                        .max(vec_entry.extra_upper_csa);
+                    effective_isrs[idx].extra_lower_csa = effective_isrs[idx]
+                        .extra_lower_csa
+                        .max(vec_entry.extra_lower_csa);
+                    if effective_isrs[idx].discovered_section.is_none() {
+                        effective_isrs[idx].discovered_table_core = vec_entry.table_core;
+                        effective_isrs[idx].discovered_section =
+                            Some(vec_entry.section_name.clone());
+                    }
+                } else {
+                    isr_index_by_sym.insert(vec_entry.symbol.clone(), effective_isrs.len());
+                    effective_isrs.push(EffectiveIsr {
+                        symbol: vec_entry.symbol,
+                        priority: vec_entry.slot_index,
+                        extra_upper_csa: vec_entry.extra_upper_csa,
+                        extra_lower_csa: vec_entry.extra_lower_csa,
+                        discovered_table_core: vec_entry.table_core,
+                        discovered_section: Some(vec_entry.section_name),
+                    });
+                }
+            }
+            VectorTableKind::Trap | VectorTableKind::HypervisorTrap => {
+                let key = (
+                    vec_entry.section_name.clone(),
+                    vec_entry.slot_index,
+                    vec_entry.symbol.clone(),
+                );
+                if seen_trap_keys.insert(key) {
+                    discovered_traps.push(vec_entry);
+                }
+            }
+        }
+    }
+
+    // Determine active cores and per-core entry roots when in multi-core / split-stack mode.
+    let mut active_core_ids: BTreeSet<u8> = BTreeSet::new();
+    if is_tricore_multicore_mode {
+        for (&cid, b) in &core_elf_budgets {
+            if b.ustack_budget_bytes.is_some()
+                || b.istack_budget_bytes.is_some()
+                || b.csa_budget_frames.is_some()
             {
-                roots.push(fi.name.clone());
+                active_core_ids.insert(cid);
             }
         }
-        if roots.is_empty()
-            && let Some(first) = funcs.keys().next()
+        if funcs.contains_key("rust_main")
+            || funcs.contains_key("main")
+            || funcs.contains_key("_start")
         {
-            roots.push(first.clone());
+            active_core_ids.insert(0);
+        }
+        for c in 1u8..=5 {
+            if funcs.contains_key(&format!("rust_main_core{c}")) {
+                active_core_ids.insert(c);
+            }
+        }
+        for &cid in cfg.cores.keys() {
+            active_core_ids.insert(cid);
+        }
+        for cids in cfg.isr_cores.values() {
+            for &cid in cids {
+                active_core_ids.insert(cid);
+            }
+        }
+        if active_core_ids.is_empty() {
+            active_core_ids.insert(0);
+        }
+    }
+
+    let mut per_core_entries: BTreeMap<u8, Vec<String>> = BTreeMap::new();
+    let mut roots: Vec<String> = Vec::new();
+    if is_tricore_multicore_mode {
+        for &cid in &active_core_ids {
+            let mut c_entries = Vec::new();
+            if let Some(core_cfg) = cfg.cores.get(&cid)
+                && !core_cfg.entries.is_empty()
+            {
+                c_entries.extend(core_cfg.entries.iter().cloned());
+            } else if cid == 0 {
+                if !cfg.entries.is_empty() {
+                    c_entries.extend(cfg.entries.iter().cloned());
+                } else if funcs.contains_key("rust_main") {
+                    c_entries.push("rust_main".to_string());
+                } else if funcs.contains_key("main") {
+                    c_entries.push("main".to_string());
+                } else if funcs.contains_key("_start") {
+                    c_entries.push("_start".to_string());
+                }
+            } else {
+                let sym = format!("rust_main_core{cid}");
+                if funcs.contains_key(&sym) {
+                    c_entries.push(sym);
+                }
+            }
+            for e in &c_entries {
+                if !roots.contains(e) {
+                    roots.push(e.clone());
+                }
+            }
+            per_core_entries.insert(cid, c_entries);
+        }
+    } else {
+        roots = cfg.entries.clone();
+        if roots.is_empty() {
+            for cand in ["_start", "main", "rust_main"] {
+                if funcs.contains_key(cand) {
+                    roots.push(cand.to_string());
+                }
+            }
+            for fi in funcs.values() {
+                if fi.has_svlcx
+                    && !roots.contains(&fi.name)
+                    && !effective_isrs.iter().any(|isr| isr.symbol == fi.name)
+                {
+                    roots.push(fi.name.clone());
+                }
+            }
+            if roots.is_empty()
+                && let Some(first) = funcs.keys().next()
+            {
+                roots.push(first.clone());
+            }
         }
     }
 
     let mut all_roots = roots.clone();
-    for spec in &cfg.isrs {
+    for spec in &effective_isrs {
         all_roots.push(spec.symbol.clone());
+    }
+    for trap in &discovered_traps {
+        all_roots.push(trap.symbol.clone());
     }
     let reachable = collect_reachable(&all_roots, &funcs);
     let unknown_frame_functions: Vec<String> = reachable
@@ -2525,9 +3803,19 @@ pub fn analyze_elf_with_config(
         .collect();
 
     let mut entries = Vec::new();
+    let mut entry_by_name: HashMap<String, usize> = HashMap::new();
     let mut memo = vec![None; graph.len()];
+    let mut scratch = WorstScratch::new(graph.len());
     for root in roots {
-        let res = graph.compute_worst_root(&root, is_tricore, &scc_partition, &mut memo)?;
+        let res = graph.compute_worst_root_bounded(
+            &root,
+            is_tricore,
+            &scc_partition,
+            &mut memo,
+            &rec_ctx,
+            &mut scratch,
+        )?;
+        entry_by_name.insert(root.clone(), entries.len());
         entries.push(EntryReport {
             entry: root,
             worst_stack_bytes: res.stack_bytes,
@@ -2545,17 +3833,32 @@ pub fn analyze_elf_with_config(
     // Compute per-ISR worst case and preemption-priority nesting budget.
     let mut isrs = Vec::new();
     let mut levels: BTreeMap<u32, IsrLevelReport> = BTreeMap::new();
-    for spec in &cfg.isrs {
-        let res = graph.compute_worst_root(&spec.symbol, is_tricore, &scc_partition, &mut memo)?;
-        // Hardware entry into a TriCore ISR saves 1 upper-context CSA frame.
+    for spec in &effective_isrs {
+        let res = graph.compute_worst_root_bounded(
+            &spec.symbol,
+            is_tricore,
+            &scc_partition,
+            &mut memo,
+            &rec_ctx,
+            &mut scratch,
+        )?;
+        // Hardware entry into a TriCore ISR saves 1 upper-context CSA frame,
+        // plus any dispatch call/svlcx in the vector table slot.
         let wc_upper = if is_tricore {
             res.upper_csa
                 .checked_add(1)
+                .and_then(|v| v.checked_add(spec.extra_upper_csa))
                 .ok_or_else(|| format!("CSA frame count overflow for ISR '{}'", spec.symbol))?
         } else {
             res.upper_csa
         };
-        let wc_lower = res.lower_csa;
+        let wc_lower = if is_tricore {
+            res.lower_csa
+                .checked_add(spec.extra_lower_csa)
+                .ok_or_else(|| format!("CSA frame count overflow for ISR '{}'", spec.symbol))?
+        } else {
+            res.lower_csa
+        };
         let wc = wc_upper
             .checked_add(wc_lower)
             .ok_or_else(|| format!("CSA frame count overflow for ISR '{}'", spec.symbol))?;
@@ -2588,6 +3891,239 @@ pub fn analyze_elf_with_config(
         });
     }
 
+    // Compute per-trap worst case (hardware trap entry saves 1 upper CSA on TriCore).
+    let mut traps = Vec::new();
+    for tv in &discovered_traps {
+        let res = graph.compute_worst_root_bounded(
+            &tv.symbol,
+            is_tricore,
+            &scc_partition,
+            &mut memo,
+            &rec_ctx,
+            &mut scratch,
+        )?;
+        let wc_upper = res
+            .upper_csa
+            .checked_add(1)
+            .and_then(|v| v.checked_add(tv.extra_upper_csa))
+            .ok_or_else(|| format!("CSA frame count overflow for trap '{}'", tv.symbol))?;
+        let wc_lower = res
+            .lower_csa
+            .checked_add(tv.extra_lower_csa)
+            .ok_or_else(|| format!("CSA frame count overflow for trap '{}'", tv.symbol))?;
+        let wc = wc_upper
+            .checked_add(wc_lower)
+            .ok_or_else(|| format!("CSA frame count overflow for trap '{}'", tv.symbol))?;
+        traps.push(TrapReport {
+            symbol: tv.symbol.clone(),
+            table_kind: tv.table_kind,
+            trap_class: tv.slot_index,
+            worst_stack_bytes: res.stack_bytes,
+            worst_csa_frames: wc,
+            worst_upper_csa_frames: wc_upper,
+            worst_lower_csa_frames: wc_lower,
+            critical_chain: res.chain,
+            has_cycle: res.has_cycle,
+            unresolved_indirect: res.unresolved_indirect,
+            has_unknown_frame: res.has_unknown_frame,
+            has_dynamic_stack: res.has_dynamic_stack,
+        });
+    }
+
+    // Assemble per-core reports when in TriCore multi-core / split-stack mode.
+    let mut cores = Vec::new();
+    let mut diagnostics = Vec::new();
+    if is_tricore_multicore_mode {
+        let active_vec: Vec<u8> = active_core_ids.iter().copied().collect();
+        let active_names: Vec<String> = active_vec.iter().map(|c| format!("cpu{c}")).collect();
+        let has_secondary_inttab = effective_isrs
+            .iter()
+            .any(|i| matches!(i.discovered_table_core, Some(c) if c > 0));
+        let has_secondary_traptab = discovered_traps.iter().any(|t| {
+            t.table_kind == VectorTableKind::Trap && matches!(t.table_core, Some(c) if c > 0)
+        });
+        let has_secondary_hvtab = discovered_traps.iter().any(|t| {
+            t.table_kind == VectorTableKind::HypervisorTrap
+                && matches!(t.table_core, Some(c) if c > 0)
+        });
+
+        let mut core_isr_indices: BTreeMap<u8, Vec<usize>> =
+            active_vec.iter().map(|&c| (c, Vec::new())).collect();
+        let mut core_trap_indices: BTreeMap<u8, Vec<usize>> =
+            active_vec.iter().map(|&c| (c, Vec::new())).collect();
+        let mut shared_table_notes: BTreeSet<String> = BTreeSet::new();
+
+        for (idx, eff) in effective_isrs.iter().enumerate() {
+            if let Some(bound_cores) = cfg.isr_cores.get(&eff.symbol) {
+                for &cid in bound_cores {
+                    if let Some(list) = core_isr_indices.get_mut(&cid) {
+                        list.push(idx);
+                    }
+                }
+            } else if active_vec.len() == 1 {
+                core_isr_indices.get_mut(&active_vec[0]).unwrap().push(idx);
+            } else if let Some(tc) = eff.discovered_table_core
+                && (has_secondary_inttab || tc > 0)
+            {
+                if let Some(list) = core_isr_indices.get_mut(&tc) {
+                    list.push(idx);
+                }
+            } else {
+                for &cid in &active_vec {
+                    core_isr_indices.get_mut(&cid).unwrap().push(idx);
+                }
+                if let Some(sec_name) = &eff.discovered_section {
+                    shared_table_notes.insert(sec_name.clone());
+                } else {
+                    shared_table_notes.insert("unbound CLI/config ISRs".to_string());
+                }
+            }
+        }
+
+        for (idx, tv) in discovered_traps.iter().enumerate() {
+            let has_secondary_for_kind = match tv.table_kind {
+                VectorTableKind::Trap => has_secondary_traptab,
+                VectorTableKind::HypervisorTrap => has_secondary_hvtab,
+                VectorTableKind::Interrupt => has_secondary_inttab,
+            };
+            if active_vec.len() == 1 {
+                core_trap_indices.get_mut(&active_vec[0]).unwrap().push(idx);
+            } else if let Some(tc) = tv.table_core
+                && (has_secondary_for_kind || tc > 0)
+            {
+                if let Some(list) = core_trap_indices.get_mut(&tc) {
+                    list.push(idx);
+                }
+            } else {
+                for &cid in &active_vec {
+                    core_trap_indices.get_mut(&cid).unwrap().push(idx);
+                }
+                shared_table_notes.insert(tv.section_name.clone());
+            }
+        }
+
+        for src in shared_table_notes {
+            diagnostics.push(format!(
+                "shared vector table '{src}' conservatively attributed to all active cores [{}]; specify core ownership via --config 'isr_cores' or 'cores' to tighten attribution",
+                active_names.join(", ")
+            ));
+        }
+
+        for &cid in &active_vec {
+            let c_entries = per_core_entries.get(&cid).cloned().unwrap_or_default();
+            let worst_ustack_bytes = c_entries
+                .iter()
+                .filter_map(|name| {
+                    entry_by_name
+                        .get(name)
+                        .map(|&i| entries[i].worst_stack_bytes)
+                })
+                .max()
+                .unwrap_or(0);
+            let worst_user_csa_frames = c_entries
+                .iter()
+                .filter_map(|name| {
+                    entry_by_name
+                        .get(name)
+                        .map(|&i| entries[i].worst_csa_frames)
+                })
+                .max()
+                .unwrap_or(0);
+
+            let mut c_levels: BTreeMap<u32, IsrLevelReport> = BTreeMap::new();
+            let mut c_isr_names = Vec::new();
+            for &idx in &core_isr_indices[&cid] {
+                let isr = &isrs[idx];
+                c_isr_names.push(isr.symbol.clone());
+                let lvl = c_levels
+                    .entry(isr.priority)
+                    .or_insert_with(|| IsrLevelReport {
+                        priority: isr.priority,
+                        max_stack_bytes: 0,
+                        max_csa_frames: 0,
+                        worst_isr: isr.symbol.clone(),
+                    });
+                if isr.worst_stack_bytes > lvl.max_stack_bytes
+                    || (isr.worst_stack_bytes == lvl.max_stack_bytes
+                        && isr.worst_csa_frames > lvl.max_csa_frames)
+                {
+                    lvl.max_stack_bytes = isr.worst_stack_bytes;
+                    lvl.max_csa_frames = isr.worst_csa_frames;
+                    lvl.worst_isr = isr.symbol.clone();
+                }
+            }
+            let c_isr_levels: Vec<IsrLevelReport> = c_levels.into_values().collect();
+            let worst_isr_stack_bytes = c_isr_levels
+                .iter()
+                .try_fold(0u64, |acc, l| acc.checked_add(l.max_stack_bytes))
+                .ok_or_else(|| format!("ISR stack overflow on cpu{cid}"))?;
+            let worst_isr_csa_frames = c_isr_levels
+                .iter()
+                .try_fold(0u64, |acc, l| acc.checked_add(l.max_csa_frames))
+                .ok_or_else(|| format!("ISR CSA overflow on cpu{cid}"))?;
+
+            let mut c_trap_names = Vec::new();
+            let mut worst_trap_stack_bytes = 0u64;
+            let mut worst_trap_csa_frames = 0u64;
+            for &idx in &core_trap_indices[&cid] {
+                let tr = &traps[idx];
+                if !c_trap_names.contains(&tr.symbol) {
+                    c_trap_names.push(tr.symbol.clone());
+                }
+                worst_trap_stack_bytes = worst_trap_stack_bytes.max(tr.worst_stack_bytes);
+                worst_trap_csa_frames = worst_trap_csa_frames.max(tr.worst_csa_frames);
+            }
+
+            let worst_istack_bytes = worst_isr_stack_bytes
+                .checked_add(worst_trap_stack_bytes)
+                .ok_or_else(|| format!("ISTACK usage overflow on cpu{cid}"))?;
+            let worst_csa_frames = worst_user_csa_frames
+                .checked_add(worst_isr_csa_frames)
+                .and_then(|v| v.checked_add(worst_trap_csa_frames))
+                .ok_or_else(|| format!("CSA usage overflow on cpu{cid}"))?;
+
+            let elf_b = core_elf_budgets.get(&cid);
+            let cfg_b = cfg.cores.get(&cid);
+            let elf_ustack_budget_bytes = elf_b.and_then(|b| b.ustack_budget_bytes);
+            let elf_istack_budget_bytes = elf_b.and_then(|b| b.istack_budget_bytes);
+            let elf_csa_budget_frames = elf_b.and_then(|b| b.csa_budget_frames);
+            let effective_ustack_budget_bytes = cfg_b
+                .and_then(|c| c.ustack_budget_bytes)
+                .or(cfg.max_stack)
+                .or(elf_ustack_budget_bytes);
+            let effective_istack_budget_bytes = cfg_b
+                .and_then(|c| c.istack_budget_bytes)
+                .or(elf_istack_budget_bytes);
+            let effective_csa_budget_frames = cfg_b
+                .and_then(|c| c.csa_budget_frames)
+                .or(cfg.max_csa)
+                .or(elf_csa_budget_frames);
+
+            cores.push(CoreReport {
+                core_id: cid,
+                name: format!("cpu{cid}"),
+                entries: c_entries,
+                isrs: c_isr_names,
+                traps: c_trap_names,
+                isr_preemption_levels: c_isr_levels,
+                worst_ustack_bytes,
+                worst_istack_bytes,
+                worst_isr_stack_bytes,
+                worst_trap_stack_bytes,
+                worst_user_csa_frames,
+                worst_isr_csa_frames,
+                worst_trap_csa_frames,
+                worst_csa_frames,
+                elf_ustack_budget_bytes,
+                elf_istack_budget_bytes,
+                elf_csa_budget_frames,
+                effective_ustack_budget_bytes,
+                effective_istack_budget_bytes,
+                effective_csa_budget_frames,
+            });
+        }
+    }
+
     let isr_preemption_levels: Vec<IsrLevelReport> = levels.into_values().collect();
     let max_entry_stack = entries
         .iter()
@@ -2610,9 +4146,13 @@ pub fn analyze_elf_with_config(
     let system_worst_stack_bytes = max_entry_stack
         .checked_add(isr_stack_sum)
         .ok_or_else(|| "system stack usage overflow".to_string())?;
-    let system_worst_csa_frames = max_entry_csa
-        .checked_add(isr_csa_sum)
-        .ok_or_else(|| "system CSA frame count overflow".to_string())?;
+    let system_worst_csa_frames = if !cores.is_empty() {
+        cores.iter().map(|c| c.worst_csa_frames).max().unwrap_or(0)
+    } else {
+        max_entry_csa
+            .checked_add(isr_csa_sum)
+            .ok_or_else(|| "system CSA frame count overflow".to_string())?
+    };
 
     Ok(AnalysisReport {
         arch: if is_tricore {
@@ -2629,6 +4169,9 @@ pub fn analyze_elf_with_config(
         entries,
         isrs,
         isr_preemption_levels,
+        traps,
+        cores,
+        diagnostics,
         system_worst_stack_bytes,
         system_worst_csa_frames,
         elf_stack_budget_bytes,
@@ -2918,7 +4461,163 @@ pub fn render_json(report: &AnalysisReport) -> String {
             "\n"
         });
     }
-    s.push_str("  ]\n}\n");
+    s.push_str("  ],\n");
+    s.push_str("  \"traps\": [\n");
+    for (i, tr) in report.traps.iter().enumerate() {
+        s.push_str("    {\n");
+        s.push_str(&format!(
+            "      \"symbol\": {},\n",
+            escape_json_string(&tr.symbol)
+        ));
+        s.push_str(&format!(
+            "      \"table_kind\": {},\n",
+            escape_json_string(tr.table_kind.as_str())
+        ));
+        s.push_str(&format!("      \"trap_class\": {},\n", tr.trap_class));
+        s.push_str(&format!(
+            "      \"worst_stack_bytes\": {},\n",
+            tr.worst_stack_bytes
+        ));
+        s.push_str(&format!(
+            "      \"worst_csa_frames\": {},\n",
+            tr.worst_csa_frames
+        ));
+        s.push_str(&format!(
+            "      \"worst_upper_csa_frames\": {},\n",
+            tr.worst_upper_csa_frames
+        ));
+        s.push_str(&format!(
+            "      \"worst_lower_csa_frames\": {},\n",
+            tr.worst_lower_csa_frames
+        ));
+        s.push_str("      \"critical_chain\": [");
+        for (j, n) in tr.critical_chain.iter().enumerate() {
+            if j > 0 {
+                s.push_str(", ");
+            }
+            s.push_str(&escape_json_string(n));
+        }
+        s.push_str("]\n");
+        s.push_str(if i + 1 < report.traps.len() {
+            "    },\n"
+        } else {
+            "    }\n"
+        });
+    }
+    s.push_str("  ],\n");
+    s.push_str("  \"cores\": [\n");
+    for (i, c) in report.cores.iter().enumerate() {
+        s.push_str("    {\n");
+        s.push_str(&format!("      \"core_id\": {},\n", c.core_id));
+        s.push_str(&format!(
+            "      \"name\": {},\n",
+            escape_json_string(&c.name)
+        ));
+        s.push_str("      \"entries\": [");
+        for (j, n) in c.entries.iter().enumerate() {
+            if j > 0 {
+                s.push_str(", ");
+            }
+            s.push_str(&escape_json_string(n));
+        }
+        s.push_str("],\n");
+        s.push_str("      \"isrs\": [");
+        for (j, n) in c.isrs.iter().enumerate() {
+            if j > 0 {
+                s.push_str(", ");
+            }
+            s.push_str(&escape_json_string(n));
+        }
+        s.push_str("],\n");
+        s.push_str("      \"traps\": [");
+        for (j, n) in c.traps.iter().enumerate() {
+            if j > 0 {
+                s.push_str(", ");
+            }
+            s.push_str(&escape_json_string(n));
+        }
+        s.push_str("],\n");
+        s.push_str(&format!(
+            "      \"worst_ustack_bytes\": {},\n",
+            c.worst_ustack_bytes
+        ));
+        s.push_str(&format!(
+            "      \"worst_istack_bytes\": {},\n",
+            c.worst_istack_bytes
+        ));
+        s.push_str(&format!(
+            "      \"worst_isr_stack_bytes\": {},\n",
+            c.worst_isr_stack_bytes
+        ));
+        s.push_str(&format!(
+            "      \"worst_trap_stack_bytes\": {},\n",
+            c.worst_trap_stack_bytes
+        ));
+        s.push_str(&format!(
+            "      \"worst_user_csa_frames\": {},\n",
+            c.worst_user_csa_frames
+        ));
+        s.push_str(&format!(
+            "      \"worst_isr_csa_frames\": {},\n",
+            c.worst_isr_csa_frames
+        ));
+        s.push_str(&format!(
+            "      \"worst_trap_csa_frames\": {},\n",
+            c.worst_trap_csa_frames
+        ));
+        s.push_str(&format!(
+            "      \"worst_csa_frames\": {},\n",
+            c.worst_csa_frames
+        ));
+        s.push_str(&format!(
+            "      \"elf_ustack_budget_bytes\": {},\n",
+            fmt_opt_u64(c.elf_ustack_budget_bytes)
+        ));
+        s.push_str(&format!(
+            "      \"elf_istack_budget_bytes\": {},\n",
+            fmt_opt_u64(c.elf_istack_budget_bytes)
+        ));
+        s.push_str(&format!(
+            "      \"elf_csa_budget_frames\": {},\n",
+            fmt_opt_u64(c.elf_csa_budget_frames)
+        ));
+        s.push_str(&format!(
+            "      \"effective_ustack_budget_bytes\": {},\n",
+            fmt_opt_u64(c.effective_ustack_budget_bytes)
+        ));
+        s.push_str(&format!(
+            "      \"effective_istack_budget_bytes\": {},\n",
+            fmt_opt_u64(c.effective_istack_budget_bytes)
+        ));
+        s.push_str(&format!(
+            "      \"effective_csa_budget_frames\": {},\n",
+            fmt_opt_u64(c.effective_csa_budget_frames)
+        ));
+        s.push_str(&format!(
+            "      \"ustack_passed\": {},\n",
+            c.ustack_passed()
+        ));
+        s.push_str(&format!(
+            "      \"istack_passed\": {},\n",
+            c.istack_passed()
+        ));
+        s.push_str(&format!("      \"csa_passed\": {},\n", c.csa_passed()));
+        s.push_str(&format!("      \"budget_passed\": {}\n", c.budget_passed()));
+        s.push_str(if i + 1 < report.cores.len() {
+            "    },\n"
+        } else {
+            "    }\n"
+        });
+    }
+    s.push_str("  ],\n");
+    s.push_str("  \"diagnostics\": [");
+    for (i, note) in report.diagnostics.iter().enumerate() {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(&escape_json_string(note));
+    }
+    s.push_str("]\n}\n");
     s
 }
 
@@ -3040,6 +4739,80 @@ pub fn render_csv(report: &AnalysisReport) -> String {
             lvl.max_csa_frames,
             stack_budget,
             csa_budget,
+        ));
+    }
+
+    for tr in &report.traps {
+        let src = report
+            .functions
+            .get(&tr.symbol)
+            .map(|f| f.stack_size_source.as_str())
+            .unwrap_or("unknown");
+        let frame = report
+            .functions
+            .get(&tr.symbol)
+            .map(|f| f.frame_bytes)
+            .unwrap_or(0);
+        out.push_str(&format!(
+            "trap,{},{},{},{},{},{},{},{},{},{},{},{},{},{},,\n",
+            csv_escape(&tr.symbol),
+            tr.trap_class,
+            frame,
+            tr.worst_stack_bytes,
+            tr.worst_csa_frames,
+            tr.worst_upper_csa_frames,
+            tr.worst_lower_csa_frames,
+            stack_budget,
+            csa_budget,
+            src,
+            tr.has_unknown_frame,
+            tr.has_dynamic_stack,
+            tr.has_cycle,
+            tr.unresolved_indirect,
+        ));
+    }
+
+    for c in &report.cores {
+        let ub = c
+            .effective_ustack_budget_bytes
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let ib = c
+            .effective_istack_budget_bytes
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let cb = c
+            .effective_csa_budget_frames
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "core_ustack,{},,,{},{},,,{},{},,false,false,false,false,{},{}\n",
+            csv_escape(&c.name),
+            c.worst_ustack_bytes,
+            c.worst_user_csa_frames,
+            ub,
+            cb,
+            if c.ustack_passed() { "pass" } else { "fail" },
+            csv_escape(&c.entries.join("; ")),
+        ));
+        out.push_str(&format!(
+            "core_istack,{},,,{},{},,,{},{},,false,false,false,false,{},{}\n",
+            csv_escape(&c.name),
+            c.worst_istack_bytes,
+            c.worst_isr_csa_frames + c.worst_trap_csa_frames,
+            ib,
+            cb,
+            if c.istack_passed() { "pass" } else { "fail" },
+            csv_escape(&c.isrs.join("; ")),
+        ));
+        out.push_str(&format!(
+            "core,{},,,{},{},,,{},{},,false,false,false,false,{},\n",
+            csv_escape(&c.name),
+            c.worst_ustack_bytes.max(c.worst_istack_bytes),
+            c.worst_csa_frames,
+            ub,
+            cb,
+            if c.budget_passed() { "pass" } else { "fail" },
         ));
     }
 
@@ -3250,48 +5023,181 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
         });
     }
 
-    // System-level budget violations (entries + ISR preemption sum).
-    if let Some(limit) = report.effective_max_stack_bytes
-        && !report.isrs.is_empty()
-        && report.system_worst_stack_bytes > limit
-    {
-        results.push(SarifResult {
-            rule_id: "RUSTAUTO-STACK-005",
-            level: "error",
-            message: format!(
-                "System stack budget exceeded (entries + ISR preemption): {} B > {} B",
-                report.system_worst_stack_bytes, limit
-            ),
-            symbol: None,
-            props: vec![
-                (
-                    "system_worst_stack_bytes".into(),
-                    report.system_worst_stack_bytes.to_string(),
+    // Per-core budget violations and audit summaries (TriCore multi-core / split-stack).
+    for c in &report.cores {
+        if let Some(limit) = c.effective_ustack_budget_bytes
+            && c.worst_ustack_bytes > limit
+        {
+            results.push(SarifResult {
+                rule_id: "RUSTAUTO-STACK-008",
+                level: "error",
+                message: format!(
+                    "Core '{}' USTACK budget exceeded: {} B > {} B",
+                    c.name, c.worst_ustack_bytes, limit
                 ),
-                ("stack_budget_bytes".into(), limit.to_string()),
+                symbol: c.entries.first().cloned(),
+                props: vec![
+                    ("core".into(), escape_json_string(&c.name)),
+                    ("core_id".into(), c.core_id.to_string()),
+                    (
+                        "worst_ustack_bytes".into(),
+                        c.worst_ustack_bytes.to_string(),
+                    ),
+                    ("ustack_budget_bytes".into(), limit.to_string()),
+                ],
+            });
+        }
+        if let Some(limit) = c.effective_istack_budget_bytes
+            && c.worst_istack_bytes > limit
+        {
+            results.push(SarifResult {
+                rule_id: "RUSTAUTO-STACK-009",
+                level: "error",
+                message: format!(
+                    "Core '{}' ISTACK budget exceeded: {} B > {} B (isr={} B, trap={} B)",
+                    c.name,
+                    c.worst_istack_bytes,
+                    limit,
+                    c.worst_isr_stack_bytes,
+                    c.worst_trap_stack_bytes
+                ),
+                symbol: c.isrs.first().or_else(|| c.traps.first()).cloned(),
+                props: vec![
+                    ("core".into(), escape_json_string(&c.name)),
+                    ("core_id".into(), c.core_id.to_string()),
+                    (
+                        "worst_istack_bytes".into(),
+                        c.worst_istack_bytes.to_string(),
+                    ),
+                    ("istack_budget_bytes".into(), limit.to_string()),
+                ],
+            });
+        }
+        if let Some(limit) = c.effective_csa_budget_frames
+            && c.worst_csa_frames > limit
+        {
+            results.push(SarifResult {
+                rule_id: "RUSTAUTO-STACK-010",
+                level: "error",
+                message: format!(
+                    "Core '{}' CSA budget exceeded: {} frames > {} frames (user={}, isr={}, trap={})",
+                    c.name,
+                    c.worst_csa_frames,
+                    limit,
+                    c.worst_user_csa_frames,
+                    c.worst_isr_csa_frames,
+                    c.worst_trap_csa_frames
+                ),
+                symbol: c.entries.first().cloned(),
+                props: vec![
+                    ("core".into(), escape_json_string(&c.name)),
+                    ("core_id".into(), c.core_id.to_string()),
+                    ("worst_csa_frames".into(), c.worst_csa_frames.to_string()),
+                    ("csa_budget_frames".into(), limit.to_string()),
+                ],
+            });
+        }
+        results.push(SarifResult {
+            rule_id: "RUSTAUTO-STACK-011",
+            level: "note",
+            message: format!(
+                "Core '{}' ustack={} B (budget={}) istack={} B (budget={}) csa={} (budget={}) status={}",
+                c.name,
+                c.worst_ustack_bytes,
+                fmt_opt_u64(c.effective_ustack_budget_bytes),
+                c.worst_istack_bytes,
+                fmt_opt_u64(c.effective_istack_budget_bytes),
+                c.worst_csa_frames,
+                fmt_opt_u64(c.effective_csa_budget_frames),
+                if c.budget_passed() { "pass" } else { "fail" },
+            ),
+            symbol: c.entries.first().cloned(),
+            props: vec![
+                ("record_type".into(), "\"core\"".into()),
+                ("core".into(), escape_json_string(&c.name)),
+                ("core_id".into(), c.core_id.to_string()),
+                (
+                    "worst_ustack_bytes".into(),
+                    c.worst_ustack_bytes.to_string(),
+                ),
+                (
+                    "worst_istack_bytes".into(),
+                    c.worst_istack_bytes.to_string(),
+                ),
+                ("worst_csa_frames".into(), c.worst_csa_frames.to_string()),
+                (
+                    "ustack_budget_bytes".into(),
+                    fmt_opt_u64(c.effective_ustack_budget_bytes),
+                ),
+                (
+                    "istack_budget_bytes".into(),
+                    fmt_opt_u64(c.effective_istack_budget_bytes),
+                ),
+                (
+                    "csa_budget_frames".into(),
+                    fmt_opt_u64(c.effective_csa_budget_frames),
+                ),
+                (
+                    "budget_status".into(),
+                    format!("\"{}\"", if c.budget_passed() { "pass" } else { "fail" }),
+                ),
             ],
         });
     }
-    if let Some(limit) = report.effective_max_csa_frames
-        && !report.isrs.is_empty()
-        && report.system_worst_csa_frames > limit
-    {
+    for note in &report.diagnostics {
         results.push(SarifResult {
-            rule_id: "RUSTAUTO-STACK-006",
-            level: "error",
-            message: format!(
-                "System CSA budget exceeded (entries + ISR preemption): {} frames > {} frames",
-                report.system_worst_csa_frames, limit
-            ),
+            rule_id: "RUSTAUTO-STACK-011",
+            level: "note",
+            message: note.clone(),
             symbol: None,
-            props: vec![
-                (
-                    "system_worst_csa_frames".into(),
-                    report.system_worst_csa_frames.to_string(),
-                ),
-                ("csa_budget_frames".into(), limit.to_string()),
-            ],
+            props: vec![("record_type".into(), "\"diagnostic\"".into())],
         });
+    }
+
+    // System-level budget violations (legacy single-stack mode only).
+    if report.cores.is_empty() {
+        if let Some(limit) = report.effective_max_stack_bytes
+            && !report.isrs.is_empty()
+            && report.system_worst_stack_bytes > limit
+        {
+            results.push(SarifResult {
+                rule_id: "RUSTAUTO-STACK-005",
+                level: "error",
+                message: format!(
+                    "System stack budget exceeded (entries + ISR preemption): {} B > {} B",
+                    report.system_worst_stack_bytes, limit
+                ),
+                symbol: None,
+                props: vec![
+                    (
+                        "system_worst_stack_bytes".into(),
+                        report.system_worst_stack_bytes.to_string(),
+                    ),
+                    ("stack_budget_bytes".into(), limit.to_string()),
+                ],
+            });
+        }
+        if let Some(limit) = report.effective_max_csa_frames
+            && !report.isrs.is_empty()
+            && report.system_worst_csa_frames > limit
+        {
+            results.push(SarifResult {
+                rule_id: "RUSTAUTO-STACK-006",
+                level: "error",
+                message: format!(
+                    "System CSA budget exceeded (entries + ISR preemption): {} frames > {} frames",
+                    report.system_worst_csa_frames, limit
+                ),
+                symbol: None,
+                props: vec![
+                    (
+                        "system_worst_csa_frames".into(),
+                        report.system_worst_csa_frames.to_string(),
+                    ),
+                    ("csa_budget_frames".into(), limit.to_string()),
+                ],
+            });
+        }
     }
 
     let mut s = String::new();
@@ -3343,6 +5249,26 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
             "RUSTAUTO-STACK-007",
             "StackAuditSummary",
             "Entry point and ISR preemption stack usage audit summary",
+        ),
+        (
+            "RUSTAUTO-STACK-008",
+            "CoreUstackBudgetExceeded",
+            "Per-core TriCore USTACK usage exceeds configured or ELF linker budget",
+        ),
+        (
+            "RUSTAUTO-STACK-009",
+            "CoreIstackBudgetExceeded",
+            "Per-core TriCore ISTACK usage exceeds configured or ELF linker budget",
+        ),
+        (
+            "RUSTAUTO-STACK-010",
+            "CoreCsaBudgetExceeded",
+            "Per-core TriCore joint CSA usage exceeds configured or ELF linker budget",
+        ),
+        (
+            "RUSTAUTO-STACK-011",
+            "CoreStackAuditSummary",
+            "Per-core TriCore USTACK, ISTACK, and CSA usage audit summary",
         ),
     ];
     for (idx, (id, name, desc)) in rules.iter().enumerate() {
@@ -3989,6 +5915,60 @@ mod tests {
         assert!(parse_config_json(r#"{"max_csa": -2}"#).is_err());
     }
 
+    #[test]
+    fn test_parse_config_json_unknown_key_and_type_mismatch_errors() {
+        let err = parse_config_json(r#"{"bogus_key": 1}"#).unwrap_err();
+        assert!(err.contains("unknown config key 'bogus_key'"), "err={err}");
+        for key in [
+            "entries",
+            "isrs",
+            "indirect_calls",
+            "stack_overrides",
+            "max_stack",
+            "max_csa",
+            "strict",
+        ] {
+            assert!(err.contains(key), "expected '{key}' in err={err}");
+        }
+
+        let cases = [
+            (
+                r#"{"entries": "rust_main"}"#,
+                "entries",
+                "array",
+                "got string",
+            ),
+            (r#"{"isrs": {}}"#, "isrs", "array", "got object"),
+            (
+                r#"{"indirect_calls": []}"#,
+                "indirect_calls",
+                "object",
+                "got array",
+            ),
+            (
+                r#"{"stack_overrides": 128}"#,
+                "stack_overrides",
+                "object",
+                "got number",
+            ),
+            (
+                r#"{"max_stack": "2048"}"#,
+                "max_stack",
+                "integer",
+                "got string",
+            ),
+            (r#"{"max_csa": true}"#, "max_csa", "integer", "got boolean"),
+            (r#"{"strict": "yes"}"#, "strict", "boolean", "got string"),
+        ];
+        for (input, key, expected_type, actual_type) in cases {
+            let err = parse_config_json(input).unwrap_err();
+            assert!(!err.contains("unknown config key"), "err={err}");
+            assert!(err.contains(key), "err={err}");
+            assert!(err.contains(expected_type), "err={err}");
+            assert!(err.contains(actual_type), "err={err}");
+        }
+    }
+
     fn build_synthetic_tricore_elf() -> Vec<u8> {
         let mut eb = ElfBuilder::new(EM_TRICORE);
         // Give rust_main=sub.a 16, isr_lo_a=sub.a 32, isr_lo_b=sub.a 64, remaining=ret
@@ -4462,6 +6442,9 @@ mod tests {
             entries: Vec::new(),
             isrs: Vec::new(),
             isr_preemption_levels: Vec::new(),
+            traps: Vec::new(),
+            cores: Vec::new(),
+            diagnostics: Vec::new(),
             system_worst_stack_bytes: 0,
             system_worst_csa_frames: 0,
             elf_stack_budget_bytes: None,
@@ -4595,6 +6578,9 @@ mod tests {
                 max_csa_frames: 1,
                 worst_isr: sym.to_string(),
             }],
+            traps: Vec::new(),
+            cores: Vec::new(),
+            diagnostics: Vec::new(),
             system_worst_stack_bytes: 48,
             system_worst_csa_frames: 1,
             elf_stack_budget_bytes: None,
@@ -5268,5 +7254,416 @@ mod tests {
         assert_eq!(res_self.upper_csa, 0);
         assert_eq!(res_self.lower_csa, 1);
         assert_eq!(res_self.chain, vec!["self_rec"]);
+    }
+
+    fn encode_tricore_rel24(opcode: u8, pc: u32, target: u32) -> [u8; 4] {
+        let disp = (target as i64 - pc as i64) >> 1;
+        let d24 = (disp as u32) & 0xFF_FFFF;
+        let b1 = ((d24 >> 16) & 0xFF) as u8;
+        let b2 = (d24 & 0xFF) as u8;
+        let b3 = ((d24 >> 8) & 0xFF) as u8;
+        [opcode, b1, b2, b3]
+    }
+
+    fn encode_tricore_abs24(opcode: u8, target: u32) -> [u8; 4] {
+        let seg = (target >> 28) & 0xF;
+        let off = (target >> 1) & 0xF_FFFF;
+        let d24 = (seg << 20) | off;
+        let b1 = ((d24 >> 16) & 0xFF) as u8;
+        let b2 = (d24 & 0xFF) as u8;
+        let b3 = ((d24 >> 8) & 0xFF) as u8;
+        [opcode, b1, b2, b3]
+    }
+
+    #[test]
+    fn test_multicore_six_core_elf_budgets_and_entry_discovery() {
+        let mut eb = ElfBuilder::new(EM_TRICORE);
+        eb.text_base = 0x8000_4000;
+        let a0 = eb.add_func("rust_main", &[0x20, 64, 0x00, 0x90]);
+        let a1 = eb.add_func("rust_main_core1", &[0x20, 48, 0x00, 0x90]);
+        let a2 = eb.add_func("rust_main_core2", &[0x20, 32, 0x00, 0x90]);
+        let a3 = eb.add_func("rust_main_core3", &[0x20, 24, 0x00, 0x90]);
+        let a4 = eb.add_func("rust_main_core4", &[0x20, 16, 0x00, 0x90]);
+        let a5 = eb.add_func("rust_main_core5", &[0x20, 80, 0x00, 0x90]);
+        eb.add_stack_size(a0, 512);
+        eb.add_stack_size(a1, 256);
+        eb.add_stack_size(a2, 128);
+        eb.add_stack_size(a3, 192);
+        eb.add_stack_size(a4, 64);
+        eb.add_stack_size(a5, 320);
+
+        // Define iLLD-style per-core symbols for CPU0..CPU5.
+        for cid in 0u32..6 {
+            let base = 0x7000_0000 - cid * 0x1000_0000;
+            let ustack_sz = if cid == 0 { 16384 } else { 8192 };
+            let istack_sz = 4096;
+            let csa_sz = 8192; // 128 frames
+            eb.add_abs_sym(&format!("__CSA{cid}_BEGIN"), base);
+            eb.add_abs_sym(&format!("__CSA{cid}_END"), base + csa_sz);
+            eb.add_abs_sym(&format!("__ISTACK{cid}_END"), base + 0x4000);
+            eb.add_abs_sym(&format!("__ISTACK{cid}"), base + 0x4000 + istack_sz);
+            eb.add_abs_sym(&format!("__USTACK{cid}_END"), base + 0x8000);
+            eb.add_abs_sym(&format!("__USTACK{cid}"), base + 0x8000 + ustack_sz);
+        }
+
+        let elf = eb.build();
+        let report = analyze_elf_with_config(&elf, &AnalyzerConfig::default()).unwrap();
+        assert_eq!(report.cores.len(), 6);
+        assert!(report.budget_passed());
+        assert!(report.strict_passed());
+
+        let expected_ustack = [512u64, 256, 128, 192, 64, 320];
+        for (i, core) in report.cores.iter().enumerate() {
+            assert_eq!(core.core_id, i as u8);
+            assert_eq!(core.name, format!("cpu{i}"));
+            assert_eq!(core.worst_ustack_bytes, expected_ustack[i]);
+            assert_eq!(
+                core.elf_ustack_budget_bytes,
+                Some(if i == 0 { 16384 } else { 8192 })
+            );
+            assert_eq!(core.elf_istack_budget_bytes, Some(4096));
+            assert_eq!(core.elf_csa_budget_frames, Some(128));
+            assert!(core.budget_passed());
+        }
+        assert_eq!(report.cores[0].entries, vec!["rust_main"]);
+        assert_eq!(report.cores[5].entries, vec!["rust_main_core5"]);
+    }
+
+    #[test]
+    fn test_split_ustack_istack_and_joint_csa_verification() {
+        // USTACK0 = 16 KB, ISTACK0 = 4 KB, main = 14 KB.
+        // Case 1: ISR uses 3 KB -> PASSES (USTACK 14 KB <= 16 KB, ISTACK 3 KB <= 4 KB).
+        // Case 2: ISR uses 5 KB -> FAILS ISTACK0 (5 KB > 4 KB), while USTACK0 still passes.
+        // Case 3: Joint CSA (user + ISR + trap) exceeds CSA0 pool -> FAILS CSA0.
+        let build_case = |isr_bytes: u64, csa_frames: u32| -> AnalysisReport {
+            let mut eb = ElfBuilder::new(EM_TRICORE);
+            eb.text_base = 0x8000_4000;
+            let main_addr = eb.add_func("rust_main", &[0x6D, 0x00, 0x03, 0x00, 0x00, 0x90]); // calls worker (+6)
+            let worker_addr = eb.add_func("worker", &[0x00, 0x90]);
+            let isr_addr = eb.add_func("isr_timer", &[0x00, 0x90]);
+            eb.add_stack_size(main_addr, 12 * 1024);
+            eb.add_stack_size(worker_addr, 2 * 1024); // total main = 14 KB
+            eb.add_stack_size(isr_addr, isr_bytes);
+
+            eb.add_abs_sym("__USTACK0_END", 0x7000_8000);
+            eb.add_abs_sym("__USTACK0", 0x7000_8000 + 16 * 1024);
+            eb.add_abs_sym("__STACK_END", 0x7000_8000);
+            eb.add_abs_sym("__STACK_BEGIN", 0x7000_8000 + 16 * 1024);
+            eb.add_abs_sym("__ISTACK0_END", 0x7000_4000);
+            eb.add_abs_sym("__ISTACK0", 0x7000_4000 + 4 * 1024);
+            eb.add_abs_sym("__CSA0_BEGIN", 0x7000_0000);
+            eb.add_abs_sym("__CSA0_END", 0x7000_0000 + csa_frames * 64);
+
+            // Auto-discover isr_timer via .inttab_tc0 slot 4 using J32.
+            let inttab_addr = 0x8000_2000u32;
+            let mut inttab = vec![0u8; 5 * 32];
+            let slot4_pc = inttab_addr + 4 * 32;
+            let j_ins = encode_tricore_rel24(0x1D, slot4_pc, isr_addr);
+            inttab[4 * 32..4 * 32 + 4].copy_from_slice(&j_ins);
+            eb.add_raw_section(RawSection {
+                name: ".inttab_tc0".to_string(),
+                sh_type: SHT_PROGBITS,
+                sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+                sh_addr: inttab_addr,
+                sh_link: 0,
+                sh_info: 0,
+                sh_entsize: 0,
+                data: inttab,
+            });
+
+            let elf = eb.build();
+            analyze_elf_with_config(&elf, &AnalyzerConfig::default()).unwrap()
+        };
+
+        // 14 KB main + 3 KB ISR with 16 KB USTACK / 4 KB ISTACK -> PASS
+        let pass_rep = build_case(3 * 1024, 16);
+        assert_eq!(pass_rep.cores.len(), 1);
+        let c0 = &pass_rep.cores[0];
+        assert_eq!(c0.worst_ustack_bytes, 14 * 1024);
+        assert_eq!(c0.worst_istack_bytes, 3 * 1024);
+        assert_eq!(c0.worst_user_csa_frames, 1); // rust_main -> worker
+        assert_eq!(c0.worst_isr_csa_frames, 1); // hardware ISR entry
+        assert_eq!(c0.worst_csa_frames, 2);
+        assert!(c0.ustack_passed());
+        assert!(c0.istack_passed());
+        assert!(c0.csa_passed());
+        assert!(pass_rep.budget_passed());
+
+        // 14 KB main + 5 KB ISR -> FAIL ISTACK0
+        let fail_istack = build_case(5 * 1024, 16);
+        assert!(fail_istack.cores[0].ustack_passed());
+        assert!(!fail_istack.cores[0].istack_passed());
+        assert!(!fail_istack.budget_passed());
+
+        // Joint CSA = 2 > 1 -> FAIL CSA0
+        let fail_csa = build_case(3 * 1024, 1);
+        assert!(fail_csa.cores[0].ustack_passed());
+        assert!(fail_csa.cores[0].istack_passed());
+        assert!(!fail_csa.cores[0].csa_passed());
+        assert!(!fail_csa.budget_passed());
+    }
+
+    #[test]
+    fn test_vector_table_auto_discovery_j_ja_call_calla_and_shared_cores() {
+        let mut eb = ElfBuilder::new(EM_TRICORE);
+        eb.text_base = 0x8000_4000;
+        let m0 = eb.add_func("rust_main", &[0x00, 0x90]);
+        let m1 = eb.add_func("rust_main_core1", &[0x00, 0x90]);
+        let trap0 = eb.add_func("trap_mmu_handler", &[0x00, 0x90]);
+        let trap1 = eb.add_func("trap_bus_handler", &[0x00, 0x90]);
+        let isr_j = eb.add_func("isr_via_j", &[0x00, 0x90]);
+        let isr_ja = eb.add_func("isr_via_ja", &[0x00, 0x90]);
+        let isr_call = eb.add_func("isr_via_call", &[0x00, 0x90]);
+        let isr_calla = eb.add_func("isr_via_calla", &[0x00, 0x90]);
+        let hv0 = eb.add_func("hv_trap0_handler", &[0x00, 0x90]);
+
+        eb.add_stack_size(m0, 128);
+        eb.add_stack_size(m1, 64);
+        eb.add_stack_size(trap0, 96);
+        eb.add_stack_size(trap1, 160);
+        eb.add_stack_size(isr_j, 32);
+        eb.add_stack_size(isr_ja, 48);
+        eb.add_stack_size(isr_call, 64);
+        eb.add_stack_size(isr_calla, 80);
+        eb.add_stack_size(hv0, 200);
+
+        for cid in 0u32..2 {
+            let base = 0x7000_0000 - cid * 0x1000_0000;
+            eb.add_abs_sym(&format!("__USTACK{cid}_END"), base + 0x8000);
+            eb.add_abs_sym(&format!("__USTACK{cid}"), base + 0xC000);
+            eb.add_abs_sym(&format!("__ISTACK{cid}_END"), base + 0x4000);
+            eb.add_abs_sym(&format!("__ISTACK{cid}"), base + 0x5000);
+            eb.add_abs_sym(&format!("__CSA{cid}_BEGIN"), base);
+            eb.add_abs_sym(&format!("__CSA{cid}_END"), base + 0x2000);
+        }
+
+        // .traptab_tc0: slot 0 uses J32 -> trap_mmu_handler, slot 4 uses JA32 -> trap_bus_handler
+        let traptab_addr = 0x8000_0100u32;
+        let mut traptab = vec![0u8; 8 * 32];
+        traptab[0..4].copy_from_slice(&encode_tricore_rel24(0x1D, traptab_addr, trap0));
+        traptab[4 * 32..4 * 32 + 4].copy_from_slice(&encode_tricore_abs24(0x9D, trap1));
+        eb.add_raw_section(RawSection {
+            name: ".traptab_tc0".to_string(),
+            sh_type: SHT_PROGBITS,
+            sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+            sh_addr: traptab_addr,
+            sh_link: 0,
+            sh_info: 0,
+            sh_entsize: 0,
+            data: traptab,
+        });
+
+        // .inttab_tc0: slot 1=J32, slot 2=JA32, slot 3=CALL32, slot 4=CALLA32
+        let inttab_addr = 0x8000_2000u32;
+        let mut inttab = vec![0u8; 5 * 32];
+        inttab[32..36].copy_from_slice(&encode_tricore_rel24(0x1D, inttab_addr + 32, isr_j));
+        inttab[2 * 32..2 * 32 + 4].copy_from_slice(&encode_tricore_abs24(0x9D, isr_ja));
+        inttab[3 * 32..3 * 32 + 4].copy_from_slice(&encode_tricore_rel24(
+            0x6D,
+            inttab_addr + 3 * 32,
+            isr_call,
+        ));
+        inttab[4 * 32..4 * 32 + 4].copy_from_slice(&encode_tricore_abs24(0xED, isr_calla));
+        eb.add_raw_section(RawSection {
+            name: ".inttab_tc0".to_string(),
+            sh_type: SHT_PROGBITS,
+            sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+            sh_addr: inttab_addr,
+            sh_link: 0,
+            sh_info: 0,
+            sh_entsize: 0,
+            data: inttab,
+        });
+
+        // .hvtab_tc0: slot 0 uses CALLA32 -> hv_trap0_handler
+        let hvtab_addr = 0x8000_3000u32;
+        let mut hvtab = vec![0u8; 8 * 32];
+        hvtab[0..4].copy_from_slice(&encode_tricore_abs24(0xED, hv0));
+        eb.add_raw_section(RawSection {
+            name: ".hvtab_tc0".to_string(),
+            sh_type: SHT_PROGBITS,
+            sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+            sh_addr: hvtab_addr,
+            sh_link: 0,
+            sh_info: 0,
+            sh_entsize: 0,
+            data: hvtab,
+        });
+
+        let elf = eb.build();
+
+        // Without config bindings: shared tables attributed conservatively to both CPU0 & CPU1.
+        let rep = analyze_elf_with_config(&elf, &AnalyzerConfig::default()).unwrap();
+        assert_eq!(rep.isrs.len(), 4);
+        assert_eq!(rep.traps.len(), 3);
+        assert_eq!(rep.isrs[0].symbol, "isr_via_j");
+        assert_eq!(rep.isrs[0].priority, 1);
+        assert_eq!(rep.isrs[0].worst_csa_frames, 1); // hardware entry only
+        assert_eq!(rep.isrs[1].symbol, "isr_via_ja");
+        assert_eq!(rep.isrs[1].priority, 2);
+        assert_eq!(rep.isrs[1].worst_csa_frames, 1);
+        assert_eq!(rep.isrs[2].symbol, "isr_via_call");
+        assert_eq!(rep.isrs[2].priority, 3);
+        assert_eq!(rep.isrs[2].worst_csa_frames, 2); // hardware entry + CALL32
+        assert_eq!(rep.isrs[3].symbol, "isr_via_calla");
+        assert_eq!(rep.isrs[3].priority, 4);
+        assert_eq!(rep.isrs[3].worst_csa_frames, 2); // hardware entry + CALLA32
+
+        assert_eq!(rep.cores.len(), 2);
+        // Both cores get all 4 ISRs (32+48+64+80 = 224) + worst trap (hv0 = 200) = 424 B ISTACK
+        assert_eq!(rep.cores[0].worst_istack_bytes, 224 + 200);
+        assert_eq!(rep.cores[1].worst_istack_bytes, 224 + 200);
+        assert!(
+            rep.diagnostics
+                .iter()
+                .any(|d| d.contains(".inttab_tc0") && d.contains("conservatively attributed")),
+            "expected shared vector table diagnostic, got: {:?}",
+            rep.diagnostics
+        );
+
+        // With config isr_cores bindings: route isr_via_j/ja to cpu0, isr_via_call/calla to cpu1.
+        let cfg = parse_config_json(
+            r#"{
+                "isr_cores": {
+                    "isr_via_j": "cpu0",
+                    "isr_via_ja": 0,
+                    "isr_via_call": ["cpu1"],
+                    "isr_via_calla": [1]
+                }
+            }"#,
+        )
+        .unwrap();
+        let rep_bound = analyze_elf_with_config(&elf, &cfg).unwrap();
+        assert_eq!(rep_bound.cores[0].worst_isr_stack_bytes, 32 + 48);
+        assert_eq!(rep_bound.cores[1].worst_isr_stack_bytes, 64 + 80);
+    }
+
+    #[test]
+    fn test_bounded_recursion_self_and_mutual_passes_strict() {
+        let mut eb = ElfBuilder::new(EM_TRICORE);
+        eb.text_base = 0x1000;
+        // main (0x1000, 6B): call fact (+6) ; ret
+        let call_fact = encode_tricore_rel24(0x6D, 0x1000, 0x1006);
+        let mut main_code = call_fact.to_vec();
+        main_code.extend_from_slice(&[0x00, 0x90]);
+        let main_addr = eb.add_func("rust_main", &main_code);
+
+        // fact (0x1006, 6B): call fact (0) ; ret
+        let call_self = encode_tricore_rel24(0x6D, 0x1006, 0x1006);
+        let mut fact_code = call_self.to_vec();
+        fact_code.extend_from_slice(&[0x00, 0x90]);
+        let fact_addr = eb.add_func("fact", &fact_code);
+
+        // ping (0x100C, 6B) -> pong (0x1012, 6B) -> ping (0x100C)
+        let call_pong = encode_tricore_rel24(0x6D, 0x100C, 0x1012);
+        let mut ping_code = call_pong.to_vec();
+        ping_code.extend_from_slice(&[0x00, 0x90]);
+        let ping_addr = eb.add_func("ping", &ping_code);
+
+        let call_ping = encode_tricore_rel24(0x6D, 0x1012, 0x100C);
+        let mut pong_code = call_ping.to_vec();
+        pong_code.extend_from_slice(&[0x00, 0x90]);
+        let pong_addr = eb.add_func("pong", &pong_code);
+
+        eb.add_stack_size(main_addr, 16);
+        eb.add_stack_size(fact_addr, 32);
+        eb.add_stack_size(ping_addr, 40);
+        eb.add_stack_size(pong_addr, 24);
+        let elf = eb.build();
+
+        // Without recursion_bounds: strict fails with 2 recursive SCCs.
+        let unbounded = analyze_elf_with_config(
+            &elf,
+            &AnalyzerConfig {
+                entries: vec!["rust_main".into(), "ping".into()],
+                strict: true,
+                ..AnalyzerConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(!unbounded.strict_passed());
+        assert_eq!(unbounded.recursive_sccs.len(), 2);
+
+        // With recursion_bounds: fact<=4, ping<=2 -> deterministic stack/CSA and strict passes!
+        let cfg = parse_config_json(
+            r#"{
+                "entries": ["rust_main", "ping"],
+                "recursion_bounds": {"fact": 4, "ping": 2},
+                "strict": true
+            }"#,
+        )
+        .unwrap();
+        let bounded = analyze_elf_with_config(&elf, &cfg).unwrap();
+        assert!(bounded.strict_passed());
+        assert!(bounded.recursive_sccs.is_empty());
+
+        // rust_main (16) + 4 * fact (32) = 144 B; CSA = 1 (main->fact) + 3 (fact->fact) = 4
+        assert_eq!(bounded.entries[0].entry, "rust_main");
+        assert_eq!(bounded.entries[0].worst_stack_bytes, 16 + 4 * 32);
+        assert_eq!(bounded.entries[0].worst_csa_frames, 4);
+        assert!(!bounded.entries[0].has_cycle);
+        assert_eq!(
+            bounded.entries[0].critical_chain,
+            vec!["rust_main", "fact", "fact", "fact", "fact"]
+        );
+
+        // ping (40) -> pong (24) -> ping (40) -> pong (24) = 128 B; CSA = 3
+        assert_eq!(bounded.entries[1].entry, "ping");
+        assert_eq!(bounded.entries[1].worst_stack_bytes, 2 * (40 + 24));
+        assert_eq!(bounded.entries[1].worst_csa_frames, 3);
+        assert!(!bounded.entries[1].has_cycle);
+
+        // Zero recursion bound must be rejected by config parser.
+        assert!(parse_config_json(r#"{"recursion_bounds": {"fact": 0}}"#).is_err());
+    }
+
+    #[test]
+    fn test_per_core_deterministic_json_csv_and_sarif_rendering() {
+        let mut eb = ElfBuilder::new(EM_TRICORE);
+        eb.text_base = 0x8000_4000;
+        let m0 = eb.add_func("rust_main", &[0x00, 0x90]);
+        let isr0 = eb.add_func("isr_fast", &[0x00, 0x90]);
+        eb.add_stack_size(m0, 1024);
+        eb.add_stack_size(isr0, 512);
+        eb.add_abs_sym("__USTACK0_END", 0x7000_8000);
+        eb.add_abs_sym("__USTACK0", 0x7000_8000 + 2048);
+        eb.add_abs_sym("__ISTACK0_END", 0x7000_4000);
+        eb.add_abs_sym("__ISTACK0", 0x7000_4000 + 256); // 512 > 256 -> ISTACK fail
+        eb.add_abs_sym("__CSA0_BEGIN", 0x7000_0000);
+        eb.add_abs_sym("__CSA0_END", 0x7000_0400);
+
+        let cfg = AnalyzerConfig {
+            isrs: vec![IsrSpec {
+                symbol: "isr_fast".into(),
+                priority: 4,
+            }],
+            ..AnalyzerConfig::default()
+        };
+        let report = analyze_elf_with_config(&eb.build(), &cfg).unwrap();
+        assert!(!report.budget_passed());
+
+        let json1 = render_json(&report);
+        let json2 = render_json(&report);
+        assert_eq!(json1, json2);
+        let parsed_json = parse_json(&json1).expect("per-core JSON must be valid");
+        assert!(matches!(parsed_json, JsonValue::Object(_)));
+        assert!(json1.contains("\"cores\": ["));
+        assert!(json1.contains("\"worst_ustack_bytes\": 1024"));
+        assert!(json1.contains("\"worst_istack_bytes\": 512"));
+        assert!(json1.contains("\"istack_passed\": false"));
+
+        let csv1 = render_csv(&report);
+        let csv2 = render_csv(&report);
+        assert_eq!(csv1, csv2);
+        assert!(csv1.contains("core_ustack,cpu0,,,1024,0,,,2048,16,"));
+        assert!(csv1.contains("core_istack,cpu0,,,512,1,,,256,16,,false,false,false,false,fail,"));
+
+        let sarif1 = render_sarif(&report, Some("fw.elf"));
+        let sarif2 = render_sarif(&report, Some("fw.elf"));
+        assert_eq!(sarif1, sarif2);
+        let parsed_sarif = parse_json(&sarif1).expect("per-core SARIF must be valid");
+        assert!(matches!(parsed_sarif, JsonValue::Object(_)));
+        assert!(sarif1.contains("RUSTAUTO-STACK-009"));
+        assert!(sarif1.contains("RUSTAUTO-STACK-011"));
     }
 }
