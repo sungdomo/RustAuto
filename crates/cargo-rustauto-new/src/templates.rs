@@ -307,6 +307,17 @@ pub(crate) fn sanitize_comment(s: &str) -> String {
         .collect()
 }
 
+pub(crate) fn sanitize_xml_comment(s: &str) -> String {
+    let mut out = sanitize_comment(s);
+    while out.contains("--") {
+        out = out.replace("--", "- -");
+    }
+    if out.ends_with('-') {
+        out.push(' ');
+    }
+    out
+}
+
 pub(crate) fn escape_xml(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -2642,9 +2653,9 @@ pub fn render_pls_ude_wsx(
   </Trace>
 </UDEWorkspace>
 "#,
-        project_comment = sanitize_comment(project_name),
-        triple_comment = sanitize_comment(target.triple),
-        cpu_comment = sanitize_comment(cpu),
+        project_comment = sanitize_xml_comment(project_name),
+        triple_comment = sanitize_xml_comment(target.triple),
+        cpu_comment = sanitize_xml_comment(cpu),
         board_str = board.as_str(),
         project_xml = escape_xml(project_name),
         triple_xml = escape_xml(target.triple),
@@ -2720,9 +2731,9 @@ pub fn render_winidea_xjrf(
   </Options>
 </Root>
 "#,
-        project_comment = sanitize_comment(project_name),
-        triple_comment = sanitize_comment(target.triple),
-        cpu_comment = sanitize_comment(cpu),
+        project_comment = sanitize_xml_comment(project_name),
+        triple_comment = sanitize_xml_comment(target.triple),
+        cpu_comment = sanitize_xml_comment(cpu),
         board_str = board.as_str(),
         project_xml = escape_xml(project_name),
         triple_xml = escape_xml(target.triple),
@@ -2783,10 +2794,10 @@ pub fn render_csplus_mtpj(
   </Project>
 </MicomToolCommonProjectFile>
 "#,
-        project_comment = sanitize_comment(project_name),
-        triple_comment = sanitize_comment(target.triple),
-        cpu_comment = sanitize_comment(cpu),
-        elf_comment = sanitize_comment(&default_elf),
+        project_comment = sanitize_xml_comment(project_name),
+        triple_comment = sanitize_xml_comment(target.triple),
+        cpu_comment = sanitize_xml_comment(cpu),
+        elf_comment = sanitize_xml_comment(&default_elf),
         board_str = board.as_str(),
         project_xml = escape_xml(project_name),
         triple_xml = escape_xml(target.triple),
@@ -2904,9 +2915,9 @@ pub fn render_e2studio_launch(
     <intAttribute key="org.eclipse.cdt.debug.gdbjtag.core.portNumber" value="61234"/>
 </launchConfiguration>
 "#,
-        project_comment = sanitize_comment(project_name),
-        triple_comment = sanitize_comment(target.triple),
-        cpu_comment = sanitize_comment(cpu),
+        project_comment = sanitize_xml_comment(project_name),
+        triple_comment = sanitize_xml_comment(target.triple),
+        cpu_comment = sanitize_xml_comment(cpu),
         board_str = board.as_str(),
         cpu_xml = escape_xml(cpu),
         elf_xml = escape_xml(&default_elf),

@@ -14,11 +14,14 @@ fn bin_path() -> &'static str {
 }
 
 fn temp_file_path(stem: &str, ext: &str) -> PathBuf {
+    use std::sync::OnceLock;
+    static ROOT: OnceLock<rustauto_targets::temp_fs::PrivateTempDir> = OnceLock::new();
+    let root = ROOT.get_or_init(|| {
+        rustauto_targets::temp_fs::PrivateTempDir::new("rustauto_stack_analyzer_test")
+            .expect("create private stack-analyzer test temp dir")
+    });
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    std::env::temp_dir().join(format!(
-        "rustauto_stack_analyzer_test_{pid}_{id}_{stem}.{ext}"
-    ))
+    root.path().join(format!("{id}_{stem}.{ext}"))
 }
 
 fn build_tricore_elf(funcs: &[(&str, &[u8])]) -> Vec<u8> {
@@ -422,10 +425,9 @@ fn cli_equals_flags_no_strict_and_double_dash_hyphen_elf() {
     // Build an ELF with an unknown frame so strict mode would fail.
     let mut elf = ElfBuilder::new(EM_TRICORE);
     elf.add_func("rust_main", &[0x00, 0x90]); // Unknown frame
-    let elf_dir =
-        std::env::temp_dir().join(format!("rustauto_stack_hyphen_test_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&elf_dir);
-    fs::create_dir_all(&elf_dir).unwrap();
+    let _elf_dir_guard =
+        rustauto_targets::temp_fs::PrivateTempDir::new("rustauto_stack_hyphen_test").unwrap();
+    let elf_dir = _elf_dir_guard.path().to_path_buf();
     let elf_path = elf_dir.join("-weird.elf");
     let cfg_path = elf_dir.join("strict_cfg.json");
     fs::write(&elf_path, elf.build()).unwrap();

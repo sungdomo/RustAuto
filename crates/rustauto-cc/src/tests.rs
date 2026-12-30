@@ -2180,3 +2180,26 @@ fn compile_commands_export_supports_env_var_and_custom_paths() {
         .expect("compile with custom dir");
     assert!(custom_dir.join("compile_commands.json").is_file());
 }
+
+#[test]
+fn target_json_extractor_ignores_nested_and_quoted_substrings() {
+    let dir = TempDir::new("json-extract");
+    let spec_path = dir.path.join("tricore-nested.json");
+    fs::write(
+        &spec_path,
+        r#"{
+  "notes": "contains \"cpu\": \"fake\" and \"llvm-target\": \"wrong\"",
+  "nested": {
+    "llvm-target": "wrong-arch-unknown-none",
+    "cpu": "wrongcpu"
+  },
+  "llvm-target": "tricore-unknown-none-eabi",
+  "cpu": "tc37x",
+  "arch": "tricore"
+}"#,
+    )
+    .unwrap();
+    let cfg = TargetConfig::from_json_file(&spec_path).expect("parse nested target spec");
+    assert_eq!(cfg.clang_triple, "tricore-unknown-none-eabi");
+    assert_eq!(cfg.cpu, "tc37x");
+}

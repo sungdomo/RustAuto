@@ -2,12 +2,13 @@ use super::cli::*;
 use super::report::*;
 use super::rsp::*;
 use rustauto_targets::json::{JsonValue, parse_json};
+use rustauto_targets::temp_fs::PrivateTempDir;
 use std::collections::BTreeMap;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use std::{env, fs, thread};
+use std::{fs, thread};
 
 fn svec(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
@@ -355,8 +356,8 @@ fn chunk_reassembly_validates_raw_profile_v10_header() {
     payload[56..64].copy_from_slice(&2u64.to_le_bytes()); // NumBitmapBytes
     payload[72..80].copy_from_slice(&16u64.to_le_bytes()); // NamesSize
 
-    let tmp = env::temp_dir().join("rustauto_cov_chunk_test");
-    let _ = fs::remove_dir_all(&tmp);
+    let _tmp_guard = PrivateTempDir::new("rustauto_cov_chunk_test").unwrap();
+    let tmp = _tmp_guard.path().to_path_buf();
     fs::create_dir_all(&tmp).unwrap();
     fs::write(tmp.join("chunk_00.bin"), &payload[..64]).unwrap();
     fs::write(tmp.join("chunk_01.bin"), &payload[64..128]).unwrap();
@@ -1252,8 +1253,8 @@ fn parse_args_supports_multi_profraw_dirs_formats_and_audit_bundle() {
 
 #[test]
 fn collect_and_validate_profraw_inputs_lexical_order_and_errors() {
-    let tmp = env::temp_dir().join("rustauto_cov_multi_profraw_test");
-    let _ = fs::remove_dir_all(&tmp);
+    let _tmp_guard = PrivateTempDir::new("rustauto_cov_multi_profraw_test").unwrap();
+    let tmp = _tmp_guard.path().to_path_buf();
     let dir_a = tmp.join("suite_a");
     let dir_empty = tmp.join("empty_dir");
     fs::create_dir_all(&dir_a).unwrap();
@@ -1751,11 +1752,8 @@ fn build_elf32_with_load_and_symbols(
 
 #[test]
 fn winidea_bridge_sets_psw_for_tricore_and_skips_psw_with_rh850_mailbox() {
-    let tmp = env::temp_dir().join(format!(
-        "rustauto_cov_winidea_mock_bridge_{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&tmp);
+    let _tmp_guard = PrivateTempDir::new("rustauto_cov_winidea_mock_bridge").unwrap();
+    let tmp = _tmp_guard.path().to_path_buf();
     let py_pkg = tmp.join("mock_py/isystem");
     fs::create_dir_all(&py_pkg).unwrap();
     fs::write(py_pkg.join("__init__.py"), "").unwrap();
@@ -2178,11 +2176,8 @@ fn extract_profile_qemu_reports_missing_binary_early_exit_timeout_and_rsp_stderr
     use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
 
-    let tmp = env::temp_dir().join(format!(
-        "rustauto_cov_qemu_diag_test_{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&tmp);
+    let _tmp_guard = PrivateTempDir::new("rustauto_cov_qemu_diag_test").unwrap();
+    let tmp = _tmp_guard.path().to_path_buf();
     fs::create_dir_all(&tmp).unwrap();
 
     let elf_path = tmp.join("test_app.elf");
@@ -2374,8 +2369,8 @@ sys.exit(1)
 fn lookup_symbols_with_fallback_spawns_llvm_nm_at_most_once() {
     use std::os::unix::fs::PermissionsExt;
 
-    let tmp = env::temp_dir().join(format!("rustauto_cov_batch_nm_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
+    let _tmp_guard = PrivateTempDir::new("rustauto_cov_batch_nm").unwrap();
+    let tmp = _tmp_guard.path().to_path_buf();
     fs::create_dir_all(&tmp).unwrap();
     let elf_bytes = build_elf32_with_load_and_symbols(
         rustauto_elf::EM_TRICORE,
@@ -2557,11 +2552,8 @@ rustflags = ["-C", "link-arg=-Trh850.ld"]
 
 #[test]
 fn cargo_config_target_precedence_and_manifest_path_ancestor_chain() {
-    let tmp = env::temp_dir().join(format!(
-        "rustauto_cov_target_precedence_{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&tmp);
+    let _tmp_guard = PrivateTempDir::new("rustauto_cov_target_precedence").unwrap();
+    let tmp = _tmp_guard.path().to_path_buf();
 
     let cargo_home = tmp.join("cargo_home");
     let standalone = tmp.join("standalone");
@@ -2699,11 +2691,8 @@ fn cargo_config_target_precedence_and_manifest_path_ancestor_chain() {
 
 #[test]
 fn build_cargo_mcdc_command_merges_ancestor_and_local_rustflags_and_env() {
-    let tmp = env::temp_dir().join(format!(
-        "rustauto_cov_mcdc_cmd_hierarchy_{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&tmp);
+    let _tmp_guard = PrivateTempDir::new("rustauto_cov_mcdc_cmd_hierarchy").unwrap();
+    let tmp = _tmp_guard.path().to_path_buf();
 
     let ws_root = tmp.join("ws");
     let member_dir = ws_root.join("crates").join("tc18-ecu");
@@ -2813,11 +2802,8 @@ rustflags = ["-C", "link-arg=-l:member_start.o"]
 
 #[test]
 fn zero_flag_rh850_config_triggers_preflight_diagnostic_and_usage_mentions_config() {
-    let tmp = env::temp_dir().join(format!(
-        "rustauto_cov_rh850_zero_flag_{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&tmp);
+    let _tmp_guard = PrivateTempDir::new("rustauto_cov_rh850_zero_flag").unwrap();
+    let tmp = _tmp_guard.path().to_path_buf();
     fs::create_dir_all(tmp.join(".cargo")).unwrap();
     fs::write(
             tmp.join(".cargo/config.toml"),
@@ -2847,8 +2833,8 @@ fn zero_flag_rh850_config_triggers_preflight_diagnostic_and_usage_mentions_confi
 
 #[test]
 fn discover_toolchain_uses_rustauto_home_without_home_fallback() {
-    let tmp = env::temp_dir().join(format!("rustauto_cov_rustauto_home_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
+    let _tmp_guard = PrivateTempDir::new("rustauto_cov_rustauto_home").unwrap();
+    let tmp = _tmp_guard.path().to_path_buf();
 
     let conflicting_home = tmp.join("home");
     fs::create_dir_all(conflicting_home.join(".local/rustauto/current/bin")).unwrap();
@@ -2910,11 +2896,8 @@ fn discover_toolchain_uses_rustauto_home_without_home_fallback() {
 
 #[test]
 fn validate_profraw_files_reads_bounded_header_for_large_short_and_corrupt_files() {
-    let tmp = env::temp_dir().join(format!(
-        "rustauto_cov_profraw_header_read_{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&tmp);
+    let _tmp_guard = PrivateTempDir::new("rustauto_cov_profraw_header_read").unwrap();
+    let tmp = _tmp_guard.path().to_path_buf();
     fs::create_dir_all(&tmp).unwrap();
 
     // 1. Multi-megabyte valid .profraw validates via 128-byte header read.
@@ -2980,11 +2963,8 @@ fn validate_profraw_files_reads_bounded_header_for_large_short_and_corrupt_files
 fn generate_coverage_exports_runs_concurrently_with_single_text_export_and_deterministic_errors() {
     use std::os::unix::fs::PermissionsExt;
 
-    let tmp = env::temp_dir().join(format!(
-        "rustauto_cov_concurrent_exports_{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&tmp);
+    let _tmp_guard = PrivateTempDir::new("rustauto_cov_concurrent_exports").unwrap();
+    let tmp = _tmp_guard.path().to_path_buf();
     fs::create_dir_all(&tmp).unwrap();
 
     let write_script = |name: &str, body: &str| -> PathBuf {
@@ -3332,8 +3312,8 @@ fn gdb_runner_cli_parsing_env_fallback_and_preflight_validation() {
 
 #[test]
 fn extract_profile_gdb_tricore_loads_segments_reads_d2_and_detaches() {
-    let tmp = env::temp_dir().join(format!("rustauto_cov_gdb_tricore_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
+    let _tmp_guard = PrivateTempDir::new("rustauto_cov_gdb_tricore").unwrap();
+    let tmp = _tmp_guard.path().to_path_buf();
     fs::create_dir_all(&tmp).unwrap();
 
     let halt_addr = 0x7010_0008u32;
@@ -3464,8 +3444,8 @@ fn extract_profile_gdb_tricore_loads_segments_reads_d2_and_detaches() {
 
 #[test]
 fn extract_profile_gdb_rh850_g_prof_len_no_load_z1_fallback_and_mailbox() {
-    let tmp = env::temp_dir().join(format!("rustauto_cov_gdb_rh850_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
+    let _tmp_guard = PrivateTempDir::new("rustauto_cov_gdb_rh850").unwrap();
+    let tmp = _tmp_guard.path().to_path_buf();
     fs::create_dir_all(&tmp).unwrap();
 
     let tc = ToolchainPaths {

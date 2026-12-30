@@ -17,14 +17,17 @@
         "llvm-targets/TriCore/AsmParser/TriCoreAsmParser.cpp"
       ],
       "test_artifacts": [
-        "qualification/TRACEABILITY_MATRIX.md"
+        "tests/codegen/tricore_*.ll",
+        "tests/codegen/basic_math.rs"
       ],
       "make_gates": [
         "verify-tblgen",
         "test-codegen",
         "test"
       ],
-      "qkit_gates": [],
+      "qkit_gates": [
+        "QKIT-QEMU-TRICORE"
+      ],
       "status": "Verified (QEMU `tc37x`: `d2 == 108`)"
     },
     {
@@ -42,7 +45,8 @@
         "llvm-targets/RH850/AsmParser/RH850AsmParser.cpp"
       ],
       "test_artifacts": [
-        "qualification/TRACEABILITY_MATRIX.md"
+        "tests/codegen/rh850_*.ll",
+        "tests/codegen/rh850_*.s"
       ],
       "make_gates": [
         "verify-tblgen",
@@ -67,13 +71,17 @@
         "patches/rust-1.101-rustauto.patch"
       ],
       "test_artifacts": [
-        "qualification/TRACEABILITY_MATRIX.md"
+        "tests/vendor-abi/tc_*.c",
+        "tests/vendor-abi/tc_rustauto_side.rs",
+        "crates/rustauto-abi-harness/src/lib.rs"
       ],
       "make_gates": [
         "test-abi",
         "test"
       ],
-      "qkit_gates": [],
+      "qkit_gates": [
+        "QKIT-QEMU-TRICORE"
+      ],
       "status": "Verified"
     },
     {
@@ -91,7 +99,9 @@
         "patches/rust-1.101-rustauto.patch"
       ],
       "test_artifacts": [
-        "qualification/TRACEABILITY_MATRIX.md"
+        "tests/vendor-abi/rh850_*.c",
+        "tests/vendor-abi/rh850_rustauto_ccrh.rs",
+        "crates/rustauto-abi-harness/src/lib.rs"
       ],
       "make_gates": [
         "test-abi",
@@ -116,13 +126,16 @@
         "llvm-targets/TriCore/TriCoreISelDAGToDAG.cpp"
       ],
       "test_artifacts": [
-        "qualification/TRACEABILITY_MATRIX.md"
+        "tests/rustc/fpu_smoke.rs",
+        "tests/codegen/tricore_*.ll"
       ],
       "make_gates": [
         "test-fpu",
         "test"
       ],
-      "qkit_gates": [],
+      "qkit_gates": [
+        "QKIT-QEMU-TRICORE"
+      ],
       "status": "Verified (QEMU `tc37x`: `d2 == 42`)"
     },
     {
@@ -140,7 +153,8 @@
         "llvm-targets/RH850/RH850ISelDAGToDAG.cpp"
       ],
       "test_artifacts": [
-        "qualification/TRACEABILITY_MATRIX.md"
+        "tests/rustc/rh850_phase5*.rs",
+        "tests/codegen/rh850_phase5*.s"
       ],
       "make_gates": [
         "test-fpu",
@@ -166,13 +180,16 @@
         "llvm-targets/RH850/AsmParser/RH850AsmParser.cpp"
       ],
       "test_artifacts": [
-        "qualification/TRACEABILITY_MATRIX.md"
+        "tests/rustc/bare_tricore_rh850.rs",
+        "crates/rustauto-targets/tests/hal_irq_safety.rs"
       ],
       "make_gates": [
         "test-fpu",
         "test"
       ],
-      "qkit_gates": [],
+      "qkit_gates": [
+        "QKIT-QEMU-TRICORE"
+      ],
       "status": "Verified"
     },
     {
@@ -191,14 +208,18 @@
         "mk/test-rust.mk"
       ],
       "test_artifacts": [
-        "qualification/TRACEABILITY_MATRIX.md"
+        "tests/rustc/nostd_core_smoke.rs",
+        "tests/rustc/alloc_smoke.rs",
+        "tests/validation/val_core_alloc_suite.rs"
       ],
       "make_gates": [
         "build-sysroot",
         "test-core",
         "test-alloc"
       ],
-      "qkit_gates": [],
+      "qkit_gates": [
+        "QKIT-REPRO-COMPILE"
+      ],
       "status": "Verified"
     },
     {
@@ -216,13 +237,16 @@
         "bsp/rh850-u2x/*"
       ],
       "test_artifacts": [
-        "qualification/TRACEABILITY_MATRIX.md"
+        "tests/lit/LLD/*.s",
+        "tests/test_gen_bsp_linker_scripts.py"
       ],
       "make_gates": [
         "test-link",
         "test"
       ],
-      "qkit_gates": [],
+      "qkit_gates": [
+        "QKIT-SELF-TEST"
+      ],
       "status": "Verified"
     },
     {
@@ -240,13 +264,16 @@
         "mk/test-rust.mk"
       ],
       "test_artifacts": [
-        "qualification/TRACEABILITY_MATRIX.md"
+        "tests/test_gdb_helpers_and_svd.py",
+        "tests/rustc/bare_tricore_rh850.rs"
       ],
       "make_gates": [
         "test-link",
         "test-safety"
       ],
-      "qkit_gates": [],
+      "qkit_gates": [
+        "QKIT-SELF-TEST"
+      ],
       "status": "Verified"
     },
     {
@@ -265,14 +292,18 @@
         "scripts/elf32_util.py"
       ],
       "test_artifacts": [
-        "qualification/TRACEABILITY_MATRIX.md"
+        "tests/codegen/tricore_*.ll",
+        "tests/codegen/rh850_*.ll",
+        "tests/lit/CodeGen/*/*.ll"
       ],
       "make_gates": [
         "test-opt-levels",
         "test-opt-size",
         "test"
       ],
-      "qkit_gates": [],
+      "qkit_gates": [
+        "QKIT-REPRO-COMPILE"
+      ],
       "status": "Verified (18 builds across 6 targets \u00d7 3 opt levels + QEMU `-Oz`)"
     },
     {
@@ -292,7 +323,8 @@
         "qualification/TCL_PLAN.md"
       ],
       "test_artifacts": [
-        "qualification/TRACEABILITY_MATRIX.md"
+        "crates/rustauto-stack-analyzer/tests/cli_integration.rs",
+        "scripts/test_cli_contracts.py"
       ],
       "make_gates": [
         "test-safety"
@@ -320,7 +352,8 @@
         "llvm-targets/RH850/RH850ISelLowering.cpp"
       ],
       "test_artifacts": [
-        "qualification/TRACEABILITY_MATRIX.md"
+        "tests/validation/val_atomics.rs",
+        "tests/runtime/lock_irqsave_test.cpp"
       ],
       "make_gates": [
         "test-validation",
@@ -376,13 +409,17 @@
         "mk/packaging.mk"
       ],
       "test_artifacts": [
-        "qualification/TRACEABILITY_MATRIX.md"
+        "tests/test_release_packaging.py",
+        "tests/test_generate_sbom.py",
+        "tests/test_upstream_errata.py"
       ],
       "make_gates": [
         "package-release",
         "package-toolchain"
       ],
-      "qkit_gates": [],
+      "qkit_gates": [
+        "QKIT-BIN-INVENTORY"
+      ],
       "status": "Verified"
     },
     {
@@ -402,7 +439,9 @@
         "crates/rustauto-atomic64/*"
       ],
       "test_artifacts": [
-        "qualification/TRACEABILITY_MATRIX.md"
+        "tests/codegen/tricore_*.ll",
+        "tests/codegen/rh850_phase5*.s",
+        "scripts/test-isa.py"
       ],
       "make_gates": [
         "test-isa-ext",
@@ -428,14 +467,19 @@
         "mk/packaging.mk"
       ],
       "test_artifacts": [
-        "qualification/TRACEABILITY_MATRIX.md"
+        "scripts/test_cli_contracts.py",
+        "crates/cargo-rustauto-new/src/tests.rs",
+        "crates/rustauto-targets/tests/rustauto_up_integration.rs"
       ],
       "make_gates": [
         "install-toolchain",
         "test-cargo-example",
         "package-toolchain"
       ],
-      "qkit_gates": [],
+      "qkit_gates": [
+        "QKIT-SELF-TEST",
+        "QKIT-BIN-INVENTORY"
+      ],
       "status": "Verified (QEMU `tc37x` + RH850 ELF)"
     },
     {
@@ -453,14 +497,18 @@
         "patches/llvm-22-rustauto.patch"
       ],
       "test_artifacts": [
-        "qualification/TRACEABILITY_MATRIX.md"
+        "tests/lit/Clang/*.c",
+        "tests/clang/standalone/*.c",
+        "scripts/test-standalone-c.py"
       ],
       "make_gates": [
         "test-lit",
         "test-clang",
         "test-standalone-c"
       ],
-      "qkit_gates": [],
+      "qkit_gates": [
+        "QKIT-SELF-TEST"
+      ],
       "status": "Verified (13+ lit, QEMU `tc37x`, 8 multilib ELFs + DWARF)"
     },
     {
@@ -480,7 +528,9 @@
         "crates/rustauto-atomic64/src/lib.rs"
       ],
       "test_artifacts": [
-        "qualification/TRACEABILITY_MATRIX.md"
+        "tests/runtime/lock_irqsave_test.cpp",
+        "tests/runtime/stdlib_realloc_concurrency_test.c",
+        "tests/validation/val_atomics.rs"
       ],
       "make_gates": [
         "test-standalone-c",
@@ -552,7 +602,9 @@
         "examples/cargo-c-ffi-demo/*"
       ],
       "test_artifacts": [
-        "qualification/TRACEABILITY_MATRIX.md"
+        "examples/cargo-c-ffi-demo/build.rs",
+        "examples/cmake-cpp-demo/CMakeLists.txt",
+        "scripts/test-cmake-staticlib.py"
       ],
       "make_gates": [
         "test-cmake-example",
@@ -605,7 +657,8 @@
         "runtime/c/crt/rh850_unwind.s"
       ],
       "test_artifacts": [
-        "qualification/TRACEABILITY_MATRIX.md"
+        "tests/runtime/cpp17_stl_test.cpp",
+        "tests/clang/tc4d9_hil_c.cpp"
       ],
       "make_gates": [
         "test-standalone-c",
@@ -705,7 +758,9 @@
         "bsp/tricore-tc4xx/ram-hil-std.x"
       ],
       "test_artifacts": [
-        "qualification/TRACEABILITY_MATRIX.md"
+        "examples/cargo-std-demo/src/main.rs",
+        "tests/clang/tc4d9_hil_c.cpp",
+        "tests/rustc/alloc_smoke.rs"
       ],
       "make_gates": [
         "test-std",
@@ -832,7 +887,8 @@
         "llvm-targets/TriCore/*"
       ],
       "test_artifacts": [
-        "qualification/TRACEABILITY_MATRIX.md"
+        "tests/illd-interop/*.c",
+        "scripts/test-illd-interop.py"
       ],
       "make_gates": [
         "test-illd-interop",

@@ -281,32 +281,115 @@ fn infer_multilib_subdir(clang_triple: &str, cpu: &str) -> Option<String> {
 }
 
 /// Minimal zero-dependency extractor for top-level `"key": "value"` fields in target JSON files.
+/// Tracks brace/bracket nesting depth and skips string literals so nested objects and quoted
+/// substrings inside values cannot shadow top-level keys.
 fn extract_json_string(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let mut search_from = 0;
-    while let Some(pos) = json[search_from..].find(&needle) {
-        let after_key = search_from + pos + needle.len();
-        let rest = json[after_key..].trim_start();
-        if let Some(after_colon) = rest.strip_prefix(':') {
-            let val_rest = after_colon.trim_start();
-            if let Some(after_quote) = val_rest.strip_prefix('"') {
-                let mut out = String::new();
-                let mut escaped = false;
-                for ch in after_quote.chars() {
-                    if escaped {
-                        out.push(ch);
-                        escaped = false;
-                    } else if ch == '\\' {
-                        escaped = true;
-                    } else if ch == '"' {
-                        return Some(out);
-                    } else {
-                        out.push(ch);
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut expect_key = false;
+
+    let parse_str = |start: usize| -> Option<(String, usize)> {
+        if bytes.get(start).copied() != Some(b'"') {
+            return None;
+        }
+        let mut idx = start + 1;
+        let mut out = String::new();
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if b == b'\\' {
+                idx += 1;
+                let esc = *bytes.get(idx)?;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
+                    b'u' => {
+                        let hex = json.get(idx + 1..idx + 5)?;
+                        let code = u32::from_str_radix(hex, 16).ok()?;
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        }
+                        idx += 4;
+                    }
+                    other => out.push(other as char),
+                }
+                idx += 1;
+            } else if b == b'"' {
+                return Some((out, idx + 1));
+            } else {
+                let ch = json[idx..].chars().next()?;
+                out.push(ch);
+                idx += ch.len_utf8();
+            }
+        }
+        None
+    };
+
+    let skip_ws = |mut idx: usize| -> usize {
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        idx
+    };
+
+    while i < bytes.len() {
+        i = skip_ws(i);
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'{' => {
+                depth += 1;
+                expect_key = depth == 1;
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                expect_key = false;
+                i += 1;
+            }
+            b'[' => {
+                depth += 1;
+                expect_key = false;
+                i += 1;
+            }
+            b']' => {
+                depth = depth.saturating_sub(1);
+                expect_key = false;
+                i += 1;
+            }
+            b',' => {
+                if depth == 1 {
+                    expect_key = true;
+                }
+                i += 1;
+            }
+            b'"' => {
+                let (s, next) = parse_str(i)?;
+                i = next;
+                if depth == 1 && expect_key {
+                    expect_key = false;
+                    let after_ws = skip_ws(i);
+                    if bytes.get(after_ws).copied() == Some(b':') {
+                        let val_start = skip_ws(after_ws + 1);
+                        if s == key && bytes.get(val_start).copied() == Some(b'"') {
+                            let (val, _) = parse_str(val_start)?;
+                            return Some(val);
+                        }
+                        i = after_ws + 1;
                     }
                 }
             }
+            _ => {
+                i += 1;
+            }
         }
-        search_from = after_key;
     }
     None
 }

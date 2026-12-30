@@ -2011,13 +2011,14 @@ mod tests {
     static TEST_DIR_ID: AtomicUsize = AtomicUsize::new(0);
 
     fn unique_test_dir(stem: &str) -> PathBuf {
+        use std::sync::OnceLock;
+        static ROOT: OnceLock<crate::temp_fs::PrivateTempDir> = OnceLock::new();
+        let root = ROOT.get_or_init(|| {
+            crate::temp_fs::PrivateTempDir::new("rustauto_self_test")
+                .expect("create private self_test temp dir")
+        });
         let id = TEST_DIR_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rustauto_self_test_{}_{}_{}",
-            std::process::id(),
-            id,
-            stem
-        ));
+        let dir = root.path().join(format!("{id}_{stem}"));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir

@@ -392,9 +392,8 @@ mod tests {
 
     #[test]
     fn sha256_file_rejects_directories_and_nofollow_rejects_symlinks() {
-        let dir = std::env::temp_dir().join(format!("rustauto_sha256_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::temp_fs::PrivateTempDir::new("rustauto_sha256_test").unwrap();
+        let dir = _dir_guard.path().to_path_buf();
 
         let dir_err = sha256_file(&dir).unwrap_err();
         assert_eq!(dir_err.kind(), io::ErrorKind::InvalidInput);

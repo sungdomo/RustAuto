@@ -1833,12 +1833,8 @@ fn safety_check_blocks_bypass_gaps() {
     assert!(is_clang_safety_target("rh850"));
 
     // Custom .json filename with tricore arch must still be treated as safety target.
-    let tmp = std::env::temp_dir().join(format!(
-        "rustauto-targets-custom-json-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp).unwrap();
+    let _tmp_guard = PrivateTempDir::new("rustauto-targets-custom-json").unwrap();
+    let tmp = _tmp_guard.path().to_path_buf();
     let spec_path = tmp.join("my_ecu.json");
     fs::write(&spec_path, r#"{"arch":"tricore","os":"none"}"#).unwrap();
     assert!(is_safety_target(spec_path.to_str().unwrap()));

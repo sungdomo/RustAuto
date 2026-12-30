@@ -3660,3 +3660,10 @@ fn scaffolds_svd_views_gdb_trap_decoders_and_vendor_sfr_views_across_all_cpu_pro
         }
     }
 }
+
+#[test]
+fn sanitize_xml_comment_prevents_double_dash_and_trailing_dash() {
+    let out = templates::sanitize_xml_comment("foo--bar---");
+    assert!(!out.contains("--"), "unexpected '--' in {out:?}");
+    assert!(!out.ends_with('-'), "unexpected trailing '-' in {out:?}");
+}

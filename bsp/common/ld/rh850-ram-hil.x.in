@@ -98,20 +98,6 @@ SECTIONS
     PROVIDE(__stop___llvm_prf_data = .);
   } > CLUSTER_RAM
 
-  __llvm_prf_cnts : ALIGN(8)
-  {
-    PROVIDE(__start___llvm_prf_cnts = .);
-    KEEP(*(__llvm_prf_cnts))
-    PROVIDE(__stop___llvm_prf_cnts = .);
-  } > LOCAL_RAM
-
-  __llvm_prf_bits : ALIGN(8)
-  {
-    PROVIDE(__start___llvm_prf_bits = .);
-    KEEP(*(__llvm_prf_bits))
-    PROVIDE(__stop___llvm_prf_bits = .);
-  } > LOCAL_RAM
-
   .data : ALIGN(4)
   {
     __DATA_BEGIN = .;
@@ -127,6 +113,22 @@ SECTIONS
     *(.bss .bss.*)
     *(.sbss .sbss.*)
     *(COMMON)
+    . = ALIGN(8);
+  } > LOCAL_RAM
+
+  __llvm_prf_cnts (NOLOAD) : ALIGN(8)
+  {
+    PROVIDE(__start___llvm_prf_cnts = .);
+    KEEP(*(__llvm_prf_cnts))
+    PROVIDE(__stop___llvm_prf_cnts = .);
+  } > LOCAL_RAM
+
+  __llvm_prf_bits (NOLOAD) : ALIGN(8)
+  {
+    PROVIDE(__start___llvm_prf_bits = .);
+    KEEP(*(__llvm_prf_bits))
+    PROVIDE(__stop___llvm_prf_bits = .);
+    . = ALIGN(4);
     __BSS_END = .;
   } > LOCAL_RAM
 
