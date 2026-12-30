@@ -174,7 +174,7 @@ jobs:
                test-codegen test-rustc test-core test-link test-alloc test-abi test-fpu \
                test-opt-levels test-opt-size test-safety \
                test-validation test-isa-ext test-rh850-isa test-tricore-isa \
-               build-u2b24e-hil build-u2b24e-hil-ext build-u2b24e-hil-hv
+               build-u2b24e-hil build-u2b24e-hil-ext build-u2b24e-hil-hv build-u2b24e-ram-loader
 
       - name: Upload Reproducibility Artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

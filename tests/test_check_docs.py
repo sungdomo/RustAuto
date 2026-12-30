@@ -255,6 +255,15 @@ class TestCheckDocs(unittest.TestCase):
         self.assertIn("rustauto-stack-analyzer/src/main.rs", err)
         self.assertIn("isr_cores", err)
 
+    def test_negative_missing_u2b24e_ram_loader_in_agents_doc_fails(self) -> None:
+        rc, err = self._run_main_with_override(
+            "AGENTS_DOC",
+            lambda s: s.replace(" build-u2b24e-ram-loader", ""),
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn("AGENTS.md", err)
+        self.assertIn("build-u2b24e-ram-loader", err)
+
 
 if __name__ == "__main__":
     unittest.main()
