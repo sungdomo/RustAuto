@@ -73,6 +73,52 @@ pub fn resolve_cpu_debugger_device(cpu_profile: CpuProfile, cpu: &str) -> CpuDeb
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactPaths {
+    pub debug_elf: String,
+    pub release_elf: String,
+    pub debug_flash_base: String,
+    pub release_flash_base: String,
+}
+
+impl ArtifactPaths {
+    pub fn resolve(project_name: &str, target: &CatalogTarget, template: TemplateKind) -> Self {
+        if template.is_cmake() {
+            Self {
+                debug_elf: format!("build/{project_name}.elf"),
+                release_elf: format!("build-release/{project_name}.elf"),
+                debug_flash_base: format!("build/{project_name}"),
+                release_flash_base: format!("build-release/{project_name}"),
+            }
+        } else {
+            let debug_base = format!("target/{}/debug/{project_name}", target.triple);
+            let release_base = format!("target/{}/release/{project_name}", target.triple);
+            Self {
+                debug_elf: debug_base.clone(),
+                release_elf: release_base.clone(),
+                debug_flash_base: debug_base,
+                release_flash_base: release_base,
+            }
+        }
+    }
+
+    pub fn vscode_debug_elf(&self) -> String {
+        format!("${{workspaceFolder}}/{}", self.debug_elf)
+    }
+
+    pub fn vscode_release_elf(&self) -> String {
+        format!("${{workspaceFolder}}/{}", self.release_elf)
+    }
+
+    pub fn vscode_debug_flash_base(&self) -> String {
+        format!("${{workspaceFolder}}/{}", self.debug_flash_base)
+    }
+
+    pub fn vscode_release_flash_base(&self) -> String {
+        format!("${{workspaceFolder}}/{}", self.release_flash_base)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DebuggerProfile {
     pub arch_label: &'static str,
@@ -98,7 +144,7 @@ impl DebuggerProfile {
     ) -> Self {
         let device = resolve_cpu_debugger_device(target.cpu_profile, cpu);
         let bsp = select_bsp(target, cpu, board);
-        let entry_symbol = if target.os == "rustauto" || template == TemplateKind::CmakeCpp {
+        let entry_symbol = if target.os == "rustauto" || template.is_cmake() {
             "main"
         } else if target.abi == "ccrh" {
             "_rust_main"
@@ -139,6 +185,14 @@ impl DebuggerProfile {
             gdb_reg_cmd,
             gdb_reg_doc,
         }
+    }
+
+    pub fn artifacts(
+        project_name: &str,
+        target: &CatalogTarget,
+        template: TemplateKind,
+    ) -> ArtifactPaths {
+        ArtifactPaths::resolve(project_name, target, template)
     }
 }
 

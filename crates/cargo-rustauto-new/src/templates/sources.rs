@@ -678,6 +678,14 @@ if(RUSTAUTO_ENABLE_STACK_CHECK AND COMMAND rustauto_add_stack_check)
   )
 endif()
 
+option(RUSTAUTO_ENABLE_FLASH_IMAGES "Generate .hex and .srec flash images via rustauto-image after linking" ON)
+if(RUSTAUTO_ENABLE_FLASH_IMAGES AND COMMAND rustauto_add_flash_images)
+  rustauto_add_flash_images({project_name}.elf
+    HEX "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.hex"
+    SREC "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.srec"
+  )
+endif()
+
 option(RUSTAUTO_ENABLE_CLANG_TIDY "Run clang-tidy automotive safety checks on C BSW sources" OFF)
 if(RUSTAUTO_ENABLE_CLANG_TIDY AND COMMAND rustauto_add_clang_tidy)
   set(CMAKE_EXPORT_COMPILE_COMMANDS ON)

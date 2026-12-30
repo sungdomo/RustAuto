@@ -2919,19 +2919,21 @@ fn debugger_profile_and_all_renderers_cover_full_target_cpu_board_abi_matrix() {
     for target in TARGET_CATALOG {
         let valid_boards: &[BoardMode] = match target.arch {
             Architecture::TriCore => &[BoardMode::Qemu, BoardMode::Silicon, BoardMode::RamHil],
-            Architecture::Rh850 => &[BoardMode::Silicon, BoardMode::RamHil],
+            Architecture::Rh850 => &[BoardMode::Iss, BoardMode::Silicon, BoardMode::RamHil],
         };
         let valid_templates: &[TemplateKind] = if target.os == "rustauto" {
             &[
                 TemplateKind::Std,
                 TemplateKind::CFfi,
                 TemplateKind::CmakeCpp,
+                TemplateKind::AutosarSwc,
             ]
         } else {
             &[
                 TemplateKind::NoStd,
                 TemplateKind::CFfi,
                 TemplateKind::CmakeCpp,
+                TemplateKind::AutosarSwc,
             ]
         };
 
@@ -2963,14 +2965,30 @@ fn debugger_profile_and_all_renderers_cover_full_target_cpu_board_abi_matrix() {
                 assert_eq!(bsp.gdb_port, expected_port);
 
                 for &template in valid_templates {
-                    let expected_entry =
-                        if target.os == "rustauto" || template == TemplateKind::CmakeCpp {
-                            "main"
-                        } else if target.abi == "ccrh" {
-                            "_rust_main"
-                        } else {
-                            "rust_main"
-                        };
+                    let expected_entry = if target.os == "rustauto" || template.is_cmake() {
+                        "main"
+                    } else if target.abi == "ccrh" {
+                        "_rust_main"
+                    } else {
+                        "rust_main"
+                    };
+                    let (
+                        expected_debug_elf,
+                        expected_release_elf,
+                        expected_debug_flash_base,
+                        expected_release_flash_base,
+                    ) = if template.is_cmake() {
+                        (
+                            "build/app.elf".to_string(),
+                            "build-release/app.elf".to_string(),
+                            "build/app".to_string(),
+                            "build-release/app".to_string(),
+                        )
+                    } else {
+                        let d = format!("target/{}/debug/app", target.triple);
+                        let r = format!("target/{}/release/app", target.triple);
+                        (d.clone(), r.clone(), d, r)
+                    };
 
                     let profile = templates::DebuggerProfile::resolve(target, cpu, template, board);
                     assert_eq!(profile.device_name, expected_device);
@@ -2980,12 +2998,24 @@ fn debugger_profile_and_all_renderers_cover_full_target_cpu_board_abi_matrix() {
                     assert_eq!(profile.entry_symbol, expected_entry);
                     assert_eq!(profile.gdb_port, expected_port);
 
+                    let artifacts = templates::DebuggerProfile::artifacts("app", target, template);
+                    assert_eq!(artifacts.debug_elf, expected_debug_elf);
+                    assert_eq!(artifacts.release_elf, expected_release_elf);
+                    assert_eq!(artifacts.debug_flash_base, expected_debug_flash_base);
+                    assert_eq!(artifacts.release_flash_base, expected_release_flash_base);
+
                     let cmm = templates::render_debug_cmm("app", target, cpu, template, board);
                     assert!(
                         cmm.contains("ENTRY &elf &cpu &mode"),
                         "missing ENTRY override in debug.cmm for {} / {}",
                         target.triple,
                         cpu
+                    );
+                    assert!(
+                        cmm.contains(&format!("&elf=\"{expected_debug_elf}\"")),
+                        "wrong &elf in debug.cmm for {} / {:?}: {cmm}",
+                        target.triple,
+                        template
                     );
                     assert!(
                         cmm.contains(&format!("&cpu=\"{expected_device}\"")),
@@ -3011,6 +3041,9 @@ fn debugger_profile_and_all_renderers_cover_full_target_cpu_board_abi_matrix() {
                         templates::render_pls_ude_wsx("app", target, cpu, template, board, &assets);
                     assert!(wsx.contains(&format!("<Device>{expected_device}</Device>")));
                     assert!(wsx.contains(&format!("<Core>{expected_ude_core}</Core>")));
+                    assert!(
+                        wsx.contains(&format!("<BinaryPath>{expected_debug_elf}</BinaryPath>"))
+                    );
                     assert!(wsx.contains(&format!(
                         "<Breakpoint Symbol=\"{expected_entry}\" Enabled=\"true\" />"
                     )));
@@ -3021,16 +3054,81 @@ fn debugger_profile_and_all_renderers_cover_full_target_cpu_board_abi_matrix() {
                     assert!(xjrf.contains(&format!("<Device>{expected_device}</Device>")));
                     assert!(xjrf.contains(&format!("<SubCPU>{expected_device}</SubCPU>")));
                     assert!(xjrf.contains(&format!("<Core>{expected_winidea_core}</Core>")));
+                    assert!(xjrf.contains(&format!("Path=\"{expected_debug_elf}\"")));
                     assert!(xjrf.contains(&format!(
                         "<Breakpoint Symbol=\"{expected_entry}\" Enabled=\"true\" />"
                     )));
 
+                    if target.arch == Architecture::Rh850 {
+                        let mtpj =
+                            templates::render_csplus_mtpj("app", target, cpu, template, board);
+                        assert!(mtpj.contains(&format!("<Device>{expected_device}</Device>")));
+                        assert!(mtpj.contains(&format!("<CpuCore>{expected_ude_core}</CpuCore>")));
+                        assert!(mtpj.contains(&format!("Path=\"{expected_debug_elf}\"")));
+                        assert!(mtpj.contains(&format!(
+                            "<Breakpoint Symbol=\"{expected_entry}\" Enabled=\"true\" />"
+                        )));
+
+                        let csplus_py =
+                            templates::render_csplus_debug_py("app", target, cpu, template, board);
+                        assert!(
+                            csplus_py.contains(&format!("ELF_PATH = \"{expected_debug_elf}\""))
+                        );
+                        assert!(csplus_py.contains(&format!("DEVICE_ID = \"{expected_device}\"")));
+                        assert!(
+                            csplus_py.contains(&format!("ENTRY_SYMBOL = \"{expected_entry}\""))
+                        );
+
+                        let e2_launch =
+                            templates::render_e2studio_launch("app", target, cpu, template, board);
+                        assert!(e2_launch.contains(&format!(
+                            "key=\"com.renesas.cdt.core.targetDevice\" value=\"{expected_device}\""
+                        )));
+                        assert!(e2_launch.contains(&format!(
+                            "key=\"org.eclipse.cdt.launch.PROGRAM_NAME\" value=\"{expected_debug_elf}\""
+                        )));
+                        assert!(e2_launch.contains(&format!(
+                            "key=\"org.eclipse.cdt.debug.gdbjtag.core.stopAt\" value=\"{expected_entry}\""
+                        )));
+                        assert!(e2_launch.contains(&format!(
+                            "key=\"org.eclipse.cdt.debug.gdbjtag.core.initCommands\" value=\"break {expected_entry}&#10;break _halt\""
+                        )));
+                    }
+
                     let launch = templates::render_vscode_launch(
                         "app", target, cpu, template, board, &assets,
                     );
+                    assert!(launch.contains(&format!(
+                        "\"program\": \"${{workspaceFolder}}/{expected_debug_elf}\""
+                    )));
+                    assert!(launch.contains(&format!(
+                        "\"program\": \"${{workspaceFolder}}/{expected_release_elf}\""
+                    )));
                     assert!(launch.contains(&format!("\"text\": \"break {expected_entry}\"")));
                     assert!(launch.contains(&format!(
                         "\"miDebuggerServerAddress\": \"localhost:{expected_port}\""
+                    )));
+
+                    let tasks = templates::render_vscode_tasks(
+                        "app", target, cpu, template, board, &assets,
+                    );
+                    assert!(
+                        tasks.contains(&format!("\"${{workspaceFolder}}/{expected_debug_elf}\""))
+                    );
+                    assert!(tasks.contains(&format!(
+                        "\"${{workspaceFolder}}/{expected_debug_flash_base}.hex\""
+                    )));
+                    assert!(tasks.contains(&format!(
+                        "\"${{workspaceFolder}}/{expected_debug_flash_base}.srec\""
+                    )));
+                    assert!(
+                        tasks.contains(&format!("\"${{workspaceFolder}}/{expected_release_elf}\""))
+                    );
+                    assert!(tasks.contains(&format!(
+                        "\"${{workspaceFolder}}/{expected_release_flash_base}.hex\""
+                    )));
+                    assert!(tasks.contains(&format!(
+                        "\"${{workspaceFolder}}/{expected_release_flash_base}.srec\""
                     )));
 
                     let gdb = templates::render_gdbinit("app", target, template, board, &assets);
@@ -3132,6 +3230,25 @@ fn scaffolds_tc39x_silicon_and_rh850_ccrh_end_to_end_debugger_configs() {
         assert!(xjrf.contains(&format!("<Device>{expected_device}</Device>")));
         assert!(xjrf.contains("Symbol=\"_rust_main\""));
         assert!(!xjrf.contains("Symbol=\"rust_main\""));
+
+        let mtpj = fs::read_to_string(dest.join("debug_csplus.mtpj")).unwrap();
+        assert!(mtpj.contains(&format!("<Device>{expected_device}</Device>")));
+        assert!(mtpj.contains("Symbol=\"_rust_main\""));
+        assert!(!mtpj.contains("Symbol=\"rust_main\""));
+
+        let csplus_py = fs::read_to_string(dest.join("debug_csplus.py")).unwrap();
+        assert!(csplus_py.contains(&format!("DEVICE_ID = \"{expected_device}\"")));
+        assert!(csplus_py.contains("ENTRY_SYMBOL = \"_rust_main\""));
+        assert!(!csplus_py.contains("ENTRY_SYMBOL = \"rust_main\""));
+
+        let e2_launch = fs::read_to_string(dest.join("debug-e2studio.launch")).unwrap();
+        assert!(e2_launch.contains(&format!("value=\"{expected_device}\"")));
+        assert!(
+            e2_launch
+                .contains("key=\"org.eclipse.cdt.debug.gdbjtag.core.stopAt\" value=\"_rust_main\"")
+        );
+        assert!(e2_launch.contains("break _rust_main&#10;break _halt"));
+        assert!(!e2_launch.contains("value=\"rust_main\""));
     }
 }
 #[test]
@@ -3290,6 +3407,76 @@ fn test_scaffold_autosar_swc_tricore_and_rh850() {
 
     let gitignore = fs::read_to_string(tc_dir.join(".gitignore")).unwrap();
     assert!(gitignore.contains("/rust_swc/target"), "{gitignore}");
+
+    let tc_cmake = fs::read_to_string(tc_dir.join("CMakeLists.txt")).unwrap();
+    assert!(
+        tc_cmake.contains("project(ecu_tc37 LANGUAGES C)"),
+        "{tc_cmake}"
+    );
+    assert!(!tc_cmake.contains("CXX"), "{tc_cmake}");
+    assert!(!tc_cmake.contains("dsp_c"), "{tc_cmake}");
+    assert!(
+        tc_cmake.contains(
+            "option(RUSTAUTO_ENABLE_FLASH_IMAGES \"Generate .hex and .srec flash images via rustauto-image after linking\" ON)"
+        ),
+        "{tc_cmake}"
+    );
+    assert!(
+        tc_cmake.contains("rustauto_add_flash_images(ecu-tc37.elf"),
+        "{tc_cmake}"
+    );
+
+    let tc_tasks = fs::read_to_string(tc_dir.join(".vscode/tasks.json")).unwrap();
+    assert!(
+        tc_tasks.contains("${workspaceFolder}/build/ecu-tc37.hex"),
+        "{tc_tasks}"
+    );
+    assert!(
+        tc_tasks.contains("${workspaceFolder}/build/ecu-tc37.srec"),
+        "{tc_tasks}"
+    );
+    assert!(
+        tc_tasks.contains("${workspaceFolder}/build-release/ecu-tc37.hex"),
+        "{tc_tasks}"
+    );
+    assert!(
+        tc_tasks.contains("${workspaceFolder}/build-release/ecu-tc37.srec"),
+        "{tc_tasks}"
+    );
+
+    let tc_cmm = fs::read_to_string(tc_dir.join("debug.cmm")).unwrap();
+    assert!(tc_cmm.contains("&elf=\"build/ecu-tc37.elf\""), "{tc_cmm}");
+    assert!(tc_cmm.contains("Break.Set main /Program"), "{tc_cmm}");
+
+    let tc_wsx = fs::read_to_string(tc_dir.join("debug.wsx")).unwrap();
+    assert!(
+        tc_wsx.contains("<BinaryPath>build/ecu-tc37.elf</BinaryPath>"),
+        "{tc_wsx}"
+    );
+    assert!(
+        tc_wsx.contains("<Breakpoint Symbol=\"main\" Enabled=\"true\" />"),
+        "{tc_wsx}"
+    );
+
+    let tc_xjrf = fs::read_to_string(tc_dir.join("debug.xjrf")).unwrap();
+    assert!(tc_xjrf.contains("Path=\"build/ecu-tc37.elf\""), "{tc_xjrf}");
+    assert!(
+        tc_xjrf.contains("<Breakpoint Symbol=\"main\" Enabled=\"true\" />"),
+        "{tc_xjrf}"
+    );
+
+    let tc_gdb = fs::read_to_string(tc_dir.join(".gdbinit")).unwrap();
+    assert!(tc_gdb.contains("break main\n"), "{tc_gdb}");
+
+    let tc_launch = fs::read_to_string(tc_dir.join(".vscode/launch.json")).unwrap();
+    assert!(
+        tc_launch.contains("\"program\": \"${workspaceFolder}/build/ecu-tc37.elf\""),
+        "{tc_launch}"
+    );
+    assert!(
+        tc_launch.contains("\"text\": \"break main\""),
+        "{tc_launch}"
+    );
 
     // 2. RH850 CC-RH AUTOSAR SW-C scaffold
     let rh_dir = root.join("ecu-rh850");
