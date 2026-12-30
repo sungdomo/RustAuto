@@ -4,6 +4,13 @@
 //! servicing APIs directly without enabling the opt-in
 //! `bringup-disable-watchdog` Cargo feature.
 
+/// Error returned when a watchdog register-protection unlock fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchdogError {
+    /// Hardware denied the register-protection unlock (`ENDINIT` timeout or `PROT` state transition denied).
+    ProtectionDenied,
+}
+
 /// Clamp a raw secondary-core identifier to the valid AURIX secondary-core
 /// range (`1..=5`).
 ///
@@ -24,6 +31,7 @@ pub const fn clamp_secondary_core_id(core_id: u32) -> u8 {
 pub mod tc3xx {
     use core::ptr::{read_volatile, write_volatile};
 
+    use super::WatchdogError;
     use crate::dsync;
     use crate::endinit::tc3xx::{
         self as endinit, SCU_BASE, SCU_WDTCPU_STRIDE, SCU_WDTCPU0CON0, SCU_WDTSCON0,
@@ -57,15 +65,16 @@ pub mod tc3xx {
     /// Disabling a hardware watchdog removes fault-timeout supervision for that
     /// core. Requires TC3xx silicon and supervisor privilege.
     #[inline]
-    pub unsafe fn disable_cpu_watchdog(cpu: u8) {
+    pub unsafe fn disable_cpu_watchdog(cpu: u8) -> Result<(), WatchdogError> {
         let con1 = cpu_wdtcon1_addr(cpu) as *mut u32;
         unsafe {
-            endinit::with_cpu_endinit_unlocked(cpu, || {
+            endinit::try_with_cpu_endinit_unlocked(cpu, || {
                 let val = read_volatile(con1);
                 write_volatile(con1, val | WDTCON1_DR_MASK);
                 dsync();
-            });
+            })
         }
+        .map_err(|_| WatchdogError::ProtectionDenied)
     }
 
     /// Disable the system-wide Safety Watchdog (`SCU_WDTSCON1.DR = 1`) while
@@ -75,15 +84,16 @@ pub mod tc3xx {
     /// Disabling the Safety Watchdog removes system-level watchdog supervision.
     /// Requires TC3xx silicon and supervisor privilege.
     #[inline]
-    pub unsafe fn disable_safety_watchdog() {
+    pub unsafe fn disable_safety_watchdog() -> Result<(), WatchdogError> {
         let con1 = SCU_WDTSCON1 as *mut u32;
         unsafe {
-            endinit::with_safety_endinit_unlocked(|| {
+            endinit::try_with_safety_endinit_unlocked(|| {
                 let val = read_volatile(con1);
                 write_volatile(con1, val | WDTCON1_DR_MASK);
                 dsync();
-            });
+            })
         }
+        .map_err(|_| WatchdogError::ProtectionDenied)
     }
 
     /// Disable both CPU0 and Safety watchdogs for initial Flash bring-up.
@@ -93,11 +103,12 @@ pub mod tc3xx {
     /// initial Flash bring-up or debug builds; ASIL production builds should
     /// service watchdogs instead.
     #[inline]
-    pub unsafe fn disable_all_for_bringup() {
+    pub unsafe fn disable_all_for_bringup() -> Result<(), WatchdogError> {
         unsafe {
-            disable_cpu_watchdog(0);
-            disable_safety_watchdog();
+            disable_cpu_watchdog(0)?;
+            disable_safety_watchdog()?;
         }
+        Ok(())
     }
 
     /// Service a TC3xx watchdog (`SCU_WDT*CON0`) with a new 16-bit `reload` value
@@ -107,7 +118,7 @@ pub mod tc3xx {
     /// `con0_addr` must point to a valid TC3xx `SCU_WDT*CON0` MMIO register and
     /// requires supervisor privilege.
     #[inline]
-    pub unsafe fn service_watchdog(con0_addr: usize, reload: u16) {
+    pub unsafe fn service_watchdog(con0_addr: usize, reload: u16) -> Result<(), WatchdogError> {
         let ptr = con0_addr as *mut u32;
         unsafe {
             let con0 = read_volatile(ptr);
@@ -121,6 +132,7 @@ pub mod tc3xx {
             write_volatile(ptr, modify);
             dsync();
         }
+        Ok(())
     }
 
     /// Service the CPU watchdog for `cpu` (`0..=5`) with `reload`.
@@ -128,7 +140,7 @@ pub mod tc3xx {
     /// # Safety
     /// Requires TC3xx silicon and supervisor privilege.
     #[inline]
-    pub unsafe fn service_cpu_watchdog(cpu: u8, reload: u16) {
+    pub unsafe fn service_cpu_watchdog(cpu: u8, reload: u16) -> Result<(), WatchdogError> {
         unsafe { service_watchdog(endinit::cpu_wdtcon0_addr(cpu), reload) }
     }
 
@@ -137,7 +149,7 @@ pub mod tc3xx {
     /// # Safety
     /// Requires TC3xx silicon and supervisor privilege.
     #[inline]
-    pub unsafe fn service_safety_watchdog(reload: u16) {
+    pub unsafe fn service_safety_watchdog(reload: u16) -> Result<(), WatchdogError> {
         unsafe { service_watchdog(SCU_WDTSCON0, reload) }
     }
 }
@@ -146,6 +158,7 @@ pub mod tc3xx {
 pub mod tc4xx {
     use core::ptr::{read_volatile, write_volatile};
 
+    use super::WatchdogError;
     use crate::dsync;
     use crate::endinit::tc4xx::{self as prot, WTU_PROTSE};
 
@@ -191,16 +204,16 @@ pub mod tc4xx {
     /// Disabling a hardware watchdog removes fault-timeout supervision for that
     /// core. Requires TC4xx silicon and privilege to access `WTU`.
     #[inline]
-    pub unsafe fn disable_cpu_watchdog(cpu: u8) {
+    pub unsafe fn disable_cpu_watchdog(cpu: u8) -> Result<(), WatchdogError> {
         let con1 = cpu_wdtcon1_addr(cpu) as *mut u32;
         unsafe {
-            #[allow(deprecated)]
-            prot::with_prot_config(WTU_PROTSE, || {
+            prot::try_with_prot_config(WTU_PROTSE, || {
                 let val = read_volatile(con1);
                 write_volatile(con1, val | WDTCON1_DR_MASK);
                 dsync();
-            });
+            })
         }
+        .map_err(|_| WatchdogError::ProtectionDenied)
     }
 
     /// Disable the TC4xx Security/Safety Watchdog (`WTU_WDTSEC_CON1.DR = 1`)
@@ -210,16 +223,16 @@ pub mod tc4xx {
     /// Disabling the Security/Safety Watchdog removes system-level supervision.
     /// Requires TC4xx silicon and privilege to access `WTU`.
     #[inline]
-    pub unsafe fn disable_security_watchdog() {
+    pub unsafe fn disable_security_watchdog() -> Result<(), WatchdogError> {
         let con1 = WTU_WDTSEC_CON1 as *mut u32;
         unsafe {
-            #[allow(deprecated)]
-            prot::with_prot_config(WTU_PROTSE, || {
+            prot::try_with_prot_config(WTU_PROTSE, || {
                 let val = read_volatile(con1);
                 write_volatile(con1, val | WDTCON1_DR_MASK);
                 dsync();
-            });
+            })
         }
+        .map_err(|_| WatchdogError::ProtectionDenied)
     }
 
     /// Disable both CPU0 and Security/Safety watchdogs for TC4xx Flash bring-up.
@@ -229,11 +242,12 @@ pub mod tc4xx {
     /// initial Flash bring-up or debug builds; ASIL production builds should
     /// service watchdogs instead.
     #[inline]
-    pub unsafe fn disable_all_for_bringup() {
+    pub unsafe fn disable_all_for_bringup() -> Result<(), WatchdogError> {
         unsafe {
-            disable_cpu_watchdog(0);
-            disable_security_watchdog();
+            disable_cpu_watchdog(0)?;
+            disable_security_watchdog()?;
         }
+        Ok(())
     }
 
     /// Service a TC4xx WTU watchdog (`WTU_WDT*_CON0`) by writing a new 16-bit
@@ -243,17 +257,17 @@ pub mod tc4xx {
     /// `con0_addr` must point to a valid TC4xx `WTU_WDT*_CON0` register and
     /// requires privilege to access `WTU`.
     #[inline]
-    pub unsafe fn service_watchdog(con0_addr: usize, reload: u16) {
+    pub unsafe fn service_watchdog(con0_addr: usize, reload: u16) -> Result<(), WatchdogError> {
         let ptr = con0_addr as *mut u32;
         unsafe {
-            #[allow(deprecated)]
-            prot::with_prot_config(WTU_PROTSE, || {
+            prot::try_with_prot_config(WTU_PROTSE, || {
                 let con0 = read_volatile(ptr);
                 let next = (con0 & 0x0000_FFFF) | ((reload as u32) << 16);
                 write_volatile(ptr, next);
                 dsync();
-            });
+            })
         }
+        .map_err(|_| WatchdogError::ProtectionDenied)
     }
 
     /// Service the TC4xx CPU watchdog for `cpu` (`0..=5`) with `reload`.
@@ -261,7 +275,7 @@ pub mod tc4xx {
     /// # Safety
     /// Requires TC4xx silicon and privilege to access `WTU`.
     #[inline]
-    pub unsafe fn service_cpu_watchdog(cpu: u8, reload: u16) {
+    pub unsafe fn service_cpu_watchdog(cpu: u8, reload: u16) -> Result<(), WatchdogError> {
         unsafe { service_watchdog(cpu_wdtcon0_addr(cpu), reload) }
     }
 
@@ -270,7 +284,7 @@ pub mod tc4xx {
     /// # Safety
     /// Requires TC4xx silicon and privilege to access `WTU`.
     #[inline]
-    pub unsafe fn service_security_watchdog(reload: u16) {
+    pub unsafe fn service_security_watchdog(reload: u16) -> Result<(), WatchdogError> {
         unsafe { service_watchdog(WTU_WDTSEC_CON0, reload) }
     }
 }

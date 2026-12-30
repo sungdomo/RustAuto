@@ -16,6 +16,8 @@ pub enum MtuError {
     MbistTimeout,
     /// Hardware MBIST reported a memory fault with the captured `MC_MSTATUS` value.
     MbistFault(u16),
+    /// Hardware denied the register-protection unlock (`ENDINIT` timeout or `PROT` state transition denied).
+    ProtectionDenied,
 }
 
 /// Decoded MBIST completion status from an SSH `MC_MSTATUS` register.
@@ -172,7 +174,8 @@ pub mod tc3xx {
         Ok((MTU_MEMTEST0 + bank * 4, 1u32 << bit))
     }
 
-    /// Enable the TC3xx MTU module clock (`MTU_CLC.DISR = 0`) under CPU0 `ENDINIT`.
+    /// Enable the TC3xx MTU module clock (`MTU_CLC.DISR = 0`) under the calling
+    /// core's CPU `ENDINIT`.
     ///
     /// # Safety
     /// Requires TC3xx silicon and supervisor privilege.
@@ -180,10 +183,12 @@ pub mod tc3xx {
     pub unsafe fn enable_mtu_clock(timeout_loops: u32) -> Result<(), MtuError> {
         let clc = MTU_CLC as *mut u32;
         unsafe {
-            endinit::with_cpu_endinit_unlocked(0, || {
+            let cpu = endinit::current_cpu_id();
+            endinit::try_with_cpu_endinit_unlocked(cpu, || {
                 write_volatile(clc, 0);
                 dsync();
-            });
+            })
+            .map_err(|_| MtuError::ProtectionDenied)?;
             let mut remaining = timeout_loops;
             while (read_volatile(clc) & CLC_DISS_MASK) != 0 {
                 if remaining == 0 {
@@ -211,19 +216,20 @@ pub mod tc3xx {
         let mstatus = (mc_base + MC_OFFSET_MSTATUS) as *const u16;
 
         unsafe {
-            endinit::with_safety_endinit_unlocked(|| {
+            endinit::try_with_safety_endinit_unlocked(|| {
                 let cur = read_volatile(memtest);
                 write_volatile(memtest, cur | memtest_mask);
                 dsync();
                 write_volatile(mcontrol, encode_ecc_init_mcontrol());
                 dsync();
-            });
+            })
+            .map_err(|_| MtuError::ProtectionDenied)?;
 
             let mut remaining = timeout_loops;
             let mut status = read_volatile(mstatus);
             while (status & MSTATUS_DONE) == 0 {
                 if remaining == 0 {
-                    endinit::with_safety_endinit_unlocked(|| {
+                    let _ = endinit::try_with_safety_endinit_unlocked(|| {
                         let cur = read_volatile(memtest);
                         write_volatile(memtest, cur & !memtest_mask);
                         dsync();
@@ -235,12 +241,13 @@ pub mod tc3xx {
                 status = read_volatile(mstatus);
             }
 
-            endinit::with_safety_endinit_unlocked(|| {
+            endinit::try_with_safety_endinit_unlocked(|| {
                 write_volatile(mcontrol, 0);
                 let cur = read_volatile(memtest);
                 write_volatile(memtest, cur & !memtest_mask);
                 dsync();
-            });
+            })
+            .map_err(|_| MtuError::ProtectionDenied)?;
 
             if (status & MSTATUS_FAIL) != 0 {
                 return Err(MtuError::MbistFault(status));
@@ -271,7 +278,7 @@ pub mod tc3xx {
         let mstatus = (mc_base + MC_OFFSET_MSTATUS) as *const u16;
 
         unsafe {
-            endinit::with_safety_endinit_unlocked(|| {
+            endinit::try_with_safety_endinit_unlocked(|| {
                 let cur = read_volatile(memtest);
                 write_volatile(memtest, cur | memtest_mask);
                 dsync();
@@ -279,13 +286,14 @@ pub mod tc3xx {
                 write_volatile(cfg1, config1);
                 write_volatile(mcontrol, MCONTROL_START);
                 dsync();
-            });
+            })
+            .map_err(|_| MtuError::ProtectionDenied)?;
 
             let mut remaining = timeout_loops;
             let mut raw = read_volatile(mstatus);
             while (raw & MSTATUS_DONE) == 0 {
                 if remaining == 0 {
-                    endinit::with_safety_endinit_unlocked(|| {
+                    let _ = endinit::try_with_safety_endinit_unlocked(|| {
                         let cur = read_volatile(memtest);
                         write_volatile(memtest, cur & !memtest_mask);
                         dsync();
@@ -297,12 +305,13 @@ pub mod tc3xx {
                 raw = read_volatile(mstatus);
             }
 
-            endinit::with_safety_endinit_unlocked(|| {
+            endinit::try_with_safety_endinit_unlocked(|| {
                 write_volatile(mcontrol, 0);
                 let cur = read_volatile(memtest);
                 write_volatile(memtest, cur & !memtest_mask);
                 dsync();
-            });
+            })
+            .map_err(|_| MtuError::ProtectionDenied)?;
 
             let decoded = MbistStatus::from_raw(raw);
             if decoded.fail {
@@ -403,11 +412,11 @@ pub mod tc4xx {
     pub unsafe fn enable_mtu_clock(timeout_loops: u32) -> Result<(), MtuError> {
         let clc = MTU_CLC as *mut u32;
         unsafe {
-            #[allow(deprecated)]
-            prot::with_prot_config(MTU_PROTSE, || {
+            prot::try_with_prot_config(MTU_PROTSE, || {
                 write_volatile(clc, 0);
                 dsync();
-            });
+            })
+            .map_err(|_| MtuError::ProtectionDenied)?;
             let mut remaining = timeout_loops;
             while (read_volatile(clc) & CLC_DISS_MASK) != 0 {
                 if remaining == 0 {
@@ -434,21 +443,20 @@ pub mod tc4xx {
         let mstatus = (mc_base + MC_OFFSET_MSTATUS) as *const u16;
 
         unsafe {
-            #[allow(deprecated)]
-            prot::with_prot_config(MTU_PROTSE, || {
+            prot::try_with_prot_config(MTU_PROTSE, || {
                 let cur = read_volatile(memtest);
                 write_volatile(memtest, cur | memtest_mask);
                 dsync();
                 write_volatile(mcontrol, encode_ecc_init_mcontrol());
                 dsync();
-            });
+            })
+            .map_err(|_| MtuError::ProtectionDenied)?;
 
             let mut remaining = timeout_loops;
             let mut status = read_volatile(mstatus);
             while (status & MSTATUS_DONE) == 0 {
                 if remaining == 0 {
-                    #[allow(deprecated)]
-                    prot::with_prot_config(MTU_PROTSE, || {
+                    let _ = prot::try_with_prot_config(MTU_PROTSE, || {
                         let cur = read_volatile(memtest);
                         write_volatile(memtest, cur & !memtest_mask);
                         dsync();
@@ -460,13 +468,13 @@ pub mod tc4xx {
                 status = read_volatile(mstatus);
             }
 
-            #[allow(deprecated)]
-            prot::with_prot_config(MTU_PROTSE, || {
+            prot::try_with_prot_config(MTU_PROTSE, || {
                 write_volatile(mcontrol, 0);
                 let cur = read_volatile(memtest);
                 write_volatile(memtest, cur & !memtest_mask);
                 dsync();
-            });
+            })
+            .map_err(|_| MtuError::ProtectionDenied)?;
 
             if (status & MSTATUS_FAIL) != 0 {
                 return Err(MtuError::MbistFault(status));
@@ -496,8 +504,7 @@ pub mod tc4xx {
         let mstatus = (mc_base + MC_OFFSET_MSTATUS) as *const u16;
 
         unsafe {
-            #[allow(deprecated)]
-            prot::with_prot_config(MTU_PROTSE, || {
+            prot::try_with_prot_config(MTU_PROTSE, || {
                 let cur = read_volatile(memtest);
                 write_volatile(memtest, cur | memtest_mask);
                 dsync();
@@ -505,14 +512,14 @@ pub mod tc4xx {
                 write_volatile(cfg1, config1);
                 write_volatile(mcontrol, MCONTROL_START);
                 dsync();
-            });
+            })
+            .map_err(|_| MtuError::ProtectionDenied)?;
 
             let mut remaining = timeout_loops;
             let mut raw = read_volatile(mstatus);
             while (raw & MSTATUS_DONE) == 0 {
                 if remaining == 0 {
-                    #[allow(deprecated)]
-                    prot::with_prot_config(MTU_PROTSE, || {
+                    let _ = prot::try_with_prot_config(MTU_PROTSE, || {
                         let cur = read_volatile(memtest);
                         write_volatile(memtest, cur & !memtest_mask);
                         dsync();
@@ -524,13 +531,13 @@ pub mod tc4xx {
                 raw = read_volatile(mstatus);
             }
 
-            #[allow(deprecated)]
-            prot::with_prot_config(MTU_PROTSE, || {
+            prot::try_with_prot_config(MTU_PROTSE, || {
                 write_volatile(mcontrol, 0);
                 let cur = read_volatile(memtest);
                 write_volatile(memtest, cur & !memtest_mask);
                 dsync();
-            });
+            })
+            .map_err(|_| MtuError::ProtectionDenied)?;
 
             let decoded = MbistStatus::from_raw(raw);
             if decoded.fail {

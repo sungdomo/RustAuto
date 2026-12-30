@@ -32,6 +32,8 @@ pub enum ClockInitStatus {
     LockTimeout = 3,
     /// A `CCUCON` register remained busy (`LCK == 1`) past the timeout budget.
     CcuBusyTimeout = 4,
+    /// Hardware denied the register-protection unlock (`ENDINIT` timeout or `PROT` state transition denied).
+    ProtectionDenied = 5,
 }
 
 impl ClockInitStatus {
@@ -42,6 +44,7 @@ impl ClockInitStatus {
             ClockError::InvalidDivider => Self::InvalidDivider,
             ClockError::LockTimeout => Self::LockTimeout,
             ClockError::CcuBusyTimeout => Self::CcuBusyTimeout,
+            ClockError::ProtectionDenied => Self::ProtectionDenied,
         }
     }
 
@@ -54,6 +57,7 @@ impl ClockInitStatus {
             2 => Self::InvalidDivider,
             3 => Self::LockTimeout,
             4 => Self::CcuBusyTimeout,
+            5 => Self::ProtectionDenied,
             _ => Self::NotRun,
         }
     }
@@ -99,6 +103,8 @@ pub enum SafetyInitStatus {
     Timeout = 3,
     /// Hardware MBIST or SRAM ECC initialization reported a memory fault.
     FaultDetected = 4,
+    /// Hardware denied the register-protection unlock (`ENDINIT` timeout or `PROT` state transition denied).
+    ProtectionDenied = 5,
 }
 
 impl SafetyInitStatus {
@@ -109,6 +115,7 @@ impl SafetyInitStatus {
             MtuError::InvalidSshIndex => Self::InvalidConfig,
             MtuError::ClockEnableTimeout | MtuError::MbistTimeout => Self::Timeout,
             MtuError::MbistFault(_) => Self::FaultDetected,
+            MtuError::ProtectionDenied => Self::ProtectionDenied,
         }
     }
 
@@ -121,6 +128,7 @@ impl SafetyInitStatus {
             2 => Self::InvalidConfig,
             3 => Self::Timeout,
             4 => Self::FaultDetected,
+            5 => Self::ProtectionDenied,
             _ => Self::NotRun,
         }
     }
@@ -291,11 +299,11 @@ pub(crate) fn record_clock_init_result(
 pub unsafe extern "C" fn _rustauto_watchdog_init() {
     #[cfg(target_feature = "tc18")]
     unsafe {
-        crate::watchdog::tc4xx::disable_all_for_bringup();
+        crate::watchdog::tc4xx::disable_all_for_bringup().ok();
     }
     #[cfg(not(target_feature = "tc18"))]
     unsafe {
-        crate::watchdog::tc3xx::disable_all_for_bringup();
+        crate::watchdog::tc3xx::disable_all_for_bringup().ok();
     }
 }
 
@@ -316,11 +324,11 @@ pub unsafe extern "C" fn _rustauto_secondary_watchdog_init(core_id: u32) {
     let cpu = crate::watchdog::clamp_secondary_core_id(core_id);
     #[cfg(target_feature = "tc18")]
     unsafe {
-        crate::watchdog::tc4xx::disable_cpu_watchdog(cpu);
+        crate::watchdog::tc4xx::disable_cpu_watchdog(cpu).ok();
     }
     #[cfg(not(target_feature = "tc18"))]
     unsafe {
-        crate::watchdog::tc3xx::disable_cpu_watchdog(cpu);
+        crate::watchdog::tc3xx::disable_cpu_watchdog(cpu).ok();
     }
 }
 
@@ -497,4 +505,79 @@ pub unsafe extern "C" fn _rustauto_cache_init() {
         crate::cache::configure(&crate::cache::CacheConfig::DEFAULT_ENABLED);
     }
     record_cache_init_ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_init_status_round_trips_including_protection_denied() {
+        for status in [
+            ClockInitStatus::NotRun,
+            ClockInitStatus::Ok,
+            ClockInitStatus::InvalidDivider,
+            ClockInitStatus::LockTimeout,
+            ClockInitStatus::CcuBusyTimeout,
+            ClockInitStatus::ProtectionDenied,
+        ] {
+            let raw = status as u8;
+            assert_eq!(ClockInitStatus::from_raw(raw), status);
+            assert_eq!(status.as_code(), u32::from(raw));
+            assert_eq!(
+                decode_clock_init_status(encode_clock_init_status(status)),
+                status
+            );
+        }
+        assert_eq!(
+            ClockInitStatus::from_error(ClockError::ProtectionDenied),
+            ClockInitStatus::ProtectionDenied
+        );
+        assert_eq!(
+            ClockInitStatus::ProtectionDenied.as_code(),
+            ClockError::ProtectionDenied.code()
+        );
+        assert_eq!(ClockInitStatus::from_raw(6), ClockInitStatus::NotRun);
+    }
+
+    #[test]
+    fn safety_init_status_round_trips_including_protection_denied() {
+        for status in [
+            SafetyInitStatus::NotRun,
+            SafetyInitStatus::Ok,
+            SafetyInitStatus::InvalidConfig,
+            SafetyInitStatus::Timeout,
+            SafetyInitStatus::FaultDetected,
+            SafetyInitStatus::ProtectionDenied,
+        ] {
+            let raw = status as u8;
+            assert_eq!(SafetyInitStatus::from_raw(raw), status);
+            assert_eq!(status.as_code(), u32::from(raw));
+            assert_eq!(
+                decode_safety_init_status(encode_safety_init_status(status)),
+                status
+            );
+        }
+        assert_eq!(
+            SafetyInitStatus::from_mtu_error(MtuError::InvalidSshIndex),
+            SafetyInitStatus::InvalidConfig
+        );
+        assert_eq!(
+            SafetyInitStatus::from_mtu_error(MtuError::ClockEnableTimeout),
+            SafetyInitStatus::Timeout
+        );
+        assert_eq!(
+            SafetyInitStatus::from_mtu_error(MtuError::MbistTimeout),
+            SafetyInitStatus::Timeout
+        );
+        assert_eq!(
+            SafetyInitStatus::from_mtu_error(MtuError::MbistFault(0x0003)),
+            SafetyInitStatus::FaultDetected
+        );
+        assert_eq!(
+            SafetyInitStatus::from_mtu_error(MtuError::ProtectionDenied),
+            SafetyInitStatus::ProtectionDenied
+        );
+        assert_eq!(SafetyInitStatus::from_raw(6), SafetyInitStatus::NotRun);
+    }
 }
