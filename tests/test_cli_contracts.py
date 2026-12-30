@@ -938,6 +938,7 @@ class TestInstallToolchainLifecycle(unittest.TestCase):
         "cargo-rustauto-new",
         "rustauto-runner",
         "rustauto-image",
+        "rustauto-size",
         "clangd",
         "clang-tidy",
         "clippy-driver",

@@ -1,8 +1,8 @@
 # CMake toolchain file for RustAuto Renesas RH850 (C11 / C++17)
 # Note: rustauto-common.cmake, rustauto-stack-check.cmake,
-# rustauto-clang-tidy.cmake, rustauto-cargo-staticlib.cmake, and
-# rustauto-cargo-build.cmake must remain in the same directory as this
-# toolchain file.
+# rustauto-memory-report.cmake, rustauto-clang-tidy.cmake,
+# rustauto-cargo-staticlib.cmake, and rustauto-cargo-build.cmake must remain in
+# the same directory as this toolchain file.
 
 set(CMAKE_SYSTEM_NAME Generic)
 set(CMAKE_SYSTEM_PROCESSOR rh850)
@@ -18,5 +18,6 @@ rustauto_init_toolchain(
   ALLOWED_ABIS eabi ccrh
 )
 include("${CMAKE_CURRENT_LIST_DIR}/rustauto-stack-check.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/rustauto-memory-report.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/rustauto-clang-tidy.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/rustauto-cargo-staticlib.cmake")

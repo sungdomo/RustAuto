@@ -49,6 +49,7 @@ REQUIRED_ARCHIVE_TOOLS = [
     "cargo-rustauto-new",
     "rustauto-runner",
     "rustauto-image",
+    "rustauto-size",
     "clangd",
     "clang-tidy",
     "clippy-driver",

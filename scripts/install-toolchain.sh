@@ -24,6 +24,7 @@ RUSTAUTO_CLI_BINS=(
   cargo-rustauto-new
   rustauto-runner
   rustauto-image
+  rustauto-size
 )
 
 REQUIRED_TOOLCHAIN_BINS=(
@@ -1084,6 +1085,9 @@ install_from_source_tree() {
   fi
   if [[ ! -x "${ROOT_DIR}/target/release/rustauto-image" && ! -x "${ROOT_DIR}/target/debug/rustauto-image" ]]; then
     env -u RUSTC "${cargo_src}" build --offline --release --manifest-path "${ROOT_DIR}/Cargo.toml" -p rustauto-image --bin rustauto-image
+  fi
+  if [[ ! -x "${ROOT_DIR}/target/release/rustauto-size" && ! -x "${ROOT_DIR}/target/debug/rustauto-size" ]]; then
+    env -u RUSTC "${cargo_src}" build --offline --release --manifest-path "${ROOT_DIR}/Cargo.toml" -p rustauto-size --bin rustauto-size
   fi
   for tool in "${RUSTAUTO_CLI_BINS[@]}"; do
     if [[ -x "${ROOT_DIR}/target/release/${tool}" ]]; then

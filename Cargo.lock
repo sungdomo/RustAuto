@@ -57,6 +57,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustauto-size"
+version = "0.1.0"
+dependencies = [
+ "rustauto-elf",
+ "rustauto-targets",
+]
+
+[[package]]
 name = "rustauto-stack-analyzer"
 version = "0.1.0"
 dependencies = [

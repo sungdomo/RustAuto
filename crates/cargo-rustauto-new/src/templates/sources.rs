@@ -292,6 +292,13 @@ pub fn render_cmake_lists(
     };
     let toolchain_file = assets.cmake_dir.join(toolchain_file_name);
     let toolchain_dir = sanitize_comment(&path_str(&assets.prefix_dir));
+    let memory_profile = if target.arch == Architecture::Rh850 {
+        "rh850-u2x"
+    } else if target.triple.contains("tc18") {
+        "tricore-tc4xx"
+    } else {
+        "tricore-tc3xx"
+    };
 
     format!(
         r#"cmake_minimum_required(VERSION 3.20)
@@ -354,6 +361,14 @@ if(RUSTAUTO_ENABLE_FLASH_IMAGES AND COMMAND rustauto_add_flash_images)
   rustauto_add_flash_images({project_name}.elf
     HEX "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.hex"
     SREC "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.srec"
+  )
+endif()
+
+option(RUSTAUTO_ENABLE_MEMORY_REPORT "Report per-region Flash and RAM usage via rustauto-size after linking" ON)
+if(RUSTAUTO_ENABLE_MEMORY_REPORT AND COMMAND rustauto_add_memory_report)
+  rustauto_add_memory_report({project_name}.elf
+    PROFILE {memory_profile}
+    JSON "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.size.json"
   )
 endif()
 
@@ -622,6 +637,13 @@ pub fn render_autosar_cmake_lists(
     };
     let toolchain_file = assets.cmake_dir.join(toolchain_file_name);
     let toolchain_dir = sanitize_comment(&path_str(&assets.prefix_dir));
+    let memory_profile = if target.arch == Architecture::Rh850 {
+        "rh850-u2x"
+    } else if target.triple.contains("tc18") {
+        "tricore-tc4xx"
+    } else {
+        "tricore-tc3xx"
+    };
 
     format!(
         r#"cmake_minimum_required(VERSION 3.20)
@@ -683,6 +705,14 @@ if(RUSTAUTO_ENABLE_FLASH_IMAGES AND COMMAND rustauto_add_flash_images)
   rustauto_add_flash_images({project_name}.elf
     HEX "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.hex"
     SREC "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.srec"
+  )
+endif()
+
+option(RUSTAUTO_ENABLE_MEMORY_REPORT "Report per-region Flash and RAM usage via rustauto-size after linking" ON)
+if(RUSTAUTO_ENABLE_MEMORY_REPORT AND COMMAND rustauto_add_memory_report)
+  rustauto_add_memory_report({project_name}.elf
+    PROFILE {memory_profile}
+    JSON "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.size.json"
   )
 endif()
 

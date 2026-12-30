@@ -1,0 +1,16 @@
+[package]
+name = "rustauto-size"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustauto-elf = { path = "../rustauto-elf" }
+rustauto-targets = { path = "../rustauto-targets" }
+
+[dev-dependencies]
+rustauto-elf = { path = "../rustauto-elf", features = ["test-support"] }
+
+[[bin]]
+name = "rustauto-size"
+path = "src/main.rs"
