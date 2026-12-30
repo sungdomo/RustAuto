@@ -19,20 +19,19 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
 import importlib.util
-import os
-import shutil
 import struct
 import subprocess
 import sys
 from pathlib import Path
 
+from cli_util import find_tool, run_checked
 from hil_common import (
     DSPR0_RANGE_VENDOR,
-    MAILBOX_ADDR,
-    WinIdeaSession,
     add_winidea_args,
     parse_elf32,
+    run_tc4d9_vendor_mailbox,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -46,14 +45,7 @@ LLVM_OBJDUMP = ROOT / "build" / "llvm-rustc" / "bin" / "llvm-objdump"
 DEFAULT_AURIX_LD = "/mnt/data/BSPs/Infineon/aurixgcc_03-2026/bin/tricore-elf-ld"
 
 
-def run(cmd: list[str]) -> subprocess.CompletedProcess:
-    proc = subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"Command failed ({proc.returncode}): {' '.join(cmd)}\n"
-            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-        )
-    return proc
+run = partial(run_checked, cwd=ROOT)
 
 
 def load_qemu_helper():
@@ -64,49 +56,40 @@ def load_qemu_helper():
     return mod
 
 
+def _find_halt_via_nm(elf_path: Path) -> int | None:
+    try:
+        out_nm = run([str(LLVM_NM), str(elf_path)]).stdout
+        for line in out_nm.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 3 and parts[2] == "_halt":
+                return int(parts[0], 16)
+    except Exception:
+        pass
+    return None
+
+
 def run_hil(elf_path: Path, workspace: str, winidea: str, host: str, port: int, launch: bool,
             reboot_flash: bool, timeout_ms: int) -> tuple[int, int, int, int]:
-    elf = parse_elf32(
+    raw = run_tc4d9_vendor_mailbox(
         elf_path,
-        check_ram=True,
-        dspr0_range=DSPR0_RANGE_VENDOR,
-        symbols=("_halt",),
-    )
-    halt_addr = elf.symbols.get("_halt")
-    if halt_addr is None:
-        try:
-            out_nm = run([str(LLVM_NM), str(elf_path)]).stdout
-            for line in out_nm.splitlines():
-                parts = line.strip().split()
-                if len(parts) >= 3 and parts[2] == "_halt":
-                    halt_addr = int(parts[0], 16)
-                    break
-        except Exception:
-            pass
-
-    with WinIdeaSession(
         workspace=workspace,
         winidea=winidea,
         host=host,
         port=port,
         launch=launch,
-    ) as session:
-        session.halt_cpu0(reset=True)
-        session.write_segments(elf.segments, zero_bss=True)
-        session.zero_mailbox(32)
-        session.set_entry(elf.entry)
-        session.run_to_halt(
-            halt_addr,
-            timeout_ms,
-            fallback_wait_ms=min(timeout_ms, 500),
-            fallback_sleep_s=0.5,
-            log_note=False,
-        )
-        raw = session.read_memory(MAILBOX_ADDR, 16)
-        magic, got, exp, ok = struct.unpack("<IIII", raw)
-        if reboot_flash:
-            session.reboot_flash()
-        return magic, got, exp, ok
+        reboot_flash=reboot_flash,
+        timeout_ms=timeout_ms,
+        mailbox_zero_size=32,
+        mailbox_read_size=16,
+        zero_bss=True,
+        strict_halt=False,
+        halt_addr_fallback=_find_halt_via_nm,
+        fallback_wait_ms=min(timeout_ms, 500),
+        fallback_sleep_s=0.5,
+        log_note=False,
+    )
+    magic, got, exp, ok = struct.unpack("<IIII", raw)
+    return magic, got, exp, ok
 
 
 def main() -> int:
@@ -432,7 +415,7 @@ section_layout :tc1:linear
     print(f"[illd-interop] __near (.zdata/.zbss R_TRICORE_18ABS) QEMU tc37x PASS (mask=0x{got_near:x})")
 
     # 5. Optional bidirectional AURIX GCC <-> RustAuto LLD link checks (KB-008)
-    aurix_ld = DEFAULT_AURIX_LD if os.path.isfile(DEFAULT_AURIX_LD) else shutil.which("tricore-elf-ld")
+    aurix_ld = find_tool(None, DEFAULT_AURIX_LD, "tricore-elf-ld")
     aurix_gcc = str(Path(aurix_ld).parent / "tricore-elf-gcc") if aurix_ld else None
     if aurix_ld:
         # 5a. RustAuto .o (with __a0 and __a1 SDA enabled!) -> tricore-elf-ld
@@ -454,7 +437,7 @@ section_layout :tc1:linear
         print("[illd-interop] Step 5a: RustAuto (A0/A1/LO2/18ABS) -> tricore-elf-ld --mcpu=tc18 PASS")
 
         # 5b. AURIX GCC .o (-msmall-data=8: 16SM/HIADJ/LO2/RELAX) -> RustAuto ld.lld
-        if aurix_gcc and os.path.isfile(aurix_gcc):
+        if aurix_gcc and Path(aurix_gcc).is_file():
             gcc_src = BUILD_DIR / "gcc_vendor_helper.c"
             gcc_obj = BUILD_DIR / "gcc_vendor_helper.o"
             bidir_elf = BUILD_DIR / "illd_tc4_bidir_lld.elf"

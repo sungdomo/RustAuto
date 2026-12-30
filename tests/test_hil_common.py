@@ -727,6 +727,217 @@ class TestRunTc4d9MailboxTest(unittest.TestCase):
                 )
 
 
+class TestRunTc4d9VendorMailbox(unittest.TestCase):
+    def _write_vendor_elf(
+        self,
+        td: str,
+        name: str = "vendor.elf",
+        *,
+        entry: int = 0x70100000,
+        halt_addr: int | None = 0x70100020,
+        data_addr: int = 0x70020000,
+        data_blob: bytes = b"\xAA\xBB",
+        data_memsz: int = 8,
+    ) -> Path:
+        elf_path = Path(td) / name
+        symbols = [("_start", entry, 16)]
+        if halt_addr is not None:
+            symbols.append(("_halt", halt_addr, 4))
+        elf_path.write_bytes(
+            build_elf32(
+                entry=entry,
+                segments=[
+                    (entry, b"\x01\x02\x03\x04", 4),
+                    (data_addr, data_blob, data_memsz),
+                ],
+                symbols=symbols,
+            )
+        )
+        return elf_path
+
+    def test_strict_halt_success_and_reboot_flash(self) -> None:
+        pkg, ic, _cmgr, _sess, ec, dc = make_fake_ic()
+        ec.waitUntilStopped.return_value = True
+        dc.readRegister.return_value.getLong = lambda: 0x70100020
+        expected_raw = struct.pack("<16I", 0xAB104D90, 0x3FF, 0, *range(13))
+        dc.readMemory.return_value = expected_raw
+
+        with tempfile.TemporaryDirectory() as td:
+            elf_path = self._write_vendor_elf(td)
+            with (
+                mock.patch.dict(sys.modules, {"isystem": pkg, "isystem.connect": ic}),
+                mock.patch.object(hil_common, "port_open", return_value=True),
+            ):
+                raw = hil_common.run_tc4d9_vendor_mailbox(
+                    elf_path,
+                    workspace="/tmp/ws.xjrf",
+                    reboot_flash=True,
+                    timeout_ms=10000,
+                    strict_halt=True,
+                )
+
+        self.assertEqual(raw, expected_raw)
+        ec.reset.assert_called_once()
+        ec.runUntilAddress.assert_called_once_with(0, 0x70100020)
+        ec.resetAndRun.assert_called_once()
+        # 2 segments (no BSS zeroing since zero_bss=False) + 1 zero_mailbox(64)
+        self.assertEqual(dc.writeMemory.call_count, 3)
+        self.assertEqual(dc.writeMemory.call_args_list[-1].args[2], hil_common.MAILBOX_ADDR)
+        self.assertEqual(dc.writeMemory.call_args_list[-1].args[3], 64)
+
+    def test_strict_halt_failure_pc_mismatch_not_stopped_and_missing_halt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            elf_path = self._write_vendor_elf(td)
+
+            # Case 1: PC does not match _halt (with label)
+            pkg, ic, _cmgr, _sess, ec, dc = make_fake_ic()
+            ec.waitUntilStopped.return_value = True
+            dc.readRegister.return_value.getLong = lambda: 0x70100099
+            with (
+                mock.patch.dict(sys.modules, {"isystem": pkg, "isystem.connect": ic}),
+                mock.patch.object(hil_common, "port_open", return_value=True),
+            ):
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    r"AURIX GCC -O2: failed to stop at _halt=0x70100020 \(stopped=True, PC=0x70100099\)",
+                ):
+                    hil_common.run_tc4d9_vendor_mailbox(
+                        elf_path,
+                        workspace="/tmp/ws.xjrf",
+                        strict_halt=True,
+                        label="AURIX GCC -O2",
+                    )
+
+            # Case 2: waitUntilStopped returns False (without label)
+            pkg, ic, _cmgr, _sess, ec, dc = make_fake_ic()
+            ec.waitUntilStopped.side_effect = [True, False]
+            dc.readRegister.return_value.getLong = lambda: 0x70100020
+            with (
+                mock.patch.dict(sys.modules, {"isystem": pkg, "isystem.connect": ic}),
+                mock.patch.object(hil_common, "port_open", return_value=True),
+            ):
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    r"Failed to stop at _halt=0x70100020 \(stopped=False, PC=0x70100020\)",
+                ):
+                    hil_common.run_tc4d9_vendor_mailbox(
+                        elf_path,
+                        workspace="/tmp/ws.xjrf",
+                        strict_halt=True,
+                    )
+
+            # Case 3: Missing _halt in strict mode fails before opening WinIdeaSession
+            no_halt_elf = self._write_vendor_elf(td, name="no_halt.elf", halt_addr=None)
+            with mock.patch.object(hil_common, "WinIdeaSession") as sess_cls:
+                with self.assertRaisesRegex(RuntimeError, r"missing _halt symbol"):
+                    hil_common.run_tc4d9_vendor_mailbox(
+                        no_halt_elf,
+                        workspace="/tmp/ws.xjrf",
+                        strict_halt=True,
+                    )
+                sess_cls.assert_not_called()
+
+    def test_zero_bss_propagation_and_fallback_halt_options(self) -> None:
+        pkg, ic, _cmgr, _sess, ec, dc = make_fake_ic()
+        ec.runUntilAddress.side_effect = RuntimeError("unsupported")
+        ec.waitUntilStopped.side_effect = [True, False, True]
+        dc.readMemory.return_value = struct.pack("<IIII", 0x111D4D90, 0x3FF, 0x3FF, 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            elf_path = self._write_vendor_elf(
+                td,
+                name="illd.elf",
+                halt_addr=None,
+                data_addr=0x70020000,
+                data_blob=b"\x11\x22",
+                data_memsz=10,
+            )
+            fallback_mock = mock.MagicMock(return_value=0x70100030)
+            with (
+                mock.patch.dict(sys.modules, {"isystem": pkg, "isystem.connect": ic}),
+                mock.patch.object(hil_common, "port_open", return_value=True),
+                mock.patch.object(hil_common.time, "sleep") as sleep_mock,
+            ):
+                raw = hil_common.run_tc4d9_vendor_mailbox(
+                    elf_path,
+                    workspace="/tmp/ws.xjrf",
+                    reboot_flash=False,
+                    timeout_ms=5000,
+                    mailbox_zero_size=32,
+                    mailbox_read_size=16,
+                    zero_bss=True,
+                    strict_halt=False,
+                    halt_addr_fallback=fallback_mock,
+                    fallback_wait_ms=500,
+                    fallback_sleep_s=0.5,
+                    log_note=False,
+                )
+
+        fallback_mock.assert_called_once_with(elf_path)
+        self.assertEqual(struct.unpack("<IIII", raw), (0x111D4D90, 0x3FF, 0x3FF, 1))
+        # Writes: seg0, seg1 payload, seg1 BSS tail (8 zero bytes at 0x70020002), mailbox zero (32B)
+        self.assertEqual(dc.writeMemory.call_count, 4)
+        bss_call = dc.writeMemory.call_args_list[2].args
+        self.assertEqual(bss_call[2], 0x70020002)
+        self.assertEqual(bss_call[3], 8)
+        self.assertEqual(bss_call[5], bytes(8))
+        mb_zero_call = dc.writeMemory.call_args_list[3].args
+        self.assertEqual(mb_zero_call[2], hil_common.MAILBOX_ADDR)
+        self.assertEqual(mb_zero_call[3], 32)
+        ec.runUntilAddress.assert_called_once_with(0, 0x70100030)
+        ec.run.assert_called_once()
+        sleep_mock.assert_called_once_with(0.5)
+        ec.stop.assert_called_once()
+        ec.resetAndRun.assert_not_called()
+
+    def test_multi_elf_session_reuse_and_single_reboot_flash(self) -> None:
+        pkg, ic, cmgr, _sess, ec, dc = make_fake_ic()
+        ec.waitUntilStopped.return_value = True
+        dc.readRegister.return_value.getLong = lambda: 0x70100020
+        raw1 = struct.pack("<16I", 0xBE4C04D9, *range(1, 16))
+        raw2 = struct.pack("<16I", 0xBE4C04D9, *range(101, 116))
+        dc.readMemory.side_effect = [raw1, raw2]
+
+        with tempfile.TemporaryDirectory() as td:
+            elf1 = self._write_vendor_elf(td, name="b1.elf")
+            elf2 = self._write_vendor_elf(td, name="b2.elf")
+            with (
+                mock.patch.dict(sys.modules, {"isystem": pkg, "isystem.connect": ic}),
+                mock.patch.object(hil_common, "port_open", return_value=True),
+            ):
+                with hil_common.WinIdeaSession(workspace="/tmp/ws.xjrf") as session:
+                    got1 = session.run_vendor_mailbox_elf(elf1, strict_halt=True, label="build1")
+                    got2 = session.run_vendor_mailbox_elf(elf2, strict_halt=True, label="build2")
+                    session.reboot_flash()
+
+        self.assertEqual(got1, raw1)
+        self.assertEqual(got2, raw2)
+        # Single connection, two resets/runs, one reboot_flash, one disconnect
+        cmgr.connect.assert_called_once()
+        self.assertEqual(ec.reset.call_count, 2)
+        self.assertEqual(ec.runUntilAddress.call_count, 2)
+        ec.resetAndRun.assert_called_once()
+        cmgr.disconnect.assert_called_once()
+
+    def test_pflash_elf_rejected_before_connecting(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pflash_elf = Path(td) / "pflash.elf"
+            pflash_elf.write_bytes(
+                build_elf32(
+                    entry=0x80000000,
+                    segments=[(0x80000000, b"\x00\x00", 2)],
+                    symbols=[("_halt", 0x80000002, 2)],
+                )
+            )
+            with mock.patch.object(hil_common, "WinIdeaSession") as sess_cls:
+                with self.assertRaises(RuntimeError):
+                    hil_common.run_tc4d9_vendor_mailbox(
+                        pflash_elf,
+                        workspace="/tmp/ws.xjrf",
+                    )
+                sess_cls.assert_not_called()
+
+
 class TestRefactoredScriptsHygiene(unittest.TestCase):
     REFACTORED_SCRIPTS = (
         "hil-tc4d9.py",
@@ -807,6 +1018,28 @@ class TestRefactoredScriptsHygiene(unittest.TestCase):
             self.assertIn("walk_csa_chain(", src, msg=f"{name} must call shared walk_csa_chain")
             for pat in forbidden:
                 self.assertNotIn(pat, src, msg=f"{name} still contains local CSA logic {pat}")
+
+    def test_vendor_scripts_delegate_to_shared_cli_and_hil_helpers(self) -> None:
+        vendor_scripts = (
+            ("bench-vendor.py", "run_vendor_mailbox_elf("),
+            ("test-vendor-abi.py", "run_tc4d9_vendor_mailbox("),
+            ("test-illd-interop.py", "run_tc4d9_vendor_mailbox("),
+        )
+        forbidden = (
+            "def find_tool(",
+            "def run(",
+            "read_memory(MAILBOX_ADDR",
+            "session.run_to_halt(",
+            "session.zero_mailbox(",
+        )
+        for name, expected_hil_call in vendor_scripts:
+            src = (SCRIPTS_DIR / name).read_text(encoding="utf-8")
+            self.assertIn("from cli_util import", src, msg=f"{name} must import cli_util")
+            self.assertIn("run_checked", src, msg=f"{name} must use cli_util.run_checked")
+            self.assertIn("find_tool", src, msg=f"{name} must use cli_util.find_tool")
+            self.assertIn(expected_hil_call, src, msg=f"{name} must call {expected_hil_call}")
+            for pat in forbidden:
+                self.assertNotIn(pat, src, msg=f"{name} still contains duplicated {pat}")
 
 
 def _make_bmhd_blob(

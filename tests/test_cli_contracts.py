@@ -120,6 +120,56 @@ class TestCliUtil(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 2)
         self.assertIn("ERROR: broken input", stderr.getvalue())
 
+    def test_find_tool_override_default_and_path_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            default_exe = root / "default-tool"
+            default_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            default_exe.chmod(0o755)
+            override_exe = root / "override-tool"
+            override_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            override_exe.chmod(0o755)
+
+            self.assertEqual(
+                cli_util.find_tool(str(override_exe), str(default_exe), "sh"),
+                str(override_exe),
+            )
+            # Non-existent override must return None rather than falling back
+            self.assertIsNone(
+                cli_util.find_tool(str(root / "missing"), str(default_exe), "sh"),
+            )
+            # Default path hit when override is None
+            self.assertEqual(
+                cli_util.find_tool(None, str(default_exe), "sh"),
+                str(default_exe),
+            )
+            # PATH fallback when default_path does not exist
+            self.assertIsNotNone(
+                cli_util.find_tool(None, str(root / "missing"), "sh"),
+            )
+            self.assertIsNone(
+                cli_util.find_tool(None, str(root / "missing"), "definitely-not-a-real-cmd-99999"),
+            )
+
+    def test_run_checked_success_failure_and_allow_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ok = cli_util.run_checked([sys.executable, "-c", "print('hello')"], cwd=td)
+            self.assertEqual(ok.returncode, 0)
+            self.assertEqual(ok.stdout.strip(), "hello")
+
+            fail_cmd = [sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr); sys.exit(7)"]
+            with self.assertRaises(RuntimeError) as ctx:
+                cli_util.run_checked(fail_cmd, cwd=td)
+            msg = str(ctx.exception)
+            self.assertIn("Command failed (7):", msg)
+            self.assertIn("STDOUT:\nout\n", msg)
+            self.assertIn("STDERR:\nerr\n", msg)
+
+            allowed = cli_util.run_checked(fail_cmd, cwd=td, allow_fail=True)
+            self.assertEqual(allowed.returncode, 7)
+            self.assertEqual(allowed.stdout.strip(), "out")
+            self.assertEqual(allowed.stderr.strip(), "err")
+
 
 class TestCliContracts(unittest.TestCase):
     def test_help_exits_zero_for_all_nine_scripts(self) -> None:
