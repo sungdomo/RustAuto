@@ -34,6 +34,7 @@ help: ## Show this target and variable summary
 	@echo "  RH850_HIL_BACKEND  dry-run|winidea|gdb (default: $(RH850_HIL_BACKEND))"
 	@echo "  FUZZ_COUNT / FUZZ_SEED (defaults: $(FUZZ_COUNT) / $(FUZZ_SEED))"
 	@echo "  RUST_FUZZ_COUNT / RUST_FUZZ_SEED / RUSTLANTIS_BIN (defaults: $(RUST_FUZZ_COUNT) / $(RUST_FUZZ_SEED) / unset)"
+	@echo "  QUAL_JOBS          Per-runner worker budget for qualification targets (default: unset -> runner default)"
 	@echo "  ELF / STACK_CONFIG / STACK_CSV / STACK_SARIF / STACK_ARGS (for stack-check)"
 
 STANDALONE_CARGO_MANIFESTS := \

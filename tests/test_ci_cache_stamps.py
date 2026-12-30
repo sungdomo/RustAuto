@@ -647,8 +647,8 @@ class TestCiCacheStamps(unittest.TestCase):
         )
         self.assertEqual(
             ci_text.count('make -j"$(nproc)" LLC=build/llvm-rustc/bin/llc'),
-            4,
-            msg="All four qualification jobs should invoke parallel make -j\"$(nproc)\"",
+            5,
+            msg="All five compiler/qualification/packaging make steps should invoke parallel make -j\"$(nproc)\"",
         )
 
         tc_action = (ROOT_DIR / ".github/actions/toolchain-cache/action.yml").read_text(encoding="utf-8")

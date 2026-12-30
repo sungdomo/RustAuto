@@ -9,6 +9,8 @@ and TC1.6.2 soft-float vs. TC1.8 hardware DFPU lowering.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -160,7 +162,8 @@ def _run_self_test() -> int:
     return 0
 
 
-def run_audit(json_out: Path, md_out: Path) -> tuple[int, dict]:
+def run_audit(json_out: Path, md_out: Path, *, jobs: int | None = None) -> tuple[int, dict]:
+    worker_jobs = cli_util.default_jobs() if jobs is None else jobs
     cli_util.require_tools(
         [
             cli_util.ToolSpec(
@@ -218,7 +221,7 @@ def run_audit(json_out: Path, md_out: Path) -> tuple[int, dict]:
             raise RuntimeError(f"Host compiler_builtins oracle failed:\n{hc.stderr}")
         host_expected = int(_run_cmd([str(host_bin)]).stdout.strip(), 10)
 
-        for opt in ("0", "2", "z"):
+        def run_tc162_check(opt: str) -> dict:
             work = tmp / f"tc162_O{opt}"
             work.mkdir()
             elf = work / f"val_cb_tc162_O{opt}.elf"
@@ -248,17 +251,14 @@ def run_audit(json_out: Path, md_out: Path) -> tuple[int, dict]:
                 cwd=work,
             )
             if comp.returncode != 0:
-                checks.append(
-                    {
-                        "id": f"C12-TC162-O{opt}",
-                        "target": TC162_TARGET,
-                        "opt_level": opt,
-                        "status": "FAIL",
-                        "detail": f"compile failed: {comp.stderr.strip()[:160]}",
-                        "symbols": {},
-                    }
-                )
-                continue
+                return {
+                    "id": f"C12-TC162-O{opt}",
+                    "target": TC162_TARGET,
+                    "opt_level": opt,
+                    "status": "FAIL",
+                    "detail": f"compile failed: {comp.stderr.strip()[:160]}",
+                    "symbols": {},
+                }
             nm_out = _run_cmd([str(llvm_nm), str(elf)]).stdout
             sym_info = _classify_linked_symbols(nm_out)
             dw = _run_cmd([dwarfdump, "--verify", str(elf)])
@@ -275,22 +275,20 @@ def run_audit(json_out: Path, md_out: Path) -> tuple[int, dict]:
                 issues.append(f"forbidden={sym_info['forbidden_symbols'][:3]}")
             if not sym_info["soft_f64_arith_symbols"]:
                 issues.append("expected soft-f64 builtins on TC1.6.2")
-            checks.append(
-                {
-                    "id": f"C12-TC162-O{opt}",
-                    "target": TC162_TARGET,
-                    "opt_level": opt,
-                    "status": "PASS" if not issues else "FAIL",
-                    "detail": (
-                        f"d2=0x{got:08x}, soft_f64={sym_info['soft_f64_arith_symbols']}"
-                        if not issues
-                        else "; ".join(issues)
-                    ),
-                    "symbols": sym_info,
-                }
-            )
+            return {
+                "id": f"C12-TC162-O{opt}",
+                "target": TC162_TARGET,
+                "opt_level": opt,
+                "status": "PASS" if not issues else "FAIL",
+                "detail": (
+                    f"d2=0x{got:08x}, soft_f64={sym_info['soft_f64_arith_symbols']}"
+                    if not issues
+                    else "; ".join(issues)
+                ),
+                "symbols": sym_info,
+            }
 
-        for opt in ("2", "z"):
+        def run_tc18_check(opt: str) -> dict:
             work = tmp / f"tc18_O{opt}"
             work.mkdir()
             elf = work / f"val_cb_tc18_O{opt}.elf"
@@ -320,22 +318,19 @@ def run_audit(json_out: Path, md_out: Path) -> tuple[int, dict]:
                 cwd=work,
             )
             if comp.returncode != 0:
-                checks.append(
-                    {
-                        "id": f"C12-TC18-O{opt}",
-                        "target": TC18_TARGET,
-                        "opt_level": opt,
-                        "status": "FAIL",
-                        "detail": f"compile failed: {comp.stderr.strip()[:160]}",
-                        "symbols": {},
-                    }
-                )
-                continue
+                return {
+                    "id": f"C12-TC18-O{opt}",
+                    "target": TC18_TARGET,
+                    "opt_level": opt,
+                    "status": "FAIL",
+                    "detail": f"compile failed: {comp.stderr.strip()[:160]}",
+                    "symbols": {},
+                }
             nm_out = _run_cmd([str(llvm_nm), str(elf)]).stdout
             sym_info = _classify_linked_symbols(nm_out)
             eflags = read_elf32_flags(str(elf))
             dw = _run_cmd([dwarfdump, "--verify", str(elf)])
-            issues = []
+            issues: list[str] = []
             if eflags != TC18_EFLAGS:
                 issues.append(f"e_flags=0x{eflags:x}!=0x{TC18_EFLAGS:x}")
             if dw.returncode != 0:
@@ -346,20 +341,32 @@ def run_audit(json_out: Path, md_out: Path) -> tuple[int, dict]:
                 issues.append(f"forbidden={sym_info['forbidden_symbols'][:3]}")
             if sym_info["soft_f64_arith_symbols"]:
                 issues.append(f"unexpected_soft_f64={sym_info['soft_f64_arith_symbols']}")
-            checks.append(
-                {
-                    "id": f"C12-TC18-O{opt}",
-                    "target": TC18_TARGET,
-                    "opt_level": opt,
-                    "status": "PASS" if not issues else "FAIL",
-                    "detail": (
-                        f"e_flags=0x{eflags:x}, hw_dfpu=true, DWARF verified"
-                        if not issues
-                        else "; ".join(issues)
-                    ),
-                    "symbols": sym_info,
-                }
-            )
+            return {
+                "id": f"C12-TC18-O{opt}",
+                "target": TC18_TARGET,
+                "opt_level": opt,
+                "status": "PASS" if not issues else "FAIL",
+                "detail": (
+                    f"e_flags=0x{eflags:x}, hw_dfpu=true, DWARF verified"
+                    if not issues
+                    else "; ".join(issues)
+                ),
+                "symbols": sym_info,
+            }
+
+        tasks: list[Callable[[], dict]] = [
+            (lambda o=opt: run_tc162_check(o)) for opt in ("0", "2", "z")
+        ]
+        tasks.extend((lambda o=opt: run_tc18_check(o)) for opt in ("2", "z"))
+
+        if worker_jobs == 1 or len(tasks) <= 1:
+            for task in tasks:
+                checks.append(task())
+        else:
+            with ThreadPoolExecutor(max_workers=min(worker_jobs, len(tasks))) as pool:
+                futs = [pool.submit(task) for task in tasks]
+                for fut in futs:
+                    checks.append(fut.result())
 
     verdict = "PASS" if all(c["status"] == "PASS" for c in checks) else "FAIL"
     report = {
@@ -378,6 +385,7 @@ def run_audit(json_out: Path, md_out: Path) -> tuple[int, dict]:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    default_jobs = cli_util.default_jobs()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--json",
@@ -392,6 +400,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Output Markdown summary path.",
     )
     parser.add_argument(
+        "-j",
+        "--jobs",
+        type=cli_util.positive_int,
+        default=default_jobs,
+        help=f"Maximum concurrent test workers (default: {default_jobs}).",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
         help="Run offline symbol-classifier and renderer self-tests.",
@@ -403,7 +418,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.self_test:
         return _run_self_test()
-    rc, report = run_audit(args.json.resolve(), args.md.resolve())
+    rc, report = run_audit(args.json.resolve(), args.md.resolve(), jobs=args.jobs)
     for chk in report["checks"]:
         print(f"[clause12] {chk['status']} {chk['id']} ({chk['target']} -O{chk['opt_level']}): {chk['detail']}")
     print(f"[clause12] Verdict: {report['verdict']} -> {args.json}")

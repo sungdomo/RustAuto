@@ -75,6 +75,31 @@ class TestQualificationNegative(unittest.TestCase):
             ):
                 self.assertIn(required, ids)
 
+            # Verify --jobs 1 matches default parallel execution identically.
+            serial_report = Path(td) / "neg-report-serial.json"
+            proc_serial = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--host-only",
+                    "--jobs",
+                    "1",
+                    "--json",
+                    str(serial_report),
+                ],
+                cwd=ROOT_DIR,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc_serial.returncode, 0, msg=proc_serial.stderr)
+            serial_doc = json.loads(serial_report.read_text(encoding="utf-8"))
+            self.assertEqual(
+                [(c["case_id"], c["passed"], c["returncode"]) for c in doc["cases"]],
+                [(c["case_id"], c["passed"], c["returncode"]) for c in serial_doc["cases"]],
+            )
+            self.assertEqual(doc["verdict"], serial_doc["verdict"])
+
 
 if __name__ == "__main__":
     unittest.main()

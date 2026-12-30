@@ -363,33 +363,33 @@ test-tricore-isa: install-toolchain test-link build-tricore-hal build/bsp/tricor
 	@$(MAKE) build-tc4d9-hil build-tc4d9-hil-ext build-tc4d9-hil-hv build-tc4d9-hil-c build-tc4d9-hil-smp build-tc4d9-hil-std build-tc4d9-hil-std-smp
 
 test-qual-negative: install-toolchain ## Run fail-closed ISO 26262-8 negative qualification suite
-	python3 scripts/test-qualification-negative.py
+	python3 scripts/test-qualification-negative.py $(QUAL_JOBS_FLAG)
 
 test-fls-validation: install-toolchain build/bsp/tricore_start_qemu.o build/bsp/tricore_tc4xx_start_ram.o ## Run FLS-mapped #![no_std] Rust validation suite on QEMU tc37x
-	python3 scripts/test-fls-validation.py --json build/validation/fls_validation_report.json
+	python3 scripts/test-fls-validation.py $(QUAL_JOBS_FLAG) --json build/validation/fls_validation_report.json
 
 test-clause12-audit: install-toolchain build/bsp/tricore_start_qemu.o build/bsp/tricore_tc4xx_start_ram.o ## Run ISO 26262-8 Clause 12 compiler_builtins audit
-	python3 scripts/audit-target-libs.py --json build/clause12/clause12_audit.json --md build/clause12/clause12_audit.md
+	python3 scripts/audit-target-libs.py $(QUAL_JOBS_FLAG) --json build/clause12/clause12_audit.json --md build/clause12/clause12_audit.md
 
 test-compiletest: install-toolchain build/bsp/tricore_start_qemu.o ## Run RustAuto rustc compiletest suite (UI, LLVM IR/ASM FileCheck, QEMU run-pass)
-	python3 scripts/run-compiletest.py --json build/validation/compiletest_report.json
+	python3 scripts/run-compiletest.py $(QUAL_JOBS_FLAG) --json build/validation/compiletest_report.json
 
 test-compiletest-upstream: ## Run curated upstream rustc x.py compiletest subset against stage-1 rustc (requires upstream/rust)
 	python3 scripts/run-compiletest.py --upstream curated
 
 test-rust-fuzz: install-toolchain build/bsp/tricore_start_qemu.o build/bsp/tricore_tc4xx_start_ram.o build/bsp/rh850_start.o ## Run deterministic UB-free #![no_std] Rust differential fuzzer on QEMU tc37x + TC1.8/RH850 ELF
-	python3 scripts/rust-fuzz-qemu.py --count $(RUST_FUZZ_COUNT) --seed $(RUST_FUZZ_SEED) --json build/validation/rust_fuzz_report.json
+	python3 scripts/rust-fuzz-qemu.py $(QUAL_WORKERS_FLAG) --count $(RUST_FUZZ_COUNT) --seed $(RUST_FUZZ_SEED) --json build/validation/rust_fuzz_report.json
 
 test-rustlantis: install-toolchain ## Run external Rustlantis MIR differential fuzzer on TriCore std QEMU (requires RUSTLANTIS_BIN)
 	@test -n "$(RUSTLANTIS_BIN)" || (echo "ERROR: set RUSTLANTIS_BIN=/path/to/rustlantis-generate" >&2; exit 2)
-	python3 scripts/rust-fuzz-qemu.py --rustlantis-bin "$(RUSTLANTIS_BIN)" --count $(RUST_FUZZ_COUNT) --seed $(RUST_FUZZ_SEED) --json build/validation/rustlantis_report.json
+	python3 scripts/rust-fuzz-qemu.py $(QUAL_WORKERS_FLAG) --rustlantis-bin "$(RUSTLANTIS_BIN)" --count $(RUST_FUZZ_COUNT) --seed $(RUST_FUZZ_SEED) --json build/validation/rustlantis_report.json
 
 test-core-alloc: install-toolchain build/bsp/tricore_start_qemu.o build/bsp/tricore_tc4xx_start_ram.o build/bsp/rh850_start.o ## Run custom #![no_std] test harness and core/alloc suite on QEMU tc37x + TC1.8/RH850 ELF
-	python3 scripts/test-core-alloc.py --json build/validation/core_alloc_report.json
+	python3 scripts/test-core-alloc.py $(QUAL_JOBS_FLAG) --json build/validation/core_alloc_report.json
 
 test-abi-torture: install-toolchain build/bsp/tricore_start_qemu.o build/bsp/tricore_tc4xx_start_ram.o build/bsp/rh850_start.o ## Run differential bidirectional ABI & C-interop torture suite on QEMU tc37x + TC1.8/RH850 EABI/CC-RH ELF
-	python3 scripts/test-abi-torture.py --json build/validation/abi_torture_report.json
+	python3 scripts/test-abi-torture.py $(QUAL_JOBS_FLAG) --json build/validation/abi_torture_report.json
 
 test-qkit: install-toolchain ## Run Customer Qualification Kit (QKit) and generate TQR report
-	python3 scripts/run-qkit.py --prefix build/toolchain --out-dir build/qkit
+	python3 scripts/run-qkit.py $(QUAL_JOBS_FLAG) --prefix build/toolchain --out-dir build/qkit
 	python3 scripts/verify-traceability.py --tqr build/qkit/TQR.json

@@ -27,6 +27,7 @@ def _load_script(filename: str, module_name: str):
     spec = importlib.util.spec_from_file_location(module_name, str(SCRIPTS_DIR / filename))
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -473,6 +474,477 @@ class TestStandaloneCConcurrency(unittest.TestCase):
                 self.assertEqual(err_p, err_s)
                 if expected_err:
                     self.assertIn(expected_err, err_p)
+
+
+test_abi_torture = _load_script("test-abi-torture.py", "test_abi_torture_mod")
+test_core_alloc = _load_script("test-core-alloc.py", "test_core_alloc_mod")
+audit_target_libs = _load_script("audit-target-libs.py", "test_audit_target_libs_mod")
+test_fls_validation = _load_script("test-fls-validation.py", "test_fls_validation_mod")
+test_qual_negative = _load_script("test-qualification-negative.py", "test_qual_negative_mod")
+
+
+class TestQualificationParallelRunners(unittest.TestCase):
+    QUAL_SCRIPTS = (
+        "test-qualification-negative.py",
+        "test-fls-validation.py",
+        "test-abi-torture.py",
+        "test-core-alloc.py",
+        "audit-target-libs.py",
+    )
+
+    def test_qualification_runners_accept_and_validate_jobs_cli(self) -> None:
+        bad_args = (["--jobs", "0"], ["-j", "0"], ["--jobs", "-2"], ["--jobs", "abc"])
+        for script in self.QUAL_SCRIPTS:
+            help_proc = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / script), "--help"],
+                cwd=ROOT,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(help_proc.returncode, 0, msg=help_proc.stderr)
+            self.assertIn("--jobs", help_proc.stdout)
+            self.assertIn("-j", help_proc.stdout)
+            for extra in bad_args:
+                with self.subTest(script=script, args=extra):
+                    proc = subprocess.run(
+                        [sys.executable, str(SCRIPTS_DIR / script), *extra],
+                        cwd=ROOT,
+                        text=True,
+                        capture_output=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertNotIn("Traceback", proc.stderr)
+                    self.assertIn("usage:", proc.stderr.lower())
+
+    def test_ci_workflow_and_makefile_qual_jobs_wiring(self) -> None:
+        ci_text = (ROOT / ".github" / "workflows" / "rustauto-ci.yml").read_text(encoding="utf-8")
+        qual_idx = ci_text.index("Run ISO 26262-8 Qualification Suites")
+        trace_idx = ci_text.index("scripts/verify-traceability.py", qual_idx)
+        qual_block = ci_text[qual_idx:trace_idx]
+        self.assertIn('make -j"$(nproc)"', qual_block)
+        self.assertIn("QUAL_JOBS=", qual_block)
+        for target in (
+            "test-qual-negative",
+            "test-fls-validation",
+            "test-clause12-audit",
+            "test-compiletest",
+            "test-core-alloc",
+            "test-abi-torture",
+            "test-rust-fuzz",
+            "test-qkit",
+        ):
+            self.assertIn(target, qual_block)
+
+        mk_text = (ROOT / "mk" / "test-rust.mk").read_text(encoding="utf-8")
+        self.assertIn("python3 scripts/test-qualification-negative.py $(QUAL_JOBS_FLAG)", mk_text)
+        self.assertIn("python3 scripts/test-fls-validation.py $(QUAL_JOBS_FLAG)", mk_text)
+        self.assertIn("python3 scripts/audit-target-libs.py $(QUAL_JOBS_FLAG)", mk_text)
+        self.assertIn("python3 scripts/run-compiletest.py $(QUAL_JOBS_FLAG)", mk_text)
+        self.assertIn("python3 scripts/test-core-alloc.py $(QUAL_JOBS_FLAG)", mk_text)
+        self.assertIn("python3 scripts/test-abi-torture.py $(QUAL_JOBS_FLAG)", mk_text)
+        self.assertIn("python3 scripts/rust-fuzz-qemu.py $(QUAL_WORKERS_FLAG)", mk_text)
+
+    def test_abi_torture_parallel_parity_and_c_object_cache(self) -> None:
+        import json
+        import tempfile
+
+        def _run_abi(jobs: int) -> tuple[int, dict, str, int, list[tuple[str, str, str]]]:
+            lock = threading.Lock()
+            active = 0
+            peak = 0
+            tc162_c_compiles: list[tuple[str, str, str]] = []
+
+            def fake_subproc_run(cmd: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+                nonlocal active, peak
+                if cmd[0].endswith("abi_host_bin"):
+                    return subprocess.CompletedProcess(cmd, 0, "deadbeef\n", "")
+                if cmd[0] == "host-cc" or cmd[0] == "host-rustc":
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                try:
+                    time.sleep(0.015)
+                    if cmd[0] == "/mock/clang":
+                        triple = next(a.split("=", 1)[1] for a in cmd if a.startswith("--target="))
+                        cpu = next(a.split("=", 1)[1] for a in cmd if a.startswith("-mcpu="))
+                        opt = next(a for a in cmd if a.startswith("-O"))
+                        if cpu == "tc37x":
+                            with lock:
+                                tc162_c_compiles.append((triple, cpu, opt))
+                        out_path = Path(cmd[cmd.index("-o") + 1])
+                        out_path.write_bytes(b"\x7fELF")
+                    elif cmd[0] == "/mock/rustc":
+                        out_path = Path(cmd[cmd.index("-o") + 1])
+                        out_path.write_bytes(b"\x7fELF")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                finally:
+                    with lock:
+                        active -= 1
+
+            fake_cdiff = types.SimpleNamespace(
+                find_qemu_rh850=lambda: None,
+                run_qemu_tricore=lambda _elf, _pc: 0xDEADBEEF,
+            )
+
+            with tempfile.TemporaryDirectory(prefix="rustauto-abi-unit-") as td:
+                tdir = Path(td)
+                for name in ("tricore_start_qemu.o", "tricore_tc4xx_start_ram.o", "rh850_start.o"):
+                    (tdir / name).write_bytes(b"\x7fELF")
+                report_path = tdir / "abi_report.json"
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                real_is_file = Path.is_file
+
+                def fake_is_file(self_p: Path) -> bool:
+                    if self_p.name in ("tricore_start_qemu.o", "tricore_tc4xx_start_ram.o", "rh850_start.o"):
+                        return True
+                    return real_is_file(self_p)
+
+                def fake_eflags(elf_str: str) -> int:
+                    return test_abi_torture.TC18_EFLAGS if "tc18" in elf_str else test_abi_torture.RH850_EFLAGS
+
+                with (
+                    mock.patch.object(
+                        cli_util,
+                        "find_binary",
+                        side_effect=lambda name, *_a, **kw: (
+                            Path("host-cc")
+                            if kw.get("env_var") == "HOST_CC"
+                            else Path("host-rustc")
+                            if kw.get("env_var") == "RUSTC"
+                            else Path(f"/mock/{name}")
+                        ),
+                    ),
+                    mock.patch.object(cli_util, "find_sysroot", return_value=tdir),
+                    mock.patch.object(test_abi_torture, "find_qemu_rh850", return_value=None),
+                    mock.patch.object(test_abi_torture, "run_qemu_tricore", return_value=0xDEADBEEF),
+                    mock.patch.object(cli_util, "verify_dwarf", return_value=None),
+                    mock.patch.object(test_abi_torture, "find_symbol", return_value=0x80000004),
+                    mock.patch.object(test_abi_torture, "read_elf32_flags", side_effect=fake_eflags),
+                    mock.patch.object(cli_util, "require_tools", return_value=None),
+                    mock.patch.object(cli_util, "resolve_dwarfdump", return_value="llvm-dwarfdump"),
+                    mock.patch.object(Path, "is_file", fake_is_file),
+                    mock.patch.object(test_abi_torture.subprocess, "run", side_effect=fake_subproc_run),
+                    contextlib.redirect_stdout(stdout),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    rc = test_abi_torture.main(["--jobs", str(jobs), "--json", str(report_path)])
+                doc = json.loads(report_path.read_text(encoding="utf-8"))
+                return rc, doc, stdout.getvalue(), peak, tc162_c_compiles
+
+        rc_s, doc_s, out_s, peak_s, tc_c_s = _run_abi(1)
+        rc_p, doc_p, out_p, peak_p, tc_c_p = _run_abi(4)
+        self.assertEqual(rc_s, 0)
+        self.assertEqual(rc_p, 0)
+        self.assertEqual(doc_p, doc_s)
+        self.assertEqual(out_p, out_s)
+        self.assertEqual(peak_s, 1)
+        self.assertGreater(peak_p, 1)
+        # 5 TriCore TC1.6.2 pairs ((0,0),(2,2),(z,z),(0,2),(2,z)) -> only 3 C object compiles.
+        self.assertEqual(len(tc_c_s), 3)
+        self.assertEqual(len(tc_c_p), 3)
+
+    def test_core_alloc_parallel_matches_serial(self) -> None:
+        import json
+        import tempfile
+
+        def _run_core(jobs: int) -> tuple[int, dict, str, int]:
+            lock = threading.Lock()
+            active = 0
+            peak = 0
+
+            def fake_subproc_run(cmd: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+                nonlocal active, peak
+                if cmd[0].endswith("host_core_alloc"):
+                    return subprocess.CompletedProcess(cmd, 0, "[PASS] t1\nRESULT=0xA0000018\n", "")
+                if cmd[0].endswith("neg_host"):
+                    return subprocess.CompletedProcess(cmd, 1, "RESULT=0xE0010001\n", "")
+                if cmd[0] == "host-rustc" and "neg_harness.rs" not in cmd[-3]:
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                try:
+                    time.sleep(0.015)
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                finally:
+                    with lock:
+                        active -= 1
+
+            def fake_qemu(elf: str, _pc: int) -> int:
+                return 0xE0010001 if "neg_harness" in elf else 0xA0000018
+
+            fake_cdiff = types.SimpleNamespace(
+                find_qemu_rh850=lambda: None,
+                run_qemu_tricore=fake_qemu,
+            )
+
+            with tempfile.TemporaryDirectory(prefix="rustauto-core-unit-") as td:
+                tdir = Path(td)
+                report_path = tdir / "core_alloc.json"
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                real_is_file = Path.is_file
+
+                def fake_is_file(self_p: Path) -> bool:
+                    if self_p.name in ("tricore_start_qemu.o", "tricore_tc4xx_start_ram.o", "rh850_start.o"):
+                        return True
+                    return real_is_file(self_p)
+
+                def fake_eflags(elf_str: str) -> int:
+                    return test_core_alloc.TC18_EFLAGS if "tc18" in elf_str else test_core_alloc.RH850_EFLAGS
+
+                with (
+                    mock.patch.object(cli_util, "find_rustc", return_value=Path("/mock/rustc")),
+                    mock.patch.object(cli_util, "find_host_rustc", return_value="host-rustc"),
+                    mock.patch.object(cli_util, "find_sysroot", return_value=tdir),
+                    mock.patch.object(test_core_alloc, "find_qemu_rh850", return_value=None),
+                    mock.patch.object(test_core_alloc, "run_qemu_tricore", side_effect=fake_qemu),
+                    mock.patch.object(cli_util, "verify_dwarf", return_value=None),
+                    mock.patch.object(test_core_alloc, "find_symbol", return_value=0x80000004),
+                    mock.patch.object(test_core_alloc, "read_elf32_flags", side_effect=fake_eflags),
+                    mock.patch.object(cli_util, "require_tools", return_value=None),
+                    mock.patch.object(cli_util, "resolve_dwarfdump", return_value="llvm-dwarfdump"),
+                    mock.patch.object(Path, "is_file", fake_is_file),
+                    mock.patch.object(test_core_alloc.subprocess, "run", side_effect=fake_subproc_run),
+                    contextlib.redirect_stdout(stdout),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    rc = test_core_alloc.main(["--jobs", str(jobs), "--json", str(report_path)])
+                doc = json.loads(report_path.read_text(encoding="utf-8"))
+                return rc, doc, stdout.getvalue(), peak
+
+        rc_s, doc_s, out_s, peak_s = _run_core(1)
+        rc_p, doc_p, out_p, peak_p = _run_core(4)
+        self.assertEqual(rc_s, 0)
+        self.assertEqual(rc_p, 0)
+        self.assertEqual(doc_p, doc_s)
+        self.assertEqual(out_p, out_s)
+        self.assertEqual(peak_s, 1)
+        self.assertGreater(peak_p, 1)
+
+    def test_audit_target_libs_parallel_matches_serial(self) -> None:
+        import tempfile
+
+        def _run_c12(jobs: int) -> tuple[int, dict, str, int]:
+            lock = threading.Lock()
+            active = 0
+            peak = 0
+
+            def fake_run_cmd(cmd: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+                nonlocal active, peak
+                if cmd[0].endswith("val_cb_host"):
+                    return subprocess.CompletedProcess(cmd, 0, "424242\n", "")
+                if cmd[0] == "host-rustc":
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if "--defined-only" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, "00000000 T __adddf3\n", "")
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                try:
+                    time.sleep(0.015)
+                    if cmd[0] == "/mock/llvm-nm":
+                        if "tc162" in cmd[-1]:
+                            return subprocess.CompletedProcess(cmd, 0, "00000000 T rust_main\n00000100 T __adddf3\n", "")
+                        return subprocess.CompletedProcess(cmd, 0, "00000000 T rust_main\n00000100 T __udivdi3\n", "")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                finally:
+                    with lock:
+                        active -= 1
+
+            fake_qemu = types.SimpleNamespace(
+                run_qemu_tricore=lambda _elf, _pc, timeout_s=15.0: 424242,
+            )
+
+            with tempfile.TemporaryDirectory(prefix="rustauto-c12-unit-") as td:
+                tdir = Path(td)
+                json_out = tdir / "c12.json"
+                md_out = tdir / "c12.md"
+                with (
+                    mock.patch.object(cli_util, "require_tools", return_value=None),
+                    mock.patch.object(cli_util, "resolve_dwarfdump", return_value="llvm-dwarfdump"),
+                    mock.patch.object(
+                        cli_util,
+                        "find_binary",
+                        side_effect=lambda name, *_a, **kw: (
+                            Path("host-cc")
+                            if kw.get("env_var") == "HOST_CC"
+                            else Path("host-rustc")
+                            if kw.get("env_var") == "RUSTC"
+                            else Path(f"/mock/{name}")
+                        ),
+                    ),
+                    mock.patch.object(cli_util, "find_sysroot", return_value=tdir),
+                    mock.patch.object(audit_target_libs, "run_qemu_tricore", return_value=424242),
+                    mock.patch.object(audit_target_libs, "_run_cmd", side_effect=fake_run_cmd),
+                    mock.patch.object(audit_target_libs, "find_symbol", return_value=0x80000004),
+                    mock.patch.object(audit_target_libs, "read_elf32_flags", return_value=audit_target_libs.TC18_EFLAGS),
+                    mock.patch.dict(os.environ, {"RUSTC": "host-rustc"}, clear=False),
+                ):
+                    rc, report = audit_target_libs.run_audit(json_out, md_out, jobs=jobs)
+                return rc, report, md_out.read_text(encoding="utf-8"), peak
+
+        rc_s, rep_s, md_s, peak_s = _run_c12(1)
+        rc_p, rep_p, md_p, peak_p = _run_c12(4)
+        self.assertEqual(rc_s, 0)
+        self.assertEqual(rc_p, 0)
+        self.assertEqual(rep_p, rep_s)
+        self.assertEqual(md_p, md_s)
+        self.assertEqual(peak_s, 1)
+        self.assertGreater(peak_p, 1)
+
+    def test_fls_validation_parallel_matches_serial(self) -> None:
+        import tempfile
+
+        def _run_fls(jobs: int) -> tuple[int, dict, int]:
+            lock = threading.Lock()
+            active = 0
+            peak = 0
+
+            def fake_compile(**kwargs) -> subprocess.CompletedProcess[str]:
+                nonlocal active, peak
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                try:
+                    time.sleep(0.015)
+                    kwargs["out_elf"].write_bytes(b"\x7fELF")
+                    return subprocess.CompletedProcess(["rustc"], 0, "", "")
+                finally:
+                    with lock:
+                        active -= 1
+
+            def fake_run_cmd(cmd: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+                if cmd[0].endswith("val_fls_host"):
+                    return subprocess.CompletedProcess(cmd, 0, "123456\n", "")
+                if cmd[0] == "/mock/llvm-nm":
+                    return subprocess.CompletedProcess(cmd, 0, "__stack_chk_guard\n__stack_chk_fail\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            def fake_qemu_tc(elf: str, _pc: int, timeout_s: float = 15.0) -> int:
+                if "panic_overflow" in elf:
+                    return 0xDEAD_AB01
+                if "panic_bounds" in elf:
+                    return 0xDEAD_AB02
+                if "canary" in elf:
+                    return 0xCAFE_5599
+                return 123456
+
+            fake_qemu = types.SimpleNamespace(
+                find_qemu_rh850=lambda: None,
+                run_qemu_tricore=fake_qemu_tc,
+            )
+
+            with tempfile.TemporaryDirectory(prefix="rustauto-fls-unit-") as td:
+                tdir = Path(td)
+                json_out = tdir / "fls.json"
+                with (
+                    mock.patch.object(cli_util, "require_tools", return_value=None),
+                    mock.patch.object(cli_util, "resolve_dwarfdump", return_value="llvm-dwarfdump"),
+                    mock.patch.object(cli_util, "find_rustc", return_value=Path("/mock/rustc")),
+                    mock.patch.object(cli_util, "find_host_rustc", return_value="host-rustc"),
+                    mock.patch.object(cli_util, "find_sysroot", return_value=tdir),
+                    mock.patch.object(cli_util, "find_binary", return_value=Path("/mock/llvm-nm")),
+                    mock.patch.object(test_fls_validation, "find_qemu_rh850", return_value=None),
+                    mock.patch.object(test_fls_validation, "run_qemu_tricore", side_effect=fake_qemu_tc),
+                    mock.patch.object(test_fls_validation, "_ensure_start_obj", side_effect=lambda p, *_a: p),
+                    mock.patch.object(test_fls_validation, "_compile_tricore_elf", side_effect=fake_compile),
+                    mock.patch.object(test_fls_validation, "_run_cmd", side_effect=fake_run_cmd),
+                    mock.patch.object(test_fls_validation, "find_symbol", return_value=0x80000004),
+                    mock.patch.object(test_fls_validation, "read_elf32_flags", return_value=test_fls_validation.TC18_EFLAGS),
+                ):
+                    rc, report = test_fls_validation.run_suite(
+                        prefix=None, opt_levels=["0", "2", "z"], json_out=json_out, jobs=jobs
+                    )
+                return rc, report, peak
+
+        rc_s, rep_s, peak_s = _run_fls(1)
+        rc_p, rep_p, peak_p = _run_fls(4)
+        self.assertEqual(rc_s, 0)
+        self.assertEqual(rc_p, 0)
+        self.assertEqual(rep_p, rep_s)
+        self.assertEqual(peak_s, 1)
+        self.assertGreater(peak_p, 1)
+
+    def test_qualification_negative_parallel_matches_serial(self) -> None:
+        import tempfile
+
+        def _run_neg(jobs: int) -> tuple[list, int]:
+            lock = threading.Lock()
+            active = 0
+            peak = 0
+
+            def fake_run(cmd: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+                nonlocal active, peak
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                try:
+                    time.sleep(0.008)
+                    return subprocess.CompletedProcess(cmd, 1, "", "rejected")
+                finally:
+                    with lock:
+                        active -= 1
+
+            with tempfile.TemporaryDirectory(prefix="rustauto-neg-unit-") as td:
+                tdir = Path(td)
+                bins = {
+                    "rustauto-safety-check": tdir / "safety",
+                    "rustauto-stack-analyzer": tdir / "stack",
+                    "cargo-rustauto-cov": tdir / "cov",
+                }
+                with mock.patch.object(cli_util, "run_captured", side_effect=fake_run):
+                    res = test_qual_negative.run_host_cases(bins, tdir, jobs=jobs)
+                return res, peak
+
+        res_s, peak_s = _run_neg(1)
+        res_p, peak_p = _run_neg(4)
+        self.assertEqual(res_p, res_s)
+        self.assertEqual(peak_s, 1)
+        self.assertGreater(peak_p, 1)
+
+    def test_c_object_cache_propagates_owner_exception_to_waiters(self) -> None:
+        import tempfile
+
+        started = threading.Event()
+
+        def failing_compile(_obj: Path, _tri: str, _cpu: str, _opt: str, _extra: tuple[str, ...]):
+            started.set()
+            time.sleep(0.03)
+            raise RuntimeError("boom-compile-error")
+
+        with tempfile.TemporaryDirectory(prefix="rustauto-cobj-err-") as td:
+            cache = test_abi_torture.CObjectCache(Path(td), failing_compile)
+            errs: list[BaseException] = []
+            lock = threading.Lock()
+
+            def worker() -> None:
+                try:
+                    cache.get_or_compile("tricore-unknown-none-eabi", "tc37x", "2")
+                except BaseException as exc:
+                    with lock:
+                        errs.append(exc)
+
+            t1 = threading.Thread(target=worker)
+            t2 = threading.Thread(target=worker)
+            t1.start()
+            started.wait(timeout=2.0)
+            t2.start()
+            t1.join(timeout=2.0)
+            t2.join(timeout=2.0)
+
+            self.assertEqual(len(errs), 2)
+            for exc in errs:
+                self.assertIsInstance(exc, RuntimeError)
+                self.assertIn("boom-compile-error", str(exc))
+            # Subsequent lookup also re-raises the original error instead of KeyError.
+            with self.assertRaises(RuntimeError) as ctx:
+                cache.get_or_compile("tricore-unknown-none-eabi", "tc37x", "2")
+            self.assertIn("boom-compile-error", str(ctx.exception))
 
 
 if __name__ == "__main__":
