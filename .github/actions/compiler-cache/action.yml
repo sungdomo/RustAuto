@@ -32,6 +32,7 @@ runs:
           echo "key=${CACHE_KEY}"
           echo "path<<EOF"
           printf '%s\n' \
+            'build/llvm-rustc/bin/opt' \
             'build/llvm-rustc/bin/llc' \
             'build/llvm-rustc/bin/lld' \
             'build/llvm-rustc/bin/clang*' \
