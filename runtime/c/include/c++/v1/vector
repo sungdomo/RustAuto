@@ -2,6 +2,7 @@
 #define _RUSTAUTO_CXX_VECTOR
 
 #include <cstddef>
+#include <cstring>
 #include <exception>
 #include <initializer_list>
 #include <iterator>
@@ -38,23 +39,54 @@ class vector {
 
   void reallocate(size_t new_cap) {
     T *new_data = alloc_raw(new_cap);
-    size_t i = 0u;
+    if constexpr (is_trivially_copyable_v<T>) {
+      if (size_ > 0u)
+        std::memcpy(static_cast<void *>(new_data), static_cast<const void *>(data_),
+                    size_ * sizeof(T));
+    } else {
+      size_t i = 0u;
 #ifdef __cpp_exceptions
-    try {
+      try {
 #endif
-      for (; i < size_; ++i)
-        ::new (static_cast<void *>(new_data + i)) T(std::move(data_[i]));
+        for (; i < size_; ++i)
+          ::new (static_cast<void *>(new_data + i)) T(std::move(data_[i]));
 #ifdef __cpp_exceptions
-    } catch (...) {
-      destroy_range(new_data, new_data + i);
-      free_raw(new_data);
-      throw;
+      } catch (...) {
+        destroy_range(new_data, new_data + i);
+        free_raw(new_data);
+        throw;
+      }
+#endif
+      destroy_range(data_, data_ + size_);
     }
-#endif
-    destroy_range(data_, data_ + size_);
     free_raw(data_);
     data_ = new_data;
     cap_ = new_cap;
+  }
+
+  template <typename It>
+  auto construct_range(It first, It last, int) -> decltype(static_cast<void>(last - first)) {
+    auto diff = last - first;
+    if (diff <= 0)
+      return;
+    size_t n = static_cast<size_t>(diff);
+    if constexpr (is_trivially_copyable_v<T> &&
+                  (is_same_v<It, T *> || is_same_v<It, const T *>)) {
+      data_ = alloc_raw(n);
+      cap_ = n;
+      std::memcpy(static_cast<void *>(data_), static_cast<const void *>(first), n * sizeof(T));
+      size_ = n;
+    } else {
+      reserve(n);
+      for (; first != last; ++first)
+        push_back(*first);
+    }
+  }
+
+  template <typename It>
+  void construct_range(It first, It last, long) {
+    for (; first != last; ++first)
+      push_back(*first);
   }
 
   void grow_for(size_t needed) {
@@ -102,24 +134,80 @@ public:
   }
 
   vector(initializer_list<T> init) {
-    reserve(init.size());
-    for (const T &v : init)
-      push_back(v);
+    size_t n = init.size();
+    if (n > 0u) {
+      data_ = alloc_raw(n);
+      cap_ = n;
+      if constexpr (is_trivially_copyable_v<T>) {
+        std::memcpy(static_cast<void *>(data_), static_cast<const void *>(init.begin()),
+                    n * sizeof(T));
+        size_ = n;
+      } else {
+#ifdef __cpp_exceptions
+        try {
+#endif
+          for (const T *p = init.begin(); p != init.end(); ++p) {
+            ::new (static_cast<void *>(data_ + size_)) T(*p);
+            ++size_;
+          }
+#ifdef __cpp_exceptions
+        } catch (...) {
+          destroy_range(data_, data_ + size_);
+          free_raw(data_);
+          data_ = nullptr;
+          size_ = 0u;
+          cap_ = 0u;
+          throw;
+        }
+#endif
+      }
+    }
   }
 
   template <typename InputIt, typename = enable_if_t<!is_integral_v<InputIt>>>
   vector(InputIt first, InputIt last) {
-    for (; first != last; ++first)
-      push_back(*first);
+#ifdef __cpp_exceptions
+    try {
+#endif
+      construct_range(first, last, 0);
+#ifdef __cpp_exceptions
+    } catch (...) {
+      destroy_range(data_, data_ + size_);
+      free_raw(data_);
+      data_ = nullptr;
+      size_ = 0u;
+      cap_ = 0u;
+      throw;
+    }
+#endif
   }
 
   vector(const vector &other) {
     if (other.size_ > 0u) {
       data_ = alloc_raw(other.size_);
       cap_ = other.size_;
-      for (size_t i = 0u; i < other.size_; ++i) {
-        ::new (static_cast<void *>(data_ + i)) T(other.data_[i]);
-        ++size_;
+      if constexpr (is_trivially_copyable_v<T>) {
+        std::memcpy(static_cast<void *>(data_), static_cast<const void *>(other.data_),
+                    other.size_ * sizeof(T));
+        size_ = other.size_;
+      } else {
+#ifdef __cpp_exceptions
+        try {
+#endif
+          for (size_t i = 0u; i < other.size_; ++i) {
+            ::new (static_cast<void *>(data_ + i)) T(other.data_[i]);
+            ++size_;
+          }
+#ifdef __cpp_exceptions
+        } catch (...) {
+          destroy_range(data_, data_ + size_);
+          free_raw(data_);
+          data_ = nullptr;
+          size_ = 0u;
+          cap_ = 0u;
+          throw;
+        }
+#endif
       }
     }
   }
@@ -138,8 +226,30 @@ public:
 
   vector &operator=(const vector &other) {
     if (this != &other) {
-      vector tmp(other);
-      swap(tmp);
+      if (other.size_ <= cap_) {
+        if constexpr (is_trivially_copyable_v<T>) {
+          if (other.size_ > 0u)
+            std::memcpy(static_cast<void *>(data_), static_cast<const void *>(other.data_),
+                        other.size_ * sizeof(T));
+          size_ = other.size_;
+        } else {
+          size_t common = size_ < other.size_ ? size_ : other.size_;
+          for (size_t i = 0u; i < common; ++i)
+            data_[i] = other.data_[i];
+          if (other.size_ > size_) {
+            for (size_t i = size_; i < other.size_; ++i) {
+              ::new (static_cast<void *>(data_ + i)) T(other.data_[i]);
+              ++size_;
+            }
+          } else if (other.size_ < size_) {
+            destroy_range(data_ + other.size_, data_ + size_);
+            size_ = other.size_;
+          }
+        }
+      } else {
+        vector tmp(other);
+        swap(tmp);
+      }
     }
     return *this;
   }
@@ -159,8 +269,32 @@ public:
   }
 
   vector &operator=(initializer_list<T> init) {
-    vector tmp(init);
-    swap(tmp);
+    size_t n = init.size();
+    if (n <= cap_) {
+      if constexpr (is_trivially_copyable_v<T>) {
+        if (n > 0u)
+          std::memcpy(static_cast<void *>(data_), static_cast<const void *>(init.begin()),
+                      n * sizeof(T));
+        size_ = n;
+      } else {
+        const T *src = init.begin();
+        size_t common = size_ < n ? size_ : n;
+        for (size_t i = 0u; i < common; ++i)
+          data_[i] = src[i];
+        if (n > size_) {
+          for (size_t i = size_; i < n; ++i) {
+            ::new (static_cast<void *>(data_ + i)) T(src[i]);
+            ++size_;
+          }
+        } else if (n < size_) {
+          destroy_range(data_ + n, data_ + size_);
+          size_ = n;
+        }
+      }
+    } else {
+      vector tmp(init);
+      swap(tmp);
+    }
     return *this;
   }
 
@@ -288,19 +422,37 @@ public:
     }
     T val(std::forward<Args>(args)...);
     grow_for(size_ + 1u);
-    ::new (static_cast<void *>(data_ + size_)) T(std::move(data_[size_ - 1u]));
-    for (size_t i = size_ - 1u; i > idx; --i)
-      data_[i] = std::move(data_[i - 1u]);
-    data_[idx] = std::move(val);
+    if constexpr (is_trivially_copyable_v<T>) {
+      size_t tail = size_ - idx;
+      if (tail > 0u)
+        std::memmove(static_cast<void *>(data_ + idx + 1u),
+                     static_cast<const void *>(data_ + idx),
+                     tail * sizeof(T));
+      data_[idx] = std::move(val);
+    } else {
+      ::new (static_cast<void *>(data_ + size_)) T(std::move(data_[size_ - 1u]));
+      for (size_t i = size_ - 1u; i > idx; --i)
+        data_[i] = std::move(data_[i - 1u]);
+      data_[idx] = std::move(val);
+    }
     ++size_;
     return data_ + idx;
   }
 
   iterator erase(const_iterator pos) {
     size_t idx = static_cast<size_t>(pos - data_);
-    for (size_t i = idx; i + 1u < size_; ++i)
-      data_[i] = std::move(data_[i + 1u]);
-    pop_back();
+    if constexpr (is_trivially_copyable_v<T>) {
+      size_t tail = size_ - idx - 1u;
+      if (tail > 0u)
+        std::memmove(static_cast<void *>(data_ + idx),
+                     static_cast<const void *>(data_ + idx + 1u),
+                     tail * sizeof(T));
+      --size_;
+    } else {
+      for (size_t i = idx; i + 1u < size_; ++i)
+        data_[i] = std::move(data_[i + 1u]);
+      pop_back();
+    }
     return data_ + idx;
   }
 
@@ -309,10 +461,19 @@ public:
     size_t count = static_cast<size_t>(last - first);
     if (count == 0u)
       return data_ + idx;
-    for (size_t i = idx; i + count < size_; ++i)
-      data_[i] = std::move(data_[i + count]);
-    destroy_range(data_ + (size_ - count), data_ + size_);
-    size_ -= count;
+    if constexpr (is_trivially_copyable_v<T>) {
+      size_t tail = size_ - (idx + count);
+      if (tail > 0u)
+        std::memmove(static_cast<void *>(data_ + idx),
+                     static_cast<const void *>(data_ + idx + count),
+                     tail * sizeof(T));
+      size_ -= count;
+    } else {
+      for (size_t i = idx; i + count < size_; ++i)
+        data_[i] = std::move(data_[i + count]);
+      destroy_range(data_ + (size_ - count), data_ + size_);
+      size_ -= count;
+    }
     return data_ + idx;
   }
 

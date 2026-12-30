@@ -1040,6 +1040,418 @@ static int check_string_sso_and_fast_paths() {
   return 0;
 }
 
+struct TrackedObj {
+  int val;
+  static inline size_t copies = 0u;
+  static inline size_t moves = 0u;
+  static inline size_t live = 0u;
+
+  explicit TrackedObj(int v = 0) : val(v) { ++live; }
+  TrackedObj(const TrackedObj &o) : val(o.val) {
+    ++copies;
+    ++live;
+  }
+  TrackedObj(TrackedObj &&o) noexcept : val(o.val) {
+    o.val = -1;
+    ++moves;
+    ++live;
+  }
+  TrackedObj &operator=(const TrackedObj &o) {
+    val = o.val;
+    ++copies;
+    return *this;
+  }
+  TrackedObj &operator=(TrackedObj &&o) noexcept {
+    val = o.val;
+    o.val = -1;
+    ++moves;
+    return *this;
+  }
+  ~TrackedObj() { --live; }
+};
+
+#ifdef __cpp_exceptions
+struct ThrowOnCopy {
+  int val;
+  static inline size_t countdown = 0u;
+  static inline size_t live = 0u;
+
+  explicit ThrowOnCopy(int v = 0) : val(v) { ++live; }
+  ThrowOnCopy(const ThrowOnCopy &o) : val(o.val) {
+    if (countdown > 0u) {
+      --countdown;
+      if (countdown == 0u)
+        throw std::out_of_range("boom");
+    }
+    ++live;
+  }
+  ThrowOnCopy(ThrowOnCopy &&o) noexcept : val(o.val) { ++live; }
+  ThrowOnCopy &operator=(const ThrowOnCopy &o) {
+    if (countdown > 0u) {
+      --countdown;
+      if (countdown == 0u)
+        throw std::out_of_range("boom");
+    }
+    val = o.val;
+    return *this;
+  }
+  ThrowOnCopy &operator=(ThrowOnCopy &&o) noexcept {
+    val = o.val;
+    return *this;
+  }
+  ~ThrowOnCopy() { --live; }
+};
+#endif
+
+static int check_vector_deque_perf_and_edge_cases() {
+  /* 1. vector: 0 allocs on capacity-reusing copy & initializer_list assignment (trivial) */
+  {
+    std::vector<int> src = {10, 20, 30, 40, 50};
+    std::vector<int> dst;
+    dst.reserve(16u);
+    dst.push_back(1);
+    dst.push_back(2);
+
+    size_t news0 = g_new_count;
+    size_t dels0 = g_delete_count;
+    dst = src;
+    if (g_new_count != news0 || g_delete_count != dels0)
+      return 210;
+    if (dst.size() != 5u || dst.capacity() != 16u || dst[0] != 10 || dst[4] != 50)
+      return 211;
+
+    /* Shrink within capacity */
+    dst = {7, 8};
+    if (g_new_count != news0 || g_delete_count != dels0)
+      return 212;
+    if (dst.size() != 2u || dst[0] != 7 || dst[1] != 8)
+      return 213;
+
+    /* Assign empty initializer_list & empty vector without allocating */
+    dst = {};
+    if (g_new_count != news0 || g_delete_count != dels0 || !dst.empty())
+      return 214;
+    std::vector<int> empty_v;
+    dst = empty_v;
+    if (g_new_count != news0 || g_delete_count != dels0 || !dst.empty())
+      return 215;
+
+    /* Grow within existing capacity via initializer_list */
+    dst = {1, 2, 3, 4, 5, 6, 7, 8};
+    if (g_new_count != news0 || g_delete_count != dels0 || dst.size() != 8u || dst[7] != 8)
+      return 216;
+
+    /* Self-assignment must be a no-op with 0 allocations */
+    std::vector<int> &self_ref = dst;
+    dst = self_ref;
+    if (g_new_count != news0 || g_delete_count != dels0 || dst.size() != 8u || dst[0] != 1)
+      return 217;
+  }
+
+  /* 2. vector: 0 allocs on capacity-reusing assignment for non-trivial type */
+  {
+    TrackedObj::live = 0u;
+    {
+      std::vector<TrackedObj> src;
+      for (int i = 0; i < 6; ++i)
+        src.emplace_back(i * 10);
+      std::vector<TrackedObj> dst;
+      dst.reserve(10u);
+      dst.emplace_back(1);
+      dst.emplace_back(2);
+
+      size_t news0 = g_new_count;
+      size_t dels0 = g_delete_count;
+      dst = src;
+      if (g_new_count != news0 || g_delete_count != dels0 || dst.size() != 6u || dst[5].val != 50)
+        return 218;
+
+      /* Shrink within capacity */
+      std::vector<TrackedObj> small;
+      small.emplace_back(99);
+      news0 = g_new_count;
+      dels0 = g_delete_count;
+      dst = small;
+      if (g_new_count != news0 || g_delete_count != dels0 || dst.size() != 1u || dst[0].val != 99)
+        return 219;
+
+      /* Assign initializer_list within capacity */
+      dst = {TrackedObj(3), TrackedObj(4), TrackedObj(5)};
+      if (g_new_count != news0 || g_delete_count != dels0 || dst.size() != 3u || dst[2].val != 5)
+        return 220;
+    }
+    if (TrackedObj::live != 0u)
+      return 221;
+  }
+
+  /* 3. vector: single allocation on range ctor for pointers and random-access iterators,
+        0 allocations for empty range, and SFINAE fallback for list/set iterators */
+  {
+    int arr[64];
+    for (int i = 0; i < 64; ++i)
+      arr[i] = i + 1;
+
+    size_t news0 = g_new_count;
+    std::vector<int> v_ptr(arr, arr + 64);
+    if (g_new_count - news0 != 1u || v_ptr.size() != 64u || v_ptr[0] != 1 || v_ptr[63] != 64)
+      return 222;
+
+    const int *cptr = arr;
+    news0 = g_new_count;
+    std::vector<int> v_cptr(cptr, cptr + 64);
+    if (g_new_count - news0 != 1u || v_cptr.size() != 64u || v_cptr[63] != 64)
+      return 223;
+
+    news0 = g_new_count;
+    std::vector<int> v_empty(cptr, cptr);
+    if (g_new_count != news0 || !v_empty.empty())
+      return 224;
+
+    /* Random-access iterator (deque::iterator) -> single allocation */
+    std::deque<int> dq;
+    for (int i = 0; i < 40; ++i)
+      dq.push_back(i * 2);
+    news0 = g_new_count;
+    std::vector<int> v_dq(dq.begin(), dq.end());
+    if (g_new_count - news0 != 1u || v_dq.size() != 40u || v_dq[0] != 0 || v_dq[39] != 78)
+      return 225;
+
+    /* Non-random-access iterators (list and set) -> SFINAE fallback */
+    std::list<int> lst = {5, 10, 15, 20};
+    std::vector<int> v_lst(lst.begin(), lst.end());
+    if (v_lst.size() != 4u || v_lst[0] != 5 || v_lst[3] != 20)
+      return 226;
+
+    std::set<int> st = {30, 10, 20};
+    std::vector<int> v_st(st.begin(), st.end());
+    if (v_st.size() != 3u || v_st[0] != 10 || v_st[1] != 20 || v_st[2] != 30)
+      return 227;
+  }
+
+  /* 4. vector: emplace/erase memmove edge cases + self-aliasing (trivial & non-trivial) */
+  {
+    std::vector<int> v = {1, 2, 3, 4};
+    /* Self-aliasing insert & emplace triggering reallocation */
+    v.insert(v.begin(), v[3]);
+    if (v.size() != 5u || v[0] != 4 || v[1] != 1 || v[4] != 4)
+      return 228;
+    v.emplace(v.begin() + 2, v[0]);
+    if (v.size() != 6u || v[2] != 4 || v[3] != 2)
+      return 229;
+    /* Erase last element (tail == 0) */
+    auto it_end = v.erase(v.begin() + 5);
+    if (it_end != v.end() || v.size() != 5u)
+      return 230;
+    /* Erase empty range */
+    auto it_same = v.erase(v.begin() + 2, v.begin() + 2);
+    if (it_same != v.begin() + 2 || v.size() != 5u)
+      return 231;
+    /* Erase range to end (tail == 0) */
+    auto it_tail = v.erase(v.begin() + 3, v.end());
+    if (it_tail != v.end() || v.size() != 3u || v[0] != 4 || v[1] != 1 || v[2] != 4)
+      return 232;
+
+    /* Non-trivial emplace & erase */
+    TrackedObj::live = 0u;
+    {
+      std::vector<TrackedObj> nv;
+      nv.emplace_back(10);
+      nv.emplace_back(20);
+      nv.emplace_back(30);
+      nv.emplace(nv.begin() + 1, 15);
+      if (nv.size() != 4u || nv[1].val != 15 || nv[3].val != 30)
+        return 233;
+      nv.erase(nv.begin() + 1, nv.begin() + 3);
+      if (nv.size() != 2u || nv[0].val != 10 || nv[1].val != 30)
+        return 234;
+    }
+    if (TrackedObj::live != 0u)
+      return 235;
+  }
+
+  /* 5. deque: single allocation on initializer_list & copy ctor (wrapped & unwrapped),
+        0 allocs on empty copy and capacity-reusing assignment */
+  {
+    size_t news0 = g_new_count;
+    std::deque<int> dq_init = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    if (g_new_count - news0 != 1u || dq_init.size() != 12u || dq_init[0] != 1 || dq_init[11] != 12)
+      return 236;
+
+    /* Create a wrapped ring buffer (head_ != 0 and elements wrap around cap_) */
+    std::deque<int> wrapped;
+    for (int i = 0; i < 20; ++i)
+      wrapped.push_back(i);
+    for (int i = 0; i < 13; ++i)
+      wrapped.pop_front();
+    for (int i = 20; i < 42; ++i)
+      wrapped.push_back(i);
+    /* wrapped now has 29 elements: 13..41, wrapped across cap_=32 */
+    if (wrapped.size() != 29u || wrapped.front() != 13 || wrapped.back() != 41)
+      return 237;
+
+    news0 = g_new_count;
+    std::deque<int> dq_copy(wrapped);
+    if (g_new_count - news0 != 1u || dq_copy.size() != 29u)
+      return 238;
+    for (size_t i = 0u; i < 29u; ++i) {
+      if (dq_copy[i] != static_cast<int>(13u + i))
+        return 239;
+    }
+    /* Verify power-of-two bitmask invariant still holds on copied deque */
+    dq_copy.push_front(12);
+    dq_copy.push_back(42);
+    if (dq_copy.front() != 12 || dq_copy.back() != 42 || dq_copy.size() != 31u)
+      return 240;
+
+    /* Empty deque copy must allocate 0 times */
+    std::deque<int> empty_dq;
+    news0 = g_new_count;
+    std::deque<int> empty_copy(empty_dq);
+    if (g_new_count != news0 || !empty_copy.empty())
+      return 241;
+
+    /* Capacity-reusing deque::operator= must perform 0 allocations/frees */
+    news0 = g_new_count;
+    size_t dels0 = g_delete_count;
+    dq_copy = wrapped;
+    if (g_new_count != news0 || g_delete_count != dels0 || dq_copy.size() != 29u ||
+        dq_copy.front() != 13 || dq_copy.back() != 41)
+      return 242;
+
+    /* Self-assignment on deque */
+    std::deque<int> &dq_self = dq_copy;
+    dq_copy = dq_self;
+    if (g_new_count != news0 || g_delete_count != dels0 || dq_copy.size() != 29u)
+      return 243;
+
+    /* Assign empty deque within capacity */
+    dq_copy = empty_dq;
+    if (g_new_count != news0 || g_delete_count != dels0 || !dq_copy.empty())
+      return 244;
+  }
+
+  /* 6. deque: 0 extra moves on steady-state push/emplace & self-aliasing safety */
+  {
+    TrackedObj::live = 0u;
+    {
+      std::deque<TrackedObj> dq;
+      /* Fill to 8 (cap=8), then pop 4 so size_=4 < cap_=8 */
+      for (int i = 0; i < 8; ++i)
+        dq.emplace_back(i);
+      for (int i = 0; i < 4; ++i)
+        dq.pop_front();
+
+      /* Steady-state emplace_back & emplace_front: 0 copies, 0 moves */
+      TrackedObj::copies = 0u;
+      TrackedObj::moves = 0u;
+      dq.emplace_back(100);
+      dq.emplace_front(200);
+      if (TrackedObj::copies != 0u || TrackedObj::moves != 0u)
+        return 245;
+
+      /* Steady-state push_back(const T&) & push_front(const T&): 1 copy each, 0 moves */
+      TrackedObj lval(300);
+      TrackedObj::copies = 0u;
+      TrackedObj::moves = 0u;
+      dq.push_back(lval);
+      dq.push_front(lval);
+      if (TrackedObj::copies != 2u || TrackedObj::moves != 0u)
+        return 246;
+
+      /* Now size_ == 8 == cap_; pop 2 to make room for rvalue push test */
+      dq.pop_back();
+      dq.pop_front();
+      TrackedObj rval1(400);
+      TrackedObj rval2(500);
+      TrackedObj::copies = 0u;
+      TrackedObj::moves = 0u;
+      dq.push_back(std::move(rval1));
+      dq.push_front(std::move(rval2));
+      /* Exactly 1 move each (direct placement-new), no extra temporary move */
+      if (TrackedObj::copies != 0u || TrackedObj::moves != 2u)
+        return 247;
+
+      /* Self-aliasing on slow path (size_ == cap_ == 8 triggers reallocation) */
+      dq.push_back(dq.front());
+      if (dq.size() != 9u || dq.back().val != 500)
+        return 248;
+      /* Self-aliasing on fast path (size_ < cap_ == 16) */
+      dq.push_front(dq.back());
+      if (dq.size() != 10u || dq.front().val != 500)
+        return 249;
+
+      /* Non-trivial deque copy-assignment reusing capacity (grow & shrink) */
+      std::deque<TrackedObj> other;
+      for (int i = 0; i < 6; ++i)
+        other.emplace_back(i + 50);
+      size_t news0 = g_new_count;
+      size_t dels0 = g_delete_count;
+      dq = other;
+      if (g_new_count != news0 || g_delete_count != dels0 || dq.size() != 6u ||
+          dq.front().val != 50 || dq.back().val != 55)
+        return 250;
+
+      for (int i = 6; i < 12; ++i)
+        other.emplace_back(i + 50);
+      news0 = g_new_count;
+      dels0 = g_delete_count;
+      dq = other;
+      if (g_new_count != news0 || g_delete_count != dels0 || dq.size() != 12u ||
+          dq.front().val != 50 || dq.back().val != 61)
+        return 251;
+    }
+    if (TrackedObj::live != 0u)
+      return 252;
+  }
+
+#ifdef __cpp_exceptions
+  /* 7. Exception safety: throwing copy ctor during vector & deque ctors must not leak */
+  {
+    ThrowOnCopy::live = 0u;
+    ThrowOnCopy::countdown = 0u;
+    std::vector<ThrowOnCopy> vsrc;
+    for (int i = 0; i < 6; ++i)
+      vsrc.emplace_back(i);
+
+    size_t news_before = g_new_count;
+    size_t dels_before = g_delete_count;
+    bool caught = false;
+    ThrowOnCopy::countdown = 3u;
+    try {
+      std::vector<ThrowOnCopy> vbad(vsrc);
+      (void)vbad;
+    } catch (const std::out_of_range &) {
+      caught = true;
+    }
+    ThrowOnCopy::countdown = 0u;
+    if (!caught || (g_new_count - news_before) != (g_delete_count - dels_before) ||
+        ThrowOnCopy::live != 6u)
+      return 253;
+
+    std::deque<ThrowOnCopy> dsrc;
+    for (int i = 0; i < 6; ++i)
+      dsrc.emplace_back(i);
+
+    news_before = g_new_count;
+    dels_before = g_delete_count;
+    caught = false;
+    ThrowOnCopy::countdown = 4u;
+    try {
+      std::deque<ThrowOnCopy> dbad(dsrc);
+      (void)dbad;
+    } catch (const std::out_of_range &) {
+      caught = true;
+    }
+    ThrowOnCopy::countdown = 0u;
+    if (!caught || (g_new_count - news_before) != (g_delete_count - dels_before) ||
+        ThrowOnCopy::live != 12u)
+      return 254;
+  }
+#endif
+
+  return 0;
+}
+
 int main() {
   int rc = check_atomic();
   if (rc) return rc;
@@ -1058,6 +1470,8 @@ int main() {
   rc = check_batch2_edge_cases();
   if (rc) return rc;
   rc = check_string_sso_and_fast_paths();
+  if (rc) return rc;
+  rc = check_vector_deque_perf_and_edge_cases();
   if (rc) return rc;
   return 0;
 }

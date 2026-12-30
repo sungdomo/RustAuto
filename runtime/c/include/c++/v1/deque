@@ -2,6 +2,7 @@
 #define _RUSTAUTO_CXX_DEQUE
 
 #include <cstddef>
+#include <cstring>
 #include <exception>
 #include <initializer_list>
 #include <new>
@@ -21,27 +22,58 @@ class deque {
     return (head_ + logical) & (cap_ - 1u);
   }
 
+  static size_t next_pow2_cap(size_t needed) noexcept {
+    size_t cap = 8u;
+    while (cap < needed) {
+      if (cap > (static_cast<size_t>(-1) >> 1u))
+        return needed;
+      cap <<= 1u;
+    }
+    return cap;
+  }
+
+  static void copy_ring_trivial(T *dst, const deque &src) noexcept {
+    if (src.size_ == 0u)
+      return;
+    size_t first = src.cap_ - src.head_;
+    if (first > src.size_)
+      first = src.size_;
+    std::memcpy(static_cast<void *>(dst),
+                static_cast<const void *>(src.buf_ + src.head_),
+                first * sizeof(T));
+    size_t second = src.size_ - first;
+    if (second > 0u) {
+      std::memcpy(static_cast<void *>(dst + first),
+                  static_cast<const void *>(src.buf_),
+                  second * sizeof(T));
+    }
+  }
+
   void reallocate(size_t new_cap) {
     T *nb = static_cast<T *>(::operator new(new_cap * sizeof(T)));
-    size_t i = 0u;
+    if constexpr (is_trivially_copyable_v<T>) {
+      copy_ring_trivial(nb, *this);
+    } else {
+      size_t i = 0u;
 #ifdef __cpp_exceptions
-    try {
+      try {
 #endif
-      for (; i < size_; ++i)
-        ::new (static_cast<void *>(nb + i)) T(std::move(buf_[phys_idx(i)]));
+        for (; i < size_; ++i)
+          ::new (static_cast<void *>(nb + i)) T(std::move(buf_[phys_idx(i)]));
 #ifdef __cpp_exceptions
-    } catch (...) {
-      for (size_t j = i; j > 0u; --j) {
-        if constexpr (!is_trivially_destructible_v<T>)
-          nb[j - 1u].~T();
+      } catch (...) {
+        if constexpr (!is_trivially_destructible_v<T>) {
+          for (size_t j = i; j > 0u; --j)
+            nb[j - 1u].~T();
+        }
+        ::operator delete(nb);
+        throw;
       }
-      ::operator delete(nb);
-      throw;
-    }
 #endif
-    for (size_t j = 0u; j < size_; ++j) {
-      if constexpr (!is_trivially_destructible_v<T>)
-        buf_[phys_idx(j)].~T();
+      if constexpr (!is_trivially_destructible_v<T>) {
+        for (size_t j = 0u; j < size_; ++j)
+          buf_[phys_idx(j)].~T();
+      }
     }
     ::operator delete(buf_);
     buf_ = nb;
@@ -102,13 +134,67 @@ public:
   deque() noexcept = default;
 
   deque(initializer_list<T> init) {
-    for (const T &v : init)
-      push_back(v);
+    size_t n = init.size();
+    if (n > 0u) {
+      size_t new_cap = next_pow2_cap(n);
+      buf_ = static_cast<T *>(::operator new(new_cap * sizeof(T)));
+      cap_ = new_cap;
+      head_ = 0u;
+      if constexpr (is_trivially_copyable_v<T>) {
+        std::memcpy(static_cast<void *>(buf_),
+                    static_cast<const void *>(init.begin()),
+                    n * sizeof(T));
+        size_ = n;
+      } else {
+#ifdef __cpp_exceptions
+        try {
+#endif
+          for (const T *p = init.begin(); p != init.end(); ++p) {
+            ::new (static_cast<void *>(buf_ + size_)) T(*p);
+            ++size_;
+          }
+#ifdef __cpp_exceptions
+        } catch (...) {
+          clear();
+          ::operator delete(buf_);
+          buf_ = nullptr;
+          cap_ = 0u;
+          throw;
+        }
+#endif
+      }
+    }
   }
 
   deque(const deque &other) {
-    for (size_t i = 0u; i < other.size_; ++i)
-      push_back(other[i]);
+    size_t n = other.size_;
+    if (n > 0u) {
+      size_t new_cap = next_pow2_cap(n);
+      buf_ = static_cast<T *>(::operator new(new_cap * sizeof(T)));
+      cap_ = new_cap;
+      head_ = 0u;
+      if constexpr (is_trivially_copyable_v<T>) {
+        copy_ring_trivial(buf_, other);
+        size_ = n;
+      } else {
+#ifdef __cpp_exceptions
+        try {
+#endif
+          for (size_t i = 0u; i < n; ++i) {
+            ::new (static_cast<void *>(buf_ + size_)) T(other[i]);
+            ++size_;
+          }
+#ifdef __cpp_exceptions
+        } catch (...) {
+          clear();
+          ::operator delete(buf_);
+          buf_ = nullptr;
+          cap_ = 0u;
+          throw;
+        }
+#endif
+      }
+    }
   }
 
   deque(deque &&other) noexcept
@@ -126,8 +212,34 @@ public:
 
   deque &operator=(const deque &other) {
     if (this != &other) {
-      deque tmp(other);
-      swap(tmp);
+      if (other.size_ <= cap_) {
+        if constexpr (is_trivially_copyable_v<T>) {
+          copy_ring_trivial(buf_, other);
+          head_ = 0u;
+          size_ = other.size_;
+        } else {
+          size_t common = size_ < other.size_ ? size_ : other.size_;
+          for (size_t i = 0u; i < common; ++i)
+            (*this)[i] = other[i];
+          if (other.size_ > size_) {
+            for (size_t i = size_; i < other.size_; ++i) {
+              ::new (static_cast<void *>(buf_ + phys_idx(size_))) T(other[i]);
+              ++size_;
+            }
+          } else {
+            while (size_ > other.size_) {
+              --size_;
+              if constexpr (!is_trivially_destructible_v<T>)
+                buf_[phys_idx(size_)].~T();
+            }
+            if (size_ == 0u)
+              head_ = 0u;
+          }
+        }
+      } else {
+        deque tmp(other);
+        swap(tmp);
+      }
     }
     return *this;
   }
@@ -176,8 +288,8 @@ public:
   const_iterator end() const noexcept { return const_iterator(this, size_); }
 
   void clear() noexcept {
-    for (size_t i = 0u; i < size_; ++i) {
-      if constexpr (!is_trivially_destructible_v<T>)
+    if constexpr (!is_trivially_destructible_v<T>) {
+      for (size_t i = 0u; i < size_; ++i)
         buf_[phys_idx(i)].~T();
     }
     head_ = 0u;
@@ -185,51 +297,84 @@ public:
   }
 
   void push_back(const T &val) {
-    T copy(val);
-    ensure_space();
-    ::new (static_cast<void *>(buf_ + phys_idx(size_))) T(std::move(copy));
+    if (size_ == cap_) {
+      T copy(val);
+      ensure_space();
+      ::new (static_cast<void *>(buf_ + phys_idx(size_))) T(std::move(copy));
+    } else {
+      ::new (static_cast<void *>(buf_ + phys_idx(size_))) T(val);
+    }
     ++size_;
   }
 
   void push_back(T &&val) {
-    T moved(std::move(val));
-    ensure_space();
-    ::new (static_cast<void *>(buf_ + phys_idx(size_))) T(std::move(moved));
+    if (size_ == cap_) {
+      T moved(std::move(val));
+      ensure_space();
+      ::new (static_cast<void *>(buf_ + phys_idx(size_))) T(std::move(moved));
+    } else {
+      ::new (static_cast<void *>(buf_ + phys_idx(size_))) T(std::move(val));
+    }
     ++size_;
   }
 
   template <typename... Args>
   T &emplace_back(Args &&...args) {
-    T tmp(std::forward<Args>(args)...);
-    ensure_space();
-    size_t idx = phys_idx(size_);
-    T *slot = ::new (static_cast<void *>(buf_ + idx)) T(std::move(tmp));
+    if (size_ == cap_) {
+      T tmp(std::forward<Args>(args)...);
+      ensure_space();
+      T *slot = ::new (static_cast<void *>(buf_ + phys_idx(size_))) T(std::move(tmp));
+      ++size_;
+      return *slot;
+    }
+    T *slot = ::new (static_cast<void *>(buf_ + phys_idx(size_))) T(std::forward<Args>(args)...);
     ++size_;
     return *slot;
   }
 
   void push_front(const T &val) {
-    T copy(val);
-    ensure_space();
-    head_ = (head_ == 0u) ? (cap_ - 1u) : (head_ - 1u);
-    ::new (static_cast<void *>(buf_ + head_)) T(std::move(copy));
+    if (size_ == cap_) {
+      T copy(val);
+      ensure_space();
+      size_t new_head = (head_ == 0u) ? (cap_ - 1u) : (head_ - 1u);
+      ::new (static_cast<void *>(buf_ + new_head)) T(std::move(copy));
+      head_ = new_head;
+    } else {
+      size_t new_head = (head_ == 0u) ? (cap_ - 1u) : (head_ - 1u);
+      ::new (static_cast<void *>(buf_ + new_head)) T(val);
+      head_ = new_head;
+    }
     ++size_;
   }
 
   void push_front(T &&val) {
-    T moved(std::move(val));
-    ensure_space();
-    head_ = (head_ == 0u) ? (cap_ - 1u) : (head_ - 1u);
-    ::new (static_cast<void *>(buf_ + head_)) T(std::move(moved));
+    if (size_ == cap_) {
+      T moved(std::move(val));
+      ensure_space();
+      size_t new_head = (head_ == 0u) ? (cap_ - 1u) : (head_ - 1u);
+      ::new (static_cast<void *>(buf_ + new_head)) T(std::move(moved));
+      head_ = new_head;
+    } else {
+      size_t new_head = (head_ == 0u) ? (cap_ - 1u) : (head_ - 1u);
+      ::new (static_cast<void *>(buf_ + new_head)) T(std::move(val));
+      head_ = new_head;
+    }
     ++size_;
   }
 
   template <typename... Args>
   T &emplace_front(Args &&...args) {
-    T tmp(std::forward<Args>(args)...);
-    ensure_space();
+    if (size_ == cap_) {
+      T tmp(std::forward<Args>(args)...);
+      ensure_space();
+      size_t new_head = (head_ == 0u) ? (cap_ - 1u) : (head_ - 1u);
+      T *slot = ::new (static_cast<void *>(buf_ + new_head)) T(std::move(tmp));
+      head_ = new_head;
+      ++size_;
+      return *slot;
+    }
     size_t new_head = (head_ == 0u) ? (cap_ - 1u) : (head_ - 1u);
-    T *slot = ::new (static_cast<void *>(buf_ + new_head)) T(std::move(tmp));
+    T *slot = ::new (static_cast<void *>(buf_ + new_head)) T(std::forward<Args>(args)...);
     head_ = new_head;
     ++size_;
     return *slot;
