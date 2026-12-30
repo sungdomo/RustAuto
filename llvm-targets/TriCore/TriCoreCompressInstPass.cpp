@@ -37,12 +37,13 @@ public:
   bool runOnMachineFunction(MachineFunction &MF) override {
     const TriCoreInstrInfo *TII =
         static_cast<const TriCoreInstrInfo *>(MF.getSubtarget().getInstrInfo());
+    const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();
     bool Changed = false;
 
     for (MachineBasicBlock &MBB : MF) {
       for (auto MI = MBB.begin(), E = MBB.end(); MI != E;) {
         MachineInstr &Inst = *MI++;
-        if (compressInstruction(MBB, Inst, TII))
+        if (compressInstruction(MBB, Inst, TII, TRI))
           Changed = true;
       }
     }
@@ -139,7 +140,8 @@ private:
   }
 
   bool compressInstruction(MachineBasicBlock &MBB, MachineInstr &MI,
-                           const TriCoreInstrInfo *TII) const {
+                           const TriCoreInstrInfo *TII,
+                           const TargetRegisterInfo *TRI) const {
     DebugLoc DL = MI.getDebugLoc();
     unsigned Opc = MI.getOpcode();
 
@@ -306,6 +308,58 @@ private:
         }
       }
       return false;
+    }
+
+    case TriCore::CADD32_rrr:
+    case TriCore::CADDN32_rrr: {
+      Register Rd = MI.getOperand(0).getReg();
+      Register Cond = MI.getOperand(1).getReg();
+      Register TVal = MI.getOperand(2).getReg();
+      Register FVal = MI.getOperand(3).getReg();
+      if (Cond != TriCore::D15 || Rd != TVal || FVal == Rd ||
+          FVal == TriCore::D15 || !MI.getOperand(3).isKill())
+        return false;
+
+      MachineBasicBlock::iterator PrevIt = MI.getIterator();
+      while (PrevIt != MBB.begin()) {
+        --PrevIt;
+        if (!PrevIt->isMetaInstruction())
+          break;
+      }
+      if (PrevIt == MI.getIterator() || PrevIt->isMetaInstruction())
+        return false;
+
+      unsigned PrevOpc = PrevIt->getOpcode();
+      if ((PrevOpc != TriCore::MOV16_ri && PrevOpc != TriCore::MOV32_ri) ||
+          PrevIt->getOperand(0).getReg() != FVal ||
+          !PrevIt->getOperand(1).isImm())
+        return false;
+
+      int64_t Imm = PrevIt->getOperand(1).getImm();
+      if (!isInt<4>(Imm))
+        return false;
+
+      bool HasLaterUse = false;
+      for (MachineBasicBlock::iterator NextIt = std::next(MI.getIterator()),
+                                       EndIt = MBB.end();
+           NextIt != EndIt; ++NextIt) {
+        if (NextIt->isMetaInstruction())
+          continue;
+        if (NextIt->readsRegister(FVal, TRI)) {
+          HasLaterUse = true;
+          break;
+        }
+        if (NextIt->definesRegister(FVal, TRI))
+          break;
+      }
+
+      unsigned NewOpc = (Opc == TriCore::CADD32_rrr) ? TriCore::CADD16_ri
+                                                     : TriCore::CADDN16_ri;
+      BuildMI(MBB, MI, DL, TII->get(NewOpc), Rd).addReg(Rd).addImm(Imm);
+      MI.eraseFromParent();
+      if (!HasLaterUse)
+        PrevIt->eraseFromParent();
+      return true;
     }
 
     case TriCore::NEG32_r:
