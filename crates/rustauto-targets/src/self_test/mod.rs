@@ -42,6 +42,7 @@ pub const REQUIRED_BINARIES: &[&str] = &[
     "cargo-rustauto-new",
     "rustauto-runner",
     "rustauto-image",
+    "rustauto-size",
     "clippy-driver",
     "cargo-clippy",
     "rustfmt",

@@ -9,6 +9,12 @@ pub enum Architecture {
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+pub mod memory;
+pub use memory::{
+    MemoryRegion, MemoryUsageReport, PlacementKind, RegionUsage, SectionPlacement, UnmappedSection,
+    analyze_elf32_memory, parse_linker_script_memory,
+};
+
 pub const EM_V800: u16 = 36;
 pub const EM_TRICORE: u16 = 44;
 
@@ -25,7 +31,10 @@ pub const SHT_PROGBITS: u32 = 1;
 pub const SHT_SYMTAB: u32 = 2;
 pub const SHT_STRTAB: u32 = 3;
 pub const SHT_RELA: u32 = 4;
+pub const SHT_NOBITS: u32 = 8;
 
+pub const SHF_WRITE: u32 = 0x1;
+pub const SHF_ALLOC: u32 = 0x2;
 pub const SHF_EXECINSTR: u32 = 0x4;
 
 pub const STT_FUNC: u8 = 2;

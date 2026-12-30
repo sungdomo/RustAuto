@@ -3,10 +3,9 @@ use crate::{
     SHT_SYMTAB, STT_FUNC,
 };
 
-pub const SHF_ALLOC: u32 = 0x2;
+pub use crate::{SHF_ALLOC, SHT_NOBITS};
 pub const SHN_ABS: u16 = 0xFFF1;
 pub const STB_GLOBAL: u8 = 1;
-pub const SHT_NOBITS: u32 = 8;
 
 #[derive(Debug, Clone)]
 pub enum SegmentPayload {

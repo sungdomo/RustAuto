@@ -260,6 +260,36 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 	grep -q -- "--max-stack 2048" "$$root/target-check.log"; \
 	grep -q -- "--max-csa 16" "$$root/target-check.log"; \
 	grep -q -- "--indirect-calls bounds.txt" "$$root/target-check.log"; \
+	mkdir -p "$$root/probe-mem"; \
+	printf 'int main(void) { return 0; }\n' > "$$root/probe-mem/main.c"; \
+	printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_SIZE_LOG:-}" ]; then printf "%%s\\n" "$$*" >> "$$RUSTAUTO_SIZE_LOG"; fi\n' > "$$root/custom-size"; \
+	chmod +x "$$root/custom-size"; \
+	printf 'cmake_minimum_required(VERSION 3.20)\nproject(probe_mem LANGUAGES C)\ninclude("$${MEM_REPORT_MODULE}")\nadd_executable(probe_app main.c)\nif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BAD_KW")\n  rustauto_add_memory_report(probe_app MAX_USAGES PFLASH0:80%%)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MISSING_VAL")\n  rustauto_add_memory_report(probe_app SCRIPT)\nelse()\n  rustauto_add_memory_report(probe_app SCRIPT memory.x MAX_USAGE PFLASH0:80%% DSPR0:64K JSON out.json CSV out.csv SECTIONS)\nendif()\n' > "$$root/probe-mem/CMakeLists.txt"; \
+	RUSTAUTO_SIZE="$$root/custom-size" cmake -S "$$root/probe-mem" -B "$$root/mem-inrepo" \
+		-DMEM_REPORT_MODULE="$(CURDIR)/cmake/rustauto-memory-report.cmake" >/dev/null; \
+	grep -qx "RUSTAUTO_SIZE:FILEPATH=$$root/custom-size" "$$root/mem-inrepo/CMakeCache.txt"; \
+	if RUSTAUTO_SIZE="$$root/custom-size" cmake -S "$$root/probe-mem" -B "$$root/mem-bad-kw" \
+		-DMEM_REPORT_MODULE="$(CURDIR)/cmake/rustauto-memory-report.cmake" \
+		-DTEST_MODE=BAD_KW >"$$root/mem-bad-kw.log" 2>&1; then \
+		echo "ERROR: expected unknown keyword MAX_USAGES to fail" >&2; exit 1; \
+	fi; \
+	grep -q "MAX_USAGES" "$$root/mem-bad-kw.log"; \
+	if RUSTAUTO_SIZE="$$root/custom-size" cmake -S "$$root/probe-mem" -B "$$root/mem-missing-val" \
+		-DMEM_REPORT_MODULE="$(CURDIR)/cmake/rustauto-memory-report.cmake" \
+		-DTEST_MODE=MISSING_VAL >"$$root/mem-missing-val.log" 2>&1; then \
+		echo "ERROR: expected SCRIPT without value to fail" >&2; exit 1; \
+	fi; \
+	grep -q "SCRIPT" "$$root/mem-missing-val.log"; \
+	RUSTAUTO_SIZE_LOG="$$root/mem-post-build.log" cmake --build "$$root/mem-inrepo" >/dev/null; \
+	grep -q -- "--script memory.x" "$$root/mem-post-build.log"; \
+	grep -q -- "--max-usage PFLASH0:80%" "$$root/mem-post-build.log"; \
+	grep -q -- "--max-usage DSPR0:64K" "$$root/mem-post-build.log"; \
+	grep -q -- "--json-out out.json" "$$root/mem-post-build.log"; \
+	grep -q -- "--csv-out out.csv" "$$root/mem-post-build.log"; \
+	grep -q -- "--sections" "$$root/mem-post-build.log"; \
+	RUSTAUTO_SIZE_LOG="$$root/mem-target.log" cmake --build "$$root/mem-inrepo" --target probe_app_memory_report >/dev/null; \
+	grep -q -- "--script memory.x" "$$root/mem-target.log"; \
+	grep -q -- "--sections" "$$root/mem-target.log"; \
 	mkdir -p "$$root/probe-staticlib/crate/src" "$$root/staticlib-tc/bin"; \
 	for b in clang clang++ ld.lld rustc; do \
 		printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_STATICLIB_LOG:-}" ]; then printf "%%s\\n" "$$0 $$* [RUSTC=$${RUSTC:-} RUSTFLAGS=$${RUSTFLAGS:-}]" >> "$$RUSTAUTO_STATICLIB_LOG"; fi\nout=""\nwhile [ $$# -gt 0 ]; do\n  if [ "$$1" = "-o" ]; then out="$$2"; shift 2; continue; fi\n  shift\ndone\nif [ -n "$$out" ]; then mkdir -p "$$(dirname "$$out")"; : > "$$out"; fi\n' > "$$root/staticlib-tc/bin/$$b"; \

@@ -133,6 +133,8 @@ const TASK_BUILD_DEBUG: &str = "RustAuto: Build Debug";
 const TASK_BUILD_RELEASE: &str = "RustAuto: Build Release";
 const TASK_EXPORT_FLASH_DEBUG: &str = "RustAuto: Export Flash Images (Debug)";
 const TASK_EXPORT_FLASH_RELEASE: &str = "RustAuto: Export Flash Images (Release)";
+const TASK_MEMORY_REPORT_DEBUG: &str = "RustAuto: Memory Report (Debug)";
+const TASK_MEMORY_REPORT_RELEASE: &str = "RustAuto: Memory Report (Release)";
 const TASK_QEMU_GDB_DEBUG: &str = "RustAuto: QEMU GDB Server (Debug)";
 const TASK_QEMU_GDB_RELEASE: &str = "RustAuto: QEMU GDB Server (Release)";
 
@@ -363,6 +365,36 @@ pub fn render_vscode_tasks(
         "{escaped_hex}",
         "--srec",
         "{escaped_srec}"
+      ],
+      "dependsOn": [
+        "{depends_on}"
+      ],
+      "problemMatcher": []
+    }}"#
+        ));
+    }
+
+    for (label, depends_on, elf_path) in [
+        (
+            TASK_MEMORY_REPORT_DEBUG,
+            TASK_BUILD_DEBUG,
+            debug_elf.as_str(),
+        ),
+        (
+            TASK_MEMORY_REPORT_RELEASE,
+            TASK_BUILD_RELEASE,
+            release_elf.as_str(),
+        ),
+    ] {
+        let escaped_elf = escape_quoted(elf_path);
+        tasks.push(format!(
+            r#"    {{
+      "label": "{label}",
+      "type": "shell",
+      "command": "rustauto-size",
+      "args": [
+        "{escaped_elf}",
+        "--sections"
       ],
       "dependsOn": [
         "{depends_on}"

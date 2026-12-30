@@ -3284,6 +3284,10 @@ fn scaffold_templates_wire_rustauto_image_in_cmake_and_vscode_tasks() {
         cmake_lists.contains("rustauto_add_flash_images(ecu-cmake"),
         "{cmake_lists}"
     );
+    assert!(
+        cmake_lists.contains("rustauto_add_memory_report(ecu-cmake"),
+        "{cmake_lists}"
+    );
     let cmake_tasks = fs::read_to_string(cmake_dir.join(".vscode/tasks.json")).unwrap();
     assert!(
         cmake_tasks.contains("RustAuto: Export Flash Images (Debug)"),
@@ -3294,6 +3298,11 @@ fn scaffold_templates_wire_rustauto_image_in_cmake_and_vscode_tasks() {
         "{cmake_tasks}"
     );
     assert!(cmake_tasks.contains("rustauto-image"), "{cmake_tasks}");
+    assert!(
+        cmake_tasks.contains("RustAuto: Memory Report (Release)"),
+        "{cmake_tasks}"
+    );
+    assert!(cmake_tasks.contains("rustauto-size"), "{cmake_tasks}");
 
     let rust_dir = root.join("ecu-nostd");
     scaffold_project(&CliConfig {
@@ -3321,6 +3330,7 @@ fn scaffold_templates_wire_rustauto_image_in_cmake_and_vscode_tasks() {
         "{rust_tasks}"
     );
     assert!(rust_tasks.contains("rustauto-image"), "{rust_tasks}");
+    assert!(rust_tasks.contains("rustauto-size"), "{rust_tasks}");
 }
 
 #[test]

@@ -1,0 +1,1084 @@
+use crate::{
+    Architecture, EM_TRICORE, EM_V800, ET_EXEC, ET_REL, Elf32Phdr, Elf32Shdr, PT_LOAD, SHF_ALLOC,
+    SHT_NOBITS, parse_elf32, parse_elf32_sections, validate_for_arch,
+};
+use std::collections::HashSet;
+
+const ADDR_SPACE_LIMIT_32: u64 = 1u64 << 32;
+
+/// A memory region declared in a GNU linker script `MEMORY { ... }` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryRegion {
+    pub name: String,
+    pub origin: u64,
+    pub length: u64,
+    pub attributes: String,
+}
+
+impl MemoryRegion {
+    /// Exclusive end address (`origin + length`).
+    pub fn end(&self) -> u64 {
+        self.origin.saturating_add(self.length)
+    }
+
+    /// Returns `true` if `[start, start + size)` lies completely inside this region.
+    pub fn contains_range(&self, start: u64, size: u64) -> bool {
+        let Some(end) = start.checked_add(size) else {
+            return false;
+        };
+        start >= self.origin && end <= self.end()
+    }
+
+    /// Returns `true` if `addr` lies within `[origin, origin + length)`.
+    pub fn contains_addr(&self, addr: u64) -> bool {
+        addr >= self.origin && addr < self.end()
+    }
+
+    /// Returns `true` if this region's address interval overlaps `other`.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.origin < other.end() && other.origin < self.end()
+    }
+
+    /// Returns `true` if the region attributes indicate read-only/flash-like storage
+    /// (readable, non-writable).
+    pub fn is_flash_like(&self) -> bool {
+        let pos = self
+            .attributes
+            .split('!')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        pos.contains('r') && !pos.contains('w')
+    }
+
+    /// Returns `true` if the region attributes indicate writable RAM storage.
+    pub fn is_ram_like(&self) -> bool {
+        let pos = self
+            .attributes
+            .split('!')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        pos.contains('w')
+    }
+}
+
+/// Distinguishes whether a section's bytes are attributed to a region via its
+/// runtime virtual address (VMA) or its load address (LMA).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PlacementKind {
+    Vma,
+    Lma,
+}
+
+impl PlacementKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlacementKind::Vma => "VMA",
+            PlacementKind::Lma => "LMA",
+        }
+    }
+}
+
+/// A single `SHF_ALLOC` section contribution attributed to a memory region.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionPlacement {
+    pub name: String,
+    pub sh_type: u32,
+    pub sh_flags: u32,
+    pub vma: u64,
+    pub lma: u64,
+    pub size: u64,
+    pub placement: PlacementKind,
+}
+
+impl SectionPlacement {
+    /// Effective address of this placement within its assigned memory region.
+    pub fn effective_addr(&self) -> u64 {
+        match self.placement {
+            PlacementKind::Vma => self.vma,
+            PlacementKind::Lma => self.lma,
+        }
+    }
+}
+
+/// Computed utilization for a single declared [`MemoryRegion`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegionUsage {
+    pub region: MemoryRegion,
+    pub used_bytes: u64,
+    pub free_bytes: u64,
+    pub overflow_bytes: u64,
+    pub used_percent: f64,
+    pub sections: Vec<SectionPlacement>,
+}
+
+/// An `SHF_ALLOC` section placement whose VMA or LMA did not match any declared region.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmappedSection {
+    pub name: String,
+    pub vma: u64,
+    pub lma: u64,
+    pub size: u64,
+    pub placement: PlacementKind,
+}
+
+/// Full per-region memory utilization report for an ELF32 binary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryUsageReport {
+    pub arch: Architecture,
+    pub entry: u32,
+    pub regions: Vec<RegionUsage>,
+    pub unmapped_sections: Vec<UnmappedSection>,
+    pub total_flash_used: u64,
+    pub total_ram_used: u64,
+}
+
+/// Strip C-style (`/* ... */`) and line (`// ...`) comments from a GNU linker script.
+fn strip_linker_comments(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("unterminated block comment '/*' in linker script".to_string());
+            }
+            out.push(' ');
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    Ok(out)
+}
+
+/// Parse a numeric size/address literal supporting hex (`0x...`), decimal,
+/// octal (`0...`), and GNU ld size suffixes (`K`, `M`, `G`, case-insensitive).
+pub fn parse_ld_size_literal(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty numeric literal".to_string());
+    }
+
+    let (num_part, mult): (&str, u64) = match trimmed.as_bytes().last().copied() {
+        Some(b'k' | b'K') => (&trimmed[..trimmed.len() - 1], 1024),
+        Some(b'm' | b'M') => (&trimmed[..trimmed.len() - 1], 1024 * 1024),
+        Some(b'g' | b'G') => (&trimmed[..trimmed.len() - 1], 1024 * 1024 * 1024),
+        _ => (trimmed, 1),
+    };
+
+    let num_part = num_part.trim();
+    if num_part.is_empty() {
+        return Err(format!("invalid numeric literal '{trimmed}'"));
+    }
+
+    let base_val = if let Some(hex) = num_part
+        .strip_prefix("0x")
+        .or_else(|| num_part.strip_prefix("0X"))
+    {
+        if hex.is_empty() {
+            return Err(format!("invalid hex literal '{trimmed}'"));
+        }
+        u64::from_str_radix(hex, 16).map_err(|_| format!("invalid hex literal '{trimmed}'"))?
+    } else if num_part.len() > 1 && num_part.starts_with('0') {
+        u64::from_str_radix(num_part, 8)
+            .map_err(|_| format!("invalid octal literal '{trimmed}'"))?
+    } else {
+        num_part
+            .parse::<u64>()
+            .map_err(|_| format!("invalid integer literal '{trimmed}'"))?
+    };
+
+    base_val
+        .checked_mul(mult)
+        .ok_or_else(|| format!("numeric literal overflow in '{trimmed}'"))
+}
+
+/// Evaluate a simple GNU ld additive expression (e.g. `0x80000000 + 64K - 512`).
+fn parse_ld_expr(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty linker-script expression".to_string());
+    }
+
+    // Split on top-level '+' and '-' while preserving operators.
+    let mut acc: Option<u64> = None;
+    let mut pending_op: char = '+';
+    let mut token_start = 0usize;
+    let bytes = trimmed.as_bytes();
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'+' || b == b'-' {
+            let part = trimmed[token_start..idx].trim();
+            if part.is_empty() {
+                return Err(format!("malformed expression '{trimmed}'"));
+            }
+            let val = parse_ld_size_literal(part)?;
+            acc = Some(match (acc, pending_op) {
+                (None, _) => val,
+                (Some(cur), '+') => cur
+                    .checked_add(val)
+                    .ok_or_else(|| format!("expression overflow in '{trimmed}'"))?,
+                (Some(cur), '-') => cur
+                    .checked_sub(val)
+                    .ok_or_else(|| format!("expression underflow in '{trimmed}'"))?,
+                _ => unreachable!(),
+            });
+            pending_op = b as char;
+            token_start = idx + 1;
+        }
+    }
+
+    let last = trimmed[token_start..].trim();
+    if last.is_empty() {
+        return Err(format!("malformed expression '{trimmed}'"));
+    }
+    let val = parse_ld_size_literal(last)?;
+    let total = match (acc, pending_op) {
+        (None, _) => val,
+        (Some(cur), '+') => cur
+            .checked_add(val)
+            .ok_or_else(|| format!("expression overflow in '{trimmed}'"))?,
+        (Some(cur), '-') => cur
+            .checked_sub(val)
+            .ok_or_else(|| format!("expression underflow in '{trimmed}'"))?,
+        _ => unreachable!(),
+    };
+    Ok(total)
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-'
+}
+
+fn parse_memory_block(
+    body: &str,
+    regions: &mut Vec<MemoryRegion>,
+    seen: &mut HashSet<String>,
+) -> Result<(), String> {
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+
+    let skip_ws = |idx: &mut usize| {
+        while *idx < bytes.len() && (bytes[*idx].is_ascii_whitespace() || bytes[*idx] == b';') {
+            *idx += 1;
+        }
+    };
+
+    loop {
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            break;
+        }
+
+        // Parse region name
+        let name_start = i;
+        while i < bytes.len() && is_ident_char(bytes[i]) {
+            i += 1;
+        }
+        if i == name_start {
+            return Err(format!(
+                "unexpected character '{}' in MEMORY block",
+                body[i..].chars().next().unwrap_or('?')
+            ));
+        }
+        let name = body[name_start..i].to_string();
+
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+
+        // Optional attributes: (rwx)
+        let mut attributes = String::new();
+        if i < bytes.len() && bytes[i] == b'(' {
+            i += 1;
+            let attr_start = i;
+            while i < bytes.len() && bytes[i] != b')' {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return Err(format!("unterminated attribute list for region '{name}'"));
+            }
+            attributes = body[attr_start..i].trim().to_string();
+            i += 1; // skip ')'
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        }
+
+        // Expect ':'
+        if i >= bytes.len() || bytes[i] != b':' {
+            return Err(format!(
+                "expected ':' after region '{name}' in MEMORY block"
+            ));
+        }
+        i += 1;
+
+        // Parse ORIGIN/org/o = <expr>, LENGTH/len/l = <expr>
+        let mut origin: Option<u64> = None;
+        let mut length: Option<u64> = None;
+
+        for field_idx in 0..2 {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let kw_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            let kw = body[kw_start..i].to_ascii_lowercase();
+            if kw.is_empty() {
+                return Err(format!(
+                    "expected ORIGIN or LENGTH keyword for region '{name}'"
+                ));
+            }
+
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'=' {
+                i += 1;
+            } else {
+                return Err(format!("expected '=' after '{kw}' for region '{name}'"));
+            }
+
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+
+            // Read expression up to ',', ';', or newline (for the second field).
+            let expr_start = i;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b',' || b == b';' || b == b'\n' || b == b'\r' {
+                    break;
+                }
+                i += 1;
+            }
+            let expr_str = body[expr_start..i].trim();
+            let val = parse_ld_expr(expr_str).map_err(|e| {
+                format!("invalid {kw} expression '{expr_str}' for region '{name}': {e}")
+            })?;
+
+            match kw.as_str() {
+                "origin" | "org" | "o" => {
+                    if origin.is_some() {
+                        return Err(format!("duplicate ORIGIN for region '{name}'"));
+                    }
+                    origin = Some(val);
+                }
+                "length" | "len" | "l" => {
+                    if length.is_some() {
+                        return Err(format!("duplicate LENGTH for region '{name}'"));
+                    }
+                    length = Some(val);
+                }
+                _ => {
+                    return Err(format!(
+                        "unexpected keyword '{kw}' in MEMORY entry for region '{name}'"
+                    ));
+                }
+            }
+
+            while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                i += 1;
+            }
+            if field_idx == 0 {
+                if i < bytes.len() && bytes[i] == b',' {
+                    i += 1;
+                } else {
+                    return Err(format!(
+                        "expected ',' between ORIGIN and LENGTH for region '{name}'"
+                    ));
+                }
+            } else if i < bytes.len() && (bytes[i] == b';' || bytes[i] == b',') {
+                i += 1;
+            }
+        }
+
+        let origin = origin.ok_or_else(|| format!("missing ORIGIN for region '{name}'"))?;
+        let length = length.ok_or_else(|| format!("missing LENGTH for region '{name}'"))?;
+
+        let end = origin
+            .checked_add(length)
+            .ok_or_else(|| format!("address overflow in region '{name}'"))?;
+        if end > ADDR_SPACE_LIMIT_32 {
+            return Err(format!(
+                "region '{name}' (0x{origin:08x} + 0x{length:x}) exceeds 32-bit address space"
+            ));
+        }
+
+        if !seen.insert(name.clone()) {
+            return Err(format!("duplicate MEMORY region '{name}'"));
+        }
+
+        regions.push(MemoryRegion {
+            name,
+            origin,
+            length,
+            attributes,
+        });
+    }
+
+    Ok(())
+}
+
+/// Parse all `MEMORY { ... }` blocks from a GNU linker script.
+pub fn parse_linker_script_memory(script: &str) -> Result<Vec<MemoryRegion>, String> {
+    let cleaned = strip_linker_comments(script)?;
+    let bytes = cleaned.as_bytes();
+    let mut regions = Vec::new();
+    let mut seen = HashSet::new();
+    let mut found_block = false;
+    let mut outer_depth = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            outer_depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            outer_depth = outer_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        // Look for standalone top-level identifier `MEMORY` (case-insensitive) followed by `{`.
+        if outer_depth == 0
+            && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_')
+            && (i == 0 || (bytes[i - 1] != b'.' && !is_ident_char(bytes[i - 1])))
+        {
+            let start = i;
+            while i < bytes.len() && is_ident_char(bytes[i]) {
+                i += 1;
+            }
+            if cleaned[start..i].eq_ignore_ascii_case("MEMORY") {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'{' {
+                    found_block = true;
+                    let body_start = j + 1;
+                    let mut depth = 1usize;
+                    let mut k = body_start;
+                    while k < bytes.len() && depth > 0 {
+                        match bytes[k] {
+                            b'{' => depth += 1,
+                            b'}' => depth -= 1,
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    if depth != 0 {
+                        return Err(
+                            "unterminated MEMORY { ... } block in linker script".to_string()
+                        );
+                    }
+                    let body = &cleaned[body_start..k - 1];
+                    parse_memory_block(body, &mut regions, &mut seen)?;
+                    i = k;
+                    continue;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    if !found_block {
+        return Err("no MEMORY { ... } block found in linker script".to_string());
+    }
+    if regions.is_empty() {
+        return Err("MEMORY block defines zero regions".to_string());
+    }
+
+    Ok(regions)
+}
+
+/// Find the index of the first region that owns `[addr, addr + size)`.
+///
+/// Prefers full containment first; falls back to the first region containing
+/// `addr` (so overflowing sections are still attributed to their target bank
+/// rather than silently disappearing). Returning at most one region index
+/// prevents double-counting when linker scripts declare overlapping aliases.
+fn find_owning_region(regions: &[MemoryRegion], addr: u64, size: u64) -> Option<usize> {
+    if let Some(idx) = regions.iter().position(|r| r.contains_range(addr, size)) {
+        return Some(idx);
+    }
+    regions.iter().position(|r| r.contains_addr(addr))
+}
+
+/// Resolve the Load Memory Address (LMA) of a non-`SHT_NOBITS` `SHF_ALLOC` section
+/// from the containing `PT_LOAD` program header's `p_paddr`.
+fn resolve_section_lma(sh: &Elf32Shdr, phdrs: &[Elf32Phdr]) -> u64 {
+    let vma = u64::from(sh.sh_addr);
+    let size = u64::from(sh.sh_size);
+    let off = u64::from(sh.sh_offset);
+
+    if sh.sh_type == SHT_NOBITS || size == 0 {
+        return vma;
+    }
+
+    // First pass: match by both file offset range and virtual address range.
+    for ph in phdrs {
+        if ph.p_type != PT_LOAD || ph.p_filesz == 0 {
+            continue;
+        }
+        let ph_off = u64::from(ph.p_offset);
+        let ph_filesz = u64::from(ph.p_filesz);
+        let ph_vaddr = u64::from(ph.p_vaddr);
+        let ph_memsz = u64::from(ph.p_memsz);
+        let ph_paddr = u64::from(ph.p_paddr);
+
+        let in_file = off >= ph_off
+            && off
+                .checked_add(size)
+                .is_some_and(|end| end <= ph_off.saturating_add(ph_filesz));
+        let in_vaddr = vma >= ph_vaddr
+            && vma
+                .checked_add(size)
+                .is_some_and(|end| end <= ph_vaddr.saturating_add(ph_memsz));
+
+        if in_file && in_vaddr {
+            return ph_paddr.saturating_add(vma - ph_vaddr);
+        }
+    }
+
+    // Fallback pass: match by virtual address range within `p_filesz` (for synthetic
+    // ELFs where section file offsets are laid out separately from phdr payloads).
+    for ph in phdrs {
+        if ph.p_type != PT_LOAD || ph.p_filesz == 0 {
+            continue;
+        }
+        let ph_vaddr = u64::from(ph.p_vaddr);
+        let ph_filesz = u64::from(ph.p_filesz);
+        let ph_paddr = u64::from(ph.p_paddr);
+
+        let in_vaddr = vma >= ph_vaddr
+            && vma
+                .checked_add(size)
+                .is_some_and(|end| end <= ph_vaddr.saturating_add(ph_filesz));
+        if in_vaddr {
+            return ph_paddr.saturating_add(vma - ph_vaddr);
+        }
+    }
+
+    vma
+}
+
+/// Analyze an ELF32 binary (`EM_TRICORE` or `EM_V800`) against `regions` and
+/// return deterministic per-region VMA and LMA utilization.
+pub fn analyze_elf32_memory(
+    bytes: &[u8],
+    regions: &[MemoryRegion],
+) -> Result<MemoryUsageReport, String> {
+    let (hdr, phdrs) = parse_elf32(bytes)?;
+    let arch = match hdr.e_machine {
+        EM_TRICORE => Architecture::TriCore,
+        EM_V800 => Architecture::Rh850,
+        other => {
+            return Err(format!(
+                "unsupported ELF32 e_machine {other} (expected EM_TRICORE={EM_TRICORE} or EM_V800={EM_V800})"
+            ));
+        }
+    };
+
+    if hdr.e_type != ET_EXEC && hdr.e_type != ET_REL {
+        return Err(format!(
+            "unsupported ELF32 e_type {} (expected ET_EXEC={ET_EXEC} or ET_REL={ET_REL})",
+            hdr.e_type
+        ));
+    }
+
+    // Validate PT_LOAD bounds and alignment for the detected architecture.
+    let validation = validate_for_arch(bytes, arch)?;
+    let sections = parse_elf32_sections(bytes, &hdr)?;
+
+    let mut region_sections: Vec<Vec<SectionPlacement>> = vec![Vec::new(); regions.len()];
+    let mut unmapped_sections: Vec<UnmappedSection> = Vec::new();
+
+    for sh in &sections {
+        if (sh.sh_flags & SHF_ALLOC) == 0 || sh.sh_size == 0 {
+            continue;
+        }
+        let vma = u64::from(sh.sh_addr);
+        let size = u64::from(sh.sh_size);
+        let lma = resolve_section_lma(sh, &phdrs);
+
+        // 1. Attribute VMA placement (runtime RAM or Flash).
+        let vma_region = find_owning_region(regions, vma, size);
+        if let Some(idx) = vma_region {
+            region_sections[idx].push(SectionPlacement {
+                name: sh.name.clone(),
+                sh_type: sh.sh_type,
+                sh_flags: sh.sh_flags,
+                vma,
+                lma,
+                size,
+                placement: PlacementKind::Vma,
+            });
+        } else {
+            unmapped_sections.push(UnmappedSection {
+                name: sh.name.clone(),
+                vma,
+                lma,
+                size,
+                placement: PlacementKind::Vma,
+            });
+        }
+
+        // 2. Attribute LMA placement for initialized (non-NOBITS) sections whose
+        //    load address differs from their runtime VMA (e.g., `.data` stored in Flash
+        //    and copied to RAM at startup). Avoid double-counting if LMA maps to the
+        //    same region as VMA.
+        if sh.sh_type != SHT_NOBITS && lma != vma {
+            let lma_region = find_owning_region(regions, lma, size);
+            match lma_region {
+                Some(idx) if Some(idx) != vma_region => {
+                    region_sections[idx].push(SectionPlacement {
+                        name: sh.name.clone(),
+                        sh_type: sh.sh_type,
+                        sh_flags: sh.sh_flags,
+                        vma,
+                        lma,
+                        size,
+                        placement: PlacementKind::Lma,
+                    });
+                }
+                Some(_) => {
+                    // LMA and VMA landed in the same region; do not double-count.
+                }
+                None => {
+                    unmapped_sections.push(UnmappedSection {
+                        name: sh.name.clone(),
+                        vma,
+                        lma,
+                        size,
+                        placement: PlacementKind::Lma,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut region_usages = Vec::with_capacity(regions.len());
+    let mut total_flash_used = 0u64;
+    let mut total_ram_used = 0u64;
+
+    for (region, mut placed) in regions.iter().zip(region_sections) {
+        placed.sort_by(|a, b| {
+            a.effective_addr()
+                .cmp(&b.effective_addr())
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.placement.cmp(&b.placement))
+        });
+
+        let used_bytes: u64 = placed
+            .iter()
+            .fold(0u64, |acc, s| acc.saturating_add(s.size));
+        let free_bytes = region.length.saturating_sub(used_bytes);
+        let overflow_bytes = used_bytes.saturating_sub(region.length);
+        let used_percent = if region.length > 0 {
+            (used_bytes as f64 / region.length as f64) * 100.0
+        } else {
+            0.0
+        };
+
+        if region.is_flash_like() {
+            total_flash_used = total_flash_used.saturating_add(used_bytes);
+        } else if region.is_ram_like() {
+            total_ram_used = total_ram_used.saturating_add(used_bytes);
+        }
+
+        region_usages.push(RegionUsage {
+            region: region.clone(),
+            used_bytes,
+            free_bytes,
+            overflow_bytes,
+            used_percent,
+            sections: placed,
+        });
+    }
+
+    unmapped_sections.sort_by(|a, b| {
+        a.vma
+            .cmp(&b.vma)
+            .then_with(|| a.lma.cmp(&b.lma))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.placement.cmp(&b.placement))
+    });
+
+    Ok(MemoryUsageReport {
+        arch: validation.arch,
+        entry: validation.entry,
+        regions: region_usages,
+        unmapped_sections,
+        total_flash_used,
+        total_ram_used,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{Elf32Builder, ProgramHeaderSpec, SectionSpec, SegmentPayload};
+    use crate::{PF_R, PF_W, PF_X, SHF_EXECINSTR, SHF_WRITE};
+
+    const TC3XX_SCRIPT: &str = include_str!("../../../bsp/tricore-tc3xx/memory.x");
+    const TC4XX_SCRIPT: &str = include_str!("../../../bsp/tricore-tc4xx/memory.x");
+    const RH850_SCRIPT: &str = include_str!("../../../bsp/rh850-u2x/memory.x");
+
+    fn make_load_phdr(
+        vaddr: u32,
+        paddr: u32,
+        data: &[u8],
+        memsz: u32,
+        flags: u32,
+    ) -> ProgramHeaderSpec {
+        ProgramHeaderSpec {
+            p_type: PT_LOAD,
+            p_offset: None,
+            p_vaddr: vaddr,
+            p_paddr: paddr,
+            p_filesz: data.len() as u32,
+            p_memsz: memsz,
+            p_flags: flags,
+            p_align: 4,
+            payload: SegmentPayload::Bytes(data.to_vec()),
+        }
+    }
+
+    #[test]
+    fn parses_bsp_tricore_tc3xx_memory_x() {
+        let regions = parse_linker_script_memory(TC3XX_SCRIPT).unwrap();
+        assert_eq!(regions.len(), 21);
+        assert_eq!(regions[0].name, "PFLASH0");
+        assert_eq!(regions[0].origin, 0x8000_0000);
+        assert_eq!(regions[0].length, 3 * 1024 * 1024);
+        assert_eq!(regions[0].attributes, "rx");
+
+        let dspr0 = regions.iter().find(|r| r.name == "DSPR0").unwrap();
+        assert_eq!(dspr0.origin, 0x7000_0000);
+        assert_eq!(dspr0.length, 240 * 1024);
+        assert_eq!(dspr0.attributes, "rwx");
+
+        let dlmu5 = regions.iter().find(|r| r.name == "DLMU5").unwrap();
+        assert_eq!(dlmu5.origin, 0x9011_0000);
+        assert_eq!(dlmu5.length, 64 * 1024);
+    }
+
+    #[test]
+    fn parses_bsp_tricore_tc4xx_memory_x() {
+        let regions = parse_linker_script_memory(TC4XX_SCRIPT).unwrap();
+        assert_eq!(regions.len(), 21);
+        assert_eq!(regions[0].name, "PFLASH00");
+        assert_eq!(regions[0].origin, 0x8000_0000);
+        assert_eq!(regions[0].length, 2 * 1024 * 1024);
+
+        let dlmu0 = regions.iter().find(|r| r.name == "DLMU0").unwrap();
+        assert_eq!(dlmu0.length, 512 * 1024);
+    }
+
+    #[test]
+    fn parses_bsp_rh850_u2x_memory_x() {
+        let regions = parse_linker_script_memory(RH850_SCRIPT).unwrap();
+        assert_eq!(regions.len(), 9);
+        assert_eq!(regions[0].name, "CFLASH");
+        assert_eq!(regions[0].origin, 0x0000_0000);
+        assert_eq!(regions[0].length, 6 * 1024 * 1024);
+        let opbt = regions.iter().find(|r| r.name == "OPBT_AREA").unwrap();
+        assert_eq!(opbt.origin, 0xFF32_0080);
+        assert_eq!(opbt.length, 32);
+        let lram = regions.iter().find(|r| r.name == "LOCAL_RAM").unwrap();
+        assert_eq!(lram.origin, 0xFDE0_0000);
+        assert_eq!(lram.length, 64 * 1024);
+        let cram = regions.iter().find(|r| r.name == "CLUSTER_RAM").unwrap();
+        assert_eq!(cram.origin, 0xFE00_0000);
+        assert_eq!(cram.length, 384 * 1024);
+    }
+
+    #[test]
+    fn parses_custom_ld_variants_and_rejects_malformed() {
+        let script = r#"
+            /* Custom user script */
+            // Single-line comment
+            MEMORY {
+                FLASH (rx) : org = 0x80000000, len = 1M + 64K;
+                RAM (rwx)  : o = 0x70000000, l = 128k
+                NOATTR     : ORIGIN = 0x90000000, LENGTH = 4096
+            }
+        "#;
+        let regions = parse_linker_script_memory(script).unwrap();
+        assert_eq!(regions.len(), 3);
+        assert_eq!(regions[0].length, 1024 * 1024 + 64 * 1024);
+        assert_eq!(regions[1].length, 128 * 1024);
+        assert_eq!(regions[2].attributes, "");
+        assert_eq!(regions[2].length, 4096);
+
+        assert!(parse_linker_script_memory("SECTIONS {}").is_err());
+        assert!(parse_linker_script_memory("MEMORY {}").is_err());
+        assert!(
+            parse_linker_script_memory("MEMORY { A (rx) : ORIGIN = 0x0, LENGTH = 4K\n A (rx) : ORIGIN = 0x1000, LENGTH = 4K }")
+                .is_err()
+        );
+        assert!(
+            parse_linker_script_memory(
+                "/* unterminated comment MEMORY { A : ORIGIN = 0, LENGTH = 4 }"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn computes_tricore_vma_and_lma_usage_accurately() {
+        let regions = parse_linker_script_memory(TC3XX_SCRIPT).unwrap();
+        let text_bytes = vec![0x90u8; 4096];
+        let data_bytes = vec![0xAAu8; 256];
+        let pspr_bytes = vec![0x55u8; 128];
+
+        let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        builder.entry(0x8000_0000);
+        // .text in PFLASH0 (VMA == LMA)
+        builder.add_phdr(make_load_phdr(
+            0x8000_0000,
+            0x8000_0000,
+            &text_bytes,
+            4096,
+            PF_R | PF_X,
+        ));
+        // .pspr_code in PSPR0, LMA in PFLASH0
+        builder.add_phdr(make_load_phdr(
+            0x7010_0000,
+            0x8000_1000,
+            &pspr_bytes,
+            128,
+            PF_R | PF_X,
+        ));
+        // .data in DSPR0, LMA in PFLASH0
+        builder.add_phdr(make_load_phdr(
+            0x7000_0000,
+            0x8000_1080,
+            &data_bytes,
+            256,
+            PF_R | PF_W,
+        ));
+
+        builder.add_text(0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &text_bytes);
+        let mut pspr_sec = SectionSpec::progbits(".pspr_code", &pspr_bytes);
+        pspr_sec.sh_flags = SHF_ALLOC | SHF_EXECINSTR;
+        pspr_sec.sh_addr = 0x7010_0000;
+        builder.add_section(pspr_sec);
+
+        let mut data_sec = SectionSpec::progbits(".data", &data_bytes);
+        data_sec.sh_flags = SHF_ALLOC | SHF_WRITE;
+        data_sec.sh_addr = 0x7000_0000;
+        builder.add_section(data_sec);
+
+        builder.add_section(SectionSpec::nobits(
+            ".bss",
+            SHF_ALLOC | SHF_WRITE,
+            0x7000_0100,
+            1024,
+        ));
+        builder.add_section(SectionSpec::nobits(
+            ".stack",
+            SHF_ALLOC | SHF_WRITE,
+            0x7000_0500,
+            16384,
+        ));
+
+        let elf = builder.build();
+        let report = analyze_elf32_memory(&elf, &regions).unwrap();
+        assert_eq!(report.arch, Architecture::TriCore);
+        assert!(report.unmapped_sections.is_empty());
+
+        let pflash0 = report
+            .regions
+            .iter()
+            .find(|r| r.region.name == "PFLASH0")
+            .unwrap();
+        // 4096 (.text VMA) + 128 (.pspr_code LMA) + 256 (.data LMA) = 4480
+        assert_eq!(pflash0.used_bytes, 4480);
+        assert_eq!(pflash0.sections.len(), 3);
+
+        let dspr0 = report
+            .regions
+            .iter()
+            .find(|r| r.region.name == "DSPR0")
+            .unwrap();
+        // 256 (.data VMA) + 1024 (.bss) + 16384 (.stack) = 17664
+        assert_eq!(dspr0.used_bytes, 17664);
+
+        let pspr0 = report
+            .regions
+            .iter()
+            .find(|r| r.region.name == "PSPR0")
+            .unwrap();
+        assert_eq!(pspr0.used_bytes, 128);
+    }
+
+    #[test]
+    fn computes_rh850_vma_and_lma_and_does_not_double_count_aliases() {
+        // Include an explicit overlapping alias region to verify zero double-counting.
+        let script = format!(
+            "{RH850_SCRIPT}\nMEMORY {{ LOCAL_RAM_ALIAS (rwx) : ORIGIN = 0xFDE00000, LENGTH = 64K }}"
+        );
+        let regions = parse_linker_script_memory(&script).unwrap();
+
+        let text_bytes = vec![0x00u8; 2048];
+        let data_bytes = vec![0x11u8; 512];
+        let opbt_bytes = vec![0xFFu8; 32];
+
+        let mut builder = Elf32Builder::new(ET_EXEC, EM_V800);
+        builder.entry(0x0000_0000);
+        builder.add_phdr(make_load_phdr(
+            0x0000_0000,
+            0x0000_0000,
+            &text_bytes,
+            2048,
+            PF_R | PF_X,
+        ));
+        builder.add_phdr(make_load_phdr(
+            0xFDE0_0000,
+            0x0000_0800,
+            &data_bytes,
+            512,
+            PF_R | PF_W,
+        ));
+        builder.add_phdr(make_load_phdr(
+            0xFF32_0080,
+            0xFF32_0080,
+            &opbt_bytes,
+            32,
+            PF_R,
+        ));
+
+        builder.add_text(0x0000_0000, SHF_ALLOC | SHF_EXECINSTR, &text_bytes);
+        let mut data_sec = SectionSpec::progbits(".data", &data_bytes);
+        data_sec.sh_flags = SHF_ALLOC | SHF_WRITE;
+        data_sec.sh_addr = 0xFDE0_0000;
+        builder.add_section(data_sec);
+
+        let mut opbt_sec = SectionSpec::progbits(".opbt", &opbt_bytes);
+        opbt_sec.sh_flags = SHF_ALLOC;
+        opbt_sec.sh_addr = 0xFF32_0080;
+        builder.add_section(opbt_sec);
+
+        builder.add_section(SectionSpec::nobits(
+            ".shared_bss",
+            SHF_ALLOC | SHF_WRITE,
+            0xFE00_0000,
+            4096,
+        ));
+        // Unmapped section at 0xBEEF_0000
+        builder.add_section(SectionSpec::nobits(
+            ".mystery",
+            SHF_ALLOC | SHF_WRITE,
+            0xBEEF_0000,
+            64,
+        ));
+
+        let elf = builder.build();
+        let report = analyze_elf32_memory(&elf, &regions).unwrap();
+        assert_eq!(report.arch, Architecture::Rh850);
+
+        let cflash = report
+            .regions
+            .iter()
+            .find(|r| r.region.name == "CFLASH")
+            .unwrap();
+        assert_eq!(cflash.used_bytes, 2048 + 512);
+        let lram = report
+            .regions
+            .iter()
+            .find(|r| r.region.name == "LOCAL_RAM")
+            .unwrap();
+        assert_eq!(lram.used_bytes, 512);
+        let alias = report
+            .regions
+            .iter()
+            .find(|r| r.region.name == "LOCAL_RAM_ALIAS")
+            .unwrap();
+        assert_eq!(
+            alias.used_bytes, 0,
+            "overlapping alias must not double-count"
+        );
+        let cram = report
+            .regions
+            .iter()
+            .find(|r| r.region.name == "CLUSTER_RAM")
+            .unwrap();
+        assert_eq!(cram.used_bytes, 4096);
+        let opbt = report
+            .regions
+            .iter()
+            .find(|r| r.region.name == "OPBT_AREA")
+            .unwrap();
+        assert_eq!(opbt.used_bytes, 32);
+
+        assert_eq!(report.unmapped_sections.len(), 1);
+        assert_eq!(report.unmapped_sections[0].name, ".mystery");
+        assert_eq!(report.unmapped_sections[0].size, 64);
+    }
+
+    #[test]
+    fn rejects_truncated_or_unknown_machine_elf() {
+        let regions = parse_linker_script_memory(TC3XX_SCRIPT).unwrap();
+        assert!(analyze_elf32_memory(&[0x7F, b'E', b'L', b'F'], &regions).is_err());
+
+        let mut bad_machine = Elf32Builder::new(ET_EXEC, 40 /* EM_ARM */);
+        bad_machine.add_phdr(make_load_phdr(
+            0x8000_0000,
+            0x8000_0000,
+            &[0; 4],
+            4,
+            PF_R | PF_X,
+        ));
+        bad_machine.add_text(0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &[0; 4]);
+        let err = analyze_elf32_memory(&bad_machine.build(), &regions).unwrap_err();
+        assert!(err.contains("unsupported ELF32 e_machine"), "{err}");
+    }
+
+    #[test]
+    fn negated_attrs_and_nested_memory_section_name_handled_correctly() {
+        let script = r#"
+MEMORY {
+  FLASH (rx!w) : ORIGIN = 0x80000000, LENGTH = 256K
+  RAM   (rwx)  : ORIGIN = 0x70000000, LENGTH = 64K
+}
+SECTIONS {
+  .memory {
+    *(.memory .memory.*)
+  } > RAM
+}
+"#;
+        let regions = parse_linker_script_memory(script).unwrap();
+        assert_eq!(regions.len(), 2);
+        assert!(regions[0].is_flash_like());
+        assert!(!regions[0].is_ram_like());
+        assert!(!regions[1].is_flash_like());
+        assert!(regions[1].is_ram_like());
+    }
+}

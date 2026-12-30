@@ -58,19 +58,20 @@ While assembly emission (`.s`) is supported for instruction-selection inspection
   - RH850 ELF-EABI (3): `rh850/g3m`, `rh850/g4mh`, `rh850/g4mh-fxu`
   - RH850 CC-RH (3): `rh850/g3m-ccrh`, `rh850/g4mh-ccrh`, `rh850/g4mh-fxu-ccrh`
 
-### Offline Host Workspace & Target Crates (`Cargo.toml`, 15 directories under `crates/`)
+### Offline Host Workspace & Target Crates (`Cargo.toml`, 16 directories under `crates/`)
 
-RustAuto maintains **11 offline host workspace crates** (zero external crate dependencies) and **4 excluded target-only `#![no_std]` crates**:
+RustAuto maintains **12 offline host workspace crates** (zero external crate dependencies) and **4 excluded target-only `#![no_std]` crates**:
 
-- **Host Workspace Members (11)**:
+- **Host Workspace Members (12)**:
   - `rustauto-targets`: Validates target spec invariants (`little`-endian, 32-bit pointers, `panic=abort` for `no_std`, `static` relocations, 32-bit atomics) and safety wrapper flags.
-  - `rustauto-elf`: Builds, parses, and validates ELF32 headers and `PT_LOAD` program headers for `EM_TRICORE` (`44`) and `EM_V800` (`36`).
+  - `rustauto-elf`: Builds, parses, and validates ELF32 headers, `PT_LOAD` program headers, GNU linker-script `MEMORY` regions, and per-region VMA/LMA utilization for `EM_TRICORE` (`44`) and `EM_V800` (`36`).
   - `rustauto-abi-harness`: Executable oracle for **TriCore EABI** and **Renesas CC-RH ABI** argument/return assignment and C/Rust FFI test generation.
   - `rustauto-qemu-runner`: Executes generated TriCore ELF32 images in `qemu-system-tricore` (`tricore_testboard`, `-cpu tc37x`) and inspects live CPU/instruction traces.
   - `rustauto-stack-analyzer`: Static worst-case stack-usage, TriCore CSA frame depth, ISR preemption-priority nesting, and call-graph analyzer (`.stack_sizes` + disassembly fallback).
   - `rustauto-profile`: Safe `#![no_std]` LLVM Raw Profile v10 buffer and chunked streaming library for ISO 26262-6 MC/DC coverage.
   - `rustauto-bmhd`: Zero-dependency `#![no_std]` compile-time AURIX TC3xx/TC4xx UCB Boot Mode Header (BMHD) generator with IEEE 802.3 CRC-32 and inverted CRC-32 confirmation.
   - `rustauto-image`: Zero-dependency ECU flash image library and CLI emitting deterministic Intel HEX (I32HEX), Motorola S-Record (S19/S28/S37), and raw binary (`.bin`) with Flash gap fill and post-link CRC-32 patching.
+  - `rustauto-size`: Zero-dependency per-region Flash and RAM utilization reporter and CI budget-gating CLI (`--script`, `--profile`, `--sections`, `--max-usage`, `--budget`, `--json`, `--csv`).
   - `cargo-rustauto-cov`: Zero-dependency Cargo subcommand for MC/DC instrumentation, profile merging, and threshold gating.
   - `cargo-rustauto-new`: Zero-dependency Cargo subcommand for offline project scaffolding (`nostd`, `std`, `c-ffi`, `cmake-cpp`) across all 10 TriCore and RH850 targets with QEMU, silicon, and RAM-HIL board modes.
   - `rustauto-cc`: Host build-script crate for RustAuto toolchain discovery, target-to-CPU/ABI mapping (all 6 target JSONs including CC-RH), C/C++ compilation + `llvm-ar rcsD` archiving, and `bindgen` FFI configuration.

@@ -103,7 +103,7 @@ build-c-runtime: $(STAMP_DIR)/c-runtime.stamp ## Build freestanding C/C++ runtim
 $(STAMP_DIR)/safety-tools.stamp: $(SAFETY_TOOLS_SRCS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release \
-		-p rustauto-targets -p rustauto-stack-analyzer -p cargo-rustauto-cov -p cargo-rustauto-new -p rustauto-qemu-runner -p rustauto-image
+		-p rustauto-targets -p rustauto-stack-analyzer -p cargo-rustauto-cov -p cargo-rustauto-new -p rustauto-qemu-runner -p rustauto-image -p rustauto-size
 	@touch $@
 
 build-safety-tools: $(STAMP_DIR)/safety-tools.stamp ## Build release host safety, self-test, stack-analysis, runner, and MC/DC coverage CLIs

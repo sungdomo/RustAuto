@@ -1,0 +1,499 @@
+use rustauto_elf::{
+    Architecture, EM_TRICORE, EM_V800, analyze_elf32_memory, parse_elf32_header,
+    parse_linker_script_memory,
+};
+use rustauto_size::{
+    BudgetConfig, RegionBudget, evaluate_budgets, load_profile_regions, merge_region_budget,
+    parse_budget_json, parse_max_usage_spec, render_csv, render_json, render_table,
+};
+use rustauto_targets::cli::{
+    ArgParser, ArgToken, EXIT_ERROR, EXIT_OK, EXIT_USAGE, discover_repo_root, print_arg_error,
+    print_help, print_version,
+};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+
+const TOOL_NAME: &str = "rustauto-size";
+const USAGE_LINE: &str = "rustauto-size <elf32> [OPTIONS]";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Table,
+    Json,
+    Csv,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct CliArgs {
+    elf_path: String,
+    script_path: Option<String>,
+    profile: Option<String>,
+    targets_json_path: Option<String>,
+    budget_path: Option<String>,
+    max_usages: Vec<(String, RegionBudget)>,
+    sections: bool,
+    format: OutputFormat,
+    json_out: Option<String>,
+    csv_out: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum CliOutcome {
+    Help,
+    Version,
+    Run(Box<CliArgs>),
+}
+
+fn help_text() -> &'static str {
+    "\
+Usage: rustauto-size <elf32> [OPTIONS]
+
+Per-region Flash and RAM utilization reporter and CI budget gate for
+TriCore (EM_TRICORE) and RH850 (EM_V800) ELF32 binaries.
+
+Arguments:
+  <elf32>                       Path to ELF32 executable or object (use '--' before paths starting with '-')
+
+Options:
+  --script <path>               GNU linker script (.x / .ld) defining MEMORY regions
+  --profile <name>              Board profile fallback from bsp/common/ld/targets.json
+                                (tricore-tc3xx, tricore-tc4xx, tricore-tc3xx-illd,
+                                 tricore-tc4xx-illd, tricore-tc4xx-ram-hil,
+                                 tricore-tc4xx-ram-hil-std, rh850-u2x)
+  --targets-json <path>         Override path to bsp/common/ld/targets.json for profile fallback
+  --sections                    Include per-section VMA and LMA breakdown under each region
+  --max-usage <REGION>:<LIMIT>  Fail if region exceeds <BYTES> (e.g. 64K, 2M) or <PCT>% (repeatable)
+  --budget <file.json>          Load JSON region budget manifest
+  --json                        Emit deterministic JSON report to stdout
+  --csv                         Emit deterministic CSV report to stdout
+  --json-out <path>             Write deterministic JSON report to <path>
+  --csv-out <path>              Write deterministic CSV report to <path>
+  -h, --help                    Print this help message and exit 0
+  -V, --version                 Print version information and exit 0
+
+Exit codes:
+  0  Report succeeded and all configured region budgets passed (or --help / --version)
+  1  Budget breach, I/O error, ELF validation error, linker-script or JSON parse error
+  2  Invalid command-line arguments
+
+Budget schema (--budget <file.json>):
+  regions          {\"<REGION>\": u64 | \"<BYTES|PCT>\" | {\"max_bytes\"?: u64, \"max_percent\"?: f64}}
+  fail_on_unmapped bool         Fail if any SHF_ALLOC section does not map to a declared region
+"
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliOutcome, String> {
+    if args.is_empty() {
+        return Err("missing required <elf32> input file".to_string());
+    }
+
+    let mut elf_path: Option<String> = None;
+    let mut script_path: Option<String> = None;
+    let mut profile: Option<String> = None;
+    let mut targets_json_path: Option<String> = None;
+    let mut budget_path: Option<String> = None;
+    let mut max_usages: Vec<(String, RegionBudget)> = Vec::new();
+    let mut sections = false;
+    let mut as_json = false;
+    let mut as_csv = false;
+    let mut json_out: Option<String> = None;
+    let mut csv_out: Option<String> = None;
+
+    let mut parser = ArgParser::new(args);
+    while let Some(token) = parser.next_token() {
+        match token {
+            ArgToken::Flag { name, inline_value } if ArgParser::is_help_flag(name) => {
+                ArgParser::reject_value(name, inline_value)?;
+                return Ok(CliOutcome::Help);
+            }
+            ArgToken::Flag { name, inline_value } if ArgParser::is_version_flag(name) => {
+                ArgParser::reject_value(name, inline_value)?;
+                return Ok(CliOutcome::Version);
+            }
+            ArgToken::Flag {
+                name: "--script",
+                inline_value,
+            } => {
+                script_path = Some(
+                    parser
+                        .take_value("--script", inline_value, Some("<path>"))?
+                        .to_string(),
+                );
+            }
+            ArgToken::Flag {
+                name: "--profile",
+                inline_value,
+            } => {
+                profile = Some(
+                    parser
+                        .take_value("--profile", inline_value, Some("<name>"))?
+                        .to_string(),
+                );
+            }
+            ArgToken::Flag {
+                name: "--targets-json",
+                inline_value,
+            } => {
+                targets_json_path = Some(
+                    parser
+                        .take_value("--targets-json", inline_value, Some("<path>"))?
+                        .to_string(),
+                );
+            }
+            ArgToken::Flag {
+                name: "--budget",
+                inline_value,
+            } => {
+                budget_path = Some(
+                    parser
+                        .take_value("--budget", inline_value, Some("<file.json>"))?
+                        .to_string(),
+                );
+            }
+            ArgToken::Flag {
+                name: "--max-usage",
+                inline_value,
+            } => {
+                let spec =
+                    parser.take_value("--max-usage", inline_value, Some("<REGION>:<LIMIT>"))?;
+                let parsed = parse_max_usage_spec(spec)?;
+                max_usages.push(parsed);
+            }
+            ArgToken::Flag {
+                name: "--sections",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--sections", inline_value)?;
+                sections = true;
+            }
+            ArgToken::Flag {
+                name: "--json",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--json", inline_value)?;
+                as_json = true;
+            }
+            ArgToken::Flag {
+                name: "--csv",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--csv", inline_value)?;
+                as_csv = true;
+            }
+            ArgToken::Flag {
+                name: "--json-out",
+                inline_value,
+            } => {
+                json_out = Some(
+                    parser
+                        .take_value("--json-out", inline_value, Some("<path>"))?
+                        .to_string(),
+                );
+            }
+            ArgToken::Flag {
+                name: "--csv-out",
+                inline_value,
+            } => {
+                csv_out = Some(
+                    parser
+                        .take_value("--csv-out", inline_value, Some("<path>"))?
+                        .to_string(),
+                );
+            }
+            ArgToken::Flag { name, .. } => {
+                return Err(format!("unknown flag '{name}'"));
+            }
+            ArgToken::Positional(other) => {
+                if let Some(existing) = &elf_path {
+                    return Err(format!(
+                        "unexpected positional argument '{other}' (ELF path already set to '{existing}')"
+                    ));
+                }
+                elf_path = Some(other.to_string());
+            }
+        }
+    }
+
+    if as_json && as_csv {
+        return Err("cannot combine --json and --csv on stdout (use --json-out / --csv-out for file exports)".to_string());
+    }
+    if script_path.is_some() && profile.is_some() {
+        return Err("cannot combine --script and --profile".to_string());
+    }
+
+    let Some(elf_path) = elf_path else {
+        return Err("missing required <elf32> input file".to_string());
+    };
+
+    let format = if as_json {
+        OutputFormat::Json
+    } else if as_csv {
+        OutputFormat::Csv
+    } else {
+        OutputFormat::Table
+    };
+
+    Ok(CliOutcome::Run(Box::new(CliArgs {
+        elf_path,
+        script_path,
+        profile,
+        targets_json_path,
+        budget_path,
+        max_usages,
+        sections,
+        format,
+        json_out,
+        csv_out,
+    })))
+}
+
+fn discover_targets_json_on_disk() -> Option<PathBuf> {
+    if let Ok(tc) = env::var("RUSTAUTO_TOOLCHAIN_DIR") {
+        let p = PathBuf::from(tc).join("share/rustauto/bsp/common/ld/targets.json");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(cwd) = env::current_dir()
+        && let Ok(root) = discover_repo_root(&cwd)
+    {
+        let p = root.join("bsp/common/ld/targets.json");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn write_output_file(path: &str, contents: String) -> Result<(), String> {
+    if let Some(parent) = Path::new(path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(path, contents).map_err(|e| e.to_string())
+}
+
+fn main() {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let cli = match parse_cli_args(&raw_args) {
+        Ok(CliOutcome::Help) => {
+            print_help(help_text());
+            process::exit(EXIT_OK);
+        }
+        Ok(CliOutcome::Version) => {
+            print_version(TOOL_NAME, env!("CARGO_PKG_VERSION"));
+            process::exit(EXIT_OK);
+        }
+        Ok(CliOutcome::Run(cli)) => cli,
+        Err(msg) => {
+            print_arg_error(TOOL_NAME, &msg, USAGE_LINE);
+            process::exit(EXIT_USAGE);
+        }
+    };
+
+    let bytes = fs::read(&cli.elf_path).unwrap_or_else(|e| {
+        eprintln!("{TOOL_NAME}: error reading '{}': {e}", cli.elf_path);
+        process::exit(EXIT_ERROR);
+    });
+
+    let hdr = parse_elf32_header(&bytes).unwrap_or_else(|e| {
+        eprintln!("{TOOL_NAME}: ELF32 error in '{}': {e}", cli.elf_path);
+        process::exit(EXIT_ERROR);
+    });
+    let arch = match hdr.e_machine {
+        EM_TRICORE => Architecture::TriCore,
+        EM_V800 => Architecture::Rh850,
+        other => {
+            eprintln!(
+                "{TOOL_NAME}: unsupported ELF32 e_machine {other} in '{}' (expected EM_TRICORE={EM_TRICORE} or EM_V800={EM_V800})",
+                cli.elf_path
+            );
+            process::exit(EXIT_ERROR);
+        }
+    };
+
+    let (source_label, regions) = if let Some(script_path) = &cli.script_path {
+        let raw_script = fs::read_to_string(script_path).unwrap_or_else(|e| {
+            eprintln!("{TOOL_NAME}: error reading linker script '{script_path}': {e}");
+            process::exit(EXIT_ERROR);
+        });
+        let parsed = parse_linker_script_memory(&raw_script).unwrap_or_else(|e| {
+            eprintln!("{TOOL_NAME}: linker script parse error in '{script_path}': {e}");
+            process::exit(EXIT_ERROR);
+        });
+        (script_path.clone(), parsed)
+    } else {
+        let targets_json_raw = if let Some(p) = &cli.targets_json_path {
+            Some(fs::read_to_string(p).unwrap_or_else(|e| {
+                eprintln!("{TOOL_NAME}: error reading targets.json '{p}': {e}");
+                process::exit(EXIT_ERROR);
+            }))
+        } else {
+            discover_targets_json_on_disk().and_then(|p| fs::read_to_string(p).ok())
+        };
+        let (prof_name, parsed) =
+            load_profile_regions(cli.profile.as_deref(), arch, targets_json_raw.as_deref())
+                .unwrap_or_else(|e| {
+                    eprintln!("{TOOL_NAME}: profile error: {e}");
+                    process::exit(EXIT_ERROR);
+                });
+        (format!("profile:{prof_name}"), parsed)
+    };
+
+    let mut budget_cfg = if let Some(bp) = &cli.budget_path {
+        let raw = fs::read_to_string(bp).unwrap_or_else(|e| {
+            eprintln!("{TOOL_NAME}: error reading budget file '{bp}': {e}");
+            process::exit(EXIT_ERROR);
+        });
+        parse_budget_json(&raw).unwrap_or_else(|e| {
+            eprintln!("{TOOL_NAME}: budget JSON error in '{bp}': {e}");
+            process::exit(EXIT_ERROR);
+        })
+    } else {
+        BudgetConfig::default()
+    };
+
+    for (region, limit) in cli.max_usages {
+        merge_region_budget(&mut budget_cfg, region, limit);
+    }
+
+    let report = analyze_elf32_memory(&bytes, &regions).unwrap_or_else(|e| {
+        eprintln!("{TOOL_NAME}: analysis error: {e}");
+        process::exit(EXIT_ERROR);
+    });
+
+    let has_budgets = !budget_cfg.regions.is_empty() || budget_cfg.fail_on_unmapped;
+    let eval = evaluate_budgets(&report, &budget_cfg);
+
+    if let Some(jp) = &cli.json_out {
+        write_output_file(jp, render_json(&report, &source_label, cli.sections, &eval))
+            .unwrap_or_else(|e| {
+                eprintln!("{TOOL_NAME}: error writing JSON '{jp}': {e}");
+                process::exit(EXIT_ERROR);
+            });
+    }
+    if let Some(cp) = &cli.csv_out {
+        write_output_file(cp, render_csv(&report, cli.sections)).unwrap_or_else(|e| {
+            eprintln!("{TOOL_NAME}: error writing CSV '{cp}': {e}");
+            process::exit(EXIT_ERROR);
+        });
+    }
+
+    match cli.format {
+        OutputFormat::Table => {
+            print!(
+                "{}",
+                render_table(
+                    &report,
+                    &source_label,
+                    cli.sections,
+                    has_budgets.then_some(&eval),
+                )
+            );
+        }
+        OutputFormat::Json => {
+            print!(
+                "{}",
+                render_json(&report, &source_label, cli.sections, &eval)
+            );
+        }
+        OutputFormat::Csv => {
+            print!("{}", render_csv(&report, cli.sections));
+        }
+    }
+
+    if !eval.passed {
+        for v in &eval.violations {
+            eprintln!(
+                "{TOOL_NAME}: budget violation [{}]: {}",
+                v.region, v.message
+            );
+        }
+        process::exit(EXIT_ERROR);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_help_and_version_flags() {
+        assert_eq!(parse_cli_args(&s(&["--help"])), Ok(CliOutcome::Help));
+        assert_eq!(parse_cli_args(&s(&["-h"])), Ok(CliOutcome::Help));
+        assert_eq!(parse_cli_args(&s(&["--version"])), Ok(CliOutcome::Version));
+        assert_eq!(parse_cli_args(&s(&["-V"])), Ok(CliOutcome::Version));
+    }
+
+    #[test]
+    fn rejects_conflicting_stdout_formats_and_unknown_flags() {
+        assert!(parse_cli_args(&s(&["app.elf", "--json", "--csv"])).is_err());
+        assert!(parse_cli_args(&s(&["app.elf", "--bogus"])).is_err());
+        assert!(parse_cli_args(&s(&[])).is_err());
+    }
+
+    #[test]
+    fn parses_all_options_cleanly() {
+        let out = parse_cli_args(&s(&[
+            "fw.elf",
+            "--script",
+            "bsp/tricore-tc3xx/memory.x",
+            "--sections",
+            "--max-usage",
+            "PFLASH0:80%",
+            "--max-usage=DSPR0:64K",
+            "--budget",
+            "budget.json",
+            "--json-out",
+            "out.json",
+            "--csv-out",
+            "out.csv",
+        ]))
+        .unwrap();
+        let CliOutcome::Run(cli) = out else {
+            panic!("expected Run");
+        };
+        assert_eq!(cli.elf_path, "fw.elf");
+        assert_eq!(
+            cli.script_path.as_deref(),
+            Some("bsp/tricore-tc3xx/memory.x")
+        );
+        assert!(cli.sections);
+        assert_eq!(cli.max_usages.len(), 2);
+        assert_eq!(cli.format, OutputFormat::Table);
+        assert_eq!(cli.json_out.as_deref(), Some("out.json"));
+        assert_eq!(cli.csv_out.as_deref(), Some("out.csv"));
+    }
+
+    #[test]
+    fn rejects_conflicting_script_and_profile() {
+        let err = parse_cli_args(&s(&[
+            "fw.elf",
+            "--script",
+            "memory.x",
+            "--profile",
+            "tricore-tc3xx",
+        ]))
+        .unwrap_err();
+        assert!(
+            err.contains("--script") && err.contains("--profile"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn write_output_file_creates_missing_parent_dirs() {
+        let dir = rustauto_targets::temp_fs::PrivateTempDir::new("rustauto_size_out").unwrap();
+        let target = dir.path().join("nested/dir/report.json");
+        let target_str = target.to_str().unwrap();
+        write_output_file(target_str, "{}".to_string()).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{}");
+    }
+}

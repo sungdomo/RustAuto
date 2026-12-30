@@ -1,6 +1,6 @@
 # RustAuto CLI & Companion Crate Reference
 
-Every self-contained RustAuto toolchain installation (`~/.local/rustauto/current` or a custom `--prefix <dir>`) ships eight host developer CLIs in `<prefix>/bin/` (with `rustauto-up` also installed persistently at `${RUSTAUTO_HOME}/bin/rustauto-up`) and three companion crates in `<prefix>/share/rustauto/crates/`. All tools and examples below operate **100% offline** with zero external network dependencies.
+Every self-contained RustAuto toolchain installation (`~/.local/rustauto/current` or a custom `--prefix <dir>`) ships nine host developer CLIs in `<prefix>/bin/` (with `rustauto-up` also installed persistently at `${RUSTAUTO_HOME}/bin/rustauto-up`) and three companion crates in `<prefix>/share/rustauto/crates/`. All tools and examples below operate **100% offline** with zero external network dependencies.
 
 ## Shipped Host CLIs (`<prefix>/bin/`)
 
@@ -11,6 +11,7 @@ Every self-contained RustAuto toolchain installation (`~/.local/rustauto/current
 | `cargo-rustauto-new` | `cargo rustauto-new` | Offline project scaffolding for `nostd`, `std`, `c-ffi`, `cmake-cpp`, and `autosar-swc` across all 10 targets and 3 board profiles |
 | `rustauto-runner` | `cargo run` (via `.cargo/config.toml`) | Execute TriCore & RH850 ELF32 images on QEMU, remote GDB, or external simulators and flashers |
 | `rustauto-image` | — | Deterministic ECU flash image generator (Intel HEX I32HEX, Motorola S-Record S19/S28/S37, raw `.bin`) with Flash gap fill and post-link CRC-32 patching |
+| `rustauto-size` | — | Per-region Flash and RAM utilization reporter and CI budget gate for TriCore and RH850 ELF32 binaries (table, JSON, CSV, `--sections`) |
 | `cargo-rustauto-cov` | `cargo rustauto-cov` | ISO 26262-6 MC/DC instrumentation, `.profraw` capture/merging, threshold gating, and audit export |
 | `rustauto-safety-check` | `RUSTC_WRAPPER` / compiler launcher | ISO 26262-8 compiler flag validator for `rustc`, `clang`, and `clang++` plus target-spec verification |
 | `rustauto-stack-analyzer` | — | Static worst-case stack, TriCore CSA frame, and call-graph analyzer for ELF32 binaries |
@@ -710,6 +711,72 @@ rustauto-image app.elf \
   --crc-algo ieee \
   --hex app_signed.hex \
   --json
+```
+
+---
+
+## 10. `rustauto-size`
+
+Zero-dependency per-region Flash and RAM utilization reporter and CI budget gate for TriCore (`EM_TRICORE`) and RH850 (`EM_V800`) ELF32 binaries. Parses GNU linker-script `MEMORY` blocks (or falls back to board profiles in `bsp/common/ld/targets.json`), accounts for both runtime VMA and Flash LMA placements (such as `.data` and `.pspr_code`), prevents double-counting overlapping alias regions, and emits deterministic table, JSON, and CSV reports.
+
+### Usage
+
+```bash
+rustauto-size <elf32> [OPTIONS]
+```
+
+### Flags
+
+| Flag | Description |
+| :--- | :--- |
+| `<elf32>` | Path to ELF32 executable or object (use `--` before paths starting with `-`) |
+| `--script <path>` | GNU linker script (`.x` / `.ld`) defining `MEMORY` regions |
+| `--profile <name>` | Board profile fallback from `bsp/common/ld/targets.json` (`tricore-tc3xx`, `tricore-tc4xx`, `tricore-tc3xx-illd`, `tricore-tc4xx-illd`, `tricore-tc4xx-ram-hil`, `tricore-tc4xx-ram-hil-std`, `rh850-u2x`) |
+| `--targets-json <path>` | Override path to `bsp/common/ld/targets.json` for profile fallback |
+| `--sections` | Include per-section VMA and LMA breakdown grouped under each memory region |
+| `--max-usage <REGION>:<LIMIT>` | Fail if region usage exceeds `<BYTES>` (supports `K`/`M` suffixes) or `<PCT>%` (repeatable) |
+| `--budget <file.json>` | Load JSON region budget manifest |
+| `--json` | Emit deterministic JSON report to stdout |
+| `--csv` | Emit deterministic CSV report to stdout |
+| `--json-out <path>` | Write deterministic JSON report to `<path>` |
+| `--csv-out <path>` | Write deterministic CSV report to `<path>` |
+| `-h`, `--help` | Print help message and exit `0` |
+| `-V`, `--version` | Print version information and exit `0` |
+
+### JSON Budget Manifest (`--budget <file.json>`)
+
+```json
+{
+  "regions": {
+    "PFLASH0": { "max_bytes": 2097152, "max_percent": 80.0 },
+    "DSPR0": "75%",
+    "PSPR0": 32768
+  },
+  "fail_on_unmapped": false
+}
+```
+
+### Exit Codes
+
+| Code | Meaning |
+| :---: | :--- |
+| `0` | Report succeeded and all configured region budgets passed (or `--help` / `--version` displayed) |
+| `1` | Budget breach, file I/O error, ELF validation error, linker-script or JSON parse error |
+| `2` | Invalid command-line arguments |
+
+### Offline Examples
+
+```bash
+# Print per-region Flash and RAM usage for an AURIX TC3xx binary with section breakdown
+rustauto-size firmware.elf --script bsp/tricore-tc3xx/memory.x --sections
+
+# Enforce CI budgets on RH850/U2x and archive deterministic JSON + CSV artifacts
+rustauto-size rh850_app.elf \
+  --script bsp/rh850-u2x/memory.x \
+  --max-usage CFLASH:80% \
+  --max-usage LOCAL_RAM:75% \
+  --json-out build/memory.json \
+  --csv-out build/memory.csv
 ```
 
 ---
