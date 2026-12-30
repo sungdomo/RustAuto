@@ -1104,7 +1104,7 @@ class TestCiCacheStamps(unittest.TestCase):
 
         # 8. test-lto: 12 cross ELFs + 3 host binaries, with FFI .bc.o dependencies
         lto_deps = prereqs.get("test-lto", [])
-        self.assertIn("test-link", lto_deps)
+        self.assertNotIn("test-link", lto_deps)
         self.assertIn("install-toolchain", lto_deps)
         expected_lto_c_cpp_elfs = [
             f"build/clang-lto/{stem}_{mode}.elf"
@@ -1184,6 +1184,8 @@ class TestCiCacheStamps(unittest.TestCase):
             self.assertIn("build/clang-lto/ffi_c_tc37.bc.o", lto_out)
             self.assertIn("build/clang-lto/ffi_tc37_thinlto.elf", lto_out)
             self.assertIn("scripts/run-qemu-check.py", lto_out)
+            self.assertNotIn("tricore_exec_smoke.elf", lto_out)
+            self.assertNotIn("rh850_exec_smoke.elf", lto_out)
             pkg_out = _run_make_dry_run(ws, ["test-package-standalone"], extra_args=["-j4"])
             for demo in ("cargo-nostd-demo", "cargo-c-ffi-demo", "cargo-std-demo"):
                 self.assertIn(f"build/package-standalone/.target/{demo}/$t", pkg_out)
