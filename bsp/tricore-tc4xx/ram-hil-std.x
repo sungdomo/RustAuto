@@ -122,6 +122,13 @@ SECTIONS
     LONG(-1); LONG(-1);
   } > DSPR0_DATA
 
+  /* Empty terminated startup copy table for sysroot tricore_crt0.s (data is already RAM-resident) */
+  .copy_sec : ALIGN(4)
+  {
+    __copy_table = .;
+    LONG(-1); LONG(-1); LONG(-1);
+  } > DSPR0_DATA
+
   .sdata : ALIGN(4)
   {
     __SDATA_BEGIN = .;
