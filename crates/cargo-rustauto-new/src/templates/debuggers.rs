@@ -408,20 +408,12 @@ pub fn render_csplus_mtpj(
     template: TemplateKind,
     board: BoardMode,
 ) -> String {
-    let default_elf = if template == TemplateKind::CmakeCpp {
-        format!("build/{project_name}.elf")
-    } else {
-        format!("target/{}/debug/{project_name}", target.triple)
-    };
-    let entry_sym = if target.os == "rustauto" || template == TemplateKind::CmakeCpp {
-        "main"
-    } else {
-        "rust_main"
-    };
-    let (device_id, core_name) = match target.cpu_profile {
-        CpuProfile::G3m => ("R7F701587", "PE1"),
-        _ => ("R7F702544", "PE0"),
-    };
+    let profile = DebuggerProfile::resolve(target, cpu, template, board);
+    let artifacts = DebuggerProfile::artifacts(project_name, target, template);
+    let default_elf = artifacts.debug_elf;
+    let entry_sym = profile.entry_symbol;
+    let device_id = profile.device_name;
+    let core_name = profile.ude_core;
     let debug_tool = if board == BoardMode::Iss {
         "RH850 Simulator (ISS)"
     } else {
@@ -472,20 +464,11 @@ pub fn render_csplus_debug_py(
     template: TemplateKind,
     board: BoardMode,
 ) -> String {
-    let default_elf = if template == TemplateKind::CmakeCpp {
-        format!("build/{project_name}.elf")
-    } else {
-        format!("target/{}/debug/{project_name}", target.triple)
-    };
-    let entry_sym = if target.os == "rustauto" || template == TemplateKind::CmakeCpp {
-        "main"
-    } else {
-        "rust_main"
-    };
-    let device_id = match target.cpu_profile {
-        CpuProfile::G3m => "R7F701587",
-        _ => "R7F702544",
-    };
+    let profile = DebuggerProfile::resolve(target, cpu, template, board);
+    let artifacts = DebuggerProfile::artifacts(project_name, target, template);
+    let default_elf = artifacts.debug_elf;
+    let entry_sym = profile.entry_symbol;
+    let device_id = profile.device_name;
     let tool_mode = if board == BoardMode::Iss {
         "Simulator"
     } else {
@@ -533,20 +516,11 @@ pub fn render_e2studio_launch(
     template: TemplateKind,
     board: BoardMode,
 ) -> String {
-    let default_elf = if template == TemplateKind::CmakeCpp {
-        format!("build/{project_name}.elf")
-    } else {
-        format!("target/{}/debug/{project_name}", target.triple)
-    };
-    let entry_sym = if target.os == "rustauto" || template == TemplateKind::CmakeCpp {
-        "main"
-    } else {
-        "rust_main"
-    };
-    let device_id = match target.cpu_profile {
-        CpuProfile::G3m => "R7F701587",
-        _ => "R7F702544",
-    };
+    let profile = DebuggerProfile::resolve(target, cpu, template, board);
+    let artifacts = DebuggerProfile::artifacts(project_name, target, template);
+    let default_elf = artifacts.debug_elf;
+    let entry_sym = profile.entry_symbol;
+    let device_id = profile.device_name;
     let gdb_server_target = if board == BoardMode::Iss {
         "SIMULATOR"
     } else {

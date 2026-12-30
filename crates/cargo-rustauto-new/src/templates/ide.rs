@@ -146,23 +146,9 @@ pub fn render_vscode_tasks(
 ) -> String {
     let bsp = select_bsp(target, cpu, board);
     let mut tasks: Vec<String> = Vec::new();
-    let (debug_elf, release_elf) = if template.is_cmake() {
-        (
-            format!("${{workspaceFolder}}/build/{project_name}.elf"),
-            format!("${{workspaceFolder}}/build-release/{project_name}.elf"),
-        )
-    } else {
-        (
-            format!(
-                "${{workspaceFolder}}/target/{}/debug/{project_name}",
-                target.triple
-            ),
-            format!(
-                "${{workspaceFolder}}/target/{}/release/{project_name}",
-                target.triple
-            ),
-        )
-    };
+    let artifacts = DebuggerProfile::artifacts(project_name, target, template);
+    let debug_elf = artifacts.vscode_debug_elf();
+    let release_elf = artifacts.vscode_release_elf();
 
     match template {
         TemplateKind::NoStd | TemplateKind::Std | TemplateKind::CFfi => {
@@ -346,23 +332,8 @@ pub fn render_vscode_tasks(
         }
     }
 
-    let (debug_out_base, release_out_base) = if template == TemplateKind::CmakeCpp {
-        (
-            format!("${{workspaceFolder}}/build/{project_name}"),
-            format!("${{workspaceFolder}}/build-release/{project_name}"),
-        )
-    } else {
-        (
-            format!(
-                "${{workspaceFolder}}/target/{}/debug/{project_name}",
-                target.triple
-            ),
-            format!(
-                "${{workspaceFolder}}/target/{}/release/{project_name}",
-                target.triple
-            ),
-        )
-    };
+    let debug_out_base = artifacts.vscode_debug_flash_base();
+    let release_out_base = artifacts.vscode_release_flash_base();
 
     for (label, depends_on, elf_path, out_base) in [
         (
@@ -453,11 +424,7 @@ pub(super) fn default_debug_elf(
     target: &CatalogTarget,
     template: TemplateKind,
 ) -> String {
-    if template == TemplateKind::CmakeCpp {
-        format!("build/{project_name}.elf")
-    } else {
-        format!("target/{}/debug/{project_name}", target.triple)
-    }
+    DebuggerProfile::artifacts(project_name, target, template).debug_elf
 }
 
 pub(super) fn render_launch_setup_commands(
@@ -525,23 +492,9 @@ pub fn render_vscode_launch(
     } else {
         (TASK_BUILD_DEBUG, TASK_BUILD_RELEASE)
     };
-    let (debug_program, release_program) = if template.is_cmake() {
-        (
-            format!("${{workspaceFolder}}/build/{project_name}.elf"),
-            format!("${{workspaceFolder}}/build-release/{project_name}.elf"),
-        )
-    } else {
-        (
-            format!(
-                "${{workspaceFolder}}/target/{}/debug/{project_name}",
-                target.triple
-            ),
-            format!(
-                "${{workspaceFolder}}/target/{}/release/{project_name}",
-                target.triple
-            ),
-        )
-    };
+    let artifacts = DebuggerProfile::artifacts(project_name, target, template);
+    let debug_program = artifacts.vscode_debug_elf();
+    let release_program = artifacts.vscode_release_elf();
     let gdb_helper = resolved_gdb_helper_path(assets);
     let launch_setup = render_launch_setup_commands(target, Some(entry_sym), &gdb_helper);
     let attach_setup = render_launch_setup_commands(target, None, &gdb_helper);
