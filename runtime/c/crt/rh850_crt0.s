@@ -10,6 +10,7 @@ _start:
 	rh850_init_lockstep_regs
 	rh850_zero_local_ram_ecc
 	rh850_init_base_regs
+	rh850_zero_cluster_ram_ecc
 	rh850_copy_data
 	rh850_init_shared_ram
 

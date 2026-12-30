@@ -654,6 +654,15 @@ def verify_static_contracts(root: Path) -> None:
                     "to preserve .hil_mailbox and .data during rh850_crt0.s ECC zeroing"
                 )
             assert re.search(
+                r"\.shared_data\s*:\s*ALIGN\s*\(\s*4\s*\)\s*\{[^}]*"
+                r"__SHARED_DATA_BEGIN\s*=\s*\.;[^}]*\*\(\.shared_data\s+\.shared_data\.\*\)[^}]*"
+                r"__SHARED_DATA_END\s*=\s*\.;[^}]*\}\s*>\s*CLUSTER_RAM\b"
+                r"(?:\s+AT\s*>\s*CFLASH\b)?\s*"
+                r"__SHARED_DATA_LMA\s*=\s*LOADADDR\s*\(\s*\.shared_data\s*\)\s*;",
+                cleaned,
+                re.S,
+            ), f"{spec['path']}: missing .shared_data section mapped to CLUSTER_RAM"
+            assert re.search(
                 r"\.shared_bss\s*\(\s*NOLOAD\s*\)\s*:\s*ALIGN\s*\(\s*4\s*\)\s*\{[^}]*"
                 r"__SHARED_BSS_BEGIN\s*=\s*\.;[^}]*\*\(\.shared_bss\s+\.shared_bss\.\*\)[^}]*"
                 r"__SHARED_BSS_END\s*=\s*\.;[^}]*\}\s*>\s*CLUSTER_RAM\b",
@@ -1286,10 +1295,14 @@ def verify_static_contracts(root: Path) -> None:
                 f"{rel_path}: standalone CRT must not run .init_array in assembly "
                 "(__rustauto_crt_start iterates __init_array_start..__init_array_end)"
             )
+            assert "rh850_zero_cluster_ram_ecc" in src, (
+                f"{rel_path}: standalone CRT must zero Cluster RAM ECC via rh850_zero_cluster_ram_ecc"
+            )
             assert (
                 src.index("rh850_init_lockstep_regs")
                 < src.index("rh850_zero_local_ram_ecc")
                 < src.index("rh850_init_base_regs")
+                < src.index("rh850_zero_cluster_ram_ecc")
                 < src.index("rh850_copy_data")
                 < src.index("rh850_init_shared_ram")
                 < src.index("jarl __rustauto_crt_start, r31")
@@ -1301,7 +1314,8 @@ def verify_static_contracts(root: Path) -> None:
         "scripts/build-c-runtime.py must pass -I with BSP_COMMON_DIR when assembling crt0"
     )
 
-    # 5. Verify rustauto-atomic64 places LOCKS in .shared_bss on RH850.
+    # 5. Verify rustauto-atomic64 places LOCKS in .shared_bss on RH850 and
+    #    runtime/c/src/rustauto_lock.h defines RH850 shared section macros.
     atomic64_src = root / "crates/rustauto-atomic64/src/lib.rs"
     assert atomic64_src.is_file(), "Missing crates/rustauto-atomic64/src/lib.rs"
     atomic64_txt = atomic64_src.read_text(encoding="utf-8")
@@ -1310,6 +1324,16 @@ def verify_static_contracts(root: Path) -> None:
         r"static\s+LOCKS\s*:",
         atomic64_txt,
     ), "crates/rustauto-atomic64/src/lib.rs must place LOCKS in .shared_bss on target_arch = \"rh850\""
+
+    lock_hdr = root / "runtime/c/src/rustauto_lock.h"
+    assert lock_hdr.is_file(), "Missing runtime/c/src/rustauto_lock.h"
+    lock_hdr_txt = lock_hdr.read_text(encoding="utf-8")
+    assert re.search(
+        r'#if\s+defined\(__RH850__\)\s*'
+        r'#define\s+RUSTAUTO_SHARED_BSS\s+__attribute__\(\(section\("\.shared_bss"\)\)\)\s*'
+        r'#define\s+RUSTAUTO_SHARED_DATA\s+__attribute__\(\(section\("\.shared_data"\)\)\)',
+        lock_hdr_txt,
+    ), "runtime/c/src/rustauto_lock.h must define RUSTAUTO_SHARED_BSS and RUSTAUTO_SHARED_DATA under __RH850__"
 
     # 6. Verify generated BSP linker scripts match shared templates under bsp/common/ld/.
     gen_script = ROOT / "scripts/gen-bsp-linker-scripts.py"
@@ -1336,6 +1360,7 @@ def run_self_test() -> None:
             "crates/rustauto-atomic64/src/lib.rs",
             "runtime/c/crt",
             "runtime/c/ld",
+            "runtime/c/src/rustauto_lock.h",
             "scripts/build-c-runtime.py",
         ):
             src = ROOT / rel
@@ -1446,6 +1471,12 @@ def run_self_test() -> None:
                 ".Lpe1:",
             ),
             (
+                "drop_rh850_crt0_cluster_ram_ecc",
+                "runtime/c/crt/rh850_crt0.s",
+                "rh850_zero_cluster_ram_ecc",
+                "",
+            ),
+            (
                 "drop_rh850_crt0_shared_ram",
                 "runtime/c/crt/rh850_crt0.s",
                 "rh850_init_shared_ram",
@@ -1492,6 +1523,12 @@ def run_self_test() -> None:
                 "bsp/tricore-tc4xx/aurix-tc4dx-illd.ld",
                 "/* TASKING/iLLD startup clear & copy tables */",
                 "/* manual edit without regenerating from template */",
+            ),
+            (
+                "drop_rh850_ram_hil_shared_data",
+                "bsp/rh850-u2x/ram-hil-u2b.x",
+                "  .shared_data : ALIGN(4)",
+                "  .other_data : ALIGN(4)",
             ),
             (
                 "drop_rh850_ram_hil_shared_bss",
@@ -2167,6 +2204,17 @@ _default_exception_handler:
                         checked_tc_disasm.add(spec["start"])
 
                 if spec["arch"] == "rh850" and mode_name == "default":
+                    assert ".shared_data" in secs, f"{spec['path']}: missing .shared_data section"
+                    assert secs[".shared_data"].sh_type == 1, (
+                        f"{spec['path']}: .shared_data must be SHT_PROGBITS"
+                    )
+                    assert syms["__SHARED_DATA_BEGIN"] < syms["__SHARED_DATA_END"], (
+                        f"{spec['path']}: empty __SHARED_DATA_BEGIN..__SHARED_DATA_END range"
+                    )
+                    data_probe_addr = syms["_shared_data_probe"]
+                    assert 0xFE000000 <= data_probe_addr < 0xFE060000, (
+                        f"{spec['path']}: _shared_data_probe @ 0x{data_probe_addr:08x} must lie in CLUSTER_RAM (>= 0xFE000000)"
+                    )
                     assert ".shared_bss" in secs, f"{spec['path']}: missing .shared_bss section"
                     assert secs[".shared_bss"].sh_type == SHT_NOBITS, (
                         f"{spec['path']}: .shared_bss must be SHT_NOBITS"

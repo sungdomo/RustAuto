@@ -19,8 +19,8 @@ const char *bad_cast::what() const noexcept { return "std::bad_cast"; }
 exception::~exception() noexcept = default;
 const char *exception::what() const noexcept { return "std::exception"; }
 
-static terminate_handler g_terminate = nullptr;
-static rustauto_spinlock_t g_term_lock = RUSTAUTO_SPINLOCK_INIT;
+static RUSTAUTO_SHARED_BSS terminate_handler g_terminate = nullptr;
+static RUSTAUTO_SHARED_BSS rustauto_spinlock_t g_term_lock = RUSTAUTO_SPINLOCK_INIT;
 
 terminate_handler set_terminate(terminate_handler handler) noexcept {
   uint32_t irq_state = rustauto_spin_lock_irqsave(&g_term_lock);
@@ -354,7 +354,7 @@ void *__dynamic_cast(const void *sub,
 
 void __cxa_pure_virtual(void) { std::terminate(); }
 
-static rustauto_spinlock_t g_guard_lock = RUSTAUTO_SPINLOCK_INIT;
+static RUSTAUTO_SHARED_BSS rustauto_spinlock_t g_guard_lock = RUSTAUTO_SPINLOCK_INIT;
 
 int __cxa_guard_acquire(uint64_t *guard) {
   uint8_t *flag = reinterpret_cast<uint8_t *>(guard);
@@ -398,9 +398,9 @@ struct AtexitEntry {
 };
 
 static constexpr size_t kMaxAtexit = 64u;
-static AtexitEntry g_atexit[kMaxAtexit];
-static size_t g_atexit_count = 0u;
-static rustauto_spinlock_t g_atexit_lock = RUSTAUTO_SPINLOCK_INIT;
+static RUSTAUTO_SHARED_BSS AtexitEntry g_atexit[kMaxAtexit];
+static RUSTAUTO_SHARED_BSS size_t g_atexit_count = 0u;
+static RUSTAUTO_SHARED_BSS rustauto_spinlock_t g_atexit_lock = RUSTAUTO_SPINLOCK_INIT;
 
 int __cxa_atexit(void (*fn)(void *), void *arg, void *dso) {
   if (!fn)

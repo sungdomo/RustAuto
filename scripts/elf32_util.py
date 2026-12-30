@@ -64,6 +64,45 @@ RAM_PROFILES: dict[str, tuple[tuple[int, int], ...]] = {
     "u2b24e-c": (U2B24E_LOCAL_RAM_RANGE, U2B24E_CLUSTER_RAM_C_RANGE),
 }
 
+RH850_SHARED_BSS_SYMBOLS: tuple[str, ...] = (
+    "g_free_bins",
+    "g_nonempty_mask",
+    "g_heap_initialized",
+    "g_heap_lock",
+    "g_rand_lock",
+    "g_rtt_up_buf",
+    "g_rtt_down_buf",
+    "g_rtt_up_lock",
+    "g_rtt_down_lock",
+    "_rustauto_rtt_dropped",
+    "g_terminate",
+    "g_term_lock",
+    "g_guard_lock",
+    "g_atexit",
+    "g_atexit_count",
+    "g_atexit_lock",
+    "g_profile_lock",
+)
+
+RH850_SHARED_DATA_SYMBOLS: tuple[str, ...] = (
+    "g_rand_state",
+    "_SEGGER_RTT",
+)
+
+_RH850_SHARED_SYMBOL_EXPECTED_SECTION: dict[str, str] = {
+    **{sym: ".shared_bss" for sym in RH850_SHARED_BSS_SYMBOLS},
+    **{sym: ".shared_data" for sym in RH850_SHARED_DATA_SYMBOLS},
+}
+
+_RH850_SHARED_SYMBOL_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = tuple(
+    (
+        base,
+        expected_sec,
+        re.compile(rf"^(?:_?{re.escape(base)}|_?_Z(?:St)?L{len(base)}{re.escape(base)})$"),
+    )
+    for base, expected_sec in _RH850_SHARED_SYMBOL_EXPECTED_SECTION.items()
+)
+
 RamRangesSpec = Sequence[tuple[int, int]] | str
 
 
@@ -1057,6 +1096,79 @@ def text_size(path: str | os.PathLike[str]) -> int:
     )
 
 
+def verify_rh850_shared_runtime_elf(
+    elf: Elf32,
+    *,
+    require_all: bool = False,
+    cluster_ram_range: tuple[int, int] = U2B24E_CLUSTER_RAM_RANGE,
+    local_ram_range: tuple[int, int] = U2B24E_LOCAL_RAM_RANGE,
+) -> dict[str, tuple[str, int, str]]:
+    """Verify RH850 shared runtime globals resolve to .shared_bss/.shared_data in CLUSTER_RAM.
+
+    Scans ``elf.symbol_entries()`` (including file-local ``STB_LOCAL`` symbols)
+    for every shared C/C++ runtime lock, allocator global, PRNG state, and
+    SEGGER RTT symbol. Raises ``ValueError`` if any matching symbol lands in
+    ``LOCAL_RAM``, outside ``CLUSTER_RAM``, or in an unexpected ELF section.
+    When ``require_all`` is True, also fails if any of the 19 shared runtime
+    symbols is missing from the ELF.
+    """
+    matched: dict[str, tuple[str, int, str]] = {}
+    errors: list[str] = []
+    cram_lo, cram_hi = cluster_ram_range
+    lram_lo, lram_hi = local_ram_range
+
+    for sym_name, addr, size, _bind, sec_name in elf.symbol_entries():
+        if not sym_name:
+            continue
+        for base, expected_sec, pat in _RH850_SHARED_SYMBOL_PATTERNS:
+            if pat.match(sym_name) is None:
+                continue
+            span = max(size, 1)
+            end = addr + span
+            if sec_name != expected_sec:
+                errors.append(
+                    f"{sym_name} ({base}) @ 0x{addr:08x} is in section {sec_name!r}, "
+                    f"expected {expected_sec!r}"
+                )
+            if addr < lram_hi and end > lram_lo:
+                errors.append(
+                    f"{sym_name} ({base}) @ 0x{addr:08x}..0x{end:08x} lies in PE-private "
+                    f"LOCAL_RAM [0x{lram_lo:08x}, 0x{lram_hi:08x})"
+                )
+            elif not (cram_lo <= addr and end <= cram_hi):
+                errors.append(
+                    f"{sym_name} ({base}) @ 0x{addr:08x}..0x{end:08x} lies outside "
+                    f"CLUSTER_RAM [0x{cram_lo:08x}, 0x{cram_hi:08x})"
+                )
+            matched[base] = (sym_name, addr, sec_name)
+            break
+
+    if require_all:
+        missing = sorted(
+            sym for sym in _RH850_SHARED_SYMBOL_EXPECTED_SECTION if sym not in matched
+        )
+        if missing:
+            errors.append(f"missing expected shared runtime symbol(s): {', '.join(missing)}")
+
+    if errors:
+        detail = "\n  - ".join(errors)
+        raise ValueError(
+            f"{elf.path or '<bytes>'}: RH850 shared runtime Cluster RAM verification failed:\n  - {detail}"
+        )
+
+    return matched
+
+
+def _cmd_check_rh850_shared_ram(args: argparse.Namespace) -> int:
+    elf = parse_elf32(args.elf, expected_machine=args.machine)
+    matched = verify_rh850_shared_runtime_elf(elf, require_all=args.require_all)
+    print(
+        f"[check-rh850-shared-ram] OK: verified {len(matched)} shared runtime "
+        f"symbol(s) in CLUSTER_RAM ({args.elf})"
+    )
+    return 0
+
+
 def _cmd_check_size(args: argparse.Namespace) -> int:
     if args.report:
         for pair in args.report:
@@ -1305,6 +1417,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional expected ELF e_machine value",
     )
     p_sym.set_defaults(func=_cmd_check_symbol)
+
+    p_rh_shared = sub.add_parser(
+        "check-rh850-shared-ram",
+        help="Verify RH850 shared runtime globals reside in .shared_bss/.shared_data within CLUSTER_RAM",
+    )
+    p_rh_shared.add_argument("elf", help="Path to RH850 ELF32 binary")
+    p_rh_shared.add_argument(
+        "--require-all",
+        action="store_true",
+        help="Fail if any of the 19 shared runtime symbols is absent from the ELF",
+    )
+    p_rh_shared.add_argument(
+        "--machine",
+        type=_parse_int,
+        default=EM_V800,
+        help=f"Expected ELF e_machine value (default: {EM_V800} = EM_V800)",
+    )
+    p_rh_shared.set_defaults(func=_cmd_check_rh850_shared_ram)
 
     p_crc = sub.add_parser(
         "patch-crc",

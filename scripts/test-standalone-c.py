@@ -211,6 +211,17 @@ def _run_cross_case(
     if dd.returncode != 0:
         return _TaskResult(False, "".join(stdout_parts), "".join(stderr_parts), dd.returncode)
 
+    if any(flag.startswith("--target=rh850") for flag in flags):
+        chk = _run_captured(
+            [sys.executable, "scripts/elf32_util.py", "check-rh850-shared-ram", elf]
+        )
+        if chk.stdout:
+            stdout_parts.append(chk.stdout)
+        if chk.stderr:
+            stderr_parts.append(chk.stderr)
+        if chk.returncode != 0:
+            return _TaskResult(False, "".join(stdout_parts), "".join(stderr_parts), chk.returncode)
+
     return _TaskResult(True, "".join(stdout_parts), "".join(stderr_parts), 0)
 
 

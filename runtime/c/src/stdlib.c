@@ -49,10 +49,10 @@ _Static_assert(sizeof(FreeNode) <= HEAP_MIN_PAYLOAD,
 _Static_assert((HEAP_MIN_PAYLOAD & 7u) == 0u,
                "Minimum payload size must be 8-byte aligned");
 
-static FreeNode *g_free_bins[HEAP_NUM_BINS];
-static uint32_t g_nonempty_mask;
-static int g_heap_initialized;
-static rustauto_spinlock_t g_heap_lock = RUSTAUTO_SPINLOCK_INIT;
+static RUSTAUTO_SHARED_BSS FreeNode *g_free_bins[HEAP_NUM_BINS];
+static RUSTAUTO_SHARED_BSS uint32_t g_nonempty_mask;
+static RUSTAUTO_SHARED_BSS int g_heap_initialized;
+static RUSTAUTO_SHARED_BSS rustauto_spinlock_t g_heap_lock = RUSTAUTO_SPINLOCK_INIT;
 
 static int align8_checked(size_t n, size_t *out) {
   if (n > SIZE_MAX - 7u)
@@ -782,8 +782,8 @@ float strtof(const char *nptr, char **endptr) {
   return f;
 }
 
-static uint64_t g_rand_state = 1ULL;
-static rustauto_spinlock_t g_rand_lock = RUSTAUTO_SPINLOCK_INIT;
+static RUSTAUTO_SHARED_DATA uint64_t g_rand_state = 1ULL;
+static RUSTAUTO_SHARED_BSS rustauto_spinlock_t g_rand_lock = RUSTAUTO_SPINLOCK_INIT;
 
 void srand(unsigned int seed) {
   uint32_t irq_state = rustauto_spin_lock_irqsave(&g_rand_lock);
