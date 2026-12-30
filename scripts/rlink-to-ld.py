@@ -103,6 +103,30 @@ CCRH_SECTION_ROLE: dict[str, str] = {
 }
 
 
+# Canonical RAM roles in default emission order and their default writable regions
+RAM_ROLES: tuple[str, ...] = (
+    "tdata",
+    "data",
+    "bss",
+    "stack",
+    "shared_data",
+    "shared_bss",
+    "heap",
+)
+
+RAM_ROLE_DEFAULT_REGION: dict[str, str] = {
+    "tdata": "LOCAL_RAM",
+    "data": "LOCAL_RAM",
+    "bss": "LOCAL_RAM",
+    "stack": "LOCAL_RAM",
+    "shared_data": "CLUSTER_RAM",
+    "shared_bss": "CLUSTER_RAM",
+    "heap": "CLUSTER_RAM",
+}
+
+RAM_ROLE_ORDER: dict[str, int] = {role: idx for idx, role in enumerate(RAM_ROLES)}
+
+
 class Diagnostic:
     """Structured file:line diagnostic matching scripts/lsl-to-ld.py."""
 
@@ -158,7 +182,7 @@ class MemoryRegion:
 class StartPlacement:
     """Parsed section entry from a -start=... directive."""
 
-    __slots__ = ("section", "address", "align", "file", "line")
+    __slots__ = ("section", "address", "align", "file", "line", "group_id", "group_index")
 
     def __init__(
         self,
@@ -167,12 +191,16 @@ class StartPlacement:
         align: int | None,
         file: str,
         line: int,
+        group_id: int = 0,
+        group_index: int = 0,
     ) -> None:
         self.section = section
         self.address = address
         self.align = align
         self.file = file
         self.line = line
+        self.group_id = group_id
+        self.group_index = group_index
 
 
 class RomMapping:
@@ -198,6 +226,7 @@ class RlinkModel:
         "cpu_spec",
         "output_hint",
         "diagnostics",
+        "_next_group_id",
     )
 
     def __init__(self) -> None:
@@ -211,6 +240,12 @@ class RlinkModel:
         self.cpu_spec: str | None = None
         self.output_hint: str | None = None
         self.diagnostics: list[Diagnostic] = []
+        self._next_group_id: int = 0
+
+    def alloc_group_id(self) -> int:
+        gid = self._next_group_id
+        self._next_group_id += 1
+        return gid
 
     def region_by_name(self, name: str) -> MemoryRegion | None:
         for reg in self.regions:
@@ -326,8 +361,19 @@ def _apply_start_spec(
                     )
                 )
                 return
-            for sec_name, align in pending_sections:
-                model.placements.append(StartPlacement(sec_name, addr, align, source, line))
+            group_id = model.alloc_group_id()
+            for group_index, (sec_name, align) in enumerate(pending_sections):
+                model.placements.append(
+                    StartPlacement(
+                        sec_name,
+                        addr,
+                        align,
+                        source,
+                        line,
+                        group_id=group_id,
+                        group_index=group_index,
+                    )
+                )
             pending_sections.clear()
         else:
             parsed = _parse_section_token(item, source, line, errors)
@@ -721,13 +767,254 @@ def _role_for_section(sec_name: str) -> str | None:
     return CCRH_SECTION_ROLE.get(sec_name.lower())
 
 
+class _RamItem:
+    """Single output section entry (standard RAM role or custom RAM section)."""
+
+    __slots__ = ("kind", "name", "placement")
+
+    def __init__(self, kind: str, name: str, placement: StartPlacement | None) -> None:
+        self.kind = kind  # "role" or "custom"
+        self.name = name  # canonical RAM role name or custom section key
+        self.placement = placement
+
+
+class _RamGroup:
+    """Anchored -start group targeting a writable MEMORY region."""
+
+    __slots__ = ("group_id", "address", "region_name", "items", "head_placement")
+
+    def __init__(
+        self,
+        group_id: int,
+        address: int,
+        region_name: str,
+        head_placement: StartPlacement,
+    ) -> None:
+        self.group_id = group_id
+        self.address = address
+        self.region_name = region_name
+        self.items: list[_RamItem] = []
+        self.head_placement = head_placement
+
+
+def _validate_writable_region(
+    model: RlinkModel,
+    pl: StartPlacement,
+    errors: list[Diagnostic],
+) -> MemoryRegion | None:
+    """Validate that a RAM placement address lies inside a writable MEMORY region."""
+    reg = model.region_for_address(pl.address)
+    writable_names = ", ".join(r.name for r in model.regions if "w" in r.flags)
+    if reg is None:
+        errors.append(
+            Diagnostic(
+                "error",
+                pl.file,
+                pl.line,
+                "RLINK_UNMAPPED_RAM_ADDRESS",
+                f"RAM section {pl.section!r} address 0x{pl.address:08X} does not fall within any MEMORY region",
+                hint=(
+                    f"Place {pl.section!r} inside a writable MEMORY region ({writable_names}) "
+                    "or declare the region via -cpu=<NAME>=<LO>-<HI>."
+                ),
+            )
+        )
+        return None
+    if "w" not in reg.flags:
+        errors.append(
+            Diagnostic(
+                "error",
+                pl.file,
+                pl.line,
+                "RLINK_READONLY_RAM_REGION",
+                f"RAM section {pl.section!r} address 0x{pl.address:08X} targets read-only region {reg.name!r} ({reg.flags})",
+                hint=(
+                    f"Move {pl.section!r} to a writable MEMORY region ({writable_names}), "
+                    f"or map a ROM copy source with -rom={pl.section}=<ram_section>."
+                ),
+            )
+        )
+        return None
+    return reg
+
+
+def _emit_ram_role_section(
+    role: str,
+    region_name: str,
+    vma_addr: int | None,
+    align: int,
+) -> list[str]:
+    addr_expr = f" 0x{vma_addr:08X}" if vma_addr is not None else ""
+    if role == "tdata":
+        return [
+            f"  .tdata{addr_expr} (NOLOAD) : ALIGN({align})",
+            "  {",
+            "    __TDATA_BEGIN = .;",
+            "    *(.tdata .tdata.*)",
+            "    . = ALIGN(4);",
+            "    __TDATA_END = .;",
+            f"  }} > {region_name}",
+            "",
+        ]
+    if role == "data":
+        return [
+            f"  .data{addr_expr} : ALIGN({align})",
+            "  {",
+            "    __DATA_BEGIN = .;",
+            "    *(.data .data.* .data.R)",
+            "    *(.sdata .sdata.* .sdata.R)",
+            "    . = ALIGN(4);",
+            "    __DATA_END = .;",
+            f"  }} > {region_name} AT > CFLASH",
+            "  __DATA_LMA = LOADADDR(.data);",
+            "",
+        ]
+    if role == "bss":
+        return [
+            f"  .bss{addr_expr} (NOLOAD) : ALIGN({align})",
+            "  {",
+            "    __BSS_BEGIN = .;",
+            "    *(.bss .bss.*)",
+            "    *(.sbss .sbss.*)",
+            "    *(COMMON)",
+            "    . = ALIGN(4);",
+            "    __BSS_END = .;",
+            f"  }} > {region_name}",
+            "",
+        ]
+    if role == "stack":
+        return [
+            f"  .stack{addr_expr} (NOLOAD) : ALIGN({align})",
+            "  {",
+            "    __STACK_END = .;",
+            "    PROVIDE(___STACK_END = .);",
+            "    . += __STACK_SIZE;",
+            "    . = ALIGN(8);",
+            "    __STACK_BEGIN = .;",
+            "    PROVIDE(___STACK_BEGIN = .);",
+            f"  }} > {region_name}",
+            "",
+        ]
+    if role == "shared_data":
+        return [
+            f"  .shared_data{addr_expr} : ALIGN({align})",
+            "  {",
+            "    __SHARED_DATA_BEGIN = .;",
+            "    *(.shared_data .shared_data.*)",
+            "    . = ALIGN(4);",
+            "    __SHARED_DATA_END = .;",
+            f"  }} > {region_name} AT > CFLASH",
+            "  __SHARED_DATA_LMA = LOADADDR(.shared_data);",
+            "",
+        ]
+    if role == "shared_bss":
+        return [
+            f"  .shared_bss{addr_expr} (NOLOAD) : ALIGN({align})",
+            "  {",
+            "    __SHARED_BSS_BEGIN = .;",
+            "    *(.shared_bss .shared_bss.*)",
+            "    . = ALIGN(4);",
+            "    __SHARED_BSS_END = .;",
+            f"  }} > {region_name}",
+            "",
+        ]
+    if role == "heap":
+        return [
+            f"  .heap{addr_expr} (NOLOAD) : ALIGN({align})",
+            "  {",
+            "    __HEAP_BEGIN = .;",
+            "    PROVIDE(___HEAP_BEGIN = .);",
+            "    . += __HEAP_SIZE;",
+            "    . = ALIGN(8);",
+            "    __HEAP_END = .;",
+            "    PROVIDE(___HEAP_END = .);",
+            f"  }} > {region_name}",
+            "",
+        ]
+    raise ValueError(f"unknown RAM role: {role!r}")
+
+
+def _emit_custom_section(
+    pl: StartPlacement,
+    region: MemoryRegion | None,
+    vma_addr: int | None,
+    rom_ram_targets: dict[str, str],
+    rom_sources: dict[str, str],
+) -> list[str]:
+    sec_key = pl.section.lower()
+    out_name = pl.section.rstrip("*")
+    if not out_name.startswith("."):
+        out_name = f".{out_name}"
+    align = pl.align if pl.align is not None else 4
+    addr_expr = f" 0x{vma_addr:08X}" if vma_addr is not None else ""
+    is_rom_mapped = sec_key in rom_ram_targets
+    if is_rom_mapped:
+        keep_lines = [
+            f"    KEEP(*({rom_ram_targets[sec_key]}))",
+            f"    KEEP(*({pl.section}))",
+        ]
+    elif sec_key in rom_sources:
+        keep_lines = [
+            f"    KEEP(*({pl.section}))",
+            f"    KEEP(*({rom_sources[sec_key]}))",
+        ]
+    else:
+        keep_lines = [f"    KEEP(*({pl.section}))"]
+
+    if region is not None and is_rom_mapped:
+        return [
+            f"  {out_name}{addr_expr} : ALIGN({align})",
+            "  {",
+            *keep_lines,
+            f"  }} > {region.name} AT > CFLASH",
+            "",
+        ]
+    if region is not None:
+        return [
+            f"  {out_name}{addr_expr} : ALIGN({align})",
+            "  {",
+            *keep_lines,
+            f"  }} > {region.name}",
+            "",
+        ]
+    return [
+        f"  {out_name}{addr_expr} : ALIGN({align})",
+        "  {",
+        *keep_lines,
+        "  }",
+        "",
+    ]
+
+
+def _is_golden_default_ram_layout(
+    region: MemoryRegion,
+    anchored_groups: list[_RamGroup],
+) -> bool:
+    """Return True when a region uses the legacy single-origin standard RAM layout."""
+    if not anchored_groups:
+        return True
+    if len(anchored_groups) != 1:
+        return False
+    grp = anchored_groups[0]
+    if grp.address != region.origin or len(grp.items) <= 1:
+        return False
+    prev_order = -1
+    for item in grp.items:
+        if item.kind != "role" or RAM_ROLE_DEFAULT_REGION.get(item.name) != region.name:
+            return False
+        order = RAM_ROLE_ORDER[item.name]
+        if order < prev_order:
+            return False
+        prev_order = order
+    return True
+
+
 def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
     """Emit an LLD-compatible GNU linker script (.ld) from an RlinkModel."""
-    # Determine explicit start addresses by canonical role and collect custom sections
+    # Determine explicit start addresses by canonical role and plan RAM placements
     role_addr: dict[str, int] = {}
-    ram_role_addr: dict[str, int] = {}
     role_align: dict[str, int] = {}
-    custom_placements: list[StartPlacement] = []
+    rom_custom_placements: list[StartPlacement] = []
 
     rom_ram_targets: dict[str, str] = {}
     rom_sources: dict[str, str] = {}
@@ -735,21 +1022,127 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
         rom_ram_targets[mapping.ram_section.lower()] = mapping.rom_section
         rom_sources[mapping.rom_section.lower()] = mapping.ram_section
 
+    custom_ram_target_keys = {
+        pl.section.lower()
+        for pl in model.placements
+        if _role_for_section(pl.section) is None and pl.section.lower() in rom_ram_targets
+    }
+
+    errors: list[Diagnostic] = []
+    ram_groups_by_id: dict[int, _RamGroup] = {}
+    placed_ram_roles: dict[str, tuple[int, StartPlacement]] = {}
+    placed_custom_ram: dict[str, tuple[int, StartPlacement]] = {}
+
     for pl in model.placements:
         role = _role_for_section(pl.section)
+        sec_key = pl.section.lower()
         if role is not None:
             if role not in role_addr:
                 role_addr[role] = pl.address
             if pl.align is not None and role not in role_align:
                 role_align[role] = pl.align
-            if role in ("data", "bss", "stack"):
-                is_ram_target = pl.section.lower() in rom_ram_targets
-                pl_reg = model.region_for_address(pl.address)
-                if is_ram_target or (pl_reg is not None and "w" in pl_reg.flags):
-                    if role not in ram_role_addr:
-                        ram_role_addr[role] = pl.address
+            if role in RAM_ROLE_DEFAULT_REGION:
+                # A section on the LHS of -rom=<rom>=<ram> is a ROM LMA source, not a RAM VMA.
+                if sec_key in rom_sources:
+                    continue
+                reg = _validate_writable_region(model, pl, errors)
+                if reg is None:
+                    continue
+                if role in placed_ram_roles:
+                    prev_gid, prev_pl = placed_ram_roles[role]
+                    if prev_gid == pl.group_id:
+                        continue
+                    if prev_pl.address != pl.address:
+                        errors.append(
+                            Diagnostic(
+                                "error",
+                                pl.file,
+                                pl.line,
+                                "RLINK_CONFLICTING_RAM_ROLE",
+                                (
+                                    f"RAM section {pl.section!r} (role '.{role}') placed at 0x{pl.address:08X} "
+                                    f"conflicts with earlier placement {prev_pl.section!r} at 0x{prev_pl.address:08X}"
+                                ),
+                                hint=f"Place all sections for role '.{role}' in the same -start group.",
+                            )
+                        )
+                    continue
+                placed_ram_roles[role] = (pl.group_id, pl)
+                grp = ram_groups_by_id.get(pl.group_id)
+                if grp is None:
+                    grp = _RamGroup(pl.group_id, pl.address, reg.name, pl)
+                    ram_groups_by_id[pl.group_id] = grp
+                grp.items.append(_RamItem("role", role, pl))
         else:
-            custom_placements.append(pl)
+            if sec_key in rom_sources and rom_sources[sec_key].lower() in custom_ram_target_keys:
+                continue
+            if sec_key in rom_ram_targets:
+                reg = _validate_writable_region(model, pl, errors)
+                if reg is None:
+                    continue
+            else:
+                reg = model.region_for_address(pl.address)
+                if reg is None:
+                    _validate_writable_region(model, pl, errors)
+                    continue
+                if "w" not in reg.flags:
+                    rom_custom_placements.append(pl)
+                    continue
+
+            if sec_key in placed_custom_ram:
+                prev_gid, prev_pl = placed_custom_ram[sec_key]
+                if prev_gid == pl.group_id:
+                    continue
+                if prev_pl.address != pl.address:
+                    errors.append(
+                        Diagnostic(
+                            "error",
+                            pl.file,
+                            pl.line,
+                            "RLINK_CONFLICTING_RAM_SECTION",
+                            (
+                                f"custom RAM section {pl.section!r} placed at 0x{pl.address:08X} "
+                                f"conflicts with earlier placement at 0x{prev_pl.address:08X}"
+                            ),
+                            hint=f"Specify a single -start address for custom section {pl.section!r}.",
+                        )
+                    )
+                continue
+            placed_custom_ram[sec_key] = (pl.group_id, pl)
+            grp = ram_groups_by_id.get(pl.group_id)
+            if grp is None:
+                grp = _RamGroup(pl.group_id, pl.address, reg.name, pl)
+                ram_groups_by_id[pl.group_id] = grp
+            grp.items.append(_RamItem("custom", sec_key, pl))
+
+    # Reject distinct -start groups anchored at the same RAM address
+    seen_anchor_addr: dict[int, _RamGroup] = {}
+    for grp in ram_groups_by_id.values():
+        prev_grp = seen_anchor_addr.get(grp.address)
+        if prev_grp is not None:
+            errors.append(
+                Diagnostic(
+                    "error",
+                    grp.head_placement.file,
+                    grp.head_placement.line,
+                    "RLINK_DUPLICATE_RAM_ADDRESS",
+                    (
+                        f"RAM -start group starting with {grp.head_placement.section!r} anchors at "
+                        f"0x{grp.address:08X}, which duplicates group starting with "
+                        f"{prev_grp.head_placement.section!r}"
+                    ),
+                    hint=(
+                        "Combine sequential sections into a single comma-separated -start group "
+                        f"(e.g. {prev_grp.head_placement.section},{grp.head_placement.section}/"
+                        f"{grp.address:08X}) or assign distinct non-overlapping addresses."
+                    ),
+                )
+            )
+        else:
+            seen_anchor_addr[grp.address] = grp
+
+    if errors:
+        raise RlinkParseError(errors)
 
     def _addr_expr(role: str, default_addr: int | None = None) -> str:
         addr = role_addr.get(role, default_addr)
@@ -760,17 +1153,15 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
     def _align_val(role: str, default_align: int) -> int:
         return role_align.get(role, default_align)
 
-    def _ram_region_for(role: str, default_region: str) -> str:
-        addr = ram_role_addr.get(role)
-        if addr is not None:
-            reg = model.region_for_address(addr)
-            if reg is not None and "w" in reg.flags:
-                return reg.name
-        return default_region
-
-    data_region = _ram_region_for("data", "LOCAL_RAM")
-    bss_region = _ram_region_for("bss", "LOCAL_RAM")
-    stack_region = _ram_region_for("stack", "LOCAL_RAM")
+    ram_role_default_align: dict[str, int] = {
+        "tdata": 4,
+        "data": 4,
+        "bss": 4,
+        "stack": 8,
+        "shared_data": 4,
+        "shared_bss": 4,
+        "heap": 8,
+    }
 
     safe_source = _sanitize_comment_text(source_name, "<rlink>")
     lines: list[str] = [
@@ -941,163 +1332,94 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
         ]
     )
 
-    # .tdata
-    lines.extend(
-        [
-            f"  .tdata (NOLOAD) : ALIGN({_align_val('tdata', 4)})",
-            "  {",
-            "    __TDATA_BEGIN = .;",
-            "    *(.tdata .tdata.*)",
-            "    . = ALIGN(4);",
-            "    __TDATA_END = .;",
-            "  } > LOCAL_RAM",
-            "",
-        ]
-    )
+    # Partition RAM anchored groups and floating standard roles by resolved writable MEMORY region
+    anchored_by_region: dict[str, list[_RamGroup]] = {}
+    for grp in ram_groups_by_id.values():
+        anchored_by_region.setdefault(grp.region_name, []).append(grp)
+    for groups in anchored_by_region.values():
+        groups.sort(key=lambda g: (g.address, g.group_id))
 
-    # .data (VMA in RAM, LMA in CFLASH)
-    lines.extend(
-        [
-            f"  .data : ALIGN({_align_val('data', 4)})",
-            "  {",
-            "    __DATA_BEGIN = .;",
-            "    *(.data .data.* .data.R)",
-            "    *(.sdata .sdata.* .sdata.R)",
-            "    . = ALIGN(4);",
-            "    __DATA_END = .;",
-            f"  }} > {data_region} AT > CFLASH",
-            "  __DATA_LMA = LOADADDR(.data);",
-            "",
-        ]
-    )
+    floating_by_region: dict[str, list[str]] = {}
+    for role in RAM_ROLES:
+        if role not in placed_ram_roles:
+            floating_by_region.setdefault(RAM_ROLE_DEFAULT_REGION[role], []).append(role)
 
-    # .bss
-    lines.extend(
-        [
-            f"  .bss (NOLOAD) : ALIGN({_align_val('bss', 4)})",
-            "  {",
-            "    __BSS_BEGIN = .;",
-            "    *(.bss .bss.*)",
-            "    *(.sbss .sbss.*)",
-            "    *(COMMON)",
-            "    . = ALIGN(4);",
-            "    __BSS_END = .;",
-            f"  }} > {bss_region}",
-            "",
-        ]
-    )
+    for reg in model.regions:
+        if "w" not in reg.flags:
+            continue
+        reg_groups = anchored_by_region.get(reg.name, [])
+        reg_floating = floating_by_region.get(reg.name, [])
+        if not reg_groups and not reg_floating:
+            continue
+        if reg.name == "CLUSTER_RAM":
+            lines.append("  /* Shared multi-PE Cluster RAM sections */")
+        if _is_golden_default_ram_layout(reg, reg_groups):
+            reg_roles = [
+                role
+                for role in RAM_ROLES
+                if (role in placed_ram_roles and ram_groups_by_id[placed_ram_roles[role][0]].region_name == reg.name)
+                or (role not in placed_ram_roles and RAM_ROLE_DEFAULT_REGION[role] == reg.name)
+            ]
+            for role in reg_roles:
+                lines.extend(
+                    _emit_ram_role_section(
+                        role,
+                        reg.name,
+                        None,
+                        _align_val(role, ram_role_default_align[role]),
+                    )
+                )
+        else:
+            for grp in reg_groups:
+                for item_idx, item in enumerate(grp.items):
+                    vma = grp.address if item_idx == 0 else None
+                    if item.kind == "role":
+                        lines.extend(
+                            _emit_ram_role_section(
+                                item.name,
+                                reg.name,
+                                vma,
+                                _align_val(item.name, ram_role_default_align[item.name]),
+                            )
+                        )
+                    else:
+                        assert item.placement is not None
+                        lines.extend(
+                            _emit_custom_section(
+                                item.placement,
+                                reg,
+                                vma,
+                                rom_ram_targets,
+                                rom_sources,
+                            )
+                        )
+            for role in reg_floating:
+                lines.extend(
+                    _emit_ram_role_section(
+                        role,
+                        reg.name,
+                        None,
+                        _align_val(role, ram_role_default_align[role]),
+                    )
+                )
 
-    # .stack
-    lines.extend(
-        [
-            f"  .stack (NOLOAD) : ALIGN({_align_val('stack', 8)})",
-            "  {",
-            "    __STACK_END = .;",
-            "    PROVIDE(___STACK_END = .);",
-            "    . += __STACK_SIZE;",
-            "    . = ALIGN(8);",
-            "    __STACK_BEGIN = .;",
-            "    PROVIDE(___STACK_BEGIN = .);",
-            f"  }} > {stack_region}",
-            "",
-        ]
-    )
-
-    # .shared_data / .shared_bss / .heap
-    lines.extend(
-        [
-            "  /* Shared multi-PE Cluster RAM sections */",
-            f"  .shared_data : ALIGN({_align_val('shared_data', 4)})",
-            "  {",
-            "    __SHARED_DATA_BEGIN = .;",
-            "    *(.shared_data .shared_data.*)",
-            "    . = ALIGN(4);",
-            "    __SHARED_DATA_END = .;",
-            "  } > CLUSTER_RAM AT > CFLASH",
-            "  __SHARED_DATA_LMA = LOADADDR(.shared_data);",
-            "",
-            f"  .shared_bss (NOLOAD) : ALIGN({_align_val('shared_bss', 4)})",
-            "  {",
-            "    __SHARED_BSS_BEGIN = .;",
-            "    *(.shared_bss .shared_bss.*)",
-            "    . = ALIGN(4);",
-            "    __SHARED_BSS_END = .;",
-            "  } > CLUSTER_RAM",
-            "",
-            f"  .heap (NOLOAD) : ALIGN({_align_val('heap', 8)})",
-            "  {",
-            "    __HEAP_BEGIN = .;",
-            "    PROVIDE(___HEAP_BEGIN = .);",
-            "    . += __HEAP_SIZE;",
-            "    . = ALIGN(8);",
-            "    __HEAP_END = .;",
-            "    PROVIDE(___HEAP_END = .);",
-            "  } > CLUSTER_RAM",
-            "",
-        ]
-    )
-
-    # Custom user sections from -start
-    custom_ram_target_keys = {
-        pl.section.lower() for pl in custom_placements if pl.section.lower() in rom_ram_targets
-    }
-    seen_custom: set[str] = set()
-    for pl in custom_placements:
+    # Non-RAM (e.g. CFLASH/ROM) custom user sections from -start
+    seen_rom_custom: set[str] = set()
+    for pl in rom_custom_placements:
         sec_key = pl.section.lower()
-        if sec_key in seen_custom:
+        if sec_key in seen_rom_custom:
             continue
-        seen_custom.add(sec_key)
-        if sec_key in rom_sources and rom_sources[sec_key].lower() in custom_ram_target_keys:
-            continue
-        out_name = pl.section.rstrip("*")
-        if not out_name.startswith("."):
-            out_name = f".{out_name}"
-        align = pl.align if pl.align is not None else 4
+        seen_rom_custom.add(sec_key)
         reg = model.region_for_address(pl.address)
-        is_rom_mapped = sec_key in rom_ram_targets
-        if is_rom_mapped:
-            keep_lines = [
-                f"    KEEP(*({rom_ram_targets[sec_key]}))",
-                f"    KEEP(*({pl.section}))",
-            ]
-        elif sec_key in rom_sources:
-            keep_lines = [
-                f"    KEEP(*({pl.section}))",
-                f"    KEEP(*({rom_sources[sec_key]}))",
-            ]
-        else:
-            keep_lines = [f"    KEEP(*({pl.section}))"]
-
-        if reg is not None and is_rom_mapped:
-            lines.extend(
-                [
-                    f"  {out_name} 0x{pl.address:08X} : ALIGN({align})",
-                    "  {",
-                    *keep_lines,
-                    f"  }} > {reg.name} AT > CFLASH",
-                    "",
-                ]
+        lines.extend(
+            _emit_custom_section(
+                pl,
+                reg,
+                pl.address,
+                rom_ram_targets,
+                rom_sources,
             )
-        elif reg is not None:
-            lines.extend(
-                [
-                    f"  {out_name} 0x{pl.address:08X} : ALIGN({align})",
-                    "  {",
-                    *keep_lines,
-                    f"  }} > {reg.name}",
-                    "",
-                ]
-            )
-        else:
-            lines.extend(
-                [
-                    f"  {out_name} 0x{pl.address:08X} : ALIGN({align})",
-                    "  {",
-                    *keep_lines,
-                    "  }",
-                    "",
-                ]
-            )
+        )
 
     lines.extend(
         [
@@ -1158,6 +1480,29 @@ def run_self_test() -> int:
         "AT > CFLASH",
     ):
         assert required in ld_text, f"missing expected output fragment: {required}"
+
+    # Verify explicit RAM addresses and fail-closed validation
+    explicit_sub = (
+        "-cpu=u2b6\n"
+        "-start=RESET/00000000,.text,.data/00004000,.my_boot/FDE00000,.data.R/FDE04000,.shared_data/FE100000\n"
+        "-rom=.data=.data.R\n"
+    )
+    explicit_ld = emit_gnu_ld(parse_rlink_sub(explicit_sub, source_name="explicit.sub"), "explicit.sub")
+    for required in (
+        ".my_boot 0xFDE00000 : ALIGN(4)",
+        ".data 0xFDE04000 : ALIGN(4)",
+        ".shared_data 0xFE100000 : ALIGN(4)",
+        "} > CLUSTER1_RAM AT > CFLASH",
+    ):
+        assert required in explicit_ld, f"missing expected RAM planner output: {required}"
+    assert explicit_ld.index(".my_boot 0xFDE00000") < explicit_ld.index(".data 0xFDE04000")
+    assert explicit_ld.index(".data 0xFDE04000") < explicit_ld.index(".bss (NOLOAD)")
+
+    try:
+        emit_gnu_ld(parse_rlink_sub("-start=.bss/DEADBEEF\n", source_name="unmapped.sub"), "unmapped.sub")
+        raise AssertionError("expected RlinkParseError for unmapped RAM address")
+    except RlinkParseError as exc:
+        assert "unmapped.sub:1: error: [RLINK_UNMAPPED_RAM_ADDRESS]" in str(exc), str(exc)
 
     # Verify unsupported directive fails fast with file:line diagnostic
     bad_sub = "-start=RESET/00000000\n-form=stype\n"
