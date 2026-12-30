@@ -84,14 +84,20 @@ _start:
 	jr .Lshared_bss_loop
 .Lshared_bss_done:
 
-	/* Set stack pointer (r3) and Small Data Area global pointer (r4/gp). */
-	mov __STACK_BEGIN, r3
-	mov __gp, r4
+	rh850_init_base_regs
 
 	rh850_run_init_array
 
+.ifdef RH850_CCRH
+	jarl _rust_main, r31
+.else
 	jarl rust_main, r31
+.endif
 	.globl _halt
+.ifdef RH850_CCRH
+	.globl __halt
+__halt:
+.endif
 _halt:
 	halt
 	jr _halt

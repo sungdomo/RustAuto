@@ -116,6 +116,13 @@ SECTIONS
     LONG(0 + ADDR(__llvm_prf_bits)); LONG(SIZEOF(__llvm_prf_bits));
     LONG(-1); LONG(-1);
   } > {{RODATA_REGION}}
+
+  /* Empty terminated startup copy table for sysroot tricore_crt0.s (data is already RAM-resident) */
+  .copy_sec : ALIGN(4)
+  {
+    __copy_table = .;
+    LONG(-1); LONG(-1); LONG(-1);
+  } > {{RODATA_REGION}}
 {{@endblock}}
 
 {{@block mailbox}}
