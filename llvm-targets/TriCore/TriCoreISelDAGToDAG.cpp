@@ -97,6 +97,99 @@ private:
     unsigned Lo;
   };
 
+  struct CmpOpcodes {
+    unsigned ImmWidth;
+    unsigned EqImm, NeImm, LtImm, GeImm, LtuImm, GeuImm;
+    unsigned EqReg, NeReg, LtReg, GeReg, LtuReg, GeuReg;
+    const char *UnsupportedMsg;
+  };
+
+  MachineSDNode *selectIntCmp(const SDLoc &dl, ISD::CondCode CC, SDValue LHS,
+                              SDValue RHS, const CmpOpcodes &Opcodes, MVT ResVT,
+                              ArrayRef<SDValue> ExtraOps = {}) {
+    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+      int64_t SImm = CN->getSExtValue();
+      uint64_t UImm = CN->getZExtValue();
+      unsigned ImmOpc = 0;
+      uint64_t ImmVal = 0;
+      switch (CC) {
+      case ISD::SETEQ:
+        if (isIntN(Opcodes.ImmWidth, SImm)) {
+          ImmOpc = Opcodes.EqImm;
+          ImmVal = static_cast<uint64_t>(SImm);
+        }
+        break;
+      case ISD::SETNE:
+        if (isIntN(Opcodes.ImmWidth, SImm)) {
+          ImmOpc = Opcodes.NeImm;
+          ImmVal = static_cast<uint64_t>(SImm);
+        }
+        break;
+      case ISD::SETLT:
+        if (isIntN(Opcodes.ImmWidth, SImm)) {
+          ImmOpc = Opcodes.LtImm;
+          ImmVal = static_cast<uint64_t>(SImm);
+        }
+        break;
+      case ISD::SETGE:
+        if (isIntN(Opcodes.ImmWidth, SImm)) {
+          ImmOpc = Opcodes.GeImm;
+          ImmVal = static_cast<uint64_t>(SImm);
+        }
+        break;
+      case ISD::SETULT:
+        if (isUIntN(Opcodes.ImmWidth, UImm)) {
+          ImmOpc = Opcodes.LtuImm;
+          ImmVal = UImm;
+        }
+        break;
+      case ISD::SETUGE:
+        if (isUIntN(Opcodes.ImmWidth, UImm)) {
+          ImmOpc = Opcodes.GeuImm;
+          ImmVal = UImm;
+        }
+        break;
+      default:
+        break;
+      }
+      if (ImmOpc) {
+        SmallVector<SDValue, 4> Ops = {
+            LHS, CurDAG->getTargetConstant(static_cast<uint32_t>(ImmVal), dl,
+                                           MVT::i32)};
+        Ops.append(ExtraOps.begin(), ExtraOps.end());
+        return CurDAG->getMachineNode(ImmOpc, dl, ResVT, Ops);
+      }
+    }
+
+    unsigned RegOpc = 0;
+    switch (CC) {
+    case ISD::SETEQ:
+      RegOpc = Opcodes.EqReg;
+      break;
+    case ISD::SETNE:
+      RegOpc = Opcodes.NeReg;
+      break;
+    case ISD::SETLT:
+      RegOpc = Opcodes.LtReg;
+      break;
+    case ISD::SETGE:
+      RegOpc = Opcodes.GeReg;
+      break;
+    case ISD::SETULT:
+      RegOpc = Opcodes.LtuReg;
+      break;
+    case ISD::SETUGE:
+      RegOpc = Opcodes.GeuReg;
+      break;
+    default:
+      llvm_unreachable(Opcodes.UnsupportedMsg);
+    }
+
+    SmallVector<SDValue, 4> Ops = {LHS, RHS};
+    Ops.append(ExtraOps.begin(), ExtraOps.end());
+    return CurDAG->getMachineNode(RegOpc, dl, ResVT, Ops);
+  }
+
   bool matchStaticAddr(SDValue Addr, StaticAddrKind &Kind,
                        SDValue &TargetSym) const {
     switch (Addr.getOpcode()) {
@@ -797,177 +890,54 @@ public:
       break;
     }
     case TriCoreISD::BR_CC: {
+      static constexpr CmpOpcodes BrCCOpcodes = {
+          4,
+          TriCore::JEQ32_ri,
+          TriCore::JNE32_ri,
+          TriCore::JLT32_ri,
+          TriCore::JGE32_ri,
+          TriCore::JLTU32_ri,
+          TriCore::JGEU32_ri,
+          TriCore::JEQ32_rr,
+          TriCore::JNE32_rr,
+          TriCore::JLT32_rr,
+          TriCore::JGE32_rr,
+          TriCore::JLTU32_rr,
+          TriCore::JGEU32_rr,
+          "Unsupported TriCore BR_CC condition code",
+      };
       SDValue Chain = N->getOperand(0);
       auto CC = static_cast<ISD::CondCode>(
           cast<ConstantSDNode>(N->getOperand(1))->getZExtValue());
       SDValue LHS = N->getOperand(2);
       SDValue RHS = N->getOperand(3);
       SDValue Dest = N->getOperand(4);
-      if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
-        int64_t SImm = CN->getSExtValue();
-        uint64_t UImm = CN->getZExtValue();
-        unsigned ImmOpc = 0;
-        uint64_t ImmVal = 0;
-        switch (CC) {
-        case ISD::SETEQ:
-          if (isInt<4>(SImm)) {
-            ImmOpc = TriCore::JEQ32_ri;
-            ImmVal = static_cast<uint64_t>(SImm);
-          }
-          break;
-        case ISD::SETNE:
-          if (isInt<4>(SImm)) {
-            ImmOpc = TriCore::JNE32_ri;
-            ImmVal = static_cast<uint64_t>(SImm);
-          }
-          break;
-        case ISD::SETLT:
-          if (isInt<4>(SImm)) {
-            ImmOpc = TriCore::JLT32_ri;
-            ImmVal = static_cast<uint64_t>(SImm);
-          }
-          break;
-        case ISD::SETGE:
-          if (isInt<4>(SImm)) {
-            ImmOpc = TriCore::JGE32_ri;
-            ImmVal = static_cast<uint64_t>(SImm);
-          }
-          break;
-        case ISD::SETULT:
-          if (isUInt<4>(UImm)) {
-            ImmOpc = TriCore::JLTU32_ri;
-            ImmVal = UImm;
-          }
-          break;
-        case ISD::SETUGE:
-          if (isUInt<4>(UImm)) {
-            ImmOpc = TriCore::JGEU32_ri;
-            ImmVal = UImm;
-          }
-          break;
-        default:
-          break;
-        }
-        if (ImmOpc) {
-          ReplaceNode(
-              N, CurDAG->getMachineNode(
-                     ImmOpc, dl, MVT::Other,
-                     {LHS,
-                      CurDAG->getTargetConstant(static_cast<uint32_t>(ImmVal),
-                                                dl, MVT::i32),
-                      Dest, Chain}));
-          return;
-        }
-      }
-      unsigned Opc = 0;
-      switch (CC) {
-      case ISD::SETEQ:
-        Opc = TriCore::JEQ32_rr;
-        break;
-      case ISD::SETNE:
-        Opc = TriCore::JNE32_rr;
-        break;
-      case ISD::SETLT:
-        Opc = TriCore::JLT32_rr;
-        break;
-      case ISD::SETGE:
-        Opc = TriCore::JGE32_rr;
-        break;
-      case ISD::SETULT:
-        Opc = TriCore::JLTU32_rr;
-        break;
-      case ISD::SETUGE:
-        Opc = TriCore::JGEU32_rr;
-        break;
-      default:
-        llvm_unreachable("Unsupported TriCore BR_CC condition code");
-      }
-      ReplaceNode(N, CurDAG->getMachineNode(Opc, dl, MVT::Other,
-                                            {LHS, RHS, Dest, Chain}));
+      ReplaceNode(N, selectIntCmp(dl, CC, LHS, RHS, BrCCOpcodes, MVT::Other,
+                                  {Dest, Chain}));
       return;
     }
     case TriCoreISD::SETCC: {
+      static constexpr CmpOpcodes SetCCOpcodes = {
+          9,
+          TriCore::EQ32_ri,
+          TriCore::NE32_ri,
+          TriCore::LT32_ri,
+          TriCore::GE32_ri,
+          TriCore::LTU32_ri,
+          TriCore::GEU32_ri,
+          TriCore::EQ32_rr,
+          TriCore::NE32_rr,
+          TriCore::LT32_rr,
+          TriCore::GE32_rr,
+          TriCore::LTU32_rr,
+          TriCore::GEU32_rr,
+          "Unsupported TriCore SETCC condition code",
+      };
       auto CC = static_cast<ISD::CondCode>(
           cast<ConstantSDNode>(N->getOperand(0))->getZExtValue());
       SDValue LHS = N->getOperand(1);
       SDValue RHS = N->getOperand(2);
-      if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
-        int64_t SImm = CN->getSExtValue();
-        uint64_t UImm = CN->getZExtValue();
-        unsigned ImmOpc = 0;
-        uint64_t ImmVal = 0;
-        switch (CC) {
-        case ISD::SETEQ:
-          if (isInt<9>(SImm)) {
-            ImmOpc = TriCore::EQ32_ri;
-            ImmVal = static_cast<uint64_t>(SImm);
-          }
-          break;
-        case ISD::SETNE:
-          if (isInt<9>(SImm)) {
-            ImmOpc = TriCore::NE32_ri;
-            ImmVal = static_cast<uint64_t>(SImm);
-          }
-          break;
-        case ISD::SETLT:
-          if (isInt<9>(SImm)) {
-            ImmOpc = TriCore::LT32_ri;
-            ImmVal = static_cast<uint64_t>(SImm);
-          }
-          break;
-        case ISD::SETGE:
-          if (isInt<9>(SImm)) {
-            ImmOpc = TriCore::GE32_ri;
-            ImmVal = static_cast<uint64_t>(SImm);
-          }
-          break;
-        case ISD::SETULT:
-          if (isUInt<9>(UImm)) {
-            ImmOpc = TriCore::LTU32_ri;
-            ImmVal = UImm;
-          }
-          break;
-        case ISD::SETUGE:
-          if (isUInt<9>(UImm)) {
-            ImmOpc = TriCore::GEU32_ri;
-            ImmVal = UImm;
-          }
-          break;
-        default:
-          break;
-        }
-        if (ImmOpc) {
-          ReplaceNode(
-              N, CurDAG->getMachineNode(
-                     ImmOpc, dl, MVT::i32, LHS,
-                     CurDAG->getTargetConstant(ImmVal, dl, MVT::i32)));
-          return;
-        }
-      }
-      unsigned Opc = 0;
-      switch (CC) {
-      case ISD::SETEQ:
-        Opc = TriCore::EQ32_rr;
-        break;
-      case ISD::SETNE:
-        Opc = TriCore::NE32_rr;
-        break;
-      case ISD::SETLT:
-        Opc = TriCore::LT32_rr;
-        break;
-      case ISD::SETGE:
-        Opc = TriCore::GE32_rr;
-        break;
-      case ISD::SETULT:
-        Opc = TriCore::LTU32_rr;
-        break;
-      case ISD::SETUGE:
-        Opc = TriCore::GEU32_rr;
-        break;
-      default:
-        llvm_unreachable("Unsupported TriCore SETCC condition code");
-      }
-      ReplaceNode(N, CurDAG->getMachineNode(Opc, dl, MVT::i32, LHS, RHS));
+      ReplaceNode(N, selectIntCmp(dl, CC, LHS, RHS, SetCCOpcodes, MVT::i32));
       return;
     }
     default:
