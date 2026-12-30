@@ -230,6 +230,86 @@
       },
       "flags": {},
       "blocks": {}
+    },
+    {
+      "output": "bsp/tricore-tc4xx/ram-hil.x",
+      "template": "bsp/common/ld/tricore-ram-hil.x.in",
+      "header_comments": [
+        "/* RustAuto RAM-only HIL Linker Script for Infineon AURIX TC4D9XP (Core 0, TC1.8) */",
+        "/* Places code/rodata in PSPR0 and mailbox/data/bss/CSA/stack in upper DSPR0.     */",
+        "/* Zero sections are placed in PFLASH (0x8000_0000 / 0xA000_0000).                */"
+      ],
+      "memory_groups": [
+        [
+          ["PSPR0", "(rwx)", "0x70100000", "64K"],
+          ["DSPR0", "(rwx)", "0x70030000", "32K"]
+        ]
+      ],
+      "vars": {
+        "CSA_SIZE": "8K",
+        "HEAP_SIZE": "4K",
+        "STACK_SIZE": "4K",
+        "ISTACK0_SIZE": "2K",
+        "TEXT_END_ALIGN": "",
+        "RODATA_REGION": "PSPR0",
+        "DATA_REGION": "DSPR0",
+        "MAILBOX_REGION": "DSPR0"
+      },
+      "flags": {},
+      "blocks": {
+        "section_body_order": [
+          "rodata_eh",
+          "pspr_code",
+          "clear_sec",
+          "mailbox",
+          "sdata",
+          "heap",
+          "prf",
+          "data_bss_noinit_csa",
+          "stacks"
+        ]
+      }
+    },
+    {
+      "output": "bsp/tricore-tc4xx/ram-hil-std.x",
+      "template": "bsp/common/ld/tricore-ram-hil.x.in",
+      "header_comments": [
+        "/* RustAuto RAM-only HIL Linker Script for Rust std + panic=unwind on TC4D9XP */",
+        "/* Places .text in PSPR0 (64 KiB) and rodata/EH/data/bss/CSA/heap/stack in    */",
+        "/* DSPR0_DATA (128 KiB), with a fixed 128B mailbox at 0x7003_0000.             */",
+        "/* Zero sections are placed in PFLASH (0x8000_0000 / 0xA000_0000).             */"
+      ],
+      "memory_groups": [
+        [
+          ["PSPR0", "(rwx)", "0x70100000", "64K"],
+          ["DSPR0_DATA", "(rwx)", "0x70010000", "128K"],
+          ["DSPR0_MBOX", "(rwx)", "0x70030000", "4K"]
+        ]
+      ],
+      "vars": {
+        "CSA_SIZE": "8K",
+        "HEAP_SIZE": "16K",
+        "STACK_SIZE": "16K",
+        "ISTACK0_SIZE": "4K",
+        "TEXT_END_ALIGN": "    . = ALIGN(4);",
+        "RODATA_REGION": "DSPR0_DATA",
+        "DATA_REGION": "DSPR0_DATA",
+        "MAILBOX_REGION": "DSPR0_MBOX"
+      },
+      "flags": {},
+      "blocks": {
+        "section_body_order": [
+          "pspr_code",
+          "rodata_eh",
+          "clear_sec",
+          "sdata",
+          "prf",
+          "data_bss_noinit_csa",
+          "heap",
+          "stacks",
+          "mailbox"
+        ]
+      }
     }
   ]
 }

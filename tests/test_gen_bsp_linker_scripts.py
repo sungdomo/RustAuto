@@ -27,6 +27,8 @@ GENERATED_SCRIPTS = (
     "bsp/tricore-tc4xx/memory.x",
     "bsp/rh850-u2x/ram-hil-u2b.x",
     "bsp/rh850-u2x/ram-hil-u2b-std.x",
+    "bsp/tricore-tc4xx/ram-hil.x",
+    "bsp/tricore-tc4xx/ram-hil-std.x",
 )
 
 
@@ -43,7 +45,7 @@ class TestGenBspLinkerScripts(unittest.TestCase):
     def test_check_passes_on_clean_repo(self) -> None:
         proc = self._run_gen("--check")
         self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
-        self.assertIn("OK: all 6 generated BSP linker scripts match templates.", proc.stdout)
+        self.assertIn("OK: all 8 generated BSP linker scripts match templates.", proc.stdout)
 
     def test_generated_headers_present(self) -> None:
         for rel in GENERATED_SCRIPTS:

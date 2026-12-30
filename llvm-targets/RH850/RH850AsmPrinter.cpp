@@ -6,6 +6,7 @@
 
 #include "MCTargetDesc/RH850InstPrinter.h"
 #include "MCTargetDesc/RH850MCTargetDesc.h"
+#include "RustAutoAsmPrinter.h"
 #include "RH850.h"
 #include "RH850MCInstLower.h"
 #include "RH850Subtarget.h"
@@ -47,25 +48,8 @@ public:
 
 bool RH850AsmPrinter::PrintAsmOperand(const MachineInstr *MI, unsigned OpNo,
                                       const char *ExtraCode, raw_ostream &O) {
-  if (ExtraCode && ExtraCode[0])
-    return AsmPrinter::PrintAsmOperand(MI, OpNo, ExtraCode, O);
-
-  const MachineOperand &MO = MI->getOperand(OpNo);
-  if (MO.isReg()) {
-    O << RH850InstPrinter::getRegisterName(MO.getReg());
-    return false;
-  }
-  if (MO.isImm()) {
-    O << MO.getImm();
-    return false;
-  }
-  if (MO.isGlobal()) {
-    getSymbol(MO.getGlobal())->print(O, MAI);
-    if (MO.getOffset())
-      O << '+' << MO.getOffset();
-    return false;
-  }
-  return AsmPrinter::PrintAsmOperand(MI, OpNo, ExtraCode, O);
+  return rustauto::printAsmOperandCommon<RH850InstPrinter>(*this, MI, OpNo,
+                                                           ExtraCode, O);
 }
 
 bool RH850AsmPrinter::PrintAsmMemoryOperand(const MachineInstr *MI,

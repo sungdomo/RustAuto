@@ -429,7 +429,7 @@ test-c-runtime-host-autosar-optin:
 test-c-runtime-host: $(C_RUNTIME_HOST_TEST_TARGETS) test-c-runtime-host-autosar-optin ## Build and run host C runtime allocator and RTT console tests
 
 PYTHON_HOST_TEST_SUITES := \
-	scripts/test_elf32_util.py \
+	tests/test_elf32_util.py \
 	tests/test_hil_common.py \
 	tests/test_hil_u2b24e.py \
 	tests/validation/test_qemu_trace_tailing.py \
@@ -466,8 +466,8 @@ test: test-c-runtime-host test-python-host ## Run host C runtime, Python unit, C
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) test --workspace
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) test --manifest-path crates/rustauto-atomic64/Cargo.toml
 	python3 scripts/verify-tricore-flash-elf.py --self-test
-	python3 scripts/test_cli_contracts.py
-	python3 scripts/test_ci_cache_stamps.py
+	python3 tests/test_cli_contracts.py
+	python3 tests/test_ci_cache_stamps.py
 	python3 scripts/test-startup-parity.py --static-only
 
 qemu-smoke: ## Run rustauto-qemu-runner smoke tests

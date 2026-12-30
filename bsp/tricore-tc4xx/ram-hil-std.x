@@ -1,3 +1,9 @@
+/* GENERATED FILE -- DO NOT EDIT DIRECTLY.
+ * Template:   bsp/common/ld/tricore-ram-hil.x.in
+ * Parameters: bsp/common/ld/targets.json
+ * Regenerate: python3 scripts/gen-bsp-linker-scripts.py
+ */
+
 /* RustAuto RAM-only HIL Linker Script for Rust std + panic=unwind on TC4D9XP */
 /* Places .text in PSPR0 (64 KiB) and rodata/EH/data/bss/CSA/heap/stack in    */
 /* DSPR0_DATA (128 KiB), with a fixed 128B mailbox at 0x7003_0000.             */
@@ -5,9 +11,9 @@
 
 MEMORY
 {
-  PSPR0      (rwx) : ORIGIN = 0x70100000, LENGTH = 64K
-  DSPR0_DATA (rwx) : ORIGIN = 0x70010000, LENGTH = 128K
-  DSPR0_MBOX (rwx) : ORIGIN = 0x70030000, LENGTH = 4K
+  PSPR0          (rwx) : ORIGIN = 0x70100000, LENGTH = 64K
+  DSPR0_DATA     (rwx) : ORIGIN = 0x70010000, LENGTH = 128K
+  DSPR0_MBOX     (rwx) : ORIGIN = 0x70030000, LENGTH = 4K
 }
 
 ENTRY(_start)

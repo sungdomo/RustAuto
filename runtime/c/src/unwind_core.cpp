@@ -24,13 +24,7 @@ static constexpr int kUaSearchPhase = 1;
 static constexpr int kUaCleanupPhase = 2;
 static constexpr int kUaHandlerFrame = 4;
 
-/* Itanium _Unwind_Exception header (offsets: class @0, cleanup @8, private @12/16). */
-struct UnwindException {
-  uint64_t exception_class;
-  void (*exception_cleanup)(int reason, UnwindException *exc);
-  uint32_t private_1;
-  uint32_t private_2;
-};
+#include "unwind_abi.h"
 
 struct _Unwind_Context {
   uintptr_t ip;

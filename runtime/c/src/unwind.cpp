@@ -44,14 +44,9 @@ static constexpr int kExcPtrReg = 0;
 static constexpr int kExcSelReg = 1;
 #endif
 
-/* Itanium _Unwind_Exception + __cxa_exception header placed directly before thrown object. */
-struct UnwindException {
-  uint64_t exception_class;
-  void (*exception_cleanup)(int reason, UnwindException *exc);
-  uint32_t private_1;
-  uint32_t private_2;
-};
+#include "unwind_abi.h"
 
+/* Itanium __cxa_exception header placed directly before thrown object. */
 struct CxaException {
   const std::type_info *exceptionType;
   void (*exceptionDestructor)(void *);

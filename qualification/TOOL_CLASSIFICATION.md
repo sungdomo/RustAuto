@@ -52,7 +52,7 @@ Tool Impact (**TI**) and Tool Error Detection (**TD**) follow ISO 26262-8:2018 T
 | `rustauto-image` | Converts ELF to binary/SREC/HEX flash images | Corrupt output image bytes or address offset | TI2 | TD2 | **TCL2** | Method 1c / downstream flash CRC | `cargo test -p rustauto-image` |
 | `rustauto-runner` | Launches QEMU/GDB/external HIL runners | Misreports exit code or register readout | TI2 | TD2 | **TCL2** | Method 1b/1c (Verification environment) | `make qemu-smoke`, `cargo test -p rustauto-qemu-runner` |
 | `cargo-rustauto-new` | Scaffolds starter project templates | Generates wrong default flag (caught by `safety-check`) | TI2 | TD1 | **TCL1** | Downstream build & `rustauto-safety-check` | `cargo test -p cargo-rustauto-new` |
-| `rustauto-up` | Downloads/installs/activates toolchain archives | Corrupted install (caught by SHA-256 + `self-test`) | TI2 | TD1 | **TCL1** | Archive SHA-256 & `rustauto-self-test` | `scripts/test_cli_contracts.py` |
+| `rustauto-up` | Downloads/installs/activates toolchain archives | Corrupted install (caught by SHA-256 + `self-test`) | TI2 | TD1 | **TCL1** | Archive SHA-256 & `rustauto-self-test` | `tests/test_cli_contracts.py` |
 | `rustfmt`, `clippy-driver`, `clangd` | Developer formatting, linting, and IDE navigation | Cosmetic/advisory diagnostic error | TI1 | — | **TCL1** | No qualification required (not primary safety proof) | `make lint` |
 
 ---

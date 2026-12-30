@@ -15,10 +15,12 @@ import tempfile
 import unittest
 from unittest import mock
 
-import cli_util
+ROOT_DIR = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = ROOT_DIR / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
-SCRIPTS_DIR = Path(__file__).resolve().parent
-ROOT_DIR = SCRIPTS_DIR.parent
+import cli_util  # noqa: E402
 
 ALL_NINE_SCRIPTS: tuple[tuple[str, list[str]], ...] = (
     ("test-standalone-c.py", [sys.executable, str(SCRIPTS_DIR / "test-standalone-c.py")]),

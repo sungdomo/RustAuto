@@ -324,7 +324,7 @@
       ],
       "test_artifacts": [
         "crates/rustauto-stack-analyzer/tests/cli_integration.rs",
-        "scripts/test_cli_contracts.py"
+        "tests/test_cli_contracts.py"
       ],
       "make_gates": [
         "test-safety"
@@ -467,7 +467,7 @@
         "mk/packaging.mk"
       ],
       "test_artifacts": [
-        "scripts/test_cli_contracts.py",
+        "tests/test_cli_contracts.py",
         "crates/cargo-rustauto-new/src/tests.rs",
         "crates/rustauto-targets/tests/rustauto_up_integration.rs"
       ],

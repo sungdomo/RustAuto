@@ -1,11 +1,17 @@
+/* GENERATED FILE -- DO NOT EDIT DIRECTLY.
+ * Template:   bsp/common/ld/tricore-ram-hil.x.in
+ * Parameters: bsp/common/ld/targets.json
+ * Regenerate: python3 scripts/gen-bsp-linker-scripts.py
+ */
+
 /* RustAuto RAM-only HIL Linker Script for Infineon AURIX TC4D9XP (Core 0, TC1.8) */
 /* Places code/rodata in PSPR0 and mailbox/data/bss/CSA/stack in upper DSPR0.     */
 /* Zero sections are placed in PFLASH (0x8000_0000 / 0xA000_0000).                */
 
 MEMORY
 {
-  PSPR0 (rwx) : ORIGIN = 0x70100000, LENGTH = 64K
-  DSPR0 (rwx) : ORIGIN = 0x70030000, LENGTH = 32K
+  PSPR0          (rwx) : ORIGIN = 0x70100000, LENGTH = 64K
+  DSPR0          (rwx) : ORIGIN = 0x70030000, LENGTH = 32K
 }
 
 ENTRY(_start)
@@ -43,6 +49,7 @@ SECTIONS
     . = ALIGN(256);
     KEEP(*(.text.hv_trap_table))
     *(.text .text.*)
+
   } > PSPR0
 
   .rodata : ALIGN(4)

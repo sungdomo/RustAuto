@@ -19,8 +19,8 @@ import tomllib
 import unittest
 from unittest import mock
 
-SCRIPTS_DIR = Path(__file__).resolve().parent
-ROOT_DIR = SCRIPTS_DIR.parent
+ROOT_DIR = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = ROOT_DIR / "scripts"
 
 SYSROOT_TARGETS = (
     "tricore-tc162-unknown-none-eabi",
