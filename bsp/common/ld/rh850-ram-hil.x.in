@@ -154,7 +154,7 @@ SECTIONS
   __LRAM_BEGIN = __BSS_BEGIN;
   __LRAM_END   = ORIGIN(LOCAL_RAM) + LENGTH(LOCAL_RAM);
 
-  /* Shared multi-PE Cluster RAM sections */
+  /* Shared multi-PE Cluster RAM initialized section (e.g. _SEGGER_RTT, g_rand_state) */
   .shared_data : ALIGN(4)
   {
     __SHARED_DATA_BEGIN = .;
@@ -164,6 +164,7 @@ SECTIONS
   } > CLUSTER_RAM
   __SHARED_DATA_LMA = LOADADDR(.shared_data);
 
+  /* Shared multi-PE Cluster RAM zero-initialized section (e.g. rustauto-atomic64 LOCKS) */
   .shared_bss (NOLOAD) : ALIGN(4)
   {
     __SHARED_BSS_BEGIN = .;
@@ -171,6 +172,10 @@ SECTIONS
     . = ALIGN(4);
     __SHARED_BSS_END = .;
   } > CLUSTER_RAM
+
+  /* Bound Cluster RAM ECC zeroing to zero-initialized CLUSTER_RAM while preserving .shared_data. */
+  __CRAM_BEGIN = __SHARED_BSS_BEGIN;
+  __CRAM_END   = ORIGIN(CLUSTER_RAM) + LENGTH(CLUSTER_RAM);
 
   .noinit (NOLOAD) : ALIGN(4)
   {

@@ -1259,13 +1259,13 @@ _Static_assert(sizeof(SEGGER_RTT_CB) == 72u, "SEGGER_RTT_CB must be 72 bytes on 
 #endif
 #endif
 
-static char g_rtt_up_buf[RUSTAUTO_RTT_BUFFER_SIZE];
-static char g_rtt_down_buf[RUSTAUTO_RTT_DOWN_BUFFER_SIZE];
-static rustauto_spinlock_t g_rtt_up_lock = RUSTAUTO_SPINLOCK_INIT;
-static rustauto_spinlock_t g_rtt_down_lock = RUSTAUTO_SPINLOCK_INIT;
-volatile uint32_t _rustauto_rtt_dropped = 0u;
+static RUSTAUTO_SHARED_BSS char g_rtt_up_buf[RUSTAUTO_RTT_BUFFER_SIZE];
+static RUSTAUTO_SHARED_BSS char g_rtt_down_buf[RUSTAUTO_RTT_DOWN_BUFFER_SIZE];
+static RUSTAUTO_SHARED_BSS rustauto_spinlock_t g_rtt_up_lock = RUSTAUTO_SPINLOCK_INIT;
+static RUSTAUTO_SHARED_BSS rustauto_spinlock_t g_rtt_down_lock = RUSTAUTO_SPINLOCK_INIT;
+RUSTAUTO_SHARED_BSS volatile uint32_t _rustauto_rtt_dropped = 0u;
 
-SEGGER_RTT_CB _SEGGER_RTT = {
+RUSTAUTO_SHARED_DATA SEGGER_RTT_CB _SEGGER_RTT = {
     {'S', 'E', 'G', 'G', 'E', 'R', ' ', 'R', 'T', 'T', 0, 0, 0, 0, 0, 0},
     1,
     1,

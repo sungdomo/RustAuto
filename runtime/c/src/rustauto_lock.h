@@ -19,6 +19,18 @@ typedef struct {
 
 #define RUSTAUTO_SPINLOCK_INIT { 0u }
 
+/* On Renesas RH850/U2x, default .bss and .data map to PE-private self-mapped
+ * LOCAL_RAM (0xFDE00000). Shared multi-core runtime globals and spinlocks must
+ * be placed in globally shared CLUSTER_RAM (0xFE000000) via .shared_bss and
+ * .shared_data. On all other targets (TriCore, host), these expand to nothing. */
+#if defined(__RH850__)
+#define RUSTAUTO_SHARED_BSS __attribute__((section(".shared_bss")))
+#define RUSTAUTO_SHARED_DATA __attribute__((section(".shared_data")))
+#else
+#define RUSTAUTO_SHARED_BSS
+#define RUSTAUTO_SHARED_DATA
+#endif
+
 static inline uint32_t rustauto_irq_disable_save(void) {
 #if defined(__TRICORE__)
   return __tricore_disable_and_save();

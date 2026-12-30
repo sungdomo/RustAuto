@@ -30,7 +30,7 @@
 int __llvm_profile_runtime __attribute__((weak)) = 0;
 
 /* SMP synchronization lock protecting counter resets and profile snapshots. */
-static rustauto_spinlock_t g_profile_lock = RUSTAUTO_SPINLOCK_INIT;
+static RUSTAUTO_SHARED_BSS rustauto_spinlock_t g_profile_lock = RUSTAUTO_SPINLOCK_INIT;
 
 /* Linker-script section boundaries (0 bytes when uninstrumented). */
 extern const uint8_t __start___llvm_prf_data[];
