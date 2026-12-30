@@ -83,29 +83,51 @@ package-toolchain: build-safety-tools build-sysroot build-atomic64 build-rh850-h
 	(cd build/release && sha256sum rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz > rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz.sha256)
 	@echo "Self-contained toolchain tarball built."
 
-test-package-standalone: package-toolchain ## Verify Cargo demos build offline from release tarball
-	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
-	tar -xzf build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz -C "$$tmp"; \
-	pkg_dir="$$tmp/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64"; \
+PACKAGE_STANDALONE_STAMP := build/package-standalone/.unpacked.stamp
+PACKAGE_STANDALONE_UNPACK_DIR := build/package-standalone/unpacked
+PACKAGE_STANDALONE_PKG_DIR := $(PACKAGE_STANDALONE_UNPACK_DIR)/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64
+PACKAGE_STANDALONE_NOSTD_ELFS := $(foreach t,$(SYSROOT_TARGETS),build/package-standalone/cargo-nostd-demo/$(t)/release/cargo-nostd-demo)
+PACKAGE_STANDALONE_C_FFI_ELFS := $(foreach t,$(SYSROOT_TARGETS),build/package-standalone/cargo-c-ffi-demo/$(t)/release/cargo-c-ffi-demo)
+PACKAGE_STANDALONE_STD_ELFS := $(foreach t,$(STD_SYSROOT_TARGETS),build/package-standalone/cargo-std-demo/$(t)/release/cargo-std-demo)
+PACKAGE_STANDALONE_ELFS := $(PACKAGE_STANDALONE_NOSTD_ELFS) $(PACKAGE_STANDALONE_C_FFI_ELFS) $(PACKAGE_STANDALONE_STD_ELFS)
+
+$(PACKAGE_STANDALONE_STAMP): package-toolchain $(FORCE_PREREQ)
+	@rm -rf $(PACKAGE_STANDALONE_UNPACK_DIR)
+	@mkdir -p $(PACKAGE_STANDALONE_UNPACK_DIR)
+	tar -xzf build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz -C $(PACKAGE_STANDALONE_UNPACK_DIR)
+	@touch $@
+
+define BUILD_PACKAGE_STANDALONE_TARGET
+	@mkdir -p $(@D)
+	@set -e; t="$(2)"; \
+	pkg_dir="$(CURDIR)/$(PACKAGE_STANDALONE_PKG_DIR)"; \
 	tc_bin="$$pkg_dir/toolchain/bin"; \
 	tc_cargo="$$tc_bin/cargo"; \
-	mkdir -p "$$tmp/work/examples" "$$tmp/work/crates"; \
-	cp -a "$$pkg_dir/crates/rustauto-cc" "$$tmp/work/crates/rustauto-cc"; \
-	for demo in cargo-nostd-demo cargo-c-ffi-demo cargo-std-demo; do \
-		cp -a "$$pkg_dir/examples/$$demo" "$$tmp/work/examples/$$demo"; \
-	done; \
-	for demo in cargo-nostd-demo cargo-c-ffi-demo; do \
-		for t in $(SYSROOT_TARGETS); do \
-			(cd "$$tmp/work/examples/$$demo" && env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR PATH="$$tc_bin:$(PATH)" "$$tc_cargo" build --offline --release --target "$$t"); \
-			elf="$$tmp/work/examples/$$demo/target/$$t/release/$$demo"; \
-			if [ "$$t" = "tricore-tc18-unknown-none-eabi" ]; then readelf -S "$$elf" | grep -q " 7000" && ! readelf -S "$$elf" | grep -q " d000"; fi; \
-			$(LLVM_DWARFDUMP) --verify "$$elf"; \
-		done; \
-	done; \
-	for t in $(STD_SYSROOT_TARGETS); do \
-		(cd "$$tmp/work/examples/cargo-std-demo" && env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR PATH="$$tc_bin:$(PATH)" "$$tc_cargo" build --offline --release --target "$$t"); \
-		$(LLVM_DWARFDUMP) --verify "$$tmp/work/examples/cargo-std-demo/target/$$t/release/cargo-std-demo"; \
-	done
+	tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	mkdir -p "$$tmp/examples" "$$tmp/crates"; \
+	cp -a "$$pkg_dir/examples/$(1)" "$$tmp/examples/$(1)"; \
+	cp -a "$$pkg_dir/crates/rustauto-cc" "$$tmp/crates/rustauto-cc"; \
+	target_dir="$(CURDIR)/build/package-standalone/.target/$(1)/$$t"; \
+	(cd "$$tmp/examples/$(1)" && env -u RUSTC -u RUSTAUTO_TOOLCHAIN_DIR \
+		PATH="$$tc_bin:$(PATH)" \
+		CARGO_TARGET_DIR="$$target_dir" \
+		"$$tc_cargo" build --offline --release --target "$$t"); \
+	elf="$$target_dir/$$t/release/$(1)"; \
+	$(3) \
+	$(LLVM_DWARFDUMP) --verify "$$elf"; \
+	cp -f "$$elf" "$@"
+endef
+
+$(PACKAGE_STANDALONE_NOSTD_ELFS): build/package-standalone/cargo-nostd-demo/%/release/cargo-nostd-demo: $(PACKAGE_STANDALONE_STAMP) $(FORCE_PREREQ)
+	$(call BUILD_PACKAGE_STANDALONE_TARGET,cargo-nostd-demo,$*,if [ "$$t" = "tricore-tc18-unknown-none-eabi" ]; then readelf -S "$$elf" | grep -q " 7000" && ! readelf -S "$$elf" | grep -q " d000"; fi;)
+
+$(PACKAGE_STANDALONE_C_FFI_ELFS): build/package-standalone/cargo-c-ffi-demo/%/release/cargo-c-ffi-demo: $(PACKAGE_STANDALONE_STAMP) $(FORCE_PREREQ)
+	$(call BUILD_PACKAGE_STANDALONE_TARGET,cargo-c-ffi-demo,$*,if [ "$$t" = "tricore-tc18-unknown-none-eabi" ]; then readelf -S "$$elf" | grep -q " 7000" && ! readelf -S "$$elf" | grep -q " d000"; fi;)
+
+$(PACKAGE_STANDALONE_STD_ELFS): build/package-standalone/cargo-std-demo/%/release/cargo-std-demo: $(PACKAGE_STANDALONE_STAMP) $(FORCE_PREREQ)
+	$(call BUILD_PACKAGE_STANDALONE_TARGET,cargo-std-demo,$*,)
+
+test-package-standalone: package-toolchain $(PACKAGE_STANDALONE_ELFS) ## Verify Cargo demos build offline from release tarball
 	@echo "Standalone release tarball Cargo example builds passed for all 3 demos across all targets."
 
 test-release-tarball: package-toolchain ## Verify release tarball integrity and installer

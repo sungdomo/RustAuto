@@ -463,31 +463,69 @@ $(foreach s,$(CMAKE_DEMO_SPECS),$(eval $(call CMAKE_DEMO_RULE,$(word 1,$(subst :
 test-cmake-example: install-toolchain test-cmake-validation build/cmake-demo/host_demo $(CMAKE_DEMO_ELFS) ## Verify CMake cross-compilation example
 	python3 scripts/run-qemu-check.py "build/cmake-demo/tc37x/cmake_cpp_demo.elf=@exit:build/cmake-demo/host_demo:CMake demo"
 
-test-lto: test-link install-toolchain build/bsp/tricore_start_qemu.o build/bsp/rh850_start.o ## Verify Full LTO, ThinLTO, and cross-lang ThinLTO
-	@mkdir -p build/clang-lto
-	$(HOST_CC) -O2 -Wall -Werror tests/clang/lto/lto_c_lib.c tests/clang/lto/lto_c_main.c -o build/clang-lto/host_c
-	$(HOST_CXX) -std=c++17 -O2 -Wall -Werror tests/clang/lto/lto_cpp_lib.cpp tests/clang/lto/lto_cpp_main.cpp -o build/clang-lto/host_cpp
-	@set -e; \
-	for mode in "-flto" "-flto=thin"; do \
-		tag=$$(echo "$$mode" | tr -d -- '-='); \
-		$(TOOLCHAIN_BIN)/clang --target=tricore-unknown-none-eabi -mcpu=tc37x -O2 -g $$mode tests/clang/lto/lto_c_lib.c tests/clang/lto/lto_c_main.c -o build/clang-lto/c_tc37_$$tag.elf; \
-		$(TOOLCHAIN_BIN)/clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -g $$mode tests/clang/lto/lto_c_lib.c tests/clang/lto/lto_c_main.c -o build/clang-lto/c_tc49_$$tag.elf; \
-		$(TOOLCHAIN_BIN)/clang --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -O2 -g $$mode tests/clang/lto/lto_c_lib.c tests/clang/lto/lto_c_main.c -o build/clang-lto/c_rh850_$$tag.elf; \
-		$(TOOLCHAIN_BIN)/clang++ --target=tricore-unknown-none-eabi -mcpu=tc37x -std=c++17 -fno-exceptions -fno-rtti -O2 -g $$mode tests/clang/lto/lto_cpp_lib.cpp tests/clang/lto/lto_cpp_main.cpp -o build/clang-lto/cpp_tc37_$$tag.elf; \
-		$(TOOLCHAIN_BIN)/clang++ --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -std=c++17 -fno-exceptions -fno-rtti -O2 -g $$mode tests/clang/lto/lto_cpp_lib.cpp tests/clang/lto/lto_cpp_main.cpp -o build/clang-lto/cpp_rh850_$$tag.elf; \
-		readelf -h build/clang-lto/c_tc49_$$tag.elf | grep -q "0x80000"; \
-		readelf -h build/clang-lto/c_rh850_$$tag.elf | grep -q "0x301501"; \
-		readelf -h build/clang-lto/cpp_rh850_$$tag.elf | grep -q "0x301501"; \
-		for e in c_tc37 c_tc49 c_rh850 cpp_tc37 cpp_rh850; do $(LLVM_DWARFDUMP) --verify build/clang-lto/$${e}_$$tag.elf; done; \
-	done
-	$(TOOLCHAIN_BIN)/clang --target=tricore-unknown-none-eabi -mcpu=tc37x -ffreestanding -O2 -g -flto=thin -c tests/clang/lto/lto_ffi_c.c -o build/clang-lto/ffi_c_tc37.bc.o
-	$(TOOLCHAIN_BIN)/clang --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -ffreestanding -O2 -g -flto=thin -c tests/clang/lto/lto_ffi_c.c -o build/clang-lto/ffi_c_rh850.bc.o
-	$(call RUSTC_TC_NOSTD,tricore-tc162-unknown-none-eabi) -O -g -C linker-plugin-lto -C lto=thin -C link-arg=-Tbsp/tricore-tc3xx/qemu-testboard.x -C link-arg=build/bsp/tricore_start_qemu.o -C link-arg=build/clang-lto/ffi_c_tc37.bc.o tests/clang/lto/lto_ffi_rust.rs -o build/clang-lto/ffi_tc37_thinlto.elf
-	$(call RUSTC_TC_NOSTD,rh850-g4mh-unknown-none-eabi) -O -g -C linker-plugin-lto -C lto=thin -C link-arg=-Tbsp/rh850-u2x/memory.x -C link-arg=build/bsp/rh850_start.o -C link-arg=build/clang-lto/ffi_c_rh850.bc.o tests/clang/lto/lto_ffi_rust.rs -o build/clang-lto/ffi_rh850_thinlto.elf
-	readelf -h build/clang-lto/ffi_tc37_thinlto.elf | grep -q "0x100000" && readelf -h build/clang-lto/ffi_rh850_thinlto.elf | grep -q "0x301501"
-	$(LLVM_DWARFDUMP) --verify build/clang-lto/ffi_tc37_thinlto.elf && $(LLVM_DWARFDUMP) --verify build/clang-lto/ffi_rh850_thinlto.elf
+LTO_MODES := flto:-flto fltothin:-flto=thin
+LTO_C_SPECS := \
+	c_tc37:tricore-unknown-none-eabi:tc37x:- \
+	c_tc49:tricore-unknown-none-eabi:tc49x:0x80000 \
+	c_rh850:rh850-unknown-none-eabi:rh850g4mh:0x301501
+LTO_CPP_SPECS := \
+	cpp_tc37:tricore-unknown-none-eabi:tc37x:- \
+	cpp_rh850:rh850-unknown-none-eabi:rh850g4mh:0x301501
+LTO_FFI_SPECS := \
+	tc37:tricore-unknown-none-eabi:tc37x:tricore-tc162-unknown-none-eabi:bsp/tricore-tc3xx/qemu-testboard.x:build/bsp/tricore_start_qemu.o:0x100000 \
+	rh850:rh850-unknown-none-eabi:rh850g4mh:rh850-g4mh-unknown-none-eabi:bsp/rh850-u2x/memory.x:build/bsp/rh850_start.o:0x301501
+
+LTO_HOST_BINS := build/clang-lto/host_c build/clang-lto/host_cpp build/clang-lto/ffi_host
+LTO_C_ELFS := $(foreach m,$(LTO_MODES),$(foreach s,$(LTO_C_SPECS),build/clang-lto/$(word 1,$(subst :, ,$(s)))_$(word 1,$(subst :, ,$(m))).elf))
+LTO_CPP_ELFS := $(foreach m,$(LTO_MODES),$(foreach s,$(LTO_CPP_SPECS),build/clang-lto/$(word 1,$(subst :, ,$(s)))_$(word 1,$(subst :, ,$(m))).elf))
+LTO_FFI_ELFS := $(foreach s,$(LTO_FFI_SPECS),build/clang-lto/ffi_$(word 1,$(subst :, ,$(s)))_thinlto.elf)
+LTO_ELFS := $(LTO_C_ELFS) $(LTO_CPP_ELFS) $(LTO_FFI_ELFS)
+
+build/clang-lto/host_c: $(wildcard tests/clang/lto/lto_c_lib.c tests/clang/lto/lto_c_main.c) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror tests/clang/lto/lto_c_lib.c tests/clang/lto/lto_c_main.c -o $@
+
+build/clang-lto/host_cpp: $(wildcard tests/clang/lto/lto_cpp_lib.cpp tests/clang/lto/lto_cpp_main.cpp) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CXX) -std=c++17 -O2 -Wall -Werror tests/clang/lto/lto_cpp_lib.cpp tests/clang/lto/lto_cpp_main.cpp -o $@
+
+build/clang-lto/ffi_host: $(FORCE_PREREQ)
+	@mkdir -p $(@D)
 	@printf '#include <stdio.h>\n#include <stdint.h>\nint main(void){ uint32_t h=((uint32_t)(9*19+14*7))^0x55AAu; for(uint32_t i=0;i<4u;++i) h=(h<<3)^(h>>2)^(i+11u); printf("%%u\\n",(h%%120u)+9u); return 0; }\n' > build/clang-lto/ffi_host.c
-	$(HOST_CC) -O2 build/clang-lto/ffi_host.c -o build/clang-lto/ffi_host
+	$(HOST_CC) -O2 build/clang-lto/ffi_host.c -o $@
+
+define LTO_C_RULE
+build/clang-lto/$(1)_$(4).elf: $$(STAMP_DIR)/install-toolchain.stamp $$(wildcard tests/clang/lto/lto_c_lib.c tests/clang/lto/lto_c_main.c) $$(FORCE_PREREQ)
+	@mkdir -p $$(@D)
+	$$(TOOLCHAIN_BIN)/clang --target=$(2) -mcpu=$(3) -O2 -g $(5) tests/clang/lto/lto_c_lib.c tests/clang/lto/lto_c_main.c -o $$@
+$(if $(filter-out -,$(6)),	readelf -h $$@ | grep -q "$(6)")
+	$$(LLVM_DWARFDUMP) --verify $$@
+endef
+$(foreach m,$(LTO_MODES),$(foreach s,$(LTO_C_SPECS),$(eval $(call LTO_C_RULE,$(word 1,$(subst :, ,$(s))),$(word 2,$(subst :, ,$(s))),$(word 3,$(subst :, ,$(s))),$(word 1,$(subst :, ,$(m))),$(word 2,$(subst :, ,$(m))),$(word 4,$(subst :, ,$(s)))))))
+
+define LTO_CPP_RULE
+build/clang-lto/$(1)_$(4).elf: $$(STAMP_DIR)/install-toolchain.stamp $$(wildcard tests/clang/lto/lto_cpp_lib.cpp tests/clang/lto/lto_cpp_main.cpp) $$(FORCE_PREREQ)
+	@mkdir -p $$(@D)
+	$$(TOOLCHAIN_BIN)/clang++ --target=$(2) -mcpu=$(3) -std=c++17 -fno-exceptions -fno-rtti -O2 -g $(5) tests/clang/lto/lto_cpp_lib.cpp tests/clang/lto/lto_cpp_main.cpp -o $$@
+$(if $(filter-out -,$(6)),	readelf -h $$@ | grep -q "$(6)")
+	$$(LLVM_DWARFDUMP) --verify $$@
+endef
+$(foreach m,$(LTO_MODES),$(foreach s,$(LTO_CPP_SPECS),$(eval $(call LTO_CPP_RULE,$(word 1,$(subst :, ,$(s))),$(word 2,$(subst :, ,$(s))),$(word 3,$(subst :, ,$(s))),$(word 1,$(subst :, ,$(m))),$(word 2,$(subst :, ,$(m))),$(word 4,$(subst :, ,$(s)))))))
+
+define LTO_FFI_RULE
+build/clang-lto/ffi_c_$(1).bc.o: $$(STAMP_DIR)/install-toolchain.stamp $$(wildcard tests/clang/lto/lto_ffi_c.c) $$(FORCE_PREREQ)
+	@mkdir -p $$(@D)
+	$$(TOOLCHAIN_BIN)/clang --target=$(2) -mcpu=$(3) -ffreestanding -O2 -g -flto=thin -c tests/clang/lto/lto_ffi_c.c -o $$@
+
+build/clang-lto/ffi_$(1)_thinlto.elf: $$(STAMP_DIR)/install-toolchain.stamp $(6) build/clang-lto/ffi_c_$(1).bc.o $$(wildcard tests/clang/lto/lto_ffi_rust.rs $(5)) $$(FORCE_PREREQ)
+	@mkdir -p $$(@D)
+	$$(call RUSTC_TC_NOSTD,$(4)) -O -g -C linker-plugin-lto -C lto=thin -C link-arg=-T$(5) -C link-arg=$(6) -C link-arg=build/clang-lto/ffi_c_$(1).bc.o tests/clang/lto/lto_ffi_rust.rs -o $$@
+	readelf -h $$@ | grep -q "$(7)"
+	$$(LLVM_DWARFDUMP) --verify $$@
+endef
+$(foreach s,$(LTO_FFI_SPECS),$(eval $(call LTO_FFI_RULE,$(word 1,$(subst :, ,$(s))),$(word 2,$(subst :, ,$(s))),$(word 3,$(subst :, ,$(s))),$(word 4,$(subst :, ,$(s))),$(word 5,$(subst :, ,$(s))),$(word 6,$(subst :, ,$(s))),$(word 7,$(subst :, ,$(s))))))
+
+test-lto: test-link install-toolchain $(LTO_ELFS) $(LTO_HOST_BINS) ## Verify Full LTO, ThinLTO, and cross-lang ThinLTO
 	python3 scripts/run-qemu-check.py \
 		"build/clang-lto/c_tc37_flto.elf=@exit:build/clang-lto/host_c:C11 Full LTO" \
 		"build/clang-lto/c_tc37_fltothin.elf=@exit:build/clang-lto/host_c:C11 ThinLTO" \
