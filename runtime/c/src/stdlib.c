@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "decimal_float.h"
 #include "rustauto_lock.h"
 
 extern char __HEAP_BEGIN[];
@@ -636,37 +637,6 @@ static double scale_pow2_d(double v, int e2) {
   return v;
 }
 
-static double scale_pow10_d(double v, int e10) {
-  static const double pow10_small[23] = {
-      1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
-      1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
-      1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
-  };
-  if (e10 == 0 || v == 0.0)
-    return v;
-  if (e10 > 0) {
-    if (e10 <= 22)
-      return v * pow10_small[e10];
-    while (e10 >= 256) { v *= 1e256; e10 -= 256; }
-    if (e10 >= 128) { v *= 1e128; e10 -= 128; }
-    if (e10 >= 64)  { v *= 1e64;  e10 -= 64; }
-    if (e10 >= 32)  { v *= 1e32;  e10 -= 32; }
-    if (e10 >= 16)  { v *= 1e16;  e10 -= 16; }
-    if (e10 > 0)    { v *= pow10_small[e10]; }
-    return v;
-  }
-  int ne = -e10;
-  if (ne <= 22)
-    return v / pow10_small[ne];
-  while (ne >= 256) { v /= 1e256; ne -= 256; }
-  if (ne >= 128) { v /= 1e128; ne -= 128; }
-  if (ne >= 64)  { v /= 1e64;  ne -= 64; }
-  if (ne >= 32)  { v /= 1e32;  ne -= 32; }
-  if (ne >= 16)  { v /= 1e16;  ne -= 16; }
-  if (ne > 0)    { v /= pow10_small[ne]; }
-  return v;
-}
-
 double strtod(const char *nptr, char **endptr) {
   const char *s = nptr;
   while (isspace((unsigned char)*s))
@@ -775,85 +745,18 @@ double strtod(const char *nptr, char **endptr) {
   }
 
   /* Decimal floating-point */
-  uint64_t mant = 0ULL;
-  int sig_digits = 0;
-  int exp10 = 0;
-  int any = 0;
-  int saw_dot = 0;
-  int nonzero_dropped = 0;
-  for (;;) {
-    if (*s == '.' && !saw_dot) {
-      saw_dot = 1;
-      ++s;
-      continue;
-    }
-    if (*s < '0' || *s > '9')
-      break;
-    any = 1;
-    int d = *s - '0';
-    if (mant == 0ULL && d == 0) {
-      if (saw_dot)
-        --exp10;
-    } else if (sig_digits < 19) {
-      mant = mant * 10ULL + (uint64_t)d;
-      ++sig_digits;
-      if (saw_dot)
-        --exp10;
-    } else {
-      if (!saw_dot)
-        ++exp10;
-      if (d != 0)
-        nonzero_dropped = 1;
-    }
-    ++s;
-  }
-
-  if (!any) {
+  const char *end = s;
+  double val = 0.0;
+  unsigned int range_flags = 0u;
+  if (!__rustauto_parse_decimal_double(s, SIZE_MAX, &end, &val, &range_flags)) {
     if (endptr)
       *endptr = (char *)nptr;
     return 0.0;
   }
-
-  if (*s == 'e' || *s == 'E') {
-    const char *ep = s + 1;
-    int eneg = 0;
-    if (*ep == '-') { eneg = 1; ++ep; }
-    else if (*ep == '+') { ++ep; }
-    if (isdigit((unsigned char)*ep)) {
-      int e = 0;
-      while (isdigit((unsigned char)*ep)) {
-        if (e < 100000)
-          e = e * 10 + (*ep - '0');
-        ++ep;
-      }
-      exp10 += eneg ? -e : e;
-      s = ep;
-    }
-  }
-
   if (endptr)
-    *endptr = (char *)s;
-
-  if (mant == 0ULL)
-    return neg ? -0.0 : 0.0;
-
-  (void)nonzero_dropped;
-  if (exp10 > 350) {
+    *endptr = (char *)end;
+  if (range_flags != 0u)
     errno = ERANGE;
-    return neg ? -__builtin_huge_val() : __builtin_huge_val();
-  }
-  if (exp10 < -350) {
-    errno = ERANGE;
-    return neg ? -0.0 : 0.0;
-  }
-
-  double val = scale_pow10_d((double)mant, exp10);
-  if (__builtin_isinf(val)) {
-    errno = ERANGE;
-    val = __builtin_huge_val();
-  } else if (val == 0.0) {
-    errno = ERANGE;
-  }
   return neg ? -val : val;
 }
 

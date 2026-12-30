@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "decimal_float.h"
 #include "rustauto_lock.h"
 
 typedef struct {
@@ -940,37 +941,6 @@ static int scan_digit_val(int c) {
   return 36;
 }
 
-static double scan_pow10_d(double v, int e10) {
-  static const double pow10_small[23] = {
-      1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
-      1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
-      1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
-  };
-  if (e10 == 0 || v == 0.0)
-    return v;
-  if (e10 > 0) {
-    if (e10 > 350)
-      return (double)INFINITY;
-    while (e10 >= 256) { v *= 1e256; e10 -= 256; }
-    if (e10 >= 128) { v *= 1e128; e10 -= 128; }
-    if (e10 >= 64)  { v *= 1e64;  e10 -= 64; }
-    if (e10 >= 32)  { v *= 1e32;  e10 -= 32; }
-    if (e10 >= 16)  { v *= 1e16;  e10 -= 16; }
-    if (e10 > 0)    { v *= pow10_small[e10]; }
-    return v;
-  }
-  int ne = -e10;
-  if (ne > 350)
-    return 0.0;
-  while (ne >= 256) { v /= 1e256; ne -= 256; }
-  if (ne >= 128) { v /= 1e128; ne -= 128; }
-  if (ne >= 64)  { v /= 1e64;  ne -= 64; }
-  if (ne >= 32)  { v /= 1e32;  ne -= 32; }
-  if (ne >= 16)  { v /= 1e16;  ne -= 16; }
-  if (ne > 0)    { v /= pow10_small[ne]; }
-  return v;
-}
-
 int vsscanf(const char *str, const char *fmt, va_list ap) {
   if (!str || !fmt)
     return EOF;
@@ -1250,62 +1220,10 @@ int vsscanf(const char *str, const char *fmt, va_list ap) {
         ++s;
         --rem;
       }
-      uint64_t mant = 0ULL;
-      int sig_digits = 0;
-      int exp10 = 0;
-      int any = 0;
-      int saw_dot = 0;
-      while (rem > 0) {
-        if (*s == '.' && !saw_dot) {
-          saw_dot = 1;
-          ++s;
-          --rem;
-          continue;
-        }
-        if (*s < '0' || *s > '9')
-          break;
-        any = 1;
-        int d = *s - '0';
-        if (mant == 0ULL && d == 0) {
-          if (saw_dot)
-            --exp10;
-        } else if (sig_digits < 19) {
-          mant = mant * 10ULL + (uint64_t)d;
-          ++sig_digits;
-          if (saw_dot)
-            --exp10;
-        } else if (!saw_dot) {
-          ++exp10;
-        }
-        ++s;
-        --rem;
-      }
-      if (!any)
+      double val = 0.0;
+      if (!__rustauto_parse_decimal_double(
+              s, rem > 0 ? (size_t)rem : 0u, &s, &val, NULL))
         return assigned;
-
-      if (rem > 0 && (*s == 'e' || *s == 'E')) {
-        const char *ep = s + 1;
-        int erem = rem - 1;
-        int eneg = 0;
-        if (erem > 0 && (*ep == '-' || *ep == '+')) {
-          eneg = (*ep == '-');
-          ++ep;
-          --erem;
-        }
-        if (erem > 0 && *ep >= '0' && *ep <= '9') {
-          int e = 0;
-          while (erem > 0 && *ep >= '0' && *ep <= '9') {
-            if (e < 100000)
-              e = e * 10 + (*ep - '0');
-            ++ep;
-            --erem;
-          }
-          exp10 += eneg ? -e : e;
-          s = ep;
-        }
-      }
-
-      double val = (mant == 0ULL) ? 0.0 : scan_pow10_d((double)mant, exp10);
       if (neg)
         val = -val;
       if (!suppress) {

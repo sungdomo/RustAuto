@@ -164,6 +164,12 @@ C_RUNTIME_HOST_WCHAR_DEFS := \
 	-Dwmemcpy=ra_wmemcpy -Dwmemmove=ra_wmemmove -Dwmemset=ra_wmemset \
 	-Dwmemcmp=ra_wmemcmp -Dwmemchr=ra_wmemchr
 
+build/c-runtime-host/decimal_float.o: runtime/c/src/decimal_float.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -nostdlibinc \
+		-I runtime/c/include -I runtime/c/src -Wall -Werror \
+		-c runtime/c/src/decimal_float.c -o $@
+
 build/c-runtime-host/stdlib.o: runtime/c/src/stdlib.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	$(HOST_CC) $(C_RUNTIME_HOST_CFLAGS) $(C_RUNTIME_HOST_STDLIB_DEFS) \
@@ -252,37 +258,38 @@ build/c-runtime-host/mutex.o: runtime/c/src/mutex.cpp $(C_RUNTIME_HOST_HDRS) $(F
 		-I runtime/c/include/c++/v1 -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-c runtime/c/src/mutex.cpp -o $@
 
-build/c-runtime-host/stdlib_alloc_overflow_test: build/c-runtime-host/stdlib.o $(wildcard tests/runtime/stdlib_alloc_overflow_test.c) $(FORCE_PREREQ)
+build/c-runtime-host/stdlib_alloc_overflow_test: build/c-runtime-host/stdlib.o build/c-runtime-host/decimal_float.o $(wildcard tests/runtime/stdlib_alloc_overflow_test.c) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_alloc_overflow_test.c build/c-runtime-host/stdlib.o -o $@
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_alloc_overflow_test.c build/c-runtime-host/stdlib.o build/c-runtime-host/decimal_float.o -o $@
 
-build/c-runtime-host/stdlib_realloc_concurrency_test: build/c-runtime-host/stdlib.o $(wildcard tests/runtime/stdlib_realloc_concurrency_test.c) $(FORCE_PREREQ)
+build/c-runtime-host/stdlib_realloc_concurrency_test: build/c-runtime-host/stdlib.o build/c-runtime-host/decimal_float.o $(wildcard tests/runtime/stdlib_realloc_concurrency_test.c) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -Wall -Werror -pthread tests/runtime/stdlib_realloc_concurrency_test.c build/c-runtime-host/stdlib.o -o $@
+	$(HOST_CC) -O2 -Wall -Werror -pthread tests/runtime/stdlib_realloc_concurrency_test.c build/c-runtime-host/stdlib.o build/c-runtime-host/decimal_float.o -o $@
 
-build/c-runtime-host/stdio_rtt_test: build/c-runtime-host/stdio_irqhook.o build/c-runtime-host/crt_start.o $(wildcard tests/runtime/stdio_rtt_test.c) $(FORCE_PREREQ)
+build/c-runtime-host/stdio_rtt_test: build/c-runtime-host/stdio_irqhook.o build/c-runtime-host/decimal_float.o build/c-runtime-host/crt_start.o $(wildcard tests/runtime/stdio_rtt_test.c) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -Wall -Werror -pthread tests/runtime/stdio_rtt_test.c build/c-runtime-host/stdio_irqhook.o build/c-runtime-host/crt_start.o -lm -o $@
+	$(HOST_CC) -O2 -Wall -Werror -pthread tests/runtime/stdio_rtt_test.c build/c-runtime-host/stdio_irqhook.o build/c-runtime-host/decimal_float.o build/c-runtime-host/crt_start.o -lm -o $@
 
-build/c-runtime-host/stdio_rtt_override_test: build/c-runtime-host/stdio.o $(wildcard tests/runtime/stdio_rtt_override_test.c) $(FORCE_PREREQ)
+build/c-runtime-host/stdio_rtt_override_test: build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o $(wildcard tests/runtime/stdio_rtt_override_test.c) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdio_rtt_override_test.c build/c-runtime-host/stdio.o -lm -o $@
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdio_rtt_override_test.c build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o -lm -o $@
 
-build/c-runtime-host/stdio_rtt_write_override_test: build/c-runtime-host/stdio.o $(wildcard tests/runtime/stdio_rtt_write_override_test.c) $(FORCE_PREREQ)
+build/c-runtime-host/stdio_rtt_write_override_test: build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o $(wildcard tests/runtime/stdio_rtt_write_override_test.c) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdio_rtt_write_override_test.c build/c-runtime-host/stdio.o -lm -o $@
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdio_rtt_write_override_test.c build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o -lm -o $@
 
 build/c-runtime-host/lock_irqsave_test.o: $(wildcard tests/runtime/lock_irqsave_test.cpp) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	$(HOST_CXX) -std=c++17 -O2 -fno-exceptions -fno-rtti -I runtime/c/src -Wall -Werror \
 		-c tests/runtime/lock_irqsave_test.cpp -o $@
 
-build/c-runtime-host/lock_irqsave_test: build/c-runtime-host/lock_irqsave_test.o build/c-runtime-host/stdlib_irqhook.o build/c-runtime-host/stdio_irqhook.o build/c-runtime-host/cxxabi_irqhook.o $(FORCE_PREREQ)
+build/c-runtime-host/lock_irqsave_test: build/c-runtime-host/lock_irqsave_test.o build/c-runtime-host/stdlib_irqhook.o build/c-runtime-host/stdio_irqhook.o build/c-runtime-host/decimal_float.o build/c-runtime-host/cxxabi_irqhook.o $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -Wall -Werror -pthread \
 		build/c-runtime-host/lock_irqsave_test.o \
 		build/c-runtime-host/stdlib_irqhook.o \
 		build/c-runtime-host/stdio_irqhook.o \
+		build/c-runtime-host/decimal_float.o \
 		build/c-runtime-host/cxxabi_irqhook.o \
 		-lm -o $@
 
@@ -296,17 +303,17 @@ build/c-runtime-host/std_sort_test: $(wildcard tests/runtime/std_sort_test.cpp) 
 	$(HOST_CXX) $(C_RUNTIME_HOST_CXX_TEST_FLAGS) -fno-exceptions -fno-rtti \
 		tests/runtime/std_sort_test.cpp -o $@
 
-build/c-runtime-host/stdlib_qsort_test: build/c-runtime-host/stdlib.o $(wildcard tests/runtime/stdlib_qsort_test.c) $(FORCE_PREREQ)
+build/c-runtime-host/stdlib_qsort_test: build/c-runtime-host/stdlib.o build/c-runtime-host/decimal_float.o $(wildcard tests/runtime/stdlib_qsort_test.c) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_qsort_test.c build/c-runtime-host/stdlib.o -o $@
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_qsort_test.c build/c-runtime-host/stdlib.o build/c-runtime-host/decimal_float.o -o $@
 
-build/c-runtime-host/stdlib_strtol_test: build/c-runtime-host/stdlib.o $(wildcard tests/runtime/stdlib_strtol_test.c) $(FORCE_PREREQ)
+build/c-runtime-host/stdlib_strtol_test: build/c-runtime-host/stdlib.o build/c-runtime-host/decimal_float.o $(wildcard tests/runtime/stdlib_strtol_test.c) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_strtol_test.c build/c-runtime-host/stdlib.o -o $@
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_strtol_test.c build/c-runtime-host/stdlib.o build/c-runtime-host/decimal_float.o -o $@
 
-build/c-runtime-host/stdio_fmt_edge_test: build/c-runtime-host/stdio.o $(wildcard tests/runtime/stdio_fmt_edge_test.c) $(FORCE_PREREQ)
+build/c-runtime-host/stdio_fmt_edge_test: build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o $(wildcard tests/runtime/stdio_fmt_edge_test.c) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdio_fmt_edge_test.c build/c-runtime-host/stdio.o -lm -o $@
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdio_fmt_edge_test.c build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o -lm -o $@
 
 build/c-runtime-host/math_fmod_test: build/c-runtime-host/math.o $(wildcard tests/runtime/math_fmod_test.c) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
@@ -320,9 +327,9 @@ build/c-runtime-host/math_expanded_test: build/c-runtime-host/math.o $(wildcard 
 	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -Wall -Werror tests/runtime/math_expanded_test.c build/c-runtime-host/math.o -lm -o $@
 
-build/c-runtime-host/stdlib_expanded_test: build/c-runtime-host/stdlib.o build/c-runtime-host/stdio.o $(wildcard tests/runtime/stdlib_expanded_test.c) $(FORCE_PREREQ)
+build/c-runtime-host/stdlib_expanded_test: build/c-runtime-host/stdlib.o build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o $(wildcard tests/runtime/stdlib_expanded_test.c) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_expanded_test.c build/c-runtime-host/stdlib.o build/c-runtime-host/stdio.o -lm -o $@
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdlib_expanded_test.c build/c-runtime-host/stdlib.o build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o -lm -o $@
 
 build/c-runtime-host/c11_headers_test.o: $(wildcard tests/runtime/c11_headers_test.c) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
@@ -332,34 +339,34 @@ build/c-runtime-host/c11_headers_test.o: $(wildcard tests/runtime/c11_headers_te
 		$(C_RUNTIME_HOST_WCHAR_DEFS) \
 		-c tests/runtime/c11_headers_test.c -o $@
 
-build/c-runtime-host/c11_headers_test: build/c-runtime-host/c11_headers_test.o build/c-runtime-host/time.o build/c-runtime-host/fenv.o build/c-runtime-host/wchar.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o $(FORCE_PREREQ)
+build/c-runtime-host/c11_headers_test: build/c-runtime-host/c11_headers_test.o build/c-runtime-host/time.o build/c-runtime-host/fenv.o build/c-runtime-host/wchar.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -Wall -Werror build/c-runtime-host/c11_headers_test.o \
 		build/c-runtime-host/time.o build/c-runtime-host/fenv.o \
 		build/c-runtime-host/wchar.o build/c-runtime-host/crt_start.o \
-		build/c-runtime-host/stdio.o -lm -o $@
+		build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o -lm -o $@
 
 build/c-runtime-host/cpp17_stl_noexc.o: $(wildcard tests/runtime/cpp17_stl_test.cpp) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	$(HOST_CXX) $(C_RUNTIME_HOST_CXX_TEST_FLAGS) -fno-exceptions -fno-rtti \
 		-c tests/runtime/cpp17_stl_test.cpp -o $@
 
-build/c-runtime-host/cpp17_stl_noexc: build/c-runtime-host/cpp17_stl_noexc.o build/c-runtime-host/mutex.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o $(FORCE_PREREQ)
+build/c-runtime-host/cpp17_stl_noexc: build/c-runtime-host/cpp17_stl_noexc.o build/c-runtime-host/mutex.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -Wall -Werror build/c-runtime-host/cpp17_stl_noexc.o \
 		build/c-runtime-host/mutex.o build/c-runtime-host/crt_start.o \
-		build/c-runtime-host/stdio.o -lm -o $@
+		build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o -lm -o $@
 
 build/c-runtime-host/cpp17_stl_exc.o: $(wildcard tests/runtime/cpp17_stl_test.cpp) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	$(HOST_CXX) $(C_RUNTIME_HOST_CXX_TEST_FLAGS) -fexceptions -frtti \
 		-c tests/runtime/cpp17_stl_test.cpp -o $@
 
-build/c-runtime-host/cpp17_stl_exc: build/c-runtime-host/cpp17_stl_exc.o build/c-runtime-host/mutex.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o $(FORCE_PREREQ)
+build/c-runtime-host/cpp17_stl_exc: build/c-runtime-host/cpp17_stl_exc.o build/c-runtime-host/mutex.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	$(HOST_CXX) -O2 -Wall -Werror build/c-runtime-host/cpp17_stl_exc.o \
 		build/c-runtime-host/mutex.o build/c-runtime-host/crt_start.o \
-		build/c-runtime-host/stdio.o -lm -o $@
+		build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o -lm -o $@
 
 build/c-runtime-host/stack_protector.o: $(wildcard runtime/c/src/stack_protector.c) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
