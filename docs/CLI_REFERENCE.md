@@ -1,6 +1,6 @@
 # RustAuto CLI & Companion Crate Reference
 
-Every self-contained RustAuto toolchain installation (`~/.local/rustauto/current` or a custom `--prefix <dir>`) ships nine host developer CLIs in `<prefix>/bin/` (with `rustauto-up` also installed persistently at `${RUSTAUTO_HOME}/bin/rustauto-up`) and three companion crates in `<prefix>/share/rustauto/crates/`. All tools and examples below operate **100% offline** with zero external network dependencies.
+Every self-contained RustAuto toolchain installation (`~/.local/rustauto/current` or a custom `--prefix <dir>`) ships ten host developer CLIs in `<prefix>/bin/` (with `rustauto-up` also installed persistently at `${RUSTAUTO_HOME}/bin/rustauto-up`) and three companion crates in `<prefix>/share/rustauto/crates/`. All tools and examples below operate **100% offline** with zero external network dependencies.
 
 ## Shipped Host CLIs (`<prefix>/bin/`)
 
@@ -8,7 +8,7 @@ Every self-contained RustAuto toolchain installation (`~/.local/rustauto/current
 | :--- | :--- | :--- |
 | `rustauto-up` | — | Persistent toolchain lifecycle manager (`list`, `activate`, `rollback`, `verify`, `uninstall`), project manifest runner (`which`, `run`), and offline bundle manager (`install`, `archive`) |
 | `rustauto-self-test` | — | Verify toolchain prefix binaries, sysroots, multilibs, `MANIFEST.sha256`, `SBOM.spdx.json`, and compile-link health |
-| `cargo-rustauto-new` | `cargo rustauto-new` | Offline project scaffolding for `nostd`, `std`, `c-ffi`, `cmake-cpp`, `autosar-swc`, and `multicore` across all 10 targets and 3 board profiles |
+| `cargo-rustauto-new` | `cargo rustauto-new` | Offline project scaffolding for `nostd`, `std`, `c-ffi`, `cmake-cpp`, `autosar-swc`, and `multicore` across all 10 targets, 4 board profiles, and 6 debugger configs |
 | `rustauto-runner` | `cargo run` (via `.cargo/config.toml`) | Execute TriCore & RH850 ELF32 images on QEMU, remote GDB, or external simulators and flashers |
 | `rustauto-image` | — | Deterministic ECU flash image generator (Intel HEX I32HEX, Motorola S-Record S19/S28/S37, raw `.bin`) with Flash gap fill and post-link CRC-32 patching |
 | `rustauto-size` | — | Per-region Flash and RAM utilization reporter and CI budget gate for TriCore and RH850 ELF32 binaries (table, JSON, CSV, `--sections`) |
@@ -22,6 +22,19 @@ Ensure `${RUSTAUTO_HOME}/bin` and `<prefix>/bin` are on `PATH` before running th
 ```bash
 export PATH="${HOME}/.local/rustauto/bin:${HOME}/.local/rustauto/current/bin:${PATH}"
 ```
+
+## Shipped Helper Scripts (`<prefix>/scripts/`)
+
+Every release tarball and installed toolchain prefix also ships six offline helper scripts in `<prefix>/scripts/` (alongside `elf32_util.py`):
+
+| Script | Purpose |
+| :--- | :--- |
+| `scripts/lsl-to-ld.py` | Translate TASKING Linker Script Language (`.lsl`) files into LLD-compatible GNU `.ld` linker scripts for Infineon AURIX TriCore |
+| `scripts/rlink-to-ld.py` | Translate Renesas CC-RH `rlink` `.sub` command files and CLI options into LLD-compatible GNU `.ld` linker scripts for RH850/U2x (see [Section 11](#11-scriptsrlink-to-ldpy)) |
+| `scripts/cargo-stack-check.sh` | Reusable post-link strict worst-case stack and CSA verification runner wrapping `rustauto-stack-analyzer` for Cargo and CI |
+| `scripts/verify-tricore-flash-elf.py` | Verify TriCore TC3xx/TC4xx multi-core Flash ELF32 layout, UCB BMHD CRC-32, copy/clear tables, and `_start` disassembly |
+| `scripts/clang-tidy-report.py` | Parallel `clang-tidy` runner exporting plain-text, SARIF 2.1.0, ISO 26262-6 compliance matrices, and deviation registers (see [Section 8](#8-scriptsclang-tidy-reportpy)) |
+| `scripts/run-qkit.py` | Customer Qualification Kit (QKit) runner for ISO 26262-8 Clause 11 emitting deterministic `TQR.json` and `TQR.md` reports (see [Section 10](#10-scriptsrun-qkitpy)) |
 
 ---
 
@@ -82,7 +95,7 @@ rustauto-self-test --prefix /opt/rustauto --skip-compile-check --json
 
 ## 2. `cargo-rustauto-new`
 
-Offline project scaffolding CLI for all 10 RustAuto targets (6 `#![no_std]` + 4 `std`) and 3 board profiles (`qemu`, `silicon`, `ram-hil`). Generated projects include `.cargo/config.toml` (with `runner = "rustauto-runner"` for QEMU board mode), `rust-toolchain.toml` (auto-pinned to `rustauto-<version>` when `BUILD_METADATA.txt` is present), `.vscode/settings.json`, `.vscode/tasks.json`, `.vscode/launch.json` (with `preLaunchTask` wiring), starter debugger configs (`debug.cmm`, `.gdbinit`, `debug.wsx`, `debug.xjrf`), and—for C/C++ templates—`.clangd`, `.clang-tidy`, and (for `cmake-cpp`) `CMakePresets.json`.
+Offline project scaffolding CLI for all 10 RustAuto targets (6 `#![no_std]` + 4 `std`), 4 board profiles (`qemu`, `iss`, `silicon`, `ram-hil`), and 6 debugger configs (`trace32`, `gdb`, `ude`, `winidea`, `csplus`, `e2studio`). Generated projects include `.cargo/config.toml` (with `runner = "rustauto-runner"` for QEMU board mode), `rust-toolchain.toml` (auto-pinned to `rustauto-<version>` when `BUILD_METADATA.txt` is present), `.vscode/settings.json`, `.vscode/tasks.json`, `.vscode/launch.json` (with `preLaunchTask` wiring), starter debugger configs (`debug.cmm`, `.gdbinit`, `debug.wsx`, `debug.xjrf`, plus `debug_csplus.mtpj` + `debug_csplus.py` and `debug-e2studio.launch` on RH850 targets), and—for C/C++ templates—`.clangd`, `.clang-tidy`, and (for `cmake-cpp` / `autosar-swc`) `CMakePresets.json`.
 
 ### Usage
 
@@ -134,6 +147,9 @@ cargo rustauto-new mixed-ffi --target tricore-tc162-unknown-none-eabi --template
 
 # Scaffold a standalone CMake C11/C++17 firmware project for RH850 G4MH
 cargo rustauto-new rh850-cpp --target rh850-g4mh-unknown-none-eabi --template cmake-cpp --board silicon
+
+# Scaffold an AUTOSAR Classic SWC CMake project for TriCore TC1.8
+cargo rustauto-new tc4d9-swc --target tricore-tc18-unknown-none-eabi --template autosar-swc --board silicon
 
 # Scaffold a multi-core AURIX or RH850/U2x project with SyncBarrier and bringup-flash-smp
 cargo rustauto-new my-mc-ecu --target tricore-tc162-unknown-none-eabi --template multicore --board silicon
@@ -805,7 +821,7 @@ rustauto-size rh850_app.elf \
 
 ---
 
-## 10. `rustauto-prof`
+## 11. `rustauto-prof`
 
 Zero-dependency offline execution-time profiler, WCET analyzer, Chrome Trace Event JSON exporter, and folded flamegraph generator for TriCore and RH850 binary span traces (`RAPR` v1) captured with `rustauto-profile::timing::SpanRingBuffer`. Resolves function addresses offline against ELF32 symbol tables via `rustauto-elf` and supports deterministic CI budget gating via `--budget`.
 
@@ -876,6 +892,118 @@ rustauto-prof check capture.rapr \
   --elf target/tricore-tc18-unknown-none-eabi/release/ecu_app \
   --budget wcet-budget.json \
   --json
+```
+
+---
+
+## 12. `scripts/run-qkit.py`
+
+Zero-dependency Python 3 Customer Qualification Kit (QKit) runner for ISO 26262-8:2018 Clause 11. Validates an installed RustAuto toolchain prefix in the customer's exact build environment—inventorying toolchain binaries and SHA-256 digests, running `rustauto-self-test`, verifying `rustauto-safety-check` negative enforcement, running reproducible multi-optimization `#![no_std]` compilation and syntax-rejection checks, and optionally running a TriCore `tc37x` QEMU execution gate—and emits deterministic Tool Qualification Reports (`TQR.json` and `TQR.md`).
+
+### Usage
+
+```bash
+python3 scripts/run-qkit.py [OPTIONS]
+python3 scripts/run-qkit.py --self-test
+```
+
+### Flags
+
+| Flag | Description |
+| :--- | :--- |
+| `--prefix <dir>` | Installed RustAuto toolchain prefix to qualify (default: `build/toolchain`) |
+| `--out-dir <dir>` | Output directory for `TQR.json` and `TQR.md` (default: `build/qkit`) |
+| `--target <triple>` | Target triple to qualify (default: `tricore-tc18-unknown-none-eabi`) |
+| `--opt-levels <list>` | Comma-separated optimization levels to verify (default: `0,2,z`) |
+| `--skip-compile` | Skip multi-opt compilation and syntax-rejection checks (`QKIT-REPRO-COMPILE` marked `SKIPPED`) |
+| `--qemu-tricore` | Run optional TriCore `tc37x` QEMU `#![no_std]` execution gate (`QKIT-QEMU-TRICORE`) |
+| `--source-date-epoch <sec>` | Override report timestamp with deterministic Unix epoch seconds |
+| `-j`, `--jobs <N>` | Maximum concurrent worker threads for qualification checks |
+| `--self-test` | Run built-in mock pass/fail self-tests and exit |
+| `-h`, `--help` | Print help message and exit `0` |
+
+### Exit Codes
+
+| Code | Meaning |
+| :---: | :--- |
+| `0` | All qualification gates passed (or skipped via `--skip-compile`), or `--self-test` / `--help` succeeded |
+| `1` | One or more qualification gates failed (`verdict: FAIL` recorded in `TQR.json` and `TQR.md`) |
+| `2` | Invalid command-line arguments (including an empty `--opt-levels` list) |
+
+### Offline Examples
+
+```bash
+# Run the Customer Qualification Kit against the active installed toolchain prefix
+python3 scripts/run-qkit.py \
+  --prefix ~/.local/rustauto/current \
+  --out-dir build/qkit \
+  --target tricore-tc18-unknown-none-eabi \
+  --opt-levels 0,2,z
+
+# Emit a bit-reproducible TQR with a fixed timestamp and optional QEMU tc37x gate
+python3 scripts/run-qkit.py \
+  --prefix ~/.local/rustauto/current \
+  --out-dir build/qkit-qemu \
+  --qemu-tricore \
+  --source-date-epoch 1735689600
+
+# Run the built-in offline self-test
+python3 scripts/run-qkit.py --self-test
+```
+
+---
+
+## 13. `scripts/rlink-to-ld.py`
+
+Zero-dependency Python 3 linker-script translator that converts Renesas CC-RH `rlink` `.sub` command files and CLI options (`-start`, `-rom`, `-entry`, `-cpu`) into LLD-compatible GNU `.ld` linker scripts matching `bsp/rh850-u2x/memory.x` conventions for Renesas RH850/U2x. Unsupported `rlink` directives emit structured `file:line` diagnostics and fail closed unless `--allow-unsupported` is passed.
+
+### Usage
+
+```bash
+python3 scripts/rlink-to-ld.py [INPUT.sub] [OPTIONS]
+python3 scripts/rlink-to-ld.py --self-test
+```
+
+### Flags
+
+| Flag | Description |
+| :--- | :--- |
+| `<input>` | Input CC-RH `rlink` `.sub` command file (optional if at least one of `-start`, `-rom`, `-cpu`, or `-entry` is provided) |
+| `-o`, `-output`, `--output <path>` | Output GNU `.ld` file path (default: stdout) |
+| `--manifest <PATH>` | Write structured JSON manifest for `rustauto-image` and LLD flags to `PATH` |
+| `-start`, `--start <SPEC>` | CC-RH `rlink` `-start` section placement spec (`sec1,sec2,.../hex_addr`, repeatable) |
+| `-rom`, `--rom <ROM=RAM>` | CC-RH `rlink` `-rom` ROM-to-RAM copy section mapping (repeatable) |
+| `-entry`, `--entry <SYMBOL>` | ELF entry point symbol name (default: `_start`) |
+| `-cpu`, `--cpu <SPEC>` | RH850 derivative preset (`u2b6`, `u2b10`, `u2b24`, `g4mh`, `g3m`) or explicit `ROM=LO-HI,RAM=LO-HI` range spec |
+| `--allow-unsupported` | Downgrade unsupported `rlink` directives from errors to warnings |
+| `--self-test` | Run built-in offline parse, emit, and optional `ld.lld` link self-test |
+| `-h`, `--help` | Print help message and exit `0` |
+
+### Exit Codes
+
+| Code | Meaning |
+| :---: | :--- |
+| `0` | Linker script translation succeeded, or `--self-test` / `--help` passed |
+| `1` | Missing input file, parse error, or unsupported `rlink` directive (without `--allow-unsupported`) |
+| `2` | Invalid command-line arguments or missing both `<input>` and rlink options |
+
+### Offline Examples
+
+```bash
+# Translate a Renesas CC-RH rlink .sub command file into an LLD GNU .ld script
+python3 scripts/rlink-to-ld.py project.sub --cpu u2b24 --output build/rh850_app.ld
+
+# Generate an RH850 G4MH linker script directly from CC-RH CLI placement options
+python3 scripts/rlink-to-ld.py \
+  -cpu g4mh \
+  -entry _start \
+  -start .text,.rodata/00004000 \
+  -start .data.R,.bss/FDE00000 \
+  -rom .data=.data.R \
+  -o build/rh850_custom.ld
+
+# Run the built-in offline self-test
+python3 scripts/rlink-to-ld.py --self-test
 ```
 
 ---

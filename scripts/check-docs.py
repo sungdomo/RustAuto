@@ -30,8 +30,14 @@ Verifies:
   RUSTAUTO_ABI in cmake/rustauto-common.cmake) remain documented in docs/CLI_REFERENCE.md and
   README.md.
 - CLI flags and env vars in crates/rustauto-qemu-runner/src/main.rs, CLI flags and JSON config
-  keys in crates/rustauto-stack-analyzer/src/{lib,main}.rs, and scripts/clang-tidy-report.py
-  stay in parity with docs/CLI_REFERENCE.md and rustauto-stack-analyzer help_text().
+  keys in crates/rustauto-stack-analyzer/src/{lib,main}.rs, CLI flags/templates/boards/debuggers
+  and summary counts in crates/cargo-rustauto-new/src/cli.rs, CLI flags in
+  crates/rustauto-image/src/main.rs, and argparse CLI flags (via Python AST) in
+  scripts/run-qkit.py and scripts/rlink-to-ld.py stay in parity with docs/CLI_REFERENCE.md,
+  docs/IDE_SETUP.md, and rustauto-stack-analyzer help_text().
+- HELPER_SCRIPTS in scripts/release-common.sh and scripts/install-toolchain.sh match and are
+  documented in docs/CLI_REFERENCE.md, docs/IDE_SETUP.md, and README.md.
+- README.md indexes all qualification/*.md documents.
 """
 
 from __future__ import annotations
@@ -51,10 +57,12 @@ MAKEFILE = ROOT / "Makefile"
 TARGETS_DIR = ROOT / "targets"
 CRATES_DIR = ROOT / "crates"
 INSTALL_TOOLCHAIN_SH = ROOT / "scripts" / "install-toolchain.sh"
+RELEASE_COMMON_SH = ROOT / "scripts" / "release-common.sh"
 BUILD_C_RUNTIME_PY = ROOT / "scripts" / "build-c-runtime.py"
 CI_WORKFLOW = ROOT / ".github" / "workflows" / "rustauto-ci.yml"
 RUSTAUTO_CC_TOOLCHAIN_RS = ROOT / "crates" / "rustauto-cc" / "src" / "toolchain.rs"
 CMAKE_COMMON = ROOT / "cmake" / "rustauto-common.cmake"
+QUALIFICATION_DIR = ROOT / "qualification"
 
 RH850_ABI_DOC = ROOT / "docs" / "abi" / "RH850_ABI.md"
 TRICORE_EABI_DOC = ROOT / "docs" / "abi" / "TRICORE_EABI.md"
@@ -77,7 +85,11 @@ SAFETY_CHECK_BIN = (
 QEMU_RUNNER_MAIN_RS = ROOT / "crates" / "rustauto-qemu-runner" / "src" / "main.rs"
 STACK_ANALYZER_LIB_RS = ROOT / "crates" / "rustauto-stack-analyzer" / "src" / "lib.rs"
 STACK_ANALYZER_MAIN_RS = ROOT / "crates" / "rustauto-stack-analyzer" / "src" / "main.rs"
+CARGO_RUSTAUTO_NEW_CLI_RS = ROOT / "crates" / "cargo-rustauto-new" / "src" / "cli.rs"
+RUSTAUTO_IMAGE_MAIN_RS = ROOT / "crates" / "rustauto-image" / "src" / "main.rs"
 CLANG_TIDY_REPORT_PY = ROOT / "scripts" / "clang-tidy-report.py"
+RUN_QKIT_PY = ROOT / "scripts" / "run-qkit.py"
+RLINK_TO_LD_PY = ROOT / "scripts" / "rlink-to-ld.py"
 RH850_FRAME_LOWERING = ROOT / "llvm-targets" / "RH850" / "RH850FrameLowering.cpp"
 
 CI_ONLY_JOBS = frozenset({"qualification-suite", "release"})
@@ -129,6 +141,16 @@ def extract_markdown_section(text: str, heading: str) -> str:
     """Return content of a level-2 Markdown section starting at `heading`."""
     pattern = re.compile(
         rf"^##\s+{re.escape(heading)}\s*$(.*?)(?=^##\s+|\Z)",
+        re.MULTILINE | re.DOTALL,
+    )
+    match = pattern.search(text)
+    return match.group(1) if match else ""
+
+
+def extract_tool_section(text: str, tool_name: str) -> str:
+    """Return content of a level-2 Markdown section for `tool_name` regardless of numbering."""
+    pattern = re.compile(
+        rf"^##\s+(?:\d+\.\s+)?`{re.escape(tool_name)}`\s*$(.*?)(?=^##\s+|\Z)",
         re.MULTILINE | re.DOTALL,
     )
     match = pattern.search(text)
@@ -591,6 +613,9 @@ def _extract_arg_token_flags(fn_body: str) -> list[str]:
     if "ArgParser::is_version_flag" in fn_body:
         add("-V")
         add("--version")
+    if "ArgParser::is_toolchain_dir_flag" in fn_body:
+        add("--toolchain-dir")
+        add("--prefix")
 
     for match in re.finditer(r"ArgToken::Flag\s*\{([^}]*)\}", fn_body, re.DOTALL):
         pattern_body = match.group(1)
@@ -724,6 +749,166 @@ def load_stack_analyzer_contract(
             help_body = help_match.group(0)
 
     return flags, config_keys, help_body
+
+
+def load_cargo_rustauto_new_contract(
+    errors: list[str],
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    """Parse cargo-rustauto-new CLI flags, templates, board profiles, and debuggers."""
+    if not CARGO_RUSTAUTO_NEW_CLI_RS.is_file():
+        errors.append(
+            f"Missing required file: {CARGO_RUSTAUTO_NEW_CLI_RS.relative_to(ROOT)}"
+        )
+        return [], [], [], []
+
+    rel = CARGO_RUSTAUTO_NEW_CLI_RS.relative_to(ROOT)
+    text = CARGO_RUSTAUTO_NEW_CLI_RS.read_text(encoding="utf-8")
+
+    flags: list[str] = []
+    fn_match = re.search(
+        r"^pub\s+fn\s+parse_cli_args\s*\(.*?\n\}",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    if not fn_match:
+        errors.append(f"{rel}: failed to locate pub fn parse_cli_args()")
+    else:
+        flags = _extract_arg_token_flags(fn_match.group(0))
+        if not flags:
+            errors.append(f"{rel}: failed to parse CLI flags from parse_cli_args()")
+
+    templates: list[str] = []
+    tpl_impl = re.search(
+        r"^impl\s+TemplateKind\s*\{.*?\n\}",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    if tpl_impl:
+        as_str = re.search(
+            r"pub\s+fn\s+as_str\s*\(.*?\n    \}",
+            tpl_impl.group(0),
+            re.DOTALL,
+        )
+        if as_str:
+            for item in re.findall(r'=>\s*"([a-z0-9-]+)"', as_str.group(0)):
+                if item not in templates:
+                    templates.append(item)
+    if not templates:
+        errors.append(f"{rel}: failed to parse TemplateKind values")
+
+    boards: list[str] = []
+    board_impl = re.search(
+        r"^impl\s+BoardMode\s*\{.*?\n\}",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    if board_impl:
+        as_str = re.search(
+            r"pub\s+fn\s+as_str\s*\(.*?\n    \}",
+            board_impl.group(0),
+            re.DOTALL,
+        )
+        if as_str:
+            for item in re.findall(r'=>\s*"([a-z0-9-]+)"', as_str.group(0)):
+                if item not in boards:
+                    boards.append(item)
+    if not boards:
+        errors.append(f"{rel}: failed to parse BoardMode values")
+
+    debuggers: list[str] = []
+    dbg_struct = re.search(
+        r"^pub\s+struct\s+DebuggerSelection\s*\{(.*?)\n\}",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    if dbg_struct:
+        for field in re.findall(r"\bpub\s+([a-z0-9_]+)\s*:\s*bool\b", dbg_struct.group(1)):
+            if field not in debuggers:
+                debuggers.append(field)
+    if not debuggers:
+        errors.append(f"{rel}: failed to parse DebuggerSelection fields")
+
+    return flags, templates, boards, debuggers
+
+
+def load_rustauto_image_contract(errors: list[str]) -> list[str]:
+    """Parse crates/rustauto-image/src/main.rs for CLI flags."""
+    if not RUSTAUTO_IMAGE_MAIN_RS.is_file():
+        errors.append(f"Missing required file: {RUSTAUTO_IMAGE_MAIN_RS.relative_to(ROOT)}")
+        return []
+
+    rel = RUSTAUTO_IMAGE_MAIN_RS.relative_to(ROOT)
+    text = RUSTAUTO_IMAGE_MAIN_RS.read_text(encoding="utf-8")
+    fn_match = re.search(
+        r"^fn\s+parse_args\s*\(.*?\n\}",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    if not fn_match:
+        errors.append(f"{rel}: failed to locate fn parse_args()")
+        return []
+
+    flags = _extract_arg_token_flags(fn_match.group(0))
+    if not flags:
+        errors.append(f"{rel}: failed to parse CLI flags from parse_args()")
+    return flags
+
+
+def load_python_script_cli_flags(
+    script_path: pathlib.Path,
+    errors: list[str],
+) -> list[str]:
+    """Extract argparse CLI flags from a Python script via ast.parse (never executes script)."""
+    rel = script_path.relative_to(ROOT)
+    if not script_path.is_file():
+        errors.append(f"Missing required file: {rel}")
+        return []
+
+    source = script_path.read_text(encoding="utf-8")
+    try:
+        tree = ast.parse(source, filename=str(script_path))
+    except SyntaxError as exc:
+        errors.append(f"{rel}: failed to parse AST ({exc})")
+        return []
+
+    flags: list[str] = []
+    seen: set[str] = set()
+    has_default_help = False
+
+    def add(flag: str) -> None:
+        if flag not in seen:
+            seen.add(flag)
+            flags.append(flag)
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr == "ArgumentParser":
+            add_help_disabled = any(
+                kw.arg == "add_help"
+                and isinstance(kw.value, ast.Constant)
+                and kw.value.value is False
+                for kw in node.keywords
+            )
+            if not add_help_disabled:
+                has_default_help = True
+        elif isinstance(func, ast.Attribute) and func.attr == "add_argument":
+            for arg in node.args:
+                if (
+                    isinstance(arg, ast.Constant)
+                    and isinstance(arg.value, str)
+                    and arg.value.startswith("-")
+                ):
+                    add(arg.value)
+
+    if has_default_help:
+        add("-h")
+        add("--help")
+
+    if not flags:
+        errors.append(f"{rel}: failed to extract any argparse CLI flags via AST")
+    return flags
 
 
 def check_multilib_docs(errors: list[str], multilib_profiles: list[str]) -> None:
@@ -917,6 +1102,50 @@ def load_companion_crates(errors: list[str]) -> list[str]:
     if not companion:
         errors.append("scripts/install-toolchain.sh: failed to parse bundled companion crates")
     return companion
+
+
+def _parse_bash_array(path: pathlib.Path, array_name: str, errors: list[str]) -> list[str]:
+    """Parse a bash array assignment `NAME=( ... )` from a shell script."""
+    rel = path.relative_to(ROOT)
+    if not path.is_file():
+        errors.append(f"Missing required file: {rel}")
+        return []
+    text = path.read_text(encoding="utf-8")
+    match = re.search(rf"\b{re.escape(array_name)}=\((.*?)\)", text, re.DOTALL)
+    if not match:
+        errors.append(f"{rel}: failed to locate {array_name}=(...)")
+        return []
+    body = re.sub(r"#.*", "", match.group(1))
+    items: list[str] = []
+    for token in body.split():
+        cleaned = token.strip("\"'")
+        if cleaned and cleaned not in items:
+            items.append(cleaned)
+    if not items:
+        errors.append(f"{rel}: {array_name} array is empty")
+    return items
+
+
+def load_helper_scripts(errors: list[str]) -> list[str]:
+    """Parse HELPER_SCRIPTS from release-common.sh and install-toolchain.sh and verify parity."""
+    release_scripts = _parse_bash_array(RELEASE_COMMON_SH, "HELPER_SCRIPTS", errors)
+    install_scripts = _parse_bash_array(INSTALL_TOOLCHAIN_SH, "HELPER_SCRIPTS", errors)
+
+    if release_scripts and install_scripts and set(release_scripts) != set(install_scripts):
+        only_release = sorted(set(release_scripts) - set(install_scripts))
+        only_install = sorted(set(install_scripts) - set(release_scripts))
+        if only_release:
+            errors.append(
+                "scripts/release-common.sh vs scripts/install-toolchain.sh: "
+                "HELPER_SCRIPTS only in release-common.sh: " + ", ".join(only_release)
+            )
+        if only_install:
+            errors.append(
+                "scripts/release-common.sh vs scripts/install-toolchain.sh: "
+                "HELPER_SCRIPTS only in install-toolchain.sh: " + ", ".join(only_install)
+            )
+
+    return sorted(set(release_scripts) | set(install_scripts))
 
 
 def expand_braces(pattern: str) -> list[str]:
@@ -1163,17 +1392,17 @@ def check_safety_check_cli_examples(errors: list[str]) -> None:
     text = CLI_REFERENCE_DOC.read_text(encoding="utf-8")
     rel = CLI_REFERENCE_DOC.relative_to(ROOT)
 
-    safety_section = extract_markdown_section(text, "5. `rustauto-safety-check`")
+    safety_section = extract_tool_section(text, "rustauto-safety-check")
     if not safety_section:
         errors.append(
-            f"{rel}: missing '## 5. `rustauto-safety-check`' section"
+            f"{rel}: missing '## `rustauto-safety-check`' section"
         )
         return
 
     offline_section = extract_markdown_subsection(safety_section, "Offline Examples")
     if not offline_section:
         errors.append(
-            f"{rel}: '## 5. `rustauto-safety-check`' is missing '### Offline Examples' subsection"
+            f"{rel}: '## `rustauto-safety-check`' is missing '### Offline Examples' subsection"
         )
         return
 
@@ -1361,6 +1590,20 @@ def check_readme_doc(
                 errors.append(
                     f"{rel}: '## Documentation & Qualification' table is missing '{required_ref}'"
                 )
+
+        if QUALIFICATION_DIR.is_dir():
+            qual_docs = sorted(p.name for p in QUALIFICATION_DIR.glob("*.md"))
+            if not qual_docs:
+                errors.append("qualification/: no qualification Markdown files found")
+            for qual_md in qual_docs:
+                qual_ref = f"qualification/{qual_md}"
+                if qual_ref not in docs_section:
+                    errors.append(
+                        f"{rel}: '## Documentation & Qualification' table is missing "
+                        f"qualification document '{qual_ref}'"
+                    )
+        else:
+            errors.append(f"Missing required directory: {QUALIFICATION_DIR.relative_to(ROOT)}")
 
     layout_section = extract_markdown_section(text, "Repository Layout")
     if not layout_section:
@@ -2019,9 +2262,10 @@ def check_cli_and_ide_docs(
     errors: list[str],
     shipped_clis: list[str],
     companion_crates: list[str],
+    helper_scripts: list[str],
     with_cpu_in_source: bool,
 ) -> None:
-    """Verify every shipped CLI and companion crate is documented in CLI_REFERENCE.md and IDE_SETUP.md."""
+    """Verify every shipped CLI, companion crate, and helper script is documented in primary docs."""
     for doc_path in (CLI_REFERENCE_DOC, IDE_SETUP_DOC):
         rel = doc_path.relative_to(ROOT)
         if not doc_path.is_file():
@@ -2040,6 +2284,15 @@ def check_cli_and_ide_docs(
                     f"{rel}: missing documentation for bundled companion crate '{crate}' "
                     "from scripts/install-toolchain.sh"
                 )
+        for script in helper_scripts:
+            if not re.search(
+                rf"(?<![A-Za-z0-9_.-]){re.escape(script)}(?![A-Za-z0-9_.-])",
+                text,
+            ):
+                errors.append(
+                    f"{rel}: missing documentation for shipped helper script '{script}' "
+                    "from scripts/release-common.sh / scripts/install-toolchain.sh"
+                )
         if doc_path == CLI_REFERENCE_DOC and with_cpu_in_source:
             if not re.search(r"\bwith_cpu\s*\(", text):
                 errors.append(
@@ -2047,6 +2300,29 @@ def check_cli_and_ide_docs(
                     f"defined in {RUSTAUTO_CC_TOOLCHAIN_RS.relative_to(ROOT)}"
                 )
 
+    if README_DOC.is_file():
+        readme_rel = README_DOC.relative_to(ROOT)
+        readme_text = README_DOC.read_text(encoding="utf-8")
+        for script in helper_scripts:
+            if not re.search(
+                rf"(?<![A-Za-z0-9_.-]){re.escape(script)}(?![A-Za-z0-9_.-])",
+                readme_text,
+            ):
+                errors.append(
+                    f"{readme_rel}: missing documentation for shipped helper script '{script}' "
+                    "from scripts/release-common.sh / scripts/install-toolchain.sh"
+                )
+        docs_section = extract_markdown_section(readme_text, "Documentation & Qualification")
+        if docs_section:
+            for cli in shipped_clis:
+                if not re.search(
+                    rf"(?<![A-Za-z0-9_-]){re.escape(cli)}(?![A-Za-z0-9_-])",
+                    docs_section,
+                ):
+                    errors.append(
+                        f"{readme_rel}: '## Documentation & Qualification' table is missing "
+                        f"shipped CLI '{cli}' from scripts/install-toolchain.sh"
+                    )
 
 
 def check_cli_parity(
@@ -2056,8 +2332,15 @@ def check_cli_parity(
     stack_analyzer_flags: list[str],
     stack_analyzer_config_keys: list[str],
     stack_analyzer_help_text: str,
+    new_flags: list[str],
+    new_templates: list[str],
+    new_boards: list[str],
+    new_debuggers: list[str],
+    image_flags: list[str],
+    run_qkit_flags: list[str],
+    rlink_to_ld_flags: list[str],
 ) -> None:
-    """Verify source CLI flags, env vars, and config schemas match docs/CLI_REFERENCE.md and help_text()."""
+    """Verify source CLI flags, env vars, counts, and config schemas match docs/CLI_REFERENCE.md and help_text()."""
     if stack_analyzer_help_text:
         main_rel = STACK_ANALYZER_MAIN_RS.relative_to(ROOT)
         lib_rel = STACK_ANALYZER_LIB_RS.relative_to(ROOT)
@@ -2076,10 +2359,134 @@ def check_cli_parity(
 
     text = CLI_REFERENCE_DOC.read_text(encoding="utf-8")
     rel = CLI_REFERENCE_DOC.relative_to(ROOT)
+    new_src = CARGO_RUSTAUTO_NEW_CLI_RS.relative_to(ROOT)
 
-    runner_section = extract_markdown_section(text, "3. `rustauto-runner`")
+    top_clis_section = extract_markdown_section(text, "Shipped Host CLIs (`<prefix>/bin/`)")
+    if top_clis_section:
+        new_row = next(
+            (
+                line
+                for line in top_clis_section.splitlines()
+                if "`cargo-rustauto-new`" in line
+            ),
+            "",
+        )
+        if not new_row:
+            errors.append(f"{rel}: 'Shipped Host CLIs' table is missing 'cargo-rustauto-new'")
+        else:
+            board_counts = [
+                int(m.group(1))
+                for m in re.finditer(r"\b(\d+)\s+board\s+profiles?\b", new_row, re.IGNORECASE)
+            ]
+            if not board_counts:
+                errors.append(
+                    f"{rel}: 'Shipped Host CLIs' row for cargo-rustauto-new must state "
+                    f"'{len(new_boards)} board profiles' (from {new_src})"
+                )
+            for found in board_counts:
+                if found != len(new_boards):
+                    errors.append(
+                        f"{rel}: 'Shipped Host CLIs' row for cargo-rustauto-new states "
+                        f"{found} board profiles, but {new_src} defines {len(new_boards)}"
+                    )
+            dbg_counts = [
+                int(m.group(1))
+                for m in re.finditer(
+                    r"\b(\d+)\s+(?:starter\s+)?debugger(?:s|\s+configs?|\s+profiles?)?\b",
+                    new_row,
+                    re.IGNORECASE,
+                )
+            ]
+            if not dbg_counts:
+                errors.append(
+                    f"{rel}: 'Shipped Host CLIs' row for cargo-rustauto-new must state "
+                    f"'{len(new_debuggers)} debugger configs' (from {new_src})"
+                )
+            for found in dbg_counts:
+                if found != len(new_debuggers):
+                    errors.append(
+                        f"{rel}: 'Shipped Host CLIs' row for cargo-rustauto-new states "
+                        f"{found} debuggers, but {new_src} defines {len(new_debuggers)}"
+                    )
+
+    new_section = extract_tool_section(text, "cargo-rustauto-new")
+    if not new_section:
+        errors.append(f"{rel}: missing '## `cargo-rustauto-new`' section")
+    else:
+        for flag in new_flags:
+            if not re.search(
+                rf"(?<![A-Za-z0-9_-]){re.escape(flag)}(?![A-Za-z0-9_-])",
+                new_section,
+            ):
+                errors.append(
+                    f"{rel}: '## `cargo-rustauto-new`' is missing CLI flag '{flag}' "
+                    f"defined in {new_src}"
+                )
+        for tpl in new_templates:
+            if not re.search(
+                rf"(?<![A-Za-z0-9_-]){re.escape(tpl)}(?![A-Za-z0-9_-])",
+                new_section,
+            ):
+                errors.append(
+                    f"{rel}: '## `cargo-rustauto-new`' is missing template '{tpl}' "
+                    f"defined in {new_src}"
+                )
+        for board in new_boards:
+            if not re.search(
+                rf"(?<![A-Za-z0-9_-]){re.escape(board)}(?![A-Za-z0-9_-])",
+                new_section,
+            ):
+                errors.append(
+                    f"{rel}: '## `cargo-rustauto-new`' is missing board profile '{board}' "
+                    f"defined in {new_src}"
+                )
+        for dbg in new_debuggers:
+            if not re.search(
+                rf"(?<![A-Za-z0-9_-]){re.escape(dbg)}(?![A-Za-z0-9_-])",
+                new_section,
+            ):
+                errors.append(
+                    f"{rel}: '## `cargo-rustauto-new`' is missing debugger '{dbg}' "
+                    f"defined in {new_src}"
+                )
+        board_counts = [
+            int(m.group(1))
+            for m in re.finditer(r"\b(\d+)\s+board\s+profiles?\b", new_section, re.IGNORECASE)
+        ]
+        if not board_counts:
+            errors.append(
+                f"{rel}: '## `cargo-rustauto-new`' must state '{len(new_boards)} board profiles' "
+                f"(from {new_src})"
+            )
+        for found in board_counts:
+            if found != len(new_boards):
+                errors.append(
+                    f"{rel}: '## `cargo-rustauto-new`' states {found} board profiles, "
+                    f"but {new_src} defines {len(new_boards)}"
+                )
+        dbg_counts = [
+            int(m.group(1))
+            for m in re.finditer(
+                r"\b(\d+)\s+(?:starter\s+)?debugger(?:s|\s+configs?|\s+profiles?)?\b",
+                new_section,
+                re.IGNORECASE,
+            )
+        ]
+        if not dbg_counts:
+            errors.append(
+                f"{rel}: '## `cargo-rustauto-new`' must state '{len(new_debuggers)} debugger configs' "
+                f"(from {new_src})"
+            )
+        for found in dbg_counts:
+            if found != len(new_debuggers):
+                errors.append(
+                    f"{rel}: '## `cargo-rustauto-new`' states {found} debuggers, "
+                    f"but {new_src} defines {len(new_debuggers)}"
+                )
+
+    runner_section = extract_tool_section(text, "rustauto-runner")
     if not runner_section:
-        errors.append(f"{rel}: missing '## 3. `rustauto-runner`' section")
+        errors.append(f"{rel}: missing '## `rustauto-runner`' section")
     else:
         runner_src = QEMU_RUNNER_MAIN_RS.relative_to(ROOT)
         for flag in qemu_runner_flags:
@@ -2088,7 +2495,7 @@ def check_cli_parity(
                 runner_section,
             ):
                 errors.append(
-                    f"{rel}: '## 3. `rustauto-runner`' is missing CLI flag '{flag}' "
+                    f"{rel}: '## `rustauto-runner`' is missing CLI flag '{flag}' "
                     f"defined in {runner_src}"
                 )
         for env_var in qemu_runner_env_vars:
@@ -2097,13 +2504,13 @@ def check_cli_parity(
                 runner_section,
             ):
                 errors.append(
-                    f"{rel}: '## 3. `rustauto-runner`' is missing environment variable '{env_var}' "
+                    f"{rel}: '## `rustauto-runner`' is missing environment variable '{env_var}' "
                     f"defined in {runner_src}"
                 )
 
-    stack_section = extract_markdown_section(text, "6. `rustauto-stack-analyzer`")
+    stack_section = extract_tool_section(text, "rustauto-stack-analyzer")
     if not stack_section:
-        errors.append(f"{rel}: missing '## 6. `rustauto-stack-analyzer`' section")
+        errors.append(f"{rel}: missing '## `rustauto-stack-analyzer`' section")
     else:
         stack_main_src = STACK_ANALYZER_MAIN_RS.relative_to(ROOT)
         stack_lib_src = STACK_ANALYZER_LIB_RS.relative_to(ROOT)
@@ -2113,7 +2520,7 @@ def check_cli_parity(
                 stack_section,
             ):
                 errors.append(
-                    f"{rel}: '## 6. `rustauto-stack-analyzer`' is missing CLI flag '{flag}' "
+                    f"{rel}: '## `rustauto-stack-analyzer`' is missing CLI flag '{flag}' "
                     f"defined in {stack_main_src}"
                 )
         for key in stack_analyzer_config_keys:
@@ -2122,7 +2529,7 @@ def check_cli_parity(
                 stack_section,
             ):
                 errors.append(
-                    f"{rel}: '## 6. `rustauto-stack-analyzer`' is missing JSON config key '{key}' "
+                    f"{rel}: '## `rustauto-stack-analyzer`' is missing JSON config key '{key}' "
                     f"accepted by parse_config_json() in {stack_lib_src}"
                 )
 
@@ -2131,13 +2538,63 @@ def check_cli_parity(
             f"{rel}: missing documentation for 'scripts/clang-tidy-report.py'"
         )
 
+    image_section = extract_tool_section(text, "rustauto-image")
+    if not image_section:
+        errors.append(f"{rel}: missing '## `rustauto-image`' section")
+    else:
+        image_src = RUSTAUTO_IMAGE_MAIN_RS.relative_to(ROOT)
+        for flag in image_flags:
+            if not re.search(
+                rf"(?<![A-Za-z0-9_-]){re.escape(flag)}(?![A-Za-z0-9_-])",
+                image_section,
+            ):
+                errors.append(
+                    f"{rel}: '## `rustauto-image`' is missing CLI flag '{flag}' "
+                    f"defined in {image_src}"
+                )
 
-def check_ide_setup_and_vscode_templates(errors: list[str]) -> None:
+    qkit_section = extract_tool_section(text, "scripts/run-qkit.py")
+    if not qkit_section:
+        errors.append(f"{rel}: missing '## `scripts/run-qkit.py`' section")
+    else:
+        qkit_src = RUN_QKIT_PY.relative_to(ROOT)
+        for flag in run_qkit_flags:
+            if not re.search(
+                rf"(?<![A-Za-z0-9_-]){re.escape(flag)}(?![A-Za-z0-9_-])",
+                qkit_section,
+            ):
+                errors.append(
+                    f"{rel}: '## `scripts/run-qkit.py`' is missing CLI flag '{flag}' "
+                    f"defined in {qkit_src}"
+                )
+
+    rlink_section = extract_tool_section(text, "scripts/rlink-to-ld.py")
+    if not rlink_section:
+        errors.append(f"{rel}: missing '## `scripts/rlink-to-ld.py`' section")
+    else:
+        rlink_src = RLINK_TO_LD_PY.relative_to(ROOT)
+        for flag in rlink_to_ld_flags:
+            if not re.search(
+                rf"(?<![A-Za-z0-9_-]){re.escape(flag)}(?![A-Za-z0-9_-])",
+                rlink_section,
+            ):
+                errors.append(
+                    f"{rel}: '## `scripts/rlink-to-ld.py`' is missing CLI flag '{flag}' "
+                    f"defined in {rlink_src}"
+                )
+
+
+def check_ide_setup_and_vscode_templates(
+    errors: list[str],
+    new_templates: list[str],
+    new_debuggers: list[str],
+) -> None:
     if not IDE_SETUP_DOC.is_file():
         errors.append(f"Missing required file: {IDE_SETUP_DOC.relative_to(ROOT)}")
     else:
         text = IDE_SETUP_DOC.read_text(encoding="utf-8")
         rel = IDE_SETUP_DOC.relative_to(ROOT)
+        new_src = CARGO_RUSTAUTO_NEW_CLI_RS.relative_to(ROOT)
 
         stale_match = STALE_RUSTAUTO_BIN_PATH.search(text)
         if stale_match:
@@ -2161,6 +2618,27 @@ def check_ide_setup_and_vscode_templates(errors: list[str]) -> None:
             if not (ROOT / cmake_ref).is_file():
                 errors.append(
                     f"{rel}: references missing CMake file '{cmake_ref}'"
+                )
+
+        for tpl in new_templates:
+            if not re.search(
+                rf"(?<![A-Za-z0-9_-]){re.escape(tpl)}(?![A-Za-z0-9_-])",
+                text,
+            ):
+                errors.append(
+                    f"{rel}: missing documentation for cargo-rustauto-new template '{tpl}' "
+                    f"defined in {new_src}"
+                )
+
+        for dbg in new_debuggers:
+            if not re.search(
+                rf"(?<![A-Za-z0-9_-]){re.escape(dbg)}(?![A-Za-z0-9_-])",
+                text,
+                re.IGNORECASE,
+            ):
+                errors.append(
+                    f"{rel}: missing setup documentation for cargo-rustauto-new debugger '{dbg}' "
+                    f"defined in {new_src}"
                 )
 
     if not EXAMPLES_DIR.is_dir():
@@ -2204,6 +2682,7 @@ def main(argv: list[str] | None = None) -> int:
     staged_targets, staged_nostd, staged_std = load_staged_rust_targets(errors)
     shipped_clis = load_shipped_clis(errors)
     companion_crates = load_companion_crates(errors)
+    helper_scripts = load_helper_scripts(errors)
     ci_local_jobs = load_ci_local_jobs(errors)
     safety_env_vars, launcher_modes = load_safety_check_contract(errors)
     rh850_interrupt_kinds = load_rh850_interrupt_kinds(errors)
@@ -2217,6 +2696,15 @@ def main(argv: list[str] | None = None) -> int:
         stack_analyzer_config_keys,
         stack_analyzer_help_text,
     ) = load_stack_analyzer_contract(errors)
+    (
+        new_flags,
+        new_templates,
+        new_boards,
+        new_debuggers,
+    ) = load_cargo_rustauto_new_contract(errors)
+    image_flags = load_rustauto_image_contract(errors)
+    run_qkit_flags = load_python_script_cli_flags(RUN_QKIT_PY, errors)
+    rlink_to_ld_flags = load_python_script_cli_flags(RLINK_TO_LD_PY, errors)
 
     check_rh850_abi_doc(errors, rh850_interrupt_kinds)
     check_safety_manual_doc(
@@ -2251,6 +2739,7 @@ def main(argv: list[str] | None = None) -> int:
         errors,
         shipped_clis,
         companion_crates,
+        helper_scripts,
         with_cpu_in_source,
     )
     check_cli_parity(
@@ -2260,6 +2749,13 @@ def main(argv: list[str] | None = None) -> int:
         stack_analyzer_flags,
         stack_analyzer_config_keys,
         stack_analyzer_help_text,
+        new_flags,
+        new_templates,
+        new_boards,
+        new_debuggers,
+        image_flags,
+        run_qkit_flags,
+        rlink_to_ld_flags,
     )
     check_safety_check_cli_examples(errors)
     check_nostd_demo_safety_flags(errors, staged_nostd)
@@ -2271,7 +2767,7 @@ def main(argv: list[str] | None = None) -> int:
     check_agents_doc(errors, workspace_members, ci_local_jobs)
     check_multilib_docs(errors, multilib_profiles)
     check_benchmark_speedups(errors, tc4d9_o2_speedups)
-    check_ide_setup_and_vscode_templates(errors)
+    check_ide_setup_and_vscode_templates(errors, new_templates, new_debuggers)
 
     if errors:
         print("Documentation consistency check FAILED:", file=sys.stderr)
