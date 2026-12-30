@@ -128,31 +128,55 @@ check-patches: ## Verify upstream LLVM/Rust patch integrity and sync
 
 C_RUNTIME_HOST_HDRS := $(shell find runtime/c/include runtime/c/src -maxdepth 3 -type f \( -name '*.h' -o -name '*.hpp' -o -not -name '*.*' \) 2>/dev/null)
 
+C_RUNTIME_HOST_CFLAGS := -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror
+C_RUNTIME_HOST_CXX_TEST_FLAGS := -std=c++17 -O2 -nostdinc++ -nostdlibinc -I runtime/c/include/c++/v1 -I runtime/c/include -Wall -Werror
+
+C_RUNTIME_HOST_STDLIB_DEFS := \
+	-Dmalloc=ra_malloc -Dcalloc=ra_calloc -Drealloc=ra_realloc -Dfree=ra_free \
+	-Dqsort=ra_qsort -Dbsearch=ra_bsearch -Dstrtol=ra_strtol -Dstrtoul=ra_strtoul \
+	-Dstrtoll=ra_strtoll -Dstrtoull=ra_strtoull -Dstrtod=ra_strtod -Dstrtof=ra_strtof \
+	-Drand=ra_rand -Dsrand=ra_srand -Datoll=ra_atoll -Datof=ra_atof \
+	-Datoi=ra_atoi -Datol=ra_atol -Dabs=ra_abs -Dlabs=ra_labs -Dllabs=ra_llabs \
+	-Ddiv=ra_div -Dldiv=ra_ldiv -Dlldiv=ra_lldiv
+
+C_RUNTIME_HOST_STDIO_DEFS := \
+	-Dvsnprintf=ra_vsnprintf -Dsnprintf=ra_snprintf -Dvsprintf=ra_vsprintf -Dsprintf=ra_sprintf \
+	-Dvprintf=ra_vprintf -Dprintf=ra_printf -Dvfprintf=ra_vfprintf -Dfprintf=ra_fprintf \
+	-Dputchar=ra_putchar -Dputs=ra_puts -Dfputc=ra_fputc -Dfputs=ra_fputs \
+	-Dfwrite=ra_fwrite -Dfread=ra_fread -Dfflush=ra_fflush \
+	-Dgetchar=ra_getchar -Dfgets=ra_fgets -Dstdin=ra_stdin -Dstdout=ra_stdout -Dstderr=ra_stderr \
+	-Dvsscanf=ra_vsscanf -Dsscanf=ra_sscanf
+
+C_RUNTIME_HOST_TIME_DEFS := \
+	-Dclock=ra_clock -Dtime=ra_time -Ddifftime=ra_difftime -Dtimespec_get=ra_timespec_get \
+	-Dmktime=ra_mktime -Dgmtime=ra_gmtime
+
+C_RUNTIME_HOST_FENV_DEFS := \
+	-Dfeclearexcept=ra_feclearexcept -Dfegetexceptflag=ra_fegetexceptflag \
+	-Dferaiseexcept=ra_feraiseexcept -Dfesetexceptflag=ra_fesetexceptflag \
+	-Dfetestexcept=ra_fetestexcept -Dfegetround=ra_fegetround -Dfesetround=ra_fesetround \
+	-Dfegetenv=ra_fegetenv -Dfeholdexcept=ra_feholdexcept -Dfesetenv=ra_fesetenv \
+	-Dfeupdateenv=ra_feupdateenv
+
+C_RUNTIME_HOST_WCHAR_DEFS := \
+	-Dwcslen=ra_wcslen -Dwcscpy=ra_wcscpy -Dwcsncpy=ra_wcsncpy -Dwcscmp=ra_wcscmp \
+	-Dwcsncmp=ra_wcsncmp -Dwcschr=ra_wcschr -Dwcsrchr=ra_wcsrchr \
+	-Dwmemcpy=ra_wmemcpy -Dwmemmove=ra_wmemmove -Dwmemset=ra_wmemset \
+	-Dwmemcmp=ra_wmemcmp -Dwmemchr=ra_wmemchr
+
 build/c-runtime-host/stdlib.o: runtime/c/src/stdlib.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
-		-Dmalloc=ra_malloc -Dcalloc=ra_calloc -Drealloc=ra_realloc -Dfree=ra_free \
-		-Dqsort=ra_qsort -Dbsearch=ra_bsearch -Dstrtol=ra_strtol -Dstrtoul=ra_strtoul \
-		-Dstrtoll=ra_strtoll -Dstrtoull=ra_strtoull -Dstrtod=ra_strtod -Dstrtof=ra_strtof \
-		-Drand=ra_rand -Dsrand=ra_srand -Datoll=ra_atoll -Datof=ra_atof \
-		-Datoi=ra_atoi -Datol=ra_atol -Dabs=ra_abs -Dlabs=ra_labs -Dllabs=ra_llabs \
-		-Ddiv=ra_div -Dldiv=ra_ldiv -Dlldiv=ra_lldiv \
+	$(HOST_CC) $(C_RUNTIME_HOST_CFLAGS) $(C_RUNTIME_HOST_STDLIB_DEFS) \
 		-c runtime/c/src/stdlib.c -o $@
 
 build/c-runtime-host/stdio.o: runtime/c/src/stdio.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
-		-Dvsnprintf=ra_vsnprintf -Dsnprintf=ra_snprintf -Dvsprintf=ra_vsprintf -Dsprintf=ra_sprintf \
-		-Dvprintf=ra_vprintf -Dprintf=ra_printf -Dvfprintf=ra_vfprintf -Dfprintf=ra_fprintf \
-		-Dputchar=ra_putchar -Dputs=ra_puts -Dfputc=ra_fputc -Dfputs=ra_fputs \
-		-Dfwrite=ra_fwrite -Dfread=ra_fread -Dfflush=ra_fflush \
-		-Dgetchar=ra_getchar -Dfgets=ra_fgets -Dstdin=ra_stdin -Dstdout=ra_stdout -Dstderr=ra_stderr \
-		-Dvsscanf=ra_vsscanf -Dsscanf=ra_sscanf \
+	$(HOST_CC) $(C_RUNTIME_HOST_CFLAGS) $(C_RUNTIME_HOST_STDIO_DEFS) \
 		-c runtime/c/src/stdio.c -o $@
 
 build/c-runtime-host/crt_start.o: runtime/c/src/crt_start.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
+	$(HOST_CC) $(C_RUNTIME_HOST_CFLAGS) \
 		-Dabort=ra_abort -Dexit=ra_exit -D_Exit=ra__Exit -Datexit=ra_atexit \
 		-D__assert_fail=ra_assert_fail -D__errno_location=ra_errno_location \
 		-D__rustauto_crt_start=ra_crt_start \
@@ -160,26 +184,12 @@ build/c-runtime-host/crt_start.o: runtime/c/src/crt_start.c $(C_RUNTIME_HOST_HDR
 
 build/c-runtime-host/stdlib_irqhook.o: runtime/c/src/stdlib.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
-		-DRUSTAUTO_LOCK_TEST_HOOKS \
-		-Dmalloc=ra_malloc -Dcalloc=ra_calloc -Drealloc=ra_realloc -Dfree=ra_free \
-		-Dqsort=ra_qsort -Dbsearch=ra_bsearch -Dstrtol=ra_strtol -Dstrtoul=ra_strtoul \
-		-Dstrtoll=ra_strtoll -Dstrtoull=ra_strtoull -Dstrtod=ra_strtod -Dstrtof=ra_strtof \
-		-Drand=ra_rand -Dsrand=ra_srand -Datoll=ra_atoll -Datof=ra_atof \
-		-Datoi=ra_atoi -Datol=ra_atol -Dabs=ra_abs -Dlabs=ra_labs -Dllabs=ra_llabs \
-		-Ddiv=ra_div -Dldiv=ra_ldiv -Dlldiv=ra_lldiv \
+	$(HOST_CC) $(C_RUNTIME_HOST_CFLAGS) -DRUSTAUTO_LOCK_TEST_HOOKS $(C_RUNTIME_HOST_STDLIB_DEFS) \
 		-c runtime/c/src/stdlib.c -o $@
 
 build/c-runtime-host/stdio_irqhook.o: runtime/c/src/stdio.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
-		-DRUSTAUTO_LOCK_TEST_HOOKS \
-		-Dvsnprintf=ra_vsnprintf -Dsnprintf=ra_snprintf -Dvsprintf=ra_vsprintf -Dsprintf=ra_sprintf \
-		-Dvprintf=ra_vprintf -Dprintf=ra_printf -Dvfprintf=ra_vfprintf -Dfprintf=ra_fprintf \
-		-Dputchar=ra_putchar -Dputs=ra_puts -Dfputc=ra_fputc -Dfputs=ra_fputs \
-		-Dfwrite=ra_fwrite -Dfread=ra_fread -Dfflush=ra_fflush \
-		-Dgetchar=ra_getchar -Dfgets=ra_fgets -Dstdin=ra_stdin -Dstdout=ra_stdout -Dstderr=ra_stderr \
-		-Dvsscanf=ra_vsscanf -Dsscanf=ra_sscanf \
+	$(HOST_CC) $(C_RUNTIME_HOST_CFLAGS) -DRUSTAUTO_LOCK_TEST_HOOKS $(C_RUNTIME_HOST_STDIO_DEFS) \
 		-c runtime/c/src/stdio.c -o $@
 
 build/c-runtime-host/cxxabi_irqhook.o: runtime/c/src/cxxabi.cpp $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
@@ -195,7 +205,7 @@ build/c-runtime-host/cxxabi_irqhook.o: runtime/c/src/cxxabi.cpp $(C_RUNTIME_HOST
 
 build/c-runtime-host/math.o: runtime/c/src/math.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
+	$(HOST_CC) $(C_RUNTIME_HOST_CFLAGS) \
 		-Dfmod=ra_fmod -Dfmodf=ra_fmodf -Dtrunc=ra_trunc -Dtruncf=ra_truncf \
 		-Dfabs=ra_fabs -Dfabsf=ra_fabsf -Dcopysign=ra_copysign -Dcopysignf=ra_copysignf \
 		-Dldexp=ra_ldexp -Dldexpf=ra_ldexpf -Dfrexp=ra_frexp -Dfrexpf=ra_frexpf \
@@ -216,28 +226,17 @@ build/c-runtime-host/math.o: runtime/c/src/math.c $(C_RUNTIME_HOST_HDRS) $(FORCE
 
 build/c-runtime-host/time.o: runtime/c/src/time.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
-		-Dclock=ra_clock -Dtime=ra_time -Ddifftime=ra_difftime -Dtimespec_get=ra_timespec_get \
-		-Dmktime=ra_mktime -Dgmtime=ra_gmtime \
+	$(HOST_CC) $(C_RUNTIME_HOST_CFLAGS) $(C_RUNTIME_HOST_TIME_DEFS) \
 		-c runtime/c/src/time.c -o $@
 
 build/c-runtime-host/fenv.o: runtime/c/src/fenv.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
-		-Dfeclearexcept=ra_feclearexcept -Dfegetexceptflag=ra_fegetexceptflag \
-		-Dferaiseexcept=ra_feraiseexcept -Dfesetexceptflag=ra_fesetexceptflag \
-		-Dfetestexcept=ra_fetestexcept -Dfegetround=ra_fegetround -Dfesetround=ra_fesetround \
-		-Dfegetenv=ra_fegetenv -Dfeholdexcept=ra_feholdexcept -Dfesetenv=ra_fesetenv \
-		-Dfeupdateenv=ra_feupdateenv \
+	$(HOST_CC) $(C_RUNTIME_HOST_CFLAGS) $(C_RUNTIME_HOST_FENV_DEFS) \
 		-c runtime/c/src/fenv.c -o $@
 
 build/c-runtime-host/wchar.o: runtime/c/src/wchar.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
-		-Dwcslen=ra_wcslen -Dwcscpy=ra_wcscpy -Dwcsncpy=ra_wcsncpy -Dwcscmp=ra_wcscmp \
-		-Dwcsncmp=ra_wcsncmp -Dwcschr=ra_wcschr -Dwcsrchr=ra_wcsrchr \
-		-Dwmemcpy=ra_wmemcpy -Dwmemmove=ra_wmemmove -Dwmemset=ra_wmemset \
-		-Dwmemcmp=ra_wmemcmp -Dwmemchr=ra_wmemchr \
+	$(HOST_CC) $(C_RUNTIME_HOST_CFLAGS) $(C_RUNTIME_HOST_WCHAR_DEFS) \
 		-c runtime/c/src/wchar.c -o $@
 
 build/c-runtime-host/mutex.o: runtime/c/src/mutex.cpp $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
@@ -282,14 +281,12 @@ build/c-runtime-host/lock_irqsave_test: build/c-runtime-host/lock_irqsave_test.o
 
 build/c-runtime-host/std_function_copy_test: $(wildcard tests/runtime/std_function_copy_test.cpp) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CXX) -std=c++17 -O2 -fno-exceptions -fno-rtti -nostdinc++ -nostdlibinc \
-		-I runtime/c/include/c++/v1 -I runtime/c/include -Wall -Werror \
+	$(HOST_CXX) $(C_RUNTIME_HOST_CXX_TEST_FLAGS) -fno-exceptions -fno-rtti \
 		tests/runtime/std_function_copy_test.cpp -o $@
 
 build/c-runtime-host/std_sort_test: $(wildcard tests/runtime/std_sort_test.cpp) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CXX) -std=c++17 -O2 -fno-exceptions -fno-rtti -nostdinc++ -nostdlibinc \
-		-I runtime/c/include/c++/v1 -I runtime/c/include -Wall -Werror \
+	$(HOST_CXX) $(C_RUNTIME_HOST_CXX_TEST_FLAGS) -fno-exceptions -fno-rtti \
 		tests/runtime/std_sort_test.cpp -o $@
 
 build/c-runtime-host/stdlib_qsort_test: build/c-runtime-host/stdlib.o $(wildcard tests/runtime/stdlib_qsort_test.c) $(FORCE_PREREQ)
@@ -322,18 +319,10 @@ build/c-runtime-host/stdlib_expanded_test: build/c-runtime-host/stdlib.o build/c
 
 build/c-runtime-host/c11_headers_test.o: $(wildcard tests/runtime/c11_headers_test.c) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
-		-Dclock=ra_clock -Dtime=ra_time -Ddifftime=ra_difftime -Dtimespec_get=ra_timespec_get \
-		-Dmktime=ra_mktime -Dgmtime=ra_gmtime \
-		-Dfeclearexcept=ra_feclearexcept -Dfegetexceptflag=ra_fegetexceptflag \
-		-Dferaiseexcept=ra_feraiseexcept -Dfesetexceptflag=ra_fesetexceptflag \
-		-Dfetestexcept=ra_fetestexcept -Dfegetround=ra_fegetround -Dfesetround=ra_fesetround \
-		-Dfegetenv=ra_fegetenv -Dfeholdexcept=ra_feholdexcept -Dfesetenv=ra_fesetenv \
-		-Dfeupdateenv=ra_feupdateenv \
-		-Dwcslen=ra_wcslen -Dwcscpy=ra_wcscpy -Dwcsncpy=ra_wcsncpy -Dwcscmp=ra_wcscmp \
-		-Dwcsncmp=ra_wcsncmp -Dwcschr=ra_wcschr -Dwcsrchr=ra_wcsrchr \
-		-Dwmemcpy=ra_wmemcpy -Dwmemmove=ra_wmemmove -Dwmemset=ra_wmemset \
-		-Dwmemcmp=ra_wmemcmp -Dwmemchr=ra_wmemchr \
+	$(HOST_CC) $(C_RUNTIME_HOST_CFLAGS) \
+		$(C_RUNTIME_HOST_TIME_DEFS) \
+		$(C_RUNTIME_HOST_FENV_DEFS) \
+		$(C_RUNTIME_HOST_WCHAR_DEFS) \
 		-c tests/runtime/c11_headers_test.c -o $@
 
 build/c-runtime-host/c11_headers_test: build/c-runtime-host/c11_headers_test.o build/c-runtime-host/time.o build/c-runtime-host/fenv.o build/c-runtime-host/wchar.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o $(FORCE_PREREQ)
@@ -345,8 +334,7 @@ build/c-runtime-host/c11_headers_test: build/c-runtime-host/c11_headers_test.o b
 
 build/c-runtime-host/cpp17_stl_noexc.o: $(wildcard tests/runtime/cpp17_stl_test.cpp) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CXX) -std=c++17 -O2 -fno-exceptions -fno-rtti -nostdinc++ -nostdlibinc \
-		-I runtime/c/include/c++/v1 -I runtime/c/include -Wall -Werror \
+	$(HOST_CXX) $(C_RUNTIME_HOST_CXX_TEST_FLAGS) -fno-exceptions -fno-rtti \
 		-c tests/runtime/cpp17_stl_test.cpp -o $@
 
 build/c-runtime-host/cpp17_stl_noexc: build/c-runtime-host/cpp17_stl_noexc.o build/c-runtime-host/mutex.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o $(FORCE_PREREQ)
@@ -357,8 +345,7 @@ build/c-runtime-host/cpp17_stl_noexc: build/c-runtime-host/cpp17_stl_noexc.o bui
 
 build/c-runtime-host/cpp17_stl_exc.o: $(wildcard tests/runtime/cpp17_stl_test.cpp) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CXX) -std=c++17 -O2 -fexceptions -frtti -nostdinc++ -nostdlibinc \
-		-I runtime/c/include/c++/v1 -I runtime/c/include -Wall -Werror \
+	$(HOST_CXX) $(C_RUNTIME_HOST_CXX_TEST_FLAGS) -fexceptions -frtti \
 		-c tests/runtime/cpp17_stl_test.cpp -o $@
 
 build/c-runtime-host/cpp17_stl_exc: build/c-runtime-host/cpp17_stl_exc.o build/c-runtime-host/mutex.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o $(FORCE_PREREQ)
@@ -369,7 +356,7 @@ build/c-runtime-host/cpp17_stl_exc: build/c-runtime-host/cpp17_stl_exc.o build/c
 
 build/c-runtime-host/stack_protector.o: $(wildcard runtime/c/src/stack_protector.c) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -fno-stack-protector -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
+	$(HOST_CC) $(C_RUNTIME_HOST_CFLAGS) -fno-stack-protector \
 		-D__stack_chk_guard=ra_stack_chk_guard -D__stack_chk_fail=ra_stack_chk_fail -Dabort=ra_abort \
 		-c runtime/c/src/stack_protector.c -o $@
 
