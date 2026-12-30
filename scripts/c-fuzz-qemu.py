@@ -3,7 +3,6 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-import importlib.util
 import os
 from pathlib import Path
 import random
@@ -13,7 +12,13 @@ import sys
 import tempfile
 import time
 
-import cli_util
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import cli_util  # noqa: E402
+from elf32_util import find_symbol, read_elf32_flags  # noqa: E402
+from qemu_util import find_qemu_rh850, run_qemu_rh850, run_qemu_tricore  # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 TOOLCHAIN_BIN = os.path.join(ROOT, "build", "toolchain", "bin")
@@ -22,13 +27,6 @@ LLVM_MC = os.path.join(ROOT, "build", "llvm-rustc", "bin", "llvm-mc")
 LLD = os.path.join(TOOLCHAIN_BIN, "lld")
 if not os.path.exists(LLD):
     LLD = os.path.join(ROOT, "build", "llvm-rustc", "bin", "lld")
-
-# Reuse QEMU execution & ELF helpers from c-differential-qemu.py
-_spec = importlib.util.spec_from_file_location(
-    "cdiff", os.path.join(ROOT, "scripts", "c-differential-qemu.py")
-)
-_cdiff = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_cdiff)
 
 PREAMBLE = r"""
 #include <stdint.h>
@@ -290,8 +288,8 @@ def run_one(
                  tc_start, tc_obj, tgt_drv, tc_libc, tc_rt, "-o", tc_elf],
                 stderr=subprocess.PIPE,
             )
-            halt_pc = _cdiff.find_symbol(tc_elf, "_halt")
-            got = _cdiff.run_qemu_tricore(tc_elf, halt_pc)
+            halt_pc = find_symbol(tc_elf, "_halt")
+            got = run_qemu_tricore(tc_elf, halt_pc)
             if got != expected:
                 msg = (
                     f"MISMATCH idx={idx} seed={seed} tc37x {opt}: "
@@ -313,15 +311,15 @@ def run_one(
              rh_start, rh_obj, os.path.join(td, "rh_drv.o"), rh_libc, rh_rt, "-o", rh_elf],
             stderr=subprocess.PIPE,
         )
-        rh_flags = _cdiff.read_elf32_flags(rh_elf)
+        rh_flags = read_elf32_flags(rh_elf)
         if rh_flags != 0x301501:
             msg = f"RH850 e_flags mismatch idx={idx} seed={seed}: 0x{rh_flags:x} != 0x301501"
             save_failure(msg)
             return idx, seed, msg
-        qemu_rh = _cdiff.find_qemu_rh850()
+        qemu_rh = find_qemu_rh850()
         if qemu_rh is not None:
-            rh_halt = _cdiff.find_symbol(rh_elf, "_halt")
-            rh_got = _cdiff.run_qemu_rh850(rh_elf, rh_halt, qemu_bin=qemu_rh)
+            rh_halt = find_symbol(rh_elf, "_halt")
+            rh_got = run_qemu_rh850(rh_elf, rh_halt, qemu_bin=qemu_rh)
             if rh_got != expected:
                 msg = (
                     f"MISMATCH idx={idx} seed={seed} rh850-u2b -O2: "

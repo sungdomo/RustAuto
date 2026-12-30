@@ -22,7 +22,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -30,6 +29,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import cli_util  # noqa: E402
 from elf32_util import find_symbol, read_elf32_section_headers  # noqa: E402
+from qemu_util import run_qemu_tricore  # noqa: E402
 
 _default_jobs = cli_util.default_jobs
 _positive_int = cli_util.positive_int
@@ -640,27 +640,6 @@ def _render_markdown(tqr: dict) -> str:
     return "\n".join(lines)
 
 
-def _parse_qemu_d2_at_pc(log_text: str, target_pc: int) -> int | None:
-    prefix = f"PC: {target_pc:08x}"
-    in_target = False
-    d2_value: int | None = None
-    for line in log_text.splitlines():
-        t = line.strip()
-        if t.startswith("PC:"):
-            in_target = t.startswith(prefix) and (
-                len(t) == len(prefix) or t[len(prefix)].isspace()
-            )
-            continue
-        if in_target and t.startswith("GPR D00:"):
-            cols = t[8:].split()
-            if len(cols) >= 4 and all(len(c) == 8 for c in cols[:4]):
-                try:
-                    d2_value = int(cols[2], 16)
-                except ValueError:
-                    pass
-    return d2_value
-
-
 def _gate_qemu_tricore(
     prefix: Path,
     *,
@@ -760,7 +739,6 @@ def _gate_qemu_tricore(
 
         src = work / "qkit_qemu.rs"
         elf = work / "qkit_qemu.elf"
-        log_path = work / "qemu.log"
         src.write_text(QEMU_NOSTD_SRC, encoding="utf-8")
         comp = _run(
             [
@@ -795,48 +773,13 @@ def _gate_qemu_tricore(
             return _result("FAIL", f"failed to resolve _halt symbol in {elf.name}: {exc}")
         if halt_pc is None:
             return _result("FAIL", f"missing required _halt symbol in {elf.name}")
-        d2_val: int | None = None
-        with _acquire_slot(sem):
-            proc = subprocess.Popen(
-                [
-                    qemu_bin,
-                    "-M",
-                    "tricore_testboard",
-                    "-cpu",
-                    "tc37x",
-                    "-nographic",
-                    "-monitor",
-                    "none",
-                    "-serial",
-                    "none",
-                    "-d",
-                    "cpu",
-                    "-D",
-                    str(log_path),
-                    "-kernel",
-                    str(elf),
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            try:
-                deadline = time.monotonic() + 10.0
-                while time.monotonic() < deadline:
-                    if log_path.is_file():
-                        d2_val = _parse_qemu_d2_at_pc(
-                            log_path.read_text(encoding="utf-8", errors="ignore"),
-                            halt_pc,
-                        )
-                        if d2_val is not None:
-                            break
-                    if proc.poll() is not None:
-                        break
-                    time.sleep(0.05)
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                proc.wait()
+        try:
+            with _acquire_slot(sem):
+                d2_val = run_qemu_tricore(
+                    str(elf), halt_pc, timeout_s=10.0, qemu_bin=qemu_bin
+                )
+        except (OSError, RuntimeError) as exc:
+            return _result("FAIL", str(exc))
 
         if d2_val != QEMU_NOSTD_EXPECTED:
             return _result("FAIL", f"d2={d2_val} != expected={QEMU_NOSTD_EXPECTED}")

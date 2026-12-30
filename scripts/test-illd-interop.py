@@ -27,12 +27,14 @@ import sys
 from pathlib import Path
 
 from cli_util import find_tool, run_checked
+from elf32_util import find_symbol
 from hil_common import (
     DSPR0_RANGE_VENDOR,
     add_winidea_args,
     parse_elf32,
     run_tc4d9_vendor_mailbox,
 )
+from qemu_util import run_qemu_tricore  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_DIR = ROOT / "build" / "illd-interop"
@@ -46,26 +48,6 @@ DEFAULT_AURIX_LD = "/mnt/data/BSPs/Infineon/aurixgcc_03-2026/bin/tricore-elf-ld"
 
 
 run = partial(run_checked, cwd=ROOT)
-
-
-def load_qemu_helper():
-    spec = importlib.util.spec_from_file_location("cd", ROOT / "scripts" / "c-differential-qemu.py")
-    mod = importlib.util.module_from_spec(spec)
-    assert spec and spec.loader
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _find_halt_via_nm(elf_path: Path) -> int | None:
-    try:
-        out_nm = run([str(LLVM_NM), str(elf_path)]).stdout
-        for line in out_nm.splitlines():
-            parts = line.strip().split()
-            if len(parts) >= 3 and parts[2] == "_halt":
-                return int(parts[0], 16)
-    except Exception:
-        pass
-    return None
 
 
 def run_hil(elf_path: Path, workspace: str, winidea: str, host: str, port: int, launch: bool,
@@ -382,8 +364,7 @@ section_layout :tc1:linear
         str(ROOT / "bsp" / "tricore-tc3xx" / "qemu-testboard.x"),
         str(start_tc3), str(probe_tc3), str(drv_tc3), str(main_tc3), "-o", str(qemu_elf),
     ])
-    qm = load_qemu_helper()
-    got = qm.run_qemu_tricore(str(qemu_elf), qm.find_symbol(str(qemu_elf), "_halt"))
+    got = run_qemu_tricore(str(qemu_elf), find_symbol(str(qemu_elf), "_halt"))
     assert got == 0x3FF, f"iLLD QEMU tc37x mismatch: got=0x{got:x} expected=0x3ff"
     print(f"[illd-interop] QEMU tc37x PASS (10/10 bits, mask=0x{got:03x})")
 
@@ -410,7 +391,7 @@ section_layout :tc1:linear
         str(ROOT / "runtime" / "c" / "ld" / "tricore_default.ld"),
         str(crt0_obj), str(near_obj), "-o", str(near_elf),
     ])
-    got_near = qm.run_qemu_tricore(str(near_elf), qm.find_symbol(str(near_elf), "_halt"))
+    got_near = run_qemu_tricore(str(near_elf), find_symbol(str(near_elf), "_halt"))
     assert got_near == 0x7, f"__near QEMU tc37x mismatch: got=0x{got_near:x} expected=0x7"
     print(f"[illd-interop] __near (.zdata/.zbss R_TRICORE_18ABS) QEMU tc37x PASS (mask=0x{got_near:x})")
 

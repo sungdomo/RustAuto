@@ -56,6 +56,7 @@ HELPER_SCRIPTS=(
 
 HELPER_MODULES=(
   cli_util.py
+  qemu_util.py
   elf32_util.py
 )
 

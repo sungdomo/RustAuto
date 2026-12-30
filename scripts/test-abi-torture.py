@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
-import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -29,6 +28,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import cli_util  # noqa: E402
 from elf32_util import find_symbol, read_elf32_flags  # noqa: E402
+from qemu_util import find_qemu_rh850, run_qemu_rh850, run_qemu_tricore  # noqa: E402
 
 TC162_TARGET = "tricore-tc162-unknown-none-eabi"
 TC18_TARGET = "tricore-tc18-unknown-none-eabi"
@@ -56,16 +56,6 @@ def build_opt_matrix(opt_levels: list[str]) -> list[tuple[str, str]]:
         if extra not in pairs:
             pairs.append(extra)
     return pairs
-
-
-def _load_cdiff():
-    path = ROOT_DIR / "scripts" / "c-differential-qemu.py"
-    spec = importlib.util.spec_from_file_location("c_differential_qemu_abi", path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Failed to load {path}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def _run_self_test() -> int:
@@ -162,7 +152,6 @@ def main(argv: list[str] | None = None) -> int:
         RH850_TARGET: cli_util.find_sysroot(ROOT_DIR, RH850_TARGET),
         RH850_CCRH_TARGET: cli_util.find_sysroot(ROOT_DIR, RH850_CCRH_TARGET),
     }
-    cdiff = _load_cdiff()
     results: list[CaseResult] = []
     opt_matrix = build_opt_matrix(opt_levels)
 
@@ -311,7 +300,7 @@ def main(argv: list[str] | None = None) -> int:
                 results.append(CaseResult(cid, TC162_TARGET, f"O{c_opt}", f"O{r_opt}", False, derr))
                 continue
             halt_pc = find_symbol(str(elf), "_halt")
-            got = cdiff.run_qemu_tricore(str(elf), halt_pc)
+            got = run_qemu_tricore(str(elf), halt_pc)
             ok = got == expected and expected != 0
             detail = (
                 f"d2=0x{got:08x} == host=0x{expected:08x}"
@@ -365,10 +354,10 @@ def main(argv: list[str] | None = None) -> int:
             ok = ef == want_ef and derr is None
             detail = f"e_flags=0x{ef:x}" + (f" {derr}" if derr else " dwarf=ok")
             if ok and r_tgt in (RH850_TARGET, RH850_CCRH_TARGET):
-                qemu_rh = cdiff.find_qemu_rh850()
+                qemu_rh = find_qemu_rh850()
                 if qemu_rh is not None:
                     halt_pc = find_symbol(str(elf), "_halt")
-                    got_rh = cdiff.run_qemu_rh850(str(elf), halt_pc, qemu_bin=qemu_rh)
+                    got_rh = run_qemu_rh850(str(elf), halt_pc, qemu_bin=qemu_rh)
                     ok = got_rh == expected and expected != 0
                     detail += (
                         f" r10=0x{got_rh:08x} == host=0x{expected:08x}"

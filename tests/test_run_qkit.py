@@ -899,6 +899,7 @@ class TestRunQkit(unittest.TestCase):
             standalone_dir.mkdir()
             shutil.copy2(SCRIPT, standalone_dir / "run-qkit.py")
             shutil.copy2(SCRIPTS_DIR / "cli_util.py", standalone_dir / "cli_util.py")
+            shutil.copy2(SCRIPTS_DIR / "qemu_util.py", standalone_dir / "qemu_util.py")
             shutil.copy2(SCRIPTS_DIR / "elf32_util.py", standalone_dir / "elf32_util.py")
 
             env = os.environ.copy()
@@ -1027,6 +1028,57 @@ class TestRunQkit(unittest.TestCase):
                     f"parallel={elapsed_parallel:.3f}s"
                 ),
             )
+    def test_qemu_tricore_delegates_to_qemu_util_and_fails_closed_on_error(self) -> None:
+        import importlib.util
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("run_qkit_mod", str(SCRIPT))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        self.assertFalse(hasattr(mod, "_parse_qemu_d2_at_pc"))
+
+        with tempfile.TemporaryDirectory() as td:
+            prefix = Path(td) / "prefix"
+            (prefix / "bin").mkdir(parents=True)
+            (prefix / "bin" / "rustc").write_text("#!/bin/sh\n", encoding="utf-8")
+            sysroot = prefix / "lib" / "rustlib" / "tricore-tc162-unknown-none-eabi" / "lib"
+            sysroot.mkdir(parents=True)
+            (sysroot / "libcore.rlib").write_bytes(b"")
+            (prefix / "bin" / "llvm-mc").write_text("#!/bin/sh\n", encoding="utf-8")
+
+            def fake_run(cmd, **_kwargs):
+                out_idx = cmd.index("-o") + 1
+                Path(cmd[out_idx]).write_bytes(b"\x7fELF")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with (
+                mock.patch.object(mod.shutil, "which", return_value="/usr/bin/qemu-system-tricore"),
+                mock.patch.object(mod, "_run", side_effect=fake_run),
+                mock.patch.object(mod, "find_symbol", return_value=0x80000004),
+                mock.patch.object(mod, "run_qemu_tricore", return_value=42) as mock_qemu,
+            ):
+                res = mod._gate_qemu_tricore(prefix)
+                self.assertEqual(res["id"], "QKIT-QEMU-TRICORE")
+                self.assertEqual(res["status"], "PASS")
+                mock_qemu.assert_called_once()
+                self.assertEqual(mock_qemu.call_args.kwargs.get("qemu_bin"), "/usr/bin/qemu-system-tricore")
+
+            with (
+                mock.patch.object(mod.shutil, "which", return_value="/usr/bin/qemu-system-tricore"),
+                mock.patch.object(mod, "_run", side_effect=fake_run),
+                mock.patch.object(mod, "find_symbol", return_value=0x80000004),
+                mock.patch.object(
+                    mod,
+                    "run_qemu_tricore",
+                    side_effect=RuntimeError("QEMU timeout waiting for PC=0x80000004"),
+                ),
+            ):
+                res_fail = mod._gate_qemu_tricore(prefix)
+                self.assertEqual(res_fail["id"], "QKIT-QEMU-TRICORE")
+                self.assertEqual(res_fail["status"], "FAIL")
+                self.assertIn("QEMU timeout", res_fail["detail"])
 
 
 if __name__ == "__main__":

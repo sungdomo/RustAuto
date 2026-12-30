@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -29,6 +28,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import cli_util  # noqa: E402
 from elf32_util import find_symbol, read_elf32_flags  # noqa: E402
+from qemu_util import find_qemu_rh850, run_qemu_rh850, run_qemu_tricore  # noqa: E402
 
 FLS_CLAUSES: tuple[dict[str, str], ...] = (
     {
@@ -98,14 +98,6 @@ class FlsCaseResult:
     detail: str
 
 
-def _load_qemu_runner():
-    path = ROOT_DIR / "scripts" / "c-differential-qemu.py"
-    spec = importlib.util.spec_from_file_location("c_differential_qemu_fls", path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Failed to load {path}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def _build_report(cases: list[FlsCaseResult], opt_levels: list[str]) -> dict:
@@ -299,7 +291,6 @@ def run_suite(
         nm_candidates.append(prefix / "bin" / "llvm-nm")
     nm_candidates.append(ROOT_DIR / "build" / "llvm-rustc" / "bin" / "llvm-nm")
     llvm_nm = str(cli_util.find_binary("llvm-nm", candidates=nm_candidates))
-    qemu = _load_qemu_runner()
 
     suite_rs = ROOT_DIR / "tests" / "validation" / "val_fls_suite.rs"
     panic_rs = ROOT_DIR / "tests" / "validation" / "val_fls_panic_abort.rs"
@@ -387,7 +378,7 @@ def run_suite(
                 )
                 continue
             halt_pc = find_symbol(str(elf), "_halt")
-            got = qemu.run_qemu_tricore(str(elf), halt_pc, timeout_s=15.0)
+            got = run_qemu_tricore(str(elf), halt_pc, timeout_s=15.0)
             cases.append(
                 _check_differential_result(
                     f"FLS-TC162-O{opt}",
@@ -447,7 +438,7 @@ def run_suite(
             )
 
         # 3b. Optional RH850 G4MH live QEMU verification across opt levels
-        qemu_rh = qemu.find_qemu_rh850()
+        qemu_rh = find_qemu_rh850()
         rh_start = ROOT_DIR / "build" / "bsp" / "rh850_start.o"
         rh_ld = ROOT_DIR / "bsp" / "rh850-u2x" / "memory.x"
         if qemu_rh is not None and rh_start.is_file() and rh_ld.is_file():
@@ -494,7 +485,7 @@ def run_suite(
                     )
                     continue
                 halt_pc = find_symbol(str(elf), "_halt")
-                got = qemu.run_qemu_rh850(str(elf), halt_pc, timeout_s=15.0, qemu_bin=qemu_rh)
+                got = run_qemu_rh850(str(elf), halt_pc, timeout_s=15.0, qemu_bin=qemu_rh)
                 res = _check_differential_result(
                     f"FLS-RH850-O{opt}",
                     "FLS-04.02..FLS-15.16",
@@ -549,7 +540,7 @@ def run_suite(
                 )
                 continue
             trap_pc = find_symbol(str(elf), "_panic_halt")
-            got = qemu.run_qemu_tricore(str(elf), trap_pc, timeout_s=15.0)
+            got = run_qemu_tricore(str(elf), trap_pc, timeout_s=15.0)
             cases.append(
                 _check_differential_result(cid, "FLS-15.14", TC162_TARGET, opt, got, sentinel)
             )
@@ -599,7 +590,7 @@ def run_suite(
             else:
                 trip_pc = find_symbol(str(canary_elf), "_canary_tripped")
                 try:
-                    got = qemu.run_qemu_tricore(str(canary_elf), trip_pc, timeout_s=15.0)
+                    got = run_qemu_tricore(str(canary_elf), trip_pc, timeout_s=15.0)
                     cases.append(
                         _check_differential_result(
                             "FLS-CANARY-STRONG-O2",

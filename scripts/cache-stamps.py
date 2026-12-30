@@ -333,6 +333,7 @@ def _group_specs() -> list[dict]:
                 ("scripts/clang-tidy-report.py", False),
                 ("scripts/run-qkit.py", False),
                 ("scripts/cli_util.py", False),
+                ("scripts/qemu_util.py", False),
                 ("scripts/elf32_util.py", False),
                 ("bsp", False),
                 ("cmake", False),

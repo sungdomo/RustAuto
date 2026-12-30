@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -31,6 +30,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import cli_util  # noqa: E402
 from elf32_util import find_symbol, read_elf32_flags  # noqa: E402
+from qemu_util import find_qemu_rh850, run_qemu_rh850, run_qemu_tricore  # noqa: E402
 
 TC162_TARGET = "tricore-tc162-unknown-none-eabi"
 TC18_TARGET = "tricore-tc18-unknown-none-eabi"
@@ -97,15 +97,6 @@ def decode_harness_code(code: int) -> tuple[bool, int, int | None]:
     return False, 0, None
 
 
-def _load_cdiff():
-    path = ROOT_DIR / "scripts" / "c-differential-qemu.py"
-    spec = importlib.util.spec_from_file_location("c_differential_qemu_ca", path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Failed to load {path}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
 
 def _run_self_test() -> int:
     assert decode_harness_code(0xA0000018) == (True, 24, None)
@@ -161,7 +152,6 @@ def main(argv: list[str] | None = None) -> int:
         TC18_TARGET: cli_util.find_sysroot(ROOT_DIR, TC18_TARGET, require_alloc=True),
         RH850_TARGET: cli_util.find_sysroot(ROOT_DIR, RH850_TARGET, require_alloc=True),
     }
-    cdiff = _load_cdiff()
     env = os.environ.copy()
     env["RUSTC_BOOTSTRAP"] = "1"
     results: list[CaseResult] = []
@@ -281,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
                 results.append(CaseResult(f"tc162-O{opt}", TC162_TARGET, f"O{opt}", False, dwarf_err))
                 continue
             halt_pc = find_symbol(str(elf), "_halt")
-            got = cdiff.run_qemu_tricore(str(elf), halt_pc)
+            got = run_qemu_tricore(str(elf), halt_pc)
             if got == expected and expected != 0:
                 results.append(
                     CaseResult(
@@ -381,7 +371,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             else:
                 halt_pc = find_symbol(str(neg_elf), "_halt")
-                got_neg = cdiff.run_qemu_tricore(str(neg_elf), halt_pc)
+                got_neg = run_qemu_tricore(str(neg_elf), halt_pc)
                 results.append(
                     CaseResult(
                         "tc162-neg-harness",
@@ -429,10 +419,10 @@ def main(argv: list[str] | None = None) -> int:
             ok = ef == RH850_EFLAGS and derr is None
             detail = f"e_flags=0x{ef:x}" + (f" {derr}" if derr else " dwarf=ok")
             if ok:
-                qemu_rh = cdiff.find_qemu_rh850()
+                qemu_rh = find_qemu_rh850()
                 if qemu_rh is not None:
                     halt_pc = find_symbol(str(elfrh), "_halt")
-                    got_rh = cdiff.run_qemu_rh850(str(elfrh), halt_pc, qemu_bin=qemu_rh)
+                    got_rh = run_qemu_rh850(str(elfrh), halt_pc, qemu_bin=qemu_rh)
                     if got_rh == expected and expected != 0:
                         detail += f" r10=0x{got_rh:08x} == host=0x{expected:08x}"
                     else:
