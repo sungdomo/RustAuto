@@ -72,6 +72,9 @@ pub const REQUIRED_CLANG_MULTILIBS: &[&str] = &[
     "rh850/g3m",
     "rh850/g4mh",
     "rh850/g4mh-fxu",
+    "rh850/g3m-ccrh",
+    "rh850/g4mh-ccrh",
+    "rh850/g4mh-fxu-ccrh",
 ];
 
 pub const REQUIRED_CLANG_MULTILIB_FILES: &[&str] = &[

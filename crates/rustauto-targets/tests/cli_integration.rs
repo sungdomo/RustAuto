@@ -544,7 +544,27 @@ fn rustauto_self_test_clean_prefix_json_and_failure_codes() {
         String::from_utf8_lossy(&corrupt_out.stdout)
     );
 
-    // 5. Deleting a Clang multilib runtime exits 12.
+    // 5. Deleting a Clang multilib runtime (RH850 CC-RH or TriCore EABI) exits 12.
+    let ccrh_libc = prefix.join("lib/clang-runtimes/rh850/g3m-ccrh/lib/libc.a");
+    let ccrh_libc_bytes = fs::read(&ccrh_libc).unwrap();
+    fs::remove_file(&ccrh_libc).unwrap();
+    let ccrh_rt_out = Command::new(self_test_bin())
+        .args(["--prefix", prefix.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ccrh_rt_out.status.code(),
+        Some(EXIT_CLANG_RUNTIME_FAILURE),
+        "stdout={}",
+        String::from_utf8_lossy(&ccrh_rt_out.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&ccrh_rt_out.stdout).contains("rh850/g3m-ccrh"),
+        "stdout={}",
+        String::from_utf8_lossy(&ccrh_rt_out.stdout)
+    );
+    fs::write(&ccrh_libc, ccrh_libc_bytes).unwrap();
+
     fs::remove_file(prefix.join("lib/clang-runtimes/tricore/tc162/lib/libc.a")).unwrap();
     let rt_out = Command::new(self_test_bin())
         .args(["--prefix", prefix.to_str().unwrap()])
