@@ -672,7 +672,7 @@ rustauto-image <ELF_PATH> [OPTIONS]
 | `--width <N>` | Data bytes per HEX/S-Record line (`1..=255` for HEX, `1..=250` for S37; default: `16`) |
 | `--range <START..END>` | Restrict output to address window (`<START>..<END>` half-open or `<START>..=<END>` inclusive; `0x` hex or decimal) |
 | `--gap-fill <START..END>` | Fill unused Flash bytes within `<START..END>` (or `<START..=END>`) with `--fill-byte` (repeatable) |
-| `--fill-byte <BYTE>` | Fill byte for `--gap-fill`, CRC gaps, and `.bin` gaps (default: `0xFF` for gap-fill/CRC, `0x00` for bare `.bin`) |
+| `--fill-byte <BYTE>` | Fill byte for `--gap-fill`, CRC gaps, and `.bin` gaps (default: `0xFF` for `--gap-fill`, CRC gaps, and CRC-enabled `.bin` outputs; `0x00` only for bare `.bin` outputs) |
 | `--crc-range <START..END>` | Compute post-link CRC-32 over `<START..END>` (or `<START..=END>`); unpopulated bytes read as `--fill-byte` |
 | `--crc-addr <ADDR>` | Write the 4-byte CRC-32 at absolute address `<ADDR>` (requires `--crc-range`) |
 | `--crc-symbol <NAME>` | Resolve ELF symbol `<NAME>` and write the 4-byte CRC-32 at its address (requires `--crc-range`) |

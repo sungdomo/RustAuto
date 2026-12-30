@@ -58,7 +58,8 @@ Options:
   --range <START..END>      Restrict output to address window (<START>..<END> or <START>..=<END>).
   --gap-fill <START..END>   Fill unused Flash bytes in range with --fill-byte (repeatable).
   --fill-byte <BYTE>        Fill byte for --gap-fill, CRC gaps, and .bin gaps
-                            (hex or decimal; default: 0xFF for gap-fill/CRC, 0x00 for bare .bin).
+                            (hex or decimal; default: 0xFF for --gap-fill, CRC gaps, and
+                            CRC-enabled .bin outputs; 0x00 only for bare .bin outputs).
   --crc-range <START..END>  Compute post-link application CRC-32 over this address window.
   --crc-addr <ADDR>         Write 4-byte CRC-32 checksum at explicit address (hex or decimal).
   --crc-symbol <SYMBOL>     Write 4-byte CRC-32 checksum at ELF32 symbol address.
@@ -246,6 +247,16 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         );
     }
 
+    if srec_out.is_some() {
+        let max_width = srec_variant.max_record_width();
+        if record_width > max_width {
+            return Err(format!(
+                "invalid --width {record_width} for S-Record format {} (expected 1..={max_width})",
+                srec_variant.as_str()
+            ));
+        }
+    }
+
     if crc_addr.is_some() && crc_symbol.is_some() {
         return Err("cannot specify both --crc-addr and --crc-symbol".to_string());
     }
@@ -304,6 +315,15 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+fn resolve_bin_fill_byte(cfg: &CliConfig) -> u8 {
+    cfg.fill_byte
+        .unwrap_or(if cfg.gap_fills.is_empty() && cfg.crc_range.is_none() {
+            0x00
+        } else {
+            0xFF
+        })
+}
+
 fn run(cfg: &CliConfig) -> Result<(), String> {
     let elf_bytes = fs::read(&cfg.elf_path)
         .map_err(|e| format!("failed to read ELF {}: {e}", cfg.elf_path.display()))?;
@@ -348,6 +368,12 @@ fn run(cfg: &CliConfig) -> Result<(), String> {
 
     if let Some(window) = cfg.window {
         image.apply_window(window);
+        if image.regions().is_empty() {
+            return Err(format!(
+                "output --range 0x{:08x}..0x{:08x} matches no loaded image segments",
+                window.start, window.end
+            ));
+        }
     }
 
     let mut written: Vec<(&str, &Path, usize)> = Vec::new();
@@ -371,9 +397,7 @@ fn run(cfg: &CliConfig) -> Result<(), String> {
     }
 
     if let Some(ref bin_path) = cfg.bin_out {
-        let bin_fill = cfg
-            .fill_byte
-            .unwrap_or(if cfg.gap_fills.is_empty() { 0x00 } else { 0xFF });
+        let bin_fill = resolve_bin_fill_byte(cfg);
         let bin = image.to_bin(&BinOptions {
             gap_fill_byte: bin_fill,
             ..BinOptions::default()
@@ -565,5 +589,193 @@ mod tests {
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&hex_out);
+    }
+
+    #[test]
+    fn resolves_bin_fill_byte_for_bare_gap_fill_crc_and_explicit_override() {
+        let ParseOutcome::Run(bare) =
+            parse_args(&to_vec(&["app.elf", "--bin", "out.bin"])).unwrap()
+        else {
+            panic!("expected Run outcome");
+        };
+        assert_eq!(resolve_bin_fill_byte(&bare), 0x00);
+
+        let ParseOutcome::Run(with_gap_fill) = parse_args(&to_vec(&[
+            "app.elf",
+            "--bin",
+            "out.bin",
+            "--gap-fill",
+            "0x80000000..0x80000100",
+        ]))
+        .unwrap() else {
+            panic!("expected Run outcome");
+        };
+        assert_eq!(resolve_bin_fill_byte(&with_gap_fill), 0xFF);
+
+        let ParseOutcome::Run(with_crc) = parse_args(&to_vec(&[
+            "app.elf",
+            "--bin",
+            "out.bin",
+            "--crc-range",
+            "0x80000000..0x800000FC",
+            "--crc-addr",
+            "0x800000FC",
+        ]))
+        .unwrap() else {
+            panic!("expected Run outcome");
+        };
+        assert_eq!(resolve_bin_fill_byte(&with_crc), 0xFF);
+
+        let ParseOutcome::Run(with_explicit_zero) = parse_args(&to_vec(&[
+            "app.elf",
+            "--bin",
+            "out.bin",
+            "--crc-range",
+            "0x80000000..0x800000FC",
+            "--crc-addr",
+            "0x800000FC",
+            "--fill-byte",
+            "0x00",
+        ]))
+        .unwrap() else {
+            panic!("expected Run outcome");
+        };
+        assert_eq!(resolve_bin_fill_byte(&with_explicit_zero), 0x00);
+
+        let ParseOutcome::Run(with_explicit_custom) = parse_args(&to_vec(&[
+            "app.elf",
+            "--bin",
+            "out.bin",
+            "--fill-byte",
+            "0xAA",
+        ]))
+        .unwrap() else {
+            panic!("expected Run outcome");
+        };
+        assert_eq!(resolve_bin_fill_byte(&with_explicit_custom), 0xAA);
+    }
+
+    #[test]
+    fn rejects_srec_width_exceeding_variant_limit_in_parse_args() {
+        let err_s37 = parse_args(&to_vec(&[
+            "app.elf", "--srec", "out.srec", "--width", "251",
+        ]))
+        .unwrap_err();
+        assert!(
+            err_s37.contains("s37") && err_s37.contains("250"),
+            "{err_s37}"
+        );
+
+        assert!(
+            parse_args(&to_vec(&[
+                "app.elf",
+                "--srec",
+                "out.srec",
+                "--srec-format",
+                "s37",
+                "--width",
+                "250",
+            ]))
+            .is_ok()
+        );
+
+        let err_s28 = parse_args(&to_vec(&[
+            "app.elf",
+            "--srec",
+            "out.srec",
+            "--srec-format",
+            "s28",
+            "--width",
+            "252",
+        ]))
+        .unwrap_err();
+        assert!(
+            err_s28.contains("s28") && err_s28.contains("251"),
+            "{err_s28}"
+        );
+
+        assert!(
+            parse_args(&to_vec(&[
+                "app.elf",
+                "--width",
+                "251",
+                "--srec-format",
+                "s28",
+                "--srec",
+                "out.srec",
+            ]))
+            .is_ok()
+        );
+
+        let err_s19 = parse_args(&to_vec(&[
+            "app.elf",
+            "--srec",
+            "out.srec",
+            "--srec-format",
+            "s19",
+            "--width",
+            "253",
+        ]))
+        .unwrap_err();
+        assert!(
+            err_s19.contains("s19") && err_s19.contains("252"),
+            "{err_s19}"
+        );
+
+        assert!(
+            parse_args(&to_vec(&[
+                "app.elf",
+                "--srec",
+                "out.srec",
+                "--srec-format",
+                "s19",
+                "--width",
+                "252",
+            ]))
+            .is_ok()
+        );
+
+        // Intel HEX still accepts widths up to 255 when --srec is not requested.
+        assert!(parse_args(&to_vec(&["app.elf", "--hex", "out.hex", "--width", "255"])).is_ok());
+    }
+
+    #[test]
+    fn rejects_empty_output_range_without_writing_files() {
+        use rustauto_elf::EM_TRICORE;
+        use rustauto_elf::test_support::{Elf32Builder, ProgramHeaderSpec};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "rustauto-image-empty-range-{}.elf",
+            std::process::id()
+        ));
+        let bin_out = tmp.with_extension("bin");
+        let _ = std::fs::remove_file(&bin_out);
+
+        let mut b = Elf32Builder::new(rustauto_elf::ET_EXEC, EM_TRICORE);
+        b.entry(0x8000_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &[0xAA; 16]));
+        std::fs::write(&tmp, b.build()).unwrap();
+
+        let ParseOutcome::Run(cfg) = parse_args(&to_vec(&[
+            tmp.to_str().unwrap(),
+            "--bin",
+            bin_out.to_str().unwrap(),
+            "--range",
+            "0x80010000..0x80020000",
+        ]))
+        .unwrap() else {
+            panic!("expected Run outcome");
+        };
+        let err = run(&cfg).unwrap_err();
+        assert!(
+            err.contains("--range 0x80010000..0x80020000"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !bin_out.exists(),
+            "empty --range must not create an output file"
+        );
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }
