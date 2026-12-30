@@ -17,13 +17,18 @@ GENERATE_SBOM = ROOT_DIR / "scripts" / "generate-sbom.py"
 
 
 class TestGenerateSbom(unittest.TestCase):
-    def _run_generator(self, output_path: Path, epoch: int = 1735689600) -> subprocess.CompletedProcess[str]:
+    def _run_generator(
+        self,
+        output_path: Path,
+        epoch: int = 1735689600,
+        root: Path = ROOT_DIR,
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [
                 sys.executable,
                 str(GENERATE_SBOM),
                 "--root",
-                str(ROOT_DIR),
+                str(root),
                 "--version",
                 "0.4.0",
                 "--pkg-name",
@@ -82,9 +87,23 @@ class TestGenerateSbom(unittest.TestCase):
                 crate_name = Path(member).name
                 self.assertIn(crate_name, pkgs, f"workspace crate {crate_name} missing from SBOM")
             for excluded in cargo_data["workspace"].get("exclude", []):
-                if excluded.startswith("crates/") and (ROOT_DIR / excluded / "Cargo.toml").is_file():
+                if excluded.startswith("crates/"):
                     crate_name = Path(excluded).name
                     self.assertIn(crate_name, pkgs, f"shipped crate {crate_name} missing from SBOM")
+
+            self.assertIn("rustauto-profiler-builtins", pkgs)
+            profiler_pkg = pkgs["rustauto-profiler-builtins"]
+            self.assertEqual(profiler_pkg["SPDXID"], "SPDXRef-Package-Crate-rustauto-profiler-builtins")
+            self.assertEqual(profiler_pkg["versionInfo"], "0.4.0")
+            self.assertEqual(profiler_pkg["licenseDeclared"], "Apache-2.0 OR MIT")
+            self.assertIn(
+                {
+                    "spdxElementId": "SPDXRef-Package-RustAuto",
+                    "relationshipType": "CONTAINS",
+                    "relatedSpdxElement": "SPDXRef-Package-Crate-rustauto-profiler-builtins",
+                },
+                doc["relationships"],
+            )
 
             files = {f["fileName"]: f for f in doc["files"]}
             for patch_path in sorted((ROOT_DIR / "patches").glob("*.patch")):
@@ -96,6 +115,81 @@ class TestGenerateSbom(unittest.TestCase):
                     checksums,
                     [{"algorithm": "SHA256", "checksumValue": expected_sha}],
                 )
+
+    def test_manifestless_excluded_main_rs_crate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_root = Path(td) / "repo"
+            (fake_root / "crates" / "rustauto-bin-shim" / "src").mkdir(parents=True)
+            (fake_root / "crates" / "rustauto-bin-shim" / "src" / "main.rs").write_text(
+                "fn main() {}\n", encoding="utf-8"
+            )
+            (fake_root / "Cargo.toml").write_text(
+                '[workspace]\n'
+                'members = []\n'
+                'exclude = ["crates/rustauto-bin-shim"]\n\n'
+                '[workspace.package]\n'
+                'version = "0.1.0"\n'
+                'license = "Apache-2.0 OR MIT"\n',
+                encoding="utf-8",
+            )
+            out = Path(td) / "SBOM.spdx.json"
+            res = self._run_generator(out, root=fake_root)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+            doc = json.loads(out.read_text(encoding="utf-8"))
+            pkgs = {p["name"]: p for p in doc["packages"]}
+            self.assertIn("rustauto-bin-shim", pkgs)
+            self.assertEqual(pkgs["rustauto-bin-shim"]["versionInfo"], "0.4.0")
+            self.assertEqual(pkgs["rustauto-bin-shim"]["licenseDeclared"], "Apache-2.0 OR MIT")
+            self.assertIn(
+                {
+                    "spdxElementId": "SPDXRef-Package-RustAuto",
+                    "relationshipType": "CONTAINS",
+                    "relatedSpdxElement": "SPDXRef-Package-Crate-rustauto-bin-shim",
+                },
+                doc["relationships"],
+            )
+
+    def test_empty_excluded_crate_directory_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_root = Path(td) / "repo"
+            (fake_root / "crates" / "rustauto-empty").mkdir(parents=True)
+            (fake_root / "Cargo.toml").write_text(
+                '[workspace]\n'
+                'members = []\n'
+                'exclude = ["crates/rustauto-empty"]\n\n'
+                '[workspace.package]\n'
+                'version = "0.1.0"\n'
+                'license = "Apache-2.0 OR MIT"\n',
+                encoding="utf-8",
+            )
+            out = Path(td) / "SBOM.spdx.json"
+            res = self._run_generator(out, root=fake_root)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("crates/rustauto-empty", res.stderr)
+            self.assertFalse(out.exists())
+
+    def test_workspace_member_missing_cargo_toml_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_root = Path(td) / "repo"
+            (fake_root / "crates" / "rustauto-no-manifest" / "src").mkdir(parents=True)
+            (fake_root / "crates" / "rustauto-no-manifest" / "src" / "lib.rs").write_text(
+                "pub fn f() {}\n", encoding="utf-8"
+            )
+            (fake_root / "Cargo.toml").write_text(
+                '[workspace]\n'
+                'members = ["crates/rustauto-no-manifest"]\n'
+                'exclude = []\n\n'
+                '[workspace.package]\n'
+                'version = "0.1.0"\n'
+                'license = "Apache-2.0 OR MIT"\n',
+                encoding="utf-8",
+            )
+            out = Path(td) / "SBOM.spdx.json"
+            res = self._run_generator(out, root=fake_root)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("crates/rustauto-no-manifest", res.stderr)
+            self.assertFalse(out.exists())
 
 
 if __name__ == "__main__":
