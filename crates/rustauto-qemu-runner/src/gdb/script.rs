@@ -1,8 +1,9 @@
 use super::{
-    GdbProbe, GdbRttScriptConfig, HIL_MAILBOX_SIZE, MAX_RTT_UP_BUFFERS, validate_gdb_target,
-    validate_halt_symbol,
+    GdbProbe, GdbRttScriptConfig, HIL_MAILBOX_SIZE, MAX_RTT_UP_BUFFERS, trap_registers_for_arch,
+    validate_gdb_target, validate_halt_symbol,
 };
 use crate::{MAX_RTT_BUFFER_SIZE, RttControlBlock32, RttStreamState, SEGGER_RTT_CB_SIZE_32};
+use rustauto_targets::Architecture;
 use std::fs;
 use std::path::Path;
 
@@ -40,7 +41,7 @@ pub(super) fn format_mi_console_cmd(console_cmd: &str) -> String {
 
 fn build_gdb_script_preamble(
     target: &str,
-    e_entry: u32,
+    e_entry: Option<u32>,
     halt_symbol: &str,
     halt_addr: Option<u32>,
     seg_files: &[(u32, &Path)],
@@ -54,19 +55,21 @@ fn build_gdb_script_preamble(
         "set confirm off".to_string(),
         format!("target remote {target}"),
     ];
-    if let Some((mb_addr, zero_bin)) = mailbox_zero {
-        lines.push(format!(
-            "restore {} binary 0x{mb_addr:08x}",
-            format_gdb_path(zero_bin)
-        ));
+    if let Some(entry) = e_entry {
+        if let Some((mb_addr, zero_bin)) = mailbox_zero {
+            lines.push(format!(
+                "restore {} binary 0x{mb_addr:08x}",
+                format_gdb_path(zero_bin)
+            ));
+        }
+        for (paddr, seg_path) in seg_files {
+            lines.push(format!(
+                "restore {} binary 0x{paddr:08x}",
+                format_gdb_path(seg_path)
+            ));
+        }
+        lines.push(format!("set $pc = 0x{entry:08x}"));
     }
-    for (paddr, seg_path) in seg_files {
-        lines.push(format!(
-            "restore {} binary 0x{paddr:08x}",
-            format_gdb_path(seg_path)
-        ));
-    }
-    lines.push(format!("set $pc = 0x{e_entry:08x}"));
     match halt_addr {
         Some(addr) => lines.push(format!("break *0x{addr:08x}")),
         None => lines.push(format!("break {halt_symbol}")),
@@ -200,7 +203,7 @@ pub fn build_gdb_batch_script_with_rtt(
 ) -> Result<String, String> {
     let mut lines = build_gdb_script_preamble(
         target,
-        e_entry,
+        Some(e_entry),
         halt_symbol,
         halt_addr,
         seg_files,
@@ -226,7 +229,7 @@ pub fn build_gdb_batch_script_with_rtt(
         let mb_end = mb_addr.wrapping_add(HIL_MAILBOX_SIZE as u32);
         lines.push(format!(
             "dump binary memory {} 0x{mb_addr:08x} 0x{mb_end:08x}",
-            out_bin.display()
+            format_gdb_path(out_bin)
         ));
     }
     if let Some(rtt_cfg) = rtt {
@@ -267,8 +270,14 @@ pub fn build_gdb_interactive_script_with_rtt(
     seg_files: &[(u32, &Path)],
     rtt: Option<GdbRttScriptConfig<'_>>,
 ) -> Result<String, String> {
-    let mut lines =
-        build_gdb_script_preamble(target, e_entry, halt_symbol, halt_addr, seg_files, None)?;
+    let mut lines = build_gdb_script_preamble(
+        target,
+        Some(e_entry),
+        halt_symbol,
+        halt_addr,
+        seg_files,
+        None,
+    )?;
     if let Some(rtt_cfg) = rtt
         && let Some((down_path, down_len)) = rtt_cfg.down_in
     {
@@ -281,6 +290,85 @@ pub fn build_gdb_interactive_script_with_rtt(
             rtt_cfg.down_inject_addr,
         );
     }
+    let mut script = lines.join("\n");
+    script.push('\n');
+    Ok(script)
+}
+
+/// Builds a non-destructive GDB batch attach script (`--attach` / `--no-load`) that
+/// connects to a running or pre-flashed target with symbols only, skipping `restore`,
+/// `set $pc`, mailbox zeroing, and RTT down-buffer stdin injection.
+pub fn build_gdb_attach_batch_script_with_rtt(
+    target: &str,
+    halt_symbol: &str,
+    halt_addr: Option<u32>,
+    return_register: &str,
+    mailbox_out: Option<(u32, &Path)>,
+    rtt: Option<GdbRttScriptConfig<'_>>,
+) -> Result<String, String> {
+    let mut lines = build_gdb_script_preamble(target, None, halt_symbol, halt_addr, &[], None)?;
+    lines.push("continue".to_string());
+    lines.push(format!(
+        "printf \"RUSTAUTO_RET=0x%08x\\n\", (unsigned int)${return_register}"
+    ));
+    if let Some((mb_addr, out_bin)) = mailbox_out {
+        let mb_end = mb_addr.wrapping_add(HIL_MAILBOX_SIZE as u32);
+        lines.push(format!(
+            "dump binary memory {} 0x{mb_addr:08x} 0x{mb_end:08x}",
+            format_gdb_path(out_bin)
+        ));
+    }
+    if let Some(rtt_cfg) = rtt {
+        if let (Some(cb_out), Some(up_out)) = (rtt_cfg.cb_out, rtt_cfg.up_out) {
+            append_rtt_up_dump_lines(&mut lines, rtt_cfg.cb_addr, cb_out, up_out);
+        }
+        if let Some(dropped_addr) = rtt_cfg.dropped_addr {
+            lines.push(format!(
+                "printf \"RUSTAUTO_RTT_DROPPED=%u\\n\", *(unsigned int *)0x{dropped_addr:08x}"
+            ));
+        }
+    }
+    lines.push("detach".to_string());
+    lines.push("quit".to_string());
+    let mut script = lines.join("\n");
+    script.push('\n');
+    Ok(script)
+}
+
+/// Builds a non-destructive GDB interactive attach script (`--attach --gdb-mode interactive`)
+/// that connects with `target remote` and sets the halt breakpoint without `restore` or `set $pc`.
+pub fn build_gdb_attach_interactive_script(
+    target: &str,
+    halt_symbol: &str,
+    halt_addr: Option<u32>,
+) -> Result<String, String> {
+    let lines = build_gdb_script_preamble(target, None, halt_symbol, halt_addr, &[], None)?;
+    let mut script = lines.join("\n");
+    script.push('\n');
+    Ok(script)
+}
+
+/// Builds a short non-destructive GDB batch probe script used after a batch timeout to
+/// snapshot architecture trap registers, `info registers`, and `bt 16` without modifying target state.
+pub fn build_gdb_timeout_diag_script(target: &str, arch: Architecture) -> Result<String, String> {
+    validate_gdb_target(target)?;
+    let mut lines = vec![
+        "set pagination off".to_string(),
+        "set confirm off".to_string(),
+        format!("target remote {target}"),
+        "printf \"TRAP_REGISTERS:\\n\"".to_string(),
+    ];
+    for reg in trap_registers_for_arch(arch) {
+        lines.push(format!("printf \"  ${reg} = \""));
+        lines.push(format!("output/x ${reg}"));
+        lines.push("printf \"\\n\"".to_string());
+    }
+    lines.push("printf \"REGISTERS:\\n\"".to_string());
+    lines.push("info registers".to_string());
+    lines.push("printf \"BACKTRACE:\\n\"".to_string());
+    lines.push("bt 16".to_string());
+    lines.push("detach".to_string());
+    lines.push("quit".to_string());
     let mut script = lines.join("\n");
     script.push('\n');
     Ok(script)

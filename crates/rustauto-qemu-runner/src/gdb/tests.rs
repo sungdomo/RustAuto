@@ -273,6 +273,7 @@ fn run_elf_gdb_rejects_oversized_segment_before_gdb_or_tempdir() {
         stream_rtt: false,
         stdin_data: Vec::new(),
         flash: false,
+        no_load: false,
         rtt_entry_symbol: None,
         rtt_poll_interval_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
     };
@@ -737,6 +738,7 @@ for raw in sys.stdin:
         stream_rtt: true,
         stdin_data: b"ping\n".to_vec(),
         flash: false,
+        no_load: false,
         rtt_entry_symbol: None,
         rtt_poll_interval_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
     };
@@ -1100,6 +1102,7 @@ for raw in sys.stdin:
         stream_rtt: true,
         stdin_data: b"hello-flash\n".to_vec(),
         flash: false,
+        no_load: false,
         rtt_entry_symbol: None,
         rtt_poll_interval_ms: 20,
     };
@@ -1276,6 +1279,7 @@ for raw in sys.stdin:
         stream_rtt: true,
         stdin_data: Vec::new(),
         flash: false,
+        no_load: false,
         rtt_entry_symbol: None,
         rtt_poll_interval_ms: 5,
     };
@@ -1385,6 +1389,7 @@ for raw in sys.stdin:
         stream_rtt: true,
         stdin_data: Vec::new(),
         flash: false,
+        no_load: false,
         rtt_entry_symbol: None,
         // Poll interval > timeout_ms so ONLY the timeout final drain can capture the bytes!
         rtt_poll_interval_ms: 1000,
@@ -1467,4 +1472,403 @@ fn format_gdb_path_preserves_plain_and_quotes_spaces() {
         format_mi_console_cmd("restore \"/tmp/a b.bin\" binary 0x80000000"),
         "-interpreter-exec console \"restore \\\"/tmp/a b.bin\\\" binary 0x80000000\""
     );
+}
+
+#[test]
+fn builds_attach_scripts_without_restore_or_pc_reset() {
+    let out = Path::new("/tmp/out.bin");
+    let cb_out = Path::new("/tmp/rtt_cb.bin");
+    let up_out = Path::new("/tmp/rtt_up.bin");
+    let down_in = Path::new("/tmp/rtt_down.bin");
+
+    let batch = build_gdb_attach_batch_script_with_rtt(
+        "localhost:2331",
+        "_halt",
+        Some(0xFE00_0100),
+        "r10",
+        Some((0xFDE0_0000, out)),
+        Some(GdbRttScriptConfig {
+            cb_addr: 0xFDE0_0100,
+            cb_out: Some(cb_out),
+            up_out: Some(up_out),
+            down_in: Some((down_in, 5)),
+            down_inject_addr: Some(0xFE00_0040),
+            dropped_addr: Some(0xFDE0_0150),
+        }),
+    )
+    .unwrap();
+
+    assert!(batch.contains("target remote localhost:2331"));
+    assert!(batch.contains("break *0xfe000100"));
+    assert!(batch.contains("continue"));
+    assert!(batch.contains("RUSTAUTO_RET=0x%08x"));
+    assert!(batch.contains("dump binary memory /tmp/out.bin 0xfde00000 0xfde00040"));
+    assert!(batch.contains("dump binary memory /tmp/rtt_cb.bin 0xfde00100 0xfde00148"));
+    assert!(batch.contains("detach"));
+    assert!(batch.contains("quit"));
+    assert!(
+        !batch.contains("restore "),
+        "attach must not restore: {batch}"
+    );
+    assert!(
+        !batch.contains("set $pc"),
+        "attach must not set $pc: {batch}"
+    );
+    assert!(
+        !batch.contains("rtt_down.bin"),
+        "attach must not inject RTT down buffer: {batch}"
+    );
+
+    let interactive = build_gdb_attach_interactive_script("127.0.0.1:3333", "_halt", None).unwrap();
+    let ilines: Vec<&str> = interactive.lines().collect();
+    assert_eq!(
+        ilines,
+        vec![
+            "set pagination off",
+            "set confirm off",
+            "target remote 127.0.0.1:3333",
+            "break _halt",
+        ]
+    );
+    assert!(!interactive.contains("restore "));
+    assert!(!interactive.contains("set $pc"));
+}
+
+#[test]
+fn builds_timeout_diag_scripts_for_tricore_and_rh850() {
+    let tc = build_gdb_timeout_diag_script("localhost:3333", Architecture::TriCore).unwrap();
+    for expected in [
+        "target remote localhost:3333",
+        "output/x $pc",
+        "output/x $psw",
+        "output/x $fcx",
+        "output/x $pcxi",
+        "info registers",
+        "bt 16",
+        "detach",
+        "quit",
+    ] {
+        assert!(tc.contains(expected), "missing '{expected}' in:\n{tc}");
+    }
+    assert!(!tc.contains("restore "));
+    assert!(!tc.contains("set $pc"));
+
+    let rh = build_gdb_timeout_diag_script("localhost:2331", Architecture::Rh850).unwrap();
+    for expected in [
+        "target remote localhost:2331",
+        "output/x $pc",
+        "output/x $psw",
+        "output/x $feic",
+        "output/x $eiic",
+        "output/x $fepc",
+        "output/x $eipc",
+        "info registers",
+        "bt 16",
+        "detach",
+        "quit",
+    ] {
+        assert!(rh.contains(expected), "missing '{expected}' in:\n{rh}");
+    }
+    assert!(!rh.contains("restore "));
+    assert!(!rh.contains("set $pc"));
+}
+
+#[cfg(unix)]
+#[test]
+fn mock_batch_gdb_attach_passes_elf_and_skips_restore_and_pc_reset() {
+    use rustauto_elf::test_support::{SHF_ALLOC, STB_GLOBAL, SymbolSpec};
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_dir = PrivateTempDir::new("rustauto-gdb-batch-attach").unwrap();
+    let elf_path = temp_dir.path().join("attach_tc.elf");
+    let mock_gdb = temp_dir.path().join("mock-gdb-attach.py");
+    let log_path = temp_dir.path().join("invoked.log");
+
+    let code = [0x00u8, 0x90, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00];
+    let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_TRICORE);
+    builder
+        .entry(0x8000_0000)
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code));
+    let text_idx = builder.add_text(0x8000_0000, rustauto_elf::SHF_EXECINSTR | SHF_ALLOC, &code);
+    builder.add_symbol(SymbolSpec::typed(
+        "_halt",
+        0x8000_0004,
+        4,
+        (STB_GLOBAL << 4) | 2,
+        text_idx,
+    ));
+    let elf_bytes = builder.build();
+    write_private_file(&elf_path, &elf_bytes).unwrap();
+
+    let mock_script = format!(
+        r#"#!/usr/bin/env python3
+import pathlib, sys
+
+args = sys.argv[1:]
+script_path = args[args.index("-x") + 1]
+script_text = pathlib.Path(script_path).read_text()
+pathlib.Path({log_path:?}).write_text("ARGS:" + " ".join(args) + "\n" + script_text)
+assert "restore " not in script_text, f"unexpected restore in attach script:\n{{script_text}}"
+assert "set $pc" not in script_text, f"unexpected set $pc in attach script:\n{{script_text}}"
+assert any(a.endswith("attach_tc.elf") for a in args), f"missing elf arg: {{args}}"
+print("RUSTAUTO_RET=0x0000002a")
+"#,
+        log_path = log_path.display().to_string()
+    );
+    write_private_file(&mock_gdb, mock_script.as_bytes()).unwrap();
+    let mut perms = fs::metadata(&mock_gdb).unwrap().permissions();
+    perms.set_mode(0o700);
+    fs::set_permissions(&mock_gdb, perms).unwrap();
+
+    let cfg = GdbConfig {
+        target: "localhost:3333".to_string(),
+        gdb_bin: Some(mock_gdb.display().to_string()),
+        mode: GdbMode::Batch,
+        probe: GdbProbe::OpenOcd,
+        halt_symbol: "_halt".to_string(),
+        timeout_ms: 5000,
+        capture_rtt: false,
+        stream_rtt: false,
+        stdin_data: b"must-not-inject".to_vec(),
+        flash: false,
+        no_load: true,
+        rtt_entry_symbol: None,
+        rtt_poll_interval_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
+    };
+
+    let report = run_elf_gdb(&elf_path, &elf_bytes, Architecture::TriCore, &cfg)
+        .expect("batch attach run failed");
+    assert_eq!(report.return_value, Some(42));
+}
+
+#[cfg(unix)]
+#[test]
+fn mock_batch_gdb_timeout_captures_registers_trap_state_and_backtrace() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_dir = PrivateTempDir::new("rustauto-gdb-batch-timeout").unwrap();
+    let elf_path = temp_dir.path().join("hang_tc.elf");
+    let mock_gdb = temp_dir.path().join("mock-gdb-timeout.py");
+    let mock_fail_gdb = temp_dir.path().join("mock-gdb-timeout-fail.py");
+
+    let code = [0x00u8, 0x90, 0x00, 0x00];
+    let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_TRICORE);
+    builder
+        .entry(0x8000_0000)
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code));
+    let elf_bytes = builder.build();
+    write_private_file(&elf_path, &elf_bytes).unwrap();
+
+    // 1. Mock GDB that hangs on run.gdb, then dumps TriCore trap registers, info registers, and bt 16 on timeout_diag.gdb.
+    let mock_script = r##"#!/usr/bin/env python3
+import pathlib, sys, time
+
+args = sys.argv[1:]
+script_path = args[args.index("-x") + 1]
+script_text = pathlib.Path(script_path).read_text()
+if "info registers" in script_text and "bt 16" in script_text:
+    assert "output/x $pc" in script_text
+    assert "output/x $psw" in script_text
+    assert "output/x $fcx" in script_text
+    assert "output/x $pcxi" in script_text
+    assert any(a.endswith("hang_tc.elf") for a in args)
+    print("TRAP_REGISTERS:")
+    print("  $pc = 0x80000044")
+    print("  $psw = 0x00000b80")
+    print("  $fcx = 0x00070010")
+    print("  $pcxi = 0x0047000f")
+    print("REGISTERS:")
+    print("d2             0xdeadbeef")
+    print("BACKTRACE:")
+    print("#0  0x80000044 in trap_class_4 ()")
+    print("#1  0x80000010 in rust_main ()")
+    sys.exit(0)
+time.sleep(10)
+"##;
+    write_private_file(&mock_gdb, mock_script.as_bytes()).unwrap();
+    let mut perms = fs::metadata(&mock_gdb).unwrap().permissions();
+    perms.set_mode(0o700);
+    fs::set_permissions(&mock_gdb, perms).unwrap();
+
+    let cfg = GdbConfig {
+        target: "localhost:3333".to_string(),
+        gdb_bin: Some(mock_gdb.display().to_string()),
+        mode: GdbMode::Batch,
+        probe: GdbProbe::OpenOcd,
+        halt_symbol: "_halt".to_string(),
+        timeout_ms: 400,
+        capture_rtt: false,
+        stream_rtt: false,
+        stdin_data: Vec::new(),
+        flash: false,
+        no_load: false,
+        rtt_entry_symbol: None,
+        rtt_poll_interval_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
+    };
+
+    let err = run_elf_gdb(&elf_path, &elf_bytes, Architecture::TriCore, &cfg).unwrap_err();
+    assert!(err.contains("timed out after 400ms"), "{err}");
+    assert!(err.contains("TIMEOUT_DIAGNOSTICS:"), "{err}");
+    assert!(err.contains("$pc = 0x80000044"), "{err}");
+    assert!(err.contains("$psw = 0x00000b80"), "{err}");
+    assert!(err.contains("$fcx = 0x00070010"), "{err}");
+    assert!(err.contains("$pcxi = 0x0047000f"), "{err}");
+    assert!(err.contains("d2             0xdeadbeef"), "{err}");
+    assert!(err.contains("trap_class_4"), "{err}");
+
+    // 2. Mock GDB where follow-up diagnostic probe fails (connection refused).
+    let mock_fail_script = r#"#!/usr/bin/env python3
+import pathlib, sys, time
+
+args = sys.argv[1:]
+script_path = args[args.index("-x") + 1]
+script_text = pathlib.Path(script_path).read_text()
+if "info registers" in script_text:
+    sys.stderr.write("localhost:3333: Connection refused.\n")
+    sys.exit(1)
+time.sleep(10)
+"#;
+    write_private_file(&mock_fail_gdb, mock_fail_script.as_bytes()).unwrap();
+    let mut perms = fs::metadata(&mock_fail_gdb).unwrap().permissions();
+    perms.set_mode(0o700);
+    fs::set_permissions(&mock_fail_gdb, perms).unwrap();
+
+    let fail_cfg = GdbConfig {
+        gdb_bin: Some(mock_fail_gdb.display().to_string()),
+        ..cfg
+    };
+    let err = run_elf_gdb(&elf_path, &elf_bytes, Architecture::TriCore, &fail_cfg).unwrap_err();
+    assert!(err.contains("timed out after 400ms"), "{err}");
+    assert!(
+        err.contains("timeout diagnostic register/backtrace capture failed"),
+        "{err}"
+    );
+    assert!(err.contains("Connection refused"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn mock_gdb_mi_attach_loads_symbols_without_restore_and_captures_rh850_timeout_diagnostics() {
+    use rustauto_elf::test_support::{SHF_ALLOC, STB_GLOBAL, SymbolSpec};
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_dir = PrivateTempDir::new("rustauto-gdb-mi-attach-diag").unwrap();
+    let elf_path = temp_dir.path().join("attach_rh850.elf");
+    let mock_gdb = temp_dir.path().join("mock-gdb-mi-attach-diag.py");
+
+    let code = [0x00u8; 16];
+    let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_V800);
+    builder
+        .entry(0xFE00_0000)
+        .add_phdr(ProgramHeaderSpec::load_bytes(0xFE00_0000, &code));
+    let text_idx = builder.add_text(0xFE00_0000, rustauto_elf::SHF_EXECINSTR | SHF_ALLOC, &code);
+    builder
+        .add_symbol(SymbolSpec::typed(
+            "_halt",
+            0xFE00_0008,
+            4,
+            (STB_GLOBAL << 4) | 2,
+            text_idx,
+        ))
+        .add_symbol(SymbolSpec::typed(
+            SEGGER_RTT_SYMBOL,
+            0xFDE0_0100,
+            72,
+            (STB_GLOBAL << 4) | 1,
+            text_idx,
+        ));
+    let elf_bytes = builder.build();
+    write_private_file(&elf_path, &elf_bytes).unwrap();
+
+    let mock_script = r##"#!/usr/bin/env python3
+import sys
+
+REGS = {
+    "$pc": "0xfe000120",
+    "$psw": "0x00000020",
+    "$feic": "0x00000010",
+    "$eiic": "0x00000000",
+    "$fepc": "0xfe00011c",
+    "$eipc": "0xfe000080",
+}
+
+saw_symbol_file = False
+sys.stdout.write("(gdb)\n")
+sys.stdout.flush()
+
+for raw in sys.stdin:
+    cmd = raw.strip()
+    if not cmd:
+        continue
+    if cmd.startswith("-file-symbol-file "):
+        assert "attach_rh850.elf" in cmd, f"unexpected symbol file cmd: {cmd}"
+        saw_symbol_file = True
+        sys.stdout.write("^done\n(gdb)\n")
+    elif "restore " in cmd or cmd.startswith("-gdb-set $pc"):
+        sys.stdout.write(f'^error,msg="destructive command forbidden in attach mode: {cmd}"\n(gdb)\n')
+    elif cmd.startswith("-data-write-memory-bytes "):
+        sys.stdout.write('^error,msg="memory write forbidden in attach mode"\n(gdb)\n')
+    elif cmd == "-exec-continue":
+        assert saw_symbol_file, "expected -file-symbol-file before -exec-continue"
+        sys.stdout.write("^running\n(gdb)\n")
+    elif cmd == "-exec-interrupt":
+        sys.stdout.write('^done\n(gdb)\n*stopped,reason="signal-received",signal-name="SIGINT"\n(gdb)\n')
+    elif cmd.startswith("-data-evaluate-expression "):
+        val = None
+        for reg, reg_val in REGS.items():
+            if reg in cmd:
+                val = reg_val
+                break
+        if val is not None:
+            sys.stdout.write(f'^done,value="{val}"\n(gdb)\n')
+        else:
+            sys.stdout.write("^done\n(gdb)\n")
+    elif cmd == '-interpreter-exec console "info registers"':
+        sys.stdout.write('~"r10            0x12345678\\t305419896\\n"\n^done\n(gdb)\n')
+    elif cmd == '-interpreter-exec console "bt 16"':
+        sys.stdout.write('~"#0  0xfe000120 in fe_exception_handler ()\\n"\n~"#1  0xfe00011c in rust_main ()\\n"\n^done\n(gdb)\n')
+    elif cmd == "-gdb-exit":
+        sys.stdout.write("^exit\n")
+        sys.stdout.flush()
+        break
+    else:
+        sys.stdout.write("^done\n(gdb)\n")
+    sys.stdout.flush()
+"##;
+    write_private_file(&mock_gdb, mock_script.as_bytes()).unwrap();
+    let mut perms = fs::metadata(&mock_gdb).unwrap().permissions();
+    perms.set_mode(0o700);
+    fs::set_permissions(&mock_gdb, perms).unwrap();
+
+    let cfg = GdbConfig {
+        target: "localhost:2331".to_string(),
+        gdb_bin: Some(mock_gdb.display().to_string()),
+        mode: GdbMode::Batch,
+        probe: GdbProbe::OpenOcd,
+        halt_symbol: "_halt".to_string(),
+        timeout_ms: 500,
+        capture_rtt: false,
+        stream_rtt: true,
+        stdin_data: b"must-not-write".to_vec(),
+        flash: false,
+        no_load: true,
+        rtt_entry_symbol: None,
+        rtt_poll_interval_ms: 1000,
+    };
+
+    let err = run_elf_gdb(&elf_path, &elf_bytes, Architecture::Rh850, &cfg).unwrap_err();
+    assert!(err.contains("timed out after 500ms"), "{err}");
+    assert!(err.contains("TIMEOUT_DIAGNOSTICS:"), "{err}");
+    for expected in [
+        "$pc = 0xfe000120",
+        "$psw = 0x00000020",
+        "$feic = 0x00000010",
+        "$eiic = 0x00000000",
+        "$fepc = 0xfe00011c",
+        "$eipc = 0xfe000080",
+        "r10            0x12345678",
+        "fe_exception_handler",
+    ] {
+        assert!(err.contains(expected), "missing '{expected}' in:\n{err}");
+    }
 }

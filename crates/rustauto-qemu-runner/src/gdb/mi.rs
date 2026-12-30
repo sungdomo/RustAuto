@@ -1,7 +1,7 @@
 use super::script::{format_gdb_path, format_mi_console_cmd};
 use super::{
     GdbConfig, GdbRunReport, HIL_MAILBOX_SIZE, MAX_RTT_UP_BUFFERS, MailboxReport,
-    decode_hil_mailbox,
+    decode_hil_mailbox, trap_registers_for_arch,
 };
 use crate::{
     DEFAULT_RTT_POLL_INTERVAL_MS, RttControlBlock32, RttStreamState, SEGGER_RTT_CB_MIN_SIZE_32,
@@ -62,7 +62,62 @@ pub(super) fn parse_mi_value_u32(line: &str) -> Option<u32> {
     }
 }
 
+pub(super) fn parse_mi_value_str(line: &str) -> Option<String> {
+    let start = line.find("value=\"")? + "value=\"".len();
+    let rest = &line[start..];
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => {
+                let esc = chars.next()?;
+                match esc {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+pub(super) fn unescape_mi_console_line(line: &str) -> Option<String> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let inner = trimmed.strip_prefix("~\"")?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
 const GDB_MI_CLEANUP_GRACE_MS: u64 = 500;
+const GDB_TIMEOUT_DIAG_GRACE_MS: u64 = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MiStopKind {
@@ -244,6 +299,101 @@ impl GdbMiSession {
                 }
             }
         }
+    }
+
+    fn send_cmd_collecting_console(
+        &mut self,
+        cmd: &str,
+        deadline: Instant,
+    ) -> Result<(String, String), String> {
+        self.stdin
+            .write_all(cmd.as_bytes())
+            .and_then(|_| self.stdin.write_all(b"\n"))
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("failed to write GDB-MI command '{cmd}': {e}"))?;
+
+        let mut console_out = String::new();
+        loop {
+            if let Some(line) = self.recv_line(deadline)? {
+                if let Some(text) = unescape_mi_console_line(&line) {
+                    console_out.push_str(&text);
+                    continue;
+                }
+                let trimmed = line.trim();
+                if trimmed.starts_with("^done")
+                    || trimmed.starts_with("^connected")
+                    || trimmed.starts_with("^running")
+                    || trimmed.starts_with("^exit")
+                {
+                    return Ok((trimmed.to_string(), console_out));
+                }
+                if trimmed.starts_with("^error") {
+                    return Err(format!("GDB-MI command '{cmd}' failed: {trimmed}"));
+                }
+            }
+        }
+    }
+
+    fn capture_timeout_diagnostics(
+        &mut self,
+        arch: Architecture,
+        deadline: Instant,
+    ) -> Result<String, String> {
+        let mut trap_lines = Vec::new();
+        for reg in trap_registers_for_arch(arch) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let resp = self
+                .send_cmd(
+                    &format!("-data-evaluate-expression \"(unsigned int)${reg}\""),
+                    deadline,
+                )
+                .or_else(|_| {
+                    self.send_cmd(&format!("-data-evaluate-expression \"${reg}\""), deadline)
+                });
+            if let Ok(line) = resp {
+                if let Some(val) = parse_mi_value_u32(&line) {
+                    trap_lines.push(format!("  ${reg} = 0x{val:08x}"));
+                } else if let Some(raw) = parse_mi_value_str(&line)
+                    && !raw.trim().is_empty()
+                {
+                    trap_lines.push(format!("  ${reg} = {}", raw.trim()));
+                }
+            }
+        }
+
+        let reg_output = if Instant::now() < deadline {
+            self.send_cmd_collecting_console(&format_mi_console_cmd("info registers"), deadline)
+                .map(|(_, out)| out)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let bt_output = if Instant::now() < deadline {
+            self.send_cmd_collecting_console(&format_mi_console_cmd("bt 16"), deadline)
+                .map(|(_, out)| out)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let mut sections = Vec::new();
+        if !trap_lines.is_empty() {
+            sections.push(format!("TRAP_REGISTERS:\n{}", trap_lines.join("\n")));
+        }
+        if !reg_output.trim().is_empty() {
+            sections.push(format!("REGISTERS:\n{}", reg_output.trim_end()));
+        }
+        if !bt_output.trim().is_empty() {
+            sections.push(format!("BACKTRACE:\n{}", bt_output.trim_end()));
+        }
+
+        if sections.is_empty() {
+            return Err("no register or backtrace output captured within grace window".to_string());
+        }
+        Ok(sections.join("\n"))
     }
 
     fn read_memory(&mut self, addr: u32, len: usize, deadline: Instant) -> Option<Vec<u8>> {
@@ -454,17 +604,25 @@ pub(super) fn run_elf_gdb_mi(
         mi.send_cmd("-gdb-set pagination off", deadline)?;
         mi.send_cmd("-gdb-set confirm off", deadline)?;
         let _ = mi.send_cmd("-gdb-set mi-async on", deadline);
+        if cfg.no_load {
+            mi.send_cmd(
+                &format!("-file-symbol-file {}", format_gdb_path(elf_path)),
+                deadline,
+            )?;
+        }
         mi.send_cmd(&format!("-target-select remote {}", cfg.target), deadline)?;
 
-        if let (Some(addr), Some(zpath)) = (syms.mb_addr, zero_bin) {
-            let cmd = format!("restore {} binary 0x{addr:08x}", format_gdb_path(zpath));
-            mi.send_cmd(&format_mi_console_cmd(&cmd), deadline)?;
+        if !cfg.no_load {
+            if let (Some(addr), Some(zpath)) = (syms.mb_addr, zero_bin) {
+                let cmd = format!("restore {} binary 0x{addr:08x}", format_gdb_path(zpath));
+                mi.send_cmd(&format_mi_console_cmd(&cmd), deadline)?;
+            }
+            for (paddr, seg_path) in seg_refs {
+                let cmd = format!("restore {} binary 0x{paddr:08x}", format_gdb_path(seg_path));
+                mi.send_cmd(&format_mi_console_cmd(&cmd), deadline)?;
+            }
+            mi.send_cmd(&format!("-gdb-set $pc = 0x{:08x}", syms.entry), deadline)?;
         }
-        for (paddr, seg_path) in seg_refs {
-            let cmd = format!("restore {} binary 0x{paddr:08x}", format_gdb_path(seg_path));
-            mi.send_cmd(&format_mi_console_cmd(&cmd), deadline)?;
-        }
-        mi.send_cmd(&format!("-gdb-set $pc = 0x{:08x}", syms.entry), deadline)?;
         match syms.halt_addr {
             Some(addr) => mi.send_cmd(&format!("-break-insert *0x{addr:08x}"), deadline)?,
             None => mi.send_cmd(&format!("-break-insert {}", cfg.halt_symbol), deadline)?,
@@ -474,7 +632,8 @@ pub(super) fn run_elf_gdb_mi(
         let mut console_output = String::new();
         let mut already_halted = false;
 
-        if let Some(addr) = syms.rtt_addr
+        if !cfg.no_load
+            && let Some(addr) = syms.rtt_addr
             && !cfg.stdin_data.is_empty()
         {
             if let Some(inject_addr) = syms.rtt_entry_addr
@@ -506,6 +665,9 @@ pub(super) fn run_elf_gdb_mi(
                                 drain_deadline,
                             );
                         }
+                        let diag_deadline =
+                            Instant::now() + Duration::from_millis(GDB_TIMEOUT_DIAG_GRACE_MS);
+                        let diag_res = mi.capture_timeout_diagnostics(arch, diag_deadline);
                         let mut err_msg = format!(
                             "GDB ({gdb_bin}) timed out or disconnected before RTT stdin injection while running {} on {}: {e}",
                             elf_path.display(),
@@ -514,6 +676,17 @@ pub(super) fn run_elf_gdb_mi(
                         if !console_output.is_empty() {
                             err_msg.push_str("\nRTT_CONSOLE:\n");
                             err_msg.push_str(&console_output);
+                        }
+                        match diag_res {
+                            Ok(diag) => {
+                                err_msg.push_str("\nTIMEOUT_DIAGNOSTICS:\n");
+                                err_msg.push_str(&diag);
+                            }
+                            Err(diag_err) => {
+                                err_msg.push_str(&format!(
+                                    "\n(timeout diagnostic register/backtrace capture failed: {diag_err})"
+                                ));
+                            }
                         }
                         return Err(err_msg);
                     }
@@ -613,6 +786,9 @@ pub(super) fn run_elf_gdb_mi(
                         drain_deadline,
                     );
                 }
+                let diag_deadline =
+                    Instant::now() + Duration::from_millis(GDB_TIMEOUT_DIAG_GRACE_MS);
+                let diag_res = mi.capture_timeout_diagnostics(arch, diag_deadline);
                 let mut err_msg = format!(
                     "GDB ({gdb_bin}) timed out after {}ms while running {} on {}",
                     cfg.timeout_ms,
@@ -622,6 +798,17 @@ pub(super) fn run_elf_gdb_mi(
                 if !console_output.is_empty() {
                     err_msg.push_str("\nRTT_CONSOLE:\n");
                     err_msg.push_str(&console_output);
+                }
+                match diag_res {
+                    Ok(diag) => {
+                        err_msg.push_str("\nTIMEOUT_DIAGNOSTICS:\n");
+                        err_msg.push_str(&diag);
+                    }
+                    Err(diag_err) => {
+                        err_msg.push_str(&format!(
+                            "\n(timeout diagnostic register/backtrace capture failed: {diag_err})"
+                        ));
+                    }
                 }
                 return Err(err_msg);
             }
