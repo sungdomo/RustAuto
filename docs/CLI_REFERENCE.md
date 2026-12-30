@@ -99,6 +99,7 @@ cargo-rustauto-new <PATH> [OPTIONS]
 | `--template <KIND>` | Starter template: `nostd` (default), `std`, `c-ffi`, `cmake-cpp`, `autosar-swc` (enables `-DRUSTAUTO_ENABLE_AUTOSAR_HEADERS=ON` in `CMakePresets.json`), or `multicore` (`no_std`-only; enables `bringup-flash-smp` and `SyncBarrier` entry points for TriCore `CPU0..5` / RH850 `PE0..3`) |
 | `--board <MODE>` | Target board profile: `qemu`, `iss` (RH850-only Renesas ISS), `silicon`, or `ram-hil` (default: `qemu` for TriCore, `silicon` for RH850) |
 | `--cpu <CPU>` | Override CPU derivative (validated against target catalog) |
+| `--cores <N>` | Number of SMP cores to configure in debugger and VS Code files (default: `1`; validated against target CPU core limit) |
 | `--name <NAME>` | Override Cargo package / project name (default: `<PATH>` basename) |
 | `--prefix <DIR>` | RustAuto toolchain prefix containing `share/rustauto/` (fails closed if directory does not exist) |
 | `--toolchain-dir <DIR>` | Alias for `--prefix` |
@@ -158,6 +159,7 @@ cargo run --offline --release [-- [OPTIONS]]
 | `--backend <BACKEND>` | Execution backend: `qemu`, `gdb`, `external`, `renesas-iss` (alias `iss`), or `e2-gdb` (alias `e2`) (default: `qemu` for TriCore, required for RH850) |
 | `--machine <NAME>` | QEMU TriCore machine model (default: `tricore_testboard`) |
 | `--cpu <CPU>` | Target/QEMU CPU model (default: `tc37x`) |
+| `--smp <N>` | QEMU SMP core count (default: `1`, env: `RUSTAUTO_QEMU_SMP`; passes `-smp <N>` to QEMU when `N > 1`) |
 | `--timeout-ms <MS>` | Batch run timeout in milliseconds (default: `5000`; ignored in interactive GDB modes) |
 | `--symbol <NAME>` | Halt symbol name to inspect/break at (default: `_halt`) |
 | `--gdb [PORT]` | Start QEMU paused for remote GDB attachment (`-gdb tcp::<PORT> -S`, default port `1234`) |
@@ -201,6 +203,7 @@ cargo run --offline --release [-- [OPTIONS]]
 | `RUSTAUTO_QEMU_BIN` | Override `qemu-system-tricore` executable path |
 | `RUSTAUTO_QEMU_MACHINE` | Default QEMU TriCore machine model |
 | `RUSTAUTO_QEMU_CPU` | Default QEMU TriCore CPU model |
+| `RUSTAUTO_QEMU_SMP` | Default QEMU SMP core count (integer `>= 1`; passes `-smp <N>` when `> 1`) |
 | `RUSTAUTO_QEMU_TIMEOUT_MS` | Default batch run timeout in milliseconds |
 | `RUSTAUTO_QEMU_QUIET` | Set to `1`/`true`/`yes` to suppress target RTT console streaming |
 

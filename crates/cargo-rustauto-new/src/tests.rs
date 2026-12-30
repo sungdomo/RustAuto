@@ -135,6 +135,7 @@ fn scaffolds_tc3xx_silicon_nostd_project_without_qemu_defaults() {
         template: TemplateKind::NoStd,
         board: Some(BoardMode::Silicon),
         cpu: None,
+        cores: None,
         prefix: Some(prefix.clone()),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -186,6 +187,7 @@ fn scaffolds_rh850_c_ffi_with_prefix_and_vendor_crates() {
         template: TemplateKind::CFfi,
         board: None,
         cpu: None,
+        cores: None,
         prefix: Some(prefix.clone()),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -256,6 +258,7 @@ fn scaffolds_all_ten_targets_and_four_templates_with_zero_parent_relative_paths(
                 template: tmpl,
                 board: None,
                 cpu: None,
+                cores: None,
                 prefix: Some(prefix.clone()),
                 allow_missing_prefix: false,
                 rustup_toolchain: Some("rustauto".to_string()),
@@ -293,6 +296,7 @@ fn refuses_non_empty_directory_without_force_and_allows_with_force() {
         template: TemplateKind::NoStd,
         board: Some(BoardMode::Qemu),
         cpu: None,
+        cores: None,
         prefix: Some(prefix),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -321,6 +325,7 @@ fn rejects_mismatched_template_and_target_or_invalid_cpu() {
         template: TemplateKind::Std,
         board: Some(BoardMode::Qemu),
         cpu: None,
+        cores: None,
         prefix: None,
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -355,6 +360,7 @@ fn scaffolds_cmake_cpp_and_ram_hil_and_ccrh_configs() {
         template: TemplateKind::CmakeCpp,
         board: Some(BoardMode::Silicon),
         cpu: Some("rh850g4mh-fxu".to_string()),
+        cores: None,
         prefix: Some(prefix.clone()),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -394,6 +400,7 @@ fn scaffolds_cmake_cpp_and_ram_hil_and_ccrh_configs() {
         template: TemplateKind::NoStd,
         board: Some(BoardMode::RamHil),
         cpu: None,
+        cores: None,
         prefix: Some(prefix.clone()),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -416,6 +423,7 @@ fn scaffolds_cmake_cpp_and_ram_hil_and_ccrh_configs() {
         template: TemplateKind::Std,
         board: Some(BoardMode::Qemu),
         cpu: None,
+        cores: None,
         prefix: Some(prefix),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -454,6 +462,7 @@ fn rejects_control_characters_in_prefix_env_and_rustup_toolchain() {
             template: TemplateKind::CFfi,
             board: Some(BoardMode::Silicon),
             cpu: None,
+            cores: None,
             prefix: Some(PathBuf::from(format!("/tmp/rustauto-prefix{bad_suffix}"))),
             allow_missing_prefix: false,
             rustup_toolchain: Some("rustauto".to_string()),
@@ -477,6 +486,7 @@ fn rejects_control_characters_in_prefix_env_and_rustup_toolchain() {
             template: TemplateKind::NoStd,
             board: Some(BoardMode::Qemu),
             cpu: None,
+            cores: None,
             prefix: Some(valid_prefix.clone()),
             allow_missing_prefix: false,
             rustup_toolchain: Some(format!("rustauto{bad_suffix}")),
@@ -503,6 +513,7 @@ fn rejects_control_characters_in_prefix_env_and_rustup_toolchain() {
             template: TemplateKind::CmakeCpp,
             board: Some(BoardMode::Qemu),
             cpu: None,
+            cores: None,
             prefix: None,
             allow_missing_prefix: false,
             rustup_toolchain: Some("rustauto".to_string()),
@@ -535,6 +546,7 @@ fn rejects_control_characters_in_prefix_env_and_rustup_toolchain() {
         template: TemplateKind::NoStd,
         board: Some(BoardMode::Qemu),
         cpu: None,
+        cores: None,
         prefix: None,
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -757,6 +769,7 @@ fn scaffolds_valid_paths_with_spaces_and_quotes() {
         template: TemplateKind::CFfi,
         board: Some(BoardMode::Silicon),
         cpu: None,
+        cores: None,
         prefix: Some(prefix),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -817,6 +830,7 @@ fn scaffolds_rust_toolchain_toml_for_all_templates() {
             template,
             board: None,
             cpu: None,
+            cores: None,
             prefix: Some(prefix.clone()),
             allow_missing_prefix: false,
             rustup_toolchain: Some(channel.to_string()),
@@ -856,6 +870,7 @@ fn renders_cpu_flag_in_tricore_qemu_runner_and_respects_cpu_override() {
         template: TemplateKind::NoStd,
         board: None,
         cpu: Some("tc4dx".to_string()),
+        cores: None,
         prefix: Some(prefix),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -885,6 +900,7 @@ fn rh850_defaults_to_silicon_omits_runner_and_rejects_qemu() {
         template: TemplateKind::NoStd,
         board: None,
         cpu: None,
+        cores: None,
         prefix: Some(prefix.clone()),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -926,6 +942,7 @@ fn renders_template_appropriate_next_steps() {
         template: TemplateKind::NoStd,
         board: None,
         cpu: None,
+        cores: None,
         prefix: Some(prefix.clone()),
         allow_missing_prefix: false,
         rustup_toolchain: None,
@@ -952,6 +969,7 @@ fn renders_template_appropriate_next_steps() {
         template: TemplateKind::NoStd,
         board: None,
         cpu: None,
+        cores: None,
         prefix: Some(prefix.clone()),
         allow_missing_prefix: false,
         rustup_toolchain: None,
@@ -976,6 +994,7 @@ fn renders_template_appropriate_next_steps() {
         template: TemplateKind::CmakeCpp,
         board: None,
         cpu: None,
+        cores: None,
         prefix: Some(prefix),
         allow_missing_prefix: false,
         rustup_toolchain: None,
@@ -1061,6 +1080,7 @@ fn validates_json_and_prelaunch_task_wiring_across_all_templates_and_architectur
             template,
             board: Some(board),
             cpu: None,
+            cores: None,
             prefix: Some(prefix.clone()),
             rustup_toolchain: None,
             debuggers: DebuggerSelection::all(),
@@ -1283,6 +1303,7 @@ fn scaffolds_clang_tidy_for_c_and_cpp_templates_and_cmake_integration() {
             template,
             board: None,
             cpu: None,
+            cores: None,
             prefix: Some(prefix.clone()),
             rustup_toolchain: None,
             debuggers: DebuggerSelection::all(),
@@ -1324,6 +1345,7 @@ fn scaffolds_pls_ude_and_winidea_and_supports_debuggers_filtering() {
         template: TemplateKind::NoStd,
         board: Some(BoardMode::Silicon),
         cpu: Some("tc4dx".to_string()),
+        cores: None,
         prefix: Some(prefix.clone()),
         rustup_toolchain: None,
         debuggers: DebuggerSelection::all(),
@@ -1406,6 +1428,7 @@ fn detects_versioned_rustup_toolchain_from_build_metadata_and_respects_override(
         template: TemplateKind::NoStd,
         board: None,
         cpu: None,
+        cores: None,
         prefix: Some(prefix.clone()),
         rustup_toolchain: None,
         debuggers: DebuggerSelection::all(),
@@ -1434,6 +1457,7 @@ fn detects_versioned_rustup_toolchain_from_build_metadata_and_respects_override(
         template: TemplateKind::NoStd,
         board: None,
         cpu: None,
+        cores: None,
         prefix: Some(prefix.clone()),
         rustup_toolchain: None,
         debuggers: DebuggerSelection::all(),
@@ -1459,6 +1483,7 @@ fn detects_versioned_rustup_toolchain_from_build_metadata_and_respects_override(
         template: TemplateKind::NoStd,
         board: None,
         cpu: None,
+        cores: None,
         prefix: Some(prefix),
         rustup_toolchain: Some("rustauto-custom".to_string()),
         debuggers: DebuggerSelection::all(),
@@ -1682,6 +1707,7 @@ fn scaffolded_nostd_and_c_ffi_projects_pass_safety_check_release_and_debug() {
                     template: tmpl,
                     board: Some(board),
                     cpu: None,
+                    cores: None,
                     prefix: Some(prefix.clone()),
                     rustup_toolchain: Some("rustauto".to_string()),
                     allow_missing_prefix: false,
@@ -1790,6 +1816,7 @@ fn std_templates_do_not_add_nostd_safety_release_flags() {
                 template: tmpl,
                 board: None,
                 cpu: None,
+                cores: None,
                 prefix: Some(prefix.clone()),
                 rustup_toolchain: Some("rustauto".to_string()),
                 allow_missing_prefix: false,
@@ -1979,6 +2006,7 @@ fn generated_bsp_build_rs_uses_result_and_passes_clippy_lints() {
             template: TemplateKind::NoStd,
             board: Some(board),
             cpu: None,
+            cores: None,
             prefix: Some(prefix.clone()),
             allow_missing_prefix: false,
             rustup_toolchain: Some("rustauto".to_string()),
@@ -2081,6 +2109,7 @@ fn fails_closed_on_missing_prefix_and_supports_allow_missing_prefix() {
         template: TemplateKind::NoStd,
         board: None,
         cpu: None,
+        cores: None,
         prefix: Some(missing_prefix.clone()),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -2198,6 +2227,7 @@ fn silicon_scaffolds_wire_bmhd_and_rh850_opbt_while_qemu_and_ram_hil_omit_them()
         template: TemplateKind::NoStd,
         board: Some(BoardMode::Silicon),
         cpu: None,
+        cores: None,
         prefix: Some(prefix.clone()),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -2228,6 +2258,7 @@ fn silicon_scaffolds_wire_bmhd_and_rh850_opbt_while_qemu_and_ram_hil_omit_them()
         template: TemplateKind::NoStd,
         board: Some(BoardMode::Silicon),
         cpu: None,
+        cores: None,
         prefix: Some(prefix.clone()),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -2255,6 +2286,7 @@ fn silicon_scaffolds_wire_bmhd_and_rh850_opbt_while_qemu_and_ram_hil_omit_them()
         template: TemplateKind::NoStd,
         board: Some(BoardMode::Silicon),
         cpu: None,
+        cores: None,
         prefix: Some(prefix.clone()),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -2281,6 +2313,7 @@ fn silicon_scaffolds_wire_bmhd_and_rh850_opbt_while_qemu_and_ram_hil_omit_them()
         template: TemplateKind::NoStd,
         board: Some(BoardMode::Qemu),
         cpu: None,
+        cores: None,
         prefix: Some(prefix.clone()),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -2308,6 +2341,7 @@ fn silicon_scaffolds_wire_bmhd_and_rh850_opbt_while_qemu_and_ram_hil_omit_them()
         template: TemplateKind::NoStd,
         board: Some(BoardMode::RamHil),
         cpu: None,
+        cores: None,
         prefix: Some(prefix),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -2393,6 +2427,7 @@ fn bsp_and_c_ffi_build_rs_pass_parent_and_common_include_paths_and_share_llvm_mc
                 template,
                 board,
                 cpu: None,
+                cores: None,
                 prefix: Some(prefix.clone()),
                 allow_missing_prefix: false,
                 rustup_toolchain: Some("rustauto".to_string()),
@@ -2498,6 +2533,7 @@ fn bsp_and_c_ffi_build_rs_pass_parent_and_common_include_paths_and_share_llvm_mc
             template: TemplateKind::CFfi,
             board: Some(board),
             cpu: None,
+            cores: None,
             prefix: Some(prefix.clone()),
             allow_missing_prefix: false,
             rustup_toolchain: Some("rustauto".to_string()),
@@ -2604,6 +2640,7 @@ fn generated_c_ffi_build_rs_passes_clippy_lints() {
             template: TemplateKind::CFfi,
             board: Some(board),
             cpu: None,
+            cores: None,
             prefix: Some(prefix.clone()),
             allow_missing_prefix: false,
             rustup_toolchain: Some("rustauto".to_string()),
@@ -2896,6 +2933,7 @@ fn silicon_tricore_scaffolds_align_bmhd_stad_with_pflash_start_origin() {
             template: TemplateKind::NoStd,
             board: Some(BoardMode::Silicon),
             cpu: None,
+            cores: None,
             prefix: Some(prefix.clone()),
             allow_missing_prefix: false,
             rustup_toolchain: Some("rustauto".to_string()),
@@ -3178,6 +3216,7 @@ fn scaffolds_tc39x_silicon_and_rh850_ccrh_end_to_end_debugger_configs() {
         template: TemplateKind::NoStd,
         board: Some(BoardMode::Silicon),
         cpu: Some("tc39x".to_string()),
+        cores: None,
         prefix: Some(prefix.clone()),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -3218,6 +3257,7 @@ fn scaffolds_tc39x_silicon_and_rh850_ccrh_end_to_end_debugger_configs() {
             template: TemplateKind::NoStd,
             board: None,
             cpu: None,
+            cores: None,
             prefix: Some(prefix.clone()),
             allow_missing_prefix: false,
             rustup_toolchain: Some("rustauto".to_string()),
@@ -3288,6 +3328,7 @@ fn scaffold_templates_wire_rustauto_image_in_cmake_and_vscode_tasks() {
         template: TemplateKind::CmakeCpp,
         board: Some(BoardMode::Silicon),
         cpu: None,
+        cores: None,
         prefix: Some(prefix.clone()),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -3333,6 +3374,7 @@ fn scaffold_templates_wire_rustauto_image_in_cmake_and_vscode_tasks() {
         template: TemplateKind::NoStd,
         board: Some(BoardMode::Qemu),
         cpu: None,
+        cores: None,
         prefix: Some(prefix),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -3376,6 +3418,7 @@ fn test_scaffold_autosar_swc_tricore_and_rh850() {
         template: TemplateKind::AutosarSwc,
         board: None,
         cpu: None,
+        cores: None,
         prefix: Some(prefix.clone()),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -3578,6 +3621,7 @@ fn test_scaffold_autosar_swc_tricore_and_rh850() {
         template: TemplateKind::AutosarSwc,
         board: Some(BoardMode::Silicon),
         cpu: None,
+        cores: None,
         prefix: Some(prefix),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -3692,6 +3736,7 @@ fn scaffolds_rh850_iss_with_csplus_and_e2studio_templates_and_runner() {
         template: TemplateKind::Std,
         board: Some(BoardMode::Iss),
         cpu: None,
+        cores: None,
         prefix: Some(prefix.clone()),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -3712,6 +3757,7 @@ fn scaffolds_rh850_iss_with_csplus_and_e2studio_templates_and_runner() {
         template: TemplateKind::NoStd,
         board: Some(BoardMode::Silicon),
         cpu: None,
+        cores: None,
         prefix: Some(prefix.clone()),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -3738,6 +3784,7 @@ fn scaffolds_rh850_iss_with_csplus_and_e2studio_templates_and_runner() {
         template: TemplateKind::NoStd,
         board: Some(BoardMode::Iss),
         cpu: None,
+        cores: None,
         prefix: Some(prefix.clone()),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -3759,6 +3806,7 @@ fn scaffolds_rh850_iss_with_csplus_and_e2studio_templates_and_runner() {
         template: TemplateKind::NoStd,
         board: None,
         cpu: None,
+        cores: None,
         prefix: Some(prefix),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -3830,6 +3878,7 @@ fn scaffolds_svd_views_gdb_trap_decoders_and_vendor_sfr_views_across_all_cpu_pro
             template: TemplateKind::NoStd,
             board: Some(board),
             cpu: None,
+            cores: None,
             prefix: Some(prefix.clone()),
             allow_missing_prefix: false,
             rustup_toolchain: Some("rustauto".to_string()),
@@ -3977,11 +4026,11 @@ fn render_debug_cmm_enforces_mode_validation_flash_guards_mailbox_and_rtt() {
 
             // 1. Parameter order and strict mode validation before touching target hardware
             let entry_pos = cmm
-                .find("ENTRY &elf &cpu &mode")
-                .expect("missing ENTRY &elf &cpu &mode");
+                .find("ENTRY &elf &cpu &mode &cores")
+                .expect("missing ENTRY &elf &cpu &mode &cores");
             let local_pos = cmm
-                .find("LOCAL &mode_lc &confirm")
-                .expect("missing LOCAL &mode_lc &confirm");
+                .find("LOCAL &mode_lc &confirm &core_idx &core_list")
+                .expect("missing LOCAL &mode_lc &confirm &core_idx &core_list");
             let mode_norm_pos = cmm
                 .find("&mode_lc=STRing.LoWeR(\"&mode\")")
                 .expect("missing mode normalization");
@@ -4594,6 +4643,7 @@ fn multicore_template_cli_parsing_and_std_target_rejection() {
             template: TemplateKind::MultiCore,
             board: None,
             cpu: None,
+            cores: None,
             prefix: None,
             allow_missing_prefix: true,
             rustup_toolchain: Some("rustauto".to_string()),
@@ -4626,6 +4676,7 @@ fn scaffolds_tricore_and_rh850_multicore_projects_with_vendor_crates() {
         template: TemplateKind::MultiCore,
         board: Some(BoardMode::Silicon),
         cpu: None,
+        cores: None,
         prefix: Some(prefix.clone()),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -4690,6 +4741,7 @@ fn scaffolds_tricore_and_rh850_multicore_projects_with_vendor_crates() {
         template: TemplateKind::MultiCore,
         board: None,
         cpu: None,
+        cores: None,
         prefix: Some(prefix.clone()),
         allow_missing_prefix: false,
         rustup_toolchain: Some("rustauto".to_string()),
@@ -4769,4 +4821,231 @@ fn scaffolds_tricore_and_rh850_multicore_projects_with_vendor_crates() {
     // 4. Next steps include cargo build
     let next_steps = render_next_steps(&tc_summary);
     assert!(next_steps.contains("cargo build"));
+}
+
+#[test]
+fn scaffolds_smp_multicore_tricore_and_rh850_and_validates_cores_limits() {
+    // 1. CLI parsing for --cores
+    let parsed_ok = parse_cli_args(&[
+        "my-smp-ecu".to_string(),
+        "--cores".to_string(),
+        "3".to_string(),
+    ])
+    .unwrap();
+    let CliAction::Run(parsed_cfg) = parsed_ok else {
+        panic!("expected CliAction::Run");
+    };
+    assert_eq!(parsed_cfg.cores, Some(3));
+
+    assert!(
+        parse_cli_args(&[
+            "my-smp-ecu".to_string(),
+            "--cores".to_string(),
+            "0".to_string(),
+        ])
+        .is_err(),
+        "--cores 0 must fail with usage error"
+    );
+    assert!(
+        parse_cli_args(&["my-smp-ecu".to_string(), "--cores=bogus".to_string(),]).is_err(),
+        "non-integer --cores must fail with usage error"
+    );
+
+    let root_guard =
+        PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "smp_multicore").unwrap();
+    let root = root_guard.path();
+    let prefix = make_mock_prefix(root);
+
+    // 2. TriCore TC1.6.2 (tc37x) with --cores 3 (QEMU keeps single GDB config and omits --smp)
+    let tc3_dir = root.join("tc37x-smp");
+    let tc3_summary = scaffold_project(&CliConfig {
+        project_dir: tc3_dir.clone(),
+        package_name: None,
+        target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+        template: TemplateKind::NoStd,
+        board: Some(BoardMode::Qemu),
+        cpu: None,
+        cores: Some(3),
+        prefix: Some(prefix.clone()),
+        allow_missing_prefix: false,
+        rustup_toolchain: Some("rustauto".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+    })
+    .unwrap();
+    assert_eq!(tc3_summary.cores, 3);
+
+    let tc3_cmm = fs::read_to_string(tc3_dir.join("debug.cmm")).unwrap();
+    assert!(
+        tc3_cmm.contains("ENTRY &elf &cpu &mode &cores"),
+        "{tc3_cmm}"
+    );
+    assert!(tc3_cmm.contains("&cores=\"3\""), "{tc3_cmm}");
+    assert!(tc3_cmm.contains("IF &cores<1||&cores>6"), "{tc3_cmm}");
+    assert!(!tc3_cmm.contains("SYStem.CONFIG.CORE"), "{tc3_cmm}");
+    assert!(tc3_cmm.contains("&core_list=\"1.\""), "{tc3_cmm}");
+    let assign_idx = tc3_cmm.find("CORE.ASSIGN").expect("missing CORE.ASSIGN");
+    let sys_up_idx = tc3_cmm.find("SYStem.Up").expect("missing SYStem.Up");
+    assert!(assign_idx < sys_up_idx);
+
+    let tc3_wsx = fs::read_to_string(tc3_dir.join("debug.wsx")).unwrap();
+    for core in ["Core0", "Core1", "Core2"] {
+        assert!(
+            tc3_wsx.contains(&format!("<Core>{core}</Core>")),
+            "debug.wsx missing {core}: {tc3_wsx}"
+        );
+    }
+    assert!(!tc3_wsx.contains("<Core>Core3</Core>"));
+
+    let tc3_xjrf = fs::read_to_string(tc3_dir.join("debug.xjrf")).unwrap();
+    for core in ["CPU0", "CPU1", "CPU2"] {
+        assert!(
+            tc3_xjrf.contains(&format!("<Core>{core}</Core>")),
+            "debug.xjrf missing {core}: {tc3_xjrf}"
+        );
+    }
+    assert!(!tc3_xjrf.contains("<Core>CPU3</Core>"));
+
+    let tc3_launch_raw = fs::read_to_string(tc3_dir.join(".vscode/launch.json")).unwrap();
+    let tc3_launch = rustauto_targets::json::parse_json(&tc3_launch_raw).unwrap();
+    assert!(
+        tc3_launch
+            .as_object()
+            .and_then(|m| m.get("compounds"))
+            .is_none(),
+        "TriCore QEMU launch.json should not emit duplicate per-core configs"
+    );
+
+    let tc3_tasks_raw = fs::read_to_string(tc3_dir.join(".vscode/tasks.json")).unwrap();
+    assert!(
+        !tc3_tasks_raw.contains("\"--smp\""),
+        "TriCore QEMU tasks.json must omit --smp > 1: {tc3_tasks_raw}"
+    );
+
+    // 3. RH850 G4MH with --cores 2 (per-core hardware ports, no conflicting thread N)
+    let rh2_dir = root.join("rh850-smp");
+    let rh2_summary = scaffold_project(&CliConfig {
+        project_dir: rh2_dir.clone(),
+        package_name: None,
+        target: Some("rh850-g4mh-unknown-none-eabi".to_string()),
+        template: TemplateKind::NoStd,
+        board: Some(BoardMode::Silicon),
+        cpu: None,
+        cores: Some(2),
+        prefix: Some(prefix.clone()),
+        allow_missing_prefix: false,
+        rustup_toolchain: Some("rustauto".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+    })
+    .unwrap();
+    assert_eq!(rh2_summary.cores, 2);
+
+    let rh2_cmm = fs::read_to_string(rh2_dir.join("debug.cmm")).unwrap();
+    assert!(rh2_cmm.contains("&cores=\"2\""), "{rh2_cmm}");
+    assert!(rh2_cmm.contains("IF &cores<1||&cores>4"), "{rh2_cmm}");
+    assert!(!rh2_cmm.contains("SYStem.CONFIG.CORE"), "{rh2_cmm}");
+    assert!(rh2_cmm.contains("CORE.ASSIGN"), "{rh2_cmm}");
+
+    let rh2_wsx = fs::read_to_string(rh2_dir.join("debug.wsx")).unwrap();
+    assert!(rh2_wsx.contains("<Core>PE0</Core>"), "{rh2_wsx}");
+    assert!(rh2_wsx.contains("<Core>PE1</Core>"), "{rh2_wsx}");
+    assert!(!rh2_wsx.contains("<Core>PE2</Core>"), "{rh2_wsx}");
+
+    let rh2_xjrf = fs::read_to_string(rh2_dir.join("debug.xjrf")).unwrap();
+    assert!(rh2_xjrf.contains("<Core>PE0</Core>"), "{rh2_xjrf}");
+    assert!(rh2_xjrf.contains("<Core>PE1</Core>"), "{rh2_xjrf}");
+    assert!(!rh2_xjrf.contains("<Core>PE2</Core>"), "{rh2_xjrf}");
+
+    let rh2_mtpj = fs::read_to_string(rh2_dir.join("debug_csplus.mtpj")).unwrap();
+    assert!(rh2_mtpj.contains("<CpuCore>PE0</CpuCore>"), "{rh2_mtpj}");
+    assert!(rh2_mtpj.contains("<CpuCore>PE1</CpuCore>"), "{rh2_mtpj}");
+    assert!(!rh2_mtpj.contains("<CpuCore>PE2</CpuCore>"), "{rh2_mtpj}");
+
+    let rh2_launch_raw = fs::read_to_string(rh2_dir.join(".vscode/launch.json")).unwrap();
+    let rh2_launch = rustauto_targets::json::parse_json(&rh2_launch_raw).unwrap();
+    let rh2_compounds = rh2_launch
+        .as_object()
+        .and_then(|m| m.get("compounds"))
+        .and_then(|v| v.as_array())
+        .expect("RH850 launch.json missing compounds array for --cores 2");
+    assert_eq!(rh2_compounds.len(), 1);
+    assert!(rh2_launch_raw.contains("PE0"));
+    assert!(rh2_launch_raw.contains("PE1"));
+    assert!(rh2_launch_raw.contains("localhost:2331"));
+    assert!(rh2_launch_raw.contains("localhost:2332"));
+    assert!(
+        !rh2_launch_raw.contains("\"text\": \"thread "),
+        "per-core hardware ports should not emit conflicting thread N commands: {rh2_launch_raw}"
+    );
+
+    // 4. Explicit --cores 1 preserves clean single-core fallback
+    let sc_dir = root.join("tc37x-single");
+    scaffold_project(&CliConfig {
+        project_dir: sc_dir.clone(),
+        package_name: None,
+        target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+        template: TemplateKind::NoStd,
+        board: Some(BoardMode::Qemu),
+        cpu: None,
+        cores: Some(1),
+        prefix: Some(prefix.clone()),
+        allow_missing_prefix: false,
+        rustup_toolchain: Some("rustauto".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+    })
+    .unwrap();
+    let sc_cmm = fs::read_to_string(sc_dir.join("debug.cmm")).unwrap();
+    assert!(sc_cmm.contains("&cores=\"1\""), "{sc_cmm}");
+    let sc_launch_raw = fs::read_to_string(sc_dir.join(".vscode/launch.json")).unwrap();
+    assert!(!sc_launch_raw.contains("\"compounds\""), "{sc_launch_raw}");
+    let sc_tasks_raw = fs::read_to_string(sc_dir.join(".vscode/tasks.json")).unwrap();
+    assert!(!sc_tasks_raw.contains("\"--smp\""), "{sc_tasks_raw}");
+
+    // 5. Reject counts above target CPU core limit
+    let too_many_tc37x = scaffold_project(&CliConfig {
+        project_dir: root.join("tc37x-too-many"),
+        package_name: None,
+        target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+        template: TemplateKind::NoStd,
+        board: Some(BoardMode::Qemu),
+        cpu: Some("tc37x".to_string()),
+        cores: Some(4),
+        prefix: Some(prefix.clone()),
+        allow_missing_prefix: false,
+        rustup_toolchain: Some("rustauto".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+    })
+    .unwrap_err();
+    assert!(
+        too_many_tc37x.contains("1..=3"),
+        "expected core limit error for tc37x, got: {too_many_tc37x}"
+    );
+
+    let too_many_g3m = scaffold_project(&CliConfig {
+        project_dir: root.join("g3m-too-many"),
+        package_name: None,
+        target: Some("rh850-g3m-unknown-none-eabi".to_string()),
+        template: TemplateKind::NoStd,
+        board: Some(BoardMode::Silicon),
+        cpu: None,
+        cores: Some(3),
+        prefix: Some(prefix),
+        allow_missing_prefix: false,
+        rustup_toolchain: Some("rustauto".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+    })
+    .unwrap_err();
+    assert!(
+        too_many_g3m.contains("1..=2"),
+        "expected core limit error for g3m, got: {too_many_g3m}"
+    );
 }

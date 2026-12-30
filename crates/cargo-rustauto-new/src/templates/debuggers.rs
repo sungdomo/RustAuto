@@ -9,7 +9,19 @@ pub fn render_debug_cmm(
     template: TemplateKind,
     board: BoardMode,
 ) -> String {
-    let profile = DebuggerProfile::resolve(target, cpu, template, board);
+    let default_cores = resolve_cpu_debugger_device(target.cpu_profile, cpu).default_cores;
+    render_debug_cmm_with_cores(project_name, target, cpu, template, board, default_cores)
+}
+
+pub fn render_debug_cmm_with_cores(
+    project_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    template: TemplateKind,
+    board: BoardMode,
+    cores: usize,
+) -> String {
+    let profile = DebuggerProfile::resolve_with_cores(target, cpu, template, board, cores);
     let default_elf = default_debug_elf(project_name, target, template);
     let entry_sym = profile.entry_symbol;
     let banner = profile.t32_banner;
@@ -74,20 +86,25 @@ ELSE
 )"#
         .to_string(),
     };
+    let active_cores_hint = profile.active_winidea_cores().join(", ");
+    let max_cores = match target.arch {
+        Architecture::TriCore => 6,
+        Architecture::Rh850 => 4,
+    };
 
     format!(
         r#"; =============================================================================
 ; RustAuto Lauterbach TRACE32 Script — {banner} ({project_name})
 ; =============================================================================
 ; Usage:
-;   DO debug.cmm [path/to/firmware.elf] [{t32_cpu}] [ram|flash]
+;   DO debug.cmm [path/to/firmware.elf] [{t32_cpu}] [ram|flash] [cores]
 ;
-; Target: {triple} (board: {board})
+; Target: {triple} (board: {board}, cores: {core_count} [{active_cores_hint}])
 ; Starter SFR peripherals: {sfr_hint}
 ; =============================================================================
 
-ENTRY &elf &cpu &mode
-LOCAL &mode_lc &confirm
+ENTRY &elf &cpu &mode &cores
+LOCAL &mode_lc &confirm &core_idx &core_list
 
 IF "&elf"==""
 (
@@ -101,6 +118,10 @@ IF "&mode"==""
 (
   &mode="{t32_mode}"
 )
+IF "&cores"==""
+(
+  &cores="{core_count}"
+)
 
 &mode_lc=STRing.LoWeR("&mode")
 IF "&mode_lc"!="ram"&&"&mode_lc"!="flash"
@@ -108,9 +129,25 @@ IF "&mode_lc"!="ram"&&"&mode_lc"!="flash"
   PRINT %ERROR "Invalid mode '&mode' (expected 'ram' or 'flash')"
   ENDDO FALSE()
 )
+IF &cores<1||&cores>{max_cores}
+(
+  PRINT %ERROR "Invalid core count '&cores' (expected integer in 1..={max_cores})"
+  ENDDO FALSE()
+)
 
 RESet
 SYStem.CPU &cpu
+IF &cores>1
+(
+  &core_list="1."
+  &core_idx=2
+  WHILE &core_idx<=&cores
+  (
+    &core_list="&core_list "+FORMAT.DECIMAL(0.,&core_idx)+"."
+    &core_idx=&core_idx+1
+  )
+  CORE.ASSIGN &core_list
+)
 SYStem.Up
 
 IF "&mode_lc"=="flash"
@@ -166,6 +203,7 @@ ENDDO
         flash_abort_msg = profile.t32_flash_abort_msg,
         triple = target.triple,
         board = board.as_str(),
+        core_count = profile.cores,
     )
 }
 
@@ -254,12 +292,38 @@ pub fn render_pls_ude_wsx(
     board: BoardMode,
     assets: &ResolvedAssets,
 ) -> String {
-    let profile = DebuggerProfile::resolve(target, cpu, template, board);
+    let default_cores = resolve_cpu_debugger_device(target.cpu_profile, cpu).default_cores;
+    render_pls_ude_wsx_with_cores(
+        project_name,
+        target,
+        cpu,
+        template,
+        board,
+        assets,
+        default_cores,
+    )
+}
+
+pub fn render_pls_ude_wsx_with_cores(
+    project_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    template: TemplateKind,
+    board: BoardMode,
+    assets: &ResolvedAssets,
+    cores: usize,
+) -> String {
+    let profile = DebuggerProfile::resolve_with_cores(target, cpu, template, board, cores);
     let default_elf = default_debug_elf(project_name, target, template);
     let entry_sym = profile.entry_symbol;
     let arch_name = profile.arch_label;
     let device_name = profile.device_name;
-    let core_name = profile.ude_core;
+    let cores_xml = profile
+        .active_ude_cores()
+        .iter()
+        .map(|core| format!("    <Core>{core}</Core>"))
+        .collect::<Vec<_>>()
+        .join("\n");
     let interface_hint = profile.ude_interface;
     let trap_bps_xml = trap_breakpoints(target)
         .iter()
@@ -288,7 +352,7 @@ pub fn render_pls_ude_wsx(
     <Architecture>{arch_name}</Architecture>
     <Device>{device_name}</Device>
     <CpuProfile>{cpu_xml}</CpuProfile>
-    <Core>{core_name}</Core>
+{cores_xml}
     <Interface>{interface_hint}</Interface>
   </Target>
   <Program>
@@ -331,12 +395,38 @@ pub fn render_winidea_xjrf(
     board: BoardMode,
     assets: &ResolvedAssets,
 ) -> String {
-    let profile = DebuggerProfile::resolve(target, cpu, template, board);
+    let default_cores = resolve_cpu_debugger_device(target.cpu_profile, cpu).default_cores;
+    render_winidea_xjrf_with_cores(
+        project_name,
+        target,
+        cpu,
+        template,
+        board,
+        assets,
+        default_cores,
+    )
+}
+
+pub fn render_winidea_xjrf_with_cores(
+    project_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    template: TemplateKind,
+    board: BoardMode,
+    assets: &ResolvedAssets,
+    cores: usize,
+) -> String {
+    let profile = DebuggerProfile::resolve_with_cores(target, cpu, template, board, cores);
     let default_elf = default_debug_elf(project_name, target, template);
     let entry_sym = profile.entry_symbol;
     let arch_name = profile.arch_label;
     let device_name = profile.device_name;
-    let core_name = profile.winidea_core;
+    let cores_xml = profile
+        .active_winidea_cores()
+        .iter()
+        .map(|core| format!("      <Core>{core}</Core>"))
+        .collect::<Vec<_>>()
+        .join("\n");
     let trap_bps_xml = trap_breakpoints(target)
         .iter()
         .map(|sym| format!("        <Breakpoint Symbol=\"{sym}\" Enabled=\"true\" />"))
@@ -365,7 +455,7 @@ pub fn render_winidea_xjrf(
       <Architecture>{arch_name}</Architecture>
       <Device>{device_name}</Device>
       <SubCPU>{device_name}</SubCPU>
-      <Core>{core_name}</Core>
+{cores_xml}
       <CpuProfile>{cpu_xml}</CpuProfile>
     </Hardware>
     <Debug>
@@ -408,12 +498,29 @@ pub fn render_csplus_mtpj(
     template: TemplateKind,
     board: BoardMode,
 ) -> String {
-    let profile = DebuggerProfile::resolve(target, cpu, template, board);
+    let default_cores = resolve_cpu_debugger_device(target.cpu_profile, cpu).default_cores;
+    render_csplus_mtpj_with_cores(project_name, target, cpu, template, board, default_cores)
+}
+
+pub fn render_csplus_mtpj_with_cores(
+    project_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    template: TemplateKind,
+    board: BoardMode,
+    cores: usize,
+) -> String {
+    let profile = DebuggerProfile::resolve_with_cores(target, cpu, template, board, cores);
     let artifacts = DebuggerProfile::artifacts(project_name, target, template);
     let default_elf = artifacts.debug_elf;
     let entry_sym = profile.entry_symbol;
     let device_id = profile.device_name;
-    let core_name = profile.ude_core;
+    let cores_xml = profile
+        .active_winidea_cores()
+        .iter()
+        .map(|core| format!("    <CpuCore>{core}</CpuCore>"))
+        .collect::<Vec<_>>()
+        .join("\n");
     let debug_tool = if board == BoardMode::Iss {
         "RH850 Simulator (ISS)"
     } else {
@@ -432,7 +539,7 @@ pub fn render_csplus_mtpj(
   <CreatorType Name="CubeSuite+" Version="V8.11.00" />
   <Project Name="{project_xml}" TargetTriple="{triple_xml}" BoardMode="{board_str}">
     <Device>{device_id}</Device>
-    <CpuCore>{core_name}</CpuCore>
+{cores_xml}
     <CpuProfile>{cpu_xml}</CpuProfile>
     <DebugTool>{debug_tool}</DebugTool>
     <DownloadFiles>

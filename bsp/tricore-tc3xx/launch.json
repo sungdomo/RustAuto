@@ -78,6 +78,144 @@
           "ignoreFailures": true
         }
       ]
+    },
+    {
+      "name": "RustAuto TriCore TC3xx CPU0 (QEMU GDB tcp::1234)",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/target/tricore-tc162-unknown-none-eabi/debug/${workspaceFolderBasename}",
+      "cwd": "${workspaceFolder}",
+      "MIMode": "gdb",
+      "miDebuggerPath": "gdb-multiarch",
+      "miDebuggerServerAddress": "localhost:1234",
+      "stopAtEntry": false,
+      "svdFile": "${workspaceFolder}/bsp/tricore-tc3xx/tricore-tc3xx.svd",
+      "setupCommands": [
+        {
+          "description": "Enable pretty printing",
+          "text": "-enable-pretty-printing",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Select TriCore TC1.6.2 PCXI CSA layout",
+          "text": "set $rustauto_tc18 = 0",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Load RustAuto GDB Python decoders",
+          "text": "source ${workspaceFolder}/bsp/common/rustauto_gdb.py",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Break on rust_main",
+          "text": "break rust_main",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Break on _halt",
+          "text": "break _halt",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Break on _default_trap_handler",
+          "text": "break _default_trap_handler",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Select CPU0 GDB thread",
+          "text": "thread 1",
+          "ignoreFailures": true
+        }
+      ]
+    },
+    {
+      "name": "RustAuto TriCore TC3xx CPU1 (QEMU GDB tcp::1234)",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/target/tricore-tc162-unknown-none-eabi/debug/${workspaceFolderBasename}",
+      "cwd": "${workspaceFolder}",
+      "MIMode": "gdb",
+      "miDebuggerPath": "gdb-multiarch",
+      "miDebuggerServerAddress": "localhost:1234",
+      "stopAtEntry": false,
+      "svdFile": "${workspaceFolder}/bsp/tricore-tc3xx/tricore-tc3xx.svd",
+      "setupCommands": [
+        {
+          "description": "Enable pretty printing",
+          "text": "-enable-pretty-printing",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Select TriCore TC1.6.2 PCXI CSA layout",
+          "text": "set $rustauto_tc18 = 0",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Load RustAuto GDB Python decoders",
+          "text": "source ${workspaceFolder}/bsp/common/rustauto_gdb.py",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Break on _default_trap_handler",
+          "text": "break _default_trap_handler",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Select CPU1 GDB thread",
+          "text": "thread 2",
+          "ignoreFailures": true
+        }
+      ]
+    },
+    {
+      "name": "RustAuto TriCore TC3xx CPU2 (QEMU GDB tcp::1234)",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/target/tricore-tc162-unknown-none-eabi/debug/${workspaceFolderBasename}",
+      "cwd": "${workspaceFolder}",
+      "MIMode": "gdb",
+      "miDebuggerPath": "gdb-multiarch",
+      "miDebuggerServerAddress": "localhost:1234",
+      "stopAtEntry": false,
+      "svdFile": "${workspaceFolder}/bsp/tricore-tc3xx/tricore-tc3xx.svd",
+      "setupCommands": [
+        {
+          "description": "Enable pretty printing",
+          "text": "-enable-pretty-printing",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Select TriCore TC1.6.2 PCXI CSA layout",
+          "text": "set $rustauto_tc18 = 0",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Load RustAuto GDB Python decoders",
+          "text": "source ${workspaceFolder}/bsp/common/rustauto_gdb.py",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Break on _default_trap_handler",
+          "text": "break _default_trap_handler",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Select CPU2 GDB thread",
+          "text": "thread 3",
+          "ignoreFailures": true
+        }
+      ]
+    }
+  ],
+  "compounds": [
+    {
+      "name": "RustAuto TriCore TC3xx SMP (CPU0, CPU1, CPU2)",
+      "configurations": [
+        "RustAuto TriCore TC3xx CPU0 (QEMU GDB tcp::1234)",
+        "RustAuto TriCore TC3xx CPU1 (QEMU GDB tcp::1234)",
+        "RustAuto TriCore TC3xx CPU2 (QEMU GDB tcp::1234)"
+      ],
+      "stopAll": true
     }
   ]
 }
