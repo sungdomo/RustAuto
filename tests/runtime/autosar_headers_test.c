@@ -1,4 +1,7 @@
 #include <Std_Types.h>
+#include <Rte_Type.h>
+#include <Det.h>
+#include <Os.h>
 
 _Static_assert(CPU_TYPE == CPU_TYPE_32, "CPU_TYPE must be CPU_TYPE_32");
 _Static_assert(CPU_BIT_ORDER == LSB_FIRST, "CPU_BIT_ORDER must be LSB_FIRST");
@@ -12,24 +15,26 @@ _Static_assert(sizeof(float32) == 4, "float32 size");
 _Static_assert(sizeof(float64) == 8, "float64 size");
 _Static_assert(sizeof(Std_ReturnType) == 1, "Std_ReturnType size");
 _Static_assert(sizeof(Std_VersionInfoType) == 8, "Std_VersionInfoType size");
+_Static_assert(RTE_E_OK == E_OK, "RTE_E_OK == E_OK");
+_Static_assert(sizeof(TaskType) == 2 && sizeof(TickType) == 4, "OS types");
 
 #define BSW_START_SEC_CONST_32
-#include <MemMap.h>
+#include <Bsw_MemMap.h>
 STATIC CONST(uint32, BSW_CONST) k_autosar_offset = 10U;
 #define BSW_STOP_SEC_CONST_32
-#include <MemMap.h>
+#include <Bsw_MemMap.h>
 
-#define BSW_START_SEC_VAR_INIT_32
-#include <MemMap.h>
-STATIC VAR(uint32, BSW_VAR_INIT) g_autosar_acc = 5U;
-#define BSW_STOP_SEC_VAR_INIT_32
-#include <MemMap.h>
+#define RTE_START_SEC_VAR_INIT_32
+#include <Rte_MemMap.h>
+STATIC VAR(uint32, RTE_VAR_INIT) g_autosar_acc = 5U;
+#define RTE_STOP_SEC_VAR_INIT_32
+#include <Rte_MemMap.h>
 
-#define BSW_START_SEC_VAR_CLEARED_32
-#include <MemMap.h>
-STATIC VAR(uint32, BSW_VAR_CLEARED) g_autosar_zero = 0U;
-#define BSW_STOP_SEC_VAR_CLEARED_32
-#include <MemMap.h>
+#define SWC_START_SEC_VAR_CLEARED_32
+#include <Swc_MemMap.h>
+STATIC VAR(uint32, SWC_VAR_CLEARED) g_autosar_zero = 0U;
+#define SWC_STOP_SEC_VAR_CLEARED_32
+#include <Swc_MemMap.h>
 
 #define BSW_START_SEC_VAR_NO_INIT_UNSPECIFIED
 #include <MemMap.h>

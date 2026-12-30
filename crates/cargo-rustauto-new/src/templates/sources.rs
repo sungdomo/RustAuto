@@ -673,7 +673,7 @@ add_executable({project_name}.elf src/main.c)
 target_link_libraries({project_name}.elf PRIVATE bsw_stub)
 target_compile_options({project_name}.elf PRIVATE -Wall -Werror -g)
 
-option(RUSTAUTO_ENABLE_RUST_STATICLIB "Build and link the #![no_std] Rust SW-C staticlib into {project_name}.elf" OFF)
+option(RUSTAUTO_ENABLE_RUST_STATICLIB "Build and link the #![no_std] Rust SW-C staticlib into {project_name}.elf" ON)
 option(RUSTAUTO_ENABLE_THIN_LTO "Enable cross-language ThinLTO between C BSW and Rust SW-C staticlib" OFF)
 if(RUSTAUTO_ENABLE_RUST_STATICLIB AND COMMAND rustauto_add_rust_staticlib)
   set(_rust_swc_extra_args "")
@@ -681,13 +681,22 @@ if(RUSTAUTO_ENABLE_RUST_STATICLIB AND COMMAND rustauto_add_rust_staticlib)
     list(APPEND _rust_swc_extra_args THIN_LTO)
     target_compile_options(bsw_stub PRIVATE -flto=thin)
   endif()
-  rustauto_add_rust_staticlib(rust_swc
-    CRATE_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_swc"
-    HEADER "rust_swc.h"
-    CBINDGEN_CONFIG "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_swc/cbindgen.toml"
-    OFFLINE
-    ${{_rust_swc_extra_args}}
-  )
+  find_program(_rustauto_cbindgen cbindgen)
+  if(_rustauto_cbindgen)
+    rustauto_add_rust_staticlib(rust_swc
+      CRATE_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_swc"
+      HEADER "rust_swc.h"
+      CBINDGEN_CONFIG "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_swc/cbindgen.toml"
+      OFFLINE
+      ${{_rust_swc_extra_args}}
+    )
+  else()
+    rustauto_add_rust_staticlib(rust_swc
+      CRATE_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_swc"
+      OFFLINE
+      ${{_rust_swc_extra_args}}
+    )
+  endif()
   target_link_libraries({project_name}.elf PRIVATE rust_swc)
   target_compile_definitions({project_name}.elf PRIVATE RUSTAUTO_WITH_RUST_SWC=1)
 endif()
@@ -772,6 +781,7 @@ pub fn render_autosar_cmake_presets(
         "RUSTAUTO_CPU": "{cpu_escaped}",
         "RUSTAUTO_ABI": "{abi_escaped}",
         "RUSTAUTO_ENABLE_AUTOSAR_HEADERS": "ON",
+        "RUSTAUTO_ENABLE_RUST_STATICLIB": "ON",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
       }}
     }},
@@ -856,9 +866,23 @@ pub fn render_autosar_compiler_cfg_h() -> &'static str {
 #define SWC_APPL_CONST
 
 #define RTE_CODE
+#define RTE_CONST
 #define RTE_APPL_CODE
 #define RTE_APPL_DATA
 #define RTE_APPL_CONST
+#define RTE_VAR_NO_INIT
+#define RTE_VAR_CLEARED
+#define RTE_VAR_INIT
+
+#define OS_CODE
+#define OS_CONST
+#define OS_VAR_NO_INIT
+#define OS_VAR_CLEARED
+#define OS_VAR_INIT
+#define OS_APPL_DATA
+
+#define DET_CODE
+#define DET_APPL_DATA
 
 #endif /* COMPILER_CFG_H */
 "#
@@ -945,8 +969,31 @@ pub fn render_autosar_memmap_h() -> &'static str {
 #pragma section default
 #endif
 
-#elif defined(SWC_START_SEC_CODE)
+#elif defined(BSW_START_SEC_VAR_NO_INIT_UNSPECIFIED) ||                        \
+    defined(SWC_START_SEC_VAR_NO_INIT_UNSPECIFIED)
+#undef BSW_START_SEC_VAR_NO_INIT_UNSPECIFIED
+#undef SWC_START_SEC_VAR_NO_INIT_UNSPECIFIED
+#undef MEMMAP_ERROR
+#if defined(__TRICORE__)
+#pragma noclear
+#elif defined(__RH850__)
+#pragma section bss .noinit.bsw_noinit
+#endif
+
+#elif defined(BSW_STOP_SEC_VAR_NO_INIT_UNSPECIFIED) ||                         \
+    defined(SWC_STOP_SEC_VAR_NO_INIT_UNSPECIFIED)
+#undef BSW_STOP_SEC_VAR_NO_INIT_UNSPECIFIED
+#undef SWC_STOP_SEC_VAR_NO_INIT_UNSPECIFIED
+#undef MEMMAP_ERROR
+#if defined(__TRICORE__)
+#pragma endnoclear
+#elif defined(__RH850__)
+#pragma section default
+#endif
+
+#elif defined(SWC_START_SEC_CODE) || defined(RTE_START_SEC_CODE)
 #undef SWC_START_SEC_CODE
+#undef RTE_START_SEC_CODE
 #undef MEMMAP_ERROR
 #if defined(__TRICORE__)
 #pragma section code ".text.swc_code"
@@ -954,8 +1001,9 @@ pub fn render_autosar_memmap_h() -> &'static str {
 #pragma section text .text.swc_code
 #endif
 
-#elif defined(SWC_STOP_SEC_CODE)
+#elif defined(SWC_STOP_SEC_CODE) || defined(RTE_STOP_SEC_CODE)
 #undef SWC_STOP_SEC_CODE
+#undef RTE_STOP_SEC_CODE
 #undef MEMMAP_ERROR
 #if defined(__TRICORE__)
 #pragma section code restore
@@ -967,6 +1015,64 @@ pub fn render_autosar_memmap_h() -> &'static str {
 #ifdef MEMMAP_ERROR
 #error "MemMap.h: unknown or missing AUTOSAR memory section macro"
 #endif
+"#
+}
+
+pub fn render_autosar_swc_memmap_h() -> &'static str {
+    r#"/*
+ * Project-local AUTOSAR Classic 4.1+ Swc_MemMap.h (intentionally has NO include guard).
+ * Delegates SWC_* section macros to project-local MemMap.h.
+ */
+
+#if defined(SWC_START_SEC_CODE) || defined(SWC_STOP_SEC_CODE) ||               \
+    defined(SWC_START_SEC_VAR_NO_INIT_UNSPECIFIED) ||                          \
+    defined(SWC_STOP_SEC_VAR_NO_INIT_UNSPECIFIED)
+#include "MemMap.h"
+#else
+#error "Swc_MemMap.h: unknown or missing AUTOSAR SW-C memory section macro"
+#endif
+"#
+}
+
+pub fn render_autosar_rte_swc_h() -> &'static str {
+    r#"#ifndef RTE_SWC_H
+#define RTE_SWC_H
+
+/*
+ * Project-local AUTOSAR Classic 4.x RTE header for the starter SW-C.
+ * Connects C BSW stubs to the Rust SW-C runnable via AUTOSAR types.
+ */
+
+#include <Rte_Type.h>
+#include <Std_Types.h>
+#include "bsw_stub.h"
+
+#ifdef RUSTAUTO_WITH_RUST_SWC
+#include "rust_swc.h"
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+LOCAL_INLINE FUNC(Std_ReturnType, RTE_CODE) Rte_Read_Sensor_Value(
+    P2VAR(uint32, AUTOMATIC, RTE_APPL_DATA) data) {
+  return Bsw_ReadSensor(data);
+}
+
+LOCAL_INLINE FUNC(Std_ReturnType, RTE_CODE) Rte_Write_Actuator_Command(
+    uint32 data) {
+  return Bsw_ReportActuator(data);
+}
+
+FUNC(Std_ReturnType, SWC_CODE) Swc_RunCycle(
+    uint32 sensor_val, P2VAR(uint32, AUTOMATIC, RTE_APPL_DATA) out_cmd);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* RTE_SWC_H */
 "#
 }
 
@@ -1040,22 +1146,24 @@ FUNC(Std_ReturnType, BSW_CODE) Bsw_ReportActuator(uint32 command) {
 }
 
 pub fn render_autosar_main_c() -> &'static str {
-    r#"#include "bsw_stub.h"
-#ifdef RUSTAUTO_WITH_RUST_SWC
-#include "rust_swc.h"
-#endif
+    r#"#include "Rte_Swc.h"
 
 #define SWC_START_SEC_CODE
-#include "MemMap.h"
-STATIC FUNC(uint32, SWC_CODE) swc_run_cycle(uint32 sensor_val) {
+#include "Swc_MemMap.h"
+FUNC(Std_ReturnType, SWC_CODE) Swc_RunCycle(
+    uint32 sensor_val, P2VAR(uint32, AUTOMATIC, RTE_APPL_DATA) out_cmd) {
+  if (out_cmd == NULL_PTR) {
+    return E_NOT_OK;
+  }
 #ifdef RUSTAUTO_WITH_RUST_SWC
-  return rust_swc_step(sensor_val, 3U);
+  return rust_swc_step(sensor_val, 3U, out_cmd);
 #else
-  return (sensor_val * 2U) + 3U;
+  *out_cmd = (sensor_val * 2U) + 3U;
+  return E_OK;
 #endif
 }
 #define SWC_STOP_SEC_CODE
-#include "MemMap.h"
+#include "Swc_MemMap.h"
 
 int main(void) {
   VAR(uint32, AUTOMATIC) sensor_val = 0U;
@@ -1064,12 +1172,14 @@ int main(void) {
   if (Bsw_Init() != E_OK) {
     return 1;
   }
-  if (Bsw_ReadSensor(&sensor_val) != E_OK) {
+  if (Rte_Read_Sensor_Value(&sensor_val) != E_OK) {
     return 2;
   }
-  cmd = swc_run_cycle(sensor_val);
-  if (Bsw_ReportActuator(cmd) != E_OK) {
+  if (Swc_RunCycle(sensor_val, &cmd) != E_OK) {
     return 3;
+  }
+  if (Rte_Write_Actuator_Command(cmd) != E_OK) {
+    return 4;
   }
   return (int)(cmd % 120U);
 }
@@ -1109,10 +1219,49 @@ pub fn render_rust_swc_cbindgen_toml(project_name: &str) -> String {
 cpp_compat = true
 include_guard = "RUSTAUTO_RUST_SWC_H"
 pragma_once = false
+no_includes = true
+sys_includes = ["Std_Types.h", "Rte_Type.h"]
 autogen_warning = "/* Generated by cbindgen from {project_name}/rust_swc — do not edit manually. */"
 style = "both"
+
+[export]
+exclude = [
+  "StdReturnType",
+  "Std_ReturnType",
+  "AutosarUint32",
+  "uint32",
+  "E_OK",
+  "E_NOT_OK",
+]
+
+[export.rename]
+"StdReturnType" = "Std_ReturnType"
+"AutosarUint32" = "uint32"
 "#
     )
+}
+
+pub fn render_rust_swc_fallback_h() -> &'static str {
+    r#"#ifndef RUSTAUTO_RUST_SWC_H
+#define RUSTAUTO_RUST_SWC_H
+
+/* Static fallback declaration matching rust_swc/src/lib.rs when cbindgen is unavailable. */
+
+#include <Std_Types.h>
+#include <Rte_Type.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+Std_ReturnType rust_swc_step(uint32 sensor_val, uint32 offset, uint32 *out_command);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* RUSTAUTO_RUST_SWC_H */
+"#
 }
 
 pub fn render_rust_swc_lib_rs() -> &'static str {
@@ -1120,9 +1269,35 @@ pub fn render_rust_swc_lib_rs() -> &'static str {
 
 use core::panic::PanicInfo;
 
+/// AUTOSAR Classic `Std_ReturnType` (`<Std_Types.h>`).
+pub type StdReturnType = u8;
+
+/// AUTOSAR Classic `uint32` (`<Platform_Types.h>` / `<Std_Types.h>`).
+pub type AutosarUint32 = u32;
+
+/// AUTOSAR Classic standard return code `E_OK`.
+pub const E_OK: StdReturnType = 0x00;
+
+/// AUTOSAR Classic standard return code `E_NOT_OK`.
+pub const E_NOT_OK: StdReturnType = 0x01;
+
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_swc_step(sensor_val: u32, offset: u32) -> u32 {
-    sensor_val.wrapping_mul(2).wrapping_add(offset)
+#[unsafe(link_section = ".text.swc_code")]
+pub extern "C" fn rust_swc_step(
+    sensor_val: AutosarUint32,
+    offset: AutosarUint32,
+    out_command: *mut AutosarUint32,
+) -> StdReturnType {
+    if out_command.is_null() {
+        return E_NOT_OK;
+    }
+    let command = sensor_val.wrapping_mul(2).wrapping_add(offset);
+    // SAFETY: `out_command` was checked for null above and is provided by the
+    // AUTOSAR RTE/C caller as a valid writable `uint32 *` output parameter.
+    unsafe {
+        out_command.write(command);
+    }
+    E_OK
 }
 
 #[panic_handler]

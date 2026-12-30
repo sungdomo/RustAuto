@@ -3371,6 +3371,8 @@ fn test_scaffold_autosar_swc_tricore_and_rh850() {
         "CMakePresets.json",
         "include/Compiler_Cfg.h",
         "include/MemMap.h",
+        "include/Swc_MemMap.h",
+        "include/Rte_Swc.h",
         "include/bsw_stub.h",
         "src/bsw_stub.c",
         "src/main.c",
@@ -3391,9 +3393,20 @@ fn test_scaffold_autosar_swc_tricore_and_rh850() {
         );
     }
 
+    let cmake_lists = fs::read_to_string(tc_dir.join("CMakeLists.txt")).unwrap();
+    assert!(
+        cmake_lists.contains("option(RUSTAUTO_ENABLE_RUST_STATICLIB")
+            && cmake_lists.contains("ecu-tc37.elf\" ON)"),
+        "{cmake_lists}"
+    );
+
     let presets = fs::read_to_string(tc_dir.join("CMakePresets.json")).unwrap();
     assert!(
         presets.contains("\"RUSTAUTO_ENABLE_AUTOSAR_HEADERS\": \"ON\""),
+        "{presets}"
+    );
+    assert!(
+        presets.contains("\"RUSTAUTO_ENABLE_RUST_STATICLIB\": \"ON\""),
         "{presets}"
     );
     assert!(presets.contains("tricore-rustauto.cmake"), "{presets}");
@@ -3406,6 +3419,53 @@ fn test_scaffold_autosar_swc_tricore_and_rh850() {
     assert!(
         memmap.contains("#pragma section text .text.bsw_code"),
         "{memmap}"
+    );
+    assert!(memmap.contains("#pragma noclear"), "{memmap}");
+    assert!(memmap.contains("#pragma endnoclear"), "{memmap}");
+
+    let swc_memmap = fs::read_to_string(tc_dir.join("include/Swc_MemMap.h")).unwrap();
+    assert!(swc_memmap.contains("SWC_START_SEC_CODE"), "{swc_memmap}");
+    assert!(swc_memmap.contains("#include \"MemMap.h\""), "{swc_memmap}");
+
+    let rte_swc = fs::read_to_string(tc_dir.join("include/Rte_Swc.h")).unwrap();
+    assert!(rte_swc.contains("#include <Std_Types.h>"), "{rte_swc}");
+    assert!(rte_swc.contains("#include <Rte_Type.h>"), "{rte_swc}");
+    assert!(rte_swc.contains("#include \"rust_swc.h\""), "{rte_swc}");
+
+    let main_c = fs::read_to_string(tc_dir.join("src/main.c")).unwrap();
+    assert!(main_c.contains("#include \"Rte_Swc.h\""), "{main_c}");
+    assert!(main_c.contains("#include \"Swc_MemMap.h\""), "{main_c}");
+    assert!(
+        main_c.contains("rust_swc_step(sensor_val, 3U, out_cmd)"),
+        "{main_c}"
+    );
+
+    let cbindgen_toml = fs::read_to_string(tc_dir.join("rust_swc/cbindgen.toml")).unwrap();
+    assert!(cbindgen_toml.contains("Std_Types.h"), "{cbindgen_toml}");
+    assert!(cbindgen_toml.contains("Rte_Type.h"), "{cbindgen_toml}");
+    assert!(
+        cbindgen_toml.contains("no_includes = true"),
+        "{cbindgen_toml}"
+    );
+    assert!(
+        cbindgen_toml.contains("\"StdReturnType\" = \"Std_ReturnType\""),
+        "{cbindgen_toml}"
+    );
+    assert!(
+        cbindgen_toml.contains("\"AutosarUint32\" = \"uint32\""),
+        "{cbindgen_toml}"
+    );
+
+    let lib_rs = fs::read_to_string(tc_dir.join("rust_swc/src/lib.rs")).unwrap();
+    assert!(
+        lib_rs.contains("#[unsafe(link_section = \".text.swc_code\")]"),
+        "{lib_rs}"
+    );
+    assert!(lib_rs.contains("pub type StdReturnType = u8;"), "{lib_rs}");
+    assert!(lib_rs.contains("pub const E_OK: StdReturnType"), "{lib_rs}");
+    assert!(
+        lib_rs.contains("pub const E_NOT_OK: StdReturnType"),
+        "{lib_rs}"
     );
 
     let bsw_c = fs::read_to_string(tc_dir.join("src/bsw_stub.c")).unwrap();
@@ -3516,6 +3576,10 @@ fn test_scaffold_autosar_swc_tricore_and_rh850() {
     );
     assert!(
         rh_presets.contains("\"RUSTAUTO_ENABLE_AUTOSAR_HEADERS\": \"ON\""),
+        "{rh_presets}"
+    );
+    assert!(
+        rh_presets.contains("\"RUSTAUTO_ENABLE_RUST_STATICLIB\": \"ON\""),
         "{rh_presets}"
     );
     // Must not generate top-level Cargo.toml or rustauto-bmhd for CMake template

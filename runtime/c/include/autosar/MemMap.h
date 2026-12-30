@@ -260,9 +260,12 @@
 #undef BSW_START_SEC_VAR_NO_INIT_UNSPECIFIED
 #undef MCAL_START_SEC_VAR_NO_INIT_UNSPECIFIED
 #undef MEMMAP_ERROR
-#if defined(_RA_MEMMAP_USE_TASKING) || defined(_RA_MEMMAP_USE_HIGHTEC) ||      \
-    defined(_RA_MEMMAP_USE_CCRH)
+#if defined(_RA_MEMMAP_USE_TASKING)
+#pragma noclear
+#elif defined(_RA_MEMMAP_USE_HIGHTEC)
 #pragma section ".noinit.autosar_noinit" awc
+#elif defined(_RA_MEMMAP_USE_CCRH)
+#pragma section bss .noinit.autosar_noinit
 #endif
 
 #elif defined(STOP_SEC_VAR_NO_INIT_UNSPECIFIED) ||                             \
@@ -281,9 +284,12 @@
 #undef BSW_STOP_SEC_VAR_NO_INIT_UNSPECIFIED
 #undef MCAL_STOP_SEC_VAR_NO_INIT_UNSPECIFIED
 #undef MEMMAP_ERROR
-#if defined(_RA_MEMMAP_USE_TASKING) || defined(_RA_MEMMAP_USE_HIGHTEC) ||      \
-    defined(_RA_MEMMAP_USE_CCRH)
+#if defined(_RA_MEMMAP_USE_TASKING)
+#pragma endnoclear
+#elif defined(_RA_MEMMAP_USE_HIGHTEC)
 #pragma section
+#elif defined(_RA_MEMMAP_USE_CCRH)
+#pragma section default
 #endif
 #endif
 

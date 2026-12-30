@@ -138,4 +138,12 @@
 #define OS_APPL_DATA
 #endif
 
+/* DET memory classes */
+#ifndef DET_CODE
+#define DET_CODE
+#endif
+#ifndef DET_APPL_DATA
+#define DET_APPL_DATA
+#endif
+
 #endif /* COMPILER_CFG_H */

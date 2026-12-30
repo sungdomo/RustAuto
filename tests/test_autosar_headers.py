@@ -11,11 +11,17 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_C_RUNTIME_PATH = ROOT / "scripts" / "build-c-runtime.py"
 EXPECTED_AUTOSAR_HEADERS = (
+    "Bsw_MemMap.h",
     "Compiler.h",
     "Compiler_Cfg.h",
+    "Det.h",
     "MemMap.h",
+    "Os.h",
     "Platform_Types.h",
+    "Rte_MemMap.h",
+    "Rte_Type.h",
     "Std_Types.h",
+    "Swc_MemMap.h",
 )
 
 
