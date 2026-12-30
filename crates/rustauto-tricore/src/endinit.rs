@@ -393,20 +393,56 @@ pub mod tc3xx {
         }
     }
 
+    /// Read the active TriCore CPU index (`0..=MAX_CPU_INDEX`) from `CORE_ID`,
+    /// falling back to `0` if `CORE_ID[2:0]` exceeds [`MAX_CPU_INDEX`].
+    ///
+    /// # Safety
+    /// Requires TriCore silicon and privilege to execute `mfcr CORE_ID`.
+    #[inline(always)]
+    pub unsafe fn current_cpu_id() -> u8 {
+        let raw_core = (unsafe { crate::mfcr::<{ crate::csfr::CORE_ID }>() } & 0x7) as u8;
+        if raw_core > MAX_CPU_INDEX {
+            0
+        } else {
+            raw_core
+        }
+    }
+
     /// Execute closure `f` with CPU `ENDINIT` cleared for `cpu`, re-locking
     /// `ENDINIT` when `f` returns or unwinds.
     ///
     /// # Warning
     /// Silently ignores [`EndinitError::Timeout`] on unlock. Callers that need
-    /// to handle unlock timeouts should use [`CpuEndinitGuard::try_unlock`].
+    /// to handle unlock timeouts should use [`try_with_cpu_endinit_unlocked`].
+    ///
+    /// # Safety
+    /// Requires TC3xx silicon and supervisor privilege. `f` must not trigger an
+    /// unrecoverable trap or leave protected registers in an inconsistent state.
+    #[deprecated(note = "use try_with_cpu_endinit_unlocked to detect ENDINIT unlock timeouts")]
+    #[inline]
+    pub unsafe fn with_cpu_endinit_unlocked<R>(cpu: u8, f: impl FnOnce() -> R) -> R {
+        let _guard = unsafe { CpuEndinitGuard::unlock(cpu) };
+        f()
+    }
+
+    /// Execute closure `f` with CPU `ENDINIT` cleared for `cpu` (`0..=5`),
+    /// returning `Err(EndinitError::Timeout)` without invoking `f` if
+    /// `SCU_WDTCPUxCON0.ENDINIT` does not clear within [`DEFAULT_TIMEOUT_LOOPS`],
+    /// and re-locking `ENDINIT` when `f` returns or unwinds.
+    ///
+    /// # Panics
+    /// Panics if `cpu > MAX_CPU_INDEX` (`5`).
     ///
     /// # Safety
     /// Requires TC3xx silicon and supervisor privilege. `f` must not trigger an
     /// unrecoverable trap or leave protected registers in an inconsistent state.
     #[inline]
-    pub unsafe fn with_cpu_endinit_unlocked<R>(cpu: u8, f: impl FnOnce() -> R) -> R {
-        let _guard = unsafe { CpuEndinitGuard::unlock(cpu) };
-        f()
+    pub unsafe fn try_with_cpu_endinit_unlocked<R>(
+        cpu: u8,
+        f: impl FnOnce() -> R,
+    ) -> Result<R, EndinitError> {
+        let _guard = unsafe { CpuEndinitGuard::try_unlock(cpu)? };
+        Ok(f())
     }
 
     /// Execute closure `f` with Safety `ENDINIT` cleared, re-locking Safety
@@ -414,15 +450,34 @@ pub mod tc3xx {
     ///
     /// # Warning
     /// Silently ignores [`EndinitError::Timeout`] on unlock. Callers that need
-    /// to handle unlock timeouts should use [`SafetyEndinitGuard::try_unlock`].
+    /// to handle unlock timeouts should use [`try_with_safety_endinit_unlocked`].
+    ///
+    /// # Safety
+    /// Requires TC3xx silicon and supervisor privilege. `f` must not trigger an
+    /// unrecoverable trap or leave safety-critical registers inconsistent.
+    #[deprecated(
+        note = "use try_with_safety_endinit_unlocked to detect Safety ENDINIT unlock timeouts"
+    )]
+    #[inline]
+    pub unsafe fn with_safety_endinit_unlocked<R>(f: impl FnOnce() -> R) -> R {
+        let _guard = unsafe { SafetyEndinitGuard::unlock() };
+        f()
+    }
+
+    /// Execute closure `f` with Safety `ENDINIT` (`SCU_WDTSCON0`) cleared,
+    /// returning `Err(EndinitError::Timeout)` without invoking `f` if
+    /// `SCU_WDTSCON0.ENDINIT` does not clear within [`DEFAULT_TIMEOUT_LOOPS`],
+    /// and re-locking Safety `ENDINIT` when `f` returns or unwinds.
     ///
     /// # Safety
     /// Requires TC3xx silicon and supervisor privilege. `f` must not trigger an
     /// unrecoverable trap or leave safety-critical registers inconsistent.
     #[inline]
-    pub unsafe fn with_safety_endinit_unlocked<R>(f: impl FnOnce() -> R) -> R {
-        let _guard = unsafe { SafetyEndinitGuard::unlock() };
-        f()
+    pub unsafe fn try_with_safety_endinit_unlocked<R>(
+        f: impl FnOnce() -> R,
+    ) -> Result<R, EndinitError> {
+        let _guard = unsafe { SafetyEndinitGuard::try_unlock()? };
+        Ok(f())
     }
 }
 
