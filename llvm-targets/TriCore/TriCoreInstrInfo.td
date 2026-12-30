@@ -177,6 +177,7 @@ def NEG_IMM : SDNodeXForm<imm, [{
 
 def fi_base : ComplexPattern<i32, 1, "SelectFIBase", [frameindex], []>;
 def seteq_cc : ImmLeaf<i32, [{ return Imm == ISD::SETEQ; }]>;
+def setne_cc : ImmLeaf<i32, [{ return Imm == ISD::SETNE; }]>;
 def bool01_cond : ComplexPattern<i32, 1, "SelectBool01", [], []>;
 
 def HI16 : SDNodeXForm<imm, [{
@@ -2272,6 +2273,113 @@ def : Pat<(select (TriCoreSetCC seteq_cc, DataRegs:$cond, (i32 0)),
 def : Pat<(select (xor bool01_cond:$cond, (i32 1)),
                   (i32 DataRegs:$tval), (i32 DataRegs:$fval)),
           (SELN32_rrr bool01_cond:$cond, DataRegs:$tval, DataRegs:$fval)>;
+}
+
+let AddedComplexity = 4 in {
+def : Pat<(select (i32 DataRegs:$cond),
+                  (add (i32 DataRegs:$x), (i32 DataRegs:$y)),
+                  (i32 DataRegs:$x)),
+          (CADD32_rrr DataRegs:$cond, DataRegs:$x, DataRegs:$y)>;
+def : Pat<(select (i32 DataRegs:$cond),
+                  (add (i32 DataRegs:$y), (i32 DataRegs:$x)),
+                  (i32 DataRegs:$x)),
+          (CADD32_rrr DataRegs:$cond, DataRegs:$x, DataRegs:$y)>;
+def : Pat<(select (i32 DataRegs:$cond),
+                  (i32 DataRegs:$x),
+                  (add (i32 DataRegs:$x), (i32 DataRegs:$y))),
+          (CADDN32_rrr DataRegs:$cond, DataRegs:$x, DataRegs:$y)>;
+def : Pat<(select (i32 DataRegs:$cond),
+                  (i32 DataRegs:$x),
+                  (add (i32 DataRegs:$y), (i32 DataRegs:$x))),
+          (CADDN32_rrr DataRegs:$cond, DataRegs:$x, DataRegs:$y)>;
+def : Pat<(select (i32 DataRegs:$cond),
+                  (sub (i32 DataRegs:$x), (i32 DataRegs:$y)),
+                  (i32 DataRegs:$x)),
+          (CSUB32_rrr DataRegs:$cond, DataRegs:$x, DataRegs:$y)>;
+def : Pat<(select (i32 DataRegs:$cond),
+                  (i32 DataRegs:$x),
+                  (sub (i32 DataRegs:$x), (i32 DataRegs:$y))),
+          (CSUBN32_rrr DataRegs:$cond, DataRegs:$x, DataRegs:$y)>;
+}
+
+let AddedComplexity = 6 in {
+// Fold (icmp ne cond, 0) directly into conditional add/sub.
+def : Pat<(select (TriCoreSetCC setne_cc, DataRegs:$cond, (i32 0)),
+                  (add (i32 DataRegs:$x), (i32 DataRegs:$y)),
+                  (i32 DataRegs:$x)),
+          (CADD32_rrr DataRegs:$cond, DataRegs:$x, DataRegs:$y)>;
+def : Pat<(select (TriCoreSetCC setne_cc, DataRegs:$cond, (i32 0)),
+                  (add (i32 DataRegs:$y), (i32 DataRegs:$x)),
+                  (i32 DataRegs:$x)),
+          (CADD32_rrr DataRegs:$cond, DataRegs:$x, DataRegs:$y)>;
+def : Pat<(select (TriCoreSetCC setne_cc, DataRegs:$cond, (i32 0)),
+                  (i32 DataRegs:$x),
+                  (add (i32 DataRegs:$x), (i32 DataRegs:$y))),
+          (CADDN32_rrr DataRegs:$cond, DataRegs:$x, DataRegs:$y)>;
+def : Pat<(select (TriCoreSetCC setne_cc, DataRegs:$cond, (i32 0)),
+                  (i32 DataRegs:$x),
+                  (add (i32 DataRegs:$y), (i32 DataRegs:$x))),
+          (CADDN32_rrr DataRegs:$cond, DataRegs:$x, DataRegs:$y)>;
+def : Pat<(select (TriCoreSetCC setne_cc, DataRegs:$cond, (i32 0)),
+                  (sub (i32 DataRegs:$x), (i32 DataRegs:$y)),
+                  (i32 DataRegs:$x)),
+          (CSUB32_rrr DataRegs:$cond, DataRegs:$x, DataRegs:$y)>;
+def : Pat<(select (TriCoreSetCC setne_cc, DataRegs:$cond, (i32 0)),
+                  (i32 DataRegs:$x),
+                  (sub (i32 DataRegs:$x), (i32 DataRegs:$y))),
+          (CSUBN32_rrr DataRegs:$cond, DataRegs:$x, DataRegs:$y)>;
+
+// Fold inverted (icmp eq cond, 0) by swapping CADD/CADDN and CSUB/CSUBN.
+def : Pat<(select (TriCoreSetCC seteq_cc, DataRegs:$cond, (i32 0)),
+                  (add (i32 DataRegs:$x), (i32 DataRegs:$y)),
+                  (i32 DataRegs:$x)),
+          (CADDN32_rrr DataRegs:$cond, DataRegs:$x, DataRegs:$y)>;
+def : Pat<(select (TriCoreSetCC seteq_cc, DataRegs:$cond, (i32 0)),
+                  (add (i32 DataRegs:$y), (i32 DataRegs:$x)),
+                  (i32 DataRegs:$x)),
+          (CADDN32_rrr DataRegs:$cond, DataRegs:$x, DataRegs:$y)>;
+def : Pat<(select (TriCoreSetCC seteq_cc, DataRegs:$cond, (i32 0)),
+                  (i32 DataRegs:$x),
+                  (add (i32 DataRegs:$x), (i32 DataRegs:$y))),
+          (CADD32_rrr DataRegs:$cond, DataRegs:$x, DataRegs:$y)>;
+def : Pat<(select (TriCoreSetCC seteq_cc, DataRegs:$cond, (i32 0)),
+                  (i32 DataRegs:$x),
+                  (add (i32 DataRegs:$y), (i32 DataRegs:$x))),
+          (CADD32_rrr DataRegs:$cond, DataRegs:$x, DataRegs:$y)>;
+def : Pat<(select (TriCoreSetCC seteq_cc, DataRegs:$cond, (i32 0)),
+                  (sub (i32 DataRegs:$x), (i32 DataRegs:$y)),
+                  (i32 DataRegs:$x)),
+          (CSUBN32_rrr DataRegs:$cond, DataRegs:$x, DataRegs:$y)>;
+def : Pat<(select (TriCoreSetCC seteq_cc, DataRegs:$cond, (i32 0)),
+                  (i32 DataRegs:$x),
+                  (sub (i32 DataRegs:$x), (i32 DataRegs:$y))),
+          (CSUB32_rrr DataRegs:$cond, DataRegs:$x, DataRegs:$y)>;
+
+// Fold inverted 0/1 boolean (xor cond, 1) by swapping CADD/CADDN and CSUB/CSUBN.
+def : Pat<(select (xor bool01_cond:$cond, (i32 1)),
+                  (add (i32 DataRegs:$x), (i32 DataRegs:$y)),
+                  (i32 DataRegs:$x)),
+          (CADDN32_rrr bool01_cond:$cond, DataRegs:$x, DataRegs:$y)>;
+def : Pat<(select (xor bool01_cond:$cond, (i32 1)),
+                  (add (i32 DataRegs:$y), (i32 DataRegs:$x)),
+                  (i32 DataRegs:$x)),
+          (CADDN32_rrr bool01_cond:$cond, DataRegs:$x, DataRegs:$y)>;
+def : Pat<(select (xor bool01_cond:$cond, (i32 1)),
+                  (i32 DataRegs:$x),
+                  (add (i32 DataRegs:$x), (i32 DataRegs:$y))),
+          (CADD32_rrr bool01_cond:$cond, DataRegs:$x, DataRegs:$y)>;
+def : Pat<(select (xor bool01_cond:$cond, (i32 1)),
+                  (i32 DataRegs:$x),
+                  (add (i32 DataRegs:$y), (i32 DataRegs:$x))),
+          (CADD32_rrr bool01_cond:$cond, DataRegs:$x, DataRegs:$y)>;
+def : Pat<(select (xor bool01_cond:$cond, (i32 1)),
+                  (sub (i32 DataRegs:$x), (i32 DataRegs:$y)),
+                  (i32 DataRegs:$x)),
+          (CSUBN32_rrr bool01_cond:$cond, DataRegs:$x, DataRegs:$y)>;
+def : Pat<(select (xor bool01_cond:$cond, (i32 1)),
+                  (i32 DataRegs:$x),
+                  (sub (i32 DataRegs:$x), (i32 DataRegs:$y))),
+          (CSUB32_rrr bool01_cond:$cond, DataRegs:$x, DataRegs:$y)>;
 }
 
 let hasSideEffects = 0 in {
