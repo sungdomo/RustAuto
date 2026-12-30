@@ -9,6 +9,8 @@ environment and emits deterministic Tool Qualification Reports (`TQR.json` and
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
 from datetime import datetime, timezone
 import json
 import os
@@ -19,6 +21,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -27,6 +30,9 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import cli_util  # noqa: E402
 from elf32_util import find_symbol, read_elf32_section_headers  # noqa: E402
+
+_default_jobs = cli_util.default_jobs
+_positive_int = cli_util.positive_int
 
 QEMU_NOSTD_SRC = """#![no_std]
 #![no_main]
@@ -70,6 +76,23 @@ pub extern "C" fn check_bounds(x: i32, lo: i32, hi: i32) -> bool {
 """
 
 
+@contextlib.contextmanager
+def _acquire_slot(sem: threading.Semaphore | None):
+    if sem is None:
+        yield
+        return
+    sem.acquire()
+    try:
+        yield
+    finally:
+        sem.release()
+
+
+def _sha256_file(path: Path, *, sem: threading.Semaphore | None = None) -> str:
+    with _acquire_slot(sem):
+        return cli_util.sha256_file(path)
+
+
 def _timestamp_utc(epoch: int | None) -> str:
     if epoch is not None:
         return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime(
@@ -83,23 +106,57 @@ def _timestamp_utc(epoch: int | None) -> str:
     return datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _collect_binaries(prefix: Path) -> list[dict[str, str]]:
+def _collect_binaries(
+    prefix: Path,
+    *,
+    jobs: int = 1,
+    sem: threading.Semaphore | None = None,
+) -> list[dict[str, str]]:
     bin_dir = prefix / "bin"
     if not bin_dir.is_dir():
         return []
-    entries: list[dict[str, str]] = []
-    for item in sorted(bin_dir.iterdir(), key=lambda p: p.name):
-        if item.is_file() and os.access(item, os.X_OK):
-            entries.append(
-                {
-                    "name": item.name,
-                    "sha256": cli_util.sha256_file(item),
-                }
-            )
-    return entries
+    executables = [
+        item
+        for item in sorted(bin_dir.iterdir(), key=lambda p: p.name)
+        if item.is_file() and os.access(item, os.X_OK)
+    ]
+    if not executables:
+        return []
+
+    def _hash_entry(item: Path) -> dict[str, str]:
+        return {
+            "name": item.name,
+            "sha256": _sha256_file(item, sem=sem),
+        }
+
+    if jobs == 1 or len(executables) <= 1:
+        return [_hash_entry(item) for item in executables]
+
+    with ThreadPoolExecutor(max_workers=min(jobs, len(executables))) as pool:
+        return list(pool.map(_hash_entry, executables))
 
 
-def _gate_self_test(prefix: Path, skip_compile: bool) -> dict:
+def _run(
+    cmd: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    cwd: Path | None = None,
+    sem: threading.Semaphore | None = None,
+) -> subprocess.CompletedProcess[str]:
+    with _acquire_slot(sem):
+        return cli_util.run_captured(cmd, env=env, cwd=cwd)
+
+
+def _clean_safety_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    return cli_util.clean_safety_env(extra)
+
+
+def _gate_self_test(
+    prefix: Path,
+    skip_compile: bool,
+    *,
+    sem: threading.Semaphore | None = None,
+) -> dict:
     self_test_bin = prefix / "bin" / "rustauto-self-test"
     if not self_test_bin.is_file() or not os.access(self_test_bin, os.X_OK):
         return {
@@ -111,7 +168,7 @@ def _gate_self_test(prefix: Path, skip_compile: bool) -> dict:
     cmd = [str(self_test_bin), "--prefix", str(prefix), "--json"]
     if skip_compile:
         cmd.append("--skip-compile-check")
-    proc = cli_util.run_captured(cmd)
+    proc = _run(cmd, sem=sem)
     try:
         doc = json.loads(proc.stdout)
     except json.JSONDecodeError:
@@ -157,7 +214,13 @@ def _gate_self_test(prefix: Path, skip_compile: bool) -> dict:
     }
 
 
-def _gate_safety_check(prefix: Path, target: str) -> dict:
+def _gate_safety_check(
+    prefix: Path,
+    target: str,
+    *,
+    jobs: int = 1,
+    sem: threading.Semaphore | None = None,
+) -> dict:
     sc_bin = prefix / "bin" / "rustauto-safety-check"
     if not sc_bin.is_file() or not os.access(sc_bin, os.X_OK):
         return {
@@ -205,106 +268,141 @@ def _gate_safety_check(prefix: Path, target: str) -> dict:
             "emit-stack-sizes",
             str(dummy_rs),
         ]
-
-        pos = cli_util.run_captured(pos_cmd, env=pos_env)
-        if pos.returncode != 0 or not manifest_path.is_file():
-            return {
-                "id": "QKIT-SAFETY-CHECK",
-                "name": "rustauto-safety-check enforcement and audit manifest",
-                "status": "FAIL",
-                "detail": (
-                    f"positive check failed (exit={pos.returncode}, "
-                    f"manifest_exists={manifest_path.is_file()}): "
-                    f"{pos.stderr.strip()[:160]}"
-                ),
-            }
-        try:
-            json.loads(manifest_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
-            return {
-                "id": "QKIT-SAFETY-CHECK",
-                "name": "rustauto-safety-check enforcement and audit manifest",
-                "status": "FAIL",
-                "detail": f"invalid audit manifest JSON: {exc}",
-            }
-
-        neg_env = cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"})
+        neg_unwind_cmd = [
+            str(sc_bin),
+            str(mock_rustc),
+            "--target",
+            target,
+            "--crate-type=lib",
+            "-C",
+            "panic=unwind",
+            "-C",
+            "opt-level=2",
+            "-C",
+            "overflow-checks=yes",
+            "--remap-path-prefix=/src=/src",
+            "-Z",
+            "emit-stack-sizes",
+            str(dummy_rs),
+        ]
+        neg_overflow_cmd = [
+            str(sc_bin),
+            str(mock_rustc),
+            "--target",
+            target,
+            "--crate-type=lib",
+            "-C",
+            "panic=abort",
+            "-C",
+            "opt-level=2",
+            "--remap-path-prefix=/src=/src",
+            "-Z",
+            "emit-stack-sizes",
+            str(dummy_rs),
+        ]
+        neg_env = _clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"})
         if target.startswith("rh850-"):
             neg_env["RUSTAUTO_ACK_HOST_ONLY_TARGET"] = "1"
 
-        neg_unwind = cli_util.run_captured(
-            [
-                str(sc_bin),
-                str(mock_rustc),
-                "--target",
-                target,
-                "--crate-type=lib",
-                "-C",
-                "panic=unwind",
-                "-C",
-                "opt-level=2",
-                "-C",
-                "overflow-checks=yes",
-                "--remap-path-prefix=/src=/src",
-                "-Z",
-                "emit-stack-sizes",
-                str(dummy_rs),
-            ],
-            env=neg_env,
-        )
-        if neg_unwind.returncode == 0:
-            return {
-                "id": "QKIT-SAFETY-CHECK",
-                "name": "rustauto-safety-check enforcement and audit manifest",
-                "status": "FAIL",
-                "detail": "negative check failed: -C panic=unwind was accepted",
-            }
-        if "panic=unwind" not in neg_unwind.stderr:
-            return {
-                "id": "QKIT-SAFETY-CHECK",
-                "name": "rustauto-safety-check enforcement and audit manifest",
-                "status": "FAIL",
-                "detail": (
-                    "negative check failed: -C panic=unwind rejection diagnostic "
-                    f"did not mention 'panic=unwind': {neg_unwind.stderr.strip()[:160]}"
-                ),
-            }
+        def _check_safety_results(
+            pos: subprocess.CompletedProcess[str],
+            neg_unwind: subprocess.CompletedProcess[str],
+            neg_overflow: subprocess.CompletedProcess[str],
+        ) -> dict | None:
+            if pos.returncode != 0 or not manifest_path.is_file():
+                return {
+                    "id": "QKIT-SAFETY-CHECK",
+                    "name": "rustauto-safety-check enforcement and audit manifest",
+                    "status": "FAIL",
+                    "detail": (
+                        f"positive check failed (exit={pos.returncode}, "
+                        f"manifest_exists={manifest_path.is_file()}): "
+                        f"{pos.stderr.strip()[:160]}"
+                    ),
+                }
+            try:
+                json.loads(manifest_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                return {
+                    "id": "QKIT-SAFETY-CHECK",
+                    "name": "rustauto-safety-check enforcement and audit manifest",
+                    "status": "FAIL",
+                    "detail": f"invalid audit manifest JSON: {exc}",
+                }
+            if neg_unwind.returncode == 0:
+                return {
+                    "id": "QKIT-SAFETY-CHECK",
+                    "name": "rustauto-safety-check enforcement and audit manifest",
+                    "status": "FAIL",
+                    "detail": "negative check failed: -C panic=unwind was accepted",
+                }
+            if "panic=unwind" not in neg_unwind.stderr:
+                return {
+                    "id": "QKIT-SAFETY-CHECK",
+                    "name": "rustauto-safety-check enforcement and audit manifest",
+                    "status": "FAIL",
+                    "detail": (
+                        "negative check failed: -C panic=unwind rejection diagnostic "
+                        f"did not mention 'panic=unwind': {neg_unwind.stderr.strip()[:160]}"
+                    ),
+                }
+            if neg_overflow.returncode == 0:
+                return {
+                    "id": "QKIT-SAFETY-CHECK",
+                    "name": "rustauto-safety-check enforcement and audit manifest",
+                    "status": "FAIL",
+                    "detail": "negative check failed: missing overflow-checks was accepted",
+                }
+            if "overflow-checks" not in neg_overflow.stderr:
+                return {
+                    "id": "QKIT-SAFETY-CHECK",
+                    "name": "rustauto-safety-check enforcement and audit manifest",
+                    "status": "FAIL",
+                    "detail": (
+                        "negative check failed: missing overflow-checks rejection diagnostic "
+                        f"did not mention 'overflow-checks': {neg_overflow.stderr.strip()[:160]}"
+                    ),
+                }
+            return None
 
-        neg_overflow = cli_util.run_captured(
-            [
-                str(sc_bin),
-                str(mock_rustc),
-                "--target",
-                target,
-                "--crate-type=lib",
-                "-C",
-                "panic=abort",
-                "-C",
-                "opt-level=2",
-                "--remap-path-prefix=/src=/src",
-                "-Z",
-                "emit-stack-sizes",
-                str(dummy_rs),
-            ],
-            env=neg_env,
-        )
-        if neg_overflow.returncode == 0:
-            return {
-                "id": "QKIT-SAFETY-CHECK",
-                "name": "rustauto-safety-check enforcement and audit manifest",
-                "status": "FAIL",
-                "detail": "negative check failed: missing overflow-checks was accepted",
-            }
-        if "overflow-checks" not in neg_overflow.stderr:
-            return {
-                "id": "QKIT-SAFETY-CHECK",
-                "name": "rustauto-safety-check enforcement and audit manifest",
-                "status": "FAIL",
-                "detail": (
-                    "negative check failed: missing overflow-checks rejection diagnostic "
-                    f"did not mention 'overflow-checks': {neg_overflow.stderr.strip()[:160]}"
-                ),
-            }
+        if jobs == 1:
+            pos = _run(pos_cmd, env=pos_env, sem=sem)
+            if pos.returncode != 0 or not manifest_path.is_file():
+                return {
+                    "id": "QKIT-SAFETY-CHECK",
+                    "name": "rustauto-safety-check enforcement and audit manifest",
+                    "status": "FAIL",
+                    "detail": (
+                        f"positive check failed (exit={pos.returncode}, "
+                        f"manifest_exists={manifest_path.is_file()}): "
+                        f"{pos.stderr.strip()[:160]}"
+                    ),
+                }
+            try:
+                json.loads(manifest_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                return {
+                    "id": "QKIT-SAFETY-CHECK",
+                    "name": "rustauto-safety-check enforcement and audit manifest",
+                    "status": "FAIL",
+                    "detail": f"invalid audit manifest JSON: {exc}",
+                }
+            neg_unwind = _run(neg_unwind_cmd, env=neg_env, sem=sem)
+            neg_overflow = _run(neg_overflow_cmd, env=neg_env, sem=sem)
+            err = _check_safety_results(pos, neg_unwind, neg_overflow)
+            if err is not None:
+                return err
+        else:
+            with ThreadPoolExecutor(max_workers=min(jobs, 3)) as pool:
+                pos_fut = pool.submit(_run, pos_cmd, env=pos_env, sem=sem)
+                unwind_fut = pool.submit(_run, neg_unwind_cmd, env=neg_env, sem=sem)
+                overflow_fut = pool.submit(_run, neg_overflow_cmd, env=neg_env, sem=sem)
+                pos = pos_fut.result()
+                neg_unwind = unwind_fut.result()
+                neg_overflow = overflow_fut.result()
+            err = _check_safety_results(pos, neg_unwind, neg_overflow)
+            if err is not None:
+                return err
 
     return {
         "id": "QKIT-SAFETY-CHECK",
@@ -315,21 +413,27 @@ def _gate_safety_check(prefix: Path, target: str) -> dict:
 
 
 def _gate_repro_compile(
-    prefix: Path, target: str, opt_levels: list[str]
+    prefix: Path,
+    target: str,
+    opt_levels: list[str],
+    *,
+    jobs: int = 1,
+    sem: threading.Semaphore | None = None,
 ) -> dict:
+    gate_name = "Reproducible multi-opt compile, .stack_sizes, and syntax reject"
     rustc = prefix / "bin" / "rustc"
     sysroot = prefix / "lib" / "rustlib" / target / "lib"
     if not rustc.is_file() or not os.access(rustc, os.X_OK):
         return {
             "id": "QKIT-REPRO-COMPILE",
-            "name": "Reproducible multi-opt compile, .stack_sizes, and syntax reject",
+            "name": gate_name,
             "status": "FAIL",
             "detail": f"missing executable: {rustc}",
         }
     if not (sysroot / "libcore.rlib").is_file():
         return {
             "id": "QKIT-REPRO-COMPILE",
-            "name": "Reproducible multi-opt compile, .stack_sizes, and syntax reject",
+            "name": gate_name,
             "status": "FAIL",
             "detail": f"missing sysroot libcore.rlib under {sysroot}",
         }
@@ -337,73 +441,13 @@ def _gate_repro_compile(
     digests: dict[str, str] = {}
     with tempfile.TemporaryDirectory(prefix="rustauto-qkit-cmp-") as td:
         base = Path(td)
-        for opt in opt_levels:
-            hashes: list[str] = []
-            for run_idx in ("run_a", "run_b"):
-                work = base / f"opt_{opt}_{run_idx}"
-                work.mkdir(parents=True)
-                src = work / "qkit_sample.rs"
-                out = work / "qkit_sample.o"
-                src.write_text(CANONICAL_NOSTD_SRC, encoding="utf-8")
-                cmd = [
-                    str(rustc),
-                    "--target",
-                    target,
-                    "--edition=2024",
-                    "--crate-type=lib",
-                    "-C",
-                    "panic=abort",
-                    "-C",
-                    f"opt-level={opt}",
-                    "-C",
-                    "overflow-checks=yes",
-                    f"--remap-path-prefix={work}=/src",
-                    "-Z",
-                    "emit-stack-sizes",
-                    "--emit=obj",
-                    "--extern",
-                    f"core={sysroot / 'libcore.rlib'}",
-                    "--extern",
-                    f"compiler_builtins={sysroot / 'libcompiler_builtins.rlib'}",
-                    str(src),
-                    "-o",
-                    str(out),
-                ]
-                proc = cli_util.run_captured(cmd, cwd=work)
-                if proc.returncode != 0 or not out.is_file():
-                    return {
-                        "id": "QKIT-REPRO-COMPILE",
-                        "name": "Reproducible multi-opt compile, .stack_sizes, and syntax reject",
-                        "status": "FAIL",
-                        "detail": (
-                            f"-O{opt} ({run_idx}) failed (exit={proc.returncode}): "
-                            f"{proc.stderr.strip()[:160]}"
-                        ),
-                    }
-                sections = read_elf32_section_headers(out)
-                if not any(s.name == ".stack_sizes" for s in sections):
-                    return {
-                        "id": "QKIT-REPRO-COMPILE",
-                        "name": "Reproducible multi-opt compile, .stack_sizes, and syntax reject",
-                        "status": "FAIL",
-                        "detail": f"-O{opt} ({run_idx}) output missing .stack_sizes section",
-                    }
-                hashes.append(cli_util.sha256_file(out))
-
-            if hashes[0] != hashes[1]:
-                return {
-                    "id": "QKIT-REPRO-COMPILE",
-                    "name": "Reproducible multi-opt compile, .stack_sizes, and syntax reject",
-                    "status": "FAIL",
-                    "detail": f"-O{opt} non-reproducible output ({hashes[0]} != {hashes[1]})",
-                }
-            digests[f"O{opt}"] = hashes[0]
-
-        bad_src = base / "bad.rs"
-        bad_out = base / "bad.o"
-        bad_src.write_text("#![no_std]\npub fn broken( {\n", encoding="utf-8")
-        bad_proc = cli_util.run_captured(
-            [
+        def _compile_opt_run(opt: str, run_idx: str) -> tuple[str | None, dict | None]:
+            work = base / f"opt_{opt}_{run_idx}"
+            work.mkdir(parents=True)
+            src = work / "qkit_sample.rs"
+            out = work / "qkit_sample.o"
+            src.write_text(CANONICAL_NOSTD_SRC, encoding="utf-8")
+            cmd = [
                 str(rustc),
                 "--target",
                 target,
@@ -412,28 +456,141 @@ def _gate_repro_compile(
                 "-C",
                 "panic=abort",
                 "-C",
-                "opt-level=2",
+                f"opt-level={opt}",
+                "-C",
+                "overflow-checks=yes",
+                f"--remap-path-prefix={work}=/src",
+                "-Z",
+                "emit-stack-sizes",
                 "--emit=obj",
                 "--extern",
                 f"core={sysroot / 'libcore.rlib'}",
                 "--extern",
                 f"compiler_builtins={sysroot / 'libcompiler_builtins.rlib'}",
-                str(bad_src),
+                str(src),
                 "-o",
-                str(bad_out),
+                str(out),
             ]
-        )
-        if bad_proc.returncode == 0 or bad_out.exists():
-            return {
-                "id": "QKIT-REPRO-COMPILE",
-                "name": "Reproducible multi-opt compile, .stack_sizes, and syntax reject",
-                "status": "FAIL",
-                "detail": "malformed source was not rejected cleanly",
-            }
+            proc = _run(cmd, cwd=work, sem=sem)
+            if proc.returncode != 0 or not out.is_file():
+                return None, {
+                    "id": "QKIT-REPRO-COMPILE",
+                    "name": gate_name,
+                    "status": "FAIL",
+                    "detail": (
+                        f"-O{opt} ({run_idx}) failed (exit={proc.returncode}): "
+                        f"{proc.stderr.strip()[:160]}"
+                    ),
+                }
+            sections = read_elf32_section_headers(out)
+            if not any(s.name == ".stack_sizes" for s in sections):
+                return None, {
+                    "id": "QKIT-REPRO-COMPILE",
+                    "name": gate_name,
+                    "status": "FAIL",
+                    "detail": f"-O{opt} ({run_idx}) output missing .stack_sizes section",
+                }
+            return _sha256_file(out, sem=sem), None
+
+        def _compile_bad() -> dict | None:
+            bad_src = base / "bad.rs"
+            bad_out = base / "bad.o"
+            bad_src.write_text("#![no_std]\npub fn broken( {\n", encoding="utf-8")
+            bad_proc = _run(
+                [
+                    str(rustc),
+                    "--target",
+                    target,
+                    "--edition=2024",
+                    "--crate-type=lib",
+                    "-C",
+                    "panic=abort",
+                    "-C",
+                    "opt-level=2",
+                    "--emit=obj",
+                    "--extern",
+                    f"core={sysroot / 'libcore.rlib'}",
+                    "--extern",
+                    f"compiler_builtins={sysroot / 'libcompiler_builtins.rlib'}",
+                    str(bad_src),
+                    "-o",
+                    str(bad_out),
+                ],
+                sem=sem,
+            )
+            if bad_proc.returncode == 0 or bad_out.exists():
+                return {
+                    "id": "QKIT-REPRO-COMPILE",
+                    "name": gate_name,
+                    "status": "FAIL",
+                    "detail": "malformed source was not rejected cleanly",
+                }
+            return None
+
+        if jobs == 1:
+            for opt in opt_levels:
+                hashes: list[str] = []
+                for run_idx in ("run_a", "run_b"):
+                    digest, err = _compile_opt_run(opt, run_idx)
+                    if err is not None:
+                        return err
+                    assert digest is not None
+                    hashes.append(digest)
+                if hashes[0] != hashes[1]:
+                    return {
+                        "id": "QKIT-REPRO-COMPILE",
+                        "name": gate_name,
+                        "status": "FAIL",
+                        "detail": (
+                            f"-O{opt} non-reproducible output ({hashes[0]} != {hashes[1]})"
+                        ),
+                    }
+                digests[f"O{opt}"] = hashes[0]
+
+            bad_err = _compile_bad()
+            if bad_err is not None:
+                return bad_err
+        else:
+            total_tasks = 2 * len(opt_levels) + 1
+            with ThreadPoolExecutor(max_workers=min(jobs, total_tasks)) as pool:
+                opt_futures: list[tuple[str, object, object]] = [
+                    (
+                        opt,
+                        pool.submit(_compile_opt_run, opt, "run_a"),
+                        pool.submit(_compile_opt_run, opt, "run_b"),
+                    )
+                    for opt in opt_levels
+                ]
+                bad_future = pool.submit(_compile_bad)
+                opt_results = [
+                    (opt, fut_a.result(), fut_b.result())
+                    for opt, fut_a, fut_b in opt_futures
+                ]
+                bad_err = bad_future.result()
+
+            for opt, (hash_a, err_a), (hash_b, err_b) in opt_results:
+                if err_a is not None:
+                    return err_a
+                if err_b is not None:
+                    return err_b
+                assert hash_a is not None and hash_b is not None
+                if hash_a != hash_b:
+                    return {
+                        "id": "QKIT-REPRO-COMPILE",
+                        "name": gate_name,
+                        "status": "FAIL",
+                        "detail": (
+                            f"-O{opt} non-reproducible output ({hash_a} != {hash_b})"
+                        ),
+                    }
+                digests[f"O{opt}"] = hash_a
+
+            if bad_err is not None:
+                return bad_err
 
     return {
         "id": "QKIT-REPRO-COMPILE",
-        "name": "Reproducible multi-opt compile, .stack_sizes, and syntax reject",
+        "name": gate_name,
         "status": "PASS",
         "detail": ", ".join(f"{k}={v[:12]}" for k, v in digests.items()),
         "artifact_sha256": digests,
@@ -504,7 +661,12 @@ def _parse_qemu_d2_at_pc(log_text: str, target_pc: int) -> int | None:
     return d2_value
 
 
-def _gate_qemu_tricore(prefix: Path, requested_target: str | None = None) -> dict:
+def _gate_qemu_tricore(
+    prefix: Path,
+    *,
+    requested_target: str | None = None,
+    sem: threading.Semaphore | None = None,
+) -> dict:
     gate_name = "TriCore QEMU tc37x #![no_std] execution check"
     target = "tricore-tc162-unknown-none-eabi"
     target_note = (
@@ -574,7 +736,7 @@ def _gate_qemu_tricore(prefix: Path, requested_target: str | None = None) -> dic
                     f"missing {target} sysroot start.o, tricore_start_qemu.o, or llvm-mc to assemble start_qemu.s",
                 )
             start_obj = work / "tricore_start_qemu.o"
-            asm_proc = cli_util.run_captured(
+            asm_proc = _run(
                 [
                     llvm_mc,
                     "-triple=tricore-unknown-none-eabi",
@@ -587,7 +749,8 @@ def _gate_qemu_tricore(prefix: Path, requested_target: str | None = None) -> dic
                     str(start_s),
                     "-o",
                     str(start_obj),
-                ]
+                ],
+                sem=sem,
             )
             if asm_proc.returncode != 0:
                 return _result(
@@ -599,7 +762,7 @@ def _gate_qemu_tricore(prefix: Path, requested_target: str | None = None) -> dic
         elf = work / "qkit_qemu.elf"
         log_path = work / "qemu.log"
         src.write_text(QEMU_NOSTD_SRC, encoding="utf-8")
-        comp = cli_util.run_captured(
+        comp = _run(
             [
                 str(rustc),
                 "--target",
@@ -622,6 +785,7 @@ def _gate_qemu_tricore(prefix: Path, requested_target: str | None = None) -> dic
                 str(elf),
             ],
             cwd=work,
+            sem=sem,
         )
         if comp.returncode != 0 or not elf.is_file():
             return _result("FAIL", f"compile failed: {comp.stderr.strip()[:160]}")
@@ -631,47 +795,48 @@ def _gate_qemu_tricore(prefix: Path, requested_target: str | None = None) -> dic
             return _result("FAIL", f"failed to resolve _halt symbol in {elf.name}: {exc}")
         if halt_pc is None:
             return _result("FAIL", f"missing required _halt symbol in {elf.name}")
-        proc = subprocess.Popen(
-            [
-                qemu_bin,
-                "-M",
-                "tricore_testboard",
-                "-cpu",
-                "tc37x",
-                "-nographic",
-                "-monitor",
-                "none",
-                "-serial",
-                "none",
-                "-d",
-                "cpu",
-                "-D",
-                str(log_path),
-                "-kernel",
-                str(elf),
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
         d2_val: int | None = None
-        try:
-            deadline = time.monotonic() + 10.0
-            while time.monotonic() < deadline:
-                if log_path.is_file():
-                    d2_val = _parse_qemu_d2_at_pc(
-                        log_path.read_text(encoding="utf-8", errors="ignore"),
-                        halt_pc,
-                    )
-                    if d2_val is not None:
+        with _acquire_slot(sem):
+            proc = subprocess.Popen(
+                [
+                    qemu_bin,
+                    "-M",
+                    "tricore_testboard",
+                    "-cpu",
+                    "tc37x",
+                    "-nographic",
+                    "-monitor",
+                    "none",
+                    "-serial",
+                    "none",
+                    "-d",
+                    "cpu",
+                    "-D",
+                    str(log_path),
+                    "-kernel",
+                    str(elf),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    if log_path.is_file():
+                        d2_val = _parse_qemu_d2_at_pc(
+                            log_path.read_text(encoding="utf-8", errors="ignore"),
+                            halt_pc,
+                        )
+                        if d2_val is not None:
+                            break
+                    if proc.poll() is not None:
                         break
-                if proc.poll() is not None:
-                    break
-                time.sleep(0.05)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-            proc.wait()
+                    time.sleep(0.05)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
 
         if d2_val != QEMU_NOSTD_EXPECTED:
             return _result("FAIL", f"d2={d2_val} != expected={QEMU_NOSTD_EXPECTED}")
@@ -688,8 +853,64 @@ def run_qkit(
     skip_compile: bool,
     qemu_tricore: bool = False,
     source_date_epoch: int | None,
+    jobs: int | None = None,
 ) -> tuple[int, dict]:
-    binaries = _collect_binaries(prefix)
+    workers = _default_jobs() if jobs is None else jobs
+    if workers < 1:
+        raise ValueError(f"jobs must be >= 1, got {workers}")
+
+    repro_skipped = {
+        "id": "QKIT-REPRO-COMPILE",
+        "name": "Reproducible multi-opt compile, .stack_sizes, and syntax reject",
+        "status": "SKIPPED",
+        "detail": "skipped via --skip-compile",
+    }
+
+    if workers == 1:
+        binaries = _collect_binaries(prefix, jobs=1)
+        gate_self_test = _gate_self_test(prefix, skip_compile)
+        gate_safety = _gate_safety_check(prefix, target, jobs=1)
+        gate_repro = (
+            repro_skipped
+            if skip_compile
+            else _gate_repro_compile(prefix, target, opt_levels, jobs=1)
+        )
+        gate_qemu = (
+            _gate_qemu_tricore(prefix, requested_target=target) if qemu_tricore else None
+        )
+    else:
+        sem = threading.Semaphore(workers)
+        top_task_count = 3 + (0 if skip_compile else 1) + (1 if qemu_tricore else 0)
+        with ThreadPoolExecutor(max_workers=min(workers, top_task_count)) as pool:
+            bin_fut = pool.submit(_collect_binaries, prefix, jobs=workers, sem=sem)
+            self_test_fut = pool.submit(_gate_self_test, prefix, skip_compile, sem=sem)
+            safety_fut = pool.submit(
+                _gate_safety_check, prefix, target, jobs=workers, sem=sem
+            )
+            repro_fut = (
+                None
+                if skip_compile
+                else pool.submit(
+                    _gate_repro_compile,
+                    prefix,
+                    target,
+                    opt_levels,
+                    jobs=workers,
+                    sem=sem,
+                )
+            )
+            qemu_fut = (
+                pool.submit(_gate_qemu_tricore, prefix, requested_target=target, sem=sem)
+                if qemu_tricore
+                else None
+            )
+
+            binaries = bin_fut.result()
+            gate_self_test = self_test_fut.result()
+            gate_safety = safety_fut.result()
+            gate_repro = repro_skipped if repro_fut is None else repro_fut.result()
+            gate_qemu = None if qemu_fut is None else qemu_fut.result()
+
     gates: list[dict] = [
         {
             "id": "QKIT-BIN-INVENTORY",
@@ -701,22 +922,12 @@ def run_qkit(
                 else f"no executables found under {prefix / 'bin'}"
             ),
         },
-        _gate_self_test(prefix, skip_compile),
-        _gate_safety_check(prefix, target),
+        gate_self_test,
+        gate_safety,
+        gate_repro,
     ]
-    if skip_compile:
-        gates.append(
-            {
-                "id": "QKIT-REPRO-COMPILE",
-                "name": "Reproducible multi-opt compile, .stack_sizes, and syntax reject",
-                "status": "SKIPPED",
-                "detail": "skipped via --skip-compile",
-            }
-        )
-    else:
-        gates.append(_gate_repro_compile(prefix, target, opt_levels))
-    if qemu_tricore:
-        gates.append(_gate_qemu_tricore(prefix, requested_target=target))
+    if gate_qemu is not None:
+        gates.append(gate_qemu)
 
     if any(g["status"] not in ("PASS", "SKIPPED") for g in gates):
         verdict = "FAIL"
@@ -951,6 +1162,7 @@ def run_self_test() -> int:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    default_jobs = _default_jobs()
     parser = argparse.ArgumentParser(
         description="Run RustAuto Customer Qualification Kit (QKit) and emit TQR."
     )
@@ -993,6 +1205,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Override timestamp with deterministic Unix epoch seconds.",
     )
     parser.add_argument(
+        "-j",
+        "--jobs",
+        type=_positive_int,
+        default=default_jobs,
+        help=f"Maximum concurrent worker threads (default: {default_jobs}).",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
         help="Run built-in mock pass/fail self-tests and exit.",
@@ -1018,6 +1237,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_compile=args.skip_compile,
         qemu_tricore=args.qemu_tricore,
         source_date_epoch=args.source_date_epoch,
+        jobs=args.jobs,
     )
     for g in tqr["gates"]:
         print(f"[qkit] {g['status']} {g['id']}: {g['name']} ({g['detail']})")
