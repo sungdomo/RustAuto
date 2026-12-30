@@ -34,6 +34,11 @@ fn runner_help_and_version_exit_zero() {
     let stdout = String::from_utf8_lossy(&help.stdout);
     assert!(stdout.contains("--gdb"), "{stdout}");
     assert!(stdout.contains("RUSTAUTO_GDB"), "{stdout}");
+    assert!(stdout.contains("--backend e2-gdb"), "{stdout}");
+    assert!(
+        stdout.contains("simulator backends (qemu, renesas-iss) do not support --flash"),
+        "{stdout}"
+    );
 
     let ver = Command::new(bin).arg("--version").output().unwrap();
     assert!(ver.status.success());
@@ -1870,5 +1875,327 @@ for raw in sys.stdin:
     assert!(
         to_stdout.contains("buffered-before-timeout\n"),
         "expected buffered RTT output flushed to stdout on timeout, got:\n{to_stdout}"
+    );
+}
+
+#[cfg(unix)]
+fn build_valid_rh850_flash_elf() -> Vec<u8> {
+    use rustauto_bmhd::{RH850_OPBT_ORIGIN, RH850_OPBT_SECTION, Rh850OptionBytes};
+    use rustauto_elf::test_support::{SHF_ALLOC, SectionSpec};
+
+    let opbt = Rh850OptionBytes::default_u2x().to_bytes();
+    let mut b = Elf32Builder::new(ET_EXEC, EM_V800);
+    b.entry(0x0000_0000)
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x0000_0000, &[0x00, 0x00]))
+        .add_phdr(ProgramHeaderSpec::load_bytes(RH850_OPBT_ORIGIN, &opbt));
+    b.add_text_section(
+        ".text",
+        0x0000_0000,
+        SHF_ALLOC | SHF_EXECINSTR,
+        &[0x00, 0x00],
+    );
+    let mut opbt_sec = SectionSpec::progbits(RH850_OPBT_SECTION, &opbt);
+    opbt_sec.sh_addr = RH850_OPBT_ORIGIN;
+    opbt_sec.sh_flags = SHF_ALLOC;
+    b.add_section(opbt_sec);
+    b.build()
+}
+
+#[cfg(unix)]
+fn wait_for_pid_exit(pid: u32) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        let alive = Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !alive {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    false
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_flash_rejects_simulator_backends_and_rh850_only_backends_on_tricore() {
+    let bin = env!("CARGO_BIN_EXE_rustauto-runner");
+    let td =
+        PrivateTempDir::new("rustauto-runner-it-flash-guards").expect("failed to create temp dir");
+
+    let rh850_flash_elf = td.path().join("rh850_flash.elf");
+    fs::write(&rh850_flash_elf, build_valid_rh850_flash_elf()).unwrap();
+
+    let rh850_ram_elf = td.path().join("rh850_ram.elf");
+    fs::write(
+        &rh850_ram_elf,
+        build_minimal_exec_elf32(EM_V800, 0, 0xFE00_0000, 0xFE00_0000, &[0x00, 0x00]),
+    )
+    .unwrap();
+
+    let tricore_ram_elf = td.path().join("tricore_ram.elf");
+    fs::write(
+        &tricore_ram_elf,
+        build_minimal_exec_elf32(EM_TRICORE, 0x0008_0000, 0x7010_0000, 0x7010_0000, &[0, 0]),
+    )
+    .unwrap();
+
+    let canary_file = td.path().join("canary-invoked.txt");
+    let canary_bin = td.path().join("canary.sh");
+    write_exec_script(
+        &canary_bin,
+        &format!("#!/bin/sh\ntouch \"{}\"\nexit 0\n", canary_file.display()),
+    );
+    let canary_cmd = format!("{} {{elf}}", canary_bin.display());
+
+    // 1. --backend renesas-iss --flash and --backend qemu --flash fail fast even when
+    //    ambient RUSTAUTO_FLASH_CMD, RUSTAUTO_GDB_TARGET, and RUSTAUTO_FLASHER are set,
+    //    and before ELF flash validation (RAM-only ELF must still report the backend error).
+    for backend in ["renesas-iss", "qemu"] {
+        for elf in [&rh850_flash_elf, &rh850_ram_elf] {
+            let out = Command::new(bin)
+                .args(["--backend", backend, "--flash"])
+                .arg(elf)
+                .env("RUSTAUTO_FLASHER", "external")
+                .env("RUSTAUTO_FLASH_CMD", &canary_cmd)
+                .env("RUSTAUTO_GDB_TARGET", "localhost:2331")
+                .env("RUSTAUTO_GDB_BIN", &canary_bin)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("--flash is not supported") && stderr.contains(backend),
+                "expected simulator flash rejection for {backend} on {}, got:\n{stderr}",
+                elf.display()
+            );
+            assert!(
+                !stderr.contains("RAM-only"),
+                "expected backend guard before validate_elf_for_flash, got:\n{stderr}"
+            );
+            assert!(
+                !canary_file.exists(),
+                "flasher/GDB must never be invoked for --backend {backend} --flash"
+            );
+        }
+    }
+
+    // 2. TriCore ELF with --backend e2-gdb --flash or --backend renesas-iss --flash
+    //    fails fast with the RH850-only backend error before ELF flash validation.
+    for backend in ["e2-gdb", "renesas-iss"] {
+        let out = Command::new(bin)
+            .args(["--backend", backend, "--flash"])
+            .arg(&tricore_ram_elf)
+            .env("RUSTAUTO_E2_GDB_TARGET", "localhost:61234")
+            .env("RUSTAUTO_E2_SERVER_BIN", &canary_bin)
+            .env("RUSTAUTO_GDB_BIN", &canary_bin)
+            .env("RUSTAUTO_FLASH_CMD", &canary_cmd)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("only supported for RH850"),
+            "expected RH850-only backend error for TriCore + {backend} --flash, got:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("RAM-only"),
+            "expected architecture/backend guard before validate_elf_for_flash, got:\n{stderr}"
+        );
+        assert!(
+            !canary_file.exists(),
+            "no external process should spawn for TriCore + --backend {backend} --flash"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_e2_gdb_flash_uses_env_target_and_auto_spawns_and_reaps_server() {
+    use std::net::TcpListener;
+
+    let bin = env!("CARGO_BIN_EXE_rustauto-runner");
+    let td = PrivateTempDir::new("rustauto-runner-it-e2-flash").expect("failed to create temp dir");
+
+    let rh850_flash_elf = td.path().join("rh850_flash.elf");
+    fs::write(&rh850_flash_elf, build_valid_rh850_flash_elf()).unwrap();
+
+    let captured_script = td.path().join("e2_flash.gdb");
+    let mock_gdb = td.path().join("mock-gdb-e2-flash.sh");
+    write_exec_script(
+        &mock_gdb,
+        &format!(
+            "#!/bin/sh\n\
+             script=\"\"\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               if [ \"$1\" = \"-x\" ]; then\n\
+                 script=\"$2\"\n\
+                 shift 2\n\
+                 continue\n\
+               fi\n\
+               shift\n\
+             done\n\
+             cp \"$script\" \"{}\"\n\
+             if [ \"${{MOCK_FLASH_FAIL:-0}}\" = \"1\" ]; then\n\
+               echo 'Section .text, range 0x00000000 -- 0x00000002: MIS-MATCHED!'\n\
+               exit 0\n\
+             fi\n\
+             echo 'Loading section .text, size 0x2 lma 0x0'\n\
+             echo 'Section .text, range 0x00000000 -- 0x00000002: matched.'\n\
+             exit 0\n",
+            captured_script.display()
+        ),
+    );
+
+    let canary_file = td.path().join("ambient-flash-cmd-ran.txt");
+    let canary_flasher = td.path().join("canary-flasher.sh");
+    write_exec_script(
+        &canary_flasher,
+        &format!("#!/bin/sh\ntouch \"{}\"\nexit 0\n", canary_file.display()),
+    );
+
+    // 1. --backend e2-gdb --flash with RUSTAUTO_E2_GDB_TARGET connects to that target
+    //    without requiring RUSTAUTO_GDB_TARGET and is not overridden by ambient RUSTAUTO_FLASH_CMD.
+    let env_target_out = Command::new(bin)
+        .args(["--backend", "e2-gdb", "--flash", "--gdb-bin"])
+        .arg(&mock_gdb)
+        .arg(&rh850_flash_elf)
+        .env_remove("RUSTAUTO_GDB_TARGET")
+        .env_remove("RUSTAUTO_FLASHER")
+        .env("RUSTAUTO_E2_GDB_TARGET", "127.0.0.1:61239")
+        .env(
+            "RUSTAUTO_FLASH_CMD",
+            format!("{} {{elf}}", canary_flasher.display()),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        env_target_out.status.success(),
+        "expected e2-gdb --flash with RUSTAUTO_E2_GDB_TARGET to succeed; stderr:\n{}",
+        String::from_utf8_lossy(&env_target_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&env_target_out.stdout);
+    assert!(stdout.contains("target=127.0.0.1:61239"), "{stdout}");
+    assert!(stdout.contains(": verified"), "{stdout}");
+    assert!(
+        !canary_file.exists(),
+        "ambient RUSTAUTO_FLASH_CMD must not run"
+    );
+    let script = fs::read_to_string(&captured_script).unwrap();
+    assert!(script.contains("target remote 127.0.0.1:61239"), "{script}");
+    assert!(script.contains("\nload\n"), "{script}");
+    assert!(script.contains("\ncompare-sections\n"), "{script}");
+
+    // 2. --backend e2-gdb --flash with RUSTAUTO_E2_SERVER_BIN auto-spawns the server,
+    //    flashes and verifies the RH850 ELF, and terminates the server process.
+    let mock_e2_server = td.path().join("mock-e2-server.py");
+    let pid_file = td.path().join("e2-server.pid");
+    write_exec_script(
+        &mock_e2_server,
+        r#"#!/usr/bin/env python3
+import os, socket, sys, time
+
+args = sys.argv[1:]
+port = int(args[args.index("-p") + 1])
+with open(os.environ["MOCK_E2_PID_FILE"], "w", encoding="utf-8") as f:
+    f.write(str(os.getpid()))
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port))
+srv.listen(4)
+while True:
+    try:
+        conn, _ = srv.accept()
+        conn.close()
+    except OSError:
+        time.sleep(0.05)
+"#,
+    );
+
+    let free_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+
+    let spawn_ok = Command::new(bin)
+        .args([
+            "--backend",
+            "e2-gdb",
+            "--flash",
+            "--gdb",
+            &free_port.to_string(),
+            "--gdb-bin",
+        ])
+        .arg(&mock_gdb)
+        .arg(&rh850_flash_elf)
+        .env_remove("RUSTAUTO_GDB_TARGET")
+        .env_remove("RUSTAUTO_E2_GDB_TARGET")
+        .env_remove("RUSTAUTO_FLASHER")
+        .env("RUSTAUTO_E2_SERVER_BIN", &mock_e2_server)
+        .env("MOCK_E2_PID_FILE", &pid_file)
+        .output()
+        .unwrap();
+    assert!(
+        spawn_ok.status.success(),
+        "expected e2-gdb --flash auto-spawn to succeed; stderr:\n{}",
+        String::from_utf8_lossy(&spawn_ok.stderr)
+    );
+    let spawn_stdout = String::from_utf8_lossy(&spawn_ok.stdout);
+    assert!(
+        spawn_stdout.contains(&format!("target=localhost:{free_port}")),
+        "{spawn_stdout}"
+    );
+    assert!(spawn_stdout.contains(": verified"), "{spawn_stdout}");
+    let spawned_pid: u32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        wait_for_pid_exit(spawned_pid),
+        "auto-spawned E2 server (pid {spawned_pid}) was not terminated after flash success"
+    );
+
+    // 3. Auto-spawned E2 server is also terminated and reaped on flash verification failure.
+    let _ = fs::remove_file(&pid_file);
+    let fail_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let spawn_fail = Command::new(bin)
+        .args([
+            "--backend",
+            "e2-gdb",
+            "--flash",
+            "--gdb",
+            &fail_port.to_string(),
+            "--gdb-bin",
+        ])
+        .arg(&mock_gdb)
+        .arg(&rh850_flash_elf)
+        .env_remove("RUSTAUTO_GDB_TARGET")
+        .env_remove("RUSTAUTO_E2_GDB_TARGET")
+        .env_remove("RUSTAUTO_FLASHER")
+        .env("RUSTAUTO_E2_SERVER_BIN", &mock_e2_server)
+        .env("MOCK_E2_PID_FILE", &pid_file)
+        .env("MOCK_FLASH_FAIL", "1")
+        .output()
+        .unwrap();
+    assert_eq!(spawn_fail.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&spawn_fail.stderr).contains("MIS-MATCHED!"),
+        "{}",
+        String::from_utf8_lossy(&spawn_fail.stderr)
+    );
+    let fail_pid: u32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        wait_for_pid_exit(fail_pid),
+        "auto-spawned E2 server (pid {fail_pid}) was not terminated after flash failure"
     );
 }

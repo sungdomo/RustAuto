@@ -17,6 +17,10 @@ fn patch_volatile_imports(src: &str) -> String {
         "use core::ptr::{read_volatile, write_volatile};",
         "use crate::mock_mmio::{read_volatile, write_volatile};",
     )
+    .replace(
+        "use core::ptr::write_volatile;",
+        "use crate::mock_mmio::write_volatile;",
+    )
 }
 
 #[test]
@@ -30,6 +34,10 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
         .expect("read tricore clock.rs");
     let tc_mtu = fs::read_to_string(root.join("crates/rustauto-tricore/src/mtu.rs"))
         .expect("read tricore mtu.rs");
+    let tc_smu = fs::read_to_string(root.join("crates/rustauto-tricore/src/smu.rs"))
+        .expect("read tricore smu.rs");
+    let tc_watchdog = fs::read_to_string(root.join("crates/rustauto-tricore/src/watchdog.rs"))
+        .expect("read tricore watchdog.rs");
     let tc_bringup = fs::read_to_string(root.join("crates/rustauto-tricore/src/bringup.rs"))
         .expect("read tricore bringup.rs");
 
@@ -38,13 +46,15 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
     let rh_bringup = fs::read_to_string(root.join("crates/rustauto-rh850/src/bringup.rs"))
         .expect("read rh850 bringup.rs");
 
-    // 1. Verify TriCore endinit + clock + bringup compile cleanly under #![no_std]
-    //    and #![deny(missing_docs)] / #![deny(clippy::missing_safety_doc)].
+    // 1. Verify TriCore endinit + clock + mtu + smu + watchdog + bringup compile cleanly under
+    //    #![no_std] and #![deny(missing_docs)] / #![deny(clippy::missing_safety_doc)].
     {
         let tmp = PrivateTempDir::new("rustauto_tc_guards_nostd").expect("create temp dir");
         fs::write(tmp.path().join("endinit.rs"), &tc_endinit).expect("write endinit.rs");
         fs::write(tmp.path().join("clock.rs"), &tc_clock).expect("write clock.rs");
         fs::write(tmp.path().join("mtu.rs"), &tc_mtu).expect("write mtu.rs");
+        fs::write(tmp.path().join("smu.rs"), &tc_smu).expect("write smu.rs");
+        fs::write(tmp.path().join("watchdog.rs"), &tc_watchdog).expect("write watchdog.rs");
         fs::write(tmp.path().join("bringup.rs"), &tc_bringup).expect("write bringup.rs");
         let lib_rs = tmp.path().join("lib.rs");
         fs::write(
@@ -52,7 +62,14 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
             "#![no_std]\n\
              #![deny(missing_docs)]\n\
              #![deny(clippy::missing_safety_doc)]\n\
-             //! Host compile harness for TriCore endinit, clock, mtu, and bringup.\n\
+             //! Host compile harness for TriCore endinit, clock, mtu, smu, watchdog, and bringup.\n\
+             /// Mock CSFR offsets.\n\
+             pub mod csfr { /// Core ID.\n pub const CORE_ID: u16 = 0xFE1C; }\n\
+             /// Mock mfcr.\n\
+             ///\n\
+             /// # Safety\n\
+             /// Host stub.\n\
+             #[inline(always)] pub unsafe fn mfcr<const ADDR: u16>() -> u32 { 0 }\n\
              /// Mock dsync.\n\
              #[inline(always)] pub fn dsync() {}\n\
              /// Mock isync.\n\
@@ -60,6 +77,8 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
              pub mod clock;\n\
              pub mod endinit;\n\
              pub mod mtu;\n\
+             pub mod smu;\n\
+             pub mod watchdog;\n\
              pub mod bringup;\n",
         )
         .expect("write tc lib.rs");
@@ -140,6 +159,8 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
                 &check_rs,
                 format!(
                     "#![no_std]\n\
+                     pub mod csfr {{ pub const CORE_ID: u16 = 0xFE1C; }}\n\
+                     pub unsafe fn mfcr<const ADDR: u16>() -> u32 {{ 0 }}\n\
                      pub fn dsync() {{}}\n\
                      pub fn isync() {{}}\n\
                      pub mod endinit;\n\
@@ -285,12 +306,27 @@ fn tricore_guards_polling_and_clock_timeout_host_runtime() {
         &fs::read_to_string(root.join("crates/rustauto-tricore/src/clock.rs"))
             .expect("read tricore clock.rs"),
     );
+    let tc_mtu = patch_volatile_imports(
+        &fs::read_to_string(root.join("crates/rustauto-tricore/src/mtu.rs"))
+            .expect("read tricore mtu.rs"),
+    );
+    let tc_smu = patch_volatile_imports(
+        &fs::read_to_string(root.join("crates/rustauto-tricore/src/smu.rs"))
+            .expect("read tricore smu.rs"),
+    );
+    let tc_watchdog = patch_volatile_imports(
+        &fs::read_to_string(root.join("crates/rustauto-tricore/src/watchdog.rs"))
+            .expect("read tricore watchdog.rs"),
+    );
     let tc_bringup = fs::read_to_string(root.join("crates/rustauto-tricore/src/bringup.rs"))
         .expect("read tricore bringup.rs");
 
     let tmp = PrivateTempDir::new("rustauto_tc_guards_runtime").expect("create temp dir");
     fs::write(tmp.path().join("endinit.rs"), tc_endinit).expect("write endinit.rs");
     fs::write(tmp.path().join("clock.rs"), tc_clock).expect("write clock.rs");
+    fs::write(tmp.path().join("mtu.rs"), tc_mtu).expect("write mtu.rs");
+    fs::write(tmp.path().join("smu.rs"), tc_smu).expect("write smu.rs");
+    fs::write(tmp.path().join("watchdog.rs"), tc_watchdog).expect("write watchdog.rs");
     fs::write(tmp.path().join("bringup.rs"), tc_bringup).expect("write bringup.rs");
 
     let main_rs = tmp.path().join("main.rs");
@@ -301,17 +337,28 @@ fn tricore_guards_polling_and_clock_timeout_host_runtime() {
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-pub fn dsync() {}
-pub fn isync() {}
-pub mod mtu {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum MtuError {
-        InvalidSshIndex,
-        ClockEnableTimeout,
-        MbistTimeout,
-        MbistFault(u16),
+pub mod csfr {
+    pub const CORE_ID: u16 = 0xFE1C;
+}
+
+thread_local! {
+    static MOCK_CORE_ID: RefCell<u32> = const { RefCell::new(0) };
+}
+
+fn set_mock_core_id(core_id: u32) {
+    MOCK_CORE_ID.with(|c| *c.borrow_mut() = core_id);
+}
+
+pub unsafe fn mfcr<const ADDR: u16>() -> u32 {
+    if ADDR == csfr::CORE_ID {
+        MOCK_CORE_ID.with(|c| *c.borrow())
+    } else {
+        0
     }
 }
+
+pub fn dsync() {}
+pub fn isync() {}
 
 mod mock_mmio {
     use super::*;
@@ -319,6 +366,7 @@ mod mock_mmio {
     #[derive(Default)]
     pub struct MockBank {
         pub regs: BTreeMap<usize, u32>,
+        pub regs16: BTreeMap<usize, u16>,
         pub writes: BTreeMap<usize, Vec<u32>>,
         pub reads: BTreeMap<usize, u32>,
         /// If set for an address, writes are recorded but do not update the stored value.
@@ -338,6 +386,12 @@ mod mock_mmio {
     pub fn set(addr: usize, val: u32) {
         BANK.with(|b| {
             b.borrow_mut().regs.insert(addr, val);
+        });
+    }
+
+    pub fn set16(addr: usize, val: u16) {
+        BANK.with(|b| {
+            b.borrow_mut().regs16.insert(addr, val);
         });
     }
 
@@ -369,39 +423,67 @@ mod mock_mmio {
         BANK.with(|b| b.borrow().writes.get(&addr).map_or(0, Vec::len))
     }
 
-    pub unsafe fn read_volatile(ptr: *const u32) -> u32 {
-        let addr = ptr as usize;
-        BANK.with(|b| {
-            let mut bank = b.borrow_mut();
-            let count = bank.reads.entry(addr).or_insert(0);
-            *count += 1;
-            let cur_count = *count;
-            if let Some(&(threshold, new_val)) = bank.clear_after_reads.get(&addr) {
-                if cur_count > threshold {
-                    bank.regs.insert(addr, new_val);
-                }
-            }
-            if let Some(&v) = bank.frozen_addrs.get(&addr) {
-                return v;
-            }
-            *bank.regs.get(&addr).unwrap_or(&0)
-        })
+    pub trait MmioWord: Copy {
+        fn read_addr(addr: usize) -> Self;
+        fn write_addr(addr: usize, val: Self);
     }
 
-    pub unsafe fn write_volatile(ptr: *mut u32, val: u32) {
-        let addr = ptr as usize;
-        BANK.with(|b| {
-            let mut bank = b.borrow_mut();
-            bank.writes.entry(addr).or_default().push(val);
-            if !bank.frozen_addrs.contains_key(&addr) {
-                bank.regs.insert(addr, val);
-            }
-        });
+    impl MmioWord for u32 {
+        fn read_addr(addr: usize) -> Self {
+            BANK.with(|b| {
+                let mut bank = b.borrow_mut();
+                let count = bank.reads.entry(addr).or_insert(0);
+                *count += 1;
+                let cur_count = *count;
+                if let Some(&(threshold, new_val)) = bank.clear_after_reads.get(&addr) {
+                    if cur_count > threshold {
+                        bank.regs.insert(addr, new_val);
+                    }
+                }
+                if let Some(&v) = bank.frozen_addrs.get(&addr) {
+                    return v;
+                }
+                *bank.regs.get(&addr).unwrap_or(&0)
+            })
+        }
+
+        fn write_addr(addr: usize, val: Self) {
+            BANK.with(|b| {
+                let mut bank = b.borrow_mut();
+                bank.writes.entry(addr).or_default().push(val);
+                if !bank.frozen_addrs.contains_key(&addr) {
+                    bank.regs.insert(addr, val);
+                }
+            });
+        }
+    }
+
+    impl MmioWord for u16 {
+        fn read_addr(addr: usize) -> Self {
+            BANK.with(|b| *b.borrow().regs16.get(&addr).unwrap_or(&0))
+        }
+
+        fn write_addr(addr: usize, val: Self) {
+            BANK.with(|b| {
+                b.borrow_mut().regs16.insert(addr, val);
+            });
+        }
+    }
+
+    pub unsafe fn read_volatile<T: MmioWord>(ptr: *const T) -> T {
+        T::read_addr(ptr as usize)
+    }
+
+    pub unsafe fn write_volatile<T: MmioWord>(ptr: *mut T, val: T) {
+        T::write_addr(ptr as usize, val);
     }
 }
 
 pub mod clock;
 pub mod endinit;
+pub mod mtu;
+pub mod smu;
+pub mod watchdog;
 mod bringup;
 
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -415,9 +497,11 @@ pub extern "C" fn _rustauto_clock_init_failed(error_code: u32) {
 }
 
 fn main() {
+    #[allow(deprecated)]
     use endinit::tc3xx::{
         self, CpuEndinitGuard, DEFAULT_TIMEOUT_LOOPS, EndinitError, SCU_WDTSCON0,
-        SafetyEndinitGuard, WDTCON0_ENDINIT_MASK, cpu_wdtcon0_addr, try_write_endinit,
+        SafetyEndinitGuard, WDTCON0_ENDINIT_MASK, cpu_wdtcon0_addr, current_cpu_id,
+        try_with_cpu_endinit_unlocked, try_with_safety_endinit_unlocked, try_write_endinit,
         with_cpu_endinit_unlocked, with_safety_endinit_unlocked, write_endinit,
     };
     #[allow(deprecated)]
@@ -437,6 +521,7 @@ fn main() {
     mock_mmio::reset();
     mock_mmio::set(cpu0_addr, WDTCON0_ENDINIT_MASK);
     let val = unsafe {
+        #[allow(deprecated)]
         with_cpu_endinit_unlocked(0, || {
             assert_eq!(mock_mmio::get(cpu0_addr) & WDTCON0_ENDINIT_MASK, 0);
             77u32
@@ -446,6 +531,7 @@ fn main() {
     assert_eq!(mock_mmio::get(cpu0_addr) & WDTCON0_ENDINIT_MASK, 1);
 
     let res = std::panic::catch_unwind(|| unsafe {
+        #[allow(deprecated)]
         with_cpu_endinit_unlocked(0, || {
             assert_eq!(mock_mmio::get(cpu0_addr) & WDTCON0_ENDINIT_MASK, 0);
             panic!("cpu endinit unwind");
@@ -474,6 +560,7 @@ fn main() {
     mock_mmio::reset();
     mock_mmio::set(SCU_WDTSCON0, WDTCON0_ENDINIT_MASK);
     let res = std::panic::catch_unwind(|| unsafe {
+        #[allow(deprecated)]
         with_safety_endinit_unlocked(|| {
             assert_eq!(mock_mmio::get(SCU_WDTSCON0) & WDTCON0_ENDINIT_MASK, 0);
             panic!("safety endinit unwind");
@@ -683,6 +770,147 @@ fn main() {
     CLOCK_FAIL_CALLS.store(0, Ordering::SeqCst);
     unsafe { bringup::_rustauto_clock_init() };
     assert_eq!(CLOCK_FAIL_CALLS.load(Ordering::SeqCst), 0);
+
+    // 6b. TC3xx fallible ENDINIT helpers + current_cpu_id + ProtectionDenied propagation.
+    for core in 0u32..=5 {
+        set_mock_core_id(core);
+        assert_eq!(unsafe { current_cpu_id() }, core as u8);
+    }
+    set_mock_core_id(7);
+    assert_eq!(unsafe { current_cpu_id() }, 0);
+    set_mock_core_id(0);
+
+    // try_with_cpu_endinit_unlocked / try_with_safety_endinit_unlocked return Timeout without running closure.
+    mock_mmio::reset();
+    mock_mmio::freeze(cpu_wdtcon0_addr(2), WDTCON0_ENDINIT_MASK);
+    let mut ran = false;
+    assert_eq!(
+        unsafe {
+            try_with_cpu_endinit_unlocked(2, || {
+                ran = true;
+            })
+        },
+        Err(EndinitError::Timeout)
+    );
+    assert!(!ran);
+
+    mock_mmio::reset();
+    mock_mmio::freeze(SCU_WDTSCON0, WDTCON0_ENDINIT_MASK);
+    let mut ran_safety = false;
+    assert_eq!(
+        unsafe {
+            try_with_safety_endinit_unlocked(|| {
+                ran_safety = true;
+            })
+        },
+        Err(EndinitError::Timeout)
+    );
+    assert!(!ran_safety);
+
+    // TC3xx SMU returns ProtectionDenied when Safety ENDINIT times out.
+    assert_eq!(
+        unsafe { smu::tc3xx::unlock_config() },
+        Err(smu::SmuError::ProtectionDenied)
+    );
+    assert_eq!(
+        unsafe { smu::tc3xx::lock_config() },
+        Err(smu::SmuError::ProtectionDenied)
+    );
+    assert_eq!(
+        unsafe { smu::tc3xx::clear_alarm(smu::AlarmId::new(0, 1)) },
+        Err(smu::SmuError::ProtectionDenied)
+    );
+    assert_eq!(
+        unsafe {
+            smu::tc3xx::configure_alarm_reaction(
+                smu::AlarmId::new(0, 1),
+                smu::AlarmReaction::Nmi,
+            )
+        },
+        Err(smu::SmuError::ProtectionDenied)
+    );
+
+    // TC3xx MTU returns ProtectionDenied when CPU/Safety ENDINIT times out.
+    mock_mmio::reset();
+    set_mock_core_id(3);
+    mock_mmio::freeze(cpu_wdtcon0_addr(3), WDTCON0_ENDINIT_MASK);
+    assert_eq!(
+        unsafe { mtu::tc3xx::enable_mtu_clock(5) },
+        Err(mtu::MtuError::ProtectionDenied)
+    );
+    assert_eq!(mock_mmio::write_count(mtu::tc3xx::MTU_CLC), 0);
+    assert_eq!(mock_mmio::write_count(cpu_wdtcon0_addr(0)), 0);
+
+    mock_mmio::reset();
+    mock_mmio::freeze(SCU_WDTSCON0, WDTCON0_ENDINIT_MASK);
+    assert_eq!(
+        unsafe { mtu::tc3xx::init_sram_ecc(mtu::tc3xx::ssh::CPU0_PSPR, 5) },
+        Err(mtu::MtuError::ProtectionDenied)
+    );
+    assert_eq!(
+        unsafe { mtu::tc3xx::run_mbist(mtu::tc3xx::ssh::CPU0_PSPR, 1, 0, 5) },
+        Err(mtu::MtuError::ProtectionDenied)
+    );
+
+    // TC3xx mtu::tc3xx::enable_mtu_clock unlocks active core's WDTCPUxCON0 (CPU0..CPU5), not hardcoded CPU0.
+    for core in 0u8..=5 {
+        mock_mmio::reset();
+        set_mock_core_id(u32::from(core));
+        mock_mmio::set(cpu_wdtcon0_addr(core), WDTCON0_ENDINIT_MASK);
+        mock_mmio::set(mtu::tc3xx::MTU_CLC, 0);
+        assert_eq!(unsafe { mtu::tc3xx::enable_mtu_clock(5) }, Ok(()));
+        assert!(
+            mock_mmio::write_count(cpu_wdtcon0_addr(core)) >= 4,
+            "expected unlock+lock writes to WDTCPU{core}CON0"
+        );
+        if core != 0 {
+            assert_eq!(
+                mock_mmio::write_count(cpu_wdtcon0_addr(0)),
+                0,
+                "enable_mtu_clock on CPU{core} must not touch WDTCPU0CON0"
+            );
+        }
+    }
+    set_mock_core_id(0);
+
+    // TC3xx Clock + bringup return ProtectionDenied when Safety ENDINIT times out.
+    mock_mmio::reset();
+    mock_mmio::freeze(SCU_WDTSCON0, WDTCON0_ENDINIT_MASK);
+    assert_eq!(
+        unsafe { configure_sys_pll(&cfg) },
+        Err(ClockError::ProtectionDenied)
+    );
+    CLOCK_FAIL_CODE.store(0, Ordering::SeqCst);
+    CLOCK_FAIL_CALLS.store(0, Ordering::SeqCst);
+    unsafe { bringup::_rustauto_clock_init() };
+    assert_eq!(CLOCK_FAIL_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        CLOCK_FAIL_CODE.load(Ordering::SeqCst),
+        ClockError::ProtectionDenied.code()
+    );
+    assert_eq!(
+        bringup::clock_init_status(),
+        bringup::ClockInitStatus::ProtectionDenied
+    );
+
+    // TC3xx Watchdog returns ProtectionDenied when CPU/Safety ENDINIT times out.
+    mock_mmio::reset();
+    mock_mmio::freeze(cpu_wdtcon0_addr(1), WDTCON0_ENDINIT_MASK);
+    assert_eq!(
+        unsafe { watchdog::tc3xx::disable_cpu_watchdog(1) },
+        Err(watchdog::WatchdogError::ProtectionDenied)
+    );
+    mock_mmio::reset();
+    mock_mmio::freeze(SCU_WDTSCON0, WDTCON0_ENDINIT_MASK);
+    assert_eq!(
+        unsafe { watchdog::tc3xx::disable_safety_watchdog() },
+        Err(watchdog::WatchdogError::ProtectionDenied)
+    );
+    mock_mmio::set(cpu_wdtcon0_addr(0), WDTCON0_ENDINIT_MASK);
+    assert_eq!(
+        unsafe { watchdog::tc3xx::disable_all_for_bringup() },
+        Err(watchdog::WatchdogError::ProtectionDenied)
+    );
 }
 "#,
     )
@@ -715,16 +943,24 @@ fn main() {
         String::from_utf8_lossy(&run.stderr)
     );
 
-    // 7. Also verify the TC4xx (target_feature = "tc18") branch of _rustauto_clock_init.
+    // 7. Also verify the TC4xx (target_feature = "tc18") branch of _rustauto_clock_init
+    //    and ProtectionDenied propagation across TC4xx smu, mtu, clock, and watchdog.
     let tc4_tmp = PrivateTempDir::new("rustauto_tc4_guards_runtime").expect("create temp dir");
     let tc4_endinit =
         fs::read_to_string(tmp.path().join("endinit.rs")).expect("read patched endinit");
     let tc4_clock = fs::read_to_string(tmp.path().join("clock.rs")).expect("read patched clock");
+    let tc4_mtu = fs::read_to_string(tmp.path().join("mtu.rs")).expect("read patched mtu");
+    let tc4_smu = fs::read_to_string(tmp.path().join("smu.rs")).expect("read patched smu");
+    let tc4_watchdog =
+        fs::read_to_string(tmp.path().join("watchdog.rs")).expect("read patched watchdog");
     let tc4_bringup = fs::read_to_string(tmp.path().join("bringup.rs"))
         .expect("read bringup")
         .replace("target_feature = \"tc18\"", "feature = \"mock-tc18\"");
     fs::write(tc4_tmp.path().join("endinit.rs"), tc4_endinit).expect("write tc4 endinit.rs");
     fs::write(tc4_tmp.path().join("clock.rs"), tc4_clock).expect("write tc4 clock.rs");
+    fs::write(tc4_tmp.path().join("mtu.rs"), tc4_mtu).expect("write tc4 mtu.rs");
+    fs::write(tc4_tmp.path().join("smu.rs"), tc4_smu).expect("write tc4 smu.rs");
+    fs::write(tc4_tmp.path().join("watchdog.rs"), tc4_watchdog).expect("write tc4 watchdog.rs");
     fs::write(tc4_tmp.path().join("bringup.rs"), tc4_bringup).expect("write tc4 bringup.rs");
 
     let tc4_main = tc4_tmp.path().join("tc4_main.rs");
@@ -736,50 +972,107 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+pub mod csfr {
+    pub const CORE_ID: u16 = 0xFE1C;
+}
+
+pub unsafe fn mfcr<const ADDR: u16>() -> u32 {
+    0
+}
+
 pub fn dsync() {}
 pub fn isync() {}
-pub mod mtu {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum MtuError {
-        InvalidSshIndex,
-        ClockEnableTimeout,
-        MbistTimeout,
-        MbistFault(u16),
-    }
-}
 
 mod mock_mmio {
     use super::*;
 
+    #[derive(Default)]
+    pub struct MockBank {
+        pub regs: BTreeMap<usize, u32>,
+        pub regs16: BTreeMap<usize, u16>,
+        pub writes: BTreeMap<usize, Vec<u32>>,
+        pub frozen_addrs: BTreeMap<usize, u32>,
+    }
+
     thread_local! {
-        pub static REGS: RefCell<BTreeMap<usize, u32>> = const { RefCell::new(BTreeMap::new()) };
+        pub static BANK: RefCell<MockBank> = RefCell::new(MockBank::default());
     }
 
     pub fn reset() {
-        REGS.with(|r| r.borrow_mut().clear());
+        BANK.with(|b| *b.borrow_mut() = MockBank::default());
     }
 
     pub fn set(addr: usize, val: u32) {
-        REGS.with(|r| {
-            r.borrow_mut().insert(addr, val);
+        BANK.with(|b| {
+            b.borrow_mut().regs.insert(addr, val);
         });
     }
 
-    pub unsafe fn read_volatile(ptr: *const u32) -> u32 {
-        let addr = ptr as usize;
-        REGS.with(|r| *r.borrow().get(&addr).unwrap_or(&0))
+    pub fn freeze(addr: usize, val: u32) {
+        BANK.with(|b| {
+            let mut bank = b.borrow_mut();
+            bank.regs.insert(addr, val);
+            bank.frozen_addrs.insert(addr, val);
+        });
     }
 
-    pub unsafe fn write_volatile(ptr: *mut u32, val: u32) {
-        let addr = ptr as usize;
-        REGS.with(|r| {
-            r.borrow_mut().insert(addr, val);
-        });
+    pub fn write_count(addr: usize) -> usize {
+        BANK.with(|b| b.borrow().writes.get(&addr).map_or(0, Vec::len))
+    }
+
+    pub trait MmioWord: Copy {
+        fn read_addr(addr: usize) -> Self;
+        fn write_addr(addr: usize, val: Self);
+    }
+
+    impl MmioWord for u32 {
+        fn read_addr(addr: usize) -> Self {
+            BANK.with(|b| {
+                let bank = b.borrow();
+                if let Some(&v) = bank.frozen_addrs.get(&addr) {
+                    return v;
+                }
+                *bank.regs.get(&addr).unwrap_or(&0)
+            })
+        }
+
+        fn write_addr(addr: usize, val: Self) {
+            BANK.with(|b| {
+                let mut bank = b.borrow_mut();
+                bank.writes.entry(addr).or_default().push(val);
+                if !bank.frozen_addrs.contains_key(&addr) {
+                    bank.regs.insert(addr, val);
+                }
+            });
+        }
+    }
+
+    impl MmioWord for u16 {
+        fn read_addr(addr: usize) -> Self {
+            BANK.with(|b| *b.borrow().regs16.get(&addr).unwrap_or(&0))
+        }
+
+        fn write_addr(addr: usize, val: Self) {
+            BANK.with(|b| {
+                b.borrow_mut().regs16.insert(addr, val);
+            });
+        }
+    }
+
+    pub unsafe fn read_volatile<T: MmioWord>(ptr: *const T) -> T {
+        T::read_addr(ptr as usize)
+    }
+
+    pub unsafe fn write_volatile<T: MmioWord>(ptr: *mut T, val: T) {
+        T::write_addr(ptr as usize, val);
     }
 }
 
 pub mod clock;
 pub mod endinit;
+pub mod mtu;
+pub mod smu;
+pub mod watchdog;
 mod bringup;
 
 static CLOCK_FAIL_CODE: AtomicU32 = AtomicU32::new(0);
@@ -829,6 +1122,99 @@ fn main() {
         unsafe { clock::tc4xx::configure_sys_pll(&bad_ecc) },
         Err(ClockError::InvalidDivider)
     );
+
+    // Denied PROT transitions (RunLock) return ProtectionDenied across TC4xx clock, smu, mtu, and watchdog.
+    use endinit::tc4xx::{ProtState, SMM_PROTSE, WTU_PROTSE};
+
+    // TC4xx Clock + bringup
+    mock_mmio::reset();
+    mock_mmio::freeze(SMM_PROTSE, ProtState::RunLock as u32);
+    assert_eq!(
+        unsafe { clock::tc4xx::configure_sys_pll(&clock::tc4xx::DEFAULT_400MHZ_FROM_25MHZ) },
+        Err(ClockError::ProtectionDenied)
+    );
+    assert_eq!(mock_mmio::write_count(clock::tc4xx::FLASH0_FCON), 0);
+    CLOCK_FAIL_CODE.store(0, Ordering::SeqCst);
+    CLOCK_FAIL_CALLS.store(0, Ordering::SeqCst);
+    unsafe { bringup::_rustauto_clock_init() };
+    assert_eq!(CLOCK_FAIL_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        CLOCK_FAIL_CODE.load(Ordering::SeqCst),
+        ClockError::ProtectionDenied.code()
+    );
+    assert_eq!(
+        bringup::clock_init_status(),
+        bringup::ClockInitStatus::ProtectionDenied
+    );
+
+    // TC4xx SMU
+    mock_mmio::reset();
+    mock_mmio::freeze(smu::tc4xx::SMU_PROTSE, ProtState::RunLock as u32);
+    assert_eq!(
+        unsafe { smu::tc4xx::unlock_config() },
+        Err(smu::SmuError::ProtectionDenied)
+    );
+    assert_eq!(
+        unsafe { smu::tc4xx::lock_config() },
+        Err(smu::SmuError::ProtectionDenied)
+    );
+    assert_eq!(
+        unsafe { smu::tc4xx::clear_alarm(smu::AlarmId::new(0, 1)) },
+        Err(smu::SmuError::ProtectionDenied)
+    );
+    assert_eq!(
+        unsafe {
+            smu::tc4xx::configure_alarm_reaction(
+                smu::AlarmId::new(0, 1),
+                smu::AlarmReaction::Reset,
+            )
+        },
+        Err(smu::SmuError::ProtectionDenied)
+    );
+    assert_eq!(mock_mmio::write_count(smu::tc4xx::SMU_KEYS), 0);
+
+    // TC4xx MTU
+    mock_mmio::reset();
+    mock_mmio::freeze(mtu::tc4xx::MTU_PROTSE, ProtState::RunLock as u32);
+    assert_eq!(
+        unsafe { mtu::tc4xx::enable_mtu_clock(5) },
+        Err(mtu::MtuError::ProtectionDenied)
+    );
+    assert_eq!(mock_mmio::write_count(mtu::tc4xx::MTU_CLC), 0);
+    assert_eq!(
+        unsafe { mtu::tc4xx::init_sram_ecc(mtu::tc4xx::ssh::CPU0_PSPR, 5) },
+        Err(mtu::MtuError::ProtectionDenied)
+    );
+    assert_eq!(
+        unsafe { mtu::tc4xx::run_mbist(mtu::tc4xx::ssh::CPU0_PSPR, 1, 0, 5) },
+        Err(mtu::MtuError::ProtectionDenied)
+    );
+
+    // TC4xx Watchdog
+    mock_mmio::reset();
+    mock_mmio::freeze(WTU_PROTSE, ProtState::RunLock as u32);
+    assert_eq!(
+        unsafe { watchdog::tc4xx::disable_cpu_watchdog(0) },
+        Err(watchdog::WatchdogError::ProtectionDenied)
+    );
+    assert_eq!(
+        unsafe { watchdog::tc4xx::disable_security_watchdog() },
+        Err(watchdog::WatchdogError::ProtectionDenied)
+    );
+    assert_eq!(
+        unsafe { watchdog::tc4xx::disable_all_for_bringup() },
+        Err(watchdog::WatchdogError::ProtectionDenied)
+    );
+    assert_eq!(
+        unsafe { watchdog::tc4xx::service_cpu_watchdog(0, 0x1234) },
+        Err(watchdog::WatchdogError::ProtectionDenied)
+    );
+    assert_eq!(
+        unsafe { watchdog::tc4xx::service_security_watchdog(0x1234) },
+        Err(watchdog::WatchdogError::ProtectionDenied)
+    );
+    assert_eq!(mock_mmio::write_count(watchdog::tc4xx::WTU_WDTCPU0_CON1), 0);
+    assert_eq!(mock_mmio::write_count(watchdog::tc4xx::WTU_WDTSEC_CON1), 0);
 }
 "#,
     )
@@ -1104,6 +1490,23 @@ fn bsp_startups_and_bringup_wire_clock_init_failed_hook() {
         assert!(
             !src.contains("let _ ="),
             "{rel} must not silently discard ClockError with `let _ =`"
+        );
+    }
+
+    for rel in [
+        "crates/rustauto-tricore/src/smu.rs",
+        "crates/rustauto-tricore/src/mtu.rs",
+        "crates/rustauto-tricore/src/clock.rs",
+        "crates/rustauto-tricore/src/watchdog.rs",
+    ] {
+        let src = fs::read_to_string(root.join(rel)).expect("read tricore safety driver");
+        assert!(
+            !src.contains("::with_prot_config"),
+            "{rel} must use try_with_prot_config instead of deprecated with_prot_config"
+        );
+        assert!(
+            !src.contains("allow(deprecated)"),
+            "{rel} must not suppress deprecation warnings"
         );
     }
 }

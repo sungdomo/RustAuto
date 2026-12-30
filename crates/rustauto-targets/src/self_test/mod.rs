@@ -2,11 +2,11 @@ use crate::ValidationProfile;
 use crate::catalog::TARGET_CATALOG;
 use crate::json::{JsonValue, parse_json};
 use crate::sha256::sha256_file_nofollow;
-use crate::temp_fs::{PrivateTempDir, write_private_file};
+use crate::temp_fs::{PrivateTempDir, write_atomic_file, write_private_file};
 use crate::toolchain::{
     ToolchainDiscoveryContext, ToolchainDiscoveryError, discover_toolchain_root_with_env,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -788,6 +788,18 @@ pub fn verify_manifest_file(base_dir: &Path, manifest_path: &Path) -> Result<usi
 /// (excluding any top-level or nested `MANIFEST.sha256` file and skipping symlinks), sorted
 /// in byte (`LC_ALL=C`) order with `<sha256>  ./<rel_path>\n` lines.
 pub fn generate_manifest_file(base_dir: &Path, out_manifest: &Path) -> Result<usize, String> {
+    generate_manifest_file_with_precomputed(base_dir, out_manifest, None)
+}
+
+/// Shared `MANIFEST.sha256` builder that optionally reuses precomputed lowercase hex digests
+/// for files whose relative path starts with `prefix` (for example, `"toolchain/"`).
+/// Files not present in the precomputed map are hashed in parallel via `sha256_file_nofollow`,
+/// and the final manifest is written atomically via `write_atomic_file`.
+pub(crate) fn generate_manifest_file_with_precomputed(
+    base_dir: &Path,
+    out_manifest: &Path,
+    precomputed: Option<(&str, &HashMap<String, String>)>,
+) -> Result<usize, String> {
     let mut rel_files: Vec<(String, PathBuf)> = Vec::new();
     collect_regular_files_for_manifest(base_dir, base_dir, &mut rel_files)?;
     if rel_files.is_empty() {
@@ -798,112 +810,77 @@ pub fn generate_manifest_file(base_dir: &Path, out_manifest: &Path) -> Result<us
     }
     rel_files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
 
-    let max_workers = thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .min(rel_files.len());
+    let mut digests: Vec<Option<String>> = Vec::with_capacity(rel_files.len());
+    let mut to_hash: Vec<(usize, &Path)> = Vec::new();
 
-    struct HashedManifestEntry {
-        idx: usize,
-        digest: String,
-        rel: String,
+    for (idx, (rel, full)) in rel_files.iter().enumerate() {
+        if let Some((prefix, precomputed_map)) = precomputed
+            && let Some(stripped) = rel.strip_prefix(prefix)
+            && let Some(digest) = precomputed_map.get(stripped)
+        {
+            digests.push(Some(digest.clone()));
+            continue;
+        }
+        digests.push(None);
+        to_hash.push((idx, full.as_path()));
     }
 
-    let mut hashed: Vec<HashedManifestEntry> = if max_workers <= 1 {
-        let mut out = Vec::with_capacity(rel_files.len());
-        for (idx, (rel, full)) in rel_files.iter().enumerate() {
-            let digest = sha256_file_nofollow(full)
-                .map_err(|err| format!("failed to hash '{}': {err}", full.display()))?;
-            out.push(HashedManifestEntry {
-                idx,
-                digest,
-                rel: rel.clone(),
-            });
-        }
-        out
-    } else {
-        let next_idx = AtomicUsize::new(0);
-        let worker_results: Vec<Result<Vec<HashedManifestEntry>, String>> =
-            thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(max_workers);
-                for _ in 0..max_workers {
-                    handles.push(scope.spawn(|| {
-                        let mut local = Vec::new();
-                        loop {
-                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                            let Some((rel, full)) = rel_files.get(idx) else {
-                                break;
-                            };
-                            let digest = sha256_file_nofollow(full).map_err(|err| {
-                                format!("failed to hash '{}': {err}", full.display())
-                            })?;
-                            local.push(HashedManifestEntry {
-                                idx,
-                                digest,
-                                rel: rel.clone(),
-                            });
-                        }
-                        Ok(local)
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("manifest generation worker panicked"))
-                    .collect()
-            });
-        let mut combined = Vec::with_capacity(rel_files.len());
-        for res in worker_results {
-            combined.extend(res?);
-        }
-        combined
-    };
+    if !to_hash.is_empty() {
+        let max_workers = thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(to_hash.len());
 
-    hashed.sort_by_key(|entry| entry.idx);
-    let mut output = String::with_capacity(hashed.len() * 96);
-    for entry in &hashed {
-        output.push_str(&entry.digest);
+        if max_workers <= 1 {
+            for (idx, full) in to_hash {
+                let digest = sha256_file_nofollow(full)
+                    .map_err(|err| format!("failed to hash '{}': {err}", full.display()))?;
+                digests[idx] = Some(digest);
+            }
+        } else {
+            let next_idx = AtomicUsize::new(0);
+            let worker_results: Vec<Result<Vec<(usize, String)>, String>> =
+                thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(max_workers);
+                    for _ in 0..max_workers {
+                        handles.push(scope.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let job_idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                let Some(&(idx, full)) = to_hash.get(job_idx) else {
+                                    break;
+                                };
+                                let digest = sha256_file_nofollow(full).map_err(|err| {
+                                    format!("failed to hash '{}': {err}", full.display())
+                                })?;
+                                local.push((idx, digest));
+                            }
+                            Ok(local)
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("manifest generation worker panicked"))
+                        .collect()
+                });
+            for res in worker_results {
+                for (idx, digest) in res? {
+                    digests[idx] = Some(digest);
+                }
+            }
+        }
+    }
+
+    let mut output = String::with_capacity(rel_files.len() * 96);
+    for ((rel, _), digest) in rel_files.iter().zip(digests.iter()) {
+        output.push_str(digest.as_deref().expect("all manifest entries hashed"));
         output.push_str("  ./");
-        output.push_str(&entry.rel);
+        output.push_str(rel);
         output.push('\n');
     }
 
-    if let Some(parent) = out_manifest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|err| {
-            format!(
-                "failed to create parent directory for '{}': {err}",
-                out_manifest.display()
-            )
-        })?;
-    }
-    let tmp_name = format!(
-        ".{}.tmp.{}",
-        out_manifest
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("MANIFEST.sha256"),
-        std::process::id()
-    );
-    let tmp_path = out_manifest
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(tmp_name);
-    fs::write(&tmp_path, output.as_bytes()).map_err(|err| {
-        format!(
-            "failed to write temporary manifest '{}': {err}",
-            tmp_path.display()
-        )
-    })?;
-    if let Err(err) = fs::rename(&tmp_path, out_manifest) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed to finalize manifest '{}': {err}",
-            out_manifest.display()
-        ));
-    }
-
-    Ok(hashed.len())
+    write_atomic_file(out_manifest, output.as_bytes())?;
+    Ok(rel_files.len())
 }
 
 fn collect_regular_files_for_manifest(

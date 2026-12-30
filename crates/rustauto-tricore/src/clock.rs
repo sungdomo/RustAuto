@@ -33,6 +33,8 @@ pub enum ClockError {
     /// A `CCUCON` register remained busy (`LCK == 1`) past the configured
     /// polling budget.
     CcuBusyTimeout = 4,
+    /// Hardware denied the register-protection unlock (`ENDINIT` timeout or `PROT` state transition denied).
+    ProtectionDenied = 5,
 }
 
 impl ClockError {
@@ -524,13 +526,13 @@ unsafe fn write_ccu_reg_with(
     reg_addr: usize,
     val: u32,
     timeout_loops: u32,
-    with_unlocked: impl Fn(&mut dyn FnMut()),
+    with_unlocked: impl Fn(&mut dyn FnMut()) -> Result<(), ClockError>,
 ) -> Result<(), ClockError> {
     unsafe { wait_ccu_unlocked_at(reg_addr, timeout_loops)? };
     with_unlocked(&mut || unsafe {
         write_volatile(reg_addr as *mut u32, val);
         dsync();
-    });
+    })?;
     Ok(())
 }
 
@@ -539,7 +541,7 @@ unsafe fn configure_sys_pll_with(
     regs: &PllRegs,
     cfg: &PllConfig,
     flash_wait_word: u32,
-    with_unlocked: impl Fn(&mut dyn FnMut()),
+    with_unlocked: impl Fn(&mut dyn FnMut()) -> Result<(), ClockError>,
 ) -> Result<(), ClockError> {
     cfg.validate()?;
 
@@ -547,7 +549,7 @@ unsafe fn configure_sys_pll_with(
     with_unlocked(&mut || unsafe {
         write_volatile(regs.flash_wait as *mut u32, flash_wait_word);
         dsync();
-    });
+    })?;
 
     // 2. Program CCUCON1..5 and CCUCON0 bus dividers while still on backup clock.
     let div = &cfg.bus_dividers;
@@ -592,7 +594,7 @@ unsafe fn configure_sys_pll_with(
             div.encode_ccucon0_dividers() | clksel | CCUCON_UP_MASK,
         );
         dsync();
-    });
+    })?;
 
     // 3. Configure System PLL at safe initial K2DIV and optional Peripheral PLL.
     let initial_k2 = cfg.effective_initial_k2();
@@ -607,7 +609,7 @@ unsafe fn configure_sys_pll_with(
             write_volatile(regs.perpllcon1 as *mut u32, per.encode_perpllcon1());
         }
         dsync();
-    });
+    })?;
 
     // 4. Wait for System PLL (and Peripheral PLL, if enabled) lock.
     let mut remaining = cfg.timeout_loops;
@@ -637,7 +639,7 @@ unsafe fn configure_sys_pll_with(
         let val = div.encode_ccucon0_dividers() | CCUCON_CLKSEL_PLL0 | CCUCON_UP_MASK;
         write_volatile(ccu0, val);
         dsync();
-    });
+    })?;
 
     // 6. Step K2DIV down to target with K2RDY wait and stabilization delay.
     let (steps, step_count) = cfg.k2_ramp_steps();
@@ -658,7 +660,7 @@ unsafe fn configure_sys_pll_with(
                 PllConfig::encode_syspllcon1_for_k2(step_k2),
             );
             dsync();
-        });
+        })?;
         spin_delay(cfg.k2_step_delay_loops);
         idx += 1;
     }
@@ -782,7 +784,8 @@ pub mod tc3xx {
     pub unsafe fn configure_sys_pll(cfg: &PllConfig) -> Result<(), ClockError> {
         unsafe {
             configure_sys_pll_with(&REGS, cfg, cfg.flash_wait.encode_dmu_hf_pwait(), |f| {
-                endinit::with_safety_endinit_unlocked(f)
+                endinit::try_with_safety_endinit_unlocked(f)
+                    .map_err(|_| ClockError::ProtectionDenied)
             })
         }
     }
@@ -907,9 +910,8 @@ pub mod tc4xx {
         cfg.validate()?;
         cfg.flash_wait.validate_tc4xx()?;
         unsafe {
-            #[allow(deprecated)]
             configure_sys_pll_with(&REGS, cfg, cfg.flash_wait.encode_flash0_fcon(), |f| {
-                prot::with_prot_config(SMM_PROTSE, f)
+                prot::try_with_prot_config(SMM_PROTSE, f).map_err(|_| ClockError::ProtectionDenied)
             })
         }
     }

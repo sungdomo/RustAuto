@@ -29,6 +29,20 @@ pub fn dsync() {{}}
 /// Host stub for TriCore `isync`.
 pub fn isync() {{}}
 
+/// Host stub for TriCore CSFR constants.
+pub mod csfr {{
+    /// Core Identification Register (`0xFE1C`).
+    pub const CORE_ID: u16 = 0xFE1C;
+}}
+
+/// Host stub for TriCore `mfcr`.
+///
+/// # Safety
+/// Host test stub.
+pub unsafe fn mfcr<const ADDR: u16>() -> u32 {{
+    0
+}}
+
 #[path = {endinit:?}]
 pub mod endinit;
 
@@ -121,6 +135,16 @@ mod bringup_tests {{
             ClockInitStatus::CcuBusyTimeout.as_code()
         );
         assert_eq!(FAIL_CALLS.load(Ordering::SeqCst), 3);
+
+        let prot_status =
+            record_clock_init_result(Err(ClockError::ProtectionDenied), mock_clock_failed);
+        assert_eq!(prot_status, ClockInitStatus::ProtectionDenied);
+        assert_eq!(clock_init_status(), ClockInitStatus::ProtectionDenied);
+        assert_eq!(
+            LAST_ERR_CODE.load(Ordering::SeqCst),
+            ClockInitStatus::ProtectionDenied.as_code()
+        );
+        assert_eq!(FAIL_CALLS.load(Ordering::SeqCst), 4);
 
         // Arbitrary uninitialized .noinit RAM contents must decode as NotRun for safety status cells.
         for garbage in [0x0000_0000, 0xFFFF_FFFF, 0xDEAD_BEEF, 0x0000_0001, 0x5241_53FF] {{
@@ -338,6 +362,20 @@ pub fn dsync() {{}}
 
 /// Stub isync.
 pub fn isync() {{}}
+
+/// Stub CSFR offsets.
+pub mod csfr {{
+    /// Core Identification Register (`0xFE1C`).
+    pub const CORE_ID: u16 = 0xFE1C;
+}}
+
+/// Stub mfcr.
+///
+/// # Safety
+/// Host compile stub.
+pub unsafe fn mfcr<const ADDR: u16>() -> u32 {{
+    0
+}}
 
 #[path = {endinit:?}]
 pub mod endinit;

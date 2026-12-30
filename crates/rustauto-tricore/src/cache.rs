@@ -64,20 +64,15 @@ impl CacheConfig {
 }
 
 #[inline]
-unsafe fn with_csfr_write_unlocked<R>(f: impl FnOnce() -> R) -> R {
+unsafe fn with_csfr_write_unlocked(f: impl FnOnce()) {
     #[cfg(not(target_feature = "tc18"))]
     {
-        let raw_core = (unsafe { mfcr::<{ csfr::CORE_ID }>() } & 0x7) as u8;
-        let cpu = if raw_core > crate::endinit::tc3xx::MAX_CPU_INDEX {
-            0
-        } else {
-            raw_core
-        };
-        unsafe { crate::endinit::tc3xx::with_cpu_endinit_unlocked(cpu, f) }
+        let cpu = unsafe { crate::endinit::tc3xx::current_cpu_id() };
+        let _ = unsafe { crate::endinit::tc3xx::try_with_cpu_endinit_unlocked(cpu, f) };
     }
     #[cfg(target_feature = "tc18")]
     {
-        f()
+        f();
     }
 }
 

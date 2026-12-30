@@ -2672,3 +2672,310 @@ fn resolve_indirect_key_preserves_disambiguated_sym_at_addr() {
         ("dispatch", Some(0x20))
     );
 }
+
+#[test]
+fn test_duplicate_budget_symbols_and_sections_first_match_wins() {
+    // 1. Duplicate global budget symbols and zero-size + duplicate `.stack` sections.
+    let mut eb = ElfBuilder::new(EM_TRICORE);
+    let main_addr = eb.add_func("main", &[0x20, 16, 0x00, 0x90]);
+    eb.add_stack_size(main_addr, 16);
+
+    // First `.stack` is zero-sized (must be skipped), second is 4096 (must win), third is 8192.
+    eb.add_raw_section(RawSection {
+        name: ".stack".to_string(),
+        sh_type: SHT_PROGBITS,
+        sh_flags: 3,
+        sh_addr: 0x7000_0000,
+        sh_link: 0,
+        sh_info: 0,
+        sh_entsize: 0,
+        data: Vec::new(),
+    });
+    eb.add_raw_section(RawSection {
+        name: ".stack".to_string(),
+        sh_type: SHT_PROGBITS,
+        sh_flags: 3,
+        sh_addr: 0x7000_1000,
+        sh_link: 0,
+        sh_info: 0,
+        sh_entsize: 0,
+        data: vec![0u8; 4096],
+    });
+    eb.add_raw_section(RawSection {
+        name: ".stack".to_string(),
+        sh_type: SHT_PROGBITS,
+        sh_flags: 3,
+        sh_addr: 0x7000_4000,
+        sh_link: 0,
+        sh_info: 0,
+        sh_entsize: 0,
+        data: vec![0u8; 8192],
+    });
+
+    // Duplicate CSA symbols: first pair (2048 bytes = 32 frames) must win over second pair (64 frames).
+    eb.add_abs_sym("__CSA_BEGIN", 0x7001_0000);
+    eb.add_abs_sym("__CSA_END", 0x7001_0800);
+    eb.add_abs_sym("__CSA_BEGIN", 0x7002_0000);
+    eb.add_abs_sym("__CSA_END", 0x7002_1000);
+
+    // Duplicate per-core symbols for core 1: first match (1024 B USTACK, 512 B ISTACK) must win.
+    eb.add_abs_sym("__USTACK1", 0x6000_0000);
+    eb.add_abs_sym("__USTACK1_END", 0x6000_0400);
+    eb.add_abs_sym("__USTACK1", 0x6000_0000);
+    eb.add_abs_sym("__USTACK1_END", 0x6000_2000);
+    eb.add_abs_sym("__ISTACK1_SIZE", 512);
+    eb.add_abs_sym("__ISTACK1_SIZE", 2048);
+
+    let elf = eb.build();
+    let report = analyze_elf_with_config(&elf, &AnalyzerConfig::default()).unwrap();
+    assert_eq!(report.elf_stack_budget_bytes, Some(4096));
+    assert_eq!(report.elf_csa_budget_frames, Some(32));
+
+    let core1 = report
+        .cores
+        .iter()
+        .find(|c| c.core_id == 1)
+        .expect("core 1 report present");
+    assert_eq!(core1.elf_ustack_budget_bytes, Some(1024));
+    assert_eq!(core1.elf_istack_budget_bytes, Some(512));
+}
+
+#[test]
+fn test_vectorless_tricore_and_rh850_gating() {
+    // TriCore image with only a <32-byte `.inttab_tc0` section (should not discover vectors).
+    let mut tc = ElfBuilder::new(EM_TRICORE);
+    let tc_main = tc.add_func("main", &[0x20, 32, 0x00, 0x90]);
+    tc.add_stack_size(tc_main, 24);
+    tc.add_raw_section(RawSection {
+        name: ".inttab_tc0".to_string(),
+        sh_type: SHT_PROGBITS,
+        sh_flags: SHF_EXECINSTR | 2,
+        sh_addr: 0x8000_2000,
+        sh_link: 0,
+        sh_info: 0,
+        sh_entsize: 0,
+        data: vec![0u8; 16],
+    });
+    let tc_elf = tc.build();
+    let tc_rep = analyze_elf_with_config(&tc_elf, &AnalyzerConfig::default()).unwrap();
+    assert!(tc_rep.isrs.is_empty());
+    assert!(tc_rep.traps.is_empty());
+    assert_eq!(tc_rep.entries[0].worst_stack_bytes, 24);
+    assert_eq!(
+        tc_rep.functions["main"].stack_size_source,
+        StackSizeSource::Section
+    );
+
+    // RH850 image with a 64-byte `.inttab_tc0` section (must be ignored on EM_V800).
+    let mut rh = ElfBuilder::new(EM_V800);
+    let rh_main = rh.add_func("main", &[0x7F, 0x00]); // jmp [lp]
+    rh.add_stack_size(rh_main, 40);
+    rh.add_raw_section(RawSection {
+        name: ".inttab_tc0".to_string(),
+        sh_type: SHT_PROGBITS,
+        sh_flags: SHF_EXECINSTR | 2,
+        sh_addr: 0x0000_4000,
+        sh_link: 0,
+        sh_info: 0,
+        sh_entsize: 0,
+        data: vec![0u8; 64],
+    });
+    let rh_elf = rh.build();
+    let rh_rep = analyze_elf_with_config(&rh_elf, &AnalyzerConfig::default()).unwrap();
+    assert!(rh_rep.isrs.is_empty());
+    assert!(rh_rep.traps.is_empty());
+    assert_eq!(rh_rep.entries[0].worst_stack_bytes, 40);
+    assert_eq!(
+        rh_rep.functions["main"].stack_size_source,
+        StackSizeSource::Section
+    );
+}
+
+#[test]
+fn test_fused_tricore_decode_matches_standalone() {
+    let base_addr = 0x1000u32;
+    let callee_addr = 0x1040u32;
+    let mut addr_to_func = BTreeMap::new();
+    addr_to_func.insert(callee_addr, "callee".to_string());
+
+    let mut code = Vec::new();
+    // SVLCX (op1=0x0D, op2=0x08 -> 0x0200_000D)
+    code.extend_from_slice(&0x0200_000Du32.to_le_bytes());
+    // CALL32 to callee_addr at pc = base_addr + 4
+    code.extend_from_slice(&encode_tricore_call32(base_addr + 4, callee_addr));
+    // 16-bit mov.a a10, d4 (dynamic stack write: b0=0x60, rd=10, rs=4 -> 0x4A60)
+    code.extend_from_slice(&0x4A60u16.to_le_bytes());
+    // CALLI (op1=0x2D, op2=0x00)
+    code.extend_from_slice(&0x0000_002Du32.to_le_bytes());
+    // ret (0x9000)
+    code.extend_from_slice(&[0x00, 0x90]);
+    let func_end = base_addr + code.len() as u32;
+
+    let mut directs_fused = BTreeSet::new();
+    let mut indirects_fused = Vec::new();
+    let (svlcx_fused, dyn_fused) = decode_tricore_calls_and_dynamic_with_rodata(
+        &code,
+        base_addr,
+        func_end,
+        &addr_to_func,
+        &[],
+        &mut directs_fused,
+        &mut indirects_fused,
+    );
+
+    let mut directs_sep = BTreeSet::new();
+    let mut indirects_sep = Vec::new();
+    let mut svlcx_sep = false;
+    decode_tricore_calls_with_rodata(
+        &code,
+        base_addr,
+        func_end,
+        &addr_to_func,
+        &[],
+        &mut directs_sep,
+        &mut indirects_sep,
+        &mut svlcx_sep,
+    );
+    let dyn_sep = detect_tricore_dynamic_stack(&code);
+
+    assert_eq!(directs_fused, directs_sep);
+    assert_eq!(indirects_fused, indirects_sep);
+    assert_eq!(svlcx_fused, svlcx_sep);
+    assert_eq!(dyn_fused, dyn_sep);
+    assert!(svlcx_fused);
+    assert!(dyn_fused);
+    assert!(directs_fused.contains(&CallEdge {
+        target: "callee".to_string(),
+        kind: CallEdgeKind::Call,
+    }));
+    assert_eq!(indirects_fused.len(), 1);
+}
+
+#[test]
+fn test_fused_rh850_decode_matches_standalone_across_16_32_48bit() {
+    let base_addr = 0x2000u32;
+    let callee_addr = 0x2040u32;
+    let mut addr_to_func = BTreeMap::new();
+    addr_to_func.insert(callee_addr, "callee".to_string());
+
+    let mut code = Vec::new();
+    // 16-bit nop (0x0000) at +0
+    code.extend_from_slice(&[0x00, 0x00]);
+    // 48-bit LD48_dw (disp23: hw0=0x07A6, hw1=0x0009 bit0==1, hw2=0x0000) at +2
+    code.extend_from_slice(&[0xA6, 0x07, 0x09, 0x00, 0x00, 0x00]);
+    // 32-bit jarl disp22, lp (r31) at +8 -> disp = callee_addr - (base_addr + 8) = 0x38
+    let disp = (callee_addr - (base_addr + 8)) & 0x3F_FFFE;
+    let jarl_hw0: u16 = (31u16 << 11) | 0x0780 | ((disp >> 16) as u16 & 0x3F);
+    let jarl_hw1: u16 = (disp & 0xFFFF) as u16;
+    code.extend_from_slice(&jarl_hw0.to_le_bytes());
+    code.extend_from_slice(&jarl_hw1.to_le_bytes());
+    // 48-bit mov imm32, r6 at +12
+    code.extend_from_slice(&(0x0620u16 | 6).to_le_bytes());
+    code.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+    // 32-bit movea 0, r3, r29 (dynamic FP setup: op6=0b110001, r1=3, r2=29) at +18
+    let movea_hw0: u16 = (29u16 << 11) | (0b110001u16 << 5) | 3;
+    code.extend_from_slice(&movea_hw0.to_le_bytes());
+    code.extend_from_slice(&0u16.to_le_bytes());
+    // 16-bit jmp [lp] (r31) at +22
+    code.extend_from_slice(&[0x7F, 0x00]);
+    let func_end = base_addr + code.len() as u32;
+
+    let mut directs_fused = BTreeSet::new();
+    let mut indirects_fused = Vec::new();
+    let dyn_fused = decode_rh850_calls_and_dynamic_with_rodata(
+        &code,
+        base_addr,
+        func_end,
+        &addr_to_func,
+        &[],
+        &mut directs_fused,
+        &mut indirects_fused,
+    );
+
+    let mut directs_sep = BTreeSet::new();
+    let mut indirects_sep = Vec::new();
+    decode_rh850_calls_with_rodata(
+        &code,
+        base_addr,
+        func_end,
+        &addr_to_func,
+        &[],
+        &mut directs_sep,
+        &mut indirects_sep,
+    );
+    let dyn_sep = detect_rh850_dynamic_stack(&code);
+
+    assert_eq!(directs_fused, directs_sep);
+    assert_eq!(indirects_fused, indirects_sep);
+    assert_eq!(dyn_fused, dyn_sep);
+    assert!(dyn_fused);
+    assert!(directs_fused.contains(&CallEdge {
+        target: "callee".to_string(),
+        kind: CallEdgeKind::Call,
+    }));
+}
+
+#[test]
+fn test_dense_reachability_mask_ordering_and_diagnostics() {
+    let mk_fn = |name: &str,
+                 source: StackSizeSource,
+                 directs: &[&str],
+                 bound_indirects: &[&str]|
+     -> (String, FuncInfo) {
+        (
+            name.to_string(),
+            FuncInfo {
+                name: name.to_string(),
+                addr: 0,
+                size: 0,
+                frame_bytes: 16,
+                has_stack_size: source == StackSizeSource::Section,
+                stack_size_source: source,
+                has_svlcx: false,
+                direct_calls: directs
+                    .iter()
+                    .map(|&t| CallEdge {
+                        target: t.to_string(),
+                        kind: CallEdgeKind::Call,
+                    })
+                    .collect(),
+                indirect_calls: usize::from(!bound_indirects.is_empty()),
+                indirect_call_sites: Vec::new(),
+                bound_indirect_callees: bound_indirects.iter().map(|&s| s.to_string()).collect(),
+            },
+        )
+    };
+
+    let mut funcs = BTreeMap::new();
+    for (k, v) in [
+        mk_fn(
+            "entry",
+            StackSizeSource::Section,
+            &["z_unk", "ext_fn"],
+            &["m_dyn"],
+        ),
+        mk_fn("z_unk", StackSizeSource::Unknown, &["a_unk"], &[]),
+        mk_fn("a_unk", StackSizeSource::Unknown, &[], &[]),
+        mk_fn("m_dyn", StackSizeSource::Dynamic, &["b_dyn"], &[]),
+        mk_fn("b_dyn", StackSizeSource::Dynamic, &[], &[]),
+        mk_fn("u_unk", StackSizeSource::Unknown, &[], &[]),
+        mk_fn("u_dyn", StackSizeSource::Dynamic, &[], &[]),
+    ] {
+        funcs.insert(k, v);
+    }
+
+    let graph = CallGraph::from_funcs(&funcs);
+    let mask = graph.collect_reachable_mask(["entry", "missing_external_root"]);
+
+    let unknown: Vec<&str> = (0..graph.len())
+        .filter(|&id| mask[id] && graph.has_unknown_frame[id])
+        .map(|id| graph.names[id])
+        .collect();
+    let dynamic: Vec<&str> = (0..graph.len())
+        .filter(|&id| mask[id] && graph.has_dynamic_stack[id])
+        .map(|id| graph.names[id])
+        .collect();
+
+    assert_eq!(unknown, vec!["a_unk", "z_unk"]);
+    assert_eq!(dynamic, vec!["b_dyn", "m_dyn"]);
+}

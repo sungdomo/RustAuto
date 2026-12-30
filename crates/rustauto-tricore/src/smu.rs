@@ -17,6 +17,8 @@ pub enum SmuError {
     InvalidAlarmIndex,
     /// SMU configuration registers are permanently locked or failed to unlock.
     Locked,
+    /// Hardware denied the register-protection unlock (`ENDINIT` timeout or `PROT` state transition denied).
+    ProtectionDenied,
 }
 
 /// Identifies a specific SMU alarm by `(group, index)` where `index` is `0..=31`.
@@ -170,7 +172,7 @@ impl SmuRegs {
     #[inline]
     unsafe fn unlock_config(
         &self,
-        with_unlocked: impl FnOnce(&mut dyn FnMut()),
+        with_unlocked: impl FnOnce(&mut dyn FnMut()) -> Result<(), SmuError>,
     ) -> Result<(), SmuError> {
         let keys = self.keys as *mut u32;
         let mut readback = 0u32;
@@ -178,7 +180,7 @@ impl SmuRegs {
             write_volatile(keys, KEYS_CFGLCK_UNLOCK);
             dsync();
             readback = read_volatile(keys);
-        });
+        })?;
         if (readback & KEYS_CFGLCK_MASK) != KEYS_CFGLCK_UNLOCK {
             return Err(SmuError::Locked);
         }
@@ -186,12 +188,15 @@ impl SmuRegs {
     }
 
     #[inline]
-    unsafe fn lock_config(&self, with_unlocked: impl FnOnce(&mut dyn FnMut())) {
+    unsafe fn lock_config(
+        &self,
+        with_unlocked: impl FnOnce(&mut dyn FnMut()) -> Result<(), SmuError>,
+    ) -> Result<(), SmuError> {
         let keys = self.keys as *mut u32;
         with_unlocked(&mut || unsafe {
             write_volatile(keys, KEYS_CFGLCK_LOCK);
             dsync();
-        });
+        })
     }
 
     #[inline]
@@ -217,7 +222,7 @@ impl SmuRegs {
     unsafe fn clear_alarm(
         &self,
         alarm: AlarmId,
-        with_unlocked: impl FnOnce(&mut dyn FnMut()),
+        with_unlocked: impl FnOnce(&mut dyn FnMut()) -> Result<(), SmuError>,
     ) -> Result<(), SmuError> {
         alarm.validate(self.max_alarm_groups)?;
         let addr = self.ag_status_addr(alarm.group)? as *mut u32;
@@ -227,7 +232,7 @@ impl SmuRegs {
         with_unlocked(&mut || unsafe {
             write_volatile(addr, alarm.bit_mask());
             dsync();
-        });
+        })?;
         Ok(())
     }
 
@@ -236,7 +241,7 @@ impl SmuRegs {
         &self,
         alarm: AlarmId,
         reaction: AlarmReaction,
-        with_unlocked: impl FnOnce(&mut dyn FnMut()),
+        with_unlocked: impl FnOnce(&mut dyn FnMut()) -> Result<(), SmuError>,
     ) -> Result<(), SmuError> {
         alarm.validate(self.max_alarm_groups)?;
         let (cf0_addr, cf1_addr, cf2_addr) = self.ag_cf_addrs(alarm.group)?;
@@ -250,7 +255,7 @@ impl SmuRegs {
             write_volatile(p1, update_bit(read_volatile(p1), mask, b1));
             write_volatile(p2, update_bit(read_volatile(p2), mask, b2));
             dsync();
-        });
+        })?;
         Ok(())
     }
 }
@@ -317,7 +322,11 @@ pub mod tc3xx {
     /// via [`lock_config`] after completing configuration writes.
     #[inline]
     pub unsafe fn unlock_config() -> Result<(), SmuError> {
-        unsafe { REGS.unlock_config(|f| endinit::with_safety_endinit_unlocked(f)) }
+        unsafe {
+            REGS.unlock_config(|f| {
+                endinit::try_with_safety_endinit_unlocked(f).map_err(|_| SmuError::ProtectionDenied)
+            })
+        }
     }
 
     /// Lock TC3xx SMU configuration registers by clearing `SMU_KEYS.CFGLCK`
@@ -326,8 +335,12 @@ pub mod tc3xx {
     /// # Safety
     /// Requires TC3xx silicon and supervisor privilege.
     #[inline]
-    pub unsafe fn lock_config() {
-        unsafe { REGS.lock_config(|f| endinit::with_safety_endinit_unlocked(f)) }
+    pub unsafe fn lock_config() -> Result<(), SmuError> {
+        unsafe {
+            REGS.lock_config(|f| {
+                endinit::try_with_safety_endinit_unlocked(f).map_err(|_| SmuError::ProtectionDenied)
+            })
+        }
     }
 
     /// Scoped RAII guard that unlocks TC3xx SMU configuration registers on entry
@@ -356,7 +369,7 @@ pub mod tc3xx {
         #[inline]
         fn drop(&mut self) {
             // SAFETY: The guard was constructed via `SmuConfigGuard::unlock`.
-            unsafe { lock_config() };
+            let _ = unsafe { lock_config() };
         }
     }
 
@@ -395,7 +408,11 @@ pub mod tc3xx {
     /// Requires TC3xx silicon and supervisor privilege.
     #[inline]
     pub unsafe fn clear_alarm(alarm: AlarmId) -> Result<(), SmuError> {
-        unsafe { REGS.clear_alarm(alarm, |f| endinit::with_safety_endinit_unlocked(f)) }
+        unsafe {
+            REGS.clear_alarm(alarm, |f| {
+                endinit::try_with_safety_endinit_unlocked(f).map_err(|_| SmuError::ProtectionDenied)
+            })
+        }
     }
 
     /// Configure the internal reaction for `alarm` across `SMU_AG<g>CF0..2`
@@ -414,7 +431,7 @@ pub mod tc3xx {
     ) -> Result<(), SmuError> {
         unsafe {
             REGS.configure_alarm_reaction(alarm, reaction, |f| {
-                endinit::with_safety_endinit_unlocked(f)
+                endinit::try_with_safety_endinit_unlocked(f).map_err(|_| SmuError::ProtectionDenied)
             })
         }
     }
@@ -477,8 +494,9 @@ pub mod tc4xx {
     #[inline]
     pub unsafe fn unlock_config() -> Result<(), SmuError> {
         unsafe {
-            #[allow(deprecated)]
-            REGS.unlock_config(|f| prot::with_prot_config(SMU_PROTSE, f))
+            REGS.unlock_config(|f| {
+                prot::try_with_prot_config(SMU_PROTSE, f).map_err(|_| SmuError::ProtectionDenied)
+            })
         }
     }
 
@@ -488,10 +506,11 @@ pub mod tc4xx {
     /// # Safety
     /// Requires TC4xx silicon and bus-master permission on `SMU_PROTSE`.
     #[inline]
-    pub unsafe fn lock_config() {
+    pub unsafe fn lock_config() -> Result<(), SmuError> {
         unsafe {
-            #[allow(deprecated)]
-            REGS.lock_config(|f| prot::with_prot_config(SMU_PROTSE, f))
+            REGS.lock_config(|f| {
+                prot::try_with_prot_config(SMU_PROTSE, f).map_err(|_| SmuError::ProtectionDenied)
+            })
         }
     }
 
@@ -521,7 +540,7 @@ pub mod tc4xx {
         #[inline]
         fn drop(&mut self) {
             // SAFETY: The guard was constructed via `SmuConfigGuard::unlock`.
-            unsafe { lock_config() };
+            let _ = unsafe { lock_config() };
         }
     }
 
@@ -560,8 +579,9 @@ pub mod tc4xx {
     #[inline]
     pub unsafe fn clear_alarm(alarm: AlarmId) -> Result<(), SmuError> {
         unsafe {
-            #[allow(deprecated)]
-            REGS.clear_alarm(alarm, |f| prot::with_prot_config(SMU_PROTSE, f))
+            REGS.clear_alarm(alarm, |f| {
+                prot::try_with_prot_config(SMU_PROTSE, f).map_err(|_| SmuError::ProtectionDenied)
+            })
         }
     }
 
@@ -580,9 +600,8 @@ pub mod tc4xx {
         reaction: AlarmReaction,
     ) -> Result<(), SmuError> {
         unsafe {
-            #[allow(deprecated)]
             REGS.configure_alarm_reaction(alarm, reaction, |f| {
-                prot::with_prot_config(SMU_PROTSE, f)
+                prot::try_with_prot_config(SMU_PROTSE, f).map_err(|_| SmuError::ProtectionDenied)
             })
         }
     }

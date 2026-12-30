@@ -763,6 +763,52 @@ public:
       }
       break;
     }
+    case RH850ISD::LDV_W: {
+      SDValue Chain = N->getOperand(0);
+      SDValue Mask = N->getOperand(1);
+      SDValue Ptr = N->getOperand(2);
+      SDValue Base = Ptr;
+      if (auto *FIN = dyn_cast<FrameIndexSDNode>(Ptr))
+        Base = CurDAG->getTargetFrameIndex(FIN->getIndex(), MVT::i32);
+      SDValue Off = CurDAG->getTargetConstant(0, dl, MVT::i32);
+      MachineSDNode *Res = CurDAG->getMachineNode(
+          RH850::LDV_W, dl, N->getValueType(0), MVT::Other,
+          {Mask, Base, Off, Chain});
+      CurDAG->setNodeMemRefs(Res, {cast<MemSDNode>(N)->getMemOperand()});
+      ReplaceNode(N, Res);
+      return;
+    }
+    case RH850ISD::LDV_W_LANE: {
+      SDValue Chain = N->getOperand(0);
+      SDValue Vec = N->getOperand(1);
+      SDValue Mask = N->getOperand(2);
+      SDValue Ptr = N->getOperand(3);
+      SDValue Base = Ptr;
+      if (auto *FIN = dyn_cast<FrameIndexSDNode>(Ptr))
+        Base = CurDAG->getTargetFrameIndex(FIN->getIndex(), MVT::i32);
+      SDValue Off = CurDAG->getTargetConstant(0, dl, MVT::i32);
+      MachineSDNode *Res = CurDAG->getMachineNode(
+          RH850::LDV_W_LANE, dl, N->getValueType(0), MVT::Other,
+          {Vec, Mask, Base, Off, Chain});
+      CurDAG->setNodeMemRefs(Res, {cast<MemSDNode>(N)->getMemOperand()});
+      ReplaceNode(N, Res);
+      return;
+    }
+    case RH850ISD::STV_W: {
+      SDValue Chain = N->getOperand(0);
+      SDValue Lane = N->getOperand(1);
+      SDValue Vec = N->getOperand(2);
+      SDValue Ptr = N->getOperand(3);
+      SDValue Base = Ptr;
+      if (auto *FIN = dyn_cast<FrameIndexSDNode>(Ptr))
+        Base = CurDAG->getTargetFrameIndex(FIN->getIndex(), MVT::i32);
+      SDValue Off = CurDAG->getTargetConstant(0, dl, MVT::i32);
+      MachineSDNode *Res = CurDAG->getMachineNode(
+          RH850::STV_W, dl, MVT::Other, {Lane, Vec, Base, Off, Chain});
+      CurDAG->setNodeMemRefs(Res, {cast<MemSDNode>(N)->getMemOperand()});
+      ReplaceNode(N, Res);
+      return;
+    }
     case RH850ISD::BR_CC: {
       SDValue Chain = N->getOperand(0);
       auto CC = static_cast<ISD::CondCode>(

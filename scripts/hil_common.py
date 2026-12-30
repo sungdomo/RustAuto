@@ -473,6 +473,93 @@ class WinIdeaSession:
                 self.ec.waitUntilStopped(stop_timeout_ms)
         return stopped
 
+    def _execute_vendor_mailbox_elf(
+        self,
+        elf: Elf32Info,
+        halt_addr: int | None,
+        *,
+        timeout_ms: int = 10000,
+        mailbox_zero_size: int = 64,
+        mailbox_read_size: int = 64,
+        mailbox_addr: int = MAILBOX_ADDR,
+        zero_bss: bool = False,
+        strict_halt: bool = True,
+        fallback_wait_ms: int | None = None,
+        fallback_sleep_s: float = 0.3,
+        log_note: bool = True,
+        label: str | None = None,
+    ) -> bytes:
+        self.halt_cpu0(reset=True)
+        self.write_segments(elf.segments, zero_bss=zero_bss)
+        self.zero_mailbox(mailbox_zero_size, addr=mailbox_addr)
+        self.set_entry(elf.entry)
+
+        if strict_halt:
+            assert halt_addr is not None
+            stopped = self.run_to_halt(halt_addr, timeout_ms, allow_fallback=False)
+            pc_post = self.read_register("PC")
+            if not stopped or pc_post != halt_addr:
+                if label:
+                    raise RuntimeError(
+                        f"{label}: failed to stop at _halt=0x{halt_addr:08x} "
+                        f"(stopped={stopped}, PC=0x{pc_post:08x})"
+                    )
+                raise RuntimeError(
+                    f"Failed to stop at _halt=0x{halt_addr:08x} "
+                    f"(stopped={stopped}, PC=0x{pc_post:08x})"
+                )
+        else:
+            self.run_to_halt(
+                halt_addr,
+                timeout_ms,
+                allow_fallback=True,
+                fallback_wait_ms=fallback_wait_ms,
+                fallback_sleep_s=fallback_sleep_s,
+                log_note=log_note,
+            )
+
+        return self.read_memory(mailbox_addr, mailbox_read_size)
+
+    def run_vendor_mailbox_elf(
+        self,
+        elf_path: str | Path,
+        *,
+        timeout_ms: int = 10000,
+        mailbox_zero_size: int = 64,
+        mailbox_read_size: int = 64,
+        mailbox_addr: int = MAILBOX_ADDR,
+        dspr0_range: tuple[int, int] = DSPR0_RANGE_VENDOR,
+        zero_bss: bool = False,
+        strict_halt: bool = True,
+        halt_addr_fallback: Callable[[Path], int | None] | None = None,
+        fallback_wait_ms: int | None = None,
+        fallback_sleep_s: float = 0.3,
+        log_note: bool = True,
+        label: str | None = None,
+    ) -> bytes:
+        """Parse and execute a RAM-only TC4D9XP vendor ELF on this session and return mailbox bytes."""
+        elf, halt_addr = _load_vendor_mailbox_elf(
+            elf_path,
+            dspr0_range=dspr0_range,
+            strict_halt=strict_halt,
+            halt_addr_fallback=halt_addr_fallback,
+            label=label,
+        )
+        return self._execute_vendor_mailbox_elf(
+            elf,
+            halt_addr,
+            timeout_ms=timeout_ms,
+            mailbox_zero_size=mailbox_zero_size,
+            mailbox_read_size=mailbox_read_size,
+            mailbox_addr=mailbox_addr,
+            zero_bss=zero_bss,
+            strict_halt=strict_halt,
+            fallback_wait_ms=fallback_wait_ms,
+            fallback_sleep_s=fallback_sleep_s,
+            log_note=log_note,
+            label=label,
+        )
+
     def reboot_flash(self) -> None:
         """Resume PFLASH firmware on target."""
         if hasattr(self.ec, "resetAndRun"):
@@ -716,3 +803,82 @@ def run_tc4d9_mailbox_test(
     except WinIdeaConnectionError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
+
+
+def _load_vendor_mailbox_elf(
+    elf_path: str | Path,
+    *,
+    dspr0_range: tuple[int, int] = DSPR0_RANGE_VENDOR,
+    strict_halt: bool = True,
+    halt_addr_fallback: Callable[[Path], int | None] | None = None,
+    label: str | None = None,
+) -> tuple[Elf32Info, int | None]:
+    elf = parse_elf32(
+        elf_path,
+        check_ram=True,
+        dspr0_range=dspr0_range,
+        symbols=("_halt",),
+    )
+    halt_addr = elf.symbols.get("_halt")
+    if halt_addr is None and halt_addr_fallback is not None:
+        halt_addr = halt_addr_fallback(Path(elf_path))
+    if strict_halt and halt_addr is None:
+        prefix = f"{label}: " if label else ""
+        raise RuntimeError(f"{prefix}missing _halt symbol in {elf_path}")
+    return elf, halt_addr
+
+
+def run_tc4d9_vendor_mailbox(
+    elf_path: str | Path,
+    *,
+    workspace: str,
+    winidea: str = "/snap/bin/winidea",
+    host: str = "127.0.0.1",
+    port: int = 5315,
+    launch: bool = True,
+    reboot_flash: bool = False,
+    timeout_ms: int = 10000,
+    mailbox_zero_size: int = 64,
+    mailbox_read_size: int = 64,
+    mailbox_addr: int = MAILBOX_ADDR,
+    dspr0_range: tuple[int, int] = DSPR0_RANGE_VENDOR,
+    zero_bss: bool = False,
+    strict_halt: bool = True,
+    halt_addr_fallback: Callable[[Path], int | None] | None = None,
+    fallback_wait_ms: int | None = None,
+    fallback_sleep_s: float = 0.3,
+    log_note: bool = True,
+    label: str | None = None,
+) -> bytes:
+    """Run a single RAM-only TC4D9XP vendor ELF in a winIDEA session and return mailbox bytes."""
+    elf, halt_addr = _load_vendor_mailbox_elf(
+        elf_path,
+        dspr0_range=dspr0_range,
+        strict_halt=strict_halt,
+        halt_addr_fallback=halt_addr_fallback,
+        label=label,
+    )
+    with WinIdeaSession(
+        workspace=workspace,
+        winidea=winidea,
+        host=host,
+        port=port,
+        launch=launch,
+    ) as session:
+        raw = session._execute_vendor_mailbox_elf(
+            elf,
+            halt_addr,
+            timeout_ms=timeout_ms,
+            mailbox_zero_size=mailbox_zero_size,
+            mailbox_read_size=mailbox_read_size,
+            mailbox_addr=mailbox_addr,
+            zero_bss=zero_bss,
+            strict_halt=strict_halt,
+            fallback_wait_ms=fallback_wait_ms,
+            fallback_sleep_s=fallback_sleep_s,
+            log_note=log_note,
+            label=label,
+        )
+        if reboot_flash:
+            session.reboot_flash()
+        return raw

@@ -162,42 +162,60 @@ struct PublicBaseSearch {
   }
 };
 
+static const void *adjust_base_ptr(const void *obj,
+                                   const __base_class_type_info &bi) noexcept {
+  const auto *bytes = static_cast<const uint8_t *>(obj);
+  if (bi.is_virtual()) {
+    const uintptr_t *vptr = *reinterpret_cast<const uintptr_t *const *>(obj);
+    const ptrdiff_t vbase_off =
+        *reinterpret_cast<const ptrdiff_t *>(reinterpret_cast<const uint8_t *>(vptr) + bi.offset());
+    return bytes + vbase_off;
+  }
+  return bytes + bi.offset();
+}
+
+template <typename Visitor>
+static bool walk_public_bases(const void *obj,
+                              const __class_type_info *cur_ti,
+                              Visitor &&visit) noexcept {
+  if (!cur_ti)
+    return false;
+  if (visit(obj, cur_ti))
+    return true;
+
+  if (is_si_type(cur_ti)) {
+    const auto *si = static_cast<const __si_class_type_info *>(cur_ti);
+    return walk_public_bases(obj, si->__base_type, visit);
+  }
+
+  if (is_vmi_type(cur_ti)) {
+    const auto *vmi = static_cast<const __vmi_class_type_info *>(cur_ti);
+    for (unsigned int i = 0; i < vmi->__base_count; ++i) {
+      const __base_class_type_info &bi = vmi->__base_info[i];
+      if (!bi.is_public())
+        continue;
+      const void *base_ptr = obj ? adjust_base_ptr(obj, bi) : nullptr;
+      if (walk_public_bases(base_ptr, bi.__base_type, visit))
+        return true;
+    }
+  }
+  return false;
+}
+
 static void search_public_base(const void *obj,
                                const __class_type_info *cur_ti,
                                const __class_type_info *dst_ti,
                                PublicBaseSearch &out) noexcept {
   if (!obj || !cur_ti || !dst_ti || out.ambiguous)
     return;
-  if (type_eq(cur_ti, dst_ti)) {
-    out.record(obj);
-    return;
-  }
-
-  if (is_si_type(cur_ti)) {
-    const auto *si = static_cast<const __si_class_type_info *>(cur_ti);
-    search_public_base(obj, si->__base_type, dst_ti, out);
-    return;
-  }
-
-  if (is_vmi_type(cur_ti)) {
-    const auto *vmi = static_cast<const __vmi_class_type_info *>(cur_ti);
-    const auto *bytes = static_cast<const uint8_t *>(obj);
-    for (unsigned int i = 0; i < vmi->__base_count && !out.ambiguous; ++i) {
-      const __base_class_type_info &bi = vmi->__base_info[i];
-      if (!bi.is_public())
-        continue;
-      const uint8_t *base_ptr = nullptr;
-      if (bi.is_virtual()) {
-        const uintptr_t *vptr = *reinterpret_cast<const uintptr_t *const *>(obj);
-        const ptrdiff_t vbase_off =
-            *reinterpret_cast<const ptrdiff_t *>(reinterpret_cast<const uint8_t *>(vptr) + bi.offset());
-        base_ptr = bytes + vbase_off;
-      } else {
-        base_ptr = bytes + bi.offset();
-      }
-      search_public_base(base_ptr, bi.__base_type, dst_ti, out);
-    }
-  }
+  walk_public_bases(
+      obj, cur_ti, [&](const void *sub_obj, const __class_type_info *sub_ti) noexcept {
+        if (type_eq(sub_ti, dst_ti)) {
+          out.record(sub_obj);
+          return out.ambiguous;
+        }
+        return false;
+      });
 }
 
 static const void *find_unique_public_base(const void *obj,
@@ -214,33 +232,10 @@ static bool is_public_subobject(const void *obj,
                                 const void *target_addr) noexcept {
   if (!obj || !cur_ti || !target_ti || !target_addr)
     return false;
-  if (obj == target_addr && type_eq(cur_ti, target_ti))
-    return true;
-  if (is_si_type(cur_ti)) {
-    const auto *si = static_cast<const __si_class_type_info *>(cur_ti);
-    return is_public_subobject(obj, si->__base_type, target_ti, target_addr);
-  }
-  if (is_vmi_type(cur_ti)) {
-    const auto *vmi = static_cast<const __vmi_class_type_info *>(cur_ti);
-    const auto *bytes = static_cast<const uint8_t *>(obj);
-    for (unsigned int i = 0; i < vmi->__base_count; ++i) {
-      const __base_class_type_info &bi = vmi->__base_info[i];
-      if (!bi.is_public())
-        continue;
-      const uint8_t *base_ptr = nullptr;
-      if (bi.is_virtual()) {
-        const uintptr_t *vptr = *reinterpret_cast<const uintptr_t *const *>(obj);
-        const ptrdiff_t vbase_off =
-            *reinterpret_cast<const ptrdiff_t *>(reinterpret_cast<const uint8_t *>(vptr) + bi.offset());
-        base_ptr = bytes + vbase_off;
-      } else {
-        base_ptr = bytes + bi.offset();
-      }
-      if (is_public_subobject(base_ptr, bi.__base_type, target_ti, target_addr))
-        return true;
-    }
-  }
-  return false;
+  return walk_public_bases(
+      obj, cur_ti, [&](const void *sub_obj, const __class_type_info *sub_ti) noexcept {
+        return sub_obj == target_addr && type_eq(sub_ti, target_ti);
+      });
 }
 
 static const void *find_public_base(const void *obj,
@@ -248,35 +243,16 @@ static const void *find_public_base(const void *obj,
                                     const __class_type_info *dst_ti) noexcept {
   if (!obj || !cur_ti || !dst_ti)
     return nullptr;
-  if (type_eq(cur_ti, dst_ti))
-    return obj;
-
-  if (is_si_type(cur_ti)) {
-    const auto *si = static_cast<const __si_class_type_info *>(cur_ti);
-    return find_public_base(obj, si->__base_type, dst_ti);
-  }
-
-  if (is_vmi_type(cur_ti)) {
-    const auto *vmi = static_cast<const __vmi_class_type_info *>(cur_ti);
-    const auto *bytes = static_cast<const uint8_t *>(obj);
-    for (unsigned int i = 0; i < vmi->__base_count; ++i) {
-      const __base_class_type_info &bi = vmi->__base_info[i];
-      if (!bi.is_public())
-        continue;
-      const uint8_t *base_ptr = nullptr;
-      if (bi.is_virtual()) {
-        const uintptr_t *vptr = *reinterpret_cast<const uintptr_t *const *>(obj);
-        const ptrdiff_t vbase_off =
-            *reinterpret_cast<const ptrdiff_t *>(reinterpret_cast<const uint8_t *>(vptr) + bi.offset());
-        base_ptr = bytes + vbase_off;
-      } else {
-        base_ptr = bytes + bi.offset();
-      }
-      if (const void *hit = find_public_base(base_ptr, bi.__base_type, dst_ti))
-        return hit;
-    }
-  }
-  return nullptr;
+  const void *hit = nullptr;
+  walk_public_bases(
+      obj, cur_ti, [&](const void *sub_obj, const __class_type_info *sub_ti) noexcept {
+        if (type_eq(sub_ti, dst_ti)) {
+          hit = sub_obj;
+          return true;
+        }
+        return false;
+      });
+  return hit;
 }
 
 static bool is_ptr_type(const std::type_info *ti) noexcept {
@@ -290,23 +266,10 @@ static bool is_public_base_type(const __class_type_info *src_ti,
                                 const __class_type_info *dst_ti) noexcept {
   if (!src_ti || !dst_ti)
     return false;
-  if (type_eq(src_ti, dst_ti))
-    return true;
-  if (is_si_type(src_ti)) {
-    const auto *si = static_cast<const __si_class_type_info *>(src_ti);
-    return is_public_base_type(si->__base_type, dst_ti);
-  }
-  if (is_vmi_type(src_ti)) {
-    const auto *vmi = static_cast<const __vmi_class_type_info *>(src_ti);
-    for (unsigned int i = 0; i < vmi->__base_count; ++i) {
-      const __base_class_type_info &bi = vmi->__base_info[i];
-      if (!bi.is_public())
-        continue;
-      if (is_public_base_type(bi.__base_type, dst_ti))
-        return true;
-    }
-  }
-  return false;
+  return walk_public_bases(
+      nullptr, src_ti, [&](const void *, const __class_type_info *sub_ti) noexcept {
+        return type_eq(sub_ti, dst_ti);
+      });
 }
 
 extern "C" bool __rustauto_catch_match(const std::type_info *thrown_ti,

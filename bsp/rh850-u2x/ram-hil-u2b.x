@@ -19,9 +19,9 @@ ENTRY(_start)
 
 PROVIDE(__STACK_SIZE = 16K);
 PROVIDE(__HEAP_SIZE  = 4K);
-__LRAM_BEGIN = ORIGIN(LOCAL_RAM);
-__LRAM_END   = ORIGIN(LOCAL_RAM) + LENGTH(LOCAL_RAM);
 PROVIDE(__gp = ORIGIN(LOCAL_RAM) + 0x8000);
+PROVIDE(__tp = ORIGIN(CLUSTER_RAM));
+PROVIDE(__ep = ORIGIN(LOCAL_RAM));
 
 SECTIONS
 {
@@ -112,6 +112,7 @@ SECTIONS
     __DATA_BEGIN = .;
     *(.data .data.*)
     *(.sdata .sdata.*)
+    . = ALIGN(4);
     __DATA_END = .;
   } > LOCAL_RAM
   __DATA_LMA = LOADADDR(.data);
@@ -157,7 +158,21 @@ SECTIONS
     __STACK_BEGIN = .;
   } > LOCAL_RAM
 
-  /* Shared multi-PE Cluster RAM zero-initialized section (e.g. rustauto-atomic64 LOCKS) */
+  /* Bound Local RAM ECC zeroing to zero-initialized LOCAL_RAM so rh850_crt0.s
+   * zeroes .bss/.heap/.stack while preserving .hil_mailbox and RAM-loaded .data. */
+  __LRAM_BEGIN = __BSS_BEGIN;
+  __LRAM_END   = ORIGIN(LOCAL_RAM) + LENGTH(LOCAL_RAM);
+
+  /* Shared multi-PE Cluster RAM sections */
+  .shared_data : ALIGN(4)
+  {
+    __SHARED_DATA_BEGIN = .;
+    *(.shared_data .shared_data.*)
+    . = ALIGN(4);
+    __SHARED_DATA_END = .;
+  } > CLUSTER_RAM
+  __SHARED_DATA_LMA = LOADADDR(.shared_data);
+
   .shared_bss (NOLOAD) : ALIGN(4)
   {
     __SHARED_BSS_BEGIN = .;

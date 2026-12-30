@@ -1049,6 +1049,56 @@ SDValue TriCoreTargetLowering::LowerFPSETCC(TriCoreISD::NodeType CmpOpc,
                      DAG.getConstant(0, dl, MVT::i32));
 }
 
+template <unsigned ImmBits>
+static ISD::CondCode normalizeTriCoreCC(ISD::CondCode CC, SDValue &LHS,
+                                        SDValue &RHS, const SDLoc &dl,
+                                        SelectionDAG &DAG) {
+  switch (CC) {
+  case ISD::SETGT:
+    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+      int64_t Next = CN->getSExtValue() + 1;
+      if (isInt<ImmBits>(Next)) {
+        RHS = DAG.getConstant(static_cast<uint32_t>(Next), dl, MVT::i32);
+        return ISD::SETGE;
+      }
+    }
+    std::swap(LHS, RHS);
+    return ISD::SETLT;
+  case ISD::SETLE:
+    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+      int64_t Next = CN->getSExtValue() + 1;
+      if (isInt<ImmBits>(Next)) {
+        RHS = DAG.getConstant(static_cast<uint32_t>(Next), dl, MVT::i32);
+        return ISD::SETLT;
+      }
+    }
+    std::swap(LHS, RHS);
+    return ISD::SETGE;
+  case ISD::SETUGT:
+    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+      uint64_t Next = CN->getZExtValue() + 1;
+      if (isUInt<ImmBits>(Next)) {
+        RHS = DAG.getConstant(Next, dl, MVT::i32);
+        return ISD::SETUGE;
+      }
+    }
+    std::swap(LHS, RHS);
+    return ISD::SETULT;
+  case ISD::SETULE:
+    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+      uint64_t Next = CN->getZExtValue() + 1;
+      if (isUInt<ImmBits>(Next)) {
+        RHS = DAG.getConstant(Next, dl, MVT::i32);
+        return ISD::SETULT;
+      }
+    }
+    std::swap(LHS, RHS);
+    return ISD::SETUGE;
+  default:
+    return CC;
+  }
+}
+
 SDValue TriCoreTargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   SDValue Chain = Op.getOperand(0);
   ISD::CondCode CC = cast<CondCodeSDNode>(Op.getOperand(1))->get();
@@ -1072,58 +1122,7 @@ SDValue TriCoreTargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
                        DAG.getConstant(0, dl, MVT::i32), Dest);
   }
 
-  switch (CC) {
-  case ISD::SETGT:
-    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
-      int64_t Next = CN->getSExtValue() + 1;
-      if (isInt<4>(Next)) {
-        RHS = DAG.getConstant(static_cast<uint32_t>(Next), dl, MVT::i32);
-        CC = ISD::SETGE;
-        break;
-      }
-    }
-    CC = ISD::SETLT;
-    std::swap(LHS, RHS);
-    break;
-  case ISD::SETLE:
-    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
-      int64_t Next = CN->getSExtValue() + 1;
-      if (isInt<4>(Next)) {
-        RHS = DAG.getConstant(static_cast<uint32_t>(Next), dl, MVT::i32);
-        CC = ISD::SETLT;
-        break;
-      }
-    }
-    CC = ISD::SETGE;
-    std::swap(LHS, RHS);
-    break;
-  case ISD::SETUGT:
-    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
-      uint64_t Next = CN->getZExtValue() + 1;
-      if (isUInt<4>(Next)) {
-        RHS = DAG.getConstant(Next, dl, MVT::i32);
-        CC = ISD::SETUGE;
-        break;
-      }
-    }
-    CC = ISD::SETULT;
-    std::swap(LHS, RHS);
-    break;
-  case ISD::SETULE:
-    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
-      uint64_t Next = CN->getZExtValue() + 1;
-      if (isUInt<4>(Next)) {
-        RHS = DAG.getConstant(Next, dl, MVT::i32);
-        CC = ISD::SETULT;
-        break;
-      }
-    }
-    CC = ISD::SETUGE;
-    std::swap(LHS, RHS);
-    break;
-  default:
-    break;
-  }
+  CC = normalizeTriCoreCC<4>(CC, LHS, RHS, dl, DAG);
 
   return DAG.getNode(TriCoreISD::BR_CC, dl, MVT::Other, Chain,
                      DAG.getConstant(CC, dl, MVT::i32), LHS, RHS, Dest);
@@ -1141,6 +1140,8 @@ SDValue TriCoreTargetLowering::LowerSETCC(SDValue Op, SelectionDAG &DAG) const {
   if (LHS.getValueType() == MVT::f64)
     return LowerFPSETCC(TriCoreISD::DFCMP, LHS, RHS, CC, VT, dl, DAG);
 
+  CC = normalizeTriCoreCC<9>(CC, LHS, RHS, dl, DAG);
+
   switch (CC) {
   case ISD::SETEQ:
   case ISD::SETNE:
@@ -1148,54 +1149,6 @@ SDValue TriCoreTargetLowering::LowerSETCC(SDValue Op, SelectionDAG &DAG) const {
   case ISD::SETULT:
   case ISD::SETGE:
   case ISD::SETUGE:
-    break;
-  case ISD::SETGT:
-    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
-      int64_t Next = CN->getSExtValue() + 1;
-      if (isInt<9>(Next)) {
-        RHS = DAG.getConstant(static_cast<uint32_t>(Next), dl, MVT::i32);
-        CC = ISD::SETGE;
-        break;
-      }
-    }
-    std::swap(LHS, RHS);
-    CC = ISD::SETLT;
-    break;
-  case ISD::SETUGT:
-    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
-      uint64_t Next = CN->getZExtValue() + 1;
-      if (isUInt<9>(Next)) {
-        RHS = DAG.getConstant(Next, dl, MVT::i32);
-        CC = ISD::SETUGE;
-        break;
-      }
-    }
-    std::swap(LHS, RHS);
-    CC = ISD::SETULT;
-    break;
-  case ISD::SETLE:
-    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
-      int64_t Next = CN->getSExtValue() + 1;
-      if (isInt<9>(Next)) {
-        RHS = DAG.getConstant(static_cast<uint32_t>(Next), dl, MVT::i32);
-        CC = ISD::SETLT;
-        break;
-      }
-    }
-    std::swap(LHS, RHS);
-    CC = ISD::SETGE;
-    break;
-  case ISD::SETULE:
-    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
-      uint64_t Next = CN->getZExtValue() + 1;
-      if (isUInt<9>(Next)) {
-        RHS = DAG.getConstant(Next, dl, MVT::i32);
-        CC = ISD::SETULT;
-        break;
-      }
-    }
-    std::swap(LHS, RHS);
-    CC = ISD::SETUGE;
     break;
   default:
     llvm_unreachable("Unsupported SETCC condition code in TriCore");

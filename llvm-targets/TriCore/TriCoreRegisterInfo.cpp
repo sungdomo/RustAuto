@@ -293,6 +293,8 @@ bool TriCoreRegisterInfo::getRegAllocationHints(
           ++D15Score;
         break;
       case TriCore::SEL32_rrr:
+      case TriCore::CADD32_rrr:
+      case TriCore::CADDN32_rrr:
         if (MI.getOperand(1).isReg() && MI.getOperand(1).getReg() == VirtReg)
           ++D15Score;
         break;

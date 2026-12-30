@@ -481,6 +481,26 @@ def verify_static_contracts(root: Path) -> None:
                     assert f"LOADADDR({sec_name})" in cleaned and f"SIZEOF({sec_name})" in cleaned, (
                         f"{spec['path']}: __copy_table missing {sec_name}"
                     )
+            elif spec["ram_only"]:
+                copy_m = re.search(
+                    r"\.copy_sec\s*:\s*ALIGN\s*\([^)]*\)\s*\{([^}]*)\}\s*>\s*[A-Za-z0-9_]+",
+                    cleaned,
+                    re.S,
+                )
+                assert copy_m is not None, (
+                    f"{spec['path']}: RAM-HIL linker script missing .copy_sec section"
+                )
+                copy_body = copy_m.group(1)
+                assert "__copy_table" in copy_body, (
+                    f"{spec['path']}: .copy_sec missing __copy_table"
+                )
+                assert re.search(
+                    r"LONG\s*\(\s*-1\s*\)\s*;\s*LONG\s*\(\s*-1\s*\)\s*;\s*LONG\s*\(\s*-1\s*\)\s*;",
+                    copy_body,
+                ), f"{spec['path']}: RAM-HIL __copy_table must emit LONG(-1); LONG(-1); LONG(-1); terminator"
+                assert "LOADADDR(" not in copy_body, (
+                    f"{spec['path']}: RAM-HIL __copy_table must not copy from flash"
+                )
             if spec.get("has_pspr_code"):
                 assert ".pspr_code" in cleaned, f"{spec['path']}: missing .pspr_code section"
                 assert "__PSPR_BEGIN" in cleaned and "__PSPR_END" in cleaned, (
@@ -605,6 +625,34 @@ def verify_static_contracts(root: Path) -> None:
             assert "__EIINT_TABLE" in cleaned, (
                 f"{spec['path']}: missing __EIINT_TABLE base symbol"
             )
+            if spec["ram_only"]:
+                assert re.search(
+                    r"PROVIDE\s*\(\s*__tp\s*=\s*ORIGIN\s*\(\s*CLUSTER_RAM\s*\)\s*\)\s*;",
+                    cleaned,
+                ), f"{spec['path']}: missing PROVIDE(__tp = ORIGIN(CLUSTER_RAM));"
+                assert re.search(
+                    r"PROVIDE\s*\(\s*__ep\s*=\s*ORIGIN\s*\(\s*LOCAL_RAM\s*\)\s*\)\s*;",
+                    cleaned,
+                ), f"{spec['path']}: missing PROVIDE(__ep = ORIGIN(LOCAL_RAM));"
+                assert re.search(
+                    r"\.shared_data\s*:\s*ALIGN\s*\(\s*4\s*\)\s*\{[^}]*"
+                    r"__SHARED_DATA_BEGIN\s*=\s*\.;[^}]*\*\(\.shared_data\s+\.shared_data\.\*\)[^}]*"
+                    r"__SHARED_DATA_END\s*=\s*\.;[^}]*\}\s*>\s*CLUSTER_RAM\b(?!\s+AT\s*>)",
+                    cleaned,
+                    re.S,
+                ), f"{spec['path']}: missing RAM-resident .shared_data section mapped to CLUSTER_RAM"
+                assert re.search(
+                    r"__SHARED_DATA_LMA\s*=\s*LOADADDR\s*\(\s*\.shared_data\s*\)\s*;",
+                    cleaned,
+                ), f"{spec['path']}: missing __SHARED_DATA_LMA = LOADADDR(.shared_data);"
+                assert re.search(
+                    r"^\s*__LRAM_BEGIN\s*=\s*__BSS_BEGIN\s*;",
+                    cleaned,
+                    re.M,
+                ), (
+                    f"{spec['path']}: RAM-HIL __LRAM_BEGIN must start at __BSS_BEGIN "
+                    "to preserve .hil_mailbox and .data during rh850_crt0.s ECC zeroing"
+                )
             assert re.search(
                 r"\.shared_bss\s*\(\s*NOLOAD\s*\)\s*:\s*ALIGN\s*\(\s*4\s*\)\s*\{[^}]*"
                 r"__SHARED_BSS_BEGIN\s*=\s*\.;[^}]*\*\(\.shared_bss\s+\.shared_bss\.\*\)[^}]*"
@@ -1142,12 +1190,26 @@ def verify_static_contracts(root: Path) -> None:
             assert "ldsr r0, 4, 1" not in src, (
                 f"{rel_path}: RAM-HIL startup must not zero INTBP (SR4, 1)"
             )
+            assert "rh850_init_base_regs" in src, (
+                f"{rel_path}: RAM-HIL startup must initialize all base regs via rh850_init_base_regs"
+            )
             assert "rh850_run_init_array" in src, (
                 f"{rel_path}: RAM-HIL startup must invoke rh850_run_init_array"
+            )
+            assert src.index("rh850_init_base_regs") < src.index("rh850_run_init_array"), (
+                f"{rel_path}: rh850_init_base_regs must run before rh850_run_init_array"
             )
             assert src.index("rh850_run_init_array") < src.index(f"jarl {entry_sym}, r31"), (
                 f"{rel_path}: rh850_run_init_array must run before jarl {entry_sym}, r31"
             )
+            assert re.search(
+                r"\.ifdef\s+RH850_CCRH\s*\n\s*jarl\s+_rust_main,\s*r31\s*\n\.else\s*\n\s*jarl\s+rust_main,\s*r31\s*\n\.endif",
+                src,
+            ), f"{rel_path}: missing .ifdef RH850_CCRH branch for _rust_main vs rust_main"
+            assert re.search(
+                r"\.globl\s+_halt\s*\n\.ifdef\s+RH850_CCRH\s*\n\s*\.globl\s+__halt\s*\n__halt:\s*\n\.endif\s*\n_halt:",
+                src,
+            ), f"{rel_path}: missing .ifdef RH850_CCRH export of __halt alongside _halt"
 
         if rel_path == "bsp/rh850-u2x/start.s":
             for req in (
@@ -1461,6 +1523,42 @@ def run_self_test() -> None:
                 "  .shared_noinit (NOLOAD) : ALIGN(4)\n  {\n    __SHARED_NOINIT_BEGIN = .;\n    *(.shared_noinit .shared_noinit.*)\n    . = ALIGN(4);\n    __SHARED_NOINIT_END = .;\n  } > CLUSTER_RAM",
                 "",
             ),
+            (
+                "drop_rh850_ram_hil_base_regs",
+                "bsp/rh850-u2x/start_ram.s",
+                "\trh850_init_base_regs",
+                "\tmov __STACK_BEGIN, r3\n\tmov __gp, r4",
+            ),
+            (
+                "drop_rh850_ram_hil_ccrh_entry",
+                "bsp/rh850-u2x/start_ram.s",
+                ".ifdef RH850_CCRH\n\tjarl _rust_main, r31\n.else\n\tjarl rust_main, r31\n.endif",
+                "\tjarl rust_main, r31",
+            ),
+            (
+                "drop_rh850_ram_hil_ccrh_halt",
+                "bsp/rh850-u2x/start_ram.s",
+                ".ifdef RH850_CCRH\n\t.globl __halt\n__halt:\n.endif\n",
+                "",
+            ),
+            (
+                "drop_rh850_ram_hil_tp",
+                "bsp/rh850-u2x/ram-hil-u2b-std.x",
+                "PROVIDE(__tp = ORIGIN(CLUSTER_RAM));\n",
+                "",
+            ),
+            (
+                "rh850_ram_hil_lram_clobbers_mailbox",
+                "bsp/rh850-u2x/ram-hil-u2b-std.x",
+                "__LRAM_BEGIN = __BSS_BEGIN;",
+                "__LRAM_BEGIN = ORIGIN(LOCAL_RAM);",
+            ),
+            (
+                "drop_tricore_ram_hil_copy_table",
+                "bsp/tricore-tc4xx/ram-hil-std.x",
+                "  .copy_sec : ALIGN(4)\n  {\n    __copy_table = .;\n    LONG(-1); LONG(-1); LONG(-1);\n  } > DSPR0_DATA\n",
+                "",
+            ),
         ]
 
         for name, rel_file, old, new in mutations:
@@ -1670,6 +1768,11 @@ rh850_shared_noinit_probe:
 \t.section __llvm_prf_bits,"aw",@progbits
 \t.p2align 3
 \t.long 0, 0
+\t.section .shared_data,"aw",@progbits
+\t.globl _shared_data_probe
+\t.p2align 2
+_shared_data_probe:
+\t.long 0xCAFEBABE
 \t.section .shared_bss,"aw",@nobits
 \t.globl _shared_bss_probe
 \t.p2align 2
@@ -1835,7 +1938,14 @@ _default_exception_handler:
                         )
             else:
                 reloc_syms = parsed_obj.relocation_symbols()
-                for req_sym in ("__init_array_start", "__init_array_end"):
+                for req_sym in (
+                    "__STACK_BEGIN",
+                    "__gp",
+                    "__tp",
+                    "__ep",
+                    "__init_array_start",
+                    "__init_array_end",
+                ):
                     assert req_sym in reloc_syms, f"{rel_path}: missing relocation {req_sym}"
             start_objs[rel_path] = obj
 
@@ -2017,6 +2127,14 @@ _default_exception_handler:
                             assert s.sh_addr in copy_tbl and copy_tbl[s.sh_addr][1] == s.sh_size, (
                                 f"{spec['path']}: __copy_table mismatch for {c_sec}"
                             )
+                    elif spec["ram_only"]:
+                        assert ".copy_sec" in secs, f"{spec['path']}: missing .copy_sec section"
+                        assert syms.get("__copy_table") == secs[".copy_sec"].sh_addr, (
+                            f"{spec['path']}: __copy_table symbol must match .copy_sec address"
+                        )
+                        assert _extract_copy_table(elf) == {}, (
+                            f"{spec['path']}: RAM-HIL __copy_table must be empty and terminated"
+                        )
 
                     if spec["start"] not in checked_tc_disasm:
                         dis = _run([llvm_objdump, "-d", f"--mcpu={spec['cpu']}", str(elf_path)], capture=True).stdout
@@ -2082,14 +2200,9 @@ _default_exception_handler:
                             ("lockstep mov r0, r31", r"\bmov\s+r0,\s*r31\b"),
                             ("stack pointer r3", r"\bmov\s+-?(?:0x[0-9a-f]+|\d+),\s*r3\b"),
                             ("gp r4", r"\bmov\s+-?(?:0x[0-9a-f]+|\d+),\s*r4\b"),
+                            ("tp r5", r"\bmov\s+-?(?:0x[0-9a-f]+|\d+),\s*r5\b"),
+                            ("ep r30", r"\bmov\s+-?(?:0x[0-9a-f]+|\d+),\s*r30\b"),
                         ]
-                        if spec["start"] in ("bsp/rh850-u2x/start.s", "runtime/c/crt/rh850_crt0.s"):
-                            base_pats.extend(
-                                [
-                                    ("tp r5", r"\bmov\s+-?(?:0x[0-9a-f]+|\d+),\s*r5\b"),
-                                    ("ep r30", r"\bmov\s+-?(?:0x[0-9a-f]+|\d+),\s*r30\b"),
-                                ]
-                            )
                         if spec["start"] == "bsp/rh850-u2x/start.s":
                             base_pats.append(("PEID read", r"\bstsr\s+0,\s*r6,\s*2\b"))
                         if spec["start"] in ("bsp/rh850-u2x/start.s", "bsp/rh850-u2x/start_ram.s"):
@@ -2223,6 +2336,212 @@ _default_trap_handler:
             def_addr = syms_d["_default_trap_handler"]
             assert text_sec_d.sh_addr <= def_addr < text_sec_d.sh_addr + text_sec_d.sh_size, (
                 f"{start_rel}: overridden _default_trap_handler did not resolve to user .text handler"
+            )
+
+        # Verify sysroot crt0.o + std RAM-HIL linker scripts and RH850 CC-RH start_ram.s.
+        rh_ram_ranges = ((0xFDE00000, 0xFDE10000), (0xFE000000, 0xFE040000))
+        tc_ram_std_ranges = ((0x70010000, 0x70031000), (0x70100000, 0x70110000))
+
+        # 1) runtime/c/crt/rh850_crt0.s + bsp/rh850-u2x/ram-hil-u2b-std.x
+        rh_crt_ram_elf = work / "rh850_crt0_ram_hil_std.elf"
+        _run(
+            [
+                lld,
+                "-flavor",
+                "gnu",
+                "-T",
+                str(ROOT / "bsp/rh850-u2x/ram-hil-u2b-std.x"),
+                str(start_objs["runtime/c/crt/rh850_crt0.s"]),
+                str(rh_fix_o),
+                "-o",
+                str(rh_crt_ram_elf),
+            ]
+        )
+        elf_rh_crt = _parse_elf32_checked(rh_crt_ram_elf)
+        syms_rh_crt = elf_rh_crt.symbols()
+        for ph in elf_rh_crt.program_headers():
+            if ph.p_type != elf32_util.PT_LOAD or ph.p_memsz == 0:
+                continue
+            assert elf32_util.in_ram(ph.p_vaddr, ph.p_memsz, rh_ram_ranges), (
+                f"rh850_crt0.s + ram-hil-u2b-std.x: PT_LOAD VMA 0x{ph.p_vaddr:08x}+{ph.p_memsz} outside RAM"
+            )
+            if ph.p_filesz > 0:
+                assert elf32_util.in_ram(ph.p_paddr, ph.p_filesz, rh_ram_ranges), (
+                    f"rh850_crt0.s + ram-hil-u2b-std.x: PT_LOAD LMA 0x{ph.p_paddr:08x}+{ph.p_filesz} outside RAM"
+                )
+        assert syms_rh_crt["__tp"] == 0xFE000000, "ram-hil-u2b-std.x: __tp must equal ORIGIN(CLUSTER_RAM)"
+        assert syms_rh_crt["__ep"] == 0xFDE00000, "ram-hil-u2b-std.x: __ep must equal ORIGIN(LOCAL_RAM)"
+        assert syms_rh_crt["__SHARED_DATA_LMA"] == syms_rh_crt["__SHARED_DATA_BEGIN"], (
+            "ram-hil-u2b-std.x: .shared_data must be RAM-resident (__SHARED_DATA_LMA == __SHARED_DATA_BEGIN)"
+        )
+        assert syms_rh_crt["__SHARED_DATA_BEGIN"] < syms_rh_crt["__SHARED_DATA_END"], (
+            "ram-hil-u2b-std.x: empty __SHARED_DATA_BEGIN..__SHARED_DATA_END range"
+        )
+        assert 0xFE000000 <= syms_rh_crt["_shared_data_probe"] < 0xFE040000, (
+            "ram-hil-u2b-std.x: _shared_data_probe must reside in CLUSTER_RAM"
+        )
+        assert syms_rh_crt["__MAILBOX_BEGIN"] < syms_rh_crt["__MAILBOX_END"] <= syms_rh_crt["__LRAM_BEGIN"], (
+            "ram-hil-u2b-std.x: .hil_mailbox must lie strictly before __LRAM_BEGIN"
+        )
+        assert syms_rh_crt["__DATA_BEGIN"] < syms_rh_crt["__DATA_END"] <= syms_rh_crt["__LRAM_BEGIN"], (
+            "ram-hil-u2b-std.x: .data must lie strictly before __LRAM_BEGIN"
+        )
+        assert syms_rh_crt["__LRAM_BEGIN"] <= syms_rh_crt["__BSS_BEGIN"] < syms_rh_crt["__BSS_END"] <= syms_rh_crt["__LRAM_END"], (
+            "ram-hil-u2b-std.x: .bss must lie within __LRAM_BEGIN..__LRAM_END"
+        )
+
+        # 2) runtime/c/crt/tricore_crt0.s + bsp/tricore-tc4xx/ram-hil-std.x
+        tc_crt_tc4dx_o = work / "tricore_crt0_tc4dx.o"
+        _run(
+            [
+                llvm_mc,
+                "-triple=tricore-unknown-none-eabi",
+                "-mcpu=tc4dx",
+                *mc_inc,
+                "-filetype=obj",
+                str(ROOT / "runtime/c/crt/tricore_crt0.s"),
+                "-o",
+                str(tc_crt_tc4dx_o),
+            ]
+        )
+        tc_crt_ram_elf = work / "tricore_crt0_ram_hil_std.elf"
+        _run(
+            [
+                lld,
+                "-flavor",
+                "gnu",
+                "-T",
+                str(ROOT / "bsp/tricore-tc4xx/ram-hil-std.x"),
+                str(tc_crt_tc4dx_o),
+                str(tc_fix_objs["tc4dx"]),
+                "-o",
+                str(tc_crt_ram_elf),
+            ]
+        )
+        elf_tc_crt = _parse_elf32_checked(tc_crt_ram_elf)
+        secs_tc_crt = _sections_by_name(elf_tc_crt)
+        syms_tc_crt = elf_tc_crt.symbols()
+        for ph in elf_tc_crt.program_headers():
+            if ph.p_type != elf32_util.PT_LOAD or ph.p_memsz == 0:
+                continue
+            assert elf32_util.in_ram(ph.p_vaddr, ph.p_memsz, tc_ram_std_ranges), (
+                f"tricore_crt0.s + ram-hil-std.x: PT_LOAD VMA 0x{ph.p_vaddr:08x}+{ph.p_memsz} outside RAM"
+            )
+            if ph.p_filesz > 0:
+                assert elf32_util.in_ram(ph.p_paddr, ph.p_filesz, tc_ram_std_ranges), (
+                    f"tricore_crt0.s + ram-hil-std.x: PT_LOAD LMA 0x{ph.p_paddr:08x}+{ph.p_filesz} outside RAM"
+                )
+        assert ".copy_sec" in secs_tc_crt, "tricore_crt0.s + ram-hil-std.x: missing .copy_sec"
+        assert syms_tc_crt.get("__copy_table") == secs_tc_crt[".copy_sec"].sh_addr, (
+            "tricore_crt0.s + ram-hil-std.x: __copy_table must match .copy_sec address"
+        )
+        assert _extract_copy_table(elf_tc_crt) == {}, (
+            "tricore_crt0.s + ram-hil-std.x: __copy_table must be empty and terminated"
+        )
+        tc_crt_clear = _extract_clear_table(elf_tc_crt)
+        for bss_sec in (".bss", ".sbss", ".sbss3", ".sbss4"):
+            s = secs_tc_crt[bss_sec]
+            assert tc_crt_clear.get(s.sh_addr) == s.sh_size, (
+                f"tricore_crt0.s + ram-hil-std.x: __clear_table mismatch for {bss_sec}"
+            )
+        if ".mailbox" in secs_tc_crt:
+            assert secs_tc_crt[".mailbox"].sh_addr not in tc_crt_clear, (
+                "tricore_crt0.s + ram-hil-std.x: .mailbox must not be cleared by __clear_table"
+            )
+
+        # 3) bsp/rh850-u2x/start_ram.s (-defsym=RH850_CCRH=1) + bsp/rh850-u2x/ram-hil-u2b.x
+        rh_ram_ccrh_o = work / "rh850_start_ram_ccrh.o"
+        _run(
+            [
+                llvm_mc,
+                "-triple=rh850-unknown-none-eabi",
+                "-mcpu=rh850g4mh",
+                "-defsym=RH850_CCRH=1",
+                *mc_inc,
+                "-filetype=obj",
+                str(ROOT / "bsp/rh850-u2x/start_ram.s"),
+                "-o",
+                str(rh_ram_ccrh_o),
+            ]
+        )
+        parsed_ccrh_obj = _parse_elf32_checked(rh_ram_ccrh_o)
+        ccrh_relocs = parsed_ccrh_obj.relocation_symbols()
+        for req_sym in ("_rust_main", "__STACK_BEGIN", "__gp", "__tp", "__ep"):
+            assert req_sym in ccrh_relocs, (
+                f"start_ram.s (RH850_CCRH=1): missing relocation {req_sym}"
+            )
+        assert "rust_main" not in ccrh_relocs, (
+            "start_ram.s (RH850_CCRH=1): must call _rust_main, not rust_main"
+        )
+        rh_ccrh_ram_fix_s = work / "rh_ccrh_ram_fix.s"
+        rh_ccrh_ram_fix_s.write_text(
+            '\t.section .text,"ax",@progbits\n'
+            "\t.globl _rust_main\n"
+            "\t.p2align 2\n"
+            "_rust_main:\n"
+            "\tmov 0, r10\n"
+            "\tjmp [r31]\n"
+            '\t.section .rodata,"a",@progbits\n'
+            "\t.p2align 2\n"
+            "\t.long __halt\n",
+            encoding="utf-8",
+        )
+        rh_ccrh_ram_fix_o = work / "rh_ccrh_ram_fix.o"
+        _run(
+            [
+                llvm_mc,
+                "-triple=rh850-unknown-none-eabi",
+                "-mcpu=rh850g4mh",
+                "-filetype=obj",
+                str(rh_ccrh_ram_fix_s),
+                "-o",
+                str(rh_ccrh_ram_fix_o),
+            ]
+        )
+        rh_ccrh_ram_elf = work / "rh850_start_ram_ccrh.elf"
+        _run(
+            [
+                lld,
+                "-flavor",
+                "gnu",
+                "-T",
+                str(ROOT / "bsp/rh850-u2x/ram-hil-u2b.x"),
+                str(rh_ram_ccrh_o),
+                str(rh_ccrh_ram_fix_o),
+                "-o",
+                str(rh_ccrh_ram_elf),
+            ]
+        )
+        elf_rh_ccrh = _parse_elf32_checked(rh_ccrh_ram_elf)
+        syms_rh_ccrh = elf_rh_ccrh.symbols()
+        for ph in elf_rh_ccrh.program_headers():
+            if ph.p_type != elf32_util.PT_LOAD or ph.p_memsz == 0:
+                continue
+            assert elf32_util.in_ram(ph.p_vaddr, ph.p_memsz, rh_ram_ranges), (
+                f"start_ram.s (RH850_CCRH=1) + ram-hil-u2b.x: PT_LOAD VMA 0x{ph.p_vaddr:08x}+{ph.p_memsz} outside RAM"
+            )
+            if ph.p_filesz > 0:
+                assert elf32_util.in_ram(ph.p_paddr, ph.p_filesz, rh_ram_ranges), (
+                    f"start_ram.s (RH850_CCRH=1) + ram-hil-u2b.x: PT_LOAD LMA 0x{ph.p_paddr:08x}+{ph.p_filesz} outside RAM"
+                )
+        for req_sym in ("_rust_main", "__halt", "_halt", "__tp", "__ep"):
+            assert req_sym in syms_rh_ccrh, (
+                f"start_ram.s (RH850_CCRH=1) + ram-hil-u2b.x: missing symbol {req_sym}"
+            )
+        assert syms_rh_ccrh["__halt"] == syms_rh_ccrh["_halt"], (
+            "start_ram.s (RH850_CCRH=1): __halt must alias _halt"
+        )
+        assert syms_rh_ccrh["__tp"] == 0xFE000000, "ram-hil-u2b.x: __tp must equal ORIGIN(CLUSTER_RAM)"
+        assert syms_rh_ccrh["__ep"] == 0xFDE00000, "ram-hil-u2b.x: __ep must equal ORIGIN(LOCAL_RAM)"
+        ccrh_dis = _run([llvm_objdump, "-d", "--mcpu=rh850g4mh", str(rh_ccrh_ram_elf)], capture=True).stdout
+        for label, pat in (
+            ("stack pointer r3", r"\bmov\s+-?(?:0x[0-9a-f]+|\d+),\s*r3\b"),
+            ("gp r4", r"\bmov\s+-?(?:0x[0-9a-f]+|\d+),\s*r4\b"),
+            ("tp r5", r"\bmov\s+-?(?:0x[0-9a-f]+|\d+),\s*r5\b"),
+            ("ep r30", r"\bmov\s+-?(?:0x[0-9a-f]+|\d+),\s*r30\b"),
+        ):
+            assert re.search(pat, ccrh_dis, re.I), (
+                f"start_ram.s (RH850_CCRH=1): disassembly missing {label}"
             )
 
 

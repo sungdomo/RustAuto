@@ -271,6 +271,31 @@ impl<'a> CallGraph<'a> {
         self.names.len()
     }
 
+    pub(super) fn collect_reachable_mask<'b>(
+        &self,
+        roots: impl IntoIterator<Item = &'b str>,
+    ) -> Vec<bool> {
+        let mut visited = vec![false; self.len()];
+        let mut stack = Vec::new();
+        for root in roots {
+            if let Some(&id) = self.name_to_id.get(root)
+                && !visited[id]
+            {
+                visited[id] = true;
+                stack.push(id);
+            }
+        }
+        while let Some(cur) = stack.pop() {
+            for &(callee_id, _) in &self.adj[cur] {
+                if !visited[callee_id] {
+                    visited[callee_id] = true;
+                    stack.push(callee_id);
+                }
+            }
+        }
+        visited
+    }
+
     #[cfg(test)]
     pub(super) fn compute_scc_partition(&self) -> SccPartition {
         self.compute_scc_partition_with_bounds(&BTreeMap::new()).0
@@ -1125,30 +1150,4 @@ impl WorstScratch {
         }
         self.current_gen
     }
-}
-
-pub(super) fn collect_reachable(
-    roots: &[String],
-    funcs: &BTreeMap<String, FuncInfo>,
-) -> BTreeSet<String> {
-    let mut visited = BTreeSet::new();
-    let mut stack: Vec<String> = roots.to_vec();
-    while let Some(cur) = stack.pop() {
-        if !visited.insert(cur.clone()) {
-            continue;
-        }
-        if let Some(fi) = funcs.get(&cur) {
-            for edge in &fi.direct_calls {
-                if !visited.contains(&edge.target) {
-                    stack.push(edge.target.clone());
-                }
-            }
-            for callee in &fi.bound_indirect_callees {
-                if !visited.contains(callee) {
-                    stack.push(callee.clone());
-                }
-            }
-        }
-    }
-    visited
 }

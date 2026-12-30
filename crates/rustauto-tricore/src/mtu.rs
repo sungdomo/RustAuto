@@ -16,6 +16,8 @@ pub enum MtuError {
     MbistTimeout,
     /// Hardware MBIST reported a memory fault with the captured `MC_MSTATUS` value.
     MbistFault(u16),
+    /// Hardware denied the register-protection unlock (`ENDINIT` timeout or `PROT` state transition denied).
+    ProtectionDenied,
 }
 
 /// Decoded MBIST completion status from an SSH `MC_MSTATUS` register.
@@ -135,14 +137,14 @@ impl MtuRegs {
     unsafe fn enable_mtu_clock(
         &self,
         timeout_loops: u32,
-        with_unlocked: impl Fn(&mut dyn FnMut()),
+        with_unlocked: impl Fn(&mut dyn FnMut()) -> Result<(), MtuError>,
     ) -> Result<(), MtuError> {
         let clc = self.clc as *mut u32;
         unsafe {
             with_unlocked(&mut || {
                 write_volatile(clc, 0);
                 dsync();
-            });
+            })?;
             let mut remaining = timeout_loops;
             while (read_volatile(clc) & CLC_DISS_MASK) != 0 {
                 if remaining == 0 {
@@ -162,7 +164,7 @@ impl MtuRegs {
         config: Option<(u16, u16)>,
         mcontrol_val: u16,
         timeout_loops: u32,
-        with_unlocked: impl Fn(&mut dyn FnMut()),
+        with_unlocked: impl Fn(&mut dyn FnMut()) -> Result<(), MtuError>,
     ) -> Result<MbistStatus, MtuError> {
         let mc_base = self.mc_base_addr(ssh_index)?;
         let (memtest_addr, memtest_mask) = self.memtest_reg_and_mask(ssh_index)?;
@@ -183,13 +185,13 @@ impl MtuRegs {
                 }
                 write_volatile(mcontrol, mcontrol_val);
                 dsync();
-            });
+            })?;
 
             let mut remaining = timeout_loops;
             let mut raw = read_volatile(mstatus);
             while (raw & MSTATUS_DONE) == 0 {
                 if remaining == 0 {
-                    with_unlocked(&mut || {
+                    let _ = with_unlocked(&mut || {
                         let cur = read_volatile(memtest);
                         write_volatile(memtest, cur & !memtest_mask);
                         dsync();
@@ -206,7 +208,7 @@ impl MtuRegs {
                 let cur = read_volatile(memtest);
                 write_volatile(memtest, cur & !memtest_mask);
                 dsync();
-            });
+            })?;
 
             let decoded = MbistStatus::from_raw(raw);
             if decoded.fail {
@@ -221,7 +223,7 @@ impl MtuRegs {
         &self,
         ssh_index: u8,
         timeout_loops: u32,
-        with_unlocked: impl Fn(&mut dyn FnMut()),
+        with_unlocked: impl Fn(&mut dyn FnMut()) -> Result<(), MtuError>,
     ) -> Result<(), MtuError> {
         unsafe {
             self.run_ssh_op(
@@ -242,7 +244,7 @@ impl MtuRegs {
         config0: u16,
         config1: u16,
         timeout_loops: u32,
-        with_unlocked: impl Fn(&mut dyn FnMut()),
+        with_unlocked: impl Fn(&mut dyn FnMut()) -> Result<(), MtuError>,
     ) -> Result<MbistStatus, MtuError> {
         unsafe {
             self.run_ssh_op(
@@ -261,8 +263,8 @@ impl MtuRegs {
         pspr_ssh: u8,
         dlmu_ssh: u8,
         timeout_loops: u32,
-        with_clock_unlocked: impl Fn(&mut dyn FnMut()),
-        with_safety_unlocked: impl Fn(&mut dyn FnMut()),
+        with_clock_unlocked: impl Fn(&mut dyn FnMut()) -> Result<(), MtuError>,
+        with_safety_unlocked: impl Fn(&mut dyn FnMut()) -> Result<(), MtuError>,
     ) -> Result<(), MtuError> {
         unsafe {
             self.enable_mtu_clock(timeout_loops, with_clock_unlocked)?;
@@ -343,14 +345,19 @@ pub mod tc3xx {
         REGS.memtest_reg_and_mask(ssh_index)
     }
 
-    /// Enable the TC3xx MTU module clock (`MTU_CLC.DISR = 0`) under CPU0 `ENDINIT`.
+    /// Enable the TC3xx MTU module clock (`MTU_CLC.DISR = 0`) under the calling
+    /// core's CPU `ENDINIT`.
     ///
     /// # Safety
     /// Requires TC3xx silicon and supervisor privilege.
     #[inline]
     pub unsafe fn enable_mtu_clock(timeout_loops: u32) -> Result<(), MtuError> {
         unsafe {
-            REGS.enable_mtu_clock(timeout_loops, |f| endinit::with_cpu_endinit_unlocked(0, f))
+            let cpu = endinit::current_cpu_id();
+            REGS.enable_mtu_clock(timeout_loops, |f| {
+                endinit::try_with_cpu_endinit_unlocked(cpu, f)
+                    .map_err(|_| MtuError::ProtectionDenied)
+            })
         }
     }
 
@@ -364,7 +371,7 @@ pub mod tc3xx {
     pub unsafe fn init_sram_ecc(ssh_index: u8, timeout_loops: u32) -> Result<(), MtuError> {
         unsafe {
             REGS.init_sram_ecc(ssh_index, timeout_loops, |f| {
-                endinit::with_safety_endinit_unlocked(f)
+                endinit::try_with_safety_endinit_unlocked(f).map_err(|_| MtuError::ProtectionDenied)
             })
         }
     }
@@ -384,7 +391,7 @@ pub mod tc3xx {
     ) -> Result<MbistStatus, MtuError> {
         unsafe {
             REGS.run_mbist(ssh_index, config0, config1, timeout_loops, |f| {
-                endinit::with_safety_endinit_unlocked(f)
+                endinit::try_with_safety_endinit_unlocked(f).map_err(|_| MtuError::ProtectionDenied)
             })
         }
     }
@@ -398,12 +405,19 @@ pub mod tc3xx {
     #[inline]
     pub unsafe fn init_core0_srams_ecc(timeout_loops: u32) -> Result<(), MtuError> {
         unsafe {
+            let cpu = endinit::current_cpu_id();
             REGS.init_core0_srams_ecc(
                 ssh::CPU0_PSPR,
                 ssh::CPU0_DLMU,
                 timeout_loops,
-                |f| endinit::with_cpu_endinit_unlocked(0, f),
-                |f| endinit::with_safety_endinit_unlocked(f),
+                |f| {
+                    endinit::try_with_cpu_endinit_unlocked(cpu, f)
+                        .map_err(|_| MtuError::ProtectionDenied)
+                },
+                |f| {
+                    endinit::try_with_safety_endinit_unlocked(f)
+                        .map_err(|_| MtuError::ProtectionDenied)
+                },
             )
         }
     }
@@ -480,8 +494,9 @@ pub mod tc4xx {
     #[inline]
     pub unsafe fn enable_mtu_clock(timeout_loops: u32) -> Result<(), MtuError> {
         unsafe {
-            #[allow(deprecated)]
-            REGS.enable_mtu_clock(timeout_loops, |f| prot::with_prot_config(MTU_PROTSE, f))
+            REGS.enable_mtu_clock(timeout_loops, |f| {
+                prot::try_with_prot_config(MTU_PROTSE, f).map_err(|_| MtuError::ProtectionDenied)
+            })
         }
     }
 
@@ -493,9 +508,8 @@ pub mod tc4xx {
     #[inline]
     pub unsafe fn init_sram_ecc(ssh_index: u8, timeout_loops: u32) -> Result<(), MtuError> {
         unsafe {
-            #[allow(deprecated)]
             REGS.init_sram_ecc(ssh_index, timeout_loops, |f| {
-                prot::with_prot_config(MTU_PROTSE, f)
+                prot::try_with_prot_config(MTU_PROTSE, f).map_err(|_| MtuError::ProtectionDenied)
             })
         }
     }
@@ -513,9 +527,8 @@ pub mod tc4xx {
         timeout_loops: u32,
     ) -> Result<MbistStatus, MtuError> {
         unsafe {
-            #[allow(deprecated)]
             REGS.run_mbist(ssh_index, config0, config1, timeout_loops, |f| {
-                prot::with_prot_config(MTU_PROTSE, f)
+                prot::try_with_prot_config(MTU_PROTSE, f).map_err(|_| MtuError::ProtectionDenied)
             })
         }
     }
@@ -528,13 +541,18 @@ pub mod tc4xx {
     #[inline]
     pub unsafe fn init_core0_srams_ecc(timeout_loops: u32) -> Result<(), MtuError> {
         unsafe {
-            #[allow(deprecated)]
             REGS.init_core0_srams_ecc(
                 ssh::CPU0_PSPR,
                 ssh::CPU0_DLMU,
                 timeout_loops,
-                |f| prot::with_prot_config(MTU_PROTSE, f),
-                |f| prot::with_prot_config(MTU_PROTSE, f),
+                |f| {
+                    prot::try_with_prot_config(MTU_PROTSE, f)
+                        .map_err(|_| MtuError::ProtectionDenied)
+                },
+                |f| {
+                    prot::try_with_prot_config(MTU_PROTSE, f)
+                        .map_err(|_| MtuError::ProtectionDenied)
+                },
             )
         }
     }

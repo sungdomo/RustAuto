@@ -1100,7 +1100,72 @@ class TestCiCacheStamps(unittest.TestCase):
         for dep in py_deps:
             self.assertTrue(dep.startswith("test-python-host-"))
 
-        # Verify dry-run commands for Cargo target-dir isolation and CMake -j1
+        # 8. test-lto: 12 cross ELFs + 3 host binaries, with FFI .bc.o dependencies
+        lto_deps = prereqs.get("test-lto", [])
+        self.assertIn("test-link", lto_deps)
+        self.assertIn("install-toolchain", lto_deps)
+        expected_lto_c_cpp_elfs = [
+            f"build/clang-lto/{stem}_{mode}.elf"
+            for mode in ("flto", "fltothin")
+            for stem in ("c_tc37", "c_tc49", "c_rh850", "cpp_tc37", "cpp_rh850")
+        ]
+        expected_lto_ffi_elfs = [
+            "build/clang-lto/ffi_tc37_thinlto.elf",
+            "build/clang-lto/ffi_rh850_thinlto.elf",
+        ]
+        expected_lto_host_bins = [
+            "build/clang-lto/host_c",
+            "build/clang-lto/host_cpp",
+            "build/clang-lto/ffi_host",
+        ]
+        for dep in expected_lto_c_cpp_elfs + expected_lto_ffi_elfs + expected_lto_host_bins:
+            self.assertIn(dep, lto_deps)
+        for elf in expected_lto_c_cpp_elfs + expected_lto_ffi_elfs:
+            self.assertIn("build/stamps/install-toolchain.stamp", prereqs.get(elf, []))
+        self.assertIn(
+            "build/clang-lto/ffi_c_tc37.bc.o",
+            prereqs.get("build/clang-lto/ffi_tc37_thinlto.elf", []),
+        )
+        self.assertIn(
+            "build/clang-lto/ffi_c_rh850.bc.o",
+            prereqs.get("build/clang-lto/ffi_rh850_thinlto.elf", []),
+        )
+        self.assertIn(
+            "build/stamps/install-toolchain.stamp",
+            prereqs.get("build/clang-lto/ffi_c_tc37.bc.o", []),
+        )
+        self.assertIn(
+            "build/stamps/install-toolchain.stamp",
+            prereqs.get("build/clang-lto/ffi_c_rh850.bc.o", []),
+        )
+
+        # 9. test-package-standalone: 16 per-target ELFs depending on single unpack stamp
+        pkg_standalone_deps = prereqs.get("test-package-standalone", [])
+        self.assertIn("package-toolchain", pkg_standalone_deps)
+        self.assertIn(
+            "package-toolchain",
+            prereqs.get("build/package-standalone/.unpacked.stamp", []),
+        )
+        expected_pkg_standalone_elfs = (
+            [
+                f"build/package-standalone/cargo-nostd-demo/{tgt}/release/cargo-nostd-demo"
+                for tgt in SYSROOT_TARGETS
+            ]
+            + [
+                f"build/package-standalone/cargo-c-ffi-demo/{tgt}/release/cargo-c-ffi-demo"
+                for tgt in SYSROOT_TARGETS
+            ]
+            + [
+                f"build/package-standalone/cargo-std-demo/{tgt}/release/cargo-std-demo"
+                for tgt in std_targets
+            ]
+        )
+        self.assertEqual(len(expected_pkg_standalone_elfs), 16)
+        for elf in expected_pkg_standalone_elfs:
+            self.assertIn(elf, pkg_standalone_deps)
+            self.assertIn("build/package-standalone/.unpacked.stamp", prereqs.get(elf, []))
+
+        # Verify dry-run commands for Cargo target-dir isolation, CMake -j1, test-lto, and test-package-standalone
         with tempfile.TemporaryDirectory(prefix="rustauto-dryrun-decomp-") as td:
             ws = Path(td)
             _prepare_mock_workspace(ws)
@@ -1113,6 +1178,13 @@ class TestCiCacheStamps(unittest.TestCase):
             cmake_out = _run_make_dry_run(ws, ["test-cmake-example"], extra_args=["-j4"])
             self.assertIn("cmake --build build/cmake-demo/tc37x -j1", cmake_out)
             self.assertNotIn("cmake --build build/cmake-demo/tc37x -j$", cmake_out)
+            lto_out = _run_make_dry_run(ws, ["test-lto"], extra_args=["-j4"])
+            self.assertIn("build/clang-lto/ffi_c_tc37.bc.o", lto_out)
+            self.assertIn("build/clang-lto/ffi_tc37_thinlto.elf", lto_out)
+            self.assertIn("scripts/run-qemu-check.py", lto_out)
+            pkg_out = _run_make_dry_run(ws, ["test-package-standalone"], extra_args=["-j4"])
+            for demo in ("cargo-nostd-demo", "cargo-c-ffi-demo", "cargo-std-demo"):
+                self.assertIn(f"build/package-standalone/.target/{demo}/$t", pkg_out)
 
     def test_reproducibility_sha256_parallel_matches_serial(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rustauto-repro-par-") as td:

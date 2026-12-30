@@ -82,6 +82,9 @@ pub struct DebuggerProfile {
     pub ude_interface: &'static str,
     pub t32_banner: &'static str,
     pub t32_default_mode: &'static str,
+    pub t32_flash_guard_prompt: &'static str,
+    pub t32_flash_abort_msg: &'static str,
+    pub t32_mailbox_range: Option<&'static str>,
     pub entry_symbol: &'static str,
     pub gdb_port: u16,
     pub board_label: &'static str,
@@ -109,6 +112,25 @@ impl DebuggerProfile {
             BoardMode::Silicon => "flash",
             BoardMode::Qemu | BoardMode::Iss | BoardMode::RamHil => "ram",
         };
+        let (t32_flash_guard_prompt, t32_flash_abort_msg, t32_mailbox_range) = match target
+            .cpu_profile
+        {
+            CpuProfile::Tc162 => (
+                "Erase and program PFLASH for '&elf'? Confirm UCB/BMHD blocks are unlocked (not CONFIRMATION_CONFIRMED 0x57B5327F) before continuing.",
+                "PFLASH programming aborted by user.",
+                None,
+            ),
+            CpuProfile::Tc18 => (
+                "Erase and program PFLASH00 for '&elf'? Confirm UCB/BMHD blocks are unlocked (not CONFIRMATION_CONFIRMED 0x57B5327F) before continuing.",
+                "PFLASH programming aborted by user.",
+                Some("0x70030000++0x7F"),
+            ),
+            CpuProfile::G3m | CpuProfile::G4mh => (
+                "Erase and program Code Flash for '&elf'? Confirm Option Bytes (OPBT) and security/UCB protection settings are safe before continuing.",
+                "Code Flash programming aborted by user.",
+                Some("0xFDE00000++0x3F"),
+            ),
+        };
         let board_label = match board {
             BoardMode::Qemu => "QEMU",
             BoardMode::Iss => "Renesas ISS",
@@ -133,6 +155,9 @@ impl DebuggerProfile {
             ude_interface: device.ude_interface,
             t32_banner: device.t32_banner,
             t32_default_mode,
+            t32_flash_guard_prompt,
+            t32_flash_abort_msg,
+            t32_mailbox_range,
             entry_symbol,
             gdb_port: bsp.gdb_port,
             board_label,
