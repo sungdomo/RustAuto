@@ -28,6 +28,35 @@ extern double ra_modf(double x, double *iptr);
 extern float ra_modff(float x, float *iptr);
 extern double ra_round(double x);
 extern float ra_roundf(float x);
+extern double ra_cbrt(double x);
+extern float ra_cbrtf(float x);
+extern double ra_expm1(double x);
+extern float ra_expm1f(float x);
+extern double ra_log1p(double x);
+extern float ra_log1pf(float x);
+extern double ra_asinh(double x);
+extern float ra_asinhf(float x);
+extern double ra_acosh(double x);
+extern float ra_acoshf(float x);
+extern double ra_atanh(double x);
+extern float ra_atanhf(float x);
+extern double ra_rint(double x);
+extern float ra_rintf(float x);
+extern long ra_lrint(double x);
+extern long ra_lrintf(float x);
+extern long ra_lround(double x);
+extern long ra_lroundf(float x);
+extern double ra_remainder(double x, double y);
+extern float ra_remainderf(float x, float y);
+extern double ra_scalbn(double x, int n);
+extern float ra_scalbnf(float x, int n);
+extern double ra_nextafter(double x, double y);
+extern float ra_nextafterf(float x, float y);
+extern double ra_erf(double x);
+extern float ra_erff(float x);
+extern double ra_erfc(double x);
+extern float ra_erfcf(float x);
+extern int ra_fesetround(int round);
 
 static uint32_t f32_bits(float x) {
   uint32_t u;
@@ -220,6 +249,176 @@ int main(void) {
   assert(f64_bits(ra_round(-0.0)) == f64_bits(-0.0));
   assert(ra_round(4503599627370497.0) == 4503599627370497.0);
   assert(ra_round(0.5) == 1.0 && ra_round(-0.5) == -1.0);
+
+  /* 4. Differential & edge-case tests for 14 C99 libm functions (double + float). */
+  const double cbrt_vals[] = {-1e300, -1000.0, -27.0, -2.0, -1.0, -0.125, -1e-100, -0x1.0p-1074,
+                              -0.0, 0.0, 0x1.0p-1074, 1e-100, 0.125, 1.0, 2.0, 27.0, 1000.0, 1e300};
+  for (size_t i = 0; i < sizeof(cbrt_vals) / sizeof(cbrt_vals[0]); ++i) {
+    double x = cbrt_vals[i];
+    check_close_d("cbrt", ra_cbrt(x), cbrt(x), 1e-14);
+  }
+  assert(f64_bits(ra_cbrt(-0.0)) == f64_bits(-0.0));
+  assert(isinf(ra_cbrt((double)INFINITY)) && !signbit(ra_cbrt((double)INFINITY)));
+  assert(isinf(ra_cbrt(-(double)INFINITY)) && signbit(ra_cbrt(-(double)INFINITY)));
+  assert(isnan(ra_cbrt((double)NAN)));
+
+  const float cbrtf_vals[] = {-1e35f, -27.0f, -2.0f, -0x1.0p-149f, -0.0f, 0.0f, 0x1.0p-149f, 2.0f, 27.0f, 1e35f};
+  for (size_t i = 0; i < sizeof(cbrtf_vals) / sizeof(cbrtf_vals[0]); ++i) {
+    float x = cbrtf_vals[i];
+    check_close_f("cbrtf", ra_cbrtf(x), cbrtf(x), 1e-6f);
+  }
+  assert(f32_bits(ra_cbrtf(-0.0f)) == f32_bits(-0.0f));
+  assert(isnan(ra_cbrtf(NAN)) && isinf(ra_cbrtf(INFINITY)));
+
+  /* expm1 / expm1f */
+  const double expm1_vals[] = {-100.0, -5.0, -0.5, -1e-7, -1e-15, -0x1.0p-1074, -0.0, 0.0,
+                               0x1.0p-1074, 1e-15, 1e-7, 0.25, 0.5, 1.0, 10.0, 700.0};
+  for (size_t i = 0; i < sizeof(expm1_vals) / sizeof(expm1_vals[0]); ++i) {
+    double x = expm1_vals[i];
+    check_close_d("expm1", ra_expm1(x), expm1(x), 1e-13);
+    if (fabs(x) < 80.0 && (x == 0.0 || fabs(x) > 1e-35))
+      check_close_f("expm1f", ra_expm1f((float)x), expm1f((float)x), 1e-5f);
+  }
+  assert(f64_bits(ra_expm1(-0.0)) == f64_bits(-0.0));
+  assert(f32_bits(ra_expm1f(-0.0f)) == f32_bits(-0.0f));
+  assert(ra_expm1(-(double)INFINITY) == -1.0 && isinf(ra_expm1((double)INFINITY)));
+  assert(ra_expm1f(-INFINITY) == -1.0f && isinf(ra_expm1f(INFINITY)));
+  assert(isnan(ra_expm1((double)NAN)) && isnan(ra_expm1f(NAN)));
+
+  /* log1p / log1pf */
+  const double log1p_vals[] = {-0.99, -0.5, -0.25, -1e-7, -1e-15, -0x1.0p-1074, -0.0, 0.0,
+                               0x1.0p-1074, 1e-15, 1e-7, 0.25, 0.5, 1.0, 100.0, 1e20};
+  for (size_t i = 0; i < sizeof(log1p_vals) / sizeof(log1p_vals[0]); ++i) {
+    double x = log1p_vals[i];
+    check_close_d("log1p", ra_log1p(x), log1p(x), 1e-13);
+    if (fabs(x) < 1e25 && (x == 0.0 || fabs(x) > 1e-35))
+      check_close_f("log1pf", ra_log1pf((float)x), log1pf((float)x), 1e-5f);
+  }
+  assert(f64_bits(ra_log1p(-0.0)) == f64_bits(-0.0));
+  assert(f32_bits(ra_log1pf(-0.0f)) == f32_bits(-0.0f));
+  assert(isinf(ra_log1p(-1.0)) && signbit(ra_log1p(-1.0)));
+  assert(isinf(ra_log1pf(-1.0f)) && signbit(ra_log1pf(-1.0f)));
+  assert(isnan(ra_log1p(-1.5)) && isnan(ra_log1pf(-1.5f)));
+  assert(isinf(ra_log1p((double)INFINITY)) && isinf(ra_log1pf(INFINITY)));
+
+  /* asinh / asinhf, acosh / acoshf, atanh / atanhf */
+  const double asinh_vals[] = {-1e200, -100.0, -2.0, -0.5, -1e-8, -0x1.0p-1074, -0.0, 0.0,
+                               0x1.0p-1074, 1e-8, 0.5, 2.0, 100.0, 1e200};
+  for (size_t i = 0; i < sizeof(asinh_vals) / sizeof(asinh_vals[0]); ++i) {
+    double x = asinh_vals[i];
+    check_close_d("asinh", ra_asinh(x), asinh(x), 1e-13);
+    if (fabs(x) < 1e35 && (x == 0.0 || fabs(x) > 1e-35))
+      check_close_f("asinhf", ra_asinhf((float)x), asinhf((float)x), 1e-5f);
+  }
+  assert(f64_bits(ra_asinh(-0.0)) == f64_bits(-0.0));
+  assert(isinf(ra_asinh(-(double)INFINITY)) && signbit(ra_asinh(-(double)INFINITY)));
+  assert(isnan(ra_asinh((double)NAN)) && isnan(ra_asinhf(NAN)));
+
+  const double acosh_vals[] = {1.0, 1.0 + 1e-10, 1.5, 2.0, 10.0, 1e10, 1e200};
+  for (size_t i = 0; i < sizeof(acosh_vals) / sizeof(acosh_vals[0]); ++i) {
+    double x = acosh_vals[i];
+    check_close_d("acosh", ra_acosh(x), acosh(x), 1e-12);
+    if (x < 1e35)
+      check_close_f("acoshf", ra_acoshf((float)x), acoshf((float)x), 1e-5f);
+  }
+  assert(isnan(ra_acosh(0.5)) && isnan(ra_acoshf(0.5f)));
+  assert(isinf(ra_acosh((double)INFINITY)) && isinf(ra_acoshf(INFINITY)));
+
+  const double atanh_vals[] = {-0.999, -0.5, -0.1, -1e-9, -0.0, 0.0, 1e-9, 0.1, 0.5, 0.999};
+  for (size_t i = 0; i < sizeof(atanh_vals) / sizeof(atanh_vals[0]); ++i) {
+    double x = atanh_vals[i];
+    check_close_d("atanh", ra_atanh(x), atanh(x), 1e-12);
+    check_close_f("atanhf", ra_atanhf((float)x), atanhf((float)x), 1e-5f);
+  }
+  assert(f64_bits(ra_atanh(-0.0)) == f64_bits(-0.0));
+  assert(isinf(ra_atanh(1.0)) && !signbit(ra_atanh(1.0)));
+  assert(isinf(ra_atanh(-1.0)) && signbit(ra_atanh(-1.0)));
+  assert(isnan(ra_atanh(1.5)) && isnan(ra_atanhf(-1.5f)));
+
+  /* rint / rintf / lrint / lrintf across all <fenv.h> rounding modes (0=NE,1=DN,2=UP,3=TZ) */
+  assert(ra_fesetround(0) == 0);
+  assert(ra_rint(0.5) == 0.0 && ra_rint(1.5) == 2.0 && ra_rint(2.5) == 2.0);
+  assert(f64_bits(ra_rint(-0.5)) == f64_bits(-0.0));
+  assert(ra_rint(-1.5) == -2.0 && ra_rint(-2.5) == -2.0);
+  assert(ra_rintf(0.5f) == 0.0f && ra_rintf(1.5f) == 2.0f && ra_rintf(2.5f) == 2.0f);
+  assert(ra_lrint(2.5) == 2L && ra_lrint(3.5) == 4L && ra_lrintf(-2.5f) == -2L);
+
+  assert(ra_fesetround(1) == 0); /* FE_DOWNWARD */
+  assert(ra_rint(1.2) == 1.0 && ra_rint(-1.2) == -2.0);
+  assert(ra_rintf(1.2f) == 1.0f && ra_rintf(-1.2f) == -2.0f);
+  assert(ra_lrint(-1.2) == -2L && ra_lrintf(-1.2f) == -2L);
+
+  assert(ra_fesetround(2) == 0); /* FE_UPWARD */
+  assert(ra_rint(1.2) == 2.0 && ra_rint(-1.2) == -1.0);
+  assert(ra_rintf(1.2f) == 2.0f && ra_rintf(-1.2f) == -1.0f);
+  assert(ra_lrint(1.2) == 2L && ra_lrintf(1.2f) == 2L);
+
+  assert(ra_fesetround(3) == 0); /* FE_TOWARDZERO */
+  assert(ra_rint(1.8) == 1.0 && ra_rint(-1.8) == -1.0);
+  assert(ra_rintf(1.8f) == 1.0f && ra_rintf(-1.8f) == -1.0f);
+  assert(ra_lrint(1.8) == 1L && ra_lrintf(-1.8f) == -1L);
+  assert(ra_fesetround(0) == 0);
+
+  /* lround / lroundf (ties away from zero) */
+  assert(ra_lround(0.5) == 1L && ra_lround(-0.5) == -1L);
+  assert(ra_lround(2.5) == 3L && ra_lround(-2.5) == -3L);
+  assert(ra_lroundf(0.5f) == 1L && ra_lroundf(-0.5f) == -1L);
+  assert(ra_lroundf(2.5f) == 3L && ra_lroundf(-2.5f) == -3L);
+
+  /* remainder / remainderf */
+  const double rem_pairs[][2] = {
+      {5.1, 3.0}, {-5.1, 3.0}, {5.1, -3.0}, {1.0, 2.0}, {3.0, 2.0},
+      {-1.0, 2.0}, {-3.0, 2.0}, {2.0, 2.0}, {-2.0, 2.0}, {1e20, 3.0},
+      {0x1.0p-1070, 0x1.0p-1072}, {0x1.fffffffffffffp1023, 0x1.0p1023}};
+  for (size_t i = 0; i < sizeof(rem_pairs) / sizeof(rem_pairs[0]); ++i) {
+    double x = rem_pairs[i][0], y = rem_pairs[i][1];
+    assert(f64_bits(ra_remainder(x, y)) == f64_bits(remainder(x, y)));
+  }
+  assert(isnan(ra_remainder(1.0, 0.0)) && isnan(ra_remainder((double)INFINITY, 2.0)));
+  assert(ra_remainder(3.5, (double)INFINITY) == 3.5);
+  assert(f32_bits(ra_remainderf(3.0f, 2.0f)) == f32_bits(remainderf(3.0f, 2.0f)));
+  assert(f32_bits(ra_remainderf(1.0f, 2.0f)) == f32_bits(remainderf(1.0f, 2.0f)));
+  assert(f32_bits(ra_remainderf(-2.0f, 2.0f)) == f32_bits(remainderf(-2.0f, 2.0f)));
+
+  /* scalbn / scalbnf */
+  assert(ra_scalbn(1.5, 4) == 24.0 && ra_scalbn(1.5, -2) == 0.375);
+  assert(ra_scalbn(1.0, 50000) == (double)INFINITY && ra_scalbn(1.0, -50000) == 0.0);
+  assert(f64_bits(ra_scalbn(-0.0, 10)) == f64_bits(-0.0));
+  assert(ra_scalbnf(1.5f, 4) == 24.0f && ra_scalbnf(1.5f, -2) == 0.375f);
+  assert(ra_scalbnf(1.0f, 50000) == INFINITY && ra_scalbnf(1.0f, -50000) == 0.0f);
+
+  /* nextafter / nextafterf */
+  assert(f64_bits(ra_nextafter(0.0, 1.0)) == f64_bits(nextafter(0.0, 1.0)));
+  assert(f64_bits(ra_nextafter(0.0, -1.0)) == f64_bits(nextafter(0.0, -1.0)));
+  assert(f64_bits(ra_nextafter(0.0, -0.0)) == f64_bits(-0.0));
+  assert(f64_bits(ra_nextafter(-0.0, 0.0)) == f64_bits(0.0));
+  assert(f64_bits(ra_nextafter(1.0, 2.0)) == f64_bits(nextafter(1.0, 2.0)));
+  assert(f64_bits(ra_nextafter(1.0, 0.0)) == f64_bits(nextafter(1.0, 0.0)));
+  assert(f64_bits(ra_nextafter(0x1.0p-1074, 0.0)) == f64_bits(0.0));
+  assert(f64_bits(ra_nextafter(-0x1.0p-1074, 0.0)) == f64_bits(-0.0));
+  assert(isinf(ra_nextafter(0x1.fffffffffffffp1023, (double)INFINITY)));
+  assert(f64_bits(ra_nextafter((double)INFINITY, 0.0)) == f64_bits(nextafter((double)INFINITY, 0.0)));
+  assert(isnan(ra_nextafter((double)NAN, 1.0)) && isnan(ra_nextafter(1.0, (double)NAN)));
+  assert(f32_bits(ra_nextafterf(0.0f, 1.0f)) == f32_bits(nextafterf(0.0f, 1.0f)));
+  assert(f32_bits(ra_nextafterf(0.0f, -0.0f)) == f32_bits(-0.0f));
+  assert(f32_bits(ra_nextafterf(1.0f, 2.0f)) == f32_bits(nextafterf(1.0f, 2.0f)));
+  assert(f32_bits(ra_nextafterf(0x1.0p-149f, 0.0f)) == f32_bits(0.0f));
+
+  /* erf / erff / erfc / erfcf */
+  const double erf_vals[] = {-10.0, -5.0, -2.5, -1.5, -1.25, -1.0, -0.5, -0.1, -1e-7, -0.0,
+                             0.0, 1e-7, 0.1, 0.5, 1.0, 1.25, 1.5, 2.0, 3.0, 5.0, 10.0, 20.0, 26.0};
+  for (size_t i = 0; i < sizeof(erf_vals) / sizeof(erf_vals[0]); ++i) {
+    double x = erf_vals[i];
+    check_close_d("erf", ra_erf(x), erf(x), 1e-12);
+    check_close_d("erfc", ra_erfc(x), erfc(x), 1e-11);
+    check_close_f("erff", ra_erff((float)x), erff((float)x), 1e-5f);
+    check_close_f("erfcf", ra_erfcf((float)x), erfcf((float)x), 1e-5f);
+  }
+  assert(f64_bits(ra_erf(-0.0)) == f64_bits(-0.0));
+  assert(ra_erf((double)INFINITY) == 1.0 && ra_erf(-(double)INFINITY) == -1.0);
+  assert(ra_erfc((double)INFINITY) == 0.0 && ra_erfc(-(double)INFINITY) == 2.0);
+  assert(isnan(ra_erf((double)NAN)) && isnan(ra_erfc((double)NAN)));
+  assert(isnan(ra_erff(NAN)) && isnan(ra_erfcf(NAN)));
 
   printf("math_expanded_test: PASS\n");
   return 0;

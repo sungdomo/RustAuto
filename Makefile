@@ -149,7 +149,16 @@ C_RUNTIME_HOST_STDIO_DEFS := \
 
 C_RUNTIME_HOST_TIME_DEFS := \
 	-Dclock=ra_clock -Dtime=ra_time -Ddifftime=ra_difftime -Dtimespec_get=ra_timespec_get \
-	-Dmktime=ra_mktime -Dgmtime=ra_gmtime
+	-Dmktime=ra_mktime -Dgmtime=ra_gmtime -Dgmtime_r=ra_gmtime_r \
+	-Dlocaltime=ra_localtime -Dlocaltime_r=ra_localtime_r -Dstrftime=ra_strftime
+
+C_RUNTIME_HOST_STRING_DEFS := \
+	-Dmemcpy=ra_memcpy -Dmemmove=ra_memmove -Dmemset=ra_memset -Dmemcmp=ra_memcmp -Dmemchr=ra_memchr \
+	-Dstrlen=ra_strlen -Dstrnlen=ra_strnlen -Dstrcmp=ra_strcmp -Dstrncmp=ra_strncmp \
+	-Dstrcpy=ra_strcpy -Dstrncpy=ra_strncpy -Dstrcat=ra_strcat -Dstrncat=ra_strncat \
+	-Dstrchr=ra_strchr -Dstrrchr=ra_strrchr -Dstrstr=ra_strstr \
+	-Dstrspn=ra_strspn -Dstrcspn=ra_strcspn -Dstrpbrk=ra_strpbrk \
+	-Dstrtok_r=ra_strtok_r -Dstrerror=ra_strerror
 
 C_RUNTIME_HOST_FENV_DEFS := \
 	-Dfeclearexcept=ra_feclearexcept -Dfegetexceptflag=ra_fegetexceptflag \
@@ -235,12 +244,31 @@ build/c-runtime-host/math.o: runtime/c/src/math.c $(C_RUNTIME_HOST_HDRS) $(FORCE
 		-Datan=ra_atan -Datanf=ra_atanf -Datan2=ra_atan2 -Datan2f=ra_atan2f \
 		-Dsinh=ra_sinh -Dsinhf=ra_sinhf -Dcosh=ra_cosh -Dcoshf=ra_coshf \
 		-Dtanh=ra_tanh -Dtanhf=ra_tanhf \
+		-Dcbrt=ra_cbrt -Dcbrtf=ra_cbrtf -Dexpm1=ra_expm1 -Dexpm1f=ra_expm1f \
+		-Dlog1p=ra_log1p -Dlog1pf=ra_log1pf -Dasinh=ra_asinh -Dasinhf=ra_asinhf \
+		-Dacosh=ra_acosh -Dacoshf=ra_acoshf -Datanh=ra_atanh -Datanhf=ra_atanhf \
+		-Drint=ra_rint -Drintf=ra_rintf -Dlrint=ra_lrint -Dlrintf=ra_lrintf \
+		-Dlround=ra_lround -Dlroundf=ra_lroundf -Dremainder=ra_remainder -Dremainderf=ra_remainderf \
+		-Dscalbn=ra_scalbn -Dscalbnf=ra_scalbnf -Dnextafter=ra_nextafter -Dnextafterf=ra_nextafterf \
+		-Derf=ra_erf -Derff=ra_erff -Derfc=ra_erfc -Derfcf=ra_erfcf \
+		-Dfegetround=ra_fegetround \
 		-c runtime/c/src/math.c -o $@
 
 build/c-runtime-host/time.o: runtime/c/src/time.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	$(HOST_CC) $(C_RUNTIME_HOST_CFLAGS) $(C_RUNTIME_HOST_TIME_DEFS) \
 		-c runtime/c/src/time.c -o $@
+
+build/c-runtime-host/string.o: runtime/c/src/string.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
+		-Dmemcpy=ra_memcpy -Dmemmove=ra_memmove -Dmemset=ra_memset -Dmemcmp=ra_memcmp -Dmemchr=ra_memchr \
+		-Dstrlen=ra_strlen -Dstrnlen=ra_strnlen -Dstrcmp=ra_strcmp -Dstrncmp=ra_strncmp \
+		-Dstrcpy=ra_strcpy -Dstrncpy=ra_strncpy -Dstrcat=ra_strcat -Dstrncat=ra_strncat \
+		-Dstrchr=ra_strchr -Dstrrchr=ra_strrchr -Dstrstr=ra_strstr \
+		-Dstrspn=ra_strspn -Dstrcspn=ra_strcspn -Dstrpbrk=ra_strpbrk \
+		-Dstrtok_r=ra_strtok_r -Dstrerror=ra_strerror \
+		-c runtime/c/src/string.c -o $@
 
 build/c-runtime-host/fenv.o: runtime/c/src/fenv.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
@@ -315,17 +343,17 @@ build/c-runtime-host/stdio_fmt_edge_test: build/c-runtime-host/stdio.o build/c-r
 	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stdio_fmt_edge_test.c build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o -lm -o $@
 
-build/c-runtime-host/math_fmod_test: build/c-runtime-host/math.o $(wildcard tests/runtime/math_fmod_test.c) $(FORCE_PREREQ)
+build/c-runtime-host/math_fmod_test: build/c-runtime-host/math.o build/c-runtime-host/fenv.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o $(wildcard tests/runtime/math_fmod_test.c) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -Wall -Werror tests/runtime/math_fmod_test.c build/c-runtime-host/math.o -lm -o $@
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/math_fmod_test.c build/c-runtime-host/math.o build/c-runtime-host/fenv.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o -lm -o $@
 
-build/c-runtime-host/math_sqrt_powf_test: build/c-runtime-host/math.o $(wildcard tests/runtime/math_sqrt_powf_test.c) $(FORCE_PREREQ)
+build/c-runtime-host/math_sqrt_powf_test: build/c-runtime-host/math.o build/c-runtime-host/fenv.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o $(wildcard tests/runtime/math_sqrt_powf_test.c) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -Wall -Werror tests/runtime/math_sqrt_powf_test.c build/c-runtime-host/math.o -lm -o $@
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/math_sqrt_powf_test.c build/c-runtime-host/math.o build/c-runtime-host/fenv.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o -lm -o $@
 
-build/c-runtime-host/math_expanded_test: build/c-runtime-host/math.o $(wildcard tests/runtime/math_expanded_test.c) $(FORCE_PREREQ)
+build/c-runtime-host/math_expanded_test: build/c-runtime-host/math.o build/c-runtime-host/fenv.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o $(wildcard tests/runtime/math_expanded_test.c) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	$(HOST_CC) -O2 -Wall -Werror tests/runtime/math_expanded_test.c build/c-runtime-host/math.o -lm -o $@
+	$(HOST_CC) -O2 -Wall -Werror tests/runtime/math_expanded_test.c build/c-runtime-host/math.o build/c-runtime-host/fenv.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o -lm -o $@
 
 build/c-runtime-host/stdlib_expanded_test: build/c-runtime-host/stdlib.o build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o $(wildcard tests/runtime/stdlib_expanded_test.c) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
@@ -335,14 +363,15 @@ build/c-runtime-host/c11_headers_test.o: $(wildcard tests/runtime/c11_headers_te
 	@mkdir -p $(@D)
 	$(HOST_CC) $(C_RUNTIME_HOST_CFLAGS) \
 		$(C_RUNTIME_HOST_TIME_DEFS) \
+		$(C_RUNTIME_HOST_STRING_DEFS) \
 		$(C_RUNTIME_HOST_FENV_DEFS) \
 		$(C_RUNTIME_HOST_WCHAR_DEFS) \
 		-c tests/runtime/c11_headers_test.c -o $@
 
-build/c-runtime-host/c11_headers_test: build/c-runtime-host/c11_headers_test.o build/c-runtime-host/time.o build/c-runtime-host/fenv.o build/c-runtime-host/wchar.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o $(FORCE_PREREQ)
+build/c-runtime-host/c11_headers_test: build/c-runtime-host/c11_headers_test.o build/c-runtime-host/time.o build/c-runtime-host/string.o build/c-runtime-host/fenv.o build/c-runtime-host/wchar.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -Wall -Werror build/c-runtime-host/c11_headers_test.o \
-		build/c-runtime-host/time.o build/c-runtime-host/fenv.o \
+		build/c-runtime-host/time.o build/c-runtime-host/string.o build/c-runtime-host/fenv.o \
 		build/c-runtime-host/wchar.o build/c-runtime-host/crt_start.o \
 		build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o -lm -o $@
 

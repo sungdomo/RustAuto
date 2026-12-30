@@ -1,6 +1,9 @@
+#include <errno.h>
 #include <fenv.h>
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <time.h>
 #include <wchar.h>
 
@@ -273,6 +276,120 @@ int main(void) {
   wmemmove(wbuf + 1, wbuf, 3u);
   if (wbuf[0] != (wchar_t)'A' || wbuf[3] != (wchar_t)'Z')
     return fail(16);
+
+  /* Reentrant <time.h>: gmtime_r, localtime, localtime_r, strftime */
+  {
+    struct tm out_gm;
+    struct tm out_lt;
+    time_t sample = (time_t)1709251199LL; /* 2024-02-29 23:59:59 UTC (Thu, yday=59) */
+    if (gmtime_r(NULL, &out_gm) != NULL || gmtime_r(&sample, NULL) != NULL)
+      return fail(41);
+    if (localtime_r(NULL, &out_lt) != NULL || localtime_r(&sample, NULL) != NULL)
+      return fail(42);
+    if (localtime(NULL) != NULL)
+      return fail(43);
+    if (gmtime_r(&sample, &out_gm) != &out_gm ||
+        !check_tm_eq(&out_gm, 2024, 1, 29, 23, 59, 59, 4, 59))
+      return fail(44);
+    if (localtime_r(&sample, &out_lt) != &out_lt ||
+        !check_tm_eq(&out_lt, 2024, 1, 29, 23, 59, 59, 4, 59))
+      return fail(45);
+    struct tm *ltp = localtime(&sample);
+    if (!check_tm_eq(ltp, 2024, 1, 29, 23, 59, 59, 4, 59))
+      return fail(46);
+
+    char fbuf[96];
+    size_t n = strftime(fbuf, sizeof(fbuf), "%Y-%m-%d %H:%M:%S %Z", &out_gm);
+    if (n != 23u || strcmp(fbuf, "2024-02-29 23:59:59 UTC") != 0)
+      return fail(47);
+    n = strftime(fbuf, sizeof(fbuf), "%F %T %a %A %b %B %I:%M %p %j %w %u %%", &out_gm);
+    if (n == 0u ||
+        strcmp(fbuf, "2024-02-29 23:59:59 Thu Thursday Feb February 11:59 PM 060 4 4 %") != 0)
+      return fail(48);
+    /* Exact fit vs overflow returning 0 */
+    if (strftime(fbuf, 11u, "%F", &out_gm) != 10u || strcmp(fbuf, "2024-02-29") != 0)
+      return fail(49);
+    if (strftime(fbuf, 10u, "%F", &out_gm) != 0u)
+      return fail(50);
+    if (strftime(fbuf, 0u, "%F", &out_gm) != 0u ||
+        strftime(NULL, sizeof(fbuf), "%F", &out_gm) != 0u ||
+        strftime(fbuf, sizeof(fbuf), NULL, &out_gm) != 0u ||
+        strftime(fbuf, sizeof(fbuf), "%F", NULL) != 0u)
+      return fail(51);
+  }
+
+  /* <string.h> utilities: strspn, strcspn, strpbrk, strtok_r, strerror */
+  {
+    if (strspn("aaabbbccc", "ab") != 6u || strspn("xyz", "ab") != 0u ||
+        strspn("abc", "") != 0u)
+      return fail(52);
+    if (strcspn("hello,world", ",;") != 5u || strcspn("hello", "") != 5u ||
+        strcspn(",start", ",;") != 0u)
+      return fail(53);
+    const char *hay = "ecu_can_01:ok";
+    if (strpbrk(hay, ":;") != &hay[10] || strpbrk(hay, "XYZ") != NULL ||
+        strpbrk(hay, "") != NULL)
+      return fail(54);
+
+    char tokbuf[32];
+    strcpy(tokbuf, ",,alpha,;beta,,gamma,");
+    char *save = NULL;
+    char *tk1 = strtok_r(tokbuf, ",;", &save);
+    char *tk2 = strtok_r(NULL, ",;", &save);
+    char *tk3 = strtok_r(NULL, ",;", &save);
+    char *tk4 = strtok_r(NULL, ",;", &save);
+    if (!tk1 || strcmp(tk1, "alpha") != 0 ||
+        !tk2 || strcmp(tk2, "beta") != 0 ||
+        !tk3 || strcmp(tk3, "gamma") != 0 || tk4 != NULL)
+      return fail(55);
+
+    /* Empty delimiter string returns whole remaining string once. */
+    strcpy(tokbuf, "whole_token");
+    save = NULL;
+    tk1 = strtok_r(tokbuf, "", &save);
+    tk2 = strtok_r(NULL, "", &save);
+    if (!tk1 || strcmp(tk1, "whole_token") != 0 || tk2 != NULL)
+      return fail(56);
+
+    /* strerror for valid errno codes and out-of-range values */
+    const int codes[] = {0, EPERM, ENOENT, EIO, ENOMEM, EACCES, EFAULT,
+                         EBUSY, EINVAL, EDOM, ERANGE, ENOSYS};
+    for (size_t i = 0u; i < sizeof(codes) / sizeof(codes[0]); ++i) {
+      const char *msg = strerror(codes[i]);
+      if (!msg || msg[0] == '\0')
+        return fail(57);
+    }
+    const char *unk1 = strerror(-99);
+    const char *unk2 = strerror(9999);
+    if (!unk1 || !unk2 || strcmp(unk1, unk2) != 0 || unk1[0] == '\0')
+      return fail(58);
+  }
+
+  /* <math.h> fpclassify */
+  {
+    volatile double d_nan = (double)NAN;
+    volatile double d_inf = (double)INFINITY;
+    volatile double d_ninf = -(double)INFINITY;
+    volatile double d_zero = 0.0;
+    volatile double d_nzero = -0.0;
+    volatile double d_sub = 0x1.0p-1074;
+    volatile double d_norm = 1.5;
+    if (fpclassify(d_nan) != FP_NAN || fpclassify(d_inf) != FP_INFINITE ||
+        fpclassify(d_ninf) != FP_INFINITE || fpclassify(d_zero) != FP_ZERO ||
+        fpclassify(d_nzero) != FP_ZERO || fpclassify(d_sub) != FP_SUBNORMAL ||
+        fpclassify(d_norm) != FP_NORMAL)
+      return fail(59);
+
+    volatile float f_nan = NAN;
+    volatile float f_inf = INFINITY;
+    volatile float f_zero = -0.0f;
+    volatile float f_sub = 0x1.0p-149f;
+    volatile float f_norm = -2.25f;
+    if (fpclassify(f_nan) != FP_NAN || fpclassify(f_inf) != FP_INFINITE ||
+        fpclassify(f_zero) != FP_ZERO || fpclassify(f_sub) != FP_SUBNORMAL ||
+        fpclassify(f_norm) != FP_NORMAL)
+      return fail(60);
+  }
 
   return 0;
 }

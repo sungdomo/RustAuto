@@ -1,5 +1,6 @@
-#include <string.h>
+#include <errno.h>
 #include <stdint.h>
+#include <string.h>
 
 typedef uint32_t __attribute__((may_alias)) word32_t;
 
@@ -501,5 +502,86 @@ char *strstr(const char *haystack, const char *needle) {
 
     h += p;
     mem = periodic ? (l - p) : 0u;
+  }
+}
+
+size_t strspn(const char *s, const char *accept) {
+  if (accept[0] == '\0')
+    return 0u;
+  uint32_t set[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+  for (const uint8_t *a = (const uint8_t *)accept; *a != 0u; ++a)
+    set[*a >> 5] |= 1u << (*a & 31u);
+  const uint8_t *p = (const uint8_t *)s;
+  while (*p != 0u && ((set[*p >> 5] >> (*p & 31u)) & 1u) != 0u)
+    ++p;
+  return (size_t)(p - (const uint8_t *)s);
+}
+
+size_t strcspn(const char *s, const char *reject) {
+  if (reject[0] == '\0')
+    return strlen(s);
+  uint32_t set[8] = {1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u}; /* bit 0 marks '\0' */
+  for (const uint8_t *r = (const uint8_t *)reject; *r != 0u; ++r)
+    set[*r >> 5] |= 1u << (*r & 31u);
+  const uint8_t *p = (const uint8_t *)s;
+  while (((set[*p >> 5] >> (*p & 31u)) & 1u) == 0u)
+    ++p;
+  return (size_t)(p - (const uint8_t *)s);
+}
+
+char *strpbrk(const char *s, const char *accept) {
+  size_t n = strcspn(s, accept);
+  return s[n] != '\0' ? (char *)(s + n) : NULL;
+}
+
+char *strtok_r(char *str, const char *delim, char **saveptr) {
+  if (!saveptr || !delim)
+    return NULL;
+  char *p = str ? str : *saveptr;
+  if (!p)
+    return NULL;
+  p += strspn(p, delim);
+  if (*p == '\0') {
+    *saveptr = p;
+    return NULL;
+  }
+  char *end = p + strcspn(p, delim);
+  if (*end != '\0') {
+    *end = '\0';
+    *saveptr = end + 1;
+  } else {
+    *saveptr = end;
+  }
+  return p;
+}
+
+char *strerror(int errnum) {
+  switch (errnum) {
+  case 0:
+    return (char *)"Success";
+  case EPERM:
+    return (char *)"Operation not permitted";
+  case ENOENT:
+    return (char *)"No such file or directory";
+  case EIO:
+    return (char *)"Input/output error";
+  case ENOMEM:
+    return (char *)"Cannot allocate memory";
+  case EACCES:
+    return (char *)"Permission denied";
+  case EFAULT:
+    return (char *)"Bad address";
+  case EBUSY:
+    return (char *)"Device or resource busy";
+  case EINVAL:
+    return (char *)"Invalid argument";
+  case EDOM:
+    return (char *)"Numerical argument out of domain";
+  case ERANGE:
+    return (char *)"Numerical result out of range";
+  case ENOSYS:
+    return (char *)"Function not implemented";
+  default:
+    return (char *)"Unknown error";
   }
 }

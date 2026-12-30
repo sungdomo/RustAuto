@@ -7,5 +7,7 @@ using ::memcpy; using ::memmove; using ::memset; using ::memcmp; using ::memchr;
 using ::strlen; using ::strnlen; using ::strcmp; using ::strncmp;
 using ::strcpy; using ::strncpy; using ::strcat; using ::strncat;
 using ::strchr; using ::strrchr; using ::strstr;
+using ::strspn; using ::strcspn; using ::strpbrk;
+using ::strtok_r; using ::strerror;
 }
 #endif
