@@ -47,41 +47,75 @@ def _resolve_workspace_field(
     return default
 
 
-def load_workspace_crates(root: Path) -> list[dict[str, str]]:
-    """Read workspace member crates deterministically from Cargo.toml."""
+def load_workspace_crates(
+    root: Path,
+    version: str | None = None,
+) -> list[dict[str, str]]:
+    """Read workspace member and excluded crates deterministically from Cargo.toml."""
     cargo_toml = root / "Cargo.toml"
     data = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
     workspace = data.get("workspace", {})
     ws_pkg = workspace.get("package", {})
     ws_default_version = str(ws_pkg.get("version", "0.1.0"))
     ws_default_license = str(ws_pkg.get("license", DEFAULT_LICENSE))
+    fallback_version = (
+        version.strip()
+        if isinstance(version, str) and version.strip()
+        else ws_default_version
+    )
 
-    candidates = list(workspace.get("members", []))
-    for excluded in workspace.get("exclude", []):
-        if str(excluded).startswith("crates/"):
-            candidates.append(excluded)
+    members = [str(m) for m in workspace.get("members", [])]
+    excluded_crates = [
+        str(excluded)
+        for excluded in workspace.get("exclude", [])
+        if str(excluded).startswith("crates/")
+    ]
+    member_set = set(members)
+    candidates = sorted(member_set | set(excluded_crates))
 
     crates: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for member in sorted(candidates):
-        if member in seen:
+    for member in candidates:
+        member_dir = root / member
+        member_toml = member_dir / "Cargo.toml"
+        if member_toml.is_file():
+            mdata = tomllib.loads(member_toml.read_text(encoding="utf-8"))
+            pkg = mdata.get("package", {})
+            name = str(pkg.get("name") or Path(member).name)
+            crate_version = _resolve_workspace_field(
+                pkg, ws_pkg, "version", ws_default_version
+            )
+            license_expr = _resolve_workspace_field(
+                pkg, ws_pkg, "license", ws_default_license
+            )
+            crates.append(
+                {
+                    "name": name,
+                    "version": crate_version,
+                    "license": license_expr,
+                    "path": f"./{member}",
+                }
+            )
             continue
-        seen.add(member)
-        member_toml = root / member / "Cargo.toml"
-        if not member_toml.is_file():
-            continue
-        mdata = tomllib.loads(member_toml.read_text(encoding="utf-8"))
-        pkg = mdata.get("package", {})
-        name = str(pkg.get("name") or Path(member).name)
-        version = _resolve_workspace_field(pkg, ws_pkg, "version", ws_default_version)
-        license_expr = _resolve_workspace_field(
-            pkg, ws_pkg, "license", ws_default_license
-        )
+
+        if member in member_set:
+            raise ValueError(
+                f"Workspace member '{member}' is missing Cargo.toml ({member_toml})"
+            )
+
+        has_rust_entrypoint = (member_dir / "src" / "lib.rs").is_file() or (
+            member_dir / "src" / "main.rs"
+        ).is_file()
+        if not has_rust_entrypoint:
+            raise ValueError(
+                f"Excluded crate '{member}' has neither Cargo.toml nor "
+                "src/lib.rs or src/main.rs"
+            )
+
         crates.append(
             {
-                "name": name,
-                "version": version,
-                "license": license_expr,
+                "name": Path(member).name,
+                "version": fallback_version,
+                "license": ws_default_license,
                 "path": f"./{member}",
             }
         )
@@ -188,7 +222,7 @@ def build_sbom_document(
         },
     ]
 
-    for crate in load_workspace_crates(root):
+    for crate in load_workspace_crates(root, version=version):
         crate_id = f"SPDXRef-Package-Crate-{_sanitize_spdx_id(crate['name'])}"
         packages.append(
             {
@@ -300,12 +334,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     pkg_name = args.pkg_name or f"rustauto-{args.version}-linux-x86_64"
-    doc = build_sbom_document(
-        root=args.root.resolve(),
-        version=args.version,
-        pkg_name=pkg_name,
-        source_date_epoch=args.source_date_epoch,
-    )
+    try:
+        doc = build_sbom_document(
+            root=args.root.resolve(),
+            version=args.version,
+            pkg_name=pkg_name,
+            source_date_epoch=args.source_date_epoch,
+        )
+    except ValueError as exc:
+        cli_util.die(str(exc))
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     rendered = json.dumps(doc, indent=2, sort_keys=True) + "\n"
