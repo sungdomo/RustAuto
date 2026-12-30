@@ -3667,3 +3667,158 @@ fn sanitize_xml_comment_prevents_double_dash_and_trailing_dash() {
     assert!(!out.contains("--"), "unexpected '--' in {out:?}");
     assert!(!out.ends_with('-'), "unexpected trailing '-' in {out:?}");
 }
+
+#[test]
+fn render_debug_cmm_enforces_mode_validation_flash_guards_mailbox_and_rtt() {
+    use rustauto_targets::catalog::TARGET_CATALOG;
+    use rustauto_targets::{Architecture, CpuProfile};
+
+    for target in TARGET_CATALOG {
+        let valid_boards: &[BoardMode] = match target.cpu_profile {
+            CpuProfile::Tc162 => &[BoardMode::Qemu, BoardMode::Silicon],
+            CpuProfile::Tc18 => &[BoardMode::Qemu, BoardMode::Silicon, BoardMode::RamHil],
+            CpuProfile::G3m | CpuProfile::G4mh => {
+                &[BoardMode::Iss, BoardMode::Silicon, BoardMode::RamHil]
+            }
+        };
+
+        for &board in valid_boards {
+            let template = if target.os == "rustauto" {
+                TemplateKind::Std
+            } else {
+                TemplateKind::NoStd
+            };
+            let profile =
+                templates::DebuggerProfile::resolve(target, target.default_cpu, template, board);
+            let cmm =
+                templates::render_debug_cmm("app", target, target.default_cpu, template, board);
+
+            // 1. Parameter order and strict mode validation before touching target hardware
+            let entry_pos = cmm
+                .find("ENTRY &elf &cpu &mode")
+                .expect("missing ENTRY &elf &cpu &mode");
+            let local_pos = cmm
+                .find("LOCAL &mode_lc &confirm")
+                .expect("missing LOCAL &mode_lc &confirm");
+            let mode_norm_pos = cmm
+                .find("&mode_lc=STRing.LoWeR(\"&mode\")")
+                .expect("missing mode normalization");
+            let mode_check_pos = cmm
+                .find("IF \"&mode_lc\"!=\"ram\"&&\"&mode_lc\"!=\"flash\"")
+                .expect("missing strict mode validation");
+            let reset_pos = cmm.find("\nRESet\n").expect("missing RESet");
+            let sys_up_pos = cmm.find("\nSYStem.Up\n").expect("missing SYStem.Up");
+
+            assert!(entry_pos < local_pos);
+            assert!(local_pos < mode_norm_pos);
+            assert!(mode_norm_pos < mode_check_pos);
+            assert!(mode_check_pos < reset_pos);
+            assert!(reset_pos < sys_up_pos);
+            assert!(cmm.contains(
+                "PRINT %ERROR \"Invalid mode '&mode' (expected 'ram' or 'flash')\"\n  ENDDO FALSE()"
+            ));
+
+            // 2. DIALOG.YESNO flash erase guard with target-specific warning before FLASH.ReProgram
+            let dialog_pos = cmm
+                .find("DIALOG.YESNO ")
+                .expect("missing DIALOG.YESNO flash guard");
+            let confirm_pos = cmm
+                .find("ENTRY &confirm\n  IF !&confirm")
+                .expect("missing confirm check");
+            let flash_pos = cmm
+                .find("FLASH.ReProgram ALL /Erase")
+                .expect("missing FLASH.ReProgram ALL /Erase");
+
+            assert!(sys_up_pos < dialog_pos);
+            assert!(dialog_pos < confirm_pos);
+            assert!(confirm_pos < flash_pos);
+
+            match target.arch {
+                Architecture::TriCore => {
+                    assert!(
+                        cmm.contains("CONFIRMATION_CONFIRMED 0x57B5327F")
+                            && cmm.contains("UCB/BMHD"),
+                        "missing TriCore UCB/BMHD warning for {}",
+                        target.triple
+                    );
+                    assert!(cmm.contains("PRINT %ERROR \"PFLASH programming aborted by user.\""));
+                    if target.cpu_profile == CpuProfile::Tc18 {
+                        assert!(cmm.contains("Erase and program PFLASH00 for '&elf'?"));
+                    } else {
+                        assert!(cmm.contains("Erase and program PFLASH for '&elf'?"));
+                    }
+                }
+                Architecture::Rh850 => {
+                    assert!(
+                        cmm.contains("Code Flash") && cmm.contains("Option Bytes (OPBT)"),
+                        "missing RH850 Code Flash / OPBT warning for {}",
+                        target.triple
+                    );
+                    assert!(
+                        cmm.contains("PRINT %ERROR \"Code Flash programming aborted by user.\"")
+                    );
+                }
+            }
+
+            // 3. Explicit ELSE IF ram branch and defensive ELSE error branch
+            let ram_branch_pos = cmm
+                .find("ELSE IF \"&mode_lc\"==\"ram\"")
+                .expect("missing ELSE IF ram branch");
+            assert!(flash_pos < ram_branch_pos);
+            let after_ram = &cmm[ram_branch_pos..];
+            assert!(
+                after_ram.contains(
+                    "ELSE\n(\n  PRINT %ERROR \"Invalid mode '&mode' (expected 'ram' or 'flash')\"\n  ENDDO FALSE()\n)"
+                ),
+                "missing defensive ELSE error branch for {}",
+                target.triple
+            );
+
+            // 4. RAM-HIL mailbox clearing and Data.dump windows per CPU profile
+            match target.cpu_profile {
+                CpuProfile::Tc18 => {
+                    assert_eq!(profile.t32_mailbox_range, Some("0x70030000++0x7F"));
+                    let clear_pos = after_ram
+                        .find("Data.Set D:0x70030000++0x7F %Long 0x0")
+                        .expect("missing TC4xx mailbox clear");
+                    let load_pos = after_ram
+                        .find("Data.LOAD.Elf \"&elf\"")
+                        .expect("missing RAM Data.LOAD.Elf");
+                    assert!(clear_pos < load_pos);
+                    assert_eq!(
+                        cmm.matches("Data.dump D:0x70030000++0x7F /Long").count(),
+                        2,
+                        "expected TC4xx mailbox Data.dump in both RTT and non-RTT layouts"
+                    );
+                }
+                CpuProfile::G3m | CpuProfile::G4mh => {
+                    assert_eq!(profile.t32_mailbox_range, Some("0xFDE00000++0x3F"));
+                    let clear_pos = after_ram
+                        .find("Data.Set D:0xFDE00000++0x3F %Long 0x0")
+                        .expect("missing RH850 mailbox clear");
+                    let load_pos = after_ram
+                        .find("Data.LOAD.Elf \"&elf\"")
+                        .expect("missing RAM Data.LOAD.Elf");
+                    assert!(clear_pos < load_pos);
+                    assert_eq!(
+                        cmm.matches("Data.dump D:0xFDE00000++0x3F /Long").count(),
+                        2,
+                        "expected RH850 mailbox Data.dump in both RTT and non-RTT layouts"
+                    );
+                }
+                CpuProfile::Tc162 => {
+                    assert_eq!(profile.t32_mailbox_range, None);
+                    assert!(!cmm.contains("Data.Set D:"));
+                    assert!(!cmm.contains("Data.dump D:"));
+                }
+            }
+
+            // 5. Conditional SEGGER RTT console setup on all targets
+            assert!(cmm.contains("IF sYmbol.EXIST(_SEGGER_RTT)"));
+            assert!(cmm.contains("TERM.RESet"));
+            assert!(cmm.contains("TERM.METHOD SEGGER _SEGGER_RTT"));
+            assert!(cmm.contains("TERM.MODE STRING"));
+            assert!(cmm.contains("TERM.view"));
+        }
+    }
+}
