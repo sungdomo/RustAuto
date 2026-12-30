@@ -4083,3 +4083,456 @@ fn render_debug_cmm_enforces_mode_validation_flash_guards_mailbox_and_rtt() {
         }
     }
 }
+#[test]
+fn cmake_lists_renderers_produce_exact_output_for_tricore_and_rh850() {
+    let prefix = PathBuf::from("/opt/rustauto");
+    let assets = ResolvedAssets {
+        prefix_dir: prefix.clone(),
+        bsp_dir: prefix.join("share/rustauto/bsp"),
+        cmake_dir: prefix.join("share/rustauto/cmake"),
+        crates_dir: prefix.join("share/rustauto/crates"),
+    };
+
+    let cases = [
+        (
+            "tricore-tc162-unknown-none-eabi",
+            "tc37x",
+            "tricore-rustauto.cmake",
+            "tricore-tc3xx",
+        ),
+        (
+            "rh850-g4mh-unknown-none-eabi",
+            "g4mh",
+            "rh850-rustauto.cmake",
+            "rh850-u2x",
+        ),
+    ];
+
+    for (target_triple, cpu, toolchain_file, memory_profile) in cases {
+        let target = lookup_target(target_triple).unwrap();
+
+        let expected_cmake = format!(
+            r#"cmake_minimum_required(VERSION 3.20)
+# Configure and build with CMakePresets.json:
+#   cmake --preset debug && cmake --build --preset debug
+#   cmake --preset release && cmake --build --preset release
+#   cmake --preset analyze && cmake --build --preset analyze
+#
+# Manual configure fallback:
+#   cmake -S . -B build \
+#     -DCMAKE_TOOLCHAIN_FILE="/opt/rustauto/share/rustauto/cmake/{toolchain_file}" \
+#     -DRUSTAUTO_TOOLCHAIN_DIR="/opt/rustauto" \
+#     -DRUSTAUTO_CPU={cpu} \
+#     -DCMAKE_BUILD_TYPE=Release
+project(ecu_demo LANGUAGES C CXX)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+add_library(dsp_c STATIC src/dsp_c.c)
+target_include_directories(dsp_c PUBLIC src)
+target_compile_options(dsp_c PRIVATE -Wall -Werror -g)
+
+add_executable(ecu-demo.elf src/main.cpp)
+target_link_libraries(ecu-demo.elf PRIVATE dsp_c m)
+target_compile_options(ecu-demo.elf PRIVATE -fno-exceptions -fno-rtti -Wall -Werror -g)
+
+option(RUSTAUTO_ENABLE_RUST_STATICLIB "Build and link the #![no_std] Rust staticlib into ecu-demo.elf" OFF)
+option(RUSTAUTO_ENABLE_THIN_LTO "Enable cross-language ThinLTO between C/C++ and Rust staticlib" OFF)
+if(RUSTAUTO_ENABLE_RUST_STATICLIB AND COMMAND rustauto_add_rust_staticlib)
+  set(_rust_dsp_extra_args "")
+  if(RUSTAUTO_ENABLE_THIN_LTO)
+    list(APPEND _rust_dsp_extra_args THIN_LTO)
+    target_compile_options(dsp_c PRIVATE -flto=thin)
+  endif()
+  rustauto_add_rust_staticlib(rust_dsp
+    CRATE_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_dsp"
+    HEADER "rust_dsp.h"
+    CBINDGEN_CONFIG "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_dsp/cbindgen.toml"
+    OFFLINE
+    ${{_rust_dsp_extra_args}}
+  )
+  target_link_libraries(ecu-demo.elf PRIVATE rust_dsp)
+  target_compile_definitions(ecu-demo.elf PRIVATE RUSTAUTO_WITH_RUST_STATICLIB=1)
+endif()
+
+option(RUSTAUTO_ENABLE_STACK_CHECK "Run rustauto-stack-analyzer --strict after linking" OFF)
+if(RUSTAUTO_ENABLE_STACK_CHECK AND COMMAND rustauto_add_stack_check)
+  rustauto_add_stack_check(ecu-demo.elf
+    CSV "${{CMAKE_CURRENT_BINARY_DIR}}/ecu-demo.stack.csv"
+    SARIF "${{CMAKE_CURRENT_BINARY_DIR}}/ecu-demo.stack.sarif"
+  )
+endif()
+
+option(RUSTAUTO_ENABLE_FLASH_IMAGES "Generate .hex and .srec flash images via rustauto-image after linking" ON)
+if(RUSTAUTO_ENABLE_FLASH_IMAGES AND COMMAND rustauto_add_flash_images)
+  rustauto_add_flash_images(ecu-demo.elf
+    HEX "${{CMAKE_CURRENT_BINARY_DIR}}/ecu-demo.hex"
+    SREC "${{CMAKE_CURRENT_BINARY_DIR}}/ecu-demo.srec"
+  )
+endif()
+
+option(RUSTAUTO_ENABLE_MEMORY_REPORT "Report per-region Flash and RAM usage via rustauto-size after linking" ON)
+if(RUSTAUTO_ENABLE_MEMORY_REPORT AND COMMAND rustauto_add_memory_report)
+  rustauto_add_memory_report(ecu-demo.elf
+    PROFILE {memory_profile}
+    JSON "${{CMAKE_CURRENT_BINARY_DIR}}/ecu-demo.size.json"
+  )
+endif()
+
+option(RUSTAUTO_ENABLE_CLANG_TIDY "Run clang-tidy automotive safety checks on C/C++ sources" OFF)
+if(RUSTAUTO_ENABLE_CLANG_TIDY AND COMMAND rustauto_add_clang_tidy)
+  set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+  rustauto_add_clang_tidy(dsp_c
+    PRESET c11
+    TEXT "${{CMAKE_CURRENT_BINARY_DIR}}/dsp_c.clang-tidy.txt"
+    SARIF "${{CMAKE_CURRENT_BINARY_DIR}}/dsp_c.clang-tidy.sarif"
+  )
+  rustauto_add_clang_tidy(ecu-demo.elf
+    PRESET cpp17
+    TEXT "${{CMAKE_CURRENT_BINARY_DIR}}/ecu-demo.clang-tidy.txt"
+    SARIF "${{CMAKE_CURRENT_BINARY_DIR}}/ecu-demo.clang-tidy.sarif"
+  )
+endif()
+"#
+        );
+        let actual_cmake = templates::render_cmake_lists("ecu-demo", target, cpu, &assets);
+        assert_eq!(
+            actual_cmake, expected_cmake,
+            "render_cmake_lists mismatch for {target_triple}"
+        );
+        assert!(actual_cmake.contains("RUSTAUTO_ENABLE_FLASH_IMAGES"));
+
+        let expected_autosar_cmake = format!(
+            r#"cmake_minimum_required(VERSION 3.20)
+# Configure and build with CMakePresets.json (enables opt-in AUTOSAR Classic headers):
+#   cmake --preset debug && cmake --build --preset debug
+#   cmake --preset release && cmake --build --preset release
+#   cmake --preset analyze && cmake --build --preset analyze
+#
+# Manual configure fallback:
+#   cmake -S . -B build \
+#     -DCMAKE_TOOLCHAIN_FILE="/opt/rustauto/share/rustauto/cmake/{toolchain_file}" \
+#     -DRUSTAUTO_TOOLCHAIN_DIR="/opt/rustauto" \
+#     -DRUSTAUTO_CPU={cpu} \
+#     -DRUSTAUTO_ENABLE_AUTOSAR_HEADERS=ON \
+#     -DCMAKE_BUILD_TYPE=Release
+project(ecu_demo LANGUAGES C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+add_library(bsw_stub STATIC src/bsw_stub.c)
+target_include_directories(bsw_stub PUBLIC include)
+target_compile_options(bsw_stub PRIVATE -Wall -Werror -g)
+
+add_executable(ecu-demo.elf src/main.c)
+target_link_libraries(ecu-demo.elf PRIVATE bsw_stub)
+target_compile_options(ecu-demo.elf PRIVATE -Wall -Werror -g)
+
+option(RUSTAUTO_ENABLE_RUST_STATICLIB "Build and link the #![no_std] Rust SW-C staticlib into ecu-demo.elf" ON)
+option(RUSTAUTO_ENABLE_THIN_LTO "Enable cross-language ThinLTO between C BSW and Rust SW-C staticlib" OFF)
+if(RUSTAUTO_ENABLE_RUST_STATICLIB AND COMMAND rustauto_add_rust_staticlib)
+  set(_rust_swc_extra_args "")
+  if(RUSTAUTO_ENABLE_THIN_LTO)
+    list(APPEND _rust_swc_extra_args THIN_LTO)
+    target_compile_options(bsw_stub PRIVATE -flto=thin)
+  endif()
+  find_program(_rustauto_cbindgen cbindgen)
+  if(_rustauto_cbindgen)
+    rustauto_add_rust_staticlib(rust_swc
+      CRATE_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_swc"
+      HEADER "rust_swc.h"
+      CBINDGEN_CONFIG "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_swc/cbindgen.toml"
+      OFFLINE
+      ${{_rust_swc_extra_args}}
+    )
+  else()
+    rustauto_add_rust_staticlib(rust_swc
+      CRATE_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_swc"
+      OFFLINE
+      ${{_rust_swc_extra_args}}
+    )
+  endif()
+  target_link_libraries(ecu-demo.elf PRIVATE rust_swc)
+  target_compile_definitions(ecu-demo.elf PRIVATE RUSTAUTO_WITH_RUST_SWC=1)
+endif()
+
+option(RUSTAUTO_ENABLE_STACK_CHECK "Run rustauto-stack-analyzer --strict after linking" OFF)
+if(RUSTAUTO_ENABLE_STACK_CHECK AND COMMAND rustauto_add_stack_check)
+  rustauto_add_stack_check(ecu-demo.elf
+    CSV "${{CMAKE_CURRENT_BINARY_DIR}}/ecu-demo.stack.csv"
+    SARIF "${{CMAKE_CURRENT_BINARY_DIR}}/ecu-demo.stack.sarif"
+  )
+endif()
+
+option(RUSTAUTO_ENABLE_FLASH_IMAGES "Generate .hex and .srec flash images via rustauto-image after linking" ON)
+if(RUSTAUTO_ENABLE_FLASH_IMAGES AND COMMAND rustauto_add_flash_images)
+  rustauto_add_flash_images(ecu-demo.elf
+    HEX "${{CMAKE_CURRENT_BINARY_DIR}}/ecu-demo.hex"
+    SREC "${{CMAKE_CURRENT_BINARY_DIR}}/ecu-demo.srec"
+  )
+endif()
+
+option(RUSTAUTO_ENABLE_CLANG_TIDY "Run clang-tidy automotive safety checks on C BSW sources" OFF)
+if(RUSTAUTO_ENABLE_CLANG_TIDY AND COMMAND rustauto_add_clang_tidy)
+  set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+  rustauto_add_clang_tidy(bsw_stub
+    PRESET c11
+    TEXT "${{CMAKE_CURRENT_BINARY_DIR}}/bsw_stub.clang-tidy.txt"
+    SARIF "${{CMAKE_CURRENT_BINARY_DIR}}/bsw_stub.clang-tidy.sarif"
+  )
+  rustauto_add_clang_tidy(ecu-demo.elf
+    PRESET c11
+    TEXT "${{CMAKE_CURRENT_BINARY_DIR}}/ecu-demo.clang-tidy.txt"
+    SARIF "${{CMAKE_CURRENT_BINARY_DIR}}/ecu-demo.clang-tidy.sarif"
+  )
+endif()
+"#
+        );
+        let actual_autosar_cmake =
+            templates::render_autosar_cmake_lists("ecu-demo", target, cpu, &assets);
+        assert_eq!(
+            actual_autosar_cmake, expected_autosar_cmake,
+            "render_autosar_cmake_lists mismatch for {target_triple}"
+        );
+        assert!(actual_autosar_cmake.contains("RUSTAUTO_ENABLE_FLASH_IMAGES"));
+    }
+}
+
+#[test]
+fn cmake_presets_renderers_produce_exact_output_for_tricore_and_rh850() {
+    let prefix = PathBuf::from("/opt/rustauto");
+    let assets = ResolvedAssets {
+        prefix_dir: prefix.clone(),
+        bsp_dir: prefix.join("share/rustauto/bsp"),
+        cmake_dir: prefix.join("share/rustauto/cmake"),
+        crates_dir: prefix.join("share/rustauto/crates"),
+    };
+
+    let cases = [
+        (
+            "tricore-tc162-unknown-none-eabi",
+            "tc37x",
+            "tricore-rustauto.cmake",
+        ),
+        (
+            "rh850-g4mh-unknown-none-eabi",
+            "g4mh",
+            "rh850-rustauto.cmake",
+        ),
+    ];
+
+    for (target_triple, cpu, toolchain_file) in cases {
+        let target = lookup_target(target_triple).unwrap();
+        let abi = target.abi;
+
+        let expected_presets = format!(
+            r#"{{
+  "version": 6,
+  "cmakeMinimumRequired": {{
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  }},
+  "configurePresets": [
+    {{
+      "name": "rustauto-base",
+      "hidden": true,
+      "toolchainFile": "/opt/rustauto/share/rustauto/cmake/{toolchain_file}",
+      "cacheVariables": {{
+        "RUSTAUTO_TOOLCHAIN_DIR": "/opt/rustauto",
+        "RUSTAUTO_CPU": "{cpu}",
+        "RUSTAUTO_ABI": "{abi}",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }}
+    }},
+    {{
+      "name": "debug",
+      "displayName": "ecu-demo Debug ({cpu})",
+      "description": "Debug build with symbols for GDB, TRACE32, PLS UDE, and TASKING winIDEA",
+      "inherits": "rustauto-base",
+      "binaryDir": "${{sourceDir}}/build",
+      "cacheVariables": {{
+        "CMAKE_BUILD_TYPE": "Debug"
+      }}
+    }},
+    {{
+      "name": "release",
+      "displayName": "ecu-demo Release ({cpu})",
+      "description": "Optimized release firmware build",
+      "inherits": "rustauto-base",
+      "binaryDir": "${{sourceDir}}/build-release",
+      "cacheVariables": {{
+        "CMAKE_BUILD_TYPE": "Release"
+      }}
+    }},
+    {{
+      "name": "analyze",
+      "displayName": "ecu-demo Analyze ({cpu})",
+      "description": "Debug build with automotive clang-tidy static analysis enabled",
+      "inherits": "rustauto-base",
+      "binaryDir": "${{sourceDir}}/build-analyze",
+      "cacheVariables": {{
+        "CMAKE_BUILD_TYPE": "Debug",
+        "RUSTAUTO_ENABLE_CLANG_TIDY": "ON"
+      }}
+    }}
+  ],
+  "buildPresets": [
+    {{
+      "name": "debug",
+      "displayName": "Build Debug ({cpu})",
+      "configurePreset": "debug"
+    }},
+    {{
+      "name": "release",
+      "displayName": "Build Release ({cpu})",
+      "configurePreset": "release"
+    }},
+    {{
+      "name": "analyze",
+      "displayName": "Build & Analyze with clang-tidy ({cpu})",
+      "configurePreset": "analyze"
+    }}
+  ]
+}}
+"#
+        );
+        let actual_presets = templates::render_cmake_presets("ecu-demo", target, cpu, &assets);
+        assert_eq!(
+            actual_presets, expected_presets,
+            "render_cmake_presets mismatch for {target_triple}"
+        );
+        assert!(!actual_presets.contains("RUSTAUTO_ENABLE_AUTOSAR_HEADERS"));
+
+        let expected_autosar_presets = format!(
+            r#"{{
+  "version": 6,
+  "cmakeMinimumRequired": {{
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  }},
+  "configurePresets": [
+    {{
+      "name": "rustauto-base",
+      "hidden": true,
+      "toolchainFile": "/opt/rustauto/share/rustauto/cmake/{toolchain_file}",
+      "cacheVariables": {{
+        "RUSTAUTO_TOOLCHAIN_DIR": "/opt/rustauto",
+        "RUSTAUTO_CPU": "{cpu}",
+        "RUSTAUTO_ABI": "{abi}",
+        "RUSTAUTO_ENABLE_AUTOSAR_HEADERS": "ON",
+        "RUSTAUTO_ENABLE_RUST_STATICLIB": "ON",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }}
+    }},
+    {{
+      "name": "debug",
+      "displayName": "ecu-demo Debug ({cpu})",
+      "description": "AUTOSAR Classic Debug build with symbols for GDB, TRACE32, PLS UDE, and TASKING winIDEA",
+      "inherits": "rustauto-base",
+      "binaryDir": "${{sourceDir}}/build",
+      "cacheVariables": {{
+        "CMAKE_BUILD_TYPE": "Debug"
+      }}
+    }},
+    {{
+      "name": "release",
+      "displayName": "ecu-demo Release ({cpu})",
+      "description": "Optimized AUTOSAR Classic release firmware build",
+      "inherits": "rustauto-base",
+      "binaryDir": "${{sourceDir}}/build-release",
+      "cacheVariables": {{
+        "CMAKE_BUILD_TYPE": "Release"
+      }}
+    }},
+    {{
+      "name": "analyze",
+      "displayName": "ecu-demo Analyze ({cpu})",
+      "description": "Debug build with automotive clang-tidy static analysis enabled",
+      "inherits": "rustauto-base",
+      "binaryDir": "${{sourceDir}}/build-analyze",
+      "cacheVariables": {{
+        "CMAKE_BUILD_TYPE": "Debug",
+        "RUSTAUTO_ENABLE_CLANG_TIDY": "ON"
+      }}
+    }}
+  ],
+  "buildPresets": [
+    {{
+      "name": "debug",
+      "displayName": "Build Debug ({cpu})",
+      "configurePreset": "debug"
+    }},
+    {{
+      "name": "release",
+      "displayName": "Build Release ({cpu})",
+      "configurePreset": "release"
+    }},
+    {{
+      "name": "analyze",
+      "displayName": "Build & Analyze with clang-tidy ({cpu})",
+      "configurePreset": "analyze"
+    }}
+  ]
+}}
+"#
+        );
+        let actual_autosar_presets =
+            templates::render_autosar_cmake_presets("ecu-demo", target, cpu, &assets);
+        assert_eq!(
+            actual_autosar_presets, expected_autosar_presets,
+            "render_autosar_cmake_presets mismatch for {target_triple}"
+        );
+        assert!(actual_autosar_presets.contains("\"RUSTAUTO_ENABLE_AUTOSAR_HEADERS\": \"ON\","));
+    }
+}
+
+#[test]
+fn cbindgen_toml_renderers_produce_exact_output() {
+    let expected_dsp = r#"language = "C"
+cpp_compat = true
+include_guard = "RUSTAUTO_RUST_DSP_H"
+pragma_once = false
+autogen_warning = "/* Generated by cbindgen from ecu-demo/rust_dsp — do not edit manually. */"
+style = "both"
+"#;
+    assert_eq!(
+        templates::render_rust_dsp_cbindgen_toml("ecu-demo"),
+        expected_dsp
+    );
+
+    let expected_swc = r#"language = "C"
+cpp_compat = true
+include_guard = "RUSTAUTO_RUST_SWC_H"
+pragma_once = false
+no_includes = true
+sys_includes = ["Std_Types.h", "Rte_Type.h"]
+autogen_warning = "/* Generated by cbindgen from ecu-demo/rust_swc — do not edit manually. */"
+style = "both"
+
+[export]
+exclude = [
+  "StdReturnType",
+  "Std_ReturnType",
+  "AutosarUint32",
+  "uint32",
+  "E_OK",
+  "E_NOT_OK",
+]
+
+[export.rename]
+"StdReturnType" = "Std_ReturnType"
+"AutosarUint32" = "uint32"
+"#;
+    assert_eq!(
+        templates::render_rust_swc_cbindgen_toml("ecu-demo"),
+        expected_swc
+    );
+}
