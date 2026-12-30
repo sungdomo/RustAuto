@@ -279,19 +279,58 @@ extern "C" int32_t cpp_pid_eval(int32_t e0, int32_t e1) {
 "#
 }
 
-pub fn render_cmake_lists(
+fn cmake_toolchain_file_name(arch: Architecture) -> &'static str {
+    match arch {
+        Architecture::TriCore => "tricore-rustauto.cmake",
+        Architecture::Rh850 => "rh850-rustauto.cmake",
+    }
+}
+
+struct CmakeListsConfig {
+    preset_comment_suffix: &'static str,
+    enable_autosar_headers: bool,
+    enable_cxx: bool,
+    lib_name: &'static str,
+    lib_source: &'static str,
+    lib_include_dir: &'static str,
+    main_source: &'static str,
+    exe_link_libs: &'static str,
+    exe_compile_options: &'static str,
+    rust_crate: &'static str,
+    rust_staticlib_label: &'static str,
+    rust_staticlib_default: &'static str,
+    thin_lto_description: &'static str,
+    rust_define: &'static str,
+    enable_flash_images: bool,
+    enable_memory_report: bool,
+    gate_cbindgen: bool,
+    clang_tidy_description: &'static str,
+    exe_clang_tidy_preset: &'static str,
+}
+
+fn render_cmake_lists_with_config(
     project_name: &str,
     target: &CatalogTarget,
     cpu: &str,
     assets: &ResolvedAssets,
+    config: &CmakeListsConfig,
 ) -> String {
     let cmake_ident = sanitize_cmake_ident(project_name);
-    let toolchain_file_name = match target.arch {
-        Architecture::TriCore => "tricore-rustauto.cmake",
-        Architecture::Rh850 => "rh850-rustauto.cmake",
-    };
-    let toolchain_file = assets.cmake_dir.join(toolchain_file_name);
+    let toolchain_file = assets
+        .cmake_dir
+        .join(cmake_toolchain_file_name(target.arch));
     let toolchain_dir = sanitize_comment(&path_str(&assets.prefix_dir));
+    let autosar_configure_line = if config.enable_autosar_headers {
+        "\n#     -DRUSTAUTO_ENABLE_AUTOSAR_HEADERS=ON \\"
+    } else {
+        ""
+    };
+    let project_languages = if config.enable_cxx { "C CXX" } else { "C" };
+    let cxx_standard_block = if config.enable_cxx {
+        "\nset(CMAKE_CXX_STANDARD 17)\nset(CMAKE_CXX_STANDARD_REQUIRED ON)"
+    } else {
+        ""
+    };
     let memory_profile = if target.arch == Architecture::Rh850 {
         "rh850-u2x"
     } else if target.triple.contains("tc18") {
@@ -299,10 +338,72 @@ pub fn render_cmake_lists(
     } else {
         "tricore-tc3xx"
     };
+    let flash_images_block = if config.enable_flash_images {
+        format!(
+            r#"
+option(RUSTAUTO_ENABLE_FLASH_IMAGES "Generate .hex and .srec flash images via rustauto-image after linking" ON)
+if(RUSTAUTO_ENABLE_FLASH_IMAGES AND COMMAND rustauto_add_flash_images)
+  rustauto_add_flash_images({project_name}.elf
+    HEX "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.hex"
+    SREC "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.srec"
+  )
+endif()
+"#
+        )
+    } else {
+        String::new()
+    };
+    let memory_report_block = if config.enable_memory_report {
+        format!(
+            r#"
+option(RUSTAUTO_ENABLE_MEMORY_REPORT "Report per-region Flash and RAM usage via rustauto-size after linking" ON)
+if(RUSTAUTO_ENABLE_MEMORY_REPORT AND COMMAND rustauto_add_memory_report)
+  rustauto_add_memory_report({project_name}.elf
+    PROFILE {memory_profile}
+    JSON "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.size.json"
+  )
+endif()
+"#
+        )
+    } else {
+        String::new()
+    };
+    let rust_staticlib_call = if config.gate_cbindgen {
+        format!(
+            r#"  find_program(_rustauto_cbindgen cbindgen)
+  if(_rustauto_cbindgen)
+    rustauto_add_rust_staticlib({rust_crate}
+      CRATE_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/{rust_crate}"
+      HEADER "{rust_crate}.h"
+      CBINDGEN_CONFIG "${{CMAKE_CURRENT_SOURCE_DIR}}/{rust_crate}/cbindgen.toml"
+      OFFLINE
+      ${{_{rust_crate}_extra_args}}
+    )
+  else()
+    rustauto_add_rust_staticlib({rust_crate}
+      CRATE_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/{rust_crate}"
+      OFFLINE
+      ${{_{rust_crate}_extra_args}}
+    )
+  endif()"#,
+            rust_crate = config.rust_crate,
+        )
+    } else {
+        format!(
+            r#"  rustauto_add_rust_staticlib({rust_crate}
+    CRATE_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/{rust_crate}"
+    HEADER "{rust_crate}.h"
+    CBINDGEN_CONFIG "${{CMAKE_CURRENT_SOURCE_DIR}}/{rust_crate}/cbindgen.toml"
+    OFFLINE
+    ${{_{rust_crate}_extra_args}}
+  )"#,
+            rust_crate = config.rust_crate,
+        )
+    };
 
     format!(
         r#"cmake_minimum_required(VERSION 3.20)
-# Configure and build with CMakePresets.json:
+# Configure and build with CMakePresets.json{preset_comment_suffix}:
 #   cmake --preset debug && cmake --build --preset debug
 #   cmake --preset release && cmake --build --preset release
 #   cmake --preset analyze && cmake --build --preset analyze
@@ -311,41 +412,33 @@ pub fn render_cmake_lists(
 #   cmake -S . -B build \
 #     -DCMAKE_TOOLCHAIN_FILE="{toolchain_file}" \
 #     -DRUSTAUTO_TOOLCHAIN_DIR="{toolchain_dir}" \
-#     -DRUSTAUTO_CPU={cpu} \
+#     -DRUSTAUTO_CPU={cpu} \{autosar_configure_line}
 #     -DCMAKE_BUILD_TYPE=Release
-project({cmake_ident} LANGUAGES C CXX)
+project({cmake_ident} LANGUAGES {project_languages})
 
 set(CMAKE_C_STANDARD 11)
-set(CMAKE_C_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_C_STANDARD_REQUIRED ON){cxx_standard_block}
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-add_library(dsp_c STATIC src/dsp_c.c)
-target_include_directories(dsp_c PUBLIC src)
-target_compile_options(dsp_c PRIVATE -Wall -Werror -g)
+add_library({lib_name} STATIC {lib_source})
+target_include_directories({lib_name} PUBLIC {lib_include_dir})
+target_compile_options({lib_name} PRIVATE -Wall -Werror -g)
 
-add_executable({project_name}.elf src/main.cpp)
-target_link_libraries({project_name}.elf PRIVATE dsp_c m)
-target_compile_options({project_name}.elf PRIVATE -fno-exceptions -fno-rtti -Wall -Werror -g)
+add_executable({project_name}.elf {main_source})
+target_link_libraries({project_name}.elf PRIVATE {exe_link_libs})
+target_compile_options({project_name}.elf PRIVATE {exe_compile_options})
 
-option(RUSTAUTO_ENABLE_RUST_STATICLIB "Build and link the #![no_std] Rust staticlib into {project_name}.elf" OFF)
-option(RUSTAUTO_ENABLE_THIN_LTO "Enable cross-language ThinLTO between C/C++ and Rust staticlib" OFF)
+option(RUSTAUTO_ENABLE_RUST_STATICLIB "Build and link the #![no_std] {rust_staticlib_label} into {project_name}.elf" {rust_staticlib_default})
+option(RUSTAUTO_ENABLE_THIN_LTO "{thin_lto_description}" OFF)
 if(RUSTAUTO_ENABLE_RUST_STATICLIB AND COMMAND rustauto_add_rust_staticlib)
-  set(_rust_dsp_extra_args "")
+  set(_{rust_crate}_extra_args "")
   if(RUSTAUTO_ENABLE_THIN_LTO)
-    list(APPEND _rust_dsp_extra_args THIN_LTO)
-    target_compile_options(dsp_c PRIVATE -flto=thin)
+    list(APPEND _{rust_crate}_extra_args THIN_LTO)
+    target_compile_options({lib_name} PRIVATE -flto=thin)
   endif()
-  rustauto_add_rust_staticlib(rust_dsp
-    CRATE_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_dsp"
-    HEADER "rust_dsp.h"
-    CBINDGEN_CONFIG "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_dsp/cbindgen.toml"
-    OFFLINE
-    ${{_rust_dsp_extra_args}}
-  )
-  target_link_libraries({project_name}.elf PRIVATE rust_dsp)
-  target_compile_definitions({project_name}.elf PRIVATE RUSTAUTO_WITH_RUST_STATICLIB=1)
+{rust_staticlib_call}
+  target_link_libraries({project_name}.elf PRIVATE {rust_crate})
+  target_compile_definitions({project_name}.elf PRIVATE {rust_define})
 endif()
 
 option(RUSTAUTO_ENABLE_STACK_CHECK "Run rustauto-stack-analyzer --strict after linking" OFF)
@@ -355,60 +448,70 @@ if(RUSTAUTO_ENABLE_STACK_CHECK AND COMMAND rustauto_add_stack_check)
     SARIF "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.stack.sarif"
   )
 endif()
-
-option(RUSTAUTO_ENABLE_FLASH_IMAGES "Generate .hex and .srec flash images via rustauto-image after linking" ON)
-if(RUSTAUTO_ENABLE_FLASH_IMAGES AND COMMAND rustauto_add_flash_images)
-  rustauto_add_flash_images({project_name}.elf
-    HEX "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.hex"
-    SREC "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.srec"
-  )
-endif()
-
-option(RUSTAUTO_ENABLE_MEMORY_REPORT "Report per-region Flash and RAM usage via rustauto-size after linking" ON)
-if(RUSTAUTO_ENABLE_MEMORY_REPORT AND COMMAND rustauto_add_memory_report)
-  rustauto_add_memory_report({project_name}.elf
-    PROFILE {memory_profile}
-    JSON "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.size.json"
-  )
-endif()
-
-option(RUSTAUTO_ENABLE_CLANG_TIDY "Run clang-tidy automotive safety checks on C/C++ sources" OFF)
+{flash_images_block}{memory_report_block}
+option(RUSTAUTO_ENABLE_CLANG_TIDY "{clang_tidy_description}" OFF)
 if(RUSTAUTO_ENABLE_CLANG_TIDY AND COMMAND rustauto_add_clang_tidy)
   set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-  rustauto_add_clang_tidy(dsp_c
+  rustauto_add_clang_tidy({lib_name}
     PRESET c11
-    TEXT "${{CMAKE_CURRENT_BINARY_DIR}}/dsp_c.clang-tidy.txt"
-    SARIF "${{CMAKE_CURRENT_BINARY_DIR}}/dsp_c.clang-tidy.sarif"
+    TEXT "${{CMAKE_CURRENT_BINARY_DIR}}/{lib_name}.clang-tidy.txt"
+    SARIF "${{CMAKE_CURRENT_BINARY_DIR}}/{lib_name}.clang-tidy.sarif"
   )
   rustauto_add_clang_tidy({project_name}.elf
-    PRESET cpp17
+    PRESET {exe_clang_tidy_preset}
     TEXT "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.clang-tidy.txt"
     SARIF "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.clang-tidy.sarif"
   )
 endif()
 "#,
+        preset_comment_suffix = config.preset_comment_suffix,
         toolchain_file = sanitize_comment(&path_str(&toolchain_file)),
         cpu = cpu,
         cmake_ident = cmake_ident,
         project_name = project_name,
+        lib_name = config.lib_name,
+        lib_source = config.lib_source,
+        lib_include_dir = config.lib_include_dir,
+        main_source = config.main_source,
+        exe_link_libs = config.exe_link_libs,
+        exe_compile_options = config.exe_compile_options,
+        rust_crate = config.rust_crate,
+        rust_staticlib_label = config.rust_staticlib_label,
+        rust_staticlib_default = config.rust_staticlib_default,
+        thin_lto_description = config.thin_lto_description,
+        rust_define = config.rust_define,
+        clang_tidy_description = config.clang_tidy_description,
+        exe_clang_tidy_preset = config.exe_clang_tidy_preset,
     )
 }
 
-pub fn render_cmake_presets(
+struct CmakePresetsConfig {
+    enable_autosar_headers: bool,
+    debug_description: &'static str,
+    release_description: &'static str,
+}
+
+fn render_cmake_presets_with_config(
     project_name: &str,
     target: &CatalogTarget,
     cpu: &str,
     assets: &ResolvedAssets,
+    config: &CmakePresetsConfig,
 ) -> String {
-    let toolchain_file_name = match target.arch {
-        Architecture::TriCore => "tricore-rustauto.cmake",
-        Architecture::Rh850 => "rh850-rustauto.cmake",
-    };
-    let toolchain_file = escape_quoted(&path_str(&assets.cmake_dir.join(toolchain_file_name)));
+    let toolchain_file = escape_quoted(&path_str(
+        &assets
+            .cmake_dir
+            .join(cmake_toolchain_file_name(target.arch)),
+    ));
     let toolchain_dir = escape_quoted(&path_str(&assets.prefix_dir));
     let project_label = escape_quoted(project_name);
     let cpu_escaped = escape_quoted(cpu);
     let abi_escaped = escape_quoted(target.abi);
+    let autosar_headers_var = if config.enable_autosar_headers {
+        "\n        \"RUSTAUTO_ENABLE_AUTOSAR_HEADERS\": \"ON\",\n        \"RUSTAUTO_ENABLE_RUST_STATICLIB\": \"ON\","
+    } else {
+        ""
+    };
 
     format!(
         r#"{{
@@ -426,14 +529,14 @@ pub fn render_cmake_presets(
       "cacheVariables": {{
         "RUSTAUTO_TOOLCHAIN_DIR": "{toolchain_dir}",
         "RUSTAUTO_CPU": "{cpu_escaped}",
-        "RUSTAUTO_ABI": "{abi_escaped}",
+        "RUSTAUTO_ABI": "{abi_escaped}",{autosar_headers_var}
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
       }}
     }},
     {{
       "name": "debug",
       "displayName": "{project_label} Debug ({cpu_escaped})",
-      "description": "Debug build with symbols for GDB, TRACE32, PLS UDE, and TASKING winIDEA",
+      "description": "{debug_description}",
       "inherits": "rustauto-base",
       "binaryDir": "${{sourceDir}}/build",
       "cacheVariables": {{
@@ -443,7 +546,7 @@ pub fn render_cmake_presets(
     {{
       "name": "release",
       "displayName": "{project_label} Release ({cpu_escaped})",
-      "description": "Optimized release firmware build",
+      "description": "{release_description}",
       "inherits": "rustauto-base",
       "binaryDir": "${{sourceDir}}/build-release",
       "cacheVariables": {{
@@ -480,7 +583,75 @@ pub fn render_cmake_presets(
     }}
   ]
 }}
+"#,
+        debug_description = config.debug_description,
+        release_description = config.release_description,
+    )
+}
+
+fn render_cbindgen_toml(project_name: &str, crate_dir: &str, include_guard: &str) -> String {
+    format!(
+        r#"language = "C"
+cpp_compat = true
+include_guard = "{include_guard}"
+pragma_once = false
+autogen_warning = "/* Generated by cbindgen from {project_name}/{crate_dir} — do not edit manually. */"
+style = "both"
 "#
+    )
+}
+
+pub fn render_cmake_lists(
+    project_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    assets: &ResolvedAssets,
+) -> String {
+    render_cmake_lists_with_config(
+        project_name,
+        target,
+        cpu,
+        assets,
+        &CmakeListsConfig {
+            preset_comment_suffix: "",
+            enable_autosar_headers: false,
+            enable_cxx: true,
+            lib_name: "dsp_c",
+            lib_source: "src/dsp_c.c",
+            lib_include_dir: "src",
+            main_source: "src/main.cpp",
+            exe_link_libs: "dsp_c m",
+            exe_compile_options: "-fno-exceptions -fno-rtti -Wall -Werror -g",
+            rust_crate: "rust_dsp",
+            rust_staticlib_label: "Rust staticlib",
+            rust_staticlib_default: "OFF",
+            thin_lto_description: "Enable cross-language ThinLTO between C/C++ and Rust staticlib",
+            rust_define: "RUSTAUTO_WITH_RUST_STATICLIB=1",
+            enable_flash_images: true,
+            enable_memory_report: true,
+            gate_cbindgen: false,
+            clang_tidy_description: "Run clang-tidy automotive safety checks on C/C++ sources",
+            exe_clang_tidy_preset: "cpp17",
+        },
+    )
+}
+
+pub fn render_cmake_presets(
+    project_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    assets: &ResolvedAssets,
+) -> String {
+    render_cmake_presets_with_config(
+        project_name,
+        target,
+        cpu,
+        assets,
+        &CmakePresetsConfig {
+            enable_autosar_headers: false,
+            debug_description: "Debug build with symbols for GDB, TRACE32, PLS UDE, and TASKING winIDEA",
+            release_description: "Optimized release firmware build",
+        },
     )
 }
 
@@ -587,15 +758,7 @@ lto = false
 }
 
 pub fn render_rust_dsp_cbindgen_toml(project_name: &str) -> String {
-    format!(
-        r#"language = "C"
-cpp_compat = true
-include_guard = "RUSTAUTO_RUST_DSP_H"
-pragma_once = false
-autogen_warning = "/* Generated by cbindgen from {project_name}/rust_dsp — do not edit manually. */"
-style = "both"
-"#
-    )
+    render_cbindgen_toml(project_name, "rust_dsp", "RUSTAUTO_RUST_DSP_H")
 }
 
 pub fn render_rust_dsp_lib_rs() -> &'static str {
@@ -630,120 +793,32 @@ pub fn render_autosar_cmake_lists(
     cpu: &str,
     assets: &ResolvedAssets,
 ) -> String {
-    let cmake_ident = sanitize_cmake_ident(project_name);
-    let toolchain_file_name = match target.arch {
-        Architecture::TriCore => "tricore-rustauto.cmake",
-        Architecture::Rh850 => "rh850-rustauto.cmake",
-    };
-    let toolchain_file = assets.cmake_dir.join(toolchain_file_name);
-    let toolchain_dir = sanitize_comment(&path_str(&assets.prefix_dir));
-    let memory_profile = if target.arch == Architecture::Rh850 {
-        "rh850-u2x"
-    } else if target.triple.contains("tc18") {
-        "tricore-tc4xx"
-    } else {
-        "tricore-tc3xx"
-    };
-
-    format!(
-        r#"cmake_minimum_required(VERSION 3.20)
-# Configure and build with CMakePresets.json (enables opt-in AUTOSAR Classic headers):
-#   cmake --preset debug && cmake --build --preset debug
-#   cmake --preset release && cmake --build --preset release
-#   cmake --preset analyze && cmake --build --preset analyze
-#
-# Manual configure fallback:
-#   cmake -S . -B build \
-#     -DCMAKE_TOOLCHAIN_FILE="{toolchain_file}" \
-#     -DRUSTAUTO_TOOLCHAIN_DIR="{toolchain_dir}" \
-#     -DRUSTAUTO_CPU={cpu} \
-#     -DRUSTAUTO_ENABLE_AUTOSAR_HEADERS=ON \
-#     -DCMAKE_BUILD_TYPE=Release
-project({cmake_ident} LANGUAGES C)
-
-set(CMAKE_C_STANDARD 11)
-set(CMAKE_C_STANDARD_REQUIRED ON)
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-
-add_library(bsw_stub STATIC src/bsw_stub.c)
-target_include_directories(bsw_stub PUBLIC include)
-target_compile_options(bsw_stub PRIVATE -Wall -Werror -g)
-
-add_executable({project_name}.elf src/main.c)
-target_link_libraries({project_name}.elf PRIVATE bsw_stub)
-target_compile_options({project_name}.elf PRIVATE -Wall -Werror -g)
-
-option(RUSTAUTO_ENABLE_RUST_STATICLIB "Build and link the #![no_std] Rust SW-C staticlib into {project_name}.elf" ON)
-option(RUSTAUTO_ENABLE_THIN_LTO "Enable cross-language ThinLTO between C BSW and Rust SW-C staticlib" OFF)
-if(RUSTAUTO_ENABLE_RUST_STATICLIB AND COMMAND rustauto_add_rust_staticlib)
-  set(_rust_swc_extra_args "")
-  if(RUSTAUTO_ENABLE_THIN_LTO)
-    list(APPEND _rust_swc_extra_args THIN_LTO)
-    target_compile_options(bsw_stub PRIVATE -flto=thin)
-  endif()
-  find_program(_rustauto_cbindgen cbindgen)
-  if(_rustauto_cbindgen)
-    rustauto_add_rust_staticlib(rust_swc
-      CRATE_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_swc"
-      HEADER "rust_swc.h"
-      CBINDGEN_CONFIG "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_swc/cbindgen.toml"
-      OFFLINE
-      ${{_rust_swc_extra_args}}
-    )
-  else()
-    rustauto_add_rust_staticlib(rust_swc
-      CRATE_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_swc"
-      OFFLINE
-      ${{_rust_swc_extra_args}}
-    )
-  endif()
-  target_link_libraries({project_name}.elf PRIVATE rust_swc)
-  target_compile_definitions({project_name}.elf PRIVATE RUSTAUTO_WITH_RUST_SWC=1)
-endif()
-
-option(RUSTAUTO_ENABLE_STACK_CHECK "Run rustauto-stack-analyzer --strict after linking" OFF)
-if(RUSTAUTO_ENABLE_STACK_CHECK AND COMMAND rustauto_add_stack_check)
-  rustauto_add_stack_check({project_name}.elf
-    CSV "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.stack.csv"
-    SARIF "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.stack.sarif"
-  )
-endif()
-
-option(RUSTAUTO_ENABLE_FLASH_IMAGES "Generate .hex and .srec flash images via rustauto-image after linking" ON)
-if(RUSTAUTO_ENABLE_FLASH_IMAGES AND COMMAND rustauto_add_flash_images)
-  rustauto_add_flash_images({project_name}.elf
-    HEX "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.hex"
-    SREC "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.srec"
-  )
-endif()
-
-option(RUSTAUTO_ENABLE_MEMORY_REPORT "Report per-region Flash and RAM usage via rustauto-size after linking" ON)
-if(RUSTAUTO_ENABLE_MEMORY_REPORT AND COMMAND rustauto_add_memory_report)
-  rustauto_add_memory_report({project_name}.elf
-    PROFILE {memory_profile}
-    JSON "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.size.json"
-  )
-endif()
-
-option(RUSTAUTO_ENABLE_CLANG_TIDY "Run clang-tidy automotive safety checks on C BSW sources" OFF)
-if(RUSTAUTO_ENABLE_CLANG_TIDY AND COMMAND rustauto_add_clang_tidy)
-  set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-  rustauto_add_clang_tidy(bsw_stub
-    PRESET c11
-    TEXT "${{CMAKE_CURRENT_BINARY_DIR}}/bsw_stub.clang-tidy.txt"
-    SARIF "${{CMAKE_CURRENT_BINARY_DIR}}/bsw_stub.clang-tidy.sarif"
-  )
-  rustauto_add_clang_tidy({project_name}.elf
-    PRESET c11
-    TEXT "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.clang-tidy.txt"
-    SARIF "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.clang-tidy.sarif"
-  )
-endif()
-"#,
-        toolchain_file = sanitize_comment(&path_str(&toolchain_file)),
-        cpu = cpu,
-        cmake_ident = cmake_ident,
-        project_name = project_name,
+    render_cmake_lists_with_config(
+        project_name,
+        target,
+        cpu,
+        assets,
+        &CmakeListsConfig {
+            preset_comment_suffix: " (enables opt-in AUTOSAR Classic headers)",
+            enable_autosar_headers: true,
+            enable_cxx: false,
+            lib_name: "bsw_stub",
+            lib_source: "src/bsw_stub.c",
+            lib_include_dir: "include",
+            main_source: "src/main.c",
+            exe_link_libs: "bsw_stub",
+            exe_compile_options: "-Wall -Werror -g",
+            rust_crate: "rust_swc",
+            rust_staticlib_label: "Rust SW-C staticlib",
+            rust_staticlib_default: "ON",
+            thin_lto_description: "Enable cross-language ThinLTO between C BSW and Rust SW-C staticlib",
+            rust_define: "RUSTAUTO_WITH_RUST_SWC=1",
+            enable_flash_images: true,
+            enable_memory_report: false,
+            gate_cbindgen: true,
+            clang_tidy_description: "Run clang-tidy automotive safety checks on C BSW sources",
+            exe_clang_tidy_preset: "c11",
+        },
     )
 }
 
@@ -753,89 +828,16 @@ pub fn render_autosar_cmake_presets(
     cpu: &str,
     assets: &ResolvedAssets,
 ) -> String {
-    let toolchain_file_name = match target.arch {
-        Architecture::TriCore => "tricore-rustauto.cmake",
-        Architecture::Rh850 => "rh850-rustauto.cmake",
-    };
-    let toolchain_file = escape_quoted(&path_str(&assets.cmake_dir.join(toolchain_file_name)));
-    let toolchain_dir = escape_quoted(&path_str(&assets.prefix_dir));
-    let project_label = escape_quoted(project_name);
-    let cpu_escaped = escape_quoted(cpu);
-    let abi_escaped = escape_quoted(target.abi);
-
-    format!(
-        r#"{{
-  "version": 6,
-  "cmakeMinimumRequired": {{
-    "major": 3,
-    "minor": 25,
-    "patch": 0
-  }},
-  "configurePresets": [
-    {{
-      "name": "rustauto-base",
-      "hidden": true,
-      "toolchainFile": "{toolchain_file}",
-      "cacheVariables": {{
-        "RUSTAUTO_TOOLCHAIN_DIR": "{toolchain_dir}",
-        "RUSTAUTO_CPU": "{cpu_escaped}",
-        "RUSTAUTO_ABI": "{abi_escaped}",
-        "RUSTAUTO_ENABLE_AUTOSAR_HEADERS": "ON",
-        "RUSTAUTO_ENABLE_RUST_STATICLIB": "ON",
-        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
-      }}
-    }},
-    {{
-      "name": "debug",
-      "displayName": "{project_label} Debug ({cpu_escaped})",
-      "description": "AUTOSAR Classic Debug build with symbols for GDB, TRACE32, PLS UDE, and TASKING winIDEA",
-      "inherits": "rustauto-base",
-      "binaryDir": "${{sourceDir}}/build",
-      "cacheVariables": {{
-        "CMAKE_BUILD_TYPE": "Debug"
-      }}
-    }},
-    {{
-      "name": "release",
-      "displayName": "{project_label} Release ({cpu_escaped})",
-      "description": "Optimized AUTOSAR Classic release firmware build",
-      "inherits": "rustauto-base",
-      "binaryDir": "${{sourceDir}}/build-release",
-      "cacheVariables": {{
-        "CMAKE_BUILD_TYPE": "Release"
-      }}
-    }},
-    {{
-      "name": "analyze",
-      "displayName": "{project_label} Analyze ({cpu_escaped})",
-      "description": "Debug build with automotive clang-tidy static analysis enabled",
-      "inherits": "rustauto-base",
-      "binaryDir": "${{sourceDir}}/build-analyze",
-      "cacheVariables": {{
-        "CMAKE_BUILD_TYPE": "Debug",
-        "RUSTAUTO_ENABLE_CLANG_TIDY": "ON"
-      }}
-    }}
-  ],
-  "buildPresets": [
-    {{
-      "name": "debug",
-      "displayName": "Build Debug ({cpu_escaped})",
-      "configurePreset": "debug"
-    }},
-    {{
-      "name": "release",
-      "displayName": "Build Release ({cpu_escaped})",
-      "configurePreset": "release"
-    }},
-    {{
-      "name": "analyze",
-      "displayName": "Build & Analyze with clang-tidy ({cpu_escaped})",
-      "configurePreset": "analyze"
-    }}
-  ]
-}}
-"#
+    render_cmake_presets_with_config(
+        project_name,
+        target,
+        cpu,
+        assets,
+        &CmakePresetsConfig {
+            enable_autosar_headers: true,
+            debug_description: "AUTOSAR Classic Debug build with symbols for GDB, TRACE32, PLS UDE, and TASKING winIDEA",
+            release_description: "Optimized AUTOSAR Classic release firmware build",
+        },
     )
 }
 
