@@ -1,7 +1,7 @@
 //! Typed Memory Test Unit (`MTU`) SRAM ECC initialization and MBIST helpers for
 //! Infineon AURIX TC3xx and TC4xx (`DSPR`, `PSPR`, and `DLMU`).
 
-use core::ptr::write_volatile;
+use core::ptr::{read_volatile, write_volatile};
 
 use crate::dsync;
 
@@ -100,15 +100,182 @@ pub unsafe fn zero_sram_range_ecc(mut start: *mut u32, end: *mut u32) {
     dsync();
 }
 
+struct MtuRegs {
+    clc: usize,
+    memtest0: usize,
+    mc_base: usize,
+    mc_stride: usize,
+    max_ssh_index: u8,
+    mc_offset_config0: usize,
+    mc_offset_config1: usize,
+    mc_offset_mcontrol: usize,
+    mc_offset_mstatus: usize,
+}
+
+impl MtuRegs {
+    #[inline(always)]
+    const fn mc_base_addr(&self, ssh_index: u8) -> Result<usize, MtuError> {
+        if ssh_index > self.max_ssh_index {
+            return Err(MtuError::InvalidSshIndex);
+        }
+        Ok(self.mc_base + (ssh_index as usize) * self.mc_stride)
+    }
+
+    #[inline(always)]
+    const fn memtest_reg_and_mask(&self, ssh_index: u8) -> Result<(usize, u32), MtuError> {
+        if ssh_index > self.max_ssh_index {
+            return Err(MtuError::InvalidSshIndex);
+        }
+        let bank = (ssh_index / 32) as usize;
+        let bit = (ssh_index % 32) as u32;
+        Ok((self.memtest0 + bank * 4, 1u32 << bit))
+    }
+
+    #[inline]
+    unsafe fn enable_mtu_clock(
+        &self,
+        timeout_loops: u32,
+        with_unlocked: impl Fn(&mut dyn FnMut()),
+    ) -> Result<(), MtuError> {
+        let clc = self.clc as *mut u32;
+        unsafe {
+            with_unlocked(&mut || {
+                write_volatile(clc, 0);
+                dsync();
+            });
+            let mut remaining = timeout_loops;
+            while (read_volatile(clc) & CLC_DISS_MASK) != 0 {
+                if remaining == 0 {
+                    return Err(MtuError::ClockEnableTimeout);
+                }
+                remaining -= 1;
+                core::hint::spin_loop();
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    unsafe fn run_ssh_op(
+        &self,
+        ssh_index: u8,
+        config: Option<(u16, u16)>,
+        mcontrol_val: u16,
+        timeout_loops: u32,
+        with_unlocked: impl Fn(&mut dyn FnMut()),
+    ) -> Result<MbistStatus, MtuError> {
+        let mc_base = self.mc_base_addr(ssh_index)?;
+        let (memtest_addr, memtest_mask) = self.memtest_reg_and_mask(ssh_index)?;
+        let memtest = memtest_addr as *mut u32;
+        let cfg0 = (mc_base + self.mc_offset_config0) as *mut u16;
+        let cfg1 = (mc_base + self.mc_offset_config1) as *mut u16;
+        let mcontrol = (mc_base + self.mc_offset_mcontrol) as *mut u16;
+        let mstatus = (mc_base + self.mc_offset_mstatus) as *const u16;
+
+        unsafe {
+            with_unlocked(&mut || {
+                let cur = read_volatile(memtest);
+                write_volatile(memtest, cur | memtest_mask);
+                dsync();
+                if let Some((config0, config1)) = config {
+                    write_volatile(cfg0, config0);
+                    write_volatile(cfg1, config1);
+                }
+                write_volatile(mcontrol, mcontrol_val);
+                dsync();
+            });
+
+            let mut remaining = timeout_loops;
+            let mut raw = read_volatile(mstatus);
+            while (raw & MSTATUS_DONE) == 0 {
+                if remaining == 0 {
+                    with_unlocked(&mut || {
+                        let cur = read_volatile(memtest);
+                        write_volatile(memtest, cur & !memtest_mask);
+                        dsync();
+                    });
+                    return Err(MtuError::MbistTimeout);
+                }
+                remaining -= 1;
+                core::hint::spin_loop();
+                raw = read_volatile(mstatus);
+            }
+
+            with_unlocked(&mut || {
+                write_volatile(mcontrol, 0);
+                let cur = read_volatile(memtest);
+                write_volatile(memtest, cur & !memtest_mask);
+                dsync();
+            });
+
+            let decoded = MbistStatus::from_raw(raw);
+            if decoded.fail {
+                return Err(MtuError::MbistFault(raw));
+            }
+            Ok(decoded)
+        }
+    }
+
+    #[inline]
+    unsafe fn init_sram_ecc(
+        &self,
+        ssh_index: u8,
+        timeout_loops: u32,
+        with_unlocked: impl Fn(&mut dyn FnMut()),
+    ) -> Result<(), MtuError> {
+        unsafe {
+            self.run_ssh_op(
+                ssh_index,
+                None,
+                encode_ecc_init_mcontrol(),
+                timeout_loops,
+                with_unlocked,
+            )
+        }
+        .map(|_| ())
+    }
+
+    #[inline]
+    unsafe fn run_mbist(
+        &self,
+        ssh_index: u8,
+        config0: u16,
+        config1: u16,
+        timeout_loops: u32,
+        with_unlocked: impl Fn(&mut dyn FnMut()),
+    ) -> Result<MbistStatus, MtuError> {
+        unsafe {
+            self.run_ssh_op(
+                ssh_index,
+                Some((config0, config1)),
+                MCONTROL_START,
+                timeout_loops,
+                with_unlocked,
+            )
+        }
+    }
+
+    #[inline]
+    unsafe fn init_core0_srams_ecc(
+        &self,
+        pspr_ssh: u8,
+        dlmu_ssh: u8,
+        timeout_loops: u32,
+        with_clock_unlocked: impl Fn(&mut dyn FnMut()),
+        with_safety_unlocked: impl Fn(&mut dyn FnMut()),
+    ) -> Result<(), MtuError> {
+        unsafe {
+            self.enable_mtu_clock(timeout_loops, with_clock_unlocked)?;
+            self.init_sram_ecc(pspr_ssh, timeout_loops, &with_safety_unlocked)?;
+            self.init_sram_ecc(dlmu_ssh, timeout_loops, &with_safety_unlocked)?;
+        }
+        Ok(())
+    }
+}
+
 /// AURIX TC3xx (`TC1.6.2`) Memory Test Unit (`MTU`) helpers.
 pub mod tc3xx {
-    use core::ptr::{read_volatile, write_volatile};
-
-    use super::{
-        CLC_DISS_MASK, MCONTROL_START, MSTATUS_DONE, MSTATUS_FAIL, MbistStatus, MtuError,
-        encode_ecc_init_mcontrol,
-    };
-    use crate::dsync;
+    use super::{MbistStatus, MtuError, MtuRegs};
     use crate::endinit::tc3xx as endinit;
 
     /// Base address of AURIX TC3xx `MTU` (`0xF006_0000`).
@@ -142,6 +309,18 @@ pub mod tc3xx {
     /// Offset of `MC_ECCD` within an `MC<n>` block (`+0x12`).
     pub const MC_OFFSET_ECCD: usize = 0x12;
 
+    const REGS: MtuRegs = MtuRegs {
+        clc: MTU_CLC,
+        memtest0: MTU_MEMTEST0,
+        mc_base: MC_BASE,
+        mc_stride: MC_STRIDE,
+        max_ssh_index: MAX_SSH_INDEX,
+        mc_offset_config0: MC_OFFSET_CONFIG0,
+        mc_offset_config1: MC_OFFSET_CONFIG1,
+        mc_offset_mcontrol: MC_OFFSET_MCONTROL,
+        mc_offset_mstatus: MC_OFFSET_MSTATUS,
+    };
+
     /// Well-known TC3xx SSH indices for Core 0 local memories.
     pub mod ssh {
         /// CPU0 Data Scratchpad RAM (`DSPR0`, SSH 0).
@@ -155,21 +334,13 @@ pub mod tc3xx {
     /// Return the MMIO base address of `MC<ssh_index>`.
     #[inline(always)]
     pub const fn mc_base_addr(ssh_index: u8) -> Result<usize, MtuError> {
-        if ssh_index > MAX_SSH_INDEX {
-            return Err(MtuError::InvalidSshIndex);
-        }
-        Ok(MC_BASE + (ssh_index as usize) * MC_STRIDE)
+        REGS.mc_base_addr(ssh_index)
     }
 
     /// Return `(memtest_addr, bit_mask)` for `ssh_index`.
     #[inline(always)]
     pub const fn memtest_reg_and_mask(ssh_index: u8) -> Result<(usize, u32), MtuError> {
-        if ssh_index > MAX_SSH_INDEX {
-            return Err(MtuError::InvalidSshIndex);
-        }
-        let bank = (ssh_index / 32) as usize;
-        let bit = (ssh_index % 32) as u32;
-        Ok((MTU_MEMTEST0 + bank * 4, 1u32 << bit))
+        REGS.memtest_reg_and_mask(ssh_index)
     }
 
     /// Enable the TC3xx MTU module clock (`MTU_CLC.DISR = 0`) under CPU0 `ENDINIT`.
@@ -178,22 +349,9 @@ pub mod tc3xx {
     /// Requires TC3xx silicon and supervisor privilege.
     #[inline]
     pub unsafe fn enable_mtu_clock(timeout_loops: u32) -> Result<(), MtuError> {
-        let clc = MTU_CLC as *mut u32;
         unsafe {
-            endinit::with_cpu_endinit_unlocked(0, || {
-                write_volatile(clc, 0);
-                dsync();
-            });
-            let mut remaining = timeout_loops;
-            while (read_volatile(clc) & CLC_DISS_MASK) != 0 {
-                if remaining == 0 {
-                    return Err(MtuError::ClockEnableTimeout);
-                }
-                remaining -= 1;
-                core::hint::spin_loop();
-            }
+            REGS.enable_mtu_clock(timeout_loops, |f| endinit::with_cpu_endinit_unlocked(0, f))
         }
-        Ok(())
     }
 
     /// Run hardware SRAM ECC auto-initialization (`DINIT`) on `ssh_index`.
@@ -204,49 +362,11 @@ pub mod tc3xx {
     /// holding the currently executing code, stack, or CSA.
     #[inline]
     pub unsafe fn init_sram_ecc(ssh_index: u8, timeout_loops: u32) -> Result<(), MtuError> {
-        let mc_base = mc_base_addr(ssh_index)?;
-        let (memtest_addr, memtest_mask) = memtest_reg_and_mask(ssh_index)?;
-        let memtest = memtest_addr as *mut u32;
-        let mcontrol = (mc_base + MC_OFFSET_MCONTROL) as *mut u16;
-        let mstatus = (mc_base + MC_OFFSET_MSTATUS) as *const u16;
-
         unsafe {
-            endinit::with_safety_endinit_unlocked(|| {
-                let cur = read_volatile(memtest);
-                write_volatile(memtest, cur | memtest_mask);
-                dsync();
-                write_volatile(mcontrol, encode_ecc_init_mcontrol());
-                dsync();
-            });
-
-            let mut remaining = timeout_loops;
-            let mut status = read_volatile(mstatus);
-            while (status & MSTATUS_DONE) == 0 {
-                if remaining == 0 {
-                    endinit::with_safety_endinit_unlocked(|| {
-                        let cur = read_volatile(memtest);
-                        write_volatile(memtest, cur & !memtest_mask);
-                        dsync();
-                    });
-                    return Err(MtuError::MbistTimeout);
-                }
-                remaining -= 1;
-                core::hint::spin_loop();
-                status = read_volatile(mstatus);
-            }
-
-            endinit::with_safety_endinit_unlocked(|| {
-                write_volatile(mcontrol, 0);
-                let cur = read_volatile(memtest);
-                write_volatile(memtest, cur & !memtest_mask);
-                dsync();
-            });
-
-            if (status & MSTATUS_FAIL) != 0 {
-                return Err(MtuError::MbistFault(status));
-            }
+            REGS.init_sram_ecc(ssh_index, timeout_loops, |f| {
+                endinit::with_safety_endinit_unlocked(f)
+            })
         }
-        Ok(())
     }
 
     /// Execute an MBIST test on `ssh_index` using `config0` and `config1`.
@@ -262,53 +382,10 @@ pub mod tc3xx {
         config1: u16,
         timeout_loops: u32,
     ) -> Result<MbistStatus, MtuError> {
-        let mc_base = mc_base_addr(ssh_index)?;
-        let (memtest_addr, memtest_mask) = memtest_reg_and_mask(ssh_index)?;
-        let memtest = memtest_addr as *mut u32;
-        let cfg0 = (mc_base + MC_OFFSET_CONFIG0) as *mut u16;
-        let cfg1 = (mc_base + MC_OFFSET_CONFIG1) as *mut u16;
-        let mcontrol = (mc_base + MC_OFFSET_MCONTROL) as *mut u16;
-        let mstatus = (mc_base + MC_OFFSET_MSTATUS) as *const u16;
-
         unsafe {
-            endinit::with_safety_endinit_unlocked(|| {
-                let cur = read_volatile(memtest);
-                write_volatile(memtest, cur | memtest_mask);
-                dsync();
-                write_volatile(cfg0, config0);
-                write_volatile(cfg1, config1);
-                write_volatile(mcontrol, MCONTROL_START);
-                dsync();
-            });
-
-            let mut remaining = timeout_loops;
-            let mut raw = read_volatile(mstatus);
-            while (raw & MSTATUS_DONE) == 0 {
-                if remaining == 0 {
-                    endinit::with_safety_endinit_unlocked(|| {
-                        let cur = read_volatile(memtest);
-                        write_volatile(memtest, cur & !memtest_mask);
-                        dsync();
-                    });
-                    return Err(MtuError::MbistTimeout);
-                }
-                remaining -= 1;
-                core::hint::spin_loop();
-                raw = read_volatile(mstatus);
-            }
-
-            endinit::with_safety_endinit_unlocked(|| {
-                write_volatile(mcontrol, 0);
-                let cur = read_volatile(memtest);
-                write_volatile(memtest, cur & !memtest_mask);
-                dsync();
-            });
-
-            let decoded = MbistStatus::from_raw(raw);
-            if decoded.fail {
-                return Err(MtuError::MbistFault(raw));
-            }
-            Ok(decoded)
+            REGS.run_mbist(ssh_index, config0, config1, timeout_loops, |f| {
+                endinit::with_safety_endinit_unlocked(f)
+            })
         }
     }
 
@@ -321,23 +398,20 @@ pub mod tc3xx {
     #[inline]
     pub unsafe fn init_core0_srams_ecc(timeout_loops: u32) -> Result<(), MtuError> {
         unsafe {
-            enable_mtu_clock(timeout_loops)?;
-            init_sram_ecc(ssh::CPU0_PSPR, timeout_loops)?;
-            init_sram_ecc(ssh::CPU0_DLMU, timeout_loops)?;
+            REGS.init_core0_srams_ecc(
+                ssh::CPU0_PSPR,
+                ssh::CPU0_DLMU,
+                timeout_loops,
+                |f| endinit::with_cpu_endinit_unlocked(0, f),
+                |f| endinit::with_safety_endinit_unlocked(f),
+            )
         }
-        Ok(())
     }
 }
 
 /// AURIX TC4xx (`TC1.8`) Memory Test Unit (`MTU`) helpers using `PROT`.
 pub mod tc4xx {
-    use core::ptr::{read_volatile, write_volatile};
-
-    use super::{
-        CLC_DISS_MASK, MCONTROL_START, MSTATUS_DONE, MSTATUS_FAIL, MbistStatus, MtuError,
-        encode_ecc_init_mcontrol,
-    };
-    use crate::dsync;
+    use super::{MbistStatus, MtuError, MtuRegs};
     use crate::endinit::tc4xx as prot;
 
     /// Base address of AURIX TC4xx `MTU` (`0xF006_2000`).
@@ -365,6 +439,18 @@ pub mod tc4xx {
     /// Offset of `MC_MSTATUS` within an `MC<n>` block (`+0x06`).
     pub const MC_OFFSET_MSTATUS: usize = 0x06;
 
+    const REGS: MtuRegs = MtuRegs {
+        clc: MTU_CLC,
+        memtest0: MTU_MEMTEST0,
+        mc_base: MC_BASE,
+        mc_stride: MC_STRIDE,
+        max_ssh_index: MAX_SSH_INDEX,
+        mc_offset_config0: MC_OFFSET_CONFIG0,
+        mc_offset_config1: MC_OFFSET_CONFIG1,
+        mc_offset_mcontrol: MC_OFFSET_MCONTROL,
+        mc_offset_mstatus: MC_OFFSET_MSTATUS,
+    };
+
     /// Well-known TC4xx SSH indices for Core 0 local memories.
     pub mod ssh {
         /// CPU0 Data Scratchpad RAM (`DSPR0`, SSH 0).
@@ -378,21 +464,13 @@ pub mod tc4xx {
     /// Return the MMIO base address of `MC<ssh_index>`.
     #[inline(always)]
     pub const fn mc_base_addr(ssh_index: u8) -> Result<usize, MtuError> {
-        if ssh_index > MAX_SSH_INDEX {
-            return Err(MtuError::InvalidSshIndex);
-        }
-        Ok(MC_BASE + (ssh_index as usize) * MC_STRIDE)
+        REGS.mc_base_addr(ssh_index)
     }
 
     /// Return `(memtest_addr, bit_mask)` for `ssh_index`.
     #[inline(always)]
     pub const fn memtest_reg_and_mask(ssh_index: u8) -> Result<(usize, u32), MtuError> {
-        if ssh_index > MAX_SSH_INDEX {
-            return Err(MtuError::InvalidSshIndex);
-        }
-        let bank = (ssh_index / 32) as usize;
-        let bit = (ssh_index % 32) as u32;
-        Ok((MTU_MEMTEST0 + bank * 4, 1u32 << bit))
+        REGS.memtest_reg_and_mask(ssh_index)
     }
 
     /// Enable the TC4xx MTU module clock (`MTU_CLC.DISR = 0`) under `MTU_PROTSE`.
@@ -401,23 +479,10 @@ pub mod tc4xx {
     /// Requires TC4xx silicon and bus-master permission on `MTU_PROTSE`.
     #[inline]
     pub unsafe fn enable_mtu_clock(timeout_loops: u32) -> Result<(), MtuError> {
-        let clc = MTU_CLC as *mut u32;
         unsafe {
             #[allow(deprecated)]
-            prot::with_prot_config(MTU_PROTSE, || {
-                write_volatile(clc, 0);
-                dsync();
-            });
-            let mut remaining = timeout_loops;
-            while (read_volatile(clc) & CLC_DISS_MASK) != 0 {
-                if remaining == 0 {
-                    return Err(MtuError::ClockEnableTimeout);
-                }
-                remaining -= 1;
-                core::hint::spin_loop();
-            }
+            REGS.enable_mtu_clock(timeout_loops, |f| prot::with_prot_config(MTU_PROTSE, f))
         }
-        Ok(())
     }
 
     /// Run hardware SRAM ECC auto-initialization (`DINIT`) on `ssh_index`.
@@ -427,52 +492,12 @@ pub mod tc4xx {
     /// enabled MTU clock. Destroys all contents of the targeted SRAM.
     #[inline]
     pub unsafe fn init_sram_ecc(ssh_index: u8, timeout_loops: u32) -> Result<(), MtuError> {
-        let mc_base = mc_base_addr(ssh_index)?;
-        let (memtest_addr, memtest_mask) = memtest_reg_and_mask(ssh_index)?;
-        let memtest = memtest_addr as *mut u32;
-        let mcontrol = (mc_base + MC_OFFSET_MCONTROL) as *mut u16;
-        let mstatus = (mc_base + MC_OFFSET_MSTATUS) as *const u16;
-
         unsafe {
             #[allow(deprecated)]
-            prot::with_prot_config(MTU_PROTSE, || {
-                let cur = read_volatile(memtest);
-                write_volatile(memtest, cur | memtest_mask);
-                dsync();
-                write_volatile(mcontrol, encode_ecc_init_mcontrol());
-                dsync();
-            });
-
-            let mut remaining = timeout_loops;
-            let mut status = read_volatile(mstatus);
-            while (status & MSTATUS_DONE) == 0 {
-                if remaining == 0 {
-                    #[allow(deprecated)]
-                    prot::with_prot_config(MTU_PROTSE, || {
-                        let cur = read_volatile(memtest);
-                        write_volatile(memtest, cur & !memtest_mask);
-                        dsync();
-                    });
-                    return Err(MtuError::MbistTimeout);
-                }
-                remaining -= 1;
-                core::hint::spin_loop();
-                status = read_volatile(mstatus);
-            }
-
-            #[allow(deprecated)]
-            prot::with_prot_config(MTU_PROTSE, || {
-                write_volatile(mcontrol, 0);
-                let cur = read_volatile(memtest);
-                write_volatile(memtest, cur & !memtest_mask);
-                dsync();
-            });
-
-            if (status & MSTATUS_FAIL) != 0 {
-                return Err(MtuError::MbistFault(status));
-            }
+            REGS.init_sram_ecc(ssh_index, timeout_loops, |f| {
+                prot::with_prot_config(MTU_PROTSE, f)
+            })
         }
-        Ok(())
     }
 
     /// Execute an MBIST test on `ssh_index` using `config0` and `config1`.
@@ -487,56 +512,11 @@ pub mod tc4xx {
         config1: u16,
         timeout_loops: u32,
     ) -> Result<MbistStatus, MtuError> {
-        let mc_base = mc_base_addr(ssh_index)?;
-        let (memtest_addr, memtest_mask) = memtest_reg_and_mask(ssh_index)?;
-        let memtest = memtest_addr as *mut u32;
-        let cfg0 = (mc_base + MC_OFFSET_CONFIG0) as *mut u16;
-        let cfg1 = (mc_base + MC_OFFSET_CONFIG1) as *mut u16;
-        let mcontrol = (mc_base + MC_OFFSET_MCONTROL) as *mut u16;
-        let mstatus = (mc_base + MC_OFFSET_MSTATUS) as *const u16;
-
         unsafe {
             #[allow(deprecated)]
-            prot::with_prot_config(MTU_PROTSE, || {
-                let cur = read_volatile(memtest);
-                write_volatile(memtest, cur | memtest_mask);
-                dsync();
-                write_volatile(cfg0, config0);
-                write_volatile(cfg1, config1);
-                write_volatile(mcontrol, MCONTROL_START);
-                dsync();
-            });
-
-            let mut remaining = timeout_loops;
-            let mut raw = read_volatile(mstatus);
-            while (raw & MSTATUS_DONE) == 0 {
-                if remaining == 0 {
-                    #[allow(deprecated)]
-                    prot::with_prot_config(MTU_PROTSE, || {
-                        let cur = read_volatile(memtest);
-                        write_volatile(memtest, cur & !memtest_mask);
-                        dsync();
-                    });
-                    return Err(MtuError::MbistTimeout);
-                }
-                remaining -= 1;
-                core::hint::spin_loop();
-                raw = read_volatile(mstatus);
-            }
-
-            #[allow(deprecated)]
-            prot::with_prot_config(MTU_PROTSE, || {
-                write_volatile(mcontrol, 0);
-                let cur = read_volatile(memtest);
-                write_volatile(memtest, cur & !memtest_mask);
-                dsync();
-            });
-
-            let decoded = MbistStatus::from_raw(raw);
-            if decoded.fail {
-                return Err(MtuError::MbistFault(raw));
-            }
-            Ok(decoded)
+            REGS.run_mbist(ssh_index, config0, config1, timeout_loops, |f| {
+                prot::with_prot_config(MTU_PROTSE, f)
+            })
         }
     }
 
@@ -548,10 +528,14 @@ pub mod tc4xx {
     #[inline]
     pub unsafe fn init_core0_srams_ecc(timeout_loops: u32) -> Result<(), MtuError> {
         unsafe {
-            enable_mtu_clock(timeout_loops)?;
-            init_sram_ecc(ssh::CPU0_PSPR, timeout_loops)?;
-            init_sram_ecc(ssh::CPU0_DLMU, timeout_loops)?;
+            #[allow(deprecated)]
+            REGS.init_core0_srams_ecc(
+                ssh::CPU0_PSPR,
+                ssh::CPU0_DLMU,
+                timeout_loops,
+                |f| prot::with_prot_config(MTU_PROTSE, f),
+                |f| prot::with_prot_config(MTU_PROTSE, f),
+            )
         }
-        Ok(())
     }
 }
