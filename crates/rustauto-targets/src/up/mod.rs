@@ -1,5 +1,6 @@
-use crate::self_test::{is_executable_file, verify_manifest_file};
-use crate::sha256::sha256_file_nofollow;
+use crate::self_test::{
+    generate_manifest_file_with_precomputed, is_executable_file, verify_manifest_file,
+};
 use crate::temp_fs::PrivateTempDir;
 use std::collections::{HashMap, VecDeque};
 use std::env;
@@ -8,8 +9,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::thread;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1906,134 +1906,16 @@ fn load_verified_manifest_digests(manifest_path: &Path) -> Result<HashMap<String
     Ok(digests)
 }
 
-fn collect_regular_files_for_archive_manifest(
-    root: &Path,
-    current: &Path,
-    out: &mut Vec<(String, PathBuf)>,
-) -> Result<(), String> {
-    let entries = fs::read_dir(current)
-        .map_err(|err| format!("failed to read directory '{}': {err}", current.display()))?;
-    for entry in entries {
-        let entry = entry
-            .map_err(|err| format!("failed to read entry in '{}': {err}", current.display()))?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|err| format!("failed to stat '{}': {err}", path.display()))?;
-        let ft = meta.file_type();
-        if ft.is_symlink() {
-            continue;
-        }
-        if ft.is_dir() {
-            collect_regular_files_for_archive_manifest(root, &path, out)?;
-        } else if ft.is_file() {
-            if path.file_name().and_then(|n| n.to_str()) == Some("MANIFEST.sha256") {
-                continue;
-            }
-            let rel = path.strip_prefix(root).map_err(|err| {
-                format!(
-                    "failed to compute relative path for '{}': {err}",
-                    path.display()
-                )
-            })?;
-            let rel_str = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            out.push((rel_str, path));
-        }
-    }
-    Ok(())
-}
-
 fn generate_archive_manifest_file(
     pkg_dir: &Path,
     out_manifest: &Path,
     verified_toolchain_digests: &HashMap<String, String>,
 ) -> Result<usize, String> {
-    let mut rel_files: Vec<(String, PathBuf)> = Vec::new();
-    collect_regular_files_for_archive_manifest(pkg_dir, pkg_dir, &mut rel_files)?;
-    if rel_files.is_empty() {
-        return Err(format!(
-            "no regular files found to hash in '{}'",
-            pkg_dir.display()
-        ));
-    }
-    rel_files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-
-    let mut digests: Vec<Option<String>> = Vec::with_capacity(rel_files.len());
-    let mut to_hash: Vec<(usize, &Path)> = Vec::new();
-
-    for (idx, (rel, full)) in rel_files.iter().enumerate() {
-        if let Some(tc_rel) = rel.strip_prefix("toolchain/")
-            && let Some(digest) = verified_toolchain_digests.get(tc_rel)
-        {
-            digests.push(Some(digest.clone()));
-            continue;
-        }
-        digests.push(None);
-        to_hash.push((idx, full.as_path()));
-    }
-
-    if !to_hash.is_empty() {
-        let max_workers = thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            .min(to_hash.len());
-        if max_workers <= 1 {
-            for (idx, full) in to_hash {
-                let digest = sha256_file_nofollow(full)
-                    .map_err(|err| format!("failed to hash '{}': {err}", full.display()))?;
-                digests[idx] = Some(digest);
-            }
-        } else {
-            let next_idx = AtomicUsize::new(0);
-            let worker_results: Vec<Result<Vec<(usize, String)>, String>> =
-                thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(max_workers);
-                    for _ in 0..max_workers {
-                        handles.push(scope.spawn(|| {
-                            let mut local = Vec::new();
-                            loop {
-                                let job_idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                                let Some(&(idx, full)) = to_hash.get(job_idx) else {
-                                    break;
-                                };
-                                let digest = sha256_file_nofollow(full).map_err(|err| {
-                                    format!("failed to hash '{}': {err}", full.display())
-                                })?;
-                                local.push((idx, digest));
-                            }
-                            Ok(local)
-                        }));
-                    }
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("archive manifest worker panicked"))
-                        .collect()
-                });
-            for res in worker_results {
-                for (idx, digest) in res? {
-                    digests[idx] = Some(digest);
-                }
-            }
-        }
-    }
-
-    let mut output = String::with_capacity(rel_files.len() * 96);
-    for ((rel, _), digest) in rel_files.iter().zip(digests.iter()) {
-        output.push_str(
-            digest
-                .as_deref()
-                .expect("all archive manifest entries hashed"),
-        );
-        output.push_str("  ./");
-        output.push_str(rel);
-        output.push('\n');
-    }
-
-    atomic_write_bytes(out_manifest, output.as_bytes())?;
-    Ok(rel_files.len())
+    generate_manifest_file_with_precomputed(
+        pkg_dir,
+        out_manifest,
+        Some(("toolchain/", verified_toolchain_digests)),
+    )
 }
 
 fn pack_deterministic_tar_gz(
