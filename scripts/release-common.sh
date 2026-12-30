@@ -201,7 +201,9 @@ verify_share_assets() {
     qualification/SAFETY_MANUAL.md \
     crates/rustauto-cc/Cargo.toml \
     crates/rustauto-bmhd/Cargo.toml \
-    crates/rustauto-profile/Cargo.toml; do
+    crates/rustauto-profile/Cargo.toml \
+    crates/rustauto-tricore/Cargo.toml \
+    crates/rustauto-rh850/Cargo.toml; do
     if [[ ! -f "${share_dir}/${req_file}" ]]; then
       if [[ -n "${context}" ]]; then
         echo "ERROR: ${context} missing staged share asset ${share_dir}/${req_file}" >&2

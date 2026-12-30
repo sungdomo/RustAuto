@@ -188,7 +188,7 @@ build_tarball() {
     done
     verify_helper_scripts "${pkg_dir}/scripts" "release archive"
     verify_helper_scripts "${pkg_dir}/toolchain/scripts" "staged toolchain"
-    for companion_crate in rustauto-cc rustauto-bmhd rustauto-profile; do
+    for companion_crate in rustauto-cc rustauto-bmhd rustauto-profile rustauto-tricore rustauto-rh850; do
       cp -a "${ROOT_DIR}/crates/${companion_crate}" "${pkg_dir}/crates/${companion_crate}"
       rm -rf "${pkg_dir}/crates/${companion_crate}/target"
     done

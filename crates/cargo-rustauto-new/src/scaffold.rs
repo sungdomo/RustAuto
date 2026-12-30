@@ -494,6 +494,29 @@ where
         None
     };
 
+    let rustauto_hal_dep: Option<(&'static str, PathBuf)> = if cfg.template
+        == TemplateKind::MultiCore
+    {
+        let hal_crate = match target.arch {
+            Architecture::TriCore => "rustauto-tricore",
+            Architecture::Rh850 => "rustauto-rh850",
+        };
+        if cfg.vendor_crates {
+            let src_hal = assets.crates_dir.join(hal_crate);
+            if !src_hal.join("Cargo.toml").is_file() {
+                return Err(format!(
+                    "cannot vendor {hal_crate}: '{}' not found (pass --prefix <dir> pointing to an installed RustAuto prefix or source checkout)",
+                    src_hal.display()
+                ));
+            }
+            Some((hal_crate, PathBuf::from(format!("vendor/{hal_crate}"))))
+        } else {
+            Some((hal_crate, assets.crates_dir.join(hal_crate)))
+        }
+    } else {
+        None
+    };
+
     fs::create_dir_all(&cfg.project_dir).map_err(|e| {
         format!(
             "failed to create project directory '{}': {e}",
@@ -511,6 +534,14 @@ where
         copy_dir_excluding_target(&src_bmhd, &dst_bmhd, &mut written)?;
     }
 
+    if cfg.vendor_crates
+        && let Some((hal_crate, _)) = rustauto_hal_dep.as_ref()
+    {
+        let src_hal = assets.crates_dir.join(hal_crate);
+        let dst_hal = cfg.project_dir.join("vendor").join(hal_crate);
+        copy_dir_excluding_target(&src_hal, &dst_hal, &mut written)?;
+    }
+
     match cfg.template {
         TemplateKind::NoStd => {
             write_project_file(
@@ -522,6 +553,7 @@ where
                     target,
                     None,
                     rustauto_bmhd_dep.as_deref(),
+                    None,
                 ),
                 &mut written,
             )?;
@@ -552,6 +584,50 @@ where
                 &mut written,
             )?;
         }
+        TemplateKind::MultiCore => {
+            let hal_dep_ref = rustauto_hal_dep
+                .as_ref()
+                .map(|(name, path)| (*name, path.as_path()));
+            write_project_file(
+                &cfg.project_dir,
+                "Cargo.toml",
+                &templates::render_cargo_toml(
+                    &package_name,
+                    cfg.template,
+                    target,
+                    None,
+                    rustauto_bmhd_dep.as_deref(),
+                    hal_dep_ref,
+                ),
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
+                "rust-toolchain.toml",
+                &rust_toolchain_toml,
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
+                ".cargo/config.toml",
+                &templates::render_cargo_config(target, cpu, board, &assets),
+                &mut written,
+            )?;
+            if bsp.needs_custom_link {
+                write_project_file(
+                    &cfg.project_dir,
+                    "build.rs",
+                    &templates::render_bsp_build_rs(target, cpu, board, &assets),
+                    &mut written,
+                )?;
+            }
+            write_project_file(
+                &cfg.project_dir,
+                "src/main.rs",
+                &templates::render_multicore_main_rs_for(target, board),
+                &mut written,
+            )?;
+        }
         TemplateKind::Std => {
             write_project_file(
                 &cfg.project_dir,
@@ -562,6 +638,7 @@ where
                     target,
                     None,
                     rustauto_bmhd_dep.as_deref(),
+                    None,
                 ),
                 &mut written,
             )?;
@@ -599,6 +676,7 @@ where
                     target,
                     rustauto_cc_dep.as_deref(),
                     rustauto_bmhd_dep.as_deref(),
+                    None,
                 ),
                 &mut written,
             )?;
@@ -957,7 +1035,7 @@ pub fn render_next_steps(summary: &ScaffoldSummary) -> String {
     let debugger_list = summary.debuggers.generated_descriptions_for(arch);
 
     match summary.template {
-        TemplateKind::NoStd | TemplateKind::Std | TemplateKind::CFfi => {
+        TemplateKind::NoStd | TemplateKind::Std | TemplateKind::CFfi | TemplateKind::MultiCore => {
             lines.push("  cargo build".to_string());
             if matches!(summary.board, BoardMode::Qemu | BoardMode::Iss) {
                 lines.push("  cargo run".to_string());

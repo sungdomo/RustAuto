@@ -259,6 +259,7 @@ RustAuto/
 ├── runtime/c/                  # Standalone C11/C++17 crt0, linker scripts, libc/libm/libc++, headers
 ├── examples/
 │   ├── cargo-nostd-demo/       # Multi-target no_std Cargo example
+│   ├── cargo-multicore-demo/   # Multi-core SMP SyncBarrier demo (TriCore CPU0..5 & RH850 PE0..3)
 │   ├── cargo-std-demo/         # Multi-target std + panic=unwind Cargo example
 │   ├── cargo-c-ffi-demo/       # Mixed Rust + C11 + C++17 Cargo FFI example (native build.rs)
 │   └── cmake-cpp-demo/         # CMake C11 static library + C++17 executable example

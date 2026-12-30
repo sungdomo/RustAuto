@@ -1279,6 +1279,10 @@ fn rh850_intc_module_compiles_with_deny_docs_clippy_and_passes_mmio_and_macro_te
          pub fn syncm() {{}}\n\
          /// Mock `syncp`.\n\
          pub fn syncp() {{}}\n\
+         /// Mock `snooze`.\n\
+         /// # Safety\n\
+         /// Host mock.\n\
+         pub unsafe fn snooze() {{}}\n\
          /// Mock `disable_and_save`.\n\
          /// # Safety\n\
          /// Host mock.\n\
@@ -1297,6 +1301,8 @@ fn rh850_intc_module_compiles_with_deny_docs_clippy_and_passes_mmio_and_macro_te
             "--edition=2024",
             "--crate-name=rh850_intc_check",
             "--crate-type=lib",
+            "--check-cfg",
+            "cfg(test)",
             "--check-cfg",
             "cfg(target_arch, values(\"rh850\"))",
             "-D",
@@ -1319,6 +1325,8 @@ fn rh850_intc_module_compiles_with_deny_docs_clippy_and_passes_mmio_and_macro_te
                 "--edition=2024",
                 "--crate-name=rh850_intc_check",
                 "--crate-type=lib",
+                "--check-cfg",
+                "cfg(test)",
                 "--check-cfg",
                 "cfg(target_arch, values(\"rh850\"))",
                 "-D",
@@ -1372,6 +1380,8 @@ pub fn syncm() {{
 pub fn syncp() {{
     SYNCP_COUNT.fetch_add(1, Ordering::SeqCst);
 }}
+
+pub unsafe fn snooze() {{}}
 
 pub unsafe fn disable_and_save() -> u32 {{
     0
@@ -1549,6 +1559,8 @@ fn main() {{
         .args([
             "--edition=2024",
             "--check-cfg",
+            "cfg(test)",
+            "--check-cfg",
             "cfg(target_arch, values(\"rh850\"))",
             "-o",
         ])
@@ -1601,6 +1613,7 @@ pub fn syncm() {{}}
 pub fn syncp() {{}}
 pub unsafe fn disable_and_save() -> u32 {{ 0 }}
 pub unsafe fn restore(_prev: u32) {{}}
+pub unsafe fn snooze() {{}}
 
 mod mock_eic_mmio {{
     use super::*;
@@ -1772,6 +1785,8 @@ fn main() {{
             "--edition=2024",
             "--check-cfg",
             "cfg(target_arch, values(\"rh850\"))",
+            "--check-cfg",
+            "cfg(test)",
             "-o",
         ])
         .arg(&async_exe)

@@ -10,6 +10,7 @@ pub enum TemplateKind {
     CFfi,
     CmakeCpp,
     AutosarSwc,
+    MultiCore,
 }
 
 impl TemplateKind {
@@ -20,8 +21,9 @@ impl TemplateKind {
             "c-ffi" => Ok(Self::CFfi),
             "cmake-cpp" => Ok(Self::CmakeCpp),
             "autosar-swc" => Ok(Self::AutosarSwc),
+            "multicore" => Ok(Self::MultiCore),
             other => Err(format!(
-                "unsupported template '{other}' (expected one of: nostd, std, c-ffi, cmake-cpp, autosar-swc)"
+                "unsupported template '{other}' (expected one of: nostd, std, c-ffi, cmake-cpp, autosar-swc, multicore)"
             )),
         }
     }
@@ -33,13 +35,14 @@ impl TemplateKind {
             Self::CFfi => "c-ffi",
             Self::CmakeCpp => "cmake-cpp",
             Self::AutosarSwc => "autosar-swc",
+            Self::MultiCore => "multicore",
         }
     }
 
     pub fn default_target(self) -> &'static str {
         match self {
             Self::Std => "tricore-tc162-unknown-rustauto-eabi",
-            Self::NoStd | Self::CFfi | Self::CmakeCpp | Self::AutosarSwc => {
+            Self::NoStd | Self::CFfi | Self::CmakeCpp | Self::AutosarSwc | Self::MultiCore => {
                 "tricore-tc162-unknown-none-eabi"
             }
         }
@@ -261,7 +264,8 @@ Arguments:
 Options:
   -t, --target <TRIPLE>           Target triple (default: tricore-tc162-unknown-none-eabi,
                                   or tricore-tc162-unknown-rustauto-eabi for --template std)
-      --template <KIND>           Starter template: nostd, std, c-ffi, cmake-cpp, autosar-swc (default: nostd)
+      --template <KIND>           Starter template: nostd, std, c-ffi, cmake-cpp, autosar-swc, multicore
+                                  (default: nostd)
       --board <MODE>              Target board profile: qemu, iss, silicon, ram-hil
                                   (default: qemu for TriCore, silicon for RH850; iss is RH850-only)
       --cpu <CPU>                 Override CPU derivative (validated against target catalog)
@@ -273,7 +277,7 @@ Options:
                                   (default: rustauto-<version> from BUILD_METADATA.txt, or rustauto)
       --debuggers <LIST>          Comma-separated debugger configs to generate: trace32, gdb, ude,
                                   winidea, csplus, e2studio, all, or none (default: all)
-      --vendor-crates             Copy companion crates (e.g. rustauto-cc) into project/vendor/
+      --vendor-crates             Copy companion crates (e.g. rustauto-cc, rustauto-bmhd, rustauto-tricore, rustauto-rh850) into project/vendor/
       --force                     Allow scaffolding into a non-empty directory / overwriting files
   -h, --help                      Print this help message
   -V, --version                   Print version information
@@ -458,6 +462,12 @@ pub fn resolve_target_and_cpu(
         TemplateKind::NoStd if target.os != "none" => {
             return Err(format!(
                 "template 'nostd' requires a no_std target (*-unknown-none-*), got '{}'",
+                target.triple
+            ));
+        }
+        TemplateKind::MultiCore if target.os != "none" => {
+            return Err(format!(
+                "template 'multicore' requires a no_std target (*-unknown-none-*), got '{}' (multi-core std runtime is not yet supported)",
                 target.triple
             ));
         }

@@ -17,7 +17,7 @@ When you install RustAuto via `./scripts/install-toolchain.sh --link`, the insta
 | `cargo-rustauto-cov` | `bin/cargo-rustauto-cov` | ISO 26262-6 MC/DC instrumentation, `.profraw` capture/merging, threshold gating, and audit export CLI |
 | `rustauto-safety-check` | `bin/rustauto-safety-check` | ISO 26262-8 compiler flag validator (`RUSTC_WRAPPER`, CMake compiler launcher, and automatic `rustauto-cc` wrapper) |
 | `rustauto-stack-analyzer` | `bin/rustauto-stack-analyzer` | Static worst-case stack, TriCore CSA frame, and call-graph analyzer for ELF32 binaries |
-| `rustauto-cc`, `rustauto-bmhd`, `rustauto-profile` | `share/rustauto/crates/` | Offline companion crates for C/C++ FFI `build.rs` compilation, AURIX UCB BMHD generation, and bare-metal MC/DC profiling |
+| `rustauto-cc`, `rustauto-bmhd`, `rustauto-profile`, `rustauto-tricore`, `rustauto-rh850` | `share/rustauto/crates/` | Offline companion crates for C/C++ FFI `build.rs` compilation, AURIX UCB BMHD generation, bare-metal MC/DC profiling, and TriCore/RH850 HAL & `multicore` `SyncBarrier` support |
 | `rust-src` | `lib/rustlib/src/rust/library/` | Full `core`, `alloc`, `std`, and `proc_macro` sources for `rust-analyzer` go-to-definition and type inference |
 | `rust-analyzer-proc-macro-srv` | `libexec/rust-analyzer-proc-macro-srv` (symlinked in `bin/`) | Procedural macro expansion server automatically discovered by `rust-analyzer` |
 | `clippy-driver` & `cargo-clippy` | `bin/clippy-driver`, `bin/cargo-clippy` | Target-aware Rust static analysis (`cargo clippy`) |

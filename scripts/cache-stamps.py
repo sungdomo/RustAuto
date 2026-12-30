@@ -341,6 +341,8 @@ def _group_specs() -> list[dict]:
                 ("crates/rustauto-cc", False),
                 ("crates/rustauto-bmhd", False),
                 ("crates/rustauto-profile", False),
+                ("crates/rustauto-tricore", False),
+                ("crates/rustauto-rh850", False),
                 (RUSTC_STAGE1_REL, False),
             ],
             "optional_upstream_inputs": [],

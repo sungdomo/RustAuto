@@ -856,6 +856,8 @@ class TestReleasePackaging(unittest.TestCase):
                 "crates/rustauto-cc/Cargo.toml",
                 "crates/rustauto-bmhd/Cargo.toml",
                 "crates/rustauto-profile/Cargo.toml",
+                "crates/rustauto-tricore/Cargo.toml",
+                "crates/rustauto-rh850/Cargo.toml",
             ):
                 p = share_dir / req_share
                 p.parent.mkdir(parents=True, exist_ok=True)

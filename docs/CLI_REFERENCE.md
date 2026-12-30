@@ -8,7 +8,7 @@ Every self-contained RustAuto toolchain installation (`~/.local/rustauto/current
 | :--- | :--- | :--- |
 | `rustauto-up` | — | Persistent toolchain lifecycle manager (`list`, `activate`, `rollback`, `verify`, `uninstall`), project manifest runner (`which`, `run`), and offline bundle manager (`install`, `archive`) |
 | `rustauto-self-test` | — | Verify toolchain prefix binaries, sysroots, multilibs, `MANIFEST.sha256`, `SBOM.spdx.json`, and compile-link health |
-| `cargo-rustauto-new` | `cargo rustauto-new` | Offline project scaffolding for `nostd`, `std`, `c-ffi`, `cmake-cpp`, and `autosar-swc` across all 10 targets and 3 board profiles |
+| `cargo-rustauto-new` | `cargo rustauto-new` | Offline project scaffolding for `nostd`, `std`, `c-ffi`, `cmake-cpp`, `autosar-swc`, and `multicore` across all 10 targets and 3 board profiles |
 | `rustauto-runner` | `cargo run` (via `.cargo/config.toml`) | Execute TriCore & RH850 ELF32 images on QEMU, remote GDB, or external simulators and flashers |
 | `rustauto-image` | — | Deterministic ECU flash image generator (Intel HEX I32HEX, Motorola S-Record S19/S28/S37, raw `.bin`) with Flash gap fill and post-link CRC-32 patching |
 | `rustauto-size` | — | Per-region Flash and RAM utilization reporter and CI budget gate for TriCore and RH850 ELF32 binaries (table, JSON, CSV, `--sections`) |
@@ -96,7 +96,7 @@ cargo-rustauto-new <PATH> [OPTIONS]
 | :--- | :--- |
 | `<PATH>` | Destination directory for the new project (required) |
 | `-t`, `--target <TRIPLE>` | Target triple (default: `tricore-tc162-unknown-none-eabi`, or `tricore-tc162-unknown-rustauto-eabi` for `--template std`) |
-| `--template <KIND>` | Starter template: `nostd` (default), `std`, `c-ffi`, `cmake-cpp`, or `autosar-swc` (enables `-DRUSTAUTO_ENABLE_AUTOSAR_HEADERS=ON` in `CMakePresets.json`) |
+| `--template <KIND>` | Starter template: `nostd` (default), `std`, `c-ffi`, `cmake-cpp`, `autosar-swc` (enables `-DRUSTAUTO_ENABLE_AUTOSAR_HEADERS=ON` in `CMakePresets.json`), or `multicore` (`no_std`-only; enables `bringup-flash-smp` and `SyncBarrier` entry points for TriCore `CPU0..5` / RH850 `PE0..3`) |
 | `--board <MODE>` | Target board profile: `qemu`, `iss` (RH850-only Renesas ISS), `silicon`, or `ram-hil` (default: `qemu` for TriCore, `silicon` for RH850) |
 | `--cpu <CPU>` | Override CPU derivative (validated against target catalog) |
 | `--name <NAME>` | Override Cargo package / project name (default: `<PATH>` basename) |
@@ -105,7 +105,7 @@ cargo-rustauto-new <PATH> [OPTIONS]
 | `--allow-missing-prefix` | Allow scaffolding even when no installed RustAuto toolchain prefix is found |
 | `--rustup-toolchain <NAME>` | Rustup toolchain name written into `rust-toolchain.toml` and `.vscode/settings.json` (default: `rustauto-<version>` from `BUILD_METADATA.txt`, or `rustauto`) |
 | `--debuggers <LIST>` | Comma-separated starter debugger configs to emit: `trace32`, `gdb`, `ude`, `winidea`, `csplus`, `e2studio`, `all`, or `none` (default: `all`) |
-| `--vendor-crates` | Copy bundled companion crates (e.g., `rustauto-cc`) into `<PATH>/vendor/` |
+| `--vendor-crates` | Copy bundled companion crates (e.g., `rustauto-cc`, `rustauto-bmhd`, `rustauto-tricore`, `rustauto-rh850`) into `<PATH>/vendor/` |
 | `--force` | Allow scaffolding into a non-empty directory and overwriting existing files |
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |
@@ -132,6 +132,10 @@ cargo rustauto-new mixed-ffi --target tricore-tc162-unknown-none-eabi --template
 
 # Scaffold a standalone CMake C11/C++17 firmware project for RH850 G4MH
 cargo rustauto-new rh850-cpp --target rh850-g4mh-unknown-none-eabi --template cmake-cpp --board silicon
+
+# Scaffold a multi-core AURIX or RH850/U2x project with SyncBarrier and bringup-flash-smp
+cargo rustauto-new my-mc-ecu --target tricore-tc162-unknown-none-eabi --template multicore --board silicon
+cargo rustauto-new my-rh850-mc --target rh850-g4mh-unknown-none-eabi --template multicore --vendor-crates
 ```
 
 ---
