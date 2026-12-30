@@ -654,19 +654,20 @@ python3 scripts/clang-tidy-report.py --self-test
 
 ## 9. `rustauto-image`
 
-Zero-dependency ECU flash image generator that parses ELF32 `PT_LOAD` program headers (via `rustauto-elf`) and emits bit-for-bit reproducible Intel HEX (`I32HEX`), Motorola S-Record (`S19`, `S28`, `S37`), and raw binary (`.bin`) images without external `objcopy` dependencies. Supports configurable record byte widths, address-range filtering, erased-flash gap filling, and post-link application CRC-32 calculation and patching.
+Zero-dependency ECU flash image generator that merges one or more ELF32 (`.elf`), Intel HEX (`.hex`, `.ihex`), Motorola S-Record (`.srec`, `.mot`, `.s19`, `.s28`, `.s37`), and addressed raw binary (`<PATH>@<ADDR>`) inputs and emits bit-for-bit reproducible Intel HEX (`I32HEX`), Motorola S-Record (`S19`, `S28`, `S37`), and raw binary (`.bin`) images without external `objcopy` or hex-merge tools. Supports overlap detection, configurable record byte widths, address-range filtering, erased-flash gap filling, and single- or multi-block post-link CRC-32 and CRC-16 calculation and patching.
 
 ### Usage
 
 ```bash
-rustauto-image <ELF_PATH> [OPTIONS]
+rustauto-image [ELF_PATH] [--input <SPEC> ...] [OPTIONS]
 ```
 
 ### Flags
 
 | Flag | Description |
 | :--- | :--- |
-| `<ELF_PATH>` | Input ELF32 binary to convert (required) |
+| `[ELF_PATH]` | Optional positional ELF32 binary input |
+| `--input <SPEC>` | Add an input image (repeatable): `.elf`, `.hex`/`.ihex`, `.srec`/`.mot`/`.s19`/`.s28`/`.s37`, or addressed raw binary `<PATH>@<ADDR>` |
 | `--hex <PATH>` | Write Intel HEX (I32HEX) output to `<PATH>` |
 | `--srec <PATH>` | Write Motorola S-Record output to `<PATH>` |
 | `--bin <PATH>` | Write raw flat binary output to `<PATH>` |
@@ -675,13 +676,14 @@ rustauto-image <ELF_PATH> [OPTIONS]
 | `--range <START..END>` | Restrict output to address window (`<START>..<END>` half-open or `<START>..=<END>` inclusive; `0x` hex or decimal) |
 | `--gap-fill <START..END>` | Fill unused Flash bytes within `<START..END>` (or `<START..=END>`) with `--fill-byte` (repeatable) |
 | `--fill-byte <BYTE>` | Fill byte for `--gap-fill`, CRC gaps, and `.bin` gaps (default: `0xFF` for `--gap-fill`, CRC gaps, and CRC-enabled `.bin` outputs; `0x00` only for bare `.bin` outputs) |
-| `--crc-range <START..END>` | Compute post-link CRC-32 over `<START..END>` (or `<START..=END>`); unpopulated bytes read as `--fill-byte` |
-| `--crc-addr <ADDR>` | Write the 4-byte CRC-32 at absolute address `<ADDR>` (requires `--crc-range`) |
-| `--crc-symbol <NAME>` | Resolve ELF symbol `<NAME>` and write the 4-byte CRC-32 at its address (requires `--crc-range`) |
-| `--crc-algo <ALGO>` | CRC-32 profile: `ieee` (default, IEEE 802.3 / Ethernet), `autosar-p4` (AUTOSAR E2E Profile 4), `castagnoli` (CRC-32C), `mpeg2`, or `bzip2` |
-| `--crc-endian <ENDIAN>` | Byte order for the 4-byte CRC-32 value: `little` (default) or `big` |
+| `--crc <SPEC>` | Compute and patch a CRC block (repeatable): comma-separated `range=<START..END>,addr=<ADDR>\|symbol=<NAME>[,profile=<PROFILE>][,endian=<little\|big>][,fill=<BYTE>]` |
+| `--crc-range <START..END>` | Legacy single-CRC: compute CRC over `<START..END>` (or `<START..=END>`); unpopulated bytes read as `--fill-byte` |
+| `--crc-addr <ADDR>` | Legacy single-CRC: write checksum at absolute address `<ADDR>` (requires `--crc-range`) |
+| `--crc-symbol <NAME>` | Legacy single-CRC: resolve ELF symbol `<NAME>` and write checksum at its address (requires `--crc-range`) |
+| `--crc-algo <ALGO>` | CRC profile: `ieee` (default), `autosar-p4`, `castagnoli`, `mpeg2`, `bzip2`, `crc16-ccitt`, `crc16-xmodem`, or `crc16-modbus` |
+| `--crc-endian <ENDIAN>` | Byte order for the checksum value: `little` (default) or `big` |
 | `--no-start-address` | Omit the Intel HEX type-05 start linear address record |
-| `--json` | Emit a deterministic JSON summary of generated artifacts, ranges, and CRC-32 value to stdout |
+| `--json` | Emit a deterministic JSON summary of merged inputs, generated artifacts, ranges, and computed CRC values (`crc` and `crcs`) to stdout |
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |
 
@@ -690,7 +692,7 @@ rustauto-image <ELF_PATH> [OPTIONS]
 | Code | Meaning |
 | :---: | :--- |
 | `0` | Image generation succeeded (or `--help` / `--version` displayed) |
-| `1` | Input ELF, address-range, symbol-resolution, CRC, or I/O error |
+| `1` | Input decode, address-overlap, address-range, symbol-resolution, CRC, or I/O error |
 | `2` | Invalid command-line arguments |
 
 ### Offline Examples
@@ -711,6 +713,16 @@ rustauto-image app.elf \
   --crc-symbol __app_crc32 \
   --crc-algo ieee \
   --hex app_signed.hex \
+  --json
+
+# Merge bootloader HEX, application ELF, and calibration BIN with CRC-32 and CRC-16 blocks
+rustauto-image \
+  --input boot.hex \
+  --input app.elf \
+  --input cal.bin@0x80020000 \
+  --crc profile=autosar-p4,range=0x80004000..0x8001FFFC,symbol=__app_crc32,endian=little \
+  --crc profile=crc16-ccitt,range=0x80020000..0x800200FE,addr=0x800200FE,endian=big \
+  --srec release.srec \
   --json
 ```
 

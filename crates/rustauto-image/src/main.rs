@@ -1,7 +1,7 @@
 use rustauto_image::{
-    AddressRange, BinOptions, Crc32Profile, CrcConfig, CrcEndianness, CrcResult, CrcTarget,
-    DEFAULT_IHEX_WIDTH, FlashImage, IhexOptions, SrecOptions, SrecVariant, parse_u8_byte,
-    parse_u32_addr,
+    AddressRange, BinOptions, CrcBlockConfig, CrcBlockResult, CrcEndianness, CrcProfile, CrcTarget,
+    DEFAULT_IHEX_WIDTH, ElfSource, FlashImage, IhexOptions, NamedImage, SrecOptions, SrecVariant,
+    parse_u8_byte, parse_u32_addr,
 };
 use rustauto_targets::cli::{
     ArgParser, ArgToken, EXIT_ERROR, EXIT_OK, EXIT_USAGE, print_arg_error,
@@ -12,11 +12,53 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 const TOOL_NAME: &str = "rustauto-image";
-const USAGE_LINE: &str = "rustauto-image <ELF_PATH> [OPTIONS]";
+const USAGE_LINE: &str = "rustauto-image [ELF_PATH] [--input <SPEC> ...] [OPTIONS]";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputFormat {
+    Elf32,
+    Ihex,
+    Srec,
+    Bin { base_addr: u32 },
+}
+
+impl InputFormat {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Elf32 => "elf32",
+            Self::Ihex => "ihex",
+            Self::Srec => "srec",
+            Self::Bin { .. } => "bin",
+        }
+    }
+
+    const fn base_addr(self) -> Option<u32> {
+        match self {
+            Self::Bin { base_addr } => Some(base_addr),
+            Self::Elf32 | Self::Ihex | Self::Srec => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InputSpec {
+    path: PathBuf,
+    format: InputFormat,
+    raw: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CrcSpec {
+    profile: CrcProfile,
+    range: AddressRange,
+    target: CrcTarget,
+    endianness: CrcEndianness,
+    fill_byte: Option<u8>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliConfig {
-    elf_path: PathBuf,
+    inputs: Vec<InputSpec>,
     hex_out: Option<PathBuf>,
     srec_out: Option<PathBuf>,
     bin_out: Option<PathBuf>,
@@ -28,8 +70,9 @@ struct CliConfig {
     crc_range: Option<AddressRange>,
     crc_addr: Option<u32>,
     crc_symbol: Option<String>,
-    crc_profile: Crc32Profile,
+    crc_profile: CrcProfile,
     crc_endianness: CrcEndianness,
+    crc_specs: Vec<CrcSpec>,
     emit_start_address: bool,
     json: bool,
 }
@@ -47,7 +90,15 @@ fn print_help() {
 Usage: {USAGE_LINE}
 
 Generate deterministic, flash-ready ECU images (Intel HEX, Motorola S-Record, raw BIN)
-from TriCore and RH850 ELF32 binaries with optional Flash gap fill and application CRC-32.
+from one or more ELF32, Intel HEX, Motorola S-Record, and addressed raw binary inputs
+with optional Flash gap fill and post-link CRC-32 / CRC-16 patching.
+
+Inputs:
+  [ELF_PATH]                Optional positional ELF32 binary input.
+  --input <SPEC>            Add an input image (repeatable). Supported formats:
+                              ELF32 (.elf), Intel HEX (.hex, .ihex),
+                              Motorola S-Record (.srec, .mot, .s19, .s28, .s37),
+                              addressed raw binary (<PATH>@<ADDR>).
 
 Options:
   --hex <PATH>              Write Intel HEX (I32HEX) image to <PATH>.
@@ -60,11 +111,15 @@ Options:
   --fill-byte <BYTE>        Fill byte for --gap-fill, CRC gaps, and .bin gaps
                             (hex or decimal; default: 0xFF for --gap-fill, CRC gaps, and
                             CRC-enabled .bin outputs; 0x00 only for bare .bin outputs).
-  --crc-range <START..END>  Compute post-link application CRC-32 over this address window.
-  --crc-addr <ADDR>         Write 4-byte CRC-32 checksum at explicit address (hex or decimal).
-  --crc-symbol <SYMBOL>     Write 4-byte CRC-32 checksum at ELF32 symbol address.
-  --crc-algo <PROFILE>      CRC-32 profile: ieee (default), autosar-p4, castagnoli, mpeg2, bzip2.
-  --crc-endian <ORDER>      CRC-32 byte order: little (default) or big.
+  --crc <SPEC>              Compute and patch a CRC block (repeatable). Comma-separated key=value:
+                              range=<START..END>, addr=<ADDR>|symbol=<NAME>,
+                              [profile=<PROFILE>], [endian=<little|big>], [fill=<BYTE>].
+  --crc-range <START..END>  Legacy single-CRC: compute CRC over this address window.
+  --crc-addr <ADDR>         Legacy single-CRC: write checksum at explicit address (hex or decimal).
+  --crc-symbol <SYMBOL>     Legacy single-CRC: write checksum at ELF32 symbol address.
+  --crc-algo <PROFILE>      CRC profile: ieee (default), autosar-p4, castagnoli, mpeg2, bzip2,
+                            crc16-ccitt, crc16-xmodem, crc16-modbus.
+  --crc-endian <ORDER>      CRC byte order: little (default) or big.
   --no-start-address        Omit Intel HEX type-05 Start Linear Address record.
   --json                    Emit machine-readable JSON summary to stdout.
   -h, --help                Show this help message and exit.
@@ -72,8 +127,167 @@ Options:
     );
 }
 
+fn parse_input_spec(raw: &str) -> Result<InputSpec, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--input specification must not be empty".to_string());
+    }
+
+    let file_part = trimmed
+        .rsplit_once(['/', '\\'])
+        .map_or(trimmed, |(_, name)| name);
+    if file_part.contains('@') {
+        let Some((path_str, addr_str)) = trimmed.rsplit_once('@') else {
+            return Err(format!("invalid --input specification '{trimmed}'"));
+        };
+        if path_str.trim().is_empty() {
+            return Err(format!(
+                "missing file path before '@' in --input '{trimmed}'"
+            ));
+        }
+        let base_addr = parse_u32_addr(addr_str)
+            .map_err(|e| format!("invalid base address in --input '{trimmed}': {e}"))?;
+        return Ok(InputSpec {
+            path: PathBuf::from(path_str),
+            format: InputFormat::Bin { base_addr },
+            raw: trimmed.to_string(),
+        });
+    }
+
+    let path = PathBuf::from(trimmed);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let format = match ext.as_deref() {
+        Some("elf") | None => InputFormat::Elf32,
+        Some("hex" | "ihex") => InputFormat::Ihex,
+        Some("srec" | "mot" | "s19" | "s28" | "s37") => InputFormat::Srec,
+        Some("bin") => {
+            return Err(format!(
+                "raw binary input '{trimmed}' requires an explicit base address: <PATH>@<ADDR>"
+            ));
+        }
+        Some(other) => {
+            return Err(format!(
+                "unsupported input format '.{other}' in --input '{trimmed}' (expected .elf, .hex, .ihex, .srec, .mot, .s19, .s28, .s37, or <PATH>@<ADDR>)"
+            ));
+        }
+    };
+
+    Ok(InputSpec {
+        path,
+        format,
+        raw: trimmed.to_string(),
+    })
+}
+
+fn parse_crc_spec(raw: &str) -> Result<CrcSpec, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--crc specification must not be empty".to_string());
+    }
+
+    let mut profile: Option<CrcProfile> = None;
+    let mut range: Option<AddressRange> = None;
+    let mut addr: Option<u32> = None;
+    let mut symbol: Option<String> = None;
+    let mut endianness: Option<CrcEndianness> = None;
+    let mut fill_byte: Option<u8> = None;
+
+    for part in trimmed.split(',') {
+        let entry = part.trim();
+        if entry.is_empty() {
+            return Err(format!("empty field in --crc specification '{trimmed}'"));
+        }
+        let Some((key_raw, val_raw)) = entry.split_once('=') else {
+            return Err(format!(
+                "invalid --crc entry '{entry}' (expected key=value, e.g. profile=ieee,range=0x80000000..0x8000FFFC,addr=0x8000FFFC)"
+            ));
+        };
+        let key = key_raw.trim().to_ascii_lowercase();
+        let val = val_raw.trim();
+        if val.is_empty() {
+            return Err(format!("empty value for '{key}' in --crc '{trimmed}'"));
+        }
+
+        match key.as_str() {
+            "profile" | "algo" => {
+                if profile.is_some() {
+                    return Err(format!("duplicate 'profile' key in --crc '{trimmed}'"));
+                }
+                profile = Some(CrcProfile::parse(val)?);
+            }
+            "range" => {
+                if range.is_some() {
+                    return Err(format!("duplicate 'range' key in --crc '{trimmed}'"));
+                }
+                range = Some(AddressRange::parse(val)?);
+            }
+            "addr" | "target" => {
+                if addr.is_some() {
+                    return Err(format!("duplicate 'addr' key in --crc '{trimmed}'"));
+                }
+                addr = Some(parse_u32_addr(val)?);
+            }
+            "symbol" | "sym" => {
+                if symbol.is_some() {
+                    return Err(format!("duplicate 'symbol' key in --crc '{trimmed}'"));
+                }
+                symbol = Some(val.to_string());
+            }
+            "endian" | "endianness" => {
+                if endianness.is_some() {
+                    return Err(format!("duplicate 'endian' key in --crc '{trimmed}'"));
+                }
+                endianness = Some(CrcEndianness::parse(val)?);
+            }
+            "fill" | "fill-byte" => {
+                if fill_byte.is_some() {
+                    return Err(format!("duplicate 'fill' key in --crc '{trimmed}'"));
+                }
+                fill_byte = Some(parse_u8_byte(val)?);
+            }
+            other => {
+                return Err(format!(
+                    "unknown key '{other}' in --crc '{trimmed}' (expected: profile, range, addr, symbol, endian, fill)"
+                ));
+            }
+        }
+    }
+
+    let Some(range) = range else {
+        return Err(format!(
+            "--crc specification '{trimmed}' is missing required 'range=<START..END>'"
+        ));
+    };
+    let target = match (addr, symbol) {
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "--crc specification '{trimmed}' cannot specify both 'addr' and 'symbol'"
+            ));
+        }
+        (Some(a), None) => CrcTarget::Address(a),
+        (None, Some(s)) => CrcTarget::Symbol(s),
+        (None, None) => {
+            return Err(format!(
+                "--crc specification '{trimmed}' requires either 'addr=<ADDR>' or 'symbol=<NAME>'"
+            ));
+        }
+    };
+
+    Ok(CrcSpec {
+        profile: profile.unwrap_or_default(),
+        range,
+        target,
+        endianness: endianness.unwrap_or_default(),
+        fill_byte,
+    })
+}
+
 fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
-    let mut elf_path: Option<PathBuf> = None;
+    let mut positional_elf: Option<PathBuf> = None;
+    let mut inputs: Vec<InputSpec> = Vec::new();
     let mut hex_out: Option<PathBuf> = None;
     let mut srec_out: Option<PathBuf> = None;
     let mut bin_out: Option<PathBuf> = None;
@@ -85,8 +299,9 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut crc_range: Option<AddressRange> = None;
     let mut crc_addr: Option<u32> = None;
     let mut crc_symbol: Option<String> = None;
-    let mut crc_profile = Crc32Profile::Ieee;
+    let mut crc_profile = CrcProfile::default();
     let mut crc_endianness = CrcEndianness::Little;
+    let mut crc_specs: Vec<CrcSpec> = Vec::new();
     let mut emit_start_address = true;
     let mut json = false;
 
@@ -100,6 +315,13 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
             ArgToken::Flag { name, inline_value } if ArgParser::is_version_flag(name) => {
                 ArgParser::reject_value(name, inline_value)?;
                 return Ok(ParseOutcome::Version);
+            }
+            ArgToken::Flag {
+                name: "--input",
+                inline_value,
+            } => {
+                let val = parser.take_value("--input", inline_value, Some("<SPEC>"))?;
+                inputs.push(parse_input_spec(val)?);
             }
             ArgToken::Flag {
                 name: "--hex",
@@ -173,6 +395,13 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                 fill_byte = Some(parse_u8_byte(val)?);
             }
             ArgToken::Flag {
+                name: "--crc",
+                inline_value,
+            } => {
+                let val = parser.take_value("--crc", inline_value, Some("<SPEC>"))?;
+                crc_specs.push(parse_crc_spec(val)?);
+            }
+            ArgToken::Flag {
                 name: "--crc-range",
                 inline_value,
             } => {
@@ -201,7 +430,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                 inline_value,
             } => {
                 let val = parser.take_value("--crc-algo", inline_value, Some("<PROFILE>"))?;
-                crc_profile = Crc32Profile::parse(val)?;
+                crc_profile = CrcProfile::parse(val)?;
             }
             ArgToken::Flag {
                 name: "--crc-endian",
@@ -228,17 +457,31 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                 return Err(format!("unknown option '{name}' (use --help for usage)"));
             }
             ArgToken::Positional(pos) => {
-                if elf_path.is_some() {
+                if positional_elf.is_some() {
                     return Err(format!("unexpected extra positional argument '{pos}'"));
                 }
-                elf_path = Some(PathBuf::from(pos));
+                positional_elf = Some(PathBuf::from(pos));
             }
         }
     }
 
-    let Some(elf_path) = elf_path else {
-        return Err("missing required <ELF_PATH> argument (use --help for usage)".to_string());
-    };
+    let mut all_inputs = Vec::with_capacity(inputs.len() + usize::from(positional_elf.is_some()));
+    if let Some(elf_path) = positional_elf {
+        let raw = elf_path.display().to_string();
+        all_inputs.push(InputSpec {
+            path: elf_path,
+            format: InputFormat::Elf32,
+            raw,
+        });
+    }
+    all_inputs.extend(inputs);
+
+    if all_inputs.is_empty() {
+        return Err(
+            "missing required input: provide <ELF_PATH> and/or at least one --input <SPEC> (use --help for usage)"
+                .to_string(),
+        );
+    }
 
     if hex_out.is_none() && srec_out.is_none() && bin_out.is_none() {
         return Err(
@@ -270,7 +513,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     }
 
     Ok(ParseOutcome::Run(Box::new(CliConfig {
-        elf_path,
+        inputs: all_inputs,
         hex_out,
         srec_out,
         bin_out,
@@ -284,6 +527,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         crc_symbol,
         crc_profile,
         crc_endianness,
+        crc_specs,
         emit_start_address,
         json,
     })))
@@ -316,25 +560,109 @@ fn json_escape(s: &str) -> String {
 }
 
 fn resolve_bin_fill_byte(cfg: &CliConfig) -> u8 {
-    cfg.fill_byte
-        .unwrap_or(if cfg.gap_fills.is_empty() && cfg.crc_range.is_none() {
+    cfg.fill_byte.unwrap_or(
+        if cfg.gap_fills.is_empty() && cfg.crc_range.is_none() && cfg.crc_specs.is_empty() {
             0x00
         } else {
             0xFF
-        })
+        },
+    )
+}
+
+struct InputSummary {
+    path: PathBuf,
+    format: InputFormat,
+    regions: usize,
+    bytes: u64,
+}
+
+fn format_crc_json(c: &CrcBlockResult, include_width: bool) -> String {
+    let checksum = c.profile.format_checksum(c.checksum);
+    if include_width {
+        format!(
+            "{{\"profile\":\"{}\",\"width_bits\":{},\"endianness\":\"{}\",\"range\":\"0x{:08x}..0x{:08x}\",\"target\":\"0x{:08x}\",\"checksum\":\"{checksum}\"}}",
+            c.profile.as_str(),
+            c.profile.bit_width(),
+            c.endianness.as_str(),
+            c.range.start,
+            c.range.end,
+            c.target_addr,
+        )
+    } else {
+        format!(
+            "{{\"profile\":\"{}\",\"endianness\":\"{}\",\"range\":\"0x{:08x}..0x{:08x}\",\"target\":\"0x{:08x}\",\"checksum\":\"{checksum}\"}}",
+            c.profile.as_str(),
+            c.endianness.as_str(),
+            c.range.start,
+            c.range.end,
+            c.target_addr,
+        )
+    }
 }
 
 fn run(cfg: &CliConfig) -> Result<(), String> {
-    let elf_bytes = fs::read(&cfg.elf_path)
-        .map_err(|e| format!("failed to read ELF {}: {e}", cfg.elf_path.display()))?;
-    let mut image = FlashImage::from_elf32(&elf_bytes)?;
+    let mut named_images: Vec<NamedImage> = Vec::with_capacity(cfg.inputs.len());
+    let mut elf_buffers: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut input_summaries: Vec<InputSummary> = Vec::with_capacity(cfg.inputs.len());
+
+    for input in &cfg.inputs {
+        let img = match input.format {
+            InputFormat::Elf32 => {
+                let bytes = fs::read(&input.path)
+                    .map_err(|e| format!("failed to read ELF {}: {e}", input.path.display()))?;
+                let img = FlashImage::from_elf32(&bytes)
+                    .map_err(|e| format!("failed to decode ELF {}: {e}", input.path.display()))?;
+                elf_buffers.push((input.raw.clone(), bytes));
+                img
+            }
+            InputFormat::Ihex => {
+                let text = fs::read_to_string(&input.path).map_err(|e| {
+                    format!("failed to read Intel HEX {}: {e}", input.path.display())
+                })?;
+                FlashImage::from_ihex(&text).map_err(|e| {
+                    format!("failed to decode Intel HEX {}: {e}", input.path.display())
+                })?
+            }
+            InputFormat::Srec => {
+                let text = fs::read_to_string(&input.path).map_err(|e| {
+                    format!("failed to read S-Record {}: {e}", input.path.display())
+                })?;
+                FlashImage::from_srec(&text).map_err(|e| {
+                    format!("failed to decode S-Record {}: {e}", input.path.display())
+                })?
+            }
+            InputFormat::Bin { base_addr } => {
+                let bytes = fs::read(&input.path).map_err(|e| {
+                    format!("failed to read raw binary {}: {e}", input.path.display())
+                })?;
+                FlashImage::from_bin(base_addr, &bytes).map_err(|e| {
+                    format!("failed to load raw binary {}: {e}", input.path.display())
+                })?
+            }
+        };
+
+        input_summaries.push(InputSummary {
+            path: input.path.clone(),
+            format: input.format,
+            regions: img.regions().len(),
+            bytes: img.total_bytes(),
+        });
+        named_images.push(NamedImage {
+            source: input.raw.clone(),
+            image: img,
+        });
+    }
+
+    let mut image = FlashImage::merge_named(named_images)?;
 
     let gap_fill_byte = cfg.fill_byte.unwrap_or(0xFF);
     for &range in &cfg.gap_fills {
         image.apply_gap_fill(range, gap_fill_byte)?;
     }
 
-    let crc_result: Option<CrcResult> = if let Some(range) = cfg.crc_range {
+    let mut crc_blocks: Vec<CrcBlockConfig> =
+        Vec::with_capacity(cfg.crc_specs.len() + usize::from(cfg.crc_range.is_some()));
+    if let Some(range) = cfg.crc_range {
         let target = if let Some(addr) = cfg.crc_addr {
             CrcTarget::Address(addr)
         } else if let Some(ref sym) = cfg.crc_symbol {
@@ -342,29 +670,32 @@ fn run(cfg: &CliConfig) -> Result<(), String> {
         } else {
             return Err("internal error: missing CRC target".to_string());
         };
-        let res = image.apply_crc32(
-            &elf_bytes,
-            &CrcConfig {
-                range,
-                target,
-                profile: cfg.crc_profile,
-                endianness: cfg.crc_endianness,
-                fill_byte: gap_fill_byte,
-            },
-        )?;
-        if let Some(window) = cfg.window {
-            let crc_end = u64::from(res.target_addr) + 4;
-            if u64::from(res.target_addr) < u64::from(window.start) || crc_end > window.end {
-                return Err(format!(
-                    "CRC target 0x{:08x}..0x{crc_end:08x} falls outside output --range 0x{:08x}..0x{:08x}",
-                    res.target_addr, window.start, window.end
-                ));
-            }
-        }
-        Some(res)
-    } else {
-        None
-    };
+        crc_blocks.push(CrcBlockConfig {
+            range,
+            target,
+            profile: cfg.crc_profile,
+            endianness: cfg.crc_endianness,
+            fill_byte: gap_fill_byte,
+        });
+    }
+    for spec in &cfg.crc_specs {
+        crc_blocks.push(CrcBlockConfig {
+            range: spec.range,
+            target: spec.target.clone(),
+            profile: spec.profile,
+            endianness: spec.endianness,
+            fill_byte: spec.fill_byte.unwrap_or(gap_fill_byte),
+        });
+    }
+
+    let elf_sources: Vec<ElfSource<'_>> = elf_buffers
+        .iter()
+        .map(|(src, bytes)| ElfSource {
+            source: src.as_str(),
+            bytes: bytes.as_slice(),
+        })
+        .collect();
+    let crc_results = image.apply_crc_blocks(&elf_sources, &crc_blocks, cfg.window)?;
 
     if let Some(window) = cfg.window {
         image.apply_window(window);
@@ -407,6 +738,22 @@ fn run(cfg: &CliConfig) -> Result<(), String> {
     }
 
     if cfg.json {
+        let inputs_json: Vec<String> = input_summaries
+            .iter()
+            .map(|inp| {
+                let base_field = match inp.format.base_addr() {
+                    Some(addr) => format!(",\"base_addr\":\"0x{addr:08x}\""),
+                    None => String::new(),
+                };
+                format!(
+                    "{{\"path\":\"{}\",\"format\":\"{}\"{base_field},\"regions\":{},\"bytes\":{}}}",
+                    json_escape(&inp.path.display().to_string()),
+                    inp.format.as_str(),
+                    inp.regions,
+                    inp.bytes
+                )
+            })
+            .collect();
         let outputs_json: Vec<String> = written
             .iter()
             .map(|(fmt, path, size)| {
@@ -416,25 +763,23 @@ fn run(cfg: &CliConfig) -> Result<(), String> {
                 )
             })
             .collect();
-        let crc_json = match &crc_result {
-            Some(c) => format!(
-                "{{\"profile\":\"{}\",\"endianness\":\"{}\",\"range\":\"0x{:08x}..0x{:08x}\",\"target\":\"0x{:08x}\",\"checksum\":\"0x{:08x}\"}}",
-                c.profile.as_str(),
-                c.endianness.as_str(),
-                c.range.start,
-                c.range.end,
-                c.target_addr,
-                c.checksum
-            ),
+        let crc_json = match crc_results.first() {
+            Some(c) => format_crc_json(c, false),
             None => "null".to_string(),
         };
+        let crcs_json: Vec<String> = crc_results
+            .iter()
+            .map(|c| format_crc_json(c, true))
+            .collect();
         println!(
-            "{{\"tool\":\"{TOOL_NAME}\",\"arch\":\"{}\",\"entry\":\"0x{:08x}\",\"regions\":{},\"total_bytes\":{},\"crc\":{},\"outputs\":[{}]}}",
+            "{{\"tool\":\"{TOOL_NAME}\",\"arch\":\"{}\",\"entry\":\"0x{:08x}\",\"inputs\":[{}],\"regions\":{},\"total_bytes\":{},\"crc\":{},\"crcs\":[{}],\"outputs\":[{}]}}",
             image.arch_label(),
             image.entry(),
+            inputs_json.join(","),
             image.regions().len(),
             image.total_bytes(),
             crc_json,
+            crcs_json.join(","),
             outputs_json.join(",")
         );
     }
@@ -470,6 +815,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustauto_image::{Crc16Profile, Crc32Profile};
 
     fn to_vec(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
@@ -513,22 +859,100 @@ mod tests {
             panic!("expected Run outcome");
         };
 
-        assert_eq!(cfg.elf_path, PathBuf::from("app.elf"));
+        assert_eq!(cfg.inputs.len(), 1);
+        assert_eq!(cfg.inputs[0].path, PathBuf::from("app.elf"));
+        assert_eq!(cfg.inputs[0].format, InputFormat::Elf32);
         assert_eq!(cfg.hex_out, Some(PathBuf::from("out/app.hex")));
         assert_eq!(cfg.srec_out, Some(PathBuf::from("out/app.srec")));
         assert_eq!(cfg.bin_out, Some(PathBuf::from("out/app.bin")));
         assert_eq!(cfg.srec_variant, SrecVariant::S28);
         assert_eq!(cfg.record_width, 32);
         assert_eq!(cfg.fill_byte, Some(0xFF));
-        assert_eq!(cfg.crc_profile, Crc32Profile::AutosarP4);
+        assert_eq!(cfg.crc_profile, CrcProfile::Crc32(Crc32Profile::AutosarP4));
         assert_eq!(cfg.crc_endianness, CrcEndianness::Big);
         assert!(cfg.json);
+    }
+
+    #[test]
+    fn parses_repeatable_inputs_and_crc_specs() {
+        let ParseOutcome::Run(cfg) = parse_args(&to_vec(&[
+            "--input",
+            "boot.hex",
+            "--input",
+            "app.elf",
+            "--input",
+            "cal.bin@0x80020000",
+            "--input",
+            "patch.s37",
+            "--crc",
+            "profile=ieee,range=0x80000000..0x8000FFFC,symbol=__app_crc32,endian=little,fill=0xFF",
+            "--crc",
+            "profile=crc16-ccitt,range=0x80020000..0x800200FE,addr=0x800200FE,endian=big",
+            "--srec",
+            "out/ecu.srec",
+        ]))
+        .unwrap() else {
+            panic!("expected Run outcome");
+        };
+
+        assert_eq!(cfg.inputs.len(), 4);
+        assert_eq!(cfg.inputs[0].format, InputFormat::Ihex);
+        assert_eq!(cfg.inputs[1].format, InputFormat::Elf32);
+        assert_eq!(
+            cfg.inputs[2].format,
+            InputFormat::Bin {
+                base_addr: 0x8002_0000
+            }
+        );
+        assert_eq!(cfg.inputs[2].path, PathBuf::from("cal.bin"));
+        assert_eq!(cfg.inputs[3].format, InputFormat::Srec);
+
+        assert_eq!(cfg.crc_specs.len(), 2);
+        assert_eq!(
+            cfg.crc_specs[0].profile,
+            CrcProfile::Crc32(Crc32Profile::Ieee)
+        );
+        assert_eq!(
+            cfg.crc_specs[0].target,
+            CrcTarget::Symbol("__app_crc32".to_string())
+        );
+        assert_eq!(cfg.crc_specs[0].fill_byte, Some(0xFF));
+        assert_eq!(
+            cfg.crc_specs[1].profile,
+            CrcProfile::Crc16(Crc16Profile::Ccitt)
+        );
+        assert_eq!(cfg.crc_specs[1].target, CrcTarget::Address(0x8002_00FE));
+        assert_eq!(cfg.crc_specs[1].endianness, CrcEndianness::Big);
+        assert_eq!(cfg.crc_specs[1].fill_byte, None);
     }
 
     #[test]
     fn rejects_invalid_flag_combinations() {
         assert!(parse_args(&to_vec(&["app.elf"])).is_err());
         assert!(parse_args(&to_vec(&["--hex", "out.hex"])).is_err());
+        assert!(parse_args(&to_vec(&["--input", "cal.bin", "--hex", "out.hex"])).is_err());
+        assert!(parse_args(&to_vec(&["--input", "cal.bin@badaddr", "--hex", "out.hex"])).is_err());
+        assert!(parse_args(&to_vec(&["--input", "notes.txt", "--hex", "out.hex"])).is_err());
+        assert!(
+            parse_args(&to_vec(&[
+                "app.elf",
+                "--hex",
+                "out.hex",
+                "--crc",
+                "profile=ieee,range=0x80000000..0x80000100"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_args(&to_vec(&[
+                "app.elf",
+                "--hex",
+                "out.hex",
+                "--crc",
+                "range=0x80000000..0x80000100,addr=0x80000100,symbol=__crc"
+            ]))
+            .is_err()
+        );
         assert!(
             parse_args(&to_vec(&[
                 "app.elf",

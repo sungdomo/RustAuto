@@ -299,3 +299,371 @@ fn cli_rejects_empty_range_without_writing_bin_file() {
     );
     assert!(!bin_path.exists());
 }
+
+#[test]
+fn cli_merges_hex_elf_srec_and_bin_deterministically_with_crc32_and_crc16() {
+    use rustauto_image::{
+        Crc16Profile, Crc32Profile, FlashImage, IhexOptions, Region, SrecOptions,
+    };
+
+    let td = PrivateTempDir::new("rustauto-image-multi").unwrap();
+
+    // 1. Bootloader Intel HEX at 0x8000_0000 (entry 0x8000_0000)
+    let boot_payload = [0xB0, 0x07, 0x10, 0xAD, 0x01, 0x02, 0x03, 0x04];
+    let boot_hex = FlashImage::from_regions(
+        0,
+        0x8000_0000,
+        vec![Region {
+            start: 0x8000_0000,
+            data: boot_payload.to_vec(),
+        }],
+    )
+    .unwrap()
+    .to_ihex(&IhexOptions::default())
+    .unwrap();
+    let boot_path = td.path().join("boot.hex");
+    fs::write(&boot_path, boot_hex).unwrap();
+
+    // 2. Application ELF32 at 0x8000_0100 with symbol __app_crc32 at 0x8000_01FC
+    let app_payload: Vec<u8> = (0x10u8..0x30u8).collect();
+    let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+    b.entry(0x8000_0100)
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0100, &app_payload));
+    let text_idx = b.add_text_section(
+        ".text",
+        0x8000_0100,
+        SHF_ALLOC | SHF_EXECINSTR,
+        &app_payload,
+    );
+    b.add_symbol(SymbolSpec {
+        name: "__app_crc32".to_string(),
+        st_value: 0x8000_01FC,
+        st_size: 4,
+        st_info: (STB_GLOBAL << 4) | 1,
+        st_other: 0,
+        st_shndx: text_idx,
+    });
+    let app_path = td.path().join("app.elf");
+    fs::write(&app_path, b.build()).unwrap();
+
+    // 3. Calibration raw binary loaded at 0x8000_0200
+    let cal_payload = b"123456789";
+    let cal_path = td.path().join("cal.bin");
+    fs::write(&cal_path, cal_payload).unwrap();
+    let cal_spec = format!("{}@0x80000200", cal_path.display());
+
+    // 4. Patch Motorola S-Record at 0x8000_0300
+    let patch_payload = [0xDE, 0xAD, 0xC0, 0xDE];
+    let patch_srec = FlashImage::from_regions(
+        0,
+        0,
+        vec![Region {
+            start: 0x8000_0300,
+            data: patch_payload.to_vec(),
+        }],
+    )
+    .unwrap()
+    .to_srec(&SrecOptions::default())
+    .unwrap();
+    let patch_path = td.path().join("patch.srec");
+    fs::write(&patch_path, patch_srec).unwrap();
+
+    let hex1 = td.path().join("merged1.hex");
+    let srec1 = td.path().join("merged1.srec");
+    let bin1 = td.path().join("merged1.bin");
+    let hex2 = td.path().join("merged2.hex");
+    let srec2 = td.path().join("merged2.srec");
+    let bin2 = td.path().join("merged2.bin");
+
+    let run_order_1 = Command::new(BIN)
+        .args([
+            "--input",
+            &boot_path.display().to_string(),
+            "--input",
+            &app_path.display().to_string(),
+            "--input",
+            &cal_spec,
+            "--input",
+            &patch_path.display().to_string(),
+            "--crc",
+            "profile=ieee,range=0x80000100..0x800001FC,symbol=__app_crc32,endian=little,fill=0xFF",
+            "--crc",
+            "profile=crc16-ccitt,range=0x80000200..0x80000209,addr=0x80000220,endian=big",
+            "--hex",
+            &hex1.display().to_string(),
+            "--srec",
+            &srec1.display().to_string(),
+            "--bin",
+            &bin1.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_order_1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_order_1.stderr)
+    );
+
+    // Reverse --input order to verify bit-for-bit order-independent determinism.
+    let run_order_2 = Command::new(BIN)
+        .args([
+            "--input",
+            &patch_path.display().to_string(),
+            "--input",
+            &cal_spec,
+            "--input",
+            &app_path.display().to_string(),
+            "--input",
+            &boot_path.display().to_string(),
+            "--crc",
+            "profile=ieee,range=0x80000100..0x800001FC,symbol=__app_crc32,endian=little,fill=0xFF",
+            "--crc",
+            "profile=crc16-ccitt,range=0x80000200..0x80000209,addr=0x80000220,endian=big",
+            "--hex",
+            &hex2.display().to_string(),
+            "--srec",
+            &srec2.display().to_string(),
+            "--bin",
+            &bin2.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_order_2.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_order_2.stderr)
+    );
+
+    let hex_text = fs::read_to_string(&hex1).unwrap();
+    let srec_text = fs::read_to_string(&srec1).unwrap();
+    let bin_bytes = fs::read(&bin1).unwrap();
+    assert_eq!(hex_text, fs::read_to_string(&hex2).unwrap());
+    assert_eq!(srec_text, fs::read_to_string(&srec2).unwrap());
+    assert_eq!(bin_bytes, fs::read(&bin2).unwrap());
+
+    // Verify expected CRC-32 and CRC-16 values.
+    let mut app_window = vec![0xFFu8; 0xFC];
+    app_window[..app_payload.len()].copy_from_slice(&app_payload);
+    let expected_crc32 = Crc32Profile::Ieee.compute(&app_window);
+    let expected_crc16 = Crc16Profile::Ccitt.compute(cal_payload);
+    assert_eq!(expected_crc16, 0x29B1);
+
+    // Round-trip decode HEX and SREC and check both checksums and all payloads.
+    for decoded_regions in [
+        decode_ihex(&hex_text).unwrap().regions,
+        decode_srec(&srec_text).unwrap().regions,
+    ] {
+        let img = FlashImage::from_regions(0, 0x8000_0000, decoded_regions).unwrap();
+        assert_eq!(
+            img.read_range(
+                rustauto_image::AddressRange::parse("0x80000000..0x80000008").unwrap(),
+                0
+            )
+            .unwrap(),
+            boot_payload
+        );
+        assert_eq!(
+            img.read_range(
+                rustauto_image::AddressRange::parse("0x80000100..0x80000120").unwrap(),
+                0
+            )
+            .unwrap(),
+            app_payload
+        );
+        assert_eq!(
+            img.read_range(
+                rustauto_image::AddressRange::parse("0x800001FC..0x80000200").unwrap(),
+                0
+            )
+            .unwrap(),
+            expected_crc32.to_le_bytes()
+        );
+        assert_eq!(
+            img.read_range(
+                rustauto_image::AddressRange::parse("0x80000200..0x80000209").unwrap(),
+                0
+            )
+            .unwrap(),
+            cal_payload
+        );
+        assert_eq!(
+            img.read_range(
+                rustauto_image::AddressRange::parse("0x80000220..0x80000222").unwrap(),
+                0
+            )
+            .unwrap(),
+            expected_crc16.to_be_bytes()
+        );
+        assert_eq!(
+            img.read_range(
+                rustauto_image::AddressRange::parse("0x80000300..0x80000304").unwrap(),
+                0
+            )
+            .unwrap(),
+            patch_payload
+        );
+    }
+
+    // Verify extended --json summary keeps backward-compatible top-level keys.
+    let stdout = String::from_utf8_lossy(&run_order_1.stdout);
+    assert!(stdout.contains("\"tool\":\"rustauto-image\""), "{stdout}");
+    assert!(stdout.contains("\"arch\":\"tricore\""), "{stdout}");
+    assert!(stdout.contains("\"entry\":\"0x80000000\""), "{stdout}");
+    assert!(stdout.contains("\"inputs\":["), "{stdout}");
+    assert!(stdout.contains("\"format\":\"ihex\""), "{stdout}");
+    assert!(stdout.contains("\"format\":\"elf32\""), "{stdout}");
+    assert!(stdout.contains("\"format\":\"bin\""), "{stdout}");
+    assert!(stdout.contains("\"format\":\"srec\""), "{stdout}");
+    assert!(stdout.contains("\"crc\":{"), "{stdout}");
+    assert!(stdout.contains("\"crcs\":["), "{stdout}");
+    assert!(stdout.contains("\"profile\":\"ieee\""), "{stdout}");
+    assert!(stdout.contains("\"profile\":\"crc16-ccitt\""), "{stdout}");
+    assert!(
+        stdout.contains(&format!("\"checksum\":\"0x{expected_crc32:08x}\"")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("\"checksum\":\"0x29b1\""), "{stdout}");
+}
+
+#[test]
+fn cli_rejects_overlapping_inputs_with_clear_diagnostic() {
+    let td = PrivateTempDir::new("rustauto-image-overlap").unwrap();
+
+    let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+    b.entry(0x8000_0000)
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &[0x11; 32]));
+    b.add_text_section(".text", 0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &[0x11; 32]);
+    let app_path = td.path().join("app.elf");
+    fs::write(&app_path, b.build()).unwrap();
+
+    let cal_path = td.path().join("cal.bin");
+    fs::write(&cal_path, [0x22; 32]).unwrap();
+    let cal_spec = format!("{}@0x80000010", cal_path.display());
+
+    let out_hex = td.path().join("out.hex");
+    let out = Command::new(BIN)
+        .args([
+            "--input",
+            &app_path.display().to_string(),
+            "--input",
+            &cal_spec,
+            "--hex",
+            &out_hex.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("0x80000010..0x80000020"), "{stderr}");
+    assert!(stderr.contains("app.elf"), "{stderr}");
+    assert!(stderr.contains("cal.bin@0x80000010"), "{stderr}");
+    assert!(!out_hex.exists());
+}
+
+#[test]
+fn cli_rejects_ambiguous_crc_symbol_and_overlapping_crc_targets() {
+    let td = PrivateTempDir::new("rustauto-image-crc-errors").unwrap();
+
+    let make_elf = |base: u32, sym_addr: u32| -> Vec<u8> {
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        b.entry(base)
+            .add_phdr(ProgramHeaderSpec::load_bytes(base, &[0xAA; 16]));
+        let idx = b.add_text_section(".text", base, SHF_ALLOC | SHF_EXECINSTR, &[0xAA; 16]);
+        b.add_symbol(SymbolSpec {
+            name: "__dup_crc".to_string(),
+            st_value: sym_addr,
+            st_size: 4,
+            st_info: (STB_GLOBAL << 4) | 1,
+            st_other: 0,
+            st_shndx: idx,
+        });
+        b.build()
+    };
+
+    let elf1 = td.path().join("boot.elf");
+    let elf2 = td.path().join("app.elf");
+    fs::write(&elf1, make_elf(0x8000_0000, 0x8000_0020)).unwrap();
+    fs::write(&elf2, make_elf(0x8001_0000, 0x8001_0020)).unwrap();
+    let out_hex = td.path().join("out.hex");
+
+    // Ambiguous symbol across multiple ELF32 inputs.
+    let ambig = Command::new(BIN)
+        .args([
+            "--input",
+            &elf1.display().to_string(),
+            "--input",
+            &elf2.display().to_string(),
+            "--crc",
+            "profile=ieee,range=0x80000000..0x80000010,symbol=__dup_crc",
+            "--hex",
+            &out_hex.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ambig.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&ambig.stderr);
+    assert!(stderr.contains("ambiguous"), "{stderr}");
+    assert!(stderr.contains("boot.elf"), "{stderr}");
+    assert!(stderr.contains("app.elf"), "{stderr}");
+
+    // Overlapping CRC target ranges.
+    let collide = Command::new(BIN)
+        .args([
+            "--input",
+            &elf1.display().to_string(),
+            "--crc",
+            "profile=ieee,range=0x80000000..0x80000010,addr=0x80000020",
+            "--crc",
+            "profile=crc16-modbus,range=0x80000000..0x80000010,addr=0x80000022",
+            "--hex",
+            &out_hex.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(collide.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&collide.stderr);
+    assert!(stderr.contains("overlaps another CRC target"), "{stderr}");
+}
+#[test]
+fn cli_bin_with_crc_spec_defaults_gap_fill_to_0xff_and_matches_crc() {
+    let code: Vec<u8> = (0u8..32).collect();
+    let rodata = [0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE];
+    let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+    b.entry(0x8000_0000)
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code))
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0040, &rodata));
+    let elf = b.build();
+
+    let td = PrivateTempDir::new("rustauto-image-crc-spec-bin").unwrap();
+    let elf_path = td.path().join("ecu.elf");
+    let bin_path = td.path().join("ecu.bin");
+    fs::write(&elf_path, &elf).unwrap();
+
+    let out = Command::new(BIN)
+        .arg(&elf_path)
+        .args([
+            "--bin",
+            &bin_path.display().to_string(),
+            "--crc",
+            "range=0x80000000..0x800000FC,addr=0x800000FC",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let bin_bytes = fs::read(&bin_path).unwrap();
+    assert_eq!(bin_bytes.len(), 0x100);
+    assert_eq!(&bin_bytes[0..32], &code[..]);
+    assert!(bin_bytes[32..0x40].iter().all(|&byte| byte == 0xFF));
+    assert_eq!(&bin_bytes[0x40..0x48], &rodata[..]);
+    assert!(bin_bytes[0x48..0xFC].iter().all(|&byte| byte == 0xFF));
+
+    let expected_crc = ieee802_3_crc32(&bin_bytes[0..0xFC]);
+    assert_eq!(&bin_bytes[0xFC..0x100], &expected_crc.to_le_bytes());
+}
