@@ -2,6 +2,7 @@
 #define _RUSTAUTO_CXX_STRING
 
 #include <cerrno>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -18,35 +19,55 @@ namespace std {
 
 template <typename CharT>
 class basic_string {
-  CharT *data_ = nullptr;
-  size_t size_ = 0u;
-  size_t cap_ = 0u;
+  static constexpr size_t kSsoCap =
+      (16u / sizeof(CharT) > 1u) ? (16u / sizeof(CharT) - 1u) : 1u;
 
-  static const CharT *empty_cstr() noexcept {
-    static const CharT kNull = CharT(0);
-    return &kNull;
-  }
+  CharT *data_;
+  size_t size_;
+  union {
+    size_t cap_;
+    CharT sso_[kSsoCap + 1u];
+  };
+
+  bool is_sso() const noexcept { return data_ == sso_; }
 
   static size_t cstr_len(const CharT *s) noexcept {
     if (!s)
       return 0u;
-    size_t n = 0u;
-    while (s[n] != CharT(0))
-      ++n;
-    return n;
+    if constexpr (sizeof(CharT) == 1u) {
+      return std::strlen(reinterpret_cast<const char *>(s));
+    } else {
+      size_t n = 0u;
+      while (s[n] != CharT(0))
+        ++n;
+      return n;
+    }
+  }
+
+  static void fill_chars(CharT *dst, CharT ch, size_t count) noexcept {
+    if (count == 0u)
+      return;
+    if constexpr (sizeof(CharT) == 1u) {
+      std::memset(dst, static_cast<unsigned char>(ch), count);
+    } else {
+      for (size_t i = 0u; i < count; ++i)
+        dst[i] = ch;
+    }
   }
 
   void ensure_cap(size_t needed) {
-    if (needed <= cap_)
+    size_t cur_cap = capacity();
+    if (needed <= cur_cap)
       return;
-    size_t new_cap = cap_ ? cap_ * 2u : 15u;
+    size_t new_cap = cur_cap * 2u;
     if (new_cap < needed)
       new_cap = needed;
     CharT *buf = static_cast<CharT *>(::operator new((new_cap + 1u) * sizeof(CharT)));
-    if (size_ > 0u && data_)
+    if (size_ > 0u)
       std::memcpy(buf, data_, size_ * sizeof(CharT));
     buf[size_] = CharT(0);
-    ::operator delete(data_);
+    if (!is_sso())
+      ::operator delete(data_);
     data_ = buf;
     cap_ = new_cap;
   }
@@ -63,10 +84,12 @@ public:
   using const_iterator = const CharT *;
   static constexpr size_t npos = static_cast<size_t>(-1);
 
-  basic_string() noexcept = default;
+  basic_string() noexcept : data_(sso_), size_(0u) { sso_[0] = CharT(0); }
 
-  basic_string(const CharT *s) {
-    size_t n = cstr_len(s);
+  basic_string(const CharT *s) : basic_string(s, cstr_len(s)) {}
+
+  basic_string(const CharT *s, size_t n) : data_(sso_), size_(0u) {
+    sso_[0] = CharT(0);
     if (n > 0u) {
       ensure_cap(n);
       std::memcpy(data_, s, n * sizeof(CharT));
@@ -75,20 +98,11 @@ public:
     }
   }
 
-  basic_string(const CharT *s, size_t n) {
-    if (n > 0u) {
-      ensure_cap(n);
-      std::memcpy(data_, s, n * sizeof(CharT));
-      size_ = n;
-      data_[size_] = CharT(0);
-    }
-  }
-
-  basic_string(size_t count, CharT ch) {
+  basic_string(size_t count, CharT ch) : data_(sso_), size_(0u) {
+    sso_[0] = CharT(0);
     if (count > 0u) {
       ensure_cap(count);
-      for (size_t i = 0u; i < count; ++i)
-        data_[i] = ch;
+      fill_chars(data_, ch, count);
       size_ = count;
       data_[size_] = CharT(0);
     }
@@ -100,64 +114,100 @@ public:
 
   basic_string(const basic_string &other) : basic_string(other.data_, other.size_) {}
 
-  basic_string(basic_string &&other) noexcept
-      : data_(other.data_), size_(other.size_), cap_(other.cap_) {
-    other.data_ = nullptr;
+  basic_string(basic_string &&other) noexcept : data_(sso_), size_(other.size_) {
+    if (other.is_sso()) {
+      std::memcpy(sso_, other.sso_, (other.size_ + 1u) * sizeof(CharT));
+    } else {
+      data_ = other.data_;
+      cap_ = other.cap_;
+      other.data_ = other.sso_;
+    }
     other.size_ = 0u;
-    other.cap_ = 0u;
+    other.sso_[0] = CharT(0);
   }
 
-  ~basic_string() { ::operator delete(data_); }
+  ~basic_string() {
+    if (!is_sso())
+      ::operator delete(data_);
+  }
+
+  basic_string &assign(const CharT *s, size_t n) {
+    if (n == 0u) {
+      size_ = 0u;
+      data_[0] = CharT(0);
+      return *this;
+    }
+    size_t cur_cap = capacity();
+    if (n <= cur_cap) {
+      uintptr_t begin_addr = reinterpret_cast<uintptr_t>(data_);
+      uintptr_t end_addr = reinterpret_cast<uintptr_t>(data_ + cur_cap + 1u);
+      uintptr_t src_addr = reinterpret_cast<uintptr_t>(s);
+      if (src_addr >= begin_addr && src_addr < end_addr)
+        std::memmove(data_, s, n * sizeof(CharT));
+      else
+        std::memcpy(data_, s, n * sizeof(CharT));
+      size_ = n;
+      data_[size_] = CharT(0);
+      return *this;
+    }
+    size_t new_cap = cur_cap * 2u;
+    if (new_cap < n)
+      new_cap = n;
+    CharT *buf = static_cast<CharT *>(::operator new((new_cap + 1u) * sizeof(CharT)));
+    std::memcpy(buf, s, n * sizeof(CharT));
+    buf[n] = CharT(0);
+    if (!is_sso())
+      ::operator delete(data_);
+    data_ = buf;
+    size_ = n;
+    cap_ = new_cap;
+    return *this;
+  }
 
   basic_string &operator=(const basic_string &other) {
-    if (this != &other) {
-      basic_string tmp(other);
-      swap(tmp);
-    }
+    if (this != &other)
+      assign(other.data_, other.size_);
     return *this;
   }
 
   basic_string &operator=(basic_string &&other) noexcept {
     if (this != &other) {
-      ::operator delete(data_);
-      data_ = other.data_;
+      if (!is_sso())
+        ::operator delete(data_);
       size_ = other.size_;
-      cap_ = other.cap_;
-      other.data_ = nullptr;
+      if (other.is_sso()) {
+        data_ = sso_;
+        std::memcpy(sso_, other.sso_, (other.size_ + 1u) * sizeof(CharT));
+      } else {
+        data_ = other.data_;
+        cap_ = other.cap_;
+        other.data_ = other.sso_;
+      }
       other.size_ = 0u;
-      other.cap_ = 0u;
+      other.sso_[0] = CharT(0);
     }
     return *this;
   }
 
   basic_string &operator=(const CharT *s) {
-    size_t n = cstr_len(s);
-    basic_string tmp(s, n);
-    swap(tmp);
-    return *this;
+    return assign(s, cstr_len(s));
   }
 
   basic_string &operator=(basic_string_view<CharT> sv) {
-    basic_string tmp(sv.data(), sv.size());
-    swap(tmp);
-    return *this;
+    return assign(sv.data(), sv.size());
   }
 
-  const CharT *c_str() const noexcept { return data_ ? data_ : empty_cstr(); }
-  const CharT *data() const noexcept { return c_str(); }
-  CharT *data() noexcept {
-    if (!data_)
-      ensure_cap(1u);
-    return data_;
-  }
+  const CharT *c_str() const noexcept { return data_; }
+  const CharT *data() const noexcept { return data_; }
+  CharT *data() noexcept { return data_; }
 
   size_t size() const noexcept { return size_; }
   size_t length() const noexcept { return size_; }
-  size_t capacity() const noexcept { return cap_; }
+  size_t capacity() const noexcept { return is_sso() ? kSsoCap : cap_; }
   bool empty() const noexcept { return size_ == 0u; }
 
   CharT &operator[](size_t i) noexcept { return data_[i]; }
-  const CharT &operator[](size_t i) const noexcept { return c_str()[i]; }
+  const CharT &operator[](size_t i) const noexcept { return data_[i]; }
 
   CharT &at(size_t i) {
     if (i >= size_)
@@ -176,36 +226,33 @@ public:
   const CharT &back() const noexcept { return data_[size_ - 1u]; }
 
   iterator begin() noexcept { return data_; }
-  const_iterator begin() const noexcept { return c_str(); }
-  const_iterator cbegin() const noexcept { return c_str(); }
-  iterator end() noexcept { return data_ ? (data_ + size_) : nullptr; }
-  const_iterator end() const noexcept { return c_str() + size_; }
-  const_iterator cend() const noexcept { return c_str() + size_; }
+  const_iterator begin() const noexcept { return data_; }
+  const_iterator cbegin() const noexcept { return data_; }
+  iterator end() noexcept { return data_ + size_; }
+  const_iterator end() const noexcept { return data_ + size_; }
+  const_iterator cend() const noexcept { return data_ + size_; }
 
   operator basic_string_view<CharT>() const noexcept {
-    return basic_string_view<CharT>(c_str(), size_);
+    return basic_string_view<CharT>(data_, size_);
   }
 
   void reserve(size_t new_cap) {
-    if (new_cap > cap_)
+    if (new_cap > capacity())
       ensure_cap(new_cap);
   }
 
   void clear() noexcept {
     size_ = 0u;
-    if (data_)
-      data_[0] = CharT(0);
+    data_[0] = CharT(0);
   }
 
   void resize(size_t count, CharT ch = CharT(0)) {
     if (count > size_) {
       ensure_cap(count);
-      for (size_t i = size_; i < count; ++i)
-        data_[i] = ch;
+      fill_chars(data_ + size_, ch, count - size_);
     }
     size_ = count;
-    if (data_)
-      data_[size_] = CharT(0);
+    data_[size_] = CharT(0);
   }
 
   void push_back(CharT ch) {
@@ -224,14 +271,16 @@ public:
   basic_string &append(const CharT *s, size_t n) {
     if (n == 0u)
       return *this;
-    if (data_) {
-      uintptr_t begin_addr = reinterpret_cast<uintptr_t>(data_);
-      uintptr_t end_addr = reinterpret_cast<uintptr_t>(data_ + size_);
-      uintptr_t src_addr = reinterpret_cast<uintptr_t>(s);
-      if (src_addr >= begin_addr && src_addr < end_addr) {
-        basic_string copy(s, n);
-        return append(copy.data_, copy.size_);
-      }
+    uintptr_t begin_addr = reinterpret_cast<uintptr_t>(data_);
+    uintptr_t end_addr = reinterpret_cast<uintptr_t>(data_ + size_);
+    uintptr_t src_addr = reinterpret_cast<uintptr_t>(s);
+    if (src_addr >= begin_addr && src_addr < end_addr) {
+      size_t offset = static_cast<size_t>(s - data_);
+      ensure_cap(size_ + n);
+      std::memmove(data_ + size_, data_ + offset, n * sizeof(CharT));
+      size_ += n;
+      data_[size_] = CharT(0);
+      return *this;
     }
     ensure_cap(size_ + n);
     std::memcpy(data_ + size_, s, n * sizeof(CharT));
@@ -241,14 +290,15 @@ public:
   }
 
   basic_string &append(const CharT *s) { return append(s, cstr_len(s)); }
-  basic_string &append(const basic_string &other) { return append(other.c_str(), other.size_); }
+  basic_string &append(const basic_string &other) { return append(other.data_, other.size_); }
   basic_string &append(basic_string_view<CharT> sv) { return append(sv.data(), sv.size()); }
   basic_string &append(size_t count, CharT ch) {
-    ensure_cap(size_ + count);
-    for (size_t i = 0u; i < count; ++i)
-      data_[size_++] = ch;
-    if (data_)
+    if (count > 0u) {
+      ensure_cap(size_ + count);
+      fill_chars(data_ + size_, ch, count);
+      size_ += count;
       data_[size_] = CharT(0);
+    }
     return *this;
   }
 
@@ -275,11 +325,11 @@ public:
       detail::throw_out_of_range("basic_string::substr");
     size_t rem = size_ - pos;
     size_t n = (count < rem) ? count : rem;
-    return basic_string(c_str() + pos, n);
+    return basic_string(data_ + pos, n);
   }
 
   size_t find(basic_string_view<CharT> needle, size_t pos = 0u) const noexcept {
-    return basic_string_view<CharT>(c_str(), size_).find(needle, pos);
+    return basic_string_view<CharT>(data_, size_).find(needle, pos);
   }
 
   size_t find(const CharT *s, size_t pos = 0u) const noexcept {
@@ -287,7 +337,7 @@ public:
   }
 
   size_t find(CharT ch, size_t pos = 0u) const noexcept {
-    return basic_string_view<CharT>(c_str(), size_).find(ch, pos);
+    return basic_string_view<CharT>(data_, size_).find(ch, pos);
   }
 
   size_t rfind(CharT ch, size_t pos = npos) const noexcept {
@@ -304,7 +354,7 @@ public:
   }
 
   int compare(basic_string_view<CharT> rhs) const noexcept {
-    return basic_string_view<CharT>(c_str(), size_).compare(rhs);
+    return basic_string_view<CharT>(data_, size_).compare(rhs);
   }
 
   int compare(const basic_string &rhs) const noexcept {
@@ -316,9 +366,34 @@ public:
   }
 
   void swap(basic_string &other) noexcept {
-    std::swap(data_, other.data_);
+    if (this == &other)
+      return;
+    bool a_sso = is_sso();
+    bool b_sso = other.is_sso();
+    if (a_sso && b_sso) {
+      CharT tmp[kSsoCap + 1u];
+      std::memcpy(tmp, sso_, (size_ + 1u) * sizeof(CharT));
+      std::memcpy(sso_, other.sso_, (other.size_ + 1u) * sizeof(CharT));
+      std::memcpy(other.sso_, tmp, (size_ + 1u) * sizeof(CharT));
+    } else if (a_sso) {
+      CharT *b_data = other.data_;
+      size_t b_cap = other.cap_;
+      std::memcpy(other.sso_, sso_, (size_ + 1u) * sizeof(CharT));
+      other.data_ = other.sso_;
+      data_ = b_data;
+      cap_ = b_cap;
+    } else if (b_sso) {
+      CharT *a_data = data_;
+      size_t a_cap = cap_;
+      std::memcpy(sso_, other.sso_, (other.size_ + 1u) * sizeof(CharT));
+      data_ = sso_;
+      other.data_ = a_data;
+      other.cap_ = a_cap;
+    } else {
+      std::swap(data_, other.data_);
+      std::swap(cap_, other.cap_);
+    }
     std::swap(size_, other.size_);
-    std::swap(cap_, other.cap_);
   }
 };
 
@@ -332,17 +407,25 @@ inline string operator+(const string &a, const string &b) {
   return r;
 }
 inline string operator+(const string &a, const char *b) {
-  string r(a);
-  r.append(b);
+  size_t blen = b ? std::strlen(b) : 0u;
+  string r;
+  r.reserve(a.size() + blen);
+  r.append(a);
+  r.append(b, blen);
   return r;
 }
 inline string operator+(const char *a, const string &b) {
-  string r(a);
+  size_t alen = a ? std::strlen(a) : 0u;
+  string r;
+  r.reserve(alen + b.size());
+  r.append(a, alen);
   r.append(b);
   return r;
 }
 inline string operator+(const string &a, char b) {
-  string r(a);
+  string r;
+  r.reserve(a.size() + 1u);
+  r.append(a);
   r.push_back(b);
   return r;
 }
@@ -371,36 +454,25 @@ inline size_t clamp_snprintf_len(int n, size_t buf_size) noexcept {
   return un < buf_size ? un : (buf_size > 0u ? buf_size - 1u : 0u);
 }
 
-inline string to_string(int v) {
+namespace detail {
+
+template <typename IntT>
+inline string int_to_string(IntT v) {
   char buf[32];
-  int n = std::snprintf(buf, sizeof(buf), "%d", v);
-  return string(buf, clamp_snprintf_len(n, sizeof(buf)));
+  to_chars_result res = to_chars(buf, buf + sizeof(buf), v, 10);
+  if (res.ec != errc{})
+    return string();
+  return string(buf, static_cast<size_t>(res.ptr - buf));
 }
-inline string to_string(long v) {
-  char buf[32];
-  int n = std::snprintf(buf, sizeof(buf), "%ld", v);
-  return string(buf, clamp_snprintf_len(n, sizeof(buf)));
-}
-inline string to_string(long long v) {
-  char buf[32];
-  int n = std::snprintf(buf, sizeof(buf), "%lld", v);
-  return string(buf, clamp_snprintf_len(n, sizeof(buf)));
-}
-inline string to_string(unsigned int v) {
-  char buf[32];
-  int n = std::snprintf(buf, sizeof(buf), "%u", v);
-  return string(buf, clamp_snprintf_len(n, sizeof(buf)));
-}
-inline string to_string(unsigned long v) {
-  char buf[32];
-  int n = std::snprintf(buf, sizeof(buf), "%lu", v);
-  return string(buf, clamp_snprintf_len(n, sizeof(buf)));
-}
-inline string to_string(unsigned long long v) {
-  char buf[32];
-  int n = std::snprintf(buf, sizeof(buf), "%llu", v);
-  return string(buf, clamp_snprintf_len(n, sizeof(buf)));
-}
+
+} // namespace detail
+
+inline string to_string(int v) { return detail::int_to_string(v); }
+inline string to_string(long v) { return detail::int_to_string(v); }
+inline string to_string(long long v) { return detail::int_to_string(v); }
+inline string to_string(unsigned int v) { return detail::int_to_string(v); }
+inline string to_string(unsigned long v) { return detail::int_to_string(v); }
+inline string to_string(unsigned long long v) { return detail::int_to_string(v); }
 inline string to_string(double v) {
   char buf[64];
   int n = std::snprintf(buf, sizeof(buf), "%f", v);

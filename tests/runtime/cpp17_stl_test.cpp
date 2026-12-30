@@ -1,6 +1,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <deque>
 #include <list>
@@ -808,6 +809,237 @@ static int check_batch2_edge_cases() {
   return 0;
 }
 
+static int check_string_sso_and_fast_paths() {
+  /* 1. SSO boundary sizes (0, 1, 15, 16, 64) and allocation counts */
+  {
+    size_t news = g_new_count;
+    size_t dels = g_delete_count;
+    {
+      std::string s0;
+      std::string s1("a");
+      std::string s15("123456789abcdef");
+      if (!s0.empty() || s0.size() != 0u || s0.capacity() != 15u || s0.c_str()[0] != '\0')
+        return 160;
+      if (s1.size() != 1u || s1 != "a" || s1.capacity() != 15u)
+        return 161;
+      if (s15.size() != 15u || s15 != "123456789abcdef" || s15.capacity() != 15u)
+        return 162;
+      /* Empty non-const data() must return non-null without allocating */
+      char *p0 = s0.data();
+      if (!p0 || p0[0] != '\0')
+        return 163;
+      /* Fill constructor, resize, and append(count, ch) within SSO */
+      std::string sf(15u, 'z');
+      if (sf != "zzzzzzzzzzzzzzz")
+        return 164;
+      s0.resize(10u, 'x');
+      s0.append(5u, 'y');
+      if (s0 != "xxxxxxxxxxyyyyy")
+        return 165;
+    }
+    if (g_new_count != news || g_delete_count != dels)
+      return 166;
+
+    /* 16 and 64 bytes transition to heap (1 alloc each, balanced delete) */
+    news = g_new_count;
+    dels = g_delete_count;
+    {
+      std::string s16("0123456789abcdef");
+      std::string s64(64u, 'q');
+      if (s16.size() != 16u || s16 != "0123456789abcdef" || s16.capacity() < 16u)
+        return 167;
+      if (s64.size() != 64u || s64[0] != 'q' || s64[63] != 'q' || s64.c_str()[64] != '\0')
+        return 168;
+      if (g_new_count != news + 2u)
+        return 169;
+    }
+    if (g_delete_count != dels + 2u)
+      return 170;
+  }
+
+  /* 2. Move constructor, move assignment, and swap across inline and heap states */
+  {
+    /* SSO -> SSO move construct & move assign */
+    size_t news = g_new_count;
+    std::string a("short_a");
+    const char *a_old_ptr = a.data();
+    std::string b(std::move(a));
+    if (b != "short_a" || !a.empty() || b.data() == a_old_ptr)
+      return 171;
+    a = "reused_a";
+    if (a != "reused_a" || b != "short_a")
+      return 172;
+    b = std::move(a);
+    if (b != "reused_a" || !a.empty() || g_new_count != news)
+      return 173;
+
+    /* Heap -> Heap move construct & move assign */
+    std::string h1("heap_string_exceeding_fifteen_chars_1");
+    const char *h1_ptr = h1.data();
+    std::string h2(std::move(h1));
+    if (h2.data() != h1_ptr || !h1.empty() || h1.capacity() != 15u)
+      return 174;
+    std::string h3("heap_string_exceeding_fifteen_chars_3");
+    const char *h2_ptr = h2.data();
+    h3 = std::move(h2);
+    if (h3.data() != h2_ptr || !h2.empty() || h3 != "heap_string_exceeding_fifteen_chars_1")
+      return 175;
+
+    /* Heap <- SSO and SSO <- Heap move assign */
+    std::string s_in("inline_val");
+    h3 = std::move(s_in);
+    if (h3 != "inline_val" || h3.capacity() != 15u || !s_in.empty())
+      return 176;
+    std::string h4("another_heap_string_longer_than_15");
+    const char *h4_ptr = h4.data();
+    s_in = std::move(h4);
+    if (s_in.data() != h4_ptr || !h4.empty() || h4.capacity() != 15u)
+      return 177;
+
+    /* swap across all 4 combinations: SSO<->SSO, SSO<->heap, heap<->SSO, heap<->heap */
+    std::string sw_s1("aaa"), sw_s2("bbbbbb");
+    sw_s1.swap(sw_s2);
+    if (sw_s1 != "bbbbbb" || sw_s2 != "aaa")
+      return 178;
+
+    std::string sw_h1("heap_one_0123456789abcdef");
+    const char *sw_h1_ptr = sw_h1.data();
+    sw_s1.swap(sw_h1); /* SSO <-> heap */
+    if (sw_s1 != "heap_one_0123456789abcdef" || sw_s1.data() != sw_h1_ptr ||
+        sw_h1 != "bbbbbb" || sw_h1.capacity() != 15u)
+      return 179;
+
+    sw_s1.swap(sw_h1); /* heap <-> SSO */
+    if (sw_h1 != "heap_one_0123456789abcdef" || sw_h1.data() != sw_h1_ptr ||
+        sw_s1 != "bbbbbb" || sw_s1.capacity() != 15u)
+      return 180;
+
+    std::string sw_h2("heap_two_fedcba9876543210");
+    const char *sw_h2_ptr = sw_h2.data();
+    sw_h1.swap(sw_h2); /* heap <-> heap */
+    if (sw_h1.data() != sw_h2_ptr || sw_h2.data() != sw_h1_ptr ||
+        sw_h1 != "heap_two_fedcba9876543210" || sw_h2 != "heap_one_0123456789abcdef")
+      return 181;
+  }
+
+  /* 3. Capacity reuse, self-assignment, overlapping slices, and nullptr safety */
+  {
+    std::string s;
+    s.reserve(64u);
+    const char *buf_ptr = s.data();
+    const std::string src_long("012345678901234567890123456789");
+    size_t news = g_new_count;
+    size_t dels = g_delete_count;
+
+    s = src_long;
+    s = "short_again";
+    s = "longer_cstr_that_fits_in_reserved_64_bytes_easily";
+    s = std::string_view("string_view_assignment_reusing_heap_cap");
+    if (s != "string_view_assignment_reusing_heap_cap" || s.data() != buf_ptr ||
+        g_new_count != news || g_delete_count != dels)
+      return 182;
+
+    /* Self-assignment and overlapping slices in heap mode */
+    s = static_cast<const std::string &>(s);
+    if (s != "string_view_assignment_reusing_heap_cap")
+      return 183;
+    s = s.c_str() + 7;
+    if (s != "view_assignment_reusing_heap_cap")
+      return 184;
+    s = std::string_view(s).substr(5u, 10u);
+    if (s != "assignment")
+      return 185;
+    if (g_new_count != news || g_delete_count != dels)
+      return 186;
+
+    /* nullptr assignment resets to empty without allocation */
+    const char *null_s = nullptr;
+    s = null_s;
+    if (!s.empty() || s.size() != 0u || s.c_str()[0] != '\0' ||
+        g_new_count != news || g_delete_count != dels)
+      return 187;
+
+    /* Self-append in SSO and heap modes */
+    std::string sa("abc");
+    sa.append(sa.c_str(), sa.size());
+    if (sa != "abcabc")
+      return 188;
+    std::string sh("0123456789abcdef");
+    sh.append(sh.c_str() + 4, 8u);
+    if (sh != "0123456789abcdef456789ab")
+      return 189;
+  }
+
+  /* 4. All operator+ overloads: 0 allocs for short, <= 1 alloc for long, nullptr safe */
+  {
+    const std::string s_short("abc");
+    const std::string s_long("0123456789abcdef");
+    const char *null_s = nullptr;
+
+    size_t news = g_new_count;
+    {
+      std::string r1 = s_short + s_short;
+      std::string r2 = s_short + "def";
+      std::string r3 = "xyz" + s_short;
+      std::string r4 = s_short + '!';
+      std::string r5 = s_short + null_s;
+      std::string r6 = null_s + s_short;
+      if (r1 != "abcabc" || r2 != "abcdef" || r3 != "xyzabc" ||
+          r4 != "abc!" || r5 != "abc" || r6 != "abc")
+        return 190;
+    }
+    if (g_new_count != news)
+      return 191;
+
+    news = g_new_count;
+    {
+      std::string r1 = s_long + s_long;
+      if (r1 != "0123456789abcdef0123456789abcdef" || g_new_count != news + 1u)
+        return 192;
+      news = g_new_count;
+      std::string r2 = s_long + "_tail_0123456789";
+      if (r2 != "0123456789abcdef_tail_0123456789" || g_new_count != news + 1u)
+        return 193;
+      news = g_new_count;
+      std::string r3 = "head_0123456789_" + s_long;
+      if (r3 != "head_0123456789_0123456789abcdef" || g_new_count != news + 1u)
+        return 194;
+      news = g_new_count;
+      std::string r4 = s_long + '!';
+      if (r4 != "0123456789abcdef!" || g_new_count != news + 1u)
+        return 195;
+    }
+  }
+
+  /* 5. Integer to_string extremes and zero allocations for 32-bit ints */
+  {
+    size_t news = g_new_count;
+    {
+      std::string t0 = std::to_string(0);
+      std::string tmin = std::to_string(INT_MIN);
+      std::string tmax = std::to_string(INT_MAX);
+      std::string tumax = std::to_string(UINT_MAX);
+      if (t0 != "0" || tmin != "-2147483648" || tmax != "2147483647" || tumax != "4294967295")
+        return 196;
+    }
+    if (g_new_count != news)
+      return 197;
+
+    if (std::to_string(0L) != "0" || std::to_string(-42L) != "-42" ||
+        std::to_string(42UL) != "42")
+      return 198;
+    if (std::to_string(LLONG_MIN) != "-9223372036854775808" ||
+        std::to_string(LLONG_MAX) != "9223372036854775807" ||
+        std::to_string(ULLONG_MAX) != "18446744073709551615")
+      return 199;
+    std::string tf = std::to_string(1.5);
+    if (tf.find("1.5") != 0u)
+      return 200;
+  }
+
+  return 0;
+}
+
 int main() {
   int rc = check_atomic();
   if (rc) return rc;
@@ -824,6 +1056,8 @@ int main() {
   rc = check_probe_before_alloc_and_hash_reuse();
   if (rc) return rc;
   rc = check_batch2_edge_cases();
+  if (rc) return rc;
+  rc = check_string_sso_and_fast_paths();
   if (rc) return rc;
   return 0;
 }
