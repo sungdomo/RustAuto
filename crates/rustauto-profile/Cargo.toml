@@ -7,3 +7,6 @@ description = "Safe #![no_std] Rust bindings for the RustAuto bare-metal LLVM Ra
 
 [lib]
 crate-type = ["rlib"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_arch, values("tricore", "rh850"))'] }

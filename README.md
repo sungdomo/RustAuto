@@ -102,7 +102,7 @@ In CMake projects using `cmake/rh850-rustauto.cmake`, pass `-DRUSTAUTO_ABI=ccrh`
 
 | Check | Status | Coverage |
 | :--- | :---: | :--- |
-| TableGen & Host Workspace | **PASS** | `TriCore.td` / `RH850.td` verification + **498** workspace unit/integration tests (+ 3 doctests) across all 12 workspace crates (`rustauto-targets`, `rustauto-elf`, `rustauto-abi-harness`, `rustauto-qemu-runner`, `rustauto-stack-analyzer`, `rustauto-profile`, `rustauto-bmhd`, `cargo-rustauto-cov`, `cargo-rustauto-new`, `rustauto-cc`, `rustauto-image`, `rustauto-size`; zero external crate deps) |
+| TableGen & Host Workspace | **PASS** | `TriCore.td` / `RH850.td` verification + **498** workspace unit/integration tests (+ 3 doctests) across all 13 workspace crates (`rustauto-targets`, `rustauto-elf`, `rustauto-abi-harness`, `rustauto-qemu-runner`, `rustauto-stack-analyzer`, `rustauto-profile`, `rustauto-bmhd`, `cargo-rustauto-cov`, `cargo-rustauto-new`, `rustauto-cc`, `rustauto-image`, `rustauto-size`, `rustauto-prof`; zero external crate deps) |
 | `llvm-lit` Regression Suite | **85/85 PASS** | Target ABI, interrupt attributes, iLLD ISA encodings (+11 16-bit ops), large-frame BOL subwords/diagnostics, `i64` stack arguments, `-Oz` commutative PHI binop folding, RH850 `LOOP32`/`isr-large-frame`/`dynamic-alloca-align`, loop density (`density-v2.ll`), aligned `R_TRICORE_16SM=5`, and `multilib.yaml` selection |
 | Static Stack & Call-Graph | **PASS** | `make test-stack-analyzer` v2 (disasm fallback, ISR preemption-priority nesting + CSA, JSON `--config`/`--isr`/`stack_overrides`; TriCore `152 B`/`6` CSA, RH850 `160 B`, strict/negative checks) |
 | C/C++17 Differential Torture | **84/84 PASS** | 28 C11/C++17 tests × (`-O0`, `-O2`, `-Oz`) live on QEMU `tc37x` + `tc49x`/`fxu` ELF+DWARF |
@@ -144,7 +144,7 @@ rustauto-up archive 0.4.0 --output rustauto-0.4.0.tar.gz # Export verifiable off
 rustauto-up install rustauto-0.4.0.tar.gz --link       # Verify & install offline bundle into RUSTAUTO_HOME
 ```
 
-See [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) for all nine shipped CLIs (`rustauto-up`, `rustauto-self-test`, `cargo-rustauto-new`, `rustauto-runner`, `cargo-rustauto-cov`, `rustauto-safety-check`, `rustauto-stack-analyzer`, `rustauto-image`, `rustauto-size`) and companion crates (`rustauto-cc`, `rustauto-bmhd`, `rustauto-profile`).
+See [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) for all ten shipped CLIs (`rustauto-up`, `rustauto-self-test`, `cargo-rustauto-new`, `rustauto-runner`, `cargo-rustauto-cov`, `rustauto-safety-check`, `rustauto-stack-analyzer`, `rustauto-image`, `rustauto-size`, `rustauto-prof`) and companion crates (`rustauto-cc`, `rustauto-bmhd`, `rustauto-profile`).
 
 ### 1. Host Verification (Offline)
 
@@ -214,7 +214,7 @@ make hil-u2b24e hil-u2b24e-ext hil-u2b24e-hv
 
 ```text
 RustAuto/
-├── Cargo.toml                  # Offline host workspace (12 host crates + 4 excluded target crates)
+├── Cargo.toml                  # Offline host workspace (13 host crates + 4 excluded target crates)
 ├── Makefile                    # Entry-point Makefile (includes mk/*.mk fragments)
 ├── mk/
 │   ├── common.mk               # Shared toolchain variables, target lists, Make macros & BSP startup
@@ -244,6 +244,7 @@ RustAuto/
 │   ├── rustauto-bmhd/          # Zero-dep no_std AURIX TC3xx/TC4xx UCB BMHD CRC32 & RH850/U2x Option Bytes (`Rh850OptionBytes`) generator
 │   ├── rustauto-image/         # Zero-dep ECU flash image CLI/lib (HEX, SREC, BIN, gap fill, CRC32)
 │   ├── rustauto-size/          # Zero-dep per-region Flash/RAM reporter & CI budget gate CLI
+│   ├── rustauto-prof/          # Zero-dep offline WCET profiler, Chrome Trace & flamegraph CLI
 │   ├── cargo-rustauto-cov/     # Zero-dep Cargo MC/DC instrumentation & reporting CLI
 │   ├── cargo-rustauto-new/     # Zero-dep offline project scaffolding CLI for TriCore & RH850
 │   ├── rustauto-cc/            # Build-script crate for C/C++ compilation, llvm-ar & bindgen FFI
@@ -288,15 +289,17 @@ RustAuto/
 | Category | Document | Description |
 | :--- | :--- | :--- |
 | Architecture | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Compiler pipeline, direct ELF32/DWARF emission & LLD design |
-| CLI Reference | [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) | Shipped host CLIs (`rustauto-up`, `rustauto-self-test`, `cargo-rustauto-new`, `rustauto-runner`, `cargo-rustauto-cov`, `rustauto-safety-check`, `rustauto-stack-analyzer`), `scripts/clang-tidy-report.py`, & companion crates (`rustauto-cc`, `rustauto-bmhd`, `rustauto-profile`) |
-| IDE & Linting | [docs/IDE_SETUP.md](docs/IDE_SETUP.md) | VS Code (`rust-analyzer`, `clangd`), `rust-src`, formatting & automotive safety Clippy presets |
+| CLI Reference | [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) | Shipped host CLIs (`rustauto-up`, `rustauto-self-test`, `cargo-rustauto-new`, `rustauto-runner`, `rustauto-image`, `rustauto-size`, `rustauto-prof`, `cargo-rustauto-cov`, `rustauto-safety-check`, `rustauto-stack-analyzer`), helper scripts (`run-qkit.py`, `rlink-to-ld.py`, `lsl-to-ld.py`, `clang-tidy-report.py`, `cargo-stack-check.sh`, `verify-tricore-flash-elf.py`), & companion crates (`rustauto-cc`, `rustauto-bmhd`, `rustauto-profile`) |
+| IDE & Linting | [docs/IDE_SETUP.md](docs/IDE_SETUP.md) | VS Code (`rust-analyzer`, `clangd`), `rust-src`, formatting, automotive safety Clippy presets & vendor debugger setup (TRACE32, GDB, UDE, winIDEA, Renesas CS+, e2 studio) |
 | Roadmap | [docs/ROADMAP.md](docs/ROADMAP.md) | Engineering milestones and qualification roadmap |
 | TriCore ABI | [docs/abi/TRICORE_EABI.md](docs/abi/TRICORE_EABI.md) | Split register file, CSA, EABI, DWARF & atomics |
 | RH850 ABI | [docs/abi/RH850_ABI.md](docs/abi/RH850_ABI.md) | ELF-EABI (default) & opt-in native CC-RH (`-mabi=ccrh`) ABI, direct `lld` interop, G3M/G4MH |
 | ABI Interop | [qualification/ABI_INTEROP.md](qualification/ABI_INTEROP.md) | Verified 3-way TriCore vendor interop & RH850 CC-RH vs ELF-EABI matrix |
 | Qualification | [qualification/TCL_PLAN.md](qualification/TCL_PLAN.md) | ISO 26262-8 Clause 11 qualification plan |
+| Tool Classification | [qualification/TOOL_CLASSIFICATION.md](qualification/TOOL_CLASSIFICATION.md) | ISO 26262-8 Clause 11/12 v1 qualified scope freeze, TI/TD/TCL matrix & I3 checklist |
 | Qualification Report | [qualification/QUALIFICATION_REPORT.md](qualification/QUALIFICATION_REPORT.md) | Consolidated `v0.4.0` ISO 26262-8 evidence summary & RH850 blocker status |
 | Safety Manual | [qualification/SAFETY_MANUAL.md](qualification/SAFETY_MANUAL.md) | Mandatory flags, constraints & TC4D9XP silicon summary |
 | Traceability | [qualification/TRACEABILITY_MATRIX.md](qualification/TRACEABILITY_MATRIX.md) | Requirements-to-verification traceability matrix |
+| Upstream Errata | [qualification/UPSTREAM_ERRATA.md](qualification/UPSTREAM_ERRATA.md) | Baseline Safety Impact Analysis (SIA) triage ledger for `rustc 1.101.0` & `llvmorg-22.1.8` |
 | Known Bugs | [qualification/KNOWN_BUGS.md](qualification/KNOWN_BUGS.md) | Errata, mitigations & open hardware-pending items |
 | Benchmarks | [qualification/BENCHMARKS.md](qualification/BENCHMARKS.md) | Live TC4D9XP vs AURIX GCC 11.3.1 & G4MH size vs Renesas CC-RH V2.08.00 |

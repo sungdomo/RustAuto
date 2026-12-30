@@ -1,0 +1,968 @@
+use rustauto_elf::{STT_FUNC, parse_elf32, parse_elf32_sections, parse_elf32_symbols};
+use rustauto_targets::json::{JsonValue, escape_json_string, parse_json};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+/// 4-byte magic prefix for RustAuto binary timing trace streams (`"RAPR"`).
+pub const TRACE_MAGIC: [u8; 4] = *b"RAPR";
+
+/// Supported binary timing trace format version (`1`).
+pub const TRACE_VERSION: u16 = 1;
+
+/// Fixed byte size of the `RAPR` v1 header (`32` bytes).
+pub const TRACE_HEADER_SIZE: usize = 32;
+
+/// Fixed byte size of each `RAPR` v1 span record (`40` bytes).
+pub const SPAN_RECORD_SIZE: usize = 40;
+
+/// Header flag bit 0: trace contains non-zero instruction counts.
+pub const HEADER_FLAG_HAS_INSTRUCTIONS: u16 = 1 << 0;
+
+/// Header flag bit 1: at least one span flagged a PMU overflow.
+pub const HEADER_FLAG_OVERFLOW_SEEN: u16 = 1 << 1;
+
+/// Span flag bit 0: PMU counter overflowed during this span.
+pub const SPAN_FLAG_OVERFLOW: u16 = 1 << 0;
+
+/// Architecture encoded in the binary trace header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraceArch {
+    Unknown,
+    TriCore,
+    Rh850,
+}
+
+impl TraceArch {
+    pub fn from_u32(val: u32) -> Self {
+        match val {
+            1 => Self::TriCore,
+            2 => Self::Rh850,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::TriCore => "tricore",
+            Self::Rh850 => "rh850",
+        }
+    }
+}
+
+/// Parsed `RAPR` v1 trace stream header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceHeader {
+    pub version: u16,
+    pub flags: u16,
+    pub arch: TraceArch,
+    pub cpu_hz: u32,
+    pub record_count: u32,
+    pub dropped_count: u32,
+    pub record_size: u32,
+}
+
+/// Parsed timing span record from a `RAPR` v1 binary dump.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpanEvent {
+    pub func_addr: u32,
+    pub caller_addr: u32,
+    pub start_cycles: u64,
+    pub end_cycles: u64,
+    pub instructions: u64,
+    pub core_id: u16,
+    pub depth: u16,
+    pub flags: u16,
+}
+
+impl SpanEvent {
+    pub fn duration_cycles(&self) -> u64 {
+        self.end_cycles.saturating_sub(self.start_cycles)
+    }
+
+    pub fn overflowed(&self) -> bool {
+        (self.flags & SPAN_FLAG_OVERFLOW) != 0
+    }
+}
+
+/// Parsed binary timing trace containing header metadata and all span records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedTrace {
+    pub header: TraceHeader,
+    pub spans: Vec<SpanEvent>,
+}
+
+/// Parse a `RAPR` v1 binary timing trace buffer.
+pub fn parse_trace(bytes: &[u8]) -> Result<ParsedTrace, String> {
+    if bytes.len() < TRACE_HEADER_SIZE {
+        return Err(format!(
+            "trace buffer too small: {} bytes (minimum {TRACE_HEADER_SIZE})",
+            bytes.len()
+        ));
+    }
+    if bytes[0..4] != TRACE_MAGIC {
+        return Err("invalid trace magic bytes (expected 'RAPR')".to_string());
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if version != TRACE_VERSION {
+        return Err(format!(
+            "unsupported trace format version {version} (expected {TRACE_VERSION})"
+        ));
+    }
+    let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let arch = TraceArch::from_u32(u32::from_le_bytes([
+        bytes[8], bytes[9], bytes[10], bytes[11],
+    ]));
+    let cpu_hz = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let record_count = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let dropped_count = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    let record_size = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+
+    if (record_size as usize) != SPAN_RECORD_SIZE {
+        return Err(format!(
+            "unsupported span record size {record_size} (expected {SPAN_RECORD_SIZE})"
+        ));
+    }
+
+    let expected_len = (record_count as usize)
+        .checked_mul(SPAN_RECORD_SIZE)
+        .and_then(|n| n.checked_add(TRACE_HEADER_SIZE))
+        .ok_or_else(|| "trace record_count overflow".to_string())?;
+    if bytes.len() < expected_len {
+        return Err(format!(
+            "truncated trace: header declares {record_count} records ({expected_len} bytes), got {} bytes",
+            bytes.len()
+        ));
+    }
+
+    let mut spans = Vec::with_capacity(record_count as usize);
+    for i in 0..(record_count as usize) {
+        let off = TRACE_HEADER_SIZE + i * SPAN_RECORD_SIZE;
+        let rec = &bytes[off..off + SPAN_RECORD_SIZE];
+        spans.push(SpanEvent {
+            func_addr: u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]),
+            caller_addr: u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]),
+            start_cycles: u64::from_le_bytes([
+                rec[8], rec[9], rec[10], rec[11], rec[12], rec[13], rec[14], rec[15],
+            ]),
+            end_cycles: u64::from_le_bytes([
+                rec[16], rec[17], rec[18], rec[19], rec[20], rec[21], rec[22], rec[23],
+            ]),
+            instructions: u64::from_le_bytes([
+                rec[24], rec[25], rec[26], rec[27], rec[28], rec[29], rec[30], rec[31],
+            ]),
+            core_id: u16::from_le_bytes([rec[32], rec[33]]),
+            depth: u16::from_le_bytes([rec[34], rec[35]]),
+            flags: u16::from_le_bytes([rec[36], rec[37]]),
+        });
+    }
+
+    Ok(ParsedTrace {
+        header: TraceHeader {
+            version,
+            flags,
+            arch,
+            cpu_hz,
+            record_count,
+            dropped_count,
+            record_size,
+        },
+        spans,
+    })
+}
+
+/// Offline ELF32 symbol table index for resolving function addresses to names.
+#[derive(Debug, Clone, Default)]
+pub struct SymbolResolver {
+    exact: BTreeMap<u32, String>,
+    ranges: Vec<(u32, u32, String)>,
+}
+
+impl SymbolResolver {
+    /// Build a [`SymbolResolver`] from an ELF32 binary's `.symtab` section.
+    pub fn from_elf32(bytes: &[u8]) -> Result<Self, String> {
+        let (hdr, _) = parse_elf32(bytes)?;
+        let sections = parse_elf32_sections(bytes, &hdr)?;
+        let syms = parse_elf32_symbols(bytes, &sections)?;
+
+        let mut exact = BTreeMap::new();
+        let mut ranges = Vec::new();
+
+        // First pass: prefer STT_FUNC symbols.
+        for sym in &syms {
+            if sym.name.is_empty() || sym.st_shndx == 0 {
+                continue;
+            }
+            if sym.st_type() == STT_FUNC {
+                exact
+                    .entry(sym.st_value)
+                    .or_insert_with(|| sym.name.clone());
+                if sym.st_size > 0 {
+                    let end = sym.st_value.saturating_add(sym.st_size);
+                    ranges.push((sym.st_value, end, sym.name.clone()));
+                }
+            }
+        }
+
+        // Second pass: fall back to non-FUNC named symbols for exact matches.
+        for sym in &syms {
+            if sym.name.is_empty() || sym.st_shndx == 0 || sym.st_type() == STT_FUNC {
+                continue;
+            }
+            exact
+                .entry(sym.st_value)
+                .or_insert_with(|| sym.name.clone());
+        }
+
+        ranges.sort_by_key(|(start, end, _)| (*start, *end));
+        Ok(Self { exact, ranges })
+    }
+
+    /// Resolve a 32-bit function address to its symbol name, or `"0x<addr:08x>"` if unknown.
+    pub fn resolve(&self, addr: u32) -> String {
+        if let Some(name) = self.exact.get(&addr) {
+            return name.clone();
+        }
+        for (start, end, name) in &self.ranges {
+            if addr >= *start && addr < *end {
+                return name.clone();
+            }
+        }
+        format!("0x{addr:08x}")
+    }
+}
+
+/// Sort order for per-function summary tables and JSON reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortKey {
+    Max,
+    Mean,
+    P99,
+    Total,
+    Calls,
+    Name,
+}
+
+impl SortKey {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "max" | "wcet" => Ok(Self::Max),
+            "mean" | "avg" => Ok(Self::Mean),
+            "p99" => Ok(Self::P99),
+            "total" => Ok(Self::Total),
+            "calls" => Ok(Self::Calls),
+            "name" => Ok(Self::Name),
+            other => Err(format!(
+                "invalid --sort '{other}' (expected max, mean, p99, total, calls, or name)"
+            )),
+        }
+    }
+}
+
+/// Aggregated execution-time statistics for a single profiled function.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionStats {
+    pub name: String,
+    pub address: u32,
+    pub calls: u64,
+    pub total_cycles: u64,
+    pub min_cycles: u64,
+    pub mean_cycles: f64,
+    pub p99_cycles: u64,
+    pub max_cycles: u64,
+    pub total_instructions: u64,
+    pub ipc: Option<f64>,
+    pub overflow_count: u64,
+}
+
+/// Complete offline profiling report.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProfileReport {
+    pub arch: TraceArch,
+    pub cpu_hz: u32,
+    pub total_spans: u64,
+    pub dropped_spans: u32,
+    pub overflow_spans: u64,
+    pub functions: Vec<FunctionStats>,
+    pub budget: Option<BudgetResult>,
+}
+
+/// Optional WCET budget configuration parsed from JSON (`--budget <FILE>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetConfig {
+    pub functions: BTreeMap<String, u64>,
+    pub max_dropped: Option<u32>,
+    pub fail_on_overflow: bool,
+}
+
+/// A single budget threshold violation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetViolation {
+    pub target: String,
+    pub kind: String,
+    pub limit: u64,
+    pub observed: u64,
+}
+
+/// Outcome of evaluating a [`BudgetConfig`] against a [`ProfileReport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetResult {
+    pub passed: bool,
+    pub checked_functions: usize,
+    pub violations: Vec<BudgetViolation>,
+}
+
+/// Compute per-function call count, min, mean, p99, max WCET, and IPC statistics.
+pub fn analyze_trace(
+    trace: &ParsedTrace,
+    resolver: Option<&SymbolResolver>,
+    sort: SortKey,
+) -> ProfileReport {
+    struct Acc {
+        address: u32,
+        durations: Vec<u64>,
+        total_cycles: u64,
+        total_instructions: u64,
+        overflow_count: u64,
+    }
+
+    let mut groups: BTreeMap<String, Acc> = BTreeMap::new();
+    let mut overflow_spans = 0u64;
+
+    for span in &trace.spans {
+        let name = match resolver {
+            Some(r) => r.resolve(span.func_addr),
+            None => format!("0x{:08x}", span.func_addr),
+        };
+        if span.overflowed() {
+            overflow_spans += 1;
+        }
+        let dur = span.duration_cycles();
+        let entry = groups.entry(name).or_insert_with(|| Acc {
+            address: span.func_addr,
+            durations: Vec::new(),
+            total_cycles: 0,
+            total_instructions: 0,
+            overflow_count: 0,
+        });
+        entry.durations.push(dur);
+        entry.total_cycles = entry.total_cycles.saturating_add(dur);
+        entry.total_instructions = entry.total_instructions.saturating_add(span.instructions);
+        if span.overflowed() {
+            entry.overflow_count += 1;
+        }
+    }
+
+    let mut functions: Vec<FunctionStats> = groups
+        .into_iter()
+        .map(|(name, mut acc)| {
+            acc.durations.sort_unstable();
+            let calls = acc.durations.len() as u64;
+            let min_cycles = *acc.durations.first().unwrap_or(&0);
+            let max_cycles = *acc.durations.last().unwrap_or(&0);
+            let mean_cycles = if calls > 0 {
+                acc.total_cycles as f64 / calls as f64
+            } else {
+                0.0
+            };
+            let p99_cycles = compute_percentile(&acc.durations, 99);
+            let ipc = if acc.total_instructions > 0 && acc.total_cycles > 0 {
+                Some(acc.total_instructions as f64 / acc.total_cycles as f64)
+            } else {
+                None
+            };
+            FunctionStats {
+                name,
+                address: acc.address,
+                calls,
+                total_cycles: acc.total_cycles,
+                min_cycles,
+                mean_cycles,
+                p99_cycles,
+                max_cycles,
+                total_instructions: acc.total_instructions,
+                ipc,
+                overflow_count: acc.overflow_count,
+            }
+        })
+        .collect();
+
+    functions.sort_by(|a, b| match sort {
+        SortKey::Max => b
+            .max_cycles
+            .cmp(&a.max_cycles)
+            .then_with(|| a.name.cmp(&b.name)),
+        SortKey::Mean => b
+            .mean_cycles
+            .total_cmp(&a.mean_cycles)
+            .then_with(|| a.name.cmp(&b.name)),
+        SortKey::P99 => b
+            .p99_cycles
+            .cmp(&a.p99_cycles)
+            .then_with(|| a.name.cmp(&b.name)),
+        SortKey::Total => b
+            .total_cycles
+            .cmp(&a.total_cycles)
+            .then_with(|| a.name.cmp(&b.name)),
+        SortKey::Calls => b.calls.cmp(&a.calls).then_with(|| a.name.cmp(&b.name)),
+        SortKey::Name => a.name.cmp(&b.name),
+    });
+
+    ProfileReport {
+        arch: trace.header.arch,
+        cpu_hz: trace.header.cpu_hz,
+        total_spans: trace.spans.len() as u64,
+        dropped_spans: trace.header.dropped_count,
+        overflow_spans,
+        functions,
+        budget: None,
+    }
+}
+
+fn compute_percentile(sorted: &[u64], pct: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let n = sorted.len();
+    // Nearest-rank percentile: ceil(pct / 100 * n) - 1, using exact integer arithmetic.
+    let idx = (pct * n).div_ceil(100).saturating_sub(1).min(n - 1);
+    sorted[idx]
+}
+
+/// Parse a WCET budget JSON file.
+///
+/// Accepts either:
+/// - Structured object: `{"functions": {"fn_a": 1000}, "max_dropped": 0, "fail_on_overflow": true}`
+/// - Flat map shorthand: `{"fn_a": 1000, "fn_b": 2500}`
+pub fn parse_budget_json(input: &str) -> Result<BudgetConfig, String> {
+    let root = parse_json(input)?;
+    let JsonValue::Object(obj) = root else {
+        return Err("budget JSON root must be an object".to_string());
+    };
+
+    let is_structured = obj.contains_key("functions")
+        || obj.contains_key("max_cycles")
+        || obj.contains_key("max_dropped")
+        || obj.contains_key("fail_on_overflow");
+
+    let mut functions = BTreeMap::new();
+    let mut max_dropped = None;
+    let mut fail_on_overflow = false;
+
+    if is_structured {
+        for (k, v) in &obj {
+            match k.as_str() {
+                "functions" | "max_cycles" => {
+                    let JsonValue::Object(map) = v else {
+                        return Err(format!("budget key '{k}' must be an object"));
+                    };
+                    for (fn_name, limit_val) in map {
+                        let Some(limit) = limit_val.as_u64() else {
+                            return Err(format!(
+                                "budget for function '{fn_name}' must be a non-negative integer"
+                            ));
+                        };
+                        functions.insert(fn_name.clone(), limit);
+                    }
+                }
+                "max_dropped" => match v {
+                    JsonValue::Null => max_dropped = None,
+                    _ => {
+                        let Some(n) = v.as_u64() else {
+                            return Err(
+                                "budget 'max_dropped' must be a non-negative integer".into()
+                            );
+                        };
+                        let n_u32 = u32::try_from(n)
+                            .map_err(|_| "budget 'max_dropped' exceeds u32::MAX".to_string())?;
+                        max_dropped = Some(n_u32);
+                    }
+                },
+                "fail_on_overflow" => {
+                    let JsonValue::Bool(b) = v else {
+                        return Err("budget 'fail_on_overflow' must be a boolean".to_string());
+                    };
+                    fail_on_overflow = *b;
+                }
+                other => {
+                    return Err(format!(
+                        "unknown top-level key '{other}' in structured budget JSON"
+                    ));
+                }
+            }
+        }
+    } else {
+        for (fn_name, limit_val) in &obj {
+            let Some(limit) = limit_val.as_u64() else {
+                return Err(format!(
+                    "budget for function '{fn_name}' must be a non-negative integer"
+                ));
+            };
+            functions.insert(fn_name.clone(), limit);
+        }
+    }
+
+    Ok(BudgetConfig {
+        functions,
+        max_dropped,
+        fail_on_overflow,
+    })
+}
+
+/// Evaluate `budget` against `report`, returning all deterministic violations.
+pub fn evaluate_budget(report: &ProfileReport, budget: &BudgetConfig) -> BudgetResult {
+    let mut violations = Vec::new();
+    let by_name: BTreeMap<&str, &FunctionStats> = report
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f))
+        .collect();
+
+    for (fn_name, &limit) in &budget.functions {
+        if let Some(stats) = by_name.get(fn_name.as_str())
+            && stats.max_cycles > limit
+        {
+            violations.push(BudgetViolation {
+                target: fn_name.clone(),
+                kind: "max_cycles".to_string(),
+                limit,
+                observed: stats.max_cycles,
+            });
+        }
+    }
+
+    if let Some(max_dropped) = budget.max_dropped
+        && report.dropped_spans > max_dropped
+    {
+        violations.push(BudgetViolation {
+            target: "<trace>".to_string(),
+            kind: "max_dropped".to_string(),
+            limit: u64::from(max_dropped),
+            observed: u64::from(report.dropped_spans),
+        });
+    }
+
+    if budget.fail_on_overflow && report.overflow_spans > 0 {
+        violations.push(BudgetViolation {
+            target: "<trace>".to_string(),
+            kind: "overflow_spans".to_string(),
+            limit: 0,
+            observed: report.overflow_spans,
+        });
+    }
+
+    BudgetResult {
+        passed: violations.is_empty(),
+        checked_functions: budget.functions.len(),
+        violations,
+    }
+}
+
+/// Format a human-readable WCET summary table.
+pub fn format_table(report: &ProfileReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "RustAuto Execution Profile Summary (arch={}, cpu_hz={}, spans={}, dropped={}, overflow={})",
+        report.arch.as_str(),
+        report.cpu_hz,
+        report.total_spans,
+        report.dropped_spans,
+        report.overflow_spans
+    );
+    let _ = writeln!(
+        out,
+        "{:<28} {:>6} {:>10} {:>10} {:>10} {:>10} {:>12} {:>6}",
+        "Function", "Calls", "Min(cyc)", "Mean(cyc)", "P99(cyc)", "Max(WCET)", "Total(cyc)", "IPC"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(100));
+
+    for f in &report.functions {
+        let ipc_str = match f.ipc {
+            Some(v) => format!("{v:.2}"),
+            None => "-".to_string(),
+        };
+        let _ = writeln!(
+            out,
+            "{:<28} {:>6} {:>10} {:>10.1} {:>10} {:>10} {:>12} {:>6}",
+            f.name,
+            f.calls,
+            f.min_cycles,
+            f.mean_cycles,
+            f.p99_cycles,
+            f.max_cycles,
+            f.total_cycles,
+            ipc_str
+        );
+    }
+
+    if let Some(budget) = &report.budget {
+        let _ = writeln!(out);
+        if budget.passed {
+            let _ = writeln!(
+                out,
+                "Budget check: PASS ({} budgeted function(s))",
+                budget.checked_functions
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "Budget check: FAIL ({} violation(s))",
+                budget.violations.len()
+            );
+            for v in &budget.violations {
+                let _ = writeln!(
+                    out,
+                    "  - {} ({}): observed {} > limit {}",
+                    v.target, v.kind, v.observed, v.limit
+                );
+            }
+        }
+    }
+
+    out
+}
+
+/// Format a deterministic machine-readable JSON summary report.
+pub fn format_json(report: &ProfileReport) -> String {
+    let mut out = String::new();
+    out.push_str("{\n");
+    let _ = writeln!(out, "  \"arch\": \"{}\",", report.arch.as_str());
+    let _ = writeln!(out, "  \"cpu_hz\": {},", report.cpu_hz);
+    let _ = writeln!(out, "  \"total_spans\": {},", report.total_spans);
+    let _ = writeln!(out, "  \"dropped_spans\": {},", report.dropped_spans);
+    let _ = writeln!(out, "  \"overflow_spans\": {},", report.overflow_spans);
+    out.push_str("  \"functions\": [\n");
+    for (idx, f) in report.functions.iter().enumerate() {
+        let comma = if idx + 1 < report.functions.len() {
+            ","
+        } else {
+            ""
+        };
+        let ipc_json = match f.ipc {
+            Some(v) => format!("{v:.4}"),
+            None => "null".to_string(),
+        };
+        let _ = writeln!(
+            out,
+            "    {{\"name\": {}, \"address\": \"0x{:08x}\", \"calls\": {}, \"min_cycles\": {}, \"mean_cycles\": {:.2}, \"p99_cycles\": {}, \"max_cycles\": {}, \"total_cycles\": {}, \"total_instructions\": {}, \"ipc\": {}, \"overflow_count\": {}}}{}",
+            escape_json_string(&f.name),
+            f.address,
+            f.calls,
+            f.min_cycles,
+            f.mean_cycles,
+            f.p99_cycles,
+            f.max_cycles,
+            f.total_cycles,
+            f.total_instructions,
+            ipc_json,
+            f.overflow_count,
+            comma
+        );
+    }
+    if let Some(budget) = &report.budget {
+        out.push_str("  ],\n");
+        out.push_str("  \"budget_check\": {\n");
+        let _ = writeln!(out, "    \"passed\": {},", budget.passed);
+        let _ = writeln!(
+            out,
+            "    \"checked_functions\": {},",
+            budget.checked_functions
+        );
+        out.push_str("    \"violations\": [\n");
+        for (idx, v) in budget.violations.iter().enumerate() {
+            let comma = if idx + 1 < budget.violations.len() {
+                ","
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "      {{\"target\": {}, \"kind\": {}, \"limit\": {}, \"observed\": {}}}{}",
+                escape_json_string(&v.target),
+                escape_json_string(&v.kind),
+                v.limit,
+                v.observed,
+                comma
+            );
+        }
+        out.push_str("    ]\n");
+        out.push_str("  }\n");
+    } else {
+        out.push_str("  ]\n");
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// Export spans as Chrome Trace Event JSON compatible with Perfetto and `chrome://tracing`.
+pub fn format_chrome_trace(
+    trace: &ParsedTrace,
+    resolver: Option<&SymbolResolver>,
+    cpu_hz_override: Option<u32>,
+) -> String {
+    let cpu_hz = cpu_hz_override.unwrap_or(trace.header.cpu_hz);
+    let mut ordered = trace.spans.clone();
+    ordered.sort_by_key(|s| (s.start_cycles, s.depth, s.core_id, s.func_addr));
+
+    let cycles_to_us = |cycles: u64| -> f64 {
+        if cpu_hz > 0 {
+            (cycles as f64) * 1_000_000.0 / (cpu_hz as f64)
+        } else {
+            cycles as f64
+        }
+    };
+
+    let mut out = String::new();
+    out.push_str("{\n");
+    out.push_str("  \"displayTimeUnit\": \"ns\",\n");
+    let _ = writeln!(
+        out,
+        "  \"metadata\": {{\"arch\": \"{}\", \"cpu_hz\": {}, \"dropped_spans\": {}}},\n  \"traceEvents\": [",
+        trace.header.arch.as_str(),
+        cpu_hz,
+        trace.header.dropped_count
+    );
+
+    for (idx, span) in ordered.iter().enumerate() {
+        let comma = if idx + 1 < ordered.len() { "," } else { "" };
+        let name = match resolver {
+            Some(r) => r.resolve(span.func_addr),
+            None => format!("0x{:08x}", span.func_addr),
+        };
+        let dur_cyc = span.duration_cycles();
+        let ts_us = cycles_to_us(span.start_cycles);
+        let dur_us = cycles_to_us(dur_cyc);
+        let _ = writeln!(
+            out,
+            "    {{\"name\": {}, \"cat\": \"function\", \"ph\": \"X\", \"ts\": {:.3}, \"dur\": {:.3}, \"pid\": 1, \"tid\": {}, \"args\": {{\"addr\": \"0x{:08x}\", \"cycles\": {}, \"instructions\": {}, \"depth\": {}, \"overflow\": {}}}}}{}",
+            escape_json_string(&name),
+            ts_us,
+            dur_us,
+            span.core_id,
+            span.func_addr,
+            dur_cyc,
+            span.instructions,
+            span.depth,
+            span.overflowed(),
+            comma
+        );
+    }
+
+    out.push_str("  ]\n");
+    out.push_str("}\n");
+    out
+}
+
+/// Export nested call stacks in Brendan Gregg folded-stack format (`root;child;leaf <self_cycles>`).
+pub fn format_folded_stacks(trace: &ParsedTrace, resolver: Option<&SymbolResolver>) -> String {
+    let mut by_core: BTreeMap<u16, Vec<SpanEvent>> = BTreeMap::new();
+    for &span in &trace.spans {
+        by_core.entry(span.core_id).or_default().push(span);
+    }
+
+    let mut folded: BTreeMap<String, u64> = BTreeMap::new();
+
+    struct ActiveFrame {
+        name: String,
+        end_cycles: u64,
+        depth: u16,
+        self_cycles: u64,
+    }
+
+    let pop_frame = |stack: &mut Vec<ActiveFrame>, folded: &mut BTreeMap<String, u64>| {
+        if let Some(frame) = stack.pop() {
+            let mut key = String::new();
+            for ancestor in stack.iter() {
+                key.push_str(&ancestor.name);
+                key.push(';');
+            }
+            key.push_str(&frame.name);
+            *folded.entry(key).or_insert(0) += frame.self_cycles;
+        }
+    };
+
+    for spans in by_core.values_mut() {
+        spans.sort_by_key(|s| (s.start_cycles, s.depth, std::cmp::Reverse(s.end_cycles)));
+        let mut stack: Vec<ActiveFrame> = Vec::new();
+
+        for span in spans.iter() {
+            while let Some(top) = stack.last() {
+                if top.end_cycles <= span.start_cycles || top.depth >= span.depth {
+                    pop_frame(&mut stack, &mut folded);
+                } else {
+                    break;
+                }
+            }
+
+            let dur = span.duration_cycles();
+            if let Some(parent) = stack.last_mut() {
+                parent.self_cycles = parent.self_cycles.saturating_sub(dur);
+            }
+
+            let name = match resolver {
+                Some(r) => r.resolve(span.func_addr),
+                None => format!("0x{:08x}", span.func_addr),
+            };
+            stack.push(ActiveFrame {
+                name,
+                end_cycles: span.end_cycles,
+                depth: span.depth,
+                self_cycles: dur,
+            });
+        }
+
+        while !stack.is_empty() {
+            pop_frame(&mut stack, &mut folded);
+        }
+    }
+
+    let mut out = String::new();
+    for (stack_key, cycles) in folded {
+        if cycles > 0 {
+            let _ = writeln!(out, "{stack_key} {cycles}");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustauto_elf::test_support::Elf32Builder;
+    use rustauto_elf::{EM_TRICORE, ET_EXEC, SHF_EXECINSTR};
+    use rustauto_profile::timing::{CycleSource, SpanRingBuffer, TraceArch as TargetArch};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestClock {
+        cycles: AtomicU64,
+        insns: AtomicU64,
+    }
+
+    impl TestClock {
+        const fn new() -> Self {
+            Self {
+                cycles: AtomicU64::new(0),
+                insns: AtomicU64::new(0),
+            }
+        }
+        fn advance(&self, dc: u64, di: u64) {
+            self.cycles.fetch_add(dc, Ordering::Relaxed);
+            self.insns.fetch_add(di, Ordering::Relaxed);
+        }
+    }
+
+    impl CycleSource for TestClock {
+        fn read_cycles(&self) -> u64 {
+            self.cycles.load(Ordering::Relaxed)
+        }
+        fn read_instructions(&self) -> u64 {
+            self.insns.load(Ordering::Relaxed)
+        }
+    }
+
+    fn build_sample_elf() -> Vec<u8> {
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        let text = b.add_text(0x8000_0000, SHF_EXECINSTR, &[0u8; 0x300]);
+        b.add_func_symbol("control_loop", 0x8000_0100, 0x80, text)
+            .add_func_symbol("pid_step", 0x8000_0200, 0x40, text);
+        b.build()
+    }
+
+    fn build_sample_trace() -> Vec<u8> {
+        let ring: SpanRingBuffer<16> = SpanRingBuffer::new(TargetArch::TriCore, 300_000_000);
+        let clk = TestClock::new();
+        clk.advance(1000, 0);
+
+        for iter in 0..3u64 {
+            let _outer = ring.enter_span(0x8000_0100, &clk);
+            clk.advance(100, 80);
+            {
+                let _inner = ring.enter_span(0x8000_0200, &clk);
+                clk.advance(200 + iter * 100, 180 + iter * 90);
+            }
+            clk.advance(50, 40);
+        }
+
+        let mut scratch = [0u8; 32];
+        let mut bytes = Vec::new();
+        ring.stream_chunks(&mut scratch, |chunk| -> Result<(), ()> {
+            bytes.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn parses_trace_resolves_symbols_and_computes_wcet_chrome_and_folded() {
+        let elf = build_sample_elf();
+        let resolver = SymbolResolver::from_elf32(&elf).unwrap();
+        let raw = build_sample_trace();
+        let parsed = parse_trace(&raw).unwrap();
+
+        assert_eq!(parsed.header.arch, TraceArch::TriCore);
+        assert_eq!(parsed.header.cpu_hz, 300_000_000);
+        assert_eq!(parsed.spans.len(), 6);
+
+        let report = analyze_trace(&parsed, Some(&resolver), SortKey::Max);
+        assert_eq!(report.functions.len(), 2);
+        assert_eq!(report.functions[0].name, "control_loop");
+        assert_eq!(report.functions[0].calls, 3);
+        assert_eq!(report.functions[0].min_cycles, 350);
+        assert_eq!(report.functions[0].max_cycles, 550);
+        assert_eq!(report.functions[0].p99_cycles, 550);
+
+        assert_eq!(report.functions[1].name, "pid_step");
+        assert_eq!(report.functions[1].min_cycles, 200);
+        assert_eq!(report.functions[1].max_cycles, 400);
+
+        // Verify JSON summary is valid JSON.
+        let json_str = format_json(&report);
+        let parsed_json = parse_json(&json_str).unwrap();
+        assert!(matches!(parsed_json, JsonValue::Object(_)));
+
+        // Verify Chrome Trace JSON is valid JSON with 6 traceEvents.
+        let chrome_str = format_chrome_trace(&parsed, Some(&resolver), None);
+        let chrome_json = parse_json(&chrome_str).unwrap();
+        let JsonValue::Object(obj) = chrome_json else {
+            panic!("expected Chrome Trace root object");
+        };
+        let Some(JsonValue::Array(events)) = obj.get("traceEvents") else {
+            panic!("expected traceEvents array");
+        };
+        assert_eq!(events.len(), 6);
+
+        // Verify folded stacks attribute self-cycles accurately:
+        // control_loop self = 3 * (100 + 50) = 450
+        // control_loop;pid_step self = 200 + 300 + 400 = 900
+        let folded = format_folded_stacks(&parsed, Some(&resolver));
+        assert!(folded.contains("control_loop 450\n"), "{folded}");
+        assert!(folded.contains("control_loop;pid_step 900\n"), "{folded}");
+    }
+
+    #[test]
+    fn budget_evaluation_detects_violations_and_passes_within_limits() {
+        let elf = build_sample_elf();
+        let resolver = SymbolResolver::from_elf32(&elf).unwrap();
+        let parsed = parse_trace(&build_sample_trace()).unwrap();
+        let report = analyze_trace(&parsed, Some(&resolver), SortKey::Max);
+
+        let ok_budget = parse_budget_json(r#"{"control_loop": 600, "pid_step": 400}"#).unwrap();
+        let res_ok = evaluate_budget(&report, &ok_budget);
+        assert!(res_ok.passed);
+        assert!(res_ok.violations.is_empty());
+
+        let fail_budget = parse_budget_json(
+            r#"{"functions": {"control_loop": 500, "pid_step": 350}, "max_dropped": 0}"#,
+        )
+        .unwrap();
+        let res_fail = evaluate_budget(&report, &fail_budget);
+        assert!(!res_fail.passed);
+        assert_eq!(res_fail.violations.len(), 2);
+        assert_eq!(res_fail.violations[0].target, "control_loop");
+        assert_eq!(res_fail.violations[0].observed, 550);
+        assert_eq!(res_fail.violations[1].target, "pid_step");
+        assert_eq!(res_fail.violations[1].observed, 400);
+    }
+}

@@ -73,6 +73,7 @@ SAFETY_TOOL_BINS = (
     "target/release/rustauto-runner",
     "target/release/rustauto-image",
     "target/release/rustauto-size",
+    "target/release/rustauto-prof",
 )
 SAFETY_TOOL_CRATES = (
     "rustauto-targets",
@@ -82,6 +83,7 @@ SAFETY_TOOL_CRATES = (
     "rustauto-qemu-runner",
     "rustauto-image",
     "rustauto-size",
+    "rustauto-prof",
     "rustauto-elf",
     "rustauto-bmhd",
 )

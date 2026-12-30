@@ -264,6 +264,128 @@ class TestCheckDocs(unittest.TestCase):
         self.assertIn("AGENTS.md", err)
         self.assertIn("build-u2b24e-ram-loader", err)
 
+    def test_helper_scripts_loader_extracts_all_six_scripts(self) -> None:
+        errors: list[str] = []
+        scripts = self.mod.load_helper_scripts(errors)
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            scripts,
+            [
+                "cargo-stack-check.sh",
+                "clang-tidy-report.py",
+                "lsl-to-ld.py",
+                "rlink-to-ld.py",
+                "run-qkit.py",
+                "verify-tricore-flash-elf.py",
+            ],
+        )
+
+    def test_cargo_rustauto_new_contract_loader(self) -> None:
+        errors: list[str] = []
+        flags, templates, boards, debuggers = self.mod.load_cargo_rustauto_new_contract(errors)
+        self.assertEqual(errors, [])
+        for flag in ("-t", "--target", "--template", "--board", "--prefix", "--toolchain-dir", "--debuggers", "--force"):
+            self.assertIn(flag, flags)
+        self.assertEqual(templates, ["nostd", "std", "c-ffi", "cmake-cpp", "autosar-swc", "multicore"])
+        self.assertEqual(boards, ["qemu", "iss", "silicon", "ram-hil"])
+        self.assertEqual(debuggers, ["trace32", "gdb", "ude", "winidea", "csplus", "e2studio"])
+
+    def test_rustauto_image_contract_loader(self) -> None:
+        errors: list[str] = []
+        flags = self.mod.load_rustauto_image_contract(errors)
+        self.assertEqual(errors, [])
+        for flag in ("--hex", "--srec", "--bin", "--gap-fill", "--crc-range", "--crc-symbol", "--json", "--help"):
+            self.assertIn(flag, flags)
+
+    def test_python_ast_flag_loaders_for_qkit_and_rlink(self) -> None:
+        errors: list[str] = []
+        qkit_flags = self.mod.load_python_script_cli_flags(self.mod.RUN_QKIT_PY, errors)
+        rlink_flags = self.mod.load_python_script_cli_flags(self.mod.RLINK_TO_LD_PY, errors)
+        self.assertEqual(errors, [])
+        for flag in ("--prefix", "--out-dir", "--target", "--opt-levels", "--skip-compile", "--qemu-tricore", "--source-date-epoch", "--self-test", "--help"):
+            self.assertIn(flag, qkit_flags)
+        for flag in ("-o", "-output", "--output", "-start", "--start", "-rom", "--rom", "-entry", "--entry", "-cpu", "--cpu", "--allow-unsupported", "--self-test", "--help"):
+            self.assertIn(flag, rlink_flags)
+
+    def test_negative_divergent_helper_scripts_fails(self) -> None:
+        rc, err = self._run_main_with_override(
+            "RELEASE_COMMON_SH",
+            lambda s: s.replace("  run-qkit.py\n", ""),
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn("HELPER_SCRIPTS", err)
+        self.assertIn("run-qkit.py", err)
+
+    def test_negative_missing_helper_script_in_primary_docs_fails(self) -> None:
+        for attr_name in ("CLI_REFERENCE_DOC", "IDE_SETUP_DOC", "README_DOC"):
+            with self.subTest(doc=attr_name):
+                rc, err = self._run_main_with_override(
+                    attr_name,
+                    lambda s: s.replace("rlink-to-ld.py", "removed-helper.py"),
+                )
+                self.assertNotEqual(rc, 0)
+                self.assertIn("rlink-to-ld.py", err)
+
+    def test_negative_stale_board_or_debugger_count_in_cli_reference_fails(self) -> None:
+        rc, err = self._run_main_with_override(
+            "CLI_REFERENCE_DOC",
+            lambda s: s.replace("4 board profiles", "3 board profiles", 1),
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn("CLI_REFERENCE.md", err)
+        self.assertIn("3 board profiles", err)
+
+        rc2, err2 = self._run_main_with_override(
+            "CLI_REFERENCE_DOC",
+            lambda s: s.replace("6 debugger configs", "4 debugger configs", 1),
+        )
+        self.assertNotEqual(rc2, 0)
+        self.assertIn("CLI_REFERENCE.md", err2)
+        self.assertIn("4 debuggers", err2)
+
+    def test_negative_missing_audited_cli_flags_in_cli_reference_fails(self) -> None:
+        cases = (
+            ("--vendor-crates", "cargo-rustauto-new"),
+            ("--crc-symbol", "rustauto-image"),
+            ("--source-date-epoch", "run-qkit.py"),
+            ("--allow-unsupported", "rlink-to-ld.py"),
+        )
+        for flag, tool in cases:
+            with self.subTest(tool=tool, flag=flag):
+                rc, err = self._run_main_with_override(
+                    "CLI_REFERENCE_DOC",
+                    lambda s, f=flag: s.replace(f, "--removed-flag"),
+                )
+                self.assertNotEqual(rc, 0)
+                self.assertIn("CLI_REFERENCE.md", err)
+                self.assertIn(flag, err)
+
+    def test_negative_missing_qualification_doc_in_readme_fails(self) -> None:
+        rc, err = self._run_main_with_override(
+            "README_DOC",
+            lambda s: s.replace("qualification/TOOL_CLASSIFICATION.md", "qualification/REMOVED.md"),
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn("README.md", err)
+        self.assertIn("qualification/TOOL_CLASSIFICATION.md", err)
+
+    def test_negative_missing_template_or_debugger_in_ide_setup_fails(self) -> None:
+        rc, err = self._run_main_with_override(
+            "IDE_SETUP_DOC",
+            lambda s: s.replace("autosar-swc", "removed-template"),
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn("IDE_SETUP.md", err)
+        self.assertIn("autosar-swc", err)
+
+        rc2, err2 = self._run_main_with_override(
+            "IDE_SETUP_DOC",
+            lambda s: s.replace("e2studio", "removed_dbg"),
+        )
+        self.assertNotEqual(rc2, 0)
+        self.assertIn("IDE_SETUP.md", err2)
+        self.assertIn("e2studio", err2)
+
 
 if __name__ == "__main__":
     unittest.main()

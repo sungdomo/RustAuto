@@ -14,6 +14,7 @@ When you install RustAuto via `./scripts/install-toolchain.sh --link`, the insta
 | `rustauto-runner` | `bin/rustauto-runner` | Cargo runner and QEMU / remote GDB / external simulator & flasher launcher for TriCore and RH850 ELF32 binaries |
 | `rustauto-image` | `bin/rustauto-image` | Deterministic ECU flash image generator (Intel HEX, Motorola S-Record, raw `.bin`) with Flash gap fill and post-link CRC-32 patching |
 | `rustauto-size` | `bin/rustauto-size` | Per-region Flash and RAM utilization reporter and CI budget gate (table, JSON, CSV, `--sections`) |
+| `rustauto-prof` | `bin/rustauto-prof` | Offline WCET profiler, Chrome Trace Event JSON exporter, folded flamegraph generator, and CI `--budget` gate |
 | `cargo-rustauto-cov` | `bin/cargo-rustauto-cov` | ISO 26262-6 MC/DC instrumentation, `.profraw` capture/merging, threshold gating, and audit export CLI |
 | `rustauto-safety-check` | `bin/rustauto-safety-check` | ISO 26262-8 compiler flag validator (`RUSTC_WRAPPER`, CMake compiler launcher, and automatic `rustauto-cc` wrapper) |
 | `rustauto-stack-analyzer` | `bin/rustauto-stack-analyzer` | Static worst-case stack, TriCore CSA frame, and call-graph analyzer for ELF32 binaries |
@@ -26,6 +27,10 @@ When you install RustAuto via `./scripts/install-toolchain.sh --link`, the insta
 | `clang-tidy` | `bin/clang-tidy` | LLVM 22 target-aware C11 / C++17 static analyzer (`cert-*`, `bugprone-*`, `clang-analyzer-*`, `cppcoreguidelines-*`, `hicpp-*`) |
 | Automotive `clang-tidy` presets | `share/rustauto/clang-tidy/` | Curated `c11-automotive.clang-tidy` and `cpp17-automotive.clang-tidy` presets with `WarningsAsErrors: '*'` |
 | `BUILD_METADATA.txt` & `MANIFEST.sha256` | Toolchain root | Release provenance metadata and offline SHA-256 integrity manifest (`--verify`) |
+| `run-qkit.py` | `scripts/run-qkit.py` | ISO 26262-8 Clause 11 Customer Qualification Kit (QKit) runner emitting deterministic `TQR.json` and `TQR.md` |
+| `rlink-to-ld.py` & `lsl-to-ld.py` | `scripts/rlink-to-ld.py`, `scripts/lsl-to-ld.py` | Linker script translators converting Renesas CC-RH `rlink` `.sub` files and TASKING `.lsl` files to LLD GNU `.ld` scripts |
+| `clang-tidy-report.py` | `scripts/clang-tidy-report.py` | Parallel `clang-tidy` wrapper emitting SARIF 2.1.0, ISO 26262-6 compliance matrices, and deviation registers |
+| `cargo-stack-check.sh` & `verify-tricore-flash-elf.py` | `scripts/cargo-stack-check.sh`, `scripts/verify-tricore-flash-elf.py` | Post-link strict stack-budget Cargo runner and TriCore TC3xx/TC4xx multi-core Flash ELF32 / UCB BMHD verifier |
 
 For full CLI flags, environment variables, and `rustauto-cc` build-script usage, see [docs/CLI_REFERENCE.md](CLI_REFERENCE.md).
 
@@ -91,6 +96,9 @@ cargo rustauto-new my-ffi-app --template c-ffi --target tricore-tc162-unknown-no
 
 # Standalone C11/C++17 CMake firmware (with CMake toolchain wiring, .clangd, and .clang-tidy)
 cargo rustauto-new my-cpp-app --template cmake-cpp --target tricore-tc162-unknown-none-eabi
+
+# AUTOSAR Classic SWC CMake firmware (enables -DRUSTAUTO_ENABLE_AUTOSAR_HEADERS=ON in CMakePresets.json)
+cargo rustauto-new my-autosar-swc --template autosar-swc --target tricore-tc18-unknown-none-eabi
 ```
 
 ### Minimal `.vscode/settings.json` for `#![no_std]` Rust Firmware
@@ -203,3 +211,48 @@ cargo clippy --offline --manifest-path examples/cargo-c-ffi-demo/Cargo.toml \
 ```
 
 > **Rule coverage note**: Upstream `clang-tidy` covers SEI CERT C, SEI CERT C++, and many AUTOSAR C++14 rules, but does **not** provide full ISO 26262-6 MISRA C:2012 certification coverage (such as the MISRA C:2012 essential type model, system-wide cross-TU linkage checks, or formal compliance matrices). See `qualification/SAFETY_MANUAL.md` for the detailed guideline traceability table and MISRA C:2012 coverage boundary.
+
+## 5. Debugger & Vendor IDE Setup
+
+`cargo rustauto-new` generates starter debug configurations for all six supported debugger families via `--debuggers <LIST>` (default: `all`; accepts `trace32`, `gdb`, `ude`, `winidea`, `csplus`, `e2studio`, `all`, or `none`):
+
+| `--debuggers` Key | Debugger / Vendor IDE | Generated Files | Targets |
+| :--- | :--- | :--- | :--- |
+| `trace32` | Lauterbach TRACE32 | `debug.cmm` | TriCore & RH850 |
+| `gdb` | GDB / `gdb-multiarch` | `.gdbinit` (loads RustAuto Python decoders) | TriCore & RH850 |
+| `ude` | PLS UDE | `debug.wsx` | TriCore & RH850 |
+| `winidea` | TASKING winIDEA (`iC7mini`) | `debug.xjrf` | TriCore & RH850 |
+| `csplus` | Renesas CS+ for CC | `debug_csplus.mtpj`, `debug_csplus.py` | RH850 |
+| `e2studio` | Renesas e2 studio | `debug-e2studio.launch` | RH850 |
+
+### Renesas CS+ Setup (`csplus`)
+
+Scaffold an RH850 project with Renesas CS+ files using `--board iss` (for the RH850 Instruction Set Simulator) or `--board silicon` (for an RH850 E2 Emulator):
+
+```bash
+cargo rustauto-new my-rh850-app \
+  --target rh850-g4mh-unknown-none-eabi \
+  --template nostd \
+  --board iss \
+  --debuggers csplus,gdb
+```
+
+1. Build the ELF offline (`cargo build --offline`), or translate an existing CC-RH linker script with `python3 scripts/rlink-to-ld.py`.
+2. Open `debug_csplus.mtpj` in **Renesas CS+ for CC** (configured for `RH850 Simulator (ISS)` under `--board iss` or `RH850 E2 Emulator` under `--board silicon`).
+3. Run `debug_csplus.py` from the CS+ Python Console (or headlessly via `CubeSuite+.exe /ps debug_csplus.py`) to connect, load the ELF with DWARF symbols, set breakpoints at the entry symbol and `_halt`, and dump key RH850 registers (`r3`, `r4`, `r5`, `r10`, `r30`, `r31`, `pc`, `psw`).
+
+### Renesas e2 studio Setup (`e2studio`)
+
+Scaffold an RH850 project with a Renesas e2 studio GDB hardware debugging launch configuration:
+
+```bash
+cargo rustauto-new my-rh850-e2 \
+  --target rh850-g4mh-unknown-none-eabi \
+  --template nostd \
+  --board silicon \
+  --debuggers e2studio,gdb
+```
+
+1. Import `debug-e2studio.launch` in **Renesas e2 studio** via **Run -> Debug Configurations -> Renesas GDB Hardware Debugging**.
+2. Verify the target device (`R7F701587` for G3M or `R7F702544` for G4MH), ELF path, and GDB server port (`localhost:61234`, backed by `e2-server-gdb`).
+3. For command-line batch or interactive runs against `e2-server-gdb`, invoke `rustauto-runner --backend e2-gdb` (or set `RUSTAUTO_E2_SERVER_BIN` / `RUSTAUTO_E2_GDB_TARGET`).
