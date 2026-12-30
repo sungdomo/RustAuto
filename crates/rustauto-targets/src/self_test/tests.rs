@@ -421,7 +421,7 @@ const SAMPLE_VALID_SBOM: &str = r#"{
 
 #[test]
 fn required_constants_match_release_layout() {
-    assert_eq!(REQUIRED_BINARIES.len(), 23);
+    assert_eq!(REQUIRED_BINARIES.len(), 24);
     for expected in [
         "rustc",
         "cargo",
@@ -441,6 +441,7 @@ fn required_constants_match_release_layout() {
         "rustauto-runner",
         "rustauto-image",
         "rustauto-size",
+        "rustauto-prof",
         "clippy-driver",
         "cargo-clippy",
         "rustfmt",

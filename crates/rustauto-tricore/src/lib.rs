@@ -14,6 +14,7 @@ pub mod endinit;
 pub mod ir;
 pub mod mpu;
 pub mod mtu;
+pub mod pmu;
 pub mod smp;
 pub mod smu;
 pub mod trap;

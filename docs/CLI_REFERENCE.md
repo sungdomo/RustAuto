@@ -15,6 +15,7 @@ Every self-contained RustAuto toolchain installation (`~/.local/rustauto/current
 | `cargo-rustauto-cov` | `cargo rustauto-cov` | ISO 26262-6 MC/DC instrumentation, `.profraw` capture/merging, threshold gating, and audit export |
 | `rustauto-safety-check` | `RUSTC_WRAPPER` / compiler launcher | ISO 26262-8 compiler flag validator for `rustc`, `clang`, and `clang++` plus target-spec verification |
 | `rustauto-stack-analyzer` | — | Static worst-case stack, TriCore CSA frame, and call-graph analyzer for ELF32 binaries |
+| `rustauto-prof` | — | Offline execution-time profiler, WCET reporter, Chrome Trace JSON exporter, folded flamegraph generator, and CI `--budget` checker |
 
 Ensure `${RUSTAUTO_HOME}/bin` and `<prefix>/bin` are on `PATH` before running the commands below:
 
@@ -800,6 +801,81 @@ rustauto-size rh850_app.elf \
   --max-usage LOCAL_RAM:75% \
   --json-out build/memory.json \
   --csv-out build/memory.csv
+```
+
+---
+
+## 10. `rustauto-prof`
+
+Zero-dependency offline execution-time profiler, WCET analyzer, Chrome Trace Event JSON exporter, and folded flamegraph generator for TriCore and RH850 binary span traces (`RAPR` v1) captured with `rustauto-profile::timing::SpanRingBuffer`. Resolves function addresses offline against ELF32 symbol tables via `rustauto-elf` and supports deterministic CI budget gating via `--budget`.
+
+### Usage
+
+```bash
+rustauto-prof [report|check] <TRACE> [OPTIONS]
+```
+
+### Subcommands
+
+| Subcommand | Description |
+| :--- | :--- |
+| `report <TRACE>` | Analyze a `RAPR` v1 binary trace and emit WCET tables/JSON, Chrome Trace JSON, and/or folded flamegraph stacks (default subcommand) |
+| `check <TRACE>` | Evaluate a `RAPR` v1 binary trace against `--budget <FILE>` and exit with code `1` on any threshold violation |
+
+### Flags
+
+| Flag | Description |
+| :--- | :--- |
+| `<TRACE>` | Input binary `RAPR` v1 trace dump file (required unless `--trace` is supplied) |
+| `--trace <PATH>` | Input binary `RAPR` v1 trace dump file (alternative to positional `<TRACE>`) |
+| `--elf <PATH>` | ELF32 binary for offline function symbol resolution via `rustauto-elf` |
+| `--format <FMT>` | Stdout format: `table` (default), `json`, `chrome-trace`, or `folded` |
+| `--json` | Shorthand for `--format json` |
+| `--chrome-trace <PATH>` | Write Chrome Trace Event JSON (Perfetto / `chrome://tracing`) to `<PATH>` |
+| `--folded <PATH>` | Write Brendan Gregg folded flamegraph stacks (`root;child;leaf <self_cycles>`) to `<PATH>` |
+| `--budget <PATH>` | Check WCET cycle limits, dropped spans, and PMU overflows against JSON budget file `<PATH>` |
+| `--cpu-hz <HZ>` | Override CPU clock frequency in Hz for Chrome Trace microsecond timestamps |
+| `--sort <KEY>` | Sort functions by `max` (default), `mean`, `p99`, `total`, `calls`, or `name` |
+| `-h`, `--help` | Print help message and exit `0` |
+| `-V`, `--version` | Print version information and exit `0` |
+
+### Budget JSON Format (`--budget <FILE>`)
+
+Accepts either a flat map of function names to maximum allowed WCET cycles (`{"control_loop": 5000, "pid_step": 1200}`) or a structured object:
+
+```json
+{
+  "functions": {
+    "control_loop": 5000,
+    "pid_step": 1200
+  },
+  "max_dropped": 0,
+  "fail_on_overflow": true
+}
+```
+
+### Exit Codes
+
+| Code | Meaning |
+| :---: | :--- |
+| `0` | Analysis and optional `--budget` check passed (or `--help` / `--version` displayed) |
+| `1` | Trace/ELF/budget parse error, I/O error, or `--budget` threshold violation |
+| `2` | Invalid command-line arguments |
+
+### Offline Examples
+
+```bash
+# Print per-function WCET summary and export Perfetto timeline + folded flamegraph in one command
+rustauto-prof report capture.rapr \
+  --elf target/tricore-tc18-unknown-none-eabi/release/ecu_app \
+  --chrome-trace target/timeline.json \
+  --folded target/stacks.folded
+
+# Gate CI on per-function WCET budgets with deterministic JSON output
+rustauto-prof check capture.rapr \
+  --elf target/tricore-tc18-unknown-none-eabi/release/ecu_app \
+  --budget wcet-budget.json \
+  --json
 ```
 
 ---

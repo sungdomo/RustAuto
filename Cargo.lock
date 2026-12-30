@@ -43,6 +43,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustauto-prof"
+version = "0.1.0"
+dependencies = [
+ "rustauto-elf",
+ "rustauto-profile",
+ "rustauto-targets",
+]
+
+[[package]]
 name = "rustauto-profile"
 version = "0.1.0"
 

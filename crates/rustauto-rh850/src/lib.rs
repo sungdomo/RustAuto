@@ -17,6 +17,7 @@ pub mod ecm;
 pub mod exception;
 pub mod intc;
 pub mod mpu;
+pub mod pmu;
 pub mod smp;
 pub mod uart;
 pub mod watchdog;
@@ -125,13 +126,31 @@ pub mod sr {
     /// FXU Floating-Point Configuration/Status Register (`SR6, 10`).
     pub const FXSR: (u8, u8) = (6, 10);
 
-    // PMU 64-bit timestamp counter (RH850/U2B HW UM)
+    // PMU 64-bit timestamp counter (SelID 11) and core event counters (SelID 14)
     /// PMU 64-bit timestamp counter low 32 bits (`SR0, 11`).
     pub const TSCOUNTL: (u8, u8) = (0, 11);
     /// PMU 64-bit timestamp counter high 32 bits (`SR1, 11`).
     pub const TSCOUNTH: (u8, u8) = (1, 11);
     /// PMU timestamp counter control register (`SR2, 11`).
     pub const TSCTRL: (u8, u8) = (2, 11);
+    /// PMU mode control register (`SR8, 11`).
+    pub const PMUMCTRL: (u8, u8) = (8, 11);
+    /// PMU core event counter 0 control register (`SR0, 14`).
+    pub const PMCTRL0: (u8, u8) = (0, 14);
+    /// PMU core event counter 1 control register (`SR1, 14`).
+    pub const PMCTRL1: (u8, u8) = (1, 14);
+    /// PMU core event counter 2 control register (`SR2, 14`).
+    pub const PMCTRL2: (u8, u8) = (2, 14);
+    /// PMU core event counter 3 control register (`SR3, 14`).
+    pub const PMCTRL3: (u8, u8) = (3, 14);
+    /// PMU core event counter 0 (`SR16, 14`).
+    pub const PMCOUNT0: (u8, u8) = (16, 14);
+    /// PMU core event counter 1 (`SR17, 14`).
+    pub const PMCOUNT1: (u8, u8) = (17, 14);
+    /// PMU core event counter 2 (`SR18, 14`).
+    pub const PMCOUNT2: (u8, u8) = (18, 14);
+    /// PMU core event counter 3 (`SR19, 14`).
+    pub const PMCOUNT3: (u8, u8) = (19, 14);
 
     // G4MH Memory Protection Unit (MPU) system registers (SelID 5)
     /// Memory Protection Mode Register (`SR0, 5`).
@@ -257,6 +276,24 @@ pub mod sr {
         pub const TSCOUNTH: u16 = pack_sr(super::TSCOUNTH);
         /// Packed descriptor for [`super::TSCTRL`].
         pub const TSCTRL: u16 = pack_sr(super::TSCTRL);
+        /// Packed descriptor for [`super::PMUMCTRL`].
+        pub const PMUMCTRL: u16 = pack_sr(super::PMUMCTRL);
+        /// Packed descriptor for [`super::PMCOUNT0`].
+        pub const PMCOUNT0: u16 = pack_sr(super::PMCOUNT0);
+        /// Packed descriptor for [`super::PMCTRL0`].
+        pub const PMCTRL0: u16 = pack_sr(super::PMCTRL0);
+        /// Packed descriptor for [`super::PMCOUNT1`].
+        pub const PMCOUNT1: u16 = pack_sr(super::PMCOUNT1);
+        /// Packed descriptor for [`super::PMCTRL1`].
+        pub const PMCTRL1: u16 = pack_sr(super::PMCTRL1);
+        /// Packed descriptor for [`super::PMCOUNT2`].
+        pub const PMCOUNT2: u16 = pack_sr(super::PMCOUNT2);
+        /// Packed descriptor for [`super::PMCTRL2`].
+        pub const PMCTRL2: u16 = pack_sr(super::PMCTRL2);
+        /// Packed descriptor for [`super::PMCOUNT3`].
+        pub const PMCOUNT3: u16 = pack_sr(super::PMCOUNT3);
+        /// Packed descriptor for [`super::PMCTRL3`].
+        pub const PMCTRL3: u16 = pack_sr(super::PMCTRL3);
 
         /// Packed descriptor for [`super::MPM`].
         pub const MPM: u16 = pack_sr(super::MPM);

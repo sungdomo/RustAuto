@@ -143,6 +143,7 @@ for manifest_entry in \
   "./toolchain/bin/rustauto-runner" \
   "./toolchain/bin/rustauto-image" \
   "./toolchain/bin/rustauto-size" \
+  "./toolchain/bin/rustauto-prof" \
   "./toolchain/bin/llvm-profdata" \
   "./toolchain/bin/llvm-cov" \
   "./toolchain/bin/clangd" \
@@ -407,6 +408,8 @@ echo "[test-release-tarball] Running clean-room CLI and helper script smoke chec
   "${INSTALL_PREFIX}/bin/rustauto-image" --version >/dev/null
   "${INSTALL_PREFIX}/bin/rustauto-size" --help >/dev/null
   "${INSTALL_PREFIX}/bin/rustauto-size" --version >/dev/null
+  "${INSTALL_PREFIX}/bin/rustauto-prof" --help >/dev/null
+  "${INSTALL_PREFIX}/bin/rustauto-prof" --version >/dev/null
   "${INSTALL_PREFIX}/bin/llvm-profdata" --version >/dev/null
   "${INSTALL_PREFIX}/bin/llvm-cov" --version >/dev/null
   "${PKG_DIR}/scripts/lsl-to-ld.py" --self-test >/dev/null
