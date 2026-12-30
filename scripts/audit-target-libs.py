@@ -21,14 +21,6 @@ import tempfile
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
 
-_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
-if _SCRIPTS_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPTS_DIR)
-
-from rustauto_tools.toolchain import (  # noqa: E402
-    find_sysroot as _ra_find_sysroot,
-)
-
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -128,19 +120,6 @@ def _run_cmd(cmd: list[str], *, cwd: Path | None = None) -> subprocess.Completed
     return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True, check=False)
 
 
-def _find_tool(name: str, candidates: list[Path]) -> Path:
-    for c in candidates:
-        if c.is_file() and os.access(c, os.X_OK):
-            return c
-    found = shutil.which(name)
-    if found:
-        return Path(found)
-    raise RuntimeError(f"Could not locate {name}")
-
-
-def _find_sysroot(target: str) -> Path:
-    return _ra_find_sysroot(ROOT_DIR, target)
-
 def _run_self_test() -> int:
     sample_ok = (
         "00000000 T rust_main\n"
@@ -202,9 +181,9 @@ def run_audit(json_out: Path, md_out: Path) -> tuple[int, dict]:
         ],
         root=ROOT_DIR,
     )
-    rustc = _find_tool(
+    rustc = cli_util.find_binary(
         "rustc",
-        [
+        candidates=[
             ROOT_DIR / "build" / "toolchain" / "bin" / "rustc",
             ROOT_DIR
             / "upstream"
@@ -217,9 +196,9 @@ def run_audit(json_out: Path, md_out: Path) -> tuple[int, dict]:
         ],
     )
     host_rustc = os.environ.get("RUSTC") or shutil.which("rustc") or str(Path.home() / ".cargo/bin/rustc")
-    llvm_nm = _find_tool(
+    llvm_nm = cli_util.find_binary(
         "llvm-nm",
-        [
+        candidates=[
             ROOT_DIR / "build" / "toolchain" / "bin" / "llvm-nm",
             ROOT_DIR / "build" / "llvm-rustc" / "bin" / "llvm-nm",
         ],
@@ -227,8 +206,8 @@ def run_audit(json_out: Path, md_out: Path) -> tuple[int, dict]:
     dwarfdump = cli_util.resolve_dwarfdump()
     qemu = _load_qemu_runner()
 
-    tc162_sys = _find_sysroot(TC162_TARGET)
-    tc18_sys = _find_sysroot(TC18_TARGET)
+    tc162_sys = cli_util.find_sysroot(ROOT_DIR, TC162_TARGET)
+    tc18_sys = cli_util.find_sysroot(ROOT_DIR, TC18_TARGET)
     src = ROOT_DIR / "tests" / "validation" / "val_compiler_builtins.rs"
     tc3_ld = ROOT_DIR / "bsp" / "tricore-tc3xx" / "qemu-testboard.x"
     tc4_ld = ROOT_DIR / "bsp" / "tricore-tc4xx" / "ram-hil.x"

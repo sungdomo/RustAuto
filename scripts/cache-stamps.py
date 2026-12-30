@@ -17,6 +17,12 @@ from pathlib import Path
 import sys
 import time
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import cli_util  # noqa: E402
+
 MANIFEST_REL = Path("build/stamps/cache-manifest.json")
 
 SYSROOT_TARGETS = (
@@ -83,15 +89,7 @@ def _default_workers() -> int:
     return min(16, max(1, os.cpu_count() or 4))
 
 
-def _sha256_file_uncached(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while True:
-            chunk = f.read(1 << 20)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
+_sha256_file_uncached = cli_util.sha256_file
 
 
 def _sha256_file(path: Path, cache: dict[Path, str]) -> str:
@@ -332,6 +330,7 @@ def _group_specs() -> list[dict]:
                 ("scripts/verify-tricore-flash-elf.py", False),
                 ("scripts/clang-tidy-report.py", False),
                 ("scripts/run-qkit.py", False),
+                ("scripts/cli_util.py", False),
                 ("scripts/elf32_util.py", False),
                 ("bsp", False),
                 ("cmake", False),

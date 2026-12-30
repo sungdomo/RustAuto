@@ -26,17 +26,6 @@ import tempfile
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
 
-_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
-if _SCRIPTS_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPTS_DIR)
-
-from rustauto_tools.toolchain import (  # noqa: E402
-    find_host_rustc as _ra_find_host_rustc,
-    find_rustc as _ra_find_rustc,
-    find_sysroot as _ra_find_sysroot,
-    verify_dwarf as _ra_verify_dwarf,
-)
-
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -118,18 +107,6 @@ def _load_cdiff():
     return mod
 
 
-def _find_rustc() -> Path:
-    return _ra_find_rustc(ROOT_DIR)
-
-def _find_host_rustc() -> str:
-    return _ra_find_host_rustc()
-
-def _find_sysroot(target: str) -> Path:
-    return _ra_find_sysroot(ROOT_DIR, target, require_alloc=True)
-
-def _verify_dwarf(dwarfdump: str, elf_path: Path) -> str | None:
-    return _ra_verify_dwarf(dwarfdump, elf_path)
-
 def _run_self_test() -> int:
     assert decode_harness_code(0xA0000018) == (True, 24, None)
     assert decode_harness_code(0xE0010001) == (False, 1, 1)
@@ -156,8 +133,8 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: --opt-levels must be non-empty", file=sys.stderr)
         return 2
 
-    rustc_target = _find_rustc()
-    host_rustc = _find_host_rustc()
+    rustc_target = cli_util.find_rustc(ROOT_DIR)
+    host_rustc = cli_util.find_host_rustc()
     dwarfdump = cli_util.resolve_dwarfdump()
     cli_util.require_tools(
         [
@@ -180,9 +157,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     sysroots = {
-        TC162_TARGET: _find_sysroot(TC162_TARGET),
-        TC18_TARGET: _find_sysroot(TC18_TARGET),
-        RH850_TARGET: _find_sysroot(RH850_TARGET),
+        TC162_TARGET: cli_util.find_sysroot(ROOT_DIR, TC162_TARGET, require_alloc=True),
+        TC18_TARGET: cli_util.find_sysroot(ROOT_DIR, TC18_TARGET, require_alloc=True),
+        RH850_TARGET: cli_util.find_sysroot(ROOT_DIR, RH850_TARGET, require_alloc=True),
     }
     cdiff = _load_cdiff()
     env = os.environ.copy()
@@ -299,7 +276,7 @@ def main(argv: list[str] | None = None) -> int:
                     CaseResult(f"tc162-O{opt}", TC162_TARGET, f"O{opt}", False, proc.stderr.strip()[:500])
                 )
                 continue
-            dwarf_err = _verify_dwarf(dwarfdump, elf)
+            dwarf_err = cli_util.verify_dwarf(dwarfdump, elf)
             if dwarf_err:
                 results.append(CaseResult(f"tc162-O{opt}", TC162_TARGET, f"O{opt}", False, dwarf_err))
                 continue
@@ -426,7 +403,7 @@ def main(argv: list[str] | None = None) -> int:
             results.append(CaseResult("tc18-O2-elf", TC18_TARGET, "O2", False, p18.stderr.strip()[:500]))
         else:
             ef = read_elf32_flags(str(elf18))
-            derr = _verify_dwarf(dwarfdump, elf18)
+            derr = cli_util.verify_dwarf(dwarfdump, elf18)
             results.append(
                 CaseResult(
                     "tc18-O2-elf",
@@ -448,7 +425,7 @@ def main(argv: list[str] | None = None) -> int:
             results.append(CaseResult("rh850-O2-elf", RH850_TARGET, "O2", False, prh.stderr.strip()[:500]))
         else:
             ef = read_elf32_flags(str(elfrh))
-            derr = _verify_dwarf(dwarfdump, elfrh)
+            derr = cli_util.verify_dwarf(dwarfdump, elfrh)
             ok = ef == RH850_EFLAGS and derr is None
             detail = f"e_flags=0x{ef:x}" + (f" {derr}" if derr else " dwarf=ok")
             if ok:

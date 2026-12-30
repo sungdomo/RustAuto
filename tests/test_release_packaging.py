@@ -87,6 +87,8 @@ def _create_synthetic_archive(archive_dir: Path) -> None:
     for helper in HELPER_SCRIPTS:
         _make_executable(archive_dir / "scripts" / helper)
         _make_executable(tc_dir / "scripts" / helper)
+    (archive_dir / "scripts" / "cli_util.py").write_text("# cli_util helper\n", encoding="utf-8")
+    (tc_dir / "scripts" / "cli_util.py").write_text("# cli_util helper\n", encoding="utf-8")
     (archive_dir / "scripts" / "elf32_util.py").write_text("# elf32 helper\n", encoding="utf-8")
     (tc_dir / "scripts" / "elf32_util.py").write_text("# elf32 helper\n", encoding="utf-8")
 

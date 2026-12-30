@@ -25,22 +25,12 @@ import os
 from pathlib import Path
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
-
-_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
-if _SCRIPTS_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPTS_DIR)
-
-from rustauto_tools.toolchain import (  # noqa: E402
-    find_rustc as _ra_find_rustc,
-    find_sysroot as _ra_find_sysroot,
-)
 
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -166,31 +156,6 @@ def discover_tests(suite_root: Path, suite_filters: list[str]) -> list[TestSpec]
     return specs
 
 
-def _find_rustc(prefix: Path | None) -> Path:
-    return _ra_find_rustc(ROOT_DIR, prefix)
-
-def _find_sysroot(target: str, prefix: Path | None) -> Path:
-    return _ra_find_sysroot(ROOT_DIR, target, prefix)
-
-def _find_filecheck(prefix: Path | None) -> str:
-    candidates: list[str] = []
-    if prefix is not None:
-        candidates.append(str(prefix / "bin" / "FileCheck"))
-    candidates.append(str(ROOT_DIR / "build" / "llvm-rustc" / "bin" / "FileCheck"))
-    for c in candidates:
-        p = Path(c)
-        if p.is_file() and os.access(p, os.X_OK):
-            return c
-    for name in ("FileCheck", "FileCheck-22"):
-        found = shutil.which(name)
-        if found:
-            return found
-    alt = Path("/usr/lib/llvm-22/bin/FileCheck")
-    if alt.is_file() and os.access(alt, os.X_OK):
-        return str(alt)
-    raise RuntimeError("Could not locate FileCheck (install llvm-22-tools or build LLVM)")
-
-
 def _load_qemu_runner():
     path = ROOT_DIR / "scripts" / "c-differential-qemu.py"
     spec = importlib.util.spec_from_file_location("c_differential_qemu_ct", path)
@@ -232,7 +197,7 @@ def _run_single_case(
         if spec.path.is_relative_to(ROOT_DIR)
         else str(spec.path)
     )
-    sysroot = _find_sysroot(target, prefix)
+    sysroot = cli_util.find_sysroot(ROOT_DIR, target, prefix)
     base_cmd = [
         str(rustc),
         "--target",
@@ -450,7 +415,15 @@ def run_self_test() -> int:
             print("[compiletest-selftest] FAIL: error matcher accepted mismatch", file=sys.stderr)
             return 1
 
-        fc = _find_filecheck(None)
+        fc = str(
+            cli_util.find_binary(
+                "FileCheck",
+                candidates=[ROOT_DIR / "build" / "llvm-rustc" / "bin" / "FileCheck"],
+                path_names=("FileCheck", "FileCheck-22"),
+                post_path_candidates=[Path("/usr/lib/llvm-22/bin/FileCheck")],
+                error_message="Could not locate FileCheck (install llvm-22-tools or build LLVM)",
+            )
+        )
         cg_rs = ui_dir / "cg_sample.rs"
         cg_rs.write_text("// CHECK: define i32 @foo\n", encoding="utf-8")
         if _run_filecheck(fc, cg_rs, "CHECK", "define i32 @foo() {\n}\n").returncode != 0:
@@ -536,10 +509,26 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     prefix = args.prefix.resolve() if args.prefix else None
-    rustc = _find_rustc(prefix)
+    rustc = cli_util.find_rustc(ROOT_DIR, prefix)
     needs_fc = any(s.mode in ("codegen-llvm", "assembly-llvm") for s in specs)
     needs_qemu = any(s.mode == "run-pass" for s in specs)
-    filecheck = _find_filecheck(prefix) if needs_fc else None
+    fc_candidates: list[Path] = []
+    if prefix is not None:
+        fc_candidates.append(prefix / "bin" / "FileCheck")
+    fc_candidates.append(ROOT_DIR / "build" / "llvm-rustc" / "bin" / "FileCheck")
+    filecheck = (
+        str(
+            cli_util.find_binary(
+                "FileCheck",
+                candidates=fc_candidates,
+                path_names=("FileCheck", "FileCheck-22"),
+                post_path_candidates=[Path("/usr/lib/llvm-22/bin/FileCheck")],
+                error_message="Could not locate FileCheck (install llvm-22-tools or build LLVM)",
+            )
+        )
+        if needs_fc
+        else None
+    )
     dwarfdump = cli_util.resolve_dwarfdump()
     qemu_mod = None
     start_obj = ROOT_DIR / "build" / "bsp" / "tricore_start_qemu.o"

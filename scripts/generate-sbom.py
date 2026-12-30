@@ -5,11 +5,17 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
-import hashlib
 import json
 from pathlib import Path
 import re
+import sys
 import tomllib
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import cli_util  # noqa: E402
 
 LLVM_BASELINE = "llvmorg-22.1.8"
 RUST_BASELINE = "1.101.0"
@@ -23,17 +29,6 @@ def _sanitize_spdx_id(raw: str) -> str:
     """Return an SPDX-2.3-compliant identifier fragment ([A-Za-z0-9.-]+)."""
     sanitized = re.sub(r"[^A-Za-z0-9.-]+", "-", raw).strip("-")
     return sanitized or "unknown"
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while True:
-            chunk = f.read(1 << 20)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def _resolve_workspace_field(
@@ -109,7 +104,7 @@ def load_patch_files(root: Path) -> list[dict[str, str]]:
             {
                 "name": patch_path.name,
                 "rel_path": f"./patches/{patch_path.name}",
-                "sha256": _sha256_file(patch_path),
+                "sha256": cli_util.sha256_file(patch_path),
             }
         )
     return patches

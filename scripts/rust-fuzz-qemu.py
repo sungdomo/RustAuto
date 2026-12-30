@@ -37,17 +37,6 @@ import time
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
 
-_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
-if _SCRIPTS_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPTS_DIR)
-
-from rustauto_tools.toolchain import (  # noqa: E402
-    find_host_rustc as _ra_find_host_rustc,
-    find_rustc as _ra_find_rustc,
-    find_sysroot as _ra_find_sysroot,
-    verify_dwarf as _ra_verify_dwarf,
-)
-
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -524,15 +513,6 @@ def _load_cdiff():
     return mod
 
 
-def _find_rustc() -> Path:
-    return _ra_find_rustc(ROOT_DIR)
-
-def _find_host_rustc() -> str:
-    return _ra_find_host_rustc()
-
-def _find_sysroot(target: str) -> Path:
-    return _ra_find_sysroot(ROOT_DIR, target)
-
 def _save_failure(fail_dir: Path | None, name: str, src_path: Path, detail: str) -> None:
     if fail_dir is None:
         return
@@ -541,9 +521,6 @@ def _save_failure(fail_dir: Path | None, name: str, src_path: Path, detail: str)
     shutil.copy2(src_path, dst)
     (fail_dir / f"{name}.err.txt").write_text(detail + "\n", encoding="utf-8")
 
-
-def _verify_dwarf(dwarfdump: str, elf_path: Path) -> str | None:
-    return _ra_verify_dwarf(dwarfdump, elf_path)
 
 def _run_one_nostd(
     idx: int,
@@ -635,7 +612,7 @@ def _run_one_nostd(
                 failures.append(FuzzFailure(idx, seed, "nostd", TC162_TARGET, f"O{opt}", detail))
                 continue
 
-            dwarf_err = _verify_dwarf(dwarfdump, elf)
+            dwarf_err = cli_util.verify_dwarf(dwarfdump, elf, max_output_chars=400)
             if dwarf_err:
                 _save_failure(fail_dir, f"rfuzz_{idx:04d}_seed{seed}_tc162_O{opt}", src_path, dwarf_err)
                 failures.append(FuzzFailure(idx, seed, "nostd", TC162_TARGET, f"O{opt}", dwarf_err))
@@ -677,7 +654,7 @@ def _run_one_nostd(
                 _save_failure(fail_dir, f"rfuzz_{idx:04d}_seed{seed}_tc18_O2", src_path, detail)
                 failures.append(FuzzFailure(idx, seed, "nostd", TC18_TARGET, "O2", detail))
             else:
-                dwarf_err = _verify_dwarf(dwarfdump, elf18)
+                dwarf_err = cli_util.verify_dwarf(dwarfdump, elf18, max_output_chars=400)
                 if dwarf_err:
                     _save_failure(fail_dir, f"rfuzz_{idx:04d}_seed{seed}_tc18_O2", src_path, dwarf_err)
                     failures.append(FuzzFailure(idx, seed, "nostd", TC18_TARGET, "O2", dwarf_err))
@@ -704,7 +681,7 @@ def _run_one_nostd(
                 _save_failure(fail_dir, f"rfuzz_{idx:04d}_seed{seed}_rh850_O2", src_path, detail)
                 failures.append(FuzzFailure(idx, seed, "nostd", RH850_TARGET, "O2", detail))
             else:
-                dwarf_err = _verify_dwarf(dwarfdump, elfrh)
+                dwarf_err = cli_util.verify_dwarf(dwarfdump, elfrh, max_output_chars=400)
                 if dwarf_err:
                     _save_failure(fail_dir, f"rfuzz_{idx:04d}_seed{seed}_rh850_O2", src_path, dwarf_err)
                     failures.append(FuzzFailure(idx, seed, "nostd", RH850_TARGET, "O2", dwarf_err))
@@ -996,8 +973,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
 
-    rustc_target = _find_rustc()
-    host_rustc = _find_host_rustc()
+    rustc_target = cli_util.find_rustc(ROOT_DIR)
+    host_rustc = cli_util.find_host_rustc()
     dwarfdump = cli_util.resolve_dwarfdump()
     cli_util.require_tools(
         [
@@ -1035,9 +1012,9 @@ def main(argv: list[str] | None = None) -> int:
                 failures.extend(fut.result())
     else:
         sysroots = {
-            TC162_TARGET: _find_sysroot(TC162_TARGET),
-            TC18_TARGET: _find_sysroot(TC18_TARGET),
-            RH850_TARGET: _find_sysroot(RH850_TARGET),
+            TC162_TARGET: cli_util.find_sysroot(ROOT_DIR, TC162_TARGET),
+            TC18_TARGET: cli_util.find_sysroot(ROOT_DIR, TC18_TARGET),
+            RH850_TARGET: cli_util.find_sysroot(ROOT_DIR, RH850_TARGET),
         }
         tc_start = ROOT_DIR / "build" / "bsp" / "tricore_start_qemu.o"
         tc18_start = ROOT_DIR / "build" / "bsp" / "tricore_tc4xx_start_ram.o"
