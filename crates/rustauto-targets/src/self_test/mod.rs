@@ -1501,20 +1501,30 @@ fn run_smoke_command(
     out_file: &Path,
     expected_machine: u16,
 ) -> Result<(), String> {
-    let output = Command::new(tool_path)
-        .args(args)
-        .current_dir(work_dir)
-        .env("PATH", path_env)
-        .env_remove("RUSTC")
-        .env_remove("RUSTFLAGS")
-        .env_remove("CARGO_ENCODED_RUSTFLAGS")
-        .output()
-        .map_err(|err| {
-            format!(
-                "{label}: failed to execute '{}': {err}",
-                tool_path.display()
-            )
-        })?;
+    let mut attempts = 0u8;
+    let output = loop {
+        match Command::new(tool_path)
+            .args(args)
+            .current_dir(work_dir)
+            .env("PATH", path_env)
+            .env_remove("RUSTC")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .output()
+        {
+            Ok(out) => break out,
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "{label}: failed to execute '{}': {err}",
+                    tool_path.display()
+                ));
+            }
+        }
+    };
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
