@@ -9,7 +9,6 @@ and TC1.6.2 soft-float vs. TC1.8 hardware DFPU lowering.
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -26,22 +25,13 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import cli_util  # noqa: E402
 from elf32_util import find_symbol, read_elf32_flags  # noqa: E402
+from qemu_util import run_qemu_tricore  # noqa: E402
 
 TC162_TARGET = "tricore-tc162-unknown-none-eabi"
 TC18_TARGET = "tricore-tc18-unknown-none-eabi"
 TC18_EFLAGS = 0x80000
 SOFT_F64_ARITH_SYMS = ("__adddf3", "__muldf3", "__divdf3")
 FORBIDDEN_PREFIXES = ("_RNvNtCs", "alloc::", "std::", "_ZN5alloc", "_ZN3std")
-
-
-def _load_qemu_runner():
-    path = ROOT_DIR / "scripts" / "c-differential-qemu.py"
-    spec = importlib.util.spec_from_file_location("c_differential_qemu_c12", path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Failed to load {path}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def _parse_nm_symbols(nm_output: str) -> dict[str, list[str]]:
@@ -204,7 +194,6 @@ def run_audit(json_out: Path, md_out: Path) -> tuple[int, dict]:
         ],
     )
     dwarfdump = cli_util.resolve_dwarfdump()
-    qemu = _load_qemu_runner()
 
     tc162_sys = cli_util.find_sysroot(ROOT_DIR, TC162_TARGET)
     tc18_sys = cli_util.find_sysroot(ROOT_DIR, TC18_TARGET)
@@ -274,7 +263,7 @@ def run_audit(json_out: Path, md_out: Path) -> tuple[int, dict]:
             sym_info = _classify_linked_symbols(nm_out)
             dw = _run_cmd([dwarfdump, "--verify", str(elf)])
             halt_pc = find_symbol(str(elf), "_halt")
-            got = qemu.run_qemu_tricore(str(elf), halt_pc, timeout_s=15.0)
+            got = run_qemu_tricore(str(elf), halt_pc, timeout_s=15.0)
             issues: list[str] = []
             if got != host_expected:
                 issues.append(f"d2=0x{got:08x}!=0x{host_expected:08x}")

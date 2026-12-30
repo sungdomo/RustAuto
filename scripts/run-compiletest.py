@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -37,6 +36,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import cli_util  # noqa: E402
 from elf32_util import find_symbol  # noqa: E402
+from qemu_util import run_qemu_tricore  # noqa: E402
 
 DEFAULT_SUITE_ROOT = ROOT_DIR / "tests" / "compiletest"
 DEFAULT_TARGET = "tricore-tc18-unknown-none-eabi"
@@ -156,14 +156,6 @@ def discover_tests(suite_root: Path, suite_filters: list[str]) -> list[TestSpec]
     return specs
 
 
-def _load_qemu_runner():
-    path = ROOT_DIR / "scripts" / "c-differential-qemu.py"
-    spec = importlib.util.spec_from_file_location("c_differential_qemu_ct", path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Failed to load {path}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def _check_expected_errors(stderr: str, expected_errors: list[str]) -> list[str]:
@@ -188,7 +180,6 @@ def _run_single_case(
     prefix: Path | None,
     filecheck: str | None,
     dwarfdump: str,
-    qemu_mod,
     start_obj: Path,
     ld_script: Path,
 ) -> CaseResult:
@@ -336,7 +327,7 @@ def _run_single_case(
             if dw.returncode != 0:
                 return CaseResult(rel_name, spec.suite, mode, target, False, f"DWARF verify failed: {(dw.stdout + dw.stderr).strip()[:200]}")
             halt_pc = find_symbol(str(out_elf), "_halt")
-            got = qemu_mod.run_qemu_tricore(str(out_elf), halt_pc, timeout_s=15.0)
+            got = run_qemu_tricore(str(out_elf), halt_pc, timeout_s=15.0)
             ok = got == spec.expected_d2
             return CaseResult(
                 rel_name,
@@ -530,7 +521,6 @@ def main(argv: list[str] | None = None) -> int:
         else None
     )
     dwarfdump = cli_util.resolve_dwarfdump()
-    qemu_mod = None
     start_obj = ROOT_DIR / "build" / "bsp" / "tricore_start_qemu.o"
     ld_script = ROOT_DIR / "bsp" / "tricore-tc3xx" / "qemu-testboard.x"
     if needs_qemu:
@@ -550,7 +540,6 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 1
-        qemu_mod = _load_qemu_runner()
 
     tasks = [(spec, target) for spec in specs for target in spec.targets]
     results: list[CaseResult] = []
@@ -564,7 +553,6 @@ def main(argv: list[str] | None = None) -> int:
                     prefix=prefix,
                     filecheck=filecheck,
                     dwarfdump=dwarfdump,
-                    qemu_mod=qemu_mod,
                     start_obj=start_obj,
                     ld_script=ld_script,
                 )
@@ -580,7 +568,6 @@ def main(argv: list[str] | None = None) -> int:
                     prefix=prefix,
                     filecheck=filecheck,
                     dwarfdump=dwarfdump,
-                    qemu_mod=qemu_mod,
                     start_obj=start_obj,
                     ld_script=ld_script,
                 )

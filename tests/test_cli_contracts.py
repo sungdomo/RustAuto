@@ -975,6 +975,7 @@ class TestInstallToolchainLifecycle(unittest.TestCase):
 
         for base in (archive_dir / "scripts", archive_dir / "toolchain" / "scripts"):
             (base / "cli_util.py").write_text(f"# cli_util {version}\n", encoding="utf-8")
+            (base / "qemu_util.py").write_text(f"# qemu_util {version}\n", encoding="utf-8")
             (base / "elf32_util.py").write_text(f"# elf32_util {version}\n", encoding="utf-8")
 
         for tool in self.REQUIRED_TOOLS:

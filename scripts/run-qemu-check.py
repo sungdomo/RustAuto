@@ -17,14 +17,20 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-import importlib.util
 from pathlib import Path
 import subprocess
 import sys
+import types
 
-import cli_util
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
-ROOT = Path(__file__).resolve().parent.parent
+import cli_util  # noqa: E402
+import elf32_util  # noqa: E402
+import qemu_util  # noqa: E402
+
+ROOT = SCRIPT_DIR.parent
 
 
 class _SpecResult:
@@ -38,13 +44,12 @@ class _SpecResult:
 
 
 def _load_qemu_runner():
-    path = ROOT / "scripts" / "c-differential-qemu.py"
-    spec = importlib.util.spec_from_file_location("c_differential_qemu", path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Failed to load {path}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    return types.SimpleNamespace(
+        find_symbol=elf32_util.find_symbol,
+        find_qemu_rh850=qemu_util.find_qemu_rh850,
+        run_qemu_tricore=qemu_util.run_qemu_tricore,
+        run_qemu_rh850=qemu_util.run_qemu_rh850,
+    )
 
 
 def _split_spec(spec: str) -> tuple[str, str, str]:

@@ -192,5 +192,90 @@ class TestIncrementalQemuTraceTailing(unittest.TestCase):
             self.assertEqual(got, 335)
 
 
+class TestDirectQemuUtilImports(unittest.TestCase):
+    """Direct import tests for scripts/qemu_util.py and c-differential-qemu.py re-exports."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        scripts_dir = str(ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import qemu_util
+
+        cls.qemu_util = qemu_util
+
+    def test_public_exports_and_cdiff_compatibility_aliases(self) -> None:
+        expected_symbols = (
+            "MAX_TRACE_LOG_BYTES",
+            "TRACE_READ_CHUNK_BYTES",
+            "TraceStreamParser",
+            "TraceLogTailer",
+            "parse_d2_at_pc",
+            "find_qemu_rh850",
+            "Rh850TraceStreamParser",
+            "Rh850TraceLogTailer",
+            "parse_r10_at_pc",
+            "run_qemu_tricore",
+            "run_qemu_rh850",
+        )
+        for name in expected_symbols:
+            self.assertTrue(hasattr(self.qemu_util, name), f"qemu_util missing {name}")
+            self.assertTrue(hasattr(cdiff, name), f"c-differential-qemu missing re-export {name}")
+            self.assertIs(
+                getattr(cdiff, name),
+                getattr(self.qemu_util, name),
+                f"c-differential-qemu.{name} is not an alias of qemu_util.{name}",
+            )
+
+    def test_direct_tricore_and_rh850_tailers_and_parsers(self) -> None:
+        qu = self.qemu_util
+        self.assertEqual(qu.parse_d2_at_pc(SAMPLE_TRACE, 0x80000C6E), 0xC7D9)
+
+        rh_sample = (
+            "pc=0x00000000 psw=0x00000020\n"
+            "r8 =0x00000000 r9 =0x00000000 r10=0x00000011 r11=0x00000000\n"
+            "pc=0x00001646 psw=0x00010020\n"
+            "r8 =0x00000000 r9 =0x00000000 r10=0x000000ab r11=0x00000000\n"
+        )
+        self.assertEqual(qu.parse_r10_at_pc(rh_sample, 0x1646), 0xAB)
+
+        with tempfile.TemporaryDirectory(prefix="rustauto-direct-tailer-") as td:
+            log_path = os.path.join(td, "rh850.log")
+            with qu.Rh850TraceLogTailer(log_path, 0x1646) as tailer:
+                self.assertIsNone(tailer.drain())
+                with open(log_path, "wb") as f:
+                    f.write(rh_sample.encode("ascii"))
+                    f.flush()
+                self.assertEqual(tailer.drain(), 0xAB)
+                self.assertEqual(tailer.bytes_read, len(rh_sample))
+            self.assertIsNone(tailer._fh)
+
+            with qu.Rh850TraceLogTailer(log_path, 0x9999, max_bytes=32) as capped:
+                self.assertIsNone(capped.drain())
+                self.assertEqual(capped.bytes_read, 32)
+
+    def test_timeout_error_messages_preserved(self) -> None:
+        qu = self.qemu_util
+        with tempfile.TemporaryDirectory(prefix="rustauto-timeout-qemu-") as td:
+            mock_bin = os.path.join(td, "mock-qemu")
+            elf_path = os.path.join(td, "dummy.elf")
+            Path(elf_path).write_bytes(b"\x7fELF")
+            Path(mock_bin).write_text(
+                f"#!{sys.executable}\nimport time\ntime.sleep(2.0)\n",
+                encoding="utf-8",
+            )
+            os.chmod(mock_bin, os.stat(mock_bin).st_mode | stat.S_IXUSR)
+
+            with self.assertRaisesRegex(
+                RuntimeError, r"QEMU timeout waiting for PC=0x80000004 on "
+            ):
+                qu.run_qemu_tricore(elf_path, 0x80000004, timeout_s=0.05, qemu_bin=mock_bin)
+
+            with self.assertRaisesRegex(
+                RuntimeError, r"RH850 QEMU timeout waiting for PC=0x00001646 on "
+            ):
+                qu.run_qemu_rh850(elf_path, 0x1646, timeout_s=0.05, qemu_bin=mock_bin)
+
+
 if __name__ == "__main__":
     unittest.main()

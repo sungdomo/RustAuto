@@ -305,6 +305,7 @@ def _prepare_mock_workspace(workspace: Path) -> None:
         "clang-tidy-report.py",
         "run-qkit.py",
         "cli_util.py",
+        "qemu_util.py",
         "elf32_util.py",
     ):
         shutil.copy2(ROOT_DIR / "scripts" / script_name, workspace / "scripts" / script_name)

@@ -22,7 +22,6 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -42,6 +41,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import cli_util  # noqa: E402
 from elf32_util import find_symbol, read_elf32_flags  # noqa: E402
+from qemu_util import find_qemu_rh850, run_qemu_rh850, run_qemu_tricore  # noqa: E402
 
 TC162_TARGET = "tricore-tc162-unknown-none-eabi"
 TC162_STD_TARGET = "tricore-tc162-unknown-rustauto-eabi"
@@ -503,15 +503,6 @@ def gen_rust_program(seed: int) -> str:
     return "\n".join(lines)
 
 
-def _load_cdiff():
-    path = ROOT_DIR / "scripts" / "c-differential-qemu.py"
-    spec = importlib.util.spec_from_file_location("c_differential_qemu_rfuzz", path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Failed to load {path}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
 
 def _save_failure(fail_dir: Path | None, name: str, src_path: Path, detail: str) -> None:
     if fail_dir is None:
@@ -534,7 +525,6 @@ def _run_one_nostd(
     tc18_start: Path,
     rh_start: Path,
     fail_dir: Path | None,
-    cdiff,
 ) -> list[FuzzFailure]:
     failures: list[FuzzFailure] = []
     tc162_lds = ROOT_DIR / "bsp" / "tricore-tc3xx" / "qemu-testboard.x"
@@ -620,7 +610,7 @@ def _run_one_nostd(
 
             try:
                 halt_pc = find_symbol(str(elf), "_halt")
-                got = cdiff.run_qemu_tricore(str(elf), halt_pc)
+                got = run_qemu_tricore(str(elf), halt_pc)
             except Exception as exc:
                 detail = f"tc162 -O{opt} qemu error: {exc}"
                 _save_failure(fail_dir, f"rfuzz_{idx:04d}_seed{seed}_tc162_O{opt}", src_path, detail)
@@ -686,11 +676,11 @@ def _run_one_nostd(
                     _save_failure(fail_dir, f"rfuzz_{idx:04d}_seed{seed}_rh850_O2", src_path, dwarf_err)
                     failures.append(FuzzFailure(idx, seed, "nostd", RH850_TARGET, "O2", dwarf_err))
                 else:
-                    qemu_rh = cdiff.find_qemu_rh850()
+                    qemu_rh = find_qemu_rh850()
                     if qemu_rh is not None:
                         try:
                             rh_halt = find_symbol(str(elfrh), "_halt")
-                            got_rh = cdiff.run_qemu_rh850(str(elfrh), rh_halt, qemu_bin=qemu_rh)
+                            got_rh = run_qemu_rh850(str(elfrh), rh_halt, qemu_bin=qemu_rh)
                         except Exception as exc:
                             detail = f"rh850 -O2 qemu error: {exc}"
                             _save_failure(
@@ -735,7 +725,6 @@ def _run_one_rustlantis(
     rustc_target: Path,
     host_rustc: str,
     fail_dir: Path | None,
-    cdiff,
 ) -> list[FuzzFailure]:
     failures: list[FuzzFailure] = []
     env = os.environ.copy()
@@ -823,7 +812,7 @@ def _run_one_rustlantis(
 
             try:
                 halt_pc = find_symbol(str(elf), "_halt")
-                got = cdiff.run_qemu_tricore(str(elf), halt_pc)
+                got = run_qemu_tricore(str(elf), halt_pc)
             except Exception as exc:
                 detail = f"rustlantis tc162-std -O{opt} qemu error: {exc}"
                 _save_failure(
@@ -987,7 +976,6 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     fail_dir = Path(args.keep_fail_dir) if args.keep_fail_dir else None
-    cdiff = _load_cdiff()
     mode = "rustlantis" if rustlantis_bin is not None else "nostd"
     t0 = time.monotonic()
     failures: list[FuzzFailure] = []
@@ -1004,7 +992,6 @@ def main(argv: list[str] | None = None) -> int:
                     rustc_target,
                     host_rustc,
                     fail_dir,
-                    cdiff,
                 )
                 for i in range(args.count)
             ]
@@ -1042,7 +1029,6 @@ def main(argv: list[str] | None = None) -> int:
                     tc18_start,
                     rh_start,
                     fail_dir,
-                    cdiff,
                 )
                 for i in range(args.count)
             ]
