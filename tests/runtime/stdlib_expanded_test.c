@@ -115,6 +115,54 @@ int main(void) {
   assert(ra_sscanf("", "%d", &v) == EOF);
   assert(ra_sscanf("abc", "%d", &v) == 0);
 
+  /* Shared decimal float parser: strtod exponent bounds & ERANGE */
+  errno = 0;
+  assert(fabs(ra_strtod("1e308", &end) - 1e308) <= 1e-13 * 1e308 && *end == '\0' && errno == 0);
+  errno = 0;
+  assert(isinf(ra_strtod("1e309", &end)) && !signbit(ra_strtod("1e309", &end)) && *end == '\0' && errno == ERANGE);
+  errno = 0;
+  double neg_ovf = ra_strtod("-1e351", &end);
+  assert(isinf(neg_ovf) && signbit(neg_ovf) && *end == '\0' && errno == ERANGE);
+  errno = 0;
+  double pos_udf = ra_strtod("1e-325", &end);
+  assert(pos_udf == 0.0 && !signbit(pos_udf) && *end == '\0' && errno == ERANGE);
+  errno = 0;
+  double neg_udf = ra_strtod("-1e-351", &end);
+  assert(neg_udf == 0.0 && signbit(neg_udf) && *end == '\0' && errno == ERANGE);
+  errno = 0;
+  double zero_huge_exp = ra_strtod("-0.0e500", &end);
+  assert(zero_huge_exp == 0.0 && signbit(zero_huge_exp) && *end == '\0' && errno == 0);
+  errno = 0;
+  double zero_tiny_exp = ra_strtod("0.0e-500", &end);
+  assert(zero_tiny_exp == 0.0 && !signbit(zero_tiny_exp) && *end == '\0' && errno == 0);
+  errno = 0;
+  assert(ra_strtod("--1.5", &end) == 0.0 && end[0] == '-' && end[1] == '-' && errno == 0);
+
+  /* Shared decimal float parser: sscanf/vsscanf field-width truncation */
+  double d1 = 0.0;
+  char tail[32];
+  assert(ra_sscanf("-5", "%1lf", &d1) == 0);
+  assert(ra_sscanf("1.25e3", "%4lf%31s", &d1, tail) == 2);
+  assert(fabs(d1 - 1.25) < 1e-12 && strcmp(tail, "e3") == 0);
+  assert(ra_sscanf("1.25e3", "%5lf%31s", &d1, tail) == 2);
+  assert(fabs(d1 - 1.25) < 1e-12 && strcmp(tail, "e3") == 0);
+  assert(ra_sscanf("1.25e+3", "%6lf%31s", &d1, tail) == 2);
+  assert(fabs(d1 - 1.25) < 1e-12 && strcmp(tail, "e+3") == 0);
+  assert(call_vsscanf("-12.5e2rest", "%7lf%31s", &d1, tail) == 2);
+  assert(fabs(d1 - (-1250.0)) < 1e-9 && strcmp(tail, "rest") == 0);
+
+  /* vsscanf exponent bounds leave errno untouched and keep no inf/nan/hex float */
+  errno = 0;
+  d1 = 0.0;
+  assert(ra_sscanf("1e400", "%lf", &d1) == 1 && isinf(d1) && !signbit(d1) && errno == 0);
+  errno = 0;
+  d1 = 1.0;
+  assert(ra_sscanf("-1e-400", "%lf", &d1) == 1 && d1 == 0.0 && signbit(d1) && errno == 0);
+  assert(ra_sscanf("inf", "%lf", &d1) == 0);
+  assert(ra_sscanf("nan", "%lf", &d1) == 0);
+  assert(ra_sscanf("0x1.8p+1", "%lf%31s", &d1, tail) == 2);
+  assert(d1 == 0.0 && strcmp(tail, "x1.8p+1") == 0);
+
   printf("stdlib_expanded_test: PASS\n");
   return 0;
 }
