@@ -919,3 +919,121 @@ fn resolve_default_prefix_uses_rustauto_home_without_falling_back_to_home() {
         err.checked
     );
 }
+
+#[test]
+fn generate_manifest_with_precomputed_reuses_indexed_and_hashes_unindexed() {
+    let dir = unique_test_dir("manifest_precomputed_reuse");
+    fs::create_dir_all(dir.join("toolchain/bin")).unwrap();
+    fs::write(dir.join("README.txt"), b"top-level-note\n").unwrap();
+    fs::write(dir.join("toolchain/bin/rustc"), b"fake-rustc-binary").unwrap();
+    fs::write(dir.join("toolchain/EXTRA_NOTE.txt"), b"unindexed-file\n").unwrap();
+    // Existing MANIFEST.sha256 files (top-level and nested) must be excluded.
+    fs::write(dir.join("MANIFEST.sha256"), b"stale\n").unwrap();
+    fs::write(dir.join("toolchain/MANIFEST.sha256"), b"stale-nested\n").unwrap();
+
+    // Provide a sentinel precomputed digest for toolchain/bin/rustc to prove reuse
+    // without re-hashing, while leaving toolchain/EXTRA_NOTE.txt and README.txt unindexed.
+    let sentinel_digest = "a".repeat(64);
+    let mut precomputed = HashMap::new();
+    precomputed.insert("bin/rustc".to_string(), sentinel_digest.clone());
+    // Keys not matching the prefix must not be applied to top-level files.
+    precomputed.insert("README.txt".to_string(), "b".repeat(64));
+
+    let out_manifest = dir.join("out/MANIFEST.sha256");
+    let count = generate_manifest_file_with_precomputed(
+        &dir,
+        &out_manifest,
+        Some(("toolchain/", &precomputed)),
+    )
+    .expect("generate manifest with precomputed digests");
+    assert_eq!(count, 3);
+
+    let readme_digest = sha256_bytes(b"top-level-note\n");
+    let extra_digest = sha256_bytes(b"unindexed-file\n");
+    let expected = format!(
+        "{readme_digest}  ./README.txt\n\
+         {extra_digest}  ./toolchain/EXTRA_NOTE.txt\n\
+         {sentinel_digest}  ./toolchain/bin/rustc\n"
+    );
+    let actual = fs::read_to_string(&out_manifest).unwrap();
+    assert_eq!(actual, expected);
+
+    // Also verify the all-precomputed path (no fallback hashing needed).
+    let mut all_precomputed = HashMap::new();
+    all_precomputed.insert("README.txt".to_string(), readme_digest.clone());
+    all_precomputed.insert("toolchain/EXTRA_NOTE.txt".to_string(), extra_digest.clone());
+    all_precomputed.insert("toolchain/bin/rustc".to_string(), sentinel_digest.clone());
+    let all_out = dir.join("out/ALL_PRECOMPUTED.sha256");
+    let all_count =
+        generate_manifest_file_with_precomputed(&dir, &all_out, Some(("", &all_precomputed)))
+            .expect("generate manifest with all digests precomputed");
+    assert_eq!(all_count, 3);
+    assert_eq!(fs::read_to_string(&all_out).unwrap(), expected);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn generate_manifest_skips_symlinks_and_rejects_empty_regular_file_set() {
+    use std::os::unix::fs::symlink;
+
+    let dir = unique_test_dir("manifest_symlinks_and_empty");
+    let outside = unique_test_dir("manifest_symlink_target");
+    let target_file = outside.join("secret.txt");
+    fs::write(&target_file, b"outside-content").unwrap();
+
+    symlink(&target_file, dir.join("link_file.txt")).unwrap();
+    symlink(&outside, dir.join("link_dir")).unwrap();
+    fs::write(dir.join("MANIFEST.sha256"), b"existing-manifest\n").unwrap();
+
+    // Only symlinks and MANIFEST.sha256 exist -> must fail with empty-directory error.
+    let out_manifest = dir.join("MANIFEST.sha256");
+    let err = generate_manifest_file(&dir, &out_manifest)
+        .expect_err("directory with only symlinks and MANIFEST.sha256 must fail");
+    assert!(
+        err.contains("no regular files found to hash in"),
+        "unexpected error: {err}"
+    );
+
+    // Add a regular file; symlinks must still be skipped while the regular file is hashed.
+    fs::write(dir.join("real.txt"), b"real-payload").unwrap();
+    let count = generate_manifest_file(&dir, &out_manifest)
+        .expect("manifest should succeed once a regular file exists");
+    assert_eq!(count, 1);
+    let expected = format!("{}  ./real.txt\n", sha256_bytes(b"real-payload"));
+    assert_eq!(fs::read_to_string(&out_manifest).unwrap(), expected);
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn generate_manifest_supports_relative_output_path_without_parent_dir() {
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    let dir = unique_test_dir("manifest_relative_out");
+    fs::write(dir.join("alpha.txt"), b"alpha").unwrap();
+
+    let rel_name = format!(
+        ".rustauto_test_rel_manifest_{}_{}.sha256",
+        std::process::id(),
+        TEST_DIR_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let rel_path = Path::new(&rel_name);
+    assert_eq!(rel_path.parent(), Some(Path::new("")));
+    let _cleanup = RemoveOnDrop(rel_path.to_path_buf());
+
+    let count = generate_manifest_file(&dir, rel_path)
+        .expect("generate_manifest_file should handle relative path with empty parent");
+    assert_eq!(count, 1);
+    let expected = format!("{}  ./alpha.txt\n", sha256_bytes(b"alpha"));
+    assert_eq!(fs::read_to_string(rel_path).unwrap(), expected);
+
+    let _ = fs::remove_dir_all(&dir);
+}
