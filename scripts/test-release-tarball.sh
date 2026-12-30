@@ -423,6 +423,32 @@ echo "[test-release-tarball] Running clean-room CLI and helper script smoke chec
 echo "[test-release-tarball] Running rustauto-self-test against ${INSTALL_PREFIX}..."
 "${INSTALL_PREFIX}/bin/rustauto-self-test" --prefix "${INSTALL_PREFIX}" --rustup-toolchain "${LINK_NAME}"
 
+echo "[test-release-tarball] Verifying installed run-qkit.py --skip-compile fails closed with INCOMPLETE..."
+TC162_SYSROOT_LIB="${INSTALL_PREFIX}/lib/rustlib/tricore-tc162-unknown-none-eabi/lib"
+if [[ ! -f "${TC162_SYSROOT_LIB}/start.o" || ! -f "${TC162_SYSROOT_LIB}/default.ld" ]]; then
+  echo "ERROR: installed prefix missing staged tricore-tc162 sysroot start.o or default.ld under ${TC162_SYSROOT_LIB}." >&2
+  exit 1
+fi
+QKIT_PARTIAL_OUT="${CLEAN_ROOT}/qkit-partial"
+if (cd "${CLEAN_ROOT}" && "${INSTALL_PREFIX}/scripts/run-qkit.py" \
+  --prefix "${INSTALL_PREFIX}" \
+  --out-dir "${QKIT_PARTIAL_OUT}" \
+  --skip-compile >/dev/null 2>&1); then
+  echo "ERROR: installed run-qkit.py --skip-compile unexpectedly exited 0." >&2
+  exit 1
+fi
+python3 -c '
+import json, pathlib, sys
+doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert doc["verdict"] == "INCOMPLETE", doc["verdict"]
+gates = {g["id"]: g for g in doc["gates"]}
+assert gates["QKIT-SELF-TEST"]["status"] == "PASS", gates["QKIT-SELF-TEST"]
+assert "status=None" not in gates["QKIT-SELF-TEST"]["detail"], gates["QKIT-SELF-TEST"]
+assert "passed=True" in gates["QKIT-SELF-TEST"]["detail"], gates["QKIT-SELF-TEST"]
+assert gates["QKIT-SAFETY-CHECK"]["status"] == "PASS", gates["QKIT-SAFETY-CHECK"]
+assert gates["QKIT-REPRO-COMPILE"]["status"] == "SKIPPED", gates["QKIT-REPRO-COMPILE"]
+' "${QKIT_PARTIAL_OUT}/TQR.json"
+
 check_cargo_example_fmt() {
   local example_name="$1"
   if [[ ! -f "${PKG_DIR}/examples/${example_name}/rust-toolchain.toml" ]]; then
@@ -569,6 +595,44 @@ if (( SKIP_TARGET_BUILDS == 0 )); then
   if ! grep -qx "RUSTAUTO_STACK_ANALYZER:FILEPATH=${INSTALL_PREFIX}/bin/rustauto-stack-analyzer" "${CMAKE_DEMO_BUILD}/CMakeCache.txt"; then
     echo "ERROR: CMake did not resolve RUSTAUTO_STACK_ANALYZER from installed prefix ${INSTALL_PREFIX}/bin/rustauto-stack-analyzer." >&2
     exit 1
+  fi
+
+  echo "[test-release-tarball] Verifying installed run-qkit.py full qualification on RH850..."
+  QKIT_RH850_OUT="${CLEAN_ROOT}/qkit-rh850"
+  (
+    cd "${CLEAN_ROOT}"
+    "${INSTALL_PREFIX}/scripts/run-qkit.py" \
+      --prefix "${INSTALL_PREFIX}" \
+      --out-dir "${QKIT_RH850_OUT}" \
+      --target rh850-g4mh-unknown-none-eabi >/dev/null
+  )
+  python3 -c '
+import json, pathlib, sys
+doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert doc["verdict"] == "PASS", doc["verdict"]
+gates = {g["id"]: g for g in doc["gates"]}
+assert gates["QKIT-SAFETY-CHECK"]["status"] == "PASS", gates["QKIT-SAFETY-CHECK"]
+assert gates["QKIT-REPRO-COMPILE"]["status"] == "PASS", gates["QKIT-REPRO-COMPILE"]
+' "${QKIT_RH850_OUT}/TQR.json"
+
+  if command -v qemu-system-tricore >/dev/null 2>&1; then
+    echo "[test-release-tarball] Verifying installed run-qkit.py --qemu-tricore reuses staged sysroot artifacts..."
+    QKIT_QEMU_OUT="${CLEAN_ROOT}/qkit-qemu-tricore"
+    (
+      cd "${CLEAN_ROOT}"
+      "${INSTALL_PREFIX}/scripts/run-qkit.py" \
+        --prefix "${INSTALL_PREFIX}" \
+        --out-dir "${QKIT_QEMU_OUT}" \
+        --target tricore-tc162-unknown-none-eabi \
+        --qemu-tricore >/dev/null
+    )
+    python3 -c '
+import json, pathlib, sys
+doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert doc["verdict"] == "PASS", doc["verdict"]
+gates = {g["id"]: g for g in doc["gates"]}
+assert gates["QKIT-QEMU-TRICORE"]["status"] == "PASS", gates["QKIT-QEMU-TRICORE"]
+' "${QKIT_QEMU_OUT}/TQR.json"
   fi
 fi
 
