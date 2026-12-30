@@ -1,10 +1,28 @@
 //! Deterministic Motorola S-Record (S19, S28, S37) encoder and decoder.
 
 use crate::{FlashImage, Region};
-use std::fmt::Write as _;
 
 /// Default data bytes per Motorola S-Record line.
 pub const DEFAULT_SREC_WIDTH: usize = 16;
+
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+const MAX_SREC_BYTES: usize = 260;
+
+const HEX_DECODE: [u8; 256] = {
+    let mut table = [0xFFu8; 256];
+    let mut i = 0u8;
+    while i < 10 {
+        table[(b'0' + i) as usize] = i;
+        i += 1;
+    }
+    let mut i = 0u8;
+    while i < 6 {
+        table[(b'A' + i) as usize] = 10 + i;
+        table[(b'a' + i) as usize] = 10 + i;
+        i += 1;
+    }
+    table
+};
 
 /// Motorola S-Record address width variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -94,20 +112,46 @@ impl Default for SrecOptions {
     }
 }
 
-fn push_srec_line(out: &mut String, rec_type: u8, addr_bytes: &[u8], payload: &[u8]) {
+#[inline]
+fn push_hex_byte(out: &mut Vec<u8>, b: u8) {
+    out.push(HEX_UPPER[usize::from(b >> 4)]);
+    out.push(HEX_UPPER[usize::from(b & 0x0F)]);
+}
+
+fn push_srec_line(out: &mut Vec<u8>, rec_type: u8, addr_bytes: &[u8], payload: &[u8]) {
     let count = (addr_bytes.len() + payload.len() + 1) as u8;
     let mut sum = count;
-    let _ = write!(out, "S{rec_type}{count:02X}");
+    out.push(b'S');
+    out.push(b'0' + rec_type);
+    push_hex_byte(out, count);
     for &b in addr_bytes {
         sum = sum.wrapping_add(b);
-        let _ = write!(out, "{b:02X}");
+        push_hex_byte(out, b);
     }
     for &b in payload {
         sum = sum.wrapping_add(b);
-        let _ = write!(out, "{b:02X}");
+        push_hex_byte(out, b);
     }
     let checksum = !sum;
-    let _ = writeln!(out, "{checksum:02X}");
+    push_hex_byte(out, checksum);
+    out.push(b'\n');
+}
+
+fn estimate_srec_capacity(image: &FlashImage, addr_len: usize, record_width: usize) -> usize {
+    // S0030000FC\n (11 bytes) + termination line (7 + 2 * addr_len bytes).
+    let line_overhead = 7usize.saturating_add(addr_len.saturating_mul(2));
+    let mut cap = 11usize.saturating_add(line_overhead);
+    for region in image.regions() {
+        let data_len = region.data.len();
+        if data_len == 0 {
+            continue;
+        }
+        let records = data_len.div_ceil(record_width);
+        cap = cap
+            .saturating_add(records.saturating_mul(line_overhead))
+            .saturating_add(data_len.saturating_mul(2));
+    }
+    cap
 }
 
 fn encode_addr(addr: u32, variant: SrecVariant) -> [u8; 4] {
@@ -148,7 +192,7 @@ pub fn encode_srec(image: &FlashImage, opts: &SrecOptions) -> Result<String, Str
         }
     }
 
-    let mut out = String::new();
+    let mut out = Vec::with_capacity(estimate_srec_capacity(image, addr_len, opts.record_width));
     // Deterministic empty S0 header (no build paths or timestamps).
     push_srec_line(&mut out, 0, &[0x00, 0x00], &[]);
 
@@ -182,7 +226,7 @@ pub fn encode_srec(image: &FlashImage, opts: &SrecOptions) -> Result<String, Str
         &[],
     );
 
-    Ok(out)
+    String::from_utf8(out).map_err(|e| format!("internal S-Record UTF-8 error: {e}"))
 }
 
 /// Decoded Motorola S-Record content.
@@ -192,9 +236,40 @@ pub struct DecodedSrec {
     pub start_address: Option<u32>,
 }
 
-fn parse_hex_byte(s: &str, line_no: usize) -> Result<u8, String> {
-    u8::from_str_radix(s, 16)
-        .map_err(|_| format!("invalid hex byte '{s}' on S-Record line {line_no}"))
+#[inline]
+fn decode_hex_pair(
+    pair: [u8; 2],
+    hex: &str,
+    byte_idx: usize,
+    line_no: usize,
+) -> Result<u8, String> {
+    let hi = HEX_DECODE[usize::from(pair[0])];
+    let lo = HEX_DECODE[usize::from(pair[1])];
+    if (hi | lo) & 0xF0 != 0 {
+        let off = byte_idx * 2;
+        let pair_str = &hex[off..off + 2];
+        return Err(format!(
+            "invalid hex byte '{pair_str}' on S-Record line {line_no}"
+        ));
+    }
+    Ok((hi << 4) | lo)
+}
+
+#[inline]
+fn push_data_record(raw_regions: &mut Vec<Region>, addr: u32, data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    if let Some(last) = raw_regions.last_mut()
+        && last.end() == u64::from(addr)
+    {
+        last.data.extend_from_slice(data);
+    } else {
+        raw_regions.push(Region {
+            start: addr,
+            data: data.to_vec(),
+        });
+    }
 }
 
 /// Decode and validate Motorola S-Record text (`S0`..`S9`) into merged sorted regions.
@@ -202,6 +277,7 @@ pub fn decode_srec(text: &str) -> Result<DecodedSrec, String> {
     let mut raw_regions: Vec<Region> = Vec::new();
     let mut start_address: Option<u32> = None;
     let mut saw_term = false;
+    let mut bytes = [0u8; MAX_SREC_BYTES];
 
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
@@ -227,29 +303,41 @@ pub fn decode_srec(text: &str) -> Result<DecodedSrec, String> {
             .ok_or_else(|| format!("invalid S-Record type on line {line_no}"))?;
 
         let hex = &rest[1..];
-        let mut bytes = Vec::with_capacity(hex.len() / 2);
-        for pair in (0..hex.len()).step_by(2) {
-            bytes.push(parse_hex_byte(&hex[pair..pair + 2], line_no)?);
-        }
-        let count = usize::from(bytes[0]);
-        if bytes.len() != count + 1 {
+        let (hex_pairs, _) = hex.as_bytes().as_chunks::<2>();
+        let byte_len = hex_pairs.len();
+        if byte_len > bytes.len() {
+            let count = usize::from(decode_hex_pair(hex_pairs[0], hex, 0, line_no)?);
+            for (i, &pair) in hex_pairs.iter().enumerate().skip(1) {
+                let _ = decode_hex_pair(pair, hex, i, line_no)?;
+            }
             return Err(format!(
                 "S-Record byte count mismatch on line {line_no}: header says {count}, got {}",
-                bytes.len() - 1
+                byte_len - 1
             ));
         }
-        let sum = bytes[..bytes.len() - 1]
-            .iter()
-            .fold(0u8, |acc, &b| acc.wrapping_add(b));
-        let expected_cksum = !sum;
-        let actual_cksum = *bytes.last().unwrap_or(&0);
+
+        let mut sum = 0u8;
+        for (i, &pair) in hex_pairs.iter().enumerate() {
+            let b = decode_hex_pair(pair, hex, i, line_no)?;
+            bytes[i] = b;
+            sum = sum.wrapping_add(b);
+        }
+        let count = usize::from(bytes[0]);
+        if byte_len != count + 1 {
+            return Err(format!(
+                "S-Record byte count mismatch on line {line_no}: header says {count}, got {}",
+                byte_len - 1
+            ));
+        }
+        let actual_cksum = bytes[byte_len - 1];
+        let expected_cksum = !sum.wrapping_sub(actual_cksum);
         if actual_cksum != expected_cksum {
             return Err(format!(
                 "S-Record checksum mismatch on line {line_no}: got 0x{actual_cksum:02X}, expected 0x{expected_cksum:02X}"
             ));
         }
 
-        let body = &bytes[1..bytes.len() - 1];
+        let body = &bytes[1..byte_len - 1];
         match rec_type {
             0 | 5 | 6 => {
                 // Header or record count record.
@@ -259,39 +347,21 @@ pub fn decode_srec(text: &str) -> Result<DecodedSrec, String> {
                     return Err(format!("truncated S1 record on line {line_no}"));
                 }
                 let addr = u32::from(u16::from_be_bytes([body[0], body[1]]));
-                let data = &body[2..];
-                if !data.is_empty() {
-                    raw_regions.push(Region {
-                        start: addr,
-                        data: data.to_vec(),
-                    });
-                }
+                push_data_record(&mut raw_regions, addr, &body[2..]);
             }
             2 => {
                 if body.len() < 3 {
                     return Err(format!("truncated S2 record on line {line_no}"));
                 }
                 let addr = u32::from_be_bytes([0, body[0], body[1], body[2]]);
-                let data = &body[3..];
-                if !data.is_empty() {
-                    raw_regions.push(Region {
-                        start: addr,
-                        data: data.to_vec(),
-                    });
-                }
+                push_data_record(&mut raw_regions, addr, &body[3..]);
             }
             3 => {
                 if body.len() < 4 {
                     return Err(format!("truncated S3 record on line {line_no}"));
                 }
                 let addr = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
-                let data = &body[4..];
-                if !data.is_empty() {
-                    raw_regions.push(Region {
-                        start: addr,
-                        data: data.to_vec(),
-                    });
-                }
+                push_data_record(&mut raw_regions, addr, &body[4..]);
             }
             7 => {
                 if body.len() != 4 {
@@ -340,9 +410,127 @@ pub fn decode_srec(text: &str) -> Result<DecodedSrec, String> {
 mod tests {
     use super::*;
 
+    fn make_line(rec_type: u8, addr: &[u8], payload: &[u8]) -> String {
+        let mut out = Vec::new();
+        push_srec_line(&mut out, rec_type, addr, payload);
+        String::from_utf8(out).unwrap()
+    }
+
     #[test]
     fn decode_srec_rejects_even_length_non_ascii_without_panic() {
         let err = decode_srec("S1éééé\n").expect_err("non-ASCII S-Record line must fail cleanly");
         assert!(err.contains("non-ASCII"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn encode_and_decode_srec_handles_variant_and_max_width_boundaries() {
+        let data: Vec<u8> = (0..250).map(|i| (i & 0xFF) as u8).collect();
+        let img = FlashImage::from_regions(
+            44,
+            0xFFFF_FF06,
+            vec![Region {
+                start: 0xFFFF_FF06,
+                data: data.clone(),
+            }],
+        )
+        .unwrap();
+
+        let opts = SrecOptions {
+            variant: SrecVariant::S37,
+            record_width: 250,
+        };
+        let encoded = encode_srec(&img, &opts).unwrap();
+        assert!(encoded.starts_with("S0030000FC\n"));
+        let decoded = decode_srec(&encoded).unwrap();
+        assert_eq!(decoded.regions.len(), 1);
+        assert_eq!(decoded.regions[0].start, 0xFFFF_FF06);
+        assert_eq!(decoded.regions[0].data, data);
+        assert_eq!(decoded.start_address, Some(0xFFFF_FF06));
+    }
+
+    #[test]
+    fn decode_srec_coalesces_out_of_order_and_lowercase_records() {
+        let mut text = String::from("S0030000FC\n");
+        let s3_b = make_line(3, &0x8000_0004u32.to_be_bytes(), &[0x05, 0x06, 0x07, 0x08]);
+        text.push('S');
+        text.push_str(&s3_b[1..].to_ascii_lowercase());
+        text.push_str(&make_line(
+            3,
+            &0x8000_0000u32.to_be_bytes(),
+            &[0x01, 0x02, 0x03, 0x04],
+        ));
+        text.push_str(&make_line(3, &0x8000_0008u32.to_be_bytes(), &[0x09, 0x0A]));
+        text.push_str(&make_line(7, &0x8000_0000u32.to_be_bytes(), &[]));
+
+        let decoded = decode_srec(&text).unwrap();
+        assert_eq!(decoded.regions.len(), 1);
+        assert_eq!(decoded.regions[0].start, 0x8000_0000);
+        assert_eq!(
+            decoded.regions[0].data,
+            vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A]
+        );
+        assert_eq!(decoded.start_address, Some(0x8000_0000));
+    }
+
+    #[test]
+    fn decode_srec_rejects_overlapping_and_overflowing_records() {
+        let mut overlap = String::from("S0030000FC\n");
+        overlap.push_str(&make_line(
+            1,
+            &0x1000u16.to_be_bytes(),
+            &[0xAA, 0xBB, 0xCC, 0xDD],
+        ));
+        overlap.push_str(&make_line(1, &0x1002u16.to_be_bytes(), &[0xEE, 0xFF]));
+        overlap.push_str("S9030000FC\n");
+        let err = decode_srec(&overlap).unwrap_err();
+        assert!(err.contains("overlapping"), "unexpected error: {err}");
+
+        let mut overflow = String::from("S0030000FC\n");
+        overflow.push_str(&make_line(
+            3,
+            &0xFFFF_FFFEu32.to_be_bytes(),
+            &[0x01, 0x02, 0x03, 0x04],
+        ));
+        overflow.push_str(&make_line(7, &0x0000_0000u32.to_be_bytes(), &[]));
+        let err = decode_srec(&overflow).unwrap_err();
+        assert!(err.contains("overflows 32-bit"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn decode_srec_rejects_oversized_invalid_hex_and_bad_checksum() {
+        // 261 decoded bytes (> 260 stack buffer) with valid hex -> byte count mismatch.
+        let mut oversized_valid = String::from("S3FF");
+        oversized_valid.push_str(&"AA".repeat(260));
+        oversized_valid.push_str("\nS70500000000FA\n");
+        let err = decode_srec(&oversized_valid).unwrap_err();
+        assert!(
+            err.contains("byte count mismatch"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains("header says 255, got 260"),
+            "unexpected error: {err}"
+        );
+
+        // 261 decoded bytes with invalid hex -> invalid hex byte error.
+        let mut oversized_bad_hex = String::from("S3FF");
+        oversized_bad_hex.push_str(&"AA".repeat(259));
+        oversized_bad_hex.push_str("ZZ\nS70500000000FA\n");
+        let err = decode_srec(&oversized_bad_hex).unwrap_err();
+        assert!(
+            err.contains("invalid hex byte 'ZZ'"),
+            "unexpected error: {err}"
+        );
+
+        // Normal-length invalid hex.
+        let err = decode_srec("S1050000G123FF\nS9030000FC\n").unwrap_err();
+        assert!(
+            err.contains("invalid hex byte 'G1'"),
+            "unexpected error: {err}"
+        );
+
+        // Bad checksum.
+        let err = decode_srec("S1040000AA00\nS9030000FC\n").unwrap_err();
+        assert!(err.contains("checksum mismatch"), "unexpected error: {err}");
     }
 }
