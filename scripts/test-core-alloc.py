@@ -13,6 +13,8 @@ Compiles `tests/validation/val_core_alloc_suite.rs` with `RUSTC_BOOTSTRAP=1`
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 import json
 import os
@@ -108,11 +110,19 @@ def _run_self_test() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    default_jobs = cli_util.default_jobs()
     parser = argparse.ArgumentParser(
         description="Custom #![no_std] test harness + core/alloc QEMU validation"
     )
     parser.add_argument("--opt-levels", default="0,2,z")
     parser.add_argument("--json", dest="json_out", default=None)
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=cli_util.positive_int,
+        default=default_jobs,
+        help=f"Maximum concurrent test workers (default: {default_jobs}).",
+    )
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
 
@@ -248,7 +258,9 @@ def main(argv: list[str] | None = None) -> int:
         # 2. TriCore tc37x QEMU across opt levels (disable default 12K heap since FreeListAlloc owns 12K).
         tc162_lds = ROOT_DIR / "bsp" / "tricore-tc3xx" / "qemu-testboard.x"
         tc162_link_extra = ["-C", "link-arg=--defsym=__HEAP_SIZE=0"]
-        for opt in opt_levels:
+        qemu_rh = find_qemu_rh850()
+
+        def run_tc162_opt(opt: str) -> CaseResult:
             sub = work / f"tc162_O{opt}"
             sub.mkdir()
             elf = sub / f"core_alloc_O{opt}.elf"
@@ -262,98 +274,79 @@ def main(argv: list[str] | None = None) -> int:
                 extra_link_args=tc162_link_extra,
             )
             if proc.returncode != 0:
-                results.append(
-                    CaseResult(f"tc162-O{opt}", TC162_TARGET, f"O{opt}", False, proc.stderr.strip()[:500])
-                )
-                continue
+                return CaseResult(f"tc162-O{opt}", TC162_TARGET, f"O{opt}", False, proc.stderr.strip()[:500])
             dwarf_err = cli_util.verify_dwarf(dwarfdump, elf)
             if dwarf_err:
-                results.append(CaseResult(f"tc162-O{opt}", TC162_TARGET, f"O{opt}", False, dwarf_err))
-                continue
+                return CaseResult(f"tc162-O{opt}", TC162_TARGET, f"O{opt}", False, dwarf_err)
             halt_pc = find_symbol(str(elf), "_halt")
             got = run_qemu_tricore(str(elf), halt_pc)
             if got == expected and expected != 0:
-                results.append(
-                    CaseResult(
-                        f"tc162-O{opt}",
-                        TC162_TARGET,
-                        f"O{opt}",
-                        True,
-                        f"d2=0x{got:08x} == host=0x{expected:08x}",
-                    )
+                return CaseResult(
+                    f"tc162-O{opt}",
+                    TC162_TARGET,
+                    f"O{opt}",
+                    True,
+                    f"d2=0x{got:08x} == host=0x{expected:08x}",
                 )
-            else:
-                _, failed, first_idx = decode_harness_code(got)
-                fail_name = (
-                    test_names[first_idx]
-                    if first_idx is not None and 0 <= first_idx < len(test_names)
-                    else f"idx={first_idx}"
-                )
-                results.append(
-                    CaseResult(
-                        f"tc162-O{opt}",
-                        TC162_TARGET,
-                        f"O{opt}",
-                        False,
-                        f"d2=0x{got:08x} != host=0x{expected:08x} failed={failed} first={fail_name}",
-                    )
-                )
+            _, failed_cnt, first_idx = decode_harness_code(got)
+            fail_name = (
+                test_names[first_idx]
+                if first_idx is not None and 0 <= first_idx < len(test_names)
+                else f"idx={first_idx}"
+            )
+            return CaseResult(
+                f"tc162-O{opt}",
+                TC162_TARGET,
+                f"O{opt}",
+                False,
+                f"d2=0x{got:08x} != host=0x{expected:08x} failed={failed_cnt} first={fail_name}",
+            )
 
         # 3. Negative fail-closed harness test: host oracle vs. QEMU tc37x.
-        neg_dir = work / "neg_tc162"
-        neg_dir.mkdir()
-        neg_rs = neg_dir / "neg_harness.rs"
-        neg_rs.write_text(NEG_FIXTURE_RS.format(HARNESS_PATH=str(harness_rs)), encoding="utf-8")
-        neg_host_bin = neg_dir / "neg_host"
-        neg_host_comp = subprocess.run(
-            [host_rustc, "--test", "--edition=2024", "-O", str(neg_rs), "-o", str(neg_host_bin)],
-            cwd=neg_dir,
-            env=env,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        expected_neg: int | None = None
-        if neg_host_comp.returncode != 0:
-            results.append(
-                CaseResult(
+        def run_neg_harness() -> CaseResult:
+            neg_dir = work / "neg_tc162"
+            neg_dir.mkdir()
+            neg_rs = neg_dir / "neg_harness.rs"
+            neg_rs.write_text(NEG_FIXTURE_RS.format(HARNESS_PATH=str(harness_rs)), encoding="utf-8")
+            neg_host_bin = neg_dir / "neg_host"
+            neg_host_comp = subprocess.run(
+                [host_rustc, "--test", "--edition=2024", "-O", str(neg_rs), "-o", str(neg_host_bin)],
+                cwd=neg_dir,
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if neg_host_comp.returncode != 0:
+                return CaseResult(
                     "tc162-neg-harness",
                     TC162_TARGET,
                     "O2",
                     False,
                     f"host neg compile failed: {neg_host_comp.stderr.strip()[:400]}",
                 )
-            )
-        else:
             neg_host_run = subprocess.run(
                 [str(neg_host_bin)], text=True, capture_output=True, check=False, timeout=10
             )
             nm = RESULT_LINE_RE.search(neg_host_run.stdout)
             if neg_host_run.returncode != 1 or nm is None:
-                results.append(
-                    CaseResult(
-                        "tc162-neg-harness",
-                        TC162_TARGET,
-                        "O2",
-                        False,
-                        f"host neg rc={neg_host_run.returncode} out={neg_host_run.stdout.strip()[:200]}",
-                    )
+                return CaseResult(
+                    "tc162-neg-harness",
+                    TC162_TARGET,
+                    "O2",
+                    False,
+                    f"host neg rc={neg_host_run.returncode} out={neg_host_run.stdout.strip()[:200]}",
                 )
-            else:
-                expected_neg = int(nm.group(1), 16)
-                neg_ok, neg_failed, _ = decode_harness_code(expected_neg)
-                if neg_ok or neg_failed != 1:
-                    results.append(
-                        CaseResult(
-                            "tc162-neg-harness",
-                            TC162_TARGET,
-                            "O2",
-                            False,
-                            f"host neg bad code=0x{expected_neg:08x}",
-                        )
-                    )
-                    expected_neg = None
-        if expected_neg is not None:
+            expected_neg = int(nm.group(1), 16)
+            neg_ok, neg_failed, _ = decode_harness_code(expected_neg)
+            if neg_ok or neg_failed != 1:
+                return CaseResult(
+                    "tc162-neg-harness",
+                    TC162_TARGET,
+                    "O2",
+                    False,
+                    f"host neg bad code=0x{expected_neg:08x}",
+                )
             neg_elf = neg_dir / "neg_harness.elf"
             neg_proc = build_nostd_test(
                 neg_rs,
@@ -366,78 +359,85 @@ def main(argv: list[str] | None = None) -> int:
                 extra_link_args=tc162_link_extra,
             )
             if neg_proc.returncode != 0:
-                results.append(
-                    CaseResult("tc162-neg-harness", TC162_TARGET, "O2", False, neg_proc.stderr.strip()[:500])
+                return CaseResult(
+                    "tc162-neg-harness", TC162_TARGET, "O2", False, neg_proc.stderr.strip()[:500]
                 )
-            else:
-                halt_pc = find_symbol(str(neg_elf), "_halt")
-                got_neg = run_qemu_tricore(str(neg_elf), halt_pc)
-                results.append(
-                    CaseResult(
-                        "tc162-neg-harness",
-                        TC162_TARGET,
-                        "O2",
-                        got_neg == expected_neg,
-                        f"d2=0x{got_neg:08x} (expect host=0x{expected_neg:08x})",
-                    )
-                )
+            halt_pc = find_symbol(str(neg_elf), "_halt")
+            got_neg = run_qemu_tricore(str(neg_elf), halt_pc)
+            return CaseResult(
+                "tc162-neg-harness",
+                TC162_TARGET,
+                "O2",
+                got_neg == expected_neg,
+                f"d2=0x{got_neg:08x} (expect host=0x{expected_neg:08x})",
+            )
 
         # 4. TriCore TC1.8 (-O2) ELF e_flags + DWARF.
-        sub18 = work / "tc18_O2"
-        sub18.mkdir()
-        elf18 = sub18 / "core_alloc_tc18.elf"
-        p18 = build_nostd_test(
-            suite_rs, TC18_TARGET, "2", ROOT_DIR / "bsp" / "tricore-tc4xx" / "ram-hil.x", tc18_start, elf18
-        )
-        if p18.returncode != 0:
-            results.append(CaseResult("tc18-O2-elf", TC18_TARGET, "O2", False, p18.stderr.strip()[:500]))
-        else:
+        def run_tc18_elf() -> CaseResult:
+            sub18 = work / "tc18_O2"
+            sub18.mkdir()
+            elf18 = sub18 / "core_alloc_tc18.elf"
+            p18 = build_nostd_test(
+                suite_rs, TC18_TARGET, "2", ROOT_DIR / "bsp" / "tricore-tc4xx" / "ram-hil.x", tc18_start, elf18
+            )
+            if p18.returncode != 0:
+                return CaseResult("tc18-O2-elf", TC18_TARGET, "O2", False, p18.stderr.strip()[:500])
             ef = read_elf32_flags(str(elf18))
             derr = cli_util.verify_dwarf(dwarfdump, elf18)
-            results.append(
-                CaseResult(
-                    "tc18-O2-elf",
-                    TC18_TARGET,
-                    "O2",
-                    ef == TC18_EFLAGS and derr is None,
-                    f"e_flags=0x{ef:x}" + (f" {derr}" if derr else " dwarf=ok"),
-                )
+            return CaseResult(
+                "tc18-O2-elf",
+                TC18_TARGET,
+                "O2",
+                ef == TC18_EFLAGS and derr is None,
+                f"e_flags=0x{ef:x}" + (f" {derr}" if derr else " dwarf=ok"),
             )
 
         # 5. RH850 G4MH (-O2) ELF e_flags + DWARF.
-        subrh = work / "rh850_O2"
-        subrh.mkdir()
-        elfrh = subrh / "core_alloc_rh850.elf"
-        prh = build_nostd_test(
-            suite_rs, RH850_TARGET, "2", ROOT_DIR / "bsp" / "rh850-u2x" / "memory.x", rh_start, elfrh
-        )
-        if prh.returncode != 0:
-            results.append(CaseResult("rh850-O2-elf", RH850_TARGET, "O2", False, prh.stderr.strip()[:500]))
-        else:
+        def run_rh850_elf() -> CaseResult:
+            subrh = work / "rh850_O2"
+            subrh.mkdir()
+            elfrh = subrh / "core_alloc_rh850.elf"
+            prh = build_nostd_test(
+                suite_rs, RH850_TARGET, "2", ROOT_DIR / "bsp" / "rh850-u2x" / "memory.x", rh_start, elfrh
+            )
+            if prh.returncode != 0:
+                return CaseResult("rh850-O2-elf", RH850_TARGET, "O2", False, prh.stderr.strip()[:500])
             ef = read_elf32_flags(str(elfrh))
             derr = cli_util.verify_dwarf(dwarfdump, elfrh)
             ok = ef == RH850_EFLAGS and derr is None
             detail = f"e_flags=0x{ef:x}" + (f" {derr}" if derr else " dwarf=ok")
-            if ok:
-                qemu_rh = find_qemu_rh850()
-                if qemu_rh is not None:
-                    halt_pc = find_symbol(str(elfrh), "_halt")
-                    got_rh = run_qemu_rh850(str(elfrh), halt_pc, qemu_bin=qemu_rh)
-                    if got_rh == expected and expected != 0:
-                        detail += f" r10=0x{got_rh:08x} == host=0x{expected:08x}"
-                    else:
-                        ok = False
-                        _, failed_rh, first_idx_rh = decode_harness_code(got_rh)
-                        fail_name = (
-                            test_names[first_idx_rh]
-                            if first_idx_rh is not None and 0 <= first_idx_rh < len(test_names)
-                            else f"idx={first_idx_rh}"
-                        )
-                        detail += (
-                            f" r10=0x{got_rh:08x} != host=0x{expected:08x} "
-                            f"failed={failed_rh} first={fail_name}"
-                        )
-            results.append(CaseResult("rh850-O2-elf", RH850_TARGET, "O2", ok, detail))
+            if ok and qemu_rh is not None:
+                halt_pc = find_symbol(str(elfrh), "_halt")
+                got_rh = run_qemu_rh850(str(elfrh), halt_pc, qemu_bin=qemu_rh)
+                if got_rh == expected and expected != 0:
+                    detail += f" r10=0x{got_rh:08x} == host=0x{expected:08x}"
+                else:
+                    ok = False
+                    _, failed_rh, first_idx_rh = decode_harness_code(got_rh)
+                    fail_name = (
+                        test_names[first_idx_rh]
+                        if first_idx_rh is not None and 0 <= first_idx_rh < len(test_names)
+                        else f"idx={first_idx_rh}"
+                    )
+                    detail += (
+                        f" r10=0x{got_rh:08x} != host=0x{expected:08x} "
+                        f"failed={failed_rh} first={fail_name}"
+                    )
+            return CaseResult("rh850-O2-elf", RH850_TARGET, "O2", ok, detail)
+
+        tasks: list[Callable[[], CaseResult]] = [
+            (lambda o=opt: run_tc162_opt(o)) for opt in opt_levels
+        ]
+        tasks.extend([run_neg_harness, run_tc18_elf, run_rh850_elf])
+
+        if args.jobs == 1 or len(tasks) <= 1:
+            for task in tasks:
+                results.append(task())
+        else:
+            with ThreadPoolExecutor(max_workers=min(args.jobs, len(tasks))) as pool:
+                futs = [pool.submit(task) for task in tasks]
+                for fut in futs:
+                    results.append(fut.result())
 
     passed = sum(1 for r in results if r.passed)
     failed = len(results) - passed

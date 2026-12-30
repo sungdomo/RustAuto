@@ -13,12 +13,15 @@ Compiles `tests/clang/abi_torture_c.c` and `tests/clang/abi_torture_rust.rs`:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
@@ -58,6 +61,73 @@ def build_opt_matrix(opt_levels: list[str]) -> list[tuple[str, str]]:
     return pairs
 
 
+CObjectKey = tuple[str, str, str, tuple[str, ...]]
+
+
+class CObjectCache:
+    """Thread-safe single-flight cache for compiled abi_torture_c.c objects."""
+
+    def __init__(
+        self,
+        cache_dir: Path,
+        compile_fn: Callable[[Path, str, str, str, tuple[str, ...]], tuple[bool, str]],
+    ) -> None:
+        self._cache_dir = cache_dir
+        self._compile_fn = compile_fn
+        self._lock = threading.Lock()
+        self._inflight: dict[CObjectKey, threading.Event] = {}
+        self._results: dict[CObjectKey, tuple[Path | None, str]] = {}
+        self._errors: dict[CObjectKey, BaseException] = {}
+        self._next_id = 0
+        self.compile_count = 0
+
+    def get_or_compile(
+        self,
+        c_triple: str,
+        cpu: str,
+        c_opt: str,
+        extra_c: Sequence[str] | None = None,
+    ) -> tuple[Path | None, str]:
+        key: CObjectKey = (c_triple, cpu, c_opt, tuple(extra_c or ()))
+        with self._lock:
+            if key in self._results:
+                return self._results[key]
+            if key in self._errors:
+                raise self._errors[key]
+            event = self._inflight.get(key)
+            if event is None:
+                event = threading.Event()
+                self._inflight[key] = event
+                obj_id = self._next_id
+                self._next_id += 1
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            event.wait()
+            with self._lock:
+                if key in self._errors:
+                    raise self._errors[key]
+                return self._results[key]
+
+        obj_dir = self._cache_dir / f"cobj_{obj_id}"
+        obj_dir.mkdir(parents=True, exist_ok=True)
+        obj_path = obj_dir / "abi_c.o"
+        try:
+            ok, err = self._compile_fn(obj_path, c_triple, cpu, c_opt, key[3])
+            result: tuple[Path | None, str] = (obj_path, "") if ok else (None, err)
+        except BaseException as exc:
+            with self._lock:
+                self._errors[key] = exc
+                self._inflight.pop(key, None)
+            event.set()
+            raise
+        with self._lock:
+            self.compile_count += 1
+            self._results[key] = result
+            self._inflight.pop(key, None)
+        event.set()
+        return result
 def _run_self_test() -> int:
     assert build_opt_matrix(["0", "2", "z"]) == [
         ("0", "0"),
@@ -67,16 +137,76 @@ def _run_self_test() -> int:
         ("2", "z"),
     ]
     assert build_opt_matrix(["2"]) == [("2", "2"), ("0", "2"), ("2", "z")]
+
+    # Verify CObjectCache compiles abi_torture_c.c once per unique (triple, cpu, c_opt, extra_c)
+    # key: 5 TriCore TC1.6.2 pairs -> 3 C compiles, plus distinct targets remain separate.
+    with tempfile.TemporaryDirectory(prefix="rustauto-abi-selftest-") as td:
+        compiled_keys: list[CObjectKey] = []
+
+        def fake_compile(
+            obj_path: Path,
+            c_triple: str,
+            cpu: str,
+            c_opt: str,
+            extra_c: tuple[str, ...],
+        ) -> tuple[bool, str]:
+            compiled_keys.append((c_triple, cpu, c_opt, extra_c))
+            obj_path.write_bytes(b"\x7fELF")
+            return True, ""
+
+        cache = CObjectCache(Path(td) / "cache", fake_compile)
+        tc_paths: dict[tuple[str, str], Path | None] = {}
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            futs = [
+                (
+                    pair,
+                    pool.submit(
+                        cache.get_or_compile,
+                        "tricore-unknown-none-eabi",
+                        "tc37x",
+                        pair[0],
+                        None,
+                    ),
+                )
+                for pair in build_opt_matrix(["0", "2", "z"])
+            ]
+            for pair, fut in futs:
+                path, err = fut.result()
+                assert err == "" and path is not None and path.is_file()
+                tc_paths[pair] = path
+
+        assert cache.compile_count == 3, f"expected 3 TC1.6.2 C compiles, got {cache.compile_count}"
+        assert tc_paths[("0", "0")] == tc_paths[("0", "2")]
+        assert tc_paths[("2", "2")] == tc_paths[("2", "z")]
+        assert tc_paths[("0", "0")] != tc_paths[("2", "2")]
+
+        # Distinct CPU and extra flags must not alias cached TC1.6.2 objects.
+        p_tc18, _ = cache.get_or_compile("tricore-unknown-none-eabi", "tc49x", "2", [])
+        p_rh_eabi, _ = cache.get_or_compile("rh850-unknown-none-eabi", "rh850g4mh", "2", [])
+        p_rh_ccrh, _ = cache.get_or_compile(
+            "rh850-unknown-none-ccrh", "rh850g4mh", "2", ["-mabi=ccrh"]
+        )
+        assert cache.compile_count == 6
+        assert len({tc_paths[("2", "2")], p_tc18, p_rh_eabi, p_rh_ccrh}) == 4
+
     print("[abi-torture-selftest] PASS")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
+    default_jobs = cli_util.default_jobs()
     parser = argparse.ArgumentParser(
         description="Differential bidirectional ABI & C-interop torture suite"
     )
     parser.add_argument("--opt-levels", default="0,2,z")
     parser.add_argument("--json", dest="json_out", default=None)
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=cli_util.positive_int,
+        default=default_jobs,
+        help=f"Maximum concurrent test workers (default: {default_jobs}).",
+    )
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
 
@@ -213,22 +343,13 @@ def main(argv: list[str] | None = None) -> int:
                         CaseResult("host-oracle", "host-x86_64", "O2", "O2", True, f"hash=0x{expected:08x}")
                     )
 
-        def build_pair(
-            case_id: str,
+        def compile_c_obj(
+            c_obj: Path,
             c_triple: str,
             cpu: str,
-            r_target: str,
             c_opt: str,
-            r_opt: str,
-            lds: Path,
-            start: Path,
-            extra_c: list[str] | None = None,
-            extra_rs: list[str] | None = None,
-        ) -> Path | None:
-            sub = work / case_id
-            sub.mkdir(parents=True, exist_ok=True)
-            c_obj = sub / "abi_c.o"
-            elf = sub / f"{case_id}.elf"
+            extra_c: tuple[str, ...],
+        ) -> tuple[bool, str]:
             c_cmd = [
                 str(clang_target),
                 f"--target={c_triple}",
@@ -240,18 +361,37 @@ def main(argv: list[str] | None = None) -> int:
                 "-g",
                 "-Wall",
                 "-Werror",
-                *(extra_c or []),
+                *extra_c,
                 "-c",
                 str(c_src),
                 "-o",
                 str(c_obj),
             ]
-            cp = subprocess.run(c_cmd, cwd=sub, text=True, capture_output=True, check=False)
+            cp = subprocess.run(c_cmd, cwd=c_obj.parent, text=True, capture_output=True, check=False)
             if cp.returncode != 0:
-                results.append(
-                    CaseResult(case_id, r_target, f"O{c_opt}", f"O{r_opt}", False, cp.stderr.strip()[:500])
-                )
-                return None
+                return False, cp.stderr.strip()[:500]
+            return True, ""
+
+        c_obj_cache = CObjectCache(work / "c_obj_cache", compile_c_obj)
+
+        def build_pair(
+            case_id: str,
+            c_triple: str,
+            cpu: str,
+            r_target: str,
+            c_opt: str,
+            r_opt: str,
+            lds: Path,
+            start: Path,
+            extra_c: list[str] | None = None,
+            extra_rs: list[str] | None = None,
+        ) -> tuple[Path | None, CaseResult | None]:
+            sub = work / case_id
+            sub.mkdir(parents=True, exist_ok=True)
+            elf = sub / f"{case_id}.elf"
+            c_obj, c_err = c_obj_cache.get_or_compile(c_triple, cpu, c_opt, extra_c)
+            if c_obj is None:
+                return None, CaseResult(case_id, r_target, f"O{c_opt}", f"O{r_opt}", False, c_err)
             sr = sysroots[r_target]
             r_cmd = [
                 str(rustc_target),
@@ -280,25 +420,26 @@ def main(argv: list[str] | None = None) -> int:
             ]
             rp = subprocess.run(r_cmd, cwd=sub, text=True, capture_output=True, check=False)
             if rp.returncode != 0:
-                results.append(
-                    CaseResult(case_id, r_target, f"O{c_opt}", f"O{r_opt}", False, rp.stderr.strip()[:500])
+                return None, CaseResult(
+                    case_id, r_target, f"O{c_opt}", f"O{r_opt}", False, rp.stderr.strip()[:500]
                 )
-                return None
-            return elf
+            return elf, None
 
         # 2. TriCore tc37x QEMU across matched and cross-opt pairs.
         tc162_lds = ROOT_DIR / "bsp" / "tricore-tc3xx" / "qemu-testboard.x"
-        for c_opt, r_opt in opt_matrix:
+        qemu_rh = find_qemu_rh850()
+
+        def run_tc162_case(c_opt: str, r_opt: str) -> CaseResult:
             cid = f"tc162-cO{c_opt}-rO{r_opt}"
-            elf = build_pair(
+            elf, err_res = build_pair(
                 cid, "tricore-unknown-none-eabi", "tc37x", TC162_TARGET, c_opt, r_opt, tc162_lds, tc_start
             )
-            if elf is None:
-                continue
+            if err_res is not None or elf is None:
+                assert err_res is not None
+                return err_res
             derr = cli_util.verify_dwarf(dwarfdump, elf)
             if derr:
-                results.append(CaseResult(cid, TC162_TARGET, f"O{c_opt}", f"O{r_opt}", False, derr))
-                continue
+                return CaseResult(cid, TC162_TARGET, f"O{c_opt}", f"O{r_opt}", False, derr)
             halt_pc = find_symbol(str(elf), "_halt")
             got = run_qemu_tricore(str(elf), halt_pc)
             ok = got == expected and expected != 0
@@ -307,7 +448,7 @@ def main(argv: list[str] | None = None) -> int:
                 if ok
                 else f"d2=0x{got:08x} != host=0x{expected:08x}"
             )
-            results.append(CaseResult(cid, TC162_TARGET, f"O{c_opt}", f"O{r_opt}", ok, detail))
+            return CaseResult(cid, TC162_TARGET, f"O{c_opt}", f"O{r_opt}", ok, detail)
 
         # 3. TC1.8, RH850 G4MH EABI, and RH850 G4MH CC-RH ELF32 + DWARF checks.
         elf_checks = [
@@ -345,26 +486,57 @@ def main(argv: list[str] | None = None) -> int:
                 ["-C", "link-arg=--defsym=rust_main=_rust_main"],
             ),
         ]
-        for cid, c_tri, cpu, r_tgt, lds, start, want_ef, exc, exr in elf_checks:
-            elf = build_pair(cid, c_tri, cpu, r_tgt, "2", "2", lds, start, exc, exr)
-            if elf is None:
-                continue
+
+        def run_elf_check(
+            cid: str,
+            c_tri: str,
+            cpu: str,
+            r_tgt: str,
+            lds: Path,
+            start: Path,
+            want_ef: int,
+            exc: list[str],
+            exr: list[str],
+        ) -> CaseResult:
+            elf, err_res = build_pair(cid, c_tri, cpu, r_tgt, "2", "2", lds, start, exc, exr)
+            if err_res is not None or elf is None:
+                assert err_res is not None
+                return err_res
             ef = read_elf32_flags(str(elf))
             derr = cli_util.verify_dwarf(dwarfdump, elf)
             ok = ef == want_ef and derr is None
             detail = f"e_flags=0x{ef:x}" + (f" {derr}" if derr else " dwarf=ok")
-            if ok and r_tgt in (RH850_TARGET, RH850_CCRH_TARGET):
-                qemu_rh = find_qemu_rh850()
-                if qemu_rh is not None:
-                    halt_pc = find_symbol(str(elf), "_halt")
-                    got_rh = run_qemu_rh850(str(elf), halt_pc, qemu_bin=qemu_rh)
-                    ok = got_rh == expected and expected != 0
-                    detail += (
-                        f" r10=0x{got_rh:08x} == host=0x{expected:08x}"
-                        if ok
-                        else f" r10=0x{got_rh:08x} != host=0x{expected:08x}"
-                    )
-            results.append(CaseResult(cid, r_tgt, "O2", "O2", ok, detail))
+            if ok and r_tgt in (RH850_TARGET, RH850_CCRH_TARGET) and qemu_rh is not None:
+                halt_pc = find_symbol(str(elf), "_halt")
+                got_rh = run_qemu_rh850(str(elf), halt_pc, qemu_bin=qemu_rh)
+                ok = got_rh == expected and expected != 0
+                detail += (
+                    f" r10=0x{got_rh:08x} == host=0x{expected:08x}"
+                    if ok
+                    else f" r10=0x{got_rh:08x} != host=0x{expected:08x}"
+                )
+            return CaseResult(cid, r_tgt, "O2", "O2", ok, detail)
+
+        tasks: list[Callable[[], CaseResult]] = [
+            (lambda co=c_opt, ro=r_opt: run_tc162_case(co, ro)) for c_opt, r_opt in opt_matrix
+        ]
+        tasks.extend(
+            (
+                lambda c=cid, ct=c_tri, cp=cpu, rt=r_tgt, ld=lds, st=start, ef=want_ef, ec=exc, er=exr: (
+                    run_elf_check(c, ct, cp, rt, ld, st, ef, ec, er)
+                )
+            )
+            for cid, c_tri, cpu, r_tgt, lds, start, want_ef, exc, exr in elf_checks
+        )
+
+        if args.jobs == 1 or len(tasks) <= 1:
+            for task in tasks:
+                results.append(task())
+        else:
+            with ThreadPoolExecutor(max_workers=min(args.jobs, len(tasks))) as pool:
+                futs = [pool.submit(task) for task in tasks]
+                for fut in futs:
+                    results.append(fut.result())
 
     passed = sum(1 for r in results if r.passed)
     failed = len(results) - passed

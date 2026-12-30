@@ -185,7 +185,7 @@ jobs:
 
       - name: Run ISO 26262-8 Qualification Suites (Negative, FLS, Clause 12, Compiletest, Core/Alloc, ABI, Fuzz & QKit)
         run: |
-          make LLC=build/llvm-rustc/bin/llc \
+          make -j"$(nproc)" LLC=build/llvm-rustc/bin/llc QUAL_JOBS=2 \
                test-qual-negative test-fls-validation test-clause12-audit test-compiletest test-core-alloc test-abi-torture test-rust-fuzz test-qkit
           python3 scripts/verify-traceability.py \
                --tqr build/qkit/TQR.json \
