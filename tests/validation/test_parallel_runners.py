@@ -584,11 +584,6 @@ class TestQualificationParallelRunners(unittest.TestCase):
                     with lock:
                         active -= 1
 
-            fake_cdiff = types.SimpleNamespace(
-                find_qemu_rh850=lambda: None,
-                run_qemu_tricore=lambda _elf, _pc: 0xDEADBEEF,
-            )
-
             with tempfile.TemporaryDirectory(prefix="rustauto-abi-unit-") as td:
                 tdir = Path(td)
                 for name in ("tricore_start_qemu.o", "tricore_tc4xx_start_ram.o", "rh850_start.o"):
@@ -677,11 +672,6 @@ class TestQualificationParallelRunners(unittest.TestCase):
             def fake_qemu(elf: str, _pc: int) -> int:
                 return 0xE0010001 if "neg_harness" in elf else 0xA0000018
 
-            fake_cdiff = types.SimpleNamespace(
-                find_qemu_rh850=lambda: None,
-                run_qemu_tricore=fake_qemu,
-            )
-
             with tempfile.TemporaryDirectory(prefix="rustauto-core-unit-") as td:
                 tdir = Path(td)
                 report_path = tdir / "core_alloc.json"
@@ -756,10 +746,6 @@ class TestQualificationParallelRunners(unittest.TestCase):
                     with lock:
                         active -= 1
 
-            fake_qemu = types.SimpleNamespace(
-                run_qemu_tricore=lambda _elf, _pc, timeout_s=15.0: 424242,
-            )
-
             with tempfile.TemporaryDirectory(prefix="rustauto-c12-unit-") as td:
                 tdir = Path(td)
                 json_out = tdir / "c12.json"
@@ -833,11 +819,6 @@ class TestQualificationParallelRunners(unittest.TestCase):
                 if "canary" in elf:
                     return 0xCAFE_5599
                 return 123456
-
-            fake_qemu = types.SimpleNamespace(
-                find_qemu_rh850=lambda: None,
-                run_qemu_tricore=fake_qemu_tc,
-            )
 
             with tempfile.TemporaryDirectory(prefix="rustauto-fls-unit-") as td:
                 tdir = Path(td)

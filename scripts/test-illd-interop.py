@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 from functools import partial
-import importlib.util
 import struct
 import subprocess
 import sys
@@ -48,6 +47,18 @@ DEFAULT_AURIX_LD = "/mnt/data/BSPs/Infineon/aurixgcc_03-2026/bin/tricore-elf-ld"
 
 
 run = partial(run_checked, cwd=ROOT)
+
+
+def _find_halt_via_nm(elf_path: Path) -> int | None:
+    try:
+        out_nm = run([str(LLVM_NM), str(elf_path)]).stdout
+        for line in out_nm.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 3 and parts[2] == "_halt":
+                return int(parts[0], 16)
+    except Exception:
+        pass
+    return None
 
 
 def run_hil(elf_path: Path, workspace: str, winidea: str, host: str, port: int, launch: bool,
