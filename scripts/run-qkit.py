@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -111,18 +112,43 @@ def _gate_self_test(prefix: Path, skip_compile: bool) -> dict:
     if skip_compile:
         cmd.append("--skip-compile-check")
     proc = cli_util.run_captured(cmd)
-    parsed_verdict = None
     try:
         doc = json.loads(proc.stdout)
-        parsed_verdict = doc.get("status") or doc.get("verdict")
     except json.JSONDecodeError:
         doc = None
-    passed = proc.returncode == 0 and doc is not None
-    detail = (
-        f"exit={proc.returncode}, status={parsed_verdict}"
-        if doc is not None
-        else (proc.stderr.strip() or proc.stdout.strip())[:240]
-    )
+
+    if isinstance(doc, dict):
+        doc_passed = doc.get("passed")
+        doc_exit_code = doc.get("exit_code")
+        exit_code_ok = (
+            isinstance(doc_exit_code, int)
+            and not isinstance(doc_exit_code, bool)
+            and doc_exit_code == 0
+        )
+        checks = doc.get("checks")
+        if isinstance(checks, list):
+            pass_n = sum(
+                1 for c in checks if isinstance(c, dict) and c.get("status") == "pass"
+            )
+            fail_n = sum(
+                1 for c in checks if isinstance(c, dict) and c.get("status") == "fail"
+            )
+            skip_n = sum(
+                1 for c in checks if isinstance(c, dict) and c.get("status") == "skipped"
+            )
+            checks_summary = (
+                f"checks={len(checks)} (pass={pass_n}, fail={fail_n}, skipped={skip_n})"
+            )
+        else:
+            checks_summary = "checks=missing"
+        passed = proc.returncode == 0 and doc_passed is True and exit_code_ok
+        detail = (
+            f"exit={proc.returncode}, passed={doc_passed}, "
+            f"report_exit_code={doc_exit_code}, {checks_summary}"
+        )
+    else:
+        passed = False
+        detail = (proc.stderr.strip() or proc.stdout.strip() or "invalid JSON output")[:240]
     return {
         "id": "QKIT-SELF-TEST",
         "name": "Toolchain self-test and MANIFEST.sha256 verification",
@@ -202,6 +228,10 @@ def _gate_safety_check(prefix: Path, target: str) -> dict:
                 "detail": f"invalid audit manifest JSON: {exc}",
             }
 
+        neg_env = cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"})
+        if target.startswith("rh850-"):
+            neg_env["RUSTAUTO_ACK_HOST_ONLY_TARGET"] = "1"
+
         neg_unwind = cli_util.run_captured(
             [
                 str(sc_bin),
@@ -220,7 +250,7 @@ def _gate_safety_check(prefix: Path, target: str) -> dict:
                 "emit-stack-sizes",
                 str(dummy_rs),
             ],
-            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
+            env=neg_env,
         )
         if neg_unwind.returncode == 0:
             return {
@@ -228,6 +258,16 @@ def _gate_safety_check(prefix: Path, target: str) -> dict:
                 "name": "rustauto-safety-check enforcement and audit manifest",
                 "status": "FAIL",
                 "detail": "negative check failed: -C panic=unwind was accepted",
+            }
+        if "panic=unwind" not in neg_unwind.stderr:
+            return {
+                "id": "QKIT-SAFETY-CHECK",
+                "name": "rustauto-safety-check enforcement and audit manifest",
+                "status": "FAIL",
+                "detail": (
+                    "negative check failed: -C panic=unwind rejection diagnostic "
+                    f"did not mention 'panic=unwind': {neg_unwind.stderr.strip()[:160]}"
+                ),
             }
 
         neg_overflow = cli_util.run_captured(
@@ -246,7 +286,7 @@ def _gate_safety_check(prefix: Path, target: str) -> dict:
                 "emit-stack-sizes",
                 str(dummy_rs),
             ],
-            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
+            env=neg_env,
         )
         if neg_overflow.returncode == 0:
             return {
@@ -254,6 +294,16 @@ def _gate_safety_check(prefix: Path, target: str) -> dict:
                 "name": "rustauto-safety-check enforcement and audit manifest",
                 "status": "FAIL",
                 "detail": "negative check failed: missing overflow-checks was accepted",
+            }
+        if "overflow-checks" not in neg_overflow.stderr:
+            return {
+                "id": "QKIT-SAFETY-CHECK",
+                "name": "rustauto-safety-check enforcement and audit manifest",
+                "status": "FAIL",
+                "detail": (
+                    "negative check failed: missing overflow-checks rejection diagnostic "
+                    f"did not mention 'overflow-checks': {neg_overflow.stderr.strip()[:160]}"
+                ),
             }
 
     return {
@@ -454,45 +504,55 @@ def _parse_qemu_d2_at_pc(log_text: str, target_pc: int) -> int | None:
     return d2_value
 
 
-def _gate_qemu_tricore(prefix: Path) -> dict:
+def _gate_qemu_tricore(prefix: Path, requested_target: str | None = None) -> dict:
     gate_name = "TriCore QEMU tc37x #![no_std] execution check"
-    qemu_bin = shutil.which("qemu-system-tricore")
-    if qemu_bin is None:
+    target = "tricore-tc162-unknown-none-eabi"
+    target_note = (
+        f" (qemu_target={target}; requested --target={requested_target})"
+        if requested_target is not None and requested_target != target
+        else ""
+    )
+
+    def _result(status: str, detail: str) -> dict:
         return {
             "id": "QKIT-QEMU-TRICORE",
             "name": gate_name,
-            "status": "FAIL",
-            "detail": "qemu-system-tricore not found on PATH",
+            "status": status,
+            "detail": f"{detail}{target_note}",
+            "qemu_target": target,
         }
-    target = "tricore-tc162-unknown-none-eabi"
+
+    qemu_bin = shutil.which("qemu-system-tricore")
+    if qemu_bin is None:
+        return _result("FAIL", "qemu-system-tricore not found on PATH")
     rustc = prefix / "bin" / "rustc"
     sysroot = prefix / "lib" / "rustlib" / target / "lib"
     if not rustc.is_file() or not (sysroot / "libcore.rlib").is_file():
-        return {
-            "id": "QKIT-QEMU-TRICORE",
-            "name": gate_name,
-            "status": "FAIL",
-            "detail": f"missing rustc or {target} sysroot under {prefix}",
-        }
+        return _result("FAIL", f"missing rustc or {target} sysroot under {prefix}")
 
     repo_root = SCRIPT_DIR.parent
     ld_candidates = [
+        sysroot / "default.ld",
+        sysroot / "self-contained" / "default.ld",
         prefix / "share" / "rustauto" / "bsp" / "tricore-tc3xx" / "qemu-testboard.x",
         repo_root / "bsp" / "tricore-tc3xx" / "qemu-testboard.x",
     ]
     ld_script = next((p for p in ld_candidates if p.is_file()), None)
     if ld_script is None:
-        return {
-            "id": "QKIT-QEMU-TRICORE",
-            "name": gate_name,
-            "status": "FAIL",
-            "detail": "missing bsp/tricore-tc3xx/qemu-testboard.x linker script",
-        }
+        return _result(
+            "FAIL",
+            f"missing {target} sysroot default.ld or bsp/tricore-tc3xx/qemu-testboard.x linker script",
+        )
 
     with tempfile.TemporaryDirectory(prefix="rustauto-qkit-qemu-") as td:
         work = Path(td)
-        start_obj = repo_root / "build" / "bsp" / "tricore_start_qemu.o"
-        if not start_obj.is_file():
+        start_obj_candidates = [
+            sysroot / "start.o",
+            sysroot / "self-contained" / "start.o",
+            repo_root / "build" / "bsp" / "tricore_start_qemu.o",
+        ]
+        start_obj = next((p for p in start_obj_candidates if p.is_file()), None)
+        if start_obj is None:
             start_s_candidates = [
                 prefix / "share" / "rustauto" / "bsp" / "tricore-tc3xx" / "start_qemu.s",
                 repo_root / "bsp" / "tricore-tc3xx" / "start_qemu.s",
@@ -509,12 +569,10 @@ def _gate_qemu_tricore(prefix: Path) -> dict:
             ]
             llvm_mc = next((str(p) for p in mc_candidates if p.is_file()), shutil.which("llvm-mc"))
             if start_s is None or llvm_mc is None:
-                return {
-                    "id": "QKIT-QEMU-TRICORE",
-                    "name": gate_name,
-                    "status": "FAIL",
-                    "detail": "missing tricore_start_qemu.o or llvm-mc to assemble start_qemu.s",
-                }
+                return _result(
+                    "FAIL",
+                    f"missing {target} sysroot start.o, tricore_start_qemu.o, or llvm-mc to assemble start_qemu.s",
+                )
             start_obj = work / "tricore_start_qemu.o"
             asm_proc = cli_util.run_captured(
                 [
@@ -532,12 +590,10 @@ def _gate_qemu_tricore(prefix: Path) -> dict:
                 ]
             )
             if asm_proc.returncode != 0:
-                return {
-                    "id": "QKIT-QEMU-TRICORE",
-                    "name": gate_name,
-                    "status": "FAIL",
-                    "detail": f"failed to assemble start_qemu.s: {asm_proc.stderr.strip()[:160]}",
-                }
+                return _result(
+                    "FAIL",
+                    f"failed to assemble start_qemu.s: {asm_proc.stderr.strip()[:160]}",
+                )
 
         src = work / "qkit_qemu.rs"
         elf = work / "qkit_qemu.elf"
@@ -568,13 +624,13 @@ def _gate_qemu_tricore(prefix: Path) -> dict:
             cwd=work,
         )
         if comp.returncode != 0 or not elf.is_file():
-            return {
-                "id": "QKIT-QEMU-TRICORE",
-                "name": gate_name,
-                "status": "FAIL",
-                "detail": f"compile failed: {comp.stderr.strip()[:160]}",
-            }
-        halt_pc = find_symbol(str(elf), "_halt")
+            return _result("FAIL", f"compile failed: {comp.stderr.strip()[:160]}")
+        try:
+            halt_pc = find_symbol(str(elf), "_halt")
+        except (RuntimeError, ValueError, OSError) as exc:
+            return _result("FAIL", f"failed to resolve _halt symbol in {elf.name}: {exc}")
+        if halt_pc is None:
+            return _result("FAIL", f"missing required _halt symbol in {elf.name}")
         proc = subprocess.Popen(
             [
                 qemu_bin,
@@ -618,19 +674,9 @@ def _gate_qemu_tricore(prefix: Path) -> dict:
             proc.wait()
 
         if d2_val != QEMU_NOSTD_EXPECTED:
-            return {
-                "id": "QKIT-QEMU-TRICORE",
-                "name": gate_name,
-                "status": "FAIL",
-                "detail": f"d2={d2_val} != expected={QEMU_NOSTD_EXPECTED}",
-            }
+            return _result("FAIL", f"d2={d2_val} != expected={QEMU_NOSTD_EXPECTED}")
 
-    return {
-        "id": "QKIT-QEMU-TRICORE",
-        "name": gate_name,
-        "status": "PASS",
-        "detail": f"d2={QEMU_NOSTD_EXPECTED} == expected={QEMU_NOSTD_EXPECTED}",
-    }
+    return _result("PASS", f"d2={QEMU_NOSTD_EXPECTED} == expected={QEMU_NOSTD_EXPECTED}")
 
 
 def run_qkit(
@@ -670,13 +716,14 @@ def run_qkit(
     else:
         gates.append(_gate_repro_compile(prefix, target, opt_levels))
     if qemu_tricore:
-        gates.append(_gate_qemu_tricore(prefix))
+        gates.append(_gate_qemu_tricore(prefix, requested_target=target))
 
-    verdict = (
-        "PASS"
-        if all(g["status"] in ("PASS", "SKIPPED") for g in gates)
-        else "FAIL"
-    )
+    if any(g["status"] not in ("PASS", "SKIPPED") for g in gates):
+        verdict = "FAIL"
+    elif any(g["status"] == "SKIPPED" for g in gates):
+        verdict = "INCOMPLETE"
+    else:
+        verdict = "PASS"
     tqr = {
         "schema_version": SCHEMA_VERSION,
         "standard": STANDARD_REF,
@@ -708,17 +755,72 @@ def _write_exec(path: Path, content: str) -> None:
     path.chmod(0o755)
 
 
+def _minimal_elf32_with_stack_sizes() -> bytes:
+    """Build a minimal valid little-endian ELF32 object containing .stack_sizes."""
+    shstrtab = b"\x00.stack_sizes\x00.shstrtab\x00"
+    shstrtab_off = 52
+    shoff = shstrtab_off + len(shstrtab)
+    ehdr = struct.pack(
+        "<16sHHIIIIIHHHHHH",
+        b"\x7fELF\x01\x01\x01" + b"\x00" * 9,
+        1,  # ET_REL
+        44,  # EM_TRICORE
+        1,  # EV_CURRENT
+        0,  # e_entry
+        0,  # e_phoff
+        shoff,  # e_shoff
+        0,  # e_flags
+        52,  # e_ehsize
+        0,  # e_phentsize
+        0,  # e_phnum
+        40,  # e_shentsize
+        3,  # e_shnum
+        2,  # e_shstrndx
+    )
+    sh_null = struct.pack("<10I", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    sh_stack = struct.pack("<10I", 1, 1, 0, 0, shstrtab_off, 0, 0, 0, 1, 0)
+    sh_shstr = struct.pack("<10I", 14, 3, 0, 0, shstrtab_off, len(shstrtab), 0, 0, 1, 0)
+    return ehdr + shstrtab + sh_null + sh_stack + sh_shstr
+
+
 def run_self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="rustauto-qkit-selftest-") as td:
         root = Path(td)
         prefix = root / "toolchain"
+        target = "tricore-tc18-unknown-none-eabi"
+        sysroot = prefix / "lib" / "rustlib" / target / "lib"
         (prefix / "bin").mkdir(parents=True)
+        sysroot.mkdir(parents=True)
+        (sysroot / "libcore.rlib").write_bytes(b"mock-rlib")
+        (sysroot / "libcompiler_builtins.rlib").write_bytes(b"mock-rlib")
 
+        mock_elf_hex = _minimal_elf32_with_stack_sizes().hex()
+        _write_exec(
+            prefix / "bin" / "rustc",
+            f"#!{sys.executable}\n"
+            "import pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "src = next((a for a in args if a.endswith('.rs')), '')\n"
+            "if src.endswith('bad.rs'):\n"
+            "    sys.stderr.write('error: expected identifier\\n')\n"
+            "    sys.exit(1)\n"
+            "out = args[args.index('-o') + 1]\n"
+            f"pathlib.Path(out).write_bytes(bytes.fromhex({mock_elf_hex!r}))\n"
+            "sys.exit(0)\n",
+        )
         _write_exec(
             prefix / "bin" / "rustauto-self-test",
             f"#!{sys.executable}\n"
             "import json, sys\n"
-            "print(json.dumps({'status': 'pass'}))\n"
+            "report = {\n"
+            "    'schema_version': '1',\n"
+            "    'tool': 'rustauto-self-test',\n"
+            "    'passed': True,\n"
+            "    'exit_code': 0,\n"
+            "    'checks': [{'category': 'manifest', 'exit_code': 0, 'status': 'pass'}],\n"
+            "    'warnings': [],\n"
+            "}\n"
+            "print(json.dumps(report))\n"
             "sys.exit(0)\n",
         )
         _write_exec(
@@ -726,8 +828,11 @@ def run_self_test() -> int:
             f"#!{sys.executable}\n"
             "import json, os, pathlib, sys\n"
             "args = sys.argv[1:]\n"
-            "if 'panic=unwind' in args or '-C' in args and 'overflow-checks=yes' not in args:\n"
-            "    sys.stderr.write('rejected\\n')\n"
+            "if 'panic=unwind' in args:\n"
+            "    sys.stderr.write(\"error: target requires '-C panic=abort', got '-C panic=unwind'\\n\")\n"
+            "    sys.exit(1)\n"
+            "if '-C' in args and 'overflow-checks=yes' not in args:\n"
+            "    sys.stderr.write(\"error: release build requires '-C overflow-checks=yes'\\n\")\n"
             "    sys.exit(1)\n"
             "mp = os.environ.get('RUSTAUTO_AUDIT_MANIFEST')\n"
             "if mp:\n"
@@ -735,17 +840,40 @@ def run_self_test() -> int:
             "sys.exit(0)\n",
         )
 
-        # 1. Mock PASS
-        rc_ok, tqr_ok = run_qkit(
+        # 1. Partial run with --skip-compile must yield INCOMPLETE and non-zero exit
+        rc_inc, tqr_inc = run_qkit(
             prefix=prefix,
-            out_dir=root / "out_ok",
-            target="tricore-tc18-unknown-none-eabi",
+            out_dir=root / "out_incomplete",
+            target=target,
             opt_levels=["0", "2", "z"],
             skip_compile=True,
             source_date_epoch=1735689600,
         )
+        if rc_inc == 0 or tqr_inc["verdict"] != "INCOMPLETE":
+            print(
+                f"[qkit-selftest] FAIL: expected INCOMPLETE with non-zero rc, got rc={rc_inc}, verdict={tqr_inc['verdict']}",
+                file=sys.stderr,
+            )
+            return 1
+        st_gate = next(g for g in tqr_inc["gates"] if g["id"] == "QKIT-SELF-TEST")
+        if st_gate["status"] != "PASS" or "status=None" in st_gate["detail"] or "passed=True" not in st_gate["detail"]:
+            print(f"[qkit-selftest] FAIL: unexpected QKIT-SELF-TEST gate: {st_gate}", file=sys.stderr)
+            return 1
+
+        # 2. Full mock run must yield PASS and exit 0
+        rc_ok, tqr_ok = run_qkit(
+            prefix=prefix,
+            out_dir=root / "out_ok",
+            target=target,
+            opt_levels=["0", "2", "z"],
+            skip_compile=False,
+            source_date_epoch=1735689600,
+        )
         if rc_ok != 0 or tqr_ok["verdict"] != "PASS":
-            print(f"[qkit-selftest] FAIL: expected PASS, got rc={rc_ok}", file=sys.stderr)
+            print(
+                f"[qkit-selftest] FAIL: expected PASS, got rc={rc_ok}, verdict={tqr_ok['verdict']}",
+                file=sys.stderr,
+            )
             return 1
         if not (root / "out_ok" / "TQR.json").is_file() or not (
             root / "out_ok" / "TQR.md"
@@ -753,18 +881,26 @@ def run_self_test() -> int:
             print("[qkit-selftest] FAIL: missing TQR output files", file=sys.stderr)
             return 1
 
-        # 2. Tampered / failing self-test must yield FAIL
+        # 3. Tampered / failing self-test must yield FAIL (even if exit code is 0)
         _write_exec(
             prefix / "bin" / "rustauto-self-test",
             f"#!{sys.executable}\n"
             "import json, sys\n"
-            "print(json.dumps({'status': 'fail'}))\n"
+            "report = {\n"
+            "    'schema_version': '1',\n"
+            "    'tool': 'rustauto-self-test',\n"
+            "    'passed': False,\n"
+            "    'exit_code': 13,\n"
+            "    'checks': [{'category': 'manifest', 'exit_code': 13, 'status': 'fail'}],\n"
+            "    'warnings': [],\n"
+            "}\n"
+            "print(json.dumps(report))\n"
             "sys.exit(13)\n",
         )
         rc_bad_st, tqr_bad_st = run_qkit(
             prefix=prefix,
             out_dir=root / "out_bad_st",
-            target="tricore-tc18-unknown-none-eabi",
+            target=target,
             opt_levels=["0", "2", "z"],
             skip_compile=True,
             source_date_epoch=1735689600,
@@ -773,12 +909,20 @@ def run_self_test() -> int:
             print("[qkit-selftest] FAIL: tampered self-test did not fail", file=sys.stderr)
             return 1
 
-        # 3. Permissive safety-check must yield FAIL
+        # 4. Permissive safety-check must yield FAIL
         _write_exec(
             prefix / "bin" / "rustauto-self-test",
             f"#!{sys.executable}\n"
             "import json, sys\n"
-            "print(json.dumps({'status': 'pass'}))\n"
+            "report = {\n"
+            "    'schema_version': '1',\n"
+            "    'tool': 'rustauto-self-test',\n"
+            "    'passed': True,\n"
+            "    'exit_code': 0,\n"
+            "    'checks': [{'category': 'manifest', 'exit_code': 0, 'status': 'pass'}],\n"
+            "    'warnings': [],\n"
+            "}\n"
+            "print(json.dumps(report))\n"
             "sys.exit(0)\n",
         )
         _write_exec(
@@ -790,7 +934,7 @@ def run_self_test() -> int:
         rc_bad_sc, tqr_bad_sc = run_qkit(
             prefix=prefix,
             out_dir=root / "out_bad_sc",
-            target="tricore-tc18-unknown-none-eabi",
+            target=target,
             opt_levels=["0", "2", "z"],
             skip_compile=True,
             source_date_epoch=1735689600,
@@ -802,7 +946,7 @@ def run_self_test() -> int:
             )
             return 1
 
-    print("[qkit-selftest] PASS (mock pass, tampered self-test fail, bad safety-check fail)")
+    print("[qkit-selftest] PASS (incomplete skip, mock pass, tampered self-test fail, bad safety-check fail)")
     return 0
 
 
@@ -877,6 +1021,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     for g in tqr["gates"]:
         print(f"[qkit] {g['status']} {g['id']}: {g['name']} ({g['detail']})")
+    if tqr["verdict"] == "INCOMPLETE":
+        print(
+            "[qkit] WARNING: qualification run is INCOMPLETE because one or more "
+            "gates were skipped; this report is not a passing qualification.",
+            file=sys.stderr,
+        )
     print(f"[qkit] Verdict: {tqr['verdict']} -> {args.out_dir / 'TQR.json'}")
     return rc
 

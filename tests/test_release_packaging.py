@@ -8,7 +8,9 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -730,6 +732,105 @@ class TestReleasePackaging(unittest.TestCase):
                 )
             shutil.copy2(rustauto_up_bin, tc_dir / "bin" / "rustauto-up")
 
+            # Use real run-qkit.py, cli_util.py, and elf32_util.py so test-release-tarball.sh exercises them end-to-end.
+            for helper_name in ("run-qkit.py", "cli_util.py", "elf32_util.py"):
+                for dst_dir in (pkg_dir / "scripts", tc_dir / "scripts"):
+                    shutil.copy2(ROOT_DIR / "scripts" / helper_name, dst_dir / helper_name)
+
+            # Build a minimal ELF32 object containing .stack_sizes and a _halt symbol
+            # so mock rustc satisfies both QKit compile checks and --qemu-tricore.
+            shstrtab = b"\x00.stack_sizes\x00.shstrtab\x00.symtab\x00.strtab\x00"
+            strtab = b"\x00_halt\x00"
+            symtab = (
+                struct.pack("<IIIBBH", 0, 0, 0, 0, 0, 0)
+                + struct.pack("<IIIBBH", 1, 0x80000100, 4, 0x10, 0, 1)
+            )
+            shstrtab_off = 52
+            strtab_off = shstrtab_off + len(shstrtab)
+            symtab_off = strtab_off + len(strtab)
+            pad = (-symtab_off) % 4
+            symtab_off += pad
+            shoff = symtab_off + len(symtab)
+            mock_obj_hex = (
+                struct.pack(
+                    "<16sHHIIIIIHHHHHH",
+                    b"\x7fELF\x01\x01\x01" + b"\x00" * 9,
+                    1,
+                    44,
+                    1,
+                    0,
+                    0,
+                    shoff,
+                    0,
+                    52,
+                    0,
+                    0,
+                    40,
+                    5,
+                    2,
+                )
+                + shstrtab
+                + strtab
+                + (b"\x00" * pad)
+                + symtab
+                + struct.pack("<10I", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+                + struct.pack("<10I", 1, 1, 0, 0, shstrtab_off, 0, 0, 0, 1, 0)
+                + struct.pack("<10I", 14, 3, 0, 0, shstrtab_off, len(shstrtab), 0, 0, 1, 0)
+                + struct.pack("<10I", 24, 2, 0, 0, symtab_off, len(symtab), 4, 1, 4, 16)
+                + struct.pack("<10I", 32, 3, 0, 0, strtab_off, len(strtab), 0, 0, 1, 0)
+            ).hex()
+            _make_executable(
+                tc_dir / "bin" / "rustc",
+                f"#!{sys.executable}\n"
+                "import pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "src = next((a for a in args if a.endswith('.rs')), '')\n"
+                "if src.endswith('bad.rs'):\n"
+                "    sys.stderr.write('error: expected identifier\\n')\n"
+                "    sys.exit(1)\n"
+                "if '-o' in args:\n"
+                "    out = args[args.index('-o') + 1]\n"
+                f"    pathlib.Path(out).write_bytes(bytes.fromhex({mock_obj_hex!r}))\n"
+                "sys.exit(0)\n",
+            )
+            _make_executable(
+                tc_dir / "bin" / "rustauto-self-test",
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "if '--json' in sys.argv[1:]:\n"
+                "    print(json.dumps({\n"
+                "        'schema_version': '1',\n"
+                "        'tool': 'rustauto-self-test',\n"
+                "        'passed': True,\n"
+                "        'exit_code': 0,\n"
+                "        'checks': [{'category': 'manifest', 'exit_code': 0, 'status': 'pass'}],\n"
+                "        'warnings': [],\n"
+                "    }))\n"
+                "sys.exit(0)\n",
+            )
+            _make_executable(
+                tc_dir / "bin" / "rustauto-safety-check",
+                f"#!{sys.executable}\n"
+                "import json, os, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "if any(a in ('--help', '--version', '--check-specs') for a in args):\n"
+                "    sys.exit(0)\n"
+                "tgt = args[args.index('--target') + 1] if '--target' in args else ''\n"
+                "if tgt.startswith('rh850-') and os.environ.get('RUSTAUTO_ACK_HOST_ONLY_TARGET') != '1':\n"
+                "    sys.stderr.write('KB-001: set RUSTAUTO_ACK_HOST_ONLY_TARGET=1\\n')\n"
+                "    sys.exit(1)\n"
+                "if 'panic=unwind' in args:\n"
+                "    sys.stderr.write(\"target requires '-C panic=abort', got '-C panic=unwind'\\n\")\n"
+                "    sys.exit(1)\n"
+                "if '-C' in args and 'overflow-checks=yes' not in args:\n"
+                "    sys.stderr.write(\"release build disables overflow checks; pass '-C overflow-checks=yes'\\n\")\n"
+                "    sys.exit(1)\n"
+                "mp = os.environ.get('RUSTAUTO_AUDIT_MANIFEST')\n"
+                "if mp:\n"
+                "    pathlib.Path(mp).write_text(json.dumps({'ok': True}), encoding='utf-8')\n"
+                "sys.exit(0)\n",
+            )
+
             rust_src = tc_dir / "lib" / "rustlib" / "src" / "rust" / "library"
             for req_src in ("core/src/lib.rs", "alloc/src/lib.rs", "std/src/lib.rs", "proc_macro/src/lib.rs"):
                 p = rust_src / req_src
@@ -764,6 +865,8 @@ class TestReleasePackaging(unittest.TestCase):
                         (base / lib).write_bytes(b"rlib")
                     hal = "librustauto_tricore.rlib" if tgt.startswith("tricore-") else "librustauto_rh850.rlib"
                     (base / hal).write_bytes(b"hal")
+                    (base / "start.o").write_bytes(b"start-o")
+                    (base / "default.ld").write_text("/* default.ld */\n", encoding="utf-8")
 
             for tgt in STD_TARGETS:
                 for base in (tc_dir / "lib" / "rustlib" / tgt / "lib", pkg_dir / "sysroot" / tgt):
@@ -864,6 +967,15 @@ class TestReleasePackaging(unittest.TestCase):
                 "set -euo pipefail\n"
                 f'printf "%s\\n" "$*" >> "{dwarf_log}"\n'
                 'if [[ "${MOCK_BAD_DWARF:-0}" == "1" ]]; then exit 1; fi\n',
+            )
+            _make_executable(
+                mock_bin / "qemu-system-tricore",
+                f"#!{sys.executable}\n"
+                "import pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "log_file = pathlib.Path(args[args.index('-D') + 1])\n"
+                "log_file.write_text('PC: 80000100\\nGPR D00: 00000000 00000000 0000002a 00000000\\n', encoding='utf-8')\n"
+                "sys.exit(0)\n",
             )
             _make_executable(
                 mock_bin / "cmake",
