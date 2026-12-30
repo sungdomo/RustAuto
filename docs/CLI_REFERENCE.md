@@ -857,7 +857,7 @@ tc.build()
 #### Key `Build` Methods & Environment Variables
 
 - **`Toolchain` methods**: `Toolchain::from_env()`, `Toolchain::with_cpu()` (validates architecture CPU overrides such as `"tc4dx"` or `"rh850g4mh-fxu"` and updates the resolved multilib subdir), `.root_dir()`, `.bin_dir()`, `.target()`, `.build()`, `.bindgen()`.
-- **Builder methods**: `.file()`, `.files()`, `.cpp_file()`, `.cpp_files()`, `.header()`, `.include()`, `.define()`, `.flag()`, `.c_flag()`, `.cpp_flag()`, `.opt_level()`, `.debug()`, `.warnings_into_errors()`, `.thin_lto()`, `.stack_size_section()`, `.file_prefix_map()`, `.safety_check()`, `.coverage_mode(CoverageMode::Off | CoverageMode::Mcdc)`, `.jobs()`, `.out_dir()`, `.emit_cargo_directives()`, `.compile()`.
+- **Builder methods**: `.file()`, `.files()`, `.cpp_file()`, `.cpp_files()`, `.asm_file()`, `.asm_files()`, `.header()`, `.include()`, `.define()`, `.flag()`, `.c_flag()`, `.cpp_flag()`, `.asm_flag()`, `.opt_level()`, `.debug()`, `.warnings_into_errors()`, `.thin_lto()`, `.stack_size_section()`, `.function_sections()`, `.data_sections()`, `.file_prefix_map()`, `.safety_check()`, `.coverage_mode(CoverageMode::Off | CoverageMode::Mcdc)`, `.jobs()`, `.out_dir()`, `.emit_cargo_directives()`, `.compile()`.
 - **Environment variables**:
   - `TARGET`, `OUT_DIR`, `OPT_LEVEL`, `NUM_JOBS`, `CARGO_MANIFEST_DIR`: standard Cargo build-script variables.
   - `RUSTAUTO_TOOLCHAIN_DIR` / `RUSTC`: toolchain discovery order (never falls back to host system compilers).

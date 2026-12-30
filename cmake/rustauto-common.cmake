@@ -206,10 +206,10 @@ function(rustauto_init_toolchain)
     set(RUSTAUTO_AUTOSAR_INCLUDE_DIR "" PARENT_SCOPE)
   endif()
 
-  set(CMAKE_C_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag} -fstack-size-section${_ra_prefix_map}${_ra_autosar_flag}" PARENT_SCOPE)
-  set(CMAKE_CXX_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag} -fno-exceptions -fno-rtti -fstack-size-section${_ra_prefix_map}${_ra_autosar_flag}" PARENT_SCOPE)
+  set(CMAKE_C_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag} -ffunction-sections -fdata-sections -fstack-size-section${_ra_prefix_map}${_ra_autosar_flag}" PARENT_SCOPE)
+  set(CMAKE_CXX_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag} -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -fstack-size-section${_ra_prefix_map}${_ra_autosar_flag}" PARENT_SCOPE)
   set(CMAKE_ASM_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag}" PARENT_SCOPE)
-  set(CMAKE_EXE_LINKER_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag}" PARENT_SCOPE)
+  set(CMAKE_EXE_LINKER_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag} -Wl,--gc-sections" PARENT_SCOPE)
 
   set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG" CACHE STRING "Flags used by the C compiler during RELEASE builds.")
   set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG -fno-exceptions -fno-rtti" CACHE STRING "Flags used by the CXX compiler during RELEASE builds.")

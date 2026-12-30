@@ -2203,3 +2203,210 @@ fn target_json_extractor_ignores_nested_and_quoted_substrings() {
     assert_eq!(cfg.clang_triple, "tricore-unknown-none-eabi");
     assert_eq!(cfg.cpu, "tc37x");
 }
+
+#[test]
+fn emits_function_and_data_sections_by_default_with_opt_outs() {
+    let tmp = TempDir::new("section-gc-flags");
+    let tc_root = tmp.path().join("tc");
+    let log_file = tmp.path().join("calls.log");
+    make_mock_toolchain(&tc_root, &log_file);
+
+    let tc = Toolchain::from_root(&tc_root, "tricore-tc18-unknown-none-eabi").expect("tc");
+
+    // 1. Default C and C++ compilations emit -ffunction-sections and -fdata-sections.
+    let default_build = tc.build();
+    for is_cpp in [false, true] {
+        let args = default_build
+            .compile_args_for_with_env(is_cpp, &|_| None)
+            .expect("default compile args");
+        assert!(
+            args.contains(&"-ffunction-sections".to_string()),
+            "missing -ffunction-sections (is_cpp={is_cpp}): {args:?}"
+        );
+        assert!(
+            args.contains(&"-fdata-sections".to_string()),
+            "missing -fdata-sections (is_cpp={is_cpp}): {args:?}"
+        );
+    }
+
+    // 2. TargetConfig::base_clang_args stays focused on target, CPU, and ABI flags.
+    let base_args = tc.target().base_clang_args();
+    assert!(!base_args.contains(&"-ffunction-sections".to_string()));
+    assert!(!base_args.contains(&"-fdata-sections".to_string()));
+
+    // 3. Opting out of function_sections or data_sections independently works.
+    let mut no_fn_sec = tc.build();
+    no_fn_sec.function_sections(false);
+    let no_fn_args = no_fn_sec
+        .compile_args_for_with_env(false, &|_| None)
+        .expect("no_fn args");
+    assert!(!no_fn_args.contains(&"-ffunction-sections".to_string()));
+    assert!(no_fn_args.contains(&"-fdata-sections".to_string()));
+
+    let mut no_data_sec = tc.build();
+    no_data_sec.data_sections(false);
+    let no_data_args = no_data_sec
+        .compile_args_for_with_env(true, &|_| None)
+        .expect("no_data args");
+    assert!(no_data_args.contains(&"-ffunction-sections".to_string()));
+    assert!(!no_data_args.contains(&"-fdata-sections".to_string()));
+
+    // 4. Opting out of both suppresses both flags.
+    let mut no_both = tc.build();
+    no_both.function_sections(false).data_sections(false);
+    let no_both_args = no_both
+        .compile_args_for_with_env(false, &|_| None)
+        .expect("no_both args");
+    assert!(!no_both_args.contains(&"-ffunction-sections".to_string()));
+    assert!(!no_both_args.contains(&"-fdata-sections".to_string()));
+}
+
+#[test]
+fn asm_files_route_to_clang_omit_c_flags_and_skip_depfiles_for_raw_dot_s() {
+    let tmp = TempDir::new("asm-support");
+    let tc_root = tmp.path().join("tc");
+    let log_file = tmp.path().join("calls.log");
+    make_mock_toolchain(&tc_root, &log_file);
+
+    // Mock clang logs invocations and writes a depfile whenever -MF is passed.
+    let mock_clang = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         printf '%s\\n' \"$0 $*\" >> '{}'\n\
+         mf=''; obj=''; src=''\n\
+         while [ $# -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             -MF) mf=\"$2\"; shift 2 ;;\n\
+             -o) obj=\"$2\"; shift 2 ;;\n\
+             -c) src=\"$2\"; shift 2 ;;\n\
+             *) shift ;;\n\
+           esac\n\
+         done\n\
+         if [ -n \"$mf\" ]; then\n\
+           printf '%s: %s inc/asm_defs.inc\\n' \"$obj\" \"$src\" > \"$mf\"\n\
+         fi\n",
+        log_file.display()
+    );
+    write_executable(&tc_root.join("bin/clang"), &mock_clang);
+
+    let tc = Toolchain::from_root(&tc_root, "rh850-g4mh-unknown-none-ccrh").expect("tc");
+    let out_dir = tmp.path().join("out");
+    let mut build = tc.build();
+    build
+        .asm_file("asm/crt0_raw.s")
+        .asm_files(["asm/vectors_pp.S", "asm/trampoline.s"])
+        .include("inc")
+        .define("BOOT_CFG", Some("1"))
+        .define("USE_PLL", None)
+        .c_flag("-fc-only-flag")
+        .cpp_flag("-fcpp-only-flag")
+        .asm_flag("-Wa,--no-warn")
+        .flag("-DCOMMON_FLAG")
+        .thin_lto(true)
+        .out_dir(&out_dir);
+
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let archive = build
+        .compile_with_env_and_io(
+            "startup_asm",
+            |k| match k {
+                "NUM_JOBS" => Some("1".to_string()),
+                "CARGO_MANIFEST_DIR" => Some("/repo/ecu".to_string()),
+                _ => None,
+            },
+            &mut stdout_buf,
+            &mut stderr_buf,
+        )
+        .expect("compile asm sources");
+    assert_eq!(archive, out_dir.join("libstartup_asm.a"));
+
+    let calls = fs::read_to_string(&log_file).expect("read calls.log");
+    let lines: Vec<&str> = calls.lines().collect();
+    assert_eq!(
+        lines.len(),
+        4,
+        "expected 3 clang + 1 llvm-ar calls:\n{calls}"
+    );
+
+    let raw_s_line = lines[0];
+    let pp_s_line = lines[1];
+    let second_raw_s_line = lines[2];
+    let ar_line = lines[3];
+
+    for line in [raw_s_line, pp_s_line, second_raw_s_line] {
+        assert!(line.contains("/bin/clang "), "must route to clang: {line}");
+        assert!(line.contains("--target=rh850-unknown-none-eabi"), "{line}");
+        assert!(line.contains("-mcpu=rh850g4mh"), "{line}");
+        assert!(line.contains("-mabi=ccrh"), "{line}");
+        assert!(line.contains("-g"), "{line}");
+        assert!(line.contains("-Iinc"), "{line}");
+        assert!(line.contains("-DBOOT_CFG=1"), "{line}");
+        assert!(line.contains("-DUSE_PLL"), "{line}");
+        assert!(line.contains("-Wa,--no-warn"), "{line}");
+        assert!(line.contains("-DCOMMON_FLAG"), "{line}");
+
+        // Must omit C/C++-only flags.
+        for forbidden in [
+            "-ffreestanding",
+            "-O0",
+            "-O2",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-fstack-size-section",
+            "-ffile-prefix-map=",
+            "-Wall",
+            "-Werror",
+            "-flto=thin",
+            "-std=c++17",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-fc-only-flag",
+            "-fcpp-only-flag",
+        ] {
+            assert!(
+                !line.contains(forbidden),
+                "assembly invocation must omit '{forbidden}': {line}"
+            );
+        }
+    }
+
+    // Raw .s files must skip -MD -MF; preprocessed .S files must keep -MD -MF.
+    assert!(
+        !raw_s_line.contains("-MD") && !raw_s_line.contains("-MF"),
+        "raw .s must skip -MD -MF: {raw_s_line}"
+    );
+    assert!(
+        !second_raw_s_line.contains("-MD") && !second_raw_s_line.contains("-MF"),
+        "second raw .s must skip -MD -MF: {second_raw_s_line}"
+    );
+    assert!(
+        pp_s_line.contains("-MD -MF ") && pp_s_line.contains("01_vectors_pp.d"),
+        "preprocessed .S must keep -MD -MF depfile tracking: {pp_s_line}"
+    );
+
+    assert!(ar_line.contains("/bin/llvm-ar rcsD "));
+    assert!(ar_line.contains("00_crt0_raw.o"));
+    assert!(ar_line.contains("01_vectors_pp.o"));
+    assert!(ar_line.contains("02_trampoline.o"));
+
+    let directives = String::from_utf8(stdout_buf).expect("utf8 stdout");
+    assert!(
+        directives.contains("cargo:rerun-if-changed=asm/crt0_raw.s\n"),
+        "missing rerun for crt0_raw.s:\n{directives}"
+    );
+    assert!(
+        directives.contains("cargo:rerun-if-changed=asm/vectors_pp.S\n"),
+        "missing rerun for vectors_pp.S:\n{directives}"
+    );
+    assert!(
+        directives.contains("cargo:rerun-if-changed=inc/asm_defs.inc\n"),
+        "missing depfile-discovered rerun for .S include:\n{directives}"
+    );
+
+    // .debug(false) omits -g from assembly args.
+    let mut no_debug = tc.build();
+    no_debug.debug(false);
+    let asm_args = no_debug.compile_args_for_asm();
+    assert!(!asm_args.contains(&"-g".to_string()));
+}
