@@ -372,7 +372,9 @@ def verify_rh850(tools: dict[str, str]) -> None:
     _run([llc, "-mtriple=rh850-unknown-none-eabi", "-mcpu=rh850g4mh", "-filetype=obj",
           "tests/codegen/rh850_branch_relax.ll", "-o", "build/codegen/rh850_branch_relax.o"])
     br_s = (ROOT / "build/codegen/rh850_branch_relax.s").read_text()
-    _check_patterns(br_s, [r"be \.LBB0_1", r"jr \.LBB0_2|mov \.LBB0_2, r1"], "rh850_branch_relax.s")
+    _check_patterns(br_s, [r"be \.LBB0_1", r"(?:br|jr) \.LBB0_2|mov \.LBB0_2, r1"], "rh850_branch_relax.s")
+    br_dis = _objdump(objdump, "build/codegen/rh850_branch_relax.o", ["--mcpu=rh850g4mh"])
+    _check_patterns(br_dis, [r"\bbe\s+", r"\bjr\s+"], "rh850_branch_relax.o")
 
     _run([mc, "-triple=rh850-unknown-none-eabi", "-mcpu=rh850g4mh", "-filetype=obj",
           "tests/codegen/rh850_long_thunk.s", "-o", "build/codegen/rh850_long_thunk.o"])
