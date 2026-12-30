@@ -108,6 +108,8 @@ SECTIONS
     LONG(0 + ADDR(.sbss));  LONG(SIZEOF(.sbss));
     LONG(0 + ADDR(.sbss3)); LONG(SIZEOF(.sbss3));
     LONG(0 + ADDR(.sbss4)); LONG(SIZEOF(.sbss4));
+    LONG(0 + ADDR(__llvm_prf_cnts)); LONG(SIZEOF(__llvm_prf_cnts));
+    LONG(0 + ADDR(__llvm_prf_bits)); LONG(SIZEOF(__llvm_prf_bits));
     LONG(-1); LONG(-1);
   } > PSPR0
 

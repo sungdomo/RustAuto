@@ -165,10 +165,11 @@ public:
   }
 
   void assign(size_t count, const T &val) {
+    T copy(val);
     clear();
     reserve(count);
     for (size_t i = 0u; i < count; ++i)
-      push_back(val);
+      push_back(copy);
   }
 
   T &at(size_t pos) {
@@ -247,8 +248,13 @@ public:
 
   template <typename... Args>
   T &emplace_back(Args &&...args) {
-    if (size_ == cap_)
+    if (size_ == cap_) {
+      T tmp(std::forward<Args>(args)...);
       grow_for(size_ + 1u);
+      T *slot = ::new (static_cast<void *>(data_ + size_)) T(std::move(tmp));
+      ++size_;
+      return *slot;
+    }
     T *slot = ::new (static_cast<void *>(data_ + size_)) T(std::forward<Args>(args)...);
     ++size_;
     return *slot;
@@ -328,9 +334,10 @@ public:
       destroy_range(data_ + count, data_ + size_);
       size_ = count;
     } else if (count > size_) {
+      T copy(val);
       reserve(count);
       while (size_ < count) {
-        ::new (static_cast<void *>(data_ + size_)) T(val);
+        ::new (static_cast<void *>(data_ + size_)) T(copy);
         ++size_;
       }
     }

@@ -73,11 +73,31 @@ double ceil(double x) {
 }
 
 float roundf(float x) {
-  return (x >= 0.0f) ? floorf(x + 0.5f) : ceilf(x - 0.5f);
+  uint32_t bits = f32_to_u32(x);
+  int exp = (int)((bits >> 23) & 0xFFu) - 127;
+  if (exp >= 23)
+    return x;
+  if (exp < -1)
+    return copysignf(0.0f, x);
+  float t = truncf(x);
+  float diff = fabsf(x - t);
+  if (diff >= 0.5f)
+    return (bits & 0x80000000u) ? (t - 1.0f) : (t + 1.0f);
+  return t;
 }
 
 double round(double x) {
-  return (x >= 0.0) ? floor(x + 0.5) : ceil(x - 0.5);
+  uint64_t bits = f64_to_u64(x);
+  int exp = (int)((bits >> 52) & 0x7FFu) - 1023;
+  if (exp >= 52)
+    return x;
+  if (exp < -1)
+    return copysign(0.0, x);
+  double t = trunc(x);
+  double diff = fabs(x - t);
+  if (diff >= 0.5)
+    return (bits & 0x8000000000000000ULL) ? (t - 1.0) : (t + 1.0);
+  return t;
 }
 
 float fminf(float x, float y) {

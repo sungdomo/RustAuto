@@ -3,6 +3,7 @@
 
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -131,20 +132,22 @@ public:
 
   basic_string &operator=(const CharT *s) {
     size_t n = cstr_len(s);
-    clear();
-    return append(s, n);
+    basic_string tmp(s, n);
+    swap(tmp);
+    return *this;
   }
 
   basic_string &operator=(basic_string_view<CharT> sv) {
-    clear();
-    return append(sv.data(), sv.size());
+    basic_string tmp(sv.data(), sv.size());
+    swap(tmp);
+    return *this;
   }
 
   const CharT *c_str() const noexcept { return data_ ? data_ : empty_cstr(); }
   const CharT *data() const noexcept { return c_str(); }
   CharT *data() noexcept {
     if (!data_)
-      ensure_cap(0u);
+      ensure_cap(1u);
     return data_;
   }
 
@@ -221,9 +224,14 @@ public:
   basic_string &append(const CharT *s, size_t n) {
     if (n == 0u)
       return *this;
-    if (data_ && s >= data_ && s < data_ + size_) {
-      basic_string copy(s, n);
-      return append(copy.data_, copy.size_);
+    if (data_) {
+      uintptr_t begin_addr = reinterpret_cast<uintptr_t>(data_);
+      uintptr_t end_addr = reinterpret_cast<uintptr_t>(data_ + size_);
+      uintptr_t src_addr = reinterpret_cast<uintptr_t>(s);
+      if (src_addr >= begin_addr && src_addr < end_addr) {
+        basic_string copy(s, n);
+        return append(copy.data_, copy.size_);
+      }
     }
     ensure_cap(size_ + n);
     std::memcpy(data_ + size_, s, n * sizeof(CharT));

@@ -147,6 +147,102 @@ static bool is_vmi_type(const std::type_info *ti) noexcept {
   return v1 == v2;
 }
 
+struct PublicBaseSearch {
+  const void *match = nullptr;
+  bool ambiguous = false;
+
+  void record(const void *hit) noexcept {
+    if (!hit)
+      return;
+    if (!match) {
+      match = hit;
+    } else if (match != hit) {
+      ambiguous = true;
+    }
+  }
+};
+
+static void search_public_base(const void *obj,
+                               const __class_type_info *cur_ti,
+                               const __class_type_info *dst_ti,
+                               PublicBaseSearch &out) noexcept {
+  if (!obj || !cur_ti || !dst_ti || out.ambiguous)
+    return;
+  if (type_eq(cur_ti, dst_ti)) {
+    out.record(obj);
+    return;
+  }
+
+  if (is_si_type(cur_ti)) {
+    const auto *si = static_cast<const __si_class_type_info *>(cur_ti);
+    search_public_base(obj, si->__base_type, dst_ti, out);
+    return;
+  }
+
+  if (is_vmi_type(cur_ti)) {
+    const auto *vmi = static_cast<const __vmi_class_type_info *>(cur_ti);
+    const auto *bytes = static_cast<const uint8_t *>(obj);
+    for (unsigned int i = 0; i < vmi->__base_count && !out.ambiguous; ++i) {
+      const __base_class_type_info &bi = vmi->__base_info[i];
+      if (!bi.is_public())
+        continue;
+      const uint8_t *base_ptr = nullptr;
+      if (bi.is_virtual()) {
+        const uintptr_t *vptr = *reinterpret_cast<const uintptr_t *const *>(obj);
+        const ptrdiff_t vbase_off =
+            *reinterpret_cast<const ptrdiff_t *>(reinterpret_cast<const uint8_t *>(vptr) + bi.offset());
+        base_ptr = bytes + vbase_off;
+      } else {
+        base_ptr = bytes + bi.offset();
+      }
+      search_public_base(base_ptr, bi.__base_type, dst_ti, out);
+    }
+  }
+}
+
+static const void *find_unique_public_base(const void *obj,
+                                           const __class_type_info *cur_ti,
+                                           const __class_type_info *dst_ti) noexcept {
+  PublicBaseSearch res;
+  search_public_base(obj, cur_ti, dst_ti, res);
+  return res.ambiguous ? nullptr : res.match;
+}
+
+static bool is_public_subobject(const void *obj,
+                                const __class_type_info *cur_ti,
+                                const __class_type_info *target_ti,
+                                const void *target_addr) noexcept {
+  if (!obj || !cur_ti || !target_ti || !target_addr)
+    return false;
+  if (obj == target_addr && type_eq(cur_ti, target_ti))
+    return true;
+  if (is_si_type(cur_ti)) {
+    const auto *si = static_cast<const __si_class_type_info *>(cur_ti);
+    return is_public_subobject(obj, si->__base_type, target_ti, target_addr);
+  }
+  if (is_vmi_type(cur_ti)) {
+    const auto *vmi = static_cast<const __vmi_class_type_info *>(cur_ti);
+    const auto *bytes = static_cast<const uint8_t *>(obj);
+    for (unsigned int i = 0; i < vmi->__base_count; ++i) {
+      const __base_class_type_info &bi = vmi->__base_info[i];
+      if (!bi.is_public())
+        continue;
+      const uint8_t *base_ptr = nullptr;
+      if (bi.is_virtual()) {
+        const uintptr_t *vptr = *reinterpret_cast<const uintptr_t *const *>(obj);
+        const ptrdiff_t vbase_off =
+            *reinterpret_cast<const ptrdiff_t *>(reinterpret_cast<const uint8_t *>(vptr) + bi.offset());
+        base_ptr = bytes + vbase_off;
+      } else {
+        base_ptr = bytes + bi.offset();
+      }
+      if (is_public_subobject(base_ptr, bi.__base_type, target_ti, target_addr))
+        return true;
+    }
+  }
+  return false;
+}
+
 static const void *find_public_base(const void *obj,
                                     const __class_type_info *cur_ti,
                                     const __class_type_info *dst_ti) noexcept {
@@ -281,14 +377,16 @@ void *__dynamic_cast(const void *sub,
                      const __cxxabiv1::__class_type_info *src,
                      const __cxxabiv1::__class_type_info *dst,
                      ptrdiff_t) {
-  (void)src;
   if (!sub || !dst)
     return nullptr;
   const ptrdiff_t *vptr = *reinterpret_cast<const ptrdiff_t *const *>(sub);
   ptrdiff_t offset_to_top = vptr[-2];
   const auto *whole_ti = reinterpret_cast<const __cxxabiv1::__class_type_info *>(vptr[-1]);
   const void *whole_obj = static_cast<const uint8_t *>(sub) + offset_to_top;
-  return const_cast<void *>(__cxxabiv1::find_public_base(whole_obj, whole_ti, dst));
+  if (src && !__cxxabiv1::is_public_subobject(whole_obj, whole_ti, src, sub)) {
+    return const_cast<void *>(__cxxabiv1::find_unique_public_base(sub, src, dst));
+  }
+  return const_cast<void *>(__cxxabiv1::find_unique_public_base(whole_obj, whole_ti, dst));
 }
 
 void __cxa_pure_virtual(void) { std::terminate(); }

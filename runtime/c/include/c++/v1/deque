@@ -18,7 +18,7 @@ class deque {
   size_t size_ = 0u;
 
   size_t phys_idx(size_t logical) const noexcept {
-    return (head_ + logical) % cap_;
+    return (head_ + logical) & (cap_ - 1u);
   }
 
   void reallocate(size_t new_cap) {
@@ -200,9 +200,10 @@ public:
 
   template <typename... Args>
   T &emplace_back(Args &&...args) {
+    T tmp(std::forward<Args>(args)...);
     ensure_space();
     size_t idx = phys_idx(size_);
-    T *slot = ::new (static_cast<void *>(buf_ + idx)) T(std::forward<Args>(args)...);
+    T *slot = ::new (static_cast<void *>(buf_ + idx)) T(std::move(tmp));
     ++size_;
     return *slot;
   }
@@ -225,9 +226,10 @@ public:
 
   template <typename... Args>
   T &emplace_front(Args &&...args) {
+    T tmp(std::forward<Args>(args)...);
     ensure_space();
     size_t new_head = (head_ == 0u) ? (cap_ - 1u) : (head_ - 1u);
-    T *slot = ::new (static_cast<void *>(buf_ + new_head)) T(std::forward<Args>(args)...);
+    T *slot = ::new (static_cast<void *>(buf_ + new_head)) T(std::move(tmp));
     head_ = new_head;
     ++size_;
     return *slot;
@@ -245,7 +247,7 @@ public:
     if (size_ > 0u) {
       if constexpr (!is_trivially_destructible_v<T>)
         buf_[head_].~T();
-      head_ = (head_ + 1u) % cap_;
+      head_ = (head_ + 1u) & (cap_ - 1u);
       --size_;
     }
   }

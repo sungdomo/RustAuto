@@ -16,6 +16,7 @@
 #include "llvm/MC/MCRegisterInfo.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/Support/EndianStream.h"
+#include "llvm/Support/ErrorHandling.h"
 
 #define DEBUG_TYPE "mccodeemitter"
 
@@ -151,9 +152,11 @@ unsigned TriCoreMCCodeEmitter::getScaled4OpValue(
     const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
     const MCSubtargetInfo &STI) const {
   const MCOperand &MO = MI.getOperand(OpNo);
-  assert(MO.isImm() && "Expected imm for TriCore scaled-4 operand");
+  if (!MO.isImm())
+    report_fatal_error("Expected imm for TriCore scaled-4 operand");
   int64_t Imm = MO.getImm();
-  assert((Imm & 3) == 0 && Imm >= 0 && Imm <= 1020);
+  if ((Imm & 3) != 0 || Imm < 0 || Imm > 1020)
+    report_fatal_error("TriCore scaled-4 operand out of range");
   return static_cast<unsigned>(Imm >> 2);
 }
 
@@ -161,9 +164,11 @@ unsigned TriCoreMCCodeEmitter::getScaled4_4OpValue(
     const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
     const MCSubtargetInfo &STI) const {
   const MCOperand &MO = MI.getOperand(OpNo);
-  assert(MO.isImm() && "Expected imm for TriCore 4-bit scaled-4 operand");
+  if (!MO.isImm())
+    report_fatal_error("Expected imm for TriCore 4-bit scaled-4 operand");
   int64_t Imm = MO.getImm();
-  assert((Imm & 3) == 0 && Imm >= 0 && Imm <= 60);
+  if ((Imm & 3) != 0 || Imm < 0 || Imm > 60)
+    report_fatal_error("TriCore 4-bit scaled-4 operand out of range");
   return static_cast<unsigned>(Imm >> 2);
 }
 
@@ -171,9 +176,11 @@ unsigned TriCoreMCCodeEmitter::getScaled2_4OpValue(
     const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
     const MCSubtargetInfo &STI) const {
   const MCOperand &MO = MI.getOperand(OpNo);
-  assert(MO.isImm() && "Expected imm for TriCore 4-bit scaled-2 operand");
+  if (!MO.isImm())
+    report_fatal_error("Expected imm for TriCore 4-bit scaled-2 operand");
   int64_t Imm = MO.getImm();
-  assert((Imm & 1) == 0 && Imm >= 0 && Imm <= 30);
+  if ((Imm & 1) != 0 || Imm < 0 || Imm > 30)
+    report_fatal_error("TriCore 4-bit scaled-2 operand out of range");
   return static_cast<unsigned>(Imm >> 1);
 }
 
@@ -181,9 +188,11 @@ unsigned TriCoreMCCodeEmitter::getAbs18OpValue(
     const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
     const MCSubtargetInfo &STI) const {
   const MCOperand &MO = MI.getOperand(OpNo);
-  assert(MO.isImm() && "Expected constant imm for TriCore abs18 operand");
+  if (!MO.isImm())
+    report_fatal_error("Expected constant imm for TriCore abs18 operand");
   uint32_t Addr = static_cast<uint32_t>(MO.getImm());
-  assert((Addr & 0x0FFFC000u) == 0 && "TriCore abs18 address out of range");
+  if ((Addr & 0x0FFFC000u) != 0)
+    report_fatal_error("TriCore abs18 address out of range");
   return ((Addr >> 28) << 14) | (Addr & 0x3FFFu);
 }
 
@@ -193,7 +202,8 @@ unsigned TriCoreMCCodeEmitter::getBranch4uTargetOpValue(
   const MCOperand &MO = MI.getOperand(OpNo);
   if (MO.isImm())
     return static_cast<unsigned>((MO.getImm() >> 1) & 0x0F);
-  assert(MO.isExpr() && "Expected expr for TriCore branch4u target");
+  if (!MO.isExpr())
+    report_fatal_error("Expected expr for TriCore branch4u target");
   Fixups.push_back(MCFixup::create(
       0, MO.getExpr(), static_cast<MCFixupKind>(TriCore::fixup_tricore_pcrel4u),
       /*PCRel=*/true));
@@ -206,7 +216,8 @@ unsigned TriCoreMCCodeEmitter::getBranch8TargetOpValue(
   const MCOperand &MO = MI.getOperand(OpNo);
   if (MO.isImm())
     return static_cast<unsigned>(MO.getImm() >> 1);
-  assert(MO.isExpr() && "Expected expr for TriCore branch8 target");
+  if (!MO.isExpr())
+    report_fatal_error("Expected expr for TriCore branch8 target");
   Fixups.push_back(MCFixup::create(
       0, MO.getExpr(), static_cast<MCFixupKind>(TriCore::fixup_tricore_pcrel8),
       /*PCRel=*/true));
@@ -219,7 +230,8 @@ unsigned TriCoreMCCodeEmitter::getLoop4TargetOpValue(
   const MCOperand &MO = MI.getOperand(OpNo);
   if (MO.isImm())
     return static_cast<unsigned>(((MO.getImm() + 32) >> 1) & 0x0F);
-  assert(MO.isExpr() && "Expected expr for TriCore loop4 target");
+  if (!MO.isExpr())
+    report_fatal_error("Expected expr for TriCore loop4 target");
   Fixups.push_back(MCFixup::create(
       0, MO.getExpr(), static_cast<MCFixupKind>(TriCore::fixup_tricore_loop4),
       /*PCRel=*/true));
@@ -232,7 +244,8 @@ unsigned TriCoreMCCodeEmitter::getFixupOpValue(
   const MCOperand &MO = MI.getOperand(OpNo);
   if (MO.isImm())
     return static_cast<unsigned>(MO.getImm());
-  assert(MO.isExpr() && "Expected expr for TriCore fixup operand");
+  if (!MO.isExpr())
+    report_fatal_error("Expected expr for TriCore fixup operand");
   Fixups.push_back(MCFixup::create(0, MO.getExpr(), Kind, PCRel));
   return 0;
 }

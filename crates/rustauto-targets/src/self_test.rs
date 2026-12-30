@@ -1450,13 +1450,29 @@ fn check_sbom(prefix: &Path) -> CheckCategoryReport {
 }
 
 fn validate_elf32(path: &Path, expected_machine: u16) -> Result<(), String> {
-    let bytes = fs::read(path)
+    use std::io::Read as _;
+
+    let mut file = fs::File::open(path)
         .map_err(|err| format!("failed to read ELF output '{}': {err}", path.display()))?;
-    if bytes.len() < 52 {
+    let mut bytes = [0u8; 52];
+    let mut read_total = 0usize;
+    while read_total < bytes.len() {
+        match file.read(&mut bytes[read_total..]) {
+            Ok(0) => break,
+            Ok(n) => read_total += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(format!(
+                    "failed to read ELF output '{}': {err}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    if read_total < 52 {
         return Err(format!(
-            "output '{}' is too small ({} bytes) to be a valid ELF32 file",
-            path.display(),
-            bytes.len()
+            "output '{}' is too small ({read_total} bytes) to be a valid ELF32 file",
+            path.display()
         ));
     }
     if &bytes[0..4] != ELF_MAGIC {

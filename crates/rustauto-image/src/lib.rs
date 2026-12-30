@@ -470,8 +470,43 @@ impl FlashImage {
             ));
         }
 
-        let payload = self.read_range(cfg.range, cfg.fill_byte)?;
-        let checksum = cfg.profile.compute(&payload);
+        let fill_chunk = [cfg.fill_byte; 4096];
+        let feed_fill = |state: &mut u32, mut count: u64| {
+            while count > 0 {
+                let n = count.min(fill_chunk.len() as u64) as usize;
+                *state = cfg.profile.update(*state, &fill_chunk[..n]);
+                count -= n as u64;
+            }
+        };
+
+        let mut crc_state = cfg.profile.init();
+        let mut cursor = u64::from(cfg.range.start);
+        let win_end = cfg.range.end;
+        for region in &self.regions {
+            let r_start = u64::from(region.start);
+            let r_end = region.end();
+            if r_end <= cursor {
+                continue;
+            }
+            if r_start >= win_end {
+                break;
+            }
+            let lo = r_start.max(cursor);
+            let hi = r_end.min(win_end);
+            if lo > cursor {
+                feed_fill(&mut crc_state, lo - cursor);
+            }
+            let src_start = (lo - r_start) as usize;
+            let src_end = (hi - r_start) as usize;
+            crc_state = cfg
+                .profile
+                .update(crc_state, &region.data[src_start..src_end]);
+            cursor = hi;
+        }
+        if cursor < win_end {
+            feed_fill(&mut crc_state, win_end - cursor);
+        }
+        let checksum = cfg.profile.finalize(crc_state);
         let encoded = cfg.endianness.to_bytes(checksum);
         self.write_bytes(target_addr, &encoded)?;
 
@@ -734,6 +769,48 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("overlaps"), "{err}");
+
+        // Streaming CRC-32 across a sparse 16 MiB window must match direct profile update.
+        let mut sparse = FlashImage::from_regions(
+            EM_TRICORE,
+            0x8000_0000,
+            vec![
+                Region {
+                    start: 0x8000_0000,
+                    data: b"head".to_vec(),
+                },
+                Region {
+                    start: 0x80FF_FFF0,
+                    data: b"tail".to_vec(),
+                },
+            ],
+        )
+        .unwrap();
+        let big_range = AddressRange::parse("0x80000000..0x81000000").unwrap();
+        let res_big = sparse
+            .apply_crc32(
+                &elf,
+                &CrcConfig {
+                    range: big_range,
+                    target: CrcTarget::Address(0x8100_0000),
+                    profile: Crc32Profile::AutosarP4,
+                    endianness: CrcEndianness::Big,
+                    fill_byte: 0xFF,
+                },
+            )
+            .unwrap();
+        let mut st = Crc32Profile::AutosarP4.init();
+        st = Crc32Profile::AutosarP4.update(st, b"head");
+        let ff = [0xFFu8; 4096];
+        let mut rem = 0x00FF_FFECu64;
+        while rem > 0 {
+            let n = rem.min(ff.len() as u64) as usize;
+            st = Crc32Profile::AutosarP4.update(st, &ff[..n]);
+            rem -= n as u64;
+        }
+        st = Crc32Profile::AutosarP4.update(st, b"tail");
+        st = Crc32Profile::AutosarP4.update(st, &[0xFFu8; 12]);
+        assert_eq!(res_big.checksum, Crc32Profile::AutosarP4.finalize(st));
     }
 
     #[test]

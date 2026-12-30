@@ -26,6 +26,8 @@ extern double ra_hypot(double x, double y);
 extern float ra_hypotf(float x, float y);
 extern double ra_modf(double x, double *iptr);
 extern float ra_modff(float x, float *iptr);
+extern double ra_round(double x);
+extern float ra_roundf(float x);
 
 static uint32_t f32_bits(float x) {
   uint32_t u;
@@ -206,6 +208,18 @@ int main(void) {
   float ipf = 0.0f;
   float fpf = ra_modff(-2.25f, &ipf);
   assert(ipf == -2.0f && fpf == -0.25f);
+
+  /* round / roundf IEEE-754 edge cases (0.5-eps, -0.0, large exact odd ints) */
+  assert(f32_bits(ra_roundf(0.49999997f)) == f32_bits(0.0f));
+  assert(f32_bits(ra_roundf(-0.49999997f)) == f32_bits(-0.0f));
+  assert(f32_bits(ra_roundf(-0.0f)) == f32_bits(-0.0f));
+  assert(ra_roundf(8388609.0f) == 8388609.0f);
+  assert(ra_roundf(0.5f) == 1.0f && ra_roundf(-0.5f) == -1.0f);
+  assert(f64_bits(ra_round(0.49999999999999994)) == f64_bits(0.0));
+  assert(f64_bits(ra_round(-0.49999999999999994)) == f64_bits(-0.0));
+  assert(f64_bits(ra_round(-0.0)) == f64_bits(-0.0));
+  assert(ra_round(4503599627370497.0) == 4503599627370497.0);
+  assert(ra_round(0.5) == 1.0 && ra_round(-0.5) == -1.0);
 
   printf("math_expanded_test: PASS\n");
   return 0;

@@ -152,10 +152,14 @@ mod tests {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).expect("create parent dirs");
         }
-        fs::write(path, content).expect("write script");
-        let mut perms = fs::metadata(path).expect("stat script").permissions();
+        let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("exec");
+        let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        fs::write(&tmp, content).expect("write script");
+        let mut perms = fs::metadata(&tmp).expect("stat script").permissions();
         perms.set_mode(0o755);
-        fs::set_permissions(path, perms).expect("chmod +x");
+        fs::set_permissions(&tmp, perms).expect("chmod +x");
+        fs::rename(&tmp, path).expect("rename script into place");
     }
 
     fn make_mock_toolchain(root: &Path, log_file: &Path) {

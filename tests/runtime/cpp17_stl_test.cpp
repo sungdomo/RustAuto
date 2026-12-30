@@ -735,6 +735,41 @@ static int check_probe_before_alloc_and_hash_reuse() {
   return 0;
 }
 
+static int check_batch2_edge_cases() {
+  // string self-substring assignment & non-null non-const data()
+  std::string empty_s;
+  if (!empty_s.data())
+    return 150;
+  std::string s("abcdef");
+  s = s.c_str() + 2;
+  if (s != "cdef")
+    return 151;
+  s = std::string_view(s.c_str() + 1, 2u);
+  if (s != "de")
+    return 152;
+
+  // vector::assign and vector::resize aliasing self element
+  std::vector<int> v = {42, 7, 9};
+  v.assign(5u, v[0]);
+  if (v.size() != 5u || v[0] != 42 || v[4] != 42)
+    return 153;
+  v.resize(12u, v[2]);
+  if (v.size() != 12u || v[11] != 42)
+    return 154;
+
+  // deque wrap-around indexing with bitmask
+  std::deque<int> dq;
+  for (int i = 0; i < 6; ++i)
+    dq.push_back(i);
+  for (int i = 0; i < 4; ++i)
+    dq.pop_front();
+  for (int i = 6; i < 12; ++i)
+    dq.push_back(i);
+  if (dq.size() != 8u || dq.front() != 4 || dq.back() != 11)
+    return 155;
+  return 0;
+}
+
 int main() {
   int rc = check_atomic();
   if (rc) return rc;
@@ -749,6 +784,8 @@ int main() {
   rc = check_ordered_containers();
   if (rc) return rc;
   rc = check_probe_before_alloc_and_hash_reuse();
+  if (rc) return rc;
+  rc = check_batch2_edge_cases();
   if (rc) return rc;
   return 0;
 }

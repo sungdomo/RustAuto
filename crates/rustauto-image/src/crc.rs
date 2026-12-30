@@ -57,15 +57,43 @@ impl Crc32Profile {
         }
     }
 
+    /// Initial CRC-32 accumulator value for this profile.
+    #[must_use]
+    pub const fn init(self) -> u32 {
+        match self {
+            Self::Ieee | Self::AutosarP4 | Self::Castagnoli | Self::Mpeg2 | Self::Bzip2 => {
+                0xFFFF_FFFF
+            }
+        }
+    }
+
+    /// Update a running CRC-32 state with `data` using a 256-entry lookup table.
+    #[must_use]
+    pub fn update(self, state: u32, data: &[u8]) -> u32 {
+        match self {
+            Self::Ieee => update_reflected_table(state, data, &IEEE_TABLE),
+            Self::AutosarP4 => update_reflected_table(state, data, &AUTOSAR_P4_TABLE),
+            Self::Castagnoli => update_reflected_table(state, data, &CASTAGNOLI_TABLE),
+            Self::Mpeg2 => update_normal_table(state, data, &MPEG2_TABLE),
+            Self::Bzip2 => update_normal_table(state, data, &MPEG2_TABLE),
+        }
+    }
+
+    /// Finalize a running CRC-32 state into the final checksum.
+    #[must_use]
+    pub const fn finalize(self, state: u32) -> u32 {
+        match self {
+            Self::Ieee | Self::AutosarP4 | Self::Castagnoli | Self::Bzip2 => state ^ 0xFFFF_FFFF,
+            Self::Mpeg2 => state,
+        }
+    }
+
     /// Compute the CRC-32 over `data` according to this profile.
     #[must_use]
     pub fn compute(self, data: &[u8]) -> u32 {
         match self {
             Self::Ieee => ieee802_3_crc32(data),
-            Self::AutosarP4 => crc32_reflected(data, 0xC8DF_352F, 0xFFFF_FFFF, 0xFFFF_FFFF),
-            Self::Castagnoli => crc32_reflected(data, 0x82F6_3B78, 0xFFFF_FFFF, 0xFFFF_FFFF),
-            Self::Mpeg2 => crc32_normal(data, 0x04C1_1DB7, 0xFFFF_FFFF, 0x0000_0000),
-            Self::Bzip2 => crc32_normal(data, 0x04C1_1DB7, 0xFFFF_FFFF, 0xFFFF_FFFF),
+            _ => self.finalize(self.update(self.init(), data)),
         }
     }
 }
@@ -106,34 +134,65 @@ impl CrcEndianness {
     }
 }
 
-fn crc32_reflected(data: &[u8], poly_reflected: u32, init: u32, xorout: u32) -> u32 {
-    let mut crc = init;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
+const fn make_reflected_table(poly_reflected: u32) -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
             if (crc & 1) != 0 {
                 crc = (crc >> 1) ^ poly_reflected;
             } else {
                 crc >>= 1;
             }
+            bit += 1;
         }
+        table[i] = crc;
+        i += 1;
     }
-    crc ^ xorout
+    table
 }
 
-fn crc32_normal(data: &[u8], poly: u32, init: u32, xorout: u32) -> u32 {
-    let mut crc = init;
-    for &byte in data {
-        crc ^= u32::from(byte) << 24;
-        for _ in 0..8 {
+const fn make_normal_table(poly: u32) -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = (i as u32) << 24;
+        let mut bit = 0;
+        while bit < 8 {
             if (crc & 0x8000_0000) != 0 {
                 crc = (crc << 1) ^ poly;
             } else {
                 crc <<= 1;
             }
+            bit += 1;
         }
+        table[i] = crc;
+        i += 1;
     }
-    crc ^ xorout
+    table
+}
+
+const IEEE_TABLE: [u32; 256] = make_reflected_table(0xEDB8_8320);
+const AUTOSAR_P4_TABLE: [u32; 256] = make_reflected_table(0xC8DF_352F);
+const CASTAGNOLI_TABLE: [u32; 256] = make_reflected_table(0x82F6_3B78);
+const MPEG2_TABLE: [u32; 256] = make_normal_table(0x04C1_1DB7);
+
+fn update_reflected_table(mut crc: u32, data: &[u8], table: &[u32; 256]) -> u32 {
+    for &byte in data {
+        let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ table[idx];
+    }
+    crc
+}
+
+fn update_normal_table(mut crc: u32, data: &[u8], table: &[u32; 256]) -> u32 {
+    for &byte in data {
+        let idx = (((crc >> 24) ^ u32::from(byte)) & 0xFF) as usize;
+        crc = (crc << 8) ^ table[idx];
+    }
+    crc
 }
 
 #[cfg(test)]

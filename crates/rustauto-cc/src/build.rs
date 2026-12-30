@@ -967,17 +967,36 @@ fn execute_compile_jobs(jobs: &[CompileJob], worker_count: usize) -> Vec<Option<
     outcomes.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
+fn retry_etxtbsy<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    const MAX_ATTEMPTS: usize = 5;
+    let mut attempt = 0usize;
+    loop {
+        match f() {
+            Err(err)
+                if err.kind() == io::ErrorKind::ExecutableFileBusy
+                    && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                attempt += 1;
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            other => return other,
+        }
+    }
+}
+
 fn run_compile_job(job: &CompileJob) -> JobOutcome {
-    let output = Command::new(&job.program)
-        .args(&job.args)
-        .arg("-MD")
-        .arg("-MF")
-        .arg(&job.depfile)
-        .arg("-c")
-        .arg(&job.input)
-        .arg("-o")
-        .arg(&job.output)
-        .output();
+    let output = retry_etxtbsy(|| {
+        Command::new(&job.program)
+            .args(&job.args)
+            .arg("-MD")
+            .arg("-MF")
+            .arg(&job.depfile)
+            .arg("-c")
+            .arg(&job.input)
+            .arg("-o")
+            .arg(&job.output)
+            .output()
+    });
 
     match output {
         Ok(out) => {
@@ -1033,14 +1052,12 @@ fn flush_outcomes<W: Write>(
 }
 
 fn run_tool(program: &Path, args: &[String], tail: &[String]) -> Result<(), Error> {
-    let status = Command::new(program)
-        .args(args)
-        .args(tail)
-        .status()
-        .map_err(|source| Error::CommandSpawn {
+    let status = retry_etxtbsy(|| Command::new(program).args(args).args(tail).status()).map_err(
+        |source| Error::CommandSpawn {
             program: program.to_path_buf(),
             source,
-        })?;
+        },
+    )?;
 
     if !status.success() {
         return Err(Error::CommandFailed {

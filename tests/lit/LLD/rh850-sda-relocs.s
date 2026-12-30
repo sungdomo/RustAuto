@@ -17,6 +17,9 @@
 # Verify LLD rejects out-of-range (< -32768) offset for split reloc
 # RUN: %not %lld -flavor gnu --defsym=__gp=0x20000 --defsym=neg_even=0x1fff8 --defsym=neg_odd=0x17fff --defsym=pos_even=0x20014 --defsym=pos_odd=0x20005 -Ttext=0x10000 %t.o -o %t.bad_lo.elf 2>&1 | %FileCheck %s --check-prefix=ERR-RANGE
 
+# Verify LLD fails closed when no GP symbol (__gp / _gp / __GLOBAL_POINTER$) is defined
+# RUN: %not %lld -flavor gnu --defsym=neg_even=0x1fff8 --defsym=neg_odd=0x1fffb --defsym=pos_even=0x20014 --defsym=pos_odd=0x20005 -Ttext=0x10000 %t.o -o %t.nogp.elf 2>&1 | %FileCheck %s --check-prefix=ERR-NOGP
+
 .text
 .globl _start
 _start:
@@ -51,3 +54,4 @@ _start:
 
 # ERR-ALIGN: improper alignment for relocation R_V850_SDA_15_16_OFFSET
 # ERR-RANGE: relocation R_V850_SDA_{{15_16_OFFSET|16_16_OFFSET|16_16_SPLIT_OFFSET}} out of range
+# ERR-NOGP: RH850 SDA relocation requires a defined __gp, _gp, or __GLOBAL_POINTER$ symbol

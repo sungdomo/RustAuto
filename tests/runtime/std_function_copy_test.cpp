@@ -54,5 +54,20 @@ int main() {
   if (f2(5) != 365 || f3(1) != 361)
     return 5;
 
+  // Move-only callable stored inline (<= 24B) must compile and move cleanly.
+  struct MoveOnly {
+    int val;
+    MoveOnly(int v) : val(v) {}
+    MoveOnly(const MoveOnly &) = delete;
+    MoveOnly &operator=(const MoveOnly &) = delete;
+    MoveOnly(MoveOnly &&o) noexcept : val(o.val) { o.val = -1; }
+    int operator()(int x) const { return val + x; }
+  };
+  std::function<int(int)> fm1(MoveOnly(100));
+  std::function<int(int)> fm2;
+  fm2 = static_cast<std::function<int(int)> &&>(fm1);
+  if (fm1 || !fm2 || fm2(23) != 123)
+    return 6;
+
   return 0;
 }

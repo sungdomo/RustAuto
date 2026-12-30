@@ -100,6 +100,7 @@ class function<R(Args...)> {
     R (*call)(void *, Args...);
     void (*destroy)(void *);
     void (*clone)(const void *, void *);
+    void (*move_to)(void *, void *);
     size_t size;
   };
 
@@ -131,7 +132,13 @@ public:
           return (*static_cast<Fn *>(p))(std::forward<Args>(args)...);
         },
         [](void *p) { static_cast<Fn *>(p)->~Fn(); },
-        [](const void *src, void *dst) { new (dst) Fn(*static_cast<const Fn *>(src)); },
+        [](const void *src, void *dst) {
+          if constexpr (is_copy_constructible_v<Fn>)
+            new (dst) Fn(*static_cast<const Fn *>(src));
+          else
+            abort();
+        },
+        [](void *src, void *dst) { new (dst) Fn(std::move(*static_cast<Fn *>(src))); },
         sizeof(Fn),
     };
     if constexpr (sizeof(Fn) <= kInlineSize && alignof(Fn) <= 8u) {
@@ -141,7 +148,19 @@ public:
       obj_ = operator new(sizeof(Fn));
       on_heap_ = true;
     }
-    new (obj_) Fn(std::forward<F>(fn));
+#ifdef __cpp_exceptions
+    try {
+#endif
+      new (obj_) Fn(std::forward<F>(fn));
+#ifdef __cpp_exceptions
+    } catch (...) {
+      if (on_heap_)
+        operator delete(obj_);
+      obj_ = nullptr;
+      on_heap_ = false;
+      throw;
+    }
+#endif
     vt_ = &vt;
   }
 
@@ -179,7 +198,7 @@ public:
           obj_ = other.obj_;
           on_heap_ = true;
         } else {
-          other.vt_->clone(other.obj_, buf_);
+          other.vt_->move_to(other.obj_, buf_);
           obj_ = buf_;
           on_heap_ = false;
           other.vt_->destroy(other.obj_);

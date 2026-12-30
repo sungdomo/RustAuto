@@ -83,19 +83,23 @@ impl JsonValue {
 }
 
 fn write_pretty(value: &JsonValue, indent: usize, out: &mut String) {
+    use std::fmt::Write as _;
+
     match value {
         JsonValue::Null => out.push_str("null"),
         JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        JsonValue::Number(n) => out.push_str(&n.to_string()),
+        JsonValue::Number(n) => {
+            let _ = write!(out, "{n}");
+        }
         JsonValue::Float(f) => {
             if f.is_finite() {
                 let normalized = if *f == 0.0 { 0.0 } else { *f };
-                out.push_str(&normalized.to_string());
+                let _ = write!(out, "{normalized}");
             } else {
                 out.push_str("null");
             }
         }
-        JsonValue::String(s) => out.push_str(&escape_json_string(s)),
+        JsonValue::String(s) => push_escaped_json_string(out, s),
         JsonValue::Array(items) => {
             if items.is_empty() {
                 out.push_str("[]");
@@ -124,7 +128,7 @@ fn write_pretty(value: &JsonValue, indent: usize, out: &mut String) {
             let len = map.len();
             for (idx, (k, v)) in map.iter().enumerate() {
                 push_indent(out, child_indent);
-                out.push_str(&escape_json_string(k));
+                push_escaped_json_string(out, k);
                 out.push_str(": ");
                 write_pretty(v, child_indent, out);
                 if idx + 1 < len {
@@ -161,8 +165,9 @@ pub fn parse_json(input: &str) -> Result<JsonValue, String> {
     Ok(val)
 }
 
-pub fn escape_json_string(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 2);
+fn push_escaped_json_string(out: &mut String, input: &str) {
+    use std::fmt::Write as _;
+
     out.push('"');
     for ch in input.chars() {
         match ch {
@@ -174,12 +179,17 @@ pub fn escape_json_string(input: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+                let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
         }
     }
     out.push('"');
+}
+
+pub fn escape_json_string(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    push_escaped_json_string(&mut out, input);
     out
 }
 
